@@ -1,0 +1,102 @@
+// A function lends part of what it is lent: `-> lent T`.
+resource File { name: Str, var size: Int }
+fn File.drop(self) { print("closing {self.name}") }
+fn File.read(self) -> Str { self.name }
+fn open(name: Str) -> File { File { name: name, size: name.byte_len() } }
+resource Desk { var files: List<File>, var top: Option<File>, var asked: Int }
+fn Desk.drop(self) { print("desk done") }
+fn Desk.file(self, i: Int) -> lent Option<File> {
+    self.asked += 1
+    if i < 0 || i >= self.files.len() { return None }
+    Some(self.files[i])
+}
+fn Desk.get(self, i: Int) -> lent Result<File, Str> {
+    match self.file(i) { Some(file) => Ok(file), None => Err("no file {i}") }
+}
+fn Desk.at(self, i: Int) -> lent File { self.files[i] }
+fn Desk.all(self) -> lent List<File> { self.files }
+fn Desk.with_number(self, i: Int) -> lent (Int, File) { (i, self.at(i)) }
+let desk = Desk { files: [open("a"), open("bb")], top: None, asked: 0 }
+// For a statement.
+print(desk.at(0).read() + " and " + desk.at(1).name)
+print("{desk.with_number(1).1.name} is {desk.with_number(1).0}")
+// In a match, an if let and a loop.
+match desk.file(1) { Some(file) => print(file.read()), None => print("none") }
+match desk.file(2) { Some(file) => print(file.read()), None => print("none") }
+if let Some(file) = desk.file(0) { print(file.read()) }
+for file in desk.all() { print("all: {file.name}") }
+var i = 0
+while let Ok(file) = desk.get(i) {
+    print("while: {file.name}")
+    i += 1
+}
+// For a block, with `?`.
+fn sizes(desk: Desk, i: Int) -> Result<Int, Str> {
+    let file = desk.get(i)?
+    desk.asked += 1
+    let Some(first) = Some(file.size) else { return Err("no size") }
+    file.size += 1
+    Ok(first + file.size)
+}
+print(sizes(desk, 0))
+print(sizes(desk, 5))
+fn largest(desk: Desk) -> lent Option<File> {
+    let Some(first) = desk.file(0) else { return None }
+    Some(first)
+}
+print(largest(desk) is Some(_))
+print(desk.asked)
+---
+// The owner may be done with it while it is lent: it ends after the loan.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn File.read(self) -> Str { self.name }
+resource Desk { var top: Option<File>, var files: List<File> }
+let desk = Desk { top: Some(File { name: "a" }), files: [File { name: "b" }] }
+fn top() -> lent Option<File> { desk.top }
+fn files() -> lent List<File> { desk.files }
+fn Desk.clear(self) {
+    self.top = None
+    self.files = [File { name: "new" }]
+    print("cleared")
+}
+fn Desk.put(self, name: Str) { self.top = Some(File { name: name }) }
+fn clear() { desk.clear() }
+fn in_let() {
+    let Some(file) = top() else { return }
+    clear()
+    print("still {file.name}")
+}
+in_let()
+print("after in_let")
+desk.put("c")
+match top() {
+    Some(file) => {
+        clear()
+        print("still {file.name}")
+    }
+    None => {}
+}
+print("after the match")
+for file in files() {
+    clear()
+    print("still {file.name}")
+}
+print("after the loop")
+desk.put("d")
+fn name_after(file: File) -> Str {
+    clear()
+    "still {file.name}"
+}
+fn first(f: List<File>) -> lent File { f[0] }
+print(name_after(first(files())))
+print("after the statement")
+fn early(stop: Bool) -> Result<Str, Str> {
+    let file = first(files())
+    clear()
+    if stop { return Err("stopped at {file.name}") }
+    let _ = if stop { Ok(1) } else { Err("? at {file.name}") }?
+    Ok("not here")
+}
+print(early(true))
+print(early(false))

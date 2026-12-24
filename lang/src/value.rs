@@ -70,6 +70,33 @@ pub enum Value {
     Iter(Rc<IterCall>),
     /// What writes a Stream: in the prelude's `Stream`, its only owner.
     Writer(Rc<Writer>),
+    /// A resource, or a list of them, that a function lent: only where
+    /// something holds it, as what reads that gets the resource.
+    Loan(Rc<Loan>),
+}
+
+/// One use of a resource, or of a list of them, which its owner so keeps
+/// until this ends.
+pub struct Loan {
+    of: Value,
+    ended: Cell<bool>,
+}
+
+impl Loan {
+    /// End it, if it has not: gives whether it did.
+    pub fn end(&self) -> bool {
+        let ends = !self.ended.replace(true);
+        if ends && let Some(uses) = self.of.uses() {
+            uses.set(uses.get() - 1);
+        }
+        ends
+    }
+}
+
+impl Drop for Loan {
+    fn drop(&mut self) {
+        self.end();
+    }
 }
 
 /// The call an `Iter` is: the function whose result is the `Iter`, and
@@ -215,15 +242,21 @@ pub struct Held {
     /// case holds never changes, and neither does whether a record, list
     /// or object holds resources, so it stays right.
     resource: Option<*const ()>,
+    /// Whether the value is or holds a [`Loan`].
+    has_loan: bool,
 }
 
 impl Held {
     pub fn new(value: Value) -> Rc<Held> {
-        let resource = value.resource_ptr();
+        Held::of(value, false)
+    }
+
+    fn of(value: Value, named: bool) -> Rc<Held> {
         Rc::new(Held {
+            resource: value.resource_ptr(),
+            has_loan: value.has_loan(),
             value,
-            named: false,
-            resource,
+            named,
         })
     }
 
@@ -236,12 +269,7 @@ impl Held {
 
     /// The fields of a case, already a record.
     pub fn named(value: Value) -> Rc<Held> {
-        let resource = value.resource_ptr();
-        Rc::new(Held {
-            value,
-            named: true,
-            resource,
-        })
+        Held::of(value, true)
     }
 
     /// The case's named fields, if it has them.
@@ -343,7 +371,78 @@ impl Value {
             Value::Tuple(tuple) if tuple.owns => Some(Rc::as_ptr(tuple).cast()),
             Value::List(list) if list.owns => Some(Rc::as_ptr(list).cast()),
             Value::Case(_, Some(held)) => held.resource,
+            Value::Loan(loan) => loan.of.resource_ptr(),
             _ => None,
+        }
+    }
+
+    /// How many times this resource, or list of them, is lent now.
+    pub fn uses(&self) -> Option<&Cell<u32>> {
+        match self {
+            Value::Object(object) if object.resource => Some(&object.lent),
+            Value::List(list) if list.owns => Some(&list.lent),
+            _ => None,
+        }
+    }
+
+    /// Whether it is or holds a [`Loan`].
+    fn has_loan(&self) -> bool {
+        match self {
+            Value::Loan(_) => true,
+            Value::Record(record) if record.owns => record.fields.iter().any(|(_, value)| value.has_loan()),
+            Value::Tuple(tuple) if tuple.owns => tuple.parts.iter().any(Value::has_loan),
+            Value::Case(_, Some(held)) => held.has_loan,
+            _ => false,
+        }
+    }
+
+    /// The value with each resource in it (but for those in another's
+    /// fields, or in a list) lent once more.
+    pub fn loaned(&self) -> Value {
+        self.with_resources(&|resource| {
+            let of = resource.seen();
+            let uses = of.uses().expect("a resource, or a list of them");
+            uses.set(uses.get() + 1);
+            Value::Loan(Rc::new(Loan {
+                of,
+                ended: Cell::new(false),
+            }))
+        })
+    }
+
+    /// The value as code that does not hold it sees it: with the resources
+    /// themselves in it, where it has loans of them.
+    pub fn seen(&self) -> Value {
+        match self {
+            Value::Loan(loan) => loan.of.clone(),
+            value if value.has_loan() => value.with_resources(&Value::seen),
+            value => value.clone(),
+        }
+    }
+
+    /// The value with `change` of each resource, or list of them, that it
+    /// is or has in it.
+    fn with_resources(&self, change: &impl Fn(&Value) -> Value) -> Value {
+        if !self.holds_resource() {
+            return self.clone();
+        }
+        let fields = |record: &Record| {
+            let changed = |(name, value): &(Rc<str>, Value)| (name.clone(), value.with_resources(change));
+            Value::record(record.name.clone(), record.fields.iter().map(changed).collect())
+        };
+        match self {
+            Value::Record(record) => fields(record),
+            Value::Tuple(tuple) => {
+                Value::tuple(tuple.parts.iter().map(|part| part.with_resources(change)).collect())
+            }
+            Value::Case(case, Some(held)) => Value::Case(
+                case.clone(),
+                Some(match held.fields() {
+                    Some(record) => Held::named(fields(record)),
+                    None => Held::new(held.value().with_resources(change)),
+                }),
+            ),
+            resource => change(resource),
         }
     }
 
@@ -635,6 +734,7 @@ impl Value {
             }
             Value::Iter(_) => out.push_str("Iter"),
             Value::Writer(_) => out.push_str("Writer"),
+            Value::Loan(loan) => loan.of.write_repr(out, depth, lists),
             Value::Fn(f) => out.push_str(&f.def.shown()),
         }
     }
@@ -948,6 +1048,7 @@ fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64
         | Value::Object(_)
         | Value::Iter(_)
         | Value::Writer(_)
+        | Value::Loan(_)
         | Value::List(_)
         | Value::Bytes(_)
         | Value::U8x16(_)

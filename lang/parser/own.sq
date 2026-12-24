@@ -8,6 +8,7 @@ use @/places/{ITEM, Place}
 use @/scope/{Lender, Move, Moves}
 use @/tree/Expr
 use @/types/Ty
+use @/scope/Local
 
 /// What holds others and can change in place.
 pub enum Collection { List, Bytes, Map, Set }
@@ -106,13 +107,21 @@ pub record LentMove { ty: Ty, name: Str, at: Pos, lender: Option<Lender> }
 
 pub fn lent_error(name: Str) -> Str { "{name} is lent to this function, which cannot keep it or give it away: take it with own {name}" }
 
+/// `lent_error` for the variable `name`, which is this one.
+pub fn Local.lent_error(self, name: Str) -> Str {
+    match self.lent_from {
+        Some(places) if places.len() > 0 => "{name} is lent from {places[0].shown()}, so it cannot be kept or given away",
+        _ => lent_error(name),
+    }
+}
+
 fn Checker.consume_resource(self, expr: Expr, ty: Ty) -> Result<Nil, Str> {
     if let Some(name) = expr.variable() {
         let Some((depth, local)) = self.local(name) else {
             return Err("{name} is a global, which the session keeps: lend it to functions, or define it again to drop it")
         }
         if local.is_lent {
-            return Err(lent_error(name))
+            return Err(local.lent_error(name))
         }
         self.not_lent_place(expr.place(), ty, "moved")?
         self.move_local(depth, name)

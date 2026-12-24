@@ -63,6 +63,9 @@ pub struct Scope {
     /// A function's parameters that borrow a resource for the call: the
     /// caller still owns them, so they are not dropped when it returns.
     lent: RefCell<Vec<Rc<str>>>,
+    /// The variables that name a loan: nothing moves it out of them, and it
+    /// ends with the scope.
+    loans: RefCell<Vec<Rc<str>>>,
     /// The type parameters (as bits) of the function this is in that stand
     /// for resources in this call of it.
     resources: u64,
@@ -81,6 +84,7 @@ impl Scope {
         Rc::new(Scope {
             vars: RefCell::new(Vec::new()),
             lent: RefCell::new(Vec::new()),
+            loans: RefCell::new(Vec::new()),
             resources,
             parent,
         })
@@ -98,6 +102,22 @@ impl Scope {
             Some((_, slot)) => *slot = value,
             None => vars.push((name.clone(), value)),
         }
+    }
+
+    /// Note how it keeps the value of its variable `name`: `lent` for the
+    /// call, or as a loan.
+    fn keeps(&self, name: Rc<str>, lent: bool, is_loan: bool) {
+        if lent {
+            self.lent.borrow_mut().push(name);
+        } else if is_loan {
+            self.loans.borrow_mut().push(name);
+        }
+    }
+
+    /// Note that all its variables name a loan.
+    fn names_loan(&self) {
+        let names = self.vars.borrow().iter().map(|(name, _)| name.clone()).collect();
+        *self.loans.borrow_mut() = names;
     }
 }
 
@@ -651,7 +671,7 @@ impl Interp {
         self.hoist_globals(program);
         for stmt in &program.stmts {
             let value = self.run_top(stmt).map_err(|e| e.message)?;
-            if matches!(&stmt.kind, StmtKind::Expr(expr) if !is_place(expr)) {
+            if matches!(&stmt.kind, StmtKind::Expr(expr) if !stays(expr)) {
                 self.drop_value(value).map_err(message)?;
             }
         }
@@ -909,6 +929,7 @@ impl Interp {
             Value::List(_) => "List".into(),
             Value::Iter(_) => "Iter".into(),
             Value::Writer(_) => return None,
+            Value::Loan(_) => return self.type_key(&value.seen()),
             Value::Range(..) => "Range".into(),
             Value::Record(record) => record.name.clone(),
             Value::Object(object) => object.name.clone(),
@@ -1054,7 +1075,7 @@ impl Interp {
                     self.take(expr, env).await
                 }
                 // A resource made and not kept ends here.
-                StmtKind::Expr(expr) if !is_place(expr) => self
+                StmtKind::Expr(expr) if !stays(expr) => self
                     .stmt(stmt, env.clone())
                     .await
                     .and_then(|value| self.drop_value(value).map(|()| Value::Nil)),
@@ -1103,6 +1124,15 @@ impl Interp {
         while let Some(value) = stack.pop() {
             match value {
                 value if value.holds_resource() && self.drops_later(&value) => {}
+                // Its owner may have waited for this.
+                Value::Loan(loan) => {
+                    if loan.end() {
+                        let dropped = self.drop_unused();
+                        if first.is_ok() {
+                            first = dropped;
+                        }
+                    }
+                }
                 Value::Object(object) if object.resource => {
                     let method = format!("{}.drop", object.name);
                     if let Some(f) = self.global(&method) {
@@ -1173,6 +1203,9 @@ impl Interp {
     /// sure), and is not dropped when its scope ends. If it is a field of
     /// the variable, what else that holds still is.
     async fn take(&self, expr: &At<Expr>, env: &Option<Env>) -> Eval {
+        if expr.is_lent() {
+            return self.expr(expr, env).await;
+        }
         if let Expr::Field(..) = expr.node {
             let value = self.expr(expr, env).await?;
             if value.holds_resource()
@@ -1229,14 +1262,15 @@ impl Interp {
                 None if own => self.take(arg, env).await,
                 None => self.expr(arg, env).await,
             };
-            let value = match value {
+            let mut value = match value {
                 Ok(value) => value,
                 Err(flow) => return Err(self.abandon_lent(lent, flow, taken)),
             };
-            if value.holds_resource() && (own || !is_place(arg)) {
+            if value.holds_resource() && (own || !stays(arg)) {
                 taken.push(value.clone());
                 if !own {
-                    temps.push(value.clone());
+                    let seen = value.seen();
+                    temps.push(std::mem::replace(&mut value, seen));
                 }
             } else if value.holds_resource() {
                 lent.join(self.lend(&value));
@@ -1378,8 +1412,13 @@ impl Interp {
                 Ok(Value::Nil)
             }
             StmtKind::Expr(expr) => self.expr(expr, env).await,
-            StmtKind::Let(name, _, value, _) => {
-                let value = self.take(value, env).await?;
+            StmtKind::Let(name, _, expr, _) => {
+                let value = self.take(expr, env).await?;
+                if expr.is_lent()
+                    && let Some(scope) = env
+                {
+                    scope.loans.borrow_mut().push(name.clone());
+                }
                 // A global defined again drops what it held.
                 if env.is_none()
                     && let Some(old) = self.global(name).filter(|v| v.holds_resource())
@@ -1395,8 +1434,9 @@ impl Interp {
                 let lends = env.is_some()
                     && match &value.node {
                         Expr::Var(name) => !is_owned(name, env),
-                        value => is_place(value),
+                        _ => stays(value),
                     };
+                let is_loan = value.is_lent();
                 let value = match lends {
                     true => self.expr(value, env).await?,
                     false => self.take(value, env).await?,
@@ -1418,14 +1458,15 @@ impl Interp {
                         self.retire(old);
                     }
                     self.define(&name, part, env);
-                    if lends && let Some(scope) = env {
-                        scope.lent.borrow_mut().push(name);
+                    if let Some(scope) = env {
+                        scope.keeps(name, lends, is_loan);
                     }
                 }
                 Ok(Value::Nil)
             }
             StmtKind::LetElse(pattern, value, otherwise) => {
                 let (subject, lends) = self.subject(value, env).await?;
+                let is_loan = value.is_lent();
                 let Some((parts, unbound)) = self.fits(pattern, &subject, lends, env) else {
                     // What does not fit ends here, before the else.
                     if !lends {
@@ -1440,8 +1481,8 @@ impl Interp {
                 self.drop_all(unbound)?;
                 for (name, part) in std::mem::take(&mut *parts.vars.borrow_mut()) {
                     self.define(&name, part, env);
-                    if lends && let Some(scope) = env {
-                        scope.lent.borrow_mut().push(name);
+                    if let Some(scope) = env {
+                        scope.keeps(name, lends, is_loan);
                     }
                 }
                 Ok(Value::Nil)
@@ -1729,7 +1770,7 @@ impl Interp {
             },
             Expr::Str(s) => Value::Str(s.clone()),
             Expr::Var(name) => match self.lookup(name, env) {
-                Some(value) => value,
+                Some(value) => value.seen(),
                 None => return self.fail(format!("{name} has no value yet (its definition has not run)")),
             },
             Expr::Case(case) => Value::Case(case.full(), None),
@@ -1746,6 +1787,7 @@ impl Interp {
             _ => unreachable!("not a simple expression"),
         })
         .and_then(|value| self.shared(expr, value))
+        .map(|value| if expr.borrows() { value.loaned() } else { value })
     }
 
     fn step(&self) -> Result<(), Flow> {
@@ -1762,8 +1804,15 @@ impl Interp {
     /// Evaluate an expression that needs a future.
     fn nested<'a>(&'a self, expr: &'a At<Expr>, env: &'a Option<Env>) -> Fut<'a, Eval> {
         match &expr.node {
-            Expr::Call(..) => self.counted(None, self.eval_call(expr, env)),
-            Expr::Method(..) => self.counted(None, self.eval_method(expr, env)),
+            Expr::Call(..) if !expr.borrows() => self.counted(None, self.eval_call(expr, env)),
+            Expr::Method(..) if !expr.borrows() => self.counted(None, self.eval_method(expr, env)),
+            Expr::Call(..) | Expr::Method(..) => self.counted(None, async move {
+                let value = match &expr.node {
+                    Expr::Call(..) => self.eval_call(expr, env).await?,
+                    _ => self.eval_method(expr, env).await?,
+                };
+                Ok(value.loaned())
+            }),
             Expr::While(..) | Expr::WhileLet(..) | Expr::For(..) => {
                 self.counted(None, self.eval_loop(expr, env))
             }
@@ -1815,6 +1864,11 @@ impl Interp {
             | Expr::Case(_)
             | Expr::Await(_) => {
                 unreachable!("Interp::expr evaluates these")
+            }
+            Expr::List(items, owns) if expr.borrows() => {
+                // It has no items: nothing that is made here is lent.
+                debug_assert!(items.is_empty());
+                Value::list_of(Vec::new(), owns.given(resources_in(env))).loaned()
             }
             Expr::List(items, owns) => {
                 let mut values = Vec::with_capacity(items.len());
@@ -1876,12 +1930,13 @@ impl Interp {
                 unreachable!("Interp::nested evaluates these apart, which keeps this one's stack small")
             }
             Expr::Index(base, index) => {
-                let base = self.expr(base, env).await?;
+                let held = self.expr(base, env).await?;
                 let index = self.expr(index, env).await?;
-                match base {
+                let value = match held.seen() {
                     map @ Value::Object(_) => self.call_method("Map.at", vec![map, index]).await?,
-                    base => self.item_now(&base, &index)?,
-                }
+                    list => self.item_now(&list, &index)?,
+                };
+                self.part_of(expr, base, held, value)?
             }
             Expr::Block(block) | Expr::Body(block) => match self.block(block, env).await {
                 Err(Flow::Return(value)) if matches!(expr.node, Expr::Body(_)) => value,
@@ -1915,7 +1970,7 @@ impl Interp {
                         Piece::Code(expr) => {
                             let value = self.expr(expr, env).await?;
                             let shown = value.display();
-                            if !is_place(expr) {
+                            if !stays(expr) {
                                 self.drop_value(value)?;
                             }
                             let value = shown;
@@ -1929,49 +1984,35 @@ impl Interp {
                 }
                 Value::str(&text)
             }
-            Expr::Field(base, field) => match self.expr(base, env).await? {
-                Value::Record(record) => {
-                    let Some((_, value)) = record.fields.iter().find(|(f, _)| f == field) else {
-                        return self.fail(format!("{} has no field {field}", record.name));
-                    };
-                    let value = value.clone();
-                    // Resources made just to read a field end here.
-                    if record.owns && !is_place(base) {
-                        self.drop_value(Value::Record(record))?;
+            Expr::Field(base, field) => {
+                let held = self.expr(base, env).await?;
+                let value = match held.seen() {
+                    Value::Record(record) => match record.fields.iter().find(|(f, _)| f == field) {
+                        Some((_, value)) => value.clone(),
+                        None => return self.fail(format!("{} has no field {field}", record.name)),
+                    },
+                    Value::Tuple(tuple) => {
+                        match field.parse::<usize>().ok().and_then(|i| tuple.parts.get(i)) {
+                            Some(value) => value.clone(),
+                            None => return self.fail(format!("this tuple has no part {field}")),
+                        }
                     }
-                    value
-                }
-                Value::Tuple(tuple) => {
-                    let Some(value) = field.parse::<usize>().ok().and_then(|i| tuple.parts.get(i)) else {
-                        return self.fail(format!("this tuple has no part {field}"));
-                    };
-                    let value = value.clone();
-                    // As a record's field.
-                    if tuple.owns && !is_place(base) {
-                        self.drop_value(Value::Tuple(tuple))?;
+                    Value::Object(object) => match object.get(field) {
+                        Some(value) => value,
+                        None => return self.fail(format!("{} has no field {field}", object.name)),
+                    },
+                    _ => {
+                        return self.fail(format!(
+                            "only records, tuples and objects have fields, like .{field}"
+                        ));
                     }
-                    value
-                }
-                Value::Object(object) => {
-                    let Some(value) = object.get(field) else {
-                        return self.fail(format!("{} has no field {field}", object.name));
-                    };
-                    // A resource made just to read its field ends here.
-                    if !is_place(base) {
-                        self.drop_value(Value::Object(object))?;
-                    }
-                    value
-                }
-                _ => {
-                    return self.fail(format!(
-                        "only records, tuples and objects have fields, like .{field}"
-                    ));
-                }
-            },
+                };
+                self.part_of(expr, base, held, value)?
+            }
             Expr::Match(subject_expr, arms, form) => {
                 let (subject, lends) = match form {
                     // It only looks at a variable too.
-                    Form::Is if is_place(subject_expr) => (self.expr(subject_expr, env).await?, true),
+                    Form::Is if stays(subject_expr) => (self.expr(subject_expr, env).await?, true),
                     _ => self.subject(subject_expr, env).await?,
                 };
                 if lends && subject.holds_resource() {
@@ -1993,6 +2034,19 @@ impl Interp {
                 _ => return self.fail("? works on an Option or a Result".into()),
             },
         })
+    }
+
+    /// `value`, a field or an item that `expr` read from `held`, the value of
+    /// `base`: resources made, or lent, just to read it end here.
+    fn part_of(&self, expr: &At<Expr>, base: &At<Expr>, held: Value, value: Value) -> Eval {
+        let value = match expr.borrows() {
+            true => value.loaned(),
+            false => value.seen(),
+        };
+        if held.holds_resource() && !stays(base) {
+            self.drop_value(held)?;
+        }
+        Ok(value)
     }
 
     /// Evaluate a loop.
@@ -2025,6 +2079,9 @@ impl Interp {
                         break;
                     };
                     self.goes(expr, risk::IN);
+                    if !lends && value_expr.is_lent() {
+                        scope.names_loan();
+                    }
                     let lent = match lends {
                         true => self.lend(&subject),
                         false => Lent::default(),
@@ -2065,9 +2122,9 @@ impl Interp {
                 let iterated = self.expr(iter, env).await?;
                 // A list of resources made just to loop over ends after
                 // the loop, however it ends; its items are lent to it.
-                let temp = (!is_place(crate::ast::loop_head(iter)) && iterated.holds_resource())
-                    .then(|| iterated.clone());
-                let result = match iterated {
+                let temp =
+                    (!stays(crate::ast::loop_head(iter)) && iterated.holds_resource()).then(|| iterated.clone());
+                let result = match iterated.seen() {
                     // A list is walked where it is.
                     Value::List(list) => {
                         let len = list.borrow().len();
@@ -2266,6 +2323,9 @@ impl Interp {
                     }
                 }
                 self.goes(expr, risk::arm(i));
+                if !lends && matches!(expr, Expr::Match(subject, ..) if subject.is_lent()) {
+                    scope.names_loan();
+                }
                 drop(subject);
                 self.drop_all(unbound)?;
                 self.line.set(arm.pos.line);
@@ -2296,7 +2356,7 @@ impl Interp {
     async fn subject(&self, expr: &At<Expr>, env: &Option<Env>) -> Result<(Value, bool), Flow> {
         let lends = match &expr.node {
             Expr::Var(name) => !is_owned(name, env),
-            expr => is_place(expr),
+            _ => stays(expr),
         };
         let value = match lends {
             true => self.expr(expr, env).await?,
@@ -3055,12 +3115,13 @@ fn resources_in(env: &Option<Env>) -> u64 {
 }
 
 /// Whether `name` is a local variable in `env` that owns its value: not
-/// a global, and not lent to the function.
+/// a global, and not lent to the function or by one.
 fn is_owned(name: &str, env: &Option<Env>) -> bool {
     let mut scope = env.as_deref();
     while let Some(s) = scope {
         if s.vars.borrow().iter().any(|(n, _)| &**n == name) {
-            return !s.lent.borrow().iter().any(|n| &**n == name);
+            let is_noted = |names: &RefCell<Vec<Rc<str>>>| names.borrow().iter().any(|n| &**n == name);
+            return !is_noted(&s.lent) && !is_noted(&s.loans);
         }
         scope = s.parent.as_deref();
     }
@@ -3151,6 +3212,12 @@ fn is_local(name: &str, env: &Option<Env>) -> bool {
 /// field), rather than making one.
 pub fn is_place(expr: &Expr) -> bool {
     matches!(expr, Expr::Var(_) | Expr::Field(..) | Expr::Index(..))
+}
+
+/// Whether what `expr` gives stays in a place, so that code which only looks
+/// at it does not drop it: not a value or a loan made for that code.
+pub fn stays(expr: &At<Expr>) -> bool {
+    is_place(expr) && !expr.is_lent()
 }
 
 // Tasks.

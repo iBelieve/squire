@@ -135,7 +135,7 @@ use crate::ast::{Block, Constant, StmtKind, WHY_MISSING};
 use crate::check::{Checker, Kind, same_param};
 use crate::diag::{Diagnostic, Kind as DiagKind};
 use crate::front::{self, Refusal};
-use crate::interp::{Flow, Host, Interp, PrintFn, is_place};
+use crate::interp::{Flow, Host, Interp, PrintFn, stays};
 use crate::lexer::Pos;
 use crate::package::{Faked, Read, Source};
 use crate::parser::parse;
@@ -1982,7 +1982,7 @@ impl Module {
             for stmt in &program.stmts {
                 let value = self.interp.run_top(stmt).map_err(|e| e.report(true))?;
                 // A resource made and not kept ends here, as in the REPL.
-                let made = matches!(&stmt.kind, StmtKind::Expr(expr) if !is_place(expr));
+                let made = matches!(&stmt.kind, StmtKind::Expr(expr) if !stays(expr));
                 self.interp.finish_value(made.then_some(value))?;
             }
             // Globals given new values drop what they held.

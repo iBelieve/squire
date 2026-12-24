@@ -330,7 +330,7 @@ pub fn Checker.gives_no_loan(self, body: List<Stmt>, ty: Ty) -> Result<Nil, Str>
 
 fn Checker.not_said_lent(self, value: Expr) -> Str {
     match value.variable() {
-        Some(name) => lent_error(name),
+        Some(name) => match self.local(name) { Some((_, local)) => local.lent_error(name), None => lent_error(name) },
         None => "what {value.lender()} gives is lent, so this function cannot give it away: lend it on, with a result that is lent: -> lent ...",
     }
 }
@@ -495,19 +495,18 @@ pub fn Checker.can_be_lent(self, ty: Ty) -> Result<Nil, Str> {
         return Err("an Iter is never lent: it is used once, where it is made")
     }
     if !self.is_affine(known) && !known.any(fn(part) { part is .Param(_) | .Var(_) }) {
-        return Err("a {self.shown(known)} holds no resource, so there is nothing to lend: leave out lent")
+        return Err("{self.shown(known)} holds no resource, so there is nothing to lend: leave out lent")
     }
     Ok(nil)
 }
 
 /// That the place at `changed` cannot be `how` (moved, say) while its resources are lent.
 pub fn LentPlace.problem(self, changed: Place, how: Str) -> Str {
-    let what = if changed == self.place { "it" } else { changed.shown() }
     if self.by_let {
-        return "{self.to} is lent from {self.place.shown()} until its block ends, so {what} cannot be {how} before that"
+        return "{self.to} is lent from {self.place.shown()} until its block ends, so {changed.shown()} cannot be {how} before that"
     }
-    if self.by_call {
-        return "{self.place.shown()} is lent to {self.to}, so {what} cannot be {how} in it"
-    }
-    "{self.place.shown()} is lent to {self.to}, so it cannot be {how} in it"
+    // What a call lent could be any in the place; else, what is in it cannot change without it.
+    let is_around = changed.overlaps(self.place) && changed.fields.len() < self.place.fields.len()
+    let what = if (changed != self.place && self.by_call) || is_around { changed.shown() } else { "it" }
+    "{self.place.shown()} is lent to {self.to}, so {what} cannot be {how} in it"
 }

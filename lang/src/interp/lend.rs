@@ -21,22 +21,10 @@ const WALKED: &str = "the list cannot change while a loop walks it";
 #[derive(Default)]
 pub(super) struct Lent(Vec<Value>);
 
-/// The count of how often `value`, a resource or a list of them, is lent.
-fn count(value: &Value) -> &std::cell::Cell<u32> {
-    match value {
-        Value::Object(object) => &object.lent,
-        Value::List(list) => &list.lent,
-        _ => unreachable!("only resources and lists of them are lent"),
-    }
-}
-
 /// Whether something uses `value`, a resource or a list of them.
 pub(super) fn is_used(value: &Value) -> bool {
-    match value {
-        Value::Object(object) => object.lent.get() > 0,
-        Value::List(list) => list.lent.get() > 0 || list.walkers.get() > 0,
-        _ => false,
-    }
+    let is_walked = matches!(value, Value::List(list) if list.walkers.get() > 0);
+    is_walked || value.uses().is_some_and(|uses| uses.get() > 0)
 }
 
 impl Lent {
@@ -45,12 +33,12 @@ impl Lent {
     fn add(&mut self, value: &Value) {
         let mut stack = vec![value.clone()];
         while let Some(value) = stack.pop() {
+            if let Some(uses) = value.uses() {
+                uses.set(uses.get() + 1);
+                self.0.push(value);
+                continue;
+            }
             match &value {
-                Value::Object(_) | Value::List(_) if value.holds_resource() => {
-                    let count = count(&value);
-                    count.set(count.get() + 1);
-                    self.0.push(value);
-                }
                 Value::Case(_, Some(held)) if held.holds_resource() => stack.push(held.value().clone()),
                 Value::Record(record) if record.owns => {
                     stack.extend(record.fields.iter().map(|(_, value)| value.clone()));
@@ -69,9 +57,8 @@ impl Lent {
 
 impl Drop for Lent {
     fn drop(&mut self) {
-        for value in &self.0 {
-            let count = count(value);
-            count.set(count.get() - 1);
+        for uses in self.0.iter().filter_map(Value::uses) {
+            uses.set(uses.get() - 1);
         }
     }
 }

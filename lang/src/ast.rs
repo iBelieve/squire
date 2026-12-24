@@ -79,6 +79,16 @@ impl<T> At<T> {
         self.note.as_ref().is_some_and(|note| note.changes)
     }
 
+    /// Whether the resources in its value are lent.
+    pub fn is_lent(&self) -> bool {
+        self.note.as_ref().is_some_and(|note| note.lent)
+    }
+
+    /// Whether it only names what is lent.
+    pub fn borrows(&self) -> bool {
+        self.note.as_ref().is_some_and(|note| note.borrows)
+    }
+
     /// The type of a checked expression.
     pub fn ty(&self) -> &Ty {
         self.known_ty().expect("the checker has seen it")
