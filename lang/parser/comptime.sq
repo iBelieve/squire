@@ -1,0 +1,552 @@
+// Comptime type parameters. `fn show<comptime T>(x: T) -> Str` has a copy for each
+// type that code calls it with: its code with that type for T, where `T.name` is the
+// type's name, `comptime for f in T.fields { ... }` is the loop's body once for each
+// field of a record or a class, `f.name` is the field's name and `x.field(f)` the
+// field itself. A copy is a function like any other, and is checked as one; the calls
+// call it. The function itself is checked only by its signature, and the rest of the
+// compiler sees only its copies.
+use @/changes/Input
+use @/checker/Checker
+use @/lexer/Pos
+use @/notes/{Filled, FunctionNote, Note}
+use @/tree/{Arg, Arm, CaseName, Claim, Expr, ExprKind, FieldPattern, FieldValue, Function, Generic, Maker, Name, Needed, Param, Part, Pattern, Stmt, StmtKind, Type}
+use @/types/{NEVER, Ty}
+use @/walk/calls
+
+/// A call of a function with a comptime type parameter, `of`: the name it calls it
+/// by, which its copy's is then, and what the checker notes about the call.
+pub record ComptimeCall { of: Str, name: Name, note: Note, at: Pos }
+
+/// What the checker knows of the functions with a comptime type parameter.
+pub class Comptime {
+    /// Each by its name, with the statement that defines it: those of earlier inputs at
+    /// the REPL's prompt too.
+    var fns: Map<Str, (Function, Stmt)>,
+    /// The places of those that the input defines, in its program.
+    var places: Map<Str, Int>,
+    /// The calls of them that have no copy yet.
+    var calls: List<ComptimeCall>,
+    /// The name of each copy, by the function's and its types'.
+    var made: Map<Str, Str>,
+    /// The place of the function that each copy is made from, if the input defines it, in
+    /// the order the copies follow the program.
+    var origins: List<Option<Int>>,
+    /// The name of each copy, in that order.
+    var copies: List<Str>,
+    /// Those that some code calls.
+    var called: Set<Str>,
+    /// Those that the code of another of them calls, which is copied only where that is called.
+    var named: Set<Str>,
+    /// Whether the input is a program's files, which call each that is not `pub`.
+    var in_files: Bool,
+}
+
+pub fn Comptime.new() -> Comptime { Comptime { fns: Map(), places: Map(), calls: [], made: Map(), origins: [], copies: [], called: Set(), named: Set(), in_files: false } }
+
+/// How deep in each other the types of a copy can be: a function that calls itself
+/// with a larger type each time would have no end of copies.
+let DEEPEST = 12
+
+/// Whether it has a comptime type parameter.
+pub fn Function.is_comptime(self) -> Bool { self.generics.iter().any(fn(g) { g.comptime }) }
+
+/// Whether it defines a function with a comptime type parameter.
+pub fn Stmt.is_comptime_fn(self) -> Bool { match self.kind { .Fn(def) => def.is_comptime(), _ => false } }
+
+/// Note the program's functions with comptime type parameters. Each stays in the
+/// program by its signature only: its code is checked in its copies.
+pub fn Checker.note_comptime(self, input: Input) {
+    let fresh = Comptime.new()
+    fresh.fns = take(self.comptime.fns)
+    fresh.in_files = self.comptime.in_files
+    self.comptime = fresh
+    for i in 0..input.program.len() {
+        let stmt = input.program[i]
+        let .Fn(def) = stmt.kind else {
+            self.not_comptime_now(stmt.kind)
+            continue
+        }
+        if !def.is_comptime() {
+            self.not_comptime_now(stmt.kind)
+            continue
+        }
+        for callee in calls(def.body) {
+            if callee != def.title() {
+                self.comptime.named.insert(callee)
+            }
+        }
+        self.comptime.fns.insert(def.title(), (def, stmt))
+        self.comptime.places.insert(def.title(), i)
+        input.program[i] = Stmt { kind: .Fn(Function { body: [], ..def }), ..stmt }
+    }
+}
+
+/// At the REPL's prompt, forget what an earlier input defined with a comptime parameter,
+/// if this statement defines its name again.
+fn Checker.not_comptime_now(self, kind: StmtKind) {
+    for name in kind.defined() {
+        let _ = self.comptime.fns.remove(name)
+    }
+}
+
+/// Note the call of `name`, if it is of a function with a comptime type parameter: it
+/// calls a copy, once what its types are is known.
+pub fn Checker.note_comptime_call(self, name: Name, note: Note, at: Pos) {
+    if !self.is_trial && self.local(name.means) is None && self.comptime.fns.contains_key(name.means) {
+        self.comptime.calls.push(ComptimeCall { of: name.means, name, note, at })
+    }
+}
+
+/// Fail if code uses the function `name` as a value, and it has a comptime type
+/// parameter.
+pub fn Checker.not_comptime_value(self, name: Str) -> Result<Nil, Str> {
+    if self.local(name) is None && self.comptime.fns.contains_key(name) {
+        return Err("{name} has a copy for each type that it is called with, so code can only call it: write fn(x) {{ {name}(x) }} for a function that does")
+    }
+    Ok(nil)
+}
+
+/// A new copy of a function with a comptime type parameter, and whether a `comptime for`
+/// in it has no fields to go over.
+pub record Copy { stmt: Stmt, fieldless: Bool }
+
+/// A copy of the function, for its call `call`: the copy's name, and the copy if it
+/// is new.
+pub fn Checker.copy_for(self, call: ComptimeCall) -> Result<(Str, Option<Copy>), Str> {
+    let (def, origin) = self.comptime.fns[call.of]
+    self.comptime.called.insert(call.of)
+    let Some(filled) = call.note.filled else { return Err("the types of this call of {call.of} are not known") }
+    var types: Map<Str, Ty> = Map()
+    var kept: List<Ty> = []
+    for (generic, given) in def.generics.iter().zip(filled.type_args) {
+        let ty = self.unknowns.settled(given)
+        if generic.comptime {
+            types.insert(generic.name, self.known_type(of: call.of, param: generic.name, ty)?)
+        } else {
+            kept.push(ty)
+        }
+    }
+    if types.len() == 0 {
+        return Err("the types of this call of {call.of} are not known")
+    }
+    call.note.filled = Some(Filled { type_args: kept, ..filled })
+    let comptime = def.generics.iter().filter(fn(g) { g.comptime }).map(fn(g) { types[g.name] }).to_list()
+    let key = "{call.of} for {comptime.iter().map(fn(ty) { ty.shown() }).to_list().join(", ")}"
+    if let Some(made) = self.comptime.made.get(key) {
+        return Ok((made, None))
+    }
+    let name = self.copy_name(call.of, comptime)
+    let place = self.comptime.places.get(call.of)
+    let copier = Copier { types, fields: Map(), checker: self, wrong: None, fieldless: false, at: Pos { line: 1, col: 1 }, loops: None, elsewhere: place is None }
+    let made = copier.function(def)
+    if let Some((at, message)) = copier.wrong {
+        self.at = at
+        return Err(message)
+    }
+    let Some(original) = def.name else { return Err("{call.of} has no name") }
+    let copy = Function { name: Some(Name { text: original.text, means: name }), ..made }
+    self.comptime.made.insert(key, name)
+    self.comptime.origins.push(place)
+    self.comptime.copies.push(name)
+    let stmt = Stmt { kind: .Fn(copy), public: false, comptime: false, ..origin }
+    Ok((name, Some(Copy { stmt, fieldless: copier.fieldless })))
+}
+
+/// The name of the copy of `of` for `types`, which no global has yet.
+fn Checker.copy_name(self, of: Str, types: List<Ty>) -> Str {
+    let name = "{of} for {types.iter().map(fn(ty) { without_modules(self.shown(ty)) }).to_list().join(", ")}"
+    var tried = name
+    var n = 1
+    while self.known.globals.contains_key(tried) {
+        n += 1
+        tried = "{name} ({n})"
+    }
+    tried
+}
+
+/// `ty`, if a copy can be made for it: it is known, and is no type parameter.
+fn Checker.known_type(self, of: Str, param: Str, ty: Ty) -> Result<Ty, Str> {
+    if ty.has_vars() {
+        return Err("{of} has a copy for each type that {param} is, and here what {param} is is not known: give the argument a type")
+    }
+    if depth(ty) > DEEPEST {
+        return Err("{of} has a copy for each type that {param} is, and here {param} is more than {DEEPEST} types deep: does {of} call itself with a larger type each time?")
+    }
+    if ty.any(fn(one) { one is .Fn { .. } }) {
+        return Err("{of} has a copy for each type that {param} is, and here {param} is or holds a function type, which it cannot be (not yet)")
+    }
+    if ty.any(fn(one) { one is .Param(_) }) {
+        return Err("{of} has a copy for each type that {param} is, and here {param} is a type parameter of the function that calls it: make that one comptime too")
+    }
+    Ok(ty)
+}
+
+/// How many types deep it is: `List<(Int, Str)>` is 3.
+pub fn depth(ty: Ty) -> Int { 1 + ty.parts().iter().map(fn(part) { depth(part) }).reduce(0, fn(a, b) { max(a, b) }) }
+
+/// Fail if a copy of a function of an earlier input, at the REPL's prompt, can suspend: its
+/// calls were checked as the function's, which was worked out from no code then.
+pub fn Checker.copies_of_before_wait(self) -> Result<Nil, Str> {
+    for (copy, origin) in self.comptime.copies.iter().zip(self.comptime.origins) {
+        let Some(found) = self.unknowns.effects.solved_function(copy) else { continue }
+        if origin is None && (found.always is Some(_) || found.deps.len() > 0) {
+            return Err("{copy} can suspend, and its function is of an earlier input, so its calls here were checked as if it did not (not yet): define it again in this input")
+        }
+    }
+    Ok(nil)
+}
+
+/// Fail if a program's function with a comptime type parameter that is not `pub` has
+/// no calls: its code is checked only in its copies. At the REPL's prompt, a later input
+/// can call it.
+pub fn Checker.comptime_called(self, input: Input) -> Result<Nil, Str> {
+    if !self.comptime.in_files {
+        return Ok(nil)
+    }
+    for (name, place) in self.comptime.places.iter() {
+        let stmt = input.program[place]
+        if !stmt.public && !self.comptime.called.contains(name) && !self.comptime.named.contains(name) {
+            self.at = stmt.at
+            return Err("nothing calls {name}, and its code is checked for each type that it is called with: call it, or remove it")
+        }
+    }
+    Ok(nil)
+}
+
+/// The text with the module of each name in it left out: `geometry/Point` is `Point`.
+pub fn without_modules(text: Str) -> Str {
+    let kept = StrBuilder.new()
+    var word = StrBuilder.new()
+    for c in text.chars() {
+        if c == '/' {
+            word = StrBuilder.new()
+        } else if c.is_ascii_alphanumeric() || c == '_' {
+            word.push_char(c)
+        } else {
+            kept.push(word.to_str())
+            word = StrBuilder.new()
+            kept.push_char(c)
+        }
+    }
+    kept.push(word.to_str())
+    kept.to_str()
+}
+
+/// How code writes the type.
+fn written(ty: Ty) -> Type {
+    let all = fn(types: List<Ty>) { types.iter().map(fn(one) { written(one) }).to_list() }
+    match ty {
+        .List(item) => .Named { name: Name.of("List"), args: [written(item)] },
+        .Iter { item, .. } => .Named { name: Name.of("Iter"), args: [written(item)] },
+        .Tuple(parts) => .Tuple(all(parts)),
+        .Fn { params, ret, eff } => .Fn { params: all(params), ret: Some(written(ret)), is_sync: eff == NEVER },
+        .Named { name, args } => .Named { name: Name.of(name), args: all(args) },
+        _ => .Named { name: Name.of(ty.shown()), args: [] },
+    }
+}
+
+/// Makes the code of a copy: the same as the function's, with new notes and names.
+class Copier {
+    /// The comptime type parameters, and what each is in this copy.
+    types: Map<Str, Ty>,
+    /// The field that each `comptime for` around the code is at, by its variable.
+    var fields: Map<Str, Str>,
+    checker: Checker,
+    /// The first thing found wrong, and where.
+    var wrong: Option<(Pos, Str)>,
+    /// Whether a `comptime for` in it has no fields to go over.
+    var fieldless: Bool,
+    /// Where the statement being copied is.
+    var at: Pos,
+    /// How many loops are around the code inside the innermost `comptime for`, or None
+    /// outside any.
+    var loops: Option<Int>,
+    /// Whether the function is in an earlier input than its copy, whose source holds
+    /// none of its code.
+    elsewhere: Bool,
+}
+
+fn Copier.fail(self, at: Pos, message: Str) -> ExprKind {
+    if self.wrong is None {
+        self.wrong = Some((at, message))
+    }
+    .Nil
+}
+
+fn fresh(name: Name) -> Name { Name { text: name.text, means: name.means } }
+
+fn Copier.function(self, def: Function) -> Function {
+    for param in def.params {
+        self.binds(param.name)
+    }
+    // A `break` in a closure is of a loop in the closure.
+    let outside = self.loops
+    self.loops = None
+    let body = self.stmts(def.body)
+    self.loops = outside
+    Function {
+        name: def.name.map(fn(name) { fresh(name) }),
+        receiver: self.optional_type(def.receiver),
+        generics: def.generics.iter().filter(fn(g) { !self.types.contains_key(g.name) }).map(fn(g) { Generic { traits: g.traits.iter().map(fn(t) { fresh(t) }).to_list(), ..g } }).to_list(),
+        params: def.params.iter().map(fn(p) { Param { ty: self.optional_type(p.ty), default: self.optional(p.default), ..p } }).to_list(),
+        ret: self.optional_type(def.ret),
+        requires: def.requires.iter().map(fn(r) { Needed { at: r.at, name: fresh(r.name) } }).to_list(),
+        body,
+        note: FunctionNote.new(),
+        start: if self.elsewhere { 0 } else { def.start },
+        end: if self.elsewhere { 0 } else { def.end },
+        ..def
+    }
+}
+
+fn Copier.stmts(self, stmts: List<Stmt>) -> List<Stmt> {
+    stmts.iter().map(fn(s) {
+        self.at = s.at
+        Stmt { kind: self.stmt(s.kind), ..s }
+    }).to_list()
+}
+
+/// Fail if code inside a `comptime for` names something else as its variable is named.
+fn Copier.binds(self, name: Str) {
+    if self.fields.contains_key(name) {
+        let _ = self.fail(self.at, "{name} is the field that comptime for gives here, so code inside it cannot name something else {name}")
+    }
+}
+
+/// The body of a loop, copied: a `break` or `continue` in it is the loop's, not that of
+/// a `comptime for` around it.
+fn Copier.loop_body(self, body: List<Stmt>) -> List<Stmt> {
+    let outside = self.loops
+    self.loops = outside.map(fn(n) { n + 1 })
+    let copied = self.stmts(body)
+    self.loops = outside
+    copied
+}
+
+/// Fail if a `break` or `continue` would leave the code that a `comptime for` gives each field.
+fn Copier.leaves(self, word: Str) {
+    if self.loops == Some(0) {
+        let _ = self.fail(self.at, "a {word} inside a comptime for is not of a loop, as comptime for gives each field its own copy of the code (not yet): use an if around the rest")
+    }
+}
+
+fn Copier.stmt(self, kind: StmtKind) -> StmtKind {
+    match kind {
+        .Let { name, ty, value, mutable } => {
+            self.binds(name.text)
+            .Let { name: fresh(name), ty: self.optional_type(ty), value: self.expr(value), mutable }
+        }
+        .Break => {
+            self.leaves("break")
+            kind
+        }
+        .Continue => {
+            self.leaves("continue")
+            kind
+        }
+        .Unpack { pattern, value } => .Unpack { pattern: self.pattern(pattern), value: self.expr(value) },
+        .LetElse { at, pattern, value, otherwise } => .LetElse { at, pattern: self.pattern(pattern), value: self.expr(value), otherwise: self.stmts(otherwise) },
+        .Fn(def) => .Fn(self.function(def)),
+        .Assign { target, op, value } => .Assign { target: self.expr(target), op, value: self.expr(value) },
+        .Return(value) => .Return(self.optional(value)),
+        .Yield(value) => .Yield(self.expr(value)),
+        .Expr(value) => .Expr(self.expr(value)),
+        .Contract(claim) => .Contract(Claim { condition: self.expr(claim.condition), shown: self.field_values(claim.shown), ..claim }),
+        .Test { name, at, body } => .Test { name, at, body: self.stmts(body) },
+        _ => kind,
+    }
+}
+
+fn Copier.optional(self, expr: Option<Expr>) -> Option<Expr> { expr.map(fn(e) { self.expr(e) }) }
+
+fn Copier.exprs(self, exprs: List<Expr>) -> List<Expr> { exprs.iter().map(fn(e) { self.expr(e) }).to_list() }
+
+fn Copier.expr(self, expr: Expr) -> Expr { Expr.of(expr.at, self.expr_kind(expr.at, expr.kind)) }
+
+fn Copier.expr_kind(self, at: Pos, kind: ExprKind) -> ExprKind {
+    match kind {
+        .List(items) => .List(self.exprs(items)),
+        .Tuple(items) => .Tuple(self.exprs(items)),
+        .Var(name) => self.variable(at, name),
+        .Argument(name) => self.argument(at, name),
+        .Case(case) => .Case(fresh_case(case)),
+        .Not(e) => .Not(self.expr(e)),
+        .Negative(e) => .Negative(self.expr(e)),
+        .Await(e) => .Await(self.expr(e)),
+        .Try(e) => .Try(self.expr(e)),
+        .Available(needed) => .Available(Needed { at: needed.at, name: fresh(needed.name) }),
+        .Binary { op, left, right } => .Binary { op, left: self.expr(left), right: self.expr(right) },
+        .Call { callee, args } => .Call { callee: self.expr(callee), args: self.args(args) },
+        .Method { base, name, args } => self.method(base, name, args),
+        .Index { base, index } => .Index { base: self.expr(base), index: self.expr(index) },
+        .Field { base, name } => self.field(at, base, name),
+        .Block(body) => .Block(self.stmts(body)),
+        .Body(body) => .Body(self.stmts(body)),
+        .If { cond, then, otherwise } => .If { cond: self.expr(cond), then: self.stmts(then), otherwise: self.optional(otherwise) },
+        .While { cond, body } => .While { cond: self.expr(cond), body: self.loop_body(body) },
+        .WhileLet { at: pattern_at, pattern, value, body } => .WhileLet { at: pattern_at, pattern: self.pattern(pattern), value: self.expr(value), body: self.loop_body(body) },
+        .For { name, items, body, comptime: true } => self.unrolled(at, name, items, body),
+        .For { name, items, body, .. } => {
+            self.binds(name)
+            .For { name, items: self.expr(items), body: self.loop_body(body), comptime: false }
+        }
+        .Fn(def) => .Fn(self.function(def)),
+        .Interp(parts) => .Interp(parts.iter().map(fn(p) { match p { .Code(e) => Part.Code(self.expr(e)), .Text(_) => p } }).to_list()),
+        .Record { maker, fields, base } => .Record { maker: self.maker(maker), fields: self.field_values(fields), base: self.optional(base) },
+        .Match { subject, arms, form } => .Match { subject: self.expr(subject), arms: arms.iter().map(fn(a) { self.arm(a) }).to_list(), form },
+        _ => kind,
+    }
+}
+
+fn Copier.args(self, args: List<Arg>) -> List<Arg> { args.iter().map(fn(a) { Arg { name: a.name, value: self.expr(a.value) } }).to_list() }
+
+fn Copier.field_values(self, fields: List<FieldValue>) -> List<FieldValue> {
+    fields.iter().map(fn(f) { FieldValue { name: f.name, value: self.expr(f.value) } }).to_list()
+}
+
+fn Copier.arm(self, arm: Arm) -> Arm { Arm { at: arm.at, pattern: self.pattern(arm.pattern), guard: self.optional(arm.guard), body: self.expr(arm.body) } }
+
+fn fresh_case(case: CaseName) -> CaseName { CaseName { owner: fresh(case.owner), ..case } }
+
+fn Copier.maker(self, maker: Maker) -> Maker {
+    match maker {
+        .Record(name) => .Record(self.type_name(name)),
+        .Case(case) => .Case(fresh_case(case)),
+    }
+}
+
+/// The name of a type in the code: a comptime type parameter's is its type's in a
+/// copy, `T { ... }` making a record of it.
+fn Copier.type_name(self, name: Name) -> Name {
+    match self.types.get(name.text) {
+        Some(.Named { name: of, .. }) => Name.of(of),
+        _ => fresh(name),
+    }
+}
+
+fn Copier.pattern(self, pattern: Pattern) -> Pattern {
+    let all = fn(patterns: List<Pattern>) { patterns.iter().map(fn(p) { self.pattern(p) }).to_list() }
+    match pattern {
+        .Bind(name) => {
+            self.binds(name.text)
+            .Bind(fresh(name))
+        }
+        .Case { case, inner } => .Case { case: fresh_case(case), inner: inner.map(fn(p) { self.pattern(p) }) },
+        .Fields { maker, fields, rest } =>
+            .Fields { maker: self.maker(maker), fields: fields.iter().map(fn(f) { FieldPattern { name: f.name, pattern: self.pattern(f.pattern) } }).to_list(), rest },
+        .Const(name) => .Const(fresh(name)),
+        .Tuple(parts) => .Tuple(all(parts)),
+        .Or(either) => .Or(all(either)),
+        _ => pattern,
+    }
+}
+
+fn Copier.optional_type(self, ty: Option<Type>) -> Option<Type> { ty.map(fn(t) { self.ty(t) }) }
+
+fn Copier.ty(self, ty: Type) -> Type {
+    let all = fn(types: List<Type>) { types.iter().map(fn(t) { self.ty(t) }).to_list() }
+    match ty {
+        .Named { name, args } => match self.types.get(name.text) {
+            Some(given) => written(given),
+            None => .Named { name: fresh(name), args: all(args) },
+        },
+        .Fn { params, ret, is_sync } => .Fn { params: all(params), ret: self.optional_type(ret), is_sync },
+        .Tuple(parts) => .Tuple(all(parts)),
+    }
+}
+
+// What a comptime type parameter gives.
+
+fn Copier.variable(self, at: Pos, name: Name) -> ExprKind {
+    // By how the code writes it: in a module, a type of its own of that name is the
+    // parameter here.
+    let text = name.text
+    if self.types.contains_key(text) {
+        return self.fail(at, "{text} is a type: what code can use of it is {text}.name, and {text}.fields in a comptime for")
+    }
+    if self.fields.contains_key(text) {
+        return self.fail(at, "{text} is a field, as comptime for gives it: use {text}.name, or x.field({text}) for the field of x")
+    }
+    .Var(fresh(name))
+}
+
+fn Copier.argument(self, at: Pos, name: Name) -> ExprKind {
+    match self.variable(at, name) {
+        .Var(copy) => .Argument(copy),
+        other => other,
+    }
+}
+
+/// `T.name`, `f.name`, or another field.
+fn Copier.field(self, at: Pos, base: Expr, name: Str) -> ExprKind {
+    let .Var(of) = base.kind else { return .Field { base: self.expr(base), name } }
+    if let Some(ty) = self.types.get(of.text) {
+        return match name {
+            "name" => .Str(without_modules(self.checker.shown(ty))),
+            "fields" => self.fail(at, "{of.text}.fields are for a comptime for: comptime for f in {of.text}.fields {{ ... }}"),
+            _ => self.fail(at, "a type gives {of.text}.name, and {of.text}.fields in a comptime for, not {of.text}.{name}"),
+        }
+    }
+    if let Some(field) = self.fields.get(of.text) {
+        return if name == "name" { .Str(field) } else { self.fail(at, "a field that comptime for gives has {of.text}.name, not {of.text}.{name}") }
+    }
+    .Field { base: self.expr(base), name }
+}
+
+/// `x.field(f)` is the field that `f` is at; other methods are as they are.
+fn Copier.method(self, base: Expr, name: Str, args: List<Arg>) -> ExprKind {
+    if let (true, Some(Arg { name: None, value: Expr { kind: .Var(f), .. } })) = (name == "field" && args.len() == 1, args.first()) {
+        if let Some(field) = self.fields.get(f.text) {
+            return .Field { base: self.expr(base), name: field }
+        }
+    }
+    .Method { base: self.expr(base), name, args: self.args(args) }
+}
+
+/// `comptime for name in T.fields { body }`: the body once for each field, in a block of its own.
+fn Copier.unrolled(self, at: Pos, name: Str, items: Expr, body: List<Stmt>) -> ExprKind {
+    let Some(fields) = self.fields_of(items) else { return .Nil }
+    if fields.len() == 0 {
+        self.fieldless = true
+    }
+    self.binds(name)
+    let outside = self.loops
+    self.loops = Some(0)
+    var stmts: List<Stmt> = []
+    for field in fields {
+        self.fields.insert(name, field)
+        stmts.push(Stmt { at, end: at.line, public: false, kind: .Expr(Expr.of(at, .Block(self.stmts(body)))) })
+    }
+    self.loops = outside
+    let _ = self.fields.remove(name)
+    stmts.push(Stmt { at, end: at.line, public: false, kind: .Expr(Expr.of(at, .Nil)) })
+    .Block(stmts)
+}
+
+/// The names of the fields of `T`, for `T.fields`.
+fn Copier.fields_of(self, items: Expr) -> Option<List<Str>> {
+    let wanted = "a comptime for goes over the fields of a comptime type parameter: comptime for f in T.fields {{ ... }}"
+    let .Field { base: Expr { kind: .Var(of), .. }, name: "fields" } = items.kind else {
+        let _ = self.fail(items.at, wanted)
+        return None
+    }
+    let Some(ty) = self.types.get(of.text) else {
+        let _ = self.fail(items.at, wanted)
+        return None
+    }
+    let shown = without_modules(self.checker.shown(ty))
+    let found = match ty { .Named { name, .. } => self.checker.known.types.get(name), _ => None }
+    match found {
+        Some(info) => match info.body {
+            .Record(fields) => Some(fields.iter().map(fn(f) { f.0 }).to_list()),
+            _ => {
+                let _ = self.fail(items.at, "{of.text} is {shown} here, which has no fields: only a record's or a class's are known (not yet an enum's cases)")
+                None
+            }
+        },
+        None => {
+            let _ = self.fail(items.at, "{of.text} is {shown} here, which has no fields: only a record's or a class's are known")
+            None
+        }
+    }
+}

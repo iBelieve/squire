@@ -10,9 +10,9 @@ package squire:storage@0.1.0;
 /// Folder or a File is granting them that folder or file.
 ///
 /// A file keeps the versions saved to it: saving adds a version, and an old
-/// one can be read or made the newest again. The newest 20 stay, and the last
-/// one of each day (UTC) before those. Contents are checked against their
-/// hash when they are read.
+/// one can be read or made the newest again (`File.history`). The newest 20
+/// stay, and the last one of each day (UTC) before those. Contents are checked
+/// against their hash when they are read.
 ///
 /// A file can be of any size, so its contents come and go as streams. For
 /// small ones, `read_all` and `write_all` are less work.
@@ -150,15 +150,21 @@ interface files {
     /// Save `data`, at most 1 MiB, as its newest version, and return its
     /// number.
     write-all: func(data: list<u8>) -> result<u32, string>;
-    /// The versions that were kept, oldest first.
+    /// Its versions; None if it keeps none, as it is unversioned.
+    history: func() -> result<option<history>, string>;
+    /// Its labels, such as "private" for the user's content.
+    labels: func() -> result<list<string>, string>;
+  }
+
+  /// The versions of a file.
+  resource history {
+    /// Those that were kept, oldest first.
     versions: func() -> result<list<version>, string>;
-    /// The contents of version `number`, as `read` gives them.
-    read-version: async func(number: u32) -> result<tuple<stream<u8>, future<result<_, string>>>, string>;
+    /// The contents of version `number`, as `File.read` gives them.
+    read: async func(number: u32) -> result<tuple<stream<u8>, future<result<_, string>>>, string>;
     /// Make version `number` the newest again, as a new version, and return
     /// the new version's number.
     revert: func(number: u32) -> result<u32, string>;
-    /// Its labels, such as "private" for the user's content.
-    labels: func() -> result<list<string>, string>;
   }
 
   /// A file without versions, which changes in place, for a database: one

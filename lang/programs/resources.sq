@@ -31,8 +31,7 @@ print("shown {make("s")}")
 drop(1)
 ---
 // A resource's own drop runs first, then its fields', the last first. A
-// replaced field drops when the function (or statement) replacing it
-// ends: it may still be lent until then.
+// replaced field drops at once, as nothing uses it.
 resource File { name: Str }
 fn File.drop(self) { print("closing {self.name}") }
 resource Pair { a: File, var b: File }

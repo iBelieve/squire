@@ -1,11 +1,11 @@
 //! Values, and how they print.
 
 use crate::ast::{CaseName, FnDef};
-use crate::interp::{Env, Writer};
+use crate::interp::{Env, Made, Writer};
 use crate::package::{case_name, own_name};
 use crate::text;
 use crate::types::Width;
-use std::cell::{RefCell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::rc::Rc;
@@ -77,8 +77,13 @@ pub enum Value {
 pub struct IterCall {
     /// The type parameters (as bits) of `f` that stand for resources.
     pub resources: u64,
+    /// Whether something else owns its items, which it only lends.
+    pub lends: bool,
     pub f: Value,
     pub args: RefCell<Option<Vec<Value>>>,
+    /// The resources that the calls that made it use, until the loop or the
+    /// call that uses it takes them, to give up when it is done.
+    pub made: RefCell<Made>,
 }
 
 /// A record's or object's fields, named, in the order its type defines
@@ -116,23 +121,14 @@ pub struct List {
     /// Other lists can have the same items: the first to change copies them.
     pub items: RefCell<Rc<Vec<Value>>>,
     pub owns: bool,
-    /// How many loops are walking the list: while any is, it cannot
-    /// change, so loops need not copy it.
-    pub walkers: std::cell::Cell<u32>,
+    /// How many loops are walking the list where it is (see
+    /// [`crate::interp`]'s `lend`).
+    pub walkers: Cell<u32>,
+    /// How many times it is lent now, if it is of resources.
+    pub lent: Cell<u32>,
 }
 
-/// What a list that cannot change says when something tries.
-pub const WALKED: &str = "the list cannot change while a loop walks it";
-
 impl List {
-    /// Fail if a loop is walking the list.
-    pub fn changeable(&self) -> Result<(), String> {
-        match self.walkers.get() {
-            0 => Ok(()),
-            _ => Err(WALKED.into()),
-        }
-    }
-
     /// The items, to change: this list's alone.
     pub fn change(&self) -> RefMut<'_, Vec<Value>> {
         let mut items = self.items.borrow_mut();
@@ -179,6 +175,8 @@ pub struct Object {
     /// For a generic resource, its type parameters (as bits) that stand
     /// for resources, for its `drop`.
     pub resources: u64,
+    /// How many times it is lent now (see [`crate::interp`]'s `lend`).
+    pub lent: Cell<u32>,
 }
 
 impl Object {
@@ -401,6 +399,7 @@ impl Value {
                 items: RefCell::new(list.borrow().clone()),
                 owns: false,
                 walkers: Default::default(),
+                lent: Default::default(),
             })),
             Value::Bytes(bytes) => Value::Bytes(Rc::new(RefCell::new(bytes.borrow().clone()))),
             Value::Object(object) if matches!(&*object.name, "Map" | "Set") => {
@@ -410,6 +409,7 @@ impl Value {
                     fields: RefCell::new(fields.iter().map(|(f, v)| (f.clone(), v.second_name())).collect()),
                     resource: object.resource,
                     resources: object.resources,
+                    lent: Default::default(),
                 }))
             }
             value => value.clone(),
@@ -435,6 +435,7 @@ impl Value {
                 ),
                 resource: false,
                 resources: 0,
+                lent: Default::default(),
             })),
             Value::Int(_) => Value::Int(0),
             _ => Value::Case("Option.None".into(), None),
@@ -477,6 +478,7 @@ impl Value {
             items: RefCell::new(Rc::new(items)),
             owns,
             walkers: Default::default(),
+            lent: Default::default(),
         }))
     }
 
@@ -821,7 +823,14 @@ impl Entries {
         let mut number = node(0) as usize;
         while number != 0 {
             let i = number - 1;
-            let order = compare(key, &self.keys.borrow()[i], Floats::Placed, comparing.work);
+            let order = compare(
+                key,
+                &self.keys.borrow()[i],
+                Floats::Placed,
+                &by_name,
+                comparing.work,
+            )
+            .map_err(Stopped::TooMuch)?;
             number = match order {
                 Some(Ordering::Less) => (node(number) & BEFORE) as usize,
                 Some(Ordering::Equal) if self.hash(i) >= 0 => return Ok(Some(i)),
@@ -907,10 +916,12 @@ pub fn hash_bytes(hash: u64, bytes: &[u8]) -> u64 {
 /// The hash of `value`, whose type has `Hash`: the same for equal
 /// values. `work` counts what it looked at.
 pub fn hash(value: &Value, work: &mut usize) -> Result<i64, String> {
-    hash_at(value, 0, 0, work).map(|hash| hash as i64)
+    hash_at(value, 0, 0, 0, work).map(|hash| hash as i64)
 }
 
-fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64, String> {
+/// `depth` and `lists` count as for [`equal_at`], so that a value with a hash
+/// is one that can be compared.
+fn hash_at(value: &Value, hash: u64, depth: u32, lists: u32, work: &mut usize) -> Result<u64, String> {
     *work += 1;
     if *work > MAX_COMPARE {
         return Err("this value is too big to hash".into());
@@ -921,7 +932,7 @@ fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64
     let mut each = |values: &mut dyn Iterator<Item = &Value>, hash| {
         let mut hash = hash;
         for value in values {
-            hash = hash_at(value, hash, depth + 1, work)?;
+            hash = hash_at(value, hash, depth + 1, lists, work)?;
         }
         Ok::<_, String>(hash)
     };
@@ -936,6 +947,23 @@ fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64
             hash_bytes(hash, s.as_bytes())
         }
         Value::Range(start, end) => hash_mix(hash_mix(hash, *start as u64), *end as u64),
+        Value::Bytes(bytes) => {
+            let bytes = bytes.borrow();
+            *work += bytes.len() / 16;
+            hash_bytes(hash, &bytes)
+        }
+        // How long it is, so that where one list ends and the next starts counts.
+        Value::List(list) => {
+            if lists > 16 {
+                return Err("this value is nested too deeply to hash".into());
+            }
+            let items = list.borrow();
+            let mut hash = hash_mix(hash, items.len() as u64);
+            for item in items.iter() {
+                hash = hash_at(item, hash, depth + 1, lists + 1, work)?;
+            }
+            hash
+        }
         Value::Tuple(tuple) => each(&mut tuple.parts.iter(), hash)?,
         Value::Record(record) => each(&mut record.fields.iter().map(|(_, value)| value), hash)?,
         // A case's own name stands for it.
@@ -951,8 +979,6 @@ fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64
         | Value::Object(_)
         | Value::Iter(_)
         | Value::Writer(_)
-        | Value::List(_)
-        | Value::Bytes(_)
         | Value::U8x16(_)
         | Value::Mask16(_) => {
             return Err("this value cannot be hashed".into());
@@ -970,44 +996,155 @@ pub enum Floats {
     Placed,
 }
 
+/// How [`compare`] orders two different cases of an enum, given their whole
+/// names.
+pub type Cases<'a> = dyn Fn(&str, &str) -> Ordering + 'a;
+
+/// The [`Cases`] of a Map's keys: no program sees how a Map orders them, so
+/// it takes the names. (Compiled programs take the order of declaration.)
+pub fn by_name(a: &str, b: &str) -> Ordering {
+    a.cmp(b)
+}
+
 /// Which of two values of one type that has `Ord`, or is a Map's key, comes
-/// first: of records and tuples, by the first field or part that differs.
-/// None if that is a NaN, as [`Floats::Numbers`]. Cases go by name here and
-/// by place in compiled programs: only a Map orders them, and no program
-/// sees how. It adds the values and bytes it looked at
-/// to `work`.
-pub fn compare(a: &Value, b: &Value, floats: Floats, work: &mut usize) -> Option<Ordering> {
-    *work += 1;
-    let mut first = |pairs: &mut dyn Iterator<Item = (&Value, &Value)>| {
+/// first: of records and tuples, by the first field or part that differs; of
+/// lists, by the first item, or the one that ends first; of enums, by the
+/// case, as `cases` says, and then by what it holds.
+/// None if that is a NaN, as [`Floats::Numbers`]. It adds the values and
+/// bytes it looked at to `work`, and fails if there are too many values or
+/// they are nested too deeply.
+pub fn compare(
+    a: &Value,
+    b: &Value,
+    floats: Floats,
+    cases: &Cases,
+    work: &mut usize,
+) -> Result<Option<Ordering>, &'static str> {
+    Comparison {
+        floats,
+        cases,
+        values: 0,
+        work,
+    }
+    .order(a, b, 0, 0)
+}
+
+struct Comparison<'a> {
+    floats: Floats,
+    cases: &'a Cases<'a>,
+    /// How many values it looked at.
+    values: usize,
+    work: &'a mut usize,
+}
+
+impl Comparison<'_> {
+    /// [`compare`], of values that are `depth` deep in those it was given, and
+    /// `lists` lists deep.
+    fn order(
+        &mut self,
+        a: &Value,
+        b: &Value,
+        depth: u32,
+        lists: u32,
+    ) -> Result<Option<Ordering>, &'static str> {
+        self.values += 1;
+        *self.work += 1;
+        if self.values > MAX_COMPARE {
+            return Err("these values are too big to compare");
+        }
+        if depth > MAX_RECORD_DEPTH {
+            return Err("values nested too deeply to compare");
+        }
+        Ok(match (a, b) {
+            (Value::Float(a), Value::Float(b)) if self.floats == Floats::Placed => Some(a.total_cmp(b)),
+            (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
+            (Value::Nil, Value::Nil) => Some(Ordering::Equal),
+            (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
+            (Value::Char(a), Value::Char(b)) => Some(a.cmp(b)),
+            (Value::Range(a, b), Value::Range(c, d)) => Some((a, b).cmp(&(c, d))),
+            (Value::Case(a, _), Value::Case(b, _)) if a != b => Some((self.cases)(a, b)),
+            (Value::Case(_, Some(a)), Value::Case(_, Some(b))) => {
+                // Named fields are the case's own, no deeper than it.
+                let inner = if a.named { depth } else { depth + 1 };
+                self.order(a.value(), b.value(), inner, lists)?
+            }
+            (Value::Case(..), Value::Case(..)) => Some(Ordering::Equal),
+            (Value::Str(a), Value::Str(b)) => {
+                *self.work += a.len().min(b.len());
+                Some(a.cmp(b))
+            }
+            (Value::Bytes(a), Value::Bytes(b)) => {
+                let (a, b) = (a.borrow(), b.borrow());
+                *self.work += a.len().min(b.len());
+                Some(a.cmp(&*b))
+            }
+            (Value::List(a), Value::List(b)) => {
+                if lists > 16 {
+                    return Err("lists nested too deeply to compare");
+                }
+                let (a, b) = (a.borrow(), b.borrow());
+                match self.first(&mut a.iter().zip(b.iter()), depth, lists + 1)? {
+                    // The one that ends first.
+                    Some(Ordering::Equal) => Some(a.len().cmp(&b.len())),
+                    decided => decided,
+                }
+            }
+            (Value::Tuple(a), Value::Tuple(b)) => {
+                self.first(&mut a.parts.iter().zip(&b.parts), depth, lists)?
+            }
+            (Value::Record(a), Value::Record(b)) => {
+                let fields = a.fields.iter().zip(&b.fields);
+                self.first(&mut fields.map(|((_, a), (_, b))| (a, b)), depth, lists)?
+            }
+            _ => match (a.int(), b.int()) {
+                (Some((_, a)), Some((_, b))) => Some(a.cmp(&b)),
+                _ => None,
+            },
+        })
+    }
+
+    /// How the first of `pairs` that differs compares. They are the parts of
+    /// two values that are `depth` deep.
+    fn first(
+        &mut self,
+        pairs: &mut dyn Iterator<Item = (&Value, &Value)>,
+        depth: u32,
+        lists: u32,
+    ) -> Result<Option<Ordering>, &'static str> {
         for (a, b) in pairs {
-            match compare(a, b, floats, work) {
+            match self.order(a, b, depth + 1, lists)? {
                 Some(Ordering::Equal) => {}
-                decided => return decided,
+                decided => return Ok(decided),
             }
         }
-        Some(Ordering::Equal)
-    };
-    match (a, b) {
-        (Value::Float(a), Value::Float(b)) if floats == Floats::Placed => Some(a.total_cmp(b)),
-        (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
-        (Value::Nil, Value::Nil) => Some(Ordering::Equal),
-        (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
-        (Value::Char(a), Value::Char(b)) => Some(a.cmp(b)),
-        (Value::Range(a, b), Value::Range(c, d)) => Some((a, b).cmp(&(c, d))),
-        (Value::Case(a, x), Value::Case(b, y)) => match a.cmp(b) {
-            Ordering::Equal => first(&mut x.iter().zip(y.iter()).map(|(x, y)| (x.value(), y.value()))),
-            order => Some(order),
-        },
-        (Value::Str(a), Value::Str(b)) => {
-            *work += a.len().min(b.len());
-            Some(a.cmp(b))
-        }
-        (Value::Tuple(a), Value::Tuple(b)) => first(&mut a.parts.iter().zip(&b.parts)),
-        (Value::Record(a), Value::Record(b)) => {
-            first(&mut a.fields.iter().zip(&b.fields).map(|((_, a), (_, b))| (a, b)))
-        }
-        _ => Some(a.int()?.1.cmp(&b.int()?.1)),
+        Ok(Some(Ordering::Equal))
     }
+}
+
+/// A sorted copy of `items`, equal ones in the order they were. `follows`
+/// says whether its first argument comes after its second, and can fail
+/// (the standard library's sorts take no comparison that does).
+pub fn sorted(
+    items: &[Value],
+    follows: &mut dyn FnMut(&Value, &Value) -> Result<bool, &'static str>,
+) -> Result<Vec<Value>, &'static str> {
+    if items.len() < 2 {
+        return Ok(items.to_vec());
+    }
+    let (left, right) = items.split_at(items.len() / 2);
+    let left = sorted(left, follows)?;
+    let mut left = left.into_iter().peekable();
+    let mut out = Vec::with_capacity(items.len());
+    for item in sorted(right, follows)? {
+        while let Some(first) = left.peek()
+            && !follows(first, &item)?
+        {
+            out.extend(left.next());
+        }
+        out.push(item);
+    }
+    out.extend(left);
+    Ok(out)
 }
 
 /// How `equal` compares two different objects of a class that says when two
@@ -1255,7 +1392,14 @@ mod tests {
         assert!(inside.len() >= 650 - MAX_PROBES as usize && node(root).2 <= 10);
         for pair in inside.windows(2) {
             let keys = map.keys.borrow();
-            let order = compare(&keys[pair[0] - 1], &keys[pair[1] - 1], Floats::Placed, &mut 0);
+            let order = compare(
+                &keys[pair[0] - 1],
+                &keys[pair[1] - 1],
+                Floats::Placed,
+                &by_name,
+                &mut 0,
+            )
+            .unwrap();
             // A key put back goes after its removed entry.
             assert!(order == Some(Ordering::Less) || map.hash(pair[0] - 1) < 0);
         }

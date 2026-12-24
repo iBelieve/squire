@@ -15,7 +15,7 @@ use crate::dupes;
 use crate::fix::Fix;
 use crate::lexer::{Pos, SyntaxError};
 use crate::package::{Source, Wrong};
-use crate::prove::Proofs;
+use crate::prove::{Proofs, Which};
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::rc::Rc;
@@ -212,7 +212,12 @@ pub fn checked_program(source: impl Into<Source>, prove: bool) -> Result<Checked
     }
     let mut blocks = vec![prelude.block, program];
     let mistakes = match prove {
-        true => mistakes(&crate::compile::proofs(&checker, &blocks, &public(&blocks[1]))),
+        true => mistakes(&crate::compile::proofs(
+            &checker,
+            &blocks,
+            &public(&blocks[1]),
+            Which::Contracts,
+        )),
         false => Vec::new(),
     };
     let program = blocks.pop().expect("the program");
@@ -274,7 +279,7 @@ impl Checked {
     }
 }
 
-/// What a `todo()` left in says: [`TODO`]'s message.
+/// What a `todo()` left in says.
 pub const TODO_MESSAGE: &str = "todo() marks code not written yet: write it, then delete the todo()";
 
 /// `found` with an error for each `todo()` the checker saw in the last
@@ -500,6 +505,30 @@ static CODES: &[Code] = &[
             "goes into the program as a value",
             "comptime assert failed",
             "reads a file as the program is built",
+        ],
+    },
+    Code {
+        name: "comptime-type",
+        title: "a function with a comptime type parameter, used as it cannot be",
+        explain: "A function with a comptime type parameter has a copy for each type it is called with,\n\
+                  and each copy is checked as a function of its own. In it, T.name is the type's name,\n\
+                  comptime for f in T.fields goes over the fields of a record or a class, f.name is a\n\
+                  field's name, and x.field(f) is that field of x. So T has to be known at each call,\n\
+                  the function can only be called (it is no one value), and something has to call it.\n\n\
+                  fn names<comptime T>(_x: T) -> List<Str> { var all: List<Str> = []; comptime for f in T.fields { all.push(f.name) }; all }\n\
+                  print(names(Point { x: 1, y: 2 }))",
+        patterns: &[
+            "has a copy for each type that",
+            "its code is checked for each type that it is called with",
+            "fields in a comptime for",
+            "fields are for a comptime for",
+            "as comptime for gives it",
+            "a field that comptime for gives",
+            "a comptime for goes over",
+            "which has no fields: only a record's or a class's",
+            "is the field that comptime for gives here",
+            "inside a comptime for is not of a loop",
+            "so its calls here were checked as",
         ],
     },
     Code {
@@ -833,7 +862,8 @@ static CODES: &[Code] = &[
         name: "loop-walk",
         title: "a list changed while a loop walks it",
         explain: "A loop walks a list where it is, so the loop's body cannot change that list. Collect the\n\
-                  changes in another list and apply them after the loop.",
+                  changes in another list and apply them after the loop. Another task can change the list\n\
+                  while the loop waits: the loop goes on with the items as they were.",
         patterns: &[
             "cannot change inside a loop that walks it",
             "cannot change while a loop walks it",
@@ -856,6 +886,8 @@ static CODES: &[Code] = &[
             "a tuple's parts do not change",
             "is a function: redefine it with fn",
             "cannot assign into",
+            "changes a variable, a field or an item of a list",
+            "changes no value of a Map",
         ],
     },
     Code {
@@ -950,11 +982,20 @@ static CODES: &[Code] = &[
         name: "resource-lent",
         title: "a lent resource kept, given away or lent twice",
         explain: "A resource lent to a function or a match arm stays its owner's: the borrower cannot keep\n\
-                  it, give it away, change it under the owner, or get it twice in one call.",
+                  it, give it away, change it under the owner, or get it twice in one call. So does one\n\
+                  that a loop over a list, or over xs.iter(), gives its body.\n\n\
+                  for f in files.iter().filter(fn(f) { f.is_open() }) { print(f.name) }",
         patterns: &[
             "is lent to",
+            "is being given a value, so",
             "a resource is lent to one parameter at a time",
             "which cannot keep it or give it away",
+            "only lends them",
+            "that uses resources lent to it",
+            "uses resources that could end first",
+            "Iter lends its items",
+            "and an Iter gives it others for good",
+            "a resource that it is only lent",
         ],
     },
     Code {
@@ -1081,9 +1122,12 @@ static CODES: &[Code] = &[
         title: "a type that cannot be compared, ordered or used as a key",
         explain: "Eq (a == b), Hash (a Map's keys, a Set's items) and Ord (a < b, sort) are built in. A type\n\
                   has Eq or Hash when everything it holds does, so the two always agree. Functions have\n\
-                  neither, and Floats, classes and what can change (a list, say) are no keys. Integers,\n\
-                  Floats, Chars and Strs have Ord, and so do tuples and records of them: the first part or field\n\
-                  that differs decides. For a Bool, say which comes first: x.sort_true_first() or x.sort_false_first().\n\
+                  neither, and Floats, classes, Maps and Sets are no keys. Integers, Floats, Chars, Strs and\n\
+                  Bytes have Ord, and so do lists, tuples, records and Options of them: the first item, part\n\
+                  or field that differs decides (a list that ends there is first), and None comes before\n\
+                  Some. The cases of an enum go in the order they are declared, if none of them holds a\n\
+                  value: for other enums, sort by a key that says what comes first. For a Bool, say which\n\
+                  comes first: x.sort_true_first() or x.sort_false_first().\n\
                   A generic function asks for the one it uses.\n\n\
                   fn same<T: Eq>(a: T, b: T) -> Bool { a == b }\n\n\
                   Only a class says itself when two are equal, by looking at them (a === b asks whether\n\
@@ -1291,6 +1335,18 @@ mod tests {
                 "comptime",
             ),
             ("comptime assert failed: one is two", "comptime"),
+            (
+                "f has a copy for each type that it is called with, so code can only call it: write fn(x) { f(x) } for a function that does",
+                "comptime-type",
+            ),
+            (
+                "nothing calls f, and its code is checked for each type that it is called with: call it, or remove it",
+                "comptime-type",
+            ),
+            (
+                "a field that comptime for gives has g.name, not g.size",
+                "comptime-type",
+            ),
             (
                 "SIZE is data fixed before the program runs, so it is a const: const SIZE = ...",
                 "use-const",

@@ -28,6 +28,7 @@
 //! ```text
 //! squire-mkimage build [--debug] [--precompile PATH]... [--share PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
 //! squire-mkimage disk [--debug] [--size MIB] <wit-dir> <store-package> <disk.img> [PLACE=FILE...]
+//! squire-mkimage lang [--browser] <lang.wasm> <out.wasm>
 //! squire-mkimage wit [--check] <wit-dir> <file.sq or folder>...
 //! squire-mkimage wire [--check] <wit-dir> <init.sqd> <services-dir> <boot.sqd> [PATH=FILE...]
 //! ```
@@ -38,6 +39,9 @@
 //! components, in any language, find it. With `--check` it changes
 //! nothing and fails if a file there is not what it would write, or is
 //! left over from a package file that is gone (`squire.rs`).
+//!
+//! `lang` joins the Squire language's component with its lexer, parser and
+//! checker, which are written in Squire, for a browser with `--browser`.
 //!
 //! `wire` works out how the services in the image are linked, from what
 //! their components (the `FILE`s at `services/...`, made into components
@@ -618,9 +622,9 @@ fn componentize(path: &Path) -> Result<Vec<u8>> {
 }
 
 /// Make the language component at `out`: the part of it written in Rust (the
-/// core module at `core`) joined with the part written in Squire, the lexer and
-/// the parser.
-/// `browser` keeps the Squire part to what browsers can run.
+/// core module at `core`) joined with the part written in Squire, the lexer,
+/// the parser and the checker. `browser` keeps the Squire part to what
+/// browsers can run.
 fn join_lang(core: &Path, out: &Path, browser: bool) -> Result<()> {
     let parser = match browser {
         true => lang::front::component_for_browsers(),

@@ -14,13 +14,13 @@
 //! {name}")`, is made only where the function's code uses it. Most of the
 //! time it does not, and making it costs far more than the rest. Nobody can
 //! tell, as making it changes nothing and cannot fail
-//! ([`FnGen::can_wait`]; a string of more than 1 MiB can, which is then an
+//! ([`FnGen::can_wait`]; a string of more than 256 MiB can, which is then an
 //! error only if it is used), and the code does nothing before it that could
 //! change what it says ([`Quiet`]).
 //!
 //! Text for a parameter used in one place, as in `out.push("{a}, {b}")`, is
 //! handed over as its parts, so that `push_str` can add each of them with no
-//! string made of them first ([`text`](super::text)).
+//! string made of them first ([`text`]).
 
 use super::*;
 use crate::ast::{Filled, Node, Stmt, walk};

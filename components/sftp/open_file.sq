@@ -221,7 +221,8 @@ pub fn OpenFile.save(self) -> Result<Nil, Failure> {
     if self.has_old_rest() {
         return no_part()
     }
-    self.send(take(self.data))?
+    let rest = take(self.data)
+    self.send(rest)?
     if let Some(draft) = self.draft {
         let _ = draft.save().map_err(failure)?
     }

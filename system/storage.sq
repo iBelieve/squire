@@ -8,9 +8,9 @@ package squire:storage@0.1.0
 /// Folder or a File is granting them that folder or file.
 ///
 /// A file keeps the versions saved to it: saving adds a version, and an old
-/// one can be read or made the newest again. The newest 20 stay, and the last
-/// one of each day (UTC) before those. Contents are checked against their
-/// hash when they are read.
+/// one can be read or made the newest again (`File.history`). The newest 20
+/// stay, and the last one of each day (UTC) before those. Contents are checked
+/// against their hash when they are read.
 ///
 /// A file can be of any size, so its contents come and go as streams. For
 /// small ones, `read_all` and `write_all` are less work.
@@ -165,18 +165,24 @@ interface Files {
     /// number.
     fn File.write_all(self, data: Bytes) -> Result<U32, Str>
 
-    /// The versions that were kept, oldest first.
-    fn File.versions(self) -> Result<List<Version>, Str>
-
-    /// The contents of version `number`, as `read` gives them.
-    fn File.read_version(self, number: U32) -> Result<Stream<Bytes, Str>, Str>
-
-    /// Make version `number` the newest again, as a new version, and return
-    /// the new version's number.
-    fn File.revert(self, number: U32) -> Result<U32, Str>
+    /// Its versions; None if it keeps none, as it is unversioned.
+    fn File.history(self) -> Result<Option<History>, Str>
 
     /// Its labels, such as "private" for the user's content.
     fn File.labels(self) -> Result<List<Str>, Str>
+
+    /// The versions of a file.
+    resource History
+
+    /// Those that were kept, oldest first.
+    fn History.versions(self) -> Result<List<Version>, Str>
+
+    /// The contents of version `number`, as `File.read` gives them.
+    fn History.read(self, number: U32) -> Result<Stream<Bytes, Str>, Str>
+
+    /// Make version `number` the newest again, as a new version, and return
+    /// the new version's number.
+    fn History.revert(self, number: U32) -> Result<U32, Str>
 
     /// A file without versions, which changes in place, for a database: one
     /// that reads and writes small parts of a large file, and that has its

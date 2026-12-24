@@ -90,7 +90,7 @@ shared=(
     apps/ts-greet.wasm
 )
 
-# What a fresh disk holds: crate (or file in the repository) and place. A
+# What a fresh disk holds: file in the repository and place. A
 # Squire file placed at a .wasm path is compiled; at a .sq path it stays
 # source.
 disk_files=(
@@ -104,9 +104,6 @@ wasm_crates=(-p squire-compiler -p lang)
 for component in "${components[@]}"; do
     wasm_crates+=(-p "${component%%=*}")
 done
-for file in "${disk_files[@]}"; do
-    [[ "$file" == */*=* ]] || wasm_crates+=(-p "${file%%=*}")
-done
 cargo build --quiet --target wasm32-unknown-unknown --profile wasm "${wasm_crates[@]}" >&2
 cargo build --quiet --release -p squire-mkimage >&2
 
@@ -117,7 +114,7 @@ for component in "${components[@]}"; do
     crate="${component%%=*}"
     files+=("${component#*=}=$wasm_dir/${crate//-/_}.wasm")
 done
-# The language, whose lexer and parser are written in Squire.
+# The language, whose lexer, parser and checker are written in Squire.
 lang="$target_dir/squire/lang.wasm"
 "$target_dir/release/squire-mkimage" lang "$wasm_dir/lang.wasm" "$lang"
 files+=("services/language/lang.wasm=$lang")
@@ -217,12 +214,7 @@ done
     "$wasm_dir/squire_compiler.wasm" "$out" "${files[@]}" >&2
 
 for file in "${disk_files[@]}"; do
-    source="${file%%=*}"
-    if [[ "$source" == */* ]]; then
-        disk+=("${file#*=}=$root/$source")
-    else
-        disk+=("${file#*=}=$wasm_dir/${source//-/_}.wasm")
-    fi
+    disk+=("${file#*=}=$root/${file%%=*}")
 done
 "$target_dir/release/squire-mkimage" disk ${squire_profile[@]+"${squire_profile[@]}"} "$root/wit" "$root/system/store" "${out%.img}-fresh-disk.img" "${disk[@]}" >&2
 echo "$out"

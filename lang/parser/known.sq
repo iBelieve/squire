@@ -30,8 +30,9 @@ pub record Slot {
 /// Whether a call has to name it.
 pub fn Slot.named(self) -> Bool { self.twin != None || self.default is Some(_) }
 
-/// A type parameter of a function: which function, and which of its.
-pub record TypeParam { function: Str, param: Int }
+/// A type parameter of a function: which function, and which of its. If `is_lent`, what it stands for is only lent to a
+/// function that takes or makes an Iter (lending.sq).
+pub record TypeParam { function: Str, param: Int, is_lent: Bool }
 
 /// Code gives a function a resource for a type parameter, so that has to be able to
 /// stand for one.
@@ -67,6 +68,9 @@ pub class Global {
     /// For a generic function, what each of its type parameters needs to stand for
     /// a resource, or why it cannot (generic.sq).
     var moves: List<Result<List<Ask>, Str>>,
+    /// The same if it is only lent that resource: for a function that takes or makes an
+    /// Iter.
+    var lends: List<Result<List<Ask>, Str>>,
     /// For a const, its value, if that is fixed (const_patterns.sq).
     var value: Option<Fixed>,
 }
@@ -85,6 +89,7 @@ pub fn Global.new(scheme: Scheme, kind: Kind) -> Global {
         requires: [],
         checks_caller: false,
         moves: [],
+        lends: [],
         value: None,
     }
 }

@@ -942,7 +942,7 @@ fn Walk.flow(self, expr: Expr, kind: ExprKind, node: Int) -> Things {
             let _ = self.scopes.pop()
             NOTHING
         }
-        .For { name, items, body } => {
+        .For { name, items, body, .. } => {
             self.loop_over(name, items, body, expr, node)
             NOTHING
         }
@@ -1125,6 +1125,11 @@ fn Walk.place_form(self, expr: Expr, args: List<Arg>) -> Things {
             let into = self.expr(base)
             self.change(into, changing(expr.at, base))
             self.set_field(into: into, base, name, value: value)
+        }
+        .Index { base, .. } => {
+            let into = self.expr(base)
+            self.change(into, changing(expr.at, base))
+            self.put(into, value, is_part: false)
         }
         _ => {}
     }

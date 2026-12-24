@@ -7,11 +7,12 @@
 // where, as it is where the code being checked is.
 use @/auto_traits/{Auto, Generics, Looked, auto_named}
 use @/changes/Input
+use @/comptime/Comptime
 use @/effects/{Provisional, Solved, Why}
 use @/generic/Instance
 use @/literals/{Literal, UnknownResult}
 use @/lists_handed/{HandedOn, NO_SNAPSHOTS, Snapshots}
-use @/own/{LentMove, LoopMoves, UnsureUse}
+use @/own/{Lent, LentMove, LoopMoves, UnsureMix, UnsureUse}
 use @/places/Place
 use @/known/{Global, ImplInfo, Known, TraitInfo, TypeInfo, TypeParam}
 use @/lexer/Pos
@@ -137,6 +138,12 @@ pub class Checker {
     /// While finding out whether a type parameter can stand for a resource:
     /// which.
     var resource_param: Option<Int>,
+    /// And whether that is only lent to the function, by its caller or by an Iter it is
+    /// given.
+    var is_param_lent: Bool,
+    /// Whether the tuple to be checked next is yielded by such a function: its parts stay
+    /// lent.
+    var is_tuple_lent: Bool,
     /// The functions of interfaces that may be missing (`use optional`), each
     /// with its interface, and whether that has to be there to call it, or to be
     /// missing.
@@ -202,9 +209,11 @@ pub class Checker {
     /// The closures that use a list lent to the function around them, by where they
     /// are, and which list.
     var lent_functions: Map<Pos, Str>,
-    /// The places lent to the arms and loops being checked, and what errors call
+    /// What is lent to the arms, loops and Iters being checked, and what errors call
     /// those.
-    var lent_places: List<(Place, Str)>,
+    var lent_places: List<(Lent, Str)>,
+    /// The resources a field of which is being given the value being checked.
+    var changing: List<Place>,
     /// The lists that the loops being checked walk, with the depth of the variable's
     /// scope (None: a global). The run time checks what this cannot see, like a
     /// closure that the loop calls.
@@ -217,6 +226,8 @@ pub class Checker {
     var unsure_uses: List<UnsureUse>,
     var class_args: List<Ty>,
     var copies: List<(Ty, Str, Pos)>,
+    /// And calls that may be lent some resources and be given others for good.
+    var unsure_mixes: List<UnsureMix>,
     /// The type arguments chosen for generic functions in the statement being
     /// checked, and those in the whole input that are resources.
     var instances: List<Instance>,
@@ -236,6 +247,10 @@ pub class Checker {
     /// files (a REPL builds nothing), and in lang/parser's, which the seed reads, until
     /// a seed knows `const`.
     var data_lets: Bool,
+    var comptime: Comptime,
+    /// Whether it checks a copy of a function with a comptime type parameter in which a
+    /// `comptime for` has no fields to go over: a local may be unused there.
+    var in_fieldless_copy: Bool,
 }
 
 pub let NO_GENERICS = Generics { names: [], bounds: [] }
@@ -273,6 +288,8 @@ pub fn Checker.new() -> Checker {
         todos: [],
         todo_types: [],
         resource_param: None,
+        is_param_lent: false,
+        is_tuple_lent: false,
         optional: Map(),
         made_lines: (0, 0),
         import_waits: [],
@@ -298,11 +315,13 @@ pub fn Checker.new() -> Checker {
         last_lent: None,
         lent_functions: Map(),
         lent_places: [],
+        changing: [],
         walked: [],
         lent_moves: [],
         unsure_uses: [],
         class_args: [],
         copies: [],
+        unsure_mixes: [],
         instances: [],
         given: [],
         is_trial: false,
@@ -310,6 +329,8 @@ pub fn Checker.new() -> Checker {
         consts: Set(),
         redefined: Set(),
         data_lets: true,
+        comptime: Comptime.new(),
+        in_fieldless_copy: false,
     }
 }
 

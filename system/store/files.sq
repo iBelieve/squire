@@ -132,6 +132,11 @@ pub fn labels<D: Disk>(store: Store<D>, place: Place) -> Result<List<Str>, Str> 
     Ok([])
 }
 
+/// Whether the file at `place` is one that keeps its versions.
+pub fn keeps_versions<D: Disk>(store: Store<D>, place: Place) -> Result<Bool, Str> {
+    Ok(!is_unversioned(store, any_file(store, place)?)?)
+}
+
 /// The versions of the file `place`, oldest first.
 pub fn versions<D: Disk>(store: Store<D>, place: Place) -> Result<List<Version>, Str> {
     listed(store, file(store, place)?)
@@ -300,7 +305,7 @@ pub fn is_at<D: Disk>(store: Store<D>, place: Place, file: Inode) -> Result<Bool
 
 /// `write` for `data` that is all there, in one change.
 pub fn write_all<D: Disk>(store: Store<D>, place: Place, data: Bytes) -> Result<Int, Str> {
-    // Callers can send more than Bytes can hold here.
+    // More would take too much of this component's memory at once.
     if data.len() > MAX_READ {
         return Err("{data.len()} bytes are too many to save at once: more than 1 MiB has to come as a stream")
     }

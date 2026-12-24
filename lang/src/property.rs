@@ -88,7 +88,9 @@ const NO_FAULT: [&str; 6] = [
 fn no_fault(error: &Error) -> bool {
     let own = error.message.split('"').next().unwrap_or_default();
     let known = NO_FAULT.iter().any(|text| own.contains(text)) || is_limit(own);
-    known && !error.contract && !own.starts_with("assert: ")
+    // `List.repeat` asserts it.
+    let asserted = own.starts_with("assert: ") && !own.starts_with("assert: lists can hold at most ");
+    known && !error.contract && !asserted
 }
 
 /// A function to try.
@@ -361,7 +363,7 @@ pub fn properties(suite: &Suite) -> Vec<Property> {
         };
         let own = defs
             .into_iter()
-            .filter(|def| suite.source().is_own(def.pos.line) && !def.is_check());
+            .filter(|def| suite.source().is_own(def.pos.line) && !def.is_check() && !def.is_comptime_copy());
         found.extend(own.filter_map(|def| property(checker, def)));
     }
     found.sort_by_key(|property| (property.def.pos.line, property.def.pos.col));
@@ -441,6 +443,7 @@ impl Made {
                         fields: RefCell::new(fields),
                         resource: false,
                         resources: 0,
+                        lent: Default::default(),
                     })),
                 }
             }

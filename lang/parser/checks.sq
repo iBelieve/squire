@@ -7,7 +7,7 @@ use @/program/Shown
 /// Some of lang/src/prelude.sq: what the code in the tests uses, most of it with less
 /// in it.
 let PRELUDE = [
-    "enum Option<T> {{ Some(T), None }}",
+    "enum Option<T> {{ None, Some(T) }}",
     "enum Result<T, E> {{ Ok(T), Err(E) }}",
     "trait Eq {{ fn eq(self, other: Self) -> Bool }}",
     "fn assert_eq<T: Eq>(got: T, want: T) -> Nil symmetric(got, want) {{ assert(got == want, \"got {{[got]}}\") }}",
@@ -31,7 +31,7 @@ let PRELUDE = [
     "fn Map<K, V>.contains_key(self, _key: K) -> Bool {{ todo() }}",
     "fn Map<K, V>.get(self, _key: K) -> Option<V> {{ todo() }}",
     "fn Map<K, V>.at(self, _key: K) -> V {{ todo() }}",
-    "fn Map<K, V>.insert(self, own key: K, own value: V) -> Nil {{ self.keys.push(key); self.values.push(value) }}",
+    "fn Map<K, V>.insert(self, key: K, own value: V) -> Nil {{ self.keys.push(key); self.values.push(value) }}",
     "fn Map<K, V>.remove(self, _key: K) -> Option<V> {{ todo() }}",
     "fn Map<K, V>.copy(self) -> Map<K, V> {{ todo() }}",
     "fn Map<K, V>.iter(self) -> Iter<(K, V)> {{ for key in self.keys {{ yield (key, self.values[0]) }} }}",
@@ -40,7 +40,7 @@ let PRELUDE = [
     "fn Set<T>.new() -> Set<T> {{ Set {{ map: Map() }} }}",
     "fn Set<T>.from(items: Iter<T>) -> Set<T> {{ var out = Set(); for await item in items {{ out.insert(item) }}; out }}",
     "fn Set<T>.contains(self, item: T) -> Bool {{ self.map.contains_key(item) }}",
-    "fn Set<T>.insert(self, own item: T) -> Nil {{ self.map.insert(item, nil) }}",
+    "fn Set<T>.insert(self, item: T) -> Nil {{ self.map.insert(item, nil) }}",
     "fn Set<T>.iter(self) -> Iter<T> {{ for item in self.map.keys {{ yield item }} }}",
     "resource Stream<T, E> {{ writer: Writer }}",
     "fn Stream<T, E>.next(self) -> Option<Result<T, E>> {{ await yield_now(); None }}",

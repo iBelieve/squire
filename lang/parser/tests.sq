@@ -141,6 +141,49 @@ test "how tightly operators bind" {
     }
 }
 
+/// `a`, with `next` after it `n` times.
+fn chain(next: Str, n: Int) -> Str { "a{[next].repeat(n).join("")}" }
+
+test "how long operators and calls go on" {
+    let too_long = "more than 64 operators and calls in a row: name a part of this with a let"
+    // Each with the column of the operator, call or name in it, from 0.
+    for (next, col) in [
+        (" + a", 1),
+        (" && a", 1),
+        (" + \"{{a}}\"", 1),
+        (" + [a, a]", 1),
+        (".b", 0),
+        (".b()", 0),
+        (".b(a, a)", 0),
+        ("[0]", 0),
+        ("()", 0),
+        ("?", 0),
+    ] {
+        assert_eq((next, wrong_in(chain(next, 64))), (next, None))
+        let last = 2 + 64 * next.byte_len() + col
+        assert_eq((next, wrong_in(chain(next, 65))), (next, Some("1:{last}: {too_long}")))
+    }
+    // It counts how deep they go: in brackets and strings too, but not what is
+    // next to each other.
+    for (code, last) in [
+        ("({chain(" + a", 30)}){[".b"].repeat(34).join("")}", ".b"),
+        ("a * ({chain(" + a", 63)})", " * a"),
+        ("a + \"{{{chain(" + a", 63)}}}\"", " + a"),
+        ("f({chain(" + a", 63)})", ".b"),
+        ("[{chain(" + a", 64)}, {chain(".b", 64)}]", ".b"),
+        ("fn() {{ {chain(" + a", 64)}; {chain(".b", 64)} }}", "()"),
+    ] {
+        assert_eq((code, wrong_in(code)), (code, None))
+        let longer = wrong_in("{code}{last}").unwrap_or("nothing")
+        assert(longer.ends_with(too_long), "{longer}: {code}{last}")
+    }
+}
+
+/// What is wrong with `source`, if anything is.
+fn wrong_in(source: Str) -> Option<Str> {
+    match parse(source, 1, shared: false) { Ok(_) => None, Err(e) => Some(shown(e)) }
+}
+
 test "lets, and what they take apart" {
     check([
         ("let a = 1\nvar b: List<Int> = [2]; b[0] += 3", "a b List Int"),
@@ -333,7 +376,7 @@ test "what is wrong with a type" {
         ("record P le {{ x: U8 at y }}", "1:24: expected a byte's number, found y"),
         ("record P le {{ x: Bytes at 5 }}", "1:29: expected where x ends, like at 5..21, found }}"),
         ("record P le {{ x: Bytes at 5..5 }}", "1:32: x has no bytes: its range is empty"),
-        ("record P le {{ x: U8 at 9999999 }}", "1:32: x ends past 1048576, the most Bytes can hold"),
+        ("record P le {{ x: U8 at 999999999 }}", "1:34: x ends past 268435456, the most Bytes can hold"),
         ("record P le {{ x: U32 at 0, y: U8 at 3 }}", "1:39: y (bytes 3..4) overlaps x (bytes 0..4)"),
         ("record P<T, T> {{ x: T }}", "1:14: two type parameters named T"),
         ("record P<T: 5> {{ x: T }}", "1:13: expected a name, found 5"),
