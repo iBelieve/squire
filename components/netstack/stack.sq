@@ -172,8 +172,8 @@ fn Stack.take_arp(self, arp: Arp, now: Int) {
     let mine = self.settings.map(fn(settings) { settings.address })
     let is_for_me = mine == Some(arp.target)
     if is_machine(arp.source) && mine != Some(arp.source) {
-        for packet in self.neighbors.learn(arp.source, arp.source_mac, now, is_wanted: is_for_me) {
-            self.send_frame(IS_IP, target: arp.source_mac, data: packet)
+        for packets in self.neighbors.learn(arp.source, arp.source_mac, now, is_wanted: is_for_me) {
+            let _ = self.send_all(packets, target: arp.source_mac)
         }
     }
     if is_for_me && arp.operation == ASKS {
@@ -215,7 +215,7 @@ fn Stack.take_packet(self, packet: Packet, is_mine: Bool, now: Int) -> Result<Ni
     match packet.protocol {
         ICMP => match TooLarge.from_packet(packet) {
             Ok(news) => self.hear_too_large(news, now),
-            Err(_) => self.send(pong(packet)?, now),
+            Err(_) => { let _ = self.send(pong(packet)?, now) }
         }
         TCP => self.take_segment(Segment.from_packet(packet)?, packet.source, now)
         _ => {}
@@ -239,7 +239,7 @@ fn Stack.take_datagram(self, datagram: Datagram, packet: Packet, is_mine: Bool, 
         Some(socket) => socket.keep(Received { address: packet.source, port: datagram.source, data: datagram.data })
         // Nobody is everyone here too.
         None => if is_mine && self.is_one(packet.source) {
-            self.send(no_port(packet), now)
+            let _ = self.send(no_port(packet), now)
         }
     }
 }
@@ -318,7 +318,7 @@ fn Stack.refuse(self, segment: Segment, source: U32, now: Int) {
         flags: if segment.has(ACK) { RST } else { RST | ACK },
         data: bytes(0),
     }
-    self.send(reset.packet(source: settings.address, target: source), now)
+    let _ = self.send(reset.packet(source: settings.address, target: source), now)
 }
 
 fn Stack.forget(self, gone: Connection) {
@@ -335,8 +335,13 @@ fn Stack.send_frame(self, kind: U16, target: Bytes, data: Bytes) {
     }
 }
 
-fn Stack.send_all(self, packets: List<Bytes>, target: Bytes) {
+/// Send `packets`, which belong together: all or none. Gives which.
+fn Stack.send_all(self, packets: List<Bytes>, target: Bytes) -> Bool {
+    if self.to_send.len() + packets.len() > MAX_WAITING {
+        return false
+    }
     for packet in packets { self.send_frame(IS_IP, target, data: packet) }
+    true
 }
 
 fn Stack.send_arp(self, operation: U16, source: U32, target: U32, mac: Bytes) {
@@ -345,15 +350,19 @@ fn Stack.send_arp(self, operation: U16, source: U32, target: U32, mac: Bytes) {
     self.send_frame(IS_ARP, target: to, data: arp.to_bytes())
 }
 
-/// Send `packet`, once it is known where to.
-fn Stack.send(self, packet: Packet, now: Int) {
+/// Whether a datagram with `size` bytes can wait for the link now.
+pub fn Stack.has_room_for(self, size: Int) -> Bool
+    requires size >= 0
+{
+    self.to_send.len() + min(size, MAX_DATAGRAM) / MAX_WHOLE + 1 <= MAX_WAITING
+}
+
+/// Send `packet`, once it is known where to. Gives whether it will be: not
+/// if too much waits already, or there is no way there.
+fn Stack.send(self, packet: Packet, now: Int) -> Bool {
     self.packet_id = self.packet_id.wrapping_add(1)
     let id = self.packet_id
     let parts = packet.split(id, most: MAX_WHOLE).iter().map(fn(part) { part.to_bytes(id) }).to_list()
-    if self.to_send.len() + parts.len() > MAX_WAITING {
-        // A part of them would be of no use.
-        return
-    }
     let hop = match self.settings {
         Some(settings) => if settings.is_for_all(packet.target) {
             None
@@ -362,8 +371,7 @@ fn Stack.send(self, packet: Packet, now: Int) {
         } else if let Some(gateway) = settings.gateway {
             Some(gateway)
         } else {
-            // There is no way there.
-            return
+            return false
         }
         // DHCP's, which go to everyone.
         None => None,
@@ -372,7 +380,7 @@ fn Stack.send(self, packet: Packet, now: Int) {
         None => self.send_all(parts, target: EVERYONE),
         Some(near) => match self.neighbors.find(near, now) {
             Some(mac) => self.send_all(parts, target: mac),
-            None => for part in parts { self.neighbors.hold(near, bytes(part), now) }
+            None => self.neighbors.hold(near, list(parts), now),
         }
     }
 }
@@ -382,7 +390,7 @@ pub fn Stack.work(self, now: Int) {
     if let Some(message) = self.dhcp.due(now) {
         self.follow_dhcp()
         let datagram = Datagram { source: CLIENT, target: SERVER, data: message.data }
-        self.send(datagram.packet(source: message.source, target: message.target), now)
+        let _ = self.send(datagram.packet(source: message.source, target: message.target), now)
     }
     self.fragments.forget_old(now)
     var is_any_over = false
@@ -394,7 +402,7 @@ pub fn Stack.work(self, now: Int) {
                 // Nothing smaller would be tried than this, so routers may
                 // split it.
                 let is_small = segment.data.len() + HEADERS <= LOWEST
-                self.send(Packet { stays_whole: !is_small, ..packet }, now)
+                let _ = self.send(Packet { stays_whole: !is_small, ..packet }, now)
             }
         }
         if connection.next_due() == NEVER && connection.phase == .Over {
@@ -558,7 +566,11 @@ pub fn Stack.send_to(self, socket: Socket, address: U32, port: U16, data: Bytes,
         return Err("cannot send to {dotted(address)}:{port}")
     }
     let datagram = Datagram { source: socket.port, target: port, data }
-    self.send(datagram.packet(source: settings.address, target: address), now)
+    // To a network that there is no way to, it just gets lost, as one can.
+    let has_way = settings.is_for_all(address) || settings.is_near(address) || settings.gateway is Some(_)
+    if !self.send(datagram.packet(source: settings.address, target: address), now) && has_way {
+        return Err("too much waits to be sent already")
+    }
     Ok(nil)
 }
 

@@ -378,6 +378,7 @@ fn Connection.arrive_ack(self, segment: Segment, at: Int, now: Int) -> Bool {
     if acked >= self.acked && (at > said_at || (at == said_at && acked >= said_ack)) {
         if self.window == 0 && segment.window > 0 {
             // What went out to ask for room was not taken.
+            self.probe = None
             self.next = self.acked
             self.small_end = self.acked
             self.resend_at = NEVER
@@ -599,6 +600,7 @@ fn Connection.follow_path(self, now: Int) {
     // If nobody said so, those of this connection may get there after all.
     if is_less && self.path.is_told && self.top > self.acked {
         // Those under way were too large.
+        self.flight.recovered()
         self.probe = None
         self.next = self.acked
         self.small_end = self.acked
@@ -752,14 +754,20 @@ fn Connection.next_segment(self, now: Int) -> Option<Segment> {
 }
 
 /// How many of the `left` bytes to send as a probe, if it is time for one.
-/// Three more segments have to follow it: if it gets lost, the peer's answers
-/// to them say so, and nothing has to wait.
+/// Three more segments should follow it: if it gets lost, the peer's answers
+/// to them say so, and nothing has to wait. Where a caller never sends that
+/// much, the first try goes without them.
 fn Connection.probe_to_send(self, left: Int, now: Int) -> Option<Int> {
     if self.probe is Some(_) || self.next < self.top || self.flight.recover is Some(_) || self.is_probing {
         return None
     }
-    let size = min(self.path.next_probe(now)? - HEADERS, self.peer_mss)
-    let needed = size + 3 * self.flight.mss
+    let full = min(self.path.next_probe(now)? - HEADERS, self.peer_mss)
+    let followed = full + 3 * self.flight.mss
+    let (size, needed) = if left < followed && self.path.is_high_next {
+        (min(full, left), min(full, left))
+    } else {
+        (full, followed)
+    }
     let room = self.acked + min(self.window, self.flight.limit) - self.next
     if size > self.flight.mss && needed <= left && needed <= room { Some(size) } else { None }
 }

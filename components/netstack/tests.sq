@@ -896,11 +896,31 @@ test "a datagram that was split arrives, once all of it is here" {
 test "a datagram goes whole or not at all" {
     let net = net()
     let socket = net.a.bind()?
+    let send = fn(size: Int) { net.a.send_to(socket, B, 9, bytes(size), net.now) }
+    let full = Err("too much waits to be sent already")
+    // While it is not known where b is, some wait for that.
+    assert_eq((send(40_000), send(40_000), send(1)), (Ok(nil), full, Ok(nil)))
     let _ = net.a.neighbors.learn(B, net.b.mac, net.now, is_wanted: true)
-    for _ in 0..3 { net.a.send_to(socket, B, 9, bytes(30_000), net.now)? }
-    assert_eq(net.a.take_frames().len(), 63)
-    net.a.send_to(socket, B, 9, bytes(65_507), net.now)?
+    // While the link takes none, some more wait for that.
+    assert_eq((send(40_000), send(40_000), send(40_000)), (Ok(nil), Ok(nil), full))
+    assert_eq(net.a.take_frames().len(), 56)
+    assert(net.a.has_room_for(65_507), "nothing waits")
+    assert_eq(send(65_507), Ok(nil))
+    assert(!net.a.has_room_for(65_507) && net.a.has_room_for(20_000), "45 frames wait")
     assert_eq(net.a.take_frames().len(), 45)
+}
+
+test "after an outage, a caller with little to send gets back to large packets" {
+    let net = net()
+    let (ours, theirs) = net.connect()?
+    let _ = ours.send(text(3000))?
+    net.is_cut = true
+    net.pass(5 * SECOND)
+    net.is_cut = false
+    net.pass(10 * SECOND)
+    assert_eq((ours.path.size, theirs.receive(BUFFER)?.map(fn(data) { data.len() })), (552, Some(3000)))
+    for _ in 0..3 { let _ = net.push(from: ours, to: theirs, 2000)? }
+    assert_eq(ours.path.size, MTU)
 }
 
 /// Give b `packet` in fragments, as a would send it.
