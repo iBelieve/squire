@@ -33,7 +33,10 @@ pub type Constants = HashMap<Rc<str>, Value>;
 /// called on `line` of the program's text: the bytes in it.
 pub type Embed = dyn Fn(u32, &str) -> Result<Vec<u8>, String>;
 
-/// The largest file a const can embed: 16 MiB.
+/// The largest file a const can embed, 16 MiB, and the most items a string,
+/// Bytes or list can hold as a program is built: a list takes 16 bytes for
+/// each then, so with the language's own limit (`interp::MAX_LEN`) a mistake
+/// in one line could take all the memory of the computer that builds it.
 pub const MAX_EMBED: usize = 16 << 20;
 
 /// Work out the constants of `blocks`, which `checker` checked, as [`run`]
@@ -61,6 +64,7 @@ pub fn run(
     }
     let mut interp = Interp::default();
     interp.taken = taken;
+    interp.max_len = interp.max_len.min(MAX_EMBED);
     if let Some(embed) = embed {
         interp.set_embed(embed);
     }
@@ -242,6 +246,12 @@ mod tests {
         );
         let why = one_error("const A = [1, 2][5]\n");
         assert!(why.starts_with("const A cannot be worked out"), "{why}");
+    }
+
+    #[test]
+    fn a_const_is_no_longer_than_an_embedded_file() {
+        let why = one_error("const A = list(0..16_777_217).len()\n");
+        assert!(why.contains("at most 16777216 items"), "{why}");
     }
 
     #[test]

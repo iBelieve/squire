@@ -2527,12 +2527,12 @@ fn byte_layout_errors() {
             "b (bytes 3..4) overlaps a (bytes 0..4)",
         ),
         (
-            "record R le { a: U8 at 1048576 }",
-            "a ends past 1048576, the most Bytes can hold",
+            "record R le { a: U8 at 268435456 }",
+            "a ends past 268435456, the most Bytes can hold",
         ),
         (
             "record R le { a: U8 at 0xffff_ffff_ffff_ffff }",
-            "a ends past 1048576, the most Bytes can hold",
+            "a ends past 268435456, the most Bytes can hold",
         ),
         ("record R le { }", "R has no fields, so it has no byte layout"),
         (
