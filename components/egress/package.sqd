@@ -2,6 +2,8 @@
 package: "squire:egress@0.1.0"
 
 library dns { path: "../../lib/dns" }
+library tls { path: "../../lib/tls" }
+library x509 { path: "../../lib/x509" }
 
-// TLS, with rustls: serves `squire:tls/Tls` (system/tls.sq).
-rust "tls"
+// Ciphers, key math and Mozilla's roots: serves `squire:crypto` (system/crypto.sq).
+rust "crypto"

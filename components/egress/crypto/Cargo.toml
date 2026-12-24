@@ -1,33 +1,25 @@
 [package]
-name = "egress-tls"
+name = "egress-crypto"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# A library too, for the tests that run egress on the host (crates/tls-tests).
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 wit-bindgen = { workspace = true, features = ["macros", "realloc"] }
-rustls = { version = "0.23.49", default-features = false }
 webpki-roots = "1.0.12"
-# A pure-Rust crypto provider for rustls (see src/crypto.rs): no C, so the
-# component builds anywhere Rust does.
+# All in Rust, with no C, so the component builds anywhere Rust does.
 aead = { version = "0.6", default-features = false }
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
 chacha20poly1305 = { version = "0.11", default-features = false }
 sha2 = { version = "0.11", default-features = false }
-hmac = { version = "0.13", default-features = false }
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 p256 = { version = "0.14", default-features = false, features = ["alloc", "ecdh", "ecdsa"] }
 p384 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
 rsa = { version = "0.10", default-features = false, features = ["encoding", "pkcs1v15"] }
 signature = { version = "3", default-features = false }
-
-[dev-dependencies]
-# The unit tests run a rustls server (buffered, so with std) against
-# the client, with a test key to sign with.
-rustls = { version = "0.23.49", default-features = false, features = ["std"] }
-p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8"] }

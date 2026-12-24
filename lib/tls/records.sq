@@ -1,0 +1,100 @@
+// Records, which carry everything else, and how they are protected (RFC 8446,
+// section 5).
+use @/crypto/{Cipher, Crypto}
+use @/wire/{BAD_RECORD, Fault, RECORD_OVERFLOW, UNEXPECTED_MESSAGE, number, vector}
+
+// What a record holds.
+pub const CHANGE_CIPHER_SPEC = 20
+pub const ALERT = 21
+pub const HANDSHAKE = 22
+pub const DATA = 23
+
+/// The most bytes in a record, before it is protected, and how many more it
+/// can have after that.
+pub const MAX_PLAIN = 16384
+pub const MAX_ADDED = 256
+
+/// The bytes before a record's contents: the kind, a version, and the length.
+pub const HEADER = 5
+
+/// The version on every record is that of TLS 1.2, for what is between the two
+/// sides and knows nothing newer.
+const VERSION = bytes([3, 3])
+
+/// How long the tag of each cipher is.
+const TAG = 16
+
+/// A record that is not protected.
+pub fn plain_record(kind: Int, data: Bytes) -> Bytes
+    requires kind >= 0 && kind < 256 && data.len() <= MAX_PLAIN
+{
+    number(size: 1, value: kind) + VERSION + vector(2, data)
+}
+
+/// Protects the records in one direction.
+pub class Keys {
+    cipher: Cipher,
+    var secret: Bytes,
+    var key: Bytes,
+    /// The nonce of the first record.
+    var nonce: Bytes,
+    /// How many records it has protected.
+    var count: Int,
+    invariant count >= 0 && nonce.len() == 12
+}
+
+pub fn Keys.new(cipher: Cipher, secret: Bytes) -> Keys {
+    let digest = cipher.digest()
+    Keys {
+        cipher, secret: bytes(secret), count: 0,
+        key: digest.expand(secret, "key", context: bytes(0), size: cipher.key_size()),
+        nonce: digest.expand(secret, "iv", context: bytes(0), size: 12),
+    }
+}
+
+/// The keys that come after these, which cannot be found out from them.
+pub fn Keys.renewed(self) -> Keys {
+    let digest = self.cipher.digest()
+    Keys(self.cipher, digest.expand(self.secret, "traffic upd", context: bytes(0), size: digest.size()))
+}
+
+/// Whether they can protect one more record only, the one that brings new keys.
+pub fn Keys.is_used_up(self) -> Bool { self.count >= self.cipher.most_records() - 1 }
+
+/// The nonce of the next record.
+fn Keys.next_nonce(self) -> Bytes {
+    var nonce = bytes(self.nonce)
+    for i in 0..8 {
+        nonce[11 - i] = nonce[11 - i] ^ u8((self.count >> (8 * i)) & 255)
+    }
+    self.count += 1
+    nonce
+}
+
+/// A record with `data`, protected.
+pub fn Keys.seal(self, crypto: Crypto, kind: Int, data: Bytes) -> Bytes
+    requires kind > 0 && kind < 256 && data.len() <= MAX_PLAIN
+{
+    let header = number(size: 1, value: DATA) + VERSION + number(size: 2, value: data.len() + 1 + TAG)
+    header + (crypto.seal)(self.cipher, self.key, self.next_nonce(), header, data + number(size: 1, value: kind))
+}
+
+/// What the record with this `header` holds: its kind and data.
+pub fn Keys.open(self, crypto: Crypto, header: Bytes, sealed: Bytes) -> Result<(Int, Bytes), Fault> {
+    let bad = Fault { alert: BAD_RECORD, why: "the server sent a record that cannot be decrypted" }
+    let inner = (crypto.open)(self.cipher, self.key, self.next_nonce(), header, sealed).ok_or(bad)?
+    // The kind comes after the data, and then any number of zeros.
+    var end = inner.len()
+    while end > 0 && inner[end - 1] == 0 { end -= 1 }
+    if end == 0 {
+        return Err(Fault { alert: UNEXPECTED_MESSAGE, why: "the server sent a record of no kind" })
+    }
+    if inner.len() > MAX_PLAIN + 1 {
+        return Err(too_long())
+    }
+    Ok((int(inner[end - 1]), inner[0..end - 1]))
+}
+
+pub fn too_long() -> Fault {
+    Fault { alert: RECORD_OVERFLOW, why: "the server sent a record that is too long" }
+}

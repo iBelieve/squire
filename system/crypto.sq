@@ -1,0 +1,74 @@
+package squire:crypto@0.1.0
+
+/// The cryptography that code in Squire leaves to others: it has to take the
+/// same time whatever the keys are, which Squire cannot promise yet. It is math
+/// only: it keeps no keys, and reaches nothing. Egress uses it for TLS, and has
+/// it in a Rust crate of its own (components/egress/crypto).
+interface Crypto {
+    /// Where two sides make a shared secret.
+    enum Curve {
+        X25519
+        /// NIST's curve P-256. A public key is a point, not compressed.
+        P256
+    }
+
+    /// Ciphers that also protect data from changes. Each has nonces of 12
+    /// bytes, and adds a tag of 16 bytes to the data.
+    enum Aead {
+        Chacha20Poly1305
+        Aes128Gcm
+        Aes256Gcm
+    }
+
+    /// How something is signed.
+    enum Signature {
+        /// ECDSA: the key is a point (SEC 1), and the signature is in DER.
+        EcdsaP256
+        EcdsaP384
+        /// Ed25519, which has SHA-512 for its hash.
+        Ed25519
+        /// RSA with 2,048 to 8,192 bits, with the padding of PKCS #1 v1.5 or
+        /// PSS: the key is in DER (PKCS #1).
+        RsaPkcs1
+        RsaPss
+    }
+
+    enum Digest {
+        Sha256
+        Sha384
+        Sha512
+    }
+
+    /// The public key of the private key `secret`, 32 random bytes. None if
+    /// they are no key, which for P-256 a few of all 32 bytes are not.
+    fn public_key(curve: Curve, secret: Bytes) -> Option<Bytes>
+
+    /// What the holder of `secret` shares with the one of the key `public`.
+    /// None if one is no key, or a weak one.
+    fn shared_secret(curve: Curve, secret: Bytes, public: Bytes) -> Option<Bytes>
+
+    /// Encrypt `data`, and protect it and `extra` from changes. A `nonce` must
+    /// not be used twice with a `key`. None if either has the wrong length.
+    fn seal(aead: Aead, key: Bytes, nonce: Bytes, extra: Bytes, data: Bytes) -> Option<Bytes>
+
+    /// The data of what `seal` gave. None if anything is not as it was.
+    fn open(aead: Aead, key: Bytes, nonce: Bytes, extra: Bytes, sealed: Bytes) -> Option<Bytes>
+
+    /// Whether `signature` is one of the `digest` of `message`, by the holder
+    /// of the key `public`.
+    fn is_signed(kind: Signature, digest: Digest, public: Bytes, message: Bytes, signature: Bytes) -> Bool
+}
+
+/// The certificate authorities that Mozilla trusts to say who a server is.
+interface Roots {
+    /// One of them: its name, its key (a SubjectPublicKeyInfo), and which names
+    /// it may give (a NameConstraints), all in DER without the first tag.
+    record Authority {
+        subject: Bytes
+        key: Bytes
+        constraints: Option<Bytes>
+    }
+
+    /// Those with the name `subject`.
+    fn named(subject: Bytes) -> List<Authority>
+}
