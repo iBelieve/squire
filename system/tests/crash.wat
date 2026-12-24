@@ -9,7 +9,10 @@
 ;;
 ;; `run` prints what it is about to do, then traps, by how many arguments it
 ;; has after its name: none, `unreachable`; one, a load past the end of its
-;; memory; two, an integer division by zero.
+;; memory; two, an integer division by zero; three, a load in the guard after
+;; the 4 GiB of addresses that a memory has; four, a load half past the end of
+;; memory that has grown. Nothing checks a load's address (kernel/src/memories.rs):
+;; those three loads trap because they fault.
 (component
   (import "squire:console/console@0.1.0" (instance $console
     (export "print" (func (param "line" string)))))
@@ -46,6 +49,8 @@
     (data (i32.const 0x100) "trapping with unreachable")
     (data (i32.const 0x200) "trapping with a load past the end of memory")
     (data (i32.const 0x300) "trapping with a division by zero")
+    (data (i32.const 0x800) "trapping with a load in the guard after 4 GiB")
+    (data (i32.const 0x900) "trapping with a load half past the end of grown memory")
 
     ;; Kept in a global, so that no compiler can see the trap coming.
     (global $zero (mut i32) (i32.const 0))
@@ -61,6 +66,23 @@
           (call $print (i32.const 0x200) (i32.const 43))
           ;; One page of memory: 0x10000 is past its end.
           (drop (i32.load (i32.add (i32.const 0x10000) (global.get $zero))))))
+      (if (i32.eq (local.get $count) (i32.const 4))
+        (then
+          (call $print (i32.const 0x800) (i32.const 45))
+          ;; 16 MiB past the biggest address.
+          (drop (i32.load offset=0x1000000 (i32.sub (global.get $zero) (i32.const 1))))))
+      (if (i32.eq (local.get $count) (i32.const 5))
+        (then
+          (call $print (i32.const 0x900) (i32.const 54))
+          (if (i32.ne (memory.grow (i32.const 1)) (i32.const 1))
+            (then unreachable))
+          ;; The new page is there, and zeroed, to its last byte.
+          (i32.store (i32.add (i32.const 0xfffe) (global.get $zero)) (i32.const 0x12345678))
+          (if (i32.ne (i32.load (i32.add (i32.const 0x10000) (global.get $zero))) (i32.const 0x1234))
+            (then unreachable))
+          (if (i32.load (i32.add (i32.const 0x1fffc) (global.get $zero)))
+            (then unreachable))
+          (drop (i32.load (i32.add (i32.const 0x1fffe) (global.get $zero))))))
       (call $print (i32.const 0x300) (i32.const 32))
       (drop (i32.div_s (i32.const 1) (global.get $zero)))
       ;; Not reached. Ok(()): the discriminant 0, in the return area.

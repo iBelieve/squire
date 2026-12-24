@@ -18,13 +18,10 @@
 //!   done with it ([`make_data`]).
 //!
 //! The upper half of the address space (`TTBR1_EL1`, from [`UPPER`] up) is
-//! for memory whose place matters: WebAssembly's garbage-collected heaps
-//! (`gc_heap.rs`), each in a range of addresses that is mostly unmapped. What
-//! is mapped there comes from the kernel's heap, so it is in the identity
-//! map too.
-//!
-//! Guard pages around WebAssembly linear memories come later: native code
-//! checks every access to those explicitly for now.
+//! for memory whose place matters: WebAssembly's linear memories and
+//! garbage-collected heaps (`memories.rs`), each in a range of addresses that
+//! is mostly unmapped. What is mapped there comes from the kernel's heap, so
+//! it is in the identity map too.
 
 use crate::arch::{read_sysreg, write_sysreg};
 use alloc::alloc::{Layout, alloc_zeroed};
@@ -33,9 +30,7 @@ use core::cell::UnsafeCell;
 use core::ops::Range;
 use spin::Mutex;
 use squire_kernel::machine::Machine;
-use squire_kernel::paging::{
-    self, AddressSpace, MAIR, PAGE_SIZE, Permissions, Table, TableAllocator, Tlb, VA_BITS,
-};
+use squire_kernel::paging::{self, AddressSpace, MAIR, PAGE_SIZE, Permissions, Table, TableAllocator, Tlb};
 
 unsafe extern "C" {
     static __kernel_start: u8;
@@ -107,9 +102,20 @@ unsafe impl TableAllocator for PoolTables {
     }
 }
 
-/// Where the upper half of the address space starts: 512 GiB before the end
-/// of the 64-bit addresses.
-pub const UPPER: usize = usize::MAX << VA_BITS;
+/// Bits of an address in the lower half, the identity map: 512 GiB.
+const LOWER_BITS: u32 = 39;
+
+/// Bits of an address in the upper half that count: 1 TiB, for as many
+/// memories as there can be (`memories.rs`). That is a level of tables more
+/// than the lower half has.
+const UPPER_BITS: u32 = 40;
+
+/// Bytes of addresses in the upper half.
+pub const UPPER_SIZE: usize = 1 << UPPER_BITS;
+
+/// Where the upper half of the address space starts: [`UPPER_SIZE`] before
+/// the end of the 64-bit addresses.
+pub const UPPER: usize = UPPER_SIZE.wrapping_neg();
 
 /// The upper half, once [`init_upper`] was called. Its addresses here are
 /// from [`UPPER`] on.
@@ -139,12 +145,12 @@ unsafe impl TableAllocator for HeapTables {
 }
 
 // TCR_EL1 fields.
-const TCR_T0SZ: u64 = 64 - VA_BITS as u64;
+const TCR_T0SZ: u64 = 64 - LOWER_BITS as u64;
 const TCR_IRGN0_WBWA: u64 = 0b01 << 8;
 const TCR_ORGN0_WBWA: u64 = 0b01 << 10;
 const TCR_SH0_INNER: u64 = 0b11 << 12;
 const TCR_TG0_4K: u64 = 0b00 << 14;
-const TCR_T1SZ: u64 = (64 - VA_BITS as u64) << 16;
+const TCR_T1SZ: u64 = (64 - UPPER_BITS as u64) << 16;
 /// Disable walks through TTBR1_EL1: there is no upper half until
 /// [`init_upper`].
 const TCR_EPD1: u64 = 1 << 23;
@@ -220,7 +226,8 @@ pub fn init(machine: &Machine, framebuffer: Option<Range<usize>>) {
         .find(|r| r.start <= kernel_start && kernel_end <= r.end)
         .expect("the kernel is not in RAM");
 
-    let mut space = AddressSpace::new(PoolTables { count: 0 }).expect("no memory for translation tables");
+    let mut space =
+        AddressSpace::new(PoolTables { count: 0 }, LOWER_BITS).expect("no memory for translation tables");
     let regions = [
         (kernel_ram.start, kernel_start, Permissions::DATA),
         (kernel_start, text_end, Permissions::CODE),
@@ -311,7 +318,7 @@ pub fn init(machine: &Machine, framebuffer: Option<Range<usize>>) {
 /// Turn on the upper half of the address space, with nothing mapped in it.
 /// Call once, after the heap is up.
 pub fn init_upper() {
-    let space = AddressSpace::new(HeapTables).expect("no memory for translation tables");
+    let space = AddressSpace::new(HeapTables, UPPER_BITS).expect("no memory for translation tables");
     write_sysreg!(ttbr1_el1, space.root() as u64);
     // SAFETY: the empty table is complete before the walker can see it, and
     // the walker sees it before anything uses the upper half. The lower

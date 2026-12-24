@@ -16,7 +16,7 @@ A small `no_std` Rust kernel for aarch64. It boots, sets up memory, interrupts a
 The [`squire-runtime`](../crates/runtime) crate does most of this work: it compiles components, links and starts them, and restarts those that crash. The kernel gives it a console, a clock, devices and executable memory (`src/wasm.rs`).
 
 - **Scheduling:** everything runs as tasks on one core ([`squire-sched`](../crates/sched)). A component that waits lets others run. One that does not wait is preempted at the next timer tick.
-- **Memory:** each component instance has its own memory with a limit, so one cannot use up the kernel's heap. Native code checks the bounds of every access to a linear memory. A garbage-collected heap has 4 GiB of addresses of its own instead, of which only what it uses is mapped (`src/gc_heap.rs`), so an access past its end faults and needs no check.
+- **Memory:** each component instance has its own memory with a limit, so one cannot use up the kernel's heap. Each linear memory and each garbage-collected heap has 4 GiB of addresses of its own, of which only what it uses is mapped (`src/memories.rs`). An access past its end faults, so native code does not check for it.
 - **Traps:** a component that traps is stopped, or restarted if the graph says so. Native code traps by faulting, and the exception handler passes those faults to Wasmtime.
 - **Devices:** a driver gets only the device it is linked to. For the UART, that is a few registers and the interrupt (`src/devices.rs`). For a virtio device it is buffers and queues that the kernel owns, never a physical address ([`squire-virtio`](../crates/virtio)).
 - **Power:** pressing the power button turns the machine off once the code it has compiled is on disk. The shell's `shutdown` and `reboot` ask for the same through `squire:power`. A Raspberry Pi cannot cut its own power, so there `shutdown` leaves it halted until it is plugged in again.
@@ -29,6 +29,7 @@ The [`squire-runtime`](../crates/runtime) crate does most of this work: it compi
 | `src/vectors.s`, `src/exceptions.rs` | Exception vector table and handlers |
 | `src/main.rs` | `kernel_main`: the boot sequence, the scheduler and the kernel's own task |
 | `src/mmu.rs` | Identity map, turning on the MMU (tables built by `paging.rs`), executable pages for native code |
+| `src/memories.rs` | WebAssembly's memories, each at addresses of its own |
 | `src/wasm.rs` | Wasmtime: platform hooks, the engines, executable code memory, and the console and clock for `squire-runtime` |
 | `src/output.rs` | `print!` and `println!`, to the serial console and the display |
 | `src/uart.rs` | PL011 serial console |
@@ -39,7 +40,7 @@ The [`squire-runtime`](../crates/runtime) crate does most of this work: it compi
 | `src/gic.rs`, `src/timer.rs` | Interrupt controller and timer |
 | `src/rtc.rs` | The date and time: what was set, or the real-time clock |
 | `src/power.rs`, `src/psci.rs`, `src/restart.rs`, `src/power_button.rs` | Power off and restart, through PSCI or a Raspberry Pi's power manager, and the power button |
-| `src/lib.rs`, `src/machine.rs`, `src/devicetree.rs`, `src/ranges.rs`, `src/bitmap.rs`, `src/cmdline.rs`, `src/console.rs`, `src/terminal.rs`, `src/paging.rs`, `src/bootimage.rs` | Hardware-independent code (what machine this is, the device tree reader, memory ranges, frame bitmap, command line, showing untrusted text, text on a display, translation tables, boot image tar reader), unit tested on the host |
+| `src/lib.rs`, `src/machine.rs`, `src/devicetree.rs`, `src/ranges.rs`, `src/bitmap.rs`, `src/cmdline.rs`, `src/console.rs`, `src/terminal.rs`, `src/paging.rs`, `src/slots.rs`, `src/bootimage.rs` | Hardware-independent code (what machine this is, the device tree reader, memory ranges, frame bitmap, command line, showing untrusted text, text on a display, translation tables, which slots of addresses are taken, boot image tar reader), unit tested on the host |
 | `font/` | The font for the display: the ASCII part of Spleen, by Frederic Cambus (BSD 2-Clause) |
 | `linker.ld` | Memory layout: the kernel is linked at `0x4020_0000`, where the `virt` machine loads it, as a position-independent executable; sections page aligned |
 

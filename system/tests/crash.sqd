@@ -1,7 +1,7 @@
 schema squire:init-service/graph/Graph
 
 // A component that traps on purpose in Winch's code (system/tests/crash.wat):
-// with `unreachable`, a load past the end of its memory, and a division by
+// with `unreachable`, loads past the end of its memory, and a division by
 // zero. Winch's code raises traps by faulting, and the kernel hands the
 // fault to Wasmtime, which reports the trap the instruction raised; the
 // kernel carries on. Each trap gets an instance of its own, and is over long
@@ -23,6 +23,18 @@ instance divide {
     component: "system/tests/crash.wasm"
     link console { from: .Kernel }
     run { arg by, arg zero }
+}
+
+instance "memory-guard" {
+    component: "system/tests/crash.wasm"
+    link console { from: .Kernel }
+    run { arg one, arg two, arg three }
+}
+
+instance "memory-grown" {
+    component: "system/tests/crash.wasm"
+    link console { from: .Kernel }
+    run { arg one, arg two, arg three, arg four }
 }
 
 // The same in Cranelift's code (system/tests/crash-gc.wat), and the traps
@@ -67,4 +79,16 @@ instance "gc-recursion" {
     component: "system/tests/crash-gc.wasm"
     link console { from: .Kernel }
     run { arg one, arg two, arg three, arg four, arg five, arg six }
+}
+
+instance "gc-memory-guard" {
+    component: "system/tests/crash-gc.wasm"
+    link console { from: .Kernel }
+    run { arg one, arg two, arg three, arg four, arg five, arg six, arg seven }
+}
+
+instance "gc-memory-grown" {
+    component: "system/tests/crash-gc.wasm"
+    link console { from: .Kernel }
+    run { arg one, arg two, arg three, arg four, arg five, arg six, arg seven, arg eight }
 }

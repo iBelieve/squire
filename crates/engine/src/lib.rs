@@ -24,8 +24,9 @@
 //!   background and swaps it in (the compile cache's tiers). The compiler
 //!   component itself is this too.
 //!
-//! Native code has no guard pages yet: it checks the bounds of every memory
-//! access.
+//! Native code does not check that an access to memory is in bounds: each
+//! memory has more addresses than an access can reach, and one past its end
+//! faults ([`MEMORY_RESERVATION`]).
 //!
 //! Components may use the WebAssembly GC proposal: structs, arrays and
 //! `i31ref`, typed function references, and exceptions, which Wasmtime
@@ -137,20 +138,16 @@ impl Tier {
     }
 }
 
-/// Bytes of addresses for each store's GC heap: all that its references, of
-/// 32 bits, can name.
-pub const GC_HEAP_RESERVATION: u64 = 4 << 30;
+/// Bytes of addresses for each linear memory, and for each store's GC heap:
+/// all that a 32-bit address or reference can name.
+pub const MEMORY_RESERVATION: u64 = 4 << 30;
 
-/// Bytes of addresses after those that stay unmapped too. An access to a
-/// field adds the field's place in its object to the reference, so it can go
-/// past the reservation; this is far more than any object's fields take.
-/// (An array's elements are checked against its end, which is a 32-bit
-/// address itself.)
-pub const GC_HEAP_GUARD: u64 = 32 << 20;
-
-/// Bytes to allocate beyond what a new linear memory needs, so that it can
-/// grow a little without moving.
-pub const LINEAR_MEMORY_SPARE: u64 = 1 << 20;
+/// Bytes of addresses after those that stay unmapped too. An access adds an
+/// offset to the address: a constant in the instruction, or a field's place
+/// in its object. So it can go past the reservation, but hardly ever by this
+/// much: only an access with a bigger offset checks its bounds. (An array's
+/// elements are checked against its end, which is a 32-bit address itself.)
+pub const MEMORY_GUARD: u64 = 32 << 20;
 
 /// The settings every tier shares.
 fn shared() -> Config {
@@ -185,27 +182,23 @@ fn shared() -> Config {
     // without this refuses such a component.
     config.wasm_component_model_implements(true);
 
-    // Linear memories are plain heap allocations: no address space
-    // reservation, no guard pages, explicit bounds checks, and memories that
-    // move when they grow.
+    // A linear memory has addresses of its own: as many as its 32-bit
+    // addresses can name, and a guard after them, of which only what the
+    // memory has grown to is mapped (in the kernel, `memories.rs`). So
+    // compiled code does not check each access against the memory's size: one
+    // past it faults. A memory that is addressed with 64 bits, or whose pages
+    // are smaller than the machine's, still has its accesses checked.
+    //
+    // A store's GC heap is the same: Wasmtime takes these settings for it
+    // too, as it has none of its own here. The checks took about a third of
+    // the time of programs written in Squire. A GC heap also grows through
+    // the store's resource limiter, as a linear memory does: the limit on
+    // each memory and the shared budget apply to it.
     config.signals_based_traps(true);
-    config.memory_reservation(0);
-    config.memory_guard_size(0);
-    config.memory_reservation_for_growth(LINEAR_MEMORY_SPARE);
-    config.memory_may_move(true);
+    config.memory_reservation(MEMORY_RESERVATION);
+    config.memory_guard_size(MEMORY_GUARD);
+    config.memory_may_move(false);
     config.memory_init_cow(false);
-
-    // A store's GC heap has addresses of its own: as many as its 32-bit
-    // references can name, and a guard after them, of which only what the
-    // heap has grown to is mapped (in the kernel, `gc_heap.rs`). So
-    // compiled code does not check each access against the heap's size: one
-    // past it faults. Those checks took about a third of the time of programs
-    // written in Squire. Like a linear memory, a GC heap grows through the
-    // store's resource limiter: the limit on each memory and the shared
-    // budget apply to it too.
     config.collector(COLLECTOR);
-    config.gc_heap_reservation(GC_HEAP_RESERVATION);
-    config.gc_heap_guard_size(GC_HEAP_GUARD);
-    config.gc_heap_may_move(false);
     config
 }

@@ -20,12 +20,13 @@
 //! executable, and plain data again when Wasmtime is done with them.
 //!
 //! Traps: native code raises them by faulting (an undefined instruction
-//! where the trap is, or a read through null, whose page `mmu` leaves
-//! unmapped), and Wasmtime expects a signal handler to hand it such faults:
+//! where the trap is, a read through null, whose page `mmu` leaves
+//! unmapped, or an access past the end of a memory, where `memories` maps
+//! nothing), and Wasmtime expects a signal handler to hand it such faults:
 //! [`redirect_fault`] does that from the exception handler.
 
 use crate::exceptions::TrapFrame;
-use crate::gc_heap::Memories;
+use crate::memories::{self, Memories};
 use crate::{arch, mmu, timer};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -199,7 +200,7 @@ extern "C" fn wasm_fault(pc: usize, fp: usize, has_faulting_addr: bool, faulting
     // Wasmtime looks for the address in the store's linear memories, and
     // panics if it is in none. It does not know of GC heaps, so it is not
     // told of an address there: then the trap at `pc` is all that it reports.
-    let known_to_wasmtime = has_faulting_addr && faulting_addr < mmu::UPPER;
+    let known_to_wasmtime = has_faulting_addr && !memories::in_gc_heap(faulting_addr);
     handler(pc, fp, known_to_wasmtime, faulting_addr);
     match has_faulting_addr {
         true => {
