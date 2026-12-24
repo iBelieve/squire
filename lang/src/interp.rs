@@ -2146,7 +2146,13 @@ impl Interp {
                         let len = bytes.len();
                         self.charge(len)?;
                         let item = move |i: usize| Value::of_bits(Width::U8, bytes[i].into());
-                        let hidden = move |i| if is_secret { Value::secret(item(i)) } else { item(i) };
+                        let hidden = move |i| {
+                            if is_secret {
+                                Value::secret(item(i))
+                            } else {
+                                item(i)
+                            }
+                        };
                         Box::new((0..len).map(hidden))
                     }
                     Value::Range(start, end) => Box::new((start..end).map(Value::Int)),
@@ -2732,7 +2738,9 @@ impl Interp {
             args = args.iter().map(|arg| arg.open().clone()).collect();
         }
         match (builtin.run)(self, args) {
-            Ok(value) if is_secret && name != "len" && !matches!(value, Value::Nil) => Ok(Value::secret(value)),
+            Ok(value) if is_secret && name != "len" && !matches!(value, Value::Nil) => {
+                Ok(Value::secret(value))
+            }
             Ok(value) => Ok(value),
             Err(message) => self.fail(format!("{name}: {message}")),
         }

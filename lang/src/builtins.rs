@@ -1287,8 +1287,8 @@ fn convert(value: &Value, width: Width) -> Result<Value, String> {
 
 /// As many of the low bits of an integer as `width` has.
 fn low_bits(value: &Value, width: Width) -> Result<Value, String> {
-    let (_, bits) = value.bits().ok_or("bad argument")?;
-    Ok(Value::of_bits(width, width.mask() & bits))
+    let (_, n) = value.int().ok_or("bad argument")?;
+    Ok(Value::of_bits(width, width.bits_of(n)))
 }
 
 /// `a op b` in `a`'s type, wrapping around (two's complement) instead of

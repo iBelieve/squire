@@ -1828,7 +1828,7 @@ impl FnGen {
             }
             StmtKind::Assign(Target::Index(list, index), op, value) => {
                 let list_ty = self.ty(list);
-                note(|| format!("index= {}", coverage::kind(c.checker, &list_ty)));
+                note(|| format!("index= {}", coverage::kind(c.checker, &self.shown_ty(list))));
                 let map = map_types(&list_ty);
                 let (index_ty, item_ty) = match (&map, &list_ty) {
                     (Some((key, value)), _) => (key.clone(), value.clone()),
@@ -2070,7 +2070,13 @@ impl FnGen {
             }
             Expr::Unary(op, operand) => {
                 let ty = self.ty(operand);
-                note(|| format!("unary {} {}", unary_text(*op), kind(c.checker, &ty)));
+                note(|| {
+                    format!(
+                        "unary {} {}",
+                        unary_text(*op),
+                        kind(c.checker, &self.shown_ty(operand))
+                    )
+                });
                 self.expr(c, operand)?;
                 match op {
                     UnOp::Neg => match ty {
@@ -2094,9 +2100,9 @@ impl FnGen {
                 }
             }
             Expr::Binary(op, left, right) => {
-                let (lty, rty) = (self.ty(left), self.ty(right));
+                let (lty, rty) = (self.shown_ty(left), self.shown_ty(right));
                 self.expr(c, left)?;
-                if let (Some(width), BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) = (lty.width(), op)
+                if let (Some(width), BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) = (lty.open().width(), op)
                     && width.bits() == 32
                 {
                     self.wrap();
@@ -2186,7 +2192,7 @@ impl FnGen {
             }
             Expr::Index(base, index) => {
                 let ty = self.ty(base);
-                note(|| format!("index {}", kind(c.checker, &ty)));
+                note(|| format!("index {}", kind(c.checker, &self.shown_ty(base))));
                 self.expr(c, base)?;
                 self.expr(c, index)?;
                 if map_types(&ty).is_some() {
@@ -2901,7 +2907,7 @@ impl FnGen {
                 {
                     let ty = self.ty(arg);
                     note(|| "call drop/1".into());
-                    note(|| format!("call drop/1 0 {}", kind(c.checker, &ty)));
+                    note(|| format!("call drop/1 0 {}", kind(c.checker, &self.shown_ty(arg))));
                     self.take(c, arg)?;
                     if c.checker.affine(&ty) {
                         let drop = helpers::drop(c, &ty)?;
@@ -3512,7 +3518,7 @@ impl FnGen {
             note(|| "for Iter".into());
             return self.for_iter(c, e, name, iter, body);
         }
-        note(|| format!("for {}", kind(c.checker, &ty)));
+        note(|| format!("for {}", kind(c.checker, &self.shown_ty(iter))));
         // A list to walk (a range is walked as numbers).
         let (list_ty, item_ty) = match &ty {
             Ty::List(item) => (ty.clone(), (**item).clone()),
@@ -3731,8 +3737,8 @@ impl FnGen {
         (known, checked): (Option<i64>, bool),
     ) -> Gen {
         use BinOp::*;
-        let (ty, right) = (ty.open(), right.open());
         self.note_binary(c, op, ty, right);
+        let (ty, right) = (ty.open(), right.open());
         if let (Some(width), Some(by)) = (ty.width(), right.width()) {
             // Dividing by a number that is known has a shorter way.
             if !checked && (matches!(op, Add | Sub | Mul) || known.is_none() && matches!(op, Div | Rem)) {
@@ -3947,7 +3953,7 @@ impl FnGen {
                 format!(
                     "call {name}/{} {i} {}",
                     args.len(),
-                    kind(c.checker, &self.ty(arg))
+                    kind(c.checker, &self.shown_ty(arg))
                 )
             });
         }
