@@ -6,6 +6,9 @@
 // it has the same ID, which has to be random, and the same question. Of its
 // addresses, only those of the name asked count, or of one it is an alias of.
 
+pub use @/address/{host_and_port, ipv4}
+pub use @/host/{Host, is_name}
+
 /// What a message starts with.
 record Header be {
     id: U16 at 0
@@ -42,6 +45,13 @@ const INTERNET = u16(1)
 /// A length with both of these bits is a pointer to the rest of the name.
 const POINTER = u8(0xc0)
 
+/// The most bytes in a name's labels, with their lengths, and the most
+/// aliases on the way to an address. A reply can have 64 KiB, and its names
+/// can share their bytes: without limits a small reply would take far more
+/// memory than it has bytes.
+const MAX_NAME = 254
+const MAX_ALIASES = 16
+
 /// The query for `name`'s addresses, with the random `id`.
 pub fn query(id: U16, name: Str) -> Result<Bytes, Str> {
     let labels = name.split(".")
@@ -61,10 +71,17 @@ fn question(labels: List<Str>) -> Bytes {
     out + bytes([0, 0, 1, 0, 1])
 }
 
-/// The addresses, 4 bytes each, that `reply` gives for the query for `name`
-/// with this `id`. None if it is no reply to that, or damaged: the real one
-/// may still come. An error if the server says that the lookup failed.
-pub fn addresses(reply: Bytes, id: U16, name: Str) -> Result<Option<List<Bytes>>, Str> {
+/// What a name's addresses are.
+pub record Answer {
+    /// 4 bytes each.
+    addresses: List<Bytes>
+    /// For how many seconds they may be kept.
+    keep: Int
+}
+
+/// The answer that `reply` gives to the query for `name` with this `id`. None
+/// if it is no reply to that, or damaged: the real one may still come. An error if the server says that the lookup failed.
+pub fn answer(reply: Bytes, id: U16, name: Str) -> Result<Option<Answer>, Str> {
     let Some(header) = header_of(reply, id) else { return Ok(None) }
     let reader = Reader { message: reply, at: HEADER }
     if !reader.is_past(name) {
@@ -76,8 +93,8 @@ pub fn addresses(reply: Bytes, id: U16, name: Str) -> Result<Option<List<Bytes>>
     if header.flags & (ERROR | IS_CUT) != 0 {
         return Err("the DNS server failed to look up {name} (error {header.flags & ERROR})")
     }
-    match reader.addresses(name, int(header.answers)) {
-        Some(found) if found.len() == 0 => Err("{name} has no IPv4 address (DNS)"),
+    match reader.answer(name, int(header.answers)) {
+        Some(found) if found.addresses.len() == 0 => Err("{name} has no IPv4 address (DNS)"),
         found => Ok(found),
     }
 }
@@ -117,6 +134,7 @@ fn Reader.take(self, count: Int) -> Option<Bytes>
 /// A name, in lower case.
 fn Reader.name(self) -> Option<Str> {
     var labels: List<Str> = []
+    var length = 0
     // Where to go on after the name, once a pointer has led elsewhere.
     var after: Option<Int> = None
     while true {
@@ -135,26 +153,38 @@ fn Reader.name(self) -> Option<Str> {
             after = Some(after.unwrap_or(self.at))
             self.at = target
         } else {
+            length += 1 + int(size)
+            if length > MAX_NAME {
+                return None
+            }
             labels.push(lower(self.take(int(size))?.utf8()?))
-        }
-        if labels.len() > 127 {
-            return None
         }
     }
 }
 
-/// The addresses of `name` in the next `count` records.
-fn Reader.addresses(self, name: Str, count: Int) -> Option<List<Bytes>> {
+/// The addresses of `name` in the next `count` records. They may be kept as
+/// long as every record they are from.
+fn Reader.answer(self, name: Str, count: Int) -> Option<Answer> {
     var names = [lower(name)]
-    var found: List<Bytes> = []
+    var addresses: List<Bytes> = []
+    var keep = 0xffff_ffff
     for _ in 0..count {
         let owner = self.name()?
         let start = Start.from_bytes(self.take(START)?, 0).ok()?
         let end = self.at + int(start.size)
         if start.class_ == INTERNET && names.contains(owner) {
             match start.kind {
-                ADDRESS if start.size == 4 => found.push(self.take(4)?),
-                ALIAS => names.push(self.name()?),
+                ADDRESS if start.size == 4 => {
+                    addresses.push(self.take(4)?)
+                    keep = min(keep, int(start.keep))
+                }
+                ALIAS => {
+                    if names.len() > MAX_ALIASES {
+                        return None
+                    }
+                    names.push(self.name()?)
+                    keep = min(keep, int(start.keep))
+                }
                 _ => {}
             }
         }
@@ -163,7 +193,7 @@ fn Reader.addresses(self, name: Str, count: Int) -> Option<List<Bytes>> {
         }
         self.at = end
     }
-    Some(found)
+    Some(Answer { addresses, keep })
 }
 
 /// `text` with its ASCII letters in lower case.
@@ -187,8 +217,8 @@ fn reply(name: Str, flags: Int, records: List<Bytes>) -> Bytes {
 }
 
 // A record of the name at `at` in the message.
-fn record_of(at: Int, kind: U16, data: Bytes) -> Bytes {
-    let start = Start { kind, class_: INTERNET, keep: 60, size: u16(data.len()) }
+fn record_of(at: Int, kind: U16, data: Bytes, keep: Int = 60) -> Bytes {
+    let start = Start { kind, class_: INTERNET, keep: u32(keep), size: u16(data.len()) }
     bytes([0xc0, u8(at)]) + start.to_bytes() + data
 }
 
@@ -203,25 +233,25 @@ test "addresses are those of the name, or of what it is an alias of" {
     let one = bytes([10, 0, 0, 1])
     let two = bytes([10, 0, 0, 2])
     let plain = reply("A.test", 0, [record_of(12, ADDRESS, one), record_of(12, ADDRESS, two)])
-    assert_eq(addresses(plain, 7, "a.Test"), Ok(Some([one, two])))
+    assert_eq(answer(plain, 7, "a.Test"), Ok(Some(Answer { addresses: [one, two], keep: 60 })))
     // `a.test` is an alias of `b.test`, whose name is at 36 and ends in a
     // pointer to `test`. What is said of `test` itself, at 14, does not count.
-    let alias = record_of(12, ALIAS, bytes([1, 98, 0xc0, 14]))
+    let alias = record_of(12, ALIAS, bytes([1, 98, 0xc0, 14]), keep: 30)
     let through = reply("a.test", 0, [alias, record_of(14, ADDRESS, one), record_of(36, ADDRESS, two)])
-    assert_eq(addresses(through, 7, "a.test"), Ok(Some([two])))
+    assert_eq(answer(through, 7, "a.test"), Ok(Some(Answer { addresses: [two], keep: 30 })))
 }
 
 test "a reply to something else does not count" {
     let good = reply("a.test", 0, [record_of(12, ADDRESS, bytes(4))])
-    assert_eq(addresses(good, 8, "a.test"), Ok(None))
-    assert_eq(addresses(good, 7, "b.test"), Ok(None))
-    assert_eq(addresses(query(7, "a.test")?, 7, "a.test"), Ok(None))
+    assert_eq(answer(good, 8, "a.test"), Ok(None))
+    assert_eq(answer(good, 7, "b.test"), Ok(None))
+    assert_eq(answer(query(7, "a.test")?, 7, "a.test"), Ok(None))
     // Nor does one that is cut anywhere, or whose names go around in circles.
     for size in 0..good.len() {
-        assert_eq(addresses(good[0..size], 7, "a.test"), Ok(None))
+        assert_eq(answer(good[0..size], 7, "a.test"), Ok(None))
     }
     let circle = reply("a.test", 0, [bytes([0xc0, 24]) + bytes(20)])
-    assert_eq(addresses(circle, 7, "a.test"), Ok(None))
+    assert_eq(answer(circle, 7, "a.test"), Ok(None))
 }
 
 test "a lookup can fail" {
@@ -231,6 +261,24 @@ test "a lookup can fail" {
         (0x200, "the DNS server failed to look up a.test (error 0)"),
         (0, "a.test has no IPv4 address (DNS)"),
     ] {
-        assert_eq(addresses(reply("a.test", flags, []), 7, "a.test"), Err(why))
+        assert_eq(answer(reply("a.test", flags, []), 7, "a.test"), Err(why))
     }
+}
+
+test "a reply cannot take much memory with long names or many aliases" {
+    let address = record_of(12, ADDRESS, bytes([1, 2, 3, 4]))
+    // An alias to a name of some labels of 63 letters.
+    let long = fn(labels: Int) {
+        var name = bytes(0)
+        for _ in 0..labels { name.push_bytes(bytes([u8(63)]) + bytes(63)) }
+        record_of(12, ALIAS, name + bytes(1))
+    }
+    let read = fn(records: List<Bytes>) { answer(reply("squire.test", 0, records), 7, "squire.test") }
+    let found = Ok(Some(Answer { addresses: [bytes([1, 2, 3, 4])], keep: 60 }))
+    assert_eq(read([long(3), address]), found)
+    assert_eq(read([long(4), address]), Ok(None))
+    let alias = record_of(12, ALIAS, bytes([0xc0, 12]))
+    let aliases = fn(count: Int) { (0..count).iter().map(fn(_) { alias }).to_list() }
+    assert_eq(read(aliases(MAX_ALIASES) + [address]), found)
+    assert_eq(read(aliases(MAX_ALIASES + 1) + [address]), Ok(None))
 }

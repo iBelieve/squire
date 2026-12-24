@@ -4,7 +4,7 @@
 //! ([`component`]).
 
 use crate::abi::{AbiType, TypeDef, note_case_fields};
-use crate::ast::{AVAILABLE, StmtKind, TypeBody, WHY_MISSING};
+use crate::ast::{AVAILABLE, Block, StmtKind, TypeBody, TypeExpr, WHY_MISSING};
 use crate::compile::Profile;
 use crate::module::{
     CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, LINK, Notes, StreamNames, Use,
@@ -338,8 +338,24 @@ fn needs_id(resolve: &Resolve, iface: InterfaceId) -> Option<&str> {
 enum Base {
     /// [`APP_WORLD`]: the file is an app.
     App,
-    /// A package file: the console, if it prints, and these exports.
-    Package { console: bool, exports: Vec<String> },
+    /// A package file: these exports, and the console, if it prints. If it
+    /// `runs`, it is an app too.
+    Package {
+        console: bool,
+        runs: bool,
+        exports: Vec<String>,
+    },
+}
+
+/// Whether a package file is an app too: it has a `fn run(args: List<Str>)`
+/// of its own, which init calls to configure a service.
+fn runs(program: &Block) -> bool {
+    let words = TypeExpr::Named("List".into(), vec![TypeExpr::Named("Str".into(), vec![])]);
+    program.stmts.iter().any(|stmt| {
+        matches!(&stmt.kind, StmtKind::Fn(def)
+            if def.name.as_deref() == Some("run")
+                && matches!(&def.params[..], [args] if args.ty.as_ref() == Some(&words)))
+    })
 }
 
 /// Make the world of a file with `use` lines in `resolve`: `base` and
@@ -373,7 +389,9 @@ fn file_world(
     let console = package(resolve, APP_WORLD.0, None)?;
     let mut text = "package squire-build:uses;\n\nworld file {\n".to_string();
     match &base {
-        Base::App => text.push_str(&format!("  include {};\n", path(resolve, console, APP_WORLD.1))),
+        Base::App | Base::Package { runs: true, .. } => {
+            text.push_str(&format!("  include {};\n", path(resolve, console, APP_WORLD.1)));
+        }
         Base::Package { console: true, .. } => {
             text.push_str(&format!("  import {};\n", path(resolve, console, "console")));
         }
@@ -787,6 +805,7 @@ fn package_file_in(
             uses,
             Base::Package {
                 console,
+                runs: runs(&program),
                 exports: exported,
             },
         )?;

@@ -68,7 +68,6 @@ mkdir -p "$(dirname "$out")"
 # A service's are in services/NAME/, and its drivers in services/NAME/drivers/:
 # the folder decides what a component may use (tools/mkimage/src/wiring.rs).
 components=(
-    egress=services/network/egress.wasm
     ssh=services/ssh/ssh.wasm
     rogue-driver=system/tests/rogue-driver.wasm
     wasi-adapter=system/wasi.wasm
@@ -128,6 +127,7 @@ files+=("services/language/lang.wasm=$lang")
 squire_files=(
     system/init.wasm=system/init
     services/todo/todo.wasm=components/todo.sq
+    services/network/egress.wasm=components/egress
     services/network/http.wasm=components/http
     services/network/netstack.wasm=components/netstack
     services/network/time.wasm=components/time

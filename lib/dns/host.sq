@@ -1,0 +1,64 @@
+// Hosts, as people and programs name them.
+use @/address/ipv4
+
+/// A host by its name or address.
+pub enum Host {
+    /// A DNS name, in lower case.
+    Name(Str)
+    /// The 4 bytes of an IPv4 address.
+    Address(Bytes)
+}
+
+/// `text` as a host: an IPv4 address, or a DNS name of letters, digits and
+/// hyphens (RFC 1123), which may end in a dot.
+pub fn Host.parse(text: Str) -> Result<Host, Str>
+    ensures Ok(.Name(name)) => is_name(name)
+    ensures Ok(.Address(address)) => address.len() == 4
+{
+    if let Some(address) = ipv4(text) {
+        return Ok(.Address(address))
+    }
+    let out = StrBuilder()
+    for c in text {
+        out.push_char(c.to_ascii_lowercase())
+    }
+    let lower = out.to_str()
+    let name = if lower.ends_with(".") { lower.byte_slice(start: 0, end: lower.byte_len() - 1) } else { lower }
+    if is_name(name) { Ok(.Name(name)) } else { Err("\"{text}\" is not a host name") }
+}
+
+/// `example.com`, or `10.0.2.2`.
+pub fn Host.show(self) -> Str {
+    match self {
+        .Name(name) => name,
+        .Address(address) => address.iter().map(fn(part) { "{part}" }).to_list().join("."),
+    }
+}
+
+/// Whether `text` is a DNS name, in lower case. One of only digits and dots is
+/// not: it is an address, maybe a wrong one.
+pub fn is_name(text: Str) -> Bool {
+    text.byte_len() <= 253 && text.split(".").iter().all(is_label) &&
+        !text.chars().all(fn(c) { c.is_ascii_digit() || c == '.' })
+}
+
+fn is_label(text: Str) -> Bool {
+    let size = text.byte_len()
+    size >= 1 && size <= 63 && !text.starts_with("-") && !text.ends_with("-") &&
+        text.chars().all(fn(c) { c.is_ascii_digit() || c.is_ascii_lowercase() || c == '-' })
+}
+
+test "a host is a name or an address" {
+    assert_eq(Host.parse("EXAMPLE.com."), Ok(.Name("example.com")))
+    assert_eq(Host.parse("10.0.2.2"), Ok(.Address(bytes([10, 0, 2, 2]))))
+    for text in ["example.com", "xn--bcher-kva.example", "a", "3com.com", "10.0.2.2"] {
+        assert_eq(Host.parse(text)?.show(), text)
+    }
+}
+
+test "what is no host name is refused" {
+    let long = ["a"].repeat(64).join("")
+    for host in ["", ".", "a..b", "-a.com", "a-.com", "a_b.com", "a b", "1.2.3", "999.1.1.1", "*.com", "é.com", "{long}.com"] {
+        assert_eq(Host.parse(host), Err("\"{host}\" is not a host name"))
+    }
+}
