@@ -420,7 +420,7 @@ fn Shell.storage_lines(self, verb: Str, args: List<Str>) -> Result<List<Str>, St
             Ok([line])
         }
         "spawn" => await spawn(self.place, args),
-        "squire" => if args.len() == 0 { self.start_repl() } else { build(self.place, args) },
+        "squire" => if args.len() == 0 { self.start_repl() } else { await build(self.place, args) },
         _ => self.unknown(verb),
     }
 }

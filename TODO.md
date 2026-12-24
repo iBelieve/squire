@@ -42,7 +42,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 - Read and write a part of a file. It is all or nothing now, so changing one byte of a large file saves all of it again. `sftp` needs it too, to read a file over 1 MiB out of order or change a part of it.
 - Save the contents of large files without the journal. They go to the disk twice now, but nothing uses them before the last step, so only that has to be in it.
-- Save what `squire build` makes in the shell if it is more than 1 MiB, by giving the store a stream.
 - Run components larger than 4 MiB from the disk. The kernel's compiler has memory for about that much code, and the shell reads them whole, because the launcher takes a component as Bytes.
 - Erase files in the trash early when the disk is full. Until their 30 days are over, deleting files does not free any space, unless not even a block is left.
 - Keep files in the trash when the clock is wrong for a while. If it was behind when a file was deleted, or is ahead later, the file looks older than 30 days and is erased.

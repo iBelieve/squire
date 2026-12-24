@@ -31,6 +31,9 @@ const MAX_WAIT = u64(1_000_000_000)
 // for about this much code.
 const MAX_COMPONENT = 4 * 1024 * 1024
 
+// How much of a component is given to the store at once, to save.
+const PART = 256 * 1024
+
 /// A program that `run` started, whose console the shell has.
 pub resource Program {
     instance: Instance,
@@ -180,14 +183,24 @@ pub fn build(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     match place.open_file(source, false)?.read_all()?.utf8() {
         Some(text) => {
             let before = Clock.now()
-            let wasm = Compiler.build(text)?
+            var wasm = Compiler.build(text)?
             let ms = ms_since(before)
             let file = place.open_file(out, true)?
-            let version = file.write_all(wasm)?
             let kib = (wasm.len() + 1023) / 1024
+            let version = (await file.write(parts(wasm)))?
             Ok(["built {name_of(file, out)} version {version} ({kib} KiB) in {ms} ms: run {out} runs it"])
         }
         None => Err("{source} is not UTF-8 text"),
+    }
+}
+
+// `data` in the parts it is saved in: the store takes at most 1 MiB at once.
+fn parts(own data: Bytes) -> Stream<Bytes, Str> {
+    var at = 0
+    while at < data.len() {
+        let end = min(at + PART, data.len())
+        yield data[at..end]
+        at = end
     }
 }
 
@@ -307,7 +320,7 @@ test "commands about components say how they are used" {
     assert_eq(stop([]), Err("takes an instance's name"))
     let usage = Err("takes nothing (for the REPL), or build FILE.sq [OUT.wasm]")
     for args in [["build"], ["make", "a.sq"], ["build", "a.sq", "b.wasm", "c"]] {
-        assert_eq(build(place, args), usage)
+        assert_eq(await build(place, args), usage)
     }
 }
 
@@ -421,17 +434,25 @@ test "a component comes from its file in parts, up to a size" {
 test "a program is built, and then runs" {
     let place = place_with_components()?
     let _ = place.open_file("a.sq", true)?.write_all(bytes("code"))?
-    assert_eq(build(place, ["build", "a.sq"])?, ["built a.wasm version 1 (1 KiB) in 0 ms: run a.wasm runs it"])
-    assert_eq(build(place, ["build", "a.sq", "b.wasm"])?, ["built b.wasm version 1 (1 KiB) in 0 ms: run b.wasm runs it"])
+    assert_eq((await build(place, ["build", "a.sq"]))?, ["built a.wasm version 1 (1 KiB) in 0 ms: run a.wasm runs it"])
+    assert_eq((await build(place, ["build", "a.sq", "b.wasm"]))?, ["built b.wasm version 1 (1 KiB) in 0 ms: run b.wasm runs it"])
     let (program, _) = (await run(place, ["b.wasm"]))?
     assert_eq(await program.lines(), (["[b] code"], None))
+}
+
+test "a program of more than 1 MiB is saved whole" {
+    let place = place_with_components()?
+    let code = ["code"].repeat(300_000).join(" ")
+    let _ = place.open_file("a.sq", true)?.write_all(bytes(code))?
+    let _ = (await build(place, ["build", "a.sq"]))?
+    assert(place.open_file("a.wasm", false)?.read_all()? == bytes("wants:{CONSOLE} {code}"), "all of it")
 }
 
 test "what is not a program is not built" {
     let place = place_with_components()?
     let _ = place.open_file("empty.sq", true)?.write_all(bytes(""))?
     let _ = place.open_file("bad.sq", true)?.write_all(bytes([u8(0xff)]))?
-    assert_eq(build(place, ["build", "empty.sq"]), Err("no code"))
-    assert_eq(build(place, ["build", "bad.sq"]), Err("bad.sq is not UTF-8 text"))
-    assert_eq(build(place, ["build", "none.sq"]), Err("no file none.sq"))
+    assert_eq(await build(place, ["build", "empty.sq"]), Err("no code"))
+    assert_eq(await build(place, ["build", "bad.sq"]), Err("bad.sq is not UTF-8 text"))
+    assert_eq(await build(place, ["build", "none.sq"]), Err("no file none.sq"))
 }
