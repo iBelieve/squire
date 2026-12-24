@@ -58,6 +58,9 @@ pub enum From {
     Device(Str),
     /// The instance of this name.
     Instance(Str),
+    /// All the instances of these names, for `use every` in Squire. It can be
+    /// none, and one that was left out is not there for it.
+    Every(List<Str>),
     /// Nobody, for an import it can do without: `use optional` in Squire,
     /// `squire_optional::imports!` in Rust. One from an instance that was left
     /// out is not there for it either.
@@ -84,6 +87,8 @@ pub fn Wire.text(self) -> Str {
         .Kernel => "{self.name} <- kernel",
         .Device(device) => "{self.name} <- kernel {device}",
         .Instance(name) => "{self.name} <- {name}",
+        .Every(names) if names.len() == 0 => "{self.name} <- none",
+        .Every(names) => "{self.name} <- each of {names.join(" ")}",
         .Nothing => "{self.name} <- nothing",
     }
 }

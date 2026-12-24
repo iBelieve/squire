@@ -6,6 +6,15 @@ package squire:ethernet@0.1.0
 /// caller linked to the driver through the kernel gets an error, not a
 /// trap, if the driver traps.
 interface Link {
+    /// Frames that arrived.
+    record Received {
+        /// Oldest first.
+        frames: List<Bytes>,
+        /// How many frames `receive` has given since the driver started, with
+        /// these: for `arrival`.
+        so_far: U64,
+    }
+
     /// The network card's MAC address: 6 bytes.
     fn mac() -> Result<Bytes, Str>
 
@@ -14,12 +23,14 @@ interface Link {
     /// card took it: if it has no room, try again a little later.
     fn send(frame: Bytes) -> Result<Bool, Str>
 
-    /// Frames that arrived since the last call, oldest first, without
-    /// waiting for any; if there are many, the next call returns the rest.
-    fn receive() -> Result<List<Bytes>, Str>
+    /// The frames that arrived since the last call, without waiting for any;
+    /// if there are many, the next call returns the rest.
+    fn receive() -> Result<Received, Str>
 
     /// Wait until `receive` has a frame, up to `timeout_ns` nanoseconds (at
-    /// most 100 ms). The driver takes other calls meanwhile, but only one of
-    /// these at a time.
-    async fn arrival(timeout_ns: U64) -> Result<Nil, Str>
+    /// most 100 ms). `seen` is the `so_far` of the last call of `receive` that
+    /// the caller knows of: if there was one after it, this returns at once.
+    /// The driver takes other calls meanwhile, more of these too, and a frame
+    /// ends them all.
+    async fn arrival(seen: U64, timeout_ns: U64) -> Result<Nil, Str>
 }

@@ -186,6 +186,9 @@ fn Parsed.uses(self) -> Result<List<InterfaceUse>, Problem> {
                     if other.optional != one.optional {
                         return Err(wrong(one.at, "line {other.at.line} says otherwise about whether {shown} is optional: a package can do without it, or not"))
                     }
+                    if other.every != one.every {
+                        return Err(wrong(one.at, "line {other.at.line} says otherwise about whether this is every {shown}: a package uses one, or each there is"))
+                    }
                     if other.version != one.version {
                         return Err(wrong(one.at, "line {other.at.line} uses another version of {shown}: a package uses one"))
                     }

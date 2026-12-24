@@ -295,6 +295,7 @@ fn Writer.interface_uses(self, uses: List<InterfaceUse>) {
 fn Writer.interface_use(self, one: InterfaceUse) {
     self.pos(one.at)
     self.flag(one.optional)
+    self.flag(one.every)
     self.text(one.package)
     self.optional_text(one.version)
     self.used(one.names)

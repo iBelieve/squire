@@ -27,7 +27,10 @@ interface sockets {
     dns-servers: list<ipv4-address>,
   }
 
-  /// A TCP connection. Dropping it closes it.
+  /// A TCP connection. Dropping it closes it. One that is quiet for 10
+  /// seconds is asked whether the peer is still there, and it ends if
+  /// nothing has been heard for 30 seconds after a question. Calls give an
+  /// error then, and when the peer resets it.
   resource tcp-connection {
     /// Whether it is established, after waiting for it. An error if it
     /// never will be: refused, reset, or timed out.
@@ -85,9 +88,7 @@ interface listen {
     accept: async func() -> result<option<accepted>, string>;
   }
 
-  /// A TCP connection from outside. Dropping it closes it. It ends when
-  /// the peer has not been heard from for 30 seconds; one that is only
-  /// quiet is asked every 10 whether it is there.
+  /// A TCP connection from outside. It ends as those of `Sockets` do.
   resource accepted {
     /// Who it is from: `192.0.2.1:50000`.
     peer: func() -> result<string, string>;

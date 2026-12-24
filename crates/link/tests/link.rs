@@ -1739,3 +1739,337 @@ fn a_callee_ends_with_its_last_holder() -> Result<()> {
         Ok(())
     })
 }
+
+/// A provider of `test:link/counters`, a counter that has a method, and of
+/// `test:link/shelf`, functions that use it. Its counters count from `base`.
+fn shelf(base: u32) -> String {
+    format!(
+        r#"
+(component
+  (type $counter (resource (rep i32)))
+  (core func $new (canon resource.new $counter))
+  (core func $drop (canon resource.drop $counter))
+  (core module $m
+    (import "" "new" (func $new (param i32) (result i32)))
+    (import "" "drop" (func $drop (param i32)))
+    (memory (export "mem") 1)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
+    (func (export "make") (param i32) (result i32) (call $new (local.get 0)))
+    (func (export "get") (param i32) (result i32) (i32.add (local.get 0) (i32.const {base})))
+    (func (export "take") (param i32) (result i32)
+      (call $drop (local.get 0))
+      (i32.store8 (i32.const 16) (i32.const 0))
+      (i32.store (i32.const 20) (i32.const {base}))
+      (i32.const 16))
+    (func (export "boom") (result i32) unreachable))
+  (core instance $i (instantiate $m
+    (with "" (instance (export "new" (func $new)) (export "drop" (func $drop))))))
+  (alias core export $i "mem" (core memory $mem))
+  (alias core export $i "realloc" (core func $realloc))
+  (func $make (param "n" u32) (result (own $counter)) (canon lift (core func $i "make")))
+  (func $get (param "self" (borrow $counter)) (result u32) (canon lift (core func $i "get")))
+  (func $take (param "c" (own $counter)) (result (result u32 (error string)))
+    (canon lift (core func $i "take") (memory $mem) (realloc $realloc)))
+  (func $boom (result (result u32 (error string)))
+    (canon lift (core func $i "boom") (memory $mem) (realloc $realloc)))
+  (component $counters
+    (import "counter" (type $c (sub resource)))
+    (import "get" (func $get (param "self" (borrow $c)) (result u32)))
+    (export $e "counter" (type $c))
+    (export "[method]counter.get" (func $get) (func (param "self" (borrow $e)) (result u32))))
+  (instance $counters (instantiate $counters (with "counter" (type $counter)) (with "get" (func $get))))
+  (component $shelf
+    (import "counter" (type $c (sub resource)))
+    (import "make" (func $make (param "n" u32) (result (own $c))))
+    (import "take" (func $take (param "c" (own $c)) (result (result u32 (error string)))))
+    (import "boom" (func $boom (result (result u32 (error string)))))
+    (export $e "counter" (type $c))
+    (export "make" (func $make) (func (param "n" u32) (result (own $e))))
+    (export "take" (func $take) (func (param "c" (own $e)) (result (result u32 (error string)))))
+    (export "boom" (func $boom)))
+  (instance $shelf (instantiate $shelf
+    (with "counter" (type $counter))
+    (with "make" (func $make))
+    (with "take" (func $take))
+    (with "boom" (func $boom))))
+  (export "test:link/counters" (instance $counters))
+  (export "test:link/shelf" (instance $shelf))
+)
+"#
+    )
+}
+
+/// A caller of every provider of `test:link/shelf`: `count` is how many run,
+/// `name` the name of number `i`, `get` what a counter `n` of number `i`
+/// says, `give` 0 if number `to` takes a counter that number `from` made (1
+/// if it gets an error), `boom` 1 if a call in number `i` fails, and `hoard`
+/// keeps a counter of each.
+const EVERY: &str = r#"
+(component
+  (import "test:link/counters" (instance $counters
+    (export "counter" (type $counter (sub resource)))
+    (export "[method]counter.get" (func (param "self" (borrow $counter)) (result u32)))))
+  (alias export $counters "counter" (type $counter))
+  (import "shelves" (instance $shelves
+    (export "counter" (type $c (eq $counter)))
+    (export "shelf" (type $s (sub resource)))
+    (export "[static]shelf.providers" (func (result (list (own $s)))))
+    (export "[method]shelf.provider-name" (func (param "self" (borrow $s)) (result string)))
+    (export "[method]shelf.make" (func (param "self" (borrow $s)) (param "n" u32) (result (own $c))))
+    (export "[method]shelf.take" (func (param "self" (borrow $s)) (param "c" (own $c))
+      (result (result u32 (error string)))))
+    (export "[method]shelf.boom" (func (param "self" (borrow $s)) (result (result u32 (error string)))))))
+  (alias export $shelves "shelf" (type $shelf))
+  (core module $libc
+    (memory (export "mem") 1)
+    (global $bump (mut i32) (i32.const 1024))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $p i32)
+      (local.set $p (global.get $bump))
+      (global.set $bump (i32.add (local.get $p) (i32.and (i32.add (local.get 3) (i32.const 15)) (i32.const -8))))
+      (local.get $p)))
+  (core instance $libc (instantiate $libc))
+  (core func $get (canon lower (func $counters "[method]counter.get")))
+  (core func $all (canon lower (func $shelves "[static]shelf.providers")
+    (memory (core memory $libc "mem")) (realloc (core func $libc "realloc"))))
+  (core func $name (canon lower (func $shelves "[method]shelf.provider-name")
+    (memory (core memory $libc "mem")) (realloc (core func $libc "realloc"))))
+  (core func $make (canon lower (func $shelves "[method]shelf.make")))
+  (core func $take (canon lower (func $shelves "[method]shelf.take")
+    (memory (core memory $libc "mem")) (realloc (core func $libc "realloc"))))
+  (core func $boom (canon lower (func $shelves "[method]shelf.boom")
+    (memory (core memory $libc "mem")) (realloc (core func $libc "realloc"))))
+  (core func $drop (canon resource.drop $counter))
+  (core func $drop-shelf (canon resource.drop $shelf))
+  (core module $m
+    (import "" "mem" (memory 1))
+    (import "" "get" (func $get (param i32) (result i32)))
+    (import "" "all" (func $all (param i32)))
+    (import "" "name" (func $name (param i32 i32)))
+    (import "" "make" (func $make (param i32 i32) (result i32)))
+    (import "" "take" (func $take (param i32 i32 i32)))
+    (import "" "boom" (func $boom (param i32 i32)))
+    (import "" "drop" (func $drop (param i32)))
+    (import "" "drop-shelf" (func $drop-shelf (param i32)))
+    ;; Number `i`, with the others dropped.
+    (func $shelf (param $i i32) (result i32)
+      (local $n i32) (local $p i32) (local $k i32) (local $it i32) (local $found i32)
+      (call $all (i32.const 200))
+      (local.set $p (i32.load (i32.const 200)))
+      (local.set $n (i32.load (i32.const 204)))
+      (block $done
+        (loop $next
+          (br_if $done (i32.eq (local.get $k) (local.get $n)))
+          (local.set $it (i32.load (i32.add (local.get $p) (i32.shl (local.get $k) (i32.const 2)))))
+          (if (i32.eq (local.get $k) (local.get $i))
+            (then (local.set $found (local.get $it)))
+            (else (call $drop-shelf (local.get $it))))
+          (local.set $k (i32.add (local.get $k) (i32.const 1)))
+          (br $next)))
+      (local.get $found))
+    (func (export "count") (result i32)
+      (drop (call $shelf (i32.const -1)))
+      (i32.load (i32.const 204)))
+    (func (export "name") (param i32) (result i32)
+      (local $s i32)
+      (local.set $s (call $shelf (local.get 0)))
+      (call $name (local.get $s) (i32.const 300))
+      (call $drop-shelf (local.get $s))
+      (i32.const 300))
+    (func $new (param $i i32) (param $n i32) (result i32)
+      (local $s i32) (local $c i32)
+      (local.set $s (call $shelf (local.get $i)))
+      (local.set $c (call $make (local.get $s) (local.get $n)))
+      (call $drop-shelf (local.get $s))
+      (local.get $c))
+    (func (export "get") (param $i i32) (param $n i32) (result i32)
+      (local $c i32) (local $v i32)
+      (local.set $c (call $new (local.get $i) (local.get $n)))
+      (local.set $v (call $get (local.get $c)))
+      (call $drop (local.get $c))
+      (local.get $v))
+    (func (export "give") (param $from i32) (param $to i32) (result i32)
+      (local $s i32)
+      (local.set $s (call $shelf (local.get $to)))
+      (call $take (local.get $s) (call $new (local.get $from) (i32.const 1)) (i32.const 400))
+      (call $drop-shelf (local.get $s))
+      (i32.load8_u (i32.const 400)))
+    (func (export "boom") (param $i i32) (result i32)
+      (local $s i32)
+      (local.set $s (call $shelf (local.get $i)))
+      (call $boom (local.get $s) (i32.const 400))
+      (call $drop-shelf (local.get $s))
+      (i32.load8_u (i32.const 400)))
+    (func (export "hoard")
+      (drop (call $new (i32.const 0) (i32.const 1)))
+      (drop (call $new (i32.const 1) (i32.const 1)))))
+  (core instance $i (instantiate $m (with "" (instance
+    (export "mem" (memory $libc "mem"))
+    (export "get" (func $get))
+    (export "all" (func $all))
+    (export "name" (func $name))
+    (export "make" (func $make))
+    (export "take" (func $take))
+    (export "boom" (func $boom))
+    (export "drop" (func $drop))
+    (export "drop-shelf" (func $drop-shelf))))))
+  (func (export "count") (result u32) (canon lift (core func $i "count")))
+  (func (export "name") (param "i" u32) (result string)
+    (canon lift (core func $i "name") (memory (core memory $libc "mem"))))
+  (func (export "get") (param "i" u32) (param "n" u32) (result u32) (canon lift (core func $i "get")))
+  (func (export "give") (param "from" u32) (param "to" u32) (result u32) (canon lift (core func $i "give")))
+  (func (export "boom") (param "i" u32) (result u32) (canon lift (core func $i "boom")))
+  (func (export "hoard") (canon lift (core func $i "hoard"))))
+"#;
+
+const COUNTERS: &str = "test:link/counters";
+const SHELF: &str = "test:link/shelf";
+
+/// Instantiate [`EVERY`] with the providers `red`, whose counters count from
+/// 100, `blue`, from 200, and `gone`, an empty place.
+async fn link_every(
+    scheduler: &Handle,
+    cleanups: &Cleanups,
+) -> Result<(Store<Caller>, Instance, Vec<ProviderId>)> {
+    let engine = engine();
+    let mut links = Links::new(scheduler.clone(), cleanups.clone());
+    let mut each = Vec::new();
+    for (name, base) in [("red", 100), ("blue", 200), ("gone", 300)] {
+        let component = Component::new(&engine, shelf(base))?;
+        let callee = if name == "gone" {
+            Callee::empty(name, &component, "it is not there".into())
+        } else {
+            let (store, instance) = instantiate(&engine, &component).await?;
+            Callee::new(name, store, instance, &component, None, None)
+        };
+        each.push((name.to_string(), links.add(callee)));
+    }
+    let ids: Vec<ProviderId> = each.iter().map(|&(_, id)| id).collect();
+    let caller = Component::new(&engine, EVERY)?;
+    let mut linker = Linker::new(&engine);
+    let get: fn(&mut Caller) -> &mut Links<()> = |caller| &mut caller.links;
+    links.link_every(&mut linker, &caller, "shelves", SHELF, &each, get)?;
+    links.link_shared(&mut linker, &caller, COUNTERS, &ids, get)?;
+    let mut store = store(&engine, Caller { links });
+    let instance = linker.instantiate_async(&mut store, &caller).await?;
+    Ok((store, instance, ids))
+}
+
+#[test]
+fn every_provider_is_a_value() -> Result<()> {
+    run(|scheduler| async move {
+        let (mut store, instance, ids) = link_every(&scheduler, &Cleanups::default()).await?;
+        // The one that is not there is left out.
+        assert_eq!(
+            call::<(), (u32,)>(&mut store, &instance, "count", ()).await?,
+            (2,)
+        );
+        for (i, name) in ["red", "blue"].into_iter().enumerate() {
+            let (named,): (String,) = call(&mut store, &instance, "name", (i as u32,)).await?;
+            assert_eq!(named, name);
+        }
+        for id in ids {
+            assert_eq!(store.data().links.handles(id), 0);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_method_goes_to_the_provider_its_resource_is_in() -> Result<()> {
+    run(|scheduler| async move {
+        let (mut store, instance, ids) = link_every(&scheduler, &Cleanups::default()).await?;
+        for (i, says) in [(0u32, 107), (1, 207), (0, 107)] {
+            let (value,): (u32,) = call(&mut store, &instance, "get", (i, 7u32)).await?;
+            assert_eq!(value, says);
+        }
+        call::<(), ()>(&mut store, &instance, "hoard", ()).await?;
+        let held: Vec<usize> = ids.iter().map(|&id| store.data().links.handles(id)).collect();
+        assert_eq!(held, [1, 1, 0]);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_provider_takes_no_resource_of_another() -> Result<()> {
+    run(|scheduler| async move {
+        let cleanups = Cleanups::default();
+        let (mut store, instance, ids) = link_every(&scheduler, &cleanups).await?;
+        for (from, to, failed) in [(0u32, 0u32, 0), (1, 1, 0), (0, 1, 1)] {
+            let gave: (u32,) = call(&mut store, &instance, "give", (from, to)).await?;
+            assert_eq!(gave, (failed,), "from {from} to {to}");
+        }
+        // Those that it gave up are dropped, by a task that is counted: the
+        // caller could be stopped while their provider is busy.
+        assert_eq!(cleanups.pending(), 1);
+        a_while().await;
+        assert_eq!(cleanups.pending(), 0);
+        // Those that it gave up are gone either way.
+        for id in ids {
+            assert_eq!(store.data().links.handles(id), 0);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_trap_in_one_provider_leaves_the_others() -> Result<()> {
+    run(|scheduler| async move {
+        let (mut store, instance, _) = link_every(&scheduler, &Cleanups::default()).await?;
+        assert_eq!(
+            call::<(u32,), (u32,)>(&mut store, &instance, "boom", (0,)).await?,
+            (1,)
+        );
+        assert_eq!(
+            call::<(), (u32,)>(&mut store, &instance, "count", ()).await?,
+            (1,)
+        );
+        // Number 0 is the other one now.
+        let (named,): (String,) = call(&mut store, &instance, "name", (0u32,)).await?;
+        assert_eq!(named, "blue");
+        assert_eq!(
+            call::<(u32, u32), (u32,)>(&mut store, &instance, "get", (0, 1)).await?,
+            (201,)
+        );
+        Ok(())
+    })
+}
+
+/// What several providers serve has to say whose to call, and a resource
+/// type's providers are the same wherever the caller imports it.
+#[test]
+fn shared_links_are_checked() -> Result<()> {
+    run(|scheduler| async move {
+        let engine = engine();
+        let get: fn(&mut Caller) -> &mut Links<()> = |caller| &mut caller.links;
+        let component = Component::new(&engine, shelf(0))?;
+        let mut links = Links::new(scheduler.clone(), Cleanups::default());
+        let mut ids = Vec::new();
+        for name in ["red", "blue"] {
+            ids.push(links.add(Callee::empty(name, &component, "it is not there".into())));
+        }
+        let free = r#"(component (import "test:link/shelf" (instance
+            (export "boom" (func (result (result u32 (error string))))))))"#;
+        let free = Component::new(&engine, free)?;
+        let error = links
+            .link_shared(&mut Linker::new(&engine), &free, SHELF, &ids, get)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("nothing says whose to call"),
+            "{error}"
+        );
+
+        let caller = Component::new(&engine, EVERY)?;
+        let mut linker = Linker::new(&engine);
+        links.link(&mut linker, &caller, COUNTERS, ids[0], get)?;
+        let blue = [("blue".to_string(), ids[1])];
+        let error = links
+            .link_every(&mut linker, &caller, "shelves", SHELF, &blue, get)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("comes from other providers"),
+            "{error}"
+        );
+        Ok(())
+    })
+}
