@@ -52,6 +52,12 @@ const POINTER = u8(0xc0)
 const MAX_NAME = 254
 const MAX_ALIASES = 16
 
+/// The most addresses to take from a reply, which can have thousands, and the
+/// most pointers to follow in one name: each record can send its reader on the
+/// same long way again.
+const MAX_ADDRESSES = 16
+const MAX_POINTERS = 16
+
 /// The query for `name`'s addresses, with the random `id`.
 pub fn query(id: U16, name: Str) -> Result<Bytes, Str> {
     let labels = name.split(".")
@@ -135,6 +141,7 @@ fn Reader.take(self, count: Int) -> Option<Bytes>
 fn Reader.name(self) -> Option<Str> {
     var labels: List<Str> = []
     var length = 0
+    var pointers = 0
     // Where to go on after the name, once a pointer has led elsewhere.
     var after: Option<Int> = None
     while true {
@@ -147,7 +154,8 @@ fn Reader.name(self) -> Option<Str> {
         if size & POINTER == POINTER {
             let target = int(size & 0x3f) * 256 + int(self.take(1)?[0])
             // One that did not point back could go around for ever.
-            if target >= start {
+            pointers += 1
+            if target >= start || pointers > MAX_POINTERS {
                 return None
             }
             after = Some(after.unwrap_or(self.at))
@@ -174,7 +182,7 @@ fn Reader.answer(self, name: Str, count: Int) -> Option<Answer> {
         let end = self.at + int(start.size)
         if start.class_ == INTERNET && names.contains(owner) {
             match start.kind {
-                ADDRESS if start.size == 4 => {
+                ADDRESS if start.size == 4 && addresses.len() < MAX_ADDRESSES => {
                     addresses.push(self.take(4)?)
                     keep = min(keep, int(start.keep))
                 }
@@ -281,4 +289,21 @@ test "a reply cannot take much memory with long names or many aliases" {
     let aliases = fn(count: Int) { (0..count).iter().map(fn(_) { alias }).to_list() }
     assert_eq(read(aliases(MAX_ALIASES) + [address]), found)
     assert_eq(read(aliases(MAX_ALIASES + 1) + [address]), Ok(None))
+}
+
+test "a reply cannot take much time with many pointers or addresses" {
+    let address = record_of(12, ADDRESS, bytes([1, 2, 3, 4]))
+    let found = answer(reply("a.test", 0, [address].repeat(MAX_ADDRESSES + 1)), 7, "a.test")?.ok_or("no answer")?
+    assert_eq(found.addresses.len(), MAX_ADDRESSES)
+    // The first record has pointers, each to the one before it and the first
+    // to the name. The second's own name is the last of them.
+    let read = fn(count: Int) {
+        // The question ends at 24, and the record's data starts 12 after that.
+        var chain = bytes([0xc0, 12])
+        for i in 1..count { chain.push_bytes(bytes([0xc0, u8(36 + 2 * (i - 1))])) }
+        let last = record_of(36 + 2 * (count - 1), ADDRESS, bytes([1, 2, 3, 4]))
+        answer(reply("a.test", 0, [record_of(12, 99, chain), last]), 7, "a.test").map(fn(some) { some is Some(_) })
+    }
+    // The record's own pointer to the chain is one too.
+    assert_eq((read(MAX_POINTERS - 1), read(MAX_POINTERS)), (Ok(true), Ok(false)))
 }

@@ -30,7 +30,7 @@ use dns/{Host, answer, query}
 
 const SECOND = 1_000_000_000
 
-/// How long connecting may take, lookup and handshake included.
+/// How long connecting may take, lookup included, and then the handshake.
 const CONNECT_TIME = 20 * SECOND
 
 /// How long a read or a write may wait for the network.
@@ -138,11 +138,15 @@ fn reach(host: Host, port: U16) -> Result<Line, Str> {
         .Name(name) => await look_up(name, config, settings, by)?,
     }
     var why = ""
-    for address in addresses {
+    for (i, address) in addresses.iter().enumerate() {
+        // Each gets its part of the time that is left, so that one that does
+        // not answer leaves some for the others.
+        let part = (by - now()) / (addresses.len() - i)
+        if part <= 0 { break }
         let place = "{Host.Address(address).show()}:{port}"
-        match await connected(address_of(address), port, by) {
+        match await connected(address_of(address), port, by: now() + part) {
             Ok(tcp) => {
-                let line = await shake_hands(tcp, host, by).map_err(fn(e) { "TLS with {host.show()} failed: {e}" })?
+                let line = await shake_hands(tcp, host, by: now() + CONNECT_TIME).map_err(fn(e) { "TLS with {host.show()} failed: {e}" })?
                 print("connected to {host.show()} ({place}) with {line.session.describe()}")
                 return Ok(line)
             }
@@ -172,9 +176,16 @@ fn look_up(name: Str, config: Config, settings: Settings, by: Int) -> Result<Lis
         None => (settings.dns_servers.first().ok_or("DHCP gave no DNS server")?, DNS_PORT),
     }
     let socket = Sockets.udp_bind()?
+    let place = "the DNS server {server.a}.{server.b}.{server.c}.{server.d}:{port}"
+    var why = "there was no time to look up {name}"
     for _ in 0..DNS_TRIES {
+        if now() >= by { break }
         let id = random(2)?.u16_be(0)
-        await socket.send_to(server, port, query(id, name)?)?
+        // One that cannot go out now is lost, as others are on the way.
+        why = match await socket.send_to(server, port, query(id, name)?) {
+            Ok(_) => "no answer from {place} for {name}",
+            Err(e) => "asking {place} for {name}: {e}",
+        }
         let reply_by = min(now() + DNS_TIME, by)
         while now() < reply_by {
             let Some(datagram) = await socket.receive_from()? else { continue }
@@ -185,7 +196,7 @@ fn look_up(name: Str, config: Config, settings: Settings, by: Int) -> Result<Lis
             }
         }
     }
-    Err("no answer from the DNS server {server.a}.{server.b}.{server.c}.{server.d}:{port} for {name}")
+    Err(why)
 }
 
 /// Keep the addresses of `name` for `seconds`, or as long as egress keeps any.
@@ -358,6 +369,9 @@ fake Sockets {
     var called: List<Str> = []
     // The last numbers of the addresses that do not answer.
     var silent: List<Int> = []
+    // How many datagrams cannot go out, and how long the others take.
+    var jams = 0
+    var send_time = 0
     var answers: List<Str> = []
     var sent = ""
     // How many bytes a connection takes at a time, and how many in all.
@@ -382,7 +396,12 @@ fake Sockets {
 
     fn UdpSocket.send_to(self, address: Ipv4Address, port: U16, data: Bytes) -> Result<Nil, Str> {
         await yield_now()
+        time += send_time
         called.push("{address.d}:{port}")
+        if jams > 0 {
+            jams -= 1
+            return Err("too much waits")
+        }
         if silent.contains(int(address.d)) { return Ok(nil) }
         // The query with a reply's flags, and two addresses for its name, good
         // for 60 seconds.
@@ -573,6 +592,24 @@ test "it keeps the addresses of a name as long as they are good" {
     assert_eq(known["63.test"].until, time + MAX_KEEP * SECOND)
 }
 
+test "a query that cannot go out is lost, and the next one counts" {
+    jams = 2
+    let _ = await Tls.connect_to("a.test")?
+    assert_eq(called, ["1:53", "1:53", "1:53", "2:443"])
+}
+
+test "no query and no connection starts after the time to connect" {
+    send_time = CONNECT_TIME
+    assert_eq(await Tls.refusal("a.test"), "no answer from the DNS server 10.0.0.1:53 for a.test")
+    assert_eq(called, ["1:53"])
+    called = []
+    remember("a.test", [bytes([10, 0, 0, 2])].repeat(30), 1000)
+    silent = [2]
+    let start = time
+    assert_eq(await Tls.refusal("a.test"), "connecting to 10.0.0.2:443: it timed out")
+    assert(time - start <= CONNECT_TIME + SECOND && called.len() <= 21, "it stops in time")
+}
+
 test "an address needs no lookup" {
     let _ = await Tls.connect_to("10.0.0.5")?
     assert_eq(called, ["5:443"])
@@ -580,12 +617,16 @@ test "an address needs no lookup" {
 }
 
 test "each step of connecting can fail" {
-    let start = time
+    var start = time
     silent = [1]
     assert_eq(await Tls.refusal("a.test"), "no answer from the DNS server 10.0.0.1:53 for a.test")
     assert_eq((called, time - start), (["1:53", "1:53", "1:53"], 6 * SECOND))
+    jams = 3
+    assert_eq(await Tls.refusal("a.test"), "asking the DNS server 10.0.0.1:53 for a.test: too much waits")
     silent = [2, 3]
+    start = time
     assert_eq(await Tls.refusal("a.test"), "connecting to 10.0.0.3:443: it timed out")
+    assert_eq(time - start, CONNECT_TIME)
     has_address = false
     assert_eq(await Tls.refusal("a.test"), "the network has no address yet (DHCP)")
     assert_eq(open, 0)

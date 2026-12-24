@@ -134,8 +134,9 @@ fn ask_server(server: Str, config: Config, settings: Settings) -> Result<Int, St
 fn ask(address: Ipv4Address, port: U16) -> Result<Int, Str> {
     let socket = Sockets.udp_bind()?
     let number = Entropy.read(8)?.u64_be(0)
-    let start = Clock.now()
     await socket.send_to(address, port, request(number))?
+    // Sending can wait for others, which is no part of the way there.
+    let start = Clock.now()
     while let Some(answer) = await receive(socket, address, port, start)? {
         if let Some(now) = time_in(answer, number, waited: int(Clock.now() - start))? {
             return Ok(now)
@@ -147,18 +148,23 @@ fn ask(address: Ipv4Address, port: U16) -> Result<Int, Str> {
 /// The addresses of `name`, 4 bytes each.
 fn look_up(name: Str, config: Config, settings: Settings) -> Result<List<Bytes>, Str> {
     let (server, port) = dns_server(config, settings)?
+    var why = ""
     for _ in 0..DNS_TRIES {
         let socket = Sockets.udp_bind()?
         let id = Entropy.read(2)?.u16_be(0)
+        // One that cannot go out now is lost, as others are on the way.
+        why = match await socket.send_to(server, port, query(id, name)?) {
+            Ok(_) => "the DNS server does not answer",
+            Err(e) => "asking the DNS server: {e}",
+        }
         let start = Clock.now()
-        await socket.send_to(server, port, query(id, name)?)?
         while let Some(reply) = await receive(socket, server, port, start)? {
             if let Some(found) = answer(reply, id, name)? {
                 return Ok(found.addresses)
             }
         }
     }
-    Err("the DNS server does not answer")
+    Err(why)
 }
 
 /// The configured DNS server, or the network's first.
@@ -196,6 +202,9 @@ fake Sockets {
     var has_address = true
     var silent: List<Int> = []
     var asked: List<Str> = []
+    // How many datagrams cannot go out, and how long the others take.
+    var jams = 0
+    var send_seconds = 0
 
     resource UdpSocket { var answers: List<Datagram> }
 
@@ -209,7 +218,13 @@ fake Sockets {
     fn udp_bind() -> Result<UdpSocket, Str> { Ok(UdpSocket { answers: [] }) }
 
     fn UdpSocket.send_to(self, address: Ipv4Address, port: U16, data: Bytes) -> Result<Nil, Str> {
+        await yield_now()
+        time += SECOND * u64(send_seconds)
         asked.push("{address.d}:{port}")
+        if jams > 0 {
+            jams -= 1
+            return Err("too much waits")
+        }
         if silent.contains(int(address.d)) { return Ok(nil) }
         let answer = if port == 53 { Sockets.dns_reply(data) } else { Sockets.time_answer(data) }
         // Last first: someone else's comes before it, and does not count.
@@ -280,6 +295,17 @@ test "the first server that answers sets the clock" {
     assert_eq(await setter(["10.0.0.2", "time.test"]).step(), AFTER_ANSWER)
     assert_eq(asked, ["2:123", "1:53", "2:123", "3:123"])
     assert_eq(set_to, Some(THEN))
+}
+
+test "sending may take a while, or not work at once" {
+    send_seconds = 3
+    jams = 2
+    assert_eq(await setter(["time.test"]).step(), AFTER_ANSWER)
+    assert_eq((asked, set_to), (["1:53", "1:53", "1:53", "2:123"], Some(THEN)))
+    jams = 3
+    let setter = setter(["time.test"])
+    assert_eq(await setter.step(), AFTER_FAILURE)
+    assert_eq(setter.failed_last, Some("time.test: asking the DNS server: too much waits"))
 }
 
 test "ports and a DNS server can be given" {
