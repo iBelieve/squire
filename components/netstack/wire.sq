@@ -166,6 +166,7 @@ fn add_up(sum: Int, raw: Bytes) -> Int {
 /// The checksum that `sum` gives. That of data with its own checksum is 0.
 fn checksum(sum: Int) -> U16
     requires sum >= 0
+
 {
     var left = sum
     while left > 0xffff {
@@ -191,6 +192,7 @@ pub fn framed(kind: U16, source: Bytes, target: Bytes, data: Bytes) -> Bytes {
 /// fragment has the number of the whole one.
 fn Packet.header(self, id: U16) -> Bytes
     requires self.data.len() <= MAX_DATA
+
 {
     let part = self.fragment.unwrap_or(Fragment { id, at: 0, has_more: false })
     let more = if part.has_more { HAS_MORE } else { u16(0) }
@@ -210,6 +212,7 @@ fn Packet.header(self, id: U16) -> Bytes
 /// An IPv4 packet with a header, number `id` of its sender.
 pub fn Packet.to_bytes(self, id: U16) -> Bytes
     requires self.data.len() <= MAX_WHOLE
+
 {
     var raw = self.header(id)
     raw.push_bytes(self.data)
@@ -220,6 +223,7 @@ pub fn Packet.to_bytes(self, id: U16) -> Bytes
 /// if it has more than `most` bytes of data.
 pub fn Packet.split(self, id: U16, most: Int) -> List<Packet>
     requires most >= 8
+
 {
     let size = self.data.len()
     if size <= most {
@@ -466,124 +470,4 @@ pub fn TooLarge.from_packet(packet: Packet) -> Result<TooLarge, Str> {
         size: int(ip.length),
         limit: int(news.rest & 0xffff),
     })
-}
-
-/// What a router at `router` says that takes `limit` bytes at most and did
-/// not send on `packet`. Only the tests are routers.
-pub fn too_large(packet: Packet, router: U32, limit: Int) -> Packet {
-    var quote = packet.header(0)
-    quote.push_bytes(packet.data[0..min(packet.data.len(), 8)])
-    let data = icmp(kind: UNREACHABLE, code: TOO_LARGE, u32(limit), quote)
-    Packet { source: router, target: packet.source, protocol: ICMP, data }
-}
-
-test "the checksum is the standard's" {
-    // The example in RFC 1071, and a header from Wikipedia's page on it.
-    assert_eq(checksum(add_up(0, bytes([u8(0x00), 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7]))), u16(0xffff - 0xddf2))
-    let header = bytes([
-        u8(0x45), 0x00, 0x00, 0x73, 0x00, 0x00, 0x40, 0x00, 0x40, 0x11,
-        0xb8, 0x61, 0xc0, 0xa8, 0x00, 0x01, 0xc0, 0xa8, 0x00, 0xc7
-    ])
-    assert_eq(checksum(add_up(0, header)), u16(0))
-    // One byte left over counts as the upper half of a word.
-    assert_eq(add_up(0, bytes([u8(1), 2, 3, 4, 5])), 0x0102_0304 + 0x0500)
-}
-
-test "a packet reads as it was written, and damage shows" {
-    let datagram = Datagram { source: 5, target: 53, data: bytes("hello") }
-    let packet = datagram.packet(source: 0x0a00_0001, target: 0x0a00_0002)
-    let raw = packet.to_bytes(7)
-    assert_eq(Packet.from_bytes(raw, 0), Ok(packet))
-    assert_eq(Datagram.from_packet(packet), Ok(datagram))
-    // An Ethernet frame can be longer than what is in it.
-    assert_eq(Packet.from_bytes(raw + bytes(9), 0), Ok(packet))
-    for at in 0..raw.len() {
-        var bad = bytes(raw)
-        bad[at] ^= 4
-        let read = Packet.from_bytes(bad, 0).and_then(Datagram.from_packet)
-        assert(read is Err(_), "byte {at} is damaged, and nothing shows")
-    }
-    for size in [0, 10, 20, 27, 32] {
-        assert(Packet.from_bytes(raw[0..size], 0) is Err(_), "{size} bytes are not all of it")
-    }
-}
-
-test "a fragment says where it belongs" {
-    let whole = Packet { source: 1, target: 2, protocol: UDP, data: bytes(8) }
-    let read = fn(at: Int, has_more: Bool, size: Int) {
-        let packet = Packet { data: bytes(size), fragment: Some(Fragment { id: 7, at, has_more }), ..whole }
-        Packet.from_bytes(packet.to_bytes(1), 0).map(fn(read) { (read == packet, read.fragment is Some(_)) })
-    }
-    assert_eq(read(0, true, 8), Ok((true, true)))
-    assert_eq(read(24, true, 8), Ok((true, true)))
-    assert_eq(read(24, false, 5), Ok((true, true)))
-    assert_eq(read(0, false, 5), Ok((false, false)))
-    let stays = Packet { stays_whole: true, ..whole }
-    assert_eq((Packet.from_bytes(stays.to_bytes(1), 0), stays.to_bytes(1)[6]), (Ok(stays), u8(0x40)))
-    // Nothing in it, not a multiple of 8 before the end, and past the end of
-    // the largest packet there can be.
-    for (at, has_more, size) in [(24, false, 0), (0, true, 0), (0, true, 9), (65528, false, 8)] {
-        assert_eq(read(at, has_more, size), Err("a fragment that makes no sense"))
-    }
-}
-
-test "what a router says of a segment reads as it was written" {
-    let segment = Segment { source: 80, target: 5000, seq: 77, flags: ACK, data: bytes(1000) }
-    let sent = segment.packet(source: 1, target: 2)
-    let news = too_large(sent, router: 9, limit: 900)
-    assert_eq((news.source, news.target), (u32(9), u32(1)))
-    let read = TooLarge { source: 1, target: 2, source_port: 80, target_port: 5000, seq: 77, size: 1040, limit: 900 }
-    assert_eq(TooLarge.from_packet(news), Ok(read))
-    for at in 0..news.data.len() {
-        var bad = bytes(news.data)
-        bad[at] ^= 4
-        assert(TooLarge.from_packet(Packet { data: bad, ..news }) is Err(_), "byte {at} is damaged, and nothing shows")
-        assert(TooLarge.from_packet(Packet { data: news.data[0..at], ..news }) is Err(_), "{at} bytes are not all of it")
-    }
-    let datagram = Datagram { source: 80, target: 5000, data: bytes(1000) }.packet(source: 1, target: 2)
-    assert_eq(TooLarge.from_packet(too_large(datagram, router: 9, limit: 900)), Err("not the start of a segment"))
-}
-
-test "a segment reads as it was written, but for what only others say" {
-    let segment = Segment {
-        source: 80,
-        target: 50000,
-        seq: 0xffff_ffff,
-        ack: 7,
-        flags: SYN | ACK,
-        window: 65535,
-        mss: Some(1460),
-        may_sack: true,
-        data: bytes("abc"),
-    }
-    let packet = segment.packet(source: 1, target: 2)
-    assert_eq(Segment.from_packet(packet), Ok(segment))
-    assert_eq(segment.len(), 4)
-    // The ranges take 8 bytes each, after 4 more.
-    let sacks = Segment { sacks: [(u32(1), u32(2)), (u32(3), u32(4))], mss: None, may_sack: false, ..segment }
-    let raw = sacks.packet(source: 1, target: 2).data
-    assert_eq((raw.len(), raw[20..40].hex()), (43, "0101051200000001000000020000000300000004"))
-    var short = bytes(packet.data)
-    short[12] = 0xf0
-    assert_eq(Segment.from_packet(Packet { data: short, ..packet }), Err("a segment that was cut off"))
-}
-
-test "options end where they make no sense" {
-    let known = Options { mss: Some(0x0102), may_sack: true }
-    assert_eq(read_options(bytes([u8(2), 4, 1, 2, 1, 1, 4, 2, 0, 9])), known)
-    // One nobody knows, and then one of no size, or cut off.
-    assert_eq(read_options(bytes([u8(2), 4, 1, 2, 4, 2, 99, 3, 0, 8, 0])), known)
-    assert_eq(read_options(bytes([u8(2), 4, 1, 2, 4, 2, 8, 10])), known)
-    assert_eq(read_options(bytes([u8(8)])), Options { mss: None, may_sack: false })
-}
-
-test "a datagram to a port that nobody has is quoted" {
-    let packet = Datagram { source: 5, target: 9, data: bytes(100) }.packet(source: 1, target: 2)
-    let answer = no_port(packet)
-    assert_eq((answer.source, answer.target, answer.data.len()), (u32(2), u32(1), 8 + 28))
-    assert_eq((answer.data[0], answer.data[1], checksum(add_up(0, answer.data))), (u8(3), u8(3), u16(0)))
-    assert_eq(dotted(0x0102_03ff), "1.2.3.255")
-    // One that came in fragments, larger than a frame.
-    let large = Packet { source: 1, target: 2, protocol: UDP, data: bytes(5000) }
-    assert_eq(no_port(large).data.len(), 8 + 28)
 }

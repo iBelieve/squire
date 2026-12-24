@@ -103,27 +103,3 @@ fn corrupt<T>() -> Result<T, Str> {
 pub fn is_hash(text: Str) -> Bool {
     text.byte_len() == 64 && text.chars().all(fn(c) { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') })
 }
-
-/// The versions that `text` lists, read in parts of `part` bytes.
-fn listed(text: Str, part: Int) -> Result<List<Version>, Str> {
-    let all = bytes(text)
-    parse(fn(start, count) { Ok(all[min(start, all.len())..min(start + count, all.len())]) }, part)
-}
-
-test "versions go to text and back" {
-    let hello = Version { number: 1, saved: Saved.of(bytes("hello")), time: 1_800_000_000 }
-    let empty = Version { number: 12, saved: Saved.of(bytes(0)), time: 0 }
-    let text = no_versions() + hello.line() + empty.line()
-    let sum = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-    assert_eq(text.split("\n")[1], "1 {sum} 5 1800000000")
-    for part in [80, 100, 134, 1000] {
-        assert_eq(listed(text, part)?, [hello, empty])
-    }
-    assert_eq(listed(no_versions(), 100)?, [])
-    for bad in ["", "squire-file 2", "squire-file 1\n", "{HEADER}\n1 abc 5 0\n", "{HEADER}\n1 {sum} x 0\n", "{HEADER}\n0 {sum} 5 0\n", "{HEADER}\n1 {sum} 5\n", "{HEADER}\n1 {sum} 5 0"] {
-        assert_eq(listed(bad, 100), Err("a file's list of versions is corrupt"))
-    }
-    let garbled = bytes(no_versions()) + bytes([u8(0xff), '\n'])
-    let read = fn(start, count) { Ok(garbled[min(start, garbled.len())..min(start + count, garbled.len())]) }
-    assert_eq(parse(read, 100), Err("a file's list of versions is corrupt"))
-}

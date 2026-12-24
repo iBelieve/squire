@@ -1,0 +1,29 @@
+// Tests of folder.sq.
+
+/// For the tests: what the slots `raw` say, or nothing if they are damaged.
+fn contents_of(own raw: Bytes) -> Contents {
+    match contents(Slots { folder: 0, places: [0], pieces: [raw] }, true) {
+        Ok(found) => found,
+        Err(_) => Contents { entries: [], label: None, end: 0 },
+    }
+}
+
+test "a long name goes to slots and back" {
+    for name in ["thirteen char", "a name that is longer than one slot.text", "naïve ☃.txt"] {
+        let short = bytes("SHORT~1 TXT")
+        let raw = long_slots(name, short) + new_slot(short, .File, 1000000000).with(cluster: 70000, size: 5, now: 1000000000).to_bytes()
+        let found = contents_of(raw + bytes(64))
+        assert_eq(found.entries.len(), 1)
+        let one = found.entries[0]
+        assert_eq(one.name, name)
+        assert_eq(one.cluster, 70000)
+        assert_eq(one.modified, 1000000000)
+        assert_eq((one.first, one.last, found.end), (0, raw.len() / 32 - 1, raw.len() / 32))
+        // With a part missing, or another short name, it is not its name.
+        for bad in [raw[32..raw.len()], long_slots(name, bytes("OTHER      ")) + raw[raw.len() - 32..raw.len()]] {
+            let other = contents_of(bytes(bad))
+            assert_eq(other.entries[0].name, "SHORT~1.TXT")
+            assert_eq(other.entries[0].first, other.entries[0].last)
+        }
+    }
+}
