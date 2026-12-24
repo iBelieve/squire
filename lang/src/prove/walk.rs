@@ -1420,7 +1420,7 @@ impl<'p, 'a> Walk<'p, 'a> {
     fn whole_function(&mut self, def: &FnDef, ty: Option<&Ty>, mut s: State) -> Go<()> {
         self.note_assigned(&def.body.stmts);
         let (params, ret) = match ty {
-            Some(Ty::Fn(params, ret, _)) => (params.to_vec(), (**ret).clone()),
+            Some(Ty::Fn(params, ret, _)) => (params.to_vec(), ret.given()),
             _ => (Vec::new(), Ty::Nil),
         };
         let outer = std::mem::replace(&mut self.ret, ret);
@@ -3157,7 +3157,7 @@ impl Walk<'_, '_> {
             .get(name)
             .map(|g| g.scheme.ty.clone());
         let (types, ret, suspends) = match &signature {
-            Some(Ty::Fn(types, ret, eff)) => (types.to_vec(), (**ret).clone(), *eff == Eff::Suspends),
+            Some(Ty::Fn(types, ret, eff)) => (types.to_vec(), ret.given(), *eff == Eff::Suspends),
             _ => (Vec::new(), ty.clone(), true),
         };
         let ret = if generic(&ret) { ty.clone() } else { ret };

@@ -1339,7 +1339,13 @@ impl FnGen {
         let message = self.local(bytes);
         self.emit(I::LocalSet(message));
         if let Some(saved) = lent {
+            // The code may have ended a loan from before it.
             self.emit(I::LocalGet(saved));
+            self.emit(I::GlobalGet(rt::global::lent_len));
+            self.emit(I::LocalGet(saved));
+            self.emit(I::GlobalGet(rt::global::lent_len));
+            self.emit(I::I32LtU);
+            self.emit(I::Select);
             self.emit(I::GlobalSet(rt::global::lent_len));
             self.emit(I::I32Const(1));
             self.emit(I::GlobalSet(rt::global::may_drop));
