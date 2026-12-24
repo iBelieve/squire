@@ -1212,12 +1212,10 @@ impl Interp {
     /// the variable, what else that holds still is. An Iter that lends its
     /// items yields what is lent to it, which stays where it is.
     async fn take(&self, expr: &At<Expr>, env: &Option<Env>) -> Eval {
-        if expr.is_lent() {
-            return self.expr(expr, env).await;
-        }
         if let Expr::Field(..) = expr.node {
             let value = self.expr(expr, env).await?;
             if value.holds_resource()
+                && !expr.is_lent()
                 && let Some((name, path)) = field_path(expr)
                 && !is_lent(name, env)
             {
@@ -1232,11 +1230,12 @@ impl Interp {
         let mut scope = env.as_deref();
         while let Some(s) = scope {
             if let Some((_, slot)) = s.vars.borrow_mut().iter_mut().find(|(n, _)| n == name) {
-                return Ok(if slot.holds_resource() && !lent {
-                    std::mem::replace(slot, Value::Nil)
-                } else {
-                    self.shared(expr, slot.clone())?
-                });
+                return match slot.holds_resource() {
+                    // A use of it, which leaves it where it is.
+                    true if expr.borrows() => Ok(slot.loaned()),
+                    true if !lent && !expr.is_lent() => Ok(std::mem::replace(slot, Value::Nil)),
+                    _ => self.shared(expr, slot.clone()),
+                };
             }
             scope = s.parent.as_deref();
         }
@@ -1635,7 +1634,11 @@ impl Interp {
             self.goes(expr, risk::IN);
             // The round owns its item, unless it moves it on, or is lent it.
             let is_lent = it.lends && !item.has_loan();
-            let item = if is_lent && it.loans.get() { item.loaned() } else { item };
+            let item = if is_lent && it.loans.get() {
+                item.loaned()
+            } else {
+                item
+            };
             let scope = Scope::new(env.clone());
             if is_lent && !it.loans.get() {
                 scope.lent.borrow_mut().push(name.clone());
@@ -2157,8 +2160,8 @@ impl Interp {
                 let iterated = self.expr(iter, env).await?;
                 // A list of resources made just to loop over ends after
                 // the loop, however it ends; its items are lent to it.
-                let temp =
-                    (!stays(crate::ast::loop_head(iter)) && iterated.holds_resource()).then(|| iterated.clone());
+                let temp = (!stays(crate::ast::loop_head(iter)) && iterated.holds_resource())
+                    .then(|| iterated.clone());
                 let result = match iterated.seen() {
                     // A list is walked where it is.
                     Value::List(list) => {

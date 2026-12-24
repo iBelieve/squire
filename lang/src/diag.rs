@@ -952,8 +952,14 @@ static CODES: &[Code] = &[
         title: "a lent resource kept, given away or lent twice",
         explain: "A resource lent to a function or a match arm stays its owner's: the borrower cannot keep\n\
                   it, give it away, change it under the owner, or get it twice in one call. So does one\n\
-                  that a loop over a list, or over xs.iter(), gives its body.\n\n\
-                  for f in files.iter().filter(fn(f) { f.is_open() }) { print(f.name) }",
+                  that a loop over a list, or over xs.iter(), gives its body. A function whose result is\n\
+                  lent gives a part of what it was lent, which stays where it is. What its caller passed\n\
+                  it cannot change, or go to another function, until the statement that uses the result\n\
+                  ends, or the block of a let that names it.\n\n\
+                  for f in files.iter().filter(fn(f) { f.is_open() }) { print(f.name) }\n\
+                  fn Folder.find(self, name: Str) -> lent Option<File> {\n\
+                  \u{20}   self.files.iter().find(fn(f) { f.name == name })\n\
+                  }",
         patterns: &[
             "is lent to",
             "a resource is lent to one parameter at a time",
@@ -964,6 +970,19 @@ static CODES: &[Code] = &[
             "Iter lends its items",
             "and an Iter gives it others for good",
             "a resource that it is only lent",
+            "is lent from",
+            "is lent, so",
+            "is never lent",
+            "is lent a resource here",
+            "is lent one resource here",
+            "would keep what it is lent",
+            "lends what it gives",
+            "would lend",
+            "would only lend",
+            "cannot lend it",
+            "cannot lend what it gives",
+            "another branch gives something lent",
+            "nothing to lend",
         ],
     },
     Code {

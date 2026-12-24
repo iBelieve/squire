@@ -134,3 +134,135 @@ closing zz
 Some("read zz")
 end
 closing spare
+---
+set
+closing a
+closing ccc
+found
+closing bb
+["bb", "ok"]
+closing x
+closing yy
+set
+reset
+back yy
+back x
+closing yy
+["done", "popped"]
+closing x
+set
+closing yy
+end
+closing x
+---
+closing z
+filled
+Ok(20)
+closing a
+closing bb
+closing ccc
+closing one
+filled
+Ok(20)
+closing a
+closing bb
+closing ccc
+closing one
+filled
+Err("\"x\" is not an Int")
+closing a
+closing bb
+closing ccc
+closing one
+filled
+Err("no such")
+closing a
+closing bb
+closing ccc
+closing one
+filled
+Ok(4)
+closing a
+closing bb
+closing ccc
+closing one
+filled
+Err("\"x\" is not an Int")
+closing a
+closing bb
+closing ccc
+closing one
+filled
+6
+closing a
+closing bb
+closing ccc
+closing one
+filled
+one
+closing a
+closing bb
+closing ccc
+closing one
+filled
+one
+size 3
+closing a
+closing bb
+closing ccc
+closing one
+filled
+["one", "size 3"]
+closing a
+closing bb
+closing ccc
+closing one
+filled
+end
+closing one
+closing a
+closing bb
+closing ccc
+---
+true false
+6
+6 is a leaf
+no 7
+Some(2)
+drop 1
+drop 2
+drop 3
+drop 4
+drop 5
+drop 6
+end
+---
+a 0
+b 1
+b 0
+a 5
+a
+job a over
+job b over
+emptied
+Some("c") true
+job c over
+---
+Some(2) true true
+full 1
+h1
+empty
+two 2 3
+h3
+h2
+wiped
+empty
+empty
+empty
+---
+in 2
+in 3
+h1
+h2
+h3
+error: assert: bad 2

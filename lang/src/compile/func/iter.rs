@@ -272,7 +272,9 @@ impl FnGen {
             self.emit(I::LocalSet(local));
             if !stays(arg) {
                 self.own(c, local, &self.held(c, arg));
-            } else if c.checker.affine(ty) && !matches!(&arg.node, Expr::Var(name) if self.lookup(name).is_some()) {
+            } else if c.checker.affine(ty)
+                && !matches!(&arg.node, Expr::Var(name) if self.lookup(name).is_some())
+            {
                 // A variable keeps what it has while the Iter is used: the
                 // checker sees to that.
                 let lend = helpers::in_use(c, "use", ty)?;

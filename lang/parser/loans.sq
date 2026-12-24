@@ -367,6 +367,16 @@ pub record LendingCall {
     declared: Option<Ty>,
 }
 
+/// Whether all that `call` can do with its argument `i` is to pass it on, as `unwrap_or` does: it does not know what that
+/// is, and nothing it is passed does.
+pub fn Checker.only_passes_on(self, call: LendingCall, i: Int) -> Bool {
+    let (Some(.Fn { params: declared, .. }), Some(global)) = (call.declared, self.known.globals.get(call.f)) else { return false }
+    let is_of = fn(param: Int) { declared[i].has_param(param) }
+    let is_known = global.scheme.bounds.iter().enumerate().any(fn(bound) { bound.1.len() > 0 && is_of(bound.0) })
+    let is_given = declared.iter().any(fn(param) { param is .Fn { .. } && (0..global.scheme.params.len()).iter().any(fn(at) { is_of(at) && param.has_param(at) }) })
+    declared[i].shows_params() && !self.is_own_resource(declared[i]) && !is_known && !is_given
+}
+
 /// The call's argument `i` goes to an `own` parameter. A generic function that does not know
 /// what it is given can be given a loan too, or what is in a place that keeps it: note that,
 /// and give whether it is.

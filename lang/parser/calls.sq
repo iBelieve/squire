@@ -320,7 +320,7 @@ fn Checker.call(self, note: Note, called: Called, args: List<Expr>) -> Result<Ty
             lent.push(i)
         }
     }
-    self.lent_once(name, args, params)?
+    self.lent_once(call)?
     self.stop_lending(before)
     self.note_lends(note, name, args, params, called.first)?
     self.call_gives(note, call, ret, lent + self.items_lent(call))
@@ -469,7 +469,7 @@ fn Checker.apply_method(self, note: Note, called: Called, base: Expr, base_type:
             lent.push(i)
         }
     }
-    self.lent_once(method, all, params)?
+    self.lent_once(call)?
     self.stop_lending(before)
     self.note_lends(note, method, all, params, called.first)?
     if COLLECTION_CHANGES.contains(method) {

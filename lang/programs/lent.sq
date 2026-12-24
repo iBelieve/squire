@@ -325,3 +325,144 @@ print("cleared")
 print(["x", "y", "z"].iter().map(file).find(fn(f) { f.name == "y" }).map(File.read))
 print(best(["x", "yy", "zz"].iter().map(file), fn(f) { f.size == 2 }).map(File.read))
 print("end")
+---
+resource File { name: Str, var size: Int }
+fn File.drop(self) { print("closing {self.name}") }
+fn file(name: Str) -> File { File { name: name, size: name.byte_len() } }
+resource Desk { var files: List<File> }
+fn Desk.set(self, names: List<Str>) { self.files = names.iter().map(file).to_list(); print("set") }
+fn Desk.pop(self) { let _ = self.files.pop() }
+let desk = Desk { files: [file("a"), file("bb"), file("ccc")] }
+fn set() { desk.set(["x", "yy"]) }
+fn finder() -> Str {
+    let found = await desk.files.iter().find(fn(f) { await yield_now(); f.size == 2 })
+    print("found")
+    await yield_now()
+    match found { Some(f) => f.name, None => "none" }
+}
+fn setter() -> Str { await yield_now(); set(); "ok" }
+print(await at_once([finder, setter]))
+set()
+print("reset")
+fn back() -> Str {
+    for f in desk.files.rev() { print("back {f.name}"); await yield_now() }
+    "done"
+}
+fn popper() -> Str { desk.pop(); "popped" }
+print(await at_once([back, popper]))
+set()
+desk.pop()
+print("end")
+---
+resource File { name: Str, size: Int }
+fn File.drop(self) { print("closing {self.name}") }
+fn file(name: Str) -> File { File { name: name, size: name.byte_len() } }
+resource Desk { var files: List<File>, var one: File }
+fn Desk.all(self) -> lent List<File> { self.files }
+fn Desk.first(self) -> lent File { self.one }
+fn Desk.fill(self) { self.files = [file("a"), file("bb"), file("ccc")]; self.one = file("one"); print("filled") }
+let desk = Desk { files: [], one: file("z") }
+fn fill() { desk.fill() }
+fn number(text: Str) -> Result<Int, Str> { text.parse_int() }
+fn leave(n: Int, text: Str) -> Result<Int, Str> {
+    for f in desk.all().iter().filter(fn(f) { f.size >= n }) {
+        if f.size == 2 { return Ok(20) }
+        let k = number(text)?
+        if k == 1 { continue }
+        if k == 2 { break }
+    }
+    let got = desk.all().iter().skip(1).find(fn(f) { f.size > n + 1 }).ok_or("no such")?
+    Ok(got.size + number(text)?)
+}
+fill()
+print(leave(1, "1")); fill()
+print(leave(2, "x")); fill()
+print(leave(3, "x")); fill()
+print(leave(3, "2")); fill()
+print(leave(0, "2")); fill()
+print(leave(1, "x")); fill()
+fn count_of(f: File, it: Iter<Int>) -> Int { f.size + await it.sum() }
+print(count_of(desk.first(), [1, 2].iter())); fill()
+fn words(f: File) -> Iter<Str> { yield f.name; yield "size {f.size}" }
+for w in words(desk.first()) { print(w); break }; fill()
+for w in words(desk.first()) { print(w) }; fill()
+print(words(desk.first()).to_list()); fill()
+print("end")
+---
+resource Node { n: Int, kids: List<Node> }
+fn Node.drop(self) { print("drop {self.n}") }
+fn Node.find(self, n: Int) -> lent Option<Node> {
+    if self.n == n { return Some(self) }
+    for kid in self.kids {
+        if let Some(it) = kid.find(n) { return Some(it) }
+    }
+    None
+}
+fn Node.path(self, n: Int) -> lent Result<Node, Str> {
+    let it = self.find(n).ok_or("no {n}")?
+    if it.kids.len() == 0 { return Err("{n} is a leaf") }
+    Ok(it.kids.last().expect("some"))
+}
+fn node(n: Int, own kids: List<Node>) -> Node { Node { n: n, kids: kids } }
+fn go() {
+    let tree = node(1, [node(2, [node(3, [])]), node(4, [node(5, []), node(6, [])])])
+    print(tree.find(5) is Some(_), tree.find(9) is Some(_))
+    match tree.path(4) { Ok(k) => print(k.n), Err(e) => print(e) }
+    match tree.path(6) { Ok(k) => print(k.n), Err(e) => print(e) }
+    match tree.path(7) { Ok(k) => print(k.n), Err(e) => print(e) }
+    let deepest = tree.kids.iter().find(fn(k) { k.kids.len() > 1 }).map(fn(k) { k.kids.len() })
+    print(deepest)
+}
+go()
+print("end")
+---
+resource Job { name: Str, var left: Int }
+fn Job.drop(self) { print("job {self.name} over") }
+fn Job.step(self) { self.left -= 1 }
+resource Pool { var jobs: List<Job>, spare: Option<Job>, var steps: Int }
+fn Pool.next(self) -> lent Option<Job> { self.steps += 1; self.jobs.iter().find(fn(j) { j.left > 0 }) }
+fn Pool.any(self) -> lent Job { self.next().unwrap_or(self.jobs[0]) }
+fn job(name: Str, n: Int) -> Job { Job { name: name, left: n } }
+fn run() {
+    let pool = Pool { jobs: [job("a", 1), job("b", 2)], spare: Some(job("c", 0)), steps: 0 }
+    while let Some(j) = pool.next() { j.step(); print(j.name, j.left) }
+    print(pool.any().name, pool.steps)
+    let pick = fn(p: Pool) -> Str { p.any().name }
+    print(pick(pool))
+    pool.jobs = []
+    print("emptied")
+    print(pool.spare.map(fn(j) { j.name }), pool.next() is None)
+}
+run()
+---
+resource H { n: Int }
+fn H.drop(self) { print("h{self.n}") }
+enum Slot { Full(H), Two { a: H, b: H }, Empty }
+resource Table { var slots: List<Slot>, var names: Map<Str, Int> }
+fn Table.slot(self, i: Int) -> lent Slot { self.slots[i] }
+fn Table.name(self, s: Str) -> lent Option<Slot> { match self.names.get(s) { Some(i) => Some(self.slots[i]), None => None } }
+fn Slot.first(self) -> lent Option<H> { match self { .Full(h) => Some(h), .Two { a, .. } => Some(a), .Empty => None } }
+fn Table.wipe(self, i: Int) { self.slots[i] = .Empty }
+let t = Table { slots: [.Full(H { n: 1 }), .Empty, .Two { a: H { n: 2 }, b: H { n: 3 } }], names: Map.from([("a", 0), ("c", 2)].iter()) }
+fn wipe(i: Int) { t.wipe(i) }
+fn show(i: Int) {
+    match t.slot(i) {
+        .Full(h) => { wipe(i); print("full {h.n}") }
+        .Two { a, b } => { wipe(i); print("two {a.n} {b.n}") }
+        .Empty => print("empty")
+    }
+}
+print(t.slot(2).first().map(fn(h) { h.n }), t.name("a") is Some(.Full(_)), t.name("b") is None)
+for i in 0..3 { show(i) }
+print("wiped")
+for i in 0..3 { show(i) }
+---
+resource H { n: Int }
+fn H.drop(self) { print("h{self.n}"); assert(self.n != 2, "bad {self.n}") }
+resource S { var hs: List<H> }
+let s = S { hs: [H { n: 1 }, H { n: 2 }, H { n: 3 }] }
+fn S.clear(self) { self.hs = [] }
+fn clear() { s.clear() }
+fn f() { for h in s.hs.iter().filter(fn(h) { h.n > 1 }) { clear(); print("in {h.n}") } }
+f()
+print("never")

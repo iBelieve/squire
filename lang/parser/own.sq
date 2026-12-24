@@ -3,6 +3,7 @@
 use @/checker/Checker
 use @/lexer/Pos
 use @/lists_handed/{Dest, Snapshots}
+use @/loans/LendingCall
 use @/parser/LOOP_ITEM
 use @/places/{ITEM, Place}
 use @/scope/{Lender, Local, Move, Moves}
@@ -250,13 +251,14 @@ pub fn Checker.not_lent_place(self, place: Option<Place>, ty: Ty, how: Str) -> R
     Ok(nil)
 }
 
-/// Fail if a call of `f` is lent one resource twice (or one and a resource inside
+/// Fail if the `call` is lent one resource twice (or one and a resource inside
 /// it): through either, it could change or take what the other still uses.
-pub fn Checker.lent_once(self, f: Str, args: List<Expr>, params: List<Ty>) -> Result<Nil, Str> {
+pub fn Checker.lent_once(self, call: LendingCall) -> Result<Nil, Str> {
+    let f = call.f
     // Each with which argument it is, or is lent to.
     var places: List<(Int, Place)> = []
-    for (i, (arg, param)) in args.iter().zip(params).enumerate() {
-        if self.is_affine(param) {
+    for (i, (arg, param)) in call.args.iter().zip(call.params).enumerate() {
+        if self.is_affine(param) && !self.only_passes_on(call, i) {
             for place in arg.lent_places().unwrap_or([]) {
                 places.push((i, place))
             }

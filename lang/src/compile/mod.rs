@@ -1468,7 +1468,10 @@ impl<'a> Compiler<'a> {
             },
             (Lowered::Record { ty, .. }, _, Some((Body::Record(fields), args))) => Lowered::Record {
                 ty,
-                fields: fields.iter().map(|(name, ty)| (name.clone(), of(ty, args))).collect(),
+                fields: fields
+                    .iter()
+                    .map(|(name, ty)| (name.clone(), of(ty, args)))
+                    .collect(),
             },
             (Lowered::Enum { base, cases }, _, Some((Body::Enum(declared), args))) => Lowered::Enum {
                 base,

@@ -137,7 +137,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Fold a call of a pure function whose arguments are all constant, such as `entry(5)` or `bytes("abc")`, into its value as the program is built, within a small step budget and only for a small result; one that fails stays a call. Measure what it saves first: for now a `const` is the way to have it.
 - Count the `unwrap_or` calls that fall back to 0, `""` or empty bytes again in a few weeks. If new ones hide mistakes, have `squire check` ask for a comment that says why the default is right.
 - Make the message of `ok_or` and `expect` late in more cases. The compiler does it when the message holds only names, fields and lengths, and the value is no resource. One with other calls in it, such as `{b.hex()}`, is made each time. A `lazy` parameter, like Swift's `@autoclosure`, would cover all.
-- Let `unwrap_or` take a resource. Its default would have to be `own`, which refuses a list that the caller keeps.
 - Give Bytes `insert`. Only lists have it.
 - Make `xs.pop_first()` as fast for a long queue as for a short one. It moves all other items up: 20 ns for 16 items, 0.4 µs for 1,000, 70 µs for 200,000. No queue in Squire is long now. A `Queue` type could do it, but classes cannot hold resources, and a program that has a `Queue` of its own, as the drivers do, could not use it.
 - Let go of what `xs.pop()` takes off a list at once. The list keeps it in memory until another item takes its place, and clearing that made a `pop` with a `push` 8 ns instead of 6.

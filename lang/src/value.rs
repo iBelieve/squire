@@ -443,9 +443,13 @@ impl Value {
         };
         match self {
             Value::Record(record) => fields(record),
-            Value::Tuple(tuple) => {
-                Value::tuple(tuple.parts.iter().map(|part| part.with_resources(change)).collect())
-            }
+            Value::Tuple(tuple) => Value::tuple(
+                tuple
+                    .parts
+                    .iter()
+                    .map(|part| part.with_resources(change))
+                    .collect(),
+            ),
             Value::Case(case, Some(held)) => Value::Case(
                 case.clone(),
                 Some(match held.fields() {

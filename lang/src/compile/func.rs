@@ -2024,7 +2024,10 @@ impl FnGen {
     fn expr_raw(&mut self, c: &mut Compiler, e: &At<Expr>) -> Gen {
         self.expr_plain(c, e)?;
         // A part of a value it lends before that ends.
-        if e.borrows() && !matches!(e.node, Expr::Field(..) | Expr::Index(..)) {
+        if e.borrows()
+            && !matches!(e.node, Expr::Field(..) | Expr::Index(..))
+            && c.checker.affine(&self.ty(e))
+        {
             return self.borrow(c, e);
         }
         if !e.changes() && e.share() == Share::No {
@@ -2076,7 +2079,9 @@ impl FnGen {
     /// The type of the value of `base`, if code that reads a part of it has to
     /// drop it.
     fn ends_after(&self, c: &Compiler, base: &At<Expr>) -> Option<Ty> {
-        (!stays(base)).then(|| self.held(c, base)).filter(|ty| c.checker.affine(ty))
+        (!stays(base))
+            .then(|| self.held(c, base))
+            .filter(|ty| c.checker.affine(ty))
     }
 
     /// Call `func`, if there is one, with the value of type `ty` on the
@@ -2520,7 +2525,9 @@ impl FnGen {
                     .ok_or_else(|| format!("{ty} has no field {field}"))?;
                 self.expr(c, base)?;
                 // A resource made just to read its field ends here.
-                let ends = self.ends_after(c, base).map(|held| (self.local(reference(st)), held));
+                let ends = self
+                    .ends_after(c, base)
+                    .map(|held| (self.local(reference(st)), held));
                 if let Some((b, _)) = &ends {
                     self.emit(I::LocalTee(*b));
                 }
@@ -3749,8 +3756,7 @@ impl FnGen {
             }
             Ok(())
         })?;
-        self.frames
-            .push(temp.into_iter().collect());
+        self.frames.push(temp.into_iter().collect());
         // A failure passing through the loop ends its walk too (the
         // export or task it ends may not end the program).
         let caught = walked.map(|walk| {
