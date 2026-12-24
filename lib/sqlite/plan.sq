@@ -518,13 +518,7 @@ fn Place.row_after(self, like: Planned, core: Core) -> Result<Planned, Str> {
 }
 
 fn aliases_of(items: List<Item>) -> List<(Str, Expr)> {
-    var all = []
-    for item in items {
-        if let Some(alias) = item.alias {
-            all.push((alias, item.expr))
-        }
-    }
-    all
+    items.iter().map(fn(item) { item.alias.map(fn(alias) { (alias, item.expr) }) }).flatten().to_list()
 }
 
 /// What an ORDER BY sorts by. `items` are what the query gives.
