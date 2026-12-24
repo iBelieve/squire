@@ -1249,9 +1249,19 @@ impl<'d> Glue<'d> {
             );
             f.close();
         }
+        self.tell(&mut f);
         let body = f.finish(c)?;
         c.m.define_func(index, body);
         Ok(index)
+    }
+
+    /// Code that cannot wait ran: calls of async exports that look for
+    /// something look again.
+    fn tell(&self, f: &mut FnGen) {
+        if self.desc.exports.iter().any(|func| func.is_async) {
+            f.emit(I::I32Const(0));
+            f.emit(I::Call(rt::func::tell));
+        }
     }
 
     // The functions.
@@ -1577,6 +1587,7 @@ impl<'d> Glue<'d> {
             })?;
             f.emit(I::LocalGet(out));
         }
+        self.tell(&mut f);
         let body = f.finish(c)?;
         c.m.define_func(index, body);
         c.m.export_func(name, index);
@@ -1634,6 +1645,9 @@ impl<'d> Glue<'d> {
         })?;
         f.emit(I::LocalGet(next));
         f.emit(I::Call(ended));
+        f.emit(I::LocalTee(next));
+        f.emit(I::Call(rt::func::tell));
+        f.emit(I::LocalGet(next));
         let body = f.finish(c)?;
         c.m.define_func(index, body);
         c.m.export_func(&format!("[async-lift]{name}"), index);
@@ -1655,6 +1669,9 @@ impl<'d> Glue<'d> {
         })?;
         f.emit(I::LocalGet(next));
         f.emit(I::Call(ended));
+        f.emit(I::LocalTee(next));
+        f.emit(I::Call(rt::func::tell));
+        f.emit(I::LocalGet(next));
         let body = f.finish(c)?;
         c.m.define_func(index, body);
         c.m.export_func(&format!("[callback][async-lift]{name}"), index);
