@@ -117,7 +117,7 @@ let MAX_NESTING = 64
 let MAX_CHAIN = 64
 
 /// Where the last field of a byte layout can end: the most Bytes can hold.
-let MAX_LAYOUT = u64(1 << 20)
+let MAX_LAYOUT = u64(1 << 28)
 
 /// What a loop calls its item when its body starts by making the program's
 /// own names of it: a name no program can write.
