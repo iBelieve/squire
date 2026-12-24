@@ -20,7 +20,7 @@
 
 use super::changes::{Changes, Doing, Program, is_counted, is_list};
 use super::linear::{Fact, Facts, HARD_WORK, HashMap, HashSet, Sum, Unknown, Unknowns, WORK, divisor};
-use super::{Check, Found, Seen, Spot, before_code, generic};
+use super::{Check, Found, Seen, Spot, before_code};
 use crate::ast::{
     Args, At, BinOp, Block, Callee, CaseName, Expr, FieldsPattern, Filled, FnDef, Maker, Node, Pattern,
     Piece, Pos, Stmt, StmtKind, Target, UnOp, loop_head, walk as visit, walk_expr, walk_stmt, yields,
@@ -2200,7 +2200,7 @@ impl Walk<'_, '_> {
         let Some(global) = checker.globals().get(name) else {
             return Ok(self.any(ty));
         };
-        let own = match generic(&global.scheme.ty) {
+        let own = match global.scheme.ty.is_generic() {
             true => ty.clone(),
             false => global.scheme.ty.clone(),
         };
@@ -3160,7 +3160,7 @@ impl Walk<'_, '_> {
             Some(Ty::Fn(types, ret, eff)) => (types.to_vec(), ret.given(), *eff == Eff::Suspends),
             _ => (Vec::new(), ty.clone(), true),
         };
-        let ret = if generic(&ret) { ty.clone() } else { ret };
+        let ret = if ret.is_generic() { ty.clone() } else { ret };
         let mut vars = HashMap::default();
         let mut key = format!("{name}(");
         let mut lent = Vec::new();
@@ -3174,7 +3174,7 @@ impl Walk<'_, '_> {
             };
             key.push_str(&format!("{val:?}, "));
             let ty = match types.get(i) {
-                Some(ty) if !generic(ty) => ty.clone(),
+                Some(ty) if !ty.is_generic() => ty.clone(),
                 _ => self.ty(arg),
             };
             vars.insert(param.name.clone(), Var { val, ty });

@@ -277,3 +277,51 @@ print(in_loops())
 check("in loops")
 print(in_a_loop_over_it())
 check("in a loop over it")
+---
+// The prelude's methods lend what they find in a list, and what Iters lend.
+resource File { name: Str, var size: Int }
+fn File.drop(self) { print("closing {self.name}") }
+fn File.read(self) -> Str { "read {self.name}" }
+fn file(name: Str) -> File { File { name: name, size: name.byte_len() } }
+resource Desk { var files: List<File>, spare: File }
+fn Desk.clear(self) { self.files = [] }
+fn Desk.named(self, name: Str) -> lent Option<File> { self.files.iter().find(fn(f) { f.name == name }) }
+fn Desk.sized(self, size: Int) -> lent Result<File, Str> {
+    for f in self.files.iter().filter(fn(f) { f.size > 1 }) {
+        if f.size == size { return Ok(f) }
+    }
+    Err("none")
+}
+fn Desk.all(self) -> lent List<File> { self.files }
+let desk = Desk { files: [file("a"), file("bb"), file("ccc")], spare: file("spare") }
+fn clear() { desk.clear() }
+fn best<T>(it: Iter<T>, test: fn(T) -> Bool) -> Option<T> {
+    for await x in it.filter(test).skip(1) { return Some(x) }
+    None
+}
+fn place_of<T>(it: Iter<T>, test: fn(T) -> Bool) -> Option<(Int, T)> { await it.enumerate().find(fn(p) { await test(p.1) }) }
+fn use_them() {
+    if let Some(f) = desk.files.first() { print(f.read()) }
+    print(desk.files.last().expect("three").read())
+    print(desk.files.get(7) is None)
+    print(desk.files.get(7).unwrap_or(desk.spare).read())
+    match desk.files.iter().find(fn(f) { f.size == 2 }) { Some(f) => print(f.read()), None => print("none") }
+    match desk.files.rev().find(fn(f) { f.size == 5 }) { Some(f) => print(f.read()), None => print("none") }
+    print(desk.named("bb").map(fn(f) { f.size }))
+    print(desk.sized(3).map(File.read), desk.sized(1).map(File.read))
+    print(desk.all().iter().find(fn(f) { f.size > 1 }).map(File.read))
+    print(best(desk.files.iter(), fn(f) { f.size > 1 }).map(File.read))
+    print(place_of(desk.files.iter(), fn(f) { f.size > 1 }).map(fn(p) { p.0 }))
+}
+fn keeps() {
+    let Some(f) = desk.files.iter().find(fn(f) { f.size == 2 }) else { return }
+    clear()
+    print("still {f.read()}")
+}
+use_them()
+keeps()
+print("cleared")
+// Of an Iter that makes its items, they are given for good.
+print(["x", "y", "z"].iter().map(file).find(fn(f) { f.name == "y" }).map(File.read))
+print(best(["x", "yy", "zz"].iter().map(file), fn(f) { f.size == 2 }).map(File.read))
+print("end")

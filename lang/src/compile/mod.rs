@@ -1494,13 +1494,24 @@ impl<'a> Compiler<'a> {
             return;
         };
         for ((param, own), arg) in params.iter().zip(func::owns(&self.fns[name])).zip(args) {
-            if !own || !arg.is_lent() {
-                continue;
+            if own && arg.is_lent() {
+                self.lend_param(param, types);
             }
-            for (i, ty) in types.iter_mut().enumerate() {
-                if param.has_param(i as u32) && self.checker.affine(ty) {
-                    *ty = Ty::lent(ty);
-                }
+        }
+    }
+
+    /// The same for what the Iter that is its parameter `at` gives, which
+    /// that only lends.
+    pub fn lend_items(&self, name: &str, at: usize, types: &mut [Ty]) {
+        if let Ty::Fn(params, ..) = &self.checker.globals()[name].scheme.ty {
+            self.lend_param(&params[at], types);
+        }
+    }
+
+    fn lend_param(&self, param: &Ty, types: &mut [Ty]) {
+        for (i, ty) in types.iter_mut().enumerate() {
+            if param.has_param(i as u32) && self.checker.affine(ty) && !ty.has_lent() {
+                *ty = Ty::lent(ty);
             }
         }
     }

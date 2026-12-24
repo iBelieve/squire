@@ -83,7 +83,7 @@ pub fn Checker.names_of(self, pattern: Pattern, looked: Looked) -> Result<Nil, S
     let names = pattern.names().iter().map(fn(name) { name.means }).to_list()
     self.have_parts(names, looked)
     if looked.by_call {
-        self.names_lent(names, looked.from)
+        self.names_lent(names, looked.from, looked.ty)
     }
     Ok(nil)
 }
@@ -114,7 +114,7 @@ pub fn Checker.start_match(self, pattern: Pattern, at: Pos, looked: Looked, what
     self.at = at
     self.open_scope()
     for place in looked.from {
-        self.lent_places.push(LentPlace { place, to: what, by_call: looked.by_call, by_let: false })
+        self.lent_places.push(LentPlace { place, ty: looked.ty, to: what, hold: if looked.by_call { .Call } else { .Stay } })
     }
     self.pattern(pattern, looked.ty)?
     self.have_parts(self.scopes[self.scopes.len() - 1].keys().to_list(), looked)

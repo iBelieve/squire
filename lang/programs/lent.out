@@ -108,3 +108,29 @@ filled
 closing a
 closing bb
 closing ccc
+---
+read a
+read ccc
+true
+read spare
+read bb
+none
+Some(2)
+Ok("read ccc") Err("none")
+Some("read bb")
+Some("read ccc")
+Some(1)
+closing a
+closing ccc
+still read bb
+closing bb
+cleared
+closing x
+closing y
+Some("read y")
+closing x
+closing yy
+closing zz
+Some("read zz")
+end
+closing spare

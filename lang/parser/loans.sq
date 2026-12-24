@@ -16,13 +16,33 @@ use @/types/Ty
 /// A place whose resources something still uses, so they must stay in it.
 pub record LentPlace {
     place: Place,
+    /// The type of what is used, which may not be known yet: then it is only lent if it turns out to
+    /// be a resource.
+    ty: Ty,
     /// What uses them, as errors call it: `this loop`.
     to: Str,
-    /// Whether a function lent it them, which could be any in the place: what is there can still
-    /// change, but for resources.
-    by_call: Bool,
-    /// Whether it is a `let` name, which has them until its block ends.
-    by_let: Bool,
+    hold: Hold,
+}
+
+/// How what is lent from a place keeps it.
+pub enum Hold {
+    /// What is there stays: it can be used, but not moved or replaced.
+    Stay,
+    /// Nothing else can use the place, or what is in it.
+    Whole,
+    /// A function lent it, and it could be any resource in the place: what is there can still change,
+    /// but for resources.
+    Call,
+    /// The same, and a `let` name has it until its block ends.
+    Let,
+}
+
+pub fn LentPlace.is_by_call(self) -> Bool { self.hold is .Call | .Let }
+
+/// Whether a call that is lent what is at `place` could change what this keeps.
+pub fn LentPlace.is_reached_by(self, place: Place) -> Bool {
+    let (inside, own_fields) = (self.place.fields.len(), place.fields.len())
+    place.overlaps(self.place) && (own_fields < inside || self.hold == .Whole || (own_fields == inside && self.is_by_call()))
 }
 
 // What is lent, and from where.
@@ -151,8 +171,8 @@ pub fn Checker.may_keep_loan(self, expr: Expr, ty: Ty) {
 }
 
 /// Note that the names of the innermost scope which `names` lists are lent from `places`, and
-/// stay so until it ends.
-pub fn Checker.names_lent(self, names: List<Str>, places: List<Place>) {
+/// stay so until it ends. What they name, or are parts of, is of the type `ty`.
+pub fn Checker.names_lent(self, names: List<Str>, places: List<Place>, ty: Ty) {
     for name in names {
         if let Some(local) = self.newest(name) {
             local.is_lent = true
@@ -162,7 +182,7 @@ pub fn Checker.names_lent(self, names: List<Str>, places: List<Place>) {
     }
     if let Some(user) = names.iter().find(fn(name) { name != "_" }) {
         for place in places {
-            self.lent_places.push(LentPlace { place, to: own_name(user), by_call: true, by_let: true })
+            self.lent_places.push(LentPlace { place, ty, to: own_name(user), hold: .Let })
         }
     }
 }
@@ -352,7 +372,7 @@ pub record LendingCall {
 /// and give whether it is.
 pub fn Checker.takes_loan(self, call: LendingCall, i: Int) -> Bool {
     let (arg, Some(.Fn { params: declared, .. })) = (call.args[i], call.declared) else { return false }
-    if !self.is_affine(call.params[i]) || (arg.note.lent_from is None && self.can_move(arg)) || self.is_own_resource(declared[i]) {
+    if !self.is_affine(call.params[i]) || !declared[i].shows_params() || (arg.note.lent_from is None && self.is_movable(arg)) || self.is_own_resource(declared[i]) {
         return false
     }
     arg.note.is_lent = true
@@ -362,6 +382,19 @@ pub fn Checker.takes_loan(self, call: LendingCall, i: Int) -> Bool {
     true
 }
 
+/// Whether what a type parameter stands for is nowhere in this type but where a value of it shows that:
+/// a list or a class could be given more, or give some to others.
+fn Ty.shows_params(self) -> Bool {
+    match self {
+        .Param(_) => true,
+        .Tuple(_) | .Named { name: "Option" | "Result", .. } => self.parts().iter().all(Ty.shows_params),
+        _ => !self.any(fn(part) { part is .Param(_) }),
+    }
+}
+
+/// Whether this type has the type parameter `i`, and only where a value of it shows that.
+pub fn Ty.shows_param(self, i: Int) -> Bool { self.has_param(i) && self.shows_params() }
+
 /// Whether `ty`, a generic function's, is or holds a resource whatever its type parameters are.
 fn Checker.is_own_resource(self, ty: Ty) -> Bool { self.is_affine(ty.without_params()) }
 
@@ -370,7 +403,7 @@ fn Ty.without_params(self) -> Ty {
 }
 
 /// Whether code can give `expr` away: a new value, or a variable's or a record's that it owns.
-fn Checker.can_move(self, expr: Expr) -> Bool {
+fn Checker.is_movable(self, expr: Expr) -> Bool {
     if let Some(name) = expr.variable() {
         return match self.local(name) { Some((_, local)) => !local.is_lent, None => false }
     }
@@ -395,6 +428,29 @@ fn Checker.resource_params(self, declared: Ty, actual: Ty) -> List<Int> {
 
 /// Whether the type, or one in it, is or holds one of the type parameters.
 fn Ty.has_any_param(self, params: List<Int>) -> Bool { params.iter().any(fn(i) { self.has_param(i) }) }
+
+/// The arguments of `call` that are Iters whose items it gives back, and which only lend those: it has a loan of each.
+pub fn Checker.items_lent(self, call: LendingCall) -> List<Int> {
+    let Some(.Fn { params: declared, ret, .. }) = call.declared else { return [] }
+    var lent: List<Int> = []
+    for (i, param) in declared.iter().enumerate() {
+        let .Iter { item, .. } = param else { continue }
+        let .Iter { item: given, .. } = self.resolve(call.params[i]) else { continue }
+        let held = self.iter_holds(call.args[i])
+        if !held.lends || !ret.shows_params() || !item.any(fn(part) { part is .Param(_) && ret.any(fn(one) { one == part }) }) {
+            continue
+        }
+        if self.is_affine(given) {
+            lent.push(i)
+            if held.of_param {
+                self.unsure_uses.push(UnsureUse { ty: given, at: self.at, problem: "{call.f} would lend what it gives of an Iter that lends its items, and give it for good of another" })
+            }
+        } else if self.may_be_resource(given) {
+            self.unsure_uses.push(UnsureUse { ty: given, at: self.at, problem: "cannot tell yet whether {call.f} gives a resource, which it would only lend: add a type" })
+        }
+    }
+    lent
+}
 
 /// What `call` gives, whose type says `ret`: note whether that is a loan. `lent` are the arguments
 /// that `takes_loan` found.
@@ -424,6 +480,17 @@ fn Checker.lent_by(self, call: LendingCall, lent: List<Int>) -> Result<List<Plac
     for (i, arg) in call.args.iter().enumerate() {
         let ty = call.params[i]
         let is_given = call.owns.get(i) == Some(true) && !lent.contains(i)
+        if (self.resolve(ty) is .Iter { .. }) {
+            if lent.contains(i) {
+                let held = self.iter_holds(arg)
+                if held.is_made {
+                    self.at = arg.at
+                    return Err(ends_with_call(call.f))
+                }
+                places = places + held.places.iter().map(fn(one) { one.place }).to_list()
+            }
+            continue
+        }
         if is_given || (!self.is_affine(ty) && !self.unknowns.resolve_deep(ty).has_vars()) {
             continue
         }
@@ -431,11 +498,13 @@ fn Checker.lent_by(self, call: LendingCall, lent: List<Int>) -> Result<List<Plac
             places = places + from
         } else if self.is_affine(ty) && !self.holds_none(arg, ty) {
             self.at = arg.at
-            return Err("{call.f} lends what it gives from what it is lent, and this value is made just for the call, so both would end with it: put it in a variable first")
+            return Err(ends_with_call(call.f))
         }
     }
     Ok(places)
 }
+
+fn ends_with_call(f: Str) -> Str { "{f} lends what it gives from what it is lent, and this value is made just for the call, so both would end with it: put it in a variable first" }
 
 /// The places whose resources a call that is lent the argument has.
 pub fn Expr.lent_places(self) -> Option<List<Place>> {
@@ -459,6 +528,9 @@ fn Checker.keeps_loans_apart(self, call: LendingCall, ret: Ty, lent: List<Int>) 
         if param.any(fn(part) { match part { .Fn { ret: made, .. } => made.has_any_param(of), _ => false } }) {
             return Err("{call.f} is lent a resource here, and this function would give it one for good: match on what is lent instead")
         }
+        if !param.shows_params() && !(param is .Fn { .. }) {
+            return Err("{call.f} is lent a resource here, and could keep it in this {self.shown(call.params[i])}: match on what is lent instead")
+        }
         if call.owns.get(i) == Some(true) {
             if !self.holds_none(arg, call.params[i]) {
                 return Err("{call.f} is lent one resource here and given this one for good, so it could not tell which to keep: match on what is lent instead")
@@ -470,7 +542,7 @@ fn Checker.keeps_loans_apart(self, call: LendingCall, ret: Ty, lent: List<Int>) 
         return Ok(nil)
     }
     let is_mixed = self.resource_params(declared: gives, actual: ret).iter().any(fn(i) { !of.contains(i) })
-    if is_mixed || self.is_own_resource(gives) || (gives is .Iter { .. }) {
+    if is_mixed || self.is_own_resource(gives) || !gives.shows_params() {
         return Err("{call.f} would keep what it is lent here in what it gives: match on what is lent instead")
     }
     Ok(nil)
@@ -502,11 +574,11 @@ pub fn Checker.can_be_lent(self, ty: Ty) -> Result<Nil, Str> {
 
 /// That the place at `changed` cannot be `how` (moved, say) while its resources are lent.
 pub fn LentPlace.problem(self, changed: Place, how: Str) -> Str {
-    if self.by_let {
+    if self.hold == .Let {
         return "{self.to} is lent from {self.place.shown()} until its block ends, so {changed.shown()} cannot be {how} before that"
     }
     // What a call lent could be any in the place; else, what is in it cannot change without it.
     let is_around = changed.overlaps(self.place) && changed.fields.len() < self.place.fields.len()
-    let what = if (changed != self.place && self.by_call) || is_around { changed.shown() } else { "it" }
+    let what = if (changed != self.place && self.is_by_call()) || is_around { changed.shown() } else { "it" }
     "{self.place.shown()} is lent to {self.to}, so {what} cannot be {how} in it"
 }

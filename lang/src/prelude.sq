@@ -146,12 +146,20 @@ fn List<T>.rev(self) -> Iter<T> {
     // The list as it is now: another task may change it while the loop
     // waits. Walking it (forwards, once per item) locks it for the loop's
     // own task, as iter does.
-    let items = self
+    let items = self.as_it_is()
     var i = items.len()
     for _ in self {
         i -= 1
-        yield items[i]
+        // One of resources has no copies, so a task may make it shorter.
+        if i < items.len() {
+            yield items[i]
+        }
     }
+}
+
+// The list, which cannot change through the name this gets.
+fn List<T>.as_it_is(self) -> lent List<T> {
+    self
 }
 
 fn Range.rev(self) -> Iter<Int> {

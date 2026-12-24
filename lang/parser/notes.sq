@@ -1,5 +1,6 @@
 // What the checker finds out about the code, for the code generator. Each
 // expression and function has a note, which starts empty.
+use @/lending/{Held, NOTHING_HELD}
 use @/places/Place
 use @/tree/Expr
 use @/types/Ty
@@ -80,9 +81,11 @@ pub class Note {
     /// If it is a list in a field of an object that is in no place, like
     /// `find(id).lines`: whether the field is a var.
     var object_field: Option<Bool>,
+    /// If it makes an Iter: the resources lent to that (lending.sq).
+    var held: Held,
 }
 
-pub fn Note.new() -> Note { Note { ty: None, means: None, callee: None, callee_type: None, filled: None, is_endless: false, looks: None, share: .No, item_changes: false, only_read: false, nests: false, is_lent: false, borrows: false, is_result: false, lent_from: None, object_field: None } }
+pub fn Note.new() -> Note { Note { ty: None, means: None, callee: None, callee_type: None, filled: None, is_endless: false, looks: None, share: .No, item_changes: false, only_read: false, nests: false, is_lent: false, borrows: false, is_result: false, lent_from: None, object_field: None, held: NOTHING_HELD } }
 
 /// Say that the expression shares its list as `share` says, or more.
 pub fn Note.shares(self, share: Share) {

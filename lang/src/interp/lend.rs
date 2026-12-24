@@ -9,7 +9,7 @@
 //!   the items as they were ([`Interp::walk`]).
 
 use super::{Eval, Flow, Interp};
-use crate::value::{List, Value};
+use crate::value::{List, Loan, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -52,6 +52,12 @@ impl Lent {
     /// Lend what `other` does too.
     pub(super) fn join(&mut self, mut other: Lent) {
         self.0.append(&mut other.0);
+    }
+
+    /// The same uses, each as a value to drop.
+    pub(super) fn into_loans(mut self) -> Vec<Value> {
+        let used = std::mem::take(&mut self.0);
+        used.into_iter().map(Loan::counted).collect()
     }
 }
 

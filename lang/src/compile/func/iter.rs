@@ -30,6 +30,11 @@ pub(in crate::compile) struct IterCall {
     effs: Rc<[bool]>,
     /// How each parameter is reached (an Iter parameter is an Iter).
     args: Vec<Binding>,
+    /// Whether something else owns its items, which it only lends.
+    lends: bool,
+    /// What was made just for this call, and for those of the Iters it is
+    /// given: the loop or the call that uses it drops them when it is done.
+    temps: Temps,
 }
 
 /// A function literal passed to code compiled into its caller: a call of
@@ -63,6 +68,9 @@ pub(super) struct Consumer {
     site: usize,
     item: Ty,
     body: Rc<Block>,
+    /// Whether the loop is only lent its items: it has a loan of each, if
+    /// the type of those says so.
+    lent: bool,
     /// The label after the loop (`break`), and how many frames were open
     /// inside the loop's own.
     done: u32,
@@ -99,6 +107,15 @@ pub(super) struct Inline {
 pub(super) struct Expansion {
     consumer: Consumer,
     outer: Ctx,
+}
+
+/// What was made just for `e`, which is the Iter `call`: nothing, if it is a
+/// name for one that other code made.
+fn made_for(e: &At<Expr>, call: &IterCall) -> Temps {
+    match crate::ast::loop_head(e).node {
+        Expr::Var(_) => Vec::new(),
+        _ => call.temps.clone(),
+    }
 }
 
 impl FnGen {
@@ -154,13 +171,20 @@ impl FnGen {
         } = self.callee(c, e, name)?;
         let mut all: Vec<&At<Expr>> = receiver.into_iter().collect();
         all.extend(args);
-        let args = self.bind_args(c, &all, &params)?;
+        let (args, temps) = self.bind_args(c, &all, &params)?;
+        let lends = def.lends(
+            // One that stands for a loan is given for good.
+            |i| c.checker.affine(&subst[i as usize]) && !subst[i as usize].has_lent(),
+            |i| matches!(&args[i], Binding::Iter(call) if call.lends),
+        );
         Ok(Rc::new(IterCall {
             name: name.clone(),
             def,
             subst,
             effs,
             args,
+            lends,
+            temps,
         }))
     }
 
@@ -191,8 +215,23 @@ impl FnGen {
     }
 
     /// Evaluate `args`, for parameters of types `params`, in order: how
-    /// the code they are passed to reaches each.
+    /// the code they are passed to reaches each, and what was made just for
+    /// them. That drops here if a later argument leaves (with `?`, say).
     fn bind_args(
+        &mut self,
+        c: &mut Compiler,
+        args: &[&At<Expr>],
+        params: &[Ty],
+    ) -> Result<(Vec<Binding>, Temps), String> {
+        self.frames.push(Vec::new());
+        let bound = self.bind_each(c, args, params);
+        let temps = self.frames.pop().expect("pushed");
+        Ok((bound?, temps))
+    }
+
+    /// [`Self::bind_args`], with what was made just for them in the
+    /// innermost frame.
+    fn bind_each(
         &mut self,
         c: &mut Compiler,
         args: &[&At<Expr>],
@@ -201,7 +240,12 @@ impl FnGen {
         let mut out = Vec::new();
         for (arg, ty) in args.iter().zip(params) {
             if matches!(ty, Ty::Iter(..)) {
-                out.push(Binding::Iter(self.iter_of(c, arg)?));
+                let call = self.iter_of(c, arg)?;
+                self.frames
+                    .last_mut()
+                    .expect("pushed")
+                    .extend(made_for(arg, &call));
+                out.push(Binding::Iter(call));
                 continue;
             }
             let mut function = None;
@@ -222,9 +266,24 @@ impl FnGen {
                 },
                 _ => {}
             }
-            self.take(c, arg)?;
+            // The checker lets it have no resource for good.
+            self.expr(c, arg)?;
             let local = self.local(c.val(ty));
             self.emit(I::LocalSet(local));
+            if !stays(arg) {
+                self.own(c, local, &self.held(c, arg));
+            } else if c.checker.affine(ty) && !matches!(&arg.node, Expr::Var(name) if self.lookup(name).is_some()) {
+                // A variable keeps what it has while the Iter is used: the
+                // checker sees to that.
+                let lend = helpers::in_use(c, "use", ty)?;
+                self.resumable(c, false, None, |f, _| {
+                    f.emit(I::LocalGet(local));
+                    f.emit(I::Call(lend));
+                    Ok(())
+                })?;
+                self.own(c, local, &Ty::lent(ty));
+            }
+            self.lent.insert(local);
             out.push(match function {
                 Some(name) => Binding::Function(name, local),
                 None => Binding::Local(local),
@@ -280,6 +339,7 @@ impl FnGen {
         }
         let _ = e;
         let result = self.local(c.val(&ret));
+        self.frames.push(Vec::new());
         let end = self.open(I::Block(BlockType::Empty));
         let outer = self.swap_ctx(Ctx {
             scopes: vec![f.captured.clone(), scope],
@@ -300,6 +360,7 @@ impl FnGen {
         self.swap_ctx(outer);
         generated?;
         self.close();
+        self.close_frame(c)?;
         self.after(c, &passed)?;
         self.emit(I::LocalGet(result));
         self.inlined -= 1;
@@ -341,13 +402,14 @@ impl FnGen {
         let Ty::Iter(item, _) = self.ty(iter) else {
             return Err("not an Iter".into());
         };
-        self.frames.push(Vec::new());
+        self.frames.push(made_for(iter, &call));
         let done = self.open(I::Block(BlockType::Empty));
         let consumer = Consumer {
             name: name.clone(),
             site: key(e),
             item: (*item).clone(),
             body: body.clone(),
+            lent: call.lends,
             done,
             frames: self.frames.len(),
             level: self.expansions.len(),
@@ -374,6 +436,7 @@ impl FnGen {
         let def = call.def.clone();
         self.begin_expansion(c, &consumer.body);
         let end = self.open(I::Block(BlockType::Empty));
+        self.frames.push(Vec::new());
         let inline = Inline {
             label: end,
             result: None,
@@ -403,10 +466,16 @@ impl FnGen {
         self.end_expansion();
         result?;
         // Its code handed on an Iter: that one's code, for the same loop.
-        if let Some(inner) = self.handed_on.take() {
+        if let Some((inner, made)) = self.handed_on.take() {
+            self.close_frame(c)?;
+            self.frames.push(made);
             self.expand(c, &inner, consumer)?;
+            self.close_frame(c)?;
+            self.close();
+        } else {
+            self.close();
+            self.close_frame(c)?;
         }
-        self.close();
         self.inlined -= 1;
         Ok(())
     }
@@ -429,7 +498,8 @@ impl FnGen {
             self.emit(I::Drop);
         }
         let inner = self.iter_of(c, e)?;
-        self.handed_on = Some(inner);
+        let made = made_for(e, &inner);
+        self.handed_on = Some((inner, made));
         self.scopes.pop();
         self.close_frame(c)
     }
@@ -472,7 +542,7 @@ impl FnGen {
             round: self.frames.len(),
         });
         self.scopes.push(Vec::new());
-        // The round owns its item, unless it moves it on.
+        // The round owns its item, unless it moves it on, or is lent it.
         self.frames.push(Vec::new());
         let result = self.round(c, &consumer, item);
         self.scopes.pop();
@@ -490,9 +560,17 @@ impl FnGen {
     /// A round of the loop `consumer`, whose item is in the local `item`.
     fn round(&mut self, c: &mut Compiler, consumer: &Consumer, item: u32) -> Gen {
         // As it resumes, the round under way has its item, or moved it on.
+        let loans = consumer.lent && consumer.item.has_lent();
+        let lend = match loans {
+            true => Some(helpers::in_use(c, "use", &consumer.item.given())?),
+            false => None,
+        };
         self.resumable(c, false, None, |f, c| {
             f.emit(I::LocalGet(item));
+            f.keep_calling(c, &consumer.item, lend);
+            let lending = std::mem::replace(&mut f.lending, consumer.lent && !loans);
             f.bind_value(c, &consumer.name, consumer.site, &consumer.item);
+            f.lending = lending;
             Ok(())
         })?;
         self.block(c, &consumer.body)?;
@@ -520,20 +598,32 @@ impl FnGen {
         }
         let CalleeDef {
             def,
-            subst,
+            mut subst,
             effs,
             params,
         } = self.callee(c, e, name)?;
         let mut all: Vec<&At<Expr>> = receiver.into_iter().collect();
         all.extend(args);
         let self_ty = params.first().cloned().unwrap_or(Ty::Nil);
-        let bound = self.bind_args(c, &all, &params)?;
+        let (bound, temps) = self.bind_args(c, &all, &params)?;
+        for (at, arg) in bound.iter().enumerate() {
+            if matches!(arg, Binding::Iter(call) if call.lends) && def.gives_items(at) {
+                let mut types = subst.to_vec();
+                c.lend_items(name, at, &mut types);
+                subst = types.into();
+            }
+        }
+        let ret = self.ty(e);
+        let result = self.local(c.val(&ret));
+        self.frames.push(temps);
         if self.count_at_once(c, name, &bound)? || self.collect_at_once(c, name, &bound)? {
+            self.emit(I::LocalSet(result));
+            self.close_frame(c)?;
+            self.emit(I::LocalGet(result));
             return Ok(());
         }
         self.inlining(name)?;
-        let ret = self.ty(e);
-        let result = self.local(c.val(&ret));
+        self.frames.push(Vec::new());
         let end = self.open(I::Block(BlockType::Empty));
         let outer = self.swap_ctx(Ctx {
             scopes: vec![Self::param_scope(&def, &bound)],
@@ -559,6 +649,8 @@ impl FnGen {
         self.swap_ctx(outer);
         generated?;
         self.close();
+        self.close_frame(c)?;
+        self.close_frame(c)?;
         self.emit(I::LocalGet(result));
         self.inlined -= 1;
         Ok(())
@@ -623,6 +715,8 @@ impl FnGen {
             subst: Rc::new([]),
             effs: Rc::new([]),
             args: vec![bytes, n.clone()],
+            lends: false,
+            temps: Vec::new(),
         };
         Some((chunks, source.to.unwrap_or(source.item)))
     }

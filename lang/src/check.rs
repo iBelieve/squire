@@ -585,7 +585,7 @@ pub fn mentions_iter(def: &FnDef) -> bool {
 }
 
 /// Add the type parameters that `ty` holds to `out`.
-fn params_in(ty: &Ty, out: &mut Vec<u32>) {
+pub(crate) fn params_in(ty: &Ty, out: &mut Vec<u32>) {
     match ty {
         Ty::Param(i) => out.push(*i),
         Ty::List(item) | Ty::Iter(item, _) | Ty::Lent(item) => params_in(item, out),

@@ -374,6 +374,31 @@ impl Ty {
         }
     }
 
+    /// Whether type parameters are only where a value of the type shows what
+    /// stands for them, not in a list or an object. The checker has the same
+    /// rule (`lang/parser/loans.sq`).
+    pub fn shows_params(&self) -> bool {
+        match self {
+            Ty::Param(_) => true,
+            Ty::Tuple(parts) => parts.iter().all(Ty::shows_params),
+            Ty::Named(name, parts) if ["Option", "Result"].contains(&&**name) => {
+                parts.iter().all(Ty::shows_params)
+            }
+            ty => !ty.is_generic(),
+        }
+    }
+
+    /// Whether it is not the same in each copy of a generic function.
+    pub fn is_generic(&self) -> bool {
+        match self {
+            Ty::Param(_) | Ty::Var(_) => true,
+            Ty::List(item) | Ty::Iter(item, _) | Ty::Lent(item) => item.is_generic(),
+            Ty::Tuple(parts) | Ty::Named(_, parts) => parts.iter().any(Ty::is_generic),
+            Ty::Fn(params, ret, _) => ret.is_generic() || params.iter().any(Ty::is_generic),
+            _ => false,
+        }
+    }
+
     /// Whether the type mentions the record or enum `name`.
     pub fn mentions(&self, name: &str) -> bool {
         match self {

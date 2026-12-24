@@ -12,7 +12,7 @@ use @/generic/Instance
 use @/literals/{Literal, UnknownResult}
 use @/lists_handed/{HandedOn, NO_SNAPSHOTS, Snapshots}
 use @/loans/LentPlace
-use @/own/{LentMove, LoopMoves, UnsureUse}
+use @/own/{LentMove, LoopMoves, UnsureMix, UnsureUse}
 use @/places/Place
 use @/known/{Global, ImplInfo, Known, TraitInfo, TypeInfo, TypeParam}
 use @/lexer/Pos
@@ -138,6 +138,12 @@ pub class Checker {
     /// While finding out whether a type parameter can stand for a resource:
     /// which.
     var resource_param: Option<Int>,
+    /// And whether that is only lent to the function, by its caller or by an Iter it is
+    /// given.
+    var is_param_lent: Bool,
+    /// Whether the tuple to be checked next is yielded by such a function: its parts stay
+    /// lent.
+    var is_tuple_lent: Bool,
     /// The functions of interfaces that may be missing (`use optional`), each
     /// with its interface, and whether that has to be there to call it, or to be
     /// missing.
@@ -203,7 +209,7 @@ pub class Checker {
     /// The closures that use a list lent to the function around them, by where they
     /// are, and which list.
     var lent_functions: Map<Pos, Str>,
-    /// The places lent to the arms, loops and blocks being checked.
+    /// What is lent to the arms, loops, Iters and blocks being checked.
     var lent_places: List<LentPlace>,
     /// The lists that the loops being checked walk, with the depth of the variable's
     /// scope (None: a global). The run time checks what this cannot see, like a
@@ -217,6 +223,8 @@ pub class Checker {
     var unsure_uses: List<UnsureUse>,
     var class_args: List<Ty>,
     var copies: List<(Ty, Str, Pos)>,
+    /// And calls that may be lent some resources and be given others for good.
+    var unsure_mixes: List<UnsureMix>,
     /// The type arguments chosen for generic functions in the statement being
     /// checked, and those in the whole input that are resources.
     var instances: List<Instance>,
@@ -273,6 +281,8 @@ pub fn Checker.new() -> Checker {
         todos: [],
         todo_types: [],
         resource_param: None,
+        is_param_lent: false,
+        is_tuple_lent: false,
         optional: Map(),
         made_lines: (0, 0),
         import_waits: [],
@@ -303,6 +313,7 @@ pub fn Checker.new() -> Checker {
         unsure_uses: [],
         class_args: [],
         copies: [],
+        unsure_mixes: [],
         instances: [],
         given: [],
         is_trial: false,
