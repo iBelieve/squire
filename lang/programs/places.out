@@ -42,3 +42,16 @@ at 5
 5 [3, 2, 6]
 Some(4)
 error: index 1 is out of range (the length is 1)
+---
+closing a
+c
+b
+closing c
+closing b
+---
+closing a
+closing b
+error: index 0 is out of range (the length is 0)
+---
+closing a
+error: index 0 is out of range (the length is 0)

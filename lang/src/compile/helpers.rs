@@ -2183,6 +2183,14 @@ fn drop_step(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                     field_index: 0,
                 });
                 f.emit(I::LocalSet(i));
+                // It is empty from here on, for code that found it before:
+                // `take(xs[{ drop(take(xs)); 0 }])`.
+                f.emit(I::LocalGet(v));
+                f.emit(I::I32Const(0));
+                f.emit(I::StructSet {
+                    struct_type_index: list,
+                    field_index: 0,
+                });
                 let done = f.open(I::Block(BlockType::Empty));
                 let top = f.open(I::Loop(BlockType::Empty));
                 f.emit(I::LocalGet(i));

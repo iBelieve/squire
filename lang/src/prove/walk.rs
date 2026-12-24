@@ -973,6 +973,16 @@ impl<'p, 'a> Walk<'p, 'a> {
         }
     }
 
+    /// The list (or Map) that was `was` in `place` changed into `val`. If the
+    /// code that ran since put another there, that is as it was.
+    fn changed_into(&mut self, s: &mut State, place: &Place, was: &Val, val: Val, ty: &Ty) {
+        let val = match self.is_still(s, place, was) {
+            true => val,
+            false => self.any(ty),
+        };
+        self.put_back(s, place, was, val);
+    }
+
     /// The record or tuple `whole`, with `val` for its part `name`.
     fn with_part(&mut self, whole: &Val, name: &Rc<str>, val: Val) -> Val {
         match whole {
@@ -1033,7 +1043,7 @@ impl<'p, 'a> Walk<'p, 'a> {
         let (len, out) = change(self, s, &list, &vals)?;
         let ty = self.ty(expr);
         let list = self.new_list(&ty, len);
-        self.put_back(s, &place, &was, list);
+        self.changed_into(s, &place, &was, list, &ty);
         self.breaks(s, expr);
         Ok(out)
     }
@@ -1919,7 +1929,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             self.in_range(s, &i, &len);
             self.new_list(&ty, Some(len))
         };
-        self.put_back(s, &place, &old_list, new);
+        self.changed_into(s, &place, &old_list, new, &ty);
         self.breaks(s, list);
         if map {
             let changes = self.program.of("Map.insert").clone();
@@ -3822,7 +3832,7 @@ impl Walk<'_, '_> {
                         (new, out)
                     }
                 };
-                self.put_back(s, &place, &was, new);
+                self.changed_into(s, &place, &was, new, &map_ty);
                 self.breaks(s, args[0]);
                 out
             }

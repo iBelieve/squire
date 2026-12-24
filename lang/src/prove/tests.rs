@@ -107,6 +107,21 @@ fn taking_an_item() {
         &["within requires i < n"],
         &[],
     );
+    // The list that lost its item is gone: this one is empty.
+    for change in [
+        "let _ = replace(xs[0], { xs = []; 1 })",
+        "xs[0] = { xs = []; 1 }",
+        "let _ = replace(xs[{ xs = []; 0 }], 1)",
+        "xs.push({ xs = []; 1 })",
+    ] {
+        finds(
+            &format!(
+                "{holds}fn f() -> Int {{ var xs = [1]\n{change}\nwithin(i: 0, n: xs.len()) }}\nprint(f())"
+            ),
+            &[],
+            &["within requires i < n"],
+        );
+    }
 }
 
 #[test]

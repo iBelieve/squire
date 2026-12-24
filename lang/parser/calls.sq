@@ -244,6 +244,7 @@ fn Checker.call_import(self, args: List<Expr>) -> Result<Ty, Str> {
 
 /// `take(x.file)` and `replace(x.file, new)`: change a place, giving back what it held, which may be a resource.
 fn Checker.change_place(self, name: Str, args: List<Expr>) -> Result<Ty, Str> {
+    let changing = self.changing.len()
     let ty = self.changeable_place(name, args[0])?
     // What takes the list out of a var may change it.
     if let Some((_, local)) = self.whole_var(args[0]) {
@@ -261,6 +262,7 @@ fn Checker.change_place(self, name: Str, args: List<Expr>) -> Result<Ty, Str> {
         }
         self.consume_to(.Change, args[1], ty)?
     }
+    self.changing_until(changing)
     // The new value and an item's index are worked out after the place's object, and must not move it:
     // replace(x, eat(x)), take(xs[eat(xs)]).
     if name == "replace" || (args[0].kind is .Index { .. }) {
@@ -313,12 +315,12 @@ fn Checker.call(self, called: Called, args: List<Expr>) -> Result<Ty, Str> {
     if params.len() != args.len() {
         return Err("{name} takes {params.len()} argument{if params.len() == 1 { "" } else { "s" }}, not {args.len()}")
     }
+    let lent = self.lent_places.len()
     for (i, arg) in args.iter().enumerate() {
         self.expect(arg, params[i], argument(name, i, called.slots))?
-        if called.owns.get(i) == Some(true) {
-            self.give(name, i, args, params)?
-        }
+        if called.owns.get(i) == Some(true) { self.give(arg, params[i])? } else { self.lend(name, arg, params[i]) }
     }
+    self.lends_until(lent)
     self.lent_once(name, args, params)?
     Ok(ret)
 }
@@ -434,14 +436,14 @@ fn Checker.apply_method(self, called: Called, base: Expr, base_type: Ty, args: L
         return Err("{method} works on {self.shown(params[0])}, not {self.shown(base_type)}")
     }
     let all = [base] + args
+    let lent = self.lent_places.len()
     for (i, arg) in all.iter().enumerate() {
         if i > 0 {
             self.expect(arg, params[i], argument(method, i - 1, called.slots))?
         }
-        if called.owns.get(i) == Some(true) {
-            self.give(method, i, all, params)?
-        }
+        if called.owns.get(i) == Some(true) { self.give(arg, params[i])? } else { self.lend(method, arg, params[i]) }
     }
+    self.lends_until(lent)
     self.lent_once(method, all, params)?
     if COLLECTION_CHANGES.contains(method) {
         self.list_may_change(base)?

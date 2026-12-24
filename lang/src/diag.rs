@@ -955,6 +955,7 @@ static CODES: &[Code] = &[
                   it, give it away, change it under the owner, or get it twice in one call.",
         patterns: &[
             "is lent to",
+            "is being given a value, so",
             "a resource is lent to one parameter at a time",
             "which cannot keep it or give it away",
         ],

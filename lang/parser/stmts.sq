@@ -399,7 +399,9 @@ fn Checker.assign_field(self, base: Expr, field: Str, op: Option<Op>, value: Exp
         return Err("{root} is a global, which the session keeps: a function cannot swap the resources in it")
     }
     self.not_lent_place(match base.place() { Some(place) => Some(place.under(field)), None => None }, "changed")?
+    let changing = self.changes_in(base, holder)
     self.assign(ty, op, value, "the field {field}")?
+    self.changing_until(changing)
     if op == None {
         self.not_shared(field, value, ty)?
     }

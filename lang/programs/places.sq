@@ -94,3 +94,36 @@ print(replace(ns[0], { ns.push(6); ns.len() }), ns)
 fn at(i: Int) -> Option<Int> { var here = [Some(4)]; take(here[i]) }
 print(at(0))
 print(at(1))
+---
+// The last item in the place of another.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn file(name: Str) -> File { File { name } }
+{
+    var xs = [file("a"), file("b"), file("c")]
+    drop(replace(xs[0], xs.pop()))
+    for x in xs { print(x.name) }
+}
+---
+// A list that ends while its item is given a value has no items then.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn file(name: Str) -> File { File { name } }
+{
+    var xs = [file("a"), file("b")]
+    let old = replace(xs[0], {
+        drop(take(xs))
+        file("n")
+    })
+    print(old.name)
+}
+---
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+{
+    var xs = [Some(File { name: "a" })]
+    xs[{
+        drop(take(xs))
+        0
+    }] = None
+}

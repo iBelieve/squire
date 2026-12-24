@@ -3852,8 +3852,7 @@ fn a_moved_resource_cannot_be_used() {
         [again]
     );
     // One resource cannot be given away and lent in the same call.
-    let twice =
-        "type error: f is given away to h and passed to it again: a resource is in one place at a time";
+    let twice = "type error: f is lent to this call of h, so it cannot be moved in it";
     assert_eq!(
         eval(&[
             FILE,
@@ -4260,6 +4259,15 @@ fn take_and_replace_change_an_item() {
         ["closing y", "closing x", "closing z", "1 : Int"]
     );
     // An index that is not there takes nothing.
+    // Nor does one in a list that ended while the new value was worked out.
+    assert_eq!(
+        check("{ var xs = files(); let f = replace(xs[0], { drop(take(xs)); None }); 1 }"),
+        [
+            "closing x",
+            "closing y",
+            "error: index 0 is out of range (the length is 0)"
+        ]
+    );
     assert_eq!(
         check("{ var xs = files(); let f = take(xs[2]); 1 }"),
         ["error: index 2 is out of range (the length is 2)"]
@@ -4319,6 +4327,42 @@ fn take_and_replace_change_an_item() {
             "{input}: {given:?}"
         );
     }
+    // What a call is lent stays while its other arguments are worked out.
+    const LEND: &str = "fn see(a: Option<File>, own b: Option<File>) -> Bool { a is None }";
+    const HOLDER: &str = "resource Holder { var file: Option<File>, var n: Int }\nfn Holder.end(self) -> Int { drop(take(self.file)); 1 }\nresource Two { var h: Holder }\nfn Two.end(self) -> Int { drop(replace(self.h, Holder { file: None, n: 0 })); 1 }";
+    for (input, error) in [
+        (
+            "{ var xs = files(); let _ = see(a: xs[0], b: take(xs[0])) }",
+            "xs[_] is lent to this call of see, so it cannot be changed in it",
+        ),
+        (
+            "{ let h = Holder { file: None, n: 1 }; let _ = see(a: h.file, b: { let _ = h.end(); None }) }",
+            "h.file is lent to this call of see, so h cannot be passed to Holder.end in it",
+        ),
+        (
+            "{ var h = Holder { file: None, n: 1 }; let _ = replace(h.n, { drop(replace(h, Holder { file: None, n: 2 })); 3 }) }",
+            "a field of h is being given a value, so h cannot be changed in it: name the value first (let x = ...)",
+        ),
+        (
+            "{ let t = Two { h: Holder { file: None, n: 1 } }; t.h.n = t.end() }",
+            "a field of t.h is being given a value, so t cannot be passed to Two.end in it: name the value first (let x = ...)",
+        ),
+    ] {
+        assert_eq!(
+            with_file(&[FILES, LEND, HOLDER, input]),
+            [format!("type error: {error}")]
+        );
+    }
+    // That a call has another item, or the same one before it is taken, is fine.
+    assert_eq!(
+        with_file(&[
+            FILES,
+            LEND,
+            HOLDER,
+            "{ var xs = files(); let h = Holder { file: None, n: 1 }; h.n = h.end() + h.n; let gone = take(xs[0]); see(a: xs[0], b: gone) }"
+        ]),
+        ["closing x", "closing y", "true : Bool"]
+    );
     assert_eq!(
         eval(&[FILE, FILES, "var g = files()", "take(g[0])"]),
         ["type error: g is a global, which the session keeps: define it again to change what it holds"]

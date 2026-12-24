@@ -245,6 +245,7 @@ pub fn Checker.item_may_change(self, items: Expr, item: Ty) -> Result<Nil, Str> 
 
 /// The type of the place that `take` or `replace` (`f`) changes: a `var`, a changeable field or an item of a list.
 /// Whether the list may change is for later (`item_may_change`): the new value could still give it away.
+/// If it is a field, what has it is being changed (`changes_in`) until the caller has checked the new value.
 pub fn Checker.changeable_place(self, f: Str, place: Expr) -> Result<Ty, Str> {
     if let Some(root) = self.global_resource(place) {
         return Err("{root} is a global, which the session keeps: define it again to change what it holds")
@@ -263,6 +264,7 @@ pub fn Checker.changeable_place(self, f: Str, place: Expr) -> Result<Ty, Str> {
         },
         (None, .Field { base, name }) => {
             let (holder, held) = self.changeable_field(base, name)?
+            let _ = self.changes_in(base, holder)
             match self.ruled(holder) {
                 Some(of) if !self.checked_at_end(base.variable()) => return Err(self.unchecked_change(of, base, name)),
                 _ => held,
