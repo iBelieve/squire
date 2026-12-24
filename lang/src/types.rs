@@ -314,42 +314,6 @@ impl Ty {
         Ty::named("Result", vec![ok, err])
     }
 
-    /// Whether the type holds an unknown.
-    pub fn has_vars(&self) -> bool {
-        match self {
-            Ty::Var(_) => true,
-            Ty::List(item) | Ty::Secret(item) => item.has_vars(),
-            Ty::Iter(item, _) => item.has_vars(),
-            Ty::Tuple(parts) => parts.iter().any(Ty::has_vars),
-            Ty::Fn(params, ret, _) => ret.has_vars() || params.iter().any(Ty::has_vars),
-            Ty::Named(_, args) => args.iter().any(Ty::has_vars),
-            _ => false,
-        }
-    }
-
-    /// Whether the type holds the type parameter `i`.
-    pub fn has_param(&self, i: u32) -> bool {
-        match self {
-            Ty::Param(p) => *p == i,
-            Ty::List(item) | Ty::Iter(item, _) => item.has_param(i),
-            Ty::Tuple(parts) | Ty::Named(_, parts) => parts.iter().any(|p| p.has_param(i)),
-            Ty::Fn(params, ret, _) => ret.has_param(i) || params.iter().any(|p| p.has_param(i)),
-            _ => false,
-        }
-    }
-
-    /// Whether the type mentions the record or enum `name`.
-    pub fn mentions(&self, name: &str) -> bool {
-        match self {
-            Ty::List(item) => item.mentions(name),
-            Ty::Iter(item, _) => item.mentions(name),
-            Ty::Tuple(parts) => parts.iter().any(|p| p.mentions(name)),
-            Ty::Fn(params, ret, _) => ret.mentions(name) || params.iter().any(|p| p.mentions(name)),
-            Ty::Named(n, args) => **n == *name || args.iter().any(|a| a.mentions(name)),
-            _ => false,
-        }
-    }
-
     /// The type as source text, with `names` for type parameters.
     pub fn show<'a>(&'a self, names: &'a [Rc<str>]) -> Show<'a> {
         Show { ty: self, names }
@@ -470,11 +434,6 @@ impl Scheme {
     /// [`Eff::Suspends`].
     pub fn suspends(&self) -> bool {
         matches!(self.ty.eff(), Some(Eff::Suspends))
-    }
-
-    /// Whether its type or its bounds mention the type or trait `name`.
-    pub fn mentions(&self, name: &str) -> bool {
-        self.ty.mentions(name) || self.bounds.iter().any(|b| b.iter().any(|t| **t == *name))
     }
 }
 

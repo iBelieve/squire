@@ -8,7 +8,7 @@
 
 use crate::ast::{
     At, BinOp, Block, Callee, Contract, Expr, FieldsPattern, Filled, FnDef, Form, Holds, MAX_SHOWN, Maker,
-    Pattern, Piece, Share, Stmt, StmtKind, Target, TypeBody, UnOp, resource_args,
+    Pattern, Piece, Share, Stmt, StmtKind, Target, TypeBody, UnOp, param_bit, resource_args,
 };
 use crate::builtins;
 use crate::check::{EQ, is_self};
@@ -297,7 +297,7 @@ pub struct State {
     /// Resources that globals held before the input defined them again,
     /// dropped once it finishes; and fields a call of a module's export
     /// replaced while others waited. Each with how many calls had begun
-    /// ([`Interp::opened`]): it drops once those have ended, as one that
+    /// ([`State::opened`]): it drops once those have ended, as one that
     /// waits may be lending it.
     retired: RefCell<Vec<(u64, Value)>>,
     /// How many calls of a module's exports ever began ([`Interp::calls`]),
@@ -1163,15 +1163,25 @@ impl Interp {
         }
     }
 
+    /// Drop `made`, which the code that gave `result` was the last to use.
+    fn done_with(&self, result: Eval, made: Vec<Value>) -> Eval {
+        match result {
+            Ok(value) => self.drop_all(made).map(|()| value),
+            Err(flow) => Err(self.abandon(flow, made)),
+        }
+    }
+
     /// `expr`'s value, moved out of the variable that holds it if it is a
     /// resource: the variable will not be read again (the checker made
     /// sure), and is not dropped when its scope ends. If it is a field of
-    /// the variable, what else that holds still is.
+    /// the variable, what else that holds still is. An Iter that lends its
+    /// items yields what is lent to it, which stays where it is.
     async fn take(&self, expr: &At<Expr>, env: &Option<Env>) -> Eval {
         if let Expr::Field(..) = expr.node {
             let value = self.expr(expr, env).await?;
             if value.holds_resource()
                 && let Some((name, path)) = field_path(expr)
+                && !is_lent(name, env)
             {
                 change_local(name, env, |slot| *slot = without(slot, &path));
             }
@@ -1180,10 +1190,11 @@ impl Interp {
         let Expr::Var(name) = &expr.node else {
             return self.expr(expr, env).await;
         };
+        let lent = is_lent(name, env);
         let mut scope = env.as_deref();
         while let Some(s) = scope {
             if let Some((_, slot)) = s.vars.borrow_mut().iter_mut().find(|(n, _)| n == name) {
-                return Ok(if slot.holds_resource() {
+                return Ok(if slot.holds_resource() && !lent {
                     std::mem::replace(slot, Value::Nil)
                 } else {
                     self.shared(expr, slot.clone())?
@@ -1233,6 +1244,12 @@ impl Interp {
                 if !own {
                     temps.push(value.clone());
                 }
+            }
+            // What was made for an Iter lasts as long as this call uses it.
+            if let Value::Iter(it) = &value {
+                let made = it.temps.take();
+                taken.extend(made.iter().cloned());
+                temps.extend(made);
             }
             values.push(value);
         }
@@ -1459,7 +1476,8 @@ impl Interp {
                     Some((root, indexes)) => Box::pin(self.steps_to(root, &indexes, env)).await?,
                     None => (self.expr(list, env).await?, Vec::new()),
                 };
-                let index = self.expr(index, env).await?;
+                // A Map keeps its key.
+                let index = self.take(index, env).await?;
                 let mut value = self.take(value, env).await?;
                 let list = match steps.is_empty() {
                     true => list,
@@ -1563,8 +1581,11 @@ impl Interp {
         while let Some(item) = running.next(self).await {
             let item = item?;
             self.goes(expr, risk::IN);
-            // The round owns its item, unless it moves it on.
+            // The round owns its item, unless it moves it on, or is lent it.
             let scope = Scope::new(env.clone());
+            if it.lends {
+                scope.lent.borrow_mut().push(name.clone());
+            }
             scope.define(name, item);
             let scope = Some(scope);
             self.steps.set(self.steps.get() + 1);
@@ -1629,16 +1650,25 @@ impl Interp {
     /// returns.
     async fn generate(&self, f: Value, args: Vec<Value>, resources: u64) -> Eval {
         let value = self.apply_now(&f, args, resources).await?;
-        if let Value::Iter(inner) = value {
-            let mut inner = self.start_iter(&inner)?;
-            while let Some(item) = inner.next(self).await {
-                if let Err(flow) = self.yield_item(item?).await {
-                    inner.stop(self).await?;
-                    return match flow {
-                        Flow::Return(_) => Ok(Value::Nil),
-                        flow => Err(flow),
-                    };
-                }
+        let Value::Iter(inner) = value else {
+            return Ok(Value::Nil);
+        };
+        let made = inner.temps.take();
+        let result = self.hand_on(&inner).await;
+        self.done_with(result, made)
+    }
+
+    /// Yield the items of the Iter `it` as those of the one whose function is
+    /// running.
+    async fn hand_on(&self, it: &IterCall) -> Eval {
+        let mut inner = self.start_iter(it)?;
+        while let Some(item) = inner.next(self).await {
+            if let Err(flow) = self.yield_item(item?).await {
+                inner.stop(self).await?;
+                return match flow {
+                    Flow::Return(_) => Ok(Value::Nil),
+                    flow => Err(flow),
+                };
             }
         }
         Ok(Value::Nil)
@@ -2124,7 +2154,11 @@ impl Interp {
                         self.charge(s.len())?;
                         Box::new(s.chars().map(Value::Char).collect::<Vec<_>>().into_iter())
                     }
-                    Value::Iter(it) => return self.for_iter(expr, name, &it, body, env).await,
+                    Value::Iter(it) => {
+                        let made = it.temps.take();
+                        let result = self.for_iter(expr, name, &it, body, env).await;
+                        return self.done_with(result, made);
+                    }
                     _ => return self.fail("cannot loop over that".into()),
                 };
                 let mut whole = true;
@@ -2623,7 +2657,11 @@ impl Interp {
             .args_for(args, |i| params.get(i).is_some_and(|p| p.own), env)
             .await?;
         let value = self.apply(f, values, resources).await?;
-        self.drop_all(temps)?;
+        match &value {
+            // Its code runs as it is used.
+            Value::Iter(it) => *it.temps.borrow_mut() = temps,
+            _ => self.drop_all(temps)?,
+        }
         Ok(value)
     }
 
@@ -2738,9 +2776,15 @@ impl Interp {
         if let Value::Fn(closure) = f
             && makes_iter(&closure.def)
         {
+            let lends = closure.def.lends(
+                |i| param_bit(i as usize) & resources != 0,
+                |i| matches!(&args[i], Value::Iter(it) if it.lends),
+            );
             return Ok(Value::Iter(Rc::new(IterCall {
+                lends,
                 f: f.clone(),
                 args: RefCell::new(Some(args)),
+                temps: RefCell::default(),
                 resources,
             })));
         }
@@ -3093,6 +3137,18 @@ fn field_path(expr: &Expr) -> Option<(&str, Vec<&str>)> {
     }
 }
 
+/// Whether the local variable `name` in `env` only borrows what it holds.
+fn is_lent(name: &str, env: &Option<Env>) -> bool {
+    let mut scope = env.as_deref();
+    while let Some(s) = scope {
+        if s.vars.borrow().iter().any(|(n, _)| &**n == name) {
+            return s.lent.borrow().iter().any(|n| &**n == name);
+        }
+        scope = s.parent.as_deref();
+    }
+    false
+}
+
 /// Run `change` on the local variable `name` in `env`.
 fn change_local(name: &str, env: &Option<Env>, change: impl FnOnce(&mut Value)) {
     let mut scope = env.as_deref();
@@ -3217,8 +3273,8 @@ struct Open<'a> {
 }
 
 /// What a task keeps of the interpreter while it does not run: as it
-/// suspends, its own [`Interp::depth`], [`Interp::line`] and
-/// [`Interp::deferred`] make way for the next task's.
+/// suspends, its own [`State::depth`], [`State::line`] and
+/// [`State::deferred`] make way for the next task's.
 #[derive(Default)]
 struct Saved {
     depth: u32,

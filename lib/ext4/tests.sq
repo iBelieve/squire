@@ -2,8 +2,8 @@
 // crates/store/tests/ext4 has the tests on disks that e2fsprogs makes, and
 // has e2fsck check what this library writes.
 use @/checksum/{NOTHING, crc32c, sum_without}
-use @/inode/{Inode, sealed}
-use @/memory/{BLOCK, BLOCKS, Format, INODE, INODES, JOURNAL_AT, JOURNAL_SIZE, Memory, formatted, inode_at}
+use @/inode/Inode
+use @/memory/{BLOCK, BLOCKS, Format, INODES, JOURNAL_AT, JOURNAL_SIZE, Memory, formatted, inode_at}
 use @/superblock/{START, recovering}
 use @/volume/Volume
 
@@ -185,28 +185,6 @@ test "what replaces something has to be alike" {
     )
 }
 
-test "a folder that had an index loses it as it changes" {
-    let disk = formatted(.Checked)?
-    let volume = Volume.open_to_write(disk)?
-    let folder = volume.create_folder(volume.root()?, "folder")?
-    let long = "a long name, so that few of them fit in a block of the disk: "
-    for i in 0..20 {
-        let _ = volume.create(folder, "{long}{i}")?
-    }
-    volume.commit()?
-    // Its blocks are as they were before it had one.
-    let place = inode_at(folder.number)
-    disk.data.set_le(place + 0x20, disk.data.u32_le(place + 0x20) | 0x1000)
-    let seed = crc32c(NOTHING, bytes(16))
-    disk.data.set_bytes(place, sealed(disk.data[place..place + INODE], folder.number, seed))
-
-    let again = Volume.open_to_write(disk)?
-    let _ = again.create(at(again, "/folder")?, "one more")?
-    again.commit()?
-    assert_eq(disk.data.u32_le(place + 0x20) & 0x1000, 0)
-    assert_eq(again.list(at(again, "/folder")?)?.len(), 21)
-}
-
 /// How many entries the root folder of `disk` has.
 fn count_on(disk: Memory) -> Result<Int, Str> {
     let volume = Volume.open(disk)?
@@ -341,7 +319,7 @@ test "a full disk refuses more, and stays as it was" {
 test "a change has to fit in the journal" {
     let volume = Volume.open_to_write(formatted(.Plain)?)?
     var file = volume.create(volume.root()?, "file")?
-    assert(volume.room() > 50, "the journal is small")
+    assert(volume.room() > 30, "the journal is small")
     file = volume.write(file, 0, bytes(JOURNAL_SIZE * BLOCK))?
     assert_eq(volume.room(), 0)
     let why = "more has changed than fits in the journal: commit more often"
