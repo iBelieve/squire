@@ -603,7 +603,7 @@ fn run_time_errors_say_where() {
 fn runaway_programs_are_stopped() {
     assert_eq!(
         one("while true {}"),
-        "error: stopped after 10000000 steps: is there an endless loop?"
+        "error: stopped after 20000000 steps: is there an endless loop?"
     );
     assert_eq!(
         eval(&["var s = \"x\"; while true { s = s + s }"]),
@@ -817,7 +817,7 @@ fn big_copies_count_as_many_steps() {
     let lines = eval(&["let xs = list(0..1000000)", "while true { let _ = xs + [] }"]);
     assert_eq!(
         lines,
-        ["error: stopped after 10000000 steps: is there an endless loop?"]
+        ["error: stopped after 20000000 steps: is there an endless loop?"]
     );
     // So does the copy a change makes of a list with two names.
     let lines = eval(&[
@@ -828,7 +828,7 @@ fn big_copies_count_as_many_steps() {
     ]);
     assert_eq!(
         lines[lines.len() - 1],
-        "error: stopped after 10000000 steps: is there an endless loop?"
+        "error: stopped after 20000000 steps: is there an endless loop?"
     );
     // Constant-time built-ins stay cheap on long lists: map pushes 100000
     // times without paying for the list's length each time.
@@ -841,7 +841,7 @@ fn big_copies_count_as_many_steps() {
     ]);
     assert_eq!(
         lines,
-        ["error: stopped after 10000000 steps: is there an endless loop?"]
+        ["error: stopped after 20000000 steps: is there an endless loop?"]
     );
 }
 

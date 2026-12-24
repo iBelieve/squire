@@ -27,8 +27,9 @@ use std::pin::{Pin, pin};
 use std::rc::{Rc, Weak};
 use std::task::{Context, Poll, Waker};
 
-/// How many steps one input may take before it is stopped.
-pub const MAX_STEPS: u64 = 10_000_000;
+/// How many steps one input may take before it is stopped. A TLS handshake with
+/// a made-up cipher takes about 3 million, nearly all of them for its hashes.
+pub const MAX_STEPS: u64 = 20_000_000;
 
 /// How deeply evaluation may nest (expressions within expressions, calls
 /// within calls), so the interpreter stays within its stack: a Squire call
