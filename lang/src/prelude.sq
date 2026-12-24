@@ -1,11 +1,12 @@
 // The prelude: Squire's standard library, written in Squire and loaded
 // into every session. Redefine any of it to change it live.
 
-// A value that may be missing, and one that may be an error. Every file
+// A value that may be missing, and one that may be an error. (An Option's
+// cases are in the order that < gives them: None < Some(1).) Every file
 // knows the prelude's enums, so their cases need no dot: Some(1), not
 // .Some(1). (The parser has a list of them: BARE in lang/parser/parser.sq.)
 
-enum Option<T> { Some(T), None }
+enum Option<T> { None, Some(T) }
 enum Result<T, E> { Ok(T), Err(E) }
 
 // a == b, for objects of a class: a class has Eq when an impl says when two
@@ -698,28 +699,33 @@ fn until(ready: sync fn() -> Bool) {
 }
 
 // A Lock lets one task at a time use what it holds, also while that task
-// waits. The rest wait for their turn.
+// waits. The rest get it in the order they came.
 //
 //     let account = Lock.new(Account { balance: 100 })
 //     await account.hold(fn(a) { a.balance -= await fee() })
 
 resource Lock<T> {
     value: T
-    var is_held: Bool
+    // The numbers of the task that has it and of those that wait, in order,
+    // and the last one given.
+    var line: List<Int>
+    var last: Int
 }
 
-fn Lock<T>.new(value: T) -> Lock<T> { Lock { value: value, is_held: false } }
+fn Lock<T>.new(value: T) -> Lock<T> { Lock { value: value, line: [], last: 0 } }
 
 // What use makes of the value, once no other task holds it.
 fn Lock<T>.hold<R>(self, use_it: fn(T) -> R) -> R {
+    self.last += 1
+    let number = self.last
+    self.line.push(number)
     var is_first = true
-    while self.is_held {
+    while self.line[0] != number {
         await __look(is_first)
         is_first = false
     }
-    self.is_held = true
     let result = await use_it(self.value)
-    self.is_held = false
+    let _ = self.line.pop_first()
     result
 }
 

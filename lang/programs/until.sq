@@ -87,3 +87,17 @@ let _ = await at_once([
 let left = Lock.new(1)
 let right = Lock.new(2)
 print(await left.hold(fn(n) { n }) + await right.hold(fn(n) { n }))
+---
+// Each gets it in the order it came, also from one that wants it again.
+let desk = Lock.new(0)
+var order: List<Str> = []
+fn visit(name: Str) {
+    for _ in 0..3 {
+        await desk.hold(fn(_n) {
+            order.push(name)
+            await yield_now()
+        })
+    }
+}
+let _ = await at_once([fn() { await visit("a") }, fn() { await visit("b") }])
+print(order)

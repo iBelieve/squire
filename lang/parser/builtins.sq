@@ -166,9 +166,9 @@ pub fn Builtin.only_on(self) -> Option<Str> {
 pub fn Builtin.is_internal(self) -> Bool { self.name.starts_with("__") }
 
 /// Whether a call of `name` with so many arguments changes the place that its
-/// first one names: `take(x.f)` gives back an Option's value and leaves None, and
-/// `replace(x.f, v)` gives back the old value and puts `v` there. They are not in
-/// the table, so a program can define its own.
+/// first one names (a variable, a field or an item, `xs[i]`): `take(x.f)` gives back
+/// an Option's value and leaves None, and `replace(x.f, v)` gives back the old value
+/// and puts `v` there. They are not in the table, so a program can define its own.
 pub fn is_place_form(name: Str, args: Int) -> Bool { (name == "take" && args == 1) || (name == "replace" && args == 2) }
 
 /// What a call of it with arguments of the types `args` gives, if it can take
@@ -538,7 +538,7 @@ test "built-in functions of lists and Bytes" {
     assert_eq(lists, ["List<Int>", "List<U8>", "List<Char>", "List<Int>", "takes a range, string or list, not Int"])
     assert_eq((given("slice", [ints, INT, INT]), given("slice", [.Str, INT, INT]) == STR_UNITS), ("List<Int>", true))
     assert_eq(given("slice", [.Nil, INT, INT]), "takes a list or Bytes, not Nil")
-    assert_eq((given("sort", [ints]), given("sort", [.List(.Nil)])), ("List<Int>", "Nil does not implement Ord: only integers, Floats, Chars, Strs, and tuples and records of them have an order"))
+    assert_eq((given("sort", [ints]), given("sort", [.List(.Nil)])), ("List<Int>", "Nil does not implement Ord: only integers, Floats, Chars, Strs, Bytes, enums whose cases hold nothing, and lists, tuples, records and Options of them have an order"))
     assert_eq(given("sort", [.List(.Param(0))]), "T0 does not implement Ord: require it, like <T0: Ord>")
 }
 
@@ -547,7 +547,7 @@ test "built-in functions of numbers" {
     assert_eq(given("int", [.Bool]), "takes an integer, Float, Char or Str, not Bool")
     assert_eq(given("float", [.Bool]), "takes an integer or Str, not Bool")
     assert_eq((given("abs", [.Float]), given("abs", [.Str])), ("Float", "takes an integer or Float, not Str"))
-    assert_eq((given("min", [.Str, .Str]), given("max", [.Nil, .Nil])), ("Str", "Nil does not implement Ord: only integers, Floats, Chars, Strs, and tuples and records of them have an order"))
+    assert_eq((given("min", [.Str, .Str]), given("max", [.Nil, .Nil])), ("Str", "Nil does not implement Ord: only integers, Floats, Chars, Strs, Bytes, enums whose cases hold nothing, and lists, tuples, records and Options of them have an order"))
     assert_eq(given("min", [.Param(0), .Param(0)]), "T0 does not implement Ord: require it, like <T0: Ord>")
     assert_eq((given("signed", [.Integer(.U8)]), given("signed", [INT])), ("S8", "takes an unsigned integer, not Int"))
     assert_eq((given("unsigned", [INT]), given("char", [INT])), ("U64", "Char"))

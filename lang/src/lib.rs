@@ -50,7 +50,8 @@
 //! If they all hold nothing, `side.index()` is a case's number, and
 //! `Side.cases()` a list of them all. So a list with an item for each case
 //! is `[0].repeat(Side.cases().len())`, and `xs[side.index()]` is the
-//! item for one.
+//! item for one. `<` and `sort` go by that order too. An enum with a case
+//! that holds a value has no order, but for `Option`: `None < Some(1)`.
 //!
 //! A Squire file that names a WIT world, that starts with `use` lines
 //! naming the interfaces it imports, or that is a package file defining its

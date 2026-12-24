@@ -161,11 +161,21 @@ fn Checker.run_by_impls(self) -> Map<Str, List<Str>> {
 /// each have one and wait for the other's would wait forever.
 pub fn Checker.locks_are_alone(self) -> Result<Nil, Str> {
     let run = self.run_by_impls()
+    let alone = fn(who: Str, uses: Set<Str>) {
+        let Some((_, through)) = self.reached(run, from: uses, fn(name) { if name == HOLD { Some(true) } else { None } }) else { return Ok(nil) }
+        let how = if through == HOLD { "" } else { " (in {through})" }
+        Err("{who} has a lock and takes another{how}, so two tasks could wait for each other forever: take the second one after the first is free, or keep what both hold in one Lock")
+    }
+    let start = self.at
     for (at, uses) in self.held {
-        if let Some((_, through)) = self.reached(run, from: uses, fn(name) { if name == HOLD { Some(true) } else { None } }) {
-            self.at = at
-            let how = if through == HOLD { "" } else { " (in {through})" }
-            return Err("this has a lock and takes another{how}, so two tasks could wait for each other forever: take the second one after the first is free, or keep what both hold in one Lock")
+        self.at = at
+        alone("this", uses)?
+    }
+    // What functions of earlier inputs call may be defined again now.
+    self.at = start
+    for (name, global) in self.known.globals.iter() {
+        for uses in global.held {
+            alone(name, uses)?
         }
     }
     Ok(nil)

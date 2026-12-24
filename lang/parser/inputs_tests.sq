@@ -9,7 +9,7 @@ test "what later inputs change" {
         ("let xs = []", "1:1: cannot tell the type of xs (List<_>): add a type, like let xs: List<Int> = []"),
         ("resource R {{ n: Int }}\nfn R.drop(self) {{ await yield_now() }}", "2:25: R.drop runs by itself once its R is done with, so it cannot suspend, but it calls yield_now (line 2), which can suspend"),
         ("fn down(n: Int) -> Iter<Int> {{ yield n; for x in down(n - 1) {{ yield x }} }}", "1:1: down takes or makes an Iter and calls itself, which its code cannot do (not yet): have it take a function to call for each item"),
-        ("fn f() -> Bool {{ let g = fn(x, y) {{ (x, 1) < (y, 1) }}; g(Some(1), None) }}", "1:44: (Option<Int>, Int) does not implement Ord: it holds a Option<Int>, and only integers, Floats, Chars, Strs, and tuples and records of them have an order"),
+        ("fn f() -> Bool {{ let g = fn(x, y) {{ (x, 1) < (y, 1) }}; g(0..1, 0..2) }}", "1:44: (Range, Int) does not implement Ord: it holds a Range, and only integers, Floats, Chars, Strs, Bytes, enums whose cases hold nothing, and lists, tuples, records and Options of them have an order"),
         ("trait Each {{ fn each(self, _f: fn(Int)) -> Nil {{}} }}\nimpl Each for Int {{ fn each(self, f: fn(Int)) -> Nil {{ await f(self) }} }}\nfn go<T: Each>(x: T) -> Nil {{ x.each(fn(i) {{ print(i) }}) }}", "trait Each; impl Each for Int; go: fn<T: Each>(T)"),
         ("resource File {{ n: Int }}\nfn File.drop(self) {{ print(self.n) }}\ntrait Named {{ fn name(self) -> Str }}\nrecord Box<T> {{ held: T }}\nimpl<T> Named for Box<T> {{ fn name(self) -> Str {{ \"box\" }} }}\nfn show<T: Named>(x: T) -> Str {{ x.name() }}\nlet b = Box {{ held: File {{ n: 1 }} }}\nprint(show(b))", "8:7: impl Named for Box cannot take a resource (Box<File>) (not yet)"),
     ])
@@ -157,7 +157,7 @@ test "what later inputs change, one input after another" {
 }
 
 test "code that has a lock takes no other" {
-    let two = "let a = Lock {{ value: 1 }}\nlet b = Lock {{ value: 2 }}\n"
+    let two = "let a = Lock.new(1)\nlet b = Lock.new(2)\n"
     let why = "so two tasks could wait for each other forever: take the second one after the first is free, or keep what both hold in one Lock"
     let f = "f: fn() -> Int, suspends"
     all_answer([
@@ -168,5 +168,26 @@ test "code that has a lock takes no other" {
         ("fn f() -> Int {{ await g(); await a.hold(fn(x) {{ x }}) }}\nfn g() {{ let _ = await b.hold(fn(y) {{ y }}) }}", "a: Lock<Int>; b: Lock<Int>; {f}; g: fn(), suspends"),
         // Code that takes a lock and is called with one, through a method and an impl.
         ("trait T {{ fn t(self) -> Int }}\nimpl T for Int {{ fn t(self) -> Int {{ self }} }}\nfn Int.g(self) -> Int {{ await b.hold(fn(y) {{ y }}) }}\nfn f() -> Int {{ await a.hold(fn(x) {{ await x.t().g() }}) }}", "6:25: this has a lock and takes another (in Int.g), {why}"),
+        // What gives the function runs before.
+        ("fn pick(n: Int) -> sync fn(Int) -> Int {{ fn(x) {{ x + n }} }}\nfn f() -> Int {{ await a.hold(pick(await b.hold(fn(n) {{ n }}))) }}", "a: Lock<Int>; b: Lock<Int>; pick: fn(Int) -> fn(Int) -> Int; {f}"),
+        // Functions by their names, also outside functions.
+        ("fn g(n: Int) -> Int {{ n + await b.hold(fn(m) {{ m }}) }}\nfn f() -> Int {{ await a.hold(g) }}", "4:25: this has a lock and takes another (in g), {why}"),
+        ("fn g(n: Int) -> Int {{ n + await b.hold(fn(m) {{ m }}) }}\nprint(await a.hold(g))", "4:15: this has a lock and takes another (in g), {why}"),
     ].iter().map(fn(one) { ("{two}{one.0}", one.1) }).to_list())
+    // A function called with a lock is defined again.
+    all_follow([[
+        (two, "a: Lock<Int>; b: Lock<Int>"),
+        ("fn g() -> Int {{ await yield_now(); 1 }}", "g: fn() -> Int, suspends"),
+        ("fn f() -> Int {{ await a.hold(fn(x) {{ x + await g() }}) }}", f),
+        ("fn g() -> Int {{ await b.hold(fn(x) {{ x }}) }}", "1:17: f has a lock and takes another (in g), {why}"),
+        ("fn g() -> Int {{ await yield_now(); 2 }}", "g: fn() -> Int, suspends"),
+    ]])
+}
+
+test "what a lock has is behind it" {
+    all_answer([
+        ("let a = Lock.new(1)\nprint(a.value)", "2:9: Lock's fields are its own: use its methods"),
+        ("let a = Lock {{ value: 1 }}", "1:9: Lock's fields are its own: make one with Lock(...), or call what gives one"),
+        ("class Lock {{ n: Int }}", "1:1: Lock is built in: pick another name"),
+    ])
 }

@@ -80,6 +80,7 @@ const HELP: &[&str] = &[
     "  fn wrap<T>(own x: T) -> Option<T> { Some(x) }    a generic function takes one too, if",
     "                                  its code moves it once or only looks at it",
     "  take(x.f)   replace(x.f, v)     x.f's value, leaving None or an empty list there (or putting v)",
+    "                                  x.f is a var, a field or an item, as in take(xs[i])",
     "  var ys = list(xs); ys.push(1)   any name can read a list (or Bytes, Map, Set), and one that",
     "                                  changes it needs a list of its own: a copy, or take(x.f)",
     "  enum Shape { Circle(Float), Empty }    a value that is one of its cases",
@@ -227,6 +228,7 @@ impl Session {
             out.append(&mut self.interp.output.borrow_mut());
             if let Err(e) = shown {
                 out.push(as_error(e));
+                self.interp.free_locks();
                 // Resources the failed input put in globals go with it.
                 let doomed: Vec<Value> = self
                     .interp

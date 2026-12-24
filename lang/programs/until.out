@@ -20,3 +20,5 @@ c is done
 error: assert: stop
 ---
 3
+---
+["a", "b", "a", "b", "a", "b"]

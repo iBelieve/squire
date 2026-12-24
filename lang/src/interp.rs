@@ -19,11 +19,12 @@ use crate::value::{
     Closure, Floats, Held, IterCall, Object, Record, Stopped, Value, clip, compare, copied, equal,
 };
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::{Pin, pin};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::task::{Context, Poll, Waker};
 
 /// How many steps one input may take before it is stopped.
@@ -321,6 +322,8 @@ pub struct State {
     /// Resources whose owner is done with them, but which something still
     /// uses: they drop once nothing does (see [`lend`]).
     unowned: RefCell<Vec<Value>>,
+    /// The Locks there are ([`Interp::free_locks`]).
+    locks: RefCell<Vec<Weak<Object>>>,
     /// The loops walking lists now.
     walks: RefCell<Vec<Rc<lend::Walk>>>,
     /// How many calls of a module's exports [`Interp::calls`] made so far.
@@ -1508,19 +1511,8 @@ impl Interp {
                 Ok(Value::Nil)
             }
             StmtKind::Assign(Target::Index(list, index), op, value) => {
-                let late = |(_, indexes): &(_, Vec<_>)| crate::ast::shares_late(indexes, &[index, value]);
-                let (list, steps) = match list.steps().filter(late) {
-                    Some((root, indexes)) => Box::pin(self.steps_to(root, &indexes, env)).await?,
-                    None => (self.expr(list, env).await?, Vec::new()),
-                };
-                // A Map keeps its key.
-                let index = self.take(index, env).await?;
-                let mut value = self.take(value, env).await?;
-                let list = match steps.is_empty() {
-                    true => list,
-                    false => Box::pin(self.again(&steps)).await?,
-                };
-                self.charge_change(&list)?;
+                let (list, index, value) = self.item_to_change(list, index, Some(value), env).await?;
+                let mut value = value.expect("it is given one");
                 if let Value::Bytes(bytes) = list {
                     let i = self.index(&index, bytes.borrow().len())?;
                     if let Some(op) = op {
@@ -2225,8 +2217,26 @@ impl Interp {
         let Value::Case(case, _) = value else {
             return None;
         };
+        i64::try_from(self.place_of(case)?).ok()
+    }
+
+    /// Where the case with this whole name is in its enum, from 0.
+    fn place_of(&self, case: &str) -> Option<usize> {
         let cases = self.cases_of(case.rsplit_once('.')?.0);
-        i64::try_from(cases.iter().position(|c| c == case)?).ok()
+        cases.iter().position(|c| **c == *case)
+    }
+
+    /// Which of two values comes first, as `<` and `sort` have it (see
+    /// [`compare`]): cases go in the order they are declared.
+    pub fn compare(
+        &self,
+        a: &Value,
+        b: &Value,
+        floats: Floats,
+        work: &mut usize,
+    ) -> Result<Option<Ordering>, &'static str> {
+        let cases = |a: &str, b: &str| self.place_of(a).cmp(&self.place_of(b));
+        compare(a, b, floats, &cases, work)
     }
 
     /// Evaluate a method call.
@@ -2510,6 +2520,65 @@ impl Interp {
         }
     }
 
+    /// The list (or Map) `list` that is to change at `index`, the index, and
+    /// `new`, the value for there. They are worked out in this order, and
+    /// then the list is found once more if that may have moved it.
+    async fn item_to_change(
+        &self,
+        list: &At<Expr>,
+        index: &At<Expr>,
+        new: Option<&At<Expr>>,
+        env: &Option<Env>,
+    ) -> Result<(Value, Value, Option<Value>), Flow> {
+        let args = [Some(index), new];
+        let args: Vec<&At<Expr>> = args.into_iter().flatten().collect();
+        let late = |(_, indexes): &(_, Vec<_>)| crate::ast::shares_late(indexes, &args);
+        let (list, steps) = match list.steps().filter(late) {
+            Some((root, indexes)) => Box::pin(self.steps_to(root, &indexes, env)).await?,
+            None => (self.expr(list, env).await?, Vec::new()),
+        };
+        // A Map keeps its key.
+        let index = self.take(index, env).await?;
+        let new = match new {
+            Some(new) => Some(self.take(new, env).await?),
+            None => None,
+        };
+        let list = match steps.is_empty() {
+            true => list,
+            false => Box::pin(self.again(&steps)).await?,
+        };
+        self.charge_change(&list)?;
+        Ok((list, index, new))
+    }
+
+    /// `take(list[index])`, or `replace(list[index], new)`: what was there.
+    async fn change_item(
+        &self,
+        list: &At<Expr>,
+        index: &At<Expr>,
+        new: Option<&At<Expr>>,
+        env: &Option<Env>,
+    ) -> Eval {
+        let (list, index, new) = self.item_to_change(list, index, new, env).await?;
+        match (list, new) {
+            (Value::List(items), new) => {
+                if let Err(e) = self.changeable(&items) {
+                    return self.fail(e);
+                }
+                let i = self.index(&index, items.borrow().len())?;
+                let item = &mut items.change()[i];
+                let new = new.unwrap_or_else(|| item.emptied());
+                Ok(std::mem::replace(item, new))
+            }
+            (Value::Bytes(bytes), Some(Value::Sized(Width::U8, byte))) => {
+                let i = self.index(&index, bytes.borrow().len())?;
+                let byte = std::mem::replace(&mut Rc::make_mut(&mut bytes.borrow_mut())[i], byte as u8);
+                Ok(Value::of_bits(Width::U8, byte.into()))
+            }
+            _ => self.fail("only an item of a list can be taken".into()),
+        }
+    }
+
     /// Call `name`, which is no variable: a place form, `drop` or
     /// a built-in. A future of its own, so that calling a function does not
     /// take the stack these need.
@@ -2525,6 +2594,9 @@ impl Interp {
                 // what it held.
                 // The place's object first, then the new value, as for an
                 // assignment: nothing is taken until both are known.
+                if let Expr::Index(list, index) = &args[0].node {
+                    return self.change_item(list, index, args.get(1).copied(), env).await;
+                }
                 let object = match &args[0].node {
                     Expr::Field(base, field) => match self.expr(base, env).await? {
                         Value::Object(object) => Some(object),
@@ -2554,7 +2626,7 @@ impl Interp {
                             None => self.fail(format!("{} has no field {field}", object.name)),
                         }
                     }
-                    _ => self.fail(format!("{name} changes a variable or a field")),
+                    _ => self.fail(format!("{name} changes a variable, a field or an item")),
                 }
             } else if name == "drop" && args.len() == 1 {
                 // `drop(x)`: end the resource now.
@@ -2645,10 +2717,36 @@ impl Interp {
             })),
             Maker::Record(name) => Value::record(name.clone(), out.into()),
         };
+        if let (Maker::Record(name), Value::Object(object)) = (name, &made)
+            && &**name == LOCK
+        {
+            self.note_lock(object);
+        }
         if let Maker::Record(name) = name {
             self.keep_rules(name, &made).await?;
         }
         Ok(made)
+    }
+
+    fn note_lock(&self, lock: &Rc<Object>) {
+        let mut locks = self.locks.borrow_mut();
+        if locks.len() == locks.capacity() {
+            locks.retain(|lock| lock.strong_count() > 0);
+        }
+        locks.push(Rc::downgrade(lock));
+    }
+
+    /// An input failed, and its tasks with it: none has a Lock now, or waits
+    /// for one.
+    pub fn free_locks(&self) {
+        for lock in self.locks.take().iter().filter_map(Weak::upgrade) {
+            for (field, value) in lock.fields.borrow_mut().iter_mut() {
+                if &**field == LINE {
+                    *value = Value::list(Vec::new());
+                }
+            }
+            self.note_lock(&lock);
+        }
     }
 
     /// Fail if `contract` does not hold. Apart from the other statements, as
@@ -2954,8 +3052,12 @@ impl Interp {
             }
             (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, l, r) => {
                 let mut work = 0;
-                let ordering = compare(&l, &r, Floats::Numbers, &mut work);
+                let ordering = self.compare(&l, &r, Floats::Numbers, &mut work);
                 self.charge(work)?;
+                let ordering = match ordering {
+                    Ok(ordering) => ordering,
+                    Err(why) => return self.fail(why.into()),
+                };
                 Value::Bool(match ordering {
                     None => false,
                     Some(o) => match op {
@@ -3276,6 +3378,11 @@ struct Tasks {
 /// suspended: the turn of the host and the other calls (see
 /// [`Interp::calls`]).
 const OTHERS_TURN: usize = usize::MAX;
+
+/// The prelude's resource that one task at a time may use, and its field that
+/// says which.
+const LOCK: &str = "Lock";
+const LINE: &str = "line";
 
 /// Why [`Interp::drive`] fails.
 const STUCK: &str = "every task is waiting, and nothing will wake them";

@@ -21,6 +21,9 @@ pub let COLLECTIONS = ["Map", "Set"]
 /// loop reads.
 pub let STREAM = "Stream"
 
+/// The prelude's types whose fields and methods only it says: the language counts on them.
+pub let KEPT = ["Map", "Set", STREAM, "Lock"]
+
 fn starts_with_capital(name: Str) -> Bool {
     let short = own_name(name)
     short.byte_len() > 0 && char(short.byte_at(0)).is_ascii_uppercase()
@@ -119,7 +122,7 @@ pub fn Checker.define_function(self, def: Function) -> Result<Nil, Str> {
     let name = def.title()
     if let Some((key, _)) = method_parts(name) {
         // `m[key]`, `==` and the interpreter count on them.
-        if !self.in_prelude && (COLLECTIONS.contains(key) || key == STREAM) && self.known.globals.contains_key(name) {
+        if !self.in_prelude && KEPT.contains(key) && self.known.globals.contains_key(name) {
             return Err(built_in(name))
         }
         if let Some(owner) = self.known.owners.get(name) {
@@ -363,7 +366,7 @@ fn Checker.names_a_new_type(self, def: TypeDef, names: Set<Str>) -> Result<Nil, 
     self.forget_given(name)
     let short = own_name(name)
     // (The prelude defines some of them.)
-    if !self.in_prelude && (COLLECTIONS.contains(short) || BUILT_IN_TYPES.contains(short) || short == STREAM) {
+    if !self.in_prelude && (KEPT.contains(short) || BUILT_IN_TYPES.contains(short)) {
         return Err(built_in(name))
     }
     if !starts_with_capital(name) {
@@ -380,7 +383,7 @@ fn Checker.names_a_new_type(self, def: TypeDef, names: Set<Str>) -> Result<Nil, 
         // A module or a library does not see the program's own types (the root's, the world's,
         // and those a block takes), so its type parameters can have their names.
         let is_seen = !name.contains("/") && (names.contains(param) || self.known.types.contains_key(param))
-        let is_type = BUILT_IN_TYPES.contains(param) || COLLECTIONS.contains(param) || param == "Self" || param == STREAM || is_seen
+        let is_type = BUILT_IN_TYPES.contains(param) || KEPT.contains(param) || param == "Self" || is_seen
         if is_type || self.is_trait(param) {
             return Err("{param} is a {if is_type { "type" } else { "trait" }}: name {name}'s type parameter something else, like {name}<T>")
         }

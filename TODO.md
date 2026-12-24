@@ -167,7 +167,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Make a Float of its 8 bytes. `lib/sqlite` works it out with arithmetic.
 - Let an object of a class be a key of a Map or an item of a Set. An `impl Eq` says when two are equal, but nothing gives them a hash that agrees with it.
 - Number the cases of an enum that has some holding values. `side.index()` and `Side.cases()` need all of them to hold nothing.
-- Order enums (Options too) and lists with `<`, and sort by them.
 - Give NaN one place in `sort`. Now it is first or last by its sign, and which sign `0.0 / 0.0` has depends on the CPU.
 - Let a trait require another, so that its default methods can use `==` on `Self`.
 - Let trait methods suspend, and take or make an `Iter`.
@@ -218,7 +217,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Keep the last known time on the disk, and start from it on a machine without a real-time clock, as Linux does. Until a time server answers, files have no dates and certificates cannot be checked.
 - Correct a clock that is a little off by running it slower or faster for a while, as Linux does. It jumps now, maybe back.
 - Show times in the user's time zone. `ls` shows UTC.
-- Egress: check the labels of the data a program sends. The check has a place for them, but gets none yet.
+- Egress: check the labels of the data a program sends, once there are any. It only checks the host now.
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
 - Tell programs that the machine is about to stop, and give them a short, fixed time to save. `shutdown` and `reboot` cut them off now.
