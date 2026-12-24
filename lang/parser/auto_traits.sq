@@ -5,8 +5,9 @@
 // get them wrong. An object of a class can change and has an identity (`a === b`), so only
 // the class can say when two are equal:
 // `impl Eq for Name { fn eq(self, other: Name) -> Bool { ... } }`. It has no `Hash`. What can change (a list, Bytes, a Map, a Set) has no `Hash`: a Map
-// could not find a key that changed. A record or tuple has `Ord` in the same way, and
-// its first field or part that differs decides. `==` needs `Eq`, `<` and `sort` need
+// could not find a key that changed. A record, enum or tuple has `Ord` in the same way: its
+// first field or part that differs decides, and of an enum the case that is declared first
+// comes first (`None < Some(1)`), then what the case holds. `==` needs `Eq`, `<` and `sort` need
 // `Ord`, and the keys of a `Map` and the items of a `Set` need `Hash`. A type parameter
 // has one if its bounds say so: `fn f<T: Hash>(x: T)`.
 use @/checker/{Checker, impl_tag}
@@ -175,18 +176,19 @@ fn says_when_equal(name: Str, params: List<Str>) -> Str {
 /// Why values of `ty` have no order, if they have none.
 fn Search.unordered(self, ty: Ty) -> Option<Str> {
     match ty {
-        // A tuple by what it holds.
+        // A tuple, record or enum by what it holds.
         .Integer(_) | .Float | .Char | .Str | .Var(_) | .Tuple(_) => None,
-        .Named { name, .. } if self.is_record(name) => None,
+        .Named { name, .. } if self.is_plain(name) => None,
         .Bool => Some("neither true nor false comes first by itself: say which with x.sort_true_first() or x.sort_false_first()"),
-        _ => Some("only integers, Floats, Chars, Strs, and tuples and records of them have an order"),
+        _ => Some("only integers, Floats, Chars, Strs, and tuples, records and enums of them have an order"),
     }
 }
 
-fn Search.is_record(self, name: Str) -> Bool {
-    // Another kind of type may become a record, and the other way round.
+/// Whether the type `name` is a record or an enum.
+fn Search.is_plain(self, name: Str) -> Bool {
+    // Another kind of type may become one of them, and the other way round.
     self.looked.uses.insert(name)
-    match self.checker.known.types.get(name) { Some(info) => !info.is_class && info.body is .Record(_), None => false }
+    match self.checker.known.types.get(name) { Some(info) => !info.is_class && info.body is .Record(_) | .Enum(_), None => false }
 }
 
 /// Why `ty` itself cannot be a key, whatever it holds, if it cannot.
@@ -243,8 +245,11 @@ test "what a type is made of says which traits it has" {
         (.Eq, named("File", []), "File does not implement Eq: resources cannot be compared"),
         (.Eq, .Writer, "Writer does not implement Eq: Streams cannot be compared"),
         (.Ord, .Tuple([INT, point]), "Point"),
-        (.Ord, .List(INT), "List<Int> does not implement Ord: only integers, Floats, Chars, Strs, and tuples and records of them have an order"),
+        (.Ord, .List(INT), "List<Int> does not implement Ord: only integers, Floats, Chars, Strs, and tuples, records and enums of them have an order"),
         (.Ord, .Tuple([INT, .Bool]), "(Int, Bool) does not implement Ord: it holds a Bool, and neither true nor false comes first by itself: say which with x.sort_true_first() or x.sort_false_first()"),
+        (.Ord, named("Box", [.Tuple([INT, .Str])]), "Box"),
+        (.Ord, named("Box", [.Bytes]), "Box<Bytes> does not implement Ord: it holds a Bytes, and only integers, Floats, Chars, Strs, and tuples, records and enums of them have an order"),
+        (.Ord, named("Counter", []), "Counter does not implement Ord: only integers, Floats, Chars, Strs, and tuples, records and enums of them have an order"),
         (.Ord, .Param(1), "T does not implement Ord: require it, like <T: Ord>"),
     ] {
         assert_eq(check(which, ty), why)

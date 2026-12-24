@@ -114,7 +114,7 @@ test "records, enums, traits and other types, one input after another" {
         ],
         [
             ("record Id {{ n: Int, text: Str }}\nclass Seat {{ n: Int }}\nenum Kind {{ A, B }}", "record Id; class Seat; enum Kind"),
-            ("fn f(a: (Int, Seat)) -> Bool {{ a < a }}", "1:34: (Int, Seat) does not implement Ord: it holds a Seat, and only integers, Floats, Chars, Strs, and tuples and records of them have an order"),
+            ("fn f(a: (Int, Seat)) -> Bool {{ a < a }}", "1:34: (Int, Seat) does not implement Ord: it holds a Seat, and only integers, Floats, Chars, Strs, and tuples, records and enums of them have an order"),
         ],
         [
             ("enum Shape {{ Empty, Circle(Float), Rect {{ width: Int, filled: Bool }} }}", "enum Shape"),

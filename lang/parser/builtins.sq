@@ -527,7 +527,7 @@ test "built-in functions of lists and Bytes" {
     assert_eq(lists, ["List<Int>", "List<U8>", "List<Char>", "List<Int>", "takes a range, string or list, not Int"])
     assert_eq((given("slice", [ints, INT, INT]), given("slice", [.Str, INT, INT]) == STR_UNITS), ("List<Int>", true))
     assert_eq(given("slice", [.Nil, INT, INT]), "takes a list or Bytes, not Nil")
-    assert_eq((given("sort", [ints]), given("sort", [.List(.Nil)])), ("List<Int>", "Nil does not implement Ord: only integers, Floats, Chars, Strs, and tuples and records of them have an order"))
+    assert_eq((given("sort", [ints]), given("sort", [.List(.Nil)])), ("List<Int>", "Nil does not implement Ord: only integers, Floats, Chars, Strs, and tuples, records and enums of them have an order"))
     assert_eq(given("sort", [.List(.Param(0))]), "T0 does not implement Ord: require it, like <T0: Ord>")
 }
 
@@ -536,7 +536,7 @@ test "built-in functions of numbers" {
     assert_eq(given("int", [.Bool]), "takes an integer, Float, Char or Str, not Bool")
     assert_eq(given("float", [.Bool]), "takes an integer or Str, not Bool")
     assert_eq((given("abs", [.Float]), given("abs", [.Str])), ("Float", "takes an integer or Float, not Str"))
-    assert_eq((given("min", [.Str, .Str]), given("max", [.Nil, .Nil])), ("Str", "Nil does not implement Ord: only integers, Floats, Chars, Strs, and tuples and records of them have an order"))
+    assert_eq((given("min", [.Str, .Str]), given("max", [.Nil, .Nil])), ("Str", "Nil does not implement Ord: only integers, Floats, Chars, Strs, and tuples, records and enums of them have an order"))
     assert_eq(given("min", [.Param(0), .Param(0)]), "T0 does not implement Ord: require it, like <T0: Ord>")
     assert_eq((given("signed", [.Integer(.U8)]), given("signed", [INT])), ("S8", "takes an unsigned integer, not Int"))
     assert_eq((given("unsigned", [INT]), given("char", [INT])), ("U64", "Char"))

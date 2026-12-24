@@ -305,3 +305,33 @@ check("record", same(several.iter().map(fn(i) { Point { x: i % 9, y: i } }).to_l
 check("enum", same([Shape.Nothing] + several.iter().map(fn(i) {
     if i % 2 == 0 { Shape.Dot(Point { x: i % 9, y: i }) } else { Shape.Named("{i}") }
 }).to_list()))
+---
+// Enums: by the case, in the order of the declaration, then by what it holds.
+enum Level { Low, High, Custom(Int), Area { width: Int, name: Str }, Again(Option<Level>) }
+fn orders<T: Ord>(a: T, b: T) -> Str symmetric(a, b) {
+    "{a < b} {a <= b} {a > b} {a >= b} {min(a, b)} {max(a, b)} {[b, a, b].sort()}"
+}
+print(orders(Level.Low, .High), orders(Level.High, .High), orders(Level.Custom(-5), .High))
+print(orders(Level.Custom(2), .Custom(10)), orders(Level.Custom(2), .Custom(2)))
+print(orders(Level.Area { width: 1, name: "b" }, .Area { width: 1, name: "a" }))
+print(orders(Level.Area { name: "a", width: 2 }, .Area { width: 1, name: "b" }))
+print(orders(Level.Again(Some(.High)), .Again(None)), orders(Level.Again(Some(.High)), .Again(Some(.Low))))
+print(orders(Some(1), None), orders(None, Some("")), orders(Some(Some(1)), Some(None)))
+// Ok comes before Err.
+let results: List<Result<Int, Str>> = [Err("b"), Ok(2), Err("a"), Ok(1)]
+print(orders(results[0], Ok(3)), min(results[0], results[1]), max(results[0], results[1]))
+print(results.sort(), results[1] < results[0], results[1] <= results[0], results[1] > results[0], results[1] >= results[0])
+// In records and tuples, and as a key.
+record Task { level: Level, due: Option<Int>, name: Str }
+const tasks = [
+    Task { level: .High, due: Some(3), name: "a" },
+    Task { level: .Custom(1), due: None, name: "b" },
+    Task { level: .Low, due: Some(1), name: "c" },
+    Task { level: .High, due: None, name: "d" },
+    Task { level: .Low, due: Some(1), name: "b" },
+]
+let names = fn(tasks: List<Task>) { tasks.iter().map(fn(t) { t.name }).to_list() }
+print(names(tasks.sort()), names(tasks.sort_by(fn(t) { t.level })), names(tasks.sort_by(fn(t) { (t.due, t.name) })))
+print((Level.High, 1) < (.Custom(0), 0), (1, Some('a')) > (1, None))
+const nan = 0.0 / 0.0
+print(Some(nan) < Some(1.0), Some(nan) >= Some(1.0), None < Some(nan), [Some(0.0), None, Some(-0.0)].sort())

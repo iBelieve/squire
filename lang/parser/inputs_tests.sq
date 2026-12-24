@@ -9,7 +9,7 @@ test "what later inputs change" {
         ("let xs = []", "1:1: cannot tell the type of xs (List<_>): add a type, like let xs: List<Int> = []"),
         ("resource R {{ n: Int }}\nfn R.drop(self) {{ await yield_now() }}", "2:25: R.drop runs by itself once its R is done with, so it cannot suspend, but it calls yield_now (line 2), which can suspend"),
         ("fn down(n: Int) -> Iter<Int> {{ yield n; for x in down(n - 1) {{ yield x }} }}", "1:1: down takes or makes an Iter and calls itself, which its code cannot do (not yet): have it take a function to call for each item"),
-        ("fn f() -> Bool {{ let g = fn(x, y) {{ (x, 1) < (y, 1) }}; g(Some(1), None) }}", "1:44: (Option<Int>, Int) does not implement Ord: it holds a Option<Int>, and only integers, Floats, Chars, Strs, and tuples and records of them have an order"),
+        ("fn f() -> Bool {{ let g = fn(x, y) {{ (x, 1) < (y, 1) }}; g([1], []) }}", "1:44: (List<Int>, Int) does not implement Ord: it holds a List<Int>, and only integers, Floats, Chars, Strs, and tuples, records and enums of them have an order"),
         ("trait Each {{ fn each(self, _f: fn(Int)) -> Nil {{}} }}\nimpl Each for Int {{ fn each(self, f: fn(Int)) -> Nil {{ await f(self) }} }}\nfn go<T: Each>(x: T) -> Nil {{ x.each(fn(i) {{ print(i) }}) }}", "trait Each; impl Each for Int; go: fn<T: Each>(T)"),
         ("resource File {{ n: Int }}\nfn File.drop(self) {{ print(self.n) }}\ntrait Named {{ fn name(self) -> Str }}\nrecord Box<T> {{ held: T }}\nimpl<T> Named for Box<T> {{ fn name(self) -> Str {{ \"box\" }} }}\nfn show<T: Named>(x: T) -> Str {{ x.name() }}\nlet b = Box {{ held: File {{ n: 1 }} }}\nprint(show(b))", "8:7: impl Named for Box cannot take a resource (Box<File>) (not yet)"),
     ])

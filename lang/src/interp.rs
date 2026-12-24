@@ -19,6 +19,7 @@ use crate::value::{
     Closure, Floats, Held, IterCall, Object, Record, Stopped, Value, clip, compare, copied, equal,
 };
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -2186,8 +2187,26 @@ impl Interp {
         let Value::Case(case, _) = value else {
             return None;
         };
+        i64::try_from(self.place_of(case)?).ok()
+    }
+
+    /// Where the case with this whole name is in its enum, from 0.
+    fn place_of(&self, case: &str) -> Option<usize> {
         let cases = self.cases_of(case.rsplit_once('.')?.0);
-        i64::try_from(cases.iter().position(|c| c == case)?).ok()
+        cases.iter().position(|c| **c == *case)
+    }
+
+    /// Which of two values comes first, as `<` and `sort` have it (see
+    /// [`compare`]): cases go in the order they are declared.
+    pub fn compare(
+        &self,
+        a: &Value,
+        b: &Value,
+        floats: Floats,
+        work: &mut usize,
+    ) -> Result<Option<Ordering>, &'static str> {
+        let cases = |a: &str, b: &str| self.place_of(a).cmp(&self.place_of(b));
+        compare(a, b, floats, &cases, work)
     }
 
     /// Evaluate a method call.
@@ -2861,8 +2880,12 @@ impl Interp {
             }
             (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, l, r) => {
                 let mut work = 0;
-                let ordering = compare(&l, &r, Floats::Numbers, &mut work);
+                let ordering = self.compare(&l, &r, Floats::Numbers, &mut work);
                 self.charge(work)?;
+                let ordering = match ordering {
+                    Ok(ordering) => ordering,
+                    Err(why) => return self.fail(why.into()),
+                };
                 Value::Bool(match ordering {
                     None => false,
                     Some(o) => match op {

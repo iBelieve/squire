@@ -94,3 +94,15 @@ Nil and Bool 90 64 6508
 Option 90 64 6508
 record 90 64 6508
 enum 91 63 6745
+---
+true true false false Low High [Low, High, High] false true false true High High [High, High, High] false false true true High Custom(-5) [High, High, Custom(-5)]
+true true false false Custom(2) Custom(10) [Custom(2), Custom(10), Custom(10)] false true false true Custom(2) Custom(2) [Custom(2), Custom(2), Custom(2)]
+false false true true Area { width: 1, name: "a" } Area { width: 1, name: "b" } [Area { width: 1, name: "a" }, Area { width: 1, name: "a" }, Area { width: 1, name: "b" }]
+false false true true Area { width: 1, name: "b" } Area { width: 2, name: "a" } [Area { width: 1, name: "b" }, Area { width: 1, name: "b" }, Area { width: 2, name: "a" }]
+false false true true Again(None) Again(Some(High)) [Again(None), Again(None), Again(Some(High))] false false true true Again(Some(Low)) Again(Some(High)) [Again(Some(Low)), Again(Some(Low)), Again(Some(High))]
+false false true true None Some(1) [None, None, Some(1)] true true false false None Some("") [None, Some(""), Some("")] false false true true Some(None) Some(Some(1)) [Some(None), Some(None), Some(Some(1))]
+false false true true Ok(3) Err("b") [Ok(3), Ok(3), Err("b")] Ok(2) Err("b")
+[Ok(1), Ok(2), Err("a"), Err("b")] true true false false
+["b", "c", "d", "a", "b"] ["c", "b", "a", "d", "b"] ["b", "d", "b", "c", "a"]
+true true
+false false true [None, Some(-0.0), Some(0.0)]

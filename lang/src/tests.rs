@@ -1095,7 +1095,7 @@ fn enums_and_match() {
     );
     assert_eq!(
         eval(&[shape, "match Some(1) { .Circle(_) => 1, _ => 0 }"]),
-        ["type error: Option has no case Circle (its cases: Some, None)"]
+        ["type error: Option has no case Circle (its cases: None, Some)"]
     );
     assert_eq!(
         one("match 1 { One => 1 }"),
@@ -1232,7 +1232,7 @@ fn cases_have_a_dot() {
 /// The prelude defines Option and Result, and its enums' cases need no dot.
 #[test]
 fn the_prelude_s_cases_need_no_dot() {
-    assert_eq!(one(":show Option"), "enum Option<T> { Some(T), None }");
+    assert_eq!(one(":show Option"), "enum Option<T> { None, Some(T) }");
     assert_eq!(
         one("[Some(1), .Some(2), Option.Some(3), None, .None].len()"),
         "5 : Int"
@@ -6364,7 +6364,7 @@ fn types_have_eq_hash_and_ord_by_what_they_hold() {
             "biggest([[1], [2]])"
         ]),
         [
-            "type error: List<Int> does not implement Ord: only integers, Floats, Chars, Strs, and tuples and records of them have an order"
+            "type error: List<Int> does not implement Ord: only integers, Floats, Chars, Strs, and tuples, records and enums of them have an order"
         ]
     );
     // Nobody gives them by hand, or takes their names.
@@ -6417,12 +6417,12 @@ fn a_key_type_stays_one_while_code_needs_it() {
 }
 
 #[test]
-fn records_and_tuples_have_the_order_of_what_they_hold() {
+fn records_tuples_and_enums_have_the_order_of_what_they_hold() {
     let error = |input: &str| {
-        let id = "record Id { n: Int, text: Str }\nclass Seat { n: Int }\nenum Kind { A, B }";
+        let id = "record Id { n: Int, text: Str }\nclass Seat { n: Int }\nenum Kind { B, A, Of(List<Int>) }";
         eval(&[id, input]).pop().unwrap_or_default()
     };
-    let only = "only integers, Floats, Chars, Strs, and tuples and records of them have an order";
+    let only = "only integers, Floats, Chars, Strs, and tuples, records and enums of them have an order";
     for (input, want) in [
         (
             "fn f(a: (Int, Seat)) -> Bool { a < a }",
@@ -6430,11 +6430,11 @@ fn records_and_tuples_have_the_order_of_what_they_hold() {
         ),
         (
             "[(1, Kind.A)].sort()",
-            format!("type error: sort: (Int, Kind) does not implement Ord: it holds a Kind, and {only}"),
+            format!("type error: sort: (Int, Kind) does not implement Ord: it holds a List<Int>, and {only}"),
         ),
         (
-            "min(Some(1), None)",
-            format!("type error: min: Option<Int> does not implement Ord: {only}"),
+            "min(Some(true), None)",
+            "type error: min: Option<Bool> does not implement Ord: it holds a Bool, and neither true nor false comes first by itself: say which with x.sort_true_first() or x.sort_false_first()".into(),
         ),
         (
             "[1, 2].sort_by(fn(n) { [n] })",
@@ -6446,9 +6446,9 @@ fn records_and_tuples_have_the_order_of_what_they_hold() {
         ),
         // What the tuple holds is known only after the comparison.
         (
-            "fn f() -> Bool { let g = fn(x, y) { (x, 1) < (y, 1) }; g(Some(1), None) }",
+            "fn f() -> Bool { let g = fn(x, y) { (x, 1) < (y, 1) }; g([1], []) }",
             format!(
-                "type error: (Option<Int>, Int) does not implement Ord: it holds a Option<Int>, and {only}"
+                "type error: (List<Int>, Int) does not implement Ord: it holds a List<Int>, and {only}"
             ),
         ),
         // As Eq for what a record holds.
@@ -7180,4 +7180,50 @@ fn deep_comparisons_fit_the_stack() {
         .spawn(compare)
         .unwrap();
     thread.join().unwrap();
+}
+
+#[test]
+fn enums_go_by_the_order_their_cases_have_now() {
+    let sorted = "[Kind.A, Kind.C, Kind.B].sort()";
+    let first = "enum Kind { C, A, B }";
+    assert_eq!(eval(&[first, sorted]), ["[C, A, B] : List<Kind>"]);
+    assert_eq!(
+        eval(&[first, sorted, "enum Kind { B, C, A }", sorted]),
+        ["[B, C, A] : List<Kind>"]
+    );
+    // Deep values, and those that hold the same one again and again, are
+    // refused, not crashed on.
+    let chain = |n: u32| {
+        format!(
+            "fn chain(last: Int) -> Chain {{ var all = Chain.End(last); for _ in 0..{n} {{ all = .More(all) }}; all }}"
+        )
+    };
+    let chains = "enum Chain { End(Int), More(Chain) }";
+    assert_eq!(
+        eval(&[
+            chains,
+            &chain(50),
+            "(chain(1) < chain(2), [chain(2), chain(1)].sort()[0] == chain(1))"
+        ]),
+        ["(true, true) : (Bool, Bool)"]
+    );
+    for input in [
+        "chain(1) < chain(2)",
+        "[chain(2), chain(1)].sort().len()",
+        "max(chain(1), chain(2))",
+    ] {
+        let last = eval(&[chains, &chain(500), input]).pop().unwrap_or_default();
+        assert!(
+            last.ends_with("values nested too deeply to compare"),
+            "{input}: {last}"
+        );
+    }
+    assert_eq!(
+        eval(&[
+            "enum Tree { Leaf, Two((Tree, Tree)) }",
+            "fn tree() -> Tree { var all = Tree.Leaf; for _ in 0..40 { all = .Two((all, all)) }; all }",
+            "tree() < tree()"
+        ]),
+        ["error: these values are too big to compare"]
+    );
 }

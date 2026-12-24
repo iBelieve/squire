@@ -2930,19 +2930,23 @@ impl FnGen {
         self.take(c, inner)?;
         let v = self.local(val);
         self.emit(I::LocalSet(v));
-        // Some and Ok are case 0; None and Err case 1.
+        let (good, bad) = try_cases(&cases)?;
         self.emit(I::LocalGet(v));
         self.emit(I::StructGet {
             struct_type_index: base,
             field_index: 0,
         });
+        // Of the two tags, 0 and 1, whether it has the bad one.
+        if bad == 0 {
+            self.emit(I::I32Eqz);
+        }
         self.open(I::If(BlockType::Empty));
         let ret = self.ret.clone();
         // Top-level code: an Err fails a module's start, or a test, with
         // its message (the checker allows only a Str), once what the code
         // holds is dropped.
         if self.top && !matches!(&ret, Ty::Named(name, _) if matches!(&**name, "Option" | "Result")) {
-            let Some(CaseBody { ty: st, .. }) = &cases[1].1 else {
+            let Some(CaseBody { ty: st, .. }) = &cases[bad].1 else {
                 return Err("? on a Result whose Err holds nothing".into());
             };
             self.emit(I::LocalGet(v));
@@ -2959,11 +2963,11 @@ impl FnGen {
             self.emit(I::Call(rt::func::fail));
             self.emit(I::Unreachable);
         } else {
-            self.try_return(c, &cases, v)?;
+            self.try_return(c, &cases[bad], v)?;
         }
         self.close();
-        let Some(CaseBody { ty: st, .. }) = &cases[0].1 else {
-            return Err("? on a type whose first case holds nothing".into());
+        let Some(CaseBody { ty: st, .. }) = &cases[good].1 else {
+            return Err("? on a type whose good case holds nothing".into());
         };
         self.emit(I::LocalGet(v));
         self.emit(I::RefCastNullable(HeapType::Concrete(*st)));
@@ -2974,8 +2978,8 @@ impl FnGen {
         Ok(())
     }
 
-    /// `?`'s early return of `v`'s None or Err (a case of `cases`).
-    fn try_return(&mut self, c: &mut Compiler, cases: &[super::Case], v: u32) -> Gen {
+    /// `?`'s early return of `v`'s None or Err, the case `bad`.
+    fn try_return(&mut self, c: &mut Compiler, bad: &super::Case, v: u32) -> Gen {
         let ret = self.ret.clone();
         let Lowered::Enum {
             base: rbase,
@@ -2984,9 +2988,10 @@ impl FnGen {
         else {
             return Err("? in a function that returns no Option or Result".into());
         };
-        match (&cases[1].1, &rcases[1].1) {
+        let (_, tag) = try_cases(&rcases)?;
+        match (&bad.1, &rcases[tag].1) {
             (Some(CaseBody { ty: st, .. }), Some(CaseBody { ty: rst, .. })) => {
-                self.emit(I::I32Const(1));
+                self.emit(I::I32Const(tag as i32));
                 self.emit(I::LocalGet(v));
                 self.emit(I::RefCastNullable(HeapType::Concrete(*st)));
                 self.emit(I::StructGet {
@@ -2996,7 +3001,7 @@ impl FnGen {
                 self.emit(I::StructNew(*rst));
             }
             _ => {
-                let none = c.constant_case(rbase, rbase, 1, Constant::Nothing);
+                let none = c.constant_case(rbase, rbase, tag as i32, Constant::Nothing);
                 self.emit(I::GlobalGet(none));
             }
         }
@@ -4042,6 +4047,16 @@ pub fn unary_text(op: UnOp) -> &'static str {
 /// Which of `def`'s parameters take what they are given.
 fn owns(def: &FnDef) -> Vec<bool> {
     def.params.iter().map(|p| p.own).collect()
+}
+
+/// Which of the cases of an Option or a Result `?` goes on with (Some or Ok),
+/// and which it returns.
+fn try_cases(cases: &[super::Case]) -> Result<(usize, usize), String> {
+    match cases {
+        [(a, _), (b, _)] if matches!((&**a, &**b), ("Ok", "Err")) => Ok((0, 1)),
+        [(a, _), (b, _)] if matches!((&**a, &**b), ("None", "Some")) => Ok((1, 0)),
+        _ => Err("? on something that is not an Option or Result".into()),
+    }
 }
 
 /// The case `name` of the enum `ty`, one with named fields: its tag, its
