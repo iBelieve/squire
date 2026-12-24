@@ -54,7 +54,8 @@ use crate::ast::{
     walk_stmt,
 };
 use crate::check::Checker;
-use crate::package::own_name;
+use crate::diag::Diagnostic;
+use crate::package::{Source, own_name};
 use crate::types::Ty;
 use changes::{Program, is_list};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -590,6 +591,40 @@ fn note_used(node: &Node<'_>, names: &mut HashSet<Rc<str>>) {
         }
         _ => {}
     }
+}
+
+/// The functions with contracts in the files of tests of `source`, whose code
+/// is `program`. Proving it without its tests leaves them out, and nothing but
+/// the tests may call them.
+fn in_tests(source: &Source, program: &Block) -> Vec<Rc<str>> {
+    let functions = program.stmts.iter().filter_map(|stmt| match &stmt.kind {
+        StmtKind::Fn(def) if source.is_in_tests(stmt.pos.line) => Some(def),
+        _ => None,
+    });
+    functions
+        .filter(|def| has_contracts(&def.body))
+        .filter_map(|def| def.name.clone())
+        .collect()
+}
+
+/// An error for each contract in the last of `blocks`, the code of `source`,
+/// that is never true somewhere. `roots` are as for [`prove`]. With its tests,
+/// the code is only proved if their files have contracts, as that takes long
+/// and it is proved without them too.
+pub(crate) fn errors(
+    source: &Source,
+    checker: &Checker,
+    blocks: &[Block],
+    mut roots: Vec<Rc<str>>,
+) -> Vec<Diagnostic> {
+    if source.is_for_tests() {
+        let more = in_tests(source, blocks.last().expect("the code"));
+        if more.is_empty() {
+            return Vec::new();
+        }
+        roots.extend(more);
+    }
+    crate::diag::mistakes(&crate::compile::proofs(checker, blocks, &roots, Which::Contracts))
 }
 
 fn has_contracts(block: &Block) -> bool {

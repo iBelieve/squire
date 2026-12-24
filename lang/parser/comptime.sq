@@ -9,13 +9,15 @@ use @/changes/Input
 use @/checker/Checker
 use @/lexer/Pos
 use @/notes/{Filled, FunctionNote, Note}
-use @/tree/{Arg, Arm, CaseName, Claim, Expr, ExprKind, FieldPattern, FieldValue, Function, Generic, Maker, Name, Needed, Param, Part, Pattern, Stmt, StmtKind, Type}
-use @/types/{NEVER, Ty}
+use @/tree/{Arg, Arm, CaseName, Claim, Expr, ExprKind, FieldPattern, FieldValue, Function, Generic, Integer, Maker, Name, Needed, Op, Param, Part, Pattern, Stmt, StmtKind, Type}
+use @/fixed/Fixed
+use @/numbers/whole
+use @/types/{NEVER, Ty, WIDTHS, Width, width_named}
 use @/walk/calls
 
 /// A call of a function with a comptime type parameter, `of`: the name it calls it
 /// by, which its copy's is then, and what the checker notes about the call.
-pub record ComptimeCall { of: Str, name: Name, note: Note, at: Pos }
+pub record ComptimeCall { of: Str, name: Name, note: Note, given: List<Option<Fixed>>, at: Pos }
 
 /// What the checker knows of the functions with a comptime type parameter.
 pub class Comptime {
@@ -33,22 +35,26 @@ pub class Comptime {
     var origins: List<Option<Int>>,
     /// The name of each copy, in that order.
     var copies: List<Str>,
+    /// How many copies each function has.
+    var counts: Map<Str, Int>,
     /// Those that some code calls.
     var called: Set<Str>,
     /// Those that the code of another of them calls, which is copied only where that is called.
     var named: Set<Str>,
     /// Whether the input is a program's files, which call each that is not `pub`.
     var in_files: Bool,
+    /// The value of each `const`, as the code writes it: those of earlier inputs too.
+    var consts: Map<Str, Expr>,
 }
 
-pub fn Comptime.new() -> Comptime { Comptime { fns: Map(), places: Map(), calls: [], made: Map(), origins: [], copies: [], called: Set(), named: Set(), in_files: false } }
+pub fn Comptime.new() -> Comptime { Comptime { fns: Map(), places: Map(), calls: [], made: Map(), origins: [], copies: [], counts: Map(), called: Set(), named: Set(), in_files: false, consts: Map() } }
 
 /// How deep in each other the types of a copy can be: a function that calls itself
 /// with a larger type each time would have no end of copies.
 let DEEPEST = 12
 
-/// Whether it has a comptime type parameter.
-pub fn Function.is_comptime(self) -> Bool { self.generics.iter().any(fn(g) { g.comptime }) }
+/// Whether it has a comptime type parameter or a comptime parameter.
+pub fn Function.is_comptime(self) -> Bool { self.generics.iter().any(fn(g) { g.comptime }) || self.params.iter().any(fn(p) { p.comptime }) }
 
 /// Whether it defines a function with a comptime type parameter.
 pub fn Stmt.is_comptime_fn(self) -> Bool { match self.kind { .Fn(def) => def.is_comptime(), _ => false } }
@@ -59,6 +65,7 @@ pub fn Checker.note_comptime(self, input: Input) {
     let fresh = Comptime.new()
     fresh.fns = take(self.comptime.fns)
     fresh.in_files = self.comptime.in_files
+    fresh.consts = take(self.comptime.consts)
     self.comptime = fresh
     for i in 0..input.program.len() {
         let stmt = input.program[i]
@@ -91,9 +98,29 @@ fn Checker.not_comptime_now(self, kind: StmtKind) {
 
 /// Note the call of `name`, if it is of a function with a comptime type parameter: it
 /// calls a copy, once what its types are is known.
-pub fn Checker.note_comptime_call(self, name: Name, note: Note, at: Pos) {
+pub fn Checker.note_comptime_call(self, name: Name, note: Note, args: List<Arg>, at: Pos) {
     if !self.is_trial && self.local(name.means) is None && self.comptime.fns.contains_key(name.means) {
-        self.comptime.calls.push(ComptimeCall { of: name.means, name, note, at })
+        self.comptime.calls.push(ComptimeCall { of: name.means, name, note, given: self.given_here(note, args), at })
+    }
+}
+
+/// What each argument of a call is, in the order of the parameters, if it is known as the
+/// program is built: worked out here, where the call's locals are known. A default is the
+/// function's, so no local of the call's is in it.
+fn Checker.given_here(self, note: Note, args: List<Arg>) -> List<Option<Fixed>> {
+    var all = args.iter().map(fn(a) { self.fixed_of(a.value, values: Map(), depth: 0, is_local: fn(n) { self.local(n) is Some(_) }) }).to_list()
+    if let Some(filled) = note.filled {
+        for (place, value) in filled.defaults {
+            all.insert(place, self.fixed_of(value, values: Map(), depth: 0, is_local: fn(_n) { false }))
+        }
+    }
+    all
+}
+
+/// Note the value of the statement, if it is a `const`: a comptime parameter can be given it.
+pub fn Checker.note_const_value(self, stmt: Stmt) {
+    if let (true, .Let { name, value, .. }) = (stmt.comptime, stmt.kind) {
+        self.comptime.consts.insert(name.means, value)
     }
 }
 
@@ -126,18 +153,20 @@ pub fn Checker.copy_for(self, call: ComptimeCall) -> Result<(Str, Option<Copy>),
             kept.push(ty)
         }
     }
-    if types.len() == 0 {
-        return Err("the types of this call of {call.of} are not known")
-    }
     call.note.filled = Some(Filled { type_args: kept, ..filled })
+    let values = self.values_given(def, call)?
     let comptime = def.generics.iter().filter(fn(g) { g.comptime }).map(fn(g) { types[g.name] }).to_list()
-    let key = "{call.of} for {comptime.iter().map(fn(ty) { ty.shown() }).to_list().join(", ")}"
+    let given = def.params.iter().filter(fn(p) { p.comptime }).map(fn(p) { values[p.name].value.shown() }).to_list()
+    let key = "{call.of} for {(comptime.iter().map(fn(ty) { ty.shown() }).to_list() + given).join(", ")}"
     if let Some(made) = self.comptime.made.get(key) {
         return Ok((made, None))
     }
-    let name = self.copy_name(call.of, comptime)
+    if self.comptime.counts.get(call.of).unwrap_or(0) >= MOST_COPIES {
+        return Err("{call.of} has a copy for each set of comptime values it is called with, and it would have more than {MOST_COPIES}: does it call itself with a new value each time? Every branch of a copy is checked, so use a comptime for instead")
+    }
+    let name = self.copy_name(call.of, comptime, given)
     let place = self.comptime.places.get(call.of)
-    let copier = Copier { types, fields: Map(), checker: self, wrong: None, fieldless: false, at: Pos { line: 1, col: 1 }, loops: None, elsewhere: place is None }
+    let copier = Copier { types, values: values.copy(), fields: Map(), checker: self, wrong: None, fieldless: false, at: Pos { line: 1, col: 1 }, loops: None, elsewhere: place is None, bound: Set(), kept: Set() }
     let made = copier.function(def)
     if let Some((at, message)) = copier.wrong {
         self.at = at
@@ -148,13 +177,14 @@ pub fn Checker.copy_for(self, call: ComptimeCall) -> Result<(Str, Option<Copy>),
     self.comptime.made.insert(key, name)
     self.comptime.origins.push(place)
     self.comptime.copies.push(name)
+    self.comptime.counts.insert(call.of, self.comptime.counts.get(call.of).unwrap_or(0) + 1)
     let stmt = Stmt { kind: .Fn(copy), public: false, comptime: false, ..origin }
     Ok((name, Some(Copy { stmt, fieldless: copier.fieldless })))
 }
 
 /// The name of the copy of `of` for `types`, which no global has yet.
-fn Checker.copy_name(self, of: Str, types: List<Ty>) -> Str {
-    let name = "{of} for {types.iter().map(fn(ty) { without_modules(self.shown(ty)) }).to_list().join(", ")}"
+fn Checker.copy_name(self, of: Str, types: List<Ty>, values: List<Str>) -> Str {
+    let name = "{of} for {(types.iter().map(fn(ty) { without_modules(self.shown(ty)) }).to_list() + values).join(", ")}"
     var tried = name
     var n = 1
     while self.known.globals.contains_key(tried) {
@@ -245,10 +275,216 @@ fn written(ty: Ty) -> Type {
     }
 }
 
+/// What a comptime parameter, or the variable of a `comptime for` over numbers, is in a
+/// copy: its value, and the integer type it is of, if it is a number.
+pub record Given { value: Fixed, width: Option<Width> }
+
+/// The values that a call gives the comptime parameters of `def`.
+fn Checker.values_given(self, def: Function, call: ComptimeCall) -> Result<Map<Str, Given>, Str> {
+    var values: Map<Str, Given> = Map()
+    for (i, param) in def.params.iter().enumerate() {
+        if param.comptime {
+            values.insert(param.name, self.given(call.of, param, match call.given.get(i) { Some(known) => known, None => None })?)
+        }
+    }
+    Ok(values)
+}
+
+/// What a call of `of` gives its comptime parameter `param`, as the code writes it.
+fn Checker.given(self, of: Str, param: Param, given: Option<Fixed>) -> Result<Given, Str> {
+    let Some(value) = given else {
+        return Err("{param.name} is comptime, so each call of {of} gives it a value known as the program is built: a literal, a const, or a sum of those")
+    }
+    let width = match param.ty {
+        Some(.Named { name, .. }) => width_named(name.means),
+        _ => None,
+    }
+    match (value, width) {
+        (.Int(n), Some(w)) if !w.fits(n) => Err("{param.name} is {w.a_name()}, so it cannot be {n.shown()}"),
+        (.Int(_), Some(_)) | (.Float(_) | .Bool(_) | .Char(_) | .Str(_), None) => Ok(Given { value, width }),
+        _ => Err("{param.name} is comptime, so it is a number, a Bool, a Char or a Str (not yet a list or a record)"),
+    }
+}
+
+/// The value of `expr`, if it is known as the program is built: a literal, a const, one of
+/// `values`, or what operators make of those. A name that `is_local` is not a const's.
+pub fn Checker.fixed_of(self, expr: Expr, values: Map<Str, Given>, depth: Int, is_local: sync fn(Str) -> Bool) -> Option<Fixed> {
+    if depth > 20 {
+        return None
+    }
+    let deeper = fn(e: Expr) { self.fixed_of(e, values, depth: depth + 1, is_local) }
+    match expr.kind {
+        .Var(name) | .Argument(name) => match values.get(name.text) {
+            Some(given) => Some(given.value),
+            None if is_local(name.text) => None,
+            None => self.fixed_of(self.comptime.consts.get(name.means)?, values: Map(), depth: depth + 1, is_local: fn(_n) { false }),
+        },
+        .Negative(inner) => negative(deeper(inner)?),
+        .Not(inner) => not(deeper(inner)?),
+        .Binary { op, left, right } => worked(op, left: deeper(left)?, right: deeper(right)?),
+        .Call { callee, args } if args.len() == 1 && is_converter(callee) => deeper(args[0].value),
+        .Block(body) if body.len() == 1 => match body[0].kind { .Expr(only) => deeper(only), _ => None },
+        .Bool(b) => Some(.Bool(b)),
+        kind => kind.literal(),
+    }
+}
+
+/// `-value`, if it is a number.
+fn negative(value: Fixed) -> Option<Fixed> {
+    match value {
+        .Float(x) => Some(.Float(-x)),
+        .Int(n) => Some(.Int(n.negated())),
+        _ => None,
+    }
+}
+
+/// `!value`, if it is a Bool.
+fn not(value: Fixed) -> Option<Fixed> { if let .Bool(b) = value { Some(.Bool(!b)) } else { None } }
+
+/// Whether the code is the name of a built-in function that makes a number of a type: `u32`.
+fn is_converter(callee: Expr) -> Bool {
+    let .Var(f) = callee.kind else { return false }
+    WIDTHS.iter().any(fn(w) { converter(w) == f.means })
+}
+
+/// `left op right`, if both are small enough numbers, Bools, or values to compare.
+fn worked(op: Op, left: Fixed, right: Fixed) -> Option<Fixed> {
+    match (left, right) {
+        (.Int(a), .Int(b)) => worked_out(op, a: small(a)?, b: small(b)?),
+        (.Float(a), .Float(b)) => floats(op, a, b),
+        (.Bool(a), .Bool(b)) if op == .And => Some(.Bool(a && b)),
+        (.Bool(a), .Bool(b)) if op == .Or => Some(.Bool(a || b)),
+        _ if op == .Equal => Some(.Bool(left == right)),
+        _ if op == .NotEqual => Some(.Bool(left != right)),
+        _ => None,
+    }
+}
+
+/// The number, if it is no larger than 2^31: a sum or a product of two of them fits an Int.
+fn small(n: Integer) -> Option<Int> {
+    if n.size > 0x8000_0000 {
+        return None
+    }
+    let size = int(n.size)
+    Some(if n.negative { -size } else { size })
+}
+
+fn worked_out(op: Op, a: Int, b: Int) -> Option<Fixed> {
+    let number = fn(n: Int) { Some(Fixed.Int(whole(n))) }
+    match op {
+        .Add => number(a + b),
+        .Sub => number(a - b),
+        .Mul => number(a * b),
+        .Div if b != 0 => number(a / b),
+        .Rem if b != 0 => number(a % b),
+        .BitAnd => number(a & b),
+        .BitOr => number(a | b),
+        .BitXor => number(a ^ b),
+        .ShiftLeft if b >= 0 && b < 31 => number(a << b),
+        .ShiftRight if b >= 0 && b < 63 => number(a >> b),
+        .Equal => Some(.Bool(a == b)),
+        .NotEqual => Some(.Bool(a != b)),
+        .Less => Some(.Bool(a < b)),
+        .LessOrEqual => Some(.Bool(a <= b)),
+        .Greater => Some(.Bool(a > b)),
+        .GreaterOrEqual => Some(.Bool(a >= b)),
+        _ => None,
+    }
+}
+
+/// `a op b`, of two Floats: as the program would work it out.
+fn floats(op: Op, a: Float, b: Float) -> Option<Fixed> {
+    match op {
+        .Add => Some(.Float(a + b)),
+        .Sub => Some(.Float(a - b)),
+        .Mul => Some(.Float(a * b)),
+        .Div => Some(.Float(a / b)),
+        .Less => Some(.Bool(a < b)),
+        .LessOrEqual => Some(.Bool(a <= b)),
+        .Greater => Some(.Bool(a > b)),
+        .GreaterOrEqual => Some(.Bool(a >= b)),
+        .Equal => Some(.Bool(a == b)),
+        .NotEqual => Some(.Bool(a != b)),
+        _ => None,
+    }
+}
+
+/// As code writes it.
+pub fn Fixed.shown(self) -> Str {
+    match self {
+        .Int(n) => n.shown(),
+        .Float(x) => "{x}",
+        .Char(c) => "'{escaped(str(c), quote: '\'')}'",
+        .Str(s) => "\"{escaped(s, quote: '"')}\"",
+        .Bool(b) => "{b}",
+    }
+}
+
+/// The text with a backslash before each backslash and `quote` in it, as code writes it.
+fn escaped(text: Str, quote: Char) -> Str {
+    let out = StrBuilder.new()
+    for c in text.chars() {
+        if c == '\\' || c == quote {
+            out.push_char('\\')
+        }
+        out.push_char(c)
+    }
+    out.to_str()
+}
+
+/// The code that is the value: `u32(5)` for a number of a type other than Int's.
+fn Given.code(self, at: Pos) -> ExprKind {
+    let literal: ExprKind = match self.value {
+        // The smallest Int has no literal of its size: it is one less than -(2^63 - 1).
+        .Int(n) if n.negative && n.size > 0x7fff_ffff_ffff_ffff => .Binary { op: .Sub, left: Expr.of(at, .Negative(Expr.of(at, .Int(n.negated().previous())))), right: Expr.of(at, .Int(whole(1))) },
+        .Int(n) if n.negative => .Negative(Expr.of(at, .Int(n.negated()))),
+        .Int(n) => .Int(n),
+        .Float(x) if x < 0.0 => .Negative(Expr.of(at, .Float(-x))),
+        .Float(x) => .Float(x),
+        .Char(c) => .Char(c),
+        .Str(s) => .Str(s),
+        .Bool(b) => .Bool(b),
+    }
+    let Some(width) = self.width else { return literal }
+    .Call { callee: Expr.of(at, .Var(Name.of(converter(width)))), args: [Arg { name: None, value: Expr.of(at, literal) }] }
+}
+
+/// The built-in function that makes a number of the type: `u32`, or `int`.
+fn converter(width: Width) -> Str {
+    match width { .U8 => "u8", .U16 => "u16", .U32 => "u32", .U64 => "u64", .S8 => "s8", .S16 => "s16", .S32 => "s32", .S64 => "int" }
+}
+
+/// `comptime for i in 0..4 { ... }` in a function that has no copies: its body once for
+/// each number, which is checked in its place.
+pub fn Checker.comptime_loop(self, name: Str, items: Expr, body: List<Stmt>, note: Note) -> Result<Ty, Str> {
+    let at = self.at
+    let longer = match note.means {
+        Some(known) => known,
+        None => {
+            let copier = Copier { types: Map(), values: Map(), fields: Map(), checker: self, wrong: None, fieldless: false, at, loops: None, elsewhere: false, bound: Set(), kept: Set() }
+            let kind = copier.unrolled(at, name, items, body)
+            if let Some((place, message)) = copier.wrong {
+                self.at = place
+                return Err(message)
+            }
+            // What the code does with its names, it would do with more rounds.
+            if copier.fieldless {
+                self.in_fieldless_copy = true
+            }
+            Expr.of(at, kind)
+        }
+    }
+    note.means = Some(longer)
+    self.expr(longer)
+}
+
 /// Makes the code of a copy: the same as the function's, with new notes and names.
 class Copier {
     /// The comptime type parameters, and what each is in this copy.
     types: Map<Str, Ty>,
+    /// The comptime parameters, and the variables of the `comptime for`s around the code
+    /// that go over numbers: what each is in this copy.
+    var values: Map<Str, Given>,
     /// The field that each `comptime for` around the code is at, by its variable.
     var fields: Map<Str, Str>,
     checker: Checker,
@@ -264,6 +500,12 @@ class Copier {
     /// Whether the function is in an earlier input than its copy, whose source holds
     /// none of its code.
     elsewhere: Bool,
+    /// The names that the code defines so far, which are no consts there.
+    var bound: Set<Str>,
+    /// The comptime parameters and `comptime for` variables that code passes on by their
+    /// names, so that what it passes them to sees those (`h(a, b)`): each is a `let` of its
+    /// value then.
+    var kept: Set<Str>,
 }
 
 fn Copier.fail(self, at: Pos, message: Str) -> ExprKind {
@@ -277,18 +519,23 @@ fn fresh(name: Name) -> Name { Name { text: name.text, means: name.means } }
 
 fn Copier.function(self, def: Function) -> Function {
     for param in def.params {
-        self.binds(param.name)
+        if !param.comptime {
+            self.binds(param.name)
+        }
     }
     // A `break` in a closure is of a loop in the closure.
     let outside = self.loops
     self.loops = None
-    let body = self.stmts(def.body)
+    let copied = self.stmts(def.body)
     self.loops = outside
+    let at = match def.body.first() { Some(first) => first.at, None => self.at }
+    let body = self.keeping(def.params.iter().filter(fn(p) { p.comptime }).map(fn(p) { p.name }).to_list(), copied, at)
     Function {
         name: def.name.map(fn(name) { fresh(name) }),
         receiver: self.optional_type(def.receiver),
         generics: def.generics.iter().filter(fn(g) { !self.types.contains_key(g.name) }).map(fn(g) { Generic { traits: g.traits.iter().map(fn(t) { fresh(t) }).to_list(), ..g } }).to_list(),
-        params: def.params.iter().map(fn(p) { Param { ty: self.optional_type(p.ty), default: self.optional(p.default), ..p } }).to_list(),
+        // What the code reads of a comptime parameter is its value.
+        params: def.params.iter().map(fn(p) { Param { name: if p.comptime { "_{p.name}" } else { p.name }, ty: self.optional_type(p.ty), default: self.optional(p.default), comptime: false, ..p } }).to_list(),
         ret: self.optional_type(def.ret),
         requires: def.requires.iter().map(fn(r) { Needed { at: r.at, name: fresh(r.name) } }).to_list(),
         body,
@@ -310,7 +557,25 @@ fn Copier.stmts(self, stmts: List<Stmt>) -> List<Stmt> {
 fn Copier.binds(self, name: Str) {
     if self.fields.contains_key(name) {
         let _ = self.fail(self.at, "{name} is the field that comptime for gives here, so code inside it cannot name something else {name}")
+    } else if self.values.contains_key(name) {
+        let _ = self.fail(self.at, "{name} is a number known as the program is built here, so code cannot name something else {name}")
     }
+    self.bound.insert(name)
+}
+
+/// Whether `name` is a local where the code being copied is, not a const.
+fn Copier.is_local(self, name: Str) -> Bool { self.bound.contains(name) || self.checker.local(name) is Some(_) }
+
+/// The code, with a `let` first for each of `names` that it passes on by its name.
+fn Copier.keeping(self, names: List<Str>, body: List<Stmt>, at: Pos) -> List<Stmt> {
+    var stmts: List<Stmt> = []
+    for name in names {
+        if self.kept.remove(name) {
+            let value = Expr.of(at, self.values[name].code(at))
+            stmts.push(Stmt { at, end: at.line, public: false, kind: .Let { name: Name.of(name), ty: None, value, mutable: false } })
+        }
+    }
+    stmts + body
 }
 
 /// The body of a loop, copied: a `break` or `continue` in it is the loop's, not that of
@@ -326,7 +591,7 @@ fn Copier.loop_body(self, body: List<Stmt>) -> List<Stmt> {
 /// Fail if a `break` or `continue` would leave the code that a `comptime for` gives each field.
 fn Copier.leaves(self, word: Str) {
     if self.loops == Some(0) {
-        let _ = self.fail(self.at, "a {word} inside a comptime for is not of a loop, as comptime for gives each field its own copy of the code (not yet): use an if around the rest")
+        let _ = self.fail(self.at, "a {word} inside a comptime for is not of a loop, as comptime for gives each round its own copy of the code (not yet): use an if around the rest")
     }
 }
 
@@ -376,13 +641,14 @@ fn Copier.expr_kind(self, at: Pos, kind: ExprKind) -> ExprKind {
         .Try(e) => .Try(self.expr(e)),
         .Available(needed) => .Available(Needed { at: needed.at, name: fresh(needed.name) }),
         .Binary { op, left, right } => .Binary { op, left: self.expr(left), right: self.expr(right) },
-        .Call { callee, args } => .Call { callee: self.expr(callee), args: self.args(args) },
+        .Call { callee, args } => .Call { callee: self.expr(callee), args: self.call_args(callee, args) },
         .Method { base, name, args } => self.method(base, name, args),
         .Index { base, index } => .Index { base: self.expr(base), index: self.expr(index) },
         .Field { base, name } => self.field(at, base, name),
         .Block(body) => .Block(self.stmts(body)),
         .Body(body) => .Body(self.stmts(body)),
         .If { cond, then, otherwise } => .If { cond: self.expr(cond), then: self.stmts(then), otherwise: self.optional(otherwise) },
+        .IfAll { all, otherwise } => .IfAll { all: self.expr(all), otherwise: self.expr(otherwise) },
         .While { cond, body } => .While { cond: self.expr(cond), body: self.loop_body(body) },
         .WhileLet { at: pattern_at, pattern, value, body } => .WhileLet { at: pattern_at, pattern: self.pattern(pattern), value: self.expr(value), body: self.loop_body(body) },
         .For { name, items, body, comptime: true } => self.unrolled(at, name, items, body),
@@ -398,7 +664,28 @@ fn Copier.expr_kind(self, at: Pos, kind: ExprKind) -> ExprKind {
     }
 }
 
-fn Copier.args(self, args: List<Arg>) -> List<Arg> { args.iter().map(fn(a) { Arg { name: a.name, value: self.expr(a.value) } }).to_list() }
+/// The arguments of a call of `callee`: those of a function with comptime parameters are
+/// worked out where it is called, so they are values there.
+fn Copier.call_args(self, callee: Expr, args: List<Arg>) -> List<Arg> {
+    match callee.kind {
+        .Var(f) if self.checker.comptime.fns.contains_key(f.means) => args.iter().map(fn(a) { Arg { name: a.name, value: self.expr(a.value) } }).to_list(),
+        _ => self.args(args),
+    }
+}
+
+fn Copier.args(self, args: List<Arg>) -> List<Arg> { args.iter().map(fn(a) { Arg { name: a.name, value: self.arg(a) } }).to_list() }
+
+/// An argument: one that names a value known as the program is built is passed on by
+/// that name, which may name a parameter of what it calls.
+fn Copier.arg(self, arg: Arg) -> Expr {
+    if let (None, .Var(name)) = (arg.name, arg.value.kind) {
+        if self.values.contains_key(name.text) {
+            self.kept.insert(name.text)
+            return Expr.of(arg.value.at, .Var(fresh(name)))
+        }
+    }
+    self.expr(arg.value)
+}
 
 fn Copier.field_values(self, fields: List<FieldValue>) -> List<FieldValue> {
     fields.iter().map(fn(f) { FieldValue { name: f.name, value: self.expr(f.value) } }).to_list()
@@ -467,6 +754,9 @@ fn Copier.variable(self, at: Pos, name: Name) -> ExprKind {
     if self.fields.contains_key(text) {
         return self.fail(at, "{text} is a field, as comptime for gives it: use {text}.name, or x.field({text}) for the field of x")
     }
+    if let Some(given) = self.values.get(text) {
+        return given.code(at)
+    }
     .Var(fresh(name))
 }
 
@@ -505,6 +795,9 @@ fn Copier.method(self, base: Expr, name: Str, args: List<Arg>) -> ExprKind {
 
 /// `comptime for name in T.fields { body }`: the body once for each field, in a block of its own.
 fn Copier.unrolled(self, at: Pos, name: Str, items: Expr, body: List<Stmt>) -> ExprKind {
+    if let .Binary { op: .To, left, right } = items.kind {
+        return self.counted(at, name, (left, right), body)
+    }
     let Some(fields) = self.fields_of(items) else { return .Nil }
     if fields.len() == 0 {
         self.fieldless = true
@@ -523,9 +816,46 @@ fn Copier.unrolled(self, at: Pos, name: Str, items: Expr, body: List<Stmt>) -> E
     .Block(stmts)
 }
 
+/// The most rounds that a `comptime for` over numbers can have.
+let MOST_ROUNDS = 1024
+
+/// The most copies of one function: one that calls itself with another value each time
+/// would have no end of them.
+let MOST_COPIES = 64
+
+/// `comptime for name in start..end { body }`: the body once for each number, in a block of
+/// its own.
+fn Copier.counted(self, at: Pos, name: Str, bounds: (Expr, Expr), body: List<Stmt>) -> ExprKind {
+    let known = fn(e: Expr) { match self.checker.fixed_of(e, values: self.values, depth: 0, is_local: fn(n) { self.is_local(n) }) { Some(.Int(n)) => small(n), _ => None } }
+    let (Some(start), Some(end)) = (known(bounds.0), known(bounds.1)) else {
+        return self.fail(at, "a comptime for goes over numbers known as the program is built: literals, consts and comptime parameters, and sums of those")
+    }
+    if end - start > MOST_ROUNDS {
+        return self.fail(at, "a comptime for has its body once for each number, so it goes over {MOST_ROUNDS} at most, not {end - start}")
+    }
+    if end <= start {
+        self.fieldless = true
+    }
+    self.binds(name)
+    let outside = self.loops
+    self.loops = Some(0)
+    var stmts: List<Stmt> = []
+    for n in start..end {
+        if name != "_" {
+            self.values.insert(name, Given { value: .Int(whole(n)), width: Some(.S64) })
+        }
+        let round = self.keeping([name], self.stmts(body), at)
+        stmts.push(Stmt { at, end: at.line, public: false, kind: .Expr(Expr.of(at, .Block(round))) })
+    }
+    self.loops = outside
+    let _ = self.values.remove(name)
+    stmts.push(Stmt { at, end: at.line, public: false, kind: .Expr(Expr.of(at, .Nil)) })
+    .Block(stmts)
+}
+
 /// The names of the fields of `T`, for `T.fields`.
 fn Copier.fields_of(self, items: Expr) -> Option<List<Str>> {
-    let wanted = "a comptime for goes over the fields of a comptime type parameter: comptime for f in T.fields {{ ... }}"
+    let wanted = "a comptime for goes over numbers known as the program is built, comptime for i in 0..4 {{ ... }}, or over the fields of a comptime type parameter, comptime for f in T.fields {{ ... }}"
     let .Field { base: Expr { kind: .Var(of), .. }, name: "fields" } = items.kind else {
         let _ = self.fail(items.at, wanted)
         return None
@@ -549,4 +879,51 @@ fn Copier.fields_of(self, items: Expr) -> Option<List<Str>> {
             None
         }
     }
+}
+
+test "numbers are worked out as the program is built" {
+    let n = fn(k: Int) { Some(Fixed.Int(whole(k))) }
+    let yes = Some(Fixed.Bool(true))
+    let no = Some(Fixed.Bool(false))
+    let cases = [
+        (Op.Add, 7, 2, n(9)), (Op.Sub, 7, 2, n(5)), (Op.Mul, 7, 2, n(14)), (Op.Div, 7, 2, n(3)), (Op.Div, 7, 0, None),
+        (Op.Rem, 7, 2, n(1)), (Op.Rem, 7, 0, None), (Op.BitAnd, 6, 3, n(2)), (Op.BitOr, 6, 3, n(7)), (Op.BitXor, 6, 3, n(5)),
+        (Op.ShiftLeft, 1, 4, n(16)), (Op.ShiftLeft, 1, 31, None), (Op.ShiftLeft, 1, -1, None),
+        (Op.ShiftRight, 64, 2, n(16)), (Op.ShiftRight, 64, 63, None), (Op.ShiftRight, 64, -1, None),
+        (Op.Equal, 1, 1, yes), (Op.NotEqual, 1, 1, no), (Op.Less, 1, 2, yes), (Op.LessOrEqual, 2, 1, no),
+        (Op.Greater, 2, 1, yes), (Op.GreaterOrEqual, 1, 2, no), (Op.To, 1, 2, None),
+    ]
+    for (op, a, b, want) in cases {
+        assert_eq(worked_out(op, a, b), want)
+    }
+    let big = Fixed.Int(Integer { negative: false, size: 0x1_0000_0000 })
+    assert_eq(worked(.Add, left: big, right: .Int(whole(1))), None)
+    assert_eq(worked(.Add, left: .Int(whole(-3)), right: .Int(whole(1))), n(-2))
+    assert_eq(worked(.And, left: .Bool(true), right: .Bool(false)), no)
+    assert_eq(worked(.Or, left: .Bool(true), right: .Bool(false)), yes)
+    assert_eq(worked(.Equal, left: .Str("a"), right: .Str("a")), yes)
+    assert_eq(worked(.NotEqual, left: .Char('a'), right: .Char('a')), no)
+    assert_eq(worked(.Add, left: .Str("a"), right: .Str("b")), None)
+    assert_eq((not(.Bool(true)), not(.Int(whole(1)))), (no, None))
+    assert_eq((negative(.Float(1.5)), negative(.Int(whole(2))), negative(.Bool(true))), (Some(Fixed.Float(-1.5)), n(-2), None))
+    let float_cases = [
+        (Op.Add, Some(Fixed.Float(3.5))), (Op.Sub, Some(Fixed.Float(-0.5))), (Op.Mul, Some(Fixed.Float(3.0))), (Op.Div, Some(Fixed.Float(0.75))),
+        (Op.Less, yes), (Op.LessOrEqual, yes), (Op.Greater, no), (Op.GreaterOrEqual, no), (Op.Equal, no), (Op.NotEqual, yes), (Op.Rem, None),
+    ]
+    for (op, want) in float_cases {
+        assert_eq(worked(op, left: .Float(1.5), right: .Float(2.0)), want)
+    }
+    assert_eq(Given { value: .Float(-1.5), width: None }.code(Pos { line: 1, col: 1 }) is .Negative(_), true)
+}
+
+test "a value known as the program is built is written as code" {
+    let at = Pos { line: 1, col: 1 }
+    assert_eq([Fixed.Int(whole(-2)), .Float(1.5), .Char('c'), .Str("s"), .Bool(true)].iter().map(fn(f) { f.shown() }).to_list(), ["-2", "1.5", "'c'", "\"s\"", "true"])
+    assert_eq(WIDTHS.iter().map(fn(w) { converter(w) }).to_list(), ["u8", "u16", "u32", "u64", "s8", "s16", "s32", "int"])
+    let values = [Fixed.Int(whole(2)), .Float(1.5), .Char('c'), .Str("s")]
+    assert_eq(values.iter().map(fn(value) { Given { value, width: None }.code(at).literal() }).to_list(), values.iter().map(fn(value) { Some(value) }).to_list())
+    assert_eq(Given { value: .Bool(true), width: None }.code(at) is .Bool(true), true)
+    let call = Given { value: .Int(whole(5)), width: Some(.U32) }.code(at)
+    assert_eq(match call { .Call { callee: Expr { kind: .Var(f), .. }, .. } => f.means, _ => "" }, "u32")
+    assert_eq(Given { value: .Int(whole(-5)), width: None }.code(at) is .Negative(_), true)
 }

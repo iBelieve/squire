@@ -138,6 +138,7 @@ fn Checker.trial(self) -> Checker {
     trial.made_lines = self.made_lines
     trial.import_waits = list(self.import_waits)
     trial.private = self.private.copy()
+    trial.left_out = self.left_out.copy()
     trial.optional = self.optional.copy()
     trial.faked = self.faked.copy()
     trial.consts = self.consts.copy()

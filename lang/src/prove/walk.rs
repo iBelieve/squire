@@ -341,6 +341,9 @@ pub struct Walk<'p, 'a> {
     /// While working out a condition to prove: whether that could fail.
     fails: Option<bool>,
     loops: Vec<Ends>,
+    /// For each [`Expr::IfAll`] whose conditions are being followed: the
+    /// states where one is false.
+    elses: Vec<Vec<State>>,
     /// Where the function being followed returns, and with what.
     exits: Vec<(State, Val)>,
     /// The functions whose calls are being followed.
@@ -463,6 +466,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             trial: false,
             fails: None,
             loops: Vec::new(),
+            elses: Vec::new(),
             exits: Vec::new(),
             into: Vec::new(),
             shared: HashSet::default(),
@@ -1928,6 +1932,12 @@ impl<'p, 'a> Walk<'p, 'a> {
                 }
                 s.dead = true;
             }
+            StmtKind::ToElse => {
+                if let Some(ways) = self.elses.last_mut() {
+                    ways.push(s.clone());
+                }
+                s.dead = true;
+            }
             StmtKind::Expr(e) => return self.expr(s, e),
             StmtKind::Contract(contract) => {
                 if contract.ensures && self.counts {
@@ -2425,6 +2435,20 @@ impl Walk<'_, '_> {
                     Some(otherwise) => self.expr(&mut other, otherwise)?,
                     None => Val::Nil,
                 };
+                let ways = vec![(std::mem::take(s), yes), (other, no)];
+                self.go_on(s, before, ways)?
+            }
+            Expr::IfAll(all, otherwise) => {
+                let before = s.facts.len();
+                let outside: HashSet<Rc<str>> = s.vars.keys().cloned().collect();
+                self.elses.push(Vec::new());
+                let yes = self.expr(s, all);
+                let ways = self.elses.pop().unwrap_or_default();
+                let yes = yes?;
+                let ways = ways.into_iter().map(|s| (s, Val::Nil)).collect();
+                let (mut other, _) = self.join(before, ways)?;
+                other.vars.retain(|name, _| outside.contains(name));
+                let no = self.expr(&mut other, otherwise)?;
                 let ways = vec![(std::mem::take(s), yes), (other, no)];
                 self.go_on(s, before, ways)?
             }

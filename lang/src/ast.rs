@@ -188,6 +188,11 @@ pub enum Expr {
     /// its body runs: a `return` in it gives this its value.
     Body(Block),
     If(Box<At<Expr>>, Block, Option<Box<At<Expr>>>),
+    /// An `if` that has an `else` and several conditions, of which some name
+    /// things. The first is an if in an if for each condition, which has a
+    /// [`StmtKind::ToElse`] where its condition is false: that goes on with
+    /// the second.
+    IfAll(Box<At<Expr>>, Box<At<Expr>>),
     While(Box<At<Expr>>, Rc<Block>),
     /// `while let pattern = value { ... }`: works out the value each time
     /// round, and ends the first time it does not fit the pattern.
@@ -849,6 +854,8 @@ pub enum StmtKind {
     Yield(At<Expr>),
     Break,
     Continue,
+    /// Go to the `else` of the [`Expr::IfAll`] around it.
+    ToElse,
     Expr(At<Expr>),
     /// A function's `requires` or `ensures`: it fails if that is not so.
     Contract(Box<Contract>),
@@ -1356,7 +1363,8 @@ pub fn walk_stmt<'a>(stmt: &'a Stmt, into_fns: bool, visit: &mut impl FnMut(Node
         | StmtKind::Test(..)
         | StmtKind::Fn(_)
         | StmtKind::Break
-        | StmtKind::Continue => {}
+        | StmtKind::Continue
+        | StmtKind::ToElse => {}
     }
 }
 
@@ -1404,7 +1412,12 @@ pub fn walk_expr<'a>(expr: &'a At<Expr>, into_fns: bool, visit: &mut impl FnMut(
             }
         }
         Expr::Unary(_, e) | Expr::Await(e) | Expr::Field(e, _) | Expr::Try(e) => go(e, visit),
-        Expr::Binary(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Range(a, b) | Expr::Index(a, b) => {
+        Expr::Binary(_, a, b)
+        | Expr::And(a, b)
+        | Expr::Or(a, b)
+        | Expr::Range(a, b)
+        | Expr::Index(a, b)
+        | Expr::IfAll(a, b) => {
             go(a, visit);
             go(b, visit);
         }

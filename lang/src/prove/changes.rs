@@ -207,6 +207,10 @@ fn note_given(expr: &Expr, given: &mut HashSet<*const Expr>) {
                 note_given(&otherwise.node, given);
             }
         }
+        Expr::IfAll(all, otherwise) => {
+            note_given(&all.node, given);
+            note_given(&otherwise.node, given);
+        }
         Expr::Call(callee, args, _) if matches!(callee.node, Expr::Case(_)) => {
             // Nothing after it can fail.
             if let [one] = &args.given[..] {

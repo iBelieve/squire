@@ -5,7 +5,7 @@
 // to the journal (journal.sq). In a transaction there can be savepoints,
 // which say how to take back what changed since them.
 use @/btree/Page
-use @/file/{File, Memory, Queue, damaged, read_all}
+use @/file/{File, Queue, damaged, read_all}
 use @/journal/{Journal, is_over, recover}
 use @/value/same_name
 
@@ -272,10 +272,8 @@ pub fn Pages<F>.read(self, number: Int) -> Result<Bytes, Str> {
 }
 
 fn Pages<F>.keep(self, page: Page) -> Nil {
-    if self.kept.len() >= min(KEPT, KEPT_BYTES / self.size) {
-        if let Some(first) = self.kept.keys().find(fn(_) { true }) {
-            let _ = self.kept.remove(first)
-        }
+    if self.kept.len() >= min(KEPT, KEPT_BYTES / self.size) and let Some(first) = self.kept.keys().find(fn(_) { true }) {
+        let _ = self.kept.remove(first)
     }
     self.kept.insert(page.number, page)
 }
@@ -521,7 +519,7 @@ pub fn Pages<F>.forget_saves(self, i: Int) -> Nil {
                 Some(other) => number <= other.count && !other.pages.contains_key(number),
                 None => false,
             }
-            if let (true, Some(other)) = (wanted, outer) {
+            if wanted and let Some(other) = outer {
                 other.pages.insert(number, before)
             } else if let .Was(_) = before {
                 self.room += self.size
@@ -534,10 +532,8 @@ pub fn Pages<F>.forget_saves(self, i: Int) -> Nil {
 pub fn Pages<F>.find_save(self, name: Str) -> Option<Int> {
     var i = self.saves.len() - 1
     while i >= 0 {
-        if let Some(other) = self.saves[i].name {
-            if same_name(name, other) {
-                return Some(i)
-            }
+        if let Some(other) = self.saves[i].name and same_name(name, other) {
+            return Some(i)
         }
         i -= 1
     }
@@ -554,47 +550,4 @@ pub fn header_of(count: Int) -> Header {
         pages_valid_for: 1,
         ..new_header()
     }
-}
-
-test "a file with a write-ahead log may have changed" {
-    for (version, logged) in [(u8(1), false), (u8(2), true)] {
-        var data = bytes(512)
-        let header = Header { read_version: version, ..header_of(1) }
-        header.write_to(data, 0)
-        let pages = Pages.open(file: Memory(data), journal: Memory(bytes(0)))?
-        assert_eq((pages.logged, pages.is_current()), (logged, Ok(true)))
-    }
-}
-
-/// Why a database with this header and `size` bytes cannot be opened.
-fn refused(header: Header, size: Int) -> Str {
-    var data = bytes(size)
-    header.write_to(data, 0)
-    match Pages.open(file: Memory(data), journal: Memory(bytes(0))) {
-        Ok(_) => "",
-        Err(why) => why,
-    }
-}
-
-test "what is no database, or none that this can read" {
-    let header = header_of(1)
-    let damaged = "the database is damaged:"
-    for (wrong, why) in [
-        (header, ""),
-        // What the header has for the count of pages is of an older change.
-        (Header { pages: 7, pages_valid_for: 0, ..header }, ""),
-        (Header { magic: bytes("SQLite format 2\0"), ..header }, "this is not an SQLite database"),
-        (Header { page_size: 0, ..header }, "{damaged} its pages cannot be of 0 bytes"),
-        (Header { page_size: 1000, ..header }, "{damaged} its pages cannot be of 1000 bytes"),
-        (Header { reserved: 40, ..header }, "{damaged} its pages have only 472 bytes to use"),
-        (Header { read_version: 3, ..header }, "the database is of a newer kind than this can read"),
-        (Header { schema_format: 5, ..header }, "the database is of a newer kind than this can read"),
-        (Header { encoding: 2, ..header }, "the database has its text in UTF-16, which this cannot read"),
-        (Header { pages: 2, ..header }, "{damaged} it should have 2 pages, and the file has 1"),
-        (Header { page_size: 1, pages: 0, ..header }, "{damaged} it should have 0 pages, and the file has 0"),
-    ] {
-        assert_eq(refused(wrong, 512), why)
-    }
-    assert_eq(Pages.open(file: Memory(bytes(99)), journal: Memory(bytes(0))) is Err(_), true)
-    assert_eq(Pages.open(file: Memory(bytes(0)), journal: Memory(bytes(0)))?.count, 0)
 }

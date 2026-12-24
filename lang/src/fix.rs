@@ -253,6 +253,13 @@ impl Code {
         })
     }
 
+    /// Whether what is before the newline at token `i` goes on after it: an
+    /// operator, or the `and` between the conditions of an `if` or a `while`.
+    fn goes_on(&self, i: usize) -> bool {
+        let before = (0..i).rev().find(|&i| !self.is(i, &Tok::Newline));
+        self.is(i, &Tok::Newline) && before.is_some_and(|i| !self.ends_value(i) || self.is_name(i, "and"))
+    }
+
     /// Where the value that ends with token `end` starts, or the call of the
     /// function or method named there: at `a` for the `f` of `a.b(1)?.f()`.
     fn start(&self, mut end: usize) -> Option<usize> {
@@ -383,9 +390,12 @@ fn unused_name(code: &Code, name: &str) -> Option<Edits> {
             open.map_or(0, |i| i + 1)..code.end(to + 1, |tok| *tok == Tok::Eof)?
         } else {
             // An arm, or a loop or an if with its blocks.
-            from..code.end(to + 1, |tok| {
-                matches!(tok, Tok::Comma | Tok::Newline | Tok::Semi | Tok::Eof)
-            })?
+            let ends = |tok: &Tok| matches!(tok, Tok::Comma | Tok::Newline | Tok::Semi | Tok::Eof);
+            let mut end = code.end(to + 1, ends)?;
+            while code.goes_on(end) {
+                end = code.end(end + 1, ends)?;
+            }
+            from..end
         };
         // A var that is only assigned has its name in other places too.
         if var && code.names(to..scope.end, name) {
@@ -762,6 +772,10 @@ mod tests {
             ("fn f(_x: Int, x: Int) -> Int { 1 }", "unused-name"),
             (
                 "fn f(_x: Int) { for x in [1] { print(\"{_x}\") } }",
+                "unused-name",
+            ),
+            (
+                "fn f(o: Option<Int>, _n: Int) -> Int { if let Some(n) = o and\n    _n > 3 { 1 } else { 0 } }",
                 "unused-name",
             ),
         ]);

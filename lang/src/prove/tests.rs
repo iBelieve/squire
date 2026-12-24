@@ -2112,3 +2112,42 @@ fn nothing_proved_fails() {
     assert!(proved * 10 > all, "{proved} of {all} proved");
     assert!(failures > programs * 2, "{failures} failures in {programs}");
 }
+
+/// What each condition of an if says is known in those after it and in the
+/// block, and nothing of it in the else.
+#[test]
+fn conditions_that_name_parts() {
+    let small = "fn small(n: Int) -> Int requires n >= 0 && n < 10 { n }\n";
+    let known = |code: &str| {
+        finds(
+            &format!("{small}{code}"),
+            &["small requires n >= 0 && n < 10"],
+            &[],
+        )
+    };
+    let open = |code: &str| {
+        finds(
+            &format!("{small}{code}"),
+            &[],
+            &["small requires n >= 0 && n < 10"],
+        )
+    };
+    known(
+        "fn f(x: Option<Int>, y: Int) -> Int { if y < 10 and let Some(n) = x and n < y && n >= 0 { small(n) } else { 0 } }",
+    );
+    known(
+        "fn f(x: Option<Int>, y: Int) -> Int { if let m = y - 1 and m > 0 && m < 5 and let Some(_) = x { small(y) } else { 0 } }",
+    );
+    known(
+        "fn f(x: Option<Int>, y: Int) -> Int { if y >= 0 && y < 10 { if let Some(n) = x and n > y { n } else { small(y) } } else { 0 } }",
+    );
+    open(
+        "fn f(x: Option<Int>, y: Int) -> Int { if let Some(n) = x and y >= 0 && y < 10 { n } else { small(y) } }",
+    );
+    open(
+        "fn f(x: Option<Int>, y: Int) -> Int { if let Some(n) = x and n >= 0 && y < 10 { small(n) } else { 0 } }",
+    );
+    known(
+        "fn f(xs: List<Int>) -> Int { var i = 0\nwhile let Some(x) = xs.get(i) and i < 9 { i += 1\nif x == 0 { return small(i) } }\n0 }",
+    );
+}

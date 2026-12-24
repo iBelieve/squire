@@ -266,11 +266,9 @@ fn Stack.take_segment(self, segment: Segment, source: U32, now: Int) {
     if segment.has(RST) {
         return
     }
-    if segment.flags & (SYN | ACK) == SYN {
-        if let Some(listener) = self.listeners.iter().find(fn(listener) { listener.port == segment.target }) {
-            self.call_in(listener, segment, source, now)
-            return
-        }
+    if segment.flags & (SYN | ACK) == SYN and let Some(listener) = self.listeners.iter().find(fn(listener) { listener.port == segment.target }) {
+        self.call_in(listener, segment, source, now)
+        return
     }
     self.refuse(segment, source, now)
 }

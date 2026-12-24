@@ -1,0 +1,100 @@
+// Tests of Iters that lend resources (lending.sq).
+use @/checks_test/all_answer
+use @/types/{INT, function}
+
+/// More of the prelude than the tests' own has.
+let ITERS = "fn Iter<T>.skip(self, _n: Int) -> Iter<T> {{ for await x in self {{ yield x }} }}; fn Iter<T>.zip<U>(self, other: List<U>) -> Iter<(T, U)> {{ for await x in self {{ yield (x, other[0]) }} }}"
+
+/// Code that has two Files in `xs`, two more in `ys`, and what takes some.
+fn with_files(code: Str) -> Str {
+    let lines = [
+        "resource File {{ n: Int }}",
+        "resource Folder {{ var files: List<File> }}",
+        "fn files() -> Iter<File> {{ yield File {{ n: 3 }} }}; {ITERS}",
+        "fn count(it: Iter<File>) -> Int {{ await it.count() }}",
+        "fn Folder.clear(self) {{ self.files = [] }}; fn Folder.names(self) -> Iter<Int> {{ for f in self.files {{ yield f.n }} }}",
+        code,
+    ]
+    lines.join("\n")
+}
+
+/// What the lines before that define.
+let START = "resource Folder; files: fn() -> Iter<File>; Iter.skip: fn<T>(Iter<T>, Int) -> Iter<T>; Iter.zip: fn<T, U>(Iter<T>, List<U>) -> Iter<(T, U)>; count: fn(Iter<File>) -> Int; Folder.clear: fn(Folder); Folder.names: fn(Folder) -> Iter<Int>"
+
+/// The same with `code` in a block, after `xs` and `ys`.
+fn with_lists(code: Str) -> Str { with_files("{{ let xs = [File {{ n: 1 }}, File {{ n: 2 }}]\nvar ys = [File {{ n: 3 }}]\nys.push(File {{ n: 4 }})\nprint(ys.len())\n{code} }}") }
+
+test "the Iter of a list lends its resources" {
+    let all = [
+        ("for f in xs.iter() {{ let _g = f }}", "10:22: f is lent to this function, which cannot keep it or give it away: take it with own f"),
+        ("for (_, f) in xs.iter().skip(1).enumerate() {{ let _g = f }}", "10:47: f is lent to this function, which cannot keep it or give it away: take it with own f"),
+        ("for _ in ys.iter() {{ let _ = ys.pop() }}", "10:33: ys[_] is lent to this loop, so it cannot be changed in it"),
+        ("for (_, _f) in [1].iter().zip(ys) {{ let _ = ys.pop() }}", "10:48: ys[_] is lent to this loop, so it cannot be changed in it"),
+        ("for _ in ys.iter().skip({{ let _ = ys.pop(); 1 }}) {{}}", "10:38: ys[_] is lent to this call, so it cannot be changed in it"),
+        ("let folder = Folder {{ files: xs }}\nfor _ in folder.files.iter() {{ folder.clear() }}", "11:39: folder.files[_] is lent to this loop, so folder cannot be passed to Folder.clear in it"),
+        ("let it = xs.iter()\nfor f in it {{ print(f.n) }}", "10:1: {kept_error("it")}"),
+        ("var zs = []\nlet it = zs.iter()\nfor f in it {{ print(f) }}\nzs.push(File {{ n: 5 }})", "11:1: {kept_error("it")}"),
+        ("let it = [File {{ n: 5 }}].iter()\nfor f in it {{ print(f.n) }}", "10:1: {kept_error("it")}"),
+        ("let it = xs.iter().map(fn(f) {{ f.n }})\nfor n in it {{ print(n) }}", "10:1: {kept_error("it")}"),
+        ("let folder = Folder {{ files: xs }}\nfor _ in folder.files.iter().map(fn(f) {{ f.n }}) {{ folder.clear() }}", "11:58: folder.files[_] is lent to this loop, so folder cannot be passed to Folder.clear in it"),
+        ("for _ in xs.iter().map(fn(f) {{ f.n }}) {{ drop(xs) }}", "10:41: xs[_] is lent to this loop, so it cannot be moved in it"),
+        ("let folder = Folder {{ files: xs }}\nfor _ in folder.names() {{ folder.clear() }}", "11:34: folder is lent to this loop, so folder cannot be passed to Folder.clear in it"),
+        ("let folder = Folder {{ files: xs }}\nfor _ in folder.names() {{ drop(folder) }}", "11:27: folder is lent to this loop, so it cannot be moved in it"),
+        ("print(await count(xs.iter()))", "10:13: count keeps the items of the Iter it takes, but this one only lends them"),
+        ("for (f, g) in files().zip(xs) {{ print(f.n + g.n) }}", "10:23: Iter.zip would make an Iter that lends some resources and gives others for good: loop over one of them, and use the other in the loop"),
+        ("print(xs.iter().to_list().len())", "10:17: Iter.to_list cannot take a resource that it is only lent (File): it would copy one, or keep one it is lent"),
+    ]
+    all_answer(all.iter().map(fn(one) { (with_lists(one.0), one.1) }).to_list())
+}
+
+test "a function lends what it is lent" {
+    let all = [
+        ("fn List<T>.later(self) -> Iter<T> {{ self.iter().skip(1) }}\nfn f(xs: List<File>) -> Int {{ xs.later().count() }}", "resource File; {START}; List.later: fn<T>(List<T>) -> Iter<T>; f: fn(List<File>) -> Int"),
+        ("fn List<T>.twice(self) -> Iter<(T, Int)> {{ for x in self {{ yield (x, 1); yield (x, 2) }} }}\nfn f(xs: List<File>) -> Int {{ xs.twice().count() }}", "resource File; {START}; List.twice: fn<T>(List<T>) -> Iter<(T, Int)>; f: fn(List<File>) -> Int"),
+        ("fn List<T>.also(self, own x: T) -> Iter<T> {{ yield x }}\nfn f(xs: List<File>) -> Int {{ xs.also(File {{ n: 1 }}).count() }}", "7:34: List.also cannot take a resource that it is only lent (File): on line 6, List.also takes or makes an Iter, so it cannot take a resource for good (T) (not yet): lend it one, without own"),
+        ("fn List<T>.made(self, f: sync fn(T) -> T) -> Iter<T> {{ for x in self {{ yield f(x) }} }}\nfn f(xs: List<File>) -> Int {{ xs.made(fn(f) {{ File {{ n: f.n }} }}).count() }}", "7:34: List.made cannot take a resource that it is only lent (File): on line 6, its Iter lends its items, so it can only yield what it is lent, not a resource of its own"),
+        ("fn either<T>(xs: List<T>, it: Iter<T>) -> Int {{ xs.len() + await it.count() }}\nfn f(xs: List<File>) -> Int {{ either(xs, files()) }}", "resource File; {START}; either: fn<T>(List<T>, Iter<T>) -> Int; f: fn(List<File>) -> Int"),
+        ("fn either<T>(xs: List<T>, it: Iter<T>) -> Iter<T> {{ for x in xs {{ yield x }}; for await x in it {{ yield x }} }}\nfn f(xs: List<File>) -> Int {{ either(xs, files()).count() }}", "7:31: either is lent some resources, and an Iter gives it others for good: it can only take one or the other"),
+        ("fn maybe<T>(x: Option<T>) -> Iter<T> {{ if let Some(y) = x {{ yield y }} }}\nfn f(x: Option<File>) -> Int {{ maybe(x).count() }}", "resource File; {START}; maybe: fn<T>(Option<T>) -> Iter<T>; f: fn(Option<File>) -> Int"),
+        ("fn f() -> Iter<Int> {{ let xs = [File {{ n: 1 }}]; xs.iter().map(fn(f) {{ f.n }}) }}", "6:49: the Iter it hands on uses resources that could end first: loop over it here, and yield its items"),
+        ("fn f(xs: List<File>) -> Iter<File> {{ xs.iter() }}", "6:38: the Iter it hands on uses resources that could end first: loop over it here, and yield its items"),
+        ("fn f(xs: List<File>) -> Iter<Int> {{ xs.iter().map(fn(f) {{ f.n }}) }}", "resource File; {START}; f: fn(List<File>) -> Iter<Int>"),
+        ("fn Iter<T>.on(self, f: sync fn() -> Bool) -> Iter<T> {{ self.filter(fn(_) {{ f() }}) }}", "resource File; {START}; Iter.on: fn<T>(Iter<T>, sync fn() -> Bool) -> Iter<T>"),
+        ("fn List<T>.mine<U>(self, it: Iter<U>, f: fn(U) -> T) -> Iter<T> {{ it.map(f) }}\nfn f(xs: List<File>) -> Int {{ xs.mine([1].iter(), fn(n) {{ File {{ n: n }} }}).count() }}", "7:34: List.mine cannot take a resource that it is only lent (File): on line 6, its Iter lends its items, but the one it hands on gives them for good"),
+    ]
+    all_answer(all.iter().map(fn(one) { (with_files(one.0), one.1) }).to_list())
+}
+
+/// The same with `code` in a loop, after a list `zs` that starts with `first` and gets a `more` each time round.
+fn with_later(first: Str, more: Str, code: Str) -> Str { with_files("fn go() {{ var zs = [{first}]\nfor i in 0..2 {{ {code}\nzs.push({more}) }} }}") }
+
+test "what turns out to be a resource later was lent too" {
+    let file = "File {{ n: i }}"
+    let some = "Some({file})"
+    let kept = "z is lent to this function, which cannot keep it or give it away: take it with own z"
+    let mixed = "Iter.zip would make an Iter that lends some resources and gives others for good: loop over one of them, and use the other in the loop"
+    let fine = with_later(first: "", more: "i", code: "for (a, _) in [1].iter().zip(zs) {{ let _ = zs.pop(); print(a) }}")
+    all_answer([
+        (with_later(first: "", more: file, code: "for (_, _z) in files().zip(zs) {{}}"), "7:40: {mixed}"),
+        (with_later(first: "None", more: some, code: "for z in zs.iter() {{ let _k = z }}"), "7:38: {kept}"),
+        (with_later(first: "None", more: some, code: "for z in zs {{ let _k = z }}"), "7:31: {kept}"),
+        (with_later(first: "", more: file, code: "for z in zs {{ let _k = z }}"), "7:31: {kept}"),
+        (with_later(first: "(None, 1)", more: "({some}, 1)", code: "for z in zs {{ let _k = z.0 }}"), "7:31: a resource cannot be moved out of its field (.0): lend it, like x.0.f()"),
+        (with_later(first: "", more: file, code: "for (_, _z) in [1].iter().zip(zs) {{ let _ = zs.pop() }}"), "7:64: zs[_] is lent to this loop, so it cannot be changed in it"),
+        (fine, "resource File; {START}; go: fn()"),
+    ])
+}
+
+test "code that is lent some and makes others" {
+    all_answer([
+        (with_files("fn both<T>(a: Iter<T>, b: Iter<T>) -> Int {{ await a.count() + await b.count() }}\nfn f(xs: List<File>) -> Int {{ both(a: xs.iter(), b: files()) }}"), "7:31: both is lent some resources, and an Iter gives it others for good: it can only take one or the other"),
+        (with_files("fn List<T>.temps(self) -> Iter<File> {{ for _ in self {{ yield File {{ n: 7 }} }} }}\nfn f(xs: List<File>) -> Int {{ xs.temps().count() }}"), "resource File; {START}; List.temps: fn<T>(List<T>) -> Iter<File>; f: fn(List<File>) -> Int"),
+        (with_files("fn walk(ds: List<Folder>) -> Iter<Int> {{ for d in ds {{ yield d.files.len() }} }}\nfn f(ds: List<Folder>) {{ for _ in walk(ds) {{ ds[0].clear() }} }}"), "7:52: ds is lent to this loop, so ds[_] cannot be passed to Folder.clear in it"),
+    ])
+}
+
+test "which functions use Iters" {
+    let items = Ty.Iter { item: INT, eff: .Suspends }
+    let types = [function([items], ret: .Nil), function([INT], ret: items), function([INT], ret: .Nil), items]
+    assert_eq(types.iter().map(fn(ty) { ty.uses_iter() }).to_list(), [true, true, false, false])
+}

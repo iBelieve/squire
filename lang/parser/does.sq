@@ -929,6 +929,10 @@ fn Walk.flow(self, expr: Expr, kind: ExprKind, node: Int) -> Things {
             let value = self.block(then)
             match otherwise { Some(other) => value.and(self.expr(other)), None => value }
         }
+        .IfAll { all, otherwise } => {
+            let value = self.expr(all)
+            value.and(self.expr(otherwise))
+        }
         .While { cond, body } => {
             let _ = self.expr(cond)
             let _ = self.block(body)

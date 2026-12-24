@@ -423,6 +423,7 @@ fn Writer.stmt(self, kind: StmtKind) {
         }
         .Break => self.put(11),
         .Continue => self.put(12),
+        .ToElse => self.put(17),
         .Test { name, at, body } => {
             self.put(13)
             self.text(name)
@@ -556,7 +557,7 @@ fn Writer.function(self, def: Function) {
     self.optional_type(def.receiver)
     self.generics(def.generics)
     self.count(def.params.len())
-    for Param { name, ty, owned, default } in def.params {
+    for Param { name, ty, owned, default, .. } in def.params {
         self.text(name)
         self.optional_type(ty)
         self.flag(owned)
@@ -848,6 +849,11 @@ pub fn Writer.expr(self, expr: Expr) {
         .Body(stmts) => {
             self.put(30)
             self.stmts(stmts)
+        }
+        .IfAll { all, otherwise } => {
+            self.put(31)
+            self.expr(all)
+            self.expr(otherwise)
         }
     }
 }

@@ -132,6 +132,11 @@ fn Checker.not_a_value(self, name: Str) -> Str {
     "{name} is not defined{self.as_a_case(name)}"
 }
 
+/// Why the program has no function `name`, if one of its fakes does.
+pub fn Checker.left_to_tests(self, name: Str) -> Option<Str> {
+    if self.left_out.contains(name) { Some("{name} is a fake's, so only tests can call it: a function that does goes in the file with the tests, like main_test.sq for main.sq") } else { None }
+}
+
 /// The static functions of the type `name`: `new` for `Counter.new`.
 fn Checker.statics_of(self, name: Str) -> List<Str> {
     let all = self.known.globals.iter().filter(fn(g) { g.1.is_static && g.0.starts_with("{name}.") })
@@ -152,7 +157,7 @@ pub fn Checker.use_global(self, name: Str) {
 /// Fail if the method `f` is another file's own.
 pub fn Checker.visible(self, f: Str) -> Result<Nil, Str> {
     match self.private.get(f) {
-        Some((from, to)) if self.at.line < from || self.at.line >= to => Err("{f} is private to the file it is in: mark it pub there to call it here"),
+        Some(files) if !files.iter().any(fn(lines) { self.at.line >= lines.0 && self.at.line < lines.1 }) => Err("{f} is private to the file it is in: mark it pub there to call it here"),
         _ => Ok(nil),
     }
 }

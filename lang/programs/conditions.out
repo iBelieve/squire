@@ -1,0 +1,97 @@
+big 5 no no
+3 -1 1
+-1 -1 -1
+found 5
+0 15 0
+say 1
+say 0
+not all
+true false true false
+10 13
+nine in in out nine out
+---
+[1, 2, 4] [1] [] [1, 2]
+5 2
+4 2
+2 1 0
+6 -1
+304 0
+---
+both a b
+closing b
+closing a
+closing outer
+yes
+closing b
+closing a
+else outer
+closing outer
+no
+closing a
+else outer
+closing outer
+no
+closing a
+else outer
+closing outer
+no
+else outer
+closing outer
+no
+got mine
+closing mine
+closing mine
+got new
+closing new
+closing l
+closing k
+large kept k
+round r0
+closing r0
+closing r1
+round r2
+closing r2
+3
+round r0
+closing r0
+closing r1
+2
+closing r0
+0
+lent small small
+closing lent
+---
+both f2 f1
+closing f1
+closing f2
+closing kept
+f2
+closing f2
+else kept
+closing kept
+none
+closing f1
+else kept
+closing kept
+none
+else kept
+closing kept
+none
+2 0 2 0 0
+round f3
+closing f3
+round f2
+closing f2
+closing f1
+1
+none
+none
+half 2
+---
+19
+closing a
+closing b
+a none none
+wide 2 - 2  - 0 - 0 
+2 0
+error: division by zero

@@ -15,7 +15,7 @@ use crate::dupes;
 use crate::fix::Fix;
 use crate::lexer::{Pos, SyntaxError};
 use crate::package::{Source, Wrong};
-use crate::prove::{Proofs, Which};
+use crate::prove::Proofs;
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::rc::Rc;
@@ -212,22 +212,25 @@ pub fn checked_program(source: impl Into<Source>, prove: bool) -> Result<Checked
     }
     let mut blocks = vec![prelude.block, program];
     let mistakes = match prove {
-        true => mistakes(&crate::compile::proofs(
-            &checker,
-            &blocks,
-            &public(&blocks[1]),
-            Which::Contracts,
-        )),
+        true => crate::prove::errors(&source, &checker, &blocks, public(&blocks[1])),
         false => Vec::new(),
     };
-    let program = blocks.pop().expect("the program");
-    Ok(Checked {
-        source: read.text,
-        program: source.own_code(program),
+    let program = source.own_code(blocks.pop().expect("the program"));
+    let mut checked = Checked {
         todos: with_todos(Vec::new(), &checker),
+        source: read.text,
+        program,
+        with_tests: None,
         mistakes,
         checker,
-    })
+    };
+    if source.leaves_out_tests() {
+        checked.add_tests(checked_program(source.for_tests(), prove)?);
+    } else if source.is_library() {
+        let found = crate::only_tests::found(&source, &checked.source, &checked.program, &[], &[]);
+        checked.mistakes.extend(found);
+    }
+    Ok(checked)
 }
 
 /// The names of the functions that a program, or a library, marks `pub`.
@@ -259,21 +262,39 @@ pub struct Checked {
     /// The text the code was parsed from.
     pub source: String,
     pub program: Block,
+    /// Both with its fakes and its files of tests, if it has any.
+    pub with_tests: Option<(String, Block)>,
     /// The `todo()`s in it, which are no error outside CI.
     pub todos: Vec<Diagnostic>,
-    /// The contracts in it that are never true somewhere, if asked for.
+    /// What is in it that only tests use, and the contracts that are never
+    /// true somewhere, if asked for.
     pub mistakes: Vec<Diagnostic>,
     /// What checked it, which knows its types.
     pub checker: Checker,
 }
 
 impl Checked {
-    /// Every error in it: its `todo()`s, its contracts that are never true
-    /// and its repeats, in line order.
+    /// Add what checking the same code with its tests found.
+    pub(crate) fn add_tests(&mut self, tests: Checked) {
+        self.todos = tests.todos;
+        for one in tests.mistakes {
+            if !self.mistakes.contains(&one) {
+                self.mistakes.push(one);
+            }
+        }
+        self.with_tests = Some((tests.source, tests.program));
+    }
+
+    /// Every error in it: its `todo()`s, its [`mistakes`](Self::mistakes) and
+    /// its repeats, in line order.
     pub fn diagnostics(&self) -> Vec<Diagnostic> {
         let mut found = self.todos.clone();
         found.extend(self.mistakes.clone());
-        found.extend(dupes::diagnostics(&self.source, &self.program));
+        let (source, program) = match &self.with_tests {
+            Some((source, program)) => (source, program),
+            None => (&self.source, &self.program),
+        };
+        found.extend(dupes::diagnostics(source, program));
         found.sort_by_key(|d| (d.line, d.col));
         found
     }
@@ -527,6 +548,7 @@ static CODES: &[Code] = &[
             "a comptime for goes over",
             "which has no fields: only a record's or a class's",
             "is the field that comptime for gives here",
+            "is a number known as the program is built here",
             "inside a comptime for is not of a loop",
             "so its calls here were checked as",
         ],
@@ -741,6 +763,25 @@ static CODES: &[Code] = &[
             "the interface gives",
             "the interface lends",
             "but the interface has it as",
+        ],
+    },
+    Code {
+        name: "test-only",
+        title: "a function only tests call, in the program's code",
+        explain: "What only tests need is no part of the program. The tests of url.sq can be in url_test.sq\n\
+                  beside it (main_test.sq for main.sq, lib_test.sq for lib.sq), which has every name that\n\
+                  url.sq has, and is left out of builds: functions, types and lets that tests share go\n\
+                  there, and can call what a fake has. Only other files of tests can use what is in one,\n\
+                  such as a setup_test.sq that several of them share. So a function elsewhere that tests\n\
+                  call and nothing else does is an error: move it, with the tests that call it. (Not a\n\
+                  library's pub functions: they are for who uses it.)\n\n\
+                  use @/setup_test/evening          // in main_test.sq\n\
+                  test \"it is late\" { evening(); assert(is_late(), \"late\") }",
+        patterns: &[
+            "only tests call",
+            "is only for tests, so",
+            "so only tests can call it",
+            "only tests use",
         ],
     },
     Code {
@@ -1098,7 +1139,8 @@ static CODES: &[Code] = &[
         name: "pattern-always-fits",
         title: "an if let, a let ... else or an is whose pattern always fits",
         explain: "if let, let ... else and is are for a pattern that some values do not fit. A name, or a\n\
-                  tuple or a record of names, fits them all: use a plain let, or leave the is out.\n\n\
+                  tuple or a record of names, fits them all: use a plain let, or leave the is out. It can\n\
+                  still name a value for a condition after it: if let n = f() and n > 3 { ... }.\n\n\
                   let Some(port) = parse_port(text) else { return Err(\"a bad port\") }",
         patterns: &["so there is no else to go to", "so this is always true"],
     },
