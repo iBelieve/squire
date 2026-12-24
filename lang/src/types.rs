@@ -278,6 +278,14 @@ impl Ty {
         Ty::Lent(Rc::new(ty.given()))
     }
 
+    /// The type, if it is lent as a whole, without saying so.
+    pub fn unlent(self) -> Ty {
+        match self {
+            Ty::Lent(ty) => (*ty).clone(),
+            ty => ty,
+        }
+    }
+
     /// The type without what it says is lent.
     pub fn given(&self) -> Ty {
         match self {

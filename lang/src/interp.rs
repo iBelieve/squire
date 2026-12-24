@@ -1931,7 +1931,11 @@ impl Interp {
             }
             Expr::Index(base, index) => {
                 let held = self.expr(base, env).await?;
-                let index = self.expr(index, env).await?;
+                let index = match self.expr(index, env).await {
+                    Ok(index) => index,
+                    Err(flow) if stays(base) => return Err(flow),
+                    Err(flow) => return Err(self.abandon(flow, vec![held])),
+                };
                 let value = match held.seen() {
                     map @ Value::Object(_) => self.call_method("Map.at", vec![map, index]).await?,
                     list => self.item_now(&list, &index)?,

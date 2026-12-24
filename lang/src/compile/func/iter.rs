@@ -496,7 +496,7 @@ impl FnGen {
             Ok(())
         })?;
         self.block(c, &consumer.body)?;
-        let ty = self.block_ty(&consumer.body);
+        let ty = self.block_ty(c, &consumer.body);
         self.discard(c, &ty)?;
         self.close_frame(c)
     }

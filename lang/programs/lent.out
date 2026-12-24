@@ -1,0 +1,110 @@
+a and bb
+bb is 1
+bb
+none
+a
+all: a
+all: bb
+while: a
+while: bb
+Ok(3)
+Err("no file 5")
+true
+10
+desk done
+closing a
+closing bb
+---
+closing b
+cleared
+still a
+closing a
+after in_let
+closing new
+cleared
+still c
+closing c
+after the match
+cleared
+still new
+closing new
+after the loop
+closing d
+cleared
+closing new
+still new
+after the statement
+cleared
+closing new
+Err("stopped at new")
+cleared
+closing new
+Err("? at new")
+closing new
+---
+b
+d 4
+b c
+d 4
+b
+d
+b
+e c
+closing a
+closing b
+closing c
+done
+closing d
+closing e
+---
+a
+a
+a
+closing a
+["read a", "changed"]
+end
+closing new
+---
+bad good
+closing bad
+error: assert: cannot close bad
+---
+Ok(3) Err("\"x\" is not an Int")
+in an argument
+closing a
+closing bb
+closing ccc
+filled
+Ok(2) Err("\"x\" is not an Int")
+in an index
+closing a
+closing bb
+closing ccc
+filled
+1 10
+in an arm
+closing a
+closing bb
+closing ccc
+filled
+Ok(4) Err("\"x\" is not an Int")
+in a block
+closing a
+closing bb
+closing ccc
+filled
+22
+in loops
+closing a
+closing bb
+closing ccc
+filled
+2
+in a loop over it
+closing a
+closing bb
+closing ccc
+filled
+closing a
+closing bb
+closing ccc

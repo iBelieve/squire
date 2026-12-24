@@ -66,7 +66,7 @@ mod suspend;
 mod wit;
 mod wit_stream;
 
-use crate::ast::{Block, Callee, Expr, FnDef, Holds, Mutable, Stmt, StmtKind, TypeBody, TypeExpr, UnOp};
+use crate::ast::{At, Block, Callee, Expr, FnDef, Holds, Mutable, Stmt, StmtKind, TypeBody, TypeExpr, UnOp};
 use crate::check::{Body, Checker, replace_params};
 use crate::prove::Proofs;
 use crate::types::{Eff, Ty, Width};
@@ -1268,6 +1268,9 @@ impl<'a> Compiler<'a> {
 
     /// The struct (or for an enum, the tag struct) of a record or enum.
     pub fn lower(&mut self, ty: &Ty) -> Lowered {
+        if ty.has_lent() {
+            return self.lower_lent(ty);
+        }
         let erased = ty.erased();
         let ty = &erased;
         if let Some(lowered) = self.types.get(ty) {
@@ -1432,6 +1435,74 @@ impl<'a> Compiler<'a> {
         };
         self.types.insert(ty.clone(), lowered.clone());
         lowered
+    }
+
+    /// [`Self::lower`], for a type that says what in it is lent: the same
+    /// data, where the types of the parts say it too.
+    fn lower_lent(&mut self, ty: &Ty) -> Lowered {
+        let lowered = self.lower(&ty.erased());
+        // One resource, or list of them, is lent as a whole.
+        let inner = match ty {
+            Ty::Lent(ty) if matches!(**ty, Ty::List(_)) || self.checker.is_resource(ty) => return lowered,
+            Ty::Lent(ty) => ty,
+            ty => ty,
+        };
+        let part = |part: Ty| match ty {
+            Ty::Lent(_) if self.checker.affine(&part) => Ty::lent(&part),
+            _ => part,
+        };
+        let body = match inner {
+            Ty::Named(name, args) => {
+                let info = self.checker.type_info(name).expect("a known type");
+                Some((&info.body, args))
+            }
+            _ => None,
+        };
+        let of = |ty: &Ty, args: &[Ty]| part(self.checker.plain(&replace_params(ty, args)));
+        match (lowered, inner, body) {
+            (Lowered::Record { ty, fields }, Ty::Tuple(parts), _) => Lowered::Record {
+                ty,
+                fields: (fields.into_iter().zip(parts.iter()))
+                    .map(|((name, _), ty)| (name, part(ty.clone())))
+                    .collect(),
+            },
+            (Lowered::Record { ty, .. }, _, Some((Body::Record(fields), args))) => Lowered::Record {
+                ty,
+                fields: fields.iter().map(|(name, ty)| (name.clone(), of(ty, args))).collect(),
+            },
+            (Lowered::Enum { base, cases }, _, Some((Body::Enum(declared), args))) => Lowered::Enum {
+                base,
+                cases: (cases.into_iter().zip(declared))
+                    .map(|((name, body), (_, holds))| {
+                        let body = body.map(|body| CaseBody {
+                            ty: body.ty,
+                            holds: holds.map(|ty| of(ty, args)),
+                        });
+                        (name, body)
+                    })
+                    .collect(),
+            },
+            (lowered, ..) => lowered,
+        }
+    }
+
+    /// Note, in the type arguments `types` of a call of the function `name`
+    /// with `args`, those that stand for what the call is lent, although the
+    /// parameter is `own`: dropping it there ends that use.
+    pub fn lend_args(&self, name: &str, args: &[&At<Expr>], types: &mut [Ty]) {
+        let Ty::Fn(params, ..) = &self.checker.globals()[name].scheme.ty else {
+            return;
+        };
+        for ((param, own), arg) in params.iter().zip(func::owns(&self.fns[name])).zip(args) {
+            if !own || !arg.is_lent() {
+                continue;
+            }
+            for (i, ty) in types.iter_mut().enumerate() {
+                if param.has_param(i as u32) && self.checker.affine(ty) {
+                    *ty = Ty::lent(ty);
+                }
+            }
+        }
     }
 
     /// A function type's closure struct and code type.

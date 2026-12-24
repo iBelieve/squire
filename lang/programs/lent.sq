@@ -100,3 +100,180 @@ fn early(stop: Bool) -> Result<Str, Str> {
 }
 print(early(true))
 print(early(false))
+---
+// Generic functions work on what is lent as on what they own.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+record Pair { a: File, b: Int }
+resource Desk { var top: Option<File>, var files: List<File>, pair: Pair }
+fn file(name: Str) -> File { File { name: name } }
+let desk = Desk { top: Some(file("a")), files: [file("b"), file("c")], pair: Pair { a: file("d"), b: 4 } }
+let spare = Desk { top: None, files: [], pair: Pair { a: file("e"), b: 5 } }
+fn Desk.first(self) -> lent Option<File> { if self.files.len() > 0 { Some(self.files[0]) } else { None } }
+fn Desk.found(self) -> lent Result<File, Str> { self.first().ok_or("empty") }
+fn Desk.pair(self) -> lent Pair { self.pair }
+fn Desk.both(self) -> lent (File, File) { (self.files[0], self.files[1]) }
+fn first_or<T>(own a: Option<T>, own b: T) -> T { match a { Some(x) => x, None => b } }
+fn keep<T>(own x: T) -> T {
+    var held = Some(x)
+    let got = take(held)
+    match got { Some(it) => it, None => { assert(false, "gone"); todo() } }
+}
+fn swallow<T>(own _x: T) -> Nil {}
+fn twice<T>(own a: T, own b: T) -> (T, T) { (b, a) }
+match desk.found() { Ok(f) => print(f.name), Err(e) => print(e) }
+print(desk.pair().a.name, desk.pair().b)
+fn show() {
+    if true {
+        let (one, two) = desk.both()
+        print(one.name, two.name)
+    }
+    let Pair { a, b } = desk.pair()
+    print(a.name, b)
+}
+show()
+print(first_or(desk.first(), spare.pair.a).name)
+print(first_or(spare.first(), desk.pair.a).name)
+print(keep(desk.first()).expect("one").name)
+swallow(desk.first())
+swallow(desk.pair())
+fn turned() -> Str {
+    let (one, two) = twice(a: desk.files[1], b: spare.pair.a)
+    "{one.name} {two.name}"
+}
+print(turned())
+// All that was lent is back: they drop at once.
+fn Desk.clear(self) {
+    self.top = None
+    self.files = []
+}
+desk.clear()
+print("done")
+---
+// What a call is passed as a function, a trait's method, and tasks.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+trait Holder { fn held(self) -> lent File }
+resource Box { var file: File }
+impl Holder for Box { fn held(self) -> lent File { self.file } }
+fn name<T: Holder>(x: T) -> Str { x.held().name }
+fn with(b: Box, pick: fn(Box) -> lent File) -> Str { (await pick(b)).name }
+fn Box.held_later(self) -> lent File {
+    await yield_now()
+    self.file
+}
+let box = Box { file: File { name: "a" } }
+fn Box.change(self) { self.file = File { name: "new" } }
+print(name(box))
+print(with(box, Box.held))
+print(with(box, fn(b) { b.file }))
+fn read() -> Str {
+    let file = await box.held_later()
+    await yield_now()
+    await yield_now()
+    "read {file.name}"
+}
+fn change() -> Str {
+    await yield_now()
+    box.change()
+    "changed"
+}
+print(await at_once([read, change]))
+print("end")
+---
+// A failure while something is lent, and one as it ends.
+resource File { name: Str }
+fn File.drop(self) {
+    print("closing {self.name}")
+    assert(self.name != "bad", "cannot close {self.name}")
+}
+resource Desk { var file: File, var other: File }
+let desk = Desk { file: File { name: "bad" }, other: File { name: "good" } }
+fn Desk.put(self) { self.file = File { name: "new" } }
+fn put() { desk.put() }
+fn at() -> lent File { desk.file }
+fn other() -> lent File { desk.other }
+fn use_them() {
+    let a = at()
+    let b = other()
+    put()
+    print(a.name, b.name)
+}
+use_them()
+print("not here")
+---
+// Leaving early ends what is lent, however code leaves.
+resource File { name: Str, size: Int }
+fn File.drop(self) { print("closing {self.name}") }
+resource Desk { var files: List<File> }
+let desk = Desk { files: [] }
+fn Desk.fill(self) { self.files = ["a", "bb", "ccc"].iter().map(fn(n) { File { name: n, size: n.byte_len() } }).to_list() }
+fn Desk.get(self, size: Int) -> lent Result<File, Str> {
+    for file in self.files {
+        if file.size == size { return Ok(file) }
+    }
+    Err("none of size {size}")
+}
+fn Desk.all(self) -> lent List<File> { self.files }
+fn number(text: Str) -> Result<Int, Str> { text.parse_int() }
+fn File.longer(self, by: Int) -> Int { self.size + by }
+/// Fills it again: what was there drops at once, if nothing uses it.
+fn check(what: Str) {
+    print(what)
+    desk.fill()
+    print("filled")
+}
+fn in_argument(text: Str) -> Result<Int, Str> { Ok(desk.get(2)?.longer(number(text)?)) }
+fn in_index(text: Str) -> Result<Int, Str> { Ok(desk.all()[number(text)?].size) }
+fn in_arm(stop: Bool) -> Int {
+    match desk.get(1) {
+        Ok(file) => {
+            if stop { return file.size }
+            10
+        }
+        Err(_) => 0
+    }
+}
+fn in_block(text: Str) -> Result<Int, Str> {
+    let file = desk.get(3)?
+    let n = number(text)?
+    Ok(file.size + n)
+}
+fn in_loops() -> Int {
+    var total = 0
+    var size = 0
+    while let Ok(file) = desk.get(size + 1) {
+        size += 1
+        if size == 1 { continue }
+        total += file.size
+        if size == 2 { break }
+    }
+    for wanted in 1..5 {
+        let Ok(file) = desk.get(wanted) else { return total }
+        if file.size == 2 { continue }
+        for other in desk.files {
+            if other.size == file.size { break }
+            total += 10
+        }
+    }
+    total
+}
+fn in_a_loop_over_it() -> Int {
+    for file in desk.all() {
+        if file.size == 2 { return file.size }
+    }
+    0
+}
+desk.fill()
+print(in_argument("1"), in_argument("x"))
+check("in an argument")
+print(in_index("1"), in_index("x"))
+check("in an index")
+print(in_arm(true), in_arm(false))
+check("in an arm")
+print(in_block("1"), in_block("x"))
+check("in a block")
+print(in_loops())
+check("in loops")
+print(in_a_loop_over_it())
+check("in a loop over it")
