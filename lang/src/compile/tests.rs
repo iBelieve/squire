@@ -20,6 +20,8 @@ fn interpret(source: &str) -> Run {
         return (Vec::new(), Some(format!("type error: {e}")));
     }
     interp.set_constants(checker.built.clone());
+    // Strings as long as they can be take more than a REPL's input may.
+    interp.max_steps = 1_000_000_000;
     interp.hoist_globals(&prelude.block);
     let error = interp.run_program(&program.block).err();
     (interp.output.take(), error)
@@ -1074,6 +1076,29 @@ fn programs_run_the_same_both_ways() {
         failures.len(),
         failures.join("\n\n")
     );
+}
+
+/// What the interpreter has no memory for: its lists take 16 bytes an item.
+#[test]
+fn lists_hold_so_much_and_no_more() {
+    let full = "var xs = [false].repeat(268435456)\nprint(xs.len())\n";
+    for (code, error) in [
+        (
+            "xs.push(true)",
+            "push: lists and strings can hold at most 268435456 items",
+        ),
+        (
+            "xs.insert(5, true)",
+            "insert: lists and strings can hold at most 268435456 items",
+        ),
+        (
+            "print((xs + [true]).len())",
+            "lists can hold at most 268435456 items",
+        ),
+    ] {
+        let run = compiled(&format!("{full}{code}"));
+        assert_eq!(run, (vec!["268435456".into()], Some(error.into())), "{code}");
+    }
 }
 
 /// Keys picked to have one hash, so many that a Map would take minutes if
@@ -3507,7 +3532,7 @@ fn a_named_function_is_called_as_itself_in_a_loop() {
 #[test]
 fn a_message_is_made_only_where_it_is_used() {
     // Making this one fails, so that it was made shows.
-    let start = "fn long() -> Str { bytes(1_000_000).utf8().ok_or(\"\").expect(\"\") }\n\
+    let start = "fn long() -> Str { bytes(200_000_000).utf8().ok_or(\"\").expect(\"\") }\n\
         fn found(n: Int) -> Option<Int> { if n > 0 { Some(n) } else { None } }\n";
     let program = |code: &str| {
         format!(

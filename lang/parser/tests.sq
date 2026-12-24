@@ -333,7 +333,7 @@ test "what is wrong with a type" {
         ("record P le {{ x: U8 at y }}", "1:24: expected a byte's number, found y"),
         ("record P le {{ x: Bytes at 5 }}", "1:29: expected where x ends, like at 5..21, found }}"),
         ("record P le {{ x: Bytes at 5..5 }}", "1:32: x has no bytes: its range is empty"),
-        ("record P le {{ x: U8 at 9999999 }}", "1:32: x ends past 1048576, the most Bytes can hold"),
+        ("record P le {{ x: U8 at 999999999 }}", "1:34: x ends past 268435456, the most Bytes can hold"),
         ("record P le {{ x: U32 at 0, y: U8 at 3 }}", "1:39: y (bytes 3..4) overlaps x (bytes 0..4)"),
         ("record P<T, T> {{ x: T }}", "1:14: two type parameters named T"),
         ("record P<T: 5> {{ x: T }}", "1:13: expected a name, found 5"),

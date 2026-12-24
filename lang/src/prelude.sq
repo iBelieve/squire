@@ -52,6 +52,8 @@ fn List<T>.repeat(self, n: Int) -> List<T> {
     if n == 0 {
         return []
     }
+    // Now, not once it has made most of them.
+    assert(self.len() == 0 || n <= 268435456 / self.len(), "lists can hold at most 268435456 items")
     // Twice the half: + copies many items at a time, which push does not.
     let half = self.repeat(n / 2)
     let twice = half + half
@@ -519,7 +521,7 @@ fn Map<K, V>.rebuild(self) -> Nil {
         return
     }
     var table = [0, 0, 0, 0, 0, 0, 0, 0]
-    // A list holds at most 1048576 items.
+    // A place in it has 20 bits (see search).
     while table.len() < self.count * 2 && table.len() < 1048576 {
         table = table + table
     }

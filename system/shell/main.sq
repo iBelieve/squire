@@ -415,11 +415,11 @@ fn Shell.storage_lines(self, verb: Str, args: List<Str>) -> Result<List<Str>, St
         "versions" => versions(self.place, args),
         "revert" => revert(self.place, args),
         "run" => {
-            let (program, line) = run_component(self.place, args)?
+            let (program, line) = (await run_component(self.place, args))?
             self.program = Some(program)
             Ok([line])
         }
-        "spawn" => spawn(self.place, args),
+        "spawn" => await spawn(self.place, args),
         "squire" => if args.len() == 0 { self.start_repl() } else { build(self.place, args) },
         _ => self.unknown(verb),
     }

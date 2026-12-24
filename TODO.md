@@ -42,7 +42,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 - Read and write a part of a file. It is all or nothing now, so changing one byte of a large file saves all of it again. `sftp` needs it too, to read a file over 1 MiB out of order or change a part of it.
 - Save the contents of large files without the journal. They go to the disk twice now, but nothing uses them before the last step, so only that has to be in it.
-- Run components larger than 1 MiB from the disk. The shell reads them whole, because the launcher takes a component as Bytes.
+- Save what `squire build` makes in the shell if it is more than 1 MiB, by giving the store a stream.
+- Run components larger than 4 MiB from the disk. The kernel's compiler has memory for about that much code, and the shell reads them whole, because the launcher takes a component as Bytes.
 - Erase files in the trash early when the disk is full. Until their 30 days are over, deleting files does not free any space, unless not even a block is left.
 - Keep files in the trash when the clock is wrong for a while. If it was behind when a file was deleted, or is ahead later, the file looks older than 30 days and is erased.
 - Let a stream of an old version finish when a save drops that version meanwhile. It ends with an error now.
@@ -73,7 +74,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Virtual tables, and tables with generated columns.
 - The functions for dates, JSON and windows, and `printf` and `random`.
 - Text in UTF-16. Such databases are refused.
-- Read a value larger than 1 MiB, the most that Bytes can hold.
+- Read a value larger than 4 MiB. An app has 64 MiB of memory for all its values, and a function of a value can need several times its size.
 - Sort, group, and tell apart for `DISTINCT` or `UNION`, more rows than fit in 16 MiB of memory: about 50,000 small ones. The rows of a query that is read more than once have to fit there too. More is an error, unless a `LIMIT` leaves few.
 - Allow expressions of 1000 levels, as SQLite does. It is 200 now.
 - Text that is not UTF-8, which SQLite lets through. It gives an error, because the language's Str cannot hold it.
@@ -147,6 +148,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
 - Use `repeat`, and `use` lists over several lines, in `lang/parser`.
 - Make a new seed (`tools/seed.sh`) once Maps with bounded searches are on master. The compiler's own Maps, compiled into `lang/parser/seed.wasm`, still slow down with keys picked to have one hash.
+- Let a Map hold more than 600,000 keys. Its table and its tree number them with 20 bits.
+- Send the compiler's tokens and trees as one list, not in parts (`PART` in `lang/parser/wire.sq`), and take source files over 1 MiB (`LONGEST` in `lang/src/front.rs`), once the seed is made by a compiler whose lists can be longer than 1,048,576 items.
 - Let a Map have keys that hold lists, and let code change a Set or a list of a field through a name of its own. The checker in `lang/parser` joins names into text for the first, and writes the whole path for the second.
 - Let a `provide` block take a class or a resource from a module, not only records and enums, so that a service's handles and their functions can be in files of their own.
 - Let `.Red` get its enum from what comes after it, as in `.Red == color`, `assert_eq(.Red, color)` or `[.Red, Color.Green]`. Today the first one has to be `Color.Red`.

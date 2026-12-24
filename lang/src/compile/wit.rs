@@ -807,8 +807,8 @@ impl<'d> Glue<'d> {
             field_index: 0,
         });
         f.emit(I::LocalSet(len));
-        // Lists hold at most 2^20 items, so this fits unless an item is
-        // over 4 KiB.
+        // A list of 2^28 items, the most, only fits if each takes less than
+        // 16 bytes.
         f.emit(I::LocalGet(len));
         f.emit(I::I64ExtendI32U);
         f.emit(I::I64Const(size.into()));

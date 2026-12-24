@@ -7,7 +7,7 @@ use @/journal/Journal
 use @/superblock/Superblock
 use disk/Disk
 
-/// The most bytes `Volume.read` reads at a time: the most Bytes can hold.
+/// The most bytes `Volume.read` reads at a time, to take little memory.
 pub const MAX_READ = 1048576
 
 /// The most names `Volume.list` lists.
@@ -203,7 +203,7 @@ fn Volume<D>.read_some(self, file: Inode, start: Int, most: Int) -> Result<Bytes
     let run = self.run(file, start / size)?
     // Some of the first block may be before `start`.
     let skipped = start % size
-    // The whole blocks read for it have to fit in Bytes.
+    // The whole blocks read for it are at most `MAX_READ` too.
     let taken = min(most, min(run.count * size, MAX_READ) - skipped)
     match run.start {
         Some(from) => {

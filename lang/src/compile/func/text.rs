@@ -160,12 +160,12 @@ impl FnGen {
     /// strings need no check, or only the sum of a few lengths.
     pub(super) fn check_length(&mut self, c: &mut Compiler, parts: &[Part]) -> Gen {
         // What the parts that are no strings add at most.
-        let mut others = 0;
+        let mut others = 0_u64;
         let mut exact = true;
         let mut strings = 0;
         for part in parts {
             match part {
-                Part::Text(s) => others += s.len(),
+                Part::Text(s) => others += s.len() as u64,
                 Part::Value(_, Ty::Str) | Part::Slice { .. } => strings += 1,
                 Part::Value(..) => {
                     others += 32;
@@ -174,10 +174,12 @@ impl FnGen {
             }
         }
         // One string is never too long by itself.
-        if others + strings * MAX_LEN <= MAX_LEN {
+        let most = MAX_LEN as u64;
+        if others + strings * most <= most {
             return Ok(());
         }
-        self.emit(I::I32Const(others as i32));
+        // In 64 bits: the lengths of 16 strings can be too much for 32.
+        self.emit(I::I64Const(others as i64));
         for part in parts {
             match part {
                 Part::Value(value, Ty::Str) => {
@@ -193,10 +195,11 @@ impl FnGen {
                 }
                 _ => continue,
             }
-            self.emit(I::I32Add);
+            self.emit(I::I64ExtendI32U);
+            self.emit(I::I64Add);
         }
-        self.emit(I::I32Const(MAX_LEN as i32));
-        self.emit(I::I32GtU);
+        self.emit(I::I64Const(MAX_LEN as i64));
+        self.emit(I::I64GtU);
         self.open(I::If(BlockType::Empty));
         if exact {
             self.emit(I::I32Const(2));

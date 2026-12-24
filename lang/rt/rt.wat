@@ -187,9 +187,9 @@
   (data $d_out_of_range " is out of range (the length is ")
   (data $d_close ")")
   (data $d_pop "pop: the list is empty")
-  (data $d_push_long "push: lists and strings can hold at most 1048576 items")
-  (data $d_list_long "lists can hold at most 1048576 items")
-  (data $d_str_long "strings can be at most 1 MiB")
+  (data $d_push_long "push: lists and strings can hold at most 268435456 items")
+  (data $d_list_long "lists can hold at most 268435456 items")
+  (data $d_str_long "strings can be at most 256 MiB")
   (data $d_not_int " is not an Int")
   (data $d_not_float " is not a Float")
   (data $d_int "int: ")
@@ -208,7 +208,7 @@
   (data $d_bytes " bytes")
   (data $d_bytes_empty "pop: the Bytes are empty")
   (data $d_pop_first "pop_first")
-  (data $d_bytes_long "Bytes can hold at most 1 MiB")
+  (data $d_bytes_long "Bytes can hold at most 256 MiB")
   (data $d_bytes_at " bytes at ")
   (data $d_not_within " are not within the ")
   (data $d_there_are " there are")
@@ -498,18 +498,18 @@
   ;; for joining strings.
   (func $fail_too_long (param $what i32)
     (if (i32.eqz (local.get $what))
-      (then (throw $fail (array.new_data $bytes $d_push_long (i32.const 0) (i32.const 54)))))
+      (then (throw $fail (array.new_data $bytes $d_push_long (i32.const 0) (i32.const 56)))))
     (if (i32.eq (local.get $what) (i32.const 1))
-      (then (throw $fail (array.new_data $bytes $d_list_long (i32.const 0) (i32.const 36)))))
-    (throw $fail (array.new_data $bytes $d_str_long (i32.const 0) (i32.const 28))))
+      (then (throw $fail (array.new_data $bytes $d_list_long (i32.const 0) (i32.const 38)))))
+    (throw $fail (array.new_data $bytes $d_str_long (i32.const 0) (i32.const 30))))
 
-  ;; "{who}: lists and strings can hold at most 1048576 items", as the
+  ;; "{who}: lists and strings can hold at most 268435456 items", as the
   ;; interpreter's built-ins say it.
   (func $fail_too_long_in (param $who (ref null $bytes))
     (throw $fail
       (call $concat
         (call $concat (local.get $who) (array.new_data $bytes $d_colon (i32.const 0) (i32.const 2)))
-        (array.new_data $bytes $d_push_long (i32.const 6) (i32.const 48)))))
+        (array.new_data $bytes $d_push_long (i32.const 6) (i32.const 50)))))
 
   ;; "slice: 2..9 is not within 0..4".
   (func $fail_slice (param $start i64) (param $end i64) (param $len i64)
@@ -602,7 +602,7 @@
   (func $concat (param $a (ref null $bytes)) (param $b (ref null $bytes)) (result (ref null $bytes))
     (local $out (ref null $bytes)) (local $len i32)
     (local.set $len (i32.add (array.len (local.get $a)) (array.len (local.get $b))))
-    (if (i32.gt_u (local.get $len) (i32.const 1048576))
+    (if (i32.gt_u (local.get $len) (i32.const 268435456))
       (then (call $fail_too_long (i32.const 2))))
     (local.set $out (array.new_default $bytes (local.get $len)))
     (call $copy (local.get $out) (i32.const 0)
@@ -961,7 +961,7 @@
           (i64.extend_i32_u (array.len (array.get $arr_str (local.get $items) (local.get $i))))))
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br $measure)))
-    (if (i64.gt_u (local.get $total) (i64.const 1048576))
+    (if (i64.gt_u (local.get $total) (i64.const 268435456))
       (then (call $fail_too_long_in (array.new_data $bytes $d_join (i32.const 0) (i32.const 4)))))
     (local.set $out (array.new_default $bytes (i32.wrap_i64 (local.get $total))))
     (local.set $i (i32.const 0))
@@ -1170,7 +1170,7 @@
   (func $range_list (param $start i64) (param $end i64) (result (ref null $list_int))
     (local $len i64) (local $items (ref null $arr_int)) (local $i i32)
     (local.set $len (call $range_len (local.get $start) (local.get $end)))
-    (if (i64.gt_u (local.get $len) (i64.const 1048576))
+    (if (i64.gt_u (local.get $len) (i64.const 268435456))
       (then (call $fail_too_long_in (array.new_data $bytes $d_list_long (i32.const 0) (i32.const 4)))))
     (local.set $items (array.new_default $arr_int (i32.wrap_i64 (local.get $len))))
     (block $done
@@ -1276,7 +1276,7 @@
                 (array.new_data $bytes $d_make (i32.const 0) (i32.const 12)))
               (call $int_to_str (local.get $n)))
             (array.new_data $bytes $d_bytes (i32.const 0) (i32.const 6))))))
-    (if (i64.gt_s (local.get $n) (i64.const 1048576))
+    (if (i64.gt_s (local.get $n) (i64.const 268435456))
       (then (call $fail_too_long_in (array.new_data $bytes $d_bytes (i32.const 1) (i32.const 5)))))
     (call $buf_new (i32.wrap_i64 (local.get $n))))
 
@@ -1322,7 +1322,7 @@
     (local $len i32) (local $grown (ref null $bytes))
     (if (struct.get $buf $shared (local.get $b)) (then (call $buf_own (local.get $b))))
     (local.set $len (struct.get $buf $len (local.get $b)))
-    (if (i32.ge_u (local.get $len) (i32.const 1048576))
+    (if (i32.ge_u (local.get $len) (i32.const 268435456))
       (then (call $fail_too_long (i32.const 0))))
     (if (i32.ge_u (local.get $len) (array.len (struct.get $buf $items (local.get $b))))
       (then
@@ -1350,7 +1350,7 @@
 
   ;; Add the first `n` bytes of `s` to `b`: 1 if it would be too long.
   (func $bytes_append (param $b (ref null $buf)) (param $s (ref null $bytes)) (param $n i32) (result i32)
-    (if (i32.gt_u (i32.add (struct.get $buf $len (local.get $b)) (local.get $n)) (i32.const 1048576))
+    (if (i32.gt_u (i32.add (struct.get $buf $len (local.get $b)) (local.get $n)) (i32.const 268435456))
       (then (return (i32.const 1))))
     (call $add_part (local.get $b) (local.get $s) (i32.const 0) (local.get $n))
     (i32.const 0))
@@ -1448,7 +1448,7 @@
     (local $added i32)
     (local.set $added (i32.sub (struct.get $buf $len (local.get $b)) (local.get $was)))
     (struct.set $buf $len (local.get $b) (local.get $was))
-    (if (i32.gt_u (local.get $added) (i32.const 1048576))
+    (if (i32.gt_u (local.get $added) (i32.const 268435456))
       (then (call $fail_too_long (i32.const 2))))
     (call $fail_too_long_in (array.new_data $bytes $d_push_str (i32.const 0) (i32.const 8))))
 
@@ -1465,7 +1465,7 @@
   (func $text_made (result (ref null $bytes))
     (local $b (ref null $buf))
     (local.set $b (global.get $text))
-    (if (i32.gt_u (struct.get $buf $len (local.get $b)) (i32.const 1048576))
+    (if (i32.gt_u (struct.get $buf $len (local.get $b)) (i32.const 268435456))
       (then (call $fail_too_long (i32.const 2))))
     ;; A long one is not worth its memory until the next.
     (if (i32.gt_u (array.len (struct.get $buf $items (local.get $b))) (i32.const 4096))
@@ -1521,8 +1521,8 @@
     (local $la i32) (local $lb i32) (local $out (ref null $buf))
     (local.set $la (struct.get $buf $len (local.get $a)))
     (local.set $lb (struct.get $buf $len (local.get $b)))
-    (if (i32.gt_u (i32.add (local.get $la) (local.get $lb)) (i32.const 1048576))
-      (then (throw $fail (array.new_data $bytes $d_bytes_long (i32.const 0) (i32.const 28)))))
+    (if (i32.gt_u (i32.add (local.get $la) (local.get $lb)) (i32.const 268435456))
+      (then (throw $fail (array.new_data $bytes $d_bytes_long (i32.const 0) (i32.const 30)))))
     (local.set $out (call $buf_new (i32.add (local.get $la) (local.get $lb))))
     (array.copy $bytes $bytes (struct.get $buf $items (local.get $out)) (i32.const 0)
       (struct.get $buf $items (local.get $a)) (i32.const 0) (local.get $la))
