@@ -49,8 +49,16 @@ const WHOLE_DEPTH: u32 = 50;
 /// The most output one input may print, in bytes.
 pub const MAX_OUTPUT: usize = 64 * 1024;
 
-/// The longest list or string a program may build.
-pub const MAX_LEN: usize = 1 << 20;
+/// The longest list, string or Bytes that a program may build, whichever way
+/// it runs. Lengths, and the sum of two, then fit an `i32` in compiled code
+/// (`rt/rt.wat` has this number too). Its memory often ends sooner.
+pub const MAX_LEN: usize = 1 << 28;
+
+/// The longest that a REPL's input may build, and all that the interpreter
+/// runs inside a component. The language's own has 64 MiB of memory in
+/// Squire's kernel, and a list this long takes 16 MiB of it, or three times
+/// that as it grows. Running out would end the session, not just the input.
+pub const MAX_SESSION_LEN: usize = 1 << 20;
 
 /// How many items copied or bytes scanned count as one step.
 const WORK_PER_STEP: usize = 16;
@@ -265,6 +273,8 @@ pub(crate) use lend::Made;
 pub struct Interp {
     state: Rc<State>,
     pub max_steps: u64,
+    /// The longest list or string it may build.
+    pub max_len: usize,
     /// Where a module's imports go (see [`crate::module`]).
     pub host: Option<Rc<dyn Host>>,
     /// Where printed lines go, if not to [`output`](State::output): a
@@ -596,6 +606,10 @@ impl Default for Interp {
         Interp {
             state: Rc::new(state),
             max_steps: MAX_STEPS,
+            max_len: match cfg!(target_arch = "wasm32") {
+                true => MAX_SESSION_LEN,
+                false => MAX_LEN,
+            },
             host: None,
             print_to: None,
             taken: None,
@@ -1959,8 +1973,8 @@ impl Interp {
                             text.push_str(&value);
                         }
                     }
-                    if text.len() > MAX_LEN {
-                        return self.fail(format!("strings can be at most {} MiB", MAX_LEN >> 20));
+                    if text.len() > self.max_len {
+                        return self.fail(format!("strings can be at most {} MiB", self.max_len >> 20));
                     }
                 }
                 Value::str(&text)
@@ -2915,16 +2929,16 @@ impl Interp {
             (BinOp::Rem, Float(a), Float(b)) => Float(a % b),
             (BinOp::Add, Str(a), Str(b)) => {
                 self.charge(a.len() + b.len())?;
-                if a.len() + b.len() > MAX_LEN {
-                    return self.fail(format!("strings can be at most {} MiB", MAX_LEN >> 20));
+                if a.len() + b.len() > self.max_len {
+                    return self.fail(format!("strings can be at most {} MiB", self.max_len >> 20));
                 }
                 Value::str(&format!("{a}{b}"))
             }
             (BinOp::Add, Value::Bytes(a), Value::Bytes(b)) => {
                 let (a, b) = (a.borrow(), b.borrow());
                 self.charge(a.len() + b.len())?;
-                if a.len() + b.len() > MAX_LEN {
-                    return self.fail(format!("Bytes can hold at most {} MiB", MAX_LEN >> 20));
+                if a.len() + b.len() > self.max_len {
+                    return self.fail(format!("Bytes can hold at most {} MiB", self.max_len >> 20));
                 }
                 Value::bytes([&a[..], &b[..]].concat())
             }
@@ -2932,8 +2946,8 @@ impl Interp {
                 self.charge(a.borrow().len() + b.borrow().len())?;
                 let mut items = copied(&a.borrow());
                 items.extend(copied(&b.borrow()));
-                if items.len() > MAX_LEN {
-                    return self.fail(format!("lists can hold at most {MAX_LEN} items"));
+                if items.len() > self.max_len {
+                    return self.fail(format!("lists can hold at most {} items", self.max_len));
                 }
                 Value::list(items)
             }
@@ -3035,9 +3049,12 @@ impl Interp {
     }
 
     /// Check that a list or string of `len` may be built.
-    pub fn check_len(len: usize) -> Result<(), String> {
-        if len > MAX_LEN {
-            return Err(format!("lists and strings can hold at most {MAX_LEN} items"));
+    pub fn check_len(&self, len: usize) -> Result<(), String> {
+        if len > self.max_len {
+            return Err(format!(
+                "lists and strings can hold at most {} items",
+                self.max_len
+            ));
         }
         Ok(())
     }

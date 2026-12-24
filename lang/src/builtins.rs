@@ -294,7 +294,7 @@ pub const BUILTINS: &[Builtin] = &[
                 };
                 let mut bytes = bytes.borrow_mut();
                 let bytes = Rc::make_mut(&mut bytes);
-                Interp::check_len(bytes.len() + 1)?;
+                interp.check_len(bytes.len() + 1)?;
                 bytes.push(byte as u8);
                 return Ok(Value::Nil);
             }
@@ -303,7 +303,7 @@ pub const BUILTINS: &[Builtin] = &[
             };
             interp.changeable(items)?;
             let mut items = items.change();
-            Interp::check_len(items.len() + 1)?;
+            interp.check_len(items.len() + 1)?;
             items.push(item);
             Ok(Value::Nil)
         },
@@ -328,7 +328,7 @@ pub const BUILTINS: &[Builtin] = &[
                 _ => return Err(format!("index {i} is out of range (the length is {len})")),
             };
             interp.charge_builtin(len - at)?;
-            Interp::check_len(len + 1)?;
+            interp.check_len(len + 1)?;
             items.change().insert(at, item);
             Ok(Value::Nil)
         },
@@ -349,7 +349,7 @@ pub const BUILTINS: &[Builtin] = &[
             interp.charge_builtin(s.len())?;
             let mut bytes = bytes.borrow_mut();
             let bytes = Rc::make_mut(&mut bytes);
-            Interp::check_len(bytes.len() + s.len())?;
+            interp.check_len(bytes.len() + s.len())?;
             bytes.extend_from_slice(s.as_bytes());
             Ok(Value::Nil)
         },
@@ -371,7 +371,7 @@ pub const BUILTINS: &[Builtin] = &[
             let more = more.borrow().clone();
             let mut bytes = bytes.borrow_mut();
             let bytes = Rc::make_mut(&mut bytes);
-            Interp::check_len(bytes.len() + more.len())?;
+            interp.check_len(bytes.len() + more.len())?;
             bytes.extend_from_slice(&more);
             Ok(Value::Nil)
         },
@@ -434,7 +434,7 @@ pub const BUILTINS: &[Builtin] = &[
             Ok(Value::list(match &args[0] {
                 Value::Range(start, end) => {
                     let len = range_len(*start, *end);
-                    Interp::check_len(usize::try_from(len).unwrap_or(usize::MAX))?;
+                    interp.check_len(usize::try_from(len).unwrap_or(usize::MAX))?;
                     interp.charge_builtin(len as usize)?;
                     (*start..*end).map(Value::Int).collect()
                 }
@@ -492,7 +492,7 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::join,
         doc: "xs.join(sep) -> Str   the strings in xs with sep between",
-        run: |_, args| {
+        run: |interp, args| {
             let (Value::List(items), Value::Str(sep)) = (&args[0], &args[1]) else {
                 return Err("bad arguments".into());
             };
@@ -502,7 +502,7 @@ pub const BUILTINS: &[Builtin] = &[
                     out.push_str(sep);
                 }
                 out.push_str(&item.display());
-                Interp::check_len(out.len())?;
+                interp.check_len(out.len())?;
             }
             Ok(Value::str(&out))
         },
@@ -884,7 +884,7 @@ pub const BUILTINS: &[Builtin] = &[
             ))),
             Value::Bytes(bytes) => {
                 let bytes = bytes.borrow();
-                Interp::check_len(bytes.len() * 2)?;
+                interp.check_len(bytes.len() * 2)?;
                 interp.charge_builtin(bytes.len())?;
                 let mut text = String::with_capacity(bytes.len() * 2);
                 for byte in bytes.iter() {
@@ -950,7 +950,7 @@ pub const BUILTINS: &[Builtin] = &[
             Ok(Value::bytes(match &args[0] {
                 Value::Int(n) => {
                     let n = usize::try_from(*n).map_err(|_| format!("cannot make {n} bytes"))?;
-                    Interp::check_len(n)?;
+                    interp.check_len(n)?;
                     interp.charge_builtin(n)?;
                     vec![0; n]
                 }

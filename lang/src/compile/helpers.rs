@@ -11,8 +11,8 @@ use crate::types::Ty;
 use crate::value::{Floats, hash_bytes};
 use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 
-/// The most items a list may hold, as in the interpreter (`interp::MAX_LEN`).
-pub const MAX_LEN: i32 = 1 << 20;
+/// The most items a list may hold.
+pub const MAX_LEN: i32 = crate::interp::MAX_LEN as i32;
 
 /// The helper `kind` for `ty`, if made already; or else reserve its index
 /// and have `make` generate it with `params` and result `ret`.
