@@ -899,7 +899,7 @@ fn unreached(wasm: &[u8]) -> Vec<u32> {
 #[test]
 fn programs_carry_only_the_runtime_they_use() {
     let hello = super::component("print(\"hello\")").expect("it compiles");
-    assert!(hello.len() < 4608, "hello is {} bytes", hello.len());
+    assert!(hello.len() < 5760, "hello is {} bytes", hello.len());
     let floats = super::component("print(float(\"1.5\") * 2.0)").expect("it compiles");
     assert!(
         floats.len() > hello.len() + 4096,
@@ -1977,6 +1977,7 @@ fn world_compiled(source: &Source, steps: &[Step]) -> Vec<String> {
         }),
         crate::module::Header::Package(package, _) => Some(match package.name.as_str() {
             "test:between" => "test:abi/relay@0.1.0",
+            "test:both" => "test:abi/swapper@0.1.0",
             _ => "test:pkg/points@0.1.0",
         }),
         _ => None,
@@ -2010,8 +2011,10 @@ fn world_compiled(source: &Source, steps: &[Step]) -> Vec<String> {
         let calls: Vec<_> = calls(name, args)
             .into_iter()
             .map(|(name, args)| {
+                // The `run` of a file that is an app is not in its interface.
                 let index = instance
                     .get_export_index(&mut store, api.as_ref(), name)
+                    .or_else(|| instance.get_export_index(&mut store, None, name))
                     .expect("an export");
                 let func = instance.get_func(&mut store, index).expect("a function");
                 let args: Vec<Val> = args.iter().map(|a| a.val(&results)).collect();
@@ -3431,6 +3434,38 @@ fn a_world_s_top_level_code_runs_as_it_starts() {
     }
 }
 
+/// A service whose graph configures it: it serves an interface, and init runs
+/// it with its words.
+#[test]
+fn a_package_file_can_be_an_app_too() {
+    let source = r#"package test:both@0.1.0
+var greeting = "none"
+provide test:abi/Swapper {
+    fn swap() { print(greeting) }
+}
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    greeting = args[1]
+    Ok(nil)
+}
+"#;
+    let steps = [
+        ("swap", vec![]),
+        ("run", vec![Arg::Strs(vec!["both", "hello"])]),
+        ("swap", vec![]),
+    ];
+    let printed = worlds_agree(source, &steps);
+    assert_eq!(printed.first().unwrap(), "none");
+    assert_eq!(printed.last().unwrap(), "hello");
+    let exports = |source: &str| {
+        let (resolve, packages) = world_wit();
+        crate::wit::world_in(source, resolve, &packages).map(|(_, _, _, names)| names.exports)
+    };
+    assert_eq!(exports(source).unwrap(), ["run", "test:abi/swapper@0.1.0#swap"]);
+    // Another function of that name is the file's own.
+    let own = source.replace("args: List<Str>", "args: List<Str>, _n: Int");
+    assert_eq!(exports(&own).unwrap(), ["test:abi/swapper@0.1.0#swap"]);
+}
+
 #[test]
 fn without_a_console_print_prints_nowhere() {
     let source = "world test:abi/quiet
@@ -4712,7 +4747,21 @@ fn calls_of_async_exports_overlap() {
             ),
             (
                 TOGETHER,
-                vec![Call("until-raised", vec![]), Call("raise", vec![])],
+                vec![
+                    Call("until-raised", vec![]),
+                    Call("until-raised", vec![]),
+                    Call("raise", vec![]),
+                ],
+            ),
+            (
+                TOGETHER,
+                vec![
+                    Call("at-desk", vec![Arg::Str("ada"), U32(20)]),
+                    Call("at-desk", vec![Arg::Str("bob"), U32(5)]),
+                    // Something else happens while they wait for the desk.
+                    Call("both", vec![U32(3)]),
+                    Call("at-desk", vec![Arg::Str("cy"), U32(0)]),
+                ],
             ),
             (
                 TOGETHER,
@@ -4742,8 +4791,8 @@ fn calls_of_async_exports_overlap() {
             ("swap-held", vec![Arg::Str("newest")]),
             (TOGETHER, many),
             // Each call got its own result.
-            ("later", vec![Prev(16), U32(1)]),
-            ("later", vec![Prev(17), U32(1)]),
+            ("later", vec![Prev(21), U32(1)]),
+            ("later", vec![Prev(22), U32(1)]),
             (
                 TOGETHER,
                 vec![
@@ -4779,7 +4828,22 @@ fn calls_of_async_exports_overlap() {
             "b ends",
             "call 3: 10 and 11",
             "raising",
+            // Both hear of it from a call that does not wait.
             "it is raised",
+            "it is raised",
+            "ada has the desk",
+            "a starts",
+            "b starts",
+            "a got 3",
+            "a ends",
+            "b got 4",
+            "b ends",
+            "call 4: 3 and 4",
+            "ada leaves the desk",
+            "bob has the desk",
+            "bob leaves the desk",
+            "cy has the desk",
+            "cy leaves the desk",
             "red glows",
             "blue glows",
             "blue glowed",

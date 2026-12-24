@@ -20,6 +20,12 @@ provide Alarm {
         Ok(waiting)
     }
 
+    /// Wait until no call of `ring_in` is waiting: another call ends that.
+    fn wait_for_quiet() -> Result<U32, Str> {
+        await until(fn() { waiting == 0 })
+        Ok(waiting)
+    }
+
     /// How many calls of `ring_in` are waiting.
     fn asleep() -> Result<U32, Str> {
         Ok(waiting)
@@ -45,6 +51,16 @@ test "it rings after as long as it was asked to wait" {
     let left = await at_once([fn() { await Alarm.ring_in("a", 2) }, fn() { Alarm.asleep() }, fn() { await Alarm.ring_in("b", 3) }])
     assert_eq(left, [Ok(u32(1)), Ok(u32(1)), Ok(u32(0))])
     assert_eq(waited, 5_000_000)
+}
+
+test "it is quiet once the last has rung" {
+    var order: List<Str> = []
+    await at_once([
+        fn() { let _ = await Alarm.ring_in("a", 2); order.push("a") },
+        fn() { let _ = await Alarm.wait_for_quiet(); order.push("quiet") },
+        fn() { let _ = await Alarm.ring_in("b", 3); order.push("b") }
+    ])
+    assert_eq(order, ["a", "b", "quiet"])
 }
 
 test "nothing is smashed if none is waiting" {

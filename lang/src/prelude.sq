@@ -692,6 +692,52 @@ fn Set<T>.is_subset(self, other: Set<T>) -> Bool {
     self.iter().all(fn(x) { other.contains(x) })
 }
 
+// Waiting. until(ready) waits for other tasks and calls to make ready()
+// true. Nothing else runs between that and the code after it. ready only
+// looks: what it changes, others may not hear of.
+//
+//     await until(fn() { letters.len() > 0 })
+//     let letter = letters.pop()
+
+fn until(ready: sync fn() -> Bool) {
+    var is_first = true
+    while !ready() {
+        await __look(is_first)
+        is_first = false
+    }
+}
+
+// A Lock lets one task at a time use what it holds, also while that task
+// waits. The rest get it in the order they came.
+//
+//     let account = Lock.new(Account { balance: 100 })
+//     await account.hold(fn(a) { a.balance -= await fee() })
+
+resource Lock<T> {
+    value: T
+    // The numbers of the task that has it and of those that wait, in order,
+    // and the last one given.
+    var line: List<Int>
+    var last: Int
+}
+
+fn Lock<T>.new(value: T) -> Lock<T> { Lock { value: value, line: [], last: 0 } }
+
+// What use makes of the value, once no other task holds it.
+fn Lock<T>.hold<R>(self, use_it: fn(T) -> R) -> R {
+    self.last += 1
+    let number = self.last
+    self.line.push(number)
+    var is_first = true
+    while self.line[0] != number {
+        await __look(is_first)
+        is_first = false
+    }
+    let result = await use_it(self.value)
+    let _ = self.line.pop_first()
+    result
+}
+
 // Streams: values that arrive over time, from another task or another
 // component. A function whose result is a Stream writes it with yield,
 // and runs as the Stream is read: each yield waits until the reader asks
