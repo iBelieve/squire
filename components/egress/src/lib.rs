@@ -295,7 +295,7 @@ async fn resolve(name: &str, server: (Ipv4Addr, u16), until: u64) -> Result<Vec<
         let mut id = [0; 2];
         random(&mut id).map_err(|_| "no entropy for a DNS query")?;
         let id = u16::from_le_bytes(id);
-        socket.send_to(to, port, &dns::query(id, name))?;
+        socket.send_to(to, port, dns::query(id, name)).await?;
         let reply_by = deadline(DNS_TIMEOUT_NS).min(until);
         while !past(reply_by) {
             let Some(datagram) = socket.receive_from().await? else {

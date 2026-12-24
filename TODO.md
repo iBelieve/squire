@@ -227,8 +227,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Wake a waiting call when what it waits for is there, once the language has `until`. Now each one looks again after every frame, and at least every 100 ms (`until` in main.sq).
 - Have more than 64 KiB under way on a connection (window scaling). Over a long way that limits its speed: about 0.6 MB/s at 100 ms.
 - Use what the peer says it has after a gap (SACK). The stack tells peers, but only counts their repeated acknowledgements itself, so several losses at once take it longer.
-- Find out how large packets to a peer can be, and listen to what routers say (ICMP). It sends up to 1,500 bytes, and a path that takes less stalls a connection.
-- Put IP packets together that came in fragments. They are dropped, so a DNS answer that a router split never arrives.
 - Speak IPv6.
 
 ## The shell and SSH
