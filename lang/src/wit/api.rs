@@ -1,0 +1,660 @@
+//! What an interface offers the Squire code that uses it: what `squire api
+//! squire:net/Egress` prints. It is made from the [`Descriptor`] of a world
+//! that imports the interface, as the code that the checker knows it by is
+//! ([`Descriptor::preamble`]), so the two say the same.
+
+use super::{Base, describe_types, file_world, interface, load_wits, needs_id, package};
+use crate::abi::{AbiType, TypeDef, case_fields};
+use crate::api::{Api, Facts, Item, commented, use_lines};
+use crate::check::Purity;
+use crate::diag::json_str;
+use crate::export::GENERATED;
+use crate::module::{Descriptor, Func, FuncKind, Notes, Part, Use, heading, type_name};
+use crate::package::Source;
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+use wit_parser::{Docs, InterfaceId, PackageId, Resolve, Span, TypeDefKind, TypeId, TypeOwner, WorldKey};
+
+/// What the interface `name` (`squire:net/Egress`, or with a version,
+/// `squire:net/Egress@0.1`) offers, or which interfaces a package has
+/// (`squire:net`), from the WIT files in `wit_dir`.
+pub fn api(name: &str, wit_dir: &Path) -> Result<Api, String> {
+    let (resolve, _) = load_wits(&[wit_dir])?;
+    let (path, version) = match name.split_once('@') {
+        Some((path, version)) => (path, Some(version)),
+        None => (name, None),
+    };
+    if let Some(version) = version {
+        let numbers: Vec<_> = version.split('.').map(str::parse::<u64>).collect();
+        if numbers.len() > 3 || numbers.iter().any(Result::is_err) {
+            return Err(format!("{version} is not a version, such as 0.1"));
+        }
+    }
+    let Some((of, name)) = path.split_once('/') else {
+        return Ok(of_package(&resolve, package(&resolve, path, version)?));
+    };
+    let (wit, iface) = interface(&resolve, package(&resolve, of, version)?, name)?;
+    let line = Use {
+        package: of.into(),
+        version: version.map(String::from),
+        interfaces: vec![(wit.into(), None)],
+        external_id: needs_id(&resolve, iface).map(String::from),
+        optional: false,
+        every: false,
+        line: 1,
+    };
+    of_interface(resolve, iface, &line).map_err(|e| format!("Squire code cannot use it: {e}"))
+}
+
+/// The `use` line of each interface that the package `id` has.
+fn of_package(resolve: &Resolve, id: PackageId) -> Api {
+    let package = &resolve.packages[id];
+    let mut items: Vec<Item> = (package.interfaces.values())
+        .map(|id| {
+            let iface = &resolve.interfaces[*id];
+            let name = path(resolve, *id);
+            let device = needs_id(resolve, *id).map(|id| format!(" for {}", json_str(id)));
+            Item {
+                signature: format!("use {name}{}", device.unwrap_or_default()),
+                // Its first paragraph says what it is.
+                doc: text(&iface.docs).split("\n\n").next().unwrap_or_default().into(),
+                name,
+                ..item(resolve, "use", iface.span)
+            }
+        })
+        .collect();
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    // A generated file starts by saying so, which is not about the package.
+    let about = text(&package.docs);
+    let generated = GENERATED.trim_start_matches("// ");
+    Api {
+        kind: "package",
+        package: Some(package.name.to_string()),
+        about: if about.starts_with(generated) { "" } else { about }.into(),
+        world: None,
+        uses: Vec::new(),
+        items,
+    }
+}
+
+/// The Squire path of the interface `id`: `squire:net/Egress`.
+fn path(resolve: &Resolve, id: InterfaceId) -> String {
+    let iface = &resolve.interfaces[id];
+    let name = type_name(iface.name.as_deref().unwrap_or_default());
+    match iface.package.map(|id| &resolve.packages[id].name) {
+        Some(package) => format!("{}:{}/{name}", package.namespace, package.name),
+        None => name,
+    }
+}
+
+/// What the interface `id`, which `line` uses, offers.
+fn of_interface(mut resolve: Resolve, id: InterfaceId, line: &Use) -> Result<Api, String> {
+    let base = Base::Package {
+        console: false,
+        exports: Vec::new(),
+    };
+    let (world, aliases) = file_world(&mut resolve, std::slice::from_ref(line), base)?;
+    let (desc, names, types) = describe_types(&resolve, world, Source::default(), &aliases, false)?;
+    // It refuses what no file can use.
+    desc.preamble(&[])?;
+    let writer = Writer {
+        resolve: &resolve,
+        id,
+        desc,
+        imports: names.imports,
+        types,
+    };
+    let items = writer.items();
+    if items.is_empty() {
+        return Err("it has no functions for that, and types come with the interfaces that use them".into());
+    }
+    let iface = &resolve.interfaces[id];
+    let package = iface.package.ok_or("an interface with no package")?;
+    Ok(Api {
+        kind: "interface",
+        package: Some(resolve.packages[package].name.to_string()),
+        about: text(&iface.docs).into(),
+        world: None,
+        uses: use_lines(line).collect(),
+        items,
+    })
+}
+
+/// Makes the [`Item`]s of an interface.
+struct Writer<'a> {
+    resolve: &'a Resolve,
+    id: InterfaceId,
+    /// A world that imports it.
+    desc: Descriptor,
+    /// The key in the world and the WIT name of each of its imports.
+    imports: Vec<(String, String)>,
+    /// The WIT type that each of the world's types is.
+    types: HashMap<u32, TypeId>,
+}
+
+impl Writer<'_> {
+    /// Its types, each with its functions; its own functions; and the types
+    /// of other interfaces that all those have in them.
+    fn items(&self) -> Vec<Item> {
+        let own = |t: u32| self.resolve.types[self.types[&t]].owner == TypeOwner::Interface(self.id);
+        let free: Vec<usize> = (0..self.imports.len())
+            .filter(|i| self.desc.imports[*i].kind == FuncKind::Free && self.interface_of(*i) == self.id)
+            .collect();
+        let mut reached = BTreeSet::new();
+        for index in (0..self.desc.types.len() as u32).filter(|t| own(*t)) {
+            self.reach(index, &mut reached);
+        }
+        for i in &free {
+            self.reach_from(&self.desc.imports[*i], &mut reached);
+        }
+        // The named fields of an enum's case are shown there.
+        let shown = reached.into_iter().filter(|t| !self.desc.only_fields(*t));
+        let (mut ours, others): (Vec<u32>, Vec<u32>) = shown.partition(|t| own(*t));
+        ours.sort_by_key(|t| {
+            let name = self.resolve.types[self.types[t]].name.as_deref();
+            let types = &self.resolve.interfaces[self.id].types;
+            types.get_index_of(name.unwrap_or_default())
+        });
+        let mut items: Vec<Item> = ours.iter().flat_map(|t| self.of_type(*t, None)).collect();
+        items.extend(free.iter().map(|i| self.function(*i)));
+        for t in others {
+            let from = match self.resolve.types[self.types[&t]].owner {
+                TypeOwner::Interface(id) => Some(id),
+                _ => None,
+            };
+            items.extend(self.of_type(t, from));
+        }
+        items
+    }
+
+    /// The interface that the world's import `index` is from.
+    fn interface_of(&self, index: usize) -> InterfaceId {
+        let key = &self.imports[index].0;
+        let mut interfaces = self.resolve.interfaces.iter();
+        let found = interfaces.find(|(id, iface)| {
+            iface.name.is_some() && self.resolve.name_world_key(&WorldKey::Interface(*id)) == *key
+        });
+        found.expect("no import has a name of its own").0
+    }
+
+    /// Add the type `index` to `reached`, and all those in it.
+    fn reach(&self, index: u32, reached: &mut BTreeSet<u32>) {
+        if !reached.insert(index) {
+            return;
+        }
+        match &self.desc.types[index as usize] {
+            TypeDef::Record { fields, .. } => fields.iter().for_each(|(_, t)| self.reach_in(t, reached)),
+            TypeDef::Enum { cases, .. } => {
+                let held = cases.iter().filter_map(|(_, t)| t.as_ref());
+                held.for_each(|t| self.reach_in(t, reached));
+            }
+            TypeDef::Resource { .. } => {
+                let functions = self.desc.imports.iter();
+                functions
+                    .filter(|f| f.kind.resource() == Some(index))
+                    .for_each(|f| self.reach_from(f, reached));
+            }
+        }
+    }
+
+    /// [`Self::reach`], for the types that `func` takes and gives.
+    fn reach_from(&self, func: &Func, reached: &mut BTreeSet<u32>) {
+        for ty in func.params.iter().chain(&func.result) {
+            self.reach_in(ty, reached);
+        }
+    }
+
+    /// [`Self::reach`], for the types that `ty` names.
+    fn reach_in(&self, ty: &AbiType, reached: &mut BTreeSet<u32>) {
+        self.desc.holds(ty, &mut |t| {
+            match t {
+                AbiType::Named(i) | AbiType::Own(i) | AbiType::Borrow(i) => self.reach(*i, reached),
+                AbiType::Stream(k) => {
+                    if let Some(error) = &self.desc.streams[*k as usize] {
+                        self.reach_in(error, reached);
+                    }
+                }
+                _ => {}
+            }
+            false
+        });
+    }
+
+    /// The type `index` and its functions; `from` is its interface, if it is
+    /// another one's.
+    fn of_type(&self, index: u32, from: Option<InterfaceId>) -> Vec<Item> {
+        let def = &self.desc.types[index as usize];
+        let wit = &self.resolve.types[self.types[&index]];
+        let mut doc = text(&wit.docs).to_string();
+        if let Some(from) = from {
+            let gap = if doc.is_empty() { "" } else { "\n\n" };
+            doc.push_str(&format!("{gap}From `{}`.", path(self.resolve, from)));
+        }
+        let head = heading(def);
+        let mut items = vec![Item {
+            name: def.name().into(),
+            doc,
+            signature: match def {
+                TypeDef::Resource { .. } => head,
+                _ => definition(&head, &self.desc.parts(def), &self.docs(index)),
+            },
+            ..item(
+                self.resolve,
+                match def {
+                    TypeDef::Record { .. } => "record",
+                    TypeDef::Enum { .. } => "enum",
+                    TypeDef::Resource { .. } => "resource",
+                },
+                wit.span,
+            )
+        }];
+        let functions = self.desc.imports.iter().enumerate();
+        // A resource drops itself.
+        let functions =
+            functions.filter(|(_, f)| f.kind.resource() == Some(index) && f.kind != FuncKind::Drop(index));
+        items.extend(functions.map(|(i, _)| self.function(i)));
+        items
+    }
+
+    /// The docs of each field or case of the type `index`, and of the named
+    /// fields of each case.
+    fn docs(&self, index: u32) -> Vec<(&str, Vec<&str>)> {
+        let def = &self.desc.types[index as usize];
+        let of_fields = |t: u32| match &self.resolve.types[self.types[&t]].kind {
+            TypeDefKind::Record(r) => r.fields.iter().map(|f| text(&f.docs)).collect(),
+            _ => Vec::new(),
+        };
+        let of_case = |at: usize| match def {
+            TypeDef::Enum { cases, .. } if case_fields(&self.desc.types, def, at).is_some() => {
+                match &cases[at].1 {
+                    Some(AbiType::Named(t)) => of_fields(*t),
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        };
+        match &self.resolve.types[self.types[&index]].kind {
+            TypeDefKind::Enum(e) => e.cases.iter().map(|c| (text(&c.docs), Vec::new())).collect(),
+            TypeDefKind::Variant(v) => {
+                let cases = v.cases.iter().enumerate();
+                cases.map(|(i, c)| (text(&c.docs), of_case(i))).collect()
+            }
+            _ => of_fields(index)
+                .into_iter()
+                .map(|doc| (doc, Vec::new()))
+                .collect(),
+        }
+    }
+
+    /// The world's import `index`.
+    fn function(&self, index: usize) -> Item {
+        let func = &self.desc.imports[index];
+        let iface = &self.resolve.interfaces[self.interface_of(index)];
+        let wit = &iface.functions[&self.imports[index].1];
+        Item {
+            name: self.desc.import_name(func),
+            doc: Notes::removed(text(&wit.docs)),
+            signature: self.desc.signature(func),
+            facts: Some(Facts {
+                purity: Some(Purity::NOT),
+                suspends: func.is_async,
+                makes_iter: false,
+            }),
+            ..item(self.resolve, "fn", wit.span)
+        }
+    }
+}
+
+/// An item that is at `span`, with nothing said of it yet.
+fn item(resolve: &Resolve, kind: &'static str, span: Span) -> Item {
+    // `wit/clock.wit:7:3`
+    let place = resolve.source_map.render_location(span);
+    let mut parts = place.rsplitn(3, ':').skip(1);
+    let line = parts.next().and_then(|line| line.parse().ok());
+    Item {
+        kind,
+        name: String::new(),
+        doc: String::new(),
+        signature: String::new(),
+        file: parts.next().unwrap_or_default().into(),
+        line: line.unwrap_or_default(),
+        facts: None,
+        items: Vec::new(),
+    }
+}
+
+fn text(docs: &Docs) -> &str {
+    docs.contents.as_deref().unwrap_or_default().trim_end()
+}
+
+/// The longest definition that is on one line.
+const LINE: usize = 80;
+
+/// A definition that starts with `head` and has `parts`, whose documentation
+/// is `docs`: on one line if it is short and has none.
+fn definition(head: &str, parts: &[Part], docs: &[(&str, Vec<&str>)]) -> String {
+    let undocumented = |docs: &[&str]| docs.iter().all(|doc| doc.is_empty());
+    let inside: Vec<String> = parts.iter().map(Part::text).collect();
+    let line = format!("{head} {{ {} }}", inside.join(", "));
+    let plain = docs
+        .iter()
+        .all(|(doc, fields)| doc.is_empty() && undocumented(fields));
+    if plain && line.len() <= LINE {
+        return line;
+    }
+    let mut out = format!("{head} {{\n");
+    for (part, (doc, field_docs)) in parts.iter().zip(docs) {
+        comment(&mut out, doc, "    ");
+        if undocumented(field_docs) {
+            out.push_str(&format!("    {},\n", part.text()));
+            continue;
+        }
+        out.push_str(&format!("    {} {{\n", part.text));
+        for (field, doc) in part.fields.iter().zip(field_docs) {
+            comment(&mut out, doc, "        ");
+            out.push_str(&format!("        {field},\n"));
+        }
+        out.push_str("    },\n");
+    }
+    out + "}"
+}
+
+fn comment(out: &mut String, doc: &str, indent: &str) {
+    if !doc.is_empty() {
+        out.push_str(&commented("///", doc, indent));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::describe_as;
+    use super::*;
+    use crate::check::{Checker, Global};
+    use std::path::PathBuf;
+
+    fn wit() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../wit")
+    }
+
+    /// What `name` is called with, to compare: its type, and what a call says
+    /// of its parameters.
+    fn called(checker: &Checker, name: &str) -> String {
+        let global: &Global = checker.globals().get(name).unwrap_or_else(|| panic!("no {name}"));
+        let def = checker.defs.function(name).expect("a function");
+        let params = def.params.iter().map(|p| {
+            let default = p.default.as_ref().and_then(|d| d.constant());
+            let default = default.map(|d| crate::ast::Constant(&d).to_string());
+            (p.name.to_string(), p.own, default)
+        });
+        let params: Vec<_> = params.collect();
+        format!(
+            "{} static: {} {params:?} {:?}",
+            global.scheme, global.static_fn, def.symmetric
+        )
+    }
+
+    /// Check that the text of `api` defines what the checker knows in a file
+    /// with its `use` line, and that it has every function of the interface.
+    fn is_what_the_checker_uses(api: &Api, resolve: &Resolve) {
+        let line = &api.uses[0];
+        let source = format!("{line}\nfn run(_args: List<Str>) -> Result<Nil, Str> {{ Ok(nil) }}\n");
+        let source = Source::from(source);
+        let mut resolve = resolve.clone();
+        let header = source.header().unwrap();
+        let (world, aliases) = file_world(&mut resolve, header.uses(), Base::App).unwrap();
+        let (desc, _) = describe_as(&resolve, world, source, &aliases, false).unwrap();
+        let real = crate::module::check_world(&desc)
+            .unwrap_or_else(|e| panic!("{line}: {e}"))
+            .checker;
+
+        // The text, with something for what it leaves out: the code, what is
+        // in a resource, and the record that stands for the interface.
+        let interface = type_name(desc_name(header.uses()));
+        let mut code = String::new();
+        let resource = format!("resource {interface}");
+        if !api.items.iter().any(|item| item.signature == resource) {
+            code.push_str(&format!("record {interface} {{}}\n"));
+        }
+        for item in &api.items {
+            let rest = match (item.kind, item.facts.is_some_and(|f| f.suspends)) {
+                ("fn", true) => " { await yield_now(); todo() }",
+                ("fn", false) => " { todo() }",
+                ("resource", _) => " { handle: U32 }",
+                _ => "",
+            };
+            code.push_str(&format!("{}{rest}\n", item.signature));
+        }
+        let (mut shown, _) = Checker::new();
+        if let Err(e) = shown.code(&code, 1, None) {
+            panic!("{line}: {}\n{code}", e.message());
+        }
+
+        for item in &api.items {
+            let name = &item.name;
+            if item.kind == "fn" {
+                assert_eq!(called(&shown, name), called(&real, name), "{line}: {name}");
+                continue;
+            }
+            let (ours, theirs) = (
+                shown.type_info(name).unwrap(),
+                real.type_info(name).expect("a type"),
+            );
+            assert_eq!(
+                (ours.class, ours.resource),
+                (theirs.class, theirs.resource),
+                "{line}: {name}"
+            );
+            if !ours.resource {
+                assert_eq!(ours.body, theirs.body, "{line}: {name}");
+            }
+        }
+        let wanted = desc.imports.iter().filter(|f| {
+            let own = f.interface.as_deref().map(type_name).as_ref() == Some(&interface);
+            own && !matches!(f.kind, FuncKind::Drop(_))
+        });
+        for func in wanted {
+            let name = desc.import_name(func);
+            assert!(
+                api.items.iter().any(|item| item.name == name),
+                "{line}: no {name}"
+            );
+        }
+    }
+
+    fn desc_name(uses: &[Use]) -> &str {
+        &uses[0].interfaces[0].0
+    }
+
+    #[test]
+    fn every_interface_is_shown_as_the_checker_has_it() {
+        let wit = wit();
+        let (resolve, packages) = load_wits(&[&wit]).unwrap();
+        let mut refused = Vec::new();
+        for id in packages {
+            for item in of_package(&resolve, id).items {
+                match api(&item.name, &wit) {
+                    Ok(api) => {
+                        assert_eq!(api.uses, [item.signature]);
+                        is_what_the_checker_uses(&api, &resolve);
+                    }
+                    Err(e) => {
+                        assert!(e.starts_with("Squire code cannot use it: "), "{e}");
+                        refused.push(item.name);
+                    }
+                }
+            }
+        }
+        // Two that only the compiler uses, and WASI's, with types that Squire
+        // does not have.
+        refused.retain(|name| !name.starts_with("wasi:"));
+        refused.sort();
+        assert_eq!(refused, ["squire:lifecycle/Lifecycle", "squire:link/Optional"]);
+    }
+
+    /// The API of `name`, in a folder with `files` beside Squire's console.
+    fn made(test: &str, files: &[(&str, &str)], name: &str) -> Result<Api, String> {
+        let dir = std::env::temp_dir().join(format!("squire-wit-api-{test}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(wit().join("console.wit"), dir.join("console.wit")).unwrap();
+        for (file, text) in files {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        let api = api(name, &dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        api
+    }
+
+    const SHAPES: &str = r#"package acme:shapes@0.2.0;
+
+/// Colors.
+interface colors {
+  /// How it is mixed.
+  record paint { red: u8, in: u8 }
+  record unused { a: u8 }
+}
+
+/// Things to draw.
+///
+/// At length.
+interface shape-store {
+  use colors.{paint as tint};
+
+  variant shape {
+    /// Nothing.
+    empty,
+    circle(f64),
+    rect(shape-rect),
+    line(shape-line),
+  }
+
+  record shape-rect {
+    /// Across.
+    width: f64,
+    height: f64,
+  }
+
+  record shape-line { length: f64 }
+
+  /// Holds shapes.
+  resource canvas {
+    /// One of this size.
+    constructor(size: u32);
+    from-name: static func(name: string) -> result<canvas>;
+    /// Put it there.
+    ///
+    /// @default at = 0
+    draw: func(shape: shape, at: u32);
+    /// @symmetric a, b
+    mix: async func(a: tint, b: tint) -> tint;
+  }
+
+  /// Both in one.
+  join: func(one: canvas, other: borrow<canvas>, in: tuple<bool, char>) -> canvas;
+}
+"#;
+
+    #[test]
+    fn an_interface_reads_as_squire_code() {
+        let files = [("shapes.wit", SHAPES)];
+        let want = r#"// an interface of acme:shapes@0.2.0
+//
+// Things to draw.
+//
+// At length.
+use acme:shapes/ShapeStore@0.2
+
+enum Shape {
+    /// Nothing.
+    Empty,
+    Circle(Float),
+    Rect {
+        /// Across.
+        width: Float,
+        height: Float,
+    },
+    Line { length: Float },
+}
+
+/// Holds shapes.
+resource Canvas
+
+/// One of this size.
+fn Canvas.new(size: U32) -> Canvas
+
+fn Canvas.from_name(name: Str) -> Result<Canvas, Nil>
+
+/// Put it there.
+fn Canvas.draw(self, shape: Shape, at: U32 = 0) -> Nil
+
+fn Canvas.mix(self, a: Paint, b: Paint) -> Paint symmetric(a, b) // suspends
+
+/// Both in one.
+fn ShapeStore.join(own one: Canvas, other: Canvas, in_: (Bool, Char)) -> Canvas
+
+/// How it is mixed.
+///
+/// From `acme:shapes/Colors`.
+record Paint { red: U8, in: U8 }
+"#;
+        let api = made("text", &files, "acme:shapes/ShapeStore@0.2").unwrap();
+        assert_eq!(api.text(), want);
+        let canvas = &api.items[1];
+        assert!(canvas.file.ends_with("shapes.wit"), "{}", canvas.file);
+        let line = SHAPES
+            .lines()
+            .position(|l| l.contains("resource canvas"))
+            .unwrap();
+        assert_eq!(canvas.line as usize, line + 1);
+        let json = api.json("acme:shapes/ShapeStore@0.2", 0);
+        assert!(json.contains(r#""kind":"interface","package":"acme:shapes@0.2.0""#));
+        assert!(json.contains(r#""purity":"not pure","suspends":true"#));
+    }
+
+    #[test]
+    fn a_package_lists_its_interfaces() {
+        let files = [("shapes.wit", SHAPES)];
+        let api = made("list", &files, "acme:shapes").unwrap();
+        assert_eq!(
+            api.text(),
+            "// package acme:shapes@0.2.0\n\n/// Colors.\nuse acme:shapes/Colors\n\n/// Things to draw.\nuse acme:shapes/ShapeStore\n"
+        );
+        let devices = super::api("squire:hw", &wit()).unwrap();
+        assert_eq!(
+            devices.items[0].signature,
+            "use squire:hw/Device for \"dt:arm,pl011\""
+        );
+        // That a file is generated says nothing of the package in it.
+        assert_eq!(super::api("squire:net", &wit()).unwrap().about, "");
+    }
+
+    #[test]
+    fn a_name_that_does_not_exist_says_what_there_is() {
+        let files = [("shapes.wit", SHAPES)];
+        for (name, want) in [
+            (
+                "acme:shapes/Shapes",
+                "acme:shapes@0.2.0 has no interface Shapes; it has Colors, ShapeStore",
+            ),
+            (
+                "acme:shapes/shape-store",
+                "acme:shapes@0.2.0 has no interface shape-store; it has Colors, ShapeStore",
+            ),
+            (
+                "acme:shape",
+                "there is no WIT package acme:shape; acme has acme:shapes",
+            ),
+            ("other:shape/Shape", "there is no WIT package other:shape"),
+            (
+                "acme:shapes/ShapeStore@0.1",
+                "no version of WIT package acme:shapes fits @0.1",
+            ),
+            ("acme:shapes/ShapeStore@new", "new is not a version, such as 0.1"),
+            (
+                "acme:shapes/Colors",
+                "Squire code cannot use it: it has no functions for that, and types come with the interfaces that use them",
+            ),
+        ] {
+            assert_eq!(made("names", &files, name).unwrap_err(), want);
+        }
+    }
+}
