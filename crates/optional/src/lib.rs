@@ -9,6 +9,9 @@
 //! compiler writes it for `use optional` lines. A Rust component names its
 //! own with [`imports!`], which puts the section in its core module, and the
 //! image build ([`add`]) in the component made from that.
+//!
+//! An import can also be for every provider of an interface, not one, which
+//! its ID says ([`EVERY`]).
 
 #![no_std]
 
@@ -20,6 +23,11 @@ use alloc::vec::Vec;
 
 /// The custom section's name.
 pub const SECTION: &str = "squire:optional";
+
+/// The start of the `@external-id` of an import that has every provider of an
+/// interface, each a value, as the compiler makes it for `use every`. The
+/// interface's full name comes after it.
+pub const EVERY: &str = "every ";
 
 /// Say which imports this crate's component can do without, by the names
 /// they have in it:

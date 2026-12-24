@@ -21,7 +21,7 @@ fn eval(inputs: &[&str]) -> Vec<String> {
 }
 
 /// `line`, without the end that says whether a function is pure: that has
-/// tests of its own, in `crate::purity`.
+/// tests of its own, in `purity_tests.rs`.
 fn without_purity(line: &str) -> &str {
     [", not pure", ", pure", ", pure if its arguments are"]
         .iter()

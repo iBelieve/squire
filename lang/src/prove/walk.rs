@@ -26,8 +26,7 @@ use crate::ast::{
     Piece, Pos, Stmt, StmtKind, Target, UnOp, loop_head, walk as visit, walk_expr, walk_stmt, yields,
 };
 use crate::builtins::{self, Does};
-use crate::check::{Body, Kind, TypeInfo, is_self, map_types};
-use crate::purity::filled;
+use crate::check::{Body, Kind, TypeInfo, is_self, map_types, replace_params};
 use crate::types::{Eff, Ty, Width};
 use crate::value::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -518,7 +517,7 @@ impl<'p, 'a> Walk<'p, 'a> {
         };
         match self.info(name).map(|info| &info.body) {
             Some(Body::Enum(cases)) => cases.get(i).map_or(Vec::new(), |(_, holds)| {
-                holds.types().map(|ty| filled(ty, args)).collect()
+                holds.types().map(|ty| replace_params(ty, args)).collect()
             }),
             _ => Vec::new(),
         }
@@ -995,7 +994,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                 };
                 let mut all = BTreeMap::new();
                 for (field, fty) in fields {
-                    let part = self.part(*t, Part::Field(field.clone()), &filled(fty, args));
+                    let part = self.part(*t, Part::Field(field.clone()), &replace_params(fty, args));
                     all.insert(field.clone(), part);
                 }
                 all.insert(name.clone(), val);
@@ -1065,7 +1064,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             Body::Record(fields) => fields
                 .iter()
                 .find(|(f, _)| f == name)
-                .map(|(_, ty)| filled(ty, &args)),
+                .map(|(_, ty)| replace_params(ty, &args)),
             _ => None,
         };
         let own = own.unwrap_or_else(|| ty.clone());
@@ -1363,7 +1362,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                 Some((false, Body::Record(fields))) if each.iter().any(|v| matches!(v, Val::Record(..))) => {
                     let mut all = BTreeMap::new();
                     for (field, fty) in fields {
-                        let fty = filled(fty, args);
+                        let fty = replace_params(fty, args);
                         let each: Vec<Val> = each
                             .iter()
                             .map(|val| match val {
@@ -1691,7 +1690,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                     Some(Body::Record(fields)) => fields
                         .iter()
                         .find(|(f, _)| f == field)
-                        .map(|(_, t)| filled(t, args)),
+                        .map(|(_, t)| replace_params(t, args)),
                     _ => None,
                 };
                 let fty = fty.unwrap_or(Ty::Nil);
@@ -1929,7 +1928,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             Body::Record(fields) => fields
                 .iter()
                 .find(|(f, _)| **f == *field)
-                .map(|(_, ty)| filled(ty, args)),
+                .map(|(_, ty)| replace_params(ty, args)),
             _ => None,
         }
     }
@@ -2374,7 +2373,7 @@ impl Walk<'_, '_> {
         if let Some(base) = &base {
             for (field, fty) in all {
                 if !given.contains_key(field) {
-                    let val = self.field(s, base, field, &crate::purity::filled(fty, args))?;
+                    let val = self.field(s, base, field, &replace_params(fty, args))?;
                     given.insert(field.clone(), val);
                 }
             }

@@ -3111,6 +3111,25 @@ fn a_package_file_is_checked() {
 /// What a file's `use` lines can get wrong, each with a message that
 /// says what to do.
 #[test]
+fn every_provider_can_have_any_result() {
+    let (resolve, packages) = world_wit();
+    let source = r#"use every test:abi/Shelf
+use every test:abi/Books
+
+fn run(_args: List<Str>) -> Result<Nil, Str> {
+    for shelf in Shelf.providers() {
+        let is_ok = shelf.check() is Ok(_) && shelf.size() is Ok(_)
+        shelf.clear()?
+        print("{is_ok} {shelf.first().pages} {Books.providers().len()}")
+    }
+    Ok(nil)
+}
+"#;
+    let (_, _, desc, _) = crate::wit::world_in(source, resolve, &packages).unwrap();
+    crate::module::Module::check(&desc).unwrap();
+}
+
+#[test]
 fn use_lines_are_checked() {
     let (resolve, packages) = world_wit();
     let run = "fn run(_args: List<Str>) -> Result<Nil, Str> {\n    Host.nothing()\n    Ok(nil)\n}\n";
@@ -3150,6 +3169,26 @@ fn use_lines_are_checked() {
         (
             "use test:res/Host as A\nuse test:res/Host as B\n",
             "line 1: test:res/Host is imported twice, and it defines resources",
+        ),
+        (
+            "use test:abi/Host\nuse every test:abi/Host as Hosts\n",
+            "line 2: test:abi/Host is used on line 1 too: a file uses one provider, or each there is",
+        ),
+        (
+            "use every test:res/Host as Hosts\n",
+            "line 1: use every test:res/Host: nothing says which provider its [constructor]tally would go to",
+        ),
+        (
+            "use every test:abi/Named\n",
+            "line 1: use every test:abi/Named: its function provider-name would hide the one that each provider has",
+        ),
+        (
+            "use every test:abi/Typed\n",
+            "line 1: use every test:abi/Typed: it has a type Typed of its own",
+        ),
+        (
+            "use every test:abi/Shelf\nuse test:abi/Books\n",
+            "line 2: test:abi/Books comes from each provider of test:abi/Shelf (line 1), which has types from it, so nothing says whose count to call: `use every test:abi/Books` too",
         ),
         (
             "use test:abi/{Host, Waiter} for \"x\"\n",

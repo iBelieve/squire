@@ -12,7 +12,6 @@
 //! knows nothing of fixes, and one that finds other code than it expects
 //! gives none.
 
-use crate::builtins::{self, Does};
 use crate::diag::{Diagnostic, Kind};
 use crate::front;
 use crate::lexer::{Piece, Pos, Tok, lex};
@@ -443,9 +442,7 @@ fn unused_value(code: &Code, message: &str) -> Option<Edits> {
     let changes = call
         .trim_start_matches('.')
         .strip_suffix("(...)")
-        .is_some_and(|name| {
-            name == "remove" || builtins::find(name).is_some_and(|b| b.effect != Does::Nothing)
-        });
+        .is_some_and(|name| matches!(name, "remove" | "insert" | "pop" | "at_once"));
     if !(passes_on || changes || code.is(start, &Tok::Await)) {
         return None;
     }

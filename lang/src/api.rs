@@ -14,16 +14,15 @@
 //! Signatures are the source's own text, up to a function's body, so they
 //! have all that is written there: names, defaults, `own`, bounds. With the
 //! checker that checked the code, each function also says what nobody writes
-//! down: whether it is pure ([`crate::purity`]), and whether it suspends.
+//! down: whether it is pure (`lang/parser/purity.sq`), and whether it suspends.
 
 use crate::ast::{Block, Stmt, StmtKind, TraitDef, TypeBody};
-use crate::check::Checker;
+use crate::check::{Checker, Purity};
 use crate::diag::json_str;
 use crate::export::{Interface, Kind};
 use crate::lexer::{Pos, Tok, lex};
 use crate::module::{Header, Use};
 use crate::package::{AllFaked, Source, Wrong};
-use crate::purity::{Pass, Purity};
 use crate::types::Ty;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -110,7 +109,6 @@ pub fn of(source: &Source, module: Option<&str>, checker: Option<&Checker>) -> R
         source,
         lines: read.text.lines().collect(),
         checker,
-        pass: checker.map(Pass::new),
     };
     // The root's own path, unless another file is asked about.
     let path = module.unwrap_or(source.path());
@@ -156,7 +154,11 @@ pub fn of(source: &Source, module: Option<&str>, checker: Option<&Checker>) -> R
 /// A `use` line for each interface of `one`.
 fn use_lines(one: &Use) -> impl Iterator<Item = String> {
     one.interfaces.iter().map(|(name, alias)| {
-        let mut line = String::from(if one.optional { "use optional " } else { "use " });
+        let mut line = String::from(match (one.optional, one.every) {
+            (true, _) => "use optional ",
+            (_, true) => "use every ",
+            _ => "use ",
+        });
         line.push_str(&interface(one, name, alias.as_deref()));
         if let Some(id) = &one.external_id {
             line.push_str(&format!(" for {}", json_str(id)));
@@ -183,7 +185,6 @@ struct Writer<'a> {
     /// Every file's text, by line.
     lines: Vec<&'a str>,
     checker: Option<&'a Checker>,
-    pass: Option<Pass<'a>>,
 }
 
 impl Writer<'_> {
@@ -406,7 +407,7 @@ impl Writer<'_> {
         // a trait's methods do is not known here.
         let mut bounds = scheme.bounds.iter().flat_map(|traits| traits.iter());
         let open = self.source.is_library() && bounds.any(|name| checker.traits().contains_key(name));
-        let purity = match self.pass.as_mut()?.function(name) {
+        let purity = match checker.purity(name) {
             Purity::Pure if open => Purity::IfPassed,
             purity => purity,
         };

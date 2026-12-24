@@ -30,11 +30,11 @@ pub class Writer {
     var known: Map<Str, U32>,
     /// For a tree that is checked: what the types noted in it turned out to be. Then
     /// each expression has its note too (wire_checked.sq).
-    solved: Option<Checker>,
+    checker: Option<Checker>,
 }
 
-pub fn Writer.new(solved: Option<Checker> = None) -> Writer {
-    Writer { parts: [], numbers: [], texts: [], floats: [], known: Map(), solved }
+pub fn Writer.new(checker: Option<Checker> = None) -> Writer {
+    Writer { parts: [], numbers: [], texts: [], floats: [], known: Map(), checker }
 }
 
 /// The parts of the numbers, the texts and the floats.
@@ -295,6 +295,7 @@ fn Writer.interface_uses(self, uses: List<InterfaceUse>) {
 fn Writer.interface_use(self, one: InterfaceUse) {
     self.pos(one.at)
     self.flag(one.optional)
+    self.flag(one.every)
     self.text(one.package)
     self.optional_text(one.version)
     self.used(one.names)
@@ -547,7 +548,7 @@ fn Writer.function(self, def: Function) {
         }
     }
     self.flag(def.of_layout)
-    if self.solved is Some(_) {
+    if self.checker is Some(_) {
         self.noted_function(def)
     }
     self.pos(def.at)
@@ -856,7 +857,7 @@ fn Writer.case(self, case: CaseName) {
     self.flag(case.bare)
     if case.is_implied() {
         self.put(0)
-        if self.solved is Some(_) {
+        if self.checker is Some(_) {
             // What the checker found.
             self.name(case.owner)
         }
@@ -948,7 +949,7 @@ pub fn Writer.pattern(self, pattern: Pattern) {
             self.flag(b)
         }
         // Code that is checked has its value.
-        .Const(name) => match self.solved {
+        .Const(name) => match self.checker {
             Some(checker) => self.pattern(checker.with_values(pattern)),
             None => {
                 self.put(11)

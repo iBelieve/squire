@@ -1,0 +1,91 @@
+// Sets of things, each of which is a number: small ones, from 0. The sets that
+// walk.sq's users make are joined and compared far more often than they grow, so each
+// is a bit for each number.
+
+pub record Things {
+    /// The bits of the numbers from 0, 64 to a word. The last word is not 0.
+    words: List<U64>,
+}
+
+pub let NOTHING = Things { words: [] }
+
+/// The set of only `n`.
+pub fn only(n: Int) -> Things {
+    let words = (0..n / 64).iter().map(fn(_) { u64(0) }).to_list()
+    Things { words: words + [u64(1) << (n % 64)] }
+}
+
+pub fn Things.is_empty(self) -> Bool { self.words.len() == 0 }
+
+pub fn Things.has(self, n: Int) -> Bool {
+    match self.words.get(n / 64) { Some(word) => (word >> (n % 64)) & 1 == 1, None => false }
+}
+
+/// Whether all of `other` is in it.
+pub fn Things.has_all(self, other: Things) -> Bool {
+    if other.words.len() > self.words.len() {
+        return false
+    }
+    for i in 0..other.words.len() {
+        if other.words[i] & !self.words[i] != 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// What is in it or in `other`.
+pub fn Things.and(self, other: Things) -> Things {
+    if self.has_all(other) {
+        return self
+    }
+    let (long, short) = if self.words.len() < other.words.len() { (other.words, self.words) } else { (self.words, other.words) }
+    var words = list(long)
+    for i in 0..short.len() {
+        words[i] = words[i] | short[i]
+    }
+    Things { words }
+}
+
+/// What is in it and not in `other`.
+pub fn Things.without(self, other: Things) -> Things {
+    var words: List<U64> = []
+    for (i, word) in self.words.iter().enumerate() {
+        words.push(word & !other.words.get(i).unwrap_or(0))
+    }
+    while words.last() == Some(0) {
+        let _ = words.pop()
+    }
+    Things { words }
+}
+
+/// Its numbers, the smallest first.
+pub fn Things.numbers(self) -> List<Int> {
+    var numbers: List<Int> = []
+    for (i, word) in self.words.iter().enumerate() {
+        var left = word
+        var n = i * 64
+        while left != 0 {
+            if left & 1 == 1 {
+                numbers.push(n)
+            }
+            left = left >> 1
+            n += 1
+        }
+    }
+    numbers
+}
+
+fn all_of(numbers: List<Int>) -> Things { numbers.iter().reduce(NOTHING, fn(all, n) { all.and(only(n)) }) }
+
+test "sets of things" {
+    let few = all_of([3, 0, 63])
+    let far = all_of([64, 3, 200])
+    assert_eq(few.numbers(), [0, 3, 63])
+    assert_eq(few.and(far).numbers(), [0, 3, 63, 64, 200])
+    assert_eq(few.and(far), far.and(few))
+    assert_eq((far.without(few).numbers(), far.without(only(200)), few.without(few)), ([64, 200], all_of([3, 64]), NOTHING))
+    assert_eq([far.has(200), far.has(201), far.has(500), NOTHING.has(0)], [true, false, false, false])
+    assert_eq([far.has_all(only(3)), far.has_all(few), few.has_all(far), few.has_all(NOTHING)], [true, false, false, true])
+    assert_eq((NOTHING.is_empty(), few.is_empty()), (true, false))
+}

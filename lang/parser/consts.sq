@@ -1,7 +1,7 @@
 // What runs as the program is built (lang/src/comptime.rs): its consts and comptime
 // asserts. Each reads no global but other consts, which are all that is set by then,
-// and a const holds data that can go into the program as it is. Rust sees that each is
-// pure (lang/src/purity.rs). A top-level `let` of data fixed before the program runs is
+// and a const holds data that can go into the program as it is. promises.sq sees that each
+// is pure. A top-level `let` of data fixed before the program runs is
 // a const.
 use @/changes/Input
 use @/checker/{Checker, earliest}
