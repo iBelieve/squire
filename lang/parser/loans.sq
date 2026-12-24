@@ -60,6 +60,7 @@ fn Checker.loan_of(self, expr: Expr) -> Option<List<Place>> {
             let rest = match otherwise { Some(other) => other.note.lent_from, None => None }
             all_of([tail_loan(then), rest])
         }
+        .IfAll { all, otherwise } => all_of([all.note.lent_from, otherwise.note.lent_from]),
         .Match { arms, .. } => all_of(arms.iter().map(fn(arm) { arm.body.note.lent_from }).to_list()),
         _ => None,
     }
@@ -271,6 +272,10 @@ pub fn Expr.mark_result(self) {
                 other.mark_result()
             }
         }
+        .IfAll { all, otherwise } => {
+            all.mark_result()
+            otherwise.mark_result()
+        }
         .Match { arms, .. } => for arm in arms { arm.body.mark_result() },
         .Call { callee: Expr { kind: .Case(_), .. }, args } => for arg in args { arg.value.mark_result() },
         .Record { fields, .. } => for field in fields { field.value.mark_result() },
@@ -287,7 +292,7 @@ pub fn mark_last(body: List<Stmt>) { if let Some(value) = last_value(body) { val
 fn Checker.lends_out(self, expr: Expr, ty: Ty) -> Result<Nil, Str> {
     match expr.kind {
         // Their parts are checked as they are.
-        .Block(_) | .Body(_) | .If { .. } | .Match { .. } | .Case(_) | .Tuple(_) | .Record { .. } | .Call { callee: Expr { kind: .Case(_), .. }, .. } => return Ok(nil),
+        .Block(_) | .Body(_) | .If { .. } | .IfAll { .. } | .Match { .. } | .Case(_) | .Tuple(_) | .Record { .. } | .Call { callee: Expr { kind: .Case(_), .. }, .. } => return Ok(nil),
         _ => {}
     }
     if let Some(places) = expr.note.lent_from {
@@ -325,6 +330,7 @@ fn Checker.holds_none(self, expr: Expr, ty: Ty) -> Bool {
         // Of branches, each that gives a value.
         .Block(body) => self.gives_none(body),
         .If { then, otherwise: Some(other), .. } => self.gives_none(then) && self.holds_none_now(other),
+        .IfAll { all, otherwise } => self.holds_none_now(all) && self.holds_none_now(otherwise),
         .Match { arms, .. } => arms.iter().all(fn(arm) { self.holds_none_now(arm.body) }),
         .Call { callee, args } => match callee.variable() {
             Some("todo") => true,
@@ -389,6 +395,10 @@ fn Expr.mark_none(self) {
             if let Some(other) = otherwise {
                 other.mark_none()
             }
+        }
+        .IfAll { all, otherwise } => {
+            all.mark_none()
+            otherwise.mark_none()
         }
         .Match { arms, .. } => for arm in arms { arm.body.mark_none() },
         .Case(_) => {}

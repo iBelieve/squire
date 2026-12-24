@@ -300,3 +300,19 @@ Some("d") Some("e") true
 drop c
 drop d
 drop e
+---
+0
+0
+2
+0
+the spare
+0
+the spare
+0
+h1
+cleared, with 2
+h2
+2
+the spare
+0
+h9

@@ -151,8 +151,17 @@ pub fn Checker.well_formed(self, name: Str, args: List<Ty>) {
 /// known, as `Int` is.
 fn Checker.names_a_type(self, def: Function, name: Str) -> Bool {
     let Some(.Named { args, .. }) = def.receiver else { return false }
-    let is_there = args.iter().any(fn(arg) { match arg { .Named { name: one, .. } => one.means == name, _ => false } })
+    let is_there = args.iter().any(fn(arg) { names_type(arg, name) })
     is_there && (BUILT_IN_TYPES.contains(name) || self.known.types.contains_key(name))
+}
+
+/// Whether the type `ty` has the name `name` in it.
+fn names_type(ty: Type, name: Str) -> Bool {
+    match ty {
+        .Named { name: one, args } => one.means == name || args.iter().any(fn(arg) { names_type(arg, name) }),
+        .Tuple(parts) => parts.iter().any(fn(part) { names_type(part, name) }),
+        .Fn { .. } | .Lent(_) => false,
+    }
 }
 
 fn names_of(traits: List<Name>) -> List<Str> { traits.iter().map(fn(name) { name.means }).to_list() }

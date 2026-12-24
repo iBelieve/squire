@@ -564,6 +564,7 @@ pub fn Checker.forget_statement(self) {
     self.last_lent = None
     self.loops = []
     self.heads = []
+    self.failing = []
     self.lent_places = []
     self.changing = []
     self.walked = []

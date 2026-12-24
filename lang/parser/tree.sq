@@ -141,6 +141,8 @@ pub enum StmtKind {
     Yield(Expr),
     Break,
     Continue,
+    /// Go to the `otherwise` of the IfAll around it.
+    ToElse,
     Expr(Expr),
     /// A `requires` or `ensures`, among the statements of its function.
     Contract(Claim),
@@ -290,6 +292,9 @@ pub enum ExprKind {
     /// its value.
     Body(List<Stmt>),
     If { cond: Expr, then: List<Stmt>, otherwise: Option<Expr> },
+    /// An `if` that has an `else` and several conditions, of which some name things.
+    /// `all` is an if in an if for each, which has a `ToElse` where its condition is false.
+    IfAll { all: Expr, otherwise: Expr },
     While { cond: Expr, body: List<Stmt> },
     /// `at` is where the pattern is.
     WhileLet { at: Pos, pattern: Pattern, value: Expr, body: List<Stmt> },

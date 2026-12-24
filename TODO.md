@@ -172,6 +172,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a parameter be a `sync Iter<T>`, which a plain `for` walks. Only functions can be `sync` now.
 - Make the fields of a record that hold functions say `sync fn`, or let them hold functions that suspend. They hold only `sync` ones now, and nothing says so where they are written.
 - Use `sync fn` in `lang/parser`, for its functions that call what they are passed with an `await` that does nothing, once the seed is made from a parser that knows it.
+- Use `flatten` in `lang/parser`, where a loop or a helper drops the `None`s of a list, once the seed is made by a compiler that has it.
+- Flatten an Iter of lists or of Iters into one of their items. `flatten` is only for Options, and a type has one method of a name.
 - Give a function that takes or makes an `Iter` a resource for good, with `own`. It can only be lent one.
 - Implement traits for generic types that hold a resource, such as `Box<File>`.
 - Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
@@ -243,4 +245,5 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## CI
 
+- Record in `lang/parser/seed.txt` which Rust made the seed, and make it with that one again. The check of the seed (`tools/seed.sh --verify`) fails after each new Rust until there is a new seed.
 - Make the boot tests in QEMU faster: they are the slowest jobs, with the unit tests.

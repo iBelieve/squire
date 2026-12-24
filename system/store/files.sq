@@ -225,10 +225,8 @@ fn write_draft<D: Disk>(store: Store<D>, place: Place, own data: Stream<Bytes, S
             part = part[size..part.len()]
         }
     }
-    if let Some(file) = before {
-        if !is_at(store, place, file)? {
-            return Err("the file was removed or moved while it was saved")
-        }
+    if let Some(file) = before and !is_at(store, place, file)? {
+        return Err("the file was removed or moved while it was saved")
     }
     if draft.size == 0 {
         return write_all(store, place, part)
@@ -343,10 +341,8 @@ fn check_target<D: Disk>(store: Store<D>, to: Place) -> Result<Nil, Str> {
 pub fn remove<D: Disk>(store: Store<D>, place: Place) -> Result<Nil, Str> {
     clean_up(store)
     let moved = store.change(fn() {
-        if let Some(there) = store.find(place.path())? {
-            if !there.is_folder() {
-                return set_aside(store, place, there)
-            }
+        if let Some(there) = store.find(place.path())? and !there.is_folder() {
+            return set_aside(store, place, there)
         }
         store.volume.remove(folder(store, place.folder)?, place.entry)
     })
@@ -360,10 +356,9 @@ pub fn rename<D: Disk>(store: Store<D>, from: Place, to: Place, replace: Bool) -
     clean_up(store)
     store.change(fn() {
         // A file that is replaced can be brought back, like a deleted one.
-        if let (true, Some(moving), Some(there)) = (replace, store.find(from.path())?, store.find(to.path())?) {
-            if !moving.is_folder() && !there.is_folder() && moving.number != there.number {
-                set_aside(store, to, there)?
-            }
+        if replace and let Some(moving) = store.find(from.path())? and let Some(there) = store.find(to.path())? and
+            !moving.is_folder() && !there.is_folder() && moving.number != there.number {
+            set_aside(store, to, there)?
         }
         store.volume.rename(folder(store, from.folder)?, from.entry, folder(store, to.folder)?, to.entry, replace)
     })

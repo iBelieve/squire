@@ -529,3 +529,30 @@ fn Tree.find(self, n: Int) -> lent Option<H> {
 }
 let tree = Tree { all: [(1, [(1, h("c")), (2, h("d"))]), (5, [(1, h("e"))])] }
 print(tree.find(3).map(fn(x) { x.name }), tree.find(6).map(fn(x) { x.name }), tree.find(9) is None)
+---
+// Conditions that name what is lent.
+resource H { n: Int }
+fn H.drop(self) { print("h{self.n}") }
+resource S { var hs: List<H>, spare: H }
+fn S.find(self, n: Int) -> lent Option<H> { self.hs.iter().find(fn(h) { h.n == n }) }
+fn S.big(self, n: Int) -> lent H { if n > 0 and let Some(h) = self.find(n) and h.n > 1 { h } else { self.spare } }
+let s = S { hs: [H { n: 1 }, H { n: 2 }], spare: H { n: 9 } }
+fn S.clear(self) { self.hs = [] }
+fn clear() { s.clear() }
+fn size(n: Int) -> Int {
+    let some = if n > 0 and let twice = n * 2 and twice > 3 { s.find(n) } else { None }
+    match some { Some(h) => h.n, None => 0 }
+}
+fn look(n: Int, stop: Bool) -> Int {
+    if let h = s.big(n) and h.n < 5 {
+        clear()
+        print("cleared, with {h.n}")
+        if stop { return h.n }
+    } else {
+        print("the spare")
+    }
+    0
+}
+for n in 0..4 { print(size(n)) }
+for n in 0..3 { print(look(n, true)) }
+print(look(2, true))

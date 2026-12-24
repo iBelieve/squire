@@ -74,10 +74,8 @@ pub fn Volume<D>.raw_inode(self, number: Int) -> Result<Bytes, Str>
 {
     let (block, at) = self.place_of(number)?
     let raw = self.blocks.block(block, .Several)?[at..at + self.superblock.inode_size]
-    if let Some(seed) = self.superblock.seed {
-        if sealed(bytes(raw), number, seed) != raw {
-            return Err("the file system is damaged: inode {number} is not as it was written")
-        }
+    if let Some(seed) = self.superblock.seed and sealed(bytes(raw), number, seed) != raw {
+        return Err("the file system is damaged: inode {number} is not as it was written")
     }
     Ok(raw)
 }

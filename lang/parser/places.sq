@@ -69,6 +69,7 @@ pub fn Expr.tails(self) -> List<Expr> {
             let rest = match otherwise { Some(other) => other.tails(), None => [] }
             block_tails(then) + rest
         }
+        .IfAll { all, otherwise } => all.tails() + otherwise.tails(),
         .Match { arms, .. } => {
             var all: List<Expr> = []
             for arm in arms {
