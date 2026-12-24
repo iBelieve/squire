@@ -1,7 +1,7 @@
 // SQL text to tokens.
 use @/digits/real_in
 use @/number/{is_space, whole_number}
-use @/value/{Value, upper}
+use @/value/Value
 
 pub enum Tok {
     /// A keyword or a name, in upper case. Which it is depends on where it
@@ -72,7 +72,7 @@ fn Lexer.skip_digits(self) {
 
 /// Whether a `_` between two digits is next, of numbers in base `base`.
 fn Lexer.at_joint(self, base: Int) -> Bool {
-    let is_digit = fn(b: U8) { digit(b) >= 0 && digit(b) < base }
+    let is_digit = fn(b: U8) { char(b).to_digit(base) is Some(_) }
     self.peek(0) == '_' && self.at > 0 && is_digit(self.sql.byte_at(self.at - 1)) && is_digit(self.peek(1))
 }
 
@@ -99,7 +99,7 @@ fn Lexer.next(self) -> Result<Bool, Str> {
         self.number()?
     } else if in_name(b) && b != '$' {
         self.skip_name()
-        .Word(upper(self.text_from(start)))
+        .Word(self.text_from(start).to_ascii_uppercase())
     } else if b == '?' {
         self.at += 1
         while self.peek(0).is_ascii_digit() {
@@ -169,24 +169,15 @@ fn Lexer.quoted(self, close: U8) -> Result<Str, Str> {
 fn Lexer.blob(self) -> Result<Tok, Str> {
     self.at += 1
     let digits = bytes(self.quoted('\'')?)
-    if digits.len() % 2 != 0 || digits.iter().any(fn(b) { digit(b) < 0 }) {
-        return Err("a BLOB is written as pairs of hexadecimal digits: x'53ff'")
+    let refused = "a BLOB is written as pairs of hexadecimal digits: x'53ff'"
+    if digits.len() % 2 != 0 {
+        return Err(refused)
     }
     var data = bytes(digits.len() / 2)
-    for i in 0..data.len() {
-        data[i] = u8(digit(digits[i * 2]) * 16 + digit(digits[i * 2 + 1]))
+    for (i, digit) in digits.iter().map(char).enumerate() {
+        data[i / 2] = data[i / 2] << 4 | u8(digit.to_digit(16).ok_or(refused)?)
     }
     Ok(.Constant(.Blob(data)))
-}
-
-/// What the hexadecimal digit `b` is, or -1 if it is none.
-fn digit(b: U8) -> Int {
-    match b {
-        '0'..='9' => int(b - '0'),
-        'a'..='f' => int(b - 'a') + 10,
-        'A'..='F' => int(b - 'A') + 10,
-        _ => -1,
-    }
 }
 
 fn Lexer.number(self) -> Result<Tok, Str> {
@@ -195,12 +186,12 @@ fn Lexer.number(self) -> Result<Tok, Str> {
         self.at += 2
         var number = 0
         var digits = 0
-        while digit(self.peek(0)) >= 0 || self.at_joint(16) {
+        while char(self.peek(0)).is_ascii_hexdigit() || self.at_joint(16) {
             if self.peek(0) == '_' {
                 self.at += 1
                 continue
             }
-            number = number << 4 | digit(self.peek(0))
+            number = number << 4 | char(self.peek(0)).to_digit(16).expect("it is a digit")
             // Zeros in front do not count.
             digits += if number == 0 { 0 } else { 1 }
             self.at += 1

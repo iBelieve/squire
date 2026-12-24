@@ -48,14 +48,8 @@ fn name_for(time: Int, number: Int) -> Str {
 
 /// The time and the number in the name `name`, if it has them.
 fn parted(name: Str) -> Option<(Int, Int)> {
-    let parts = name.split("-")
-    if parts.len() != 2 {
-        return None
-    }
-    match (parts[0].parse_int(), parts[1].parse_int()) {
-        (Ok(time), Ok(number)) => Some((time, number)),
-        _ => None,
-    }
+    let (time, number) = name.split_once("-")?
+    Some((time.parse_int().ok()?, number.parse_int().ok()?))
 }
 
 /// When the file that has the name `name` now was deleted.
@@ -120,8 +114,8 @@ pub fn deleted_from<D: Disk>(store: Store<D>, place: Place) -> Result<List<Gone>
     let inside = "{place.path()}/"
     var all = []
     for gone in deleted(store)? {
-        if gone.path.starts_with(inside) {
-            all.push(Gone { path: gone.path.byte_slice(start: inside.byte_len(), end: gone.path.byte_len()), ..gone })
+        if let Some(path) = gone.path.strip_prefix(inside) {
+            all.push(Gone { path, ..gone })
         }
     }
     Ok(all)

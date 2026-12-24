@@ -7,7 +7,7 @@ use @/pages/Pages
 use @/parser/{Expr, Parser}
 use @/record/Record
 use @/select/Select
-use @/value/{Affinity, Collation, Value, lower, same_name}
+use @/value/{Affinity, Collation, Value, same_name}
 
 /// What to do about a row that a constraint does not allow.
 pub enum Conflict {
@@ -488,8 +488,8 @@ fn Reader.all_keys(self, primary: Option<DeclaredKey>, has_rowid: Bool) -> Resul
         }
         let key = self.key(declared)
         // One like another has no index of its own.
-        let same = list(0..keys.len()).iter().find(fn(i) {
-            let (other, n) = keys[i]
+        let same = keys.iter().position(fn(one) {
+            let (other, n) = one
             n > 0 && other.columns == key.columns && other.collations == key.collations
         })
         if let Some(i) = same {
@@ -503,7 +503,7 @@ fn Reader.all_keys(self, primary: Option<DeclaredKey>, has_rowid: Bool) -> Resul
         keys.push((key, number))
         number += 1
     }
-    if let Some(i) = list(0..keys.len()).iter().find(fn(i) { keys[i].0.primary && !has_rowid }) {
+    if let Some(i) = keys.iter().position(fn(key) { key.0.primary && !has_rowid }) {
         keys[i] = (keys[i].0.once(), keys[i].1)
     }
     Ok(list(keys))
@@ -719,7 +719,7 @@ fn Reader.default(self, name: Str, kind: Str) -> Result<(Value, Option<Expr>), S
         for other in ["_", "(", ")", "+", " "] {
             digits = digits.replace(from: other, to: "")
         }
-        let number = if digits.starts_with("-") { digits.byte_slice(start: 1, end: digits.byte_len()) } else { digits }
+        let number = digits.strip_prefix("-").unwrap_or(digits)
         if bytes(number).iter().all(U8.is_ascii_digit) {
             return Ok((.Text(digits), Some(expr)))
         }
@@ -732,7 +732,7 @@ fn is_constant(expr: Expr) -> Bool {
     let every = fn(all: List<Expr>) { all.iter().all(is_constant) }
     match expr {
         .Constant(_) | .Now(_) => true,
-        .Name { table: None, name, quotes: .None } => lower(name) == "true" || lower(name) == "false",
+        .Name { table: None, name, quotes: .None } => name.to_ascii_lowercase() == "true" || name.to_ascii_lowercase() == "false",
         .Name { .. } | .Parameter(_) => false,
         .Unary { of, .. } | .Cast { of, .. } | .Collate { of, .. } => is_constant(of),
         .Binary { left, right, .. } => is_constant(left) && is_constant(right),
@@ -756,7 +756,7 @@ fn constant(expr: Expr) -> Option<Value> {
     match expr {
         .Constant(value) => Some(value),
         // SQLite takes a name for text here.
-        .Name { name, quotes, .. } => Some(match lower(name) {
+        .Name { name, quotes, .. } => Some(match name.to_ascii_lowercase() {
             "true" if quotes == .None => .Integer(1),
             "false" if quotes == .None => .Integer(0),
             _ => .Text(name),
@@ -946,12 +946,7 @@ fn Parser.deferrable(self) -> Result<Nil, Str> {
 
 /// Which of the columns called `names` is `name`.
 fn number_of(name: Str, names: List<Str>) -> Option<Int> {
-    for (i, other) in names.iter().enumerate() {
-        if same_name(name, other) {
-            return Some(i)
-        }
-    }
-    None
+    names.iter().position(fn(other) { same_name(name, other) })
 }
 
 /// The number of the column `name`.
@@ -961,7 +956,7 @@ pub fn Table.column(self, name: Str) -> Option<Int> {
 
 /// Whether `name` is another name of the rowid.
 pub fn Table.is_rowid(self, name: Str) -> Bool {
-    match lower(name) {
+    match name.to_ascii_lowercase() {
         "rowid" | "oid" | "_rowid_" => self.has_rowid,
         _ => false,
     }

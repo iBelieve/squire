@@ -253,6 +253,13 @@ pub fn push(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     Ok(())
 }
 
+pub fn push_all(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    let push_all = helpers::list_push_all(c, &tys[0]);
+    f.emit(I::Call(push_all));
+    f.emit(I::I32Const(0));
+    Ok(())
+}
+
 pub fn insert(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     let insert = helpers::list_insert(c, &tys[0]);
     f.emit(I::Call(insert));

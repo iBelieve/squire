@@ -288,3 +288,55 @@ for _ in xs {
 // A list holds so much and no more.
 var xs = list(0..1048576)
 xs.insert(5, 0)
+---
+// A list's items after another's.
+var xs = [1]
+xs.push_all([2, 3])
+xs.push_all([])
+xs.push_all(xs)
+print(xs)
+for i in 0..20 { xs.push_all([i, i * i]) }
+print(xs.len(), xs[xs.len() - 1])
+// The items are copies: lists in them change on their own.
+var rows = [[1], [2]]
+let more = [[3], [4]]
+rows.push_all(more)
+rows.push_all(rows)
+rows[0].push(10)
+rows[2].push(30)
+rows[6].push(70)
+print(rows, more)
+class Page { var lines: List<Str> }
+let page = Page { lines: [] }
+fn lines() -> List<Str> { ["a", "b"] }
+page.lines.push_all(lines())
+page.lines.push_all(page.lines)
+print(page.lines)
+var shared = [1, 2]
+let kept = Page { lines: ["x"] }
+let copy = list(kept.lines)
+kept.lines.push_all(["y"])
+shared.push_all(list(shared))
+print(copy, kept.lines, shared)
+var small: List<U8> = [200]
+small.push_all([7, 8])
+print(small)
+record Pair { a: Int, b: Str }
+var letters = ['a']
+var floats = [1.5]
+var longs = [u64(1)]
+var pairs = [Pair { a: 1, b: "x" }]
+letters.push_all(['b'])
+floats.push_all([2.5])
+longs.push_all([u64(2)])
+pairs.push_all([Pair { a: 2, b: "y" }])
+print(letters, floats, longs, pairs)
+---
+var xs = [1, 2]
+fn grow() { xs.push_all([3]) }
+for _ in xs {
+    grow()
+}
+---
+var xs = list(0..1048576)
+xs.push_all([0])

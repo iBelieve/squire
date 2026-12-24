@@ -394,8 +394,8 @@ fn guid(raw: Bytes) -> Str {
 /// bits shows as `?`: a name is only to look at.
 fn name(raw: Bytes) -> Str {
     let out = StrBuilder()
-    for i in 0..raw.len() / 2 {
-        let unit = int(raw.u16_le(i * 2))
+    for at in (0..raw.len()).step_by(2) {
+        let unit = int(raw.u16_le(at))
         if unit == 0 {
             break
         }

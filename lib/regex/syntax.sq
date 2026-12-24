@@ -327,10 +327,7 @@ fn Parser.code(self, digits: Int) -> Result<Char, Str> {
     var count = 0
     while if braces { !self.skip(r"}") } else { count < digits } {
         let c = self.next("a character's number")?
-        if !c.is_ascii_hexdigit() {
-            return Err("{c} is no hexadecimal digit")
-        }
-        number = number * 16 + if c.is_ascii_digit() { int(c) - int('0') } else { int(c.to_ascii_lowercase()) - int('a') + 10 }
+        number = number * 16 + c.to_digit(16).ok_or("{c} is no hexadecimal digit")?
         count += 1
         if number > 0x10_ffff {
             return Err("no character has a number this large")
@@ -363,9 +360,7 @@ fn Parser.class(self) -> Result<List<Span>, Str> {
             }
             spans.push(span_of(low: low, high: self.member()?)?)
         } else {
-            for span in low {
-                spans.push(span)
-            }
+            spans.push_all(low)
         }
     }
     // In any case first: `(?i)[^a]` is no A either.
@@ -468,7 +463,7 @@ test "patterns that are wrong say why" {
             Err(error) => assert(error.starts_with("character {at} of the pattern: ") && error.contains(why), "{pattern}: {error}"),
         }
     }
-    let deep = ["("].repeat(51).join("")
+    let deep = "(".repeat(51)
     assert(parse(deep) is Err(_), "51 groups in each other")
 }
 

@@ -203,7 +203,7 @@ fn sample() -> Bytes {
         [.Integer(8), .Text("f")],
         [.Integer(13), .Text("g")],
     ])
-    let long = builder.table([[.Text(many("x", 2000))], [.Text("short")]])
+    let long = builder.table([[.Text("x".repeat(2000))], [.Text("short")]])
     // After the header, the first page has the root of the list of tables.
     let schema = builder.root_of([
         [.Text("table"), .Text("m"), .Text("m"), .Integer(m), .Text(M)],
@@ -224,11 +224,6 @@ fn sample() -> Bytes {
     }
     header_of(builder.pages.len()).write_to(data, 0)
     data
-}
-
-/// `count` of the character `s`.
-fn many(s: Str, count: Int) -> Str {
-    [s].repeat(count).join("")
 }
 
 fn shown(value: Value) -> Str {

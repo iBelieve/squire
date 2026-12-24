@@ -3,7 +3,7 @@
 use @/args/{number, one}
 use @/place/Place
 use dates/date_and_time
-use terminal/{pad_end, pad_start, text_lines}
+use terminal/text_lines
 
 // The most bytes `cat` prints. The serial port is for ASCII, so any other
 // character shows as `?`.
@@ -27,19 +27,17 @@ fn entry_line(entry: Entry) -> Str {
 
 fn file_line(time: Option<U64>, name: Str, info: FileInfo) -> Str {
     let version = if info.unversioned { "unversioned" } else { "v{info.version}" }
-    "{when(time)}  {pad_end(name, 24)} {size(info.size)}  {version}"
+    "{when(time)}  {name.pad_end(24)} {size(info.size)}  {version}"
 }
 
 /// The date and time `time`, in seconds since 1970, or "-", as wide.
 fn when(time: Option<U64>) -> Str {
-    pad_end(match time {
-        Some(seconds) => date_and_time(int(seconds)),
-        None => "-",
-    }, 16)
+    let text = match time { Some(seconds) => date_and_time(int(seconds)), None => "-" }
+    text.pad_end(16)
 }
 
 fn size(bytes: U64) -> Str {
-    "{pad_start(str(bytes), 9)} bytes"
+    "{str(bytes).pad_start(9)} bytes"
 }
 
 pub fn cat(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
@@ -121,7 +119,7 @@ pub fn versions(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     let file = place.open_file(one(args, "takes a file")?, false)?
     var lines = ["labels: {file.labels()?.join(", ")}"]
     for v in file.versions()? {
-        lines.push("v{pad_end(str(v.number), 4)} {when(if v.time == 0 { None } else { Some(v.time) })} {size(v.size)}  {v.hash.byte_slice(start: 0, end: 16)}")
+        lines.push("v{str(v.number).pad_end(4)} {when(if v.time == 0 { None } else { Some(v.time) })} {size(v.size)}  {v.hash.byte_slice(start: 0, end: 16)}")
     }
     Ok(lines)
 }

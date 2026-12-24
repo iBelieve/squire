@@ -3627,7 +3627,7 @@ impl Walk<'_, '_> {
                     let more = walk.str_len(&vals[0], Part::ByteLen);
                     len.plus(1, &more)
                 }
-                "push_bytes" => {
+                "push_bytes" | "push_all" => {
                     let more = walk.len(&vals[0]);
                     len.plus(1, &more)
                 }

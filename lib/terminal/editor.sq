@@ -112,7 +112,7 @@ fn Editor.rub_out(self, n: Int) -> Edit
     requires n >= 0 && n <= self.line.byte_len()
 {
     self.line = self.line.byte_slice(start: 0, end: self.line.byte_len() - n)
-    if n == 0 { .Nothing } else { .Echo([RUB_OUT].repeat(n).join("")) }
+    if n == 0 { .Nothing } else { .Echo(RUB_OUT.repeat(n)) }
 }
 
 // What `typed` does, but for the bytes that do nothing.
@@ -166,7 +166,7 @@ test "escape sequences and control bytes do nothing" {
 
 test "a line has a limit" {
     let editor = Editor()
-    let long = ["x"].repeat(MAX_LINE + 10).join("")
+    let long = "x".repeat(MAX_LINE + 10)
     assert_eq(feed_all(editor, bytes(long)).len(), MAX_LINE)
     assert_eq(feed_all(editor, bytes("\r")), [.Enter(long.byte_slice(start: 0, end: MAX_LINE))])
 }

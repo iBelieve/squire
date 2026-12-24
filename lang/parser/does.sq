@@ -1140,7 +1140,8 @@ fn Walk.call_builtin(self, expr: Expr, name: Str, first: Option<Expr>, args: Lis
         (.Changes, Some(place)) => {
             self.change(on, changing(expr.at, place))
             for value in args[1..args.len()] {
-                self.put(into: on, value, is_part: false)
+                // push_all puts in the items of the list, not the list.
+                self.put(into: on, value: if name == "push_all" { self.held(value) } else { value }, is_part: false)
             }
         }
         (.Runs, _) => {

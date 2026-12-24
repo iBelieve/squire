@@ -119,7 +119,7 @@ pub fn Neighbors.learn(self, address: U32, mac: Bytes, now: Int, is_wanted: Bool
         // The one learned first goes, if there are too many.
         let _ = self.known.remove(address)
         if self.known.len() == MAX_KNOWN {
-            if let Some(oldest) = self.known.keys().find(fn(_) { true }) {
+            if let Some(oldest) = self.known.keys().first() {
                 let _ = self.known.remove(oldest)
             }
         }

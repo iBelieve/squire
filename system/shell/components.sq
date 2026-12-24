@@ -10,7 +10,7 @@ use squire:launch/Launcher
 use @/args/one
 use @/files/{last_name, name_of}
 use @/place/Place
-use terminal/{cut, pad_end}
+use terminal/cut
 
 // The interfaces the shell passes on to what it starts, when they import
 // them.
@@ -147,7 +147,7 @@ pub fn ps() -> List<Str> {
 }
 
 fn ps_line(name: Str, component: Str, notes: Str) -> Str {
-    "{pad_end(name, 24)} {pad_end(component, 16)} {notes}"
+    "{name.pad_end(24)} {component.pad_end(16)} {notes}"
 }
 
 /// `squire build`: compile the Squire program in a file to a component, and
@@ -200,7 +200,7 @@ fn short(name: Str) -> Str {
 // `fib.wasm` for `fib.sq`, and `notes.wasm` for `notes`: where `squire
 // build` saves the component, unless told.
 fn wasm_name(source: Str) -> Str {
-    "{without(name: source, ending: ".sq")}.wasm"
+    "{source.strip_suffix(".sq").unwrap_or(source)}.wasm"
 }
 
 // A name for an instance of the component in `file`, not among `taken`:
@@ -208,7 +208,7 @@ fn wasm_name(source: Str) -> Str {
 fn instance_name(file: Str, taken: List<Str>) -> Str
     ensures !taken.contains(result)
 {
-    let plain = without(name: file, ending: ".wasm").chars().take(MAX_NAME).map(fn(c) { str(plain_char(c)) }).to_list()
+    let plain = file.strip_suffix(".wasm").unwrap_or(file).chars().take(MAX_NAME).map(fn(c) { str(plain_char(c)) }).to_list()
     let base = if plain.len() == 0 { "component" } else { plain.join("") }
     var name = base
     var n = 1
@@ -217,10 +217,6 @@ fn instance_name(file: Str, taken: List<Str>) -> Str
         name = "{base}-{n}"
     }
     name
-}
-
-fn without(name: Str, ending: Str) -> Str {
-    if name.ends_with(ending) { name.byte_slice(start: 0, end: name.byte_len() - ending.byte_len()) } else { name }
 }
 
 fn plain_char(c: Char) -> Char {
@@ -262,7 +258,7 @@ test "an instance's name is free and plain" {
     assert_eq(instance_name("hello.wasm", taken), "hello-3")
     assert_eq(instance_name("my app!.wasm", []), "my_app_")
     assert_eq(instance_name(".wasm", []), "component")
-    let long = ["é"].repeat(60).join("")
+    let long = "é".repeat(60)
     assert_eq(instance_name(long, []).byte_len(), MAX_NAME)
 }
 
@@ -313,10 +309,13 @@ fake Launcher {
     }
 
     fn Component.imports(self) -> List<ComponentImport> {
-        self.words.iter().filter(fn(word) { word.starts_with("wants:") }).map(fn(word) {
-            let name = word.byte_slice(start: 6, end: word.byte_len())
-            import(name: name, wants: name)
-        }).to_list()
+        var all = []
+        for word in self.words {
+            if let Some(name) = word.strip_prefix("wants:") {
+                all.push(import(name: name, wants: name))
+            }
+        }
+        all
     }
 
     fn Instance.start(name: Str, component: Component, _links: List<Str>, _captured: Bool) -> Result<Instance, Str> {

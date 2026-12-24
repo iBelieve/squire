@@ -425,10 +425,7 @@ fn Tree<F>.share(self, place: Place, page: Page, cells: List<Bytes>, last: Int) 
             all.push(if page.leaf { rest } else { above(after, rest) })
         }
         let is_own = number == page.number
-        let its = if is_own { list(cells) } else { other.all_cells(usable)? }
-        for cell in its {
-            all.push(cell)
-        }
+        all.push_all(if is_own { cells } else { other.all_cells(usable)? })
         after = if is_own { last } else { other.last }
         numbers.push(number)
     }

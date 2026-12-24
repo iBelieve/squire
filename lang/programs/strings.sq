@@ -121,3 +121,17 @@ for i in 0..3 {
     b[0] = u8(65 + i)
     print(b.utf8(), "same", bytes("same") == b)
 }
+---
+// Prefixes, parts, padding, copies and case.
+print("ab".repeat(3), "é".repeat(2), "ab".repeat(0) == "", "".repeat(5) == "")
+print("7".pad_start(2, fill: '0'), "é".pad_end(3) + "|", "é".pad_start(3), "long".pad_start(2), "long".pad_end(-1))
+print("wants:x".strip_prefix("wants:"), "x".strip_prefix("wants:"), "a".strip_prefix("a"), "a".strip_prefix(""))
+print("ab.sq".strip_suffix(".sq"), "ab".strip_suffix(".sq"), "aé".strip_suffix("é"))
+print("a=b=c".split_once("="), "a=b=c".rsplit_once("="), "abc".split_once("="), "abc".rsplit_once("="))
+print("é::ü".split_once("::"), "::".rsplit_once("::"), ":::".split_once("::"), ":::".rsplit_once("::"), "a".rsplit_once("long"))
+print("ÀBz[@".to_ascii_lowercase(), "àbZ[`".to_ascii_uppercase())
+print(['0', '9', 'a', 'F', 'g', '-', 'é'].iter().map(fn(c) { c.to_digit(16) }).to_list(), 'Z'.to_digit(36), '8'.to_digit(8))
+---
+print("ab".repeat(-1))
+---
+print('1'.to_digit(1))

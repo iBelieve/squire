@@ -99,7 +99,7 @@ class Reader {
 /// Take the question, and say whether it is the one for `name`'s addresses.
 fn Reader.is_past(self, name: Str) -> Bool {
     let asked = self.name()
-    asked == Some(lower(name)) && self.take(4) == Some(bytes([0, 1, 0, 1]))
+    asked == Some(name.to_ascii_lowercase()) && self.take(4) == Some(bytes([0, 1, 0, 1]))
 }
 
 fn Reader.take(self, count: Int) -> Option<Bytes>
@@ -135,7 +135,7 @@ fn Reader.name(self) -> Option<Str> {
             after = Some(after.unwrap_or(self.at))
             self.at = target
         } else {
-            labels.push(lower(self.take(int(size))?.utf8()?))
+            labels.push(self.take(int(size))?.utf8()?.to_ascii_lowercase())
         }
         if labels.len() > 127 {
             return None
@@ -145,7 +145,7 @@ fn Reader.name(self) -> Option<Str> {
 
 /// The addresses of `name` in the next `count` records.
 fn Reader.addresses(self, name: Str, count: Int) -> Option<List<Bytes>> {
-    var names = [lower(name)]
+    var names = [name.to_ascii_lowercase()]
     var found: List<Bytes> = []
     for _ in 0..count {
         let owner = self.name()?
@@ -164,15 +164,6 @@ fn Reader.addresses(self, name: Str, count: Int) -> Option<List<Bytes>> {
         self.at = end
     }
     Some(found)
-}
-
-/// `text` with its ASCII letters in lower case.
-fn lower(text: Str) -> Str {
-    let out = StrBuilder()
-    for c in text {
-        out.push_char(c.to_ascii_lowercase())
-    }
-    out.to_str()
 }
 
 // A reply to the query with ID 7 for `name`, with these flags besides those

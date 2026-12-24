@@ -507,9 +507,7 @@ fn Journal.ended<D: Disk>(self, blocks: Blocks<D>, start: Int, form: Form) -> Re
                 }
             }
             END => {
-                for copy in copies {
-                    ended.push(copy)
-                }
+                ended.push_all(copies)
                 for block in revokes.iter() {
                     revoked.insert(block, transaction)
                 }

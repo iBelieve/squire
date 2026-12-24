@@ -125,9 +125,7 @@ pub fn Volume<D>.list(self, folder: Inode) -> Result<List<Entry>, Str> {
     var all = []
     var next = 0
     while let Some((i, block)) = self.folder_block(folder, next)? {
-        for entry in entries(block)? {
-            all.push(entry)
-        }
+        all.push_all(entries(block)?)
         next = i + 1
         if all.len() > MAX_ENTRIES {
             return Err("a folder has more than {MAX_ENTRIES} names, which is too many to list")
@@ -246,9 +244,7 @@ pub fn Volume<D>.link_target(self, link: Inode) -> Result<Str, Str> {
 pub fn Volume<D>.attributes(self, file: Inode) -> Result<List<Attribute>, Str> {
     var all = in_inode(file.attributes)?
     if file.attribute_block != 0 {
-        for attribute in in_block(self.blocks.block(file.attribute_block, .Attributes)?)? {
-            all.push(attribute)
-        }
+        all.push_all(in_block(self.blocks.block(file.attribute_block, .Attributes)?)?)
     }
     Ok(all)
 }

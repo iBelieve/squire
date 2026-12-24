@@ -677,3 +677,19 @@ print([4].iter().map(late).to_list())
 late = fn(n: Int) { n * 2 }
 print([4].iter().map(late).to_list())
 print([1, 2].iter().map(fails).to_list())
+---
+// Steps, the first item and its place, and Bytes at the same places.
+for i in (0..10).step_by(4) { print(i) }
+print((2..8).step_by(3).to_list(), (3..3).step_by(2).to_list(), (0..3).step_by(100).to_list())
+print((9223372036854775800..9223372036854775807).step_by(5).to_list())
+fn is_even(n: Int) -> Bool { n % 2 == 0 }
+print([5, 7, 8, 10].iter().position(is_even), [5].iter().position(is_even), (4..9).iter().position(fn(n) { n > 6 }))
+print([5, 7].iter().first(), (0..0).iter().first(), "héy".chars().skip(1).first())
+print([1, 2, 3].iter().zip_bytes(bytes("ab")).to_list(), bytes("abc").iter().zip_bytes(bytes("abd")).all(fn(b) { b.0 == b.1 }))
+fn slowly(n: Int) -> Bool {
+    await yield_now()
+    n == 7
+}
+print(await [5, 7].iter().position(slowly))
+---
+for i in (0..3).step_by(0) { print(i) }

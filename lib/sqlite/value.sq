@@ -130,7 +130,7 @@ fn number_in(s: Str) -> Value {
 /// The number that `s` is if it starts with none: only `inf` is one.
 fn infinite(s: Str) -> Value {
     let end = s.byte_find("\0").unwrap_or(s.byte_len())
-    match lower(s.byte_slice(start: 0, end: end)) {
+    match s.byte_slice(start: 0, end: end).to_ascii_lowercase() {
         "inf" | "+inf" => .Real(1.0 / 0.0),
         "-inf" => .Real(-1.0 / 0.0),
         _ => .Integer(0),
@@ -306,10 +306,10 @@ fn compare_bytes(a: Bytes, b: Bytes) -> Int {
 fn Collation.key(self, s: Str) -> Str {
     match self {
         .Binary => s,
-        .NoCase => lower(match s.byte_find("\0") {
-            Some(end) => s.byte_slice(start: 0, end: end + 1),
-            None => s,
-        }),
+        .NoCase => match s.byte_find("\0") {
+            Some(end) => s.byte_slice(start: 0, end: end + 1).to_ascii_lowercase(),
+            None => s.to_ascii_lowercase(),
+        },
         .RTrim => {
             var end = s.byte_len()
             while end > 0 && s.byte_at(end - 1) == ' ' {
@@ -320,43 +320,13 @@ fn Collation.key(self, s: Str) -> Str {
     }
 }
 
-/// `s` with the letters A to Z in lower case.
-pub fn lower(s: Str) -> Str {
-    var i = 0
-    while i < s.byte_len() && !(s.byte_at(i) >= 'A' && s.byte_at(i) <= 'Z') {
-        i += 1
-    }
-    if i == s.byte_len() {
-        return s
-    }
-    var b = bytes(s)
-    while i < b.len() {
-        if b[i] >= 'A' && b[i] <= 'Z' {
-            b[i] += 32
-        }
-        i += 1
-    }
-    b.utf8().expect("only ASCII letters changed")
-}
-
-/// `s` with the letters a to z in upper case.
-pub fn upper(s: Str) -> Str {
-    var b = bytes(s)
-    for i in 0..b.len() {
-        if b[i] >= 'a' && b[i] <= 'z' {
-            b[i] -= 32
-        }
-    }
-    b.utf8().expect("only ASCII letters changed")
-}
-
 /// Whether two names are the same: their case does not matter.
 pub fn same_name(a: Str, b: Str) -> Bool symmetric(a, b) {
-    a == b || a.byte_len() == b.byte_len() && lower(a) == lower(b)
+    a == b || a.byte_len() == b.byte_len() && a.to_ascii_lowercase() == b.to_ascii_lowercase()
 }
 
 pub fn Collation.named(name: Str) -> Result<Collation, Str> {
-    match lower(name) {
+    match name.to_ascii_lowercase() {
         "binary" => Ok(.Binary),
         "nocase" => Ok(.NoCase),
         "rtrim" => Ok(.RTrim),
@@ -366,7 +336,7 @@ pub fn Collation.named(name: Str) -> Result<Collation, Str> {
 
 /// The affinity of the type `name`, as the documents say to find it.
 pub fn Affinity.of_type(name: Str) -> Affinity {
-    let type_name = upper(name)
+    let type_name = name.to_ascii_uppercase()
     let has = fn(part: Str) { type_name.contains(part) }
     if has("INT") {
         .Integer

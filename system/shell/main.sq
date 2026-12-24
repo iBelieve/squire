@@ -450,7 +450,7 @@ fn hours(ns: U64) -> Str {
 fn two_digits(n: Int) -> Str
     requires n >= 0 && n < 100
 {
-    if n < 10 { "0{n}" } else { "{n}" }
+    str(n).pad_start(2, fill: '0')
 }
 
 test "without storage the prompt is the shell's name" {
@@ -496,8 +496,8 @@ test "Ctrl-C forgets what was typed ahead" {
 test "too much typed ahead loses whole lines" {
     let shell = new_shell(true)
     let out = StrBuilder()
-    let line = "echo {["x"].repeat(94).join("")}\r"
-    let lines = [line].repeat(MAX_AHEAD / 100).join("")
+    let line = "echo {"x".repeat(94)}\r"
+    let lines = line.repeat(MAX_AHEAD / 100)
     shell.take(bytes("uptime\r"), out)
     shell.take(bytes("{lines}{line.byte_slice(start: 0, end: 90)}"), out)
     assert_eq(shell.ahead.len(), lines.byte_len())

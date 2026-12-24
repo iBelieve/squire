@@ -60,9 +60,7 @@ pub fn parse(read: sync fn(Int, Int) -> Result<Bytes, Str>, part: Int) -> Result
         if end == 0 {
             return corrupt()
         }
-        for version in parse_lines(text[0..end])? {
-            versions.push(version)
-        }
+        versions.push_all(parse_lines(text[0..end])?)
         at += end
     }
 }

@@ -47,8 +47,8 @@ impl Disk for Memory {
 
     fn write(self, sector: Int, data: Bytes) -> Result<Nil, Str> {
         self.work()?
-        for i in 0..data.len() / SECTOR {
-            self.written.insert(sector + i, data[i * SECTOR..(i + 1) * SECTOR])
+        for (i, one) in data.chunks(SECTOR).enumerate() {
+            self.written.insert(sector + i, bytes(one))
         }
         Ok(nil)
     }

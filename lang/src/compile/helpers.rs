@@ -536,12 +536,26 @@ pub fn items_copied(
     new: u32,
     item: &Ty,
 ) -> Result<(), String> {
+    let start = f.local(ValType::I32);
+    f.emit(I::I32Const(0));
+    f.emit(I::LocalSet(start));
+    copied_from(c, f, start, n, array, new, item)
+}
+
+/// As [`items_copied`], for the items from the one in local `i`, which it
+/// changes, to `n`.
+fn copied_from(
+    c: &mut Compiler,
+    f: &mut FnGen,
+    i: u32,
+    n: u32,
+    array: u32,
+    new: u32,
+    item: &Ty,
+) -> Result<(), String> {
     let Some(second) = second_name(c, item)? else {
         return Ok(());
     };
-    let i = f.local(ValType::I32);
-    f.emit(I::I32Const(0));
-    f.emit(I::LocalSet(i));
     let done = f.open(I::Block(BlockType::Empty));
     let top = f.open(I::Loop(BlockType::Empty));
     f.emit(I::LocalGet(i));
@@ -625,6 +639,78 @@ pub fn list_push(c: &mut Compiler, ty: &Ty) -> u32 {
             field_index: 0,
         });
         Ok(())
+    })
+    .expect("list helpers do not fail")
+}
+
+/// `xs.push_all(more)`: in place, growing the array when they do not fit.
+/// `more` can be `xs`.
+pub fn list_push_all(c: &mut Compiler, ty: &Ty) -> u32 {
+    let (list, array, _) = list_parts(c, ty);
+    let own = list_own(c, ty);
+    let params = vec![reference(list), reference(list)];
+    helper(c, "push_all", ty, params, None, |c, f| {
+        let n = f.local(ValType::I32);
+        let total = f.local(ValType::I32);
+        let into = f.local(reference(array));
+        fail_if_walked(c, f, list, "push_all");
+        f.emit(I::LocalGet(0));
+        f.emit(I::Call(own));
+        len(f, list, 0);
+        f.emit(I::LocalTee(n));
+        len(f, list, 1);
+        f.emit(I::I32Add);
+        f.emit(I::LocalTee(total));
+        f.emit(I::I32Const(MAX_LEN));
+        f.emit(I::I32GtU);
+        f.open(I::If(BlockType::Empty));
+        f.text(c, "push_all");
+        f.emit(I::Call(rt::func::fail_too_long_in));
+        f.close();
+        items(f, list, 0);
+        f.emit(I::LocalSet(into));
+        f.emit(I::LocalGet(total));
+        f.emit(I::LocalGet(into));
+        f.emit(I::ArrayLen);
+        f.emit(I::I32GtU);
+        f.open(I::If(BlockType::Empty));
+        // Twice what it holds then, so that many small ones cost little.
+        f.emit(I::LocalGet(total));
+        f.emit(I::I32Const(2));
+        f.emit(I::I32Mul);
+        f.emit(I::ArrayNewDefault(array));
+        f.emit(I::LocalTee(into));
+        f.emit(I::I32Const(0));
+        items(f, list, 0);
+        f.emit(I::I32Const(0));
+        f.emit(I::LocalGet(n));
+        f.emit(I::ArrayCopy {
+            array_type_index_dst: array,
+            array_type_index_src: array,
+        });
+        f.emit(I::LocalGet(0));
+        f.emit(I::LocalGet(into));
+        f.emit(I::StructSet {
+            struct_type_index: list,
+            field_index: 1,
+        });
+        f.close();
+        f.emit(I::LocalGet(into));
+        f.emit(I::LocalGet(n));
+        items(f, list, 1);
+        f.emit(I::I32Const(0));
+        len(f, list, 1);
+        f.emit(I::ArrayCopy {
+            array_type_index_dst: array,
+            array_type_index_src: array,
+        });
+        f.emit(I::LocalGet(0));
+        f.emit(I::LocalGet(total));
+        f.emit(I::StructSet {
+            struct_type_index: list,
+            field_index: 0,
+        });
+        copied_from(c, f, n, total, array, into, item_of(ty))
     })
     .expect("list helpers do not fail")
 }

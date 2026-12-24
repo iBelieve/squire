@@ -475,10 +475,13 @@ Iter.skip is pure if its arguments are
 Iter.chunks is pure if its arguments are
 Iter.enumerate is pure if its arguments are
 Iter.zip is pure if its arguments are
+Iter.zip_bytes is pure if its arguments are
 Iter.reduce is pure if its arguments are
 Iter.sum is pure if its arguments are
 Iter.count is pure if its arguments are
 Iter.find is pure if its arguments are
+Iter.position is pure if its arguments are
+Iter.first is pure if its arguments are
 Iter.any is pure if its arguments are
 Iter.all is pure if its arguments are
 Iter.to_list is pure if its arguments are

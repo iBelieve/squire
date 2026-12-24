@@ -273,13 +273,11 @@ fn Long.add(self, at: Int, part: Part) -> Nil {
     self.missing = number - 1
     var units = []
     for field in [part.start, part.middle, part.end] {
-        for i in 0..field.len() / 2 {
-            units.push(int(field.u16_le(i * 2)))
+        for i in (0..field.len()).step_by(2) {
+            units.push(int(field.u16_le(i)))
         }
     }
-    for unit in self.units {
-        units.push(unit)
-    }
+    units.push_all(self.units)
     self.units = units
 }
 

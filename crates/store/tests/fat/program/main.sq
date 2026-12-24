@@ -101,10 +101,7 @@ fn sum_of(volume: Volume<Device>, file: Entry, most: Int) -> Result<Str, Str> {
 // Make the change `line`. One that starts with `!` has to fail: its error is
 // printed.
 fn change(volume: Volume<Device>, line: Str) -> Result<Nil, Str> {
-    if !line.starts_with("!") {
-        return make(volume, line)
-    }
-    let refused = line.byte_slice(start: 1, end: line.byte_len())
+    let Some(refused) = line.strip_prefix("!") else { return make(volume, line) }
     match make(volume, refused) {
         Ok(_) => Err("this did not fail: {refused}"),
         Err(why) => {

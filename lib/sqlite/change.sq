@@ -224,9 +224,7 @@ fn rescues_of<F: File>(target: Target<F>, what: Insert, given: Given, with_rowid
         if found.len() == 0 {
             continue
         }
-        for key in found {
-            taken.push(key)
-        }
+        taken.push_all(found)
         let setter = match upsert.update {
             Some(change) => Some(setter_of(table, what.alias, change, given, with_excluded: true)?),
             None => None,

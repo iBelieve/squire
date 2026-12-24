@@ -493,7 +493,7 @@ pub fn Checker.not_walked(self, expr: Expr) -> Result<Nil, Str> {
 /// the types of all of them: check that it may change what it does.
 pub fn Checker.list_changes(self, name: Str, target: Expr, args: List<Expr>, types: List<Ty>, item: Option<Int>) -> Result<Nil, Str> {
     let gives_item = ["pop", "pop_first"].contains(name)
-    let is_changed = gives_item || ["push", "insert"].contains(name)
+    let is_changed = gives_item || ["push", "push_all", "insert"].contains(name)
     if is_changed || ["push_str", "push_bytes", "set_be", "set_le", "set_bytes"].contains(name) {
         self.list_may_change(target)?
         // The item is a use of its own.

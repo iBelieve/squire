@@ -40,6 +40,7 @@ let BUILTINS = [
     Builtin { name: "byte_slice", is_method: true, usage: "s.byte_slice(start: a, end: b)", rule: .Fixed { takes: [("the string", .Str), ("the start", INT), ("the end", INT)], gives: .Str } },
     Builtin { name: "substring", is_method: true, usage: "s.substring(start: a, end: b)", rule: .Fixed { takes: [("the string", .Str), ("the start", INT), ("the end", INT)], gives: .Str } },
     Builtin { name: "push", is_method: true, usage: "xs.push(x)", rule: .By(pushes) },
+    Builtin { name: "push_all", is_method: true, usage: "xs.push_all(more)", rule: .By(pushes_all) },
     Builtin { name: "insert", is_method: true, usage: "xs.insert(i, x)", rule: .By(inserts) },
     Builtin { name: "push_str", is_method: true, usage: "b.push_str(s)", rule: .Fixed { takes: [("the Bytes", .Bytes), ("the string", .Str)], gives: .Nil } },
     Builtin { name: "push_bytes", is_method: true, usage: "b.push_bytes(more)", rule: .Fixed { takes: [("the Bytes", .Bytes), ("the Bytes to add", .Bytes)], gives: .Nil } },
@@ -145,7 +146,7 @@ pub enum Does {
 
 pub fn Builtin.does(self) -> Does {
     match self.name {
-        "push" | "insert" | "push_str" | "push_bytes" | "pop" | "pop_first" | "__graft" | "set_be" | "set_le" | "set_bytes" => .Changes,
+        "push" | "push_all" | "insert" | "push_str" | "push_bytes" | "pop" | "pop_first" | "__graft" | "set_be" | "set_le" | "set_bytes" => .Changes,
         "at_once" => .Runs,
         "print" | "yield_now" | "__written" | "__stop" => .More,
         _ => .Nothing,
@@ -237,6 +238,13 @@ fn pushes(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
     } else {
         checker.want(found: args[0], expected: .List(args[1]), "the list")?
     }
+    Ok(.Nil)
+}
+
+fn pushes_all(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
+    arity(args, 2)?
+    checker.want(found: args[0], expected: .List(checker.unknowns.fresh()), "the list")?
+    checker.want(found: args[1], expected: args[0], "the list to add")?
     Ok(.Nil)
 }
 
@@ -522,6 +530,8 @@ test "built-in functions of lists and Bytes" {
     assert_eq(given("len", [INT]), "takes a list, Bytes or range, not Int")
     assert_eq((given("push", [ints, INT]), given("push", [.Bytes, .Integer(.U8)])), ("Nil", "Nil"))
     assert_eq(given("push", [ints, .Str]), "the list should be List<Str>, not List<Int>")
+    assert_eq((given("push_all", [ints, ints]), given("push_all", [ints])), ("Nil", "takes 2 arguments, not 1"))
+    assert_eq((given("push_all", [.Bytes, .Bytes]), given("push_all", [ints, .List(.Str)])), ("the list should be List<_>, not Bytes", "the list to add should be List<Int>, not List<Str>"))
     assert_eq((given("insert", [ints, INT, INT]), given("pop", [ints]), given("pop_first", [.Bytes])), ("Nil", "Int", "U8"))
     let lists = [Ty.Range, .Bytes, .Str, ints, INT].iter().map(fn(ty) { given("list", [ty]) }).to_list()
     assert_eq(lists, ["List<Int>", "List<U8>", "List<Char>", "List<Int>", "takes a range, string or list, not Int"])

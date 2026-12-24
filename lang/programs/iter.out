@@ -331,3 +331,15 @@ Some("c1d1")
 [4]
 [8]
 error: division by zero
+---
+0
+4
+8
+[2, 5] [] [0]
+[9223372036854775800, 9223372036854775805]
+Some(2) None Some(3)
+Some(5) None Some('é')
+[(1, 97), (2, 98)] false
+Some(1)
+---
+error: assert: steps of 0: ask for at least 1
