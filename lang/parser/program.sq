@@ -99,6 +99,7 @@ fn Checker.start_input(self, program: List<Stmt>) {
     self.unknown_results = []
     self.sites = []
     self.awaits = []
+    self.held = []
     self.todos = []
     self.todo_types = []
     self.removed = Set()
@@ -135,6 +136,7 @@ fn Checker.whole_input(self, input: Input, found: Option<Wrong>) -> Result<List<
     self.lets_are_set(input)?
     self.consts_are_built(input)?
     self.data_is_const(input, found)?
+    self.locks_are_alone()?
     self.commit(input)?
     Ok(gave)
 }
@@ -274,6 +276,7 @@ fn Checker.top_stmt(self, input: Input, i: Int, stmt: Stmt, found: Option<Wrong>
 }
 
 fn Checker.top_kind(self, input: Input, i: Int, stmt: Stmt) -> Result<Gave, Str> {
+    let holds = self.held.len()
     match stmt.kind {
         // Its copies are checked.
         .Fn(def) if def.is_comptime() => Ok(.Globals([def.title()])),
@@ -284,6 +287,7 @@ fn Checker.top_kind(self, input: Input, i: Int, stmt: Stmt) -> Result<Gave, Str>
             for name in names {
                 if let Some(global) = self.known.globals.get(name) {
                     global.uses = self.uses.copy()
+                    global.held = self.held_since(holds)
                 }
                 input.note_uses(self.uses, i, user: name)
             }
@@ -333,6 +337,9 @@ fn Checker.top_kind(self, input: Input, i: Int, stmt: Stmt) -> Result<Gave, Str>
         }
     }
 }
+
+/// What the calls of `Lock.hold` after the first `count` use while they have the lock.
+fn Checker.held_since(self, count: Int) -> List<Set<Str>> { self.held.iter().skip(count).map(fn(one) { one.1 }).to_list() }
 
 /// An expression or an assignment can store functions anywhere: what those use has
 /// to stay as it is.
@@ -420,6 +427,7 @@ fn Checker.impl_bodies(self, input: Input, i: Int, def: ImplDef) -> Result<Nil, 
         let Some(global) = self.known.globals.get(name) else { continue }
         self.user = .Global(name)
         self.uses = Set()
+        let holds = self.held.len()
         self.set_generics(method)?
         self.self_type = Some(target)
         self.function(method, global.scheme.ty)?
@@ -427,6 +435,7 @@ fn Checker.impl_bodies(self, input: Input, i: Int, def: ImplDef) -> Result<Nil, 
         self.clear_generics()
         self.uses.insert(def.trait_name.means)
         global.uses = self.uses.copy()
+        global.held = self.held_since(holds)
         input.note_uses(self.uses, i, user: name)
     }
     Ok(nil)

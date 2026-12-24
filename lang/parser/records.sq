@@ -1,7 +1,7 @@
 // Records, and the fields of what has some.
 use @/builtins/builtin
 use @/checker/Checker
-use @/define/{COLLECTIONS, STREAM}
+use @/define/KEPT
 use @/known/TypeInfo
 use @/lookup/{Part, case_of, hints_of}
 use @/notes/{Filled, Note}
@@ -24,9 +24,9 @@ pub fn no_field<T>(name: Str, field: Str, def: List<(Str, T)>) -> Str {
 /// Why `Name { ..base }` cannot be made: it would copy a resource.
 pub fn copied_resource(name: Str) -> Str { "..x copies the rest of x's fields, and a resource is not copied: give {name} every field" }
 
-/// Whether the code being checked may use the fields of the type `name`: a Map's and a Set's are
-/// for the prelude's methods.
-pub fn Checker.may_look_into(self, name: Str) -> Bool { self.in_prelude || !(COLLECTIONS.contains(name) || name == STREAM) }
+/// Whether the code being checked may use the fields of the type `name`: some are for
+/// the prelude's methods only.
+pub fn Checker.may_look_into(self, name: Str) -> Bool { self.in_prelude || !KEPT.contains(name) }
 
 /// The fields of the type `name`, of which code makes one.
 fn Checker.record_made(self, name: Str) -> Result<(TypeInfo, List<(Str, Ty)>), Str> {
@@ -38,7 +38,7 @@ fn Checker.record_made(self, name: Str) -> Result<(TypeInfo, List<(Str, Ty)>), S
         return Err("{name} is a resource the world imports: make one with {name}(...), if it has a constructor")
     }
     if !self.may_look_into(name) {
-        return Err("{name}'s fields are its own: make one with {name}() or {name}.from(...)")
+        return Err("{name}'s fields are its own: make one with {name}(...), or call what gives one")
     }
     Ok((info, def))
 }
@@ -184,7 +184,7 @@ pub fn Checker.field_of(self, ty: Ty, field: Str) -> Result<Ty, Str> {
 /// `field_of` for `ty`, the type `name` with the type arguments `args`.
 fn Checker.field_of_type(self, ty: Ty, name: Str, args: List<Ty>, field: Str) -> Result<Ty, Str> {
     if !self.may_look_into(name) {
-        return Err("{name}'s fields are its own: use its methods, like x.len()")
+        return Err("{name}'s fields are its own: use its methods")
     }
     let Some(info) = self.known.types.get(name) else { return Err("unknown type {name}") }
     if let .Refined(base) = info.body {

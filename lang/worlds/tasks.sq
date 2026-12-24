@@ -136,9 +136,7 @@ fn swap_held(name: Str) { holder.swap(name) }
 var raised = false
 
 fn until_raised() {
-    while !raised {
-        await yield_now()
-    }
+    await until(fn() { raised })
     print("it is raised")
 }
 
@@ -166,4 +164,16 @@ fn next_kept() -> Option<U32> {
 fn add_kept(n: U32) {
     kept.push(n)
     print("kept {kept}")
+}
+
+let desk = Lock.new("the desk")
+
+// Calls that wait for the host while they have the desk, one at a time.
+fn at_desk(name: Str, ticks: U32) -> U32 {
+    await desk.hold(fn(what) {
+        print("{name} has {what}")
+        let got = await Waiter.wait(ticks)
+        print("{name} leaves {what}")
+        got
+    })
 }

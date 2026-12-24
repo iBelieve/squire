@@ -60,6 +60,93 @@ interface syntax {
     incomplete: bool,
   }
 
+  /// Code, and what it uses: a function's locals and instructions, or the instructions
+  /// that give a global its first value, without their end.
+  record code {
+    bytes: list<u8>,
+    /// Where in `bytes` a function's stand-in is.
+    funcs: list<u32>,
+    /// The data segments it reads.
+    datas: list<u32>,
+  }
+
+  record %func {
+    /// The number of its type.
+    ty: u32,
+    /// None for an import, and for the runtime's `print`.
+    code: option<code>,
+  }
+
+  /// A global: its type as it is written, and the value it starts with.
+  record global {
+    ty: list<u8>,
+    init: code,
+  }
+
+  record host-func {
+    %func: u32,
+    module: string,
+    name: string,
+  }
+
+  /// Names by what they are of, in order. Functions go by their stand-ins, and one that
+  /// is there twice has the first name.
+  record names {
+    funcs: list<tuple<u32, string>>,
+    /// Of each function's parameters and locals.
+    locals: list<tuple<u32, list<tuple<u32, string>>>>,
+    types: list<tuple<u32, string>>,
+    globals: list<tuple<u32, string>>,
+    /// Of the runtime's data segments.
+    datas: list<tuple<u32, string>>,
+    /// Of each struct's fields.
+    fields: list<tuple<u32, list<tuple<u32, string>>>>,
+    tags: list<tuple<u32, string>>,
+  }
+
+  /// All that goes in a module.
+  record parts {
+    /// The sections in their order, with the items that are complete.
+    sections: list<section>,
+    print: print,
+    /// By their stand-ins: the runtime's, then the program's.
+    funcs: list<%func>,
+    /// How many of them are the runtime's.
+    runtime-funcs: u32,
+    imports: list<host-func>,
+    globals: list<global>,
+    exports: list<tuple<string, u32>>,
+    /// The functions that `ref.func` names, which have to be declared.
+    declared: list<u32>,
+    segments: list<segment>,
+    /// The program's one data segment, in pieces.
+    texts: option<list<list<u8>>>,
+    names: option<names>,
+  }
+
+  /// What the runtime's `print`, the first function, is.
+  variant print {
+    /// The runtime's own import: a program's console.
+    console,
+    /// This function: a world's console.
+    %func(u32),
+    /// A function that does nothing.
+    nowhere,
+  }
+
+  /// A section: its id, and how many items of it are written already.
+  record section {
+    id: u8,
+    count: u32,
+    items: list<u8>,
+  }
+
+  /// A data segment of the runtime, as it is written.
+  record segment {
+    bytes: list<u8>,
+    is-passive: bool,
+  }
+
   /// What a package calls a library, and which of the packages it is.
   record library {
     name: string,
@@ -164,4 +251,7 @@ interface syntax {
   /// tests, with its fakes, or without them. `world` names what its imports
   /// define, once that is known.
   program: func(sources: sources, %world: list<string>, tests: bool) -> result<encoded, list<problem>>;
+
+  /// The WebAssembly module of `parts`, in pieces because a list holds only so much.
+  module: func(parts: parts) -> result<list<list<u8>>, string>;
 }

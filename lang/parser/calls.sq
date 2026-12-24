@@ -2,7 +2,7 @@
 use @/args/argument
 use @/auto_traits/auto_named
 use @/builtins/{Builtin, builtin, is_place_form}
-use @/checker/Checker
+use @/checker/{Checker, HOLD}
 use @/known/{Slot, TraitMethod}
 use @/notes/{Filled, Note}
 use @/places/Place
@@ -364,7 +364,11 @@ pub fn Checker.method_call(self, note: Note, base: Expr, name: Str, args: List<A
         if self.has_method(key, name)? {
             let method = "{key}.{name}"
             let (called, all) = self.called_global(note, method, args)?
-            let ret = self.apply_method(note, called, base, ty, all)?
+            let ret = if method == HOLD && !self.in_prelude {
+                self.hold(note, called, base, ty, all)?
+            } else {
+                self.apply_method(note, called, base, ty, all)?
+            }
             note.callee = Some(.Method(method))
             return Ok(ret)
         }
@@ -389,6 +393,23 @@ pub fn Checker.method_call(self, note: Note, base: Expr, name: Str, args: List<A
         return self.built_in_method(note, found, base, base_type, args)
     }
     Err(self.no_method(ty, name))
+}
+
+/// A call of `Lock.hold`: note what the function it is given uses, which runs with the lock.
+fn Checker.hold(self, note: Note, called: Called, base: Expr, ty: Ty, args: List<Expr>) -> Result<Ty, Str> {
+    let (at, uses, reads) = (self.at, self.uses, self.reads)
+    self.uses = Set()
+    self.reads = Set()
+    let ret = self.apply_method(note, called, base, ty, args)?
+    var held = self.uses.union(self.reads)
+    // Code that gives the function runs before, so a lock that it takes is free again.
+    if !args.iter().any(fn(arg) { arg.kind is .Fn(_) }) {
+        let _ = held.remove(HOLD)
+    }
+    self.held.push((at, held))
+    self.uses = uses.union(self.uses)
+    self.reads = reads.union(self.reads)
+    Ok(ret)
 }
 
 /// Whether the program or the prelude defines a method `name` of `ty`.
