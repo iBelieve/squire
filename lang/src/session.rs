@@ -3,7 +3,7 @@
 use crate::ast::{Block, Expr, StmtKind};
 use crate::builtins::{BUILTINS, is_internal};
 use crate::check::{Body, Checked, Checker, Kind, Purity, Shown};
-use crate::interp::{Interp, MAX_SESSION_LEN, is_place};
+use crate::interp::{Interp, MAX_SESSION_LEN, stays};
 use crate::parser::parse;
 use crate::value::Value;
 use std::collections::BTreeSet;
@@ -205,7 +205,7 @@ impl Session {
                 _ => self.interp.run_top(stmt),
             };
             // A resource made and not kept ends after it is shown.
-            let made = matches!(&stmt.kind, StmtKind::Expr(expr) if !is_place(expr));
+            let made = matches!(&stmt.kind, StmtKind::Expr(expr) if !stays(expr));
             // What a statement shows counts against the output limit too.
             let shown = match (result, shown) {
                 (Err(e), _) => Err(e.report(multiline)),

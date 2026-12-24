@@ -1,7 +1,8 @@
 // Patterns: whether they can match, and the names that they bind.
 use @/checker/Checker
 use @/literals/{quoted, quoted_char}
-use @/own/Lent
+use @/loans/LentPlace
+use @/places/Place
 use @/records/{left_out, no_field}
 use @/scope/Local
 use @/tree/{Expr, FieldPattern, Maker, Pattern}
@@ -12,26 +13,54 @@ use @/tree/CaseName
 /// What a match, a `while let` or a `let` takes apart: its type, and whether that only
 /// looks at it, so that the resources that it names in a field, a global or a lent
 /// variable are lent. Otherwise it takes the value.
-pub record Looked { ty: Ty, is_lent: Bool }
+pub record Looked {
+    ty: Ty,
+    is_lent: Bool,
+    /// Where the resources in it are, if it holds any that are lent.
+    from: List<Place>,
+    /// Whether it is what a function lent.
+    by_call: Bool,
+}
 
 pub fn Checker.subject(self, subject: Expr) -> Result<Looked, Str> {
     let ty = self.expr(subject)?
+    if let Some(loan) = self.looked_loan(subject, ty) {
+        return Ok(loan)
+    }
     let is_lent = match (subject.kind, self.local(subject.variable().unwrap_or(""))) {
         (.Var(_), Some((_, local))) => local.is_lent,
         _ => subject.is_place(),
     }
     if is_lent { self.lends(subject, ty) } else { self.consume(subject, ty)? }
-    Ok(Looked { ty, is_lent })
+    Ok(self.looks_at(subject, ty, is_lent))
+}
+
+/// What only looks at `subject`, of type `ty`, if `is_lent`.
+fn Checker.looks_at(self, subject: Expr, ty: Ty, is_lent: Bool) -> Looked {
+    let from = match subject.place() { Some(place) if is_lent && self.is_affine(ty) => [place], _ => [] }
+    Looked { ty, is_lent, from, by_call: false }
+}
+
+/// What takes apart `value`, of type `ty`, if that is what a function lent.
+fn Checker.looked_loan(self, value: Expr, ty: Ty) -> Option<Looked> {
+    let from = value.note.lent_from?
+    if self.is_affine(ty) { Some(Looked { ty, is_lent: true, from, by_call: true }) } else { None }
 }
 
 /// `subject` for an `is`, which only looks at a variable too.
 pub fn Checker.looked_at(self, subject: Expr) -> Result<Looked, Str> {
-    if subject.is_place() { Ok(Looked { ty: self.expr(subject)?, is_lent: true }) } else { self.subject(subject) }
+    if subject.is_place() && subject.place() is Some(_) { Ok(self.looks_at(subject, self.expr(subject)?, is_lent: true)) } else { self.subject(subject) }
 }
 
 /// The value that a `let` takes apart.
 pub fn Checker.unpacked(self, value: Expr) -> Result<Looked, Str> {
     let ty = self.expr(value)?
+    if let Some(loan) = self.looked_loan(value, ty) {
+        if self.scopes.len() == 0 {
+            return Err("this is lent, so no global can keep its parts: use it in a function")
+        }
+        return Ok(loan)
+    }
     let local = match value.variable() { Some(name) => self.local(name), None => None }
     // Taking apart a lent variable lends its parts, as a match on it does. A global's or a
     // field's resources would be lent for the rest of the block: match on it.
@@ -45,13 +74,17 @@ pub fn Checker.unpacked(self, value: Expr) -> Result<Looked, Str> {
         return Err("this would lend the resources in a {held_by} for the rest of the block: match on it to look at its parts")
     }
     if is_lent { self.lends(value, ty) } else { self.consume(value, ty)? }
-    Ok(Looked { ty, is_lent })
+    Ok(self.looks_at(value, ty, is_lent))
 }
 
 /// Define the names of a `let`'s `pattern`, which takes apart `looked`.
 pub fn Checker.names_of(self, pattern: Pattern, looked: Looked) -> Result<Nil, Str> {
     self.pattern(pattern, looked.ty)?
-    self.have_parts(pattern.names().iter().map(fn(name) { name.means }).to_list(), looked)
+    let names = pattern.names().iter().map(fn(name) { name.means }).to_list()
+    self.have_parts(names, looked)
+    if looked.by_call {
+        self.names_lent(names, looked.from, looked.ty)
+    }
     Ok(nil)
 }
 
@@ -60,6 +93,10 @@ fn Checker.have_parts(self, names: List<Str>, looked: Looked) {
     for name in names {
         if let Some(local) = self.newest(name) {
             local.is_lent = local.is_lent || looked.is_lent
+            if looked.by_call || looked.from.len() > 0 {
+                local.lent_from = Some(looked.from)
+                local.by_call = looked.by_call
+            }
             local.has = if looked.is_lent { .Some } else { self.has_part(whole: looked.ty, part: local.ty) }
         }
     }
@@ -72,24 +109,22 @@ fn Checker.lends(self, value: Expr, ty: Ty) {
     }
 }
 
-/// Start to check code that has the names of `pattern` (at `at`), which matches `subject`.
-/// If that is lent, it is to `what`, and it must stay put while the code has it. Gives
-/// whether it does, for `end_match`.
-pub fn Checker.start_match(self, pattern: Pattern, at: Pos, subject: Expr, looked: Looked, what: Str) -> Result<Bool, Str> {
+/// Start to check code that has the names of `pattern` (at `at`), which takes apart `looked`.
+/// If that is lent, it is to `what`, and it must stay put while the code has it.
+pub fn Checker.start_match(self, pattern: Pattern, at: Pos, looked: Looked, what: Str) -> Result<Nil, Str> {
     self.at = at
     self.open_scope()
-    let place = if looked.is_lent && self.is_affine(looked.ty) { subject.place() } else { None }
-    if let Some(lent) = place {
-        self.lent_places.push((Lent { place: lent, ty: looked.ty, is_whole: false }, what))
+    for place in looked.from {
+        self.lent_places.push(LentPlace { place, ty: looked.ty, to: what, hold: if looked.by_call { .Call } else { .Stay } })
     }
     self.pattern(pattern, looked.ty)?
     self.have_parts(self.scopes[self.scopes.len() - 1].keys().to_list(), looked)
-    Ok(place is Some(_))
+    Ok(nil)
 }
 
-pub fn Checker.end_match(self, is_lent: Bool) {
+pub fn Checker.end_match(self, looked: Looked) {
     self.close_scope(is_checked: true)
-    if is_lent {
+    for _ in looked.from {
         let _ = self.lent_places.pop()
     }
 }
