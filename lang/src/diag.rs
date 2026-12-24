@@ -212,26 +212,25 @@ pub fn checked_program(source: impl Into<Source>, prove: bool) -> Result<Checked
     }
     let mut blocks = vec![prelude.block, program];
     let mistakes = match prove {
-        true => mistakes(&crate::compile::proofs(&checker, &blocks, &public(&blocks[1]))),
+        true => crate::prove::errors(&source, &checker, &blocks, public(&blocks[1])),
         false => Vec::new(),
     };
     let program = source.own_code(blocks.pop().expect("the program"));
-    let mut todos = with_todos(Vec::new(), &checker);
-    let mut mistakes = mistakes;
-    if source.leaves_out_tests() {
-        let tests = checked_program(source.for_tests(), false)?;
-        todos = tests.todos;
-        mistakes.extend(tests.mistakes);
-    } else if source.is_library() {
-        mistakes.extend(crate::only_tests::found(&source, &read.text, &program, &[], &[]));
-    }
-    Ok(Checked {
+    let mut checked = Checked {
+        todos: with_todos(Vec::new(), &checker),
         source: read.text,
         program,
-        todos,
+        with_tests: None,
         mistakes,
         checker,
-    })
+    };
+    if source.leaves_out_tests() {
+        checked.add_tests(checked_program(source.for_tests(), prove)?);
+    } else if source.is_library() {
+        let found = crate::only_tests::found(&source, &checked.source, &checked.program, &[], &[]);
+        checked.mistakes.extend(found);
+    }
+    Ok(checked)
 }
 
 /// The names of the functions that a program, or a library, marks `pub`.
@@ -263,6 +262,8 @@ pub struct Checked {
     /// The text the code was parsed from.
     pub source: String,
     pub program: Block,
+    /// Both with its fakes and its files of tests, if it has any.
+    pub with_tests: Option<(String, Block)>,
     /// The `todo()`s in it, which are no error outside CI.
     pub todos: Vec<Diagnostic>,
     /// What is in it that only tests use, and the contracts that are never
@@ -273,12 +274,27 @@ pub struct Checked {
 }
 
 impl Checked {
+    /// Add what checking the same code with its tests found.
+    pub(crate) fn add_tests(&mut self, tests: Checked) {
+        self.todos = tests.todos;
+        for one in tests.mistakes {
+            if !self.mistakes.contains(&one) {
+                self.mistakes.push(one);
+            }
+        }
+        self.with_tests = Some((tests.source, tests.program));
+    }
+
     /// Every error in it: its `todo()`s, its [`mistakes`](Self::mistakes) and
     /// its repeats, in line order.
     pub fn diagnostics(&self) -> Vec<Diagnostic> {
         let mut found = self.todos.clone();
         found.extend(self.mistakes.clone());
-        found.extend(dupes::diagnostics(&self.source, &self.program));
+        let (source, program) = match &self.with_tests {
+            Some((source, program)) => (source, program),
+            None => (&self.source, &self.program),
+        };
+        found.extend(dupes::diagnostics(source, program));
         found.sort_by_key(|d| (d.line, d.col));
         found
     }

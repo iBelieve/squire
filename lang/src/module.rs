@@ -1560,16 +1560,19 @@ pub fn checked_file(desc: &Descriptor, prove: bool) -> Result<crate::diag::Check
     let mut found = match checked {
         Ok((mut blocks, read)) => {
             let mistakes = match prove {
-                true => {
-                    let proofs = crate::compile::proofs(&checker, &blocks, &desc.called_by_glue());
-                    crate::diag::mistakes(&proofs)
-                }
+                true => crate::prove::errors(&desc.source, &checker, &blocks, desc.called_by_glue()),
                 false => Vec::new(),
             };
             let program = blocks.pop().expect("the file's own code");
             let program = desc.source.own_code(program);
-            let mut todos = todos();
-            let mut mistakes = mistakes;
+            let mut checked = crate::diag::Checked {
+                todos: todos(),
+                source: read.text,
+                program,
+                with_tests: None,
+                mistakes,
+                checker,
+            };
             // Without its fakes and its files of tests, the code is what a
             // build takes. With them, it has to check too.
             let left_out = read.faked.has_fakes || desc.source.leaves_out_tests();
@@ -1578,30 +1581,23 @@ pub fn checked_file(desc: &Descriptor, prove: bool) -> Result<crate::diag::Check
                     source: desc.source.for_tests(),
                     ..desc.clone()
                 };
-                let tests = checked_file(&tests, false)?;
-                todos = tests.todos;
-                mistakes.extend(tests.mistakes);
+                checked.add_tests(checked_file(&tests, prove)?);
             } else {
                 let fakes: Vec<_> = read.faked.fakes.iter().map(|f| f.lines.clone()).collect();
                 let mut called = desc.called_by_glue();
                 called.extend(desc.types.iter().map(|ty| ty.name().into()));
                 let served = desc.exports.iter().filter_map(|f| f.interface.as_deref());
                 called.extend(served.map(|interface| type_name(interface).into()));
-                mistakes.extend(crate::only_tests::found(
+                let found = crate::only_tests::found(
                     &desc.source,
-                    &read.text,
-                    &program,
+                    &checked.source,
+                    &checked.program,
                     &called,
                     &fakes,
-                ));
+                );
+                checked.mistakes.extend(found);
             }
-            return Ok(crate::diag::Checked {
-                source: read.text,
-                program,
-                todos,
-                mistakes,
-                checker,
-            });
+            return Ok(checked);
         }
         Err(Found::All(diagnostics)) => diagnostics,
         Err(Found::Unread(diagnostics)) => return Err(diagnostics),

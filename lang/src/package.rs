@@ -847,15 +847,17 @@ mod load {
         Some(path.with_file_name(format!("{name}{TEST}.sq")))
     }
 
-    /// The file `name.sq` that `name_test.sq` has the tests of.
+    /// The file `name.sq` that `name_test.sq` has the tests of, if there is
+    /// one.
     fn tested(path: &Path) -> Option<PathBuf> {
         let name = path.file_name()?.to_str()?.strip_suffix(".sq")?;
-        Some(path.with_file_name(format!("{}.sq", name.strip_suffix(TEST)?)))
+        let of = path.with_file_name(format!("{}.sq", name.strip_suffix(TEST)?));
+        of.is_file().then_some(of)
     }
 
     /// The Squire programs in `dir` and the folders in it: files on their
-    /// own (each with its tests), and the folders of packages. `skip` says which paths to leave
-    /// out.
+    /// own (each with its tests), and the folders of packages. `skip` says
+    /// which paths to leave out.
     pub fn sources(dir: &Path, skip: &dyn Fn(&Path) -> bool) -> Result<Vec<PathBuf>, String> {
         if is_package(dir) {
             return Ok(vec![dir.to_path_buf()]);
@@ -867,7 +869,7 @@ mod load {
             }
             if path.is_dir() {
                 found.extend(sources(&path, skip)?);
-            } else if name.ends_with(".sq") && !tested(&path).is_some_and(|of| of.is_file()) {
+            } else if name.ends_with(".sq") && tested(&path).is_none() {
                 found.push(path);
             }
         }
@@ -2070,12 +2072,16 @@ mod tests {
             assert_eq!(names(&source), ["alone.sq", "alone_test.sq"]);
             assert_eq!(source.files.len(), 1);
         }
+        // One with nothing beside it is a file like any other.
+        fs::write(dir.0.join("only_test.sq"), "print(1)").unwrap();
+        let only = Source::load(&dir.0.join("only_test.sq")).unwrap();
+        assert_eq!(names(&only), ["only_test.sq"]);
         let found = sources(&dir.0, &|path| path.ends_with("geo")).unwrap();
         let found: Vec<_> = found
             .iter()
             .map(|path| path.strip_prefix(&dir.0).unwrap().display().to_string())
             .collect();
-        assert_eq!(sorted(found), ["alone.sq", "p"]);
+        assert_eq!(sorted(found), ["alone.sq", "only_test.sq", "p"]);
     }
 
     /// What only tests use is an error, at its place, that says where it goes.
@@ -2119,6 +2125,11 @@ mod tests {
             only("use @/a/help\nlet x = help()\nfn y() -> Int { x }", used, test),
             Vec::<String>::new()
         );
+        // So is what an unused function of its own calls.
+        assert_eq!(
+            only("", "fn help() -> Int { 1 }\nfn nobody() -> Int { help() }", test),
+            Vec::<String>::new()
+        );
         // A library offers its pub items to others.
         let library = |a: &str| errors(&[("p/lib.sq", a), ("p/lib_test.sq", test)]);
         assert_eq!(library("pub fn help() -> Int { 1 }"), Vec::<String>::new());
@@ -2126,5 +2137,38 @@ mod tests {
             library("fn help() -> Int { 1 }"),
             ["p/lib.sq:1:1: only tests call help: move it to lib_test.sq, with the tests that call it"]
         );
+        // Calls of a trait's methods need not name the type they are for.
+        let marks = "trait Loud { fn loud(self) -> Str }\nconst MARK = \"!\"\nimpl Loud for Str { fn loud(self) -> Str { \"{self}{MARK}\" } }\npub fn help() -> Int { \"a\".loud().byte_len() - MARK.byte_len() }\n";
+        let marked = |a: &str| {
+            errors(&[
+                ("p/lib.sq", a),
+                (
+                    "p/lib_test.sq",
+                    "test \"t\" { assert_eq(\"a\".loud(), \"a{MARK}\") }\n",
+                ),
+            ])
+        };
+        assert_eq!(marked(marks), Vec::<String>::new());
+        assert_eq!(
+            marked(&marks.replace(" - MARK.byte_len()", "")),
+            Vec::<String>::new()
+        );
+    }
+
+    /// The checks over the whole file hold files of tests too.
+    #[test]
+    fn files_of_tests_are_checked_as_a_whole() {
+        let body =
+            "    var n = 0\n    n += 1\n    n += 2\n    n += 3\n    n += 4\n    n += 5\n    n += 6\n    n\n";
+        let tests = format!(
+            "fn one() -> Int {{\n{body}}}\nfn two() -> Int {{\n{body}}}\nfn bad(n: Int) -> Int ensures result > 5 {{ let _ = n; 3 }}\ntest \"t\" {{ assert_eq(one() + bad(1), two()) }}\n"
+        );
+        for (root, tests_of) in [("p/lib.sq", "p/lib_test.sq"), ("p/main.sq", "p/main_test.sq")] {
+            let code = if root == "p/lib.sq" { "" } else { RUN };
+            let found = errors(&[(root, code), (tests_of, &tests)]);
+            assert_eq!(found.len(), 2, "{found:#?}");
+            assert!(found[0].contains("repeat lines"), "{found:#?}");
+            assert!(found.iter().all(|d| d.starts_with(tests_of)), "{found:#?}");
+        }
     }
 }

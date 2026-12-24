@@ -74,7 +74,14 @@ pub fn found(
             }
         }
     }
-    let (reached, tested) = (reached(&functions, roots), reached(&functions, tests));
+    // What a function that nothing uses calls cannot go to the tests either.
+    let tested = reached(&functions, tests);
+    roots.extend(
+        own.iter()
+            .map(|def| name_of(def))
+            .filter(|name| !tested.contains(name)),
+    );
+    let reached = reached(&functions, roots);
     own.retain(|def| tested.contains(name_of(def)) && !reached.contains(name_of(def)));
     let error = |pos: Pos, name: &str, verb: &str| {
         let name = own_name(name);
@@ -92,6 +99,14 @@ pub fn found(
     // The rest go by what the code says, and not by what it means: another
     // thing of the same name counts as a use, so it can only miss one.
     let words = Words::new(text);
+    let types: HashSet<&str> = program
+        .stmts
+        .iter()
+        .filter_map(|stmt| match &stmt.kind {
+            StmtKind::Type(def) => Some(&*def.name),
+            _ => None,
+        })
+        .collect();
     let mut unsure: Vec<Unsure> = Vec::new();
     let mut live: Vec<&Stmt> = Vec::new();
     let mut in_tests: HashSet<&str> = HashSet::new();
@@ -100,7 +115,8 @@ pub fn found(
             StmtKind::Let(name, ..) if &**name != "_" => Some(name),
             StmtKind::Type(def) => Some(&def.name),
             StmtKind::Trait(def) => Some(&def.name),
-            StmtKind::Impl(def) => Some(&def.target),
+            // Code can use one for another's type without naming that.
+            StmtKind::Impl(def) if types.contains(&*def.target) => Some(&def.target),
             _ => None,
         };
         let only_tested = matches!(&stmt.kind, StmtKind::Fn(def) if functions.contains(name_of(def)));
