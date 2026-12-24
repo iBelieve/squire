@@ -1077,7 +1077,7 @@ first_boot() {
 shell_machine() {
     local app size waited shell_line mnt copy newest blob ts_lines rest want name
     first_boot shell "$shell_graphs" "${expected_shell[@]}"
-    check_compiled "" "pong ts-hello+wasi ts-greet+wasi hello padded spinner fib"
+    check_compiled "padded" "pong ts-hello+wasi ts-greet+wasi hello spinner fib"
     check_failures "wasm: pl011 trapped: wasm trap: wasm \`unreachable\` instruction executed"
     # The TypeScript apps were only composed, so only the compositions were
     # compiled, and without SpiderMonkey: the boot image has it once, as a
