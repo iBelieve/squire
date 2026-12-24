@@ -721,6 +721,16 @@ pub const BUILTINS: &[Builtin] = &[
         run: |_, _| Err("runs only in a task".into()),
     },
     Builtin {
+        name: "__look",
+        walks: false,
+        method: false,
+        effect: Does::Waits,
+        compile: compiled::look,
+        doc: "__look(is_first)    wait until another task ran, to look for something again; not is_first if this task only looked since the last time",
+        // The interpreter's scheduler runs it (`interp::Interp::look`).
+        run: |_, _| Err("runs only in a task".into()),
+    },
+    Builtin {
         name: "__written",
         walks: false,
         method: false,

@@ -48,6 +48,8 @@ pub class Global {
     kind: Kind,
     /// The globals and types its code uses.
     var uses: Set<Str>,
+    /// What each of its calls of `Lock.hold` uses while it has the lock.
+    var held: List<Set<Str>>,
     /// Whether it is a static function, `fn Counter.new(...)`, called on the
     /// type rather than on a value.
     var is_static: Bool,
@@ -81,6 +83,7 @@ pub fn Global.new(scheme: Scheme, kind: Kind) -> Global {
         scheme,
         kind,
         uses: Set(),
+        held: [],
         is_static: false,
         owns: [],
         slots: None,

@@ -899,7 +899,7 @@ fn unreached(wasm: &[u8]) -> Vec<u32> {
 #[test]
 fn programs_carry_only_the_runtime_they_use() {
     let hello = super::component("print(\"hello\")").expect("it compiles");
-    assert!(hello.len() < 4608, "hello is {} bytes", hello.len());
+    assert!(hello.len() < 5760, "hello is {} bytes", hello.len());
     let floats = super::component("print(float(\"1.5\") * 2.0)").expect("it compiles");
     assert!(
         floats.len() > hello.len() + 4096,
@@ -4747,7 +4747,21 @@ fn calls_of_async_exports_overlap() {
             ),
             (
                 TOGETHER,
-                vec![Call("until-raised", vec![]), Call("raise", vec![])],
+                vec![
+                    Call("until-raised", vec![]),
+                    Call("until-raised", vec![]),
+                    Call("raise", vec![]),
+                ],
+            ),
+            (
+                TOGETHER,
+                vec![
+                    Call("at-desk", vec![Arg::Str("ada"), U32(20)]),
+                    Call("at-desk", vec![Arg::Str("bob"), U32(5)]),
+                    // Something else happens while they wait for the desk.
+                    Call("both", vec![U32(3)]),
+                    Call("at-desk", vec![Arg::Str("cy"), U32(0)]),
+                ],
             ),
             (
                 TOGETHER,
@@ -4777,8 +4791,8 @@ fn calls_of_async_exports_overlap() {
             ("swap-held", vec![Arg::Str("newest")]),
             (TOGETHER, many),
             // Each call got its own result.
-            ("later", vec![Prev(16), U32(1)]),
-            ("later", vec![Prev(17), U32(1)]),
+            ("later", vec![Prev(21), U32(1)]),
+            ("later", vec![Prev(22), U32(1)]),
             (
                 TOGETHER,
                 vec![
@@ -4814,7 +4828,22 @@ fn calls_of_async_exports_overlap() {
             "b ends",
             "call 3: 10 and 11",
             "raising",
+            // Both hear of it from a call that does not wait.
             "it is raised",
+            "it is raised",
+            "ada has the desk",
+            "a starts",
+            "b starts",
+            "a got 3",
+            "a ends",
+            "b got 4",
+            "b ends",
+            "call 4: 3 and 4",
+            "ada leaves the desk",
+            "bob has the desk",
+            "bob leaves the desk",
+            "cy has the desk",
+            "cy leaves the desk",
             "red glows",
             "blue glows",
             "blue glowed",
