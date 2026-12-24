@@ -388,7 +388,8 @@ pub fn Checker.for_type(self, name: Str, items: Expr, body: List<Stmt>, note: No
     let local = Local.new(item, .Let, self.at)
     local.is_lent = may_be_lent || held.lends
     local.lender = lender
-    local.lent_from = items_from(lent, held, is_loan: is_lent && walks.note.lent_from is Some(_))
+    local.by_call = is_lent && walks.note.lent_from is Some(_)
+    local.lent_from = items_from(lent, held, is_loan: local.by_call)
     if let (true, Some(walked_at)) = (has_lists, walks.place()) {
         local.item_of = Some(walked_at.under(ITEM))
     }

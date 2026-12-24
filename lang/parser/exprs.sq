@@ -78,6 +78,7 @@ pub fn Checker.expr_for(self, expr: Expr, wanted: Option<Ty>) -> Result<Ty, Str>
 /// place stays there.
 pub fn Checker.expr(self, expr: Expr) -> Result<Ty, Str> {
     let outer = replace(self.at, expr.at)
+    self.keep_loan_note(expr.note)
     let ty = self.kind_type(expr, replace(self.wanted, None))?
     self.iter_where_made(expr, ty)?
     self.note_type(expr, ty)
@@ -327,6 +328,17 @@ fn Checker.keep_lent(self, def: Function) {
 
 fn Checker.index_type(self, base: Expr, index: Expr) -> Result<Ty, Str> {
     let of = self.expr(base)?
+    let before = self.lent_now()
+    if base.note.lent_from is Some(_) {
+        self.lend(base, of, to: "what has this index")
+    }
+    let item = self.indexed(base, of, index)
+    self.stop_lending(before)
+    item
+}
+
+/// The type of what is at `index` in `base`, which is an `of`.
+fn Checker.indexed(self, base: Expr, of: Ty, index: Expr) -> Result<Ty, Str> {
     // `m[key]`: the key's value, which must be there.
     if let Some((key, value)) = map_types(self.resolve(of)) {
         self.expect(index, key, "the key")?

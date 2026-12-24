@@ -6,7 +6,7 @@ use @/lists_handed/{Dest, Snapshots}
 use @/loans/{LendingCall, LentPlace}
 use @/parser/LOOP_ITEM
 use @/places/{ITEM, Place}
-use @/scope/{Lender, Local, Move, Moves}
+use @/scope/{Lender, Move, Moves}
 use @/tree/Expr
 use @/types/Ty
 
@@ -107,15 +107,20 @@ pub record LentMove { ty: Ty, name: Str, at: Pos, lender: Option<Lender> }
 
 pub fn lent_error(name: Str) -> Str { "{name} is lent to this function, which cannot keep it or give it away: take it with own {name}" }
 
-/// `lent_error` for the variable `name`, which is `local`.
-pub fn Checker.lent_error_of(self, name: Str, local: Local) -> Str {
-    let place = match local.lent_from { Some(places) => places.first(), None => None }
-    match place {
-        // A part of what a loop goes through, which its pattern took apart.
-        Some(Place { root, .. }) if root == LOOP_ITEM => match self.local(root) { Some((_, item)) => self.lent_error_of(name, item), None => lent_error(name) },
+/// `lent_error` for the variable `name`.
+pub fn Checker.lent_error_of(self, name: Str) -> Str {
+    match self.lender_of(name, self.scopes.len()) {
         Some(of) => "{name} is lent from {of.shown()}, so it cannot be kept or given away",
         None => lent_error(name),
     }
+}
+
+/// What the variable `name`, which the outer `depth` scopes know, is lent from.
+fn Checker.lender_of(self, name: Str, depth: Int) -> Option<Place> {
+    let (at, local) = self.local_in(name, depth)?
+    let of = local.lent_from?.first()?
+    // A part of what a loop goes through, which its pattern took apart.
+    if of.root == LOOP_ITEM { self.lender_of(of.root, at + 1) } else { Some(of) }
 }
 
 fn Checker.consume_resource(self, expr: Expr, ty: Ty) -> Result<Nil, Str> {
@@ -137,7 +142,7 @@ fn Checker.can_move(self, expr: Expr, ty: Ty) -> Result<Nil, Str> {
             return Err("{name} is a global, which the session keeps: lend it to functions, or define it again to drop it")
         }
         if local.is_lent {
-            return Err(self.lent_error_of(name, local))
+            return Err(self.lent_error_of(name))
         }
         return self.not_lent_place(expr.place(), ty, "moved")
     }
@@ -255,10 +260,12 @@ pub fn Checker.not_lent_place(self, place: Option<Place>, ty: Ty, how: Str) -> R
     }
 }
 
-/// `arg`, of type `ty`, is lent to a call: while its other arguments are checked, if it is a resource.
-pub fn Checker.lend(self, arg: Expr, ty: Ty) {
-    if let (true, Some(place)) = (self.may_be_resource(ty), arg.place()) {
-        self.lent_places.push(LentPlace { place, ty, to: "this call", hold: .Stay })
+/// `arg`, of type `ty`, is lent to what `to` names, a call say, while its other arguments are checked, if it is a resource.
+pub fn Checker.lend(self, arg: Expr, ty: Ty, to: Str = "this call") {
+    if self.may_be_resource(ty) {
+        for place in arg.lent_places().unwrap_or([]) {
+            self.lent_places.push(LentPlace { place, ty, to, hold: if arg.note.lent_from is Some(_) { .Call } else { .Stay } })
+        }
     }
 }
 
@@ -280,13 +287,16 @@ pub fn Checker.changing_until(self, count: Int) {
     }
 }
 
-/// Fail if the `call` is lent one resource twice (or one and a resource inside
-/// it): through either, it could change or take what the other still uses.
-pub fn Checker.lent_once(self, call: LendingCall) -> Result<Nil, Str> {
+/// All arguments of the `call` are checked. What they were lent meanwhile, from `before` on, ends, but for what the Iters
+/// among them hold. Fail if the call is lent one resource twice (or one and a resource inside it): through either, it could
+/// change or take what the other still uses.
+pub fn Checker.lent_once(self, call: LendingCall, before: Int) -> Result<Nil, Str> {
     let f = call.f
+    self.stop_lending(before)
     // Each with which argument it is, or is lent to.
     var places: List<(Int, Place)> = []
     for (i, (arg, param)) in call.args.iter().zip(call.params).enumerate() {
+        self.start_lending(self.iter_holds(arg), to: "this call")
         if self.is_affine(param) && !self.only_passes_on(call, i) {
             for place in arg.lent_places().unwrap_or([]) {
                 places.push((i, place))
@@ -294,9 +304,8 @@ pub fn Checker.lent_once(self, call: LendingCall) -> Result<Nil, Str> {
         }
     }
     for (i, (arg, place)) in places.iter().enumerate() {
-        if let Some((_, other)) = places.iter().skip(i + 1).find(fn(p) { p.0 != arg && place.overlaps(p.1) }) {
-            let outer = if place.fields.len() <= other.fields.len() { place } else { other }
-            return Err("{outer.shown()} is passed to {f} twice: a resource is lent to one parameter at a time")
+        for (_, other) in places.iter().skip(i + 1).filter(fn(p) { p.0 != arg }) {
+            self.not_both(a: place, b: other, f)?
         }
     }
     // Nor what holds a place lent to the match arm being checked: the call could
@@ -310,7 +319,26 @@ pub fn Checker.lent_once(self, call: LendingCall) -> Result<Nil, Str> {
             return Err("a field of {object.shown()} is being given a value, so {place.shown()} cannot be passed to {f} in it: name the value first (let x = ...)")
         }
     }
+    self.stop_lending(before)
     Ok(nil)
+}
+
+/// Fail if `a` and `b`, which are both passed to `f`, are or may be one resource, or one inside the other.
+fn Checker.not_both(self, a: Place, b: Place, f: Str) -> Result<Nil, Str> {
+    if a.overlaps(b) {
+        let outer = if a.fields.len() <= b.fields.len() { a } else { b }
+        return Err("{outer.shown()} is passed to {f} twice: a resource is lent to one parameter at a time")
+    }
+    let depth = self.scopes.len()
+    let (behind_a, behind_b) = (self.behind_loan(a, depth), self.behind_loan(b, depth))
+    if behind_a is None && behind_b is None {
+        return Ok(nil)
+    }
+    let others = behind_b.unwrap_or([b])
+    match behind_a.unwrap_or([a]).iter().find(fn(one) { others.iter().any(fn(other) { one.overlaps(other) }) }) {
+        Some(of) => Err("{a.shown()} and {b.shown()} may be one, as what is lent from {of.shown()} could be anything in it, and both are passed to {f}: a resource is lent to one parameter at a time"),
+        None => Ok(nil),
+    }
 }
 
 /// `arg`, of type `ty`, goes to an own parameter: move it now, so later arguments cannot use it.

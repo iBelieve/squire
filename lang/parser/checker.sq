@@ -12,7 +12,7 @@ use @/effects/{Provisional, Solved, Why}
 use @/generic/Instance
 use @/literals/{Literal, UnknownResult}
 use @/lists_handed/{HandedOn, NO_SNAPSHOTS, Snapshots}
-use @/loans/LentPlace
+use @/loans/{LentPlace, LoanNote}
 use @/own/{LentMove, LoopMoves, UnsureMix, UnsureUse}
 use @/places/Place
 use @/known/{Global, ImplInfo, Known, TraitInfo, TypeInfo, TypeParam}
@@ -235,6 +235,8 @@ pub class Checker {
     /// Whether this only finds out what a generic function can take, so that what it
     /// notes about the code is not kept.
     var is_trial: Bool,
+    /// What the notes it changes said before (`keep_loan_note`).
+    var loan_notes: List<LoanNote>,
     /// Whether the top-level statement being checked runs as the program is built: a
     /// `const` or a `comptime assert`, which can embed files.
     var in_const: Bool,
@@ -325,6 +327,7 @@ pub fn Checker.new() -> Checker {
         instances: [],
         given: [],
         is_trial: false,
+        loan_notes: [],
         in_const: false,
         consts: Set(),
         redefined: Set(),

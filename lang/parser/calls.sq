@@ -336,8 +336,7 @@ fn Checker.call(self, note: Note, called: Called, args: List<Expr>) -> Result<Ty
             lent.push(i)
         }
     }
-    self.lent_once(call)?
-    self.stop_lending(before)
+    self.lent_once(call, before)?
     self.note_lends(note, name, args, params, called.first)?
     self.call_gives(note, call, ret, lent + self.items_lent(call))
 }
@@ -347,14 +346,15 @@ fn Checker.lending(self, called: Called, args: List<Expr>, params: List<Ty>) -> 
     LendingCall { f: called.name, args, params, owns: called.owns, declared: global.map(fn(f) { f.scheme.ty }) }
 }
 
-/// Argument `i` of the call goes where its parameter says: away for an own one, else it is lent while
-/// the other arguments are checked. Gives whether it is lent to an own one.
+/// Argument `i` of the call goes where its parameter says: away for an own one. Else, or if it is lent
+/// to an own one, which this gives, it stays put while the other arguments are checked.
 fn Checker.gives_away(self, call: LendingCall, i: Int) -> Result<Bool, Str> {
     if call.owns.get(i) != Some(true) {
         self.lend(call.args[i], call.params[i])
         return Ok(false)
     }
     if self.takes_loan(call, i) {
+        self.lend(call.args[i], call.params[i])
         return Ok(true)
     }
     self.give(call.args[i], call.params[i])?
@@ -486,8 +486,7 @@ fn Checker.apply_method(self, note: Note, called: Called, base: Expr, base_type:
             lent.push(i)
         }
     }
-    self.lent_once(call)?
-    self.stop_lending(before)
+    self.lent_once(call, before)?
     self.note_lends(note, method, all, params, called.first)?
     if COLLECTION_CHANGES.contains(method) {
         self.list_may_change(base)?

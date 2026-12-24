@@ -7,7 +7,7 @@
 // from, so that the code generator counts the use and ends it.
 use @/checker/Checker
 use @/notes/Note
-use @/own/{UnsureUse, lent_error}
+use @/own/UnsureUse
 use @/places/{Place, last_value}
 use @/scope/own_name
 use @/tree/{Arg, Expr, Stmt}
@@ -89,14 +89,54 @@ pub fn Checker.note_loan(self, expr: Expr) {
     }
 }
 
+/// What a note said of loans.
+pub record LoanNote { note: Note, is_lent: Bool, borrows: Bool, lent_from: Option<List<Place>> }
+
+/// Before an expression is checked on trial: what its note says then is not true of the code
+/// that runs, so `restore_loan_notes` takes it back.
+pub fn Checker.keep_loan_note(self, note: Note) {
+    if self.is_trial {
+        self.loan_notes.push(LoanNote { note, is_lent: note.is_lent, borrows: note.borrows, lent_from: note.lent_from })
+    }
+}
+
+/// The last first: a note can be there twice.
+pub fn Checker.restore_loan_notes(self) {
+    for one in replace(self.loan_notes, []).rev() {
+        one.note.is_lent = one.is_lent
+        one.note.borrows = one.borrows
+        one.note.lent_from = one.lent_from
+    }
+}
+
 /// Whether the function being checked lends what it gives.
 fn Checker.lends_result(self) -> Bool { match self.functions.last() { Some(f) => f.lends, None => false } }
 
 /// Whether what is at `place` stays there after the function being checked returns: it was
 /// lent to the function, or is a global's.
-fn Checker.outlasts(self, place: Place) -> Bool {
-    let Some((_, local)) = self.local(place.root) else { return true }
-    match local.lent_from { Some(places) => places.iter().all(fn(from) { self.outlasts(from) }), None => false }
+fn Checker.outlasts(self, place: Place) -> Bool { self.outlasts_from(place, self.scopes.len()) }
+
+/// `outlasts` for a place that the outer `depth` scopes know. Loops in each other call their items the same (`LOOP_ITEM`).
+fn Checker.outlasts_from(self, place: Place, depth: Int) -> Bool {
+    let Some((at, local)) = self.local_in(place.root, depth) else { return true }
+    match local.lent_from { Some(places) => places.iter().all(fn(from) { self.outlasts_from(from, at + 1) }), None => false }
+}
+
+/// Where what is at `place` is, if a name in it is for what a function lent: anywhere in the places that this was lent from.
+/// The outer `depth` scopes know the place.
+pub fn Checker.behind_loan(self, place: Place, depth: Int) -> Option<List<Place>> {
+    let (at, local) = self.local_in(place.root, depth)?
+    var all: List<Place> = []
+    var is_loan = local.by_call
+    for from in local.lent_from? {
+        if let Some(places) = self.behind_loan(from, at + 1) {
+            is_loan = true
+            all = all + places
+        } else {
+            all.push(from)
+        }
+    }
+    if is_loan { Some(all) } else { None }
 }
 
 /// The places around the innermost scope that `places` are, or are lent from; or the name of
@@ -181,6 +221,7 @@ pub fn Checker.names_lent(self, names: List<Str>, places: List<Place>, ty: Ty) {
         if let Some(local) = self.newest(name) {
             local.is_lent = true
             local.lent_from = Some(places)
+            local.by_call = true
             local.has = .Some
         }
     }
@@ -371,7 +412,7 @@ pub fn Checker.gives_no_loan(self, body: List<Stmt>, ty: Ty) -> Result<Nil, Str>
 
 fn Checker.not_said_lent(self, value: Expr) -> Str {
     match value.variable() {
-        Some(name) => match self.local(name) { Some((_, local)) => self.lent_error_of(name, local), None => lent_error(name) },
+        Some(name) => self.lent_error_of(name),
         None => "what {value.lender()} gives is lent, so this function cannot give it away: lend it on, with a result that is lent: -> lent ...",
     }
 }

@@ -153,7 +153,9 @@ fn Checker.moves(self, def: Function, ty: Ty, param: Int, is_lent: Bool) -> Resu
     self.resource_param = Some(param)
     self.is_param_lent = is_lent
     self.at = def.at
-    if let Err(why) = self.takes_resource(def, ty) {
+    let taken = self.takes_resource(def, ty)
+    self.restore_loan_notes()
+    if let Err(why) = taken {
         return Err(self.why_at(self.at, why))
     }
     var asks: List<Ask> = []

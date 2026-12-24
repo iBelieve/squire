@@ -95,6 +95,7 @@ fn Checker.have_parts(self, names: List<Str>, looked: Looked) {
             local.is_lent = local.is_lent || looked.is_lent
             if looked.by_call || looked.from.len() > 0 {
                 local.lent_from = Some(looked.from)
+                local.by_call = looked.by_call
             }
             local.has = if looked.is_lent { .Some } else { self.has_part(whole: looked.ty, part: local.ty) }
         }

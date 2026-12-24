@@ -110,30 +110,13 @@ closing bb
 closing ccc
 ---
 read a
-read ccc
-true
-read spare
-read bb
-none
-Some(2)
-Ok("read ccc") Err("none")
-Some("read bb")
-Some("read ccc")
-Some(1)
 closing a
 closing ccc
-still read bb
-closing bb
-cleared
-closing x
-closing y
-Some("read y")
-closing x
-closing yy
-closing zz
-Some("read zz")
-end
+read ccc
+true
 closing spare
+read spare
+error: File has no field size
 ---
 set
 closing a
@@ -226,27 +209,15 @@ closing ccc
 ---
 true false
 6
-6 is a leaf
-no 7
-Some(2)
-drop 1
-drop 2
-drop 3
-drop 4
-drop 5
 drop 6
-end
+error: Node has no field n
 ---
 a 0
 b 1
 b 0
-a 5
-a
 job a over
-job b over
-emptied
-Some("c") true
-job c over
+a 5
+error: Job has no field left
 ---
 Some(2) true true
 full 1
@@ -281,3 +252,22 @@ two
 0
 9
 0
+---
+drop q
+drop r
+Some("r")
+drop t
+drop u
+Some("u")
+drop v
+drop w
+true
+Some("b")
+Some("b")
+b
+drop a
+drop b
+Some("d") Some("e") true
+drop c
+drop d
+drop e

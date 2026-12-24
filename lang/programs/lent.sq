@@ -493,3 +493,39 @@ print(count(true), count(false), s.big(1).len(), s.big(5).len())
 for c in 0..3 { print(s.some(c).map(fn(all) { all.len() })) }
 for c in 0..5 { print(pick(c)) }
 print(count(true))
+---
+// A generic function that finds an item of an Iter owns it, or has a loan of it, as that Iter does.
+resource H { name: Str }
+fn H.drop(self) { print("drop {self.name}") }
+fn h(name: Str) -> H { H { name: name } }
+resource S { var hs: List<H> }
+fn S.clear(self) { self.hs = [] }
+fn nest<T>(it: Iter<T>, f: fn(T) -> Bool) -> Option<T> { match await it.find(f) { Some(q) => Some(q), None => None } }
+fn has<T>(it: Iter<T>, f: fn(T) -> Bool) -> Bool {
+    let r = await it.find(f)
+    r is Some(_)
+}
+fn named<T>(it: Iter<T>, f: fn(T) -> Bool) -> Option<T> {
+    let r = await it.find(f)
+    match r { Some(q) => Some(q), None => None }
+}
+let s = S { hs: ["a", "b"].iter().map(h).to_list() }
+print(nest(["q", "r"].iter().map(h), fn(x) { x.name == "r" }).map(fn(x) { x.name }))
+print(named(["t", "u"].iter().map(h), fn(x) { x.name == "u" }).map(fn(x) { x.name }))
+print(has(["v", "w"].iter().map(h), fn(x) { x.name == "w" }))
+print(nest(s.hs.iter(), fn(x) { x.name == "b" }).map(fn(x) { x.name }))
+print(named(s.hs.iter(), fn(x) { x.name == "b" }).map(fn(x) { x.name }))
+print(s.hs[1].name)
+s.clear()
+// A loop in another, each of which takes its items apart.
+resource Tree { var all: List<(Int, List<(Int, H)>)> }
+fn Tree.find(self, n: Int) -> lent Option<H> {
+    for (k, xs) in self.all {
+        for (i, one) in xs {
+            if i + k == n { return Some(one) }
+        }
+    }
+    None
+}
+let tree = Tree { all: [(1, [(1, h("c")), (2, h("d"))]), (5, [(1, h("e"))])] }
+print(tree.find(3).map(fn(x) { x.name }), tree.find(6).map(fn(x) { x.name }), tree.find(9) is None)
