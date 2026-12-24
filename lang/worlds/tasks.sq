@@ -146,3 +146,24 @@ fn raise() {
     print("raising")
     raised = true
 }
+
+var kept = [u32(1), u32(2)]
+
+fn walks_kept() -> Stream<U32, Str> {
+    for n in kept { yield n }
+}
+
+let walker = walks_kept()
+
+fn next_kept() -> Option<U32> {
+    match await walker.next() {
+        Some(Ok(n)) => Some(n),
+        _ => None
+    }
+}
+
+// The loop in the Stream's writer is no loop of this call.
+fn add_kept(n: U32) {
+    kept.push(n)
+    print("kept {kept}")
+}

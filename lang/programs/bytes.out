@@ -14,8 +14,6 @@ bytes([0x00, 0xff, 0x01, 0xff, 0x02, 0xff, 0x03, 0xff, 0x04, 0xff]) 10
 bytes([0x04, 0xff, 0x00, 0xff, 0x01]) bytes([0x00, 0xff, 0x01])
 Some("abababab")
 ---
-error: push_bytes: lists and strings can hold at most 1048576 items
----
 error: u16_be: 2 bytes at 2 are not within the 3 there are
 ---
 error: u32_le: 4 bytes at -1 are not within the 3 there are
@@ -34,8 +32,6 @@ error: pop: the Bytes are empty
 ---
 error: bytes: cannot make -1 bytes
 ---
-error: bytes: lists and strings can hold at most 1048576 items
----
 error: index 3 is out of range (the length is 3)
 ---
 error: index -1 is out of range (the length is 3)
@@ -45,12 +41,6 @@ error: slice: 2..5 is not within 0..3
 error: slice: 2..1 is not within 0..3
 ---
 error: U8 overflow in +
----
-error: push: lists and strings can hold at most 1048576 items
----
-error: Bytes can hold at most 1 MiB
----
-error: hex: lists and strings can hold at most 1048576 items
 ---
 Some("012abc6789")
 Some("c6789c6789")

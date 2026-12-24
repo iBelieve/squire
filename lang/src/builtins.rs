@@ -310,7 +310,7 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Changes,
         compile: compiled::push,
         doc: "xs.push(x)          add x to the end of the list (or Bytes) xs",
-        run: |_, mut args| {
+        run: |interp, mut args| {
             let item = args.pop().expect("two arguments");
             if let Value::Bytes(bytes) = &args[0] {
                 let Value::Sized(Width::U8, byte) = item else {
@@ -318,16 +318,16 @@ pub const BUILTINS: &[Builtin] = &[
                 };
                 let mut bytes = bytes.borrow_mut();
                 let bytes = Rc::make_mut(&mut bytes);
-                Interp::check_len(bytes.len() + 1)?;
+                interp.check_len(bytes.len() + 1)?;
                 bytes.push(byte as u8);
                 return Ok(Value::Nil);
             }
             let Value::List(items) = &args[0] else {
                 return Err("bad argument".into());
             };
-            items.changeable()?;
+            interp.changeable(items)?;
             let mut items = items.change();
-            Interp::check_len(items.len() + 1)?;
+            interp.check_len(items.len() + 1)?;
             items.push(item);
             Ok(Value::Nil)
         },
@@ -345,14 +345,14 @@ pub const BUILTINS: &[Builtin] = &[
             let (Value::List(items), Value::Int(i)) = (&args[0], &args[1]) else {
                 return Err("bad arguments".into());
             };
-            items.changeable()?;
+            interp.changeable(items)?;
             let len = items.borrow().len();
             let at = match usize::try_from(*i) {
                 Ok(at) if at <= len => at,
                 _ => return Err(format!("index {i} is out of range (the length is {len})")),
             };
             interp.charge_builtin(len - at)?;
-            Interp::check_len(len + 1)?;
+            interp.check_len(len + 1)?;
             items.change().insert(at, item);
             Ok(Value::Nil)
         },
@@ -373,7 +373,7 @@ pub const BUILTINS: &[Builtin] = &[
             interp.charge_builtin(s.len())?;
             let mut bytes = bytes.borrow_mut();
             let bytes = Rc::make_mut(&mut bytes);
-            Interp::check_len(bytes.len() + s.len())?;
+            interp.check_len(bytes.len() + s.len())?;
             bytes.extend_from_slice(s.as_bytes());
             Ok(Value::Nil)
         },
@@ -395,7 +395,7 @@ pub const BUILTINS: &[Builtin] = &[
             let more = more.borrow().clone();
             let mut bytes = bytes.borrow_mut();
             let bytes = Rc::make_mut(&mut bytes);
-            Interp::check_len(bytes.len() + more.len())?;
+            interp.check_len(bytes.len() + more.len())?;
             bytes.extend_from_slice(&more);
             Ok(Value::Nil)
         },
@@ -407,9 +407,9 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Changes,
         compile: compiled::pop,
         doc: "xs.pop() -> T       take the last item off the list (or Bytes) xs",
-        run: |_, args| match &args[0] {
+        run: |interp, args| match &args[0] {
             Value::List(items) => {
-                items.changeable()?;
+                interp.changeable(items)?;
                 items.change().pop().ok_or_else(|| "the list is empty".into())
             }
             Value::Bytes(bytes) => match Rc::make_mut(&mut bytes.borrow_mut()).pop() {
@@ -429,7 +429,7 @@ pub const BUILTINS: &[Builtin] = &[
         doc: "xs.pop_first() -> T take the first item off the list (or Bytes) xs, as from a queue",
         run: |interp, args| match &args[0] {
             Value::List(items) => {
-                items.changeable()?;
+                interp.changeable(items)?;
                 if items.borrow().is_empty() {
                     return Err("the list is empty".into());
                 }
@@ -458,7 +458,7 @@ pub const BUILTINS: &[Builtin] = &[
             Ok(Value::list(match &args[0] {
                 Value::Range(start, end) => {
                     let len = range_len(*start, *end);
-                    Interp::check_len(usize::try_from(len).unwrap_or(usize::MAX))?;
+                    interp.check_len(usize::try_from(len).unwrap_or(usize::MAX))?;
                     interp.charge_builtin(len as usize)?;
                     (*start..*end).map(Value::Int).collect()
                 }
@@ -516,7 +516,7 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::join,
         doc: "xs.join(sep) -> Str   the strings in xs with sep between",
-        run: |_, args| {
+        run: |interp, args| {
             let (Value::List(items), Value::Str(sep)) = (&args[0], &args[1]) else {
                 return Err("bad arguments".into());
             };
@@ -526,7 +526,7 @@ pub const BUILTINS: &[Builtin] = &[
                     out.push_str(sep);
                 }
                 out.push_str(&item.display());
-                Interp::check_len(out.len())?;
+                interp.check_len(out.len())?;
             }
             Ok(Value::str(&out))
         },
@@ -908,7 +908,7 @@ pub const BUILTINS: &[Builtin] = &[
             ))),
             Value::Bytes(bytes) => {
                 let bytes = bytes.borrow();
-                Interp::check_len(bytes.len() * 2)?;
+                interp.check_len(bytes.len() * 2)?;
                 interp.charge_builtin(bytes.len())?;
                 let mut text = String::with_capacity(bytes.len() * 2);
                 for byte in bytes.iter() {
@@ -954,11 +954,11 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Changes,
         compile: compiled::graft,
         doc: "__graft(tree, path, number)    put an entry in a Map's tree",
-        run: |_, args| {
+        run: |interp, args| {
             let [Value::List(tree), Value::Int(path), Value::Int(number)] = &args[..] else {
                 return Err("bad argument".into());
             };
-            tree.changeable()?;
+            interp.changeable(tree)?;
             graft(&mut tree.change(), *path, *number);
             Ok(Value::Nil)
         },
@@ -974,7 +974,7 @@ pub const BUILTINS: &[Builtin] = &[
             Ok(Value::bytes(match &args[0] {
                 Value::Int(n) => {
                     let n = usize::try_from(*n).map_err(|_| format!("cannot make {n} bytes"))?;
-                    Interp::check_len(n)?;
+                    interp.check_len(n)?;
                     interp.charge_builtin(n)?;
                     vec![0; n]
                 }

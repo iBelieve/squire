@@ -14,7 +14,7 @@
 //! for the loop's body at each `yield`.
 
 use super::*;
-use crate::ast::{Node, walk, yields};
+use crate::ast::yields;
 
 /// The most calls of functions taking or making an Iter compiled one
 /// inside another: past it, they likely call themselves.
@@ -32,9 +32,9 @@ pub(in crate::compile) struct IterCall {
     args: Vec<Binding>,
     /// Whether something else owns its items, which it only lends.
     lends: bool,
-    /// What was made just for this call, and for those of the Iters it is
-    /// given: the loop or the call that uses it drops them when it is done.
-    temps: Temps,
+    /// What this call uses, and those of the Iters it is given: the loop or
+    /// the call that uses it gives that up when it is done.
+    passed: Passed,
 }
 
 /// A function literal passed to code compiled into its caller: a call of
@@ -70,8 +70,6 @@ pub(super) struct Consumer {
     body: Rc<Block>,
     /// Whether the loop is only lent its items.
     lent: bool,
-    /// Whether its body replaces fields that hold resources.
-    replaces: bool,
     /// The label after the loop (`break`), and how many frames were open
     /// inside the loop's own.
     done: u32,
@@ -110,12 +108,12 @@ pub(super) struct Expansion {
     outer: Ctx,
 }
 
-/// What was made just for `e`, which is the Iter `call`: nothing, if it is a
-/// name for one that other code made.
-fn made_for(e: &At<Expr>, call: &IterCall) -> Temps {
+/// What the user of `e`, which is the Iter `call`, gives up after it:
+/// nothing, if it is a name for one that other code made.
+fn made_for(e: &At<Expr>, call: &IterCall) -> Passed {
     match crate::ast::loop_head(e).node {
-        Expr::Var(_) => Vec::new(),
-        _ => call.temps.clone(),
+        Expr::Var(_) => Passed::default(),
+        _ => call.passed.clone(),
     }
 }
 
@@ -172,7 +170,7 @@ impl FnGen {
         } = self.callee(c, e, name)?;
         let mut all: Vec<&At<Expr>> = receiver.into_iter().collect();
         all.extend(args);
-        let (args, temps) = self.bind_args(c, &all, &params)?;
+        let (args, passed) = self.bind_args(c, &all, &params)?;
         let lends = def.lends(
             |i| c.checker.affine(&subst[i as usize]),
             |i| matches!(&args[i], Binding::Iter(call) if call.lends),
@@ -184,7 +182,7 @@ impl FnGen {
             effs,
             args,
             lends,
-            temps,
+            passed,
         }))
     }
 
@@ -215,22 +213,32 @@ impl FnGen {
     }
 
     /// Evaluate `args`, for parameters of types `params`, in order: how
-    /// the code they are passed to reaches each, and what was made just for
-    /// them. That drops here if a later argument leaves (with `?`, say).
+    /// the code they are passed to reaches each, and what that uses. It
+    /// gives that up here if a later argument leaves (with `?`, say).
     fn bind_args(
         &mut self,
         c: &mut Compiler,
         args: &[&At<Expr>],
         params: &[Ty],
-    ) -> Result<(Vec<Binding>, Temps), String> {
+    ) -> Result<(Vec<Binding>, Passed), String> {
         self.frames.push(Vec::new());
         let bound = self.bind_each(c, args, params);
         let temps = self.frames.pop().expect("pushed");
-        Ok((bound?, temps))
+        let at = self.frames.len();
+        let lent = self.lends.extract_if(.., |(frame, _)| *frame == at);
+        let lent = lent.map(|(_, lent)| lent).collect();
+        Ok((bound?, Passed { lent, temps }))
     }
 
-    /// [`Self::bind_args`], with what was made just for them in the
-    /// innermost frame.
+    /// Open a frame for code that uses `passed`, which it gives up as the
+    /// frame closes.
+    fn open_frame(&mut self, passed: Passed) {
+        let at = self.frames.len();
+        self.lends.extend(passed.lent.into_iter().map(|lent| (at, lent)));
+        self.frames.push(passed.temps);
+    }
+
+    /// [`Self::bind_args`], with what they use in the innermost frame.
     fn bind_each(
         &mut self,
         c: &mut Compiler,
@@ -241,10 +249,10 @@ impl FnGen {
         for (arg, ty) in args.iter().zip(params) {
             if matches!(ty, Ty::Iter(..)) {
                 let call = self.iter_of(c, arg)?;
-                self.frames
-                    .last_mut()
-                    .expect("pushed")
-                    .extend(made_for(arg, &call));
+                let made = made_for(arg, &call);
+                let at = self.frames.len() - 1;
+                self.frames[at].extend(made.temps);
+                self.lends.extend(made.lent.into_iter().map(|lent| (at, lent)));
                 out.push(Binding::Iter(call));
                 continue;
             }
@@ -271,7 +279,9 @@ impl FnGen {
             let local = self.local(c.val(ty));
             self.emit(I::LocalSet(local));
             self.lent.insert(local);
-            if c.checker.affine(ty) && !is_place(arg) {
+            if is_place(arg) {
+                self.lend(c, &arg.node, local, ty, |_| true)?;
+            } else if c.checker.affine(ty) {
                 self.frames.last_mut().expect("pushed").push((local, ty.clone()));
             }
             out.push(match function {
@@ -319,7 +329,7 @@ impl FnGen {
         // A function literal is lent what it is given: what was made just
         // for that drops once it returns.
         let nodes: Vec<&At<Expr>> = args.to_vec();
-        let temps = self.args(c, &nodes, &[])?;
+        let passed = self.args(c, &nodes, &[])?;
         let mut scope = Vec::new();
         for (param, ty) in f.def.params.iter().zip(params.iter()).rev() {
             let local = self.local(c.val(ty));
@@ -329,7 +339,6 @@ impl FnGen {
         }
         let _ = e;
         let result = self.local(c.val(&ret));
-        self.frames.push(Vec::new());
         let end = self.open(I::Block(BlockType::Empty));
         let outer = self.swap_ctx(Ctx {
             scopes: vec![f.captured.clone(), scope],
@@ -343,8 +352,6 @@ impl FnGen {
                 frames: self.frames.len(),
             }),
         });
-        let replaces = self.replaces(c, &f.def.body);
-        self.mark_frame(c, replaces)?;
         let generated = self.block(c, &f.def.body);
         if generated.is_ok() {
             self.emit(I::LocalSet(result));
@@ -352,39 +359,10 @@ impl FnGen {
         self.swap_ctx(outer);
         generated?;
         self.close();
-        self.close_frame(c)?;
-        self.drop_all(c, &temps, true)?;
+        self.after(c, &passed)?;
         self.emit(I::LocalGet(result));
         self.inlined -= 1;
         Ok(())
-    }
-
-    /// Whether `block`, code of the function whose names are in place,
-    /// replaces fields or items that hold resources (its functions aside,
-    /// which drop those themselves).
-    fn replaces(&self, c: &Compiler, block: &Block) -> bool {
-        let mut found = false;
-        walk(block, false, &mut |node, _| {
-            if let Node::Stmt(StmtKind::Assign(Target::Field(..) | Target::Index(..), _, value)) = node {
-                found |= c.resources && c.checker.affine(&self.ty(value));
-            }
-        });
-        found
-    }
-
-    /// The innermost frame is that of a function whose code comes next,
-    /// compiled here: if it `replaces` fields, what they held drops as the
-    /// frame closes.
-    fn mark_frame(&mut self, c: &mut Compiler, replaces: bool) -> Gen {
-        if !replaces {
-            return Ok(());
-        }
-        let frame = self.frames.len() - 1;
-        self.resumable(c, false, None, |f, c| {
-            let mark = f.mark_deferred(c);
-            f.marks.push((frame, mark));
-            Ok(())
-        })
     }
 
     /// Code going into a function's code compiled here: one too many
@@ -422,7 +400,7 @@ impl FnGen {
         let Ty::Iter(item, _) = self.ty(iter) else {
             return Err("not an Iter".into());
         };
-        self.frames.push(made_for(iter, &call));
+        self.open_frame(made_for(iter, &call));
         let done = self.open(I::Block(BlockType::Empty));
         let consumer = Consumer {
             name: name.clone(),
@@ -430,8 +408,6 @@ impl FnGen {
             item: (*item).clone(),
             body: body.clone(),
             lent: call.lends,
-            replaces: self.replaces(c, body)
-                || (yields(body) && self.expansions.last().is_some_and(|e| e.consumer.replaces)),
             done,
             frames: self.frames.len(),
             level: self.expansions.len(),
@@ -458,7 +434,6 @@ impl FnGen {
         let def = call.def.clone();
         self.begin_expansion(c, &consumer.body);
         let end = self.open(I::Block(BlockType::Empty));
-        self.frames.push(Vec::new());
         let inline = Inline {
             label: end,
             result: None,
@@ -476,8 +451,6 @@ impl FnGen {
             consumer: consumer.clone(),
             outer,
         });
-        let replaces = consumer.replaces || self.replaces(c, &def.body);
-        self.mark_frame(c, replaces)?;
         let result = if yields(&def.body) {
             self.block(c, &def.body).map(|()| self.emit(I::Drop))
         } else {
@@ -491,15 +464,11 @@ impl FnGen {
         result?;
         // Its code handed on an Iter: that one's code, for the same loop.
         if let Some((inner, made)) = self.handed_on.take() {
-            self.close_frame(c)?;
-            self.frames.push(made);
+            self.open_frame(made);
             self.expand(c, &inner, consumer)?;
             self.close_frame(c)?;
-            self.close();
-        } else {
-            self.close();
-            self.close_frame(c)?;
         }
+        self.close();
         self.inlined -= 1;
         Ok(())
     }
@@ -623,10 +592,10 @@ impl FnGen {
         let mut all: Vec<&At<Expr>> = receiver.into_iter().collect();
         all.extend(args);
         let self_ty = params.first().cloned().unwrap_or(Ty::Nil);
-        let (bound, temps) = self.bind_args(c, &all, &params)?;
+        let (bound, passed) = self.bind_args(c, &all, &params)?;
         let ret = self.ty(e);
         let result = self.local(c.val(&ret));
-        self.frames.push(temps);
+        self.open_frame(passed);
         if self.count_at_once(c, name, &bound)? || self.collect_at_once(c, name, &bound)? {
             self.emit(I::LocalSet(result));
             self.close_frame(c)?;
@@ -634,7 +603,6 @@ impl FnGen {
             return Ok(());
         }
         self.inlining(name)?;
-        self.frames.push(Vec::new());
         let end = self.open(I::Block(BlockType::Empty));
         let outer = self.swap_ctx(Ctx {
             scopes: vec![Self::param_scope(&def, &bound)],
@@ -648,8 +616,6 @@ impl FnGen {
                 frames: self.frames.len(),
             }),
         });
-        let replaces = self.replaces(c, &def.body);
-        self.mark_frame(c, replaces)?;
         let memo = self.begin_inlined();
         let generated = match Self::keeps(c, &def) {
             true => self.keeping(c, &def.body, &self_ty),
@@ -662,7 +628,6 @@ impl FnGen {
         self.swap_ctx(outer);
         generated?;
         self.close();
-        self.close_frame(c)?;
         self.close_frame(c)?;
         self.emit(I::LocalGet(result));
         self.inlined -= 1;
@@ -729,7 +694,7 @@ impl FnGen {
             effs: Rc::new([]),
             args: vec![bytes, n.clone()],
             lends: false,
-            temps: Vec::new(),
+            passed: Passed::default(),
         };
         Some((chunks, source.to.unwrap_or(source.item)))
     }

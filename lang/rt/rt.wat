@@ -38,10 +38,9 @@
   ;; whether other Bytes may have the same array.
   (type $buf (struct (field $len (mut i32)) (field $items (mut (ref null $bytes))) (field $shared (mut i32))))
   ;; What a program owes a drop to later: a resource (or a value holding
-  ;; one), the function that drops it, and how many calls of async exports
-  ;; had begun by then ($opened). Kept in lists the compiler makes.
+  ;; one), and the function that drops it. Kept in lists the compiler makes.
   (type $drop_fn (func (param anyref)))
-  (type $owed (struct (field $value anyref) (field $drop (ref $drop_fn)) (field $opened i64)))
+  (type $owed (struct (field $value anyref) (field $drop (ref $drop_fn))))
   (type $owed_list (array (mut (ref null $owed))))
   ;; Tasks (see `src/compile/suspend.rs`): the program, and each call
   ;; `at_once` starts. Each keeps the frames of its functions while it is
@@ -64,9 +63,6 @@
     (field $left (mut i32))
     (field $results (mut anyref))
     (field $failed (mut (ref null $bytes)))
-    ;; Its fields replaced ($owed_deferred), while another task runs.
-    (field $owed (mut (ref null $owed_list)))
-    (field $owed_len (mut i32))
     ;; As it waits for a call of the host's: what the call uses of linear
     ;; memory (a region, see `fmt.rs`), where its result goes too.
     (field $memory (mut i32))
@@ -97,9 +93,7 @@
     ;; Whether its result is given, and how many streams that it gave away
     ;; are still written ($spawn): it is done once none is.
     (field $done (mut i32))
-    (field $spawned (mut i32))
-    ;; Its number: how many had begun ($opened), it included.
-    (field $number i64)))
+    (field $spawned (mut i32))))
   ;; What writes a Stream (`src/compile/stream.rs`): how to run its code,
   ;; until it is done, and what that was passed.
   (type $writer (struct
@@ -113,16 +107,25 @@
     ;; Whether it started, and whether it suspended to yield an item.
     (field $started (mut i32))
     (field $yielded (mut i32))
-    ;; Its frames and its fields replaced, while its code does not run: it
-    ;; has the running task's place for them as it does.
+    ;; Its frames, while its code does not run: it has the running task's
+    ;; place for them as it does.
     (field $frames (mut (ref null $frames)))
     (field $n (mut i32))
-    (field $owed (mut (ref null $owed_list)))
-    (field $owed_len (mut i32))
     ;; Whether a task reads it: from when it asks for an item until it has it.
     (field $reading (mut i32))))
   (type $writer_fn (func (param (ref null $writer))))
   (type $open_calls (array (mut (ref null $call))))
+  ;; What is in use, so that it stays as it was (`src/interp/lend.rs`):
+  ;; resources and lists of them; and a loop that may wait as it walks a
+  ;; list. Its task; the list's items as they were, once another task
+  ;; changed it, and the resources among them; and the loop noted before it.
+  (type $used (array (mut eqref)))
+  (type $walk (struct
+    (field $list eqref)
+    (field $task (ref null $task))
+    (field $was (mut anyref))
+    (field $held (mut (ref null $used)))
+    (field $next (mut (ref null $walk)))))
   ;; The type of the `run` export, which the component model lifts: it must
   ;; be in a recursion group of its own (the program's types share one).
   (type $run (func (param i32 i32) (result i32)))
@@ -156,8 +159,8 @@
   ;; task's: each task keeps its own), what globals held before, with
   ;; fields replaced while other calls wait, and what a drop has left to
   ;; drop; and the first failure of that drop.
-  (global $owed_deferred (mut (ref null $owed_list)) (ref.null $owed_list))
-  (global $owed_deferred_len (mut i32) (i32.const 0))
+  (global $owed_unowned (mut (ref null $owed_list)) (ref.null $owed_list))
+  (global $owed_unowned_len (mut i32) (i32.const 0))
   (global $owed_retired (mut (ref null $owed_list)) (ref.null $owed_list))
   (global $owed_retired_len (mut i32) (i32.const 0))
   (global $owed_work (mut (ref null $owed_list)) (ref.null $owed_list))
@@ -187,9 +190,9 @@
   (data $d_out_of_range " is out of range (the length is ")
   (data $d_close ")")
   (data $d_pop "pop: the list is empty")
-  (data $d_push_long "push: lists and strings can hold at most 1048576 items")
-  (data $d_list_long "lists can hold at most 1048576 items")
-  (data $d_str_long "strings can be at most 1 MiB")
+  (data $d_push_long "push: lists and strings can hold at most 268435456 items")
+  (data $d_list_long "lists can hold at most 268435456 items")
+  (data $d_str_long "strings can be at most 256 MiB")
   (data $d_not_int " is not an Int")
   (data $d_not_float " is not a Float")
   (data $d_int "int: ")
@@ -208,7 +211,7 @@
   (data $d_bytes " bytes")
   (data $d_bytes_empty "pop: the Bytes are empty")
   (data $d_pop_first "pop_first")
-  (data $d_bytes_long "Bytes can hold at most 1 MiB")
+  (data $d_bytes_long "Bytes can hold at most 256 MiB")
   (data $d_bytes_at " bytes at ")
   (data $d_not_within " are not within the ")
   (data $d_there_are " there are")
@@ -498,18 +501,18 @@
   ;; for joining strings.
   (func $fail_too_long (param $what i32)
     (if (i32.eqz (local.get $what))
-      (then (throw $fail (array.new_data $bytes $d_push_long (i32.const 0) (i32.const 54)))))
+      (then (throw $fail (array.new_data $bytes $d_push_long (i32.const 0) (i32.const 56)))))
     (if (i32.eq (local.get $what) (i32.const 1))
-      (then (throw $fail (array.new_data $bytes $d_list_long (i32.const 0) (i32.const 36)))))
-    (throw $fail (array.new_data $bytes $d_str_long (i32.const 0) (i32.const 28))))
+      (then (throw $fail (array.new_data $bytes $d_list_long (i32.const 0) (i32.const 38)))))
+    (throw $fail (array.new_data $bytes $d_str_long (i32.const 0) (i32.const 30))))
 
-  ;; "{who}: lists and strings can hold at most 1048576 items", as the
+  ;; "{who}: lists and strings can hold at most 268435456 items", as the
   ;; interpreter's built-ins say it.
   (func $fail_too_long_in (param $who (ref null $bytes))
     (throw $fail
       (call $concat
         (call $concat (local.get $who) (array.new_data $bytes $d_colon (i32.const 0) (i32.const 2)))
-        (array.new_data $bytes $d_push_long (i32.const 6) (i32.const 48)))))
+        (array.new_data $bytes $d_push_long (i32.const 6) (i32.const 50)))))
 
   ;; "slice: 2..9 is not within 0..4".
   (func $fail_slice (param $start i64) (param $end i64) (param $len i64)
@@ -602,7 +605,7 @@
   (func $concat (param $a (ref null $bytes)) (param $b (ref null $bytes)) (result (ref null $bytes))
     (local $out (ref null $bytes)) (local $len i32)
     (local.set $len (i32.add (array.len (local.get $a)) (array.len (local.get $b))))
-    (if (i32.gt_u (local.get $len) (i32.const 1048576))
+    (if (i32.gt_u (local.get $len) (i32.const 268435456))
       (then (call $fail_too_long (i32.const 2))))
     (local.set $out (array.new_default $bytes (local.get $len)))
     (call $copy (local.get $out) (i32.const 0)
@@ -961,7 +964,7 @@
           (i64.extend_i32_u (array.len (array.get $arr_str (local.get $items) (local.get $i))))))
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br $measure)))
-    (if (i64.gt_u (local.get $total) (i64.const 1048576))
+    (if (i64.gt_u (local.get $total) (i64.const 268435456))
       (then (call $fail_too_long_in (array.new_data $bytes $d_join (i32.const 0) (i32.const 4)))))
     (local.set $out (array.new_default $bytes (i32.wrap_i64 (local.get $total))))
     (local.set $i (i32.const 0))
@@ -1005,16 +1008,50 @@
     (local.set $ptr (call $scratch (i32.const 32)))
     (call $from_mem (local.get $ptr) (call $sq_fmt_float (local.get $x) (local.get $ptr))))
 
-  ;; A string as source text: quoted, with escapes.
+  ;; A string as source text: quoted, with escapes. A long one is quoted in
+  ;; parts, as that needs memory for seven times the length.
   (func $debug_str (param $s (ref null $bytes)) (result (ref null $bytes))
     (local $ptr i32) (local $len i32)
     (local.set $len (array.len (local.get $s)))
+    (if (i32.gt_u (local.get $len) (i32.const 4096))
+      (then (return (call $debug_long (local.get $s)))))
     (local.set $ptr (call $scratch
       (i32.add (i32.mul (local.get $len) (i32.const 7)) (i32.const 2))))
     (call $to_mem (local.get $s) (local.get $ptr))
     (call $from_mem
       (i32.add (local.get $ptr) (local.get $len))
       (call $sq_debug_str (local.get $ptr) (local.get $len) (i32.add (local.get $ptr) (local.get $len)))))
+
+  ;; $debug_str for more than 4096 bytes: that many at a time, or up to three
+  ;; fewer to end with a character.
+  (func $debug_long (param $s (ref null $bytes)) (result (ref null $bytes))
+    (local $out (ref null $buf)) (local $start i32) (local $end i32) (local $len i32)
+    (local $part (ref null $bytes))
+    (local.set $len (array.len (local.get $s)))
+    (local.set $out (call $buf_new (i32.add (local.get $len) (i32.const 2))))
+    (struct.set $buf $len (local.get $out) (i32.const 0))
+    (call $add_short (local.get $out) (i64.const 34) (i32.const 1))
+    (loop $next
+      (local.set $end (i32.add (local.get $start) (i32.const 4096)))
+      (if (i32.lt_u (local.get $end) (local.get $len))
+        (then
+          (loop $back
+            (if (i32.eq
+                  (i32.and (array.get_u $bytes (local.get $s) (local.get $end)) (i32.const 0xc0))
+                  (i32.const 0x80))
+              (then
+                (local.set $end (i32.sub (local.get $end) (i32.const 1)))
+                (br $back)))))
+        (else (local.set $end (local.get $len))))
+      ;; The part's own quotes stay out.
+      (local.set $part
+        (call $debug_str (call $substr (local.get $s) (local.get $start) (local.get $end))))
+      (call $add_part (local.get $out) (local.get $part) (i32.const 1)
+        (i32.sub (array.len (local.get $part)) (i32.const 2)))
+      (local.set $start (local.get $end))
+      (br_if $next (i32.lt_u (local.get $start) (local.get $len))))
+    (call $add_short (local.get $out) (i64.const 34) (i32.const 1))
+    (call $substr (struct.get $buf $items (local.get $out)) (i32.const 0) (struct.get $buf $len (local.get $out))))
 
   ;; `text` as a contract's failure shows it: cut after 200 bytes (on a
   ;; character's edge) and ending in "..." if it is longer (MAX_SHOWN in
@@ -1170,7 +1207,7 @@
   (func $range_list (param $start i64) (param $end i64) (result (ref null $list_int))
     (local $len i64) (local $items (ref null $arr_int)) (local $i i32)
     (local.set $len (call $range_len (local.get $start) (local.get $end)))
-    (if (i64.gt_u (local.get $len) (i64.const 1048576))
+    (if (i64.gt_u (local.get $len) (i64.const 268435456))
       (then (call $fail_too_long_in (array.new_data $bytes $d_list_long (i32.const 0) (i32.const 4)))))
     (local.set $items (array.new_default $arr_int (i32.wrap_i64 (local.get $len))))
     (block $done
@@ -1276,7 +1313,7 @@
                 (array.new_data $bytes $d_make (i32.const 0) (i32.const 12)))
               (call $int_to_str (local.get $n)))
             (array.new_data $bytes $d_bytes (i32.const 0) (i32.const 6))))))
-    (if (i64.gt_s (local.get $n) (i64.const 1048576))
+    (if (i64.gt_s (local.get $n) (i64.const 268435456))
       (then (call $fail_too_long_in (array.new_data $bytes $d_bytes (i32.const 1) (i32.const 5)))))
     (call $buf_new (i32.wrap_i64 (local.get $n))))
 
@@ -1322,7 +1359,7 @@
     (local $len i32) (local $grown (ref null $bytes))
     (if (struct.get $buf $shared (local.get $b)) (then (call $buf_own (local.get $b))))
     (local.set $len (struct.get $buf $len (local.get $b)))
-    (if (i32.ge_u (local.get $len) (i32.const 1048576))
+    (if (i32.ge_u (local.get $len) (i32.const 268435456))
       (then (call $fail_too_long (i32.const 0))))
     (if (i32.ge_u (local.get $len) (array.len (struct.get $buf $items (local.get $b))))
       (then
@@ -1350,7 +1387,7 @@
 
   ;; Add the first `n` bytes of `s` to `b`: 1 if it would be too long.
   (func $bytes_append (param $b (ref null $buf)) (param $s (ref null $bytes)) (param $n i32) (result i32)
-    (if (i32.gt_u (i32.add (struct.get $buf $len (local.get $b)) (local.get $n)) (i32.const 1048576))
+    (if (i32.gt_u (i32.add (struct.get $buf $len (local.get $b)) (local.get $n)) (i32.const 268435456))
       (then (return (i32.const 1))))
     (call $add_part (local.get $b) (local.get $s) (i32.const 0) (local.get $n))
     (i32.const 0))
@@ -1448,7 +1485,7 @@
     (local $added i32)
     (local.set $added (i32.sub (struct.get $buf $len (local.get $b)) (local.get $was)))
     (struct.set $buf $len (local.get $b) (local.get $was))
-    (if (i32.gt_u (local.get $added) (i32.const 1048576))
+    (if (i32.gt_u (local.get $added) (i32.const 268435456))
       (then (call $fail_too_long (i32.const 2))))
     (call $fail_too_long_in (array.new_data $bytes $d_push_str (i32.const 0) (i32.const 8))))
 
@@ -1465,7 +1502,7 @@
   (func $text_made (result (ref null $bytes))
     (local $b (ref null $buf))
     (local.set $b (global.get $text))
-    (if (i32.gt_u (struct.get $buf $len (local.get $b)) (i32.const 1048576))
+    (if (i32.gt_u (struct.get $buf $len (local.get $b)) (i32.const 268435456))
       (then (call $fail_too_long (i32.const 2))))
     ;; A long one is not worth its memory until the next.
     (if (i32.gt_u (array.len (struct.get $buf $items (local.get $b))) (i32.const 4096))
@@ -1521,8 +1558,8 @@
     (local $la i32) (local $lb i32) (local $out (ref null $buf))
     (local.set $la (struct.get $buf $len (local.get $a)))
     (local.set $lb (struct.get $buf $len (local.get $b)))
-    (if (i32.gt_u (i32.add (local.get $la) (local.get $lb)) (i32.const 1048576))
-      (then (throw $fail (array.new_data $bytes $d_bytes_long (i32.const 0) (i32.const 28)))))
+    (if (i32.gt_u (i32.add (local.get $la) (local.get $lb)) (i32.const 268435456))
+      (then (throw $fail (array.new_data $bytes $d_bytes_long (i32.const 0) (i32.const 30)))))
     (local.set $out (call $buf_new (i32.add (local.get $la) (local.get $lb))))
     (array.copy $bytes $bytes (struct.get $buf $items (local.get $out)) (i32.const 0)
       (struct.get $buf $items (local.get $a)) (i32.const 0) (local.get $la))
@@ -1623,7 +1660,7 @@
   (func $bytes_hex (param $b (ref null $buf)) (result (ref null $bytes))
     (local $i i32) (local $len i32) (local $out (ref null $bytes))
     (local.set $len (struct.get $buf $len (local.get $b)))
-    (if (i32.gt_u (local.get $len) (i32.const 524288))
+    (if (i32.gt_u (local.get $len) (i32.const 134217728))
       (then (call $fail_too_long_in (array.new_data $bytes $d_hex_name (i32.const 0) (i32.const 3)))))
     (local.set $out (array.new_default $bytes (i32.mul (local.get $len) (i32.const 2))))
     (block $done
@@ -1710,8 +1747,8 @@
   ;; and goes straight to the call it suspended in, which rewinds too,
   ;; until the place that suspended sees mode 2 and goes on running.
   (global $mode (mut i32) (i32.const 0))
-  ;; The running task, and the call it is part of. While none runs, the
-  ;; last that did.
+  ;; The running task (none in a call of an export that cannot wait), and
+  ;; the call it is part of (or was: the last that ran).
   (global $current (mut (ref null $task)) (ref.null $task))
   (global $call (mut (ref null $call)) (ref.null $call))
   ;; Which part of `main` runs (see `Compiler::main`).
@@ -1727,16 +1764,176 @@
       (ref.null $frames) (i32.const 0) (ref.null $task)
       (local.get $parent) (local.get $index) (local.get $f) (local.get $run)
       (i32.const 0) (ref.null any) (ref.null $bytes)
-      (ref.null $owed_list) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))
+      (i32.const 0) (i32.const 0) (i32.const 0)))
 
-  ;; Make `task` the running one: the one running keeps its owed list.
-  (func $switch_to (param $task (ref null $task))
-    (if (i32.eqz (ref.is_null (global.get $current)))
+  ;; What is lent now, in no order that matters: of what code that cannot
+  ;; wait lends, the last lent is last, so a failure caught cuts the rest off.
+  (global $lent (mut (ref null $used)) (ref.null $used))
+  (global $lent_len (mut i32) (i32.const 0))
+  (global $walks (mut (ref null $walk)) (ref.null $walk))
+  ;; Whether something that waits to drop (`$owed_unowned`) may do so now.
+  (global $may_drop (mut i32) (i32.const 0))
+
+  (func $lend (param $x eqref)
+    (local $bigger (ref null $used))
+    (if (if (result i32) (ref.is_null (global.get $lent))
+          (then (i32.const 1))
+          (else (i32.eq (global.get $lent_len) (array.len (global.get $lent)))))
       (then
-        (struct.set $task $owed (global.get $current) (global.get $owed_deferred))
-        (struct.set $task $owed_len (global.get $current) (global.get $owed_deferred_len))))
-    (global.set $owed_deferred (struct.get $task $owed (local.get $task)))
-    (global.set $owed_deferred_len (struct.get $task $owed_len (local.get $task)))
+        (local.set $bigger (array.new_default $used
+          (i32.add (i32.mul (global.get $lent_len) (i32.const 2)) (i32.const 8))))
+        (if (global.get $lent_len)
+          (then (array.copy $used $used (local.get $bigger) (i32.const 0)
+            (global.get $lent) (i32.const 0) (global.get $lent_len))))
+        (global.set $lent (local.get $bigger))))
+    (array.set $used (global.get $lent) (global.get $lent_len) (local.get $x))
+    (global.set $lent_len (i32.add (global.get $lent_len) (i32.const 1))))
+
+  ;; What was lent is no more: it is the last, unless other tasks lent more
+  ;; since. The last takes its place.
+  (func $unlend (param $x eqref)
+    (local $i i32)
+    (local.set $i (i32.sub (global.get $lent_len) (i32.const 1)))
+    (block $found
+      (loop $look
+        (br_if $found (ref.eq (array.get $used (global.get $lent) (local.get $i)) (local.get $x)))
+        (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+        (br $look)))
+    (global.set $lent_len (i32.sub (global.get $lent_len) (i32.const 1)))
+    (array.set $used (global.get $lent) (local.get $i)
+      (array.get $used (global.get $lent) (global.get $lent_len)))
+    (array.set $used (global.get $lent) (global.get $lent_len) (ref.null eq))
+    (call $given_up (local.get $x)))
+
+  ;; Something is done with the resource, or list of them, `x`: note it if
+  ;; that waits to drop, and nothing else uses it.
+  (func $given_up (param $x eqref)
+    (local $i i32)
+    (local.set $i (global.get $owed_unowned_len))
+    (block $none
+      (loop $look
+        (br_if $none (i32.eqz (local.get $i)))
+        (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+        (br_if $look
+          (i32.eqz (ref.eq
+            (ref.cast eqref (struct.get $owed 0
+              (array.get $owed_list (global.get $owed_unowned) (local.get $i))))
+            (local.get $x)))))
+      (if (i32.eqz (call $is_used (local.get $x)))
+        (then (global.set $may_drop (i32.const 1))))))
+
+  ;; Whether something uses the resource, or list of them, `x`.
+  (func $is_used (param $x eqref) (result i32)
+    (local $w (ref null $walk))
+    (if (call $among (local.get $x) (global.get $lent) (global.get $lent_len))
+      (then (return (i32.const 1))))
+    (local.set $w (global.get $walks))
+    (block $none
+      (loop $next
+        (br_if $none (ref.is_null (local.get $w)))
+        (if (i32.eqz (ref.is_null (struct.get $walk $held (local.get $w))))
+          (then (if (call $among (local.get $x) (struct.get $walk $held (local.get $w))
+                (array.len (struct.get $walk $held (local.get $w))))
+            (then (return (i32.const 1))))))
+        (local.set $w (struct.get $walk $next (local.get $w)))
+        (br $next)))
+    (i32.const 0))
+
+  ;; Whether `x` is one of the first `n` of `all`.
+  (func $among (param $x eqref) (param $all (ref null $used)) (param $n i32) (result i32)
+    (block $none
+      (loop $look
+        (br_if $none (i32.eqz (local.get $n)))
+        (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+        (br_if $look
+          (i32.eqz (ref.eq (array.get $used (local.get $all) (local.get $n)) (local.get $x)))))
+      (return (i32.const 1)))
+    (i32.const 0))
+
+  ;; Take what was lent past the first `n` off that, as an array.
+  (func $lent_past (param $n i32) (result (ref null $used))
+    (local $held (ref null $used))
+    (local.set $held (array.new_default $used (i32.sub (global.get $lent_len) (local.get $n))))
+    (if (array.len (local.get $held))
+      (then (array.copy $used $used (local.get $held) (i32.const 0)
+        (global.get $lent) (local.get $n) (array.len (local.get $held)))))
+    (global.set $lent_len (local.get $n))
+    (local.get $held))
+
+  ;; The running task walks `list` in a loop that may wait.
+  (func $walk_on (param $list eqref) (result (ref null $walk))
+    (global.set $walks (struct.new $walk (local.get $list) (global.get $current)
+      (ref.null any) (ref.null $used) (global.get $walks)))
+    (global.get $walks))
+
+  ;; The loop ended.
+  (func $walk_off (param $walk (ref null $walk))
+    (local $w (ref null $walk))
+    (if (ref.eq (global.get $walks) (local.get $walk))
+      (then (global.set $walks (struct.get $walk $next (local.get $walk))))
+      (else
+        (local.set $w (global.get $walks))
+        (block $found
+          (loop $look
+            (br_if $found (ref.eq (struct.get $walk $next (local.get $w)) (local.get $walk)))
+            (local.set $w (struct.get $walk $next (local.get $w)))
+            (br $look)))
+        (struct.set $walk $next (local.get $w) (struct.get $walk $next (local.get $walk)))))
+    (if (i32.eqz (ref.is_null (struct.get $walk $held (local.get $walk))))
+      (then (global.set $may_drop (i32.const 1)))))
+
+  ;; Whether `walk` is a loop of another task (not the running one, or one
+  ;; that waits for it) that walks `list`, or did until that changed.
+  (func $walked_by_other (param $walk (ref null $walk)) (param $list eqref) (result i32)
+    (local $t (ref null $task))
+    (if (i32.eqz (ref.eq (struct.get $walk $list (local.get $walk)) (local.get $list)))
+      (then (return (i32.const 0))))
+    (local.set $t (global.get $current))
+    (block $other
+      (loop $up
+        (br_if $other (ref.is_null (local.get $t)))
+        (if (ref.eq (local.get $t) (struct.get $walk $task (local.get $walk)))
+          (then (return (i32.const 0))))
+        (local.set $t (struct.get $task $parent (local.get $t)))
+        (br $up)))
+    (i32.const 1))
+
+  ;; How many loops of other tasks walk `list`, or did until it changed; or,
+  ;; if `now`, only those that do.
+  (func $walks_of_others (param $list eqref) (param $now i32) (result i32)
+    (local $w (ref null $walk)) (local $n i32)
+    (local.set $w (global.get $walks))
+    (block $done
+      (loop $next
+        (br_if $done (ref.is_null (local.get $w)))
+        (local.set $n (i32.add (local.get $n)
+          (i32.and
+            (call $walked_by_other (local.get $w) (local.get $list))
+            (i32.or
+              (i32.eqz (local.get $now))
+              (ref.is_null (struct.get $walk $was (local.get $w)))))))
+        (local.set $w (struct.get $walk $next (local.get $w)))
+        (br $next)))
+    (local.get $n))
+
+  ;; Leave those loops its items as they were, with the resources among them.
+  (func $leave_walks (param $list eqref) (param $was anyref) (param $held (ref null $used))
+    (local $w (ref null $walk))
+    (local.set $w (global.get $walks))
+    (block $done
+      (loop $next
+        (br_if $done (ref.is_null (local.get $w)))
+        (if (i32.and
+              (call $walked_by_other (local.get $w) (local.get $list))
+              (ref.is_null (struct.get $walk $was (local.get $w))))
+          (then
+            (struct.set $walk $was (local.get $w) (local.get $was))
+            (struct.set $walk $held (local.get $w) (local.get $held))))
+        (local.set $w (struct.get $walk $next (local.get $w)))
+        (br $next))))
+
+  ;; Make `task` the running one.
+  (func $switch_to (param $task (ref null $task))
     (global.set $current (local.get $task)))
 
   (func $push_frame (param $frame anyref)
@@ -1850,8 +2047,7 @@
       (ref.null $task) (ref.null $task) (ref.null $task)
       (i32.const 0) (i32.const 0)
       (local.get $args)
-      (i32.const 0) (i32.const 0)
-      (global.get $opened))))
+      (i32.const 0) (i32.const 0))))
 
   ;; A task of the running call's that runs `run` with `f`, once the running
   ;; one waits. Nobody waits for it but the end of the call, which it fails
@@ -1973,27 +2169,19 @@
   (func $writer_new (param $run funcref) (param $args anyref) (result (ref null $writer))
     (struct.new $writer (local.get $run) (local.get $args) (ref.null any)
       (i32.const 0) (i32.const 0) (i32.const 0)
-      (ref.null $frames) (i32.const 0) (ref.null $owed_list) (i32.const 0)
-      (i32.const 0)))
+      (ref.null $frames) (i32.const 0) (i32.const 0)))
 
   ;; Exchange what the writer and the running task keep: as its code
   ;; starts to run, and again as it stops.
   (func $swap_writer (param $w (ref null $writer))
     (local $t (ref null $task)) (local $frames (ref null $frames)) (local $n i32)
-    (local $owed (ref null $owed_list))
     (local.set $t (global.get $current))
     (local.set $frames (struct.get $writer $frames (local.get $w)))
     (local.set $n (struct.get $writer $n (local.get $w)))
     (struct.set $writer $frames (local.get $w) (struct.get $task $frames (local.get $t)))
     (struct.set $writer $n (local.get $w) (struct.get $task $n (local.get $t)))
     (struct.set $task $frames (local.get $t) (local.get $frames))
-    (struct.set $task $n (local.get $t) (local.get $n))
-    (local.set $owed (struct.get $writer $owed (local.get $w)))
-    (local.set $n (struct.get $writer $owed_len (local.get $w)))
-    (struct.set $writer $owed (local.get $w) (global.get $owed_deferred))
-    (struct.set $writer $owed_len (local.get $w) (global.get $owed_deferred_len))
-    (global.set $owed_deferred (local.get $owed))
-    (global.set $owed_deferred_len (local.get $n)))
+    (struct.set $task $n (local.get $t) (local.get $n)))
 
   ;; Run the writer until it yields an item (1) or is done (0). If it
   ;; waits, the running task suspends.
@@ -2083,11 +2271,8 @@
   (func $context_set (param i32) (unreachable))
 
   ;; The calls of async exports that are not done, each where its context
-  ;; says, how many of them wait for their turn (all but the running one),
-  ;; and how many ever began.
+  ;; says.
   (global $open_calls (mut (ref null $open_calls)) (ref.null $open_calls))
-  (global $waiting (mut i32) (i32.const 0))
-  (global $opened (mut i64) (i64.const 0))
   ;; Where an event is written (0: no room made yet), and the task waiting
   ;; for each call of the host's that is under way, by its handle (a small
   ;; number: an index in the component's table of handles).
@@ -2097,7 +2282,6 @@
   ;; Begin a call of an async export that runs `main`: as $go_on.
   (func $open_call (param $main (ref null $main_fn)) (param $args (ref null $frames)) (result i32)
     (local $i i32) (local $n i32) (local $bigger (ref null $open_calls))
-    (global.set $opened (i64.add (global.get $opened) (i64.const 1)))
     (call $new_call (local.get $main) (local.get $args))
     (struct.set $call $turn (global.get $call)
       (call $task_new (ref.null $task) (i32.const 0) (ref.null any) (ref.null func)))
@@ -2118,11 +2302,10 @@
     (call $context_set (local.get $i))
     (call $turn_over (call $begin)))
 
-  ;; The running call's turn is over with `next` ($go_on): unless it is
-  ;; done, it waits for its next.
+  ;; The running call's turn is over with `next` ($go_on): none of its tasks
+  ;; runs until its next, if there is one.
   (func $turn_over (param $next i32) (result i32)
-    (if (local.get $next)
-      (then (global.set $waiting (i32.add (global.get $waiting) (i32.const 1)))))
+    (global.set $current (ref.null $task))
     (local.get $next))
 
   ;; Go on with a call of an async export, which the component model calls
@@ -2133,7 +2316,6 @@
     (local $c (ref null $call))
     (local.set $c (array.get $open_calls (global.get $open_calls) (call $context_get)))
     (global.set $call (local.get $c))
-    (global.set $waiting (i32.sub (global.get $waiting) (i32.const 1)))
     ;; It did not wait: maybe a call is done all the same.
     (if (i32.eqz (local.get $event))
       (then (if (struct.get $call $under_way (local.get $c))
@@ -2168,29 +2350,6 @@
       (then (call $waitable_set_drop (struct.get $call $set (global.get $call)))))
     (array.set $open_calls (global.get $open_calls) (call $context_get) (ref.null $call))
     (global.set $call (ref.null $call)))
-
-  ;; As a call ends: how many of $owed_retired, from the first, no call that
-  ;; waits can be lending. Each was replaced before all of those began.
-  (func $unlent (result i32)
-    (local $i i32) (local $n i32) (local $first i64) (local $c (ref null $call))
-    (if (i32.eqz (global.get $waiting)) (then (return (global.get $owed_retired_len))))
-    (local.set $first (i64.const 0x7fffffffffffffff))
-    (loop $look
-      (local.set $c (array.get $open_calls (global.get $open_calls) (local.get $i)))
-      (if (i32.eqz (ref.is_null (local.get $c)))
-        (then (if (i64.lt_s (struct.get $call $number (local.get $c)) (local.get $first))
-          (then (local.set $first (struct.get $call $number (local.get $c)))))))
-      (local.set $i (i32.add (local.get $i) (i32.const 1)))
-      (br_if $look (i32.lt_u (local.get $i) (array.len (global.get $open_calls)))))
-    (block $lent
-      (loop $next
-        (br_if $lent (i32.ge_u (local.get $n) (global.get $owed_retired_len)))
-        (br_if $lent (i64.ge_s
-          (struct.get $owed $opened (array.get $owed_list (global.get $owed_retired) (local.get $n)))
-          (local.get $first)))
-        (local.set $n (i32.add (local.get $n) (i32.const 1)))
-        (br $next)))
-    (local.get $n))
 
   ;; The running task made a call that is not done: `status` holds its
   ;; handle, above its 4-bit state, and `memory` is what it uses. The task

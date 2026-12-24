@@ -246,6 +246,11 @@ impl Facts {
         self.affine_in(ty, None, &mut Vec::new())
     }
 
+    /// Whether `ty` is a resource, rather than something that may hold some.
+    pub fn is_resource(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::Named(name, _) if self.types.get(name).is_some_and(|info| info.resource))
+    }
+
     /// The same, if the type parameter `resource` stands for a resource.
     fn affine_in(&self, ty: &Ty, resource: Option<u32>, seen: &mut Vec<Rc<str>>) -> bool {
         let (name, args) = match ty {

@@ -28,9 +28,10 @@
 //! as `return`, `break`, `continue` or `?` leaves it. Moving a resource
 //! (`let`, `own` arguments, a block's value, a field) nulls the local it
 //! was in. A resource made just to be lent to a call, read or shown drops
-//! right after. A replaced field drops when the call replacing it ends,
-//! and a global's old value when the program ends, so each is kept in a
-//! list of what is owed until then (`helpers::Owed`). A failing drop does
+//! right after. What a field held drops as it is replaced, unless
+//! something still uses it: then once nothing does ([`crate::interp`]'s
+//! `lend`). A global's old value drops when the program ends. Each is kept
+//! in a list of what is owed until then (`helpers::Owed`). A failing drop does
 //! not stop the others: each runs in a `try_table`, and the first failure
 //! is thrown once all ran.
 //!
@@ -1112,13 +1113,13 @@ impl<'a> Compiler<'a> {
 
     /// The globals of the lists of what is owed (see `helpers::Owed`),
     /// made the first time they are asked for: each list's array and
-    /// length (deferred, retired, and what a drop still has to drop), and
+    /// length (unowned, retired, and what a drop still has to drop), and
     /// the first failure of the drop running.
     pub fn owed_globals(&mut self) -> [u32; 7] {
         use rt::global as g;
         [
-            g::owed_deferred,
-            g::owed_deferred_len,
+            g::owed_unowned,
+            g::owed_unowned_len,
             g::owed_retired,
             g::owed_retired_len,
             g::owed_work,
