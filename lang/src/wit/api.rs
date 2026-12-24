@@ -94,6 +94,7 @@ fn of_interface(mut resolve: Resolve, id: InterfaceId, line: &Use) -> Result<Api
     let base = Base::Package {
         console: false,
         exports: Vec::new(),
+        runs: false,
     };
     let (world, aliases) = file_world(&mut resolve, std::slice::from_ref(line), base)?;
     let (desc, names, types) = describe_types(&resolve, world, Source::default(), &aliases, false)?;

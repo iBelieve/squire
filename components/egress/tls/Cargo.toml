@@ -1,5 +1,5 @@
 [package]
-name = "egress"
+name = "egress-tls"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
@@ -9,8 +9,7 @@ publish.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
-squire-optional.workspace = true
-wit-bindgen = { workspace = true, features = ["macros", "realloc", "async", "inter-task-wakeup"] }
+wit-bindgen = { workspace = true, features = ["macros", "realloc"] }
 rustls = { version = "0.23.49", default-features = false }
 webpki-roots = "1.0.12"
 # A pure-Rust crypto provider for rustls (see src/crypto.rs): no C, so the
@@ -29,6 +28,6 @@ signature = { version = "3", default-features = false }
 
 [dev-dependencies]
 # The unit tests run a rustls server (buffered, so with std) against
-# egress's client, with a test key to sign with.
+# the client, with a test key to sign with.
 rustls = { version = "0.23.49", default-features = false, features = ["std"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8"] }

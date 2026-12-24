@@ -1,0 +1,103 @@
+// What init's graph configures an egress instance with.
+use @/grants/Pattern
+use dns/{host_and_port, ipv4}
+
+const DNS_PORT = 53
+
+/// The digits of base64.
+const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+pub record Config {
+    /// The hosts that the client may reach.
+    granted: List<Pattern>
+    /// Root certificates to trust besides Mozilla's, in DER.
+    roots: List<Bytes>
+    /// The DNS server to use instead of the network's: 4 bytes, and its port.
+    dns: Option<(Bytes, U16)>
+}
+
+/// The configuration in `words`: `allow HOST...`, `trust CERTIFICATE...` (DER
+/// in base64) and `dns ADDRESS[:PORT]`, in any order.
+pub fn Config.parse(words: List<Str>) -> Result<Config, Str> {
+    var granted: List<Pattern> = []
+    var roots: List<Bytes> = []
+    var dns: Option<(Bytes, U16)> = None
+    var keyword = ""
+    for word in words {
+        if ["allow", "trust", "dns"].contains(word) {
+            keyword = word
+            continue
+        }
+        match keyword {
+            "allow" => granted.push(Pattern.parse(word)?),
+            "trust" => roots.push(from_base64(word).ok_or("trust takes certificates in base64")?),
+            "dns" => {
+                let (host, port) = host_and_port(word, DNS_PORT)?
+                dns = Some((ipv4(host).ok_or("{word}: a DNS server has to be an address")?, port))
+            }
+            _ => return Err("{word}: say allow, trust or dns first"),
+        }
+    }
+    Ok(Config { granted, roots, dns })
+}
+
+/// It in a few words, for the log.
+pub fn Config.show(self) -> Str {
+    let dns = match self.dns {
+        Some((address, port)) => "{address[0]}.{address[1]}.{address[2]}.{address[3]}:{port}",
+        None => "DHCP",
+    }
+    "{self.granted.len()} grants, {self.roots.len()} extra roots, DNS from {dns}"
+}
+
+/// The bytes that `text` is in base64, whose padding may be left out.
+fn from_base64(text: Str) -> Option<Bytes> {
+    var end = text.byte_len()
+    while end > 0 && text.byte_at(end - 1) == '=' {
+        end -= 1
+    }
+    var found = bytes(0)
+    // The bits that are not in `found` yet, and how many.
+    var bits = 0
+    var count = 0
+    for c in text.byte_slice(start: 0, end) {
+        bits = (bits << 6) | LETTERS.byte_find("{c}")?
+        count += 6
+        if count >= 8 {
+            count -= 8
+            found.push(u8(bits >> count))
+            bits &= (1 << count) - 1
+        }
+    }
+    Some(found)
+}
+
+test "base64" {
+    for (text, want) in [("", ""), ("Zg==", "f"), ("Zm8=", "fo"), ("Zm8", "fo"), ("Zm9v", "foo"), ("Zm9vYmFy", "foobar")] {
+        assert_eq(from_base64(text), Some(bytes(want)))
+    }
+    assert_eq(from_base64("+/+/"), Some(bytes([0xfb, 0xff, 0xbf])))
+    assert_eq(from_base64("Zg=v"), None)
+    assert_eq(from_base64("!!"), None)
+}
+
+test "words say what is granted and trusted, and whom to ask for names" {
+    let config = Config.parse(["allow", "squire.test", "*.example.com", "trust", "Zm9v", "dns", "10.0.2.2:5353"])?
+    assert_eq(config.granted, [Pattern.parse("squire.test")?, Pattern.parse("*.example.com")?])
+    assert_eq(config.roots, [bytes("foo")])
+    assert_eq(config.show(), "2 grants, 1 extra roots, DNS from 10.0.2.2:5353")
+    assert_eq(Config.parse([])?.show(), "0 grants, 0 extra roots, DNS from DHCP")
+    assert_eq(Config.parse(["dns", "10.0.2.2"])?.show(), "0 grants, 0 extra roots, DNS from 10.0.2.2:53")
+}
+
+test "words that say nothing are errors" {
+    for (words, why) in [
+        (["squire.test"], "squire.test: say allow, trust or dns first"),
+        (["allow", "a b"], "\"a b\" is not a host name"),
+        (["dns", "nowhere"], "nowhere: a DNS server has to be an address"),
+        (["dns", "10.0.2.2:x"], "10.0.2.2:x: a bad port"),
+        (["trust", "!!"], "trust takes certificates in base64"),
+    ] {
+        assert_eq(Config.parse(words), Err(why))
+    }
+}
