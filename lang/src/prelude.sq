@@ -1,8 +1,8 @@
 // The prelude: Squire's standard library, written in Squire and loaded
 // into every session. Redefine any of it to change it live.
 
-// A value that may be missing, and one that may be an error. (< goes by the
-// order of the cases: None < Some(1), and Ok(1) < Err(1).) Every file
+// A value that may be missing, and one that may be an error. (An Option's
+// cases are in the order that < gives them: None < Some(1).) Every file
 // knows the prelude's enums, so their cases need no dot: Some(1), not
 // .Some(1). (The parser has a list of them: BARE in lang/parser/parser.sq.)
 

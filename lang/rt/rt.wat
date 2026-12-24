@@ -1577,6 +1577,26 @@
         (br $next)))
     (i32.const 1))
 
+  ;; Which of two Bytes comes first, by the first byte that differs, as
+  ;; `$str_cmp` says it.
+  (func $buf_cmp (param $a (ref null $buf)) (param $b (ref null $buf)) (result i32)
+    (local $i i32) (local $x i32) (local $y i32) (local $n i32) (local $m i32)
+    (local.set $n (struct.get $buf $len (local.get $a)))
+    (local.set $m (struct.get $buf $len (local.get $b)))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+        (br_if $done (i32.ge_u (local.get $i) (local.get $m)))
+        (local.set $x (array.get_u $bytes (struct.get $buf $items (local.get $a)) (local.get $i)))
+        (local.set $y (array.get_u $bytes (struct.get $buf $items (local.get $b)) (local.get $i)))
+        (if (i32.lt_u (local.get $x) (local.get $y)) (then (return (i32.const -1))))
+        (if (i32.gt_u (local.get $x) (local.get $y)) (then (return (i32.const 1))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next)))
+    (i32.sub
+      (i32.gt_u (local.get $n) (local.get $m))
+      (i32.lt_u (local.get $n) (local.get $m))))
+
   ;; Put the two hex digits of `byte` at `at` of `s`.
   (func $put_hex (param $s (ref null $bytes)) (param $at i32) (param $byte i32)
     (array.set $bytes (local.get $s) (local.get $at)

@@ -590,7 +590,7 @@ pub const BUILTINS: &[Builtin] = &[
                 return Err("bad argument".into());
             };
             let mut work = 0;
-            let sorted = sorted(&items.borrow(), &mut |a, b| {
+            let sorted = sorted(&copied(&items.borrow()), &mut |a, b| {
                 Ok(interp.compare(a, b, Floats::Placed, &mut work)? == Some(Ordering::Greater))
             });
             interp.charge_builtin(work)?;
@@ -1273,7 +1273,8 @@ fn pick(interp: &Interp, mut args: Vec<Value>, smaller: bool) -> Result<Value, S
     let order = interp.compare(&a, &b, Floats::Numbers, &mut work);
     interp.charge_builtin(work)?;
     let less = order?.is_some_and(Ordering::is_le);
-    Ok(if less == smaller { a } else { b })
+    // It has the name it was given by too.
+    Ok(if less == smaller { a } else { b }.second_name())
 }
 
 #[cfg(test)]

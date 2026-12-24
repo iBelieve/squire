@@ -1054,7 +1054,8 @@ pub fn equal(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
 
 /// How two values of `ty` compare (see [`FnGen::compare`]): a record or
 /// tuple by the first field or part that differs, an enum by its case and
-/// then what that holds.
+/// then what that holds, a list by the first item that differs, or the
+/// shorter one first.
 pub fn compare(c: &mut Compiler, ty: &Ty, floats: Floats) -> Result<u32, String> {
     let kind = match floats {
         Floats::Numbers => "compare",
@@ -1087,6 +1088,37 @@ pub fn compare(c: &mut Compiler, ty: &Ty, floats: Floats) -> Result<u32, String>
                 both(f, rt::ty::range, field);
                 decide(c, f, &Ty::Int)?;
             }
+            f.emit(I::I32Const(0));
+            return Ok(());
+        }
+        if let Ty::List(item) = ty {
+            let (list, array, _) = list_parts(c, ty);
+            let i = f.local(ValType::I32);
+            let done = f.open(I::Block(BlockType::Empty));
+            let top = f.open(I::Loop(BlockType::Empty));
+            for side in 0..2 {
+                f.emit(I::LocalGet(i));
+                len(f, list, side);
+                f.emit(I::I32GeU);
+                f.br_if(done);
+            }
+            for side in 0..2 {
+                items(f, list, side);
+                f.emit(I::LocalGet(i));
+                f.array_get(array, item);
+            }
+            decide(c, f, item)?;
+            f.emit(I::LocalGet(i));
+            f.emit(I::I32Const(1));
+            f.emit(I::I32Add);
+            f.emit(I::LocalSet(i));
+            f.br(top);
+            f.close();
+            f.close();
+            // The lengths compare as code points do.
+            len(f, list, 0);
+            len(f, list, 1);
+            decide(c, f, &Ty::Char)?;
             f.emit(I::I32Const(0));
             return Ok(());
         }
@@ -1908,6 +1940,7 @@ pub fn sort(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
             array_type_index_dst: array,
             array_type_index_src: array,
         });
+        items_copied(c, f, n, array, from, item)?;
 
         f.emit(I::I32Const(1));
         f.emit(I::LocalSet(width));

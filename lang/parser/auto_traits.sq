@@ -5,9 +5,10 @@
 // get them wrong. An object of a class can change and has an identity (`a === b`), so only
 // the class can say when two are equal:
 // `impl Eq for Name { fn eq(self, other: Name) -> Bool { ... } }`. It has no `Hash`. What can change (a list, Bytes, a Map, a Set) has no `Hash`: a Map
-// could not find a key that changed. A record, enum or tuple has `Ord` in the same way: its
-// first field or part that differs decides, and of an enum the case that is declared first
-// comes first (`None < Some(1)`), then what the case holds. `==` needs `Eq`, `<` and `sort` need
+// could not find a key that changed. A record, tuple, list or Option has `Ord` in the same way: its
+// first field, part or item that differs decides (a list that ends there is first), and None comes before Some.
+// An enum whose cases all hold nothing goes by the order it declares them in; for any other
+// enum, only a key can say what comes first. `==` needs `Eq`, `<` and `sort` need
 // `Ord`, and the keys of a `Map` and the items of a `Set` need `Hash`. A type parameter
 // has one if its bounds say so: `fn f<T: Hash>(x: T)`.
 use @/checker/{Checker, impl_tag}
@@ -176,19 +177,26 @@ fn says_when_equal(name: Str, params: List<Str>) -> Str {
 /// Why values of `ty` have no order, if they have none.
 fn Search.unordered(self, ty: Ty) -> Option<Str> {
     match ty {
-        // A tuple, record or enum by what it holds.
-        .Integer(_) | .Float | .Char | .Str | .Var(_) | .Tuple(_) => None,
-        .Named { name, .. } if self.is_plain(name) => None,
+        // A list, tuple, record or enum by what it holds.
+        .Integer(_) | .Float | .Char | .Str | .Bytes | .Var(_) | .Tuple(_) | .List(_) => None,
+        .Named { name, .. } => self.unordered_named(name),
         .Bool => Some("neither true nor false comes first by itself: say which with x.sort_true_first() or x.sort_false_first()"),
-        _ => Some("only integers, Floats, Chars, Strs, and tuples, records and enums of them have an order"),
+        _ => Some(no_order()),
     }
 }
 
-/// Whether the type `name` is a record or an enum.
-fn Search.is_plain(self, name: Str) -> Bool {
-    // Another kind of type may become one of them, and the other way round.
+fn no_order() -> Str { "only integers, Floats, Chars, Strs, Bytes, enums whose cases hold nothing, and lists, tuples, records and Options of them have an order" }
+
+/// `unordered` for a type that a file defines, or the prelude.
+fn Search.unordered_named(self, name: Str) -> Option<Str> {
+    // Another kind of type may become a record, and the other way round.
     self.looked.uses.insert(name)
-    match self.checker.known.types.get(name) { Some(info) => !info.is_class && info.body is .Record(_) | .Enum(_), None => false }
+    let info = self.checker.known.types.get(name)?
+    match info.body {
+        _ if info.is_class => Some(no_order()),
+        .Enum(cases) if name != "Option" && cases.iter().any(fn(one) { !(one.1 is .Nothing) }) => Some("some of its cases hold values, so it is not clear which comes first: say so with a key, as in xs.sort_by(fn(x) {{ match x {{ ... }} }})"),
+        _ => None,
+    }
 }
 
 /// Why `ty` itself cannot be a key, whatever it holds, if it cannot.
@@ -219,6 +227,8 @@ test "what a type is made of says which traits it has" {
         ("Map", info(.Record([]))),
         ("Point", info(.Record([("x", INT), ("y", .Float)]))),
         ("Box", info(.Enum([("Empty", .Nothing), ("Full", .One(.Param(0))), ("More", .Fields([("rest", .Named { name: "Box", args: [.Param(0)] })]))]))),
+        ("Side", info(.Enum([("Left", .Nothing), ("Right", .Nothing)]))),
+        ("Option", info(.Enum([("None", .Nothing), ("Some", .One(.Param(0)))]))),
         ("File", TypeInfo { is_class: true, is_resource: true, ..info(.Record([])) }),
         ("Counter", TypeInfo { is_class: true, ..info(.Record([("f", function([], ret: .Nil))])) }),
     ].iter())
@@ -245,11 +255,14 @@ test "what a type is made of says which traits it has" {
         (.Eq, named("File", []), "File does not implement Eq: resources cannot be compared"),
         (.Eq, .Writer, "Writer does not implement Eq: Streams cannot be compared"),
         (.Ord, .Tuple([INT, point]), "Point"),
-        (.Ord, .List(INT), "List<Int> does not implement Ord: only integers, Floats, Chars, Strs, and tuples, records and enums of them have an order"),
+        (.Ord, .List(.Tuple([INT, .Bytes])), ""),
+        (.Ord, .List(.Nil), "List<Nil> does not implement Ord: it holds a Nil, and only integers, Floats, Chars, Strs, Bytes, enums whose cases hold nothing, and lists, tuples, records and Options of them have an order"),
         (.Ord, .Tuple([INT, .Bool]), "(Int, Bool) does not implement Ord: it holds a Bool, and neither true nor false comes first by itself: say which with x.sort_true_first() or x.sort_false_first()"),
-        (.Ord, named("Box", [.Tuple([INT, .Str])]), "Box"),
-        (.Ord, named("Box", [.Bytes]), "Box<Bytes> does not implement Ord: it holds a Bytes, and only integers, Floats, Chars, Strs, and tuples, records and enums of them have an order"),
-        (.Ord, named("Counter", []), "Counter does not implement Ord: only integers, Floats, Chars, Strs, and tuples, records and enums of them have an order"),
+        (.Ord, .List(named("Side", [])), "Side"),
+        (.Ord, named("Option", [.Tuple([INT, .Str])]), "Option"),
+        (.Ord, named("Option", [.Nil]), "Option<Nil> does not implement Ord: it holds a Nil, and only integers, Floats, Chars, Strs, Bytes, enums whose cases hold nothing, and lists, tuples, records and Options of them have an order"),
+        (.Ord, named("Box", [.Range]), "Box<Range> does not implement Ord: some of its cases hold values, so it is not clear which comes first: say so with a key, as in xs.sort_by(fn(x) {{ match x {{ ... }} }})"),
+        (.Ord, named("Counter", []), "Counter does not implement Ord: only integers, Floats, Chars, Strs, Bytes, enums whose cases hold nothing, and lists, tuples, records and Options of them have an order"),
         (.Ord, .Param(1), "T does not implement Ord: require it, like <T: Ord>"),
     ] {
         assert_eq(check(which, ty), why)

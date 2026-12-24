@@ -10,7 +10,7 @@ test "who owns what, and which lists can change" {
         ("fn f() -> List<List<Int>> {{ var xss = [[1]]; xss[0].push(2); var out = []; for row in xss {{ out.push(row) }}; out }}", "1:97: row is an item of a list, so it cannot go where it could change: give a copy: list(row)"),
         ("{{ let t = (None, 1); let x = t.0; first(t) + look(x) }}", "1:35: no function named first"),
         ("fn biggest<T: Ord>(xs: List<T>) -> T {{ xs.sort()[xs.len() - 1] }}", "biggest: fn<T: Ord>(List<T>) -> T"),
-        ("[1, 2].sort_by(fn(n) {{ [n] }})", "1:8: List<Int> does not implement Ord: only integers, Floats, Chars, Strs, and tuples, records and enums of them have an order"),
+        ("[1, 2].sort_by(fn(_n) {{ [nil] }})", "1:8: List<Nil> does not implement Ord: it holds a Nil, and only integers, Floats, Chars, Strs, Bytes, enums whose cases hold nothing, and lists, tuples, records and Options of them have an order"),
         ("var out = [1]\nvar more = out", "2:1: out is a global var, so what it holds stays in it: keep a copy: list(out)"),
         ("class K {{ var xs: List<Int> }}\nfn at(k: K) -> K {{ k }}\nfn f(k: K) -> List<Int> {{ var xs = at(k).xs; xs.push(1); xs }}", "3:27: the list in .xs stays in its object: keep a copy: list(...)"),
         ("record Q {{ xs: List<Int> }}\nfn f(q: Q) {{ q.xs.push(1) }}", "2:19: a record's fields do not change, so neither does the list in .xs: build a new record with a new list"),

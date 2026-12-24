@@ -6361,10 +6361,10 @@ fn types_have_eq_hash_and_ord_by_what_they_hold() {
     assert_eq!(
         eval(&[
             "fn biggest<T: Ord>(xs: List<T>) -> T { xs.sort()[xs.len() - 1] }",
-            "biggest([[1], [2]])"
+            "biggest([nil, nil])"
         ]),
         [
-            "type error: List<Int> does not implement Ord: only integers, Floats, Chars, Strs, and tuples, records and enums of them have an order"
+            "type error: Nil does not implement Ord: only integers, Floats, Chars, Strs, Bytes, enums whose cases hold nothing, and lists, tuples, records and Options of them have an order"
         ]
     );
     // Nobody gives them by hand, or takes their names.
@@ -6419,10 +6419,11 @@ fn a_key_type_stays_one_while_code_needs_it() {
 #[test]
 fn records_tuples_and_enums_have_the_order_of_what_they_hold() {
     let error = |input: &str| {
-        let id = "record Id { n: Int, text: Str }\nclass Seat { n: Int }\nenum Kind { B, A, Of(List<Int>) }";
+        let id = "record Id { n: Int, text: Str }\nclass Seat { n: Int }\nenum Kind { B, A, Of(List<Seat>) }";
         eval(&[id, input]).pop().unwrap_or_default()
     };
-    let only = "only integers, Floats, Chars, Strs, and tuples, records and enums of them have an order";
+    let holds = "some of its cases hold values, so it is not clear which comes first: say so with a key, as in xs.sort_by(fn(x) { match x { ... } })";
+    let only = "only integers, Floats, Chars, Strs, Bytes, enums whose cases hold nothing, and lists, tuples, records and Options of them have an order";
     for (input, want) in [
         (
             "fn f(a: (Int, Seat)) -> Bool { a < a }",
@@ -6430,15 +6431,19 @@ fn records_tuples_and_enums_have_the_order_of_what_they_hold() {
         ),
         (
             "[(1, Kind.A)].sort()",
-            format!("type error: sort: (Int, Kind) does not implement Ord: it holds a List<Int>, and {only}"),
+            format!("type error: sort: (Int, Kind) does not implement Ord: it holds a Kind, and {holds}"),
+        ),
+        (
+            "min(Ok(1), Err(\"a\"))",
+            format!("type error: min: Result<Int, Str> does not implement Ord: {holds}"),
         ),
         (
             "min(Some(true), None)",
             "type error: min: Option<Bool> does not implement Ord: it holds a Bool, and neither true nor false comes first by itself: say which with x.sort_true_first() or x.sort_false_first()".into(),
         ),
         (
-            "[1, 2].sort_by(fn(n) { [n] })",
-            format!("type error: List<Int> does not implement Ord: {only}"),
+            "[1, 2].sort_by(fn(_n) { [nil] })",
+            format!("type error: List<Nil> does not implement Ord: it holds a Nil, and {only}"),
         ),
         (
             "fn f<T>(a: (T, Int)) -> Bool { a < a }",
@@ -6446,9 +6451,9 @@ fn records_tuples_and_enums_have_the_order_of_what_they_hold() {
         ),
         // What the tuple holds is known only after the comparison.
         (
-            "fn f() -> Bool { let g = fn(x, y) { (x, 1) < (y, 1) }; g([1], []) }",
+            "fn f() -> Bool { let g = fn(x, y) { (x, 1) < (y, 1) }; g(0..1, 0..2) }",
             format!(
-                "type error: (List<Int>, Int) does not implement Ord: it holds a List<Int>, and {only}"
+                "type error: (Range, Int) does not implement Ord: it holds a Range, and {only}"
             ),
         ),
         // As Eq for what a record holds.
@@ -7195,14 +7200,14 @@ fn enums_go_by_the_order_their_cases_have_now() {
     // refused, not crashed on.
     let chain = |n: u32| {
         format!(
-            "fn chain(last: Int) -> Chain {{ var all = Chain.End(last); for _ in 0..{n} {{ all = .More(all) }}; all }}"
+            "fn chain(last: Int) -> Chain {{ var all = Chain {{ last, next: None }}; for _ in 0..{n} {{ all = Chain {{ last: 0, next: Some(all) }} }}; all }}"
         )
     };
-    let chains = "enum Chain { End(Int), More(Chain) }";
+    let chains = "record Chain { last: Int, next: Option<Chain> }";
     assert_eq!(
         eval(&[
             chains,
-            &chain(50),
+            &chain(40),
             "(chain(1) < chain(2), [chain(2), chain(1)].sort()[0] == chain(1))"
         ]),
         ["(true, true) : (Bool, Bool)"]
@@ -7220,8 +7225,8 @@ fn enums_go_by_the_order_their_cases_have_now() {
     }
     assert_eq!(
         eval(&[
-            "enum Tree { Leaf, Two((Tree, Tree)) }",
-            "fn tree() -> Tree { var all = Tree.Leaf; for _ in 0..40 { all = .Two((all, all)) }; all }",
+            "record Tree { two: Option<(Tree, Tree)> }",
+            "fn tree() -> Tree { var all = Tree { two: None }; for _ in 0..25 { all = Tree { two: Some((all, all)) } }; all }",
             "tree() < tree()"
         ]),
         ["error: these values are too big to compare"]

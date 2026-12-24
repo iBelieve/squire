@@ -1082,9 +1082,10 @@ static CODES: &[Code] = &[
         explain: "Eq (a == b), Hash (a Map's keys, a Set's items) and Ord (a < b, sort) are built in. A type\n\
                   has Eq or Hash when everything it holds does, so the two always agree. Functions have\n\
                   neither, and Floats, classes and what can change (a list, say) are no keys. Integers,\n\
-                  Floats, Chars and Strs have Ord, and so do tuples, records and enums of them: the first part or\n\
-                  field that differs decides, and the cases of an enum go in the order they are declared,\n\
-                  so None < Some(1). For a Bool, say which comes first: x.sort_true_first() or x.sort_false_first().\n\
+                  Floats, Chars, Strs and Bytes have Ord, and so do lists, tuples, records and Options of them:\n\
+                  the first item, part or field that differs decides (a list that ends there is first), and\n\
+                  None comes before Some. The cases of an enum go in the order they are declared, if none of\n\
+                  them holds a value: for other enums, sort by a key that says what comes first. For a Bool, say which comes first: x.sort_true_first() or x.sort_false_first().\n\
                   A generic function asks for the one it uses.\n\n\
                   fn same<T: Eq>(a: T, b: T) -> Bool { a == b }\n\n\
                   Only a class says itself when two are equal, by looking at them (a === b asks whether\n\

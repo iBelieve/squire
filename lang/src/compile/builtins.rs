@@ -381,6 +381,10 @@ fn pick(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], smaller: bool) -> Gen {
     f.emit(I::LocalGet(b));
     f.binary_op(c, BinOp::Le, ty, ty)?;
     f.emit(I::TypedSelect(val));
+    // It has the name it was given by too.
+    if let Some(second) = helpers::second_name(c, ty)? {
+        f.emit(I::Call(second));
+    }
     Ok(())
 }
 

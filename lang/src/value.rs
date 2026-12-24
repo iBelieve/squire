@@ -989,7 +989,8 @@ pub fn by_name(a: &str, b: &str) -> Ordering {
 
 /// Which of two values of one type that has `Ord`, or is a Map's key, comes
 /// first: of records and tuples, by the first field or part that differs; of
-/// enums, by the case, as `cases` says, and then by what it holds.
+/// lists, by the first item, or the one that ends first; of enums, by the
+/// case, as `cases` says, and then by what it holds.
 /// None if that is a NaN, as [`Floats::Numbers`]. It adds the values and
 /// bytes it looked at to `work`, and fails if there are too many values or
 /// they are nested too deeply.
@@ -1006,7 +1007,7 @@ pub fn compare(
         values: 0,
         work,
     }
-    .order(a, b, 0)
+    .order(a, b, 0, 0)
 }
 
 struct Comparison<'a> {
@@ -1018,8 +1019,15 @@ struct Comparison<'a> {
 }
 
 impl Comparison<'_> {
-    /// [`compare`], of values that are `depth` deep in those it was given.
-    fn order(&mut self, a: &Value, b: &Value, depth: u32) -> Result<Option<Ordering>, &'static str> {
+    /// [`compare`], of values that are `depth` deep in those it was given, and
+    /// `lists` lists deep.
+    fn order(
+        &mut self,
+        a: &Value,
+        b: &Value,
+        depth: u32,
+        lists: u32,
+    ) -> Result<Option<Ordering>, &'static str> {
         self.values += 1;
         *self.work += 1;
         if self.values > MAX_COMPARE {
@@ -1039,17 +1047,35 @@ impl Comparison<'_> {
             (Value::Case(_, Some(a)), Value::Case(_, Some(b))) => {
                 // Named fields are the case's own, no deeper than it.
                 let inner = if a.named { depth } else { depth + 1 };
-                self.order(a.value(), b.value(), inner)?
+                self.order(a.value(), b.value(), inner, lists)?
             }
             (Value::Case(..), Value::Case(..)) => Some(Ordering::Equal),
             (Value::Str(a), Value::Str(b)) => {
                 *self.work += a.len().min(b.len());
                 Some(a.cmp(b))
             }
-            (Value::Tuple(a), Value::Tuple(b)) => self.first(&mut a.parts.iter().zip(&b.parts), depth)?,
+            (Value::Bytes(a), Value::Bytes(b)) => {
+                let (a, b) = (a.borrow(), b.borrow());
+                *self.work += a.len().min(b.len());
+                Some(a.cmp(&*b))
+            }
+            (Value::List(a), Value::List(b)) => {
+                if lists > 16 {
+                    return Err("lists nested too deeply to compare");
+                }
+                let (a, b) = (a.borrow(), b.borrow());
+                match self.first(&mut a.iter().zip(b.iter()), depth, lists + 1)? {
+                    // The one that ends first.
+                    Some(Ordering::Equal) => Some(a.len().cmp(&b.len())),
+                    decided => decided,
+                }
+            }
+            (Value::Tuple(a), Value::Tuple(b)) => {
+                self.first(&mut a.parts.iter().zip(&b.parts), depth, lists)?
+            }
             (Value::Record(a), Value::Record(b)) => {
                 let fields = a.fields.iter().zip(&b.fields);
-                self.first(&mut fields.map(|((_, a), (_, b))| (a, b)), depth)?
+                self.first(&mut fields.map(|((_, a), (_, b))| (a, b)), depth, lists)?
             }
             _ => match (a.int(), b.int()) {
                 (Some((_, a)), Some((_, b))) => Some(a.cmp(&b)),
@@ -1064,9 +1090,10 @@ impl Comparison<'_> {
         &mut self,
         pairs: &mut dyn Iterator<Item = (&Value, &Value)>,
         depth: u32,
+        lists: u32,
     ) -> Result<Option<Ordering>, &'static str> {
         for (a, b) in pairs {
-            match self.order(a, b, depth + 1)? {
+            match self.order(a, b, depth + 1, lists)? {
                 Some(Ordering::Equal) => {}
                 decided => return Ok(decided),
             }

@@ -3784,6 +3784,10 @@ impl FnGen {
                 self.emit(I::Call(rt::func::str_cmp));
                 return Ok(());
             }
+            Ty::Bytes => {
+                self.emit(I::Call(rt::func::buf_cmp));
+                return Ok(());
+            }
             Ty::Sized(Width::U64) => (val, I::I64LtU, I::I64GtU),
             Ty::Int | Ty::Sized(_) => (val, I::I64LtS, I::I64GtS),
             Ty::Nil | Ty::Bool | Ty::Char | Ty::Var(_) | Ty::Param(_) => (val, I::I32LtU, I::I32GtU),

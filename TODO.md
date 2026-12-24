@@ -156,7 +156,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Make a Float of its 8 bytes. `lib/sqlite` works it out with arithmetic.
 - Let an object of a class be a key of a Map or an item of a Set. An `impl Eq` says when two are equal, but nothing gives them a hash that agrees with it.
 - Number the cases of an enum that has some holding values. `side.index()` and `Side.cases()` need all of them to hold nothing.
-- Order lists with `<`, and sort by them: by the first item that differs, then the shorter one first. Records, tuples and enums that hold one have no order until then.
 - Give NaN one place in `sort`. Now it is first or last by its sign, and which sign `0.0 / 0.0` has depends on the CPU.
 - Let a trait require another, so that its default methods can use `==` on `Self`.
 - Let trait methods suspend, and take or make an `Iter`.
