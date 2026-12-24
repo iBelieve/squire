@@ -17,9 +17,8 @@ pub record Ethernet be {
     kind: U16 at 12,
 }
 
-/// The most an Ethernet frame holds after its header, and that size.
+/// The most an Ethernet frame holds after its header.
 pub const MTU = 1500
-pub const ETHERNET = 14
 
 /// A question for the hardware address of an IPv4 address, or its answer.
 pub record Arp be {
