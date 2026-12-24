@@ -6,7 +6,7 @@ use @/purity/{Pure, Purity}
 
 /// As much of the prelude as these programs need.
 let PRELUDE = [
-    r"enum Option<T> { Some(T), None }",
+    r"enum Option<T> { None, Some(T) }",
     r"enum Result<T, E> { Ok(T), Err(E) }",
     r"trait Eq { fn eq(self, other: Self) -> Bool }",
     r"fn List<T>.iter(self) -> Iter<T> { for x in self { yield x } }",
