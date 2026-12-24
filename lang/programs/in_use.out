@@ -159,3 +159,12 @@ closing g
 closing f
 end
 closing e
+---
+using b with c for b
+closing b
+now c
+closing a
+["a", "took Some(File { name: \"a\" })"]
+nothing
+end
+closing c
