@@ -27,6 +27,9 @@ pub class Volume<D: Disk> {
     var failed: Option<Str>,
     /// The time that what changes gets, in seconds since 1970.
     var now: Int,
+    /// How many blocks the transaction under way changed to give folders an
+    /// index.
+    var indexed: Int,
     invariant blocks.size == superblock.block_size && blocks.count == superblock.blocks
 }
 
@@ -37,7 +40,7 @@ pub fn Volume<D>.open(disk: D) -> Result<Volume<D>, Str> {
 
 pub fn volume<D: Disk>(disk: D, superblock: Superblock, journal: Option<Journal>) -> Volume<D> {
     let blocks = Blocks(disk, size: superblock.block_size, count: superblock.blocks, seed: superblock.seed)
-    Volume { superblock: superblock, blocks: blocks, journal: journal, failed: None, now: 0 }
+    Volume { superblock: superblock, blocks: blocks, journal: journal, failed: None, now: 0, indexed: 0 }
 }
 
 /// Its name; often it has none ("").

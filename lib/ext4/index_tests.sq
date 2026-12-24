@@ -87,19 +87,10 @@ test "the room that removed names leave is used, in pieces too" {
 }
 
 test "a folder that has many names and no index gets one as it grows" {
-    let disk = formatted(.Checked)?
-    let features = disk.data.u32_le(START + 0x5c)
-    disk.data = with_features(take(disk.data), features & !0x20)
-    var volume = Volume.open_to_write(disk)?
-    let _ = volume.create_folder(volume.root()?, "folder")?
-    let _ = volume.create(volume.root()?, "file")?
-    add_names(volume, (0..18).iter().map(long_name).to_list())?
-    assert_eq((folder_of(volume)?.has_index, folder_of(volume)?.size), (false, 6 * BLOCK))
-
-    disk.data = with_features(take(disk.data), features)
-    volume = Volume.open_to_write(disk)?
+    let disk = without_index(18)?
+    let volume = Volume.open_to_write(disk)?
     // The transaction has no room for it at first.
-    let file = volume.write(volume.create(volume.root()?, "large")?, 0, bytes(30 * BLOCK))?
+    let file = volume.write(volume.create(volume.root()?, "large")?, 0, bytes(50 * BLOCK))?
     volume.link(file: file, folder: folder_of(volume)?, long_name(18))?
     assert_eq(folder_of(volume)?.has_index, false)
     volume.commit()?
@@ -110,6 +101,50 @@ test "a folder that has many names and no index gets one as it grows" {
     }
     assert(next < 24, "it got no index with its next block")
     assert_eq(names_on(disk)?, (0..next).iter().map(long_name).to_list().sort())
+}
+
+/// A disk with a folder of `count` long names, from before it had the feature
+/// for indexes.
+fn without_index(count: Int) -> Result<Memory, Str> {
+    let disk = formatted(.Checked)?
+    let features = disk.data.u32_le(START + 0x5c)
+    disk.data = with_features(take(disk.data), features & !0x20)
+    let volume = Volume.open_to_write(disk)?
+    let _ = volume.create_folder(volume.root()?, "folder")?
+    let _ = volume.create(volume.root()?, "file")?
+    add_names(volume, (0..count).iter().map(long_name).to_list())?
+    disk.data = with_features(take(disk.data), features)
+    Ok(disk)
+}
+
+test "a new index takes no room from what else changes" {
+    let disk = without_index(18)?
+    let volume = Volume.open_to_write(disk)?
+    let file = volume.create(volume.root()?, "large")?
+    let before = volume.room()
+    volume.link(file: file, folder: folder_of(volume)?, long_name(18))?
+    assert(folder_of(volume)?.has_index, "it got no index")
+    assert(before - volume.room() <= 10, "it took {before - volume.room()} blocks")
+    let _ = volume.write(file, 0, bytes((volume.room() - 10) * BLOCK))?
+    volume.commit()?
+    assert_eq(names_on(disk)?, (0..19).iter().map(long_name).to_list().sort())
+}
+
+test "a disk with no room for an index still takes names" {
+    let disk = without_index(18)?
+    let volume = Volume.open_to_write(disk)?
+    // All blocks but two.
+    let file = volume.create(volume.root()?, "large")?
+    var size = 0
+    while volume.counted_free()?.0 > 2 {
+        let more = min(20, volume.counted_free()?.0 - 2)
+        let _ = volume.write(volume.inode(file.number)?, size, bytes(more * BLOCK))?
+        size += more * BLOCK
+        volume.commit()?
+    }
+    add_names(volume, [long_name(18)])?
+    assert_eq((folder_of(volume)?.has_index, folder_of(volume)?.size), (false, 7 * BLOCK))
+    assert_eq(names_on(disk)?, (0..19).iter().map(long_name).to_list().sort())
 }
 
 /// The disk `data` with `features` in place of those that can be ignored.

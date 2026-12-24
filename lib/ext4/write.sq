@@ -99,15 +99,27 @@ pub fn Volume<D>.commit(self) -> Result<Nil, Str> {
 pub fn Volume<D>.abort(self) -> Nil {
     self.blocks.forget_all()
     self.failed = None
+    self.indexed = 0
 }
 
 /// How many more blocks the transaction under way can change. A change of a
-/// file takes those of its contents, and some 10 to 20 more.
+/// file takes those of its contents, and some 10 to 20 more. If it gives a
+/// folder an index (names.sq), the blocks for that do not count: some of the
+/// journal is kept for them.
 pub fn Volume<D>.room(self) -> Int {
     match self.journal {
-        Some(journal) => max(0, journal.capacity() - self.blocks.changed.len()),
+        Some(journal) => {
+            let others = self.blocks.changed.len() - self.indexed
+            max(0, journal.capacity() - self.room_for_indexes() - others)
+        }
         None => 0,
     }
+}
+
+/// How many of the blocks that a transaction can change are only for giving
+/// folders an index.
+pub fn Volume<D>.room_for_indexes(self) -> Int {
+    self.journal.map(fn(journal) { journal.capacity() / 3 }).unwrap_or(0)
 }
 
 const READ_ONLY = "the volume was opened only to read it"

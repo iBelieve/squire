@@ -319,7 +319,7 @@ test "a full disk refuses more, and stays as it was" {
 test "a change has to fit in the journal" {
     let volume = Volume.open_to_write(formatted(.Plain)?)?
     var file = volume.create(volume.root()?, "file")?
-    assert(volume.room() > 50, "the journal is small")
+    assert(volume.room() > 30, "the journal is small")
     file = volume.write(file, 0, bytes(JOURNAL_SIZE * BLOCK))?
     assert_eq(volume.room(), 0)
     let why = "more has changed than fits in the journal: commit more often"

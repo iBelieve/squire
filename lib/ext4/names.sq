@@ -270,6 +270,13 @@ fn Volume<D>.add_pair(self, folder: Inode, path: Path, hash: U32, block: Int) ->
             self.put_node(folder, number, new)?
             return self.put_node(folder, step.block, node)
         }
+        if step.at + 1 == node.count {
+            // It goes after all others: names that come in the order of their
+            // hashes, as `make_index` puts them, leave full nodes behind.
+            self.put_node(folder, number, new_inner(size, block: leads_to, self.has_sums()))?
+            leads_to = number
+            continue
+        }
         let middle = node.count / 2
         let above = node.split(middle, new)
         if step.at < middle {
@@ -286,26 +293,51 @@ fn Volume<D>.add_pair(self, folder: Inode, path: Path, hash: U32, block: Int) ->
 }
 
 /// Give `folder` an index, and its names new places by their hashes. Gives
-/// false, with nothing changed, if it cannot have one: also if that is more
-/// than the transaction under way has room for, or if the index would soon be
-/// full.
+/// false, with nothing changed, if it cannot have one: also if `has_room_for`
+/// says so.
 fn Volume<D>.make_index(self, folder: Inode) -> Result<Bool, Str> {
     let Some(about) = self.superblock.index else { return Ok(false) }
     let Some(hasher) = hasher(about.kind, about.seed, about.signed) else { return Ok(false) }
     let count = self.blocks_of(folder)
-    let most = most_leaves(size: self.superblock.block_size, levels: about.levels)
-    if count == 0 || 2 * count + SPARE > self.room() || 2 * count > most {
+    // It mostly gets more blocks than it has, so this saves reading them all.
+    if count == 0 || !self.has_room_for(leaves: count, old: count, levels: about.levels)? {
         return Ok(false)
     }
     let Some((parent, found)) = after_parent(self.first_entries(folder)?)? else { return Ok(false) }
     let others = found + self.entries_after_first(folder)?
     // A quarter stays free, so that they are not split at once.
     let leaves = by_hash(others, hasher, most: self.entries_size() * 3 / 4)
+    if !self.has_room_for(leaves: leaves.len(), old: count, levels: about.levels)? {
+        return Ok(false)
+    }
+    let before = self.blocks.changed.len()
     self.start_index(folder, parent, kind: about.kind, leaves[0].1)?
     for (key, leaf) in leaves.iter().skip(1) {
         self.add_leaf(folder, key, leaf)?
     }
+    self.indexed += max(0, self.blocks.changed.len() - before)
     Ok(true)
+}
+
+/// Whether there is room for a new index of `leaves` blocks of names, in place
+/// of `old` ones: on the disk, in the transaction under way, in the part of it
+/// that is for indexes, and in the index, which should not be full soon.
+fn Volume<D>.has_room_for(self, leaves: Int, old: Int, levels: Int) -> Result<Bool, Str>
+    requires leaves >= 0 && old >= 0 && levels >= 0
+{
+    let Some(journal) = self.journal else { return Ok(false) }
+    // Nodes and extents take less than a 25th of the names.
+    let new = leaves + leaves / 25 + SPARE
+    // Each group that has some of the blocks has a map and a descriptor.
+    let change = new + 2 * min(self.superblock.groups(), leaves + old)
+    let (free, _) = self.counted_free()?
+    Ok(
+        // The old blocks are not counted as free yet.
+        new <= free &&
+            change + self.indexed <= self.room_for_indexes() &&
+            change + self.blocks.changed.len() <= journal.capacity() &&
+            2 * leaves <= most_leaves(size: self.superblock.block_size, levels),
+    )
 }
 
 /// Make `folder` one with an index of hashes of `kind`, and only the names
@@ -341,8 +373,9 @@ fn Volume<D>.entries_after_first(self, folder: Inode) -> Result<List<Raw>, Str> 
     Ok(all)
 }
 
-/// How many blocks a change takes at most, other than those of a new index.
-const SPARE = 40
+/// How many blocks a small index takes at most, other than those of names:
+/// nodes, extents, the inode's and the superblock's.
+const SPARE = 8
 
 /// About how many blocks of names an index has room for, with `levels` levels
 /// of nodes in blocks of `size` bytes.

@@ -133,11 +133,22 @@ fn it_keeps_every_kind_of_index() {
 
 /// How many levels of nodes the index of `/f` has below its root.
 fn levels(judges: &Judges, disk: &[u8]) -> usize {
+    usize::from(first_block(judges, disk)[0x1e])
+}
+
+/// How many nodes there are right below the root of the index of `/f`.
+fn nodes(judges: &Judges, disk: &[u8]) -> usize {
+    let block = first_block(judges, disk);
+    usize::from(u16::from_le_bytes([block[0x22], block[0x23]]))
+}
+
+/// What `/f` starts with.
+fn first_block(judges: &Judges, disk: &[u8]) -> Vec<u8> {
     let path = judges.dir.join("levels.img");
     write_sparse(&path, disk);
     let out = judges.dir.join("levels");
     judges.debugfs(&path, &format!("dump /f {}", out.display()));
-    usize::from(fs::read(&out).unwrap()[0x1e])
+    fs::read(&out).unwrap()
 }
 
 /// A crash while the folder gets its index, while its blocks are split, and
@@ -267,13 +278,18 @@ fn indexes_come_and_fill_up() {
         };
         let (machine, count) = if i < 2 {
             let mut machine = Machine::on(&feature(&disk, "-dir_index"));
-            change(&mut machine, &end([start.to_vec(), add(0, 1000)].concat()), &what);
+            change(&mut machine, &end([start.to_vec(), add(0, 2400)].concat()), &what);
             assert!(!judges.has_index(&machine.data, "/f"), "{what}");
             let mut machine = Machine::on(&feature(&machine.data, "dir_index"));
-            change(&mut machine, &end(add(1000, 1010)), &what);
+            change(&mut machine, &end(add(2400, 2410)), &what);
             assert!(judges.has_index(&machine.data, "/f"), "{what}");
             judges.check(&machine.data, false, &what);
-            (machine, 1010)
+            // Two names fit in what a new index fills of a block, and 126
+            // blocks in a node. (The names after that split a few.)
+            assert_eq!(levels(judges, &machine.data), 1, "{what}");
+            let nodes = nodes(judges, &machine.data);
+            assert!((10..=12).contains(&nodes), "{what}: {nodes} nodes");
+            (machine, 2410)
         } else {
             // Linux finds the index of such names full at 20,772.
             let mut machine = Machine::on(&disk);
@@ -300,5 +316,63 @@ fn indexes_come_and_fill_up() {
         let names: Vec<&str> = found.iter().map(|line| &line[3..253]).collect();
         let wanted: Vec<String> = (0..count).map(long).collect();
         assert!(names == wanted, "{what}: other names");
+    });
+}
+
+/// A folder of thousands of full blocks and no index gets one if that has room
+/// for twice as many names, and takes more names either way.
+#[test]
+fn a_huge_folder_gets_an_index_or_stays_without() {
+    in_threads("ext4-index-huge", 2, |i, judges| {
+        let mut options = OPTIONS[1].to_vec();
+        options.extend(["-J", "size=32"]);
+        // The index has room for 123 * 126 blocks, and a new one fills two
+        // thirds of each.
+        let (blocks, fits) = [(5100, true), (5300, false)][i];
+        let what = format!("{blocks} blocks");
+        let mut machine = Machine::on(&judges.empty(&options, 128));
+        let start = ["file|/file".to_string(), "commit".into()];
+        change(&mut machine, &start, &what);
+
+        // e2fsck makes the file a good folder: with `.` and `..`, and the
+        // right number of links.
+        let mut data = Vec::new();
+        for i in 0..3 * blocks {
+            let size: u16 = if i % 3 == 2 { 1024 - 2 * 260 } else { 260 };
+            data.extend(12_u32.to_le_bytes());
+            data.extend(size.to_le_bytes());
+            data.extend([250, 1]);
+            data.extend(format!("{i:0>250}").bytes());
+            data.resize((i / 3) * 1024 + (i % 3) * 260 + usize::from(size), 0);
+        }
+        let (from, path) = (judges.dir.join("entries"), judges.dir.join("huge.img"));
+        fs::write(&from, &data).unwrap();
+        fs::write(&path, &*machine.data).unwrap();
+        judges.debugfs(&path, &format!("write {} f", from.display()));
+        judges.debugfs(&path, "set_inode_field f mode 040755");
+        // With the feature, it would make the index itself.
+        judges.debugfs(&path, "feature -dir_index");
+        tool(Command::new(&judges.e2fsck).arg("-fy").arg(&path), &[0, 1]);
+        judges.debugfs(&path, "feature dir_index");
+
+        let mut machine = Machine::on(&Arc::new(fs::read(&path).unwrap()));
+        assert!(!judges.has_index(&machine.data, "/f"), "{what}");
+        let names = |machine: &Machine| {
+            let mut lines = walk(&machine.data, &what);
+            lines.retain(|line| line.starts_with("/f/"));
+            lines.len()
+        };
+        let before = names(&machine);
+        assert!(before >= 3 * blocks - 6, "{what}: {before} names");
+        let mut lines: Vec<String> = (0..20).map(|i| format!("link|/file|/f/{i:x>250}")).collect();
+        lines.push("commit".into());
+        change(&mut machine, &lines, &what);
+        judges.check(&machine.data, false, &what);
+        assert_eq!(judges.has_index(&machine.data, "/f"), fits, "{what}");
+        assert_eq!(names(&machine), before + 20, "{what}");
+        if fits {
+            let nodes = nodes(judges, &machine.data);
+            assert!((60..=66).contains(&nodes), "{what}: {nodes} nodes");
+        }
     });
 }
