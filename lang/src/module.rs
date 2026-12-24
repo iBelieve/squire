@@ -324,10 +324,6 @@ impl Notes {
     /// The notes in `docs`, a function's whose parameters are `names`, of
     /// types `types`.
     pub fn read(docs: &str, names: &[String], types: &[AbiType]) -> Result<Notes, String> {
-        let is_name = |s: &str| {
-            let s = s.strip_prefix('%').unwrap_or(s);
-            !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        };
         let param = |wit: &str| {
             let name = param_name(wit.trim_start_matches('%'));
             match names.iter().position(|n| *n == name) {
@@ -339,21 +335,15 @@ impl Notes {
         };
         let mut notes = Notes::default();
         let mut optional = BTreeSet::new();
-        for line in docs.lines().map(str::trim) {
-            if let Some(note) = line.strip_prefix("@default ")
-                && let Some((name, value)) = note.split_once('=')
-                && is_name(name.trim())
-            {
-                let at = param(name.trim())?;
+        for note in docs.lines().filter_map(Note::read) {
+            if let Note::Default(name, value) = note {
+                let at = param(name)?;
                 let value = constant(value).ok_or_else(|| {
                     format!("the default its documentation gives {} is no constant", names[at])
                 })?;
                 optional.insert(at);
                 notes.defaults.push((names[at].clone(), value));
-            } else if let Some(note) = line.strip_prefix("@symmetric ")
-                && note.contains(',')
-                && note.split(',').all(|name| is_name(name.trim()))
-            {
+            } else if let Note::Symmetric(note) = note {
                 let alike: Vec<usize> = note
                     .split(',')
                     .map(|n| param(n.trim()))
@@ -383,10 +373,42 @@ impl Notes {
         Ok(notes)
     }
 
+    /// `docs` without its notes, and the blank line before them.
+    pub fn removed(docs: &str) -> String {
+        let lines: Vec<&str> = docs.lines().filter(|line| Note::read(line).is_none()).collect();
+        lines.join("\n").trim_end().to_string()
+    }
+
     /// The default of the parameter `name`, if it has one.
     pub fn default_of(&self, name: &str) -> Option<&str> {
         let found = self.defaults.iter().find(|(n, _)| n == name);
         found.map(|(_, value)| value.as_str())
+    }
+}
+
+/// A line of a function's documentation that is one of its [`Notes`].
+enum Note<'a> {
+    /// A parameter's WIT name, and what it is when left out.
+    Default(&'a str, &'a str),
+    /// The WIT names of parameters, with commas between them.
+    Symmetric(&'a str),
+}
+
+impl Note<'_> {
+    fn read(line: &str) -> Option<Note<'_>> {
+        let is_name = |s: &str| {
+            let s = s.trim();
+            let s = s.strip_prefix('%').unwrap_or(s);
+            !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        };
+        let line = line.trim();
+        if let Some(note) = line.strip_prefix("@default ") {
+            let (name, value) = note.split_once('=')?;
+            return is_name(name).then_some(Note::Default(name.trim(), value));
+        }
+        let names = line.strip_prefix("@symmetric ")?;
+        let all = names.contains(',') && names.split(',').all(is_name);
+        all.then_some(Note::Symmetric(names))
     }
 }
 
@@ -755,7 +777,7 @@ impl Descriptor {
 
     /// Whether each function the preamble calls the host for can suspend, by
     /// number.
-    fn host_waits(&self) -> Vec<bool> {
+    pub(crate) fn host_waits(&self) -> Vec<bool> {
         let streams = self.streams.iter().flat_map(|_| StreamCall::ALL);
         let imports = self.imports.iter().map(|f| f.is_async);
         imports.chain(streams.map(StreamCall::waits)).collect()
@@ -866,7 +888,7 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
     }
 
     /// Whether `ty` is or holds a type `is` says yes to.
-    fn holds(&self, ty: &AbiType, is: &mut dyn FnMut(&AbiType) -> bool) -> bool {
+    pub(crate) fn holds(&self, ty: &AbiType, is: &mut dyn FnMut(&AbiType) -> bool) -> bool {
         if is(ty) {
             return true;
         }
@@ -888,7 +910,7 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
 
     /// Whether the type `index` is only the named fields of an enum's case
     /// ([`case_fields`]), and nothing else uses it.
-    fn only_fields(&self, index: u32) -> bool {
+    pub(crate) fn only_fields(&self, index: u32) -> bool {
         fn names(ty: &AbiType, index: u32) -> bool {
             match ty {
                 AbiType::List(t) | AbiType::Option(t) => names(t, index),
@@ -1117,32 +1139,9 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
                 continue;
             }
             match def {
-                TypeDef::Record { name, fields } => {
-                    _ = write!(out, "record {name} {{");
-                    for (i, (field, ty)) in fields.iter().enumerate() {
-                        let sep = if i == 0 { " " } else { ", " };
-                        _ = write!(out, "{sep}{field}: {}", self.squire_type(ty));
-                    }
-                    out.push_str(" }\n");
-                }
-                TypeDef::Enum { name, cases, .. } => {
-                    _ = write!(out, "enum {name} {{");
-                    for (i, (case, ty)) in cases.iter().enumerate() {
-                        let sep = if i == 0 { " " } else { ", " };
-                        if let Some(fields) = case_fields(&self.types, def, i) {
-                            let fields: Vec<String> = fields
-                                .iter()
-                                .map(|(field, ty)| format!("{field}: {}", self.squire_type(ty)))
-                                .collect();
-                            _ = write!(out, "{sep}{case} {{ {} }}", fields.join(", "));
-                            continue;
-                        }
-                        match ty {
-                            Some(ty) => _ = write!(out, "{sep}{case}({})", self.squire_type(ty)),
-                            None => _ = write!(out, "{sep}{case}"),
-                        }
-                    }
-                    out.push_str(" }\n");
+                TypeDef::Record { .. } | TypeDef::Enum { .. } => {
+                    let parts: Vec<String> = self.parts(def).iter().map(Part::text).collect();
+                    _ = writeln!(out, "{} {{ {} }}", heading(def), parts.join(", "));
                 }
                 TypeDef::Resource { name, imported: true } => {
                     _ = writeln!(out, "resource {name} {{ {IMPORTED_HANDLE}: U32 }}");
@@ -1200,28 +1199,6 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
                 }
                 continue;
             }
-            let ret = func.result.as_ref().map_or(Ty::Nil, |t| self.squire_type(t));
-            // A method's first parameter is `self`.
-            let method = matches!(func.kind, FuncKind::Method(_) | FuncKind::Drop(_));
-            let params = &func.names;
-            let typed: Vec<String> = func
-                .params
-                .iter()
-                .zip(params)
-                .skip(usize::from(method))
-                .map(|(t, p)| {
-                    let own = if self.moves(t) { "own " } else { "" };
-                    let default = func.notes.default_of(p);
-                    let default = default.map_or(String::new(), |value| format!(" = {value}"));
-                    format!("{own}{p}: {}{default}", self.squire_type(t))
-                })
-                .collect();
-            let typed = match method {
-                true => std::iter::once("self".to_string())
-                    .chain(typed)
-                    .collect::<Vec<_>>(),
-                false => typed,
-            };
             // Which arguments `__host` takes for good, rather than borrows.
             let mut owns = 0u64;
             for (i, t) in func.params.iter().enumerate() {
@@ -1232,42 +1209,107 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
             if func.params.len() > 63 {
                 return Err(format!("{} takes too many parameters", func.name));
             }
-            let args: String = params.iter().map(|p| format!(", {p}")).collect();
+            let args: String = func.names.iter().map(|p| format!(", {p}")).collect();
             // An async import's call can suspend.
             let wait = if func.is_async { "await " } else { "" };
             let call = format!("{wait}{HOST}({index}, {owns}{args})");
-            let ret = match &func.notes.symmetric[..] {
-                [] => format!(" -> {ret}"),
-                names => format!(" -> {ret} symmetric({})", names.join(", ")),
-            };
-            match (&func.interface, func.kind.resource()) {
-                (_, Some(t)) => {
-                    let ty = self.types[t as usize].name();
-                    _ = writeln!(
-                        out,
-                        "fn {ty}.{}({}){ret} {{ {call} }}",
-                        func.name,
-                        typed.join(", ")
-                    );
-                }
-                (Some(interface), None) => {
-                    let ty = type_name(interface);
-                    _ = writeln!(
-                        out,
-                        "fn {ty}.{}({}){ret} {{ {call} }}",
-                        func.name,
-                        typed.join(", ")
-                    );
-                }
-                (None, None) => {
-                    taken(&func.name)?;
-                    _ = writeln!(out, "fn {}({}){ret} {{ {call} }}", func.name, typed.join(", "));
-                }
+            if func.interface.is_none() && func.kind.resource().is_none() {
+                taken(&func.name)?;
             }
+            _ = writeln!(out, "{} {{ {call} }}", self.signature(func));
         }
         self.stream_code(&mut out);
         Ok(out)
     }
+
+    /// The import `func` as a Squire function, without its body: `fn
+    /// Counter.add(self, n: U32) -> Nil`.
+    pub fn signature(&self, func: &Func) -> String {
+        // A method's first parameter is `self`.
+        let method = matches!(func.kind, FuncKind::Method(_) | FuncKind::Drop(_));
+        let typed = func
+            .params
+            .iter()
+            .zip(&func.names)
+            .enumerate()
+            .map(|(i, (t, p))| {
+                if method && i == 0 {
+                    return "self".to_string();
+                }
+                let own = if self.moves(t) { "own " } else { "" };
+                let default = func.notes.default_of(p);
+                let default = default.map_or(String::new(), |value| format!(" = {value}"));
+                format!("{own}{p}: {}{default}", self.squire_type(t))
+            });
+        let typed: Vec<String> = typed.collect();
+        let ret = func.result.as_ref().map_or(Ty::Nil, |t| self.squire_type(t));
+        let symmetric = match &func.notes.symmetric[..] {
+            [] => String::new(),
+            names => format!(" symmetric({})", names.join(", ")),
+        };
+        format!(
+            "fn {}({}) -> {ret}{symmetric}",
+            self.import_name(func),
+            typed.join(", ")
+        )
+    }
+
+    /// What is in the braces of the record or enum `def` in Squire: its fields
+    /// or its cases. None of a resource.
+    pub fn parts(&self, def: &TypeDef) -> Vec<Part> {
+        let field = |(name, ty): &(String, AbiType)| format!("{name}: {}", self.squire_type(ty));
+        let plain = |text| Part {
+            text,
+            fields: Vec::new(),
+        };
+        match def {
+            TypeDef::Record { fields, .. } => fields.iter().map(|f| plain(field(f))).collect(),
+            TypeDef::Enum { cases, .. } => {
+                let part = |(i, (case, ty)): (usize, &(String, Option<AbiType>))| {
+                    if let Some(fields) = case_fields(&self.types, def, i) {
+                        return Part {
+                            text: case.clone(),
+                            fields: fields.iter().map(field).collect(),
+                        };
+                    }
+                    plain(match ty {
+                        Some(ty) => format!("{case}({})", self.squire_type(ty)),
+                        None => case.clone(),
+                    })
+                };
+                cases.iter().enumerate().map(part).collect()
+            }
+            TypeDef::Resource { .. } => Vec::new(),
+        }
+    }
+}
+
+/// A field of a record or a case of an enum, as Squire code.
+pub struct Part {
+    /// `x: Int`, `Circle(Float)`, or `Rect`, whose fields follow.
+    pub text: String,
+    /// The fields of a case that has named ones.
+    pub fields: Vec<String>,
+}
+
+impl Part {
+    /// It on one line.
+    pub fn text(&self) -> String {
+        match &self.fields[..] {
+            [] => self.text.clone(),
+            fields => format!("{} {{ {} }}", self.text, fields.join(", ")),
+        }
+    }
+}
+
+/// What a definition of `def` in Squire starts with: `record Item`.
+pub fn heading(def: &TypeDef) -> String {
+    let kind = match def {
+        TypeDef::Record { .. } => "record",
+        TypeDef::Enum { .. } => "enum",
+        TypeDef::Resource { .. } => "resource",
+    };
+    format!("{kind} {}", def.name())
 }
 
 /// The most bytes a Stream that crosses reads or writes at a time.

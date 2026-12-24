@@ -189,7 +189,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - See that a function is pure when a closure of its changes only what the function made and passes to it, as in `xs.iter().reduce(StrBuilder(), fn(b, x) { b.push(x); b })`. It counts as not pure now.
 - See what a function in a global `let` does. A call of one counts as not pure now, whatever it does.
 - Let `drop` count only where it can run. A function that makes a resource and gives it back counts as running its `drop`. `fn wrap<T>(own x: T) -> Option<T> { Some(x) }` counts as pure only if its arguments are, for the same reason.
-- Let `squire api` show an interface that a package uses as Squire calls it, such as `squire api squire:net/Egress`. It shows only Squire code now, so what an interface has is read from its WIT file.
+- Show in `squire api` what `use every` makes of an interface: its functions as methods of a provider, `providers()` and `provider_name()`. `squire api squire:block/BlockDevice` shows it only as a plain `use` line has it.
 - Make the tests of the checker in `lang/parser` quicker. Each one checks a small prelude first, which the interpreter takes most of a second for. Tests could share what a `lazy let` makes.
 - Make closures cheaper in compiled code. Wasmtime looks a function up in a table of its own each time a closure is made or called, which takes about 7% of `squire check`. A closure could hold the function's number in a table of the module instead, for `call_indirect`.
 - Name the functions of components, so that profiles and backtraces show more than numbers. Programs have a name section, but a world's component leaves it out: it would make its WebAssembly 10 to 20% larger. It could be an option of `squire-mkimage`.
