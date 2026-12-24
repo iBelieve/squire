@@ -1,0 +1,103 @@
+// Waiting until something is true, and locks.
+
+var ready = false
+var log: List<Str> = []
+
+fn say(line: Str) { log.push(line) }
+
+fn wait_for_ready(name: Str) {
+    await until(fn() { ready })
+    say("{name} goes on")
+}
+let _ = await at_once([
+    fn() { await wait_for_ready("a") },
+    fn() { await wait_for_ready("b") },
+    fn() {
+        await yield_now()
+        say("not yet")
+        await yield_now()
+        ready = true
+        say("ready")
+    }
+])
+print(log.join(", "))
+---
+// What is true already does not wait.
+var steps = 0
+let _ = await at_once([
+    fn() {
+        await until(fn() { steps == 0 })
+        steps += 1
+    },
+    fn() { print("steps: {steps}") }
+])
+---
+// Each goes on as soon as its own turn comes.
+var turn = 0
+var order: List<Int> = []
+fn take_turn(n: Int) {
+    await until(fn() { turn == n })
+    order.push(n)
+    turn += 1
+}
+let _ = await at_once([fn() { await take_turn(2) }, fn() { await take_turn(1) }, fn() { await take_turn(0) }])
+print(order)
+---
+// Nothing makes it true.
+await until(fn() { false })
+---
+var tries = 0
+let _ = await at_once([fn() { await until(fn() { false }) }, fn() { await until(fn() { tries += 1
+    false }) }])
+---
+class Account { var balance: Int }
+let account = Lock.new(Account { balance: 100 })
+fn withdraw(amount: Int) -> Result<Int, Str> {
+    await account.hold(fn(a) {
+        if a.balance < amount { return Err("only {a.balance} left") }
+        await yield_now()
+        a.balance -= amount
+        Ok(a.balance)
+    })
+}
+print(await at_once([fn() { await withdraw(80) }, fn() { await withdraw(80) }, fn() { await withdraw(20) }]))
+---
+// A lock keeps its place while its holder waits, whoever else runs.
+let lock = Lock.new("printer")
+fn use_it(name: Str) {
+    await lock.hold(fn(what) {
+        print("{name} has the {what}")
+        await yield_now()
+        await yield_now()
+        print("{name} is done")
+    })
+}
+let _ = await at_once([fn() { await use_it("a") }, fn() { await use_it("b") }, fn() { await use_it("c") }])
+---
+// One that fails ends the others that wait.
+let _ = await at_once([
+    fn() { await until(fn() { false }) },
+    fn() {
+        await yield_now()
+        assert(false, "stop")
+    }
+])
+---
+// A lock may be taken once the other is free.
+let left = Lock.new(1)
+let right = Lock.new(2)
+print(await left.hold(fn(n) { n }) + await right.hold(fn(n) { n }))
+---
+// Each gets it in the order it came, also from one that wants it again.
+let desk = Lock.new(0)
+var order: List<Str> = []
+fn visit(name: Str) {
+    for _ in 0..3 {
+        await desk.hold(fn(_n) {
+            order.push(name)
+            await yield_now()
+        })
+    }
+}
+let _ = await at_once([fn() { await visit("a") }, fn() { await visit("b") }])
+print(order)
