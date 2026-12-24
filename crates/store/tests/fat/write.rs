@@ -48,7 +48,8 @@ impl Model {
                     self.names.insert(name, (self.now, Some(Vec::new())));
                 }
             }
-            "rename" => {
+            "rename" | "replace" => {
+                self.names.remove(parts[2]);
                 let inside = format!("{path}/");
                 self.names = std::mem::take(&mut self.names)
                     .into_iter()
@@ -123,7 +124,7 @@ impl Model {
     fn some_change(&self, rng: &mut Rng) -> Option<String> {
         let most = [10, 3000, 100_000, 300_000][rng.below(4)];
         let (len, seed) = (rng.below(most), rng.below(256));
-        Some(match rng.below(20) {
+        Some(match rng.below(22) {
             0..=5 => format!("save|{}|{len}|{seed}", self.new_path(rng)),
             6..=9 => format!("save|{}|{len}|{seed}", self.some(rng, false)?),
             10..=11 => {
@@ -140,6 +141,13 @@ impl Model {
                 format!("remove|{folder}")
             }
             17..=18 => format!("rename|{}|{}", self.some(rng, false)?, self.new_path(rng)),
+            19..=20 => {
+                let (file, other) = (self.some(rng, false)?, self.some(rng, false)?);
+                if file == other {
+                    return None;
+                }
+                format!("replace|{file}|{other}")
+            }
             _ => {
                 let folder = self.some(rng, true)?;
                 let to = self.new_path(rng);
@@ -308,6 +316,8 @@ fn it_changes_what_mtools_wrote() {
             "remove|/many/a file, number 77",
             "rename|/a folder/b|/many/moved",
             "rename|/upper.txt|/Upper.txt",
+            "save|/other|70000|4",
+            "replace|/other|/SMALL.TXT",
             "save|/many/moved/c/new|10|1",
         ]
         .map(String::from);
@@ -331,7 +341,7 @@ fn it_changes_what_mtools_wrote() {
             .collect();
         let line =
             |name: &str, data: &[u8]| format!("{name} File 1500000000  {} {:016x}", data.len(), sum(data));
-        wanted.push(line("/small.txt", &bytes(70000, 3)));
+        wanted.push(line("/small.txt", &bytes(70000, 4)));
         wanted.push(line("/many/moved/C/new", &bytes(10, 1)));
         wanted.sort();
         assert_lines(&walk(&machine.data, what), &wanted, what);
@@ -423,6 +433,26 @@ fn a_crash_leaves_the_old_file_or_the_new_one_on_fat16() {
 #[test]
 fn a_crash_leaves_the_old_file_or_the_new_one_on_fat32() {
     crash("fat-crash-32", &FAT32, &script(32, 60), 2);
+}
+
+/// A file that takes another's place, and a folder an empty one's.
+#[test]
+fn a_crash_while_replacing_leaves_both_or_the_new_one() {
+    let lines = [
+        "time|1000000000",
+        "folder|/a",
+        "folder|/b",
+        "save|/a/x|40000|1",
+        "save|/y|20000|2",
+        "replace|/y|/a/x",
+        "save|/a/z|300|3",
+        "replace|/a/z|/a/x",
+        "replace|/a|/b",
+    ]
+    .map(String::from);
+    for kind in &KINDS {
+        crash_after("fat-crash-replace", kind, &lines, 5, 8);
+    }
 }
 
 /// Each file takes 6 slots, and a cluster has 32.
@@ -593,13 +623,18 @@ impl Tools {
     fn check_crashed(&self, disk: Vec<u8>, before: &Model, after: &Model, line: &str, what: &str) {
         let disk = Arc::new(disk);
         let found = walk(&disk, what);
-        let (before, after) = (before.lines(), after.lines());
-        // A rename can leave both names.
-        let renamed = line.starts_with("rename");
+        // A rename can leave both names, of which the new one leads to what
+        // moved already.
+        let renamed = line.starts_with("rename") || line.starts_with("replace");
+        let mut kept = before.clone();
+        if renamed {
+            kept.names.remove(line.rsplit('|').next().unwrap());
+        }
+        let (before, kept, after) = (before.lines(), kept.lines(), after.lines());
         let both = renamed
             && found != before
             && found != after
-            && before.iter().chain(&after).all(|line| found.contains(line));
+            && kept.iter().chain(&after).all(|line| found.contains(line));
         assert!(
             found == before || found == after || both,
             "{what}: {found:#?} is neither {before:#?} nor {after:#?}"
@@ -620,7 +655,7 @@ impl Tools {
         let mut machine = Machine::on(&disk);
         let more = ["change", "save|/after|3000|1"];
         let result = run(&mut machine, &more, what);
-        if line.starts_with("rename") {
+        if renamed {
             assert!(!both || result.is_err(), "{what}");
         } else {
             assert_eq!(result, Ok(()), "{what}");

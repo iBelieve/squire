@@ -191,6 +191,54 @@ interface zones {
   app: func(name: string) -> result<folder, string>;
 }
 
+/// The volumes: file systems of other kinds than the store's own, on the
+/// partitions of a disk that are not Squire's, such as one with FAT that other
+/// computers read. Each component that knows a kind of file system provides
+/// those of that kind. Their files have no versions, no labels but "private",
+/// and are gone once they are removed.
+///
+/// Whoever holds this holds all that is on them, so the graph gives it only to
+/// trusted components, like `Zones`.
+interface volumes {
+  use files.{folder};
+
+  record volume-info {
+    /// What it is called, the same for as long as the disk's partitions
+    /// are: "fat2", for the second partition.
+    id: string,
+    /// The name that its users gave it; "" if none did.
+    name: string,
+    /// Its size in bytes.
+    size: u64,
+    state: volume-state,
+  }
+
+  /// What can be done with a volume.
+  variant volume-state {
+    ready,
+    /// It can only be read.
+    read-only(volume-state-read-only),
+    /// It says that it is of this kind, and it cannot be read.
+    unreadable(volume-state-unreadable),
+  }
+
+  /// The fields of `volume-state`'s `read-only`.
+  record volume-state-read-only {
+    why: string,
+  }
+
+  /// The fields of `volume-state`'s `unreadable`.
+  record volume-state-unreadable {
+    why: string,
+  }
+
+  /// Those that are there now.
+  %list: func() -> result<list<volume-info>, string>;
+
+  /// The folder everything on the volume `id` is in.
+  open: func(id: string) -> result<folder, string>;
+}
+
 /// Compiled components, kept across reboots. The kernel links its compile
 /// cache to this (init's `keep-compiled`); the kernel signs what it puts here
 /// and checks what it gets back, so the store and the block driver can lose

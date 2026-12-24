@@ -54,9 +54,37 @@ pub fn cut(text: Str, width: Int) -> Str
     out.to_str()
 }
 
-/// The words of `line`: what is between its spaces.
-pub fn words(line: Str) -> List<Str> {
-    line.split(" ").iter().filter(fn(word) { word != "" }).to_list()
+/// The words of `line`: what is between its spaces. Those between two `"` are
+/// part of a word, and `\"` stands for a `"` of its own.
+pub fn words(line: Str) -> Result<List<Str>, Str> {
+    var words = []
+    // The word so far, if there is one: `""` is one too.
+    var word = None
+    var is_quoted = false
+    for (i, part) in line.split("\\\"").iter().enumerate() {
+        if i > 0 {
+            word = Some(word.unwrap_or("") + "\"")
+        }
+        for (j, piece) in part.split("\"").iter().enumerate() {
+            if j > 0 {
+                is_quoted = !is_quoted
+                word = Some(word.unwrap_or(""))
+            }
+            for (k, text) in (if is_quoted { [piece] } else { piece.split(" ") }).iter().enumerate() {
+                if k > 0 {
+                    if let Some(whole) = take(word) { words.push(whole) }
+                }
+                if text != "" {
+                    word = Some(word.unwrap_or("") + text)
+                }
+            }
+        }
+    }
+    if is_quoted {
+        return Err("a \" has no other one after it")
+    }
+    if let Some(whole) = word { words.push(whole) }
+    Ok(words)
 }
 
 /// `text`, with spaces after it if it is shorter than `width` characters.
@@ -95,8 +123,11 @@ test "cut counts characters, not bytes" {
 }
 
 test "words are what is between spaces" {
-    assert_eq(words("  todo add  milk "), ["todo", "add", "milk"])
-    assert_eq(words(" "), [])
+    assert_eq(words("  todo add  milk "), Ok(["todo", "add", "milk"]))
+    assert_eq(words(" "), Ok([]))
+    assert_eq(words(r#"cat "a b" fat2:"c  d"/e "" f"#), Ok(["cat", "a b", "fat2:c  d/e", "", "f"]))
+    assert_eq(words(r#"echo \"a b\" "\"" c\d"#), Ok(["echo", "\"a", "b\"", "\"", r"c\d"]))
+    assert_eq(words(r#"cat "a b"#), Err("a \" has no other one after it"))
 }
 
 test "padding fills up to a width, and never cuts" {

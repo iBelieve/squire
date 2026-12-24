@@ -138,6 +138,7 @@ fn make(volume: Volume<Device>, line: Str) -> Result<Nil, Str> {
         "folder" => volume.create_folder(path)?,
         "remove" => volume.remove(path)?,
         "rename" => volume.rename(path, new_path: parts[2])?,
+        "replace" => volume.rename(path, new_path: parts[2], replace: true)?,
         // COUNT files, with NAME before their number: COUNT|NAME
         "files" => {
             for i in 0..parts[2].parse_int()? {

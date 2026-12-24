@@ -1,0 +1,66 @@
+// Reading and saving files of a volume, whole or a part at a time.
+use @/volumes/{Place, Slice}
+use fat/{Entry, MAX_READ, Volume}
+
+/// How many bytes of a file are read at a time.
+const PART = 65536
+
+/// All of `file`, at most 1 MiB.
+pub fn read_whole(volume: Volume<Slice>, file: Entry) -> Result<Bytes, Str> {
+    if file.size > MAX_READ {
+        return Err("the file has {file.size} bytes, and only {MAX_READ} can be read at once")
+    }
+    volume.read(file, start: 0, count: file.size)
+}
+
+/// All of `file`, the one at `place`, a part at a time. Others can change the
+/// volume between two parts: once another file is there, this ends with an
+/// error, as what the old one had can be anything by then.
+pub fn streamed(volume: Volume<Slice>, place: Place, file: Entry) -> Stream<Bytes, Str> {
+    var at = 0
+    while at < file.size {
+        if volume.find(place.path)? != Some(file) {
+            Err("the file changed while it was read")?
+        }
+        let part = volume.read(file, start: at, count: PART)?
+        if part.len() == 0 {
+            Err("the file ends before its end")?
+        }
+        at += part.len()
+        yield part
+        await yield_now()
+    }
+}
+
+/// Make `data` the contents of the file at `place`.
+pub fn save_all(volume: Volume<Slice>, place: Place, data: Bytes) -> Result<Nil, Str> {
+    check_place(volume, place)?
+    volume.save(place.path, data)
+}
+
+/// Make what comes from `data` the contents of the file at `place`, once all
+/// of it has come: if it ends with an error, nothing changes.
+pub fn save_stream(volume: Volume<Slice>, place: Place, own data: Stream<Bytes, Str>) -> Result<Nil, Str> {
+    // It fails before all of `data` came if it can't be saved.
+    check_place(volume, place)?
+    let file = volume.new_file()?
+    for await part in data {
+        match part {
+            // (After an error it is discarded.)
+            Ok(more) => file.add(more)?,
+            Err(why) => {
+                file.discard()?
+                return Err(why)
+            }
+        }
+    }
+    file.save(place.path)
+}
+
+/// Whether a file can be saved at `place`.
+fn check_place(volume: Volume<Slice>, place: Place) -> Result<Nil, Str> {
+    match volume.find(place.path)? {
+        Some(entry) if entry.kind == .Folder => Err("{place.path} is a folder"),
+        _ => Ok(nil),
+    }
+}

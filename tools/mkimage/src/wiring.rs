@@ -278,8 +278,8 @@ struct Import {
     /// The interface's full name; after [`EVERY`], if the import takes every
     /// provider of it.
     interface: String,
-    /// The interfaces that the component takes every provider of, if they are
-    /// this one or have types from it.
+    /// The other imports that have types from this one, by their interface, as
+    /// above.
     types_of: Vec<String>,
     /// The device it is for.
     external_id: Option<String>,
@@ -327,20 +327,18 @@ impl Component {
             exports: Vec::new(),
             runs: false,
         };
-        // The interfaces that each import with every provider has types from.
+        // The interfaces that each import has types from.
         let mut types_of: BTreeMap<_, BTreeSet<String>> = BTreeMap::new();
         for item in world.imports.values() {
-            if let WorldItem::Interface {
-                id,
-                external_id: Some(every),
-                ..
-            } = item
-                && let Some(every) = every.strip_prefix(EVERY)
-            {
+            if let WorldItem::Interface { id, external_id, .. } = item {
+                let user = match external_id {
+                    Some(every) if every.starts_with(EVERY) => every.clone(),
+                    _ => resolve.id_of(*id).unwrap_or_default(),
+                };
                 let mut todo = vec![*id];
                 while let Some(id) = todo.pop() {
                     for from in resolve.interface_direct_deps(id) {
-                        types_of.entry(from).or_default().insert(every.to_string());
+                        types_of.entry(from).or_default().insert(user.clone());
                         todo.push(from);
                     }
                 }
@@ -894,23 +892,36 @@ impl<'a> Linker<'a> {
 
         if let Some(interface) = interface.strip_prefix(EVERY) {
             let each = self.each(place, interface);
-            return self.every(place, interface, each, user).map(Some);
+            let each = self.started(place, interface, &each, user)?;
+            return Ok(Some(every(&each)));
         }
-        if !import.types_of.is_empty() {
-            let mut each: Vec<Place> = Vec::new();
-            for every in &import.types_of {
-                for provider in self.each(place, every) {
-                    if !each.contains(&provider) {
-                        each.push(provider);
-                    }
+        // What another import has types from comes with it, from whoever
+        // provides that.
+        let mut with: Vec<Place> = Vec::new();
+        let mut takes_every = false;
+        for other in &import.types_of {
+            let (other, is_every) = match other.strip_prefix(EVERY) {
+                Some(other) => (other, true),
+                None => (other.as_str(), false),
+            };
+            takes_every |= is_every;
+            for provider in self.each(place, other) {
+                if !with.contains(&provider) {
+                    with.push(provider);
                 }
             }
-            // With none, it can still have the types from the one that
-            // another import has them from.
-            let is_alone = each.is_empty() && self.each(place, interface).len() == 1;
-            let export = |p: &Place| self.component(*p).exports.iter().any(|e| e == interface);
-            if !is_alone && each.iter().all(export) {
-                return self.every(place, interface, each, user).map(Some);
+        }
+        let export = |p: &Place| self.component(*p).exports.iter().any(|e| e == interface);
+        if with.iter().all(export) {
+            if takes_every && (!with.is_empty() || self.each(place, interface).len() != 1) {
+                let each = self.started(place, interface, &with, user)?;
+                return Ok(Some(every(&each)));
+            }
+            if let [_] = with[..]
+                && !import.optional
+            {
+                let each = self.started(place, interface, &with, user)?;
+                return Ok(Some(format!(".Instance({})", quoted(&each[0]))));
             }
         }
 
@@ -987,11 +998,17 @@ impl<'a> Linker<'a> {
         providers.filter(|&provider| provider != place).collect()
     }
 
-    /// A link to `interface` of `each` of these providers, started, for the
-    /// component at `place`.
-    fn every(&mut self, place: Place, interface: &str, each: Vec<Place>, user: &[usize]) -> Result<String> {
+    /// The instances of `each` of these providers of `interface`, by name, for
+    /// the component at `place`.
+    fn started(
+        &mut self,
+        place: Place,
+        interface: &str,
+        each: &[Place],
+        user: &[usize],
+    ) -> Result<Vec<String>> {
         let mut names = Vec::new();
-        for provider in each {
+        for &provider in each {
             let inside = provider.service == place.service;
             let provided = self.services[provider.service].provides.iter();
             let restricted = provided
@@ -1001,9 +1018,9 @@ impl<'a> Linker<'a> {
                 self.check_given(place, user[0], interface)?;
             }
             let user = if inside { same_client(user) } else { user };
-            names.push(quoted(&self.provided(provider, user)?));
+            names.push(self.provided(provider, user)?);
         }
-        Ok(format!(".Every([{}])", names.join(", ")))
+        Ok(names)
     }
 
     /// The instance at `provider`, as a link names it.
@@ -1069,6 +1086,12 @@ impl<'a> Linker<'a> {
     }
 }
 
+/// A link to every one of the instances `names`.
+fn every(names: &[String]) -> String {
+    let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
+    format!(".Every([{}])", names.join(", "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1091,7 +1114,7 @@ mod tests {
                     let (import, optional) = (path.unwrap_or(import), path.is_some());
                     let mut parts = import.split(" with ");
                     let import = parts.next().unwrap();
-                    let types_of = parts.map(|part| part.trim_start_matches(EVERY).to_string());
+                    let types_of = parts.map(ToString::to_string);
                     let types_of = types_of.collect();
                     let (interface, id) = match import.split_once(" for ") {
                         Some((interface, id)) => (interface, Some(id.to_string())),
@@ -1388,6 +1411,25 @@ instance shell {
         assert_eq!(
             files_link(&services, "start shell"),
             r#"link files { from: .Every(["fat", "tar"]) }"#
+        );
+
+        // One that all of another's come from as well.
+
+        let both = format!("{files} with {ZONES}");
+        let services = [
+            system("fat", "provide Volumes", &[VOLUMES, FILES]),
+            system("store", "provide Zones", &[ZONES, FILES]),
+            app("shell", &[&volumes, ZONES, &both]),
+            app("clock", &[ZONES, &format!("{FILES} with {ZONES}")]),
+        ];
+        assert_eq!(
+            files_link(&services, "start clock\nstart shell"),
+            r#"link files { from: .Every(["fat", "store"]) }"#
+        );
+        let clock = graph(&services, "start clock").unwrap();
+        assert!(
+            clock.contains(r#"link files { from: .Instance("store") }"#),
+            "{clock}"
         );
 
         // With no volumes, there can still be files.

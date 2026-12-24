@@ -53,6 +53,7 @@ You need:
 - [rustup](https://rustup.rs), which installs the right toolchain from `rust-toolchain.toml`
 - QEMU (`brew install qemu` or `apt install qemu-system-arm`)
 - e2fsprogs, for making disks (`brew install e2fsprogs`; most Linux systems have it)
+- For the QEMU test, also mtools, dosfstools and `sfdisk` (`brew install mtools dosfstools util-linux`), for a FAT volume on its disk
 - [Node.js](https://nodejs.org), for the TypeScript apps
 
 The first build also builds the JavaScript engine from source, which takes several minutes.

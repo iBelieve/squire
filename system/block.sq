@@ -23,3 +23,37 @@ interface BlockDevice {
     /// Make every write so far durable.
     fn flush() -> Result<Nil, Str>
 }
+
+/// The partitions of the disk but Squire's own, for the components that know
+/// other file systems. Whoever holds this can read and change all that other
+/// systems keep on the disk.
+interface Partitions {
+    record Partition {
+        /// Its place in the disk's table, from 1, by which it is called.
+        number: U32,
+        /// Its size, in sectors of 512 bytes.
+        sectors: U64,
+        /// What the table says it is for: a GUID in lowercase, or in a table of
+        /// the older kind (MBR) a number, such as "0x0c".
+        kind: Str,
+        /// The name the table has for it; "" if it has none.
+        name: Str,
+    }
+
+    /// Those there are, as the disk's table has them now.
+    fn list() -> Result<List<Partition>, Str>
+
+    /// Whether the disk refuses writes.
+    fn read_only() -> Result<Bool, Str>
+
+    /// `count` sectors from sector `sector` of the partition `number`: 1 to
+    /// 128 (64 KiB).
+    fn read(number: U32, sector: U64, count: U32) -> Result<Bytes, Str>
+
+    /// Write `data`, whole sectors (at most 128), at sector `sector` of the
+    /// partition `number`. It may sit in the disk's cache until `flush`.
+    fn write(number: U32, sector: U64, data: Bytes) -> Result<Nil, Str>
+
+    /// Make every write so far durable.
+    fn flush() -> Result<Nil, Str>
+}

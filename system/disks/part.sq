@@ -1,17 +1,28 @@
 // Which partition of a disk is Squire's.
-use disk/{Disk, Part, SECTOR, SQUIRE, crc32, partitions}
+use disk/{Disk, Part, Partition, SECTOR, SQUIRE, crc32, partitions}
 
 /// The partition of `disk` that is Squire's own. The others can be
 /// somebody's files, so this is one that says it is Squire's, never one that
 /// only looks unused, and an error if there is none or there are two.
 pub fn squire_part<D: Disk>(disk: D) -> Result<Part<D>, Str> {
-    let all = partitions(disk)?
-    let squire = all.iter().filter(fn(one) { one.kind == .Gpt(SQUIRE) }).to_list()
+    let squire = partitions(disk)?.iter().filter(fn(one) { one.kind == .Gpt(SQUIRE) }).to_list()
     match squire.len() {
         0 => Err("the disk has no partition for Squire's files"),
         1 => Ok(Part(disk, squire[0])),
         _ => Err("the disk has {squire.len()} partitions for Squire's files, and only one can be used"),
     }
+}
+
+/// The partitions of `disk` that others than the store can have: none of
+/// Squire's, nor what an MBR has the logical ones in, which are listed too.
+pub fn other_partitions<D: Disk>(disk: D) -> Result<List<Partition>, Str> {
+    Ok(partitions(disk)?.iter().filter(fn(one) {
+        match one.kind {
+            .Gpt(kind) => kind != SQUIRE,
+            .Mbr(0x05 | 0x0f | 0x85) => false,
+            .Mbr(_) => true,
+        }
+    }).to_list())
 }
 
 /// A disk of 1000 sectors that only has its first three.
