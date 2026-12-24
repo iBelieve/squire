@@ -1,0 +1,32 @@
+// A tuple of what may be known and what may not.
+class In {
+  top: Int,
+  var n: Int,
+}
+fn In.up(self, x: Int) -> Result<Option<Int>, Str> { self.n += 1
+ if x > 4 { return Err("a") }
+ Ok(if x == 0 { None } else { Some(x) }) }
+class V {
+  inner: In,
+  most: Int,
+  var spot: (Int, Int, Int),
+  invariant inner.top == most && spot.1 >= 0
+}
+fn V.move(self, c: Int, index: Int) -> Result<Int, Str>
+    requires index >= 0
+{
+  let (first, at, cluster) = self.spot
+  let known = first == c && at <= index
+  var i = if known { at } else { 0 }
+  var here = if known { cluster } else { c }
+  if here < 2 { return Err("x") }
+  while i < index {
+    let Some(next) = self.inner.up(here)? else { return Err("y") }
+    here = next
+    i += 1
+  }
+  self.spot = (c, i, here)
+  Ok(here)
+}
+let v = V { inner: In { top: 5, n: 0 }, most: 5, spot: (1, 1, 1) }
+print(v.move(c: 4, index: 1))

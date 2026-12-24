@@ -2,7 +2,7 @@
 use @/messages/{Failure, failed}
 
 /// The most bytes of open files to keep.
-let MAX_HELD = 16 * 1024 * 1024
+const MAX_HELD = 16 * 1024 * 1024
 
 class Room { var held: Int, invariant 0 <= held && held <= MAX_HELD }
 

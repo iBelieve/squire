@@ -13,6 +13,10 @@ pub enum Ty {
     Str,
     /// A buffer of bytes, which can change.
     Bytes,
+    /// Sixteen bytes that code works on at once.
+    U8x16,
+    /// Which of sixteen bytes something holds for.
+    Mask16,
     /// `start..end`: a range of Ints.
     Range,
     List(Ty),
@@ -181,10 +185,6 @@ pub fn Ty.any(self, fits: fn(Ty) -> Bool) -> Bool {
     }
 }
 
-/// The type with every function's effect taken out (as never): what it is as
-/// data, since a function value is the same whether it suspends or not.
-pub fn Ty.erased(self) -> Ty { self.with(fn(part) { part.erased() }, effect: fn(_) { NEVER }) }
-
 /// The type with each type parameter replaced by its type in `args`.
 pub fn Ty.with_params(self, args: List<Ty>) -> Ty {
     match self {
@@ -216,9 +216,19 @@ pub fn Ty.key(self) -> Option<Str> {
     }
 }
 
+/// What comes before the type of a parameter: `sync ` for a function that cannot
+/// suspend.
+fn Ty.marker(self) -> Str { match self { .Fn { eff, .. } if eff == NEVER => "sync ", _ => "" } }
+
 /// The type as source text, with `names` for its type parameters.
-pub fn Ty.shown(self, names: List<Str> = []) -> Str {
-    let all = fn(types: List<Ty>) { types.iter().map(fn(ty) { ty.shown(names) }).to_list().join(", ") }
+pub fn Ty.shown(self, names: List<Str> = []) -> Str { self.written(names, param: "T", writer: "Writer") }
+
+/// Text that only this type has: a program can name a type `T0` or `Writer`.
+pub fn Ty.unique(self) -> Str { self.written([], param: "'", writer: "'writer") }
+
+/// `param` goes before the number of a type parameter that `names` has no name for.
+fn Ty.written(self, names: List<Str>, param: Str, writer: Str) -> Str {
+    let all = fn(types: List<Ty>) { types.iter().map(fn(ty) { ty.written(names, param, writer) }).to_list().join(", ") }
     match self {
         .Nil => "Nil",
         .Bool => "Bool",
@@ -227,15 +237,17 @@ pub fn Ty.shown(self, names: List<Str> = []) -> Str {
         .Char => "Char",
         .Str => "Str",
         .Bytes => "Bytes",
+        .U8x16 => "U8x16",
+        .Mask16 => "Mask16",
         .Range => "Range",
-        .Writer => "Writer",
-        .List(item) => "List<{item.shown(names)}>",
-        .Iter { item, .. } => "Iter<{item.shown(names)}>",
+        .Writer => writer,
+        .List(item) => "List<{item.written(names, param, writer)}>",
+        .Iter { item, .. } => "Iter<{item.written(names, param, writer)}>",
         .Tuple(parts) => "({all(parts)})",
-        .Fn { params, ret, .. } => "fn({all(params)}){if ret == .Nil { "" } else { " -> {ret.shown(names)}" }}",
+        .Fn { params, ret, .. } => "fn({params.iter().map(fn(ty) { "{ty.marker()}{ty.written(names, param, writer)}" }).to_list().join(", ")}){if ret == .Nil { "" } else { " -> {ret.written(names, param, writer)}" }}",
         .Named { name, args } => if args.len() == 0 { name } else { "{name}<{all(args)}>" },
         .Var(_) => "_",
-        .Param(i) => names.get(i).unwrap_or("T{i}"),
+        .Param(i) => names.get(i).unwrap_or("{param}{i}"),
     }
 }
 
@@ -286,7 +298,7 @@ pub fn Scheme.shown(self) -> Str {
 
 test "types print as source" {
     let int_test = function([INT], ret: .Bool)
-    assert_eq(function([.List(INT), int_test], ret: .Nil).shown(), "fn(List<Int>, fn(Int) -> Bool)")
+    assert_eq(function([.List(INT), int_test], ret: .Nil).shown(), "fn(List<Int>, sync fn(Int) -> Bool)")
     let first = Scheme { params: ["T"], bounds: [[]], ty: function([.List(.Param(0))], ret: .Param(0)), effects: 0 }
     assert_eq(first.shown(), "fn<T>(List<T>) -> T")
     let two = function([.Param(0), .Param(1)], ret: .Str)
@@ -296,8 +308,8 @@ test "types print as source" {
     let items = Ty.Iter { item: .Range, eff: .Suspends }
     assert_eq(mono(.Fn { params: [], ret: items, eff: .Suspends }).shown(), "fn() -> Iter<Range>, its items suspend")
     assert_eq(result(ok: option(INT), err: .Str).shown(), "Result<Option<Int>, Str>")
-    let rest = Ty.Tuple([.Nil, .Bool, .Integer(.U8), .Float, .Char, .Bytes, .Writer, .Var(3)])
-    assert_eq(rest.shown(), "(Nil, Bool, U8, Float, Char, Bytes, Writer, _)")
+    let rest = Ty.Tuple([.Nil, .Bool, .Integer(.U8), .Float, .Char, .Bytes, .U8x16, .Mask16, .Writer, .Var(3)])
+    assert_eq(rest.shown(), "(Nil, Bool, U8, Float, Char, Bytes, U8x16, Mask16, Writer, _)")
 }
 
 test "widths hold their numbers" {
@@ -325,8 +337,8 @@ test "what types hold" {
     assert(Ty.Named { name: "Box", args: [] }.is_simple(), "a record with no type parameters")
     assert_eq((Ty.List(INT).key(), INT.key(), option(INT).key(), of.key()), (Some("List"), Some("Int"), Some("Option"), None))
     assert_eq(Ty.Iter { item: INT, eff: NEVER }.key(), Some("Iter"))
-    let waits = Ty.List(.Iter { item: .Fn { params: [], ret: .Nil, eff: .Suspends }, eff: .Node(2) })
-    assert_eq(waits.erased(), .List(.Iter { item: function([], ret: .Nil), eff: NEVER }))
+    let takes = function([.Fn { params: [], ret: .Nil, eff: .Suspends }, function([], ret: .Nil)], ret: .Nil)
+    assert_eq(takes.shown(), "fn(fn(), sync fn())")
     assert_eq(of.with_params([.Nil, .Str]).shown(), "fn(Box<Str>) -> (_, Nil)")
     let scheme = Scheme { params: ["T"], bounds: [["Show"]], ty: of, effects: 0 }
     assert_eq((scheme.mentions("Show"), scheme.mentions("Box"), scheme.mentions("T")), (true, true, false))

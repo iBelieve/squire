@@ -10,11 +10,14 @@ use @/orphans/is_sound_list
 
 /// The checksum of nothing. (Unlike elsewhere, a finished one is not
 /// inverted, so another can go on from it.)
-pub let NOTHING = u32(0xffff_ffff)
+pub const NOTHING = u32(0xffff_ffff)
 
 /// What each of 8 bytes adds to the checksum of the bytes after them: 256
 /// numbers for the last of the 8, then as many for the one before it, ...
-let TABLES: List<U32> = tables()
+/// Worked out as the program is built.
+const TABLES: List<U32> = tables()
+// The check value of CRC-32C, which goes through the 8 bytes at a time.
+comptime assert(!crc32c(NOTHING, bytes("123456789")) == 0xe306_9283, "CRC-32C of 123456789")
 
 fn tables() -> List<U32> {
     var all = []

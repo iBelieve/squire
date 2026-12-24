@@ -1,7 +1,7 @@
 // Where a client says something is.
 
 /// The zones there are.
-pub let ZONES = ["system", "user"]
+pub const ZONES = ["system", "user"]
 
 pub record Path {
     /// The names in it, from the top: the first is a zone.

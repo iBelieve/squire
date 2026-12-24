@@ -183,8 +183,8 @@ pub struct Claim {
     /// The virtio device, once its driver started it. Dropped first, which
     /// resets the device before its memory goes back.
     pub(crate) session: Option<Session>,
-    /// Whether a `wait-up-to` for it is under way.
-    pub(crate) waiting: Arc<AtomicBool>,
+    /// What the waits for it share.
+    pub(crate) heard: Arc<crate::virtio::Heard>,
 }
 
 impl Claim {
@@ -204,7 +204,7 @@ impl Claim {
             device,
             platform,
             session: None,
-            waiting: Arc::default(),
+            heard: Arc::default(),
         })
     }
 }
@@ -418,6 +418,21 @@ mod tests {
         &IRQ,
     );
 
+    static LISTENED_IO: FakeIo = FakeIo {
+        masked: AtomicU32::new(1),
+    };
+    static LISTENED_IRQ: Signal = Signal::new();
+    static LISTENED: Device = Device::new(
+        "listened",
+        &[],
+        Kind::Registers {
+            registers: &[],
+            io: &LISTENED_IO,
+        },
+        &LISTENED_IO,
+        &LISTENED_IRQ,
+    );
+
     #[test]
     fn a_device_has_one_driver_at_a_time() {
         let claim = Claim::new(&DEVICE, &NoPlatform).unwrap();
@@ -433,6 +448,46 @@ mod tests {
         assert_eq!(IO.masked.load(Ordering::Relaxed), 1);
         assert!(!IRQ.is_raised());
         drop(Claim::new(&DEVICE, &NoPlatform).unwrap());
+    }
+
+    #[test]
+    fn an_interrupt_ends_every_wait_for_the_device() {
+        use crate::virtio::Listening;
+        use core::future::Future;
+        use core::task::{Context, Waker};
+        let mut cx = Context::from_waker(Waker::noop());
+        let is_masked = || LISTENED_IO.masked.load(Ordering::Relaxed) == 1;
+        let raised = || {
+            core::future::poll_fn(|_| match LISTENED_IRQ.take() {
+                true => core::task::Poll::Ready(()),
+                false => core::task::Poll::Pending,
+            })
+        };
+        let heard = alloc::sync::Arc::default();
+        let (one, two) = (
+            Listening::start(&LISTENED, alloc::sync::Arc::clone(&heard)),
+            Listening::start(&LISTENED, heard),
+        );
+        {
+            let mut first = core::pin::pin!(one.interrupt(raised()));
+            let mut second = core::pin::pin!(two.interrupt(raised()));
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            assert!(second.as_mut().poll(&mut cx).is_pending());
+            assert!(!is_masked());
+            LISTENED_IRQ.raise();
+            // The first lowers the signal, and the second has heard it as well.
+            assert!(first.as_mut().poll(&mut cx).is_ready());
+            assert!(!LISTENED_IRQ.is_raised());
+            assert!(second.as_mut().poll(&mut cx).is_ready());
+            // The next wait is for the next interrupt.
+            let mut next = core::pin::pin!(two.interrupt(raised()));
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+        }
+        // The line stays unmasked until nobody listens.
+        drop(one);
+        assert!(!is_masked());
+        drop(two);
+        assert!(is_masked());
     }
 
     #[test]

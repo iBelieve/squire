@@ -30,7 +30,7 @@ pub fn Item.line(self, now: Int) -> Str {
     "{kind} 1 squire squire {size} {pad_end(date, 12)} {self.name}"
 }
 
-let MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 /// The date `seconds` after the start of 1970, in UTC, as `ls -l` shows it at
 /// the time `now`: with the time of day (`Dec 23 09:46`), or with the year

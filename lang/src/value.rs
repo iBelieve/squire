@@ -45,6 +45,10 @@ pub enum Value {
     Str(Rc<str>),
     /// Bytes are shared and can change, like lists.
     Bytes(Rc<RefCell<Rc<Vec<u8>>>>),
+    /// Sixteen bytes, which do not change.
+    U8x16(Rc<[u8; 16]>),
+    /// Which of sixteen bytes something holds for: the first is the lowest bit.
+    Mask16(u16),
     /// Lists are shared and can change: `let b = a` makes `b` the same list.
     List(Rc<List>),
     /// `start..end`, end excluded.
@@ -530,6 +534,15 @@ impl Value {
                 }
                 out.push_str("])");
             }
+            Value::U8x16(bytes) => {
+                out.push_str("u8x16([");
+                for (i, byte) in bytes.iter().enumerate() {
+                    _ = write!(out, "{}0x{byte:02x}", if i > 0 { ", " } else { "" });
+                }
+                out.push_str("])");
+            }
+            // The first byte's comes first.
+            Value::Mask16(bits) => _ = write!(out, "mask16({:016b})", bits.reverse_bits()),
             Value::Char(c) => out.push_str(&quote_char(*c)),
             Value::Str(s) => out.push_str(&quote(s)),
             Value::List(items) => {
@@ -690,7 +703,12 @@ struct Entries {
     keys: Rc<List>,
     values: Rc<List>,
     table: Rc<List>,
+    tree: Rc<List>,
 }
+
+/// How many places of a Map's table a search looks at, before the tree
+/// (as the prelude's `Map.search` and `Map.place`).
+const MAX_PROBES: i64 = 64;
 
 impl Entries {
     fn of(object: &Object) -> Option<Entries> {
@@ -715,6 +733,7 @@ impl Entries {
             keys: list("keys")?,
             values: list("values")?,
             table: list("table")?,
+            tree: list("tree")?,
         })
     }
 
@@ -759,27 +778,111 @@ impl Entries {
         Ok(true)
     }
 
-    /// The number of the entry with the key `key`, whose hash is `hash`
-    /// (the prelude's `Map.entry_of`).
+    /// The number of the entry with the key `key` (the prelude's
+    /// `Map.search`). `code` is its hash, or 0 if that is not worked out.
     fn find<E>(
         &self,
         key: &Value,
-        hash: i64,
+        code: i64,
         depth: u32,
         lists: u32,
         comparing: &mut Comparing<E>,
     ) -> Result<Option<usize>, Stopped<E>> {
         let table = self.table.borrow();
-        let mut at = hash as usize & (table.len() - 1);
-        while let Value::Int(number @ 1..) = table[at] {
+        if table.is_empty() {
+            for i in self.numbers() {
+                if equal_at(key, &self.keys.borrow()[i], depth, lists, comparing)? {
+                    return Ok(Some(i));
+                }
+            }
+            return Ok(None);
+        }
+        let code = match code {
+            // The limit on work is for comparing: compiled programs hash the
+            // key too, and have no limit.
+            0 => hash(key, &mut 0).map_err(|_| Stopped::TooMuch("a key is too big to hash"))? & i64::MAX,
+            code => code,
+        };
+        let mask = table.len() as i64 - 1;
+        let mut at = code & mask;
+        for step in 1..=MAX_PROBES {
+            let number = int_at(&table, at);
+            if number == 0 {
+                return Ok(None);
+            }
             let i = number as usize - 1;
-            if self.hash(i) == hash && equal_at(key, &self.keys.borrow()[i], depth, lists, comparing)? {
+            if self.hash(i) == code && equal_at(key, &self.keys.borrow()[i], depth, lists, comparing)? {
                 return Ok(Some(i));
             }
-            at = (at + 1) & (table.len() - 1);
+            at = (at + step) & mask;
+        }
+        let tree = self.tree.borrow();
+        let node = |number: usize| int_at(&tree, number as i64);
+        let mut number = node(0) as usize;
+        while number != 0 {
+            let i = number - 1;
+            let order = compare(key, &self.keys.borrow()[i], Floats::Placed, comparing.work);
+            number = match order {
+                Some(Ordering::Less) => (node(number) & BEFORE) as usize,
+                Some(Ordering::Equal) if self.hash(i) >= 0 => return Ok(Some(i)),
+                _ => (node(number) >> 20 & BEFORE) as usize,
+            };
         }
         Ok(None)
     }
+}
+
+/// Item `i` of a Map's list of Ints, or 0 past its end.
+fn int_at(list: &[Value], i: i64) -> i64 {
+    match list.get(i as usize) {
+        Some(Value::Int(n)) => *n,
+        _ => 0,
+    }
+}
+
+/// Put entry `number` in a Map's tree at the end of `path` (the prelude's
+/// `Map.search` and `Map.place`). Compiled programs do it as `$graft` in
+/// rt.wat, which says how the tree stays balanced.
+pub fn graft(tree: &mut [Value], path: i64, number: i64) {
+    let top = int_at(tree, 0);
+    tree[0] = Value::Int(graft_at(tree, top, path, number));
+}
+
+/// A Map's tree node is `before | after << 20 | level << 40`.
+const BEFORE: i64 = 0xfffff;
+const AFTER: i64 = BEFORE << 20;
+
+fn graft_at(tree: &mut [Value], mut top: i64, path: i64, number: i64) -> i64 {
+    if top == 0 {
+        tree[number as usize] = Value::Int(1 << 40);
+        return number;
+    }
+    let mut node = int_at(tree, top);
+    let level = node >> 40;
+    if path & 1 == 0 {
+        let next = graft_at(tree, node & BEFORE, path >> 1, number);
+        node = node & !BEFORE | next;
+        let other = int_at(tree, next);
+        if other >> 40 == level {
+            // The one before it is level with it, so goes on top of it.
+            tree[top as usize] = Value::Int(node & !BEFORE | other >> 20 & BEFORE);
+            node = other & !AFTER | top << 20;
+            top = next;
+        }
+    } else {
+        let next = graft_at(tree, node >> 20 & BEFORE, path >> 1, number);
+        node = node & !AFTER | next << 20;
+    }
+    let next = node >> 20 & BEFORE;
+    let other = int_at(tree, next);
+    if int_at(tree, other >> 20 & BEFORE) >> 40 == level {
+        // Of three level in a row, the middle one goes on top, a level up.
+        tree[top as usize] = Value::Int(node & !AFTER | (other & BEFORE) << 20);
+        tree[next as usize] = Value::Int((other & !BEFORE | top) + (1 << 40));
+        return next;
+    }
+    tree[top as usize] = Value::Int(node);
+    top
 }
 
 /// Mix `part` into the hash `hash`, so that each bit of it changes about
@@ -849,7 +952,9 @@ fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64
         | Value::Iter(_)
         | Value::Writer(_)
         | Value::List(_)
-        | Value::Bytes(_) => {
+        | Value::Bytes(_)
+        | Value::U8x16(_)
+        | Value::Mask16(_) => {
             return Err("this value cannot be hashed".into());
         }
     })
@@ -865,9 +970,11 @@ pub enum Floats {
     Placed,
 }
 
-/// Which of two values of one type that has `Ord` comes first: of records
-/// and tuples, by the first field or part that differs. None if that is a
-/// NaN, as [`Floats::Numbers`]. It adds the values and bytes it looked at
+/// Which of two values of one type that has `Ord`, or is a Map's key, comes
+/// first: of records and tuples, by the first field or part that differs.
+/// None if that is a NaN, as [`Floats::Numbers`]. Cases go by name here and
+/// by place in compiled programs: only a Map orders them, and no program
+/// sees how. It adds the values and bytes it looked at
 /// to `work`.
 pub fn compare(a: &Value, b: &Value, floats: Floats, work: &mut usize) -> Option<Ordering> {
     *work += 1;
@@ -883,7 +990,14 @@ pub fn compare(a: &Value, b: &Value, floats: Floats, work: &mut usize) -> Option
     match (a, b) {
         (Value::Float(a), Value::Float(b)) if floats == Floats::Placed => Some(a.total_cmp(b)),
         (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
+        (Value::Nil, Value::Nil) => Some(Ordering::Equal),
+        (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
         (Value::Char(a), Value::Char(b)) => Some(a.cmp(b)),
+        (Value::Range(a, b), Value::Range(c, d)) => Some((a, b).cmp(&(c, d))),
+        (Value::Case(a, x), Value::Case(b, y)) => match a.cmp(b) {
+            Ordering::Equal => first(&mut x.iter().zip(y.iter()).map(|(x, y)| (x.value(), y.value()))),
+            order => Some(order),
+        },
         (Value::Str(a), Value::Str(b)) => {
             *work += a.len().min(b.len());
             Some(a.cmp(b))
@@ -952,6 +1066,8 @@ fn equal_at<E>(
             *comparing.work += a.len().min(b.len()) / 16;
             *a == *b
         }
+        (Value::U8x16(a), Value::U8x16(b)) => a == b,
+        (Value::Mask16(a), Value::Mask16(b)) => a == b,
         (Value::Float(a), Value::Float(b)) => a == b,
         (Value::Int(a), Value::Float(b)) | (Value::Float(b), Value::Int(a)) => *a as f64 == *b,
         (Value::Char(a), Value::Char(b)) => a == b,
@@ -1083,6 +1199,66 @@ mod tests {
         ]);
         assert_eq!(tuple.repr(), r#"(1, ("a", nil))"#);
         assert_eq!(same(&tuple, &tuple.clone()), Ok(true));
+    }
+
+    /// The tree of a Map whose keys collide holds together, and stays
+    /// shallow: a node's level is one above that of the one before it,
+    /// and at least that of the one after it, but above the next after.
+    #[test]
+    fn colliding_keys_make_a_balanced_tree() {
+        // Every key has the same hash.
+        let mut session = crate::session::Session::default();
+        for input in [
+            "var m: Map<(Int, Int), Int> = Map()",
+            "fn key(i: Int) -> (Int, Int) { (i, i.hash() ^ 5) }",
+            "for i in 0..700 { m[key(i * 37 % 700)] = i }",
+            "for i in 0..100 { let _ = m.remove(key(i * 5)); if i % 2 == 0 { m[key(i * 5)] = i } }",
+        ] {
+            let crate::session::Outcome::Done(lines) = session.eval(input) else {
+                panic!("it is complete")
+            };
+            assert!(lines.iter().all(|line| !line.contains("error")), "{lines:?}");
+        }
+        let globals = session.interp.globals.borrow();
+        let Value::Object(map) = &globals["m"] else {
+            panic!("m is a Map")
+        };
+        let map = Entries::of(map).unwrap();
+        assert_eq!(map.numbers().count(), 650);
+        let node = |number: usize| match map.tree.borrow()[number] {
+            Value::Int(node) => (
+                node as usize & 0xfffff,
+                (node >> 20) as usize & 0xfffff,
+                node >> 40,
+            ),
+            _ => unreachable!(),
+        };
+        // Its numbers in order, each checked.
+        let mut inside = Vec::new();
+        let root = node(0).0;
+        let mut parts = vec![(root, false)];
+        while let Some((number, open)) = parts.pop() {
+            if number == 0 {
+                continue;
+            }
+            if open {
+                inside.push(number);
+                continue;
+            }
+            let (before, after, level) = node(number);
+            let past = node(after).1;
+            assert_eq!(node(before).2, level - 1);
+            assert!(node(after).2 == level || node(after).2 == level - 1);
+            assert!(node(past).2 < level);
+            parts.extend([(after, false), (number, true), (before, false)]);
+        }
+        assert!(inside.len() >= 650 - MAX_PROBES as usize && node(root).2 <= 10);
+        for pair in inside.windows(2) {
+            let keys = map.keys.borrow();
+            let order = compare(&keys[pair[0] - 1], &keys[pair[1] - 1], Floats::Placed, &mut 0);
+            // A key put back goes after its removed entry.
+            assert!(order == Some(Ordering::Less) || map.hash(pair[0] - 1) < 0);
+        }
     }
 
     #[test]

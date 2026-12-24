@@ -70,8 +70,8 @@ pub enum Request {
 }
 
 /// The client's first message, and its answer. They have no ID.
-pub let INIT = u8(1)
-let VERSION = u8(2)
+pub const INIT = u8(1)
+const VERSION = u8(2)
 
 /// The request of the kind `kind` with `fields`.
 pub fn Request.read(kind: U8, fields: Fields) -> Result<Request, Failure> {
@@ -160,9 +160,9 @@ fn Fields.path(self) -> Result<Path, Failure> {
 }
 
 // Which attributes there are.
-let SIZE = u32(1)
-let PERMISSIONS = u32(4)
-let TIMES = u32(8)
+const SIZE = u32(1)
+const PERMISSIONS = u32(4)
+const TIMES = u32(8)
 
 /// The size among a file's attributes, if there is one: it is the first.
 fn Fields.new_size(self) -> Result<Option<Int>, Failure> {

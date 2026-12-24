@@ -23,26 +23,26 @@ use squire:virtio/Device for "virtio:net"
 use squire:virtio/Dma
 
 // Feature bit: the card has a MAC address in its configuration.
-let F_MAC = u64(1) << 5
+const F_MAC = u64(1) << 5
 
 // Each queue's size, and how many buffers the driver gives each.
-let QUEUE_SIZE = 16
+const QUEUE_SIZE = 16
 
 // The virtio-net header in front of every frame (virtio 1.2, 5.1.6): 12
 // bytes, since virtio 1.0 always has `num_buffers`.
-let HEADER = 12
+const HEADER = 12
 
 // The largest frame: 1500 bytes of payload and a 14-byte Ethernet header.
-let MAX_FRAME = 1514
+const MAX_FRAME = 1514
 
 // The smallest: an Ethernet header.
-let MIN_FRAME = 14
+const MIN_FRAME = 14
 
 // A buffer holds a header and the largest frame.
-let BUFFER = u32(HEADER + MAX_FRAME)
+const BUFFER = u32(HEADER + MAX_FRAME)
 
 // The longest `arrival` waits, whatever it is asked.
-let MAX_WAIT_NS = u64(100_000_000)
+const MAX_WAIT_NS = u64(100_000_000)
 
 // The card's queues: queue 0 receives, queue 1 transmits.
 var queues = start()?
@@ -51,15 +51,17 @@ let receiving = queues.pop()
 
 let mac_address = read_mac()
 
-// Transmit buffers allocated so far, at most `QUEUE_SIZE`: the card has
-// them, or is done with them and they wait in its queue for `free_buffer`.
-var allocated = 0
+// Transmit buffers allocated so far: the card has them, or is done with them
+// and they wait in its queue for `free_buffer`.
+class Allocated {
+    var count: Int,
+    invariant 0 <= count && count <= QUEUE_SIZE
+}
 
-// Frames that `arrival` took from the card, for the next `receive`.
-var held: List<Bytes> = []
+let allocated = Allocated { count: 0 }
 
-// Whether an `arrival` is waiting.
-var is_waiting = false
+// How many frames `receive` has given.
+var given = 0
 
 for _ in 0..QUEUE_SIZE {
     give_for_receiving(Dma.allocate(BUFFER)?)
@@ -88,21 +90,15 @@ provide squire:ethernet/Link {
         }
     }
 
-    fn receive() -> Result<List<Bytes>, Str> {
-        Ok(take(held) + arrived())
+    fn receive() -> Result<Received, Str> {
+        let frames = arrived()
+        given += frames.len()
+        Ok(Received { frames, so_far: u64(given) })
     }
 
-    fn arrival(timeout_ns: U64) -> Result<Nil, Str> {
-        // The kernel takes one wait at a time. There is another only if a
-        // caller went while it waited, and then not for long.
-        if !is_waiting && held.len() == 0 {
-            is_waiting = true
-            let first = await receiving.wait_up_to(min(timeout_ns, MAX_WAIT_NS))
-            is_waiting = false
-            match first {
-                Some(used) => { held = held + frame_in(used) }
-                None => {}
-            }
+    fn arrival(seen: U64, timeout_ns: U64) -> Result<Nil, Str> {
+        if seen == u64(given) {
+            await receiving.wait_up_to(min(timeout_ns, MAX_WAIT_NS))
         }
         Ok(nil)
     }
@@ -133,25 +129,22 @@ fn mac_text() -> Str {
 
 // A buffer to send a frame in: one the card is done with, or a new one, or
 // none if the card has all there may be.
-fn free_buffer() -> Result<Option<Buffer>, Str>
-    ensures allocated <= QUEUE_SIZE
-{
+fn free_buffer() -> Result<Option<Buffer>, Str> {
     if let Some(used) = transmitting.poll() {
         return Ok(Some(buffer_of(used)))
     }
-    if allocated == QUEUE_SIZE {
+    if allocated.count >= QUEUE_SIZE {
         return Ok(None)
     }
     let buffer = Dma.allocate(BUFFER)?
-    allocated += 1
+    allocated.count += 1
     Ok(Some(buffer))
 }
 
 // The buffer of a chain: the driver submits them one buffer long.
-fn buffer_of(own used: Used) -> Buffer
-    requires used.buffers.len() == 1
-{
+fn buffer_of(own used: Used) -> Buffer {
     var buffers = used.buffers
+    assert(buffers.len() == 1, "the card gave back a chain it was not given")
     buffers.pop()
 }
 
@@ -199,7 +192,8 @@ fake Device {
     var works = true
     var incoming: List<Bytes> = []
     var sent: List<Bytes> = []
-    var longest_wait = u64(0)
+    // How long each wait was for.
+    var waits: List<U64> = []
 
     resource Queue { var chains: List<List<Part>> }
 
@@ -225,12 +219,11 @@ fake Device {
         if (writes && incoming.len() == 0) || (!writes && !works) {
             return None
         }
-        var chain = self.chains.pop()
+        var chain = self.chains.pop_first()
         let part = chain.pop()
         var written = 0
         if writes {
-            let frame = bytes(incoming[0])
-            incoming = incoming.iter().skip(1).map(fn(rest) { bytes(rest) }).to_list()
+            let frame = incoming.pop_first()
             part.buffer.bytes.set_bytes(0, frame)
             written = frame.len()
         } else {
@@ -239,10 +232,9 @@ fake Device {
         Some(Used { token: u32(1), written: u32(written), buffers: [part.buffer] })
     }
 
-    fn Queue.wait_up_to(self, timeout_ns: U64) -> Option<Used> {
-        longest_wait = max(longest_wait, timeout_ns)
+    fn Queue.wait_up_to(self, timeout_ns: U64) {
+        waits.push(timeout_ns)
         await yield_now()
-        self.poll()
     }
 }
 
@@ -258,7 +250,7 @@ fake Dma {
 
 /// What the card writes for a frame of `size` bytes, each of them `byte`.
 fn with_header(byte: Int, size: Int) -> Bytes {
-    bytes(HEADER) + bytes(list(bytes(size)).iter().map(fn(_) { u8(byte) }).to_list())
+    bytes(HEADER) + bytes([u8(byte)].repeat(size))
 }
 
 fn give_buffers(count: Int) -> Result<Nil, Str> {
@@ -302,20 +294,20 @@ test "a card that is behind takes no more than its queue" {
 test "frames are received in order, but for those that are none" {
     give_buffers(3)?
     incoming = [with_header(byte: 1, size: 60), with_header(byte: 2, size: 5), with_header(byte: 3, size: 1514), with_header(byte: 4, size: 14)]
-    let frames = Link.receive()?
-    assert_eq(frames.iter().map(fn(f) { (f[0], f.len()) }).to_list(), [(u8(1), 60), (u8(3), 1514), (u8(4), 14)])
-    assert_eq(Link.receive()?, [])
+    let received = Link.receive()?
+    assert_eq(received.frames.iter().map(fn(f) { (f[0], f.len()) }).to_list(), [(u8(1), 60), (u8(3), 1514), (u8(4), 14)])
+    assert_eq((received.so_far, Link.receive()?.frames), (u64(3), []))
 }
 
-test "arrival waits for a frame, and keeps it for receive" {
+test "arrival waits, unless frames were received that the caller has not seen" {
     give_buffers(2)?
-    await Link.arrival(5)?
-    assert_eq(Link.receive()?, [])
+    // Two can wait at once, and neither for as long as it was asked to.
+    let _ = await at_once([fn() { await Link.arrival(seen: 0, timeout_ns: 1_000_000_000) }, fn() { await Link.arrival(seen: 0, timeout_ns: 6) }])
+    assert_eq(waits, [MAX_WAIT_NS, 6])
     incoming = [with_header(byte: 1, size: 60)]
-    // Only one of them waits, and not for as long as it was asked to.
-    let _ = await at_once([fn() { await Link.arrival(1_000_000_000) }, fn() { await Link.arrival(6) }])
-    assert_eq(longest_wait, MAX_WAIT_NS)
-    // There is one for `receive` already.
-    await Link.arrival(1)?
-    assert_eq(Link.receive()?.len(), 1)
+    let seen = Link.receive()?.so_far
+    await Link.arrival(seen: 0, timeout_ns: 7)?
+    assert_eq(waits.len(), 2)
+    await Link.arrival(seen, timeout_ns: 7)?
+    assert_eq(waits.len(), 3)
 }

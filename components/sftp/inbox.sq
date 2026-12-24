@@ -1,7 +1,7 @@
 // What a client sent, cut into messages.
 
 /// The longest message to take. Clients send 32 KiB of a file at a time.
-let MAX_MESSAGE = 256 * 1024
+const MAX_MESSAGE = 256 * 1024
 
 /// What came, of which the first `done` bytes were given out.
 pub class Inbox {

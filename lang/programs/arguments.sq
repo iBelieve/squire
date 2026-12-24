@@ -10,15 +10,15 @@ print(greet("ann", marks: 3))
 print(greet("ann", greeting: "hey", loud: true))
 
 // Any argument can be named, and a variable of the parameter's name names it.
-let name = "carl"
-let loud = true
+const name = "carl"
+const loud = true
 print(greet(name: "dee", marks: 2), greet(name, loud), greet(name, marks: 0, loud: loud))
 fn all_optional(a: Int = 1, b: Int = 2) -> Int { a * 10 + b }
 print(all_optional(), all_optional(b: 5), all_optional(a: 7), all_optional(a: 3, b: 4))
 ---
 // Neighbours of one type are named, unless they are symmetric.
 fn copy(from: Str, to: Str, times: Int) -> Str { "{from} to {to} x{times}" }
-let to = "disk"
+const to = "disk"
 print(copy(from: "a", to: "b", 2), copy(from: "a", to, 3))
 fn larger(a: Int, b: Int) -> Int symmetric(a, b) { if a > b { a } else { b } }
 print(larger(1, 2), larger(a: 4, b: 2))
@@ -27,7 +27,7 @@ symmetric(x, y) {
     low <= x && x < high && low <= y && y < high
 }
 print(between(low: 0.0, high: 1.0, x: 0.5, 0.25), between(low: 0.0, high: 1.0, x: 0.5, 2.0))
-let xs = [1, 2, 3, 4]
+const xs = [1, 2, 3, 4]
 print(xs.slice(start: 1, end: 3), "héllo".substring(start: 1, end: 3), "abcd".byte_slice(start: 2, end: 4))
 print("a-b-c".replace(from: "-", to: "+"))
 ---
@@ -158,7 +158,7 @@ print(await sleepy(), await sleepy(turns: await pause(), note: "woke"), await sl
 print(await at_once([fn() { await sleepy() }, fn() { await sleepy(note: "b") }]))
 ---
 // `xs[a..b]` is short for a slice: a list of its own.
-let xs = [1, 2, 3, 4]
+const xs = [1, 2, 3, 4]
 var part = xs[1..3]
 part.push(9)
 print(part, xs, xs[0..0], xs[xs.len() - 1..xs.len()], xs[1..4][1], bytes("abcd")[1..3].utf8())

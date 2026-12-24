@@ -48,6 +48,7 @@ mod tests {
             host: List<Str> = []
             rule: List<Rule> = []
             tree: List<Tree> = []
+            schema: List<Str> = []
         }";
 
     /// What a test that prints `Settings.from_sqd(text)` prints for each of
@@ -129,8 +130,13 @@ mod tests {
             "from: .Area {\n width: 2\n at 1\n at 2\n}\narea: .Size({ width: 1 })",
             "from: .Maybe(None)\narea: .Maybe( 3 )",
             "tree a { tree b { tree c, tree d }, tree e }",
+            "folder: r\"\\d{4}\\\" // c\nnote: r#\"say \"é\"\"#\nskip r\"*.tmp\" { deep: true }",
+            "folder: r##\"\"#\"##\nskip r\nskip r { deep: true }",
             "skip use\nskip match { deep: true, }",
             "schema acme:backup/Settings",
+            "schema acme:backup/Settings // the \"x\"",
+            "schema \"x:y\"\nschema r\"x:y\"",
+            "schema r#\"x://y\"#",
             // What is wrong.
             "level: Medium",
             "level: .Medium",
@@ -167,6 +173,11 @@ mod tests {
             "folder: \"a{1 + 1}\"",
             "folder: \"a",
             "folder: \"\\q\"",
+            "folder: r\"a\nnote: \"b\"",
+            "folder: r#\"a\"",
+            "folder: r#a",
+            "r\"a\"",
+            "folder: r \"a\"",
             "folder: f()",
             "folder:\n",
             "folder: -\"a\"",
@@ -202,6 +213,14 @@ mod tests {
                     assert!(same || syntax || rule, "{file}: {printed}, not {errors:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_field_can_be_called_schema() {
+        for file in ["schema \"x:y\"", "schema r\"x:y\"", "schema r#\"x:y\"#"] {
+            let printed = in_squire(&[file]).remove(0);
+            assert!(printed.ends_with("schema: [\"x:y\"] }"), "{file}: {printed}");
         }
     }
 
@@ -274,7 +293,7 @@ mod tests {
         passes(
             "record SqdValue { a: Int }
             enum SqdNode { Bool, Name }
-            let MAX = 1
+            const MAX = 1
             fn read_sqd(x: Int) -> Int { x }
             fn sqd_int(x: Int) -> Int { x + MAX }
             test \"t\" {

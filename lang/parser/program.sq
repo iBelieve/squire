@@ -1,4 +1,5 @@
 // A whole input: a program, or what someone wrote at the REPL's prompt.
+use @/consts/Wrong
 use @/rules/is_check
 use @/auto_traits/{Generics, Looked, auto_named}
 use @/changes/Input
@@ -65,8 +66,6 @@ pub fn Checker.check(self, program: List<Stmt>, wants_all: Bool) -> Result<Check
     }
 }
 
-/// What is wrong with the statements so far, where all of it is wanted.
-class Wrong { var all: List<(Pos, Str)> }
 
 /// They in the order of the program; those at one place as they were found.
 fn by_place(problems: List<(Pos, Str)>) -> List<(Pos, Str)> {
@@ -94,9 +93,6 @@ fn Checker.start_input(self, program: List<Stmt>) {
     self.in_prelude = self.known.types.len() == 0
     self.unknowns = Unknowns.new()
     self.top_node = self.unknowns.effects.fresh()
-    if let Some(why) = self.top_never {
-        self.unknowns.effects.pin_never(self.top_node, why)
-    }
     self.trait_methods = []
     self.literals = []
     self.negated = []
@@ -107,7 +103,18 @@ fn Checker.start_input(self, program: List<Stmt>) {
     self.todo_types = []
     self.removed = Set()
     self.user = .Now
+    self.redefined = Set()
+    for stmt in program {
+        for name in stmt.kind.defined() {
+            if self.consts.contains(name) {
+                self.redefined.insert(name)
+            }
+        }
+    }
     self.at = match program.get(0) { Some(stmt) => stmt.at, None => Pos { line: 1, col: 1 } }
+    if let Some(why) = self.top_never {
+        self.unknowns.effects.pin_never(self.top_node, why, self.at)
+    }
     self.forget_input()
 }
 
@@ -125,6 +132,8 @@ fn Checker.whole_input(self, input: Input, found: Option<Wrong>) -> Result<List<
     self.check_awaits()?
     self.check_given(input.program)?
     self.lets_are_set(input)?
+    self.consts_are_built(input)?
+    self.data_is_const(input, found)?
     self.commit(input)?
     Ok(gave)
 }
@@ -177,7 +186,23 @@ fn Checker.top_stmt(self, input: Input, i: Int, stmt: Stmt, found: Option<Wrong>
     self.reads = Set()
     self.user = stmt.kind.user()
     self.let_at = if (stmt.kind is .Let { .. } | .Unpack { .. }) { Some(i) } else { None }
-    let gave = self.top_kind(input, i, stmt)?
+    self.in_const = stmt.comptime
+    if let .Let { name, .. } = stmt.kind {
+        if stmt.comptime {
+            self.consts.insert(name.means)
+        }
+    }
+    let result = self.top_kind(input, i, stmt)
+    self.in_const = false
+    let gave = result?
+    for name in stmt.kind.defined() {
+        let _ = self.redefined.remove(name)
+    }
+    if let (true, .Let { name, value, .. }) = (stmt.comptime, stmt.kind) {
+        if let Some(global) = self.known.globals.get(name.means) {
+            global.value = self.fixed_value(value)
+        }
+    }
     self.check_instances()?
     if let Some(wrong) = found {
         self.strict_in(wrong)
@@ -232,6 +257,11 @@ fn Checker.top_kind(self, input: Input, i: Int, stmt: Stmt) -> Result<Gave, Str>
         .Expr(expr) => {
             let ty = self.expr(expr)?
             self.pin(input, i, stmt.at)
+            // A `comptime assert` runs as the program is built: what it reads has to be
+            // set by then.
+            if stmt.comptime {
+                input.set_from.insert(i, self.reads.union(self.uses))
+            }
             Ok(.Value(ty))
         }
         _ => {
@@ -465,6 +495,7 @@ pub fn Checker.forget_statement(self) {
     self.lent_functions = Map()
     self.last_lent = None
     self.loops = []
+    self.heads = []
     self.lent_places = []
     self.walked = []
     self.self_type = None

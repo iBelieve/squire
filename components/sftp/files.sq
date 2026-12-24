@@ -6,7 +6,7 @@ use @/path/{Path, ZONES}
 
 /// The most bytes of a file to give the store at a time, so that its other
 /// callers do not wait long.
-let PART = 256 * 1024
+const PART = 256 * 1024
 
 /// The folder at `path`, which has to be in a zone or one.
 fn folder(path: Path) -> Result<Folder, Str> {

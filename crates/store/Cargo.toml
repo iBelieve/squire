@@ -11,9 +11,11 @@ squire-engine = { workspace = true, features = ["compiler"] }
 futures = { version = "0.3", default-features = false, features = ["std", "executor", "async-await"] }
 wasmtime = { workspace = true, features = ["cranelift", "runtime", "gc", "gc-copying", "std", "component-model", "component-model-async", "async"] }
 
-# The tests compile the store, and programs that use lib/ext4 and lib/sqlite.
+# The tests compile the store, and programs that use the libraries.
 [dev-dependencies]
 lang = { path = "../../lang", default-features = false }
+# What lib/regex is compared with.
+regex = "1"
 
 # Those of lib/ext4 use disks with Linux's own driver, too.
 [target.'cfg(target_os = "linux")'.dev-dependencies]

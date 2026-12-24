@@ -3,34 +3,34 @@
 // a journal and a root folder.
 use @/checksum/{NOTHING, crc32c, file_seed, sum_without}
 use @/directory/{TAIL, first_block, with_tail}
-use @/extents/leaf
+use @/extents/{ROOT_SIZE, leaf}
 use @/inode/{new_inode, sealed}
 use @/superblock/{START, recovering}
 use disk/{Disk, SECTOR}
 
 /// The size of its blocks, and how many it and each of its groups has.
-pub let BLOCK = 1024
-pub let BLOCKS = 500
-let PER_GROUP = 256
+pub const BLOCK = 1024
+pub const BLOCKS = 500
+const PER_GROUP = 256
 
 /// The inodes of a group, and the size of each.
-pub let INODES = 32
-pub let INODE = 256
+pub const INODES = 32
+pub const INODE = 256
 
 /// Where things are in a group, from its first block on.
-let BLOCK_MAP = 2
-let INODE_MAP = 3
-let TABLE = 4
-let TABLE_SIZE = INODES * INODE / BLOCK
+const BLOCK_MAP = 2
+const INODE_MAP = 3
+const TABLE = 4
+const TABLE_SIZE = INODES * INODE / BLOCK
 
 /// The blocks of the root folder and of the journal, and those after them.
-pub let ROOT_AT = 1 + TABLE + TABLE_SIZE
-pub let JOURNAL_AT = ROOT_AT + 1
-pub let JOURNAL_SIZE = 80
-let USED = JOURNAL_AT + JOURNAL_SIZE
+pub const ROOT_AT = 1 + TABLE + TABLE_SIZE
+pub const JOURNAL_AT = ROOT_AT + 1
+pub const JOURNAL_SIZE = 80
+const USED = JOURNAL_AT + JOURNAL_SIZE
 
 /// The size of a descriptor on a disk that is `Wide`.
-let WIDE_SIZE = 64
+const WIDE_SIZE = 64
 
 /// The features of a disk, other than those that all of them have.
 pub enum Format {
@@ -169,7 +169,9 @@ pub fn inode_at(number: Int) -> Int {
 }
 
 /// An inode with the extents `map`, of a file or folder of `size` bytes.
-fn made(folder: Bool, map: Bytes, size: Int) -> Result<Bytes, Str> {
+fn made(folder: Bool, map: Bytes, size: Int) -> Result<Bytes, Str>
+    requires map.len() == ROOT_SIZE
+{
     var raw = new_inode(folder, mode: 0x1ed, now: 0, size: INODE, map)?
     raw.set_le(4, u32(size))
     Ok(raw)

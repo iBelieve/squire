@@ -552,7 +552,7 @@ fn Names.ty(self, ty: Type) {
             }
             self.types(args)
         }
-        .Fn { params, ret } => {
+        .Fn { params, ret, .. } => {
             self.types(params)
             self.optional_type(ret)
         }
@@ -582,7 +582,7 @@ fn Names.exposes(self, what: Str, ty: Type, generics: List<Generic>) {
                 self.exposes(what, arg, generics)
             }
         }
-        .Fn { params, ret } => {
+        .Fn { params, ret, .. } => {
             for param in params {
                 self.exposes(what, param, generics)
             }
@@ -704,6 +704,8 @@ fn Names.top(self, stmt: Stmt) {
             self.at = at
             self.block(body)
         }
+        // A `comptime assert` runs as the program is built, in any module.
+        .Expr(call) if stmt.comptime => self.expr(call),
         kind if self.file == 0 && !self.modules.sources.library => self.stmt(kind),
         _ => self.wrong("a module's top level only defines things: nothing in it runs by itself, so put this in a function that main.sq calls"),
     }
@@ -988,6 +990,7 @@ fn Names.pattern(self, pattern: Pattern) {
             }
         }
         .Bind(name) => self.define(name.text),
+        .Const(name) => self.value(name),
         .Tuple(parts) | .Or(parts) => {
             for part in parts {
                 self.pattern(part)

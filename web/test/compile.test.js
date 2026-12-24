@@ -99,7 +99,7 @@ test("a program that does not compile says why", () => {
 });
 
 test("highlighting keeps every character, and finds the parts", () => {
-  for (const source of [...Object.values(PROGRAMS), 'let s = "a {x + "q{y}"} {{b}} \\" c"', '"unterminated {x', "fn f() {"]) {
+  for (const source of [...Object.values(PROGRAMS), 'let s = "a {x + "q{y}"} {{b}} \\" c"', '"unterminated {x', 'r"unterminated {x\n1', 'r#"a"', "fn f() {"]) {
     assert.equal(squire(source).map((t) => t.text).join(""), source);
   }
   const tokens = squire('fn fib(n: Int) -> Int { print("n = {n + 1}") } // done');
@@ -111,6 +111,8 @@ test("highlighting keeps every character, and finds the parts", () => {
   assert.deepEqual(of("interpolation"), ["{", "}"]);
   assert.deepEqual(of("number"), ["1"]);
   assert.deepEqual(of("comment"), ["// done"]);
+  const raw = squire(String.raw`f(r"\d{4}\", r#"a"b"#, "{r"}"}", for"a")`).filter((t) => t.type === "string");
+  assert.deepEqual(raw.map((t) => t.text), [String.raw`r"\d{4}\"`, 'r#"a"b"#', '"', 'r"}"', '"', '"a"']);
   const operators = squire("a === b !== c == d != e").filter((t) => t.type === "operator");
   assert.deepEqual(operators.map((t) => t.text), ["===", "!==", "==", "!="]);
   const words = squire('test "a" { let test = 1 }').filter((t) => t.type === "keyword");

@@ -86,7 +86,7 @@ fn take_many(a: U8, b: Float, c: Option<Float>, d: Shape, e: Char, f: Bool) -> U
 
 fn take_color(c: Color) -> Color {
     let back = Host.echo_color(c)
-    print("take_color {c} -> {back}")
+    print("take_color {c} -> {back}, {back.index()} of {Color.cases()}")
     back
 }
 

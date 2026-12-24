@@ -11,20 +11,20 @@ use @/volume/Volume
 
 /// What each block of the orphan file ends with: this number, and the block's
 /// checksum. Before them it has inodes' numbers, or zeros.
-let MAGIC = u32(0x0b10_ca04)
-let TAIL = 8
+const MAGIC = u32(0x0b10_ca04)
+const TAIL = 8
 
 /// Where in the superblock the list starts, the features that only matter for
 /// writing are, and which of them says that the orphan file has something.
-let FIRST_AT = 0xe8
-let READ_ONLY_AT = 0x64
-pub let PRESENT = u32(0x10000)
+const FIRST_AT = 0xe8
+const READ_ONLY_AT = 0x64
+pub const PRESENT = u32(0x10000)
 
 /// Where an inode has the next one of the list, or else when it was removed.
-let NEXT_AT = 0x14
+const NEXT_AT = 0x14
 
 /// The first inode that is not for the file system's own use.
-let FIRST_INODE = 11
+const FIRST_INODE = 11
 
 fn damaged<T>() -> Result<T, Str> {
     Err("the file system is damaged: the files it was removing make no sense. Let e2fsck repair it")
@@ -82,7 +82,9 @@ fn Volume<D>.finish_listed(self, number: Int) -> Result<Nil, Str> {
 }
 
 /// The same for those in block `at` of the disk, one of the orphan file `file`.
-fn Volume<D>.finish_block(self, file: Inode, at: Int) -> Result<Nil, Str> {
+fn Volume<D>.finish_block(self, file: Inode, at: Int) -> Result<Nil, Str>
+    requires at >= 0
+{
     var block = self.blocks.block(at, .Orphans { seed: file.seed })?
     let end = block.len() - TAIL
     if block.u32_le(end) != MAGIC {

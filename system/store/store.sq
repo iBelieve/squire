@@ -3,20 +3,20 @@ use squire:clock/WallClock
 use ext4/{Disk, Inode, Volume, formatted}
 
 /// The folder all of it is in, and the file there that says what it is.
-let FORMAT = "/squire/format"
-let FORMAT_TEXT = "squire-store 2\n"
+const FORMAT = "/squire/format"
+const FORMAT_TEXT = "squire-store 2\n"
 
 /// Blobs and compile cache entries that are not all there yet.
-pub let TMP = "/squire/tmp"
+pub const TMP = "/squire/tmp"
 
 /// Files that were deleted (trash.sq).
-pub let TRASH = "/squire/trash"
+pub const TRASH = "/squire/trash"
 
 /// The most bytes of something large that are read or written at a time, so
 /// that the store's other callers do not wait long.
-pub let PART = 256 * 1024
+pub const PART = 256 * 1024
 
-let FOLDERS = [
+const FOLDERS = [
     "/squire/blobs",
     "/squire/zones/system",
     "/squire/zones/user",
@@ -35,6 +35,8 @@ pub class Store<D: Disk> {
     var unsure: Bool,
     /// When old files in the trash were last erased, or 0.
     var cleaned: Int,
+    /// The highest number that a file in the trash has, once one was deleted.
+    var deletions: Option<Int>,
     /// How many drafts there were (blobs.sq).
     var drafts: Int,
     /// Those that could not be removed when they were discarded.
@@ -44,7 +46,7 @@ pub class Store<D: Disk> {
 /// The store on `disk`, after finishing what a crash left half done, and
 /// making its folders if they are missing.
 pub fn Store<D>.open(disk: D) -> Result<Store<D>, Str> {
-    let store = Store { disk: disk, volume: Volume.open_to_write(disk)?, unsure: false, cleaned: 0, drafts: 0, leftovers: [] }
+    let store = Store { disk: disk, volume: Volume.open_to_write(disk)?, unsure: false, cleaned: 0, deletions: None, drafts: 0, leftovers: [] }
     store.change(fn() {
         for path in FOLDERS {
             store.make_folders(path)?
@@ -70,11 +72,12 @@ pub fn Store<D>.now(self) -> Int {
 }
 
 /// Do `f`, which makes changes: all of them if it succeeds, or none. What it
-/// changes gets the time that it is now.
-pub fn Store<D>.change<T>(self, f: fn() -> Result<T, Str>) -> Result<T, Str> {
+/// changes gets the time that it is now. `f` cannot wait, as another change could begin
+/// then.
+pub fn Store<D>.change<T>(self, f: sync fn() -> Result<T, Str>) -> Result<T, Str> {
     self.recover()?
     self.volume.set_time(self.now())
-    match await f() {
+    match f() {
         Ok(value) => {
             self.unsure = true
             self.volume.commit()?

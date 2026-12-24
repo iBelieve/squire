@@ -55,7 +55,6 @@ mod func;
 mod helpers;
 mod ints;
 mod layout;
-mod link;
 mod module;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod plain;
@@ -66,18 +65,29 @@ mod suspend;
 mod wit;
 mod wit_stream;
 
-use crate::ast::{Block, Expr, FnDef, Holds, Mutable, Stmt, StmtKind, TypeBody, TypeExpr, UnOp};
+use crate::ast::{Block, Callee, Expr, FnDef, Holds, Mutable, Stmt, StmtKind, TypeBody, TypeExpr, UnOp};
 use crate::check::{Body, Checker, replace_params};
+use crate::prove::Proofs;
 use crate::types::{Eff, Ty, Width};
 pub use func::FnGen;
 use layout::{Field, Layout};
-use module::{FuncBody, ModuleBuilder, sub};
+use module::{Code, ModuleBuilder, sub};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use wasm_encoder::{
-    ArrayType, CompositeInnerType, ConstExpr, FieldType, GlobalType, HeapType, RefType, StorageType,
-    StructType, ValType,
+    ArrayType, CompositeInnerType, FieldType, GlobalType, HeapType, RefType, StorageType, StructType, ValType,
 };
+
+/// What compiled code does with the contracts in it (`requires`, `ensures`,
+/// `where` and `invariant`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    /// Check each as the program runs. The compiler is quick.
+    Debug,
+    /// Leave out those that the prover ([`crate::prove`]) shows to be true,
+    /// and refuse one that is never true somewhere. That takes longer.
+    Release,
+}
 
 /// Compile `source` to a component in the `squire:console/app` world: its
 /// `run` runs the program, printing through the console.
@@ -93,12 +103,13 @@ pub fn component(source: &str) -> Result<Vec<u8>, String> {
 /// A `todo()` in it compiles (and fails when it runs), except in CI
 /// ([`crate::diag::in_ci`]), which refuses it.
 pub fn module(source: &str) -> Result<Vec<u8>, String> {
-    build(source, crate::diag::in_ci())
+    build(source, crate::diag::in_ci(), true)
 }
 
 /// Compile `source` as [`module`] does; with `refuse_todo`, a `todo()`
-/// in it is an error.
-pub(crate) fn build(source: &str, refuse_todo: bool) -> Result<Vec<u8>, String> {
+/// in it is an error, and with `refuse_mistakes`, a contract that is never
+/// true somewhere, which the tests make on purpose to see it fail.
+pub(crate) fn build(source: &str, refuse_todo: bool, refuse_mistakes: bool) -> Result<Vec<u8>, String> {
     // A file that names a world is a component of that world, with
     // exports and imports (`crate::module`), which squire-mkimage compiles.
     // Here, a program is its top-level code.
@@ -126,12 +137,18 @@ pub(crate) fn build(source: &str, refuse_todo: bool) -> Result<Vec<u8>, String> 
         .code(source, 1, None)
         .map_err(|refusal| refusal.message())?
         .block;
+    let embed = crate::package::Source::from(source).embed();
+    crate::comptime::build(&mut checker, &[&prelude.block, &program], Some(embed))
+        .map_err(|e| format!("type error: {e}"))?;
     if refuse_todo && let Some(error) = crate::diag::todo_error(&checker) {
         return Err(error);
     }
-    let mut c = Compiler::new(&checker, &[&prelude.block, &program]);
+    let mut c = Compiler::new(&checker, &[&prelude.block, &program], Some(&[]));
+    if refuse_mistakes && let Some(error) = crate::diag::mistake(&c.proofs) {
+        return Err(error);
+    }
     c.program(&program)?;
-    c.m.finish()
+    c.m.finish(true)
 }
 
 /// Compile the file of a world (see [`crate::module`]) to a core module:
@@ -141,6 +158,7 @@ pub(crate) fn build(source: &str, refuse_todo: bool) -> Result<Vec<u8>, String> 
 pub fn world_module(
     desc: &crate::module::Descriptor,
     names: &crate::module::CoreNames,
+    profile: Profile,
 ) -> Result<Vec<u8>, String> {
     if names.imports.len() != desc.imports.len() || names.exports.len() != desc.exports.len() {
         return Err("the world's core names do not match its functions".into());
@@ -153,22 +171,15 @@ pub fn world_module(
         return Err(error);
     }
     let blocks: Vec<&Block> = checked.blocks.iter().collect();
-    let mut c = Compiler::new(checker, &blocks);
-    // The imports first: the file's top-level code may call them.
-    let mut stubs = Vec::new();
-    // Each exported resource's intrinsics, imported after the world's
-    // functions.
-    let mut import_names: Vec<(String, String)> = names
-        .imports
-        .iter()
-        .zip(&desc.imports)
-        .map(|((module, name), func)| match func.is_async {
-            true => (module.clone(), format!("[async-lower]{name}")),
-            false => (module.clone(), name.clone()),
-        })
-        .collect();
+    let roots = desc.called_by_glue();
+    let prove = (profile == Profile::Release).then_some(&roots[..]);
+    let mut c = Compiler::new(checker, &blocks, prove);
+    if let Some(error) = crate::diag::mistake(&c.proofs) {
+        return Err(error);
+    }
+    // The imports first: the file's top-level code may call them. These are
+    // each exported resource's intrinsics.
     let mut intrinsics = HashMap::new();
-    let mut intrinsic_stubs = Vec::new();
     for resource in &names.resources {
         use crate::abi::Core;
         let sigs: [(&str, &[Core], &[Core]); 3] = [
@@ -177,32 +188,30 @@ pub fn world_module(
             ("resource-drop", &[Core::I32], &[]),
         ];
         let made = sigs.map(|(what, params, results)| {
-            import_names.push((resource.module.clone(), format!("[{what}]{}", resource.name)));
-            let stub = wit::stub(&mut c, params, results);
-            intrinsic_stubs.push(stub);
-            stub
+            let name = format!("[{what}]{}", resource.name);
+            wit::import(&mut c, &resource.module, name, params, results)
         });
         intrinsics.insert(resource.index, made);
     }
-    let mut stream_imports = Vec::new();
     let streams = names.streams.iter().enumerate().map(|(k, names)| {
         let stream = desc.squire_type(&crate::abi::AbiType::Stream(k as u32));
-        wit_stream::Kind::new(&mut c, names, &stream, &mut stream_imports)
+        wit_stream::Kind::new(&mut c, names, &stream)
     });
     let streams = streams.collect();
-    for (name, stub) in stream_imports {
-        import_names.push(name);
-        intrinsic_stubs.push(stub);
-    }
     let glue = wit::Glue {
         desc,
         intrinsics,
         streams,
     };
+    let mut imports = Vec::new();
     let mut glue_fns = Vec::new();
-    for func in &desc.imports {
+    for (func, (module, name)) in desc.imports.iter().zip(&names.imports) {
         let (params, results) = glue.lowered_signature(func);
-        stubs.push(wit::stub(&mut c, &params, &results));
+        let name = match func.is_async {
+            true => format!("[async-lower]{name}"),
+            false => name.clone(),
+        };
+        imports.push(wit::import(&mut c, module, name, &params, &results));
         let squire: Vec<ValType> = func.params.iter().map(|t| c.val(&desc.squire_type(t))).collect();
         let ret = func.result.as_ref().map_or(Ty::Nil, |t| desc.squire_type(t));
         let ret = c.val(&ret);
@@ -212,8 +221,10 @@ pub fn world_module(
         c.host_imports.push(index);
         glue_fns.push(index);
     }
-    for ((func, stub), index) in desc.imports.iter().zip(&stubs).zip(&glue_fns) {
-        glue.import(&mut c, func, *stub, *index)?;
+    // `print` prints on the world's console, as in the interpreter.
+    c.m.print_to(crate::module::console(desc).map(|i| imports[i]));
+    for ((func, import), index) in desc.imports.iter().zip(&imports).zip(&glue_fns) {
+        glue.import(&mut c, func, *import, *index)?;
     }
     for k in 0..desc.streams.len() {
         for call in crate::module::StreamCall::ALL {
@@ -255,10 +266,13 @@ pub fn world_module(
                     Some((interface, method)) => (interface, method),
                     None => ("$root", name.as_str()),
                 };
-                import_names.push((format!("[export]{module}"), format!("[task-return]{method}")));
-                let result = glue.returned_signature(func);
-                let returned = wit::stub(&mut c, &result, &[]);
-                intrinsic_stubs.push(returned);
+                let returned = wit::import(
+                    &mut c,
+                    &format!("[export]{module}"),
+                    format!("[task-return]{method}"),
+                    &glue.returned_signature(func),
+                    &[],
+                );
                 wit::Target::Tasks(c.as_task(&func.name, target, params, ret), returned)
             }
             false => wit::Target::Call(target),
@@ -275,13 +289,10 @@ pub fn world_module(
     while let Some(job) = c.jobs.pop() {
         c.generate(job)?;
     }
-    let module = c.m.finish()?;
-    let console = crate::module::console(desc);
-    stubs.extend(intrinsic_stubs);
     // What the runtime waits for async imports with, and runs async
     // exports.
     if desc.imports.iter().chain(&desc.exports).any(|f| f.is_async) {
-        for (name, stub) in [
+        for (name, func) in [
             ("[waitable-set-new]", rt::func::waitable_set_new),
             ("[waitable-set-poll]", rt::func::waitable_set_poll),
             ("[waitable-set-drop]", rt::func::waitable_set_drop),
@@ -290,19 +301,19 @@ pub fn world_module(
             ("[context-get-0]", rt::func::context_get),
             ("[context-set-0]", rt::func::context_set),
         ] {
-            import_names.push(("$root".into(), name.into()));
-            stubs.push(stub);
+            c.m.import(func, "$root", name);
         }
     }
-    let linked = link::link(
-        &module,
-        &link::Imports {
-            names: &import_names,
-            stubs: &stubs,
-            console,
-        },
-    )?;
-    Ok(linked)
+    // Names would make a component's WebAssembly 10 to 20% larger.
+    c.m.finish(false)
+}
+
+/// The contracts of the last of `blocks` (all checked by `checker`, which
+/// recorded them), and those that compiled code does not check. `roots` are
+/// the functions that other code calls.
+pub(crate) fn proofs(checker: &Checker, blocks: &[Block], roots: &[Rc<str>]) -> Proofs {
+    let all: Vec<&Block> = blocks.iter().collect();
+    Compiler::new(checker, &all, Some(roots)).proofs
 }
 
 /// Compile the last of `blocks` (all checked by `checker`, which recorded
@@ -321,7 +332,7 @@ pub(crate) fn test_module(
     imports: &[TestImport],
 ) -> Result<Vec<u8>, String> {
     let all: Vec<&Block> = blocks.iter().collect();
-    let mut c = Compiler::new(checker, &all);
+    let mut c = Compiler::new(checker, &all, None);
     c.missing_imports(imports);
     let file = blocks.last().expect("the file");
     let lets = crate::testing::lets(file);
@@ -346,7 +357,7 @@ pub(crate) fn test_module(
     while let Some(job) = c.jobs.pop() {
         c.generate(job)?;
     }
-    c.m.finish()
+    c.m.finish(true)
 }
 
 /// The names a top-level `let` or `var` defines. `_` is none: no code can
@@ -535,6 +546,8 @@ pub struct Compiler<'a> {
     /// tag and what they hold (see [`Compiler::constant_case`]).
     constant_cases: HashMap<(u32, i32, Constant), u32>,
     pub helpers: HashMap<(&'static str, Ty), u32>,
+    /// The contracts that cannot fail, which are not checked.
+    pub proofs: Proofs,
     jobs: Vec<Job>,
     /// The globals printing writes text with (`helpers::repr`).
     out: Option<[u32; 4]>,
@@ -553,7 +566,9 @@ pub struct Compiler<'a> {
 }
 
 impl<'a> Compiler<'a> {
-    fn new(checker: &'a Checker, blocks: &[&'a Block]) -> Compiler<'a> {
+    /// With `prove`, the functions that other code calls, compiled code does
+    /// not check the contracts that are proved.
+    fn new(checker: &'a Checker, blocks: &[&'a Block], prove: Option<&[Rc<str>]>) -> Compiler<'a> {
         let mut fns = HashMap::new();
         let mut defaults = HashMap::new();
         let mut traits = HashMap::new();
@@ -613,8 +628,12 @@ impl<'a> Compiler<'a> {
                 _ => None,
             })
             .collect();
+        let proofs = prove.map_or_else(Proofs::default, |roots| {
+            crate::prove::prove(checker, &fns, &prelude, blocks, roots)
+        });
         Compiler {
             checker,
+            proofs,
             m: ModuleBuilder::default(),
             fns,
             prelude,
@@ -662,7 +681,9 @@ impl<'a> Compiler<'a> {
     /// dropping what its globals hold.
     fn main(&mut self, program: &Block, drop_globals: bool) -> Result<u32, String> {
         let is_test = |s: &&Stmt| matches!(s.kind, StmtKind::Test(..));
-        let stmts: Vec<&Stmt> = program.stmts.iter().filter(|s| !is_test(s)).collect();
+        let mut stmts: Vec<&Stmt> = program.stmts.iter().filter(|s| !is_test(s)).collect();
+        // The consts first: they have their values before any code runs.
+        stmts.sort_by_key(|s| !s.comptime);
         self.define_globals(&stmts);
         let mut parts = self.parts(&stmts, "main")?;
         // Then what the globals hold drops.
@@ -686,7 +707,7 @@ impl<'a> Compiler<'a> {
                         mutable: true,
                         shared: false,
                     },
-                    zero(ValType::I32),
+                    &[zero(ValType::I32)],
                 );
                 self.m.name_global(set, format!("{name}.set"));
                 self.global_set.insert(name.clone(), set);
@@ -696,7 +717,13 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        self.consts = constants(stmts);
+        self.consts = constants(self.checker, stmts);
+        // A const's number has its value before any code runs.
+        for (name, value) in self.checker.built.iter() {
+            if let Some((_, n)) = value.int() {
+                self.consts.insert(name.clone(), ints::repr(n));
+            }
+        }
         self.consts
             .retain(|name, _| self.globals.get(name).is_some_and(|(_, ty)| ty.width().is_some()));
     }
@@ -710,7 +737,7 @@ impl<'a> Compiler<'a> {
                 mutable: true,
                 shared: false,
             },
-            zero(val),
+            &[zero(val)],
         );
         self.m.name_global(index, name.to_string());
         self.globals.insert(name.clone(), (index, ty));
@@ -795,7 +822,7 @@ impl<'a> Compiler<'a> {
                 I::End,
             ]);
         }
-        self.m.define_func(main, FuncBody::new([], &code));
+        self.m.define_func(main, Code::func([], &code));
         if suspends {
             self.m.declare(main);
         }
@@ -827,7 +854,7 @@ impl<'a> Compiler<'a> {
                 I::Call(rt::func::fail),
                 I::Unreachable,
             ];
-            self.m.define_func(index, FuncBody::new([], &code));
+            self.m.define_func(index, Code::func([], &code));
             self.host_imports.push(index);
         }
     }
@@ -840,7 +867,7 @@ impl<'a> Compiler<'a> {
                 mutable: true,
                 shared: false,
             },
-            zero(ValType::I32),
+            &[zero(ValType::I32)],
         );
         self.m.name_global(flag, name);
         flag
@@ -892,7 +919,7 @@ impl<'a> Compiler<'a> {
                     mutable: true,
                     shared: false,
                 },
-                zero(val),
+                &[zero(val)],
             )
         };
         let args: Vec<u32> = params.into_iter().map(|val| global(self, val)).collect();
@@ -907,7 +934,7 @@ impl<'a> Compiler<'a> {
         // in again, unused.
         let mut code: Vec<I> = args.iter().map(|arg| I::GlobalGet(*arg)).collect();
         code.extend([I::Call(target), I::GlobalSet(result)]);
-        self.m.define_func(run, FuncBody::new([], &code));
+        self.m.define_func(run, Code::func([], &code));
         self.m.declare(run);
         AsTask { run, args, result }
     }
@@ -948,7 +975,7 @@ impl<'a> Compiler<'a> {
             I::End,
             I::Call(rt::func::err_result),
         ]);
-        self.m.define_func(run, FuncBody::new([], &code));
+        self.m.define_func(run, Code::func([], &code));
         self.m.export_func(name, run);
     }
 
@@ -1019,7 +1046,17 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Fail if the prover left the function `name` out, taking it for one that
+    /// nothing calls.
+    pub fn expected(&self, name: &str) -> Result<(), String> {
+        match self.proofs.covers(&self.fns[name]) {
+            true => Ok(()),
+            false => Err(format!("the prover did not expect a call of {name}")),
+        }
+    }
+
     fn generate(&mut self, job: Job) -> Result<(), String> {
+        self.expected(&job.name)?;
         let def = self.fns[&job.name].clone();
         let (params, ret) = self.signature(&job.name, &job.args)?;
         let name = instance_name(&job.name, &job.args);
@@ -1063,7 +1100,7 @@ impl<'a> Compiler<'a> {
                     mutable: true,
                     shared: false,
                 },
-                zero(val),
+                &[zero(val)],
             )
         });
         for (i, global) in globals.iter().enumerate() {
@@ -1101,8 +1138,6 @@ impl<'a> Compiler<'a> {
         let func = self.trampoline(name, key.1.clone(), ty)?;
         let (closure, _) = self.fn_types(ty);
         let text = self.fns[name].shown();
-        // The global names it: it is kept even if no code calls it.
-        self.m.keep(func);
         let mut init = vec![wasm_encoder::Instruction::RefFunc(func)];
         init.extend(
             text.bytes()
@@ -1119,7 +1154,7 @@ impl<'a> Compiler<'a> {
                 mutable: false,
                 shared: false,
             },
-            ConstExpr::extended(init),
+            &init,
         );
         self.m
             .name_global(global, format!("{}.value", instance_name(&key.0, &key.1)));
@@ -1147,7 +1182,7 @@ impl<'a> Compiler<'a> {
                 mutable: false,
                 shared: false,
             },
-            ConstExpr::extended(init),
+            &init,
         );
         let holds_name = match holds {
             Constant::Nothing => String::new(),
@@ -1195,7 +1230,7 @@ impl<'a> Compiler<'a> {
             .map(|i| wasm_encoder::Instruction::LocalGet(i as u32 + 1))
             .collect();
         code.push(wasm_encoder::Instruction::Call(target));
-        self.m.define_func(index, FuncBody::new([], &code));
+        self.m.define_func(index, Code::func([], &code));
         self.m.declare(index);
         Ok(index)
     }
@@ -1209,6 +1244,7 @@ impl<'a> Compiler<'a> {
             Ty::Nil | Ty::Bool | Ty::Char | Ty::Var(_) | Ty::Param(_) => ValType::I32,
             Ty::Int | Ty::Sized(_) => ValType::I64,
             Ty::Float => ValType::F64,
+            Ty::U8x16 | Ty::Mask16 => ValType::V128,
             Ty::Bytes => reference(rt::ty::buf),
             Ty::Str => reference(rt::ty::bytes),
             Ty::Range => reference(rt::ty::range),
@@ -1287,7 +1323,8 @@ impl<'a> Compiler<'a> {
                                 fields: vec![
                                     field(ValType::I32, true),
                                     field(reference(array), true),
-                                    // How many loops are walking it.
+                                    // How many loops are walking it, and what else
+                                    // has its items (`helpers::WALKERS`).
                                     field(ValType::I32, true),
                                 ]
                                 .into(),
@@ -1494,7 +1531,7 @@ impl<'a> Compiler<'a> {
 fn names_stream(te: &TypeExpr) -> bool {
     match te {
         TypeExpr::Named(name, args) => &**name == crate::check::STREAM || args.iter().any(names_stream),
-        TypeExpr::Fn(params, ret) => params.iter().chain(ret.as_deref()).any(names_stream),
+        TypeExpr::Fn(params, ret, _) => params.iter().chain(ret.as_deref()).any(names_stream),
         TypeExpr::Tuple(parts) => parts.iter().any(names_stream),
     }
 }
@@ -1524,12 +1561,14 @@ fn field(val: ValType, mutable: bool) -> FieldType {
 }
 
 /// The zero of a WebAssembly type: what a local or global starts as.
-pub fn zero(val: ValType) -> ConstExpr {
+pub fn zero(val: ValType) -> wasm_encoder::Instruction<'static> {
+    use wasm_encoder::Instruction as I;
     match val {
-        ValType::I32 => ConstExpr::i32_const(0),
-        ValType::I64 => ConstExpr::i64_const(0),
-        ValType::F64 => ConstExpr::f64_const(0.0.into()),
-        ValType::Ref(r) => ConstExpr::ref_null(r.heap_type),
+        ValType::I32 => I::I32Const(0),
+        ValType::I64 => I::I64Const(0),
+        ValType::F64 => I::F64Const(0.0.into()),
+        ValType::V128 => I::V128Const(0),
+        ValType::Ref(r) => I::RefNull(r.heap_type),
         _ => unreachable!(),
     }
 }
@@ -1653,12 +1692,34 @@ fn bind(pattern: &Ty, actual: &Ty, out: &mut [Option<Ty>]) {
 #[cfg(test)]
 mod stream_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
+
+/// What `Side.cases().len()` or `Side.Word.index()` gives, if `e` is one: the
+/// definition of the enum says it.
+fn case_number(checker: &Checker, e: &Expr) -> Option<i64> {
+    let cases = |of: &str| match &checker.type_info(of)?.body {
+        Body::Enum(cases) => Some(cases),
+        _ => None,
+    };
+    let Expr::Method(on, name, _, callee) = e else {
+        return None;
+    };
+    let number = match (&on.node, callee) {
+        (Expr::Method(_, _, _, Callee::Cases(of)), Callee::Builtin) if &**name == "len" => cases(of)?.len(),
+        (Expr::Case(case), Callee::CaseIndex) => {
+            let full = case.full();
+            let (of, name) = full.rsplit_once('.')?;
+            cases(of)?.iter().position(|(case, _)| **case == *name)?
+        }
+        _ => return None,
+    };
+    i64::try_from(number).ok()
+}
 
 /// The top-level `let`s of a program (`stmts`) that are integer constants: an
-/// integer literal, defined once, with only definitions before it, so no
+/// integer literal or what [`case_number`] knows, defined once, with only definitions before it, so no
 /// code can read it before it has its value.
-fn constants(stmts: &[&Stmt]) -> HashMap<Rc<str>, i64> {
+fn constants(checker: &Checker, stmts: &[&Stmt]) -> HashMap<Rc<str>, i64> {
     let mut defined: HashMap<&str, usize> = HashMap::new();
     for stmt in stmts {
         let names = match &stmt.kind {
@@ -1681,7 +1742,10 @@ fn constants(stmts: &[&Stmt]) -> HashMap<Rc<str>, i64> {
                         Expr::Int(n, _) => -*n,
                         _ => break,
                     },
-                    _ => break,
+                    value => match case_number(checker, value) {
+                        Some(n) => n.into(),
+                        None => break,
+                    },
                 };
                 consts.insert(name.clone(), ints::repr(n));
             }

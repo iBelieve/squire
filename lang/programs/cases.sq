@@ -30,7 +30,7 @@ fn next(s: Step) -> Result<Step, Step> {
         .Stop => return Err(.Stop),
     }
 }
-let plan = Plan { first: .Go }
+const plan = Plan { first: .Go }
 let w = Walker { step: .Go, past: [] }
 w.step = .Turn(4)
 w.past.push(.Stop)
@@ -38,7 +38,7 @@ w.past.push(turn(0))
 w.past[0] = .Turn(9)
 print(plan, w, w.step == .Turn(4), w.past.contains(.Go))
 print(next(.Go), next(.Turn(3)), next(.Stop) == Err(.Stop))
-let steps: List<(Step, Int)> = [(.Go, 1), (.Turn(2), 2)]
+const steps: List<(Step, Int)> = [(.Go, 1), (.Turn(2), 2)]
 print(steps, steps.iter().map(fn(s) { s.0 }).to_list() == [.Go, .Turn(2)])
 var at: Step = .Go
 var seen = Map()
@@ -87,3 +87,38 @@ fn Day.first() -> Day { .Sat }
 fn all<T: Name>(xs: List<T>) -> Str { xs.iter().map(fn(x) { x.name() }).to_list().join(" ") }
 print(Day.Sun.rest(), Day.first(), Day.Sat.name(), all([Day.Sat, .Sun]))
 print([Day.Sat, .Sun, .Sat].iter().filter(fn(d) { d != .Sat }).to_list())
+---
+// The number of a case, from 0, and a list with an item for each.
+enum Side { Edge, Newline, Word, Other }
+enum One { Only }
+fn Side.short(self) -> Str { ["e", "n", "w", "o"][self.index()] }
+class Counts {
+    var of: List<Int>,
+}
+fn Counts.add(self, side: Side) { self.of[side.index()] += 1 }
+let counts = Counts { of: [0].repeat(Side.cases().len()) }
+for side in [Side.Word, .Other, .Word] {
+    counts.add(side)
+}
+print(counts.of)
+print(Side.cases(), Side.cases().len(), One.cases(), One.Only.index())
+for side in Side.cases() {
+    print(side.index(), side, side.short(), Side.cases()[side.index()] == side)
+}
+var sides = Side.cases()
+sides.push(.Edge)
+sides[0] = .Other
+print(sides, Side.cases())
+print([Side.Newline, .Other].iter().map(fn(s) { s.index() }).to_list())
+---
+// A function of the enum's own named cases comes first.
+enum Dir { Up, Down }
+fn Dir.cases() -> Int { 2 }
+print(Dir.cases(), Dir.Down.index())
+---
+// So does its own index. What it is called on runs once.
+enum Day { Fri, Sat, Sun }
+enum Place { Here, There }
+fn Place.index(self) -> Str { "mine" }
+fn first(days: List<Day>) -> Day { print("asked"); days[0] }
+print(Day.Sun.index(), first([.Sat]).index(), Place.There.index())

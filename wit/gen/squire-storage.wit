@@ -58,6 +58,16 @@ interface files {
     time: u64,
   }
 
+  /// A file that was deleted, or replaced by one that moved.
+  record deleted {
+    /// Where it was, from the folder that was asked.
+    path: string,
+    /// When it was deleted, in seconds since 1970; None if the clock did
+    /// not know.
+    time: option<u64>,
+    file: file-info,
+  }
+
   resource folder {
     /// Its name, for people: "Files", "Documents".
     name: func() -> result<string, string>;
@@ -75,8 +85,7 @@ interface files {
     /// empty if `create`.
     open-unversioned: func(path: string, create: bool) -> result<unversioned-file, string>;
     /// Remove the file, or empty folder, `path`. A file and its versions stay
-    /// on the disk for 30 days, though nothing shows them yet, unless the disk
-    /// is full.
+    /// on the disk for 30 days, for `restore`, unless the disk is full.
     remove: func(path: string) -> result<_, string>;
     /// Move the file or folder `old_path` to `new_path`, both inside it.
     /// Nothing can be at `new_path`, unless `replace`: then, in one step, a
@@ -103,6 +112,13 @@ interface files {
     /// The file is copied a part at a time: what is written to it meanwhile
     /// can be in the copy or not.
     copy: async func(path: string, copy-path: string) -> result<u32, string>;
+    /// The files deleted from inside it that can be restored, the last one
+    /// deleted first.
+    deleted: func() -> result<list<deleted>, string>;
+    /// Bring back the file that was deleted from `path` last, with its
+    /// versions, where nothing can be now. The folders it was in are made
+    /// again if they are gone.
+    restore: func(path: string) -> result<file, string>;
   }
 
   /// A version of a file while its contents come. Dropping it leaves the

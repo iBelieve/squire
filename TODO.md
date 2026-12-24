@@ -43,7 +43,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Read and write a part of a file. It is all or nothing now, so changing one byte of a large file saves all of it again. `sftp` needs it too, to read a file over 1 MiB out of order or change a part of it.
 - Save the contents of large files without the journal. They go to the disk twice now, but nothing uses them before the last step, so only that has to be in it.
 - Run components larger than 1 MiB from the disk. The shell reads them whole, because the launcher takes a component as Bytes.
-- List the files in the trash, and bring one back. Deleted files stay there for 30 days, but nothing shows them.
 - Erase files in the trash early when the disk is full. Until their 30 days are over, deleting files does not free any space, unless not even a block is left.
 - Keep files in the trash when the clock is wrong for a while. If it was behind when a file was deleted, or is ahead later, the file looks older than 30 days and is erased.
 - Let a stream of an old version finish when a save drops that version meanwhile. It ends with an error now.
@@ -64,28 +63,58 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Finish a journal of a transaction over several databases, or of an SQLite before 3.5.8. Both are an error.
 - Undo more than 4 MiB of pages that changed twice in one transaction, for a statement that fails or `ROLLBACK TO`. More is an error that says to commit more often.
 - `UPDATE` and `DELETE` of more than about 700,000 rows at once. They first look up which rows, and keep that in 16 MiB of memory; more is an error.
-- Query more than one table: joins, subqueries, `WITH`, `UNION`, and `GROUP BY` with `HAVING`.
-- Use indexes to find rows, and read only a range for `rowid > 5`. Only `rowid = 5` avoids going through the whole table, also for `UPDATE` and `DELETE`. Until then, rows without `ORDER BY` can come in another order than SQLite's, which may read an index instead; so can the rowids that `INSERT .. SELECT` gives them.
-- Go through a table faster. 100,000 rows take about 55 ms to count and 115 ms to filter and add up, roughly 25 times what SQLite takes.
-- Views, virtual tables, and tables with generated columns.
+- Row values such as `(a, b) = (1, 2)`, window functions (`OVER`), `ORDER BY` in an aggregate, and functions as tables, such as `json_each(x)`.
+- Use indexes to find rows, and read only a range for `rowid > 5`. Only `rowid = 5` avoids going through the whole table, also for `UPDATE` and `DELETE`. Until then, rows without `ORDER BY` can come in another order than SQLite's, which may read an index instead; so can the rowids that `INSERT .. SELECT` gives them, the rows that a `LIMIT` leaves, and `group_concat`.
+- Join tables faster. The second table is read whole for each row of the first, unless its rowid is given; SQLite chooses the order of the tables and makes an index for the query if there is none.
+- Merge a query in `FROM` into the one around it, as SQLite does. Besides being slower, it shows in one place: `SELECT x, count(*) FROM (SELECT 5 AS x FROM t) WHERE 0` gives 5 for `x` in SQLite, and NULL here.
+- Allow more queries in each other than about 100, counting those of the views and `WITH`s they read.
+- Allow more than about 20,000 rows of `VALUES` in a query. An `INSERT` can have as many as fit in a statement of 100,000 words and signs.
+- Go through a table faster. 100,000 rows take about 50 ms to count and 80 ms to filter and add up, roughly 25 times what SQLite takes.
+- Virtual tables, and tables with generated columns.
 - The functions for dates, JSON and windows, and `printf` and `random`.
 - Text in UTF-16. Such databases are refused.
 - Read a value larger than 1 MiB, the most that Bytes can hold.
-- Sort, and tell apart for `DISTINCT`, more rows than fit in 16 MiB of memory: about 50,000 small ones. More is an error, unless a `LIMIT` leaves few.
+- Sort, group, and tell apart for `DISTINCT` or `UNION`, more rows than fit in 16 MiB of memory: about 50,000 small ones. The rows of a query that is read more than once have to fit there too. More is an error, unless a `LIMIT` leaves few.
 - Allow expressions of 1000 levels, as SQLite does. It is 200 now.
 - Text that is not UTF-8, which SQLite lets through. It gives an error, because the language's Str cannot hold it.
 - Check it with SQLite's public sqllogictest files. The tests make up their own queries now.
 
+## Regular expressions (`lib/regex`)
+
+- Use it: nothing in the system does yet. The shell could search files with it.
+- Find groups faster. Finding a match takes at most about 7 ns for each byte of text, but its groups about 300 ns for each byte of the match.
+- Look for more of a pattern at once than its first byte, or for its rarest byte. A text such as `retry` is slower to find where `r` is common.
+- Letters, digits, spaces and words of all of Unicode, `\p{..}`, and `(?i)` for letters that are not ASCII.
+- Classes in classes, with `&&`, `--` and `~~`, and the flags `x` and `U`.
+- Find all matches in time that grows with the text only. A pattern such as `.*[^A-Z]|[A-Z]` can look through the rest of the text again for each match, as in Rust's crate.
+- Allow more than 50 groups in each other, once the interpreter allows deeper calls.
+
 ## Language
 
-- Copy a compiled list less often: once it had a second name, its next change copies it, even if nothing uses that name any more. A loop that reads `m.get(k)` and then changes `m[k]` copies it each round.
+- Let a list be a key of a Map. `lib/regex` makes a Str of the numbers in one.
+- Decided against, do not build: letting `.Edge` get its enum from the other branches of an `if` or `match`. It took about 180 lines in the checker to save writing `Side.Edge`, which the error already suggests.
+- Copy a compiled list less often: once something may have kept it (a record, a result, a `var`), its next change copies it, even if nothing has it any more. A loop that reads `m.get(k)` and then changes `m[k]` copies it each round. Only a `let` name that reads it, as in `let xs = self.xs`, costs no copy.
+- Do the same for a `let` name that a function in the code uses, as in `let xs = self.xs` and then `ys.map(fn(y) { xs[y] })`: the next change of `self.xs` copies it.
+- Let a class's `var` field, a global `var`, and a `var` that a function in the code uses take a list without a copy if the code never changes it, as other `var`s do.
+- Say so when a loop changes a list that a name from before the loop is for, and the next round reads that name. It has the old one. Code after the change, in the loop or after it, is told.
+- Say so when a name got its list from an Iter or out of a pattern, as in `for (i, xs) in k.xss.iter().enumerate() { last = xs }`, and `k.xss[0]` then changes: `last` has the old one. A name given by a plain `for xs in k.xss` is told.
 - Say so when a record keeps the list of a field, as in `Foo { items: c.xs }`, and the same function then changes `c.xs`: `Foo` has the old one. This is an error for a `var`, and for a `let` name of the field.
 - Say so when a function changes a list that the code calling it has a `let` name for. The name has the old one.
 - Know that a list came out of an Option with nothing else having it. `take(k.opt)` and `m.remove(key)` say that it may have two names, so its next change copies it once.
+- Add text to a StrBuilder with no string made first in more cases: `out.push(if a { "x" } else { s.byte_slice(start: 0, end: n) })` and `out.push(x.hex())` still make one.
+- Write Floats that take 16 or 17 digits faster, such as `0.1 + 0.2`. Each takes about 1 µs; one of up to 15 digits takes a tenth of that.
 - Let a trait's methods say what they require and ensure, which then holds for every impl. Only an impl's own `ensures` is checked now.
-- Compile small functions that have contracts into their callers, as other small functions are. A call of one with a contract stays a call.
+- Compile small functions whose contracts are not proved into their callers, as other small functions are. A call of one that still checks something stays a call.
+- Let the prover (`squire prove`) leave out more than contracts: the checks that an index is in a list, that numbers do not overflow, and that nothing is divided by 0.
+- Prove a contract at each call by itself. Now one call that may be wrong keeps a `requires` checked for all of them.
+- Let the prover follow more: Floats, what is in a list or a `Map` (that all blocks kept are of one size, that a file's pieces are in order), and conditions with a loop in them. Most contracts that ext4, FAT and the store still check are of these kinds.
+- Make the prover faster for large programs: it takes 1.3 of the 1.5 seconds that a release build of the store compiles in.
+- Show in `squire api` which contracts are proved and which are checked as the program runs.
+- Use raw strings (`r"\d{4}"`) in the tests of `lang/parser`, once the seed is made from a parser that knows them. They hold code in ordinary strings now, with each `"`, `{` and `}` escaped.
+- Let a string go over several lines. An ordinary one and a raw one both have to end on their line.
+- Say so when all a string's `{ }` holds is a number, as in `"a{2}"`. It means `a2`, but was likely a pattern that should be a raw string.
 - Use contracts, `where` and `invariant` in `lang/parser` and the prelude. The seed is made by a compiler that knows them now.
-- Move `lang/src/purity.rs` to Squire (`lang/parser`), and with it the last checks in `lang/src/check.rs`: that contracts only look at values, and which methods can break an `invariant`. `lang/src/rules.rs`, which works out a `where` for data files, then does what `lang/parser/fixed.sq` does too.
+- Give `lang/src/rules.rs`, which works out a `where` for data files, one home with `lang/parser/fixed.sq`, which does the same for literals.
 - Let a component's exports have `requires`, giving the caller an error rather than stopping the component.
 - Let types with a `where` cross a component boundary, giving the caller an error if a value is none of the type's.
 - Let `from_sqd` read a type with a `where`, giving an error if what is in the file breaks it. Only data files read before the program runs can hold one now.
@@ -97,12 +126,27 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Tell when a made-up argument makes a number overflow. It counts as no failure now, since most functions with a sum in them would have to say how large their numbers can be.
 - Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
 - Allow `return` and `break` as a match arm without braces.
+- Let a `const` hold a Map or a Set, which cannot change once made, so that the keyword sets of `lib/sqlite` are worked out as the program is built. A const holds no class's object now, since its fields could change.
+- Let a range in a pattern start or end with a const, as in `LOW..=HIGH`. The parser checks a range's ends now, before it knows what a const is.
+- Let a const that a function or a shift works out be a pattern. The checker works out a pattern's const by itself (`lang/parser/const_patterns.sq`), before the consts are run, and a shift drops bits by its type.
+- Use consts in the patterns of `lang/parser`, once the seed is made from a parser that knows them.
+- Use `const` in `lang/parser` (its keyword list and map, and every top-level `let` of data), once the seed is made from a parser that knows it; then drop `Checker.data_lets` for the package `squire:parser`, which lets its lets of data stay lets.
+- Let `embed_bytes` and `embed_text` read files in the REPL and in the web compiler, which read none: there, a const that embeds a file is an error.
+- Check record layouts as the program is built: `comptime assert(OnDisk.SIZE == 1024, ...)` needs a way to ask a type its size (reflection, step 2 of the comptime design).
+- Reflection on types and `comptime` parameters (step 2 of the comptime design), once the type checker is in Squire.
+- Fold a call of a pure function whose arguments are all constant, such as `entry(5)` or `bytes("abc")`, into its value as the program is built, within a small step budget and only for a small result; one that fails stays a call. Measure what it saves first: for now a `const` is the way to have it.
 - Count the `unwrap_or` calls that fall back to 0, `""` or empty bytes again in a few weeks. If new ones hide mistakes, have `squire check` ask for a comment that says why the default is right.
 - Make the message of `ok_or` and `expect` late in more cases. The compiler does it when the message holds only names, fields and lengths, and the value is no resource. One with other calls in it, such as `{b.hex()}`, is made each time. A `lazy` parameter, like Swift's `@autoclosure`, would cover all.
 - Let `unwrap_or` take a resource. Its default would have to be `own`, which refuses a list that the caller keeps.
 - Give Bytes `insert`. Only lists have it.
+- Make `xs.pop_first()` as fast for a long queue as for a short one. It moves all other items up: 20 ns for 16 items, 0.4 µs for 1,000, 70 µs for 200,000. No queue in Squire is long now. A `Queue` type could do it, but classes cannot hold resources, and a program that has a `Queue` of its own, as the drivers do, could not use it.
+- Let go of what `xs.pop()` takes off a list at once. The list keeps it in memory until another item takes its place, and clearing that made a `pop` with a `push` 8 ns instead of 6.
+- Give Str a `repeat`, as lists have. It is `[" "].repeat(n).join("")` now.
+- Let the built-in methods be values by their names, as the ones written in Squire are: `lines.iter().map(Str.byte_len)`. It has to be `fn(s) { s.byte_len() }` now, as for a trait's methods.
+- Use functions of types as values, such as `args.iter().map(Expr.again)`, in `lang/parser`, once the seed is made from a parser that knows them.
 - Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
-- Use `use` lists over several lines in `lang/parser`.
+- Use `repeat`, and `use` lists over several lines, in `lang/parser`.
+- Make a new seed (`tools/seed.sh`) once Maps with bounded searches are on master. The compiler's own Maps, compiled into `lang/parser/seed.wasm`, still slow down with keys picked to have one hash.
 - Let a Map have keys that hold lists, and let code change a Set or a list of a field through a name of its own. The checker in `lang/parser` joins names into text for the first, and writes the whole path for the second.
 - Let a `provide` block take a class or a resource from a module, not only records and enums, so that a service's handles and their functions can be in files of their own.
 - Let `.Red` get its enum from what comes after it, as in `.Red == color`, `assert_eq(.Red, color)` or `[.Red, Color.Green]`. Today the first one has to be `Color.Red`.
@@ -111,15 +155,22 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Add an escape for any byte in Bytes literals, such as `b"\x00"`.
 - Make a Float of its 8 bytes. `lib/sqlite` works it out with arithmetic.
 - Let an object of a class be a key of a Map or an item of a Set. An `impl Eq` says when two are equal, but nothing gives them a hash that agrees with it.
+- Number the cases of an enum that has some holding values. `side.index()` and `Side.cases()` need all of them to hold nothing.
 - Order enums (Options too) and lists with `<`, and sort by them.
 - Give NaN one place in `sort`. Now it is first or last by its sign, and which sign `0.0 / 0.0` has depends on the CPU.
 - Let a trait require another, so that its default methods can use `==` on `Self`.
 - Let trait methods suspend, and take or make an `Iter`.
+- Let a parameter be a `sync Iter<T>`, which a plain `for` walks. Only functions can be `sync` now.
+- Make the fields of a record that hold functions say `sync fn`, or let them hold functions that suspend. They hold only `sync` ones now, and nothing says so where they are written.
+- Use `sync fn` in `lang/parser`, for its functions that call what they are passed with an `await` that does nothing, once the seed is made from a parser that knows it.
 - Give a function that takes or makes an `Iter` a resource, so a driver's Iter could be given its queue.
 - Implement traits for generic types that hold a resource, such as `Box<File>`.
 - Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
 - Let a library use WIT interfaces that the package using it allows.
 - Cancel a call to another component that is under way.
+- Tell a component with `use every` when a provider comes or goes. It asks again with `providers()` for now, and the providers it can have are those of the graph.
+- Let `use every` have a provider in a closure, and two of one list in one call: each is a resource, so `Disk.providers().iter().map(..)` and `copy(disks[0], disks[1])` are errors.
+- Let a component use an interface that hands out resources and serve it too. Squire cannot tell the two types of one name apart, so no component can stand between a file system and the programs that use it.
 - Read data files with `from_sqd` in the REPL, too. Only files and packages can.
 - Hold the prelude and the reader of data files (`lang/src/sqd.sq`) to the CRAP limit, as `squire test` holds other code. Rust's tests cover it, and they do not measure which ways it goes.
 - Give a program's code outside functions a CRAP score. Tests do not run it, so nothing says that it is risky.
@@ -136,6 +187,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let functions outside a test call a fake's helpers, so that tests in several files can share what they set up.
 - Make the tests of the checker in `lang/parser` quicker. Each one checks a small prelude first, which the interpreter takes most of a second for. Tests could share what a `lazy let` makes.
 - Make closures cheaper in compiled code. Wasmtime looks a function up in a table of its own each time a closure is made or called, which takes about 7% of `squire check`. A closure could hold the function's number in a table of the module instead, for `call_indirect`.
+- Name the functions of components, so that profiles and backtraces show more than numbers. Programs have a name section, but a world's component leaves it out: it would make its WebAssembly 10 to 20% larger. It could be an option of `squire-mkimage`.
 - Check whether a generic function can take a resource only once one is given to it. Each is checked again for that now, which is a sixth of the time the checker takes.
 - Let a type keep fields to its own file. Every field is for all to use now, so `squire api` shows a class's inner state too.
 - Make reading and writing a list's items cheaper. Each time, Wasmtime works out how big the whole array is, with three checks for overflow. That needs a patch in our fork.
@@ -143,6 +195,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a Stream between components hold any type, not only bytes, and end with any error, not only a Str or none. Records and resources need a patch to Wasmtime.
 - Drop resources that a component's globals and fields replaced while a Stream it gave away is open. They wait for the oldest such Stream to end, so a service with one endless Stream keeps them all.
 - Fix more errors with `squire fix`: a `let` that has to be a `var`, a match that misses cases, a function that nothing calls, and a dropped value of one of the program's own functions, once it knows which of them are pure. It leaves those with a choice in them (copy a list or take it with `own`, pass on a dropped `Result` with `?`) to whoever wrote the code.
+- Say why a variable of a `fake` cannot use a top-level `let` of the file: it is set before them, since they can call the fake. The error only says that the `let` is not defined, or has no value yet.
+- Give `U8x16` more to do, each once some code needs it: writing 16 bytes into Bytes, arithmetic, picking bytes by a table, comparing with another `U8x16`, and wider parts such as four U32s. Checksums, ciphers and drawing need those. It only searches now.
+- Use `U8x16` where the prelude and the compiler's lexer search text one byte at a time (`byte_find`, comments, names), once the seed knows the type. Measure it on a Raspberry Pi too: the numbers so far are from x86.
 
 ## System
 
@@ -160,6 +215,16 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Garbage-collected heaps: there is room for 127 at once, and a program that would need one more does not start.
 - Garbage-collected heaps: test in QEMU that a program whose heap is corrupted traps, and leaves the kernel running. No WebAssembly can do that to its own heap, so it was only tried by hand.
 - Array accesses in Squire programs check the index twice, once for Squire's error and once for WebAssembly's. Dropping one takes a change to Cranelift, and made tight loops up to 8% faster and the lexer at most 3%.
+
+## The network stack (`components/netstack`)
+
+- Run between calls. The stack only works while a call waits, so what got lost is sent again, and a peer or a ping answered, only then. A program that leaves a connection with bytes still under way depends on someone else's call.
+- Wake a waiting call when what it waits for is there, once the language has `until`. Now each one looks again after every frame, and at least every 100 ms (`until` in main.sq).
+- Have more than 64 KiB under way on a connection (window scaling). Over a long way that limits its speed: about 0.6 MB/s at 100 ms.
+- Use what the peer says it has after a gap (SACK). The stack tells peers, but only counts their repeated acknowledgements itself, so several losses at once take it longer.
+- Find out how large packets to a peer can be, and listen to what routers say (ICMP). It sends up to 1,500 bytes, and a path that takes less stalls a connection.
+- Put IP packets together that came in fragments. They are dropped, so a DNS answer that a router split never arrives.
+- Speak IPv6.
 
 ## The shell and SSH
 

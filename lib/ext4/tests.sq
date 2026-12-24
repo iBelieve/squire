@@ -285,13 +285,13 @@ test "attributes are kept in the inode, or in a block" {
 
 /// A change that has to fail, on a disk with a file and a folder with one
 /// in it: why it did. Nothing can be committed after it.
-fn refused(change: fn(Volume<Memory>) -> Result<Nil, Str>) -> Result<Str, Str> {
+fn refused(change: sync fn(Volume<Memory>) -> Result<Nil, Str>) -> Result<Str, Str> {
     let volume = Volume.open_to_write(formatted(.Plain)?)?
     let folder = volume.create_folder(volume.root()?, "folder")?
     let _ = volume.create(folder, "in it")?
     let _ = volume.create(volume.root()?, "file")?
     volume.commit()?
-    match await change(volume) {
+    match change(volume) {
         Ok(_) => Err("it did not fail"),
         Err(why) => {
             assert_eq(volume.commit(), Err(why))
@@ -525,7 +525,7 @@ fn LinuxJournal.add(self, kind: Int, own data: Bytes, sum: Int) -> Nil {
 fn LinuxJournal.change(self, to: Int, value: U8) -> Nil {
     var number = bytes(4)
     number.set_be(0, u32(self.sequence))
-    let data = bytes((0..BLOCK).iter().map(fn(_) { value }).to_list())
+    let data = bytes([value].repeat(BLOCK))
     var tags = bytes(BLOCK)
     tags.set_be(12, u32(to))
     tags.set_be(16, u32(8))

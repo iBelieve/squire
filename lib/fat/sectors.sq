@@ -12,7 +12,9 @@ pub fn Sectors<D>.new(disk: D) -> Sectors<D> {
 }
 
 /// The `count` sectors from sector `start`: any number of them.
-pub fn Sectors<D>.read(self, start: Int, count: Int) -> Result<Bytes, Str> {
+pub fn Sectors<D>.read(self, start: Int, count: Int) -> Result<Bytes, Str>
+    requires start >= 0 && count >= 0
+{
     self.noted(read_bytes(self.disk, start: start * SECTOR, count: count * SECTOR))
 }
 

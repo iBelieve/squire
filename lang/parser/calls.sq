@@ -3,23 +3,22 @@ use @/args/argument
 use @/auto_traits/auto_named
 use @/builtins/{Builtin, builtin, is_place_form}
 use @/checker/Checker
-use @/known/Slot
+use @/known/{Slot, TraitMethod}
 use @/notes/{Filled, Note}
 use @/places/Place
 use @/scope/BUILT_IN_TYPES
-use @/tree/{Arg, Expr}
+use @/tree/{Arg, Expr, Name}
 use @/types/{INT, Ty, option}
-use @/known/TraitMethod
 use @/own/collection
 
 /// The methods of Map and Set that change them, so that need one that may change.
 let COLLECTION_CHANGES = ["Map.insert", "Map.remove", "Map.clear", "Set.insert", "Set.remove", "Set.clear"]
 
 /// Their methods that only their other methods call: they could break what the class keeps true.
-let COLLECTION_OWN = ["Map.at", "Map.entry_of", "Map.place", "Map.rebuild"]
+let COLLECTION_OWN = ["Map.at", "Map.code", "Map.entry_of", "Map.place", "Map.rebuild", "Map.search"]
 
 /// What the code made for a world's imports calls: `__host(import, owns, args...)`.
-let HOST = "__host"
+pub let HOST = "__host"
 
 /// A function that code calls: its name, its type here, its parameters, and which of those take what they are
 /// given for good.
@@ -40,11 +39,17 @@ fn Checker.note_type_args(self, note: Note, first: Int) {
 pub fn Checker.call_type(self, note: Note, callee: Expr, args: List<Arg>) -> Result<Ty, Str> {
     let .Var(name) = callee.kind else {
         let all = self.arranged(note, "this function", None, args)?
+        let first = self.instances.len()
         let ty = self.expr(callee)?
+        // `(Point.norm)(p)` calls that function by its name.
+        if callee.note.means is Some(_) {
+            self.note_callee_type(note, ty)
+            self.note_type_args(note, first)
+        }
         return self.call(Called { name: "this function", ty, slots: None, owns: [] }, all)
     }
     let of = name.means
-    if !self.is_value(of) && (self.known.types.contains_key(of) || BUILT_IN_TYPES.contains(of)) {
+    if self.is_type(of) {
         // `Counter(args)`: `Counter.new(args)`.
         if self.known.globals.contains_key("{of}.new") {
             return self.static_call(note, of, name: "new", args)
@@ -59,18 +64,89 @@ pub fn Checker.call_type(self, note: Note, callee: Expr, args: List<Arg>) -> Res
     self.call_named(note, of, args)
 }
 
+/// Whether `name` means a type here, not a value.
+pub fn Checker.is_type(self, name: Str) -> Bool {
+    !self.is_value(name) && (self.known.types.contains_key(name) || BUILT_IN_TYPES.contains(name))
+}
+
+/// `Type.name` as a value, as in `packet.and_then(Datagram.from_packet)`: the function `fn Type.name(...)`. One that is a
+/// method takes what it is called on first. `expr` is all of it.
+pub fn Checker.type_function(self, expr: Expr, of: Str, name: Str) -> Result<Ty, Str> {
+    let f = "{of}.{name}"
+    let Some(global) = self.known.globals.get(f) else { return Err(self.no_type_function(of, name)) }
+    if !global.is_static {
+        let _ = self.has_method(key: of, name)?
+        let is_resource = match self.known.types.get(of) { Some(info) => info.is_resource, None => false }
+        if name == "drop" && is_resource {
+            return Err("drop runs by itself when the owner is done with it, so it is never passed as a value")
+        }
+        // The check that this may change looks at the arguments of a call.
+        if COLLECTION_CHANGES.contains(f) || global.changes is Some(_) {
+            return Err("{f} changes what it is given, so it is only called, never passed as a value")
+        }
+    }
+    self.visible(f)?
+    let function = Name.of(f)
+    expr.note.means = Some(Expr.of(expr.at, .Var(function)))
+    self.named(function)
+}
+
+/// Why the type `of` has no function `name` that can be a value, which no code defines.
+fn Checker.no_type_function(self, of: Str, name: Str) -> Str {
+    let is_enum = self.known.is_enum(.Named { name: of, args: [] })
+    let is_method = match builtin(name) { Some(found) => found.is_method && BUILT_IN_TYPES.contains(of), None => is_enum && name == "index" }
+    if is_method {
+        return "{name} is a built-in method: call it, or pass fn(x) {{ x.{name}() }} instead"
+    }
+    if is_enum && name == "cases" {
+        return "{of}.cases is built in: call it, or pass fn() {{ {of}.cases() }} instead"
+    }
+    "{of} has no function {name}{self.instead_of(key: of, name)}"
+}
+
 /// `ty_name.name(args)`: the static function `fn Type.name(...)`.
 fn Checker.static_call(self, note: Note, of: Str, name: Str, args: List<Arg>) -> Result<Ty, Str> {
     let f = "{of}.{name}"
     match self.known.globals.get(f) {
         Some(global) if global.is_static => {}
         Some(_) => return Err("{f} is a method: call it on a {of}, like x.{name}()"),
+        None if name == "cases" && self.known.is_enum(.Named { name: of, args: [] }) => return self.cases_call(note, of, args),
         None => return Err("{of} has no static function {name}: fn {of}.{name}(...) defines one"),
     }
     let (called, all) = self.called_global(note, f, args)?
     let ret = self.call(called, all)?
     note.callee = Some(.Static(f))
     Ok(ret)
+}
+
+/// `Side.cases()`: every case of an enum, in the order of their numbers.
+fn Checker.cases_call(self, note: Note, of: Str, args: List<Arg>) -> Result<Ty, Str> {
+    if args.len() > 0 {
+        return Err("{of}.cases takes 0 arguments, not {args.len()}")
+    }
+    let ty = Ty.Named { name: of, args: [] }
+    if !self.known.is_plain_enum(ty) {
+        return Err("{of}.cases() lists the cases of an enum that all hold nothing, and some of {of}'s hold values")
+    }
+    self.use_type(of)
+    note.callee = Some(.Cases(of))
+    Ok(.List(ty))
+}
+
+/// `side.index()`: where the case is in `Side.cases()`. `of` is the enum.
+fn Checker.index_call(self, note: Note, of: Ty, args: List<Arg>) -> Result<Ty, Str> {
+    let shown = self.shown(of)
+    if args.len() > 0 {
+        return Err("{shown}.index takes 0 arguments, not {args.len()}")
+    }
+    if !self.known.is_plain_enum(of) {
+        return Err("index() is for an enum whose cases all hold nothing, and some of {shown}'s hold values")
+    }
+    if let Some(name) = of.key() {
+        self.use_type(name)
+    }
+    note.callee = Some(.CaseIndex)
+    Ok(INT)
 }
 
 /// The global function `f`, for a call of it with `args`, and all its arguments.
@@ -169,6 +245,10 @@ fn Checker.call_import(self, args: List<Expr>) -> Result<Ty, Str> {
 /// `take(x.file)` and `replace(x.file, new)`: change a place, giving back what it held, which may be a resource.
 fn Checker.change_place(self, name: Str, args: List<Expr>) -> Result<Ty, Str> {
     let ty = self.changeable_place(name, args[0])?
+    // What takes the list out of a var may change it.
+    if let Some((_, local)) = self.whole_var(args[0]) {
+        self.var_changes(local)?
+    }
     if name == "take" {
         if collection(self.resolve(ty)) is None && !self.unify(ty, option(self.unknowns.fresh())) {
             return Err("take leaves None or an empty list, so it works on an Option, a list, Bytes, a Map or a Set, not on a {self.shown(ty)}: replace(x, new) works on anything")
@@ -179,7 +259,7 @@ fn Checker.change_place(self, name: Str, args: List<Expr>) -> Result<Ty, Str> {
     self.expect(args[1], ty, "the new value")?
     let place = args[0].place()
     if let Some(of) = place {
-        self.not_shared(of.shown(), args[1], ty, changes: true)?
+        self.not_shared(of.shown(), args[1], ty)?
     }
     self.consume_to(.Change, args[1], ty)?
     // The new value is worked out after the place's object, and must not move it: replace(x, eat(x)).
@@ -193,12 +273,12 @@ fn Checker.change_place(self, name: Str, args: List<Expr>) -> Result<Ty, Str> {
 }
 
 /// Fail if a resource is passed to a built-in that would keep or copy it: only print, str and drop take one, and len,
-/// push, insert and pop a list of them.
+/// push, insert, pop and pop_first a list of them.
 fn Checker.built_in_takes(self, name: Str, types: List<Ty>) -> Result<Nil, Str> {
     if types.iter().any(fn(ty) { self.resolve(ty) is .Iter { .. } }) {
         return Err("{name} cannot take an Iter: use its items, like it.to_list()")
     }
-    let takes_list = ["len", "push", "insert", "pop"].contains(name) && types.len() > 0 && self.resolve(types[0]) is .List(_) | .Var(_)
+    let takes_list = ["len", "push", "insert", "pop", "pop_first"].contains(name) && types.len() > 0 && self.resolve(types[0]) is .List(_) | .Var(_)
     if ["print", "str", "drop"].contains(name) || takes_list {
         return Ok(nil)
     }
@@ -239,7 +319,7 @@ fn Checker.call(self, called: Called, args: List<Expr>) -> Result<Ty, Str> {
 pub fn Checker.method_call(self, note: Note, base: Expr, name: Str, args: List<Arg>) -> Result<Ty, Str> {
     // `Counter.new(...)`: a type's name, not a value's.
     if let .Var(of) = base.kind {
-        if !self.is_value(of.means) && (self.known.types.contains_key(of.means) || BUILT_IN_TYPES.contains(of.means)) {
+        if self.is_type(of.means) {
             return self.static_call(note, of: of.means, name, args)
         }
     }
@@ -275,6 +355,9 @@ pub fn Checker.method_call(self, note: Note, base: Expr, name: Str, args: List<A
             note.callee = Some(.Trait(name))
             return Ok(ret)
         }
+    }
+    if name == "index" && self.known.is_enum(ty) {
+        return self.index_call(note, ty, args)
     }
     if let Some(found) = builtin(name) {
         return self.built_in_method(note, found, base, base_type, args)
@@ -374,8 +457,8 @@ fn Checker.built_in_method(self, note: Note, found: Builtin, base: Expr, base_ty
     let all = self.arranged(note, name, found.slots(), args)?
     note.callee = Some(.Builtin)
     var types = [base_type]
-    // What a list is given is likely one of its items.
-    let item = match self.resolve(base_type) { .List(of) => Some(of), _ => None }
+    // What a list is given is likely one of its items, and what sixteen bytes are, one of those.
+    let item = match self.resolve(base_type) { .List(of) => Some(of), .U8x16 => Some(Ty.Integer(.U8)), _ => None }
     for (i, arg) in all.iter().enumerate() {
         let ty = self.expr_for(arg, if name == "insert" && i == 0 { Some(INT) } else { item })?
         types.push(match item { Some(of) if self.resolve(of) == self.resolve(ty) => ty, _ => self.base(ty) })

@@ -21,7 +21,7 @@ fn eval(inputs: &[&str]) -> Vec<String> {
 }
 
 /// `line`, without the end that says whether a function is pure: that has
-/// tests of its own, in `crate::purity`.
+/// tests of its own, in `purity_tests.rs`.
 fn without_purity(line: &str) -> &str {
     [", not pure", ", pure", ", pure if its arguments are"]
         .iter()
@@ -1099,7 +1099,7 @@ fn enums_and_match() {
     );
     assert_eq!(
         one("match 1 { One => 1 }"),
-        "syntax error: in a pattern, a case has a dot before its name: .One"
+        "type error: One is not defined: in a pattern, a name with a capital is a const, and a new name starts with a small letter"
     );
     // Two enums can share a case.
     assert_eq!(
@@ -1223,7 +1223,9 @@ fn cases_have_a_dot() {
     }
     assert_eq!(
         eval(&[defs, "match Color.Red { Red => 1, _ => 2 }"]),
-        ["syntax error: in a pattern, a case has a dot before its name: .Red"]
+        [
+            "type error: Red is not defined: the case of Color is .Red, or Color.Red where nothing says its type"
+        ]
     );
 }
 
@@ -1394,6 +1396,39 @@ fn an_address_book_without_nil() {
 }
 
 #[test]
+fn a_map_stays_whole_when_a_key_has_no_hash() {
+    // One nested too deeply for a hash goes in while the map is small. The
+    // key that makes it need a table is refused then, before any change.
+    let mut inputs = vec![
+        "enum T { Leaf(Int), Node(T) }",
+        "fn deep(n: Int) -> T { var t = T.Leaf(0); for _ in 0..n { t = T.Node(t) }; t }",
+        "var m: Map<T, Int> = Map()",
+        "m[deep(300)] = 1",
+        "for i in 1..8 { m[T.Leaf(i)] = i }",
+        "m[T.Leaf(8)] = 8",
+    ];
+    let lines = eval(&inputs);
+    assert!(
+        lines[0].starts_with("error: hash: this value is nested too deeply to hash"),
+        "{lines:?}"
+    );
+    inputs.push("(m.len(), m.keys().count(), m.get(T.Leaf(7)), m.contains_key(T.Leaf(8)))");
+    assert!(eval(&inputs)[0].starts_with("(8, 8, Some(7), false) : "));
+}
+
+#[test]
+fn maps_with_long_keys_compare() {
+    // Their keys' hashes are known, and do not count as work to compare.
+    let lines = eval(&[
+        "let long = [\"0123456789abcdef\"].repeat(32768).join(\"\")",
+        "var m: Map<Str, Int> = Map()",
+        "for i in 0..40 { m[long + str(i)] = i }",
+        "m == m.copy()",
+    ]);
+    assert_eq!(lines.last().unwrap(), "true : Bool");
+}
+
+#[test]
 fn long_chains_of_records_print_compare_and_go() {
     let node = "record Node { value: Int, next: Option<Node> }";
     let chain = |n: u32| {
@@ -1561,7 +1596,7 @@ fn methods_belong_to_their_type() {
     );
     assert_eq!(
         one("fn Nope.x(self) {}"),
-        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
+        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, U8x16, Mask16, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
     );
 }
 
@@ -2324,7 +2359,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Eq, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.rev, List.reverse, List.sort_by, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.values, Option, Option.and_then, Option.expect, Option.map, Option.ok_or, Option.unwrap_or, Range.iter, Range.rev, Result, Result.and_then, Result.expect, Result.map, Result.map_err, Result.ok, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
+            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Eq, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.repeat, List.rev, List.reverse, List.sort_by, Map, Map.at, Map.clear, Map.code, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.search, Map.values, Option, Option.and_then, Option.expect, Option.map, Option.ok_or, Option.unwrap_or, Range.iter, Range.rev, Result, Result.and_then, Result.expect, Result.map, Result.map_err, Result.ok, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
         ]
     );
 }
@@ -2550,7 +2585,7 @@ fn class_errors() {
     // A static function is for a type that exists.
     assert_eq!(
         one("fn Nope.make() -> Int { 1 }"),
-        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
+        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, U8x16, Mask16, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
     );
     // A static function does not hide a built-in method of its name.
     assert_eq!(
@@ -3184,7 +3219,11 @@ fn contracts_say_what_is_true_of_a_call() {
         // Nothing says that a function it is given only looks.
         (
             "fn f(n: Int, ok: fn(Int) -> Bool) requires ok(n) { print(n) }",
-            "type error: ok can suspend, so its call needs `await` before it: other tasks may run while it waits",
+            "type error: ok can suspend if this function is passed one that does, so its call needs `await` before it, unless its parameter's type is sync fn(...)",
+        ),
+        (
+            "fn f(n: Int, ok: sync fn(Int) -> Bool) requires ok(n) { print(n) }",
+            "type error: a contract only looks at values, but that of f calls ok, which could do anything",
         ),
         // What it makes itself can change.
         (
@@ -3437,8 +3476,12 @@ fn types_say_what_is_true_of_their_values() {
             "type error: Outer needs inner.n > 0 cannot be kept: inner holds an object (Inner) that can change with nothing to check this",
         ),
         (
+            "class Inner { var n: Int }; class C { inners: Map<Str, Inner>, invariant self.count() > 0 }; fn C.count(self) -> Int { self.inners.len() }",
+            "type error: C needs self.count() > 0 cannot be kept: inners holds an object (Inner) that can change with nothing to check this",
+        ),
+        (
             "class C { names: Map<Str, Int>, invariant self.count() > 0 }; fn C.count(self) -> Int { self.names.len() }",
-            "type error: C needs self.count() > 0 cannot be kept: names holds an object (Map) that can change with nothing to check this",
+            "",
         ),
         (
             "class Fixed { n: Int }; class C { fixed: Fixed, names: Map<Str, Int>, var n: Int, invariant n > fixed.n }",
@@ -4414,7 +4457,7 @@ fn calls_that_can_suspend_need_await_and_only_they() {
     assert_eq!(
         eval(&["fn apply(k: fn() -> Int) -> Int { k() }"]),
         [
-            "type error: k can suspend, so its call needs `await` before it: other tasks may run while it waits"
+            "type error: k can suspend if this function is passed one that does, so its call needs `await` before it, unless its parameter's type is sync fn(...)"
         ]
     );
     // An `await` with nothing that can suspend after it is an error.
@@ -4454,6 +4497,129 @@ fn calls_that_can_suspend_need_await_and_only_they() {
             "fn g() -> Int { await f(f(1)) + 1 }\nfn h() -> Option<Int> { Some(await f(2)) }"
         ]),
         ["g : fn() -> Int, suspends", "h : fn() -> Option<Int>, suspends"]
+    );
+}
+
+#[test]
+fn a_sync_function_cannot_suspend() {
+    let last = |inputs: &[&str]| eval(inputs).pop().unwrap();
+    let goes = |line: usize, why: &str| {
+        format!("type error: line {line}: it goes where a function that cannot suspend goes, but {why}")
+    };
+    let apply = "fn apply(k: sync fn() -> Int) -> Int { k() }";
+    let slow = "fn slow() -> Int { await yield_now(); 1 }";
+    assert_eq!(one(apply), "apply : fn(sync fn() -> Int) -> Int");
+    // It is called without `await`, and can be passed on, by itself or in
+    // another. In one input, and in several.
+    let on = "fn on(j: sync fn() -> Int) -> Int { apply(j) + apply(fn() { j() + 1 }) }";
+    assert_eq!(last(&[apply, on, "on(fn() { 2 })"]), "5 : Int");
+    assert_eq!(last(&[&format!("{apply}\n{on}\nprint(on(fn() {{ 2 }}))")]), "5");
+    // One that suspends cannot go there.
+    assert_eq!(
+        last(&[&format!("{apply}\n{slow}\nfn f() -> Int {{ await apply(slow) }}")]),
+        goes(3, "it calls slow (line 3), which can suspend")
+    );
+    assert_eq!(
+        last(&[apply, slow, "apply(slow)"]),
+        "type error: it goes where a function that cannot suspend goes, but it calls slow (line 1), which can suspend"
+    );
+    // Nor one that the function itself may be passed one for.
+    for passes in ["apply(j)", "apply(fn() { await j() })"] {
+        assert_eq!(
+            last(&[&format!("{apply}\nfn on(j: fn() -> Int) -> Int {{ {passes} }}")]),
+            goes(
+                2,
+                "on can be passed one that suspends: write sync fn(...) for the type of its parameter"
+            )
+        );
+    }
+    // Its function can take one that suspends too.
+    let both = "fn both(k: sync fn() -> Int, j: fn() -> Int) -> Int { k() + await j() }";
+    assert_eq!(
+        last(&[both, slow, "fn f() -> Int { await both(k: fn() { 1 }, j: slow) }"]),
+        "f : fn() -> Int, suspends"
+    );
+    assert_eq!(
+        one("fn two(k: sync fn() -> Int) -> Int { k() + await k() }"),
+        "type error: nothing after this `await` can suspend: remove the `await`"
+    );
+    // A trait says it, and its impls as the trait does.
+    let each = "trait Each { fn each(self, k: sync fn() -> Int) -> Int }";
+    let by = |ty: &str, call: &str| {
+        format!("{each}\nimpl Each for Int {{ fn each(self, k: {ty}) -> Int {{ {call} }} }}")
+    };
+    let go = "fn go<T: Each>(x: T) -> Int { x.each(fn() { 7 }) }";
+    assert_eq!(last(&[&by("sync fn() -> Int", "k()"), go, "go(1)"]), "7 : Int");
+    assert_eq!(
+        last(&[&by("fn() -> Int", "await k()")]),
+        "type error: line 2: Int.each should be fn(Int, sync fn() -> Int) -> Int, as trait Each says, not fn(Int, fn() -> Int) -> Int"
+    );
+    assert_eq!(
+        last(&[
+            "trait Each { fn each(self, k: fn() -> Int) -> Int }\nimpl Each for Int { fn each(self, k: sync fn() -> Int) -> Int { k() } }"
+        ]),
+        "type error: line 2: Int.each should be fn(Int, fn() -> Int) -> Int, as trait Each says, not fn(Int, sync fn() -> Int) -> Int"
+    );
+    // A record holds only functions that cannot suspend, whatever function
+    // puts them there.
+    let op = "record Op { run: fn() }";
+    assert_eq!(
+        last(&[op, "fn keep(run: sync fn()) -> Op { Op { run } }"]),
+        "keep : fn(sync fn()) -> Op"
+    );
+    assert_eq!(
+        last(&[&format!("{op}\nfn keep(run: fn()) -> Op {{ Op {{ run }} }}")]),
+        goes(
+            2,
+            "keep can be passed one that suspends: write sync fn(...) for the type of its parameter"
+        )
+    );
+    // Code that passes one that suspends keeps the function as it is.
+    assert_eq!(
+        last(&[
+            "fn apply(k: fn() -> Int) -> Int { await k() }",
+            slow,
+            "fn f() -> Int { await apply(slow) }",
+            apply
+        ]),
+        "type error: apply would change type from fn(fn() -> Int) -> Int to fn(sync fn() -> Int) -> Int, but f uses it: redefine it too, in the same input"
+    );
+    // It also goes where one that may suspend does.
+    assert_eq!(
+        last(&[
+            slow,
+            "fn pick(k: sync fn() -> Int, j: fn() -> Int, c: Bool) -> Int { let f = if c { k } else { j }; await f() + await [k, slow][0]() }"
+        ]),
+        "pick : fn(sync fn() -> Int, fn() -> Int, Bool) -> Int, suspends"
+    );
+    // A variable keeps its type, whichever code changes it.
+    let cb = "var cb: sync fn() -> Int = fn() { 1 }";
+    for change in ["cb = slow", "let _ = replace(cb, slow)", "fn set() { cb = slow }"] {
+        for inputs in [&[slow, cb, change][..], &[&[slow, cb, change].join("\n")]] {
+            let said = last(inputs);
+            assert!(
+                said.contains("cannot suspend goes") || said.contains("one that cannot goes"),
+                "{change}: {said}"
+            );
+        }
+    }
+    assert_eq!(last(&[slow, cb, "cb = fn() { 2 }", "cb()"]), "2 : Int");
+    // An Iter cannot be `sync`, so only `await` helps.
+    assert_eq!(
+        one("fn total(xs: Iter<Int>) -> Int { xs.sum() }"),
+        "type error: Iter.sum can suspend, so its call needs `await` before it: other tasks may run while it waits"
+    );
+    // Two functions side by side can be swapped, `sync` or not.
+    let said = last(&[
+        "fn run(a: sync fn(Int) -> Int, b: fn(Int) -> Int) -> Int { a(1) + await b(2) }",
+        "run(fn(n) { n }, fn(n) { n * 2 })",
+    ]);
+    assert!(said.contains("name"), "{said}");
+    // `sync` is a word only there.
+    assert_eq!(last(&["let sync = 1", "sync + 1"]), "2 : Int");
+    assert_eq!(
+        one("fn f(x: sync Int) { print(x) }"),
+        "syntax error: sync goes before a function's type, like sync fn(Int) -> Bool"
     );
 }
 
@@ -4954,6 +5120,10 @@ fn a_list_cannot_change_while_a_loop_walks_it() {
     );
     assert_eq!(
         eval(&["{ var xs = [1, 2]; for x in xs { xs.pop() } }"]),
+        ["type error: xs cannot change inside a loop that walks it"]
+    );
+    assert_eq!(
+        eval(&["{ var xs = [1, 2]; for x in xs { xs.pop_first() } }"]),
         ["type error: xs cannot change inside a loop that walks it"]
     );
     assert_eq!(
@@ -6412,6 +6582,10 @@ fn nothing_else_changes_how_a_map_works() {
     assert_eq!(
         one("{ var m = Map(); m[1] = 1; m.place(2, 100) }"),
         "type error: Map's method place is its own: use its others, like x.len()"
+    );
+    assert_eq!(
+        one("(1).__key_order(2)"),
+        "type error: __key_order: a Map's method is its own: compare with ==, or < on numbers and strings"
     );
     assert_eq!(
         one("fn Map<K, V>.lose(self) -> Nil { self.count = 0 }"),

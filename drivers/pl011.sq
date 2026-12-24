@@ -23,28 +23,28 @@ use squire:hw/Device for "dt:arm,pl011"
 
 // PL011 registers (ARM PrimeCell UART, DDI 0183): data, flags, interrupt
 // mask, interrupt clear.
-let DR = u32(0x00)
-let FR = u32(0x18)
-let IMSC = u32(0x38)
-let ICR = u32(0x44)
+const DR = u32(0x00)
+const FR = u32(0x18)
+const IMSC = u32(0x38)
+const ICR = u32(0x44)
 
 // The flag that says the receive FIFO is empty.
-let FR_RXFE = u32(1) << 4
+const FR_RXFE = u32(1) << 4
 // Framing, parity, break and overrun errors, which come with a byte in DR.
-let DR_ERRORS = u32(0xf00)
+const DR_ERRORS = u32(0xf00)
 
 // Interrupts: bytes received, bytes left waiting in the FIFO, and the four
 // receive errors.
-let RXIM = u32(1) << 4
-let RTIM = u32(1) << 6
-let ERRORS_IM = u32(0b1111) << 7
+const RXIM = u32(1) << 4
+const RTIM = u32(1) << 6
+const ERRORS_IM = u32(0b1111) << 7
 
 // The most values the kernel writes for one `write32_each`.
-let MAX_EACH = 4096
+const MAX_EACH = 4096
 
 // The byte that makes the driver trap on purpose: Ctrl-\ (ASCII FS), which
 // makes a Unix program quit with a core dump.
-let CRASH = u8(0x1c)
+const CRASH = u8(0x1c)
 
 // The UART, with its receive interrupts turned on.
 let registers = Device.mmio()
@@ -85,7 +85,7 @@ fn received() -> Bytes {
         let data = registers.read32(DR)
         if data & DR_ERRORS == 0 {
             let byte = u8(data & 0xff)
-            assert(byte != CRASH, "Ctrl-\\ typed")
+            assert(byte != CRASH, r"Ctrl-\ typed")
             out.push(byte)
         }
     }
@@ -112,9 +112,7 @@ fake Device {
             return if arrived.len() == 0 { FR_RXFE } else { 0 }
         }
         assert_eq(offset, DR)
-        let data = arrived[0]
-        arrived = arrived[1..arrived.len()]
-        data
+        arrived.pop_first()
     }
 
     fn Registers.write32(self, _offset: U32, _value: U32) {}

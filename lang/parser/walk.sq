@@ -80,8 +80,13 @@ fn in_arms(arms: List<Arm>) -> List<Node> {
 
 /// Whether `fits` is true for a statement or an expression in `body`, or in what
 /// those hold.
-pub fn any_node(body: List<Stmt>, into_functions: Bool, fits: fn(Node) -> Bool) -> Bool {
-    var pending = stmts(body).reverse()
+pub fn any_node(body: List<Stmt>, into_functions: Bool, fits: fn(Node) -> Bool) -> Bool { await any_of(stmts(body), into_functions, fits) }
+
+/// Whether `fits` is true for `expr`, or for a statement or an expression in it.
+pub fn any_in(expr: Expr, into_functions: Bool, fits: fn(Node) -> Bool) -> Bool { await any_of([.Expr(expr)], into_functions, fits) }
+
+fn any_of(nodes: List<Node>, into_functions: Bool, fits: fn(Node) -> Bool) -> Bool {
+    var pending = nodes.reverse()
     while pending.len() > 0 {
         let node = pending.pop()
         if await fits(node) {

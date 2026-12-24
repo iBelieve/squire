@@ -56,6 +56,8 @@ pub fn kind(checker: &Checker, ty: &Ty) -> String {
         Ty::Char => "Char".into(),
         Ty::Str => "Str".into(),
         Ty::Bytes => "Bytes".into(),
+        Ty::U8x16 => "U8x16".into(),
+        Ty::Mask16 => "Mask16".into(),
         Ty::Range => "Range".into(),
         Ty::Writer => "Writer".into(),
         Ty::List(item) => format!("List<{}>", kind(checker, item)),
@@ -106,6 +108,7 @@ pub const FORMS: &[&str] = &[
     "expr Char for a U8",
     "expr Str",
     "expr list",
+    "expr list of number literals",
     "expr name",
     "expr unary",
     "expr await",
@@ -139,6 +142,8 @@ pub const FORMS: &[&str] = &[
     "expr match with a guard that suspends",
     "expr ?",
     "stmt let",
+    "stmt const",
+    "stmt comptime assert",
     "stmt let tuple",
     "stmt let record",
     "stmt let else",
@@ -182,6 +187,8 @@ pub const FORMS: &[&str] = &[
     "callee method",
     "callee static",
     "callee trait",
+    "callee cases",
+    "callee index of a case",
     "piece text",
     "piece code",
 ];
@@ -272,6 +279,7 @@ pub fn pattern(p: &Pattern) -> &'static str {
         Pattern::Range(_) => "pattern range",
         Pattern::Str(_) => "pattern Str",
         Pattern::Bool(_) => "pattern Bool",
+        Pattern::Const(_) => unreachable!("checked code has the const's value"),
         Pattern::Case(_, None) => "pattern case",
         Pattern::Case(_, Some(_)) => "pattern case holding",
         Pattern::Tuple(_) => "pattern tuple",
@@ -288,6 +296,8 @@ pub fn callee(callee: &Callee) -> &'static str {
         Callee::Method(_) => "callee method",
         Callee::Static(_) => "callee static",
         Callee::Trait(_) => "callee trait",
+        Callee::Cases(_) => "callee cases",
+        Callee::CaseIndex => "callee index of a case",
     }
 }
 

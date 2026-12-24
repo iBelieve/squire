@@ -18,13 +18,13 @@ use @/room/Hold
 /// The most bytes of a file to answer with at a time: what OpenSSH's server
 /// gives. A client that gets fewer than it asked for asks for the rest,
 /// which is out of order if it has asked for more meanwhile.
-let MAX_READ = 255 * 1024
+const MAX_READ = 255 * 1024
 
 /// The most files and folders a client can have open.
-let MAX_OPEN = 16
+const MAX_OPEN = 16
 
 /// The entries of a folder to answer with at a time.
-let MAX_ITEMS = 100
+const MAX_ITEMS = 100
 
 /// A folder that is open to be listed.
 class Listing {
@@ -226,7 +226,7 @@ fn Session.write(self, number: Int, offset: Int, part: Bytes) -> Result<Nil, Fai
     }
 }
 
-let NOT_WRITTEN = "it was not opened to be written"
+const NOT_WRITTEN = "it was not opened to be written"
 
 fn Session.resize(self, number: Int, size: Option<Int>) -> Result<Nil, Failure> {
     self.check(number)?

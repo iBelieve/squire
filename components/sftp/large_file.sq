@@ -46,7 +46,7 @@ fn LargeFile.more(self) -> Result<Bool, Failure> {
     failed(why)
 }
 
-let CHANGED = "the file changed: try again"
+const CHANGED = "the file changed: try again"
 
 /// The `length` bytes from `offset` on, or fewer at the end.
 pub fn LargeFile.read(self, offset: Int, length: Int) -> Result<Bytes, Failure>

@@ -2,10 +2,10 @@
 // as the clock counts them.
 
 /// How many seconds a day has.
-pub let DAY = 24 * 60 * 60
+pub const DAY = 24 * 60 * 60
 
 /// The calendar repeats after this many days: 400 years.
-let CYCLE = 400 * 365 + 97
+const CYCLE = 400 * 365 + 97
 
 /// The year, month and day that is `days` after 1970-01-01.
 pub fn date(days: Int) -> (Int, Int, Int)

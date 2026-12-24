@@ -30,10 +30,7 @@ allow = [
 confidence-threshold = 0.9
 unused-allowed-license = "allow"
 exceptions = [
-    # smoltcp and its storage crate: 0BSD is public-domain-like.
-    { allow = ["0BSD"], crate = "smoltcp" },
-    { allow = ["0BSD"], crate = "managed" },
-    # SSH, as free as those.
+    # SSH: 0BSD is public-domain-like.
     { allow = ["0BSD"], crate = "sunset" },
     { allow = ["0BSD"], crate = "sunset-sshwire-derive" },
     # Mozilla's root certificates as data: a permissive data license.

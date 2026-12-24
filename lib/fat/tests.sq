@@ -58,15 +58,15 @@ impl Disk for Memory {
 
 /// How many clusters the disks have, of a sector each: so many of FAT12's
 /// that an entry of its table is in two sectors.
-let CLUSTERS = 400
-let CLUSTERS_16 = 4100
+const CLUSTERS = 400
+const CLUSTERS_16 = 4100
 
 /// The sector of FAT32's that says how many clusters are free.
-let INFO = 1
+const INFO = 1
 
 /// Where FAT12 and FAT16 have the first table, and FAT32.
-let TABLE = 1
-let TABLE_32 = 2
+const TABLE = 1
+const TABLE_32 = 2
 
 fn clusters_of(bits: Int) -> Int {
     if bits == 16 { CLUSTERS_16 } else { CLUSTERS }
@@ -320,9 +320,9 @@ test "a damaged disk gives errors" {
 
 /// Why the disk of `bits` whose first sector `change` changes cannot be
 /// written to.
-fn refused(bits: Int, change: fn(Bytes) -> Bytes) -> Str {
+fn refused(bits: Int, change: sync fn(Bytes) -> Bytes) -> Str {
     let disk = formatted(bits)
-    disk.written.insert(0, await change(disk.sector(0)))
+    disk.written.insert(0, change(disk.sector(0)))
     match Volume.open_to_write(disk) {
         Ok(_) => "",
         Err(why) => why,

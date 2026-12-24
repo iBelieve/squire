@@ -12,7 +12,7 @@ use @/path/Path
 use @/room/Hold
 
 /// The most bytes of an open file to keep.
-pub let MAX_KEPT = 1024 * 1024
+pub const MAX_KEPT = 1024 * 1024
 
 pub fn no_part<T>() -> Result<T, Failure> {
     failed("too big: over 1 MiB, only a whole file can be written, in order")

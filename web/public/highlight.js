@@ -4,7 +4,7 @@
 // recognises and leaves the rest plain, so unfinished code is fine.
 
 const SQUIRE_KEYWORDS = new Set([
-  "let", "var", "fn", "if", "else", "while", "for", "in", "return", "break", "continue", "match", "await",
+  "let", "var", "const", "comptime", "fn", "if", "else", "while", "for", "in", "return", "break", "continue", "match", "await",
   "record", "class", "resource", "own", "enum", "trait", "impl", "self", "use", "pub", "provide", "interface", "yield",
 ]);
 const SQUIRE_CONSTANTS = new Set(["true", "false", "nil"]);
@@ -45,6 +45,8 @@ function lexSquire(source, at, tokens, nested) {
     } else if (source[i] === '"') {
       i = lexString(source, i, tokens);
       continue;
+    } else if ((m = /^r(#*)"(?:[^\n]*?"\1|[^\n]*)/.exec(rest))) {
+      push("string", m[0]);
     } else if ((m = /^\d[\d_]*(\.\d[\d_]*)?/.exec(rest))) {
       push("number", m[0]);
     } else if ((m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(rest))) {

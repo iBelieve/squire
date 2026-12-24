@@ -186,7 +186,7 @@ fn Unknowns.unify_effects(self, a: Eff, with: Eff, at: Pos) -> Bool {
         (.Node(n), .Node(m)) => self.effects.union(a: n, with: m),
         (.Node(n), .Suspends) | (.Suspends, .Node(n)) => self.effects.flag(n, Why { at, what: "a function that can suspend" }),
         (.Node(n), other) | (other, .Node(n)) if other == NEVER =>
-            self.effects.pin_never(n, "it goes where a function that cannot suspend goes"),
+            self.effects.pin_never(n, "it goes where a function that cannot suspend goes", at),
         (.Suspends, other) | (other, .Suspends) if other == NEVER => {
             self.effect_error = Some("a function that can suspend cannot go where one that cannot goes")
             return false

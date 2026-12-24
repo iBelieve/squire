@@ -13,6 +13,7 @@ use super::ints;
 use super::{Compiler, Constant, Lowered, reference, rt};
 use crate::ast::BinOp;
 use crate::types::{Ty, Width};
+use crate::value::Floats;
 use wasm_encoder::{BlockType, HeapType, Instruction as I, MemArg, MemArgTarget, ValType};
 
 type Gen = Result<(), String>;
@@ -114,8 +115,26 @@ pub fn hash(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     f.hash(c, &tys[0])
 }
 
+pub fn key_order(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    f.compare(c, &tys[0], Floats::Placed)?;
+    f.emit(I::I64ExtendI32S);
+    Ok(())
+}
+
+pub fn graft(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::Call(rt::func::graft));
+    f.emit(I::I32Const(0));
+    Ok(())
+}
+
 /// `todo()` or `todo(note)`: fail, as code not written yet. Nothing
 /// after it runs, so the stack holds whatever its type is.
+/// `embed_bytes` and `embed_text` run only in a const, whose value the
+/// build worked out: no code calls them.
+pub fn embedded(_: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    Err("embed_bytes and embed_text run only as the program is built, in a const".into())
+}
+
 pub fn todo(f: &mut FnGen, _: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     if tys.is_empty() {
         f.emit(I::RefNull(HeapType::Concrete(rt::ty::bytes)));
@@ -268,6 +287,18 @@ pub fn pop(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
         }
         Ty::Bytes => f.emit(I::Call(rt::func::bytes_pop)),
         _ => return Err(bad("pop", tys)),
+    }
+    Ok(())
+}
+
+pub fn pop_first(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    match &tys[0] {
+        list @ Ty::List(_) => {
+            let pop_first = helpers::list_pop_first(c, list);
+            f.emit(I::Call(pop_first));
+        }
+        Ty::Bytes => f.emit(I::Call(rt::func::bytes_pop_first)),
+        _ => return Err(bad("pop_first", tys)),
     }
     Ok(())
 }
@@ -506,28 +537,14 @@ fn place(f: &mut FnGen, c: &mut Compiler, size: u32, who: &str, changes: bool) {
     let (b, at) = (f.scratch(reference(rt::ty::buf), 0), f.scratch(ValType::I64, 0));
     f.emit(I::LocalSet(at));
     f.emit(I::LocalSet(b));
-    // Before the start, or with too little after it.
-    f.emit(I::LocalGet(at));
-    f.emit(I::I64Const(0));
-    f.emit(I::I64LtS);
-    f.emit(I::LocalGet(b));
-    f.emit(I::StructGet {
-        struct_type_index: rt::ty::buf,
-        field_index: 0,
-    });
-    f.emit(I::I64ExtendI32U);
-    f.emit(I::LocalGet(at));
-    f.emit(I::I64Sub);
-    f.emit(I::I64Const(i64::from(size)));
-    f.emit(I::I64LtS);
-    f.emit(I::I32Or);
-    f.open(I::If(BlockType::Empty));
-    f.emit(I::LocalGet(b));
-    f.emit(I::LocalGet(at));
-    f.emit(I::I32Const(size as i32));
-    f.text(c, who);
-    f.emit(I::Call(rt::func::fail_place));
-    f.close();
+    let len = [
+        I::LocalGet(b),
+        I::StructGet {
+            struct_type_index: rt::ty::buf,
+            field_index: 0,
+        },
+    ];
+    check_place(f, c, &len, at, size, who);
     if changes {
         helpers::bytes_changeable(f, b);
     }
@@ -538,6 +555,33 @@ fn place(f: &mut FnGen, c: &mut Compiler, size: u32, who: &str, changes: bool) {
     });
     f.emit(I::LocalGet(at));
     f.emit(I::I32WrapI64);
+}
+
+/// Check that `size` bytes are at the place in local `at`, where there are
+/// as many as `len` pushes: if not, fail as the built-in `who`.
+fn check_place(f: &mut FnGen, c: &mut Compiler, len: &[I<'static>], at: u32, size: u32, who: &str) {
+    // Before the start, or with too little after it.
+    f.emit(I::LocalGet(at));
+    f.emit(I::I64Const(0));
+    f.emit(I::I64LtS);
+    for code in len {
+        f.emit(code.clone());
+    }
+    f.emit(I::I64ExtendI32U);
+    f.emit(I::LocalGet(at));
+    f.emit(I::I64Sub);
+    f.emit(I::I64Const(i64::from(size)));
+    f.emit(I::I64LtS);
+    f.emit(I::I32Or);
+    f.open(I::If(BlockType::Empty));
+    for code in len {
+        f.emit(code.clone());
+    }
+    f.emit(I::LocalGet(at));
+    f.emit(I::I32Const(size as i32));
+    f.text(c, who);
+    f.emit(I::Call(rt::func::fail_place));
+    f.close();
 }
 
 /// An access of several of a byte array's bytes at once.
@@ -695,4 +739,53 @@ pub fn set_be(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
 
 pub fn set_le(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     write(f, c, tys, false, "set_le")
+}
+
+pub fn u8x16_at(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    match tys[0] {
+        Ty::Bytes => place(f, c, 16, "u8x16_at", false),
+        Ty::Str => {
+            let (s, at) = (f.scratch(reference(rt::ty::bytes), 0), f.scratch(ValType::I64, 0));
+            f.emit(I::LocalSet(at));
+            f.emit(I::LocalSet(s));
+            check_place(f, c, &[I::LocalGet(s), I::ArrayLen], at, 16, "u8x16_at");
+            f.emit(I::LocalGet(s));
+            f.emit(I::LocalGet(at));
+            f.emit(I::I32WrapI64);
+        }
+        _ => return Err(bad("u8x16_at", tys)),
+    }
+    f.emit(I::V128Load(many()));
+    Ok(())
+}
+
+/// `compare` each of the 16 bytes under the U8 on the stack with that.
+fn mask(f: &mut FnGen, compare: I<'static>) -> Gen {
+    f.emit(I::I32WrapI64);
+    f.emit(I::I8x16Splat);
+    f.emit(compare);
+    Ok(())
+}
+
+pub fn equals(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    mask(f, I::I8x16Eq)
+}
+
+pub fn less_than(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    mask(f, I::I8x16LtU)
+}
+
+pub fn any_set(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::V128AnyTrue);
+    Ok(())
+}
+
+pub fn before_first(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::I8x16Bitmask);
+    // The end counts as one that it holds for.
+    f.emit(I::I32Const(1 << 16));
+    f.emit(I::I32Or);
+    f.emit(I::I32Ctz);
+    f.emit(I::I64ExtendI32U);
+    Ok(())
 }

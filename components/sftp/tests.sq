@@ -10,40 +10,40 @@ use @/room/{all_room, is_empty}
 use @/session/Session
 
 // The kinds of requests.
-let CLOSE = 4
-let READ = 5
-let LSTAT = 7
-let FSTAT = 8
-let SETSTAT = 9
-let FSETSTAT = 10
-let OPENDIR = 11
-let READDIR = 12
-let REMOVE = 13
-let MKDIR = 14
-let RMDIR = 15
-let REALPATH = 16
-let STAT = 17
+const CLOSE = 4
+const READ = 5
+const LSTAT = 7
+const FSTAT = 8
+const SETSTAT = 9
+const FSETSTAT = 10
+const OPENDIR = 11
+const READDIR = 12
+const REMOVE = 13
+const MKDIR = 14
+const RMDIR = 15
+const REALPATH = 16
+const STAT = 17
 
 // How to open a file.
-let TO_READ = 1
-let TO_WRITE = 2
-let TO_APPEND = 4
-let TO_CREATE = 8
-let TO_TRUNCATE = 0x10
-let IF_NEW = 0x20
-let UPLOAD = TO_WRITE | TO_CREATE | TO_TRUNCATE
+const TO_READ = 1
+const TO_WRITE = 2
+const TO_APPEND = 4
+const TO_CREATE = 8
+const TO_TRUNCATE = 0x10
+const IF_NEW = 0x20
+const UPLOAD = TO_WRITE | TO_CREATE | TO_TRUNCATE
 
 // How requests end.
-let DONE = "status 0"
-let END = "status 1"
-let NO_FILE = "status 2"
-let FAILED = "status 4"
+const DONE = "status 0"
+const END = "status 1"
+const NO_FILE = "status 2"
+const FAILED = "status 4"
 
 /// How much OpenSSH's clients copy at a time.
-let PART = 32 * 1024
+const PART = 32 * 1024
 
 /// The time it is.
-let NOW = 1_800_000_000
+const NOW = 1_800_000_000
 
 // Zones in memory, which keep the parts that files were saved in.
 fake Zones {

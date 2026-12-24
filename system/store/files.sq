@@ -10,7 +10,7 @@ use @/versions/{Saved, Version, no_versions}
 use ext4/{Disk, FULL, Inode, MAX_READ, Memory, formatted}
 
 /// The extended attribute with a file's labels, one a line.
-let LABELS = "user.squire.labels"
+const LABELS = "user.squire.labels"
 
 /// What a place can be.
 pub enum Found {
@@ -38,7 +38,7 @@ pub fn look<D: Disk>(store: Store<D>, place: Place) -> Result<Option<Found>, Str
     }
 }
 
-fn what<D: Disk>(store: Store<D>, inode: Inode) -> Result<Found, Str> {
+pub fn what<D: Disk>(store: Store<D>, inode: Inode) -> Result<Found, Str> {
     if inode.is_folder() {
         return Ok(.Folder)
     }

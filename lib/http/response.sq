@@ -21,7 +21,7 @@ fn find(headers: List<(Str, Str)>, name: Str) -> Option<Str> {
 }
 
 /// The most bytes of headers a response may have.
-let MAX_HEADERS = 65536
+const MAX_HEADERS = 65536
 
 /// How many bytes are left.
 type Left = Int where self >= 0
@@ -118,11 +118,12 @@ pub fn ResponseReader.has_head(self) -> Bool {
     self.next != .Status && self.next != .Header
 }
 
-/// The response's status and headers, once `has_head`.
-pub fn ResponseReader.head(self) -> Head
-    requires self.has_head()
-{
-    Head { status: self.status, reason: self.reason, headers: self.headers }
+/// The response's status and headers, or None until `has_head`.
+pub fn ResponseReader.head(self) -> Option<Head> {
+    if !self.has_head() {
+        return None
+    }
+    Some(Head { status: self.status, reason: self.reason, headers: self.headers })
 }
 
 /// The part of the body that came since the last `take`.
@@ -254,7 +255,10 @@ fn ResponseReader.line(self) -> Result<Option<Str>, Str> {
 }
 
 /// Where the first `\r\n` in `data` from byte `start` on is.
-fn line_end(data: Bytes, start: Int) -> Option<Int> {
+fn line_end(data: Bytes, start: Int) -> Option<Int>
+    requires start >= 0
+    ensures Some(at) => at >= start && at <= data.len() - 2
+{
     for i in start..data.len() - 1 {
         if data[i] == '\r' && data[i + 1] == '\n' {
             return Some(i)
@@ -362,8 +366,10 @@ fn ResponseReader.read_size(self, line: Str) -> Result<Nil, Str>
 }
 
 /// The size `text` writes in hexadecimal digits.
-fn parse_hex(text: Str) -> Result<Int, Str> {
-    if text == "" || !text.chars().all(fn(c) { c.is_ascii_hexdigit() }) {
+fn parse_hex(text: Str) -> Result<Int, Str>
+    ensures Ok(size) => size >= 0
+{
+    if text == "" || !text.chars().all(Char.is_ascii_hexdigit) {
         return Err("a bad chunk size: {printable(text)}")
     }
     var size = 0
@@ -395,7 +401,7 @@ fn read_to(method: Str, chunks: List<Str>) -> Result<(Head, Bytes), Str> {
     if !reader.is_done() {
         reader.add(None)?
     }
-    Ok((reader.head(), reader.take()))
+    Ok((reader.head().expect("it is done"), reader.take()))
 }
 
 /// For the tests: `text`, cut at every character.
@@ -403,8 +409,8 @@ fn cut(text: Str) -> List<Str> {
     text.chars().map(fn(c) { str(c) }).to_list()
 }
 
-let SIZED = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-A: b\r\n\r\nhello"
-let CHUNKED = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n5\r\nhello\r\n6;x=y\r\n world\r\n0\r\n"
+const SIZED = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-A: b\r\n\r\nhello"
+const CHUNKED = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n5\r\nhello\r\n6;x=y\r\n world\r\n0\r\n"
 
 test "a body of a known length, however it is cut" {
     for chunks in [[SIZED], cut(SIZED)] {
@@ -451,7 +457,7 @@ test "a body is taken while it comes" {
 }
 
 test "a body in very many parts is all there" {
-    let many = (0..2000).iter().map(fn(_) { "1\r\nx\r\n" }).to_list().join("")
+    let many = ["1\r\nx\r\n"].repeat(2000).join("")
     let (_, body) = read(["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{many}0\r\n\r\n"])?
     assert_eq(body.len(), 2000)
 }
@@ -524,7 +530,7 @@ test "a word that the response is coming is not the response" {
         Err("the server switched to another protocol"),
     )
     // Not for ever.
-    let more = (0..3000).iter().map(fn(_) { "HTTP/1.1 100 Continue\r\n\r\n" }).to_list().join("")
+    let more = ["HTTP/1.1 100 Continue\r\n\r\n"].repeat(3000).join("")
     assert_eq(read([more, more]), Err("the response's headers are too long"))
 }
 
@@ -539,8 +545,8 @@ fn left_open(method: Str, text: Str) -> Result<Bool, Str> {
     Ok(reader.leaves_open())
 }
 
-let OK = "HTTP/1.1 200 OK\r\n"
-let IN_CHUNKS = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+const OK = "HTTP/1.1 200 OK\r\n"
+const IN_CHUNKS = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
 
 test "a connection stays open after a response that says where it ends" {
     for (method, text) in [
@@ -597,13 +603,13 @@ test "a response in chunks is done after the lines that follow it" {
     assert(!reader.is_done(), "an empty line is still to come")
     reader.add(Some(bytes("\r\n")))?
     assert(reader.is_done(), "it came")
-    assert_eq(reader.head().header("x-sum"), None)
+    assert_eq(reader.head().expect("it is done").header("x-sum"), None)
 }
 
 test "lines that follow the chunks for ever are an error" {
     let reader = ResponseReader("GET")
     reader.add(Some(bytes("{IN_CHUNKS}\r\n0\r\n")))?
-    let lines = (0..9000).iter().map(fn(_) { "X-Sum: 1\r\n" }).to_list().join("")
+    let lines = ["X-Sum: 1\r\n"].repeat(9000).join("")
     assert_eq(reader.add(Some(bytes(lines))), Err("the response's headers are too long"))
 }
 
