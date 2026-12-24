@@ -286,7 +286,7 @@ impl FnGen {
             _ => return false,
         };
         match &*name {
-            "yield_now" | "__written" => true,
+            "yield_now" | "__look" | "__written" => true,
             crate::module::HOST => match first.map(|a| &a.node) {
                 Some(Expr::Int(i, _)) => c.checker.host_async.get(*i as usize) == Some(&true),
                 _ => false,
@@ -508,6 +508,13 @@ impl FnGen {
     /// `yield_now()`.
     pub(super) fn yield_now(&mut self, _c: &mut Compiler, _tys: &[Ty], _ret: &Ty) -> Result<(), String> {
         self.emit(I::Call(rt::func::yield_now));
+        self.emit(I::I32Const(0));
+        Ok(())
+    }
+
+    /// `__look(is_first)`, the Bool on the stack.
+    pub(super) fn look(&mut self, _c: &mut Compiler, _tys: &[Ty], _ret: &Ty) -> Result<(), String> {
+        self.emit(I::Call(rt::func::look));
         self.emit(I::I32Const(0));
         Ok(())
     }

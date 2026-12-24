@@ -8,6 +8,9 @@ interface alarm {
   /// Wait `ms` milliseconds. Gives how many calls are still waiting then.
   ring-in: async func(name: string, ms: u32) -> result<u32, string>;
 
+  /// Wait until no call of `ring_in` is waiting: another call ends that.
+  wait-for-quiet: async func() -> result<u32, string>;
+
   /// How many calls of `ring_in` are waiting.
   asleep: func() -> result<u32, string>;
 

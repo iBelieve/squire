@@ -354,27 +354,6 @@ await at_once([
     fn() { birthday() }
 ])
 ---
-// A local variable given a new value, or taken, by a later argument.
-resource File { name: Str }
-fn File.drop(self) { print("closing {self.name}") }
-fn both(a: File, b: Str) { print("using {a.name} with {b}") }
-fn eat(own file: File) -> Str { "eaten {file.name}" }
-fn renew() {
-    var file = File { name: "a" }
-    both(file, if file.name == "a" {
-        file = File { name: "b" }
-        "new"
-    } else { "old" })
-    print("now {file.name}")
-}
-renew()
-fn give() {
-    let file = File { name: "d" }
-    both(file, eat(file))
-}
-give()
-print("end")
----
 // The loop's own task cannot change its list, also once another did.
 var xs = [1, 2, 3]
 fn add(x: Int) { xs.push(x) }

@@ -15,7 +15,8 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
     await at_once([
         fn() { told("slow", await Alarm.ring_in("slow", 600)) },
         fn() { told("quick", await Alarm.ring_in("quick", 200)) },
-        fn() { told("asleep", Alarm.asleep()) }
+        fn() { told("asleep", Alarm.asleep()) },
+        fn() { told("quiet", await Alarm.wait_for_quiet()) }
     ])
     // Neither would ring for a minute.
     await at_once([
@@ -34,6 +35,11 @@ fake Alarm {
         await yield_now()
         calls.push(name)
         if name.starts_with("late") { Err("gone") } else { Ok(0) }
+    }
+
+    fn wait_for_quiet() -> Result<U32, Str> {
+        await until(fn() { calls.len() == 2 })
+        Ok(0)
     }
 
     fn asleep() -> Result<U32, Str> { Ok(2) }

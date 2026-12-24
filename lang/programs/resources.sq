@@ -556,18 +556,18 @@ print(go())
 // `let _ =` drops values of any types, and keeps resources to the end.
 resource File { name: Str }
 fn File.drop(self) { print("closing {self.name}") }
-resource Lock { n: Int }
-fn Lock.drop(self) { print("unlocking {self.n}") }
+resource Latch { n: Int }
+fn Latch.drop(self) { print("unlocking {self.n}") }
 let _ = 1
 let _ = "a"
 let _ = File { name: "a" }
 print("between")
-let _ = Lock { n: 1 }
+let _ = Latch { n: 1 }
 let zfile = File { name: "z" }
 let _ = [1.5]
 let _ = File { name: "b" }
 let _ = nil
-let _ = Lock { n: 2 }
+let _ = Latch { n: 2 }
 let _: Option<Int> = None
 let _ = Some(File { name: "last" })
 print("end")
