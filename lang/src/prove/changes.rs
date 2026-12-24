@@ -10,12 +10,100 @@ use crate::ast::{
     Args, At, BinOp, Block, Callee, Contract, Expr, FnDef, Maker, Node, Stmt, StmtKind, Target, walk,
     walk_expr, walk_stmt, yields,
 };
-use crate::builtins::{self, Does};
+use crate::builtins::{self, Builtin, Does};
 use crate::check::{Body, Checker, EQ, Kind, collection, is_self};
 use crate::rules::KEEPER;
 use crate::types::{Eff, Ty};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+
+/// The lists, Bytes, Maps and Sets that some code changes where they are, by
+/// their types: whoever was lent one sees it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Lists {
+    /// Those that may be longer or shorter after it.
+    sized: HashSet<Ty>,
+    /// Those with other items in them.
+    written: HashSet<Ty>,
+}
+
+/// What of a value may be something else, as its list was changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Touched {
+    No,
+    /// What is in it, but not how much.
+    Items,
+    All,
+}
+
+impl Lists {
+    /// Those of the type `ty`, if it is one of these, change: also in length,
+    /// if `sized`.
+    pub fn note(&mut self, ty: Option<&Ty>, sized: bool) {
+        let ty = ty.unwrap_or(&Ty::Param(0));
+        if is_counted(ty) || matches!(ty, Ty::Param(_) | Ty::Var(_)) {
+            match sized {
+                true => self.sized.insert(ty.clone()),
+                false => self.written.insert(ty.clone()),
+            };
+        }
+    }
+
+    fn add(&mut self, other: &Lists) {
+        self.sized.extend(other.sized.iter().cloned());
+        self.written.extend(other.written.iter().cloned());
+    }
+
+    pub fn none(&self) -> bool {
+        self.sized.is_empty() && self.written.is_empty()
+    }
+
+    /// What of a `ty` that was lent these change. A list that is in a record
+    /// or an enum's case does not change there.
+    pub fn touch(&self, ty: &Ty) -> Touched {
+        if self.none() {
+            return Touched::No;
+        }
+        if self.sized.iter().any(|list| may_be(list, ty)) {
+            return Touched::All;
+        }
+        let within = |ty: &Ty| self.touch(ty) != Touched::No;
+        let inside = match ty {
+            // Which type it is, nothing here says.
+            Ty::Nil => return Touched::All,
+            Ty::List(item) => within(item),
+            Ty::Named(_, args) if is_counted(ty) => args.iter().any(within),
+            Ty::Tuple(parts) if parts.iter().any(within) => return Touched::All,
+            _ => false,
+        };
+        match inside || self.written.iter().any(|list| may_be(list, ty)) {
+            true => Touched::Items,
+            false => Touched::No,
+        }
+    }
+}
+
+/// Whether a `ty` holds a list that can change where it is.
+pub fn lends(ty: &Ty) -> bool {
+    match ty {
+        Ty::Nil | Ty::Param(_) | Ty::Var(_) => true,
+        Ty::Tuple(parts) => parts.iter().any(lends),
+        _ => is_counted(ty),
+    }
+}
+
+/// Whether the types may be the same, for some type parameters.
+fn may_be(a: &Ty, b: &Ty) -> bool {
+    let all = |a: &[Ty], b: &[Ty]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| may_be(a, b));
+    match (a, b) {
+        (Ty::Param(_) | Ty::Var(_), _) | (_, Ty::Param(_) | Ty::Var(_)) => true,
+        (Ty::List(a), Ty::List(b)) => may_be(a, b),
+        (Ty::Tuple(a), Ty::Tuple(b)) => all(a, b),
+        (Ty::Named(of, a), Ty::Named(as_, b)) => of == as_ && all(a, b),
+        (Ty::Fn(..), Ty::Fn(..)) | (Ty::Iter(..), Ty::Iter(..)) => true,
+        _ => a == b,
+    }
+}
 
 /// What some code can change, and what it can look at.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -26,6 +114,8 @@ pub struct Changes {
     pub fields: BTreeSet<(Rc<str>, Rc<str>)>,
     /// Global variables.
     pub globals: BTreeSet<Rc<str>>,
+    /// The lists that others may have too.
+    pub lists: Lists,
     /// Whether what it gives may come from outside the program, so that it
     /// is not the same each time.
     pub outside: bool,
@@ -54,12 +144,13 @@ impl Changes {
         self.proves |= other.proves;
         self.fields.extend(other.fields.iter().cloned());
         self.globals.extend(other.globals.iter().cloned());
+        self.lists.add(&other.lists);
         self.uses.extend(other.uses.iter().cloned());
     }
 
     /// Whether it changes nothing.
     pub fn none(&self) -> bool {
-        !self.all && self.fields.is_empty() && self.globals.is_empty()
+        !self.all && self.fields.is_empty() && self.globals.is_empty() && self.lists.none()
     }
 }
 
@@ -78,6 +169,8 @@ pub struct Doing {
     /// The variables it assigns, or whose list it changes: a function's own,
     /// or a global.
     pub assigned: BTreeSet<Rc<str>>,
+    /// The lists it changes that it made itself ([`Program::is_fresh`]).
+    pub lists: Lists,
     /// The `drop`s of the resources it has: whoever has one of them, some
     /// code that ran made it.
     drops: BTreeSet<Rc<str>>,
@@ -150,6 +243,11 @@ pub struct Program<'a> {
     /// Those of them that are not only parameters.
     bound: [HashSet<Rc<str>>; 2],
     by_name: HashMap<Rc<str>, Changes>,
+    /// The functions that can count on the `invariant`s of objects: no code
+    /// that broke one calls them ([`Changes::uses`]).
+    counting: HashSet<*const FnDef>,
+    /// Where code changes a variable whose list the function itself made.
+    fresh: HashSet<*const Expr>,
     /// What can change at any time: a resource's `drop` runs wherever it
     /// ends.
     pub any_time: Changes,
@@ -180,6 +278,8 @@ impl<'a> Program<'a> {
             locals: Default::default(),
             bound: Default::default(),
             by_name: HashMap::default(),
+            counting: HashSet::default(),
+            fresh: HashSet::default(),
             any_time: Changes::default(),
             nothing: Changes::default(),
             unsteady: BTreeSet::new(),
@@ -192,6 +292,11 @@ impl<'a> Program<'a> {
         };
         program.work_out(blocks);
         program
+    }
+
+    /// Whether the code of `def` can count on the `invariant`s of objects.
+    pub fn counts_on(&self, def: &FnDef) -> bool {
+        self.counting.contains(&(&raw const *def))
     }
 
     pub fn is_prelude(&self, def: &Rc<FnDef>) -> bool {
@@ -256,9 +361,9 @@ impl<'a> Program<'a> {
         match arg {
             Expr::Await(inner) => self.passes(inner, inside, does),
             Expr::Fn(def) => {
-                walk(&def.body, false, &mut |node, at| {
-                    self.scan_node(&node, at.ty, inside, does)
-                });
+                let body = self.scan(&def.body, inside);
+                does.add(&body);
+                does.assigned.extend(body.assigned);
                 let ty = def.ty.as_ref().or(ty);
                 if ty.is_none_or(gives_code) {
                     self.gives(def, inside, does);
@@ -321,6 +426,108 @@ impl<'a> Program<'a> {
         self.locals[usize::from(!inside)].contains(name)
     }
 
+    /// Whether the variable `name` in code, an expression, is only ever for
+    /// lists that the function it is in made: nothing else had them before,
+    /// such as who lent the function a parameter. One that is moved out of
+    /// some place, or that a call gives, may be someone's.
+    pub fn is_fresh(&self, name: &Expr) -> bool {
+        self.fresh.contains(&(&raw const *name))
+    }
+
+    /// Whether `value`, in the prelude if `inside`, is a list that nothing else
+    /// has, or only what would copy it to change it.
+    fn makes_list(&self, value: &Expr, inside: bool) -> bool {
+        let builtin = |name: &str| matches!(name, "list" | "bytes" | "sort" | "split" | "slice");
+        // A program can have its own in place of the prelude's.
+        let makes = |name: &str| {
+            matches!(
+                name,
+                "List.repeat"
+                    | "List.reverse"
+                    | "List.sort_by"
+                    | "Iter.to_list"
+                    | "Map.new"
+                    | "Map.copy"
+                    | "Set.new"
+            ) && self.fns.get(name).is_some_and(|def| self.is_prelude(def))
+        };
+        match value {
+            Expr::List(..) => true,
+            Expr::Call(_, _, Some(name)) => makes(name),
+            Expr::Call(callee, _, None) => match &callee.node {
+                Expr::Var(name) => {
+                    let own = self.is_local(name, inside) || self.function(name, inside).is_some();
+                    makes(name) || builtin(name) && !own
+                }
+                _ => false,
+            },
+            Expr::Method(_, name, _, Callee::Builtin) => builtin(name),
+            Expr::Method(_, _, _, Callee::Method(name) | Callee::Static(name)) => makes(name),
+            _ => false,
+        }
+    }
+
+    /// Find those in `def`, and in the functions made there.
+    fn note_fresh(&mut self, def: &FnDef, inside: bool) {
+        let mut made: HashMap<&str, bool> = HashMap::default();
+        let mut others: Vec<&str> = def.params.iter().map(|param| &*param.name).collect();
+        let mut inner = Vec::new();
+        walk(&def.body, false, &mut |node, _| match node {
+            Node::Stmt(StmtKind::Let(name, _, value, _)) => {
+                *made.entry(name).or_insert(true) &= self.makes_list(&value.node, inside);
+            }
+            Node::Stmt(StmtKind::Assign(Target::Var(name), None, value)) => {
+                *made.entry(name).or_insert(false) &= self.makes_list(&value.node, inside);
+            }
+            // `replace(name, value)`.
+            Node::Expr(Expr::Call(callee, args, None)) => {
+                if let (Expr::Var(name), [place, value]) = (&callee.node, &args.given[..])
+                    && builtins::is_place_form(name, 2)
+                    && let Expr::Var(name) = &place.node
+                {
+                    *made.entry(name).or_insert(false) &= self.makes_list(&value.node, inside);
+                }
+            }
+            Node::Stmt(StmtKind::Unpack(pattern, _)) => others.extend(pattern.names().iter().map(|n| &***n)),
+            Node::Stmt(StmtKind::LetElse(pattern, ..)) => {
+                others.extend(pattern.node.names().iter().map(|n| &***n));
+            }
+            Node::Expr(Expr::WhileLet(pattern, ..)) => {
+                others.extend(pattern.node.names().iter().map(|n| &***n));
+            }
+            Node::Expr(Expr::For(name, ..)) => others.push(name),
+            Node::Expr(Expr::Match(_, arms, _)) => {
+                for arm in arms {
+                    others.extend(arm.pattern.names().iter().map(|n| &***n));
+                }
+            }
+            Node::Expr(Expr::Fn(def)) | Node::Stmt(StmtKind::Fn(def)) => inner.push(def.clone()),
+            _ => {}
+        });
+        for name in others {
+            made.insert(name, false);
+        }
+        // A function made here may be what changes it.
+        for def in &inner {
+            walk(&def.body, true, &mut |node, _| match node {
+                Node::Expr(Expr::Var(name)) | Node::Stmt(StmtKind::Assign(Target::Var(name), ..)) => {
+                    if let Some(fresh) = made.get_mut(&**name) {
+                        *fresh = false;
+                    }
+                }
+                _ => {}
+            });
+        }
+        walk(&def.body, false, &mut |node, _| {
+            if let Node::Expr(e @ Expr::Var(name)) = node
+                && made.get(&**name) == Some(&true)
+            {
+                self.fresh.insert(&raw const *e);
+            }
+        });
+        inner.iter().for_each(|def| self.note_fresh(def, inside));
+    }
+
     /// Note the names of the parameters and variables in `stmts`.
     fn note_locals(&mut self, stmts: &[Stmt], inside: bool) {
         let locals = &mut self.bound[usize::from(!inside)];
@@ -365,6 +572,9 @@ impl<'a> Program<'a> {
                 .filter(|stmt| !matches!(stmt.kind, StmtKind::Fn(_)));
             code.for_each(|stmt| self.note_locals(std::slice::from_ref(stmt), false));
         }
+        for def in self.fns.values() {
+            self.note_fresh(def, self.is_prelude(def));
+        }
         let mut each: BTreeMap<Rc<str>, Doing> = BTreeMap::new();
         let mut values = Doing::default();
         // What the functions made in each, or named, do.
@@ -396,6 +606,8 @@ impl<'a> Program<'a> {
             // One with nothing to prove assumes nothing of them.
             if !does.own.proves && !def.keeps.get() {
                 does.own.uses.clear();
+            } else {
+                self.counting.insert(Rc::as_ptr(def));
             }
             // Its code runs as its items are asked for.
             if yields(&def.body) {
@@ -715,7 +927,7 @@ impl<'a> Program<'a> {
                     }
                 }
                 Target::Index(list, _) => {
-                    self.sets(list, does);
+                    self.sets(list, !list.known_ty().is_some_and(is_list), does);
                     if list
                         .known_ty()
                         .is_none_or(|ty| collection(ty).is_some_and(|_| !is_list(ty)))
@@ -854,18 +1066,32 @@ impl<'a> Program<'a> {
         }
     }
 
-    /// The list at `place` changes there. One that a call gives is in no
-    /// place.
-    fn sets(&self, place: &At<Expr>, does: &mut Doing) {
-        match &place.node {
-            Expr::Var(name) => self.sets_var(name, does),
-            Expr::Field(base, field) => match base.known_ty() {
-                Some(Ty::Named(name, _)) if !self.is_class(name) => self.sets(base, does),
-                Some(Ty::Tuple(_)) => self.sets(base, does),
-                _ => self.sets_field(base, field, does),
-            },
-            Expr::Index(base, _) => self.sets(base, does),
-            _ => {}
+    /// The list at `place` changes there, also in length if `sized`. One that
+    /// a call gives is in no place.
+    fn sets(&self, place: &At<Expr>, sized: bool, does: &mut Doing) {
+        let ty = place.known_ty();
+        match self.is_fresh(&place.node) {
+            true => does.lists.note(ty, sized),
+            false => does.own.lists.note(ty, sized),
+        }
+        let mut place = place;
+        loop {
+            place = match &place.node {
+                Expr::Var(name) => {
+                    self.sets_var(name, does);
+                    return;
+                }
+                Expr::Field(base, field) => match base.known_ty() {
+                    Some(Ty::Named(name, _)) if !self.is_class(name) => base,
+                    Some(Ty::Tuple(_)) => base,
+                    _ => {
+                        self.sets_field(base, field, does);
+                        return;
+                    }
+                },
+                Expr::Index(base, _) => base,
+                _ => return,
+            }
         }
     }
 
@@ -910,18 +1136,20 @@ impl<'a> Program<'a> {
                         // Or it is not, where that has no such variable.
                         if self.function(name, inside).is_some() {
                             does.calls.insert(name.clone());
+                        } else if builtins::is_place_form(name, args.given.len()) {
+                            self.sets(&args.given[0], true, does);
                         } else if let Some(builtin) = builtins::find(name) {
-                            self.scan_builtin(builtin.effect, args.given.first(), does);
+                            self.scan_builtin(builtin, args.given.first(), does);
                         }
                     }
                     Expr::Var(name) if self.function(name, inside).is_some() => {
                         does.calls.insert(name.clone());
                     }
                     Expr::Var(name) if builtins::is_place_form(name, args.given.len()) => {
-                        self.sets(&args.given[0], does);
+                        self.sets(&args.given[0], true, does);
                     }
                     Expr::Var(name) => match builtins::find(name) {
-                        Some(builtin) => self.scan_builtin(builtin.effect, args.given.first(), does),
+                        Some(builtin) => self.scan_builtin(builtin, args.given.first(), does),
                         None => does.values = true,
                     },
                     _ => does.values = true,
@@ -932,13 +1160,13 @@ impl<'a> Program<'a> {
                 args.all().iter().for_each(|arg| self.passes(arg, inside, does));
                 match callee {
                     Callee::Builtin => match builtins::find(name) {
-                        Some(builtin) => self.scan_builtin(builtin.effect, Some(base), does),
+                        Some(builtin) => self.scan_builtin(builtin, Some(base), does),
                         None => does.values = true,
                     },
                     Callee::Method(f) | Callee::Static(f) => {
                         does.calls.insert(f.clone());
                         if COLLECTION_CHANGES.contains(&&**f) {
-                            self.sets(base, does);
+                            self.sets(base, true, does);
                         }
                         self.sets_lent(f, args, does);
                     }
@@ -953,14 +1181,15 @@ impl<'a> Program<'a> {
         }
     }
 
-    fn scan_builtin(&self, effect: Does, first: Option<&At<Expr>>, does: &mut Doing) {
-        match effect {
+    fn scan_builtin(&self, builtin: &Builtin, first: Option<&At<Expr>>, does: &mut Doing) {
+        match builtin.effect {
             Does::Nothing | Does::Prints => {}
             Does::Runs => does.values = true,
             Does::Waits => does.own.all = true,
             Does::Changes => {
                 if let Some(list) = first {
-                    self.sets(list, does);
+                    let sized = !matches!(builtin.name, "set_be" | "set_le" | "set_bytes");
+                    self.sets(list, sized, does);
                 }
             }
         }
@@ -973,7 +1202,7 @@ impl<'a> Program<'a> {
         let own = def.params.len().saturating_sub(args.all().len());
         for (param, arg) in def.params[own..].iter().zip(args.all()) {
             if param.changes {
-                self.sets(arg, does);
+                self.sets(arg, false, does);
             }
         }
     }

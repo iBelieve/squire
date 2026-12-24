@@ -7,6 +7,7 @@
 // where, as it is where the code being checked is.
 use @/auto_traits/{Auto, Generics, Looked, auto_named}
 use @/changes/Input
+use @/comptime/Comptime
 use @/effects/{Provisional, Solved, Why}
 use @/generic/Instance
 use @/literals/{Literal, UnknownResult}
@@ -244,6 +245,10 @@ pub class Checker {
     /// files (a REPL builds nothing), and in lang/parser's, which the seed reads, until
     /// a seed knows `const`.
     var data_lets: Bool,
+    var comptime: Comptime,
+    /// Whether it checks a copy of a function with a comptime type parameter in which a
+    /// `comptime for` has no fields to go over: a local may be unused there.
+    var in_fieldless_copy: Bool,
 }
 
 pub let NO_GENERICS = Generics { names: [], bounds: [] }
@@ -321,6 +326,8 @@ pub fn Checker.new() -> Checker {
         consts: Set(),
         redefined: Set(),
         data_lets: true,
+        comptime: Comptime.new(),
+        in_fieldless_copy: false,
     }
 }
 

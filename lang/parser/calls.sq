@@ -69,7 +69,10 @@ pub fn Checker.call_type(self, note: Note, callee: Expr, args: List<Arg>) -> Res
         return Err("{of}(...) calls {of}.new, which is not defined: fn {of}.new(...) defines it, {other}")
     }
     self.note_read(of)
-    self.call_named(note, of, args)
+    let at = self.at
+    let ty = self.call_named(note, of, args)?
+    self.note_comptime_call(name, note, at)
+    Ok(ty)
 }
 
 /// Whether `name` means a type here, not a value.

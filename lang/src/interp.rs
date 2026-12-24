@@ -1533,7 +1533,8 @@ impl Interp {
                     Some((root, indexes)) => Box::pin(self.steps_to(root, &indexes, env)).await?,
                     None => (self.expr(list, env).await?, Vec::new()),
                 };
-                let index = self.expr(index, env).await?;
+                // A Map keeps its key.
+                let index = self.take(index, env).await?;
                 let mut value = self.take(value, env).await?;
                 let list = match steps.is_empty() {
                     true => list,
@@ -3351,7 +3352,7 @@ struct Open<'a> {
 }
 
 /// What a task keeps of the interpreter while it does not run: as it
-/// suspends, its own [`Interp::depth`] and [`Interp::line`] make way for the
+/// suspends, its own [`State::depth`] and [`State::line`] make way for the
 /// next task's.
 #[derive(Default)]
 struct Saved {

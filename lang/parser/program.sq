@@ -128,6 +128,7 @@ fn Checker.whole_input(self, input: Input, found: Option<Wrong>) -> Result<List<
     }
     self.settle_literals()?
     self.solve_effects()?
+    self.copies_of_before_wait()?
     self.iters_do_not_recurse(input.program)?
     self.check_awaits()?
     self.check_given(input.program)?
@@ -140,6 +141,7 @@ fn Checker.whole_input(self, input: Input, found: Option<Wrong>) -> Result<List<
 
 fn Checker.top(self, input: Input, found: Option<Wrong>) -> Result<List<Gave>, Str> {
     self.hoist(input.program)?
+    self.note_comptime(input)
     var gave: List<Gave> = []
     for (i, stmt) in input.program.iter().enumerate() {
         match self.top_stmt(input, i, stmt, found) {
@@ -153,15 +155,70 @@ fn Checker.top(self, input: Input, found: Option<Wrong>) -> Result<List<Gave>, S
             }
         }
     }
-    self.user = .Now
-    if let Some(wrong) = found {
-        if wrong.all.len() > 0 {
-            return Ok(list(gave))
-        }
+    if no_wrong(found) {
+        self.copies_of_comptime(input, found)?
     }
+    self.user = .Now
+    if !no_wrong(found) {
+        return Ok(list(gave))
+    }
+    self.comptime_called(input)?
     self.check_needs(input)?
     self.types_keep_their_keys()?
     Ok(list(gave))
+}
+
+fn no_wrong(found: Option<Wrong>) -> Bool {
+    match found {
+        Some(wrong) => wrong.all.len() == 0,
+        None => true,
+    }
+}
+
+/// Make and check the copies of the functions with comptime type parameters that the
+/// calls need, and have each call call its copy. A copy can call for more.
+fn Checker.copies_of_comptime(self, input: Input, found: Option<Wrong>) -> Result<Nil, Str> {
+    while self.comptime.calls.len() > 0 {
+        self.unknowns.settle()
+        for call in replace(self.comptime.calls, []) {
+            // A call checked twice is in the list twice.
+            if call.name.means != call.of {
+                continue
+            }
+            self.at = call.at
+            let (name, made) = self.copy_for(call)?
+            call.name.means = name
+            if let Some(copy) = made {
+                self.in_fieldless_copy = copy.fieldless
+                let result = self.check_copy(input, of: call.of, stmt: copy.stmt, found)
+                self.in_fieldless_copy = false
+                result?
+            }
+        }
+    }
+    Ok(nil)
+}
+
+/// Check a copy of a function with comptime type parameters, which follows the
+/// program.
+fn Checker.check_copy(self, input: Input, of: Str, stmt: Stmt, found: Option<Wrong>) -> Result<Nil, Str> {
+    input.program.push(stmt)
+    let .Fn(def) = stmt.kind else { return Ok(nil) }
+    self.at = stmt.at
+    let result = match self.define_function(def) {
+        Ok(_) => {
+            self.unknowns.effects.as_one(original: of, copy: def.title())
+            self.top_stmt(input, input.program.len() - 1, stmt, found)
+        }
+        Err(message) => Err(message),
+    }
+    let Err(message) = result else { return Ok(nil) }
+    let told = "{message} (in {def.title()})"
+    let Some(wrong) = found else { return Err(told) }
+    wrong.all.push((self.at, told))
+    self.strict_in(wrong)
+    self.skip(stmt.kind)
+    Ok(nil)
 }
 
 fn Checker.strict_in(self, wrong: Wrong) {
@@ -215,6 +272,8 @@ fn Checker.top_stmt(self, input: Input, i: Int, stmt: Stmt, found: Option<Wrong>
 
 fn Checker.top_kind(self, input: Input, i: Int, stmt: Stmt) -> Result<Gave, Str> {
     match stmt.kind {
+        // Its copies are checked.
+        .Fn(def) if def.is_comptime() => Ok(.Globals([def.title()])),
         .Let { .. } | .Fn(_) | .Unpack { .. } => {
             let _ = self.stmt(stmt.kind)?
             let names = stmt.kind.defined()

@@ -219,7 +219,8 @@ pub fn Checker.close_scope(self, is_checked: Bool) {
 }
 
 fn Checker.unused(self, name: Str, local: Local) -> Option<Str> {
-    if is_ignored(name) || name == "self" {
+    // What the code does with them in a copy with no fields, it does in others.
+    if is_ignored(name) || name == "self" || self.in_fieldless_copy {
         return None
     }
     // Holding a resource is using it: its drop runs as the scope ends.

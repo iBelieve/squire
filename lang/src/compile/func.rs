@@ -1810,8 +1810,7 @@ impl FnGen {
                         field_index: index,
                     });
                     self.get(&v);
-                    let value_ty = self.ty(value);
-                    self.binary_op(c, *op, &field_ty, &value_ty)?;
+                    self.assign_op(c, *op, &field_ty, value)?;
                     v = self.keep(val);
                 }
                 // What the field held drops once it has the new value.
@@ -1855,7 +1854,7 @@ impl FnGen {
                         None => self.get_global(c, name, &format!("{name} has no value yet")),
                     }
                     self.get(&by);
-                    self.binary_op(c, *op, &ty, &value_ty)?;
+                    self.assign_op(c, *op, &ty, value)?;
                 }
                 let tmp = self.local(val);
                 self.emit(I::LocalSet(tmp));
@@ -1912,7 +1911,8 @@ impl FnGen {
                 };
                 let l = self.local(list_val);
                 self.emit(I::LocalSet(l));
-                self.expr(c, index)?;
+                // A Map keeps its key.
+                self.take(c, index)?;
                 let i = self.local(c.val(&index_ty));
                 self.emit(I::LocalSet(i));
                 self.take(c, value)?;
@@ -1922,25 +1922,30 @@ impl FnGen {
                     self.again(c, &steps)?;
                     self.emit(I::LocalSet(l));
                 }
+                let checked = !c.proofs.proved(Check::SetIndex(&raw const value.node));
                 match &list_ty {
                     _ if map.is_some() => {}
                     Ty::Bytes => {
                         helpers::bytes_changeable(self, l);
-                        self.check_index(rt::ty::buf, l, i);
+                        if checked {
+                            self.check_index(rt::ty::buf, l, i);
+                        }
                     }
                     _ => {
                         let Lowered::List { list, .. } = c.lower(&list_ty) else {
                             return Err("not a list".into());
                         };
                         helpers::changeable(c, self, &list_ty, l, 2);
-                        self.check_index(list, l, i);
+                        if checked {
+                            self.check_index(list, l, i);
+                        }
                     }
                 }
                 let v = match op {
                     Some(op) => {
                         self.item(c, &list_ty, l, i)?;
                         self.emit(I::LocalGet(v));
-                        self.binary_op(c, *op, &item_ty, &value_ty)?;
+                        self.assign_op(c, *op, &item_ty, value)?;
                         let result = self.local(item_val);
                         self.emit(I::LocalSet(result));
                         result
@@ -2177,7 +2182,10 @@ impl FnGen {
                     UnOp::Neg => match ty {
                         Ty::Float => self.emit(I::F64Neg),
                         ty => match ty.width() {
-                            Some(width) => ints::negate(c, self, width)?,
+                            Some(width) => {
+                                let checked = !c.proofs.proved(Check::Math(&raw const e.node));
+                                ints::negate(c, self, width, checked)?;
+                            }
                             None => return Err(format!("cannot negate a {ty}")),
                         },
                     },
@@ -2207,7 +2215,8 @@ impl FnGen {
                 self.expr(c, right)?;
                 // A number known here can make the check for overflow simpler.
                 let known = self.known_int(c, right);
-                self.binary_known(c, *op, &lty, &rty, known)?;
+                let checked = !c.proofs.proved(Check::Math(&raw const e.node));
+                self.binary_known(c, *op, &lty, &rty, (known, checked))?;
             }
             Expr::And(left, right) => {
                 self.expr(c, left)?;
@@ -2300,6 +2309,7 @@ impl FnGen {
                     self.emit(I::Call(at));
                     return Ok(());
                 }
+                let checked = !c.proofs.proved(Check::Index(&raw const e.node));
                 match ty {
                     Ty::List(_) => {
                         let Lowered::List { list, .. } = c.lower(&ty) else {
@@ -2309,7 +2319,9 @@ impl FnGen {
                         let (l, i) = (self.scratch(reference(list), 0), self.scratch(ValType::I64, 0));
                         self.emit(I::LocalSet(i));
                         self.emit(I::LocalSet(l));
-                        self.check_index(list, l, i);
+                        if checked {
+                            self.check_index(list, l, i);
+                        }
                         self.item(c, &ty, l, i)?;
                     }
                     Ty::Bytes => {
@@ -2317,7 +2329,9 @@ impl FnGen {
                         let (b, i) = (self.scratch(reference(buf), 0), self.scratch(ValType::I64, 0));
                         self.emit(I::LocalSet(i));
                         self.emit(I::LocalSet(b));
-                        self.check_index(buf, b, i);
+                        if checked {
+                            self.check_index(buf, b, i);
+                        }
                         self.item(c, &ty, b, i)?;
                     }
                     Ty::Range => self.emit(I::Call(rt::func::range_index)),
@@ -3886,19 +3900,39 @@ impl FnGen {
     /// `op` on the two values on the stack, of types `ty` and (the right,
     /// which differs only for a shift) `right`.
     pub(super) fn binary_op(&mut self, c: &mut Compiler, op: BinOp, ty: &Ty, right: &Ty) -> Gen {
-        self.binary_known(c, op, ty, right, None)
+        self.binary_known(c, op, ty, right, (None, true))
     }
 
     fn note_binary(&self, c: &Compiler, op: BinOp, ty: &Ty, right: &Ty) {
         note(|| format!("binary {op} {} {}", kind(c.checker, ty), kind(c.checker, right)));
     }
 
+    /// [`Self::binary_op`] for `x op= value`.
+    fn assign_op(&mut self, c: &mut Compiler, op: BinOp, ty: &Ty, value: &At<Expr>) -> Gen {
+        let checked = !c.proofs.proved(Check::SetMath(&raw const value.node));
+        let right = self.ty(value);
+        self.binary_known(c, op, ty, &right, (None, checked))
+    }
+
     /// [`Self::binary_op`], where the right operand is `known` to be that
-    /// number if it is `Some`.
-    fn binary_known(&mut self, c: &mut Compiler, op: BinOp, ty: &Ty, right: &Ty, known: Option<i64>) -> Gen {
+    /// number if it is `Some`, and which is not `checked` if it is sure not
+    /// to fail.
+    fn binary_known(
+        &mut self,
+        c: &mut Compiler,
+        op: BinOp,
+        ty: &Ty,
+        right: &Ty,
+        (known, checked): (Option<i64>, bool),
+    ) -> Gen {
         use BinOp::*;
         self.note_binary(c, op, ty, right);
         if let (Some(width), Some(by)) = (ty.width(), right.width()) {
+            // Dividing by a number that is known has a shorter way.
+            if !checked && (matches!(op, Add | Sub | Mul) || known.is_none() && matches!(op, Div | Rem)) {
+                ints::unchecked(self, op, width);
+                return Ok(());
+            }
             if width == Width::S64 && by == Width::S64 && ints::inline_int(self, op, known) {
                 return Ok(());
             }
@@ -3906,7 +3940,7 @@ impl FnGen {
                 ints::inline_sized(c, self, op, width, known);
                 return Ok(());
             }
-            return ints::binary(c, self, op, width, by);
+            return ints::binary(c, self, op, width, by, checked);
         }
         match op {
             Same => self.emit(I::RefEq),
@@ -3995,6 +4029,7 @@ impl FnGen {
                 self.emit(I::Call(rt::func::hash_mix));
             }
             Ty::Str => self.emit(I::Call(rt::func::hash_str)),
+            Ty::Bytes => self.emit(I::Call(rt::func::hash_buf)),
             ty => {
                 let hash = helpers::hash(c, ty)?;
                 self.emit(I::Call(hash));
@@ -4013,6 +4048,10 @@ impl FnGen {
         let (val, less, more) = match ty {
             Ty::Str => {
                 self.emit(I::Call(rt::func::str_cmp));
+                return Ok(());
+            }
+            Ty::Bytes => {
+                self.emit(I::Call(rt::func::buf_cmp));
                 return Ok(());
             }
             Ty::Sized(Width::U64) => (val, I::I64LtU, I::I64GtU),
@@ -4237,7 +4276,8 @@ impl FnGen {
             f.emit(I::LocalSet(step.list));
             f.expr(c, index)?;
             f.emit(I::LocalSet(step.index));
-            f.step(c, &step)
+            let checked = !c.proofs.proved(Check::Index(&raw const e.node));
+            f.step(c, &step, checked)
         })?;
         steps.push(step);
         Ok(steps)
@@ -4255,14 +4295,17 @@ impl FnGen {
                 self.emit(I::LocalGet(step.list));
                 self.emit(I::Call(own));
             }
-            self.step(c, step)?;
+            // The list may be shorter than when it was found.
+            self.step(c, step, true)?;
         }
         Ok(())
     }
 
-    /// Push the item at `step`.
-    fn step(&mut self, c: &mut Compiler, step: &Step) -> Gen {
-        if let Ty::List(_) = step.ty {
+    /// Push the item at `step`, whose index is `checked` or known to be right.
+    fn step(&mut self, c: &mut Compiler, step: &Step, checked: bool) -> Gen {
+        if let Ty::List(_) = step.ty
+            && checked
+        {
             let Lowered::List { list, .. } = c.lower(&step.ty) else {
                 return Err("not a list".into());
             };

@@ -1,11 +1,11 @@
-//! The Squire language: its parser, checker, interpreter and compiler, and
-//! the REPL component.
+//! The Squire language: its interpreter and compiler, and the REPL
+//! component. The lexer, the parser and the checker are written in Squire
+//! (`lang/parser`).
 //!
 //! Squire is statically typed with familiar syntax (braces, `let`, `fn`),
-//! designed to compile to WebAssembly GC; see the language section of the
-//! planning doc. This first step interprets it: source is lexed
-//! ([`lexer`]), parsed ([`parser`]), type-checked ([`check`]) and then
-//! walked ([`interp`]), all inside this component, which exports
+//! designed to compile to WebAssembly GC. The REPL interprets it: source is
+//! lexed ([`lexer`]), parsed ([`parser`]), type-checked ([`check`]) and
+//! then walked ([`interp`]), all inside this component, which exports
 //! `squire:lang/repl` (`wit/lang.wit`) and imports nothing. The shell's
 //! `squire` command opens a [`session::Session`] through it.
 //!
@@ -13,13 +13,13 @@
 //! Squire program into a WebAssembly GC component, which the shell's
 //! `squire build` command saves for `run` to start.
 //!
-//! A program can only compute for now: the component holds no capability
-//! to pass it. Limits on steps, nesting and output keep a runaway program
+//! A program in the REPL can only compute: the component holds no
+//! capability to pass it. Limits on steps, nesting and output keep a runaway program
 //! from hanging the shell; if the component traps anyway, the kernel
 //! restarts it and the shell opens a new session.
 //!
 //! Squire has no `async fn`: the checker works out which functions can
-//! suspend ([`effects`]), and a function type says so (`fn(), suspends`).
+//! suspend (`lang/parser/effects.sq`), and a function type says so (`fn(), suspends`).
 //! A call that can suspend must be marked, `await f(x)`, and an `await`
 //! with nothing that can suspend after it is an error, so the code shows
 //! every place other tasks may run. A generic function marks its calls of
@@ -57,15 +57,16 @@
 //! The checker also works out which functions are pure, when something asks,
 //! as the REPL does to show it with a function's type (`lang/parser/purity.sq`).
 //!
-//! What a package offers other code, with its signatures, is what
-//! `squire api` prints: see [`api`].
+//! What a package or a WIT interface offers other code, with its signatures,
+//! is what `squire api` prints: see [`api`].
 //!
 //! `test "name" { ... }` blocks beside the code are its unit tests, which
 //! `squire test` runs both ways and builds leave out: see [`testing`]. It
 //! also tries functions that have contracts with made-up arguments (see
 //! [`property`]), and says which code the tests leave too risky: see [`risk`].
 //!
-//! A contract that is sure to be true is checked only by the interpreter:
+//! A check that is sure to pass, of a contract, an index or a number, is made
+//! only by the interpreter:
 //! compiled code leaves it out, and `squire prove` lists which. See
 //! [`prove`].
 //!

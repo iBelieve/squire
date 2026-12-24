@@ -1,5 +1,5 @@
-//! A small prover: it finds the contracts that cannot fail, so that
-//! compiled code does not check them.
+//! A small prover: it finds the checks that cannot fail, of contracts, of
+//! indexes and of numbers, so that compiled code does not make them.
 //!
 //! A `requires`, `ensures`, `where` or `invariant` is checked as the
 //! program runs. Many are plainly true: `at` is at least 0 as it started
@@ -18,6 +18,11 @@
 //!   from each place that makes one that is right, and from the end of each
 //!   method that leaves it so.
 //! - the `where` of a `type`: as a `requires` of what makes one.
+//!
+//! The language's own checks go the same way, each by itself: that an index
+//! is in its list, and that a number fits its type and is not divided by 0
+//! ([`Which::All`]). A list cannot be read outside its memory even if the
+//! prover were wrong: the WASM engine checks that too.
 //!
 //! What is assumed is always something that was checked, or proved, before
 //! it in time, so that a mistake cannot prove itself right: a function's
@@ -41,10 +46,13 @@ mod linear;
 mod tests;
 mod walk;
 
-use crate::ast::{Block, Callee, Contract, Expr, FnDef, Node, Pos, Stmt, StmtKind, walk as visit, walk_stmt};
+use crate::ast::{
+    At, BinOp, Block, Callee, Contract, Expr, FnDef, Node, Pos, Stmt, StmtKind, Target, UnOp, walk as visit,
+    walk_stmt,
+};
 use crate::check::Checker;
 use crate::package::own_name;
-use changes::Program;
+use changes::{Program, is_list};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -59,14 +67,48 @@ pub enum Check {
     Set(*const Expr),
     /// The rules of the object whose method this is, as it returns.
     Kept(*const FnDef),
+    /// That the index of this `list[i]` is in the list.
+    Index(*const Expr),
+    /// The same of `list[i] = value`, by its value.
+    SetIndex(*const Expr),
+    /// That this `a + b` does not overflow, nor divide by 0, nor shift by
+    /// more bits than there are.
+    Math(*const Expr),
+    /// The same of `x += value`, by its value.
+    SetMath(*const Expr),
+}
+
+impl Check {
+    /// Whether it is the check of an index or a number in `node`.
+    fn is_in(self, node: &Node<'_>) -> bool {
+        match (self, node) {
+            (Check::Index(e) | Check::Math(e), Node::Expr(node)) => std::ptr::eq(e, *node),
+            (Check::SetIndex(e) | Check::SetMath(e), Node::Stmt(StmtKind::Assign(_, _, value))) => {
+                std::ptr::eq(e, &raw const value.node)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Which checks to prove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Which {
+    /// What the code says: its contracts, and the rules of its types.
+    Contracts,
+    /// Those of indexes and numbers too, which takes longer.
+    All,
 }
 
 /// The checks of a program, and those of them that are not needed.
 #[derive(Debug, Default)]
 pub struct Proofs {
     proved: HashSet<Check>,
-    /// Each check there is.
+    /// Each check of a contract there is.
     all: Vec<Shown>,
+    /// Each of an index or a number: where it is, whether it is an index's,
+    /// and whether it is proved.
+    built_in: Vec<(Pos, bool, bool)>,
     /// The contracts that are never true somewhere, and where.
     never: Vec<(Pos, String)>,
     /// The functions looked at: none if there is nothing to prove.
@@ -113,6 +155,12 @@ impl Proofs {
         &self.all
     }
 
+    /// Where each check of an index (`true`) or a number is, and whether it is
+    /// proved.
+    pub fn built_in(&self) -> &[(Pos, bool, bool)] {
+        &self.built_in
+    }
+
     /// The mistakes found: each contract that is not true whenever the
     /// program comes to a place, in the order of the code.
     pub fn never(&self) -> &[(Pos, String)] {
@@ -150,6 +198,8 @@ struct Found {
     never: Vec<(Spot, Rc<str>)>,
     /// Classes whose objects are seen while an invariant may be broken.
     seen_broken: BTreeSet<Rc<str>>,
+    /// The functions it gave up on.
+    lost: Vec<*const FnDef>,
 }
 
 /// Where a contract is never true.
@@ -180,6 +230,7 @@ impl Found {
         }
         self.never.extend(other.never);
         self.seen_broken.extend(other.seen_broken);
+        self.lost.extend(other.lost);
     }
 }
 
@@ -193,10 +244,11 @@ pub fn prove(
     prelude: &HashSet<*const FnDef>,
     blocks: &[&Block],
     roots: &[Rc<str>],
+    which: Which,
 ) -> Proofs {
     let mut proofs = Proofs::default();
     let rules = checker.types().values().any(|info| info.rules.is_some());
-    if !rules && !fns.values().any(|def| has_contracts(&def.body)) {
+    if which == Which::Contracts && !rules && !fns.values().any(|def| has_contracts(&def.body)) {
         return proofs;
     }
     let every = fns;
@@ -207,15 +259,15 @@ pub fn prove(
     let mut defs: Vec<(&Rc<str>, &Rc<FnDef>)> = fns.iter().collect();
     defs.sort_by_key(|(name, _)| *name);
     let mut broken = program.unsteady.clone();
-    let found = loop {
+    let mut found = loop {
         let mut found = Found::default();
         for (name, def) in &defs {
-            found.add(walk::function(&program, &broken, name, def));
+            found.add(walk::function(&program, &broken, which, name, def));
         }
         for (at, stmt) in blocks.iter().flat_map(|block| &block.stmts).enumerate() {
             // What the build works out is checked then.
             if !stmt.comptime && !matches!(stmt.kind, StmtKind::Test(..)) {
-                found.add(walk::top(&program, &broken, at, stmt));
+                found.add(walk::top(&program, &broken, which, at, stmt));
             }
         }
         if found.seen_broken.is_subset(&broken) {
@@ -223,6 +275,23 @@ pub fn prove(
         }
         broken.extend(found.seen_broken);
     };
+    let mut lost: HashSet<*const FnDef> = found.lost.iter().copied().collect();
+    // A trait's own method is followed for each type that has it: giving up on
+    // one of them says nothing of the rest.
+    for (_, def) in &defs {
+        if !lost.remove(&Rc::as_ptr(def)) {
+            continue;
+        }
+        visit(&def.body, true, &mut |node, at| {
+            found.checks.retain(|check, _| !check.is_in(&node));
+            if which == Which::All && !program.is_prelude(def) {
+                let checks = checks_of(&node, at.pos).into_iter().flatten();
+                proofs
+                    .built_in
+                    .extend(checks.map(|(at, index)| (at, index, false)));
+            }
+        });
+    }
     // Each call of a function that asks something of its caller has to be
     // right, and nothing may call it in another way.
     let mut calls: HashMap<*const FnDef, Vec<*const Expr>> = HashMap::new();
@@ -311,13 +380,48 @@ pub fn prove(
             Check::Made(_) => format!("the rules of the {} made here", own_name(&seen.of)),
             Check::Set(_) => format!("the invariants of the {} changed here", own_name(&seen.of)),
             Check::Kept(_) => format!("the invariants that {} keeps", own_name(&seen.of)),
+            check => {
+                if seen.right {
+                    proofs.proved.insert(check);
+                }
+                let index = matches!(check, Check::Index(_) | Check::SetIndex(_));
+                if seen.of.is_empty() {
+                    proofs.built_in.push((seen.at, index, seen.right));
+                }
+                continue;
+            }
         };
         proofs.note(check, seen.at, what, Outcome::of(seen.right));
     }
     proofs
+        .built_in
+        .sort_by_key(|(at, index, _)| (at.line, at.col, *index));
+    proofs
         .all
         .sort_by(|a, b| (a.at.line, a.at.col, &a.what).cmp(&(b.at.line, b.at.col, &b.what)));
     proofs
+}
+
+/// Where `node`, which is `at` some place, checks an index and a number: the
+/// place of each, and whether it is an index.
+fn checks_of(node: &Node<'_>, at: Pos) -> [Option<(Pos, bool)>; 2] {
+    let is_int = |e: &At<Expr>| e.known_ty().is_some_and(|ty| ty.width().is_some());
+    let in_list = |list: &At<Expr>, i: &At<Expr>| list.known_ty().is_some_and(is_list) && is_int(i);
+    let (index, math) = match node {
+        Node::Expr(Expr::Index(list, i)) => (in_list(list, i), false),
+        Node::Expr(Expr::Binary(op, a, _)) => (false, op.can_fail() && is_int(a)),
+        Node::Expr(Expr::Unary(UnOp::Neg, a)) => (false, is_int(a)),
+        Node::Stmt(StmtKind::Assign(target, op, value)) => {
+            let index = matches!(target, Target::Index(list, i) if in_list(list, i));
+            let math = op.is_some_and(BinOp::can_fail) && is_int(value);
+            return [
+                index.then_some((value.pos, true)),
+                math.then_some((value.pos, false)),
+            ];
+        }
+        _ => (false, false),
+    };
+    [index.then_some((at, true)), math.then_some((at, false))]
 }
 
 /// Where each of `found`, the contracts that are never true somewhere, is
