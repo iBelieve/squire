@@ -111,7 +111,7 @@ test "who owns what, and which lists can change, one input after another" {
         [
             ("resource File {{ name: Str }}", "resource File"),
             ("fn h(a: File, own b: File) {{ }}", "h: fn(File, File)"),
-            ("{{ let f = File {{ name: \"x\" }}; h(a: f, b: f) }}", "1:31: f is lent to this call of h, so it cannot be moved in it"),
+            ("{{ let f = File {{ name: \"x\" }}; h(a: f, b: f) }}", "1:31: f is lent to this call, so it cannot be moved in it"),
         ],
         [
             ("resource File {{ name: Str }}", "resource File"),

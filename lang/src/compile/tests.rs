@@ -155,6 +155,43 @@ print(9223372036854775807, -9223372036854775807 - 1)
     );
 }
 
+/// The most operators and calls that the parser lets go on from one value
+/// (`MAX_CHAIN` in lang/parser/parser.sq) run both ways, in as many brackets as
+/// it lets around them, and one more is an error.
+#[test]
+fn the_longest_expressions_run() {
+    let functions = "fn same(n: Int) -> Int { n }\nfn Int.same(self) -> Int { self }\nfn ok(n: Int) -> Result<Int, Str> { Ok(n) }";
+    let program = |first: &str, next: &str, n: usize| {
+        let chain = format!("{first}{}", next.repeat(n));
+        let nested = format!("{}{chain}{}", "[".repeat(50), "]".repeat(50));
+        format!(
+            "{functions}\nlet one = 1\nlet yes = true\nlet word = \"a\"\nlet long = {chain}\nlet deep = {nested}\nprint(long)\nprint(deep.len())"
+        )
+    };
+    for (first, next, last, want) in [
+        ("one", " + one", 64, "65"),
+        ("one", " + (one * one)", 63, "64"),
+        ("one", " + same(one)", 63, "64"),
+        ("yes", " && yes", 64, "true"),
+        ("one == 2", " || one == 2", 63, "false"),
+        ("word", " + \"\"", 64, "a"),
+        ("one", ".same()", 64, "1"),
+        ("{ if yes { one } else { 2 } }", " - one", 64, "-63"),
+    ] {
+        let (lines, error) = agree(&program(first, next, last));
+        assert_eq!(
+            (next, &lines[..], error),
+            (next, &[want.to_string(), "1".into()][..], None)
+        );
+        let e = super::build(&program(first, next, last + 1), false, false).expect_err(next);
+        assert!(
+            e.to_string()
+                .contains("more than 64 operators and calls in a row"),
+            "{next}: {e}"
+        );
+    }
+}
+
 #[test]
 fn overflow_and_division_fail() {
     for program in [
