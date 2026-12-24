@@ -19,8 +19,7 @@ use @/lexer/Pos
 use @/scope/{FnContext, Local, Moves}
 use @/types/{Eff, NEVER, Scheme, Ty}
 use @/unknowns/Unknowns
-use @/flow/Interfaces
-use @/flow/NOTHING_KNOWN
+use @/flow/{Failing, Interfaces, NOTHING_KNOWN}
 
 /// Whose code it is.
 pub enum User {
@@ -209,6 +208,8 @@ pub class Checker {
     var loops: List<LoopMoves>,
     /// The `while` loops whose heads are being checked, which run again each time round too.
     var heads: List<LoopMoves>,
+    /// The ifs with an else whose conditions name things and are being checked.
+    var failing: List<Failing>,
     /// What the function just checked uses that was lent to a function around it.
     var last_lent: Option<Str>,
     /// The closures that use a list lent to the function around them, by where they
@@ -322,6 +323,7 @@ pub fn Checker.new() -> Checker {
         in_map_at: false,
         loops: [],
         heads: [],
+        failing: [],
         last_lent: None,
         lent_functions: Map(),
         lent_places: [],

@@ -47,10 +47,13 @@
 // primary  = INT | FLOAT | STRING | "true" | "false" | "nil" | NAME
 //          | "(" expr ")" | "(" expr "," expr {"," expr} ")" | "[" [expr {"," expr}] "]" | block
 //          | "fn" "(" params ")" ["->" type] block
-//          | "if" expr block ["else" (block | if)] | "while" expr block
+//          | "if" conditions block ["else" (block | if)] | "while" conditions block
 //          | "for" ["await"] (NAME | tuple) ["?"] "in" expr block
 //          | case | (NAME | case) "{" {NAME [":" expr] ","} [".." expr] "}"
 //          | "match" expr "{" {pattern ["if" expr] "=>" expr ","} "}"
+// conditions = condition {"and" condition}           (with a `let` before or after each `and`,
+//                                                     which is a name anywhere else)
+// condition = expr | "let" pattern "=" expr          (its names are for what comes after it)
 // case     = "." NAME | NAME "." NAME                (or the NAME alone, the prelude's)
 // pattern  = one {"|" one}
 // one      = range | "_" | NAME | ["-"] INT | STRING | "true" | "false" | case ["(" pattern ")"]
@@ -155,6 +158,8 @@ class Parser {
     /// Whether `Name {` starts a block, not a record: in the condition of an
     /// `if` or `while`, what a `for` loops over, what a `match` matches.
     var no_record: Bool,
+    /// Where a `break` or `continue` is that is about a loop around this code.
+    var leaves_round: Option<Pos>,
     /// The parameters, loop variables and other names of the function whose
     /// code this is.
     var locals: List<Str>,
@@ -198,7 +203,7 @@ class Parser {
 
 fn Parser.new(source: Str, own tokens: List<Token>, shared: Bool) -> Parser {
     Parser {
-        source, tokens, at: 0, nesting: 0, chained: 0, no_record: false, locals: [], tests: [], fakes: [],
+        source, tokens, at: 0, nesting: 0, chained: 0, no_record: false, leaves_round: None, locals: [], tests: [], fakes: [],
         in_ensures: false, not_old: (0, 0), wrongly_old: None, olds: [], own_fields: [], contracts: [], docs: [], documented: 0, interfaces: [],
         documents: false, contract_uses: [], tested: false, in_fake: false, mentions: [], prints: false, made: [], shared,
     }
@@ -1166,10 +1171,12 @@ fn Parser.stmt_kind(self) -> Result<StmtKind, SyntaxError> {
             Ok(.Yield(self.expr()?))
         }
         .Break => {
+            self.leaves_round = Some(self.pos())
             self.at += 1
             Ok(.Break)
         }
         .Continue => {
+            self.leaves_round = Some(self.pos())
             self.at += 1
             Ok(.Continue)
         }
@@ -2284,7 +2291,16 @@ fn Parser.head(self) -> Result<Expr, SyntaxError> {
     let no_record = replace(self.no_record, true)
     let expr = self.expr()?
     self.no_record = no_record
+    self.no_and()?
     Ok(expr)
+}
+
+/// Fail at an `and` that joins no `let` of a condition to the rest.
+fn Parser.no_and(self) -> Result<Nil, SyntaxError> {
+    if self.is_word("and") {
+        return Err(self.wrong("and only joins a let to the conditions beside it, as in if a and let Some(b) = c: use &&"))
+    }
+    Ok(nil)
 }
 
 /// The operator between two values that `tok` is, if it is one.
@@ -2376,6 +2392,10 @@ fn Parser.operation(self, level: Int) -> Result<Expr, SyntaxError> {
             self.compares_once()?
         }
     }
+    // In what `head` and `conditions` read, they look at it.
+    if !self.no_record {
+        self.no_and()?
+    }
     self.chained = max(self.chained, beside)
     Ok(left)
 }
@@ -2416,7 +2436,7 @@ fn Parser.fits(self, subject: Expr) -> Result<Expr, SyntaxError> {
     let pattern = self.either_pattern()?
     let names = pattern.texts()
     if names.len() > 0 {
-        return Err(wrong_at(start, "is only asks whether a value fits, so it cannot name {names[0]}: write _ for a part that can be anything, == to compare with a value, or if let to use the parts"))
+        return Err(wrong_at(start, "is only asks whether a value fits, so it cannot name {names[0]}: write _ for a part that can be anything, == to compare with a value, or let pattern = value as the condition to use the parts"))
     }
     let fits = Arm { at: start, pattern, guard: None, body: Expr.of(at, .Bool(true)) }
     let rest = Arm { at, pattern: .Any, guard: None, body: Expr.of(at, .Bool(false)) }
@@ -2610,6 +2630,7 @@ fn Parser.primary(self) -> Result<Expr, SyntaxError> {
         .Match => return self.match_expr(),
         .While => return self.while_expr(),
         .For => return self.for_expr(),
+        .Let => return Err(self.wrong(LET_PLACE)),
         _ => return Err(self.unexpected("an expression")),
     }
     self.at += 1
@@ -2718,6 +2739,7 @@ fn Parser.code(self, start: U32, end: U32, at: Pos) -> Result<Expr, SyntaxError>
     parser.tested = self.tested
     let code = parser.expr()
     if parser.wrongly_old is Some(_) { self.wrongly_old = parser.wrongly_old }
+    if parser.leaves_round is Some(_) { self.leaves_round = parser.leaves_round }
     match code {
         Ok(expr) if parser.is(.Eof) => {
             for mention in parser.mentions {
@@ -2733,35 +2755,140 @@ fn Parser.code(self, start: U32, end: U32, at: Pos) -> Result<Expr, SyntaxError>
     }
 }
 
-/// `if cond { ... } [else ...]` or `if let pattern = value { ... } [else
-/// ...]`, at `if`.
+/// `if conditions { ... } [else ...]`, at `if`.
 fn Parser.if_expr(self) -> Result<Expr, SyntaxError> {
     let at = self.pos()
     self.expect(.If)?
-    if self.eat(.Let) {
-        return Ok(Expr.of(at, self.if_let(at)?))
+    let conditions = self.conditions()?
+    let block = Then { at: self.pos(), stmts: self.block()? }
+    self.close_conditions(conditions)
+    let Some(otherwise) = self.otherwise()? else { return Ok(conditions.nested(at, block, None)) }
+    if conditions.all.len() > 1 {
+        return Ok(Expr.of(at, .IfAll { all: conditions.nested(at, block, Some(.ToElse)), otherwise }))
     }
-    let cond = self.head()?
-    let then = self.block()?
-    Ok(Expr.of(at, .If { cond, then, otherwise: self.otherwise()? }))
+    Ok(conditions.all[0].runs(at, block, Some(otherwise)))
 }
 
-/// `if let`, after the `let`: a match with an arm for the pattern and one for
-/// the rest. The `if` is at `start`.
-fn Parser.if_let(self, start: Pos) -> Result<ExprKind, SyntaxError> {
-    let at = self.pos()
-    let pattern = self.pattern()?
-    self.expect(.Assign)?
-    let subject = self.head()?
-    let then = Expr.of(self.pos(), .Block(self.block_with(pattern.texts())?))
-    let (form, otherwise) = match self.otherwise()? {
-        Some(otherwise) => (Form.IfLetElse, otherwise),
-        None => (Form.IfLet, Expr.of(start, .Nil)),
+/// The conditions of an `if` or a `while`: a value, or `let pattern = value`s and other
+/// values with `and` between them. Each can use what those before it name, and so can the
+/// block after them, which `close_conditions` follows.
+fn Parser.conditions(self) -> Result<Conditions, SyntaxError> {
+    let no_record = replace(self.no_record, true)
+    let locals = self.locals.len()
+    var all: List<Condition> = []
+    while true {
+        // Each is inside those before it.
+        self.nest()?
+        let at = self.pos()
+        if self.eat(.Let) {
+            let start = self.pos()
+            let pattern = self.pattern()?
+            self.expect(.Assign)?
+            self.skip_newlines()
+            let value = self.operation(1)?
+            let _ = self.add_locals(pattern.texts())
+            all.push(.Fits { at: start, pattern, value })
+        } else {
+            all.push(.Holds { at, value: self.operation(1)? })
+        }
+        if !self.is_word("and") {
+            break
+        }
+        if all.last() is Some(.Holds { .. }) && !self.lets_after() {
+            self.no_and()?
+        }
+        self.at += 1
+        self.skip_newlines()
     }
-    let fits = Arm { at, pattern, guard: None, body: then }
-    let rest = Arm { at: otherwise.at, pattern: .Any, guard: None, body: otherwise }
-    Ok(.Match { subject, arms: [fits, rest], form })
+    self.no_record = no_record
+    self.nesting -= 1
+    Ok(Conditions { all, locals })
 }
+
+/// Whether a `let` comes after the token here.
+fn Parser.lets_after(self) -> Bool {
+    var n = 1
+    while self.ahead(n) == .Newline {
+        n += 1
+    }
+    self.ahead(n) == .Let
+}
+
+/// After the block that `conditions` are for.
+fn Parser.close_conditions(self, conditions: Conditions) {
+    self.nesting -= conditions.all.len() - 1
+    self.drop_locals(conditions.locals)
+}
+
+/// Where a `let` can be in an expression.
+let LET_PLACE = "a let in a condition is joined to the rest with and, as in if a and let Some(b) = c: it cannot be in parentheses, or after &&, || or !"
+
+/// A part of the condition of an `if` or a `while`.
+enum Condition {
+    /// One that is true or false, which starts at `at`.
+    Holds { at: Pos, value: Expr },
+    /// `let pattern = value`, whose pattern is at `at`.
+    Fits { at: Pos, pattern: Pattern, value: Expr },
+}
+
+record Conditions {
+    all: List<Condition>,
+    /// The names there were before them, for `drop_locals`.
+    locals: Int,
+}
+
+/// The block that runs if the conditions are true, whose `{` is at `at`.
+record Then { at: Pos, stmts: List<Stmt> }
+
+fn Condition.at(self) -> Pos { match self { .Holds { at, .. } | .Fits { at, .. } => at } }
+
+/// An `if` with only this condition, at `at`: a match if it is a `let`, with an arm for
+/// the pattern and one for the rest.
+fn Condition.runs(self, at: Pos, then: Then, otherwise: Option<Expr>) -> Expr {
+    match self {
+        .Holds { value, .. } => Expr.of(at, .If { cond: value, then: then.stmts, otherwise }),
+        .Fits { at: start, pattern, value } => {
+            let (form, rest) = match otherwise {
+                Some(rest) => (Form.IfLetElse, rest),
+                None => (Form.IfLet, Expr.of(at, .Nil)),
+            }
+            let fits = Arm { at: start, pattern, guard: None, body: Expr.of(then.at, .Block(then.stmts)) }
+            let misfits = Arm { at: rest.at, pattern: .Any, guard: None, body: rest }
+            Expr.of(at, .Match { subject: value, arms: [fits, misfits], form })
+        }
+    }
+}
+
+/// Ifs in each other, one for each condition, the first at `at`. Each goes to `leave`, if
+/// it is given, where its condition is false.
+fn Conditions.nested(self, at: Pos, then: Then, leave: Option<StmtKind>) -> Expr {
+    let first = self.all[0]
+    var inner = then
+    for (i, one) in self.all.iter().enumerate().to_list().rev() {
+        if i == 0 { break }
+        inner = Then { at: one.at(), stmts: [stmt_of(one.at(), .Expr(one.inside(one.at(), inner, leave, is_last: i + 1 == self.all.len())))] }
+    }
+    first.inside(at, inner, leave, is_last: self.all.len() == 1)
+}
+
+fn Condition.inside(self, at: Pos, then: Then, leave: Option<StmtKind>, is_last: Bool) -> Expr {
+    // `let x = f() and x > 3`: a name for the conditions after it, which always fits.
+    if let (.Fits { at: start, pattern, value }, false) = (self, is_last) {
+        let names = pattern.texts().len()
+        let named: Option<StmtKind> = match pattern {
+            .Bind(name) => Some(.Let { name, ty: None, value, mutable: false }),
+            _ if names > 0 && pattern.only_unpacks() => Some(.Unpack { pattern, value }),
+            _ if pattern.only_unpacks() => Some(.Let { name: Name.of("_"), ty: None, value, mutable: false }),
+            _ => None,
+        }
+        if let Some(kind) = named {
+            return Expr.of(at, .Block([stmt_of(start, kind)] + then.stmts))
+        }
+    }
+    self.runs(at, then, leave.map(fn(kind) { Expr.of(at, .Block([stmt_of(at, kind)])) }))
+}
+
+fn stmt_of(at: Pos, kind: StmtKind) -> Stmt { Stmt { at, end: at.line, public: false, kind } }
 
 /// What comes after an `if`'s block: `else { ... }` or `else if ...`, if
 /// there is one.
@@ -2781,21 +2908,28 @@ fn Parser.otherwise(self) -> Result<Option<Expr>, SyntaxError> {
     Ok(Some(otherwise))
 }
 
-/// `while condition { ... }` or `while let pattern = value { ... }`, at
-/// `while`.
+/// `while conditions { ... }`, at `while`.
 fn Parser.while_expr(self) -> Result<Expr, SyntaxError> {
     let start = self.pos()
     self.expect(.While)?
-    if !self.eat(.Let) {
-        let cond = self.head()?
-        return Ok(Expr.of(start, .While { cond, body: self.block()? }))
+    let outer = replace(self.leaves_round, None)
+    let conditions = self.conditions()?
+    let in_conditions = self.leaves_round
+    let block = Then { at: self.pos(), stmts: self.block()? }
+    self.close_conditions(conditions)
+    self.leaves_round = match in_conditions { None => outer, found => found }
+    if conditions.all.len() == 1 {
+        return Ok(Expr.of(start, match conditions.all[0] {
+            .Holds { value, .. } => .While { cond: value, body: block.stmts },
+            .Fits { at, pattern, value } => .WhileLet { at, pattern, value, body: block.stmts },
+        }))
     }
-    let at = self.pos()
-    let pattern = self.pattern()?
-    self.expect(.Assign)?
-    let value = self.head()?
-    let body = self.block_with(pattern.texts())?
-    Ok(Expr.of(start, .WhileLet { at, pattern, value, body }))
+    // These are checked inside the loop, but one here is about the loop around it.
+    if let Some(at) = in_conditions {
+        return Err(wrong_at(at, "break and continue cannot be in a while's conditions if one of those is a let: go on, or not, by what the conditions give"))
+    }
+    let round = conditions.nested(start, block, Some(.Break))
+    Ok(Expr.of(start, .While { cond: Expr.of(start, .Bool(true)), body: [stmt_of(start, .Expr(round))] }))
 }
 
 /// `for x in xs { ... }`, at `for`.
@@ -2822,7 +2956,9 @@ fn Parser.for_expr(self) -> Result<Expr, SyntaxError> {
     let head = self.head()?
     let items = if awaited { Expr.of(head.at, .Await(head)) } else { head }
     let names = match unpack { Some(pattern) => pattern.texts(), None => [name] }
+    let outer = self.leaves_round
     let stmts = self.block_with(names)?
+    self.leaves_round = outer
     // What the program calls the item, if that is not its name.
     var value = Expr.of(at, .Var(Name.of(item)))
     if tries {

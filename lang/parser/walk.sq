@@ -45,6 +45,7 @@ fn expr_parts(kind: ExprKind, into_functions: Bool) -> List<Node> {
         .Call { callee: first, args } | .Method { base: first, args, .. } => exprs([first]) + exprs(values(args)),
         .Block(body) | .Body(body) => stmts(body),
         .If { cond, then, otherwise } => exprs([cond]) + stmts(then) + optional(otherwise),
+        .IfAll { all, otherwise } => exprs([all, otherwise]),
         .While { cond: head, body } | .WhileLet { value: head, body, .. } | .For { items: head, body, .. } =>
             exprs([head]) + stmts(body),
         .Interp(pieces) => code_in(pieces),

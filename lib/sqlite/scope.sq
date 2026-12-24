@@ -100,10 +100,8 @@ pub fn Binder.find(self, table: Option<Str>, name: Str) -> Result<Option<Found>,
             self.find_joined(source, i: i, origins: origins, table: table, name: name, finding: finding)
             continue
         }
-        if let Some(t) = table {
-            if !source.is_called(t) {
-                continue
-            }
+        if let Some(t) = table and !source.is_called(t) {
+            continue
         }
         if let Some(j) = source.table.column(name) {
             finding.add(source, i, name, self.field(i, j))
@@ -155,10 +153,8 @@ fn Binder.find_joined(self, source: Named, i: Int, origins: List<Origin>, table:
     }
     // By the name of the join itself, only one of its columns is found.
     let is_called = source.name != "" && table.map(fn(t) { same_name(t, source.name) }).unwrap_or(false)
-    if is_called && finding.count + finding.rowids.len() == before {
-        if let Some(j) = source.table.column(name) {
-            finding.add(source, i, name, self.field(i, j: j))
-        }
+    if is_called && finding.count + finding.rowids.len() == before and let Some(j) = source.table.column(name) {
+        finding.add(source, i, name, self.field(i, j: j))
     }
 }
 

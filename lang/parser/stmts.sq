@@ -97,10 +97,27 @@ fn Checker.not_dropped(self, expr: Expr, ty: Ty) -> Result<Nil, Str> {
 /// would be dropped.
 pub fn Checker.value_unused(self, body: List<Stmt>, ty: Ty) -> Result<Nil, Str> {
     if let Some(value) = last_value(body) {
+        if let Some(inner) = value.block_or_break() {
+            return self.value_unused(inner, ty)
+        }
         self.at = value.at
         self.not_dropped(value, ty)?
     }
     Ok(nil)
+}
+
+/// The block that this runs if it does not break: that of a `while`, whose conditions are
+/// in it (parser.sq).
+fn Expr.block_or_break(self) -> Option<List<Stmt>> {
+    let (then, otherwise) = match self.kind {
+        .If { then, otherwise: Some(rest), .. } => (then, rest),
+        .Match { arms, form: .IfLetElse, .. } => match arms[0].body.kind {
+            .Block(then) => (then, arms[1].body),
+            _ => return None,
+        },
+        _ => return None,
+    }
+    match otherwise.kind { .Block(rest) if rest.len() == 1 && rest[0].kind is .Break => Some(then), _ => None }
 }
 
 /// Check a statement: the type of what it gives.
@@ -109,6 +126,7 @@ pub fn Checker.stmt(self, kind: StmtKind) -> Result<Ty, Str> {
         .Expr(value) => return self.expr(value),
         .Return(value) => return self.return_type(value),
         .Break | .Continue => return self.leaves_round(is_break: kind is .Break),
+        .ToElse => return Ok(self.goes_to_else()),
         .Contract(claim) => self.contract(claim)?,
         .Let { name, ty, value, mutable } => self.let_one(name.means, ty, value, mutable)?,
         .Unpack { pattern, value } => {
