@@ -91,7 +91,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## Language
 
-- Let a list be a key of a Map. `lib/regex` makes a Str of the numbers in one.
+- Let a Map or a Set be a key of a Map. Equal ones can hold their items in another order, so the hash must not depend on it.
 - Decided against, do not build: letting `.Edge` get its enum from the other branches of an `if` or `match`. It took about 180 lines in the checker to save writing `Side.Edge`, which the error already suggests.
 - Copy a compiled list less often: once something may have kept it (a record, a result, a `var`), its next change copies it, even if nothing has it any more. A loop that reads `m.get(k)` and then changes `m[k]` copies it each round. Only a `let` name that reads it, as in `let xs = self.xs`, costs no copy.
 - Do the same for a `let` name that a function in the code uses, as in `let xs = self.xs` and then `ys.map(fn(y) { xs[y] })`: the next change of `self.xs` copies it.
@@ -156,7 +156,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
 - Use `repeat`, and `use` lists over several lines, in `lang/parser`.
 - Make a new seed (`tools/seed.sh`) once Maps with bounded searches are on master. The compiler's own Maps, compiled into `lang/parser/seed.wasm`, still slow down with keys picked to have one hash.
-- Let a Map have keys that hold lists, and let code change a Set or a list of a field through a name of its own. The checker in `lang/parser` joins names into text for the first, and writes the whole path for the second.
+- Use types as keys of Maps and Sets in `lang/parser`, once the seed is made from a parser that lets keys hold lists, and remove `Ty.unique`, which makes text of them.
+- Let code change a Set or a list of a field through a name of its own. The checker in `lang/parser` writes the whole path.
 - Let a `provide` block take a class or a resource from a module, not only records and enums, so that a service's handles and their functions can be in files of their own.
 - Let `.Red` get its enum from what comes after it, as in `.Red == color`, `assert_eq(.Red, color)` or `[.Red, Color.Green]`. Today the first one has to be `Color.Red`.
 - Let a line start with an operator, such as `&&`.

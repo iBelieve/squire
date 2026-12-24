@@ -1105,7 +1105,7 @@ static CODES: &[Code] = &[
         title: "a type that cannot be compared, ordered or used as a key",
         explain: "Eq (a == b), Hash (a Map's keys, a Set's items) and Ord (a < b, sort) are built in. A type\n\
                   has Eq or Hash when everything it holds does, so the two always agree. Functions have\n\
-                  neither, and Floats, classes and what can change (a list, say) are no keys. Integers,\n\
+                  neither, and Floats, classes, Maps and Sets are no keys. Integers,\n\
                   Floats, Chars and Strs have Ord, and so do tuples and records of them: the first part or field\n\
                   that differs decides. For a Bool, say which comes first: x.sort_true_first() or x.sort_false_first().\n\
                   A generic function asks for the one it uses.\n\n\
