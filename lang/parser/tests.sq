@@ -245,7 +245,7 @@ test "code" {
         ("if a {{ b }} else if c {{ d }} else {{ e }}", "a b c d e"),
         ("if a {{ b }}\nelse {{ c }}", "a b c"),
         ("if let Some(n) = a {{ n }} else {{ b }}\nif let .Red = c {{ d }}", "a Some Option n b c Red d"),
-        ("if a and let Some(n) = b and c == n {{ d }} else {{ e }}\nif let x = f && g || h and x {{ and }}\nwhile i and let .Red = j {{ k }}", "a b Some Option n c d e f g h x and i j Red k"),
+        ("if a and let Some(n) = b and c == n {{ d }} else {{ e }}\nif let x = f && g || h and x {{ and }}\nwhile i and let .Red = j {{ k }}", "a b Some Option n c d e x f g h and i j Red k"),
         ("while a < b {{ break; continue }}\nwhile let Some(x) = it.next() {{ print(x) }}", "a b Some Option x it next print"),
         (
             "for x in xs {{ print(x) }}\nfor (a, b) in ys {{ a }}\nfor Point {{ x: px, .. }}? in zs {{ px }}",

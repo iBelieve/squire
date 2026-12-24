@@ -2809,8 +2809,8 @@ fn Condition.inside(self, at: Pos, then: Then, leave: Option<StmtKind>, is_last:
     // `let x = f() and x > 3`: a name for the conditions after it, which always fits.
     if let (.Fits { at: start, pattern, value }, false) = (self, is_last) {
         let names = pattern.texts().len()
-        let named = match pattern {
-            .Bind(name) => Some(StmtKind.Let { name, ty: None, value, mutable: false }),
+        let named: Option<StmtKind> = match pattern {
+            .Bind(name) => Some(.Let { name, ty: None, value, mutable: false }),
             _ if names > 0 && pattern.only_unpacks() => Some(.Unpack { pattern, value }),
             _ if pattern.only_unpacks() => Some(.Let { name: Name.of("_"), ty: None, value, mutable: false }),
             _ => None,

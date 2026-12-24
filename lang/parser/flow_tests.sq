@@ -280,8 +280,8 @@ test "conditions that name parts" {
         ("fn f(x: Option<Int>) {{ if let Some(n) = x and true {{}} }}", "1:31: n is never used: use it, delete it, or name it _n"),
         // One that always fits is a name for the conditions after it.
         ("fn f(x: Int) -> Int {{ if let y = x * x and y > 4 {{ y }} else {{ 0 }} }}", "f: fn(Int) -> Int"),
-        ("class Q {{ var xs: List<Int> }}\nfn f(q: Q) -> Int {{ if let ys = q.xs and ys.len() > 0 {{ let _ = q.xs.pop(); ys[0] }} else {{ 0 }} }}", "??"),
-        ("fn f(x: Int) -> Int {{ if let y = x * x and x > 4 {{ 1 }} else {{ 0 }} }}", "??"),
+        ("class Q {{ var xs: List<Int> }}\nfn f(q: Q) -> Int {{ if let ys = q.xs and ys.len() > 0 {{ let _ = q.xs.pop(); ys[0] }} else {{ 0 }} }}", "2:77: q.xs changed on line 2 after ys was named for it on line 2, so ys has the old one: use q.xs for the new one"),
+        ("fn f(x: Int) -> Int {{ if let y = x * x and x > 4 {{ 1 }} else {{ 0 }} }}", "1:30: y is never used: use it, delete it, or name it _y"),
         ("fn f(x: Int) -> Int {{ if let _ = x * x and x > 4 {{ 1 }} else {{ 0 }} }}", "f: fn(Int) -> Int"),
         ("fn f(x: Int) -> Int {{ if x > 0 and let y = x * x {{ y }} else {{ 0 }} }}", "1:40: this pattern fits every Int, so there is no else to go to: use a plain let"),
         // Whatever a branch leaves by.
