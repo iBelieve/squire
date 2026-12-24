@@ -9,7 +9,7 @@ use crate::compile::builtins as compiled;
 use crate::compile::stream;
 use crate::interp::{Interp, range_len};
 use crate::types::Width;
-use crate::value::{Floats, Held, Value, compare, copied, float_plain, graft, hash, quote};
+use crate::value::{Floats, Held, Value, by_name, compare, copied, float_plain, graft, hash, quote, sorted};
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -105,7 +105,7 @@ pub fn is_internal(name: &str) -> bool {
 }
 
 /// Built-in functions that change the place their first argument names
-/// (a `var`, or a `var` field), with how many arguments each takes:
+/// (a `var`, a `var` field, or an item `xs[i]`), with how many arguments each takes:
 /// `take(x.f)` gives back what is there and leaves None or an empty list
 /// (Bytes, Map or Set), and
 /// `replace(x.f, v)` gives back the old value and puts `v` there. They
@@ -569,7 +569,7 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::min,
         doc: "min(a, b)           the smaller of two ordered values, like integers, Strs or tuples of them",
-        run: |_, args| Ok(pick(args, true)),
+        run: |interp, args| pick(interp, args, true),
     },
     Builtin {
         name: "max",
@@ -578,7 +578,7 @@ pub const BUILTINS: &[Builtin] = &[
         effect: Does::Nothing,
         compile: compiled::max,
         doc: "max(a, b)           the larger of two ordered values, like integers, Strs or tuples of them",
-        run: |_, args| Ok(pick(args, false)),
+        run: |interp, args| pick(interp, args, false),
     },
     Builtin {
         name: "sqrt",
@@ -603,11 +603,12 @@ pub const BUILTINS: &[Builtin] = &[
             let Value::List(items) = &args[0] else {
                 return Err("bad argument".into());
             };
-            let mut items = items.borrow().to_vec();
             let mut work = 0;
-            items.sort_by(|a, b| compare(a, b, Floats::Placed, &mut work).unwrap_or(Ordering::Equal));
+            let sorted = sorted(&copied(&items.borrow()), &mut |a, b| {
+                Ok(interp.compare(a, b, Floats::Placed, &mut work)? == Some(Ordering::Greater))
+            });
             interp.charge_builtin(work)?;
-            Ok(Value::list(items))
+            Ok(Value::list(sorted?))
         },
     },
     Builtin {
@@ -940,7 +941,7 @@ pub const BUILTINS: &[Builtin] = &[
         doc: "x.__key_order(y) -> Int   below 0, 0 or above 0: an order for a Map's keys, whatever their type",
         run: |interp, args| {
             let mut work = 0;
-            let order = compare(&args[0], &args[1], Floats::Placed, &mut work);
+            let order = compare(&args[0], &args[1], Floats::Placed, &by_name, &mut work)?;
             interp.charge_builtin(work)?;
             Ok(Value::Int(order.ok_or("these keys have no order")? as i64))
         },
@@ -1279,11 +1280,15 @@ fn write(args: &[Value], big: bool) -> Result<Value, String> {
 }
 
 /// The smaller (or larger) of two values of one ordered type.
-fn pick(mut args: Vec<Value>, smaller: bool) -> Value {
+fn pick(interp: &Interp, mut args: Vec<Value>, smaller: bool) -> Result<Value, String> {
     let b = args.pop().expect("two arguments");
     let a = args.pop().expect("two arguments");
-    let less = compare(&a, &b, Floats::Numbers, &mut 0).is_some_and(Ordering::is_le);
-    if less == smaller { a } else { b }
+    let mut work = 0;
+    let order = interp.compare(&a, &b, Floats::Numbers, &mut work);
+    interp.charge_builtin(work)?;
+    let less = order?.is_some_and(Ordering::is_le);
+    // It has the name it was given by too.
+    Ok(if less == smaller { a } else { b }.second_name())
 }
 
 #[cfg(test)]

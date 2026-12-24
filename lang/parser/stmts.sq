@@ -3,7 +3,6 @@ use @/refined/UNNAMED
 use @/checker/Checker
 use @/flow/NO_ELSE
 use @/own/map_types
-use @/places/ITEM
 use @/tree/{Expr, Function, Op, Pattern, Stmt, StmtKind, Type}
 use @/types/{INT, Ty}
 use @/lexer/Pos
@@ -381,25 +380,11 @@ fn Checker.assign_item(self, items: Expr, index: Expr, op: Option<Op>, value: Ex
         }
         return Ok(nil)
     }
-    let item = match ty {
-        .List(one) => one,
-        .Bytes => Ty.Integer(.U8),
-        .Str => return Err("strings cannot change: build a new one"),
-        .Var(_) => return Err("cannot tell what this is a list of: add a type"),
-        _ => return Err("cannot assign into a {self.shown(ty)}"),
-    }
+    let item = self.item_to_change(of)?
     self.expect(index, INT, "the index")?
     self.assign(item, op, value, "the element")?
-    self.list_may_change(items)?
+    self.item_may_change(items, item)?
     self.not_lost(items, of)?
-    self.not_walked(items)?
-    if self.is_affine(item) {
-        if !items.is_place() {
-            return Err("the resources in this list would end with it: put the list in a variable first")
-        }
-        self.not_global_list(items)?
-        self.not_lent_place(match items.place() { Some(place) => Some(place.under(ITEM)), None => None }, "changed")?
-    }
     self.moves_in(op, value, item)?
     self.not_into_itself(items)
 }
@@ -418,7 +403,9 @@ fn Checker.assign_field(self, base: Expr, field: Str, op: Option<Op>, value: Exp
         return Err("{root} is a global, which the session keeps: a function cannot swap the resources in it")
     }
     self.not_lent_place(match base.place() { Some(place) => Some(place.under(field)), None => None }, "changed")?
+    let changing = self.changes_in(base, holder)
     self.assign(ty, op, value, "the field {field}")?
+    self.changing_until(changing)
     if op == None {
         self.not_shared(field, value, ty)?
     }
