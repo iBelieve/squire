@@ -1842,40 +1842,15 @@ impl<'p, 'a> Walk<'p, 'a> {
                 let val = made(self, s, old, new, &ty);
                 self.put(s, &Place::Var(name.clone()), val);
             }
-            Target::Index(list, index) => {
-                let (old_list, place) = self.place(s, list)?;
-                let index_ty = self.ty(index);
-                let i = self.expr(s, index)?;
-                let ty = self.ty(list);
-                let (item, map) = match map_types(&ty) {
-                    Some((_, item)) => (item, true),
-                    None => (item_of(&ty), false),
-                };
-                let new = new(self, s)?;
-                let old = op.map(|_| self.any(&item));
+            Target::Index(list, index) => self.set_item(s, list, index, |walk, s, item, map| {
+                let new = new(walk, s)?;
+                let old = op.map(|_| walk.any(item));
                 if map && op.is_some() {
-                    self.may_fail();
+                    walk.may_fail();
                 }
-                made(self, s, old, new, &item);
-                let base = match self.is_still(s, &place, &old_list) {
-                    true => old_list.clone(),
-                    false => self.any(&ty),
-                };
-                let new = if map {
-                    self.with_key(s, &base, &i)
-                } else {
-                    let i = self.number(&i, &index_ty);
-                    let len = self.len(&base);
-                    self.in_range(s, &i, &len);
-                    self.new_list(&ty, Some(len))
-                };
-                self.put_back(s, &place, &old_list, new);
-                self.breaks(s, list);
-                if map {
-                    let changes = self.program.of("Map.insert").clone();
-                    self.calls_out(s, &changes)?;
-                }
-            }
+                made(walk, s, old, new, item);
+                Ok(())
+            })?,
             Target::Field(base, field) => {
                 let object = self.expr(s, base)?;
                 let ty = self.ty(value);
@@ -1910,6 +1885,45 @@ impl<'p, 'a> Walk<'p, 'a> {
                     self.learn_contracts(s, &rules, &object, &class)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The item of `list` (or the value of a Map) at `index` gets another
+    /// value, which `new` works out, given its type and whether it is a Map's.
+    fn set_item(
+        &mut self,
+        s: &mut State,
+        list: &At<Expr>,
+        index: &At<Expr>,
+        new: impl FnOnce(&mut Self, &mut State, &Ty, bool) -> Go<()>,
+    ) -> Go<()> {
+        let (old_list, place) = self.place(s, list)?;
+        let index_ty = self.ty(index);
+        let i = self.expr(s, index)?;
+        let ty = self.ty(list);
+        let (item, map) = match map_types(&ty) {
+            Some((_, item)) => (item, true),
+            None => (item_of(&ty), false),
+        };
+        new(self, s, &item, map)?;
+        let base = match self.is_still(s, &place, &old_list) {
+            true => old_list.clone(),
+            false => self.any(&ty),
+        };
+        let new = if map {
+            self.with_key(s, &base, &i)
+        } else {
+            let i = self.number(&i, &index_ty);
+            let len = self.len(&base);
+            self.in_range(s, &i, &len);
+            self.new_list(&ty, Some(len))
+        };
+        self.put_back(s, &place, &old_list, new);
+        self.breaks(s, list);
+        if map {
+            let changes = self.program.of("Map.insert").clone();
+            self.calls_out(s, &changes)?;
         }
         Ok(())
     }
@@ -3370,9 +3384,19 @@ impl Walk<'_, '_> {
         Ok(val)
     }
 
-    /// `take(x.f)` or `replace(x.f, v)`.
+    /// `take(x.f)` or `replace(x.f, v)`, or of an item, `xs[i]`.
     fn place_form(&mut self, s: &mut State, args: &Args, ty: &Ty) -> Go<Val> {
         let expr = &args.given[0];
+        if let Expr::Index(list, index) = &expr.node {
+            self.set_item(s, list, index, |walk, s, _, _| match args.given.get(1) {
+                Some(new) => walk.expr(s, new).map(drop),
+                None => Ok(()),
+            })?;
+            // Which item it was is not followed.
+            let old = self.any(ty);
+            self.learn_rules(s, &old, ty)?;
+            return Ok(old);
+        }
         let (old, place) = self.place(s, expr)?;
         let new = match args.given.get(1) {
             Some(value) => self.expr(s, value)?,

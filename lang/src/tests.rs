@@ -4238,6 +4238,94 @@ fn take_and_replace_change_a_place() {
 }
 
 #[test]
+fn take_and_replace_change_an_item() {
+    const FILES: &str =
+        "fn files() -> List<Option<File>> { [Some(File { name: \"x\" }), Some(File { name: \"y\" })] }";
+    let check = |input: &str| {
+        with_file(&[
+            FILES,
+            "fn eat(own xs: List<Option<File>>) -> Int { xs.len() }",
+            input,
+        ])
+    };
+    // Who takes one owns it, and the list goes on with a None.
+    assert_eq!(
+        check(
+            "{ var xs = files(); let f = take(xs[0]); print(xs[0] is None, xs.len()); drop(f); print(\"dropped\"); 1 }"
+        ),
+        ["true 2", "closing x", "dropped", "closing y", "1 : Int"]
+    );
+    assert_eq!(
+        check("{ var xs = files(); let f = replace(xs[1], Some(File { name: \"z\" })); 1 }"),
+        ["closing y", "closing x", "closing z", "1 : Int"]
+    );
+    // An index that is not there takes nothing.
+    assert_eq!(
+        check("{ var xs = files(); let f = take(xs[2]); 1 }"),
+        ["error: index 2 is out of range (the length is 2)"]
+    );
+    assert_eq!(
+        check("{ var xs = [File { name: \"x\" }]; let f = take(xs[0]) }"),
+        [
+            "type error: take leaves None or an empty list, so it works on an Option, a list, Bytes, a Map or a Set, not on a File: replace(x, new) works on anything"
+        ]
+    );
+    for (input, error) in [
+        (
+            "{ let xs = files(); let f = take(xs[0]) }",
+            "xs is not a var, so the list in it cannot change: ",
+        ),
+        (
+            "fn f(xs: List<Option<File>>) { let f = take(xs[0]) }",
+            "xs is not a var, so the list in it cannot change: ",
+        ),
+        (
+            "{ var xs = files(); for x in xs { let f = take(xs[0]) } }",
+            "xs[_] is lent to this loop, so it cannot be changed in it",
+        ),
+        (
+            "{ var xs = files(); match xs[0] { Some(f) => { let g = take(xs[1]) }, None => {} } }",
+            "xs[_] is lent to this match's arm, so it cannot be changed in it",
+        ),
+        (
+            "{ let f = take(files()[0]) }",
+            "the resources in this list would end with it: put the list in a variable first",
+        ),
+        // Neither the index nor the new value can move the list away.
+        (
+            "{ var xs = files(); let f = take(xs[eat(xs)]) }",
+            "xs was moved on line 1, so it cannot be used after that",
+        ),
+        (
+            "{ var xs = files(); let f = replace(xs[0], { let _ = eat(xs); None }) }",
+            "xs was moved on line 1, so it cannot be used after that",
+        ),
+        (
+            "{ var m = Map(); m.insert(1, Some(2)); let x = take(m[1]) }",
+            "take changes no value of a Map: m.remove(key) takes one out, and m[key] = new puts one in",
+        ),
+        (
+            "{ let x = take(\"abc\"[0]) }",
+            "strings cannot change: build a new one",
+        ),
+        (
+            "{ let x = take(1 + 1) }",
+            "take changes a variable, a field or an item of a list, like take(x.file) or take(xs[i])",
+        ),
+    ] {
+        let given = check(input);
+        assert!(
+            given[0].starts_with(&format!("type error: {error}")),
+            "{input}: {given:?}"
+        );
+    }
+    assert_eq!(
+        eval(&[FILE, FILES, "var g = files()", "take(g[0])"]),
+        ["type error: g is a global, which the session keeps: define it again to change what it holds"]
+    );
+}
+
+#[test]
 fn lists_and_records_hold_resources() {
     const FILES: &str = "fn files() -> List<File> { [File { name: \"x\" }, File { name: \"y\" }] }";
     let check = |input: &str| with_file(&[FILES, input]);
@@ -4261,7 +4349,9 @@ fn lists_and_records_hold_resources() {
     // Items stay in their list: lend them.
     assert_eq!(
         check("{ let xs = files(); let y = xs[0] }"),
-        ["type error: a resource cannot be moved out of a list"]
+        [
+            "type error: a resource cannot be moved out of a list, which would miss one: put another there, with replace(xs[i], new), or None if they are Options, with take(xs[i])"
+        ]
     );
     assert_eq!(
         check("files()[0].name"),

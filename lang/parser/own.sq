@@ -125,7 +125,7 @@ fn Checker.consume_resource(self, expr: Expr) -> Result<Nil, Str> {
             }
             self.consume(base, owned)
         }
-        .Index { .. } => Err("a resource cannot be moved out of a list"),
+        .Index { .. } => Err("a resource cannot be moved out of a list, which would miss one: put another there, with replace(xs[i], new), or None if they are Options, with take(xs[i])"),
         _ => Ok(nil),
     }
 }

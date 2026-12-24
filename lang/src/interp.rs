@@ -1452,18 +1452,8 @@ impl Interp {
                 Ok(Value::Nil)
             }
             StmtKind::Assign(Target::Index(list, index), op, value) => {
-                let late = |(_, indexes): &(_, Vec<_>)| crate::ast::shares_late(indexes, &[index, value]);
-                let (list, steps) = match list.steps().filter(late) {
-                    Some((root, indexes)) => Box::pin(self.steps_to(root, &indexes, env)).await?,
-                    None => (self.expr(list, env).await?, Vec::new()),
-                };
-                let index = self.expr(index, env).await?;
-                let mut value = self.take(value, env).await?;
-                let list = match steps.is_empty() {
-                    true => list,
-                    false => Box::pin(self.again(&steps)).await?,
-                };
-                self.charge_change(&list)?;
+                let (list, index, value) = self.item_to_change(list, index, Some(value), env).await?;
+                let mut value = value.expect("it is given one");
                 if let Value::Bytes(bytes) = list {
                     let i = self.index(&index, bytes.borrow().len())?;
                     if let Some(op) = op {
@@ -2413,6 +2403,64 @@ impl Interp {
         }
     }
 
+    /// The list (or Map) `list` that is to change at `index`, the index, and
+    /// `new`, the value for there. They are worked out in this order, and
+    /// then the list is found once more if that may have moved it.
+    async fn item_to_change(
+        &self,
+        list: &At<Expr>,
+        index: &At<Expr>,
+        new: Option<&At<Expr>>,
+        env: &Option<Env>,
+    ) -> Result<(Value, Value, Option<Value>), Flow> {
+        let args = [Some(index), new];
+        let args: Vec<&At<Expr>> = args.into_iter().flatten().collect();
+        let late = |(_, indexes): &(_, Vec<_>)| crate::ast::shares_late(indexes, &args);
+        let (list, steps) = match list.steps().filter(late) {
+            Some((root, indexes)) => Box::pin(self.steps_to(root, &indexes, env)).await?,
+            None => (self.expr(list, env).await?, Vec::new()),
+        };
+        let index = self.expr(index, env).await?;
+        let new = match new {
+            Some(new) => Some(self.take(new, env).await?),
+            None => None,
+        };
+        let list = match steps.is_empty() {
+            true => list,
+            false => Box::pin(self.again(&steps)).await?,
+        };
+        self.charge_change(&list)?;
+        Ok((list, index, new))
+    }
+
+    /// `take(list[index])`, or `replace(list[index], new)`: what was there.
+    async fn change_item(
+        &self,
+        list: &At<Expr>,
+        index: &At<Expr>,
+        new: Option<&At<Expr>>,
+        env: &Option<Env>,
+    ) -> Eval {
+        let (list, index, new) = self.item_to_change(list, index, new, env).await?;
+        match (list, new) {
+            (Value::List(items), new) => {
+                if let Err(e) = items.changeable() {
+                    return self.fail(e);
+                }
+                let i = self.index(&index, items.borrow().len())?;
+                let item = &mut items.change()[i];
+                let new = new.unwrap_or_else(|| item.emptied());
+                Ok(std::mem::replace(item, new))
+            }
+            (Value::Bytes(bytes), Some(Value::Sized(Width::U8, byte))) => {
+                let i = self.index(&index, bytes.borrow().len())?;
+                let byte = std::mem::replace(&mut Rc::make_mut(&mut bytes.borrow_mut())[i], byte as u8);
+                Ok(Value::of_bits(Width::U8, byte.into()))
+            }
+            _ => self.fail("only an item of a list can be taken".into()),
+        }
+    }
+
     /// Call `name`, which is no variable: a place form, `drop` or
     /// a built-in. A future of its own, so that calling a function does not
     /// take the stack these need.
@@ -2428,6 +2476,9 @@ impl Interp {
                 // what it held.
                 // The place's object first, then the new value, as for an
                 // assignment: nothing is taken until both are known.
+                if let Expr::Index(list, index) = &args[0].node {
+                    return self.change_item(list, index, args.get(1).copied(), env).await;
+                }
                 let object = match &args[0].node {
                     Expr::Field(base, field) => match self.expr(base, env).await? {
                         Value::Object(object) => Some(object),
@@ -2457,7 +2508,7 @@ impl Interp {
                             None => self.fail(format!("{} has no field {field}", object.name)),
                         }
                     }
-                    _ => self.fail(format!("{name} changes a variable or a field")),
+                    _ => self.fail(format!("{name} changes a variable, a field or an item")),
                 }
             } else if name == "drop" && args.len() == 1 {
                 // `drop(x)`: end the resource now.

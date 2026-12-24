@@ -112,7 +112,7 @@ pub fn is_internal(name: &str) -> bool {
 }
 
 /// Built-in functions that change the place their first argument names
-/// (a `var`, or a `var` field), with how many arguments each takes:
+/// (a `var`, a `var` field, or an item `xs[i]`), with how many arguments each takes:
 /// `take(x.f)` gives back what is there and leaves None or an empty list
 /// (Bytes, Map or Set), and
 /// `replace(x.f, v)` gives back the old value and puts `v` there. They

@@ -856,6 +856,8 @@ static CODES: &[Code] = &[
             "a tuple's parts do not change",
             "is a function: redefine it with fn",
             "cannot assign into",
+            "changes a variable, a field or an item of a list",
+            "changes no value of a Map",
         ],
     },
     Code {

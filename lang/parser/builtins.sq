@@ -165,9 +165,9 @@ pub fn Builtin.only_on(self) -> Option<Str> {
 pub fn Builtin.is_internal(self) -> Bool { self.name.starts_with("__") }
 
 /// Whether a call of `name` with so many arguments changes the place that its
-/// first one names: `take(x.f)` gives back an Option's value and leaves None, and
-/// `replace(x.f, v)` gives back the old value and puts `v` there. They are not in
-/// the table, so a program can define its own.
+/// first one names (a variable, a field or an item, `xs[i]`): `take(x.f)` gives back
+/// an Option's value and leaves None, and `replace(x.f, v)` gives back the old value
+/// and puts `v` there. They are not in the table, so a program can define its own.
 pub fn is_place_form(name: Str, args: Int) -> Bool { (name == "take" && args == 1) || (name == "replace" && args == 2) }
 
 /// What a call of it with arguments of the types `args` gives, if it can take

@@ -34,3 +34,63 @@ fn Holder.close(self) { match take(self.file) { Some(f) => drop(f), None => {} }
     print("spare was {was.name}")
 }
 print("after")
+---
+// An item of a list, too.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+resource Table { var slots: List<Option<File>> }
+fn Table.close(self, i: Int) -> Bool {
+    match take(self.slots[i]) {
+        Some(f) => {
+            print("found {f.name}")
+            true
+        }
+        None => false,
+    }
+}
+fn file(name: Str) -> Option<File> { Some(File { name }) }
+{
+    let table = Table { slots: [file("a"), file("b"), file("c")] }
+    print(table.close(1), table.close(1), table.slots.len())
+    let old = replace(table.slots[1], file("d"))
+    print(old is None)
+    let last = replace(table.slots[2], None)
+    print("kept", table.slots[2] is None)
+}
+{
+    var nested = [[file("x")], [file("y"), file("z")]]
+    let inner = take(nested[1])
+    print(nested[1].len(), inner.len())
+}
+print("after")
+---
+// Plain values: what a list had stays as it was for its other names.
+var xs = [[1, 2], [3]]
+let before = list(xs)
+var row = take(xs[0])
+row.push(9)
+print(row, xs, before)
+var kept = replace(xs[1], [7])
+kept.push(4)
+xs[1].push(8)
+print(kept, xs, before)
+var names = [Some("a"), None]
+print(take(names[0]), take(names[1]), names)
+var abc = bytes("abc")
+print(replace(abc[1], 'z'), abc)
+class Grid { var rows: List<List<Option<Int>>> }
+fn Grid.pull(self, y: Int, x: Int) -> Option<Int> { take(self.rows[y][x]) }
+let grid = Grid { rows: [[Some(1), Some(2)], [Some(3)]] }
+let same = grid.rows.iter().map(fn(r) { r.len() }).to_list()
+print(grid.pull(y: 0, x: 1), grid.pull(y: 0, x: 1), grid.rows, same)
+var deep = [[Some(1), None]]
+let copy = list(deep)
+print(take(deep[0][0]), deep, copy)
+// The index first, then the new value, and the list as it is after both.
+var ns = [1, 2]
+fn log(n: Int) -> Int { print("at {n}"); n }
+print(replace(ns[log(0)], log(5)), ns)
+print(replace(ns[0], { ns.push(6); ns.len() }), ns)
+fn at(i: Int) -> Option<Int> { var here = [Some(4)]; take(here[i]) }
+print(at(0))
+print(at(1))

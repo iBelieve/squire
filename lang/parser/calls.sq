@@ -253,23 +253,34 @@ fn Checker.change_place(self, name: Str, args: List<Expr>) -> Result<Ty, Str> {
         if collection(self.resolve(ty)) is None && !self.unify(ty, option(self.unknowns.fresh())) {
             return Err("take leaves None or an empty list, so it works on an Option, a list, Bytes, a Map or a Set, not on a {self.shown(ty)}: replace(x, new) works on anything")
         }
-        self.new_in(args[0])
-        return Ok(ty)
+    } else {
+        self.expect(args[1], ty, "the new value")?
+        // An item can be a list that never changes elsewhere, as in xs[0] = ys: it has a copy once one changes.
+        if let (false, Some(of)) = (args[0].kind is .Index { .. }, args[0].place()) {
+            self.not_shared(of.shown(), args[1], ty)?
+        }
+        self.consume_to(.Change, args[1], ty)?
     }
-    self.expect(args[1], ty, "the new value")?
-    let place = args[0].place()
-    if let Some(of) = place {
-        self.not_shared(of.shown(), args[1], ty)?
+    // The new value and an item's index are worked out after the place's object, and must not move it:
+    // replace(x, eat(x)), take(xs[eat(xs)]).
+    if name == "replace" || (args[0].kind is .Index { .. }) {
+        self.still_there(args[0])?
     }
-    self.consume_to(.Change, args[1], ty)?
-    // The new value is worked out after the place's object, and must not move it: replace(x, eat(x)).
-    if let Some(Place { root, .. }) = place {
+    if let .Index { base, .. } = args[0].kind {
+        self.item_may_change(base, ty)?
+    }
+    self.new_in(args[0])
+    Ok(ty)
+}
+
+/// Fail if the variable that `place` is in was moved.
+fn Checker.still_there(self, place: Expr) -> Result<Nil, Str> {
+    if let Some(Place { root, .. }) = place.place() {
         if self.local(root) is Some(_) {
             let _ = self.variable(root)?
         }
     }
-    self.new_in(args[0])
-    Ok(ty)
+    Ok(nil)
 }
 
 /// Fail if a resource is passed to a built-in that would keep or copy it: only print, str and drop take one, and len,
