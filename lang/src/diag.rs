@@ -886,6 +886,8 @@ static CODES: &[Code] = &[
             "a tuple's parts do not change",
             "is a function: redefine it with fn",
             "cannot assign into",
+            "changes a variable, a field or an item of a list",
+            "changes no value of a Map",
         ],
     },
     Code {
@@ -985,6 +987,7 @@ static CODES: &[Code] = &[
                   for f in files.iter().filter(fn(f) { f.is_open() }) { print(f.name) }",
         patterns: &[
             "is lent to",
+            "is being given a value, so",
             "a resource is lent to one parameter at a time",
             "which cannot keep it or give it away",
             "only lends them",
