@@ -3,7 +3,8 @@
 // handle below on the stack.
 //
 // A path can also start at the top of a volume or a zone, with its name and a
-// colon: `fat2:docs/note.txt`, `user:note.txt`.
+// colon: `fat2:docs/note.txt`, `user:note.txt`. So a file here with
+// a colon in its name is `user:9:30.txt`.
 use @/volumes/open_top
 use squire:storage/Zones
 
@@ -60,14 +61,15 @@ pub fn Place.go_to_zone(self, args: List<Str>) -> Result<Nil, Str> {
 /// itself), if it starts with the name of a volume or a zone.
 fn elsewhere(path: Str) -> Result<Option<(Folder, Str)>, Str> {
     let parts = path.split(":")
-    if parts.len() == 1 {
+    if parts.len() == 1 || parts[0].contains("/") {
         return Ok(None)
     }
-    // (A file's name can have a colon in it.)
-    Ok(match open_top(parts[0])? {
-        Some(folder) => Some((folder, parts[1..parts.len()].join(":"))),
-        None => None,
-    })
+    match open_top(parts[0])? {
+        Some(folder) => Ok(Some((folder, parts[1..parts.len()].join(":")))),
+        // Not a file with a colon in its name, which a stick that is not there
+        // would leave here.
+        None => Err("there is no volume {parts[0]}"),
+    }
 }
 
 /// What `path` has before its first colon.
@@ -511,8 +513,10 @@ test "a path can start at a volume or a zone" {
     let _ = place.open_file("a.db", true)?.write_all(bytes("rows and rows"))?
     assert_eq((await place.copy(from: "a.db", to: "user:b.db"))?, 0)
     assert_eq(place.open_file("user:b.db", false)?.read_all()?, bytes("rows and rows"))
-    // Any other name can have a colon in it.
-    let _ = place.open_file("fat9:a", true)?
+    // A stick that is not there, and a name with a colon in it.
+    assert(place.open_file("fat9:a", true) is Err(_), "there is no such volume")
+    let _ = place.open_file("user:9:a", true)?
+    let _ = place.open_file("docs/9:a", true)?
 }
 
 test "after the store restarted it is back in the user's zone" {
