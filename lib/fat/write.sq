@@ -283,10 +283,8 @@ pub fn Volume<D>.rename(self, path: Str, new_path: Str) -> Result<Nil, Str> {
     let to = self.place(new_path)?
     check_name(to.name)?
     let moves = to.folder.cluster != from.folder.cluster
-    if let Some(there) = to.found {
-        if moves || there.last != entry.last {
-            return Err("there is something named '{to.name}' already")
-        }
+    if let Some(there) = to.found && (moves || there.last != entry.last) {
+        return Err("there is something named '{to.name}' already")
     }
     if entry.kind == .Folder && to.way.contains(entry.cluster) {
         return Err("a folder cannot move into itself")

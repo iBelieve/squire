@@ -119,6 +119,8 @@ test "changes to what it is given count" {
         (r"fn f(a: (Int, Counter)) -> Nil { let (_, c) = a; c.n = 1 }", "changes c"),
         (r"record P { c: Counter }; fn f(p: P) -> Nil { let P { c } = p; c.n = 1 }", "changes c"),
         (r"enum E { A { c: Counter }, B }; fn f(e: E) -> Nil { if let .A { c } = e { c.n = 1 } }", "changes c"),
+        (r"fn f(a: Option<Counter>) -> Nil { if let Some(c) = a && c.n > 1 { c.n = 1 } else { let _ = a } }", "changes c"),
+        (r"fn g(a: Option<Counter>, b: Counter) -> Counter { if let Some(c) = a && c.n > 1 { c } else { b } }; fn f(b: Counter) -> Nil { g(None, b).n = 1 }", "changes something it did not make"),
         (r"fn f(c: Counter) -> Int { replace(c.n, 3) }", "changes c"),
         (r"fn f(c: Counter) -> Int { var d = c; let _ = replace(d, Counter { n: 2 }); d.bump() }", "calls Counter.bump, which changes self"),
         (r"class L { var xs: List<Int> }; fn f(l: L) -> List<Int> { take(l.xs) }", "changes l"),

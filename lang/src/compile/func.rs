@@ -169,6 +169,10 @@ pub struct FnGen {
     depth: u32,
     /// The innermost loops.
     loops: Vec<Loop>,
+    /// For each [`Expr::IfAll`] whose conditions are being compiled, the
+    /// innermost last: the label its else is at, and how many frames were
+    /// open outside it.
+    elses: Vec<(u32, usize)>,
     /// What leaving code must drop, innermost last: for each block, the
     /// locals that own a resource (or a value holding one), and for each
     /// call whose arguments are running, what it has taken so far. Each
@@ -237,6 +241,7 @@ impl FnGen {
             ret,
             depth: 0,
             loops: Vec::new(),
+            elses: Vec::new(),
             frames: Vec::new(),
             walking: Vec::new(),
             reading: Vec::new(),
@@ -1523,7 +1528,10 @@ impl FnGen {
                     let sites = self.can_suspend() && self.stmt_has_sites(c, kind);
                     // Code that leaves here gives no value, and nothing after
                     // it runs: the block's can be of any type.
-                    let leaves = matches!(kind, StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue);
+                    let leaves = matches!(
+                        kind,
+                        StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue | StmtKind::ToElse
+                    );
                     let result = (last && !leaves).then_some(ValType::I32);
                     self.resumable(c, sites, result, |f, c| match kind {
                         // A resource made and not kept ends here.
@@ -1895,6 +1903,11 @@ impl FnGen {
                 self.unwind(c, at.round)?;
                 self.br(at.next);
             }
+            StmtKind::ToElse => {
+                let (label, outside) = *self.elses.last().ok_or("no else to go to")?;
+                self.unwind(c, outside)?;
+                self.br(label);
+            }
         }
         Ok(())
     }
@@ -2198,6 +2211,7 @@ impl FnGen {
                     }
                 }
             }
+            Expr::IfAll(all, otherwise) => self.if_all(c, e, all, otherwise)?,
             Expr::While(cond, body) => {
                 let done = self.open(I::Block(BlockType::Empty));
                 let top = self.open(I::Loop(BlockType::Empty));
@@ -2435,6 +2449,27 @@ impl FnGen {
             }
             Expr::Try(inner) => self.try_op(c, inner)?,
         }
+        Ok(())
+    }
+
+    /// An [`Expr::IfAll`], `e`, leaving its value.
+    fn if_all(&mut self, c: &mut Compiler, e: &At<Expr>, all: &At<Expr>, otherwise: &At<Expr>) -> Gen {
+        let val = c.val(&self.ty(e));
+        let done = self.open(I::Block(BlockType::Result(val)));
+        let past = self.open(I::Block(BlockType::Empty));
+        // As the function resumes in the else, all this is passed over.
+        let sites = self.can_suspend() && self.has_sites(c, all);
+        self.resumable(c, sites, None, |f, c| {
+            f.elses.push((past, f.frames.len()));
+            let result = f.expr(c, all);
+            f.elses.pop();
+            result?;
+            f.br(done);
+            Ok(())
+        })?;
+        self.close();
+        self.expr(c, otherwise)?;
+        self.close();
         Ok(())
     }
 

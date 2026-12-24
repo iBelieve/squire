@@ -418,6 +418,7 @@ fn Writer.stmt(self, kind: StmtKind) {
         }
         .Break => self.put(11),
         .Continue => self.put(12),
+        .ToElse => self.put(17),
         .Test { name, at, body } => {
             self.put(13)
             self.text(name)
@@ -843,6 +844,11 @@ pub fn Writer.expr(self, expr: Expr) {
         .Body(stmts) => {
             self.put(30)
             self.stmts(stmts)
+        }
+        .IfAll { all, otherwise } => {
+            self.put(31)
+            self.expr(all)
+            self.expr(otherwise)
         }
     }
 }

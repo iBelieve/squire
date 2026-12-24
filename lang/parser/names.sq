@@ -873,7 +873,7 @@ fn Names.stmt(self, kind: StmtKind) {
             self.expr(claim.condition)
             self.values(claim.shown)
         }
-        .Return(None) | .Break | .Continue => {}
+        .Return(None) | .Break | .Continue | .ToElse => {}
         // Errors inside a block, which the checker reports.
         .Type(_) | .Trait(_) | .Impl(_) | .Test { .. } => {}
     }
@@ -915,7 +915,7 @@ fn Names.expr(self, expr: Expr) {
         .Case(case) => self.case(case),
         .List(items) | .Tuple(items) => self.exprs(items),
         .Not(value) | .Negative(value) | .Await(value) | .Try(value) | .Field { base: value, .. } => self.expr(value),
-        .Binary { left, right, .. } | .Index { base: left, index: right } => {
+        .Binary { left, right, .. } | .Index { base: left, index: right } | .IfAll { all: left, otherwise: right } => {
             self.expr(left)
             self.expr(right)
         }

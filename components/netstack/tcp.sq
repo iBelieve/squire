@@ -365,15 +365,13 @@ fn Connection.advance(self, acked: Int, now: Int) {
     // It can have more than was sent again since.
     self.next = max(self.next, acked)
     self.outgoing.free(min(acked, self.outgoing.end))
-    if let Some((end, sent_at)) = self.timed {
-        if acked >= end {
-            // If nobody ran the stack for a while, the answer may have
-            // waited here for most of the time.
-            if now - self.ran_at <= SECOND {
-                self.patience.learn(now - sent_at)
-            }
-            self.timed = None
+    if let Some((end, sent_at)) = self.timed && acked >= end {
+        // If nobody ran the stack for a while, the answer may have
+        // waited here for most of the time.
+        if now - self.ran_at <= SECOND {
+            self.patience.learn(now - sent_at)
         }
+        self.timed = None
     }
     self.patience.tries = 0
     if acked == 1 {

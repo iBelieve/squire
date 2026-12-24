@@ -381,7 +381,7 @@ pub fn read_table(parser: Parser, name: Str, root: Int, new: Bool) -> Result<Tab
         }
         more = parser.sign(",")
     }
-    if let (false, Some(why)) = (has_rowid, reader.unordered) {
+    if !has_rowid && let Some(why) = reader.unordered {
         return Err(why)
     }
     reader.table(root, has_rowid, strict)
@@ -476,7 +476,7 @@ fn Reader.all_keys(self, primary: Option<DeclaredKey>, has_rowid: Bool) -> Resul
     // One of an INTEGER only turns out not to be the rowid at the end.
     let late = !has_rowid && self.rowid_column != None
     var all_declared = self.keys.iter().filter(fn(key) { !(late && key.primary) }).to_list()
-    if let (true, Some(last)) = (late, primary) {
+    if late && let Some(last) = primary {
         // By then SQLite forgot how it was to compare.
         let parts = last.parts.iter().map(fn(part) { (part.0, None, part.2) }).to_list()
         all_declared.push(DeclaredKey { parts, ..last })
@@ -823,7 +823,7 @@ fn Reader.key_parts(self, primary: Bool) -> Result<List<(Int, Option<Collation>,
     let parser = self.parser
     let before = parser.refused
     let parts = parser.parts(text_names: true)?
-    if let (false, None, Some(why)) = (self.new, before, parser.refused) {
+    if !self.new && before is None && let Some(why) = parser.refused {
         // It has a collation of the program that made it. It does not matter
         // to read the rows, unless that is the order they are in.
         parser.refused = None

@@ -528,7 +528,7 @@ pub fn Checker.loop_can_end(self) {
                 this.at_breaks.add(depth: key.0, key.1, moved)
             }
         }
-        this.names_after = this.names_after.with(self.names_outside(this))
+        this.names_after = this.names_after.with(self.names_outside(this.outside))
     }
 }
 

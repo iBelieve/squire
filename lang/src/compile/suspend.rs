@@ -129,7 +129,8 @@ impl FnGen {
             | Expr::And(a, b)
             | Expr::Or(a, b)
             | Expr::Range(a, b)
-            | Expr::Index(a, b) => self.has_sites(c, a) | self.has_sites(c, b),
+            | Expr::Index(a, b)
+            | Expr::IfAll(a, b) => self.has_sites(c, a) | self.has_sites(c, b),
             Expr::Call(callee, args, _) => {
                 let mut found = self.call_site(c, e) | self.has_sites(c, callee);
                 for arg in &args.given {

@@ -134,16 +134,16 @@ pub fn Checker.names_still_follow(self, this: LoopMoves) -> Result<Nil, Str> {
     Ok(nil)
 }
 
-/// The names from outside the loop `this` for lists that are outside it too.
-pub fn Checker.names_outside(self, this: LoopMoves) -> Snapshots {
-    let is_outside = fn(depth: Int) { depth < this.outside }
+/// The names in the first `outside` scopes for lists that are in those too.
+pub fn Checker.names_outside(self, outside: Int) -> Snapshots {
+    let is_outside = fn(depth: Int) { depth < outside }
     self.snapshots.only(fn(s) { is_outside(s.depth) && is_outside(s.place_depth.unwrap_or(-1)) })
 }
 
 /// The loop `this` goes round again from here, and may end there: the names from outside it that
 /// its body left out of date still are.
 pub fn Checker.goes_round(self, this: LoopMoves) {
-    this.names_again = this.names_again.with(self.names_outside(this))
+    this.names_again = this.names_again.with(self.names_outside(this.outside))
     for ((depth, name), moved) in self.moved.all.iter() {
         if depth < this.outside && moved.stale is Some(_) {
             this.at_breaks.add(depth, name, Move { stale: moved.stale, ..Move.none(moved.at) })

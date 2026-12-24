@@ -156,14 +156,10 @@ fn Adder<F>.add_from(self, select: Select, given: Given) -> Result<Nil, Str> {
     let from = given.apart()
     let query = Query(select, from, None, Scope.of(given.with, None, None), .All)?
     self.check_count(query.names.len())?
-    if let (None, 0, Some(name)) = (self.what.columns, given.with.len(), select.whole_table()) {
-        if let .Table(table) = (given.find)(name)? {
-            // What this can't change, it can still read.
-            if let Ok(source) = Target(self.target.tree.pages, table, given) {
-                if self.target.takes_rowids_of(source)? {
-                    return self.copy(source)
-                }
-            }
+    if self.what.columns is None && given.with.len() == 0 && let Some(name) = select.whole_table() && let .Table(table) = (given.find)(name)? {
+        // What this can't change, it can still read.
+        if let Ok(source) = Target(self.target.tree.pages, table, given) && self.target.takes_rowids_of(source)? {
+            return self.copy(source)
         }
     }
     let rows = Feed(query, self.run, None)?

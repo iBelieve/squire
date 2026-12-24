@@ -2697,7 +2697,7 @@ fn is_asks_whether_a_value_fits() {
         ),
         (
             "fn f(c: Color) -> Bool { c is .Blue(n) }",
-            "syntax error: is only asks whether a value fits, so it cannot name n: write _ for a part that can be anything, == to compare with a value, or if let to use the parts",
+            "syntax error: is only asks whether a value fits, so it cannot name n: write _ for a part that can be anything, == to compare with a value, or let pattern = value as the condition to use the parts",
         ),
         (
             "fn f(a: Int, b: Int) -> Bool { a is b }",

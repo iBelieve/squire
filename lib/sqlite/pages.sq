@@ -272,10 +272,8 @@ pub fn Pages<F>.read(self, number: Int) -> Result<Bytes, Str> {
 }
 
 fn Pages<F>.keep(self, page: Page) -> Nil {
-    if self.kept.len() >= min(KEPT, KEPT_BYTES / self.size) {
-        if let Some(first) = self.kept.keys().find(fn(_) { true }) {
-            let _ = self.kept.remove(first)
-        }
+    if self.kept.len() >= min(KEPT, KEPT_BYTES / self.size) && let Some(first) = self.kept.keys().find(fn(_) { true }) {
+        let _ = self.kept.remove(first)
     }
     self.kept.insert(page.number, page)
 }
@@ -521,7 +519,7 @@ pub fn Pages<F>.forget_saves(self, i: Int) -> Nil {
                 Some(other) => number <= other.count && !other.pages.contains_key(number),
                 None => false,
             }
-            if let (true, Some(other)) = (wanted, outer) {
+            if wanted && let Some(other) = outer {
                 other.pages.insert(number, before)
             } else if let .Was(_) = before {
                 self.room += self.size
@@ -534,10 +532,8 @@ pub fn Pages<F>.forget_saves(self, i: Int) -> Nil {
 pub fn Pages<F>.find_save(self, name: Str) -> Option<Int> {
     var i = self.saves.len() - 1
     while i >= 0 {
-        if let Some(other) = self.saves[i].name {
-            if same_name(name, other) {
-                return Some(i)
-            }
+        if let Some(other) = self.saves[i].name && same_name(name, other) {
+            return Some(i)
         }
         i -= 1
     }
