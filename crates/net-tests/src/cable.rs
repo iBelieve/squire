@@ -17,6 +17,8 @@ pub struct Faults {
     /// gone, with checksums that are right: as someone would make them who
     /// means harm.
     pub forged: usize,
+    /// No ICMP gets to the stack, as if a firewall dropped it.
+    pub silent: bool,
 }
 
 /// Frames on their way: when each arrives, and its number, which keeps those
@@ -88,6 +90,10 @@ impl Cable {
     }
 
     fn put_to_stack(&mut self, mut frame: Vec<u8>) {
+        const ICMP: u8 = 1;
+        if self.faults.silent && frame.len() > 23 && frame[12..14] == [8, 0] && frame[23] == ICMP {
+            return;
+        }
         if self.rng.happens(self.faults.forged) {
             forge(&mut frame, &mut self.rng);
         }
@@ -96,6 +102,10 @@ impl Cable {
 
     /// A frame from the stack.
     pub fn send(&mut self, frame: Vec<u8>) {
+        if self.rng.happens(self.faults.forged) && frame.len() >= 42 && frame[12..14] == [8, 0] {
+            let news = too_large(&frame, &mut self.rng);
+            self.put_to_stack(news);
+        }
         match dhcp_answer(&frame) {
             Some(answer) => self.put_to_stack(answer),
             None => self.to_linux.put(frame, self.faults, &mut self.rng),
@@ -116,6 +126,26 @@ impl Cable {
         self.given += frames.len() as u64;
         frames
     }
+}
+
+/// What a router would say of `frame` if it were too large, with some size
+/// that it may be.
+fn too_large(frame: &[u8], rng: &mut Rng) -> Vec<u8> {
+    let [high, low] = [0u16, 1, 68, 552, 1000, 1499, 1500, 65535][rng.below(8)].to_be_bytes();
+    let mut news = vec![3, 4, 0, 0, 0, 0, high, low];
+    news.extend(&frame[14..42]);
+    let sum = checksum(&[&news]);
+    news[2..4].copy_from_slice(&sum);
+    let mut header = vec![0x45, 0, 0, 56, 0, 0, 0, 0, 64, 1, 0, 0];
+    header.extend(LINUX);
+    header.extend(&frame[26..30]);
+    let sum = checksum(&[&header]);
+    header[10..12].copy_from_slice(&sum);
+    let mut out = frame[6..12].to_vec();
+    out.extend([2, 0, 0, 0, 0, 1, 8, 0]);
+    out.extend(header);
+    out.extend(news);
+    out
 }
 
 /// What a DHCP server answers to `frame`, if that asks one.

@@ -20,7 +20,7 @@
 //!
 //! Text for a parameter used in one place, as in `out.push("{a}, {b}")`, is
 //! handed over as its parts, so that `push_str` can add each of them with no
-//! string made of them first ([`text`](super::text)).
+//! string made of them first ([`text`]).
 
 use super::*;
 use crate::ast::{Filled, Node, Stmt, walk};

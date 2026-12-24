@@ -6,10 +6,11 @@
 //! (as in CI).
 #![cfg(target_os = "linux")]
 
-use futures::future::{join, join_all};
-use squire_net_tests::{Faults, Guest, LINUX, Machine, STACK};
+use futures::future::{join, join_all, select};
+use squire_net_tests::{FAR, Far, Faults, Guest, LINUX, Machine, STACK};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::pin::pin;
 use std::process::Command;
 use std::thread::{JoinHandle, spawn};
 use std::time::{Duration, Instant};
@@ -22,20 +23,27 @@ const GOOD: Faults = Faults {
     repeated: 0,
     late: 0,
     forged: 0,
+    silent: false,
 };
 const BAD: Faults = Faults {
     lost: 20,
     repeated: 20,
     late: 100,
     forged: 0,
+    silent: false,
 };
 
 /// Do `work` on a machine with the stack and a cable with `faults`, in a run
 /// of its own of the test `name`; or skip it, where that does not work.
 fn on_a_cable(name: &str, faults: Faults, work: impl AsyncFnOnce(&Guest)) {
+    on_a_cable_of(1500, name, faults, work);
+}
+
+/// `on_a_cable`, over which Linux sends packets of at most `mtu` bytes whole.
+fn on_a_cable_of(mtu: i32, name: &str, faults: Faults, work: impl AsyncFnOnce(&Guest)) {
     if std::env::var_os(IS_ROOT).is_some() {
         let seed = std::env::var("SQUIRE_TEST_SEED").map_or(1, |seed| seed.parse().expect("a number"));
-        Machine::start(faults, seed)
+        Machine::start(faults, seed, mtu)
             .expect("a network interface")
             .run(work);
         return;
@@ -171,18 +179,21 @@ fn linux_calls_over_a_bad_cable() {
     });
 }
 
-/// The stack connects to Linux, and each sends `len` bytes and closes its
-/// side.
 async fn calls_out(guest: &Guest<'_>, len: usize) {
-    let listener = TcpListener::bind(linux(0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
+    calls(guest, TcpListener::bind(linux(0)).unwrap(), len).await;
+}
+
+/// The stack connects to Linux's `listener`, and each sends `len` bytes and
+/// closes its side.
+async fn calls(guest: &Guest<'_>, listener: TcpListener, len: usize) {
+    let address = listener.local_addr().unwrap();
     let server = on_linux(move || {
         let (stream, from) = listener.accept().unwrap();
         assert_eq!(from.ip(), IpAddr::from(STACK));
         stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
         same(&exchange(&stream, &data(len)), &data(len + 1));
     });
-    let connection = guest.connect(port).await.unwrap();
+    let connection = guest.connect(address).await.unwrap();
     let send = async {
         connection.send_all(&data(len + 1)).await?;
         connection.close().await
@@ -252,7 +263,7 @@ fn a_port_nobody_has_refuses() {
             assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
         });
         done(guest, caller).await;
-        let refused = guest.connect(9).await.err();
+        let refused = guest.connect(linux(9)).await.err();
         assert_eq!(refused.as_deref(), Some("the connection was refused"));
     });
 }
@@ -315,6 +326,8 @@ fn forged_frames_do_no_harm() {
                 let _ = (&stream).write_all(&data(50_000));
                 let _ = (&stream).read_exact(&mut [0; 50_000]);
                 let _ = UdpSocket::bind(linux(0)).unwrap().send_to(b"hello", stack(9));
+                // This goes in fragments.
+                let _ = UdpSocket::bind(linux(0)).unwrap().send_to(&data(5000), stack(9));
             }
         });
         let accept = async {
@@ -330,7 +343,7 @@ fn forged_frames_do_no_harm() {
         };
         let connect = async {
             while Instant::now() < end {
-                if let Ok(connection) = guest.connect(8).await {
+                if let Ok(connection) = guest.connect(linux(8)).await {
                     let _ = connection.send_all(&data(20_000)).await;
                     for _ in 0..3 {
                         let _ = connection.receive(65536).await;
@@ -359,20 +372,142 @@ fn forged_frames_do_no_harm() {
 fn datagrams_go_both_ways() {
     on_a_cable("datagrams_go_both_ways", GOOD, async |guest| {
         let theirs = UdpSocket::bind(linux(0)).unwrap();
-        let port = theirs.local_addr().unwrap().port();
+        let address = theirs.local_addr().unwrap();
         let echo = on_linux(move || {
-            let mut buffer = [0; 2000];
-            for _ in 0..3 {
+            let mut buffer = [0; 65536];
+            for _ in 0..6 {
                 let (len, from) = theirs.recv_from(&mut buffer).unwrap();
                 theirs.send_to(&buffer[..len], from).unwrap();
             }
         });
         let socket = guest.bind().await.unwrap();
-        for len in [0, 1, 1472] {
-            guest.send_to(socket, port, &data(len)).await.unwrap();
-            assert_eq!(guest.receive_from(socket).await, Ok((port, data(len))));
+        for len in [0, 1, 1472, 1473, 20_000, 65_507] {
+            guest.send_to(socket, address, &data(len)).await.unwrap();
+            assert_eq!(guest.receive_from(socket).await, Ok((address, data(len))));
         }
         guest.drop(socket).await;
         done(guest, echo).await;
+    });
+}
+
+/// How long `work` takes.
+async fn time(work: impl Future<Output = ()>) -> Duration {
+    let start = Instant::now();
+    work.await;
+    start.elapsed()
+}
+
+#[test]
+fn a_path_behind_linux_takes_smaller_packets() {
+    on_a_cable("a_path_behind_linux_takes_smaller_packets", GOOD, async |guest| {
+        // Each is less than the stack knows from before.
+        for mtu in [1400, 1000, 576] {
+            let far = Far::new(mtu).unwrap();
+            let took = time(calls(guest, far.listener.try_clone().unwrap(), 1_000_000)).await;
+            // It does not have to find out by waiting.
+            assert!(took < Duration::from_secs(5), "{mtu}: {took:?}");
+            assert_eq!(far.seen(), (mtu as usize, 0));
+        }
+        // That is less than it goes down to, so Linux splits what it sends.
+        let far = Far::new(300).unwrap();
+        calls(guest, far.listener.try_clone().unwrap(), 200_000).await;
+        let (_, fragments) = far.seen();
+        assert!(fragments > 700, "{fragments} fragments");
+    });
+}
+
+#[test]
+fn a_narrow_path_over_a_bad_cable() {
+    on_a_cable("a_narrow_path_over_a_bad_cable", BAD, async |guest| {
+        for mtu in [1300, 400] {
+            let far = Far::new(mtu).unwrap();
+            calls(guest, far.listener.try_clone().unwrap(), 100_000).await;
+        }
+    });
+}
+
+#[test]
+fn a_narrow_path_that_nobody_tells_of() {
+    let silent = Faults { silent: true, ..GOOD };
+    on_a_cable("a_narrow_path_that_nobody_tells_of", silent, async |guest| {
+        for mtu in [1400, 1000] {
+            let far = Far::new(mtu).unwrap();
+            calls(guest, far.listener.try_clone().unwrap(), 1_000_000).await;
+            // It finds out what the size is, but for a few bytes.
+            let (largest, fragments) = far.seen();
+            let is_close = largest <= mtu as usize && largest > mtu as usize - 32;
+            assert!(is_close && fragments == 0, "{mtu}: {largest}, {fragments}");
+        }
+    });
+}
+
+/// Send `socket` datagrams of several sizes from `from`, each until it
+/// comes: some of its fragments may get lost.
+async fn split_datagrams(guest: &Guest<'_>, from: &UdpSocket, sizes: &[usize]) {
+    let socket = guest.bind().await.unwrap();
+    let address = from.local_addr().unwrap();
+    // Linux learns the port from this, and only this.
+    from.set_nonblocking(true).unwrap();
+    let mut port = None;
+    while port.is_none() {
+        guest.send_to(socket, address, b"hello").await.unwrap();
+        guest.sleep(Duration::from_millis(20)).await;
+        port = from.recv_from(&mut [0; 9]).ok().map(|(_, port)| port);
+    }
+    for &size in sizes {
+        let sent = data(size);
+        let receive = async {
+            loop {
+                let (got_from, got) = guest.receive_from(socket).await.unwrap();
+                assert_eq!(got_from, address);
+                // It may be one of the size before that was sent again.
+                if got.len() == size {
+                    break same(&got, &sent);
+                }
+            }
+        };
+        let send = async {
+            for _ in 0..100 {
+                from.send_to(&sent, port.unwrap()).unwrap();
+                guest.sleep(Duration::from_millis(200)).await;
+            }
+            panic!("{size} bytes never came");
+        };
+        select(pin!(receive), pin!(send)).await;
+    }
+    guest.drop(socket).await;
+}
+
+#[test]
+fn datagrams_come_in_fragments() {
+    on_a_cable("datagrams_come_in_fragments", GOOD, async |guest| {
+        let near = UdpSocket::bind(linux(0)).unwrap();
+        split_datagrams(guest, &near, &[1472, 1473, 4096, 20_000, 65_507]).await;
+    });
+}
+
+#[test]
+fn datagrams_come_in_fragments_over_a_bad_cable() {
+    on_a_cable(
+        "datagrams_come_in_fragments_over_a_bad_cable",
+        BAD,
+        async |guest| {
+            for _ in 0..5 {
+                // A new one each time: a late datagram may still come from the
+                // stack's port of before.
+                let near = UdpSocket::bind(linux(0)).unwrap();
+                split_datagrams(guest, &near, &[1473, 4096, 10_000, 20_000]).await;
+            }
+        },
+    );
+}
+
+#[test]
+fn a_router_splits_an_answer() {
+    // From far away it comes whole to Linux, which has to split it.
+    on_a_cable_of(600, "a_router_splits_an_answer", GOOD, async |guest| {
+        let far = Far::new(1500).unwrap();
+        assert_eq!(far.socket.local_addr().unwrap().ip(), IpAddr::from(FAR));
+        split_datagrams(guest, &far.socket, &[500, 1232, 1472, 4096]).await;
     });
 }
