@@ -1,0 +1,447 @@
+// What code uses stays as it was, whatever the calls it makes, or other
+// tasks as it waits, do to the place it came from.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn File.read(self) -> Str {
+    await yield_now()
+    self.name
+}
+resource Desk { var top: Option<File>, var drawer: List<File> }
+let desk = Desk { top: Some(File { name: "a" }), drawer: [File { name: "b" }, File { name: "c" }] }
+fn Desk.clear_top(self) {
+    self.top = None
+    print("top cleared")
+}
+fn Desk.clear_drawer(self) {
+    self.drawer = []
+    print("drawer cleared")
+}
+fn clear_top() { desk.clear_top() }
+fn clear_drawer() { desk.clear_drawer() }
+// A match, whose arm calls what replaces it.
+match desk.top {
+    Some(file) => {
+        clear_top()
+        print("still {file.name}")
+    }
+    None => print("nothing")
+}
+print("then a loop")
+for file in desk.drawer {
+    print("at {file.name}")
+    if desk.drawer.len() > 0 { clear_drawer() }
+    print("still {file.name}")
+}
+print("end")
+---
+// Another task replaces it, as this one waits.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn File.read(self) -> Str {
+    await yield_now()
+    await yield_now()
+    self.name
+}
+resource Desk { var top: Option<File> }
+let desk = Desk { top: Some(File { name: "a" }) }
+fn read() -> Str {
+    match desk.top {
+        Some(file) => await file.read(),
+        None => "nothing"
+    }
+}
+fn Desk.put(self, name: Str) { self.top = Some(File { name: name }) }
+fn Desk.remove(self) -> Option<File> { take(self.top) }
+fn change(name: Str) -> Str {
+    desk.put(name)
+    await yield_now()
+    print("changed")
+    name
+}
+print(await at_once([fn() { await read() }, fn() { await change("b") }, fn() { await read() }]))
+// Taken out, it drops where it went, but not before that read is done.
+fn remove() -> Str {
+    let file = desk.remove()
+    print("took {file}")
+    ""
+}
+print(await at_once([fn() { await read() }, fn() { remove() }]))
+print("end")
+---
+// A receiver and arguments: in use from when they are known.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+resource Desk { var file: File, n: Int }
+fn Desk.drop(self) { print("desk {self.n}") }
+let desk = Desk { file: File { name: "a" }, n: 1 }
+fn Desk.swap(self, name: Str) { self.file = File { name: name } }
+fn swap(name: Str) -> Str {
+    desk.swap(name)
+    name
+}
+fn File.with(self, other: Str) -> Str { "{self.name} with {other}" }
+fn both(a: File, b: Str) -> Str { "{a.name} {b}" }
+print(desk.file.with(swap("b")))
+print(both(desk.file, swap("c")))
+let apply = fn(file: File, name: Str) { "{file.name} {name}" }
+print(apply(desk.file, swap("d")))
+// The whole desk, in a place given a new one.
+resource Room { var desk: Desk }
+let room = Room { desk: Desk { file: File { name: "e" }, n: 2 } }
+fn Room.renew(self) { self.desk = Desk { file: File { name: "f" }, n: 3 } }
+fn Desk.renewed(self) -> Str {
+    room.renew()
+    "{self.file.name} of {self.n}"
+}
+print(room.desk.renewed())
+print("end")
+---
+// A while let, for each round; and leaving early.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+resource Desk { var file: Option<File> }
+let desk = Desk { file: Some(File { name: "a" }) }
+fn Desk.put(self, name: Str) { self.file = if name == "" { None } else { Some(File { name: name }) } }
+fn put(name: Str) { desk.put(name) }
+fn first() -> Str {
+    if let Some(file) = desk.file {
+        put("b")
+        print("replaced")
+        return file.name
+    }
+    "nothing"
+}
+print(first())
+let names = ["c", "d", ""]
+var n = 0
+while let Some(file) = desk.file {
+    put(names[n])
+    n += 1
+    print("had {file.name}")
+}
+put("e")
+fn found() -> Option<Str> {
+    match desk.file {
+        Some(file) => {
+            put("f")
+            let _ = None?
+            Some(file.name)
+        }
+        None => None
+    }
+}
+print(found())
+for i in 0..3 {
+    if let Some(file) = desk.file {
+        put("g{i}")
+        if i == 1 { break }
+        print("round {file.name}")
+    }
+}
+print("end")
+---
+// A list that another task changes, as a loop over it waits: the loop
+// goes on with the items as they were.
+var xs = [1, 2, 3]
+fn walk(name: Str) {
+    for x in xs {
+        await yield_now()
+        print("{name} at {x}")
+    }
+}
+fn change() {
+    xs.push(4)
+    await yield_now()
+    xs[1] = 20
+    print("popped {xs.pop()}")
+    await yield_now()
+    xs.insert(0, 0)
+    xs = [9]
+}
+await at_once([fn() { await walk("a") }, fn() { await change() }, fn() { await walk("b") }])
+print(xs)
+xs.push(10)
+print(xs)
+---
+// But not one that the loop's own task changes: directly, or in a task it
+// waits for.
+var xs = [1, 2, 3]
+fn grow(x: Int) {
+    await yield_now()
+    xs.push(x)
+}
+for x in xs {
+    await grow(x)
+}
+---
+var xs = [1, 2, 3]
+fn grow(x: Int) {
+    await yield_now()
+    xs.push(x)
+}
+for x in xs {
+    await at_once([fn() { await grow(x) }])
+}
+---
+// Lists in a list.
+var rows = [[1], [2], [3]]
+fn walk() {
+    for row in rows {
+        await yield_now()
+        print("row {row}")
+    }
+}
+fn change() {
+    rows[1].push(20)
+    await yield_now()
+    rows[2].push(30)
+    rows.push([4])
+}
+await at_once([fn() { await walk() }, fn() { await change() }])
+print(rows)
+---
+// Iters over lists and maps.
+var xs = [1, 2, 3]
+var m = Map.from([("a", 1), ("b", 2), ("c", 3)].iter())
+fn walk_list() {
+    for x in xs.iter().map(fn(x) { x * 10 }) {
+        await yield_now()
+        print("x {x}")
+    }
+}
+fn walk_keys() {
+    for k in m.keys() {
+        await yield_now()
+        print("key {k}")
+    }
+}
+fn walk_map() {
+    for (k, v) in m.iter() {
+        await yield_now()
+        print("{k} is {v}")
+    }
+}
+fn change() {
+    xs.push(4)
+    let _ = m.remove("b")
+    m["d"] = 4
+    await yield_now()
+    m.clear()
+    m["e"] = 5
+}
+await at_once([
+    fn() { await walk_list() },
+    fn() { await walk_keys() },
+    fn() { await walk_map() },
+    fn() { await change() },
+])
+print(xs, m)
+---
+// A list of resources: those taken out, or replaced, drop once the loop
+// ends.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+resource Desk { var files: List<File> }
+fn desk_of(names: List<Str>) -> Desk {
+    var files = []
+    for name in names { files.push(File { name: name }) }
+    Desk { files: files }
+}
+let desk = desk_of(["a", "b", "c"])
+fn walk(until: Str) {
+    for file in desk.files {
+        await yield_now()
+        if file.name == until { break }
+        print("at {file.name}")
+    }
+    print("walked to {until}")
+}
+fn Desk.change(self) {
+    self.files[0] = File { name: "A" }
+    let last = self.files.pop()
+    print("popped {last.name}")
+}
+await at_once([fn() { await walk("c") }, fn() { desk.change() }, fn() { await walk("b") }])
+fn Desk.renew(self) { self.files = [File { name: "d" }] }
+await at_once([fn() { await walk("") }, fn() { desk.renew() }])
+print("end")
+---
+// A drop that waited fails: what used it was done.
+resource File { name: Str }
+fn File.drop(self) {
+    print("closing {self.name}")
+    assert(self.name != "bad", "it would not close")
+}
+resource Desk { var file: File }
+let desk = Desk { file: File { name: "bad" } }
+fn Desk.swap(self) { self.file = File { name: "good" } }
+fn read(file: File) {
+    desk.swap()
+    print("used {file.name}")
+}
+read(desk.file)
+print("not here")
+---
+// Names that only read the list, and pop_first, as other tasks walk it.
+var queue = [1, 2, 3]
+fn walk(who: Str) {
+    for x in queue {
+        await yield_now()
+        print("{who} at {x}")
+    }
+}
+fn walk_named() {
+    let named = queue
+    for x in named {
+        await yield_now()
+        print("named at {x}")
+    }
+    print("named {named}, queue {queue}")
+}
+fn change() {
+    let first = queue.pop_first()
+    queue.insert(0, 9)
+    print("{first} {queue}")
+    await yield_now()
+    queue.push(4)
+}
+await at_once([fn() { await walk("a") }, fn() { await walk_named() }, fn() { await change() }, fn() { await walk("b") }])
+print(queue)
+fn next() -> Int { queue.pop_first() }
+for _ in queue { print(next()) }
+---
+// Backwards, sorted by what a function that waits gives, and a Map's
+// values: each goes on with what was there.
+var xs = [1, 2, 3, 4]
+fn backwards() {
+    for x in xs.rev() {
+        await yield_now()
+        print("at {x}")
+    }
+}
+fn sorted() -> List<Int> {
+    await xs.sort_by(fn(x) {
+        await yield_now()
+        -x
+    })
+}
+fn change() {
+    xs.insert(0, 0)
+    let _ = xs.pop()
+    let _ = xs.pop()
+    let _ = xs.pop()
+}
+await at_once([fn() { await backwards() }, fn() { change() }])
+print(xs)
+xs = [3, 1, 2]
+let sorts = await at_once([fn() { await sorted() }, fn() {
+    change()
+    xs
+}])
+print(sorts)
+var ages: Map<Str, Int> = Map.new()
+ages["a"] = 1
+ages["b"] = 2
+fn birthday() { ages["b"] = 3 }
+await at_once([
+    fn() {
+        for (name, age) in ages.iter() {
+            await yield_now()
+            print("{name} is {age}")
+        }
+        for age in ages.values() { print(age) }
+    },
+    fn() { birthday() }
+])
+---
+// A local variable given a new value, or taken, by a later argument.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn both(a: File, b: Str) { print("using {a.name} with {b}") }
+fn eat(own file: File) -> Str { "eaten {file.name}" }
+fn renew() {
+    var file = File { name: "a" }
+    both(file, if file.name == "a" {
+        file = File { name: "b" }
+        "new"
+    } else { "old" })
+    print("now {file.name}")
+}
+renew()
+fn give() {
+    let file = File { name: "d" }
+    both(file, eat(file))
+}
+give()
+print("end")
+---
+// The loop's own task cannot change its list, also once another did.
+var xs = [1, 2, 3]
+fn add(x: Int) { xs.push(x) }
+fn walk() {
+    for x in xs {
+        await yield_now()
+        print("at {x}")
+        if x == 2 { add(9) }
+    }
+}
+await at_once([fn() { await walk() }, fn() { add(4) }])
+---
+// One of many that wait to drop goes as soon as nothing uses it.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+resource Desk { var files: List<File> }
+let desk = Desk { files: [File { name: "a" }, File { name: "b" }, File { name: "c" }] }
+fn Desk.close_last(self) {
+    let file = self.files.pop()
+    print("closed {file.name}")
+}
+fn walk() {
+    for file in desk.files {
+        await yield_now()
+        print("at {file.name}")
+    }
+    print("walked")
+}
+await at_once([fn() { await walk() }, fn() {
+    while desk.files.len() > 0 { desk.close_last() }
+}])
+print("end")
+---
+// An Iter uses what its function is lent until the loop is done.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn File.words(self) -> Iter<Str> { yield self.name; yield "{self.name} again" }
+fn File.twice(self) -> Iter<Str> { self.words() }
+resource Desk { var file: File, var files: List<File> }
+let desk = Desk { file: File { name: "a" }, files: [File { name: "b" }, File { name: "c" }] }
+fn Desk.set(self, name: Str) { self.file = File { name: name } }
+fn Desk.clear(self) { self.files = [] }
+fn set(name: Str) { desk.set(name) }
+fn clear() { desk.clear() }
+for word in desk.file.twice() {
+    print(word)
+    if word == "a" { set("d") }
+}
+print(desk.file.words().map(fn(word) {
+    set("e")
+    "{word}!"
+}).to_list())
+for file in desk.files.iter() {
+    print(file.name)
+    if file.name == "b" { clear() }
+}
+fn Desk.fill(self) { self.files = [File { name: "f" }, File { name: "g" }] }
+desk.fill()
+fn close_all() {
+    while desk.files.len() > 0 { desk.close_last() }
+}
+fn Desk.close_last(self) { let _file = self.files.pop() }
+fn walk() {
+    for file in desk.files.rev() {
+        await yield_now()
+        print("at {file.name}")
+    }
+}
+await at_once([fn() { await walk() }, fn() { close_all() }])
+print("end")

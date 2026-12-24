@@ -5,7 +5,7 @@ use @/sectors/Sectors
 use @/table/Table
 use disk/{Disk, SECTOR}
 
-/// The most bytes `Volume.read` reads at a time: the most Bytes can hold.
+/// The most bytes `Volume.read` reads at a time, to take little memory.
 pub const MAX_READ = 1048576
 
 /// How many sectors of a root folder without clusters are read at a time.
@@ -157,7 +157,7 @@ pub fn Volume<D>.read(self, file: Entry, start: Int, count: Int) -> Result<Bytes
     var data = bytes(0)
     while data.len() < length {
         let at = start + data.len()
-        // As many clusters as are next to each other, and fit in Bytes.
+        // As many clusters as are next to each other, up to `MAX_READ`.
         let first = self.cluster_of(file, at / size)?
         let needed = min((start + length - 1) / size - at / size + 1, MAX_READ / size)
         var found = 1

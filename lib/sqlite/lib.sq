@@ -39,7 +39,7 @@
 // leaves, or group_concat.
 //
 // What it cannot do as SQLite does gives an error, never another answer:
-// - Text, BLOBs and rows have at most 1 MiB.
+// - Text, BLOBs and rows have at most 4 MiB.
 // - Text is always UTF-8. A BLOB that is not cannot become text.
 // - Rows to sort, those that DISTINCT, GROUP BY or UNION tell apart, those of
 //   queries that are read more than once, and the text of group_concat take

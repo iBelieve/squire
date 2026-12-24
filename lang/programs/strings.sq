@@ -92,9 +92,6 @@ print(char(u64(18446744073709551615)))
 ---
 print(u8('€'))
 ---
-var b = bytes(1048575)
-b.push_str("ab")
----
 // Texts of each length, equal and not in each place: long ones compare
 // 8 bytes at a time.
 const base = "abcdefghijklmnopqrstuvwxyz"

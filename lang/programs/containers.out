@@ -40,13 +40,13 @@ closing r1
 closing r2
 1
 ---
+closing b
 assigned
-set d
 closing a
+set d
 end
 closing d
 closing c
-closing b
 ---
 mid
 closing late
@@ -122,8 +122,6 @@ error: insert: index -1 is out of range (the length is 2)
 ---
 error: insert: the list cannot change while a loop walks it
 ---
-error: insert: lists and strings can hold at most 1048576 items
----
 [1, 2, 3, 1, 2, 3]
 46 361
 [[1, 10], [2], [3, 30], [4], [1], [2], [3, 70], [4]] [[3], [4]]
@@ -133,5 +131,3 @@ error: insert: lists and strings can hold at most 1048576 items
 ['a', 'b'] [1.5, 2.5] [1, 2] [Pair { a: 1, b: "x" }, Pair { a: 2, b: "y" }]
 ---
 error: push_all: the list cannot change while a loop walks it
----
-error: push_all: lists and strings can hold at most 1048576 items

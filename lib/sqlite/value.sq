@@ -23,8 +23,10 @@ pub enum Collation {
     RTrim,
 }
 
-/// The most bytes that text or a BLOB can have.
-pub const MAX_SIZE = 1048576
+/// The most bytes that text or a BLOB can have. An app has 64 MiB of memory
+/// for all its values, and only half of that can be in use. A function of a
+/// value can need several times its size for a moment.
+pub const MAX_SIZE = 4 * 1024 * 1024
 
 pub fn truth(b: Bool) -> Value {
     .Integer(if b { 1 } else { 0 })

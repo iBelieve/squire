@@ -285,10 +285,6 @@ for _ in xs {
     grow()
 }
 ---
-// A list holds so much and no more.
-var xs = list(0..1048576)
-xs.insert(5, 0)
----
 // A list's items after another's.
 var xs = [1]
 xs.push_all([2, 3])
@@ -337,6 +333,3 @@ fn grow() { xs.push_all([3]) }
 for _ in xs {
     grow()
 }
----
-var xs = list(0..1048576)
-xs.push_all([0])

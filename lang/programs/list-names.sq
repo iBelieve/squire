@@ -672,6 +672,6 @@ print([[1]].repeat(n))
 const n = 1 << 40
 print([1, 2].repeat(n).len())
 ---
-print([1].repeat(1 << 21).len())
+print([1].repeat(268435457).len())
 ---
 print([1].repeat(1_048_576).len())

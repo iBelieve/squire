@@ -11,8 +11,8 @@ use crate::types::Ty;
 use crate::value::{Floats, hash_bytes};
 use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 
-/// The most items a list may hold, as in the interpreter (`interp::MAX_LEN`).
-pub const MAX_LEN: i32 = 1 << 20;
+/// The most items a list may hold.
+pub const MAX_LEN: i32 = crate::interp::MAX_LEN as i32;
 
 /// The helper `kind` for `ty`, if made already; or else reserve its index
 /// and have `make` generate it with `params` and result `ret`.
@@ -75,24 +75,22 @@ fn items(f: &mut FnGen, list: u32, local: u32) {
     });
 }
 
-/// Before the list in local `at`, of type `ty`, changes: fail (as
-/// `fail_walked(what)`) if a loop is walking it, and give it items of its
-/// own if it shares them.
+/// Before the list in local `at`, of type `ty`, changes: give it items of
+/// its own if it shares them, or if a loop of another task walks it, and
+/// fail (as `fail_walked(what)`) if one of this task does.
 pub fn changeable(c: &mut Compiler, f: &mut FnGen, ty: &Ty, at: u32, what: i32) {
     let (list, _, _) = list_parts(c, ty);
     let own = list_own(c, ty);
     // Neither, nearly always.
     walkers(f, list, at);
     f.open(I::If(BlockType::Empty));
-    walkers(f, list, at);
-    f.emit(I::I32Const(WALKS));
-    f.emit(I::I32And);
+    f.emit(I::LocalGet(at));
+    f.emit(I::Call(own));
+    walked_by_this(f, list, at);
     f.open(I::If(BlockType::Empty));
     f.emit(I::I32Const(what));
     f.emit(I::Call(rt::func::fail_walked));
     f.close();
-    f.emit(I::LocalGet(at));
-    f.emit(I::Call(own));
     f.close();
 }
 
@@ -477,7 +475,8 @@ pub fn empty(c: &mut Compiler, f: &mut FnGen, ty: &Ty) -> Result<(), String> {
     Ok(())
 }
 
-/// The function that copies the array of a list if it is shared. An item
+/// The function that copies the array of a list if it is shared, or if a
+/// loop of another task walks it, which goes on with the old one. An item
 /// then has two names: one in each array.
 fn list_own(c: &mut Compiler, ty: &Ty) -> u32 {
     let (list, array, _) = list_parts(c, ty);
@@ -485,11 +484,49 @@ fn list_own(c: &mut Compiler, ty: &Ty) -> u32 {
         let new = f.local(reference(array));
         let n = f.local(ValType::I32);
         walkers(f, list, 0);
+        f.emit(I::I32Eqz);
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::Return);
+        f.close();
+        f.emit(I::LocalGet(0));
+        f.emit(I::I32Const(1));
+        f.emit(I::Call(rt::func::walks_of_others));
+        f.open(I::If(BlockType::Empty));
+        // They go on with the old items.
+        f.emit(I::LocalGet(0));
+        items(f, list, 0);
+        match c.checker.affine(ty) {
+            true => {
+                // Its resources stay for them, as if lent.
+                let lend = in_use(c, "use", item_of(ty))?;
+                let before = f.local(ValType::I32);
+                let i = f.local(ValType::I32);
+                f.emit(I::GlobalGet(rt::global::lent_len));
+                f.emit(I::LocalSet(before));
+                f.each(
+                    i,
+                    |f| len(f, list, 0),
+                    |f| {
+                        items(f, list, 0);
+                        f.emit(I::LocalGet(i));
+                        f.emit(I::ArrayGet(array));
+                        f.emit(I::Call(lend));
+                    },
+                );
+                f.emit(I::LocalGet(before));
+                f.emit(I::Call(rt::func::lent_past));
+            }
+            false => f.emit(I::RefNull(HeapType::Concrete(rt::ty::used))),
+        }
+        f.emit(I::Call(rt::func::leave_walks));
+        f.emit(I::Else);
+        walkers(f, list, 0);
         f.emit(I::I32Const(!WALKS));
         f.emit(I::I32And);
         f.emit(I::I32Eqz);
         f.open(I::If(BlockType::Empty));
         f.emit(I::Return);
+        f.close();
         f.close();
         // Room for a few more, as it is about to change.
         len(f, list, 0);
@@ -647,15 +684,12 @@ pub fn list_push(c: &mut Compiler, ty: &Ty) -> u32 {
 /// `more` can be `xs`.
 pub fn list_push_all(c: &mut Compiler, ty: &Ty) -> u32 {
     let (list, array, _) = list_parts(c, ty);
-    let own = list_own(c, ty);
     let params = vec![reference(list), reference(list)];
     helper(c, "push_all", ty, params, None, |c, f| {
         let n = f.local(ValType::I32);
         let total = f.local(ValType::I32);
         let into = f.local(reference(array));
-        fail_if_walked(c, f, list, "push_all");
-        f.emit(I::LocalGet(0));
-        f.emit(I::Call(own));
+        changeable_in(c, f, ty, "push_all");
         len(f, list, 0);
         f.emit(I::LocalTee(n));
         len(f, list, 1);
@@ -723,8 +757,7 @@ pub fn list_insert(c: &mut Compiler, ty: &Ty) -> u32 {
     helper(c, "insert", ty, params, None, |c, f| {
         let n = f.local(ValType::I32);
         let at = f.local(ValType::I32);
-        // (The push below gives it items of its own.)
-        fail_if_walked(c, f, list, "insert");
+        changeable_in(c, f, ty, "insert");
         len(f, list, 0);
         f.emit(I::LocalSet(n));
         // As unsigned, a negative index is past every length.
@@ -806,20 +839,17 @@ pub fn list_pop(c: &mut Compiler, ty: &Ty) -> u32 {
 /// `xs.pop_first()`: in place, moving the other items down by one.
 pub fn list_pop_first(c: &mut Compiler, ty: &Ty) -> u32 {
     let (list, array, item) = list_parts(c, ty);
-    let own = list_own(c, ty);
     let params = vec![reference(list)];
     helper(c, "pop_first", ty, params, Some(item), |c, f| {
         let n = f.local(ValType::I32);
         let gone = f.local(item);
-        fail_if_walked(c, f, list, "pop_first");
+        changeable_in(c, f, ty, "pop_first");
         len(f, list, 0);
         f.emit(I::I32Eqz);
         f.open(I::If(BlockType::Empty));
         f.text(c, "pop_first");
         f.emit(I::Call(rt::func::fail_empty_in));
         f.close();
-        f.emit(I::LocalGet(0));
-        f.emit(I::Call(own));
         items(f, list, 0);
         f.emit(I::I32Const(0));
         f.array_get(array, item_of(ty));
@@ -860,14 +890,31 @@ fn forget_item(f: &mut FnGen, list: u32, array: u32, item: ValType, n: u32) {
     }
 }
 
-/// Fail, naming the method `who`, if a loop is walking the list in local 0.
-fn fail_if_walked(c: &mut Compiler, f: &mut FnGen, list: u32, who: &str) {
-    walkers(f, list, 0);
+/// How many loops of the running task walk the list in `local`.
+fn walked_by_this(f: &mut FnGen, list: u32, local: u32) {
+    walkers(f, list, local);
     f.emit(I::I32Const(WALKS));
     f.emit(I::I32And);
+    f.emit(I::LocalGet(local));
+    f.emit(I::I32Const(0));
+    f.emit(I::Call(rt::func::walks_of_others));
+    f.emit(I::I32Sub);
+}
+
+/// As [`changeable`], for the list in local 0, naming the method `who` if it
+/// fails.
+fn changeable_in(c: &mut Compiler, f: &mut FnGen, ty: &Ty, who: &str) {
+    let (list, _, _) = list_parts(c, ty);
+    let own = list_own(c, ty);
+    walkers(f, list, 0);
+    f.open(I::If(BlockType::Empty));
+    f.emit(I::LocalGet(0));
+    f.emit(I::Call(own));
+    walked_by_this(f, list, 0);
     f.open(I::If(BlockType::Empty));
     f.text(c, who);
     f.emit(I::Call(rt::func::fail_walked_in));
+    f.close();
     f.close();
 }
 
@@ -2232,13 +2279,34 @@ fn drop_step(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
         f.open(I::If(BlockType::Empty));
         f.emit(I::Return);
         f.close();
+        // One still in use waits until it is not.
+        if let Ty::List(_) = ty {
+            let (list, ..) = list_parts(c, ty);
+            walkers(f, list, v);
+            f.open(I::If(BlockType::Result(ValType::I32)));
+            f.emit(I::I32Const(1));
+            f.emit(I::Else);
+        }
+        if matches!(ty, Ty::List(_)) || c.checker.is_resource(ty) {
+            let later = drop_any(c, ty)?;
+            let owe = owe(c, Owed::Unowned);
+            f.emit(I::LocalGet(v));
+            f.emit(I::Call(rt::func::is_used));
+            if let Ty::List(_) = ty {
+                f.close();
+            }
+            f.open(I::If(BlockType::Empty));
+            f.emit(I::LocalGet(v));
+            f.emit(I::RefFunc(later));
+            f.emit(I::Call(owe));
+            f.emit(I::Return);
+            f.close();
+        }
         match c.lower(ty) {
             // A tuple's parts drop as a record's fields.
             Lowered::Record { ty: st, fields } => {
                 let method: Option<std::rc::Rc<str>> = match ty {
-                    Ty::Named(name, _) if c.checker.type_info(name).is_some_and(|info| info.resource) => {
-                        Some(format!("{name}.drop").into())
-                    }
+                    Ty::Named(name, _) if c.checker.is_resource(ty) => Some(format!("{name}.drop").into()),
                     _ => None,
                 };
                 if let Some(method) = method.filter(|m| c.fns.contains_key(m)) {
@@ -2348,6 +2416,68 @@ fn drop_step(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
     Ok(index)
 }
 
+/// The function that notes that the resources in a value of `ty` are in use
+/// (`kind` is `use`), or are no more (`end use`). Not those in a resource's
+/// fields or a list's items: what uses one of those lends it itself.
+pub fn in_use(c: &mut Compiler, kind: &'static str, ty: &Ty) -> Result<u32, String> {
+    let note = match kind {
+        "use" => rt::func::lend,
+        _ => rt::func::unlend,
+    };
+    let val = c.val(ty);
+    helper(c, kind, ty, vec![val], None, |c, f| {
+        f.emit(I::LocalGet(0));
+        f.emit(I::RefIsNull);
+        f.open(I::If(BlockType::Empty));
+        f.emit(I::Return);
+        f.close();
+        let whole = |f: &mut FnGen| {
+            f.emit(I::LocalGet(0));
+            f.emit(I::Call(note));
+        };
+        match c.lower(ty) {
+            _ if c.checker.is_resource(ty) => whole(f),
+            Lowered::List { .. } => whole(f),
+            Lowered::Record { ty: st, fields } => {
+                for (i, (_, field)) in fields.iter().enumerate() {
+                    if c.checker.affine(field) {
+                        let part = in_use(c, kind, field)?;
+                        f.get_field(0, st, i);
+                        f.emit(I::Call(part));
+                    }
+                }
+            }
+            Lowered::Enum { base, cases } => {
+                for (k, (_, body)) in cases.iter().enumerate() {
+                    let Some(body) = body else { continue };
+                    let owned: Vec<(u32, &Ty)> =
+                        body.fields().filter(|(_, held)| c.checker.affine(held)).collect();
+                    if owned.is_empty() {
+                        continue;
+                    }
+                    f.get_field(0, base, 0);
+                    f.emit(I::I32Const(k as i32));
+                    f.emit(I::I32Eq);
+                    f.open(I::If(BlockType::Empty));
+                    for (i, held) in owned {
+                        let part = in_use(c, kind, held)?;
+                        f.emit(I::LocalGet(0));
+                        f.emit(I::RefCastNullable(HeapType::Concrete(body.ty)));
+                        f.emit(I::StructGet {
+                            struct_type_index: body.ty,
+                            field_index: i,
+                        });
+                        f.emit(I::Call(part));
+                    }
+                    f.close();
+                }
+            }
+            Lowered::Fn { .. } => return Err(format!("a {ty} holds no resource")),
+        }
+        Ok(())
+    })
+}
+
 /// [`drop`] for a value of `ty` passed as an `anyref`, to keep in a list
 /// of what is owed (see [`owe`]).
 pub fn drop_any(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
@@ -2388,27 +2518,23 @@ fn helper_typed(
     Ok(index)
 }
 
-/// The two lists of what a program owes a drop to later: fields a call
-/// replaced (dropped when it returns), and globals replaced (dropped when
-/// the program ends, or the call of a component's export; see `$unlent` in
-/// `rt.wat`). Each is an array and a length, in globals.
+/// The two lists of what a program owes a drop to later: resources whose
+/// owner is done with them, but which something still uses (dropped once
+/// nothing does), and what globals held before they were given new values
+/// (dropped when the program ends, or the call of a component's export).
+/// Each is an array and a length, in globals.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Owed {
-    Deferred,
+    Unowned,
     Retired,
 }
 
 fn owed_globals(c: &mut Compiler, which: Owed) -> (u32, u32) {
     let globals = c.owed_globals();
     match which {
-        Owed::Deferred => (globals[0], globals[1]),
+        Owed::Unowned => (globals[0], globals[1]),
         Owed::Retired => (globals[2], globals[3]),
     }
-}
-
-/// The length of a list of what is owed.
-pub fn owed_len(c: &mut Compiler, which: Owed) -> u32 {
-    owed_globals(c, which).1
 }
 
 /// Add a value (an `anyref`) and the function dropping it to a list of
@@ -2416,7 +2542,7 @@ pub fn owed_len(c: &mut Compiler, which: Owed) -> u32 {
 pub fn owe(c: &mut Compiler, which: Owed) -> u32 {
     let (arr, len) = owed_globals(c, which);
     let kind = match which {
-        Owed::Deferred => "owe deferred",
+        Owed::Unowned => "owe unowned",
         Owed::Retired => "owe retired",
     };
     push_owed(c, kind, arr, len)
@@ -2472,7 +2598,6 @@ fn push_owed(c: &mut Compiler, kind: &'static str, arr: u32, len: u32) -> u32 {
         f.emit(I::GlobalGet(len));
         f.emit(I::LocalGet(0));
         f.emit(I::LocalGet(1));
-        f.emit(I::GlobalGet(rt::global::opened));
         f.emit(I::StructNew(rt::ty::owed));
         f.emit(I::ArraySet(rt::ty::owed_list));
         f.emit(I::GlobalGet(len));
@@ -2484,22 +2609,20 @@ fn push_owed(c: &mut Compiler, kind: &'static str, arr: u32, len: u32) -> u32 {
     .expect("a small helper compiles")
 }
 
-/// Drop some of what a list of what is owed holds, as the interpreter does:
-/// of the deferred ones, those past `n` (an i32 parameter), the last first;
-/// of the retired ones, the first `n`, in order. The rest stays. Deferred
-/// ones retire instead if other calls wait, which may be lending them.
-/// Returns the first failure's message (or null), for the caller to throw.
+/// Drop what a list of what is owed holds, in order, as the interpreter
+/// does. Returns the first failure's message (or null), for the caller to
+/// throw.
 pub fn settle(c: &mut Compiler, which: Owed) -> u32 {
     let (arr, len) = owed_globals(c, which);
     let kind = match which {
-        Owed::Deferred => "settle deferred",
+        Owed::Unowned => "settle unowned",
         Owed::Retired => "settle retired",
     };
     helper(
         c,
         kind,
         &Ty::Nil,
-        vec![ValType::I32],
+        vec![],
         Some(reference(rt::ty::bytes)),
         |c, f| {
             let first = f.local(reference(rt::ty::bytes));
@@ -2507,24 +2630,30 @@ pub fn settle(c: &mut Compiler, which: Owed) -> u32 {
             let end = f.local(ValType::I32);
             let owed = f.local(reference(rt::ty::owed));
             let items = f.local(reference(rt::ty::owed_list));
-            if which == Owed::Deferred {
-                f.emit(I::GlobalGet(rt::global::waiting));
-                f.open(I::If(BlockType::Empty));
-                let retire = owe(c, Owed::Retired);
-                let done = f.open(I::Block(BlockType::Empty));
-                let top = f.open(I::Loop(BlockType::Empty));
-                f.emit(I::GlobalGet(len));
-                f.emit(I::LocalGet(0));
-                f.emit(I::I32LeS);
-                f.br_if(done);
-                f.emit(I::GlobalGet(len));
-                f.emit(I::I32Const(1));
-                f.emit(I::I32Sub);
-                f.emit(I::GlobalSet(len));
-                f.emit(I::GlobalGet(arr));
-                f.emit(I::GlobalGet(len));
-                f.emit(I::ArrayGet(rt::ty::owed_list));
-                f.emit(I::LocalSet(owed));
+            // Taken off the list first: a drop may owe more.
+            f.emit(I::GlobalGet(len));
+            f.emit(I::LocalSet(end));
+            f.emit(I::GlobalGet(arr));
+            f.emit(I::LocalSet(items));
+            f.emit(I::I32Const(0));
+            f.emit(I::GlobalSet(len));
+            f.emit(I::RefNull(HeapType::Concrete(rt::ty::owed_list)));
+            f.emit(I::GlobalSet(arr));
+            let done = f.open(I::Block(BlockType::Empty));
+            let top = f.open(I::Loop(BlockType::Empty));
+            f.emit(I::LocalGet(i));
+            f.emit(I::LocalGet(end));
+            f.emit(I::I32GeS);
+            f.br_if(done);
+            f.emit(I::LocalGet(items));
+            f.emit(I::LocalGet(i));
+            f.emit(I::ArrayGet(rt::ty::owed_list));
+            f.emit(I::LocalSet(owed));
+            f.emit(I::LocalGet(i));
+            f.emit(I::I32Const(1));
+            f.emit(I::I32Add);
+            f.emit(I::LocalSet(i));
+            f.guarded(c, first, |f| {
                 for field_index in 0..2 {
                     f.emit(I::LocalGet(owed));
                     f.emit(I::StructGet {
@@ -2532,100 +2661,6 @@ pub fn settle(c: &mut Compiler, which: Owed) -> u32 {
                         field_index,
                     });
                 }
-                f.emit(I::Call(retire));
-                f.br(top);
-                f.close();
-                f.close();
-                f.emit(I::RefNull(HeapType::Concrete(rt::ty::bytes)));
-                f.emit(I::Return);
-                f.close();
-            }
-            // Taken off the list first: a drop may owe more.
-            f.emit(I::GlobalGet(len));
-            f.emit(I::LocalSet(end));
-            f.emit(I::GlobalGet(arr));
-            f.emit(I::LocalSet(items));
-            // How many stay, from which.
-            let stay = |f: &mut FnGen| {
-                if which == Owed::Retired {
-                    f.emit(I::LocalGet(end));
-                }
-                f.emit(I::LocalGet(0));
-                if which == Owed::Retired {
-                    f.emit(I::I32Sub);
-                }
-            };
-            stay(f);
-            f.emit(I::GlobalSet(len));
-            // A new array for what the drops owe, holding what stays.
-            f.emit(I::LocalGet(items));
-            f.emit(I::RefIsNull);
-            f.emit(I::I32Eqz);
-            f.open(I::If(BlockType::Empty));
-            f.emit(I::LocalGet(items));
-            f.emit(I::ArrayLen);
-            f.emit(I::ArrayNewDefault(rt::ty::owed_list));
-            f.emit(I::GlobalSet(arr));
-            f.emit(I::GlobalGet(arr));
-            f.emit(I::I32Const(0));
-            f.emit(I::LocalGet(items));
-            match which {
-                Owed::Deferred => f.emit(I::I32Const(0)),
-                Owed::Retired => f.emit(I::LocalGet(0)),
-            }
-            stay(f);
-            f.emit(I::ArrayCopy {
-                array_type_index_dst: rt::ty::owed_list,
-                array_type_index_src: rt::ty::owed_list,
-            });
-            f.close();
-            if which == Owed::Retired {
-                f.emit(I::I32Const(0));
-                f.emit(I::LocalSet(end));
-            }
-            let done = f.open(I::Block(BlockType::Empty));
-            let top = f.open(I::Loop(BlockType::Empty));
-            match which {
-                Owed::Deferred => {
-                    // From the end down to the mark.
-                    f.emit(I::LocalGet(end));
-                    f.emit(I::LocalGet(0));
-                    f.emit(I::I32LeS);
-                    f.br_if(done);
-                    f.emit(I::LocalGet(end));
-                    f.emit(I::I32Const(1));
-                    f.emit(I::I32Sub);
-                    f.emit(I::LocalTee(end));
-                    f.emit(I::LocalSet(i));
-                }
-                Owed::Retired => {
-                    // From the first up to the `n`th: `end` counts.
-                    f.emit(I::LocalGet(end));
-                    f.emit(I::LocalGet(0));
-                    f.emit(I::I32GeS);
-                    f.br_if(done);
-                    f.emit(I::LocalGet(end));
-                    f.emit(I::LocalTee(i));
-                    f.emit(I::I32Const(1));
-                    f.emit(I::I32Add);
-                    f.emit(I::LocalSet(end));
-                }
-            }
-            f.emit(I::LocalGet(items));
-            f.emit(I::LocalGet(i));
-            f.emit(I::ArrayGet(rt::ty::owed_list));
-            f.emit(I::LocalSet(owed));
-            f.guarded(c, first, |f| {
-                f.emit(I::LocalGet(owed));
-                f.emit(I::StructGet {
-                    struct_type_index: rt::ty::owed,
-                    field_index: 0,
-                });
-                f.emit(I::LocalGet(owed));
-                f.emit(I::StructGet {
-                    struct_type_index: rt::ty::owed,
-                    field_index: 1,
-                });
                 f.emit(I::CallRef(rt::ty::drop_fn));
                 Ok(())
             })?;

@@ -3,7 +3,7 @@
 use crate::ast::{Block, Expr, StmtKind};
 use crate::builtins::{BUILTINS, is_internal};
 use crate::check::{Body, Checked, Checker, Kind, Purity, Shown};
-use crate::interp::{Interp, is_place};
+use crate::interp::{Interp, MAX_SESSION_LEN, is_place};
 use crate::parser::parse;
 use crate::value::Value;
 use std::collections::BTreeSet;
@@ -39,6 +39,7 @@ impl Default for Session {
             prelude: BTreeSet::new(),
             last_error: None,
         };
+        session.interp.max_len = MAX_SESSION_LEN;
         let out = session.run(checked, true);
         assert!(
             out.iter().all(|line| !line.contains("error")),

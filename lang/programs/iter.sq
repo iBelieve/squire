@@ -693,3 +693,29 @@ fn slowly(n: Int) -> Bool {
 print(await [5, 7].iter().position(slowly))
 ---
 for i in (0..3).step_by(0) { print(i) }
+---
+// A range that an Iter is made from, used whole, in a function and in a wait.
+fn places(r: Range, own_place: Int) -> Iter<Int> {
+    print(r, r.len(), list(r), r == 2..6)
+    let at = fn(i: Int) { r[i] }
+    yield at(own_place)
+    for i in r { yield i * 10 }
+    let same = r
+    for i in same.rev() { yield i }
+    yield r[1]
+}
+print(places(2..6, own_place: 3).to_list())
+let kept = 1..4
+print(places(kept, own_place: 0).to_list(), kept)
+fn slowly(r: Range) -> Iter<Int> {
+    for i in r.step_by(2) {
+        await yield_now()
+        yield r[i - 3]
+    }
+}
+fn from() -> Int {
+    await yield_now()
+    3
+}
+for await i in slowly((await from())..8) { print(i) }
+for i in (await from())..(await from()) + 2 { print(i) }
