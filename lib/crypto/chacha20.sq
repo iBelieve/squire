@@ -1,6 +1,6 @@
 // ChaCha20 and Poly1305, and the two together, from RFC 8439.
 use @/poly1305/Poly1305
-use @/sealed/{NONCE, TAG, is_same}
+use @/sealed/{NONCE, TAG, is_same, padded}
 
 /// How many bytes a key has.
 const KEY = 32
@@ -62,13 +62,6 @@ fn ChaCha20Poly1305.tag(self, nonce: Bytes, extra: Bytes, encrypted: Bytes) -> S
     sizes.set_le(8, u64(encrypted.len()))
     tags.add(sizes)
     tags.finish()
-}
-
-/// `data` with zeros after it, to whole blocks of Poly1305.
-fn padded(data: Bytes) -> Bytes
-    ensures result.len() % 16 == 0
-{
-    data + bytes(-data.len() & 15)
 }
 
 /// `data`, mixed with the cipher's stream from block `first` on. The same again

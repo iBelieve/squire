@@ -25,6 +25,7 @@
 // or of what a message says: they work on `Secret`s, and `squire test --timing`
 // checks what the compiler makes of that.
 pub use @/chacha20/ChaCha20Poly1305
+pub use @/gcm/AesGcm
 pub use @/sealed/{NONCE, TAG}
 pub use @/x25519/{x25519_public_key, x25519_shared}
 pub use @/p256/{p256_public_key, p256_shared}

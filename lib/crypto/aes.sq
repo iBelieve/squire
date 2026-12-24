@@ -1,0 +1,289 @@
+// AES, from FIPS 197, without tables: what a processor has read lately is
+// quicker to read again, so a table would show which bytes were looked up in it.
+//
+// It works on four blocks at once, and has their 64 bytes the other way round:
+// one number with the lowest bit of each, one with the next bit of each, and so
+// on. Then all bytes change by the same few steps for whole numbers.
+
+use @/hex/unhex
+
+/// How many bytes are encrypted at a time: four blocks.
+pub const STEP = 64
+
+/// The bits of 64 bytes: all their lowest ones in `a`, and so on.
+pub record Bits {
+    a: Secret<U64>
+    b: Secret<U64>
+    c: Secret<U64>
+    d: Secret<U64>
+    e: Secret<U64>
+    f: Secret<U64>
+    g: Secret<U64>
+    h: Secret<U64>
+}
+
+/// AES with a key.
+pub record Aes {
+    /// What is mixed in before the first round and after each.
+    keys: List<Bits>
+} where keys.len() > 1
+
+/// For a key of 16 or 32 bytes.
+pub fn Aes.new(key: Secret<Bytes>) -> Aes
+    requires key.len() == 16 || key.len() == 32
+{
+    let size = key.len() / 4
+    let rounds = size + 6
+    var words = (0..size).iter().map(fn(i) { key.u32_le(4 * i) }).to_list()
+    // Doubles each time, in the field of AES.
+    var round = 1
+    for i in size..4 * (rounds + 1) {
+        var word = words[i - 1]
+        if i % size == 0 {
+            word = substituted(word >> 8 | word << 24) ^ u32(round)
+            round = if round == 0x80 { 0x1b } else { round * 2 }
+        } else if size == 8 && i % size == 4 {
+            word = substituted(word)
+        }
+        words.push(words[i - size] ^ word)
+    }
+    let keys = (0..rounds + 1).iter().map(fn(i) {
+        let low = u64(words[4 * i]) | u64(words[4 * i + 1]) << 32
+        let high = u64(words[4 * i + 2]) | u64(words[4 * i + 3]) << 32
+        Bits.of([low, high, low, high, low, high, low, high])
+    }).to_list()
+    Aes { keys }
+}
+
+fn substituted(word: Secret<U32>) -> Secret<U32> {
+    let zero: Secret<U64> = secret(0)
+    Bits.of([u64(word), zero, zero, zero, zero, zero, zero, zero]).substituted().words()[0].low_u32()
+}
+
+/// The blocks in `words`, encrypted. A word has 8 bytes, the lowest first.
+pub fn Aes.encrypted(self, words: List<Secret<U64>>) -> List<Secret<U64>>
+    requires words.len() == STEP / 8
+    ensures result.len() == STEP / 8
+{
+    let last = self.keys.len() - 1
+    var bits = Bits.of(words).mixed(self.keys[0])
+    for i in 1..last {
+        bits = bits.substituted().rows_shifted().columns_mixed().mixed(self.keys[i])
+    }
+    bits.substituted().rows_shifted().mixed(self.keys[last]).words()
+}
+
+/// The bits of the bytes in `words`.
+fn Bits.of(words: List<Secret<U64>>) -> Bits
+    requires words.len() == 8
+{
+    // In each word on its own first, so that a byte of it is for one bit.
+    let turned = [turned(words[0]), turned(words[1]), turned(words[2]), turned(words[3]), turned(words[4]), turned(words[5]), turned(words[6]), turned(words[7])]
+    let sorted = sorted(turned)
+    Bits { a: sorted[0], b: sorted[1], c: sorted[2], d: sorted[3], e: sorted[4], f: sorted[5], g: sorted[6], h: sorted[7] }
+}
+
+/// The words that these are the bits of.
+fn Bits.words(self) -> List<Secret<U64>>
+    ensures result.len() == 8
+{
+    let words = sorted([self.a, self.b, self.c, self.d, self.e, self.f, self.g, self.h])
+    [turned(words[0]), turned(words[1]), turned(words[2]), turned(words[3]), turned(words[4]), turned(words[5]), turned(words[6]), turned(words[7])]
+}
+
+/// `x` with bit `i` of its byte `j` as bit `j` of byte `i`.
+fn turned(x: Secret<U64>) -> Secret<U64> {
+    let one = (x ^ x >> 7) & 0x00aa_00aa_00aa_00aa
+    let x_2 = x ^ one ^ one << 7
+    let two = (x_2 ^ x_2 >> 14) & 0x0000_cccc_0000_cccc
+    let x_4 = x_2 ^ two ^ two << 14
+    let four = (x_4 ^ x_4 >> 28) & 0xf0f0_f0f0
+    x_4 ^ four ^ four << 28
+}
+
+/// Words with byte `i` of word `j` as byte `j` of word `i`.
+fn sorted(words: List<Secret<U64>>) -> List<Secret<U64>>
+    requires words.len() == 8
+    ensures result.len() == 8
+{
+    let fours = [
+        lows(x: words[0], y: words[4], 32, 0xffff_ffff),
+        lows(x: words[1], y: words[5], 32, 0xffff_ffff),
+        lows(x: words[2], y: words[6], 32, 0xffff_ffff),
+        lows(x: words[3], y: words[7], 32, 0xffff_ffff),
+        highs(x: words[0], y: words[4], 32, 0xffff_ffff),
+        highs(x: words[1], y: words[5], 32, 0xffff_ffff),
+        highs(x: words[2], y: words[6], 32, 0xffff_ffff),
+        highs(x: words[3], y: words[7], 32, 0xffff_ffff),
+    ]
+    let twos = [
+        lows(x: fours[0], y: fours[2], 16, 0x0000_ffff_0000_ffff),
+        lows(x: fours[1], y: fours[3], 16, 0x0000_ffff_0000_ffff),
+        highs(x: fours[0], y: fours[2], 16, 0x0000_ffff_0000_ffff),
+        highs(x: fours[1], y: fours[3], 16, 0x0000_ffff_0000_ffff),
+        lows(x: fours[4], y: fours[6], 16, 0x0000_ffff_0000_ffff),
+        lows(x: fours[5], y: fours[7], 16, 0x0000_ffff_0000_ffff),
+        highs(x: fours[4], y: fours[6], 16, 0x0000_ffff_0000_ffff),
+        highs(x: fours[5], y: fours[7], 16, 0x0000_ffff_0000_ffff),
+    ]
+    [
+        lows(x: twos[0], y: twos[1], 8, 0x00ff_00ff_00ff_00ff),
+        highs(x: twos[0], y: twos[1], 8, 0x00ff_00ff_00ff_00ff),
+        lows(x: twos[2], y: twos[3], 8, 0x00ff_00ff_00ff_00ff),
+        highs(x: twos[2], y: twos[3], 8, 0x00ff_00ff_00ff_00ff),
+        lows(x: twos[4], y: twos[5], 8, 0x00ff_00ff_00ff_00ff),
+        highs(x: twos[4], y: twos[5], 8, 0x00ff_00ff_00ff_00ff),
+        lows(x: twos[6], y: twos[7], 8, 0x00ff_00ff_00ff_00ff),
+        highs(x: twos[6], y: twos[7], 8, 0x00ff_00ff_00ff_00ff),
+    ]
+}
+
+/// The low part of each half of `x`, `over` bits, and then that of `y`.
+fn lows(x: Secret<U64>, y: Secret<U64>, over: Int, mask: U64) -> Secret<U64>
+    requires over > 0 && over < 64
+{
+    x & mask | (y & mask) << over
+}
+
+/// The high part of each half of `x`, and then that of `y`.
+fn highs(x: Secret<U64>, y: Secret<U64>, over: Int, mask: U64) -> Secret<U64>
+    requires over > 0 && over < 64
+{
+    x >> over & mask | y & !mask
+}
+
+fn Bits.mixed(self, other: Bits) -> Bits {
+    Bits {
+        a: self.a ^ other.a,
+        b: self.b ^ other.b,
+        c: self.c ^ other.c,
+        d: self.d ^ other.d,
+        e: self.e ^ other.e,
+        f: self.f ^ other.f,
+        g: self.g ^ other.g,
+        h: self.h ^ other.h,
+    }
+}
+
+/// SubBytes: each byte becomes 1 divided by it, in the field of AES, and then a
+/// sum of some of its bits. As sums and products of bits, this is from Boyar and
+/// Peralta, "A new combinational logic minimization technique with applications
+/// to cryptology" (2010).
+fn Bits.substituted(self) -> Bits {
+    // To the field's parts, and what of them is needed twice.
+    let y14 = self.e ^ self.c; let y13 = self.h ^ self.b; let y9 = self.h ^ self.e; let y8 = self.h ^ self.c
+    let t0 = self.g ^ self.f; let y1 = t0 ^ self.a; let y4 = y1 ^ self.e; let y12 = y13 ^ y14
+    let y2 = y1 ^ self.h; let y5 = y1 ^ self.b; let y3 = y5 ^ y8; let t1 = self.d ^ y12
+    let y15 = t1 ^ self.c; let y20 = t1 ^ self.g; let y6 = y15 ^ self.a; let y10 = y15 ^ t0
+    let y11 = y20 ^ y9; let y7 = self.a ^ y11; let y17 = y10 ^ y11; let y19 = y10 ^ y8
+    let y16 = t0 ^ y11; let y21 = y13 ^ y16; let y18 = self.h ^ y16
+    // Products in the smaller field, and
+    let t2 = y12 & y15; let t3 = y3 & y6; let t4 = t3 ^ t2; let t5 = y4 & self.a
+    let t6 = t5 ^ t2; let t7 = y13 & y16; let t8 = y5 & y1; let t9 = t8 ^ t7
+    let t10 = y2 & y7; let t11 = t10 ^ t7; let t12 = y9 & y11; let t13 = y14 & y17
+    let t14 = t13 ^ t12; let t15 = y8 & y10; let t16 = t15 ^ t12; let t17 = t4 ^ t14
+    let t18 = t6 ^ t16; let t19 = t9 ^ t14; let t20 = t11 ^ t16; let t21 = t17 ^ y20
+    let t22 = t18 ^ y19; let t23 = t19 ^ y21; let t24 = t20 ^ y18
+    // 1 divided by it, which
+    let t25 = t21 ^ t22; let t26 = t21 & t23; let t27 = t24 ^ t26; let t28 = t25 & t27
+    let t29 = t28 ^ t22; let t30 = t23 ^ t24; let t31 = t22 ^ t26; let t32 = t31 & t30
+    let t33 = t32 ^ t24; let t34 = t23 ^ t33; let t35 = t27 ^ t33; let t36 = t24 & t35
+    let t37 = t36 ^ t34; let t38 = t27 ^ t36; let t39 = t29 & t38; let t40 = t25 ^ t39
+    let t41 = t40 ^ t37; let t42 = t29 ^ t33; let t43 = t29 ^ t40; let t44 = t33 ^ t37
+    let t45 = t42 ^ t41
+    // is multiplied back, and
+    let z0 = t44 & y15; let z1 = t37 & y6; let z2 = t33 & self.a; let z3 = t43 & y16
+    let z4 = t40 & y1; let z5 = t29 & y7; let z6 = t42 & y11; let z7 = t45 & y17
+    let z8 = t41 & y10; let z9 = t44 & y12; let z10 = t37 & y3; let z11 = t33 & y4
+    let z12 = t43 & y13; let z13 = t40 & y5; let z14 = t29 & y2; let z15 = t42 & y9
+    let z16 = t45 & y14; let z17 = t41 & y8
+    // put together again.
+    let t46 = z15 ^ z16; let t47 = z10 ^ z11; let t48 = z5 ^ z13; let t49 = z9 ^ z10
+    let t50 = z2 ^ z12; let t51 = z2 ^ z5; let t52 = z7 ^ z8; let t53 = z0 ^ z3
+    let t54 = z6 ^ z7; let t55 = z16 ^ z17; let t56 = z12 ^ t48; let t57 = t50 ^ t53
+    let t58 = z4 ^ t46; let t59 = z3 ^ t54; let t60 = t46 ^ t57; let t61 = z14 ^ t57
+    let t62 = t52 ^ t58; let t63 = t49 ^ t58; let t64 = z4 ^ t59; let t65 = t61 ^ t62
+    let t66 = z1 ^ t63; let s0 = t59 ^ t63; let s6 = t56 ^ !t62; let s7 = t48 ^ !t60
+    let t67 = t64 ^ t65; let s3 = t53 ^ t66; let s4 = t51 ^ t66; let s5 = t47 ^ t65
+    let s1 = t64 ^ !s3; let s2 = t55 ^ !t67
+    Bits { a: s7, b: s6, c: s5, d: s4, e: s3, f: s2, g: s1, h: s0 }
+}
+
+/// ShiftRows.
+fn Bits.rows_shifted(self) -> Bits {
+    Bits {
+        a: rows_shifted(self.a),
+        b: rows_shifted(self.b),
+        c: rows_shifted(self.c),
+        d: rows_shifted(self.d),
+        e: rows_shifted(self.e),
+        f: rows_shifted(self.f),
+        g: rows_shifted(self.g),
+        h: rows_shifted(self.h),
+    }
+}
+
+/// A block has 16 bits of `x`: four columns, of a bit for each row. Row `i`
+/// moves `i` columns down, and what is out comes in again at the top.
+fn rows_shifted(x: Secret<U64>) -> Secret<U64> {
+    x & 0x1111_1111_1111_1111 |
+        x >> 4 & 0x0222_0222_0222_0222 | x << 12 & 0x2000_2000_2000_2000 |
+        x >> 8 & 0x0044_0044_0044_0044 | x << 8 & 0x4400_4400_4400_4400 |
+        x >> 12 & 0x0008_0008_0008_0008 | x << 4 & 0x8880_8880_8880_8880
+}
+
+/// MixColumns: each byte becomes 2 times itself, 3 times the one below it in
+/// its column, and the other two, added.
+fn Bits.columns_mixed(self) -> Bits {
+    let sum = self.mixed(self.below(1))
+    let rest = self.below(1).mixed(sum.below(2))
+    // `sum`, doubled: each bit is the next one, and what is over goes in four.
+    Bits {
+        a: rest.a ^ sum.h,
+        b: rest.b ^ sum.a ^ sum.h,
+        c: rest.c ^ sum.b,
+        d: rest.d ^ sum.c ^ sum.h,
+        e: rest.e ^ sum.d ^ sum.h,
+        f: rest.f ^ sum.e,
+        g: rest.g ^ sum.f,
+        h: rest.h ^ sum.g,
+    }
+}
+
+/// For each byte, the one `rows` below it in its column.
+fn Bits.below(self, rows: Int) -> Bits
+    requires rows == 1 || rows == 2
+{
+    let low = if rows == 1 { u64(0x7777_7777_7777_7777) } else { 0x3333_3333_3333_3333 }
+    let below = fn(x: Secret<U64>) { x >> rows & low | x << (4 - rows) & !low }
+    Bits {
+        a: below(self.a),
+        b: below(self.b),
+        c: below(self.c),
+        d: below(self.d),
+        e: below(self.e),
+        f: below(self.f),
+        g: below(self.g),
+        h: below(self.h),
+    }
+}
+
+/// A block encrypted with a key, both in hexadecimal.
+fn example(key: Str, block: Str) -> Str {
+    let data = secret(unhex(block))
+    let words = (0..8).iter().map(fn(i) { data.u64_le(8 * (i % 2)) }).to_list()
+    var out = bytes(0)
+    for word in Aes(secret(unhex(key))).encrypted(words) {
+        out.push_bytes(bytes(8))
+        out.set_le(out.len() - 8, word.reveal())
+    }
+    assert_eq(out[0..32], out[32..64])
+    assert_eq(out[0..16], out[16..32])
+    out[0..16].hex()
+}
+
+test "the examples of FIPS 197, appendix C" {
+    let block = "00112233445566778899aabbccddeeff"
+    assert_eq(example(key: "000102030405060708090a0b0c0d0e0f", block), "69c4e0d86a7b0430d8cdb78070b4c55a")
+    assert_eq(example(key: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", block), "8ea2b7ca516745bfeafc49904b496089")
+}

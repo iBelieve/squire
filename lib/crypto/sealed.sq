@@ -14,3 +14,10 @@ pub fn is_same(made: Secret<Bytes>, given: Bytes) -> Bool
 {
     ((made.u64_le(0) ^ given.u64_le(0)) | (made.u64_le(8) ^ given.u64_le(8))).equals(0).reveal()
 }
+
+/// `data` with zeros after it, to whole blocks of 16 bytes.
+pub fn padded(data: Bytes) -> Bytes
+    ensures result.len() % 16 == 0
+{
+    data + bytes(-data.len() & 15)
+}
