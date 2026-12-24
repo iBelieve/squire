@@ -1,11 +1,11 @@
 // Times, which FAT keeps as a date and a time of day, by the clock on the
 // wall. It does not say in which time zone: this takes them as UTC.
 
-let DAY = 86400
+const DAY = 86400
 
 /// The first and the last second of the years there can be: 1980 to 2107.
-let FIRST = 315532800
-let LAST = 4354819199
+const FIRST = 315532800
+const LAST = 4354819199
 
 /// How many days there are from 1970 to a date.
 fn days_to(year: Int, month: Int, day: Int) -> Int {

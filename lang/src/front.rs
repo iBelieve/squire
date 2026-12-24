@@ -195,6 +195,31 @@ pub struct ImportParam {
     pub is_symmetric: bool,
 }
 
+/// What is known of a function.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Purity {
+    Pure,
+    /// It is if the functions and Iters it is passed are, and the `drop` of
+    /// what it is given for good.
+    IfPassed,
+    /// It is not, and why: what comes after "it".
+    Not(String),
+}
+
+impl Purity {
+    /// What most functions are.
+    pub const NOT: &str = "not pure";
+
+    /// As the REPL shows it after a function's type.
+    pub fn brief(&self) -> &'static str {
+        match self {
+            Purity::Pure => "pure",
+            Purity::IfPassed => "pure if its arguments are",
+            Purity::Not(_) => Purity::NOT,
+        }
+    }
+}
+
 /// Checks one input after another, each with what those before it define: the
 /// prelude first.
 pub struct Checker(part::Checker);
@@ -248,6 +273,17 @@ impl Checker {
     /// Forget what the last input defined.
     pub fn undo(&mut self) {
         self.0.undo();
+    }
+
+    /// Whether the global function `name` is pure.
+    pub fn purity(&self, name: &str) -> Purity {
+        self.0.purity(name)
+    }
+
+    /// Whether the global function `name` does nothing outside its arguments, which
+    /// it can change, and calls no function they hold.
+    pub fn stays_inside(&self, name: &str) -> bool {
+        self.0.stays_inside(name)
     }
 
     /// The type of the expression `source`, without running it.
@@ -420,6 +456,14 @@ macro_rules! from_wire {
                     .map(|at| crate::lexer::Pos::new(at.line, at.col))
                     .collect(),
                 incomplete: e.incomplete,
+            }
+        }
+
+        fn purity(known: $wire::Pure) -> super::Purity {
+            match known {
+                $wire::Pure::Yes => super::Purity::Pure,
+                $wire::Pure::IfPassed => super::Purity::IfPassed,
+                $wire::Pure::No(why) => super::Purity::Not(why),
             }
         }
 

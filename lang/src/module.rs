@@ -48,6 +48,28 @@
 //! }
 //! ```
 //!
+//! `use every` is for an interface that several components may provide, such
+//! as a disk. The interface's name is then a type whose values are its
+//! providers: `BlockDevice.providers()` gives those that run now (none is no error),
+//! the interface's functions are methods, and `provider_name()` is what the system
+//! calls the provider. Types that the interface hands out are the same type
+//! whichever provider they come from, and a call of a resource's method goes to
+//! the provider that has the resource.
+//!
+//! ```text
+//! use every squire:block/BlockDevice as Disk
+//!
+//! fn run(_args: List<Str>) -> Result<Nil, Str> {
+//!     for disk in Disk.providers() {
+//!         print("{disk.provider_name()}: {disk.sectors()?} sectors")
+//!     }
+//!     Ok(nil)
+//! }
+//! ```
+//!
+//! In WIT, that is a resource of an interface of the component's own, made
+//! from the one it uses (`every` in `crate::wit`).
+//!
 //! ```text
 //! use squire:todo/Todos
 //!
@@ -584,6 +606,8 @@ pub struct Use {
     /// Whether the file can do without them (`use optional`): it runs where
     /// nothing provides them, and asks before it calls them.
     pub optional: bool,
+    /// Whether it uses every provider there is, each a value (`use every`).
+    pub every: bool,
     /// Its line, from 1.
     pub line: usize,
 }
@@ -659,6 +683,14 @@ impl Descriptor {
             (FuncKind::Free, Some(interface), true) => format!("{}.{}", type_name(interface), func.name),
             _ => func.squire_name(self),
         }
+    }
+
+    /// The names of the functions that the glue around the file's code
+    /// calls: its exports, and what passes streams in and out.
+    pub fn called_by_glue(&self) -> Vec<Rc<str>> {
+        let exports = self.exports.iter().map(|f| self.export_name(f).into());
+        let streams = (0..self.streams.len()).flat_map(|k| [stream_in(k), stream_out(k)]);
+        exports.chain(streams).collect()
     }
 
     /// Whether the file's function for the export `func` is a static
@@ -1476,6 +1508,7 @@ pub fn check_world(desc: &Descriptor) -> Result<Checked, String> {
 fn check_file(desc: &Descriptor) -> Result<Checked, String> {
     let (mut checker, prelude) = Checker::new();
     let (blocks, read) = check_file_in(desc, &mut checker, false).map_err(Found::text)?;
+    build(desc, &mut checker, &prelude.block, &blocks, false).map_err(Found::text)?;
     Ok(Checked {
         checker,
         blocks: std::iter::once(prelude.block).chain(blocks).collect(),
@@ -1489,7 +1522,7 @@ fn check_file(desc: &Descriptor) -> Result<Checked, String> {
 /// Then, once it has no other errors, every repeat of
 /// [`crate::dupes::LIMIT`] code lines or more.
 pub fn diagnostics(desc: &Descriptor) -> Vec<Diagnostic> {
-    match checked_file(desc) {
+    match checked_file(desc, true) {
         Ok(checked) => checked.diagnostics(),
         Err(errors) => errors,
     }
@@ -1500,27 +1533,39 @@ pub fn diagnostics(desc: &Descriptor) -> Vec<Diagnostic> {
 /// errors (and `todo()`s), as [`diagnostics`] gives them.
 ///
 /// A file with fakes is checked twice: as it builds, and if that has no
-/// errors, as its tests run.
-pub fn checked_file(desc: &Descriptor) -> Result<crate::diag::Checked, Vec<Diagnostic>> {
+/// errors, as its tests run. `prove` is as for
+/// [`crate::diag::checked_program`].
+pub fn checked_file(desc: &Descriptor, prove: bool) -> Result<crate::diag::Checked, Vec<Diagnostic>> {
     // What is known has no errors, whether or not all of them were asked for.
     let (checker, checked) = match desc.known.take(&desc.source) {
         Some(Checked {
             checker,
-            mut blocks,
+            blocks,
             read,
         }) => {
             let exports = check_exports(desc, &checker);
-            (checker, exports.map(|()| (blocks.split_off(1), read)))
+            (checker, exports.map(|()| (blocks, read)))
         }
         None => {
-            let (mut checker, _) = Checker::new();
-            let checked = check_world_in(desc, &mut checker, true);
+            let (mut checker, prelude) = Checker::new();
+            let checked = check_world_in(desc, &mut checker, true).and_then(|(mut blocks, read)| {
+                build(desc, &mut checker, &prelude.block, &blocks, true)?;
+                blocks.insert(0, prelude.block);
+                Ok((blocks, read))
+            });
             (checker, checked)
         }
     };
     let todos = || crate::diag::with_todos(Vec::new(), &checker);
     let mut found = match checked {
         Ok((mut blocks, read)) => {
+            let mistakes = match prove {
+                true => {
+                    let proofs = crate::compile::proofs(&checker, &blocks, &desc.called_by_glue());
+                    crate::diag::mistakes(&proofs)
+                }
+                false => Vec::new(),
+            };
             let program = blocks.pop().expect("the file's own code");
             let program = desc.source.own_code(program);
             let mut todos = todos();
@@ -1531,12 +1576,13 @@ pub fn checked_file(desc: &Descriptor) -> Result<crate::diag::Checked, Vec<Diagn
                     source: desc.source.for_tests(),
                     ..desc.clone()
                 };
-                todos = checked_file(&tests)?.todos;
+                todos = checked_file(&tests, false)?.todos;
             }
             return Ok(crate::diag::Checked {
                 source: read.text,
                 program,
                 todos,
+                mistakes,
                 checker,
             });
         }
@@ -1575,6 +1621,22 @@ impl Found {
             Found::All(diagnostics) | Found::Unread(diagnostics) => diagnostics[0].message.clone(),
         }
     }
+}
+
+/// Work out the constants of `desc`'s file, whose code `checker` checked after the
+/// `prelude` ([`crate::comptime`]).
+fn build(
+    desc: &Descriptor,
+    checker: &mut Checker,
+    prelude: &Block,
+    blocks: &[Block],
+    all: bool,
+) -> Result<(), Found> {
+    let all_blocks: Vec<&Block> = std::iter::once(prelude).chain(blocks).collect();
+    crate::comptime::build(checker, &all_blocks, Some(desc.source.embed())).map_err(|e| match all {
+        true => Found::All(vec![Diagnostic::from(e)]),
+        false => Found::Message(format!("type error: {e}")),
+    })
 }
 
 fn check_world_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<(Vec<Block>, Read), Found> {
@@ -1891,6 +1953,7 @@ impl Module {
     /// export with the type the world gives it. Nothing runs yet.
     pub fn check(desc: &Descriptor) -> Result<Module, String> {
         let checked = check_world(desc).map_err(|e| desc.source.locate(e))?;
+        let built = checked.checker.built.clone();
         let programs = checked.blocks;
         let exports = desc
             .exports
@@ -1899,6 +1962,7 @@ impl Module {
             .collect();
         let mut interp = Interp::default();
         interp.max_steps = u64::MAX;
+        interp.set_constants(built);
         Ok(Module {
             interp,
             programs,

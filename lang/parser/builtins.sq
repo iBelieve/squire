@@ -44,6 +44,7 @@ let BUILTINS = [
     Builtin { name: "push_str", is_method: true, usage: "b.push_str(s)", rule: .Fixed { takes: [("the Bytes", .Bytes), ("the string", .Str)], gives: .Nil } },
     Builtin { name: "push_bytes", is_method: true, usage: "b.push_bytes(more)", rule: .Fixed { takes: [("the Bytes", .Bytes), ("the Bytes to add", .Bytes)], gives: .Nil } },
     Builtin { name: "pop", is_method: true, usage: "xs.pop()", rule: .By(pops) },
+    Builtin { name: "pop_first", is_method: true, usage: "xs.pop_first()", rule: .By(pops) },
     Builtin { name: "list", is_method: false, usage: "list(x)", rule: .By(to_list_of) },
     Builtin { name: "int", is_method: false, usage: "int(x)", rule: .By(to_int) },
     Builtin { name: "float", is_method: false, usage: "float(x)", rule: .By(to_float) },
@@ -57,6 +58,8 @@ let BUILTINS = [
     Builtin { name: "slice", is_method: true, usage: "xs.slice(start: a, end: b)", rule: .By(part_of) },
     Builtin { name: "assert", is_method: false, usage: "assert(ok: Bool, why: Str)", rule: .Fixed { takes: [("the condition", .Bool), ("the message", .Str)], gives: .Nil } },
     Builtin { name: "todo", is_method: false, usage: "todo()", rule: .By(not_written) },
+    Builtin { name: "embed_bytes", is_method: false, usage: "embed_bytes(path)", rule: .By(embeds_bytes) },
+    Builtin { name: "embed_text", is_method: false, usage: "embed_text(path)", rule: .By(embeds_text) },
     Builtin { name: "yield_now", is_method: false, usage: "yield_now()", rule: .By(yields_now) },
     Builtin { name: "at_once", is_method: false, usage: "at_once(fs)", rule: .By(runs_at_once) },
     Builtin { name: "__written", is_method: false, usage: "__written(w)", rule: .By(writer_runs) },
@@ -78,6 +81,8 @@ let BUILTINS = [
     Builtin { name: "wrapping_mul", is_method: true, usage: "a.wrapping_mul(b)", rule: .By(wraps) },
     Builtin { name: "hex", is_method: true, usage: "x.hex()", rule: .By(to_hex) },
     Builtin { name: "hash", is_method: true, usage: "x.hash()", rule: .By(hashes) },
+    Builtin { name: "__key_order", is_method: true, usage: "x.__key_order(y)", rule: .By(orders_keys) },
+    Builtin { name: "__graft", is_method: false, usage: "__graft(tree, path, number)", rule: .By(grafts) },
     Builtin { name: "bytes", is_method: false, usage: "bytes(x)", rule: .By(to_bytes) },
     Builtin { name: "utf8", is_method: true, usage: "b.utf8()", rule: .Fixed { takes: [("the argument", .Bytes)], gives: option(.Str) } },
     Builtin { name: "u16_be", is_method: true, usage: "b.u16_be(at)", rule: .Fixed { takes: [("the Bytes", .Bytes), ("where to read", INT)], gives: .Integer(.U16) } },
@@ -120,9 +125,30 @@ pub fn Builtin.item(self) -> Option<Int> { match self.name { "push" => Some(1), 
 pub fn Builtin.arity_as_value(self) -> Option<Int> {
     match self.name {
         _ if self.is_method || self.is_internal() => None,
-        "drop" | "assert" | "todo" | "yield_now" | "at_once" => None,
+        "drop" | "assert" | "todo" | "yield_now" | "at_once" | "embed_bytes" | "embed_text" => None,
         "min" | "max" => Some(2),
         _ => Some(1),
+    }
+}
+
+/// What a call of a built-in function does, besides giving a result or failing. The
+/// prover's is `Does` in lang/src/builtins.rs.
+pub enum Does {
+    Nothing,
+    /// It changes its first argument, and puts the others in it.
+    Changes,
+    /// It calls the functions in its first argument.
+    Runs,
+    /// More: it prints, or lets other code run.
+    More,
+}
+
+pub fn Builtin.does(self) -> Does {
+    match self.name {
+        "push" | "insert" | "push_str" | "push_bytes" | "pop" | "pop_first" | "__graft" | "set_be" | "set_le" | "set_bytes" => .Changes,
+        "at_once" => .Runs,
+        "print" | "yield_now" | "__written" | "__stop" => .More,
+        _ => .Nothing,
     }
 }
 
@@ -297,6 +323,23 @@ fn part_of(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
     }
 }
 
+fn embeds_bytes(checker: Checker, args: List<Ty>) -> Result<Ty, Str> { embeds(checker, args, "embed_bytes", made: .Bytes) }
+
+fn embeds_text(checker: Checker, args: List<Ty>) -> Result<Ty, Str> { embeds(checker, args, "embed_text", made: .Str) }
+
+/// The rule of `embed_bytes` and `embed_text`, named `name`, which give a `made`: a
+/// file is read as the program is built, so only a const can.
+fn embeds(checker: Checker, args: List<Ty>, name: Str, made: Ty) -> Result<Ty, Str> {
+    if !checker.in_const {
+        return Err("{name} reads a file as the program is built, so it goes in a const: const DATA = {name}(\"data.bin\")")
+    }
+    if args.len() != 1 {
+        return Err("takes the file's path, not {args.len()} arguments")
+    }
+    checker.want(found: args[0], expected: .Str, "the path")?
+    Ok(made)
+}
+
 fn not_written(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
     if args.len() > 1 {
         return Err("takes a note or nothing, not {args.len()} arguments")
@@ -397,6 +440,27 @@ fn hashes(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
     Ok(INT)
 }
 
+fn orders_keys(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
+    if !checker.in_prelude {
+        return Err("a Map's method is its own: compare with ==, or < on numbers and strings")
+    }
+    arity(args, 2)?
+    checker.want(found: args[1], expected: args[0], "the other key")?
+    checker.require(args[0], .Hash)?
+    Ok(INT)
+}
+
+fn grafts(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
+    if !checker.in_prelude {
+        return Err("a Map's tree is its own")
+    }
+    arity(args, 3)?
+    checker.want(found: args[0], expected: .List(INT), "the tree")?
+    checker.want(found: args[1], expected: INT, "the path")?
+    checker.want(found: args[2], expected: INT, "the number")?
+    Ok(.Nil)
+}
+
 fn to_bytes(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
     arity(args, 1)?
     let known = checker.resolve(args[0])
@@ -458,7 +522,7 @@ test "built-in functions of lists and Bytes" {
     assert_eq(given("len", [INT]), "takes a list, Bytes or range, not Int")
     assert_eq((given("push", [ints, INT]), given("push", [.Bytes, .Integer(.U8)])), ("Nil", "Nil"))
     assert_eq(given("push", [ints, .Str]), "the list should be List<Str>, not List<Int>")
-    assert_eq((given("insert", [ints, INT, INT]), given("pop", [ints]), given("pop", [.Bytes])), ("Nil", "Int", "U8"))
+    assert_eq((given("insert", [ints, INT, INT]), given("pop", [ints]), given("pop_first", [.Bytes])), ("Nil", "Int", "U8"))
     let lists = [Ty.Range, .Bytes, .Str, ints, INT].iter().map(fn(ty) { given("list", [ty]) }).to_list()
     assert_eq(lists, ["List<Int>", "List<U8>", "List<Char>", "List<Int>", "takes a range, string or list, not Int"])
     assert_eq((given("slice", [ints, INT, INT]), given("slice", [.Str, INT, INT]) == STR_UNITS), ("List<Int>", true))
@@ -502,6 +566,17 @@ test "built-in functions that wait" {
     checker.in_prelude = true
     let parts = ["__written", "__item", "__outcome", "__stop"].iter()
     assert_eq(parts.map(fn(name) { taken(checker, name, [.Writer]) }).to_list(), ["Bool", "_", "Result<Nil, _>", "Nil"])
+}
+
+test "built-in functions of the prelude's Map" {
+    let tree = Ty.List(INT)
+    assert_eq(given("__key_order", [.Str, .Str]), "a Map's method is its own: compare with ==, or < on numbers and strings")
+    assert_eq(given("__graft", [tree, INT, INT]), "a Map's tree is its own")
+    let checker = Checker.new()
+    checker.in_prelude = true
+    assert_eq((taken(checker, "__key_order", [.Str, .Str]), taken(checker, "__graft", [tree, INT, INT])), ("Int", "Nil"))
+    assert_eq(taken(checker, "__key_order", [.Str, INT]), "the other key should be Str, not Int")
+    assert_eq(taken(checker, "__key_order", [.Float, .Float]).starts_with("Float does not"), true)
 }
 
 test "unknown arguments" {

@@ -14,16 +14,15 @@
 //! Signatures are the source's own text, up to a function's body, so they
 //! have all that is written there: names, defaults, `own`, bounds. With the
 //! checker that checked the code, each function also says what nobody writes
-//! down: whether it is pure ([`crate::purity`]), and whether it suspends.
+//! down: whether it is pure (`lang/parser/purity.sq`), and whether it suspends.
 
 use crate::ast::{Block, Stmt, StmtKind, TraitDef, TypeBody};
-use crate::check::Checker;
+use crate::check::{Checker, Purity};
 use crate::diag::json_str;
 use crate::export::{Interface, Kind};
 use crate::lexer::{Pos, Tok, lex};
 use crate::module::{Header, Use};
 use crate::package::{AllFaked, Source, Wrong};
-use crate::purity::{Pass, Purity};
 use crate::types::Ty;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -110,7 +109,6 @@ pub fn of(source: &Source, module: Option<&str>, checker: Option<&Checker>) -> R
         source,
         lines: read.text.lines().collect(),
         checker,
-        pass: checker.map(Pass::new),
     };
     // The root's own path, unless another file is asked about.
     let path = module.unwrap_or(source.path());
@@ -156,7 +154,11 @@ pub fn of(source: &Source, module: Option<&str>, checker: Option<&Checker>) -> R
 /// A `use` line for each interface of `one`.
 fn use_lines(one: &Use) -> impl Iterator<Item = String> {
     one.interfaces.iter().map(|(name, alias)| {
-        let mut line = String::from(if one.optional { "use optional " } else { "use " });
+        let mut line = String::from(match (one.optional, one.every) {
+            (true, _) => "use optional ",
+            (_, true) => "use every ",
+            _ => "use ",
+        });
         line.push_str(&interface(one, name, alias.as_deref()));
         if let Some(id) = &one.external_id {
             line.push_str(&format!(" for {}", json_str(id)));
@@ -183,7 +185,6 @@ struct Writer<'a> {
     /// Every file's text, by line.
     lines: Vec<&'a str>,
     checker: Option<&'a Checker>,
-    pass: Option<Pass<'a>>,
 }
 
 impl Writer<'_> {
@@ -350,7 +351,12 @@ impl Writer<'_> {
             StmtKind::Trait(def) => ("trait", self.dedented(def.pos, &without_defaults(def))),
             StmtKind::Impl(def) => ("impl", self.dedented(def.pos, header(&def.source))),
             StmtKind::Let(name, _, _, mutable) if &**name != "_" => {
-                (if mutable.0 { "var" } else { "let" }, self.variable(stmt, name))
+                let kind = match (stmt.comptime, mutable.0) {
+                    (true, _) => "const",
+                    (false, true) => "var",
+                    (false, false) => "let",
+                };
+                (kind, self.variable(stmt, name))
             }
             _ => return None,
         };
@@ -401,7 +407,7 @@ impl Writer<'_> {
         // a trait's methods do is not known here.
         let mut bounds = scheme.bounds.iter().flat_map(|traits| traits.iter());
         let open = self.source.is_library() && bounds.any(|name| checker.traits().contains_key(name));
-        let purity = match self.pass.as_mut()?.function(name) {
+        let purity = match checker.purity(name) {
             Purity::Pure if open => Purity::IfPassed,
             purity => purity,
         };
@@ -689,7 +695,7 @@ mod tests {
     use std::path::Path;
 
     fn text(source: &Source, module: Option<&str>) -> String {
-        let checked = checked_program(source).unwrap_or_else(|e| panic!("{e:?}"));
+        let checked = checked_program(source, false).unwrap_or_else(|e| panic!("{e:?}"));
         let api = of(source, module, Some(&checked.checker));
         api.unwrap_or_else(|e| panic!("{}", e.message())).text()
     }
@@ -728,12 +734,12 @@ fn say(
 ) {
     print("{shown(s)}{after}")
 }
-let small = 2
-let sizes = [
+const small = 2
+const sizes = [
     1.0,
     2.0,
 ]
-let pair: (
+const pair: (
     Int,
     Str,
 ) = (1, "=")
@@ -777,11 +783,11 @@ fn say(
     after: Str = "}}",
 )
 
-let small = 2
+const small = 2
 
-let sizes: List<Float>
+const sizes: List<Float>
 
-let pair: (
+const pair: (
     Int,
     Str,
 )
@@ -973,7 +979,7 @@ interface Archive {
 "#;
         let source = Source::from(source);
         let wit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wit");
-        let checked = crate::wit::checked_file(&source, &wit).unwrap();
+        let checked = crate::wit::checked_file(&source, &wit, false).unwrap();
         let checked = checked.unwrap_or_else(|e| panic!("{e:?}"));
         let api = of(&source, None, Some(&checked.checker)).unwrap_or_else(|e| panic!("{}", e.message()));
         let want = "package acme:notes@0.1.0\n\ninterface Archive {\n    fn keep(text: Str)\n\n    async fn wait(text: Str)\n}\n";
@@ -992,7 +998,7 @@ interface Archive {
             ("lib.sq", "pub use @/m/{Url as Link, Loud, table}\n"),
             (
                 "m.sq",
-                "pub record Url { n: Int }\npub fn Url.parse(n: Int) -> Url { Url { n: n } }\npub trait Loud { fn loud(self) -> Int }\nimpl Loud for Url { fn loud(self) -> Int { self.n } }\npub let table = [\n    Url { n: 1 },\n]\n",
+                "pub record Url { n: Int }\npub fn Url.parse(n: Int) -> Url { Url { n: n } }\npub trait Loud { fn loud(self) -> Int }\nimpl Loud for Url { fn loud(self) -> Int { self.n } }\npub const table = [\n    Url { n: 1 },\n]\n",
             ),
         ] {
             std::fs::write(dir.join(name), text).unwrap();
@@ -1004,7 +1010,7 @@ interface Archive {
             "/// Here it is called `Link`.\npub record Url { n: Int }\n",
             "/// Here it is called `Link.parse`.\npub fn Url.parse(n: Int) -> Url // pure\n",
             "/// Here `Url` is called `Link`.\nimpl Loud for Url\n",
-            "\npub let table: List<Url>\n",
+            "\npub const table: List<Url>\n",
         ] {
             assert!(shown.contains(part), "{part} is not in {shown}");
         }
@@ -1018,7 +1024,7 @@ interface Archive {
     #[test]
     fn it_prints_as_json() {
         let source = Source::from("/// One \"more\".\nfn f(n: Int) -> Int { n + 1 }\n");
-        let checked = checked_program(&source).unwrap_or_else(|e| panic!("{e:?}"));
+        let checked = checked_program(&source, false).unwrap_or_else(|e| panic!("{e:?}"));
         let api = of(&source, None, Some(&checked.checker)).unwrap_or_else(|e| panic!("{}", e.message()));
         assert_eq!(
             api.json("a.sq", 0),

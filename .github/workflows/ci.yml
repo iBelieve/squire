@@ -99,7 +99,8 @@ jobs:
         # The tests of disks and file systems check them with e2fsprogs and
         # fdisk (on the runner), mtools and dosfstools, and those of
         # lib/sqlite with the real SQLite. Those of lib/ext4 also mount disks
-        # with Linux, through sudo.
+        # with Linux, and those of the network stack talk to Linux's, through
+        # sudo.
         env:
           SQUIRE_REQUIRE_JUDGES: 1
         run: >
@@ -248,8 +249,9 @@ jobs:
       # the shared JavaScript engine and the components it precompiles),
       # each kept with a key of what it was compiled from: what did not
       # change since the last run on master is not compiled again (a
-      # minute or more of the boot image's build). Both profiles build the
-      # same boot image; only the release job on master saves it. Keyed by
+      # minute or more of the boot image's build). Only the release job on
+      # master saves it: the debug job's image has the same compiler and
+      # engine, and compiles its own components. Keyed by
       # Cargo.lock too: mkimage's key names Wasmtime's version, which stays
       # the same across the fork's tags (squire-52.0.1, -2), whose code
       # can differ.

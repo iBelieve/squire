@@ -39,7 +39,14 @@ pub record Superblock {
     spare_blocks: Int,
     /// Which groups start with a copy of the superblock and descriptors.
     copies: Copies,
-}
+} where block_size >= 1024 && block_size <= 32768 && block_size % 1024 == 0 &&
+    inode_size >= 128 && inode_size <= block_size &&
+    descriptor_size >= 32 && descriptor_size <= block_size &&
+    first_block >= 0 && first_block <= 1 && blocks > first_block &&
+    blocks_per_group > 0 && blocks_per_group <= block_size * 8 &&
+    inodes_per_group > 0 && inodes_per_group <= block_size * 8 &&
+    inodes == groups_of(blocks: blocks - first_block, per_group: blocks_per_group) * inodes_per_group &&
+    groups_together > 0
 
 /// Groups: all of them; the first, the second, and those whose number is a
 /// power of 3, 5 or 7; or the first and these two (0 for none).
@@ -50,8 +57,8 @@ pub enum Copies {
 }
 
 /// Where the superblock is, and its size, in bytes.
-pub let START = 1024
-pub let SIZE = 1024
+pub const START = 1024
+pub const SIZE = 1024
 
 /// The superblock on the disk: the fields this uses.
 record OnDisk le {
@@ -96,23 +103,23 @@ record OnDisk le {
 }
 
 /// Where its checksum is, which is of all before it.
-let SUM_AT = 0x3fc
-let CRC32C = u8(1)
+const SUM_AT = 0x3fc
+const CRC32C = u8(1)
 
-let MAGIC = u16(0xef53)
+const MAGIC = u16(0xef53)
 
 /// Features a program has to know to read the disk ("incompat"): those this
 /// one needs or can read, then the names of those it cannot. Others only
 /// matter for writing, or can be ignored.
-let FILE_TYPES = u32(0x2)
-let EXTENTS = u32(0x40)
-let WIDE = u32(0x80)
-let FLEXIBLE_GROUPS = u32(0x200)
-let CHECKSUM_SEED = u32(0x2000)
-let LARGE_FOLDERS = u32(0x4000)
-let KNOWN = FILE_TYPES | EXTENTS | WIDE | FLEXIBLE_GROUPS | CHECKSUM_SEED | LARGE_FOLDERS
+const FILE_TYPES = u32(0x2)
+const EXTENTS = u32(0x40)
+const WIDE = u32(0x80)
+const FLEXIBLE_GROUPS = u32(0x200)
+const CHECKSUM_SEED = u32(0x2000)
+const LARGE_FOLDERS = u32(0x4000)
+const KNOWN = FILE_TYPES | EXTENTS | WIDE | FLEXIBLE_GROUPS | CHECKSUM_SEED | LARGE_FOLDERS
 
-let REFUSED = [
+const REFUSED = [
     (u32(0x1), "compression"),
     (u32(0x4), "changes in its journal that are not replayed"),
     (u32(0x8), "only a journal, for another disk"),
@@ -125,26 +132,26 @@ let REFUSED = [
 ]
 
 /// What a journal that is not replayed sets in `incompat`.
-let RECOVER = u32(0x4)
+const RECOVER = u32(0x4)
 
 /// Features in `compat`: a journal, and copies of the superblock in only two
 /// groups.
-let JOURNAL = u32(0x4)
-let TWO_COPIES = u32(0x200)
+const JOURNAL = u32(0x4)
+const TWO_COPIES = u32(0x200)
 
 /// Features one has to know to write to the disk ("ro_compat"): copies of
 /// the superblock in some groups only, files of 2 GiB and more, files of
 /// 2 TiB and more, folders of any number of folders, larger inodes,
 /// checksums (checksum.sq), and a file with something in it that lists files
 /// to remove (orphans.sq).
-let FEW_COPIES = u32(0x1)
-let LARGE_FILES = u32(0x2)
-let HUGE_FILES = u32(0x8)
-let CHECKSUMS = u32(0x400)
-let WRITES = FEW_COPIES | LARGE_FILES | HUGE_FILES | u32(0x20) | u32(0x40) | CHECKSUMS | PRESENT
+const FEW_COPIES = u32(0x1)
+const LARGE_FILES = u32(0x2)
+const HUGE_FILES = u32(0x8)
+const CHECKSUMS = u32(0x400)
+const WRITES = FEW_COPIES | LARGE_FILES | HUGE_FILES | u32(0x20) | u32(0x40) | CHECKSUMS | PRESENT
 
 /// The state of a file system found to have errors.
-let ERRORS = u16(0x2)
+const ERRORS = u16(0x2)
 
 /// The superblock of the file system on `disk`, or why this cannot read it,
 /// or write to it if it is to be `written`. One that is may have changes in
@@ -179,20 +186,49 @@ pub fn Superblock.read<D: Disk>(disk: D, written: Bool) -> Result<Superblock, St
         raw.check_writable()?
     }
 
+    raw.superblock(size, sound)
+}
+
+/// What this says, if the sizes and counts fit each other and a disk of
+/// `disk_size` bytes, so that all that is worked out from them is on it.
+fn OnDisk.superblock(self, disk_size: Int, sound: Bool) -> Result<Superblock, Str> {
+    let raw = self
     if raw.block_shift > 5 {
         return Err("the file system's blocks are larger than 32 KiB")
     }
     let block_size = 1024 << raw.block_shift
     let wide = raw.incompat & WIDE != 0
-    let superblock = Superblock {
+    let blocks = int(raw.blocks_low) + if wide { int(raw.blocks_high) << 32 } else { 0 }
+    let first_block = int(raw.first_block)
+    let blocks_per_group = int(raw.blocks_per_group)
+    let inodes_per_group = int(raw.inodes_per_group)
+    let inode_size = int(raw.inode_size)
+    let descriptor_size = if wide { int(raw.descriptor_size) } else { 32 }
+    let sizes_fit = is_size(n: inode_size, least: 128, most: block_size) && is_size(n: descriptor_size, least: 32, most: block_size)
+    let counts_fit = first_block == (if block_size == 1024 { 1 } else { 0 }) && blocks > first_block &&
+        in_group(count: blocks_per_group, most: block_size * 8) &&
+        in_group(count: inodes_per_group, most: block_size * 8)
+    if !sizes_fit || !counts_fit {
+        return damaged_superblock()
+    }
+    // First, as the sums below are only sure to fit for a disk there can be.
+    if blocks > disk_size / block_size {
+        return Err("the file system is larger than its disk")
+    }
+    let inodes = int(raw.inodes)
+    if inodes != groups_of(blocks: blocks - first_block, per_group: blocks_per_group) * inodes_per_group {
+        return damaged_superblock()
+    }
+    let has_checksums = raw.read_only & CHECKSUMS != 0
+    Ok(Superblock {
         block_size: block_size,
-        blocks: int(raw.blocks_low) + if wide { int(raw.blocks_high) << 32 } else { 0 },
-        first_block: int(raw.first_block),
-        blocks_per_group: int(raw.blocks_per_group),
-        inodes: int(raw.inodes),
-        inodes_per_group: int(raw.inodes_per_group),
-        inode_size: int(raw.inode_size),
-        descriptor_size: if wide { int(raw.descriptor_size) } else { 32 },
+        blocks: blocks,
+        first_block: first_block,
+        blocks_per_group: blocks_per_group,
+        inodes: inodes,
+        inodes_per_group: inodes_per_group,
+        inode_size: inode_size,
+        descriptor_size: descriptor_size,
         uuid: raw.uuid,
         label: label(raw.label),
         journal: int(raw.journal),
@@ -212,9 +248,7 @@ pub fn Superblock.read<D: Disk>(disk: D, written: Bool) -> Result<Superblock, St
         groups_together: if raw.incompat & FLEXIBLE_GROUPS != 0 { 1 << min(int(raw.group_shift), 31) } else { 1 },
         spare_blocks: int(raw.spare_blocks),
         copies: raw.copies(),
-    }
-    superblock.check(size)?
-    Ok(superblock)
+    })
 }
 
 /// The orphan file, if there can be something in it.
@@ -267,7 +301,10 @@ fn is_sound(raw: Bytes) -> Bool {
 /// Say in `raw`, which has a superblock from byte `at` on, whether the
 /// journal has changes to replay. All that goes to the disk comes through
 /// here, so this gives it its checksum too.
-pub fn recovering(own raw: Bytes, at: Int, yes: Bool) -> Bytes {
+pub fn recovering(own raw: Bytes, at: Int, yes: Bool) -> Bytes
+    requires at >= 0 && at + SIZE <= raw.len()
+    ensures result.len() == old(raw.len())
+{
     let features = raw.u32_le(at + 0x60)
     raw.set_le(at + 0x60, if yes { features | RECOVER } else { features & !RECOVER })
     if raw.u32_le(at + 0x64) & CHECKSUMS != 0 {
@@ -291,30 +328,6 @@ fn check_features(features: U32) -> Result<Nil, Str> {
     Ok(nil)
 }
 
-/// Fail unless the sizes and counts fit each other and a disk of
-/// `disk_size` bytes, so that all that is worked out from them is on it.
-fn Superblock.check(self, disk_size: Int) -> Result<Nil, Str> {
-    let first_block = if self.block_size == 1024 { 1 } else { 0 }
-    let most_per_group = self.block_size * 8
-    let sizes_fit = is_power_of_2(self.inode_size) && self.inode_size >= 128 &&
-        self.inode_size <= self.block_size && is_power_of_2(self.descriptor_size) &&
-        self.descriptor_size >= 32 && self.descriptor_size <= self.block_size
-    let counts_fit = self.first_block == first_block && self.blocks > first_block &&
-        in_group(count: self.blocks_per_group, most: most_per_group) &&
-        in_group(count: self.inodes_per_group, most: most_per_group)
-    if !sizes_fit || !counts_fit {
-        return damaged_superblock()
-    }
-    // First, as the sums below are only sure to fit for a disk there can be.
-    if self.blocks > disk_size / self.block_size {
-        return Err("the file system is larger than its disk")
-    }
-    if self.inodes != self.groups() * self.inodes_per_group {
-        return damaged_superblock()
-    }
-    Ok(nil)
-}
-
 pub fn has_errors<T>() -> Result<T, Str> {
     Err("the file system has errors to repair, with e2fsck, before it can be written to")
 }
@@ -325,12 +338,23 @@ pub fn damaged_superblock<T>() -> Result<T, Str> {
 
 /// The block that has the superblock, and where in it.
 pub fn Superblock.place(self) -> (Int, Int) {
-    (START / self.block_size, START % self.block_size)
+    place_of_start(self.block_size)
+}
+
+/// The same for blocks of `size` bytes: only the smallest ones end before it.
+pub fn place_of_start(size: Int) -> (Int, Int)
+    requires size >= 1024
+{
+    if size > START { (0, START) } else { (1, 0) }
 }
 
 /// How many block groups there are: the last may be smaller.
 pub fn Superblock.groups(self) -> Int {
-    (self.blocks - self.first_block + self.blocks_per_group - 1) / self.blocks_per_group
+    groups_of(blocks: self.blocks - self.first_block, per_group: self.blocks_per_group)
+}
+
+fn groups_of(blocks: Int, per_group: Int) -> Int {
+    (blocks + per_group - 1) / per_group
 }
 
 /// Whether group `number` starts with a copy of the superblock and the
@@ -355,8 +379,9 @@ fn in_group(count: Int, most: Int) -> Bool {
     count > 0 && count <= most
 }
 
-fn is_power_of_2(n: Int) -> Bool {
-    n > 0 && n & (n - 1) == 0
+/// Whether `n` is a power of 2 from `least` to `most`.
+fn is_size(n: Int, least: Int, most: Int) -> Bool {
+    n >= least && n <= most && n & (n - 1) == 0
 }
 
 /// The text in `field`, up to its first zero byte: none if it is not text.
@@ -409,20 +434,32 @@ fn small() -> Superblock {
 }
 
 test "a superblock whose numbers do not fit is refused" {
-    let good = small()
+    let good = OnDisk {
+        blocks_low: 9000,
+        first_block: 1,
+        blocks_per_group: 8192,
+        inodes: 256,
+        inodes_per_group: 128,
+        inode_size: 256,
+        ..OnDisk.from_bytes(bytes(SIZE), 0)?
+    }
     let disk = 9000 * 1024
-    assert_eq(good.groups(), 2)
-    assert_eq(good.check(disk), Ok(nil))
-    assert_eq(good.check(disk - 1), Err("the file system is larger than its disk"))
+    assert_eq(good.superblock(disk, sound: true)?.groups(), 2)
+    assert_eq(good.superblock(disk - 1, sound: true), Err("the file system is larger than its disk"))
+    assert_eq(
+        OnDisk { block_shift: 6, ..good }.superblock(disk, sound: true),
+        Err("the file system's blocks are larger than 32 KiB"),
+    )
     for bad in [
-        Superblock { inodes: 255, ..good },
-        Superblock { inode_size: 200, ..good },
-        Superblock { descriptor_size: 16, ..good },
-        Superblock { first_block: 0, ..good },
-        Superblock { blocks_per_group: 0, ..good },
-        Superblock { inodes_per_group: 8193, ..good },
+        OnDisk { inodes: 255, ..good },
+        OnDisk { inode_size: 200, ..good },
+        OnDisk { inode_size: 64, ..good },
+        OnDisk { incompat: WIDE, descriptor_size: 16, ..good },
+        OnDisk { first_block: 0, ..good },
+        OnDisk { blocks_per_group: 0, ..good },
+        OnDisk { inodes_per_group: 8193, ..good },
     ] {
-        assert_eq(bad.check(disk), damaged_superblock())
+        assert_eq(bad.superblock(disk, sound: true), damaged_superblock())
     }
 }
 

@@ -2,10 +2,9 @@
 
 use crate::ast::{Block, Expr, StmtKind};
 use crate::builtins::{BUILTINS, is_internal};
-use crate::check::{Body, Checked, Checker, Kind, Shown};
+use crate::check::{Body, Checked, Checker, Kind, Purity, Shown};
 use crate::interp::{Interp, is_place};
 use crate::parser::parse;
-use crate::purity::{Pass, Purity};
 use crate::value::Value;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -284,14 +283,17 @@ impl Session {
                 .chain(COMMANDS.iter().map(|line| line.to_string()))
                 .collect(),
             "defs" => {
-                let mut pass = Pass::new(&self.checker);
                 let mut lines: Vec<String> = self
                     .checker
                     .globals()
                     .iter()
                     .filter(|(name, _)| !self.prelude.contains(*name))
                     .map(|(name, global)| match global.kind {
-                        Kind::Fn => format!("{name} : {}, {}", global.scheme, pass.function(name).brief()),
+                        Kind::Fn => format!(
+                            "{name} : {}, {}",
+                            global.scheme,
+                            self.checker.purity(name).brief()
+                        ),
                         _ => format!("{name} : {}", global.scheme),
                     })
                     .collect();
@@ -350,7 +352,7 @@ impl Session {
                 }
             }
             "type" if self.is_fn(arg) => {
-                let purity = Pass::new(&self.checker).function(&arg.into());
+                let purity = self.checker.purity(arg);
                 let why = match &purity {
                     Purity::Not(why) => format!(": it {why}"),
                     _ => String::new(),
@@ -411,7 +413,6 @@ impl Session {
     /// The type of each function `program` defines or names, with whether it
     /// is pure: `fn(Int) -> Int, pure`.
     fn add_purity(&self, program: &Block, shown: &mut [Shown]) {
-        let mut pass = Pass::new(&self.checker);
         for (stmt, shown) in program.stmts.iter().zip(shown) {
             let (name, ty) = match (&stmt.kind, shown) {
                 (StmtKind::Fn(_), Shown::Defined(defined)) => {
@@ -424,7 +425,7 @@ impl Session {
                 },
                 _ => continue,
             };
-            let purity = pass.function(name);
+            let purity = self.checker.purity(name);
             ty.push_str(", ");
             ty.push_str(purity.brief());
         }

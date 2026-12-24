@@ -13,6 +13,7 @@ use super::ints;
 use super::{Compiler, Constant, Lowered, reference, rt};
 use crate::ast::BinOp;
 use crate::types::{Ty, Width};
+use crate::value::Floats;
 use wasm_encoder::{BlockType, HeapType, Instruction as I, MemArg, MemArgTarget, ValType};
 
 type Gen = Result<(), String>;
@@ -114,8 +115,26 @@ pub fn hash(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     f.hash(c, &tys[0])
 }
 
+pub fn key_order(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    f.compare(c, &tys[0], Floats::Placed)?;
+    f.emit(I::I64ExtendI32S);
+    Ok(())
+}
+
+pub fn graft(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    f.emit(I::Call(rt::func::graft));
+    f.emit(I::I32Const(0));
+    Ok(())
+}
+
 /// `todo()` or `todo(note)`: fail, as code not written yet. Nothing
 /// after it runs, so the stack holds whatever its type is.
+/// `embed_bytes` and `embed_text` run only in a const, whose value the
+/// build worked out: no code calls them.
+pub fn embedded(_: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    Err("embed_bytes and embed_text run only as the program is built, in a const".into())
+}
+
 pub fn todo(f: &mut FnGen, _: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     if tys.is_empty() {
         f.emit(I::RefNull(HeapType::Concrete(rt::ty::bytes)));
@@ -268,6 +287,18 @@ pub fn pop(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
         }
         Ty::Bytes => f.emit(I::Call(rt::func::bytes_pop)),
         _ => return Err(bad("pop", tys)),
+    }
+    Ok(())
+}
+
+pub fn pop_first(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    match &tys[0] {
+        list @ Ty::List(_) => {
+            let pop_first = helpers::list_pop_first(c, list);
+            f.emit(I::Call(pop_first));
+        }
+        Ty::Bytes => f.emit(I::Call(rt::func::bytes_pop_first)),
+        _ => return Err(bad("pop_first", tys)),
     }
     Ok(())
 }

@@ -26,6 +26,10 @@ error: set_be: 2 bytes at 0 are not within the 1 there are
 ---
 error: set_le: 1 bytes at 4 are not within the 3 there are
 ---
+104 bytes([0xc3, 0xa9, 0x6c, 0x6c, 0x6f]) 5 héllo
+195 169 Some("llo!")
+error: pop_first: the Bytes are empty
+---
 error: pop: the Bytes are empty
 ---
 error: bytes: cannot make -1 bytes

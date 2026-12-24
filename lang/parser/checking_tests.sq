@@ -144,7 +144,7 @@ test "what a program's files ask of each other" {
     assert_eq(wrong_with([("", root), ("m", module)]), "2:23: m/P.own is private to the file it is in: mark it pub there to call it here")
     let late = "let a = go()\nfn go() -> Int {{ deep() }}\nfn deep() -> Int {{ deep_too(b) }}\nfn deep_too(n: Int) -> Int {{ if n > 0 {{ deep() }} else {{ n }} }}\nlet b = 1"
     assert_eq(wrong_with([("", ""), ("m", late)]), "101:1: m/a is set before m/b (line 105), which m/go reads: define m/b first")
-    assert_eq(wrong_with([("", ""), ("m", "let b = 1\nlet a = go()\nfn go() -> Int {{ b }}")]), "nothing")
+    assert_eq(wrong_with([("", ""), ("m", "const b = 1\nlet a = go()\nfn go() -> Int {{ b }}")]), "nothing")
     // What a call through a trait runs, by itself or in a function.
     let shows = "trait Show {{ fn show(self) -> Int }}\nimpl Show for Int {{ fn show(self) -> Int {{ self % b }} }}\nfn shown<T: Show>(x: T) -> Int {{ x.show() }}"
     assert_eq(wrong_with([("", ""), ("m", "{shows}\nlet a = shown(1)\nlet b = 10")]), "104:1: m/a is set before m/b (line 105), which Int.show reads: define m/b first")
@@ -164,6 +164,9 @@ test "a record of data has a function that reads it" {
     let calls = "record T {{}}\nrecord U {{}}\ntrait Load {{ fn load(self, s: Str) -> Bool {{ T.from_sqd(s) is Ok(_) }} }}\nimpl Load for T {{ fn load(self, s: Str) -> Bool {{ U.from_sqd(s) is Ok(_) }} }}\ntest \"t\" {{ let _ = T.from_sqd(\"\")? }}"
     let both = texts_of([("", calls)], None)?
     assert_eq((both.contains("T.from_sqd"), both.contains("U.from_sqd")), (true, true))
+    // Or it is passed on, with no call of its own.
+    let passed = "record T {{}}\nfn f(s: Str) {{\n    let read = T.from_sqd\n    let _ = read(s)\n}}"
+    assert_eq((texts_of([("", passed)], None)?.contains("T.from_sqd"), wrong_with([("", passed)])), (true, "nothing"))
     assert_eq(wrong_with(reads("record T {{}}\nfn T.from_sqd(_s: Str) -> Int {{ 1 }}")), "nothing")
 }
 
@@ -215,8 +218,61 @@ test "a name is what it stands for, in whatever module it is" {
     let ruled = "pub type Even = Int where self & 1 == 0"
     assert_eq(wrong_with([("", "use @/m/Even\nlet _x: Even = 3"), ("m", ruled)]), "2:16: 3 is not a value of Even: Even needs self & 1 == 0")
     assert_eq(wrong_with([("", "use @/m/Even as Pair\nlet _x: Pair = 3"), ("m", ruled)]), "2:16: 3 is not a value of Even: Even needs self & 1 == 0")
-    assert_eq(wrong_with([("", "use @/m/Even\nlet _x: Even = 4"), ("m", ruled)]), "nothing")
+    assert_eq(wrong_with([("", "use @/m/Even\nconst _x: Even = 4"), ("m", ruled)]), "nothing")
     // An imported function is no built-in, whatever it is called here.
     let least = "pub fn shortest(a: Str, b: Str) -> Str {{ if a.byte_len() < b.byte_len() {{ a }} else {{ b }} }}"
     assert_eq(wrong_with([("", "use @/m/shortest as min\nlet _x: Str = min(a: \"a\", b: \"bc\")\nlet _f: fn(Str, Str) -> Str = min"), ("m", least)]), "nothing")
+}
+
+/// The first thing wrong with them.
+fn first_wrong(files: List<(Str, Str)>) -> Str {
+    let found = begun().and_then(fn(session) {
+        let _ = session.read(sources(files), Set(), true, READER.join("\n")).map_err(shown)?
+        session.files(None, wants_all: false).map_err(refusal)
+    })
+    match found { Ok(_) => "nothing", Err(why) => why }
+}
+
+/// What is wrong with a program's one file, `text`: all of it, and the first.
+fn const_errors(text: Str) -> (Str, Str) { (wrong_with([("", text)]), first_wrong([("", text)])) }
+
+test "a const reads only consts, and holds data" {
+    let set_later = "which is set as the program starts, after the build: make it a const too, or work it out inside the"
+    for (text, want) in [
+        ("let L = 3\nfn g() -> Int {{ L }}\nconst A = g()", "3:1: const A reads L, through g, {set_later} const"),
+        ("var V = 3\nconst A = V", "2:1: const A reads V, {set_later} const"),
+        ("let L = 3\ncomptime assert(L == 3, \"l\")", "2:1: comptime assert reads L, {set_later} assert"),
+        ("const A = 1\nconst B = A + 1\ncomptime assert(B == 2, \"b\")", "nothing"),
+        ("const A = 2\nfn twice() -> Int {{ A * 2 }}\nconst B = twice()", "nothing"),
+        ("fn f(n: Int) -> Int {{ if n == 0 {{ 0 }} else {{ f(n - 1) }} }}\nconst A = f(3)", "nothing"),
+        ("const R = 0..3", "1:1: const R goes into the program as a value, so it holds only data, not a range: make it a list, (0..n).iter().to_list()"),
+        ("fn f() {{}}\nconst F = f", "2:1: const F goes into the program as a value, so it holds only data, not a function"),
+        ("class C {{ n: Int }}\nconst O = C {{ n: 1 }}", "2:1: const O goes into the program as a value, so it holds only data, not an object of the class C, which can change: make the const a list, and the C from it as the program runs"),
+        ("resource H {{ n: Int }}\nconst O = H {{ n: 1 }}", "2:1: const O goes into the program as a value, so it holds only data, not a resource (H)"),
+        ("enum E {{ A(fn() -> Int), B }}\nconst E0 = E.B", "2:1: const E0 goes into the program as a value, so it holds only data, not a function"),
+        ("record P {{ x: Int, xs: List<Str> }}\nconst P0 = P {{ x: 1, xs: [] }}\nconst T = (1, \"a\", Some('c'), 1.5, nil, true)", "nothing"),
+        ("record Tree {{ kids: List<Tree> }}\nconst T0 = Tree {{ kids: [] }}", "nothing"),
+        ("type Port = U16 where self != 0\nconst P: Port = 80", "nothing"),
+    ] {
+        assert_eq(const_errors(text), (want, want))
+    }
+}
+
+test "a let of data fixed before the program runs is a const" {
+    let is_const = "is data fixed before the program runs, so it is a const"
+    assert_eq(const_errors("let A = 1\nlet B = [A, 2]\nfn f() -> Int {{ B[0] }}"), ("1:1: A {is_const}: const A = ...; 2:1: B {is_const}: const B = ...", "1:1: A {is_const}: const A = ..."))
+    for text in [
+        "let N = nil", "let B = !true && false", "let F = -1.5", "let C = 'a'", "let S = \"s\"", "let O: Option<Int> = None", "let I = 1 + 2 * 3",
+        "let O = Some(1)", "const A = 1\nlet L = u8(A)", "record P {{ x: Int, y: Int = 2 }}\nlet P0 = P {{ x: 1 }}",
+        "enum S {{ R {{ w: Int }} }}\nlet S0 = S.R {{ w: 1 }}",
+    ] {
+        let (all, _) = const_errors(text)
+        assert(all.contains(is_const), "{text}: {all}")
+    }
+    for text in [
+        "var V = 1", "fn f(n: Int) -> Int {{ n }}\nlet A = f(1)", "let R = [0..3]", "class C {{ n: Int }}\nlet O = C {{ n: 1 }}",
+        "record P {{ x: Int, y: Int }}\nconst P0 = P {{ x: 1, y: 2 }}\nlet P1 = P {{ x: 2, ..P0 }}", "fn f() -> Int {{ 1 }}\nlet T = \"a{{f()}}\"",
+    ] {
+        assert_eq(const_errors(text), ("nothing", "nothing"))
+    }
 }

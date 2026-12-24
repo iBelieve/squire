@@ -65,7 +65,7 @@ fn describe(b: Bool, s: Str, n: Int) -> Str {
     "{a} {c} {d} {e}"
 }
 
-let p = Point { x: 3, y: 4 }
+const p = Point { x: 3, y: 4 }
 let q = Point { x: 10, ..p }
 print(p.x, q, p.swap(), q.show(), 7.loud(), loud_all([p, q]))
 print(area(.Dot), area(.Circle(2.0)), area(.Rect(Point { x: 2, y: 5 })))

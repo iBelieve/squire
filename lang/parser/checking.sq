@@ -8,6 +8,7 @@ use @/fakes/Import
 use @/lexer/Pos
 use @/package/{Placed, Problem, Program, Sources, code_only, forget_parsed, parsed}
 use @/program/Checked
+use @/purity/{Pure, Purity}
 use @/tree/Stmt
 use @/wire/Writer
 
@@ -45,14 +46,19 @@ pub class Session {
     checker: Checker,
     /// The last input that was right.
     var input: Option<Input>,
+    /// What is known of which functions are pure, until the next input.
+    var purity: Option<Purity>,
     /// The program that `read` read, and its files.
     var program: Option<(Program, Sources)>,
+    /// Whether its top-level `let`s of data may stay `let`s: lang/parser's, which the
+    /// seed reads, until a seed knows `const` (TODO.md).
+    var keeps_data_lets: Bool,
 }
 
-pub fn Session.new() -> Session { Session { checker: Checker.new(), input: None, program: None } }
+pub fn Session.new() -> Session { Session { checker: Checker.new(), input: None, purity: None, program: None, keeps_data_lets: false } }
 
 /// Another whose checker knows what this one's does.
-pub fn Session.fork(self) -> Session { Session { checker: self.checker.fork(), input: None, program: None } }
+pub fn Session.fork(self) -> Session { Session { checker: self.checker.fork(), input: None, purity: None, program: None, keeps_data_lets: false } }
 
 /// Parse and check code that is no file, whose first line is number `line`: all that is
 /// wrong with it is the first thing found. If it is the code made for a world's imports,
@@ -63,6 +69,7 @@ pub fn Session.code(self, source: Str, line: U32, waits: Option<List<Bool>>) -> 
     })?
     self.checker.made_lines = if waits is Some(_) { (0, NO_LINE) } else { (0, 0) }
     self.checker.import_waits = list(waits.unwrap_or([]))
+    self.checker.data_lets = true
     self.check(stmts.iter().map(fn(stmt) { Placed { file: 0, stmt, in_library: false, in_fake: false } }).to_list(), wants_all: false)
 }
 
@@ -72,6 +79,7 @@ pub fn Session.code(self, source: Str, line: U32, waits: Option<List<Bool>>) -> 
 pub fn Session.read(self, sources: Sources, world: Set<Str>, tests: Bool, reader: Str) -> Result<Writer, List<Problem>> {
     let program = parsed(sources).map_err(fn(e) { [e] })?.program(world, tests)?
     let package = match sources.packages.first() { Some(first) => Some(first.name), None => None }
+    self.keeps_data_lets = package == Some("squire:parser")
     let stmts = with_readers(program.stmts, package, reader, file: sources.files.len())
     forget_parsed()
     self.program = Some((Program { stmts: stmts?, ..program }, sources))
@@ -85,6 +93,7 @@ pub fn Session.read(self, sources: Sources, world: Set<Str>, tests: Bool, reader
 pub fn Session.files(self, world: Option<World>, wants_all: Bool) -> Result<Writer, Refusal> {
     let Some((read, sources)) = take(self.program) else { return Err(refused([])) }
     let checker = self.checker
+    checker.data_lets = self.keeps_data_lets
     checker.private = Map.from(read.private.iter().map(fn(one) { (one.name, lines_of(sources, one.file)) }))
     let Some(of) = world else { return self.check(read.stmts, wants_all) }
     let program = read.fit_fakes(of.imports).map_err(refused)?
@@ -121,17 +130,45 @@ fn Session.check(self, program: List<Placed>, wants_all: Bool) -> Result<Writer,
     let checker = self.checker
     let stmts = program.iter().map(fn(one) { one.stmt }).to_list()
     let Checked { input, shown } = checker.check(stmts, wants_all).map_err(fn(problems) { Refusal { problems, todos: checker.todos, incomplete: false } })?
-    self.input = Some(input)
-    let writer = Writer.new(solved: Some(checker))
+    let writer = Writer.new(checker: Some(checker))
     writer.defined(input, checker.known, checker.removed)
     writer.placed(program)
     writer.shown(shown)
     writer.places(checker.todos)
+    // The types in the tree's notes are solved now.
+    let purity = Purity.new(checker)
+    match purity.keepers(stmts) {
+        Ok(keepers) => writer.names(keepers),
+        Err(problem) => {
+            input.undo(checker)
+            return Err(Refusal { problems: [problem], todos: checker.todos, incomplete: false })
+        }
+    }
+    self.input = Some(input)
+    self.purity = Some(purity)
     Ok(writer)
 }
 
+/// Which functions are pure, of those defined.
+fn Session.purity(self) -> Purity {
+    if let Some(known) = self.purity {
+        return known
+    }
+    let new = Purity.new(self.checker)
+    self.purity = Some(new)
+    new
+}
+
+/// Whether the global function `name` is pure.
+pub fn Session.is_pure(self, name: Str) -> Pure { self.purity().function(name) }
+
+/// Whether the global function `name` does nothing outside its arguments, which it can
+/// change, and calls no function they hold.
+pub fn Session.stays_inside(self, name: Str) -> Bool { self.purity().stays_inside(name) }
+
 /// Forget what the last input defined.
 pub fn Session.undo(self) {
+    self.purity = None
     if let Some(input) = take(self.input) {
         input.undo(self.checker)
     }

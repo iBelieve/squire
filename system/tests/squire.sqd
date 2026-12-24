@@ -17,6 +17,34 @@ instance "todo-client" {
     run { arg milk, arg eggs }
 }
 
+// Two services that provide the same interface, each with folders of its own,
+// and a client that uses every provider there is. It has one of them trap,
+// which is not restarted.
+instance "red-drive" {
+    component: "system/tests/drive.wasm"
+}
+
+instance "blue-drive" {
+    component: "system/tests/drive.wasm"
+}
+
+instance "drive-client" {
+    component: "system/tests/drive-client.wasm"
+    link console { from: .Kernel }
+    link drive { from: .Every(["red-drive", "blue-drive"]) }
+    link drives { from: .Every(["red-drive", "blue-drive"]) }
+    run
+}
+
+// The same client, where nothing provides any.
+instance "no-drive-client" {
+    component: "system/tests/drive-client.wasm"
+    link console { from: .Kernel }
+    link drive { from: .Every([]) }
+    link drives { from: .Every([]) }
+    run
+}
+
 // A service whose calls overlap, and a client that makes several at once.
 // The service traps while two wait, and is not restarted.
 instance alarm {

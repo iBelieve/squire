@@ -22,7 +22,7 @@ pub record Partition {
     kind: PartitionKind,
     /// Its name; "" in an MBR, which has none.
     name: Str,
-}
+} where start >= 0
 
 /// What a partition is for.
 pub enum PartitionKind {
@@ -33,7 +33,7 @@ pub enum PartitionKind {
 }
 
 /// The kind of partition that holds Squire's own storage.
-pub let SQUIRE = "c4b8200c-20dc-4db0-95a6-5f16762073e8"
+pub const SQUIRE = "c4b8200c-20dc-4db0-95a6-5f16762073e8"
 
 /// One of the four partitions of an MBR, or of a table like it in an
 /// extended partition.
@@ -45,18 +45,18 @@ record MbrEntry le {
     sectors: U32 at 12
 }
 
-let MBR_ENTRIES = 446
-let MBR_MAGIC = u16(0xaa55)
+const MBR_ENTRIES = 446
+const MBR_MAGIC = u16(0xaa55)
 
 /// The kind of the partition that stands for a GPT.
-let PROTECTIVE = 0xee
+const PROTECTIVE = 0xee
 
 /// The kinds of an extended partition, which other systems use alike.
-let EXTENDED = [0x05, 0x0f, 0x85]
+const EXTENDED = [0x05, 0x0f, 0x85]
 
 /// The most tables read of the extended partitions, one for each logical
 /// partition: about as many as Linux reads.
-let MAX_TABLES = 256
+const MAX_TABLES = 256
 
 /// A GPT's header, in the disk's second sector, and again in its last.
 record Header le {
@@ -80,7 +80,7 @@ record Header le {
     entries_checksum: U32 at 88
 }
 
-let CHECKSUM_AT = 16
+const CHECKSUM_AT = 16
 
 /// A GPT's entry for one partition.
 record GptEntry le {
@@ -94,7 +94,7 @@ record GptEntry le {
 
 /// The most bytes that a GPT's entries can take here. They take 16 KiB on
 /// nearly all disks.
-let MAX_ENTRIES = 1048576
+const MAX_ENTRIES = 1048576
 
 /// The partitions of `disk`, in the order of its table. An error if it has
 /// none, or a damaged one. If only the first copy of a GPT is damaged, they
@@ -193,7 +193,10 @@ fn logical<D: Disk>(disk: D, partitions: List<Partition>) -> Result<List<Partiti
                     })
                 }
             }
-            next = table.link.map(fn(link) { outer.start + int(link.start) })
+            next = match table.link {
+                Some(link) => Some(outer.start + int(link.start)),
+                None => None,
+            }
         }
         check_overlaps(used)?
     }
@@ -215,7 +218,9 @@ record Table {
 }
 
 /// The table in sector `here` of an extended partition.
-fn read_table<D: Disk>(disk: D, here: Int) -> Result<Table, Str> {
+fn read_table<D: Disk>(disk: D, here: Int) -> Result<Table, Str>
+    requires here >= 0
+{
     let sector = read_bytes(disk, start: here * SECTOR, count: SECTOR)?
     if sector.u16_le(510) != MBR_MAGIC {
         return damaged()
@@ -253,7 +258,9 @@ fn starts_file_system(sector: Bytes) -> Bool {
 
 /// The header of the copy of `disk`'s GPT whose header is in sector `here`,
 /// or None if it is damaged.
-fn gpt_header<D: Disk>(disk: D, here: Int) -> Result<Option<Header>, Str> {
+fn gpt_header<D: Disk>(disk: D, here: Int) -> Result<Option<Header>, Str>
+    requires here >= 0
+{
     let sector = read_bytes(disk, start: here * SECTOR, count: SECTOR)?
     let header = Header.from_bytes(sector, 0)?
     if header.magic != bytes("EFI PART") || int(header.size) < 92 || int(header.size) > SECTOR {
@@ -565,12 +572,12 @@ test "other first sectors are no table" {
 }
 
 /// The size of the disk that `with_gpt` makes, in sectors.
-let SIZE = 40
+const SIZE = 40
 
 /// A disk with a GPT of two partitions. `first` changes the header of its
 /// first copy, and `second` that of the second, before their checksums are
 /// put in.
-fn with_gpt(first: fn(Header) -> Header, second: fn(Header) -> Header) -> Bytes {
+fn with_gpt(first: sync fn(Header) -> Header, second: sync fn(Header) -> Header) -> Bytes {
     var entry = bytes(128)
     entry.set_bytes(0, bytes([u8(1)]))
     entry.set_le(32, u64(5))
@@ -601,8 +608,8 @@ fn with_gpt(first: fn(Header) -> Header, second: fn(Header) -> Header) -> Bytes 
     var disk = mbr([(PROTECTIVE, 1, SIZE - 1)]) + bytes((SIZE - 1) * SECTOR)
     disk.set_bytes(2 * SECTOR, entries)
     disk.set_bytes((SIZE - 2) * SECTOR, entries)
-    disk.set_bytes(SECTOR, header_sector(await first(header)))
-    disk.set_bytes((SIZE - 1) * SECTOR, header_sector(await second(last)))
+    disk.set_bytes(SECTOR, header_sector(first(header)))
+    disk.set_bytes((SIZE - 1) * SECTOR, header_sector(second(last)))
     disk
 }
 

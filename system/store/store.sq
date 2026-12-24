@@ -3,20 +3,20 @@ use squire:clock/WallClock
 use ext4/{Disk, Inode, Volume, formatted}
 
 /// The folder all of it is in, and the file there that says what it is.
-let FORMAT = "/squire/format"
-let FORMAT_TEXT = "squire-store 2\n"
+const FORMAT = "/squire/format"
+const FORMAT_TEXT = "squire-store 2\n"
 
 /// Blobs and compile cache entries that are not all there yet.
-pub let TMP = "/squire/tmp"
+pub const TMP = "/squire/tmp"
 
 /// Files that were deleted (trash.sq).
-pub let TRASH = "/squire/trash"
+pub const TRASH = "/squire/trash"
 
 /// The most bytes of something large that are read or written at a time, so
 /// that the store's other callers do not wait long.
-pub let PART = 256 * 1024
+pub const PART = 256 * 1024
 
-let FOLDERS = [
+const FOLDERS = [
     "/squire/blobs",
     "/squire/zones/system",
     "/squire/zones/user",
@@ -72,11 +72,12 @@ pub fn Store<D>.now(self) -> Int {
 }
 
 /// Do `f`, which makes changes: all of them if it succeeds, or none. What it
-/// changes gets the time that it is now.
-pub fn Store<D>.change<T>(self, f: fn() -> Result<T, Str>) -> Result<T, Str> {
+/// changes gets the time that it is now. `f` cannot wait, as another change could begin
+/// then.
+pub fn Store<D>.change<T>(self, f: sync fn() -> Result<T, Str>) -> Result<T, Str> {
     self.recover()?
     self.volume.set_time(self.now())
-    match await f() {
+    match f() {
         Ok(value) => {
             self.unsure = true
             self.volume.commit()?

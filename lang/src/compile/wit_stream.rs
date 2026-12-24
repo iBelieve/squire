@@ -15,7 +15,7 @@
 //! it went.
 
 use super::func::FnGen;
-use super::wit::{Glue, stub};
+use super::wit::{self, Glue};
 use super::{Compiler, reference, rt};
 use crate::abi::{AbiType, Core};
 use crate::module::{MAX_PART, StreamCall, StreamNames};
@@ -37,7 +37,7 @@ pub(in crate::compile) struct Kind {
     model: Model,
 }
 
-/// The stand-ins for the component model's functions, imports later.
+/// The component model's functions, which the module imports.
 struct Model {
     new: u32,
     read: u32,
@@ -53,17 +53,9 @@ struct Model {
 
 impl Kind {
     /// Room for one whose functions come later ([`Glue::define_stream`]).
-    /// Its imports go in `imports`, each with its stand-in.
-    pub fn new(
-        c: &mut Compiler,
-        names: &StreamNames,
-        stream: &Ty,
-        imports: &mut Vec<((String, String), u32)>,
-    ) -> Kind {
+    pub fn new(c: &mut Compiler, names: &StreamNames, stream: &Ty) -> Kind {
         let mut import = |name: String, params: &[Core], results: &[Core]| {
-            let stub = stub(c, params, results);
-            imports.push(((names.module.clone(), name), stub));
-            stub
+            wit::import(c, &names.module, name, params, results)
         };
         let (func, s, e) = (&names.func, names.stream, names.future);
         let (one, two, three) = ([Core::I32], [Core::I32; 2], [Core::I32; 3]);

@@ -41,21 +41,37 @@ pub fn Tally.new(of: Aggregate, room: Room) -> Tally {
     }
 }
 
-/// Add what `row` has for it. Gives whether that is a new greatest or least.
-pub fn Tally.add(self, row: Row) -> Result<Bool, Str> {
+/// What a row was for the greatest or the least so far.
+pub enum Step {
+    /// The new one, or there is none yet.
+    Best,
+    Worse,
+    /// It is not among those that count.
+    Filtered,
+    /// The same was there before, and only counts once.
+    Again,
+}
+
+/// Add what `row` has for it.
+pub fn Tally.add(self, row: Row) -> Result<Step, Str> {
     let of = self.of
+    if let Some(filter) = of.filter {
+        if !filter.holds(row, false)? {
+            return Ok(.Filtered)
+        }
+    }
     if of.arguments.len() == 0 {
         self.count += 1
-        return Ok(false)
+        return Ok(.Worse)
     }
     let value = of.arguments[0].of(row)?
     if value.is_null() {
-        return Ok(false)
+        return Ok(if self.count == 0 { .Best } else { .Worse })
     }
     if of.distinct {
         let key = key_of([value], [of.collation])?
         if self.seen.contains(key) {
-            return Ok(false)
+            return Ok(.Again)
         }
         self.room.take(key.byte_len() + EACH * 2)?
         self.seen.insert(key)
@@ -67,7 +83,7 @@ pub fn Tally.add(self, row: Row) -> Result<Bool, Str> {
             let sign = if of.kind == .Max { 1 } else { -1 }
             if self.count == 1 || value.compare(self.best, of.collation) * sign > 0 {
                 self.best = value
-                return Ok(true)
+                return Ok(.Best)
             }
         }
         .Concat => {
@@ -89,7 +105,7 @@ pub fn Tally.add(self, row: Row) -> Result<Bool, Str> {
         }
         .Sum | .Total | .Average => self.sum(value),
     }
-    Ok(false)
+    Ok(.Worse)
 }
 
 /// The integer that `number` is, if it is small enough to be one after it

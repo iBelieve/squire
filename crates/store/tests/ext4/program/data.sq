@@ -1,7 +1,7 @@
 // The contents of the tests' files: the same as ../../common/mod.rs makes.
 
 /// FNV-1a's sum of nothing.
-pub let SUM: U64 = 0xcbf29ce484222325
+pub const SUM: U64 = 0xcbf29ce484222325
 
 /// FNV-1a's sum of what `start` is the sum of, and `data`.
 pub fn sum(start: U64, data: Bytes) -> U64 {

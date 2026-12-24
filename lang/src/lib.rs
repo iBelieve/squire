@@ -52,7 +52,7 @@
 //! is tested against.
 //!
 //! The checker also works out which functions are pure, when something asks,
-//! as the REPL does to show it with a function's type ([`purity`]).
+//! as the REPL does to show it with a function's type (`lang/parser/purity.sq`).
 //!
 //! What a package offers other code, with its signatures, is what
 //! `squire api` prints: see [`api`].
@@ -61,6 +61,10 @@
 //! `squire test` runs both ways and builds leave out: see [`testing`]. It
 //! also tries functions that have contracts with made-up arguments (see
 //! [`property`]), and says which code the tests leave too risky: see [`risk`].
+//!
+//! A contract that is sure to be true is checked only by the interpreter:
+//! compiled code leaves it out, and `squire prove` lists which. See
+//! [`prove`].
 //!
 //! A program can be a folder of files, its modules, and use libraries:
 //! see [`package`]. Its records also say what a data file (`.sqd`) holds:
@@ -72,6 +76,7 @@ pub mod ast;
 pub mod builtins;
 pub mod check;
 pub mod compile;
+pub mod comptime;
 pub mod data;
 pub mod diag;
 pub mod dupes;
@@ -84,7 +89,7 @@ pub mod module;
 pub mod package;
 pub mod parser;
 pub mod property;
-pub mod purity;
+pub mod prove;
 pub mod risk;
 pub mod rules;
 pub mod session;
@@ -162,6 +167,8 @@ impl GuestSession for SessionResource {
 #[cfg(feature = "repl")]
 export!(Lang);
 
+#[cfg(test)]
+mod purity_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

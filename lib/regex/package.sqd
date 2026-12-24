@@ -1,0 +1,2 @@
+// Regular expressions, for finding text by a pattern.
+package: "squire:regex@0.1.0"

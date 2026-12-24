@@ -91,7 +91,7 @@ fn Writer.string(self, text: Str) {
         start = at + 1
         at = escape_from(text, start)
     }
-    self.out.push(if start == 0 { text } else { text.byte_slice(start, end: text.byte_len()) })
+    self.out.push(text.byte_slice(start, end: text.byte_len()))
     self.out.push("\"")
 }
 
@@ -124,8 +124,8 @@ fn needs_escape(b: U8) -> Bool {
 /// The escape for a byte that a string cannot have as it is.
 fn escaped(b: U8) -> Str {
     match b {
-        '"' => "\\\"",
-        '\\' => "\\\\",
+        '"' => r#"\""#,
+        '\\' => r"\\",
         '\n' => "\\n",
         '\r' => "\\r",
         '\t' => "\\t",
@@ -150,20 +150,20 @@ test "a value as text for a program, and for a person" {
         ("none", .List([])),
         ("in", Json.object([("e", Json.object([]))])),
     ])
-    assert_eq(value.to_str(), "{{\"name\":\"Ada\",\"tags\":[\"a\",-1,0.5,true,null],\"none\":[],\"in\":{{\"e\":{{}}}}}}")
+    assert_eq(value.to_str(), r#"{"name":"Ada","tags":["a",-1,0.5,true,null],"none":[],"in":{"e":{}}}"#)
     assert_eq(value.to_lines(), [
         "{{",
-        "  \"name\": \"Ada\",",
-        "  \"tags\": [",
-        "    \"a\",",
+        r#"  "name": "Ada","#,
+        r#"  "tags": ["#,
+        r#"    "a","#,
         "    -1,",
         "    0.5,",
         "    true,",
         "    null",
         "  ],",
-        "  \"none\": [],",
-        "  \"in\": {{",
-        "    \"e\": {{}}",
+        r#"  "none": [],"#,
+        r#"  "in": {"#,
+        r#"    "e": {}"#,
         "  }}",
         "}}",
     ].join("\n"))
@@ -173,8 +173,8 @@ test "a value as text for a program, and for a person" {
 test "strings are written with escapes where they need them" {
     for (text, written) in [
         ("", ""),
-        ("a\"b\\c/", "a\\\"b\\\\c/"),
-        ("\n\r\t{char(8)}{char(12)}", "\\n\\r\\t\\b\\f"),
+        (r#"a"b\c/"#, r#"a\"b\\c/"#),
+        ("\n\r\t{char(8)}{char(12)}", r"\n\r\t\b\f"),
         ("{char(0)}{char(31)}{char(127)}", "\\u0000\\u001f{char(127)}"),
         ("é😀", "é😀"),
     ] {

@@ -24,7 +24,10 @@ interface Sockets {
     /// yet, after waiting for them.
     async fn current_settings() -> Result<Option<Settings>, Str>
 
-    /// A TCP connection. Dropping it closes it.
+    /// A TCP connection. Dropping it closes it. One that is quiet for 10
+    /// seconds is asked whether the peer is still there, and it ends if
+    /// nothing has been heard for 30 seconds after a question. Calls give an
+    /// error then, and when the peer resets it.
     resource TcpConnection
 
     /// Whether it is established, after waiting for it. An error if it
@@ -87,9 +90,7 @@ interface Listen {
     /// Take connections on `port`, which nothing else listens on.
     fn tcp_listen(port: U16) -> Result<Listener, Str>
 
-    /// A TCP connection from outside. Dropping it closes it. It ends when
-    /// the peer has not been heard from for 30 seconds; one that is only
-    /// quiet is asked every 10 whether it is there.
+    /// A TCP connection from outside. It ends as those of `Sockets` do.
     resource Accepted
 
     /// Who it is from: `192.0.2.1:50000`.

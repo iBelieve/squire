@@ -28,8 +28,12 @@ use @/types/{Eff, NEVER, Ty}
 /// (`yield_now`, `fetch`), for messages.
 pub record Why { at: Pos, what: Str }
 
-/// An effect parameter: the top-level function whose it is, and which.
-pub record Label { owner: Str, index: Int }
+/// Why a node must not suspend, and where the code is that asks it.
+pub record Never { why: Str, at: Pos }
+
+/// An effect parameter: the top-level function whose it is, and which, and whether it
+/// is of an Iter that the function is passed.
+pub record Label { owner: Str, index: Int, of_iter: Bool }
 
 class Node {
     var parent: Int,
@@ -39,7 +43,7 @@ class Node {
     /// The effect parameters in its class, by their places in `Effects.labels`.
     var labels: Set<Int>,
     /// Why it must not suspend, if it must not.
-    var never: Option<Str>,
+    var never: Option<Never>,
 }
 
 record Edge { from: Int, to: Int, why: Why }
@@ -100,10 +104,10 @@ pub fn Effects.fresh(self) -> Int {
 }
 
 /// A node for effect parameter `index` of the top-level function `owner`.
-pub fn Effects.labelled(self, owner: Str, index: Int) -> Int {
+pub fn Effects.labelled(self, owner: Str, index: Int, of_iter: Bool = false) -> Int {
     let n = self.fresh()
     self.nodes[n].labels.insert(self.labels.len())
-    self.labels.push(Label { owner, index })
+    self.labels.push(Label { owner, index, of_iter })
     n
 }
 
@@ -126,11 +130,12 @@ pub fn Effects.flag(self, n: Int, why: Why) {
     }
 }
 
-/// The node `n` must never suspend, because `why`.
-pub fn Effects.pin_never(self, n: Int, why: Str) {
+/// The node `n` must never suspend, because `why`: the code at
+/// `at` asks it.
+pub fn Effects.pin_never(self, n: Int, why: Str, at: Pos) {
     let root = self.nodes[self.find(n)]
     if root.never == None {
-        root.never = Some(why)
+        root.never = Some(Never { why, at })
     }
 }
 
@@ -181,7 +186,7 @@ pub fn Effects.pend(self, callee: Str, params: List<Int>, outs: List<Copied>, at
 /// Work out which classes suspend, to a fixed point: a call of a function of
 /// this input suspends if that function does (with the arguments it gets).
 /// Errors if a node that must never suspend does, with where the call that makes
-/// it is.
+/// it is, or could: if an effect parameter reaches it.
 pub fn Effects.solve(self) -> Result<Nil, (Str, Pos)> {
     var reached = self.reach()
     while self.follow_calls(reached) {
@@ -189,7 +194,12 @@ pub fn Effects.solve(self) -> Result<Nil, (Str, Pos)> {
     }
     for (i, node) in self.nodes.iter().enumerate() {
         if let (true, Some(never), Some(why)) = (node.parent == i, node.never, reached[i].why) {
-            return Err(("{never}, but it calls {why.what} (line {why.at.line}), which can suspend", why.at))
+            return Err(("{never.why}, but it calls {why.what} (line {why.at.line}), which can suspend", why.at))
+        }
+    }
+    for (i, node) in self.nodes.iter().enumerate() {
+        if let (true, Some(never), Some(label)) = (node.parent == i, node.never, self.labels_of(reached[i]).first()) {
+            return Err(("{never.why}, but {label.owner} can be passed one that suspends: write sync fn(...) for the type of its parameter", never.at))
         }
     }
     self.solved = Some(reached)
@@ -355,6 +365,18 @@ pub fn Effects.settled_for(self, n: Int, owner: Str) -> Eff {
 /// it is in (it suspends, or an effect parameter reaches it).
 pub fn Effects.may_suspend(self, n: Int) -> Bool { self.settled(n, labels: false) != NEVER }
 
+/// Once solved: whether only functions that the one whose code `n` is in is passed
+/// can make it suspend.
+pub fn Effects.is_up_to_functions(self, n: Int) -> Bool {
+    match self.reach_of(n) {
+        Some(reached) => {
+            let labels = self.labels_of(reached)
+            reached.why == None && labels.len() > 0 && !labels.iter().any(fn(label) { label.of_iter })
+        }
+        None => false,
+    }
+}
+
 /// Why `n` is known to suspend now, if it is: before solving, only if it was
 /// flagged.
 pub fn Effects.why(self, n: Int) -> Option<Why> {
@@ -394,6 +416,8 @@ test "a function that calls what it is passed suspends if that does" {
     effects.flag(passed, why(5, "yield_now"))
     effects.pend("each", params: [quiet, passed], outs: [Copied { node: each.own_node, copy: waits.own_node }], at: Pos { line: 6, col: 1 })
     let calm = effects.with_function("calm", params: 0)
+    let walked = effects.labelled("walk", 0, of_iter: true)
+    assert(!effects.is_up_to_functions(calm.own_node), "nothing is known yet")
     effects.pend("each", params: [passed, quiet], outs: [Copied { node: each.own_node, copy: calm.own_node }], at: Pos { line: 9, col: 1 })
     assert_eq((effects.why(passed), effects.why(waits.own_node)), (Some(why(5, "yield_now")), None))
     assert_eq(effects.settled(quiet, labels: true), .Node(quiet))
@@ -406,6 +430,7 @@ test "a function that calls what it is passed suspends if that does" {
     assert_eq((effects.settled_for(each.own_node, "each"), effects.settled_for(each.own_node, "calm")), (.Params([1]), .Suspends))
     assert_eq((effects.may_suspend(waits.own_node), effects.may_suspend(calm.own_node)), (true, false))
     assert_eq(effects.why(waits.own_node), Some(why(6, "each")))
+    assert_eq([each.own_node, waits.own_node, calm.own_node, walked].iter().map(fn(n) { effects.is_up_to_functions(n) }).to_list(), [true, false, false, false])
     let made = effects.settled_type(.List(.Fn { params: [], ret: .Nil, eff: .Node(quiet) }), labels: true)
     assert_eq(made, .List(.Fn { params: [], ret: .Nil, eff: NEVER }))
     assert_eq(effects.function("calm"), Some(calm))
@@ -417,12 +442,14 @@ test "one class suspends as a whole" {
     effects.flag(a, why(1, "sleep"))
     effects.union(a: b, with: a)
     effects.union(a: a, with: b)
-    effects.pin_never(c, "g is passed to a driver")
     assert_eq(effects.find(a), effects.find(b))
     effects.solve().map_err(fn(e) { e.0 })?
     assert_eq((effects.settled(b, labels: true), effects.settled(c, labels: true)), (.Suspends, .Params([0])))
+    // What is passed to g can suspend, unless its type says that it does not.
+    effects.pin_never(c, "it goes to a driver", at: Pos { line: 4, col: 1 })
+    assert_eq(effects.solve(), Err(("it goes to a driver, but g can be passed one that suspends: write sync fn(...) for the type of its parameter", Pos { line: 4, col: 1 })))
     effects.union(a: c, with: a)
-    assert_eq(effects.solve(), Err(("g is passed to a driver, but it calls sleep (line 1), which can suspend", Pos { line: 1, col: 1 })))
+    assert_eq(effects.solve(), Err(("it goes to a driver, but it calls sleep (line 1), which can suspend", Pos { line: 1, col: 1 })))
 }
 
 test "two parameters that are one in the function are one at its calls" {

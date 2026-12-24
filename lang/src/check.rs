@@ -3,23 +3,18 @@
 //! this keeps what the rest of the compiler, in Rust, needs of what it
 //! finds: what the inputs so far define ([`Facts`]), and each input's
 //! code with its types ([`crate::ast::Note`]).
-//!
-//! What is left here is that contracts only look at values, and which
-//! methods check what is true of their object ([`crate::rules`]) as they
-//! return, as [`crate::purity`] is still in Rust.
 
+mod defs;
 pub(crate) mod reader;
 
-use crate::ast::{
-    At, Block, Contract, Expr, FnDef, Holds, ImplDef, Node, Owns, StmtKind, TypeExpr, walk, walk_expr,
-};
+use crate::ast::{Block, Expr, FnDef, Holds, ImplDef, Owns, TypeExpr};
+pub use crate::front::Purity;
 use crate::front::{self, Encoded, Problem, Refusal, Sources, World};
 use crate::lexer::Pos;
 use crate::package::AllFaked;
-use crate::purity::{Defs, Pass, Purity};
-use crate::rules;
 use crate::session::PRELUDE;
 use crate::types::{Scheme, Ty};
+use defs::Defs;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -170,7 +165,7 @@ pub struct Facts {
     /// The trait each impl's method comes from, by the method's global
     /// name: `Point.show` is `Show`'s.
     owners: BTreeMap<Rc<str>, Rc<str>>,
-    /// The code of the functions, for [`crate::purity`].
+    /// The code of the functions.
     pub(crate) defs: Defs,
 }
 
@@ -358,6 +353,9 @@ pub struct Checker {
     todos: Vec<Pos>,
     /// Whether each import of the world waits.
     pub(crate) host_async: Vec<bool>,
+    /// The values of the program's `const`s, once [`crate::comptime::build`]
+    /// worked them out.
+    pub built: Rc<crate::comptime::Constants>,
 }
 
 /// An input that is right.
@@ -408,6 +406,7 @@ impl Checker {
             before: Rc::default(),
             todos: Vec::new(),
             host_async: Vec::new(),
+            built: Rc::default(),
         };
         let prelude = checker.keep(Ok(prelude), &[PRELUDE]);
         let prelude = prelude.unwrap_or_else(|e| no_prelude(&e));
@@ -476,211 +475,33 @@ impl Checker {
             shown: reader.shown(),
         };
         self.todos = reader.places();
+        let keepers = reader.list(|reader| reader.text());
         drop(reader);
         self.before = std::mem::replace(&mut self.facts, facts);
-        let changed = self.facts.defs.changed_by(&checked.block);
         Rc::get_mut(&mut self.facts)
             .expect("no reader has them any more")
             .add_code(&checked.block);
-        let right = self.contracts_are_pure(&checked.block, changed);
-        let right = right.and_then(|()| self.eqs_are_pure(&checked.block));
-        match right.and_then(|()| self.note_keepers(&checked.block)) {
-            Ok(()) => Ok(checked),
-            Err(problem) => {
-                self.undo();
-                Err(Refusal {
-                    problems: vec![problem],
-                    todos: self.todos.clone(),
-                    incomplete: false,
-                })
-            }
-        }
-    }
-
-    /// Fail if a class's `eq` is not pure, or one from before is not any
-    /// more, now that `program` is defined: `==` looks at its values, however
-    /// often it calls `eq` for that.
-    fn eqs_are_pure(&self, program: &Block) -> Result<(), Problem> {
-        for (_, class) in self.impls.keys().filter(|(of, _)| &**of == "Eq") {
-            let why = match Pass::new(self).function(&format!("{class}.{EQ}").into()) {
-                Purity::Pure => continue,
-                Purity::IfPassed => "calls a function that a value holds".into(),
-                Purity::Not(why) => why.to_string(),
-            };
-            let here = program.stmts.iter().find_map(|stmt| match &stmt.kind {
-                StmtKind::Impl(def) if &*def.trait_name == "Eq" && def.target == *class => {
-                    def.methods.first().map(|method| method.pos)
-                }
-                _ => None,
-            });
-            // The code of one from before is not this input's.
-            let last = program.stmts.last().map(|stmt| stmt.pos);
-            return Err(wrong(
-                here.or(last).unwrap_or_default(),
-                format!(
-                    "{class}.{EQ} says whether two values are equal, so it can only look at them, but it {why}"
-                ),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Fail if a contract in `program` is not pure, or one from before is not
-    /// any more, as `changed` says can be.
-    fn contracts_are_pure(&self, program: &Block, changed: bool) -> Result<(), Problem> {
-        let mut looks: Vec<(String, &At<Expr>)> = Vec::new();
-        looks_in(program, &mut looks);
-        for stmt in &program.stmts {
-            match &stmt.kind {
-                StmtKind::Impl(def) => def.methods.iter().for_each(|m| looks_in(&m.body, &mut looks)),
-                StmtKind::Trait(def) => def.methods.iter().for_each(|m| looks_in(&m.def.body, &mut looks)),
-                _ => {}
-            }
-        }
-        let new = looks.len();
-        if changed {
-            self.defs.all().for_each(|def| looks_in(&def.body, &mut looks));
-        }
-        let mut pass = Pass::new(self);
-        for (i, (of, expr)) in looks.iter().enumerate() {
-            let Some(names) = expr.note.as_ref().and_then(|note| note.looks.as_ref()) else {
-                continue;
-            };
-            if let Err(why) = pass.must_be_pure(names, expr) {
-                // The code of one from before is not this input's.
-                let last = || program.stmts.last().map_or(why.pos, |stmt| stmt.pos);
-                return Err(wrong(
-                    if i < new { why.pos } else { last() },
-                    format!("a contract only looks at values, but {of} {why}"),
-                ));
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Facts {
-    /// Whether the type `name` is a class with `invariant`s.
-    fn is_ruled_class(&self, name: &str) -> bool {
-        self.types
-            .get(name)
-            .is_some_and(|info| info.class && info.rules.is_some())
-    }
-
-    /// Fail if a rule of the type `name` reads an object in it: that can
-    /// change without its rules being checked.
-    fn rules_stay_true(&self, name: &Rc<str>) -> Result<(), Problem> {
-        let info = &self.types[name];
-        let (Some(def), Body::Record(fields)) = (&info.rules, &info.body) else {
-            return Ok(());
-        };
-        let changing: Vec<(&Rc<str>, Rc<str>)> = fields
-            .iter()
-            .filter_map(|(field, ty)| Some((field, self.changing_in(ty, &mut Vec::new())?)))
-            .collect();
-        for rule in rules::rules(def) {
-            let mut read = None;
-            // The whole of self is all of its fields, but for where it is
-            // only what one field is of.
-            let mut whole = 0;
-            walk_expr(&rule.condition, true, &mut |node, _| match node {
-                Node::Expr(Expr::Field(base, field)) if is_self(base) => {
-                    whole -= 1;
-                    read = read.or_else(|| changing.iter().find(|(f, _)| *f == field));
-                }
-                Node::Expr(expr) if is_self(expr) => whole += 1,
-                _ => {}
-            });
-            if whole > 0 {
-                read = read.or(changing.first());
-            }
-            if let Some((field, class)) = read {
-                return Err(wrong(
-                    rule.condition.pos,
-                    format!(
-                        "{} cannot be kept: {field} holds an object ({class}) that can change with nothing to check this",
-                        rule.title
-                    ),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// A class with a field that can change that values of `ty` are, or
-    /// hold.
-    fn changing_in(&self, ty: &Ty, seen: &mut Vec<Ty>) -> Option<Rc<str>> {
-        let Ty::Named(name, args) = ty else {
-            return match ty {
-                Ty::List(item) => self.changing_in(item, seen),
-                Ty::Tuple(parts) => parts.iter().find_map(|part| self.changing_in(part, seen)),
-                _ => None,
-            };
-        };
-        if seen.contains(ty) {
-            return None;
-        }
-        seen.push(ty.clone());
-        let info = self.type_info(name)?;
-        if info.class && !info.vars.is_empty() {
-            return Some(name.clone());
-        }
-        let args = args.iter().find_map(|arg| self.changing_in(arg, seen));
-        args.or_else(|| info.body.types().find_map(|part| self.changing_in(part, seen)))
-    }
-}
-
-impl Checker {
-    /// Note which methods in `program` can change an object that has
-    /// `invariant`s, which they check when they return.
-    fn note_keepers(&self, program: &Block) -> Result<(), Problem> {
-        let mut methods: Vec<&Rc<FnDef>> = Vec::new();
-        for stmt in &program.stmts {
-            match &stmt.kind {
-                StmtKind::Fn(def) => methods.push(def),
-                StmtKind::Impl(def) => methods.extend(&def.methods),
-                StmtKind::Type(def) => self.rules_stay_true(&def.name)?,
-                _ => {}
-            }
-        }
-        let mut pass = Pass::new(self);
-        for def in methods {
-            let Some(name) = &def.name else { continue };
-            let of_ruled = name
-                .split_once('.')
-                .is_some_and(|(ty, _)| self.is_ruled_class(ty));
-            if !of_ruled || def.is_static() || !pass.changes_self(name) {
-                continue;
-            }
-            let Ty::Fn(params, ret, _) = &self.globals[name].scheme.ty else {
-                continue;
-            };
-            // One that takes a resource for good leaves none to check.
-            if def.params[0].own && self.affine(&params[0]) {
-                continue;
-            }
-            let later = match &**ret {
-                Ty::Iter(..) => Some("makes an Iter"),
-                Ty::Named(ty, _) if &**ty == STREAM && crate::ast::yields(&def.body) => {
-                    Some("writes a Stream")
-                }
-                _ => None,
-            };
-            if let Some(later) = later {
-                return Err(wrong(
-                    def.pos,
-                    format!(
-                        "{name} {later}, so it returns before its changes, and the invariant could not be checked after them: change the object in a method that gives a list"
-                    ),
-                ));
-            }
+        // These check what is true of their object as they return.
+        for name in keepers {
+            let def = self.facts.defs.function(&name).expect("the input defines it");
             def.keeps.set(true);
         }
-        Ok(())
+        Ok(checked)
+    }
+
+    /// Whether the function `name` is pure.
+    pub fn purity(&self, name: &str) -> Purity {
+        self.part.purity(name)
+    }
+
+    /// Whether the function `name` does nothing outside its arguments, which it can
+    /// change, and calls no function they hold.
+    pub fn stays_inside(&self, name: &str) -> bool {
+        self.part.stays_inside(name)
     }
 }
 
-fn wrong(pos: Pos, message: String) -> Problem {
+pub(crate) fn wrong(pos: Pos, message: String) -> Problem {
     Problem {
         pos,
         message,
@@ -691,23 +512,6 @@ fn wrong(pos: Pos, message: String) -> Problem {
 /// Whether `expr` is the object that the method it is in is called on.
 pub fn is_self(expr: &Expr) -> bool {
     matches!(expr, Expr::Var(name) if &**name == "self")
-}
-
-/// Add the conditions and the `old(...)`s of the contracts in `block`, with
-/// what to call each in an error.
-fn looks_in<'a>(block: &'a Block, looks: &mut Vec<(String, &'a At<Expr>)>) {
-    walk(block, true, &mut |node, _| match node {
-        Node::Stmt(StmtKind::Contract(contract)) => {
-            let Contract { title, condition, .. } = &**contract;
-            let of = title.split(' ').next().unwrap_or_default();
-            looks.push((format!("that of {of}"), condition));
-        }
-        // No name in the source is like it.
-        Node::Stmt(StmtKind::Let(name, _, value, _)) if name.contains('(') => {
-            looks.push((name.to_string(), value));
-        }
-        _ => {}
-    });
 }
 
 /// `ty` with each type parameter replaced by its type in `with`.
@@ -756,7 +560,9 @@ pub fn type_key(ty: &Ty) -> Option<&str> {
 fn names_iter(te: &TypeExpr) -> bool {
     match te {
         TypeExpr::Named(name, args) => &**name == "Iter" || args.iter().any(names_iter),
-        TypeExpr::Fn(params, ret) => params.iter().any(names_iter) || ret.as_deref().is_some_and(names_iter),
+        TypeExpr::Fn(params, ret, _) => {
+            params.iter().any(names_iter) || ret.as_deref().is_some_and(names_iter)
+        }
         TypeExpr::Tuple(parts) => parts.iter().any(names_iter),
     }
 }

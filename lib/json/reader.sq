@@ -4,13 +4,13 @@ use @/writer/escape_from
 
 /// How deep lists and objects may nest, the outer one included. Each level
 /// takes stack, so without a limit a short text could stop the program.
-let MAX_NESTING = 64
+const MAX_NESTING = 64
 
 /// How many values a text may hold, those in others included, where an object
 /// counts as two. A value takes far more memory than its text: a `{}` some 300
 /// bytes, and as much again while memory is cleaned up. With this many, any
 /// text fits in the 64 MiB that an app has.
-let MAX_VALUES = 100_000
+const MAX_VALUES = 100_000
 
 class Reader {
     text: Str,
@@ -223,12 +223,12 @@ fn Reader.string(self) -> Result<Str, Str> {
     self.at += 1
     let start = self.at
     self.plain()?
-    let first = self.text.byte_slice(start, end: self.at)
+    let end = self.at
     if self.take('"') {
-        return Ok(first)
+        return Ok(self.text.byte_slice(start, end))
     }
     let out = StrBuilder()
-    out.push(first)
+    out.push(self.text.byte_slice(start, end))
     while !self.take('"') {
         out.push_char(self.escape()?)
         let next = self.at
@@ -312,12 +312,12 @@ test "text is read as what it says" {
         ("null", Json.Null),
         (" \t\r\n true ", .Bool(true)),
         ("false", .Bool(false)),
-        ("\"\"", .Str("")),
+        (r#""""#, .Str("")),
         ("[]", .List([])),
         ("[ ]", .List([])),
-        ("{{ }}", Json.object([])),
+        (r"{ }", Json.object([])),
         ("[1,\n[2 , \"a\"], {{}}]", .List([.Int(1), .List([.Int(2), .Str("a")]), Json.object([])])),
-        ("{{\"a\" : 1 , \"\":[null]}}", Json.object([("a", .Int(1)), ("", .List([.Null]))])),
+        (r#"{"a" : 1 , "":[null]}"#, Json.object([("a", .Int(1)), ("", .List([.Null]))])),
     ] {
         assert_eq(Json.parse(text), Ok(value))
     }
@@ -344,13 +344,13 @@ test "numbers are Ints if they can be" {
 
 test "escapes in strings" {
     for (text, value) in [
-        ("\\\"\\\\\\/", "\"\\/"),
-        ("a\\b\\f\\n\\r\\t.", "a{char(8)}{char(12)}\n\r\t."),
-        ("\\u0041\\u00e9\\u20AC", "Aé€"),
+        (r#"\"\\\/"#, r#""\/"#),
+        (r"a\b\f\n\r\t.", "a{char(8)}{char(12)}\n\r\t."),
+        (r"\u0041\u00e9\u20AC", "Aé€"),
         ("\\u0000", "{char(0)}"),
-        ("\\uD83D\\ude00!", "😀!"),
-        ("\\ud7ff\\ue000", "{char(0xd7ff)}{char(0xe000)}"),
-        ("\\udbff\\udfff", "{char(0x10ffff)}"),
+        (r"\uD83D\ude00!", "😀!"),
+        (r"\ud7ff\ue000", "{char(0xd7ff)}{char(0xe000)}"),
+        (r"\udbff\udfff", "{char(0x10ffff)}"),
         ("é😀{char(127)}", "é😀{char(127)}"),
     ] {
         assert_eq(Json.parse("\"{text}\""), Ok(.Str(value)))
@@ -373,11 +373,11 @@ test "text that is not JSON says where it is wrong" {
         ("True", 1, "expected a value, found 'T'"),
         ("nullx", 5, "expected the end, found 'x'"),
         ("NaN", 1, "expected a value, found 'N'"),
-        ("{{a: 1}}", 2, "expected a field's name in quotes, found 'a'"),
-        ("{{\"a\"}}", 5, "expected ':', found '}}'"),
-        ("{{\"a\":1,}}", 8, "expected a field's name in quotes, found '}}'"),
-        ("{{\"a\":1]", 7, "expected ',' or '}}', found ']'"),
-        ("{{\"é\":1,\"é\":1}}", 8, "the object has \"é\" already"),
+        (r"{a: 1}", 2, "expected a field's name in quotes, found 'a'"),
+        (r#"{"a"}"#, 5, "expected ':', found '}}'"),
+        (r#"{"a":1,}"#, 8, "expected a field's name in quotes, found '}}'"),
+        (r#"{"a":1]"#, 7, "expected ',' or '}}', found ']'"),
+        (r#"{"é":1,"é":1}"#, 8, r#"the object has "é" already"#),
         ("+1", 1, "expected a value, found '+'"),
         ("-", 2, "expected a digit, found the end"),
         ("[-a]", 3, "expected a digit, found 'a'"),
@@ -393,13 +393,13 @@ test "text that is not JSON says where it is wrong" {
         ("\"{char(0)}\"", 2, raw),
         ("{char(0)}", 1, "expected a value, found an unprintable character"),
         ("1{char(0xfeff)}", 2, "expected the end, found '{char(0xfeff)}'"),
-        ("\"\\x\"", 2, "there is no such escape"),
-        ("\"\\", 2, "there is no such escape"),
-        ("\"\\u12g4\"", 6, "expected a hex digit, found 'g'"),
-        ("\"a\\ud800\"", 3, half),
-        ("\"\\udc00\\ud800\"", 2, half),
-        ("\"\\ud800\\n\"", 2, half),
-        ("\"\\ud800\\ud800\"", 2, half),
+        (r#""\x""#, 2, "there is no such escape"),
+        (r#""\"#, 2, "there is no such escape"),
+        (r#""\u12g4""#, 6, "expected a hex digit, found 'g'"),
+        (r#""a\ud800""#, 3, half),
+        (r#""\udc00\ud800""#, 2, half),
+        (r#""\ud800\n""#, 2, half),
+        (r#""\ud800\ud800""#, 2, half),
         ("\"\\ud800\\u\n\"", 10, "expected a hex digit, found the end of the line"),
     ] {
         assert_eq(Json.parse(text), Err("line 1, column {column}: {why}"))
@@ -411,7 +411,7 @@ test "text that is not JSON says where it is wrong" {
 fn nested(count: Int) -> Str
     requires count >= 0
 {
-    let starts = (0..count).iter().map(fn(_) { "[" }).to_list().join("")
+    let starts = ["["].repeat(count).join("")
     "{starts}{starts.replace(from: "[", to: "]")}"
 }
 
@@ -424,12 +424,12 @@ test "only so many lists in each other" {
         Err("line 1, column 65: more than 64 lists and objects in each other"),
     )
     // Next to each other there may be more.
-    let wide = "[{(0..100).iter().map(fn(_) { "[],{{}}" }).to_list().join(",")}]"
+    let wide = "[{["[],{{}}"].repeat(100).join(",")}]"
     assert_eq(Json.parse(wide)?.to_str(), wide)
 }
 
 test "only so many values" {
-    let text = "[1, {{\"a\": null}}, []]"
+    let text = r#"[1, {"a": null}, []]"#
     assert_eq(read(text, 6), Json.parse(text))
     assert_eq(read(text, 5), Err("line 1, column 18: this has too many values to read"))
     assert_eq(read(text, 3), Err("line 1, column 5: this has too many values to read"))

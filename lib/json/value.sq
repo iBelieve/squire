@@ -57,7 +57,7 @@ fn Json.child(self, step: Str) -> Result<Json, Str> {
 
 /// The place in a list that `step` is: digits, with no zeros before them.
 fn index(step: Str) -> Option<Int> {
-    if step == "" || !step.chars().all(fn(c) { c.is_ascii_digit() }) || step != "0" && step.starts_with("0") {
+    if step == "" || !step.chars().all(Char.is_ascii_digit) || step != "0" && step.starts_with("0") {
         return None
     }
     step.parse_int().ok()
@@ -71,7 +71,7 @@ pub fn Json.as_bool(self) -> Result<Bool, Str> {
 }
 
 /// The largest whole number up to which a Float has every one: 2^53.
-let EXACT = 9007199254740992.0
+const EXACT = 9007199254740992.0
 
 /// The whole number this is. JSON does not tell `1` from `1.0`, so one with a
 /// point or an exponent will do, unless it is so big that the Float may not
@@ -120,7 +120,7 @@ fn Json.is_not(self, wanted: Str) -> Str {
 }
 
 /// The most characters of a string that an error shows.
-let SHOWN = 40
+const SHOWN = 40
 
 /// What this is, for an error: short, however big it is.
 pub fn Json.shown(self) -> Str {
@@ -134,7 +134,7 @@ pub fn Json.shown(self) -> Str {
 
 test "a pointer leads to a value" {
     // The examples of RFC 6901.
-    let all = Json.parse("{{\"foo\": [\"bar\", \"baz\"], \"\": 0, \"a/b\": 1, \"m~n\": 8, \" \": 7, \"~1\": 9}}")?
+    let all = Json.parse(r#"{"foo": ["bar", "baz"], "": 0, "a/b": 1, "m~n": 8, " ": 7, "~1": 9}"#)?
     for (pointer, value) in [
         ("", all),
         ("/foo", Json.List([.Str("bar"), .Str("baz")])),
@@ -150,16 +150,16 @@ test "a pointer leads to a value" {
 }
 
 test "a pointer to nothing says how far it got" {
-    let all = Json.parse("{{\"a\": {{\"b\": [1, 2]}}}}")?
+    let all = Json.parse(r#"{"a": {"b": [1, 2]}}"#)?
     for (pointer, why) in [
         ("a", "a JSON pointer starts with /"),
-        ("/x", "the value has no field \"x\""),
-        ("/a/x", "/a has no field \"x\""),
+        ("/x", r#"the value has no field "x""#),
+        ("/a/x", r#"/a has no field "x""#),
         ("/a/b/2", "/a/b has only 2 item(s)"),
-        ("/a/b/99999999999999999999", "/a/b is a list, with no field \"99999999999999999999\""),
-        ("/a/b/01", "/a/b is a list, with no field \"01\""),
-        ("/a/b/-", "/a/b is a list, with no field \"-\""),
-        ("/a/b/", "/a/b is a list, with no field \"\""),
+        ("/a/b/99999999999999999999", r#"/a/b is a list, with no field "99999999999999999999""#),
+        ("/a/b/01", r#"/a/b is a list, with no field "01""#),
+        ("/a/b/-", r#"/a/b is a list, with no field "-""#),
+        ("/a/b/", r#"/a/b is a list, with no field """#),
         ("/a/b/0/c", "/a/b/0 is 1, and holds nothing"),
     ] {
         assert_eq(all.at(pointer), Err("{pointer}: {why}"))
@@ -181,11 +181,11 @@ test "a value as what it is not" {
     let long = Json.Str("0123456789012345678901234567890123456789\"")
     for (error, message) in [
         (Json.Null.as_bool().map(fn(_) { nil }), "true or false, found null"),
-        (Json.Str("a\"").as_int().map(fn(_) { nil }), "a whole number that fits in an Int, found \"a\\\"\""),
+        (Json.Str("a\"").as_int().map(fn(_) { nil }), r#"a whole number that fits in an Int, found "a\"""#),
         (Json.Bool(false).as_float().map(fn(_) { nil }), "a number, found false"),
         (Json.List([]).as_str().map(fn(_) { nil }), "a string, found a list"),
         (Json.object([]).as_list().map(fn(_) { nil }), "a list, found an object"),
-        (long.as_object().map(fn(_) { nil }), "an object, found \"0123456789012345678901234567890123456789\"..."),
+        (long.as_object().map(fn(_) { nil }), r#"an object, found "0123456789012345678901234567890123456789"..."#),
     ] {
         assert_eq(error, Err("expected {message}"))
     }
