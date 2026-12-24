@@ -1068,11 +1068,11 @@ fn Str.around_byte(self, at: Int, sep: Str) -> (Str, Str) {
 // The string n times over: "ab".repeat(3) is "ababab".
 fn Str.repeat(self, n: Int) -> Str {
     assert(n >= 0, "cannot repeat a string {n} times")
-    let out = StrBuilder()
-    for _ in 0..n {
-        out.push(self)
+    if n == 0 {
+        return ""
     }
-    out.to_str()
+    let half = self.repeat(n / 2)
+    if n % 2 == 0 { half + half } else { half + half + self }
 }
 
 // The string with as many fill before it as make it width characters long,
