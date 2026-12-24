@@ -36,7 +36,8 @@ const WIDE_SIZE = 64
 pub enum Format {
     /// None.
     Plain,
-    /// Room for more than 2^32 blocks, and so larger descriptors.
+    /// Room for more than 2^32 blocks, and so larger descriptors; and indexes
+    /// of large folders.
     Wide,
     /// That and checksums, groups that share where their maps are, and a
     /// second group whose maps are not written yet, as `mke2fs` makes them.
@@ -93,10 +94,14 @@ pub fn formatted(format: Format) -> Result<Memory, Str> {
         (0x28, INODES),
         (0x4c, 1),
         // It has a journal, extents and types in folders, and files of 2 GiB.
-        (0x5c, 0x4),
+        (0x5c, if format == .Plain { 0x4 } else { 0x24 }),
         (0x60, 0x42 | features),
         (0x64, 0x2 | 0x8),
         (0xe0, 8),
+        // What names are hashed with, of which the bytes are signed numbers.
+        (0xec, 0x5e1f_0c2a),
+        (0xfc, 1),
+        (0x160, 1),
     ] {
         data.set_le(START + at, u32(value))
     }
