@@ -6,6 +6,9 @@
 // it has the same ID, which has to be random, and the same question. Of its
 // addresses, only those of the name asked count, or of one it is an alias of.
 
+pub use @/address/{host_and_port, ipv4}
+pub use @/host/{Host, is_name}
+
 /// What a message starts with.
 record Header be {
     id: U16 at 0
@@ -50,6 +53,12 @@ const POINTER = u8(0xc0)
 const MAX_NAME = 254
 const MAX_ALIASES = 16
 
+/// The most addresses to take from a reply, which can have thousands, and the
+/// most pointers to follow in one name: each record can send its reader on the
+/// same long way again.
+const MAX_ADDRESSES = 16
+const MAX_POINTERS = 16
+
 /// The query for `name`'s addresses, with the random `id`.
 pub fn query(id: U16, name: Str) -> Result<Bytes, Str> {
     let labels = name.split(".")
@@ -69,10 +78,17 @@ fn question(labels: List<Str>) -> Bytes {
     out + bytes([0, 0, 1, 0, 1])
 }
 
-/// The addresses, 4 bytes each, that `reply` gives for the query for `name`
-/// with this `id`. None if it is no reply to that, or damaged: the real one
-/// may still come. An error if the server says that the lookup failed.
-pub fn addresses(reply: Bytes, id: U16, name: Str) -> Result<Option<List<Bytes>>, Str> {
+/// What a name's addresses are.
+pub record Answer {
+    /// 4 bytes each.
+    addresses: List<Bytes>
+    /// For how many seconds they may be kept.
+    keep: Int
+}
+
+/// The answer that `reply` gives to the query for `name` with this `id`. None
+/// if it is no reply to that, or damaged: the real one may still come. An error if the server says that the lookup failed.
+pub fn answer(reply: Bytes, id: U16, name: Str) -> Result<Option<Answer>, Str> {
     let Some(header) = header_of(reply, id) else { return Ok(None) }
     let reader = Reader { message: reply, at: HEADER }
     if !reader.is_past(name) {
@@ -84,8 +100,8 @@ pub fn addresses(reply: Bytes, id: U16, name: Str) -> Result<Option<List<Bytes>>
     if header.flags & (ERROR | IS_CUT) != 0 {
         return Err("the DNS server failed to look up {name} (error {header.flags & ERROR})")
     }
-    match reader.addresses(name, int(header.answers)) {
-        Some(found) if found.len() == 0 => Err("{name} has no IPv4 address (DNS)"),
+    match reader.answer(name, int(header.answers)) {
+        Some(found) if found.addresses.len() == 0 => Err("{name} has no IPv4 address (DNS)"),
         found => Ok(found),
     }
 }
@@ -127,6 +143,7 @@ fn Reader.take(self, count: Int) -> Option<Bytes>
 fn Reader.name(self) -> Option<Str> {
     var labels: List<Str> = []
     var length = 0
+    var pointers = 0
     // Where to go on after the name, once a pointer has led elsewhere.
     var after: Option<Int> = None
     while true {
@@ -139,7 +156,8 @@ fn Reader.name(self) -> Option<Str> {
         if size & POINTER == POINTER {
             let target = int(size & 0x3f) * 256 + int(self.take(1)?[0])
             // One that did not point back could go around for ever.
-            if target >= start {
+            pointers += 1
+            if target >= start || pointers > MAX_POINTERS {
                 return None
             }
             after = Some(after.unwrap_or(self.at))
@@ -154,22 +172,28 @@ fn Reader.name(self) -> Option<Str> {
     }
 }
 
-/// The addresses of `name` in the next `count` records.
-fn Reader.addresses(self, name: Str, count: Int) -> Option<List<Bytes>> {
+/// The addresses of `name` in the next `count` records. They may be kept as
+/// long as every record they are from.
+fn Reader.answer(self, name: Str, count: Int) -> Option<Answer> {
     var names = [lower(name)]
-    var found: List<Bytes> = []
+    var addresses: List<Bytes> = []
+    var keep = 0xffff_ffff
     for _ in 0..count {
         let owner = self.name()?
         let start = Start.from_bytes(self.take(START)?, 0).ok()?
         let end = self.at + int(start.size)
         if start.class_ == INTERNET && names.contains(owner) {
             match start.kind {
-                ADDRESS if start.size == 4 => found.push(self.take(4)?),
+                ADDRESS if start.size == 4 && addresses.len() < MAX_ADDRESSES => {
+                    addresses.push(self.take(4)?)
+                    keep = min(keep, int(start.keep))
+                }
                 ALIAS => {
                     if names.len() > MAX_ALIASES {
                         return None
                     }
                     names.push(self.name()?)
+                    keep = min(keep, int(start.keep))
                 }
                 _ => {}
             }
@@ -179,7 +203,7 @@ fn Reader.addresses(self, name: Str, count: Int) -> Option<List<Bytes>> {
         }
         self.at = end
     }
-    Some(found)
+    Some(Answer { addresses, keep })
 }
 
 /// `text` with its ASCII letters in lower case.

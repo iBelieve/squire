@@ -12,10 +12,10 @@
 use squire:clock/{Clock, SetClock, Timer, WallClock}
 use squire:net/Sockets
 use squire:random/Entropy
-use @/config/{Config, host_and_port, numbers}
+use @/config/Config
 use @/ntp/{request, time_in}
 use dates/date_and_time
-use dns/{addresses, query}
+use dns/{answer, host_and_port, ipv4, query}
 
 const NTP_PORT = u16(123)
 const DNS_PORT = u16(53)
@@ -116,7 +116,7 @@ fn time_from(config: Config) -> Result<Option<Found>, Str> {
 /// The time from one of the addresses of `server`.
 fn ask_server(server: Str, config: Config, settings: Settings) -> Result<Int, Str> {
     let (host, port) = host_and_port(server, NTP_PORT)?
-    let found = match numbers(host) {
+    let found = match ipv4(host) {
         Some(address) => [address],
         None => await look_up(host, config, settings)?,
     }
@@ -134,8 +134,9 @@ fn ask_server(server: Str, config: Config, settings: Settings) -> Result<Int, St
 fn ask(address: Ipv4Address, port: U16) -> Result<Int, Str> {
     let socket = Sockets.udp_bind()?
     let number = Entropy.read(8)?.u64_be(0)
-    let start = Clock.now()
     await socket.send_to(address, port, request(number))?
+    // Sending can wait for others, which is no part of the way there.
+    let start = Clock.now()
     while let Some(answer) = await receive(socket, address, port, start)? {
         if let Some(now) = time_in(answer, number, waited: int(Clock.now() - start))? {
             return Ok(now)
@@ -147,18 +148,23 @@ fn ask(address: Ipv4Address, port: U16) -> Result<Int, Str> {
 /// The addresses of `name`, 4 bytes each.
 fn look_up(name: Str, config: Config, settings: Settings) -> Result<List<Bytes>, Str> {
     let (server, port) = dns_server(config, settings)?
+    var why = ""
     for _ in 0..DNS_TRIES {
         let socket = Sockets.udp_bind()?
         let id = Entropy.read(2)?.u16_be(0)
+        // One that cannot go out now is lost, as others are on the way.
+        why = match await socket.send_to(server, port, query(id, name)?) {
+            Ok(_) => "the DNS server does not answer",
+            Err(e) => "asking the DNS server: {e}",
+        }
         let start = Clock.now()
-        await socket.send_to(server, port, query(id, name)?)?
         while let Some(reply) = await receive(socket, server, port, start)? {
-            if let Some(found) = addresses(reply, id, name)? {
-                return Ok(found)
+            if let Some(found) = answer(reply, id, name)? {
+                return Ok(found.addresses)
             }
         }
     }
-    Err("the DNS server does not answer")
+    Err(why)
 }
 
 /// The configured DNS server, or the network's first.
@@ -167,7 +173,7 @@ fn dns_server(config: Config, settings: Settings) -> Result<(Ipv4Address, U16), 
         return Ok((settings.dns_servers.first().ok_or("the network has no DNS server")?, DNS_PORT))
     }
     let (host, port) = host_and_port(text, DNS_PORT)?
-    Ok((address_of(numbers(host).ok_or("{host}: a DNS server has to be an address")?), port))
+    Ok((address_of(ipv4(host).ok_or("{host}: a DNS server has to be an address")?), port))
 }
 
 /// The next datagram from `address` and `port`, or None once the time for an

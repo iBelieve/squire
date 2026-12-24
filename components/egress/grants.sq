@@ -1,0 +1,42 @@
+// The hosts a client may reach, as init's graph lists them.
+use dns/Host
+
+/// What a grant names.
+pub enum Pattern {
+    /// One host: `example.com`, or an address.
+    One(Host)
+    /// Every host under a domain, but not the domain itself: `*.example.com`.
+    Under(Str)
+}
+
+/// `text` as a grant names hosts: one, or `*.` and a domain.
+pub fn Pattern.parse(text: Str) -> Result<Pattern, Str> {
+    if !text.starts_with("*.") {
+        return Ok(.One(Host.parse(text)?))
+    }
+    match Host.parse(text.byte_slice(start: 2, end: text.byte_len()))? {
+        .Name(domain) => Ok(.Under(domain)),
+        .Address(_) => Err("{text}: an address has no subdomains"),
+    }
+}
+
+pub fn Pattern.matches(self, host: Host) -> Bool {
+    match (self, host) {
+        (.One(granted), _) => granted == host,
+        (.Under(domain), .Name(name)) => name.ends_with(".{domain}"),
+        (.Under(_), .Address(_)) => false,
+    }
+}
+
+/// An error unless one of `granted` is for `host`.
+pub fn check(granted: List<Pattern>, host: Host) -> Result<Nil, Str>
+    ensures (result == Ok(nil)) == granted.iter().any(fn(pattern) { pattern.matches(host) })
+
+{
+    for pattern in granted {
+        if pattern.matches(host) {
+            return Ok(nil)
+        }
+    }
+    Err("{host.show()} is not granted")
+}
