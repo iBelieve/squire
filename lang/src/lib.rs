@@ -62,7 +62,8 @@
 //! also tries functions that have contracts with made-up arguments (see
 //! [`property`]), and says which code the tests leave too risky: see [`risk`].
 //!
-//! A contract that is sure to be true is checked only by the interpreter:
+//! A check that is sure to pass, of a contract, an index or a number, is made
+//! only by the interpreter:
 //! compiled code leaves it out, and `squire prove` lists which. See
 //! [`prove`].
 //!

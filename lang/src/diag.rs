@@ -15,7 +15,7 @@ use crate::dupes;
 use crate::fix::Fix;
 use crate::lexer::{Pos, SyntaxError};
 use crate::package::{Source, Wrong};
-use crate::prove::Proofs;
+use crate::prove::{Proofs, Which};
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::rc::Rc;
@@ -212,7 +212,12 @@ pub fn checked_program(source: impl Into<Source>, prove: bool) -> Result<Checked
     }
     let mut blocks = vec![prelude.block, program];
     let mistakes = match prove {
-        true => mistakes(&crate::compile::proofs(&checker, &blocks, &public(&blocks[1]))),
+        true => mistakes(&crate::compile::proofs(
+            &checker,
+            &blocks,
+            &public(&blocks[1]),
+            Which::Contracts,
+        )),
         false => Vec::new(),
     };
     let program = blocks.pop().expect("the program");

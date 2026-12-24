@@ -66,7 +66,7 @@ mod wit_stream;
 
 use crate::ast::{Block, Callee, Expr, FnDef, Holds, Mutable, Stmt, StmtKind, TypeBody, TypeExpr, UnOp};
 use crate::check::{Body, Checker, replace_params};
-use crate::prove::Proofs;
+use crate::prove::{Proofs, Which};
 use crate::types::{Eff, Ty, Width};
 pub use func::FnGen;
 use layout::{Field, Layout};
@@ -77,14 +77,14 @@ use wasm_encoder::{
     ArrayType, CompositeInnerType, FieldType, GlobalType, HeapType, RefType, StorageType, StructType, ValType,
 };
 
-/// What compiled code does with the contracts in it (`requires`, `ensures`,
-/// `where` and `invariant`).
+/// What compiled code does with the checks in it: of contracts (`requires`,
+/// `ensures`, `where` and `invariant`), indexes and numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
     /// Check each as the program runs. The compiler is quick.
     Debug,
-    /// Leave out those that the prover ([`crate::prove`]) shows to be true,
-    /// and refuse one that is never true somewhere. That takes longer.
+    /// Leave out those that the prover ([`crate::prove`]) shows to pass,
+    /// and refuse a contract that is never true somewhere. That takes longer.
     Release,
 }
 
@@ -142,7 +142,7 @@ pub(crate) fn build(source: &str, refuse_todo: bool, refuse_mistakes: bool) -> R
     if refuse_todo && let Some(error) = crate::diag::todo_error(&checker) {
         return Err(error);
     }
-    let mut c = Compiler::new(&checker, &[&prelude.block, &program], Some(&[]));
+    let mut c = Compiler::new(&checker, &[&prelude.block, &program], Some((&[], Which::All)));
     if refuse_mistakes && let Some(error) = crate::diag::mistake(&c.proofs) {
         return Err(error);
     }
@@ -171,7 +171,7 @@ pub fn world_module(
     }
     let blocks: Vec<&Block> = checked.blocks.iter().collect();
     let roots = desc.called_by_glue();
-    let prove = (profile == Profile::Release).then_some(&roots[..]);
+    let prove = (profile == Profile::Release).then_some((&roots[..], Which::All));
     let mut c = Compiler::new(checker, &blocks, prove);
     if let Some(error) = crate::diag::mistake(&c.proofs) {
         return Err(error);
@@ -310,9 +310,9 @@ pub fn world_module(
 /// The contracts of the last of `blocks` (all checked by `checker`, which
 /// recorded them), and those that compiled code does not check. `roots` are
 /// the functions that other code calls.
-pub(crate) fn proofs(checker: &Checker, blocks: &[Block], roots: &[Rc<str>]) -> Proofs {
+pub(crate) fn proofs(checker: &Checker, blocks: &[Block], roots: &[Rc<str>], which: Which) -> Proofs {
     let all: Vec<&Block> = blocks.iter().collect();
-    Compiler::new(checker, &all, Some(roots)).proofs
+    Compiler::new(checker, &all, Some((roots, which))).proofs
 }
 
 /// Compile the last of `blocks` (all checked by `checker`, which recorded
@@ -566,8 +566,8 @@ pub struct Compiler<'a> {
 
 impl<'a> Compiler<'a> {
     /// With `prove`, the functions that other code calls, compiled code does
-    /// not check the contracts that are proved.
-    fn new(checker: &'a Checker, blocks: &[&'a Block], prove: Option<&[Rc<str>]>) -> Compiler<'a> {
+    /// make the checks that are proved.
+    fn new(checker: &'a Checker, blocks: &[&'a Block], prove: Option<(&[Rc<str>], Which)>) -> Compiler<'a> {
         let mut fns = HashMap::new();
         let mut defaults = HashMap::new();
         let mut traits = HashMap::new();
@@ -627,8 +627,8 @@ impl<'a> Compiler<'a> {
                 _ => None,
             })
             .collect();
-        let proofs = prove.map_or_else(Proofs::default, |roots| {
-            crate::prove::prove(checker, &fns, &prelude, blocks, roots)
+        let proofs = prove.map_or_else(Proofs::default, |(roots, which)| {
+            crate::prove::prove(checker, &fns, &prelude, blocks, roots, which)
         });
         Compiler {
             checker,

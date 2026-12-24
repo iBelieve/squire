@@ -139,6 +139,7 @@ use crate::interp::{Flow, Host, Interp, PrintFn, is_place};
 use crate::lexer::Pos;
 use crate::package::{Faked, Read, Source};
 use crate::parser::parse;
+use crate::prove::Which;
 use crate::types::{Scheme, Ty, Width};
 use crate::value::Value;
 use std::cell::RefCell;
@@ -1578,7 +1579,8 @@ pub fn checked_file(desc: &Descriptor, prove: bool) -> Result<crate::diag::Check
         Ok((mut blocks, read)) => {
             let mistakes = match prove {
                 true => {
-                    let proofs = crate::compile::proofs(&checker, &blocks, &desc.called_by_glue());
+                    let proofs =
+                        crate::compile::proofs(&checker, &blocks, &desc.called_by_glue(), Which::Contracts);
                     crate::diag::mistakes(&proofs)
                 }
                 false => Vec::new(),

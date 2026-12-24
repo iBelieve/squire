@@ -611,6 +611,15 @@ pub enum BinOp {
     NotSame,
 }
 
+impl BinOp {
+    /// Whether it fails for some integers: if what it gives does not fit, to
+    /// divide by 0, or to shift by more bits than there are.
+    pub fn can_fail(self) -> bool {
+        use BinOp::*;
+        matches!(self, Add | Sub | Mul | Div | Rem | Shl | Shr)
+    }
+}
+
 impl Expr {
     /// An integer literal, of a type to be inferred.
     pub fn int(n: i128) -> Expr {
