@@ -2930,7 +2930,9 @@ impl FnGen {
         self.take(c, inner)?;
         let v = self.local(val);
         self.emit(I::LocalSet(v));
-        let (good, bad) = try_cases(&cases)?;
+        let (good, bad) = ty
+            .good_and_bad()
+            .ok_or("? on something that is not an Option or Result")?;
         self.emit(I::LocalGet(v));
         self.emit(I::StructGet {
             struct_type_index: base,
@@ -2988,7 +2990,9 @@ impl FnGen {
         else {
             return Err("? in a function that returns no Option or Result".into());
         };
-        let (_, tag) = try_cases(&rcases)?;
+        let (_, tag) = ret
+            .good_and_bad()
+            .ok_or("? in a function that returns no Option or Result")?;
         match (&bad.1, &rcases[tag].1) {
             (Some(CaseBody { ty: st, .. }), Some(CaseBody { ty: rst, .. })) => {
                 self.emit(I::I32Const(tag as i32));
@@ -4051,16 +4055,6 @@ pub fn unary_text(op: UnOp) -> &'static str {
 /// Which of `def`'s parameters take what they are given.
 fn owns(def: &FnDef) -> Vec<bool> {
     def.params.iter().map(|p| p.own).collect()
-}
-
-/// Which of the cases of an Option or a Result `?` goes on with (Some or Ok),
-/// and which it returns.
-fn try_cases(cases: &[super::Case]) -> Result<(usize, usize), String> {
-    match cases {
-        [(a, _), (b, _)] if matches!((&**a, &**b), ("Ok", "Err")) => Ok((0, 1)),
-        [(a, _), (b, _)] if matches!((&**a, &**b), ("None", "Some")) => Ok((1, 0)),
-        _ => Err("? on something that is not an Option or Result".into()),
-    }
 }
 
 /// The case `name` of the enum `ty`, one with named fields: its tag, its
