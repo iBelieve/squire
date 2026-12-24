@@ -1,0 +1,109 @@
+// How large a packet can be on its way to another machine (RFC 1191). The
+// first network is known, but a later one may take less. A router there says
+// so if a packet must not be split, and drops it.
+//
+// Some routers drop it and say nothing. Then answers stay out, and it is a
+// guess that the size is why (as RFC 4821 has it, but simpler).
+use @/time/SECOND
+use @/wire/MTU
+
+/// The lowest size to go down to, whatever someone says: tiny packets would
+/// be mostly headers. Routers may split those of this size.
+pub const LOWEST = 552
+
+/// What nearly all networks take: every one that has IPv6 does.
+const COMMON = 1280
+
+/// How long that counts. The way there may change, so larger packets are
+/// tried again after it.
+const LEARNED_FOR = 600 * SECOND
+
+/// The most machines to keep this for.
+const MAX_PATHS = 64
+
+/// The way to one machine, for all connections there.
+pub class Path {
+    address: U32,
+    var learned: Int,
+    var until: Int,
+    invariant learned >= LOWEST && learned <= MTU
+}
+
+/// The largest packet to send now.
+pub fn Path.size(self, now: Int) -> Int
+    ensures result >= LOWEST && result <= MTU
+{
+    if now < self.until { self.learned } else { MTU }
+}
+
+/// Whether routers may split the packets sent now: only once there is
+/// nothing smaller to go to.
+pub fn Path.may_split(self, now: Int) -> Bool {
+    self.size(now) == LOWEST
+}
+
+/// Packets of more than `size` do not get there.
+pub fn Path.narrow(self, size: Int, now: Int) {
+    if size < self.size(now) {
+        self.learned = max(size, LOWEST)
+        self.until = now + LEARNED_FOR
+    }
+}
+
+/// The size to try if packets of `size` do not get there and nobody says
+/// what would.
+pub fn smaller(size: Int) -> Int {
+    if size > COMMON { COMMON } else { LOWEST }
+}
+
+pub class Paths {
+    /// The oldest first.
+    var known: List<Path>,
+    invariant known.len() <= MAX_PATHS
+}
+
+pub fn Paths.new() -> Paths {
+    Paths { known: [] }
+}
+
+/// The way to `address`.
+pub fn Paths.to(self, address: U32) -> Path {
+    if let Some(path) = self.known.iter().find(fn(path) { path.address == address }) {
+        return path
+    }
+    if self.known.len() == MAX_PATHS {
+        let _ = self.known.pop_first()
+    }
+    let path = Path { address, learned: MTU, until: 0 }
+    self.known.push(path)
+    path
+}
+
+/// Forget all, as on another network.
+pub fn Paths.clear(self) {
+    self.known = []
+}
+
+test "a path gets narrower, down to a limit, and that is forgotten" {
+    let path = Paths().to(5)
+    assert_eq((path.size(0), path.may_split(0)), (MTU, false))
+    path.narrow(size: 1400, now: 0)
+    // No news.
+    path.narrow(size: 1400, now: SECOND)
+    path.narrow(size: 1450, now: SECOND)
+    assert_eq((path.size(LEARNED_FOR - 1), path.size(LEARNED_FOR)), (1400, MTU))
+    path.narrow(size: 0, now: 5)
+    assert_eq((path.size(5), path.may_split(5)), (LOWEST, true))
+    assert_eq((smaller(1500), smaller(1280), smaller(100)), (1280, 552, 552))
+}
+
+test "connections to one machine share its path, and only so many are kept" {
+    let paths = Paths()
+    let path = paths.to(5)
+    assert(paths.to(5) === path && !(paths.to(6) === path), "each machine has one")
+    for i in 0..100 { let _ = paths.to(u32(100 + i)) }
+    assert_eq(paths.known.len(), MAX_PATHS)
+    assert(!(paths.to(5) === path), "it was the oldest")
+    paths.clear()
+    assert_eq(paths.known.len(), 0)
+}

@@ -53,9 +53,16 @@ record Ip be {
 
 const IP = 20
 
-/// The bits of `fragment` that say this is not a whole datagram: more come,
-/// or it does not start at 0.
-const IN_FRAGMENTS = u16(0x3fff)
+/// The most data in a packet, however many frames that takes, and in one that
+/// this stack sends, which is in one frame.
+const MAX_DATA = 0xffff - IP
+const MAX_WHOLE = MTU - IP
+
+/// What the bits of `fragment` say: not to split the packet, that more of it
+/// comes after this, and where this starts, in 8 bytes.
+const STAYS_WHOLE = u16(0x4000)
+const HAS_MORE = u16(0x2000)
+const STARTS_AT = u16(0x1fff)
 
 pub const ICMP = u8(1)
 pub const TCP = u8(6)
@@ -86,8 +93,10 @@ pub const ACK = u8(16)
 
 const TCP_SIZE = 20
 
-/// The most data in a TCP segment that needs no options.
-pub const MAX_SEGMENT = MTU - IP - TCP_SIZE
+/// The headers of a packet with a TCP segment that needs no options, and the
+/// most data in one.
+pub const HEADERS = IP + TCP_SIZE
+pub const MAX_SEGMENT = MTU - HEADERS
 
 /// A packet from or to the network, without its headers.
 pub record Packet {
@@ -95,7 +104,15 @@ pub record Packet {
     target: U32,
     protocol: U8,
     data: Bytes,
+    /// Whether routers must drop it rather than split it.
+    stays_whole: Bool = false,
+    /// Which part of a packet it is, if not a whole one.
+    fragment: Option<Fragment> = None,
 }
+
+/// A part of the packet that its sender gave the number `id`: where in that
+/// packet's data it starts, and whether more comes after it.
+pub record Fragment { id: U16, at: Int, has_more: Bool }
 
 /// A UDP datagram, without its header.
 pub record Datagram { source: U16, target: U16, data: Bytes }
@@ -171,25 +188,37 @@ pub fn framed(kind: U16, source: Bytes, target: Bytes, data: Bytes) -> Bytes {
     frame
 }
 
-/// An IPv4 packet with a header, number `id` of its sender.
-pub fn Packet.to_bytes(self, id: U16) -> Bytes
-    requires self.data.len() <= MTU - IP
+/// The header of an IPv4 packet, number `id` of its sender, but that of a
+/// fragment has the number of the whole one.
+fn Packet.header(self, id: U16) -> Bytes
+    requires self.data.len() <= MAX_DATA
 {
+    let part = self.fragment.unwrap_or(Fragment { id, at: 0, has_more: false })
+    let more = if part.has_more { HAS_MORE } else { u16(0) }
     let ip = Ip {
         length: u16(IP + self.data.len()),
-        id,
+        id: part.id,
+        fragment: u16(part.at / 8) | more | (if self.stays_whole { STAYS_WHOLE } else { 0 }),
         protocol: self.protocol,
         source: self.source,
         target: self.target,
     }
     var raw = ip.to_bytes()
     raw.set_be(10, checksum(add_up(0, raw)))
+    raw
+}
+
+/// An IPv4 packet with a header, number `id` of its sender.
+pub fn Packet.to_bytes(self, id: U16) -> Bytes
+    requires self.data.len() <= MAX_WHOLE
+{
+    var raw = self.header(id)
     raw.push_bytes(self.data)
     raw
 }
 
-/// The packet that starts at `at` in `raw`, if that is a whole one and not
-/// damaged.
+/// The packet, or fragment of one, that starts at `at` in `raw`, if all of it
+/// is there and not damaged.
 pub fn Packet.from_bytes(raw: Bytes, at: Int) -> Result<Packet, Str> {
     let ip = Ip.from_bytes(raw, at)?
     let size = int(ip.version & 15) * 4
@@ -200,15 +229,29 @@ pub fn Packet.from_bytes(raw: Bytes, at: Int) -> Result<Packet, Str> {
     if checksum(add_up(0, raw[at..at + size])) != 0 {
         return Err("a damaged header")
     }
-    if ip.fragment & IN_FRAGMENTS != 0 {
-        return Err("a fragment")
-    }
+    let fragment = ip.part(size: length - size)?
     Ok(Packet {
         source: ip.source,
         target: ip.target,
         protocol: ip.protocol,
         data: raw[at + size..at + length],
+        stays_whole: ip.fragment & STAYS_WHOLE != 0,
+        fragment,
     })
+}
+
+/// Which part of a packet comes after this header, with `size` bytes. None if
+/// that is a whole one.
+fn Ip.part(self, size: Int) -> Result<Option<Fragment>, Str> {
+    let at = int(self.fragment & STARTS_AT) * 8
+    let has_more = self.fragment & HAS_MORE != 0
+    if at == 0 && !has_more {
+        return Ok(None)
+    }
+    if size == 0 || at + size > MAX_DATA || (has_more && size % 8 != 0) {
+        return Err("a fragment that makes no sense")
+    }
+    Ok(Some(Fragment { id: self.id, at, has_more }))
 }
 
 /// The packet with this datagram from `source` to `target`.
@@ -340,6 +383,7 @@ const ECHO = u8(8)
 const ECHO_ANSWER = u8(0)
 const UNREACHABLE = u8(3)
 const NO_PORT = u8(3)
+const TOO_LARGE = u8(4)
 
 fn icmp(kind: U8, code: U8, rest: U32, data: Bytes) -> Bytes {
     var raw = Icmp { kind, code, rest }.to_bytes()
@@ -354,6 +398,9 @@ pub fn pong(packet: Packet) -> Result<Packet, Str> {
     if asked.kind != ECHO || checksum(add_up(0, packet.data)) != 0 {
         return Err("no ping")
     }
+    if packet.data.len() > MAX_WHOLE {
+        return Err("a ping whose answer does not fit in a frame")
+    }
     let data = icmp(kind: ECHO_ANSWER, code: 0, asked.rest, packet.data[Icmp.size()..packet.data.len()])
     Ok(Packet { source: packet.target, target: packet.source, protocol: ICMP, data })
 }
@@ -361,10 +408,60 @@ pub fn pong(packet: Packet) -> Result<Packet, Str> {
 /// The answer to `packet`, a datagram to a port that nobody has. It quotes
 /// the start of the packet.
 pub fn no_port(packet: Packet) -> Packet {
-    let whole = packet.to_bytes(0)
-    let quote = whole[0..min(whole.len(), IP + 8)]
+    var quote = packet.header(0)
+    quote.push_bytes(packet.data[0..min(packet.data.len(), 8)])
     let data = icmp(kind: UNREACHABLE, code: NO_PORT, 0, quote)
     Packet { source: packet.target, target: packet.source, protocol: ICMP, data }
+}
+
+/// What a router says that dropped a packet with a TCP segment, since that was
+/// too large for the next network and must not be split (RFC 1191).
+pub record TooLarge {
+    /// The two ends and the place of the segment, and the size of its packet.
+    source: U32,
+    target: U32,
+    source_port: U16,
+    target_port: U16,
+    seq: U32,
+    size: Int,
+    /// The largest packet that the network takes, or 0 if the router does not
+    /// say, as very old ones do not.
+    limit: Int,
+}
+
+/// The start of a segment, which is all that a router has to quote.
+record Quote be { source: U16 at 0, target: U16 at 2, seq: U32 at 4 }
+
+/// What `packet` says of a segment that was too large, if that is what it is.
+pub fn TooLarge.from_packet(packet: Packet) -> Result<TooLarge, Str> {
+    let news = Icmp.from_bytes(packet.data, 0)?
+    if news.kind != UNREACHABLE || news.code != TOO_LARGE || checksum(add_up(0, packet.data)) != 0 {
+        return Err("no news of a packet that was too large")
+    }
+    let ip = Ip.from_bytes(packet.data, Icmp.size())?
+    let size = int(ip.version & 15) * 4
+    if ip.version >> 4 != 4 || size < IP || ip.protocol != TCP || ip.fragment & STARTS_AT != 0 {
+        return Err("not the start of a segment")
+    }
+    let quote = Quote.from_bytes(packet.data, Icmp.size() + size)?
+    Ok(TooLarge {
+        source: ip.source,
+        target: ip.target,
+        source_port: quote.source,
+        target_port: quote.target,
+        seq: quote.seq,
+        size: int(ip.length),
+        limit: int(news.rest & 0xffff),
+    })
+}
+
+/// What a router at `router` says that takes `limit` bytes at most and did
+/// not send on `packet`. Only the tests are routers.
+pub fn too_large(packet: Packet, router: U32, limit: Int) -> Packet {
+    var quote = packet.header(0)
+    quote.push_bytes(packet.data[0..min(packet.data.len(), 8)])
+    let data = icmp(kind: UNREACHABLE, code: TOO_LARGE, u32(limit), quote)
+    Packet { source: router, target: packet.source, protocol: ICMP, data }
 }
 
 test "the checksum is the standard's" {
@@ -398,11 +495,40 @@ test "a packet reads as it was written, and damage shows" {
     }
 }
 
-test "fragments are refused" {
-    var raw = Packet { source: 1, target: 2, protocol: UDP, data: bytes(8) }.to_bytes(1)
-    raw.set_be(6, u16(0x2000))
-    raw.set_be(10, raw.u16_be(10) - 0x2000)
-    assert_eq(Packet.from_bytes(raw, 0), Err("a fragment"))
+test "a fragment says where it belongs" {
+    let whole = Packet { source: 1, target: 2, protocol: UDP, data: bytes(8) }
+    let read = fn(at: Int, has_more: Bool, size: Int) {
+        let packet = Packet { data: bytes(size), fragment: Some(Fragment { id: 7, at, has_more }), ..whole }
+        Packet.from_bytes(packet.to_bytes(1), 0).map(fn(read) { (read == packet, read.fragment is Some(_)) })
+    }
+    assert_eq(read(0, true, 8), Ok((true, true)))
+    assert_eq(read(24, true, 8), Ok((true, true)))
+    assert_eq(read(24, false, 5), Ok((true, true)))
+    assert_eq(read(0, false, 5), Ok((false, false)))
+    let stays = Packet { stays_whole: true, ..whole }
+    assert_eq((Packet.from_bytes(stays.to_bytes(1), 0), stays.to_bytes(1)[6]), (Ok(stays), u8(0x40)))
+    // Nothing in it, not a multiple of 8 before the end, and past the end of
+    // the largest packet there can be.
+    for (at, has_more, size) in [(24, false, 0), (0, true, 0), (0, true, 9), (65528, false, 8)] {
+        assert_eq(read(at, has_more, size), Err("a fragment that makes no sense"))
+    }
+}
+
+test "what a router says of a segment reads as it was written" {
+    let segment = Segment { source: 80, target: 5000, seq: 77, flags: ACK, data: bytes(1000) }
+    let sent = segment.packet(source: 1, target: 2)
+    let news = too_large(sent, router: 9, limit: 900)
+    assert_eq((news.source, news.target), (u32(9), u32(1)))
+    let read = TooLarge { source: 1, target: 2, source_port: 80, target_port: 5000, seq: 77, size: 1040, limit: 900 }
+    assert_eq(TooLarge.from_packet(news), Ok(read))
+    for at in 0..news.data.len() {
+        var bad = bytes(news.data)
+        bad[at] ^= 4
+        assert(TooLarge.from_packet(Packet { data: bad, ..news }) is Err(_), "byte {at} is damaged, and nothing shows")
+        assert(TooLarge.from_packet(Packet { data: news.data[0..at], ..news }) is Err(_), "{at} bytes are not all of it")
+    }
+    let datagram = Datagram { source: 80, target: 5000, data: bytes(1000) }.packet(source: 1, target: 2)
+    assert_eq(TooLarge.from_packet(too_large(datagram, router: 9, limit: 900)), Err("not the start of a segment"))
 }
 
 test "a segment reads as it was written, but for what only others say" {
@@ -444,4 +570,7 @@ test "a datagram to a port that nobody has is quoted" {
     assert_eq((answer.source, answer.target, answer.data.len()), (u32(2), u32(1), 8 + 28))
     assert_eq((answer.data[0], answer.data[1], checksum(add_up(0, answer.data))), (u8(3), u8(3), u16(0)))
     assert_eq(dotted(0x0102_03ff), "1.2.3.255")
+    // One that came in fragments, larger than a frame.
+    let large = Packet { source: 1, target: 2, protocol: UDP, data: bytes(5000) }
+    assert_eq(no_port(large).data.len(), 8 + 28)
 }

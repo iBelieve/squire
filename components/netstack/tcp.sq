@@ -7,13 +7,15 @@
 //
 // Of what is optional in TCP, it has: sending again after three repeated
 // acknowledgements (RFC 6582), telling the peer which data came after a gap
-// (RFC 2018), and not trusting a reset or SYN that a stranger could have
-// made up (RFC 5961). It has no window scaling, since its buffers are no
-// larger than a window without that.
+// (RFC 2018), not trusting a reset or SYN that a stranger could have made up
+// (RFC 5961), and segments of the size that the way to the peer takes
+// (paths.sq). It has no window scaling, since its buffers are no larger than a
+// window without that.
 use @/buffers/{Incoming, Outgoing}
 use @/pace/{Flight, Patience}
+use @/paths/{Path, smaller}
 use @/time/{NEVER, SECOND}
-use @/wire/{ACK, FIN, MAX_SEGMENT, PSH, RST, SYN, Segment, dotted}
+use @/wire/{ACK, FIN, HEADERS, MAX_SEGMENT, PSH, RST, SYN, Segment, TooLarge, dotted}
 
 /// How many bytes wait in a connection each way: the largest window that TCP
 /// can say without scaling.
@@ -80,6 +82,10 @@ pub class Connection {
     var window: Int,
     var max_window: Int,
     var window_said: (Int, Int),
+    /// The most data that the peer takes in a segment, and how large packets
+    /// on the way there can be.
+    var peer_mss: Int,
+    path: Path,
     flight: Flight,
     patience: Patience,
     /// When to send again what is not acknowledged.
@@ -138,7 +144,7 @@ pub class Connection {
 /// The two ends of a connection.
 pub record Ends { local: U32, local_port: U16, remote: U32, remote_port: U16 }
 
-fn connection(ends: Ends, phase: Phase, start: U32, now: Int) -> Connection {
+fn connection(ends: Ends, phase: Phase, path: Path, start: U32, now: Int) -> Connection {
     Connection {
         local: ends.local,
         remote: ends.remote,
@@ -154,6 +160,8 @@ fn connection(ends: Ends, phase: Phase, start: U32, now: Int) -> Connection {
         window: 1,
         max_window: 1,
         window_said: (-1, 0),
+        peer_mss: DEFAULT_MSS,
+        path,
         flight: Flight(DEFAULT_MSS),
         patience: Patience(),
         resend_at: NEVER,
@@ -187,24 +195,30 @@ fn connection(ends: Ends, phase: Phase, start: U32, now: Int) -> Connection {
 
 /// A connection to make. `start` is its first sequence number, which nobody
 /// outside should be able to guess.
-pub fn Connection.call(ends: Ends, start: U32, now: Int) -> Connection {
-    connection(ends, .Calling, start, now)
+pub fn Connection.call(ends: Ends, path: Path, start: U32, now: Int) -> Connection {
+    connection(ends, .Calling, path, start, now)
 }
 
 /// The connection that `syn` asks for.
-pub fn Connection.answer(ends: Ends, syn: Segment, start: U32, now: Int) -> Connection {
-    let new = connection(ends, .Called, start, now)
-    new.greet(syn)
+pub fn Connection.answer(ends: Ends, syn: Segment, path: Path, start: U32, now: Int) -> Connection {
+    let new = connection(ends, .Called, path, start, now)
+    new.greet(syn, now)
     new
 }
 
 /// Note what the peer's SYN says.
-fn Connection.greet(self, syn: Segment) {
+fn Connection.greet(self, syn: Segment, now: Int) {
     self.their_start = syn.seq
-    self.flight.set_mss(min(max(syn.mss.unwrap_or(DEFAULT_MSS), MIN_MSS), MAX_SEGMENT))
+    self.peer_mss = max(syn.mss.unwrap_or(DEFAULT_MSS), MIN_MSS)
+    self.flight.set_mss(self.mss(now))
     self.may_sack = syn.may_sack
     self.window = syn.window
     self.max_window = syn.window
+}
+
+/// The most data that a segment can have now.
+fn Connection.mss(self, now: Int) -> Int {
+    min(self.peer_mss, self.path.size(now) - HEADERS)
 }
 
 // Sequence numbers and places.
@@ -228,6 +242,15 @@ fn Connection.expected(self) -> Int {
 /// Whether this is the connection that `segment`, from `remote`, is for.
 pub fn Connection.is_for(self, segment: Segment, remote: U32) -> Bool {
     segment.target == self.local_port && segment.source == self.remote_port && remote == self.remote
+}
+
+/// Whether `news` is of a segment that is under way here. A stranger who makes
+/// up such news would have to guess where that is.
+pub fn Connection.has_sent(self, news: TooLarge) -> Bool {
+    let at = place(start: self.start, number: news.seq, near: self.acked)
+    self.phase == .Open && news.source == self.local && news.source_port == self.local_port &&
+        news.target == self.remote && news.target_port == self.remote_port &&
+        self.acked <= at && at < self.top && at + news.size - HEADERS <= self.top
 }
 
 /// Who the peer is: `192.0.2.1:50000`.
@@ -270,7 +293,7 @@ fn Connection.arrive_first(self, segment: Segment, now: Int) {
         return
     }
     self.hear(now)
-    self.greet(segment)
+    self.greet(segment, now)
     self.owes_ack = true
     if segment.has(ACK) {
         self.advance(acked: 1, now)
@@ -487,6 +510,7 @@ pub fn Connection.segments(self, most: Int, now: Int) -> List<Segment> {
             out.push(self.syn(now))
         }
         .Open | .Resting => {
+            self.follow_path(now)
             if self.resends {
                 self.resends = false
                 out.push(self.first_again(now))
@@ -538,6 +562,23 @@ fn Connection.look_at_clock(self, now: Int) {
     }
 }
 
+/// Send segments of the size that the path takes now.
+fn Connection.follow_path(self, now: Int) {
+    let mss = self.mss(now)
+    let is_less = mss < self.flight.mss
+    if mss != self.flight.mss {
+        self.flight.resize(mss)
+    }
+    if is_less && self.top > self.acked {
+        // Those under way were too large, so they do not get there.
+        self.next = self.acked
+        self.small_end = self.acked
+        self.resends = false
+        self.timed = None
+        self.resend_at = now + self.patience.wait()
+    }
+}
+
 /// Something goes out that the peer has to answer.
 fn Connection.ask(self, now: Int) {
     self.asked_at = min(self.asked_at, now)
@@ -553,6 +594,12 @@ fn Connection.time_out(self, now: Int) {
     self.timed = None
     if self.top > self.acked && self.window > 0 {
         self.flight.time_out(self.top - self.acked)
+        // Once may be bad luck. If it is not the size, the network takes
+        // nothing at all, and smaller packets do little harm.
+        let size = min(self.top - self.acked, self.flight.mss) + HEADERS
+        if self.patience.tries is 2 | 4 && smaller(size) < size {
+            self.path.narrow(size: smaller(size), now)
+        }
     }
     // Everything since goes again, a little at a time at first. If the peer
     // has some of it, its answer says so.

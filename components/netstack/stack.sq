@@ -2,12 +2,14 @@
 // and `work` puts those to send in `to_send`. Nothing here waits or looks at
 // the clock.
 use @/dhcp/{CLIENT, Dhcp, SERVER, Settings}
+use @/fragments/Fragments
 use @/neighbors/Neighbors
+use @/paths/{Paths, smaller}
 use @/tcp/{Connection, Ends}
 use @/time/NEVER
 use @/wire/{
     ACK, ANSWERS, ASKS, Arp, Datagram, EVERYONE, Ethernet, ICMP, IS_ARP, IS_IP, Packet, RST,
-    SYN, Segment, TCP, UDP, dotted, framed, no_port, pong,
+    SYN, Segment, TCP, TooLarge, UDP, dotted, framed, no_port, pong,
 }
 use sha256/sha256
 
@@ -28,8 +30,10 @@ pub const BACKLOG = 4
 /// The most connections that close after their caller left them.
 const MAX_LEFT = 16
 
-/// How many datagrams a socket keeps until its caller reads them.
+/// How many datagrams a socket keeps until its caller reads them, and how many
+/// bytes in all of them.
 const MAX_DATAGRAMS = 16
+const MAX_KEPT = 128 * 1024
 
 /// The most data in a datagram that is sent whole.
 const MAX_DATAGRAM = 1472
@@ -61,6 +65,8 @@ pub class Stack {
     secret: Bytes,
     var drawn: Int,
     neighbors: Neighbors,
+    fragments: Fragments,
+    paths: Paths,
     dhcp: Dhcp,
     var settings: Option<Settings>,
     /// What to log.
@@ -86,6 +92,8 @@ pub fn Stack.new(mac: Bytes, secret: Bytes, now: Int) -> Stack
         secret: bytes(secret),
         drawn: 0,
         neighbors: Neighbors(),
+        fragments: Fragments(),
+        paths: Paths(),
         dhcp: Dhcp(mac, id, now),
         settings: None,
         news: [],
@@ -134,7 +142,9 @@ pub fn Stack.take(self, frame: Bytes, now: Int) -> Result<Nil, Str> {
             }
             self.take_arp(arp, now)
         }
-        IS_IP => self.take_packet(Packet.from_bytes(frame, Ethernet.size())?, is_mine, now)?
+        IS_IP => if let Some(packet) = self.whole(Packet.from_bytes(frame, Ethernet.size())?, now)? {
+            self.take_packet(packet, is_mine, now)?
+        }
         _ => {}
     }
     Ok(nil)
@@ -171,6 +181,17 @@ fn Stack.take_arp(self, arp: Arp, now: Int) {
     }
 }
 
+/// `packet`, or the one that it completes if it is a fragment. None if more
+/// of that has to come.
+fn Stack.whole(self, packet: Packet, now: Int) -> Result<Option<Packet>, Str> {
+    let fragment = match packet.fragment { Some(fragment) => fragment, None => return Ok(Some(packet)) }
+    let settings = self.settings.ok_or("no address yet")?
+    if packet.target != settings.address && !settings.is_for_all(packet.target) {
+        return Err("a packet for another machine")
+    }
+    Ok(self.fragments.add(packet, fragment, now))
+}
+
 fn Stack.take_packet(self, packet: Packet, is_mine: Bool, now: Int) -> Result<Nil, Str> {
     if packet.protocol == UDP {
         let datagram = Datagram.from_packet(packet)?
@@ -192,11 +213,25 @@ fn Stack.take_packet(self, packet: Packet, is_mine: Bool, now: Int) -> Result<Ni
         return Err("a packet for another machine")
     }
     match packet.protocol {
-        ICMP => self.send(pong(packet)?, now)
+        ICMP => match TooLarge.from_packet(packet) {
+            Ok(news) => self.hear_too_large(news, now),
+            Err(_) => self.send(pong(packet)?, now),
+        }
         TCP => self.take_segment(Segment.from_packet(packet)?, packet.source, now)
         _ => {}
     }
     Ok(nil)
+}
+
+/// A router did not send on a segment. That may be made up, to slow this
+/// machine down, so it has to fit one that is under way (RFC 5927).
+fn Stack.hear_too_large(self, news: TooLarge, now: Int) {
+    let limit = if news.limit == 0 { smaller(news.size) } else { news.limit }
+    if limit < news.size {
+        if let Some(connection) = self.connections.iter().find(fn(connection) { connection.has_sent(news) }) {
+            connection.path.narrow(size: limit, now)
+        }
+    }
 }
 
 fn Stack.take_datagram(self, datagram: Datagram, packet: Packet, is_mine: Bool, now: Int) {
@@ -211,7 +246,8 @@ fn Stack.take_datagram(self, datagram: Datagram, packet: Packet, is_mine: Bool, 
 
 /// Keep a datagram that arrived, if there is room.
 fn Socket.keep(self, one: Received) {
-    if self.received.len() < MAX_DATAGRAMS {
+    let kept = self.received.iter().map(fn(other) { other.data.len() }).sum()
+    if self.received.len() < MAX_DATAGRAMS && kept + one.data.len() <= MAX_KEPT {
         self.received.push(one)
     }
 }
@@ -246,7 +282,7 @@ fn Stack.call_in(self, listener: Listener, syn: Segment, source: U32, now: Int) 
         return
     }
     let ends = Ends { local: settings.address, local_port: syn.target, remote: source, remote_port: syn.source }
-    let connection = Connection.answer(ends, syn, start: self.start(ends, now), now)
+    let connection = Connection.answer(ends, syn, path: self.paths.to(source), start: self.start(ends, now), now)
     listener.add(connection)
     self.connections.push(connection)
 }
@@ -339,12 +375,14 @@ pub fn Stack.work(self, now: Int) {
         let datagram = Datagram { source: CLIENT, target: SERVER, data: message.data }
         self.send(datagram.packet(source: message.source, target: message.target), now)
     }
+    self.fragments.forget_old(now)
     var is_any_over = false
     for connection in self.connections {
         let room = MAX_WAITING - self.to_send.len()
         if room > 0 {
             for segment in connection.segments(most: room, now) {
-                self.send(segment.packet(source: connection.local, target: connection.remote), now)
+                let packet = segment.packet(source: connection.local, target: connection.remote)
+                self.send(Packet { stays_whole: !connection.path.may_split(now), ..packet }, now)
             }
         }
         if connection.next_due() == NEVER && connection.phase == .Over {
@@ -401,6 +439,7 @@ fn Stack.follow_dhcp(self) {
     if old != new {
         // Peers would answer to the old one.
         self.neighbors.clear()
+        self.paths.clear()
         for connection in self.connections {
             connection.abort("this machine's address changed")
         }
@@ -438,7 +477,7 @@ pub fn Stack.connect(self, address: U32, port: U16, now: Int) -> Result<Connecti
     }
     self.check_room()?
     let ends = Ends { local: settings.address, local_port: self.free_port(), remote: address, remote_port: port }
-    let connection = Connection.call(ends, start: self.start(ends, now), now)
+    let connection = Connection.call(ends, path: self.paths.to(address), start: self.start(ends, now), now)
     self.connections.push(connection)
     Ok(connection)
 }

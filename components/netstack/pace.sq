@@ -75,6 +75,22 @@ pub fn Flight.set_mss(self, mss: Int)
     self.fast_until = MAX_FLIGHT
 }
 
+/// Segments have `mss` bytes at most from now on. That others were too large
+/// says nothing of how much the network takes at once, so this stays.
+pub fn Flight.resize(self, mss: Int)
+    requires mss is 1..=65535
+{
+    if mss < self.mss && self.recover is Some(_) {
+        // All goes again, not only what got lost.
+        self.recover = None
+        self.limit = self.fast_until
+    }
+    self.repeats = 0
+    self.mss = mss
+    self.limit = max(self.limit, mss)
+    self.fast_until = max(self.fast_until, mss)
+}
+
 /// The peer acknowledged `count` more bytes, all before `place`. Gives
 /// whether the segment at `place` is lost too, as it is if a loss is not
 /// made up for yet.
@@ -185,4 +201,17 @@ test "without any answer it starts over, and after a rest too" {
     assert_eq(flight.limit, 10_000)
     flight.set_mss(500)
     assert_eq(flight.limit, 5000)
+}
+
+test "another size of segments leaves how much is under way" {
+    let flight = Flight(1000)
+    flight.limit = 50_000
+    flight.resize(500)
+    assert_eq((flight.mss, flight.limit), (500, 50_000))
+    flight.time_out(1000)
+    flight.resize(1400)
+    assert_eq((flight.mss, flight.limit, flight.fast_until), (1400, 1400, 1400))
+    for _ in 0..3 { let _ = flight.repeat(under_way: 10_000, end: 20_000) }
+    flight.resize(1000)
+    assert_eq((flight.recover, flight.limit), (None, 5000))
 }

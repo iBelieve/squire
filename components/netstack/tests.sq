@@ -5,7 +5,10 @@ use @/dhcp/Settings
 use @/stack/{BACKLOG, MAX_ACCEPTED, MAX_SOCKETS, Received, Stack}
 use @/tcp/{BUFFER, Connection}
 use @/time/{MILLISECOND, NEVER, SECOND}
-use @/wire/{ACK, ANSWERS, Arp, Datagram as Asked, FIN, IS_ARP, Packet, RST, SYN, Segment, TCP, UDP, framed, pong}
+use @/wire/{
+    ACK, ANSWERS, Arp, Datagram as Asked, FIN, Fragment, HEADERS, IS_ARP, IS_IP, MTU, Packet, RST,
+    SYN, Segment, TCP, UDP, framed, pong, too_large,
+}
 
 /// The addresses of the two.
 const A = u32(0x0a00_0001)
@@ -23,6 +26,10 @@ class Net {
     var trouble: Int,
     /// Whether nothing gets through at all.
     var is_cut: Bool,
+    /// The largest packet that a router between the two sends on, and whether
+    /// it says so when it drops one.
+    var limit: Int,
+    var is_silent: Bool,
     /// Where its random numbers are, the same in each run.
     var random: Int,
     /// The segments that arrived.
@@ -39,13 +46,49 @@ pub fn stack(address: U32, name: Int) -> Stack {
 }
 
 fn net() -> Net {
-    Net { a: stack(A, name: 1), b: stack(B, name: 2), now: SECOND, flying: [], trouble: 0, is_cut: false, random: 1, seen: [] }
+    Net { a: stack(A, name: 1), b: stack(B, name: 2), now: SECOND, flying: [], trouble: 0, is_cut: false, limit: MTU, is_silent: false, random: 1, seen: [] }
 }
 
 /// Whether to do what happens to `percent` of all frames.
 fn Net.happens(self, percent: Int) -> Bool {
     self.random = (self.random * 1103515245 + 12345) % 2147483648
     self.random / 65536 % 100 < percent
+}
+
+/// The frames that get past the router of `frame`, or `None` if it goes as it
+/// is.
+fn Net.route(self, frame: Bytes, to_a: Bool) -> Option<List<Bytes>> {
+    let packet = Packet.from_bytes(frame, 14).ok()?
+    if packet.data.len() + 20 <= self.limit {
+        return None
+    }
+    let framed_as = fn(one: Packet) {
+        framed(IS_IP, source: bytes(frame[6..12]), target: bytes(frame[0..6]), data: one.to_bytes(0))
+    }
+    if !packet.stays_whole {
+        // The header has the packet's number at 4.
+        return Some(pieces(packet, id: frame.u16_be(18), most: self.limit - 20).iter().map(framed_as).to_list())
+    }
+    if !self.is_silent {
+        let news = too_large(packet, router: 0x0a00_00fe, limit: self.limit).to_bytes(1)
+        self.launch(framed(IS_IP, source: bytes(6), target: bytes(frame[6..12]), data: news), !to_a)
+    }
+    Some([])
+}
+
+/// The fragments of `packet`, with `most` bytes of data each.
+fn pieces(packet: Packet, id: U16, most: Int) -> List<Packet> {
+    let size = packet.data.len()
+    let step = most / 8 * 8
+    (0..(size + step - 1) / step).iter().map(fn(i) {
+        let at = i * step
+        let end = min(at + step, size)
+        Packet {
+            data: packet.data[at..end],
+            fragment: Some(Fragment { id, at, has_more: end < size }),
+            ..packet
+        }
+    }).to_list()
 }
 
 fn Net.launch(self, frame: Bytes, to_a: Bool) {
@@ -65,7 +108,7 @@ fn Net.step(self, until: Int) {
     for (stack, to_a) in [(self.a, false), (self.b, true)] {
         stack.work(self.now)
         for frame in stack.take_frames() {
-            self.launch(frame, to_a)
+            for part in self.route(frame, to_a).unwrap_or([frame]) { self.launch(part, to_a) }
         }
     }
     let due = min(min(self.a.next_due(), self.b.next_due()), min(until, self.now + SECOND))
@@ -669,4 +712,177 @@ test "only a machine itself says where it is" {
     let frame = framed(IS_ARP, source: net.b.mac, target: net.a.mac, data: wrong.to_bytes())
     assert_eq(net.a.take(frame, net.now), Err("an address from another machine"))
     assert_eq(net.a.neighbors.find(B, net.now), Some(net.b.mac))
+}
+
+/// The size of the largest packet with a segment that arrived since the last
+/// time.
+fn Net.largest(self) -> Int {
+    take(self.seen).iter().map(fn(segment) { segment.data.len() + HEADERS }).reduce(0, max)
+}
+
+test "it goes by what routers say of the size, at once" {
+    let net = net()
+    let (ours, theirs) = net.connect()?
+    let data = text(100_000)
+    net.limit = 1000
+    let start = net.now
+    assert(net.carry(from: ours, to: theirs, data)? == data, "what came is not what was sent")
+    assert(net.now - start < 200 * MILLISECOND, "it took {(net.now - start) / MILLISECOND} ms")
+    assert_eq(net.largest(), 1000)
+    // The next connection knows it from the start: the router drops nothing.
+    let listener = net.b.listen(7)?
+    let next = net.a.connect(B, 7, net.now)?
+    let _ = next.send(data[0..3000])?
+    net.is_silent = true
+    net.until(fn() { net.b.accept(listener) is Some(_) })?
+    net.pass(50 * MILLISECOND)
+    assert_eq((next.acked, net.largest()), (3001, 1000))
+}
+
+test "larger packets are tried again after a while" {
+    let net = net()
+    let (ours, theirs) = net.connect()?
+    let data = text(5000)
+    let send = fn() {
+        let start = net.now
+        let _ = ours.send(data)
+        var come = 0
+        let _ = net.until(fn() {
+            if let Ok(Some(more)) = theirs.receive(BUFFER) { come += more.len() }
+            come == data.len()
+        })
+        (net.largest(), net.now - start < SECOND)
+    }
+    net.limit = 1400
+    assert_eq(send(), (1400, true))
+    net.pass(300 * SECOND)
+    net.limit = MTU
+    assert_eq(send(), (1400, true))
+    net.pass(300 * SECOND)
+    assert_eq(send(), (MTU, true))
+}
+
+test "a path that takes very little splits packets of the lowest size" {
+    let net = net()
+    let (ours, theirs) = net.connect()?
+    let data = text(20_000)
+    net.limit = 100
+    assert(net.carry(from: ours, to: theirs, data)? == data, "what came is not what was sent")
+    // They arrive in fragments, which are no segments to `seen`.
+    assert_eq((ours.path.size(net.now), ours.path.may_split(net.now)), (552, true))
+}
+
+test "a router that says nothing holds a connection up only a little" {
+    for (limit, seconds) in [(1400, 2), (1000, 10)] {
+        let net = net()
+        let (ours, theirs) = net.connect()?
+        let data = text(50_000)
+        net.limit = limit
+        net.is_silent = true
+        let start = net.now
+        assert(net.carry(from: ours, to: theirs, data)? == data, "what came is not what was sent")
+        assert(net.now - start < seconds * SECOND, "it took {(net.now - start) / MILLISECOND} ms")
+    }
+}
+
+test "bytes arrive whole over a narrow path with trouble" {
+    for limit in [1400, 700, 300] {
+        let net = net()
+        net.trouble = 5
+        net.random = limit
+        net.limit = limit
+        let (ours, theirs) = net.connect()?
+        let data = text(60_000)
+        assert(net.carry(from: ours, to: theirs, data)? == data, "what came is not what was sent")
+        assert(net.carry(from: theirs, to: ours, data)? == data, "what came back is not what was sent")
+    }
+}
+
+test "a stranger cannot make packets smaller" {
+    let net = net()
+    let (ours, _) = net.connect()?
+    let _ = ours.send(text(3000))?
+    net.is_cut = true
+    net.step(net.now + MILLISECOND)
+    let sent = Segment {
+        source: ours.local_port,
+        target: ours.remote_port,
+        seq: ours.start.wrapping_add(u32(ours.acked)),
+        flags: ACK,
+        data: bytes(1460),
+    }
+    let tell = fn(segment: Segment, target: U32, limit: Int) {
+        let news = too_large(segment.packet(source: A, target), router: 0x0a00_00fe, limit)
+        let _ = net.a.take(framed(IS_IP, source: bytes(6), target: net.a.mac, data: news.to_bytes(1)), net.now)
+        ours.path.size(net.now)
+    }
+    for off in [-1, 3000, 100_000, 1 << 31] {
+        let seq = sent.seq.wrapping_add(u32(off & 0xffff_ffff))
+        assert_eq(tell(Segment { seq, ..sent }, B, 600), MTU)
+    }
+    // More than is under way after that place.
+    assert_eq(tell(Segment { seq: sent.seq.wrapping_add(2000), ..sent }, B, 600), MTU)
+    assert_eq(tell(Segment { source: ours.local_port ^ 1, ..sent }, B, 600), MTU)
+    assert_eq(tell(Segment { target: 8, ..sent }, B, 600), MTU)
+    assert_eq(tell(sent, 0x0a00_0003, 600), MTU)
+    // This would have got through.
+    assert_eq(tell(sent, B, 1500), MTU)
+    // The true news, from an old router that gives no size, then another.
+    assert_eq(tell(sent, B, 0), 1280)
+    assert_eq(tell(sent, B, 1), 552)
+    assert_eq(tell(sent, B, 1400), 552)
+}
+
+test "a datagram that was split arrives, once all of it is here" {
+    let net = net()
+    let ours = net.a.bind()?
+    let theirs = net.b.bind()?
+    net.limit = 576
+    for size in [1472, 0, 549] {
+        net.a.send_to(ours, B, theirs.port, text(size), net.now)?
+        net.pass(SECOND)
+        assert_eq(theirs.next().map(fn(got) { got.data }), Some(text(size)))
+    }
+    net.trouble = 20
+    var come = 0
+    for _ in 0..50 {
+        net.a.send_to(ours, B, theirs.port, text(1400), net.now)?
+        net.pass(SECOND)
+        while let Some(got) = theirs.next() {
+            assert(got.data == text(1400), "what came is not what was sent")
+            come += 1
+        }
+    }
+    assert(come is 10..=60, "{come} came")
+    net.pass(40 * SECOND)
+    assert_eq(net.b.fragments.partial.len(), 0)
+}
+
+/// Give b `packet` in fragments, as a would send it.
+fn Net.give_split(self, packet: Packet) {
+    for one in pieces(packet, id: 3, most: 1480) {
+        let _ = self.b.take(framed(IS_IP, source: self.a.mac, target: self.b.mac, data: one.to_bytes(0)), self.now)
+    }
+}
+
+test "large packets do no harm" {
+    let net = net()
+    let _ = net.b.neighbors.learn(A, net.a.mac, net.now, is_wanted: true)
+    let theirs = net.b.bind()?
+    let large = fn(port: U16) { Asked { source: 5, target: port, data: text(60_000) }.packet(source: A, target: B) }
+    for _ in 0..5 { net.give_split(large(theirs.port)) }
+    // Only two fit in what a socket keeps.
+    assert_eq(theirs.received.len(), 2)
+    assert(theirs.next().map(fn(got) { got.data }) == Some(text(60_000)), "what came is not what was sent")
+    // Nobody has this port: the answer quotes only the start.
+    net.give_split(large(9))
+    assert_eq(net.b.take_frames().iter().map(fn(frame) { frame.len() }).to_list(), [14 + 20 + 8 + 28])
+    // A ping too large to answer, and a segment of no connection.
+    net.give_split(Packet { source: A, target: B, protocol: 1, data: bytes([u8(8), 0, 0xf7, 0xff]) + bytes(5000) })
+    assert_eq(net.b.take_frames(), [])
+    net.give_split(Segment { source: 1, target: 9, seq: 1, flags: ACK, data: bytes(9000) }.packet(source: A, target: B))
+    assert_eq(net.b.take_frames().len(), 1)
+    // Pieces for others take no memory.
+    net.give_split(Packet { source: A, target: A, protocol: UDP, data: bytes(5000) })
+    assert_eq(net.b.fragments.partial.len(), 0)
 }
