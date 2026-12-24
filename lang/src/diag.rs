@@ -15,7 +15,7 @@ use crate::dupes;
 use crate::fix::Fix;
 use crate::lexer::{Pos, SyntaxError};
 use crate::package::{Source, Wrong};
-use crate::prove::Proofs;
+use crate::prove::{Proofs, Which};
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::rc::Rc;
@@ -212,7 +212,12 @@ pub fn checked_program(source: impl Into<Source>, prove: bool) -> Result<Checked
     }
     let mut blocks = vec![prelude.block, program];
     let mistakes = match prove {
-        true => mistakes(&crate::compile::proofs(&checker, &blocks, &public(&blocks[1]))),
+        true => mistakes(&crate::compile::proofs(
+            &checker,
+            &blocks,
+            &public(&blocks[1]),
+            Which::Contracts,
+        )),
         false => Vec::new(),
     };
     let program = blocks.pop().expect("the program");
@@ -274,7 +279,7 @@ impl Checked {
     }
 }
 
-/// What a `todo()` left in says: [`TODO`]'s message.
+/// What a `todo()` left in says.
 pub const TODO_MESSAGE: &str = "todo() marks code not written yet: write it, then delete the todo()";
 
 /// `found` with an error for each `todo()` the checker saw in the last
@@ -974,11 +979,19 @@ static CODES: &[Code] = &[
         name: "resource-lent",
         title: "a lent resource kept, given away or lent twice",
         explain: "A resource lent to a function or a match arm stays its owner's: the borrower cannot keep\n\
-                  it, give it away, change it under the owner, or get it twice in one call.",
+                  it, give it away, change it under the owner, or get it twice in one call. So does one\n\
+                  that a loop over a list, or over xs.iter(), gives its body.\n\n\
+                  for f in files.iter().filter(fn(f) { f.is_open() }) { print(f.name) }",
         patterns: &[
             "is lent to",
             "a resource is lent to one parameter at a time",
             "which cannot keep it or give it away",
+            "only lends them",
+            "that uses resources lent to it",
+            "uses resources that could end first",
+            "Iter lends its items",
+            "and an Iter gives it others for good",
+            "a resource that it is only lent",
         ],
     },
     Code {

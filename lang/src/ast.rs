@@ -348,12 +348,8 @@ impl Filled {
     }
 }
 
-/// How many of a function's type parameters can stand for resources: the
-/// first ones, each a bit in [`Owns`]. The checker refuses one for others.
-pub const MAX_RESOURCE_PARAMS: usize = 64;
-
-/// The bit of the type parameter `i` in [`Owns`]; none if it cannot stand
-/// for a resource ([`MAX_RESOURCE_PARAMS`]).
+/// The bit of the type parameter `i` in [`Owns`]. Only the first 64 can stand
+/// for a resource: the checker refuses one for others, which have no bit.
 pub fn param_bit(i: usize) -> u64 {
     1u64.checked_shl(i as u32).unwrap_or(0)
 }
@@ -615,6 +611,15 @@ pub enum BinOp {
     NotSame,
 }
 
+impl BinOp {
+    /// Whether it fails for some integers: if what it gives does not fit, to
+    /// divide by 0, or to shift by more bits than there are.
+    pub fn can_fail(self) -> bool {
+        use BinOp::*;
+        matches!(self, Add | Sub | Mul | Div | Rem | Shl | Shr)
+    }
+}
+
 impl Expr {
     /// An integer literal, of a type to be inferred.
     pub fn int(n: i128) -> Expr {
@@ -799,20 +804,6 @@ pub struct Block {
     pub stmts: Vec<Stmt>,
 }
 
-/// `fake Egress { ... }`: what stands in for an imported interface in a
-/// file's tests ([`crate::testing`]).
-#[derive(Debug)]
-pub struct Fake {
-    /// The interface, as the file calls it.
-    pub name: Rc<str>,
-    pub pos: Pos,
-    /// The line it ends on.
-    pub end: u32,
-    /// The state, types and functions in it, the functions named as they
-    /// are called (`Egress.connect`).
-    pub stmts: Vec<Stmt>,
-}
-
 /// A statement, where it starts and the line it ends on.
 #[derive(Debug)]
 pub struct Stmt {
@@ -930,16 +921,6 @@ impl<T> Holds<T> {
         one.into_iter().chain(fields.iter().map(|(_, ty)| ty))
     }
 
-    /// The types it holds, in order, to change.
-    pub fn types_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        let (one, fields) = match self {
-            Holds::Nothing => (None, &mut [][..]),
-            Holds::One(ty) => (Some(ty), &mut [][..]),
-            Holds::Fields(fields) => (None, &mut fields[..]),
-        };
-        one.into_iter().chain(fields.iter_mut().map(|(_, ty)| ty))
-    }
-
     /// The same, each type changed by `f`, which can fail.
     pub fn try_map<U, E>(&self, mut f: impl FnMut(&T) -> Result<U, E>) -> Result<Holds<U>, E> {
         Ok(match self {
@@ -1054,17 +1035,6 @@ pub const AVAILABLE: &str = "__available";
 /// The static function of an interface that says why it is not there.
 pub const WHY_MISSING: &str = "why_missing";
 
-/// The interface that `expr` asks about, if it is `available Clock`.
-pub fn asks_about(expr: &Expr) -> Option<&Rc<str>> {
-    match expr {
-        Expr::Method(receiver, name, ..) if &**name == AVAILABLE => match &receiver.node {
-            Expr::Var(interface) => Some(interface),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// A function: named by a `fn` statement, or a value (`fn(x) { ... }`).
 #[derive(Debug)]
 pub struct FnDef {
@@ -1115,6 +1085,40 @@ impl FnDef {
             Some(name) => format!("fn {}({params})", crate::package::own_name(name)),
             None => format!("fn({params})"),
         }
+    }
+
+    /// Whether the Iter that a call of this makes only lends its items,
+    /// which something else owns: `xs.iter()`, or an Iter made from that
+    /// one. `is_resource` says which type parameters stand for resources in
+    /// that call, and `lends` which arguments are Iters that lend theirs.
+    /// The checker has the same rule (`lang/parser/lending.sq`), and sees to
+    /// it that one Iter does not do both.
+    pub fn lends(&self, is_resource: impl Fn(u32) -> bool, lends: impl Fn(usize) -> bool) -> bool {
+        let Some(Ty::Fn(params, ret, _)) = &self.ty else {
+            return false;
+        };
+        let Ty::Iter(item, _) = &**ret else {
+            return false;
+        };
+        let mut made = Vec::new();
+        crate::check::params_in(item, &mut made);
+        made.retain(|i| is_resource(*i));
+        !made.is_empty()
+            && self
+                .params
+                .iter()
+                .zip(params.iter())
+                .enumerate()
+                .any(|(at, (param, ty))| {
+                    let is_lent = match ty {
+                        Ty::Iter(..) => lends(at),
+                        Ty::Fn(..) => false,
+                        _ => !param.own,
+                    };
+                    let mut given = Vec::new();
+                    crate::check::params_in(ty, &mut given);
+                    is_lent && given.iter().any(|i| made.contains(i))
+                })
     }
 
     /// The parameter beside parameter `i` that a call could swap with it
@@ -1175,12 +1179,6 @@ impl FnDef {
     pub fn is_check(&self) -> bool {
         let unwritten = |p: &Param| p.name.contains(' ');
         self.method_name() == crate::rules::KEEPER || self.params.first().is_some_and(unwritten)
-    }
-
-    /// Whether it is a static function, `fn Counter.new(name: Str)`: one
-    /// named after a type that takes no self.
-    pub fn is_static(&self) -> bool {
-        self.receiver.is_some() && self.params.first().is_none_or(|p| &*p.name != "self")
     }
 }
 

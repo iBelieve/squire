@@ -10,7 +10,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Change files that ext2 or ext3 made, which have no extents. If Linux was removing one when the power failed, the disk needs `e2fsck` before Squire can write to it.
 - Give the journal that Squire writes checksums, so that damage to it is noticed after a crash. They would be of all that is written, file contents too, and CRC-32C takes about 25 ms for 1 MiB.
 - Make symbolic links. They can only be read.
-- Keep a folder's hash index when the folder changes. It is dropped now, so finding a name in a large folder goes through all of them. Linux also miscounts the links of such a folder if it has more than 65,000 folders in it, until `e2fsck` puts that right.
 - Handle names that are not UTF-8. One such name makes its folder unreadable.
 - Read a block without copying it. Each read copies 4 KiB out of the cache, because the language cannot lend out part of a value.
 
@@ -105,7 +104,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Write Floats that take 16 or 17 digits faster, such as `0.1 + 0.2`. Each takes about 1 µs; one of up to 15 digits takes a tenth of that.
 - Let a trait's methods say what they require and ensure, which then holds for every impl. Only an impl's own `ensures` is checked now.
 - Compile small functions whose contracts are not proved into their callers, as other small functions are. A call of one that still checks something stays a call.
-- Let the prover (`squire prove`) leave out more than contracts: the checks that an index is in a list, that numbers do not overflow, and that nothing is divided by 0.
+- Let a `where` or `invariant` say something of each item of a list, such as how long the rows of a matrix are, and the prover count on it. The index in `rows[i][k]` is checked each time now.
+- Let a mark on a function or a loop say that nothing in it is checked as it runs, and make it an error if the prover cannot show that.
 - Prove a contract at each call by itself. Now one call that may be wrong keeps a `requires` checked for all of them.
 - Let the prover follow more: Floats, what is in a list or a `Map` (that all blocks kept are of one size, that a file's pieces are in order), and conditions with a loop in them. Most contracts that ext4, FAT and the store still check are of these kinds.
 - Make the prover faster for large programs: it takes 1.3 of the 1.5 seconds that a release build of the store compiles in.
@@ -160,7 +160,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a `provide` block take a class or a resource from a module, not only records and enums, so that a service's handles and their functions can be in files of their own.
 - Let `.Red` get its enum from what comes after it, as in `.Red == color`, `assert_eq(.Red, color)` or `[.Red, Color.Green]`. Today the first one has to be `Color.Red`.
 - Let a line start with an operator, such as `&&`.
-- Give an error for one expression with thousands of operators, such as a sum of 5,000 numbers. The parser runs out of stack and crashes.
 - Add an escape for any byte in Bytes literals, such as `b"\x00"`.
 - Make a Float of its 8 bytes. `lib/sqlite` works it out with arithmetic.
 - Let an object of a class be a key of a Map or an item of a Set. An `impl Eq` says when two are equal, but nothing gives them a hash that agrees with it.
@@ -172,13 +171,13 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a parameter be a `sync Iter<T>`, which a plain `for` walks. Only functions can be `sync` now.
 - Make the fields of a record that hold functions say `sync fn`, or let them hold functions that suspend. They hold only `sync` ones now, and nothing says so where they are written.
 - Use `sync fn` in `lang/parser`, for its functions that call what they are passed with an `await` that does nothing, once the seed is made from a parser that knows it.
-- Give a function that takes or makes an `Iter` a resource, so a driver's Iter could be given its queue.
+- Give a function that takes or makes an `Iter` a resource for good, with `own`. It can only be lent one.
 - Implement traits for generic types that hold a resource, such as `Box<File>`.
 - Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
 - Let a library use WIT interfaces that the package using it allows.
 - Cancel a call to another component that is under way.
 - Tell a component with `use every` when a provider comes or goes. It asks again with `providers()` for now, and the providers it can have are those of the graph.
-- Let `use every` have a provider in a closure, and two of one list in one call: each is a resource, so `Disk.providers().iter().map(..)` and `copy(disks[0], disks[1])` are errors.
+- Let `use every` have a provider in a closure, and two of one list in one call: each is a resource, so a closure cannot use `disks[0]`, and `copy(disks[0], disks[1])` is an error.
 - Let a component use an interface that hands out resources and serve it too. Squire cannot tell the two types of one name apart, so no component can stand between a file system and the programs that use it.
 - Read data files with `from_sqd` in the REPL, too. Only files and packages can.
 - Hold the prelude and the reader of data files (`lang/src/sqd.sq`) to the CRAP limit, as `squire test` holds other code. Rust's tests cover it, and they do not measure which ways it goes.

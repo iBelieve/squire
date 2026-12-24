@@ -1,8 +1,9 @@
-//! Functions written in Rust: each with its type rule, how the interpreter
-//! runs it, and how the compiler compiles it, in one entry, so that no
-//! built-in is in one and not the other. The test programs in
-//! `lang/programs` must call each with every kind of argument its type
-//! rule takes, and run the same both ways (`compile::tests`).
+//! Functions written in Rust: each with how the interpreter runs it and how
+//! the compiler compiles it, in one entry, so that no built-in is in one and
+//! not the other. Their type rules are in `lang/parser/builtins.sq`. The
+//! test programs in `lang/programs` must call each with every kind of
+//! argument its type rule takes, and run the same both ways
+//! (`compile::tests`).
 
 use crate::compile::builtins as compiled;
 use crate::compile::stream;
@@ -28,7 +29,8 @@ pub struct Builtin {
     /// after the type they make (`u8(x)`, `str(x)`) are functions; a call in the other form is a type error, so each
     /// has one way to write it.
     pub method: bool,
-    /// What a call does besides giving a result, for [`crate::purity`].
+    /// What a call does besides giving a result, for the prover
+    /// ([`crate::prove`]; `Builtin.does` in `lang/parser/builtins.sq` says it for the checker).
     pub effect: Does,
     /// Its signature and what it does, for `:help`.
     pub doc: &'static str,
@@ -83,16 +85,6 @@ pub fn item_of(name: &str) -> Option<usize> {
         "push" => Some(1),
         "insert" => Some(2),
         _ => None,
-    }
-}
-
-impl Builtin {
-    /// How a call of it is written, for errors: `xs.len()`, `print(a, b, ...)`.
-    pub fn usage(&self) -> &'static str {
-        match self.doc.find(')') {
-            Some(end) => &self.doc[..=end],
-            None => self.doc,
-        }
     }
 }
 
@@ -1307,7 +1299,7 @@ mod tests {
                 false => b.doc,
             };
             assert!(usage.starts_with(&format!("{}(", b.name)), "{}", b.name);
-            assert!(b.usage().ends_with(')'), "{}", b.name);
+            assert!(b.doc.contains(')'), "{}", b.name);
             assert!(BUILTINS[..i].iter().all(|other| other.name != b.name));
         }
     }

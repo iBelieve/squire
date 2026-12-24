@@ -87,11 +87,11 @@ pub fn Checker.consume_to(self, dest: Dest, expr: Expr, ty: Ty) -> Result<Nil, S
         return self.consume_resource(expr)
     }
     self.may_have_moved(expr, ty)
-    // A lent variable of a type not known yet may turn out to be a resource: it is
-    // checked again once the statement is done.
+    // An item of a list of lists, of a type not known yet, may turn out to be a list: it
+    // is checked again once the statement is done.
     if let (Some(name), .Var(_)) = (expr.variable(), self.resolve(ty)) {
         if let Some((_, local)) = self.local(name) {
-            if local.is_lent || local.lender != None {
+            if local.lender != None {
                 self.lent_moves.push(LentMove { ty, name, at: self.at, lender: if dest == .Change { local.lender } else { None } })
             }
         }
@@ -105,25 +105,34 @@ pub record LentMove { ty: Ty, name: Str, at: Pos, lender: Option<Lender> }
 pub fn lent_error(name: Str) -> Str { "{name} is lent to this function, which cannot keep it or give it away: take it with own {name}" }
 
 fn Checker.consume_resource(self, expr: Expr) -> Result<Nil, Str> {
+    self.can_move(expr)?
+    // Out of a record (or a tuple) that the code owns: that is done with too, and what
+    // else it holds drops when its scope ends.
+    if let (.Var(_) | .Argument(_) | .Field { .. }, Some(place)) = (expr.kind, expr.place()) {
+        if let Some((depth, _)) = self.local(place.root) {
+            self.move_local(depth, place.root)
+        }
+    }
+    Ok(nil)
+}
+
+/// Fail if `expr`, a resource, cannot be moved.
+fn Checker.can_move(self, expr: Expr) -> Result<Nil, Str> {
     if let Some(name) = expr.variable() {
-        let Some((depth, local)) = self.local(name) else {
+        let Some((_, local)) = self.local(name) else {
             return Err("{name} is a global, which the session keeps: lend it to functions, or define it again to drop it")
         }
         if local.is_lent {
             return Err(lent_error(name))
         }
-        self.not_lent_place(expr.place(), "moved")?
-        self.move_local(depth, name)
-        return Ok(nil)
+        return self.not_lent_place(expr.place(), "moved")
     }
     match expr.kind {
         .Field { base, name: field } => {
-            // Out of a record (or a tuple) that the code owns: that is done with too,
-            // and what else it holds drops when its scope ends.
-            let Some(owned) = self.owned_record(base) else {
+            if self.owned_record(base) == None {
                 return Err("a resource cannot be moved out of its field (.{field}): lend it, like x.{field}.f()")
             }
-            self.consume(base, owned)
+            self.can_move(base)
         }
         .Index { .. } => Err("a resource cannot be moved out of a list"),
         _ => Ok(nil),
@@ -131,11 +140,15 @@ fn Checker.consume_resource(self, expr: Expr) -> Result<Nil, Str> {
 }
 
 /// `expr`, of type `ty`, is moved. If that type is not all known yet and may turn
-/// out to be a resource, the variable it is in may be done with: note that, to check
-/// its later uses once the type is known.
+/// out to be a resource, the variable it is in may be done with, or it may not be
+/// allowed to move at all: note that, to check it once the type is known.
 pub fn Checker.may_have_moved(self, expr: Expr, ty: Ty) {
     let known = self.unknowns.resolve_deep(ty)
     if !known.has_vars() || self.is_affine(ty) {
+        return
+    }
+    if let Err(problem) = self.can_move(expr) {
+        self.unsure_uses.push(UnsureUse { ty: known, at: self.at, problem })
         return
     }
     let is_there = match expr.kind {
@@ -203,14 +216,35 @@ fn Checker.lent_to_one(self, expr: Expr) -> Option<Str> {
 
 // Lending.
 
+/// What is lent to an arm, a loop or an Iter for as long as that runs.
+pub record Lent {
+    place: Place,
+    /// The type of what is there, which may not be known yet: then it is only lent if it
+    /// turns out to be a resource.
+    ty: Ty,
+    /// Whether nothing else can use the place meanwhile, or what is in it.
+    is_whole: Bool,
+}
+
+/// Fail with `problem` if `ty`, which may not be known yet, is or holds a resource.
+fn Checker.if_resource(self, ty: Ty, problem: Str) -> Result<Nil, Str> {
+    if self.is_affine(ty) {
+        return Err(problem)
+    }
+    if self.may_be_resource(ty) {
+        self.unsure_uses.push(UnsureUse { ty, at: self.at, problem })
+    }
+    Ok(nil)
+}
+
 /// Fail if the place (or one inside it, or around it) is lent to the match arm being
 /// checked: what the arm names would change under it.
 pub fn Checker.not_lent_place(self, place: Option<Place>, how: Str) -> Result<Nil, Str> {
     let Some(changed) = place else { return Ok(nil) }
-    match self.lent_places.iter().find(fn(lent) { lent.0.overlaps(changed) }) {
-        Some((lent, to)) => Err("{lent.shown()} is lent to {to}, so it cannot be {how} in it"),
-        None => Ok(nil),
+    for (lent, to) in self.lent_places.iter().filter(fn(one) { one.0.place.overlaps(changed) }) {
+        self.if_resource(lent.ty, "{lent.place.shown()} is lent to {to}, so it cannot be {how} in it")?
     }
+    Ok(nil)
 }
 
 /// Fail if a call of `f` is lent one resource twice (or one and a resource inside
@@ -227,9 +261,10 @@ pub fn Checker.lent_once(self, f: Str, args: List<Expr>, params: List<Ty>) -> Re
     // Nor what holds a place lent to the match arm being checked: the call could
     // change that place under the arm.
     for place in places {
-        let is_in = fn(lent: (Place, Str)) { place.fields.len() < lent.0.fields.len() && place.overlaps(lent.0) }
-        if let Some((lent, to)) = self.lent_places.iter().find(is_in) {
-            return Err("{lent.shown()} is lent to {to}, so {place.shown()} cannot be passed to {f} in it")
+        for (lent, to) in self.lent_places {
+            if place.overlaps(lent.place) && (lent.is_whole || place.fields.len() < lent.place.fields.len()) {
+                self.if_resource(lent.ty, "{lent.place.shown()} is lent to {to}, so {place.shown()} cannot be passed to {f} in it")?
+            }
         }
     }
     for (i, place) in places.iter().enumerate() {
@@ -558,3 +593,7 @@ pub fn Checker.not_moved_again(self, this: LoopMoves) -> Result<Nil, Str> {
 /// A use of what may have moved, and the error it is if that type turns out to be a
 /// resource.
 pub record UnsureUse { ty: Ty, at: Pos, problem: Str }
+
+/// What a call is lent and what it is given for good, and the error it is if both turn out
+/// to be resources.
+pub record UnsureMix { lent: Ty, given: Ty, at: Pos, problem: Str }

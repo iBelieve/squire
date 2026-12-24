@@ -77,8 +77,13 @@ pub enum Value {
 pub struct IterCall {
     /// The type parameters (as bits) of `f` that stand for resources.
     pub resources: u64,
+    /// Whether something else owns its items, which it only lends.
+    pub lends: bool,
     pub f: Value,
     pub args: RefCell<Option<Vec<Value>>>,
+    /// The resources made just for the calls that made it, until the loop
+    /// or the call that uses it takes them, to drop when it is done.
+    pub temps: RefCell<Vec<Value>>,
 }
 
 /// A record's or object's fields, named, in the order its type defines

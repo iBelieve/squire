@@ -116,6 +116,9 @@ struct Walk {
     on: u32,
 }
 
+/// Locals holding resources made just to be lent to a call, with their types.
+type Temps = Vec<(u32, Ty)>;
+
 /// A part of a value matched, holding a resource, that the pattern does not
 /// name.
 struct Unbound {
@@ -198,6 +201,10 @@ pub struct FnGen {
     /// In a pattern between `|`s: what it names, each in a local. It is
     /// bound once one of them fits.
     named: Option<Vec<Named>>,
+    /// The functions compiled into this one that replace fields: the frame
+    /// of each, and the local with how many values were owed before its
+    /// code. Leaving the frame drops the fields, as its return would.
+    marks: Vec<(usize, u32)>,
     /// The local holding how many values the function's caller owed
     /// before the call: fields it replaced drop when it returns.
     deferred: Option<u32>,
@@ -217,7 +224,7 @@ pub struct FnGen {
     /// The Iters whose code is being compiled here, the innermost last.
     expansions: Vec<iter::Expansion>,
     /// The Iter that the code of an Iter that does not yield hands on.
-    handed_on: Option<Rc<iter::IterCall>>,
+    handed_on: Option<(Rc<iter::IterCall>, Temps)>,
     /// How many functions' code is being compiled into this one.
     inlined: u32,
     /// The small functions whose code is being compiled in place.
@@ -240,6 +247,7 @@ impl FnGen {
             frames: Vec::new(),
             walking: Vec::new(),
             reading: Vec::new(),
+            marks: Vec::new(),
             scratch: Vec::new(),
             lent: Default::default(),
             lending: false,
@@ -780,11 +788,7 @@ impl FnGen {
         self.resumable(c, false, None, |f, c| {
             // Fields the call replaces are dropped as it returns.
             if c.resources {
-                let mark = f.local(ValType::I32);
-                let len = helpers::owed_len(c, Owed::Deferred);
-                f.emit(I::GlobalGet(len));
-                f.emit(I::LocalSet(mark));
-                f.deferred = Some(mark);
+                f.deferred = Some(f.mark_deferred(c));
             }
             let first = u32::from(env.is_some());
             if let Some(captures) = env {
@@ -832,10 +836,26 @@ impl FnGen {
         Ok(())
     }
 
+    /// How many values are owed now, in a local.
+    fn mark_deferred(&mut self, c: &mut Compiler) -> u32 {
+        let mark = self.local(ValType::I32);
+        let len = helpers::owed_len(c, Owed::Deferred);
+        self.emit(I::GlobalGet(len));
+        self.emit(I::LocalSet(mark));
+        mark
+    }
+
     /// Drop the fields this call replaced, if it replaced any (the value
     /// on the stack stays).
     fn settle_deferred(&mut self, c: &mut Compiler) {
-        let Some(mark) = self.deferred else { return };
+        if let Some(mark) = self.deferred {
+            self.settle_past(c, mark);
+        }
+    }
+
+    /// Drop the fields replaced since the mark in the local `mark`, if any
+    /// were.
+    fn settle_past(&mut self, c: &mut Compiler, mark: u32) {
         let len = helpers::owed_len(c, Owed::Deferred);
         self.emit(I::GlobalGet(len));
         self.emit(I::LocalGet(mark));
@@ -1026,7 +1046,11 @@ impl FnGen {
             let (_, reading) = self.reading.pop().expect("just seen");
             self.give_back(c, &reading)?;
         }
-        self.drop_all(c, &owned, true)
+        self.drop_all(c, &owned, true)?;
+        if let Some((_, mark)) = self.marks.pop_if(|(frame, _)| *frame == at) {
+            self.settle_past(c, mark);
+        }
+        Ok(())
     }
 
     /// End `walk`, if it has not ended yet: code leaving the loop ends it,
@@ -1183,6 +1207,9 @@ impl FnGen {
                 self.give_back(c, reading)?;
             }
             self.drop_all(c, &owned, true)?;
+            if let Some(&(_, mark)) = self.marks.iter().find(|(frame, _)| *frame == at) {
+                self.settle_past(c, mark);
+            }
         }
         Ok(())
     }
@@ -1293,7 +1320,8 @@ impl FnGen {
 
     /// The value of `e`, moved out of the local that holds it if it holds
     /// a resource: the local is not read again (the checker made sure),
-    /// and not dropped when its block ends.
+    /// and not dropped when its block ends. An Iter that lends its items
+    /// yields what is lent to it, which stays where it is.
     pub(super) fn take(&mut self, c: &mut Compiler, e: &At<Expr>) -> Gen {
         if !self.can_suspend() {
             return self.take_raw(c, e);
@@ -1307,6 +1335,7 @@ impl FnGen {
         self.expr_raw(c, e)?;
         if let Expr::Var(name) = &e.node
             && let Some(Binding::Local(local)) = self.lookup(name)
+            && !self.lent.contains(&local)
             && c.checker.affine(&self.ty(e))
         {
             let ValType::Ref(r) = self.local_type(local) else {
@@ -1339,6 +1368,9 @@ impl FnGen {
         let Some(Binding::Local(root)) = self.lookup(name) else {
             return Err(format!("a resource moved out of {name}, which is not a local"));
         };
+        if self.lent.contains(&root) {
+            return Ok(());
+        }
         // From the variable in, the fields before the moved one are left
         // on the stack, and those after it follow once it is replaced.
         let mut record = root;
@@ -1704,8 +1736,7 @@ impl FnGen {
                         field_index: index,
                     });
                     self.get(&v);
-                    let value_ty = self.ty(value);
-                    self.binary_op(c, *op, &field_ty, &value_ty)?;
+                    self.assign_op(c, *op, &field_ty, value)?;
                     v = self.keep(val);
                 }
                 // What the field held drops when the call doing this
@@ -1751,7 +1782,7 @@ impl FnGen {
                         None => self.get_global(c, name, &format!("{name} has no value yet")),
                     }
                     self.get(&by);
-                    self.binary_op(c, *op, &ty, &value_ty)?;
+                    self.assign_op(c, *op, &ty, value)?;
                 }
                 let tmp = self.local(val);
                 self.emit(I::LocalSet(tmp));
@@ -1819,25 +1850,30 @@ impl FnGen {
                     self.again(c, &steps)?;
                     self.emit(I::LocalSet(l));
                 }
+                let checked = !c.proofs.proved(Check::SetIndex(&raw const value.node));
                 match &list_ty {
                     _ if map.is_some() => {}
                     Ty::Bytes => {
                         helpers::bytes_changeable(self, l);
-                        self.check_index(rt::ty::buf, l, i);
+                        if checked {
+                            self.check_index(rt::ty::buf, l, i);
+                        }
                     }
                     _ => {
                         let Lowered::List { list, .. } = c.lower(&list_ty) else {
                             return Err("not a list".into());
                         };
                         helpers::changeable(c, self, &list_ty, l, 2);
-                        self.check_index(list, l, i);
+                        if checked {
+                            self.check_index(list, l, i);
+                        }
                     }
                 }
                 let v = match op {
                     Some(op) => {
                         self.item(c, &list_ty, l, i)?;
                         self.emit(I::LocalGet(v));
-                        self.binary_op(c, *op, &item_ty, &value_ty)?;
+                        self.assign_op(c, *op, &item_ty, value)?;
                         let result = self.local(item_val);
                         self.emit(I::LocalSet(result));
                         result
@@ -2031,7 +2067,10 @@ impl FnGen {
                     UnOp::Neg => match ty {
                         Ty::Float => self.emit(I::F64Neg),
                         ty => match ty.width() {
-                            Some(width) => ints::negate(c, self, width)?,
+                            Some(width) => {
+                                let checked = !c.proofs.proved(Check::Math(&raw const e.node));
+                                ints::negate(c, self, width, checked)?;
+                            }
                             None => return Err(format!("cannot negate a {ty}")),
                         },
                     },
@@ -2061,7 +2100,8 @@ impl FnGen {
                 self.expr(c, right)?;
                 // A number known here can make the check for overflow simpler.
                 let known = self.known_int(c, right);
-                self.binary_known(c, *op, &lty, &rty, known)?;
+                let checked = !c.proofs.proved(Check::Math(&raw const e.node));
+                self.binary_known(c, *op, &lty, &rty, (known, checked))?;
             }
             Expr::And(left, right) => {
                 self.expr(c, left)?;
@@ -2145,6 +2185,7 @@ impl FnGen {
                     self.emit(I::Call(at));
                     return Ok(());
                 }
+                let checked = !c.proofs.proved(Check::Index(&raw const e.node));
                 match ty {
                     Ty::List(_) => {
                         let Lowered::List { list, .. } = c.lower(&ty) else {
@@ -2154,7 +2195,9 @@ impl FnGen {
                         let (l, i) = (self.scratch(reference(list), 0), self.scratch(ValType::I64, 0));
                         self.emit(I::LocalSet(i));
                         self.emit(I::LocalSet(l));
-                        self.check_index(list, l, i);
+                        if checked {
+                            self.check_index(list, l, i);
+                        }
                         self.item(c, &ty, l, i)?;
                     }
                     Ty::Bytes => {
@@ -2162,7 +2205,9 @@ impl FnGen {
                         let (b, i) = (self.scratch(reference(buf), 0), self.scratch(ValType::I64, 0));
                         self.emit(I::LocalSet(i));
                         self.emit(I::LocalSet(b));
-                        self.check_index(buf, b, i);
+                        if checked {
+                            self.check_index(buf, b, i);
+                        }
                         self.item(c, &ty, b, i)?;
                     }
                     Ty::Range => self.emit(I::Call(rt::func::range_index)),
@@ -3651,19 +3696,39 @@ impl FnGen {
     /// `op` on the two values on the stack, of types `ty` and (the right,
     /// which differs only for a shift) `right`.
     pub(super) fn binary_op(&mut self, c: &mut Compiler, op: BinOp, ty: &Ty, right: &Ty) -> Gen {
-        self.binary_known(c, op, ty, right, None)
+        self.binary_known(c, op, ty, right, (None, true))
     }
 
     fn note_binary(&self, c: &Compiler, op: BinOp, ty: &Ty, right: &Ty) {
         note(|| format!("binary {op} {} {}", kind(c.checker, ty), kind(c.checker, right)));
     }
 
+    /// [`Self::binary_op`] for `x op= value`.
+    fn assign_op(&mut self, c: &mut Compiler, op: BinOp, ty: &Ty, value: &At<Expr>) -> Gen {
+        let checked = !c.proofs.proved(Check::SetMath(&raw const value.node));
+        let right = self.ty(value);
+        self.binary_known(c, op, ty, &right, (None, checked))
+    }
+
     /// [`Self::binary_op`], where the right operand is `known` to be that
-    /// number if it is `Some`.
-    fn binary_known(&mut self, c: &mut Compiler, op: BinOp, ty: &Ty, right: &Ty, known: Option<i64>) -> Gen {
+    /// number if it is `Some`, and which is not `checked` if it is sure not
+    /// to fail.
+    fn binary_known(
+        &mut self,
+        c: &mut Compiler,
+        op: BinOp,
+        ty: &Ty,
+        right: &Ty,
+        (known, checked): (Option<i64>, bool),
+    ) -> Gen {
         use BinOp::*;
         self.note_binary(c, op, ty, right);
         if let (Some(width), Some(by)) = (ty.width(), right.width()) {
+            // Dividing by a number that is known has a shorter way.
+            if !checked && (matches!(op, Add | Sub | Mul) || known.is_none() && matches!(op, Div | Rem)) {
+                ints::unchecked(self, op, width);
+                return Ok(());
+            }
             if width == Width::S64 && by == Width::S64 && ints::inline_int(self, op, known) {
                 return Ok(());
             }
@@ -3671,7 +3736,7 @@ impl FnGen {
                 ints::inline_sized(c, self, op, width, known);
                 return Ok(());
             }
-            return ints::binary(c, self, op, width, by);
+            return ints::binary(c, self, op, width, by, checked);
         }
         match op {
             Same => self.emit(I::RefEq),
@@ -3990,7 +4055,8 @@ impl FnGen {
             f.emit(I::LocalSet(step.list));
             f.expr(c, index)?;
             f.emit(I::LocalSet(step.index));
-            f.step(c, &step)
+            let checked = !c.proofs.proved(Check::Index(&raw const e.node));
+            f.step(c, &step, checked)
         })?;
         steps.push(step);
         Ok(steps)
@@ -4008,14 +4074,17 @@ impl FnGen {
                 self.emit(I::LocalGet(step.list));
                 self.emit(I::Call(own));
             }
-            self.step(c, step)?;
+            // The list may be shorter than when it was found.
+            self.step(c, step, true)?;
         }
         Ok(())
     }
 
-    /// Push the item at `step`.
-    fn step(&mut self, c: &mut Compiler, step: &Step) -> Gen {
-        if let Ty::List(_) = step.ty {
+    /// Push the item at `step`, whose index is `checked` or known to be right.
+    fn step(&mut self, c: &mut Compiler, step: &Step, checked: bool) -> Gen {
+        if let Ty::List(_) = step.ty
+            && checked
+        {
             let Lowered::List { list, .. } = c.lower(&step.ty) else {
                 return Err("not a list".into());
             };

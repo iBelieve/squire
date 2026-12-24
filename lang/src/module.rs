@@ -139,6 +139,7 @@ use crate::interp::{Flow, Host, Interp, PrintFn, is_place};
 use crate::lexer::Pos;
 use crate::package::{Faked, Read, Source};
 use crate::parser::parse;
+use crate::prove::Which;
 use crate::types::{Scheme, Ty, Width};
 use crate::value::Value;
 use std::cell::RefCell;
@@ -455,9 +456,9 @@ impl FuncKind {
 }
 
 impl Func {
-    /// Whether a call has to name the parameter `at`, as
-    /// [`crate::check::Slot::named`]: it is optional, or beside another of
-    /// its type.
+    /// Whether a call has to name the parameter `at`, as the
+    /// checker's `Slot.named` (`lang/parser/known.sq`): it is optional, or
+    /// beside another of its type.
     fn is_named(&self, at: usize) -> bool {
         let required = |at: usize| {
             let name = self.names.get(at)?;
@@ -660,31 +661,6 @@ fn wit_word(s: &str) -> bool {
 pub fn interface_name(name: &str) -> String {
     let wit = crate::export::wit_name(name).expect("the parser refuses names WIT cannot have");
     wit.trim_start_matches('%').to_string()
-}
-
-/// A `use` line that names items of a module or library (see
-/// [`crate::package`]): `use @/commands/ls/run as ls`, `use http/{Url, get}`,
-/// or in a library's root, `pub use @/url/Url`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ModuleUse {
-    /// Whether it is a module of the same package (`@/url/Url`), and not a
-    /// library (`http/Url`).
-    pub own: bool,
-    /// The module's path from the package's folder, or a library's name.
-    pub path: Vec<String>,
-    /// Each item, and the name it goes by here if not its own.
-    pub items: Vec<(String, Option<String>)>,
-    /// Whether it passes them on (`pub use`).
-    pub public: bool,
-    /// Its line, from 1.
-    pub line: usize,
-}
-
-impl ModuleUse {
-    /// The module or library, as the line writes it.
-    pub fn from(&self) -> String {
-        format!("{}{}", if self.own { "@/" } else { "" }, self.path.join("/"))
-    }
 }
 
 impl Descriptor {
@@ -1603,7 +1579,8 @@ pub fn checked_file(desc: &Descriptor, prove: bool) -> Result<crate::diag::Check
         Ok((mut blocks, read)) => {
             let mistakes = match prove {
                 true => {
-                    let proofs = crate::compile::proofs(&checker, &blocks, &desc.called_by_glue());
+                    let proofs =
+                        crate::compile::proofs(&checker, &blocks, &desc.called_by_glue(), Which::Contracts);
                     crate::diag::mistakes(&proofs)
                 }
                 false => Vec::new(),

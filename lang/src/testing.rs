@@ -86,7 +86,7 @@ use crate::interp::{self, Frame, Host, Interp};
 use crate::lexer::Pos;
 use crate::module::{Descriptor, FuncKind, IMPORTS_LINE, type_name};
 use crate::package::{Source, own_name};
-use crate::prove::Proofs;
+use crate::prove::{Proofs, Which};
 use crate::risk::{Risk, Taken};
 use crate::types::Ty;
 use crate::value::Value;
@@ -184,6 +184,7 @@ pub fn proofs(source: &Source) -> Result<Proofs, String> {
         &checker,
         &blocks,
         &crate::diag::public(&blocks[1]),
+        Which::All,
     ))
 }
 
@@ -194,6 +195,7 @@ pub fn world_proofs(desc: &Descriptor) -> Result<Proofs, String> {
         &checked.checker,
         &checked.blocks,
         &desc.called_by_glue(),
+        Which::All,
     ))
 }
 

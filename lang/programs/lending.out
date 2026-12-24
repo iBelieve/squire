@@ -1,0 +1,270 @@
+f1
+f2
+f3
+f4
+f3
+f2
+0 f1
+1 f2
+["f1", "f2", "f3", "f4"]
+10
+true
+true
+1234
+["f1", "f3"]
+4
+["f2", "f3", "f4"]
+7 1
+8 2
+f21
+drop 21
+f22
+drop 22
+f23
+drop 23
+f24
+drop 24
+10 1
+drop 10
+11 2
+drop 11
+drop 12
+["f1", "f2", "f3", "f4"]
+1 5 8
+50
+none
+end
+drop 50
+drop 1
+drop 2
+drop 3
+drop 4
+---
+1
+drop 1
+drop 2
+drop 3
+2
+drop 1
+drop 2
+drop 3
+Err("no")
+drop 1
+drop 2
+drop 3
+---
+1
+3
+2
+["f1", "f2+f3"]
+drop 1
+drop 2
+drop 3
+1
+1
+2
+2
+1 1 1
+2 1 2
+drop 1
+drop 2
+b 2
+a
+2
+drop 1
+drop 2
+["f10", "f11"]
+drop 10
+drop 11
+["f20", "f21"]
+drop 20
+drop 21
+drop 1
+drop 2
+---
+1
+2
+3
+2
+3
+1
+2
+drop 1
+drop 2
+drop 1
+drop 2
+---
+5
+7
+---
+drop 1a
+drop 2a
+["f1", "f2"]
+drop 1b
+drop 2b
+2
+f1 f3
+f2 f4
+drop 3d
+drop 4d
+drop 1c
+drop 2c
+f1
+drop 1e
+drop 2e
+drop 1f
+drop 2f
+f1
+g
+drop 1g
+f1
+f3
+k
+f2
+drop 3k
+drop 2j
+drop 1i
+drop 1m
+4
+f1
+f2
+drop 1h
+drop 2h
+f1
+drop 1h
+drop 2h
+drop 1l
+drop 1l
+Err("empty") Ok(0)
+drop 1r
+drop 2r
+drop 3r
+2
+f1
+drop 1n
+drop 0o
+f1
+drop 1o
+f9
+p
+["f9", "p"] 3
+drop 9p
+1
+2
+drop 1q
+drop 2q
+end
+---
+drop 10
+1
+end
+folder
+drop 4
+drop 1
+drop 2
+0
+1
+drop 100
+drop 10
+a
+1
+2
+drop 100
+drop 101
+b
+folder
+drop 101
+drop 1
+drop 2
+0
+1
+drop 200
+drop 100
+drop 29
+drop 10
+folder
+drop 101
+drop 1
+drop 2
+7
+1
+drop 201
+c
+folder
+drop 301
+drop 20
+drop 21
+drop 10
+drop 14
+800
+x
+folder
+drop 400
+drop 1
+drop 2
+folder
+drop 400
+drop 5
+drop 6
+drop 501
+drop 101
+drop 500
+drop 100
+drop 600
+drop 39
+drop 10
+drop 500
+drop 100
+drop 600
+drop 102
+drop 502
+3 1
+z
+drop 700
+drop 100
+drop 501
+drop 101
+y
+folder
+drop 101
+drop 30
+drop 31
+folder
+drop 701
+drop 1
+drop 2
+drop 10
+1
+2
+q
+folder
+drop 800
+drop 1
+drop 2
+drop 901
+drop 900
+drop 10
+Some(2)
+drop 900
+drop 901
+None
+w
+folder
+drop 901
+drop 1
+drop 2
+---
+7
+drop 7
+7
+drop 7
+drop 0
+drop 1
+drop 50
+drop 51
+4
+drop 0
+drop 1
+2
+3
+[3]
