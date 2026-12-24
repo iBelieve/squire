@@ -13,7 +13,7 @@ members = [
     "crates/store",
     "components/compiler",
     "components/wasi-adapter",
-    "components/egress",
+    "components/egress/tls",
     "components/ssh",
     "lang",
     "lang/packages/rust/crate",

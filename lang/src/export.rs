@@ -37,6 +37,10 @@
 //! }
 //! ```
 //!
+//! A file with a `fn run(args: List<Str>) -> Result<Nil, Str>` outside the
+//! blocks exports that too, as an app does: init runs it with the words that
+//! its graph has for the instance, to configure the service.
+//!
 //! The build generates the WIT package of the `interface` and `provide
 //! Name` blocks ([`wit`]), so components in any language can import it,
 //! and the component exports the `provide` blocks. A type a contract
