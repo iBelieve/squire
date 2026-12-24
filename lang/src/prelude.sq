@@ -186,6 +186,15 @@ fn Iter<T>.filter(self, keep: fn(T) -> Bool) -> Iter<T> {
     }
 }
 
+// The values of the items that have one, without the Nones.
+fn Iter<Option<T>>.flatten(self) -> Iter<T> {
+    for await x in self {
+        if let Some(value) = x {
+            yield value
+        }
+    }
+}
+
 // The first n items.
 fn Iter<T>.take(self, n: Int) -> Iter<T> {
     if n <= 0 {

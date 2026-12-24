@@ -64,6 +64,11 @@
 //! tests, and then with them. A package has one fake of an interface, in any
 //! of its files that use it, for the tests of them all.
 //!
+//! What tests share, and any tests that use it, go in a file of their own
+//! beside the one they are of: `clock_test.sq` for `clock.sq`
+//! ([`crate::package`]). Its functions can call a fake's helpers, as a test
+//! can, and a fake can be in one.
+//!
 //! Functions with contracts are tried without tests of theirs
 //! ([`crate::property`]).
 //!
@@ -188,6 +193,27 @@ pub fn proofs(source: &Source) -> Result<Proofs, String> {
     ))
 }
 
+/// What comptime made of a program or a library: its consts' values and
+/// the copies of its functions with comptime parameters (`squire expand`).
+pub fn expanded(source: &Source) -> Result<Vec<crate::expand::Expanded>, String> {
+    let (checker, blocks) = program(source)?;
+    Ok(crate::expand::expand(&checker, &blocks[1..]))
+}
+
+/// The same of a world's file.
+pub fn world_expanded(desc: &Descriptor) -> Result<Vec<crate::expand::Expanded>, String> {
+    let checked = crate::module::check_world(desc).map_err(|e| desc.source.locate(e))?;
+    let own: Vec<&Block> = checked.blocks.iter().skip(1).collect();
+    Ok(crate::expand::expand_all(&checked.checker, &own))
+}
+
+/// A program on its own, checked and built, and its blocks: the prelude's,
+/// then its own.
+#[cfg(test)]
+pub(crate) fn checked_program(text: &str) -> Result<(Checker, Vec<Block>), String> {
+    program(&Source::from(text.to_string()))
+}
+
 /// The same of a world's file.
 pub fn world_proofs(desc: &Descriptor) -> Result<Proofs, String> {
     let checked = crate::module::check_world(desc).map_err(|e| desc.source.locate(e))?;
@@ -202,8 +228,9 @@ pub fn world_proofs(desc: &Descriptor) -> Result<Proofs, String> {
 impl Suite {
     /// The tests of a program or a library.
     pub fn of_program(source: &Source) -> Result<Suite, String> {
-        let (checker, blocks) = program(source)?;
-        Ok(Suite::new(source, checker, blocks))
+        let source = source.for_tests();
+        let (checker, blocks) = program(&source)?;
+        Ok(Suite::new(&source, checker, blocks))
     }
 
     /// The tests of a world's file.
@@ -358,13 +385,16 @@ impl Suite {
     }
 
     /// The functions of the file or package, in order: not its libraries',
-    /// its fakes', nor those that the compiler writes: a record's layout's, and
+    /// its fakes', those in files of tests, nor those that the compiler writes: a record's layout's, and
     /// what passes a world's streams on.
     fn functions(&self) -> Vec<&FnDef> {
         let mut out: Vec<&FnDef> = Vec::new();
         for stmt in &self.file().stmts {
             let line = stmt.pos.line;
-            if line >= IMPORTS_LINE || self.faked.iter().any(|lines| lines.contains(&line)) {
+            if line >= IMPORTS_LINE
+                || self.source.is_in_tests(line)
+                || self.faked.iter().any(|lines| lines.contains(&line))
+            {
                 continue;
             }
             match &stmt.kind {

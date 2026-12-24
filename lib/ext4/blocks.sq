@@ -55,10 +55,8 @@ pub fn Blocks<D>.block(self, number: Int, holds: Holds) -> Result<Bytes, Str>
     }
     if !self.kept.contains_key(number) {
         var data = self.read(start: number, count: 1)?
-        if let Some(seed) = self.seed {
-            if !holds.is_sound(seed, number, data) {
-                return Err("the file system is damaged: block {number} is not as it was written")
-            }
+        if let Some(seed) = self.seed and !holds.is_sound(seed, number, data) {
+            return Err("the file system is damaged: block {number} is not as it was written")
         }
         self.keep(number, data)
     }

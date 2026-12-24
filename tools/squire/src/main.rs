@@ -7,6 +7,7 @@
 //! squire test [--json] [--wit DIR] [--only TEXT] FILE...   run its tests
 //! squire api [--json] [--wit DIR] FILE|INTERFACE...   what each offers other code, as signatures
 //! squire prove [--json] [--wit DIR] FILE...   which contracts it proves
+//! squire expand [--json] [--wit DIR] FILE...  what comptime made of it, as code
 //! squire explain CODE                         why an error is one, and the fix
 //! squire explain                              every code
 //! ```
@@ -72,6 +73,10 @@
 //!
 //! `prove` lists the contracts of each file or package, and which of them
 //! a release build does not check, as they cannot fail: see [`prove`].
+//!
+//! `expand` prints what comptime made of each file or package: each
+//! `const`'s value, and each copy of a function with comptime parameters, as
+//! code: see [`expand`].
 
 use lang::api::{self, Api};
 use lang::data::{self, Schema};
@@ -80,6 +85,7 @@ use lang::dupes;
 use lang::fix::Fix;
 use lang::package::{MANIFEST, Manifest, Source};
 use lang::risk::{self, Risk};
+mod expand;
 mod prove;
 mod test;
 
@@ -87,7 +93,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: squire check [--json] [--wit DIR] FILE...\n       squire fix [--json] [--wit DIR] FILE...\n       squire health [--json] [--wit DIR] FILE...\n       squire test [--json] [--wit DIR] [--only TEXT] FILE...\n       squire api [--json] [--wit DIR] FILE|INTERFACE...\n       squire prove [--json] [--wit DIR] FILE...\n       squire explain [CODE]";
+const USAGE: &str = "usage: squire check [--json] [--wit DIR] FILE...\n       squire fix [--json] [--wit DIR] FILE...\n       squire health [--json] [--wit DIR] FILE...\n       squire test [--json] [--wit DIR] [--only TEXT] FILE...\n       squire api [--json] [--wit DIR] FILE|INTERFACE...\n       squire prove [--json] [--wit DIR] FILE...\n       squire expand [--json] [--wit DIR] FILE...\n       squire explain [CODE]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -98,6 +104,7 @@ fn main() -> ExitCode {
         Some("test") => test_options(&args[1..]).map_or_else(|e| e, |(o, only)| test::run(o, only)),
         Some("api") => files(&args[1..]).map_or_else(|e| e, |o| print_api(&o)),
         Some("prove") => files(&args[1..]).map_or_else(|e| e, prove::run),
+        Some("expand") => files(&args[1..]).map_or_else(|e| e, expand::run),
         Some("explain") => explain(args.get(1).map(String::as_str)),
         _ => {
             eprintln!("{USAGE}");
@@ -106,7 +113,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// What `check`, `fix`, `health`, `test`, `api` and `prove` are asked.
+/// What `check`, `fix`, `health`, `test`, `api`, `prove` and `expand` are asked.
 struct Options {
     json: bool,
     wit: PathBuf,
@@ -306,6 +313,7 @@ fn fix(options: &Options) -> ExitCode {
 
 /// The text of `source`'s files, less its blank lines.
 fn code_lines(source: &Source) -> String {
+    let source = source.for_tests();
     let texts = source.texts().flat_map(str::lines);
     texts
         .filter(|line| !line.trim().is_empty())
@@ -843,6 +851,38 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&path).unwrap(), wrong);
         }
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A round that only changes a file of tests is no reason to stop.
+    #[test]
+    fn fixes_go_on_in_files_of_tests() {
+        let dir = std::env::temp_dir().join(format!("squire-fix-tests-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = [
+            ("package.sqd", "package: \"test:p@0.1.0\"\n"),
+            ("lib.sq", "pub fn one() -> Int { 1 }\n"),
+            ("a.sq", "pub fn two() -> Int { 2 }\n"),
+            (
+                "lib_test.sq",
+                "use @/a/two\ntest \"t\" {\n    var x = one()\n    assert_eq(x, 1)\n}\n",
+            ),
+        ];
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let options = Options {
+            files: vec![dir.display().to_string()],
+            json: false,
+            wit: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit"),
+        };
+        let status = fix(&options);
+        let tests = std::fs::read_to_string(dir.join("lib_test.sq")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            tests.trim_start(),
+            "test \"t\" {\n    let x = one()\n    assert_eq(x, 1)\n}\n"
+        );
+        assert_eq!(status, ExitCode::SUCCESS);
     }
 
     /// The repository's own Squire files (not the test programs, which

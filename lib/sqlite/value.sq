@@ -236,10 +236,8 @@ pub fn Value.cast(self, affinity: Affinity) -> Result<Value, Str> {
 /// CAST to NUMERIC of the text `s`.
 fn cast_number(s: Str) -> Value {
     let found = find_number(s)
-    if !found.real {
-        if let Some(n) = whole_number(s.byte_slice(start: found.start, end: found.end)) {
-            return .Integer(n)
-        }
+    if !found.real and let Some(n) = whole_number(s.byte_slice(start: found.start, end: found.end)) {
+        return .Integer(n)
     }
     match number_in(s) {
         .Real(x) if x >= -float(MAX_SMALL) && x < float(MAX_SMALL) => without_point(x),

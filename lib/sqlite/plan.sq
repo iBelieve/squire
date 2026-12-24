@@ -298,15 +298,13 @@ const ANY = 7
 /// The kinds of values that `expr` can give, as far as SQLite looks: this is
 /// what `binder` binds it to.
 fn Bound.kinds(self, expr: Expr, binder: Binder) -> Result<Int, Str> {
-    if let .Constant(value) = self.code {
-        if !(expr is .Parameter(_) | .Now(_)) {
-            return Ok(match value {
-                .Null => 0,
-                .Integer(_) | .Real(_) => NUMBERS,
-                .Text(_) => TEXTS,
-                .Blob(_) => BLOBS,
-            })
-        }
+    if let .Constant(value) = self.code and !(expr is .Parameter(_) | .Now(_)) {
+        return Ok(match value {
+            .Null => 0,
+            .Integer(_) | .Real(_) => NUMBERS,
+            .Text(_) => TEXTS,
+            .Blob(_) => BLOBS,
+        })
     }
     Ok(match expr {
         .Parameter(_) | .Now(_) | .Call { .. } => ANY,
@@ -443,7 +441,7 @@ fn check_number(n: Int, i: Int, count: Int, what: Str) -> Result<Nil, Str> {
 /// is a step of, if it is recursive.
 fn Place.single(self, core: Core, order: List<Order>, itself: Option<Recursion>) -> Result<Planned, Str> {
     let is_row = core.is_row()
-    if let (true, Some(first)) = (is_row, self.first) {
+    if is_row and let Some(first) = self.first {
         return self.row_after(first, core)
     }
     self.given.reads.plan(1500)?
@@ -518,13 +516,7 @@ fn Place.row_after(self, like: Planned, core: Core) -> Result<Planned, Str> {
 }
 
 fn aliases_of(items: List<Item>) -> List<(Str, Expr)> {
-    var all = []
-    for item in items {
-        if let Some(alias) = item.alias {
-            all.push((alias, item.expr))
-        }
-    }
-    all
+    items.iter().map(fn(item) { item.alias.map(fn(alias) { (alias, item.expr) }) }).flatten().to_list()
 }
 
 /// What an ORDER BY sorts by. `items` are what the query gives.
@@ -1063,12 +1055,10 @@ fn Source.look_up(self, condition: Condition, i: Int) -> Nil {
 
 /// The parts of `expr` that all have to be true.
 fn conditions(expr: Expr, binder: Binder) -> Result<List<Condition>, Str> {
-    if let .Binary { op: .And, left, right } = expr {
-        if binder.decided(expr) is None {
-            var all = conditions(left, binder)?
-            all.push_all(conditions(right, binder)?)
-            return Ok(all)
-        }
+    if let .Binary { op: .And, left, right } = expr and binder.decided(expr) is None {
+        var all = conditions(left, binder)?
+        all.push_all(conditions(right, binder)?)
+        return Ok(all)
     }
     if let .Binary { op, left, right } = expr {
         let is_equality = op == .Equal || op == .Is && binder.truth_in(right) is None
@@ -1096,10 +1086,8 @@ fn equality(op: Binary, left: Expr, right: Expr, binder: Binder) -> Result<Condi
         if !(expr is .Name { .. }) {
             continue
         }
-        if let Some(i) = binder.rowid_of(one.code) {
-            if last < i {
-                rowids.push((i, other.code))
-            }
+        if let Some(i) = binder.rowid_of(one.code) and last < i {
+            rowids.push((i, other.code))
         }
     }
     let code = Code.Compare { op, left: a.code, right: b.code, rule: rule(left: a, right: b) }

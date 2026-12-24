@@ -3,7 +3,7 @@
 // in the whole program (`url/Url`, `squire:http/get`; the root's keep
 // theirs). lang/src/package.rs says which names a file has.
 use @/lexer/Pos
-use @/package/{Faked, Placed, Problem, Sources}
+use @/package/{is_test_module, Faked, Placed, Problem, Sources}
 use @/rules/{crossing, kept_by}
 use @/tree/{Arg, CaseName, Doc, Expr, FieldDef, FieldValue, File, Function, Generic, ImplDef, ItemUse, Maker, Name}
 use @/tree/{Pattern, Stmt, StmtKind, TraitDef, Type, TypeDef}
@@ -82,6 +82,12 @@ pub fn Modules.new(sources: Sources, files: List<File>, codes: List<List<Placed>
             }
         }
         used.push(here)
+    }
+    // Tests can call what the file they are of does.
+    for i in 0..files.len() {
+        if let Some(tested) = sources.tested_by(i) {
+            used[i] = used[i].union(used[tested])
+        }
     }
     var faked: Set<Str> = Set()
     // Where the fakes define the types they stand in for.
@@ -209,6 +215,9 @@ fn Modules.target(self, file: Int, one: ItemUse) -> Result<Int, Str> {
     if !one.inside {
         return self.library(package, one, found != None)
     }
+    if is_test_module(path) && !self.sources.is_for_tests(file) {
+        return Err("@/{path} is only for tests, so it is no part of the program: a file whose name ends with _test.sq can use it")
+    }
     match found {
         Some((i, _)) if i == file => Err("this file is that module: its names need no use line"),
         Some((i, _)) => Ok(i),
@@ -328,15 +337,81 @@ pub fn Modules.imports(self) {
         }
         edges.push(uses)
     }
-    // Every file, after those it uses; the root last.
+    for i in 0..edges.len() {
+        if let Some(tested) = self.sources.tested_by(i) {
+            self.go_on(file: i, tested)
+        }
+    }
+    // Every file, after those it uses; the root last, but for the tests.
     self.seen.insert(0)
     for used in edges[0] {
         self.visit(used, edges)
     }
     for i in 0..edges.len() {
-        self.visit(i, edges)
+        if !self.sources.is_for_tests(i) {
+            self.visit(i, edges)
+        }
     }
     self.order.push(0)
+    for i in 0..edges.len() {
+        self.visit(i, edges)
+    }
+}
+
+/// Give `file`, which has the tests of the file `tested`, every name that has. It cannot
+/// have one of its own that is the same.
+fn Modules.go_on(self, file: Int, tested: Int) {
+    let known = self.scopes[tested]
+    let path = self.sources.files[tested].path
+    for (at, name) in self.files[file].names() {
+        if known.contains_key(name) {
+            self.wrong(at, has_already(path, name))
+        }
+    }
+    for name in known.keys() {
+        self.scopes[file].insert(name, Meaning { imported: false, ..known[name] })
+    }
+}
+
+fn has_already(path: Str, name: Str) -> Str {
+    "{name} is already a name in {path}, and this file has every name that one has"
+}
+
+/// Check the use lines for interfaces of `file`, which is there for the tests and calls
+/// `used`.
+fn Modules.test_interfaces(self, file: Int, used: Set<Str>) {
+    let tested = self.sources.tested_by(file)
+    for line in self.files[file].header.interfaces {
+        for one in line.names {
+            let here = one.alias.unwrap_or(one.name)
+            match tested {
+                Some(other) if self.files[other].uses(here) => self.wrong(line.at, has_already(path: self.sources.files[other].path, name: here)),
+                _ if !used.contains(here) => self.wrong(line.at, "the file uses {line.path(one)} but never calls it: take it out of the use line"),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Whether a file uses an interface that it calls `name`.
+fn File.uses(self, name: Str) -> Bool {
+    self.header.interfaces.iter().any(fn(line) { line.names.iter().any(fn(one) { one.alias.unwrap_or(one.name) == name }) })
+}
+
+/// What a file takes from others, by the names it has there, and what it defines.
+fn File.names(self) -> List<(Pos, Str)> {
+    var all: List<(Pos, Str)> = []
+    for one in self.header.items {
+        for used in one.names {
+            all.push((used.at, used.alias.unwrap_or(used.name)))
+        }
+    }
+    for stmt in self.stmts {
+        if let Some(name) = stmt.kind.defines() {
+            all.push((stmt.at, name))
+        }
+    }
+    all
 }
 
 /// Give `file` the names that its `use` line `one` takes from `target`.
@@ -399,6 +474,9 @@ pub fn Modules.file(self, file: Int, code: List<Placed>) {
     }
     if self.left_out {
         return
+    }
+    if self.sources.is_for_tests(file) {
+        self.test_interfaces(file, names.used)
     }
     for one in self.files[file].header.items {
         for used in one.names {
@@ -482,6 +560,7 @@ fn Names.meaning(self, name: Str) -> Str {
         if !modules.used[self.file].contains(name) {
             self.wrong("{name} is an interface this file does not use, though another one does: add `use {needed}` at the top of this file")
         }
+        self.used.insert(name)
     }
     name
 }
@@ -873,7 +952,7 @@ fn Names.stmt(self, kind: StmtKind) {
             self.expr(claim.condition)
             self.values(claim.shown)
         }
-        .Return(None) | .Break | .Continue => {}
+        .Return(None) | .Break | .Continue | .ToElse => {}
         // Errors inside a block, which the checker reports.
         .Type(_) | .Trait(_) | .Impl(_) | .Test { .. } => {}
     }
@@ -915,7 +994,7 @@ fn Names.expr(self, expr: Expr) {
         .Case(case) => self.case(case),
         .List(items) | .Tuple(items) => self.exprs(items),
         .Not(value) | .Negative(value) | .Await(value) | .Try(value) | .Field { base: value, .. } => self.expr(value),
-        .Binary { left, right, .. } | .Index { base: left, index: right } => {
+        .Binary { left, right, .. } | .Index { base: left, index: right } | .IfAll { all: left, otherwise: right } => {
             self.expr(left)
             self.expr(right)
         }

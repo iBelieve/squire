@@ -5,8 +5,7 @@ use @/history/MOST_DROPPED
 use @/lists/erase
 use @/place/Place
 use @/store/{Store, TRASH}
-use @/versions/no_versions
-use ext4/{Disk, Entry, Inode, Memory, formatted, inode_at}
+use ext4/{Disk, Entry, Inode}
 
 /// How long they stay, in seconds.
 const STAYS = 30 * 24 * 60 * 60
@@ -200,99 +199,4 @@ fn settle<D: Disk>(store: Store<D>, entry: Entry, what: Fate, now: Int) -> Resul
         let folder = store.inode(TRASH)?
         store.volume.rename(folder, entry.name, folder, name_for(time: now, number: number_of(entry.name)))
     })
-}
-
-test "a deleted file stays for 30 days" {
-    let deleted = 1_800_000_000
-    assert_eq(fate(time: deleted, now: deleted), .Stays)
-    assert_eq(fate(time: deleted, now: deleted + STAYS), .Stays)
-    assert_eq(fate(time: deleted, now: deleted + STAYS + 1), .Goes)
-    // The clock was not set, or was ahead, when it was deleted.
-    assert_eq(fate(time: 0, now: deleted), .StartsNow)
-    assert_eq(fate(time: deleted + 1, now: deleted), .StartsNow)
-    assert_eq(deleted_at(name_for(time: deleted, number: 12)), Some(deleted))
-    for name in ["other", "1-2-3", "x-1", "1-x"] {
-        assert_eq(parted(name), None)
-    }
-}
-
-test "old files in the trash are erased, a few at a time" {
-    let store = Store.open(formatted(.Plain)?)?
-    let now = 1_800_000_000
-    let old = now - STAYS - 1
-    let inside = fn() { Ok(store.volume.list(store.inode(TRASH)?)?.iter().map(fn(entry) { entry.name }).to_list()) }
-    store.change(fn() {
-        for i in 0..AT_ONCE + 1 {
-            let _ = store.make_file("{TRASH}/{name_for(time: old, number: i)}", bytes(no_versions()))?
-        }
-        // One of today, and one that is not named like the others.
-        let _ = store.make_file("{TRASH}/{name_for(time: now, number: 1)}", bytes(no_versions()))?
-        let _ = store.make_file("{TRASH}/other", bytes(0))?
-        Ok(nil)
-    })?
-    assert_eq(erase_old(store, now)?, false)
-    assert_eq(inside()?.len(), 3)
-    assert_eq(erase_old(store, now)?, true)
-    assert_eq(inside()?, ["{now}-1", "other"])
-    // The clock says that the first was deleted in the future: its days start.
-    assert_eq(erase_old(store, now - 10)?, true)
-    let (name, time) = (inside()?[0], now - 10)
-    assert_eq(name, name_for(time, number: 1))
-}
-
-test "a damaged file in the trash does not keep the others there" {
-    let store = Store.open(formatted(.Plain)?)?
-    let now = 1_800_000_000
-    let old = now - STAYS - 1
-    store.change(fn() {
-        let _ = store.make_file("{TRASH}/{old}-1", bytes("not a list"))?
-        let _ = store.make_file("{TRASH}/{old}-2", bytes(no_versions()))?
-        Ok(nil)
-    })?
-    assert_eq(erase_old(store, now)?, true)
-    let inside = store.volume.list(store.inode(TRASH)?)?.iter().map(fn(entry) { entry.name }).to_list()
-    assert_eq(inside, ["{old}-1"])
-}
-
-/// Delete a file at `place` that has `text`, for the tests.
-fn aside(store: Store<Memory>, place: Place, text: Str) -> Result<Nil, Str> {
-    store.change(fn() { set_aside(store, place, store.make_file(place.path(), bytes(text))?) })
-}
-
-test "the file deleted last comes back first" {
-    let disk = formatted(.Checked)?
-    let store = Store.open(disk)?
-    let place = Place.of(.User)?.join("file")?
-    // Enough for numbers of one and two digits, all in one second.
-    for i in 1..11 {
-        aside(store, place, "{i}")?
-    }
-    // The numbers go on when the disk is opened again.
-    let again = Store.open(disk)?
-    aside(again, place, "11")?
-    // One that the clock did not know the time of is not older for that.
-    let last = deleted(again)?[0]
-    again.change(fn() { again.volume.rename(again.inode(TRASH)?, last.name, again.inode(TRASH)?, "0-11") })?
-    assert_eq(deleted_from(again, Place.of(.User)?)?.iter().map(fn(gone) { gone.path }).to_list().len(), 11)
-    for text in ["11", "10"] {
-        restore(again, place)?
-        assert_eq(again.contents(again.inode(place.path())?)?, bytes(text))
-        again.change(fn() { again.volume.remove(again.inode(place.folder)?, place.entry) })?
-    }
-}
-
-test "a damaged file does not hide the other deleted ones" {
-    let disk = formatted(.Checked)?
-    let store = Store.open(disk)?
-    let place = Place.of(.User)?.join("file")?
-    for i in 1..4 {
-        aside(store, place, "{i}")?
-    }
-    let damaged = deleted(store)?[0]
-    let at = inode_at(damaged.file.number) + 4
-    disk.data[at] = disk.data[at] ^ 1
-    let after = Store.open(disk)?
-    assert_eq(deleted(after)?.len(), 2)
-    restore(after, place)?
-    assert_eq(after.contents(after.inode(place.path())?)?, bytes("2"))
 }

@@ -69,16 +69,20 @@ record Part le {
 /// What marks say.
 const READ_ONLY = u8(0x01)
 const HIDDEN = u8(0x02)
+
 /// The slot has the volume's name.
 const LABEL = u8(0x08)
 const FOLDER = u8(0x10)
+
 /// It changed since it was last backed up.
 const CHANGED = u8(0x20)
+
 /// All of those that a part of a long name has, and those it has not.
 const LONG = u8(0x0f)
 const LONG_MASK = u8(0x3f)
 
 const REMOVED = u8(0xe5)
+
 /// What a name has first that should start with the byte `REMOVED`.
 const NOT_REMOVED = u8(0x05)
 
@@ -123,6 +127,7 @@ pub fn Slots.count(self) -> Int {
 /// The piece that has slot `number`, and where in it.
 pub fn Slots.place(self, number: Int) -> (Int, Int)
     requires number >= 0 && number < self.count()
+
 {
     let size = self.pieces[0].len()
     (number * SLOT / size, number * SLOT % size)
@@ -131,6 +136,7 @@ pub fn Slots.place(self, number: Int) -> (Int, Int)
 pub fn Slots.raw(self, number: Int) -> Bytes
     requires number >= 0 && number < self.count()
     ensures result.len() == SLOT
+
 {
     let (piece, at) = self.place(number)
     self.pieces[piece][at..at + SLOT]
@@ -139,6 +145,7 @@ pub fn Slots.raw(self, number: Int) -> Bytes
 /// Slot `number`, of a folder that may be another than when it was found.
 pub fn Slots.slot(self, number: Int) -> Result<Slot, Str>
     ensures Ok(_) => number >= 0 && number < self.count()
+
 {
     self.check(first: number, last: number)?
     Slot.from_bytes(self.raw(number), 0)
@@ -147,6 +154,7 @@ pub fn Slots.slot(self, number: Int) -> Result<Slot, Str>
 /// An error unless there are slots `first` to `last`.
 pub fn Slots.check(self, first: Int, last: Int) -> Result<Nil, Str>
     ensures Ok(_) => first >= 0 && first <= last && last < self.count()
+
 {
     if first < 0 || first > last || last >= self.count() {
         return Err("the file system is damaged: a folder is not as it was a moment ago")
@@ -156,6 +164,7 @@ pub fn Slots.check(self, first: Int, last: Int) -> Result<Nil, Str>
 
 fn Slots.first_byte(self, number: Int) -> U8
     requires number >= 0 && number < self.count()
+
 {
     let (piece, at) = self.place(number)
     self.pieces[piece][at]
@@ -174,6 +183,7 @@ pub record Contents {
 /// With `wide`, clusters have numbers of more than 16 bits.
 pub fn contents(slots: Slots, wide: Bool) -> Result<Contents, Str>
     ensures Ok(all) => all.end >= 0 && all.end <= slots.count()
+
 {
     var entries = []
     var label = None
@@ -382,6 +392,7 @@ pub fn has_parent(slots: Slots) -> Bool {
 /// Whether slot `number` is free, before the end of those in use.
 pub fn Slots.is_free(self, number: Int) -> Bool
     requires number >= 0 && number < self.count()
+
 {
     self.first_byte(number) == REMOVED
 }
@@ -390,35 +401,8 @@ pub fn Slots.is_free(self, number: Int) -> Bool
 pub fn removed(own raw: Bytes) -> Bytes
     requires raw.len() > 0
     ensures result.len() == old(raw.len())
+
 {
     raw[0] = REMOVED
     raw
-}
-
-/// For the tests: what the slots `raw` say, or nothing if they are damaged.
-fn contents_of(own raw: Bytes) -> Contents {
-    match contents(Slots { folder: 0, places: [0], pieces: [raw] }, true) {
-        Ok(found) => found,
-        Err(_) => Contents { entries: [], label: None, end: 0 },
-    }
-}
-
-test "a long name goes to slots and back" {
-    for name in ["thirteen char", "a name that is longer than one slot.text", "naïve ☃.txt"] {
-        let short = bytes("SHORT~1 TXT")
-        let raw = long_slots(name, short) + new_slot(short, .File, 1000000000).with(cluster: 70000, size: 5, now: 1000000000).to_bytes()
-        let found = contents_of(raw + bytes(64))
-        assert_eq(found.entries.len(), 1)
-        let one = found.entries[0]
-        assert_eq(one.name, name)
-        assert_eq(one.cluster, 70000)
-        assert_eq(one.modified, 1000000000)
-        assert_eq((one.first, one.last, found.end), (0, raw.len() / 32 - 1, raw.len() / 32))
-        // With a part missing, or another short name, it is not its name.
-        for bad in [raw[32..raw.len()], long_slots(name, bytes("OTHER      ")) + raw[raw.len() - 32..raw.len()]] {
-            let other = contents_of(bytes(bad))
-            assert_eq(other.entries[0].name, "SHORT~1.TXT")
-            assert_eq(other.entries[0].first, other.entries[0].last)
-        }
-    }
 }

@@ -41,6 +41,14 @@ source_of() {
     (export LC_ALL=C && cat "$1"/*.sq*) | openssl dgst -sha256 -r | cut -d' ' -f1
 }
 
+# Copy the parser in the folder $1 to $tree, without its tests: they are in no
+# seed, so a change to them needs none.
+copy_parser() {
+    mkdir -p "$tree/$parser"
+    cp "$1"/*.sq* "$tree/$parser"
+    rm -f "$tree/$parser"/*_test.sq
+}
+
 # Compile the package in the folder $1 to $3 with the compiler of commit $2.
 make_seed() {
     git worktree add --quiet --detach "$tree/compiler" "$2"
@@ -56,11 +64,12 @@ if [[ "${1:-}" == --verify ]]; then
     # added it, or for a new seed, the parser as it is.
     if git diff --quiet origin/master -- "$seed" "$record"; then
         from="$(git log -1 --format=%H origin/master -- "$seed" "$record")"
-        git archive "$from" "$parser" | tar -x -C "$tree"
+        mkdir "$tree/then"
+        git archive "$from" "$parser" | tar -x -C "$tree/then"
+        copy_parser "$tree/then/$parser"
     else
         from="this tree"
-        mkdir -p "$tree/$parser"
-        cp "$parser"/*.sq* "$tree/$parser"
+        copy_parser "$parser"
     fi
     [[ "$(source_of "$tree/$parser")" == "$(sed -n 's/^source //p' "$record")" ]] || {
         echo "$seed was not made from the parser in $from: run tools/seed.sh" >&2
@@ -76,7 +85,8 @@ if [[ "${1:-}" == --verify ]]; then
 fi
 
 commit="$(git rev-parse --verify "${1:-$(git merge-base HEAD origin/master)}^{commit}")"
-make_seed "$root/$parser" "$commit" "$tree/seed.wasm"
+copy_parser "$parser"
+make_seed "$tree/$parser" "$commit" "$tree/seed.wasm"
 cp "$tree/seed.wasm" "$seed"
-printf 'commit %s\nsource %s\n' "$commit" "$(source_of "$parser")" >"$record"
+printf 'commit %s\nsource %s\n' "$commit" "$(source_of "$tree/$parser")" >"$record"
 echo "made $seed with the compiler of $commit"

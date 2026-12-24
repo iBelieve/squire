@@ -334,6 +334,7 @@ impl<'a> Reader<'a> {
                 return (StmtKind::Let(name, ty, self.expr(), Mutable(false)), true);
             }
             16 => return (StmtKind::Expr(self.expr()), true),
+            17 => StmtKind::ToElse,
             kind => unknown("statement", kind),
         };
         (kind, false)
@@ -559,6 +560,7 @@ impl<'a> Reader<'a> {
                 Expr::Method(interface, AVAILABLE.into(), Default::default(), asks)
             }
             30 => Expr::Body(self.block()),
+            31 => Expr::IfAll(self.boxed(), self.boxed()),
             kind => unknown("expression", kind),
         };
         At { pos, node, note }
