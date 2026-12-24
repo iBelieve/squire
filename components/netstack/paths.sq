@@ -3,7 +3,9 @@
 // so if a packet must not be split, and drops it.
 //
 // Some routers drop it and say nothing. Then answers stay out, and it is a
-// guess that the size is why (as RFC 4821 has it, but simpler).
+// guess that the size is why. Probes find out what the size is, or that it
+// was something else (RFC 4821): packets that are larger than the others, one
+// at a time.
 use @/time/SECOND
 use @/wire/MTU
 
@@ -14,9 +16,12 @@ pub const LOWEST = 552
 /// What nearly all networks take: every one that has IPv6 does.
 const COMMON = 1280
 
-/// How long that counts. The way there may change, so larger packets are
-/// tried again after it.
-const LEARNED_FOR = 600 * SECOND
+/// How long to stay with a size before larger ones are tried again: the way
+/// there may have changed.
+const STAY = 600 * SECOND
+
+/// How close to get to the largest size that works.
+const CLOSE = 16
 
 /// The most machines to keep this for.
 const MAX_PATHS = 64
@@ -24,29 +29,81 @@ const MAX_PATHS = 64
 /// The way to one machine, for all connections there.
 pub class Path {
     address: U32,
-    var learned: Int,
-    var until: Int,
-    invariant learned >= LOWEST && learned <= MTU
+    /// The largest packet to send, but for probes.
+    var size: Int,
+    /// The largest that may get there too, and whether to try that one next.
+    /// If not, one a little larger got lost, so one between the two is next.
+    var high: Int,
+    var is_high_next: Bool,
+    /// Whether a router said that larger ones do not get there.
+    var is_told: Bool,
+    /// When to try the largest again.
+    var again_at: Int,
+    invariant size >= LOWEST && size <= high && high <= MTU
 }
 
-/// The largest packet to send now.
-pub fn Path.size(self, now: Int) -> Int
-    ensures result >= LOWEST && result <= MTU
+fn Path.new(address: U32) -> Path {
+    Path { address, size: MTU, high: MTU, is_high_next: false, is_told: false, again_at: 0 }
+}
+
+/// A router says that packets have at most `size` bytes there.
+pub fn Path.hear(self, size: Int, now: Int) {
+    if size < self.size {
+        self.size = max(size, LOWEST)
+        self.high = self.size
+        self.is_told = true
+        self.again_at = now + STAY
+    } else if size < self.high {
+        // It dropped a probe.
+        self.high = size
+        self.is_high_next = true
+    }
+}
+
+/// Nobody answers. It may be that packets of more than `size` bytes get lost.
+pub fn Path.guess(self, size: Int, now: Int) {
+    if size < self.size {
+        self.size = max(size, LOWEST)
+        self.is_high_next = true
+        self.is_told = false
+        self.again_at = now + STAY
+    }
+}
+
+/// The size of the next packet to try, if a larger one may get there.
+pub fn Path.next_probe(self, now: Int) -> Option<Int>
+    ensures match result { Some(size) => size > self.size && size <= MTU, None => true }
 {
-    if now < self.until { self.learned } else { MTU }
+    if self.size < MTU && now >= self.again_at {
+        self.high = MTU
+        self.is_high_next = true
+        self.again_at = now + STAY
+    }
+    if self.is_high_next && self.high > self.size {
+        Some(self.high)
+    } else if self.high - self.size >= CLOSE {
+        Some((self.size + self.high + 1) / 2)
+    } else {
+        None
+    }
 }
 
-/// Whether routers may split the packets sent now: only once there is
-/// nothing smaller to go to.
-pub fn Path.may_split(self, now: Int) -> Bool {
-    self.size(now) == LOWEST
+/// A packet of `size` bytes got there.
+pub fn Path.passed(self, size: Int)
+    requires size <= MTU
+{
+    if size > self.size {
+        self.size = size
+        self.high = max(self.high, size)
+        self.is_told = false
+    }
 }
 
-/// Packets of more than `size` do not get there.
-pub fn Path.narrow(self, size: Int, now: Int) {
-    if size < self.size(now) {
-        self.learned = max(size, LOWEST)
-        self.until = now + LEARNED_FOR
+/// A probe of `size` bytes got lost.
+pub fn Path.failed(self, size: Int) {
+    if size <= self.high {
+        self.high = max(size - 1, self.size)
+        self.is_high_next = false
     }
 }
 
@@ -74,7 +131,7 @@ pub fn Paths.to(self, address: U32) -> Path {
     if self.known.len() == MAX_PATHS {
         let _ = self.known.pop_first()
     }
-    let path = Path { address, learned: MTU, until: 0 }
+    let path = Path(address)
     self.known.push(path)
     path
 }
@@ -84,17 +141,50 @@ pub fn Paths.clear(self) {
     self.known = []
 }
 
-test "a path gets narrower, down to a limit, and that is forgotten" {
-    let path = Paths().to(5)
-    assert_eq((path.size(0), path.may_split(0)), (MTU, false))
-    path.narrow(size: 1400, now: 0)
+/// Try packets until there is nothing left to find out, on a path that takes
+/// `limit`. Gives how many tries that took.
+fn Path.search(self, limit: Int, now: Int) -> Int {
+    var tries = 0
+    while let Some(size) = self.next_probe(now) {
+        if size <= limit { self.passed(size) } else { self.failed(size) }
+        tries += 1
+    }
+    tries
+}
+
+test "a path goes by what routers say, until it is time to try again" {
+    let path = Path(5)
+    assert_eq((path.size, path.next_probe(0)), (MTU, None))
+    path.hear(size: 1400, now: 0)
     // No news.
-    path.narrow(size: 1400, now: SECOND)
-    path.narrow(size: 1450, now: SECOND)
-    assert_eq((path.size(LEARNED_FOR - 1), path.size(LEARNED_FOR)), (1400, MTU))
-    path.narrow(size: 0, now: 5)
-    assert_eq((path.size(5), path.may_split(5)), (LOWEST, true))
+    path.hear(size: 1400, now: SECOND)
+    path.hear(size: 1450, now: SECOND)
+    assert_eq((path.size, path.is_told), (1400, true))
+    assert_eq((path.next_probe(STAY - 1), path.next_probe(STAY)), (None, Some(MTU)))
+    // The router says what it takes now, so that is next.
+    path.hear(size: 1450, now: STAY)
+    assert_eq((path.size, path.next_probe(STAY)), (1400, Some(1450)))
+    path.passed(1450)
+    assert_eq((path.size, path.next_probe(STAY)), (1450, None))
+    path.hear(size: 0, now: STAY)
+    assert_eq(path.size, LOWEST)
     assert_eq((smaller(1500), smaller(1280), smaller(100)), (1280, 552, 552))
+}
+
+test "after a guess, probes find the size" {
+    // The guess was wrong: one probe undoes it, also the second one.
+    let path = Path(5)
+    path.guess(size: 1280, now: 0)
+    path.guess(size: 552, now: 0)
+    assert_eq((path.search(limit: MTU, now: 0), path.size), (1, MTU))
+    for limit in [552, 1000, 1280, 1400, 1492] {
+        path.guess(size: 552, now: 0)
+        let tries = path.search(limit: limit, now: 0)
+        assert(tries <= 9 && path.size <= limit && path.size > limit - 32, "{limit}: {path.size} after {tries}")
+        assert_eq(path.search(limit: MTU, now: STAY - 1), 0)
+        let _ = path.search(limit: MTU, now: STAY)
+        assert_eq(path.size, MTU)
+    }
 }
 
 test "connections to one machine share its path, and only so many are kept" {

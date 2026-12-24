@@ -53,10 +53,10 @@ record Ip be {
 
 const IP = 20
 
-/// The most data in a packet, however many frames that takes, and in one that
-/// this stack sends, which is in one frame.
+/// The most data in a packet, however many frames that takes, and in one
+/// frame.
 const MAX_DATA = 0xffff - IP
-const MAX_WHOLE = MTU - IP
+pub const MAX_WHOLE = MTU - IP
 
 /// What the bits of `fragment` say: not to split the packet, that more of it
 /// comes after this, and where this starts, in 8 bytes.
@@ -215,6 +215,23 @@ pub fn Packet.to_bytes(self, id: U16) -> Bytes
     var raw = self.header(id)
     raw.push_bytes(self.data)
     raw
+}
+
+/// The packets to send for this one, number `id` of its sender: its fragments
+/// if it has more than `most` bytes of data.
+pub fn Packet.split(self, id: U16, most: Int) -> List<Packet>
+    requires most >= 8
+{
+    let size = self.data.len()
+    if size <= most {
+        return [self]
+    }
+    let step = most / 8 * 8
+    (0..(size + step - 1) / step).iter().map(fn(i) {
+        let at = i * step
+        let end = min(at + step, size)
+        Packet { data: self.data[at..end], fragment: Some(Fragment { id, at, has_more: end < size }), ..self }
+    }).to_list()
 }
 
 /// The packet, or fragment of one, that starts at `at` in `raw`, if all of it
@@ -397,9 +414,6 @@ pub fn pong(packet: Packet) -> Result<Packet, Str> {
     let asked = Icmp.from_bytes(packet.data, 0)?
     if asked.kind != ECHO || checksum(add_up(0, packet.data)) != 0 {
         return Err("no ping")
-    }
-    if packet.data.len() > MAX_WHOLE {
-        return Err("a ping whose answer does not fit in a frame")
     }
     let data = icmp(kind: ECHO_ANSWER, code: 0, asked.rest, packet.data[Icmp.size()..packet.data.len()])
     Ok(Packet { source: packet.target, target: packet.source, protocol: ICMP, data })

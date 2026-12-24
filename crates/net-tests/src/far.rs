@@ -61,6 +61,10 @@ impl Far {
             while !shared.is_over.load(Relaxed) {
                 near.wait(1);
                 while let Some(packet) = near.receive() {
+                    if packet[0] >> 4 != 4 {
+                        // Linux says hello over IPv6 by itself.
+                        continue;
+                    }
                     shared.largest.fetch_max(packet.len(), Relaxed);
                     // More comes, or it does not start at 0.
                     let is_fragment = packet[6] & 0x3f != 0 || packet[7] != 0;

@@ -121,8 +121,9 @@ pub fn Flight.advance(self, count: Int, place: Int) -> Bool
 
 /// The peer acknowledged the same as before, with `under_way` bytes sent, up
 /// to `end`. Gives whether to send the first of them again: the third time
-/// says that it got lost.
-pub fn Flight.repeat(self, under_way: Int, end: Int) -> Bool
+/// says that it got lost. If that was a `probe`, larger than others, it says
+/// nothing of how much the network takes at once.
+pub fn Flight.repeat(self, under_way: Int, end: Int, is_probe: Bool = false) -> Bool
     requires under_way >= 0
 {
     if self.recover is Some(_) {
@@ -134,7 +135,7 @@ pub fn Flight.repeat(self, under_way: Int, end: Int) -> Bool
     if self.repeats < 3 {
         return false
     }
-    self.fast_until = max(under_way / 2, 2 * self.mss)
+    self.fast_until = if is_probe { max(self.limit, self.mss) } else { max(under_way / 2, 2 * self.mss) }
     self.limit = self.fast_until + 3 * self.mss
     self.recover = Some(end)
     true

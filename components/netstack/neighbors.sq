@@ -15,9 +15,10 @@ const EARLY = 15 * SECOND
 const TRIES = 3
 const WAIT = SECOND
 
-/// The most addresses to ask for at once, and packets to keep for each.
+/// The most addresses to ask for at once, and packets to keep for each: the
+/// largest there is takes 45.
 const MAX_ASKED = 16
-const MAX_HELD = 16
+const MAX_HELD = 48
 
 record Known { mac: Bytes, until: Int }
 

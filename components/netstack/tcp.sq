@@ -86,6 +86,9 @@ pub class Connection {
     /// on the way there can be.
     var peer_mss: Int,
     path: Path,
+    /// A segment under way that is larger than the others, to see whether
+    /// such ones get there.
+    var probe: Option<Probe>,
     flight: Flight,
     patience: Patience,
     /// When to send again what is not acknowledged.
@@ -141,6 +144,9 @@ pub class Connection {
     invariant acked <= next && next <= top
 }
 
+/// A segment from one place up to another, in a packet of `size` bytes.
+record Probe { from: Int, end: Int, size: Int }
+
 /// The two ends of a connection.
 pub record Ends { local: U32, local_port: U16, remote: U32, remote_port: U16 }
 
@@ -162,6 +168,7 @@ fn connection(ends: Ends, phase: Phase, path: Path, start: U32, now: Int) -> Con
         window_said: (-1, 0),
         peer_mss: DEFAULT_MSS,
         path,
+        probe: None,
         flight: Flight(DEFAULT_MSS),
         patience: Patience(),
         resend_at: NEVER,
@@ -202,23 +209,23 @@ pub fn Connection.call(ends: Ends, path: Path, start: U32, now: Int) -> Connecti
 /// The connection that `syn` asks for.
 pub fn Connection.answer(ends: Ends, syn: Segment, path: Path, start: U32, now: Int) -> Connection {
     let new = connection(ends, .Called, path, start, now)
-    new.greet(syn, now)
+    new.greet(syn)
     new
 }
 
 /// Note what the peer's SYN says.
-fn Connection.greet(self, syn: Segment, now: Int) {
+fn Connection.greet(self, syn: Segment) {
     self.their_start = syn.seq
     self.peer_mss = max(syn.mss.unwrap_or(DEFAULT_MSS), MIN_MSS)
-    self.flight.set_mss(self.mss(now))
+    self.flight.set_mss(self.mss())
     self.may_sack = syn.may_sack
     self.window = syn.window
     self.max_window = syn.window
 }
 
 /// The most data that a segment can have now.
-fn Connection.mss(self, now: Int) -> Int {
-    min(self.peer_mss, self.path.size(now) - HEADERS)
+fn Connection.mss(self) -> Int {
+    min(self.peer_mss, self.path.size - HEADERS)
 }
 
 // Sequence numbers and places.
@@ -293,7 +300,7 @@ fn Connection.arrive_first(self, segment: Segment, now: Int) {
         return
     }
     self.hear(now)
-    self.greet(segment, now)
+    self.greet(segment)
     self.owes_ack = true
     if segment.has(ACK) {
         self.advance(acked: 1, now)
@@ -362,7 +369,8 @@ fn Connection.arrive_ack(self, segment: Segment, at: Int, now: Int) -> Bool {
     if acked > self.acked {
         self.advance(acked, now)
     } else if says_nothing_new && self.window > 0 && self.top > self.acked {
-        if self.flight.repeat(under_way: self.top - self.acked, end: self.top) {
+        let is_probe = self.probe.map(fn(probe) { probe.from }) == Some(self.acked)
+        if self.flight.repeat(under_way: self.top - self.acked, end: self.top, is_probe) {
             self.resends = true
         }
     }
@@ -399,6 +407,12 @@ fn Connection.advance(self, acked: Int, now: Int) {
         }
     }
     self.patience.tries = 0
+    if let Some(probe) = self.probe {
+        if acked >= probe.end {
+            self.path.passed(probe.size)
+            self.probe = None
+        }
+    }
     if acked == 1 {
         // That was only our SYN.
         self.resend_at = NEVER
@@ -513,6 +527,7 @@ pub fn Connection.segments(self, most: Int, now: Int) -> List<Segment> {
             self.follow_path(now)
             if self.resends {
                 self.resends = false
+                self.lose_probe()
                 out.push(self.first_again(now))
             }
             while out.len() < most {
@@ -562,15 +577,29 @@ fn Connection.look_at_clock(self, now: Int) {
     }
 }
 
+/// The first segment under way is lost. If that was the probe, its size is
+/// too much.
+fn Connection.lose_probe(self) {
+    if let Some(probe) = self.probe {
+        if probe.from == self.acked {
+            self.path.failed(probe.size)
+        }
+        // If it goes again, it does in segments of the usual size.
+        self.probe = None
+    }
+}
+
 /// Send segments of the size that the path takes now.
 fn Connection.follow_path(self, now: Int) {
-    let mss = self.mss(now)
+    let mss = self.mss()
     let is_less = mss < self.flight.mss
     if mss != self.flight.mss {
         self.flight.resize(mss)
     }
-    if is_less && self.top > self.acked {
-        // Those under way were too large, so they do not get there.
+    // If nobody said so, those of this connection may get there after all.
+    if is_less && self.path.is_told && self.top > self.acked {
+        // Those under way were too large.
+        self.probe = None
         self.next = self.acked
         self.small_end = self.acked
         self.resends = false
@@ -592,13 +621,14 @@ fn Connection.time_out(self, now: Int) {
     self.patience.tries += 1
     self.resend_at = now + self.patience.wait()
     self.timed = None
+    self.lose_probe()
     if self.top > self.acked && self.window > 0 {
         self.flight.time_out(self.top - self.acked)
-        // Once may be bad luck. If it is not the size, the network takes
-        // nothing at all, and smaller packets do little harm.
+        // Once may be bad luck. If it is not the size, a probe finds that out
+        // as soon as anything gets there again.
         let size = min(self.top - self.acked, self.flight.mss) + HEADERS
         if self.patience.tries is 2 | 4 && smaller(size) < size {
-            self.path.narrow(size: smaller(size), now)
+            self.path.guess(size: smaller(size), now)
         }
     }
     // Everything since goes again, a little at a time at first. If the peer
@@ -698,7 +728,8 @@ fn Connection.next_segment(self, now: Int) -> Option<Segment> {
     if self.top == self.acked && now - self.sent_at > self.patience.wait() {
         self.flight.rest()
     }
-    let size = self.size_to_send(left)
+    let probe = self.probe_to_send(left, now)
+    let size = probe.unwrap_or(self.size_to_send(left))
     if size < 0 {
         if self.resend_at == NEVER {
             // The peer may have told of its room, and that got lost.
@@ -708,6 +739,9 @@ fn Connection.next_segment(self, now: Int) -> Option<Segment> {
     }
     self.is_probing = false
     let end = at + size
+    if probe is Some(_) {
+        self.probe = Some(Probe { from: at, end, size: size + HEADERS })
+    }
     if size < self.flight.mss {
         self.small_end = end
     }
@@ -715,6 +749,19 @@ fn Connection.next_segment(self, now: Int) -> Option<Segment> {
     let segment = self.data_segment(at, size)
     self.note_sent(end: if has_fin { end + 1 } else { end }, now)
     Some(segment)
+}
+
+/// How many of the `left` bytes to send as a probe, if it is time for one.
+/// Three more segments have to follow it: if it gets lost, the peer's answers
+/// to them say so, and nothing has to wait.
+fn Connection.probe_to_send(self, left: Int, now: Int) -> Option<Int> {
+    if self.probe is Some(_) || self.next < self.top || self.flight.recover is Some(_) || self.is_probing {
+        return None
+    }
+    let size = min(self.path.next_probe(now)? - HEADERS, self.peer_mss)
+    let needed = size + 3 * self.flight.mss
+    let room = self.acked + min(self.window, self.flight.limit) - self.next
+    if size > self.flight.mss && needed <= left && needed <= room { Some(size) } else { None }
 }
 
 /// How many of the `left` bytes to send in the next segment. -1 to send none

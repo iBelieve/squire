@@ -374,14 +374,14 @@ fn datagrams_go_both_ways() {
         let theirs = UdpSocket::bind(linux(0)).unwrap();
         let address = theirs.local_addr().unwrap();
         let echo = on_linux(move || {
-            let mut buffer = [0; 2000];
-            for _ in 0..3 {
+            let mut buffer = [0; 65536];
+            for _ in 0..6 {
                 let (len, from) = theirs.recv_from(&mut buffer).unwrap();
                 theirs.send_to(&buffer[..len], from).unwrap();
             }
         });
         let socket = guest.bind().await.unwrap();
-        for len in [0, 1, 1472] {
+        for len in [0, 1, 1472, 1473, 20_000, 65_507] {
             guest.send_to(socket, address, &data(len)).await.unwrap();
             assert_eq!(guest.receive_from(socket).await, Ok((address, data(len))));
         }
@@ -430,10 +430,13 @@ fn a_narrow_path_over_a_bad_cable() {
 fn a_narrow_path_that_nobody_tells_of() {
     let silent = Faults { silent: true, ..GOOD };
     on_a_cable("a_narrow_path_that_nobody_tells_of", silent, async |guest| {
-        for (mtu, largest) in [(1400, 1280), (1000, 552)] {
+        for mtu in [1400, 1000] {
             let far = Far::new(mtu).unwrap();
-            calls(guest, far.listener.try_clone().unwrap(), 500_000).await;
-            assert_eq!(far.seen(), (largest, 0));
+            calls(guest, far.listener.try_clone().unwrap(), 1_000_000).await;
+            // It finds out what the size is, but for a few bytes.
+            let (largest, fragments) = far.seen();
+            let is_close = largest <= mtu as usize && largest > mtu as usize - 32;
+            assert!(is_close && fragments == 0, "{mtu}: {largest}, {fragments}");
         }
     });
 }
