@@ -1,0 +1,77 @@
+// Which names count for which hosts, and what constraints say about them.
+use @/der/encoded
+
+test "a certificate is for the names in it" {
+    let names = [Name.Dns("a.test"), .Dns("*.b.test"), .Dns("*.test"), .Address(bytes([10, 0, 0, 1])), .Other(0x81)]
+    for (host, wanted) in [
+        ("a.test", true), ("x.b.test", true), ("10.0.0.1", true),
+        // A star is one label, never all under a whole ending, and an address is
+        // no name.
+        ("b.test", false), ("x.y.b.test", false), ("c.test", false), ("10.0.0.2", false), ("test", false),
+    ] {
+        assert_eq((host, is_for(names, Host.parse(host)?)), (host, wanted))
+    }
+    assert(!is_for([.Dns("10.0.0.1")], Host.parse("10.0.0.1")?), "an address as a name does not count")
+}
+
+test "names are read" {
+    let person = encoded(DIRECTORY, encoded(SEQUENCE, bytes("me")))
+    let all = encoded(DNS, bytes("A.Test")) + encoded(ADDRESS, bytes([1, 2, 3, 4])) + person + encoded(0x81, bytes("m@a.test"))
+    assert_eq(names_in(all), Some([.Dns("a.test"), .Address(bytes([1, 2, 3, 4])), .Directory(bytes("me")), .Other(0x81)]))
+    for bad in [bytes(0), encoded(DNS, bytes("ä.test")), encoded(DNS, bytes([0xff])), encoded(DIRECTORY, bytes("me")), encoded(DIRECTORY, encoded(SEQUENCE, bytes("me")) + bytes([5, 0]))] {
+        assert_eq(names_in(bad), None)
+    }
+}
+
+// One of the two lists of name constraints, with these names.
+fn trees(tag: U8, names: List<Bytes>) -> Bytes {
+    var all = bytes(0)
+    for name in names { all.push_bytes(encoded(SEQUENCE, name)) }
+    encoded(tag, all)
+}
+
+test "constraints are read" {
+    let name = encoded(DNS, bytes("a.test"))
+    let range = encoded(ADDRESS, bytes([10, 0, 0, 0, 255, 128, 0, 0]))
+    assert_eq(
+        constraints_in(trees(PERMITTED, [name, range]) + trees(EXCLUDED, [name])),
+        Some(Constraints { permitted: [.Dns("a.test"), .Address(bytes([10, 0, 0, 0, 255, 128, 0, 0]))], excluded: [.Dns("a.test")] }),
+    )
+    for bad in [
+        bytes(0),
+        trees(EXCLUDED, [name]) + trees(PERMITTED, [name]),
+        // It says from how many labels on it counts.
+        trees(PERMITTED, [name + bytes([0x80, 1, 1])]),
+        trees(PERMITTED, [encoded(ADDRESS, bytes([10, 0, 0, 0]))]),
+        trees(PERMITTED, [encoded(ADDRESS, bytes([10, 0, 0, 0, 255, 0, 255, 0]))]),
+        trees(PERMITTED, [encoded(ADDRESS, bytes([10, 0, 0, 0, 0x7f, 0, 0, 0]))]),
+    ] {
+        assert_eq(constraints_in(bad), None)
+    }
+}
+
+test "an authority may give the names that its constraints allow" {
+    let domain = Constraints { permitted: [.Dns("a.test")], excluded: [.Dns("no.a.test")] }
+    let below = Constraints { permitted: [.Dns(".a.test")], excluded: [] }
+    let addresses = Constraints { permitted: [.Address(bytes([10, 1, 0, 0, 255, 255, 0, 0]))], excluded: [] }
+    let people = Constraints { permitted: [.Directory(bytes("ab"))], excluded: [.Other(0x81)] }
+    let cases: List<(Constraints, Name, Bool)> = [
+        (domain, .Dns("a.test"), true), (domain, .Dns("x.a.test"), true), (domain, .Dns("xa.test"), false),
+        (domain, .Dns("x.no.a.test"), false), (domain, .Address(bytes(4)), true),
+        // This one could be for `no.a.test`.
+        (domain, .Dns("*.a.test"), false), (domain, .Dns("*.b.a.test"), true),
+        (below, .Dns("a.test"), false), (below, .Dns("x.a.test"), true), (below, .Dns("*.a.test"), true),
+        (Constraints { permitted: [.Dns("")], excluded: [] }, .Dns("x.y"), true),
+        (addresses, .Address(bytes([10, 1, 2, 3])), true), (addresses, .Address(bytes([10, 2, 2, 3])), false),
+        (addresses, .Address(bytes(16)), false),
+        (people, .Directory(bytes("abc")), true), (people, .Directory(bytes("b")), false), (people, .Other(0x81), false),
+        (people, .Other(0x82), true),
+        // This may be the excluded one, written in another way.
+        (Constraints { permitted: [], excluded: [.Directory(bytes("ab"))] }, .Directory(bytes("AB")), false),
+        // Of a kind that is not read, none is known to be allowed.
+        (Constraints { permitted: [.Other(0x81)], excluded: [] }, .Other(0x81), false),
+    ]
+    for (constraints, name, wanted) in cases {
+        assert_eq((name, constraints.allow([name])), (name, wanted))
+    }
+}

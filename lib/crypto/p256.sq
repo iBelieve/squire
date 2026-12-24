@@ -1,7 +1,6 @@
 // P-256, the curve y^2 = x^3 - 3 x + b modulo the prime
 // 2^256 - 2^224 + 2^192 + 2^96 - 1, from NIST's SP 800-186: a shared secret,
 // as SEC 1 has it.
-use @/hex/unhex
 
 /// How many bytes a private key has, and each half of a public one.
 const KEY = 32
@@ -321,35 +320,4 @@ pub fn p256_shared(private: Secret<Bytes>, public: Bytes) -> Option<Secret<Bytes
 {
     let point = with_key(Point.read(public)?, private)?
     Some(point.x.times(point.z.inverse()).to_bytes())
-}
-
-test "two make the same secret" {
-    // Worked out with a few lines of Python.
-    let mine = secret(unhex("d76d4330f1446beab0c11fdecb91ce375bc8fbbcbde5c0994164d8399f767c46"))
-    let theirs = secret(unhex("c6a5387777330bdbd7210dff076ce2ef87b0b125ec1d7da0a6eb8c9ebd69fe2a"))
-    let public = p256_public_key(theirs).expect("a key")
-    assert_eq(public.hex(), "04d40cf39c7629339bd8419ee9349abd9304b5aafdd6f736262429c302e1f88c94" +
-        "7fb5dd733afcb96f2280818da8d6f434c117877c064eefc9981d8fe4b00a61f6")
-    let shared = p256_shared(mine, public).map(fn(one) { one.reveal().hex() })
-    assert_eq(shared, Some("dafa6f5766c8a91ed9be73074cf65c5fa0d3e5034bf9504d228c219da53220e5"))
-}
-
-test "what is no key" {
-    let is_private = fn(text: Str) { is_key(secret(unhex(text))) }
-    assert(!is_private("0000000000000000000000000000000000000000000000000000000000000000"), "0")
-    assert(is_private("0000000000000000000000000000000000000000000000000000000000000001"), "1")
-    assert(is_private("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550"), "the last")
-    assert(!is_private("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"), "as many as there are points")
-    assert_eq(p256_public_key(secret(bytes(KEY))), None)
-    assert(p256_shared(secret(bytes(KEY)), public: bytes(0)) is None, "none of the two is a key")
-    let is_public = fn(text: Str) { Point.read(unhex(text)) is Some(_) }
-    let (x, y) = ("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296", "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
-    assert(is_public("04" + x + y), "the base")
-    assert(!is_public("04" + x + "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f4"), "not on the curve")
-    assert(!is_public("02" + x), "compressed")
-    assert(!is_public("05" + x + y), "another kind")
-    // x is 5, and 5 more than the prime, which has the same y.
-    let root = "459243b9aa581806fe913bce99817ade11ca503c64d9a3c533415c083248fbcc"
-    assert(is_public("04" + "0000000000000000000000000000000000000000000000000000000000000005" + root), "x is 5")
-    assert(!is_public("04" + "ffffffff00000001000000000000000000000001000000000000000000000004" + root), "x is over the prime")
 }

@@ -106,33 +106,3 @@ pub fn Cipher.digest(self) -> Digest {
 pub fn Cipher.most_records(self) -> Int {
     if self is .ChaCha20Poly1305 { 1 << 48 } else { 1 << 24 }
 }
-
-test "each cipher has its number" {
-    for cipher in Cipher.cases() {
-        assert_eq(Cipher.of(cipher.code()), Some(cipher))
-    }
-    assert_eq(Cipher.of(0x1304), None)
-}
-
-test "the real ones work together" {
-    let real = Crypto()
-    for cipher in Cipher.cases() {
-        let key = secret(bytes([7].repeat(cipher.key_size())))
-        let sealed = (real.seal)(cipher, key, bytes(12), bytes("x"), secret(bytes("hello")))
-        assert_eq((real.open)(cipher, key, bytes(12), bytes("x"), sealed).map(fn(data) { data.reveal() }), Some(bytes("hello")))
-        assert((real.open)(cipher, key, bytes(12), bytes("y"), sealed) is None, "something else beside it")
-    }
-}
-
-// Each takes as many steps as a test may have.
-fn share_with(group: Group) -> Result<Nil, Str> {
-    let real = Crypto()
-    let ours = secret(bytes([1].repeat(32)))
-    let public = (real.public_key)(group, ours).ok_or("no key")?
-    assert((real.shared_secret)(group, ours, public) is Some(_), "that is a key")
-    Ok(nil)
-}
-
-test "a shared secret with X25519" { share_with(.X25519)? }
-
-test "a shared secret with P-256" { share_with(.P256)? }

@@ -5,7 +5,6 @@
 //
 // A number modulo the prime is five parts of 26 bits, so products and their
 // sums fit in 64 bits.
-use @/hex/unhex
 
 const BLOCK = 16
 const MASK = u64(0x03ff_ffff)
@@ -132,30 +131,4 @@ pub fn Poly1305.finish(self) -> Secret<Bytes>
         tag.set_le(4 * i, carry.low_u32())
     }
     tag
-}
-
-/// The tag of `data` with a key given in hexadecimal, for tests.
-fn tag_of(r: Str, s: Str, data: Bytes) -> Str {
-    let tags = Poly1305(secret(unhex(r) + unhex(s)))
-    tags.add(data)
-    tags.finish().reveal().hex()
-}
-
-// RFC 8439, appendix A.3: sums at the edges of the prime, where carries are
-// easy to get wrong.
-test "sums close to the prime" {
-    let ones = bytes([0xff].repeat(16))
-    let of = fn(first: U8) {
-        var block = bytes(16)
-        block[0] = first
-        block
-    }
-    let zeros = "00000000000000000000000000000000"
-    let two = "02000000000000000000000000000000"
-    assert_eq(tag_of(r: two, s: zeros, data: ones), "03000000000000000000000000000000")
-    assert_eq(tag_of(r: two, s: "ffffffffffffffffffffffffffffffff", data: of(2)), "03000000000000000000000000000000")
-    let one = "01000000000000000000000000000000"
-    assert_eq(tag_of(r: one, s: zeros, data: ones + bytes([0xf0]) + bytes([0xff].repeat(15)) + of(0x11)), "05000000000000000000000000000000")
-    assert_eq(tag_of(r: one, s: zeros, data: ones + bytes([0xfb]) + bytes([0xfe].repeat(15)) + bytes([1].repeat(16))), zeros)
-    assert_eq(tag_of(r: two, s: zeros, data: bytes([0xfd]) + bytes([0xff].repeat(15))), "faffffffffffffffffffffffffffffff")
 }

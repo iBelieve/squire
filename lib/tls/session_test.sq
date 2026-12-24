@@ -1,0 +1,470 @@
+// The client against a server, most of all one that does not do as it should.
+use @/hello/{ASKS_AGAIN, MAX_COOKIE}
+use @/schedule/expand
+use @/server/Server
+use @/toy/toy_crypto
+use @/wire/number
+use x509/{Draft, toy_trust}
+
+const NOW = 1_800_000_000
+
+fn client(host: Str = "a.test") -> Result<Session, Str> {
+    let random = bytes((0..RANDOM).iter().map(fn(i) { u8(i) }).to_list())
+    Session.start(Host.parse(host)?, NOW, random, toy_crypto(), toy_trust())
+}
+
+// Hand each side what the other sent, until neither has more to send.
+fn exchange(session: Session, server: Server) -> Result<Nil, Str> {
+    while true {
+        let sent = session.outgoing()
+        if sent.len() == 0 { return Ok(nil) }
+        let Some(answer) = server.answer(sent) else { return Ok(nil) }
+        session.take_in(answer)?
+    }
+}
+
+fn connected(server: Server) -> Result<Session, Str> {
+    let session = client()?
+    exchange(session, server)?
+    assert(session.is_open(), "the handshake is done")
+    Ok(session)
+}
+
+// A handshake and some data, with this cipher.
+fn try_cipher(cipher: Cipher) -> Result<Nil, Str> {
+    for (group, asks) in [(Group.X25519, false), (Group.P256, true)] {
+        let server = Server("a.test", cipher)
+        server.group = group
+        server.asks = asks
+        let session = connected(server)?
+        assert_eq(session.describe(), "TLS 1.3, {cipher.suite_name()}")
+        assert_eq(server.seen, if asks { [CERTIFICATE, FINISHED] } else { [FINISHED] })
+        assert_eq(session.read(), Some(bytes(0)))
+        session.write(bytes("hello"))?
+        exchange(session, server)?
+        assert_eq(session.read(), Some(bytes("echo: hello")))
+    }
+    Ok(nil)
+}
+
+test "a session with ChaCha20-Poly1305" { try_cipher(.ChaCha20Poly1305)? }
+
+test "a session with AES-128-GCM" { try_cipher(.Aes128Gcm)? }
+
+test "a session with AES-256-GCM" { try_cipher(.Aes256Gcm)? }
+
+test "what comes in parts waits for the rest" {
+    let server = Server("a.test")
+    let session = client()?
+    let answer = server.answer(session.outgoing()).ok_or("no answer")?
+    for i in 0..answer.len() {
+        assert(!session.is_open(), "not all is there")
+        session.take_in(answer[i..i + 1])?
+    }
+    assert(session.is_open(), "all is there")
+    let _ = server.answer(session.outgoing())
+    let sealed = server.seal(DATA, bytes("hello"))
+    session.take_in(sealed[0..9])?
+    assert(session.is_in_record(), "a part came")
+    session.take_in(sealed[9..sealed.len()])?
+    assert(!session.is_in_record(), "all of it came")
+    assert_eq(session.read(), Some(bytes("hello")))
+}
+
+test "much data goes in several records" {
+    let server = Server("a.test")
+    let session = connected(server)?
+    let data = bytes((0..40_000).iter().map(fn(i) { u8(i % 251) }).to_list())
+    session.write(data)?
+    server.incoming = session.outgoing()
+    var sizes: List<Int> = []
+    var got = bytes(0)
+    while let Some((_, part)) = server.next_record() {
+        sizes.push(part.len())
+        got.push_bytes(part)
+    }
+    assert_eq(sizes, [16384, 16384, 7232])
+    assert(got == data, "it is the same")
+}
+
+test "each side ends on its own" {
+    let server = Server("a.test")
+    let session = connected(server)?
+    session.take_in(server.seal(DATA, bytes("bye")) + server.seal(ALERT, bytes([1, 0])) + bytes("not TLS"))?
+    assert_eq(session.read(), Some(bytes("bye")))
+    assert_eq(session.read(), None)
+    session.write(bytes("more"))?
+    session.close()
+    session.close()
+    assert_eq(session.write(bytes("more")), Err("the connection is closed"))
+    server.incoming = session.outgoing()
+    assert_eq(server.next_record(), Some((DATA, bytes("more"))))
+    assert_eq(server.next_record(), Some((ALERT, bytes([1, 0]))))
+    assert_eq(server.next_record(), None)
+    assert_eq(server.answer(bytes(0)), Some(bytes(0)))
+}
+
+test "before the handshake is done there is nothing to write or close" {
+    let session = client()?
+    let _ = session.outgoing()
+    session.close()
+    assert_eq((session.outgoing(), session.write(bytes("x"))), (bytes(0), Err("the TLS handshake is not done")))
+    assert_eq(session.describe(), "TLS 1.3, ?")
+}
+
+test "keys change" {
+    let server = Server("a.test")
+    let session = connected(server)?
+    for wants_ours in [0, 1, 1] {
+        let update = server.seal(HANDSHAKE, message(KEY_UPDATE, bytes([u8(wants_ours)])))
+        server.ours = server.ours.map(Keys.renewed)
+        session.take_in(update + server.seal(DATA, bytes("new")))?
+        assert_eq(session.read(), Some(bytes("new")))
+        session.write(bytes("too"))?
+        exchange(session, server)?
+        assert_eq(session.read(), Some(bytes("echo: too")))
+    }
+    assert_eq(server.seen, [FINISHED, KEY_UPDATE, KEY_UPDATE])
+    // Before a key has protected too much, it changes by itself.
+    if let Some(keys) = session.ours { keys.count = keys.cipher.most_records() - 1 }
+    if let Some(keys) = server.theirs { keys.count = keys.cipher.most_records() - 1 }
+    session.write(bytes("last"))?
+    exchange(session, server)?
+    assert_eq(session.read(), Some(bytes("echo: last")))
+    assert_eq(server.seen.len(), 4)
+    // No answer after the end.
+    session.close()
+    let _ = session.outgoing()
+    session.take_in(server.seal(HANDSHAKE, message(KEY_UPDATE, bytes([1]))))?
+    assert_eq(session.outgoing(), bytes(0))
+}
+
+test "an open session has no private keys any more" {
+    let session = connected(Server("a.test"))?
+    assert_eq((session.random.len(), session.private_key.len(), session.latest.len()), (0, 0, 0))
+}
+
+test "tickets are nothing to read" {
+    let server = Server("a.test")
+    let session = connected(server)?
+    session.take_in(server.seal(HANDSHAKE, message(TICKET, bytes("ticket"))))?
+    assert_eq((session.read(), session.outgoing()), (Some(bytes(0)), bytes(0)))
+}
+
+// Why the session ends when it takes in what `answer` makes, in one or several
+// parts, and the alert it sends.
+fn refusal(server: Server, answer: sync fn(Server, Bytes) -> Bytes) -> (Str, Int) {
+    match refuses(server, answer) {
+        Ok(found) => found,
+        Err(why) => (why, 0),
+    }
+}
+
+fn refuses(server: Server, answer: sync fn(Server, Bytes) -> Bytes) -> Result<(Str, Int), Str> {
+    let session = client()?
+    server.incoming = session.outgoing()
+    let Some((_, hello)) = server.next_record() else { return Err("no ClientHello") }
+    let Err(why) = session.take_in(answer(server, hello)) else { return Err("it takes that") }
+    // It ends for good.
+    assert_eq((session.take_in(bytes(0)), session.is_open() && session.write(bytes("x")) is Ok(_)), (Err(why), false))
+    server.incoming = session.outgoing()
+    while let Some((kind, alert)) = server.next_record() {
+        if kind == ALERT { return Ok((why, int(alert[1]))) }
+    }
+    Ok((why, -1))
+}
+
+test "a bad ServerHello" {
+    let hello = fn(change: sync fn(Bytes) -> Bytes) {
+        refusal(Server("a.test"), fn(server, sent) { plain_record(HANDSHAKE, change(server.hello(sent))) })
+    }
+    // The first 4 bytes are its kind and size. Then the version, 32 random
+    // bytes, 33 of the ID, 2 of the cipher, 1, and the extensions after 2.
+    let with = fn(at: Int, value: Int) {
+        hello(fn(message) {
+            var bad = bytes(message)
+            bad[at] = u8(value)
+            bad
+        })
+    }
+    assert_eq(with(5, 1), ("the server does not speak TLS 1.3", 70))
+    assert_eq(with(50, 1), ("the server's ServerHello does not answer the ClientHello", 47))
+    assert_eq(with(72, 9), ("the server chose a cipher that was not offered", 47))
+    assert_eq(with(73, 1), ("the server's ServerHello does not answer the ClientHello", 47))
+    // Its version, and its key.
+    assert_eq(with(81, 3), ("the server does not speak TLS 1.3", 70))
+    assert_eq(with(83, 9), ("the server sent extension 9 in its ServerHello, which has no place there", 110))
+    assert_eq(with(87, 0x17), ("the server sent a key of another group", 47))
+    assert_eq(with(89, 31), ("the server sent a badly encoded ServerHello", 50))
+    assert_eq(with(0, 9), ("the server sent a message of kind 9 when it should not", 10))
+    assert_eq(with(1, 9), ("the server sent a badly encoded message: it is too long", 50))
+    for size in [2, 34, 60, 68, 69, 71] {
+        assert_eq(
+            (size, hello(fn(good) { message(SERVER_HELLO, good[4..4 + size]) }).0),
+            (size, "the server sent a badly encoded ServerHello"),
+        )
+    }
+    // One without extensions is of an older version.
+    assert_eq(hello(fn(good) { message(SERVER_HELLO, good[4..74]) }), ("the server does not speak TLS 1.3", 70))
+    // Nothing else may come with the last message before new keys.
+    assert_eq(hello(fn(good) { good + bytes([8]) }), ("the server sent a message with old keys when it should not", 10))
+}
+
+// A HelloRetryRequest with these extensions besides the version.
+fn again(server: Server, sent: Bytes, extensions: Bytes) -> Bytes
+    requires sent.len() >= 71
+{
+    let _ = server
+    let contents = bytes([3, 3]) + ASKS_AGAIN + sent[38..71] + number(size: 2, value: Cipher.ChaCha20Poly1305.code()) + bytes(1) +
+        vector(2, number(size: 2, value: 43) + vector(2, bytes([3, 4])) + extensions)
+    plain_record(HANDSHAKE, message(SERVER_HELLO, contents))
+}
+
+test "a bad HelloRetryRequest" {
+    let group = fn(code: Int) { number(size: 2, value: 51) + vector(2, number(size: 2, value: code)) }
+    let cases: List<(Bytes, Str)> = [
+        (bytes(0), "the server asked for the same ClientHello again"),
+        (group(29), "the server asked for a key of a group that was not offered"),
+        (group(24), "the server asked for a key of a group that was not offered"),
+        (number(size: 2, value: 51) + vector(2, bytes(3)), "the server sent a badly encoded HelloRetryRequest"),
+        (number(size: 2, value: 44) + vector(2, bytes(2)), "the server sent a badly encoded HelloRetryRequest"),
+        (number(size: 2, value: 44) + vector(2, bytes(1)), "the server sent a badly encoded HelloRetryRequest"),
+        (number(size: 2, value: 44) + vector(2, vector(2, bytes(MAX_COOKIE + 1))), "the server sent a cookie that is too long"),
+        (number(size: 2, value: 9) + vector(2, bytes(0)), "the server sent extension 9 in its HelloRetryRequest, which has no place there"),
+    ]
+    for (extensions, why) in cases {
+        assert_eq(refusal(Server("a.test"), fn(server, sent) { again(server, sent, extensions) }).0, why)
+    }
+    // It asks once only, and for one cipher.
+    assert_eq(
+        refusal(Server("a.test"), fn(server, sent) { again(server, sent, extensions: group(23)) + again(server, sent, extensions: group(23)) }),
+        ("the server sent a second HelloRetryRequest when it should not", 10),
+    )
+    assert_eq(
+        refusal(Server("a.test", cipher: .Aes128Gcm), fn(server, sent) { again(server, sent, extensions: group(23)) + plain_record(HANDSHAKE, server.hello(sent)) }),
+        ("the server chose another cipher the second time", 47),
+    )
+}
+
+test "the longest cookie fits in the second ClientHello" {
+    let session = client()?
+    let server = Server("a.test")
+    server.incoming = session.outgoing()
+    let (_, hello) = server.next_record().ok_or("no ClientHello")?
+    session.take_in(again(server, sent: hello, extensions: number(size: 2, value: 44) + vector(2, vector(2, bytes(MAX_COOKIE)))))?
+    assert(session.outgoing().len() > MAX_COOKIE, "it is sent")
+}
+
+test "a cookie comes back" {
+    let session = client()?
+    let server = Server("a.test")
+    server.incoming = session.outgoing()
+    let (_, hello) = server.next_record().ok_or("no ClientHello")?
+    session.take_in(again(server, sent: hello, extensions: number(size: 2, value: 44) + vector(2, vector(2, bytes("biscuit")))))?
+    server.incoming = session.outgoing()
+    assert_eq(server.next_record(), Some((CHANGE_CIPHER_SPEC, bytes([1]))))
+    let (_, second) = server.next_record().ok_or("no second ClientHello")?
+    assert(second.hex().contains(bytes("biscuit").hex()), "the cookie is in it")
+    assert_eq(second[0..71] == hello[0..71], false)
+    assert_eq(second[4..71], hello[4..71])
+}
+
+// The same for what follows the ServerHello.
+fn after_hello(server: Server, answer: sync fn(Server) -> Bytes) -> (Str, Int) {
+    refusal(server, fn(all, sent) {
+        let hello = plain_record(HANDSHAKE, all.hello(sent))
+        hello + answer(all)
+    })
+}
+
+// The same for messages that are encrypted.
+fn sealed_flight(answer: sync fn(Server) -> Bytes) -> (Str, Int) {
+    after_hello(Server("a.test"), fn(server) {
+        let flight = answer(server)
+        server.seal(HANDSHAKE, flight)
+    })
+}
+
+fn badly_encoded(what: Str) -> (Str, Int) { ("the server sent a badly encoded {what}", 50) }
+
+test "messages that are not what comes next" {
+    assert_eq(sealed_flight(fn(s) { s.certificate() }), ("the server sent a message of kind 11 when it should not", 10))
+    assert_eq(sealed_flight(fn(s) { s.extensions() + s.extensions() }), ("the server sent a message of kind 8 when it should not", 10))
+    assert_eq(sealed_flight(fn(s) { s.extensions() + s.finished() }), ("the server sent a message of kind 20 when it should not", 10))
+    assert_eq(sealed_flight(fn(s) { s.extensions() + s.certificate() + s.finished() }), ("the server sent a message of kind 20 when it should not", 10))
+    assert_eq(sealed_flight(fn(s) { s.extensions() + s.request() + s.request() }), ("the server sent a message of kind 13 when it should not", 10))
+    assert_eq(sealed_flight(fn(_) { message(TICKET, bytes(0)) }), ("the server sent a message of kind 4 when it should not", 10))
+}
+
+// An extension that nobody asked for.
+fn unknown_extension() -> Bytes { number(size: 2, value: 16) + vector(2, bytes(0)) }
+
+test "bad extensions and requests" {
+    assert_eq(sealed_flight(fn(_) { message(EXTENSIONS, vector(2, bytes(0)) + bytes(1)) }), badly_encoded("EncryptedExtensions"))
+    assert_eq(sealed_flight(fn(_) { message(EXTENSIONS, bytes(1)) }), badly_encoded("EncryptedExtensions"))
+    assert_eq(
+        sealed_flight(fn(_) { message(EXTENSIONS, vector(2, unknown_extension())) }),
+        ("the server sent extension 16 in its EncryptedExtensions, which has no place there", 110),
+    )
+    let many = bytes((0..65).iter().map(fn(i) { [u8(1), u8(i), u8(0), u8(0)] }).to_list().iter().reduce([], fn(all, one) { all + one }))
+    assert_eq(sealed_flight(fn(_) { message(EXTENSIONS, vector(2, many)) }), ("the server sent too many extensions in its EncryptedExtensions", 47))
+    for bad in [bytes(0), bytes([1, 1]), bytes(3), bytes(4)] {
+        assert_eq(sealed_flight(fn(s) { s.extensions() + message(CERTIFICATE_REQUEST, bad) }), badly_encoded("CertificateRequest"))
+    }
+}
+
+test "a bad Certificate" {
+    let entry = vector(3, bytes("no certificate"))
+    for bad in [bytes(0), bytes([1, 1]), bytes(1), bytes(4), bytes(1) + vector(3, entry), bytes(1) + vector(3, entry + bytes(2)) + bytes(1)] {
+        assert_eq(sealed_flight(fn(s) { s.extensions() + message(CERTIFICATE, bad) }), badly_encoded("Certificate"))
+    }
+    assert_eq(
+        sealed_flight(fn(s) { s.extensions() + message(CERTIFICATE, bytes(1) + vector(3, entry + vector(2, unknown_extension()))) }).0,
+        "the server sent extension 16 in its Certificate, which has no place there",
+    )
+}
+
+fn start(s: Server) -> Bytes { s.extensions() + s.certificate() }
+
+test "a bad CertificateVerify" {
+    for bad in [bytes(0), bytes([4, 3]), bytes([4, 3, 0, 0, 0])] {
+        assert_eq(sealed_flight(fn(s) { start(s) + message(CERTIFICATE_PROOF, bad) }), badly_encoded("CertificateVerify"))
+    }
+    let signed_as = fn(code: Int) { sealed_flight(fn(s) { start(s) + message(CERTIFICATE_PROOF, number(size: 2, value: code) + bytes(2)) }) }
+    assert_eq(signed_as(0x0401), ("the server signed in a way that was not offered", 47))
+    assert_eq(signed_as(0x0804), ("the server signed in a way that is not for its key", 47))
+    assert_eq(signed_as(0x0403), ("the server does not have its certificate's key", 51))
+}
+
+test "a bad Finished" {
+    assert_eq(sealed_flight(fn(s) { start(s) + s.proof() + message(FINISHED, bytes(32)) }), ("the server saw another handshake", 51))
+    assert_eq(sealed_flight(fn(s) { start(s) + s.proof() + message(FINISHED, bytes(0)) }), ("the server saw another handshake", 51))
+    assert_eq(sealed_flight(fn(s) { start(s) + s.proof() + s.finished() + bytes(1) }), ("the server sent a message with old keys when it should not", 10))
+}
+
+test "a server has to prove who it is" {
+    let refused = fn(change: sync fn(Server)) {
+        after_hello(Server("a.test"), fn(server) {
+            change(server)
+            let flight = server.extensions() + server.certificate() + server.proof() + server.finished()
+            server.seal(HANDSHAKE, flight)
+        })
+    }
+    let draft = fn(issuer: Str) { Draft.server(Host.Name("a.test"), issuer) }
+    assert_eq(refused(fn(s) { s.holder = "other" }), ("the server does not have its certificate's key", 51))
+    assert_eq(refused(fn(s) { s.certificates = [draft("me").to_der()] }), ("invalid peer certificate: not from a root that is trusted", 48))
+    assert_eq(refused(fn(s) { s.certificates = [Draft.server(Host.Name("b.test"), "root").to_der()] }), ("invalid peer certificate: not for this host", 42))
+    let old = draft("root")
+    old.times = old.times[0..15] + old.times[0..15]
+    assert_eq(refused(fn(s) { s.certificates = [old.to_der()] }), ("invalid peer certificate: expired", 45))
+}
+
+test "bad records" {
+    let refused = fn(answer: sync fn(Server, Bytes) -> Bytes) { refusal(Server("a.test"), answer) }
+    assert_eq(refused(fn(_s, _hello) { bytes("HTTP/1.1 400 Bad Request") }), ("the server sent a badly encoded record: this is not TLS", 50))
+    assert_eq(refused(fn(_s, _hello) { bytes([22, 3, 3, 0x40, 1]) }), ("the server sent a record that is too long", 22))
+    assert_eq(refused(fn(_s, _hello) { plain_record(DATA, bytes("x")) }), ("the server sent a record of kind 23 when it should not", 10))
+    assert_eq(refused(fn(_s, _hello) { plain_record(HANDSHAKE, bytes(0)) }), ("the server sent a record of kind 22 when it should not", 10))
+    assert_eq(refused(fn(_s, _hello) { plain_record(CHANGE_CIPHER_SPEC, bytes([2])) }).1, 10)
+    assert_eq(refused(fn(_s, _hello) { plain_record(HANDSHAKE, bytes([2, 0, 0, 9])) + plain_record(ALERT, bytes([2, 0])) }).0, "the server sent something else in the middle of a message when it should not")
+    // Alerts get no answer.
+    assert_eq(refused(fn(_s, _hello) { plain_record(ALERT, bytes([2, 40])) }), ("the server ended TLS: handshake failure", -1))
+    assert_eq(refused(fn(_s, _hello) { plain_record(ALERT, bytes([1, 0])) }), ("the server ended TLS during the handshake", -1))
+    assert_eq(refused(fn(_s, _hello) { plain_record(ALERT, bytes([1, 90])) + plain_record(ALERT, bytes([1, 0])) }).0, "the server ended TLS during the handshake")
+    // The record that only looks like something may not come for ever.
+    assert_eq(refused(fn(_s, _hello) { bytes([20, 3, 3, 0, 1, 1].repeat(4)) }), ("the server sent one more record without a meaning when it should not", 10))
+    // Once there are keys, everything has to be protected with them.
+    let later = fn(answer: sync fn(Server) -> Bytes) { after_hello(Server("a.test"), answer) }
+    assert_eq(later(fn(s) { plain_record(HANDSHAKE, s.extensions()) }), ("the server sent a record that is not encrypted when it should not", 10))
+    assert_eq(later(fn(_) { bytes([23, 3, 3, 0x41, 1]) }), ("the server sent a record that is too long", 22))
+    assert_eq(later(fn(_) { bytes([23, 3, 3, 0, 20]) + bytes(20) }), ("the server sent a record that cannot be decrypted", 20))
+    assert_eq(later(fn(s) { s.seal(DATA, bytes("early")) }), ("the server sent a record of kind 23 when it should not", 10))
+}
+
+// Why a session that is open ends when it takes in what `answer` makes.
+fn late_refusal(answer: sync fn(Server) -> Bytes) -> Result<Str, Str> {
+    let server = Server("a.test")
+    let session = connected(server)?
+    let Err(why) = session.take_in(answer(server)) else { return Err("it takes that") }
+    assert(session.read() is Some(_), "that is no clean end")
+    Ok(why)
+}
+
+test "a server can do wrong after the handshake too" {
+    let refused = fn(sent: Bytes) { late_refusal(fn(s) { s.seal(HANDSHAKE, sent) }) }
+    assert_eq(
+        refused(message(KEY_UPDATE, bytes([0])) + bytes([4])),
+        Ok("the server sent a message with old keys when it should not"),
+    )
+    assert_eq(refused(message(KEY_UPDATE, bytes([2]))), Ok("the server sent a badly encoded KeyUpdate"))
+}
+
+test "other things that have no place after the handshake" {
+    let cases: List<(sync fn(Server) -> Bytes, Str)> = [
+        (fn(s: Server) { s.seal(HANDSHAKE, s.request()) }, "the server sent a message of kind 13 when it should not"),
+        (fn(_: Server) { plain_record(CHANGE_CIPHER_SPEC, bytes([1])) }, "the server sent a record that is not encrypted when it should not"),
+        (fn(s: Server) { s.seal(ALERT, bytes([2, 80])) }, "the server ended TLS: internal error"),
+    ]
+    for (answer, why) in cases {
+        assert_eq(late_refusal(answer), Ok(why))
+    }
+}
+
+test "a record says its kind after its data, and any number of zeros" {
+    let toy = toy_crypto()
+    let from = secret(bytes(32))
+    let header = bytes([23, 3, 3, 0, 9])
+    let opened = fn(inner: Bytes) {
+        let theirs = Keys(.Aes128Gcm, from)
+        // The same key and nonce as those of the first record.
+        let nonce = expand(.Sha256, from, "iv", context: bytes(0), size: 12).reveal()
+        let key = expand(.Sha256, from, "key", context: bytes(0), size: 16)
+        theirs.open(toy, header, sealed: (toy.seal)(Cipher.Aes128Gcm, key, nonce, header, secret(inner))).map_err(fn(fault) { fault.why })
+    }
+    assert_eq(opened(bytes([7, 0, 23, 0, 0])), Ok((23, bytes([7, 0]))))
+    assert_eq(opened(bytes([21])), Ok((21, bytes(0))))
+    assert_eq(opened(bytes(3)), Err("the server sent a record of no kind"))
+    assert_eq(opened(bytes(MAX_PLAIN) + bytes([23])), Ok((23, bytes(MAX_PLAIN))))
+    assert_eq(opened(bytes(MAX_PLAIN) + bytes([23, 0])), Err("the server sent a record that is too long"))
+}
+
+test "each record has another nonce" {
+    let ours = Keys(.Aes128Gcm, secret(bytes(32)))
+    let theirs = Keys(.Aes128Gcm, secret(bytes(32)))
+    let toy = toy_crypto()
+    assert(ours.seal(toy, DATA, bytes("x")) != ours.seal(toy, DATA, bytes("x")), "the second is not the first")
+    ours.count = 0
+    for _ in 0..300 {
+        let sealed = ours.seal(toy, DATA, bytes("x"))
+        assert_eq(theirs.open(toy, header: sealed[0..5], sealed: sealed[5..sealed.len()]), Ok((DATA, bytes("x"))))
+    }
+}
+
+test "only names go in the ClientHello" {
+    let hello = fn(host: Host) {
+        ClientHello { random: bytes(32), id: bytes(32), host, group: .X25519, share: bytes(32), cookie: None }.to_message().hex()
+    }
+    assert(hello(.Name("a.test")).contains(bytes("a.test").hex()), "the name is in it")
+    assert_eq(hello(.Name("a.test")).byte_len() - hello(.Address(bytes(4))).byte_len(), 2 * (9 + 6))
+}
+
+test "PKCS #1 is for certificates only" {
+    assert(signing_for(0x0804) is Some(_), "PSS is fine")
+    assert_eq((signing_for(0x0401), signing_for(0x0203)), (None, None))
+    assert(ServerHello.parse(contents: bytes(0), id: bytes(0)) is Err(_), "nothing is no ServerHello")
+}
+
+test "random bytes that make no key" {
+    // Those for P-256 are passed over until some do.
+    var random = bytes(RANDOM)
+    for i in 96..160 { random[i] = 0xff }
+    let session = Session.start(Host.Name("a.test"), NOW, random, toy_crypto(), toy_trust())?
+    let server = Server("a.test")
+    server.group = .P256
+    exchange(session, server)?
+    assert(session.is_open(), "another one did")
+    let all = Session.start(Host.Name("a.test"), NOW, bytes([0xff].repeat(RANDOM)), toy_crypto(), toy_trust())?
+    let other = Server("a.test")
+    other.group = .P256
+    assert_eq(exchange(all, other), Err("the random bytes do not make a key"))
+}

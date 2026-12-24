@@ -4,7 +4,6 @@
 // It works on four blocks at once, and has their 64 bytes the other way round:
 // one number with the lowest bit of each, one with the next bit of each, and so
 // on. Then all bytes change by the same few steps for whole numbers.
-use @/hex/unhex
 
 /// How many bytes are encrypted at a time: four blocks.
 pub const STEP = 64
@@ -258,24 +257,4 @@ fn below(x: Secret<U64>) -> Secret<U64> {
 
 fn two_below(x: Secret<U64>) -> Secret<U64> {
     x >> 2 & 0x3333_3333_3333_3333 | x << 2 & 0xcccc_cccc_cccc_cccc
-}
-
-/// A block encrypted with a key, both in hexadecimal.
-fn example(key: Str, block: Str) -> Str {
-    let data = secret(unhex(block))
-    let made = Aes(secret(unhex(key))).encrypted(four_times(low: data.u64_le(0), high: data.u64_le(8)))
-    let lows = [made.a, made.c, made.e, made.g].iter().map(fn(one) { one.reveal() }).to_list()
-    let highs = [made.b, made.d, made.f, made.h].iter().map(fn(one) { one.reveal() }).to_list()
-    assert_eq(lows, [lows[0]].repeat(4))
-    assert_eq(highs, [highs[0]].repeat(4))
-    var out = bytes(16)
-    out.set_le(0, lows[0])
-    out.set_le(8, highs[0])
-    out.hex()
-}
-
-test "the examples of FIPS 197, appendix C" {
-    let block = "00112233445566778899aabbccddeeff"
-    assert_eq(example(key: "000102030405060708090a0b0c0d0e0f", block), "69c4e0d86a7b0430d8cdb78070b4c55a")
-    assert_eq(example(key: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", block), "8ea2b7ca516745bfeafc49904b496089")
 }

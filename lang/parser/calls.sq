@@ -111,7 +111,7 @@ fn Checker.no_type_function(self, of: Str, name: Str) -> Str {
     if is_enum && name == "cases" {
         return "{of}.cases is built in: call it, or pass fn() {{ {of}.cases() }} instead"
     }
-    "{of} has no function {name}{self.instead_of(key: of, name)}"
+    self.left_to_tests("{of}.{name}").unwrap_or("{of} has no function {name}{self.instead_of(key: of, name)}")
 }
 
 /// `ty_name.name(args)`: the static function `fn Type.name(...)`.
@@ -121,7 +121,7 @@ fn Checker.static_call(self, note: Note, of: Str, name: Str, args: List<Arg>) ->
         Some(global) if global.is_static => {}
         Some(_) => return Err("{f} is a method: call it on a {of}, like x.{name}()"),
         None if name == "cases" && self.known.is_enum(.Named { name: of, args: [] }) => return self.cases_call(note, of, args),
-        None => return Err("{of} has no static function {name}: fn {of}.{name}(...) defines one"),
+        None => return Err(self.left_to_tests(f).unwrap_or("{of} has no static function {name}: fn {of}.{name}(...) defines one")),
     }
     let (called, all) = self.called_global(note, f, args)?
     let ret = self.call(note, called, all)?
@@ -543,7 +543,7 @@ fn Checker.no_method(self, ty: Ty, name: Str) -> Str {
         return "{shown} has no method {name}: require a trait that has it, like <{shown}: Show>"
     }
     let Some(key) = ty.key() else { return "a {shown} has no methods" }
-    "{shown} has no method {name}{self.instead_of(key, name)}"
+    self.left_to_tests("{key}.{name}").unwrap_or("{shown} has no method {name}{self.instead_of(key, name)}")
 }
 
 /// What to write in place of `x.name()`, on a value of the type `key`, which has no such method.
