@@ -207,6 +207,7 @@ impl Reader<'_> {
             15 => Ty::Param(self.number()),
             16 => Ty::U8x16,
             17 => Ty::Mask16,
+            18 => Ty::Secret(self.known_type().into()),
             kind => panic!("the checker gave a type of kind {kind}, which this compiler does not know"),
         }
     }

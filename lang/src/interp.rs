@@ -903,6 +903,7 @@ impl Interp {
             Value::Bytes(_) => "Bytes".into(),
             Value::U8x16(_) => "U8x16".into(),
             Value::Mask16(_) => "Mask16".into(),
+            Value::Secret(_) => "Secret".into(),
             Value::List(_) => "List".into(),
             Value::Iter(_) => "Iter".into(),
             Value::Writer(_) => return None,
@@ -1291,6 +1292,7 @@ impl Interp {
     /// [`Self::item`], of anything but a Map.
     fn item_now(&self, base: &Value, index: &Value) -> Eval {
         Ok(match base {
+            Value::Secret(of) => Value::secret(self.item_now(of, index)?),
             Value::List(items) => {
                 let items = items.borrow();
                 let i = self.index(index, items.len())?;
@@ -1464,13 +1466,13 @@ impl Interp {
                     false => Box::pin(self.again(&steps)).await?,
                 };
                 self.charge_change(&list)?;
-                if let Value::Bytes(bytes) = list {
+                if let Value::Bytes(bytes) = list.open() {
                     let i = self.index(&index, bytes.borrow().len())?;
                     if let Some(op) = op {
                         let old = Value::of_bits(Width::U8, bytes.borrow()[i].into());
                         value = self.binary(*op, old, value)?;
                     }
-                    let Value::Sized(Width::U8, byte) = value else {
+                    let Value::Sized(Width::U8, byte) = *value.open() else {
                         return self.fail("only U8s go in Bytes".into());
                     };
                     Rc::make_mut(&mut bytes.borrow_mut())[i] = byte as u8;
@@ -1839,6 +1841,11 @@ impl Interp {
                 (UnOp::Neg, Value::Float(x)) => Value::Float(-x),
                 (UnOp::Not, Value::Bool(b)) => Value::Bool(!b),
                 (UnOp::Not, Value::Mask16(bits)) => Value::Mask16(!bits),
+                (UnOp::Not, Value::Secret(of)) => Value::secret(match (&*of, of.bits()) {
+                    (Value::Bool(b), _) => Value::Bool(!b),
+                    (_, Some((width, bits))) => Value::of_bits(width, !bits),
+                    _ => return self.fail("bad operand".into()),
+                }),
                 _ => return self.fail("bad operand".into()),
             },
             Expr::And(left, right) => {
@@ -2096,7 +2103,8 @@ impl Interp {
                 // A list is walked where it is, and cannot change until
                 // the loop ends, however it ends.
                 let mut _walking = None;
-                let items: Box<dyn Iterator<Item = Value>> = match iterated {
+                let is_secret = matches!(iterated, Value::Secret(_));
+                let items: Box<dyn Iterator<Item = Value>> = match iterated.open().clone() {
                     Value::List(list) => {
                         let len = list.borrow().len();
                         self.charge(len)?;
@@ -2104,9 +2112,12 @@ impl Interp {
                         Box::new((0..len).map(move |i| list.borrow()[i].clone()))
                     }
                     Value::Bytes(bytes) => {
-                        self.charge(bytes.borrow().len())?;
                         let bytes = bytes.borrow().clone();
-                        Box::new((0..bytes.len()).map(move |i| Value::of_bits(Width::U8, bytes[i].into())))
+                        let len = bytes.len();
+                        self.charge(len)?;
+                        let item = move |i: usize| Value::of_bits(Width::U8, bytes[i].into());
+                        let hidden = move |i| if is_secret { Value::secret(item(i)) } else { item(i) };
+                        Box::new((0..len).map(hidden))
                     }
                     Value::Range(start, end) => Box::new((start..end).map(Value::Int)),
                     Value::Str(s) => {
@@ -2677,7 +2688,13 @@ impl Interp {
         if builtins::changes(name) {
             self.charge_change(&args[0])?;
         }
+        // What is made of a secret is one.
+        let is_secret = builtins::calculates_with_secret(name, &args);
+        if is_secret {
+            args = args.iter().map(|arg| arg.open().clone()).collect();
+        }
         match (builtin.run)(self, args) {
+            Ok(value) if is_secret && name != "len" && !matches!(value, Value::Nil) => Ok(Value::secret(value)),
             Ok(value) => Ok(value),
             Err(message) => self.fail(format!("{name}: {message}")),
         }
@@ -2806,6 +2823,11 @@ impl Interp {
 
     pub fn binary(&self, op: BinOp, l: Value, r: Value) -> Result<Value, Flow> {
         use Value::{Float, Str};
+        // What is made of a secret is one.
+        if let (Value::Secret(_), _) | (_, Value::Secret(_)) = (&l, &r) {
+            let made = self.binary(op, l.open().clone(), r.open().clone())?;
+            return Ok(Value::secret(made));
+        }
         if let (Some((width, a)), Some((_, b))) = (l.int(), r.int())
             && !matches!(op, BinOp::Eq | BinOp::Ne)
         {
@@ -2873,6 +2895,10 @@ impl Interp {
                     },
                 })
             }
+            // Of secrets.
+            (BinOp::BitAnd, Value::Bool(a), Value::Bool(b)) => Value::Bool(a & b),
+            (BinOp::BitOr, Value::Bool(a), Value::Bool(b)) => Value::Bool(a | b),
+            (BinOp::BitXor, Value::Bool(a), Value::Bool(b)) => Value::Bool(a ^ b),
             (op, _, _) => return self.fail(format!("bad operands for {op}")),
         })
     }
@@ -2997,6 +3023,7 @@ fn size(value: &Value) -> usize {
         Value::Str(s) => s.len(),
         Value::List(items) => items.borrow().len(),
         Value::Bytes(bytes) => bytes.borrow().len(),
+        Value::Secret(of) => size(of),
         _ => 1,
     }
 }

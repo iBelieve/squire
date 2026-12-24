@@ -38,8 +38,8 @@ test "expressions" {
         ("fn(x: Int) -> Iter<Int> {{ evens(x) }}", "1:1: a closure cannot take or make an Iter yet: use a named function"),
         ("fn add(a: Str, b: Str) -> Result<Int, Str> {{ Ok(digit(a)? + digit(b)?) }}", "1:49: no function named digit"),
         ("fn f(r: Result<Int, Int>) -> Result<Int, Str> {{ Ok(r?) }}", "1:53: ? on a Result<Int, Int> returns its Err, but this function returns Result<Int, Str>"),
-        ("(fn(_c: Color) -> Light {{ .Red }})(.Green)", "1:2: unknown type Color (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, U8x16, Mask16, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"),
-        ("[1, 2].iter().map(fn(n) -> Color {{ if n == 1 {{ .Red }} else {{ .Green }} }}).to_list()", "1:19: unknown type Color (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, U8x16, Mask16, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"),
+        ("(fn(_c: Color) -> Light {{ .Red }})(.Green)", "1:2: unknown type Color (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, U8x16, Mask16, Range, List<T>, Secret<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"),
+        ("[1, 2].iter().map(fn(n) -> Color {{ if n == 1 {{ .Red }} else {{ .Green }} }}).to_list()", "1:19: unknown type Color (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, U8x16, Mask16, Range, List<T>, Secret<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"),
     ])
 }
 

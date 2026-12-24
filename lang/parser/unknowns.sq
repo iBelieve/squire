@@ -144,7 +144,7 @@ pub fn Unknowns.unify(self, a: Ty, b: Ty, at: Pos) -> Bool symmetric(a, b) {
     match (self.resolve(a), self.resolve(b)) {
         (.Var(n), .Var(m)) if n == m => true,
         (.Var(n), ty) | (ty, .Var(n)) => self.solve(n, ty),
-        (.List(one), .List(other)) => self.unify(one, other, at),
+        (.List(one), .List(other)) | (.Secret(one), .Secret(other)) => self.unify(one, other, at),
         (.Iter { item: one, eff }, .Iter { item: other, eff: other_eff }) =>
             self.unify(one, other, at) && self.unify_effects(a: eff, with: other_eff, at),
         (.Tuple(some), .Tuple(others)) => self.unify_all(some, others, at),

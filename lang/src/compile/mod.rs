@@ -60,6 +60,7 @@ mod module;
 pub mod plain;
 mod resolve;
 pub mod rt;
+mod secrets;
 pub(crate) mod stream;
 mod suspend;
 mod wit;
@@ -1239,7 +1240,8 @@ impl<'a> Compiler<'a> {
 
     /// The WebAssembly type of a Squire type (concrete: no parameters).
     pub fn val(&mut self, ty: &Ty) -> ValType {
-        match ty {
+        match ty.open() {
+            Ty::Secret(_) => unreachable!("a secret is never of a secret"),
             // A Char is its code point.
             Ty::Nil | Ty::Bool | Ty::Char | Ty::Var(_) | Ty::Param(_) => ValType::I32,
             Ty::Int | Ty::Sized(_) => ValType::I64,
@@ -1272,7 +1274,7 @@ impl<'a> Compiler<'a> {
             return lowered.clone();
         }
         let lowered = match ty {
-            Ty::List(item) => match &**item {
+            Ty::List(item) => match item.open() {
                 Ty::Str => Lowered::List {
                     list: rt::ty::list_str,
                     array: rt::ty::arr_str,

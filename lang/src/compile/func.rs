@@ -423,7 +423,16 @@ impl FnGen {
         self.emit(I::BrIf(self.depth - label));
     }
 
+    /// The type of `e` as code holds it: a secret is as what it is a secret of.
     pub(super) fn ty(&self, e: &At<Expr>) -> Ty {
+        match self.shown_ty(e) {
+            Ty::Secret(of) => Ty::clone(&of),
+            ty => ty,
+        }
+    }
+
+    /// The type of `e` as it shows, which a secret does not.
+    pub(super) fn shown_ty(&self, e: &At<Expr>) -> Ty {
         concrete_in(e.ty(), &self.subst, &self.effs)
     }
 
@@ -3353,11 +3362,11 @@ impl FnGen {
     /// Small integers take only their own size there (see
     /// [`super::Lowered::List`]).
     pub(super) fn array_get(&mut self, array: u32, item: &Ty) {
-        let width = match item {
+        let width = match item.open() {
             Ty::Sized(width) => width.bits(),
             _ => 64,
         };
-        let signed = item.width().is_some_and(Width::signed);
+        let signed = item.open().width().is_some_and(Width::signed);
         self.emit(match (width, signed) {
             (8 | 16, true) => I::ArrayGetS(array),
             (8 | 16, false) => I::ArrayGetU(array),
@@ -3437,7 +3446,7 @@ impl FnGen {
 
     /// The `item` on the stack as a list's array takes it.
     pub(super) fn stored(&mut self, item: &Ty) {
-        if let Ty::Sized(width) = item
+        if let Ty::Sized(width) = item.open()
             && width.bits() < 64
         {
             self.wrap();
@@ -3661,6 +3670,7 @@ impl FnGen {
     /// number if it is `Some`.
     fn binary_known(&mut self, c: &mut Compiler, op: BinOp, ty: &Ty, right: &Ty, known: Option<i64>) -> Gen {
         use BinOp::*;
+        let (ty, right) = (ty.open(), right.open());
         self.note_binary(c, op, ty, right);
         if let (Some(width), Some(by)) = (ty.width(), right.width()) {
             if width == Width::S64 && by == Width::S64 && ints::inline_int(self, op, known) {
@@ -3744,6 +3754,12 @@ impl FnGen {
                 BitAnd => I::V128And,
                 BitOr => I::V128Or,
                 _ => I::V128Xor,
+            }),
+            // Secret ones: on others, code writes `&&`, `||` and `!=`.
+            BitAnd | BitOr | BitXor if *ty == Ty::Bool => self.emit(match op {
+                BitAnd => I::I32And,
+                BitOr => I::I32Or,
+                _ => I::I32Xor,
             }),
             BitAnd | BitOr | BitXor | Shl | Shr => return Err(format!("{op} works on integers, not {ty}")),
         }
@@ -3870,7 +3886,11 @@ impl FnGen {
     /// receiver first): its arguments, then its compiled form.
     fn builtin(&mut self, c: &mut Compiler, e: &At<Expr>, name: &str, args: &[&At<Expr>]) -> Gen {
         let builtin = crate::builtins::find(name).ok_or_else(|| format!("{name} is not defined"))?;
-        let tys: Vec<Ty> = args.iter().map(|a| self.ty(a)).collect();
+        // What shows its arguments must not show a secret.
+        let tys: Vec<Ty> = match name {
+            "print" | "str" => args.iter().map(|a| self.shown_ty(a)).collect(),
+            _ => args.iter().map(|a| self.ty(a)).collect(),
+        };
         let result = self.ty(e);
         if let ("push_str", [bytes, text]) = (name, args)
             && self.push_text(c, bytes, text)?

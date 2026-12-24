@@ -131,7 +131,7 @@ pub enum Collection {
 
 /// The kind of [`Collection`] the type `ty` is.
 pub fn collection(ty: &Ty) -> Option<Collection> {
-    match ty {
+    match ty.open() {
         Ty::List(_) => Some(Collection::List),
         Ty::Bytes => Some(Collection::Bytes),
         Ty::Named(name, _) if &**name == "Map" => Some(Collection::Map),
@@ -550,6 +550,7 @@ pub fn type_key(ty: &Ty) -> Option<&str> {
         Ty::Str => "Str",
         Ty::Range => "Range",
         Ty::List(_) => "List",
+        Ty::Secret(_) => "Secret",
         Ty::Iter(..) => "Iter",
         Ty::Named(name, _) => name,
         Ty::Tuple(_) | Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) | Ty::Writer => return None,

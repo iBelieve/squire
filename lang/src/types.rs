@@ -26,6 +26,9 @@ pub enum Ty {
     /// `start..end`: a range of Ints.
     Range,
     List(Rc<Ty>),
+    /// `Secret<U32>`: an integer, a Bool or Bytes that code must not show by
+    /// how long it takes. Compiled code holds it as what it is a secret of.
+    Secret(Rc<Ty>),
     /// `Iter<T>`: items made one at a time, as code asks for them, by a
     /// function that yields them. It is used once, where it was made.
     Iter(Rc<Ty>, Eff),
@@ -216,6 +219,14 @@ impl Width {
 }
 
 impl Ty {
+    /// The type, or what it is a secret of.
+    pub fn open(&self) -> &Ty {
+        match self {
+            Ty::Secret(of) => of,
+            ty => ty,
+        }
+    }
+
     /// An integer type's width.
     pub fn width(&self) -> Option<Width> {
         match self {
@@ -307,7 +318,7 @@ impl Ty {
     pub fn has_vars(&self) -> bool {
         match self {
             Ty::Var(_) => true,
-            Ty::List(item) => item.has_vars(),
+            Ty::List(item) | Ty::Secret(item) => item.has_vars(),
             Ty::Iter(item, _) => item.has_vars(),
             Ty::Tuple(parts) => parts.iter().any(Ty::has_vars),
             Ty::Fn(params, ret, _) => ret.has_vars() || params.iter().any(Ty::has_vars),
@@ -371,6 +382,7 @@ impl fmt::Display for Show<'_> {
             Ty::Range => f.write_str("Range"),
             Ty::Writer => f.write_str("Writer"),
             Ty::List(item) => write!(f, "List<{}>", show(item)),
+            Ty::Secret(of) => write!(f, "Secret<{}>", show(of)),
             Ty::Iter(item, _) => write!(f, "Iter<{}>", show(item)),
             Ty::Tuple(parts) => {
                 f.write_str("(")?;

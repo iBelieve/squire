@@ -380,6 +380,7 @@ fn Checker.assign_item(self, items: Expr, index: Expr, op: Option<Op>, value: Ex
     let item = match ty {
         .List(one) => one,
         .Bytes => Ty.Integer(.U8),
+        .Secret(.Bytes) => Ty.Secret(.Integer(.U8)),
         .Str => return Err("strings cannot change: build a new one"),
         .Var(_) => return Err("cannot tell what this is a list of: add a type"),
         _ => return Err("cannot assign into a {self.shown(ty)}"),

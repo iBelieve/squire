@@ -411,7 +411,8 @@ impl<'p, 'a> Walk<'p, 'a> {
     }
 
     fn ty(&self, e: &At<Expr>) -> Ty {
-        e.known_ty().cloned().unwrap_or(Ty::Nil)
+        // What is known of a number does not tell who asks.
+        e.known_ty().map_or(Ty::Nil, |ty| ty.open().clone())
     }
 
     fn info(&self, name: &str) -> Option<&'p TypeInfo>
@@ -439,12 +440,12 @@ impl<'p, 'a> Walk<'p, 'a> {
 
     /// `ty`, or what it is some of the values of.
     fn base(&self, ty: &Ty) -> Ty {
-        match ty {
+        match ty.open() {
             Ty::Named(name, _) => match self.info(name).map(|info| &info.body) {
                 Some(Body::Refined(base)) => base.clone(),
                 _ => ty.clone(),
             },
-            _ => ty.clone(),
+            ty => ty.clone(),
         }
     }
 

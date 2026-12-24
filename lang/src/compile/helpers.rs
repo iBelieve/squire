@@ -163,7 +163,7 @@ pub fn second_name(c: &mut Compiler, ty: &Ty) -> Result<Option<u32>, String> {
 
 /// The function that gives a list a struct of its own on the same array.
 fn share(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
-    if *ty == Ty::Bytes {
+    if *ty.open() == Ty::Bytes {
         return Ok(rt::func::buf_share);
     }
     let val = c.val(ty);
@@ -201,7 +201,7 @@ fn share(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
 /// [`give_back`] says that it is done with: a struct of its own on the same
 /// array.
 pub fn lend(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
-    if *ty == Ty::Bytes {
+    if *ty.open() == Ty::Bytes {
         return Ok(rt::func::buf_lend);
     }
     let val = c.val(ty);
@@ -248,7 +248,7 @@ pub fn lend(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
 /// has not got one of its own since, the list can change without a copy, as
 /// before.
 pub fn give_back(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
-    if *ty == Ty::Bytes {
+    if *ty.open() == Ty::Bytes {
         return Ok(rt::func::buf_give_back);
     }
     let val = c.val(ty);
@@ -357,7 +357,7 @@ fn hold(c: &mut Compiler, ty: &Ty) -> Result<Option<u32>, String> {
 /// `whole`. Not for those in a part that can hold a `whole` in turn, like
 /// a tree's: the checker has those shared as they come out, noted or not.
 fn hold_part(c: &mut Compiler, f: &mut FnGen, whole: &Ty, part: &Ty) -> Result<(), String> {
-    if *part == Ty::Bytes {
+    if *part.open() == Ty::Bytes {
         f.emit(I::Call(rt::func::buf_hold));
         return Ok(());
     }
@@ -449,7 +449,7 @@ pub fn own_items(c: &mut Compiler, ty: &Ty) -> Result<Option<u32>, String> {
 
 /// An empty list, Bytes, Map or Set.
 pub fn empty(c: &mut Compiler, f: &mut FnGen, ty: &Ty) -> Result<(), String> {
-    if *ty == Ty::Bytes {
+    if *ty.open() == Ty::Bytes {
         f.emit(I::I32Const(0));
         f.emit(I::Call(rt::func::buf_new));
         return Ok(());
@@ -1542,6 +1542,7 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 f.emit(I::Call(out));
             }
             Ty::Nil | Ty::Var(_) | Ty::Param(_) => put(c, f, "nil"),
+            Ty::Secret(_) => put(c, f, "secret"),
             Ty::Iter(..) => return Err("an Iter cannot print".into()),
             Ty::Writer => put(c, f, "Writer"),
             Ty::Fn(..) => {

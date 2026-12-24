@@ -215,7 +215,8 @@ fn Checker.call_undefined(self, note: Note, name: Str, args: List<Arg>) -> Resul
     }
     self.built_in_takes(name, types)?
     let ty = found.gives(types, self).map_err(fn(e) { "{name}: {e}" })?
-    if name == "drop" {
+    // A secret of Bytes is another name for them.
+    if name is "drop" | "secret" {
         self.consume(all[0], types[0])?
     }
     Ok(ty)
@@ -465,6 +466,9 @@ fn Checker.built_in_method(self, note: Note, found: Builtin, base: Expr, base_ty
     }
     self.built_in_takes(name, types)?
     let ty = found.gives(types, self).map_err(fn(e) { "{name}: {e}" })?
+    if name == "reveal" {
+        self.consume(base, base_type)?
+    }
     self.list_changes(name, base, all, types, found.item())?
     Ok(ty)
 }
