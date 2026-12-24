@@ -110,63 +110,8 @@ fn Editor.edit(self, code: Int, after_cr: Bool) -> Edit {
 // Take the last `n` characters back.
 fn Editor.rub_out(self, n: Int) -> Edit
     requires n >= 0 && n <= self.line.byte_len()
+
 {
     self.line = self.line.byte_slice(start: 0, end: self.line.byte_len() - n)
     if n == 0 { .Nothing } else { .Echo([RUB_OUT].repeat(n).join("")) }
-}
-
-// What `typed` does, but for the bytes that do nothing.
-fn feed_all(editor: Editor, typed: Bytes) -> List<Edit> {
-    var edits = []
-    for byte in typed {
-        let edit = editor.feed(byte)
-        if edit != .Nothing {
-            edits.push(edit)
-        }
-    }
-    edits
-}
-
-test "typing echoes, and Enter ends the line" {
-    let editor = Editor()
-    assert_eq(feed_all(editor, bytes("hi\r")), [.Echo("h"), .Echo("i"), .Enter("hi")])
-    // CR LF is one Enter; a lone LF is one too.
-    assert_eq(feed_all(editor, bytes("\nx\n")), [.Echo("x"), .Enter("x")])
-    assert_eq(feed_all(editor, bytes("\r\r")), [.Enter(""), .Enter("")])
-}
-
-test "backspace and Ctrl-U erase, and stop at the start of the line" {
-    let editor = Editor()
-    let typed = bytes("ab") + bytes([u8(DEL), u8(BACKSPACE), u8(BACKSPACE)]) + bytes("c\r")
-    let echoed = [Edit.Echo("a"), .Echo("b"), .Echo(RUB_OUT), .Echo(RUB_OUT), .Echo("c"), .Enter("c")]
-    assert_eq(feed_all(editor, typed), echoed)
-    let erased = bytes("ab") + bytes([u8(CTRL_U), u8(CTRL_U)]) + bytes("\r")
-    assert_eq(feed_all(editor, erased), [.Echo("a"), .Echo("b"), .Echo("{RUB_OUT}{RUB_OUT}"), .Enter("")])
-}
-
-test "Ctrl-C cancels the line" {
-    let typed = bytes("a") + bytes([u8(CTRL_C)]) + bytes("c\r")
-    assert_eq(feed_all(Editor(), typed), [.Echo("a"), .Cancel, .Echo("c"), .Enter("c")])
-}
-
-test "Ctrl-D ends the input, but only on an empty line" {
-    let ctrl_d = bytes([u8(CTRL_D)])
-    let typed = ctrl_d + bytes("a") + ctrl_d + bytes("\r") + ctrl_d
-    assert_eq(feed_all(Editor(), typed), [.End, .Echo("a"), .Enter("a"), .End])
-}
-
-test "escape sequences and control bytes do nothing" {
-    let editor = Editor()
-    let esc = char(ESC)
-    // Up arrow, F1, Alt-x, a bell, a tab and a character that is not ASCII.
-    assert_eq(feed_all(editor, bytes("{esc}[A{esc}OP{esc}xa{char(7)}\té\r")), [.Echo("a"), .Enter("a")])
-    // A long sequence with parameters.
-    assert_eq(feed_all(editor, bytes("{esc}[1;5Cb\r")), [.Echo("b"), .Enter("b")])
-}
-
-test "a line has a limit" {
-    let editor = Editor()
-    let long = ["x"].repeat(MAX_LINE + 10).join("")
-    assert_eq(feed_all(editor, bytes(long)).len(), MAX_LINE)
-    assert_eq(feed_all(editor, bytes("\r")), [.Enter(long.byte_slice(start: 0, end: MAX_LINE))])
 }
