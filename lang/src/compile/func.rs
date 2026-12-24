@@ -71,6 +71,21 @@ pub(super) enum Binding {
     /// The parts of a string that is made once it is needed, or never (see
     /// [`text`]).
     Text(Rc<[text::Part]>),
+    /// A list held in locals, an item in each (see [`super::split`]).
+    Split(Rc<[u32]>),
+}
+
+/// The items that make a list held in locals, and whether the one item is
+/// repeated: `[item].repeat(n)`, or `[a, b, c]`.
+fn split_items(value: &At<Expr>) -> Option<(&[At<Expr>], bool)> {
+    match &value.node {
+        Expr::List(items, _) => Some((items, false)),
+        Expr::Method(base, ..) => match &base.node {
+            Expr::List(items, _) => Some((items, true)),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The most locals a function may have: what engines accept
@@ -186,6 +201,10 @@ pub struct FnGen {
     depth: u32,
     /// The innermost loops.
     loops: Vec<Loop>,
+    /// For each [`Expr::IfAll`] whose conditions are being compiled, the
+    /// innermost last: the label its else is at, and how many frames were
+    /// open outside it.
+    elses: Vec<(u32, usize)>,
     /// What leaving code must drop, innermost last: for each block, the
     /// locals that own a resource (or a value holding one), and for each
     /// call whose arguments are running, what it has taken so far. Each
@@ -254,6 +273,7 @@ impl FnGen {
             ret,
             depth: 0,
             loops: Vec::new(),
+            elses: Vec::new(),
             frames: Vec::new(),
             walking: Vec::new(),
             lends: Vec::new(),
@@ -472,6 +492,58 @@ impl FnGen {
             .push((name.clone(), binding));
     }
 
+    /// Whether the `var` statement `kind` makes a list held in locals: the
+    /// program's walk found it never needs the list, and its items are
+    /// numbers or Bools, in a function that cannot suspend.
+    fn splits(&mut self, c: &mut Compiler, kind: &StmtKind, value: &At<Expr>) -> bool {
+        if !c.split.contains_key(&key(kind)) || self.can_suspend() {
+            return false;
+        }
+        let Some((items, _)) = split_items(value) else {
+            return false;
+        };
+        let val = c.val(&self.ty(&items[0]));
+        matches!(val, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64)
+    }
+
+    /// `var name = [item].repeat(size)`, held in locals: `item` in each. Or
+    /// `var name = [a, b, c]`: each item in its own, in order.
+    fn split_list(&mut self, c: &mut Compiler, name: &Rc<str>, value: &At<Expr>, size: u32) -> Gen {
+        let Some((items, repeated)) = split_items(value) else {
+            return Err("a list held in locals that is made by neither repeat nor a list literal".into());
+        };
+        let val = c.val(&self.ty(&items[0]));
+        let mut locals = Vec::new();
+        for item in items {
+            self.expr(c, item)?;
+            let local = self.local(val);
+            self.emit(I::LocalSet(local));
+            locals.push(local);
+        }
+        if repeated {
+            let first = locals[0];
+            for _ in 1..size {
+                let local = self.local(val);
+                self.emit(I::LocalGet(first));
+                self.emit(I::LocalSet(local));
+                locals.push(local);
+            }
+        }
+        self.bind(name, Binding::Split(locals.into()));
+        self.emit(I::I32Const(0));
+        Ok(())
+    }
+
+    /// The local that holds `list[index]`, if the list is held in locals.
+    fn split_at(&self, list: &At<Expr>, index: &At<Expr>) -> Option<u32> {
+        let Expr::Var(name) = &list.node else { return None };
+        let Some(Binding::Split(locals)) = self.lookup(name) else {
+            return None;
+        };
+        let at = usize::try_from(super::split::known(&index.node)?).ok()?;
+        locals.get(at).copied()
+    }
+
     /// Bind `name` to the value on the stack: in a new local, or a new box
     /// if `site` needs one.
     fn bind_value(&mut self, c: &mut Compiler, name: &Rc<str>, site: usize, ty: &Ty) {
@@ -516,6 +588,7 @@ impl FnGen {
             Binding::Constant(ref i) => self.emit(i.clone()),
             Binding::Late(ref code) => self.code.extend(code.iter().cloned()),
             Binding::Text(_) => unreachable!("only a name's value makes the string"),
+            Binding::Split(_) => unreachable!("a list held in locals is only named to reach an item"),
             Binding::Local(local) => self.emit(I::LocalGet(local)),
             Binding::Boxed(local, boxed) => {
                 self.emit(I::LocalGet(local));
@@ -596,7 +669,7 @@ impl FnGen {
                 });
             }
             Binding::Captured { .. } => unreachable!("a captured variable that can change is boxed"),
-            Binding::Constant(_) | Binding::Late(_) | Binding::Text(_) => {
+            Binding::Constant(_) | Binding::Late(_) | Binding::Text(_) | Binding::Split(_) => {
                 unreachable!("a constant never changes")
             }
         }
@@ -935,7 +1008,7 @@ impl FnGen {
                 Binding::Closure(f) => self.local_type(f.value),
                 Binding::Function(_, value) => self.local_type(*value),
                 Binding::Iter(_) => ValType::I32,
-                Binding::Constant(_) | Binding::Late(_) | Binding::Text(_) => {
+                Binding::Constant(_) | Binding::Late(_) | Binding::Text(_) | Binding::Split(_) => {
                     unreachable!("code compiled in place makes no function")
                 }
                 Binding::Captured { env, field, .. } => self.field_type(c, *env, *field),
@@ -974,7 +1047,7 @@ impl FnGen {
                         env,
                         field,
                     },
-                    Binding::Constant(_) | Binding::Late(_) | Binding::Text(_) => {
+                    Binding::Constant(_) | Binding::Late(_) | Binding::Text(_) | Binding::Split(_) => {
                         unreachable!("code compiled in place makes no function")
                     }
                     Binding::Boxed(_, boxed) | Binding::CapturedBox { boxed, .. } => Binding::CapturedBox {
@@ -999,7 +1072,7 @@ impl FnGen {
             match *binding {
                 Binding::Local(local) => self.emit(I::LocalGet(local)),
                 Binding::Iter(_) => self.emit(I::I32Const(0)),
-                Binding::Constant(_) | Binding::Late(_) | Binding::Text(_) => {
+                Binding::Constant(_) | Binding::Late(_) | Binding::Text(_) | Binding::Split(_) => {
                     unreachable!("code compiled in place makes no function")
                 }
                 Binding::Closure(ref f) => self.emit(I::LocalGet(f.value)),
@@ -1587,7 +1660,10 @@ impl FnGen {
                     let sites = self.can_suspend() && self.stmt_has_sites(c, kind);
                     // Code that leaves here gives no value, and nothing after
                     // it runs: the block's can be of any type.
-                    let leaves = matches!(kind, StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue);
+                    let leaves = matches!(
+                        kind,
+                        StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue | StmtKind::ToElse
+                    );
                     let result = (last && !leaves).then_some(ValType::I32);
                     self.resumable(c, sites, result, |f, c| match kind {
                         // A resource made and not kept ends here.
@@ -1699,6 +1775,9 @@ impl FnGen {
             StmtKind::Expr(e) | StmtKind::Test(_, e) => self.expr(c, e)?,
             StmtKind::Yield(value) if self.is_writers() => self.yield_part(c, value)?,
             StmtKind::Yield(value) => self.yield_item(c, value)?,
+            StmtKind::Let(name, _, value, _) if self.splits(c, kind, value) => {
+                self.split_list(c, name, value, c.split[&key(kind)])?
+            }
             StmtKind::Let(name, _, value, _) if matches!(self.ty(value), Ty::Iter(..)) => {
                 let call = self.iter_of(c, value)?;
                 self.bind(name, Binding::Iter(call));
@@ -1847,6 +1926,24 @@ impl FnGen {
                 }
                 self.emit(I::I32Const(0));
             }
+            StmtKind::Assign(Target::Index(list, index), op, value)
+                if self.split_at(list, index).is_some() =>
+            {
+                let local = self.split_at(list, index).expect("held in locals");
+                let Ty::List(item_ty) = self.ty(list) else {
+                    return Err("a list held in locals that is not a list".into());
+                };
+                let value_ty = self.ty(value);
+                self.take(c, value)?;
+                if let Some(op) = op {
+                    let v = self.keep(c.val(&value_ty));
+                    self.emit(I::LocalGet(local));
+                    self.get(&v);
+                    self.binary_op(c, *op, &item_ty, &value_ty)?;
+                }
+                self.emit(I::LocalSet(local));
+                self.emit(I::I32Const(0));
+            }
             StmtKind::Assign(Target::Index(list, index), op, value) => {
                 let list_ty = self.ty(list);
                 note(|| format!("index= {}", coverage::kind(c.checker, &list_ty)));
@@ -1925,6 +2022,11 @@ impl FnGen {
                 let at = *self.loops.last().ok_or("continue outside a loop")?;
                 self.unwind(c, at.round)?;
                 self.br(at.next);
+            }
+            StmtKind::ToElse => {
+                let (label, outside) = *self.elses.last().ok_or("no else to go to")?;
+                self.unwind(c, outside)?;
+                self.br(label);
             }
         }
         Ok(())
@@ -2169,6 +2271,10 @@ impl FnGen {
                     }
                 }
             }
+            Expr::Index(base, index) if self.split_at(base, index).is_some() => {
+                let local = self.split_at(base, index).expect("held in locals");
+                self.emit(I::LocalGet(local));
+            }
             Expr::Index(base, index) => {
                 let ty = self.ty(base);
                 note(|| format!("index {}", kind(c.checker, &ty)));
@@ -2238,6 +2344,7 @@ impl FnGen {
                     }
                 }
             }
+            Expr::IfAll(all, otherwise) => self.if_all(c, e, all, otherwise)?,
             Expr::While(cond, body) => {
                 let done = self.open(I::Block(BlockType::Empty));
                 let top = self.open(I::Loop(BlockType::Empty));
@@ -2489,6 +2596,27 @@ impl FnGen {
             }
             Expr::Try(inner) => self.try_op(c, inner)?,
         }
+        Ok(())
+    }
+
+    /// An [`Expr::IfAll`], `e`, leaving its value.
+    fn if_all(&mut self, c: &mut Compiler, e: &At<Expr>, all: &At<Expr>, otherwise: &At<Expr>) -> Gen {
+        let val = c.val(&self.ty(e));
+        let done = self.open(I::Block(BlockType::Result(val)));
+        let past = self.open(I::Block(BlockType::Empty));
+        // As the function resumes in the else, all this is passed over.
+        let sites = self.can_suspend() && self.has_sites(c, all);
+        self.resumable(c, sites, None, |f, c| {
+            f.elses.push((past, f.frames.len()));
+            let result = f.expr(c, all);
+            f.elses.pop();
+            result?;
+            f.br(done);
+            Ok(())
+        })?;
+        self.close();
+        self.expr(c, otherwise)?;
+        self.close();
         Ok(())
     }
 

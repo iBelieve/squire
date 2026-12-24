@@ -36,20 +36,18 @@ fake Link {
     // Answer as a DHCP server, if that is asked.
     fn give(frame: Bytes) {
         let asked = Packet.from_bytes(frame, 14).and_then(Asked.from_packet)
-        if let (Ok(datagram), Some(near)) = (asked, started) {
-            if datagram.target == 67 {
-                let kind = if int(datagram.data[242]) == DISCOVER { OFFER } else { GIVEN }
-                let answer = Asked { source: 67, target: 68, data: said(near.dhcp, kind: kind, time: 1000) }
-                let packet = answer.packet(source: FAR, target: 0xffff_ffff)
-                given.push(framed(0x800, source: far.mac, target: near.mac, data: packet.to_bytes(1)))
-            }
+        if let (Ok(datagram), Some(near)) = (asked, started) and datagram.target == 67 {
+            let kind = if int(datagram.data[242]) == DISCOVER { OFFER } else { GIVEN }
+            let answer = Asked { source: 67, target: 68, data: said(near.dhcp, kind: kind, time: 1000) }
+            let packet = answer.packet(source: FAR, target: 0xffff_ffff)
+            given.push(framed(0x800, source: far.mac, target: near.mac, data: packet.to_bytes(1)))
         }
     }
 
     fn receive() -> Result<Received, Str> {
         if is_broken { return Err("it is broken") }
-        if let Some(port) = far_port {
-            if let Some(called) = far.accept(port) { echoing.push(called) }
+        if let Some(port) = far_port and let Some(called) = far.accept(port) {
+            echoing.push(called)
         }
         for tcp in echoing {
             match tcp.receive(1000) {

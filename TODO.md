@@ -142,6 +142,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a comptime type parameter be a function type, or a type that holds one (`named(fn(x: Int) { x })`). A copy's calls are checked as the function's, whose effects then do not line up with the copy's, so it is an error now.
 - Let `break` and `continue` inside a `comptime for` mean the code for one field (`continue` skips to the next field). Each field gets its own copy of the code, with no loop around it, so they are errors now unless a loop inside the `comptime for` holds them.
 - At the REPL's prompt, call a copy that can suspend of a function from an earlier input: its calls were checked as the function's, which had no code then, so it is an error now (define the function again in that input).
+- Let a comptime parameter be a list or a record, and take its value from what a `const` that calls a function was built to (the checker works out literals, consts of them, and operators on those, as it checks).
+- Hold lists of records or tuples in locals, and lists in functions that can suspend (lang/src/compile/split.rs): only numbers and Bools in functions that cannot are now.
 - Say which copy an error is in by the call that made it, too: an error in one ends with `(in show for Point)`, at the line of the function's code.
 - Fold a call of a pure function whose arguments are all constant, such as `entry(5)` or `bytes("abc")`, into its value as the program is built, within a small step budget and only for a small result; one that fails stays a call. Measure what it saves first: for now a `const` is the way to have it.
 - Count the `unwrap_or` calls that fall back to 0, `""` or empty bytes again in a few weeks. If new ones hide mistakes, have `squire check` ask for a comment that says why the default is right.
@@ -173,6 +175,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a parameter be a `sync Iter<T>`, which a plain `for` walks. Only functions can be `sync` now.
 - Make the fields of a record that hold functions say `sync fn`, or let them hold functions that suspend. They hold only `sync` ones now, and nothing says so where they are written.
 - Use `sync fn` in `lang/parser`, for its functions that call what they are passed with an `await` that does nothing, once the seed is made from a parser that knows it.
+- Use `flatten` in `lang/parser`, where a loop or a helper drops the `None`s of a list, once the seed is made by a compiler that has it.
+- Flatten an Iter of lists or of Iters into one of their items. `flatten` is only for Options, and a type has one method of a name.
 - Give a function that takes or makes an `Iter` a resource for good, with `own`. It can only be lent one.
 - Implement traits for generic types that hold a resource, such as `Box<File>`.
 - Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
@@ -246,4 +250,5 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## CI
 
+- Record in `lang/parser/seed.txt` which Rust made the seed, and make it with that one again. The check of the seed (`tools/seed.sh --verify`) fails after each new Rust until there is a new seed.
 - Make the boot tests in QEMU faster: they are the slowest jobs, with the unit tests.

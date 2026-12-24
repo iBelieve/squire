@@ -321,13 +321,10 @@ fn Session.rename(self, from: Path, to: Path) -> Result<Nil, Failure> {
 /// Save the open files at `from`, or in it, at `to` instead, or not at all.
 fn Session.move_files(self, from: Path, to: Option<Path>) {
     for handle in self.handles {
-        if let Some(.File(file)) = handle {
-            if let Some(path) = file.path {
-                // To itself, if it only has to be found.
-                if let Some(moved) = path.moved(from, to: to.unwrap_or(from)) {
-                    file.path = to.map(fn(_) { moved })
-                }
-            }
+        // To itself, if it only has to be found.
+        if let Some(.File(file)) = handle and let Some(path) = file.path and
+            let Some(moved) = path.moved(from, to: to.unwrap_or(from)) {
+            file.path = to.map(fn(_) { moved })
         }
     }
 }
@@ -336,9 +333,7 @@ fn Session.move_files(self, from: Path, to: Option<Path>) {
 fn Session.unsaved(self, path: Path) -> Option<Int> {
     var number = 0
     for handle in self.handles {
-        if let Some(.File(file)) = handle {
-            if file.is_unsaved_at(path) { return Some(number) }
-        }
+        if let Some(.File(file)) = handle and file.is_unsaved_at(path) { return Some(number) }
         number += 1
     }
     None

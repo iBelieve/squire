@@ -548,6 +548,7 @@ static CODES: &[Code] = &[
             "a comptime for goes over",
             "which has no fields: only a record's or a class's",
             "is the field that comptime for gives here",
+            "is a number known as the program is built here",
             "inside a comptime for is not of a loop",
             "so its calls here were checked as",
         ],
@@ -1138,7 +1139,8 @@ static CODES: &[Code] = &[
         name: "pattern-always-fits",
         title: "an if let, a let ... else or an is whose pattern always fits",
         explain: "if let, let ... else and is are for a pattern that some values do not fit. A name, or a\n\
-                  tuple or a record of names, fits them all: use a plain let, or leave the is out.\n\n\
+                  tuple or a record of names, fits them all: use a plain let, or leave the is out. It can\n\
+                  still name a value for a condition after it: if let n = f() and n > 3 { ... }.\n\n\
                   let Some(port) = parse_port(text) else { return Err(\"a bad port\") }",
         patterns: &["so there is no else to go to", "so this is always true"],
     },

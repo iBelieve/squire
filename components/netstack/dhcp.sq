@@ -110,15 +110,11 @@ pub fn Dhcp.due(self, now: Int) -> Option<Message> {
     if now < self.next() {
         return None
     }
-    if let .Has(lease) = self.phase {
-        if now >= lease.end {
-            self.start_over(now)
-        }
+    if let .Has(lease) = self.phase and now >= lease.end {
+        self.start_over(now)
     }
-    if let .Taking(_) = self.phase {
-        if self.tries == TRIES {
-            self.start_over(now)
-        }
+    if let .Taking(_) = self.phase and self.tries == TRIES {
+        self.start_over(now)
     }
     self.tries += 1
     self.next = now + min(WAIT << min(self.tries - 1, 8), MAX_WAIT)

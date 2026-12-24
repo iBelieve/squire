@@ -178,9 +178,7 @@ provide squire:storage/Files {
     }
 
     fn Draft.drop(self) {
-        if let Some(saving) = self.saving {
-            if let Some(store) = opened { saving.discard(store) }
-        }
+        if let Some(saving) = self.saving and let Some(store) = opened { saving.discard(store) }
     }
 
     resource File { place: Place }

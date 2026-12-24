@@ -107,18 +107,18 @@ pub fn Hasher.finish(self) -> Bytes
     self.state.to_bytes()
 }
 
-/// Hash the block at `at` in `data`.
-///
-/// The words and the state are in variables, not in lists, for speed: this
-/// is nearly all arithmetic, and reaching a list's item takes longer.
+/// Hash the block at `at` in `data`, as the standard does (6.2.2).
 fn Hasher.block(self, data: Bytes, at: Int) -> Nil
     requires at >= 0 && at + BLOCK <= data.len()
 {
-    // The last 16 words: the block's at first.
-    var w0 = data.u32_be(at); var w4 = data.u32_be(at + 16); var w8 = data.u32_be(at + 32); var w12 = data.u32_be(at + 48)
-    var w1 = data.u32_be(at + 4); var w5 = data.u32_be(at + 20); var w9 = data.u32_be(at + 36); var w13 = data.u32_be(at + 52)
-    var w2 = data.u32_be(at + 8); var w6 = data.u32_be(at + 24); var w10 = data.u32_be(at + 40); var w14 = data.u32_be(at + 56)
-    var w3 = data.u32_be(at + 12); var w7 = data.u32_be(at + 28); var w11 = data.u32_be(at + 44); var w15 = data.u32_be(at + 60)
+    // The message schedule: the block's 16 words, then 48 made from those before.
+    var w = [u32(0)].repeat(64)
+    comptime for t in 0..16 {
+        w[t] = data.u32_be(at + 4 * t)
+    }
+    comptime for t in 16..64 {
+        w[t] = small_1(w[t - 2]).wrapping_add(w[t - 7]).wrapping_add(small_0(w[t - 15])).wrapping_add(w[t - 16])
+    }
     let start = self.state
     var a = start.a
     var b = start.b
@@ -129,35 +129,19 @@ fn Hasher.block(self, data: Bytes, at: Int) -> Nil
     var g = start.g
     var h = start.h
     let rounds = ROUNDS
-    // Four rounds at a time.
-    for four in 0..16 {
-        let i = four * 4
-        // A round makes new values of two variables, and all of them move on
-        // by one. Here, the names move: `h` is the new `a` for the next one.
-        h = h.wrapping_add(big_1(e)).wrapping_add((e & f) ^ (!e & g)).wrapping_add(rounds[i]).wrapping_add(w0)
-        d = d.wrapping_add(h); h = h.wrapping_add(big_0(a)).wrapping_add((a & b) ^ (a & c) ^ (b & c))
-        g = g.wrapping_add(big_1(d)).wrapping_add((d & e) ^ (!d & f)).wrapping_add(rounds[i + 1]).wrapping_add(w1)
-        c = c.wrapping_add(g); g = g.wrapping_add(big_0(h)).wrapping_add((h & a) ^ (h & b) ^ (a & b))
-        f = f.wrapping_add(big_1(c)).wrapping_add((c & d) ^ (!c & e)).wrapping_add(rounds[i + 2]).wrapping_add(w2)
-        b = b.wrapping_add(f); f = f.wrapping_add(big_0(g)).wrapping_add((g & h) ^ (g & a) ^ (h & a))
-        e = e.wrapping_add(big_1(b)).wrapping_add((b & c) ^ (!b & d)).wrapping_add(rounds[i + 3]).wrapping_add(w3)
-        a = a.wrapping_add(e); e = e.wrapping_add(big_0(f)).wrapping_add((f & g) ^ (f & h) ^ (g & h))
-        // After four, each name is four places off.
-        let old_a = a; a = e; e = old_a
-        let old_b = b; b = f; f = old_b
-        let old_c = c; c = g; g = old_c
-        let old_d = d; d = h; h = old_d
-        // The first four words make the next four, which then go last.
-        if four < 12 {
-            w0 = w0.wrapping_add(small_0(w1)).wrapping_add(w9).wrapping_add(small_1(w14))
-            w1 = w1.wrapping_add(small_0(w2)).wrapping_add(w10).wrapping_add(small_1(w15))
-            w2 = w2.wrapping_add(small_0(w3)).wrapping_add(w11).wrapping_add(small_1(w0))
-            w3 = w3.wrapping_add(small_0(w4)).wrapping_add(w12).wrapping_add(small_1(w1))
-        }
-        let x0 = w0; w0 = w4; w4 = w8; w8 = w12; w12 = x0
-        let x1 = w1; w1 = w5; w5 = w9; w9 = w13; w13 = x1
-        let x2 = w2; w2 = w6; w6 = w10; w10 = w14; w14 = x2
-        let x3 = w3; w3 = w7; w7 = w11; w11 = w15; w15 = x3
+    comptime for t in 0..64 {
+        // Ch(e, f, g): each bit of e chooses that of f or g. Maj(a, b, c): each bit is
+        // that of two or three of them.
+        let t1 = h.wrapping_add(big_1(e)).wrapping_add((e & f) ^ (!e & g)).wrapping_add(rounds[t]).wrapping_add(w[t])
+        let t2 = big_0(a).wrapping_add((a & b) ^ (a & c) ^ (b & c))
+        h = g
+        g = f
+        f = e
+        e = d.wrapping_add(t1)
+        d = c
+        c = b
+        b = a
+        a = t1.wrapping_add(t2)
     }
     self.state = State {
         a: start.a.wrapping_add(a),
@@ -191,7 +175,7 @@ fn small_1(x: U32) -> U32 {
 }
 
 /// `x` with its bits turned right by `n`.
-fn right(x: U32, n: Int) -> U32 {
+fn right(x: U32, comptime n: Int) -> U32 {
     (x >> n) | (x << (32 - n))
 }
 
