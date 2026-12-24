@@ -466,3 +466,27 @@ fn clear() { s.clear() }
 fn f() { for h in s.hs.iter().filter(fn(h) { h.n > 1 }) { clear(); print("in {h.n}") } }
 f()
 print("never")
+---
+// A branch without a resource goes with one that lends some.
+resource H { n: Int }
+fn H.drop(self) { print("h{self.n}") }
+resource S { var hs: List<H> }
+fn S.find(self, i: Int) -> lent Option<H> { if i < self.hs.len() { Some(self.hs[i]) } else { None } }
+fn S.all(self) -> lent List<H> { self.hs }
+fn S.big(self, n: Int) -> lent List<H> { if self.hs.len() > n { self.hs } else { [] } }
+let s = S { hs: [H { n: 1 }, H { n: 2 }] }
+fn S.clear(self) { self.hs = [] }
+fn clear() { s.clear() }
+fn empty<T>() -> Option<T> { None }
+fn pick(c: Int) -> Int {
+    let h = if c == 0 { s.find(0) } else if c == 1 { None } else { match c { 2 => { print("two"); empty() }, 3 => None, _ => { return 9 } } }
+    if c == 0 { clear(); print("cleared") }
+    match h { Some(one) => one.n, None => 0 }
+}
+fn count(c: Bool) -> Int {
+    let all = if c { s.all() } else { [] }
+    all.len()
+}
+print(count(true), count(false), s.big(1).len(), s.big(5).len())
+for c in 0..5 { print(pick(c)) }
+print(count(true))

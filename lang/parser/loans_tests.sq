@@ -6,6 +6,9 @@ let SHELF = ("resource H {{ name: Str, var n: Int }}\nresource S {{ var hs: List
 
 test "a branch that has no resource goes with one that lends some" {
     all_follow([
+        [SHELF, ("fn a(s: S, c: Int) -> Bool {{ let h = if c == 0 {{ s.find(0) }} else if c == 1 {{ None }} else {{ None }}; h is None }}", "a: fn(S, Int) -> Bool")],
+        [SHELF, ("fn a(s: S, c: Int) -> Bool {{ let h = if c == 0 {{ s.find(0) }} else {{ match c {{ 1 => None, 2 => {{ print(c); empty() }}, _ => {{ return true }} }} }}; h is None }}; fn empty<T>() -> Option<T> {{ None }}", "a: fn(S, Int) -> Bool; empty: fn<T>() -> Option<T>")],
+        [SHELF, ("fn a(s: S, c: Int) -> Bool {{ let h = if c == 0 {{ s.find(0) }} else if c == 1 {{ None }} else {{ Some(make()) }}; h is None }}", "1:67: another branch gives something lent, and this one a value of its own: give the same in each, or name this value before")],
         [SHELF, ("fn a(s: S, c: Bool) -> Bool {{ let h = if c {{ s.find(0) }} else {{ None }}; h is None }}", "a: fn(S, Bool) -> Bool")],
         [SHELF, ("fn a(s: S, c: Bool) -> Bool {{ let h = if c {{ s.find(0) }} else {{ Some(make()) }}; h is None }}", "1:65: another branch gives something lent, and this one a value of its own: give the same in each, or name this value before")],
         [SHELF, ("fn a(s: S, c: Bool) -> Bool {{ let h = if c {{ s.get(0) }} else {{ Err(\"no\") }}; h is Ok(_) }}", "a: fn(S, Bool) -> Bool")],

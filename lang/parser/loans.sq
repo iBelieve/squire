@@ -275,6 +275,10 @@ fn Checker.holds_none(self, expr: Expr, ty: Ty) -> Bool {
         .Case(_) => true,
         .Call { callee: Expr { kind: .Case(_), .. }, args } => args.iter().all(fn(arg) { self.holds_none_now(arg.value) }),
         .Tuple(parts) => parts.iter().all(fn(part) { self.holds_none_now(part) }),
+        // Of branches, each that gives a value.
+        .Block(body) => self.gives_none(body),
+        .If { then, otherwise: Some(other), .. } => self.gives_none(then) && self.holds_none_now(other),
+        .Match { arms, .. } => arms.iter().all(fn(arm) { self.holds_none_now(arm.body) }),
         .Call { callee, args } => match callee.variable() {
             Some("todo") => true,
             Some(f) => self.makes_none(f, args),
@@ -286,6 +290,9 @@ fn Checker.holds_none(self, expr: Expr, ty: Ty) -> Bool {
 
 /// `holds_none` by the type that `expr` has.
 fn Checker.holds_none_now(self, expr: Expr) -> Bool { match expr.note.ty { Some(ty) => self.holds_none(expr, ty), None => false } }
+
+/// `holds_none` for what a block gives, which leaves if it has no value.
+fn Checker.gives_none(self, body: List<Stmt>) -> Bool { match last_value(body) { Some(value) => self.holds_none_now(value), None => true } }
 
 /// Whether the global function `f` can give no resource, whatever its type arguments: nothing in
 /// its result is one, and it is passed nothing that could be or make one.
@@ -329,10 +336,20 @@ fn Expr.mark_none(self) {
     match self.kind {
         .Call { callee: Expr { kind: .Case(_), .. }, args } => for arg in args { arg.value.mark_none() },
         .Tuple(parts) => for part in parts { part.mark_none() },
+        .Block(body) => mark_last_none(body),
+        .If { then, otherwise, .. } => {
+            mark_last_none(then)
+            if let Some(other) = otherwise {
+                other.mark_none()
+            }
+        }
+        .Match { arms, .. } => for arm in arms { arm.body.mark_none() },
         .Case(_) => {}
         _ => { self.note.borrows = true }
     }
 }
+
+fn mark_last_none(body: List<Stmt>) { if let Some(value) = last_value(body) { value.mark_none() } }
 
 /// Fail if a function whose result is not `lent` gives a loan at the end of `body`.
 pub fn Checker.gives_no_loan(self, body: List<Stmt>, ty: Ty) -> Result<Nil, Str> {
