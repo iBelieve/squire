@@ -1,0 +1,178 @@
+// ChaCha20 and Poly1305, and the two together, from RFC 8439.
+use @/poly1305/Poly1305
+use @/sealed/{NONCE, TAG, is_same}
+
+/// How many bytes a key has.
+const KEY = 32
+
+/// How many bytes one block of the cipher's stream has.
+const BLOCK = 64
+
+// What each block starts with: "expand 32-byte k".
+const FIRST = u32(0x6170_7865)
+const SECOND = u32(0x3320_646e)
+const THIRD = u32(0x7962_2d32)
+const FOURTH = u32(0x6b20_6574)
+
+/// The cipher ChaCha20 with Poly1305 for its tags, and a key.
+pub record ChaCha20Poly1305 {
+    key: Secret<Bytes>
+} where key.len() == KEY
+
+pub fn ChaCha20Poly1305.new(key: Secret<Bytes>) -> ChaCha20Poly1305
+    requires key.len() == KEY
+{
+    ChaCha20Poly1305 { key }
+}
+
+/// `data`, encrypted, and its tag.
+pub fn ChaCha20Poly1305.seal(self, nonce: Bytes, extra: Bytes, data: Secret<Bytes>) -> Bytes
+    requires nonce.len() == NONCE
+    ensures result.len() == data.len() + TAG
+{
+    let encrypted = mixed(self.key, nonce, 1, data).reveal()
+    encrypted + self.tag(nonce, extra, encrypted).reveal()
+}
+
+/// The data of what `seal` gave. None if anything is not as it was then.
+pub fn ChaCha20Poly1305.open(self, nonce: Bytes, extra: Bytes, sealed: Bytes) -> Option<Secret<Bytes>>
+    requires nonce.len() == NONCE
+{
+    let size = sealed.len() - TAG
+    if size < 0 {
+        return None
+    }
+    let encrypted = sealed[0..size]
+    if !is_same(self.tag(nonce, extra, encrypted), sealed[size..sealed.len()]) {
+        return None
+    }
+    Some(mixed(self.key, nonce, 1, secret(encrypted)))
+}
+
+fn ChaCha20Poly1305.tag(self, nonce: Bytes, extra: Bytes, encrypted: Bytes) -> Secret<Bytes>
+    requires nonce.len() == NONCE
+    ensures result.len() == TAG
+{
+    // The first block of the stream is a key for Poly1305, used only once.
+    let tags = Poly1305(mixed(self.key, nonce, 0, secret(bytes(32))))
+    tags.add(padded(extra))
+    tags.add(padded(encrypted))
+    var sizes = bytes(16)
+    sizes.set_le(0, u64(extra.len()))
+    sizes.set_le(8, u64(encrypted.len()))
+    tags.add(sizes)
+    tags.finish()
+}
+
+/// `data` with zeros after it, to whole blocks of Poly1305.
+fn padded(data: Bytes) -> Bytes
+    ensures result.len() % 16 == 0
+{
+    data + bytes(-data.len() & 15)
+}
+
+/// `data`, mixed with the cipher's stream from block `first` on. The same again
+/// undoes it.
+fn mixed(key: Secret<Bytes>, nonce: Bytes, first: Int, data: Secret<Bytes>) -> Secret<Bytes>
+    requires key.len() == KEY && nonce.len() == NONCE && first >= 0
+    ensures result.len() == data.len()
+{
+    let blocks = (data.len() + BLOCK - 1) / BLOCK
+    var out = data + bytes(blocks * BLOCK - data.len())
+    for i in 0..blocks {
+        out = with_block(out, i * BLOCK, key, nonce, u32(first + i))
+    }
+    out.slice(start: 0, end: data.len())
+}
+
+/// `out` with the 64 bytes from `at` mixed with a block of the stream.
+fn with_block(own out: Secret<Bytes>, at: Int, key: Secret<Bytes>, nonce: Bytes, counter: U32) -> Secret<Bytes>
+    requires at >= 0 && at + BLOCK <= out.len() && key.len() == KEY && nonce.len() == NONCE
+    ensures result.len() == old(out.len())
+{
+    let k0 = key.u32_le(0); let k1 = key.u32_le(4); let k2 = key.u32_le(8); let k3 = key.u32_le(12)
+    let k4 = key.u32_le(16); let k5 = key.u32_le(20); let k6 = key.u32_le(24); let k7 = key.u32_le(28)
+    let n0 = nonce.u32_le(0); let n1 = nonce.u32_le(4); let n2 = nonce.u32_le(8)
+    // Four rows of four numbers.
+    var x0 = secret(FIRST); var x1 = secret(SECOND); var x2 = secret(THIRD); var x3 = secret(FOURTH)
+    var x4 = k0; var x5 = k1; var x6 = k2; var x7 = k3
+    var x8 = k4; var x9 = k5; var x10 = k6; var x11 = k7
+    var x12 = secret(counter); var x13 = secret(n0); var x14 = secret(n1); var x15 = secret(n2)
+    for _ in 0..10 {
+        // Mix each column.
+        x0 = x0.wrapping_add(x4); x12 = left(x12 ^ x0, 16); x8 = x8.wrapping_add(x12); x4 = left(x4 ^ x8, 12)
+        x0 = x0.wrapping_add(x4); x12 = left(x12 ^ x0, 8); x8 = x8.wrapping_add(x12); x4 = left(x4 ^ x8, 7)
+        x1 = x1.wrapping_add(x5); x13 = left(x13 ^ x1, 16); x9 = x9.wrapping_add(x13); x5 = left(x5 ^ x9, 12)
+        x1 = x1.wrapping_add(x5); x13 = left(x13 ^ x1, 8); x9 = x9.wrapping_add(x13); x5 = left(x5 ^ x9, 7)
+        x2 = x2.wrapping_add(x6); x14 = left(x14 ^ x2, 16); x10 = x10.wrapping_add(x14); x6 = left(x6 ^ x10, 12)
+        x2 = x2.wrapping_add(x6); x14 = left(x14 ^ x2, 8); x10 = x10.wrapping_add(x14); x6 = left(x6 ^ x10, 7)
+        x3 = x3.wrapping_add(x7); x15 = left(x15 ^ x3, 16); x11 = x11.wrapping_add(x15); x7 = left(x7 ^ x11, 12)
+        x3 = x3.wrapping_add(x7); x15 = left(x15 ^ x3, 8); x11 = x11.wrapping_add(x15); x7 = left(x7 ^ x11, 7)
+        // Then the diagonals.
+        x0 = x0.wrapping_add(x5); x15 = left(x15 ^ x0, 16); x10 = x10.wrapping_add(x15); x5 = left(x5 ^ x10, 12)
+        x0 = x0.wrapping_add(x5); x15 = left(x15 ^ x0, 8); x10 = x10.wrapping_add(x15); x5 = left(x5 ^ x10, 7)
+        x1 = x1.wrapping_add(x6); x12 = left(x12 ^ x1, 16); x11 = x11.wrapping_add(x12); x6 = left(x6 ^ x11, 12)
+        x1 = x1.wrapping_add(x6); x12 = left(x12 ^ x1, 8); x11 = x11.wrapping_add(x12); x6 = left(x6 ^ x11, 7)
+        x2 = x2.wrapping_add(x7); x13 = left(x13 ^ x2, 16); x8 = x8.wrapping_add(x13); x7 = left(x7 ^ x8, 12)
+        x2 = x2.wrapping_add(x7); x13 = left(x13 ^ x2, 8); x8 = x8.wrapping_add(x13); x7 = left(x7 ^ x8, 7)
+        x3 = x3.wrapping_add(x4); x14 = left(x14 ^ x3, 16); x9 = x9.wrapping_add(x14); x4 = left(x4 ^ x9, 12)
+        x3 = x3.wrapping_add(x4); x14 = left(x14 ^ x3, 8); x9 = x9.wrapping_add(x14); x4 = left(x4 ^ x9, 7)
+    }
+    out.set_le(at + 0, out.u32_le(at + 0) ^ x0.wrapping_add(FIRST))
+    out.set_le(at + 4, out.u32_le(at + 4) ^ x1.wrapping_add(SECOND))
+    out.set_le(at + 8, out.u32_le(at + 8) ^ x2.wrapping_add(THIRD))
+    out.set_le(at + 12, out.u32_le(at + 12) ^ x3.wrapping_add(FOURTH))
+    out.set_le(at + 16, out.u32_le(at + 16) ^ x4.wrapping_add(k0))
+    out.set_le(at + 20, out.u32_le(at + 20) ^ x5.wrapping_add(k1))
+    out.set_le(at + 24, out.u32_le(at + 24) ^ x6.wrapping_add(k2))
+    out.set_le(at + 28, out.u32_le(at + 28) ^ x7.wrapping_add(k3))
+    out.set_le(at + 32, out.u32_le(at + 32) ^ x8.wrapping_add(k4))
+    out.set_le(at + 36, out.u32_le(at + 36) ^ x9.wrapping_add(k5))
+    out.set_le(at + 40, out.u32_le(at + 40) ^ x10.wrapping_add(k6))
+    out.set_le(at + 44, out.u32_le(at + 44) ^ x11.wrapping_add(k7))
+    out.set_le(at + 48, out.u32_le(at + 48) ^ x12.wrapping_add(counter))
+    out.set_le(at + 52, out.u32_le(at + 52) ^ x13.wrapping_add(n0))
+    out.set_le(at + 56, out.u32_le(at + 56) ^ x14.wrapping_add(n1))
+    out.set_le(at + 60, out.u32_le(at + 60) ^ x15.wrapping_add(n2))
+    out
+}
+
+/// `x` with its bits turned left by `n`.
+fn left(x: Secret<U32>, n: Int) -> Secret<U32>
+    requires n > 0 && n < 32
+{
+    x << n | x >> (32 - n)
+}
+
+test "the example of RFC 8439, section 2.8.2" {
+    var key = bytes(0)
+    for i in 0x80..0xa0 {
+        key.push(u8(i))
+    }
+    let cipher = ChaCha20Poly1305(secret(key))
+    let nonce = bytes([7, 0, 0, 0, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47])
+    let extra = bytes([0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7])
+    let text = bytes("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.")
+    let sealed = cipher.seal(nonce, extra, secret(text))
+    assert_eq(sealed.hex(), "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6" +
+        "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58" +
+        "fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691")
+    let opened = cipher.open(nonce, extra, sealed)
+    assert_eq(opened.map(fn(data) { data.reveal() }), Some(text))
+}
+
+test "nothing opens that is not as it was" {
+    let cipher = ChaCha20Poly1305(secret(bytes(32)))
+    let nonce = bytes(12)
+    let sealed = cipher.seal(nonce, extra: bytes("a"), data: secret(bytes("some text")))
+    let is_open = fn(number: Bytes, extra: Bytes, whole: Bytes) { cipher.open(nonce: number, extra, sealed: whole) is Some(_) }
+    assert(is_open(nonce, bytes("a"), sealed), "as it was")
+    assert(!is_open(nonce, bytes("b"), sealed), "other extra data")
+    assert(!is_open(bytes("another one!"), bytes("a"), sealed), "another nonce")
+    assert(!is_open(nonce, bytes("a"), sealed[0..15]), "too short for a tag")
+    for i in 0..sealed.len() {
+        var other = bytes(sealed)
+        other[i] ^= 0x10
+        assert(!is_open(nonce, bytes("a"), other), "byte {i} is another")
+    }
+}

@@ -1,0 +1,161 @@
+// Poly1305, a tag for a message that only one who has the key can make, from
+// RFC 8439, section 2.5. It is a polynomial with the message's blocks for its
+// numbers, at the point `r`, modulo the prime 2^130 - 5, plus `s`. The key is
+// `r` and `s`, and must be used for one message only.
+//
+// A number modulo the prime is five parts of 26 bits, so products and their
+// sums fit in 64 bits.
+use @/hex/unhex
+
+const BLOCK = 16
+const MASK = u64(0x03ff_ffff)
+
+/// Five parts of 26 bits, the lowest first. They can have a few bits more.
+record Number {
+    a: Secret<U64>
+    b: Secret<U64>
+    c: Secret<U64>
+    d: Secret<U64>
+    e: Secret<U64>
+}
+
+pub class Poly1305 {
+    r: Number
+    s: Secret<Bytes>
+    /// The polynomial of the blocks so far.
+    var sum: Number
+}
+
+pub fn Poly1305.new(key: Secret<Bytes>) -> Poly1305
+    requires key.len() == 32
+{
+    // The standard has some bits of `r` be 0.
+    var r = key.slice(start: 0, end: 16)
+    for i in [3, 7, 11, 15] {
+        r[i] &= 0x0f
+    }
+    for i in [4, 8, 12] {
+        r[i] &= 0xfc
+    }
+    let zero: Secret<U64> = secret(0)
+    Poly1305 {
+        r: Number.read(r, 0, top: 0),
+        s: key.slice(start: 16, end: 32),
+        sum: Number { a: zero, b: zero, c: zero, d: zero, e: zero },
+    }
+}
+
+/// The number in the 16 bytes at `at`, and `top` times 2^128.
+fn Number.read(data: Secret<Bytes>, at: Int, top: U64) -> Number
+    requires at >= 0 && at + BLOCK <= data.len()
+{
+    let low = data.u64_le(at)
+    let high = data.u64_le(at + 8)
+    Number {
+        a: low & MASK,
+        b: low >> 26 & MASK,
+        c: (low >> 52 | high << 12) & MASK,
+        d: high >> 14 & MASK,
+        e: high >> 40 | top << 24,
+    }
+}
+
+/// Go on with `data`, whole blocks.
+pub fn Poly1305.add(self, data: Bytes) -> Nil
+    requires data.len() % BLOCK == 0
+{
+    let blocks = secret(data)
+    for i in 0..data.len() / BLOCK {
+        self.sum = self.sum.plus(Number.read(blocks, i * BLOCK, top: 1)).times(self.r)
+    }
+}
+
+fn Number.plus(self, other: Number) -> Number {
+    Number {
+        a: self.a.wrapping_add(other.a),
+        b: self.b.wrapping_add(other.b),
+        c: self.c.wrapping_add(other.c),
+        d: self.d.wrapping_add(other.d),
+        e: self.e.wrapping_add(other.e),
+    }
+}
+
+/// The product. What is over 2^130 counts 5 times at the bottom.
+fn Number.times(self, by: Number) -> Number {
+    let a = self.a; let b = self.b; let c = self.c; let d = self.d; let e = self.e
+    let r0 = by.a; let r1 = by.b; let r2 = by.c; let r3 = by.d; let r4 = by.e
+    let s1 = r1.wrapping_mul(5); let s2 = r2.wrapping_mul(5); let s3 = r3.wrapping_mul(5); let s4 = r4.wrapping_mul(5)
+    Number {
+        a: a.wrapping_mul(r0).wrapping_add(b.wrapping_mul(s4)).wrapping_add(c.wrapping_mul(s3)).wrapping_add(d.wrapping_mul(s2)).wrapping_add(e.wrapping_mul(s1)),
+        b: a.wrapping_mul(r1).wrapping_add(b.wrapping_mul(r0)).wrapping_add(c.wrapping_mul(s4)).wrapping_add(d.wrapping_mul(s3)).wrapping_add(e.wrapping_mul(s2)),
+        c: a.wrapping_mul(r2).wrapping_add(b.wrapping_mul(r1)).wrapping_add(c.wrapping_mul(r0)).wrapping_add(d.wrapping_mul(s4)).wrapping_add(e.wrapping_mul(s3)),
+        d: a.wrapping_mul(r3).wrapping_add(b.wrapping_mul(r2)).wrapping_add(c.wrapping_mul(r1)).wrapping_add(d.wrapping_mul(r0)).wrapping_add(e.wrapping_mul(s4)),
+        e: a.wrapping_mul(r4).wrapping_add(b.wrapping_mul(r3)).wrapping_add(c.wrapping_mul(r2)).wrapping_add(d.wrapping_mul(r1)).wrapping_add(e.wrapping_mul(r0)),
+    }.carried()
+}
+
+/// The same number, with what each part has over 26 bits in the next one, and
+/// at most a bit left over in `b`.
+fn Number.carried(self) -> Number {
+    let b = self.b.wrapping_add(self.a >> 26)
+    let c = self.c.wrapping_add(b >> 26)
+    let d = self.d.wrapping_add(c >> 26)
+    let e = self.e.wrapping_add(d >> 26)
+    let a = (self.a & MASK).wrapping_add((e >> 26).wrapping_mul(5))
+    Number { a: a & MASK, b: (b & MASK).wrapping_add(a >> 26), c: c & MASK, d: d & MASK, e: e & MASK }
+}
+
+/// The tag of all that was added: 16 bytes.
+pub fn Poly1305.finish(self) -> Secret<Bytes>
+    ensures result.len() == 16
+{
+    let sum = self.sum.carried().carried()
+    // The sum less the prime, if there is that much: 5 more, less 2^130.
+    let less = sum.plus(Number { a: secret(5), b: secret(0), c: secret(0), d: secret(0), e: secret(0) })
+    let b = less.b.wrapping_add(less.a >> 26)
+    let c = less.c.wrapping_add(b >> 26)
+    let d = less.d.wrapping_add(c >> 26)
+    let e = less.e.wrapping_add(d >> 26)
+    let is_less = (e >> 26).equals(0)
+    let left = is_less.pick(yes: sum, no: Number { a: less.a & MASK, b: b & MASK, c: c & MASK, d: d & MASK, e: e & MASK })
+    // Plus `s`, modulo 2^128, 32 bits at a time.
+    let words = [
+        left.a | left.b << 26,
+        left.b >> 6 | left.c << 20,
+        left.c >> 12 | left.d << 14,
+        left.d >> 18 | left.e << 8,
+    ]
+    var tag = secret(bytes(16))
+    var carry: Secret<U64> = secret(0)
+    for (i, word) in words.iter().enumerate() {
+        carry = (word & 0xffff_ffff).wrapping_add(u64(self.s.u32_le(4 * i))).wrapping_add(carry >> 32)
+        tag.set_le(4 * i, carry.low_u32())
+    }
+    tag
+}
+
+/// The tag of `data` with a key given in hexadecimal, for tests.
+fn tag_of(r: Str, s: Str, data: Bytes) -> Str {
+    let tags = Poly1305(secret(unhex(r) + unhex(s)))
+    tags.add(data)
+    tags.finish().reveal().hex()
+}
+
+// RFC 8439, appendix A.3: sums at the edges of the prime, where carries are
+// easy to get wrong.
+test "sums close to the prime" {
+    let ones = bytes([0xff].repeat(16))
+    let of = fn(first: U8) {
+        var block = bytes(16)
+        block[0] = first
+        block
+    }
+    let zeros = "00000000000000000000000000000000"
+    let two = "02000000000000000000000000000000"
+    assert_eq(tag_of(r: two, s: zeros, data: ones), "03000000000000000000000000000000")
+    assert_eq(tag_of(r: two, s: "ffffffffffffffffffffffffffffffff", data: of(2)), "03000000000000000000000000000000")
+    let one = "01000000000000000000000000000000"
+    assert_eq(tag_of(r: one, s: zeros, data: ones + bytes([0xf0]) + bytes([0xff].repeat(15)) + of(0x11)), "05000000000000000000000000000000")
+    assert_eq(tag_of(r: one, s: zeros, data: ones + bytes([0xfb]) + bytes([0xfe].repeat(15)) + bytes([1].repeat(16))), zeros)
+    assert_eq(tag_of(r: two, s: zeros, data: bytes([0xfd]) + bytes([0xff].repeat(15))), "faffffffffffffffffffffffffffffff")
+}

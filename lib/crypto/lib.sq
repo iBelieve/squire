@@ -1,0 +1,30 @@
+// The cryptography with secret keys that TLS and others are made of.
+//
+// Ciphers, for messages between two that have the same key. Each also protects
+// a message from changes, and something `extra` that is sent beside it, open to
+// all:
+//
+//     let cipher = ChaCha20Poly1305(key)
+//     let sealed = cipher.seal(nonce, extra, data: secret(bytes("hello")))
+//     cipher.open(nonce, extra, sealed)          // Some, unless anything differs
+//
+// `sealed` is as long as the data and `TAG` bytes more. The nonce, of `NONCE`
+// bytes, is no secret, but a key must never seal two messages with the same
+// one: that would show both.
+//
+// Curves, for two who never met to make a secret that only they know. Each
+// makes a private key at random, and sends the other its public key:
+//
+//     let private = secret(random(32))
+//     x25519_public_key(private)                 // for the other
+//     x25519_shared(private, public: theirs)     // the same for both
+//
+// What they share is no good key by itself: hash it first, as TLS does.
+//
+// The time all of these take shows how long a message is, and nothing of keys
+// or of what a message says: they work on `Secret`s, and `squire test --timing`
+// checks what the compiler makes of that.
+pub use @/chacha20/ChaCha20Poly1305
+pub use @/sealed/{NONCE, TAG}
+pub use @/x25519/{x25519_public_key, x25519_shared}
+pub use @/p256/{p256_public_key, p256_shared}

@@ -109,9 +109,9 @@ fn parts<D: Disk>(store: Store<D>, saved: Saved) -> Stream<Bytes, Str> {
     while at < saved.size {
         // The store can change between two parts, so it is found each time.
         let part = store.volume.read(find(store, saved)?, start: at, count: PART)?
-        hasher.add(part)
+        hasher.add(secret(part))
         at += part.len()
-        if at == saved.size && hasher.finish().hex() != saved.hash {
+        if at == saved.size && hasher.finish().reveal().hex() != saved.hash {
             corrupt()?
         }
         yield part
@@ -165,7 +165,7 @@ pub fn Draft.add<D: Disk>(self, store: Store<D>, data: Bytes) -> Result<Nil, Str
         }
         Ok(nil)
     })?
-    self.hasher.add(data)
+    self.hasher.add(secret(data))
     self.size += data.len()
     Ok(nil)
 }
@@ -173,7 +173,7 @@ pub fn Draft.add<D: Disk>(self, store: Store<D>, data: Bytes) -> Result<Nil, Str
 /// Make it, of which there is some, a blob, unless that is there already, and
 /// count one more use of that: a change.
 pub fn Draft.keep<D: Disk>(self, store: Store<D>) -> Result<Saved, Str> {
-    let saved = Saved { hash: Hash(self.hasher.finish().hex()), size: self.size }
+    let saved = Saved { hash: Hash(self.hasher.finish().reveal().hex()), size: self.size }
     if store.find(path_of(saved))? is Some(_) {
         store.volume.remove(store.inode(TMP)?, self.name)?
         keep_again(store, saved)?

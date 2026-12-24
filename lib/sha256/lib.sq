@@ -5,8 +5,11 @@
 // or of data that comes in parts:
 //
 //     let hasher = Hasher()
-//     hasher.add(part)
-//     hasher.finish()
+//     hasher.add(secret(part))
+//     hasher.finish().reveal()
+//
+// The time it takes shows how much data it hashes, and nothing of what is in
+// it (`Secret`), so a key can be part of it.
 
 /// The round constants: the first 32 bits of the fractions of the cube roots
 /// of the first 64 primes.
@@ -32,8 +35,8 @@ pub fn sha256(data: Bytes) -> Bytes
     ensures result.len() == 32
 {
     let hasher = Hasher()
-    hasher.add(data)
-    hasher.finish()
+    hasher.add(secret(data))
+    hasher.finish().reveal()
 }
 
 /// The hash of data that comes in parts.
@@ -42,41 +45,39 @@ pub class Hasher {
     /// the fractions of the square roots of the first 8 primes.
     var state: State,
     /// What came after the last whole block.
-    var rest: Bytes,
+    var rest: Secret<Bytes>,
     /// How many bytes came in all.
     var length: Int,
     invariant rest.len() < BLOCK
 }
 
-record State be {
-    a: U32 at 0,
-    b: U32 at 4,
-    c: U32 at 8,
-    d: U32 at 12,
-    e: U32 at 16,
-    f: U32 at 20,
-    g: U32 at 24,
-    h: U32 at 28,
+record State {
+    a: Secret<U32>,
+    b: Secret<U32>,
+    c: Secret<U32>,
+    d: Secret<U32>,
+    e: Secret<U32>,
+    f: Secret<U32>,
+    g: Secret<U32>,
+    h: Secret<U32>,
 }
-
-record Length be { bits: U64 at 0 }
 
 pub fn Hasher.new() -> Hasher {
     let start = State {
-        a: 0x6a09_e667,
-        b: 0xbb67_ae85,
-        c: 0x3c6e_f372,
-        d: 0xa54f_f53a,
-        e: 0x510e_527f,
-        f: 0x9b05_688c,
-        g: 0x1f83_d9ab,
-        h: 0x5be0_cd19,
+        a: secret(0x6a09_e667),
+        b: secret(0xbb67_ae85),
+        c: secret(0x3c6e_f372),
+        d: secret(0xa54f_f53a),
+        e: secret(0x510e_527f),
+        f: secret(0x9b05_688c),
+        g: secret(0x1f83_d9ab),
+        h: secret(0x5be0_cd19),
     }
-    Hasher { state: start, rest: bytes(0), length: 0 }
+    Hasher { state: start, rest: secret(bytes(0)), length: 0 }
 }
 
 /// Hash `data` too, after what came before.
-pub fn Hasher.add(self, data: Bytes) {
+pub fn Hasher.add(self, data: Secret<Bytes>) {
     self.length += data.len()
     var at = 0
     if self.rest.len() > 0 {
@@ -85,7 +86,7 @@ pub fn Hasher.add(self, data: Bytes) {
         if self.rest.len() < BLOCK {
             return
         }
-        self.block(replace(self.rest, bytes(0)), 0)
+        self.block(replace(self.rest, secret(bytes(0))), 0)
     }
     while at + BLOCK <= data.len() {
         self.block(data, at)
@@ -95,23 +96,28 @@ pub fn Hasher.add(self, data: Bytes) {
 }
 
 /// The hash of all that was added: 32 bytes.
-pub fn Hasher.finish(self) -> Bytes
+pub fn Hasher.finish(self) -> Secret<Bytes>
     ensures result.len() == 32
 {
     // A bit that is 1, zeros, and the length in bits end the last block.
     let zeros = (2 * BLOCK - 9 - self.rest.len()) % BLOCK
     var end = bytes(1 + zeros + 8)
     end[0] = 0x80
-    Length { bits: u64(self.length * 8) }.write_to(end, 1 + zeros)
-    self.add(end)
-    self.state.to_bytes()
+    end.set_be(1 + zeros, u64(self.length * 8))
+    self.add(secret(end))
+    let state = self.state
+    var made = secret(bytes(32))
+    for (i, word) in [state.a, state.b, state.c, state.d, state.e, state.f, state.g, state.h].iter().enumerate() {
+        made.set_be(4 * i, word)
+    }
+    made
 }
 
 /// Hash the block at `at` in `data`.
 ///
 /// The words and the state are in variables, not in lists, for speed: this
 /// is nearly all arithmetic, and reaching a list's item takes longer.
-fn Hasher.block(self, data: Bytes, at: Int) -> Nil
+fn Hasher.block(self, data: Secret<Bytes>, at: Int) -> Nil
     requires at >= 0 && at + BLOCK <= data.len()
 {
     // The last 16 words: the block's at first.
@@ -174,24 +180,24 @@ fn Hasher.block(self, data: Bytes, at: Int) -> Nil
 // The standard's functions of one word: its large sigmas, for a round, and
 // its small ones, for the next words.
 
-fn big_0(x: U32) -> U32 {
+fn big_0(x: Secret<U32>) -> Secret<U32> {
     right(x, 2) ^ right(x, 13) ^ right(x, 22)
 }
 
-fn big_1(x: U32) -> U32 {
+fn big_1(x: Secret<U32>) -> Secret<U32> {
     right(x, 6) ^ right(x, 11) ^ right(x, 25)
 }
 
-fn small_0(x: U32) -> U32 {
+fn small_0(x: Secret<U32>) -> Secret<U32> {
     right(x, 7) ^ right(x, 18) ^ (x >> 3)
 }
 
-fn small_1(x: U32) -> U32 {
+fn small_1(x: Secret<U32>) -> Secret<U32> {
     right(x, 17) ^ right(x, 19) ^ (x >> 10)
 }
 
 /// `x` with its bits turned right by `n`.
-fn right(x: U32, n: Int) -> U32 {
+fn right(x: Secret<U32>, n: Int) -> Secret<U32> {
     (x >> n) | (x << (32 - n))
 }
 
@@ -210,9 +216,9 @@ test "parts of any size give the hash of the whole" {
         var at = 0
         while at < data.len() {
             let end = min(at + size, data.len())
-            hasher.add(data[at..end])
+            hasher.add(secret(data[at..end]))
             at = end
         }
-        assert_eq(hasher.finish().hex(), sha256(data).hex())
+        assert_eq(hasher.finish().reveal().hex(), sha256(data).hex())
     }
 }

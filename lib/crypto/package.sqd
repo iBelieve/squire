@@ -1,0 +1,2 @@
+// Ciphers and shared secrets: see lib.sq.
+package: "squire:crypto@0.1.0"

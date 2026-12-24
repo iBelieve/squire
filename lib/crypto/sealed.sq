@@ -1,0 +1,16 @@
+// What the ciphers have in common.
+
+/// How many bytes a nonce has.
+pub const NONCE = 12
+
+/// How many bytes more than its data a sealed message has: a tag, which only
+/// one who has the key can make.
+pub const TAG = 16
+
+/// Whether two tags are the same, which takes the same time wherever they
+/// differ: it would help who tries many.
+pub fn is_same(made: Secret<Bytes>, given: Bytes) -> Bool
+    requires made.len() == TAG && given.len() == TAG
+{
+    ((made.u64_le(0) ^ given.u64_le(0)) | (made.u64_le(8) ^ given.u64_le(8))).equals(0).reveal()
+}
