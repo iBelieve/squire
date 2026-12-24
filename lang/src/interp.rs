@@ -8,7 +8,7 @@
 
 use crate::ast::{
     Arm, At, BinOp, Block, Callee, Contract, Expr, FieldsPattern, Filled, FnDef, Form, Holds, MAX_SHOWN,
-    Maker, Pattern, Piece, Share, Stmt, StmtKind, Target, TypeBody, UnOp, resource_args,
+    Maker, Pattern, Piece, Share, Stmt, StmtKind, Target, TypeBody, UnOp, param_bit, resource_args,
 };
 use crate::builtins;
 use crate::check::{EQ, is_self};
@@ -256,6 +256,7 @@ struct TraitDefaults {
 
 mod lend;
 use lend::Lent;
+pub(crate) use lend::Made;
 
 /// The interpreter. A clone runs the same program: they share its
 /// [`State`]. A Stream's writer keeps one, as it runs between the calls
@@ -284,10 +285,8 @@ impl std::ops::Deref for Interp {
 /// The arguments of a call.
 struct Passed {
     values: Vec<Value>,
-    /// The resources made just to be lent, to drop after the call.
-    temps: Vec<Value>,
-    /// Those lent from where they stay.
-    lent: Lent,
+    /// What the call uses, or what uses the Iter it gives.
+    made: Made,
 }
 
 /// What changes as a program runs.
@@ -1160,6 +1159,15 @@ impl Interp {
         }
     }
 
+    /// The code that gave `result` was the last to use what `made` keeps:
+    /// what waited for that drops, then what was made just for it.
+    fn done_with(&self, made: Made, result: Eval) -> Eval {
+        match self.give_back(made.lent, result) {
+            Ok(value) => self.drop_all(made.temps).map(|()| value),
+            Err(flow) => Err(self.abandon(flow, made.temps)),
+        }
+    }
+
     /// [`Self::abandon`], for a call that was lent `lent` so far.
     fn abandon_lent(&self, lent: Lent, flow: Flow, taken: Vec<Value>) -> Flow {
         match self.give_back(lent, Err(flow)) {
@@ -1171,12 +1179,14 @@ impl Interp {
     /// `expr`'s value, moved out of the variable that holds it if it is a
     /// resource: the variable will not be read again (the checker made
     /// sure), and is not dropped when its scope ends. If it is a field of
-    /// the variable, what else that holds still is.
+    /// the variable, what else that holds still is. An Iter that lends its
+    /// items yields what is lent to it, which stays where it is.
     async fn take(&self, expr: &At<Expr>, env: &Option<Env>) -> Eval {
         if let Expr::Field(..) = expr.node {
             let value = self.expr(expr, env).await?;
             if value.holds_resource()
                 && let Some((name, path)) = field_path(expr)
+                && !is_lent(name, env)
             {
                 change_local(name, env, |slot| *slot = without(slot, &path));
             }
@@ -1185,10 +1195,11 @@ impl Interp {
         let Expr::Var(name) = &expr.node else {
             return self.expr(expr, env).await;
         };
+        let lent = is_lent(name, env);
         let mut scope = env.as_deref();
         while let Some(s) = scope {
             if let Some((_, slot)) = s.vars.borrow_mut().iter_mut().find(|(n, _)| n == name) {
-                return Ok(if slot.holds_resource() {
+                return Ok(if slot.holds_resource() && !lent {
                     std::mem::replace(slot, Value::Nil)
                 } else {
                     self.shared(expr, slot.clone())?
@@ -1241,6 +1252,13 @@ impl Interp {
             } else if value.holds_resource() {
                 lent.join(self.lend(&value));
             }
+            // What was made for an Iter lasts as long as this call uses it.
+            if let Value::Iter(it) = &value {
+                let made = it.made.take();
+                taken.extend(made.temps.iter().cloned());
+                temps.extend(made.temps);
+                lent.join(made.lent);
+            }
             values.push(value);
         }
         for (i, steps) in changing {
@@ -1249,15 +1267,20 @@ impl Interp {
                 Err(flow) => return Err(self.abandon_lent(lent, flow, taken)),
             };
         }
-        Ok(Passed { values, temps, lent })
+        Ok(Passed {
+            values,
+            made: Made { temps, lent },
+        })
     }
 
-    /// What a call was given, once it gave `result`: what waited for it
-    /// drops, then what was made just to be lent to it.
-    fn after(&self, lent: Lent, temps: Vec<Value>, result: Eval) -> Eval {
-        let value = self.give_back(lent, result)?;
-        self.drop_all(temps)?;
-        Ok(value)
+    /// A call gave `result`: it is done with what it was given, unless that
+    /// is an Iter, whose code runs as it is used.
+    fn after(&self, made: Made, result: Eval) -> Eval {
+        if let Ok(Value::Iter(it)) = &result {
+            *it.made.borrow_mut() = made;
+            return result;
+        }
+        self.done_with(made, result)
     }
 
     /// The item to change that `indexes` lead to from the list `root`
@@ -1476,7 +1499,8 @@ impl Interp {
                     Some((root, indexes)) => Box::pin(self.steps_to(root, &indexes, env)).await?,
                     None => (self.expr(list, env).await?, Vec::new()),
                 };
-                let index = self.expr(index, env).await?;
+                // A Map keeps its key.
+                let index = self.take(index, env).await?;
                 let mut value = self.take(value, env).await?;
                 let list = match steps.is_empty() {
                     true => list,
@@ -1575,8 +1599,11 @@ impl Interp {
         while let Some(item) = running.next(self).await {
             let item = item?;
             self.goes(expr, risk::IN);
-            // The round owns its item, unless it moves it on.
+            // The round owns its item, unless it moves it on, or is lent it.
             let scope = Scope::new(env.clone());
+            if it.lends {
+                scope.lent.borrow_mut().push(name.clone());
+            }
             scope.define(name, item);
             let scope = Some(scope);
             self.steps.set(self.steps.get() + 1);
@@ -1641,16 +1668,25 @@ impl Interp {
     /// returns.
     async fn generate(&self, f: Value, args: Vec<Value>, resources: u64) -> Eval {
         let value = self.apply_now(&f, args, resources).await?;
-        if let Value::Iter(inner) = value {
-            let mut inner = self.start_iter(&inner)?;
-            while let Some(item) = inner.next(self).await {
-                if let Err(flow) = self.yield_item(item?).await {
-                    inner.stop(self).await?;
-                    return match flow {
-                        Flow::Return(_) => Ok(Value::Nil),
-                        flow => Err(flow),
-                    };
-                }
+        let Value::Iter(inner) = value else {
+            return Ok(Value::Nil);
+        };
+        let made = inner.made.take();
+        let result = self.hand_on(&inner).await;
+        self.done_with(made, result)
+    }
+
+    /// Yield the items of the Iter `it` as those of the one whose function is
+    /// running.
+    async fn hand_on(&self, it: &IterCall) -> Eval {
+        let mut inner = self.start_iter(it)?;
+        while let Some(item) = inner.next(self).await {
+            if let Err(flow) = self.yield_item(item?).await {
+                inner.stop(self).await?;
+                return match flow {
+                    Flow::Return(_) => Ok(Value::Nil),
+                    flow => Err(flow),
+                };
             }
         }
         Ok(Value::Nil)
@@ -2073,7 +2109,8 @@ impl Interp {
                         let len = list.borrow().len();
                         self.charge(len)?;
                         let walking = self.walk(list);
-                        let items = (0..len).map(|i| walking.item(i));
+                        let backwards = **name == *crate::rules::BACKWARDS;
+                        let items = (0..len).map(|i| walking.item(if backwards { len - 1 - i } else { i }));
                         let result = self.rounds(expr, name, items, body, env).await;
                         drop(walking);
                         self.give_back(Lent::default(), result)
@@ -2093,7 +2130,11 @@ impl Interp {
                         self.rounds(expr, name, s.chars().map(Value::Char), body, env)
                             .await
                     }
-                    Value::Iter(it) => return self.for_iter(expr, name, &it, body, env).await,
+                    Value::Iter(it) => {
+                        let made = it.made.take();
+                        let result = self.for_iter(expr, name, &it, body, env).await;
+                        return self.done_with(made, result);
+                    }
                     _ => return self.fail("cannot loop over that".into()),
                 };
                 let temp = temp.into_iter().collect();
@@ -2199,7 +2240,7 @@ impl Interp {
                             Some(index) => Ok(Value::Int(index)),
                             None => self.fail("not a case".into()),
                         };
-                        self.after(passed.lent, passed.temps, value)?
+                        self.after(passed.made, value)?
                     }
                     Callee::Method(f) | Callee::Static(f) => {
                         self.call_global(f, &all, resources, env).await?
@@ -2207,7 +2248,7 @@ impl Interp {
                     Callee::Builtin => {
                         let passed = self.args_for(&all, |i| builtins::owns(name, i), env).await?;
                         let value = self.call_builtin(name, passed.values).await;
-                        self.after(passed.lent, passed.temps, value)?
+                        self.after(passed.made, value)?
                     }
                     // A trait's method: the one of the type the receiver
                     // has, now. Trait methods lend all their parameters.
@@ -2221,7 +2262,7 @@ impl Interp {
                             Some(f) => self.apply(&f, passed.values, 0).await,
                             None => return self.fail(format!("no method {method}")),
                         };
-                        self.after(passed.lent, passed.temps, value)?
+                        self.after(passed.made, value)?
                     }
                 }
             }
@@ -2519,7 +2560,7 @@ impl Interp {
                 };
                 let passed = self.args_for(args, owns, env).await?;
                 let value = self.call_builtin(name, passed.values).await;
-                self.after(passed.lent, passed.temps, value)
+                self.after(passed.made, value)
             }
         })
     }
@@ -2654,7 +2695,7 @@ impl Interp {
             .args_for(args, |i| params.get(i).is_some_and(|p| p.own), env)
             .await?;
         let value = self.apply(f, passed.values, resources).await;
-        self.after(passed.lent, passed.temps, value)
+        self.after(passed.made, value)
     }
 
     /// Drop each of `values`, the last first.
@@ -2763,9 +2804,15 @@ impl Interp {
         if let Value::Fn(closure) = f
             && makes_iter(&closure.def)
         {
+            let lends = closure.def.lends(
+                |i| param_bit(i as usize) & resources != 0,
+                |i| matches!(&args[i], Value::Iter(it) if it.lends),
+            );
             return Ok(Value::Iter(Rc::new(IterCall {
+                lends,
                 f: f.clone(),
                 args: RefCell::new(Some(args)),
+                made: RefCell::default(),
                 resources,
             })));
         }
@@ -3081,6 +3128,18 @@ fn field_path(expr: &Expr) -> Option<(&str, Vec<&str>)> {
     }
 }
 
+/// Whether the local variable `name` in `env` only borrows what it holds.
+fn is_lent(name: &str, env: &Option<Env>) -> bool {
+    let mut scope = env.as_deref();
+    while let Some(s) = scope {
+        if s.vars.borrow().iter().any(|(n, _)| &**n == name) {
+            return s.lent.borrow().iter().any(|n| &**n == name);
+        }
+        scope = s.parent.as_deref();
+    }
+    false
+}
+
 /// Run `change` on the local variable `name` in `env`.
 fn change_local(name: &str, env: &Option<Env>, change: impl FnOnce(&mut Value)) {
     let mut scope = env.as_deref();
@@ -3206,7 +3265,7 @@ struct Open<'a> {
 }
 
 /// What a task keeps of the interpreter while it does not run: as it
-/// suspends, its own [`Interp::depth`] and [`Interp::line`] make way for the
+/// suspends, its own [`State::depth`] and [`State::line`] make way for the
 /// next task's.
 #[derive(Default)]
 struct Saved {

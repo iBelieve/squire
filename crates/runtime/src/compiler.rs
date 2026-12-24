@@ -17,7 +17,7 @@
 //!
 //! Components that the boot image carries precompiled
 //! ([`precompiled`](crate::precompiled)) are not compiled at all. What it
-//! compiles is kept in a [`cache`](crate::cache) for the rest of the boot,
+//! compiles is kept in a [`cache`] for the rest of the boot,
 //! and a swap updates the cache too. Once init names a store
 //! (`keep-compiled`), compiled code is also kept on disk, sealed, and
 //! looked up there before compiling: so a reboot skips compiling what was

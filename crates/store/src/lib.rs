@@ -387,14 +387,22 @@ impl Store {
 
     /// The contents of the file `path`: version `version`, or the newest.
     pub fn read(&mut self, zone: Zone, path: &str, version: Option<u32>) -> Result<Vec<u8>, String> {
-        self.with_file(zone, path, false, |s, file| {
-            let files = s.instance.squire_storage_files().file();
+        let Some(version) = version else {
+            return self.with_file(zone, path, false, |s, file| {
+                let files = s.instance.squire_storage_files().file();
+                let call = s
+                    .store
+                    .run_concurrent(async |store| match files.call_read(store, file).await? {
+                        Ok(stream) => streams::read(store, stream).await,
+                        Err(why) => Ok(Err(why)),
+                    });
+                flat(block_on(call).flatten())
+            });
+        };
+        self.with_history(zone, path, |s, history| {
+            let histories = s.instance.squire_storage_files().history();
             let call = s.store.run_concurrent(async |store| {
-                let stream = match version {
-                    Some(n) => files.call_read_version(store, file, n).await?,
-                    None => files.call_read(store, file).await?,
-                };
-                match stream {
+                match histories.call_read(store, history, version).await? {
                     Ok(stream) => streams::read(store, stream).await,
                     Err(why) => Ok(Err(why)),
                 }
@@ -413,18 +421,35 @@ impl Store {
 
     /// The versions of the file `path`, oldest first.
     pub fn versions(&mut self, zone: Zone, path: &str) -> Result<Vec<Version>, String> {
-        self.with_file(zone, path, false, |s, file| {
-            let files = s.instance.squire_storage_files().file();
-            flat(files.call_versions(&mut s.store, file))
+        self.with_history(zone, path, |s, history| {
+            let histories = s.instance.squire_storage_files().history();
+            flat(histories.call_versions(&mut s.store, history))
         })
     }
 
     /// Make version `version` of the file `path` its newest again. Returns
     /// the new version's number.
     pub fn revert(&mut self, zone: Zone, path: &str, version: u32) -> Result<u32, String> {
+        self.with_history(zone, path, |s, history| {
+            let histories = s.instance.squire_storage_files().history();
+            flat(histories.call_revert(&mut s.store, history, version))
+        })
+    }
+
+    /// Run `f` with the versions of the file `path` of `zone`.
+    fn with_history<T>(
+        &mut self,
+        zone: Zone,
+        path: &str,
+        f: impl FnOnce(&mut Store, ResourceAny) -> Result<T, String>,
+    ) -> Result<T, String> {
         self.with_file(zone, path, false, |s, file| {
             let files = s.instance.squire_storage_files().file();
-            flat(files.call_revert(&mut s.store, file, version))
+            let history = flat(files.call_history(&mut s.store, file))?;
+            let history = history.ok_or("the file keeps no versions")?;
+            let result = f(s, history);
+            s.drop(history)?;
+            result
         })
     }
 

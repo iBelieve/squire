@@ -70,14 +70,6 @@ pub enum Body {
 }
 
 impl Body {
-    /// What the case `name` holds, if this is an enum that has it.
-    pub fn case(&self, name: &str) -> Option<&Holds<Ty>> {
-        match self {
-            Body::Enum(cases) => Some(&cases.iter().find(|(c, _)| **c == *name)?.1),
-            Body::Record(_) | Body::Refined(_) => None,
-        }
-    }
-
     /// The types its fields or cases hold, in order.
     pub fn types(&self) -> impl Iterator<Item = &Ty> {
         let (fields, cases, refined) = match self {
@@ -581,7 +573,7 @@ pub fn mentions_iter(def: &FnDef) -> bool {
 }
 
 /// Add the type parameters that `ty` holds to `out`.
-fn params_in(ty: &Ty, out: &mut Vec<u32>) {
+pub(crate) fn params_in(ty: &Ty, out: &mut Vec<u32>) {
     match ty {
         Ty::Param(i) => out.push(*i),
         Ty::List(item) | Ty::Iter(item, _) => params_in(item, out),

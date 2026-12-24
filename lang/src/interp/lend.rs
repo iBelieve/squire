@@ -19,7 +19,16 @@ const WALKED: &str = "the list cannot change while a loop walks it";
 /// The resources, and lists of them, that something uses now: it counts
 /// each while it lasts.
 #[derive(Default)]
-pub(super) struct Lent(Vec<Value>);
+pub struct Lent(Vec<Value>);
+
+/// What a call uses, or an Iter's code, until it is done.
+#[derive(Default)]
+pub struct Made {
+    /// The resources made just for it, to drop then.
+    pub(super) temps: Vec<Value>,
+    /// Those lent from where they stay.
+    pub(super) lent: Lent,
+}
 
 /// The count of how often `value`, a resource or a list of them, is lent.
 fn count(value: &Value) -> &std::cell::Cell<u32> {

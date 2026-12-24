@@ -89,8 +89,9 @@ fn fail_if(c: &mut Compiler, f: &mut FnGen, message: &str) {
 }
 
 /// `a op b` for two integers of type `width` (for a shift, `b` is of type
-/// `by`): leaves the result (an i64, or an i32 Bool for a comparison).
-pub fn binary(c: &mut Compiler, f: &mut FnGen, op: BinOp, width: Width, by: Width) -> Gen {
+/// `by`): leaves the result (an i64, or an i32 Bool for a comparison). A shift
+/// that is not `checked` is sure to be by fewer bits than there are.
+pub fn binary(c: &mut Compiler, f: &mut FnGen, op: BinOp, width: Width, by: Width, checked: bool) -> Gen {
     use BinOp::*;
     let unsigned64 = width == Width::U64;
     match op {
@@ -127,12 +128,46 @@ pub fn binary(c: &mut Compiler, f: &mut FnGen, op: BinOp, width: Width, by: Widt
                     return Ok(());
                 }
             }
+            if !checked {
+                shift_bits(f, op, width);
+                return Ok(());
+            }
             let func = shift(c, op, width, by)?;
             f.emit(I::Call(func));
         }
         Same | NotSame => return Err(format!("{op} is for objects, not integers")),
     }
     Ok(())
+}
+
+/// Emit `a op b`, of `+ - * / %`, where the prover found that it cannot
+/// fail.
+pub fn unchecked(f: &mut FnGen, op: BinOp, width: Width) {
+    // Of two numbers, as code put in place of a call can have, it is one: a
+    // shift by a number is far shorter.
+    if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
+        && let Some(b) = f.take_constant()
+    {
+        if let Some(a) = f.take_constant() {
+            f.emit(I::I64Const(match op {
+                BinOp::Add => a.wrapping_add(b),
+                BinOp::Sub => a.wrapping_sub(b),
+                _ => a.wrapping_mul(b),
+            }));
+            return;
+        }
+        f.emit(I::I64Const(b));
+    }
+    let unsigned64 = width == Width::U64;
+    f.emit(match op {
+        BinOp::Add => I::I64Add,
+        BinOp::Sub => I::I64Sub,
+        BinOp::Mul => I::I64Mul,
+        BinOp::Div if unsigned64 => I::I64DivU,
+        BinOp::Div => I::I64DivS,
+        BinOp::Rem if unsigned64 => I::I64RemU,
+        _ => I::I64RemS,
+    });
 }
 
 /// Emit checked `a op b` on two Ints right here, rather than as a call,
@@ -454,7 +489,12 @@ fn shift_bits(f: &mut FnGen, op: BinOp, width: Width) {
 }
 
 /// `-a`: only on signed types.
-pub fn negate(c: &mut Compiler, f: &mut FnGen, width: Width) -> Gen {
+pub fn negate(c: &mut Compiler, f: &mut FnGen, width: Width, checked: bool) -> Gen {
+    if !checked {
+        f.emit(I::I64Const(-1));
+        f.emit(I::I64Mul);
+        return Ok(());
+    }
     if width == Width::S64 {
         f.emit(I::Call(rt::func::neg));
         return Ok(());

@@ -1,7 +1,7 @@
 //! Values, and how they print.
 
 use crate::ast::{CaseName, FnDef};
-use crate::interp::{Env, Writer};
+use crate::interp::{Env, Made, Writer};
 use crate::package::{case_name, own_name};
 use crate::text;
 use crate::types::Width;
@@ -77,8 +77,13 @@ pub enum Value {
 pub struct IterCall {
     /// The type parameters (as bits) of `f` that stand for resources.
     pub resources: u64,
+    /// Whether something else owns its items, which it only lends.
+    pub lends: bool,
     pub f: Value,
     pub args: RefCell<Option<Vec<Value>>>,
+    /// The resources that the calls that made it use, until the loop or the
+    /// call that uses it takes them, to give up when it is done.
+    pub made: RefCell<Made>,
 }
 
 /// A record's or object's fields, named, in the order its type defines
@@ -904,10 +909,12 @@ pub fn hash_bytes(hash: u64, bytes: &[u8]) -> u64 {
 /// The hash of `value`, whose type has `Hash`: the same for equal
 /// values. `work` counts what it looked at.
 pub fn hash(value: &Value, work: &mut usize) -> Result<i64, String> {
-    hash_at(value, 0, 0, work).map(|hash| hash as i64)
+    hash_at(value, 0, 0, 0, work).map(|hash| hash as i64)
 }
 
-fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64, String> {
+/// `depth` and `lists` count as for [`equal_at`], so that a value with a hash
+/// is one that can be compared.
+fn hash_at(value: &Value, hash: u64, depth: u32, lists: u32, work: &mut usize) -> Result<u64, String> {
     *work += 1;
     if *work > MAX_COMPARE {
         return Err("this value is too big to hash".into());
@@ -918,7 +925,7 @@ fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64
     let mut each = |values: &mut dyn Iterator<Item = &Value>, hash| {
         let mut hash = hash;
         for value in values {
-            hash = hash_at(value, hash, depth + 1, work)?;
+            hash = hash_at(value, hash, depth + 1, lists, work)?;
         }
         Ok::<_, String>(hash)
     };
@@ -933,6 +940,23 @@ fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64
             hash_bytes(hash, s.as_bytes())
         }
         Value::Range(start, end) => hash_mix(hash_mix(hash, *start as u64), *end as u64),
+        Value::Bytes(bytes) => {
+            let bytes = bytes.borrow();
+            *work += bytes.len() / 16;
+            hash_bytes(hash, &bytes)
+        }
+        // How long it is, so that where one list ends and the next starts counts.
+        Value::List(list) => {
+            if lists > 16 {
+                return Err("this value is nested too deeply to hash".into());
+            }
+            let items = list.borrow();
+            let mut hash = hash_mix(hash, items.len() as u64);
+            for item in items.iter() {
+                hash = hash_at(item, hash, depth + 1, lists + 1, work)?;
+            }
+            hash
+        }
         Value::Tuple(tuple) => each(&mut tuple.parts.iter(), hash)?,
         Value::Record(record) => each(&mut record.fields.iter().map(|(_, value)| value), hash)?,
         // A case's own name stands for it.
@@ -948,8 +972,6 @@ fn hash_at(value: &Value, hash: u64, depth: u32, work: &mut usize) -> Result<u64
         | Value::Object(_)
         | Value::Iter(_)
         | Value::Writer(_)
-        | Value::List(_)
-        | Value::Bytes(_)
         | Value::U8x16(_)
         | Value::Mask16(_) => {
             return Err("this value cannot be hashed".into());
@@ -970,8 +992,8 @@ pub enum Floats {
 /// Which of two values of one type that has `Ord`, or is a Map's key, comes
 /// first: of records and tuples, by the first field or part that differs.
 /// None if that is a NaN, as [`Floats::Numbers`]. Cases go by name here and
-/// by place in compiled programs: only a Map orders them, and no program
-/// sees how. It adds the values and bytes it looked at
+/// by place in compiled programs, and lists and Bytes by whatever is quick:
+/// only a Map orders them, and no program sees how. It adds the values and bytes it looked at
 /// to `work`.
 pub fn compare(a: &Value, b: &Value, floats: Floats, work: &mut usize) -> Option<Ordering> {
     *work += 1;
@@ -998,6 +1020,19 @@ pub fn compare(a: &Value, b: &Value, floats: Floats, work: &mut usize) -> Option
         (Value::Str(a), Value::Str(b)) => {
             *work += a.len().min(b.len());
             Some(a.cmp(b))
+        }
+        (Value::Bytes(a), Value::Bytes(b)) => {
+            let (a, b) = (a.borrow(), b.borrow());
+            *work += a.len().min(b.len());
+            Some(a.cmp(&b))
+        }
+        // The shorter first, and then by the first item that differs.
+        (Value::List(a), Value::List(b)) => {
+            let (a, b) = (a.borrow(), b.borrow());
+            match a.len().cmp(&b.len()) {
+                Ordering::Equal => first(&mut a.iter().zip(b.iter())),
+                order => Some(order),
+            }
         }
         (Value::Tuple(a), Value::Tuple(b)) => first(&mut a.parts.iter().zip(&b.parts)),
         (Value::Record(a), Value::Record(b)) => {

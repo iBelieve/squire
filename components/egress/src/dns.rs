@@ -13,6 +13,13 @@ const TYPE_A: u16 = 1;
 const TYPE_CNAME: u16 = 5;
 const CLASS_IN: u16 = 1;
 
+/// The most bytes in a name's labels, with their lengths, and the most
+/// aliases on the way to an address. A reply can have 64 KiB, and its names
+/// can share their bytes: without limits a small reply would take far more
+/// memory than it has bytes.
+const MAX_NAME: usize = 254;
+const MAX_ALIASES: usize = 16;
+
 /// The reply's answer: the addresses, and how long they may be kept.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Answer {
@@ -74,6 +81,7 @@ impl Reader<'_> {
         let mut resume = None;
         // Each pointer must point back, so a loop cannot go on forever.
         let mut limit = at;
+        let mut size = 0;
         loop {
             let len = *self.message.get(at).ok_or("a DNS reply cut short")? as usize;
             match len {
@@ -82,6 +90,10 @@ impl Reader<'_> {
                     return Ok(labels.join("."));
                 }
                 1..=63 => {
+                    size += 1 + len;
+                    if size > MAX_NAME {
+                        return Err("a DNS reply with a name that is too long".into());
+                    }
                     let label = self
                         .message
                         .get(at + 1..at + 1 + len)
@@ -164,6 +176,9 @@ fn read(reply: &[u8], id: u16, name: &str) -> Result<Result<Option<Answer>, Stri
                 ttl = ttl.min(record_ttl);
             }
             TYPE_CNAME if ours => {
+                if names.len() > MAX_ALIASES {
+                    return Err("a DNS reply with too many aliases".into());
+                }
                 let alias = reader.name()?;
                 names.push(alias);
                 ttl = ttl.min(record_ttl);
@@ -273,6 +288,35 @@ mod tests {
         assert_eq!(
             read(&cut, 7, "nowhere.test").unwrap_err(),
             "a DNS reply cut short"
+        );
+    }
+
+    #[test]
+    fn long_names_and_many_aliases_are_refused() {
+        let q = query(7, "squire.test");
+        // An alias to a name of `labels` times 63 letters.
+        let long = |labels: usize| {
+            let mut name = [&[63u8][..], &[b'x'; 63]].concat().repeat(labels);
+            name.push(0);
+            let mut record = vec![0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 9];
+            record.extend((name.len() as u16).to_be_bytes());
+            record.extend(name);
+            record
+        };
+        let address = a([1, 2, 3, 4], 9);
+        assert!(read(&reply(&q, 0, &[&long(3), &address]), 7, "squire.test").is_ok());
+        assert_eq!(
+            read(&reply(&q, 0, &[&long(4), &address]), 7, "squire.test").unwrap_err(),
+            "a DNS reply with a name that is too long"
+        );
+        let alias: &[u8] = &[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 9, 0, 2, 0xc0, 12];
+        let mut records = vec![alias; 16];
+        records.push(&address);
+        assert!(read(&reply(&q, 0, &records), 7, "squire.test").is_ok());
+        records.insert(0, alias);
+        assert_eq!(
+            read(&reply(&q, 0, &records), 7, "squire.test").unwrap_err(),
+            "a DNS reply with too many aliases"
         );
     }
 

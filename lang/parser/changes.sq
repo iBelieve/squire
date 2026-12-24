@@ -4,7 +4,7 @@ use @/checker/{Checker, User, impl_tag}
 use @/known/{Global, Known, Slot, TypeInfo, TypeParam}
 use @/lexer/Pos
 use @/scope/method_parts
-use @/tree/{ImplDef, Stmt, StmtKind}
+use @/tree/{Function, ImplDef, Stmt, StmtKind}
 use @/types/Scheme
 use @/const_patterns/value_of
 use @/written/constants_text
@@ -13,10 +13,12 @@ use @/known/TraitInfo
 
 /// An input, and what was defined before it.
 pub class Input {
-    program: List<Stmt>,
+    /// And the copies made of functions with comptime type parameters, after it.
+    var program: List<Stmt>,
     known: Known,
     pinned: Set<Str>,
     gives: Map<User, Set<TypeParam>>,
+    comptime_fns: Map<Str, (Function, Stmt)>,
     /// Where each global is first used by code that keeps it: the statement, and
     /// whose code that is.
     var used_at: Map<Str, (Int, Str)>,
@@ -36,6 +38,7 @@ pub fn Checker.fork(self) -> Checker {
     other.pinned = self.pinned.copy()
     other.gives = self.gives.copy()
     other.consts = self.consts.copy()
+    other.comptime.fns = self.comptime.fns.copy()
     other
 }
 
@@ -49,6 +52,7 @@ pub fn Input.new(program: List<Stmt>, checker: Checker) -> Input {
         known: checker.known.copy(),
         pinned: checker.pinned.copy(),
         gives: checker.gives.copy(),
+        comptime_fns: checker.comptime.fns.copy(),
         used_at: Map(),
         set_from: Map(),
         defined: Set(),
@@ -69,6 +73,7 @@ pub fn Input.undo(self, checker: Checker) {
     checker.known = self.known
     checker.pinned = self.pinned.copy()
     checker.gives = self.gives.copy()
+    checker.comptime.fns = self.comptime_fns.copy()
 }
 
 /// Note that the code of `user`, which the `i`th statement defines, uses `names`.
@@ -96,6 +101,10 @@ fn Checker.globals_of(self, kind: StmtKind) -> List<Str> {
 
 fn Checker.note_defined(self, input: Input) {
     for stmt in input.program {
+        // Only its copies are code.
+        if stmt.is_comptime_fn() {
+            continue
+        }
         for name in self.globals_of(stmt.kind) {
             input.defined.insert(name)
         }

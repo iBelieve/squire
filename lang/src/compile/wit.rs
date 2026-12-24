@@ -6,7 +6,7 @@
 //!   which the preamble's `__host(i, ...)` calls: it copies the arguments
 //!   to core values and linear memory, calls the import, and copies its
 //!   result back into GC values. The import itself is a stand-in function
-//!   until [`super::link`] makes it a real import. An async import is
+//!   until `ModuleBuilder::finish` makes it a real import. An async import is
 //!   called with the component model's async ABI: if the call is not done
 //!   at once, the Squire task that made it suspends and the others run
 //!   (`rt.wat`'s `wait_host`), so only they wait whose call it is.
@@ -685,7 +685,6 @@ impl<'d> Glue<'d> {
 
     /// Branch on the case of the variant `ty` in the local `value`: for
     /// each, `case` gets the ABI's tag and its payload.
-    #[allow(clippy::type_complexity)]
     fn lower_case(
         &self,
         c: &mut Compiler,
@@ -1864,7 +1863,7 @@ fn report(c: &mut Compiler, f: &mut FnGen, prefix: &str) {
 
 /// `try_start`: run the file's top-level code (`main`) the first time
 /// it is called: the message it fails with, or null (as on every later
-/// call). [`lifecycle`] calls it as the instance starts, and [`start`]
+/// call). [`Glue::lifecycle`] calls it as the instance starts, and [`start`]
 /// on each export call, in case nothing did.
 fn try_start(c: &mut Compiler, main: u32) -> u32 {
     let started = c.m.add_global(
