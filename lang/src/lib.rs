@@ -81,6 +81,7 @@ pub mod comptime;
 pub mod data;
 pub mod diag;
 pub mod dupes;
+pub mod expand;
 pub mod export;
 pub mod fix;
 pub mod front;

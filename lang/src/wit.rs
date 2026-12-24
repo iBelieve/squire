@@ -134,6 +134,12 @@ pub fn proofs(source: &Source, wit_dir: &Path) -> Result<crate::prove::Proofs, S
     crate::testing::world_proofs(&desc)
 }
 
+/// What comptime made of a component's file (`squire expand`).
+pub fn expanded(source: &Source, wit_dir: &Path) -> Result<Vec<crate::expand::Expanded>, String> {
+    let desc = descriptor(source, wit_dir)?.map_err(|e| source.locate(e))?;
+    crate::testing::world_expanded(&desc)
+}
+
 /// Every error in a component's file `source` (one with a `world`, `use`
 /// or `package` line), with the WIT files in `wit_dir`, for `squire
 /// check`: every type error in its code, or else the one error there is
