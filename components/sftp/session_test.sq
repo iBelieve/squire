@@ -1,0 +1,723 @@
+// The protocol with files in memory, as clients speak it. The
+// QEMU test (tools/ssh-test.sh) copies files with OpenSSH's `scp` and `sftp`.
+use squire:storage/Zones
+use @/room_test/{all_room, is_empty}
+
+// The kinds of requests.
+const CLOSE = 4
+const READ = 5
+const LSTAT = 7
+const FSTAT = 8
+const SETSTAT = 9
+const FSETSTAT = 10
+const OPENDIR = 11
+const READDIR = 12
+const REMOVE = 13
+const MKDIR = 14
+const RMDIR = 15
+const REALPATH = 16
+const STAT = 17
+
+// How to open a file.
+const TO_READ = 1
+const TO_WRITE = 2
+const TO_APPEND = 4
+const TO_CREATE = 8
+const TO_TRUNCATE = 0x10
+const IF_NEW = 0x20
+const UPLOAD = TO_WRITE | TO_CREATE | TO_TRUNCATE
+
+// How requests end.
+const DONE = "status 0"
+const END = "status 1"
+const NO_FILE = "status 2"
+const FAILED = "status 4"
+
+/// How much OpenSSH's clients copy at a time.
+const PART = 32 * 1024
+
+/// The time it is.
+const NOW = 1_800_000_000
+
+fake WallClock {
+    fn now() -> U64 { 1_800_000_000 }
+}
+
+// Zones in memory, which keep the parts that files were saved in.
+fake Zones {
+    /// The files by path, and the folders, which have no parts.
+    var kept: Map<Str, Option<List<Bytes>>> = Map()
+    var dates: Map<Str, U64> = Map()
+    /// The files that break off before their last part, and those that turn
+    /// out to have one part more or less than their folder says.
+    var broken = Set()
+    var changed: Map<Str, Int> = Map()
+
+    resource Folder { path: Str }
+    resource File { path: Str }
+    resource Draft { path: Str, var parts: List<Bytes> }
+
+    /// Put the file `path` there, or a folder if it has no `parts`.
+    fn put(path: Str, own parts: Option<List<Bytes>>, modified: Option<Int>) {
+        kept.insert(path, parts)
+        if let Some(seconds) = modified { dates.insert(path, u64(seconds)) }
+    }
+
+    /// The parts of the file `path`, if it is there.
+    fn parts(path: Str) -> Option<List<Bytes>> {
+        match kept.get(path) {
+            Some(Some(parts)) => Some(list(parts)),
+            _ => None,
+        }
+    }
+
+    /// The paths of all there is.
+    fn paths() -> List<Str> { kept.keys().to_list().sort() }
+
+    /// Let reading the file `path` fail before its last part.
+    fn break_off(path: Str) { broken.insert(path) }
+
+    /// Let the file `path` have `more` parts than its size says.
+    fn change(path: Str, more: Int) { changed.insert(path, more) }
+
+    fn system() -> Result<Folder, Str> { Ok(Folder { path: "system" }) }
+    fn user() -> Result<Folder, Str> { Ok(Folder { path: "user" }) }
+
+    fn size(parts: List<Bytes>) -> U64 { u64(parts.iter().map(fn(part) { part.len() }).sum()) }
+
+    fn Folder.entries(self) -> Result<List<Entry>, Str> {
+        let start = "{self.path}/"
+        let inside = Zones.paths().iter().filter(fn(path) {
+            path.starts_with(start) && !path.byte_slice(start: start.byte_len(), end: path.byte_len()).contains("/")
+        })
+        Ok(inside.map(fn(path) {
+            let file = kept[path].map(fn(parts) { FileInfo { size: Zones.size(parts), version: 1, unversioned: false } })
+            Entry { name: path.byte_slice(start: start.byte_len(), end: path.byte_len()), modified: dates.get(path), file: file }
+        }).to_list())
+    }
+
+    fn Folder.open_folder(self, path: Str) -> Result<Folder, Str> {
+        let whole = "{self.path}/{path}"
+        if kept.get(whole) == Some(None) { Ok(Folder { path: whole }) } else { Err("no folder {path}") }
+    }
+
+    fn Folder.create_folder(self, path: Str) -> Result<Folder, Str> {
+        kept.insert("{self.path}/{path}", None)
+        self.open_folder(path)
+    }
+
+    fn Folder.open_file(self, path: Str, create: Bool) -> Result<File, Str> {
+        assert(!create, "files are only made when they are saved")
+        Ok(File { path: "{self.path}/{path}" })
+    }
+
+    fn Folder.remove(self, path: Str) -> Result<Nil, Str> {
+        match kept.remove("{self.path}/{path}") { Some(_) => Ok(nil), None => Err("no {path}") }
+    }
+
+    fn Folder.rename(self, old_path: Str, new_path: Str, replace: Bool) -> Result<Nil, Str> {
+        assert(!replace, "nothing is replaced")
+        let to = "{self.path}/{new_path}"
+        if kept.contains_key(to) { return Err("{new_path} is there") }
+        match kept.remove("{self.path}/{old_path}") {
+            Some(moved) => {
+                kept.insert(to, moved.map(fn(parts) { list(parts) }))
+                Ok(nil)
+            }
+            None => Err("no {old_path}"),
+        }
+    }
+
+    fn Folder.draft(self, path: Str) -> Result<Draft, Str> {
+        Ok(Draft { path: "{self.path}/{path}", parts: [] })
+    }
+
+    fn Draft.add(self, data: Bytes) -> Result<Nil, Str> {
+        self.parts.push(bytes(data))
+        Ok(nil)
+    }
+
+    fn Draft.save(self) -> Result<U32, Str> {
+        kept.insert(self.path, Some(take(self.parts)))
+        Ok(1)
+    }
+
+    fn File.read(self) -> Result<Stream<Bytes, Str>, Str> {
+        await yield_now()
+        Ok(Zones.sent(Zones.parts(self.path).ok_or("no file")?, broken.contains(self.path), changed.get(self.path).unwrap_or(0)))
+    }
+
+    fn sent(own parts: List<Bytes>, breaks: Bool, more: Int) -> Stream<Bytes, Str> {
+        if more > 0 { parts.push(bytes(9)) }
+        if more < 0 || breaks { let _ = parts.pop() }
+        for part in parts {
+            yield bytes(part)
+        }
+        if breaks { Err("the disk failed")? }
+    }
+
+    /// A session with the folder `apps` and the file `notes`.
+    fn session() -> Session {
+        Zones.put("user/apps", None, None)
+        Zones.put("user/notes", Some([bytes("some notes")]), None)
+        Session()
+    }
+
+    fn saved(path: Str) -> Option<Bytes> {
+        Zones.parts(path).map(fn(parts) { joined(parts) })
+    }
+
+    /// Whether the file `path` has the contents `want`, however they were cut.
+    fn has(path: Str, want: List<Bytes>) -> Result<Bool, Str> {
+        let there = Zones.parts(path).ok_or("{path} is not there")?
+        var rest = bytes(0)
+        var next = 0
+        for part in there {
+            rest.push_bytes(part)
+            var at = 0
+            while next < want.len() && at + want[next].len() <= rest.len() {
+                if rest[at..at + want[next].len()] != want[next] { return Ok(false) }
+                at += want[next].len()
+                next += 1
+            }
+            rest = rest[at..rest.len()]
+        }
+        Ok(next == want.len() && rest.len() == 0)
+    }
+
+    /// A session with files and folders that have dates.
+    fn dated() -> Session {
+        let session = Zones.session()
+        Zones.put("user/dated", None, Some(NOW - 60))
+        Zones.put("user/dated/file", Some([bytes(3)]), Some(951_782_399))
+        Zones.put("user/dated/large", Some([bytes(MAX_KEPT), bytes(1)]), Some(NOW - 3600))
+        session
+    }
+}
+
+test "what is there is found in its folder" {
+    Zones.put("user/apps", None, Some(5))
+    Zones.put("user/apps/x", Some([bytes(3), bytes(4)]), None)
+    assert_eq(stored(Path.of("apps/x")), Ok(Item { name: "x", size: Some(7), modified: None }))
+    assert_eq(stored(Path.of("apps")), Ok(Item { name: "apps", size: None, modified: Some(5) }))
+    assert_eq(stored(Path.of("/")), Ok(Item.top("/")))
+    assert_eq(stored(Path.of("/system")), Ok(Item.top("system")))
+    for text in ["/app", "/app/todo", "b", "b/c", "apps/x/y"] {
+        assert_eq(stored(Path.of(text)), no_file())
+    }
+    assert_eq(items(Path.of("/")), Ok([Item.top("system"), Item.top("user")]))
+}
+
+/// `value` as the protocol has it, in `size` bytes.
+fn number(value: Int, size: Int = 4) -> Bytes {
+    var all = bytes(8)
+    all.set_be(0, value)
+    all[8 - size..8]
+}
+
+fn text(value: Str) -> Bytes {
+    number(value.byte_len()) + bytes(value)
+}
+
+/// The number of an open file or folder.
+record Opened { number: Int }
+
+/// `open`, as requests have it.
+fn handle_of(open: Opened) -> Bytes {
+    number(4) + number(open.number)
+}
+
+/// The one in `answer`.
+fn opened(answer: Bytes) -> Result<Opened, Str> {
+    Ok(Opened { number: int(fields_of(answer, 102)?.u32_be(4)) })
+}
+
+/// The answer to the request `kind` with `fields`, from its kind on.
+fn ask(session: Session, kind: Int, fields: Bytes) -> Result<Bytes, Str> {
+    let answer = await session.answer(bytes([u8(kind), 0, 0, 0, 7]) + fields)?
+    assert_eq(int(answer.u32_be(0)), answer.len() - 4)
+    assert_eq(answer.u32_be(5), 7)
+    Ok(answer[4..answer.len()])
+}
+
+/// What comes after the ID in the answer if it is of the kind `kind`, or
+/// how the request ended.
+fn fields_of(answer: Bytes, kind: Int) -> Result<Bytes, Str> {
+    if int(answer[0]) == kind { return Ok(answer[5..answer.len()]) }
+    assert_eq(int(answer[0]), 101)
+    Err("status {answer.u32_be(5)}")
+}
+
+/// How the request `kind` with `fields` ended.
+fn outcome(session: Session, kind: Int, fields: Bytes) -> Result<Str, Str> {
+    let answer = await ask(session, kind, fields)?
+    assert_eq(int(answer[0]), 101)
+    Ok("status {answer.u32_be(5)}")
+}
+
+fn open(session: Session, path: Str, flags: Int) -> Result<Opened, Str> {
+    let answer = await ask(session, 3, text(path) + number(flags) + number(0))?
+    opened(answer)
+}
+
+fn open_folder(session: Session, path: Str) -> Result<Opened, Str> {
+    let answer = await ask(session, OPENDIR, text(path))?
+    opened(answer)
+}
+
+fn write(session: Session, open: Opened, offset: Int, part: Bytes) -> Result<Str, Str> {
+    await outcome(session, 6, handle_of(open) + number(offset, size: 8) + number(part.len()) + part)
+}
+
+fn read(session: Session, open: Opened, offset: Int, length: Int) -> Result<Bytes, Str> {
+    let answer = await ask(session, READ, handle_of(open) + number(offset, size: 8) + number(length))?
+    let fields = fields_of(answer, 103)?
+    assert_eq(int(fields.u32_be(0)), fields.len() - 4)
+    Ok(fields[4..fields.len()])
+}
+
+fn close(session: Session, open: Opened) -> Result<Str, Str> {
+    await outcome(session, CLOSE, handle_of(open))
+}
+
+fn move_to(session: Session, from: Str, to: Str) -> Result<Str, Str> {
+    await outcome(session, 18, text(from) + text(to))
+}
+
+fn resize(session: Session, open: Opened, size: Int) -> Result<Str, Str> {
+    await outcome(session, FSETSTAT, handle_of(open) + number(1) + number(size, size: 8))
+}
+
+/// The size, if there is one, and the two times, if there are any, among
+/// the attributes that the request `kind` with `fields` gives.
+fn look(session: Session, kind: Int, fields: Bytes) -> Result<(Option<Int>, Option<Int>), Str> {
+    let found = fields_of(await ask(session, kind, fields)?, 105)?
+    let flags = int(found.u32_be(0))
+    let is_file = flags & 1 != 0
+    let at = if is_file { 16 } else { 8 }
+    let has_times = flags & 8 != 0
+    assert_eq(found.len(), if has_times { at + 8 } else { at })
+    if has_times { assert_eq(found.u32_be(at), found.u32_be(at + 4)) }
+    let size = if is_file { Some(int(found.u64_be(4))) } else { None }
+    Ok((size, if has_times { Some(int(found.u32_be(at))) } else { None }))
+}
+
+fn date(session: Session, path: Str) -> Result<Option<Int>, Str> {
+    let (_, date) = await look(session, STAT, text(path))?
+    Ok(date)
+}
+
+fn joined(parts: List<Bytes>) -> Bytes {
+    var all = bytes(0)
+    for part in parts { all.push_bytes(part) }
+    all
+}
+
+/// `count` parts of a file, none like another.
+fn parts(count: Int, start: Int = 0) -> List<Bytes> {
+    (0..count).iter().map(fn(i) {
+        var part = bytes(PART)
+        part.set_be(0, start + i)
+        part.set_be(PART - 8, start + i)
+        part
+    }).to_list()
+}
+
+/// Write `all`, one after the other from the start.
+fn write_all(session: Session, open: Opened, all: List<Bytes>) -> Result<Nil, Str> {
+    var offset = 0
+    for part in all {
+        assert_eq(await write(session, open, offset, part)?, DONE)
+        offset += part.len()
+    }
+    Ok(nil)
+}
+
+test "it says which version it speaks" {
+    assert_eq((await Session().answer(bytes([1, 0, 0, 0, 3])))?, bytes([0, 0, 0, 5, 2, 0, 0, 0, 3]))
+    // One without an ID.
+    assert_eq(await Session().answer(bytes([3, 0])), Err("the message is too short"))
+}
+
+test "a file is saved when it is closed" {
+    let session = Zones.session()
+    let file = await open(session, "apps/new", UPLOAD)?
+    // Parts can come in any order.
+    assert_eq(await write(session, file, 3, bytes("def"))?, DONE)
+    assert_eq(await write(session, file, 0, bytes("abc"))?, DONE)
+    assert_eq(Zones.saved("user/apps/new"), None)
+    assert_eq(await close(session, file)?, DONE)
+    assert_eq(Zones.saved("user/apps/new"), Some(bytes("abcdef")))
+    assert(is_empty(), "its room was not given back")
+    assert_eq(await close(session, file)?, FAILED)
+}
+
+test "a copy that stops leaves the file alone" {
+    let session = Zones.session()
+    let file = await open(session, "notes", UPLOAD)?
+    assert_eq(await write(session, file, 0, bytes("half"))?, DONE)
+    assert(!is_empty(), "it has no room")
+    drop(session)
+    assert(is_empty(), "its room was not given back")
+    assert_eq(Zones.saved("user/notes"), Some(bytes("some notes")))
+}
+
+test "a file is read in parts" {
+    let session = Zones.session()
+    let file = await open(session, "/user/./apps/../notes", TO_READ)?
+    assert_eq(await read(session, file, offset: 0, length: 6)?, bytes("some n"))
+    assert_eq(await read(session, file, offset: 6, length: 6)?, bytes("otes"))
+    assert_eq(await read(session, file, offset: 10, length: 6), Err(END))
+    assert_eq(await read(session, file, offset: -1, length: 6), Err(END))
+    assert_eq(await write(session, file, 0, bytes("x"))?, FAILED)
+    assert_eq(await resize(session, file, size: 1)?, FAILED)
+    assert_eq(await close(session, file)?, DONE)
+}
+
+test "a large file passes through" {
+    let session = Zones.session()
+    let large = parts(100) + [bytes("the end")]
+    let file = await open(session, "notes", UPLOAD)?
+    // Two change places now and then.
+    var order = list(0..large.len())
+    for i in [0, 9, 42, 77] {
+        order[i] = i + 1
+        order[i + 1] = i
+    }
+    for i in order {
+        assert_eq(await write(session, file, i * PART, large[i])?, DONE)
+    }
+    assert_eq(Zones.saved("user/notes"), Some(bytes("some notes")))
+    // Until it is saved, it has a size, but cannot be read or moved.
+    assert_eq(await look(session, STAT, text("notes"))?, (Some(100 * PART + 7), None))
+    assert_eq(await open(session, "notes", TO_READ), Err(FAILED))
+    assert_eq(await move_to(session, from: "notes", to: "moved")?, FAILED)
+    assert_eq(await close(session, file)?, DONE)
+    assert(Zones.has("user/notes", large)?, "it changed on the way")
+    assert(is_empty(), "its room was not given back")
+
+    let again = await open(session, "notes", TO_READ)?
+    for (i, part) in large.iter().enumerate() {
+        assert(await read(session, again, offset: i * PART, length: PART)? == part, "part {i} changed on the way")
+    }
+    assert_eq(await read(session, again, offset: 100 * PART + 7, length: 1), Err(END))
+    assert_eq(await read(session, again, offset: 0, length: 1), Err(FAILED))
+    // From somewhere in it, as to go on with a copy that broke off.
+    let other = await open(session, "notes", TO_READ)?
+    assert_eq(await read(session, other, offset: 90 * PART, length: 8)?, number(90, size: 8))
+}
+
+test "a large file is read in the parts asked for" {
+    let session = Zones.session()
+    let large = parts(70)
+    Zones.put("user/large", Some(large), None)
+    // `sftp -B 131072`: a shorter answer would make it ask for the rest
+    // after it asked for the next part.
+    let file = await open(session, "large", TO_READ)?
+    var at = 0
+    while at < 70 {
+        let part = await read(session, file, offset: at * PART, length: 4 * PART)?
+        assert(part == joined(large[at..min(at + 4, 70)]), "part {at} is wrong")
+        at += 4
+    }
+    // What clients ask for past the end does not disturb that.
+    let other = await open(session, "large", TO_READ)?
+    assert_eq(await read(session, other, offset: 90 * PART, length: 8), Err(END))
+    assert_eq((await read(session, other, offset: 0, length: PART))?, large[0])
+}
+
+test "a large file that is cut off has no end" {
+    let session = Zones.session()
+    // One that the disk fails to read, and versions that have more or less
+    // than the one listed.
+    for (path, more) in [("user/broken", 0), ("user/longer", 1), ("user/shorter", -1)] {
+        Zones.put(path, Some(parts(40)), None)
+        if more == 0 { Zones.break_off(path) } else { Zones.change(path, more) }
+        let file = await open(session, "/{path}", TO_READ)?
+        for i in 0..39 {
+            let _ = await read(session, file, offset: i * PART, length: PART)?
+        }
+        let last = await read(session, file, offset: 39 * PART, length: PART)
+        assert(more == 1 || last == Err(FAILED), "{path} had a last part")
+        assert_eq(await read(session, file, offset: 40 * PART, length: PART), Err(FAILED))
+        assert_eq(await read(session, file, offset: 40 * PART, length: PART), Err(FAILED))
+    }
+    // Nor does a small one open.
+    Zones.put("user/small", Some([bytes("a"), bytes("b")]), None)
+    Zones.break_off("user/small")
+    assert_eq(await open(session, "small", TO_READ), Err(FAILED))
+    Zones.put("user/more", Some([bytes("a")]), None)
+    Zones.change("user/more", 1)
+    assert_eq(await open(session, "more", TO_READ), Err(FAILED))
+    drop(session)
+    assert(is_empty(), "their room was not given back")
+}
+
+test "a large file is whole or not saved" {
+    let session = Zones.session()
+    // One that leaves a gap, one that goes back, and one that goes back to
+    // be made shorter.
+    for case in 0..3 {
+        let file = await open(session, "notes", UPLOAD)?
+        await write_all(session, file, parts(80))?
+        let answer = match case {
+            0 => await write(session, file, -1, bytes("x")),
+            1 => await write(session, file, 0, bytes("x")),
+            _ => await resize(session, file, size: 1),
+        }
+        assert_eq(answer?, FAILED)
+        assert_eq(await close(session, file)?, FAILED)
+        assert_eq(Zones.saved("user/notes"), Some(bytes("some notes")))
+        assert(is_empty(), "its room was not given back")
+    }
+    // One that is removed while it is copied does not come back.
+    let file = await open(session, "notes", UPLOAD)?
+    await write_all(session, file, parts(80))?
+    assert_eq(await outcome(session, REMOVE, text("notes"))?, DONE)
+    await write_all(session, await open(session, "other", UPLOAD)?, parts(1))?
+    assert_eq(await write(session, file, 80 * PART, bytes(PART))?, DONE)
+    assert_eq(await close(session, file)?, DONE)
+    assert_eq(Zones.saved("user/notes"), None)
+}
+
+/// `scp` opens the file it replaces without saying that nothing of it stays,
+/// and sets its size when it has written all of it.
+test "a file is replaced in place" {
+    let session = Zones.session()
+    for (i, count) in [40, 33, 70, 1, 33].iter().enumerate() {
+        let new = parts(count, start: i * 1000)
+        let old = Zones.parts("user/notes")
+        let file = await open(session, "notes", TO_WRITE | TO_CREATE)?
+        await write_all(session, file, new)?
+        assert(Zones.parts("user/notes") == old, "it changed too early")
+        assert_eq(await resize(session, file, count * PART)?, DONE)
+        assert_eq(await close(session, file)?, DONE)
+        assert(Zones.has("user/notes", new)?, "it is not replaced")
+        assert(is_empty(), "its room was not given back")
+    }
+}
+
+test "a part of a large file cannot change" {
+    let session = Zones.session()
+    let large = parts(64)
+    Zones.put("user/large", Some(large), None)
+    for also in [TO_READ, TO_APPEND] {
+        assert_eq(await open(session, "large", also | TO_WRITE), Err(FAILED))
+    }
+    // Its start, and then not its rest.
+    let start = await open(session, "large", TO_WRITE)?
+    assert_eq(await write(session, start, 0, bytes("start"))?, DONE)
+    assert_eq(await look(session, STAT, text("large"))?, (Some(64 * PART), None))
+    assert_eq(await open(session, "large", TO_READ), Err(FAILED))
+    assert_eq(await resize(session, start, size: 6)?, FAILED)
+    assert_eq(await close(session, start)?, FAILED)
+    // Something in the middle.
+    let middle = await open(session, "large", TO_WRITE)?
+    assert_eq(await write(session, middle, 1, bytes("x"))?, FAILED)
+    assert_eq(await close(session, middle)?, FAILED)
+    // Nothing.
+    assert_eq(await close(session, await open(session, "large", TO_WRITE)?)?, DONE)
+    assert(Zones.has("user/large", large)?, "it changed")
+    assert(is_empty(), "its room was not given back")
+}
+
+test "clients keep only so much" {
+    let session = Zones.session()
+    let file = await open(session, "notes", UPLOAD)?
+    Zones.put("user/other", Some([bytes(1)]), None)
+    let others = all_room()
+    assert_eq(await write(session, file, 0, bytes("x"))?, FAILED)
+    assert_eq(await open(session, "other", TO_READ), Err(FAILED))
+    drop(others)
+    assert_eq(await write(session, file, 0, bytes("x"))?, DONE)
+    // It is not whole.
+    assert_eq(await close(session, file)?, FAILED)
+    assert_eq(Zones.saved("user/notes"), Some(bytes("some notes")))
+}
+
+test "only so many files can be open" {
+    let session = Zones.session()
+    for i in 0..16 {
+        assert_eq(await open(session, "notes", TO_READ)?, Opened { number: i })
+    }
+    assert_eq(await open(session, "notes", TO_READ), Err(FAILED))
+    assert_eq(await open_folder(session, "apps"), Err(FAILED))
+    assert_eq(await close(session, Opened { number: 3 })?, DONE)
+    assert_eq(await open(session, "notes", TO_READ)?, Opened { number: 3 })
+}
+
+test "what is not there is not found" {
+    let session = Zones.session()
+    let cases = [
+        ("other", TO_READ, NO_FILE),
+        ("other/new", UPLOAD, NO_FILE),
+        ("notes/new", UPLOAD, NO_FILE),
+        ("/app/todo/new", UPLOAD, NO_FILE),
+        ("/new", UPLOAD, FAILED),
+        ("apps", UPLOAD, FAILED),
+        ("notes", UPLOAD | IF_NEW, FAILED),
+        ("notes/", TO_READ, FAILED),
+        // Nor does a file take the name of a folder that is missing.
+        ("missing/", UPLOAD, NO_FILE),
+        ("missing/.", UPLOAD, NO_FILE),
+        ("missing/x/..", UPLOAD, NO_FILE),
+    ]
+    for (path, flags, want) in cases {
+        assert_eq(await open(session, path, flags), Err(want))
+    }
+    assert_eq(await open_folder(session, "other"), Err(NO_FILE))
+    assert_eq(await open_folder(session, "notes"), Err(FAILED))
+    assert_eq(await outcome(session, SETSTAT, text("other") + number(0))?, NO_FILE)
+}
+
+/// The names in the next entries of a folder, and their lines for people.
+fn entries(session: Session, folder: Opened) -> Result<List<(Str, Str)>, Str> {
+    let fields = fields_of(await ask(session, READDIR, handle_of(folder))?, 104)?
+    var at = 4
+    var all = []
+    for _ in 0..int(fields.u32_be(0)) {
+        var texts = []
+        for _ in 0..2 {
+            let end = at + 4 + int(fields.u32_be(at))
+            texts.push(fields[at + 4..end].utf8().ok_or("it is not text")?)
+            at = end
+        }
+        let flags = fields.u32_be(at)
+        at += 8 + if flags & 1 != 0 { 8 } else { 0 } + if flags & 8 != 0 { 8 } else { 0 }
+        all.push((texts[0], texts[1]))
+    }
+    assert_eq(at, fields.len())
+    Ok(all)
+}
+
+test "a folder is listed to its end" {
+    let session = Zones.session()
+    for (path, names) in [("/", ["system", "user"]), (".", ["apps", "notes"]), ("apps", [])] {
+        let folder = await open_folder(session, path)?
+        if names.len() > 0 {
+            let listed = await entries(session, folder)?
+            assert_eq(listed.iter().map(fn(entry) { entry.0 }).to_list(), names)
+        }
+        assert_eq(await entries(session, folder), Err(END))
+        assert_eq(await read(session, folder, offset: 0, length: 1), Err(FAILED))
+        assert_eq(await write(session, folder, 0, bytes("x"))?, FAILED)
+        assert_eq(await resize(session, folder, size: 0)?, FAILED)
+    }
+    assert_eq(await entries(session, await open(session, "notes", TO_READ)?), Err(FAILED))
+    // One with more than an answer has.
+    for i in 0..150 { Zones.put("user/apps/{i}", Some([]), None) }
+    let folder = await open_folder(session, "apps")?
+    let counts = [await entries(session, folder)?.len(), await entries(session, folder)?.len()]
+    assert_eq(counts, [100, 50])
+}
+
+test "files and folders have the store's dates" {
+    let session = Zones.dated()
+    let dates = [
+        ("dated", Some(NOW - 60)),
+        ("dated/file", Some(951_782_399)),
+        ("dated/large", Some(NOW - 3600)),
+        ("notes", None),
+        ("/user", None),
+        ("/", None),
+    ]
+    for (path, want) in dates {
+        assert_eq(await date(session, path)?, want)
+        assert_eq(await look(session, LSTAT, text(path))?, await look(session, STAT, text(path))?)
+    }
+    // Open ones too.
+    for path in ["dated/file", "dated/large"] {
+        let file = await open(session, path, TO_READ)?
+        assert_eq(await look(session, FSTAT, handle_of(file))?, await look(session, STAT, text(path))?)
+    }
+    let folder = await open_folder(session, "dated")?
+    assert_eq(await look(session, FSTAT, handle_of(folder))?, (None, Some(NOW - 60)))
+    assert_eq(await entries(session, folder)?, [
+        ("file", "-rw------- 1 squire squire          3 Feb 28  2000 file"),
+        ("large", "-rw------- 1 squire squire    1048577 Jan 15 07:00 large"),
+    ])
+}
+
+test "a file with unsaved changes has no date" {
+    let session = Zones.dated()
+    let file = await open(session, "dated/file", TO_WRITE)?
+    assert_eq(await look(session, FSTAT, handle_of(file))?, (Some(3), Some(951_782_399)))
+    assert_eq(await write(session, file, 0, bytes("new!"))?, DONE)
+    assert_eq(await look(session, FSTAT, handle_of(file))?, (Some(4), None))
+    assert_eq(await date(session, "dated/file")?, None)
+    assert_eq(await close(session, file)?, DONE)
+    assert_eq(await date(session, "dated/file")?, Some(951_782_399))
+}
+
+test "folders and files are made, moved and removed" {
+    let session = Zones.session()
+    let steps = [
+        (MKDIR, "old", DONE),
+        (REMOVE, "old", FAILED),
+        (RMDIR, "notes", FAILED),
+        (RMDIR, "old", DONE),
+        // The zones stay.
+        (RMDIR, "/user", FAILED),
+        (MKDIR, "/new", FAILED),
+    ]
+    for (kind, path, want) in steps {
+        assert_eq(await outcome(session, kind, text(path) + number(0))?, want)
+    }
+    assert_eq(await move_to(session, from: "notes", to: "missing/")?, NO_FILE)
+    assert_eq(await move_to(session, from: "notes", to: "/system/notes")?, FAILED)
+    assert_eq(await move_to(session, from: "apps", to: "programs/")?, DONE)
+    assert_eq(await move_to(session, from: "notes", to: "programs/notes")?, DONE)
+    assert_eq(Zones.paths(), ["user/programs", "user/programs/notes"])
+}
+
+test "what is appended goes to the end" {
+    let session = Zones.session()
+    let file = await open(session, "notes", TO_WRITE | TO_CREATE | TO_APPEND)?
+    assert_eq(await write(session, file, 0, bytes(", and"))?, DONE)
+    assert_eq(await write(session, file, 0, bytes(" more"))?, DONE)
+    assert_eq(await close(session, file)?, DONE)
+    assert_eq(Zones.saved("user/notes"), Some(bytes("some notes, and more")))
+}
+
+test "a file is there before it is saved" {
+    let session = Zones.session()
+    let file = await open(session, "new", UPLOAD)?
+    assert_eq(await write(session, file, 0, bytes("abc"))?, DONE)
+    assert_eq(await look(session, STAT, text("new"))?, (Some(3), None))
+    // Permissions, which Squire does not have.
+    assert_eq(await outcome(session, SETSTAT, text("new") + number(4) + number(0x1a4))?, DONE)
+    assert_eq(await outcome(session, SETSTAT, text("new") + number(1) + number(1, size: 8))?, FAILED)
+    assert_eq(await outcome(session, FSETSTAT, handle_of(file) + number(4) + number(0x1a4))?, DONE)
+    let reader = await open(session, "new", TO_READ)?
+    assert_eq(await read(session, reader, offset: 0, length: 6)?, bytes("abc"))
+    assert_eq(await close(session, reader)?, DONE)
+
+    // It is saved where it was moved to, but not over another file.
+    assert_eq(await move_to(session, from: "new", to: "notes")?, FAILED)
+    assert_eq(await move_to(session, from: "notes", to: "new")?, FAILED)
+    assert_eq(await move_to(session, from: "new", to: "missing/new")?, NO_FILE)
+    assert_eq(await move_to(session, from: "new", to: "apps/new")?, DONE)
+    assert_eq(await move_to(session, from: "new", to: "other")?, NO_FILE)
+    assert_eq(await close(session, file)?, DONE)
+    assert_eq(Zones.saved("user/apps/new"), Some(bytes("abc")))
+    assert_eq(Zones.saved("user/new"), None)
+}
+
+test "an open file moves and goes with its name" {
+    let session = Zones.session()
+    let file = await open(session, "notes", UPLOAD)?
+    assert_eq(await write(session, file, 0, bytes("changed"))?, DONE)
+    assert_eq(await move_to(session, from: "notes", to: "moved")?, DONE)
+    assert_eq(await close(session, file)?, DONE)
+    assert_eq(Zones.saved("user/moved"), Some(bytes("changed")))
+
+    // One that is removed does not come back, whether it was saved or not.
+    for path in ["moved", "new"] {
+        let gone = await open(session, path, UPLOAD)?
+        assert_eq(await outcome(session, REMOVE, text(path))?, DONE)
+        assert_eq(await write(session, gone, 0, bytes("late"))?, DONE)
+        assert_eq(await close(session, gone)?, DONE)
+    }
+    assert_eq(Zones.paths(), ["user/apps"])
+    assert(is_empty(), "their room was not given back")
+}

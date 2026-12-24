@@ -1,0 +1,488 @@
+// Tests of the whole library, on small disks in memory. crates/store/tests/fat
+// has the tests on disks that dosfstools makes, and has fsck.fat check what
+// this library writes.
+use @/folder/{SLOT, new_slot, removed}
+use disk/SECTOR
+
+/// A disk in memory: the sectors that were written, as the others are zeros.
+/// It fails once it was written or flushed `left` times, unless that is less
+/// than 0.
+class Memory {
+    count: Int,
+    var written: Map<Int, Bytes>,
+    var left: Int,
+}
+
+fn Memory.work(self) -> Result<Nil, Str> {
+    if self.left == 0 {
+        return Err("no power")
+    }
+    self.left -= 1
+    Ok(nil)
+}
+
+/// Sector `number`, to change it.
+fn Memory.sector(self, number: Int) -> Bytes {
+    match self.written.get(number) {
+        Some(data) => bytes(data),
+        None => bytes(SECTOR),
+    }
+}
+
+fn Memory.copy(self, left: Int) -> Memory {
+    Memory { count: self.count, written: self.written.copy(), left: left }
+}
+
+impl Disk for Memory {
+    fn sectors(self) -> Result<Int, Str> { Ok(self.count) }
+
+    fn read(self, sector: Int, count: Int) -> Result<Bytes, Str> {
+        var data = bytes(0)
+        for number in sector..sector + count {
+            data.push_bytes(self.sector(number))
+        }
+        Ok(data)
+    }
+
+    fn write(self, sector: Int, data: Bytes) -> Result<Nil, Str> {
+        self.work()?
+        for i in 0..data.len() / SECTOR {
+            self.written.insert(sector + i, data[i * SECTOR..(i + 1) * SECTOR])
+        }
+        Ok(nil)
+    }
+
+    fn flush(self) -> Result<Nil, Str> { self.work() }
+}
+
+/// How many clusters the disks have, of a sector each: so many of FAT12's
+/// that an entry of its table is in two sectors.
+const CLUSTERS = 400
+const CLUSTERS_16 = 4100
+
+/// The sector of FAT32's that says how many clusters are free.
+const INFO = 1
+
+/// Where FAT12 and FAT16 have the first table, and FAT32.
+const TABLE = 1
+const TABLE_32 = 2
+
+fn clusters_of(bits: Int) -> Int {
+    if bits == 16 { CLUSTERS_16 } else { CLUSTERS }
+}
+
+/// A disk with an empty file system, whose table has entries of `bits` bits.
+/// The root folder of all but FAT32 has `root` sectors, of 16 slots each.
+fn formatted(bits: Int, root: Int = 1) -> Memory {
+    let wide = bits == 32
+    let clusters = clusters_of(bits)
+    let table_sectors = ((clusters + 2) * bits / 8 + SECTOR - 1) / SECTOR
+    let reserved = if wide { TABLE_32 } else { TABLE }
+    let disk = Memory {
+        count: reserved + 2 * table_sectors + if wide { 0 } else { root } + clusters,
+        written: Map(),
+        left: -1,
+    }
+    var boot = bytes(SECTOR)
+    boot.set_bytes(3, bytes("squire  "))
+    boot.set_le(11, u16(SECTOR))
+    boot[13] = 1
+    boot.set_le(14, u16(reserved))
+    boot[16] = 2
+    boot.set_le(32, u32(disk.count))
+    if wide {
+        boot.set_le(36, u32(table_sectors))
+        boot.set_le(44, u32(2))
+        boot.set_le(48, u16(INFO))
+        boot.set_bytes(71, bytes("MEMORY     "))
+    } else {
+        boot.set_le(17, u16(root * 16))
+        boot.set_le(22, u16(table_sectors))
+        boot.set_bytes(43, bytes("NO NAME    "))
+    }
+    boot.set_le(510, u16(0xaa55))
+    disk.written.insert(0, boot)
+
+    var table = bytes(SECTOR)
+    table.set_bytes(0, match bits {
+        12 => bytes([u8(0xf8), 0xff, 0xff]),
+        16 => bytes([u8(0xf8), 0xff, 0xff, 0xff]),
+        // The root folder has cluster 2.
+        _ => bytes([u8(0xf8), 0xff, 0xff, 0x0f, 0xff, 0xff, 0xff, 0x0f, 0xff, 0xff, 0xff, 0x0f]),
+    })
+    disk.written.insert(reserved, bytes(table))
+    disk.written.insert(reserved + table_sectors, table)
+    if wide {
+        var info = bytes(SECTOR)
+        info.set_le(0, u32(0x4161_5252))
+        info.set_le(484, u32(0x6141_7272))
+        info.set_le(488, u32(CLUSTERS - 1))
+        info.set_le(492, u32(3))
+        disk.written.insert(INFO, info)
+    }
+    disk
+}
+
+/// Bytes that are not all alike.
+fn data_of(count: Int) -> Bytes {
+    var data = bytes(count)
+    for i in 0..count {
+        data[i] = u8(i * 7 & 0xff)
+    }
+    data
+}
+
+/// All of the file `path`; None if there is none.
+fn read(volume: Volume<Memory>, path: Str) -> Result<Option<Bytes>, Str> {
+    match volume.find(path)? {
+        Some(file) => Ok(Some(volume.read(file, start: 0, count: file.size)?)),
+        None => Ok(None),
+    }
+}
+
+fn names(volume: Volume<Memory>, path: Str) -> Result<List<Str>, Str> {
+    match volume.find(path)? {
+        Some(folder) => Ok(volume.list(folder)?.iter().map(fn(one) { one.name }).to_list()),
+        None => Err("there is no {path}"),
+    }
+}
+
+test "files are saved, replaced and removed" {
+    for bits in [12, 16, 32] {
+        let disk = formatted(bits)
+        let volume = Volume.open_to_write(disk)?
+        volume.set_time(1_000_000_000)
+        assert_eq(volume.label()?, if bits == 32 { "MEMORY" } else { "" })
+        volume.save("/a.txt", data_of(1300))?
+        volume.save("/A long name.txt", bytes("hello"))?
+        volume.save("/empty", bytes(0))?
+
+        let again = Volume.open(disk)?
+        assert_eq(names(again, "/")?, ["a.txt", "A long name.txt", "empty"])
+        assert_eq(read(again, "/A.TXT")?, Some(data_of(1300)))
+        assert_eq(read(again, "/a LONG name.txt")?, Some(bytes("hello")))
+        assert_eq(read(again, "/empty")?, Some(bytes(0)))
+        assert_eq(again.find("/a.txt")?.ok_or("there is no /a.txt")?.modified, 1_000_000_000)
+        assert_eq(again.find("/a.txt/b")?, None)
+
+        // Into clusters that are not next to each other.
+        volume.remove("/a.txt")?
+        volume.save("/b", data_of(5000))?
+        volume.save("/A long name.txt", data_of(600))?
+        assert_eq(read(volume, "/b")?, Some(data_of(5000)))
+        let b = volume.find("/b")?.ok_or("there is no /b")?
+        assert_eq(volume.read(b, start: 1000, count: 50)?, data_of(1050)[1000..1050])
+        assert_eq(volume.read(b, start: 4990, count: 50)?, data_of(5000)[4990..5000])
+        assert_eq(read(volume, "/a long name.txt")?, Some(data_of(600)))
+        assert_eq(read(volume, "/a.txt")?, None)
+    }
+}
+
+/// Fill a folder, and use its slots again.
+fn fill_folders(volume: Volume<Memory>) -> Result<Nil, Str> {
+    volume.create_folder("/docs")?
+    volume.create_folder("/docs/old")?
+    for i in 0..6 {
+        volume.save("/docs/old/a file with a long name {i}", bytes("{i}"))?
+    }
+    assert_eq(names(volume, "/docs/old")?.len(), 6)
+    assert_eq(volume.remove("/docs/old"), Err("the folder '/docs/old' is not empty"))
+    // Its slots are used again.
+    volume.remove("/docs/old/a file with a long name 3")?
+    volume.save("/docs/old/a file with a long name 3", bytes("new"))?
+    assert_eq(read(volume, "/docs/old/a file with a long name 3")?, Some(bytes("new")))
+    Ok(nil)
+}
+
+/// Change folders in many ways, on a disk of `bits`.
+fn change_folders(bits: Int) -> Result<Nil, Str> {
+    let volume = Volume.open_to_write(formatted(bits))?
+    fill_folders(volume)?
+    volume.rename(path: "/docs/old", new_path: "/kept")?
+    volume.rename(path: "/kept", new_path: "/Kept")?
+    volume.rename(path: "/Kept/a file with a long name 5", new_path: "/docs/five")?
+    assert_eq(names(volume, "/docs")?, ["five"])
+    assert_eq(names(volume, "/")?, ["docs", "Kept"])
+    assert_eq(volume.rename(path: "/docs", new_path: "/docs/in"), Err("a folder cannot move into itself"))
+    assert_eq(volume.rename(path: "/docs/five", new_path: "/Kept"), Err("there is something named 'Kept' already"))
+    volume.remove("/docs/five")?
+    volume.remove("/docs")?
+    assert_eq(names(volume, "/")?, ["Kept"])
+    Ok(nil)
+}
+
+test "FAT12's folders are made, grow, move and go" {
+    change_folders(12)?
+}
+
+test "FAT16's folders are made, grow, move and go" {
+    change_folders(16)?
+}
+
+test "FAT32's folders are made, grow, move and go" {
+    change_folders(32)?
+}
+
+test "what cannot be done says why" {
+    let disk = formatted(16)
+    assert_eq(Volume.open(disk)?.save("/a", bytes(1)), Err("the volume was opened only to read it"))
+    let volume = Volume.open_to_write(disk)?
+    volume.save("/a", bytes("a"))?
+    volume.create_folder("/b")?
+    assert_eq(volume.rename(path: "/none", new_path: "/c"), Err("there is nothing named 'none'"))
+    assert_eq(volume.rename(path: "/a", new_path: "/none/c"), Err("there is no folder 'none' in '/none/c'"))
+    assert(volume.rename(path: "/a", new_path: "/c?") is Err(_), "a name has a ?")
+    assert_eq(volume.remove("/none"), Err("there is nothing named 'none'"))
+    assert_eq(volume.remove("/"), Err("the root folder cannot change"))
+    assert_eq(volume.save("/a/b", bytes(1)), Err("there is no folder 'a' in '/a/b'"))
+    assert_eq(volume.save("/b", bytes(1)), Err("'/b' is a folder"))
+    assert_eq(volume.create_folder("/b"), Err("there is something named 'b' already"))
+    assert(volume.save("/a?", bytes(1)) is Err(_), "a name has a ?")
+    let folder = volume.find("/b")?.ok_or("there is no /b")?
+    assert_eq(volume.read(folder, start: 0, count: 1), Err("'b' is not a file"))
+    let file = volume.find("/a")?.ok_or("there is no /a")?
+    assert(volume.list(file) is Err(_), "a file has files")
+    assert_eq(volume.read(file, start: -1, count: 1), Err("a read is of 0 to 1048576 bytes of a file, not 1 from -1"))
+
+    let new = volume.new_file()?
+    new.add(bytes(100))?
+    new.discard()?
+    assert_eq(new.add(bytes(1)), Err("the new file was discarded"))
+    // A root folder like this has only so many slots.
+    let full = volume.save("/a name that is so long that it takes far more slots than there are in the root folder of this disk, which has sixteen of them, of thirteen letters each and these are more", bytes(1))
+    assert_eq(full, Err("the root folder is full: it cannot grow on a disk like this"))
+    // The mark for one not to change. The first slot is of its long name.
+    var root = disk.sector(1 + 2 * 17)
+    root[SLOT + 11] |= 1
+    disk.written.insert(1 + 2 * 17, root)
+    assert_eq(Volume.open_to_write(disk)?.remove("/a"), Err("'a' is marked read-only"))
+}
+
+test "a full disk refuses more, and stays as it was" {
+    for bits in [12, 32] {
+        let disk = formatted(bits)
+        let volume = Volume.open_to_write(disk)?
+        assert_eq(volume.save("/large", bytes(CLUSTERS * SECTOR + 1)), Err("the disk is full"))
+        assert_eq(volume.create_folder("/a?") is Err(_), true)
+        volume.save("/large", bytes((CLUSTERS - 1) * SECTOR))?
+        if bits == 32 {
+            assert_eq(volume.create_folder("/b"), Err("the disk is full"))
+            assert_eq(disk.sector(INFO).u32_le(488), 0)
+        }
+        volume.remove("/large")?
+        assert_eq(names(volume, "/")?, [])
+        if bits == 32 {
+            assert_eq(disk.sector(INFO).u32_le(488), u32(CLUSTERS - 1))
+        }
+    }
+}
+
+test "a FAT12 folder grows from the cluster whose entry is in two sectors" {
+    let disk = formatted(12)
+    let volume = Volume.open_to_write(disk)?
+    // The next cluster is 341, whose entry starts at byte 511.
+    volume.save("/large", bytes((341 - 2) * SECTOR))?
+    volume.create_folder("/folder")?
+    assert_eq(volume.find("/folder")?.ok_or("there is no /folder")?.cluster, 341)
+    for i in 0..10 {
+        volume.save("/folder/a long name {i}", bytes(1))?
+    }
+    assert_eq(names(Volume.open(disk)?, "/folder")?.len(), 10)
+}
+
+test "a damaged disk gives errors" {
+    for bits in [16, 32] {
+        let disk = formatted(bits)
+        let volume = Volume.open_to_write(disk)?
+        volume.create_folder("/folder")?
+        volume.save("/file", bytes(3 * SECTOR))?
+        let folder = volume.find("/folder")?.ok_or("there is no /folder")?.cluster
+        let file = volume.find("/file")?.ok_or("there is no /file")?.cluster
+        let at = if bits == 32 { TABLE_32 } else { TABLE }
+        fn damaged(entry: Int, value: Int) -> Volume<Memory> {
+            let copy = disk.copy(-1)
+            var table = copy.sector(at)
+            if bits == 32 { table.set_le(entry * 4, u32(value)) } else { table.set_le(entry * 2, u16(value)) }
+            copy.written.insert(at, table)
+            match Volume.open(copy) {
+                Ok(opened) => opened,
+                Err(_) => volume,
+            }
+        }
+        let no_sense = "the file system is damaged: a file's clusters make no sense"
+        assert_eq(names(damaged(entry: folder, value: folder), "/folder"), Err("the file system is damaged: a folder has no end"))
+        assert_eq(names(damaged(entry: folder, value: 0), "/folder"), Err(no_sense))
+        assert_eq(read(damaged(entry: file, value: 1), "/file"), Err(no_sense))
+        assert_eq(read(damaged(entry: file, value: 0x0fff_ffff & if bits == 32 { 0x0fff_ffff } else { 0xffff }), "/file"), Err("the file system is damaged: 'file' is shorter than it says"))
+    }
+}
+
+/// Why the disk of `bits` whose first sector `change` changes cannot be
+/// written to.
+fn refused(bits: Int, change: sync fn(Bytes) -> Bytes) -> Str {
+    let disk = formatted(bits)
+    disk.written.insert(0, change(disk.sector(0)))
+    match Volume.open_to_write(disk) {
+        Ok(_) => "",
+        Err(why) => why,
+    }
+}
+
+test "other first sectors are refused" {
+    fn with(first: Bytes, at: Int, value: Bytes) -> Bytes {
+        first[0..at] + value + first[at + value.len()..SECTOR]
+    }
+    assert_eq(refused(16, fn(first) { bytes(first) }), "")
+    assert_eq(refused(16, fn(_) { bytes(SECTOR) }), "the disk has no FAT file system")
+    assert_eq(refused(16, fn(first) { with(first, 3, bytes("EXFAT   ")) }), "the file system is exFAT, which cannot be read yet")
+    assert_eq(refused(16, fn(first) { with(first, 13, bytes([u8(3)])) }), "the file system's first sector is damaged")
+    let unclosed = "the file system was not closed, or its disk failed: it has to be checked, with fsck, before it can be written to"
+    assert_eq(refused(12, fn(first) { with(first, 37, bytes([u8(1)])) }), unclosed)
+    assert_eq(refused(32, fn(first) { with(first, 42, bytes([u8(1)])) }), "the file system is of a FAT32 version this does not know")
+    assert_eq(refused(32, fn(first) { with(first, 40, bytes([u8(0x81)])) }), "")
+    let empty = Memory { count: 0, written: Map(), left: -1 }
+    assert(Volume.open(empty) is Err(_), "a disk of no sectors was opened")
+}
+
+test "after a crash a file is as it was or as it should be" {
+    for bits in [12, 16, 32] {
+        let disk = formatted(bits)
+        let start = Volume.open_to_write(disk)?
+        start.create_folder("/folder")?
+        start.save("/folder/file", bytes("old"))?
+        var writes = 0
+        var changed = false
+        while true {
+            let halfway = disk.copy(writes)
+            let saved = Volume.open_to_write(halfway)?.save("/folder/file", data_of(1000))
+            // Nothing else was going on, so it needs no check.
+            let after = Volume.open_to_write(halfway.copy(-1))?
+            let data = read(after, "/folder/file")?
+            if data == Some(bytes("old")) {
+                assert(!changed, "the change was there with fewer writes")
+            } else {
+                assert_eq(data, Some(data_of(1000)))
+                changed = true
+            }
+            after.save("/folder/next", bytes("next"))?
+            if saved is Ok(_) {
+                break
+            }
+            writes += 1
+        }
+        assert(changed && writes > 4, "a change takes more writes")
+    }
+}
+
+/// A disk whose root folder has `root` sectors. Its first `end` slots have a
+/// file each, F10 and so on, other than those in `gap`, which are free.
+fn with_gap(bits: Int, root: Int, end: Int, gap: Range) -> Memory {
+    let disk = formatted(bits, root)
+    var raw = bytes(0)
+    for i in 0..root * 16 {
+        // What follows the end can be anything.
+        let slot = new_slot(bytes("F{i + 10}        "), .File, 0).to_bytes()
+        raw.push_bytes(if i == end { bytes(SLOT) } else if gap.iter().any(fn(free) { free == i }) { removed(bytes(slot)) } else { slot })
+    }
+    for i in 0..root {
+        disk.written.insert(disk.count - clusters_of(bits) - root + i, raw[i * SECTOR..(i + 1) * SECTOR])
+    }
+    disk
+}
+
+/// Save a file with a name of `slots` slots, its own included, in the root
+/// folder of `disk`, where it fits only into more than one sector. Whenever
+/// that is cut short, the folder has what it had, or the new file too.
+fn save_across(disk: Memory, slots: Int) -> Result<Nil, Str> {
+    let before = names(Volume.open(disk)?, "/")?
+    // The longest name does not fill its last slot.
+    let name = "x{bytes(127).hex()}".substring(start: 0, end: min((slots - 1) * 13, 255))
+    var writes = 0
+    var changed = false
+    while true {
+        let halfway = disk.copy(writes)
+        let saved = Volume.open_to_write(halfway)?.save("/{name}", bytes(0))
+        let after = names(Volume.open(halfway.copy(-1))?, "/")?
+        if after == before {
+            assert(!changed, "the file was there with fewer writes")
+        } else {
+            assert_eq(after.len(), before.len() + 1)
+            assert(after.contains(name), "the file has another name")
+            assert(before.iter().all(fn(one) { after.contains(one) }), "another file is gone")
+            changed = true
+        }
+        if saved is Ok(_) {
+            break
+        }
+        writes += 1
+        assert(writes < 20, "it cannot be saved: {saved}")
+    }
+    assert(changed && writes >= 4, "it was in one sector")
+    Ok(nil)
+}
+
+test "a full root folder takes names in gaps that cross sectors" {
+    save_across(with_gap(bits: 12, root: 2, end: 32, gap: 14..18), 4)?
+    save_across(with_gap(bits: 16, root: 3, end: 48, gap: 15..36), 21)?
+}
+
+test "a gap goes on after the end of a root folder" {
+    // The end is in the first sector of the new slots, with and without a
+    // new end after them; and in the last one, at its start and later.
+    save_across(with_gap(bits: 12, root: 3, end: 30, gap: 28..30), 20)?
+    save_across(with_gap(bits: 16, root: 3, end: 30, gap: 28..30), 19)?
+    save_across(with_gap(bits: 16, root: 2, end: 16, gap: 14..16), 17)?
+    save_across(with_gap(bits: 12, root: 2, end: 18, gap: 14..18), 18)?
+}
+
+test "a root folder without a gap for a name is full" {
+    let disk = with_gap(bits: 16, root: 2, end: 31, gap: 14..18)
+    let full = Err("the root folder is full: it cannot grow on a disk like this")
+    assert_eq(Volume.open_to_write(disk)?.save("/a name of five slots, which takes one more than there are", bytes(1)), full)
+}
+
+test "how much room is free" {
+    for bits in [12, 16, 32] {
+        let disk = formatted(bits)
+        // The root folder has one on FAT32.
+        let all = clusters_of(bits) - if bits == 32 { 1 } else { 0 }
+        if bits == 32 {
+            // It can be wrong.
+            var info = disk.sector(INFO)
+            info.set_le(488, u32(7))
+            disk.written.insert(INFO, info)
+        }
+        assert_eq(Volume.open(disk)?.free_bytes()?, all * SECTOR)
+        let volume = Volume.open_to_write(disk)?
+        volume.save("/before", bytes(1))?
+        assert_eq(volume.free_bytes()?, (all - 1) * SECTOR)
+        volume.save("/a", bytes(3 * SECTOR + 1))?
+        volume.create_folder("/b")?
+        assert_eq(volume.free_bytes()?, (all - 6) * SECTOR)
+        let new = volume.new_file()?
+        new.add(bytes(70000))?
+        assert_eq(volume.free_bytes()?, (all - 6 - 128) * SECTOR)
+        new.discard()?
+        volume.save("/a", bytes(1))?
+        volume.remove("/before")?
+        assert_eq(volume.free_bytes()?, (all - 2) * SECTOR)
+        assert_eq(Volume.open(disk)?.free_bytes()?, (all - 2) * SECTOR)
+        if bits == 32 {
+            assert_eq(disk.sector(INFO).u32_le(488), u32(all - 2))
+        }
+    }
+}
+
+test "after a disk failed nothing more is written to it" {
+    let disk = formatted(16)
+    let volume = Volume.open_to_write(disk)?
+    volume.save("/a", bytes("a"))?
+    disk.left = 3
+    let gone = "the disk failed, so the volume has to be opened again: no power"
+    assert_eq(volume.rename(path: "/a", new_path: "/b"), Err(gone))
+    disk.left = -1
+    assert_eq(volume.save("/c", bytes("c")), Err(gone))
+    // A move takes two steps, so what a crash leaves has to be checked.
+    assert_eq(Volume.open_to_write(disk) is Err(_), true)
+    assert_eq(read(Volume.open(disk)?, "/a")?, Some(bytes("a")))
+}

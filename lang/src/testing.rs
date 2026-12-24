@@ -64,6 +64,11 @@
 //! tests, and then with them. A package has one fake of an interface, in any
 //! of its files that use it, for the tests of them all.
 //!
+//! What tests share, and any tests that use it, go in a file of their own
+//! beside the one they are of: `clock_test.sq` for `clock.sq`
+//! ([`crate::package`]). Its functions can call a fake's helpers, as a test
+//! can, and a fake can be in one.
+//!
 //! Functions with contracts are tried without tests of theirs
 //! ([`crate::property`]).
 //!
@@ -202,8 +207,9 @@ pub fn world_proofs(desc: &Descriptor) -> Result<Proofs, String> {
 impl Suite {
     /// The tests of a program or a library.
     pub fn of_program(source: &Source) -> Result<Suite, String> {
-        let (checker, blocks) = program(source)?;
-        Ok(Suite::new(source, checker, blocks))
+        let source = source.for_tests();
+        let (checker, blocks) = program(&source)?;
+        Ok(Suite::new(&source, checker, blocks))
     }
 
     /// The tests of a world's file.
@@ -358,13 +364,16 @@ impl Suite {
     }
 
     /// The functions of the file or package, in order: not its libraries',
-    /// its fakes', nor those that the compiler writes: a record's layout's, and
+    /// its fakes', those in files of tests, nor those that the compiler writes: a record's layout's, and
     /// what passes a world's streams on.
     fn functions(&self) -> Vec<&FnDef> {
         let mut out: Vec<&FnDef> = Vec::new();
         for stmt in &self.file().stmts {
             let line = stmt.pos.line;
-            if line >= IMPORTS_LINE || self.faked.iter().any(|lines| lines.contains(&line)) {
+            if line >= IMPORTS_LINE
+                || self.source.is_in_tests(line)
+                || self.faked.iter().any(|lines| lines.contains(&line))
+            {
                 continue;
             }
             match &stmt.kind {

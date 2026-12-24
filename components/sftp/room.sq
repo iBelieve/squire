@@ -30,27 +30,3 @@ pub fn Hold.set(self, count: Int) -> Result<Nil, Failure>
 fn Hold.drop(self) {
     room.held -= self.count
 }
-
-/// All of it that is left, for tests.
-pub fn all_room() -> Hold {
-    let hold = Hold()
-    let is_set = hold.set(MAX_HELD - room.held)
-    assert(is_set is Ok(_), "there is as much as is left")
-    hold
-}
-
-/// Whether no file has any, for tests.
-pub fn is_empty() -> Bool {
-    room.held == 0
-}
-
-test "there is only so much room" {
-    let rest = all_room()
-    let hold = Hold()
-    assert(hold.set(1) is Err(_), "there was more")
-    assert(hold.set(0) is Ok(_), "nothing did not fit")
-    drop(rest)
-    assert(is_empty(), "it was not given back")
-    assert(hold.set(1) is Ok(_), "there was none")
-    assert(!is_empty(), "it was not taken")
-}

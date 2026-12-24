@@ -1,0 +1,55 @@
+// Tests of files.sq.
+use @/store/{TMP, TRASH}
+use ext4/{Memory, formatted}
+
+/// `parts` as they are saved as the file `place`, through a draft.
+fn begun(store: Store<Memory>, place: Place, parts: List<Bytes>) -> Result<Saving, Str> {
+    let saving = Saving(store, place, 1000)?
+    for part in parts {
+        saving.add(store, part)?
+    }
+    Ok(saving)
+}
+
+test "large files are saved in parts" {
+    let store = Store.open(formatted(.Plain)?)?
+    let place = Place.of(.User)?.join("file")?
+    let data = bytes(700)
+    assert_eq(begun(store, place, [data, data, data])?.finish(store)?, 1)
+    assert_eq(read_all(store, place)?.len(), 2100)
+    // The same contents again are kept once, and none of a draft is left.
+    assert_eq(begun(store, place, [data, bytes(1400)])?.finish(store)?, 2)
+    begun(store, place, [data, data])?.discard(store)
+    let late = begun(store, place, [data, data])?
+    remove(store, place)?
+    assert_eq(late.finish(store), Err("the file was removed or moved while it was saved"))
+    assert_eq(look(store, place)?, None)
+    assert_eq(store.volume.list(store.inode(TMP)?)?.len(), 0)
+}
+
+test "a file that the disk has no room for is not saved" {
+    let store = Store.open(formatted(.Plain)?)?
+    let place = Place.of(.User)?.join("file")?
+    let saving = Saving(store, place, 100_000)?
+    var why = ""
+    while why == "" {
+        if let Err(error) = saving.add(store, bytes(50_000)) { why = error }
+    }
+    assert_eq(look(store, place)?, None)
+    assert_eq(store.volume.list(store.inode(TMP)?)?.len(), 0)
+}
+
+test "a file can be removed when the disk is full" {
+    let store = Store.open(formatted(.Plain)?)?
+    let place = Place.of(.User)?.join("file")?
+    let _ = write_all(store, place, bytes("text"))?
+    let _ = store.change(fn() { store.make_file("{TMP}/filler", bytes(1)) })?
+    var at = 1
+    while store.change(fn() { store.volume.write(store.inode("{TMP}/filler")?, at, bytes(4096)) }) is Ok(_) {
+        at += 4096
+    }
+    assert_eq(write_all(store, Place.of(.User)?.join("other")?, bytes("more")), Err(FULL))
+    remove(store, place)?
+    assert_eq(store.find(place.path())?, None)
+    assert_eq(store.volume.list(store.inode(TRASH)?)?.len(), 0)
+}

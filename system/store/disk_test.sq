@@ -1,0 +1,11 @@
+use ext4/formatted
+
+// A small disk in memory, for each test. It is there from the first use on.
+fake BlockDevice {
+    let disk = formatted(.Plain)
+
+    fn sectors() -> Result<U64, Str> { Ok(u64(disk?.sectors()?)) }
+    fn read(sector: U64, count: U32) -> Result<Bytes, Str> { disk?.read(sector: int(sector), count: int(count)) }
+    fn write(sector: U64, data: Bytes) -> Result<Nil, Str> { disk?.write(int(sector), data) }
+    fn flush() -> Result<Nil, Str> { disk?.flush() }
+}

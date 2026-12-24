@@ -1,0 +1,139 @@
+// Tests of module.sq.
+
+/// A function's code: no locals, and calls of functions whose stand-ins fit in a byte.
+fn calls(funcs: List<Int>, datas: List<U32> = []) -> Option<Code> {
+    var body = bytes([0])
+    var at: List<U32> = []
+    for func in funcs {
+        body.push(0x10)
+        at.push(u32(body.len()))
+        body.push(u8(func))
+    }
+    body.push(END)
+    Some(Code { bytes: body, funcs: at, datas })
+}
+
+/// A program's parts, whose functions are `print` (0), two of the runtime's (1 calls 0
+/// and reads the segment 1; 2 is unused), an import (3) and two of its own (4 calls 3 and
+/// 1; 5 is unused).
+fn example() -> Parts {
+    let ids = [(1, bytes([7])), (2, bytes("import")), (3, bytes(0)), (6, bytes("g")), (7, bytes("e")), (9, bytes(0)), (12, bytes(0)), (10, bytes(0)), (11, bytes(0))]
+    let func = fn(ty: U32, code: Option<Code>) { Func { ty, code } }
+    Parts {
+        sections: ids.iter().map(fn(one) { Section { id: u8(one.0), count: if one.1.len() > 0 { 1 } else { 0 }, items: one.1 } }).to_list(),
+        print: .Console,
+        funcs: [func(0, None), func(1, calls([0], datas: [1])), func(1, calls([])), func(2, None), func(3, calls([3, 1], datas: [3])), func(3, calls([4]))],
+        runtime_funcs: 3,
+        imports: [HostFunc { func: 3, module: "m", name: "i" }],
+        globals: [],
+        exports: [("run", 4)],
+        declared: [],
+        segments: [(false, "a"), (true, "b"), (true, "c")].iter().map(fn(one) { Segment { bytes: bytes(one.1), is_passive: one.0 } }).to_list(),
+        texts: None,
+        names: None,
+    }
+}
+
+/// The sections of a module, by id, without their sizes.
+fn sections_of(pieces: List<Bytes>) -> Map<Int, List<U8>> {
+    var all = bytes(0)
+    for piece in pieces {
+        all.push_bytes(piece)
+    }
+    assert_eq(all[0..8], bytes([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]))
+    var found: Map<Int, List<U8>> = Map()
+    var at = 8
+    while at < all.len() {
+        let (size, start) = all.leb_at(at + 1)
+        found[int(all[at])] = list(all[start..start + size])
+        at = start + size
+    }
+    found
+}
+
+fn after(count: U8, text: Str) -> List<U8> { [count] + list(bytes(text)) }
+
+test "a module has the functions that its exports reach" {
+    let found = sections_of(example().module()?)
+    assert_eq(found[1], [1, 7])
+    // After the runtime's: m.i, a function of type 2.
+    assert_eq(found[2], after(2, "import") + [1, 0x6d, 1, 0x69, 0, 2])
+    // The functions 1 and 4, of types 1 and 3, are 2 and 3 after the two imports.
+    assert_eq(found[3], [2, 1, 3])
+    assert_eq(found[10], [2, 4, 0, 0x10, 0, END, 6, 0, 0x10, 1, 0x10, 2, END])
+    assert_eq(found[7], after(2, "e") + [3, 0x72, 0x75, 0x6e, 0, 3])
+    // Data that is not passive stays, and a segment that is read.
+    assert_eq((found[12], found[11]), ([3], [3, 0x61, 0x62, 1, 0]))
+    assert_eq((found[6], found[9], found.get(0)), (after(1, "g"), [0], None))
+}
+
+test "globals and declared functions are numbered, and texts are a segment" {
+    let init = Code { bytes: bytes([0xd2, 5]), funcs: [1], datas: [] }
+    let found = sections_of(Parts {
+        globals: [Global { ty: bytes([0x70, 0]), init }],
+        declared: [2, 5],
+        texts: Some([bytes("ab"), bytes("c")]),
+        ..example()
+    }.module()?)
+    // The global starts with the function 5, which is now the fourth of its own.
+    assert_eq(found[6], after(2, "g") + [0x70, 0, 0xd2, 4, END])
+    // Nothing reaches 2.
+    assert_eq(found[9], [1, 3, 0, 1, 4])
+    assert_eq((found[12], found[11]), ([4], [4, 0x61, 0x62, 1, 0, 1, 3, 0x61, 0x62, 0x63]))
+}
+
+test "print can be an import of the program, or do nothing" {
+    let world = sections_of(Parts { print: .Func(3), ..example() }.module()?)
+    assert_eq(world[10], [2, 4, 0, 0x10, 0, END, 6, 0, 0x10, 0, 0x10, 1, END])
+    let nowhere = sections_of(Parts { print: .Nowhere, ..example() }.module()?)
+    // It is the first function after the import.
+    assert_eq(nowhere[3], [3, 0, 1, 3])
+    assert_eq(nowhere[10], [3, 2, 0, END, 4, 0, 0x10, 1, END, 6, 0, 0x10, 0, 0x10, 2, END])
+}
+
+test "names are of what the module keeps" {
+    let names = Names {
+        funcs: [(3, "own"), (5, "unused"), (0, "rt.print"), (1, "rt.a"), (2, "rt.b")],
+        locals: [(4, [(0, "x")]), (5, [(0, "y")])],
+        types: [(0, "t")],
+        globals: [],
+        datas: [(1, "rt.d"), (2, "rt.e")],
+        fields: [(7, [(1, "f")])],
+        tags: [(0, "g")],
+    }
+    let found = sections_of(Parts { names: Some(names), texts: Some([]), ..example() }.module()?)
+    let text = fn(s: Str) { [u8(s.byte_len())] + list(bytes(s)) }
+    let part = fn(id: U8, content: List<U8>) { [id, u8(content.len())] + content }
+    assert_eq(found[0], text("name")
+        + part(1, [4, 0] + text("rt.print") + [1] + text("own") + [2] + text("rt.a") + [3] + text("func.3"))
+        + part(2, [1, 3, 1, 0] + text("x"))
+        + part(4, [1, 0] + text("t"))
+        + part(7, [0])
+        + part(9, [2, 1] + text("rt.d") + [3] + text("texts"))
+        + part(10, [1, 7, 1, 1] + text("f"))
+        + part(11, [1, 0] + text("g")))
+    // A world's console has the name that the program gives it.
+    let world = sections_of(Parts { names: Some(names), print: .Func(3), ..example() }.module()?)
+    assert_eq(world[0][5..14], [1, 20, 3, 0] + text("own") + [1])
+}
+
+test "a function that is missing is an error" {
+    let parts = example()
+    assert_eq(Parts { imports: [], ..parts }.module(), Err("function 3 was never generated"))
+    assert_eq(Parts { exports: [("run", 9)], ..parts }.module(), Err("there is no function 9"))
+    assert_eq(Kept { numbers: [None], defined: [], segments: [] }.number(0), Err("the module has no function 0"))
+}
+
+test "what is written can be longer than Bytes can" {
+    let out = Out.new()
+    out.byte(1)
+    out.add(bytes(LONGEST))
+    out.number(300)
+    let whole = Out.new()
+    whole.section(9, out)
+    assert_eq(whole.len(), LONGEST + 7)
+    assert_eq(whole.pieces.iter().map(fn(piece) { piece.len() }).to_list(), [5, LONGEST])
+    assert_eq(whole.last, bytes([0xac, 2]))
+    assert_eq(whole.pieces[0], bytes([9, 0x83, 0x80, 0x40, 1]))
+    assert_eq(whole.pieces[0].leb_at(1), (LONGEST + 3, 4))
+}

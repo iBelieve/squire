@@ -354,7 +354,3 @@ fn Session.item(self, path: Path) -> Result<Item, Failure> {
         None => stored(path),
     }
 }
-
-fake WallClock {
-    fn now() -> U64 { 1_800_000_000 }
-}
