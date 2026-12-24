@@ -1679,7 +1679,7 @@
   ;; until the place that suspended sees mode 2 and goes on running.
   (global $mode (mut i32) (i32.const 0))
   ;; The running task (none in a call of an export that cannot wait), and
-  ;; the call it is part of. While none runs, the last that did.
+  ;; the call it is part of (or was: the last that ran).
   (global $current (mut (ref null $task)) (ref.null $task))
   (global $call (mut (ref null $call)) (ref.null $call))
   ;; Which part of `main` runs (see `Compiler::main`).
@@ -1702,6 +1702,8 @@
   (global $lent (mut (ref null $used)) (ref.null $used))
   (global $lent_len (mut i32) (i32.const 0))
   (global $walks (mut (ref null $walk)) (ref.null $walk))
+  ;; Whether something that waits to drop (`$owed_unowned`) may do so now.
+  (global $may_drop (mut i32) (i32.const 0))
 
   (func $lend (param $x eqref)
     (local $bigger (ref null $used))
@@ -1731,7 +1733,25 @@
     (global.set $lent_len (i32.sub (global.get $lent_len) (i32.const 1)))
     (array.set $used (global.get $lent) (local.get $i)
       (array.get $used (global.get $lent) (global.get $lent_len)))
-    (array.set $used (global.get $lent) (global.get $lent_len) (ref.null eq)))
+    (array.set $used (global.get $lent) (global.get $lent_len) (ref.null eq))
+    (call $given_up (local.get $x)))
+
+  ;; Something is done with the resource, or list of them, `x`: note it if
+  ;; that waits to drop, and nothing else uses it.
+  (func $given_up (param $x eqref)
+    (local $i i32)
+    (local.set $i (global.get $owed_unowned_len))
+    (block $none
+      (loop $look
+        (br_if $none (i32.eqz (local.get $i)))
+        (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+        (br_if $look
+          (i32.eqz (ref.eq
+            (ref.cast eqref (struct.get $owed 0
+              (array.get $owed_list (global.get $owed_unowned) (local.get $i))))
+            (local.get $x)))))
+      (if (i32.eqz (call $is_used (local.get $x)))
+        (then (global.set $may_drop (i32.const 1))))))
 
   ;; Whether something uses the resource, or list of them, `x`.
   (func $is_used (param $x eqref) (result i32)
@@ -1777,8 +1797,8 @@
       (ref.null any) (ref.null $used) (global.get $walks)))
     (global.get $walks))
 
-  ;; The loop ended: whether it walked the list where it is until now.
-  (func $walk_off (param $walk (ref null $walk)) (result i32)
+  ;; The loop ended.
+  (func $walk_off (param $walk (ref null $walk))
     (local $w (ref null $walk))
     (if (ref.eq (global.get $walks) (local.get $walk))
       (then (global.set $walks (struct.get $walk $next (local.get $walk))))
@@ -1790,15 +1810,14 @@
             (local.set $w (struct.get $walk $next (local.get $w)))
             (br $look)))
         (struct.set $walk $next (local.get $w) (struct.get $walk $next (local.get $walk)))))
-    (ref.is_null (struct.get $walk $was (local.get $walk))))
+    (if (i32.eqz (ref.is_null (struct.get $walk $held (local.get $walk))))
+      (then (global.set $may_drop (i32.const 1)))))
 
   ;; Whether `walk` is a loop of another task (not the running one, or one
-  ;; that waits for it) that walks `list` where it is.
+  ;; that waits for it) that walks `list`, or did until that changed.
   (func $walked_by_other (param $walk (ref null $walk)) (param $list eqref) (result i32)
     (local $t (ref null $task))
     (if (i32.eqz (ref.eq (struct.get $walk $list (local.get $walk)) (local.get $list)))
-      (then (return (i32.const 0))))
-    (if (i32.eqz (ref.is_null (struct.get $walk $was (local.get $walk))))
       (then (return (i32.const 0))))
     (local.set $t (global.get $current))
     (block $other
@@ -1810,14 +1829,20 @@
         (br $up)))
     (i32.const 1))
 
-  ;; How many loops of other tasks walk `list` where it is.
-  (func $walks_of_others (param $list eqref) (result i32)
+  ;; How many loops of other tasks walk `list`, or did until it changed; or,
+  ;; if `now`, only those that do.
+  (func $walks_of_others (param $list eqref) (param $now i32) (result i32)
     (local $w (ref null $walk)) (local $n i32)
     (local.set $w (global.get $walks))
     (block $done
       (loop $next
         (br_if $done (ref.is_null (local.get $w)))
-        (local.set $n (i32.add (local.get $n) (call $walked_by_other (local.get $w) (local.get $list))))
+        (local.set $n (i32.add (local.get $n)
+          (i32.and
+            (call $walked_by_other (local.get $w) (local.get $list))
+            (i32.or
+              (i32.eqz (local.get $now))
+              (ref.is_null (struct.get $walk $was (local.get $w)))))))
         (local.set $w (struct.get $walk $next (local.get $w)))
         (br $next)))
     (local.get $n))
@@ -1829,7 +1854,9 @@
     (block $done
       (loop $next
         (br_if $done (ref.is_null (local.get $w)))
-        (if (call $walked_by_other (local.get $w) (local.get $list))
+        (if (i32.and
+              (call $walked_by_other (local.get $w) (local.get $list))
+              (ref.is_null (struct.get $walk $was (local.get $w))))
           (then
             (struct.set $walk $was (local.get $w) (local.get $was))
             (struct.set $walk $held (local.get $w) (local.get $held))))
@@ -2206,10 +2233,10 @@
     (call $context_set (local.get $i))
     (call $turn_over (call $begin)))
 
-  ;; The running call's turn is over with `next` ($go_on): unless it is
-  ;; done, none of its tasks runs until its next.
+  ;; The running call's turn is over with `next` ($go_on): none of its tasks
+  ;; runs until its next, if there is one.
   (func $turn_over (param $next i32) (result i32)
-    (if (local.get $next) (then (global.set $current (ref.null $task))))
+    (global.set $current (ref.null $task))
     (local.get $next))
 
   ;; Go on with a call of an async export, which the component model calls

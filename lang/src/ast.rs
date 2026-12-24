@@ -1356,6 +1356,20 @@ pub fn walk_stmt<'a>(stmt: &'a Stmt, into_fns: bool, visit: &mut impl FnMut(Node
     }
 }
 
+/// Whether a visit by [`walk`], [`walk_stmt`] or [`walk_expr`] (the argument,
+/// given what to visit with) finds the variable `name`, used or assigned.
+pub fn names<'a>(name: &str, visit: impl FnOnce(&mut dyn FnMut(Node<'a>, Seen<'a>))) -> bool {
+    let mut found = false;
+    visit(&mut |node, _| {
+        found |= match node {
+            Node::Expr(Expr::Var(used)) => **used == *name,
+            Node::Stmt(StmtKind::Assign(Target::Var(set), ..)) => **set == *name,
+            _ => false,
+        }
+    });
+    found
+}
+
 /// Visit `expr` and all in it, as [`walk`] does a block.
 pub fn walk_expr<'a>(expr: &'a At<Expr>, into_fns: bool, visit: &mut impl FnMut(Node<'a>, Seen<'a>)) {
     visit(

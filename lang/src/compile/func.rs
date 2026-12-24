@@ -18,7 +18,7 @@ use super::suspend::{Suspending, suspends};
 use super::{CaseBody, Compiler, Constant, Lowered, concrete_in, reference, rt};
 use crate::ast::{
     At, BinOp, Block, Callee, Contract, Expr, FieldsPattern, Filled, FnDef, Form, Holds, Maker, Node,
-    Pattern, Piece, Share, StmtKind, Target, UnOp, changes_late, shares_late, walk_stmt,
+    Pattern, Piece, Share, StmtKind, Target, UnOp, changes_late, shares_late, walk, walk_expr, walk_stmt,
 };
 use crate::check::{collection, is_self, map_types, type_key};
 use crate::interp::is_place;
@@ -836,9 +836,23 @@ impl FnGen {
     /// The code from here on uses the value of the place `e`, in `local` and
     /// of type `ty`, where it stays, until the innermost frame closes or
     /// code leaves that: if it holds resources, they do not drop meanwhile.
-    /// (A variable's cannot: it is their owner, or lent them all along.)
-    fn lend(&mut self, c: &mut Compiler, e: &Expr, local: u32, ty: &Ty) -> Gen {
-        if !c.checker.affine(ty) || matches!(e, Expr::Var(name) if self.lookup(name).is_some()) {
+    /// (A variable's cannot, if it was lent them all along, or if it owns
+    /// them and the code run before then does not name it: `named`.)
+    fn lend(
+        &mut self,
+        c: &mut Compiler,
+        e: &Expr,
+        local: u32,
+        ty: &Ty,
+        named: impl FnOnce(&str) -> bool,
+    ) -> Gen {
+        if !c.checker.affine(ty) {
+            return Ok(());
+        }
+        if let Expr::Var(name) = e
+            && let Some(binding) = self.lookup(name)
+            && (matches!(binding, Binding::Local(local) if self.lent.contains(&local)) || !named(name))
+        {
             return Ok(());
         }
         let lend = helpers::in_use(c, "use", ty)?;
@@ -868,11 +882,12 @@ impl FnGen {
     /// Drop what waited until nothing used it, if that is so now, throwing
     /// the first failure.
     fn drop_unused(&mut self, c: &mut Compiler) {
-        let len = helpers::owed_len(c, Owed::Unowned);
         let settle = helpers::settle(c, Owed::Unowned);
         let first = self.local(reference(rt::ty::bytes));
-        self.emit(I::GlobalGet(len));
+        self.emit(I::GlobalGet(rt::global::may_drop));
         self.open(I::If(BlockType::Empty));
+        self.emit(I::I32Const(0));
+        self.emit(I::GlobalSet(rt::global::may_drop));
         self.emit(I::Call(settle));
         self.emit(I::LocalSet(first));
         self.throw_first(first);
@@ -1092,11 +1107,11 @@ impl FnGen {
         if let Some(noted) = walk.noted {
             self.emit(I::LocalGet(noted));
             self.emit(I::Call(rt::func::walk_off));
-            self.open(I::If(BlockType::Empty));
         }
         self.walk(walk.l, walk.list, -1);
-        if walk.noted.is_some() {
-            self.close();
+        if walk.owns {
+            self.emit(I::LocalGet(walk.l));
+            self.emit(I::Call(rt::func::given_up));
         }
         self.emit(I::I32Const(0));
         self.emit(I::LocalSet(walk.on));
@@ -1299,6 +1314,8 @@ impl FnGen {
         if let Some(saved) = lent {
             self.emit(I::LocalGet(saved));
             self.emit(I::GlobalSet(rt::global::lent_len));
+            self.emit(I::I32Const(1));
+            self.emit(I::GlobalSet(rt::global::may_drop));
         }
         self.emit(I::LocalGet(first));
         self.emit(I::RefIsNull);
@@ -2442,7 +2459,16 @@ impl FnGen {
                 self.emit(I::LocalSet(s));
                 self.frames.push(Vec::new());
                 if lends {
-                    self.lend(c, subject, s, &subject_ty)?;
+                    self.lend(c, subject, s, &subject_ty, |name| {
+                        crate::ast::names(name, |mut visit| {
+                            for arm in arms {
+                                let guard = arm.guard.iter();
+                                guard
+                                    .chain([&arm.body])
+                                    .for_each(|e| walk_expr(e, true, &mut visit));
+                            }
+                        })
+                    })?;
                 }
                 let done = self.open(I::Block(BlockType::Result(val)));
                 let taken = self.local(ValType::I32);
@@ -2577,7 +2603,9 @@ impl FnGen {
             f.drop_unbound(c, &unbound)
         })?;
         if lends {
-            self.lend(c, value, s, ty)?;
+            self.lend(c, value, s, ty, |name| {
+                crate::ast::names(name, |mut visit| walk(body, true, &mut visit))
+            })?;
         }
         self.block(c, body)?;
         let ty = self.block_ty(body);
@@ -4050,7 +4078,13 @@ impl FnGen {
                     temps.push((local, ty.clone()));
                 }
             } else if !late[i] {
-                result = self.lend(c, arg, local, ty);
+                result = self.lend(c, arg, local, ty, |name| {
+                    crate::ast::names(name, |mut visit| {
+                        args[i + 1..]
+                            .iter()
+                            .for_each(|arg| walk_expr(arg, true, &mut visit));
+                    })
+                });
                 if result.is_err() {
                     break;
                 }

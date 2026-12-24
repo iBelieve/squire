@@ -86,10 +86,7 @@ pub fn changeable(c: &mut Compiler, f: &mut FnGen, ty: &Ty, at: u32, what: i32) 
     f.open(I::If(BlockType::Empty));
     f.emit(I::LocalGet(at));
     f.emit(I::Call(own));
-    // It shares them no more.
-    walkers(f, list, at);
-    f.emit(I::I32Const(WALKS));
-    f.emit(I::I32And);
+    walked_by_this(f, list, at);
     f.open(I::If(BlockType::Empty));
     f.emit(I::I32Const(what));
     f.emit(I::Call(rt::func::fail_walked));
@@ -492,10 +489,10 @@ fn list_own(c: &mut Compiler, ty: &Ty) -> u32 {
         f.emit(I::Return);
         f.close();
         f.emit(I::LocalGet(0));
+        f.emit(I::I32Const(1));
         f.emit(I::Call(rt::func::walks_of_others));
-        f.emit(I::LocalTee(n));
         f.open(I::If(BlockType::Empty));
-        // They walk this list no more.
+        // They go on with the old items.
         f.emit(I::LocalGet(0));
         items(f, list, 0);
         match c.checker.affine(ty) {
@@ -522,14 +519,6 @@ fn list_own(c: &mut Compiler, ty: &Ty) -> u32 {
             false => f.emit(I::RefNull(HeapType::Concrete(rt::ty::used))),
         }
         f.emit(I::Call(rt::func::leave_walks));
-        f.emit(I::LocalGet(0));
-        walkers(f, list, 0);
-        f.emit(I::LocalGet(n));
-        f.emit(I::I32Sub);
-        f.emit(I::StructSet {
-            struct_type_index: list,
-            field_index: WALKERS,
-        });
         f.emit(I::Else);
         walkers(f, list, 0);
         f.emit(I::I32Const(!WALKS));
@@ -818,6 +807,17 @@ fn forget_item(f: &mut FnGen, list: u32, array: u32, item: ValType, n: u32) {
     }
 }
 
+/// How many loops of the running task walk the list in `local`.
+fn walked_by_this(f: &mut FnGen, list: u32, local: u32) {
+    walkers(f, list, local);
+    f.emit(I::I32Const(WALKS));
+    f.emit(I::I32And);
+    f.emit(I::LocalGet(local));
+    f.emit(I::I32Const(0));
+    f.emit(I::Call(rt::func::walks_of_others));
+    f.emit(I::I32Sub);
+}
+
 /// As [`changeable`], for the list in local 0, naming the method `who` if it
 /// fails.
 fn changeable_in(c: &mut Compiler, f: &mut FnGen, ty: &Ty, who: &str) {
@@ -827,9 +827,7 @@ fn changeable_in(c: &mut Compiler, f: &mut FnGen, ty: &Ty, who: &str) {
     f.open(I::If(BlockType::Empty));
     f.emit(I::LocalGet(0));
     f.emit(I::Call(own));
-    walkers(f, list, 0);
-    f.emit(I::I32Const(WALKS));
-    f.emit(I::I32And);
+    walked_by_this(f, list, 0);
     f.open(I::If(BlockType::Empty));
     f.text(c, who);
     f.emit(I::Call(rt::func::fail_walked_in));
@@ -2405,11 +2403,6 @@ fn owed_globals(c: &mut Compiler, which: Owed) -> (u32, u32) {
         Owed::Unowned => (globals[0], globals[1]),
         Owed::Retired => (globals[2], globals[3]),
     }
-}
-
-/// The length of a list of what is owed.
-pub fn owed_len(c: &mut Compiler, which: Owed) -> u32 {
-    owed_globals(c, which).1
 }
 
 /// Add a value (an `anyref`) and the function dropping it to a list of

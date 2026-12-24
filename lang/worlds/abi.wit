@@ -266,6 +266,11 @@ interface tasker {
   /// Done once `raise` is called.
   until-raised: async func();
   raise: func();
+  /// The next item of a list, which a Stream kept from one call to the next
+  /// goes through.
+  next-kept: async func() -> option<u32>;
+  /// Puts `n` at the end of that list.
+  add-kept: func(n: u32);
 }
 
 /// Async functions: tasks in an export call (`tasks.sq`).

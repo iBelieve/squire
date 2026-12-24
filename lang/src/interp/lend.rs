@@ -30,6 +30,15 @@ fn count(value: &Value) -> &std::cell::Cell<u32> {
     }
 }
 
+/// Whether something uses `value`, a resource or a list of them.
+pub(super) fn is_used(value: &Value) -> bool {
+    match value {
+        Value::Object(object) => object.lent.get() > 0,
+        Value::List(list) => list.lent.get() > 0 || list.walkers.get() > 0,
+        _ => false,
+    }
+}
+
 impl Lent {
     /// Add the resources `value` is or has in it. Not those in a resource's
     /// fields or a list's items: what uses one of those lends it itself.
@@ -100,10 +109,9 @@ impl Drop for Walking<'_> {
         let at = walks.iter().rposition(|walk| Rc::ptr_eq(walk, &self.walk));
         walks.remove(at.expect("a walk is noted until it ends"));
         drop(walks);
-        if self.walk.was.take().is_none() {
-            let walkers = &self.walk.list.walkers;
-            walkers.set(walkers.get() - 1);
-        }
+        let walkers = &self.walk.list.walkers;
+        walkers.set(walkers.get() - 1);
+        self.walk.was.take();
     }
 }
 
@@ -145,11 +153,7 @@ impl Interp {
     /// Whether `value`, whose owner is done with it, is a resource (or a
     /// list of them) still in use: then it drops once it is not.
     pub(super) fn drops_later(&self, value: &Value) -> bool {
-        let used = match value {
-            Value::Object(object) => object.lent.get() > 0,
-            Value::List(list) => list.lent.get() > 0 || list.walkers.get() > 0,
-            _ => false,
-        };
+        let used = is_used(value);
         if used {
             self.unowned.borrow_mut().push(value.clone());
         }
@@ -187,10 +191,17 @@ impl Interp {
             return 0;
         }
         let tasks = self.tasks.borrow();
+        let mut ours = 0;
         for walk in self.walks.borrow().iter() {
-            let ours = walk.call == tasks.call && tasks.within(tasks.current, walk.task);
+            if !std::ptr::eq(&*walk.list, list) {
+                continue;
+            }
+            if walk.call == tasks.call && tasks.within(tasks.current, walk.task) {
+                ours += 1;
+                continue;
+            }
             let mut was = walk.was.borrow_mut();
-            if ours || was.is_some() || !std::ptr::eq(&*walk.list, list) {
+            if was.is_some() {
                 continue;
             }
             let items = list.borrow().clone();
@@ -199,8 +210,7 @@ impl Interp {
                 items.iter().for_each(|item| lent.add(item));
             }
             *was = Some((items, lent));
-            list.walkers.set(list.walkers.get() - 1);
         }
-        list.walkers.get()
+        ours
     }
 }

@@ -4607,6 +4607,22 @@ fn an_async_export_runs_its_tasks_to_the_end() {
 /// Calls of a component's exports run together: another goes on whenever
 /// one waits, or lets others run.
 #[test]
+fn a_loop_in_a_kept_stream_is_no_loop_of_a_later_call() {
+    let source = std::fs::read_to_string(world_dir().join("tasks.sq")).unwrap();
+    let printed = worlds_agree(
+        &source,
+        &[
+            ("next-kept", vec![]),
+            ("add-kept", vec![Arg::U32(3)]),
+            ("next-kept", vec![]),
+            ("add-kept", vec![Arg::U32(4)]),
+            ("next-kept", vec![]),
+        ],
+    );
+    assert_eq!(printed, ["kept [1, 2, 3]", "kept [1, 2, 3, 4]"]);
+}
+
+#[test]
 fn calls_of_async_exports_overlap() {
     use Arg::{Call, Prev, Strs, U32};
     let source = std::fs::read_to_string(world_dir().join("tasks.sq")).unwrap();

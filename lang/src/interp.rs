@@ -314,6 +314,8 @@ pub struct State {
     unowned: RefCell<Vec<Value>>,
     /// The loops walking lists now.
     walks: RefCell<Vec<Rc<lend::Walk>>>,
+    /// How many calls of a module's exports [`Interp::calls`] made so far.
+    called: Cell<u64>,
     /// The tasks `at_once` started, and which may run.
     tasks: RefCell<Tasks>,
     /// Where `yield` puts its item: the slot of each Iter whose code is
@@ -576,6 +578,15 @@ impl<F: Fn(u32, Vec<Value>) -> Result<Value, String>> Host for F {
     }
 }
 
+/// How a drop outside any call went.
+fn outcome(dropped: Result<(), Flow>) -> Result<(), String> {
+    match dropped {
+        Ok(()) => Ok(()),
+        Err(Flow::Error(e)) => Err(e.report(false)),
+        Err(_) => Err("return, break or continue outside where it belongs".into()),
+    }
+}
+
 /// Where a module's printed lines go: see [`Interp::print_to`].
 pub type PrintFn = dyn Fn(&str);
 
@@ -602,7 +613,8 @@ impl Interp {
         self.output.borrow_mut().clear();
         self.output_bytes.set(0);
         self.retired.borrow_mut().clear();
-        self.unowned.borrow_mut().clear();
+        // What a Stream that a global holds still uses drops once it is done.
+        self.unowned.borrow_mut().retain(lend::is_used);
         *self.tasks.borrow_mut() = Tasks::default();
     }
 
@@ -620,16 +632,13 @@ impl Interp {
                 first = dropped;
             }
         }
-        first
+        // A Stream among them is done with what it used.
+        first.and(outcome(self.drop_unused()))
     }
 
     /// Drop `value`, made by a top-level statement and not kept.
     pub fn finish_value(&self, value: Option<Value>) -> Result<(), String> {
-        match value.map(|value| self.drop_value(value)) {
-            None | Some(Ok(())) => Ok(()),
-            Some(Err(Flow::Error(e))) => Err(e.report(false)),
-            Some(Err(_)) => Err("return, break or continue outside where it belongs".into()),
-        }
+        value.map_or(Ok(()), |value| outcome(self.drop_value(value)))
     }
 
     /// Run a whole program as compiled code runs it: each top-level
@@ -660,7 +669,8 @@ impl Interp {
                 first = dropped;
             }
         }
-        first
+        // A Stream among them is done with what it used.
+        first.and(self.drop_unused().map_err(message))
     }
 
     /// Drop every global's resources, as the session forgets them.
@@ -3158,8 +3168,8 @@ pub fn is_place(expr: &Expr) -> bool {
 /// The scheduler: every task, which one runs, and which may run next.
 #[derive(Default)]
 struct Tasks {
-    /// The number of the call of a module's export they are of, among those
-    /// under way ([`Interp::calls`]); 0 for other code.
+    /// The number of the call of a module's export they are of
+    /// ([`Interp::calls`]); 0 for other code.
     call: u64,
     current: usize,
     /// Each task but the program, by id: the task whose `at_once` started it.
@@ -3257,11 +3267,12 @@ impl Interp {
         };
         let count = calls.len();
         for (i, (f, args)) in calls.iter().enumerate() {
+            self.called.set(self.called.get() + 1);
             open.push(Some(Open {
                 call: Box::pin(self.apply(f, args.clone(), 0)),
                 started: false,
                 tasks: Tasks {
-                    call: i as u64 + 1,
+                    call: self.called.get(),
                     ..Tasks::default()
                 },
                 saved: Saved::default(),

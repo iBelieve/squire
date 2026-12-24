@@ -66,13 +66,15 @@ fn List<T>.get(self, i: Int) -> Option<T> {
 // people.sort_by(fn(p) { (p.city, p.age) }). Items with equal keys keep
 // their order.
 fn List<T>.sort_by<K: Ord>(self, key: fn(T) -> K) -> List<T> {
+    // The list as it is now: it may change while key waits.
+    let items = self
     var places = []
-    for x in self {
+    for x in items {
         places.push((await key(x), places.len()))
     }
     var out = []
     for (_, i) in places.sort() {
-        out.push(self[i])
+        out.push(items[i])
     }
     out
 }
@@ -141,11 +143,14 @@ fn Bytes.chunks(self, n: Int) -> Iter<Bytes> {
 
 // The items backwards.
 fn List<T>.rev(self) -> Iter<T> {
-    var i = self.len()
-    // Walking it (forwards, once per item) locks it, as iter does.
+    // The list as it is now: another task may change it while the loop
+    // waits. Walking it (forwards, once per item) locks it for the loop's
+    // own task, as iter does.
+    let items = self
+    var i = items.len()
     for _ in self {
         i -= 1
-        yield self[i]
+        yield items[i]
     }
 }
 
@@ -557,13 +562,13 @@ fn Map<K, V>.values(self) -> Iter<V> {
 
 // The entries in a map's lists. A change of the map as a loop waits is a
 // change of its hashes, which that loop walks, so it goes on with those it
-// began with; the keys and values they number stay in these lists: more go
-// at the end, and rebuild makes new lists.
+// began with, and with the keys and values they had then.
 fn Map<K, V>.entries(hashes: List<Int>, keys: List<K>, values: List<V>) -> Iter<(K, V)> {
+    let (old_keys, old_values) = (keys, values)
     var i = 0
     for code in hashes {
         if code >= 0 {
-            yield (keys[i], values[i])
+            yield (old_keys[i], old_values[i])
         }
         i += 1
     }
@@ -571,10 +576,11 @@ fn Map<K, V>.entries(hashes: List<Int>, keys: List<K>, values: List<V>) -> Iter<
 
 // The items, of a map's keys or values, that are not removed.
 fn Map<K, V>.each_of<T>(hashes: List<Int>, items: List<T>) -> Iter<T> {
+    let old = items
     var i = 0
     for code in hashes {
         if code >= 0 {
-            yield items[i]
+            yield old[i]
         }
         i += 1
     }

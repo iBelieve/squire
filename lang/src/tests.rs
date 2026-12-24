@@ -6730,6 +6730,28 @@ fn a_streams_writer_goes_on_across_inputs() {
 }
 
 #[test]
+fn what_a_kept_stream_uses_drops_once_it_is_done() {
+    let out = transcript(&[
+        "resource File { name: Str }",
+        "fn File.drop(self) { print(\"closing {self.name}\") }",
+        "resource Desk { var file: File }",
+        "let desk = Desk { file: File { name: \"a\" } }",
+        "fn Desk.set(self) { self.file = File { name: \"b\" } }",
+        "fn names() -> Stream<Str, Str> { match desk.file { f => { yield f.name; yield \"{f.name} again\" } } }",
+        "let s = names()",
+        "await s.next()",
+        "desk.set()",
+        "1 + 1",
+        "await s.next()",
+        "await s.next()",
+    ]);
+    let closed: Vec<usize> = (0..out.len()).filter(|&i| out[i].contains("closing a")).collect();
+    assert_eq!(closed.len(), 1, "{out:?}");
+    let again = out.iter().position(|line| line.contains("a again")).unwrap();
+    assert!(closed[0] > again, "{out:?}");
+}
+
+#[test]
 fn a_streams_writer_fails_with_the_input_it_waited_in() {
     let out = transcript(&[
         "fn slow() -> Stream<List<Int>, Str> { yield await at_once([fn() { await yield_now(); 1 }, fn() { await yield_now(); 2 }]) }",

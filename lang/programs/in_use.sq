@@ -309,3 +309,101 @@ await at_once([fn() { await walk("a") }, fn() { await walk_named() }, fn() { awa
 print(queue)
 fn next() -> Int { queue.pop_first() }
 for _ in queue { print(next()) }
+---
+// Backwards, sorted by what a function that waits gives, and a Map's
+// values: each goes on with what was there.
+var xs = [1, 2, 3, 4]
+fn backwards() {
+    for x in xs.rev() {
+        await yield_now()
+        print("at {x}")
+    }
+}
+fn sorted() -> List<Int> {
+    await xs.sort_by(fn(x) {
+        await yield_now()
+        -x
+    })
+}
+fn change() {
+    xs.insert(0, 0)
+    let _ = xs.pop()
+    let _ = xs.pop()
+    let _ = xs.pop()
+}
+await at_once([fn() { await backwards() }, fn() { change() }])
+print(xs)
+xs = [3, 1, 2]
+let sorts = await at_once([fn() { await sorted() }, fn() {
+    change()
+    xs
+}])
+print(sorts)
+var ages: Map<Str, Int> = Map.new()
+ages["a"] = 1
+ages["b"] = 2
+fn birthday() { ages["b"] = 3 }
+await at_once([
+    fn() {
+        for (name, age) in ages.iter() {
+            await yield_now()
+            print("{name} is {age}")
+        }
+        for age in ages.values() { print(age) }
+    },
+    fn() { birthday() }
+])
+---
+// A local variable given a new value, or taken, by a later argument.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn both(a: File, b: Str) { print("using {a.name} with {b}") }
+fn eat(own file: File) -> Str { "eaten {file.name}" }
+fn renew() {
+    var file = File { name: "a" }
+    both(file, if file.name == "a" {
+        file = File { name: "b" }
+        "new"
+    } else { "old" })
+    print("now {file.name}")
+}
+renew()
+fn give() {
+    let file = File { name: "d" }
+    both(file, eat(file))
+}
+give()
+print("end")
+---
+// The loop's own task cannot change its list, also once another did.
+var xs = [1, 2, 3]
+fn add(x: Int) { xs.push(x) }
+fn walk() {
+    for x in xs {
+        await yield_now()
+        print("at {x}")
+        if x == 2 { add(9) }
+    }
+}
+await at_once([fn() { await walk() }, fn() { add(4) }])
+---
+// One of many that wait to drop goes as soon as nothing uses it.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+resource Desk { var files: List<File> }
+let desk = Desk { files: [File { name: "a" }, File { name: "b" }, File { name: "c" }] }
+fn Desk.close_last(self) {
+    let file = self.files.pop()
+    print("closed {file.name}")
+}
+fn walk() {
+    for file in desk.files {
+        await yield_now()
+        print("at {file.name}")
+    }
+    print("walked")
+}
+await at_once([fn() { await walk() }, fn() {
+    while desk.files.len() > 0 { desk.close_last() }
+}])
+print("end")
