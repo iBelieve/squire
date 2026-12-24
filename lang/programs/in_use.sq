@@ -281,3 +281,31 @@ fn read(file: File) {
 }
 read(desk.file)
 print("not here")
+---
+// Names that only read the list, and pop_first, as other tasks walk it.
+var queue = [1, 2, 3]
+fn walk(who: Str) {
+    for x in queue {
+        await yield_now()
+        print("{who} at {x}")
+    }
+}
+fn walk_named() {
+    let named = queue
+    for x in named {
+        await yield_now()
+        print("named at {x}")
+    }
+    print("named {named}, queue {queue}")
+}
+fn change() {
+    let first = queue.pop_first()
+    queue.insert(0, 9)
+    print("{first} {queue}")
+    await yield_now()
+    queue.push(4)
+}
+await at_once([fn() { await walk("a") }, fn() { await walk_named() }, fn() { await change() }, fn() { await walk("b") }])
+print(queue)
+fn next() -> Int { queue.pop_first() }
+for _ in queue { print(next()) }

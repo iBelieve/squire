@@ -238,6 +238,8 @@ pub struct Types {
     /// The named fields of the cases that have them, by the whole names of
     /// those (`Shape.Rect`).
     case_fields: HashMap<Rc<str>, Rc<[Rc<str>]>>,
+    /// The whole names of each enum's cases, in the order it defines them.
+    cases: HashMap<Rc<str>, Rc<[Rc<str>]>>,
     traits: HashMap<Rc<str>, TraitDefaults>,
 }
 
@@ -317,6 +319,13 @@ pub struct State {
     /// Where `yield` puts its item: the slot of each Iter whose code is
     /// running, the innermost last.
     yielding: RefCell<Vec<Rc<Slot>>>,
+    /// The values of the program's `const`s, worked out as it was built
+    /// ([`crate::comptime`]), by name; None if it was not, as in the REPL,
+    /// where each runs when it is entered, and so does a `comptime assert`.
+    constants: RefCell<Option<Rc<crate::comptime::Constants>>>,
+    /// What reads the files that `embed_bytes` and `embed_text` name, as
+    /// the program is built.
+    embed: RefCell<Option<Rc<crate::comptime::Embed>>>,
 }
 
 /// Where an Iter's code puts the item it yields, for the loop using it;
@@ -674,6 +683,29 @@ impl Interp {
         held.into_iter().map(|(_, value)| value.clone()).collect()
     }
 
+    /// Give the program the values its `const`s had as it was built: it
+    /// does not work them out again, nor run its `comptime assert`s.
+    pub fn set_constants(&self, constants: Rc<crate::comptime::Constants>) {
+        *self.constants.borrow_mut() = Some(constants);
+    }
+
+    /// Let `embed_bytes` and `embed_text` read files with `embed`.
+    pub fn set_embed(&self, embed: Rc<crate::comptime::Embed>) {
+        *self.embed.borrow_mut() = Some(embed);
+    }
+
+    /// The bytes of the file `path` names, for `embed_bytes` on the line
+    /// running now.
+    pub fn embedded(&self, path: &str) -> Result<Vec<u8>, String> {
+        let embed = self.embed.borrow().clone();
+        match embed {
+            Some(embed) => embed(self.line.get(), path),
+            None => Err(format!(
+                "{path} cannot be read here: a const reads files as its package is built, by squire check, test or squire-mkimage"
+            )),
+        }
+    }
+
     /// A global's value.
     pub fn global(&self, name: &str) -> Option<Value> {
         self.globals.borrow().get(name).cloned()
@@ -681,6 +713,16 @@ impl Interp {
 
     /// Define a top-level program's functions, before any of it runs.
     pub fn hoist_globals(&mut self, program: &Block) {
+        // The consts the build worked out have their values before any code
+        // runs.
+        let constants = self.constants.borrow().clone();
+        for stmt in program.stmts.iter().filter(|s| s.comptime) {
+            if let (StmtKind::Let(name, ..), Some(constants)) = (&stmt.kind, &constants)
+                && let Some(value) = constants.get(name)
+            {
+                self.define(name, value.clone(), &None);
+            }
+        }
         for stmt in &program.stmts {
             let StmtKind::Type(def) = &stmt.kind else {
                 continue;
@@ -731,6 +773,12 @@ impl Interp {
                     }
                 }
                 TypeBody::Enum(cases) => {
+                    let names = cases
+                        .iter()
+                        .map(|(case, _)| format!("{}.{case}", def.name).into());
+                    Rc::make_mut(&mut self.types.borrow_mut())
+                        .cases
+                        .insert(def.name.clone(), names.collect());
                     for (case, holds) in cases {
                         if let Holds::Fields(fields) = holds {
                             let names = fields.iter().map(|(f, _)| f.clone()).collect();
@@ -846,6 +894,8 @@ impl Interp {
             Value::Char(_) => "Char".into(),
             Value::Str(_) => "Str".into(),
             Value::Bytes(_) => "Bytes".into(),
+            Value::U8x16(_) => "U8x16".into(),
+            Value::Mask16(_) => "Mask16".into(),
             Value::List(_) => "List".into(),
             Value::Iter(_) => "Iter".into(),
             Value::Writer(_) => return None,
@@ -1301,7 +1351,22 @@ impl Interp {
     async fn stmt(&self, stmt: &Stmt, env: Option<Env>) -> Eval {
         self.line.set(stmt.pos.line);
         let env = &env;
+        let built = stmt.comptime && env.is_none() && self.constants.borrow().is_some();
         match &stmt.kind {
+            // What the build worked out: an assert that held, a const's value.
+            StmtKind::Expr(_) if built => Ok(Value::Nil),
+            StmtKind::Let(name, ..) if built => {
+                let value = self
+                    .constants
+                    .borrow()
+                    .as_ref()
+                    .and_then(|c| c.get(name).cloned());
+                let Some(value) = value else {
+                    return self.fail(format!("{name} has no value from the build"));
+                };
+                self.define(name, value, env);
+                Ok(Value::Nil)
+            }
             StmtKind::Expr(expr) => self.expr(expr, env).await,
             StmtKind::Let(name, _, value, _) => {
                 let value = self.take(value, env).await?;
@@ -1776,6 +1841,7 @@ impl Interp {
                 }
                 (UnOp::Neg, Value::Float(x)) => Value::Float(-x),
                 (UnOp::Not, Value::Bool(b)) => Value::Bool(!b),
+                (UnOp::Not, Value::Mask16(bits)) => Value::Mask16(!bits),
                 _ => return self.fail("bad operand".into()),
             },
             Expr::And(left, right) => {
@@ -2084,9 +2150,27 @@ impl Interp {
         })
     }
 
+    /// The whole names of the cases of the enum `name`, in order.
+    fn cases_of(&self, name: &str) -> Rc<[Rc<str>]> {
+        self.types.borrow().cases.get(name).cloned().unwrap_or_default()
+    }
+
+    /// Which of its enum's cases `value` is, from 0.
+    fn case_index(&self, value: &Value) -> Option<i64> {
+        let Value::Case(case, _) = value else {
+            return None;
+        };
+        let cases = self.cases_of(case.rsplit_once('.')?.0);
+        i64::try_from(cases.iter().position(|c| c == case)?).ok()
+    }
+
     /// Evaluate a method call.
     async fn eval_method(&self, expr: &Expr, env: &Option<Env>) -> Eval {
         Ok(match expr {
+            Expr::Method(_, _, _, Callee::Cases(of)) => {
+                let cases = self.cases_of(of);
+                Value::list(cases.iter().map(|case| Value::Case(case.clone(), None)).collect())
+            }
             Expr::Method(receiver, name, args, chosen) => {
                 // What the checker chose: a later method of the same name
                 // does not change what this code calls.
@@ -2098,6 +2182,15 @@ impl Interp {
                 }
                 all.extend(args);
                 match chosen {
+                    Callee::Cases(_) => unreachable!("has no receiver"),
+                    Callee::CaseIndex => {
+                        let passed = self.args_for(&all, |_| false, env).await?;
+                        let value = match self.case_index(&passed.values[0]) {
+                            Some(index) => Ok(Value::Int(index)),
+                            None => self.fail("not a case".into()),
+                        };
+                        self.after(passed.lent, passed.temps, value)?
+                    }
                     Callee::Method(f) | Callee::Static(f) => {
                         self.call_global(f, &all, resources, env).await?
                     }
@@ -2755,6 +2848,9 @@ impl Interp {
             (BinOp::Same | BinOp::NotSame, Value::Object(a), Value::Object(b)) => {
                 Value::Bool(Rc::ptr_eq(&a, &b) == (op == BinOp::Same))
             }
+            (BinOp::BitAnd, Value::Mask16(a), Value::Mask16(b)) => Value::Mask16(a & b),
+            (BinOp::BitOr, Value::Mask16(a), Value::Mask16(b)) => Value::Mask16(a | b),
+            (BinOp::BitXor, Value::Mask16(a), Value::Mask16(b)) => Value::Mask16(a ^ b),
             (BinOp::Add, Float(a), Float(b)) => Float(a + b),
             (BinOp::Sub, Float(a), Float(b)) => Float(a - b),
             (BinOp::Mul, Float(a), Float(b)) => Float(a * b),

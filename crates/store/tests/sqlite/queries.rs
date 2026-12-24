@@ -310,7 +310,7 @@ const CONSTANTS: [&str; 24] = [
     "'é'", "x'61'", "x''", "x'31'", "'12'", "1e999", "'Inf'", "\"zz\"", "\"1\"",
 ];
 
-fn pick<'a>(rng: &mut Rng, from: &[&'a str]) -> &'a str {
+pub fn pick<'a>(rng: &mut Rng, from: &[&'a str]) -> &'a str {
     from[rng.below(from.len())]
 }
 

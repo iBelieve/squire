@@ -96,7 +96,7 @@ fn Shape.area(self) -> Float {
     }
 }
 
-let shapes = [Shape.Circle(1.0), .Rect { corner: Point { x: 0.0, y: 1.0 }, width: 2.0, height: 3.0 }, .Empty]
+const shapes = [Shape.Circle(1.0), .Rect { corner: Point { x: 0.0, y: 1.0 }, width: 2.0, height: 3.0 }, .Empty]
 for s in shapes {
     print(s.area())
 }

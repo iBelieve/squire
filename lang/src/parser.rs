@@ -7,8 +7,8 @@
 
 use crate::ast::{
     AVAILABLE, Args, Arm, At, BinOp, Block, Callee, CaseName, Contract, Expr, FieldsPattern, FnDef, Form,
-    Holds, ImplDef, Maker, Mutable, Note, Param, Pattern, Piece, RangePattern, Stmt, StmtKind, Target,
-    TraitDef, TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
+    Holds, ImplDef, IsSync, Maker, Mutable, Note, Param, Pattern, Piece, RangePattern, Stmt, StmtKind,
+    Target, TraitDef, TraitMethod, TypeBody, TypeDef, TypeExpr, UnOp,
 };
 use crate::check::reader::width;
 use crate::export::{Exports, Interface, Kind};
@@ -238,6 +238,7 @@ impl<'a> Reader<'a> {
         Use {
             line: self.line(),
             optional: self.flag(),
+            every: self.flag(),
             package: self.string(),
             version: self.optional(Self::string),
             interfaces: self
@@ -284,16 +285,20 @@ impl<'a> Reader<'a> {
     }
 
     fn whole_stmt(&mut self) -> Stmt {
+        let (pos, end, public) = (self.pos(), self.number(), self.flag());
+        let (kind, comptime) = self.stmt();
         Stmt {
-            pos: self.pos(),
-            end: self.number(),
-            public: self.flag(),
-            kind: self.stmt(),
+            pos,
+            end,
+            public,
+            comptime,
+            kind,
         }
     }
 
-    fn stmt(&mut self) -> StmtKind {
-        match self.number() {
+    /// A statement, and whether it runs as the program is built.
+    fn stmt(&mut self) -> (StmtKind, bool) {
+        let kind = match self.number() {
             0 => StmtKind::Expr(self.expr()),
             1 => {
                 let (name, ty) = (self.text(), self.optional(Self::ty));
@@ -357,8 +362,14 @@ impl<'a> Reader<'a> {
                 condition: self.expr(),
                 shown: self.values(),
             })),
+            15 => {
+                let (name, ty) = (self.text(), self.optional(Self::ty));
+                return (StmtKind::Let(name, ty, self.expr(), Mutable(false)), true);
+            }
+            16 => return (StmtKind::Expr(self.expr()), true),
             kind => unknown("statement", kind),
-        }
+        };
+        (kind, false)
     }
 
     /// A pattern, the value it is for, and the block that goes with them.
@@ -488,7 +499,11 @@ impl<'a> Reader<'a> {
     fn ty(&mut self) -> TypeExpr {
         match self.number() {
             0 => TypeExpr::Named(self.text(), self.list(Self::ty)),
-            1 => TypeExpr::Fn(self.list(Self::ty), self.optional(Self::ty).map(Box::new)),
+            kind @ (1 | 3) => TypeExpr::Fn(
+                self.list(Self::ty),
+                self.optional(Self::ty).map(Box::new),
+                IsSync(kind == 3),
+            ),
             2 => TypeExpr::Tuple(self.list(Self::ty)),
             kind => unknown("written type", kind),
         }
@@ -667,6 +682,7 @@ impl<'a> Reader<'a> {
             }),
             9 => Pattern::Tuple(self.list(Self::pattern)),
             10 => Pattern::Or(self.list(Self::pattern)),
+            11 => Pattern::Const(self.text()),
             kind => unknown("pattern", kind),
         }
     }

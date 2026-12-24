@@ -7,10 +7,10 @@ use sha256/Hasher
 
 /// The folder of the blobs, which are in folders by the first two digits of
 /// their hashes.
-let BLOBS = "/squire/blobs"
+const BLOBS = "/squire/blobs"
 
 /// The extended attribute with how many versions use a blob.
-let USES = "user.squire.uses"
+const USES = "user.squire.uses"
 
 fn folder_of(saved: Saved) -> Str {
     "{BLOBS}/{saved.hash.byte_slice(start: 0, end: 2)}"
@@ -141,6 +141,7 @@ pub class Draft {
     /// Whether its file may be there: a change that failed can turn out to
     /// have happened.
     var begun: Bool,
+    invariant size >= 0
 }
 
 pub fn Draft.new<D: Disk>(store: Store<D>) -> Draft {

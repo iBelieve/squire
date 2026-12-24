@@ -80,6 +80,7 @@ impl Field {
             StorageType::I8 => 1,
             StorageType::I16 => 2,
             StorageType::Val(ValType::I64 | ValType::F64) => 8,
+            StorageType::Val(ValType::V128) => 16,
             // References too.
             StorageType::Val(_) => 4,
         }

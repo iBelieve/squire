@@ -56,6 +56,7 @@ Some(Shown { all: [[6, 1, 0], [2]], names: Map { "a": [1] } }) [[6, 1, 0, 7], [2
 Some(Shown { all: [[6, 1, 0, 7], [2]], names: Map { "a": [1] } }) [[6, 1, 0, 7], [8]]
 Some(Shown { all: [[6, 1, 0, 7], [8]], names: Map { "a": [1] } }) Map { "a": [1, 0] }
 7 Some(Shown { all: [[6, 1, 0, 7], [8]], names: Map { "a": [1, 0] } }) [[6, 1, 0], [8]]
+6 Some(Shown { all: [[6, 1, 0], [8]], names: Map { "a": [1, 0] } }) [[1, 0], [8]]
 [[[3, 4]]] []
 ---
 Some(Shown { all: [[1], [2]] }) [[1, 0], [2]]

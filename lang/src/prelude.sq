@@ -305,21 +305,34 @@ fn Iter<T>.to_list(self) -> List<T> {
 
 class Map<K: Hash, V> {
     // Entry i, in the order they went in, is keys[i] with values[i].
-    // hashes[i] is the key's hash, or -1 once the entry is removed: its
-    // key and value go when rebuild next packs the entries.
+    // hashes[i] is the key's hash, 0 if that is not worked out yet, or -1
+    // once the entry is removed: its key and value go when rebuild next
+    // packs the entries.
     var hashes: List<Int>
     var keys: List<K>
     var values: List<V>
     // Where each entry is, by hash: the entry's number plus one at its
-    // hash's place, or at the first free place (0) after it. Its length
-    // is a power of two, or 0 while the map has never held anything.
+    // hash's place, or at the first free place (0) on the way from there,
+    // in longer and longer steps. Its length is a power of two, or 0 while
+    // there are 8 entries at most: then a search just looks at each.
+    // A search looks at 64 places at most: whoever picks the keys can
+    // pick many with one hash, and each search would go through them all.
     var table: List<Int>
+    // The entries that found none of their places free, as a balanced
+    // binary tree by key (an AA tree), so finding one takes few steps
+    // whatever the keys are. tree[0] is the number of the entry on top.
+    // tree[number] is an entry's node: the numbers of the entries on top of
+    // the part before it and of the part after it, or 0, which each fit 20
+    // bits; and above those its level, which keeps the tree balanced (see
+    // __graft). A removed entry's node stays, and the same key put back
+    // goes after it.
+    var tree: List<Int>
     // How many entries are not removed.
     var count: Int
 }
 
 fn Map<K, V>.new() -> Map<K, V> {
-    Map { hashes: [], keys: [], values: [], table: [], count: 0 }
+    Map { hashes: [], keys: [], values: [], table: [], tree: [], count: 0 }
 }
 
 // A map of (key, value) pairs, like Map.from(names.iter().zip(ages)). Of
@@ -336,22 +349,61 @@ fn Map<K, V>.len(self) -> Int {
     self.count
 }
 
-// The number of the key's entry, or -1 if it has none.
+// What hashes holds for the key when it goes in: only a table needs its
+// hash.
+fn Map<K, V>.code(self, key: K) -> Int {
+    if self.table.len() == 0 { 0 } else { key.hash() & 9223372036854775807 }
+}
+
+// The number of the key's entry, or below 0 if it has none.
 fn Map<K, V>.entry_of(self, key: K) -> Int {
-    if self.count == 0 {
+    self.search(key, self.code(key))
+}
+
+// The same, for a key with this code. If it has no entry and there is a
+// table, -1 minus where to put one (see place): the number of a free place
+// in the table; or, above 20 bits, 1 more than the way to a place in the
+// tree: a bit for each step, 1 if it goes to the part after, the first step
+// lowest.
+fn Map<K, V>.search(self, key: K, code: Int) -> Int {
+    if self.table.len() == 0 {
+        for i in 0..self.hashes.len() {
+            if self.keys[i] == key && self.hashes[i] >= 0 {
+                return i
+            }
+        }
         return -1
     }
-    let code = key.hash() & 9223372036854775807
     let mask = self.table.len() - 1
     var at = code & mask
-    while self.table[at] != 0 {
+    for step in 1..65 {
         let i = self.table[at] - 1
+        if i < 0 {
+            return -1 - at
+        }
         if self.hashes[i] == code && self.keys[i] == key {
             return i
         }
-        at = (at + 1) & mask
+        at = (at + step) & mask
     }
-    -1
+    // All its places are taken, so it can be in the tree.
+    var number = if self.tree.len() == 0 { 0 } else { self.tree[0] }
+    var path = 0x100000
+    var step = path
+    while number != 0 {
+        let order = key.__key_order(self.keys[number - 1])
+        if order == 0 && self.hashes[number - 1] >= 0 {
+            return number - 1
+        }
+        number = self.tree[number]
+        if order >= 0 {
+            path += step
+            number = number >> 20
+        }
+        number = number & 0xfffff
+        step += step
+    }
+    -1 - path
 }
 
 fn Map<K, V>.contains_key(self, key: K) -> Bool {
@@ -375,7 +427,8 @@ fn Map<K, V>.at(self, key: K) -> V {
 // Give the key this value: a new key goes last, and one already there
 // keeps its place. m[key] = value does this.
 fn Map<K, V>.insert(self, own key: K, own value: V) -> Nil {
-    let i = self.entry_of(key)
+    var code = self.code(key)
+    let i = self.search(key, code)
     if i >= 0 {
         self.values[i] = value
         return
@@ -383,7 +436,15 @@ fn Map<K, V>.insert(self, own key: K, own value: V) -> Nil {
     if self.count >= 600000 {
         assert(false, "a Map can hold at most 600000 keys")
     }
-    let code = key.hash() & 9223372036854775807
+    // The ninth entry makes a table of all of them. Their hashes come
+    // before any change, as a key can be nested too deeply to have one.
+    let size = self.table.len()
+    if size == 0 && self.count == 8 {
+        for j in 0..8 {
+            self.hashes[j] = self.keys[j].hash() & 9223372036854775807
+        }
+        code = key.hash() & 9223372036854775807
+    }
     // The hashes first: if a loop is walking the map this fails, with
     // nothing changed yet.
     self.hashes.push(code)
@@ -391,10 +452,10 @@ fn Map<K, V>.insert(self, own key: K, own value: V) -> Nil {
     self.values.push(value)
     self.count += 1
     // At least a quarter of the table stays free, so searches are short.
-    if self.hashes.len() * 4 > self.table.len() * 3 {
+    if self.hashes.len() > (if size == 0 { 8 } else { size / 4 * 3 }) {
         self.rebuild()
-    } else {
-        self.place(code: code, number: self.hashes.len())
+    } else if size > 0 {
+        self.place(number: self.hashes.len(), missing: i)
     }
 }
 
@@ -421,14 +482,17 @@ fn Map<K, V>.clear(self) -> Nil {
     self.rebuild()
 }
 
-// Put the entry numbered number (from 1) in the table.
-fn Map<K, V>.place(self, code: Int, number: Int) -> Nil {
-    let mask = self.table.len() - 1
-    var at = code & mask
-    while self.table[at] != 0 {
-        at = (at + 1) & mask
+// Put the entry numbered number (from 1) where search did not find it.
+fn Map<K, V>.place(self, number: Int, missing: Int) -> Nil {
+    let place = -1 - missing
+    if place < 0x100000 {
+        self.table[place] = number
+        return
     }
-    self.table[at] = number
+    while self.tree.len() <= number {
+        self.tree.push(0)
+    }
+    __graft(self.tree, (place >> 20) - 1, number)
 }
 
 // Drop the removed entries, and make the table again, big enough for as
@@ -449,6 +513,11 @@ fn Map<K, V>.rebuild(self) -> Nil {
         self.keys = keys
         self.values = values
     }
+    self.table = []
+    self.tree = []
+    if self.count <= 8 {
+        return
+    }
     var table = [0, 0, 0, 0, 0, 0, 0, 0]
     // A list holds at most 1048576 items.
     while table.len() < self.count * 2 && table.len() < 1048576 {
@@ -456,7 +525,7 @@ fn Map<K, V>.rebuild(self) -> Nil {
     }
     self.table = table
     for i in 0..self.hashes.len() {
-        self.place(code: self.hashes[i], number: i + 1)
+        self.place(number: i + 1, missing: self.search(self.keys[i], self.hashes[i]))
     }
 }
 
@@ -466,6 +535,7 @@ fn Map<K, V>.copy(self) -> Map<K, V> {
         keys: list(self.keys),
         values: list(self.values),
         table: list(self.table),
+        tree: list(self.tree),
         count: self.count,
     }
 }

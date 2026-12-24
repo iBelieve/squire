@@ -1,5 +1,5 @@
 // Chains of Iter adapters and consumers over lists, ranges and strings.
-let xs = [3, 1, 4, 1, 5, 9, 2, 6]
+const xs = [3, 1, 4, 1, 5, 9, 2, 6]
 print(xs.iter().map(fn(x) { x * 10 }).sum())
 print(xs.iter().filter(fn(x) { x % 2 == 1 }).to_list())
 print((0..10).iter().map(fn(i) { i * i }).take(4).to_list())
@@ -23,7 +23,7 @@ print(total, seen)
 print((1..4).iter().map(double).to_list())
 let triple = fn(x: Int) -> Int { x * 3 }
 print((1..4).iter().map(triple).to_list())
-let base = 100
+const base = 100
 print((1..4).iter().map(fn(x) { x + base }).filter(fn(x) { x != base + 2 }).to_list())
 ---
 // A function whose result is an Iter yields its items: its body runs
@@ -155,7 +155,7 @@ fn Point.coords(self) -> Iter<Int> {
     yield self.x
     yield self.y
 }
-let ps = [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }]
+const ps = [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }]
 print(ps.iter().map(fn(p) { p.x + p.y }).to_list())
 print(ps[1].coords().to_list())
 print([Some(1), None, Some(3)].iter().filter(fn(o) { o != None }).count())
@@ -253,12 +253,12 @@ for x in xs.iter() {
 }
 ---
 // An error in a closure of a chain stops it.
-let xs = [1, 2, 0, 4]
+const xs = [1, 2, 0, 4]
 print(xs.iter().map(fn(x) { 12 / x }).take(2).to_list())
 print(xs.iter().map(fn(x) { 12 / x }).sum())
 ---
 // rev walks a list or range backwards; zip pairs items with a list's.
-let xs = [1, 2, 3]
+const xs = [1, 2, 3]
 print(xs.rev().to_list(), (0..4).rev().to_list(), (3..1).rev().to_list(), [].rev().count())
 print(xs.iter().zip(["a", "b"]).to_list(), (0..2).iter().zip(xs).to_list())
 print(xs.rev().zip(xs).map(fn(p) { p.0 * p.1 }).sum())
@@ -334,7 +334,7 @@ fn work(tag: Str) -> Int {
 print(await at_once([fn() { await work("a") }, fn() { await work("b") }]))
 ---
 // Bytes, one at a time.
-let b = bytes("héllo")
+const b = bytes("héllo")
 print(b.iter().to_list(), b.iter().count(), bytes(0).iter().count())
 print(b.iter().map(fn(x) { u32(x) }).to_list(), b.iter().filter(fn(x) { x > 127 }).count())
 // A loop goes through the bytes as they were when it started.
@@ -351,7 +351,7 @@ for part in grows.chunks(3) {
 print(grows)
 ---
 // Chunks: of Bytes as Bytes, of any Iter as lists; the last may be short.
-let b = bytes("abcdefg")
+const b = bytes("abcdefg")
 for part in b.chunks(3) {
     print(part, part.utf8())
 }
@@ -386,7 +386,7 @@ print(await (0..5).iter().map(fn(x) { await slow(x) }).chunks(2).to_list())
 ---
 print(bytes(3).chunks(0).count())
 ---
-let size = -2
+const size = -2
 print([1].iter().chunks(size).to_list())
 ---
 // A built-in function passed by its name, as a function of the program is.
@@ -649,3 +649,31 @@ fn pairs() -> Option<Str> {
 }
 print(pairs())
 print(some([1, 2, 3].iter(), keep: fn(x) { x > 1 }).to_list())
+---
+// A function passed by its name, where the loop it is called in is compiled in place.
+fn short(n: Int) -> Bool { n < 3 }
+fn fails(n: Int) -> Int { 6 / (2 - n) }
+fn slow(n: Int) -> Int {
+    await yield_now()
+    n + 1
+}
+fn same<T>(x: T) -> T { x }
+fn Int.steps(self) -> List<Int> { (0..self).iter().to_list() }
+fn counted(it: Iter<Int>, f: fn(Int) -> Int) -> Int {
+    let twice = fn(n: Int) { await f(await f(n)) }
+    var total = 0
+    for await n in it { total += await twice(n) * 100 + await f(n) }
+    total
+}
+fn nested(it: Iter<Int>, f: fn(Int) -> Int) -> Int { await counted(it.map(f), f) }
+print([1, 2, 3].iter().filter(short).map(same).to_list(), [2, 1].iter().map(Int.steps).to_list())
+print(await [1, 2].iter().map(slow).map(slow).to_list(), await counted([1, 2].iter(), slow), await nested([1, 2].iter(), slow))
+{
+    let short = fn(n: Int) { n > 2 }
+    print([1, 2, 3].iter().filter(short).to_list())
+}
+var late = same
+print([4].iter().map(late).to_list())
+late = fn(n: Int) { n * 2 }
+print([4].iter().map(late).to_list())
+print([1, 2].iter().map(fails).to_list())

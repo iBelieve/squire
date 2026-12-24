@@ -6,10 +6,10 @@ use @/table/Table
 use disk/{Disk, SECTOR}
 
 /// The most bytes `Volume.read` reads at a time: the most Bytes can hold.
-pub let MAX_READ = 1048576
+pub const MAX_READ = 1048576
 
 /// How many sectors of a root folder without clusters are read at a time.
-let ROOT_PIECE = 32
+const ROOT_PIECE = 32
 
 /// The file system on a disk.
 pub class Volume<D: Disk> {
@@ -24,6 +24,7 @@ pub class Volume<D: Disk> {
     /// there need not go through all before it: the file's first cluster,
     /// how many clusters into it, and which one that is.
     var spot: (Int, Int, Int),
+    invariant table.layout.last == layout.last && spot.1 >= 0
 }
 
 /// The file system on `disk`, to read it, or why it cannot be read.
@@ -175,7 +176,10 @@ pub fn Volume<D>.read(self, file: Entry, start: Int, count: Int) -> Result<Bytes
 }
 
 /// The cluster `index` clusters into `file`, which has to be that long.
-fn Volume<D>.cluster_of(self, file: Entry, index: Int) -> Result<Int, Str> {
+fn Volume<D>.cluster_of(self, file: Entry, index: Int) -> Result<Int, Str>
+    requires index >= 0
+    ensures Ok(cluster) => self.layout.has(cluster)
+{
     let (first, at, cluster) = self.spot
     let known = first == file.cluster && at <= index
     var i = if known { at } else { 0 }

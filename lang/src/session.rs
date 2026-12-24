@@ -2,10 +2,9 @@
 
 use crate::ast::{Block, Expr, StmtKind};
 use crate::builtins::{BUILTINS, is_internal};
-use crate::check::{Body, Checked, Checker, Kind, Shown};
+use crate::check::{Body, Checked, Checker, Kind, Purity, Shown};
 use crate::interp::{Interp, is_place};
 use crate::parser::parse;
-use crate::purity::{Pass, Purity};
 use crate::value::Value;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -100,6 +99,8 @@ const HELP: &[&str] = &[
     "  p.set_bytes(2, q)  p.push_bytes(q)              write Bytes over, or after, others",
     "  record Head le { kind: U16 at 0, id: Bytes at 2..8 }    where its fields are in Bytes (le or be):",
     "                                  Head.from_bytes(p, at)?  h.write_to(p, at)  h.to_bytes()  Head.size()",
+    "  let v = s.u8x16_at(i)            16 bytes of a Str or Bytes at once: m = v.equals(b) or v.less_than(b)",
+    "                                  says for which (m | n, m & n, !m, m.any_set()), and m.before_first() how far",
     "  'a'  '\\n'  for c in s { ... }  c.is_ascii_digit()    Char: one character (a code point)",
     "  s.byte_len()  s.byte_at(i)  s.byte_slice(start: i, end: j)  s.byte_find(t)    a Str's UTF-8 bytes (fast)",
     "  s.char_len()  s.char_at(i)  s.substring(start: i, end: j)  s.find(t)    its characters (walk it)",
@@ -125,7 +126,7 @@ const HELP: &[&str] = &[
     "                                  Eq (a == b), Hash (keys of a Map, items of a Set), Ord (a < b, sort)",
     "  test \"sums\" { assert_eq([1, 2].iter().sum(), 3) }    a unit test: runs here at once, and in a",
     "                                  file with squire test (builds leave it out)",
-    "  types: Nil Bool Int U8..S32 Float Char Str Bytes Range List<T> Map<K, V> Set<T> Iter<T>",
+    "  types: Nil Bool Int U8..S32 Float Char Str Bytes U8x16 Mask16 Range List<T> Map<K, V> Set<T> Iter<T>",
     "         Option<T> Result<T, E> fn(T) -> U",
     "Redefine a function and every caller uses the new one; a global may change",
     "its type only while nothing else uses it.",
@@ -282,14 +283,17 @@ impl Session {
                 .chain(COMMANDS.iter().map(|line| line.to_string()))
                 .collect(),
             "defs" => {
-                let mut pass = Pass::new(&self.checker);
                 let mut lines: Vec<String> = self
                     .checker
                     .globals()
                     .iter()
                     .filter(|(name, _)| !self.prelude.contains(*name))
                     .map(|(name, global)| match global.kind {
-                        Kind::Fn => format!("{name} : {}, {}", global.scheme, pass.function(name).brief()),
+                        Kind::Fn => format!(
+                            "{name} : {}, {}",
+                            global.scheme,
+                            self.checker.purity(name).brief()
+                        ),
                         _ => format!("{name} : {}", global.scheme),
                     })
                     .collect();
@@ -348,7 +352,7 @@ impl Session {
                 }
             }
             "type" if self.is_fn(arg) => {
-                let purity = Pass::new(&self.checker).function(&arg.into());
+                let purity = self.checker.purity(arg);
                 let why = match &purity {
                     Purity::Not(why) => format!(": it {why}"),
                     _ => String::new(),
@@ -409,7 +413,6 @@ impl Session {
     /// The type of each function `program` defines or names, with whether it
     /// is pure: `fn(Int) -> Int, pure`.
     fn add_purity(&self, program: &Block, shown: &mut [Shown]) {
-        let mut pass = Pass::new(&self.checker);
         for (stmt, shown) in program.stmts.iter().zip(shown) {
             let (name, ty) = match (&stmt.kind, shown) {
                 (StmtKind::Fn(_), Shown::Defined(defined)) => {
@@ -422,7 +425,7 @@ impl Session {
                 },
                 _ => continue,
             };
-            let purity = pass.function(name);
+            let purity = self.checker.purity(name);
             ty.push_str(", ");
             ty.push_str(purity.brief());
         }

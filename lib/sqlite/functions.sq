@@ -10,7 +10,7 @@ pub enum Function {
 }
 
 /// The most arguments there can be, where any number will do.
-let ANY = 1000
+const ANY = 1000
 
 /// The function `name`, in lower case, and the fewest and the most arguments
 /// it takes.
@@ -61,13 +61,13 @@ pub fn Function.call(self, values: List<Value>, collation: Collation) -> Result<
     if let Some(value) = self.with_null(values, collation)? {
         return Ok(value)
     }
-    if values.iter().any(fn(v) { v.is_null() }) {
+    if values.iter().any(Value.is_null) {
         return Ok(.Null)
     }
     let first = values[0]
     Ok(match self {
         .Abs => match first {
-            .Integer(n) if n == LEAST => { return Err("integer overflow") }
+            .Integer(LEAST) => { return Err("integer overflow") }
             .Integer(n) => .Integer(n.abs()),
             _ => .Real(first.as_float().abs()),
         },
@@ -164,7 +164,7 @@ fn Function.of_text(self, texts: List<Str>) -> Result<Value, Str> {
 }
 
 /// The most bytes of a pattern.
-let MAX_PATTERN = 50_000
+const MAX_PATTERN = 50_000
 
 /// The character that is all of `value`; None for NULL.
 fn escape_in(value: Value) -> Result<Option<Char>, Str> {

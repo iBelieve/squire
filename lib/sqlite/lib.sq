@@ -24,21 +24,29 @@
 // can finish our journals as we can its own. So all of a statement or a
 // transaction is in the file, or nothing, also when the power fails.
 //
-// A query is on one table, or none, with WHERE, ORDER BY, LIMIT, DISTINCT and
-// aggregates of the whole table. INSERT, UPDATE, DELETE, CREATE and DROP of
-// tables and indexes, transactions and savepoints are all there, but for
-// triggers, views, generated columns, foreign keys, RETURNING and a SELECT in
-// another. What is not there is an error that says so, and so is a file that
-// it would read wrongly: one with changes in a WAL, or with text in UTF-16.
-// Files in WAL mode or with auto_vacuum can only be read. What is in a file
-// is not trusted: a damaged one gives errors, and never stops the program.
+// Queries can have joins of every kind, GROUP BY, queries in each other, WITH
+// (also RECURSIVE), UNION and the like, and views. INSERT, UPDATE, DELETE,
+// CREATE and DROP of tables, indexes and views, transactions and savepoints
+// are all there, but for triggers, generated columns, foreign keys, window
+// functions, row values and RETURNING. What is not there is an error that
+// says so, and so is a file that it would read wrongly: one with changes in a
+// WAL, or with text in UTF-16. Files in WAL mode or with auto_vacuum can only
+// be read. What is in a file is not trusted: a damaged one gives errors, and
+// never stops the program.
+//
+// Rows without an ORDER BY can come in another order than SQLite's, which may
+// read an index. So can what follows from that order: the rows a LIMIT
+// leaves, or group_concat.
 //
 // What it cannot do as SQLite does gives an error, never another answer:
 // - Text, BLOBs and rows have at most 1 MiB.
 // - Text is always UTF-8. A BLOB that is not cannot become text.
-// - Rows to sort, those that DISTINCT tells apart, and the text of
-//   group_concat take at most 16 MiB of memory together.
-// - An expression has at most 200 levels. SQLite allows 1000.
+// - Rows to sort, those that DISTINCT, GROUP BY or UNION tell apart, those of
+//   queries that are read more than once, and the text of group_concat take
+//   at most 16 MiB of memory together.
+// - An expression has at most 200 levels. SQLite allows 1000. There can be
+//   about 100 queries in each other, with those of the views and WITHs they
+//   read, and as many in all as their plans fit in 8 MiB.
 pub use @/file/File
 pub use @/database/Database
 pub use @/query/Rows

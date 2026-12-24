@@ -1,0 +1,16 @@
+[package]
+name = "squire-net-tests"
+version = "0.1.0"
+description = "Runs the network stack (components/netstack, written in Squire) on the host, to test it against Linux's"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Only Linux has the network interfaces it uses: there is nothing here for
+# other systems.
+[target.'cfg(target_os = "linux")'.dependencies]
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+lang = { path = "../../lang", default-features = false }
+libc = "0.2"
+squire-engine = { workspace = true, features = ["compiler"] }
+wasmtime = { workspace = true, features = ["cranelift", "runtime", "gc", "gc-copying", "std", "component-model", "component-model-async", "async"] }

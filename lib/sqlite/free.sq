@@ -7,11 +7,11 @@ use @/pages/Pages
 
 /// Where the first page has the list's first page, and how many pages are
 /// free.
-let FIRST = 32
-let COUNT = 36
+const FIRST = 32
+const COUNT = 36
 
 /// The most pages a database can have.
-let MOST = 0xffff_fffe
+const MOST = 0xffff_fffe
 
 /// A page that nothing uses, all zeros. The database is as large as before
 /// if one was free.

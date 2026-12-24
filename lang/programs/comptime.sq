@@ -1,0 +1,68 @@
+// Constants, worked out as the program is built: numbers, text, lists of
+// each kind (numbers come from the program's data), records, cases,
+// tuples and the bytes of a file.
+fn crc_entry(n: U32) -> U32 {
+    var c = n
+    for _ in 0..8 {
+        c = if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 }
+    }
+    c
+}
+
+fn crc(table: List<U32>, data: Bytes) -> U32 {
+    var c: U32 = 0xFFFF_FFFF
+    for b in data {
+        c = table[int((c ^ u32(b)) & 0xFF)] ^ (c >> 8)
+    }
+    c ^ 0xFFFF_FFFF
+}
+
+const TABLE: List<U32> = (0..256).iter().map(fn(n) { crc_entry(u32(n)) }).to_list()
+comptime assert(TABLE[1] == 0x7707_3096, "the standard's table")
+const SIZE = 4 * 1024
+const HALF = SIZE / 2
+const NAME = "squire"
+const SMALL: List<U8> = [1, 2, 255]
+const WIDE: List<U16> = [1, 65535]
+const SIGNED: List<S8> = [-1, 127, -128]
+const BIG: List<U64> = [0, 18446744073709551615]
+const FLOATS = [0.5, -2.25]
+const CHARS = ['a', 'é']
+const FLAGS = [true, false]
+const WORDS = (0..1500).iter().map(fn(n) { "w{n}" }).to_list()
+const GRID = [[1, 2], [3]]
+const PAIR = (7, "seven")
+const NOTHING: Option<Int> = None
+const SOME = Some(HALF)
+const FAILED: Result<Int, Str> = Err("no")
+const EMPTY: List<Str> = []
+const FILE = embed_bytes("programs/comptime.bin")
+const TEXT = embed_text("programs/comptime.txt").split("\n").first().unwrap_or("")
+const CHECK = crc(TABLE, bytes("123456789"))
+comptime assert(CHECK == 0xCBF4_3926, "CRC-32 of 123456789")
+
+record Point { x: Int, y: Int }
+enum Shape { Dot, Circle(Float), Rect { w: Int, h: Int } }
+
+const ORIGIN = Point { x: 0, y: SIZE }
+const SHAPES = [Shape.Dot, Shape.Circle(1.5), Shape.Rect { w: 2, h: 3 }]
+
+fn area(s: Shape) -> Float {
+    match s {
+        .Dot => 0.0,
+        .Circle(r) => 3.0 * r * r,
+        .Rect { w, h } => float(w * h),
+    }
+}
+
+print(SIZE, HALF, NAME, SMALL, WIDE, SIGNED, BIG, FLOATS, CHARS, FLAGS)
+print(WORDS.len(), WORDS[0], WORDS[1499], GRID, PAIR, NOTHING, SOME, FAILED, EMPTY)
+print(FILE.len(), FILE[7], FILE[8], TEXT, CHECK == crc(TABLE, bytes("123456789")))
+print(ORIGIN, SHAPES.iter().map(area).to_list())
+print(TABLE[255] == crc_entry(255), TABLE.len())
+// A const's list and bytes are copied when changed: the const keeps its own.
+var mine = bytes(FILE)
+mine[0] = 0
+var more = list(SMALL)
+more.push(4)
+print(FILE[0], mine[0], SMALL, more)

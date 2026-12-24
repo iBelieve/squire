@@ -19,6 +19,10 @@ pub enum Ty {
     Str,
     /// A buffer of bytes (WIT's `list<u8>`), which can change.
     Bytes,
+    /// Sixteen bytes that code works on at once: `s.u8x16_at(i)`.
+    U8x16,
+    /// Which of sixteen bytes something holds for: `v.equals(' ')`.
+    Mask16,
     /// `start..end`: a range of Ints.
     Range,
     List(Rc<Ty>),
@@ -230,6 +234,8 @@ impl Ty {
             "Char" => Ty::Char,
             "Str" => Ty::Str,
             "Bytes" => Ty::Bytes,
+            "U8x16" => Ty::U8x16,
+            "Mask16" => Ty::Mask16,
             "Range" => Ty::Range,
             _ => Width::named(name)?.ty(),
         })
@@ -357,6 +363,8 @@ impl fmt::Display for Show<'_> {
             Ty::Int => f.write_str("Int"),
             Ty::Sized(width) => f.write_str(width.name()),
             Ty::Bytes => f.write_str("Bytes"),
+            Ty::U8x16 => f.write_str("U8x16"),
+            Ty::Mask16 => f.write_str("Mask16"),
             Ty::Float => f.write_str("Float"),
             Ty::Char => f.write_str("Char"),
             Ty::Str => f.write_str("Str"),
@@ -379,6 +387,10 @@ impl fmt::Display for Show<'_> {
                 for (i, param) in params.iter().enumerate() {
                     if i > 0 {
                         f.write_str(", ")?;
+                    }
+                    // As in lang/parser/types.sq.
+                    if matches!(param, Ty::Fn(_, _, eff) if eff.is_never()) {
+                        f.write_str("sync ")?;
                     }
                     write!(f, "{}", show(param))?;
                 }
@@ -499,7 +511,7 @@ mod tests {
             vec![Ty::list(Ty::Int), Ty::func(vec![Ty::Int], Ty::Bool)],
             Ty::Nil,
         );
-        assert_eq!(ty.to_string(), "fn(List<Int>, fn(Int) -> Bool)");
+        assert_eq!(ty.to_string(), "fn(List<Int>, sync fn(Int) -> Bool)");
         let scheme = Scheme {
             params: Rc::new(["T".into()]),
             bounds: Rc::new([Rc::new([])]),

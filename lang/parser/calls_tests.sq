@@ -50,9 +50,29 @@ test "calls, more" {
     all_answer([
         ("{{ let m = Map.from([(1, 2)].iter()); m.insert(2, 3); m.len() }}", "1:40: m is not a var, so the Map in it cannot change: define it with var m = ..., take it with own, or change a copy: var copy = m.copy()"),
         ("trait T {{ fn f(self, a: Int, b: Int) -> Int }}; fn g<X: T>(x: X) -> Int {{ x.f(1, 2) }}", "1:78: name this argument of T.f, as a: ... (a and b are of one type, so nothing would tell if they were swapped)"),
-        ("let p: Port = 3; print(p.foo())", "1:1: unknown type Port (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums); 1:26: cannot tell the type of this, for its .foo(): add a type"),
+        ("let p: Port = 3; print(p.foo())", "1:1: unknown type Port (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, U8x16, Mask16, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums); 1:26: cannot tell the type of this, for its .foo(): add a type"),
         ("type A = Int where self > 0\ntrait Show {{ fn show(self) -> Str }}\nimpl Show for Int {{ fn show(self) -> Str {{ \"a\" }} }}\nfn p<T: Show>(x: T) -> Str {{ x.show() }}\nfn q(a: A) -> Str {{ p(a) + a.show() }}", "type A; trait Show; impl Show for Int; p: fn<T: Show>(T) -> Str; q: fn(A) -> Str"),
     ])
+}
+
+test "the numbers of an enum's cases" {
+    let enums = "enum Side {{ Left, Right }}\nenum Shape {{ Dot, Circle(Int) }}\ntype Port = U16 where self > 0\n"
+    let types = "enum Side; enum Shape; type Port; "
+    let answers = [
+        ("fn f(s: Side) -> Int {{ s.index() }}", "{types}f: fn(Side) -> Int"),
+        ("fn f() {{ Side.cases() }}", "{types}f: fn() -> List<Side>"),
+        ("fn Side.cases() -> Int {{ 1 }}\nfn f() -> Int {{ Side.cases() }}", "{types}Side.cases: fn() -> Int; f: fn() -> Int"),
+        ("fn f(s: Shape) -> Int {{ s.index() }}", "4:27: index() is for an enum whose cases all hold nothing, and some of Shape's hold values"),
+        ("fn f(x: Option<Int>) -> Int {{ x.index() }}", "4:33: index() is for an enum whose cases all hold nothing, and some of Option<Int>'s hold values"),
+        ("Shape.cases()", "4:7: Shape.cases() lists the cases of an enum that all hold nothing, and some of Shape's hold values"),
+        ("fn f(s: Side) -> Int {{ int(s) }}", "4:24: int: takes an integer, Float, Char or Str, not Side"),
+        ("Side.Left.index(1)", "4:11: Side.index takes 0 arguments, not 1"),
+        ("fn Side.index(self) -> Str {{ \"mine\" }}\nfn f(s: Side) -> Str {{ s.index() }}", "{types}Side.index: fn(Side) -> Str; f: fn(Side) -> Str"),
+        ("Side.cases(1)", "4:6: Side.cases takes 0 arguments, not 1"),
+        ("Side.Left.cases()", "4:11: Side has no method cases: fn Side.cases(self) defines one"),
+        ("Port.cases()", "4:6: Port has no static function cases: fn Port.cases(...) defines one"),
+    ]
+    all_answer(answers.iter().map(fn(a) { ("{enums}{a.0}", a.1) }).to_list())
 }
 
 test "calls, one input after another" {
@@ -202,5 +222,28 @@ test "calls, one input after another" {
             ("enum Color {{ Red, Green }}; enum Light {{ Red, Lit(Color), Mix {{ a: Color, b: Color }} }}; record Pen {{ color: Color, spare: Option<Color> = Some(.Green) }}; class Can {{ var color: Color }}; fn name(c: Color) -> Str {{ match c {{ .Red => \"r\", Color.Green => \"g\" }} }}; fn id<T>(x: T) -> T {{ x }}", "enum Color; enum Light; record Pen; class Can; name: fn(Color) -> Str; id: fn<T>(T) -> T"),
             ("id(.Green)", "1:4: nothing here says which enum .Green is a case of: write Color.Green"),
         ],
+    ])
+}
+
+test "a type's functions as values" {
+    let file = "resource File {{ name: Str }}\nfn File.drop(self) {{ print(self.name) }}\nfn File.eat(own self) -> Str {{ self.name }}\nfn File.new(name: Str) -> File {{ File {{ name }} }}\nfn File.title(self) -> Str {{ self.name }}"
+    let defines = "resource File; File.drop: fn(File); File.eat: fn(File) -> Str; File.new: fn(Str) -> File; File.title: fn(File) -> Str"
+    all_follow([
+        [(file, defines), ("File.new", "fn(Str) -> File"), ("let f = File.title", "f: fn(File) -> Str"), ("[1].iter().map(File.new).to_list()", "1:21: argument 1 of Iter.map should be fn(Int) -> _, not fn(Str) -> File")],
+        [(file, defines), ("File.drop", "1:6: drop runs by itself when the owner is done with it, so it is never passed as a value")],
+        [(file, defines), ("File.eat", "1:6: File.eat takes own parameters, so it is only called, never passed as a value")],
+        [(file, defines), ("File.size", "1:6: File has no function size: fn File.size(self) defines one")],
+        [(file, defines), ("{{ let File = (1, 2); File.0 }}", "Int")],
+        [("enum Side {{ Left, Right }}", "enum Side"), ("Side.cases", "1:6: Side.cases is built in: call it, or pass fn() {{ Side.cases() }} instead")],
+        [("enum Side {{ Left, Right }}", "enum Side"), ("Side.index", "1:6: index is a built-in method: call it, or pass fn(x) {{ x.index() }} instead")],
+        [("trait Show {{ fn show(self) -> Str }}", "trait Show"), ("[1].iter().map(Show.show)", "1:21: Show.show is a trait's: call it on a value, or pass fn(x) {{ x.show() }} instead")],
+        [("record Size le {{ n: U32 at 0 }}", "record Size; Size.size: fn() -> Int; Size.from_bytes: fn(Bytes, Int) -> Result<Size, Str>; Size.write_to: fn(Size, Bytes, Int); Size.to_bytes: fn(Size) -> Bytes"), ("Size.to_bytes", "fn(Size) -> Bytes")],
+        [("record Size le {{ n: U32 at 0 }}", "record Size; Size.size: fn() -> Int; Size.from_bytes: fn(Bytes, Int) -> Result<Size, Str>; Size.write_to: fn(Size, Bytes, Int); Size.to_bytes: fn(Size) -> Bytes"), ("Size.write_to", "1:6: Size.write_to changes what it is given, so it is only called, never passed as a value")],
+    ])
+    all_answer([
+        ("[\"a\"].iter().map(Str.byte_len).to_list()", "1:22: byte_len is a built-in method: call it, or pass fn(x) {{ x.byte_len() }} instead"),
+        ("Set.insert", "1:5: Set.insert changes what it is given, so it is only called, never passed as a value"),
+        ("Map.at", "1:5: Map's method at is its own: write m[key]"),
+        ("Str.nope", "1:5: Str has no function nope: fn Str.nope(self) defines one"),
     ])
 }

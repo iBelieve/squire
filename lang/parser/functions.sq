@@ -67,7 +67,7 @@ fn Checker.node_of(self, eff: Eff, name: Str) -> Int {
     let why = "{name} is a trait's method, and a trait's methods cannot suspend (not yet)"
     match eff {
         .Suspends => self.unknowns.effects.flag(n, Why { at: self.at, what: why }),
-        _ if eff == NEVER => self.unknowns.effects.pin_never(n, why),
+        _ if eff == NEVER => self.unknowns.effects.pin_never(n, why, self.at),
         _ => {}
     }
     n

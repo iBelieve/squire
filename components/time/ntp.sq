@@ -32,24 +32,24 @@ record Message be {
 }
 
 /// Version 4, from a client.
-let REQUEST = u8(0x23)
-let SENDER = u8(0x07)
-let SERVER = u8(0x04)
+const REQUEST = u8(0x23)
+const SENDER = u8(0x07)
+const SERVER = u8(0x04)
 /// The bits for leap seconds, if the server's clock was never set.
-let NOT_SET = u8(0xc0)
+const NOT_SET = u8(0xc0)
 
-let MAX_STRATUM = 15
+const MAX_STRATUM = 15
 
 /// The most that the server's clock may be off by, in 65536ths of a second.
-let MAX_OFF = u32(65536)
+const MAX_OFF = u32(65536)
 
-let SECOND = 1_000_000_000
+const SECOND = 1_000_000_000
 
 /// From 1900 to 1970, in seconds.
-let TO_1970 = 2_208_988_800
+const TO_1970 = 2_208_988_800
 
 /// 2026-12-01, in seconds since 1970. It is later than that.
-let EARLIEST = 1_796_083_200
+const EARLIEST = 1_796_083_200
 
 /// The request with this random number.
 pub fn request(number: U64) -> Bytes {
@@ -97,8 +97,8 @@ fn as_ntp(seconds: Int, quarters: Int) -> U64 {
     (u64((seconds + TO_1970) % 0x1_0000_0000) << 32) + (u64(quarters) << 30)
 }
 
-let THEN = 1_800_000_000
-let NUMBER = u64(0x1234_5678_9abc_def0)
+const THEN = 1_800_000_000
+const NUMBER = u64(0x1234_5678_9abc_def0)
 
 /// A good answer to the request with `NUMBER`, but for what is given: it was
 /// there for a quarter of a second.

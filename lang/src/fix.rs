@@ -12,7 +12,6 @@
 //! knows nothing of fixes, and one that finds other code than it expects
 //! gives none.
 
-use crate::builtins::{self, Does};
 use crate::diag::{Diagnostic, Kind};
 use crate::front;
 use crate::lexer::{Piece, Pos, Tok, lex};
@@ -54,6 +53,17 @@ pub fn of(error: &Diagnostic, text: &str) -> Option<Fix> {
                 "make it a let".into(),
                 vec![(code.range(code.here), "let".into())],
             )
+        }
+        "use-const" => {
+            let code = Code::at(text, at)?;
+            // After its `pub`, if it has one.
+            let at = if code.is(code.here, &Tok::Pub) {
+                code.here + 1
+            } else {
+                code.here
+            };
+            code.is(at, &Tok::Let).then_some(())?;
+            ("make it a const".into(), vec![(code.range(at), "const".into())])
         }
         "unused-value" => unused_value(&Code::at(text, at)?, message)?,
         "argument-names" => argument_name(&Code::at(text, at)?, message)?,
@@ -432,9 +442,7 @@ fn unused_value(code: &Code, message: &str) -> Option<Edits> {
     let changes = call
         .trim_start_matches('.')
         .strip_suffix("(...)")
-        .is_some_and(|name| {
-            name == "remove" || builtins::find(name).is_some_and(|b| b.effect != Does::Nothing)
-        });
+        .is_some_and(|name| matches!(name, "remove" | "insert" | "pop" | "at_once"));
     if !(passes_on || changes || code.is(start, &Tok::Await)) {
         return None;
     }
@@ -497,6 +505,10 @@ fn argument_name(code: &Code, message: &str) -> Option<Edits> {
 /// `await` goes before a call, or after a loop's `for`; or out.
 fn needs_await(code: &Code, message: &str) -> Option<Edits> {
     let here = code.here;
+    // Its author knows whether what it is passed may suspend.
+    if message.contains("unless its parameter's type is sync fn") {
+        return None;
+    }
     if message.contains("remove the `await`") {
         // A loop's error is at its start: `for await x in`, or `in await`.
         let at = match code.is(here, &Tok::For) && !code.is(here + 1, &Tok::Await) {
@@ -851,6 +863,8 @@ mod tests {
                 "fn f(xs: List<Str>) { for x in xs { print(x) } }",
             ),
         ]);
+        // It may be meant for a `sync fn`.
+        left(&[("fn f(g: fn()) { g() }", "needs-await")]);
     }
 
     #[test]

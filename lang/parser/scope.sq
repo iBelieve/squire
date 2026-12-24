@@ -4,7 +4,10 @@ use @/builtins/builtin
 use @/checker/Checker
 use @/known/{Global, Kind, Slot}
 use @/lexer/Pos
+use @/notes/Note
 use @/own/collection
+use @/places/Place
+use @/vars_given/Stays
 use @/types/{Scheme, Ty, mono}
 
 /// Who lent a local its list. It cannot change here, but it may change later
@@ -46,6 +49,8 @@ pub class Local {
     /// Whether it is a parameter whose Bytes the function changes for its caller.
     var changes: Bool,
     var lender: Option<Lender>,
+    /// If it is an item of a list that a loop walks: the place of those items.
+    var item_of: Option<Place>,
     /// The line of a function in it that uses it: a list in a `var` that a
     /// function uses cannot move, as the function could still change it.
     var captured: Option<U32>,
@@ -54,9 +59,17 @@ pub class Local {
     var uses_lent: Option<Str>,
     /// What it has of the lists in it.
     var has: Has,
+    /// If it is a `let` name for a list at a place, which nothing yet keeps through it: the
+    /// note of that place there.
+    var reads: Option<Note>,
     /// How often code names it, and how often only to change the list in it.
     var named: Int,
     var only_changed: Int,
+    /// For a `var`, whether code changes the list in it, where the lists it was given stay
+    /// if they have another name too, and the `var`s that its list moved to.
+    var list_changes: Bool,
+    var stays: Option<Stays>,
+    var moved_to: List<Local>,
     /// The parameters of a function defined by `fn`.
     var slots: Option<List<Slot>>,
 }
@@ -72,11 +85,16 @@ pub fn Local.new(ty: Ty, kind: Kind, at: Pos) -> Local {
         is_owned: false,
         changes: false,
         lender: None,
+        item_of: None,
         captured: None,
         uses_lent: None,
         has: .All,
+        reads: None,
         named: 0,
         only_changed: 0,
+        list_changes: false,
+        stays: None,
+        moved_to: [],
         slots: None,
     }
 }
@@ -227,7 +245,7 @@ pub fn Checker.note_read(self, name: Str) {
 pub fn Checker.note_change(self, name: Str) {
     if let Some((depth, local)) = self.local(name) {
         local.is_changed = true
-        for around in self.loops {
+        for around in self.loops + self.heads {
             around.changed.insert((depth, name))
         }
     }
@@ -252,8 +270,10 @@ pub fn Checker.not_shadowing(self, name: Str, is_fresh: Bool) -> Result<Nil, Str
 }
 
 pub fn Checker.define(self, name: Str, ty: Ty, kind: Kind) -> Result<Nil, Str> {
-    if builtin(own_name(name)) is Some(_) {
-        return Err("{name} is built in: pick another name")
+    if let Some(found) = builtin(own_name(name)) {
+        if found.only_on() is None {
+            return Err("{name} is built in: pick another name")
+        }
     }
     if let Some((key, method)) = method_parts(name) {
         hides_built_in(key, method)?
@@ -329,14 +349,14 @@ pub fn method_parts(name: Str) -> Option<(Str, Str)> {
 /// Names of built-in types, which cannot be defined again.
 pub let BUILT_IN_TYPES = [
     "Nil", "Bool", "Int", "U8", "U16", "U32", "U64", "S8", "S16", "S32", "Float", "Char", "Str", "Bytes", "Range", "List",
-    "Iter", "Option", "Result",
+    "U8x16", "Mask16", "Iter", "Option", "Result",
 ]
 
 /// Fail if the method `key.method` would hide a built-in method: `xs.len()`
 /// always means the built-in, whatever is defined later.
 pub fn hides_built_in(key: Str, method: Str) -> Result<Nil, Str> {
     match builtin(method) {
-        Some(found) if found.is_method && BUILT_IN_TYPES.contains(key) =>
+        Some(found) if found.is_method && BUILT_IN_TYPES.contains(key) && found.only_on().unwrap_or(key) == key =>
             Err("{method} is a built-in method ({found.usage}): {key} cannot have one of its own, so pick another name"),
         _ => Ok(nil),
     }

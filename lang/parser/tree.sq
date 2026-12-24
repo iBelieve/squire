@@ -50,6 +50,8 @@ pub record InterfaceUse {
     at: Pos,
     /// Whether the file can do without them.
     optional: Bool,
+    /// Whether it uses every provider there is, each a value: `use every`.
+    every: Bool,
     package: Str,
     version: Option<Str>,
     /// As Squire writes them.
@@ -115,6 +117,9 @@ pub record Stmt {
     /// The line it ends on.
     end: U32,
     public: Bool,
+    /// Whether it runs as the program is built: a `const`, which is a `let`, or a
+    /// `comptime assert`, which is an expression.
+    comptime: Bool = false,
     kind: StmtKind,
 }
 
@@ -233,7 +238,8 @@ pub record Param { name: Str, ty: Option<Type>, owned: Bool, default: Option<Exp
 
 pub enum Type {
     Named { name: Name, args: List<Type> },
-    Fn { params: List<Type>, ret: Option<Type> },
+    /// `sync fn(Int) -> Str` if `is_sync`: one that cannot suspend.
+    Fn { params: List<Type>, ret: Option<Type>, is_sync: Bool },
     Tuple(List<Type>),
 }
 
@@ -374,6 +380,8 @@ pub enum Pattern {
     Char(Char),
     Str(Str),
     Bool(Bool),
+    /// `OFFER`: the value of a const.
+    Const(Name),
     /// A range of integers, or of characters, by their numbers (`chars`).
     Range { chars: Bool, start: Option<Integer>, end: Option<Integer>, included: Bool },
     Case { case: CaseName, inner: Option<Pattern> },

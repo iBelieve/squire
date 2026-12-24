@@ -1,18 +1,20 @@
 // A database, the queries it answers and the statements that change it.
-use @/bind/Given
+use @/bind/{Clock, Given}
 use @/change/{run_delete, run_insert, run_update}
-use @/create/{SEQUENCE, create_index, create_table, drop_thing}
+use @/create/{SEQUENCE, create_index, create_table, create_view, drop_thing}
 use @/file/{File, Memory}
 use @/pages/Pages
 use @/parser/Parser
-use @/query/{Query, Rows, Turn}
-use @/schema/{Conflict, Table, Thing, find_table, no_table, things}
+use @/plan/Query
+use @/query/{Rows, Turn}
+use @/schema/{Conflict, Relation, Table, Thing, find_table, find_view, things}
+use @/select/Common
 use @/statements/{Insert, Statement}
 use @/value/{Value, lower, real}
 use @/write/{Setter, Target}
 
 /// The most tables whose columns are kept.
-let KEPT = 100
+const KEPT = 100
 
 /// A database.
 pub class Database<F: File> {
@@ -71,16 +73,12 @@ pub fn Database<F>.query(self, sql: Str, parameters: List<Value> = []) -> Result
 
 fn Database<F>.rows_of(self, sql: Str, parameters: List<Value>) -> Result<Rows<F>, Str> {
     let parser = Parser(sql)?
-    let .Select(select) = parser.only_statement()? else {
+    let (.Select(select), _) = parser.only_statement()? else {
         return Err("only a SELECT gives rows: use execute")
     }
-    let given = self.given(parser, parameters)?
+    let given = self.given(parser, [], parameters)?
     self.refresh()?
-    let table = match select.table {
-        Some((name, _)) => self.table(name)?,
-        None => no_table(),
-    }
-    Rows(Query(select, table, given)?, self.pages, self.turn)
+    Rows(Query(select, given, None, None, .All)?, self.pages, self.turn)
 }
 
 /// Run `sql`, a statement that is not a SELECT, with `parameters` as for
@@ -91,8 +89,9 @@ fn Database<F>.rows_of(self, sql: Str, parameters: List<Value>) -> Result<Rows<F
 /// happened, unless the statement says OR FAIL.
 pub fn Database<F>.execute(self, sql: Str, parameters: List<Value> = []) -> Result<Int, Str> {
     let parser = Parser(sql)?
-    let statement = parser.only_statement()?
-    self.run_one(parser, statement, parameters)
+    let (statement, with) = parser.only_statement()?
+    let given = self.given(parser, with, parameters)?
+    self.run_one(statement, given)
 }
 
 /// Run the statements in `sql`, with a semicolon after each, until one
@@ -104,23 +103,23 @@ pub fn Database<F>.run(self, sql: Str) -> Result<Nil, Str> {
         if parser.peek() == .End {
             return Ok(nil)
         }
-        let statement = parser.statement()?
+        let (statement, with) = parser.statement()?
         if parser.peek() != .End {
             parser.expect_sign(";")?
         }
-        let _ = self.run_one(parser, statement, [])?
+        let _ = self.run_one(statement, self.given(parser, with, [])?)?
     }
 }
 
 /// The statement, if there is only one.
-fn Parser.only_statement(self) -> Result<Statement, Str> {
+fn Parser.only_statement(self) -> Result<(Statement, List<Common>), Str> {
     let statement = self.statement()?
     let _ = self.sign(";")
     if self.peek() == .End { Ok(statement) } else { self.wrong() }
 }
 
-/// What the statement that `parser` has read is given.
-fn Database<F>.given(self, parser: Parser, parameters: List<Value>) -> Result<Given, Str> {
+/// What the statement that `parser` has read after `with` is given.
+fn Database<F>.given(self, parser: Parser, with: List<Common>, parameters: List<Value>) -> Result<Given, Str> {
     if parameters.len() != parser.parameters {
         return Err("the statement has {parser.parameters} parameters, and was given {parameters.len()} values")
     }
@@ -131,7 +130,8 @@ fn Database<F>.given(self, parser: Parser, parameters: List<Value>) -> Result<Gi
             _ => value,
         }
     }).to_list()
-    Ok(Given { values, now: if parser.timed { self.file.now() } else { Ok(0) } })
+    let clock = Clock(fn() { self.file.now() })
+    Ok(Given { values, with_queries: true, find: fn(name) { self.relation(name) }, with, ..Given.alone(clock) })
 }
 
 /// See what others changed in the file, unless a transaction is under way.
@@ -162,20 +162,31 @@ fn Database<F>.forget_tables(self) -> Nil {
     self.tables.clear()
 }
 
+/// The table or the view called `name`.
+fn Database<F>.relation(self, name: Str) -> Result<Relation, Str> {
+    if self.tables.get(lower(name)) is None {
+        if let Some(view) = find_view(self.all_things()?, name)? {
+            return Ok(.View(view))
+        }
+    }
+    Ok(.Table(self.table(name)?))
+}
+
+fn Database<F>.all_things(self) -> Result<List<Thing>, Str> {
+    if let Some(all) = self.things {
+        return Ok(all)
+    }
+    let all = things(self.pages)?
+    self.things = Some(list(all))
+    Ok(all)
+}
+
 fn Database<F>.table(self, name: Str) -> Result<Table, Str> {
     let key = lower(name)
     if let Some(table) = self.tables.get(key) {
         return Ok(table)
     }
-    let all = match self.things {
-        Some(all) => all,
-        None => {
-            let all = things(self.pages)?
-            self.things = Some(list(all))
-            all
-        }
-    }
-    let table = find_table(all, name, int(self.pages.header()?.schema_format))?
+    let table = find_table(self.all_things()?, name, int(self.pages.header()?.schema_format))?
     if self.tables.len() >= KEPT {
         self.tables.clear()
     }
@@ -183,15 +194,14 @@ fn Database<F>.table(self, name: Str) -> Result<Table, Str> {
     Ok(table)
 }
 
-fn Database<F>.run_one(self, parser: Parser, statement: Statement, parameters: List<Value>) -> Result<Int, Str> {
+fn Database<F>.run_one(self, statement: Statement, given: Given) -> Result<Int, Str> {
     self.turn.take()?
-    let result = self.do_one(parser, statement, parameters)
+    let result = self.do_one(statement, given)
     self.turn.taken = false
     result
 }
 
-fn Database<F>.do_one(self, parser: Parser, statement: Statement, parameters: List<Value>) -> Result<Int, Str> {
-    let given = self.given(parser, parameters)?
+fn Database<F>.do_one(self, statement: Statement, given: Given) -> Result<Int, Str> {
     self.refresh()?
     match statement {
         .Select(_) => { return Err("a SELECT gives rows: use query") }
@@ -315,9 +325,10 @@ fn Database<F>.perform(self, statement: Statement, given: Given) -> Outcome {
 fn Database<F>.reshape(self, statement: Statement, given: Given) -> Result<Int, Str> {
     self.pages.make_first()?
     match statement {
-        .CreateTable { table, unless_exists, sql, refused } => create_table(self.pages, table, unless_exists, sql, refused, given.now)?,
+        .CreateTable { table, unless_exists, sql, refused } => create_table(self.pages, table, unless_exists, sql, refused, given.clock)?,
         .CreateIndex { index, on, unless_exists, sql, refused } => create_index(self.pages, index, on, unless_exists, sql, refused, given)?,
-        .Drop { table, name: Some(name), if_exists } => drop_thing(self.pages, table, name, if_exists)?,
+        .CreateView { name, unless_exists, sql } => create_view(self.pages, name, unless_exists, sql)?,
+        .Drop { kind, name: Some(name), if_exists } => drop_thing(self.pages, kind, name, if_exists)?,
         _ => {}
     }
     Ok(0)
@@ -340,10 +351,7 @@ fn Database<F>.with_target(self, name: Str, statement: Statement, given: Given) 
 }
 
 fn Database<F>.target(self, name: Str, given: Given) -> Result<Target<F>, Str> {
-    let table = self.table(name)?
-    // What a column is without a value can be the time.
-    let time = if table.timed && given.now == Ok(0) { self.file.now() } else { given.now }
-    Target(self.pages, table, Given { values: [], now: time })
+    Target(self.pages, self.table(name)?, given)
 }
 
 fn Database<F>.change_rows(self, target: Target<F>, statement: Statement, given: Given) -> Result<Nil, Str> {
@@ -356,19 +364,11 @@ fn Database<F>.change_rows(self, target: Target<F>, statement: Statement, given:
 }
 
 fn Database<F>.insert(self, target: Target<F>, what: Insert, given: Given) -> Result<Nil, Str> {
-    let source = match what.rows {
-        .Select(select) => match select.table {
-            Some((name, _)) => self.table(name)?,
-            None => no_table(),
-        },
-        _ => no_table(),
-    }
     if !target.table.counted {
-        return run_insert(target, what, source, given)
+        return run_insert(target, what, given)
     }
     // The greatest rowid there ever was is in a table of its own.
-    let nothing = Given { values: [], now: Ok(0) }
-    let counts = Target(self.pages, self.table(SEQUENCE)?, nothing)?
+    let counts = Target(self.pages, self.table(SEQUENCE)?, given)?
     let count = counts.count_of(target.table.name)?
     let before = match count {
         Some((_, n)) => n,
@@ -376,7 +376,7 @@ fn Database<F>.insert(self, target: Target<F>, what: Insert, given: Given) -> Re
     }
     target.greatest = before
     // It stays as it was after an error, also one that keeps the rows before.
-    run_insert(target, what, source, given)?
+    run_insert(target, what, given)?
     match count {
         Some((id, _)) if target.greatest != before => {
             counts.update(id, Setter { sets: [(1, .Constant(.Integer(target.greatest)))], filter: None }, None, [])?

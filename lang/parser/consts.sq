@@ -1,0 +1,221 @@
+// What runs as the program is built (lang/src/comptime.rs): its consts and comptime
+// asserts. Each reads no global but other consts, which are all that is set by then,
+// and a const holds data that can go into the program as it is. promises.sq sees that each
+// is pure. A top-level `let` of data fixed before the program runs is
+// a const.
+use @/changes/Input
+use @/checker/{Checker, earliest}
+use @/known/Kind
+use @/lexer/Pos
+use @/scope/own_name
+use @/tree/{Expr, FieldValue, Maker, Op}
+use @/types/Ty
+
+/// What is wrong with the statements so far, where all of it is wanted.
+pub class Wrong { var all: List<(Pos, Str)> }
+
+/// The conversions a value fixed before the program runs may go through.
+let FIXED_CALLS = ["u8", "u16", "u32", "u64", "s8", "s16", "s32", "s64", "int", "float", "char", "bytes"]
+
+/// Fail unless each `const` and `comptime assert` of the input reads no global but
+/// other consts, and a const holds only data.
+pub fn Checker.consts_are_built(self, input: Input) -> Result<Nil, Str> {
+    if !input.program.iter().any(fn(stmt) { stmt.comptime }) {
+        return Ok(nil)
+    }
+    // What the program's own lets and vars define: none is set yet.
+    var set_later: Set<Str> = Set()
+    for stmt in input.program {
+        if !stmt.comptime && (stmt.kind is .Let { .. } | .Unpack { .. }) {
+            for name in stmt.kind.defined() {
+                set_later.insert(name)
+            }
+        }
+    }
+    for (i, stmt) in input.program.iter().enumerate() {
+        if !stmt.comptime {
+            continue
+        }
+        let (what, inside) = match stmt.kind {
+            .Let { name, .. } => ("const {own_name(name.means)}", "const"),
+            _ => ("comptime assert", "assert"),
+        }
+        if let Some((name, through)) = self.unset_read(from: input.set_from.get(i).unwrap_or(Set()), set_later) {
+            self.at = stmt.at
+            let by = match through { Some(f) => ", through {own_name(f)}", None => "" }
+            return Err("{what} reads {own_name(name)}{by}, which is set as the program starts, after the build: make it a const too, or work it out inside the {inside}")
+        }
+        let .Let { name, .. } = stmt.kind else { continue }
+        let Some(global) = self.known.globals.get(name.means) else { continue }
+        let scheme = global.scheme
+        let why = if scheme.params.len() == 0 {
+            self.not_data(scheme.ty, DataSeen { names: [] })
+        } else {
+            Some("a type it does not say ({scheme.ty.shown(names: scheme.params)}): give it one, as in const {own_name(name.means)}: List<Int> = []")
+        }
+        if let Some(reason) = why {
+            self.at = stmt.at
+            return Err("{what} goes into the program as a value, so it holds only data, not {reason}")
+        }
+    }
+    Ok(nil)
+}
+
+/// The first global that the code reading `from` reads, itself or through the
+/// functions it calls, that is not set as the program is built: one of `set_later`, or
+/// a `var`. And the function it reads it through, if not itself.
+fn Checker.unset_read(self, from: Set<Str>, set_later: Set<Str>) -> Option<(Str, Option<Str>)> {
+    var seen: Set<Str> = Set()
+    var left: List<(Str, Option<Str>)> = from.iter().to_list().sort().iter().map(fn(name) { (name, None) }).to_list()
+    while left.len() > 0 {
+        let (name, through) = left.pop()
+        if seen.contains(name) || self.consts.contains(name) {
+            continue
+        }
+        seen.insert(name)
+        let global = self.known.globals.get(name)
+        let is_var = match global { Some(one) => one.kind == Kind.Var, None => false }
+        if set_later.contains(name) || is_var {
+            return Some((name, through))
+        }
+        let Some(one) = global else { continue }
+        let by = match through { Some(f) => Some(f), None => Some(name) }
+        for used in one.uses.iter().to_list().sort() {
+            left.push((used, by))
+        }
+    }
+    None
+}
+
+/// The types that `not_data` has looked into.
+class DataSeen { var names: List<Str> }
+
+/// What in a value of `ty` is not data that a const can hold, if anything: a function,
+/// an Iter, a range, a class's object (a Map's and a Set's too) or a resource.
+fn Checker.not_data(self, ty: Ty, seen: DataSeen) -> Option<Str> {
+    let resolved = self.resolve(ty)
+    let (name, args) = match resolved {
+        .Nil | .Bool | .Integer(_) | .Float | .Char | .Str | .Bytes => return None,
+        .List(item) => return self.not_data(item, seen),
+        .Tuple(parts) => return self.first_not_data(parts, seen),
+        .Range => return Some("a range: make it a list, (0..n).iter().to_list()"),
+        .Iter { .. } => return Some("an Iter: make it a list with .to_list()"),
+        .Writer => return Some("a stream's writer"),
+        .Fn { .. } => return Some("a function"),
+        .Named { name: named, args: given } => (named, given),
+        _ => return Some("a type it does not say ({self.shown(resolved)})"),
+    }
+    if let Some(why) = self.first_not_data(args, seen) {
+        return Some(why)
+    }
+    if seen.names.contains(name) {
+        return None
+    }
+    let Some(info) = self.known.types.get(name) else { return None }
+    if info.is_resource {
+        return Some("a resource ({name})")
+    }
+    // Its fields can change, and a const cannot: a Map or a Set is made as the program
+    // runs, from a const's list.
+    if info.is_class {
+        return Some("an object of the class {name}, which can change: make the const a list, and the {name} from it as the program runs")
+    }
+    seen.names.push(name)
+    let held = match info.body { .Refined(_) => [], body => body.types() }
+    self.first_not_data(held.iter().map(fn(one) { one.with_params(args) }).to_list(), seen)
+}
+
+fn Checker.first_not_data(self, types: List<Ty>, seen: DataSeen) -> Option<Str> {
+    for ty in types {
+        if let Some(why) = self.not_data(ty, seen) {
+            return Some(why)
+        }
+    }
+    None
+}
+
+/// Fail for each top-level `let` of the input whose value is fixed before the program
+/// runs (`is_fixed`): data like that is a `const`. With `found`, each is noted there.
+pub fn Checker.data_is_const(self, input: Input, found: Option<Wrong>) -> Result<Nil, Str> {
+    if self.data_lets || self.in_prelude {
+        return Ok(nil)
+    }
+    // The lets that could be consts, with the consts they read: one that reads such a
+    // let could be one too.
+    var lets: List<(Int, Str, Expr)> = []
+    for (i, stmt) in input.program.iter().enumerate() {
+        if stmt.comptime {
+            continue
+        }
+        if let .Let { name, value, mutable: false, .. } = stmt.kind {
+            if name.means != "_" {
+                lets.push((i, name.means, value))
+            }
+        }
+    }
+    var fixed = self.consts.copy()
+    var errors: List<(Pos, Str)> = []
+    var more = true
+    while more {
+        more = false
+        for (i, name, value) in lets {
+            if fixed.contains(name) || !self.is_fixed(value, fixed) {
+                continue
+            }
+            let Some(global) = self.known.globals.get(name) else { continue }
+            if global.scheme.params.len() > 0 || self.not_data(global.scheme.ty, DataSeen { names: [] }) is Some(_) {
+                continue
+            }
+            fixed.insert(name)
+            let short = own_name(name)
+            errors.push((input.program[i].at, "{short} is data fixed before the program runs, so it is a const: const {short} = ..."))
+            more = true
+        }
+    }
+    let Some((at, first)) = earliest(errors) else { return Ok(nil) }
+    match found {
+        Some(wrong) => {
+            for one in errors {
+                wrong.all.push(one)
+            }
+            Err("")
+        }
+        None => {
+            self.at = at
+            Err(first)
+        }
+    }
+}
+
+/// Whether `expr` is fixed before the program runs: literals, and lists, tuples,
+/// records and cases of them, the operators on them, number conversions, and the
+/// constants named in `consts`.
+fn Checker.is_fixed(self, expr: Expr, consts: Set<Str>) -> Bool {
+    let all = fn(items: List<Expr>) { items.iter().all(fn(item) { self.is_fixed(item, consts) }) }
+    match expr.kind {
+        .Nil | .Bool(_) | .Int(_) | .Float(_) | .Char(_) | .Str(_) | .Case(_) => true,
+        .List(items) | .Tuple(items) => all(items),
+        .Not(inner) | .Negative(inner) => self.is_fixed(inner, consts),
+        .Binary { op, left, right } => op != Op.To && self.is_fixed(left, consts) && self.is_fixed(right, consts),
+        .Var(name) | .Argument(name) => consts.contains(name.means),
+        .Call { callee, args } => {
+            let callee_fixed = match callee.kind {
+                .Case(_) => true,
+                .Var(name) => FIXED_CALLS.contains(name.means),
+                _ => false,
+            }
+            callee_fixed && args.iter().all(fn(arg) { arg.name is None && self.is_fixed(arg.value, consts) })
+        }
+        .Record { maker, fields, base: None } => {
+            all(fields.iter().map(fn(field) { field.value }).to_list()) && all(self.defaults_left(maker, fields))
+        }
+        _ => false,
+    }
+}
+
+/// The values of the fields a record leaves out, which its type gives.
+fn Checker.defaults_left(self, maker: Maker, fields: List<FieldValue>) -> List<Expr> {
+    let .Record(name) = maker else { return [] }
+    let Some(info) = self.known.types.get(name.means) else { return [] }
+    info.defaults.iter().filter(fn(one) { !fields.iter().any(fn(field) { field.name == one.name }) }).map(fn(one) { one.value }).to_list()
+}

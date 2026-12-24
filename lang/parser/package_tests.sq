@@ -158,6 +158,17 @@ test "a program has its fakes only for its tests" {
     assert_eq((without.fakes.len(), without.has_fakes, defined(without).join(" ")), (0, true, "y a go"))
 }
 
+test "a fake's lets come after every const, and before the program's lets" {
+    let files = [
+        (0, "", "use a:b/C\nuse @/m/D\nuse x/y\nlet a = E\nfake C {{\n var n = F + D + E + y\n const F = 1\n fn open() -> Int {{ n }}\n}}\nconst E = 2\ntest \"t\" {{ C.open(); a }}\n"),
+        (0, "m", "pub let b = 1\npub const D = 3\n"),
+        (1, "", "pub let y = 1\n"),
+    ]
+    assert_eq(defined(program_of(files, tests: true)?).iter().take(6).to_list(), ["D", "y", "E", "F", "n", "b"])
+    // Without its fakes, the code stays in order.
+    assert_eq(defined(program_of(files)?), ["y", "b", "D", "a", "E"])
+}
+
 test "a library's root passes on what its pub use lines name" {
     let files = [
         (0, "", "pub use @/m/{{f, R as S}}\nuse @/m/g\npub fn h() {{ g() }}\n"),
@@ -259,6 +270,7 @@ test "what a package's first lines cannot say" {
     assert_eq(wrong_with([(0, "", "use a:b/C"), (1, "", "fake C {{}}")]), "101:1: a fake stands in for an interface the file uses, and this code uses none")
     assert_eq(wrong_with([(0, "", "fake C {{}}")], library: true), "1:1: a fake stands in for an interface the file uses, and this code uses none")
     assert_eq(wrong_with([(0, "", "use a:b/C\nuse optional a:b/C")]), "2:1: line 1 says otherwise about whether a:b/C is optional: a package can do without it, or not")
+    assert_eq(wrong_with([(0, "", "use a:b/C\nuse every a:b/C")]), "2:1: line 1 says otherwise about whether this is every a:b/C: a package uses one, or each there is")
     assert_eq(wrong_with([(0, "", "use a:b/C@1.0.0\nuse a:b/C@2.0.0")]), "2:1: line 1 uses another version of a:b/C: a package uses one")
     assert_eq(wrong_with([(0, "", "use a:b/C"), (0, "a", "use a:b/C as D")]), "101:1: line 1 uses a:b/C by another name: a package calls an interface the same in every file")
 }

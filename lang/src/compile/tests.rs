@@ -13,7 +13,13 @@ type Run = (Vec<String>, Option<String>);
 fn interpret(source: &str) -> Run {
     let (mut checker, prelude) = Checker::new();
     let program = checker.code(source, 1, None).expect("the program checks");
+    let embed = crate::package::Source::from(source).embed();
+    let built = crate::comptime::build(&mut checker, &[&prelude.block, &program.block], Some(embed));
     let mut interp = Interp::default();
+    if let Err(e) = built {
+        return (Vec::new(), Some(format!("type error: {e}")));
+    }
+    interp.set_constants(checker.built.clone());
     interp.hoist_globals(&prelude.block);
     let error = interp.run_program(&program.block).err();
     (interp.output.take(), error)
@@ -36,7 +42,7 @@ fn config() -> Config {
 
 fn compiled(source: &str) -> Run {
     // A todo() runs (and fails) both ways: only a build in CI refuses it.
-    let wasm = match super::build(source, false) {
+    let wasm = match super::build(source, false, false) {
         Ok(wasm) => wasm,
         Err(e) => panic!("compiling failed: {e}\n{source}"),
     };
@@ -91,17 +97,20 @@ fn run(engine: &Engine, wasm: &[u8]) -> Run {
     (lines, error)
 }
 
+/// [`interpret`], with a large stack: the interpreter recurses deeply in debug
+/// builds.
+pub(crate) fn interpret_deep(source: &str) -> Run {
+    let owned = source.to_string();
+    let run = std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || interpret(&owned));
+    run.unwrap().join().unwrap()
+}
+
 /// Run `source` both ways: they must agree.
 #[track_caller]
-fn agree(source: &str) -> Run {
-    // The interpreter recurses deeply in debug builds.
-    let owned = source.to_string();
-    let expected = std::thread::Builder::new()
-        .stack_size(256 << 20)
-        .spawn(move || interpret(&owned))
-        .unwrap()
-        .join()
-        .unwrap();
+pub(crate) fn agree(source: &str) -> Run {
+    let expected = interpret_deep(source);
     let got = compiled(source);
     assert_eq!(
         got, expected,
@@ -154,11 +163,11 @@ fn overflow_and_division_fail() {
         "print(4611686018427387904 * 2)",
         "print(1 / 0)",
         "print(5 % 0)",
-        "let m = -9223372036854775807 - 1\nprint(m / -1)",
-        "let m = -9223372036854775807 - 1\nprint(-m)",
-        "let m = -9223372036854775807 - 1\nprint(-1 * m)",
-        "let m = -9223372036854775807 - 1\nprint(m * -1)",
-        "let m = -9223372036854775807 - 1\nprint(m.abs())",
+        "const m = -9223372036854775807 - 1\nprint(m / -1)",
+        "const m = -9223372036854775807 - 1\nprint(-m)",
+        "const m = -9223372036854775807 - 1\nprint(-1 * m)",
+        "const m = -9223372036854775807 - 1\nprint(m * -1)",
+        "const m = -9223372036854775807 - 1\nprint(m.abs())",
         "print(int(100000000000000000000.0))",
         "print(int(\"x1\"))",
         "print(float(\"pi\"))",
@@ -172,7 +181,7 @@ fn overflow_and_division_fail() {
 fn strings() {
     agree(
         r#"
-let s = "héllo, wörld"
+const s = "héllo, wörld"
 print(s, s.byte_len(), s.char_at(1), s.byte_slice(start: 1, end: 4), s + "!", "{s} has {s.char_len()} characters")
 print("a,b,,c".split(","), ["x", "y", "z"].join("-"), list("añb"), str(42) + str(1.5))
 print(["quote\"d", "new\nline", "tab\t"], "a" == "a", "a" != "b", "b" > "a")
@@ -217,7 +226,7 @@ var total = 0
 for x in xs { total += x }
 print(total, xs.iter().sum(), xs.iter().filter(fn(x) { x > 2 }).to_list(), xs.contains(10), xs.reverse())
 print(xs.iter().reduce(0, fn(a, b) { a * 10 + b }), xs.iter().find(fn(x) { x > 100 }), xs.get(1), xs.get(9))
-let words = ["pear", "fig", "apple"]
+const words = ["pear", "fig", "apple"]
 print(words.iter().map(fn(w) { w.byte_len() }).to_list(), words.sort(), [1, 2] == [1, 2], [1] != [1, 2])
 print((0..10).len(), (2..5)[1], list(5..2))
 "#,
@@ -324,7 +333,7 @@ fn twice<T>(f: fn(T) -> T, x: T) -> T { await f(f(x)) }
 print(twice(fn(n) { n * 3 }, 2), twice(fn(s) { s + "!" }, "hi"))
 fn List<T>.last(self) -> Option<T> { if self.len() > 0 { Some(self[self.len() - 1]) } else { None } }
 print([1, 2, 3].last(), ["a"].last(), [0.5].last().unwrap_or(1.0))
-let empty: List<Int> = []
+const empty: List<Int> = []
 print(empty.last(), empty.last().unwrap_or(-1))
 "#,
     );
@@ -336,7 +345,7 @@ fn records_and_enums() {
         r#"
 record Point { x: Int, y: Int }
 fn Point.norm(self) -> Int { self.x.abs() + self.y.abs() }
-let p = Point { x: 3, y: -4 }
+const p = Point { x: 3, y: -4 }
 let q = Point { y: 9, ..p }
 print(p, q, p.norm(), q.x, p == Point { x: 3, y: -4 }, p == q)
 enum Shape { Circle(Float), Square(Float), Empty }
@@ -347,10 +356,10 @@ fn area(s: Shape) -> Float {
         .Empty => 0.0
     }
 }
-let shapes = [Shape.Circle(1.0), .Square(2.0), .Empty]
+const shapes = [Shape.Circle(1.0), .Square(2.0), .Empty]
 print(shapes, shapes.iter().map(area).to_list(), Shape.Circle(1.0) == .Circle(1.0), Shape.Empty == .Square(1.0))
 record Node { value: Int, next: Option<Node> }
-let chain = Node { value: 1, next: Some(Node { value: 2, next: None }) }
+const chain = Node { value: 1, next: Some(Node { value: 2, next: None }) }
 print(chain)
 fn sum(n: Option<Node>) -> Int {
     match n {
@@ -409,11 +418,56 @@ print(heads(a: [1], b: [2]), heads(a: [], b: [2]))
     );
 }
 
+/// A `let` name that only reads a list is done with after its last use, or as
+/// the code leaves its block: the list then changes without a copy. With one
+/// each time, this takes hundreds of times as long as without the names.
+#[test]
+fn a_name_that_only_reads_costs_no_copy() {
+    let time = |lets: &str, [xs, b, m]: [&str; 3]| {
+        let source = format!(
+            "class K {{ var xs: List<Int>, var b: Bytes, var m: Map<Int, Int> }}
+fn K.at(self, i: Int) -> Int {{
+    {lets}
+    for at in 0..3 {{ if {xs}[at] < 0 {{ return at }} }}
+    if {b}[i] == 1 {{ return {m}[i] }}
+    let (x, y) = ({xs}[i], {m}[i])
+    self.xs[i] = x + y
+    x
+}}
+{{
+    let k = K {{ xs: (0..100_000).iter().to_list(), b: bytes(100_000), m: Map() }}
+    for i in 0..100_000 {{ k.m[i] = 1 }}
+    var n = 0
+    for i in 0..10_000 {{
+        n += k.at(i)
+        k.xs[i] += 1
+        k.b[i] = 1
+        k.m[i] = 2
+        n += k.at(i)
+    }}
+    print(n, k.xs[2_999])
+}}"
+        );
+        let wasm = super::build(&source, false, false).unwrap();
+        let engine = engine();
+        let start = std::time::Instant::now();
+        let ran = run(&engine, &wasm);
+        (start.elapsed(), ran)
+    };
+    let (without, plain) = time("", ["self.xs", "self.b", "self.m"]);
+    let (with, named) = time(
+        "let xs = self.xs; let b = self.b; let m = self.m",
+        ["xs", "b", "m"],
+    );
+    assert_eq!((&named, &plain.1), (&plain, &None));
+    assert!(with < without * 10, "{with:?}, and {without:?} without the names");
+}
+
 #[test]
 fn globals_and_printing() {
     agree(
         r#"
-let name = "Squire"
+const name = "Squire"
 var count = 0
 fn hello() -> Str { count += 1; "Hello, {name}! ({count})" }
 print(hello())
@@ -480,7 +534,7 @@ print(shadow())
 
 #[test]
 fn bit_operators_on_int() {
-    agree("let x = 0xf0\nprint(x & 0x3c, x | 1, x ^ 0xff, 1 << 62, -16 >> 2, x >> 4, 7 & 3 == 3)");
+    agree("const x = 0xf0\nprint(x & 0x3c, x | 1, x ^ 0xff, 1 << 62, -16 >> 2, x >> 4, 7 & 3 == 3)");
     for program in ["print(1 << 64)", "print(1 >> -1)"] {
         let (_, error) = agree(program);
         assert!(error.is_some(), "{program} should fail");
@@ -512,10 +566,12 @@ let rows = Rows { items: [1, 2, 3] }";
 
 #[test]
 fn globals_before_their_definition_fail() {
-    let (lines, error) = agree("print(1)\nprint(f())\nlet y = 5\nfn f() -> Int { y }");
+    let (lines, error) =
+        agree("print(1)\nprint(f())\nlet y = id(5)\nfn f() -> Int { y }\nfn id(n: Int) -> Int { n }");
     assert_eq!(lines, ["1"]);
     assert!(error.is_some());
-    let (_, error) = agree("print(f())\nlet ys = [1]\nfn f() -> Int { ys.len() }");
+    let (_, error) =
+        agree("print(f())\nlet ys = [id(1)]\nfn f() -> Int { ys.len() }\nfn id(n: Int) -> Int { n }");
     assert!(error.is_some());
     agree("var n = 1\nfn bump() { n += 1 }\nbump()\nprint(n)");
 }
@@ -656,7 +712,7 @@ let ps = primes(2000)
 print(ps.len(), ps[ps.len() - 1], ps.slice(start: 0, end: 10))
 
 // Words.
-let text = "the quick brown fox jumps over the lazy dog the end"
+const text = "the quick brown fox jumps over the lazy dog the end"
 var counts: List<Str> = []
 for w in text.split(" ").sort() {
     if !counts.contains(w) { counts.push(w) }
@@ -749,15 +805,62 @@ fn texts_share_one_function_and_one_segment() {
     assert_eq!(made_from.iter().filter(|&&data| data >= mine).count(), 1);
 }
 
-/// A program carries only the runtime it uses (`link::prune`): printing
-/// a string needs no float printer or parser. (What every program has is
-/// mostly the allocator the host hands its arguments over with, names, and
-/// about 16 bytes for each runtime function it does not use: a body that
-/// traps, and a type.)
+/// The functions `wasm` defines that nothing it exports can reach.
+fn unreached(wasm: &[u8]) -> Vec<u32> {
+    use wasmparser::{ExternalKind, Operator, Parser, Payload, TypeRef};
+    let mut imported = 0;
+    let mut work = Vec::new();
+    let mut uses = Vec::new();
+    let named = |op: Operator| match op {
+        Operator::Call { function_index }
+        | Operator::ReturnCall { function_index }
+        | Operator::RefFunc { function_index } => Some(function_index),
+        _ => None,
+    };
+    for payload in Parser::new(0).parse_all(wasm) {
+        match payload.expect("the module parses") {
+            Payload::ImportSection(imports) => {
+                let is_func = |i: wasmparser::Import| matches!(i.ty, TypeRef::Func(_));
+                imported = imports
+                    .into_imports()
+                    .filter(|i| is_func(i.clone().unwrap()))
+                    .count();
+            }
+            Payload::GlobalSection(globals) => {
+                for global in globals {
+                    let init = global.unwrap().init_expr.get_operators_reader();
+                    work.extend(init.into_iter().filter_map(|op| named(op.unwrap())));
+                }
+            }
+            Payload::ExportSection(exports) => {
+                let exports = exports.into_iter().map(|e| e.unwrap());
+                work.extend(exports.filter(|e| e.kind == ExternalKind::Func).map(|e| e.index));
+            }
+            Payload::CodeSectionEntry(body) => {
+                let ops = body.get_operators_reader().unwrap().into_iter();
+                uses.push(ops.filter_map(|op| named(op.unwrap())).collect::<Vec<_>>());
+            }
+            _ => {}
+        }
+    }
+    let mut reached = std::collections::HashSet::new();
+    while let Some(func) = work.pop() {
+        if reached.insert(func) && func as usize >= imported {
+            work.extend(&uses[func as usize - imported]);
+        }
+    }
+    let defined = imported as u32..(imported + uses.len()) as u32;
+    defined.filter(|func| !reached.contains(func)).collect()
+}
+
+/// A program carries only the runtime it uses: printing a string needs no
+/// float printer or parser, and leaves nothing in their place. (What every
+/// program has is mostly the allocator the host hands its arguments over
+/// with, the runtime's types, and names.)
 #[test]
 fn programs_carry_only_the_runtime_they_use() {
     let hello = super::component("print(\"hello\")").expect("it compiles");
-    assert!(hello.len() < 5376, "hello is {} bytes", hello.len());
+    assert!(hello.len() < 4608, "hello is {} bytes", hello.len());
     let floats = super::component("print(float(\"1.5\") * 2.0)").expect("it compiles");
     assert!(
         floats.len() > hello.len() + 4096,
@@ -765,6 +868,11 @@ fn programs_carry_only_the_runtime_they_use() {
         hello.len(),
         floats.len()
     );
+    // The first case of each test program.
+    for (path, cases) in programs() {
+        let wasm = super::build(&cases[0], false, false).expect("it compiles");
+        assert!(unreached(&wasm).is_empty(), "{path:?}");
+    }
 }
 
 #[test]
@@ -868,13 +976,13 @@ fn plain_programs_run_the_same() {
     config.wasm_multibyte_array_access(false);
     config.wasm_exceptions(false);
     let engine = Engine::new(&config).expect("an engine");
-    let wide = ["bytes.sq", "integers.sq", "strings.sq"];
+    let wide = ["building.sq", "bytes.sq", "integers.sq", "strings.sq"];
     for (path, cases) in programs()
         .iter()
         .filter(|(path, _)| wide.iter().any(|w| path.ends_with(w)))
     {
         for case in cases {
-            let wasm = super::build(case, false).expect("it compiles");
+            let wasm = super::build(case, false, false).expect("it compiles");
             let plain = super::plain::plain(&wasm).expect("it has a plain version");
             let ((lines, error), (expected, stops)) = (run(&engine, &plain), compiled(case));
             assert_eq!(lines, expected, "{path:?}\n{case}");
@@ -968,6 +1076,21 @@ fn programs_run_the_same_both_ways() {
     );
 }
 
+/// Keys picked to have one hash, so many that a Map would take minutes if
+/// each search went through them all.
+#[test]
+fn colliding_keys_do_not_make_a_map_slow() {
+    let (lines, error) = compiled(
+        "fn key(i: Int) -> (Int, Int) { (i, i.hash() ^ 5) }
+        var m = Map()
+        for i in 0..100000 { m[key(i)] = i }
+        var total = 0
+        for i in 0..100000 { total += m[key(i)] }
+        print(m.len(), total, m.contains_key((1, 1)))",
+    );
+    assert_eq!((lines, error), (vec!["100000 4999950000 false".into()], None));
+}
+
 /// What the language has that coverage counts, but the compiler does not
 /// compile yet, so the test programs cannot cover it.
 const NOT_YET: &[&str] = &[];
@@ -982,7 +1105,7 @@ fn programs_cover_the_language() {
     coverage::watch();
     for (path, cases) in programs() {
         for (i, case) in cases.iter().enumerate() {
-            if let Err(e) = super::build(case, false) {
+            if let Err(e) = super::build(case, false, false) {
                 panic!("{}, case {}: {e}\n{case}", path.display(), i + 1);
             }
         }
@@ -1012,6 +1135,8 @@ fn programs_cover_the_language() {
         Ty::Char,
         Ty::Str,
         Ty::Bytes,
+        Ty::U8x16,
+        Ty::Mask16,
         Ty::Range,
     ];
     samples.extend(
@@ -1082,6 +1207,12 @@ fn programs_cover_the_language() {
             if probe(&mut checker, source) {
                 wanted.insert(format!("{key} {k}"));
             }
+        }
+    }
+    // A Map orders keys (`__key_order`), of any type that has a hash.
+    for ty in &samples {
+        if probe(&mut checker, format!("fn probe(a: {ty}) {{ let x = a.hash() }}")) {
+            wanted.insert(format!("compare {}", kind(&checker, ty)));
         }
     }
     // ...and each built-in, by the kinds each argument can be when a todo() is the
@@ -2980,6 +3111,25 @@ fn a_package_file_is_checked() {
 /// What a file's `use` lines can get wrong, each with a message that
 /// says what to do.
 #[test]
+fn every_provider_can_have_any_result() {
+    let (resolve, packages) = world_wit();
+    let source = r#"use every test:abi/Shelf
+use every test:abi/Books
+
+fn run(_args: List<Str>) -> Result<Nil, Str> {
+    for shelf in Shelf.providers() {
+        let is_ok = shelf.check() is Ok(_) && shelf.size() is Ok(_)
+        shelf.clear()?
+        print("{is_ok} {shelf.first().pages} {Books.providers().len()}")
+    }
+    Ok(nil)
+}
+"#;
+    let (_, _, desc, _) = crate::wit::world_in(source, resolve, &packages).unwrap();
+    crate::module::Module::check(&desc).unwrap();
+}
+
+#[test]
 fn use_lines_are_checked() {
     let (resolve, packages) = world_wit();
     let run = "fn run(_args: List<Str>) -> Result<Nil, Str> {\n    Host.nothing()\n    Ok(nil)\n}\n";
@@ -3019,6 +3169,26 @@ fn use_lines_are_checked() {
         (
             "use test:res/Host as A\nuse test:res/Host as B\n",
             "line 1: test:res/Host is imported twice, and it defines resources",
+        ),
+        (
+            "use test:abi/Host\nuse every test:abi/Host as Hosts\n",
+            "line 2: test:abi/Host is used on line 1 too: a file uses one provider, or each there is",
+        ),
+        (
+            "use every test:res/Host as Hosts\n",
+            "line 1: use every test:res/Host: nothing says which provider its [constructor]tally would go to",
+        ),
+        (
+            "use every test:abi/Named\n",
+            "line 1: use every test:abi/Named: its function provider-name would hide the one that each provider has",
+        ),
+        (
+            "use every test:abi/Typed\n",
+            "line 1: use every test:abi/Typed: it has a type Typed of its own",
+        ),
+        (
+            "use every test:abi/Shelf\nuse test:abi/Books\n",
+            "line 2: test:abi/Books comes from each provider of test:abi/Shelf (line 1), which has types from it, so nothing says whose count to call: `use every test:abi/Books` too",
         ),
         (
             "use test:abi/{Host, Waiter} for \"x\"\n",
@@ -3326,11 +3496,51 @@ fn lists_of_equal_items_are_filled_at_once() {
         assert!(!has(&source, "List.repeat"), "{code}");
         assert!(!has(&source, "filled"), "{code}");
     }
+    // It knows how many cases an enum has, too, and never makes the list of them.
+    for code in [
+        "print([0].repeat(Side.cases().len()))",
+        "let N = Side.cases().len()\nprint([0].repeat(N))",
+        "print([0].repeat(Side.Right.index()))",
+    ] {
+        let source = format!("enum Side {{ Left, Right }}\n{code}\n");
+        for name in ["List.repeat", "filled"] {
+            assert!(!has(&source, name), "{code}");
+        }
+        let names = names(&super::module(&source).unwrap());
+        assert!(!names.iter().any(|n| n.contains(" case.")), "{code}: {names:?}");
+    }
     assert!(has("for n in 0..3 { print([0].repeat(n).len()) }", "filled"));
     // A program's own is a function like any other.
     let own = "fn List<T>.repeat(self, n: Int) -> List<T> { var out = []\nfor _ in 0..n { out.push(self[0]) }\nout }\n\
         print([5].repeat(2))";
     assert!(has(own, "List.repeat"));
+}
+
+/// How many calls of function values the module's code holds.
+fn calls_of_values(wasm: &[u8]) -> usize {
+    use wasmparser::{Operator, Parser, Payload};
+    let payloads = Parser::new(0).parse_all(wasm);
+    let bodies = payloads.filter_map(|payload| match payload.expect("the module parses") {
+        Payload::CodeSectionEntry(body) => Some(body),
+        _ => None,
+    });
+    bodies
+        .flat_map(|body| body.get_operators_reader().expect("code").into_iter())
+        .filter(|op| matches!(op, Ok(Operator::CallRef { .. })))
+        .count()
+}
+
+#[test]
+fn a_named_function_is_called_as_itself_in_a_loop() {
+    let calls = |f: &str| {
+        let source = format!(
+            "record P {{ x: Int }}\nfn P.size(self) -> Int {{ self.x }}\nfn size(p: P) -> Int {{ p.x }}\n\
+             print([P {{ x: 1 }}].iter().map({f}).filter(fn(n) {{ n > 0 }}).sum())"
+        );
+        calls_of_values(&super::module(&source).unwrap())
+    };
+    let written_out = calls("fn(p) { p.size() }");
+    assert_eq!((calls("P.size"), calls("size")), (written_out, written_out));
 }
 
 #[test]
@@ -3393,7 +3603,7 @@ fn norm<T>(p: Point, f: fn(Int) -> T) -> T {
     while sum < 0 { sum += 1 }
     await f(sum)
 }
-let origin = Point { x: 0, y: 0 }
+const origin = Point { x: 0, y: 0 }
 print(norm(origin, fn(n) { \"{n}\" }))";
     let wasm = super::module(source).expect("it compiles");
     let names = names(&wasm);
@@ -4094,7 +4304,8 @@ provide test:named/Terminal {
 }
 ";
     let file = crate::wit::package_file(source, "served.sq", resolve).unwrap();
-    let core = crate::compile::world_module(&file.desc, &file.names).unwrap();
+    let core = crate::compile::world_module(&file.desc, &file.names, super::Profile::Release).unwrap();
+    assert!(unreached(&core).is_empty());
     crate::wit::componentize(core, &file.resolve, file.world).unwrap();
 }
 
@@ -4743,12 +4954,14 @@ fn a_package_s_modules_and_libraries_are_one_component() {
             "Point { x: 3, y: 4 } Left(Point { x: 1, y: 2 }) left at 1 right",
             "hi! x  | q",
             "true true false",
+            r#"[Point { x: 4, y: 5 }] ["circle 2", "circle 3"]"#,
             "circle 5 square+circle 1",
             "fn shapes_of(all) square",
             "Oblong { width: 4, height: 2 } oblong! 8: Oblong { width: 4, height: 2 } false 4 3",
             "0 3",
             "1 3",
             "Square(2)",
+            "[First, Middle, Last] 3 2",
             "Map { Point { x: 1, y: 2 }: 2, Point { x: 0, y: 0 }: 1 } 1",
             r#"bytes([0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04]) Stored { x: 3, y: 4 } Err("Stored takes 8 bytes, which do not fit at byte 1 of 8") 8"#,
         ]
@@ -4811,7 +5024,7 @@ fn a_package_can_be_a_service() {
 fn tests_are_left_out_of_builds() {
     let program = "fn double(x: Int) -> Int { x * 2 }\nprint(double(2))\n";
     let tests = "test \"a\" { assert_eq(double(1), 2) }\n";
-    let built = |source: &str| super::build(source, false).unwrap();
+    let built = |source: &str| super::build(source, false, false).unwrap();
     assert_eq!(built(program), built(&format!("{program}{tests}")));
     let world = "world squire:console/app\nfn run(_args: List<Str>) -> Result<Nil, Str> { Ok(nil) }\n";
     // Printing in one asks for no console, either.

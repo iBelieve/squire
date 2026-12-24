@@ -101,3 +101,17 @@ closing d
 used bad
 closing bad
 error: assert: it would not close
+---
+1 [9, 2, 3]
+a at 1
+named at 1
+b at 9
+a at 2
+named at 2
+b at 2
+a at 3
+named at 3
+named [1, 2, 3], queue [9, 2, 3, 4]
+b at 3
+[9, 2, 3, 4]
+error: pop_first: the list cannot change while a loop walks it
