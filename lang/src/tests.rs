@@ -1417,6 +1417,21 @@ fn a_map_stays_whole_when_a_key_has_no_hash() {
 }
 
 #[test]
+fn lists_nest_as_deep_in_a_key_as_in_a_comparison() {
+    // Nine keys, so that the map hashes them.
+    let nested = |lists: usize| {
+        let key = |i: &str| format!("{}{i}{}", "[".repeat(lists), "]".repeat(lists));
+        let (key, one_key) = (key("i"), key("1"));
+        one(&format!(
+            "{{ var m = Map(); for i in 0..9 {{ m[{key}] = i }}; ({one_key} == {one_key}, m.get({one_key})) }}"
+        ))
+    };
+    assert_eq!(nested(17), "(true, Some(1)) : (Bool, Option<Int>)");
+    let refused = nested(18);
+    assert!(refused.contains("nested too deeply"), "{refused}");
+}
+
+#[test]
 fn maps_with_long_keys_compare() {
     // Their keys' hashes are known, and do not count as work to compare.
     let lines = eval(&[
@@ -1882,8 +1897,7 @@ fn a_binary_packet_decodes_into_a_record() {
     );
 }
 
-/// Every line of every input, for exploring.
-#[allow(dead_code)]
+/// Every line of every input.
 fn transcript(inputs: &[&str]) -> Vec<String> {
     let mut session = Session::default();
     let mut out = Vec::new();
@@ -5418,15 +5432,15 @@ fn functions_making_iterators_have_limits() {
     // Resources, and places that would keep an Iter (not yet).
     let file = "resource File { name: Str }\nfn File.drop(self) { print(\"closing {self.name}\") }";
     assert_eq!(
-        eval(&[file, "fn File.words(self) -> Iter<Str> { yield self.name }"]),
+        eval(&[file, "fn File.words(own self) -> Iter<Str> { yield self.name }"]),
         [
-            "type error: File.words takes or makes an Iter, so it cannot take a resource (File) (not yet): pass it what it needs from the resource"
+            "type error: File.words takes or makes an Iter, so it cannot take a resource for good (File) (not yet): lend it one, without own"
         ]
     );
     assert_eq!(
         eval(&[file, "fn tag(own f: File, it: Iter<Int>) -> Int { it.count() }"]),
         [
-            "type error: tag takes or makes an Iter, so it cannot take a resource (File) (not yet): pass it what it needs from the resource"
+            "type error: tag takes or makes an Iter, so it cannot take a resource for good (File) (not yet): lend it one, without own"
         ]
     );
     assert_eq!(
@@ -6599,10 +6613,10 @@ fn nothing_else_changes_how_a_map_works() {
         ]),
         ["false : Bool"]
     );
-    // What can change is no key.
+    // A Map is no key.
     assert_eq!(
-        one("{ var m = Map(); m[[1]] = 1; m.len() }"),
-        "type error: List<Int> does not implement Hash: a list or Bytes can change, so it cannot be a key: use a tuple, or a Str made from it"
+        one("{ var m = Map(); m[Map.from([(1, 2)].iter())] = 1; m.len() }"),
+        "type error: Map<Int, Int> does not implement Hash: a Map or a Set cannot be a key (not yet): use a list of what is in it, in an order that is always the same"
     );
     // A frozen list does not change through a map or a list it is put in.
     assert_eq!(
@@ -6976,16 +6990,21 @@ fn only_the_first_64_type_parameters_take_a_resource() {
     );
 }
 
-/// An Iter of resources gives each item to the loop; a list lends its own.
+/// An Iter of resources gives each item to the loop; a list, and the Iter it
+/// makes, lend theirs.
 #[test]
 fn iters_of_resources_give_their_items() {
     let files = "resource File { n: Int }\nfn File.drop(self) { print(self.n) }\nfn files() -> Iter<File> { for n in 0..3 { yield File { n: n } } }";
     let err = |code: &str| eval(&[&format!("{files}\n{code}")]);
     let xs = "let xs = [File { n: 1 }]";
     assert_eq!(
-        err(&format!("{{ {xs}\nfor f in xs.iter() {{ print(f.n) }} }}")),
+        err(&format!("{{ {xs}\nfor f in xs.iter() {{ print(f.n + 5) }} }}")),
         [
-            "type error: line 5: List.iter cannot take a resource (File): it would copy one, or keep one it is lent: loop over the list itself, which lends each"
+            "resource File",
+            "File.drop : fn(File)",
+            "files : fn() -> Iter<File>",
+            "6",
+            "1"
         ]
     );
     // The functions a chain is given are lent the items.
@@ -7180,4 +7199,69 @@ fn deep_comparisons_fit_the_stack() {
         .spawn(compare)
         .unwrap();
     thread.join().unwrap();
+}
+
+/// A function with a comptime type parameter has its copies made in the input
+/// that calls it, which can come after the one that defines it.
+#[test]
+fn comptime_functions_at_the_prompt() {
+    assert_eq!(
+        eval(&["fn name_of<comptime T>(_x: T) -> Str { T.name }", "name_of(1)"]),
+        ["\"Int\" : Str"]
+    );
+    assert_eq!(
+        eval(&["fn two<comptime T>(_x: T) -> Str { T.name }; two(1.5)"]),
+        ["two : fn<T>(T) -> Str", "\"Float\" : Str"]
+    );
+    assert_eq!(
+        eval(&[
+            "fn three<comptime T>(_x: T) -> Str { T.name }",
+            "fn three(x: Int) -> Int { x }",
+            "three(2)"
+        ]),
+        ["2 : Int"]
+    );
+    // A failed input leaves what the ones before it defined.
+    assert_eq!(
+        eval(&[
+            "fn four(x: Int) -> Int { x }",
+            "fn four<comptime T>(_x: T) -> Int { 1 }; let bad: Int = \"a\"",
+            "four(2)"
+        ])
+        .last()
+        .unwrap(),
+        "2 : Int"
+    );
+    assert_eq!(
+        eval(&[
+            "fn five<comptime T>(_x: T) -> Int { 1 }",
+            "fn five(x: Int) -> Int { x }; let bad: Int = \"a\"",
+            "five(2)"
+        ])
+        .last()
+        .unwrap(),
+        "1 : Int"
+    );
+    assert_eq!(
+        eval(&["fn six<comptime T>(_x: T) -> Int { 1 }", "let six = 3", "six"])
+            .last()
+            .unwrap(),
+        "3 : Int"
+    );
+    // A copy made in a later input is checked against its function, which then did not suspend.
+    assert_eq!(
+        eval(&[
+            "fn seven<comptime T>(_x: T) -> Int { await yield_now(); 1 }",
+            "seven(1)"
+        ])
+        .last()
+        .unwrap(),
+        "type error: seven for Int can suspend, and its function is of an earlier input, so its calls here were checked as if it did not (not yet): define it again in this input"
+    );
+    assert_eq!(
+        eval(&["fn eight<comptime T>(_x: T) -> Int { await yield_now(); 1 }; await eight(1)"])
+            .last()
+            .unwrap(),
+        "1 : Int"
+    );
 }

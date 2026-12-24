@@ -7,11 +7,15 @@
 //! nothing calls asks of its caller, as in a library on its own. Code that
 //! only tests use is left out, as when the program is built. Only the
 //! file's or package's own are listed, not those of the libraries it uses.
+//! Then, for each kind of check that the language makes, that an index is in
+//! its list and that a number fits, how many are proved, and a line for each
+//! that is not.
 //! With `--json`, one JSON object a line for each. A check that is not
 //! proved is no error: it exits with 1 only if a file has errors.
 
 use crate::Options;
 use crate::test::STACK;
+use lang::ast::Pos;
 use lang::diag::json_str;
 use lang::module::Header;
 use lang::package::Source;
@@ -40,10 +44,19 @@ fn prove_file(file: &str, options: &Options) -> Result<(), String> {
         Header::Program => lang::testing::proofs(&source)?,
         _ => lang::wit::proofs(&source, &options.wit)?,
     };
-    let own = proofs.all().iter().filter(|shown| source.is_own(shown.at.line));
+    let show = |at: Pos, what: &str, outcome: &str| {
+        let (path, line) = source.place_line(at.line);
+        match options.json {
+            true => println!(
+                "{{\"file\":{},\"line\":{line},\"check\":{},\"outcome\":\"{outcome}\"}}",
+                json_str(path),
+                json_str(what)
+            ),
+            false => println!("{outcome:<10} {path}:{line}: {what}"),
+        }
+    };
     let (mut proved, mut all) = (0, 0);
-    for shown in own {
-        let (path, line) = source.place_line(shown.at.line);
+    for shown in proofs.all().iter().filter(|shown| source.is_own(shown.at.line)) {
         let outcome = match shown.outcome {
             Outcome::Proved => "proved",
             Outcome::Checked => "checked",
@@ -51,18 +64,23 @@ fn prove_file(file: &str, options: &Options) -> Result<(), String> {
         };
         all += usize::from(shown.outcome != Outcome::NotCalled);
         proved += usize::from(shown.outcome == Outcome::Proved);
-        if options.json {
-            println!(
-                "{{\"file\":{},\"line\":{line},\"contract\":{},\"outcome\":\"{outcome}\"}}",
-                json_str(path),
-                json_str(&shown.what)
-            );
-        } else {
-            println!("{outcome:<10} {path}:{line}: {}", shown.what);
+        show(shown.at, &shown.what, outcome);
+    }
+    let mut counts = vec![format!("{proved} of {all} contracts")];
+    for (index, what, kind) in [
+        (true, "the index is in the list", "indexes"),
+        (false, "the number fits", "numbers"),
+    ] {
+        let of = proofs.built_in().iter();
+        let own = of.filter(|(at, is, _)| *is == index && source.is_own(at.line));
+        let (right, wrong): (Vec<_>, Vec<&(Pos, bool, bool)>) = own.partition(|(_, _, right)| *right);
+        for (at, ..) in &wrong {
+            show(*at, what, "checked");
         }
+        counts.push(format!("{} of {} {kind}", right.len(), right.len() + wrong.len()));
     }
     if !options.json {
-        println!("{file}: {proved} of {all} proved");
+        println!("{file}: {} proved", counts.join(", "));
     }
     if let Some((at, what)) = proofs.never().first() {
         let (path, line) = source.place_line(at.line);

@@ -941,7 +941,7 @@ fn Names.expr(self, expr: Expr) {
             self.block(body)
             self.leave()
         }
-        .For { name, items, body } => {
+        .For { name, items, body, .. } => {
             self.expr(items)
             self.enter()
             self.define(name)

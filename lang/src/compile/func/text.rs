@@ -5,7 +5,7 @@
 //! [`Part`]s, which nothing can change any more. Then either the string is
 //! made of them, copying each once, or `b.push_str(...)` adds each to the
 //! Bytes as it is, and no string is made at all. As `StrBuilder.push` is
-//! small, it is compiled in place and gets the parts ([`small`](super::small)),
+//! small, it is compiled in place and gets the parts ([`small`]),
 //! so building text costs what is added to it, however it is written:
 //! `out.push("{n}, ")` need not be `out.push(str(n))` and `out.push(", ")`.
 //!

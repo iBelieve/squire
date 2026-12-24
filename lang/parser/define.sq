@@ -115,7 +115,7 @@ fn Checker.not_a_converter(self, def: Function) -> Result<Nil, Str> {
 }
 
 /// Make `def`, a function at the top level, known by its signature.
-fn Checker.define_function(self, def: Function) -> Result<Nil, Str> {
+pub fn Checker.define_function(self, def: Function) -> Result<Nil, Str> {
     let name = def.title()
     if let Some((key, _)) = method_parts(name) {
         // `m[key]`, `==` and the interpreter count on them.

@@ -44,11 +44,6 @@ pub fn Place.path(self) -> Str {
     "{self.folder}/{self.entry}"
 }
 
-/// Whether it is a zone, not something in one.
-pub fn Place.is_zone(self) -> Bool {
-    self.folder == ZONES || self.folder == "{ZONES}/apps"
-}
-
 /// The place `path` inside it: names with `/` between, none of which can
 /// lead out of it.
 pub fn Place.join(self, path: Str) -> Result<Place, Str>
@@ -116,7 +111,7 @@ test "places are inside their zone" {
     let user = Place.of(.User)?
     let note = user.join("Documents/note.txt")?
     assert_eq(note.path(), "/squire/zones/user/Documents/note.txt")
-    assert_eq((note.name, note.is_zone(), user.is_zone()), ("note.txt", false, true))
+    assert_eq(note.name, "note.txt")
     for path in ["", ".", "..", "a/../b", "/a", "a/", "a//b", "a\0"] {
         assert(fails(user.join(path)), "'{path}' leads out")
     }
