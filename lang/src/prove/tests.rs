@@ -4,7 +4,8 @@
 
 use super::{Outcome, Shown, Which};
 use crate::ast::Pos;
-use crate::check::Checker;
+use crate::check::{Body, Checker};
+use crate::types::Ty;
 
 /// The checks of `source`, each as `squire prove` shows it, or its error.
 fn try_checks(source: &str) -> Result<Vec<(String, Outcome)>, String> {
@@ -765,6 +766,73 @@ fn numbers_of_cases() {
          fn at(i: Int, len: Int) -> Int requires i < len { i }\n\
          fn f(side: Side) -> Int { at(i: side.index(), len: Side.cases().len()) }\nprint(f(.Left))",
         &["at requires i < len"],
+        &[],
+    );
+}
+
+#[test]
+fn options_and_results() {
+    // The prelude's cases are where the code takes them to be.
+    let checker = Checker::new().0;
+    for (ty, names) in [
+        (Ty::option(Ty::Int), ["Some", "None"]),
+        (Ty::result(Ty::Int, Ty::Str), ["Ok", "Err"]),
+    ] {
+        let Ty::Named(name, _) = &ty else { unreachable!() };
+        let Body::Enum(cases) = &checker.types()[name].body else {
+            panic!("{name} is an enum")
+        };
+        let (good, bad) = ty.good_and_bad().unwrap();
+        assert_eq!([&*cases[good].0, &*cases[bad].0], names);
+    }
+
+    // What a Map has.
+    let get = |found: i64, none: i64, key: i64| {
+        format!(
+            "fn f(m: Map<Int, Int>) -> Int ensures result > 100 {{ if m.contains_key(1) {{ match m.get(1) {{ Some(_k) => {found}, None => {none} }} }} else {{ 200 }} }}\nprint(f(Map.from([({key}, 5)].iter())))"
+        )
+    };
+    let more = "f ensures result > 100";
+    finds(&get(200, 5, 1), &[more], &[]);
+    fails(&get(5, 200, 1), more);
+
+    // What `?` goes on with, and what it returns.
+    let half = "fn half(n: Int) -> Option<Int> { if n > 3 { Some(n) } else { None } }\n";
+    finds(
+        &format!(
+            "{half}fn g(n: Int) -> Option<Int> requires n > 3 ensures result != None {{ let k = half(n)?\nSome(k) }}\nprint(g(5))"
+        ),
+        &["g requires n > 3", "g ensures result != None"],
+        &[],
+    );
+    fails(
+        &format!(
+            "{half}fn g(n: Int) -> Option<Int> ensures result != None {{ let k = half(n)?\nSome(k) }}\nprint(g(1))"
+        ),
+        "g ensures result != None",
+    );
+    let checked = "fn half(n: Int) -> Result<Int, Str> { if n > 3 { Ok(n) } else { Err(\"small\") } }\n";
+    let good = "g ensures match result { Ok(_) => true, Err(_) => false }";
+    fails(
+        &format!(
+            "{checked}fn g(n: Int) -> Result<Int, Str> ensures match result {{ Ok(_) => true, Err(_) => false }} {{ let k = half(n)?\nOk(k) }}\nprint(g(1))"
+        ),
+        good,
+    );
+
+    // What `take` leaves.
+    let taken = |some: i64, none: i64| {
+        format!(
+            "fn f(n: Int) -> Int ensures result > 100 {{ var o = if n > 3 {{ Some(n) }} else {{ None }}\nlet was = take(o)\nmatch o {{ Some(_) => {some}, None => {none} + was.unwrap_or(0) * 0 }} }}\nprint(f(5))"
+        )
+    };
+    finds(&taken(5, 200), &[more], &[]);
+    fails(&taken(200, 5), more);
+
+    // The text in the Some that `utf8` gives.
+    finds(
+        "fn f(b: Bytes) -> Int ensures result == b.len() { match b.utf8() { Some(s) => s.byte_len(), None => b.len() } }\nprint(f(bytes(\"a\")))",
+        &["f ensures result == b.len()"],
         &[],
     );
 }
