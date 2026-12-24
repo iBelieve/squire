@@ -2885,8 +2885,8 @@ fn Condition.inside(self, at: Pos, then: Then, leave: Option<StmtKind>, is_last:
         let names = pattern.texts().len()
         let named: Option<StmtKind> = match pattern {
             .Bind(name) => Some(.Let { name, ty: None, value, mutable: false }),
-            _ if names > 0 && pattern.is_plain() => Some(.Unpack { pattern, value }),
-            _ if pattern.is_plain() => Some(.Let { name: Name.of("_"), ty: None, value, mutable: false }),
+            _ if names > 0 && pattern.only_unpacks() => Some(.Unpack { pattern, value }),
+            _ if pattern.only_unpacks() => Some(.Let { name: Name.of("_"), ty: None, value, mutable: false }),
             _ => None,
         }
         if let Some(kind) = named {
@@ -2894,16 +2894,6 @@ fn Condition.inside(self, at: Pos, then: Then, leave: Option<StmtKind>, is_last:
         }
     }
     self.runs(at, then, leave.map(fn(kind) { Expr.of(at, .Block([stmt_of(at, kind)])) }))
-}
-
-/// Whether it fits every value, by how it is written: names and `_` only, but for a case's.
-fn Pattern.is_plain(self) -> Bool {
-    match self {
-        .Any | .Bind(_) => true,
-        .Tuple(parts) => parts.iter().all(Pattern.is_plain),
-        .Fields { maker: .Record(_), fields, .. } => fields.iter().all(fn(f) { f.pattern.is_plain() }),
-        _ => false,
-    }
 }
 
 fn stmt_of(at: Pos, kind: StmtKind) -> Stmt { Stmt { at, end: at.line, public: false, kind } }
