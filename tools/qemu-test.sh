@@ -1104,8 +1104,9 @@ shell_machine() {
     waited=$(sed -nE 's/^\[ts-hello\] hello, TypeScript, from TypeScript: waited ([0-9]+) ms.*/\1/p' <<<"$serial")
     [[ -n "$waited" && "$waited" -ge 50 ]] || fail "expected the TypeScript app to wait at least 50 ms, not ${waited:-?}"
     # The shell printed 40 random bytes, 32 to a line. Other tasks may
-    # log between the two lines.
-    sed -En '/^[0-9a-f]{64}$/,$p' <<<"$serial" | grep -qxE "[0-9a-f]{16}" ||
+    # log between the two lines. Without -q, which stops reading at the first
+    # match: `sed` would sometimes fail then, as nobody takes the rest.
+    sed -En '/^[0-9a-f]{64}$/,$p' <<<"$serial" | grep -xE "[0-9a-f]{16}" >/dev/null ||
         fail "expected 40 random bytes from the shell's random command"
     # The store opened the disk (with nothing to compile, init may start
     # everything before it says so).

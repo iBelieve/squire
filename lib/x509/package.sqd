@@ -1,0 +1,5 @@
+// Certificates of servers (X.509), and whom to believe them: see lib.sq.
+package: "squire:x509@0.1.0"
+
+library dates { path: "../dates" }
+library dns { path: "../dns" }

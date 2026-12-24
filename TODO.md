@@ -218,6 +218,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Correct a clock that is a little off by running it slower or faster for a while, as Linux does. It jumps now, maybe back.
 - Show times in the user's time zone. `ls` shows UTC.
 - Egress: check the labels of the data a program sends, once there are any. It only checks the host now.
+- TLS (`lib/tls`): take up earlier sessions again (tickets). Every connection does a whole handshake now.
+- TLS (`lib/x509`): ask whether a certificate was revoked. Nothing does now, so one that its owner reported as stolen counts until it expires.
+- TLS: the ciphers and key math are still in Rust (`components/egress/crypto`), as Squire cannot promise yet that code takes the same time whatever a secret is.
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
 - Tell programs that the machine is about to stop, and give them a short, fixed time to save. `shutdown` and `reboot` cut them off now.
