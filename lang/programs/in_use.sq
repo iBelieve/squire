@@ -424,3 +424,35 @@ fn walk() {
 }
 await at_once([fn() { await walk() }, fn() { close_all() }])
 print("end")
+---
+// An item of a list taken, or replaced, by a later argument or another task.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn File.read(self) -> Str {
+    await yield_now()
+    self.name
+}
+resource Desk { var files: List<Option<File>>, var trays: List<File> }
+let desk = Desk { files: [Some(File { name: "a" }), None], trays: [File { name: "b" }] }
+fn both(a: File, b: Str) { print("using {a.name} with {b}") }
+fn Desk.renew(self, name: Str) -> Str {
+    let old = replace(self.trays[0], File { name: name })
+    "{name} for {old.name}"
+}
+fn renew(name: Str) -> Str { desk.renew(name) }
+both(desk.trays[0], renew("c"))
+print("now {desk.trays[0].name}")
+fn read() -> Str {
+    match desk.files[0] {
+        Some(file) => await file.read(),
+        None => "nothing"
+    }
+}
+fn Desk.remove(self) -> Option<File> { take(self.files[0]) }
+fn remove() -> Str {
+    let file = desk.remove()
+    "took {file}"
+}
+print(await at_once([fn() { await read() }, fn() { remove() }]))
+print(await read())
+print("end")

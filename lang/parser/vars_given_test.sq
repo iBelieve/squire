@@ -1,0 +1,65 @@
+// Tests of vars_given.sq.
+use @/checks_test/all_answer
+
+test "a var that the code never changes the list of takes one from anywhere" {
+    all_answer([
+        // An item, a lent list, a lent item, a `let`, a record's field, a class's and an Option's.
+        ("fn f(xss: List<List<Int>>) -> List<Int> {{ var best = xss[0]; for xs in xss {{ if xs.len() > best.len() {{ best = xs }} }}; best }}", "f: fn(List<List<Int>>) -> List<Int>"),
+        ("record P {{ xs: List<Int> }}\nfn f(ps: List<P>) -> List<Int> {{ let none = [0]; var best = none; for p in ps {{ best = p.xs }}; best + none }}", "record P; f: fn(List<P>) -> List<Int>"),
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K, x: Option<List<Int>>) -> Option<Int> {{ var ys = k.xs; print(ys); ys = x?; Some(ys.len()) }}", "class K; f: fn(K, Option<List<Int>>) -> Option<Int>"),
+        // It can go on into a list, or to another such var.
+        ("fn f(xss: List<List<Int>>) -> List<List<Int>> {{ var out = []; var last = []; var now = xss[0]; for xs in xss {{ out.push(last); last = now; now = xs }}; out }}", "f: fn(List<List<Int>>) -> List<List<Int>>"),
+        ("class K {{ var xs: List<Int> }}\nfn f(ks: List<K>) -> List<Int> {{ var best = []; for k in ks {{ k.xs.push(1); best = k.xs; if best.len() > 3 {{ break }}; best = [] }}; best }}", "class K; f: fn(List<K>) -> List<Int>"),
+    ])
+}
+
+test "a var given a list that stays in its place cannot change it" {
+    all_answer([
+        // Whichever comes first.
+        ("fn f(xss: List<List<Int>>) -> List<Int> {{ var ys = []; ys = xss[0]; ys.push(1); ys }}", "1:56: xss[_] is lent to this function, so the list cannot go where it could change: take it with own xss, or give a copy: list(...)"),
+        ("fn f(xs: List<Int>) -> List<Int> {{ var ys = []; ys.push(1); ys = xs; ys }}", "1:61: xs is lent to this function, so the list cannot go where it could change: take it with own xs, or give a copy: list(xs)"),
+        // Nor can what it goes on to, or what takes it.
+        ("fn f(xs: List<Int>) -> List<Int> {{ var ys = xs; var zs = ys; zs.push(1); zs }}", "1:36: xs is lent to this function, so the list cannot go where it could change: take it with own xs, or give a copy: list(xs)"),
+        ("fn f(xs: List<Int>) -> List<Int> {{ var ys = []; for _ in 0..2 {{ var zs = ys; zs.push(1); ys = xs }}; ys }}", "1:90: xs is lent to this function, so the list cannot go where it could change: take it with own xs, or give a copy: list(xs)"),
+        ("fn grow(own xs: List<Int>) -> Int {{ xs.push(2); xs.len() }}\nfn f(xs: List<Int>) -> Int {{ var ys = xs; grow(ys) }}", "2:30: xs is lent to this function, so the list cannot go where it could change: take it with own xs, or give a copy: list(xs)"),
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K, xs: List<Int>) {{ var ys = xs; k.xs = ys }}", "2:29: xs is lent to this function, so the list cannot go where it could change: take it with own xs, or give a copy: list(xs)"),
+        ("fn f(xs: List<Int>) -> List<Int> {{ var ys = xs; let zs = take(ys); print(ys); zs }}", "1:36: xs is lent to this function, so the list cannot go where it could change: take it with own xs, or give a copy: list(xs)"),
+        // One that a function in it assigns is not followed.
+        ("fn f(xss: List<List<Int>>) -> Int {{ var ys = []; let put = fn(xs: List<Int>) {{ ys = xs }}; put(xss[0]); ys.len() }}", "1:80: xs is lent to this function, so the list cannot go where it could change: take it with own xs, or give a copy: list(xs)"),
+    ])
+}
+
+test "a var for a list does not follow what changes where it is" {
+    all_answer([
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K) -> List<Int> {{ var ys = []; ys = k.xs; k.xs.push(1); ys }}", "2:65: k.xs changed on line 2 after ys was named for it on line 2, so ys has the old one: use k.xs for the new one"),
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K) -> List<Int> {{ var ys = k.xs; print(ys); ys = [1]; k.xs.push(1); ys }}", "class K; f: fn(K) -> List<Int>"),
+        // Through another name, an item of a loop, and a loop left early.
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K) -> List<Int> {{ var ys = k.xs; var zs = ys; ys = []; k.xs.push(1); print(ys); zs }}", "2:89: k.xs changed on line 2 after zs was named for it on line 2, so zs has the old one: use k.xs for the new one"),
+        ("fn f() -> List<Int> {{ var xss = [[1]]; var ys = []; for xs in xss {{ ys = xs }}; xss[0].push(1); ys }}", "1:96: xss[_] changed on line 1 after ys was named for it on line 1, so ys has the old one: use xss[_] for the new one"),
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K) -> List<Int> {{ var ys = []; for i in 0..3 {{ if i == 1 {{ ys = k.xs; break }} }}; k.xs.push(1); ys }}", "2:104: k.xs changed on line 2 after ys was named for it on line 2, so ys has the old one: use k.xs for the new one"),
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K) -> List<Int> {{ let ys = k.xs; for i in 0..3 {{ k.xs.push(i) }}; ys }}", "2:74: k.xs changed on line 2 after ys was named for it on line 2, so ys has the old one: use k.xs for the new one"),
+        // The next time round.
+        ("fn f() -> List<Int> {{ var xss = [[1]]; var ys = []; for i in 0..3 {{ xss[0].push(i); ys = xss[0] }}; ys }}", "1:85: ys is given xss[_] here, and would not change with it as the loop goes on changing xss[_]: give it a copy: list(...)"),
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K) -> List<Int> {{ var ys = []; for i in 0..3 {{ k.xs.push(i); if i == 1 {{ ys = k.xs; continue }}; print(ys) }}; ys }}", "2:82: ys is given k.xs here, and would not change with it as the loop goes on changing k.xs: give it a copy: list(k.xs)"),
+        // Nor does it as it is assigned again.
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K) -> List<Int> {{ var ys = k.xs; k.xs.push(1); ys = ys + [2]; ys }}", "2:61: k.xs changed on line 2 after ys was named for it on line 2, so ys has the old one: use k.xs for the new one"),
+        ("fn f(own xs: List<Int>) -> List<List<Int>> {{ var out = []; var ys = xs; out.push(ys); ys = ys; out[0].push(1); ys.push(2); out }}", "1:92: ys was moved on line 1, so it cannot be used after that: to keep using it, move a copy there: list(ys)"),
+        // Where the loop goes round early, whatever changes it after that, and in its head.
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K) -> Nil {{ var ys = [0]; for i in 0..3 {{ print(ys); if i == 0 {{ ys = k.xs; continue }}; k.xs.push(i) }} }}", "2:74: ys is given k.xs here, and would not change with it as the loop goes on changing k.xs: give it a copy: list(k.xs)"),
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K) -> Nil {{ let ys = k.xs; for i in 0..3 {{ if i == 1 {{ k.xs.push(i); continue }}; print(i) }}; print(ys) }}", "2:108: k.xs changed on line 2 after ys was named for it on line 2, so ys has the old one: use k.xs for the new one"),
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K) -> Nil {{ var ys = []; while k.xs.pop() != 1 {{ print(ys); ys = k.xs }}; print(ys) }}", "2:69: ys is given k.xs here, and would not change with it as the loop goes on changing k.xs: give it a copy: list(k.xs)"),
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K) -> Nil {{ var ys = []; while let 1 = k.xs.pop() {{ print(ys); ys = k.xs }} }}", "2:72: ys is given k.xs here, and would not change with it as the loop goes on changing k.xs: give it a copy: list(k.xs)"),
+        // An item of a list that another name is for.
+        ("class R {{ var xss: List<List<Int>> }}\nfn f(k: R) -> Nil {{ let xss = k.xss; var ys = xss[1]; k.xss[1].push(5); print(ys) }}", "2:79: k.xss[_] changed on line 2 after ys was named for it on line 2, so ys has the old one: use k.xss[_] for the new one"),
+        ("class R {{ var xss: List<List<Int>> }}\nfn f(k: R) -> Nil {{ let xss = k.xss; var last = []; for xs in xss {{ last = xs }}; k.xss[1].push(5); print(last) }}", "2:106: k.xss[_] changed on line 2 after last was named for it on line 2, so last has the old one: use k.xss[_] for the new one"),
+        // A function that uses it may run after the change, so it takes a copy.
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K) -> Nil {{ var ys = k.xs; let show = fn() {{ print(ys) }}; k.xs.push(1); show(); ys = [] }}", "2:21: k.xs is a var field, so what it holds stays in it: keep a copy: list(k.xs), or take it, leaving none there: take(k.xs)"),
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K) -> Nil {{ var ys = []; let show = fn() {{ print(ys) }}; ys = k.xs; k.xs.push(1); show() }}", "2:65: k.xs is a var field, so what it holds stays in it: keep a copy: list(k.xs), or take it, leaving none there: take(k.xs)"),
+        // `+=` makes a list of its own.
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K) -> List<Int> {{ var ys = k.xs; ys += [2]; k.xs.push(1); ys }}", "class K; f: fn(K) -> List<Int>"),
+        // A name in a round that was left is not the next one of its name.
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K) -> Nil {{ for i in 0..3 {{ let ys = k.xs; if i == 1 {{ continue }}; if ys.len() > 5 {{ break }} }}; for i in 0..3 {{ let ys = [i]; k.xs.push(i); print(ys) }} }}", "class K; f: fn(K)"),
+        // One made in each round is another list.
+        ("fn f() -> List<Int> {{ var ys = []; for i in 0..3 {{ var xss = [[i]]; xss[0].push(i); ys = xss[0] }}; ys }}", "f: fn() -> List<Int>"),
+    ])
+}

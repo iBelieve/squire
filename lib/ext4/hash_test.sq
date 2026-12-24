@@ -1,0 +1,38 @@
+// Tests of hash.sq.
+
+test "names have the hashes that debugfs gives them" {
+    var seed = bytes(16)
+    for (i, word) in [u32(0x5e1f_0c2a), 0x7d1b_4c6e, 0x9a3f_5157, 0xc0de_0001].iter().enumerate() {
+        seed.set_be(i * 4, word)
+    }
+    // Of each kind, with signed bytes and then with unsigned ones.
+    for (name, by_signed, by_unsigned) in [
+        ("a", [u32(0xe74b_53e2), 0x54c6_f6cc, 0x6e56_7012], [u32(0xe74b_53e2), 0x54c6_f6cc, 0x6e56_7012]),
+        ("Grüße", [0x7bba_20ce, 0x3770_8eba, 0xe8e8_0d74], [0x43c0_0d7c, 0x7227_3e0c, 0x14c9_fe86]),
+        (
+            "0123456789abcdef0123456789abcdefXYZ",
+            [0x2c99_118e, 0xca1a_8634, 0xe01b_9f74],
+            [0x2c99_118e, 0xca1a_8634, 0xe01b_9f74],
+        ),
+        (
+            "a_file_with_a_long_name_that_takes_three_blocks_of_the_hash_function_é_ü_and_more",
+            [0x70ca_d272, 0xfebf_92de, 0xbcec_01ac],
+            [0x5b99_29c8, 0x762a_c7e8, 0xfdbc_570c],
+        ),
+    ] {
+        for i in 0..3 {
+            for (code, is_signed, want) in [(i, true, by_signed[i]), (i, false, by_unsigned[i]), (i + 3, true, by_unsigned[i])] {
+                assert_eq(hash_of(code, seed, is_signed, name)?, want)
+            }
+        }
+    }
+    // Without a seed.
+    assert_eq(hash_of(1, bytes(16), true, "hello")?, 0x1746_da32)
+    assert_eq(hash_of(2, bytes(16), true, "hello")?, 0x6f5b_b1a8)
+    assert_eq(hasher(6, seed, true), None)
+}
+
+/// For the tests: the hash of `name`.
+fn hash_of(code: Int, seed: Bytes, signed: Bool, name: Str) -> Result<U32, Str> {
+    Ok(hasher(code, seed, signed).ok_or("there is no such kind")?.hash(bytes(name)))
+}

@@ -1,0 +1,143 @@
+// Tests of the checker: who owns what, and which lists can change.
+use @/checks_test/{all_answer, all_follow}
+
+test "who owns what, and which lists can change" {
+    all_answer([
+        ("{{ let xs = [1]; var m = Map(); m[1] = xs; m[1].push(2); (xs, m[1]) }}", "(List<Int>, List<Int>)"),
+        ("class K {{ var xs: List<Int> }}\nfn f(ks: List<K>) -> List<Int> {{ let a = ks[1].xs; ks[0].xs = []; ks[1].xs.push(9); a }}", "2:85: ks[_].xs changed on line 2 after a was named for it on line 2, so a has the old one: use ks[_].xs for the new one"),
+        ("[0].iter().filter(fn(x) {{ x > 0 }}).to_list().pop()", "Int"),
+        ("class C {{ var n: Int, invariant n > 0 }}; fn make(own xs: List<Int>) -> C {{ C {{ n: xs.len() }} }}; fn f(own xs: List<Int>) {{ make(xs).n = 1 }}", "class C; make: fn(List<Int>) -> C; f: fn(List<Int>)"),
+        ("fn f() -> List<List<Int>> {{ var xss = [[1]]; xss[0].push(2); var out = []; for row in xss {{ out.push(row) }}; out }}", "1:97: row is an item of a list, so it cannot go where it could change: give a copy: list(row)"),
+        ("{{ let t = (None, 1); let x = t.0; first(t) + look(x) }}", "1:35: no function named first"),
+        ("fn biggest<T: Ord>(xs: List<T>) -> T {{ xs.sort()[xs.len() - 1] }}", "biggest: fn<T: Ord>(List<T>) -> T"),
+        ("[1, 2].sort_by(fn(_n) {{ [nil] }})", "1:8: List<Nil> does not implement Ord: it holds a Nil, and only integers, Floats, Chars, Strs, Bytes, enums whose cases hold nothing, and lists, tuples, records and Options of them have an order"),
+        ("var out = [1]\nvar more = out", "2:1: out is a global var, so what it holds stays in it: keep a copy: list(out)"),
+        ("class K {{ var xs: List<Int> }}\nfn at(k: K) -> K {{ k }}\nfn f(k: K) -> List<Int> {{ var xs = at(k).xs; xs.push(1); xs }}", "3:27: the list in .xs stays in its object: keep a copy: list(...)"),
+        ("record Q {{ xs: List<Int> }}\nfn f(q: Q) {{ q.xs.push(1) }}", "2:19: a record's fields do not change, so neither does the list in .xs: build a new record with a new list"),
+        ("class C {{ var n: Int, invariant n > 0 }}; let c = C {{ n: 1 }}; let _ = replace(c.n, -5)", "1:70: C has an invariant, so only its own methods change its n like this: assign to it, or add a method that does this"),
+        ("fn f() -> Int {{ var xs = [1]; var ys = xs; ys.push(2); xs.len() }}", "1:56: xs was moved on line 1, so it cannot be used after that: to keep using it, move a copy there: list(xs)"),
+        ("fn f() -> List<Int> {{ var xss = [[1]]; xss[0].push(2); var row = xss[0]; row.push(3); row }}", "1:56: xss[_] is an item of a list that can change, so it stays there: keep a copy: list(...)"),
+        ("fn f(b: Bytes) {{ b[0] = 1 }}", "1:18: b is not a var, so the Bytes in it cannot change: define it with var b = ..., take it with own, or change a copy: var copy = bytes(b)"),
+        ("class K {{ var xs: List<Int> }}\nfn f() -> K {{ let a = [1]; K {{ xs: a }} }}", "2:28: xs could change the list it is given, but a never changes: give it a copy: list(a)"),
+        ("class C {{ var xs: List<Int>, invariant xs.len() > 0 }}; let c = C {{ xs: [1] }}; c.xs.push(2)", "1:84: C has an invariant, so only its own methods change what is in its xs: add one that does this"),
+        ("fn f(c: Bool) -> (List<Int>, List<Int>) {{ var line = [1]; let first = line; if c {{ line = [] }}; line.push(3); (first, line) }}", "1:112: line changed on line 1 after first was named for it on line 1, so first has the old one: use line for the new one"),
+        ("fn List<Int>.in_list(self) -> List<List<Int>> {{ [self] }}", "1:49: self is lent to this function, so the list cannot go where it could change: take it with own self, or give a copy: list(self)"),
+        ("{{ let m = Map.from([(1, 2)].iter()); m[1] = 3; m.len() }}", "1:38: m is not a var, so the Map in it cannot change: define it with var m = ..., take it with own, or change a copy: var copy = m.copy()"),
+        ("var n = 0\nfn f() -> Int {{ n }}", "n: Int; f: fn() -> Int"),
+        ("type A = Int where self > 0\nfn f(a: A, own b: List<A>) -> (A, List<A>) {{ (a, b) }}\nfn g() -> Int {{ let (a, b) = f(3, [4]); a + b[0] }}\nlet t: (A, Int) = (0, 0)", "4:20: 0 is not a value of A: A needs self > 0"),
+        ("class C {{ var ns: List<List<Int>>, invariant ns.len() > 0 }}\nrecord H {{ c: C }}\nfn f(h: H) {{ h.c.ns[0].push(1); h.c.ns[0] = [2]; let _ = take(h.c.ns) }}", "3:24: C has an invariant, so only its own methods change what is in its ns: add one that does this"),
+        ("let p = Port.from(1); match p {{ Some(0) => print(1), _ => print(2) }}", "1:9: Port is not defined"),
+        ("fn f() -> List<List<Int>> {{ let xss = [[1], [2]]; var out = []; for row in xss {{ out.push(row) }}; out }}", "f: fn() -> List<List<Int>>"),
+        ("class K {{ xs: List<Int> }}\nfn at(k: K) -> K {{ k }}\nfn f(k: K) {{ at(k).xs.push(1) }}", "3:23: the field xs is not a var, so what it holds cannot change: declare it var xs"),
+        ("fn f(xs: List<Int>) -> fn() -> Int {{ fn() -> Int {{ xs.len() }} }}", "1:38: this function uses xs, a list lent to the function around it, so it cannot be kept: copy the list first (let copy = list(xs)) and use the copy in it"),
+        ("fn f(xss: List<List<Int>>) -> List<List<Int>> {{ var out = []; for row in xss {{ out.push(row) }}; out }}", "1:84: row is an item of a list, so it cannot go where it could change: give a copy: list(row)"),
+        ("class K {{ var xs: List<Int> }}\nfn f(k: K) -> List<Int> {{ var xs = k.xs; xs.push(1); xs }}", "2:27: k.xs is a var field, so what it holds stays in it: keep a copy: list(k.xs), or take it, leaving none there: take(k.xs)"),
+        ("fn grow(own xs: List<Int>) -> Int {{ xs.push(2); xs.len() }}\nfn m() {{ let ys = [1]; print(grow(ys)) }}", "2:30: ys is not a var, so the list in it cannot change: define it with var ys = ..., take it with own, or change a copy: var copy = list(ys)"),
+        ("fn f() -> List<Int> {{ var out = [1]; let add = fn() {{ out.push(2) }}; add(); var more = out; more.push(3); more }}", "1:77: out is used by the function on line 1, which could still change it, so the list cannot move out of out: keep a copy: list(out)"),
+        ("record P {{ xs: List<Int> }}\nfn f(own p: P) -> List<Int> {{ var ys = p.xs; ys.push(1); ys }}", "2:31: ys could change the list it is given, but p.xs never changes: give it a copy: list(p.xs)"),
+        ("record P {{ xs: List<Int> }}\nfn f(p: P) -> List<Int> {{ var ys = p.xs; ys.push(1); ys }}", "2:27: ys could change the list it is given, but p.xs never changes: give it a copy: list(p.xs)"),
+        ("record P {{ xs: List<Int> }}; record Q {{ p: P, t: (List<Int>, Int) }}\nfn f(own q: Q) -> List<Int> {{ var ys = q.p.xs; ys.push(1); var zs = q.t.0; zs.push(2); ys }}", "2:31: ys could change the list it is given, but q.p.xs never changes: give it a copy: list(q.p.xs)"),
+        ("class C {{ p: P }}; record P {{ xs: List<Int> }}\nfn f(own c: C) -> List<Int> {{ var ys = c.p.xs; ys.push(1); ys }}", "2:31: ys could change the list it is given, but c.p.xs never changes: give it a copy: list(c.p.xs)"),
+        ("record P {{ xs: List<Int> }}\nfn g() -> P {{ P {{ xs: [] }} }}\nfn f() -> List<Int> {{ var ys = g().xs; ys.push(1); ys }}", "record P; g: fn() -> P; f: fn() -> List<Int>"),
+        ("record P {{ xs: List<Int> }}\nfn f(own p: P) -> List<Int> {{ var ys = p.no; ys }}", "2:42: P has no field no (its fields: xs)"),
+        ("fn f(x: Option<List<Int>>) -> Option<Int> {{ var ys = x?; ys.push(1); Some(ys.len()) }}", "1:45: the list in x stays in it: keep a copy: list(x?)"),
+        ("fn f(own x: Option<List<Int>>) -> Option<Int> {{ var ys = x?; ys.push(1); Some(ys.len()) }}", "f: fn(Option<List<Int>>) -> Option<Int>"),
+        ("fn g() -> Option<List<Int>> {{ None }}\nfn f() -> Option<Int> {{ var ys = g()?; ys.push(1); Some(ys.len()) }}", "g: fn() -> Option<List<Int>>; f: fn() -> Option<Int>"),
+    ])
+}
+
+test "who owns what, and which lists can change, more" {
+    all_answer([
+        ("class C {{ var xs: List<Int> }}\nfn g() -> C {{ C {{ xs: [] }} }}\nfn f() {{ var ys = g().xs; ys.push(1) }}", "3:10: the list in .xs stays in its object: keep a copy: list(...)"),
+        ("record R {{ x: Option<List<Int>> }}\nfn f(r: R, b: Bool) -> Option<Int> {{ var ys = (if b {{ r.x }} else {{ Some([1]) }})?; ys.push(1); Some(1) }}", "2:38: the list in r.x stays in it: keep a copy: list(r.x?)"),
+        ("resource File {{ n: Int }}; record Pair {{ a: File, n: Int }}; record Two {{ p: Pair, t: (File, Int) }}; class Box {{ n: Int }}; fn eat(own _f: File) {{}}; fn f(own p: Pair) {{ eat(p.a) }}", "resource File; record Pair; record Two; class Box; eat: fn(File); f: fn(Pair)"),
+        ("resource File {{ n: Int }}; record Pair {{ a: File, n: Int }}; record Two {{ p: Pair, t: (File, Int) }}; class Box {{ n: Int }}; fn eat(own _f: File) {{}}; fn f(p: Pair) {{ eat(p.a) }}", "1:163: a resource cannot be moved out of its field (.a): lend it, like x.a.f()"),
+        ("resource File {{ n: Int }}; record Pair {{ a: File, n: Int }}; record Two {{ p: Pair, t: (File, Int) }}; class Box {{ n: Int }}; fn eat(own _f: File) {{}}; fn f(own w: Two) {{ eat(w.p.a) }}", "resource File; record Pair; record Two; class Box; eat: fn(File); f: fn(Two)"),
+        ("resource File {{ n: Int }}; record Pair {{ a: File, n: Int }}; record Two {{ p: Pair, t: (File, Int) }}; class Box {{ n: Int }}; fn eat(own _f: File) {{}}; fn f(own w: Two) {{ eat(w.t.0) }}", "resource File; record Pair; record Two; class Box; eat: fn(File); f: fn(Two)"),
+        ("resource File {{ n: Int }}; record Pair {{ a: File, n: Int }}; record Two {{ p: Pair, t: (File, Int) }}; class Box {{ n: Int }}; fn eat(own _f: File) {{}}; fn g() -> Pair {{ Pair {{ a: File {{ n: 1 }}, n: 2 }} }}; fn f() {{ eat(g().a) }}", "1:216: the resource in .a would end with the one holding it: put that in a variable first"),
+        ("resource File {{ n: Int }}; record Pair {{ a: File, n: Int }}; record Two {{ p: Pair, t: (File, Int) }}; class Box {{ n: Int }}; fn eat(own _f: File) {{}}; resource Dir {{ f: File }}; fn f(own d: Dir) {{ eat(d.f) }}", "1:192: a resource cannot be moved out of its field (.f): lend it, like x.f.f()"),
+        ("resource File {{ n: Int }}; record Pair {{ a: File, n: Int }}; record Two {{ p: Pair, t: (File, Int) }}; class Box {{ n: Int }}; fn eat(own _f: File) {{}}; fn f(own xs: List<File>) {{ eat(xs[0]) }}", "1:174: a resource cannot be moved out of a list, which would miss one: put another there, with replace(xs[i], new), or None if they are Options, with take(xs[i])"),
+        ("resource File {{ n: Int }}; record Pair {{ a: File, n: Int }}; record Two {{ p: Pair, t: (File, Int) }}; class Box {{ n: Int }}; fn eat(own _f: File) {{}}; fn f(own w: Two) {{ eat(w.p.a); eat(w.p.a) }}", "1:182: w was moved on line 1, so it cannot be used after that"),
+    ])
+}
+
+test "who owns what, and which lists can change, one input after another" {
+    all_follow([
+        [
+            ("resource File {{ name: Str }}", "resource File"),
+            ("{{ let f = File {{ name: \"x\" }}; while true {{ drop(f) }} }}", "1:44: f is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"),
+        ],
+        [
+            ("resource File {{ name: Str }}", "resource File"),
+            ("{{ let f = File {{ name: \"x\" }}; let k = fn(x) {{ x }}; let g = k(f); 1 }}", "1:47: x is lent to this function, which cannot keep it or give it away: take it with own x"),
+        ],
+        [
+            ("enum Chain {{ End, Link {{ n: Int, next: Chain }} }}", "enum Chain"),
+            ("fn chain(n: Int) -> Chain {{ var c = Chain.End; for i in 0..n {{ c = .Link {{ n: i, next: c }} }}; c }}", "chain: fn(Int) -> Chain"),
+            ("match chain(100000) {{ .Link {{ n, .. }} => n, .End => 0 }}", "Int"),
+        ],
+        [
+            ("fn same<T: Eq>(a: T, b: T) -> Bool symmetric(a, b) {{ a == b }}", "same: fn<T: Eq>(T, T) -> Bool"),
+            ("fn both<K: Hash, O: Ord>(a: K, b: O) -> Bool {{ same(a, a) && same(b, b) }}", "both: fn<K: Hash, O: Ord>(K, O) -> Bool"),
+            ("fn has<K, V>(m: Map<K, V>, k: K) -> Bool {{ m.contains_key(k) }}", "has: fn<K: Hash, V>(Map<K, V>, K) -> Bool"),
+            ("(both(1, 'a'), has(Map.from([(1, 2)].iter()), 1))", "(Bool, Bool)"),
+        ],
+        [
+            ("record Foo {{ items: List<Int> }}", "record Foo"),
+            ("fn f() -> Foo {{ var out = [1]; out.push(2); let r = Foo {{ items: out }}; out.push(3); r }}", "1:77: the list in out was given away on line 1, and what has it would not change with it: to go on changing out, give a copy there: list(out)"),
+        ],
+        [
+            ("resource File {{ name: Str }}", "resource File"),
+            ("fn File.drop(self) {{ print(\"closing {{self.name}}\") }}", "File.drop: fn(File)"),
+            ("fn look(o: Option<File>) -> Int {{ match o {{ Some(_) => 1, None => 0 }} }}", "look: fn(Option<File>) -> Int"),
+            ("fn first(t: (Option<File>, Int)) -> Int {{ look(t.0) }}", "first: fn((Option<File>, Int)) -> Int"),
+            ("fn plain(o: Option<Int>) -> Int {{ match o {{ Some(n) => n, None => 0 }} }}", "plain: fn(Option<Int>) -> Int"),
+            ("fn count(xs: List<File>) -> Int {{ var n = 0; for _ in xs {{ n += 1 }}; n }}", "count: fn(List<File>) -> Int"),
+            ("{{ let o = None; for _ in 0..2 {{ let x = o; let _ = look(x) }}; 1 }}", "1:33: o is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"),
+        ],
+        [
+            ("resource File {{ name: Str }}", "resource File"),
+            ("fn File.drop(self) {{ print(\"closing {{self.name}}\") }}", "File.drop: fn(File)"),
+            ("resource Node {{ name: Str, var kids: List<Node>, var next: Option<Node> }}", "resource Node"),
+            ("{{ let n = Node {{ name: \"a\", kids: [], next: None }}; n.kids.push(n) }}", "1:60: n is moved into a place inside itself: a resource cannot hold itself"),
+        ],
+        [
+            ("resource File {{ name: Str }}", "resource File"),
+            ("fn File.drop(self) {{ print(\"closing {{self.name}}\") }}", "File.drop: fn(File)"),
+            ("fn files() -> List<File> {{ [File {{ name: \"x\" }}, File {{ name: \"y\" }}] }}", "files: fn() -> List<File>"),
+            ("var g = files()", "g: List<File>"),
+            ("fn h() {{ let x = g.pop() }}", "1:20: g is a global, which the session keeps: a function cannot change the resources in it"),
+        ],
+        [
+            ("resource File {{ name: Str }}", "resource File"),
+            ("fn h(a: File, own b: File) {{ }}", "h: fn(File, File)"),
+            ("{{ let f = File {{ name: \"x\" }}; h(a: f, b: f) }}", "1:31: f is lent to this call, so it cannot be moved in it"),
+        ],
+        [
+            ("resource File {{ name: Str }}", "resource File"),
+            ("fn File.drop(self) {{ print(\"closing {{self.name}}\") }}", "File.drop: fn(File)"),
+            ("fn file(n: Str) -> File {{ File {{ name: n }} }}", "file: fn(Str) -> File"),
+            ("fn f(own t: (File, Int)) -> Int {{ let u = t.0; t.1 }}", "1:48: t was moved on line 1, so it cannot be used after that"),
+        ],
+        [
+            ("resource File {{ name: Str }}", "resource File"),
+            ("fn File.drop(self) {{ print(\"closing {{self.name}}\") }}", "File.drop: fn(File)"),
+            ("fn files() -> List<File> {{ [File {{ name: \"x\" }}, File {{ name: \"y\" }}] }}", "files: fn() -> List<File>"),
+            ("{{ var xs = files(); for f in xs {{ drop(xs) }} }}", "1:35: xs[_] is lent to this loop, so it cannot be moved in it"),
+        ],
+        [
+            ("resource File {{ name: Str }}", "resource File"),
+            ("fn File.drop(self) {{ print(\"closing {{self.name}}\") }}", "File.drop: fn(File)"),
+            ("fn files() -> List<File> {{ [File {{ name: \"x\" }}, File {{ name: \"y\" }}] }}", "files: fn() -> List<File>"),
+            ("var g = files()", "g: List<File>"),
+            ("g.push(File {{ name: \"z\" }})", ""),
+            ("let g = 1", "g: Int"),
+        ],
+        [
+            ("resource File {{ name: Str }}", "resource File"),
+            ("fn File.drop(self) {{ print(\"closing {{self.name}}\") }}", "File.drop: fn(File)"),
+            ("fn files() -> List<File> {{ [File {{ name: \"x\" }}, File {{ name: \"y\" }}] }}", "files: fn() -> List<File>"),
+            ("{{ var xs = files(); match xs[0] {{ f => xs.pop() }} }}", "1:43: xs[_] is lent to this match's arm, so it cannot be changed in it"),
+        ],
+    ])
+}
