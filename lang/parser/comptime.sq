@@ -271,6 +271,7 @@ fn written(ty: Ty) -> Type {
         .Tuple(parts) => .Tuple(all(parts)),
         .Fn { params, ret, eff } => .Fn { params: all(params), ret: Some(written(ret)), is_sync: eff == NEVER },
         .Named { name, args } => .Named { name: Name.of(name), args: all(args) },
+        .Lent(of) => .Lent(written(of)),
         _ => .Named { name: Name.of(ty.shown()), args: [] },
     }
 }
@@ -740,6 +741,7 @@ fn Copier.ty(self, ty: Type) -> Type {
         },
         .Fn { params, ret, is_sync } => .Fn { params: all(params), ret: self.optional_type(ret), is_sync },
         .Tuple(parts) => .Tuple(all(parts)),
+        .Lent(of) => .Lent(self.ty(of)),
     }
 }
 

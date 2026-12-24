@@ -87,6 +87,9 @@ fn outside(places: List<Expr>, names: List<Str>) -> List<Expr> {
     places.iter().filter(fn(expr) { match expr.place() { Some(place) => !names.contains(place.root), None => true } }).to_list()
 }
 
+/// What gives its value: the last line of it, if it is a block, which may give none.
+pub fn Expr.tail(self) -> Option<Expr> { match self.kind { .Block(body) => last_value(body), _ => Some(self) } }
+
 /// The value that a block gives, if it gives one.
 pub fn last_value(body: List<Stmt>) -> Option<Expr> { match body.last()?.kind { .Expr(value) => Some(value), _ => None } }
 

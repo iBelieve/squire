@@ -608,6 +608,10 @@ fn Writer.ty(self, ty: Type) {
             self.put(2)
             self.types(parts)
         }
+        .Lent(one) => {
+            self.put(4)
+            self.ty(one)
+        }
     }
 }
 

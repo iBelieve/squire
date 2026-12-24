@@ -61,7 +61,7 @@ fn List<T>.repeat(self, n: Int) -> List<T> {
     if n % 2 == 1 { twice + self } else { twice }
 }
 
-fn List<T>.get(self, i: Int) -> Option<T> {
+fn List<T>.get(self, i: Int) -> lent Option<T> {
     if i >= 0 && i < self.len() { Some(self[i]) } else { None }
 }
 
@@ -93,12 +93,12 @@ fn Bool.sort_false_first(self) -> Int {
 }
 
 // The first item, or None if there are none.
-fn List<T>.first(self) -> Option<T> {
+fn List<T>.first(self) -> lent Option<T> {
     self.get(0)
 }
 
 // The last item, or None if there are none.
-fn List<T>.last(self) -> Option<T> {
+fn List<T>.last(self) -> lent Option<T> {
     self.get(self.len() - 1)
 }
 
@@ -847,6 +847,11 @@ fn Stream<T, E>.drop(self) -> Nil {
 //     let is_read = await sender.send(part)
 //     sender.end()
 //     await saving.result()?
+//
+// If is_read is false, the reader's own result says why. end() and result()
+// take what they are called on, so a type that keeps a Sender and a Task has
+// them in an Option: var upload: Option<(Sender<Bytes, Str>, Task<Nil>)>,
+// and take(self.upload) to end it.
 
 class PipeState<T, E> {
     var item: Option<T>
@@ -907,7 +912,7 @@ fn Sender<T, E>.drop(self) -> Nil {
 // Option. Without a value, ok_or gives an error to return with ?, and
 // unwrap_or another value, for where that one is right and hides nothing.
 
-fn Option<T>.unwrap_or(self, default: T) -> T {
+fn Option<T>.unwrap_or(self, default: T) -> lent T {
     match self {
         Some(value) => value
         None => default

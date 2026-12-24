@@ -2996,6 +2996,10 @@ fn a_package_file_is_checked() {
             "a function value cannot cross a component boundary",
         ),
         (
+            "provide Points {\n    resource Row { n: Int }\n    fn same(r: Row) -> lent Row { r }\n}\n",
+            "only this component can be lent what a function gives",
+        ),
+        (
             "provide Points {\n    fn f() -> Int { \"no\" }\n}\n",
             "type error",
         ),

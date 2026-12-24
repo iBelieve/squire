@@ -5214,7 +5214,7 @@ fn tuples_holding_resources_are_moved() {
     );
     assert_eq!(
         check("fn f(t: (File, Int)) -> File { let (g, n) = t; g }"),
-        ["type error: g is lent to this function, which cannot keep it or give it away: take it with own g"]
+        ["type error: g is lent from t, so it cannot be kept or given away"]
     );
     // A global's resources stay in it.
     assert_eq!(

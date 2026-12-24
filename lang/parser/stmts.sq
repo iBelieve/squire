@@ -38,6 +38,7 @@ pub fn Checker.statements_here(self, body: List<Stmt>) -> Result<Ty, Str> {
 fn Checker.statements(self, body: List<Stmt>) -> Result<Ty, Str> {
     let wanted = replace(self.wanted, None)
     self.hoist(body)?
+    let lent = self.lent_now()
     var ty = Ty.Nil
     var ended: Option<U32> = None
     for (i, stmt) in body.iter().enumerate() {
@@ -64,6 +65,8 @@ fn Checker.statements(self, body: List<Stmt>) -> Result<Ty, Str> {
             if is_last { self.consume_to(.Through, value, ty)? } else { self.not_dropped(value, ty)? }
         }
     }
+    // What its names are lent, they are until it ends.
+    self.stop_lending(lent)
     Ok(ty)
 }
 
@@ -148,17 +151,23 @@ pub fn Checker.stmt(self, kind: StmtKind) -> Result<Ty, Str> {
     Ok(.Nil)
 }
 
+/// The type of `name`, a let or a var of `value`, which has to be the `written` one.
+fn Checker.type_of_let(self, name: Str, written: Option<Type>, value: Expr) -> Result<Ty, Str> {
+    let Some(one) = written else { return self.expr(value) }
+    let ty = self.written_type(one)?
+    self.expect(value, ty, name)?
+    Ok(ty)
+}
+
 fn Checker.let_one(self, name: Str, written: Option<Type>, value: Expr, is_var: Bool) -> Result<Nil, Str> {
     if name == "_" && value.kind is .Start(_) {
         return Err(STOPS_AT_ONCE)
     }
-    let ty = match written {
-        Some(one) => {
-            let ty = self.written_type(one)?
-            self.expect(value, ty, name)?
-            ty
-        }
-        None => self.expr(value)?,
+    let ty = self.type_of_let(name, written, value)?
+    if self.can_name_loan(name, value, ty, is_var)? {
+        self.define(name, ty, .Let)?
+        self.names_lent([name], value.note.lent_from.unwrap_or([]), ty)
+        return Ok(nil)
     }
     // A function using a lent list may have a let name, which it cannot be kept through either.
     let uses_lent = if is_var { None } else { self.lent_to(value) }
@@ -263,6 +272,9 @@ fn Checker.return_type(self, value: Option<Expr>) -> Result<Ty, Str> {
     }
     if let Some(given) = value {
         f.returns = true
+        if f.lends {
+            given.mark_result()
+        }
         self.expect(given, f.ret, "the returned value")?
         self.consume(given, f.ret)?
     } else {
@@ -355,7 +367,7 @@ fn Checker.assign_variable(self, target: Expr, op: Option<Op>, value: Expr) -> R
         self.moved.all.insert(key, moved)
     }
     self.note_change(name)
-    self.not_lent_place(target.place(), "changed")?
+    self.not_lent_place(target.place(), ty, "changed")?
     self.note_type(target, ty)
     self.assign(ty, op, value, name)?
     let found = self.local(name)
@@ -427,7 +439,7 @@ fn Checker.assign_field(self, base: Expr, field: Str, op: Option<Op>, value: Exp
     if let (true, Some(root)) = (self.functions.len() > 0 && self.is_affine(ty), self.global_resource(base)) {
         return Err("{root} is a global, which the session keeps: a function cannot swap the resources in it")
     }
-    self.not_lent_place(match base.place() { Some(place) => Some(place.under(field)), None => None }, "changed")?
+    self.not_lent_place(match base.place() { Some(place) => Some(place.under(field)), None => None }, ty, "changed")?
     let changing = self.changes_in(base, holder)
     self.assign(ty, op, value, "the field {field}")?
     self.changing_until(changing)

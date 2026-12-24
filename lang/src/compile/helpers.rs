@@ -1651,6 +1651,11 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 f.emit(I::Call(out));
             }
             Ty::Nil | Ty::Var(_) | Ty::Param(_) => put(c, f, "nil"),
+            Ty::Lent(ty) => {
+                let write = write(c, ty)?;
+                f.emit(I::LocalGet(0));
+                f.emit(I::Call(write));
+            }
             Ty::Iter(..) => return Err("an Iter cannot print".into()),
             Ty::Writer => put(c, f, "Writer"),
             Ty::Started => put(c, f, "Task"),
@@ -2208,6 +2213,22 @@ fn drop_step(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
         f.open(I::If(BlockType::Empty));
         f.emit(I::Return);
         f.close();
+        // What is lent is in use no more, and drops if that is what it, or
+        // something else, waited for.
+        if let Ty::Lent(of) = ty
+            && (matches!(**of, Ty::List(_)) || c.checker.is_resource(of))
+        {
+            f.emit(I::LocalGet(v));
+            f.emit(I::Call(rt::func::unlend));
+            let first = f.settle_unowned(c);
+            f.emit(I::GlobalGet(error));
+            f.emit(I::RefIsNull);
+            f.open(I::If(BlockType::Empty));
+            f.emit(I::LocalGet(first));
+            f.emit(I::GlobalSet(error));
+            f.close();
+            return Ok(());
+        }
         // One still in use waits until it is not.
         if let Ty::List(_) = ty {
             let (list, ..) = list_parts(c, ty);
@@ -2362,6 +2383,7 @@ pub fn in_use(c: &mut Compiler, kind: &'static str, ty: &Ty) -> Result<u32, Stri
         _ => rt::func::unlend,
     };
     let val = c.val(ty);
+    let ty = &ty.given();
     helper(c, kind, ty, vec![val], None, |c, f| {
         f.emit(I::LocalGet(0));
         f.emit(I::RefIsNull);

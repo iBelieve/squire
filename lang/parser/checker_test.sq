@@ -11,7 +11,7 @@ fn in_function(effects: List<Str>) -> Checker {
         checker.unknowns.effects.define(name, Provisional { params: [], own_node })
         checker.known.globals.insert(name, Global.new(mono(.Fn { params: [], ret: .Nil, eff: .Node(own_node) }), .Fn))
         checker.user = .Global(name)
-        checker.functions = [FnContext { name, ret: .Nil, own_node, loops: 0, base: 0, yields: None, writes: false, uses_lent: None, returns: false, left: Moves.new() }]
+        checker.functions = [FnContext { name, ret: .Nil, lends: false, own_node, loops: 0, base: 0, yields: None, writes: false, uses_lent: None, returns: false, left: Moves.new() }]
     }
     checker
 }

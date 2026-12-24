@@ -20,6 +20,9 @@ pub let STOPS_AT_ONCE = "dropping a task stops it, so keep what start gives for 
 
 // What the parser makes.
 
+/// How the names start of what a task keeps: none that a program can write.
+let KEPT = "(start "
+
 /// What a task keeps: its function's parameters, and what they are given.
 class Kept {
     var params: List<Param>,
@@ -31,7 +34,7 @@ fn Kept.keep(self, value: Expr) -> Expr {
     if value.stays_written() {
         return value
     }
-    let name = "(start {self.params.len()})"
+    let name = "{KEPT}{self.params.len()})"
     self.params.push(Param { name, ty: None, owned: true, default: None })
     self.args.push(Arg { name: None, value })
     Expr.of(value.at, .Var(Name.of(name)))
@@ -118,7 +121,10 @@ pub fn Checker.start_type(self, call: Expr) -> Result<Ty, Str> {
     self.want(found: ty, expected: self.unknowns.fresh_fn(list(params), ret: gives), "the call")?
     self.note_type(callee, ty)
     self.note_function(def, ty)
-    self.function(def, ty)?
+    if let Err(why) = self.function(def, ty) {
+        // No program has the names of what a task keeps.
+        return Err(if why.starts_with(KEPT) { "a task cannot give what is lent from something it was passed, which ends with the task" } else { why })
+    }
     if let Some(lent) = take(self.last_lent) {
         return Err("a task goes on after the code that starts it, so it cannot use {lent}, a list lent to the function around it: pass it a copy")
     }

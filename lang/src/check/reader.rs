@@ -16,6 +16,8 @@ const ITEM_CHANGES: u32 = 8;
 const IF_HELD: u32 = 16;
 const SHARES: u32 = 32;
 const ONLY_READ: u32 = 64;
+const IS_LENT: u32 = 128;
+const BORROWS: u32 = 256;
 
 /// What an input defines.
 pub struct Defined {
@@ -107,6 +109,8 @@ impl Reader<'_> {
             },
             changes: has & ITEM_CHANGES != 0,
             only_read: has & ONLY_READ != 0,
+            lent: has & IS_LENT != 0,
+            borrows: has & BORROWS != 0,
         }))
     }
 
@@ -207,7 +211,8 @@ impl Reader<'_> {
             15 => Ty::Param(self.number()),
             16 => Ty::U8x16,
             17 => Ty::Mask16,
-            18 => Ty::Started,
+            18 => Ty::Lent(self.known_type().into()),
+            19 => Ty::Started,
             kind => panic!("the checker gave a type of kind {kind}, which this compiler does not know"),
         }
     }

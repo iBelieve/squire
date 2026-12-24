@@ -78,6 +78,16 @@ test "a task has what it uses to itself" {
     ])
 }
 
+test "a task takes and gives nothing lent" {
+    let lends = "resource Desk {{ var files: List<File> }}\nfn Desk.top(self) -> lent File {{ self.files[0] }}\n"
+    all_give([
+        ("{lends}fn go(own d: Desk) {{ let _t = start d.top() }}", "8:39: a task cannot give what is lent from something it was passed, which ends with the task"),
+        ("{lends}fn go(d: Desk) {{ let _t = start look(d.top()) }}", "8:40: what .top(...) gives is lent, so it cannot be kept or given away: use it here, or name it with let"),
+        ("{lends}fn go(d: Desk) {{ let file = d.top(); let _t = start look(file) }}", "8:58: file is lent from d, so it cannot be kept or given away"),
+        ("{lends}fn go(d: Desk) {{ let _t = start work(d.top().n) }}", "resource Desk; Desk.top: fn(Desk) -> lent File; go: fn(Desk)"),
+    ])
+}
+
 test "a drop starts no task" {
     all_give([
         ("fn go() -> Task<Int> {{ start work(1) }}\nfn File.drop(self) {{ let _t = go() }}", "7:1: File.drop starts a task, and what drops a File may be code that no task can start in: start it before"),

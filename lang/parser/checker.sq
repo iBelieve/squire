@@ -12,7 +12,8 @@ use @/effects/{Solved, Why}
 use @/generic/Instance
 use @/literals/{Literal, UnknownResult}
 use @/lists_handed/{HandedOn, NO_SNAPSHOTS, Snapshots}
-use @/own/{Lent, LentMove, LoopMoves, UnsureMix, UnsureUse}
+use @/loans/{LentPlace, LoanNote}
+use @/own/{LentMove, LoopMoves, UnsureMix, UnsureUse}
 use @/places/Place
 use @/known/{Known, TypeParam}
 use @/lexer/Pos
@@ -217,9 +218,8 @@ pub class Checker {
     /// The closures that use a list lent to the function around them, by where they
     /// are, and which list.
     var lent_functions: Map<Pos, Str>,
-    /// What is lent to the arms, loops and Iters being checked, and what errors call
-    /// those.
-    var lent_places: List<(Lent, Str)>,
+    /// What is lent to the arms, loops, Iters and blocks being checked.
+    var lent_places: List<LentPlace>,
     /// The resources a field of which is being given the value being checked.
     var changing: List<Place>,
     /// The lists that the loops being checked walk, with the depth of the variable's
@@ -243,6 +243,8 @@ pub class Checker {
     /// Whether this only finds out what a generic function can take, so that what it
     /// notes about the code is not kept.
     var is_trial: Bool,
+    /// What the notes it changes said before (`keep_loan_note`).
+    var loan_notes: List<LoanNote>,
     /// Whether the top-level statement being checked runs as the program is built: a
     /// `const` or a `comptime assert`, which can embed files.
     var in_const: Bool,
@@ -341,6 +343,7 @@ pub fn Checker.new() -> Checker {
         instances: [],
         given: [],
         is_trial: false,
+        loan_notes: [],
         in_const: false,
         consts: Set(),
         redefined: Set(),

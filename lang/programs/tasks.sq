@@ -385,3 +385,27 @@ fn go() {
     await visit("f", turns: 0)
 }
 await go()
+---
+// What a task has on loan as it is stopped drops then, if its owner is done with it.
+resource File { name: Str }
+fn File.drop(self) { print("drop {self.name}") }
+resource Desk { var file: File }
+let desk = Desk { file: File { name: "old" } }
+fn Desk.put(self, own file: File) { self.file = file }
+fn Desk.top(self) -> lent File { self.file }
+fn read() {
+    let file = desk.top()
+    print("reads {file.name}")
+    await until(fn() { false })
+    print("never")
+}
+fn go() {
+    let task = start read()
+    await yield_now()
+    desk.put(File { name: "new" })
+    print("replaced")
+    drop(task)
+    await yield_now()
+    print("stopped")
+}
+await go()
