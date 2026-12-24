@@ -1917,6 +1917,14 @@ fn Parser.params(self, method: Bool, need_self: Bool, named: Bool) -> Result<Lis
     self.expect(.LParen)?
     var params: List<Param> = []
     while !self.is(.RParen) {
+        // `comptime n: Int`: the function has a copy for each value it is called with.
+        let comptime = (self.peek() is .Name("comptime")) && (self.ahead(1) is .Name(_))
+        if comptime {
+            self.at += 1
+            if method || !named {
+                return Err(self.error("only a named function that is no method takes a comptime parameter"))
+            }
+        }
         let owned = self.eat(.Own)
         if owned && need_self {
             return Err(self.error("a trait's methods lend their parameters: own is not for them yet"))
@@ -1946,7 +1954,7 @@ fn Parser.params(self, method: Bool, need_self: Bool, named: Bool) -> Result<Lis
             }
             None
         }
-        params.push(Param { name, ty, owned, default })
+        params.push(Param { name, ty, owned, default, comptime })
         if !self.eat(.Comma) {
             break
         }

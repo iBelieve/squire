@@ -193,6 +193,27 @@ pub fn proofs(source: &Source) -> Result<Proofs, String> {
     ))
 }
 
+/// What comptime made of a program or a library: its consts' values and
+/// the copies of its functions with comptime parameters (`squire expand`).
+pub fn expanded(source: &Source) -> Result<Vec<crate::expand::Expanded>, String> {
+    let (checker, blocks) = program(source)?;
+    Ok(crate::expand::expand(&checker, &blocks[1..]))
+}
+
+/// The same of a world's file.
+pub fn world_expanded(desc: &Descriptor) -> Result<Vec<crate::expand::Expanded>, String> {
+    let checked = crate::module::check_world(desc).map_err(|e| desc.source.locate(e))?;
+    let own: Vec<&Block> = checked.blocks.iter().skip(1).collect();
+    Ok(crate::expand::expand_all(&checked.checker, &own))
+}
+
+/// A program on its own, checked and built, and its blocks: the prelude's,
+/// then its own.
+#[cfg(test)]
+pub(crate) fn checked_program(text: &str) -> Result<(Checker, Vec<Block>), String> {
+    program(&Source::from(text.to_string()))
+}
+
 /// The same of a world's file.
 pub fn world_proofs(desc: &Descriptor) -> Result<Proofs, String> {
     let checked = crate::module::check_world(desc).map_err(|e| desc.source.locate(e))?;
