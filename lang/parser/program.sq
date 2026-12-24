@@ -557,6 +557,7 @@ pub fn Checker.forget_statement(self) {
     self.heads = []
     self.failing = []
     self.lent_places = []
+    self.changing = []
     self.walked = []
     self.is_tuple_lent = false
     self.self_type = None

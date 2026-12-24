@@ -99,6 +99,41 @@ fn programs_it_proves_whole() {
 }
 
 #[test]
+fn taking_an_item() {
+    let holds = "fn within(i: Int, n: Int) -> Int requires i < n { i }\n";
+    // The index was right, but only once the new value is there.
+    finds(
+        &format!(
+            "{holds}fn f(own xs: List<Int>, i: Int) -> Int {{ replace(xs[i], within(i, n: xs.len())) }}\nprint(f([1], 0))"
+        ),
+        &[],
+        &["within requires i < n"],
+    );
+    finds(
+        &format!(
+            "{holds}fn f(own xs: List<Int>, i: Int) -> Int {{ let _ = replace(xs[i], 5)\nwithin(i, n: xs.len()) }}\nprint(f([1], 0))"
+        ),
+        &["within requires i < n"],
+        &[],
+    );
+    // The list that lost its item is gone: this one is empty.
+    for change in [
+        "let _ = replace(xs[0], { xs = []; 1 })",
+        "xs[0] = { xs = []; 1 }",
+        "let _ = replace(xs[{ xs = []; 0 }], 1)",
+        "xs.push({ xs = []; 1 })",
+    ] {
+        finds(
+            &format!(
+                "{holds}fn f() -> Int {{ var xs = [1]\n{change}\nwithin(i: 0, n: xs.len()) }}\nprint(f())"
+            ),
+            &[],
+            &["within requires i < n"],
+        );
+    }
+}
+
+#[test]
 fn a_contract_that_is_never_true() {
     let half = "fn half(n: Int) -> Int requires n > 1 && n < 1000 { n / 2 }\n";
     let here = "half requires n > 1 && n < 1000, which is never true here";

@@ -1,0 +1,597 @@
+// The WebAssembly module that a program compiles to: the runtime (lang/rt) first, then
+// what the program adds. The program's items go after the runtime's in each section, so
+// the runtime's types, globals and data segments keep their numbers.
+//
+// Functions are another matter: every program is given the whole runtime, and most use
+// a little of it (printing a string needs no float printer), so what nothing the module
+// exports can reach is left out. The code names functions by stand-ins, the runtime's
+// first; here each function that the module has gets its number, the imports first, and
+// that goes in the code in place of its stand-in.
+//
+// A data segment of the runtime that is left out keeps its number, but is empty.
+//
+// A module may end with a name section: the runtime's names, each starting with `rt.`,
+// and the program's. Engines show them in backtraces, and printing the module as text
+// shows them instead of numbers.
+
+/// Code, and what it uses: a function's locals and instructions, or the instructions
+/// that give a global its first value, without their end.
+pub record Code {
+    bytes: Bytes,
+    /// Where in `bytes` a function's stand-in is.
+    funcs: List<U32>,
+    /// The data segments it reads.
+    datas: List<U32>,
+}
+
+pub record Func {
+    /// The number of its type.
+    ty: U32,
+    /// None for an import, and for the runtime's `print`.
+    code: Option<Code>,
+}
+
+pub record HostFunc { func: U32, module: Str, name: Str }
+
+/// A global: its type as it is written, and the value it starts with.
+pub record Global { ty: Bytes, init: Code }
+
+/// A section: its id, and how many items of it are written already.
+pub record Section { id: U8, count: U32, items: Bytes }
+
+/// A data segment of the runtime, as it is written.
+pub record Segment { bytes: Bytes, is_passive: Bool }
+
+/// What the runtime's `print`, the first function, is.
+pub enum Print {
+    /// The runtime's own import: a program's console.
+    Console,
+    /// This function: a world's console.
+    Func(U32),
+    /// A function that does nothing.
+    Nowhere,
+}
+
+/// Names by what they are of, in order. Functions go by their stand-ins, and one that
+/// is there twice has the first name.
+pub record Names {
+    funcs: List<(U32, Str)>,
+    /// Of each function's parameters and locals.
+    locals: List<(U32, List<(U32, Str)>)>,
+    types: List<(U32, Str)>,
+    globals: List<(U32, Str)>,
+    /// Of the runtime's data segments.
+    datas: List<(U32, Str)>,
+    /// Of each struct's fields.
+    fields: List<(U32, List<(U32, Str)>)>,
+    tags: List<(U32, Str)>,
+}
+
+/// All that goes in a module.
+pub record Parts {
+    /// The sections in their order, with the items that are complete.
+    sections: List<Section>,
+    print: Print,
+    /// By their stand-ins: the runtime's, then the program's.
+    funcs: List<Func>,
+    /// How many of them are the runtime's.
+    runtime_funcs: U32,
+    imports: List<HostFunc>,
+    globals: List<Global>,
+    exports: List<(Str, U32)>,
+    /// The functions that `ref.func` names, which have to be declared.
+    declared: List<U32>,
+    segments: List<Segment>,
+    /// The program's one data segment, in pieces.
+    texts: Option<List<Bytes>>,
+    names: Option<Names>,
+}
+
+/// What a list or Bytes can hold.
+let LONGEST = 1 << 20
+
+/// Bytes of any length, in pieces, being written.
+class Out { var pieces: List<Bytes>, var last: Bytes }
+
+fn Out.new() -> Out { Out { pieces: [], last: bytes(0) } }
+
+fn Out.len(self) -> Int { self.pieces.iter().map(fn(piece) { piece.len() }).sum() + self.last.len() }
+
+/// Have the last piece hold so many more bytes.
+fn Out.fit(self, more: Int) {
+    if self.last.len() + more > LONGEST {
+        self.pieces.push(take(self.last))
+    }
+}
+
+fn Out.byte(self, byte: U8) {
+    self.fit(1)
+    self.last.push(byte)
+}
+
+fn Out.add(self, more: Bytes) { self.add_part(more, start: 0, end: more.len()) }
+
+/// Add the bytes of `from` from `start` to `end`. What Rust gives can be longer than a
+/// piece.
+fn Out.add_part(self, from: Bytes, start: Int, end: Int) {
+    var at = start
+    while end - at > LONGEST {
+        self.fit(LONGEST)
+        self.last.push_bytes(from[at..at + LONGEST])
+        at += LONGEST
+    }
+    self.fit(end - at)
+    self.last.push_bytes(from[at..end])
+}
+
+/// Add `n` as WebAssembly writes an unsigned number: seven bits in a byte, the lowest
+/// first, with the top bit set in all but the last.
+fn Out.number(self, n: Int) {
+    self.fit(5)
+    var rest = n
+    while rest >= 128 {
+        self.last.push(u8(rest & 127 | 128))
+        rest = rest >> 7
+    }
+    self.last.push(u8(rest))
+}
+
+fn Out.text(self, text: Str) {
+    self.number(text.byte_len())
+    self.fit(text.byte_len())
+    self.last.push_str(text)
+}
+
+fn Out.all(self, more: Out) {
+    for piece in more.pieces {
+        self.add(piece)
+    }
+    self.add(more.last)
+}
+
+/// Add `more` after how long it is.
+fn Out.sized(self, more: Out) {
+    self.number(more.len())
+    self.all(more)
+}
+
+fn Out.section(self, id: U8, content: Out) {
+    self.byte(id)
+    self.sized(content)
+}
+
+/// The number written at `at`, and where it ends.
+fn Bytes.leb_at(self, at: Int) -> (Int, Int) {
+    var n = 0
+    var shift = 0
+    var next = at
+    while true {
+        let byte = int(self[next])
+        next += 1
+        n = n | (byte & 127) << shift
+        if byte < 128 {
+            return (n, next)
+        }
+        shift += 7
+    }
+}
+
+/// The stand-ins of the functions it calls or names.
+fn Code.uses(self) -> List<Int> { self.funcs.iter().map(fn(at) { self.bytes.leb_at(int(at)).0 }).to_list() }
+
+/// What the module has of the functions and the runtime's data segments.
+record Kept {
+    /// Each function's number in the module, by its stand-in, if it is there.
+    numbers: List<Option<Int>>,
+    /// The stand-ins of the functions that the module defines, in their order.
+    defined: List<Int>,
+    segments: List<Bool>,
+}
+
+fn Kept.number(self, func: Int) -> Result<Int, Str> { self.numbers.get(func).and_then(fn(n) { n }).ok_or("the module has no function {func}") }
+
+/// Write `code`, with the functions' numbers in place of their stand-ins.
+fn Kept.write(self, code: Code, to: Out) -> Result<Nil, Str> {
+    var done = 0
+    for start in code.funcs {
+        let (func, end) = code.bytes.leb_at(int(start))
+        to.add_part(code.bytes, start: done, end: int(start))
+        to.number(self.number(func)?)
+        done = end
+    }
+    to.add_part(code.bytes, start: done, end: code.bytes.len())
+    Ok(nil)
+}
+
+/// The functions that what the module exports, or its globals start with, can reach, by
+/// stand-in; and the runtime's data segments that those read.
+fn Parts.reached(self, imported: Set<Int>) -> Result<(List<Bool>, List<Bool>), Str> {
+    var live = [false].repeat(self.funcs.len())
+    // One that is not passive is written to memory as the module starts.
+    var segments = self.segments.iter().map(fn(one) { !one.is_passive }).to_list()
+    var next = self.exports.iter().map(fn(one) { int(one.1) }).to_list()
+    for global in self.globals {
+        next = next + global.init.uses()
+    }
+    while next.len() > 0 {
+        let func = next.pop()
+        if live.get(func).ok_or("there is no function {func}")? {
+            continue
+        }
+        live[func] = true
+        if imported.contains(func) {
+            continue
+        }
+        let Some(code) = self.funcs[func].code else { continue }
+        for used in code.uses() {
+            next.push(used)
+        }
+        for data in code.datas {
+            // The program's texts come after the runtime's.
+            if int(data) < segments.len() {
+                segments[int(data)] = true
+            }
+        }
+    }
+    Ok((live, segments))
+}
+
+/// Number the functions that the module has: its imports, then those it reaches.
+fn Parts.kept(self) -> Result<Kept, Str> {
+    let imported = Set.from(self.imports.iter().map(fn(one) { int(one.func) }))
+    for (i, func) in self.funcs.iter().enumerate() {
+        if i > 0 && func.code is None && !imported.contains(i) {
+            return Err("function {i} was never generated")
+        }
+    }
+    let (live, segments) = self.reached(imported)?
+    var numbers: List<Option<Int>> = [None].repeat(self.funcs.len())
+    var next = 0
+    if self.print is .Console {
+        numbers[0] = Some(next)
+        next += 1
+    }
+    for one in self.imports {
+        numbers[int(one.func)] = Some(next)
+        next += 1
+    }
+    if let .Func(func) = self.print {
+        numbers[0] = numbers[int(func)]
+    }
+    var defined: List<Int> = []
+    for (func, is_live) in live.iter().enumerate() {
+        if is_live && numbers[func] is None {
+            numbers[func] = Some(next)
+            next += 1
+            defined.push(func)
+        }
+    }
+    Ok(Kept { numbers, defined, segments })
+}
+
+/// Write the items that the program adds to the section `id`, and give how many.
+fn Parts.write(self, id: Int, kept: Kept, out: Out) -> Result<Int, Str> {
+    match id {
+        // Imports.
+        2 => {
+            for HostFunc { func, module, name } in self.imports {
+                out.text(module)
+                out.text(name)
+                // A function.
+                out.byte(0)
+                out.number(int(self.funcs[int(func)].ty))
+            }
+            Ok(self.imports.len())
+        }
+        // The functions' types.
+        3 => {
+            for func in kept.defined {
+                out.number(int(self.funcs[func].ty))
+            }
+            Ok(kept.defined.len())
+        }
+        // Globals.
+        6 => {
+            for Global { ty, init } in self.globals {
+                out.add(ty)
+                kept.write(init, to: out)?
+                out.byte(END)
+            }
+            Ok(self.globals.len())
+        }
+        // Exports.
+        7 => {
+            for (name, func) in self.exports {
+                out.text(name)
+                // A function.
+                out.byte(0)
+                out.number(kept.number(int(func))?)
+            }
+            Ok(self.exports.len())
+        }
+        // Elements.
+        9 => {
+            let declared = present(self.declared.iter().map(fn(func) { kept.numbers[int(func)] }).to_list())
+            if declared.len() == 0 {
+                return Ok(0)
+            }
+            // A segment that only declares, of functions.
+            out.add(bytes([3, 0]))
+            out.number(declared.len())
+            for func in declared {
+                out.number(func)
+            }
+            Ok(1)
+        }
+        // The functions' code.
+        10 => {
+            for func in kept.defined {
+                let body = Out.new()
+                match self.funcs[func].code {
+                    Some(code) => kept.write(code, to: body)?,
+                    // `print`, printing nowhere: no locals, and its end.
+                    None => body.add(bytes([0, END])),
+                }
+                out.sized(body)
+            }
+            Ok(kept.defined.len())
+        }
+        // Data.
+        11 => {
+            for (i, segment) in self.segments.iter().enumerate() {
+                // Or an empty passive one.
+                out.add(if kept.segments[i] { segment.bytes } else { bytes([1, 0]) })
+            }
+            let Some(texts) = self.texts else { return Ok(self.segments.len()) }
+            // Passive.
+            out.byte(1)
+            out.number(texts.iter().map(fn(piece) { piece.len() }).sum())
+            for piece in texts {
+                out.add(piece)
+            }
+            Ok(self.segments.len() + 1)
+        }
+        // How many data segments there are.
+        12 => Ok(self.segments.len() + if self.texts is Some(_) { 1 } else { 0 }),
+        _ => Ok(0),
+    }
+}
+
+/// `end`, which a function's code and a global's first value end with.
+let END: U8 = 0x0b
+
+/// The module.
+pub fn Parts.module(self) -> Result<List<Bytes>, Str> {
+    let kept = self.kept()?
+    let out = Out.new()
+    // What a module starts with, and its version.
+    out.add(bytes([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]))
+    for Section { id, count, items } in self.sections {
+        let added = Out.new()
+        let more = self.write(int(id), kept, added)?
+        let content = Out.new()
+        content.number(int(count) + more)
+        content.add(items)
+        content.all(added)
+        out.section(id, content)
+    }
+    if let Some(names) = self.names {
+        out.section(0, self.named(names, kept))
+    }
+    Ok(out.pieces + [take(out.last)])
+}
+
+/// What the name section holds, for what the module keeps, in the order that the standard
+/// gives them.
+fn Parts.named(self, names: Names, kept: Kept) -> Out {
+    // A world's console can be the runtime's `print` too: its own name goes first.
+    var by_number: List<Option<Str>> = [None].repeat(self.imports.len() + kept.defined.len() + 1)
+    for (func, name) in names.funcs {
+        if let Some(number) = kept.numbers[int(func)] {
+            if by_number[number] is None {
+                by_number[number] = Some(name)
+            }
+        }
+    }
+    // Every function of the program has a name, which a tool tells it from the
+    // runtime's by.
+    for number in present(kept.numbers[int(self.runtime_funcs)..kept.numbers.len()]) {
+        if by_number[number] is None {
+            by_number[number] = Some("func.{number}")
+        }
+    }
+    let funcs = present(by_number.iter().enumerate().map(fn(one) { one.1.map(fn(name) { (one.0, name) }) }).to_list())
+    // Imports have no locals, so these stay in order.
+    let locals = present(names.locals.iter().map(fn(one) { kept.numbers[int(one.0)].map(fn(number) { (number, plain(one.1)) }) }).to_list())
+    var datas = plain(names.datas).iter().filter(fn(one) { kept.segments[one.0] }).to_list()
+    if self.texts is Some(_) {
+        datas.push((self.segments.len(), "texts"))
+    }
+    let out = Out.new()
+    out.text("name")
+    out.names(1, funcs)
+    out.names_in(2, locals)
+    out.names(4, plain(names.types))
+    out.names(7, plain(names.globals))
+    out.names(9, datas)
+    out.names_in(10, names.fields.iter().map(fn(one) { (int(one.0), plain(one.1)) }).to_list())
+    out.names(11, plain(names.tags))
+    out
+}
+
+/// Those that there are.
+fn present<T>(all: List<Option<T>>) -> List<T> {
+    var found: List<T> = []
+    for one in all {
+        if let Some(value) = one {
+            found.push(value)
+        }
+    }
+    found
+}
+
+fn plain(names: List<(U32, Str)>) -> List<(Int, Str)> { names.iter().map(fn(one) { (int(one.0), one.1) }).to_list() }
+
+/// Write the part `id` of the name section: names by number.
+fn Out.names(self, id: U8, names: List<(Int, Str)>) {
+    let content = Out.new()
+    content.name_map(names)
+    self.section(id, content)
+}
+
+/// Write the part `id` of the name section: names of what is in each of some things.
+fn Out.names_in(self, id: U8, things: List<(Int, List<(Int, Str)>)>) {
+    let content = Out.new()
+    content.number(things.len())
+    for (thing, names) in things {
+        content.number(thing)
+        content.name_map(names)
+    }
+    self.section(id, content)
+}
+
+fn Out.name_map(self, names: List<(Int, Str)>) {
+    self.number(names.len())
+    for (number, name) in names {
+        self.number(number)
+        self.text(name)
+    }
+}
+
+/// A function's code: no locals, and calls of functions whose stand-ins fit in a byte.
+fn calls(funcs: List<Int>, datas: List<U32> = []) -> Option<Code> {
+    var body = bytes([0])
+    var at: List<U32> = []
+    for func in funcs {
+        body.push(0x10)
+        at.push(u32(body.len()))
+        body.push(u8(func))
+    }
+    body.push(END)
+    Some(Code { bytes: body, funcs: at, datas })
+}
+
+/// A program's parts, whose functions are `print` (0), two of the runtime's (1 calls 0
+/// and reads the segment 1; 2 is unused), an import (3) and two of its own (4 calls 3 and
+/// 1; 5 is unused).
+fn example() -> Parts {
+    let ids = [(1, bytes([7])), (2, bytes("import")), (3, bytes(0)), (6, bytes("g")), (7, bytes("e")), (9, bytes(0)), (12, bytes(0)), (10, bytes(0)), (11, bytes(0))]
+    let func = fn(ty: U32, code: Option<Code>) { Func { ty, code } }
+    Parts {
+        sections: ids.iter().map(fn(one) { Section { id: u8(one.0), count: if one.1.len() > 0 { 1 } else { 0 }, items: one.1 } }).to_list(),
+        print: .Console,
+        funcs: [func(0, None), func(1, calls([0], datas: [1])), func(1, calls([])), func(2, None), func(3, calls([3, 1], datas: [3])), func(3, calls([4]))],
+        runtime_funcs: 3,
+        imports: [HostFunc { func: 3, module: "m", name: "i" }],
+        globals: [],
+        exports: [("run", 4)],
+        declared: [],
+        segments: [(false, "a"), (true, "b"), (true, "c")].iter().map(fn(one) { Segment { bytes: bytes(one.1), is_passive: one.0 } }).to_list(),
+        texts: None,
+        names: None,
+    }
+}
+
+/// The sections of a module, by id, without their sizes.
+fn sections_of(pieces: List<Bytes>) -> Map<Int, List<U8>> {
+    var all = bytes(0)
+    for piece in pieces {
+        all.push_bytes(piece)
+    }
+    assert_eq(all[0..8], bytes([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]))
+    var found: Map<Int, List<U8>> = Map()
+    var at = 8
+    while at < all.len() {
+        let (size, start) = all.leb_at(at + 1)
+        found[int(all[at])] = list(all[start..start + size])
+        at = start + size
+    }
+    found
+}
+
+fn after(count: U8, text: Str) -> List<U8> { [count] + list(bytes(text)) }
+
+test "a module has the functions that its exports reach" {
+    let found = sections_of(example().module()?)
+    assert_eq(found[1], [1, 7])
+    // After the runtime's: m.i, a function of type 2.
+    assert_eq(found[2], after(2, "import") + [1, 0x6d, 1, 0x69, 0, 2])
+    // The functions 1 and 4, of types 1 and 3, are 2 and 3 after the two imports.
+    assert_eq(found[3], [2, 1, 3])
+    assert_eq(found[10], [2, 4, 0, 0x10, 0, END, 6, 0, 0x10, 1, 0x10, 2, END])
+    assert_eq(found[7], after(2, "e") + [3, 0x72, 0x75, 0x6e, 0, 3])
+    // Data that is not passive stays, and a segment that is read.
+    assert_eq((found[12], found[11]), ([3], [3, 0x61, 0x62, 1, 0]))
+    assert_eq((found[6], found[9], found.get(0)), (after(1, "g"), [0], None))
+}
+
+test "globals and declared functions are numbered, and texts are a segment" {
+    let init = Code { bytes: bytes([0xd2, 5]), funcs: [1], datas: [] }
+    let found = sections_of(Parts {
+        globals: [Global { ty: bytes([0x70, 0]), init }],
+        declared: [2, 5],
+        texts: Some([bytes("ab"), bytes("c")]),
+        ..example()
+    }.module()?)
+    // The global starts with the function 5, which is now the fourth of its own.
+    assert_eq(found[6], after(2, "g") + [0x70, 0, 0xd2, 4, END])
+    // Nothing reaches 2.
+    assert_eq(found[9], [1, 3, 0, 1, 4])
+    assert_eq((found[12], found[11]), ([4], [4, 0x61, 0x62, 1, 0, 1, 3, 0x61, 0x62, 0x63]))
+}
+
+test "print can be an import of the program, or do nothing" {
+    let world = sections_of(Parts { print: .Func(3), ..example() }.module()?)
+    assert_eq(world[10], [2, 4, 0, 0x10, 0, END, 6, 0, 0x10, 0, 0x10, 1, END])
+    let nowhere = sections_of(Parts { print: .Nowhere, ..example() }.module()?)
+    // It is the first function after the import.
+    assert_eq(nowhere[3], [3, 0, 1, 3])
+    assert_eq(nowhere[10], [3, 2, 0, END, 4, 0, 0x10, 1, END, 6, 0, 0x10, 0, 0x10, 2, END])
+}
+
+test "names are of what the module keeps" {
+    let names = Names {
+        funcs: [(3, "own"), (5, "unused"), (0, "rt.print"), (1, "rt.a"), (2, "rt.b")],
+        locals: [(4, [(0, "x")]), (5, [(0, "y")])],
+        types: [(0, "t")],
+        globals: [],
+        datas: [(1, "rt.d"), (2, "rt.e")],
+        fields: [(7, [(1, "f")])],
+        tags: [(0, "g")],
+    }
+    let found = sections_of(Parts { names: Some(names), texts: Some([]), ..example() }.module()?)
+    let text = fn(s: Str) { [u8(s.byte_len())] + list(bytes(s)) }
+    let part = fn(id: U8, content: List<U8>) { [id, u8(content.len())] + content }
+    assert_eq(found[0], text("name")
+        + part(1, [4, 0] + text("rt.print") + [1] + text("own") + [2] + text("rt.a") + [3] + text("func.3"))
+        + part(2, [1, 3, 1, 0] + text("x"))
+        + part(4, [1, 0] + text("t"))
+        + part(7, [0])
+        + part(9, [2, 1] + text("rt.d") + [3] + text("texts"))
+        + part(10, [1, 7, 1, 1] + text("f"))
+        + part(11, [1, 0] + text("g")))
+    // A world's console has the name that the program gives it.
+    let world = sections_of(Parts { names: Some(names), print: .Func(3), ..example() }.module()?)
+    assert_eq(world[0][5..14], [1, 20, 3, 0] + text("own") + [1])
+}
+
+test "a function that is missing is an error" {
+    let parts = example()
+    assert_eq(Parts { imports: [], ..parts }.module(), Err("function 3 was never generated"))
+    assert_eq(Parts { exports: [("run", 9)], ..parts }.module(), Err("there is no function 9"))
+    assert_eq(Kept { numbers: [None], defined: [], segments: [] }.number(0), Err("the module has no function 0"))
+}
+
+test "what is written can be longer than Bytes can" {
+    let out = Out.new()
+    out.byte(1)
+    out.add(bytes(LONGEST))
+    out.number(300)
+    let whole = Out.new()
+    whole.section(9, out)
+    assert_eq(whole.len(), LONGEST + 7)
+    assert_eq(whole.pieces.iter().map(fn(piece) { piece.len() }).to_list(), [5, LONGEST])
+    assert_eq(whole.last, bytes([0xac, 2]))
+    assert_eq(whole.pieces[0], bytes([9, 0x83, 0x80, 0x40, 1]))
+    assert_eq(whole.pieces[0].leb_at(1), (LONGEST + 3, 4))
+}

@@ -1130,6 +1130,11 @@ fn Walk.place_form(self, expr: Expr, args: List<Arg>) -> Things {
             self.change(into, changing(expr.at, base))
             self.set_field(into: into, base, name, value: value)
         }
+        .Index { base, .. } => {
+            let into = self.expr(base)
+            self.change(into, changing(expr.at, base))
+            self.put(into, value, is_part: false)
+        }
         _ => {}
     }
     old
