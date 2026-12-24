@@ -173,13 +173,13 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a parameter be a `sync Iter<T>`, which a plain `for` walks. Only functions can be `sync` now.
 - Make the fields of a record that hold functions say `sync fn`, or let them hold functions that suspend. They hold only `sync` ones now, and nothing says so where they are written.
 - Use `sync fn` in `lang/parser`, for its functions that call what they are passed with an `await` that does nothing, once the seed is made from a parser that knows it.
-- Give a function that takes or makes an `Iter` a resource, so a driver's Iter could be given its queue.
+- Give a function that takes or makes an `Iter` a resource for good, with `own`. It can only be lent one.
 - Implement traits for generic types that hold a resource, such as `Box<File>`.
 - Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
 - Let a library use WIT interfaces that the package using it allows.
 - Cancel a call to another component that is under way.
 - Tell a component with `use every` when a provider comes or goes. It asks again with `providers()` for now, and the providers it can have are those of the graph.
-- Let `use every` have a provider in a closure, and two of one list in one call: each is a resource, so `Disk.providers().iter().map(..)` and `copy(disks[0], disks[1])` are errors.
+- Let `use every` have a provider in a closure, and two of one list in one call: each is a resource, so a closure cannot use `disks[0]`, and `copy(disks[0], disks[1])` is an error.
 - Let a component use an interface that hands out resources and serve it too. Squire cannot tell the two types of one name apart, so no component can stand between a file system and the programs that use it.
 - Read data files with `from_sqd` in the REPL, too. Only files and packages can.
 - Hold the prelude and the reader of data files (`lang/src/sqd.sq`) to the CRAP limit, as `squire test` holds other code. Rust's tests cover it, and they do not measure which ways it goes.

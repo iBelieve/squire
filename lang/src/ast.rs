@@ -1087,6 +1087,40 @@ impl FnDef {
         }
     }
 
+    /// Whether the Iter that a call of this makes only lends its items,
+    /// which something else owns: `xs.iter()`, or an Iter made from that
+    /// one. `is_resource` says which type parameters stand for resources in
+    /// that call, and `lends` which arguments are Iters that lend theirs.
+    /// The checker has the same rule (`lang/parser/lending.sq`), and sees to
+    /// it that one Iter does not do both.
+    pub fn lends(&self, is_resource: impl Fn(u32) -> bool, lends: impl Fn(usize) -> bool) -> bool {
+        let Some(Ty::Fn(params, ret, _)) = &self.ty else {
+            return false;
+        };
+        let Ty::Iter(item, _) = &**ret else {
+            return false;
+        };
+        let mut made = Vec::new();
+        crate::check::params_in(item, &mut made);
+        made.retain(|i| is_resource(*i));
+        !made.is_empty()
+            && self
+                .params
+                .iter()
+                .zip(params.iter())
+                .enumerate()
+                .any(|(at, (param, ty))| {
+                    let is_lent = match ty {
+                        Ty::Iter(..) => lends(at),
+                        Ty::Fn(..) => false,
+                        _ => !param.own,
+                    };
+                    let mut given = Vec::new();
+                    crate::check::params_in(ty, &mut given);
+                    is_lent && given.iter().any(|i| made.contains(i))
+                })
+    }
+
     /// The parameter beside parameter `i` that a call could swap with it
     /// and nothing would tell: another required one of the same type,
     /// unless `symmetric` says that swapping them changes nothing. A call

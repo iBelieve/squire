@@ -557,6 +557,7 @@ pub fn Checker.forget_statement(self) {
     self.heads = []
     self.lent_places = []
     self.walked = []
+    self.is_tuple_lent = false
     self.self_type = None
     self.written = .Unknown
     self.in_test = false
@@ -571,6 +572,7 @@ pub fn Checker.forget_input(self) {
     self.given = []
     self.class_args = []
     self.copies = []
+    self.unsure_mixes = []
     self.needs = []
     self.let_at = None
 }

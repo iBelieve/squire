@@ -979,11 +979,19 @@ static CODES: &[Code] = &[
         name: "resource-lent",
         title: "a lent resource kept, given away or lent twice",
         explain: "A resource lent to a function or a match arm stays its owner's: the borrower cannot keep\n\
-                  it, give it away, change it under the owner, or get it twice in one call.",
+                  it, give it away, change it under the owner, or get it twice in one call. So does one\n\
+                  that a loop over a list, or over xs.iter(), gives its body.\n\n\
+                  for f in files.iter().filter(fn(f) { f.is_open() }) { print(f.name) }",
         patterns: &[
             "is lent to",
             "a resource is lent to one parameter at a time",
             "which cannot keep it or give it away",
+            "only lends them",
+            "that uses resources lent to it",
+            "uses resources that could end first",
+            "Iter lends its items",
+            "and an Iter gives it others for good",
+            "a resource that it is only lent",
         ],
     },
     Code {

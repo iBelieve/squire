@@ -218,10 +218,12 @@ fn Checker.list_type(self, items: List<Expr>, wanted: Option<Ty>) -> Result<Ty, 
 fn Checker.tuple_type(self, parts: List<Expr>, wanted: Option<Ty>) -> Result<Ty, Str> {
     let hint = match wanted { Some(ty) => self.resolve(ty), None => Ty.Nil }
     let hints = match hint { .Tuple(of) => of, _ => [] }
+    let is_lent = replace(self.is_tuple_lent, false)
     var types: List<Ty> = []
     for (i, part) in parts.iter().enumerate() {
+        self.is_tuple_lent = is_lent && part.kind is .Tuple(_)
         let ty = self.expr_for(part, hints.get(i))?
-        self.consume(part, ty)?
+        if is_lent { self.yields_lent(part, ty)? } else { self.consume(part, ty)? }
         types.push(ty)
     }
     Ok(.Tuple(list(types)))
