@@ -161,7 +161,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a `provide` block take a class or a resource from a module, not only records and enums, so that a service's handles and their functions can be in files of their own.
 - Let `.Red` get its enum from what comes after it, as in `.Red == color`, `assert_eq(.Red, color)` or `[.Red, Color.Green]`. Today the first one has to be `Color.Red`.
 - Let a line start with an operator, such as `&&`.
-- Give an error for one expression with thousands of operators, such as a sum of 5,000 numbers. The parser runs out of stack and crashes.
 - Add an escape for any byte in Bytes literals, such as `b"\x00"`.
 - Make a Float of its 8 bytes. `lib/sqlite` works it out with arithmetic.
 - Let an object of a class be a key of a Map or an item of a Set. An `impl Eq` says when two are equal, but nothing gives them a hash that agrees with it.
