@@ -1,0 +1,69 @@
+// Cryptography that protects nothing, for the tests here and of those who use
+// this library.
+use @/crypto/{Cipher, Crypto, Group}
+
+pub fn toy_crypto() -> Crypto {
+    Crypto { public_key: toy_public, shared_secret: toy_shared, seal: toy_seal, open: toy_open }
+}
+
+/// A key for P-256 may not start with 0xff here.
+fn toy_public(group: Group, secret: Bytes) -> Option<Bytes> {
+    let key = changed(data: secret, mask: bytes([0x5a]))
+    match group {
+        .X25519 => Some(key),
+        .P256 => if secret[0] == 0xff { None } else { Some(bytes([4]) + key) },
+    }
+}
+
+/// A key of zeros is a bad one.
+fn toy_shared(group: Group, secret: Bytes, key: Bytes) -> Option<Bytes> {
+    let start = if group is .P256 { 1 } else { 0 }
+    if key.len() != start + secret.len() || key == bytes(key.len()) { return None }
+    Some(changed(data: secret, mask: key[start..key.len()]))
+}
+
+fn changed(data: Bytes, mask: Bytes) -> Bytes
+    requires mask.len() > 0
+{
+    bytes((0..data.len()).iter().map(fn(i) { data[i] ^ mask[i % mask.len()] }).to_list())
+}
+
+fn toy_seal(_cipher: Cipher, key: Bytes, nonce: Bytes, extra: Bytes, data: Bytes) -> Bytes {
+    changed(data, mask: key) + toy_tag(key + nonce + extra + data)
+}
+
+fn toy_tag(data: Bytes) -> Bytes
+    ensures result.len() == 16
+{
+    var sum = 1
+    for byte in data { sum = (sum * 31 + int(byte)) % 1_000_003 }
+    bytes("a tag of {sum + 1_000_000}")
+}
+
+fn toy_open(cipher: Cipher, key: Bytes, nonce: Bytes, extra: Bytes, sealed: Bytes) -> Option<Bytes> {
+    let end = sealed.len() - 16
+    if end < 0 { return None }
+    let data = changed(data: sealed[0..end], mask: key)
+    if toy_seal(cipher, key, nonce, extra, data) == sealed { Some(data) } else { None }
+}
+
+test "both sides share a secret" {
+    let toy = toy_crypto()
+    let (a, b) = (bytes([1].repeat(32)), bytes([2].repeat(32)))
+    for group in Group.cases() {
+        let ours = (toy.public_key)(group, a).ok_or("no key")?
+        let theirs = (toy.public_key)(group, b).ok_or("no key")?
+        assert_eq((toy.shared_secret)(group, a, theirs), (toy.shared_secret)(group, b, ours))
+        assert_eq((toy.shared_secret)(group, a, bytes(ours.len())), None)
+    }
+    assert_eq((toy.public_key)(Group.P256, bytes([0xff])), None)
+}
+
+test "what is sealed is opened again" {
+    let toy = toy_crypto()
+    let (key, nonce, extra) = (bytes([1, 2]), bytes(12), bytes("x"))
+    let sealed = (toy.seal)(Cipher.Aes128Gcm, key, nonce, extra, bytes("hello"))
+    assert_eq((toy.open)(Cipher.Aes128Gcm, key, nonce, extra, sealed), Some(bytes("hello")))
+    assert_eq((toy.open)(Cipher.Aes128Gcm, key, nonce, bytes("y"), sealed), None)
+    assert_eq((toy.open)(Cipher.Aes128Gcm, key, nonce, extra, bytes(3)), None)
+}

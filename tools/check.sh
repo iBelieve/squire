@@ -48,7 +48,8 @@ step "unit tests ($host)"
 # package apsw, version 3.55.0.0; they skip without them unless
 # SQUIRE_REQUIRE_JUDGES=1. Those of lib/ext4 also mount disks with Linux, and
 # those of the network stack talk to Linux's over a TAP device: as root, or
-# through sudo with SQUIRE_REQUIRE_JUDGES=1.
+# through sudo with SQUIRE_REQUIRE_JUDGES=1. Those of TLS need OpenSSL's
+# command line tool.
 (cd kernel && cargo test --lib --target "$host")
 cargo test --workspace --exclude squire-kernel
 

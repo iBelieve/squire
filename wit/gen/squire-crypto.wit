@@ -1,0 +1,76 @@
+// Generated from system/crypto.sq by squire-mkimage (squire-mkimage wit). Do not edit:
+// change system/crypto.sq and run it again.
+package squire:crypto@0.1.0;
+
+/// The cryptography that code in Squire leaves to others: it has to take the
+/// same time whatever the keys are, which Squire cannot promise yet. It is math
+/// only: it keeps no keys, and reaches nothing. Egress uses it for TLS, and has
+/// it in a Rust crate of its own (components/egress/crypto).
+interface crypto {
+  /// Where two sides make a shared secret.
+  enum curve {
+    x25519,
+    /// NIST's curve P-256. A public key is a point, not compressed.
+    p256,
+  }
+
+  /// Ciphers that also protect data from changes. Each has nonces of 12
+  /// bytes, and adds a tag of 16 bytes to the data.
+  enum aead {
+    chacha20-poly1305,
+    aes128-gcm,
+    aes256-gcm,
+  }
+
+  /// How something is signed.
+  enum signature {
+    /// ECDSA: the key is a point (SEC 1), and the signature is in DER.
+    ecdsa-p256,
+    ecdsa-p384,
+    /// Ed25519, which has SHA-512 for its hash.
+    ed25519,
+    /// RSA with 2,048 to 8,192 bits, with the padding of PKCS #1 v1.5 or
+    /// PSS: the key is in DER (PKCS #1).
+    rsa-pkcs1,
+    rsa-pss,
+  }
+
+  enum digest {
+    sha256,
+    sha384,
+    sha512,
+  }
+
+  /// The public key of the private key `secret`, 32 random bytes. None if
+  /// they are no key, which for P-256 a few of all 32 bytes are not.
+  public-key: func(curve: curve, secret: list<u8>) -> option<list<u8>>;
+
+  /// What the holder of `secret` shares with the one of the key `public`.
+  /// None if one is no key, or a weak one.
+  shared-secret: func(curve: curve, secret: list<u8>, public: list<u8>) -> option<list<u8>>;
+
+  /// Encrypt `data`, and protect it and `extra` from changes. A `nonce` must
+  /// not be used twice with a `key`. None if either has the wrong length.
+  seal: func(aead: aead, key: list<u8>, nonce: list<u8>, extra: list<u8>, data: list<u8>) -> option<list<u8>>;
+
+  /// The data of what `seal` gave. None if anything is not as it was.
+  open: func(aead: aead, key: list<u8>, nonce: list<u8>, extra: list<u8>, sealed: list<u8>) -> option<list<u8>>;
+
+  /// Whether `signature` is one of the `digest` of `message`, by the holder
+  /// of the key `public`.
+  is-signed: func(kind: signature, digest: digest, public: list<u8>, message: list<u8>, signature: list<u8>) -> bool;
+}
+
+/// The certificate authorities that Mozilla trusts to say who a server is.
+interface roots {
+  /// One of them: its name, its key (a SubjectPublicKeyInfo), and which names
+  /// it may give (a NameConstraints), all in DER without the first tag.
+  record authority {
+    subject: list<u8>,
+    key: list<u8>,
+    constraints: option<list<u8>>,
+  }
+
+  /// Those with the name `subject`.
+  named: func(subject: list<u8>) -> list<authority>;
+}

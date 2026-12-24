@@ -21,7 +21,7 @@ fn date(days: Int) -> (Int, Int, Int) {
         year += 1
     }
     var month = 1
-    for length in [31, days_of(year) - 337, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] {
+    for length in months_of(year) {
         if left < length {
             break
         }
@@ -29,6 +29,28 @@ fn date(days: Int) -> (Int, Int, Int) {
         month += 1
     }
     (year, month, left + 1)
+}
+
+/// How many seconds after the start of 1970 a date and time in UTC is. None if
+/// there is no such date, or it is before 1970.
+pub fn seconds_at(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int) -> Option<Int> {
+    if year < 1970 || year > 9999 || month < 1 || month > 12 {
+        return None
+    }
+    let lengths = months_of(year)
+    let is_time = 0 <= hour && hour < 24 && 0 <= minute && minute < 60 && 0 <= second && second < 60
+    if day < 1 || day > lengths[month - 1] || !is_time {
+        return None
+    }
+    let before = year - 1
+    // Leap years from the year 1 on, of which there were 477 before 1970.
+    let leaps = before / 4 - before / 100 + before / 400 - 477
+    let days = (year - 1970) * 365 + leaps + lengths.iter().take(month - 1).sum() + day - 1
+    Some(((days * 24 + hour) * 60 + minute) * 60 + second)
+}
+
+fn months_of(year: Int) -> List<Int> {
+    [31, days_of(year) - 337, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
 }
 
 fn days_of(year: Int) -> Int {
@@ -49,5 +71,17 @@ test "dates and times" {
     ]
     for (seconds, text) in times {
         assert_eq(date_and_time(seconds), text)
+        let part = fn(at: Int, size: Int) { text.byte_slice(start: at, end: at + size).parse_int().expect("a number") }
+        let minute = seconds_at(year: part(0, 4), month: part(5, 2), day: part(8, 2), hour: part(11, 2), minute: part(14, 2), second: seconds % 60)
+        assert_eq(minute, Some(seconds))
+    }
+}
+
+test "dates that are not there" {
+    for (year, month, day) in [(1969, 12, 31), (2027, 0, 1), (2027, 13, 1), (2027, 1, 0), (2027, 1, 32), (2027, 2, 29), (2100, 2, 29)] {
+        assert_eq(seconds_at(year, month, day, hour: 0, minute: 0, second: 0), None)
+    }
+    for (hour, minute, second) in [(24, 0, 0), (0, 60, 0), (0, 0, 60), (-1, 0, 0)] {
+        assert_eq(seconds_at(year: 2027, month: 1, day: 1, hour, minute, second), None)
     }
 }

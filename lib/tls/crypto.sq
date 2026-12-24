@@ -1,0 +1,74 @@
+// What the program brings, because it has to take the same time whatever the
+// keys are, which code in Squire cannot promise yet.
+
+/// The ciphers and the math on keys. A private key is 32 random bytes.
+pub record Crypto {
+    /// The public key of a private one. None if the bytes are no key, which
+    /// for P-256 a few of all 32 bytes are not.
+    public_key: fn(Group, Bytes) -> Option<Bytes>
+    /// The secret that the holder of a private key, given first, shares with
+    /// the one of a public key. None if that is no key, or a weak one.
+    shared_secret: fn(Group, Bytes, Bytes) -> Option<Bytes>
+    /// Encrypt with a key and a nonce of 12 bytes. The last two are what is
+    /// only protected from changes, and the data. Gives as many bytes as the
+    /// data has, and a tag of 16.
+    seal: fn(Cipher, Bytes, Bytes, Bytes, Bytes) -> Bytes
+    /// The data of what `seal` gave. None if anything is not as it was.
+    open: fn(Cipher, Bytes, Bytes, Bytes, Bytes) -> Option<Bytes>
+}
+
+/// Where both sides make a shared secret.
+pub enum Group {
+    X25519
+    /// NIST's curve P-256. A public key is a point, not compressed: 65 bytes.
+    P256
+}
+
+pub enum Cipher { ChaCha20Poly1305, Aes128Gcm, Aes256Gcm }
+
+/// Its number in TLS.
+pub fn Group.code(self) -> Int {
+    match self {
+        .X25519 => 0x001d,
+        .P256 => 0x0017,
+    }
+}
+
+/// The number in TLS of the suite with this cipher.
+pub fn Cipher.code(self) -> Int {
+    match self {
+        .Aes128Gcm => 0x1301,
+        .Aes256Gcm => 0x1302,
+        .ChaCha20Poly1305 => 0x1303,
+    }
+}
+
+pub fn Cipher.of(code: Int) -> Option<Cipher> {
+    Cipher.cases().iter().find(fn(one) { one.code() == code })
+}
+
+/// What the suite with this cipher is called.
+pub fn Cipher.suite_name(self) -> Str {
+    match self {
+        .Aes128Gcm => "TLS13_AES_128_GCM_SHA256",
+        .Aes256Gcm => "TLS13_AES_256_GCM_SHA384",
+        .ChaCha20Poly1305 => "TLS13_CHACHA20_POLY1305_SHA256",
+    }
+}
+
+pub fn Cipher.key_size(self) -> Int {
+    if self is .Aes128Gcm { 16 } else { 32 }
+}
+
+/// How many records one key may protect: AES-GCM starts to give something away
+/// after 2^24.5 of them (RFC 8446, section 5.5).
+pub fn Cipher.most_records(self) -> Int {
+    if self is .ChaCha20Poly1305 { 1 << 48 } else { 1 << 24 }
+}
+
+test "each cipher has its number" {
+    for cipher in Cipher.cases() {
+        assert_eq(Cipher.of(cipher.code()), Some(cipher))
+    }
+    assert_eq(Cipher.of(0x1304), None)
+}

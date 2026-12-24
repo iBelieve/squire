@@ -101,7 +101,7 @@ jobs:
         # lib/sqlite with the real SQLite; those of `squire test --timing`
         # need Valgrind. Those of lib/ext4 also mount disks
         # with Linux, and those of the network stack talk to Linux's, through
-        # sudo.
+        # sudo. Those of TLS use the runner's OpenSSL as the server.
         env:
           SQUIRE_REQUIRE_JUDGES: 1
         run: >
