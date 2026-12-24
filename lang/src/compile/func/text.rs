@@ -261,12 +261,13 @@ impl FnGen {
         self.resumable(c, sites, Some(text), |f, c| {
             f.expr(c, e)?;
             // A resource made just to show ends once shown.
-            if !is_place(e) && c.checker.affine(&ty) {
+            if !stays(e) && c.checker.affine(&ty) {
                 let v = f.local(c.val(&ty));
                 f.emit(I::LocalTee(v));
                 f.display(c, &ty)?;
                 f.emit(I::LocalGet(v));
-                let drop = helpers::drop(c, &ty)?;
+                let held = f.held(c, e);
+                let drop = helpers::drop(c, &held)?;
                 f.emit(I::Call(drop));
                 return Ok(());
             }

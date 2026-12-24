@@ -277,6 +277,7 @@ impl<'a> Contract<'a> {
                 }
             }
             TypeExpr::Tuple(parts) => parts.iter().for_each(|p| self.named(p, out)),
+            TypeExpr::Lent(ty) => self.named(ty, out),
         }
     }
 
@@ -314,6 +315,7 @@ impl<'a> Contract<'a> {
             }
             TypeExpr::Fn(..) => false,
             TypeExpr::Tuple(parts) => parts.iter().any(|p| self.has_stream(p, seen)),
+            TypeExpr::Lent(ty) => self.has_stream(ty, seen),
         }
     }
 
@@ -336,6 +338,9 @@ impl<'a> Contract<'a> {
         let wrong = |why: &str| Err(format!("{context}: {why}"));
         match ty {
             TypeExpr::Fn(..) => wrong("a function value cannot cross a component boundary"),
+            TypeExpr::Lent(_) => {
+                wrong("only this component can be lent what a function gives: give it for good, without lent")
+            }
             TypeExpr::Tuple(parts) => {
                 let parts: Vec<String> = parts
                     .iter()

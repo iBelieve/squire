@@ -1,6 +1,7 @@
 // What the checker finds out about the code, for the code generator. Each
 // expression and function has a note, which starts empty.
 use @/lending/{Held, NOTHING_HELD}
+use @/places/Place
 use @/tree/Expr
 use @/types/Ty
 
@@ -67,6 +68,16 @@ pub class Note {
     /// For `x?`, whether the lists in what it gives may be in a value that holds
     /// others of its type: they do not know that something else has them.
     var nests: Bool,
+    /// Whether what it gives is lent, not its own: the value counts as one use of each resource
+    /// in it, and dropping it ends that use (loans.sq). It says nothing where the value holds no
+    /// resource.
+    var is_lent: Bool,
+    /// Whether it only names what is lent so, so that taking it adds the use.
+    var borrows: Bool,
+    /// Whether it is, or is part of, what a function with a `lent` result gives.
+    var is_result: Bool,
+    /// If what it gives is lent: from which places.
+    var lent_from: Option<List<Place>>,
     /// If it is a list in a field of an object that is in no place, like
     /// `find(id).lines`: whether the field is a var.
     var object_field: Option<Bool>,
@@ -74,7 +85,7 @@ pub class Note {
     var held: Held,
 }
 
-pub fn Note.new() -> Note { Note { ty: None, means: None, callee: None, callee_type: None, filled: None, is_endless: false, looks: None, share: .No, item_changes: false, only_read: false, nests: false, object_field: None, held: NOTHING_HELD } }
+pub fn Note.new() -> Note { Note { ty: None, means: None, callee: None, callee_type: None, filled: None, is_endless: false, looks: None, share: .No, item_changes: false, only_read: false, nests: false, is_lent: false, borrows: false, is_result: false, lent_from: None, object_field: None, held: NOTHING_HELD } }
 
 /// Say that the expression shares its list as `share` says, or more.
 pub fn Note.shares(self, share: Share) {
