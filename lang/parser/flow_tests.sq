@@ -39,7 +39,7 @@ test "matches, conditions and loops" {
         ("fn f(b: Bool) {{ if b {{ 1 }} }}", "1:24: the Int this gives is not used: use it, or drop it on purpose with let _ = ..."),
         ("fn f(n: Int) -> Int {{ match n {{ ..10 => 0, 11.. => 1 }} }}", "1:44: this match does not cover 10: add an arm for it"),
         ("fn f(x: Int) -> Int {{ for x in 0..3 {{ print(x) }}; x }}", "1:23: x is already defined on line 1: pick another name for this one"),
-        ("match Map.new() {{ Map {{ .. }} => 1 }}", "1:19: a pattern looks into records and cases, and Map is a class: name it, and use its methods, like x.len()"),
+        ("match Map.new() {{ Map {{ .. }} => 1 }}", "1:19: a pattern looks into records and cases, and Map is a class: name it, and use its methods"),
         ("match Some(1) {{ Some(x) => x, None => \"none\" }}", "1:31: the arms of this match give different types, Int and Str: end them all with the same type"),
         ("fn total() -> Int {{ var t = 0; for await x in rows(4) {{ t += x }}; t }}\nprint(await total())", "1:47: no function named rows"),
         ("fn f(x: (Int, Int)) -> Int {{ let (a, b) = x else {{ return 0 }}; a + b }}", "1:34: this pattern fits every (Int, Int), so there is no else to go to: use a plain let"),

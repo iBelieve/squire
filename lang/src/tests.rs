@@ -2373,7 +2373,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Eq, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.repeat, List.rev, List.reverse, List.sort_by, Map, Map.at, Map.clear, Map.code, Map.contains_key, Map.copy, Map.each_of, Map.entries, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.search, Map.values, Option, Option.and_then, Option.expect, Option.map, Option.ok_or, Option.unwrap_or, Range.iter, Range.rev, Result, Result.and_then, Result.expect, Result.map, Result.map_err, Result.ok, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
+            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Eq, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.repeat, List.rev, List.reverse, List.sort_by, Lock, Lock.hold, Lock.new, Map, Map.at, Map.clear, Map.code, Map.contains_key, Map.copy, Map.each_of, Map.entries, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.search, Map.values, Option, Option.and_then, Option.expect, Option.map, Option.ok_or, Option.unwrap_or, Range.iter, Range.rev, Result, Result.and_then, Result.expect, Result.map, Result.map_err, Result.ok, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq, until"
         ]
     );
 }
@@ -4945,7 +4945,7 @@ fn patterns_look_into_records_and_cases() {
         ),
         (
             "match Map.new() { Map { .. } => 1 }",
-            "a pattern looks into records and cases, and Map is a class: name it, and use its methods, like x.len()",
+            "a pattern looks into records and cases, and Map is a class: name it, and use its methods",
         ),
         (
             "match 1 { Point { .. } => 1, _ => 2 }",
@@ -6436,11 +6436,11 @@ fn maps_and_sets_are_values_like_lists() {
     // How they are kept is their own business.
     assert_eq!(
         one("{ var m = Map(); m[1] = 1; m.table.len() }"),
-        "type error: Map's fields are its own: use its methods, like x.len()"
+        "type error: Map's fields are its own: use its methods"
     );
     assert_eq!(
         one("Set { map: Map() }.len()"),
-        "type error: Set's fields are its own: make one with Set() or Set.from(...)"
+        "type error: Set's fields are its own: make one with Set(...), or call what gives one"
     );
     assert_eq!(
         one("record Map { x: Int }"),
@@ -6741,7 +6741,7 @@ fn nothing_else_changes_how_a_map_works() {
     );
     assert_eq!(
         one("fn Map<K, V>.lose(self) -> Nil { self.count = 0 }"),
-        "type error: Map's fields are its own: use its methods, like x.len()"
+        "type error: Map's fields are its own: use its methods"
     );
     // New methods can be added, out of the others.
     assert_eq!(
@@ -7470,4 +7470,18 @@ fn comptime_functions_at_the_prompt() {
             .unwrap(),
         "1 : Int"
     );
+}
+
+/// An input that fails gives back the Locks it had, and its place among those
+/// that wait for one.
+#[test]
+fn a_failed_input_has_no_lock() {
+    let inputs = [
+        "let a = Lock.new(1)",
+        "await at_once([fn() { await a.hold(fn(n) { await yield_now(); assert(n == 2, \"no\") }) }, fn() { await a.hold(fn(_n) { nil }) }])",
+        "await a.hold(fn(n) { n })",
+    ];
+    let failed = eval(&inputs[..2]);
+    assert!(failed[0].contains("assert: no"), "{failed:?}");
+    assert_eq!(eval(&inputs), ["1 : Int"]);
 }
