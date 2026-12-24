@@ -295,6 +295,7 @@ fn stmt(s: &Stmt, depth: usize) -> String {
         StmtKind::Yield(value) => format!("yield {}", e(&value.node)),
         StmtKind::Break => "break".into(),
         StmtKind::Continue => "continue".into(),
+        StmtKind::ToElse => unreachable!("Expr::IfAll shows its conditions as one"),
         StmtKind::Expr(value) if s.comptime => format!("comptime {}", e(&value.node)),
         StmtKind::Expr(value) => e(&value.node),
         StmtKind::Contract(c) => {
@@ -416,6 +417,12 @@ pub fn expr(e: &Expr, depth: usize) -> String {
             }
             out
         }
+        Expr::IfAll(all, otherwise) => {
+            let mut conditions = Vec::new();
+            let then = if_all(all, depth, &mut conditions).expect("ifs in each other");
+            let otherwise = e2(&otherwise.node);
+            format!("if {} {then} else {otherwise}", conditions.join(" and "))
+        }
         Expr::While(cond, body) => format!("while {} {}", head(cond, depth), block(body, depth)),
         Expr::WhileLet(p, value, body) => {
             format!(
@@ -471,6 +478,55 @@ pub fn expr(e: &Expr, depth: usize) -> String {
         Expr::Try(x) => format!("{}?", on(&x.node)),
         Expr::Tuple(items) => format!("({})", list(items, depth)),
     }
+}
+
+/// Add the conditions of the ifs in each other that an [`Expr::IfAll`] starts
+/// with, as they were written, and give the code of the block after them. None
+/// if `e` is no such if.
+fn if_all(e: &At<Expr>, depth: usize, conditions: &mut Vec<String>) -> Option<String> {
+    let to_else = |e: &Expr| matches!(e, Expr::Block(b) if matches!(&b.stmts[..], [only] if matches!(only.kind, StmtKind::ToElse)));
+    let then = match &e.node {
+        Expr::If(cond, then, Some(otherwise)) if to_else(&otherwise.node) => {
+            conditions.push(match &cond.node {
+                Expr::Or(..) => format!("({})", expr(&cond.node, depth)),
+                _ => head(cond, depth),
+            });
+            then
+        }
+        Expr::Match(value, arms, _) => match &arms[..] {
+            [fits, other] if to_else(&other.body.node) => {
+                conditions.push(format!("let {} = {}", pattern(&fits.pattern), head(value, depth)));
+                match &fits.body.node {
+                    Expr::Block(then) => then,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        },
+        // A name that always fits, for the conditions after it.
+        Expr::Block(b) => {
+            let [named, next] = &b.stmts[..] else { return None };
+            let (StmtKind::Let(..) | StmtKind::Unpack(..), StmtKind::Expr(next)) = (&named.kind, &next.kind)
+            else {
+                return None;
+            };
+            let so_far = conditions.len();
+            conditions.push(stmt(named, depth));
+            let then = if_all(next, depth, conditions);
+            if then.is_none() {
+                conditions.truncate(so_far);
+            }
+            return then;
+        }
+        _ => return None,
+    };
+    if let [only] = &then.stmts[..]
+        && let StmtKind::Expr(next) = &only.kind
+        && let Some(then) = if_all(next, depth, conditions)
+    {
+        return Some(then);
+    }
+    Some(block(then, depth))
 }
 
 fn arm(a: &Arm, depth: usize) -> String {
@@ -537,6 +593,16 @@ mod tests {
         assert_eq!(
             all[3].1,
             "fn rotate for 3(x: U32, _by: U32) -> U32 {\n    (x >> u32(3)) | (x << (32 - u32(3)))\n}"
+        );
+    }
+
+    #[test]
+    fn several_conditions_are_one_if() {
+        let source = "fn f(x: Option<Int>, comptime n: Int) -> Int {\n    if let Some(a) = x and let b = a + n and (b > 3 || b < 0) && b != 7 { if b > 5 { b } else { a } } else { 0 }\n}\nprint(f(Some(4), n: 1))\n";
+        let all = expanded(source);
+        assert_eq!(
+            all[0].1,
+            "fn f for 1(x: Option<Int>, _n: Int) -> Int {\n    if let Some(a) = x and let b = a + int(1) and ((b > 3) || (b < 0)) && (b != 7) {\n        if b > 5 {\n            b\n        } else {\n            a\n        }\n    } else {\n        0\n    }\n}"
         );
     }
 
@@ -613,6 +679,7 @@ fn all<comptime T>(value: T, shape: Shape, items: List<Int>) -> Result<Str, Str>
     if p_of(1) == (P { x: 1, y: 2.0 }) { print((-3).abs(), (-1.5).abs(), braces) }
     let y = if doubled.len() > a { doubled[0] } else { b }
     let nothing: Option<Int> = None
+    if let Some(n) = nothing and n > 1 and let (d, e) = (n, n) and (d > 2 || e > 3) { print(d) } else if a > 1 { print(a) } else { print(0) }
     let p = P { x: 1, y: size }
     let q = P { x: 2, ..p }
     print(q.x, c, y, nothing, [1, 2].len(), "a" + "b", int(size) % 2, i)
