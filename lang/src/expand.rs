@@ -7,9 +7,12 @@
 //! name has a `_` before it.
 
 use crate::ast::{
-    Arm, Block, Expr, FieldsPattern, FnDef, Pattern, Piece, Stmt, StmtKind, Target, TypeExpr, UnOp,
+    Arm, At, Block, Expr, FieldsPattern, FnDef, Maker, Node, Pattern, Piece, Stmt, StmtKind, Target,
+    TypeExpr, UnOp,
 };
 use crate::check::Checker;
+use crate::package::own_name;
+use crate::value::Value;
 use std::fmt::Write;
 
 /// One thing comptime made: where its source is, and its code.
@@ -33,20 +36,29 @@ pub fn expand_all(checker: &Checker, blocks: &[&Block]) -> Vec<Expanded> {
     let mut all = Vec::new();
     for stmt in blocks.iter().flat_map(|b| &b.stmts) {
         match &stmt.kind {
-            StmtKind::Let(name, _, _, _) if stmt.comptime => {
-                let value = checker
-                    .built
-                    .get(name)
-                    .map_or_else(|| "(not built)".to_string(), |v| v.repr());
+            StmtKind::Let(name, ty, _, _) if stmt.comptime => {
+                let ty = ty.as_ref().map_or(String::new(), |t| format!(": {}", ty_code(t)));
+                let code = match checker.built.get(name) {
+                    None => format!("// {} is not built", own(name)),
+                    Some(built) => {
+                        let mut value = String::new();
+                        let shown = value_code(built, &mut value);
+                        match value.len() > LONGEST {
+                            _ if shown => format!("const {}{ty} = {value}", own(name)),
+                            true => format!("// {}{ty} is too long to show", own(name)),
+                            false => format!("// {}{ty} holds what code cannot write", own(name)),
+                        }
+                    }
+                };
                 all.push(Expanded {
                     line: stmt.pos.line,
-                    name: name.to_string(),
-                    code: format!("const {} = {value}", own(name)),
+                    name: own(name),
+                    code,
                 });
             }
             StmtKind::Fn(def) if def.is_comptime_copy() => all.push(Expanded {
                 line: def.pos.line,
-                name: own(def.name.as_deref().unwrap_or("fn")).to_string(),
+                name: own(def.name.as_deref().unwrap_or("fn")),
                 code: function(def, 0),
             }),
             _ => {}
@@ -55,9 +67,115 @@ pub fn expand_all(checker: &Checker, blocks: &[&Block]) -> Vec<Expanded> {
     all
 }
 
-/// A name without its module: `geometry/Point` is `Point`.
-fn own(name: &str) -> &str {
-    crate::package::own_name(name)
+/// A name without its module: `geometry/Point` is `Point`. A copy's,
+/// `geometry/show for Point`, loses only its function's module: the values
+/// after ` for ` can hold a `/`.
+fn own(name: &str) -> String {
+    match name.split_once(" for ") {
+        Some((of, made_for)) => format!("{} for {made_for}", own_name(of)),
+        None => own_name(name).to_string(),
+    }
+}
+
+/// How long a const's value can be, as code, to be shown.
+const LONGEST: usize = 64 * 1024;
+
+/// A value as code that makes it, written into `out`: false if it is too
+/// long to show, or holds what code cannot write (a function, an object).
+fn value_code(value: &Value, out: &mut String) -> bool {
+    let shown = match value {
+        Value::Nil => {
+            out.push_str("nil");
+            true
+        }
+        Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Char(_) | Value::Range(..) => {
+            out.push_str(&value.repr());
+            true
+        }
+        Value::Sized(width, bits) => {
+            let _ = write!(out, "{}({})", width.name().to_lowercase(), width.value(*bits));
+            true
+        }
+        Value::Str(text) => {
+            let _ = write!(out, "\"{}\"", in_quotes(text));
+            true
+        }
+        Value::Bytes(bytes) => {
+            out.push_str("bytes([");
+            for (i, byte) in bytes.borrow().iter().enumerate() {
+                let _ = write!(out, "{}u8({byte})", if i > 0 { ", " } else { "" });
+                if out.len() > LONGEST {
+                    return false;
+                }
+            }
+            out.push_str("])");
+            true
+        }
+        Value::List(items) => {
+            out.push('[');
+            let shown = values_code(items.borrow().iter(), out);
+            out.push(']');
+            shown
+        }
+        Value::Tuple(tuple) => {
+            out.push('(');
+            let shown = values_code(tuple.parts.iter(), out);
+            out.push(')');
+            shown
+        }
+        Value::Record(record) => {
+            out.push_str(&own(&record.name));
+            fields_code(&record.fields, out)
+        }
+        Value::Case(name, held) => {
+            let (of, case) = name.rsplit_once('.').unwrap_or(("", name));
+            match own_name(of) {
+                "" | "Option" | "Result" => out.push_str(case),
+                of => {
+                    let _ = write!(out, "{of}.{case}");
+                }
+            }
+            match held {
+                None => true,
+                Some(held) if let Some(record) = held.fields() => fields_code(&record.fields, out),
+                Some(held) => {
+                    out.push('(');
+                    let shown = value_code(held.value(), out);
+                    out.push(')');
+                    shown
+                }
+            }
+        }
+        _ => false,
+    };
+    shown && out.len() <= LONGEST
+}
+
+/// Values as code, with commas between.
+fn values_code<'a>(values: impl Iterator<Item = &'a Value>, out: &mut String) -> bool {
+    for (i, value) in values.enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        if !value_code(value, out) || out.len() > LONGEST {
+            return false;
+        }
+    }
+    true
+}
+
+/// A record's fields as code: ` { x: 1, y: 2 }`.
+fn fields_code(fields: &[(std::rc::Rc<str>, Value)], out: &mut String) -> bool {
+    out.push_str(" {");
+    for (i, (name, value)) in fields.iter().enumerate() {
+        out.push_str(if i > 0 { ", " } else { " " });
+        let _ = write!(out, "{name}: ");
+        if !value_code(value, out) {
+            return false;
+        }
+    }
+    out.push_str(if fields.is_empty() { "}" } else { " }" });
+    true
 }
 
 fn pad(depth: usize) -> String {
@@ -200,12 +318,40 @@ fn operand(e: &Expr, depth: usize) -> String {
     }
 }
 
-/// What a call, a method, a field, an index or `-` and `!` is applied to:
-/// in parentheses if it is an operator's.
+/// What a call, a method, a field, an index, `await` or `-` and `!` is
+/// applied to: in parentheses if it is an operator's, or a number with a
+/// `-`, which the parser keeps as one.
 fn base(e: &Expr, depth: usize) -> String {
     match e {
         Expr::Unary(..) | Expr::Await(..) => format!("({})", expr(e, depth)),
+        Expr::Int(n, _) if *n < 0 => format!("({})", expr(e, depth)),
+        Expr::Float(x) if x.is_sign_negative() || !x.is_finite() => format!("({})", expr(e, depth)),
         _ => operand(e, depth),
+    }
+}
+
+/// The value an `if`, `while`, `for` or `match` looks at: in parentheses
+/// if it has a record in it, which the parser would take for the block.
+fn head(e: &At<Expr>, depth: usize) -> String {
+    let mut record = false;
+    crate::ast::walk_expr(e, false, &mut |node, _| {
+        if let Node::Expr(at) = node
+            && let Expr::Record(..) = at
+        {
+            record = true;
+        }
+    });
+    match record {
+        true => format!("({})", expr(&e.node, depth)),
+        false => expr(&e.node, depth),
+    }
+}
+
+/// A record's or a case's name as code writes it, without its module.
+fn maker(maker: &Maker) -> String {
+    match maker {
+        Maker::Record(name) => own(name),
+        Maker::Case(case) => case.to_string(),
     }
 }
 
@@ -248,13 +394,13 @@ pub fn expr(e: &Expr, depth: usize) -> String {
         Expr::Float(x) if x.fract() == 0.0 && x.is_finite() => format!("{x:.1}"),
         Expr::Float(x) => x.to_string(),
         Expr::Char(c, _) => format!("{c:?}"),
-        Expr::Str(s) => format!("{s:?}"),
+        Expr::Str(s) => format!("\"{}\"", in_quotes(s)),
         Expr::List(items, _) => format!("[{}]", list(items, depth)),
         Expr::Var(name) => own(name).to_string(),
         Expr::Case(case) => case.to_string(),
         Expr::Unary(UnOp::Neg, x) => format!("-{}", on(&x.node)),
         Expr::Unary(UnOp::Not, x) => format!("!{}", on(&x.node)),
-        Expr::Await(x) => format!("await {}", e2(&x.node)),
+        Expr::Await(x) => format!("await {}", on(&x.node)),
         Expr::Binary(o, a, b) => format!("{} {o} {}", op(&a.node), op(&b.node)),
         Expr::And(a, b) => format!("{} && {}", op(&a.node), op(&b.node)),
         Expr::Or(a, b) => format!("{} || {}", op(&a.node), op(&b.node)),
@@ -264,23 +410,23 @@ pub fn expr(e: &Expr, depth: usize) -> String {
         Expr::Index(of, index) => format!("{}[{}]", on(&of.node), e2(&index.node)),
         Expr::Block(b) | Expr::Body(b) => block(b, depth),
         Expr::If(cond, then, otherwise) => {
-            let mut out = format!("if {} {}", e2(&cond.node), block(then, depth));
+            let mut out = format!("if {} {}", head(cond, depth), block(then, depth));
             if let Some(otherwise) = otherwise {
                 let _ = write!(out, " else {}", e2(&otherwise.node));
             }
             out
         }
-        Expr::While(cond, body) => format!("while {} {}", e2(&cond.node), block(body, depth)),
+        Expr::While(cond, body) => format!("while {} {}", head(cond, depth), block(body, depth)),
         Expr::WhileLet(p, value, body) => {
             format!(
                 "while let {} = {} {}",
                 pattern(&p.node),
-                e2(&value.node),
+                head(value, depth),
                 block(body, depth)
             )
         }
         Expr::For(name, items, body, _) => {
-            format!("for {name} in {} {}", e2(&items.node), block(body, depth))
+            format!("for {name} in {} {}", head(items, depth), block(body, depth))
         }
         Expr::Fn(def) => function(def, depth),
         Expr::Interp(pieces) => {
@@ -306,6 +452,7 @@ pub fn expr(e: &Expr, depth: usize) -> String {
             if let Some(base) = base {
                 parts.push(format!("..{}", e2(&base.node)));
             }
+            let maker = self::maker(maker);
             match parts.is_empty() {
                 true => format!("{maker} {{}}"),
                 false => format!("{maker} {{ {} }}", parts.join(", ")),
@@ -313,7 +460,7 @@ pub fn expr(e: &Expr, depth: usize) -> String {
         }
         Expr::Field(of, name) => format!("{}.{name}", on(&of.node)),
         Expr::Match(subject, arms, _) => {
-            let mut out = format!("match {} {{\n", e2(&subject.node));
+            let mut out = format!("match {} {{\n", head(subject, depth));
             for a in arms {
                 let _ = writeln!(out, "{}{},", pad(depth + 1), arm(a, depth + 1));
             }
@@ -342,12 +489,13 @@ fn pattern(p: &Pattern) -> String {
         Pattern::Int(n) => n.to_string(),
         Pattern::Char(c) => format!("{c:?}"),
         Pattern::Range(range) => range.to_string(),
-        Pattern::Str(s) => format!("{s:?}"),
+        Pattern::Str(s) => format!("\"{}\"", in_quotes(s)),
         Pattern::Bool(b) => b.to_string(),
         Pattern::Const(name) => own(name).to_string(),
         Pattern::Case(case, None) => case.to_string(),
         Pattern::Case(case, Some(inner)) => format!("{case}({})", pattern(inner)),
         Pattern::Fields(FieldsPattern { name, fields, rest }) => {
+            let name = maker(name);
             let mut parts: Vec<String> = fields
                 .iter()
                 .map(|(f, p)| format!("{f}: {}", pattern(p)))
@@ -392,12 +540,57 @@ mod tests {
         );
     }
 
+    /// Consts' values are code too: strings with braces, sized numbers,
+    /// records, cases, tuples and bytes.
+    #[test]
+    fn consts_show_values_as_code() {
+        let source = "record P { x: Int, y: Str }\nenum Kind { File, Folder { size: Int } }\nconst A = \"{{x}}\\n\"\nconst B: List<U32> = [u32(1), u32(2)]\nconst C = P { x: -1, y: \"\" }\nconst D = (Kind.Folder { size: 2 }, Kind.File, Some('a'), 1.5)\nconst E = bytes([u8(1), u8(255)])\nconst F = bytes(100000)\nprint(A, B, C, D, E, F)\n";
+        let codes: Vec<String> = expanded(source).into_iter().map(|(_, code)| code).collect();
+        assert_eq!(
+            codes[..5],
+            [
+                "const A = \"{{x}}\\n\"",
+                "const B: List<U32> = [u32(1), u32(2)]",
+                "const C = P { x: -1, y: \"\" }",
+                "const D = (Kind.Folder { size: 2 }, Kind.File, Some('a'), 1.5)",
+                "const E = bytes([u8(1), u8(255)])",
+            ]
+        );
+        assert_eq!(codes[5], "// F is too long to show");
+    }
+
+    /// A copy's name keeps a value with a `/` in it; a record from another
+    /// module is named as code there names it.
+    #[test]
+    fn names_lose_only_their_module() {
+        let files = [
+            ("package.sqd", "package: \"squire:p@0.1.0\""),
+            (
+                "main.sq",
+                "use @/a/Url\nfn route(comptime path: Str) -> Url { Url { host: path } }\nprint(route(path: \"/api/users\").host)\n",
+            ),
+            ("a.sq", "pub record Url { host: Str }\n"),
+        ];
+        let source = crate::package::Source::of_files("p", &files).unwrap();
+        let all = crate::testing::expanded(&source).unwrap();
+        let copy = all
+            .iter()
+            .find(|e| e.name.starts_with("route"))
+            .expect("the copy");
+        assert_eq!(copy.name, "route for \"/api/users\"");
+        assert_eq!(
+            copy.code,
+            "fn route for \"/api/users\"(_path: Str) -> Url {\n    Url { host: \"/api/users\" }\n}"
+        );
+    }
+
     /// What `expand` prints of a copy is code: with the copy's name made
     /// one word, it parses, and the parsed code prints the same.
     #[test]
     fn copies_print_as_code_that_parses() {
         let source = r#"record P { x: Int, y: Float }
 enum Shape { Dot, Circle(Float), Box { w: Int, h: Int } }
+fn p_of(x: Int) -> P { P { x, y: 2.0 } }
 fn all<comptime T>(value: T, shape: Shape, items: List<Int>) -> Result<Str, Str> {
     let out = StrBuilder()
     comptime for f in T.fields {
@@ -416,6 +609,8 @@ fn all<comptime T>(value: T, shape: Shape, items: List<Int>) -> Result<Str, Str>
     for n in 0..first { i -= n }
     let doubled = items.iter().map(fn(n: Int) -> Int { n * 2 }).to_list()
     let c = match 'x' { 'a'..='z' => 1, _ => 2 }
+    let braces = match "{{" { "{{" => r"{x}", _ => "a{{b}}" }
+    if p_of(1) == (P { x: 1, y: 2.0 }) { print((-3).abs(), (-1.5).abs(), braces) }
     let y = if doubled.len() > a { doubled[0] } else { b }
     let nothing: Option<Int> = None
     let p = P { x: 1, y: size }
