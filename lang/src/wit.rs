@@ -418,8 +418,8 @@ fn file_world(
         let at = |e: String| format!("line {}: {e}", one.line);
         let id = package(resolve, &one.package, one.version.as_deref()).map_err(at)?;
         for (name, alias) in &one.interfaces {
-            let (_, iface) = interface(resolve, id, &type_name(name)).map_err(at)?;
-            found.push((one, name, alias.as_ref(), id, iface));
+            let (wit, iface) = interface(resolve, id, &type_name(name)).map_err(at)?;
+            found.push((one, wit.to_string(), alias.as_ref(), id, iface));
         }
     }
     let mut aliases = HashMap::new();
@@ -428,7 +428,8 @@ fn file_world(
     let mut every_ids = HashMap::new();
     // Each line's import in the world, and what the line says of it.
     let mut said = Vec::new();
-    for &(one, name, alias, id, iface) in &found {
+    for (one, name, alias, id, iface) in &found {
+        let (alias, id, iface) = (*alias, *id, *iface);
         let at = |e: String| format!("line {}: {e}", one.line);
         let times = found.iter().filter(|f| f.4 == iface).count();
         if one.external_id.is_none()
@@ -558,13 +559,13 @@ fn file_world(
     }
     // An interface that one with every provider has types from comes from all
     // those providers, and nothing says whose its functions would be.
-    for &(every, every_name, _, _, iface) in found.iter().filter(|f| f.0.every) {
-        let types_from = with_deps(resolve, [iface].into_iter());
-        for &(one, name, _, _, other) in found.iter().filter(|f| !f.0.every) {
-            let mut functions = resolve.interfaces[other].functions.values();
+    for (every, every_name, _, _, iface) in found.iter().filter(|f| f.0.every) {
+        let types_from = with_deps(resolve, [*iface].into_iter());
+        for (one, name, _, _, other) in found.iter().filter(|f| !f.0.every) {
+            let mut functions = resolve.interfaces[*other].functions.values();
             let own =
                 functions.find(|f| !matches!(f.kind, FunctionKind::Method(_) | FunctionKind::AsyncMethod(_)));
-            if let Some(own) = own.filter(|_| types_from.contains(&other)) {
+            if let Some(own) = own.filter(|_| types_from.contains(other)) {
                 return Err(format!(
                     "line {}: {1} comes from each provider of {2} (line {3}), which has types from it, so nothing says whose {4} to call: `use every {1}` too",
                     one.line,
@@ -590,7 +591,7 @@ fn file_world(
             return Err(format!(
                 "line {}: {} is imported twice, and it defines resources: Squire cannot tell those of one import from the other's yet",
                 one.line,
-                one.path(name)
+                one.path(&name)
             ));
         }
     }

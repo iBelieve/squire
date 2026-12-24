@@ -6,7 +6,7 @@
 use super::{Base, describe_types, file_world, interface, load_wits, needs_id, package};
 use crate::abi::{AbiType, TypeDef, case_fields};
 use crate::api::{Api, Facts, Item, commented, use_lines};
-use crate::check::Purity;
+use crate::check::{Checker, Purity};
 use crate::diag::json_str;
 use crate::export::GENERATED;
 use crate::module::{Descriptor, Func, FuncKind, Notes, Part, Use, heading, type_name};
@@ -31,7 +31,7 @@ pub fn api(name: &str, wit_dir: &Path) -> Result<Api, String> {
         }
     }
     let Some((of, name)) = path.split_once('/') else {
-        return Ok(of_package(&resolve, package(&resolve, path, version)?));
+        return Ok(of_package(&resolve, package(&resolve, path, version)?, version));
     };
     let (wit, iface) = interface(&resolve, package(&resolve, of, version)?, name)?;
     let line = Use {
@@ -46,8 +46,10 @@ pub fn api(name: &str, wit_dir: &Path) -> Result<Api, String> {
     of_interface(resolve, iface, &line).map_err(|e| format!("Squire code cannot use it: {e}"))
 }
 
-/// The `use` line of each interface that the package `id` has.
-fn of_package(resolve: &Resolve, id: PackageId) -> Api {
+/// The `use` line of each interface that the package `id` has, for the
+/// `version` that was asked for.
+fn of_package(resolve: &Resolve, id: PackageId, version: Option<&str>) -> Api {
+    let version = version.map_or(String::new(), |v| format!("@{v}"));
     let package = &resolve.packages[id];
     let mut items: Vec<Item> = (package.interfaces.values())
         .map(|id| {
@@ -55,7 +57,7 @@ fn of_package(resolve: &Resolve, id: PackageId) -> Api {
             let name = path(resolve, *id);
             let device = needs_id(resolve, *id).map(|id| format!(" for {}", json_str(id)));
             Item {
-                signature: format!("use {name}{}", device.unwrap_or_default()),
+                signature: format!("use {name}{version}{}", device.unwrap_or_default()),
                 // Its first paragraph says what it is.
                 doc: text(&iface.docs).split("\n\n").next().unwrap_or_default().into(),
                 name,
@@ -95,8 +97,10 @@ fn of_interface(mut resolve: Resolve, id: InterfaceId, line: &Use) -> Result<Api
     };
     let (world, aliases) = file_world(&mut resolve, std::slice::from_ref(line), base)?;
     let (desc, names, types) = describe_types(&resolve, world, Source::default(), &aliases, false)?;
-    // It refuses what no file can use.
-    desc.preamble(&[])?;
+    // What the checker refuses, no file can use.
+    let (mut checker, _) = Checker::new();
+    let known = checker.code(&desc.preamble(&[])?, 1, Some(&desc.host_waits()));
+    known.map_err(|e| e.message())?;
     let writer = Writer {
         resolve: &resolve,
         id,
@@ -369,7 +373,7 @@ fn comment(out: &mut String, doc: &str, indent: &str) {
 mod tests {
     use super::super::describe_as;
     use super::*;
-    use crate::check::{Checker, Global};
+    use crate::check::Global;
     use std::path::PathBuf;
 
     fn wit() -> PathBuf {
@@ -471,7 +475,7 @@ mod tests {
         let (resolve, packages) = load_wits(&[&wit]).unwrap();
         let mut refused = Vec::new();
         for id in packages {
-            for item in of_package(&resolve, id).items {
+            for item in of_package(&resolve, id, None).items {
                 match api(&item.name, &wit) {
                     Ok(api) => {
                         assert_eq!(api.uses, [item.signature]);
@@ -623,6 +627,15 @@ record Paint { red: U8, in: U8 }
             devices.items[0].signature,
             "use squire:hw/Device for \"dt:arm,pl011\""
         );
+        let versions = [
+            (
+                "old.wit",
+                "package acme:shapes@0.1.0;\ninterface old { f: func(); }",
+            ),
+            files[0],
+        ];
+        let old = made("versions", &versions, "acme:shapes@0.1").unwrap();
+        assert_eq!(old.items[0].signature, "use acme:shapes/Old@0.1");
         // That a file is generated says nothing of the package in it.
         assert_eq!(super::api("squire:net", &wit()).unwrap().about, "");
     }
@@ -656,5 +669,31 @@ record Paint { red: U8, in: U8 }
         ] {
             assert_eq!(made("names", &files, name).unwrap_err(), want);
         }
+    }
+
+    #[test]
+    fn what_the_checker_refuses_is_not_shown() {
+        for (test, inside) in [
+            ("built-in", "record int { a: u8 } open: func() -> int;"),
+            (
+                "twice",
+                "resource pen { constructor(); new: static func() -> pen; }",
+            ),
+            ("default", "/// @default b = 3\nf: func(b: string);"),
+        ] {
+            let wit = format!("package acme:web@0.1.0;\ninterface web {{ {inside} }}");
+            let error = made(test, &[("web.wit", &wit)], "acme:web/Web").unwrap_err();
+            assert!(error.starts_with("Squire code cannot use it: "), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_file_can_use_an_interface_whose_name_wit_writes_its_own_way() {
+        let text = "package acme:web@0.1.0;\ninterface HTTP-client { f: func(); }";
+        let api = made("names-own", &[("web.wit", text)], "acme:web/HTTPClient").unwrap();
+        assert_eq!(api.uses, ["use acme:web/HTTPClient"]);
+        let (mut resolve, _) = load_wits(&[&wit()]).unwrap();
+        resolve.push_str("web.wit", text).unwrap();
+        is_what_the_checker_uses(&api, &resolve);
     }
 }

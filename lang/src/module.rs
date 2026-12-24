@@ -777,7 +777,7 @@ impl Descriptor {
 
     /// Whether each function the preamble calls the host for can suspend, by
     /// number.
-    fn host_waits(&self) -> Vec<bool> {
+    pub(crate) fn host_waits(&self) -> Vec<bool> {
         let streams = self.streams.iter().flat_map(|_| StreamCall::ALL);
         let imports = self.imports.iter().map(|f| f.is_async);
         imports.chain(streams.map(StreamCall::waits)).collect()
