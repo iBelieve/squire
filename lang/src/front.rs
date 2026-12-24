@@ -1,5 +1,6 @@
 //! The part of the compiler that is written in Squire (`lang/parser`): its
-//! lexer, its parser, packages and its type checker. This is how the rest, in
+//! lexer, its parser, packages, its type checker, and what writes the module that a
+//! program compiles to. This is how the rest, in
 //! Rust, calls it, and reads what it gives: `lexer.rs` its tokens, `parser.rs`
 //! its syntax tree, `check.rs` what a checked program defines.
 //!
@@ -23,6 +24,9 @@ use host as part;
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{component, component_for_browsers};
 
+/// What [`module`] is given.
+pub use part::wire;
+
 use crate::check::Facts;
 use crate::lexer::{Pos, SyntaxError};
 use std::fmt;
@@ -30,7 +34,7 @@ use std::rc::Rc;
 
 /// The most source text it takes, in bytes: a Squire string holds no more,
 /// nor does a list (of tokens).
-const LONGEST: usize = (1 << 20) - 1;
+pub const LONGEST: usize = (1 << 20) - 1;
 
 /// What it gave for some source: `lang/parser/wire.sq` says how it is
 /// written.
@@ -342,6 +346,11 @@ pub fn parses(text: &str) -> bool {
 /// imports define.
 pub fn program(sources: &Sources, world: &[&str], tests: bool) -> Result<Encoded, Vec<Problem>> {
     part::program(sources, world, tests)
+}
+
+/// The WebAssembly module of `parts` (`lang/parser/module.sq`).
+pub fn module(parts: &wire::Parts) -> Result<Vec<u8>, String> {
+    Ok(part::module(parts)?.concat())
 }
 
 fn fits(source: &str, line: u32) -> Result<(), SyntaxError> {

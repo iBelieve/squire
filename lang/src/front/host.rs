@@ -29,7 +29,7 @@ wasmtime::component::bindgen!({
     path: ["../wit/gen/squire-parser.wit"],
 });
 
-use exports::squire::parser::syntax as wire;
+pub use exports::squire::parser::syntax as wire;
 
 super::from_wire!(wire);
 
@@ -98,6 +98,7 @@ const FILES: &[(&str, &str)] = &[
     ("loans_tests.sq", include_str!("../../parser/loans_tests.sq")),
     ("lookup.sq", include_str!("../../parser/lookup.sq")),
     ("main.sq", include_str!("../../parser/main.sq")),
+    ("module.sq", include_str!("../../parser/module.sq")),
     ("names.sq", include_str!("../../parser/names.sq")),
     ("notes.sq", include_str!("../../parser/notes.sq")),
     ("numbers.sq", include_str!("../../parser/numbers.sq")),
@@ -468,6 +469,11 @@ pub fn program(sources: &Sources, world: &[&str], tests: bool) -> Result<Encoded
     run(|syntax, store| syntax.call_program(store, &sources, &world, tests))
         .map(encoded)
         .map_err(|all| all.into_iter().map(problem).collect())
+}
+
+/// The module of `parts`, in pieces.
+pub fn module(parts: &wire::Parts) -> Result<Vec<Vec<u8>>, String> {
+    run(|syntax, store| syntax.call_module(store, parts))
 }
 
 #[cfg(test)]
