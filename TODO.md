@@ -216,7 +216,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Keep the last known time on the disk, and start from it on a machine without a real-time clock, as Linux does. Until a time server answers, files have no dates and certificates cannot be checked.
 - Correct a clock that is a little off by running it slower or faster for a while, as Linux does. It jumps now, maybe back.
 - Show times in the user's time zone. `ls` shows UTC.
-- Egress: check the labels of the data a program sends. The check has a place for them, but gets none yet.
+- Egress: check the labels of the data a program sends, once there are any. It only checks the host now.
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
 - Tell programs that the machine is about to stop, and give them a short, fixed time to save. `shutdown` and `reboot` cut them off now.
