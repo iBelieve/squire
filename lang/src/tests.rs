@@ -2373,7 +2373,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Eq, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.repeat, List.rev, List.reverse, List.sort_by, Map, Map.at, Map.clear, Map.code, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.search, Map.values, Option, Option.and_then, Option.expect, Option.map, Option.ok_or, Option.unwrap_or, Range.iter, Range.rev, Result, Result.and_then, Result.expect, Result.map, Result.map_err, Result.ok, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
+            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Eq, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.repeat, List.rev, List.reverse, List.sort_by, Map, Map.at, Map.clear, Map.code, Map.contains_key, Map.copy, Map.each_of, Map.entries, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.search, Map.values, Option, Option.and_then, Option.expect, Option.map, Option.ok_or, Option.unwrap_or, Range.iter, Range.rev, Result, Result.and_then, Result.expect, Result.map, Result.map_err, Result.ok, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
         ]
     );
 }
@@ -3694,8 +3694,7 @@ fn resources_drop_when_their_owner_is_done() {
             "fn Pair.drop(self) { print(\"pair\") }",
             "{ let p = Pair { a: File { name: \"a\" }, b: File { name: \"b\" } }; p.b = File { name: \"c\" }; 1 }"
         ]),
-        // The replaced b drops when the statement ends: it may still be lent.
-        ["pair", "closing c", "closing a", "closing b", "1 : Int"]
+        ["closing b", "pair", "closing c", "closing a", "1 : Int"]
     );
     // Enums carry them, and return early drops what the function owns.
     assert_eq!(
@@ -6742,6 +6741,28 @@ fn a_streams_writer_goes_on_across_inputs() {
         out.last().unwrap(),
         "Some(Ok(\"R 2\")) : Option<Result<Str, Str>>"
     );
+}
+
+#[test]
+fn what_a_kept_stream_uses_drops_once_it_is_done() {
+    let out = transcript(&[
+        "resource File { name: Str }",
+        "fn File.drop(self) { print(\"closing {self.name}\") }",
+        "resource Desk { var file: File }",
+        "let desk = Desk { file: File { name: \"a\" } }",
+        "fn Desk.set(self) { self.file = File { name: \"b\" } }",
+        "fn names() -> Stream<Str, Str> { match desk.file { f => { yield f.name; yield \"{f.name} again\" } } }",
+        "let s = names()",
+        "await s.next()",
+        "desk.set()",
+        "1 + 1",
+        "await s.next()",
+        "await s.next()",
+    ]);
+    let closed: Vec<usize> = (0..out.len()).filter(|&i| out[i].contains("closing a")).collect();
+    assert_eq!(closed.len(), 1, "{out:?}");
+    let again = out.iter().position(|line| line.contains("a again")).unwrap();
+    assert!(closed[0] > again, "{out:?}");
 }
 
 #[test]

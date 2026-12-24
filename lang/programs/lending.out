@@ -162,33 +162,33 @@ folder
 drop 4
 drop 1
 drop 2
-0
-1
-drop 100
 drop 10
-a
-1
-2
+0
 drop 100
+1
+a
 drop 101
+1
+drop 100
+2
 b
 folder
 drop 101
 drop 1
 drop 2
-0
-1
-drop 200
-drop 100
-drop 29
 drop 10
+drop 29
+0
+drop 100
+drop 200
+1
 folder
 drop 101
 drop 1
 drop 2
 7
-1
 drop 201
+1
 c
 folder
 drop 301
@@ -206,24 +206,24 @@ folder
 drop 400
 drop 5
 drop 6
-drop 501
-drop 101
-drop 500
-drop 100
-drop 600
-drop 39
 drop 10
-drop 500
-drop 100
+drop 39
 drop 600
-drop 102
+drop 100
+drop 500
+drop 101
+drop 501
 drop 502
+drop 102
+drop 600
+drop 100
+drop 500
 3 1
 z
-drop 700
-drop 100
-drop 501
 drop 101
+drop 501
+drop 100
+drop 700
 y
 folder
 drop 101
@@ -241,12 +241,12 @@ folder
 drop 800
 drop 1
 drop 2
-drop 901
-drop 900
 drop 10
-Some(2)
 drop 900
 drop 901
+Some(2)
+drop 901
+drop 900
 None
 w
 folder
