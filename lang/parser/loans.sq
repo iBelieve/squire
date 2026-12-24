@@ -92,10 +92,12 @@ pub fn Checker.note_loan(self, expr: Expr) {
 /// What a note said of loans.
 pub record LoanNote { note: Note, is_lent: Bool, borrows: Bool, lent_from: Option<List<Place>> }
 
-/// Before an expression is checked on trial: what its note says then is not true of the code
-/// that runs, so `restore_loan_notes` takes it back.
+/// Before an expression is checked. If that is on trial, as code that is only lent what a type
+/// parameter stands for, `restore_loan_notes` takes back what the note says then: code that is
+/// given it for good is the same, and where it is lent, the type argument says so (`Ty::Lent`
+/// in the compiler). Other trials find out what is lent if the type parameter is a resource.
 pub fn Checker.keep_loan_note(self, note: Note) {
-    if self.is_trial {
+    if self.is_trial && self.is_param_lent {
         self.loan_notes.push(LoanNote { note, is_lent: note.is_lent, borrows: note.borrows, lent_from: note.lent_from })
     }
 }

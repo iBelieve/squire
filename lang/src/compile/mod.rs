@@ -300,6 +300,11 @@ pub fn world_module(
             ("[subtask-drop]", rt::func::subtask_drop),
             ("[context-get-0]", rt::func::context_get),
             ("[context-set-0]", rt::func::context_set),
+            ("[future-new-unit]bell", rt::func::future_new),
+            ("[async-lower][future-read-unit]bell", rt::func::future_read),
+            ("[async-lower][future-write-unit]bell", rt::func::future_write),
+            ("[future-drop-readable-unit]bell", rt::func::future_drop_read),
+            ("[future-drop-writable-unit]bell", rt::func::future_drop_write),
         ] {
             c.m.import(func, "$root", name);
         }

@@ -228,6 +228,7 @@ impl Session {
             out.append(&mut self.interp.output.borrow_mut());
             if let Err(e) = shown {
                 out.push(as_error(e));
+                self.interp.free_locks();
                 // Resources the failed input put in globals go with it.
                 let doomed: Vec<Value> = self
                     .interp
