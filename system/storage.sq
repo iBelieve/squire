@@ -219,7 +219,7 @@ interface Zones {
 interface Volumes {
     record VolumeInfo {
         /// What it is called, the same for as long as the disk's partitions
-        /// are: "fat2", for the second partition.
+        /// are: "fat1.2", for the second partition of the first disk.
         id: Str,
         /// The name that its users gave it; "" if none did.
         name: Str,

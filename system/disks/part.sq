@@ -1,22 +1,32 @@
 // Which partition of a disk is Squire's.
-use disk/{Disk, Part, Partition, SECTOR, SQUIRE, crc32, partitions}
+use disk/{Disk, NO_TABLE, Part, Partition, SECTOR, SQUIRE, crc32, partitions}
 
-/// The partition of `disk` that is Squire's own. The others can be
-/// somebody's files, so this is one that says it is Squire's, never one that
-/// only looks unused, and an error if there is none or there are two.
-pub fn squire_part<D: Disk>(disk: D) -> Result<Part<D>, Str> {
+/// The partition of `disk` that is Squire's own, if it has one. The others can
+/// be somebody's files, so this is one that says it is Squire's, never one that
+/// only looks unused, and an error if there are two.
+pub fn squire_part<D: Disk>(disk: D) -> Result<Option<Part<D>>, Str> {
     let squire = partitions(disk)?.iter().filter(fn(one) { one.kind == .Gpt(SQUIRE) }).to_list()
     match squire.len() {
-        0 => Err("the disk has no partition for Squire's files"),
-        1 => Ok(Part(disk, squire[0])),
+        0 => Ok(None),
+        1 => Ok(Some(Part(disk, squire[0]))),
         _ => Err("the disk has {squire.len()} partitions for Squire's files, and only one can be used"),
     }
 }
 
+/// All of `disk` as one partition with the number 0, which no table has.
+pub fn whole_disk<D: Disk>(disk: D) -> Result<Partition, Str> {
+    Ok(Partition { number: 0, start: 0, sectors: disk.sectors()?, kind: .Mbr(0), name: "" })
+}
+
 /// The partitions of `disk` that others than the store can have: none of
-/// Squire's, nor what an MBR has the logical ones in, which are listed too.
+/// Squire's, nor what an MBR has the logical ones in, which are listed too. A
+/// disk without a table is one as a whole.
 pub fn other_partitions<D: Disk>(disk: D) -> Result<List<Partition>, Str> {
-    Ok(partitions(disk)?.iter().filter(fn(one) {
+    let all = match partitions(disk) {
+        Err(why) if why == NO_TABLE => return Ok([whole_disk(disk)?]),
+        all => all?,
+    }
+    Ok(all.iter().filter(fn(one) {
         match one.kind {
             .Gpt(kind) => kind != SQUIRE,
             .Mbr(0x05 | 0x0f | 0x85) => false,
@@ -75,18 +85,26 @@ pub fn example(count: Int) -> Bytes {
 }
 
 test "Squire's partition is found by its kind" {
-    assert_eq(squire_part(Small { first: example(1) })?.sectors()?, 100)
+    match squire_part(Small { first: example(1) })? {
+        Some(part) => assert_eq(part.sectors()?, 100),
+        None => assert(false, "it has one"),
+    }
 }
 
 test "without exactly one, the disk is left alone" {
+    assert(squire_part(Small { first: example(0) })? is None, "it has only other files")
     for (first, why) in [
-        (example(0), "the disk has no partition for Squire's files"),
         (example(2), "the disk has 2 partitions for Squire's files, and only one can be used"),
-        (bytes(3 * SECTOR), "the disk has no partition table"),
+        (bytes(3 * SECTOR), NO_TABLE),
     ] {
-        match squire_part(Small { first: first }) {
+        match squire_part(Small { first }) {
             Ok(_) => assert(false, why),
             Err(e) => assert_eq(e, why),
         }
     }
+}
+
+test "a disk without a table is one for others" {
+    let all = other_partitions(Small { first: bytes(3 * SECTOR) })?
+    assert_eq(all.iter().map(fn(one) { (one.number, one.start, one.sectors) }).to_list(), [(0, 0, 1000)])
 }

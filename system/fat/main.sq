@@ -11,28 +11,28 @@
 // nothing to close.
 use squire:block/Partitions
 use squire:clock/WallClock
-use @/volumes/{Mounted, Place, is_for_fat, mount}
+use @/volumes/{Mounted, Place, Slice, is_for_fat, mount}
 use @/files/{read_whole, save_all, save_stream, streamed}
 use fat/Entry as FatEntry
 
-/// The volumes that could be read, by partition.
-var mounted: Map<Int, Mounted> = Map()
+/// The volumes that could be read.
+var mounted: Map<Slice, Mounted> = Map()
 
-/// The volume on the partition `number`.
-fn volume(number: Int) -> Result<Mounted, Str> {
-    if let Some(found) = mounted.get(number) {
+/// The volume on `part`.
+fn volume(part: Slice) -> Result<Mounted, Str> {
+    if let Some(found) = mounted.get(part) {
         return Ok(found)
     }
-    let found = mount(number)?
-    mounted.insert(number, found)
+    let found = mount(part)?
+    mounted.insert(part, found)
     Ok(found)
 }
 
 /// The volume that `place` is on, to change it.
 fn to_change(place: Place) -> Result<Mounted, Str> {
-    let found = volume(place.number)?
+    let found = volume(place.on)?
     if let Some(why) = found.read_only {
-        return Err("{place.volume()} can only be read: {why}")
+        return Err("{place.on.id()} can only be read: {why}")
     }
     found.volume.set_time(int(WallClock.now()))
     Ok(found)
@@ -42,25 +42,30 @@ provide squire:storage/Volumes {
     fn list() -> Result<List<VolumeInfo>, Str> {
         var all = []
         for one in Partitions.list()? {
-            if is_for_fat(one.kind) {
-                let (name, state) = match volume(int(one.number)) {
-                    Ok(found) => (found.name, match found.read_only {
-                        None => VolumeState.Ready,
-                        Some(why) => VolumeState.ReadOnly { why },
-                    }),
-                    Err(why) => (one.name, VolumeState.Unreadable { why }),
-                }
-                all.push(VolumeInfo { id: "fat{one.number}", name, size: one.sectors * 512, state })
+            if !is_for_fat(one.kind) {
+                continue
             }
+            let part = Slice { disk: one.disk, number: one.number }
+            let (name, state) = match volume(part) {
+                Ok(found) => (found.name, match found.read_only {
+                    None => VolumeState.Ready,
+                    Some(why) => VolumeState.ReadOnly { why },
+                }),
+                // Nothing says that a whole disk is for FAT.
+                Err(_) if one.number == 0 => { continue }
+                Err(why) => (one.name, VolumeState.Unreadable { why }),
+            }
+            all.push(VolumeInfo { id: part.id(), name, size: one.sectors * 512, state })
         }
         Ok(all)
     }
 
     fn open(id: Str) -> Result<Folder, Str> {
         for one in Partitions.list()? {
-            if is_for_fat(one.kind) && id == "fat{one.number}" {
-                let _ = volume(int(one.number))?
-                return Ok(Folder { place: Place { number: int(one.number), path: "" } })
+            let on = Slice { disk: one.disk, number: one.number }
+            if is_for_fat(one.kind) && id == on.id() {
+                let _ = volume(on)?
+                return Ok(Folder { place: Place { on, path: "" } })
             }
         }
         Err("there is no volume {id}")
@@ -82,14 +87,14 @@ provide squire:storage/Files {
     fn Folder.name(self) -> Result<Str, Str> { Ok(self.place.name()) }
 
     fn Folder.entries(self) -> Result<List<Entry>, Str> {
-        let on = volume(self.place.number)?.volume
+        let on = volume(self.place.on)?.volume
         let entries = on.list(self.place.folder(on)?)?.sort_by(fn(entry) { entry.name })
         Ok(entries.iter().map(fn(entry) { listed(entry) }).to_list())
     }
 
     fn Folder.open_folder(self, path: Str) -> Result<Folder, Str> {
         let place = self.place.join(path)?
-        let _ = place.folder(volume(place.number)?.volume)?
+        let _ = place.folder(volume(place.on)?.volume)?
         Ok(Folder { place })
     }
 
@@ -101,15 +106,15 @@ provide squire:storage/Files {
 
     fn Folder.open_file(self, path: Str, create: Bool) -> Result<File, Str> {
         let place = self.place.join(path)?
-        if create && volume(place.number)?.volume.find(place.path)? is None {
+        if create && volume(place.on)?.volume.find(place.path)? is None {
             to_change(place)?.volume.save(place.path, bytes(0))?
         }
-        let _ = place.file(volume(place.number)?.volume)?
+        let _ = place.file(volume(place.on)?.volume)?
         Ok(File { place })
     }
 
     fn Folder.open_unversioned(self, _path: Str, _create: Bool) -> Result<UnversionedFile, Str> {
-        Err("{self.place.volume()} has no files that change in place")
+        Err("{self.place.on.id()} has no files that change in place")
     }
 
     fn Folder.remove(self, path: Str) -> Result<Nil, Str> {
@@ -144,7 +149,7 @@ provide squire:storage/Files {
     fn Folder.deleted(self) -> Result<List<Deleted>, Str> { Ok([]) }
 
     fn Folder.restore(self, _path: Str) -> Result<File, Str> {
-        Err("{self.place.volume()} does not keep what was deleted")
+        Err("{self.place.on.id()} does not keep what was deleted")
     }
 
     resource File { place: Place }
@@ -152,12 +157,12 @@ provide squire:storage/Files {
     fn File.name(self) -> Result<Str, Str> { Ok(self.place.name()) }
 
     fn File.read(self) -> Result<Stream<Bytes, Str>, Str> {
-        let on = volume(self.place.number)?.volume
+        let on = volume(self.place.on)?.volume
         Ok(streamed(on, self.place, self.place.file(on)?))
     }
 
     fn File.read_all(self) -> Result<Bytes, Str> {
-        let on = volume(self.place.number)?.volume
+        let on = volume(self.place.on)?.volume
         read_whole(on, self.place.file(on)?)
     }
 
@@ -205,7 +210,7 @@ fake WallClock {
     fn now() -> U64 { 1_800_000_000 }
 }
 
-fn stick() -> Result<Folder, Str> { Volumes.open("fat2") }
+fn stick() -> Result<Folder, Str> { Volumes.open("fat1.2") }
 
 fn sent(own parts: List<Str>) -> Stream<Bytes, Str> {
     for part in parts {
@@ -227,13 +232,19 @@ fn names(folder: Folder) -> Result<List<Str>, Str> {
 
 test "the partitions that could have FAT are listed" {
     let volumes = Volumes.list()?
-    assert_eq(volumes.iter().map(fn(one) { (one.id, one.name) }).to_list(), [("fat2", "STICK"), ("fat3", "")])
+    assert_eq(volumes.iter().map(fn(one) { (one.id, one.name) }).to_list(), [("fat1.2", "STICK"), ("fat1.3", ""), ("fat2", "STICK")])
     assert_eq(volumes[0].state, .Ready)
     assert(volumes[1].state is .Unreadable { .. }, "there is nothing on it")
     assert_eq(volumes[0].size, 407 * 512)
-    for id in ["fat5", "fat3", "fat02", "store", ""] {
+    for id in ["fat1.5", "fat1.3", "fat1", "fat3", "fat1.02", "store", ""] {
         assert(Volumes.open(id) is Err(_), id)
     }
+}
+
+test "each volume has its own files" {
+    drop(stick()?.create_folder("docs")?)
+    assert_eq(names(Volumes.open("fat2")?)?, [])
+    assert_eq(names(stick()?)?, ["docs"])
 }
 
 test "a disk that refuses writes can be read" {
@@ -241,14 +252,14 @@ test "a disk that refuses writes can be read" {
     assert_eq(Volumes.list()?[0].state, .ReadOnly { why: "the disk refuses writes" })
     let top = stick()?
     assert_eq(names(top)?, [])
-    assert_eq(top.remove("a"), Err("fat2 can only be read: the disk refuses writes"))
+    assert_eq(top.remove("a"), Err("fat1.2 can only be read: the disk refuses writes"))
     assert(top.open_file("a", create: true) is Err(_), "it made a file")
 }
 
 test "a volume that was not closed can be read" {
     var first = Partitions.formatted(0)
     first[37] = 1
-    Partitions.write(u32(2), u64(0), first)?
+    Partitions.write(disk: u32(1), number: u32(2), u64(0), first)?
     assert(Volumes.list()?[0].state is .ReadOnly { .. }, "it has to be checked first")
     assert_eq(names(stick()?)?, [])
 }
@@ -256,7 +267,7 @@ test "a volume that was not closed can be read" {
 test "files and folders are kept" {
     let top = stick()?
     let docs = top.create_folder("docs")?
-    assert_eq((top.name()?, docs.name()?), ("fat2", "docs"))
+    assert_eq((top.name()?, docs.name()?), ("fat1.2", "docs"))
     let note = docs.open_file("note.txt", create: true)?
     assert_eq((note.name()?, note.read_all()?), ("note.txt", bytes("")))
     assert_eq(note.write_all(bytes("hello"))?, 0)

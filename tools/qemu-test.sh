@@ -453,13 +453,18 @@ shell_typist() {
     # The FAT volume on the disk: a file from mtools, and the large file,
     # copied there and back, which still has its hash.
     printf 'volumes\r'
-    wait_for_match "^fat2: +STICK +[0-9]+ bytes\$" || return 0
-    printf 'cat fat2:from-host.txt\r'
+    wait_for_match "^fat2\.2: +STICK +[0-9]+ bytes\$" || return 0
+    wait_for_match "^fat1: +WHOLE +[0-9]+ bytes\$" || return 0
+    printf 'cat fat2.2:from-host.txt\r'
     wait_for_line "hello from mtools" || return 0
-    printf 'mkdir "fat2:A long name"\r'
-    printf 'cp numbers.txt "fat2:A long name/"\r'
+    # And a disk that is all one volume.
+    printf 'cp fat2.2:from-host.txt fat1:\r'
+    printf 'cat fat1:from-host.txt\r'
+    wait_for_line "hello from mtools" 2 || return 0
+    printf 'mkdir "fat2.2:A long name"\r'
+    printf 'cp numbers.txt "fat2.2:A long name/"\r'
     wait_for_line "copied to numbers.txt" || return 0
-    printf 'cd "fat2:A long name"\r'
+    printf 'cd "fat2.2:A long name"\r'
     printf 'write note.txt from Squire\r'
     wait_for_line "saved note.txt" || return 0
     printf 'ls\r'
@@ -467,11 +472,11 @@ shell_typist() {
     printf 'cp numbers.txt user:back.txt\r'
     wait_for_line "saved user:back.txt version 1" || return 0
     printf 'zone user\r'
-    printf 'cp apps fat2:\r'
-    wait_for_line "copied 3 files to fat2:apps" || return 0
-    printf 'cp "fat2:A long name" fat2:apps/\r'
+    printf 'cp apps fat2.2:\r'
+    wait_for_line "copied 3 files to fat2.2:apps" || return 0
+    printf 'cp "fat2.2:A long name" fat2.2:apps/\r'
     wait_for_line "copied 2 files to A long name" || return 0
-    printf 'mv "fat2:apps/A long name" moved\r'
+    printf 'mv "fat2.2:apps/A long name" moved\r'
     printf 'cat moved/note.txt\r'
     wait_for_line "from Squire" || return 0
     printf 'versions back.txt\r'
@@ -623,7 +628,8 @@ disk_tool() {
 volume_mib=16
 
 # Give $disk a second partition, with a FAT volume called STICK that has a
-# file on it. It comes after all else on the disk.
+# file on it. It comes after all else on the disk. And make $disk.whole, a disk
+# that is one FAT volume, WHOLE.
 add_volume() {
     local sfdisk mkfs volume="$log.fat"
     sfdisk=$(disk_tool sfdisk util-linux)
@@ -637,13 +643,16 @@ add_volume() {
         "$sfdisk" --quiet --append "$disk"
     rm -f "$volume"
     truncate -s "${volume_mib}M" "$volume"
+    # Another disk that is all one FAT volume.
+    cp --sparse=always "$volume" "$disk.whole"
+    "$mkfs" -n WHOLE "$disk.whole" >/dev/null
     "$mkfs" -n STICK "$volume" >/dev/null
     echo "hello from mtools" | mcopy -i "$volume" - ::from-host.txt
     dd if="$volume" of="$disk" bs=1048576 seek="$((volume_at >> 20))" conv=notrunc status=none
     rm -f "$volume"
 }
 
-# The FAT volume on $disk is in order, and has what the shell saved on it.
+# The FAT volumes on $disk and $disk.whole are in order, and have what the shell saved on them.
 check_volume() {
     local fsck volume="$log.fat"
     fsck=$(disk_tool fsck.fat dosfstools)
@@ -656,6 +665,12 @@ check_volume() {
         fail "mtools read another numbers.txt than the shell copied to the volume"
     [[ "$(mcopy -i "$volume" "::A long name/note.txt" -)" == "from Squire" ]] ||
         fail "mtools did not find the shell's note.txt on the volume"
+    "$fsck" -n "$disk.whole" >"$log.fsck" 2>&1 || {
+        sed 's/^/  ! /' "$log.fsck"
+        fail "fsck.fat found the volume on a disk of its own damaged"
+    }
+    [[ "$(mcopy -i "$disk.whole" ::from-host.txt -)" == "hello from mtools" ]] ||
+        fail "mtools did not find the file that the shell copied to a disk of its own"
     rm -f "$log.fsck" "$volume"
 }
 
@@ -703,11 +718,14 @@ expected_boot=(
     "wasm: virtio-blk ("
     # The block driver, written in Squire, sets its device up as it starts,
     # as the entropy driver below does.
-    "[virtio-blk] virtio-blk driver ready: 275 MiB"
+    "[virtio-blk] virtio-blk driver ready: 16 MiB"
     "[init] started virtio-blk (restarts if it traps): console <- kernel, device <- kernel virtio-blk"
-    # What finds Squire's partition on the disk, for the store.
+    # Another one for the second disk, which has Squire's files.
+    "[virtio-blk-2] virtio-blk driver ready: 275 MiB"
+    "[init] started virtio-blk-2 (restarts if it traps): console <- kernel, device <- kernel virtio-blk-2"
+    # What finds Squire's partition on the disks, for the store.
     "wasm: disks ("
-    "[init] started disks (restarts if it traps): block-device <- virtio-blk"
+    "[init] started disks (restarts if it traps): console <- kernel, driver <- each of virtio-blk"
     "wasm: store ("
     "[init] started store (restarts if it traps): block-device <- disks, console <- kernel, wall-clock <- kernel"
     "wasm: keeping compiled components on disk, through store"
@@ -1134,7 +1152,8 @@ first_boot() {
     add_volume
     boot "test-exit-after=$seconds $options-- $graphs" "${machine}_typist" \
         -device virtio-rng-device -device virtio-rng-device -device virtio-rng-device \
-        -netdev "user,id=testnet$testnet" -device "virtio-net-device,netdev=testnet"
+        -netdev "user,id=testnet$testnet" -device "virtio-net-device,netdev=testnet" \
+        -drive "file=$disk.whole,if=none,format=raw,id=whole" -device "virtio-blk-device,drive=whole"
     check_disk
     expect_in_order "${expected_boot[@]}" "$@" \
         "power button: powering off once compiled code is saved" "ran " "test run complete"
@@ -1405,7 +1424,7 @@ bare_machine() {
     serial=$(tr -d '\r' <"$log")
     for want in \
         "[init] left out virtio-blk: the machine has no virtio-blk" \
-        "[init] left out disks: it needs squire:block/block-device@0.1.0: virtio-blk is not there: the machine has no virtio-blk" \
+        "[init] started disks (restarts if it traps): console <- kernel, driver <- each of virtio-blk" \
         "[init] started store (restarts if it traps): block-device <- disks, console <- kernel, wall-clock <- kernel" \
         "[init] left out virtio-net: the machine has no virtio-net" \
         "[init] terminal-shell-egress finished" \
@@ -1445,7 +1464,7 @@ rm -rf "$results"
 
 cat <<'PASS'
 PASS: on four machines at once, the kernel booted, with init and the services precompiled in the boot image.
-- shell: two TypeScript apps shared one engine; the shell ran commands, Squire code, and programs from the disk, and carried on after its serial driver trapped; it copied files to a FAT volume and back; e2fsck, fsck.fat and mtools found the disk whole, and a second boot compiled nothing and found the saved file.
+- shell: two TypeScript apps shared one engine; the shell ran commands, Squire code, and programs from the disk, and carried on after its serial driver trapped; it copied files to FAT volumes on two disks and back; e2fsck, fsck.fat and mtools found the disk whole, and a second boot compiled nothing and found the saved file.
 - demos: ping called pong over both kinds of link, and two endless spinners made progress while the shell answered.
 - tests: a rogue driver was refused, a page came over TLS, GC programs ran, a service took calls while others waited, OpenSSH logged in and ran programs, and traps in Winch's and Cranelift's code reached Wasmtime.
 - bare: with no network card and no disk, the shell started, said what was missing, restarted the machine and powered it off.

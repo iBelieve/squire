@@ -45,7 +45,8 @@
 //!
 //! An import that takes every provider (`use every`) is linked to all that
 //! step 2, or else step 3, finds, which can be none. So are the interfaces
-//! that it has types from, if its providers export them.
+//! that it has types from, if its providers export them. A driver among them
+//! gets an instance for each device of its kind that the machine has.
 //!
 //! What a service is given, or allowed, is also for the instances of per-app
 //! components that work for it: they serve nobody else.
@@ -535,6 +536,8 @@ struct Instance<'a> {
     /// Its component's path.
     component: &'a str,
     restart: bool,
+    /// Whether it is there for each device of its kind.
+    each_device: bool,
     keep_compiled: bool,
     /// What it is linked to: each interface, and who provides it, as the
     /// graph writes that.
@@ -578,6 +581,9 @@ fn written(instances: &[Instance]) -> String {
         line(format!("    component: {}", quoted(instance.component)));
         if instance.restart {
             line("    restart: true".into());
+        }
+        if instance.each_device {
+            line("    each_device: true".into());
         }
         if instance.keep_compiled {
             line("    keep_compiled: true".into());
@@ -825,6 +831,7 @@ impl<'a> Linker<'a> {
             // One that was run is not: it would come back without running,
             // or without its configuration.
             restart: !self.started.contains(&place) && allow.is_empty(),
+            each_device: false,
             keep_compiled: false,
             links,
             run,
@@ -892,8 +899,11 @@ impl<'a> Linker<'a> {
 
         if let Some(interface) = interface.strip_prefix(EVERY) {
             let each = self.each(place, interface);
-            let each = self.started(place, interface, &each, user)?;
-            return Ok(Some(every(&each)));
+            let names = self.started(place, interface, &each, user)?;
+            for (provider, name) in each.iter().zip(&names) {
+                self.named(name).each_device = self.has_device(*provider);
+            }
+            return Ok(Some(every(&names)));
         }
         // What another import has types from comes with it, from whoever
         // provides that.
@@ -963,6 +973,12 @@ impl<'a> Linker<'a> {
             None if import.optional => nothing(),
             None => bail!("no service in the image provides {interface}"),
         }
+    }
+
+    /// Whether the component at `place` is the driver of a device.
+    fn has_device(&self, place: Place) -> bool {
+        let mut imports = self.component(place).imports.iter();
+        imports.any(|i| [DEVICE, VIRTIO_DEVICE].contains(&i.interface.as_str()))
     }
 
     /// The components of the same service that the one at `place`, which is no
@@ -1352,7 +1368,7 @@ instance shell {
                 component("shell/shell", &[&block], &["run"]),
                 component("shell/disks", &[&block], &[BLOCK]),
                 component("shell/drivers/card", &[], &[BLOCK]),
-                component("shell/drivers/stick", &[], &[BLOCK]),
+                component("shell/drivers/stick", &[DISK], &[BLOCK]),
             ],
         );
         let graph = graph(&[drivers, system("fat", open)], "start shell").unwrap();
@@ -1364,6 +1380,11 @@ instance shell {
                 r#"    link "block-device" { from: .Every(["disks"]) }"#,
             ]
         );
+        // The machine can have more than one of the device.
+        let each = graph.lines().filter(|line| line.contains("each_device"));
+        assert_eq!(each.count(), 1);
+        let (_, stick) = graph.split_once("instance stick {\n").unwrap();
+        assert!(stick.starts_with("    component: \"services/shell/drivers/stick.wasm\"\n    restart: true\n    each_device: true\n"), "{stick}");
     }
 
     /// The interfaces that come with the types of `use every`: they have to be

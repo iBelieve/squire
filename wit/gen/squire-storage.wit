@@ -204,7 +204,7 @@ interface volumes {
 
   record volume-info {
     /// What it is called, the same for as long as the disk's partitions
-    /// are: "fat2", for the second partition.
+    /// are: "fat1.2", for the second partition of the first disk.
     id: string,
     /// The name that its users gave it; "" if none did.
     name: string,
