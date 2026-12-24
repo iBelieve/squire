@@ -199,6 +199,9 @@ impl Session {
                     Some(true)
                 }
                 ConnectionState::PeerClosed => {
+                    if !self.is_open {
+                        return Err("the server ended TLS during the handshake".into());
+                    }
                     self.peer_closed = true;
                     Some(false)
                 }

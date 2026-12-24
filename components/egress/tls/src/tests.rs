@@ -1,6 +1,7 @@
-//! The TLS client and its crypto provider against a rustls server, in memory, with test certificates (`src/testdata`: a root, an RSA key,
-//! that signed a P-256 certificate for `squire.test`). The test key signs
-//! for the test server here and nowhere else.
+//! The TLS client and its crypto provider against a rustls server, in memory,
+//! with test certificates (`src/testdata`: a root, an RSA key, that signed a
+//! P-256 certificate for `squire.test`). The test key signs for the test
+//! server here and nowhere else.
 
 use crate::crypto;
 use crate::session::{Session, config};
@@ -283,11 +284,30 @@ fn signatures_check_out_and_tampered_ones_do_not() {
 
 #[test]
 fn random_bytes_are_given_out_once() {
-    crate::RANDOM.set((0..8).collect());
+    crate::add_random(&[0, 1]);
+    crate::add_random(&[2, 3, 4, 5, 6, 7]);
     let mut taken = [0; 5];
     crate::random(&mut taken).unwrap();
     assert_eq!(taken, [3, 4, 5, 6, 7]);
     assert!(crate::random(&mut taken).is_err());
     crate::random(&mut taken[..3]).unwrap();
     assert_eq!(taken[..3], [0, 1, 2]);
+    crate::add_random(&[1; crate::MAX_RANDOM + 1]);
+    crate::random(&mut [0; crate::MAX_RANDOM]).unwrap();
+    assert!(crate::random(&mut [0]).is_err());
+}
+
+#[test]
+fn a_server_that_ends_tls_at_once_is_an_error() {
+    let mut client = Session::start(config(roots(), NOW, random).unwrap(), "squire.test".into()).unwrap();
+    let mut server = server(crypto::provider(random));
+    server.read_tls(&mut &client.outgoing()[..]).unwrap();
+    server.process_new_packets().unwrap();
+    server.send_close_notify();
+    let mut answer = Vec::new();
+    while server.wants_write() {
+        server.write_tls(&mut answer).unwrap();
+    }
+    let error = client.take_in(&answer).unwrap_err();
+    assert_eq!(error, "the server ended TLS during the handshake");
 }

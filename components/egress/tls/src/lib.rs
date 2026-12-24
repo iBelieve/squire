@@ -40,8 +40,20 @@ thread_local! {
     static RANDOM: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Random bytes, each given out once. A session uses far fewer than it
-/// brings.
+/// How many random bytes to keep at most: enough for the second key shares of
+/// more sessions than ever start at once.
+const MAX_RANDOM: usize = 4096;
+
+/// Add `fresh` random bytes to those that are left. A session may still need
+/// some after others started, and uses fewer than it brings.
+fn add_random(fresh: &[u8]) {
+    RANDOM.with_borrow_mut(|random| {
+        random.extend_from_slice(fresh);
+        random.drain(..random.len().saturating_sub(MAX_RANDOM));
+    });
+}
+
+/// Random bytes, each given out once.
 fn random(bytes: &mut [u8]) -> Result<(), GetRandomFailed> {
     RANDOM.with_borrow_mut(|random| {
         let rest = random.len().checked_sub(bytes.len()).ok_or(GetRandomFailed)?;
@@ -68,8 +80,7 @@ impl Guest for Tls {
     }
 
     fn start(host: String, now: u64, random_bytes: Vec<u8>) -> Result<Session, String> {
-        // What sessions before it left over goes.
-        RANDOM.set(random_bytes);
+        add_random(&random_bytes);
         let config = session::config(ROOTS.with_borrow(Clone::clone), now, random)?;
         session::Session::start(config, host).map(|session| Session::new(RefCell::new(session)))
     }
