@@ -1559,6 +1559,23 @@
         (br $next)))
     (call $hash_mix (local.get $h) (i64.extend_i32_u (array.len (local.get $s)))))
 
+  ;; The same for Bytes.
+  (func $hash_buf (param $h i64) (param $b (ref null $buf)) (result i64)
+    (local $i i32) (local $len i32) (local $items (ref null $bytes))
+    (local.set $len (struct.get $buf $len (local.get $b)))
+    (local.set $items (struct.get $buf $items (local.get $b)))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+        (local.set $h
+          (i64.mul
+            (i64.xor (local.get $h)
+              (i64.extend_i32_u (array.get_u $bytes (local.get $items) (local.get $i))))
+            (i64.const 0x100000001b3)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next)))
+    (call $hash_mix (local.get $h) (i64.extend_i32_u (local.get $len))))
+
   ;; `a == b`: the same bytes.
   (func $bytes_eq (param $a (ref null $buf)) (param $b (ref null $buf)) (result i32)
     (local $i i32) (local $len i32)

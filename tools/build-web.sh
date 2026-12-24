@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Build the web REPL (web/): compile the Squire language's component
-# (lang/, the same build the boot image gets, joined with its lexer
-# and parser, which are written in Squire) and the web printer
-# (web/printer/) to WebAssembly, turn each into a component and transpile it with jco into JavaScript and
-# core modules the browser runs, in web/public/lang/ and web/public/printer/.
+# (lang/, the same build the boot image gets, joined with its lexer, parser
+# and checker, which are written in Squire) and the web printer
+# (web/printer/) to WebAssembly, turn each into a component and transpile it
+# with jco into JavaScript and core modules the browser runs, in
+# web/public/lang/ and web/public/printer/.
 # Needs `npm ci` in web/ first.
 #
 #   tools/build-web.sh

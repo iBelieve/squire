@@ -942,7 +942,7 @@ fn Walk.flow(self, expr: Expr, kind: ExprKind, node: Int) -> Things {
             let _ = self.scopes.pop()
             NOTHING
         }
-        .For { name, items, body } => {
+        .For { name, items, body, .. } => {
             self.loop_over(name, items, body, expr, node)
             NOTHING
         }

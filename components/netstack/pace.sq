@@ -57,13 +57,15 @@ pub class Flight {
     var repeats: Int,
     /// While making up for a loss: what was sent up to then.
     var recover: Option<Int>,
+    /// Up to where the limit grows fast after that, if only a probe was lost.
+    var fast_after: Option<Int>,
     invariant mss is 1..=65535 && limit >= mss && fast_until >= mss
 }
 
 pub fn Flight.new(mss: Int) -> Flight
     requires mss is 1..=65535
 {
-    Flight { mss, limit: 10 * mss, fast_until: MAX_FLIGHT, repeats: 0, recover: None }
+    Flight { mss, limit: 10 * mss, fast_until: MAX_FLIGHT, repeats: 0, recover: None, fast_after: None }
 }
 
 /// The peer takes segments of `mss` at most.
@@ -73,6 +75,27 @@ pub fn Flight.set_mss(self, mss: Int)
     self.mss = mss
     self.limit = 10 * mss
     self.fast_until = MAX_FLIGHT
+}
+
+/// Segments have `mss` bytes at most from now on. That others were too large
+/// says nothing of how much the network takes at once, so this stays.
+pub fn Flight.resize(self, mss: Int)
+    requires mss is 1..=65535
+{
+    self.mss = mss
+    self.limit = max(self.limit, mss)
+    self.fast_until = max(self.fast_until, mss)
+}
+
+/// What was lost is made up for, or all of it goes again.
+pub fn Flight.recovered(self) {
+    self.repeats = 0
+    if self.recover is Some(_) {
+        self.recover = None
+        self.limit = self.fast_until
+        self.fast_until = max(self.fast_after.unwrap_or(self.fast_until), self.mss)
+        self.fast_after = None
+    }
 }
 
 /// The peer acknowledged `count` more bytes, all before `place`. Gives
@@ -87,8 +110,7 @@ pub fn Flight.advance(self, count: Int, place: Int) -> Bool
             self.limit = max(self.limit - count, 0) + self.mss
             true
         } else {
-            self.recover = None
-            self.limit = self.fast_until
+            self.recovered()
             false
         }
         None => {
@@ -105,8 +127,9 @@ pub fn Flight.advance(self, count: Int, place: Int) -> Bool
 
 /// The peer acknowledged the same as before, with `under_way` bytes sent, up
 /// to `end`. Gives whether to send the first of them again: the third time
-/// says that it got lost.
-pub fn Flight.repeat(self, under_way: Int, end: Int) -> Bool
+/// says that it got lost. If that was a `probe`, larger than others, it says
+/// nothing of how much the network takes at once.
+pub fn Flight.repeat(self, under_way: Int, end: Int, is_probe: Bool = false) -> Bool
     requires under_way >= 0
 {
     if self.recover is Some(_) {
@@ -118,7 +141,8 @@ pub fn Flight.repeat(self, under_way: Int, end: Int) -> Bool
     if self.repeats < 3 {
         return false
     }
-    self.fast_until = max(under_way / 2, 2 * self.mss)
+    self.fast_after = if is_probe { Some(self.fast_until) } else { None }
+    self.fast_until = if is_probe { max(self.limit, self.mss) } else { max(under_way / 2, 2 * self.mss) }
     self.limit = self.fast_until + 3 * self.mss
     self.recover = Some(end)
     true
@@ -132,6 +156,7 @@ pub fn Flight.time_out(self, under_way: Int)
     self.limit = self.mss
     self.repeats = 0
     self.recover = None
+    self.fast_after = None
 }
 
 /// Nothing was under way for a while: what the network took then says little
@@ -185,4 +210,28 @@ test "without any answer it starts over, and after a rest too" {
     assert_eq(flight.limit, 10_000)
     flight.set_mss(500)
     assert_eq(flight.limit, 5000)
+}
+
+test "another size of segments leaves how much is under way" {
+    let flight = Flight(1000)
+    flight.limit = 50_000
+    flight.resize(500)
+    assert_eq((flight.mss, flight.limit), (500, 50_000))
+    flight.time_out(1000)
+    flight.resize(1400)
+    assert_eq((flight.mss, flight.limit, flight.fast_until), (1400, 1400, 1400))
+    for _ in 0..3 { let _ = flight.repeat(under_way: 10_000, end: 20_000) }
+    flight.resize(1000)
+    // What is lost still has to be made up for.
+    assert_eq((flight.recover, flight.limit), (Some(20_000), 5000 + 3 * 1400))
+    flight.recovered()
+    assert_eq((flight.recover, flight.limit), (None, 5000))
+}
+
+test "a lost probe leaves how fast the limit grows" {
+    let flight = Flight(1000)
+    for _ in 0..3 { let _ = flight.repeat(under_way: 10_000, end: 20_000, is_probe: true) }
+    assert_eq(flight.limit, 13_000)
+    assert(!flight.advance(count: 10_000, place: 20_000), "nothing else is lost")
+    assert_eq((flight.limit, flight.fast_until), (10_000, MAX_FLIGHT))
 }

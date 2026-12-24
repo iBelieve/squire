@@ -4,13 +4,15 @@
 // `Hash` if everything it holds does, so `==` and `hash` always agree, and no type can
 // get them wrong. An object of a class can change and has an identity (`a === b`), so only
 // the class can say when two are equal:
-// `impl Eq for Name { fn eq(self, other: Name) -> Bool { ... } }`. It has no `Hash`. What can change (a list, Bytes, a Map, a Set) has no `Hash`: a Map
-// could not find a key that changed. A record, tuple, list or Option has `Ord` in the same way: its
-// first field, part or item that differs decides (a list that ends there is first), and None comes before Some.
-// An enum whose cases all hold nothing goes by the order it declares them in; for any other
-// enum, only a key can say what comes first. `==` needs `Eq`, `<` and `sort` need
-// `Ord`, and the keys of a `Map` and the items of a `Set` need `Hash`. A type parameter
-// has one if its bounds say so: `fn f<T: Hash>(x: T)`.
+// `impl Eq for Name { fn eq(self, other: Name) -> Bool { ... } }`. It has no `Hash`: a Map
+// could not find a key that changed. A list or Bytes that is a key does not change with
+// other names for it, as the first change of either copies it (lists_handed.sq). A record,
+// tuple, list or Option has `Ord` in the same way: its first field, part or item that
+// differs decides (a list that ends there is first), and None comes before Some. An enum
+// whose cases all hold nothing goes by the order it declares them in; for any other enum,
+// only a key can say what comes first. `==` needs `Eq`, `<` and `sort` need `Ord`, and the
+// keys of a `Map` and the items of a `Set` need `Hash`. A type parameter has one if its
+// bounds say so: `fn f<T: Hash>(x: T)`.
 use @/checker/{Checker, impl_tag}
 use @/known/{Body, ImplInfo, TypeInfo}
 use @/scope/own_name
@@ -126,7 +128,7 @@ fn Search.lacking_named(self, ty: Ty, name: Str, args: List<Ty>) -> Option<(Ty, 
     let info = self.checker.known.types.get(name)?
     let is_hash = self.which == .Hash
     if name == "Map" || name == "Set" {
-        return if is_hash { Some((ty, "a Map or a Set can change, so it cannot be a key")) } else { self.first_lacking(args) }
+        return if is_hash { Some((ty, "a Map or a Set cannot be a key (not yet): use a list of what is in it, in an order that is always the same")) } else { self.first_lacking(args) }
     }
     if info.is_resource {
         return Some((ty, "resources cannot be compared"))
@@ -203,7 +205,6 @@ fn Search.unordered_named(self, name: Str) -> Option<Str> {
 fn unhashed(ty: Ty) -> Option<Str> {
     match ty {
         .Float => Some("Floats cannot be keys: NaN is not even equal to itself"),
-        .List(_) | .Bytes => Some("a list or Bytes can change, so it cannot be a key: use a tuple, or a Str made from it"),
         .U8x16 | .Mask16 => Some("a key is not made of bytes that code works on at once: use a tuple, or a Str"),
         _ => uncompared(ty),
     }
@@ -247,8 +248,9 @@ test "what a type is made of says which traits it has" {
     assert_eq(check(.Eq, .Param(0)), "Self does not implement Eq, as a trait cannot ask for it (not yet): leave this method without a body, and write it in each impl")
     for (which, ty, why) in [
         (Auto.Hash, point, "Point does not implement Hash: it holds a Float, and Floats cannot be keys: NaN is not even equal to itself"),
-        (.Hash, .List(INT), "List<Int> does not implement Hash: a list or Bytes can change, so it cannot be a key: use a tuple, or a Str made from it"),
-        (.Hash, named("Map", [.Str, INT]), "Map<Str, Int> does not implement Hash: a Map or a Set can change, so it cannot be a key"),
+        (.Hash, .List(.Tuple([INT, .Bytes])), ""),
+        (.Hash, .List(point), "List<Point> does not implement Hash: it holds a Float, and Floats cannot be keys: NaN is not even equal to itself"),
+        (.Hash, named("Map", [.Str, INT]), "Map<Str, Int> does not implement Hash: a Map or a Set cannot be a key (not yet): use a list of what is in it, in an order that is always the same"),
         (.Hash, named("Counter", []), "Counter does not implement Hash: an object of a class can change, so it cannot be a key: use a field that names it, like an id"),
         (.Eq, named("Map", [.Str, .Param(1)]), "T does not implement Eq: require it, like <T: Eq>"),
         (.Eq, named("Box", [function([], ret: .Nil)]), "Box<fn()> does not implement Eq: it holds a fn(), and functions cannot be compared"),

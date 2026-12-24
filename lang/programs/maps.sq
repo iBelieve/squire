@@ -306,6 +306,182 @@ check("enum", same([Shape.Nothing] + several.iter().map(fn(i) {
     if i % 2 == 0 { Shape.Dot(Point { x: i % 9, y: i }) } else { Shape.Named("{i}") }
 }).to_list()))
 ---
+// The same for lists and Bytes.
+fn check<K: Hash>(what: Str, keys: List<K>) -> Nil {
+    var m = Map()
+    // Each key's value, or -1 when the map should not have it.
+    var held = keys.iter().map(fn(_k) { -1 }).to_list()
+    // All go in, then some come out or change.
+    var random = 1
+    for step in 0..190 {
+        random = (random * 1103515245 + 12345) % 2147483648
+        let i = if step < keys.len() { step } else { random / 65536 % keys.len() }
+        if step >= keys.len() && random / 1024 % 2 == 0 {
+            let had = m.remove(keys[i])
+            assert(had == (if held[i] < 0 { None } else { Some(held[i]) }), "remove")
+            held[i] = -1
+        } else {
+            m[keys[i]] = step
+            held[i] = step
+        }
+    }
+    for i in 0..keys.len() {
+        assert(m.get(keys[i]).unwrap_or(-1) == held[i], "get {i}")
+        assert(m.contains_key(keys[i]) == (held[i] >= 0), "contains_key {i}")
+    }
+    // The same in another order, so in another tree.
+    var other = Map()
+    for i in keys.iter().enumerate().map(fn(p) { keys.len() - 1 - p.0 }) {
+        if held[i] >= 0 {
+            other[keys[i]] = held[i]
+        }
+    }
+    assert(m == other && other == m && m == m.copy(), "equal")
+    let (key, value) = m.iter().to_list()[0]
+    other[key] = value + 1
+    assert(m != other, "not equal")
+    print(what, keys.len(), m.len(), m.values().sum())
+}
+// (a, b) hashes a, and mixes b into that: these all have one hash.
+fn same<T: Hash>(xs: List<T>) -> List<(T, Int)> {
+    xs.iter().map(fn(x) { (x, x.hash() ^ 5) }).to_list()
+}
+let several = (0..90).iter().to_list()
+check("List", same(several.iter().map(fn(i) { [i % 9].repeat(i / 20) + [i] }).to_list()))
+check("List of lists", same(several.iter().map(fn(i) { [[u8(i % 9)], [u8(i)]] }).to_list()))
+check("Bytes", same(several.iter().map(fn(i) { bytes([u8(i % 9), u8(i)][i % 2..2]) }).to_list()))
+---
+// Lists and Bytes as keys, and in what keys are made of.
+enum Tree { Leaf(Int), Node(List<Tree>), Named { name: Str, parts: List<Tree> } }
+fn tree(i: Int) -> Tree {
+    if i < 3 { Tree.Leaf(i) } else { Tree.Node([tree(i / 3), Tree.Named { name: "{i % 5}", parts: [tree(i % 3)] }]) }
+}
+var m = Map()
+m[[1, 2]] = "a"
+m[[]] = "b"
+m[[1]] = "c"
+m[[1, 2]] = "d"
+print(m, m[[1, 2]], m.get([2, 1]), m.contains_key([]))
+var trees = Map()
+for i in 0..60 {
+    trees[tree(i)] = i
+}
+print(trees.len(), (0..60).iter().all(fn(i) { trees[tree(i)] == i }), trees.get(tree(60)), tree(29))
+let seen = Set.from([bytes([1, 2]), bytes([1]), bytes([1, 2]), bytes(0)].iter())
+print(seen, seen.contains(bytes([1])), seen.contains(bytes([2])))
+print([1, 2].hash(), [[1], [2]].hash(), [[1, 2], []].hash(), [u8(1), 200].hash(), bytes([1, 200]).hash(), bytes(0).hash())
+print(["a", "b"].hash() == ["a", "b"].hash(), tree(29).hash(), [s8(-1)].hash())
+record Point { x: Int, y: Int }
+print(['a', 'é'].hash(), [u64(1), 0xffff_ffff_ffff_ffff].hash(), [Point { x: 1, y: 2 }].hash())
+---
+// A key stays as it went in, whatever the names for its list do then.
+class Holder { var xs: List<Int>, var buf: Bytes }
+record Pair { xs: List<Int>, name: Str }
+fn check<K: Hash, V>(what: Str, m: Map<K, V>, old: List<K>) -> Nil {
+    print(what, m, old.iter().all(fn(k) { m.contains_key(k) }))
+}
+fn run() {
+    var m = Map()
+    var key = [1]
+    m[key] = 1
+    key.push(2)
+    m[key] = 2
+    key[0] = 5
+    m.insert(key, 3)
+    key.push(6)
+    let _ = key.pop()
+    let _ = key.pop_first()
+    check("a var", m, [[1], [1, 2], [5, 2]])
+    let fixed = [7]
+    m.insert(fixed, 4)
+    m[fixed] += 1
+    check("a let", m, [fixed])
+    let h = Holder { xs: [1], buf: bytes([1]) }
+    var held = Map()
+    held[h.xs] = 1
+    h.xs.push(2)
+    held.insert(h.xs, 2)
+    h.xs.push(3)
+    check("a field", held, [[1], [1, 2]])
+    var bufs = Set()
+    bufs.insert(h.buf)
+    h.buf[0] = 9
+    bufs.insert(h.buf)
+    h.buf.push(1)
+    print(bufs, bufs.contains(bytes([1])), bufs.contains(bytes([9])))
+    // Out of the map again.
+    for k in m.keys() {
+        var mine = list(k)
+        mine.push(0)
+        print(mine)
+    }
+    var keys = m.keys().to_list()
+    for i in 0..keys.len() {
+        keys[i].push(0)
+    }
+    check("its keys", m, [[1], [1, 2], [5, 2], [7]])
+    let both = m.iter().to_list()
+    let (first, _) = both[0]
+    var changed = list(first)
+    changed.push(8)
+    print(changed, first)
+    check("its pairs", m, [[1]])
+    // A list in a list, and one in a record or a tuple.
+    var deep = [[1], [2]]
+    var nested = Map()
+    nested[deep] = 1
+    deep[0].push(3)
+    nested[deep] = 2
+    deep[1][0] = 4
+    check("nested", nested, [[[1], [2]], [[1, 3], [2]]])
+    var xs = [1]
+    var records = Map()
+    records[Pair { xs: list(xs), name: "a" }] = 1
+    records[Pair { xs: list(xs), name: "b" }] = 2
+    xs.push(2)
+    check("a record", records, [Pair { xs: [1], name: "a" }, Pair { xs: [1], name: "b" }])
+    var tuples = Set.from([(list(xs), 1)].iter())
+    xs.push(3)
+    tuples.insert((list(xs), 1))
+    xs.push(4)
+    print(tuples, tuples.contains(([1, 2], 1)), tuples.contains(([1, 2, 3], 1)))
+}
+run()
+// What is worked out after the key can change it.
+var late = [1]
+var lates = Map()
+fn grow() -> Int { late.push(9); late.len() }
+lates[late] = grow()
+lates[late] = { late.push(5); 0 }
+check("late", lates, [[1], [1, 9]])
+// The same for a global.
+var key = [1]
+var m = Map()
+m[key] = 1
+key.push(2)
+m.insert(key, 2)
+key[0] = 5
+check("a global", m, [[1], [1, 2]])
+// A copy of the map, and one that outgrows its first table.
+var copy = m.copy()
+var next = [100]
+for i in 0..40 {
+    copy[next] = i
+    next.push(i)
+    next[0] += 1
+}
+let _ = copy.remove([1])
+print(m.len(), copy.len(), copy.get([102, 0, 1]), copy.get(next), m.contains_key([1]))
+// A function that keeps what it is lent.
+fn count(words: List<List<Str>>) -> Map<List<Str>, Int> {
+    var out = Map()
+    for w in words {
+        out.insert(w, out.get(w).unwrap_or(0) + 1)
+    }
+    out
+}
+print(count([["a"], ["b", "c"], ["a"]]))
+---
 // Enums whose cases hold nothing: in the order of the declaration. And
 // Options: None first, then by what they hold.
 enum Level { Low, High, Urgent, Custom }

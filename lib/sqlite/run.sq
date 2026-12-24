@@ -623,7 +623,6 @@ fn merge(a: List<Entry>, b: List<Entry>, how: Compound, order: List<Direction>) 
     var j = 0
     while i < a.len() || j < b.len() {
         let side = if i == a.len() { 1 } else if j == b.len() { -1 } else { order_of(a: a[i], b: b[j], order) }
-        let _is_left = side < 0 || side == 0 && (how == .All || how == .Intersect)
         let is_given = match how {
             .All => true,
             .Union => side != 0,
