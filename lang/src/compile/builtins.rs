@@ -1,6 +1,6 @@
 //! How each built-in compiles: the `compile` of its entry in
-//! [`crate::builtins::BUILTINS`], beside its type rule and how the
-//! interpreter runs it, so that a built-in cannot be added to one and not
+//! [`crate::builtins::BUILTINS`], beside how the interpreter
+//! runs it, so that a built-in cannot be added to one and not
 //! the other.
 //!
 //! Each takes the call's argument types and result type, with the

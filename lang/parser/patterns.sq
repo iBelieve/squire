@@ -1,6 +1,7 @@
 // Patterns: whether they can match, and the names that they bind.
 use @/checker/Checker
 use @/literals/{quoted, quoted_char}
+use @/own/Lent
 use @/records/{left_out, no_field}
 use @/scope/Local
 use @/tree/{Expr, FieldPattern, Maker, Pattern}
@@ -79,7 +80,7 @@ pub fn Checker.start_match(self, pattern: Pattern, at: Pos, subject: Expr, looke
     self.open_scope()
     let place = if looked.is_lent && self.is_affine(looked.ty) { subject.place() } else { None }
     if let Some(lent) = place {
-        self.lent_places.push((lent, what))
+        self.lent_places.push((Lent { place: lent, ty: looked.ty, is_whole: false }, what))
     }
     self.pattern(pattern, looked.ty)?
     self.have_parts(self.scopes[self.scopes.len() - 1].keys().to_list(), looked)

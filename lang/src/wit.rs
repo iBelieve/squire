@@ -20,6 +20,9 @@ use wit_parser::{
     FunctionKind, InterfaceId, PackageId, Resolve, Type, TypeDefKind, TypeId, WorldItem, WorldKey,
 };
 
+mod api;
+pub use api::api;
+
 /// The world of a Squire file, from the WIT files in `wit_dir`: the WIT,
 /// the world, its descriptor (with the file) and core names.
 pub fn world(
@@ -235,6 +238,27 @@ fn package(resolve: &Resolve, name: &str, version: Option<&str>) -> Result<Packa
     Ok(found.last().expect("one at least").0)
 }
 
+/// The WIT name and the ID of the interface of `package` that Squire calls
+/// `name`.
+fn interface<'a>(
+    resolve: &'a Resolve,
+    package: PackageId,
+    name: &str,
+) -> Result<(&'a str, InterfaceId), String> {
+    let package = &resolve.packages[package];
+    let mut interfaces = package.interfaces.iter();
+    if let Some((wit, id)) = interfaces.find(|(wit, _)| type_name(wit) == name) {
+        return Ok((wit, *id));
+    }
+    let mut has: Vec<String> = package.interfaces.keys().map(|k| type_name(k)).collect();
+    has.sort();
+    let has = match has.is_empty() {
+        true => "none".into(),
+        false => has.join(", "),
+    };
+    Err(format!("{} has no interface {name}; it has {has}", package.name))
+}
+
 /// The lifecycle's WIT, for a WIT folder without it.
 const LIFECYCLE_WIT: &str = include_str!("../../wit/lifecycle.wit");
 
@@ -411,19 +435,9 @@ fn file_world(
     for one in uses {
         let at = |e: String| format!("line {}: {e}", one.line);
         let id = package(resolve, &one.package, one.version.as_deref()).map_err(at)?;
-        let pkg = &resolve.packages[id];
         for (name, alias) in &one.interfaces {
-            let Some(&iface) = pkg.interfaces.get(name.as_str()) else {
-                let mut has: Vec<String> = pkg.interfaces.keys().map(|k| type_name(k)).collect();
-                has.sort();
-                return Err(at(format!(
-                    "{} has no interface {}; it has {}",
-                    pkg.name,
-                    type_name(name),
-                    has.join(", ")
-                )));
-            };
-            found.push((one, name, alias.as_ref(), id, iface));
+            let (wit, iface) = interface(resolve, id, &type_name(name)).map_err(at)?;
+            found.push((one, wit.to_string(), alias.as_ref(), id, iface));
         }
     }
     let mut aliases = HashMap::new();
@@ -432,7 +446,8 @@ fn file_world(
     let mut every_ids = HashMap::new();
     // Each line's import in the world, and what the line says of it.
     let mut said = Vec::new();
-    for &(one, name, alias, id, iface) in &found {
+    for (one, name, alias, id, iface) in &found {
+        let (alias, id, iface) = (*alias, *id, *iface);
         let at = |e: String| format!("line {}: {e}", one.line);
         let times = found.iter().filter(|f| f.4 == iface).count();
         if one.external_id.is_none()
@@ -562,13 +577,13 @@ fn file_world(
     }
     // An interface that one with every provider has types from comes from all
     // those providers, and nothing says whose its functions would be.
-    for &(every, every_name, _, _, iface) in found.iter().filter(|f| f.0.every) {
-        let types_from = with_deps(resolve, [iface].into_iter());
-        for &(one, name, _, _, other) in found.iter().filter(|f| !f.0.every) {
-            let mut functions = resolve.interfaces[other].functions.values();
+    for (every, every_name, _, _, iface) in found.iter().filter(|f| f.0.every) {
+        let types_from = with_deps(resolve, [*iface].into_iter());
+        for (one, name, _, _, other) in found.iter().filter(|f| !f.0.every) {
+            let mut functions = resolve.interfaces[*other].functions.values();
             let own =
                 functions.find(|f| !matches!(f.kind, FunctionKind::Method(_) | FunctionKind::AsyncMethod(_)));
-            if let Some(own) = own.filter(|_| types_from.contains(&other)) {
+            if let Some(own) = own.filter(|_| types_from.contains(other)) {
                 return Err(format!(
                     "line {}: {1} comes from each provider of {2} (line {3}), which has types from it, so nothing says whose {4} to call: `use every {1}` too",
                     one.line,
@@ -594,7 +609,7 @@ fn file_world(
             return Err(format!(
                 "line {}: {} is imported twice, and it defines resources: Squire cannot tell those of one import from the other's yet",
                 one.line,
-                one.path(name)
+                one.path(&name)
             ));
         }
     }
@@ -759,19 +774,8 @@ fn package_file_in(
             )));
         }
         let id = self::package(&resolve, &one.package, one.version.as_deref()).map_err(at)?;
-        let pkg = &resolve.packages[id];
-        let wit = &one.interfaces[0].0;
-        if !pkg.interfaces.contains_key(wit.as_str()) {
-            let mut has: Vec<String> = pkg.interfaces.keys().map(|k| type_name(k)).collect();
-            has.sort();
-            return Err(at(format!(
-                "{} has no interface {}; it has {}",
-                pkg.name,
-                block.name,
-                has.join(", ")
-            )));
-        }
-        let name = &pkg.name;
+        let (wit, _) = interface(&resolve, id, &type_name(&one.interfaces[0].0)).map_err(at)?;
+        let name = &resolve.packages[id].name;
         let version = name.version.as_ref().map(|v| format!("@{v}")).unwrap_or_default();
         served.insert(
             block.name.clone(),
@@ -1139,6 +1143,19 @@ pub fn describe_as(
     aliases: &HashMap<InterfaceId, String>,
     package_file: bool,
 ) -> Result<(Descriptor, CoreNames), String> {
+    let (desc, names, _) = describe_types(resolve, world_id, source, aliases, package_file)?;
+    Ok((desc, names))
+}
+
+/// [`describe_as`], with the WIT type that each of [`Descriptor::types`] is, by
+/// its index there.
+fn describe_types(
+    resolve: &Resolve,
+    world_id: wit_parser::WorldId,
+    source: Source,
+    aliases: &HashMap<InterfaceId, String>,
+    package_file: bool,
+) -> Result<(Descriptor, CoreNames, HashMap<u32, TypeId>), String> {
     let world = &resolve.worlds[world_id];
     let exported_interfaces: Vec<InterfaceId> = world
         .exports
@@ -1405,7 +1422,8 @@ pub fn describe_as(
     desc.types = types.defs;
     desc.streams = types.streams;
     note_case_fields(&mut desc.types);
-    Ok((desc, names))
+    let ids = types.ids.into_iter().map(|(id, index)| (index, id));
+    Ok((desc, names, ids.collect()))
 }
 
 /// WIT types to [`AbiType`]s, each record, variant and resource once.

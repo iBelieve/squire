@@ -174,7 +174,7 @@ fn look_up(name: Str, config: Config, settings: Settings, by: Int) -> Result<Lis
     let socket = Sockets.udp_bind()?
     for _ in 0..DNS_TRIES {
         let id = random(2)?.u16_be(0)
-        socket.send_to(server, port, query(id, name)?)?
+        await socket.send_to(server, port, query(id, name)?)?
         let reply_by = min(now() + DNS_TIME, by)
         while now() < reply_by {
             let Some(datagram) = await socket.receive_from()? else { continue }
@@ -381,6 +381,7 @@ fake Sockets {
     fn udp_bind() -> Result<UdpSocket, Str> { Ok(UdpSocket { answers: [] }) }
 
     fn UdpSocket.send_to(self, address: Ipv4Address, port: U16, data: Bytes) -> Result<Nil, Str> {
+        await yield_now()
         called.push("{address.d}:{port}")
         if silent.contains(int(address.d)) { return Ok(nil) }
         // The query with a reply's flags, and two addresses for its name, good
