@@ -862,7 +862,8 @@ static CODES: &[Code] = &[
         name: "loop-walk",
         title: "a list changed while a loop walks it",
         explain: "A loop walks a list where it is, so the loop's body cannot change that list. Collect the\n\
-                  changes in another list and apply them after the loop.",
+                  changes in another list and apply them after the loop. Another task can change the list\n\
+                  while the loop waits: the loop goes on with the items as they were.",
         patterns: &[
             "cannot change inside a loop that walks it",
             "cannot change while a loop walks it",

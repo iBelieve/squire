@@ -81,8 +81,17 @@ impl Judge {
     /// Fail unless the library gives what SQLite does for each of
     /// `queries`, on the database that `make` made last.
     fn compare(&self, database: &[u8], queries: &[String], what: &str) {
+        self.compare_with(database, 0, queries, what);
+    }
+
+    /// The same, with `room` bytes for the database and for its journal.
+    fn compare_with(&self, database: &[u8], room: usize, queries: &[String], what: &str) {
         let expected = answers(self.told("ask", &queries.join("\0")).lines());
-        let (lines, result) = ask(database, false, queries, what);
+        let args: Vec<&str> = ["none"]
+            .into_iter()
+            .chain(queries.iter().map(String::as_str))
+            .collect();
+        let (lines, result) = read(&disk(database, &[], room), &args, what);
         assert_eq!(result, Ok(()), "{what}");
         let got = answers(lines.iter().map(String::as_str));
         assert_eq!(
@@ -480,6 +489,63 @@ fn defaults_of_columns() {
         queries.push(format!("SELECT c{i}, typeof(c{i}), 1 / c{i} FROM old"));
     }
     judge.compare(&database, &queries, "defaults");
+}
+
+/// Text and BLOBs as large as they can be, in an app's memory.
+#[test]
+fn large_values() {
+    let Some(judge) = Judge::find("large") else {
+        return;
+    };
+    let most = 4 << 20;
+    let database = judge.make(&format!(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, x);
+        INSERT INTO t VALUES (1, zeroblob({most} - 100)), (2, replace(hex(zeroblob(2000000)), '00', 'ab')),
+            (3, 'small');"
+    ));
+    judge.compare_with(
+        &database,
+        64 << 20,
+        &strings(&[
+            "SELECT id, length(x), typeof(x) FROM t",
+            "SELECT length(x || x), substr(x, 3999990, 20) FROM t WHERE id = 3",
+            "SELECT substr(x, 3999990, 20), instr(x, 'bb'), upper(x) = x FROM t WHERE id = 2",
+            "SELECT length(replace(x, 'a', 'b')), length(replace(x, 'ab', '')) FROM t WHERE id = 2",
+            "SELECT length(trim(x, 'ab')), length(rtrim(x, 'b')), length(ltrim(x, 'a')) FROM t WHERE id = 2",
+            "SELECT length(substr(x, 1, 2000000) || substr(x, 2000001)) FROM t WHERE id < 3",
+            "SELECT x LIKE '%abc%', x LIKE '%ab' FROM t WHERE id = 2",
+            "INSERT INTO t SELECT 5, replace(x, 'a', '') FROM t WHERE id = 2",
+            "UPDATE t SET x = x || 'é' WHERE id = 2",
+            "INSERT INTO t SELECT id + 10, x FROM t WHERE id IN (2, 5)",
+            "SELECT id, length(x), substr(x, 1, 4), substr(x, -4) FROM t WHERE id IN (2, 5, 12, 15)",
+            "SELECT max(length(x)), count(*) FROM t",
+            "DELETE FROM t WHERE id = 12",
+        ]),
+        "large values",
+    );
+    let larger = judge.make(&format!(
+        "CREATE TABLE t(x); INSERT INTO t VALUES (zeroblob({most} + 1));"
+    ));
+    for (database, query) in [
+        (&larger, "SELECT x FROM t"),
+        (&database, "SELECT length(x || x) FROM t WHERE id = 2"),
+        (&database, "SELECT hex(x) FROM t WHERE id = 1"),
+        (
+            &database,
+            "SELECT length(replace(x, 'a', 'cd')) FROM t WHERE id = 2",
+        ),
+        // The text fits, but not with what a row has besides.
+        (
+            &database,
+            "INSERT INTO t SELECT 6, x || substr(x, 1, 194304) FROM t WHERE id = 2",
+        ),
+    ] {
+        let (lines, result) = ask(database, false, &strings(&[query]), "a value that is too large");
+        assert_eq!(result, Ok(()), "{query}");
+        let answer = answers(lines.iter().map(String::as_str)).remove(0);
+        let error = answer.expect_err(query);
+        assert!(error.contains("4194304"), "{query}: {error}");
+    }
 }
 
 /// What has to be kept in memory has a limit, below what an app has.
