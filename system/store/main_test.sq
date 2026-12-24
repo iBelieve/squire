@@ -1,0 +1,208 @@
+// Tests of main.sq.
+
+test "folders and files are kept in their zone" {
+    let user = Zones.user()?
+    assert_eq(user.name()?, "Files")
+    assert_eq(user.create_folder("docs")?.name()?, "docs")
+    let note = user.open_file("docs/note.txt", create: true)?
+    assert_eq((note.name()?, note.read_all()?, note.labels()?), ("note.txt", bytes(0), ["private"]))
+    assert_eq(note.write_all(bytes("hello"))?, 1)
+
+    let docs = user.open_folder("docs")?
+    let file = FileInfo { size: 5, version: 1, unversioned: false }
+    assert_eq(docs.entries()?, [Entry { name: "note.txt", modified: Some(1_800_000_000), file: Some(file) }])
+    assert_eq(user.entries()?, [Entry { name: "docs", modified: Some(1_800_000_000), file: None }])
+    assert_eq(docs.open_file("note.txt", create: false)?.read_all()?, bytes("hello"))
+    // The other zones have none of it.
+    assert_eq(Zones.system()?.entries()?, [])
+    assert_eq(Zones.app("notes")?.entries()?, [])
+    assert_eq(Zones.app("notes")?.name()?, "notes")
+}
+
+fn history_of(file: File) -> Result<History, Str> { file.history()?.ok_or("it has no history") }
+
+test "a file keeps every version" {
+    let file = Zones.user()?.open_file("note", create: true)?
+    assert_eq(file.write_all(bytes("one"))?, 1)
+    assert_eq(file.write_all(bytes("three"))?, 2)
+    assert_eq(file.read_all()?, bytes("three"))
+    let history = history_of(file)?
+    assert_eq((await whole(history.read(1)?))?, bytes("one"))
+    assert_eq(history.revert(1)?, 3)
+    assert_eq(file.read_all()?, bytes("one"))
+    let versions = history.versions()?
+    assert_eq(versions.iter().map(fn(v) { (v.number, v.size) }).to_list(), [(u32(1), u64(3)), (u32(2), u64(5)), (u32(3), u64(3))])
+    assert_eq(versions[0].hash, versions[2].hash)
+    assert_eq(why(history.read(4)), "the file has no version 4")
+    assert_eq(history.revert(0), Err("the file has no version 0"))
+}
+
+test "files move, and go" {
+    let user = Zones.user()?
+    let _ = user.create_folder("docs")?
+    let _ = user.open_file("a", create: true)?.write_all(bytes("text"))?
+    user.rename(old_path: "a", new_path: "docs/b", replace: false)?
+    assert_eq(user.open_file("docs/b", create: false)?.read_all()?, bytes("text"))
+    user.rename(old_path: "docs", new_path: "papers", replace: false)?
+    assert_eq((await user.copy(path: "papers/b", copy_path: "c"))?, 1)
+    assert_eq(user.rename(old_path: "c", new_path: "papers/b", replace: false), Err("there is something named 'b' already"))
+    user.rename(old_path: "c", new_path: "papers/b", replace: true)?
+    user.remove("papers/b")?
+    user.remove("papers")?
+    assert_eq(user.entries()?, [])
+}
+
+test "deleted files are listed, and come back" {
+    let user = Zones.user()?
+    drop(user.create_folder("docs")?)
+    let note = user.open_file("docs/note", create: true)?
+    let _ = note.write_all(bytes("one"))?
+    let _ = note.write_all(bytes("three"))?
+    user.open_unversioned("docs/db", create: true)?.set_size(9)?
+    user.remove("docs/db")?
+    user.remove("docs/note")?
+    user.remove("docs")?
+    let time = Some(1_800_000_000)
+    assert_eq(user.deleted()?, [
+        Deleted { path: "docs/note", time, file: FileInfo { size: 5, version: 2, unversioned: false } },
+        Deleted { path: "docs/db", time, file: FileInfo { size: 9, version: 0, unversioned: true } },
+    ])
+    // The other zones do not see them.
+    assert_eq(Zones.app("notes")?.deleted()?, [])
+
+    // Its folder comes back too, and its versions.
+    let back = user.restore("docs/note")?
+    assert_eq((back.name()?, back.read_all()?, history_of(back)?.versions()?.len()), ("note", bytes("three"), 2))
+    assert_eq(user.open_folder("docs")?.deleted()?.iter().map(fn(file) { file.path }).to_list(), ["db"])
+    assert_eq(why(user.restore("docs/note")), "there is something named 'note' already: move it away first")
+    assert_eq(user.restore("docs/db")?.read_all()?, bytes(9))
+    assert_eq(user.open_unversioned("docs/db", create: false)?.size()?, 9)
+    assert_eq(why(user.restore("docs/other")), "no file was deleted there in the last 30 days")
+}
+
+test "what is not there, or is something else, is an error" {
+    let user = Zones.user()?
+    let _ = user.create_folder("docs")?
+    let _ = user.open_file("note", create: true)?
+    assert_eq(why(user.open_folder("note")), "note is a file")
+    assert_eq(why(user.open_folder("none")), "there is no folder none")
+    assert_eq(why(user.open_file("docs", create: true)), "docs is a folder")
+    assert_eq(why(user.open_file("none", create: false)), "there is no file none")
+    assert_eq(why(user.create_folder("none/a")), "there is no such folder")
+    assert_eq(why(user.create_folder("note/a")), "that is not a folder")
+    assert_eq(why(user.open_folder("../system")), "'..' is not a name for a file or folder")
+}
+
+test "an unversioned file changes in place" {
+    let user = Zones.user()?
+    assert_eq(why(user.open_unversioned("db", create: false)), "there is no file db")
+    let db = user.open_unversioned("db", create: true)?
+    db.set_size(5000)?
+    db.write(4000, bytes("here"))?
+    db.write(4002, bytes("!"))?
+    db.flush()?
+    // Another handle has the same file.
+    let same = user.open_unversioned("db", create: false)?
+    assert_eq((same.size()?, same.read(3999, 6)?), (5000, bytes("\0he!e\0")))
+    assert_eq(same.read(4998, 10)?, bytes(2))
+    let info = FileInfo { size: 5000, version: 0, unversioned: true }
+    assert_eq(user.entries()?, [Entry { name: "db", modified: Some(1_800_000_000), file: Some(info) }])
+    assert_eq(same.write(4999, bytes("no")), Err("the file has 5000 bytes, and not 2 from byte 4999"))
+    assert(same.write(0xffff_ffff_ffff_ffff, bytes("no")) is Err(_), "no file is that long")
+    db.set_size(3)?
+    assert_eq(db.size()?, 3)
+
+    // Neither kind is the other.
+    let _ = user.create_folder("docs")?
+    let _ = user.open_file("note", create: true)?
+    assert_eq(why(user.open_unversioned("docs", create: true)), "docs is a folder")
+    assert_eq(why(user.open_unversioned("note", create: true)), "note has versions")
+
+    // As a file it can be read, and copied to one that has versions.
+    db.write(0, bytes("one"))?
+    let file = user.open_file("db", create: false)?
+    assert_eq((file.read_all()?, file.labels()?), (bytes("one"), ["private"]))
+    assert_eq((await whole(file.read()?))?, bytes("one"))
+    assert_eq((await user.copy(path: "db", copy_path: "copy"))?, 0)
+    let copied = user.open_unversioned("copy", create: false)?
+    assert_eq((copied.read(0, 9)?, user.open_file("copy", create: false)?.labels()?), (bytes("one"), ["private"]))
+    // Each changes alone, and another copy takes its place.
+    copied.write(0, bytes("two"))?
+    assert_eq(db.read(0, 9)?, bytes("one"))
+    db.set_size(20_000)?
+    assert_eq((await user.copy(path: "db", copy_path: "copy"))?, 0)
+    assert_eq((copied.size()?, copied.read(0, 4)?), (20_000, bytes("one\0")))
+    db.set_size(0)?
+    assert_eq((await user.copy(path: "db", copy_path: "none"))?, 0)
+    assert_eq(user.open_unversioned("none", create: false)?.size()?, 0)
+    assert_eq((await user.copy(path: "db", copy_path: "db")), Err("a file cannot be copied to itself"))
+    assert_eq((await user.copy(path: "db", copy_path: "docs")), Err("that is a folder"))
+    assert_eq((await user.copy(path: "db", copy_path: "no/where")), Err("there is no such folder"))
+    assert((await user.copy(path: "db", copy_path: "note")) is Err(_), "its versions would be lost")
+    let refused = "that file is unversioned"
+    assert_eq(file.write_all(bytes("new")), Err(refused))
+    assert_eq((await user.copy(path: "note", copy_path: "db")), Err("that file was never saved"))
+    assert_eq(user.open_file("text", create: true)?.write_all(bytes("text"))?, 1)
+    assert_eq((await user.copy(path: "text", copy_path: "db")), Err(refused))
+    assert_eq((await user.save("db", sent(["new"]))), Err(refused))
+    assert(file.history()? is None, "it keeps no versions")
+
+    // What takes its place while it is read is not taken for it.
+    db.set_size(9)?
+    let reading = file.read()?
+    user.rename(old_path: "note", new_path: "db", replace: true)?
+    assert((await whole(reading)) is Err(_), "it is another file")
+}
+
+test "a cache entry is there once all its parts are" {
+    let key = bytes(32).hex()
+    assert_eq(CompileCache.get_part(key, 0)?, None)
+    assert_eq(CompileCache.put_part(key, 5, bytes("x")), Err("that entry was not started"))
+    // One that was begun before, and not finished.
+    CompileCache.put_part(key, 0, bytes("other"))?
+    CompileCache.put_part(key, 0, bytes("hello"))?
+    assert_eq(CompileCache.put_part(key, 4, bytes("x")), Err("the parts of an entry come in order"))
+    CompileCache.put_part(key, 5, bytes(" there"))?
+    assert_eq(CompileCache.put_done(key, 5), Err("that entry is not all there"))
+    assert_eq(CompileCache.get_part(key, 0)?, None)
+    CompileCache.put_done(key, 11)?
+    assert_eq(CompileCache.get_part(key, 6)?, Some(bytes("there")))
+    // A new entry takes the place of the old one.
+    assert_eq(CompileCache.put_done(key, 11), Err("that entry is not all there"))
+    CompileCache.put_part(key, 0, bytes("new"))?
+    CompileCache.put_done(key, 3)?
+    assert_eq(CompileCache.get_part(key, 0)?, Some(bytes("new")))
+    assert_eq(CompileCache.get_part("key", 0), Err("a compile cache key is 64 lowercase hex digits"))
+}
+
+test "old cache entries make room for new ones" {
+    // Three of 48 KiB are more than a quarter of the disk.
+    let keys = [1, 2, 3].iter().map(fn(n) { (bytes(31) + bytes([u8(n)])).hex() }).to_list()
+    for key in keys {
+        CompileCache.put_part(key, 0, bytes(48 * 1024))?
+        CompileCache.put_done(key, 48 * 1024)?
+    }
+    var there = 0
+    for key in keys {
+        if CompileCache.get_part(key, 0)? != None {
+            there += 1
+        }
+    }
+    assert_eq(there, 2)
+    assert(CompileCache.get_part(keys[2], 0)? != None, "the newest one went")
+}
+
+test "files are read and saved as streams" {
+    let user = Zones.user()?
+    assert_eq(await user.save("note", sent(["one, ", "two"]))?, 1)
+    let note = user.open_file("note", create: false)?
+    assert_eq(await whole(note.read()?)?, bytes("one, two"))
+    assert_eq(await note.write(sent(["three"]))?, 2)
+    assert_eq(await whole(note.read()?)?, bytes("three"))
+}
+
+fn sent(own parts: List<Str>) -> Stream<Bytes, Str> {
+    for part in parts {
+        yield bytes(part)
+    }
+}

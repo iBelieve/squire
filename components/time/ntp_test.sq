@@ -1,0 +1,53 @@
+// Tests of ntp.sq.
+
+/// `seconds` since 1970 and `quarters` of a second as NTP has them.
+fn as_ntp(seconds: Int, quarters: Int) -> U64 {
+    (u64((seconds + TO_1970) % 0x1_0000_0000) << 32) + (u64(quarters) << 30)
+}
+
+const THEN = 1_800_000_000
+const NUMBER = u64(0x1234_5678_9abc_def0)
+
+/// A good answer to the request with `NUMBER`, but for what is given: it was
+/// there for a quarter of a second.
+fn answer(seconds: Int, mode: U8 = 0x24, stratum: U8 = 2, delay: U32 = 0, spread: U32 = 0) -> Bytes {
+    Message { mode, stratum, delay, spread, asked: NUMBER, came: as_ntp(seconds, quarters: 1), sent: as_ntp(seconds, quarters: 2) }.to_bytes()
+}
+
+test "a request says what it is, and has the number at its end" {
+    let made = request(NUMBER)
+    assert_eq(made.len(), 48)
+    assert_eq((made[0], made.u64_be(40)), (u8(0x23), NUMBER))
+}
+
+test "an answer gives the time, and half of the way is added" {
+    // The second time is after 2036.
+    for seconds in [THEN, 2_200_000_000] {
+        let good = answer(seconds)
+        assert_eq(time_in(good, NUMBER, 750_000_000), Ok(Some(seconds * SECOND + 750_000_000)))
+        // It cannot have been there for longer than all of it took.
+        assert_eq(time_in(good, NUMBER, 0), Ok(Some(seconds * SECOND + 500_000_000)))
+    }
+}
+
+test "an answer to something else does not count" {
+    let good = answer(THEN)
+    assert_eq(time_in(good, NUMBER + 1, 0), Ok(None))
+    assert_eq(time_in(good[0..47], NUMBER, 0), Ok(None))
+    assert_eq(time_in(answer(THEN, mode: REQUEST), NUMBER, 0), Ok(None))
+}
+
+test "a server that does not know the time is not believed" {
+    for (bad, why) in [
+        (answer(THEN, stratum: 0), "it refuses to answer"),
+        (answer(THEN, stratum: 16), "it does not know the time"),
+        (answer(THEN, mode: 0xe4), "it does not know the time"),
+        (answer(THEN, delay: 65537), "it does not know the time"),
+        (answer(THEN, spread: 65537), "it does not know the time"),
+        (answer(1_700_000_000), "it gives a time in the past"),
+        // All zeros is no time, though 2036 has a moment that is written so.
+        (Message { mode: 0x24, stratum: 2, asked: NUMBER, sent: 0 }.to_bytes(), "it does not know the time"),
+    ] {
+        assert_eq(time_in(bad, NUMBER, 0), Err(why))
+    }
+}

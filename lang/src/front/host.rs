@@ -37,27 +37,17 @@ super::from_wire!(wire);
 const SEED: &[u8] = include_bytes!("../../parser/seed.wasm");
 /// What the seed was made from (`tools/seed.sh`).
 const MADE_FROM: &str = include_str!("../../parser/seed.txt");
-/// The files of `lang/parser`, by name.
+/// The files of `lang/parser`, by name, without its tests.
 const FILES: &[(&str, &str)] = &[
     ("args.sq", include_str!("../../parser/args.sq")),
     ("auto_traits.sq", include_str!("../../parser/auto_traits.sq")),
     ("builtins.sq", include_str!("../../parser/builtins.sq")),
     ("calls.sq", include_str!("../../parser/calls.sq")),
-    ("calls_tests.sq", include_str!("../../parser/calls_tests.sq")),
     ("changes.sq", include_str!("../../parser/changes.sq")),
     ("checker.sq", include_str!("../../parser/checker.sq")),
     ("checking.sq", include_str!("../../parser/checking.sq")),
-    (
-        "checking_tests.sq",
-        include_str!("../../parser/checking_tests.sq"),
-    ),
-    ("checks.sq", include_str!("../../parser/checks.sq")),
     ("claims.sq", include_str!("../../parser/claims.sq")),
     ("comptime.sq", include_str!("../../parser/comptime.sq")),
-    (
-        "comptime_tests.sq",
-        include_str!("../../parser/comptime_tests.sq"),
-    ),
     (
         "const_patterns.sq",
         include_str!("../../parser/const_patterns.sq"),
@@ -66,31 +56,19 @@ const FILES: &[(&str, &str)] = &[
     ("covers.sq", include_str!("../../parser/covers.sq")),
     ("data_files.sq", include_str!("../../parser/data_files.sq")),
     ("define.sq", include_str!("../../parser/define.sq")),
-    ("define_tests.sq", include_str!("../../parser/define_tests.sq")),
     ("does.sq", include_str!("../../parser/does.sq")),
     ("effects.sq", include_str!("../../parser/effects.sq")),
-    (
-        "expressions_tests.sq",
-        include_str!("../../parser/expressions_tests.sq"),
-    ),
     ("exprs.sq", include_str!("../../parser/exprs.sq")),
     ("fakes.sq", include_str!("../../parser/fakes.sq")),
     ("fixed.sq", include_str!("../../parser/fixed.sq")),
     ("flow.sq", include_str!("../../parser/flow.sq")),
-    ("flow_tests.sq", include_str!("../../parser/flow_tests.sq")),
     ("functions.sq", include_str!("../../parser/functions.sq")),
-    (
-        "functions_tests.sq",
-        include_str!("../../parser/functions_tests.sq"),
-    ),
     ("generic.sq", include_str!("../../parser/generic.sq")),
     ("header.sq", include_str!("../../parser/header.sq")),
     ("impls.sq", include_str!("../../parser/impls.sq")),
-    ("inputs_tests.sq", include_str!("../../parser/inputs_tests.sq")),
     ("known.sq", include_str!("../../parser/known.sq")),
     ("layout.sq", include_str!("../../parser/layout.sq")),
     ("lending.sq", include_str!("../../parser/lending.sq")),
-    ("lending_tests.sq", include_str!("../../parser/lending_tests.sq")),
     ("lexer.sq", include_str!("../../parser/lexer.sq")),
     ("lists_handed.sq", include_str!("../../parser/lists_handed.sq")),
     ("literals.sq", include_str!("../../parser/literals.sq")),
@@ -101,35 +79,22 @@ const FILES: &[(&str, &str)] = &[
     ("notes.sq", include_str!("../../parser/notes.sq")),
     ("numbers.sq", include_str!("../../parser/numbers.sq")),
     ("own.sq", include_str!("../../parser/own.sq")),
-    (
-        "ownership_tests.sq",
-        include_str!("../../parser/ownership_tests.sq"),
-    ),
     ("package.sq", include_str!("../../parser/package.sq")),
     ("package.sqd", include_str!("../../parser/package.sqd")),
-    ("package_tests.sq", include_str!("../../parser/package_tests.sq")),
     ("parser.sq", include_str!("../../parser/parser.sq")),
     ("patterns.sq", include_str!("../../parser/patterns.sq")),
     ("places.sq", include_str!("../../parser/places.sq")),
     ("program.sq", include_str!("../../parser/program.sq")),
     ("promises.sq", include_str!("../../parser/promises.sq")),
     ("purity.sq", include_str!("../../parser/purity.sq")),
-    ("purity_tests.sq", include_str!("../../parser/purity_tests.sq")),
     ("records.sq", include_str!("../../parser/records.sq")),
     ("refined.sq", include_str!("../../parser/refined.sq")),
     ("rules.sq", include_str!("../../parser/rules.sq")),
-    ("rules_tests.sq", include_str!("../../parser/rules_tests.sq")),
     ("scope.sq", include_str!("../../parser/scope.sq")),
-    (
-        "statements_tests.sq",
-        include_str!("../../parser/statements_tests.sq"),
-    ),
     ("stmts.sq", include_str!("../../parser/stmts.sq")),
-    ("tests.sq", include_str!("../../parser/tests.sq")),
     ("things.sq", include_str!("../../parser/things.sq")),
     ("tree.sq", include_str!("../../parser/tree.sq")),
     ("types.sq", include_str!("../../parser/types.sq")),
-    ("types_tests.sq", include_str!("../../parser/types_tests.sq")),
     ("unknowns.sq", include_str!("../../parser/unknowns.sq")),
     ("vars_given.sq", include_str!("../../parser/vars_given.sq")),
     ("walk.sq", include_str!("../../parser/walk.sq")),
@@ -492,7 +457,7 @@ mod tests {
         let mut found: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .filter(|name| !name.starts_with("seed."))
+            .filter(|name| !name.starts_with("seed.") && !name.ends_with("_test.sq"))
             .collect();
         found.sort();
         let known: Vec<&str> = FILES.iter().map(|(name, _)| *name).collect();
