@@ -475,6 +475,8 @@ fn S.find(self, i: Int) -> lent Option<H> { if i < self.hs.len() { Some(self.hs[
 fn S.all(self) -> lent List<H> { self.hs }
 fn S.big(self, n: Int) -> lent List<H> { if self.hs.len() > n { self.hs } else { [] } }
 let s = S { hs: [H { n: 1 }, H { n: 2 }] }
+fn S.some(self, c: Int) -> lent Option<List<H>> { if c == 0 { Some(self.hs) } else if c == 1 { Some([]) } else { Some(none()) } }
+fn none<T>() -> List<T> { [] }
 fn S.clear(self) { self.hs = [] }
 fn clear() { s.clear() }
 fn empty<T>() -> Option<T> { None }
@@ -488,5 +490,6 @@ fn count(c: Bool) -> Int {
     all.len()
 }
 print(count(true), count(false), s.big(1).len(), s.big(5).len())
+for c in 0..3 { print(s.some(c).map(fn(all) { all.len() })) }
 for c in 0..5 { print(pick(c)) }
 print(count(true))

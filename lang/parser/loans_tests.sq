@@ -6,6 +6,10 @@ let SHELF = ("resource H {{ name: Str, var n: Int }}\nresource S {{ var hs: List
 
 test "a branch that has no resource goes with one that lends some" {
     all_follow([
+        [SHELF, ("fn a(s: S, c: Bool) -> lent List<H> {{ if c {{ s.hs }} else {{ let none = []; none }} }}", "1:75: none is this function's own and ends with it, so the function cannot lend it: give it away, with a result that is not lent, or lend a part of what the function is lent")],
+        [SHELF, ("fn a(s: S, c: Bool) -> lent List<H> {{ if c {{ s.hs }} else {{ empty() }} }}; fn empty<T>() -> List<T> {{ [] }}", "a: fn(S, Bool) -> lent List<H>; empty: fn<T>() -> List<T>")],
+        [SHELF, ("fn a(s: S, c: Bool) -> lent Option<List<H>> {{ if c {{ Some(s.hs) }} else {{ Some([]) }} }}", "a: fn(S, Bool) -> lent Option<List<H>>")],
+        [SHELF, ("fn a(s: S, c: Bool) -> lent List<H> {{ if c {{ return [] }}; s.hs }}", "a: fn(S, Bool) -> lent List<H>")],
         [SHELF, ("fn a(s: S, c: Int) -> Bool {{ let h = if c == 0 {{ s.find(0) }} else if c == 1 {{ None }} else {{ None }}; h is None }}", "a: fn(S, Int) -> Bool")],
         [SHELF, ("fn a(s: S, c: Int) -> Bool {{ let h = if c == 0 {{ s.find(0) }} else {{ match c {{ 1 => None, 2 => {{ print(c); empty() }}, _ => {{ return true }} }} }}; h is None }}; fn empty<T>() -> Option<T> {{ None }}", "a: fn(S, Int) -> Bool; empty: fn<T>() -> Option<T>")],
         [SHELF, ("fn a(s: S, c: Int) -> Bool {{ let h = if c == 0 {{ s.find(0) }} else if c == 1 {{ None }} else {{ Some(make()) }}; h is None }}", "1:67: another branch gives something lent, and this one a value of its own: give the same in each, or name this value before")],

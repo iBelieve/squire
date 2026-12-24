@@ -165,8 +165,12 @@ fn Checker.named_loan(self, expr: Expr) -> Option<List<Place>> {
 
 /// `moves_loan` for an `expr` whose type `ty` may still turn out to be a resource.
 pub fn Checker.may_keep_loan(self, expr: Expr, ty: Ty) {
-    if expr.note.lent_from is Some(_) && self.unknowns.resolve_deep(ty).has_vars() {
-        self.unsure_uses.push(UnsureUse { ty, at: self.at, problem: cannot_keep(expr) })
+    if !self.unknowns.resolve_deep(ty).has_vars() {
+        return
+    }
+    let fits = if expr.note.is_result { self.lends_out(expr, ty) } else if expr.note.lent_from is Some(_) { Err(cannot_keep(expr)) } else { Ok(nil) }
+    if let Err(problem) = fits {
+        self.unsure_uses.push(UnsureUse { ty, at: self.at, problem })
     }
 }
 
@@ -267,7 +271,7 @@ fn Checker.lends_out(self, expr: Expr, ty: Ty) -> Result<Nil, Str> {
 
 /// Whether `expr`, of the type `ty`, is sure to hold no resource, like `[]`, `None` or `Err(e)`.
 fn Checker.holds_none(self, expr: Expr, ty: Ty) -> Bool {
-    if !self.is_affine(ty) {
+    if !self.may_be_resource(ty) {
         return true
     }
     match expr.kind {
