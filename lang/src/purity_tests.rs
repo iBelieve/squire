@@ -470,6 +470,7 @@ fn the_prelude() {
 List.sort_by is pure if its arguments are
 Iter.map is pure if its arguments are
 Iter.filter is pure if its arguments are
+Iter.flatten is pure if its arguments are
 Iter.take is pure if its arguments are
 Iter.skip is pure if its arguments are
 Iter.chunks is pure if its arguments are

@@ -180,10 +180,8 @@ fn dns_server(config: Config, settings: Settings) -> Result<(Ipv4Address, U16), 
 /// answer to what was sent at `start` is over.
 fn receive(socket: UdpSocket, address: Ipv4Address, port: U16, start: U64) -> Result<Option<Bytes>, Str> {
     while Clock.now() - start < u64(ANSWER_SECONDS) * SECOND {
-        if let Some(datagram) = await socket.receive_from()? {
-            if datagram.address == address && datagram.port == port {
-                return Ok(Some(datagram.data))
-            }
+        if let Some(datagram) = await socket.receive_from()? and datagram.address == address && datagram.port == port {
+            return Ok(Some(datagram.data))
         }
     }
     Ok(None)

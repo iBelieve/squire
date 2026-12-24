@@ -174,14 +174,16 @@ fn refuses(server: Server, answer: sync fn(Server, Bytes) -> Bytes) -> Result<(S
     Ok((why, -1))
 }
 
-test "a bad ServerHello" {
-    let hello = fn(change: sync fn(Bytes) -> Bytes) {
-        refusal(Server("a.test"), fn(server, sent) { plain_record(HANDSHAKE, change(server.hello(sent))) })
-    }
+// What the client says of a ServerHello that is changed like this.
+fn refused_hello(change: sync fn(Bytes) -> Bytes) -> (Str, Int) {
+    refusal(Server("a.test"), fn(server, sent) { plain_record(HANDSHAKE, change(server.hello(sent))) })
+}
+
+test "a ServerHello with a bad byte" {
     // The first 4 bytes are its kind and size. Then the version, 32 random
     // bytes, 33 of the ID, 2 of the cipher, 1, and the extensions after 2.
     let with = fn(at: Int, value: Int) {
-        hello(fn(message) {
+        refused_hello(fn(message) {
             var bad = bytes(message)
             bad[at] = u8(value)
             bad
@@ -198,16 +200,19 @@ test "a bad ServerHello" {
     assert_eq(with(89, 31), ("the server sent a badly encoded ServerHello", 50))
     assert_eq(with(0, 9), ("the server sent a message of kind 9 when it should not", 10))
     assert_eq(with(1, 9), ("the server sent a badly encoded message: it is too long", 50))
+}
+
+test "a ServerHello that is too short or too long" {
     for size in [2, 34, 60, 68, 69, 71] {
         assert_eq(
-            (size, hello(fn(good) { message(SERVER_HELLO, good[4..4 + size]) }).0),
+            (size, refused_hello(fn(good) { message(SERVER_HELLO, good[4..4 + size]) }).0),
             (size, "the server sent a badly encoded ServerHello"),
         )
     }
     // One without extensions is of an older version.
-    assert_eq(hello(fn(good) { message(SERVER_HELLO, good[4..74]) }), ("the server does not speak TLS 1.3", 70))
+    assert_eq(refused_hello(fn(good) { message(SERVER_HELLO, good[4..74]) }), ("the server does not speak TLS 1.3", 70))
     // Nothing else may come with the last message before new keys.
-    assert_eq(hello(fn(good) { good + bytes([8]) }), ("the server sent a message with old keys when it should not", 10))
+    assert_eq(refused_hello(fn(good) { good + bytes([8]) }), ("the server sent a message with old keys when it should not", 10))
 }
 
 // A HelloRetryRequest with these extensions besides the version.
@@ -299,15 +304,21 @@ test "messages that are not what comes next" {
 // An extension that nobody asked for.
 fn unknown_extension() -> Bytes { number(size: 2, value: 16) + vector(2, bytes(0)) }
 
-test "bad extensions and requests" {
+test "bad extensions" {
     assert_eq(sealed_flight(fn(_) { message(EXTENSIONS, vector(2, bytes(0)) + bytes(1)) }), badly_encoded("EncryptedExtensions"))
     assert_eq(sealed_flight(fn(_) { message(EXTENSIONS, bytes(1)) }), badly_encoded("EncryptedExtensions"))
     assert_eq(
         sealed_flight(fn(_) { message(EXTENSIONS, vector(2, unknown_extension())) }),
         ("the server sent extension 16 in its EncryptedExtensions, which has no place there", 110),
     )
+}
+
+test "too many extensions" {
     let many = bytes((0..65).iter().map(fn(i) { [u8(1), u8(i), u8(0), u8(0)] }).to_list().iter().reduce([], fn(all, one) { all + one }))
     assert_eq(sealed_flight(fn(_) { message(EXTENSIONS, vector(2, many)) }), ("the server sent too many extensions in its EncryptedExtensions", 47))
+}
+
+test "a bad CertificateRequest" {
     for bad in [bytes(0), bytes([1, 1]), bytes(3), bytes(4)] {
         assert_eq(sealed_flight(fn(s) { s.extensions() + message(CERTIFICATE_REQUEST, bad) }), badly_encoded("CertificateRequest"))
     }
@@ -403,11 +414,14 @@ test "other things that have no place after the handshake" {
     let cases: List<(sync fn(Server) -> Bytes, Str)> = [
         (fn(s: Server) { s.seal(HANDSHAKE, s.request()) }, "the server sent a message of kind 13 when it should not"),
         (fn(_: Server) { plain_record(CHANGE_CIPHER_SPEC, bytes([1])) }, "the server sent a record that is not encrypted when it should not"),
-        (fn(s: Server) { s.seal(ALERT, bytes([2, 80])) }, "the server ended TLS: internal error"),
     ]
     for (answer, why) in cases {
         assert_eq(late_refusal(answer), Ok(why))
     }
+}
+
+test "an alert ends an open session" {
+    assert_eq(late_refusal(fn(s) { s.seal(ALERT, bytes([2, 80])) }), Ok("the server ended TLS: internal error"))
 }
 
 test "a record says its kind after its data, and any number of zeros" {

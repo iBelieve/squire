@@ -17,9 +17,15 @@ fn optional(expr: Option<Expr>) -> List<Node> { match expr { Some(e) => [.Expr(e
 pub fn Node.parts(self, into_functions: Bool) -> List<Node> {
     match self {
         .Stmt(stmt) => stmt_parts(stmt.kind, into_functions),
-        .Expr(expr) => expr_parts(expr.kind, into_functions),
+        .Expr(expr) => match unrolled(expr) {
+            Some(longer) => [.Expr(longer)],
+            None => expr_parts(expr.kind, into_functions),
+        },
     }
 }
+
+/// A `comptime for`'s body once for each number, which is what is checked, if it is one.
+fn unrolled(expr: Expr) -> Option<Expr> { match expr.kind { .For { comptime: true, .. } => expr.note.means, _ => None } }
 
 fn stmt_parts(kind: StmtKind, into_functions: Bool) -> List<Node> {
     match kind {
@@ -45,6 +51,7 @@ fn expr_parts(kind: ExprKind, into_functions: Bool) -> List<Node> {
         .Call { callee: first, args } | .Method { base: first, args, .. } => exprs([first]) + exprs(values(args)),
         .Block(body) | .Body(body) => stmts(body),
         .If { cond, then, otherwise } => exprs([cond]) + stmts(then) + optional(otherwise),
+        .IfAll { all, otherwise } => exprs([all, otherwise]),
         .While { cond: head, body } | .WhileLet { value: head, body, .. } | .For { items: head, body, .. } =>
             exprs([head]) + stmts(body),
         .Interp(pieces) => code_in(pieces),

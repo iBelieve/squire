@@ -129,10 +129,8 @@ pub fn Neighbors.learn(self, address: U32, mac: Bytes, now: Int, is_wanted: Bool
     if is_asked || is_wanted || self.known.contains_key(address) {
         // The one learned first goes, if there are too many.
         let _ = self.known.remove(address)
-        if self.known.len() == MAX_KNOWN {
-            if let Some(oldest) = self.known.keys().find(fn(_) { true }) {
-                let _ = self.known.remove(oldest)
-            }
+        if self.known.len() == MAX_KNOWN and let Some(oldest) = self.known.keys().find(fn(_) { true }) {
+            let _ = self.known.remove(oldest)
         }
         self.known.insert(address, Known { mac: bytes(mac), until: now + KNOWN_FOR })
     }

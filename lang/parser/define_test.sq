@@ -46,6 +46,14 @@ test "functions have the types they say" {
     assert_eq(names, [("named", false), ("by", true)])
 }
 
+test "methods are for the types that hold others" {
+    let checker = knows("fn List<Option<T>>.values(self) -> List<T> {{ [] }}\nfn List<Option<Int>>.total(self) -> Int {{ 0 }}\nfn List<(K, List<(V, K)>)>.pairs<U>(self, u: U) -> (K, V, U) {{ todo() }}")?
+    assert_eq(checker.type_of("List.values"), "fn<T>(List<Option<T>>) -> List<T>")
+    assert_eq(checker.type_of("List.total"), "fn(List<Option<Int>>) -> Int")
+    assert_eq(checker.type_of("List.pairs"), "fn<K, V, U>(List<(K, List<(V, K)>)>, U) -> (K, V, U)")
+    assert_eq(knows("fn List<(Int, Int)>.flipped(self) -> Int {{ 0 }}")?.type_of("List.flipped"), "fn(List<(Int, Int)>) -> Int")
+}
+
 test "arguments of one type beside each other have names" {
     let checker = knows("fn move(from: Str, to: Str, n: Int) {{}}\nfn both(a: List<fn(Int, U8) -> Int>, b: List<fn(Int, U8) -> Int>) symmetric(a, b) {{}}\nfn pair(a: (Int, Str), b: (Int, U8)) {{}}")?
     let twins = fn(name: Str) { match checker.slots_of(name) { Some(slots) => slots.iter().map(fn(s) { s.twin }).to_list(), None => [] } }
@@ -104,6 +112,13 @@ test "what is wrong with drop methods" {
         ("resource R {{ x: Int }}\nfn R.drop(self) requires self.x > 0 {{}}", "2: R.drop runs by itself, so it cannot have requires: no call is wrong"),
         ("resource R {{ x: Int }}\nfn R.drop(self) requires available Clock {{}}", "2: R.drop runs by itself, so it cannot have requires: ask inside it, with if available Clock {{ ... }}"),
         ("resource R {{ x: Int }}\nfn R.drop(self) {{}}", ""),
+        ("resource Box<T> {{ x: T }}\nfn Box<Int>.drop(self) -> Nil {{}}", "2: Box.drop runs by itself when any Box is done with, so it is for every one, asking no more of what it holds than Box does: fn Box<T>.drop(self) -> Nil"),
+        ("resource Box<T> {{ x: T }}\nfn Box<Option<T>>.drop(self) -> Nil {{}}", "2: Box.drop runs by itself when any Box is done with, so it is for every one, asking no more of what it holds than Box does: fn Box<T>.drop(self) -> Nil"),
+        ("resource Box<T> {{ x: T }}\nfn Box<(A, B)>.drop(self) -> Nil {{}}", "2: Box.drop runs by itself when any Box is done with, so it is for every one, asking no more of what it holds than Box does: fn Box<T>.drop(self) -> Nil"),
+        ("resource Box<T> {{ x: T }}\nfn Box<T: Eq>.drop(self) -> Nil {{}}", "2: Box.drop runs by itself when any Box is done with, so it is for every one, asking no more of what it holds than Box does: fn Box<T>.drop(self) -> Nil"),
+        ("resource Box<T, U> {{ x: T, y: U }}\nfn Box<T, T>.drop(self) -> Nil {{}}", "2: Box.drop runs by itself when any Box is done with, so it is for every one, asking no more of what it holds than Box does: fn Box<T, U>.drop(self) -> Nil"),
+        ("resource Box<T, U> {{ x: T, y: U }}\nfn Box<B, A>.drop(self) -> Nil {{}}", ""),
+        ("resource Box<T: Eq> {{ x: T }}\nfn Box<T>.drop(self) -> Nil {{}}", ""),
         ("record P {{ x: Int }}\nfn P.drop(self) -> Int {{ 1 }}", ""),
     ])
 }

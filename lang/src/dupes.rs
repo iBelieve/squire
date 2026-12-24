@@ -601,6 +601,7 @@ impl Items<'_> {
             }
             StmtKind::Break => self.label("break"),
             StmtKind::Continue => self.label("continue"),
+            StmtKind::ToElse => self.label("to else"),
             StmtKind::Contract(contract) => {
                 self.label(format!("contract {}", contract.ensures));
                 self.expr(&contract.condition);
@@ -707,6 +708,11 @@ impl Items<'_> {
                 if let Some(otherwise) = otherwise {
                     self.expr(otherwise);
                 }
+            }
+            Expr::IfAll(all, otherwise) => {
+                self.label("if all");
+                self.expr(all);
+                self.expr(otherwise);
             }
             Expr::While(cond, body) => {
                 self.label("while");

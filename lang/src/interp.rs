@@ -191,6 +191,8 @@ pub enum Flow {
     Return(Value),
     Break,
     Continue,
+    /// To the `else` of the [`Expr::IfAll`] around it.
+    ToElse,
 }
 
 type Eval = Result<Value, Flow>;
@@ -967,7 +969,7 @@ impl Interp {
             Err(Flow::Return(Value::Case(name, Some(e)))) if &*name == "Result.Err" => {
                 Err(self.error(e.value().display()))
             }
-            Err(Flow::Return(_) | Flow::Break | Flow::Continue) => {
+            Err(Flow::Return(_) | Flow::Break | Flow::Continue | Flow::ToElse) => {
                 Err(self.error("return, break or continue outside where it belongs".into()))
             }
         }
@@ -1589,6 +1591,7 @@ impl Interp {
             StmtKind::Contract(contract) => Box::pin(self.contract(contract, env)).await,
             StmtKind::Break => Err(Flow::Break),
             StmtKind::Continue => Err(Flow::Continue),
+            StmtKind::ToElse => Err(Flow::ToElse),
         }
     }
 
@@ -1955,6 +1958,10 @@ impl Interp {
                     Value::Nil
                 }
             }
+            Expr::IfAll(all, otherwise) => match self.expr(all, env).await {
+                Err(Flow::ToElse) => self.expr(otherwise, env).await?,
+                result => result?,
+            },
             Expr::Fn(def) => closure(def, env.clone()),
             Expr::Interp(pieces) => {
                 let mut text = String::new();

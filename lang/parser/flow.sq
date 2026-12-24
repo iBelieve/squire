@@ -5,7 +5,7 @@ use @/define/STREAM
 use @/lists_handed/{NO_SNAPSHOTS, Snapshots}
 use @/notes/Note
 use @/own/{Lent, LoopMoves, collection}
-use @/places/{ITEM, Place}
+use @/places/{ITEM, Place, last_value}
 use @/scope/{Local, Moves}
 use @/tree/{Arm, CaseName, Expr, ExprKind, Form, Name, Pattern, Stmt}
 use @/types/{INT, Ty}
@@ -134,11 +134,87 @@ pub fn Checker.if_type(self, cond: Expr, then: List<Stmt>, otherwise: Option<Exp
     if otherwise is None {
         return Ok(.Nil)
     }
+    self.same_branches(then_type, else_type)
+}
+
+/// The one type that both branches of an if give.
+fn Checker.same_branches(self, then_type: Ty, else_type: Ty) -> Result<Ty, Str> {
     let both = self.alike([then_type, else_type])
     if !self.unify(both[0], both[1]) {
         return Err("the branches of this if give different types, {self.shown(both[0])} and {self.shown(both[1])}: end both with the same type")
     }
     Ok(both[0])
+}
+
+// An if whose conditions name things.
+
+/// Where the conditions of an if go to its else.
+pub class Failing {
+    /// How many scopes are outside it.
+    outside: Int,
+    /// What was moved, of those scopes, where one of the conditions was false.
+    moved: Moves,
+    /// The names for lists there were.
+    var names: Snapshots,
+}
+
+/// Go to the else of the if around this: what the conditions so far moved is moved there.
+pub fn Checker.goes_to_else(self) -> Ty {
+    if let Some(this) = self.failing.last() {
+        for ((depth, name), moved) in self.moved.all.iter() {
+            if depth < this.outside {
+                this.moved.add(depth, name, moved)
+            }
+        }
+        this.names = this.names.with(self.names_outside(this.outside))
+    }
+    self.diverges = true
+    self.unknowns.fresh()
+}
+
+/// `if a and let pattern = b { ... } else otherwise`, where a `wanted` goes. `all` has an if
+/// for each condition.
+pub fn Checker.if_all_type(self, all: Expr, otherwise: Expr, wanted: Option<Ty>) -> Result<Ty, Str> {
+    let at = self.at
+    let branches = self.branches()
+    self.start_branch(branches)
+    let failing = Failing { outside: self.scopes.len(), moved: Moves.new(), names: NO_SNAPSHOTS }
+    self.failing.push(failing)
+    let then_type = self.expr_for(all, wanted)?
+    let _ = self.failing.pop()
+    let _ = self.end_branch(branches)
+    self.start_branch(branches)
+    self.moved = failing.moved
+    self.snapshots = failing.names
+    let else_type = self.expr_for(otherwise, wanted)?
+    let else_leaves = self.end_branch(branches)
+    self.end_branches(branches)
+    // What follows ran all the conditions.
+    if else_leaves {
+        let _ = self.know(all.all_hold())
+    }
+    self.at = at
+    self.same_branches(then_type, else_type)
+}
+
+/// What is known of interfaces if all the conditions hold of this `all` of an IfAll.
+fn Expr.all_hold(self) -> List<(Str, Bool)> {
+    match self.kind {
+        .If { cond, then, otherwise: Some(rest) } if rest.goes_to_else() => known_after(cond).holds + inner_hold(then),
+        .Match { arms, .. } => match arms[0].body.kind {
+            .Block(then) if arms.len() == 1 || arms[1].body.goes_to_else() => inner_hold(then),
+            _ => [],
+        },
+        // After a `let` that always fits.
+        .Block(body) => inner_hold(body),
+        _ => [],
+    }
+}
+
+fn inner_hold(then: List<Stmt>) -> List<(Str, Bool)> { match last_value(then) { Some(inner) => inner.all_hold(), None => [] } }
+
+fn Expr.goes_to_else(self) -> Bool {
+    match self.kind { .Block(body) => body.last().map(fn(s) { s.kind is .ToElse }).unwrap_or(false), _ => false }
 }
 
 /// `left && right`, or `||`. The right may not run: if it leaves, what follows ran only

@@ -141,6 +141,8 @@ pub enum StmtKind {
     Yield(Expr),
     Break,
     Continue,
+    /// Go to the `otherwise` of the IfAll around it.
+    ToElse,
     Expr(Expr),
     /// A `requires` or `ensures`, among the statements of its function.
     Contract(Claim),
@@ -236,7 +238,9 @@ pub record Function {
     end: U32,
 }
 
-pub record Param { name: Str, ty: Option<Type>, owned: Bool, default: Option<Expr> }
+/// A parameter. A function's can be `comptime`: it has a copy for each value it is called
+/// with, which the call gives as the program is built (comptime.sq).
+pub record Param { name: Str, ty: Option<Type>, owned: Bool, default: Option<Expr>, comptime: Bool = false }
 
 pub enum Type {
     Named { name: Name, args: List<Type> },
@@ -288,11 +292,14 @@ pub enum ExprKind {
     /// its value.
     Body(List<Stmt>),
     If { cond: Expr, then: List<Stmt>, otherwise: Option<Expr> },
+    /// An `if` that has an `else` and several conditions, of which some name things.
+    /// `all` is an if in an if for each, which has a `ToElse` where its condition is false.
+    IfAll { all: Expr, otherwise: Expr },
     While { cond: Expr, body: List<Stmt> },
     /// `at` is where the pattern is.
     WhileLet { at: Pos, pattern: Pattern, value: Expr, body: List<Stmt> },
-    /// A `comptime for` goes over a comptime type parameter's fields, and each copy of its
-    /// function has its body once for each.
+    /// A `comptime for` goes over a comptime type parameter's fields, or numbers known as the
+    /// program is built, and has its body once for each.
     For { name: Str, items: Expr, body: List<Stmt>, comptime: Bool },
     Fn(Function),
     Interp(List<Part>),

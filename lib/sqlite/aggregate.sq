@@ -55,10 +55,8 @@ pub enum Step {
 /// Add what `row` has for it.
 pub fn Tally.add(self, row: Row) -> Result<Step, Str> {
     let of = self.of
-    if let Some(filter) = of.filter {
-        if !filter.holds(row, false)? {
-            return Ok(.Filtered)
-        }
+    if let Some(filter) = of.filter and !filter.holds(row, false)? {
+        return Ok(.Filtered)
     }
     if of.arguments.len() == 0 {
         self.count += 1
