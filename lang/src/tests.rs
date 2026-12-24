@@ -1882,8 +1882,7 @@ fn a_binary_packet_decodes_into_a_record() {
     );
 }
 
-/// Every line of every input, for exploring.
-#[allow(dead_code)]
+/// Every line of every input.
 fn transcript(inputs: &[&str]) -> Vec<String> {
     let mut session = Session::default();
     let mut out = Vec::new();

@@ -685,7 +685,6 @@ impl<'d> Glue<'d> {
 
     /// Branch on the case of the variant `ty` in the local `value`: for
     /// each, `case` gets the ABI's tag and its payload.
-    #[allow(clippy::type_complexity)]
     fn lower_case(
         &self,
         c: &mut Compiler,

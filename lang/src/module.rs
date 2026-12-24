@@ -640,31 +640,6 @@ pub fn interface_name(name: &str) -> String {
     wit.trim_start_matches('%').to_string()
 }
 
-/// A `use` line that names items of a module or library (see
-/// [`crate::package`]): `use @/commands/ls/run as ls`, `use http/{Url, get}`,
-/// or in a library's root, `pub use @/url/Url`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ModuleUse {
-    /// Whether it is a module of the same package (`@/url/Url`), and not a
-    /// library (`http/Url`).
-    pub own: bool,
-    /// The module's path from the package's folder, or a library's name.
-    pub path: Vec<String>,
-    /// Each item, and the name it goes by here if not its own.
-    pub items: Vec<(String, Option<String>)>,
-    /// Whether it passes them on (`pub use`).
-    pub public: bool,
-    /// Its line, from 1.
-    pub line: usize,
-}
-
-impl ModuleUse {
-    /// The module or library, as the line writes it.
-    pub fn from(&self) -> String {
-        format!("{}{}", if self.own { "@/" } else { "" }, self.path.join("/"))
-    }
-}
-
 impl Descriptor {
     /// The names its imports define in Squire: types and interfaces.
     pub(crate) fn world_names(&self) -> HashSet<String> {

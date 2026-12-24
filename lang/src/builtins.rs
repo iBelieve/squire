@@ -85,16 +85,6 @@ pub fn item_of(name: &str) -> Option<usize> {
     }
 }
 
-impl Builtin {
-    /// How a call of it is written, for errors: `xs.len()`, `print(a, b, ...)`.
-    pub fn usage(&self) -> &'static str {
-        match self.doc.find(')') {
-            Some(end) => &self.doc[..=end],
-            None => self.doc,
-        }
-    }
-}
-
 pub fn find(name: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|b| b.name == name)
 }
@@ -1285,7 +1275,7 @@ mod tests {
                 false => b.doc,
             };
             assert!(usage.starts_with(&format!("{}(", b.name)), "{}", b.name);
-            assert!(b.usage().ends_with(')'), "{}", b.name);
+            assert!(b.doc.contains(')'), "{}", b.name);
             assert!(BUILTINS[..i].iter().all(|other| other.name != b.name));
         }
     }
