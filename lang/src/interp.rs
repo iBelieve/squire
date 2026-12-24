@@ -2742,6 +2742,7 @@ impl Interp {
         }
         match name {
             "yield_now" => return self.yield_now().await,
+            "__look" => return self.look(matches!(args[0], Value::Bool(true))).await,
             "at_once" => {
                 let fs = match &args[0] {
                     Value::List(fs) => fs.borrow().to_vec(),
@@ -3260,6 +3261,15 @@ struct Tasks {
     callers: HashMap<u32, usize>,
     /// The results of calls that are done, for the tasks that made them.
     results: HashMap<usize, Result<Value, String>>,
+    /// The tasks that look again once another ran, in order
+    /// ([`Interp::look`]).
+    looking: Vec<usize>,
+    /// Whether a task ran since the last [`Tasks::turn_done`], and only
+    /// looked again; and whether tasks may have changed something since the
+    /// other calls heard of it.
+    ran: bool,
+    looked: bool,
+    news: bool,
 }
 
 /// In the queue of tasks of a call of a module's export, once it first
@@ -3291,6 +3301,16 @@ struct Saved {
 }
 
 impl Tasks {
+    /// A task had its turn, if any did: those that look for something look
+    /// again, unless it only did that itself, in vain.
+    fn turn_done(&mut self) {
+        let looked = std::mem::take(&mut self.looked);
+        if std::mem::take(&mut self.ran) && !looked {
+            self.news = true;
+            self.queue.extend(self.looking.drain(..));
+        }
+    }
+
     /// Whether `task` is `ancestor` or one it started, or one they started...
     fn within(&self, mut task: usize, ancestor: usize) -> bool {
         loop {
@@ -3312,10 +3332,16 @@ impl Interp {
         let mut future = pin!(future);
         let mut cx = Context::from_waker(Waker::noop());
         loop {
+            self.tasks.borrow_mut().ran = true;
             if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
                 return value;
             }
-            let Some(task) = self.tasks.borrow_mut().queue.pop_front() else {
+            let next = {
+                let mut tasks = self.tasks.borrow_mut();
+                tasks.turn_done();
+                tasks.queue.pop_front()
+            };
+            let Some(task) = next else {
                 return self.fail(STUCK.into());
             };
             self.switch(task);
@@ -3335,11 +3361,18 @@ impl Interp {
     ) -> Result<(), String> {
         let mut open: Vec<Option<Open>> = Vec::new();
         let mut turn = |open: &mut Vec<Option<Open>>, i: usize, done| {
-            let Some(result) = self.turn(open[i].as_mut().expect("an open call"), done) else {
-                return Ok(());
-            };
-            open[i] = None;
-            ended(i, result)
+            let call = open[i].as_mut().expect("an open call");
+            let result = self.turn(call, done);
+            let news = std::mem::take(&mut call.tasks.news);
+            if result.is_some() {
+                open[i] = None;
+            }
+            if news {
+                for other in open.iter_mut().flatten() {
+                    other.can_run |= !other.tasks.looking.is_empty();
+                }
+            }
+            result.map_or(Ok(()), |result| ended(i, result))
         };
         let count = calls.len();
         for (i, (f, args)) in calls.iter().enumerate() {
@@ -3392,6 +3425,9 @@ impl Interp {
                 tasks.results.insert(task, result);
                 tasks.queue.push_back(task);
             }
+            // Other calls may have run.
+            let looking = std::mem::take(&mut tasks.looking);
+            tasks.queue.extend(looking);
             tasks.queue.push_back(OTHERS_TURN);
         }
         let mut cx = Context::from_waker(Waker::noop());
@@ -3404,7 +3440,7 @@ impl Interp {
                 if task == OTHERS_TURN {
                     let tasks = self.tasks.borrow();
                     open.can_run = !tasks.queue.is_empty();
-                    if open.can_run || !tasks.callers.is_empty() {
+                    if open.can_run || !tasks.callers.is_empty() || !tasks.looking.is_empty() {
                         break None;
                     }
                     drop(tasks);
@@ -3412,7 +3448,10 @@ impl Interp {
                 }
                 self.switch(task);
             }
-            if let Poll::Ready(value) = open.call.as_mut().poll(&mut cx) {
+            self.tasks.borrow_mut().ran = true;
+            let polled = open.call.as_mut().poll(&mut cx);
+            self.tasks.borrow_mut().turn_done();
+            if let Poll::Ready(value) = polled {
                 break Some(value);
             }
             if start {
@@ -3480,6 +3519,25 @@ impl Interp {
             let current = tasks.current;
             tasks.queue.push_back(current);
             queued = true;
+            Poll::Pending
+        })
+        .await;
+        Ok(Value::Nil)
+    }
+
+    /// `__look(is_first)`: wait until another task ran, which may have made
+    /// true what this one looks for.
+    async fn look(&self, is_first: bool) -> Eval {
+        let mut waits = false;
+        std::future::poll_fn(|_| {
+            if waits {
+                return Poll::Ready(());
+            }
+            let mut tasks = self.tasks.borrow_mut();
+            let current = tasks.current;
+            tasks.looking.push(current);
+            tasks.looked |= !is_first;
+            waits = true;
             Poll::Pending
         })
         .await;
@@ -3601,6 +3659,7 @@ impl Interp {
             tasks.saved.remove(task);
         }
         tasks.queue.retain(|task| !doomed.contains(task));
+        tasks.looking.retain(|task| !doomed.contains(task));
         drop(tasks);
         self.switch(parent);
         flow

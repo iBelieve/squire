@@ -69,6 +69,10 @@ fn show_all(f: &mut FnGen, c: &mut Compiler, tys: &[Ty]) -> Gen {
     Ok(())
 }
 
+pub fn look(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], ret: &Ty) -> Gen {
+    f.look(c, tys, ret)
+}
+
 pub fn yield_now(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], ret: &Ty) -> Gen {
     f.yield_now(c, tys, ret)
 }

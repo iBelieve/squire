@@ -1162,7 +1162,7 @@ fn Walk.call_builtin(self, expr: Expr, name: Str, first: Option<Expr>, args: Lis
 fn own_doing(name: Str) -> Str {
     match name {
         "print" => "prints",
-        "yield_now" => "lets other tasks run",
+        "yield_now" | "__look" => "lets other tasks run",
         "__written" => "runs what writes the Stream",
         "__stop" => "ends what writes the Stream",
         _ => "calls {name}",

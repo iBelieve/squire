@@ -2,7 +2,7 @@
 use @/args/argument
 use @/auto_traits/auto_named
 use @/builtins/{Builtin, builtin, is_place_form}
-use @/checker/Checker
+use @/checker/{Checker, HOLD}
 use @/known/{Slot, TraitMethod}
 use @/notes/{Filled, Note}
 use @/places/Place
@@ -353,7 +353,16 @@ pub fn Checker.method_call(self, note: Note, base: Expr, name: Str, args: List<A
         if self.has_method(key, name)? {
             let method = "{key}.{name}"
             let (called, all) = self.called_global(note, method, args)?
-            let ret = self.apply_method(note, called, base, ty, all)?
+            let ret = if method == HOLD && !self.in_prelude {
+                let (at, around) = (self.at, self.uses)
+                self.uses = Set()
+                let ret = self.apply_method(note, called, base, ty, all)?
+                self.held.push((at, self.uses))
+                self.uses = around.union(self.uses)
+                ret
+            } else {
+                self.apply_method(note, called, base, ty, all)?
+            }
             note.callee = Some(.Method(method))
             return Ok(ret)
         }

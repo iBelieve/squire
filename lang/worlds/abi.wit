@@ -265,6 +265,7 @@ interface tasker {
   swap-held: func(name: string);
   /// Done once `raise` is called.
   until-raised: async func();
+  at-desk: async func(name: string, ticks: u32) -> u32;
   raise: func();
   /// The next item of a list, which a Stream kept from one call to the next
   /// goes through.

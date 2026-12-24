@@ -1,0 +1,22 @@
+not yet, ready, a goes on, b goes on
+---
+steps: 1
+---
+[0, 1, 2]
+---
+error: every task is waiting, and nothing will wake them
+---
+error: every task is waiting, and nothing will wake them
+---
+[Ok(20), Err("only 20 left"), Ok(0)]
+---
+a has the printer
+a is done
+b has the printer
+b is done
+c has the printer
+c is done
+---
+error: assert: stop
+---
+3
