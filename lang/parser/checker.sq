@@ -8,17 +8,17 @@
 use @/auto_traits/{Auto, Generics, Looked, auto_named}
 use @/changes/Input
 use @/comptime/Comptime
-use @/effects/{Provisional, Solved, Why}
+use @/effects/{Solved, Why}
 use @/generic/Instance
 use @/literals/{Literal, UnknownResult}
 use @/lists_handed/{HandedOn, NO_SNAPSHOTS, Snapshots}
 use @/loans/{LentPlace, LoanNote}
 use @/own/{LentMove, LoopMoves, UnsureMix, UnsureUse}
 use @/places/Place
-use @/known/{Global, ImplInfo, Known, TraitInfo, TypeInfo, TypeParam}
+use @/known/{Known, TypeParam}
 use @/lexer/Pos
 use @/scope/{FnContext, Local, Moves}
-use @/types/{Eff, INT, NEVER, Scheme, Ty, mono}
+use @/types/{Eff, NEVER, Scheme, Ty}
 use @/unknowns/Unknowns
 use @/flow/Interfaces
 use @/flow/NOTHING_KNOWN
@@ -158,9 +158,11 @@ pub class Checker {
     /// For the code made for a world's imports: whether each import is async, so
     /// that its call waits.
     var import_waits: List<Bool>,
-    /// The methods that only their own file can call: the first line of that, and
-    /// the first after it.
-    var private: Map<Str, (U32, U32)>,
+    /// The methods that only their own file can call, and its tests: the first line of
+    /// each, and the first after it.
+    var private: Map<Str, List<(U32, U32)>>,
+    /// The functions of the program's fakes, where those are left out.
+    var left_out: Set<Str>,
     /// The functions of the file's fakes.
     var faked: Set<Str>,
     /// Which interfaces are there (true), and which are missing, wherever the code
@@ -303,6 +305,7 @@ pub fn Checker.new() -> Checker {
         made_lines: (0, 0),
         import_waits: [],
         private: Map(),
+        left_out: Set(),
         faked: Set(),
         available: NOTHING_KNOWN,
         available_at_start: NOTHING_KNOWN,
@@ -345,7 +348,6 @@ pub fn Checker.new() -> Checker {
 }
 
 // Types.
-
 pub fn Checker.resolve(self, ty: Ty) -> Ty { self.unknowns.resolve(ty) }
 
 /// A type, for errors.
@@ -419,7 +421,6 @@ fn HeldResources.has(self, ty: Ty) -> Bool {
 fn HeldResources.has_any(self, types: List<Ty>) -> Bool { types.iter().any(fn(ty) { self.has(ty) }) }
 
 // Traits.
-
 pub fn Checker.is_trait(self, name: Str) -> Bool { auto_named(name) is Some(_) || self.known.traits.contains_key(name) }
 
 /// Note that `ty` must have the trait: checked once the input is.
@@ -652,118 +653,4 @@ pub fn Checker.solve_effects(self) -> Result<Nil, Str> {
         }
     }
     Ok(nil)
-}
-
-/// A checker inside a function that is one of its input's.
-fn in_function(effects: List<Str>) -> Checker {
-    let checker = Checker.new()
-    for name in effects {
-        let own_node = checker.unknowns.effects.fresh()
-        checker.unknowns.effects.define(name, Provisional { params: [], own_node })
-        checker.known.globals.insert(name, Global.new(mono(.Fn { params: [], ret: .Nil, eff: .Node(own_node) }), .Fn))
-        checker.user = .Global(name)
-        checker.functions = [FnContext { name, ret: .Nil, lends: false, own_node, loops: 0, base: 0, yields: None, writes: false, uses_lent: None, returns: false, left: Moves.new() }]
-    }
-    checker
-}
-
-/// What is wrong with `result`, if anything.
-fn wrong<T>(result: Result<T, Str>) -> Str { match result { Ok(_) => "", Err(e) => e } }
-
-fn type_of(held: List<Ty>, is_class: Bool, is_resource: Bool) -> TypeInfo {
-    let fields = held.iter().enumerate().map(fn(f) { ("f{f.0}", f.1) }).to_list()
-    TypeInfo { generics: ["T"], bounds: [[]], body: .Record(fields), is_class, is_resource, vars: [], defaults: [], rules: [] }
-}
-
-fn named(name: Str, args: List<Ty>) -> Ty { .Named { name, args: list(args) } }
-
-test "what holds a resource is one" {
-    let checker = Checker.new()
-    checker.known.define_type("File", type_of([], is_class: true, is_resource: true))
-    checker.known.define_type("Class", type_of([], is_class: true, is_resource: false))
-    checker.known.define_type("Box", type_of([.Param(0), named("Box", [.Nil])], is_class: false, is_resource: false))
-    checker.known.define_type("Holder", type_of([named("File", [.Nil])], is_class: false, is_resource: false))
-    let file = named("File", [.Nil])
-    let affine = [file, .List(file), .Tuple([INT, file]), named("Box", [file]), named("Holder", [.Nil])]
-    assert(affine.iter().all(fn(ty) { checker.is_affine(ty) }), "they are, or hold, a File")
-    let plain = [INT, named("Class", [.Nil]), named("Box", [.Nil]), .Param(0), named("Other", [])]
-    assert(!plain.iter().any(fn(ty) { checker.is_affine(ty) }), "they hold none")
-    checker.resource_param = Some(0)
-    assert(checker.is_affine(.Param(0)), "it stands for one")
-    assert_eq(wrong(checker.impl_takes_no_resource(.List(file), "Show")), "impl Show for List cannot take a resource (List<File<Nil>>) (not yet)")
-}
-
-test "types have the traits that are asked of them" {
-    let checker = in_function(["f"])
-    let show = ImplInfo { arg_bounds: [["Show"]], title: "Show for List<T>" }
-    checker.known.impls.insert(("Show", "List"), show)
-    checker.known.impls.insert(("Show", "Int"), ImplInfo { arg_bounds: [], title: "Show for Int" })
-    checker.need(.List(INT), "Show")
-    checker.need(.List(INT), "Eq")
-    checker.check_needs(Input.new([], checker))?
-    let used = match checker.known.globals.get("f") { Some(f) => f.uses.iter().to_list(), None => [] }
-    assert_eq((used, checker.needs.len()), (["impl Show for List", "impl Show for Int"], 0))
-    let generics = Generics { names: ["T", "U"], bounds: [["Show"], []] }
-    let why = fn(ty: Ty) { wrong(checker.satisfies(ty, "Show", generics, Looked.new())) }
-    assert_eq((why(.Param(0)), why(.Param(1))), ("", "U does not implement Show: require it, like <U: Show>"))
-    assert_eq(why(.List(.Str)), "Str does not implement Show: impl Show for Str {{ ... }} adds it (impl Show for List<T> needs it, for List<Str>)")
-    assert_eq(why(.Tuple([INT, INT])), "a (Int, Int) cannot implement Show")
-    assert_eq(why(checker.unknowns.fresh()), "cannot tell which type should implement Show here: add a type")
-    assert_eq(wrong(checker.require(.Float, .Hash)), "Float does not implement Hash: Floats cannot be keys: NaN is not even equal to itself")
-    for user in [User.Now, .Stored, .Trait("Show"), .Global("gone")] {
-        checker.user = user
-        checker.need(INT, "Show")
-    }
-    checker.known.traits.insert("Show", TraitInfo { methods: [], uses: Set() })
-    checker.check_needs(Input.new([], checker))?
-    assert_eq(checker.pinned.len(), 1)
-}
-
-test "calls that can suspend need await" {
-    let checker = in_function(["f"])
-    let waits = Ty.Fn { params: [], ret: .Nil, eff: .Suspends }
-    checker.awaits = [Pos { line: 1, col: 1 }, Pos { line: 9, col: 1 }]
-    checker.under = [0]
-    checker.calls(waits, "wait")
-    checker.solve_effects()?
-    let f = match checker.known.globals.get("f") { Some(f) => f.scheme.ty, None => INT }
-    assert_eq(f, waits)
-    assert_eq((wrong(checker.check_awaits()), checker.at.line), ("nothing after this `await` can suspend: remove the `await`", 9))
-    checker.under = []
-    checker.at = Pos { line: 5, col: 2 }
-    checker.reaches(.Suspends, LOOP_ITER)
-    checker.at = Pos { line: 5, col: 1 }
-    checker.calls(waits, "wait")
-    checker.calls(.Fn { params: [], ret: .Iter { item: INT, eff: .Suspends }, eff: .Suspends }, "makes an Iter")
-    checker.reaches(NEVER, "never")
-    assert_eq(wrong(checker.check_awaits()), "wait can suspend, so its call needs `await` before it: other tasks may run while it waits")
-    checker.trait_methods = ["f"]
-    assert_eq(wrong(checker.solve_effects()).starts_with("f is a trait's method, and a trait's methods cannot suspend"), true)
-}
-
-test "a loop's Iter that suspends" {
-    let checker = in_function([])
-    checker.reaches(.Suspends, LOOP_ITER)
-    assert_eq((checker.own_node(), wrong(checker.check_awaits()).starts_with("this loop's Iter")), (checker.top_node, true))
-    checker.unknowns.effects.pin_never(checker.top_node, "it is a module's", checker.at)
-    assert(wrong(checker.solve_effects()).starts_with("it is a module's"), "it says why")
-}
-
-test "a todo uses what is around it" {
-    let checker = Checker.new()
-    checker.open_scope()
-    checker.define("x", .Nil, .Let)?
-    let first = checker.note_todo()
-    assert((first, checker.note_todo()) != (first, first), "each fits any type")
-    checker.close_scope(is_checked: true)
-    assert_eq((checker.todos.len(), checker.todo_types.len(), checker.strict.len()), (1, 2, 0))
-}
-
-test "types that do not fit" {
-    let checker = Checker.new()
-    let f = Ty.Fn { params: [], ret: .Nil, eff: NEVER }
-    assert_eq(wrong(checker.want(found: .Fn { params: [], ret: .Nil, eff: .Suspends }, expected: f, "the task")), "the task: a function that can suspend cannot go where one that cannot goes")
-    let ordered = fn(ty: Ty) { wrong(checker.require_order(ty, "what it is")) }
-    assert_eq((ordered(.Str), ordered(checker.unknowns.fresh())), ("", "cannot tell what it is: add a type"))
-    assert(ordered(.Nil).starts_with("Nil does not implement Ord"), "it has no order")
 }

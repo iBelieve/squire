@@ -269,9 +269,6 @@ pub record Scheme {
 /// The type `ty`, which is not generic.
 pub fn mono(ty: Ty) -> Scheme { Scheme { params: [], bounds: [], ty, effects: 0 } }
 
-/// Whether calling it suspends whatever it is passed.
-pub fn Scheme.suspends(self) -> Bool { self.ty is .Fn { eff: .Suspends, .. } }
-
 /// Whether its type or its bounds mention the type or trait `name`.
 pub fn Scheme.mentions(self, name: Str) -> Bool {
     self.ty.mentions(name) || self.bounds.iter().any(fn(traits) { traits.contains(name) })
@@ -347,5 +344,4 @@ test "what types hold" {
     assert_eq(of.with_params([.Nil, .Str]).shown(), "fn(Box<Str>) -> (_, Nil)")
     let scheme = Scheme { params: ["T"], bounds: [["Show"]], ty: of, effects: 0 }
     assert_eq((scheme.mentions("Show"), scheme.mentions("Box"), scheme.mentions("T")), (true, true, false))
-    assert_eq((scheme.suspends(), mono(.Fn { params: [], ret: .Nil, eff: .Suspends }).suspends()), (false, true))
 }

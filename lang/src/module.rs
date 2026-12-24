@@ -139,7 +139,6 @@ use crate::interp::{Flow, Host, Interp, PrintFn, stays};
 use crate::lexer::Pos;
 use crate::package::{Faked, Read, Source};
 use crate::parser::parse;
-use crate::prove::Which;
 use crate::types::{Scheme, Ty, Width};
 use crate::value::Value;
 use std::cell::RefCell;
@@ -1550,7 +1549,7 @@ pub fn diagnostics(desc: &Descriptor) -> Vec<Diagnostic> {
 /// is, with a package file's contracts written out) and checked; or its
 /// errors (and `todo()`s), as [`diagnostics`] gives them.
 ///
-/// A file with fakes is checked twice: as it builds, and if that has no
+/// A file with fakes, or with a file of tests, is checked twice: as it builds, and if that has no
 /// errors, as its tests run. `prove` is as for
 /// [`crate::diag::checked_program`].
 pub fn checked_file(desc: &Descriptor, prove: bool) -> Result<crate::diag::Checked, Vec<Diagnostic>> {
@@ -1578,32 +1577,44 @@ pub fn checked_file(desc: &Descriptor, prove: bool) -> Result<crate::diag::Check
     let mut found = match checked {
         Ok((mut blocks, read)) => {
             let mistakes = match prove {
-                true => {
-                    let proofs =
-                        crate::compile::proofs(&checker, &blocks, &desc.called_by_glue(), Which::Contracts);
-                    crate::diag::mistakes(&proofs)
-                }
+                true => crate::prove::errors(&desc.source, &checker, &blocks, desc.called_by_glue()),
                 false => Vec::new(),
             };
             let program = blocks.pop().expect("the file's own code");
             let program = desc.source.own_code(program);
-            let mut todos = todos();
-            // Without its fakes and the tests that use them, the code is
-            // what a build takes. With them, it has to check too.
-            if read.faked.has_fakes && read.faked.fakes.is_empty() {
+            let mut checked = crate::diag::Checked {
+                todos: todos(),
+                source: read.text,
+                program,
+                with_tests: None,
+                mistakes,
+                checker,
+            };
+            // Without its fakes and its files of tests, the code is what a
+            // build takes. With them, it has to check too.
+            let left_out = read.faked.has_fakes || desc.source.leaves_out_tests();
+            if left_out && !desc.source.is_for_tests() {
                 let tests = Descriptor {
                     source: desc.source.for_tests(),
                     ..desc.clone()
                 };
-                todos = checked_file(&tests, false)?.todos;
+                checked.add_tests(checked_file(&tests, prove)?);
+            } else {
+                let fakes: Vec<_> = read.faked.fakes.iter().map(|f| f.lines.clone()).collect();
+                let mut called = desc.called_by_glue();
+                called.extend(desc.types.iter().map(|ty| ty.name().into()));
+                let served = desc.exports.iter().filter_map(|f| f.interface.as_deref());
+                called.extend(served.map(|interface| type_name(interface).into()));
+                let found = crate::only_tests::found(
+                    &desc.source,
+                    &checked.source,
+                    &checked.program,
+                    &called,
+                    &fakes,
+                );
+                checked.mistakes.extend(found);
             }
-            return Ok(crate::diag::Checked {
-                source: read.text,
-                program,
-                todos,
-                mistakes,
-                checker,
-            });
+            return Ok(checked);
         }
         Err(Found::All(diagnostics)) => diagnostics,
         Err(Found::Unread(diagnostics)) => return Err(diagnostics),

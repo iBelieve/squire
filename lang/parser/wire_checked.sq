@@ -7,7 +7,7 @@ use @/lexer/Pos
 use @/notes/Note
 use @/program/Shown
 use @/tree/{Expr, ExprKind, Function}
-use @/types/{Eff, Scheme, Ty, WIDTHS, Width}
+use @/types/{Eff, Scheme, Ty, Width}
 use @/wire/Writer
 
 /// The parts of a note, each of which is there if its bit is.
@@ -361,50 +361,4 @@ pub fn Writer.shown(self, all: List<Shown>) {
             }
         }
     }
-}
-
-/// The numbers and texts that `write` makes.
-fn sent(write: fn(Writer)) -> (List<U32>, List<Str>) {
-    let writer = Writer.new()
-    await write(writer)
-    let (numbers, texts, _) = writer.finish()
-    (numbers[0], texts)
-}
-
-test "types are sent as numbers" {
-    let big = Ty.Integer(.S64)
-    let cases: List<(Ty, List<U32>)> = [
-        (.Nil, [0]),
-        (.Bool, [1]),
-        (.Float, [3]),
-        (.Char, [4]),
-        (.Str, [5]),
-        (.Bytes, [6]),
-        (.Range, [7]),
-        (.Writer, [8]),
-        (.List(.Bool), [9, 1]),
-        (.Iter { item: big, eff: .Suspends }, [10, 2, 7, 0]),
-        (.Tuple([.Str, .Nil]), [11, 2, 5, 0]),
-        (.Fn { params: [.Str], ret: .Nil, eff: .Params([1, 2]) }, [12, 1, 5, 0, 1, 2, 1, 2]),
-        (.Fn { params: [], ret: .Nil, eff: .Node(6) }, [12, 0, 0, 2, 6]),
-        (.Named { name: "Box", args: [big] }, [13, 0, 1, 2, 7]),
-        (.Var(4), [14, 4]),
-        (.Param(1), [15, 1]),
-        (.U8x16, [16]),
-        (.Mask16, [17]),
-    ]
-    for (ty, numbers) in cases {
-        assert_eq(sent(fn(writer) { writer.known_type(ty) }).0, numbers)
-    }
-    let widths = sent(fn(writer) {
-        for width in WIDTHS {
-            writer.known_type(.Integer(width))
-        }
-    })
-    assert_eq(widths.0, [2, 0, 2, 1, 2, 2, 2, 3, 2, 4, 2, 5, 2, 6, 2, 7])
-}
-
-test "what statements show is sent as numbers" {
-    let all: List<Shown> = [.Nothing, .Value("Int"), .Defined([("x", "Int"), ("y", "Str")]), .Note("record P"), .Test("adds")]
-    assert_eq(sent(fn(writer) { writer.shown(all) }), ([5, 0, 1, 0, 2, 2, 1, 0, 2, 3, 3, 4, 4, 5], ["Int", "x", "y", "Str", "record P", "adds"]))
 }

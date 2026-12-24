@@ -1,0 +1,36 @@
+// Tests of history.sq.
+use @/versions/Saved
+
+/// Versions saved at `times`, numbered from 1.
+fn saved_at(times: List<Int>) -> List<Version> {
+    let saved = Saved.of(bytes(0))
+    times.iter().enumerate().map(fn(t) { Version { number: t.0 + 1, saved, time: t.1 } }).to_list()
+}
+
+fn numbers(versions: List<Version>) -> List<Int> {
+    versions.iter().map(fn(v) { v.number }).to_list()
+}
+
+test "the newest versions stay" {
+    let (kept, dropped) = sorted_out(saved_at((0..NEWEST).iter().to_list()))
+    assert_eq((kept.len(), dropped.len()), (NEWEST, 0))
+    let (rest, oldest) = sorted_out(saved_at((0..NEWEST + 3).iter().to_list()))
+    assert_eq((rest.len(), numbers(oldest)), (NEWEST, [1, 2, 3]))
+}
+
+test "the last version of each day stays" {
+    var times = [0, DAY - 1, DAY, DAY + 5, DAY + 9, 5 * DAY]
+    for i in 0..NEWEST {
+        times.push(9 * DAY + i)
+    }
+    let (kept, dropped) = sorted_out(saved_at(times))
+    assert_eq(numbers(dropped), [1, 3, 4])
+    assert_eq(numbers(kept).iter().take(4).to_list(), [2, 5, 6, 7])
+    // What stays would stay again.
+    assert_eq(numbers(sorted_out(kept).1), [])
+}
+
+test "one change drops only so many" {
+    let (kept, dropped) = sorted_out(saved_at((0..MOST_DROPPED + 100).iter().to_list()))
+    assert_eq((dropped.len(), kept[0].number), (MOST_DROPPED, MOST_DROPPED + 1))
+}
