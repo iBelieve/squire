@@ -24,7 +24,7 @@
 
 use super::changes::{Changes, Doing, Lists, Program, Touched, is_counted, is_list, lends};
 use super::linear::{Fact, Facts, HARD_WORK, HashMap, HashSet, Sum, Unknown, Unknowns, WORK, divisor};
-use super::{Check, Found, Seen, Spot, Which, before_code, generic};
+use super::{Check, Found, Seen, Spot, Which, before_code};
 use crate::ast::{
     Args, At, BinOp, Block, Callee, CaseName, Expr, FieldsPattern, Filled, FnDef, Maker, Node, Param,
     Pattern, Piece, Pos, Stmt, StmtKind, Target, UnOp, loop_head, walk as visit, walk_expr, walk_stmt,
@@ -1666,7 +1666,7 @@ impl<'p, 'a> Walk<'p, 'a> {
     fn whole_function(&mut self, def: &FnDef, ty: Option<&Ty>, mut s: State) -> Go<()> {
         self.note_assigned(&def.body.stmts);
         let (params, ret) = match ty {
-            Some(Ty::Fn(params, ret, _)) => (params.to_vec(), (**ret).clone()),
+            Some(Ty::Fn(params, ret, _)) => (params.to_vec(), ret.given()),
             _ => (Vec::new(), Ty::Nil),
         };
         let outer = std::mem::replace(&mut self.ret, ret);
@@ -2535,7 +2535,7 @@ impl Walk<'_, '_> {
         let Some(global) = checker.globals().get(name) else {
             return Ok(self.any(ty));
         };
-        let own = match generic(&global.scheme.ty) {
+        let own = match global.scheme.ty.is_generic() {
             true => ty.clone(),
             false => global.scheme.ty.clone(),
         };
@@ -3522,16 +3522,16 @@ impl Walk<'_, '_> {
             .get(name)
             .map(|g| g.scheme.ty.clone());
         let (types, ret, suspends) = match &signature {
-            Some(Ty::Fn(types, ret, eff)) => (types.to_vec(), (**ret).clone(), *eff == Eff::Suspends),
+            Some(Ty::Fn(types, ret, eff)) => (types.to_vec(), ret.given(), *eff == Eff::Suspends),
             _ => (Vec::new(), ty.clone(), true),
         };
-        let ret = if generic(&ret) { ty.clone() } else { ret };
+        let ret = if ret.is_generic() { ty.clone() } else { ret };
         let mut vars = HashMap::default();
         let mut key = format!("{name}(");
         let (mut places, mut vals, mut held) = (Vec::new(), Vec::new(), Vec::new());
         for (i, (param, arg)) in def.params.iter().zip(args).enumerate() {
             let ty = match types.get(i) {
-                Some(ty) if !generic(ty) => ty.clone(),
+                Some(ty) if !ty.is_generic() => ty.clone(),
                 _ => self.ty(arg),
             };
             let val = if param.changes {
