@@ -1,0 +1,22 @@
+// Tests of walk.sq.
+use @/package/code_only
+
+/// The kinds of names, numbers and calls in the code `source`, in order.
+fn walked(source: Str, into_functions: Bool) -> Result<List<Str>, Str> {
+    var seen: List<Str> = []
+    let look = fn(node: Node) {
+        if let .Expr(Expr { kind: .Var(name) | .Argument(name), .. }) = node {
+            seen.push(name.text)
+        }
+        false
+    }
+    let _ = any_node(code_only(source, line: 1).map_err(fn(e) { e.message })?, into_functions, look)
+    Ok(list(seen))
+}
+
+test "code is walked as it runs" {
+    assert_eq(walked("let (x, y) = (a, [b, c])\nif d {{ e.f(g) }} else {{ h }}\nwhile i {{ j }}\nfor z in k {{ l }}\nmatch m {{ 1 if n => o, _ => p }}", into_functions: false)?.join(""), "abcdeghijklmnop")
+    assert_eq(walked("a[b] = c + !d\ne.f = -g\nfn f() {{ let Some(x) = h else {{ i }} }}\nwhile let Some(x) = j {{ k }}\n\"{{l}}{{m}}\"\nP {{ x: n, ..o }}\nq?", into_functions: true)?.join(""), "abcdeghijklmnoq")
+    let inner = "fn f() {{ return a }}\nlet g = fn() {{ b }}\nfn h() requires c {{ d }}\nawait i()"
+    assert_eq((walked(inner, into_functions: true)?.join(""), walked(inner, into_functions: false)?.join("")), ("abcdi", "i"))
+}

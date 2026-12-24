@@ -1,0 +1,15 @@
+// Tests of things.sq.
+
+fn all_of(numbers: List<Int>) -> Things { numbers.iter().reduce(NOTHING, fn(all, n) { all.and(only(n)) }) }
+
+test "sets of things" {
+    let few = all_of([3, 0, 63])
+    let far = all_of([64, 3, 200])
+    assert_eq(few.numbers(), [0, 3, 63])
+    assert_eq(few.and(far).numbers(), [0, 3, 63, 64, 200])
+    assert_eq(few.and(far), far.and(few))
+    assert_eq((far.without(few).numbers(), far.without(only(200)), few.without(few)), ([64, 200], all_of([3, 64]), NOTHING))
+    assert_eq([200, 201, 500].iter().map(fn(n) { far.has_all(only(n)) }).to_list(), [true, false, false])
+    assert_eq([far.has_all(only(3)), far.has_all(few), few.has_all(far), few.has_all(NOTHING)], [true, false, false, true])
+    assert_eq((NOTHING.is_empty(), few.is_empty()), (true, false))
+}

@@ -3,11 +3,11 @@ use @/blobs/{Draft, keep, keep_again, load, load_all, too_many}
 use @/history/MOST_DROPPED
 use @/lists/{add_version, erase, listed, newest}
 use @/place/Place
-use @/store/{PART, Store, TMP, TRASH}
+use @/store/{PART, Store}
 use @/trash/{clean_up, set_aside}
 use @/unversioned/{is_unversioned, mark, parts}
 use @/versions/{Saved, Version, no_versions}
-use ext4/{Disk, FULL, Inode, MAX_READ, Memory, formatted}
+use ext4/{Disk, FULL, Inode, MAX_READ}
 
 /// The extended attribute with a file's labels, one a line.
 const LABELS = "user.squire.labels"
@@ -362,52 +362,4 @@ pub fn rename<D: Disk>(store: Store<D>, from: Place, to: Place, replace: Bool) -
         }
         store.volume.rename(folder(store, from.folder)?, from.entry, folder(store, to.folder)?, to.entry, replace)
     })
-}
-
-/// `parts`, one at a time, and then the error `why` unless that is "".
-fn sent(own parts: List<Bytes>, why: Str) -> Stream<Bytes, Str> {
-    for part in parts {
-        yield bytes(part)
-    }
-    if why != "" {
-        Err(why)?
-    }
-}
-
-/// Save `parts` as the file `place`, through a draft.
-fn save_parts(store: Store<Memory>, place: Place, own parts: List<Bytes>, why: Str) -> Result<Int, Str> {
-    let draft = Draft.new(store)
-    let result = await write_draft(store, place, sent(parts, why), draft, 1000)
-    if result is Err(_) {
-        draft.discard(store)
-    }
-    result
-}
-
-test "large files are saved in parts" {
-    let store = Store.open(formatted(.Plain)?)?
-    let place = Place.of(.User)?.join("file")?
-    let data = bytes(700)
-    assert_eq(await save_parts(store, place, [data, data, data], "")?, 1)
-    assert_eq(read_all(store, place)?.len(), 2100)
-    // The same contents again are kept once, and none of a draft is left.
-    assert_eq(await save_parts(store, place, [data, bytes(1400)], "")?, 2)
-    assert_eq(await save_parts(store, place, [data, data], "it was cut off"), Err("it was cut off"))
-    assert_eq(versions(store, place)?.len(), 2)
-    assert_eq(store.volume.list(store.inode(TMP)?)?.len(), 0)
-}
-
-test "a file can be removed when the disk is full" {
-    let store = Store.open(formatted(.Plain)?)?
-    let place = Place.of(.User)?.join("file")?
-    let _ = write_all(store, place, bytes("text"))?
-    let _ = store.change(fn() { store.make_file("{TMP}/filler", bytes(1)) })?
-    var at = 1
-    while store.change(fn() { store.volume.write(store.inode("{TMP}/filler")?, at, bytes(4096)) }) is Ok(_) {
-        at += 4096
-    }
-    assert_eq(write_all(store, Place.of(.User)?.join("other")?, bytes("more")), Err(FULL))
-    remove(store, place)?
-    assert_eq(store.find(place.path())?, None)
-    assert_eq(store.volume.list(store.inode(TRASH)?)?.len(), 0)
 }

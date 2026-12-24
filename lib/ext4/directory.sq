@@ -37,6 +37,7 @@ fn damaged<T>() -> Result<T, Str> {
 fn place(block: Bytes, at: Int) -> Result<Place, Str>
     requires at >= 0
     ensures Ok(here) => here.name_at == at + Head.size() && here.end <= block.len() && here.end % 4 == 0
+
 {
     if at + Head.size() > block.len() {
         return damaged()
@@ -53,6 +54,7 @@ fn place(block: Bytes, at: Int) -> Result<Place, Str>
 
 fn Place.name(self, block: Bytes) -> Bytes
     requires self.name_end <= block.len()
+
 {
     block[self.name_at..self.name_end]
 }
@@ -131,6 +133,7 @@ pub fn has_tail(block: Bytes) -> Bool {
 pub fn without_tail(block: Bytes) -> Result<Bytes, Str>
     requires block.len() >= 32
     ensures Ok(entries) => entries.len() == block.len() - TAIL
+
 {
     let end = block.len() - TAIL
     var entries = block[0..end]
@@ -151,6 +154,7 @@ pub fn without_tail(block: Bytes) -> Result<Bytes, Str>
 /// `seed`.
 pub fn with_tail(entries: Bytes, seed: U32) -> Bytes
     ensures result.len() == entries.len() + TAIL
+
 {
     var tail = bytes(TAIL)
     Head { inode: 0, size: u16(TAIL), name_length: 0, kind: TAIL_KIND }.write_to(tail, 0)
@@ -188,6 +192,7 @@ pub fn is_sound_folder(block: Bytes, seed: U32) -> Bool {
 pub fn with_new_sum(own block: Bytes, seed: U32) -> Bytes
     requires block.len() >= LEAST
     ensures result.len() == old(block.len())
+
 {
     if let Some((at, sum)) = own_sum(block, seed) {
         block.set_le(at, sum)
@@ -229,6 +234,7 @@ fn entry_size(length: Int) -> Int {
 pub fn add(own block: Bytes, name: Bytes, inode: Int, kind: Kind) -> Result<Option<Bytes>, Str>
     requires name.len() >= 1 && name.len() <= MAX_NAME
     ensures Ok(Some(new)) => new.len() == old(block.len())
+
 {
     let needed = entry_size(name.len())
     var at = 0
@@ -250,6 +256,7 @@ pub fn add(own block: Bytes, name: Bytes, inode: Int, kind: Kind) -> Result<Opti
 /// `block`, without the entry named `name`; None if it has none.
 pub fn remove(own block: Bytes, name: Bytes) -> Result<Option<Bytes>, Str>
     ensures Ok(Some(new)) => new.len() == old(block.len())
+
 {
     var at = 0
     // Where the entry before it starts.
@@ -275,6 +282,7 @@ pub fn remove(own block: Bytes, name: Bytes) -> Result<Option<Bytes>, Str>
 /// `block`, a folder's first, with `parent` as the folder it is in.
 pub fn with_parent(own block: Bytes, parent: Int) -> Result<Bytes, Str>
     ensures Ok(new) => new.len() == old(block.len())
+
 {
     // `..` comes second, after the folder itself.
     let here = place(block, place(block, 0)?.end)?
@@ -290,6 +298,7 @@ pub fn with_parent(own block: Bytes, parent: Int) -> Result<Bytes, Str>
 pub fn first_block(inode: Int, parent: Int, size: Int) -> Bytes
     requires size % 4 == 0 && size >= entry_size(1) + entry_size(2)
     ensures result.len() == size
+
 {
     let own_size = entry_size(1)
     put(put(bytes(size), at: 0, end: own_size, bytes("."), inode, .Folder), at: own_size, end: size, bytes(".."), parent, .Folder)
@@ -299,6 +308,7 @@ pub fn first_block(inode: Int, parent: Int, size: Int) -> Bytes
 pub fn next_block(name: Bytes, inode: Int, kind: Kind, size: Int) -> Bytes
     requires size % 4 == 0 && size >= entry_size(name.len())
     ensures result.len() == size
+
 {
     put(bytes(size), at: 0, end: size, name, inode, kind)
 }
@@ -308,6 +318,7 @@ fn put(own block: Bytes, at: Int, end: Int, name: Bytes, inode: Int, kind: Kind)
     requires at >= 0 && at % 4 == 0 && end % 4 == 0 && end <= block.len()
     requires at + entry_size(name.len()) <= end
     ensures result.len() == old(block.len())
+
 {
     let head = Head { inode: u32(inode), size: u16(end - at), name_length: u8(name.len()), kind: code(kind) }
     head.write_to(block, at)
@@ -333,95 +344,4 @@ fn kind(code: Int) -> Kind {
         7 => .Link,
         _ => .Special,
     }
-}
-
-/// For the tests: an entry `length` bytes long.
-fn entry(inode: Int, name: Str, length: Int, code: Int) -> Bytes {
-    let head = Head { inode: u32(inode), size: u16(length), name_length: u8(name.byte_len()), kind: u8(code) }
-    let made = head.to_bytes() + bytes(name)
-    made + bytes(length - made.len())
-}
-
-test "a block's entries, without itself, its parent and what was deleted" {
-    let block = entry(5, ".", length: 12, code: 2) + entry(2, "..", length: 12, code: 2) + entry(0, "gone", length: 12, code: 1) +
-        entry(12, "a.txt", length: 16, code: 1) + entry(13, "docs", length: 20, code: 2) + entry(14, "tty", length: 12, code: 3)
-    let found = entries(block)?
-    assert_eq(found, [
-        Entry { name: "a.txt", inode: 12, kind: .File },
-        Entry { name: "docs", inode: 13, kind: .Folder },
-        Entry { name: "tty", inode: 14, kind: .Special },
-    ])
-    assert_eq(inode_of(block, name: bytes("docs"))?, Some(13))
-    assert_eq(inode_of(block, name: bytes(".."))?, Some(2))
-    assert_eq(inode_of(block, name: bytes("gone"))?, None)
-    assert_eq(inode_of(block, name: bytes("doc"))?, None)
-}
-
-test "a block's checksum looks like an unused entry" {
-    let entries_only = first_block(inode: 12, parent: 2, size: 64 - TAIL)
-    let whole = with_tail(entries_only, 7)
-    assert_eq(whole.len(), 64)
-    assert_eq(entries(whole)?, [])
-    assert(is_sound_folder(whole, 7) && !is_sound_folder(whole, 8), "its checksum depends on the seed")
-    assert_eq(without_tail(whole)?, entries_only)
-    for at in 0..64 {
-        var wrong = bytes(whole)
-        wrong[at] ^= 1
-        assert(!is_sound_folder(wrong, 7), "a change of byte {at}")
-    }
-}
-
-test "damaged entries are an error, not an endless loop" {
-    let damaged = Err("the file system is damaged: a folder's entries make no sense")
-    var block = entry(12, "abc", length: 12, code: 1)
-    // No length, one too short for the name, not a multiple of 4, and past
-    // the end of the block.
-    for length in [0, 8, 11, 16] {
-        block.set_le(4, u16(length))
-        assert_eq(entries(block), damaged)
-    }
-    for name in ["", "a/b"] {
-        let refused = Err("the file system is damaged: a folder has a name that cannot be one")
-        assert_eq(entries(entry(12, name, length: 12, code: 1)), refused)
-    }
-}
-
-test "entries go where there is room, and leave it to the one before them" {
-    let block = first_block(inode: 12, parent: 2, size: 64)
-    assert_eq(inode_of(block, name: bytes("."))?, Some(12))
-    assert_eq(inode_of(block, name: bytes(".."))?, Some(2))
-    let one = add(block: bytes(block), name: bytes("abcde"), 13, .File)?.ok_or("there is no room")?
-    // The 24 bytes that are left take a name of up to 16.
-    assert_eq(add(block: bytes(one), name: bytes("a name of 17 byte"), 14, .File)?, None)
-    let two = add(block: bytes(one), name: bytes("a name of 16 byt"), 14, .Folder)?.ok_or("there is no room")?
-    assert_eq(entries(two)?, [
-        Entry { name: "abcde", inode: 13, kind: .File },
-        Entry { name: "a name of 16 byt", inode: 14, kind: .Folder },
-    ])
-    assert_eq(add(block: bytes(two), name: bytes("x"), 15, .File)?, None)
-    let less = remove(block: bytes(two), name: bytes("abcde"))?.ok_or("it is not there")?
-    assert_eq(entries(less)?, [Entry { name: "a name of 16 byt", inode: 14, kind: .Folder }])
-    assert_eq(remove(block: bytes(less), name: bytes("abcde"))?, None)
-    assert(add(block: bytes(less), name: bytes("x"), 15, .File)? is Some(_), "the room is free again")
-    // The first entry has none before it.
-    var alone = remove(block: next_block(bytes("x"), 15, .File, 32), name: bytes("x"))?.ok_or("it is not there")?
-    assert_eq(entries(alone)?, [])
-    let again = add(block: alone, name: bytes("a name of 24 bytes, whole"), 16, .File)?
-    assert_eq(again, None)
-}
-
-test "a folder's first block says what it is in" {
-    let block = first_block(inode: 12, parent: 2, size: 64)
-    let moved = with_parent(block: bytes(block), 20)?
-    assert_eq(moved, first_block(inode: 12, parent: 20, size: 64))
-    let damaged = Err("the file system is damaged: a folder's entries make no sense")
-    assert_eq(with_parent(block: next_block(bytes("x"), 15, .File, 64), 20), damaged)
-    assert_eq(with_parent(block: entry(12, ".", length: 12, code: 2) + entry(0, "..", length: 52, code: 2), 20), damaged)
-}
-
-test "what cannot be a name" {
-    for name in ["", ".", "..", "a/b", "a\0"] {
-        assert(check_name(name) != Ok(nil), name)
-    }
-    assert_eq(check_name("..."), Ok(nil))
 }

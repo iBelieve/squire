@@ -215,11 +215,20 @@ pub fn checked_program(source: impl Into<Source>, prove: bool) -> Result<Checked
         true => mistakes(&crate::compile::proofs(&checker, &blocks, &public(&blocks[1]))),
         false => Vec::new(),
     };
-    let program = blocks.pop().expect("the program");
+    let program = source.own_code(blocks.pop().expect("the program"));
+    let mut todos = with_todos(Vec::new(), &checker);
+    let mut mistakes = mistakes;
+    if source.leaves_out_tests() {
+        let tests = checked_program(source.for_tests(), false)?;
+        todos = tests.todos;
+        mistakes.extend(tests.mistakes);
+    } else if source.is_library() {
+        mistakes.extend(crate::only_tests::found(&source, &read.text, &program, &[], &[]));
+    }
     Ok(Checked {
         source: read.text,
-        program: source.own_code(program),
-        todos: with_todos(Vec::new(), &checker),
+        program,
+        todos,
         mistakes,
         checker,
     })
@@ -256,15 +265,16 @@ pub struct Checked {
     pub program: Block,
     /// The `todo()`s in it, which are no error outside CI.
     pub todos: Vec<Diagnostic>,
-    /// The contracts in it that are never true somewhere, if asked for.
+    /// What is in it that only tests use, and the contracts that are never
+    /// true somewhere, if asked for.
     pub mistakes: Vec<Diagnostic>,
     /// What checked it, which knows its types.
     pub checker: Checker,
 }
 
 impl Checked {
-    /// Every error in it: its `todo()`s, its contracts that are never true
-    /// and its repeats, in line order.
+    /// Every error in it: its `todo()`s, its [`mistakes`](Self::mistakes) and
+    /// its repeats, in line order.
     pub fn diagnostics(&self) -> Vec<Diagnostic> {
         let mut found = self.todos.clone();
         found.extend(self.mistakes.clone());
@@ -702,6 +712,25 @@ static CODES: &[Code] = &[
             "the interface gives",
             "the interface lends",
             "but the interface has it as",
+        ],
+    },
+    Code {
+        name: "test-only",
+        title: "a function only tests call, in the program's code",
+        explain: "What only tests need is no part of the program. The tests of url.sq can be in url_test.sq\n\
+                  beside it (main_test.sq for main.sq, lib_test.sq for lib.sq), which has every name that\n\
+                  url.sq has, and is left out of builds: functions, types and lets that tests share go\n\
+                  there, and can call what a fake has. Only other files of tests can use what is in one,\n\
+                  such as a setup_test.sq that several of them share. So a function elsewhere that tests\n\
+                  call and nothing else does is an error: move it, with the tests that call it. (Not a\n\
+                  library's pub functions: they are for who uses it.)\n\n\
+                  use @/setup_test/evening          // in main_test.sq\n\
+                  test \"it is late\" { evening(); assert(is_late(), \"late\") }",
+        patterns: &[
+            "only tests call",
+            "is only for tests, so",
+            "so only tests can call it",
+            "only tests use",
         ],
     },
     Code {

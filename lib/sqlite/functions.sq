@@ -347,33 +347,3 @@ fn replaced(s: Str, from: Str, to: Str) -> Result<Value, Str> {
     }
     Ok(.Text(parts.join(to)))
 }
-
-fn call(name: Str, values: List<Value>) -> Result<Value, Str> {
-    Function.named(name, values.len())?.call(values, .Binary)
-}
-
-test "parts of text" {
-    for (place, count, part) in [(2, 3, "ell"), (0, 3, "he"), (2, -1, "h"), (-10, 7, "he"), (2, -5, "h"), (-3, 99, "llo"), (9, 1, "")] {
-        assert_eq(call("substr", [.Text("hello"), .Integer(place), .Integer(count)]), Ok(.Text(part)))
-    }
-    assert_eq(call("substr", [.Text("æbc"), .Integer(-2)]), Ok(.Text("bc")))
-    assert_eq(call("substr", [.Blob(bytes("abc")), .Integer(2)]), Ok(.Blob(bytes("bc"))))
-    assert_eq(call("substr", [.Text("abc"), .Integer(LEAST), .Integer(MOST)]), Ok(.Text("ab")))
-    assert_eq(call("trim", [.Text("xaxbx"), .Text("xy")]), Ok(.Text("axb")))
-    assert_eq(call("instr", [.Text("æb"), .Text("b")]), Ok(.Integer(2)))
-    assert_eq(call("instr", [.Blob(bytes("æ")), .Blob(bytes([u8(0xa6)]))]), Ok(.Integer(2)))
-}
-
-test "text that would be too big is an error" {
-    let big = Value.Text(bytes(1_000_000).utf8().ok_or("not text")?)
-    assert(call("concat", [big, big]) is Err(_), "concat")
-    assert(call("hex", [big]) is Err(_), "hex")
-    var letters = bytes(1000)
-    for i in 0..letters.len() {
-        letters[i] = 'a'
-    }
-    let many = Value.Text(letters.utf8().ok_or("not text")?)
-    assert(call("replace", [many, .Text("a"), many]) is Ok(_), "it fits")
-    assert(call("replace", [many, .Text("a"), .Text("{many.text()}{many.text()}")]) is Err(_), "replace")
-    assert(call("quote", [big]) is Ok(_), "it fits")
-}

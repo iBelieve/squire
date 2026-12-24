@@ -94,7 +94,8 @@ pub fn Session.files(self, world: Option<World>, wants_all: Bool) -> Result<Writ
     let Some((read, sources)) = take(self.program) else { return Err(refused([])) }
     let checker = self.checker
     checker.data_lets = self.keeps_data_lets
-    checker.private = Map.from(read.private.iter().map(fn(one) { (one.name, lines_of(sources, one.file)) }))
+    checker.private = Map.from(read.private.iter().map(fn(one) { (one.name, lines_for(sources, one.file)) }))
+    checker.left_out = Set.from(read.left_out.iter())
     let Some(of) = world else { return self.check(read.stmts, wants_all) }
     let program = read.fit_fakes(of.imports).map_err(refused)?
     let made = code_only(of.preamble, of.line).map_err(fn(e) { refused([Problem { at: e.at, message: e.message, is_syntax: true }]) })?
@@ -120,6 +121,12 @@ pub fn Session.files(self, world: Option<World>, wants_all: Bool) -> Result<Writ
 }
 
 fn refused(problems: List<Problem>) -> Refusal { Refusal { problems, todos: [], incomplete: false } }
+
+/// The lines of the file, and of the one with its tests, if that is there.
+fn lines_for(sources: Sources, file: Int) -> List<(U32, U32)> {
+    let tests = (0..sources.files.len()).iter().filter(fn(i) { sources.tested_by(i) == Some(file) })
+    [lines_of(sources, file)] + tests.map(fn(i) { lines_of(sources, i) }).to_list()
+}
 
 /// The first line of the file, and the first after it.
 fn lines_of(sources: Sources, file: Int) -> (U32, U32) {

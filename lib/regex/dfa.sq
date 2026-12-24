@@ -1,8 +1,7 @@
 // The fast way through a program: a state is all the steps that a text can be
 // at, and a table says to which one each byte leads. States are made when a
 // text first gets to them, because a pattern can have far too many.
-use @/program/{Program, Side, Thread, Walker, byte_or_end, compile, side_of}
-use @/syntax/parse
+use @/program/{Program, Side, Thread, Walker, byte_or_end, side_of}
 
 /// The row of the table for the state that finds nothing more.
 const DEAD = 1
@@ -102,6 +101,7 @@ fn Dfa.find_home(self) {
 /// away from `home`. Near the end, it can be an earlier one.
 fn Dfa.skip(self, text: Str, last: Int) -> Int
     requires last >= 0 && last < text.byte_len()
+
 {
     var at = last + 1
     while at + 16 <= text.byte_len() {
@@ -177,6 +177,7 @@ fn Dfa.is_row(self, row: Int) -> Bool { row > 0 && row < self.table.len() && row
 /// The entry of the table at `column` of `row`.
 fn Dfa.entry(self, row: Int, column: Int) -> Int
     requires self.is_row(row) && column >= 0 && column < self.width
+
 {
     let known = self.table[row + column]
     if known == 0 { self.fill(row, column) } else { known }
@@ -185,6 +186,7 @@ fn Dfa.entry(self, row: Int, column: Int) -> Int
 /// Work out the entry of the table at `column` of `row`.
 fn Dfa.fill(self, row: Int, column: Int) -> Int
     requires self.is_row(row) && column >= 0 && column < self.width
+
 {
     let program = self.walker.program
     let state = self.states[row / self.width]
@@ -237,6 +239,7 @@ fn Dfa.column_at(self, text: Str, at: Int) -> Int {
 /// `any`, where the first that is known to fit does, which is sooner.
 pub fn Dfa.end_of(self, text: Str, from: Int, any: Bool) -> Option<Int>
     requires from >= 0 && from <= text.byte_len()
+
 {
     var row = self.first(side_of(byte_or_end(text, from - 1)))
     var found = None
@@ -272,6 +275,7 @@ pub fn Dfa.end_of(self, text: Str, from: Int, any: Bool) -> Option<Int>
 /// `text` and start at byte `from` or later. The program goes backwards.
 pub fn Dfa.start_of(self, text: Str, from: Int, end: Int) -> Option<Int>
     requires from >= 0 && from <= end && end <= text.byte_len()
+
 {
     var row = self.first(side_of(byte_or_end(text, end)))
     var found = None
@@ -289,41 +293,4 @@ pub fn Dfa.start_of(self, text: Str, from: Int, end: Int) -> Option<Int>
         at -= 1
     }
     found
-}
-
-fn dfa_of(pattern: Str, backwards: Bool) -> Result<Dfa, Str> { Ok(Dfa(compile(parse(pattern)?.node, backwards)?)) }
-
-test "where texts start and end" {
-    for (pattern, text, found) in [
-        ("b+", "abbbc", Some((1, 4))),
-        ("b+?", "abbbc", Some((1, 2))),
-        ("a|ab", "xab", Some((1, 2))),
-        ("ab|a", "xab", Some((1, 3))),
-        (r"\bé", "aé é", Some((1, 3))),
-        ("^", "", Some((0, 0))),
-        ("x", "abc", None),
-    ] {
-        assert_eq(dfa_of(pattern, backwards: false)?.end_of(text, from: 0, any: false), found.map(fn(at) { at.1 }))
-        if let Some((start, end)) = found {
-            assert_eq(dfa_of(pattern, backwards: true)?.start_of(text, from: 0, end), Some(start))
-        }
-    }
-}
-
-test "any text that fits is enough" {
-    assert_eq(dfa_of("a+", backwards: false)?.end_of("aaaa", from: 0, any: true), Some(1))
-}
-
-test "a table that is full starts again" {
-    // Which of the last 8 characters were an a makes 256 states.
-    let dfa = dfa_with(compile(parse(r"a[ab]{7}c")?.node, backwards: false)?, limit: 400)
-    let text = StrBuilder()
-    var number = 1
-    for _ in 0..2000 {
-        number = number * 48271 % 0x7fff_ffff
-        text.push_char(if number & 64 == 0 { 'a' } else { 'b' })
-    }
-    text.push("abbbbbbbc")
-    assert_eq(dfa.end_of(text.to_str(), from: 0, any: false), Some(2009))
-    assert(dfa.table.len() + dfa.kept <= 400 + dfa.width + 9, "it is not larger than it can be")
 }
