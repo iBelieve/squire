@@ -317,6 +317,7 @@ mod tests {
             "apps/ping.sq",
             "apps/fetch",
             "components/http",
+            "components/egress",
             "components/pong.sq",
             "drivers/pl011.sq",
             "drivers/virtio-rng.sq",

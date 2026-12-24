@@ -2560,7 +2560,7 @@ impl Interp {
         let (list, index, new) = self.item_to_change(list, index, new, env).await?;
         match (list, new) {
             (Value::List(items), new) => {
-                if let Err(e) = items.changeable() {
+                if let Err(e) = self.changeable(&items) {
                     return self.fail(e);
                 }
                 let i = self.index(&index, items.borrow().len())?;
