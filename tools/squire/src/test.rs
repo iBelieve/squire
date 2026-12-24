@@ -596,7 +596,10 @@ mod tests {
         };
         let shown = |only: Option<&str>| {
             let mut lines = Vec::new();
-            let totals = test_files(&[file.clone()], &options, only, |line| lines.push(line)).unwrap();
+            let totals = test_files(std::slice::from_ref(&file), &options, only, |line| {
+                lines.push(line)
+            })
+            .unwrap();
             assert_eq!((totals.passed, totals.failed), (1, 0), "{lines:?}");
             (lines, totals.broken)
         };
@@ -947,7 +950,7 @@ mod tests {
         );
         write(
             "p/hours_test.sq",
-            "use @/setup_test/evening\ntest \"module\" {\n    evening()\n    assert(is_late(NIGHT) && is_evening(NIGHT), \"late\")\n}\nlet NIGHT = u64(20)\n",
+            "use @/setup_test/evening\ntest \"module\" {\n    evening()\n    assert(is_late(night) && is_evening(night), \"late\")\n}\nlet night = hour(20)\nfn hour(n: Int) -> U64 { u64(n) }\n",
         );
         write(
             "alone_test.sq",
