@@ -949,7 +949,7 @@ pub fn list_slice(c: &mut Compiler, ty: &Ty) -> u32 {
 
 /// For each index of the list in local `at`, of the struct type `list`, in a
 /// local: what `each` does.
-fn each_index(
+pub(super) fn each_index(
     f: &mut FnGen,
     list: u32,
     at: u32,

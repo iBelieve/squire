@@ -303,8 +303,19 @@ impl Suite {
     /// ([`crate::compile::test_export`]), to call in an instance of its
     /// own.
     pub fn compile(&self) -> Result<Vec<u8>, String> {
+        self.module(false)
+    }
+
+    /// [`Suite::compile`], with every secret passed through an import as it
+    /// is made and as it is revealed ([`crate::compile::MARKS`]), for a
+    /// caller who watches what the code does with them.
+    pub fn compile_marked(&self) -> Result<Vec<u8>, String> {
+        self.module(true)
+    }
+
+    fn module(&self, marked: bool) -> Result<Vec<u8>, String> {
         let tests: Vec<&Stmt> = self.bodies().map(|(stmt, ..)| stmt).collect();
-        crate::compile::test_module(&self.checker, &self.blocks, &tests, &self.imports)
+        crate::compile::test_module(&self.checker, &self.blocks, &tests, &self.imports, marked)
     }
 
     /// Run test `i` in the interpreter. It recurses deeply: call this on a

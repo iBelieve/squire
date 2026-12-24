@@ -3,7 +3,7 @@
 //! `select` (an engine may make a branch of one), and no comparison.
 
 use super::func::FnGen;
-use super::{Compiler, Lowered};
+use super::{Compiler, Lowered, helpers, rt};
 use crate::types::{Ty, Width};
 use wasm_encoder::{Instruction as I, ValType};
 
@@ -14,6 +14,68 @@ fn all(f: &mut FnGen, code: &[I<'static>]) {
     for i in code {
         f.emit(i.clone());
     }
+}
+
+/// Which way a value goes: into a secret, or out of one.
+#[derive(Clone, Copy)]
+pub enum Mark {
+    Hide,
+    Show,
+}
+
+/// `secret(x)` and `x.reveal()`, for the value of type `ty` on the stack. In compiled code a secret is
+/// what it is a secret of, so this is nothing, but for a build that marks secrets
+/// ([`super::test_module`]). Bytes are then a copy, as those they came from are what they were.
+pub fn mark(f: &mut FnGen, c: &mut Compiler, ty: &Ty, mark: Mark) -> Gen {
+    let Some(marks) = c.marks else { return Ok(()) };
+    let import = I::Call(marks[mark as usize]);
+    match ty {
+        Ty::Bytes => {
+            let name = match mark {
+                Mark::Hide => "hide",
+                Mark::Show => "show",
+            };
+            let val = c.val(ty);
+            let copy = helpers::helper(c, name, ty, vec![val], Some(val), |_, f| {
+                let field = |field_index| I::StructGet {
+                    struct_type_index: rt::ty::buf,
+                    field_index,
+                };
+                all(
+                    f,
+                    &[I::LocalGet(0), I::Call(rt::func::bytes_copy), I::LocalSet(0)],
+                );
+                helpers::each_index(f, rt::ty::buf, 0, |f, i| {
+                    all(f, &[I::LocalGet(0), field(1), I::LocalGet(i)]);
+                    all(
+                        f,
+                        &[
+                            I::LocalGet(0),
+                            field(1),
+                            I::LocalGet(i),
+                            I::ArrayGetU(rt::ty::bytes),
+                        ],
+                    );
+                    all(
+                        f,
+                        &[
+                            I::I64ExtendI32U,
+                            import,
+                            I::I32WrapI64,
+                            I::ArraySet(rt::ty::bytes),
+                        ],
+                    );
+                    Ok(())
+                })?;
+                f.emit(I::LocalGet(0));
+                Ok(())
+            })?;
+            f.emit(I::Call(copy));
+        }
+        Ty::Bool => all(f, &[I::I64ExtendI32U, import, I::I32WrapI64]),
+        _ => f.emit(import),
+    }
+    Ok(())
 }
 
 /// Take the two i64s on the stack off it: the locals they are in.

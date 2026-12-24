@@ -15,3 +15,7 @@ path = "src/main.rs"
 lang = { path = "../../lang", default-features = false }
 # `squire test` runs each test compiled too.
 wasmtime = { workspace = true, features = ["cranelift", "runtime", "gc", "gc-copying", "std"] }
+
+[dev-dependencies]
+# Code that shows its secrets, which no Squire code compiles to.
+wat = { workspace = true }

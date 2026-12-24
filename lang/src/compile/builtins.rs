@@ -366,13 +366,12 @@ pub fn abs(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     Ok(())
 }
 
-/// `secret(x)` and `x.reveal()`: in compiled code a secret is what it is a secret of.
-pub fn secret(_: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
-    Ok(())
+pub fn secret(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    secrets::mark(f, c, &tys[0], secrets::Mark::Hide)
 }
 
-pub fn reveal(_: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
-    Ok(())
+pub fn reveal(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    secrets::mark(f, c, &tys[0], secrets::Mark::Show)
 }
 
 pub fn pick(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {

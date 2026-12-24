@@ -4,7 +4,7 @@
 //! squire check [--json] [--wit DIR] FILE...   every error in each file
 //! squire fix [--json] [--wit DIR] FILE...     make the fixes that errors name
 //! squire health [--json] [--wit DIR] FILE...  how close each file is to the limits
-//! squire test [--json] [--wit DIR] [--only TEXT] FILE...   run its tests
+//! squire test [--json] [--wit DIR] [--timing] [--only TEXT] FILE...   run its tests
 //! squire api [--json] [--wit DIR] FILE|INTERFACE...   what each offers other code, as signatures
 //! squire prove [--json] [--wit DIR] FILE...   which contracts it proves
 //! squire explain CODE                         why an error is one, and the fix
@@ -67,7 +67,9 @@
 //! package has.
 //!
 //! `test` runs the `test "name" { ... }` blocks of each file or package
-//! (with `--only`, those with TEXT in their name): see [`test`]. For it,
+//! (with `--only`, those with TEXT in their name): see [`test`]. With
+//! `--timing`, it checks that the time they take shows no secret: see
+//! [`timing`]. For it,
 //! FILE can also be any folder, for every program in it.
 //!
 //! `prove` lists the contracts of each file or package, and which of them
@@ -82,12 +84,13 @@ use lang::package::{MANIFEST, Manifest, Source};
 use lang::risk::{self, Risk};
 mod prove;
 mod test;
+mod timing;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: squire check [--json] [--wit DIR] FILE...\n       squire fix [--json] [--wit DIR] FILE...\n       squire health [--json] [--wit DIR] FILE...\n       squire test [--json] [--wit DIR] [--only TEXT] FILE...\n       squire api [--json] [--wit DIR] FILE|INTERFACE...\n       squire prove [--json] [--wit DIR] FILE...\n       squire explain [CODE]";
+const USAGE: &str = "usage: squire check [--json] [--wit DIR] FILE...\n       squire fix [--json] [--wit DIR] FILE...\n       squire health [--json] [--wit DIR] FILE...\n       squire test [--json] [--wit DIR] [--timing] [--only TEXT] FILE...\n       squire api [--json] [--wit DIR] FILE|INTERFACE...\n       squire prove [--json] [--wit DIR] FILE...\n       squire explain [CODE]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -95,9 +98,10 @@ fn main() -> ExitCode {
         Some("check") => files(&args[1..]).map_or_else(|e| e, |o| check(&o)),
         Some("fix") => files(&args[1..]).map_or_else(|e| e, |o| fix(&o)),
         Some("health") => files(&args[1..]).map_or_else(|e| e, |o| health(&o)),
-        Some("test") => test_options(&args[1..]).map_or_else(|e| e, |(o, only)| test::run(o, only)),
+        Some("test") => test_options(&args[1..]).map_or_else(|e| e, |(o, tests)| test::run(o, tests)),
         Some("api") => files(&args[1..]).map_or_else(|e| e, |o| print_api(&o)),
         Some("prove") => files(&args[1..]).map_or_else(|e| e, prove::run),
+        Some(timing::COMMAND) => timing::run_tests(&args[1..]),
         Some("explain") => explain(args.get(1).map(String::as_str)),
         _ => {
             eprintln!("{USAGE}");
@@ -114,17 +118,21 @@ struct Options {
 }
 
 /// What `test` is asked: as [`files`], and the text of `--only`.
-fn test_options(args: &[String]) -> Result<(Options, Option<String>), ExitCode> {
+fn test_options(args: &[String]) -> Result<(Options, test::Tests), ExitCode> {
     let mut args = args.to_vec();
-    let mut only = None;
+    let mut tests = test::Tests::default();
+    if let Some(at) = args.iter().position(|a| a == "--timing") {
+        args.remove(at);
+        tests.timing = true;
+    }
     if let Some(at) = args.iter().position(|a| a == "--only") {
         if at + 1 == args.len() {
             eprintln!("--only needs some of a test's name\n{USAGE}");
             return Err(ExitCode::from(2));
         }
-        only = args.drain(at..at + 2).nth(1);
+        tests.only = args.drain(at..at + 2).nth(1);
     }
-    Ok((files(&args)?, only))
+    Ok((files(&args)?, tests))
 }
 
 fn files(args: &[String]) -> Result<Options, ExitCode> {
