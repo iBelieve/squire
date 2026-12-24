@@ -3,7 +3,7 @@
 
 use super::{Encoded, Problem, Purity, Refusal, Sources, World};
 use crate::lexer::SyntaxError;
-use crate::squire::parser::syntax as wire;
+pub use crate::squire::parser::syntax as wire;
 
 super::from_wire!(wire);
 
@@ -24,6 +24,11 @@ pub fn program(sources: &Sources, world: &[&str], tests: bool) -> Result<Encoded
     wire::program(&to_wire(sources), &world, tests)
         .map(encoded)
         .map_err(|all| all.into_iter().map(problem).collect())
+}
+
+/// The module of `parts`, in pieces.
+pub fn module(parts: &wire::Parts) -> Result<Vec<Vec<u8>>, String> {
+    wire::module(parts)
 }
 
 pub struct Checker(wire::Checker);
