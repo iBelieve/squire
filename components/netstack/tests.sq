@@ -900,11 +900,16 @@ test "a datagram goes whole or not at all" {
     let full = Err("too much waits to be sent already")
     // While it is not known where b is, some wait for that.
     assert_eq((send(40_000), send(40_000), send(1)), (Ok(nil), full, Ok(nil)))
+    assert(!net.a.is_sent(B) && net.a.is_sent(0x0a00_0009), "they wait for b's address")
     let _ = net.a.neighbors.learn(B, net.b.mac, net.now, is_wanted: true)
     // While the link takes none, some more wait for that.
     assert_eq((send(40_000), send(40_000), send(40_000)), (Ok(nil), Ok(nil), full))
     assert_eq(net.a.take_frames().len(), 56)
-    assert(net.a.has_room_for(65_507), "nothing waits")
+    assert(net.a.has_room_for(65_507) && net.a.is_sent(B), "nothing waits")
+    // One more byte takes one more frame.
+    net.a.put_back((0..63).iter().map(fn(_) { bytes(60) }).to_list())
+    assert_eq((net.a.has_room_for(1472), net.a.has_room_for(1473)), (true, false))
+    let _ = net.a.take_frames()
     assert_eq(send(65_507), Ok(nil))
     assert(!net.a.has_room_for(65_507) && net.a.has_room_for(20_000), "45 frames wait")
     assert_eq(net.a.take_frames().len(), 45)

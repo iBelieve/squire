@@ -82,6 +82,11 @@ pub fn Neighbors.hold(self, address: U32, own packets: List<Bytes>, now: Int) ->
     question.hold(packets) && self.ask(question)
 }
 
+/// Whether packets wait until it is known where `address` is.
+pub fn Neighbors.holds(self, address: U32) -> Bool {
+    self.questions.iter().any(fn(question) { question.address == address && question.held.len() > 0 })
+}
+
 /// The addresses to ask for now.
 pub fn Neighbors.due(self, now: Int) -> List<U32> {
     var asks: List<U32> = []

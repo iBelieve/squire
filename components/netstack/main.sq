@@ -251,10 +251,11 @@ provide squire:net/Sockets {
 
     fn UdpSocket.send_to(self, address: Ipv4Address, port: U16, data: Bytes) -> Result<Nil, Str> {
         let stack = stack()?
+        let to = from_address(address)
         await until(stack, fn() { stack.has_room_for(data.len()) })?
-        stack.send_to(self.socket, from_address(address), port, data, now())?
+        stack.send_to(self.socket, to, port, data, now())?
         // A large one goes in more frames than the card takes at once.
-        await until(stack, fn() { stack.to_send.len() == 0 })
+        await until(stack, fn() { stack.is_sent(to) })
     }
 
     fn UdpSocket.receive_from(self) -> Result<Option<Datagram>, Str> {

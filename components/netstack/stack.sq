@@ -37,6 +37,7 @@ const MAX_KEPT = 128 * 1024
 
 /// The most data in a datagram.
 const MAX_DATAGRAM = 65507
+const UDP_HEADER = 8
 
 /// Local ports for connections and sockets: from the first of them on (RFC
 /// 6335's dynamic ports).
@@ -354,7 +355,15 @@ fn Stack.send_arp(self, operation: U16, source: U32, target: U32, mac: Bytes) {
 pub fn Stack.has_room_for(self, size: Int) -> Bool
     requires size >= 0
 {
-    self.to_send.len() + min(size, MAX_DATAGRAM) / MAX_WHOLE + 1 <= MAX_WAITING
+    self.to_send.len() + (min(size, MAX_DATAGRAM) + UDP_HEADER - 1) / MAX_WHOLE + 1 <= MAX_WAITING
+}
+
+/// Whether nothing for `address` waits here any more, for the link or for the
+/// news of where that is.
+pub fn Stack.is_sent(self, address: U32) -> Bool {
+    let gateway = self.settings.and_then(fn(settings) { settings.gateway })
+    self.to_send.len() == 0 && !self.neighbors.holds(address) &&
+        !gateway.map(fn(near) { self.neighbors.holds(near) }).unwrap_or(false)
 }
 
 /// Send `packet`, once it is known where to. Gives whether it will be: not
