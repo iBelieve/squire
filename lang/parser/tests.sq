@@ -433,6 +433,8 @@ test "what is wrong with a function" {
         ("fn List<Option<5>>.f(self) {{}}", "1:16: expected a name, found 5"),
         ("fn List<Option<T>.f(self) {{}}", "1:18: expected >, found ."),
         ("fn List<(T)>.f(self) {{}}", "1:12: a tuple type has two or more parts, like (Int, Str)"),
+        ("fn List<comptime T>.f(self) {{}}", "1:9: only a function that is no method takes a comptime type parameter"),
+        ("fn List<T>.f<comptime U>(self) {{}}", "1:13: only a function that is no method takes a comptime type parameter"),
         ("fn List<fn() -> T>.f(self) {{}}", "1:9: expected a name, found fn"),
         ("fn P.F(self) {{}}", "1:7: function names start with a lowercase letter, like f"),
         ("fn f(x = 5) {{}}", "1:10: give x its type before its default, like x: Int = 0"),
