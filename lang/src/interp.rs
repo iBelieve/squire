@@ -276,6 +276,7 @@ struct TraitDefaults {
 
 mod lend;
 use lend::Lent;
+pub(crate) use lend::Made;
 
 /// The interpreter. A clone runs the same program: they share its
 /// [`State`]. A Stream's writer keeps one, as it runs between the calls
@@ -304,10 +305,8 @@ impl std::ops::Deref for Interp {
 /// The arguments of a call.
 struct Passed {
     values: Vec<Value>,
-    /// The resources made just to be lent, to drop after the call.
-    temps: Vec<Value>,
-    /// Those lent from where they stay.
-    lent: Lent,
+    /// What the call uses, or what uses the Iter it gives.
+    made: Made,
 }
 
 /// What changes as a program runs.
@@ -1190,19 +1189,20 @@ impl Interp {
         }
     }
 
+    /// The code that gave `result` was the last to use what `made` keeps:
+    /// what waited for that drops, then what was made just for it.
+    fn done_with(&self, made: Made, result: Eval) -> Eval {
+        match self.give_back(made.lent, result) {
+            Ok(value) => self.drop_all(made.temps).map(|()| value),
+            Err(flow) => Err(self.abandon(flow, made.temps)),
+        }
+    }
+
     /// [`Self::abandon`], for a call that was lent `lent` so far.
     fn abandon_lent(&self, lent: Lent, flow: Flow, taken: Vec<Value>) -> Flow {
         match self.give_back(lent, Err(flow)) {
             Err(flow) => self.abandon(flow, taken),
             Ok(_) => unreachable!("it failed or left"),
-        }
-    }
-
-    /// Drop `made`, which the code that gave `result` was the last to use.
-    fn done_with(&self, result: Eval, made: Vec<Value>) -> Eval {
-        match result {
-            Ok(value) => self.drop_all(made).map(|()| value),
-            Err(flow) => Err(self.abandon(flow, made)),
         }
     }
 
@@ -1287,9 +1287,10 @@ impl Interp {
             }
             // What was made for an Iter lasts as long as this call uses it.
             if let Value::Iter(it) = &value {
-                let made = it.temps.take();
-                taken.extend(made.iter().cloned());
-                temps.extend(made);
+                let made = it.made.take();
+                taken.extend(made.temps.iter().cloned());
+                temps.extend(made.temps);
+                lent.join(made.lent);
             }
             values.push(value);
         }
@@ -1299,15 +1300,20 @@ impl Interp {
                 Err(flow) => return Err(self.abandon_lent(lent, flow, taken)),
             };
         }
-        Ok(Passed { values, temps, lent })
+        Ok(Passed {
+            values,
+            made: Made { temps, lent },
+        })
     }
 
-    /// What a call was given, once it gave `result`: what waited for it
-    /// drops, then what was made just to be lent to it.
-    fn after(&self, lent: Lent, temps: Vec<Value>, result: Eval) -> Eval {
-        let value = self.give_back(lent, result)?;
-        self.drop_all(temps)?;
-        Ok(value)
+    /// A call gave `result`: it is done with what it was given, unless that
+    /// is an Iter, whose code runs as it is used.
+    fn after(&self, made: Made, result: Eval) -> Eval {
+        if let Ok(Value::Iter(it)) = &result {
+            *it.made.borrow_mut() = made;
+            return result;
+        }
+        self.done_with(made, result)
     }
 
     /// The item to change that `indexes` lead to from the list `root`
@@ -1711,9 +1717,9 @@ impl Interp {
         let Value::Iter(inner) = value else {
             return Ok(Value::Nil);
         };
-        let made = inner.temps.take();
+        let made = inner.made.take();
         let result = self.hand_on(&inner).await;
-        self.done_with(result, made)
+        self.done_with(made, result)
     }
 
     /// Yield the items of the Iter `it` as those of the one whose function is
@@ -2169,7 +2175,8 @@ impl Interp {
                         let len = list.borrow().len();
                         self.charge(len)?;
                         let walking = self.walk(list);
-                        let items = (0..len).map(|i| walking.item(i));
+                        let backwards = **name == *crate::rules::BACKWARDS;
+                        let items = (0..len).map(|i| walking.item(if backwards { len - 1 - i } else { i }));
                         let result = self.rounds(expr, name, items, body, env).await;
                         drop(walking);
                         self.give_back(Lent::default(), result)
@@ -2190,9 +2197,9 @@ impl Interp {
                             .await
                     }
                     Value::Iter(it) => {
-                        let made = it.temps.take();
+                        let made = it.made.take();
                         let result = self.for_iter(expr, name, &it, body, env).await;
-                        return self.done_with(result, made);
+                        return self.done_with(made, result);
                     }
                     _ => return self.fail("cannot loop over that".into()),
                 };
@@ -2299,7 +2306,7 @@ impl Interp {
                             Some(index) => Ok(Value::Int(index)),
                             None => self.fail("not a case".into()),
                         };
-                        self.after(passed.lent, passed.temps, value)?
+                        self.after(passed.made, value)?
                     }
                     Callee::Method(f) | Callee::Static(f) => {
                         self.call_global(f, &all, resources, env).await?
@@ -2307,7 +2314,7 @@ impl Interp {
                     Callee::Builtin => {
                         let passed = self.args_for(&all, |i| builtins::owns(name, i), env).await?;
                         let value = self.call_builtin(name, passed.values).await;
-                        self.after(passed.lent, passed.temps, value)?
+                        self.after(passed.made, value)?
                     }
                     // A trait's method: the one of the type the receiver
                     // has, now. Trait methods lend all their parameters.
@@ -2321,7 +2328,7 @@ impl Interp {
                             Some(f) => self.apply(&f, passed.values, 0).await,
                             None => return self.fail(format!("no method {method}")),
                         };
-                        self.after(passed.lent, passed.temps, value)?
+                        self.after(passed.made, value)?
                     }
                 }
             }
@@ -2622,7 +2629,7 @@ impl Interp {
                 };
                 let passed = self.args_for(args, owns, env).await?;
                 let value = self.call_builtin(name, passed.values).await;
-                self.after(passed.lent, passed.temps, value)
+                self.after(passed.made, value)
             }
         })
     }
@@ -2757,14 +2764,7 @@ impl Interp {
             .args_for(args, |i| params.get(i).is_some_and(|p| p.own), env)
             .await?;
         let value = self.apply(f, passed.values, resources).await;
-        if let Ok(Value::Iter(it)) = &value {
-            // Its code runs as it is used.
-            let mut made = passed.temps;
-            made.extend(passed.lent.into_loans());
-            *it.temps.borrow_mut() = made;
-            return value;
-        }
-        self.after(passed.lent, passed.temps, value)
+        self.after(passed.made, value)
     }
 
     /// Drop each of `values`, the last first.
@@ -2882,7 +2882,7 @@ impl Interp {
                 loans: Cell::default(),
                 f: f.clone(),
                 args: RefCell::new(Some(args)),
-                temps: RefCell::default(),
+                made: RefCell::default(),
                 resources,
             })));
         }

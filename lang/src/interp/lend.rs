@@ -9,7 +9,7 @@
 //!   the items as they were ([`Interp::walk`]).
 
 use super::{Eval, Flow, Interp};
-use crate::value::{List, Loan, Value};
+use crate::value::{List, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -19,7 +19,16 @@ const WALKED: &str = "the list cannot change while a loop walks it";
 /// The resources, and lists of them, that something uses now: it counts
 /// each while it lasts.
 #[derive(Default)]
-pub(super) struct Lent(Vec<Value>);
+pub struct Lent(Vec<Value>);
+
+/// What a call uses, or an Iter's code, until it is done.
+#[derive(Default)]
+pub struct Made {
+    /// The resources made just for it, to drop then.
+    pub(super) temps: Vec<Value>,
+    /// Those lent from where they stay.
+    pub(super) lent: Lent,
+}
 
 /// Whether something uses `value`, a resource or a list of them.
 pub(super) fn is_used(value: &Value) -> bool {
@@ -52,12 +61,6 @@ impl Lent {
     /// Lend what `other` does too.
     pub(super) fn join(&mut self, mut other: Lent) {
         self.0.append(&mut other.0);
-    }
-
-    /// The same uses, each as a value to drop.
-    pub(super) fn into_loans(mut self) -> Vec<Value> {
-        let used = std::mem::take(&mut self.0);
-        used.into_iter().map(Loan::counted).collect()
     }
 }
 

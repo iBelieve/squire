@@ -150,3 +150,20 @@ closing b
 closing a
 walked
 end
+---
+a
+a again
+closing a
+closing e
+closing d
+["d!", "d again!"]
+b
+c
+closing b
+closing c
+at g
+at f
+closing g
+closing f
+end
+closing e

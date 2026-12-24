@@ -1,7 +1,7 @@
 //! Values, and how they print.
 
 use crate::ast::{CaseName, FnDef};
-use crate::interp::{Env, Writer};
+use crate::interp::{Env, Made, Writer};
 use crate::package::{case_name, own_name};
 use crate::text;
 use crate::types::Width;
@@ -83,12 +83,6 @@ pub struct Loan {
 }
 
 impl Loan {
-    /// The use of `of` that was counted before.
-    pub fn counted(of: Value) -> Value {
-        let ended = Cell::new(false);
-        Value::Loan(Rc::new(Loan { of, ended }))
-    }
-
     /// End it, if it has not: gives whether it did.
     pub fn end(&self) -> bool {
         let ends = !self.ended.replace(true);
@@ -117,9 +111,9 @@ pub struct IterCall {
     pub loans: Cell<bool>,
     pub f: Value,
     pub args: RefCell<Option<Vec<Value>>>,
-    /// The resources made just for the calls that made it, until the loop
-    /// or the call that uses it takes them, to drop when it is done.
-    pub temps: RefCell<Vec<Value>>,
+    /// The resources that the calls that made it use, until the loop or the
+    /// call that uses it takes them, to give up when it is done.
+    pub made: RefCell<Made>,
 }
 
 /// A record's or object's fields, named, in the order its type defines
@@ -417,7 +411,8 @@ impl Value {
             let of = resource.seen();
             let uses = of.uses().expect("a resource, or a list of them");
             uses.set(uses.get() + 1);
-            Loan::counted(of)
+            let ended = Cell::new(false);
+            Value::Loan(Rc::new(Loan { of, ended }))
         })
     }
 

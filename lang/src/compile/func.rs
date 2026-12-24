@@ -125,7 +125,7 @@ struct Walk {
 const WALK_WAS: u32 = 2;
 
 /// What a call was lent, and was made for it, both to give up after it.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Passed {
     /// What is in use, in locals, that stays where it is.
     lent: Vec<(u32, Ty)>,
@@ -240,7 +240,7 @@ pub struct FnGen {
     /// The Iters whose code is being compiled here, the innermost last.
     expansions: Vec<iter::Expansion>,
     /// The Iter that the code of an Iter that does not yield hands on.
-    handed_on: Option<(Rc<iter::IterCall>, Temps)>,
+    handed_on: Option<(Rc<iter::IterCall>, Passed)>,
     /// How many functions' code is being compiled into this one.
     inlined: u32,
     /// The small functions whose code is being compiled in place.
@@ -3802,7 +3802,15 @@ impl FnGen {
                         Some((l, list)) => f.items_walked(walked, l, list, array),
                         None => f.emit(I::LocalGet(a)),
                     }
-                    f.emit(I::LocalGet(i));
+                    if **name == *crate::rules::BACKWARDS {
+                        f.emit(I::LocalGet(end));
+                        f.emit(I::I64Const(1));
+                        f.emit(I::I64Sub);
+                        f.emit(I::LocalGet(i));
+                        f.emit(I::I64Sub);
+                    } else {
+                        f.emit(I::LocalGet(i));
+                    }
                     f.emit(I::I32WrapI64);
                     f.array_get(array, &item_ty);
                 }

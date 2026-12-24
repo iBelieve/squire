@@ -407,3 +407,41 @@ await at_once([fn() { await walk() }, fn() {
     while desk.files.len() > 0 { desk.close_last() }
 }])
 print("end")
+---
+// An Iter uses what its function is lent until the loop is done.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn File.words(self) -> Iter<Str> { yield self.name; yield "{self.name} again" }
+fn File.twice(self) -> Iter<Str> { self.words() }
+resource Desk { var file: File, var files: List<File> }
+let desk = Desk { file: File { name: "a" }, files: [File { name: "b" }, File { name: "c" }] }
+fn Desk.set(self, name: Str) { self.file = File { name: name } }
+fn Desk.clear(self) { self.files = [] }
+fn set(name: Str) { desk.set(name) }
+fn clear() { desk.clear() }
+for word in desk.file.twice() {
+    print(word)
+    if word == "a" { set("d") }
+}
+print(desk.file.words().map(fn(word) {
+    set("e")
+    "{word}!"
+}).to_list())
+for file in desk.files.iter() {
+    print(file.name)
+    if file.name == "b" { clear() }
+}
+fn Desk.fill(self) { self.files = [File { name: "f" }, File { name: "g" }] }
+desk.fill()
+fn close_all() {
+    while desk.files.len() > 0 { desk.close_last() }
+}
+fn Desk.close_last(self) { let _file = self.files.pop() }
+fn walk() {
+    for file in desk.files.rev() {
+        await yield_now()
+        print("at {file.name}")
+    }
+}
+await at_once([fn() { await walk() }, fn() { close_all() }])
+print("end")
