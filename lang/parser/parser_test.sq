@@ -440,6 +440,8 @@ test "what is wrong with a function" {
         ("fn f(x: Int", "1:12: expected ), found the end of the input..."),
         ("fn f() -> {{}}", "1:11: expected a name, found {{"),
         ("let f = fn(own x) {{ x }}", "1:16: only named functions take own parameters"),
+        ("fn P.f(self, comptime n: Int) {{}}", "1:23: only a named function that is no method takes a comptime parameter"),
+        ("let f = fn(comptime n: Int) {{ n }}", "1:21: only a named function that is no method takes a comptime parameter"),
         (
             "let f = fn(x: Int = 5) {{ x }}",
             "1:21: only a named function's parameters can be optional: a call of a function value gives them all, x too",

@@ -71,7 +71,7 @@ pub fn Checker.call_type(self, note: Note, callee: Expr, args: List<Arg>) -> Res
     self.note_read(of)
     let at = self.at
     let ty = self.call_named(note, of, args)?
-    self.note_comptime_call(name, note, at)
+    self.note_comptime_call(name, note, args, at)
     Ok(ty)
 }
 

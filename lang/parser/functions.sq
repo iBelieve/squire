@@ -162,6 +162,9 @@ fn Function.last_at(self, at: Pos) -> Pos { match self.body.last() { Some(stmt) 
 fn Checker.open_params(self, name: Str, def: Function, params: List<Ty>, at: Pos) -> Result<Nil, Str> {
     var scope: Map<Str, Local> = Map()
     for (param, ty) in def.params.iter().zip(params) {
+        if param.comptime && self.functions.len() > 1 {
+            return Err("{param.name} is comptime, and only a function at the top level takes a comptime parameter")
+        }
         self.not_shadowing(param.name, is_fresh: true)?
         if scope.contains_key(param.name) {
             return Err("{name} has two parameters named {param.name}")
