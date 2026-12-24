@@ -48,6 +48,8 @@ pub fn Writer.noted(self, expr: Expr) -> ExprKind {
         note.looks = Some(names.iter().map(fn(one) { (one.0, self.solved(one.1)) }).to_list())
     }
     match (note.means, expr.kind) {
+        // Its body once for each number.
+        (Some(longer), .For { comptime: true, .. }) => longer.kind,
         // The loop over a Stream's own is there too (`stream_loop`).
         (_, .For { .. }) | (None, _) => expr.kind,
         (Some(longer), _) => longer.kind,

@@ -527,6 +527,7 @@ static CODES: &[Code] = &[
             "a comptime for goes over",
             "which has no fields: only a record's or a class's",
             "is the field that comptime for gives here",
+            "is a number known as the program is built here",
             "inside a comptime for is not of a loop",
             "so its calls here were checked as",
         ],

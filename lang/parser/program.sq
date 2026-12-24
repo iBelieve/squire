@@ -144,6 +144,8 @@ fn Checker.top(self, input: Input, found: Option<Wrong>) -> Result<List<Gave>, S
     self.note_comptime(input)
     var gave: List<Gave> = []
     for (i, stmt) in input.program.iter().enumerate() {
+        // A comptime for with no rounds turns off the checks of unused names to its end.
+        self.in_fieldless_copy = false
         match self.top_stmt(input, i, stmt, found) {
             Ok(one) => gave.push(one),
             Err(message) => {
@@ -249,6 +251,7 @@ fn Checker.top_stmt(self, input: Input, i: Int, stmt: Stmt, found: Option<Wrong>
             self.consts.insert(name.means)
         }
     }
+    self.note_const_value(stmt)
     let result = self.top_kind(input, i, stmt)
     self.in_const = false
     let gave = result?

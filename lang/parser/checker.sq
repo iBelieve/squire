@@ -247,7 +247,8 @@ pub class Checker {
     var data_lets: Bool,
     var comptime: Comptime,
     /// Whether it checks a copy of a function with a comptime type parameter in which a
-    /// `comptime for` has no fields to go over: a local may be unused there.
+    /// `comptime for` has no fields to go over, or a statement with a `comptime for` of
+    /// no rounds: a local may be unused there.
     var in_fieldless_copy: Bool,
 }
 

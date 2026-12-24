@@ -556,7 +556,7 @@ fn Writer.function(self, def: Function) {
     self.optional_type(def.receiver)
     self.generics(def.generics)
     self.count(def.params.len())
-    for Param { name, ty, owned, default } in def.params {
+    for Param { name, ty, owned, default, .. } in def.params {
         self.text(name)
         self.optional_type(ty)
         self.flag(owned)

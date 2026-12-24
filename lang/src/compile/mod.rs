@@ -59,6 +59,7 @@ mod module;
 pub mod plain;
 mod resolve;
 pub mod rt;
+mod split;
 pub(crate) mod stream;
 mod suspend;
 mod wit;
@@ -527,6 +528,9 @@ pub struct Compiler<'a> {
     pub consts: HashMap<Rc<str>, i64>,
     /// Binding sites whose variable lives in a box.
     pub boxed: HashSet<usize>,
+    /// The `var`s whose lists are held in locals, and their sizes (see
+    /// [`split`]).
+    pub split: HashMap<usize, u32>,
     types: HashMap<Ty, Lowered>,
     boxes: HashMap<ValType, u32>,
     envs: HashMap<(u32, Vec<ValType>), u32>,
@@ -606,6 +610,7 @@ impl<'a> Compiler<'a> {
         let mut all: Vec<&FnDef> = fns.values().map(|d| &**d).collect();
         all.sort_by_key(|d| *d as *const FnDef);
         all.dedup_by_key(|d| *d as *const FnDef);
+        let split = split::split(all.iter().copied());
         let boxed = resolve::boxed(all, blocks);
         // The prelude's is there only if a function takes or gives one.
         let resources = blocks.iter().flat_map(|b| &b.stmts).any(|s| match &s.kind {
@@ -643,6 +648,7 @@ impl<'a> Compiler<'a> {
             unset: HashMap::new(),
             consts: HashMap::new(),
             boxed,
+            split,
             types: HashMap::new(),
             boxes: HashMap::new(),
             envs: HashMap::new(),
