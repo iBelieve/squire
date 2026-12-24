@@ -29,6 +29,32 @@ pub record Source {
     text: Str,
 }
 
+/// The file that the file number `file`, `url_test.sq`, has the tests of: `url.sq`, if
+/// there is one. The root's are in `main_test.sq` or `lib_test.sq`, and for a file on its
+/// own, in the one file beside it.
+pub fn Sources.tested_by(self, file: Int) -> Option<Int> {
+    if !self.is_for_tests(file) || self.packages.len() == 0 {
+        return if file > 0 && self.packages.len() == 0 { Some(0) } else { None }
+    }
+    let module = self.files[file].module
+    let tested = module.byte_slice(start: 0, end: module.byte_len() - TEST.byte_len())
+    if tested == (if self.library { "lib" } else { "main" }) {
+        return Some(0)
+    }
+    self.files.iter().enumerate().find(fn(f) { f.1.package == 0 && f.1.module == tested }).map(fn(f) { f.0 })
+}
+
+/// Whether a file is only there for the program's tests. The files are after all others,
+/// and only there if it is read to run them.
+pub fn Sources.is_for_tests(self, file: Int) -> Bool {
+    if self.packages.len() == 0 { file > 0 } else { self.files[file].package == 0 && is_test_module(self.files[file].module) }
+}
+
+/// What the name of a file of tests ends with.
+let TEST = "_test"
+
+pub fn is_test_module(module: Str) -> Bool { module.ends_with(TEST) }
+
 pub record Package { name: Str, libraries: List<Library> }
 
 /// What a package calls a library, and which of the packages it is.
@@ -144,6 +170,9 @@ fn Parsed.fits(self, i: Int) -> Result<Nil, Problem> {
         return Err(Problem { at: contracts[0].at, message: NO_BLOCKS, is_syntax: true })
     }
     if alone {
+        if self.sources.is_for_tests(i) {
+            return self.goes_on(i)
+        }
         if header.items.len() > 0 {
             return Err(wrong(header.items[0].at, "a use line names an item of a module only in a package, a folder with a package.sqd, and this file is not in one"))
         }
@@ -167,6 +196,19 @@ fn Parsed.fits(self, i: Int) -> Result<Nil, Problem> {
     }
     match header.items.iter().find(fn(one) { one.public }) {
         Some(one) => Err(wrong(one.at, "only a library's lib.sq passes on names with pub use: use the module that defines it")),
+        None => Ok(nil),
+    }
+}
+
+/// Fail if the file `i`, with the tests of one on its own, has more than they need.
+fn Parsed.goes_on(self, i: Int) -> Result<Nil, Problem> {
+    let File { header, stmts, .. } = self.files[i]
+    let runs = stmts.iter().find(fn(stmt) { !(stmt.comptime || stmt.kind is .Test { .. } | .Fn(_) | .Type(_) | .Trait(_) | .Impl(_) | .Let { .. } | .Unpack { .. }) })
+    if let Some(stmt) = runs {
+        return Err(wrong(stmt.at, "a file of tests only defines things: put this in a test"))
+    }
+    match header.start() {
+        Some(at) => Err(wrong(at, "this file goes on from {self.sources.files[0].path}, whose first lines count here too: take this one out")),
         None => Ok(nil),
     }
 }
@@ -200,6 +242,12 @@ fn Parsed.uses(self) -> Result<List<InterfaceUse>, Problem> {
                     if from[n] != i {
                         return Err(wrong(one.at, "line {other.at.line} uses {shown} by another name: a package calls an interface the same in every file"))
                     }
+                }
+                if self.sources.is_for_tests(i) {
+                    if same.len() > 0 {
+                        continue
+                    }
+                    return Err(wrong(one.at, "only tests use {shown}: the program does not, so there is nothing for a fake of it to stand in for"))
                 }
                 uses.push(one)
                 from.push(i)
@@ -277,6 +325,8 @@ pub record Program {
     fakes: List<Faked>,
     /// Whether the files have fakes, whatever it is for.
     has_fakes: Bool,
+    /// The fakes' functions, if they were left out.
+    left_out: List<Str>,
     /// What the root's `pub use` lines pass on, in their order.
     passed_on: List<Passed>,
 }
@@ -290,8 +340,10 @@ pub fn Parsed.program(self, world: Set<Str>, tests: Bool) -> Result<Program, Lis
     let has_fakes = fakes.len() > 0
     let codes = self.codes(has_fakes, tests)
     let placed: List<Faked> = if tests { fakes } else { [] }
+    let left_out = if tests { [] } else { functions_of(fakes) }
     if self.sources.packages.len() == 0 {
-        return Ok(Program { stmts: fakes_first(codes[0]), private: [], fakes: placed, has_fakes, passed_on: [] })
+        let own_tests = codes.get(1).map(lets_first).unwrap_or([])
+        return Ok(Program { stmts: fakes_first(codes[0] + own_tests), private: [], fakes: placed, has_fakes, left_out, passed_on: [] })
     }
     let modules = Modules.new(self.sources, self.files, codes, world.copy(), placed, left_out: has_fakes && !tests)
     modules.imports()
@@ -304,22 +356,37 @@ pub fn Parsed.program(self, world: Set<Str>, tests: Bool) -> Result<Program, Lis
     }
     var lets: List<Placed> = []
     var rest: List<Placed> = []
+    var own_tests: List<Placed> = []
     for file in modules.order() {
         for one in codes[file] {
             // Every module's lets go before the functions, so that any
             // function can use any let, also of a module in a circle with its
             // own.
-            if one.is_let() && (file > 0 || self.sources.library) {
+            if self.sources.is_for_tests(file) {
+                own_tests.push(one)
+            } else if one.is_let() && (file > 0 || self.sources.library) {
                 lets.push(one)
             } else {
                 rest.push(one)
             }
         }
     }
-    for one in rest {
-        lets.push(one)
+    // What is in files of tests can use the root's lets too.
+    Ok(Program { stmts: fakes_first(lets + rest + lets_first(own_tests)), private: modules.private_methods(), fakes: placed, has_fakes, left_out, passed_on: modules.passed_on() })
+}
+
+fn lets_first(code: List<Placed>) -> List<Placed> {
+    code.iter().filter(Placed.is_let).to_list() + code.iter().filter(fn(one) { !one.is_let() }).to_list()
+}
+
+fn functions_of(fakes: List<Faked>) -> List<Str> {
+    var names: List<Str> = []
+    for fake in fakes {
+        for one in fake.fns {
+            names.push(one.name)
+        }
     }
-    Ok(Program { stmts: fakes_first(lets), private: modules.private_methods(), fakes: placed, has_fakes, passed_on: modules.passed_on() })
+    names
 }
 
 /// Each file's statements, as `file_code` gives them.

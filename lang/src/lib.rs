@@ -98,6 +98,7 @@ pub mod front;
 pub mod interp;
 pub mod lexer;
 pub mod module;
+pub mod only_tests;
 pub mod package;
 pub mod parser;
 pub mod property;

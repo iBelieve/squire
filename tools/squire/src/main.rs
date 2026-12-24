@@ -313,6 +313,7 @@ fn fix(options: &Options) -> ExitCode {
 
 /// The text of `source`'s files, less its blank lines.
 fn code_lines(source: &Source) -> String {
+    let source = source.for_tests();
     let texts = source.texts().flat_map(str::lines);
     texts
         .filter(|line| !line.trim().is_empty())
@@ -850,6 +851,38 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&path).unwrap(), wrong);
         }
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A round that only changes a file of tests is no reason to stop.
+    #[test]
+    fn fixes_go_on_in_files_of_tests() {
+        let dir = std::env::temp_dir().join(format!("squire-fix-tests-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = [
+            ("package.sqd", "package: \"test:p@0.1.0\"\n"),
+            ("lib.sq", "pub fn one() -> Int { 1 }\n"),
+            ("a.sq", "pub fn two() -> Int { 2 }\n"),
+            (
+                "lib_test.sq",
+                "use @/a/two\ntest \"t\" {\n    var x = one()\n    assert_eq(x, 1)\n}\n",
+            ),
+        ];
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let options = Options {
+            files: vec![dir.display().to_string()],
+            json: false,
+            wit: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit"),
+        };
+        let status = fix(&options);
+        let tests = std::fs::read_to_string(dir.join("lib_test.sq")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            tests.trim_start(),
+            "test \"t\" {\n    let x = one()\n    assert_eq(x, 1)\n}\n"
+        );
+        assert_eq!(status, ExitCode::SUCCESS);
     }
 
     /// The repository's own Squire files (not the test programs, which

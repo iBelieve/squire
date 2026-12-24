@@ -1,0 +1,760 @@
+// Tests of the parser: what each kind of code becomes, and what is no
+// program. The rest of the compiler, in lang/src, tests what programs do.
+use @/wire/Writer
+
+/// The names and strings in the tree of `source`, in the order
+/// they are sent: a name that comes again is not there again.
+fn names_in(source: Str, shared: Bool) -> Result<Str, Str> {
+    let file = parse(source, 1, shared).map_err(shown)?
+    let writer = Writer.new()
+    writer.blocks(file, file.docs)
+    writer.mentions(file.mentions)
+    writer.stmts(file.stmts)
+    var names = Set.from(first_names(file.header).iter()).union(texts_of(writer))
+    for fake in file.fakes {
+        let of_fake = Writer.new()
+        of_fake.stmts(fake.stmts)
+        names.insert(fake.name)
+        names = names.union(texts_of(of_fake))
+    }
+    Ok(names.iter().to_list().join(" "))
+}
+
+fn texts_of(writer: Writer) -> Set<Str> {
+    let (_, texts, _) = writer.finish()
+    Set.from(texts.iter())
+}
+
+/// The names in a file's first lines.
+fn first_names(header: Header) -> List<Str> {
+    var names: List<Str> = []
+    if let Some(world) = header.world {
+        names.push(world.name)
+    }
+    if let Some(package) = header.package {
+        names.push(package.name)
+        names.push(package.version)
+    }
+    for one in header.interfaces {
+        names.push(one.package)
+        if let Some(version) = one.version {
+            names.push(version)
+        }
+        for name in used(one.names) {
+            names.push(name)
+        }
+        if let Some(id) = one.id {
+            names.push(id)
+        }
+    }
+    for one in header.items {
+        for part in one.path {
+            names.push(part)
+        }
+        for name in used(one.names) {
+            names.push(name)
+        }
+    }
+    names
+}
+
+fn used(names: List<Used>) -> List<Str> {
+    var all: List<Str> = []
+    for one in names {
+        all.push(one.name)
+        if let Some(alias) = one.alias {
+            all.push(alias)
+        }
+    }
+    all
+}
+
+/// Without the examples of `use` lines, which many errors end with.
+fn shown(e: SyntaxError) -> Str {
+    let why = e.message.split(": a use line names ")[0]
+    "{e.at.line}:{e.at.col}: {why}{if e.incomplete { "..." } else { "" }}"
+}
+
+/// Each of these is a program: a module, unless it is not `shared`.
+fn check(programs: List<(Str, Str)>, shared: Bool = true) {
+    for (source, names) in programs {
+        assert_eq((source, names_in(source, shared)), (source, Ok(names)))
+    }
+}
+
+/// Each of these is no program, for a reason: `...` after it says that more
+/// lines could make it one.
+fn check_wrong(programs: List<(Str, Str)>, shared: Bool = true) {
+    for (source, why) in programs {
+        assert_eq((source, names_in(source, shared)), (source, Err(why)))
+    }
+}
+
+/// The expression that is all of `source`.
+fn expr_in(source: Str) -> Result<Expr, Str> {
+    let file = parse(source, 1, shared: false).map_err(shown)?
+    match file.stmts[0].kind {
+        .Expr(expr) => Ok(expr),
+        _ => Err("this is no expression: {source}"),
+    }
+}
+
+/// `expr` with parentheses around all that has an operator.
+fn grouped(expr: Expr) -> Str {
+    match expr.kind {
+        .Binary { op, left, right } => "({grouped(left)} {op.shown()} {grouped(right)})",
+        .Negative(of) => "(-{grouped(of)})",
+        .Not(of) => "(!{grouped(of)})",
+        .Await(of) => "(await {grouped(of)})",
+        .Try(of) => "({grouped(of)}?)",
+        .Match { subject, .. } => "({grouped(subject)} is)",
+        .Var(name) => name.text,
+        .Int(n) => if n.negative { "-{n.size}" } else { "{n.size}" },
+        _ => "..",
+    }
+}
+
+test "how tightly operators bind" {
+    for (source, want) in [
+        ("a + b * c - d", "((a + (b * c)) - d)"),
+        ("a / b % c", "((a / b) % c)"),
+        ("a || b && c == d", "(a || (b && (c == d)))"),
+        ("a & b === c && d !== e", "(((a & b) === c) && (d !== e))"),
+        ("a & b == c | d ^ e", "((a & b) == (c | (d ^ e)))"),
+        ("a << b + c >> d", "((a << (b + c)) >> d)"),
+        ("a + b..c * d", "((a + b) .. (c * d))"),
+        ("a..=b != c", "((a .. (b + 1)) != c)"),
+        ("a <= b && c >= d || e < f && g > h", "(((a <= b) && (c >= d)) || ((e < f) && (g > h)))"),
+        ("-a * -5 - -0", "(((-a) * -5) - 0)"),
+        ("!a && !!b", "((!a) && (!(!b)))"),
+        ("await a? + b", "((await (a?)) + b)"),
+        ("(a + b) * c", "((a + b) * c)"),
+        ("a + b is 5 && c", "(((a + b) is) && c)"),
+        ("a && !(b is .Red)", "(a && (!(b is)))"),
+        ("a +\n b", "(a + b)"),
+    ] {
+        let expr = expr_in(source)?
+        assert_eq((source, grouped(expr)), (source, want))
+    }
+}
+
+/// `a`, with `next` after it `n` times.
+fn chain(next: Str, n: Int) -> Str { "a{[next].repeat(n).join("")}" }
+
+test "how long operators and calls go on" {
+    let too_long = "more than 64 operators and calls in a row: name a part of this with a let"
+    // Each with the column of the operator, call or name in it, from 0.
+    for (next, col) in [
+        (" + a", 1),
+        (" && a", 1),
+        (" + \"{{a}}\"", 1),
+        (" + [a, a]", 1),
+        (".b", 0),
+        (".b()", 0),
+        (".b(a, a)", 0),
+        ("[0]", 0),
+        ("()", 0),
+        ("?", 0),
+    ] {
+        assert_eq((next, wrong_in(chain(next, 64))), (next, None))
+        let last = 2 + 64 * next.byte_len() + col
+        assert_eq((next, wrong_in(chain(next, 65))), (next, Some("1:{last}: {too_long}")))
+    }
+    // It counts how deep they go: in brackets and strings too, but not what is
+    // next to each other.
+    for (code, last) in [
+        ("({chain(" + a", 30)}){[".b"].repeat(34).join("")}", ".b"),
+        ("a * ({chain(" + a", 63)})", " * a"),
+        ("a + \"{{{chain(" + a", 63)}}}\"", " + a"),
+        ("f({chain(" + a", 63)})", ".b"),
+        ("[{chain(" + a", 64)}, {chain(".b", 64)}]", ".b"),
+        ("fn() {{ {chain(" + a", 64)}; {chain(".b", 64)} }}", "()"),
+    ] {
+        assert_eq((code, wrong_in(code)), (code, None))
+        let longer = wrong_in("{code}{last}").unwrap_or("nothing")
+        assert(longer.ends_with(too_long), "{longer}: {code}{last}")
+    }
+}
+
+/// What is wrong with `source`, if anything is.
+fn wrong_in(source: Str) -> Option<Str> {
+    match parse(source, 1, shared: false) { Ok(_) => None, Err(e) => Some(shown(e)) }
+}
+
+test "lets, and what they take apart" {
+    check([
+        ("let a = 1\nvar b: List<Int> = [2]; b[0] += 3", "a b List Int"),
+        ("let (a, _, (b, c)) = d\nlet Point {{ x, y: _ }} = p", "a b c d Point x y p"),
+        ("fn f() {{ let Some(n) = x else {{ return }}\n let m = n else {{ return m }} }}", "f Some Option n x m"),
+        ("fn f() {{ let .Red | .Green = x else {{ return }}; let 5 = y else {{ return 6 }} }}", "f Red Green x y"),
+        ("x = 1; y -= 2; z *= 3; w /= 4; a.b &= 5; c |= 6; d ^= 7; e <<= 8; f >>= 9", "x y z w a b c d e f"),
+        ("let x =\n  5", "x"),
+        ("const A: Int = 1\npub const B =\n  A\ncomptime assert(B == 1, \"b\")", "A Int B assert b"),
+        ("let const = 1; const + 1", "const"),
+    ])
+}
+
+test "types" {
+    check([
+        ("pub record Point {{ x: Int, y: Int = 5 }}", "Point x Int y"),
+        (
+            "record Map<K: Key + Eq, V> {{ entries: List<List<(K, V)>>, f: fn(Int, Str) -> Bool, g: fn() }}",
+            "Map K Key Eq V entries List f Int Str Bool g",
+        ),
+        ("class Counter {{ var n: Int, let name: Str, step: Int }}", "Counter n Int name Str step"),
+        ("resource File {{ var at: Int }}", "File at Int"),
+        ("enum Shape {{ Dot, Circle(Int), Box {{ w: Int, h: Int }} }}", "Shape Dot Circle Int Box w h"),
+    ])
+}
+
+test "functions, traits and impls" {
+    check([
+        ("fn add(own a: Int, b: Int, c: Int = 5) -> Int symmetric(a, b) {{ a + b }}", "add a Int b c"),
+        (
+            "fn Point.norm(self) -> Int {{ self.x }}\nfn List<T>.second<U: Show>(self, own u: U) {{ u }}",
+            "Point.norm Point self Int x List.second List T U Show u",
+        ),
+        (
+            "fn now() -> Int requires available Clock &&\n available Rng {{ if available Clock {{ Clock.now() }} else {{ 0 }} }}",
+            "Clock available Rng now Int",
+        ),
+        ("let f = fn(x: Int) -> Int {{ x }}\nlet g = fn(x, y) symmetric(x, y) {{ x }}", "f x Int g y"),
+        (
+            "trait Shape {{ fn area(self) -> Int, fn name(self, other: Self) {{ \"shape\" }} }}",
+            "Shape Shape.area Self self Int Shape.name other Nil shape",
+        ),
+        ("impl Shape for Square {{ fn area(self) -> Int {{ 4 }} }}", "Shape Square Square.area self Int"),
+        (
+            "impl<T: Show, U> Shape for Pair<T, U> {{ fn area(self, n: Int = 3) -> Int {{ 4 }}\n fn b(self) {{ 5 }} }}",
+            "Shape Pair T Show U Pair.area self n Int Pair.b Nil",
+        ),
+        ("test \"that it works\" {{ assert(true) }}", "that it works assert"),
+        ("let test = 5\ntest + 1; fake", "test fake"),
+        (
+            "fake Net {{\n  var log = [1]\n  record R {{ a: Int }}\n  fn send(x) {{ x }}\n  fn R.go(self) {{}}\n  impl Show for R {{}}\n}}",
+            "Net log R a Int Net.send x R.go self Show",
+        ),
+    ])
+}
+
+test "code" {
+    check([
+        ("if a {{ b }} else if c {{ d }} else {{ e }}", "a b c d e"),
+        ("if a {{ b }}\nelse {{ c }}", "a b c"),
+        ("if let Some(n) = a {{ n }} else {{ b }}\nif let .Red = c {{ d }}", "a Some Option n b c Red d"),
+        ("while a < b {{ break; continue }}\nwhile let Some(x) = it.next() {{ print(x) }}", "a b Some Option x it next print"),
+        (
+            "for x in xs {{ print(x) }}\nfor (a, b) in ys {{ a }}\nfor Point {{ x: px, .. }}? in zs {{ px }}",
+            "x xs print (item) ys a b zs Point px",
+        ),
+        ("for x? in xs {{ x }}\nfor await y in later() {{ y }}", "(item) xs x y later"),
+        ("match a {{ 1 => b, -2 => c, 'c' => d, \"s\" => e, true | false => f, _ => g }}", "a b c d s e f g"),
+        (
+            "match a {{\n  .Red => 1\n  Color.Green => 2\n  Some(x) if x > 0 => x\n  .Box {{ w, h: 5, .. }} => return w\n  Ok((a, b)) => {{ b }}\n  n => break\n}}",
+            "a Red Green Color Some Option x Box w h Ok Result b n",
+        ),
+        (
+            "match n {{ ..0 => a, 0..10 => b, 10..=20 => c, 'a'..='z' => d, -5..=-1 => e, 21.. => f, ..='c' => g }}",
+            "n a b c d e f g",
+        ),
+        ("fn f() {{ return }}\nfn g() {{ return 5 }}\nfn h() {{ yield 6 }}", "f g h"),
+        ("f(a, name: b, c)\nxs.map(f).len()\nxs\n  .filter(g)\n  .first", "f a name b c xs map len filter g first"),
+        ("xs[1..2]; pair.0; a?.b?; f()(x)", "xs slice start end pair 0 a b f x"),
+        ("[a, 1, 2.5, 'x', \"s\", nil, true]; (a, b); (a, b,); {{ a; b }}", "a s b"),
+        (
+            "Point {{ x, y: 5, ..base }}; .Box {{ w: 1 }}; Color.Box {{ h: 2 }}; Some(1); None; .Red; Color.Green",
+            "Point x y base Box w Color h Some Option None Red Green",
+        ),
+        ("\"a {{b}} and {{f(c, d)}} {{{{e}}}}\"", "a  b  and  f c d  {{e}}"),
+        (
+            "x is .Red; x is Some(_) | None; if x is .Red {{ a }}; if (x is Point {{ a: 5, .. }}) {{ b }}",
+            "x Red Some Option None a Point b",
+        ),
+        ("is; available; available Clock; available(5)", "Clock available is"),
+        ("f(\n  a,\n  b,\n)", "f a b"),
+        ("fn f(x) {{ [x, y] }}", "f x y"),
+        (
+            "a + b - c * d / e % f; a == b; a != b; a === b; a !== b; a < b; a <= b; a > b; a >= b; a & b | c ^ d; a << b >> c; a && b || c; a..b; a..=b",
+            "a b c d e f",
+        ),
+    ])
+}
+
+test "what is wrong with a let" {
+    check_wrong([
+        ("let = 5", "1:5: expected a name, found ="),
+        ("let let = 5", "1:5: expected a name, found let"),
+        (
+            "let Some = 5",
+            "1:10: let and for take a tuple or a record apart into names and _, like (a, _) or Point {{ x, y }}: match on it to look at its parts",
+        ),
+        ("let x", "1:6: expected =, found the end of the input..."),
+        ("let x =", "1:8: expected an expression, found the end of the input..."),
+        ("let x = 5 6", "1:11: expected the end of the line or ;, found 6"),
+        ("let match: Int = 5", "1:5: match is a keyword, so only a field can have that name"),
+        ("var (a, b) = c", "1:5: var takes nothing apart: let (a, b) = ... or let Point {{ x, y }} = ..., then var c = a"),
+        ("let (a, a) = b", "1:12: a is named twice"),
+        (
+            "let (a, 5) = b",
+            "1:12: let and for take a tuple or a record apart into names and _, like (a, _) or Point {{ x, y }}: match on it to look at its parts",
+        ),
+        ("let (_, _) = b", "1:12: this takes a value apart into no names: use it as it is (drop(x) ends a resource)"),
+        (
+            "let Some(x) = y else {{ return }}",
+            "1:17: let ... else goes in a function or a loop, which its else leaves: at the top level, match on the value",
+        ),
+        (
+            "let 5 = y",
+            "1:7: let and for take a tuple or a record apart into names and _, like (a, _) or Point {{ x, y }}: match on it to look at its parts",
+        ),
+        ("5 = x", "1:1: can only assign to a variable, an element or a field, like x, xs[i] or c.count"),
+        ("xs[0..2] = ys", "1:3: a part of a list cannot be assigned at once: assign its items one by one, in a loop"),
+        ("x is 5 = 6", "1:3: can only assign to a variable, an element or a field, like x, xs[i] or c.count"),
+        ("pub var x = 5", "1:5: a var is its module's to change: give others a pub function that reads or changes it"),
+        ("pub let (a, b) = c", "1:5: pub goes with one name: pub let x = ..."),
+        ("pub impl A for B {{}}", "1:5: an impl's methods can be called wherever the type is: it takes no pub"),
+        ("pub 5", "1:5: expected what pub marks: fn, let, const, record, class, resource, enum, trait or type, found 5"),
+        ("fn f() {{ const X = 1 }}", "1:10: a const is defined at the top level: inside a block, use let"),
+        ("fake A {{ const X = 1; fn f() {{ const Y = 1 }} }}", "1:32: a const is defined at the top level: inside a block, use let"),
+        ("fake A {{ const X = 1 }}; test \"t\" {{ const Y = 1 }}", "1:36: a const is defined at the top level: inside a block, use let"),
+        ("fn f() {{ comptime assert(x, \"x\") }}", "1:10: comptime assert goes at the top level: inside a block, use assert"),
+        ("comptime assert", "1:10: comptime assert takes a condition and a message: comptime assert(x > 0, \"x is positive\")"),
+        ("fn f() {{ pub let x = 5 }}", "1:10: pub is for what is defined at the top level"),
+        ("fn f() {{ pub pub let x = 5 }}", "1:10: pub is for what is defined at the top level"),
+    ])
+}
+
+test "types with rules" {
+    check([
+        ("record Span {{ lo: Int, hi: Int }}\n where lo <= hi && self.hi > 0", "Span lo Int hi Span.(rules) self Nil Span needs lo <= hi && self.hi > 0"),
+        ("record Pair<T> {{ a: T, b: T }} where a.len() == b.len()", "Pair T a b Pair.(rules) self Nil Pair needs a.len() == b.len() len a.len() b.len()"),
+        ("type Port = U16 where self != 0 && \"{{self}}\" != \"7\"", "Port U16 Port.new the value self Port needs self != 0 && \"{{self}}\" != \"7\" 7 Port.from Option the checked value Some None"),
+        ("class Count {{\n var n: Int = 1\n invariant n > 0,\n invariant n < 9 }}", "Count n Int Count.(rules) self Nil Count needs n > 0 Count needs n < 9"),
+        ("resource File {{ invariant: Int, invariant invariant > 0 }}", "File invariant Int File.(rules) self Nil File needs invariant > 0"),
+        ("provide T {{ class C {{ var n: Int, invariant n > 0 }}\n fn f() -> Int {{ 1 }} }}", "T f C n Int C.(rules) self Nil C needs n > 0 T.f"),
+        ("let type = 1\ntype + where", "type where"),
+    ], shared: false)
+}
+
+test "what is wrong with a type's rules" {
+    let crosses = "and what another component gives may break it: a type that crosses a component boundary has none, so check the value where it comes in"
+    check_wrong([
+        ("type port = U16 where self > 0", "1:1: type names start with a capital letter: port does not"),
+        ("type Port<T> = U16 where self > 0", "1:10: a type with a where takes no type parameters"),
+        ("type Port = U16", "1:16: expected where, and what is true of every Port, like where self != 0, found the end of the input..."),
+        ("record P le {{ x: U8 at 0 }} where x > 0", "1:34: a record with a byte layout takes no where: check what P.decode gives"),
+        ("record P {{ x: Int }} where available Clock", "1:27: what is true of every P cannot depend on whether Clock is there"),
+        ("class C {{ invariant n > 0, n: Int }}", "1:28: an invariant goes after all the fields of C"),
+        ("class C {{ n: Int, invariant n > 0", "1:34: expected , or }}, found the end of the input..."),
+        ("provide T {{ record P {{ x: Int }} where x > 0 }}", "1:13: P has a where, {crosses}"),
+        ("interface T {{ type P = Int where self > 0 }}", "1:15: P has a where, {crosses}"),
+    ], shared: false)
+}
+
+test "what is wrong with a type" {
+    check_wrong([
+        ("record {{}}", "1:8: expected a name, found {{"),
+        ("record Point {{ x: Int, x: Int }}", "1:25: Point has two fields named x"),
+        ("record Point {{ x }}", "1:18: expected :, found }}"),
+        ("record Point {{ var x: Int }}", "1:16: a record's fields do not change: make Point a class to give it var fields"),
+        (
+            "record Point {{ x: Int at 5 }}",
+            "1:23: say the order of the numbers' bytes, for its fields to have places: record Point le {{ ... }}, or be",
+        ),
+        ("record Point {{ x: Int y: Int }}", "1:23: expected , or }}, found y"),
+        ("record Point {{ x: Int", "1:22: expected , or }}, found the end of the input..."),
+        ("record Point le {{}}", "1:19: Point has no fields, so it has no byte layout"),
+        ("class Point le {{ x: Int at 0 }}", "1:13: only a plain record, with no type parameters, has a byte layout"),
+        ("record Point<T> le {{ x: Int at 0 }}", "1:17: only a plain record, with no type parameters, has a byte layout"),
+        ("record point le {{ x: Int at 0 }}", "1:14: type names start with a capital letter: point does not"),
+        ("record P le {{ x: Str at 0 }}", "1:22: a field of a byte layout is an integer or Bytes: x is neither"),
+        ("record P le {{ x: List<Int> at 0 }}", "1:28: a field of a byte layout is an integer or Bytes: x is neither"),
+        ("record P le {{ x: U8 }}", "1:21: expected at, and the byte x is at, found }}"),
+        ("record P le {{ x: U8 at y }}", "1:24: expected a byte's number, found y"),
+        ("record P le {{ x: Bytes at 5 }}", "1:29: expected where x ends, like at 5..21, found }}"),
+        ("record P le {{ x: Bytes at 5..5 }}", "1:32: x has no bytes: its range is empty"),
+        ("record P le {{ x: U8 at 999999999 }}", "1:34: x ends past 268435456, the most Bytes can hold"),
+        ("record P le {{ x: U32 at 0, y: U8 at 3 }}", "1:39: y (bytes 3..4) overlaps x (bytes 0..4)"),
+        ("record P<T, T> {{ x: T }}", "1:14: two type parameters named T"),
+        ("record P<T: 5> {{ x: T }}", "1:13: expected a name, found 5"),
+        ("record P<T {{ x: T }}", "1:12: expected >, found {{"),
+        ("record P {{ x: (Int) }}", "1:21: a tuple type has two or more parts, like (Int, Str)"),
+        ("record P {{ x: fn(Int }}", "1:22: expected ), found }}"),
+        ("record P {{ x: 5 }}", "1:15: expected a name, found 5"),
+        ("enum E {{ A, A }}", "1:15: E has two cases named A"),
+        ("enum E {{ A(Int, Int) }}", "1:15: a case holds one value in ( ): name several, like A {{ a: Int, b: Str }}"),
+        ("enum E {{ A {{}} }}", "1:15: A has no fields: write just A"),
+        ("enum E {{ A(Int }}", "1:16: expected ), found }}"),
+    ])
+}
+
+test "what functions require and ensure" {
+    check([
+        ("fn f(n: Int) -> Int requires n > 0\n ensures result > old(n) {{ n }}", "f n Int f requires n > 0 old(n) result f ensures result > old(n)"),
+        ("fn f(n: Int) -> Int\n requires n > 0 // enough\n ensures result >\n old(n) && result != old(n)\n{{ n }}", "f n Int f requires n > 0 old(n) result f ensures result > old(n) && result != old(n)"),
+        ("fn f(xs: List<Int>) -> Option<Int> ensures Some(i) => i < xs.len() && !(i == -xs[0]) {{ None }}", "f xs List Int Option result None f ensures Some(i) => i < xs.len() && !(i == -xs[0]) Some i len xs.len()"),
+        ("fn f(p: P) ensures (p.x, 1) is (_, 2) || g([-p.y]) || p.z.has(Set.new(), p.w) {{}}", "Set new f p P result f ensures (p.x, 1) is (_, 2) || g([-p.y]) || p.z.has(Set.new(), p.w) x g y z has w p.x p.y p.z p.w"),
+        ("fn f(x: Int) ensures match x {{ 1 => true, _ => old(x) == 1 }} {{}}", "f x Int old(x) result f ensures match x {{ 1 => true, _ => old(x) == 1 }}"),
+        ("fn f() -> Int ensures g(fn(x) {{ x }}) {{ 1 }}", "f Int result f ensures g(fn(x) {{ x }}) g x"),
+        ("trait T {{ fn f(self) -> Int ensures result > 0 {{ 1 }} }}", "T T.f Self self Int result T.f ensures result > 0"),
+        ("provide T {{ fn f() -> Int\n ensures result > 0 {{ 1 }} }}", "T f T.f Int result T.f ensures result > 0"),
+        ("let requires = 1\nlet ensures = old(result)", "requires ensures old result"),
+    ], shared: false)
+}
+
+test "what is wrong with what a function requires" {
+    check_wrong([
+        ("fn f() requires Clock {{}}", "1:17: requires takes a condition: write requires available Clock"),
+        ("fn f() requires available A && available A {{}}", "1:42: requires names A twice"),
+        ("fn f(n: Int) requires n > 0 && available A {{}}", "1:23: give this a requires of its own: requires available A"),
+        ("fn f(n: Int) requires available A && n > 0 {{}}", "1:23: give this a requires of its own: requires available A"),
+        ("let f = fn(n: Int) requires n > 0 {{}}", "1:29: only a function with a name has requires and ensures"),
+        ("fn f(result: Int) ensures result > 0 {{}}", "1:27: in an ensures, result is what the function gives: pick another name for the parameter"),
+        ("fn f() ensures Some(x) > 0 => true {{}}", "1:28: a pattern before => is for what the function gives, as in ensures Some(x) => x > 0"),
+        ("fn f() -> Option<Int> ensures Some(x) => old(x) > 0 {{ None }}", "1:42: old(...) is what something was when the function was called, so it cannot use x, which the condition names"),
+        ("fn f() -> Option<Str> ensures Some(x) => old(\"{{x}}\") == x {{ None }}", "1:42: old(...) is what something was when the function was called, so it cannot use x, which the condition names"),
+        ("trait T {{ fn f(self, n: Int) requires n > 0 }}", "1:45: T.f is a trait's method, and what calls one may not know whose it is, so it cannot have requires: check inside it, and give an Err or a None"),
+        ("trait T {{ fn f(self) -> Int ensures result > 0 }}", "1:48: T.f has no code here, so it has nothing to ensure: put ensures on the methods of its impls"),
+        ("interface T {{ fn f() -> Int ensures result > 0 }}", "1:15: T.f has no code here, so it has nothing to require or ensure: put that in the provide block that serves it"),
+    ], shared: false)
+}
+
+test "what is wrong with a function" {
+    check_wrong([
+        ("fn Kind(x) {{}}", "1:8: function names start with a lowercase letter, like kind"),
+        ("fn f(a, a) {{}}", "1:10: two parameters named a"),
+        ("fn f(self) {{}}", "1:10: self is a method's first parameter: fn Point.norm(self) -> Int"),
+        ("fn P.f(a, self) {{}}", "1:15: self is a method's first parameter: fn Point.norm(self) -> Int"),
+        ("fn P.F(self) {{}}", "1:7: function names start with a lowercase letter, like f"),
+        ("fn f(x = 5) {{}}", "1:10: give x its type before its default, like x: Int = 0"),
+        ("fn f(x: Int = 5, y: Int) {{}}", "1:24: y is required, so it goes before x, which has a default"),
+        ("fn f(x: Int", "1:12: expected ), found the end of the input..."),
+        ("fn f() -> {{}}", "1:11: expected a name, found {{"),
+        ("let f = fn(own x) {{ x }}", "1:16: only named functions take own parameters"),
+        ("fn P.f(self, comptime n: Int) {{}}", "1:23: only a named function that is no method takes a comptime parameter"),
+        ("let f = fn(comptime n: Int) {{ n }}", "1:21: only a named function that is no method takes a comptime parameter"),
+        (
+            "let f = fn(x: Int = 5) {{ x }}",
+            "1:21: only a named function's parameters can be optional: a call of a function value gives them all, x too",
+        ),
+        (
+            "fn f(a: Int, b: Int) symmetric(a) {{}}",
+            "1:35: symmetric names two or more parameters that can be swapped, like symmetric(a, b)",
+        ),
+        ("fn f(a: Int, b: Int) symmetric(a, c) {{}}", "1:36: symmetric names parameters, and c is not one"),
+        (
+            "fn f(a: Int, b: Str) symmetric(a, b) {{}}",
+            "1:36: symmetric is for parameters of one type side by side, in order: a and b are not",
+        ),
+        (
+            "fn f(a: Int, b: Int = 5) symmetric(a, b) {{}}",
+            "1:40: b has a default, so a call names it anyway: leave it out of symmetric",
+        ),
+        ("fn P.f(self, a: Int) symmetric(self, a) {{}}", "1:36: symmetric names parameters, and self is not one"),
+        ("trait T {{ x: Int }}", "1:11: expected fn: a trait holds methods, found x"),
+        ("trait T {{ fn f(self), fn f(self) }}", "1:34: T has two methods named f"),
+        ("trait T {{ fn f(x) }}", "1:19: a method's first parameter is self: fn Point.norm(self) -> Int"),
+        ("trait T {{ fn f(self, own x: Int) }}", "1:26: a trait's methods lend their parameters: own is not for them yet"),
+        (
+            "trait T {{ fn f(self) requires available Clock }}",
+            "1:47: T.f is a trait's method, which any code can call, so it cannot have requires: ask inside it, with if available Clock {{ ... }}",
+        ),
+        ("impl T for P {{ fn f(self) {{}}, fn f(self) {{}} }}", "1:45: two methods named f"),
+        ("impl T for P {{ x }}", "1:16: expected fn: an impl holds methods, found x"),
+        ("impl T for P {{ fn f(self) }}", "1:27: expected {{, found }}"),
+        ("impl T for P<U> {{}}", "1:15: an impl is for every P: write impl<T> T for P<T> (one for P<U> alone is not supported)"),
+        ("impl<U> T for P<U, U> {{}}", "1:21: U is given twice: an impl is for every P"),
+        ("impl<U> T for P {{}}", "1:17: the type parameter U is not in P's type: give it as P<U>"),
+        ("fn f() {{ test \"a\" {{}} }}", "1:10: tests are defined at the top level, not inside a block"),
+        ("test \"a\" {{}}\ntest \"a\" {{}}", "2:6: the file has two tests named \"a\""),
+        ("test \"a {{b}}\" {{}}", "1:6: a test's name is plain text, with no code in it"),
+        ("fn f() {{ fake A {{}} }}", "1:10: fakes are defined at the top level, not inside a block"),
+        ("fake A {{}}\nfake A {{}}", "2:1: the file has two fakes of A: one is on line 1"),
+        (
+            "fake A {{ print(1) }}",
+            "1:10: a fake holds what stands in for the interface: functions, types, and the consts, lets and vars they use",
+        ),
+    ])
+}
+
+test "what is wrong with code" {
+    check_wrong([
+        ("a < b < c", "1:7: comparisons do not chain: use && between them"),
+        ("a === b === c", "1:9: comparisons do not chain: use && between them"),
+        ("a == b is c", "1:8: comparisons do not chain: use && between them"),
+        ("a is 5 is 6", "1:8: comparisons do not chain: use && between them"),
+        ("!a is 5", "1:4: ! comes before is here: write !(x is .Red), or (!x) is 1"),
+        ("a..b..c", "1:5: expected the end of the line or ;, found .."),
+        (
+            "a is b",
+            "1:6: is only asks whether a value fits, so it cannot name b: write _ for a part that can be anything, == to compare with a value, or if let to use the parts",
+        ),
+        ("a +", "1:4: expected an expression, found the end of the input..."),
+        ("(a", "1:3: expected ), found the end of the input..."),
+        ("(a,)", "1:4: a tuple has two or more parts, like (1, \"a\")"),
+        ("f(a b)", "1:5: expected ), found b"),
+        ("[a, b", "1:6: expected ], found the end of the input..."),
+        ("xs[0", "1:5: expected ], found the end of the input..."),
+        ("a.", "1:3: expected a name, found the end of the input..."),
+        ("a.5.", "1:5: expected a name, found the end of the input..."),
+        ("if a", "1:5: expected {{, found the end of the input..."),
+        ("if a {{ b }} else", "1:16: expected {{, found the end of the input..."),
+        ("while {{ }}", "1:10: expected {{, found the end of the input..."),
+        ("for in xs {{}}", "1:5: expected a name, found in"),
+        (
+            "for 5 in xs {{}}",
+            "1:7: let and for take a tuple or a record apart into names and _, like (a, _) or Point {{ x, y }}: match on it to look at its parts",
+        ),
+        ("match a {{}}", "1:11: a match needs at least one arm: pattern => value..."),
+        ("match a {{ 5 }}", "1:13: expected =>, found }}"),
+        ("match a {{ 5 => }}", "1:16: expected an expression, found }}"),
+        ("match a {{ Red(x) => 5 }}", "1:11: in a pattern, a case has a dot before its name: .Red"),
+        ("match a {{ LOW.. => 5 }}", "1:14: a range in a pattern is between two values that are written out, not a const's: use a condition, like n if n >= LOW"),
+        ("match a {{ - => 5 }}", "1:16: expected a number after -, found 5"),
+        (
+            "match a {{ + => 5 }}",
+            "1:11: expected a pattern (a case like .Red or Some(x), a record like Point {{ x, y }}, a value, a const, a name, a tuple or _), found +",
+        ),
+        ("match a {{ (b) => 5 }}", "1:15: a tuple pattern has two or more parts, like (a, _)"),
+        ("match a {{ -5..b => 5 }}", "1:15: expected =>, found b"),
+        ("match a {{ -x..5 => 5 }}", "1:12: expected a number after -, found x"),
+        ("match a {{ 5..'c' => 5 }}", "1:18: a range is between two numbers, or between two characters"),
+        ("match a {{ 'c'..5 => 5 }}", "1:18: a range is between two numbers, or between two characters"),
+        (
+            "match a {{ 'a'..'b' => 5 }}",
+            "1:20: 'a'..'b' leaves out its last character: write 'a'..='b' (characters take only ..=)",
+        ),
+        ("match a {{ 5..=5 => 5, 5..5 => 6 }}", "1:28: nothing is in 5..5: a range goes from low to high"),
+        ("match a {{ 5..=4 => 5 }}", "1:17: nothing is in 5..=4: a range goes from low to high"),
+        ("match a {{ -4..=-5 => 5 }}", "1:19: nothing is in -4..=-5: a range goes from low to high"),
+        ("match a {{ 5..= => 5 }}", "1:16: expected the end of the range, after ..=, found =>"),
+        ("match a {{ .. => 5 }}", "1:14: expected where the range starts or ends (.. alone is for a record's fields), found =>"),
+        ("match a {{ P {{ x, x }} => 5 }}", "1:20: x is matched twice"),
+        ("match a {{ P {{ .., x }} => 5 }}", "1:19: .. comes last in a pattern"),
+        ("match a {{ Some(x => 5 }}", "1:18: expected ), found =>"),
+        ("Point {{ x: 1, x: 2 }}", "1:16: x is given twice"),
+        ("Point {{ ..a, x: 1 }}", "1:14: ..base comes last in a record"),
+        (
+            "if a is Point {{ x: 5 }} {{ b }}",
+            "1:15: {{ starts the block here: put the test in parentheses, like (x is Point {{ ... }})",
+        ),
+        (
+            "if a is .Box {{ w: 5 }} {{ b }}",
+            "1:14: {{ starts the block here: put the test in parentheses, like (x is .Box {{ ... }})",
+        ),
+        (
+            "if a is .Box {{ .. }} {{ b }}",
+            "1:14: {{ starts the block here: put the test in parentheses, like (x is .Box {{ ... }})",
+        ),
+        ("\"a {{b c}}\"", "1:7: expected }} in the string, found c"),
+        ("\"a {{b +}}\"", "1:8: expected an expression, found the end of the input"),
+        ("\"a {{}}\"", "1:1: {{}} in a string needs code in it: write {{{{ for a {{"),
+        ("if a {{ b", "1:9: expected the end of the line or ;, found the end of the input..."),
+    ])
+}
+
+test "a file's first lines" {
+    check([
+        ("world squire:console/app", "squire:console/app"),
+        ("package squire:todo@0.1.0; let x = 1", "squire:todo 0.1.0 x"),
+        ("use squire:todo/Todos", "squire:todo Todos"),
+        ("use squire:todo/Todos@0.1 as Tasks", "squire:todo 0.1 Todos Tasks"),
+        ("use squire:clock/{{Timer, WallClock}}@0.1", "squire:clock 0.1 Timer WallClock"),
+        ("use squire:virtio/Device for \"virtio:rng\"", "squire:virtio Device virtio:rng"),
+        ("use optional squire:random/Entropy", "squire:random Entropy"),
+        ("use optional squire:virtio/Device as Card for \"virtio:net\"", "squire:virtio Device Card virtio:net"),
+        ("use every squire:block/BlockDevice as Disk", "squire:block BlockDevice Disk"),
+        ("use @/url/Url", "url Url"),
+        ("use @/commands/ls/run as ls", "commands ls run"),
+        ("pub use http/{{Url, get as fetch,\n post}}", "http Url get fetch post"),
+        ("use optional/thing/make", "optional thing make"),
+        ("use every/thing/make", "every thing make"),
+        ("use every:thing/Foo", "every:thing Foo"),
+        ("use optional optional:thing/Foo", "optional:thing Foo"),
+        ("package a:b@1.2.3\nuse a:c/D // a comment\nuse e/f\nfn g() {{}}", "a:b 1.2.3 a:c D e f g"),
+        ("let world = 5", "world"),
+    ])
+}
+
+test "what is wrong with the first lines" {
+    check_wrong([
+        ("world console", "1:1: `console` is not a world's name, like `world squire:console/app`"),
+        ("world squire:console/app\nworld squire:console/app", "2:1: a file names one world"),
+        ("package a:b@1.2.3\npackage a:b@1.2.3", "2:1: a file is in one package"),
+        ("package a:b@1.2.3\nworld a:b/c", "2:1: a file names a world or a package, not both"),
+        ("world a:b/c\nuse d:e/F", "2:1: a file names a world or uses interfaces, not both: the world says what it imports"),
+        (
+            "package Todo@1.2.3",
+            "1:1: `Todo` is not a package name: a package line names the file's WIT package and its version, like `package squire:todo@0.1.0`",
+        ),
+        (
+            "package a:b",
+            "1:1: `a:b` has no version: a package line names the file's WIT package and its version, like `package squire:todo@0.1.0`",
+        ),
+        (
+            "package a:b@1.2",
+            "1:1: `1.2` is not a version of three numbers: a package line names the file's WIT package and its version, like `package squire:todo@0.1.0`",
+        ),
+        (
+            "package a:b@1.x.2",
+            "1:1: `1.x.2` is not a version of three numbers: a package line names the file's WIT package and its version, like `package squire:todo@0.1.0`",
+        ),
+        ("use a:b/C D", "1:11: expected the end of the line, found D"),
+        ("pub use a:b/C", "1:1: pub use is for what a module defines: a file that needs an interface has a use line of its own"),
+        ("use a:b/C as d", "1:1: `d` cannot name the interface: it is a type, so Capitalized"),
+        ("use a:b/{{C, D}} as E", "1:1: `as` names one interface, not a list"),
+        ("use a:b/{{C as D}}", "1:1: `as` names one interface, not a list"),
+        (
+            "use a:b/{{C, D}} for \"x:y\"",
+            "1:1: `for` says what one interface is for, not a list: give that interface a use line of its own",
+        ),
+        ("use a:b/C for x", "1:1: `for` takes an ID in quotes, like `for \"virtio:rng\"`"),
+        ("use a:b/C for \"\"", "1:1: `for` takes an ID in quotes, like `for \"virtio:rng\"`"),
+        ("use A:b/C", "1:1: `A:b` is not a package name"),
+        ("use a:b", "1:1: one interface goes after the package"),
+        ("use a:b/C/D", "1:1: one interface goes after the package"),
+        ("use a:b/C@x", "1:1: `x` is not a version"),
+        ("use a:b/wall-clock", "1:1: `wall-clock` is how WIT writes it: name the interface as Squire code calls it, WallClock"),
+        ("use a:b/wall_clock", "1:1: `wall_clock` is not an interface's name"),
+        ("use a:b/{{}}", "1:11: the braces hold no names"),
+        ("use a:b/{{C", "1:11: expected , or }}, found the end of the input..."),
+        ("use optional a/b", "1:1: only an interface of another component can be optional"),
+        ("use every a/b", "1:1: only an interface of another component has several providers"),
+        ("use every a:b/C for \"x:y\"", "1:1: `for` says which one an interface is for, and `use every` takes each there is"),
+        ("use a", "1:1: `a` has no item, only a module"),
+        ("use @/a", "1:1: `@/a` names no module"),
+        ("use A/b", "1:1: `A` is not a module's name"),
+        ("use a/2b", "1:1: `2b` is not an item's name"),
+        ("use a/b as fn", "1:1: `fn` is not an item's name"),
+        ("use a/b as C", "1:1: C cannot stand for b: a type is Capitalized, and nothing else is"),
+    ])
+}
+
+test "what a program serves and needs" {
+    check([
+        ("provide Todos {{ fn add(text: Str) -> Int {{ 5 }} }}", "Todos add Todos.add text Str Int"),
+        (
+            "provide Todos {{\n /// Adds it.\n ///\n /// Then more.\n fn add(text: Str) {{}}\n\n record Item {{ /// Its text.\n text: Str }}; enum Kind {{ A }}\n}}",
+            "Todos add Item Kind Todos.add Adds it.\n\nThen more. text Str A",
+        ),
+        (
+            "/// Rolls dice.\nprovide Dice {{ resource Die {{ n: Int }}\n class Cup {{ var n: Int }}\n fn Die.roll(self) -> Int {{ self.n }}\n fn die() -> Die {{ Die {{ n: 5 }} }} }}",
+            "Dice die Die.roll Die Cup Rolls dice. n Int self Dice.die",
+        ),
+        (
+            "provide squire:hw/Rng@0.1 {{ fn read(n: Int) -> Bytes {{ Bytes.new() }} }}",
+            "Rng squire:hw 0.1 read Bytes new Rng.read n Int",
+        ),
+        ("provide A {{ use @/b/{{C, D}}\n fn f(c: C) {{}} }}", "b C D A f A.f c"),
+        ("provide squire:hw/Rng {{ resource Rng {{ n: Int }} }}", "Rng squire:hw n Int"),
+        ("provide squire:hw/Rng {{ resource Queue {{ n: Int }} }}", "Rng squire:hw Queue n Int"),
+        ("interface Rng {{ fn read(n: Int) -> Bytes; async fn wait() }}", "Rng read wait Rng.wait Rng.read n Int Bytes Nil"),
+        (
+            "interface Net {{ resource Socket\n async fn Socket.read(self, n: Int) -> Bytes\n fn open(host: Str) -> Socket\n record Host {{ name: Str }} }}",
+            "Net open Socket.read Socket Host self n Int Bytes read Net.open host Str name",
+        ),
+        (
+            "interface Net {{ resource Socket }}\nfn f() {{ 5 }}\ninterface Dice {{ fn roll() -> Int }}",
+            "Net Socket Dice roll f Dice.roll Int",
+        ),
+        ("interface Dice {{ fn roll() -> Int }}\nfn roll() {{ Other.roll() }}", "Dice roll Other Dice.roll Int"),
+        ("interface Net {{ resource Socket }}\nenum Kind {{ Socket, File }}\nfn f() {{ Kind.Socket }}", "Net Socket Kind File f"),
+        ("provide A {{ fn Str.f(self) {{}} }}", "A Str.f Str self"),
+        ("provide A {{ fn List<Int>.f(self) {{}} }}", "A List.f List Int self"),
+        ("interface A {{ resource B }}\ninterface C {{ fn f(b: B) }}", "A B C f C.f b Nil"),
+    ], shared: false)
+}
+
+test "what is wrong with what a program serves" {
+    check_wrong([
+        (
+            "interface a:b/C {{}}",
+            "1:1: an interface block defines a contract, so it has a name, like interface Rng {{: to serve a contract of another package, write provide squire:hw/Rng {{",
+        ),
+        ("provide a:b/{{C, D}} {{}}", "1:1: a provide block serves one interface"),
+        (
+            "provide a:b {{}}",
+            "1:1: one interface goes after the package: provide names a contract of another package as Squire code calls it, like `provide squire:hw/Rng {{`",
+        ),
+        ("provide todos {{}}", "1:1: provide and interface blocks are named as types, so Capitalized, like provide Todos {{"),
+        ("provide A {{ fn f() {{}} }}\nprovide A {{ fn f() {{}} }}", "2:1: the file has two blocks named A"),
+        ("provide A {{}}", "1:1: provide A has no functions to serve"),
+        ("provide A {{ fn f() {{}}; use @/b/C }}", "1:24: a use line goes at the top of the block, before what it defines"),
+        ("provide a:b/C {{ use @/b/D }}", "1:17: C's types come with its contract, so this block has no use lines: one for this file's own code goes at the top of the file"),
+        ("provide A {{ use a:b/C }}", "1:13: a use line in a block names types of the package's own, like `use @/url/Url`: one for an interface goes at the top of the file"),
+        ("provide A {{ use @/b/C as D }}", "1:13: a contract's types go by their own names: leave out `as`"),
+        ("provide a:b/C {{}}", "1:1: provide a:b/C has no functions to serve"),
+        ("provide A", "1:10: expected {{, found the end of the input..."),
+        ("provide A {{ fn f() {{}} fn g() {{}} }}", "1:23: expected the end of the line or ;, found fn"),
+        (
+            "provide A {{ async fn f() {{}} }}",
+            "1:13: whether a function here can wait follows from its code: write fn, without async (only an interface block, which has no code, says it)",
+        ),
+        (
+            "provide A {{ let x = 5 }}",
+            "1:13: provide A holds only its types and functions, like fn add(text: Str) -> Item: put other code outside it",
+        ),
+        (
+            "interface A {{ let x = 5 }}",
+            "1:15: interface A holds only its types and functions, like fn add(text: Str) -> Item: put other code outside it",
+        ),
+        (
+            "provide A {{ fn f() }}",
+            "1:13: A.f has no body: a provide block serves its functions, so each has its code (a contract alone is interface A {{ ... }})",
+        ),
+        ("provide A {{ fn f() {{}}\n fn f() {{}} }}", "2:2: A has two functions named f"),
+        ("provide A {{ class B {{}}\n fn B.f(self) {{}}\n fn B.f(self) {{}} }}", "3:2: A has two functions named B.f"),
+        (
+            "provide a:b/C {{ record D {{ x: Int }} }}",
+            "1:17: C's types come with its contract: a provide block for another package's interface holds only functions, and the classes and resources it hands out",
+        ),
+        (
+            "interface A {{ class B {{ x: Int }} }}",
+            "1:15: an interface hands out a B as a handle, so write resource B: whoever serves it can make it a class",
+        ),
+        (
+            "interface A {{ resource B {{ x: Int }} }}",
+            "1:26: an interface is a contract, so its resource is only a name, resource B, and its functions, like fn B.close(self): its fields are for whoever serves it",
+        ),
+        (
+            "interface A {{ fn f() {{}} }}",
+            "1:15: an interface is a contract, so f has no body here: to define and serve it, write provide A {{ ... }}",
+        ),
+        (
+            "interface A {{ resource B\n fn B.drop(self) }}",
+            "2:2: B.drop is not the contract's: a B drops when its handle goes, and whoever serves it says what that does",
+        ),
+        (
+            "interface A {{ fn f() }}\nfn g() {{ A.f() }}",
+            "2:10: A.f is a contract only (interface A): nothing here serves it, so the file cannot call it",
+        ),
+        (
+            "interface A {{ resource B }}\nfn g(b: B) {{}}",
+            "2:9: B is a resource of a contract only (interface A): nothing here serves it, so only an interface block can name it",
+        ),
+        ("fn f() {{ provide A {{ fn g() {{}} }} }}", "1:10: provide and interface blocks go at the top level of the file"),
+        ("provide A {{ fn b.f(self) {{}} }}", "1:13: a function of A is named plainly, like fn add(...), and called A.add(...)"),
+    ], shared: false)
+}
+
+test "what a module cannot serve" {
+    check_wrong([
+        (
+            "provide A {{ fn f() {{}} }}",
+            "1:1: what a package provides is in its main.sq: call this file's functions from a provide block there",
+        ),
+        (
+            "interface A {{ fn f() }}",
+            "1:1: what a package provides is in its main.sq: call this file's functions from a provide block there",
+        ),
+    ])
+}
+
+test "byte layouts" {
+    // The record's own names are first, then those in the functions it gets.
+    let of = fn(source: Str) { Ok(names_in(source, shared: true)?.split(" Head.size ")[0]) }
+    let big = "record Head be {{ magic: Bytes at 0..4, size: U32 at 4, a: U16 at 8, b: U8 at 10, c: Int at 16 }}"
+    assert_eq(of(big)?, "Head magic Bytes size U32 a U16 b U8 c Int")
+    let little = "record Head le {{\n  size: S32 at 4\n  flags: S8 at 8\n}}"
+    assert_eq(of(little)?, "Head size S32 flags S8")
+}
