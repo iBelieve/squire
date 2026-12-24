@@ -1165,6 +1165,12 @@ impl FnDef {
             .is_some_and(|(of, name)| of == ty && matches!(name, crate::rules::KEEPER | crate::rules::MAKER))
     }
 
+    /// Whether the checker made it: a copy of a function with a comptime type
+    /// parameter, for one type (`show for Point`), whose code is the function's.
+    pub fn is_comptime_copy(&self) -> bool {
+        self.name.as_deref().is_some_and(|name| name.contains(" for "))
+    }
+
     /// Whether it comes with a type, to check its rules: no one wrote it.
     pub fn is_check(&self) -> bool {
         let unwritten = |p: &Param| p.name.contains(' ');
