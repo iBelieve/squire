@@ -33,15 +33,19 @@
 //! world's async export may suspend; its sync exports and its top-level
 //! code may not. While a call of an async export waits, the component
 //! takes other calls, each with tasks of its own: another call may run,
-//! and change the program's globals, at any `await` and nowhere else. (A
-//! list a loop walks cannot change, whichever call the loop is in: one that
-//! awaits is best over a copy, `list(items)`.)
+//! and change the program's globals, at any `await` and nowhere else.
+//!
+//! What code is using stays as it was meanwhile. A loop that waits goes on
+//! with its list as it was, though other tasks change it (its own task
+//! cannot), and a resource that is replaced or taken out while a call, a
+//! match or a loop uses it drops once they are done ([`interp`]'s `lend`).
 //!
 //! The cases of an enum are numbered from 0, in the order it defines them.
 //! If they all hold nothing, `side.index()` is a case's number, and
 //! `Side.cases()` a list of them all. So a list with an item for each case
 //! is `[0].repeat(Side.cases().len())`, and `xs[side.index()]` is the
-//! item for one.
+//! item for one. `<` and `sort` go by that order too. An enum with a case
+//! that holds a value has no order, but for `Option`: `None < Some(1)`.
 //!
 //! A Squire file that names a WIT world, that starts with `use` lines
 //! naming the interfaces it imports, or that is a package file defining its

@@ -1056,7 +1056,7 @@ fn it_writes_large_maps_and_folders() {
 }
 
 /// Files that e2fsprogs wrote can change too, in a folder with an index of
-/// its names, which the library does not keep.
+/// its names, which stays right.
 #[test]
 fn it_changes_what_e2fsprogs_wrote() {
     let Some(judges) = judges("ext4-changed") else {
@@ -1088,8 +1088,6 @@ fn it_changes_what_e2fsprogs_wrote() {
             assert_eq!(run(&mut machine, &moves, what), Ok(()));
             judges.check(&machine.data, false, what);
         }
-        // This changes one block, and leaves the others, which can have a
-        // part of the index, without it.
         let last = format!("remove|{folder} 499");
         assert_eq!(run(&mut machine, &["change", &last, "commit"], what), Ok(()));
         judges.check(&machine.data, false, what);
@@ -1125,6 +1123,7 @@ fn it_changes_what_e2fsprogs_wrote() {
         }
         expected.sort();
         same(&walk(&machine.data, what), &expected, what);
+        assert!(judges.has_index(&machine.data, "/folder"), "{what}");
     }
 }
 

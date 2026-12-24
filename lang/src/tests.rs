@@ -1095,7 +1095,7 @@ fn enums_and_match() {
     );
     assert_eq!(
         eval(&[shape, "match Some(1) { .Circle(_) => 1, _ => 0 }"]),
-        ["type error: Option has no case Circle (its cases: Some, None)"]
+        ["type error: Option has no case Circle (its cases: None, Some)"]
     );
     assert_eq!(
         one("match 1 { One => 1 }"),
@@ -1232,7 +1232,7 @@ fn cases_have_a_dot() {
 /// The prelude defines Option and Result, and its enums' cases need no dot.
 #[test]
 fn the_prelude_s_cases_need_no_dot() {
-    assert_eq!(one(":show Option"), "enum Option<T> { Some(T), None }");
+    assert_eq!(one(":show Option"), "enum Option<T> { None, Some(T) }");
     assert_eq!(
         one("[Some(1), .Some(2), Option.Some(3), None, .None].len()"),
         "5 : Int"
@@ -2373,7 +2373,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Eq, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.repeat, List.rev, List.reverse, List.sort_by, Map, Map.at, Map.clear, Map.code, Map.contains_key, Map.copy, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.search, Map.values, Option, Option.and_then, Option.expect, Option.map, Option.ok_or, Option.unwrap_or, Range.iter, Range.rev, Result, Result.and_then, Result.expect, Result.map, Result.map_err, Result.ok, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
+            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Eq, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.repeat, List.rev, List.reverse, List.sort_by, Map, Map.at, Map.clear, Map.code, Map.contains_key, Map.copy, Map.each_of, Map.entries, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.search, Map.values, Option, Option.and_then, Option.expect, Option.map, Option.ok_or, Option.unwrap_or, Range.iter, Range.rev, Result, Result.and_then, Result.expect, Result.map, Result.map_err, Result.ok, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
         ]
     );
 }
@@ -2527,12 +2527,12 @@ fn byte_layout_errors() {
             "b (bytes 3..4) overlaps a (bytes 0..4)",
         ),
         (
-            "record R le { a: U8 at 1048576 }",
-            "a ends past 1048576, the most Bytes can hold",
+            "record R le { a: U8 at 268435456 }",
+            "a ends past 268435456, the most Bytes can hold",
         ),
         (
             "record R le { a: U8 at 0xffff_ffff_ffff_ffff }",
-            "a ends past 1048576, the most Bytes can hold",
+            "a ends past 268435456, the most Bytes can hold",
         ),
         ("record R le { }", "R has no fields, so it has no byte layout"),
         (
@@ -3694,8 +3694,7 @@ fn resources_drop_when_their_owner_is_done() {
             "fn Pair.drop(self) { print(\"pair\") }",
             "{ let p = Pair { a: File { name: \"a\" }, b: File { name: \"b\" } }; p.b = File { name: \"c\" }; 1 }"
         ]),
-        // The replaced b drops when the statement ends: it may still be lent.
-        ["pair", "closing c", "closing a", "closing b", "1 : Int"]
+        ["closing b", "pair", "closing c", "closing a", "1 : Int"]
     );
     // Enums carry them, and return early drops what the function owns.
     assert_eq!(
@@ -6375,10 +6374,10 @@ fn types_have_eq_hash_and_ord_by_what_they_hold() {
     assert_eq!(
         eval(&[
             "fn biggest<T: Ord>(xs: List<T>) -> T { xs.sort()[xs.len() - 1] }",
-            "biggest([[1], [2]])"
+            "biggest([nil, nil])"
         ]),
         [
-            "type error: List<Int> does not implement Ord: only integers, Floats, Chars, Strs, and tuples and records of them have an order"
+            "type error: Nil does not implement Ord: only integers, Floats, Chars, Strs, Bytes, enums whose cases hold nothing, and lists, tuples, records and Options of them have an order"
         ]
     );
     // Nobody gives them by hand, or takes their names.
@@ -6431,12 +6430,13 @@ fn a_key_type_stays_one_while_code_needs_it() {
 }
 
 #[test]
-fn records_and_tuples_have_the_order_of_what_they_hold() {
+fn records_tuples_and_enums_have_the_order_of_what_they_hold() {
     let error = |input: &str| {
-        let id = "record Id { n: Int, text: Str }\nclass Seat { n: Int }\nenum Kind { A, B }";
+        let id = "record Id { n: Int, text: Str }\nclass Seat { n: Int }\nenum Kind { B, A, Of(List<Seat>) }";
         eval(&[id, input]).pop().unwrap_or_default()
     };
-    let only = "only integers, Floats, Chars, Strs, and tuples and records of them have an order";
+    let holds = "some of its cases hold values, so it is not clear which comes first: say so with a key, as in xs.sort_by(fn(x) { match x { ... } })";
+    let only = "only integers, Floats, Chars, Strs, Bytes, enums whose cases hold nothing, and lists, tuples, records and Options of them have an order";
     for (input, want) in [
         (
             "fn f(a: (Int, Seat)) -> Bool { a < a }",
@@ -6444,15 +6444,19 @@ fn records_and_tuples_have_the_order_of_what_they_hold() {
         ),
         (
             "[(1, Kind.A)].sort()",
-            format!("type error: sort: (Int, Kind) does not implement Ord: it holds a Kind, and {only}"),
+            format!("type error: sort: (Int, Kind) does not implement Ord: it holds a Kind, and {holds}"),
         ),
         (
-            "min(Some(1), None)",
-            format!("type error: min: Option<Int> does not implement Ord: {only}"),
+            "min(Ok(1), Err(\"a\"))",
+            format!("type error: min: Result<Int, Str> does not implement Ord: {holds}"),
         ),
         (
-            "[1, 2].sort_by(fn(n) { [n] })",
-            format!("type error: List<Int> does not implement Ord: {only}"),
+            "min(Some(true), None)",
+            "type error: min: Option<Bool> does not implement Ord: it holds a Bool, and neither true nor false comes first by itself: say which with x.sort_true_first() or x.sort_false_first()".into(),
+        ),
+        (
+            "[1, 2].sort_by(fn(_n) { [nil] })",
+            format!("type error: List<Nil> does not implement Ord: it holds a Nil, and {only}"),
         ),
         (
             "fn f<T>(a: (T, Int)) -> Bool { a < a }",
@@ -6460,9 +6464,9 @@ fn records_and_tuples_have_the_order_of_what_they_hold() {
         ),
         // What the tuple holds is known only after the comparison.
         (
-            "fn f() -> Bool { let g = fn(x, y) { (x, 1) < (y, 1) }; g(Some(1), None) }",
+            "fn f() -> Bool { let g = fn(x, y) { (x, 1) < (y, 1) }; g(0..1, 0..2) }",
             format!(
-                "type error: (Option<Int>, Int) does not implement Ord: it holds a Option<Int>, and {only}"
+                "type error: (Range, Int) does not implement Ord: it holds a Range, and {only}"
             ),
         ),
         // As Eq for what a record holds.
@@ -6742,6 +6746,28 @@ fn a_streams_writer_goes_on_across_inputs() {
         out.last().unwrap(),
         "Some(Ok(\"R 2\")) : Option<Result<Str, Str>>"
     );
+}
+
+#[test]
+fn what_a_kept_stream_uses_drops_once_it_is_done() {
+    let out = transcript(&[
+        "resource File { name: Str }",
+        "fn File.drop(self) { print(\"closing {self.name}\") }",
+        "resource Desk { var file: File }",
+        "let desk = Desk { file: File { name: \"a\" } }",
+        "fn Desk.set(self) { self.file = File { name: \"b\" } }",
+        "fn names() -> Stream<Str, Str> { match desk.file { f => { yield f.name; yield \"{f.name} again\" } } }",
+        "let s = names()",
+        "await s.next()",
+        "desk.set()",
+        "1 + 1",
+        "await s.next()",
+        "await s.next()",
+    ]);
+    let closed: Vec<usize> = (0..out.len()).filter(|&i| out[i].contains("closing a")).collect();
+    assert_eq!(closed.len(), 1, "{out:?}");
+    let again = out.iter().position(|line| line.contains("a again")).unwrap();
+    assert!(closed[0] > again, "{out:?}");
 }
 
 #[test]
@@ -7199,6 +7225,52 @@ fn deep_comparisons_fit_the_stack() {
         .spawn(compare)
         .unwrap();
     thread.join().unwrap();
+}
+
+#[test]
+fn enums_go_by_the_order_their_cases_have_now() {
+    let sorted = "[Kind.A, Kind.C, Kind.B].sort()";
+    let first = "enum Kind { C, A, B }";
+    assert_eq!(eval(&[first, sorted]), ["[C, A, B] : List<Kind>"]);
+    assert_eq!(
+        eval(&[first, sorted, "enum Kind { B, C, A }", sorted]),
+        ["[B, C, A] : List<Kind>"]
+    );
+    // Deep values, and those that hold the same one again and again, are
+    // refused, not crashed on.
+    let chain = |n: u32| {
+        format!(
+            "fn chain(last: Int) -> Chain {{ var all = Chain {{ last, next: None }}; for _ in 0..{n} {{ all = Chain {{ last: 0, next: Some(all) }} }}; all }}"
+        )
+    };
+    let chains = "record Chain { last: Int, next: Option<Chain> }";
+    assert_eq!(
+        eval(&[
+            chains,
+            &chain(40),
+            "(chain(1) < chain(2), [chain(2), chain(1)].sort()[0] == chain(1))"
+        ]),
+        ["(true, true) : (Bool, Bool)"]
+    );
+    for input in [
+        "chain(1) < chain(2)",
+        "[chain(2), chain(1)].sort().len()",
+        "max(chain(1), chain(2))",
+    ] {
+        let last = eval(&[chains, &chain(500), input]).pop().unwrap_or_default();
+        assert!(
+            last.ends_with("values nested too deeply to compare"),
+            "{input}: {last}"
+        );
+    }
+    assert_eq!(
+        eval(&[
+            "record Tree { two: Option<(Tree, Tree)> }",
+            "fn tree() -> Tree { var all = Tree { two: None }; for _ in 0..25 { all = Tree { two: Some((all, all)) } }; all }",
+            "tree() < tree()"
+        ]),
+        ["error: these values are too big to compare"]
+    );
 }
 
 /// A function with a comptime type parameter has its copies made in the input

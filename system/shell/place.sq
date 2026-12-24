@@ -441,6 +441,12 @@ fake Zones {
         Ok(bytes(versions[versions.len() - 1]))
     }
 
+    fn File.write(self, own data: Stream<Bytes, Str>) -> Result<U32, Str> {
+        var whole = bytes(0)
+        for await part? in data { whole.push_bytes(part) }
+        self.write_all(whole)
+    }
+
     fn File.write_all(self, data: Bytes) -> Result<U32, Str> {
         var versions = self.kept()
         versions.push(bytes(data))

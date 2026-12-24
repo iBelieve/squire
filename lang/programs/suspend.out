@@ -33,10 +33,10 @@ b counted 4
 ---
 [Some(3), None]
 ---
+close b1
 close a
 swapped in b1
 swapped in b2
-close b1
 ["kept a", "x", "y"]
 close b2
 done

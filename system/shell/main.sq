@@ -13,7 +13,7 @@
 // power (power.sq).
 use squire:clock/Clock
 use @/args/one
-use @/components/{Program, build, ps, run as run_component, spawn, stop}
+use @/components/{End, Program, build, ps, run as run_component, spawn, stop}
 use @/files/{cat, cp, deleted, ls, mkdir, mv, restore, revert, rm, versions, write as write_file}
 use @/place/Place
 use @/power/{reboot, shutdown}
@@ -88,8 +88,9 @@ provide squire:shells/Shells {
         var entered: Option<Str>,
         /// Whether `more` is running a line.
         var is_busy: Bool,
-        /// The program that runs.
+        /// The program that runs, and how many did, it included.
         var program: Option<Program>,
+        var runs: Int,
         /// What was typed while a command ran.
         var ahead: Bytes,
         /// Whether the line being typed ahead was too much to keep, so that
@@ -155,6 +156,7 @@ fn new_shell(is_terminal: Bool) -> Shell {
         entered: None,
         is_busy: false,
         program: None,
+        runs: 0,
         ahead: bytes(0),
         is_skipping: false,
         is_greeted: false,
@@ -311,18 +313,26 @@ fn Shell.take_byte(self, byte: U8, out: StrBuilder) {
 // What the program that runs printed since the last call, after waiting for
 // it. At its end, how it ended.
 fn Shell.program_lines(self) -> List<Str> {
+    let run = self.runs
     let (lines, end) = match self.program {
         Some(program) => await program.lines(),
         None => ([], None),
     }
     match end {
-        Some(over) => {
-            self.program = None
-            self.has_failed = over.is_failure
-            lines + [over.line]
-        }
+        Some(over) => lines + self.end_run(run, over),
         None => lines,
     }
+}
+
+// The end `over` of the program that ran as number `run`, for the lines to
+// show: none if another call saw it end first, as both waited for it.
+fn Shell.end_run(self, run: Int, over: End) -> List<Str> {
+    if run != self.runs || !self.has_program() {
+        return []
+    }
+    self.program = None
+    self.has_failed = over.is_failure
+    [over.line]
 }
 
 // The prompt: the REPL's while it runs, or the folder the shell is in.
@@ -425,12 +435,13 @@ fn Shell.storage_lines(self, verb: Str, args: List<Str>) -> Result<List<Str>, St
         "versions" => versions(self.place, args),
         "revert" => revert(self.place, args),
         "run" => {
-            let (program, line) = run_component(self.place, args)?
+            let (program, line) = (await run_component(self.place, args))?
             self.program = Some(program)
+            self.runs += 1
             Ok([line])
         }
-        "spawn" => spawn(self.place, args),
-        "squire" => if args.len() == 0 { self.start_repl() } else { build(self.place, args) },
+        "spawn" => await spawn(self.place, args),
+        "squire" => if args.len() == 0 { self.start_repl() } else { await build(self.place, args) },
         _ => self.unknown(verb),
     }
 }
@@ -609,6 +620,19 @@ test "a program's lines show as they come, and its end" {
     let _ = await shell.more()?
     assert_eq(await shown_for(shell, "{char(CTRL_C)}")?, "stopped hi-2\n")
     assert_eq(shell.has_failed, true)
+}
+
+test "two calls that wait for a program show its end once" {
+    let shell = Shells.open(false)?
+    let _ = await shown_for(shell, "write hi.wasm one\n")?
+    let over = End { line: "hi finished", is_failure: false }
+    let _ = await shell.run_line("run hi.wasm")
+    assert_eq(shell.end_run(1, over), ["hi finished"])
+    assert_eq(shell.end_run(1, over), [])
+    // Nor does the late one end the program started since.
+    let _ = await shell.run_line("run hi.wasm")
+    assert_eq(shell.end_run(1, over), [])
+    assert_eq(shell.has_program(), true)
 }
 
 test "the REPL takes the lines until it is left" {

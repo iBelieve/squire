@@ -37,6 +37,10 @@ use crate::value::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+/// The cases of an Option (see [`Ty::good_and_bad`]).
+const NONE: usize = 0;
+const SOME: usize = 1;
+
 /// Whether `==` and `hash` of keys of the type `ty` are not the program's.
 fn is_plain(ty: &Ty) -> bool {
     matches!(ty, Ty::Int | Ty::Sized(_) | Ty::Char | Ty::Str | Ty::Bool)
@@ -2373,20 +2377,22 @@ impl Walk<'_, '_> {
                 let val = self.expr(s, inner)?;
                 let ty = self.real(&val, &self.ty(inner));
                 let case = self.case_of(&val);
-                // Some and Ok come first, in the prelude.
-                let good = Fact::same(&case, &Sum::default()).unwrap_or(Fact::True);
+                let Some((good_case, bad_case)) = ty.good_and_bad() else {
+                    unreachable!("? is on an Option or a Result")
+                };
+                let good = Fact::same(&case, &Sum::number(good_case as i128)).unwrap_or(Fact::True);
                 let mut out = s.clone();
                 out.assume(good.not());
-                let held = self.held(&val, 1);
+                let held = self.held(&val, bad_case);
                 let bad = Val::Case(
-                    Sum::number(1),
-                    Rc::new(BTreeMap::from([(1, held)])),
+                    Sum::number(bad_case as i128),
+                    Rc::new(BTreeMap::from([(bad_case, held)])),
                     self.ret.clone(),
                 );
                 self.exits.push((out, bad));
                 s.assume(good);
-                let held = self.held(&val, 0);
-                let types = self.holds(&ty, 0);
+                let held = self.held(&val, good_case);
+                let types = self.holds(&ty, good_case);
                 match held.into_iter().next().zip(types.first()) {
                     Some((val, ty)) => {
                         self.learn_rules(s, &val, ty)?;
@@ -3713,8 +3719,8 @@ impl Walk<'_, '_> {
             Some(value) => self.expr(s, value)?,
             None if is_counted(ty) => self.new_list(ty, Some(Sum::default())),
             None => Val::Case(
-                Sum::number(1),
-                Rc::new(BTreeMap::from([(1, Vec::new())])),
+                Sum::number(NONE as i128),
+                Rc::new(BTreeMap::from([(NONE, Vec::new())])),
                 ty.clone(),
             ),
         };
@@ -3833,7 +3839,7 @@ impl Walk<'_, '_> {
                 s.learn(Fact::same(&size, &len));
                 let is_text = self.between(0, 1);
                 self.may_fail();
-                let held = BTreeMap::from([(0, vec![text]), (1, Vec::new())]);
+                let held = BTreeMap::from([(SOME, vec![text]), (NONE, Vec::new())]);
                 return Ok(Val::Case(is_text, Rc::new(held), ty.clone()));
             }
             "slice" => {
@@ -4161,7 +4167,8 @@ impl Walk<'_, '_> {
     fn option(&mut self, s: &mut State, has: &Fact, ty: &Ty) -> Go<Val> {
         let val = self.any(ty);
         let case = self.case_of(&val);
-        if let Some((some, none)) = Fact::same(&case, &Sum::default()).zip(Fact::same(&case, &Sum::number(1)))
+        if let Some((some, none)) =
+            Fact::same(&case, &Sum::number(SOME as i128)).zip(Fact::same(&case, &Sum::number(NONE as i128)))
         {
             s.assume(Fact::either(
                 Fact::both(has.clone(), some),

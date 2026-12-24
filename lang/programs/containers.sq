@@ -284,7 +284,3 @@ fn grow() { xs.insert(0, 3) }
 for _ in xs {
     grow()
 }
----
-// A list holds so much and no more.
-var xs = list(0..1048576)
-xs.insert(5, 0)
