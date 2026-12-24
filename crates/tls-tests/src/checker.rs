@@ -11,12 +11,12 @@ mod bindings {
             package squire:tls-tests;
             world checker {
                 import squire:console/console@0.1.0;
-                import squire:crypto/crypto@0.1.0;
-                import squire:crypto/roots@0.1.0;
+                import squire:certificates/signatures@0.1.0;
+                import squire:certificates/roots@0.1.0;
                 export run: async func(args: list<string>) -> result<_, string>;
             }
         ",
-        path: ["../../wit/console.wit", "../../wit/gen/squire-crypto.wit"],
+        path: ["../../wit/console.wit", "../../wit/gen/squire-certificates.wit"],
         world: "squire:tls-tests/checker",
         exports: { default: async },
     });

@@ -2,7 +2,7 @@
 use @/crypto/{Cipher, Group}
 use @/hello/{ASKS_AGAIN, ClientHello, MAX_COOKIE, SERVER_HELLO, ServerHello, message, signing_for}
 use @/records/{ALERT, CHANGE_CIPHER_SPEC, DATA, HANDSHAKE, Keys, MAX_PLAIN, plain_record}
-use @/schedule/Digest
+use @/schedule/expand
 use @/server/Server
 use @/session/{CERTIFICATE, CERTIFICATE_PROOF, CERTIFICATE_REQUEST, EXTENSIONS, FINISHED, KEY_UPDATE, RANDOM, Session, TICKET}
 use @/toy/toy_crypto
@@ -145,7 +145,7 @@ test "keys change" {
 
 test "an open session has no private keys any more" {
     let session = connected(Server("a.test"))?
-    assert_eq((session.random, session.private_key, session.secret), (bytes(0), bytes(0), bytes(0)))
+    assert_eq((session.random.len(), session.private_key.len(), session.latest.len()), (0, 0, 0))
 }
 
 test "tickets are nothing to read" {
@@ -416,14 +416,14 @@ test "other things that have no place after the handshake" {
 
 test "a record says its kind after its data, and any number of zeros" {
     let toy = toy_crypto()
-    let secret = bytes(32)
+    let from = secret(bytes(32))
     let header = bytes([23, 3, 3, 0, 9])
     let opened = fn(inner: Bytes) {
-        let theirs = Keys(.Aes128Gcm, secret)
+        let theirs = Keys(.Aes128Gcm, from)
         // The same key and nonce as those of the first record.
-        let nonce = Digest.Sha256.expand(secret, "iv", context: bytes(0), size: 12)
-        let key = Digest.Sha256.expand(secret, "key", context: bytes(0), size: 16)
-        theirs.open(toy, header, sealed: (toy.seal)(Cipher.Aes128Gcm, key, nonce, header, inner)).map_err(fn(fault) { fault.why })
+        let nonce = expand(.Sha256, from, "iv", context: bytes(0), size: 12).reveal()
+        let key = expand(.Sha256, from, "key", context: bytes(0), size: 16)
+        theirs.open(toy, header, sealed: (toy.seal)(Cipher.Aes128Gcm, key, nonce, header, secret(inner))).map_err(fn(fault) { fault.why })
     }
     assert_eq(opened(bytes([7, 0, 23, 0, 0])), Ok((23, bytes([7, 0]))))
     assert_eq(opened(bytes([21])), Ok((21, bytes(0))))
@@ -433,8 +433,8 @@ test "a record says its kind after its data, and any number of zeros" {
 }
 
 test "each record has another nonce" {
-    let ours = Keys(.Aes128Gcm, bytes(32))
-    let theirs = Keys(.Aes128Gcm, bytes(32))
+    let ours = Keys(.Aes128Gcm, secret(bytes(32)))
+    let theirs = Keys(.Aes128Gcm, secret(bytes(32)))
     let toy = toy_crypto()
     assert(ours.seal(toy, DATA, bytes("x")) != ours.seal(toy, DATA, bytes("x")), "the second is not the first")
     ours.count = 0

@@ -1,2 +1,5 @@
 // Ciphers and shared secrets: see lib.sq.
 package: "squire:crypto@0.1.0"
+
+library sha256 { path: "../sha256" }
+library sha512 { path: "../sha512" }

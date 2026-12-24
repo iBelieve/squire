@@ -1,7 +1,7 @@
 //! Runs code that uses TLS and certificates on the host, compiled as for the
 //! device: egress ([`Machine`]), over sockets of this machine, and a program
-//! that checks certificates ([`Checker`]). The cryptography is that of egress,
-//! `egress-crypto`, built for the host.
+//! that checks certificates ([`Checker`]). The signatures and roots are those of
+//! egress, `egress-certificates`, built for the host.
 
 mod checker;
 mod machine;
@@ -24,13 +24,12 @@ fn compiled(folder: &str) -> (Engine, Component) {
     (engine, component)
 }
 
-/// Implements `squire:crypto` and the console for a type with a field `lines`
+/// Implements `squire:certificates` and the console for a type with a field `lines`
 /// for what is printed, with the bindings in `$bindings`.
 macro_rules! host {
     ($host:ty, $bindings:ident) => {
         const _: () = {
-            use egress_crypto::math;
-            use $bindings::squire::{console::console, crypto::crypto, crypto::roots};
+            use $bindings::squire::{certificates::roots, certificates::signatures, console::console};
 
             impl console::Host for $host {
                 fn print(&mut self, line: String) {
@@ -40,8 +39,8 @@ macro_rules! host {
 
             impl roots::Host for $host {
                 fn named(&mut self, subject: Vec<u8>) -> Vec<roots::Authority> {
-                    let found = egress_crypto::roots::named(&subject);
-                    let ours = |one: egress_crypto::Authority| roots::Authority {
+                    let found = egress_certificates::roots::named(&subject);
+                    let ours = |one: egress_certificates::Authority| roots::Authority {
                         subject: one.subject,
                         key: one.key,
                         constraints: one.constraints,
@@ -50,79 +49,29 @@ macro_rules! host {
                 }
             }
 
-            fn curve(curve: crypto::Curve) -> egress_crypto::Curve {
-                match curve {
-                    crypto::Curve::X25519 => egress_crypto::Curve::X25519,
-                    crypto::Curve::P256 => egress_crypto::Curve::P256,
-                }
-            }
-
-            fn aead(aead: crypto::Aead) -> egress_crypto::Aead {
-                match aead {
-                    crypto::Aead::Chacha20Poly1305 => egress_crypto::Aead::Chacha20Poly1305,
-                    crypto::Aead::Aes128Gcm => egress_crypto::Aead::Aes128Gcm,
-                    crypto::Aead::Aes256Gcm => egress_crypto::Aead::Aes256Gcm,
-                }
-            }
-
-            impl crypto::Host for $host {
-                fn public_key(&mut self, on: crypto::Curve, secret: Vec<u8>) -> Option<Vec<u8>> {
-                    math::public_key(curve(on), &secret)
-                }
-
-                fn shared_secret(
-                    &mut self,
-                    on: crypto::Curve,
-                    secret: Vec<u8>,
-                    public: Vec<u8>,
-                ) -> Option<Vec<u8>> {
-                    math::shared_secret(curve(on), &secret, &public)
-                }
-
-                fn seal(
-                    &mut self,
-                    with: crypto::Aead,
-                    key: Vec<u8>,
-                    nonce: Vec<u8>,
-                    extra: Vec<u8>,
-                    data: Vec<u8>,
-                ) -> Option<Vec<u8>> {
-                    math::seal(aead(with), &key, &nonce, &extra, data)
-                }
-
-                fn open(
-                    &mut self,
-                    with: crypto::Aead,
-                    key: Vec<u8>,
-                    nonce: Vec<u8>,
-                    extra: Vec<u8>,
-                    sealed: Vec<u8>,
-                ) -> Option<Vec<u8>> {
-                    math::open(aead(with), &key, &nonce, &extra, sealed)
-                }
-
+            impl signatures::Host for $host {
                 fn is_signed(
                     &mut self,
-                    kind: crypto::Signature,
-                    digest: crypto::Digest,
+                    kind: signatures::Signature,
+                    digest: signatures::Digest,
                     public: Vec<u8>,
                     message: Vec<u8>,
                     signature: Vec<u8>,
                 ) -> bool {
-                    use egress_crypto::{Digest, Signature};
+                    use egress_certificates::{Digest, Signature};
                     let kind = match kind {
-                        crypto::Signature::EcdsaP256 => Signature::EcdsaP256,
-                        crypto::Signature::EcdsaP384 => Signature::EcdsaP384,
-                        crypto::Signature::Ed25519 => Signature::Ed25519,
-                        crypto::Signature::RsaPkcs1 => Signature::RsaPkcs1,
-                        crypto::Signature::RsaPss => Signature::RsaPss,
+                        signatures::Signature::EcdsaP256 => Signature::EcdsaP256,
+                        signatures::Signature::EcdsaP384 => Signature::EcdsaP384,
+                        signatures::Signature::Ed25519 => Signature::Ed25519,
+                        signatures::Signature::RsaPkcs1 => Signature::RsaPkcs1,
+                        signatures::Signature::RsaPss => Signature::RsaPss,
                     };
                     let digest = match digest {
-                        crypto::Digest::Sha256 => Digest::Sha256,
-                        crypto::Digest::Sha384 => Digest::Sha384,
-                        crypto::Digest::Sha512 => Digest::Sha512,
+                        signatures::Digest::Sha256 => Digest::Sha256,
+                        signatures::Digest::Sha384 => Digest::Sha384,
+                        signatures::Digest::Sha512 => Digest::Sha512,
                     };
-                    math::is_signed(kind, digest, &public, &message, &signature)
+                    egress_certificates::signatures::is_signed(kind, digest, &public, &message, &signature)
                 }
             }
         };

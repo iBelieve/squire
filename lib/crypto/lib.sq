@@ -19,13 +19,20 @@
 //     x25519_public_key(private)                 // for the other
 //     x25519_shared(private, public: theirs)     // the same for both
 //
-// What they share is no good key by itself: hash it first, as TLS does.
+// What they share is no good key by itself. HKDF makes good ones from it, as
+// many as are needed:
+//
+//     let main = Digest.Sha256.extract(salt, from: shared)
+//     Digest.Sha256.expand(main, info: bytes("what for"), size: 32)
+//
+// And HMAC (`Digest.hmac`) shows that something comes from one with a key.
 //
 // The time all of these take shows how long a message is, and nothing of keys
 // or of what a message says: they work on `Secret`s, and `squire test --timing`
 // checks what the compiler makes of that.
 pub use @/chacha20/ChaCha20Poly1305
 pub use @/gcm/AesGcm
+pub use @/hmac/Digest
 pub use @/sealed/{NONCE, TAG}
 pub use @/x25519/{x25519_public_key, x25519_shared}
 pub use @/p256/{p256_public_key, p256_shared}

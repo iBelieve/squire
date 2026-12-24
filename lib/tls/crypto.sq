@@ -1,20 +1,56 @@
-// What the program brings, because it has to take the same time whatever the
-// keys are, which code in Squire cannot promise yet.
+// The ciphers and the math on keys.
+use crypto/{
+    AesGcm, ChaCha20Poly1305, Digest,
+    p256_public_key, p256_shared, x25519_public_key, x25519_shared,
+}
 
-/// The ciphers and the math on keys. A private key is 32 random bytes.
+/// What a session uses. A private key is 32 random bytes, and so is what it
+/// makes with a public one.
 pub record Crypto {
     /// The public key of a private one. None if the bytes are no key, which
     /// for P-256 a few of all 32 bytes are not.
-    public_key: fn(Group, Bytes) -> Option<Bytes>
+    public_key: fn(Group, Secret<Bytes>) -> Option<Bytes>
     /// The secret that the holder of a private key, given first, shares with
     /// the one of a public key. None if that is no key, or a weak one.
-    shared_secret: fn(Group, Bytes, Bytes) -> Option<Bytes>
+    shared_secret: fn(Group, Secret<Bytes>, Bytes) -> Option<Secret<Bytes>>
     /// Encrypt with a key and a nonce of 12 bytes. The last two are what is
     /// only protected from changes, and the data. Gives as many bytes as the
     /// data has, and a tag of 16.
-    seal: fn(Cipher, Bytes, Bytes, Bytes, Bytes) -> Bytes
+    seal: fn(Cipher, Secret<Bytes>, Bytes, Bytes, Secret<Bytes>) -> Bytes
     /// The data of what `seal` gave. None if anything is not as it was.
-    open: fn(Cipher, Bytes, Bytes, Bytes, Bytes) -> Option<Bytes>
+    open: fn(Cipher, Secret<Bytes>, Bytes, Bytes, Bytes) -> Option<Secret<Bytes>>
+}
+
+/// That of lib/crypto.
+pub fn Crypto.new() -> Crypto {
+    Crypto {
+        public_key: fn(group, private) {
+            match group {
+                .X25519 => Some(x25519_public_key(private)),
+                .P256 => p256_public_key(private),
+            }
+        },
+        shared_secret: fn(group, private, public) {
+            match group {
+                .X25519 => x25519_shared(private, public),
+                .P256 => p256_shared(private, public),
+            }
+        },
+        seal: fn(cipher, key, nonce, extra, data) {
+            if cipher is .ChaCha20Poly1305 {
+                ChaCha20Poly1305(key).seal(nonce, extra, data)
+            } else {
+                AesGcm(key).seal(nonce, extra, data)
+            }
+        },
+        open: fn(cipher, key, nonce, extra, sealed) {
+            if cipher is .ChaCha20Poly1305 {
+                ChaCha20Poly1305(key).open(nonce, extra, sealed)
+            } else {
+                AesGcm(key).open(nonce, extra, sealed)
+            }
+        },
+    }
 }
 
 /// Where both sides make a shared secret.
@@ -60,6 +96,11 @@ pub fn Cipher.key_size(self) -> Int {
     if self is .Aes128Gcm { 16 } else { 32 }
 }
 
+/// The hash of its suite.
+pub fn Cipher.digest(self) -> Digest {
+    if self is .Aes256Gcm { .Sha384 } else { .Sha256 }
+}
+
 /// How many records one key may protect: AES-GCM starts to give something away
 /// after 2^24.5 of them (RFC 8446, section 5.5).
 pub fn Cipher.most_records(self) -> Int {
@@ -72,3 +113,26 @@ test "each cipher has its number" {
     }
     assert_eq(Cipher.of(0x1304), None)
 }
+
+test "the real ones work together" {
+    let real = Crypto()
+    for cipher in Cipher.cases() {
+        let key = secret(bytes([7].repeat(cipher.key_size())))
+        let sealed = (real.seal)(cipher, key, bytes(12), bytes("x"), secret(bytes("hello")))
+        assert_eq((real.open)(cipher, key, bytes(12), bytes("x"), sealed).map(fn(data) { data.reveal() }), Some(bytes("hello")))
+        assert((real.open)(cipher, key, bytes(12), bytes("y"), sealed) is None, "something else beside it")
+    }
+}
+
+// Each takes as many steps as a test may have.
+fn share_with(group: Group) -> Result<Nil, Str> {
+    let real = Crypto()
+    let ours = secret(bytes([1].repeat(32)))
+    let public = (real.public_key)(group, ours).ok_or("no key")?
+    assert((real.shared_secret)(group, ours, public) is Some(_), "that is a key")
+    Ok(nil)
+}
+
+test "a shared secret with X25519" { share_with(.X25519)? }
+
+test "a shared secret with P-256" { share_with(.P256)? }

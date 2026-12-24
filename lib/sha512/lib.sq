@@ -1,6 +1,9 @@
 // The SHA-512 and SHA-384 hashes, from their standard (FIPS 180-4):
 //
 //     sha384(bytes("hello")).hex()
+//
+// They take the same time whatever is hashed: only its length shows. For a
+// `Secret`, there is `secret_sha384`.
 
 /// The round constants: the first 64 bits of the fractions of the cube roots
 /// of the first 80 primes.
@@ -30,18 +33,16 @@ const ROUNDS: List<U64> = [
 /// How many bytes are hashed at a time.
 const BLOCK = 128
 
-record State be {
-    a: U64 at 0,
-    b: U64 at 8,
-    c: U64 at 16,
-    d: U64 at 24,
-    e: U64 at 32,
-    f: U64 at 40,
-    g: U64 at 48,
-    h: U64 at 56,
+record State {
+    a: Secret<U64>,
+    b: Secret<U64>,
+    c: Secret<U64>,
+    d: Secret<U64>,
+    e: Secret<U64>,
+    f: Secret<U64>,
+    g: Secret<U64>,
+    h: Secret<U64>,
 }
-
-record Length be { bits: U64 at 0 }
 
 /// The SHA-512 hash of `data`: 64 bytes.
 pub fn sha512(data: Bytes) -> Bytes
@@ -50,35 +51,42 @@ pub fn sha512(data: Bytes) -> Bytes
     // The first 64 bits of the fractions of the square roots of the first 8
     // primes.
     hash_from(State {
-        a: 0x6a09_e667_f3bc_c908,
-        b: 0xbb67_ae85_84ca_a73b,
-        c: 0x3c6e_f372_fe94_f82b,
-        d: 0xa54f_f53a_5f1d_36f1,
-        e: 0x510e_527f_ade6_82d1,
-        f: 0x9b05_688c_2b3e_6c1f,
-        g: 0x1f83_d9ab_fb41_bd6b,
-        h: 0x5be0_cd19_137e_2179,
-    }, data)
+        a: secret(0x6a09_e667_f3bc_c908),
+        b: secret(0xbb67_ae85_84ca_a73b),
+        c: secret(0x3c6e_f372_fe94_f82b),
+        d: secret(0xa54f_f53a_5f1d_36f1),
+        e: secret(0x510e_527f_ade6_82d1),
+        f: secret(0x9b05_688c_2b3e_6c1f),
+        g: secret(0x1f83_d9ab_fb41_bd6b),
+        h: secret(0x5be0_cd19_137e_2179),
+    }, secret(data)).reveal()
 }
 
 /// The SHA-384 hash of `data`: 48 bytes.
 pub fn sha384(data: Bytes) -> Bytes
     ensures result.len() == 48
 {
+    secret_sha384(secret(data)).reveal()
+}
+
+/// The SHA-384 hash of something secret.
+pub fn secret_sha384(data: Secret<Bytes>) -> Secret<Bytes>
+    ensures result.len() == 48
+{
     // The same of the 9th to the 16th prime.
     hash_from(State {
-        a: 0xcbbb_9d5d_c105_9ed8,
-        b: 0x629a_292a_367c_d507,
-        c: 0x9159_015a_3070_dd17,
-        d: 0x152f_ecd8_f70e_5939,
-        e: 0x6733_2667_ffc0_0b31,
-        f: 0x8eb4_4a87_6858_1511,
-        g: 0xdb0c_2e0d_64f9_8fa7,
-        h: 0x47b5_481d_befa_4fa4,
+        a: secret(0xcbbb_9d5d_c105_9ed8),
+        b: secret(0x629a_292a_367c_d507),
+        c: secret(0x9159_015a_3070_dd17),
+        d: secret(0x152f_ecd8_f70e_5939),
+        e: secret(0x6733_2667_ffc0_0b31),
+        f: secret(0x8eb4_4a87_6858_1511),
+        g: secret(0xdb0c_2e0d_64f9_8fa7),
+        h: secret(0x47b5_481d_befa_4fa4),
     }, data)[0..48]
 }
 
-fn hash_from(start: State, data: Bytes) -> Bytes
+fn hash_from(start: State, data: Secret<Bytes>) -> Secret<Bytes>
     ensures result.len() == 64
 {
     var state = start
@@ -88,19 +96,24 @@ fn hash_from(start: State, data: Bytes) -> Bytes
     }
     // A bit that is 1, zeros, and the length in bits, in 16 bytes, end the
     // last block. The first 8 of those are always 0 here.
-    var end = data[whole..data.len()]
-    end.push(0x80)
-    end.push_bytes(bytes(8))
-    end.push_bytes(bytes((2 * BLOCK - 8 - end.len()) % BLOCK))
-    end.push_bytes(Length { bits: u64(data.len() * 8) }.to_bytes())
-    for block in 0..end.len() / BLOCK {
-        state = state.after(end, block * BLOCK)
+    let left = data.len() - whole
+    let zeros = 8 + (2 * BLOCK - 17 - left) % BLOCK
+    var end = bytes(1 + zeros + 8)
+    end[0] = 0x80
+    end.set_be(1 + zeros, u64(data.len() * 8))
+    let last = data[whole..data.len()] + end
+    for block in 0..last.len() / BLOCK {
+        state = state.after(last, block * BLOCK)
     }
-    state.to_bytes()
+    var made = secret(bytes(64))
+    for (i, word) in [state.a, state.b, state.c, state.d, state.e, state.f, state.g, state.h].iter().enumerate() {
+        made.set_be(8 * i, word)
+    }
+    made
 }
 
 /// The state after the block at `at` in `data`.
-fn State.after(self, data: Bytes, at: Int) -> State
+fn State.after(self, data: Secret<Bytes>, at: Int) -> State
     requires at >= 0 && at + BLOCK <= data.len()
 {
     var words = (0..16).iter().map(fn(i) { data.u64_be(at + i * 8) }).to_list()
@@ -142,16 +155,16 @@ fn State.after(self, data: Bytes, at: Int) -> State
 // The standard's functions of one word: its large sigmas, for a round, and
 // its small ones, for the next words.
 
-fn big_0(x: U64) -> U64 { right(x, 28) ^ right(x, 34) ^ right(x, 39) }
+fn big_0(x: Secret<U64>) -> Secret<U64> { right(x, 28) ^ right(x, 34) ^ right(x, 39) }
 
-fn big_1(x: U64) -> U64 { right(x, 14) ^ right(x, 18) ^ right(x, 41) }
+fn big_1(x: Secret<U64>) -> Secret<U64> { right(x, 14) ^ right(x, 18) ^ right(x, 41) }
 
-fn small_0(x: U64) -> U64 { right(x, 1) ^ right(x, 8) ^ (x >> 7) }
+fn small_0(x: Secret<U64>) -> Secret<U64> { right(x, 1) ^ right(x, 8) ^ (x >> 7) }
 
-fn small_1(x: U64) -> U64 { right(x, 19) ^ right(x, 61) ^ (x >> 6) }
+fn small_1(x: Secret<U64>) -> Secret<U64> { right(x, 19) ^ right(x, 61) ^ (x >> 6) }
 
 /// `x` with its bits turned right by `n`.
-fn right(x: U64, n: Int) -> U64 { (x >> n) | (x << (64 - n)) }
+fn right(x: Secret<U64>, n: Int) -> Secret<U64> { (x >> n) | (x << (64 - n)) }
 
 test "the hashes the standard gives" {
     assert_eq(sha512(bytes("abc")).hex(), "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a" +

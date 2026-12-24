@@ -21,8 +21,8 @@ mod bindings {
                 import squire:random/entropy@0.1.0;
                 import squire:net/sockets@0.1.0;
                 import squire:link/optional@0.1.0;
-                import squire:crypto/crypto@0.1.0;
-                import squire:crypto/roots@0.1.0;
+                import squire:certificates/signatures@0.1.0;
+                import squire:certificates/roots@0.1.0;
                 export run: async func(args: list<string>) -> result<_, string>;
                 export squire:net/egress@0.1.0;
             }
@@ -31,7 +31,7 @@ mod bindings {
             "../../wit/clock.wit",
             "../../wit/console.wit",
             "../../wit/link.wit",
-            "../../wit/gen/squire-crypto.wit",
+            "../../wit/gen/squire-certificates.wit",
             "../../wit/gen/squire-net.wit",
             "../../wit/gen/squire-random.wit",
         ],
