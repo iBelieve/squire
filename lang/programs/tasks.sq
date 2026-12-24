@@ -1,0 +1,387 @@
+// Work that goes on beside what starts it, which its result waits for.
+fn slow(name: Str, times: Int) -> Int {
+    for i in 0..times {
+        print("{name} {i}")
+        await yield_now()
+    }
+    times
+}
+
+fn double(x: Int) -> Int { x * 2 }
+
+fn main() {
+    let a = start slow("a", 3)
+    let b = start slow("b", 1)
+    print("started {a.is_done()}")
+    await yield_now()
+    print("{await a.result()} {b.is_done()} {await b.result()}")
+    // What does not wait can be started too.
+    let c = start double(21)
+    print("{await c.result()}")
+    // One of several, and what a call of a method gives.
+    let words = ["x", "y"]
+    var tasks = [start slow("p", 1), start slow("q", 2)]
+    let last = start words.join("+")
+    while tasks.len() > 0 {
+        print("{await tasks.pop().result()}")
+    }
+    print(await last.result())
+}
+
+await main()
+---
+// Dropping a task stops it where it waits, and drops what it holds.
+resource Noisy { name: Str }
+
+fn Noisy.drop(self) { print("drop {self.name}") }
+
+fn inner(noisy: Noisy, times: Int) -> Int {
+    let mine = Noisy { name: "mine" }
+    for i in 0..times {
+        print("{noisy.name} {i} {mine.name}")
+        await yield_now()
+    }
+    print("done with {noisy.name}")
+    times
+}
+
+fn hold(own noisy: Noisy, times: Int) -> Int {
+    let more = [Noisy { name: "first" }, Noisy { name: "second" }]
+    let got = await inner(noisy, times)
+    got + more.len()
+}
+
+fn main() {
+    let task = start hold(Noisy { name: "x" }, 5)
+    await yield_now()
+    await yield_now()
+    // This one never ran: only what it was given drops.
+    let never = start hold(Noisy { name: "y" }, 5)
+    print("end")
+}
+
+await main()
+print("after")
+await yield_now()
+print("later")
+// Stopping waits until all is dropped.
+fn stops() {
+    let task = start hold(Noisy { name: "z" }, 5)
+    await yield_now()
+    await task.stop()
+    print("stopped")
+}
+await stops()
+// A result nobody takes drops.
+fn make(name: Str) -> Noisy { Noisy { name: name } }
+fn unused() {
+    let task = start make("unused")
+    await yield_now()
+    print("{task.is_done()}")
+}
+await unused()
+fn used() {
+    let task = start make("used")
+    let noisy = await task.result()
+    print("got {noisy.name}")
+}
+await used()
+---
+// A task that uses a Lock is done with it before it stops, and one that waits for
+// functions run at once stops them first.
+resource Noisy { name: Str }
+
+fn Noisy.drop(self) { print("drop {self.name}") }
+
+class Count { var n: Int }
+
+let lock = Lock.new(Count { n: 0 })
+
+fn change(name: Str) {
+    let noisy = Noisy { name: name }
+    await lock.hold(fn(count) {
+        print("{name} holds")
+        await yield_now()
+        await yield_now()
+        count.n += 1
+        print("{name} lets go of {count.n}")
+    })
+    print("{noisy.name} goes on")
+    await yield_now()
+    print("not this")
+}
+
+fn piece(name: Str) -> Int {
+    let noisy = Noisy { name: name }
+    await yield_now()
+    await until(fn() { false })
+    1
+}
+
+fn several() -> Int {
+    let noisy = Noisy { name: "outer" }
+    let all = await at_once([fn() { await piece("one") }, fn() { await piece("two") }])
+    all.len() + noisy.name.byte_len()
+}
+
+fn main() {
+    let first = start change("first")
+    let second = start change("second")
+    await yield_now()
+    print("stop first")
+    await first.stop()
+    print("first is stopped")
+    let both = start several()
+    await yield_now()
+    await yield_now()
+    print("stop both")
+    await both.stop()
+    print("both are stopped")
+}
+
+await main()
+print("{await lock.hold(fn(count) { count.n })}")
+---
+// Tasks in a class, that others wait for and that start more. What a program leaves
+// is stopped as it ends.
+resource Noisy { name: Str }
+
+fn Noisy.drop(self) { print("drop {self.name}") }
+
+class Shared { var lines: List<Str> }
+
+fn writes(shared: Shared, name: Str) {
+    let noisy = Noisy { name: name }
+    for i in 0..3 {
+        shared.lines.push("{name}{i}")
+        await yield_now()
+    }
+    await until(fn() { false })
+    print("{noisy.name} never gets here")
+}
+
+fn starts(shared: Shared) {
+    let under = start writes(shared, "under")
+    await writes(shared, "over")
+    print("{under.is_done()}")
+}
+
+let shared = Shared { lines: [] }
+let over = start starts(shared)
+await until(fn() { shared.lines.len() >= 6 })
+print(shared.lines.join(" "))
+var other = start writes(shared, "other")
+await yield_now()
+other = start writes(shared, "another")
+print("replaced")
+await until(fn() { shared.lines.len() >= 10 })
+print(shared.lines.join(" "))
+---
+// A task reads a Stream, and stops as it waits in what writes it.
+resource Noisy { name: Str }
+
+fn Noisy.drop(self) { print("drop {self.name}") }
+
+fn numbers(name: Str) -> Stream<Int, Str> {
+    let noisy = Noisy { name: name }
+    for i in 0..4 {
+        await yield_now()
+        yield i
+    }
+    print("{noisy.name} wrote all")
+}
+
+fn sum(own stream: Stream<Int, Str>) -> Int {
+    var sum = 0
+    for await n in stream {
+        sum += match n { Ok(x) => x, Err(_) => 0 }
+        print("{sum}")
+    }
+    sum
+}
+
+fn main() {
+    print("{await (start sum(numbers("whole"))).result()}")
+    let half = start sum(numbers("half"))
+    await yield_now()
+    await yield_now()
+    await yield_now()
+    print("enough")
+}
+
+await main()
+---
+// One that fails ends the program.
+fn fails(x: Int) -> Int {
+    await yield_now()
+    10 / x
+}
+
+fn main() {
+    let task = start fails(0)
+    await yield_now()
+    await yield_now()
+    print("not this")
+}
+
+await main()
+---
+// What a task holds as it stops: loops that walk lists, what calls were given, parts of
+// values being made, an Iter's code, and a match.
+resource Noisy { name: Str }
+
+fn Noisy.drop(self) { print("drop {self.name}") }
+
+record Pair { a: Noisy, b: Noisy }
+
+fn wait_for(own noisy: Noisy) -> Noisy {
+    print("wait with {noisy.name}")
+    await until(fn() { false })
+    noisy
+}
+
+fn both(a: Noisy, b: Noisy, own c: Noisy) -> Int {
+    print("{a.name} {b.name} {c.name}")
+    await yield_now()
+    await until(fn() { false })
+    1
+}
+
+fn walks() {
+    let all = [Noisy { name: "l1" }, Noisy { name: "l2" }]
+    for each in all {
+        print(each.name)
+        let _ = await both(a: each, b: Noisy { name: "temp" }, c: Noisy { name: "own" })
+    }
+}
+
+fn makes() {
+    let pair = Pair { a: Noisy { name: "a" }, b: await wait_for(Noisy { name: "b" }) }
+    print(pair.a.name)
+}
+
+fn lists() {
+    let all = [Noisy { name: "first" }, await wait_for(Noisy { name: "second" })]
+    print("{all.len()}")
+}
+
+fn matches(own held: Option<Noisy>) {
+    match held {
+        Some(noisy) => {
+            let more = Noisy { name: "more" }
+            let _ = await both(a: noisy, b: more, c: Noisy { name: "arm" })
+        }
+        None => {}
+    }
+}
+
+fn numbers(noisy: Noisy) -> Iter<Int> {
+    for i in 0..3 {
+        yield i
+        await yield_now()
+    }
+    print("{noisy.name} is done")
+}
+
+fn iterates() {
+    let around = Noisy { name: "around" }
+    for i in await numbers(Noisy { name: "iter" }) {
+        let inside = Noisy { name: "inside {i}" }
+        print("{inside.name} {around.name}")
+        if i == 1 {
+            await until(fn() { false })
+        }
+    }
+}
+
+fn stop(name: Str, own task: Task<Nil>) {
+    await yield_now()
+    await yield_now()
+    await yield_now()
+    print("stop {name}")
+    await task.stop()
+    print("---")
+}
+
+fn main() {
+    await stop("walks", start walks())
+    await stop("makes", start makes())
+    await stop("lists", start lists())
+    await stop("matches", start matches(Some(Noisy { name: "some" })))
+    await stop("iterates", start iterates())
+}
+
+await main()
+---
+// A task may stop itself, or one that already is to stop. Stopping what is done does
+// nothing.
+resource Kept { var task: Option<Task<Nil>> }
+
+fn Kept.set(self, own task: Option<Task<Nil>>) { self.task = task }
+
+let kept = Kept { task: None }
+
+resource Noisy { name: Str }
+
+fn Noisy.drop(self) { print("drop {self.name}") }
+
+fn ends_itself() {
+    let noisy = Noisy { name: "own" }
+    await yield_now()
+    kept.set(None)
+    print("goes on to its next await, {noisy.name}")
+    await yield_now()
+    print("not this")
+}
+
+fn quick() { print("quick") }
+
+fn main() {
+    kept.set(Some(start ends_itself()))
+    await yield_now()
+    await yield_now()
+    await yield_now()
+    print("next")
+    let done = start quick()
+    await yield_now()
+    await done.stop()
+    let failed = await at_once([fn() { await one(1) }, fn() { await one(2) }])
+    print("{failed}")
+}
+
+fn one(n: Int) -> Int {
+    let task = start slow(n)
+    await task.result()
+}
+
+fn slow(n: Int) -> Int {
+    await yield_now()
+    n * 10
+}
+
+await main()
+---
+// A task that waits for a Lock leaves the line when it is stopped, and so does what its
+// at_once runs.
+let desk = Lock.new("desk")
+fn visit(name: Str, turns: Int) {
+    await desk.hold(fn(what) {
+        print("{name} has the {what}")
+        for _ in 0..turns { await yield_now() }
+        print("{name} leaves it")
+    })
+}
+fn pair() { await at_once([fn() { await visit("c", turns: 1) }, fn() { await visit("d", turns: 1) }]) }
+fn go() {
+    let a = start visit("a", turns: 3)
+    let b = start visit("b", turns: 1)
+    let both = start pair()
+    let e = start visit("e", turns: 1)
+    await yield_now()
+    drop(b)
+    drop(both)
+    await a.result()
+    await e.result()
+    await visit("f", turns: 0)
+}
+await go()

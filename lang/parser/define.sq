@@ -22,7 +22,7 @@ pub let COLLECTIONS = ["Map", "Set"]
 pub let STREAM = "Stream"
 
 /// The prelude's types whose fields and methods only it says: the language counts on them.
-pub let KEPT = ["Map", "Set", STREAM, "Lock"]
+pub let KEPT = ["Map", "Set", STREAM, "Lock", "Task", "Sender", "PipeState", "PipeReader"]
 
 fn starts_with_capital(name: Str) -> Bool {
     let short = own_name(name)
@@ -487,8 +487,9 @@ fn Checker.define_body(self, def: TypeDef) -> Result<Nil, Str> {
     self.generics = before
     let body = made?
     let held = body.types()
-    // A Stream's say what its writer gives, which its type does not.
-    if !held.contains(.Writer) {
+    // A Stream's say what its writer gives, and a Task's what its work does, which their
+    // types do not.
+    if !held.contains(.Writer) && !held.contains(.Started) {
         for (i, generic) in def.generics.iter().enumerate() {
             if !held.iter().any(fn(ty) { ty.has_param(i) }) {
                 return Err("{name} never uses its type parameter {generic.name}: give a field or case a {generic.name}, or leave {generic.name} out")

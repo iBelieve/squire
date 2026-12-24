@@ -207,6 +207,7 @@ impl Reader<'_> {
             15 => Ty::Param(self.number()),
             16 => Ty::U8x16,
             17 => Ty::Mask16,
+            18 => Ty::Started,
             kind => panic!("the checker gave a type of kind {kind}, which this compiler does not know"),
         }
     }
@@ -255,6 +256,7 @@ impl Reader<'_> {
                 _ => Kind::Fn,
             },
             static_fn: self.flag(),
+            starts: self.flag(),
         }
     }
 

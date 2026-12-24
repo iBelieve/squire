@@ -234,6 +234,12 @@ pub const COLLECTION_CHANGES: &[&str] = &[
     "Set.clear",
 ];
 
+/// The `drop`s that change nothing the program can see. A Stream's ends its
+/// writer, where it waits, and a Task's its work: what those had drops, as
+/// others do. The ends of a pipe change what is between them, which only the
+/// prelude's code uses.
+const UNSEEN: &[&str] = &["Stream.drop", "Task.drop", "Sender.drop", "PipeReader.drop"];
+
 /// The name that stands for every function that is a value.
 const VALUES: &str = "(values)";
 
@@ -660,9 +666,7 @@ impl<'a> Program<'a> {
             grew = next;
         }
         for (name, changes) in &now {
-            // A Stream's drop ends its writer, where it waits: what that
-            // had drops, as these do.
-            if name.ends_with(".drop") && &**name != "Stream.drop" {
+            if name.ends_with(".drop") && !UNSEEN.contains(&&**name) {
                 self.any_time.add(changes);
             }
         }

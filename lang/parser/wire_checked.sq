@@ -162,6 +162,7 @@ fn Writer.known_type(self, ty: Ty) {
         .Bytes => self.put(6),
         .Range => self.put(7),
         .Writer => self.put(8),
+        .Started => self.put(18),
         .List(item) => {
             self.put(9)
             self.known_type(item)
@@ -261,6 +262,7 @@ fn Writer.global(self, of: Global) {
     self.scheme(of.scheme)
     self.put(match of.kind { .Let => 0, .Var => 1, .Fn => 2 })
     self.flag(of.is_static)
+    self.flag(of.starts)
 }
 
 fn Writer.scheme(self, scheme: Scheme) {

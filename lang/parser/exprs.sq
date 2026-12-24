@@ -178,6 +178,7 @@ fn Checker.running_type(self, expr: Expr, wanted: Option<Ty>) -> Result<Ty, Str>
             let _ = self.under.pop()
             Ok(ty)
         }
+        .Start(call) => self.start_type(call),
         .Try(inner) => self.try_type(inner, note),
         .Block(body) => self.block_for(body, wanted),
         .Body(body) => self.body(body),

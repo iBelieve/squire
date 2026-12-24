@@ -730,6 +730,10 @@ pub fn Writer.expr(self, expr: Expr) {
             self.put(11)
             self.expr(value)
         }
+        .Start(call) => {
+            self.put(32)
+            self.expr(call)
+        }
         .Binary { op, left, right } => {
             self.put(12)
             self.put(number_of(op))

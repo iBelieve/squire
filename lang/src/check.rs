@@ -39,6 +39,8 @@ pub struct Global {
     /// Whether it is a static function, `fn Counter.new(...)`, called on
     /// the type rather than on a value.
     pub static_fn: bool,
+    /// For a function, whether it can start tasks, itself or through others.
+    pub starts: bool,
 }
 
 /// What a top-level statement gave, for the REPL to show.
@@ -549,7 +551,9 @@ pub fn type_key(ty: &Ty) -> Option<&str> {
         Ty::List(_) => "List",
         Ty::Iter(..) => "Iter",
         Ty::Named(name, _) => name,
-        Ty::Tuple(_) | Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) | Ty::Writer => return None,
+        Ty::Tuple(_) | Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) | Ty::Writer | Ty::Started => {
+            return None;
+        }
     })
 }
 

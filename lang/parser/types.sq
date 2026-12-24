@@ -26,6 +26,8 @@ pub enum Ty {
     /// What writes a Stream, in the prelude's `Stream`: the call of the
     /// function that yields its items, under way.
     Writer,
+    /// What the prelude's Task holds: work that `start` started.
+    Started,
     /// `(Int, Str)`: two or more values, together.
     Tuple(List<Ty>),
     Fn { params: List<Ty>, ret: Ty, eff: Eff },
@@ -208,7 +210,7 @@ pub fn Ty.mentions(self, wanted: Str) -> Bool {
 /// unknowns and type parameters have none.
 pub fn Ty.key(self) -> Option<Str> {
     match self {
-        .Tuple(_) | .Fn { .. } | .Var(_) | .Param(_) | .Writer => None,
+        .Tuple(_) | .Fn { .. } | .Var(_) | .Param(_) | .Writer | .Started => None,
         .List(_) => Some("List"),
         .Iter { .. } => Some("Iter"),
         .Named { name, .. } => Some(name),
@@ -241,6 +243,7 @@ fn Ty.written(self, names: List<Str>, param: Str, writer: Str) -> Str {
         .Mask16 => "Mask16",
         .Range => "Range",
         .Writer => writer,
+        .Started => "Started",
         .List(item) => "List<{item.written(names, param, writer)}>",
         .Iter { item, .. } => "Iter<{item.written(names, param, writer)}>",
         .Tuple(parts) => "({all(parts)})",
@@ -305,8 +308,8 @@ test "types print as source" {
     let items = Ty.Iter { item: .Range, eff: .Suspends }
     assert_eq(mono(.Fn { params: [], ret: items, eff: .Suspends }).shown(), "fn() -> Iter<Range>, its items suspend")
     assert_eq(result(ok: option(INT), err: .Str).shown(), "Result<Option<Int>, Str>")
-    let rest = Ty.Tuple([.Nil, .Bool, .Integer(.U8), .Float, .Char, .Bytes, .U8x16, .Mask16, .Writer, .Var(3)])
-    assert_eq(rest.shown(), "(Nil, Bool, U8, Float, Char, Bytes, U8x16, Mask16, Writer, _)")
+    let rest = Ty.Tuple([.Nil, .Bool, .Integer(.U8), .Float, .Char, .Bytes, .U8x16, .Mask16, .Writer, .Started, .Var(3)])
+    assert_eq(rest.shown(), "(Nil, Bool, U8, Float, Char, Bytes, U8x16, Mask16, Writer, Started, _)")
 }
 
 test "widths hold their numbers" {

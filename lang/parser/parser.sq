@@ -42,7 +42,7 @@
 // cmp      = range [("==" | "!=" | "===" | "!==" | "<" | "<=" | ">" | ">=") range | "is" pattern]
 //                                                    (`is` is a name anywhere else)
 // range    = sum [(".." | "..=") sum];  sum = product {("+" | "-") product}
-// product  = unary {("*" | "/" | "%") unary};  unary = ("-" | "!") unary | "available" NAME | postfix
+// product  = unary {("*" | "/" | "%") unary};  unary = ("-" | "!") unary | "available" NAME | "start" postfix | postfix
 // postfix  = primary {"(" args ")" | "[" expr "]" (a range: a slice) | "." NAME ["(" args ")"] | "." INT | "?"}
 // primary  = INT | FLOAT | STRING | "true" | "false" | "nil" | NAME
 //          | "(" expr ")" | "(" expr "," expr {"," expr} ")" | "[" [expr {"," expr}] "]" | block
@@ -106,6 +106,7 @@ use @/tree/{Maker, Mention, Method, Name, Named, Needed, Op, Package, Param, Par
 use @/tree/{Type, TypeBody, TypeDef, Used}
 use @/notes/FunctionNote
 use @/numbers/whole
+use @/start/started_call
 
 let COMPTIME_IN_METHOD = "only a function that is no method takes a comptime type parameter"
 
@@ -2466,6 +2467,7 @@ fn Parser.unary(self) -> Result<Expr, SyntaxError> {
             }
             _ => return self.postfix(),
         },
+        .Name("start") if self.starts_call() => return self.started(),
         _ => return self.postfix(),
     }
     self.at += 1
@@ -2480,6 +2482,25 @@ fn Parser.unary(self) -> Result<Expr, SyntaxError> {
         _ => .Await(operand),
     }
     Ok(Expr.of(at, kind))
+}
+
+/// Whether the word `start` here starts a call as a task: one is after it. It is a name
+/// anywhere else.
+fn Parser.starts_call(self) -> Bool { match self.ahead(1) { .Name(name) => name != "is", .Await => true, _ => false } }
+
+/// `start f(x)`: a call of a function that makes the call, with what the task keeps for it.
+fn Parser.started(self) -> Result<Expr, SyntaxError> {
+    let at = self.pos()
+    self.at += 1
+    if self.is(.Await) {
+        return Err(self.wrong("start does not wait for the call, so leave out await: start f(x)"))
+    }
+    let first = self.pos()
+    let call = self.postfix()?
+    match started_call(at, call) {
+        Some(made) => Ok(Expr.of(at, .Start(made))),
+        None => Err(wrong_at(first, "start takes a call, like start f(x)")),
+    }
 }
 
 /// A list's items, up to its `]`, which this takes.

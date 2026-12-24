@@ -45,7 +45,7 @@ fn expr_parts(kind: ExprKind, into_functions: Bool) -> List<Node> {
     match kind {
         .Fn(def) if into_functions => stmts(def.body),
         .List(items) | .Tuple(items) => exprs(items),
-        .Not(e) | .Negative(e) | .Await(e) | .Field { base: e, .. } | .Try(e) => exprs([e]),
+        .Not(e) | .Negative(e) | .Await(e) | .Start(e) | .Field { base: e, .. } | .Try(e) => exprs([e]),
         .Binary { left, right, .. } => exprs([left, right]),
         .Index { base, index } => exprs([base, index]),
         .Call { callee: first, args } | .Method { base: first, args, .. } => exprs([first]) + exprs(values(args)),

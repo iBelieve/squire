@@ -193,6 +193,8 @@ pub enum Flow {
     Continue,
     /// To the `else` of the [`Expr::IfAll`] around it.
     ToElse,
+    /// The task is to stop: it leaves every function ([`started`]).
+    Stop,
 }
 
 type Eval = Result<Value, Flow>;
@@ -266,8 +268,10 @@ struct TraitDefaults {
 }
 
 mod lend;
+mod started;
 use lend::Lent;
 pub(crate) use lend::Made;
+pub use started::Work;
 
 /// The interpreter. A clone runs the same program: they share its
 /// [`State`]. A Stream's writer keeps one, as it runs between the calls
@@ -330,8 +334,16 @@ pub struct State {
     walks: RefCell<Vec<Rc<lend::Walk>>>,
     /// How many calls of a module's exports [`Interp::calls`] made so far.
     called: Cell<u64>,
+    /// Whether the program is a module: only calls of its exports that can
+    /// wait may start tasks ([`Tasks::can_start`]).
+    pub in_module: Cell<bool>,
     /// The tasks `at_once` started, and which may run.
     tasks: RefCell<Tasks>,
+    /// The calls of a module's exports that are done, but started what goes
+    /// on ([`Interp::calls`]).
+    open: RefCell<Vec<Open>>,
+    /// What the running call asked to stop that another one started.
+    elsewhere: RefCell<Vec<Rc<Work>>>,
     /// Where `yield` puts its item: the slot of each Iter whose code is
     /// running, the innermost last.
     yielding: RefCell<Vec<Rc<Slot>>>,
@@ -633,7 +645,10 @@ impl Interp {
         self.retired.borrow_mut().clear();
         // What a Stream that a global holds still uses drops once it is done.
         self.unowned.borrow_mut().retain(lend::is_used);
-        *self.tasks.borrow_mut() = Tasks::default();
+        // What an earlier input started goes on.
+        if !self.tasks.borrow().goes_on() {
+            self.tasks.take();
+        }
     }
 
     /// Drop `old`, which a global held, once this input (or call) ends.
@@ -688,7 +703,9 @@ impl Interp {
             }
         }
         // A Stream among them is done with what it used.
-        first.and(self.drop_unused().map_err(message))
+        first
+            .and(self.drop_unused().map_err(message))
+            .and_then(|()| self.settle().map_err(message))
     }
 
     /// Drop every global's resources, as the session forgets them.
@@ -926,7 +943,7 @@ impl Interp {
             Value::Mask16(_) => "Mask16".into(),
             Value::List(_) => "List".into(),
             Value::Iter(_) => "Iter".into(),
-            Value::Writer(_) => return None,
+            Value::Writer(_) | Value::Started(_) => return None,
             Value::Range(..) => "Range".into(),
             Value::Record(record) => record.name.clone(),
             Value::Object(object) => object.name.clone(),
@@ -968,7 +985,7 @@ impl Interp {
             Err(Flow::Return(Value::Case(name, Some(e)))) if &*name == "Result.Err" => {
                 Err(self.error(e.value().display()))
             }
-            Err(Flow::Return(_) | Flow::Break | Flow::Continue | Flow::ToElse) => {
+            Err(Flow::Return(_) | Flow::Break | Flow::Continue | Flow::ToElse | Flow::Stop) => {
                 Err(self.error("return, break or continue outside where it belongs".into()))
             }
         }
@@ -2030,6 +2047,7 @@ impl Interp {
                 }
                 return self.arms(expr, subject, lends, arms, form, env).await;
             }
+            Expr::Start(call) => Box::pin(self.start_work(call, env)).await?,
             Expr::Try(inner) => match self.take(inner, env).await? {
                 Value::Case(name, Some(value)) if matches!(&*name, "Option.Some" | "Result.Ok") => {
                     self.goes(expr, risk::IN);
@@ -2836,17 +2854,31 @@ impl Interp {
         {
             let import = *import as u32;
             // The import's index, and which arguments it owns.
-            args.drain(..2.min(args.len()));
+            let owned = args.drain(..2.min(args.len())).nth(1);
+            let owned = owned.map_or(0, |mask| if let Value::Int(mask) = mask { mask } else { 0 });
+            let lent: Vec<Value> = (args.iter().enumerate())
+                .filter(|(i, arg)| owned >> i & 1 == 0 && arg.holds_resource())
+                .map(|(_, arg)| arg.clone())
+                .collect();
             self.charge(args.iter().map(size).sum())?;
-            let result = match host.call(import, args) {
-                Ok(Called::Done(value)) => return Ok(value),
-                Ok(Called::UnderWay(call)) => self.wait_host(call).await,
-                Err(message) => Err(message),
+            return match host.call(import, args) {
+                Ok(Called::Done(value)) => Ok(value),
+                Ok(Called::UnderWay(call)) => self.wait_host(call, &lent).await,
+                Err(message) => self.fail(message),
             };
-            return result.or_else(|message| self.fail(message));
         }
         match name {
             "yield_now" => return self.yield_now().await,
+            "__finish" => {
+                let stops = self.finish_first(matches!(args[0], Value::Bool(true)));
+                return Ok(Value::Bool(stops));
+            }
+            "__done" | "__result" | "__end" => {
+                return match args.first() {
+                    Some(Value::Started(work)) => self.of_work(name, work),
+                    _ => self.fail(format!("{name}: expected a task")),
+                };
+            }
             "__look" => return self.look(matches!(args[0], Value::Bool(true))).await,
             "at_once" => {
                 let fs = match &args[0] {
@@ -3341,13 +3373,14 @@ pub fn is_place(expr: &Expr) -> bool {
 
 // Tasks.
 //
-// A task is a call `at_once` started, or the program itself (task 0).
-// The program is one future, and polling it runs one task: the one
-// `Tasks::current` names, which each `AtOnce` on the way down passes
+// A task is a call `at_once` started, one `start` did, or the program itself
+// (task 0). The program is one future, as is each call that `start` started
+// ([`started`]), and polling one runs one task under it: the one
+// `Tasks::current` names, which each `at_once` on the way down passes
 // to the child it belongs to. A task suspends by returning `Pending`,
 // after it put itself in the run queue (`yield_now`) or while its
 // children run (`at_once`) or a call of the host's is under way
-// (`wait_host`); `drive` then runs the next one queued. Each call of a
+// (`wait_host`); `Interp::drive` then runs the next one queued. Each call of a
 // module's export is a program of its own: `calls` runs several that
 // overlap.
 
@@ -3379,6 +3412,20 @@ struct Tasks {
     ran: bool,
     looked: bool,
     news: bool,
+    /// What `start` started that is not done, by its task.
+    works: HashMap<usize, Rc<Work>>,
+    /// The task that has its turn.
+    turn: Option<usize>,
+    /// The tasks that are to stop, those of them that waited since and now
+    /// do, and how many things each task is to finish before it does.
+    asked: HashSet<usize>,
+    stopping: HashSet<usize>,
+    finishing: HashMap<usize, u32>,
+    /// The calls of the host's under way whose callers stopped, with what
+    /// they still use.
+    orphans: HashMap<u32, lend::Lent>,
+    /// Whether tasks can start, in a call of a module's export.
+    can_start: bool,
 }
 
 /// In the queue of tasks of a call of a module's export, once it first
@@ -3394,9 +3441,10 @@ const LINE: &str = "line";
 /// Why [`Interp::drive`] fails.
 const STUCK: &str = "every task is waiting, and nothing will wake them";
 
-/// A call of a module's export that is not done.
-struct Open<'a> {
-    call: Fut<'a, Eval>,
+/// A call of a module's export that is not done, or started what goes on.
+struct Open {
+    /// Its code, until it is done.
+    call: Option<Fut<'static, Eval>>,
     started: bool,
     /// Its tasks and what the running one keeps, while it has no turn.
     tasks: Tasks,
@@ -3425,6 +3473,11 @@ impl Tasks {
         }
     }
 
+    /// Whether the host's call `number` is one of theirs.
+    fn called(&self, number: u32) -> bool {
+        self.callers.contains_key(&number) || self.orphans.contains_key(&number)
+    }
+
     /// Whether `task` is `ancestor` or one it started, or one they started...
     fn within(&self, mut task: usize, ancestor: usize) -> bool {
         loop {
@@ -3440,45 +3493,26 @@ impl Tasks {
 }
 
 impl Interp {
-    /// Run `future` (a top-level statement, or a call), and every task it
-    /// starts, until it is done.
-    fn drive(&self, future: impl Future<Output = Eval>) -> Eval {
-        let mut future = pin!(future);
-        let mut cx = Context::from_waker(Waker::noop());
-        loop {
-            self.tasks.borrow_mut().ran = true;
-            if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
-                return value;
-            }
-            let next = {
-                let mut tasks = self.tasks.borrow_mut();
-                tasks.turn_done();
-                tasks.queue.pop_front()
-            };
-            let Some(task) = next else {
-                return self.fail(STUCK.into());
-            };
-            self.switch(task);
-        }
-    }
-
     /// Call each function with its arguments, as a component does whose
     /// callers don't wait for each other: each starts, in order, and has a
     /// turn until it is done or all its tasks that can run did; then they
     /// go on in turns, while the host finishes calls of theirs. As each is
     /// done, `ended` gets its place in `calls` and what it gave. The first
-    /// error `ended` gives ends them all, as a component traps.
+    /// error `ended` gives ends them all, as a component traps. Each says
+    /// whether it can start tasks.
     pub fn calls(
         &self,
-        calls: Vec<(Value, Vec<Value>)>,
+        calls: Vec<(Value, Vec<Value>, bool)>,
         mut ended: impl FnMut(usize, Eval) -> Result<(), String>,
     ) -> Result<(), String> {
-        let mut open: Vec<Option<Open>> = Vec::new();
+        // Calls that are done but started what goes on.
+        let mut open: Vec<Option<Open>> = self.open.take().into_iter().map(Some).collect();
+        let before = open.len();
         let mut turn = |open: &mut Vec<Option<Open>>, i: usize, done| {
             let call = open[i].as_mut().expect("an open call");
             let result = self.turn(call, done);
             let news = std::mem::take(&mut call.tasks.news);
-            if result.is_some() {
+            if call.call.is_none() && !call.tasks.goes_on() {
                 open[i] = None;
             }
             if news {
@@ -3486,25 +3520,44 @@ impl Interp {
                     other.can_run |= !other.tasks.looking.is_empty();
                 }
             }
-            result.map_or(Ok(()), |result| ended(i, result))
+            self.stop_elsewhere(open.iter_mut().flatten());
+            match result {
+                Some(result) if i >= before => {
+                    let after = ended(i - before, result);
+                    // What it drops may be what another call started.
+                    self.stop_elsewhere(open.iter_mut().flatten());
+                    after
+                }
+                Some(Err(Flow::Error(e))) => Err(e.report(true)),
+                _ => Ok(()),
+            }
         };
-        let count = calls.len();
-        for (i, (f, args)) in calls.iter().enumerate() {
+        for i in 0..before {
+            if open[i].as_ref().is_some_and(|call| call.can_run) {
+                turn(&mut open, i, None)?;
+            }
+        }
+        for (f, args, can_start) in calls {
             self.called.set(self.called.get() + 1);
+            let own = self.clone();
             open.push(Some(Open {
-                call: Box::pin(self.apply(f, args.clone(), 0)),
+                call: Some(Box::pin(async move { own.apply(&f, args, 0).await })),
                 started: false,
                 tasks: Tasks {
                     call: self.called.get(),
+                    can_start,
                     ..Tasks::default()
                 },
                 saved: Saved::default(),
                 can_run: true,
             }));
-            turn(&mut open, i, None)?;
+            let last = open.len() - 1;
+            turn(&mut open, last, None)?;
         }
+        let count = open.len();
         let mut last = 0;
-        while let Some(any) = open.iter().position(Option::is_some) {
+        // What they started goes on in the next ones.
+        while open.iter().flatten().any(|call| call.call.is_some()) {
             // The next that can run, after the last that did.
             let next = (1..=count)
                 .map(|k| (last + k) % count)
@@ -3513,68 +3566,104 @@ impl Interp {
             let i = match (&done, next) {
                 (Some((number, _)), _) => open
                     .iter()
-                    .position(|call| {
-                        call.as_ref()
-                            .is_some_and(|c| c.tasks.callers.contains_key(number))
-                    })
+                    .position(|call| call.as_ref().is_some_and(|c| c.tasks.called(*number)))
                     .expect("a call under way"),
                 (None, Some(i)) => i,
-                (None, None) => return ended(any, self.fail(STUCK.into())),
+                (None, None) => break,
             };
             last = i;
             turn(&mut open, i, done)?;
         }
+        if let Some(any) = open
+            .iter()
+            .position(|call| call.as_ref().is_some_and(|c| c.call.is_some()))
+        {
+            return ended(any - before, self.fail(STUCK.into()));
+        }
+        *self.open.borrow_mut() = open.into_iter().flatten().collect();
         Ok(())
     }
 
     /// Run the tasks of `open` that can, each once, after a call of the
-    /// host's it made is `done`, if one is: its result, if that ends it.
+    /// host's it made is `done`, if one is: its result, if it gave that now,
+    /// or how something failed.
     fn turn(&self, open: &mut Open, done: Option<(u32, Result<Value, String>)>) -> Option<Eval> {
         self.swap(open);
+        let result = self.turn_in(open, done);
+        self.tasks.borrow_mut().queue.retain(|&task| task != OTHERS_TURN);
+        open.can_run = !self.tasks.borrow().queue.is_empty();
+        self.swap(open);
+        result
+    }
+
+    fn turn_in(&self, open: &mut Open, done: Option<(u32, Result<Value, String>)>) -> Option<Eval> {
         let mut start = !std::mem::replace(&mut open.started, true);
         if !start {
-            let mut tasks = self.tasks.borrow_mut();
             if let Some((number, result)) = done {
-                let task = tasks.callers.remove(&number).expect("a call under way");
-                tasks.results.insert(task, result);
-                tasks.queue.push_back(task);
+                let caller = self.tasks.borrow_mut().callers.remove(&number);
+                match (caller, result) {
+                    (Some(task), result) => {
+                        let mut tasks = self.tasks.borrow_mut();
+                        tasks.results.insert(task, result);
+                        tasks.queue.push_back(task);
+                    }
+                    // Who made it stopped.
+                    (None, Ok(value)) => {
+                        let lent = self
+                            .tasks
+                            .borrow_mut()
+                            .orphans
+                            .remove(&number)
+                            .unwrap_or_default();
+                        let used = self.give_back(lent, Ok(Value::Nil));
+                        if let Err(flow) = used.and_then(|_| self.drop_value(value)) {
+                            return Some(Err(flow));
+                        }
+                    }
+                    (None, Err(message)) => return Some(self.fail(message)),
+                }
             }
+            let mut tasks = self.tasks.borrow_mut();
             // Other calls may have run.
             let looking = std::mem::take(&mut tasks.looking);
             tasks.queue.extend(looking);
             tasks.queue.push_back(OTHERS_TURN);
         }
-        let mut cx = Context::from_waker(Waker::noop());
-        let result = loop {
+        let mut given = None;
+        loop {
             if !start {
                 let next = self.tasks.borrow_mut().queue.pop_front();
                 let Some(task) = next else {
-                    break Some(self.fail(STUCK.into()));
+                    return Some(self.fail(STUCK.into()));
                 };
                 if task == OTHERS_TURN {
                     let tasks = self.tasks.borrow();
-                    open.can_run = !tasks.queue.is_empty();
-                    if open.can_run || !tasks.callers.is_empty() || !tasks.looking.is_empty() {
-                        break None;
-                    }
+                    let stuck = tasks.queue.is_empty()
+                        && tasks.callers.is_empty()
+                        && tasks.looking.is_empty()
+                        && open.call.is_some();
                     drop(tasks);
-                    break Some(self.fail(STUCK.into()));
+                    return if stuck {
+                        Some(self.fail(STUCK.into()))
+                    } else {
+                        given
+                    };
                 }
                 self.switch(task);
             }
-            self.tasks.borrow_mut().ran = true;
-            let polled = open.call.as_mut().poll(&mut cx);
-            self.tasks.borrow_mut().turn_done();
-            if let Poll::Ready(value) = polled {
-                break Some(value);
+            if let Poll::Ready(value) = self.resume(open.call.as_mut()) {
+                open.call = None;
+                if value.is_err() || !self.tasks.borrow().goes_on() {
+                    return Some(value);
+                }
+                // What it started runs on until all of that waits.
+                given = Some(value);
             }
             if start {
                 self.tasks.borrow_mut().queue.push_back(OTHERS_TURN);
                 start = false;
             }
-        };
-        self.swap(open);
-        result
+        }
     }
 
     /// Put the tasks of `open` in the interpreter, or take them out.
@@ -3585,19 +3674,37 @@ impl Interp {
     }
 
     /// Wait for the host's call number `call`, for its result: the other
-    /// tasks run meanwhile.
-    async fn wait_host(&self, call: u32) -> Result<Value, String> {
+    /// tasks run meanwhile. If this one stops, the call goes on, and still
+    /// uses what is `lent` to it.
+    async fn wait_host(&self, call: u32, lent: &[Value]) -> Eval {
         let task = {
             let mut tasks = self.tasks.borrow_mut();
             let task = tasks.current;
             tasks.callers.insert(call, task);
             task
         };
-        std::future::poll_fn(|_| match self.tasks.borrow_mut().results.remove(&task) {
-            Some(result) => Poll::Ready(result),
-            None => Poll::Pending,
+        let result = std::future::poll_fn(|_| {
+            let mut tasks = self.tasks.borrow_mut();
+            match tasks.results.remove(&task) {
+                None if !tasks.stopping.contains(&task) => Poll::Pending,
+                result => Poll::Ready(result),
+            }
         })
-        .await
+        .await;
+        match result {
+            Some(Err(message)) => self.fail(message),
+            Some(Ok(value)) if self.is_stopping() => {
+                self.drop_value(value)?;
+                Err(Flow::Stop)
+            }
+            Some(Ok(value)) => Ok(value),
+            None => {
+                if let Some(uses) = self.tasks.borrow_mut().orphans.get_mut(&call) {
+                    lent.iter().for_each(|value| uses.join(self.lend(value)));
+                }
+                Err(Flow::Stop)
+            }
+        }
     }
 
     /// Make `task` the running one.
@@ -3612,7 +3719,7 @@ impl Interp {
         };
         let current = tasks.current;
         // A task that ended keeps nothing.
-        if current == 0 || tasks.parents.contains_key(&current) {
+        if current == 0 || tasks.parents.contains_key(&current) || tasks.works.contains_key(&current) {
             tasks.saved.insert(current, saved);
         }
         let next = tasks.saved.remove(&task).unwrap_or_default();
@@ -3636,6 +3743,7 @@ impl Interp {
             Poll::Pending
         })
         .await;
+        self.waited()?;
         Ok(Value::Nil)
     }
 
@@ -3655,6 +3763,7 @@ impl Interp {
             Poll::Pending
         })
         .await;
+        self.waited()?;
         Ok(Value::Nil)
     }
 
@@ -3725,9 +3834,9 @@ impl Interp {
                 drop(tasks);
                 match kid.call.as_mut().expect("running").as_mut().poll(cx) {
                     Poll::Pending => Poll::Pending,
-                    Poll::Ready(Ok(value)) => {
+                    Poll::Ready(result @ (Ok(_) | Err(Flow::Stop))) => {
                         kid.call = None;
-                        kid.value = Some(value);
+                        kid.value = result.ok();
                         self.end_task(kid.id);
                         left -= 1;
                         if left == 0 {
@@ -3745,6 +3854,7 @@ impl Interp {
             if let Some(flow) = failed {
                 return Err(self.abandon_tasks(parent, &kids, flow));
             }
+            self.waited()?;
         }
         Ok(Value::list(
             kids.into_iter().map(|kid| kid.value.expect("done")).collect(),
@@ -3756,6 +3866,8 @@ impl Interp {
         let mut tasks = self.tasks.borrow_mut();
         tasks.parents.remove(&task);
         tasks.saved.remove(&task);
+        tasks.asked.remove(&task);
+        tasks.stopping.remove(&task);
     }
 
     /// One of `kids` failed with `flow`: end them all, and every task they

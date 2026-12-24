@@ -2373,7 +2373,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Eq, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.flatten, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.repeat, List.rev, List.reverse, List.sort_by, Lock, Lock.hold, Lock.new, Map, Map.at, Map.clear, Map.code, Map.contains_key, Map.copy, Map.each_of, Map.entries, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.search, Map.values, Option, Option.and_then, Option.expect, Option.map, Option.ok_or, Option.unwrap_or, Range.iter, Range.rev, Result, Result.and_then, Result.expect, Result.map, Result.map_err, Result.ok, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq, until"
+            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Eq, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.flatten, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.repeat, List.rev, List.reverse, List.sort_by, Lock, Lock.hold, Lock.new, Map, Map.at, Map.clear, Map.code, Map.contains_key, Map.copy, Map.each_of, Map.entries, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.search, Map.values, Option, Option.and_then, Option.expect, Option.map, Option.ok_or, Option.unwrap_or, PipeReader, PipeReader.drop, PipeReader.items, PipeState, Range.iter, Range.rev, Result, Result.and_then, Result.expect, Result.map, Result.map_err, Result.ok, Sender, Sender.drop, Sender.end, Sender.send, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, Task, Task.done, Task.drop, Task.is_done, Task.result, Task.stop, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq, pipe, until"
         ]
     );
 }
@@ -7484,4 +7484,47 @@ fn a_failed_input_has_no_lock() {
     let failed = eval(&inputs[..2]);
     assert!(failed[0].contains("assert: no"), "{failed:?}");
     assert_eq!(eval(&inputs), ["1 : Int"]);
+}
+
+/// Work that an input starts goes on in it until it waits, and in the later
+/// ones; an input that fails stops all of it.
+#[test]
+fn started_work_goes_on_from_input_to_input() {
+    let work = "var steps = 0\nfn work() -> Int { while steps < 3 { steps += 1; print(\"step {steps}\"); await until(fn() { is_on }); is_on = false }; steps }";
+    let mut session = Session::default();
+    let mut said = |input: &str| match session.eval(input) {
+        Outcome::Done(lines) => lines,
+        Outcome::Incomplete => panic!("{input:?} is incomplete"),
+    };
+    said("var is_on = false");
+    said(work);
+    assert_eq!(said("let task = start work()"), ["task : Task<Int>", "step 1"]);
+    assert_eq!(said("is_on = true"), ["step 2"]);
+    assert_eq!(said("task.is_done()"), ["false : Bool"]);
+    assert_eq!(said("is_on = true"), ["step 3"]);
+    assert_eq!(said("is_on = true"), [""; 0]);
+    assert_eq!(said("task.is_done()"), ["true : Bool"]);
+    // A new value for the global ends what the old one did, at once.
+    said("resource Noisy { name: Str }\nfn Noisy.drop(self) { print(\"{self.name} is out\") }");
+    said(
+        "fn hold(own it: Noisy) { while it.name != \"\" { await yield_now(); await until(fn() { false }) } }",
+    );
+    said("let held = start hold(Noisy { name: \"x\" })");
+    assert_eq!(
+        said("let held = start hold(Noisy { name: \"y\" })"),
+        ["held : Task<Nil>", "x is out"]
+    );
+    // One that fails takes the input that started it along, and all that goes on.
+    said("fn fails() -> Int { await yield_now(); [1][2] }");
+    said("is_on = false\nsteps = 0\nlet other = start work()");
+    let failed = said("let bad = start fails()");
+    assert!(
+        failed.last().unwrap().contains("index 2 is out of range"),
+        "{failed:?}"
+    );
+    assert_eq!(said("bad"), ["type error: bad is not defined"]);
+    assert_eq!(said("is_on = true"), [""; 0]);
+    assert_eq!(said("steps"), ["1 : Int"]);
+    said("let held = start hold(Noisy { name: \"z\" })");
+    assert_eq!(said(":reset"), ["z is out", "forgot your definitions"]);
 }

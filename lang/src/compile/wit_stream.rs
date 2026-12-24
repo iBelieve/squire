@@ -49,11 +49,15 @@ struct Model {
     write_end: u32,
     drop_read_end: u32,
     drop_write_end: u32,
+    /// What stops each of `read`, `write`, `read_end` and `write_end`, if tasks
+    /// can stop.
+    cancels: [Option<u32>; 4],
 }
 
 impl Kind {
     /// Room for one whose functions come later ([`Glue::define_stream`]).
     pub fn new(c: &mut Compiler, names: &StreamNames, stream: &Ty) -> Kind {
+        let starts = c.starts;
         let mut import = |name: String, params: &[Core], results: &[Core]| {
             wit::import(c, &names.module, name, params, results)
         };
@@ -70,6 +74,13 @@ impl Kind {
             write_end: import(format!("[async-lower][future-write-{e}]{func}"), &two, &one),
             drop_read_end: import(format!("[future-drop-readable-{e}]{func}"), &one, &[]),
             drop_write_end: import(format!("[future-drop-writable-{e}]{func}"), &one, &[]),
+            cancels: [
+                format!("[stream-cancel-read-{s}]{func}"),
+                format!("[stream-cancel-write-{s}]{func}"),
+                format!("[future-cancel-read-{e}]{func}"),
+                format!("[future-cancel-write-{e}]{func}"),
+            ]
+            .map(|name| starts.then(|| import(name, &one, &one))),
         };
         let val = c.val(stream);
         let lift = c.m.func_type(vec![ValType::I64; 2], vec![val]);
@@ -118,7 +129,7 @@ impl Glue<'_> {
         let model = &self.streams[k].model;
         match call {
             StreamCall::Read => {
-                let region = self.copy(c, &mut f, &ret, model.read, |_, f| {
+                let region = self.copy(c, &mut f, &ret, (model.read, model.cancels[0]), |_, f| {
                     f.emit(I::I32Const(MAX_PART as i32));
                     f.emit(I::Call(rt::func::alloc));
                     f.emit(I::I32Const(MAX_PART as i32));
@@ -130,7 +141,7 @@ impl Glue<'_> {
                 f.emit(I::Call(rt::func::region_free));
             }
             StreamCall::Write => {
-                let region = self.copy(c, &mut f, &ret, model.write, |_, f| {
+                let region = self.copy(c, &mut f, &ret, (model.write, model.cancels[1]), |_, f| {
                     f.emit(I::LocalGet(1));
                     f.emit(I::Call(rt::func::bytes_to_mem));
                     f.emit(I::LocalGet(1));
@@ -152,7 +163,7 @@ impl Glue<'_> {
             StreamCall::ReadEnd => {
                 let ty = self.ending(k);
                 let (size, _) = self.abi().layout(&ty);
-                let region = self.copy(c, &mut f, &ret, model.read_end, |_, f| {
+                let region = self.copy(c, &mut f, &ret, (model.read_end, model.cancels[2]), |_, f| {
                     f.emit(I::I32Const(size as i32));
                     f.emit(I::Call(rt::func::alloc));
                     Ok(())
@@ -164,7 +175,7 @@ impl Glue<'_> {
             StreamCall::WriteEnd => {
                 let ty = self.ending(k);
                 let layout = self.abi().layout(&ty);
-                let region = self.copy(c, &mut f, &ret, model.write_end, |c, f| {
+                let region = self.copy(c, &mut f, &ret, (model.write_end, model.cancels[3]), |c, f| {
                     let ptr = self.room(f, layout);
                     self.store(c, f, &ty, 1, ptr, 0)?;
                     f.emit(I::LocalGet(ptr));
@@ -194,7 +205,7 @@ impl Glue<'_> {
     }
 
     /// Read from or write to the handle that is the first parameter, with
-    /// the component model's function `with`. `memory` pushes where, in the
+    /// the component model's function `with`, which `cancel` stops. `memory` pushes where, in the
     /// open region, and for a stream, how much.
     /// If it is not done at once, the task suspends, and the function runs
     /// again as it resumes. After this, it is done; gives a local that holds
@@ -204,7 +215,7 @@ impl Glue<'_> {
         c: &mut Compiler,
         f: &mut FnGen,
         ret: &Ty,
-        with: u32,
+        (with, cancel): (u32, Option<u32>),
         memory: impl FnOnce(&mut Compiler, &mut FnGen) -> Gen,
     ) -> Result<u32, String> {
         let region = f.local(ValType::I32);
@@ -214,6 +225,23 @@ impl Glue<'_> {
         f.open(I::If(BlockType::Empty));
         f.emit(I::Call(rt::func::copy_resumed));
         f.emit(I::LocalSet(region));
+        if let Some(cancel) = cancel {
+            // The task is to stop, and with it this, unless it is done.
+            f.emit(I::GlobalGet(rt::global::mode));
+            f.open(I::If(BlockType::Empty));
+            f.emit(I::Call(rt::func::leave_copy));
+            f.open(I::If(BlockType::Empty));
+            handle(f, 0);
+            f.emit(I::Call(cancel));
+            f.emit(I::Drop);
+            f.close();
+            f.emit(I::LocalGet(region));
+            f.emit(I::Call(rt::func::region_free));
+            let zero = c.val(ret);
+            super::func::emit_zero(f, zero);
+            f.emit(I::Return);
+            f.close();
+        }
         f.emit(I::Else);
         f.emit(I::Call(rt::func::region));
         f.emit(I::LocalSet(region));
@@ -260,7 +288,7 @@ impl Glue<'_> {
         f.emit(I::LocalGet(0));
         f.emit(I::StructGet {
             struct_type_index: rt::ty::task,
-            field_index: TASK_F,
+            field_index: super::suspend::TASK_F,
         });
         f.emit(I::RefCastNullable(HeapType::Concrete(args)));
         f.emit(I::LocalSet(given));
@@ -309,6 +337,3 @@ impl Glue<'_> {
         f.define(c, kind.lower)
     }
 }
-
-/// Where `rt.wat`'s `$task` keeps its function.
-const TASK_F: u32 = 5;
