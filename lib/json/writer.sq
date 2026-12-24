@@ -1,0 +1,209 @@
+// A value as JSON text.
+use @/value/Json
+
+class Writer {
+    out: StrBuilder,
+    /// Whether each item gets a line of its own.
+    lines: Bool,
+    var nesting: Int,
+}
+
+/// This as text on one line, without spaces: for another program.
+pub fn Json.to_str(self) -> Str {
+    self.written(lines: false)
+}
+
+/// This as text with a line for each field and item: for a person.
+pub fn Json.to_lines(self) -> Str {
+    self.written(lines: true)
+}
+
+fn Json.written(self, lines: Bool) -> Str {
+    let writer = Writer { out: StrBuilder(), lines, nesting: 0 }
+    writer.value(self)
+    writer.out.to_str()
+}
+
+fn Writer.value(self, value: Json) {
+    match value {
+        .Null => self.out.push("null"),
+        .Bool(b) => self.out.push("{b}"),
+        .Int(n) => self.out.push("{n}"),
+        .Float(x) => self.out.push("{x}"),
+        .Str(text) => self.string(text),
+        .List(items) => {
+            self.out.push("[")
+            for (i, item) in items.iter().enumerate() {
+                self.start(i)
+                self.value(item)
+            }
+            self.end(items.len(), "]")
+        }
+        .Object(fields) => {
+            self.out.push("{{")
+            for (i, (name, item)) in fields.iter().enumerate() {
+                self.start(i)
+                self.string(name)
+                self.out.push(if self.lines { ": " } else { ":" })
+                self.value(item)
+            }
+            self.end(fields.len(), "}}")
+        }
+    }
+}
+
+/// Before item `i` of a list or an object.
+fn Writer.start(self, i: Int) {
+    if i == 0 {
+        self.nesting += 1
+    } else {
+        self.out.push(",")
+    }
+    self.new_line()
+}
+
+/// After the last of `count` items.
+fn Writer.end(self, count: Int, bracket: Str) {
+    if count > 0 {
+        self.nesting -= 1
+        self.new_line()
+    }
+    self.out.push(bracket)
+}
+
+fn Writer.new_line(self) {
+    if self.lines {
+        self.out.push("\n")
+        for _ in 0..self.nesting {
+            self.out.push("  ")
+        }
+    }
+}
+
+fn Writer.string(self, text: Str) {
+    self.out.push("\"")
+    // Where what is not written yet starts.
+    var start = 0
+    var at = escape_from(text, 0)
+    while at < text.byte_len() {
+        self.out.push(text.byte_slice(start, end: at))
+        self.out.push(escaped(text.byte_at(at)))
+        start = at + 1
+        at = escape_from(text, start)
+    }
+    self.out.push(text.byte_slice(start, end: text.byte_len()))
+    self.out.push("\"")
+}
+
+/// The place of the first byte from `start` on that a string cannot have as
+/// it is, or the text's end. Most of a text is in its strings, so this looks
+/// at 16 bytes at once.
+pub fn escape_from(text: Str, start: Int) -> Int {
+    let end = text.byte_len()
+    var at = start
+    while at + 16 <= end {
+        let part = text.u8x16_at(at)
+        let found = part.less_than(' ') | part.equals('"') | part.equals('\\')
+        let n = found.before_first()
+        if n < 16 {
+            return at + n
+        }
+        at += 16
+    }
+    while at < end && !needs_escape(text.byte_at(at)) {
+        at += 1
+    }
+    at
+}
+
+/// Whether a string cannot have this byte as it is.
+fn needs_escape(b: U8) -> Bool {
+    b < ' ' || b == '"' || b == '\\'
+}
+
+/// The escape for a byte that a string cannot have as it is.
+fn escaped(b: U8) -> Str {
+    match b {
+        '"' => r#"\""#,
+        '\\' => r"\\",
+        '\n' => "\\n",
+        '\r' => "\\r",
+        '\t' => "\\t",
+        8 => "\\b",
+        12 => "\\f",
+        _ => "\\u00{b.hex()}",
+    }
+}
+
+/// What is written reads back as the same. `squire test` calls this with
+/// values that it makes up.
+fn read_back(value: Json) -> Json
+    ensures result == value
+{
+    Json.parse(value.to_str()).expect("it is JSON")
+}
+
+test "a value as text for a program, and for a person" {
+    let value = Json.object([
+        ("name", .Str("Ada")),
+        ("tags", .List([.Str("a"), .Int(-1), .Float(0.5), .Bool(true), .Null])),
+        ("none", .List([])),
+        ("in", Json.object([("e", Json.object([]))])),
+    ])
+    assert_eq(value.to_str(), r#"{"name":"Ada","tags":["a",-1,0.5,true,null],"none":[],"in":{"e":{}}}"#)
+    assert_eq(value.to_lines(), [
+        "{{",
+        r#"  "name": "Ada","#,
+        r#"  "tags": ["#,
+        r#"    "a","#,
+        "    -1,",
+        "    0.5,",
+        "    true,",
+        "    null",
+        "  ],",
+        r#"  "none": [],"#,
+        r#"  "in": {"#,
+        r#"    "e": {}"#,
+        "  }}",
+        "}}",
+    ].join("\n"))
+    assert_eq(Json.parse(value.to_lines()), Ok(value))
+}
+
+test "strings are written with escapes where they need them" {
+    for (text, written) in [
+        ("", ""),
+        (r#"a"b\c/"#, r#"a\"b\\c/"#),
+        ("\n\r\t{char(8)}{char(12)}", r"\n\r\t\b\f"),
+        ("{char(0)}{char(31)}{char(127)}", "\\u0000\\u001f{char(127)}"),
+        ("é😀", "é😀"),
+    ] {
+        assert_eq(Json.Str(text).to_str(), "\"{written}\"")
+        assert_eq(Json.object([(text, .Null)]).to_str(), "{{\"{written}\":null}}")
+    }
+}
+
+test "numbers are read back as they were" {
+    for text in ["0.1", "1.0", "-0.0", "5e-324", "1.7976931348623157e308", "1e23", "0.0000001", "123456789012345680000.0", "-12"] {
+        let value = Json.parse(text)?
+        assert_eq(Json.parse(value.to_str()), Ok(value))
+        assert((value is .Int(_)) == (text == "-12"), text)
+    }
+}
+
+test "the first byte to escape, wherever it is" {
+    // Bytes above 127, and those next to the ones that need an escape, are fine.
+    let fine = [" !#[]é~"].repeat(6).join("")
+    for bad in ["\"", "\\", "\n", "{char(0)}", "{char(31)}"] {
+        for before in 0..40 {
+            for after in [0, 1, 15, 16, 20] {
+                let first = fine.substring(start: 0, end: before)
+                let text = "{first}{bad}{fine.substring(start: 0, end: after)}"
+                let at = first.byte_len()
+                assert_eq(escape_from(text, 0), at)
+                assert_eq(escape_from(text, at), at)
+                assert_eq(escape_from(text, at + 1), text.byte_len())
+            }
+        }
+    }
+}

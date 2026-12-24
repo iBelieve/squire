@@ -79,6 +79,13 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Text that is not UTF-8, which SQLite lets through. It gives an error, because the language's Str cannot hold it.
 - Check it with SQLite's public sqllogictest files. The tests make up their own queries now.
 
+## JSON in Squire (`lib/json`)
+
+- Use it: nothing in the system does yet. Programs that call web APIs are first.
+- Read a value as a program's own record, and write a record as JSON, as `from_sqd` does for data files. Fields are looked up one at a time now.
+- Read and write text over 1 MiB, the most that a Str can hold, in parts as it comes.
+- Read and write faster. 800 KB takes about 9 ms to read and 6 ms to write, 2 and 6 times what Rust's `serde_json` takes.
+
 ## Regular expressions (`lib/regex`)
 
 - Use it: nothing in the system does yet. The shell could search files with it.

@@ -1,0 +1,28 @@
+// JSON (RFC 8259): text as a `Json` value, and a value as text.
+//
+//     let reply = Json.parse(text)?
+//     let answer = reply.at("/choices/0/text")?.as_str()?
+//
+//     let request = Json.object([("model", .Str("small")), ("limit", .Int(100))])
+//     let text = request.to_str()
+//
+// JSON has no infinities and no NaN, so a Float goes in as a `Finite`:
+// `.Float(0.5)`, but `.Float(Finite(x))` for one worked out as the program
+// runs, which fails if it is none, or `Finite.from(x)` for an Option.
+//
+// A `Json` is an enum, so a program can also match on it, and what a list or
+// an object holds is an ordinary List or Map.
+//
+// Text can come from anyone, so whatever it is, reading it gives a value or
+// an error that says where it is wrong. It is stricter than JSON has to be
+// where programs do not agree on what a text means:
+//
+// - An object with the same name twice is an error. Others take the first or
+//   the last, so two programs could read one text as different things.
+// - Half a surrogate pair (`"\ud800"` alone) is an error: no Str can hold it.
+// - A number too big for a Float (`1e999`) is an error, and no infinity.
+//
+// So is a text with more than 64 lists and objects in each other, or more
+// than 100,000 values (an object counts as two), which could take all of a
+// program's stack or memory.
+pub use @/value/{Finite, Json}

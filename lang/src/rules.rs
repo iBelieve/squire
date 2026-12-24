@@ -113,6 +113,11 @@ fn work_out(expr: &Expr, value: &Fixed) -> Option<Fixed> {
                 (BinOp::Rem, Int(a), Int(b)) => Int(a.checked_rem(b)?),
                 (BinOp::Div, Int(a), Int(b)) => Int(a.checked_div(b)?),
                 (BinOp::BitAnd, Int(a), Int(b)) => Int(a & b),
+                // Floats have room for any: infinity is a Float too.
+                (BinOp::Add, Float(a), Float(b)) => Float(a + b),
+                (BinOp::Sub, Float(a), Float(b)) => Float(a - b),
+                (BinOp::Mul, Float(a), Float(b)) => Float(a * b),
+                (BinOp::Div, Float(a), Float(b)) => Float(a / b),
                 _ => return None,
             }
         }
