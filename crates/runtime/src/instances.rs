@@ -21,6 +21,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use squire_link::{Callee, Cleanups, Links, Live, Restarted, Supervisor};
+use squire_optional::EVERY;
 use squire_sched::{Handle, OwnedMutexGuard};
 use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{Component, Instance, Linker};
@@ -143,7 +144,8 @@ pub(crate) struct Import {
     /// (`squire:console/console@0.1.0`), or the name the component gave it
     /// (`tablet`).
     pub name: String,
-    /// Its interface's full name.
+    /// Its interface's full name; after [`EVERY`], if the import has every
+    /// provider of it.
     pub interface: String,
     /// What the component says it is for, if anything: a device's ID.
     pub external_id: Option<String>,
@@ -162,7 +164,10 @@ fn linkable_imports(component: &Component, optional: &[String]) -> Vec<Import> {
         .filter(|(name, item)| !matches!(item.ty, ComponentItem::Module(_)) && *name != LINK)
         .map(|(name, item)| Import {
             name: name.into(),
-            interface: item.implements.unwrap_or(name).into(),
+            interface: match item.external_id {
+                Some(id) if id.starts_with(EVERY) => id.into(),
+                _ => item.implements.unwrap_or(name).into(),
+            },
             external_id: item.external_id.map(Into::into),
             optional: optional.iter().any(|o| o == name),
         })
@@ -210,6 +215,9 @@ pub(crate) enum Provided {
     Instance(Arc<Callee<Guest>>),
     /// The place of an instance that is [`Outcome::Absent`].
     Absent(Arc<Callee<Guest>>),
+    /// All of these instances, by name, which an import after [`EVERY`] has,
+    /// and one that such an import has its types from.
+    Every(Vec<(String, Arc<Callee<Guest>>)>),
     /// Nothing, which only an import that is optional can have.
     Nothing,
 }
@@ -231,7 +239,8 @@ impl Provided {
     /// what that goes by for as long as it runs.
     fn missing(&self) -> Option<Missing> {
         match self {
-            Provided::Kernel | Provided::Device(_) => None,
+            // (It can ask which are there.)
+            Provided::Kernel | Provided::Device(_) | Provided::Every(_) => None,
             Provided::Nothing => Some(Missing::NoProvider),
             Provided::NoDevice(device) => Some(Missing::Unsupported(no_device(device))),
             Provided::Absent(callee) => callee.stopped().map(Missing::Unsupported),
@@ -521,6 +530,11 @@ fn check_links(name: &str, imports: &[Import], links: &[(String, Provided)]) -> 
         if links[..i].iter().any(|(other, _)| other == link) {
             return Err(format!("{link} is linked twice"));
         }
+        if let Some(interface) = import.interface.strip_prefix(EVERY)
+            && !matches!(provider, Provided::Every(_))
+        {
+            return Err(format!("{link} takes every provider of {interface}, not one"));
+        }
         match provider {
             Provided::Device(device) => {
                 if import.interface != device.interface() {
@@ -719,6 +733,22 @@ async fn instantiate(
                 kernel_links.link_nothing(&mut linker, &component, name, &why, |guest: &mut Guest| {
                     &mut guest.links
                 })
+            }
+            Provided::Every(callees) => {
+                let each: Vec<_> = callees
+                    .iter()
+                    .map(|(name, callee)| (name.clone(), kernel_links.add(callee.clone())))
+                    .collect();
+                let get: squire_link::GetLinks<Guest> = |guest| &mut guest.links;
+                match interface.strip_prefix(EVERY) {
+                    Some(interface) => {
+                        kernel_links.link_every(&mut linker, &component, name, interface, &each, get)
+                    }
+                    None => {
+                        let each: Vec<_> = each.iter().map(|&(_, id)| id).collect();
+                        kernel_links.link_shared(&mut linker, &component, name, &each, get)
+                    }
+                }
             }
             Provided::Instance(callee) | Provided::Absent(callee) => {
                 let id = kernel_links.add(callee.clone());

@@ -29,7 +29,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::Poll;
 use squire_virtio::{Buffer, Dma, Mmio, PAGE_SIZE, Part, Session, transport};
 use wasmtime::component::{Accessor, HasSelf, Resource};
@@ -262,16 +262,13 @@ impl virtqueue::HostQueue for Guest {
     async fn wait(&mut self, queue: Resource<QueueHandle>) -> Result<virtqueue::Used> {
         let (slot, index) = self.queue(&queue)?;
         let device = self.device(slot)?;
-        let waiting = self.devices[slot.0 as usize].waiting.clone();
-        let _waiting = Waiting::start(device, waiting)?;
+        let listening = Listening::start(device, self.devices[slot.0 as usize].heard.clone());
         loop {
             self.session(slot)?.acknowledge_interrupt();
             if let Some(used) = self.pop_used(slot, index)? {
                 return Ok(used);
             }
-            let wait = self.scheduler.wait(device.irq);
-            device.interrupt.unmask();
-            wait.await;
+            listening.interrupt(self.scheduler.wait(device.irq)).await;
         }
     }
 
@@ -283,67 +280,100 @@ impl virtqueue::HostQueue for Guest {
 }
 
 impl<T> virtqueue::HostQueueWithStore<T> for HasSelf<Guest> {
-    /// `wait`, with the device's interrupt and the deadline racing: the
-    /// line is masked again if the deadline wins. The driver runs
-    /// meanwhile, so it holds none of the driver's state while it waits.
+    /// Wait for the device's interrupt until it has been done with a chain
+    /// of the queue since the call began, or one waits for `poll`. The
+    /// driver runs meanwhile, so this holds none of the driver's state while
+    /// it waits.
     async fn wait_up_to(
         accessor: &Accessor<T, Self>,
         queue: Resource<QueueHandle>,
         timeout_ns: u64,
-    ) -> Result<Option<virtqueue::Used>> {
-        let (slot, index, device, scheduler, waiting) = accessor.with(|mut access| -> Result<_> {
+    ) -> Result<()> {
+        let (slot, index, device, scheduler, listening) = accessor.with(|mut access| -> Result<_> {
             let guest = access.get();
             let (slot, index) = guest.queue(&queue)?;
-            let waiting = guest.devices[slot.0 as usize].waiting.clone();
-            Ok((slot, index, guest.device(slot)?, guest.scheduler.clone(), waiting))
+            let device = guest.device(slot)?;
+            let listening = Listening::start(device, guest.devices[slot.0 as usize].heard.clone());
+            Ok((slot, index, device, guest.scheduler.clone(), listening))
         })?;
-        let _waiting = Waiting::start(device, waiting)?;
+        let look = || {
+            accessor.with(|mut access| -> Result<_> {
+                let session = access.get().session(slot)?;
+                session.acknowledge_interrupt();
+                let queue = session.queue(index).expect("checked");
+                Ok((queue.done(), queue.has_used()))
+            })
+        };
         let deadline = scheduler.now_ns().saturating_add(timeout_ns);
-        loop {
-            let used = accessor.with(|mut access| {
-                let guest = access.get();
-                guest.session(slot)?.acknowledge_interrupt();
-                guest.pop_used(slot, index)
-            })?;
-            if used.is_some() || scheduler.now_ns() >= deadline {
-                return Ok(used);
-            }
-            let mut wait = core::pin::pin!(scheduler.wait(device.irq));
+        let (before, mut is_done) = look()?;
+        while !is_done && scheduler.now_ns() < deadline {
+            let mut interrupt = core::pin::pin!(listening.interrupt(scheduler.wait(device.irq)));
             let mut sleep = core::pin::pin!(scheduler.sleep_until(deadline));
-            device.interrupt.unmask();
             core::future::poll_fn(|cx| {
-                if wait.as_mut().poll(cx).is_ready() || sleep.as_mut().poll(cx).is_ready() {
+                if interrupt.as_mut().poll(cx).is_ready() || sleep.as_mut().poll(cx).is_ready() {
                     Poll::Ready(())
                 } else {
                     Poll::Pending
                 }
             })
             .await;
+            let (done, has_used) = look()?;
+            // Another wait's caller may have taken it.
+            is_done = has_used || done != before;
         }
+        Ok(())
     }
 }
 
-/// A `wait` or `wait-up-to` under way. When it ends, or the driver goes, the line is
-/// masked: nobody listens to it.
-struct Waiting {
+/// What the waits for one device share.
+#[derive(Default)]
+pub(crate) struct Heard {
+    /// How many of them are under way.
+    listening: AtomicUsize,
+    /// How many interrupts they have heard.
+    interrupts: AtomicUsize,
+}
+
+/// A `wait` or `wait-up-to` under way. When the last one for the device ends,
+/// or the driver goes, its line is masked: nobody listens to it.
+pub(crate) struct Listening {
     device: &'static Device,
-    waiting: Arc<AtomicBool>,
+    heard: Arc<Heard>,
 }
 
-impl Waiting {
-    /// Fails if there is one for the device: two would mask the line for
-    /// each other.
-    fn start(device: &'static Device, waiting: Arc<AtomicBool>) -> Result<Self> {
-        if waiting.swap(true, Ordering::AcqRel) {
-            bail!("a wait for {} is under way already", device.name);
+impl Listening {
+    pub(crate) fn start(device: &'static Device, heard: Arc<Heard>) -> Self {
+        heard.listening.fetch_add(1, Ordering::AcqRel);
+        Listening { device, heard }
+    }
+
+    /// Unmask the line, and wait for the device's next interrupt, `raised`.
+    /// The signal wakes every wait, but the first to look lowers it: that one
+    /// counts it, and the others go by the count.
+    pub(crate) fn interrupt(&self, raised: impl Future<Output = ()>) -> impl Future<Output = ()> {
+        let before = self.heard.interrupts.load(Ordering::Acquire);
+        self.device.interrupt.unmask();
+        async move {
+            let mut raised = core::pin::pin!(raised);
+            core::future::poll_fn(|cx| {
+                if self.heard.interrupts.load(Ordering::Acquire) != before {
+                    return Poll::Ready(());
+                }
+                let is_raised = raised.as_mut().poll(cx);
+                if is_raised.is_ready() {
+                    self.heard.interrupts.fetch_add(1, Ordering::AcqRel);
+                }
+                is_raised
+            })
+            .await;
         }
-        Ok(Waiting { device, waiting })
     }
 }
 
-impl Drop for Waiting {
+impl Drop for Listening {
     fn drop(&mut self) {
-        self.device.interrupt.mask();
-        self.waiting.store(false, Ordering::Release);
+        if self.heard.listening.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.device.interrupt.mask();
+        }
     }
 }

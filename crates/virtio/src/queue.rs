@@ -302,10 +302,19 @@ impl Queue {
         Ok(())
     }
 
+    /// How many chains the device has been done with, wrapping: as it says.
+    pub fn done(&self) -> u16 {
+        self.read(self.layout.used + 2)
+    }
+
+    /// Whether [`pop_used`](Self::pop_used) has something to say.
+    pub fn has_used(&self) -> bool {
+        self.done() != self.used_idx
+    }
+
     /// The next chain the device is done with, if any.
     pub(crate) fn pop_used(&mut self) -> Result<Option<Used>, DeviceError> {
-        let device_idx: u16 = self.read(self.layout.used + 2);
-        if device_idx == self.used_idx {
+        if !self.has_used() {
             return Ok(None);
         }
         // Read the entry only after seeing the index that covers it.

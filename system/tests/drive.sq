@@ -1,0 +1,60 @@
+// A drive with folders, kept in memory. system/tests/squire.sqd starts it
+// twice, and drive-client.sq uses both.
+package squire:drive@0.1.0
+
+var folders: List<Folder> = []
+
+/// Folders, for the test of a component that uses every provider of an
+/// interface. What it hands out has the same type whoever provides it.
+provide Drives {
+    class Folder {
+        name: Str,
+        var files: List<Str>,
+    }
+
+    /// What is in the folder.
+    fn Folder.files(self) -> Result<Str, Str> { Ok(self.files.join(" ")) }
+
+    /// Save a file called `name` in it.
+    fn Folder.save(self, name: Str) -> Result<Nil, Str> {
+        self.files.push(name)
+        Ok(nil)
+    }
+
+    /// Make the folder `name`.
+    fn create(name: Str) -> Result<Folder, Str> {
+        let folder = Folder { name, files: [] }
+        folders.push(folder)
+        Ok(folder)
+    }
+
+    /// The names of its folders.
+    fn names() -> Result<List<Str>, Str> {
+        Ok(folders.iter().map(fn(folder) { folder.name }).to_list())
+    }
+
+    /// Whether `folder` is one of its own. (Another drive's never gets here.)
+    fn has(folder: Folder) -> Result<Bool, Str> {
+        Ok(folders.iter().any(fn(other) { other === folder }))
+    }
+
+    /// Trap, if there is any folder.
+    fn smash() -> Result<Nil, Str> {
+        assert(folders.len() == 0, "smashed")
+        Ok(nil)
+    }
+}
+
+test "a folder keeps what is saved in it" {
+    let folder = Drives.create("photos")?
+    folder.save("a")?
+    folder.save("b")?
+    assert_eq(folder.files(), Ok("a b"))
+    assert_eq(Drives.names(), Ok(["photos"]))
+    assert_eq(Drives.has(folder), Ok(true))
+    assert_eq(Drives.has(Folder { name: "photos", files: [] }), Ok(false))
+}
+
+test "an empty drive is not smashed" {
+    assert_eq(Drives.smash(), Ok(nil))
+}

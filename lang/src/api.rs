@@ -154,7 +154,11 @@ pub fn of(source: &Source, module: Option<&str>, checker: Option<&Checker>) -> R
 /// A `use` line for each interface of `one`.
 fn use_lines(one: &Use) -> impl Iterator<Item = String> {
     one.interfaces.iter().map(|(name, alias)| {
-        let mut line = String::from(if one.optional { "use optional " } else { "use " });
+        let mut line = String::from(match (one.optional, one.every) {
+            (true, _) => "use optional ",
+            (_, true) => "use every ",
+            _ => "use ",
+        });
         line.push_str(&interface(one, name, alias.as_deref()));
         if let Some(id) = &one.external_id {
             line.push_str(&format!(" for {}", json_str(id)));
