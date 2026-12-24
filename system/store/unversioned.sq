@@ -72,7 +72,7 @@ const DATE_LAG = 60
 /// Write `new` in the file `place` from byte `offset` on.
 pub fn write_at<D: Disk>(store: Store<D>, place: Place, offset: Int, new: Bytes) -> Result<Nil, Str> {
     let there = unversioned(store, place)?
-    // Callers can send more than Bytes can hold here.
+    // More would take too much of this component's memory at once.
     if new.len() > MAX_READ {
         return Err("{new.len()} bytes are too many to write at once: at most 1 MiB")
     }

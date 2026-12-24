@@ -20,6 +20,8 @@ fn interpret(source: &str) -> Run {
         return (Vec::new(), Some(format!("type error: {e}")));
     }
     interp.set_constants(checker.built.clone());
+    // Strings as long as they can be take more than a REPL's input may.
+    interp.max_steps = 1_000_000_000;
     interp.hoist_globals(&prelude.block);
     let error = interp.run_program(&program.block).err();
     (interp.output.take(), error)
@@ -1113,6 +1115,29 @@ fn programs_run_the_same_both_ways() {
     );
 }
 
+/// What the interpreter has no memory for: its lists take 16 bytes an item.
+#[test]
+fn lists_hold_so_much_and_no_more() {
+    let full = "var xs = [false].repeat(268435456)\nprint(xs.len())\n";
+    for (code, error) in [
+        (
+            "xs.push(true)",
+            "push: lists and strings can hold at most 268435456 items",
+        ),
+        (
+            "xs.insert(5, true)",
+            "insert: lists and strings can hold at most 268435456 items",
+        ),
+        (
+            "print((xs + [true]).len())",
+            "lists can hold at most 268435456 items",
+        ),
+    ] {
+        let run = compiled(&format!("{full}{code}"));
+        assert_eq!(run, (vec!["268435456".into()], Some(error.into())), "{code}");
+    }
+}
+
 /// Keys picked to have one hash, so many that a Map would take minutes if
 /// each search went through them all.
 #[test]
@@ -1158,6 +1183,7 @@ fn programs_cover_the_language() {
     for (name, _) in crate::builtins::PLACE_FORMS {
         wanted.insert(format!("call {name} var"));
         wanted.insert(format!("call {name} field"));
+        wanted.insert(format!("call {name} item"));
     }
     // ...and each operator, indexing, loop and integer pattern on each
     // kind of type the checker takes, trying one of each.
@@ -1951,6 +1977,7 @@ fn world_compiled(source: &Source, steps: &[Step]) -> Vec<String> {
         }),
         crate::module::Header::Package(package, _) => Some(match package.name.as_str() {
             "test:between" => "test:abi/relay@0.1.0",
+            "test:both" => "test:abi/swapper@0.1.0",
             _ => "test:pkg/points@0.1.0",
         }),
         _ => None,
@@ -1984,8 +2011,10 @@ fn world_compiled(source: &Source, steps: &[Step]) -> Vec<String> {
         let calls: Vec<_> = calls(name, args)
             .into_iter()
             .map(|(name, args)| {
+                // The `run` of a file that is an app is not in its interface.
                 let index = instance
                     .get_export_index(&mut store, api.as_ref(), name)
+                    .or_else(|| instance.get_export_index(&mut store, None, name))
                     .expect("an export");
                 let func = instance.get_func(&mut store, index).expect("a function");
                 let args: Vec<Val> = args.iter().map(|a| a.val(&results)).collect();
@@ -3405,6 +3434,38 @@ fn a_world_s_top_level_code_runs_as_it_starts() {
     }
 }
 
+/// A service whose graph configures it: it serves an interface, and init runs
+/// it with its words.
+#[test]
+fn a_package_file_can_be_an_app_too() {
+    let source = r#"package test:both@0.1.0
+var greeting = "none"
+provide test:abi/Swapper {
+    fn swap() { print(greeting) }
+}
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    greeting = args[1]
+    Ok(nil)
+}
+"#;
+    let steps = [
+        ("swap", vec![]),
+        ("run", vec![Arg::Strs(vec!["both", "hello"])]),
+        ("swap", vec![]),
+    ];
+    let printed = worlds_agree(source, &steps);
+    assert_eq!(printed.first().unwrap(), "none");
+    assert_eq!(printed.last().unwrap(), "hello");
+    let exports = |source: &str| {
+        let (resolve, packages) = world_wit();
+        crate::wit::world_in(source, resolve, &packages).map(|(_, _, _, names)| names.exports)
+    };
+    assert_eq!(exports(source).unwrap(), ["run", "test:abi/swapper@0.1.0#swap"]);
+    // Another function of that name is the file's own.
+    let own = source.replace("args: List<Str>", "args: List<Str>, _n: Int");
+    assert_eq!(exports(&own).unwrap(), ["test:abi/swapper@0.1.0#swap"]);
+}
+
 #[test]
 fn without_a_console_print_prints_nowhere() {
     let source = "world test:abi/quiet
@@ -3583,7 +3644,7 @@ fn a_named_function_is_called_as_itself_in_a_loop() {
 #[test]
 fn a_message_is_made_only_where_it_is_used() {
     // Making this one fails, so that it was made shows.
-    let start = "fn long() -> Str { bytes(1_000_000).utf8().ok_or(\"\").expect(\"\") }\n\
+    let start = "fn long() -> Str { bytes(200_000_000).utf8().ok_or(\"\").expect(\"\") }\n\
         fn found(n: Int) -> Option<Int> { if n > 0 { Some(n) } else { None } }\n";
     let program = |code: &str| {
         format!(
@@ -4644,6 +4705,22 @@ fn an_async_export_runs_its_tasks_to_the_end() {
 /// Calls of a component's exports run together: another goes on whenever
 /// one waits, or lets others run.
 #[test]
+fn a_loop_in_a_kept_stream_is_no_loop_of_a_later_call() {
+    let source = std::fs::read_to_string(world_dir().join("tasks.sq")).unwrap();
+    let printed = worlds_agree(
+        &source,
+        &[
+            ("next-kept", vec![]),
+            ("add-kept", vec![Arg::U32(3)]),
+            ("next-kept", vec![]),
+            ("add-kept", vec![Arg::U32(4)]),
+            ("next-kept", vec![]),
+        ],
+    );
+    assert_eq!(printed, ["kept [1, 2, 3]", "kept [1, 2, 3, 4]"]);
+}
+
+#[test]
 fn calls_of_async_exports_overlap() {
     use Arg::{Call, Prev, Strs, U32};
     let source = std::fs::read_to_string(world_dir().join("tasks.sq")).unwrap();
@@ -4742,19 +4819,20 @@ fn calls_of_async_exports_overlap() {
             "blue glows",
             "blue glowed",
             "red glowed",
-            // Not before: until then a call lent it to a task.
+            // Not before: until then a task used it.
             "red is out",
             "blue is out",
             "green glows",
             "white glows",
             "green glowed",
-            // No call can lend it now, though another still waits.
+            // Nothing uses it now, though another call still waits.
             "green is out",
             "white glowed",
             "old glows",
+            // No call uses this one.
+            "new is out",
             "old glowed",
             "old is out",
-            "new is out",
             "newer is out",
             "later: [\"a\"]",
             "later: [\"a\", \"b\"]",

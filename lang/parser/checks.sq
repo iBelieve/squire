@@ -7,7 +7,7 @@ use @/program/Shown
 /// Some of lang/src/prelude.sq: what the code in the tests uses, most of it with less
 /// in it.
 let PRELUDE = [
-    "enum Option<T> {{ Some(T), None }}",
+    "enum Option<T> {{ None, Some(T) }}",
     "enum Result<T, E> {{ Ok(T), Err(E) }}",
     "trait Eq {{ fn eq(self, other: Self) -> Bool }}",
     "fn assert_eq<T: Eq>(got: T, want: T) -> Nil symmetric(got, want) {{ assert(got == want, \"got {{[got]}}\") }}",

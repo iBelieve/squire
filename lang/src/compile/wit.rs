@@ -806,8 +806,8 @@ impl<'d> Glue<'d> {
             field_index: 0,
         });
         f.emit(I::LocalSet(len));
-        // Lists hold at most 2^20 items, so this fits unless an item is
-        // over 4 KiB.
+        // A list of 2^28 items, the most, only fits if each takes less than
+        // 16 bytes.
         f.emit(I::LocalGet(len));
         f.emit(I::I64ExtendI32U);
         f.emit(I::I64Const(size.into()));
@@ -1991,10 +1991,8 @@ impl Glue<'_> {
 /// If the file has resources, the function dropping what globals held
 /// before they were given new values (`helpers::Owed::Retired`), throwing
 /// the first failure: as the interpreter's module does after its
-/// top-level code and after each export call. What calls of async exports
-/// that wait may still be lending stays, until they ended (`$unlent` in
-/// `rt.wat`). A world's file never ends, so what its globals hold now never
-/// drops.
+/// top-level code and after each export call. A world's file never ends, so
+/// what its globals hold now never drops.
 fn settle_retired(c: &mut Compiler) -> Option<u32> {
     if !c.resources {
         return None;
@@ -2009,7 +2007,6 @@ fn settle_retired(c: &mut Compiler) -> Option<u32> {
     c.wit_helpers.insert(key, index);
     let mut f = FnGen::new(Rc::new([]), vec![], Ty::Nil, false);
     let first = f.local(reference(rt::ty::bytes));
-    f.emit(I::Call(rt::func::unlent));
     f.emit(I::Call(settle));
     f.emit(I::LocalSet(first));
     f.throw_first(first);
