@@ -4,7 +4,7 @@ use @/checker/{Checker, LOOP_ITER}
 use @/define/STREAM
 use @/lists_handed/{NO_SNAPSHOTS, Snapshots}
 use @/notes/Note
-use @/own/{LoopMoves, collection}
+use @/own/{Lent, LoopMoves, collection}
 use @/places/{ITEM, Place}
 use @/scope/{Local, Moves}
 use @/tree/{Arm, CaseName, Expr, ExprKind, Form, Name, Pattern, Stmt}
@@ -366,6 +366,7 @@ pub fn Checker.for_type(self, name: Str, items: Expr, body: List<Stmt>, note: No
     // One made by `xs.iter()` lends each of those too (lending.sq), if they turn out to be some.
     let held = self.iter_holds(walks)
     let is_lent = is_list && self.is_affine(item)
+    let may_be_lent = is_list && self.may_be_resource(item)
     // Any other list is walked where it is: the body cannot change it (a list of resources
     // cannot change while lent).
     let walked = if is_list { if is_lent { None } else { self.walked_place(walks) } } else { self.walked_by_iter(walks, ty) }
@@ -380,7 +381,7 @@ pub fn Checker.for_type(self, name: Str, items: Expr, body: List<Stmt>, note: No
     }
     self.not_shadowing(name, is_fresh: true)?
     let local = Local.new(item, .Let, self.at)
-    local.is_lent = is_lent || held.lends
+    local.is_lent = may_be_lent || held.lends
     local.lender = lender
     if let (true, Some(walked_at)) = (has_lists, walks.place()) {
         local.item_of = Some(walked_at.under(ITEM))
@@ -392,8 +393,8 @@ pub fn Checker.for_type(self, name: Str, items: Expr, body: List<Stmt>, note: No
     self.loop_can_end()
     let before = self.lent_now()
     self.start_lending(held, to: "this loop")
-    if let (true, Some(of)) = (is_lent, walks.place()) {
-        self.lent_places.push((of.under(ITEM), "this loop"))
+    if let (true, Some(of)) = (may_be_lent, walks.place()) {
+        self.lent_places.push((Lent { place: of.under(ITEM), ty: item, is_whole: false }, "this loop"))
     }
     if let Some(one) = walked {
         self.walked.push(one)

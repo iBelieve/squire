@@ -143,3 +143,40 @@ for i in 0..2 { for f in open([i], "o").iter().filter(fn(f) { f.n > 0 }) { print
 }
 for await n in open([1, 2], "q").iter().map(fn(f) { await yield_now(); f.n }) { await yield_now(); print(n) }
 print("end")
+---
+// What code compiled into its caller replaces in a field drops when that code is done.
+resource File { n: Int }
+fn File.drop(self) { print("drop {self.n}") }
+fn file(n: Int) -> File { File { n: n } }
+fn many(r: Range) -> List<File> { r.iter().map(file).to_list() }
+resource Folder { var files: List<File>, var top: File }
+fn Folder.drop(self) { print("folder") }
+fn folder(n: Int) -> Folder { Folder { files: many(n..n + 2), top: file(n + 9) } }
+fn swap0(d: Folder, it: Iter<Int>) -> Int { d.top = file(4); await it.sum() }
+{ let d = folder(1); print(swap0(d, [1].iter())); print("end") }
+fn Folder.spin(self, n: Int) -> Iter<Int> { for i in 0..n { self.top = file(100 + i); yield i } }
+{ let d = folder(1); for i in d.spin(3) { print(i); if i == 1 { break } }; print("a"); for i in d.spin(2).map(fn(i) { i + 1 }) { print(i) }; print("b") }
+fn spin2(d: Folder, n: Int) -> Iter<Int> { for i in 0..n { d.top = file(100 + i); yield i } }
+fn go2(e: Folder) -> Int { let d = folder(1); for i in spin2(d, 5) { e.top = file(200 + i); print(i); if i == 1 { return 7 } }; 0 }
+{ let e = folder(20); print(go2(e)); for i in (0..2).iter().filter(fn(i) { i > 0 }) { e.top = file(300 + i); print(i) }; print("c") }
+{ let ds = [folder(1), folder(5)]; print(ds.iter().map(fn(d) { d.top = file(400); d.top.n }).sum()); print("x") }
+fn spin4(d: Folder, n: Int) -> Iter<Int> { for i in 0..n { d.top = file(100 + i); await yield_now(); yield i } }
+fn both4(d: Folder, it: Iter<Int>) -> Int { d.top = file(600); var t = 0; for await i in it { await yield_now(); d.top = file(500 + i); t += i }; t }
+{ let d = folder(1); let e = folder(30); print(await both4(d, spin4(e, 3)), await both4(d, spin4(e, 2))); print("z"); for await i in spin4(e, 3) { d.top = file(700 + i); await yield_now(); if i == 1 { break } }; print("y") }
+fn mid5(d: Folder) -> Iter<Int> { d.top = file(800); d.files.iter().map(fn(f) { f.n }) }
+{ let d = folder(1); for n in mid5(d) { print(n) }; print("q") }
+fn first6(d: Folder, it: Iter<Int>) -> Option<Int> { d.top = file(900); for await n in it { d.top = file(901); if n > 1 { return Some(n) } }; None }
+{ let d = folder(1); print(first6(d, [1, 2, 3].iter())); print(first6(d, [1].iter())); print("w") }
+---
+// What is lent, and what is a new resource, in one function.
+resource File { n: Int }
+fn File.drop(self) { print("drop {self.n}") }
+fn file(n: Int) -> File { File { n: n } }
+fn many(r: Range) -> List<File> { r.iter().map(file).to_list() }
+fn files() -> Iter<File> { yield file(50); yield file(51) }
+fn List<T>.temps(self) -> Iter<File> { for _ in self { yield file(7) } }
+{ let xs = many(0..2); for f in xs.temps() { print(f.n) } }
+fn go<T>(xs: Iter<T>, fs: Iter<File>) -> Int { var l = []; for await f in fs { l.push(f) }; l.len() + await xs.count() }
+{ let xs = many(0..2); print(go(xs.iter(), files())) }
+fn later() { var ys = []; for x in [1, 2, 3] { for (a, _) in [x].iter().zip(ys) { print(a); let _ = ys.pop() }; ys.push(x) }; print(ys) }
+later()

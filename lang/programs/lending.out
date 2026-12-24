@@ -154,3 +154,117 @@ drop 9p
 drop 1q
 drop 2q
 end
+---
+drop 10
+1
+end
+folder
+drop 4
+drop 1
+drop 2
+0
+1
+drop 100
+drop 10
+a
+1
+2
+drop 100
+drop 101
+b
+folder
+drop 101
+drop 1
+drop 2
+0
+1
+drop 200
+drop 100
+drop 29
+drop 10
+folder
+drop 101
+drop 1
+drop 2
+7
+1
+drop 201
+c
+folder
+drop 301
+drop 20
+drop 21
+drop 10
+drop 14
+800
+x
+folder
+drop 400
+drop 1
+drop 2
+folder
+drop 400
+drop 5
+drop 6
+drop 501
+drop 101
+drop 500
+drop 100
+drop 600
+drop 39
+drop 10
+drop 500
+drop 100
+drop 600
+drop 102
+drop 502
+3 1
+z
+drop 700
+drop 100
+drop 501
+drop 101
+y
+folder
+drop 101
+drop 30
+drop 31
+folder
+drop 701
+drop 1
+drop 2
+drop 10
+1
+2
+q
+folder
+drop 800
+drop 1
+drop 2
+drop 901
+drop 900
+drop 10
+Some(2)
+drop 900
+drop 901
+None
+w
+folder
+drop 901
+drop 1
+drop 2
+---
+7
+drop 7
+7
+drop 7
+drop 0
+drop 1
+drop 50
+drop 51
+4
+drop 0
+drop 1
+2
+3
+[3]

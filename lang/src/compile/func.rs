@@ -201,6 +201,10 @@ pub struct FnGen {
     /// In a pattern between `|`s: what it names, each in a local. It is
     /// bound once one of them fits.
     named: Option<Vec<Named>>,
+    /// The functions compiled into this one that replace fields: the frame
+    /// of each, and the local with how many values were owed before its
+    /// code. Leaving the frame drops the fields, as its return would.
+    marks: Vec<(usize, u32)>,
     /// The local holding how many values the function's caller owed
     /// before the call: fields it replaced drop when it returns.
     deferred: Option<u32>,
@@ -243,6 +247,7 @@ impl FnGen {
             frames: Vec::new(),
             walking: Vec::new(),
             reading: Vec::new(),
+            marks: Vec::new(),
             scratch: Vec::new(),
             lent: Default::default(),
             lending: false,
@@ -783,11 +788,7 @@ impl FnGen {
         self.resumable(c, false, None, |f, c| {
             // Fields the call replaces are dropped as it returns.
             if c.resources {
-                let mark = f.local(ValType::I32);
-                let len = helpers::owed_len(c, Owed::Deferred);
-                f.emit(I::GlobalGet(len));
-                f.emit(I::LocalSet(mark));
-                f.deferred = Some(mark);
+                f.deferred = Some(f.mark_deferred(c));
             }
             let first = u32::from(env.is_some());
             if let Some(captures) = env {
@@ -835,10 +836,26 @@ impl FnGen {
         Ok(())
     }
 
+    /// How many values are owed now, in a local.
+    fn mark_deferred(&mut self, c: &mut Compiler) -> u32 {
+        let mark = self.local(ValType::I32);
+        let len = helpers::owed_len(c, Owed::Deferred);
+        self.emit(I::GlobalGet(len));
+        self.emit(I::LocalSet(mark));
+        mark
+    }
+
     /// Drop the fields this call replaced, if it replaced any (the value
     /// on the stack stays).
     fn settle_deferred(&mut self, c: &mut Compiler) {
-        let Some(mark) = self.deferred else { return };
+        if let Some(mark) = self.deferred {
+            self.settle_past(c, mark);
+        }
+    }
+
+    /// Drop the fields replaced since the mark in the local `mark`, if any
+    /// were.
+    fn settle_past(&mut self, c: &mut Compiler, mark: u32) {
         let len = helpers::owed_len(c, Owed::Deferred);
         self.emit(I::GlobalGet(len));
         self.emit(I::LocalGet(mark));
@@ -1029,7 +1046,11 @@ impl FnGen {
             let (_, reading) = self.reading.pop().expect("just seen");
             self.give_back(c, &reading)?;
         }
-        self.drop_all(c, &owned, true)
+        self.drop_all(c, &owned, true)?;
+        if let Some((_, mark)) = self.marks.pop_if(|(frame, _)| *frame == at) {
+            self.settle_past(c, mark);
+        }
+        Ok(())
     }
 
     /// End `walk`, if it has not ended yet: code leaving the loop ends it,
@@ -1186,6 +1207,9 @@ impl FnGen {
                 self.give_back(c, reading)?;
             }
             self.drop_all(c, &owned, true)?;
+            if let Some(&(_, mark)) = self.marks.iter().find(|(frame, _)| *frame == at) {
+                self.settle_past(c, mark);
+            }
         }
         Ok(())
     }

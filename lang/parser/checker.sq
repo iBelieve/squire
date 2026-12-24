@@ -11,7 +11,7 @@ use @/effects/{Provisional, Solved, Why}
 use @/generic/Instance
 use @/literals/{Literal, UnknownResult}
 use @/lists_handed/{HandedOn, NO_SNAPSHOTS, Snapshots}
-use @/own/{LentMove, LoopMoves, UnsureUse}
+use @/own/{Lent, LentMove, LoopMoves, UnsureMix, UnsureUse}
 use @/places/Place
 use @/known/{Global, ImplInfo, Known, TraitInfo, TypeInfo, TypeParam}
 use @/lexer/Pos
@@ -208,11 +208,9 @@ pub class Checker {
     /// The closures that use a list lent to the function around them, by where they
     /// are, and which list.
     var lent_functions: Map<Pos, Str>,
-    /// The places lent to the arms and loops being checked, and what errors call
+    /// What is lent to the arms, loops and Iters being checked, and what errors call
     /// those.
-    var lent_places: List<(Place, Str)>,
-    /// Those lent to an Iter in use, whose code can use all that is in them.
-    var held_places: List<(Place, Str)>,
+    var lent_places: List<(Lent, Str)>,
     /// The lists that the loops being checked walk, with the depth of the variable's
     /// scope (None: a global). The run time checks what this cannot see, like a
     /// closure that the loop calls.
@@ -225,8 +223,8 @@ pub class Checker {
     var unsure_uses: List<UnsureUse>,
     var class_args: List<Ty>,
     var copies: List<(Ty, Str, Pos)>,
-    /// And what may be resources, lent to Iters that `let` names keep.
-    var held_types: List<(Ty, Str, Pos)>,
+    /// And calls that may be lent some resources and be given others for good.
+    var unsure_mixes: List<UnsureMix>,
     /// The type arguments chosen for generic functions in the statement being
     /// checked, and those in the whole input that are resources.
     var instances: List<Instance>,
@@ -310,13 +308,12 @@ pub fn Checker.new() -> Checker {
         last_lent: None,
         lent_functions: Map(),
         lent_places: [],
-        held_places: [],
         walked: [],
         lent_moves: [],
         unsure_uses: [],
         class_args: [],
         copies: [],
-        held_types: [],
+        unsure_mixes: [],
         instances: [],
         given: [],
         is_trial: false,

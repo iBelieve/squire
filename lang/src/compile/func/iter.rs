@@ -14,7 +14,7 @@
 //! for the loop's body at each `yield`.
 
 use super::*;
-use crate::ast::yields;
+use crate::ast::{Node, walk, yields};
 
 /// The most calls of functions taking or making an Iter compiled one
 /// inside another: past it, they likely call themselves.
@@ -70,6 +70,8 @@ pub(super) struct Consumer {
     body: Rc<Block>,
     /// Whether the loop is only lent its items.
     lent: bool,
+    /// Whether its body replaces fields that hold resources.
+    replaces: bool,
     /// The label after the loop (`break`), and how many frames were open
     /// inside the loop's own.
     done: u32,
@@ -327,6 +329,7 @@ impl FnGen {
         }
         let _ = e;
         let result = self.local(c.val(&ret));
+        self.frames.push(Vec::new());
         let end = self.open(I::Block(BlockType::Empty));
         let outer = self.swap_ctx(Ctx {
             scopes: vec![f.captured.clone(), scope],
@@ -340,6 +343,8 @@ impl FnGen {
                 frames: self.frames.len(),
             }),
         });
+        let replaces = self.replaces(c, &f.def.body);
+        self.mark_frame(c, replaces)?;
         let generated = self.block(c, &f.def.body);
         if generated.is_ok() {
             self.emit(I::LocalSet(result));
@@ -347,10 +352,39 @@ impl FnGen {
         self.swap_ctx(outer);
         generated?;
         self.close();
+        self.close_frame(c)?;
         self.drop_all(c, &temps, true)?;
         self.emit(I::LocalGet(result));
         self.inlined -= 1;
         Ok(())
+    }
+
+    /// Whether `block`, code of the function whose names are in place,
+    /// replaces fields or items that hold resources (its functions aside,
+    /// which drop those themselves).
+    fn replaces(&self, c: &Compiler, block: &Block) -> bool {
+        let mut found = false;
+        walk(block, false, &mut |node, _| {
+            if let Node::Stmt(StmtKind::Assign(Target::Field(..) | Target::Index(..), _, value)) = node {
+                found |= c.resources && c.checker.affine(&self.ty(value));
+            }
+        });
+        found
+    }
+
+    /// The innermost frame is that of a function whose code comes next,
+    /// compiled here: if it `replaces` fields, what they held drops as the
+    /// frame closes.
+    fn mark_frame(&mut self, c: &mut Compiler, replaces: bool) -> Gen {
+        if !replaces {
+            return Ok(());
+        }
+        let frame = self.frames.len() - 1;
+        self.resumable(c, false, None, |f, c| {
+            let mark = f.mark_deferred(c);
+            f.marks.push((frame, mark));
+            Ok(())
+        })
     }
 
     /// Code going into a function's code compiled here: one too many
@@ -396,6 +430,8 @@ impl FnGen {
             item: (*item).clone(),
             body: body.clone(),
             lent: call.lends,
+            replaces: self.replaces(c, body)
+                || (yields(body) && self.expansions.last().is_some_and(|e| e.consumer.replaces)),
             done,
             frames: self.frames.len(),
             level: self.expansions.len(),
@@ -422,6 +458,7 @@ impl FnGen {
         let def = call.def.clone();
         self.begin_expansion(c, &consumer.body);
         let end = self.open(I::Block(BlockType::Empty));
+        self.frames.push(Vec::new());
         let inline = Inline {
             label: end,
             result: None,
@@ -439,6 +476,8 @@ impl FnGen {
             consumer: consumer.clone(),
             outer,
         });
+        let replaces = consumer.replaces || self.replaces(c, &def.body);
+        self.mark_frame(c, replaces)?;
         let result = if yields(&def.body) {
             self.block(c, &def.body).map(|()| self.emit(I::Drop))
         } else {
@@ -452,11 +491,15 @@ impl FnGen {
         result?;
         // Its code handed on an Iter: that one's code, for the same loop.
         if let Some((inner, made)) = self.handed_on.take() {
+            self.close_frame(c)?;
             self.frames.push(made);
             self.expand(c, &inner, consumer)?;
             self.close_frame(c)?;
+            self.close();
+        } else {
+            self.close();
+            self.close_frame(c)?;
         }
-        self.close();
         self.inlined -= 1;
         Ok(())
     }
@@ -591,6 +634,7 @@ impl FnGen {
             return Ok(());
         }
         self.inlining(name)?;
+        self.frames.push(Vec::new());
         let end = self.open(I::Block(BlockType::Empty));
         let outer = self.swap_ctx(Ctx {
             scopes: vec![Self::param_scope(&def, &bound)],
@@ -604,6 +648,8 @@ impl FnGen {
                 frames: self.frames.len(),
             }),
         });
+        let replaces = self.replaces(c, &def.body);
+        self.mark_frame(c, replaces)?;
         let memo = self.begin_inlined();
         let generated = match Self::keeps(c, &def) {
             true => self.keeping(c, &def.body, &self_ty),
@@ -616,6 +662,7 @@ impl FnGen {
         self.swap_ctx(outer);
         generated?;
         self.close();
+        self.close_frame(c)?;
         self.close_frame(c)?;
         self.emit(I::LocalGet(result));
         self.inlined -= 1;

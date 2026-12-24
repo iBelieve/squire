@@ -254,7 +254,7 @@ fn Checker.yields_item(self, value: Expr) -> Result<Nil, Str> {
     let f = self.functions.last()
     let item = match f { Some(one) => one.yields, None => None }
     if let Some(ty) = item {
-        let is_lent = self.is_param_lent && self.is_affine(ty)
+        let is_lent = self.is_item_lent(ty)
         self.is_tuple_lent = is_lent && value.kind is .Tuple(_)
         self.expect(value, ty, "the item yielded")?
         return if is_lent { self.yields_lent(value, ty) } else { self.consume(value, ty) }

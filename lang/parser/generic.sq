@@ -6,7 +6,6 @@
 use @/checker/{Checker, User}
 use @/exprs/holds_iter
 use @/known/{Ask, TypeParam}
-use @/lending/kept_error
 use @/lexer/Pos
 use @/own/{collection, lent_error, lent_list_error}
 use @/records/copied_resource
@@ -57,10 +56,10 @@ pub fn Checker.check_instances(self) -> Result<Nil, Str> {
             return Err(copied_resource(name))
         }
     }
-    for (ty, name, at) in replace(self.held_types, []) {
-        if self.is_affine(ty) {
-            self.at = at
-            return Err(kept_error(name))
+    for mix in replace(self.unsure_mixes, []) {
+        if self.is_affine(mix.lent) && self.is_affine(mix.given) {
+            self.at = mix.at
+            return Err(mix.problem)
         }
     }
     for ty in replace(self.class_args, []) {
