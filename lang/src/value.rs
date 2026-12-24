@@ -917,7 +917,7 @@ fn hash_at(value: &Value, hash: u64, depth: u32, lists: u32, work: &mut usize) -
     if *work > MAX_COMPARE {
         return Err("this value is too big to hash".into());
     }
-    if depth > MAX_RECORD_DEPTH || lists > 16 {
+    if depth > MAX_RECORD_DEPTH {
         return Err("this value is nested too deeply to hash".into());
     }
     let mut each = |values: &mut dyn Iterator<Item = &Value>, hash| {
@@ -945,6 +945,9 @@ fn hash_at(value: &Value, hash: u64, depth: u32, lists: u32, work: &mut usize) -
         }
         // How long it is, so that where one list ends and the next starts counts.
         Value::List(list) => {
+            if lists > 16 {
+                return Err("this value is nested too deeply to hash".into());
+            }
             let items = list.borrow();
             let mut hash = hash_mix(hash, items.len() as u64);
             for item in items.iter() {

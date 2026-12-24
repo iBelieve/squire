@@ -1417,6 +1417,21 @@ fn a_map_stays_whole_when_a_key_has_no_hash() {
 }
 
 #[test]
+fn lists_nest_as_deep_in_a_key_as_in_a_comparison() {
+    // Nine keys, so that the map hashes them.
+    let nested = |lists: usize| {
+        let key = |i: &str| format!("{}{i}{}", "[".repeat(lists), "]".repeat(lists));
+        let (key, one_key) = (key("i"), key("1"));
+        one(&format!(
+            "{{ var m = Map(); for i in 0..9 {{ m[{key}] = i }}; ({one_key} == {one_key}, m.get({one_key})) }}"
+        ))
+    };
+    assert_eq!(nested(17), "(true, Some(1)) : (Bool, Option<Int>)");
+    let refused = nested(18);
+    assert!(refused.contains("nested too deeply"), "{refused}");
+}
+
+#[test]
 fn maps_with_long_keys_compare() {
     // Their keys' hashes are known, and do not count as work to compare.
     let lines = eval(&[
