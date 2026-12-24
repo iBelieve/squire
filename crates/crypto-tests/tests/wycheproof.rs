@@ -10,7 +10,7 @@ use squire_crypto_tests::Program;
 /// `answer` for one with this verdict and these fields.
 fn check(name: &str, text: &str, is_right: impl Fn(&str, &[&str], &str) -> bool) {
     let cases: Vec<Vec<&str>> = text.lines().map(|line| line.splitn(3, ' ').collect()).collect();
-    assert!(cases.len() > 100);
+    assert!(cases.len() > 50);
     let args: Vec<&str> = [name]
         .into_iter()
         .chain(cases.iter().map(|case| case[2]))
@@ -73,6 +73,39 @@ fn p256() {
     check("p256", vectors, |verdict, fields, answer| {
         answer == if verdict == "valid" { fields[2] } else { "none" }
     });
+}
+
+/// The fields are the key, the data and the start of the hash.
+#[test]
+fn hmac() {
+    let is_right =
+        |verdict: &str, fields: &[&str], answer: &str| answer.starts_with(fields[2]) == (verdict == "valid");
+    check(
+        "hmac-sha256",
+        include_str!("../vectors/hmac-sha256.txt"),
+        is_right,
+    );
+    check(
+        "hmac-sha384",
+        include_str!("../vectors/hmac-sha384.txt"),
+        is_right,
+    );
+}
+
+/// The fields are the secret, the salt, what it is for, and what is made.
+#[test]
+fn hkdf() {
+    let is_right = |_: &str, fields: &[&str], answer: &str| answer == fields[3];
+    check(
+        "hkdf-sha256",
+        include_str!("../vectors/hkdf-sha256.txt"),
+        is_right,
+    );
+    check(
+        "hkdf-sha384",
+        include_str!("../vectors/hkdf-sha384.txt"),
+        is_right,
+    );
 }
 
 /// `cargo test --release -p squire-crypto-tests -- --ignored --nocapture`

@@ -22,8 +22,8 @@ wit_bindgen::generate!({
     generate_all,
 });
 
-pub use exports::squire::certificates::signatures::{Digest, Signature};
 pub use exports::squire::certificates::roots::Authority;
+pub use exports::squire::certificates::signatures::{Digest, Signature};
 
 struct Joined;
 
