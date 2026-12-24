@@ -124,3 +124,26 @@ late Map { [1]: 2, [1, 9]: 0 } true
 a global Map { [1]: 1, [1, 2]: 2 } true
 2 41 Some(2) None true
 Map { ["a"]: 2, ["b", "c"]: 1 }
+---
+true true false false Low High [Low, High, High] false true false true High High [High, High, High] false false true true Urgent Custom [Urgent, Urgent, Custom]
+false false true true None Some(1) [None, None, Some(1)] true true false false None Some("") [None, Some(""), Some("")] false false true true Some(None) Some(Some(1)) [Some(None), Some(None), Some(Some(1))] false false true true Some(Low) Some(Custom) [Some(Low), Some(Low), Some(Custom)]
+true true false false Some(2) Some(10) [Some(2), Some(10), Some(10)] true
+["b", "c", "d", "a", "b"] ["c", "b", "a", "d", "b"] ["b", "d", "b", "c", "a"]
+true true
+[Dot, Circle(1), Circle(2)]
+false false true [None, Some(-0.0), Some(0.0)]
+---
+true true false false [1, 2] [1, 3] [[1, 2], [1, 3], [1, 3]] false false true true [1, 9] [2] [[1, 9], [1, 9], [2]] true true false false [1] [1, 0] [[1], [1, 0], [1, 0]] false true false true [1, 2] [1, 2] [[1, 2], [1, 2], [1, 2]]
+true true false false [] ["a"] [[], ["a"], ["a"]] false false true true [100, 1] [200] [[100, 1], [100, 1], [200]] false false true true [[1]] [[1], []] [[[1]], [[1]], [[1], []]] false false true true [(1, 'a')] [(1, 'b')] [[(1, 'a')], [(1, 'a')], [(1, 'b')]] false false true true ['a'] ['a', 'b'] [['a'], ['a'], ['a', 'b']]
+false false true true [0.5, 2.0] [1.5] [[0.5, 2.0], [0.5, 2.0], [1.5]] false false true true [1] [18446744073709551615] [[1], [1], [18446744073709551615]] false false true true [Pair { a: 1, b: "w" }] [Pair { a: 1, b: "x" }] [[Pair { a: 1, b: "w" }], [Pair { a: 1, b: "w" }], [Pair { a: 1, b: "x" }]]
+false false true true bytes([0x01, 0x03, 0x04]) bytes([0x01, 0xc8]) [bytes([0x01, 0x03, 0x04]), bytes([0x01, 0x03, 0x04]), bytes([0x01, 0xc8])] true true false false bytes([]) bytes([0x00]) [bytes([]), bytes([0x00]), bytes([0x00])] false true false true bytes([0x05]) bytes([0x05]) [bytes([0x05]), bytes([0x05]), bytes([0x05])]
+false false true true Some([0, 5]) Some([1]) [Some([0, 5]), Some([0, 5]), Some([1])] false false true true [None, None] [Some(1)] [[None, None], [None, None], [Some(1)]]
+false false true true
+false false true true Server { port: 80, name: "a" } Server { port: 80, name: "b" } [Server { port: 80, name: "a" }, Server { port: 80, name: "a" }, Server { port: 80, name: "b" }] [None, Some(80), Some(443)]
+["a", "a b", "b", "b c"]
+---
+[[2, 1], [1, 2, 7]] [[1, 2, 9], [2, 1]]
+true
+[bytes([0x02]), bytes([0x01])] [bytes([0x01, 0x03]), bytes([0x02])]
+[1] [2] [2, 3] [1, 4]
+(1, [1]) (2, [2]) [2, 5] [1, 6]

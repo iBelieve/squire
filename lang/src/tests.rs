@@ -1095,7 +1095,7 @@ fn enums_and_match() {
     );
     assert_eq!(
         eval(&[shape, "match Some(1) { .Circle(_) => 1, _ => 0 }"]),
-        ["type error: Option has no case Circle (its cases: Some, None)"]
+        ["type error: Option has no case Circle (its cases: None, Some)"]
     );
     assert_eq!(
         one("match 1 { One => 1 }"),
@@ -1232,7 +1232,7 @@ fn cases_have_a_dot() {
 /// The prelude defines Option and Result, and its enums' cases need no dot.
 #[test]
 fn the_prelude_s_cases_need_no_dot() {
-    assert_eq!(one(":show Option"), "enum Option<T> { Some(T), None }");
+    assert_eq!(one(":show Option"), "enum Option<T> { None, Some(T) }");
     assert_eq!(
         one("[Some(1), .Some(2), Option.Some(3), None, .None].len()"),
         "5 : Int"
@@ -3865,8 +3865,7 @@ fn a_moved_resource_cannot_be_used() {
         [again]
     );
     // One resource cannot be given away and lent in the same call.
-    let twice =
-        "type error: f is given away to h and passed to it again: a resource is in one place at a time";
+    let twice = "type error: f is lent to this call, so it cannot be moved in it";
     assert_eq!(
         eval(&[
             FILE,
@@ -4251,6 +4250,139 @@ fn take_and_replace_change_a_place() {
 }
 
 #[test]
+fn take_and_replace_change_an_item() {
+    const FILES: &str =
+        "fn files() -> List<Option<File>> { [Some(File { name: \"x\" }), Some(File { name: \"y\" })] }";
+    let check = |input: &str| {
+        with_file(&[
+            FILES,
+            "fn eat(own xs: List<Option<File>>) -> Int { xs.len() }",
+            input,
+        ])
+    };
+    // Who takes one owns it, and the list goes on with a None.
+    assert_eq!(
+        check(
+            "{ var xs = files(); let f = take(xs[0]); print(xs[0] is None, xs.len()); drop(f); print(\"dropped\"); 1 }"
+        ),
+        ["true 2", "closing x", "dropped", "closing y", "1 : Int"]
+    );
+    assert_eq!(
+        check("{ var xs = files(); let f = replace(xs[1], Some(File { name: \"z\" })); 1 }"),
+        ["closing y", "closing x", "closing z", "1 : Int"]
+    );
+    // An index that is not there takes nothing.
+    // Nor does one in a list that ended while the new value was worked out.
+    assert_eq!(
+        check("{ var xs = files(); let f = replace(xs[0], { drop(take(xs)); None }); 1 }"),
+        [
+            "closing x",
+            "closing y",
+            "error: index 0 is out of range (the length is 0)"
+        ]
+    );
+    assert_eq!(
+        check("{ var xs = files(); let f = take(xs[2]); 1 }"),
+        ["error: index 2 is out of range (the length is 2)"]
+    );
+    assert_eq!(
+        check("{ var xs = [File { name: \"x\" }]; let f = take(xs[0]) }"),
+        [
+            "type error: take leaves None or an empty list, so it works on an Option, a list, Bytes, a Map or a Set, not on a File: replace(x, new) works on anything"
+        ]
+    );
+    for (input, error) in [
+        (
+            "{ let xs = files(); let f = take(xs[0]) }",
+            "xs is not a var, so the list in it cannot change: ",
+        ),
+        (
+            "fn f(xs: List<Option<File>>) { let f = take(xs[0]) }",
+            "xs is not a var, so the list in it cannot change: ",
+        ),
+        (
+            "{ var xs = files(); for x in xs { let f = take(xs[0]) } }",
+            "xs[_] is lent to this loop, so it cannot be changed in it",
+        ),
+        (
+            "{ var xs = files(); match xs[0] { Some(f) => { let g = take(xs[1]) }, None => {} } }",
+            "xs[_] is lent to this match's arm, so it cannot be changed in it",
+        ),
+        (
+            "{ let f = take(files()[0]) }",
+            "the resources in this list would end with it: put the list in a variable first",
+        ),
+        // Neither the index nor the new value can move the list away.
+        (
+            "{ var xs = files(); let f = take(xs[eat(xs)]) }",
+            "xs was moved on line 1, so it cannot be used after that",
+        ),
+        (
+            "{ var xs = files(); let f = replace(xs[0], { let _ = eat(xs); None }) }",
+            "xs was moved on line 1, so it cannot be used after that",
+        ),
+        (
+            "{ var m = Map(); m.insert(1, Some(2)); let x = take(m[1]) }",
+            "take changes no value of a Map: m.remove(key) takes one out, and m[key] = new puts one in",
+        ),
+        (
+            "{ let x = take(\"abc\"[0]) }",
+            "strings cannot change: build a new one",
+        ),
+        (
+            "{ let x = take(1 + 1) }",
+            "take changes a variable, a field or an item of a list, like take(x.file) or take(xs[i])",
+        ),
+    ] {
+        let given = check(input);
+        assert!(
+            given[0].starts_with(&format!("type error: {error}")),
+            "{input}: {given:?}"
+        );
+    }
+    // What a call is lent stays while its other arguments are worked out.
+    const LEND: &str = "fn see(a: Option<File>, own b: Option<File>) -> Bool { a is None }";
+    const HOLDER: &str = "resource Holder { var file: Option<File>, var n: Int }\nfn Holder.end(self) -> Int { drop(take(self.file)); 1 }\nresource Two { var h: Holder }\nfn Two.end(self) -> Int { drop(replace(self.h, Holder { file: None, n: 0 })); 1 }";
+    for (input, error) in [
+        (
+            "{ var xs = files(); let _ = see(a: xs[0], b: take(xs[0])) }",
+            "xs[_] is lent to this call, so it cannot be changed in it",
+        ),
+        (
+            "{ let h = Holder { file: None, n: 1 }; let _ = see(a: h.file, b: { let _ = h.end(); None }) }",
+            "h.file is lent to this call, so h cannot be passed to Holder.end in it",
+        ),
+        (
+            "{ var h = Holder { file: None, n: 1 }; let _ = replace(h.n, { drop(replace(h, Holder { file: None, n: 2 })); 3 }) }",
+            "a field of h is being given a value, so h cannot be changed in it: name the value first (let x = ...)",
+        ),
+        (
+            "{ let t = Two { h: Holder { file: None, n: 1 } }; t.h.n = t.end() }",
+            "a field of t.h is being given a value, so t cannot be passed to Two.end in it: name the value first (let x = ...)",
+        ),
+    ] {
+        assert_eq!(
+            with_file(&[FILES, LEND, HOLDER, input]),
+            [format!("type error: {error}")]
+        );
+    }
+    // That a call has another item, or the same one before it is taken, is fine.
+    assert_eq!(
+        with_file(&[
+            FILES,
+            LEND,
+            HOLDER,
+            "{ var xs = files(); let h = Holder { file: None, n: 1 }; h.n = h.end() + h.n; let gone = take(xs[0]); see(a: xs[0], b: gone) }"
+        ]),
+        ["closing x", "closing y", "true : Bool"]
+    );
+    assert_eq!(
+        eval(&[FILE, FILES, "var g = files()", "take(g[0])"]),
+        ["type error: g is a global, which the session keeps: define it again to change what it holds"]
+    );
+}
+
+#[test]
 fn lists_and_records_hold_resources() {
     const FILES: &str = "fn files() -> List<File> { [File { name: \"x\" }, File { name: \"y\" }] }";
     let check = |input: &str| with_file(&[FILES, input]);
@@ -4274,7 +4406,9 @@ fn lists_and_records_hold_resources() {
     // Items stay in their list: lend them.
     assert_eq!(
         check("{ let xs = files(); let y = xs[0] }"),
-        ["type error: a resource cannot be moved out of a list"]
+        [
+            "type error: a resource cannot be moved out of a list, which would miss one: put another there, with replace(xs[i], new), or None if they are Options, with take(xs[i])"
+        ]
     );
     assert_eq!(
         check("files()[0].name"),
@@ -6374,10 +6508,10 @@ fn types_have_eq_hash_and_ord_by_what_they_hold() {
     assert_eq!(
         eval(&[
             "fn biggest<T: Ord>(xs: List<T>) -> T { xs.sort()[xs.len() - 1] }",
-            "biggest([[1], [2]])"
+            "biggest([nil, nil])"
         ]),
         [
-            "type error: List<Int> does not implement Ord: only integers, Floats, Chars, Strs, and tuples and records of them have an order"
+            "type error: Nil does not implement Ord: only integers, Floats, Chars, Strs, Bytes, enums whose cases hold nothing, and lists, tuples, records and Options of them have an order"
         ]
     );
     // Nobody gives them by hand, or takes their names.
@@ -6430,12 +6564,13 @@ fn a_key_type_stays_one_while_code_needs_it() {
 }
 
 #[test]
-fn records_and_tuples_have_the_order_of_what_they_hold() {
+fn records_tuples_and_enums_have_the_order_of_what_they_hold() {
     let error = |input: &str| {
-        let id = "record Id { n: Int, text: Str }\nclass Seat { n: Int }\nenum Kind { A, B }";
+        let id = "record Id { n: Int, text: Str }\nclass Seat { n: Int }\nenum Kind { B, A, Of(List<Seat>) }";
         eval(&[id, input]).pop().unwrap_or_default()
     };
-    let only = "only integers, Floats, Chars, Strs, and tuples and records of them have an order";
+    let holds = "some of its cases hold values, so it is not clear which comes first: say so with a key, as in xs.sort_by(fn(x) { match x { ... } })";
+    let only = "only integers, Floats, Chars, Strs, Bytes, enums whose cases hold nothing, and lists, tuples, records and Options of them have an order";
     for (input, want) in [
         (
             "fn f(a: (Int, Seat)) -> Bool { a < a }",
@@ -6443,15 +6578,19 @@ fn records_and_tuples_have_the_order_of_what_they_hold() {
         ),
         (
             "[(1, Kind.A)].sort()",
-            format!("type error: sort: (Int, Kind) does not implement Ord: it holds a Kind, and {only}"),
+            format!("type error: sort: (Int, Kind) does not implement Ord: it holds a Kind, and {holds}"),
         ),
         (
-            "min(Some(1), None)",
-            format!("type error: min: Option<Int> does not implement Ord: {only}"),
+            "min(Ok(1), Err(\"a\"))",
+            format!("type error: min: Result<Int, Str> does not implement Ord: {holds}"),
         ),
         (
-            "[1, 2].sort_by(fn(n) { [n] })",
-            format!("type error: List<Int> does not implement Ord: {only}"),
+            "min(Some(true), None)",
+            "type error: min: Option<Bool> does not implement Ord: it holds a Bool, and neither true nor false comes first by itself: say which with x.sort_true_first() or x.sort_false_first()".into(),
+        ),
+        (
+            "[1, 2].sort_by(fn(_n) { [nil] })",
+            format!("type error: List<Nil> does not implement Ord: it holds a Nil, and {only}"),
         ),
         (
             "fn f<T>(a: (T, Int)) -> Bool { a < a }",
@@ -6459,9 +6598,9 @@ fn records_and_tuples_have_the_order_of_what_they_hold() {
         ),
         // What the tuple holds is known only after the comparison.
         (
-            "fn f() -> Bool { let g = fn(x, y) { (x, 1) < (y, 1) }; g(Some(1), None) }",
+            "fn f() -> Bool { let g = fn(x, y) { (x, 1) < (y, 1) }; g(0..1, 0..2) }",
             format!(
-                "type error: (Option<Int>, Int) does not implement Ord: it holds a Option<Int>, and {only}"
+                "type error: (Range, Int) does not implement Ord: it holds a Range, and {only}"
             ),
         ),
         // As Eq for what a record holds.
@@ -7220,6 +7359,52 @@ fn deep_comparisons_fit_the_stack() {
         .spawn(compare)
         .unwrap();
     thread.join().unwrap();
+}
+
+#[test]
+fn enums_go_by_the_order_their_cases_have_now() {
+    let sorted = "[Kind.A, Kind.C, Kind.B].sort()";
+    let first = "enum Kind { C, A, B }";
+    assert_eq!(eval(&[first, sorted]), ["[C, A, B] : List<Kind>"]);
+    assert_eq!(
+        eval(&[first, sorted, "enum Kind { B, C, A }", sorted]),
+        ["[B, C, A] : List<Kind>"]
+    );
+    // Deep values, and those that hold the same one again and again, are
+    // refused, not crashed on.
+    let chain = |n: u32| {
+        format!(
+            "fn chain(last: Int) -> Chain {{ var all = Chain {{ last, next: None }}; for _ in 0..{n} {{ all = Chain {{ last: 0, next: Some(all) }} }}; all }}"
+        )
+    };
+    let chains = "record Chain { last: Int, next: Option<Chain> }";
+    assert_eq!(
+        eval(&[
+            chains,
+            &chain(40),
+            "(chain(1) < chain(2), [chain(2), chain(1)].sort()[0] == chain(1))"
+        ]),
+        ["(true, true) : (Bool, Bool)"]
+    );
+    for input in [
+        "chain(1) < chain(2)",
+        "[chain(2), chain(1)].sort().len()",
+        "max(chain(1), chain(2))",
+    ] {
+        let last = eval(&[chains, &chain(500), input]).pop().unwrap_or_default();
+        assert!(
+            last.ends_with("values nested too deeply to compare"),
+            "{input}: {last}"
+        );
+    }
+    assert_eq!(
+        eval(&[
+            "record Tree { two: Option<(Tree, Tree)> }",
+            "fn tree() -> Tree { var all = Tree { two: None }; for _ in 0..25 { all = Tree { two: Some((all, all)) } }; all }",
+            "tree() < tree()"
+        ]),
+        ["error: these values are too big to compare"]
+    );
 }
 
 /// A function with a comptime type parameter has its copies made in the input

@@ -3,7 +3,7 @@
 use @/checker/Checker
 use @/lexer/Pos
 use @/lists_handed/{Dest, Snapshots}
-use @/loans/LendingCall
+use @/loans/{LendingCall, LentPlace}
 use @/parser/LOOP_ITEM
 use @/places/{ITEM, Place}
 use @/scope/{Lender, Local, Move, Moves}
@@ -148,7 +148,7 @@ fn Checker.can_move(self, expr: Expr, ty: Ty) -> Result<Nil, Str> {
             }
             self.can_move(base, ty)
         }
-        .Index { .. } => Err("a resource cannot be moved out of a list"),
+        .Index { .. } => Err("a resource cannot be moved out of a list, which would miss one: put another there, with replace(xs[i], new), or None if they are Options, with take(xs[i])"),
         _ => Ok(nil),
     }
 }
@@ -248,7 +248,36 @@ pub fn Checker.not_lent_place(self, place: Option<Place>, ty: Ty, how: Str) -> R
     for lent in self.lent_places.iter().filter(fn(one) { one.place.overlaps(changed) }) {
         self.if_resource(if lent.is_by_call() { ty } else { lent.ty }, lent.problem(changed, how))?
     }
-    Ok(nil)
+    let is_around = fn(object: Place) { changed.fields.len() <= object.fields.len() && changed.overlaps(object) }
+    match self.changing.iter().find(is_around) {
+        Some(object) if how == "changed" => Err("a field of {object.shown()} is being given a value, so {changed.shown()} cannot be changed in it: name the value first (let x = ...)"),
+        _ => Ok(nil),
+    }
+}
+
+/// `arg`, of type `ty`, is lent to a call: while its other arguments are checked, if it is a resource.
+pub fn Checker.lend(self, arg: Expr, ty: Ty) {
+    if let (true, Some(place)) = (self.may_be_resource(ty), arg.place()) {
+        self.lent_places.push(LentPlace { place, ty, to: "this call", hold: .Stay })
+    }
+}
+
+/// The value to check next is for a field of `object`, of type `ty`. It is worked out after the
+/// object, so it cannot put another in the object's place, which could end this one. Gives how
+/// many were being changed, for `changing_until`.
+pub fn Checker.changes_in(self, object: Expr, ty: Ty) -> Int {
+    let before = self.changing.len()
+    if let (true, Some(place)) = (self.is_affine(ty), object.place()) {
+        self.changing.push(place)
+    }
+    before
+}
+
+/// The value is checked: only `count` resources are being changed.
+pub fn Checker.changing_until(self, count: Int) {
+    while self.changing.len() > count {
+        let _ = self.changing.pop()
+    }
 }
 
 /// Fail if the `call` is lent one resource twice (or one and a resource inside
@@ -264,43 +293,36 @@ pub fn Checker.lent_once(self, call: LendingCall) -> Result<Nil, Str> {
             }
         }
     }
-    // Nor what holds a place lent to the match arm being checked: the call could
-    // change that place under the arm.
-    for (_, place) in places {
-        for lent in self.lent_places.iter().filter(fn(one) { one.is_reached_by(place) }) {
-            self.if_resource(lent.ty, lent.problem(place, "passed to {f}", is_named: true))?
-        }
-    }
     for (i, (arg, place)) in places.iter().enumerate() {
         if let Some((_, other)) = places.iter().skip(i + 1).find(fn(p) { p.0 != arg && place.overlaps(p.1) }) {
             let outer = if place.fields.len() <= other.fields.len() { place } else { other }
             return Err("{outer.shown()} is passed to {f} twice: a resource is lent to one parameter at a time")
         }
     }
+    // Nor what holds a place lent to the match arm being checked: the call could
+    // change that place under the arm.
+    for (_, place) in places {
+        for lent in self.lent_places.iter().filter(fn(one) { one.is_reached_by(place) }) {
+            self.if_resource(lent.ty, lent.problem(place, "passed to {f}", is_named: true))?
+        }
+        let holds = fn(object: Place) { place.fields.len() < object.fields.len() && place.overlaps(object) }
+        if let Some(object) = self.changing.iter().find(holds) {
+            return Err("a field of {object.shown()} is being given a value, so {place.shown()} cannot be passed to {f} in it: name the value first (let x = ...)")
+        }
+    }
     Ok(nil)
 }
 
-/// Argument `i` of a call of `f` goes to an own parameter: move it now, so later
-/// arguments cannot use it, and fail if an earlier one lends the same resource.
-pub fn Checker.give(self, f: Str, i: Int, args: List<Expr>, params: List<Ty>) -> Result<Nil, Str> {
-    let (arg, ty) = (args[i], params[i])
+/// `arg`, of type `ty`, goes to an own parameter: move it now, so later arguments cannot use it.
+pub fn Checker.give(self, arg: Expr, ty: Ty) -> Result<Nil, Str> {
     self.consume_to(.Change, arg, ty)?
     // A list taken by `own` may change in the function: the caller's name for it must
     // be one that may change it too.
     if !self.is_affine(ty) && collection(self.resolve(ty)) != None {
         self.list_may_change(arg)?
     }
-    let Some(name) = arg.variable() else { return Ok(nil) }
-    for j in 0..i {
-        if self.is_affine(params[j]) && args[j].read_from() == Some(name) {
-            return Err("{name} is given away to {f} and passed to it again: a resource is in one place at a time")
-        }
-    }
     Ok(nil)
 }
-
-/// The variable that it reads from: `f` in `f`, `f.a` and `f.a.b`.
-fn Expr.read_from(self) -> Option<Str> { match self.kind { .Field { base, .. } => base.read_from(), _ => self.variable() } }
 
 /// Which parameters of the global function `f` take what they are given (`own`);
 /// none for a local function or a function value.

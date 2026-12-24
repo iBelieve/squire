@@ -1119,8 +1119,8 @@ pub fn equal(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
 
 /// How two values of `ty` compare (see [`FnGen::compare`]): a record or
 /// tuple by the first field or part that differs, an enum by its case and
-/// then what that holds, a list (which only a Map orders) by its length and
-/// then the first item that differs.
+/// then what that holds, a list by the first item that differs, or the
+/// shorter one first.
 pub fn compare(c: &mut Compiler, ty: &Ty, floats: Floats) -> Result<u32, String> {
     let kind = match floats {
         Floats::Numbers => "compare",
@@ -1158,9 +1158,15 @@ pub fn compare(c: &mut Compiler, ty: &Ty, floats: Floats) -> Result<u32, String>
         }
         if let Ty::List(item) = ty {
             let (list, array, _) = list_parts(c, ty);
-            both(f, list, 0);
-            decide(c, f, &Ty::Char)?;
             each_index(f, list, 0, |f, i| {
+                // The second ends first.
+                f.emit(I::LocalGet(i));
+                len(f, list, 1);
+                f.emit(I::I32GeU);
+                f.open(I::If(BlockType::Empty));
+                f.emit(I::I32Const(1));
+                f.emit(I::Return);
+                f.close();
                 for side in 0..2 {
                     items(f, list, side);
                     f.emit(I::LocalGet(i));
@@ -1168,6 +1174,10 @@ pub fn compare(c: &mut Compiler, ty: &Ty, floats: Floats) -> Result<u32, String>
                 }
                 decide(c, f, item)
             })?;
+            // The lengths compare as code points do.
+            len(f, list, 0);
+            len(f, list, 1);
+            decide(c, f, &Ty::Char)?;
             f.emit(I::I32Const(0));
             return Ok(());
         }
@@ -2012,6 +2022,7 @@ pub fn sort(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
             array_type_index_dst: array,
             array_type_index_src: array,
         });
+        items_copied(c, f, n, array, from, item)?;
 
         f.emit(I::I32Const(1));
         f.emit(I::LocalSet(width));
@@ -2324,6 +2335,14 @@ fn drop_step(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                     field_index: 0,
                 });
                 f.emit(I::LocalSet(i));
+                // It is empty from here on, for code that found it before:
+                // `take(xs[{ drop(take(xs)); 0 }])`.
+                f.emit(I::LocalGet(v));
+                f.emit(I::I32Const(0));
+                f.emit(I::StructSet {
+                    struct_type_index: list,
+                    field_index: 0,
+                });
                 let done = f.open(I::Block(BlockType::Empty));
                 let top = f.open(I::Loop(BlockType::Empty));
                 f.emit(I::LocalGet(i));
