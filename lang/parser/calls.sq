@@ -4,6 +4,7 @@ use @/auto_traits/auto_named
 use @/builtins/{Builtin, builtin, is_place_form}
 use @/checker/Checker
 use @/known/{Slot, TraitMethod}
+use @/loans/LendingCall
 use @/notes/{Filled, Note}
 use @/places/Place
 use @/scope/BUILT_IN_TYPES
@@ -46,7 +47,7 @@ pub fn Checker.call_type(self, note: Note, callee: Expr, args: List<Arg>) -> Res
             self.note_callee_type(note, ty)
             self.note_type_args(note, first)
         }
-        return self.call(Called { name: "this function", ty, slots: None, owns: [] }, all)
+        return self.call(note, Called { name: "this function", ty, slots: None, owns: [] }, all)
     }
     let of = name.means
     if self.is_type(of) {
@@ -114,7 +115,7 @@ fn Checker.static_call(self, note: Note, of: Str, name: Str, args: List<Arg>) ->
         None => return Err("{of} has no static function {name}: fn {of}.{name}(...) defines one"),
     }
     let (called, all) = self.called_global(note, f, args)?
-    let ret = self.call(called, all)?
+    let ret = self.call(note, called, all)?
     note.callee = Some(.Static(f))
     Ok(ret)
 }
@@ -181,7 +182,7 @@ fn Checker.call_named(self, note: Note, name: Str, args: List<Arg>) -> Result<Ty
     let ty = self.variable(name)?
     self.note_callee_type(note, ty)
     self.note_type_args(note, first)
-    self.call(Called { name, ty, slots, owns: self.owns_of(name) }, all)
+    self.call(note, Called { name, ty, slots, owns: self.owns_of(name) }, all)
 }
 
 /// `call_named` for a name that the program does not define.
@@ -288,8 +289,8 @@ fn Checker.built_in_takes(self, name: Str, types: List<Ty>) -> Result<Nil, Str> 
     }
 }
 
-/// Check the arguments `args` of a call of `called`, for what it gives.
-fn Checker.call(self, called: Called, args: List<Expr>) -> Result<Ty, Str> {
+/// Check the arguments `args` of a call of `called`, whose note is `note`, for what it gives.
+fn Checker.call(self, note: Note, called: Called, args: List<Expr>) -> Result<Ty, Str> {
     let name = called.name
     var ty = self.unknowns.concrete(called.ty)
     if ty is .Var(_) {
@@ -302,14 +303,34 @@ fn Checker.call(self, called: Called, args: List<Expr>) -> Result<Ty, Str> {
     if params.len() != args.len() {
         return Err("{name} takes {params.len()} argument{if params.len() == 1 { "" } else { "s" }}, not {args.len()}")
     }
+    let call = self.lending(called, args, params)
+    var lent: List<Int> = []
     for (i, arg) in args.iter().enumerate() {
         self.expect(arg, params[i], argument(name, i, called.slots))?
-        if called.owns.get(i) == Some(true) {
-            self.give(name, i, args, params)?
+        if self.gives_away(call, i)? {
+            lent.push(i)
         }
     }
     self.lent_once(name, args, params)?
-    Ok(ret)
+    self.call_gives(note, call, ret, lent)
+}
+
+fn Checker.lending(self, called: Called, args: List<Expr>, params: List<Ty>) -> LendingCall {
+    let global = if self.local(called.name) is None { self.known.globals.get(called.name) } else { None }
+    LendingCall { f: called.name, args, params, owns: called.owns, declared: global.map(fn(f) { f.scheme.ty }) }
+}
+
+/// Argument `i` of the call goes where its parameter says: away, for an own one. Gives whether it is
+/// lent to an own one.
+fn Checker.gives_away(self, call: LendingCall, i: Int) -> Result<Bool, Str> {
+    if call.owns.get(i) != Some(true) {
+        return Ok(false)
+    }
+    if self.takes_loan(call, i) {
+        return Ok(true)
+    }
+    self.give(call.f, i, call.args, call.params)?
+    Ok(false)
 }
 
 // Methods.
@@ -339,7 +360,7 @@ pub fn Checker.method_call(self, note: Note, base: Expr, name: Str, args: List<A
         if self.has_method(key, name)? {
             let method = "{key}.{name}"
             let (called, all) = self.called_global(note, method, args)?
-            let ret = self.apply_method(called, base, ty, all)?
+            let ret = self.apply_method(note, called, base, ty, all)?
             note.callee = Some(.Method(method))
             return Ok(ret)
         }
@@ -351,7 +372,7 @@ pub fn Checker.method_call(self, note: Note, base: Expr, name: Str, args: List<A
             let of = self.instantiate_trait_method(method.scheme, f)
             self.note_callee_type(note, of)
             let all = self.arranged(note, f, method.slots, args)?
-            let ret = self.apply_method(Called { name: f, ty: of, slots: method.slots, owns: [] }, base, ty, all)?
+            let ret = self.apply_method(note, Called { name: f, ty: of, slots: method.slots, owns: [] }, base, ty, all)?
             note.callee = Some(.Trait(name))
             return Ok(ret)
         }
@@ -410,8 +431,9 @@ fn Checker.method_of_param(self, param: Int, name: Str) -> Result<Option<(Str, T
     Ok(found.first())
 }
 
-/// Check a call of the method `called` on `base`, which is a `base_type`, with `args` after it.
-fn Checker.apply_method(self, called: Called, base: Expr, base_type: Ty, args: List<Expr>) -> Result<Ty, Str> {
+/// Check a call of the method `called` on `base`, which is a `base_type`, with `args` after it. Its
+/// note is `note`.
+fn Checker.apply_method(self, note: Note, called: Called, base: Expr, base_type: Ty, args: List<Expr>) -> Result<Ty, Str> {
     let method = called.name
     let .Fn { params, ret, .. } = called.ty else { return Err("{method} is not a function") }
     self.calls(called.ty, method)
@@ -423,12 +445,14 @@ fn Checker.apply_method(self, called: Called, base: Expr, base_type: Ty, args: L
         return Err("{method} works on {self.shown(params[0])}, not {self.shown(base_type)}")
     }
     let all = [base] + args
+    let call = self.lending(called, all, params)
+    var lent: List<Int> = []
     for (i, arg) in all.iter().enumerate() {
         if i > 0 {
             self.expect(arg, params[i], argument(method, i - 1, called.slots))?
         }
-        if called.owns.get(i) == Some(true) {
-            self.give(method, i, all, params)?
+        if self.gives_away(call, i)? {
+            lent.push(i)
         }
     }
     self.lent_once(method, all, params)?
@@ -445,7 +469,7 @@ fn Checker.apply_method(self, called: Called, base: Expr, base_type: Ty, args: L
             self.list_may_change(all[i])?
         }
     }
-    Ok(ret)
+    self.call_gives(note, call, ret, lent)
 }
 
 /// `base.name(args)`, where `found` is a built-in and `base` is a `base_type`.

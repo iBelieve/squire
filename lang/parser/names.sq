@@ -557,6 +557,7 @@ fn Names.ty(self, ty: Type) {
             self.optional_type(ret)
         }
         .Tuple(parts) => self.types(parts),
+        .Lent(one) => self.ty(one),
     }
 }
 
@@ -595,6 +596,7 @@ fn Names.exposes(self, what: Str, ty: Type, generics: List<Generic>) {
                 self.exposes(what, part, generics)
             }
         }
+        .Lent(one) => self.exposes(what, one, generics),
     }
 }
 

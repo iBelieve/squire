@@ -143,6 +143,9 @@ fn Unknowns.or_default(self, ty: Ty) -> Ty {
 pub fn Unknowns.unify(self, a: Ty, b: Ty, at: Pos) -> Bool symmetric(a, b) {
     match (self.resolve(a), self.resolve(b)) {
         (.Var(n), .Var(m)) if n == m => true,
+        // What is lent must not look like what is given: it is only ever a function's result.
+        (.Lent(one), .Lent(other)) => self.unify(one, other, at),
+        (.Lent(_), _) | (_, .Lent(_)) => false,
         (.Var(n), ty) | (ty, .Var(n)) => self.solve(n, ty),
         (.List(one), .List(other)) => self.unify(one, other, at),
         (.Iter { item: one, eff }, .Iter { item: other, eff: other_eff }) =>
@@ -362,6 +365,8 @@ test "unknowns become what they are used as" {
     assert_eq(unified(known, own_part, .List(own_part)), "different")
     assert_eq(unified(known, .Tuple([INT, .Str]), .Tuple([INT])), "different")
     assert_eq(unified(known, .Tuple([own_part, .Str]), .Tuple([.Nil, own_part])), "different")
+    assert_eq(unified(known, .Lent(known.fresh()), .Lent(INT)), "lent Int")
+    assert_eq((unified(known, known.fresh(), .Lent(INT)), unified(known, INT, .Lent(INT))), ("different", "different"))
     known.settle()
     assert_eq(known.resolve(x), INT)
     let last = known.fresh()

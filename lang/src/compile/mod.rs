@@ -1257,6 +1257,7 @@ impl<'a> Compiler<'a> {
                 _ => unreachable!(),
             },
             Ty::Fn(..) => reference(self.fn_types(ty).0),
+            Ty::Lent(ty) => self.val(ty),
             Ty::Named(..) | Ty::Tuple(_) => match self.lower(ty) {
                 Lowered::Record { ty, .. } => reference(ty),
                 Lowered::Enum { base, .. } => reference(base),
@@ -1534,6 +1535,7 @@ fn names_stream(te: &TypeExpr) -> bool {
         TypeExpr::Named(name, args) => &**name == crate::check::STREAM || args.iter().any(names_stream),
         TypeExpr::Fn(params, ret, _) => params.iter().chain(ret.as_deref()).any(names_stream),
         TypeExpr::Tuple(parts) => parts.iter().any(names_stream),
+        TypeExpr::Lent(ty) => names_stream(ty),
     }
 }
 
@@ -1607,6 +1609,7 @@ pub fn concrete_in(ty: &Ty, args: &[Ty], effs: &[bool]) -> Ty {
             name.clone(),
             a.iter().map(|t| concrete_in(t, args, effs)).collect(),
         ),
+        Ty::Lent(inner) => Ty::lent(&concrete_in(inner, args, effs)),
         ty => ty.clone(),
     }
 }
@@ -1615,6 +1618,8 @@ pub fn concrete_in(ty: &Ty, args: &[Ty], effs: &[bool]) -> Ty {
 /// `actual`'s (concrete), noting which effect parameters suspend.
 fn bind_effects(pattern: &Ty, actual: &Ty, out: &mut [bool]) {
     match (pattern, actual) {
+        (Ty::Lent(a), b) => bind_effects(a, b, out),
+        (a, Ty::Lent(b)) => bind_effects(a, b, out),
         (Ty::List(a), Ty::List(b)) => bind_effects(a, b, out),
         (Ty::Iter(a, ae), Ty::Iter(b, be)) => {
             if let Eff::Params(ps) = ae
@@ -1661,6 +1666,7 @@ fn bind_effects(pattern: &Ty, actual: &Ty, out: &mut [bool]) {
 /// each parameter is.
 fn bind(pattern: &Ty, actual: &Ty, out: &mut [Option<Ty>]) {
     match (pattern, actual) {
+        (Ty::Lent(a), Ty::Lent(b)) => bind(a, b, out),
         (Ty::Param(i), ty) => {
             if let Some(slot) = out.get_mut(*i as usize)
                 && slot.is_none()
@@ -1668,6 +1674,8 @@ fn bind(pattern: &Ty, actual: &Ty, out: &mut [Option<Ty>]) {
                 *slot = Some(ty.clone());
             }
         }
+        (Ty::Lent(a), b) => bind(a, b, out),
+        (a, Ty::Lent(b)) => bind(a, b, out),
         (Ty::List(a), Ty::List(b)) => bind(a, b, out),
         (Ty::Iter(a, _), Ty::Iter(b, _)) => bind(a, b, out),
         (Ty::Tuple(a), Ty::Tuple(b)) => {

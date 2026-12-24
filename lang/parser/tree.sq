@@ -241,6 +241,8 @@ pub enum Type {
     /// `sync fn(Int) -> Str` if `is_sync`: one that cannot suspend.
     Fn { params: List<Type>, ret: Option<Type>, is_sync: Bool },
     Tuple(List<Type>),
+    /// `lent File`, which only a function's result can be.
+    Lent(Type),
 }
 
 /// An expression and where it is: for an operator where that is, for `x.f`

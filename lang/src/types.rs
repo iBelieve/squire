@@ -37,6 +37,10 @@ pub enum Ty {
     /// Parameters, result, and whether calling it can suspend the caller
     /// (see [`Eff`]).
     Fn(Rc<[Ty]>, Rc<Ty>, Eff),
+    /// `lent File`: what a function that lends what it gives has as its
+    /// result. The compiler also has it for values that are a loan, whose
+    /// drop ends a use of each resource in them.
+    Lent(Rc<Ty>),
     /// A record or enum, by name, with its type arguments:
     /// `Option<Int>`, `Contact`.
     Named(Rc<str>, Rc<[Ty]>),
@@ -269,9 +273,43 @@ impl Ty {
         Ty::Fn(params.into(), Rc::new(ret), eff)
     }
 
-    /// The type with every function's effect taken out (as never): what
-    /// it is as data, since a function value is the same whether it
-    /// suspends or not.
+    /// `ty`, lent. What is in it is too, so that says it no more.
+    pub fn lent(ty: &Ty) -> Ty {
+        Ty::Lent(Rc::new(ty.given()))
+    }
+
+    /// The type without what it says is lent.
+    pub fn given(&self) -> Ty {
+        match self {
+            Ty::Lent(ty) => ty.given(),
+            Ty::List(item) => Ty::list(item.given()),
+            Ty::Iter(item, eff) => Ty::iter_eff(item.given(), eff.clone()),
+            Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(Ty::given).collect()),
+            Ty::Fn(params, ret, eff) => Ty::Fn(
+                params.iter().map(Ty::given).collect(),
+                Rc::new(ret.given()),
+                eff.clone(),
+            ),
+            Ty::Named(name, args) => Ty::Named(name.clone(), args.iter().map(Ty::given).collect()),
+            ty => ty.clone(),
+        }
+    }
+
+    /// Whether something in the type is lent.
+    pub fn has_lent(&self) -> bool {
+        match self {
+            Ty::Lent(_) => true,
+            Ty::List(item) | Ty::Iter(item, _) => item.has_lent(),
+            Ty::Tuple(parts) | Ty::Named(_, parts) => parts.iter().any(Ty::has_lent),
+            Ty::Fn(params, ret, _) => ret.has_lent() || params.iter().any(Ty::has_lent),
+            _ => false,
+        }
+    }
+
+    /// The type with every function's effect taken out (as never), and
+    /// whatever says that it is lent: what it is as data, since a function
+    /// value is the same whether it suspends or not, and a value whether it
+    /// is lent.
     pub fn erased(&self) -> Ty {
         match self {
             Ty::List(item) => Ty::list(item.erased()),
@@ -279,6 +317,7 @@ impl Ty {
             Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(Ty::erased).collect()),
             Ty::Fn(params, ret, _) => Ty::func(params.iter().map(Ty::erased).collect(), ret.erased()),
             Ty::Named(name, args) => Ty::Named(name.clone(), args.iter().map(Ty::erased).collect()),
+            Ty::Lent(ty) => ty.erased(),
             ty => ty.clone(),
         }
     }
@@ -307,7 +346,7 @@ impl Ty {
     pub fn has_vars(&self) -> bool {
         match self {
             Ty::Var(_) => true,
-            Ty::List(item) => item.has_vars(),
+            Ty::List(item) | Ty::Lent(item) => item.has_vars(),
             Ty::Iter(item, _) => item.has_vars(),
             Ty::Tuple(parts) => parts.iter().any(Ty::has_vars),
             Ty::Fn(params, ret, _) => ret.has_vars() || params.iter().any(Ty::has_vars),
@@ -320,7 +359,7 @@ impl Ty {
     pub fn has_param(&self, i: u32) -> bool {
         match self {
             Ty::Param(p) => *p == i,
-            Ty::List(item) | Ty::Iter(item, _) => item.has_param(i),
+            Ty::List(item) | Ty::Iter(item, _) | Ty::Lent(item) => item.has_param(i),
             Ty::Tuple(parts) | Ty::Named(_, parts) => parts.iter().any(|p| p.has_param(i)),
             Ty::Fn(params, ret, _) => ret.has_param(i) || params.iter().any(|p| p.has_param(i)),
             _ => false,
@@ -330,7 +369,7 @@ impl Ty {
     /// Whether the type mentions the record or enum `name`.
     pub fn mentions(&self, name: &str) -> bool {
         match self {
-            Ty::List(item) => item.mentions(name),
+            Ty::List(item) | Ty::Lent(item) => item.mentions(name),
             Ty::Iter(item, _) => item.mentions(name),
             Ty::Tuple(parts) => parts.iter().any(|p| p.mentions(name)),
             Ty::Fn(params, ret, _) => ret.mentions(name) || params.iter().any(|p| p.mentions(name)),
@@ -372,6 +411,7 @@ impl fmt::Display for Show<'_> {
             Ty::Writer => f.write_str("Writer"),
             Ty::List(item) => write!(f, "List<{}>", show(item)),
             Ty::Iter(item, _) => write!(f, "Iter<{}>", show(item)),
+            Ty::Lent(ty) => write!(f, "lent {}", show(ty)),
             Ty::Tuple(parts) => {
                 f.write_str("(")?;
                 for (i, part) in parts.iter().enumerate() {

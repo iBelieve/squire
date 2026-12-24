@@ -38,6 +38,9 @@ pub class Local {
     /// Whether it is a parameter that borrows a resource for the call: it can be
     /// used and lent on, but not kept, given back or given away.
     var is_lent: Bool,
+    /// If it is lent, by what: the places that are, or hold, what it names. None of them is the
+    /// function's for a parameter: the caller's.
+    var lent_from: Option<List<Place>>,
     /// Whether code reads it: a local nothing reads is an error.
     var is_used: Bool,
     /// Whether code changes it (assigns it, or changes the list or Bytes in it):
@@ -80,6 +83,7 @@ pub fn Local.new(ty: Ty, kind: Kind, at: Pos) -> Local {
         kind,
         at,
         is_lent: false,
+        lent_from: None,
         is_used: false,
         is_changed: false,
         is_owned: false,
@@ -157,6 +161,8 @@ pub class FnContext {
     /// What it gives, or, if it writes a Stream, what its code ends with: a
     /// Result, whose Err ends the Stream.
     ret: Ty,
+    /// Whether that is lent.
+    lends: Bool,
     /// The node of its effect: what it calls that suspends reaches it.
     own_node: Int,
     /// How many loops the code being checked is in.

@@ -1592,6 +1592,11 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 f.emit(I::Call(out));
             }
             Ty::Nil | Ty::Var(_) | Ty::Param(_) => put(c, f, "nil"),
+            Ty::Lent(ty) => {
+                let write = write(c, ty)?;
+                f.emit(I::LocalGet(0));
+                f.emit(I::Call(write));
+            }
             Ty::Iter(..) => return Err("an Iter cannot print".into()),
             Ty::Writer => put(c, f, "Writer"),
             Ty::Fn(..) => {

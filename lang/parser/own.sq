@@ -3,6 +3,7 @@
 use @/checker/Checker
 use @/lexer/Pos
 use @/lists_handed/{Dest, Snapshots}
+use @/loans/LentPlace
 use @/places/{ITEM, Place}
 use @/scope/{Lender, Move, Moves}
 use @/tree/Expr
@@ -84,8 +85,9 @@ pub fn Checker.consume_to(self, dest: Dest, expr: Expr, ty: Ty) -> Result<Nil, S
         return Err("this function uses {lent}, a list lent to the function around it, so it cannot be kept: copy the list first (let copy = list({lent})) and use the copy in it")
     }
     if self.is_affine(ty) {
-        return self.consume_resource(expr)
+        return if self.moves_loan(expr, ty, through: dest == .Through)? { Ok(nil) } else { self.consume_resource(expr, ty) }
     }
+    self.may_keep_loan(expr, ty)
     self.may_have_moved(expr, ty)
     // A lent variable of a type not known yet may turn out to be a resource: it is
     // checked again once the statement is done.
@@ -104,7 +106,7 @@ pub record LentMove { ty: Ty, name: Str, at: Pos, lender: Option<Lender> }
 
 pub fn lent_error(name: Str) -> Str { "{name} is lent to this function, which cannot keep it or give it away: take it with own {name}" }
 
-fn Checker.consume_resource(self, expr: Expr) -> Result<Nil, Str> {
+fn Checker.consume_resource(self, expr: Expr, ty: Ty) -> Result<Nil, Str> {
     if let Some(name) = expr.variable() {
         let Some((depth, local)) = self.local(name) else {
             return Err("{name} is a global, which the session keeps: lend it to functions, or define it again to drop it")
@@ -112,7 +114,7 @@ fn Checker.consume_resource(self, expr: Expr) -> Result<Nil, Str> {
         if local.is_lent {
             return Err(lent_error(name))
         }
-        self.not_lent_place(expr.place(), "moved")?
+        self.not_lent_place(expr.place(), ty, "moved")?
         self.move_local(depth, name)
         return Ok(nil)
     }
@@ -157,7 +159,7 @@ pub fn Checker.may_have_moved(self, expr: Expr, ty: Ty) {
 /// The type of the place `expr`, if it is a record or a tuple that the code being
 /// checked owns: a local not lent to it, or a field of one that is records all the
 /// way.
-fn Checker.owned_record(self, expr: Expr) -> Option<Ty> {
+pub fn Checker.owned_record(self, expr: Expr) -> Option<Ty> {
     let ty = match (expr.variable(), expr.kind) {
         (Some(name), _) => {
             let (_, local) = self.local(name)?
@@ -203,12 +205,12 @@ fn Checker.lent_to_one(self, expr: Expr) -> Option<Str> {
 
 // Lending.
 
-/// Fail if the place (or one inside it, or around it) is lent to the match arm being
-/// checked: what the arm names would change under it.
-pub fn Checker.not_lent_place(self, place: Option<Place>, how: Str) -> Result<Nil, Str> {
+/// Fail if the place, which is of the type `ty`, (or one inside it, or around it) is lent to
+/// the code being checked, like a match's arm: what that names would change under it.
+pub fn Checker.not_lent_place(self, place: Option<Place>, ty: Ty, how: Str) -> Result<Nil, Str> {
     let Some(changed) = place else { return Ok(nil) }
-    match self.lent_places.iter().find(fn(lent) { lent.0.overlaps(changed) }) {
-        Some((lent, to)) => Err("{lent.shown()} is lent to {to}, so it cannot be {how} in it"),
+    match self.lent_places.iter().find(fn(lent) { lent.place.overlaps(changed) && (!lent.by_call || self.is_affine(ty)) }) {
+        Some(lent) => Err(lent.problem(changed, how)),
         None => Ok(nil),
     }
 }
@@ -216,24 +218,28 @@ pub fn Checker.not_lent_place(self, place: Option<Place>, how: Str) -> Result<Ni
 /// Fail if a call of `f` is lent one resource twice (or one and a resource inside
 /// it): through either, it could change or take what the other still uses.
 pub fn Checker.lent_once(self, f: Str, args: List<Expr>, params: List<Ty>) -> Result<Nil, Str> {
-    var places: List<Place> = []
-    for (arg, param) in args.iter().zip(params) {
+    // Each with which argument it is, or is lent to.
+    var places: List<(Int, Place)> = []
+    for (i, (arg, param)) in args.iter().zip(params).enumerate() {
         if self.is_affine(param) {
-            if let Some(place) = arg.place() {
-                places.push(place)
+            for place in arg.lent_places().unwrap_or([]) {
+                places.push((i, place))
             }
         }
     }
     // Nor what holds a place lent to the match arm being checked: the call could
-    // change that place under the arm.
-    for place in places {
-        let is_in = fn(lent: (Place, Str)) { place.fields.len() < lent.0.fields.len() && place.overlaps(lent.0) }
-        if let Some((lent, to)) = self.lent_places.iter().find(is_in) {
-            return Err("{lent.shown()} is lent to {to}, so {place.shown()} cannot be passed to {f} in it")
+    // change that place under the arm. What a call lent could be anywhere in its place.
+    for (_, place) in places {
+        let is_in = fn(lent: LentPlace) {
+            let (inside, own_fields) = (lent.place.fields.len(), place.fields.len())
+            place.overlaps(lent.place) && (own_fields < inside || (own_fields == inside && lent.by_call))
+        }
+        if let Some(lent) = self.lent_places.iter().find(is_in) {
+            return Err(lent.problem(place, "passed to {f}"))
         }
     }
-    for (i, place) in places.iter().enumerate() {
-        if let Some(other) = places.iter().skip(i + 1).find(fn(p) { place.overlaps(p) }) {
+    for (i, (arg, place)) in places.iter().enumerate() {
+        if let Some((_, other)) = places.iter().skip(i + 1).find(fn(p) { p.0 != arg && place.overlaps(p.1) }) {
             let outer = if place.fields.len() <= other.fields.len() { place } else { other }
             return Err("{outer.shown()} is passed to {f} twice: a resource is lent to one parameter at a time")
         }
@@ -507,7 +513,10 @@ pub fn Checker.list_changes(self, name: Str, target: Expr, args: List<Expr>, typ
     if self.is_affine(types[0]) {
         self.not_global_list(target)?
     }
-    self.not_lent_place(target.place(), "changed")?
+    if target.note.lent_from is Some(_) && self.is_affine(types[0]) {
+        return Err("this list is lent, so it cannot change here")
+    }
+    self.not_lent_place(target.place(), types[0], "changed")?
     self.not_walked(target)?
     if let Some(i) = item {
         self.consume_to(.Change, args[i - 1], types[i])?

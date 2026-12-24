@@ -3,9 +3,10 @@
 use @/checker/{Checker, LOOP_ITER}
 use @/define/STREAM
 use @/lists_handed/{NO_SNAPSHOTS, Snapshots}
+use @/loans/LentPlace
 use @/notes/Note
 use @/own/{LoopMoves, collection}
-use @/places/{ITEM, Place}
+use @/places/{ITEM, Place, last_value}
 use @/scope/{Local, Moves}
 use @/tree/{Arm, CaseName, Expr, ExprKind, Form, Name, Pattern, Stmt}
 use @/types/{INT, Ty}
@@ -138,6 +139,7 @@ pub fn Checker.if_type(self, cond: Expr, then: List<Stmt>, otherwise: Option<Exp
     if !self.unify(both[0], both[1]) {
         return Err("the branches of this if give different types, {self.shown(both[0])} and {self.shown(both[1])}: end both with the same type")
     }
+    self.alike_lent([last_value(then), match otherwise { Some(other) => other.tail(), None => None }], both[0])?
     Ok(both[0])
 }
 
@@ -185,18 +187,19 @@ pub fn Checker.match_type(self, subject: Expr, arms: List<Arm>, form: Form, want
         for ((depth, name), moved) in guards.all.iter() {
             self.moved.add(depth, name, moved)
         }
-        let lent = self.start_match(arm.pattern, arm.at, subject, looked, form.lends_to())?
+        self.start_match(arm.pattern, arm.at, looked, form.lends_to())?
         if let Some(guard) = arm.guard {
             self.guard(guard, looked.is_lent)?
             let _ = self.know(known_after(guard).holds)
             guards = self.moved.copy()
         }
         types.push(self.arm_type(arm.body, form, wanted)?)
-        self.end_match(lent)
+        self.end_match(looked)
         let _ = self.end_branch(all)
     }
     self.end_branches(all)
     let result = self.same_arms(arms, types, form)?
+    self.alike_lent(arms.iter().map(fn(arm) { arm.body.tail() }).to_list(), result)?
     self.fits_all(arms, looked.ty, form)?
     Ok(result)
 }
@@ -340,9 +343,9 @@ pub fn Checker.while_let_type(self, pattern: Pattern, at: Pos, value: Expr, body
     let _ = self.heads.pop()
     self.loops.push(this)
     self.loop_can_end()
-    let lent = self.start_match(pattern, at, value, looked, "this while let")?
+    self.start_match(pattern, at, looked, "this while let")?
     self.loop_block(body)?
-    self.end_match(lent)
+    self.end_match(looked)
     if self.missing([pattern], looked.ty) == None {
         self.at = at
         return Err("this pattern fits every {self.shown(looked.ty)}, so the while let would never end: use while true, with a let in it")
@@ -364,7 +367,7 @@ pub fn Checker.for_type(self, name: Str, items: Expr, body: List<Stmt>, note: No
     // A list of resources lends each to the body, and stays put while it does; a list made
     // just for the loop ends after it. An Iter gives the body each item, for good.
     let is_lent = is_list && self.is_affine(item)
-    let place = if is_lent { walks.place() } else { None }
+    let lent = if is_lent { self.looped_over(walks) } else { [] }
     // Any other list is walked where it is: the body cannot change it (a list of resources
     // cannot change while lent).
     let walked = if is_list { if is_lent { None } else { self.walked_place(walks) } } else { self.walked_by_iter(walks, ty) }
@@ -381,6 +384,9 @@ pub fn Checker.for_type(self, name: Str, items: Expr, body: List<Stmt>, note: No
     let local = Local.new(item, .Let, self.at)
     local.is_lent = is_lent
     local.lender = lender
+    if lent.len() > 0 || (is_lent && walks.note.lent_from is Some(_)) {
+        local.lent_from = Some(lent.iter().map(fn(one) { one.place }).to_list())
+    }
     if let (true, Some(walked_at)) = (has_lists, walks.place()) {
         local.item_of = Some(walked_at.under(ITEM))
     }
@@ -389,8 +395,8 @@ pub fn Checker.for_type(self, name: Str, items: Expr, body: List<Stmt>, note: No
     }
     self.loops.push(self.new_loop())
     self.loop_can_end()
-    if let Some(of) = place {
-        self.lent_places.push((of.under(ITEM), "this loop"))
+    for one in lent {
+        self.lent_places.push(one)
     }
     if let Some(one) = walked {
         self.walked.push(one)
@@ -402,11 +408,21 @@ pub fn Checker.for_type(self, name: Str, items: Expr, body: List<Stmt>, note: No
     if walked is Some(_) {
         let _ = self.walked.pop()
     }
-    if place is Some(_) {
+    for _ in lent {
         let _ = self.lent_places.pop()
     }
     self.end_loop()?
     Ok(.Nil)
+}
+
+/// What a loop over `items`, a list of resources, lends its body.
+fn Checker.looped_over(self, items: Expr) -> List<LentPlace> {
+    let new = fn(place: Place, by_call: Bool) { LentPlace { place, to: "this loop", by_call, by_let: false } }
+    match (items.note.lent_from, items.place()) {
+        (Some(from), _) => from.iter().map(fn(place) { new(place, true) }).to_list(),
+        (None, Some(place)) => [new(place.under(ITEM), false)],
+        (None, None) => [],
+    }
 }
 
 /// The list that the Iter that `items` makes walks, if that is known.

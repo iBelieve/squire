@@ -38,6 +38,11 @@ pub struct Note {
     /// Whether it is the list of a `let` name that never goes on to
     /// anything that keeps it (other than a call the name is lent to).
     pub only_read: bool,
+    /// Whether the resources in its value, if it holds any, are lent: the
+    /// value counts as a use of each, which dropping it ends.
+    pub lent: bool,
+    /// Whether it only names what is lent so: taking it adds the use.
+    pub borrows: bool,
 }
 
 /// How much of a second name for a list an expression is. Two names
@@ -1206,6 +1211,8 @@ pub enum TypeExpr {
     Fn(Vec<TypeExpr>, Option<Box<TypeExpr>>, IsSync),
     /// `(Int, Str)`.
     Tuple(Vec<TypeExpr>),
+    /// `lent File`: a function's result.
+    Lent(Box<TypeExpr>),
 }
 
 impl Pattern {

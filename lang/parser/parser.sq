@@ -205,6 +205,7 @@ pub fn same_type(a: Option<Type>, b: Option<Type>) -> Bool symmetric(a, b) {
         (Some(.Named { name, args }), Some(.Named { name: other, args: others })) => name.means == other.means && same_types(args, others),
         (Some(.Fn { params, ret, .. }), Some(.Fn { params: others, ret: other, .. })) => same_types(params, others) && same_type(ret, other),
         (Some(.Tuple(items)), Some(.Tuple(others))) => same_types(items, others),
+        (Some(.Lent(one)), Some(.Lent(other))) => same_type(Some(one), Some(other)),
         _ => false,
     }
 }
@@ -1685,9 +1686,18 @@ fn Parser.type_args(self) -> Result<List<Type>, SyntaxError> {
     Ok(args)
 }
 
-/// `-> type`, if there.
+/// `-> type` or `-> lent type`, if there.
 fn Parser.ret(self) -> Result<Option<Type>, SyntaxError> {
-    if self.eat(.Arrow) { Ok(Some(self.ty()?)) } else { Ok(None) }
+    if !self.eat(.Arrow) {
+        return Ok(None)
+    }
+    // A word only here, like `sync`.
+    let is_lent = self.is_word("lent")
+    if is_lent {
+        self.at += 1
+    }
+    let ty = self.ty()?
+    Ok(Some(if is_lent { .Lent(ty) } else { ty }))
 }
 
 /// `before`, and the type parameters `<T, U: Show + Eq>`, if there.

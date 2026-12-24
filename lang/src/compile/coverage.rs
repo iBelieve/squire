@@ -75,6 +75,7 @@ pub fn kind(checker: &Checker, ty: &Ty) -> String {
             },
             None => format!("unknown type {name}"),
         },
+        Ty::Lent(ty) => format!("lent {}", kind(checker, ty)),
         Ty::Var(_) | Ty::Param(_) => "unknown".into(),
     }
 }
