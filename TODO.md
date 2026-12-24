@@ -41,7 +41,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 - Read and write a part of a file. It is all or nothing now, so changing one byte of a large file saves all of it again. `sftp` needs it too, to read a file over 1 MiB out of order or change a part of it.
 - Save the contents of large files without the journal. They go to the disk twice now, but nothing uses them before the last step, so only that has to be in it.
-- Run components larger than 1 MiB from the disk. The shell reads them whole, because the launcher takes a component as Bytes.
+- Run components larger than 4 MiB from the disk. The kernel's compiler has memory for about that much code, and the shell reads them whole, because the launcher takes a component as Bytes.
 - Erase files in the trash early when the disk is full. Until their 30 days are over, deleting files does not free any space, unless not even a block is left.
 - Keep files in the trash when the clock is wrong for a while. If it was behind when a file was deleted, or is ahead later, the file looks older than 30 days and is erased.
 - Let a stream of an old version finish when a save drops that version meanwhile. It ends with an error now.
@@ -72,7 +72,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Virtual tables, and tables with generated columns.
 - The functions for dates, JSON and windows, and `printf` and `random`.
 - Text in UTF-16. Such databases are refused.
-- Read a value larger than 1 MiB, the most that Bytes can hold.
+- Read a value larger than 4 MiB. An app has 64 MiB of memory for all its values, and a function of a value can need several times its size.
 - Sort, group, and tell apart for `DISTINCT` or `UNION`, more rows than fit in 16 MiB of memory: about 50,000 small ones. The rows of a query that is read more than once have to fit there too. More is an error, unless a `LIMIT` leaves few.
 - Allow expressions of 1000 levels, as SQLite does. It is 200 now.
 - Text that is not UTF-8, which SQLite lets through. It gives an error, because the language's Str cannot hold it.
@@ -156,6 +156,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
 - Use `repeat`, and `use` lists over several lines, in `lang/parser`.
 - Make a new seed (`tools/seed.sh`) once Maps with bounded searches are on master. The compiler's own Maps, compiled into `lang/parser/seed.wasm`, still slow down with keys picked to have one hash.
+- Let a Map hold more than 600,000 keys. Its table and its tree number them with 20 bits.
+- Send the compiler's tokens and trees as one list, not in parts (`PART` in `lang/parser/wire.sq`), and take source files over 1 MiB (`LONGEST` in `lang/src/front.rs`), once the seed is made by a compiler whose lists can be longer than 1,048,576 items.
 - Use types as keys of Maps and Sets in `lang/parser`, once the seed is made from a parser that lets keys hold lists, and remove `Ty.unique`, which makes text of them.
 - Let code change a Set or a list of a field through a name of its own. The checker in `lang/parser` writes the whole path.
 - Let a `provide` block take a class or a resource from a module, not only records and enums, so that a service's handles and their functions can be in files of their own.
@@ -165,7 +167,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Make a Float of its 8 bytes. `lib/sqlite` works it out with arithmetic.
 - Let an object of a class be a key of a Map or an item of a Set. An `impl Eq` says when two are equal, but nothing gives them a hash that agrees with it.
 - Number the cases of an enum that has some holding values. `side.index()` and `Side.cases()` need all of them to hold nothing.
-- Order enums (Options too) and lists with `<`, and sort by them.
 - Give NaN one place in `sort`. Now it is first or last by its sign, and which sign `0.0 / 0.0` has depends on the CPU.
 - Let a trait require another, so that its default methods can use `==` on `Self`.
 - Let trait methods suspend, and take or make an `Iter`.
@@ -196,7 +197,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Make reading and writing a list's items cheaper. Each time, Wasmtime works out how big the whole array is, with three checks for overflow. That needs a patch in our fork.
 - Let the interpreter pass Streams between components. Only compiled ones can.
 - Let a Stream between components hold any type, not only bytes, and end with any error, not only a Str or none. Records and resources need a patch to Wasmtime.
-- Drop resources that a component's globals and fields replaced while a Stream it gave away is open. They wait for the oldest such Stream to end, so a service with one endless Stream keeps them all.
+- Drop what a global held as soon as it gets a new value. Now a resource waits for the call that replaced it to end, so a call that never ends keeps them all. A field's old value drops at once. The REPL has to keep it until its input is done, to put it back if that fails.
+- Wait with giving a resource away to another component until nothing uses it. When one task passes on a handle that another uses in a call, the component model ends the program.
 - Fix more errors with `squire fix`: a `let` that has to be a `var`, a match that misses cases, a function that nothing calls, and a dropped value of one of the program's own functions, once it knows which of them are pure. It leaves those with a choice in them (copy a list or take it with `own`, pass on a dropped `Result` with `?`) to whoever wrote the code.
 - Say why a variable of a `fake` cannot use a top-level `let` of the file: it is set before them, since they can call the fake. The error only says that the `let` is not defined, or has no value yet.
 - Give `U8x16` more to do, each once some code needs it: writing 16 bytes into Bytes, arithmetic, picking bytes by a table, comparing with another `U8x16`, and wider parts such as four U32s. Checksums, ciphers and drawing need those. It only searches now.

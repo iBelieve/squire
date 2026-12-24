@@ -902,7 +902,8 @@ static CODES: &[Code] = &[
         name: "loop-walk",
         title: "a list changed while a loop walks it",
         explain: "A loop walks a list where it is, so the loop's body cannot change that list. Collect the\n\
-                  changes in another list and apply them after the loop.",
+                  changes in another list and apply them after the loop. Another task can change the list\n\
+                  while the loop waits: the loop goes on with the items as they were.",
         patterns: &[
             "cannot change inside a loop that walks it",
             "cannot change while a loop walks it",
@@ -925,6 +926,8 @@ static CODES: &[Code] = &[
             "a tuple's parts do not change",
             "is a function: redefine it with fn",
             "cannot assign into",
+            "changes a variable, a field or an item of a list",
+            "changes no value of a Map",
         ],
     },
     Code {
@@ -1024,6 +1027,7 @@ static CODES: &[Code] = &[
                   for f in files.iter().filter(fn(f) { f.is_open() }) { print(f.name) }",
         patterns: &[
             "is lent to",
+            "is being given a value, so",
             "a resource is lent to one parameter at a time",
             "which cannot keep it or give it away",
             "only lends them",
@@ -1158,9 +1162,12 @@ static CODES: &[Code] = &[
         title: "a type that cannot be compared, ordered or used as a key",
         explain: "Eq (a == b), Hash (a Map's keys, a Set's items) and Ord (a < b, sort) are built in. A type\n\
                   has Eq or Hash when everything it holds does, so the two always agree. Functions have\n\
-                  neither, and Floats, classes, Maps and Sets are no keys. Integers,\n\
-                  Floats, Chars and Strs have Ord, and so do tuples and records of them: the first part or field\n\
-                  that differs decides. For a Bool, say which comes first: x.sort_true_first() or x.sort_false_first().\n\
+                  neither, and Floats, classes, Maps and Sets are no keys. Integers, Floats, Chars, Strs and\n\
+                  Bytes have Ord, and so do lists, tuples, records and Options of them: the first item, part\n\
+                  or field that differs decides (a list that ends there is first), and None comes before\n\
+                  Some. The cases of an enum go in the order they are declared, if none of them holds a\n\
+                  value: for other enums, sort by a key that says what comes first. For a Bool, say which\n\
+                  comes first: x.sort_true_first() or x.sort_false_first().\n\
                   A generic function asks for the one it uses.\n\n\
                   fn same<T: Eq>(a: T, b: T) -> Bool { a == b }\n\n\
                   Only a class says itself when two are equal, by looking at them (a === b asks whether\n\

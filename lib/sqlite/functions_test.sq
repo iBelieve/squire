@@ -12,15 +12,16 @@ test "parts of text" {
     assert_eq(call("substr", [.Blob(bytes("abc")), .Integer(2)]), Ok(.Blob(bytes("bc"))))
     assert_eq(call("substr", [.Text("abc"), .Integer(LEAST), .Integer(MOST)]), Ok(.Text("ab")))
     assert_eq(call("trim", [.Text("xaxbx"), .Text("xy")]), Ok(.Text("axb")))
+    assert_eq(call("trim", [.Text("éaxéé"), .Text("é")]), Ok(.Text("ax")))
     assert_eq(call("instr", [.Text("æb"), .Text("b")]), Ok(.Integer(2)))
     assert_eq(call("instr", [.Blob(bytes("æ")), .Blob(bytes([u8(0xa6)]))]), Ok(.Integer(2)))
 }
 
 test "text that would be too big is an error" {
-    let big = Value.Text(bytes(1_000_000).utf8().ok_or("not text")?)
+    let big = Value.Text(bytes(MAX_SIZE - 10).utf8().ok_or("not text")?)
     assert(call("concat", [big, big]) is Err(_), "concat")
     assert(call("hex", [big]) is Err(_), "hex")
-    var letters = bytes(1000)
+    var letters = bytes(2000)
     for i in 0..letters.len() {
         letters[i] = 'a'
     }

@@ -126,8 +126,8 @@ error: assert: cannot repeat a list -1 times
 ---
 error: assert: cannot repeat a list -2 times
 ---
-error: lists can hold at most 1048576 items
+error: assert: lists can hold at most 268435456 items
 ---
-error: lists can hold at most 1048576 items
+error: assert: lists can hold at most 268435456 items
 ---
 1048576

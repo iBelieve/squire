@@ -27,6 +27,13 @@ const MAX_LINE = 4000
 // How long to wait for a program's next line, in nanoseconds.
 const MAX_WAIT = u64(1_000_000_000)
 
+// The largest component to start, in bytes. The kernel's compiler has memory
+// for about this much code.
+const MAX_COMPONENT = 4 * 1024 * 1024
+
+// How much of a component is given to the store at once, to save.
+const PART = 256 * 1024
+
 /// A program that `run` started, whose console the shell has.
 pub resource Program {
     instance: Instance,
@@ -43,7 +50,7 @@ pub record End {
 /// Start the component in a file, and its `run`: the program, and the line to
 /// print.
 pub fn run(place: Place, args: List<Str>) -> Result<(Program, Str), Str> {
-    let (instance, name, line) = start(place, args, true)?
+    let (instance, name, line) = (await start(place, args, true))?
     instance.spawn(argv(name, args))?
     Ok((Program { instance: instance, name: name, is_interrupted: false }, line))
 }
@@ -90,7 +97,7 @@ fn end_of(name: Str, end: Result<Nil, Str>, is_interrupted: Bool) -> End {
 /// Start the component in a file, and leave its `run` in the background. It
 /// needs no handle to go on.
 pub fn spawn(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
-    let (instance, name, line) = start(place, args, false)?
+    let (instance, name, line) = (await start(place, args, false))?
     instance.spawn(argv(name, args))?
     // What it prints goes to the console: say there whose it is.
     print("spawned {name}")
@@ -105,7 +112,7 @@ fn start(place: Place, args: List<Str>, is_captured: Bool) -> Result<(Instance, 
         return Err("give it a component's file")
     }
     let file = place.open_file(args[0], false)?
-    let wasm = file.read_all()?
+    let wasm = (await read_component(file))?
     let before = Clock.now()
     let file_name = name_of(file, args[0])
     let component = Component.compile(file_name, wasm)?
@@ -114,6 +121,18 @@ fn start(place: Place, args: List<Str>, is_captured: Bool) -> Result<(Instance, 
     let instance = Instance.start(name, component, links, is_captured)?
     let given = if links.len() == 0 { "no links" } else { links.iter().map(fn(l) { short(l) }).to_list().join(", ") }
     Ok((instance, name, "started {name} in {ms_since(before)} ms ({given})"))
+}
+
+// All of a component's file, which comes in parts.
+fn read_component(file: File) -> Result<Bytes, Str> {
+    var wasm = bytes(0)
+    for await part? in (await file.read())? {
+        if wasm.len() + part.len() > MAX_COMPONENT {
+            return Err("a component can be at most {MAX_COMPONENT / 1024 / 1024} MiB")
+        }
+        wasm.push_bytes(part)
+    }
+    Ok(wasm)
 }
 
 // The arguments of the instance `name`'s `run`: its name, then what follows
@@ -164,14 +183,24 @@ pub fn build(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     match place.open_file(source, false)?.read_all()?.utf8() {
         Some(text) => {
             let before = Clock.now()
-            let wasm = Compiler.build(text)?
+            var wasm = Compiler.build(text)?
             let ms = ms_since(before)
             let file = place.open_file(out, true)?
-            let version = file.write_all(wasm)?
             let kib = (wasm.len() + 1023) / 1024
+            let version = (await file.write(parts(wasm)))?
             Ok(["built {name_of(file, out)} version {version} ({kib} KiB) in {ms} ms: run {out} runs it"])
         }
         None => Err("{source} is not UTF-8 text"),
+    }
+}
+
+// `data` in the parts it is saved in: the store takes at most 1 MiB at once.
+fn parts(own data: Bytes) -> Stream<Bytes, Str> {
+    var at = 0
+    while at < data.len() {
+        let end = min(at + PART, data.len())
+        yield data[at..end]
+        at = end
     }
 }
 

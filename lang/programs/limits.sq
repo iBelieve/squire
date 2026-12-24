@@ -1,0 +1,110 @@
+// What a string, Bytes and a list can hold at most: `interp::MAX_LEN`. These
+// take much memory, so they are apart from the other programs.
+// `lists_hold_so_much_and_no_more` has what would take the interpreter too much.
+//
+// Too long, with the string itself short enough.
+let b = StrBuilder()
+let s = bytes(134217720).utf8().expect("zeros")
+b.push("{s}{s}")
+print(b.byte_len())
+b.push("{12345678}{12345678}")
+print(b.byte_len())
+b.push("{true}")
+---
+// The string itself too long.
+let b = StrBuilder()
+let s = bytes(134217720).utf8().expect("zeros")
+b.push("a")
+b.push("{s}{s}{12345678}{12345678}{1}")
+---
+let s = bytes(134217720).utf8().expect("zeros")
+print("{s}{s}{12345678}{12345678}".byte_len())
+print("{s}{s}{12345678}{12345678}{1}".byte_len())
+---
+let b = StrBuilder()
+let s = bytes(268435456).utf8().expect("zeros")
+b.push(s.byte_slice(start: 0, end: 268435455))
+b.push("é")
+---
+var b = bytes(268435450)
+b.push_bytes(bytes(7))
+---
+// Too long halfway: what comes after does not run.
+let s = bytes(134217728).utf8().expect("zeros")
+fn f() -> Int { print("not reached"); 1 }
+print("{s}{s}".byte_len())
+print("{s}{s}{s}{f()}")
+---
+// The same with a number, whose length only making it tells.
+let s = bytes(134217728).utf8().expect("zeros")
+fn f(n: Int) -> Int { print("ran {n}"); n }
+let n = 123456
+print("{n}{s}{s.byte_slice(start: 6, end: 134217728)}{f(1)}".byte_len() - 268435457)
+---
+let s = bytes(134217728).utf8().expect("zeros")
+fn f(n: Int) -> Int { print("ran {n}"); n }
+let n = 1234567
+let b = StrBuilder()
+b.push("{n}{s}{s.byte_slice(start: 6, end: 134217728)}{f(2)}")
+---
+// A piece that is such a string counts once it is whole.
+let s = bytes(134217728).utf8().expect("zeros")
+fn f() -> Int { print("runs"); 1 }
+print("{s}{"{s}{s}{f()}"}")
+---
+// Too long for a function that does something else first.
+let s = bytes(134217728).utf8().expect("zeros")
+fn add(out: StrBuilder, t: Str) { print("not reached"); out.push(t) }
+add(StrBuilder(), "{s}{s}{s}")
+---
+let s = bytes(134217728).utf8().expect("zeros")
+fn maybe(out: StrBuilder, t: Str, on: Bool) { if on { out.push(t) } }
+maybe(StrBuilder(), "{s}{s}", false)
+print("fits")
+maybe(StrBuilder(), "{s}{s}!", false)
+print("not reached")
+---
+// Too long before the next argument runs.
+let s = bytes(134217728).utf8().expect("zeros")
+fn f() -> Int { print("not reached"); 1 }
+fn put(out: StrBuilder, t: Str, n: Int) { out.push(t); out.push("{n}") }
+put(StrBuilder(), "{s}{s}{s}", f())
+---
+var full = bytes(268435455)
+full.push_bytes(bytes(2))
+---
+print(bytes(300000000))
+---
+var big = bytes(268435456)
+big.push(1)
+---
+print(bytes(140000000) + bytes(140000000))
+---
+print(bytes(140000000).hex())
+---
+var b = bytes(268435455)
+b.push_str("ab")
+---
+print(list(0..268435457))
+---
+// 16 strings of 256 MiB: their lengths do not fit in 32 bits together.
+let s = bytes(268435456).utf8().expect("zeros")
+print("{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}")
+---
+// The same with strings that a function has, which nothing else can change,
+// and pushed.
+fn all(s: Str) -> Str { "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}" }
+all(bytes(268435456).utf8().expect("zeros"))
+---
+fn add(b: StrBuilder, s: Str) { b.push("{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}") }
+add(StrBuilder(), bytes(268435456).utf8().expect("zeros"))
+---
+print(bytes(1000000).hex().byte_len())
+---
+// Quoting a long string goes in parts, which end between characters.
+let long = [["a\"é\n€\u{1}😀"].repeat(1000).join("")]
+print(long)
+---
+// More than an app's memory would be if it were seven times the length.
+let big = [["x"].repeat(2000000).join("012345678")]
+print("{big}".byte_len())

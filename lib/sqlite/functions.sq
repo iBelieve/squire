@@ -323,16 +323,27 @@ fn substr(values: List<Value>) -> Result<Value, Str> {
 /// `s` without the characters of `removed` at its start, its end or both.
 fn trim(s: Str, removed: Str, start: Bool, end: Bool) -> Str {
     let gone = Set.from(seen(removed).chars())
-    let chars = list(s)
     var from = 0
-    var to = chars.len()
-    while start && from < to && gone.contains(chars[from]) {
-        from += 1
+    var to = s.byte_len()
+    while start && from < to {
+        let c = s.char_at_byte(from)
+        if !gone.contains(c) {
+            break
+        }
+        from += c.len_utf8()
     }
-    while end && to > from && gone.contains(chars[to - 1]) {
-        to -= 1
+    while end && to > from {
+        // The last character starts at the last byte that goes on no other.
+        var last = to - 1
+        while s.byte_at(last) & 0xc0 == 0x80 {
+            last -= 1
+        }
+        if !gone.contains(s.char_at_byte(last)) {
+            break
+        }
+        to = last
     }
-    s.substring(start: from, end: to)
+    s.byte_slice(start: from, end: to)
 }
 
 /// `s` with `to` in place of each `from`.
@@ -340,10 +351,11 @@ fn replaced(s: Str, from: Str, to: Str) -> Result<Value, Str> {
     if from == "" {
         return Ok(.Text(s))
     }
-    let parts = s.split(from)
-    let size = s.byte_len() + (parts.len() - 1) * (to.byte_len() - from.byte_len())
-    if size > MAX_SIZE {
-        return too_big()
+    var size = s.byte_len()
+    var at = 0
+    while let Some(found) = s.byte_find_from(from, at) {
+        size += to.byte_len() - from.byte_len()
+        at = found + from.byte_len()
     }
-    Ok(.Text(parts.join(to)))
+    if size > MAX_SIZE { too_big() } else { Ok(.Text(s.replace(from: from, to: to))) }
 }

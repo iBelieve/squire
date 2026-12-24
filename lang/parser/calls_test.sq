@@ -14,7 +14,7 @@ test "calls" {
         ("'x'()", "1:1: this function is a Char, not a function"),
         ("let .Rect {{ w, h }} = Shape.Dot", "1:22: unknown type Shape"),
         ("[1, 2].sum()", "1:8: List<Int> has no method sum: sum is a method of Iter, so write xs.iter().sum(...)"),
-        ("match Some(1) {{ .Circle(_) => 1, _ => 0 }}", "1:17: Option has no case Circle (its cases: Some, None)"),
+        ("match Some(1) {{ .Circle(_) => 1, _ => 0 }}", "1:17: Option has no case Circle (its cases: None, Some)"),
         ("print(u32)", "1:7: u32 is built in: call it, or pass fn(x) {{ u32(x) }} instead"),
         ("fn f(x: Int) -> Int {{ x }}; f(1, 2)", "1:28: f takes 1 argument, not 2"),
         ("fn f(xs: List<Int>, ys: List<Int>) -> Int {{ let g = fn(y: Int) -> Int {{ y + xs.len() }}; ys.iter().map(fn(y) {{ y * xs.len() }}).sum() + g(1) }}", "f: fn(List<Int>, List<Int>) -> Int"),

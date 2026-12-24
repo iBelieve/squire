@@ -214,6 +214,8 @@ pub class Checker {
     /// What is lent to the arms, loops and Iters being checked, and what errors call
     /// those.
     var lent_places: List<(Lent, Str)>,
+    /// The resources a field of which is being given the value being checked.
+    var changing: List<Place>,
     /// The lists that the loops being checked walk, with the depth of the variable's
     /// scope (None: a global). The run time checks what this cannot see, like a
     /// closure that the loop calls.
@@ -316,6 +318,7 @@ pub fn Checker.new() -> Checker {
         last_lent: None,
         lent_functions: Map(),
         lent_places: [],
+        changing: [],
         walked: [],
         lent_moves: [],
         unsure_uses: [],

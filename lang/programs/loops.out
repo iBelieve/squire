@@ -17,7 +17,6 @@ error: pop: the list cannot change while a loop walks it
 walk 1
 walk 2
 grow
-error: push: the list cannot change while a loop walks it
 ---
 walk 1
 walk 2

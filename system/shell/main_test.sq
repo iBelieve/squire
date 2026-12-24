@@ -148,6 +148,19 @@ test "a program's lines show as they come, and its end" {
     assert_eq(shell.has_failed, true)
 }
 
+test "two calls that wait for a program show its end once" {
+    let shell = Shells.open(false)?
+    let _ = await shown_for(shell, "write hi.wasm one\n")?
+    let over = End { line: "hi finished", is_failure: false }
+    let _ = await shell.run_line("run hi.wasm")
+    assert_eq(shell.end_run(1, over), ["hi finished"])
+    assert_eq(shell.end_run(1, over), [])
+    // Nor does the late one end the program started since.
+    let _ = await shell.run_line("run hi.wasm")
+    assert_eq(shell.end_run(1, over), [])
+    assert_eq(shell.has_program(), true)
+}
+
 test "the REPL takes the lines until it is left" {
     let shell = Shells.open(true)?
     let _ = await shown_for(shell, "squire\r")?

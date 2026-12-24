@@ -40,13 +40,13 @@ closing r1
 closing r2
 1
 ---
+closing b
 assigned
-set d
 closing a
+set d
 end
 closing d
 closing c
-closing b
 ---
 mid
 closing late
@@ -121,5 +121,3 @@ error: pop_first: the list cannot change while a loop walks it
 error: insert: index -1 is out of range (the length is 2)
 ---
 error: insert: the list cannot change while a loop walks it
----
-error: insert: lists and strings can hold at most 1048576 items
