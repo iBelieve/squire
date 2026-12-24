@@ -40,6 +40,8 @@ const MAKE: u32 = 8;
 
 /// A function small enough to compile in place: about how much code it is.
 pub(in crate::compile) struct Small {
+    /// Whether this is it without the checks of what it asks of its caller.
+    right: bool,
     size: u32,
     /// Whether it leaves before its end (`return` or `?`).
     leaves: bool,
@@ -92,14 +94,15 @@ impl FnGen {
         &self,
         c: &mut Compiler,
         name: &Rc<str>,
+        right: bool,
         type_args: &[Ty],
         effs: &[bool],
     ) -> Option<Rc<Small>> {
         let def = &c.fns[name];
         let small = c
             .small
-            .entry(Rc::as_ptr(def))
-            .or_insert_with(|| Size::of(def, &c.proofs).map(Rc::new))
+            .entry((Rc::as_ptr(def), right))
+            .or_insert_with(|| Size::of(def, &c.proofs, right).map(Rc::new))
             .clone()?;
         if small.size > self.inlining.left.unwrap_or(LIMIT) || self.inlining.names.contains(name) {
             return None;
@@ -190,6 +193,7 @@ impl FnGen {
                     result: Some(result),
                     frames: f.frames.len(),
                 }),
+                right: small.right.then(|| def.clone()),
             });
             let memo = f.begin_inlined();
             let generated = f.block(c, &def.body);
@@ -264,19 +268,22 @@ impl FnGen {
 /// Adds up how much code a function is.
 struct Size<'c> {
     proofs: &'c Proofs,
+    right: bool,
     size: u32,
     leaves: bool,
     types: Vec<Ty>,
 }
 
 impl Size<'_> {
-    /// `def`, if it is small and holds nothing that keeps it a call.
-    fn of(def: &FnDef, proofs: &Proofs) -> Option<Small> {
+    /// `def`, if it is small and holds nothing that keeps it a call: without
+    /// the checks of what it asks of its caller, if that is `right`.
+    fn of(def: &FnDef, proofs: &Proofs, right: bool) -> Option<Small> {
         if def.keeps.get() && !proofs.proved(Check::Kept(def)) {
             return None;
         }
         let mut s = Size {
             proofs,
+            right,
             size: 0,
             leaves: false,
             types: Vec::new(),
@@ -296,6 +303,7 @@ impl Size<'_> {
             }
         });
         Some(Small {
+            right,
             late,
             once: uses.iter().map(|&n| n <= 1).collect(),
             direct: (def.params.iter()).map(|p| handed_on(def, &p.name)).collect(),
@@ -342,10 +350,10 @@ impl Size<'_> {
                 value.iter().try_for_each(|value| self.expr(value))
             }
             // One that cannot fail is no code.
-            StmtKind::Contract(contract) => self
-                .proofs
-                .proved(Check::Contract(&raw const **contract))
-                .then_some(()),
+            StmtKind::Contract(contract) => {
+                let right = self.right && !contract.ensures;
+                (right || self.proofs.proved(Check::Contract(&raw const **contract))).then_some(())
+            }
             StmtKind::Fn(_)
             | StmtKind::Type(_)
             | StmtKind::Trait(_)

@@ -12,7 +12,9 @@
 //! error: that check stays, as before. One whose opposite follows is: the
 //! program would stop there each time ([`Proofs::never`]).
 //!
-//! - `requires`: goes if every call in the program is known to be right.
+//! - `requires`: goes from each call that is known to be right. If other calls
+//!   are not, those that are run a copy of the function without the check
+//!   ([`Proofs::is_right`]).
 //! - `ensures`: goes if it is true wherever the function returns.
 //! - the `where` of a record, the `invariant`s of a class: the check goes
 //!   from each place that makes one that is right, and from the end of each
@@ -28,8 +30,9 @@
 //! it in time, so that a mistake cannot prove itself right: a function's
 //! `requires` in its own code, a callee's `ensures` after the call. An
 //! `invariant` is the exception, as a method may break its object's for a
-//! while: if one calls code that could see that, the class's invariants are
-//! assumed nowhere ([`prove`] starts again without).
+//! while: if one calls code that could see that, the invariants that may be
+//! broken there are assumed nowhere ([`prove`] follows what counted on them
+//! once more). One that is only about what never changes is always true.
 //!
 //! A condition goes only if working it out cannot fail either: `a + b >= 0`
 //! stays if `a + b` may overflow, so the program does the same with the
@@ -80,13 +83,17 @@ pub enum Check {
 }
 
 impl Check {
-    /// Whether it is the check of an index or a number in `node`.
+    /// Whether it is a check in `node`, but for that of a whole method.
     fn is_in(self, node: &Node<'_>) -> bool {
         match (self, node) {
-            (Check::Index(e) | Check::Math(e), Node::Expr(node)) => std::ptr::eq(e, *node),
-            (Check::SetIndex(e) | Check::SetMath(e), Node::Stmt(StmtKind::Assign(_, _, value))) => {
-                std::ptr::eq(e, &raw const value.node)
+            (Check::Index(e) | Check::Math(e) | Check::Made(e), Node::Expr(node)) => std::ptr::eq(e, *node),
+            (Check::Contract(of), Node::Stmt(StmtKind::Contract(contract))) => {
+                std::ptr::eq(of, &raw const **contract)
             }
+            (
+                Check::SetIndex(e) | Check::SetMath(e) | Check::Set(e),
+                Node::Stmt(StmtKind::Assign(_, _, value)),
+            ) => std::ptr::eq(e, &raw const value.node),
             _ => false,
         }
     }
@@ -112,6 +119,9 @@ pub struct Proofs {
     built_in: Vec<(Pos, bool, bool)>,
     /// The contracts that are never true somewhere, and where.
     never: Vec<(Pos, String)>,
+    /// The calls that are right for all that a function asks, of those whose
+    /// others are not.
+    right: HashSet<(*const Expr, *const FnDef)>,
     /// The functions looked at: none if there is nothing to prove.
     seen: Option<HashSet<*const FnDef>>,
 }
@@ -133,6 +143,9 @@ pub enum Outcome {
     Proved,
     /// It is checked as the program runs.
     Checked,
+    /// A `requires` that so many calls need no check of, out of all: a use
+    /// of the function as a value is one more.
+    InPart(usize, usize),
     /// A `requires` of what nothing here calls, as in a library on its own:
     /// the program that uses the library decides.
     NotCalled,
@@ -141,6 +154,12 @@ pub enum Outcome {
 impl Proofs {
     pub fn proved(&self, check: Check) -> bool {
         self.proved.contains(&check)
+    }
+
+    /// Whether the call `e` of `def` needs no check of what that asks, while
+    /// other calls of it do.
+    pub fn is_right(&self, e: &Expr, def: &Rc<FnDef>) -> bool {
+        self.right.contains(&(&raw const *e, Rc::as_ptr(def)))
     }
 
     /// Whether `def` was looked at. If not, its calls may be wrong for what
@@ -169,7 +188,7 @@ impl Proofs {
     }
 
     fn note(&mut self, check: Check, at: Pos, what: String, outcome: Outcome) {
-        if outcome != Outcome::Checked {
+        if matches!(outcome, Outcome::Proved | Outcome::NotCalled) {
             self.proved.insert(check);
         }
         self.all.push(Shown { at, what, outcome });
@@ -197,11 +216,27 @@ struct Found {
     /// Each contract that is sure to be false if the program comes to a
     /// place in some way.
     never: Vec<(Spot, Rc<str>)>,
-    /// Classes whose objects are seen while an invariant may be broken.
-    seen_broken: BTreeSet<Rc<str>>,
+    /// The invariants that may be broken while an object is seen.
+    seen_broken: BTreeSet<Rule>,
+    /// Whether it breaks the rules of an object for a while.
+    breaks: bool,
+    /// The types whose rules it took to be true, if they are not known to be
+    /// broken.
+    counted_on: HashSet<Rc<str>>,
     /// The functions it gave up on.
     lost: Vec<*const FnDef>,
 }
+
+/// Some code to follow by itself: a function, or the statement at a place at
+/// the top level.
+enum Code<'a> {
+    Fn(&'a Rc<str>, &'a Rc<FnDef>),
+    Top(usize, &'a Stmt),
+}
+
+/// One of the rules of a type: its name, and the place among
+/// [`crate::rules::parts`].
+type Rule = (Rc<str>, usize);
 
 /// Where a contract is never true.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -259,23 +294,51 @@ pub fn prove(
     // In order, so that a program compiles the same each time.
     let mut defs: Vec<(&Rc<str>, &Rc<FnDef>)> = fns.iter().collect();
     defs.sort_by_key(|(name, _)| *name);
-    let mut broken = program.unsteady.clone();
-    let mut found = loop {
-        let mut found = Found::default();
-        for (name, def) in &defs {
-            found.add(walk::function(&program, &broken, which, name, def));
+    // What the build works out is checked then.
+    let runs = |stmt: &Stmt| !stmt.comptime && !matches!(stmt.kind, StmtKind::Test(..));
+    let top = blocks.iter().flat_map(|block| &block.stmts).enumerate();
+    let fns_first = defs.iter().map(|(name, def)| Code::Fn(name, def));
+    let code: Vec<Code<'_>> = fns_first
+        .chain(
+            top.filter(|(_, stmt)| runs(stmt))
+                .map(|(at, stmt)| Code::Top(at, stmt)),
+        )
+        .collect();
+    let mut broken: BTreeSet<Rule> = program.unsteady_rules().collect();
+    let follow = |code: &Code<'_>, broken: &BTreeSet<Rule>| match *code {
+        Code::Fn(name, def) => walk::function(&program, broken, which, name, def),
+        Code::Top(at, stmt) => walk::top(&program, broken, which, at, stmt),
+    };
+    let mut each: Vec<Found> = code.iter().map(|code| follow(code, &broken)).collect();
+    // Whether what each came to may be something else by now.
+    let mut old = vec![false; code.len()];
+    loop {
+        let seen = each.iter().flat_map(|found| &found.seen_broken);
+        let new: BTreeSet<Rule> = seen.filter(|rule| !broken.contains(*rule)).cloned().collect();
+        for (found, old) in each.iter().zip(&mut old) {
+            // Only what counted on one of these can.
+            *old |= new.iter().any(|(class, _)| found.counted_on.contains(class));
         }
-        for (at, stmt) in blocks.iter().flat_map(|block| &block.stmts).enumerate() {
-            // What the build works out is checked then.
-            if !stmt.comptime && !matches!(stmt.kind, StmtKind::Test(..)) {
-                found.add(walk::top(&program, &broken, which, at, stmt));
+        broken.extend(new);
+        // Those that may find more such rules go first, so that the others are
+        // followed once more, and not for each rule.
+        let any = each.iter().zip(&old).any(|(found, old)| *old && found.breaks);
+        if !old.contains(&true) {
+            break;
+        }
+        for ((code, found), old) in code.iter().zip(&mut each).zip(&mut old) {
+            if *old && (found.breaks || !any) {
+                let mut now = follow(code, &broken);
+                // What is never true was so too with more known, or else the
+                // program never comes there.
+                now.never.retain(|place| found.never.contains(place));
+                *found = now;
+                *old = false;
             }
         }
-        if found.seen_broken.is_subset(&broken) {
-            break found;
-        }
-        broken.extend(found.seen_broken);
-    };
+    }
+    let mut found = Found::default();
+    each.into_iter().for_each(|one| found.add(one));
     let mut lost: HashSet<*const FnDef> = found.lost.iter().copied().collect();
     // A trait's own method is followed for each type that has it: giving up on
     // one of them says nothing of the rest.
@@ -283,8 +346,13 @@ pub fn prove(
         if !lost.remove(&Rc::as_ptr(def)) {
             continue;
         }
+        let whole = Check::Kept(Rc::as_ptr(def));
+        found.checks.retain(|check, _| *check != whole);
         visit(&def.body, true, &mut |node, at| {
             found.checks.retain(|check, _| !check.is_in(&node));
+            if let Node::Expr(e) = &node {
+                found.calls.retain(|(call, _), _| !std::ptr::eq(*call, *e));
+            }
             if which == Which::All && !program.is_prelude(def) {
                 let checks = checks_of(&node, at.pos).into_iter().flatten();
                 proofs
@@ -354,12 +422,27 @@ pub fn prove(
         for contract in asked(def) {
             let check = Check::Contract(contract);
             let right = |call: &*const Expr| found.calls.get(&(*call, &raw const *contract)) == Some(&true);
-            let outcome = match calls.get(&ptr) {
-                _ if unknown.contains(&ptr) => Outcome::Checked,
-                Some(calls) => Outcome::of(calls.iter().all(right)),
-                None => Outcome::NotCalled,
+            let unknown = usize::from(unknown.contains(&ptr));
+            let calls = calls.get(&ptr).map_or(&[][..], |calls| calls);
+            let those = calls.iter().filter(|call| right(call)).count();
+            let outcome = match (those, calls.len() + unknown) {
+                (_, 0) => Outcome::NotCalled,
+                (0, _) => Outcome::Checked,
+                (those, all) if those == all => Outcome::Proved,
+                (those, all) => Outcome::InPart(those, all),
             };
             proofs.note(check, contract.condition.pos, contract.title.to_string(), outcome);
+        }
+        // Some calls need none of what is left to check.
+        let left = asked(def).filter(|contract| !proofs.proved(Check::Contract(*contract)));
+        let left: Vec<*const Contract> = left.map(|contract| &raw const *contract).collect();
+        if !left.is_empty() {
+            let is_right = |call: &&*const Expr| {
+                left.iter()
+                    .all(|of| found.calls.get(&(**call, *of)) == Some(&true))
+            };
+            let those = calls.get(&ptr).into_iter().flatten().filter(is_right);
+            proofs.right.extend(those.map(|call| (*call, ptr)));
         }
         visit(&def.body, true, &mut |node, _| match node {
             Node::Stmt(StmtKind::Contract(contract)) if contract.ensures => {
@@ -519,7 +602,7 @@ fn has_contracts(block: &Block) -> bool {
 
 /// What `def` asks of its caller: its `requires`, or, of a function that
 /// makes a Port of a U16, the rule of Port.
-fn asked(def: &FnDef) -> impl Iterator<Item = &Contract> {
+pub fn asked(def: &FnDef) -> impl Iterator<Item = &Contract> {
     let keeper = def.method_name() == crate::rules::KEEPER;
     before_code(def).iter().filter_map(move |stmt| match &stmt.kind {
         StmtKind::Contract(contract) if !contract.ensures && !keeper => Some(&**contract),
