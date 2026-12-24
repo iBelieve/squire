@@ -162,6 +162,8 @@ fn Range.rev(self) -> Iter<Int> {
 fn Range.step_by(self, n: Int) -> Iter<Int> {
     assert(n > 0, "steps of {n}: ask for at least 1")
     let size = self.len()
+    // A longer one is said to be this long.
+    assert(size < 9223372036854775807, "step_by: the range holds too many Ints")
     var i = 0
     while i < size {
         yield self[i]
@@ -263,7 +265,12 @@ fn Iter<T>.zip<U>(self, other: List<U>) -> Iter<(T, U)> {
 
 // The same with Bytes: (a0, b0), (a1, b1), ...
 fn Iter<T>.zip_bytes(self, other: Bytes) -> Iter<(T, U8)> {
-    self.take(other.len()).enumerate().map(fn(x) { (x.1, other[x.0]) })
+    for await (i, x) in self.enumerate() {
+        if i >= other.len() {
+            return
+        }
+        yield (x, other[i])
+    }
 }
 
 fn Iter<T>.reduce<A>(self, start: A, f: fn(A, T) -> A) -> A {

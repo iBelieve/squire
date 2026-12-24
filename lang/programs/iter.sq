@@ -752,6 +752,19 @@ print(await [5, 7].iter().position(slowly))
 ---
 for i in (0..3).step_by(0) { print(i) }
 ---
+for i in (-9223372036854775807..9223372036854775807).step_by(9223372036854775807) { print(i) }
+---
+// Like zip, it ends where the other has nothing left.
+fn shrinks() {
+    var left = bytes("abc")
+    for pair in [1, 2, 3].iter().zip_bytes(left) {
+        print(pair)
+        let _ = left.pop()
+        let _ = left.pop()
+    }
+}
+shrinks()
+---
 // A range that an Iter is made from, used whole, in a function and in a wait.
 fn places(r: Range, own_place: Int) -> Iter<Int> {
     print(r, r.len(), list(r), r == 2..6)
