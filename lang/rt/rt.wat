@@ -1005,16 +1005,50 @@
     (local.set $ptr (call $scratch (i32.const 32)))
     (call $from_mem (local.get $ptr) (call $sq_fmt_float (local.get $x) (local.get $ptr))))
 
-  ;; A string as source text: quoted, with escapes.
+  ;; A string as source text: quoted, with escapes. A long one is quoted in
+  ;; parts, as that needs memory for seven times the length.
   (func $debug_str (param $s (ref null $bytes)) (result (ref null $bytes))
     (local $ptr i32) (local $len i32)
     (local.set $len (array.len (local.get $s)))
+    (if (i32.gt_u (local.get $len) (i32.const 4096))
+      (then (return (call $debug_long (local.get $s)))))
     (local.set $ptr (call $scratch
       (i32.add (i32.mul (local.get $len) (i32.const 7)) (i32.const 2))))
     (call $to_mem (local.get $s) (local.get $ptr))
     (call $from_mem
       (i32.add (local.get $ptr) (local.get $len))
       (call $sq_debug_str (local.get $ptr) (local.get $len) (i32.add (local.get $ptr) (local.get $len)))))
+
+  ;; $debug_str for more than 4096 bytes: that many at a time, or up to three
+  ;; fewer to end with a character.
+  (func $debug_long (param $s (ref null $bytes)) (result (ref null $bytes))
+    (local $out (ref null $buf)) (local $start i32) (local $end i32) (local $len i32)
+    (local $part (ref null $bytes))
+    (local.set $len (array.len (local.get $s)))
+    (local.set $out (call $buf_new (i32.add (local.get $len) (i32.const 2))))
+    (struct.set $buf $len (local.get $out) (i32.const 0))
+    (call $add_short (local.get $out) (i64.const 34) (i32.const 1))
+    (loop $next
+      (local.set $end (i32.add (local.get $start) (i32.const 4096)))
+      (if (i32.lt_u (local.get $end) (local.get $len))
+        (then
+          (loop $back
+            (if (i32.eq
+                  (i32.and (array.get_u $bytes (local.get $s) (local.get $end)) (i32.const 0xc0))
+                  (i32.const 0x80))
+              (then
+                (local.set $end (i32.sub (local.get $end) (i32.const 1)))
+                (br $back)))))
+        (else (local.set $end (local.get $len))))
+      ;; The part's own quotes stay out.
+      (local.set $part
+        (call $debug_str (call $substr (local.get $s) (local.get $start) (local.get $end))))
+      (call $add_part (local.get $out) (local.get $part) (i32.const 1)
+        (i32.sub (array.len (local.get $part)) (i32.const 2)))
+      (local.set $start (local.get $end))
+      (br_if $next (i32.lt_u (local.get $start) (local.get $len))))
+    (call $add_short (local.get $out) (i64.const 34) (i32.const 1))
+    (call $substr (struct.get $buf $items (local.get $out)) (i32.const 0) (struct.get $buf $len (local.get $out))))
 
   ;; `text` as a contract's failure shows it: cut after 200 bytes (on a
   ;; character's edge) and ending in "..." if it is longer (MAX_SHOWN in
@@ -1588,7 +1622,7 @@
   (func $bytes_hex (param $b (ref null $buf)) (result (ref null $bytes))
     (local $i i32) (local $len i32) (local $out (ref null $bytes))
     (local.set $len (struct.get $buf $len (local.get $b)))
-    (if (i32.gt_u (local.get $len) (i32.const 524288))
+    (if (i32.gt_u (local.get $len) (i32.const 134217728))
       (then (call $fail_too_long_in (array.new_data $bytes $d_hex_name (i32.const 0) (i32.const 3)))))
     (local.set $out (array.new_default $bytes (i32.mul (local.get $len) (i32.const 2))))
     (block $done

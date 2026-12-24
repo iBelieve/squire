@@ -90,3 +90,21 @@ print(list(0..268435457))
 // 16 strings of 256 MiB: their lengths do not fit in 32 bits together.
 let s = bytes(268435456).utf8().expect("zeros")
 print("{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}")
+---
+// The same with strings that a function has, which nothing else can change,
+// and pushed.
+fn all(s: Str) -> Str { "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}" }
+all(bytes(268435456).utf8().expect("zeros"))
+---
+fn add(b: StrBuilder, s: Str) { b.push("{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}") }
+add(StrBuilder(), bytes(268435456).utf8().expect("zeros"))
+---
+print(bytes(1000000).hex().byte_len())
+---
+// Quoting a long string goes in parts, which end between characters.
+let long = [["a\"é\n€\u{1}😀"].repeat(1000).join("")]
+print(long)
+---
+// More than an app's memory would be if it were seven times the length.
+let big = [["x"].repeat(2000000).join("012345678")]
+print("{big}".byte_len())

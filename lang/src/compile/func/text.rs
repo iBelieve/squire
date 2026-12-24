@@ -178,7 +178,25 @@ impl FnGen {
         if others + strings * most <= most {
             return Ok(());
         }
-        // In 64 bits: the lengths of 16 strings can be too much for 32.
+        self.lengths(others, parts);
+        self.emit(I::I64Const(MAX_LEN as i64));
+        self.emit(I::I64GtU);
+        self.open(I::If(BlockType::Empty));
+        if exact {
+            self.emit(I::I32Const(2));
+            self.emit(I::Call(rt::func::fail_too_long));
+        } else {
+            // Making it tells.
+            self.make_text(c, parts)?;
+            self.emit(I::Drop);
+        }
+        self.close();
+        Ok(())
+    }
+
+    /// The lengths of the strings in `parts`, and `others`, together: in 64
+    /// bits, as those of 16 strings can be too much for 32.
+    fn lengths(&mut self, others: u64, parts: &[Part]) {
         self.emit(I::I64Const(others as i64));
         for part in parts {
             match part {
@@ -198,19 +216,26 @@ impl FnGen {
             self.emit(I::I64ExtendI32U);
             self.emit(I::I64Add);
         }
+    }
+
+    /// Fail if the strings in `parts` are too long together, whatever the
+    /// others add, before all are copied: Bytes that hold more than two of
+    /// the longest strings take more memory than there may be. What makes
+    /// the text finds out about the rest at its end.
+    fn refuse_long(&mut self, parts: &[Part]) {
+        let strings = parts
+            .iter()
+            .filter(|p| matches!(p, Part::Value(_, Ty::Str) | Part::Slice { .. }));
+        if strings.count() <= 2 {
+            return;
+        }
+        self.lengths(0, parts);
         self.emit(I::I64Const(MAX_LEN as i64));
         self.emit(I::I64GtU);
         self.open(I::If(BlockType::Empty));
-        if exact {
-            self.emit(I::I32Const(2));
-            self.emit(I::Call(rt::func::fail_too_long));
-        } else {
-            // Making it tells.
-            self.make_text(c, parts)?;
-            self.emit(I::Drop);
-        }
+        self.emit(I::I32Const(2));
+        self.emit(I::Call(rt::func::fail_too_long));
         self.close();
-        Ok(())
     }
 
     /// Evaluate `e` and add its text, as `str(e)` gives it, to `parts`.
@@ -291,6 +316,7 @@ impl FnGen {
                 self.emit(I::Call(rt::func::concat));
             }
             _ => {
+                self.refuse_long(parts);
                 self.emit(I::Call(rt::func::text_start));
                 let text = self.free_local(reference(rt::ty::buf));
                 self.emit(I::LocalSet(text));
@@ -342,6 +368,7 @@ impl FnGen {
         };
         let mut parts = Vec::new();
         self.add_parts(c, text, &mut parts, &mut locals)?;
+        self.refuse_long(&parts);
         let len = |f: &mut FnGen| {
             f.emit(I::LocalGet(b));
             f.emit(I::StructGet {
