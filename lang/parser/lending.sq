@@ -1,0 +1,254 @@
+// Iters of resources that something else owns: `xs.iter()`, where `xs` is a list of resources, gives a loop each one as a
+// loop over `xs` does, and `xs` still owns it. So do the Iters made from that one, unless their items are new, as `map`'s
+// are.
+//
+// Nothing in a type says so: an `Iter<File>` that a function makes gives its items for good. But only a call makes an Iter,
+// and that is where it is used, so the note of the call says what it lends. A generic function lends what it was only lent,
+// whatever its code: so its signature is enough, and its code is checked with that in mind (generic.sq).
+//
+// The code of an Iter runs as it is used, so whatever resources its call was lent have to stay put until then, whether it
+// lends them on or not. One made just for the call ends once the loop or the call that uses the Iter is done.
+use @/checker/Checker
+use @/generic/Instance
+use @/known/{Global, TypeParam}
+use @/notes/Note
+use @/places/{ITEM, Place, last_value}
+use @/tree/{Expr, Function}
+use @/types/{Ty, mono}
+
+/// The resources that an Iter was lent.
+pub record Held {
+    /// Whether its items are some of them, which it only lends.
+    lends: Bool,
+    /// The items of lists that it goes through: `xs[_]`. Those can be used meanwhile, but not moved or replaced.
+    items: List<Place>,
+    /// The places of others, which only its code can use meanwhile.
+    whole: List<Place>,
+    /// The types of all, also of those made just for the call, which are in no place. Some may turn out to be no resources.
+    types: List<Ty>,
+}
+
+pub let NOTHING_HELD = Held { lends: false, items: [], whole: [], types: [] }
+
+fn Held.with(self, more: Held) -> Held {
+    Held { lends: self.lends, items: self.items + more.items, whole: self.whole + more.whole, types: self.types + more.types }
+}
+
+/// The type of the items of `ty`, if it is an Iter.
+fn Ty.iter_item(self) -> Option<Ty> { match self { .Iter { item, .. } => Some(item), _ => None } }
+
+/// Whether a function of this type takes or makes an Iter.
+pub fn Ty.uses_iter(self) -> Bool {
+    let .Fn { params, ret, .. } = self else { return false }
+    ret is .Iter { .. } || params.iter().any(fn(param) { param is .Iter { .. } })
+}
+
+/// Whether a value of this type, a parameter's, is a list whose items are what the caller chose, or tuples of that. A
+/// resource of any other type could change what it holds, while an Iter lends that.
+fn Ty.lists_params(self) -> Bool { match self { .List(item) => item.is_params(), _ => false } }
+
+fn Ty.is_params(self) -> Bool { match self { .Tuple(parts) => parts.iter().all(Ty.is_params), .Param(_) => true, _ => self.is_simple() } }
+
+/// Whether values of `ty` are or hold a resource, as far as is known yet.
+fn Checker.may_be_resource(self, ty: Ty) -> Bool {
+    let known = self.unknowns.resolve_deep(ty)
+    self.is_affine(known) || known.any(fn(part) { part is .Var(_) && self.unknowns.can_be(part) == Some(.Anything) })
+}
+
+/// What `expr`, an Iter, was lent. What the caller of the function being checked lent it is in no place of its own.
+pub fn Checker.iter_holds(self, expr: Expr) -> Held {
+    match expr.kind {
+        .Await(inner) => self.iter_holds(inner),
+        .Call { .. } | .Method { .. } => expr.note.held,
+        _ => {
+            let Some(name) = expr.variable() else { return NOTHING_HELD }
+            let Some((_, local)) = self.local(name) else { return NOTHING_HELD }
+            let Some(item) = self.resolve(local.ty).iter_item() else { return NOTHING_HELD }
+            Held { lends: self.is_param_lent && self.is_affine(item), ..NOTHING_HELD }
+        }
+    }
+}
+
+/// What `held` has is lent to what `to` names from here on.
+pub fn Checker.start_lending(self, held: Held, to: Str) {
+    for place in held.items {
+        self.lent_places.push((place, to))
+    }
+    for place in held.whole {
+        self.held_places.push((place, to))
+    }
+}
+
+/// How many places are lent.
+pub fn Checker.lent_now(self) -> (Int, Int) { (self.lent_places.len(), self.held_places.len()) }
+
+/// What was lent since there were as many places lent as `before` says no longer is.
+pub fn Checker.stop_lending(self, before: (Int, Int)) {
+    while self.lent_places.len() > before.0 {
+        let _ = self.lent_places.pop()
+    }
+    while self.held_places.len() > before.1 {
+        let _ = self.held_places.pop()
+    }
+}
+
+/// Note, in the `note` of a call, what the Iter that it makes was lent. It calls `f` with `args`, of the types `given`, and
+/// its type arguments are the `instances` from `first` on.
+pub fn Checker.note_lends(self, note: Note, f: Str, args: List<Expr>, given: List<Ty>, first: Int) -> Result<Nil, Str> {
+    note.held = NOTHING_HELD
+    let global = match self.local(f) { None => self.known.globals.get(f), Some(_) => None }
+    let scheme = match global { Some(known) => known.scheme, None => mono(.Nil) }
+    let nothing = scheme.params.iter().map(fn(_) { Ty.Nil }).to_list()
+    let (params, ret) = match scheme.ty { .Fn { params, ret, .. } => (params, ret), _ => ([], Ty.Nil) }
+    for (i, arg) in args.iter().enumerate() {
+        let gets = self.resolve(given[i]).iter_item().unwrap_or(.Nil)
+        if !self.iter_holds(arg).lends || !self.is_affine(gets) {
+            continue
+        }
+        let item = match params.get(i) { Some(param) => param.iter_item(), None => None }
+        // It drops each item of an Iter of a type that says it holds resources.
+        if item is None || self.is_affine(item.unwrap_or(.Nil).with_params(nothing)) {
+            return Err("{f} keeps the items of the Iter it takes, but this one only lends them")
+        }
+    }
+    let Some(called) = global else { return Ok(nil) }
+    if !scheme.ty.uses_iter() {
+        return Ok(nil)
+    }
+    let made = ret.iter_item().unwrap_or(.Nil)
+    // Whether its items are lent, and whether some are for good.
+    var lends = false
+    var is_sure = false
+    var is_given = self.is_affine(made.with_params(nothing))
+    for i in 0..scheme.params.len() {
+        let one = self.instances[first + i]
+        let is_resource = self.is_affine(one.ty)
+        if !self.may_be_resource(one.ty) {
+            continue
+        }
+        let is_lent = match self.lent_through(called, i, args) {
+            .Lent => true,
+            .Both if made.has_param(i) && is_resource =>
+                return Err("{f} is lent a {self.shown(one.ty)}, and an Iter gives it others for good: the Iter that it makes can only do one or the other"),
+            _ => false,
+        }
+        if is_lent {
+            self.instances[first + i] = Instance { of: TypeParam { is_lent: true, ..one.of }, ..one }
+        }
+        if made.has_param(i) {
+            lends = lends || is_lent
+            is_sure = is_sure || (is_lent && is_resource)
+            is_given = is_given || (!is_lent && is_resource)
+        }
+    }
+    if is_given && is_sure {
+        return Err("{f} would make an Iter that lends some resources and gives others for good: loop over one of them, and use the other in the loop")
+    }
+    if (ret is .Iter { .. }) {
+        note.held = Held { lends: lends && !is_given, ..self.lent_to_call(called, args, given) }
+    }
+    Ok(nil)
+}
+
+/// How a function that takes or makes an Iter gets what one of its type parameters stands for.
+enum Gets {
+    /// For good.
+    Given,
+    /// Only lent, by its caller or by an Iter.
+    Lent,
+    /// An Iter gives it some for good, and it is lent others.
+    Both,
+}
+
+/// How a call of `called` with `args` gives it what its type parameter `i` stands for.
+fn Checker.lent_through(self, called: Global, i: Int, args: List<Expr>) -> Gets {
+    let .Fn { params, .. } = called.scheme.ty else { return .Given }
+    var is_lent = false
+    var is_given = false
+    for (j, param) in params.iter().enumerate() {
+        if !param.has_param(i) || called.owns.get(j) == Some(true) {
+            continue
+        }
+        match param {
+            .Iter { .. } => if self.iter_holds(args[j]).lends { is_lent = true } else { is_given = true }
+            .Fn { .. } => {}
+            _ => { is_lent = true }
+        }
+    }
+    if is_lent && is_given { .Both } else if is_lent { .Lent } else { .Given }
+}
+
+/// What a call of `called` with `args`, of the types `given`, lends to the Iter that it makes.
+fn Checker.lent_to_call(self, called: Global, args: List<Expr>, given: List<Ty>) -> Held {
+    let .Fn { params, .. } = called.scheme.ty else { return NOTHING_HELD }
+    var all = NOTHING_HELD
+    for (i, arg) in args.iter().enumerate() {
+        let is_iter = params[i] is .Iter { .. }
+        if !is_iter && (called.owns.get(i) == Some(true) || !self.may_be_resource(given[i])) {
+            continue
+        }
+        all = all.with(match arg.place() {
+            _ if is_iter => self.iter_holds(arg),
+            Some(place) if params[i].lists_params() => Held { items: [place.under(ITEM)], types: [given[i]], ..NOTHING_HELD },
+            Some(place) => Held { whole: [place], types: [given[i]], ..NOTHING_HELD },
+            None => Held { types: [given[i]], ..NOTHING_HELD },
+        })
+    }
+    all
+}
+
+/// The function being checked yields `value`, of type `ty`: what it was lent, if that is what its Iter gives.
+pub fn Checker.yields_lent(self, value: Expr, ty: Ty) -> Result<Nil, Str> {
+    if !self.is_affine(ty) {
+        return self.consume(value, ty)
+    }
+    // The parts of a tuple were looked at as it was made.
+    if value.kind is .Tuple(_) || self.is_lent_place(value) {
+        return Ok(nil)
+    }
+    Err("its Iter lends its items, so it can only yield what it is lent, not a resource of its own")
+}
+
+/// Whether `value` is, or is in, a variable that is lent what it holds.
+fn Checker.is_lent_place(self, value: Expr) -> Bool {
+    let Some(place) = value.place() else { return false }
+    match self.local(place.root) { Some((_, local)) => local.is_lent, None => false }
+}
+
+/// Fail if `name` would keep `value`, an Iter that was lent resources: what owns them could end first.
+pub fn Checker.keeps_no_held(self, name: Str, value: Expr) -> Result<Nil, Str> {
+    for ty in self.iter_holds(value).types {
+        if self.is_affine(ty) {
+            return Err(kept_error(name))
+        }
+        self.held_types.push((ty, name, self.at))
+    }
+    Ok(nil)
+}
+
+/// Why no `let` name keeps such an Iter.
+pub fn kept_error(name: Str) -> Str { "{name} is an Iter that uses resources lent to it, so it is used where it is made: write it in the loop or the call that uses it" }
+
+/// If the function `def` hands on an Iter, the value of its last line, of the type `ty`: fail if that was lent what ends with
+/// the function, or gives for good what the function should lend.
+pub fn Checker.hands_on_lent(self, def: Function, ty: Ty) -> Result<Nil, Str> {
+    let (Some(value), Some(item)) = (last_value(def.body), self.resolve(ty).iter_item()) else { return Ok(nil) }
+    let held = self.iter_holds(value)
+    let of_callers = fn(place: Place) { def.params.iter().any(fn(param) { param.name == place.root && !param.owned }) }
+    let is_resource = self.is_affine(item)
+    let places = held.items + held.whole
+    let is_fine = if is_resource && (held.lends || self.is_param_lent) {
+        // What was made just for it ends with the function too.
+        held.lends && self.is_param_lent && places.iter().all(of_callers) && places.len() == held.types.len()
+    } else {
+        !held.types.iter().any(fn(one) { self.is_affine(one) }) || places.iter().all(of_callers)
+    }
+    if is_fine {
+        return Ok(nil)
+    }
+    Err(if is_resource && self.is_param_lent && !held.lends {
+        "its Iter lends its items, but the one it hands on gives them for good"
+    } else {
+        "the Iter it hands on uses resources that could end first: loop over it here, and yield its items"
+    })
+}

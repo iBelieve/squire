@@ -116,6 +116,9 @@ struct Walk {
     on: u32,
 }
 
+/// Locals holding resources made just to be lent to a call, with their types.
+type Temps = Vec<(u32, Ty)>;
+
 /// A part of a value matched, holding a resource, that the pattern does not
 /// name.
 struct Unbound {
@@ -217,7 +220,7 @@ pub struct FnGen {
     /// The Iters whose code is being compiled here, the innermost last.
     expansions: Vec<iter::Expansion>,
     /// The Iter that the code of an Iter that does not yield hands on.
-    handed_on: Option<Rc<iter::IterCall>>,
+    handed_on: Option<(Rc<iter::IterCall>, Temps)>,
     /// How many functions' code is being compiled into this one.
     inlined: u32,
     /// The small functions whose code is being compiled in place.
@@ -1293,7 +1296,8 @@ impl FnGen {
 
     /// The value of `e`, moved out of the local that holds it if it holds
     /// a resource: the local is not read again (the checker made sure),
-    /// and not dropped when its block ends.
+    /// and not dropped when its block ends. An Iter that lends its items
+    /// yields what is lent to it, which stays where it is.
     pub(super) fn take(&mut self, c: &mut Compiler, e: &At<Expr>) -> Gen {
         if !self.can_suspend() {
             return self.take_raw(c, e);
@@ -1307,6 +1311,7 @@ impl FnGen {
         self.expr_raw(c, e)?;
         if let Expr::Var(name) = &e.node
             && let Some(Binding::Local(local)) = self.lookup(name)
+            && !self.lent.contains(&local)
             && c.checker.affine(&self.ty(e))
         {
             let ValType::Ref(r) = self.local_type(local) else {
@@ -1339,6 +1344,9 @@ impl FnGen {
         let Some(Binding::Local(root)) = self.lookup(name) else {
             return Err(format!("a resource moved out of {name}, which is not a local"));
         };
+        if self.lent.contains(&root) {
+            return Ok(());
+        }
         // From the variable in, the fields before the moved one are left
         // on the stack, and those after it follow once it is replaced.
         let mut record = root;

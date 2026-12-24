@@ -137,6 +137,12 @@ pub class Checker {
     /// While finding out whether a type parameter can stand for a resource:
     /// which.
     var resource_param: Option<Int>,
+    /// And whether that is only lent to the function, by its caller or by an Iter it is
+    /// given.
+    var is_param_lent: Bool,
+    /// Whether the tuple to be checked next is yielded by such a function: its parts stay
+    /// lent.
+    var is_tuple_lent: Bool,
     /// The functions of interfaces that may be missing (`use optional`), each
     /// with its interface, and whether that has to be there to call it, or to be
     /// missing.
@@ -205,6 +211,8 @@ pub class Checker {
     /// The places lent to the arms and loops being checked, and what errors call
     /// those.
     var lent_places: List<(Place, Str)>,
+    /// Those lent to an Iter in use, whose code can use all that is in them.
+    var held_places: List<(Place, Str)>,
     /// The lists that the loops being checked walk, with the depth of the variable's
     /// scope (None: a global). The run time checks what this cannot see, like a
     /// closure that the loop calls.
@@ -217,6 +225,8 @@ pub class Checker {
     var unsure_uses: List<UnsureUse>,
     var class_args: List<Ty>,
     var copies: List<(Ty, Str, Pos)>,
+    /// And what may be resources, lent to Iters that `let` names keep.
+    var held_types: List<(Ty, Str, Pos)>,
     /// The type arguments chosen for generic functions in the statement being
     /// checked, and those in the whole input that are resources.
     var instances: List<Instance>,
@@ -273,6 +283,8 @@ pub fn Checker.new() -> Checker {
         todos: [],
         todo_types: [],
         resource_param: None,
+        is_param_lent: false,
+        is_tuple_lent: false,
         optional: Map(),
         made_lines: (0, 0),
         import_waits: [],
@@ -298,11 +310,13 @@ pub fn Checker.new() -> Checker {
         last_lent: None,
         lent_functions: Map(),
         lent_places: [],
+        held_places: [],
         walked: [],
         lent_moves: [],
         unsure_uses: [],
         class_args: [],
         copies: [],
+        held_types: [],
         instances: [],
         given: [],
         is_trial: false,

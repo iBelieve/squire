@@ -5418,15 +5418,15 @@ fn functions_making_iterators_have_limits() {
     // Resources, and places that would keep an Iter (not yet).
     let file = "resource File { name: Str }\nfn File.drop(self) { print(\"closing {self.name}\") }";
     assert_eq!(
-        eval(&[file, "fn File.words(self) -> Iter<Str> { yield self.name }"]),
+        eval(&[file, "fn File.words(own self) -> Iter<Str> { yield self.name }"]),
         [
-            "type error: File.words takes or makes an Iter, so it cannot take a resource (File) (not yet): pass it what it needs from the resource"
+            "type error: File.words takes or makes an Iter, so it cannot take a resource for good (File) (not yet): lend it one, without own"
         ]
     );
     assert_eq!(
         eval(&[file, "fn tag(own f: File, it: Iter<Int>) -> Int { it.count() }"]),
         [
-            "type error: tag takes or makes an Iter, so it cannot take a resource (File) (not yet): pass it what it needs from the resource"
+            "type error: tag takes or makes an Iter, so it cannot take a resource for good (File) (not yet): lend it one, without own"
         ]
     );
     assert_eq!(
@@ -6976,16 +6976,21 @@ fn only_the_first_64_type_parameters_take_a_resource() {
     );
 }
 
-/// An Iter of resources gives each item to the loop; a list lends its own.
+/// An Iter of resources gives each item to the loop; a list, and the Iter it
+/// makes, lend theirs.
 #[test]
 fn iters_of_resources_give_their_items() {
     let files = "resource File { n: Int }\nfn File.drop(self) { print(self.n) }\nfn files() -> Iter<File> { for n in 0..3 { yield File { n: n } } }";
     let err = |code: &str| eval(&[&format!("{files}\n{code}")]);
     let xs = "let xs = [File { n: 1 }]";
     assert_eq!(
-        err(&format!("{{ {xs}\nfor f in xs.iter() {{ print(f.n) }} }}")),
+        err(&format!("{{ {xs}\nfor f in xs.iter() {{ print(f.n + 5) }} }}")),
         [
-            "type error: line 5: List.iter cannot take a resource (File): it would copy one, or keep one it is lent: loop over the list itself, which lends each"
+            "resource File",
+            "File.drop : fn(File)",
+            "files : fn() -> Iter<File>",
+            "6",
+            "1"
         ]
     );
     // The functions a chain is given are lent the items.

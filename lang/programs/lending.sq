@@ -1,0 +1,145 @@
+// Iters of the resources in a list, which only lend them.
+resource File { n: Int }
+fn File.drop(self) { print("drop {self.n}") }
+fn File.name(self) -> Str { "f{self.n}" }
+fn file(n: Int) -> File { File { n: n } }
+fn List<T>.evens(self) -> Iter<T> {
+    for p in self.iter().enumerate().filter(fn(p) { p.0 % 2 == 0 }) { yield p.1 }
+}
+fn count_all<T>(xs: List<T>) -> Int { xs.iter().count() }
+fn many() -> Iter<File> { for n in 10..13 { yield file(n) } }
+resource Folder { var files: List<File> }
+fn Folder.names(self) -> List<Str> { self.files.iter().map(File.name).to_list() }
+
+fn List<T>.later(self) -> Iter<T> { self.iter().skip(1) }
+fn main() {
+    let xs = [file(1), file(2), file(3), file(4)]
+    for f in xs.iter() { print(f.name()) }
+    for f in xs.rev().skip(1).take(2) { print(f.name()) }
+    for (i, f) in xs.iter().enumerate() { if i == 2 { break }; print("{i} {f.name()}") }
+    print(xs.iter().map(fn(f) { f.name() }).to_list())
+    print(xs.iter().map(fn(f) { f.n }).sum())
+    print(xs.iter().any(fn(f) { f.n == 3 }))
+    print(xs.iter().filter(fn(f) { f.n > 1 }).all(fn(f) { f.n > 1 }))
+    print(xs.iter().reduce(0, fn(a, f) { a * 10 + f.n }))
+    print(xs.evens().map(File.name).to_list())
+    print(count_all(xs))
+    print(xs.later().map(File.name).to_list())
+    for (n, f) in [7, 8].iter().zip(xs) { print("{n} {f.n}") }
+    for f in xs.iter().map(fn(f) { file(f.n + 20) }) { print(f.name()) }
+    for (f, n) in many().zip([1, 2]) { print("{f.n} {n}") }
+    let folder = Folder { files: xs }
+    print(folder.names())
+    for ((f, i), j) in folder.files.iter().zip([5, 6]).zip([8]) { print("{f.n} {i} {j}") }
+    let maybe = [Some(file(50)), None]
+    for m in maybe.iter() { match m { Some(f) => print(f.n), None => print("none") } }
+    print("end")
+}
+main()
+---
+// A loop over one can end early.
+resource File { n: Int }
+fn File.drop(self) { print("drop {self.n}") }
+fn File.name(self) -> Str { "f{self.n}" }
+fn file(n: Int) -> File { File { n: n } }
+{ let xs = [file(1), file(2), file(3)]
+for f in xs.iter() { if f.n == 2 { continue }; if f.n == 3 { break }; print(f.n) } }
+fn second(xs: List<File>) -> Int { for f in xs.iter().skip(1) { if f.n == 2 { return f.n } }; 0 }
+{ let xs = [file(1), file(2), file(3)]
+print(second(xs)) }
+fn go(xs: List<File>) -> Result<Int, Str> { for f in xs.iter() { if f.n == 2 { Err("no")? } }; Ok(1) }
+{ let xs = [file(1), file(2), file(3)]
+print(go(xs)) }
+---
+// Lists in lists, tuples and Iters that lend what they were lent.
+resource File { n: Int }
+fn File.drop(self) { print("drop {self.n}") }
+fn File.name(self) -> Str { "f{self.n}" }
+fn file(n: Int) -> File { File { n: n } }
+{ let xs = [[file(1)], [file(2), file(3)]]
+for ys in xs.iter() { for f in ys.rev() { print(f.n) } }
+print(xs.iter().map(fn(ys) { ys.iter().map(File.name).to_list().join("+") }).to_list()) }
+fn List<T>.twice(self) -> Iter<T> { for x in self { yield x; yield x } }
+fn Iter<T>.pairs(self) -> Iter<(T, (Int, T))> { for await x in self { yield (x, (1, x)) } }
+{ let xs = [file(1), file(2)]
+for f in xs.twice() { print(f.n) }
+for (a, (i, b)) in xs.iter().pairs() { print("{a.n} {i} {b.n}") } }
+{ let ps = [("a", file(1)), ("b", file(2))]
+for (s, f) in ps.iter().filter(fn(p) { p.0 != "a" }) { print("{s} {f.n}") }
+for p in ps.iter().enumerate() { match p { (0, (s, _)) => print(s), (_, (_, f)) => print(f.n) } } }
+fn File.kids(self) -> List<File> { [file(self.n * 10), file(self.n * 10 + 1)] }
+{ let xs = [file(1), file(2)]
+for ks in xs.iter().map(File.kids) { print(ks.iter().map(File.name).to_list()) } }
+---
+// The list is a global, or the loop waits.
+resource File { n: Int }
+fn File.drop(self) { print("drop {self.n}") }
+fn File.name(self) -> Str { "f{self.n}" }
+fn file(n: Int) -> File { File { n: n } }
+let xs = [file(1), file(2)]
+for f in xs.iter() { print(f.n) }
+fn see() -> Int { xs.iter().map(fn(f) { f.n }).sum() }
+print(see())
+{ let xs = [file(1), file(2)]
+for f in xs.iter() { let g = fn() { 1 }
+await yield_now(); print(f.n + g()) }
+for await n in xs.iter().map(fn(f) { await yield_now(); f.n }) { await yield_now(); print(n) } }
+---
+// A list of other things may change while zip reads it.
+{
+    let xs = [1, 2, 3]
+    var ys = [4]
+    for (x, y) in xs.iter().zip(ys) {
+        print(x + y)
+        if x < 2 { ys.push(y + 1) }
+    }
+}
+---
+// What was made just for an Iter lasts until the code that uses it is done.
+resource File { n: Int, tag: Str }
+fn File.drop(self) { print("drop {self.n}{self.tag}") }
+fn File.name(self) -> Str { "f{self.n}" }
+fn open(ns: List<Int>, tag: Str) -> List<File> { ns.iter().map(fn(n) { File { n: n, tag: tag } }).to_list() }
+// Lent to code that makes an Iter of something else.
+fn File.words(self) -> Iter<Str> {
+    yield self.name()
+    yield self.tag
+}
+fn Option<T>.iter(self) -> Iter<T> { if let Some(x) = self { yield x } }
+fn both(a: File, b: File, it: Iter<Str>) -> Iter<Str> {
+    yield a.name()
+    for await s in it { yield s }
+    yield b.name()
+}
+fn total(f: File, it: Iter<Int>) -> Int { f.n + await it.sum() }
+// It hands on one that it made something for.
+fn names() -> Iter<Str> { open([1, 2], "h").iter().map(File.name) }
+fn wrong(s: Str) -> Result<Int, Str> { if s == "" { Err("empty") } else { Ok(1) } }
+fn leaves(s: Str) -> Result<Int, Str> {
+    Ok(open([1], "l").iter().skip(wrong(s)?).count())
+}
+fn returns() -> Int {
+    for f in open([1, 2, 3], "r").iter() { if f.n == 2 { return f.n } }
+    0
+}
+print(open([1, 2], "a").iter().map(File.name).to_list())
+print(open([1, 2], "b").iter().count())
+for (f, g) in open([1, 2], "c").iter().zip(open([3, 4], "d")) { print(f.name(), g.name()) }
+for f in open([1, 2], "e").iter() { print(f.name()); break }
+for f in open([1, 2], "f").iter().take(0) { print(f.name()) }
+for w in (File { n: 1, tag: "g" }).words() { print(w) }
+for w in both(a: File { n: 1, tag: "i" }, b: File { n: 2, tag: "j" }, (File { n: 3, tag: "k" }).words()) { print(w) }
+print(total(File { n: 1, tag: "m" }, [1, 2].iter()))
+for n in names() { print(n) }
+for n in names().take(1) { print(n) }
+print(leaves(""), leaves("x"))
+print(returns())
+for f in Some(File { n: 1, tag: "n" }).iter() { print(f.name()) }
+for i in 0..2 { for f in open([i], "o").iter().filter(fn(f) { f.n > 0 }) { print(f.name()); continue } }
+{
+    let f = File { n: 9, tag: "p" }
+    for w in f.words() { print(w) }
+    print(f.words().to_list(), f.words().map(fn(w) { w.byte_len() }).sum())
+}
+for await n in open([1, 2], "q").iter().map(fn(f) { await yield_now(); f.n }) { await yield_now(); print(n) }
+print("end")

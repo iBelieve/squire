@@ -207,7 +207,7 @@ fn Checker.lent_to_one(self, expr: Expr) -> Option<Str> {
 /// checked: what the arm names would change under it.
 pub fn Checker.not_lent_place(self, place: Option<Place>, how: Str) -> Result<Nil, Str> {
     let Some(changed) = place else { return Ok(nil) }
-    match self.lent_places.iter().find(fn(lent) { lent.0.overlaps(changed) }) {
+    match (self.lent_places + self.held_places).iter().find(fn(lent) { lent.0.overlaps(changed) }) {
         Some((lent, to)) => Err("{lent.shown()} is lent to {to}, so it cannot be {how} in it"),
         None => Ok(nil),
     }
@@ -228,7 +228,13 @@ pub fn Checker.lent_once(self, f: Str, args: List<Expr>, params: List<Ty>) -> Re
     // change that place under the arm.
     for place in places {
         let is_in = fn(lent: (Place, Str)) { place.fields.len() < lent.0.fields.len() && place.overlaps(lent.0) }
-        if let Some((lent, to)) = self.lent_places.iter().find(is_in) {
+        // One lent to an Iter in use is all its own.
+        let is_held = fn(lent: (Place, Str)) { place.overlaps(lent.0) }
+        let found = match self.lent_places.iter().find(is_in) {
+            Some(one) => Some(one),
+            None => self.held_places.iter().find(is_held),
+        }
+        if let Some((lent, to)) = found {
             return Err("{lent.shown()} is lent to {to}, so {place.shown()} cannot be passed to {f} in it")
         }
     }

@@ -84,6 +84,8 @@ const FILES: &[(&str, &str)] = &[
     ("inputs_tests.sq", include_str!("../../parser/inputs_tests.sq")),
     ("known.sq", include_str!("../../parser/known.sq")),
     ("layout.sq", include_str!("../../parser/layout.sq")),
+    ("lending.sq", include_str!("../../parser/lending.sq")),
+    ("lending_tests.sq", include_str!("../../parser/lending_tests.sq")),
     ("lexer.sq", include_str!("../../parser/lexer.sq")),
     ("lists_handed.sq", include_str!("../../parser/lists_handed.sq")),
     ("literals.sq", include_str!("../../parser/literals.sq")),
