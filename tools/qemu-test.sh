@@ -221,7 +221,7 @@ padded="$net/padded.wasm"
     printf '\0asm\x0d\0\x01\0\0\x82\x80\x60\x01x'
     head -c $((3 << 19)) /dev/zero
 } >"$padded"
-image_files+=("disk:user/padded.wasm=$padded")
+image_files+=("disk:user/apps/padded.wasm=$padded")
 image_args=()
 [[ "$profile" == release ]] || image_args+=(--debug)
 boot_image=$("$root/tools/build-image.sh" ${image_args[@]+"${image_args[@]}"} "$target_dir/squire/test.img" "${image_files[@]}")
@@ -455,7 +455,7 @@ shell_typist() {
     printf 'run hello.wasm disk\r'
     wait_for_line "hello finished" || return 0
     # The shell reads one of 1.5 MiB too, which has nothing to run.
-    printf 'run ../padded.wasm\r'
+    printf 'run padded.wasm\r'
     wait_for_match "^run: padded is not an app: " || return 0
     printf 'spawn spinner.wasm\r'
     wait_for_line "spinner runs in the background: stop spinner stops it" || return 0
