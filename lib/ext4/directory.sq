@@ -329,13 +329,43 @@ pub fn packed(entries: List<Raw>, size: Int) -> Bytes
     block
 }
 
+fn sorted(entries: List<Raw>, hasher: Hasher) -> List<(U32, Raw)> {
+    entries.iter().map(fn(one) { (hasher.hash(one.name), one) }).to_list().sort_by(fn(one) { one.0 })
+}
+
+/// `entries`, sorted by their names' hashes, in parts of at most `most` bytes,
+/// each with the hash that it starts with, as `halves` gives it. There is one
+/// part at least.
+pub fn by_hash(entries: List<Raw>, hasher: Hasher, most: Int) -> List<(U32, List<Raw>)>
+    requires most >= entry_size(MAX_NAME)
+    ensures result.len() > 0
+{
+    var parts = []
+    var part = []
+    var key = u32(0)
+    var size = 0
+    var last = u32(0)
+    for (next, one) in sorted(entries, hasher) {
+        if size + one.size() > most {
+            parts.push((key, take(part)))
+            size = 0
+            key = if next == last { next | 1 } else { next }
+        }
+        size += one.size()
+        part.push(one)
+        last = next
+    }
+    parts.push((key, part))
+    parts
+}
+
 /// `entries`, sorted by their names' hashes, in two parts of about the same
 /// size, and the hash that the second starts with. With the lowest bit set, the
 /// first one ends with names of that hash too.
 pub fn halves(entries: List<Raw>, hasher: Hasher) -> (List<Raw>, List<Raw>, U32)
     requires entries.len() >= 2
 {
-    let sorted = entries.iter().map(fn(one) { (hasher.hash(one.name), one) }).to_list().sort_by(fn(one) { one.0 })
+    let sorted = sorted(entries, hasher)
     let all = size_of(entries)
     // The first that is more after the middle than before it.
     var cut = 0
@@ -536,6 +566,13 @@ test "entries are packed into one block, or split by their hashes" {
     // Two with one hash.
     let (_, _, shared) = halves([others[0], others[0]], hasher)
     assert_eq(shared, hasher.hash(others[0].name) | 1)
+
+    let parts = by_hash(others + [others[0]].repeat(30), hasher, most: 264)
+    assert(parts.iter().all(fn(part) { size_of(part.1) <= 264 }), "a part is too large")
+    assert_eq(parts.iter().map(fn(part) { part.1.len() }).sum(), 49)
+    // Those 31 are in more than one part.
+    assert(parts.iter().any(fn(part) { part.0 == hasher.hash(others[0].name) | 1 }), "no part goes on")
+    assert_eq(by_hash([], hasher, most: 264), [(0, [])])
 
     assert_eq(raw_entries(packed([], 64))?, [])
     assert_eq(after_parent(packed(others, 1024))?, None)

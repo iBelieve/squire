@@ -4,8 +4,9 @@
 // An index that makes no sense, or is of a kind this does not know, is not
 // used: names are found by going through all of them, and it is dropped as
 // the folder changes. Programs go through all names then, too.
-use @/directory/{MAX_NAME, Raw, add, after_parent, check_name, damaged, entry_size, first_block, halves, has_tail, inode_of}
+use @/directory/{MAX_NAME, Raw, add, after_parent, by_hash, check_name, damaged, entry_size, first_block, halves, has_tail, inode_of}
 use @/directory/{next_block, packed, raw_entries, remove, size_of, with_new_sum, with_tail, without_tail}
+use @/extents/Tree
 use @/hash/{Hasher, hasher}
 use @/index/{Node, inner, new_inner, new_root, root}
 use @/inode/{Base, INDEXED, Inode, Kind}
@@ -89,6 +90,11 @@ fn Volume<D>.name_by_index(self, folder: Inode, name: Bytes) -> Result<Option<Op
 /// The way through the index of `folder` to the first block that can have
 /// `name`; None if it has no index that this knows.
 fn Volume<D>.path(self, folder: Inode, name: Bytes) -> Result<Option<Path>, Str> {
+    self.path_to(folder, fn(hasher) { hasher.hash(name) })
+}
+
+/// The way to the block for the hash that `wanted` gives.
+fn Volume<D>.path_to(self, folder: Inode, wanted: sync fn(Hasher) -> U32) -> Result<Option<Path>, Str> {
     let Some(about) = self.superblock.index else { return Ok(None) }
     if !folder.has_index {
         return Ok(None)
@@ -98,9 +104,9 @@ fn Volume<D>.path(self, folder: Inode, name: Bytes) -> Result<Option<Path>, Str>
     if levels > about.levels {
         return damaged()
     }
-    let wanted = hasher.hash(name)
-    let first = Step { block: 0, node: node, at: node.find(wanted) }
-    let path = Path { hasher: hasher, hash: wanted, levels: levels, steps: [first], leaf: 0 }
+    let key = wanted(hasher)
+    let first = Step { block: 0, node: node, at: node.find(key) }
+    let path = Path { hasher: hasher, hash: key, levels: levels, steps: [first], leaf: 0 }
     self.descend(folder, path, false)?
     Ok(Some(path))
 }
@@ -171,9 +177,7 @@ pub fn Volume<D>.enter(self, folder: Inode, name: Str, number: Int, kind: Kind) 
     }
     if folder.has_index {
         if let Ok(Some(path)) = self.path(folder, wanted) {
-            if self.enter_at(folder, path, wanted, number, kind)? {
-                return Ok(nil)
-            }
+            return self.enter_at(folder, path, wanted, number, kind)
         }
         self.drop_index(folder)?
     }
@@ -184,38 +188,33 @@ pub fn Volume<D>.enter(self, folder: Inode, name: Str, number: Int, kind: Kind) 
         }
         next = i + 1
     }
-    let count = self.blocks_of(folder)
-    if count == 1 {
-        if self.make_index(folder)? {
-            return self.enter(self.inode(folder.number)?, name, number, kind)
-        }
+    if self.make_index(folder)? {
+        return self.enter(self.inode(folder.number)?, name, number, kind)
     }
-    self.put_entries(folder, count, next_block(wanted, number, kind, self.entries_size()))
+    self.put_entries(folder, self.blocks_of(folder), next_block(wanted, number, kind, self.entries_size()))
 }
 
 /// Put `name` in the block that `path` leads to, which gets split if it is
-/// full. Gives false, with nothing changed, if the index has no room for that.
-fn Volume<D>.enter_at(self, folder: Inode, path: Path, name: Bytes, number: Int, kind: Kind) -> Result<Bool, Str>
+/// full. An error if the index has no room for that: Linux refuses more names
+/// then, too.
+fn Volume<D>.enter_at(self, folder: Inode, path: Path, name: Bytes, number: Int, kind: Kind) -> Result<Nil, Str>
     requires name.len() >= 1 && name.len() <= MAX_NAME
 {
     let size = self.entries_size()
     let block = self.entries_in(folder, path.leaf)?
     if let Some(new) = add(block: bytes(block), name, number, kind)? {
-        self.put_entries(folder, path.leaf, new)?
-        return Ok(true)
+        return self.put_entries(folder, path.leaf, new)
     }
     let all = raw_entries(block)?
     if size_of(all) + entry_size(name.len()) <= size {
         // There is room, but in pieces.
-        self.put_with(folder, path.leaf, block: packed(all, size), name, number, kind)?
-        return Ok(true)
+        return self.put_with(folder, path.leaf, block: packed(all, size), name, number, kind)
     }
     let most = self.superblock.index.map(fn(about) { about.levels }).unwrap_or(0)
     if path.levels >= most && path.steps.iter().all(fn(step) { step.node.is_full() }) {
-        return Ok(false)
+        return Err("the folder has as many names as its index has room for")
     }
-    self.split(folder, path, all, name, number, kind)?
-    Ok(true)
+    self.split(folder, path, all, name, number, kind)
 }
 
 /// Move about half of `all`, which is in the block that `path` leads to, to a
@@ -286,20 +285,94 @@ fn Volume<D>.add_pair(self, folder: Inode, path: Path, hash: U32, block: Int) ->
     Ok(nil)
 }
 
-/// Give `folder`, whose names are all in its first block, an index: they move
-/// to its second. Gives false, with nothing changed, if it cannot have one.
+/// Give `folder` an index, and its names new places by their hashes. Gives
+/// false, with nothing changed, if it cannot have one: also if that is more
+/// than the transaction under way has room for, or if the index would soon be
+/// full.
 fn Volume<D>.make_index(self, folder: Inode) -> Result<Bool, Str> {
     let Some(about) = self.superblock.index else { return Ok(false) }
-    let Some((parent, others)) = after_parent(self.entries_in(folder, 0)?)? else { return Ok(false) }
-    if hasher(about.kind, about.seed, about.signed) == None {
+    let Some(hasher) = hasher(about.kind, about.seed, about.signed) else { return Ok(false) }
+    let count = self.blocks_of(folder)
+    let most = most_leaves(size: self.superblock.block_size, levels: about.levels)
+    if count == 0 || 2 * count + SPARE > self.room() || 2 * count > most {
         return Ok(false)
     }
-    self.put_entries(folder, 1, packed(others, self.entries_size()))?
-    var first = first_block(inode: folder.number, parent: parent, size: self.superblock.block_size)
-    self.put_node(folder, 0, new_root(first, kind: about.kind, block: 1, self.has_sums()))?
-    let base = self.base(folder.number)?
-    self.put_base(folder.number, Base { flags: base.flags | INDEXED, ..base }, true)?
+    let Some((parent, found)) = after_parent(self.first_entries(folder)?)? else { return Ok(false) }
+    let others = found + self.entries_after_first(folder)?
+    // A quarter stays free, so that they are not split at once.
+    let leaves = by_hash(others, hasher, most: self.entries_size() * 3 / 4)
+    self.start_index(folder, parent, kind: about.kind, leaves[0].1)?
+    for (key, leaf) in leaves.iter().skip(1) {
+        self.add_leaf(folder, key, leaf)?
+    }
     Ok(true)
+}
+
+/// Make `folder` one with an index of hashes of `kind`, and only the names
+/// `leaf`.
+fn Volume<D>.start_index(self, folder: Inode, parent: Int, kind: Int, leaf: List<Raw>) -> Result<Nil, Str> {
+    self.keep_first_block(folder)?
+    self.put_entries(folder, 1, packed(leaf, self.entries_size()))?
+    var first = first_block(inode: folder.number, parent: parent, size: self.superblock.block_size)
+    self.put_node(folder, 0, new_root(first, kind: kind, block: 1, self.has_sums()))?
+    let base = self.base(folder.number)?
+    self.put_base(folder.number, Base { flags: base.flags | INDEXED, ..base }, true)
+}
+
+/// Give `folder` a new block with the names `leaf`, for hashes from `key` on,
+/// which is higher than all that its index has.
+fn Volume<D>.add_leaf(self, folder: Inode, key: U32, leaf: List<Raw>) -> Result<Nil, Str> {
+    let now = self.inode(folder.number)?
+    let Some(path) = self.path_to(now, fn(_) { key })? else { return damaged() }
+    let number = self.blocks_of(now)
+    self.put_entries(now, number, packed(leaf, self.entries_size()))?
+    self.add_pair(now, path, key, number)
+}
+
+fn Volume<D>.entries_after_first(self, folder: Inode) -> Result<List<Raw>, Str> {
+    var all = []
+    var next = 1
+    while let Some((i, block)) = self.folder_block(folder, next)? {
+        for one in raw_entries(block)? {
+            all.push(one)
+        }
+        next = i + 1
+    }
+    Ok(all)
+}
+
+/// How many blocks a change takes at most, other than those of a new index.
+const SPARE = 40
+
+/// About how many blocks of names an index has room for, with `levels` levels
+/// of nodes in blocks of `size` bytes.
+fn most_leaves(size: Int, levels: Int) -> Int
+    requires size >= 1024 && levels >= 0
+{
+    // A pair takes 8 bytes, and the root has less room for them.
+    var most = size / 8 - 5
+    for _ in 0..levels {
+        most *= size / 8 - 2
+    }
+    most
+}
+
+/// The entries of the first block of `folder`, or none if it is a hole.
+fn Volume<D>.first_entries(self, folder: Inode) -> Result<Bytes, Str>
+    ensures Ok(block) => block.len() == self.entries_size()
+{
+    match self.folder_block(folder, 0)? {
+        Some((0, block)) => Ok(block),
+        _ => Ok(packed([], self.entries_size())),
+    }
+}
+
+/// Free all blocks of `folder` but its first.
+fn Volume<D>.keep_first_block(self, folder: Inode) -> Result<Nil, Str> {
+    let size = self.superblock.block_size
+    let tree = Tree.read(self.blocks, folder.map, folder.seed)?
+    self.cut(tree, size)?
+    self.put_tree(folder.number, tree, size)
 }
 
 /// Make `folder` one without an index. Its nodes are blocks with no entries

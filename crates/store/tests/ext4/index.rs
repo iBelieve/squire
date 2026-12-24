@@ -234,3 +234,71 @@ fn damaged_indexes_do_not_stop_it() {
         }
     });
 }
+
+/// A folder that has many names, but no index, gets one; and one whose index
+/// has no room left refuses more names.
+#[test]
+fn indexes_come_and_fill_up() {
+    in_threads("ext4-index-comes", 2 * OPTIONS.len(), |i, judges| {
+        let options = &OPTIONS[i % 2];
+        let what = format!("{options:?}, {i}");
+        let long = |i: usize| format!("{i:0>250}");
+        let add = |from: usize, to: usize| {
+            let mut lines = Vec::new();
+            for i in from..to {
+                lines.push(format!("link|/file|/f/{}", long(i)));
+                if i % 50 == 49 {
+                    lines.push("commit".to_string());
+                }
+            }
+            lines
+        };
+        let end = |mut lines: Vec<String>| {
+            lines.push("commit".into());
+            lines
+        };
+        let disk = judges.empty(options, 64);
+        let start = ["file|/file".to_string(), "folder|/f".into()];
+        let path = judges.dir.join("comes.img");
+        let feature = |disk: &[u8], feature: &str| {
+            fs::write(&path, disk).unwrap();
+            judges.debugfs(&path, &format!("feature {feature}"));
+            Arc::new(fs::read(&path).unwrap())
+        };
+        let (machine, count) = if i < 2 {
+            let mut machine = Machine::on(&feature(&disk, "-dir_index"));
+            change(&mut machine, &end([start.to_vec(), add(0, 1000)].concat()), &what);
+            assert!(!judges.has_index(&machine.data, "/f"), "{what}");
+            let mut machine = Machine::on(&feature(&machine.data, "dir_index"));
+            change(&mut machine, &end(add(1000, 1010)), &what);
+            assert!(judges.has_index(&machine.data, "/f"), "{what}");
+            judges.check(&machine.data, false, &what);
+            (machine, 1010)
+        } else {
+            // Linux finds the index of such names full at 20,772.
+            let mut machine = Machine::on(&disk);
+            change(
+                &mut machine,
+                &end([start.to_vec(), add(0, 15_000)].concat()),
+                &what,
+            );
+            assert!(judges.has_index(&machine.data, "/f"), "{what}");
+            let more = add(15_000, 40_000);
+            let args: Vec<&str> = std::iter::once("change")
+                .chain(more.iter().map(String::as_str))
+                .collect();
+            machine.lines.clear();
+            let why = "the folder has as many names as its index has room for";
+            assert_eq!(run(&mut machine, &args, &what), Err(why.into()), "{what}");
+            judges.check(&machine.data, false, &what);
+            assert!(judges.has_index(&machine.data, "/f"), "{what}");
+            let count = 15_000 + 50 * machine.lines.len();
+            (machine, count)
+        };
+        let mut found = walk(&machine.data, &what);
+        found.retain(|line| line.starts_with("/f/"));
+        let names: Vec<&str> = found.iter().map(|line| &line[3..253]).collect();
+        let wanted: Vec<String> = (0..count).map(long).collect();
+        assert!(names == wanted, "{what}: other names");
+    });
+}

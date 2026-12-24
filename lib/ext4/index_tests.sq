@@ -6,7 +6,7 @@ use @/hash/hasher
 use @/index/{inner, root}
 use @/inode/Inode
 use @/memory/{BLOCK, Format, Memory, formatted}
-use @/superblock/START
+use @/superblock/{START, recovering}
 use @/volume/Volume
 
 /// So long that three of them fit in a block.
@@ -86,6 +86,38 @@ test "the room that removed names leave is used, in pieces too" {
     assert_eq(names_on(disk)?, (short.iter().take(3).to_list() + long).sort())
 }
 
+test "a folder that has many names and no index gets one as it grows" {
+    let disk = formatted(.Checked)?
+    let features = disk.data.u32_le(START + 0x5c)
+    disk.data = with_features(take(disk.data), features & !0x20)
+    var volume = Volume.open_to_write(disk)?
+    let _ = volume.create_folder(volume.root()?, "folder")?
+    let _ = volume.create(volume.root()?, "file")?
+    add_names(volume, (0..18).iter().map(long_name).to_list())?
+    assert_eq((folder_of(volume)?.has_index, folder_of(volume)?.size), (false, 6 * BLOCK))
+
+    disk.data = with_features(take(disk.data), features)
+    volume = Volume.open_to_write(disk)?
+    // The transaction has no room for it at first.
+    let file = volume.write(volume.create(volume.root()?, "large")?, 0, bytes(30 * BLOCK))?
+    volume.link(file: file, folder: folder_of(volume)?, long_name(18))?
+    assert_eq(folder_of(volume)?.has_index, false)
+    volume.commit()?
+    var next = 19
+    while !folder_of(volume)?.has_index {
+        add_names(volume, [long_name(next)])?
+        next += 1
+    }
+    assert(next < 24, "it got no index with its next block")
+    assert_eq(names_on(disk)?, (0..next).iter().map(long_name).to_list().sort())
+}
+
+/// The disk `data` with `features` in place of those that can be ignored.
+fn with_features(own data: Bytes, features: U32) -> Bytes {
+    data.set_le(START + 0x5c, features)
+    recovering(data, START, false)
+}
+
 /// Fill block `i` of the folder, a node, with pairs for hashes that no name
 /// has.
 fn fill(disk: Memory, i: Int) -> Result<Nil, Str> {
@@ -121,16 +153,17 @@ test "an index gets another level when its root is full, and then more nodes" {
             volume = Volume.open_to_write(disk)?
         }
     }
-    // With both full there is no room left, so the index goes.
+    // With both full there is no room left.
     let top = root(volume.whole_block(folder_of(volume)?, 0)?, true)?.0
     for i in [0, top.block(0), top.block(1)] {
         fill(disk, i)?
     }
     volume = Volume.open_to_write(disk)?
-    while folder_of(volume)?.has_index {
-        add_names(volume, [long_name(next)])?
+    while add_names(volume, [long_name(next)]) is Ok(_) {
         next += 1
     }
+    assert_eq(add_names(volume, [long_name(next)]), Err("the folder has as many names as its index has room for"))
+    volume.abort()
     assert_eq(names_on(disk)?, (0..next).iter().map(long_name).to_list().sort())
 }
 

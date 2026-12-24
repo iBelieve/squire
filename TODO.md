@@ -10,8 +10,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Change files that ext2 or ext3 made, which have no extents. If Linux was removing one when the power failed, the disk needs `e2fsck` before Squire can write to it.
 - Give the journal that Squire writes checksums, so that damage to it is noticed after a crash. They would be of all that is written, file contents too, and CRC-32C takes about 25 ms for 1 MiB.
 - Make symbolic links. They can only be read.
-- Give a folder with many names an index if it has none, as one from a disk that Squire made before it kept indexes. `e2fsck -D` makes one, on disks with the feature (`dir_index`).
-- Keep the index of a folder whose index has no room left: from about 20,000 of the longest names on with blocks of 1 KiB, and millions with 4 KiB. It is dropped then, where Linux refuses more names. Linux miscounts the links of such a folder if it has more than 65,000 folders in it, until `e2fsck` puts that right.
 - Handle names that are not UTF-8. One such name makes its folder unreadable.
 - Read a block without copying it. Each read copies 4 KiB out of the cache, because the language cannot lend out part of a value.
 

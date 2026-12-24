@@ -268,7 +268,7 @@ pub fn Volume<D>.put_base(self, number: Int, new: Base, contents: Bool) -> Resul
 
 /// Write `tree` as the extents of inode `number`, which has `size` bytes
 /// now.
-fn Volume<D>.put_tree(self, number: Int, tree: Tree, size: Int) -> Result<Nil, Str>
+pub fn Volume<D>.put_tree(self, number: Int, tree: Tree, size: Int) -> Result<Nil, Str>
     requires size >= 0
 {
     let block_size = self.superblock.block_size
@@ -380,7 +380,7 @@ fn Volume<D>.resize(self, inode: Inode, length: Int) -> Result<Inode, Str> {
 }
 
 /// Take what is past byte `length` out of `tree`, a file's extents.
-fn Volume<D>.cut(self, tree: Tree, length: Int) -> Result<Nil, Str>
+pub fn Volume<D>.cut(self, tree: Tree, length: Int) -> Result<Nil, Str>
     requires length >= 0
 {
     let size = self.superblock.block_size
