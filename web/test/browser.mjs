@@ -69,6 +69,15 @@ try {
   await type('let s: Int = "a"');
   assert.equal(await page.locator("#output div.error").last().innerText(), "type error: s should be Int, not Str");
 
+  // The longest expression the parser takes, in brackets, fits the stack of
+  // the worker, which is the smallest that the compiler runs on. (The call of
+  // len counts too.)
+  const long = (n) => `${"[".repeat(58)}true${" && true".repeat(n - 1)}${"]".repeat(58)}.len()`;
+  await type(long(64));
+  assert.equal((await lines()).at(-1), "1 : Int");
+  await type(long(65));
+  assert.match((await lines()).at(-1), /^syntax error: .*more than 64 operators and calls in a row/);
+
   // Stop throws the session away and starts a new one. The button shows
   // once a run takes 300 ms; this loop takes longer before its 10 million
   // steps are up, but the test clicks at once rather than race it.
