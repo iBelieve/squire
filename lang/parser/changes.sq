@@ -1,6 +1,6 @@
 // What an input does to those before it. Their code stays as it is, so nothing that
 // it relies on can change, unless it is defined again too.
-use @/checker/{Checker, User, impl_tag}
+use @/checker/{Checker, HOLD, User, impl_tag}
 use @/known/{Global, Known, Slot, TypeInfo, TypeParam}
 use @/lexer/Pos
 use @/scope/method_parts
@@ -157,17 +157,46 @@ fn Checker.run_by_impls(self) -> Map<Str, List<Str>> {
     run
 }
 
+/// Fail if code that has a lock takes another, itself or through others: two tasks that
+/// each have one and wait for the other's would wait forever.
+pub fn Checker.locks_are_alone(self) -> Result<Nil, Str> {
+    let run = self.run_by_impls()
+    let alone = fn(who: Str, uses: Set<Str>) {
+        let Some((_, through)) = self.reached(run, from: uses, fn(name) { if name == HOLD { Some(true) } else { None } }) else { return Ok(nil) }
+        let how = if through == HOLD { "" } else { " (in {through})" }
+        Err("{who} has a lock and takes another{how}, so two tasks could wait for each other forever: take the second one after the first is free, or keep what both hold in one Lock")
+    }
+    let start = self.at
+    for (at, uses) in self.held {
+        self.at = at
+        alone("this", uses)?
+    }
+    // What functions of earlier inputs call may be defined again now.
+    self.at = start
+    for (name, global) in self.known.globals.iter() {
+        for uses in global.held {
+            alone(name, uses)?
+        }
+    }
+    Ok(nil)
+}
+
 /// The first of what the functions `from` read that is set after the `i`th statement,
 /// and which of them reads it.
 fn Checker.set_later(self, places: Map<Str, Int>, run: Map<Str, List<Str>>, from: Set<Str>, i: Int) -> Option<(Str, Str)> {
+    self.reached(run, from, fn(name) { places.get(name).map(fn(at) { at > i }) })
+}
+
+/// The first global that `is_it` is true for among those that `from` use, themselves or
+/// through others, and which of them does. What one uses counts only if `is_it` gives
+/// None for it. `run` has what each impl runs.
+fn Checker.reached(self, run: Map<Str, List<Str>>, from: Set<Str>, is_it: fn(Str) -> Option<Bool>) -> Option<(Str, Str)> {
     var seen: Set<Str> = Set()
     var left = from.iter().to_list().sort().iter().map(fn(name) { (name, name) }).to_list()
     while left.len() > 0 {
         let (name, through) = left.pop()
-        if let Some(at) = places.get(name) {
-            if at > i {
-                return Some((name, through))
-            }
+        if let Some(is_found) = await is_it(name) {
+            if is_found { return Some((name, through)) }
             continue
         }
         if seen.contains(name) {
