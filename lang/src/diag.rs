@@ -274,7 +274,7 @@ impl Checked {
     }
 }
 
-/// What a `todo()` left in says: [`TODO`]'s message.
+/// What a `todo()` left in says.
 pub const TODO_MESSAGE: &str = "todo() marks code not written yet: write it, then delete the todo()";
 
 /// `found` with an error for each `todo()` the checker saw in the last

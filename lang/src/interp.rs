@@ -297,7 +297,7 @@ pub struct State {
     /// Resources that globals held before the input defined them again,
     /// dropped once it finishes; and fields a call of a module's export
     /// replaced while others waited. Each with how many calls had begun
-    /// ([`Interp::opened`]): it drops once those have ended, as one that
+    /// ([`State::opened`]): it drops once those have ended, as one that
     /// waits may be lending it.
     retired: RefCell<Vec<(u64, Value)>>,
     /// How many calls of a module's exports ever began ([`Interp::calls`]),
@@ -3190,8 +3190,8 @@ struct Open<'a> {
 }
 
 /// What a task keeps of the interpreter while it does not run: as it
-/// suspends, its own [`Interp::depth`], [`Interp::line`] and
-/// [`Interp::deferred`] make way for the next task's.
+/// suspends, its own [`State::depth`], [`State::line`] and
+/// [`State::deferred`] make way for the next task's.
 #[derive(Default)]
 struct Saved {
     depth: u32,

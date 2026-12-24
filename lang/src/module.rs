@@ -433,9 +433,9 @@ impl FuncKind {
 }
 
 impl Func {
-    /// Whether a call has to name the parameter `at`, as
-    /// [`crate::check::Slot::named`]: it is optional, or beside another of
-    /// its type.
+    /// Whether a call has to name the parameter `at`, as the
+    /// checker's `Slot.named` (`lang/parser/known.sq`): it is optional, or
+    /// beside another of its type.
     fn is_named(&self, at: usize) -> bool {
         let required = |at: usize| {
             let name = self.names.get(at)?;
