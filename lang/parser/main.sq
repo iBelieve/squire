@@ -1,5 +1,6 @@
 // The front of the Squire compiler, written in Squire: the lexer (lexer.sq),
-// the parser (parser.sq), packages (package.sq) and the checker (checking.sq).
+// the parser (parser.sq), packages (package.sq) and the checker (checking.sq). And the
+// end of its back: the module that a program compiles to (module.sq).
 // The rest (lang/src) calls it as a component: see lang/src/front.rs, and
 // tools/seed.sh for how it is compiled when there is no compiler yet.
 use @/checking/Session
@@ -11,6 +12,7 @@ provide Syntax {
     use @/checking/{Refusal, World}
     use @/fakes/{Import, ImportParam}
     use @/lexer/{Pos, SyntaxError}
+    use @/module/{Code, Func, Global, HostFunc, Names, Parts, Print, Section, Segment}
     use @/package/{Library, Package, Problem, Source, Sources}
     use @/purity/Pure
 
@@ -61,6 +63,9 @@ provide Syntax {
         writer.program(files.program(Set.from(world.iter()), tests)?)
         Ok(finished(writer))
     }
+
+    /// The WebAssembly module of `parts`, in pieces because a list holds only so much.
+    fn module(parts: Parts) -> Result<List<Bytes>, Str> { parts.module() }
 
     /// Checks one input after another, each with what those before it define: the
     /// prelude first. A checked input is written as lang/parser/wire_checked.sq says.
@@ -118,6 +123,24 @@ test "tokens and trees are sent as numbers" {
     // of a variable.
     let tree = Syntax.parse("a", 3).map_err(fn(e) { e.message })?
     assert_eq((tree.numbers, tree.texts), ([[1, 3, 1, 3, 0, 0, 3, 1, 7, 0]], ["a"]))
+}
+
+test "a module is written from its parts" {
+    let parts = Parts {
+        sections: [Section { id: 3, count: 0, items: bytes(0) }],
+        print: .Nowhere,
+        funcs: [Func { ty: 5, code: None }],
+        runtime_funcs: 1,
+        imports: [],
+        globals: [],
+        exports: [("run", 0)],
+        declared: [],
+        segments: [],
+        texts: None,
+        names: None,
+    }
+    // Its start, and the section 3 with a function of type 5.
+    assert_eq(Syntax.module(parts)?, [bytes([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 3, 2, 1, 5])])
 }
 
 test "what is wrong is sent with its place" {
