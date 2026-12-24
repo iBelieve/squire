@@ -1,5 +1,6 @@
-//! aarch64 stage 1 translation tables: 4 KiB granule, 39-bit virtual
-//! addresses, so a walk starts at level 1.
+//! aarch64 stage 1 translation tables: 4 KiB granule, and virtual addresses
+//! of up to 48 bits. A walk starts at level 1 if they have at most 39, else
+//! at level 0.
 //!
 //! [`AddressSpace::map`] picks the largest block that fits each piece of a
 //! range: 1 GiB at level 1, 2 MiB at level 2, else 4 KiB pages at level 3.
@@ -12,8 +13,6 @@ use core::fmt;
 
 pub const PAGE_SIZE: usize = 4096;
 const ENTRIES: usize = 512;
-/// Virtual addresses are 39 bits wide (TCR_EL1.T0SZ = 25).
-pub const VA_BITS: u32 = 39;
 
 /// One translation table: 512 descriptors, one 4 KiB page.
 #[repr(C, align(4096))]
@@ -102,7 +101,7 @@ const UXN: u64 = 1 << 54;
 /// Output address bits `[47:12]`.
 const ADDRESS_MASK: u64 = 0x0000_ffff_ffff_f000;
 
-/// Bytes covered by one entry at `level` (1 to 3).
+/// Bytes covered by one entry at `level` (0 to 3).
 const fn entry_size(level: usize) -> usize {
     PAGE_SIZE << (9 * (3 - level))
 }
@@ -134,7 +133,7 @@ fn leaf_descriptor(pa: usize, level: usize, perms: Permissions) -> u64 {
 pub enum MapError {
     /// The address, physical address or length is not page aligned.
     Unaligned,
-    /// The range goes past the 39-bit virtual address space.
+    /// The range goes past the end of the address space.
     OutOfRange,
     /// Part of the range is already mapped.
     AlreadyMapped(usize),
@@ -155,7 +154,7 @@ impl fmt::Display for MapError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             MapError::Unaligned => write!(f, "range is not page aligned"),
-            MapError::OutOfRange => write!(f, "range is outside the {VA_BITS}-bit address space"),
+            MapError::OutOfRange => write!(f, "range is outside the address space"),
             MapError::AlreadyMapped(va) => write!(f, "{va:#x} is already mapped"),
             MapError::OutOfMemory => write!(f, "out of memory for translation tables"),
             MapError::NotMapped(va) => write!(f, "{va:#x} is not mapped"),
@@ -197,16 +196,43 @@ pub unsafe trait TableAllocator {
     fn table_at(&mut self, pa: usize) -> *mut Table;
 }
 
-/// A tree of translation tables rooted at a level 1 table.
+/// A tree of translation tables.
 pub struct AddressSpace<A: TableAllocator> {
     root: usize,
+    /// How many bits its virtual addresses have.
+    va_bits: u32,
+    /// The root table's level: 0 or 1.
+    first_level: usize,
     alloc: A,
 }
 
 impl<A: TableAllocator> AddressSpace<A> {
-    pub fn new(mut alloc: A) -> Result<Self, MapError> {
+    /// An address space with nothing mapped, of virtual addresses with
+    /// `va_bits` bits (31 to 48).
+    pub fn new(mut alloc: A, va_bits: u32) -> Result<Self, MapError> {
+        assert!(
+            (31..=48).contains(&va_bits),
+            "no tables for {va_bits}-bit addresses"
+        );
         let root = alloc.alloc_table().ok_or(MapError::OutOfMemory)?;
-        Ok(AddressSpace { root, alloc })
+        Ok(AddressSpace {
+            root,
+            va_bits,
+            first_level: if va_bits > 39 { 0 } else { 1 },
+            alloc,
+        })
+    }
+
+    /// The end of the `len` bytes at `va`, if they are whole pages in the
+    /// address space.
+    fn end_of(&self, va: usize, len: usize) -> Result<usize, MapError> {
+        if !(va | len).is_multiple_of(PAGE_SIZE) {
+            return Err(MapError::Unaligned);
+        }
+        match va.checked_add(len) {
+            Some(end) if end <= 1 << self.va_bits => Ok(end),
+            _ => Err(MapError::OutOfRange),
+        }
     }
 
     /// The table allocator, for example to find the tables it handed out.
@@ -214,20 +240,17 @@ impl<A: TableAllocator> AddressSpace<A> {
         &self.alloc
     }
 
-    /// Physical address of the level 1 table, for TTBR0_EL1.
+    /// Physical address of the root table, for TTBR0_EL1 or TTBR1_EL1.
     pub fn root(&self) -> usize {
         self.root
     }
 
     /// Map `len` bytes at virtual address `va` to physical address `pa`.
     pub fn map(&mut self, va: usize, pa: usize, len: usize, perms: Permissions) -> Result<(), MapError> {
-        if !(va | pa | len).is_multiple_of(PAGE_SIZE) {
+        if !pa.is_multiple_of(PAGE_SIZE) {
             return Err(MapError::Unaligned);
         }
-        let end = va.checked_add(len).ok_or(MapError::OutOfRange)?;
-        if end > 1 << VA_BITS {
-            return Err(MapError::OutOfRange);
-        }
+        let end = self.end_of(va, len)?;
         let (mut va, mut pa) = (va, pa);
         while va < end {
             // The largest block that is aligned on both sides and fits.
@@ -247,7 +270,7 @@ impl<A: TableAllocator> AddressSpace<A> {
     /// Install one leaf descriptor at `level`, creating tables on the way.
     fn map_one(&mut self, va: usize, pa: usize, level: usize, perms: Permissions) -> Result<(), MapError> {
         let mut table = self.root;
-        for current in 1..level {
+        for current in self.first_level..level {
             let entry = self.entry(table, va, current);
             // SAFETY: `entry` points into a live table owned by this tree.
             let desc = unsafe { *entry };
@@ -299,13 +322,7 @@ impl<A: TableAllocator> AddressSpace<A> {
         perms: Permissions,
         tlb: &mut impl Tlb,
     ) -> Result<(), MapError> {
-        if !(va | len).is_multiple_of(PAGE_SIZE) {
-            return Err(MapError::Unaligned);
-        }
-        let end = va.checked_add(len).ok_or(MapError::OutOfRange)?;
-        if end > 1 << VA_BITS {
-            return Err(MapError::OutOfRange);
-        }
+        let end = self.end_of(va, len)?;
         let mut va = va;
         while va < end {
             va += self.protect_one(va, end, perms, tlb)?;
@@ -324,7 +341,7 @@ impl<A: TableAllocator> AddressSpace<A> {
         tlb: &mut impl Tlb,
     ) -> Result<usize, MapError> {
         let mut table = self.root;
-        for level in 1..=3 {
+        for level in self.first_level..=3 {
             let entry = self.entry(table, va, level);
             // SAFETY: `entry` points into a live table owned by this tree.
             let desc = unsafe { *entry };
@@ -363,13 +380,7 @@ impl<A: TableAllocator> AddressSpace<A> {
     /// `tlb` hears of every descriptor that went away. Until this returns,
     /// what the range mapped to may still be read and written through it.
     pub fn unmap(&mut self, va: usize, len: usize, tlb: &mut impl Tlb) -> Result<(), MapError> {
-        if !(va | len).is_multiple_of(PAGE_SIZE) {
-            return Err(MapError::Unaligned);
-        }
-        let end = va.checked_add(len).ok_or(MapError::OutOfRange)?;
-        if end > 1 << VA_BITS {
-            return Err(MapError::OutOfRange);
-        }
+        let end = self.end_of(va, len)?;
         let mut va = va;
         while va < end {
             va += self.unmap_one(va, end, tlb)?;
@@ -381,7 +392,7 @@ impl<A: TableAllocator> AddressSpace<A> {
     /// size.
     fn unmap_one(&mut self, va: usize, end: usize, tlb: &mut impl Tlb) -> Result<usize, MapError> {
         let mut table = self.root;
-        for level in 1..=3 {
+        for level in self.first_level..=3 {
             let entry = self.entry(table, va, level);
             // SAFETY: `entry` points into a live table owned by this tree.
             let desc = unsafe { *entry };
@@ -453,7 +464,7 @@ impl<A: TableAllocator> AddressSpace<A> {
     /// permissions, or `None` if it is unmapped.
     pub fn translate(&mut self, va: usize) -> Option<(usize, Permissions)> {
         let mut table = self.root;
-        for level in 1..=3 {
+        for level in self.first_level..=3 {
             // SAFETY: `entry` points into a live table owned by this tree.
             let desc = unsafe { *self.entry(table, va, level) };
             if desc & VALID == 0 {
@@ -516,11 +527,13 @@ mod tests {
         }
     }
 
+    /// The kernel's identity map has as many.
+    const VA_BITS: u32 = 39;
     const GIB: usize = 1 << 30;
     const MIB: usize = 1 << 20;
 
     fn space() -> AddressSpace<HostTables> {
-        AddressSpace::new(HostTables::default()).unwrap()
+        AddressSpace::new(HostTables::default(), VA_BITS).unwrap()
     }
 
     #[test]
@@ -798,6 +811,35 @@ mod tests {
         assert_eq!(tlb.invalidated, [2 * MIB, 4 * MIB]);
         assert_eq!(s.translate(2 * MIB), None);
         assert_eq!(s.translate(4 * MIB), None);
+    }
+
+    #[test]
+    fn more_than_39_bits_take_a_level_more() {
+        let mut s = AddressSpace::new(HostTables::default(), 40).unwrap();
+        let mut tlb = Recorder::default();
+        // One page on each side of the 39-bit line: under two level 0
+        // entries, so nothing is shared but the root.
+        let line = 1 << 39;
+        s.map(line - PAGE_SIZE, 0x8000_0000, 2 * PAGE_SIZE, Permissions::DATA)
+            .unwrap();
+        assert_eq!(s.alloc.0.len(), 1 + 2 * 3);
+        assert_eq!(s.translate(line - 1), Some((0x8000_0fff, Permissions::DATA)));
+        assert_eq!(s.translate(line), Some((0x8000_1000, Permissions::DATA)));
+        assert_eq!(s.translate(0), None);
+        s.protect(line, PAGE_SIZE, Permissions::READ_ONLY, &mut tlb)
+            .unwrap();
+        assert_eq!(s.translate(line), Some((0x8000_1000, Permissions::READ_ONLY)));
+        s.unmap(line - PAGE_SIZE, 2 * PAGE_SIZE, &mut tlb).unwrap();
+        assert_eq!(tlb.invalidated, [line, line - PAGE_SIZE, line]);
+        assert_eq!(s.translate(line), None);
+        // Blocks as with 39 bits, up to the last byte.
+        let end = 1 << 40;
+        s.map(end - GIB, GIB, GIB, Permissions::DATA).unwrap();
+        assert_eq!(s.translate(end - 1), Some((2 * GIB - 1, Permissions::DATA)));
+        assert_eq!(
+            s.map(end, 0, PAGE_SIZE, Permissions::DATA),
+            Err(MapError::OutOfRange)
+        );
     }
 
     #[test]

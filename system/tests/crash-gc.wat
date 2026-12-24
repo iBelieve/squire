@@ -13,7 +13,9 @@
 ;; has after its name: none, `unreachable`; one, a load past the end of its
 ;; memory; two, an integer division by zero; three, a field of a null
 ;; struct; four, a call through a null function reference; five, a call
-;; through an empty table entry; six, endless recursion.
+;; through an empty table entry; six, endless recursion; seven, a load in the
+;; guard after the 4 GiB of addresses that a memory has; eight, a load half
+;; past the end of memory that has grown.
 (component
   (import "squire:console/console@0.1.0" (instance $console
     (export "print" (func (param "line" string)))))
@@ -58,6 +60,8 @@
     (data (i32.const 0x500) "trapping with a call through a null reference")
     (data (i32.const 0x600) "trapping with a call through an empty table entry")
     (data (i32.const 0x700) "trapping with endless recursion")
+    (data (i32.const 0x800) "trapping with a load in the guard after 4 GiB")
+    (data (i32.const 0x900) "trapping with a load half past the end of grown memory")
 
     ;; Kept in globals, so that no compiler can see the traps coming.
     (global $zero (mut i32) (i32.const 0))
@@ -97,6 +101,23 @@
         (then
           (call $print (i32.const 0x700) (i32.const 31))
           (drop (call $deep (i32.const 0)))))
+      (if (i32.eq (local.get $count) (i32.const 8))
+        (then
+          (call $print (i32.const 0x800) (i32.const 45))
+          ;; 16 MiB past the biggest address.
+          (drop (i32.load offset=0x1000000 (i32.sub (global.get $zero) (i32.const 1))))))
+      (if (i32.eq (local.get $count) (i32.const 9))
+        (then
+          (call $print (i32.const 0x900) (i32.const 54))
+          (if (i32.ne (memory.grow (i32.const 1)) (i32.const 1))
+            (then unreachable))
+          ;; The new page is there, and zeroed, to its last byte.
+          (i32.store (i32.add (i32.const 0xfffe) (global.get $zero)) (i32.const 0x12345678))
+          (if (i32.ne (i32.load (i32.add (i32.const 0x10000) (global.get $zero))) (i32.const 0x1234))
+            (then unreachable))
+          (if (i32.load (i32.add (i32.const 0x1fffc) (global.get $zero)))
+            (then unreachable))
+          (drop (i32.load (i32.add (i32.const 0x1fffe) (global.get $zero))))))
       ;; Reached only if a trap did not happen. Ok(()): the discriminant 0,
       ;; in the return area.
       (i32.store (i32.const 0x10) (i32.const 0))

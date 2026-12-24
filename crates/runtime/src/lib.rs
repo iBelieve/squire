@@ -62,6 +62,7 @@ mod table;
 pub mod virtio;
 
 pub use compiler::Engines;
+pub use instances::MAX_INSTANCES;
 
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -260,12 +261,16 @@ pub const INIT: &str = "system/init.wasm";
 /// and its GC heap.
 pub const APP_MEMORY: usize = 64 << 20;
 
+/// The most linear memories a store can have: one for each component that
+/// was composed into the instance. The kernel has addresses for that many,
+/// and a GC heap, in every store (`kernel/src/memories.rs`).
+pub const MAX_MEMORIES: usize = 4;
+
 /// The memory all component instances share, init's included (not the
 /// compilers'). Sized for QEMU's 1 GiB: the kernel heap is about 870 MiB.
 /// The rest goes to the two compilers (256 + 128 MiB), the compile cache
 /// (64 MiB), the compilers' own code (about 50 MiB), precompiled code (the
-/// shared JavaScript engine's is about 75 MiB), and growing memories, which
-/// briefly need their old and new size at once.
+/// shared JavaScript engine's is about 75 MiB).
 pub const INSTANCES_MEMORY: usize = 256 << 20;
 
 /// The compiler's memory limit. It is trusted code, but its input is not.
@@ -746,14 +751,13 @@ impl Drop for Limits {
     }
 }
 
-/// Limits for a store, so a guest cannot run the kernel heap dry: Wasmtime
-/// allocates linear memories and tables on the heap, and an allocation
-/// failure there panics the kernel. With `memory_may_move`, growing a
-/// memory briefly needs its old and new size at once.
+/// Limits for a store, so a guest cannot run the kernel heap dry: linear
+/// memories and tables come from the heap, and an allocation failure there
+/// panics the kernel.
 fn limits(memory_size: usize) -> StoreLimits {
     StoreLimitsBuilder::new()
         .memory_size(memory_size)
-        .memories(4)
+        .memories(MAX_MEMORIES)
         .instances(32)
         .tables(32)
         .table_elements(1 << 16)
