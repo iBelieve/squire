@@ -19,6 +19,7 @@ use crate::value::{
     Closure, Floats, Held, IterCall, Object, Record, Stopped, Value, clip, compare, copied, equal,
 };
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -1510,19 +1511,8 @@ impl Interp {
                 Ok(Value::Nil)
             }
             StmtKind::Assign(Target::Index(list, index), op, value) => {
-                let late = |(_, indexes): &(_, Vec<_>)| crate::ast::shares_late(indexes, &[index, value]);
-                let (list, steps) = match list.steps().filter(late) {
-                    Some((root, indexes)) => Box::pin(self.steps_to(root, &indexes, env)).await?,
-                    None => (self.expr(list, env).await?, Vec::new()),
-                };
-                // A Map keeps its key.
-                let index = self.take(index, env).await?;
-                let mut value = self.take(value, env).await?;
-                let list = match steps.is_empty() {
-                    true => list,
-                    false => Box::pin(self.again(&steps)).await?,
-                };
-                self.charge_change(&list)?;
+                let (list, index, value) = self.item_to_change(list, index, Some(value), env).await?;
+                let mut value = value.expect("it is given one");
                 if let Value::Bytes(bytes) = list.open() {
                     let i = self.index(&index, bytes.borrow().len())?;
                     if let Some(op) = op {
@@ -2236,8 +2226,26 @@ impl Interp {
         let Value::Case(case, _) = value else {
             return None;
         };
+        i64::try_from(self.place_of(case)?).ok()
+    }
+
+    /// Where the case with this whole name is in its enum, from 0.
+    fn place_of(&self, case: &str) -> Option<usize> {
         let cases = self.cases_of(case.rsplit_once('.')?.0);
-        i64::try_from(cases.iter().position(|c| c == case)?).ok()
+        cases.iter().position(|c| **c == *case)
+    }
+
+    /// Which of two values comes first, as `<` and `sort` have it (see
+    /// [`compare`]): cases go in the order they are declared.
+    pub fn compare(
+        &self,
+        a: &Value,
+        b: &Value,
+        floats: Floats,
+        work: &mut usize,
+    ) -> Result<Option<Ordering>, &'static str> {
+        let cases = |a: &str, b: &str| self.place_of(a).cmp(&self.place_of(b));
+        compare(a, b, floats, &cases, work)
     }
 
     /// Evaluate a method call.
@@ -2521,6 +2529,74 @@ impl Interp {
         }
     }
 
+    /// The list (or Map) `list` that is to change at `index`, the index, and
+    /// `new`, the value for there. They are worked out in this order, and
+    /// then the list is found once more if that may have moved it.
+    async fn item_to_change(
+        &self,
+        list: &At<Expr>,
+        index: &At<Expr>,
+        new: Option<&At<Expr>>,
+        env: &Option<Env>,
+    ) -> Result<(Value, Value, Option<Value>), Flow> {
+        let args = [Some(index), new];
+        let args: Vec<&At<Expr>> = args.into_iter().flatten().collect();
+        let late = |(_, indexes): &(_, Vec<_>)| crate::ast::shares_late(indexes, &args);
+        let (list, steps) = match list.steps().filter(late) {
+            Some((root, indexes)) => Box::pin(self.steps_to(root, &indexes, env)).await?,
+            None => (self.expr(list, env).await?, Vec::new()),
+        };
+        // A Map keeps its key.
+        let index = self.take(index, env).await?;
+        let new = match new {
+            Some(new) => Some(self.take(new, env).await?),
+            None => None,
+        };
+        let list = match steps.is_empty() {
+            true => list,
+            false => Box::pin(self.again(&steps)).await?,
+        };
+        self.charge_change(&list)?;
+        Ok((list, index, new))
+    }
+
+    /// `take(list[index])`, or `replace(list[index], new)`: what was there.
+    async fn change_item(
+        &self,
+        list: &At<Expr>,
+        index: &At<Expr>,
+        new: Option<&At<Expr>>,
+        env: &Option<Env>,
+    ) -> Eval {
+        let (list, index, new) = self.item_to_change(list, index, new, env).await?;
+        if let Value::Secret(bytes) = &list {
+            let open = new.map(|new| new.open().clone());
+            return self.replace_item(bytes, &index, open).map(Value::secret);
+        }
+        self.replace_item(&list, &index, new)
+    }
+
+    /// Put `new`, or what `take` leaves, at `index` in `list`: what was there.
+    fn replace_item(&self, list: &Value, index: &Value, new: Option<Value>) -> Eval {
+        match (list, new) {
+            (Value::List(items), new) => {
+                if let Err(e) = self.changeable(items) {
+                    return self.fail(e);
+                }
+                let i = self.index(index, items.borrow().len())?;
+                let item = &mut items.change()[i];
+                let new = new.unwrap_or_else(|| item.emptied());
+                Ok(std::mem::replace(item, new))
+            }
+            (Value::Bytes(bytes), Some(Value::Sized(Width::U8, byte))) => {
+                let i = self.index(index, bytes.borrow().len())?;
+                let byte = std::mem::replace(&mut Rc::make_mut(&mut bytes.borrow_mut())[i], byte as u8);
+                Ok(Value::of_bits(Width::U8, byte.into()))
+            }
+            _ => self.fail("only an item of a list can be taken".into()),
+        }
+    }
+
     /// Call `name`, which is no variable: a place form, `drop` or
     /// a built-in. A future of its own, so that calling a function does not
     /// take the stack these need.
@@ -2536,6 +2612,9 @@ impl Interp {
                 // what it held.
                 // The place's object first, then the new value, as for an
                 // assignment: nothing is taken until both are known.
+                if let Expr::Index(list, index) = &args[0].node {
+                    return self.change_item(list, index, args.get(1).copied(), env).await;
+                }
                 let object = match &args[0].node {
                     Expr::Field(base, field) => match self.expr(base, env).await? {
                         Value::Object(object) => Some(object),
@@ -2565,7 +2644,7 @@ impl Interp {
                             None => self.fail(format!("{} has no field {field}", object.name)),
                         }
                     }
-                    _ => self.fail(format!("{name} changes a variable or a field")),
+                    _ => self.fail(format!("{name} changes a variable, a field or an item")),
                 }
             } else if name == "drop" && args.len() == 1 {
                 // `drop(x)`: end the resource now.
@@ -2977,8 +3056,12 @@ impl Interp {
             }
             (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, l, r) => {
                 let mut work = 0;
-                let ordering = compare(&l, &r, Floats::Numbers, &mut work);
+                let ordering = self.compare(&l, &r, Floats::Numbers, &mut work);
                 self.charge(work)?;
+                let ordering = match ordering {
+                    Ok(ordering) => ordering,
+                    Err(why) => return self.fail(why.into()),
+                };
                 Value::Bool(match ordering {
                     None => false,
                     Some(o) => match op {

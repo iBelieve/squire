@@ -37,6 +37,10 @@ use crate::value::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+/// The cases of an Option (see [`Ty::good_and_bad`]).
+const NONE: usize = 0;
+const SOME: usize = 1;
+
 /// Whether `==` and `hash` of keys of the type `ty` are not the program's.
 fn is_plain(ty: &Ty) -> bool {
     matches!(ty, Ty::Int | Ty::Sized(_) | Ty::Char | Ty::Str | Ty::Bool)
@@ -1205,6 +1209,16 @@ impl<'p, 'a> Walk<'p, 'a> {
         }
     }
 
+    /// The list (or Map) that was `was` in `place` changed into `val`. If the
+    /// code that ran since put another there, that is as it was.
+    fn changed_into(&mut self, s: &mut State, place: &Place, was: &Val, val: Val, ty: &Ty) {
+        let val = match self.is_still(s, place, was) {
+            true => val,
+            false => self.any(ty),
+        };
+        self.put_back(s, place, was, val);
+    }
+
     /// The record or tuple `whole`, with `val` for its part `name`.
     fn with_part(&mut self, whole: &Val, name: &Rc<str>, val: Val) -> Val {
         match whole {
@@ -1262,7 +1276,7 @@ impl<'p, 'a> Walk<'p, 'a> {
         let (len, out) = change(self, s, &list, &vals)?;
         let ty = self.ty(expr);
         let list = self.new_list(&ty, len);
-        self.put_back(s, &place, &was, list);
+        self.changed_into(s, &place, &was, list, &ty);
         self.breaks(s, expr);
         Ok(out)
     }
@@ -2108,41 +2122,14 @@ impl<'p, 'a> Walk<'p, 'a> {
                 self.put(s, &Place::Var(name.clone(), false), val);
             }
             Target::Index(list, index) => {
-                let (old_list, place) = self.place(s, list)?;
-                let index_ty = self.ty(index);
-                let i = self.expr(s, index)?;
-                let ty = self.ty(list);
-                let (item, map) = match map_types(&ty) {
-                    Some((_, item)) => (item, true),
-                    None => (item_of(&ty), false),
-                };
-                let new = new(self, s)?;
-                let old = op.map(|_| self.any(&item));
-                let base = match self.is_still(s, &place, &old_list) {
-                    true => old_list.clone(),
-                    false => self.any(&ty),
-                };
-                // The index is checked first.
-                let new = if map {
-                    if op.is_some() {
-                        self.may_fail();
+                let check = (Check::SetIndex(&raw const value.node), value.pos);
+                self.set_item(s, (list, index), check, new, |walk, s, new, item, map| {
+                    let old = op.map(|_| walk.any(item));
+                    if map && op.is_some() {
+                        walk.may_fail();
                     }
-                    made(self, s, old, new, &item);
-                    self.with_key(s, &base, &i)
-                } else {
-                    let i = self.number(&i, &index_ty);
-                    let len = self.len(&base);
-                    let check = (Check::SetIndex(&raw const value.node), value.pos);
-                    self.checked(s, check, |walk, s| walk.in_range(s, &i, &len));
-                    made(self, s, old, new, &item);
-                    self.new_list(&ty, Some(len))
-                };
-                self.put_back(s, &place, &old_list, new);
-                self.breaks(s, list);
-                if map {
-                    let changes = self.program.of("Map.insert").clone();
-                    self.calls_out(s, &changes)?;
-                }
+                    made(walk, s, old, new, item);
+                })?;
             }
             Target::Field(base, field) => {
                 let object = self.expr(s, base)?;
@@ -2178,6 +2165,50 @@ impl<'p, 'a> Walk<'p, 'a> {
                     self.learn_contracts(s, &rules, &object, &class)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The item of `list` (or the value of a Map) at `index` gets another
+    /// value. `new` works it out, before the index is checked, which is
+    /// `check`; `put` comes after that, with it, the type of the item, and
+    /// whether it is a Map's.
+    fn set_item(
+        &mut self,
+        s: &mut State,
+        (list, index): (&At<Expr>, &At<Expr>),
+        check: (Check, Pos),
+        new: impl FnOnce(&mut Self, &mut State) -> Go<Val>,
+        put: impl FnOnce(&mut Self, &mut State, Val, &Ty, bool),
+    ) -> Go<()> {
+        let (old_list, place) = self.place(s, list)?;
+        let index_ty = self.ty(index);
+        let i = self.expr(s, index)?;
+        let ty = self.ty(list);
+        let (item, map) = match map_types(&ty) {
+            Some((_, item)) => (item, true),
+            None => (item_of(&ty), false),
+        };
+        let new = new(self, s)?;
+        let base = match self.is_still(s, &place, &old_list) {
+            true => old_list.clone(),
+            false => self.any(&ty),
+        };
+        let changed = if map {
+            put(self, s, new, &item, map);
+            self.with_key(s, &base, &i)
+        } else {
+            let i = self.number(&i, &index_ty);
+            let len = self.len(&base);
+            self.checked(s, check, |walk, s| walk.in_range(s, &i, &len));
+            put(self, s, new, &item, map);
+            self.new_list(&ty, Some(len))
+        };
+        self.changed_into(s, &place, &old_list, changed, &ty);
+        self.breaks(s, list);
+        if map {
+            let changes = self.program.of("Map.insert").clone();
+            self.calls_out(s, &changes)?;
         }
         Ok(())
     }
@@ -2374,20 +2405,22 @@ impl Walk<'_, '_> {
                 let val = self.expr(s, inner)?;
                 let ty = self.real(&val, &self.ty(inner));
                 let case = self.case_of(&val);
-                // Some and Ok come first, in the prelude.
-                let good = Fact::same(&case, &Sum::default()).unwrap_or(Fact::True);
+                let Some((good_case, bad_case)) = ty.good_and_bad() else {
+                    unreachable!("? is on an Option or a Result")
+                };
+                let good = Fact::same(&case, &Sum::number(good_case as i128)).unwrap_or(Fact::True);
                 let mut out = s.clone();
                 out.assume(good.not());
-                let held = self.held(&val, 1);
+                let held = self.held(&val, bad_case);
                 let bad = Val::Case(
-                    Sum::number(1),
-                    Rc::new(BTreeMap::from([(1, held)])),
+                    Sum::number(bad_case as i128),
+                    Rc::new(BTreeMap::from([(bad_case, held)])),
                     self.ret.clone(),
                 );
                 self.exits.push((out, bad));
                 s.assume(good);
-                let held = self.held(&val, 0);
-                let types = self.holds(&ty, 0);
+                let held = self.held(&val, good_case);
+                let types = self.holds(&ty, good_case);
                 match held.into_iter().next().zip(types.first()) {
                     Some((val, ty)) => {
                         self.learn_rules(s, &val, ty)?;
@@ -3706,16 +3739,28 @@ impl Walk<'_, '_> {
         Ok(val)
     }
 
-    /// `take(x.f)` or `replace(x.f, v)`.
+    /// `take(x.f)` or `replace(x.f, v)`, or of an item, `xs[i]`.
     fn place_form(&mut self, s: &mut State, args: &Args, ty: &Ty) -> Go<Val> {
         let expr = &args.given[0];
+        if let Expr::Index(list, index) = &expr.node {
+            let check = (Check::Index(&raw const expr.node), expr.pos);
+            let new = |walk: &mut Self, s: &mut State| match args.given.get(1) {
+                Some(new) => walk.expr(s, new),
+                None => Ok(Val::Nil),
+            };
+            self.set_item(s, (list, index), check, new, |_, _, _, _, _| {})?;
+            // Which item it was is not followed.
+            let old = self.any(ty);
+            self.learn_rules(s, &old, ty)?;
+            return Ok(old);
+        }
         let (old, place) = self.place(s, expr)?;
         let new = match args.given.get(1) {
             Some(value) => self.expr(s, value)?,
             None if is_counted(ty) => self.new_list(ty, Some(Sum::default())),
             None => Val::Case(
-                Sum::number(1),
-                Rc::new(BTreeMap::from([(1, Vec::new())])),
+                Sum::number(NONE as i128),
+                Rc::new(BTreeMap::from([(NONE, Vec::new())])),
                 ty.clone(),
             ),
         };
@@ -3834,7 +3879,7 @@ impl Walk<'_, '_> {
                 s.learn(Fact::same(&size, &len));
                 let is_text = self.between(0, 1);
                 self.may_fail();
-                let held = BTreeMap::from([(0, vec![text]), (1, Vec::new())]);
+                let held = BTreeMap::from([(SOME, vec![text]), (NONE, Vec::new())]);
                 return Ok(Val::Case(is_text, Rc::new(held), ty.clone()));
             }
             "slice" => {
@@ -4141,7 +4186,7 @@ impl Walk<'_, '_> {
                         (new, out)
                     }
                 };
-                self.put_back(s, &place, &was, new);
+                self.changed_into(s, &place, &was, new, &map_ty);
                 self.breaks(s, args[0]);
                 out
             }
@@ -4162,7 +4207,8 @@ impl Walk<'_, '_> {
     fn option(&mut self, s: &mut State, has: &Fact, ty: &Ty) -> Go<Val> {
         let val = self.any(ty);
         let case = self.case_of(&val);
-        if let Some((some, none)) = Fact::same(&case, &Sum::default()).zip(Fact::same(&case, &Sum::number(1)))
+        if let Some((some, none)) =
+            Fact::same(&case, &Sum::number(SOME as i128)).zip(Fact::same(&case, &Sum::number(NONE as i128)))
         {
             s.assume(Fact::either(
                 Fact::both(has.clone(), some),

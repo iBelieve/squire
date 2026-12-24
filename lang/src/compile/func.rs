@@ -1865,49 +1865,11 @@ impl FnGen {
                     (None, Ty::List(item)) => (Ty::Int, (**item).clone()),
                     _ => (Ty::Int, Ty::Sized(Width::U8)),
                 };
-                let value_ty = self.ty(value);
-                let list_val = c.val(&list_ty);
                 let item_val = c.val(&item_ty);
-                let late = |(_, indexes): &(_, Vec<_>)| shares_late(indexes, &[index, value]);
-                let steps = match list.steps().filter(late) {
-                    Some(_) => self.steps_to(c, list)?,
-                    None => {
-                        self.expr(c, list)?;
-                        Vec::new()
-                    }
-                };
-                let l = self.local(list_val);
-                self.emit(I::LocalSet(l));
-                // A Map keeps its key.
-                self.take(c, index)?;
-                let i = self.local(c.val(&index_ty));
-                self.emit(I::LocalSet(i));
-                self.take(c, value)?;
-                let v = self.local(c.val(&value_ty));
-                self.emit(I::LocalSet(v));
-                if !steps.is_empty() {
-                    self.again(c, &steps)?;
-                    self.emit(I::LocalSet(l));
-                }
                 let checked = !c.proofs.proved(Check::SetIndex(&raw const value.node));
-                match &list_ty {
-                    _ if map.is_some() => {}
-                    Ty::Bytes => {
-                        helpers::bytes_changeable(self, l);
-                        if checked {
-                            self.check_index(rt::ty::buf, l, i);
-                        }
-                    }
-                    _ => {
-                        let Lowered::List { list, .. } = c.lower(&list_ty) else {
-                            return Err("not a list".into());
-                        };
-                        helpers::changeable(c, self, &list_ty, l, 2);
-                        if checked {
-                            self.check_index(list, l, i);
-                        }
-                    }
-                }
+                let (l, i, v) =
+                    self.item_to_change(c, (list, &list_ty), (index, &index_ty), Some(value), checked)?;
+                let v = v.expect("it is given one");
                 let v = match op {
                     Some(op) => {
                         self.item(c, &list_ty, l, i)?;
@@ -2855,10 +2817,101 @@ impl FnGen {
         self.after(c, &passed)
     }
 
+    /// The locals of the list (or Map) `list` that is to change at `index`,
+    /// of the index, and of `new`, the value for there. They are worked out
+    /// in this order; then the list is found once more if that may have
+    /// moved it, and gets items of its own. If `checked`, a check that the
+    /// index is in it follows.
+    fn item_to_change(
+        &mut self,
+        c: &mut Compiler,
+        (list, list_ty): (&At<Expr>, &Ty),
+        (index, index_ty): (&At<Expr>, &Ty),
+        new: Option<&At<Expr>>,
+        checked: bool,
+    ) -> Result<(u32, u32, Option<u32>), String> {
+        let args: Vec<&At<Expr>> = std::iter::once(index).chain(new).collect();
+        let late = |(_, indexes): &(_, Vec<_>)| shares_late(indexes, &args);
+        let steps = match list.steps().filter(late) {
+            Some(_) => self.steps_to(c, list)?,
+            None => {
+                self.expr(c, list)?;
+                Vec::new()
+            }
+        };
+        let l = self.local(c.val(list_ty));
+        self.emit(I::LocalSet(l));
+        // A Map keeps its key.
+        self.take(c, index)?;
+        let i = self.local(c.val(index_ty));
+        self.emit(I::LocalSet(i));
+        let new = match new {
+            Some(new) => {
+                self.take(c, new)?;
+                let v = self.local(c.val(&self.ty(new)));
+                self.emit(I::LocalSet(v));
+                Some(v)
+            }
+            None => None,
+        };
+        if !steps.is_empty() {
+            self.again(c, &steps)?;
+            self.emit(I::LocalSet(l));
+        }
+        if *list_ty == Ty::Bytes {
+            helpers::bytes_changeable(self, l);
+            if checked {
+                self.check_index(rt::ty::buf, l, i);
+            }
+        } else if let Lowered::List { list, .. } = c.lower(list_ty) {
+            helpers::changeable(c, self, list_ty, l, 2);
+            if checked {
+                self.check_index(list, l, i);
+            }
+        }
+        // A Map's own code does this.
+        Ok((l, i, new))
+    }
+
+    /// `take(list[index])` or `replace(list[index], new)`, of type `ty`.
+    fn change_item(
+        &mut self,
+        c: &mut Compiler,
+        ty: &Ty,
+        (list, index): (&At<Expr>, &At<Expr>),
+        new: Option<&At<Expr>>,
+        checked: bool,
+    ) -> Gen {
+        let list_ty = self.ty(list);
+        let (l, i, new) = self.item_to_change(c, (list, &list_ty), (index, &Ty::Int), new, checked)?;
+        self.item(c, &list_ty, l, i)?;
+        let array = self.items_at(c, &list_ty, l, i);
+        match new {
+            Some(new) => self.emit(I::LocalGet(new)),
+            None => self.nothing(c, ty)?,
+        }
+        self.array_set(array, ty);
+        Ok(())
+    }
+
+    /// Push what `take` leaves in a place of type `ty`: an empty list, or
+    /// None.
+    fn nothing(&mut self, c: &mut Compiler, ty: &Ty) -> Gen {
+        match collection(ty) {
+            Some(_) => helpers::empty(c, self, ty),
+            None => self.case(c, "None", ty, None),
+        }
+    }
+
     /// `take(place)` or `replace(place, new)`: put the new value (None for
     /// take) in the place, leaving what it held on the stack.
     fn change_place(&mut self, c: &mut Compiler, e: &At<Expr>, name: &str, args: &[&At<Expr>]) -> Gen {
         let ty = self.ty(e);
+        if let Expr::Index(list, index) = &args[0].node {
+            note(|| format!("call {name} item"));
+            let checked = !c.proofs.proved(Check::Index(&raw const args[0].node));
+            return self.change_item(c, &ty, (list, index), args.get(1).copied(), checked);
+        }
         let val = c.val(&ty);
         // The place's object first, then the new value, as for an
         // assignment: nothing is taken until both are known.
@@ -2879,12 +2932,11 @@ impl FnGen {
                 self.emit(I::LocalSet(o));
                 Some((o, st, index))
             }
-            _ => return Err(format!("{name} changes a variable or a field")),
+            _ => return Err(format!("{name} changes a variable, a field or an item")),
         };
         match args.get(1) {
             Some(new) => self.take(c, new)?,
-            None if collection(&ty).is_some() => helpers::empty(c, self, &ty)?,
-            None => self.case(c, "None", &ty, None)?,
+            None => self.nothing(c, &ty)?,
         }
         let new = self.local(val);
         self.emit(I::LocalSet(new));
@@ -2921,7 +2973,7 @@ impl FnGen {
                     }
                 }
             }
-            _ => return Err(format!("{name} changes a variable or a field")),
+            _ => return Err(format!("{name} changes a variable, a field or an item")),
         }
         self.emit(I::LocalGet(old));
         Ok(())
@@ -3043,19 +3095,25 @@ impl FnGen {
         self.take(c, inner)?;
         let v = self.local(val);
         self.emit(I::LocalSet(v));
-        // Some and Ok are case 0; None and Err case 1.
+        let (good, bad) = ty
+            .good_and_bad()
+            .ok_or("? on something that is not an Option or Result")?;
         self.emit(I::LocalGet(v));
         self.emit(I::StructGet {
             struct_type_index: base,
             field_index: 0,
         });
+        // Of the two tags, 0 and 1, whether it has the bad one.
+        if bad == 0 {
+            self.emit(I::I32Eqz);
+        }
         self.open(I::If(BlockType::Empty));
         let ret = self.ret.clone();
         // Top-level code: an Err fails a module's start, or a test, with
         // its message (the checker allows only a Str), once what the code
         // holds is dropped.
         if self.top && !matches!(&ret, Ty::Named(name, _) if matches!(&**name, "Option" | "Result")) {
-            let Some(CaseBody { ty: st, .. }) = &cases[1].1 else {
+            let Some(CaseBody { ty: st, .. }) = &cases[bad].1 else {
                 return Err("? on a Result whose Err holds nothing".into());
             };
             self.emit(I::LocalGet(v));
@@ -3071,11 +3129,11 @@ impl FnGen {
             self.emit(I::Call(rt::func::fail));
             self.emit(I::Unreachable);
         } else {
-            self.try_return(c, &cases, v)?;
+            self.try_return(c, &cases[bad], v)?;
         }
         self.close();
-        let Some(CaseBody { ty: st, .. }) = &cases[0].1 else {
-            return Err("? on a type whose first case holds nothing".into());
+        let Some(CaseBody { ty: st, .. }) = &cases[good].1 else {
+            return Err("? on a type whose good case holds nothing".into());
         };
         self.emit(I::LocalGet(v));
         self.emit(I::RefCastNullable(HeapType::Concrete(*st)));
@@ -3086,8 +3144,8 @@ impl FnGen {
         Ok(())
     }
 
-    /// `?`'s early return of `v`'s None or Err (a case of `cases`).
-    fn try_return(&mut self, c: &mut Compiler, cases: &[super::Case], v: u32) -> Gen {
+    /// `?`'s early return of `v`'s None or Err, the case `bad`.
+    fn try_return(&mut self, c: &mut Compiler, bad: &super::Case, v: u32) -> Gen {
         let ret = self.ret.clone();
         let Lowered::Enum {
             base: rbase,
@@ -3096,9 +3154,12 @@ impl FnGen {
         else {
             return Err("? in a function that returns no Option or Result".into());
         };
-        match (&cases[1].1, &rcases[1].1) {
+        let (_, tag) = ret
+            .good_and_bad()
+            .ok_or("? in a function that returns no Option or Result")?;
+        match (&bad.1, &rcases[tag].1) {
             (Some(CaseBody { ty: st, .. }), Some(CaseBody { ty: rst, .. })) => {
-                self.emit(I::I32Const(1));
+                self.emit(I::I32Const(tag as i32));
                 self.emit(I::LocalGet(v));
                 self.emit(I::RefCastNullable(HeapType::Concrete(*st)));
                 self.emit(I::StructGet {
@@ -3108,7 +3169,7 @@ impl FnGen {
                 self.emit(I::StructNew(*rst));
             }
             _ => {
-                let none = c.constant_case(rbase, rbase, 1, Constant::Nothing);
+                let none = c.constant_case(rbase, rbase, tag as i32, Constant::Nothing);
                 self.emit(I::GlobalGet(none));
             }
         }

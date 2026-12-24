@@ -314,6 +314,16 @@ impl Ty {
         Ty::named("Result", vec![ok, err])
     }
 
+    /// Which of the cases of an Option or a Result, as the prelude orders
+    /// them, `?` goes on with (Some or Ok), and which it returns.
+    pub fn good_and_bad(&self) -> Option<(usize, usize)> {
+        match self {
+            Ty::Named(name, _) if **name == *"Option" => Some((1, 0)),
+            Ty::Named(name, _) if **name == *"Result" => Some((0, 1)),
+            _ => None,
+        }
+    }
+
     /// The type as source text, with `names` for type parameters.
     pub fn show<'a>(&'a self, names: &'a [Rc<str>]) -> Show<'a> {
         Show { ty: self, names }
