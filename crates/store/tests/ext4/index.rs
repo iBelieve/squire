@@ -334,20 +334,26 @@ fn a_huge_folder_gets_an_index_or_stays_without() {
         let start = ["file|/file".to_string(), "commit".into()];
         change(&mut machine, &start, &what);
 
+        let path = judges.dir.join("huge.img");
+        fs::write(&path, &*machine.data).unwrap();
+        // It is not the first inode where the disk has an orphan file.
+        let said = judges.debugfs(&path, "stat /file");
+        let number = said.split_whitespace().nth(1).expect("its number");
+        let number: u32 = number.parse().unwrap();
+
         // e2fsck makes the file a good folder: with `.` and `..`, and the
         // right number of links.
         let mut data = Vec::new();
         for i in 0..3 * blocks {
             let size: u16 = if i % 3 == 2 { 1024 - 2 * 260 } else { 260 };
-            data.extend(12_u32.to_le_bytes());
+            data.extend(number.to_le_bytes());
             data.extend(size.to_le_bytes());
             data.extend([250, 1]);
             data.extend(format!("{i:0>250}").bytes());
             data.resize((i / 3) * 1024 + (i % 3) * 260 + usize::from(size), 0);
         }
-        let (from, path) = (judges.dir.join("entries"), judges.dir.join("huge.img"));
+        let from = judges.dir.join("entries");
         fs::write(&from, &data).unwrap();
-        fs::write(&path, &*machine.data).unwrap();
         judges.debugfs(&path, &format!("write {} f", from.display()));
         judges.debugfs(&path, "set_inode_field f mode 040755");
         // With the feature, it would make the index itself.
