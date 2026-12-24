@@ -205,6 +205,8 @@ fn Expr.all_hold(self) -> List<(Str, Bool)> {
             .Block(then) if arms.len() == 1 || arms[1].body.goes_to_else() => inner_hold(then),
             _ => [],
         },
+        // After a `let` that always fits.
+        .Block(body) => inner_hold(body),
         _ => [],
     }
 }
