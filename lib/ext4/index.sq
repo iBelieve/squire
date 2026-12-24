@@ -1,0 +1,280 @@
+// The index of a large folder: a tree that says in which of the folder's
+// blocks a name's entry is, by the name's hash. The nodes are blocks of the
+// folder too. The root is in its first block, after the entries `.` and `..`.
+//
+// A node is a sorted list of pairs, each a hash and the block for the names
+// with that hash and higher ones, up to the next pair's. The first has no
+// hash: it is for all lower ones. Where the names with one hash go on from
+// one block to the next, the next one's pair has the lowest bit set, which no
+// name's hash has.
+//
+// To programs that know nothing of it, the root's pairs are the unused end of
+// the entry `..`, and any other node is an unused entry as large as the block.
+use @/directory/{Head, damaged}
+
+/// What the root has before its pairs.
+record Info le {
+    zero: U32 at 0
+    /// Which hash the names have (hash.sq).
+    kind: U8 at 4
+    size: U8 at 5
+    /// How many levels of nodes there are below the root.
+    levels: U8 at 6
+    flags: U8 at 7
+}
+
+/// A pair. The first one has, in place of its hash, how many pairs there is
+/// room for, and how many there are, with it.
+record Pair le {
+    hash: U32 at 0
+    block: U32 at 4
+}
+
+record Counts le {
+    room: U16 at 0
+    count: U16 at 2
+}
+
+/// The size of the end of a node on a disk with checksums, which is after its
+/// room: the second half is the checksum.
+const END = 8
+
+/// Where the root's info is, after `.` and `..`, and then its pairs.
+const INFO_AT = 24
+const ROOT_AT = INFO_AT + Info.size()
+
+/// Where the pairs of any other node are: after the unused entry's head.
+const INNER_AT = Head.size()
+
+/// A node.
+pub class Node {
+    /// Its block, whose checksum can be out of date.
+    var data: Bytes,
+    /// Where its pairs start.
+    start: Int,
+    room: Int,
+    var count: Int,
+    invariant start >= 0 && room > 0 && start + room * Pair.size() <= data.len()
+    invariant count > 0 && count <= room
+}
+
+/// How many pairs a node in a block of `size` bytes has room for.
+fn room(size: Int, start: Int, has_sums: Bool) -> Int {
+    (size - start - if has_sums { END } else { 0 }) / Pair.size()
+}
+
+/// The node in `block`, whose pairs start at `start`.
+fn node(own block: Bytes, start: Int, has_sums: Bool) -> Result<Node, Str>
+    requires start >= 0
+{
+    let counts = Counts.from_bytes(block, start)?
+    let (most, count) = (int(counts.room), int(counts.count))
+    if most != room(size: block.len(), start, has_sums) || count == 0 || count > most {
+        return damaged()
+    }
+    Ok(Node { data: block, start: start, room: most, count: count })
+}
+
+/// The root in `block`, a folder's first, with the number of its kind of
+/// hashes, and of the levels of nodes below it.
+pub fn root(own block: Bytes, has_sums: Bool) -> Result<(Node, Int, Int), Str> {
+    let info = Info.from_bytes(block, INFO_AT)?
+    if info.zero != 0 || int(info.size) != Info.size() || info.flags != 0 {
+        return damaged()
+    }
+    Ok((node(block, ROOT_AT, has_sums)?, int(info.kind), int(info.levels)))
+}
+
+/// The node in `block`, which is not the root.
+pub fn inner(own block: Bytes, has_sums: Bool) -> Result<Node, Str> {
+    let head = Head.from_bytes(block, 0)?
+    if head.inode != 0 || int(head.size) != block.len() || head.name_length != 0 {
+        return damaged()
+    }
+    node(block, INNER_AT, has_sums)
+}
+
+/// `first`, a folder's first block with no entries but `.` and `..`, as the
+/// root of an index with hashes of `kind`, whose only pair leads to `block`.
+pub fn new_root(own first: Bytes, kind: Int, block: Int, has_sums: Bool) -> Node
+    requires first.len() >= 1024 && first.len() <= 32768 && kind >= 0 && kind < 256
+{
+    Info { zero: 0, kind: u8(kind), size: u8(Info.size()), levels: 0, flags: 0 }.write_to(first, INFO_AT)
+    with_one(first, start: ROOT_AT, block, has_sums)
+}
+
+/// Another node in a new block of `size` bytes, whose only pair leads to
+/// `block`.
+pub fn new_inner(size: Int, block: Int, has_sums: Bool) -> Node
+    requires size >= 1024 && size <= 32768
+{
+    var data = bytes(size)
+    Head { inode: 0, size: u16(size), name_length: 0, kind: 0 }.write_to(data, 0)
+    with_one(data, start: INNER_AT, block, has_sums)
+}
+
+fn with_one(own data: Bytes, start: Int, block: Int, has_sums: Bool) -> Node
+    requires start >= 0 && start <= ROOT_AT && data.len() >= 1024 && data.len() <= 32768
+{
+    let most = room(size: data.len(), start, has_sums)
+    Counts { room: u16(most), count: 1 }.write_to(data, start)
+    data.set_le(start + 4, u32(block))
+    Node { data: data, start: start, room: most, count: 1 }
+}
+
+fn Node.set_count(self, count: Int) -> Nil
+    requires count > 0 && count <= self.room
+{
+    self.count = count
+    self.data.set_le(self.start + 2, u16(count))
+}
+
+fn Node.pair_at(self, i: Int) -> Int
+    requires i >= 0 && i <= self.room
+{
+    self.start + i * Pair.size()
+}
+
+/// The hash of pair `i`, which is not the first, and its block.
+pub fn Node.hash(self, i: Int) -> U32
+    requires i > 0 && i < self.count
+{
+    self.data.u32_le(self.pair_at(i))
+}
+
+pub fn Node.block(self, i: Int) -> Int
+    requires i >= 0 && i < self.count
+{
+    int(self.data.u32_le(self.pair_at(i) + 4))
+}
+
+/// The pair for names with `hash`: the first of them, if the names go on in
+/// others.
+pub fn Node.find(self, hash: U32) -> Int
+    ensures result >= 0 && result < self.count
+{
+    var low = 0
+    var high = self.count
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if self.hash(middle) <= hash {
+            low = middle
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+/// Whether the names with `hash`, which pair `i` is for, go on in the next one
+/// of the node.
+pub fn Node.goes_on(self, i: Int, hash: U32) -> Bool
+    requires i >= 0
+{
+    i + 1 < self.count && self.hash(i + 1) == hash | 1
+}
+
+pub fn Node.is_full(self) -> Bool { self.count == self.room }
+
+/// Put a pair after pair `i`.
+pub fn Node.insert(self, i: Int, hash: U32, block: Int) -> Nil
+    requires i >= 0 && i < self.count && !self.is_full()
+{
+    let at = self.pair_at(i + 1)
+    let after = self.data[at..self.pair_at(self.count)]
+    Pair { hash: hash, block: u32(block) }.write_to(self.data, at)
+    self.data.set_bytes(at + Pair.size(), after)
+    self.set_count(self.count + 1)
+}
+
+/// Take the last pairs, from pair `i` on, out of the node, and put them in
+/// `new`, which has one pair. Gives the hash of the first.
+pub fn Node.split(self, i: Int, new: Node) -> U32
+    requires i > 0 && i < self.count && new.count == 1 && self.count - i <= new.room
+{
+    let first = self.hash(i)
+    new.copy(self, i)
+    self.set_count(i)
+    first
+}
+
+/// Move all pairs of the root to `new`, to which the root's only pair leads
+/// then: it is block `number`.
+pub fn Node.deepen(self, new: Node, number: Int) -> Nil
+    requires self.start == ROOT_AT && self.count <= new.room
+{
+    new.copy(self, 0)
+    self.set_count(1)
+    self.data.set_le(self.start + 4, u32(number))
+    // How many levels there are.
+    self.data[INFO_AT + 6] += 1
+}
+
+/// Make the pairs of `from`, from pair `i` on, those of the node.
+fn Node.copy(self, from: Node, i: Int) -> Nil
+    requires i >= 0 && i < from.count && from.count - i <= self.room
+{
+    // The first has no hash: there are the counts.
+    self.data.set_bytes(self.start + 4, from.data[from.pair_at(i) + 4..from.pair_at(from.count)])
+    self.set_count(from.count - i)
+}
+
+/// For the tests: the pairs of `node` after its first one.
+fn pairs(node: Node) -> List<(U32, Int)> {
+    (1..node.count).iter().map(fn(i) { (node.hash(i), node.block(i)) }).to_list()
+}
+
+test "a node leads to the block with a hash" {
+    let node = new_inner(size: 1024, block: 1, true)
+    for (key, block) in [(u32(300), 4), (200, 3), (101, 2)] {
+        node.insert(0, key, block)
+    }
+    assert_eq(pairs(node), [(101, 2), (200, 3), (300, 4)])
+    for (key, block) in [(u32(0), 1), (100, 1), (102, 2), (198, 2), (200, 3), (298, 3), (300, 4), (0xffff_fffc, 4)] {
+        assert_eq((key, node.block(node.find(key))), (key, block))
+    }
+    // Names with the hash 100 are in block 2 too.
+    assert(node.goes_on(0, 100) && !node.goes_on(0, 98) && !node.goes_on(1, 200) && !node.goes_on(3, 300), "where names go on")
+}
+
+test "a full node's pairs are split, and those of the root move below it" {
+    for has_sums in [false, true] {
+        let top = new_root(bytes(1024), kind: 1, block: 1, has_sums)
+        while !top.is_full() {
+            top.insert(top.count - 1, u32(top.count * 2), top.count + 1)
+        }
+        let count = top.count
+        assert_eq(count, if has_sums { 123 } else { 124 })
+        let all = pairs(top)
+        let below = new_inner(size: 1024, block: 0, has_sums)
+        top.deepen(below, 200)
+        assert_eq((pairs(top), top.block(0), pairs(below), below.block(0)), ([], 200, all, 1))
+        assert(!below.is_full(), "it has room for more")
+        let (again, kind, levels) = root(bytes(top.data), has_sums)?
+        assert_eq((again.count, kind, levels), (1, 1, 1))
+
+        let last = new_inner(size: 1024, block: 0, has_sums)
+        assert_eq(below.split(100, last), 200)
+        assert_eq((below.count, last.count, last.block(0)), (100, count - 100, 101))
+        assert_eq(pairs(inner(bytes(last.data), has_sums)?), all[100..all.len()])
+    }
+}
+
+test "what makes no sense is no node" {
+    let top = new_root(bytes(1024), kind: 1, block: 1, true).data
+    let below = new_inner(size: 1024, block: 1, true).data
+    assert(root(bytes(top), true) is Ok(_) && inner(bytes(below), true) is Ok(_), "they were fine")
+    // With room for a checksum or none, no pairs, too many, or anything
+    // unknown.
+    assert_eq((root(bytes(top), false) is Ok(_), inner(bytes(below), false) is Ok(_)), (false, false))
+    for (at, value) in [(24, 1), (29, 7), (31, 1), (34, 0), (34, 124)] {
+        var wrong = bytes(top)
+        wrong[at] = u8(value)
+        assert(root(wrong, true) is Err(_), "byte {at} is {value}")
+    }
+    for (at, value) in [(0, 1), (4, 1), (6, 1), (10, 0), (10, 127)] {
+        var wrong = bytes(below)
+        wrong[at] = u8(value)
+        assert(inner(wrong, true) is Err(_), "byte {at} is {value}")
+    }
+}

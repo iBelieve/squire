@@ -244,7 +244,7 @@ fn Volume<D>.put_group(self, number: Int, group: Group) -> Result<Nil, Str>
 }
 
 /// How many blocks and inodes are free, as the superblock counts them.
-fn Volume<D>.counted_free(self) -> Result<(Int, Int), Str> {
+pub fn Volume<D>.counted_free(self) -> Result<(Int, Int), Str> {
     let (_, start) = self.superblock.place()
     let superblock = self.blocks.superblock()?
     let free = Free.from_bytes(superblock, start)?
