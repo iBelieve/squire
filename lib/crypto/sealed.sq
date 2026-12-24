@@ -7,6 +7,15 @@ pub const NONCE = 12
 /// one who has the key can make.
 pub const TAG = 16
 
+/// What is encrypted in a sealed message, and its tag. None if it is too short
+/// to have one.
+pub fn parts(sealed: Bytes) -> Option<(Bytes, Bytes)>
+    ensures match result { Some(two) => two.1.len() == TAG, None => true }
+{
+    let size = sealed.len() - TAG
+    if size < 0 { None } else { Some((sealed[0..size], sealed[size..sealed.len()])) }
+}
+
 /// Whether two tags are the same, which takes the same time wherever they
 /// differ: it would help who tries many.
 pub fn is_same(made: Secret<Bytes>, given: Bytes) -> Bool

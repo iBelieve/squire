@@ -1415,7 +1415,7 @@ mod tests {
         let lang = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lang");
         let found = |path: &str| programs(&[lang.join(path).display().to_string()]).unwrap().len();
         assert_eq!(found("packages/text"), 1);
-        assert_eq!(found("examples"), 1);
+        assert_eq!(found("examples"), 2);
         assert!(found("packages") >= 4);
         assert!(programs(&["a/service.sqd".into()]).is_err());
     }

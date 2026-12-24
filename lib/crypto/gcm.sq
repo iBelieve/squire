@@ -2,7 +2,7 @@
 // and GHASH the tag.
 use @/aes/{Aes, Eight, STEP, four_times}
 use @/hex/unhex
-use @/sealed/{NONCE, TAG, is_same, padded}
+use @/sealed/{NONCE, TAG, is_same, padded, parts}
 
 /// AES-GCM with a key.
 pub record AesGcm {
@@ -35,13 +35,9 @@ pub fn AesGcm.seal(self, nonce: Bytes, extra: Bytes, data: Secret<Bytes>) -> Byt
 pub fn AesGcm.open(self, nonce: Bytes, extra: Bytes, sealed: Bytes) -> Option<Secret<Bytes>>
     requires nonce.len() == NONCE
 {
-    let size = sealed.len() - TAG
-    if size < 0 {
-        return None
-    }
-    let encrypted = sealed[0..size]
+    let (encrypted, tag) = parts(sealed)?
     let (mask, data) = self.mixed(nonce, secret(encrypted))
-    if is_same(self.tag(mask, extra, encrypted), sealed[size..sealed.len()]) { Some(data) } else { None }
+    if is_same(self.tag(mask, extra, encrypted), tag) { Some(data) } else { None }
 }
 
 /// The first 16 bytes of the stream for `nonce`, and `data` mixed with the rest.

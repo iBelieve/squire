@@ -167,15 +167,9 @@ fn Number.to_bytes(self) -> Secret<Bytes>
 
 /// `carried`, but what the top part has over its bits stays there.
 fn Number.carried_up(self) -> Number {
-    let b = self.b.wrapping_add(self.a >> 26)
-    let c = self.c.wrapping_add(b >> 25)
-    let d = self.d.wrapping_add(c >> 26)
-    let e = self.e.wrapping_add(d >> 25)
-    let f = self.f.wrapping_add(e >> 26)
-    let g = self.g.wrapping_add(f >> 25)
-    let h = self.h.wrapping_add(g >> 26)
-    let i = self.i.wrapping_add(h >> 25)
-    let j = self.j.wrapping_add(i >> 26)
+    let b = self.b.wrapping_add(self.a >> 26); let c = self.c.wrapping_add(b >> 25); let d = self.d.wrapping_add(c >> 26)
+    let e = self.e.wrapping_add(d >> 25); let f = self.f.wrapping_add(e >> 26); let g = self.g.wrapping_add(f >> 25)
+    let h = self.h.wrapping_add(g >> 26); let i = self.i.wrapping_add(h >> 25); let j = self.j.wrapping_add(i >> 26)
     Number { a: self.a & EVEN, b: b & ODD, c: c & EVEN, d: d & ODD, e: e & EVEN, f: f & ODD, g: g & EVEN, h: h & ODD, i: i & EVEN, j }
 }
 

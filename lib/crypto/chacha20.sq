@@ -1,6 +1,6 @@
 // ChaCha20 and Poly1305, and the two together, from RFC 8439.
 use @/poly1305/Poly1305
-use @/sealed/{NONCE, TAG, is_same, padded}
+use @/sealed/{NONCE, TAG, is_same, padded, parts}
 
 /// How many bytes a key has.
 const KEY = 32
@@ -38,12 +38,8 @@ pub fn ChaCha20Poly1305.seal(self, nonce: Bytes, extra: Bytes, data: Secret<Byte
 pub fn ChaCha20Poly1305.open(self, nonce: Bytes, extra: Bytes, sealed: Bytes) -> Option<Secret<Bytes>>
     requires nonce.len() == NONCE
 {
-    let size = sealed.len() - TAG
-    if size < 0 {
-        return None
-    }
-    let encrypted = sealed[0..size]
-    if !is_same(self.tag(nonce, extra, encrypted), sealed[size..sealed.len()]) {
+    let (encrypted, tag) = parts(sealed)?
+    if !is_same(self.tag(nonce, extra, encrypted), tag) {
         return None
     }
     Some(mixed(self.key, nonce, 1, secret(encrypted)))
@@ -91,7 +87,7 @@ fn with_block(own out: Secret<Bytes>, at: Int, key: Secret<Bytes>, nonce: Bytes,
     var x4 = k0; var x5 = k1; var x6 = k2; var x7 = k3
     var x8 = k4; var x9 = k5; var x10 = k6; var x11 = k7
     var x12 = secret(counter); var x13 = secret(n0); var x14 = secret(n1); var x15 = secret(n2)
-    for _ in 0..10 {
+    for round in 0..20 {
         // Mix each column.
         x0 = x0.wrapping_add(x4); x12 = left(x12 ^ x0, 16); x8 = x8.wrapping_add(x12); x4 = left(x4 ^ x8, 12)
         x0 = x0.wrapping_add(x4); x12 = left(x12 ^ x0, 8); x8 = x8.wrapping_add(x12); x4 = left(x4 ^ x8, 7)
@@ -101,32 +97,34 @@ fn with_block(own out: Secret<Bytes>, at: Int, key: Secret<Bytes>, nonce: Bytes,
         x2 = x2.wrapping_add(x6); x14 = left(x14 ^ x2, 8); x10 = x10.wrapping_add(x14); x6 = left(x6 ^ x10, 7)
         x3 = x3.wrapping_add(x7); x15 = left(x15 ^ x3, 16); x11 = x11.wrapping_add(x15); x7 = left(x7 ^ x11, 12)
         x3 = x3.wrapping_add(x7); x15 = left(x15 ^ x3, 8); x11 = x11.wrapping_add(x15); x7 = left(x7 ^ x11, 7)
-        // Then the diagonals.
-        x0 = x0.wrapping_add(x5); x15 = left(x15 ^ x0, 16); x10 = x10.wrapping_add(x15); x5 = left(x5 ^ x10, 12)
-        x0 = x0.wrapping_add(x5); x15 = left(x15 ^ x0, 8); x10 = x10.wrapping_add(x15); x5 = left(x5 ^ x10, 7)
-        x1 = x1.wrapping_add(x6); x12 = left(x12 ^ x1, 16); x11 = x11.wrapping_add(x12); x6 = left(x6 ^ x11, 12)
-        x1 = x1.wrapping_add(x6); x12 = left(x12 ^ x1, 8); x11 = x11.wrapping_add(x12); x6 = left(x6 ^ x11, 7)
-        x2 = x2.wrapping_add(x7); x13 = left(x13 ^ x2, 16); x8 = x8.wrapping_add(x13); x7 = left(x7 ^ x8, 12)
-        x2 = x2.wrapping_add(x7); x13 = left(x13 ^ x2, 8); x8 = x8.wrapping_add(x13); x7 = left(x7 ^ x8, 7)
-        x3 = x3.wrapping_add(x4); x14 = left(x14 ^ x3, 16); x9 = x9.wrapping_add(x14); x4 = left(x4 ^ x9, 12)
-        x3 = x3.wrapping_add(x4); x14 = left(x14 ^ x3, 8); x9 = x9.wrapping_add(x14); x4 = left(x4 ^ x9, 7)
+        // Every other round is for the diagonals, which are columns once the rows
+        // are turned: the second by one number, the next by two, the last by
+        // three. Then they are turned back.
+        let old_8 = x8; x8 = x10; x10 = old_8
+        let old_9 = x9; x9 = x11; x11 = old_9
+        if round % 2 == 0 {
+            let old_4 = x4; x4 = x5; x5 = x6; x6 = x7; x7 = old_4
+            let old_15 = x15; x15 = x14; x14 = x13; x13 = x12; x12 = old_15
+        } else {
+            let old_7 = x7; x7 = x6; x6 = x5; x5 = x4; x4 = old_7
+            let old_12 = x12; x12 = x13; x13 = x14; x14 = x15; x15 = old_12
+        }
     }
-    out.set_le(at + 0, out.u32_le(at + 0) ^ x0.wrapping_add(FIRST))
-    out.set_le(at + 4, out.u32_le(at + 4) ^ x1.wrapping_add(SECOND))
-    out.set_le(at + 8, out.u32_le(at + 8) ^ x2.wrapping_add(THIRD))
-    out.set_le(at + 12, out.u32_le(at + 12) ^ x3.wrapping_add(FOURTH))
-    out.set_le(at + 16, out.u32_le(at + 16) ^ x4.wrapping_add(k0))
-    out.set_le(at + 20, out.u32_le(at + 20) ^ x5.wrapping_add(k1))
-    out.set_le(at + 24, out.u32_le(at + 24) ^ x6.wrapping_add(k2))
-    out.set_le(at + 28, out.u32_le(at + 28) ^ x7.wrapping_add(k3))
-    out.set_le(at + 32, out.u32_le(at + 32) ^ x8.wrapping_add(k4))
-    out.set_le(at + 36, out.u32_le(at + 36) ^ x9.wrapping_add(k5))
-    out.set_le(at + 40, out.u32_le(at + 40) ^ x10.wrapping_add(k6))
-    out.set_le(at + 44, out.u32_le(at + 44) ^ x11.wrapping_add(k7))
-    out.set_le(at + 48, out.u32_le(at + 48) ^ x12.wrapping_add(counter))
-    out.set_le(at + 52, out.u32_le(at + 52) ^ x13.wrapping_add(n0))
-    out.set_le(at + 56, out.u32_le(at + 56) ^ x14.wrapping_add(n1))
-    out.set_le(at + 60, out.u32_le(at + 60) ^ x15.wrapping_add(n2))
+    var made = with_row(out, at, a: x0.wrapping_add(FIRST), b: x1.wrapping_add(SECOND), c: x2.wrapping_add(THIRD), d: x3.wrapping_add(FOURTH))
+    made = with_row(made, at + 16, a: x4.wrapping_add(k0), b: x5.wrapping_add(k1), c: x6.wrapping_add(k2), d: x7.wrapping_add(k3))
+    made = with_row(made, at + 32, a: x8.wrapping_add(k4), b: x9.wrapping_add(k5), c: x10.wrapping_add(k6), d: x11.wrapping_add(k7))
+    with_row(made, at + 48, a: x12.wrapping_add(counter), b: x13.wrapping_add(n0), c: x14.wrapping_add(n1), d: x15.wrapping_add(n2))
+}
+
+/// `out` with the 16 bytes from `at` mixed with these four numbers.
+fn with_row(own out: Secret<Bytes>, at: Int, a: Secret<U32>, b: Secret<U32>, c: Secret<U32>, d: Secret<U32>) -> Secret<Bytes>
+    requires at >= 0 && at + 16 <= out.len()
+    ensures result.len() == old(out.len())
+{
+    out.set_le(at, out.u32_le(at) ^ a)
+    out.set_le(at + 4, out.u32_le(at + 4) ^ b)
+    out.set_le(at + 8, out.u32_le(at + 8) ^ c)
+    out.set_le(at + 12, out.u32_le(at + 12) ^ d)
     out
 }
 

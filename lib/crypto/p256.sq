@@ -295,16 +295,20 @@ fn is_key(private: Secret<Bytes>) -> Bool
     (!bits.equals(0) & over.less_than(0)).reveal()
 }
 
+/// What the holder of `private` makes of a point. None if that is no key.
+fn with_key(point: Point, private: Secret<Bytes>) -> Option<Point>
+    requires private.len() == KEY
+{
+    if is_key(private) { Some(point.multiple(private)) } else { None }
+}
+
 /// The public key of the private key `private`, 32 random bytes: 65 bytes. None
 /// if they are no key, which a few of all 32 bytes are not.
 pub fn p256_public_key(private: Secret<Bytes>) -> Option<Bytes>
     requires private.len() == KEY
 {
-    if !is_key(private) {
-        return None
-    }
     let base = Point { x: Number.known(BASE_X), y: Number.known(BASE_Y), z: Number.known(ONE) }
-    let point = base.multiple(private)
+    let point = with_key(base, private)?
     let part = point.z.inverse()
     let both = point.x.times(part).to_bytes() + point.y.times(part).to_bytes()
     Some(bytes([4]) + both.reveal())
@@ -315,10 +319,7 @@ pub fn p256_public_key(private: Secret<Bytes>) -> Option<Bytes>
 pub fn p256_shared(private: Secret<Bytes>, public: Bytes) -> Option<Secret<Bytes>>
     requires private.len() == KEY
 {
-    if !is_key(private) {
-        return None
-    }
-    let point = Point.read(public)?.multiple(private)
+    let point = with_key(Point.read(public)?, private)?
     Some(point.x.times(point.z.inverse()).to_bytes())
 }
 
