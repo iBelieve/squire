@@ -1,0 +1,123 @@
+// Tests of sites.sq.
+use @/checker/Checker
+use @/checks_test/with_prelude
+use @/gen_test/small_gen
+use @/known/Global
+use @/lexer/Pos
+use @/ops/Op
+use @/types/{function, mono}
+
+test "code that holds a call that can suspend" {
+    let checker = with_prelude()
+    let sources = [
+        "await wait()", "let _x = (1, await wait())", "if n > 1 {{ await wait() }}", "while true {{ await yield_now() }}",
+        "match n {{ 1 => await wait(), _ => nil }}", "let _ = await at_once([wait])", "for _i in 0..3 {{ await wait() }}",
+        "var x = nil\nx = await wait()\nx", "let Some(y) = Some(n) else {{ await wait()\nreturn 0 }}\ny", "return await wait()",
+    ]
+    for source in sources {
+        assert_eq((source, holds(checker, source)), (source, Ok(true)))
+    }
+    for source in ["go()", "fn() {{ await wait() }}", "let _ = at_once([go])", "Some(n)", "for _i in 0..3 {{ go() }}", "assert(n > 1, \"n\")"] {
+        assert_eq((source, holds(checker, source)), (source, Ok(false)))
+    }
+}
+
+test "a piece with no site is skipped as the function resumes" {
+    let gen = suspending_gen()
+    gen.resumable(false, Some(.I64), fn() { gen.emit(.I64(7)); Ok(nil) })?
+    assert_eq(gen.code, [.GlobalGet(0), .I32(2), I32_NE, .If(Some(.I64)), .I64(7), .LocalTee(2), ELSE, .LocalGet(2), END])
+    let hides = gen.resumable(false, None, fn() { gen.suspended() })
+    assert_eq(hides, Err("internal error: a site where none was expected"))
+}
+
+test "a piece with a site runs if the function resumes there" {
+    let gen = suspending_gen()
+    gen.suspended()?
+    assert_eq(gen.code, [.GlobalGet(0), .I32(1), I32_EQ, .If(None), .I32(0), .LocalSet(1), .Br(1), END])
+    gen.code = []
+    gen.resumable(true, None, fn() {
+        gen.suspended()?
+        gen.suspended()
+    })?
+    assert_eq(gen.code.iter().take(10).to_list(), [.GlobalGet(0), .I32(2), I32_NE, .LocalGet(1), .I32(1), I32_SUB, .I32(2), I32_LT_U, I32_OR, .If(None)])
+    // In another function, it is only its code.
+    let plain = small_gen()
+    plain.resumable(true, None, fn() { plain.emit(.I32(1)); Ok(nil) })?
+    plain.resuming_in(0)
+    assert_eq((plain.code, plain.suspended()), ([.I32(1)], Err("internal error: a call that can suspend, in a function that cannot")))
+}
+
+test "an arm that was chosen is not matched again" {
+    let matching = fn(gen: Gen) {
+        gen.chosen(taken: 5, i: 3, next: 1, fn() { gen.emit(.I32(9)); Ok(nil) })?
+        Ok(list(gen.code))
+    }
+    let gen = suspending_gen()
+    let made = matching(gen)?
+    assert_eq(made, [.GlobalGet(0), .I32(2), I32_EQ, .If(None), .LocalGet(5), .I32(3), I32_NE, .BrIf(1), ELSE, .I32(9), .I32(3), .LocalSet(5), END])
+    assert_eq(matching(small_gen()), Ok([.I32(9)]))
+    gen.code = []
+    gen.resuming_in(1)
+    assert_eq(gen.code, [.GlobalGet(0), .I32(2), I32_EQ, .BrIf(0)])
+}
+
+test "the locals are saved and taken back" {
+    let gen = suspending_gen()
+    gen.emit(.I64(1))
+    gen.end_suspending(Some(.I64))?
+    let frame = match gen.code.iter().find(fn(op) { op is .Cast(_) }) { Some(.Cast(ty)) => ty, _ => 0 }
+    let before = [Op.GlobalGet(0), .I32(2), I32_EQ, .If(None), .Call(1), .LocalSet(2)]
+    let back = [Op.LocalGet(2), .Cast(frame), .Get { ty: frame, field: 0 }, .LocalSet(0), .LocalGet(2), .Cast(frame), .Get { ty: frame, field: 1 }, .LocalSet(1), END]
+    let after = [Op.I64(1), RETURN, END, .LocalGet(0), .LocalGet(1), .New(frame), .Call(1), .I64(0)]
+    assert_eq(gen.code, before + back + after)
+    let big = suspending_gen()
+    big.locals = [Val.I64].repeat(MAX_FRAME + 1)
+    assert(big.end_suspending(None) is Err(_), "it has one local too many")
+}
+
+test "code compiled in other places has sites of its own" {
+    let gen = suspending_gen()
+    let outside = gen.suspending.place
+    gen.begin_expansion([])
+    gen.begin_expansion([])
+    let inside = gen.suspending.place
+    let consumed = gen.enter_consumer(0)
+    assert_eq((gen.suspending.expansions, consumed.others), ([], [(false, outside)]))
+    gen.leave_consumer(consumed)
+    assert_eq((gen.suspending.place, gen.suspending.expansions.len()), (inside, 2))
+    gen.end_expansion()
+    gen.end_expansion()
+    let around = gen.begin_inlined()
+    assert(gen.suspending.place > inside, "a new place")
+    gen.end_inlined(around)
+    assert_eq((around, gen.suspending.place), (outside, outside))
+}
+
+test "a call of a copy that suspends is typed as one" {
+    let gen = small_gen()
+    let global = Global.new(mono(.Fn { params: [], ret: .Nil, eff: .Suspends }), .Fn)
+    gen.c.checker.known.globals["w"] = global
+    let call = Expr.of(Pos { line: 1, col: 1 }, .Nil)
+    assert_eq(gen.check_suspends(call, "w", For { types: [], effs: [] }), Err("internal error: w can suspend, but this call of it was typed as one that cannot"))
+    global.scheme = mono(function([], ret: .Nil))
+    assert_eq((gen.check_suspends(call, "w", For { types: [], effs: [] }), gen.site(call)), (Ok(nil), Ok(nil)))
+}
+
+/// Whether the code `source` holds a site, in a function with those that it uses of a
+/// parameter `wait` that suspends, one `go` that does not and a number `n`.
+fn holds(checker: Checker, source: Str) -> Result<Bool, Str> {
+    let params = [("wait()", "wait: fn()"), ("[wait]", "wait: fn()"), ("go()", "go: sync fn()"), ("[go]", "go: sync fn()"), ("n >", "n: Int"), ("match n", "n: Int"), ("(n)", "n: Int")]
+    let used = params.iter().filter(fn(one) { source.contains(one.0) }).map(fn(one) { one.1 }).to_list().join(", ")
+    let code = checker.settled("fn f({used}) {{ {source} }}")?
+    let gen = small_gen()
+    gen.context.copy = For { types: [], effs: [true] }
+    match code[0].kind { .Fn(def) => Ok(gen.block_has_sites(def.body)), _ => Err("no function") }
+}
+
+/// Code being made for a function that can suspend.
+fn suspending_gen() -> Gen {
+    let gen = small_gen()
+    gen.begin_suspending()
+    gen.code = []
+    gen
+}

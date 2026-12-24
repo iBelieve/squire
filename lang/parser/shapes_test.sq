@@ -1,0 +1,50 @@
+// Tests of shapes.sq.
+use @/builder_test/small_runtime
+use @/concrete_test/known_with
+use @/known/{Body, TypeInfo}
+use @/types/{INT, function, option, width_named}
+
+test "small values are no references" {
+    let s = shapes([])
+    let vals = [Ty.Nil, .Bool, .Char, INT, .Float, .U8x16, .Str].iter().map(fn(ty) { s.val(ty) }).to_list()
+    assert_eq(vals, [.I32, .I32, .I32, .I64, .F64, .V128, .Ref(1)])
+    assert_eq(vals.iter().map(fn(val) { val.zero() }).to_list(), [.I32(0), .I32(0), .I32(0), .I64(0), .F64(0), .ZeroVector, .Null(1)])
+}
+
+test "types that hold each other are made once" {
+    let of = Ty.Named { name: "Box", args: [.Bool] }
+    let s = shapes([("next", .List(.Named { name: "Box", args: [.Param(0)] })), ("item", .Param(0))])
+    assert_eq((s.val(of), s.val(of)), (.Ref(3), .Ref(3)))
+    let next = Ty.List(of)
+    assert_eq(s.shape(of), .Record { ty: 3, fields: [("next", next), ("item", .Bool)] })
+    assert_eq(s.shape(next), .List { ty: 4, array: 5 })
+    assert_eq(s.shape(.Tuple([.Bool, next])), .Record { ty: 6, fields: [("0", .Bool), ("1", next)] })
+}
+
+test "functions, and what their closures hold" {
+    let s = shapes([])
+    let ty = function([INT], ret: .Str)
+    assert_eq((s.fn_types(ty), s.val(ty)), ((3, 4), .Ref(3)))
+    assert_eq((s.box_type(.I32), s.box_type(.I64), s.box_type(.I32)), (5, 6, 5))
+    assert_eq((s.frame_type([.I32, .I64]), s.frame_type([.I32, .I64])), (7, 7))
+    let env = s.env_type(closure: 3, func: 4, [.I64, .F64])
+    assert_eq((env, s.env_type(closure: 3, func: 4, [.I64, .F64]), s.env_field(env: env, field: 3)), (8, 8, .F64))
+}
+
+test "an enum's cases are structs of their own" {
+    let known = Known.new()
+    known.define_type("Option", TypeInfo { generics: ["T"], bounds: [[]], body: Body.Enum([("None", .Nothing), ("Some", .One(.Param(0))), ("Two", .Fields([("a", .Param(0)), ("b", INT)]))]), is_class: false, is_resource: false, vars: [], defaults: [], rules: [] })
+    let s = Shapes.new(known, Builder.new(small_runtime()))
+    let (base, cases) = match s.shape(option(.Bool)) { .Enum { base, cases } => (base, cases), _ => (0, []) }
+    assert_eq((base, cases.iter().map(fn(case) { case.ty }).to_list()), (3, [3, 4, 5]))
+    assert_eq((cases[1].one(), cases[2].one()), (Ok(.Bool), Err("a case with named fields, where one value goes")))
+}
+
+test "lists that the runtime has too use its types" {
+    let sized = fn(name: Str) { width_named(name).map(fn(width) { Ty.Integer(width) }).unwrap_or(Ty.Nil) }
+    let names = fn(items: List<Ty>) { items.iter().map(fn(item) { runtime_list(item).map(fn(pair) { pair.0 }).unwrap_or("its own") }).to_list() }
+    assert_eq(names([.Str, .Float, .Char, INT, .Bool]), ["list_str", "list_float", "list_32", "list_int", "its own"])
+    assert_eq(names([sized("U8"), sized("S16"), sized("U32")]), ["list_8", "list_16", "list_32"])
+}
+
+fn shapes(fields: List<(Str, Ty)>) -> Shapes { Shapes.new(known_with("Box", fields, is_class: false), Builder.new(small_runtime())) }

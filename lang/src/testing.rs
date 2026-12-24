@@ -85,15 +85,15 @@
 
 use crate::ast::{At, Block, Expr, FnDef, Stmt, StmtKind};
 use crate::check::Checker;
-use crate::compile::{TestImport, let_names};
+use crate::compile::let_names;
 use crate::diag::{Diagnostic, Kind};
+use crate::front::wire::Making;
 use crate::interp::{self, Frame, Host, Interp};
 use crate::lexer::Pos;
 use crate::module::{Descriptor, FuncKind, IMPORTS_LINE, type_name};
 use crate::package::{Source, own_name};
 use crate::prove::{Proofs, Which};
 use crate::risk::{Risk, Taken};
-use crate::types::Ty;
 use crate::value::Value;
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -108,8 +108,10 @@ pub struct Suite {
     /// The prelude, the code for a world's imports if it has one, and the
     /// file.
     blocks: Vec<Block>,
-    /// The imports of its world.
-    imports: Vec<TestImport>,
+    /// For each import of its world, the error that calling it is.
+    unavailable: Vec<String>,
+    /// What the code generator is told of its tests and its world.
+    making: Making,
     /// Which statements of the file are its tests, by line.
     tests: Vec<usize>,
     /// The functions its world exports, by global name.
@@ -238,7 +240,7 @@ impl Suite {
         desc.source = desc.source.for_tests();
         let checked = crate::module::check_world(&desc).map_err(|e| desc.source.locate(e))?;
         let fakes = &checked.read.faked.fakes;
-        let imports = desc
+        let errors: Vec<String> = desc
             .imports
             .iter()
             .map(|func| {
@@ -251,11 +253,7 @@ impl Suite {
                     }
                     None => "it is another component's".to_string(),
                 };
-                TestImport {
-                    params: func.params.iter().map(|t| desc.squire_type(t)).collect(),
-                    result: func.result.as_ref().map_or(Ty::Nil, |t| desc.squire_type(t)),
-                    error: format!("a test cannot call {name}: {why}"),
-                }
+                format!("a test cannot call {name}: {why}")
             })
             .collect();
         // A resource's `drop` runs when a value ends, not when called.
@@ -263,11 +261,13 @@ impl Suite {
             .exports
             .iter()
             .filter(|f| !matches!(f.kind, FuncKind::Drop(_)));
+        let suite = Suite::new(&desc.source, checked.checker, checked.blocks);
         Ok(Suite {
-            imports,
+            making: crate::compile::given::tests(&suite.tests, Some(&desc), &errors),
+            unavailable: errors,
             exports: exports.map(|f| desc.export_name(f)).collect(),
             faked: fakes.iter().map(|f| f.lines.clone()).collect(),
-            ..Suite::new(&desc.source, checked.checker, checked.blocks)
+            ..suite
         })
     }
 
@@ -289,7 +289,8 @@ impl Suite {
             source: source.clone(),
             checker,
             blocks,
-            imports: Vec::new(),
+            unavailable: Vec::new(),
+            making: crate::compile::given::tests(&tests, None, &[]),
             tests,
             exports: Vec::new(),
             faked: Vec::new(),
@@ -330,8 +331,7 @@ impl Suite {
     /// ([`crate::compile::test_export`]), to call in an instance of its
     /// own.
     pub fn compile(&self) -> Result<Vec<u8>, String> {
-        let tests: Vec<&Stmt> = self.bodies().map(|(stmt, ..)| stmt).collect();
-        crate::compile::test_module(&self.checker, &self.blocks, &tests, &self.imports)
+        crate::compile::test_module(&self.checker, &self.blocks, self.making.clone())
     }
 
     /// Run test `i` in the interpreter. It recurses deeply: call this on a
@@ -362,7 +362,7 @@ impl Suite {
         let mut interp = Interp::default();
         interp.set_constants(self.checker.built.clone());
         let missing = Rc::new(Cell::new(false));
-        let errors: Vec<String> = self.imports.iter().map(|i| i.error.clone()).collect();
+        let errors = self.unavailable.clone();
         let host: Rc<dyn Host> = {
             let missing = missing.clone();
             Rc::new(move |import: u32, _: Vec<Value>| {

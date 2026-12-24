@@ -82,77 +82,40 @@ pub record Parts {
     /// The functions that `ref.func` names, which have to be declared.
     declared: List<U32>,
     segments: List<Segment>,
-    /// The program's one data segment, in pieces.
-    texts: Option<List<Bytes>>,
+    /// The program's one data segment.
+    texts: Option<Bytes>,
     names: Option<Names>,
 }
 
-/// What a list or Bytes can hold.
-let LONGEST = 1 << 20
+/// Bytes being written.
+class Out { var bytes: Bytes }
 
-/// Bytes of any length, in pieces, being written.
-class Out { var pieces: List<Bytes>, var last: Bytes }
+fn Out.new() -> Out { Out { bytes: bytes(0) } }
 
-fn Out.new() -> Out { Out { pieces: [], last: bytes(0) } }
+fn Out.byte(self, byte: U8) { self.bytes.push(byte) }
 
-fn Out.len(self) -> Int { self.pieces.iter().map(fn(piece) { piece.len() }).sum() + self.last.len() }
-
-/// Have the last piece hold so many more bytes.
-fn Out.fit(self, more: Int) {
-    if self.last.len() + more > LONGEST {
-        self.pieces.push(take(self.last))
-    }
-}
-
-fn Out.byte(self, byte: U8) {
-    self.fit(1)
-    self.last.push(byte)
-}
-
-fn Out.add(self, more: Bytes) { self.add_part(more, start: 0, end: more.len()) }
-
-/// Add the bytes of `from` from `start` to `end`. What Rust gives can be longer than a
-/// piece.
-fn Out.add_part(self, from: Bytes, start: Int, end: Int) {
-    var at = start
-    while end - at > LONGEST {
-        self.fit(LONGEST)
-        self.last.push_bytes(from[at..at + LONGEST])
-        at += LONGEST
-    }
-    self.fit(end - at)
-    self.last.push_bytes(from[at..end])
-}
+fn Out.add(self, more: Bytes) { self.bytes.push_bytes(more) }
 
 /// Add `n` as WebAssembly writes an unsigned number: seven bits in a byte, the lowest
 /// first, with the top bit set in all but the last.
 fn Out.number(self, n: Int) {
-    self.fit(5)
     var rest = n
     while rest >= 128 {
-        self.last.push(u8(rest & 127 | 128))
+        self.bytes.push(u8(rest & 127 | 128))
         rest = rest >> 7
     }
-    self.last.push(u8(rest))
+    self.bytes.push(u8(rest))
 }
 
 fn Out.text(self, text: Str) {
     self.number(text.byte_len())
-    self.fit(text.byte_len())
-    self.last.push_str(text)
-}
-
-fn Out.all(self, more: Out) {
-    for piece in more.pieces {
-        self.add(piece)
-    }
-    self.add(more.last)
+    self.bytes.push_str(text)
 }
 
 /// Add `more` after how long it is.
 fn Out.sized(self, more: Out) {
-    self.number(more.len())
-    self.all(more)
+    self.number(more.bytes.len())
+    self.add(more.bytes)
 }
 
 fn Out.section(self, id: U8, content: Out) {
@@ -195,11 +158,11 @@ fn Kept.write(self, code: Code, to: Out) -> Result<Nil, Str> {
     var done = 0
     for start in code.funcs {
         let (func, end) = code.bytes.leb_at(int(start))
-        to.add_part(code.bytes, start: done, end: int(start))
+        to.add(code.bytes[done..int(start)])
         to.number(self.number(func)?)
         done = end
     }
-    to.add_part(code.bytes, start: done, end: code.bytes.len())
+    to.add(code.bytes[done..code.bytes.len()])
     Ok(nil)
 }
 
@@ -311,7 +274,7 @@ fn Parts.write(self, id: Int, kept: Kept, out: Out) -> Result<Int, Str> {
         }
         // Elements.
         9 => {
-            let declared = present(self.declared.iter().map(fn(func) { kept.numbers[int(func)] }).to_list())
+            let declared = self.declared.iter().map(fn(func) { kept.numbers[int(func)] }).flatten().to_list()
             if declared.len() == 0 {
                 return Ok(0)
             }
@@ -345,10 +308,8 @@ fn Parts.write(self, id: Int, kept: Kept, out: Out) -> Result<Int, Str> {
             let Some(texts) = self.texts else { return Ok(self.segments.len()) }
             // Passive.
             out.byte(1)
-            out.number(texts.iter().map(fn(piece) { piece.len() }).sum())
-            for piece in texts {
-                out.add(piece)
-            }
+            out.number(texts.len())
+            out.add(texts)
             Ok(self.segments.len() + 1)
         }
         // How many data segments there are.
@@ -361,7 +322,7 @@ fn Parts.write(self, id: Int, kept: Kept, out: Out) -> Result<Int, Str> {
 let END: U8 = 0x0b
 
 /// The module.
-pub fn Parts.module(self) -> Result<List<Bytes>, Str> {
+pub fn Parts.module(self) -> Result<Bytes, Str> {
     let kept = self.kept()?
     let out = Out.new()
     // What a module starts with, and its version.
@@ -372,13 +333,13 @@ pub fn Parts.module(self) -> Result<List<Bytes>, Str> {
         let content = Out.new()
         content.number(int(count) + more)
         content.add(items)
-        content.all(added)
+        content.add(added.bytes)
         out.section(id, content)
     }
     if let Some(names) = self.names {
         out.section(0, self.named(names, kept))
     }
-    Ok(out.pieces + [take(out.last)])
+    Ok(take(out.bytes))
 }
 
 /// What the name section holds, for what the module keeps, in the order that the standard
@@ -395,14 +356,14 @@ fn Parts.named(self, names: Names, kept: Kept) -> Out {
     }
     // Every function of the program has a name, which a tool tells it from the
     // runtime's by.
-    for number in present(kept.numbers[int(self.runtime_funcs)..kept.numbers.len()]) {
+    for number in kept.numbers[int(self.runtime_funcs)..kept.numbers.len()].iter().flatten().to_list() {
         if by_number[number] is None {
             by_number[number] = Some("func.{number}")
         }
     }
-    let funcs = present(by_number.iter().enumerate().map(fn(one) { one.1.map(fn(name) { (one.0, name) }) }).to_list())
+    let funcs = by_number.iter().enumerate().map(fn(one) { one.1.map(fn(name) { (one.0, name) }) }).flatten().to_list()
     // Imports have no locals, so these stay in order.
-    let locals = present(names.locals.iter().map(fn(one) { kept.numbers[int(one.0)].map(fn(number) { (number, plain(one.1)) }) }).to_list())
+    let locals = names.locals.iter().map(fn(one) { kept.numbers[int(one.0)].map(fn(number) { (number, plain(one.1)) }) }).flatten().to_list()
     var datas = plain(names.datas).iter().filter(fn(one) { kept.segments[one.0] }).to_list()
     if self.texts is Some(_) {
         datas.push((self.segments.len(), "texts"))
@@ -417,17 +378,6 @@ fn Parts.named(self, names: Names, kept: Kept) -> Out {
     out.names_in(10, names.fields.iter().map(fn(one) { (int(one.0), plain(one.1)) }).to_list())
     out.names(11, plain(names.tags))
     out
-}
-
-/// Those that there are.
-fn present<T>(all: List<Option<T>>) -> List<T> {
-    var found: List<T> = []
-    for one in all {
-        if let Some(value) = one {
-            found.push(value)
-        }
-    }
-    found
 }
 
 fn plain(names: List<(U32, Str)>) -> List<(Int, Str)> { names.iter().map(fn(one) { (int(one.0), one.1) }).to_list() }

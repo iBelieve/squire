@@ -1,0 +1,195 @@
+// Compiling as the rest of the compiler asks for it: the code of what a session checked, as a
+// WebAssembly module.
+//
+// Two parts of the compiler that are written in Rust look at the program between the check
+// and this: the interpreter, which works out the values of its `const`s, and the prover,
+// which finds the contracts that cannot fail. They have the tree as wire.sq writes it, and
+// each expression goes by its place in the order that those are written in.
+use @/builder/{Builder, Runtime}
+use @/compiler/{Compiler, Places}
+use @/constants/Data
+use @/defs/Defs
+use @/checker/Checker
+use @/notes/Note
+use @/tree/Stmt
+use @/world_code/{Boundary, WorldAbsent, WorldTypes}
+
+/// The values of the program's consts, each one's name first (lang/src/compile/given.rs
+/// writes them): the numbers count texts and Bytes from 0.
+pub record Consts { numbers: List<U32>, texts: List<Str>, bytes: List<Bytes> }
+
+/// What the prover found.
+pub record Proofs {
+    /// The contracts and the records made whose checks are not needed: a contract goes by its
+    /// condition.
+    proved: List<U32>,
+    /// The values given to a field that keep the rules of its object.
+    fitting: List<U32>,
+    /// The `list[i]`s whose index is in the list, and the values that `list[i] = value` gives
+    /// to an index that is.
+    indexes: List<U32>,
+    set_indexes: List<U32>,
+    /// The operators whose number fits its type and that do not divide by 0, and the values
+    /// of `x += value` where that is so.
+    math: List<U32>,
+    set_math: List<U32>,
+    /// The methods that keep the rules of their object.
+    kept: List<Str>,
+    /// The functions that it looked at, if it left out some that it takes for ones that
+    /// nothing calls.
+    covered: Option<List<Str>>,
+}
+
+/// What the last input is compiled as.
+pub enum Making {
+    /// A program, which exports `run`.
+    Program,
+    /// The tests at these places among its statements, in an order of their own, and its
+    /// world's imports, which they cannot call.
+    Tests { places: List<U32>, known: WorldTypes, imports: List<WorldAbsent> },
+    /// A file of a world.
+    World(Boundary),
+}
+
+/// What it is compiled with, besides its code.
+pub record Given { runtime: Runtime, consts: Consts, proofs: Proofs, making: Making }
+
+/// What a session keeps of the inputs that were right, to compile them.
+pub class Kept {
+    /// The code of each.
+    var blocks: List<List<Stmt>>,
+    /// The notes of all the expressions, in the order that they were written.
+    var notes: List<Note>,
+    /// The methods that check their object's rules as they return.
+    var keepers: List<Str>,
+    places: Places,
+}
+
+pub fn Kept.new() -> Kept { Kept { blocks: [], notes: [], keepers: [], places: Places { count: 0 } } }
+
+/// The same, for another session: the code is the same, not a copy.
+pub fn Kept.fork(self) -> Kept { Kept { blocks: list(self.blocks), notes: list(self.notes), keepers: list(self.keepers), places: self.places } }
+
+/// An input was right: its code, its notes, and the methods of it that check rules.
+pub fn Kept.add(self, own stmts: List<Stmt>, notes: List<Note>, keepers: List<Str>) {
+    self.blocks.push(stmts)
+    for note in notes {
+        self.notes.push(note)
+    }
+    for name in keepers {
+        self.keepers.push(name)
+    }
+}
+
+/// Forget the code of the last input. What it was found to say stays, as the numbers of
+/// notes go on after it.
+pub fn Kept.undo(self) { let _ = self.blocks.pop() }
+
+/// The module that the last input compiles to with those before it.
+/// What is said of the code is of this program only: the next one with the same prelude
+/// starts afresh.
+pub fn Kept.module(self, checker: Checker, known: Given) -> Result<Bytes, Str> {
+    let proofs = known.proofs
+    self.mark(proofs, is_right: true)
+    let kept = Set.from(proofs.kept.iter())
+    let defs = Defs.new(self.blocks)
+    for name in self.keepers {
+        if !kept.contains(name) {
+            defs.keepers.insert(name)
+        }
+    }
+    let covered = match proofs.covered { Some(names) => Some(Set.from(names.iter())), None => None }
+    let c = Compiler.new(checker, Builder.new(known.runtime), defs, covered, self.places)
+    c.built = known.consts.values()
+    let stmts = self.blocks[self.blocks.len() - 1]
+    let made = match known.making {
+        .Program => c.program(stmts),
+        .Tests { places, known: types, imports } => c.tests(stmts, places, types.absent(imports)),
+        .World(boundary) => c.world(stmts, boundary),
+    }
+    self.mark(proofs, is_right: false)
+    made?
+    // Names would make a component 10 to 20% larger.
+    c.m.finish(is_named: !(known.making is .World(_)))
+}
+
+fn Kept.mark(self, proofs: Proofs, is_right: Bool) {
+    for n in proofs.proved {
+        self.notes[int(n)].is_proved = is_right
+    }
+    for n in proofs.fitting {
+        self.notes[int(n)].fits = is_right
+    }
+    for n in proofs.indexes {
+        self.notes[int(n)].has_index = is_right
+    }
+    for n in proofs.set_indexes {
+        self.notes[int(n)].sets_index = is_right
+    }
+    for n in proofs.math {
+        self.notes[int(n)].has_number = is_right
+    }
+    for n in proofs.set_math {
+        self.notes[int(n)].sets_number = is_right
+    }
+}
+
+/// Reads what `Consts` holds.
+class Reader { of: Consts, var at: Int }
+
+fn Consts.values(self) -> Map<Str, Data> {
+    let reader = Reader { of: self, at: 0 }
+    var values: Map<Str, Data> = Map()
+    for _ in 0..reader.count() {
+        let name = reader.text()
+        values[name] = reader.value()
+    }
+    values
+}
+
+fn Reader.count(self) -> Int {
+    self.at += 1
+    int(self.of.numbers[self.at - 1])
+}
+
+fn Reader.text(self) -> Str { self.of.texts[self.count()] }
+
+/// A number of 64 bits: its low half, and then the other.
+fn Reader.bits(self) -> Int {
+    let low = self.count()
+    self.count() << 32 | low
+}
+
+fn Reader.list(self) -> List<Data> {
+    var items: List<Data> = []
+    for _ in 0..self.count() {
+        items.push(self.value())
+    }
+    items
+}
+
+fn Reader.value(self) -> Data {
+    match self.count() {
+        0 => .Nil,
+        1 => .Bool(self.count() == 1),
+        2 => .Integer(self.bits()),
+        3 => .Float(self.bits()),
+        4 => .Char(char(self.count())),
+        5 => .Str(self.text()),
+        6 => .Bytes(self.of.bytes[self.count()]),
+        7 => .List(self.list()),
+        8 => .Tuple(self.list()),
+        9 => {
+            var fields: List<(Str, Data)> = []
+            for _ in 0..self.count() {
+                let name = self.text()
+                fields.push((name, self.value()))
+            }
+            .Record(fields)
+        }
+        _ => {
+            let name = self.text()
+            .Case { name, holds: if self.count() == 1 { Some(self.value()) } else { None } }
+        }
+    }
+}

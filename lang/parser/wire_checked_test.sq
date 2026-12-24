@@ -6,7 +6,7 @@ fn sent(write: fn(Writer)) -> (List<U32>, List<Str>) {
     let writer = Writer.new()
     await write(writer)
     let (numbers, texts, _) = writer.finish()
-    (numbers[0], texts)
+    (numbers, texts)
 }
 
 test "types are sent as numbers" {

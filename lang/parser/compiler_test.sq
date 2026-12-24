@@ -1,0 +1,58 @@
+// Tests of compiler.sq.
+use @/builder_test/small_runtime
+use @/known/Global
+use @/package/code_only
+use @/tree/Stmt
+use @/types/{INT, function, mono}
+
+test "a function has a copy for each use of it that differs" {
+    let c = compiler_with(function([.Param(0)], ret: .Param(0)))
+    let of = fn(ty: Ty) { c.copy("f", [ty], []) }
+    let first = of(INT)?
+    assert_eq((of(.Bool)?, of(INT)?), (first + 1, first))
+    assert_eq(c.jobs.iter().map(fn(job) { (job.args, job.index - first) }).to_list(), [([INT], 0), ([.Bool], 1)])
+    assert_eq(c.copy("n", [], []), Err("n is a Int, not a function"))
+    assert_eq((c.expects("f"), c.expects("g")), (Ok(nil), Err("the prover did not expect a call of g")))
+}
+
+test "which of the functions that it is given suspend" {
+    let given = fn(i: Int) { Ty.Fn { params: [], ret: .Param(0), eff: .Params([i]) } }
+    let c = compiler_with(.Fn { params: [given(0), given(1)], ret: .Nil, eff: .Params([0, 1]) })
+    let here = Ty.Fn { params: [function([], ret: .Str), .Fn { params: [], ret: .Str, eff: .Suspends }], ret: .Nil, eff: .Suspends }
+    assert_eq(c.arguments("f", here), ([.Str], [false, true]))
+}
+
+test "a function is one value" {
+    let c = compiler_with(function([.Param(0)], ret: .Param(0)))
+    let ty = function([INT], ret: INT)
+    let value = c.function_value("f", [INT], ty, shown: "fn f(x)")?
+    assert_eq(c.function_value("f", [INT], ty, shown: "fn f(x)"), Ok(value))
+    assert_eq(c.value_function("f", [INT], ty)?, c.copy("f", [INT], [false, false])? + 1)
+    assert_eq(c.value_function("f", [.Bool], .Bool), Err("f is not a function here"))
+}
+
+test "a case that holds a constant is made once" {
+    let c = compiler_with(.Nil)
+    let none = c.constant_case(base: 3, ty: 3, tag: 0, .Nothing)
+    assert_eq((c.constant(.GlobalGet(none)), c.constant(.I32(7)), c.constant(.GlobalGet(none + 9)), c.constant(.I64(1))), (Some(.Case(none)), Some(.Small(7)), None, None))
+    let made = [c.constant_case(base: 3, ty: 4, tag: 1, .Case(none)), c.constant_case(base: 3, ty: 4, tag: 1, .Small(7)), c.constant_case(base: 3, ty: 3, tag: 0, .Nothing)]
+    assert_eq(made, [none + 1, none + 2, none])
+    assert_eq((c.define_global("x", INT), c.globals.get("x")), (none + 3, Some((none + 3, INT))))
+}
+
+test "how a function prints" {
+    let shown = fn(source: Str) {
+        let first = match code_only(source, line: 1) { Ok(code) => code.first(), Err(_) => None }
+        match first { Some(Stmt { kind: .Fn(def), .. }) => def.shown(), _ => "" }
+    }
+    assert_eq(shown("fn add(a: Int, b: Int) {{ }}"), "fn add(a, b)")
+}
+
+/// A compiler for a program with a function `f` of this type, with one type parameter and
+/// two effect parameters.
+fn compiler_with(ty: Ty) -> Compiler {
+    let checker = Checker.new()
+    checker.known.globals["f"] = Global.new(Scheme { params: ["T"], bounds: [[]], ty, effects: 2 }, .Fn)
+    checker.known.globals["n"] = Global.new(mono(INT), .Let)
+    Compiler.new(checker, Builder.new(small_runtime()), Defs.new([]), covered: Some(Set.from(["f"].iter())), Places { count: 0 })
+}

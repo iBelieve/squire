@@ -1,0 +1,166 @@
+// The module of a file that names a world (or an app with `use` lines): the file, importing
+// and exporting what the world does under the core names that `wit-component` expects, which
+// makes it a component.
+use @/abi/{Abis, WorldDef, WorldType, abi}
+use @/compiler/Compiler
+use @/crossing/Crosses
+use @/crossing_streams/{Model, StreamCall, StreamNames}
+use @/handles/{Glue, Intrinsics, StreamKind}
+use @/ops/Val
+use @/program_code/Absent
+use @/tree/Stmt
+use @/types/Ty
+
+/// A function of the world, whose types are numbers in its list of them.
+pub record WorldFunc {
+    /// What messages call it.
+    name: Str,
+    params: List<U32>,
+    result: Option<U32>,
+    is_async: Bool,
+}
+
+/// An import: the core module that it comes from, and its name there.
+pub record WorldImport { func: WorldFunc, module: Str, name: Str }
+
+/// An export: the file's function for it, and its core name.
+pub record WorldExport { func: WorldFunc, target: Str, name: Str }
+
+/// A resource that the world exports, by its number among the definitions: the core module
+/// that its intrinsics come from, its WIT name, and what its destructor is exported as.
+pub record WorldResource { number: U32, module: Str, name: Str, destructor: Str }
+
+/// The types that a world's functions use.
+pub record WorldTypes {
+    types: List<WorldType>,
+    defs: List<WorldDef>,
+    /// The streams that it passes, by the type of error that each can end with.
+    streams: List<Option<U32>>,
+}
+
+/// The world of a file, as code that crosses to and from it needs it.
+pub record Boundary {
+    known: WorldTypes,
+    imports: List<WorldImport>,
+    exports: List<WorldExport>,
+    resources: List<WorldResource>,
+    /// Where the functions of each kind of stream come from.
+    streams: List<StreamNames>,
+    /// Which import prints a line on the console: `print` prints there.
+    console: Option<U32>,
+    /// The core name of the export that runs the file's top-level code.
+    lifecycle: Option<Str>,
+}
+
+/// An import that the tests of a file cannot call, and the error that calling it is.
+pub record WorldAbsent { params: List<U32>, result: Option<U32>, message: Str }
+
+/// What calls each kind of stream, and what the runtime waits for async imports with, and runs
+/// async exports.
+let WAITING = [
+    ("[waitable-set-new]", "waitable_set_new"), ("[waitable-set-poll]", "waitable_set_poll"), ("[waitable-set-drop]", "waitable_set_drop"),
+    ("[waitable-join]", "waitable_join"), ("[subtask-drop]", "subtask_drop"), ("[context-get-0]", "context_get"), ("[context-set-0]", "context_set"),
+    ("[future-new-unit]bell", "future_new"), ("[async-lower][future-read-unit]bell", "future_read"), ("[async-lower][future-write-unit]bell", "future_write"),
+    ("[future-drop-readable-unit]bell", "future_drop_read"), ("[future-drop-writable-unit]bell", "future_drop_write"),
+]
+
+pub fn WorldTypes.abis(self) -> Abis { Abis.new(self.types, self.defs, self.streams) }
+
+/// The imports that a file's tests have in place of its world's.
+pub fn WorldTypes.absent(self, imports: List<WorldAbsent>) -> List<Absent> {
+    let abis = self.abis()
+    let ty = fn(n: U32) { abis.squire(abi(self.types, n)) }
+    imports.iter().map(fn(one) { Absent { params: one.params.iter().map(ty).to_list(), ret: one.result.map(ty).unwrap_or(Ty.Nil), message: one.message } }).to_list()
+}
+
+fn WorldTypes.crosses(self, func: WorldFunc) -> Crosses {
+    let known = fn(n: U32) { abi(self.types, n) }
+    Crosses { name: func.name, params: func.params.iter().map(known).to_list(), result: func.result.map(known), is_async: func.is_async }
+}
+
+fn Crosses.passes_stream(self, abis: Abis) -> Bool { self.params.iter().any(fn(ty) { abis.has_stream(ty) }) || match self.result { Some(ty) => abis.has_stream(ty), None => false } }
+
+/// The code of the file `stmts` as a component of its world.
+pub fn Compiler.world(self, stmts: List<Stmt>, of: Boundary) -> Result<Nil, Str> {
+    let abis = of.known.abis()
+    // The imports first: the file's top-level code may call them.
+    var intrinsics: Map<Int, Intrinsics> = Map()
+    for one in of.resources {
+        let make = fn(what: Str, results: List<Val>) { self.model_function(module: one.module, name: "[resource-{what}]{one.name}", params: [.I32], results) }
+        intrinsics[int(one.number)] = Intrinsics { make: make("new", [.I32]), rep: make("rep", [.I32]), drop: make("drop", []) }
+    }
+    var models: List<Model> = []
+    var kinds: List<StreamKind> = []
+    for (k, names) in of.streams.iter().enumerate() {
+        let (model, kind) = self.stream_kind(names, abis.squire(.Stream(k)))
+        models.push(model)
+        kinds.push(kind)
+    }
+    let glue = Glue { abis, intrinsics, streams: kinds, has_waits: of.exports.iter().any(fn(one) { one.func.is_async }) }
+    self.world_imports(glue, of, models)?
+    let (main, suspends) = self.main(stmts, drops_globals: false)?
+    if suspends {
+        return Err("a module's top-level code cannot suspend")
+    }
+    let (first, start) = self.starts(main)?
+    if let Some(name) = of.lifecycle {
+        self.export_start(glue, name, first)?
+    }
+    self.world_exports(glue, of, start)?
+    for one in of.resources {
+        self.m.export_func(one.destructor, self.destructor(glue, int(one.number))?)
+    }
+    for (k, model) in models.iter().enumerate() {
+        self.define_stream(glue, k, model)?
+    }
+    self.finish_copies()?
+    if of.imports.iter().any(fn(one) { one.func.is_async }) || of.exports.iter().any(fn(one) { one.func.is_async }) {
+        for (name, func) in WAITING {
+            self.m.import(self.m.rt(func), module: "$root", name)
+        }
+    }
+    Ok(nil)
+}
+
+/// The file's functions that the world exports, each of which first calls `start`.
+fn Compiler.world_exports(self, glue: Glue, of: Boundary, start: Int) -> Result<Nil, Str> {
+    for one in of.exports {
+        let func = of.known.crosses(one.func)
+        let target = self.copy(one.target, [], [])?
+        // An async export that can suspend runs as tasks, and so does one that passes a
+        // stream: that is written after it returned.
+        if self.checker.known.globals[one.target].scheme.ty.can_suspend() || func.passes_stream(glue.abis) {
+            self.export_tasks(glue, func, one.name, target, start)?
+        } else {
+            self.export(glue, func, one.name, target, start)?
+        }
+    }
+    Ok(nil)
+}
+
+/// What the code made for the world's imports calls: a function for each import, and then
+/// for each kind of stream.
+fn Compiler.world_imports(self, glue: Glue, of: Boundary, models: List<Model>) -> Result<Nil, Str> {
+    let imports = of.imports.iter().map(fn(one) {
+        let func = of.known.crosses(one.func)
+        let (params, results) = glue.lowered(func)
+        let import = self.model_function(module: one.module, name: if func.is_async { "[async-lower]{one.name}" } else { one.name }, params, results)
+        let index = self.m.add_func(self.squire_type(glue, func))
+        self.host_imports.push(index)
+        (func, import, index)
+    }).to_list()
+    self.m.print_to(of.console.map(fn(i) { imports[int(i)].1 }))
+    for (func, import, index) in imports {
+        self.define_import(glue, func, import, index)?
+    }
+    for (k, model) in models.iter().enumerate() {
+        for call in StreamCall.cases() {
+            let (params, ret) = glue.stream_call_type(k, call)
+            let vals = params.iter().map(fn(ty) { self.shapes.val(ty) }).to_list()
+            let index = self.m.add_func(self.m.func_type(params: vals, results: [self.shapes.val(ret)]))
+            self.host_imports.push(index)
+            self.define_stream_call(glue, k, model, call, index)?
+        }
+    }
+    Ok(nil)
+}

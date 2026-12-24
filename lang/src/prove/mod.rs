@@ -47,8 +47,8 @@ mod tests;
 mod walk;
 
 use crate::ast::{
-    At, BinOp, Block, Callee, Contract, Expr, FnDef, Node, Pos, Stmt, StmtKind, Target, UnOp, walk as visit,
-    walk_stmt,
+    self, At, BinOp, Block, Callee, Contract, Expr, FnDef, Node, Pos, Stmt, StmtKind, Target, UnOp,
+    walk as visit, walk_stmt,
 };
 use crate::check::Checker;
 use crate::diag::Diagnostic;
@@ -152,6 +152,11 @@ impl Proofs {
             .is_none_or(|seen| seen.contains(&(&raw const *def)))
     }
 
+    /// Whether there was anything to prove.
+    pub fn looked(&self) -> bool {
+        self.seen.is_some()
+    }
+
     /// Every check, in the order of the code.
     pub fn all(&self) -> &[Shown] {
         &self.all
@@ -169,12 +174,56 @@ impl Proofs {
         &self.never
     }
 
+    /// Those that cannot fail, by the numbers of the notes of the expressions
+    /// that [`Check`] says. `fns` are the program's functions, and `blocks` its code.
+    pub fn numbers<'a>(&self, fns: impl Iterator<Item = &'a Rc<FnDef>>, blocks: &[&'a Block]) -> Numbers {
+        let mut all = Numbers::default();
+        let mut see = |node: Node<'_>, seen: ast::Seen<'_>| match node {
+            Node::Stmt(StmtKind::Contract(contract))
+                if self.proved(Check::Contract(&raw const **contract)) =>
+            {
+                (all.proved).extend(contract.condition.note.as_ref().map(|note| note.number));
+            }
+            Node::Expr(e) => {
+                for (check, to) in [
+                    (Check::Made(e), &mut all.proved),
+                    (Check::Set(e), &mut all.fitting),
+                    (Check::Index(e), &mut all.indexes),
+                    (Check::SetIndex(e), &mut all.set_indexes),
+                    (Check::Math(e), &mut all.math),
+                    (Check::SetMath(e), &mut all.set_math),
+                ] {
+                    if self.proved(check) {
+                        to.extend(seen.number);
+                    }
+                }
+            }
+            Node::Stmt(_) => {}
+        };
+        fns.for_each(|def| visit(&def.body, true, &mut see));
+        blocks.iter().for_each(|block| visit(block, true, &mut see));
+        all
+    }
+
     fn note(&mut self, check: Check, at: Pos, what: String, outcome: Outcome) {
         if outcome != Outcome::Checked {
             self.proved.insert(check);
         }
         self.all.push(Shown { at, what, outcome });
     }
+}
+
+/// The checks that cannot fail, each by the number of an expression's note.
+#[derive(Debug, Default)]
+pub struct Numbers {
+    /// Of contracts, by their conditions, and of records made.
+    pub proved: BTreeSet<u32>,
+    /// The values given to a field.
+    pub fitting: BTreeSet<u32>,
+    pub indexes: BTreeSet<u32>,
+    pub set_indexes: BTreeSet<u32>,
+    pub math: BTreeSet<u32>,
+    pub set_math: BTreeSet<u32>,
 }
 
 impl Outcome {

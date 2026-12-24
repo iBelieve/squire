@@ -1,0 +1,115 @@
+// Streams that Squire functions write. A function whose result is a Stream and that yields is
+// three functions:
+//
+// - its own, which only makes the Stream: the prelude's record, around a `$writer` (rt.wat)
+//   that keeps the arguments;
+// - its body, a function that can suspend (sites.sq), which takes the writer too. A `yield`
+//   puts the item in the writer and suspends, to resume when the reader asks for more;
+// - one of the type that the runtime runs a writer with, which calls the body with the
+//   arguments.
+//
+// The body runs in the task that reads the Stream, as if called there, but with frames of its
+// own (rt.wat's `$written`).
+use @/compiler/Compiler
+use @/gen/{For, Gen}
+use @/ops/{I32_EQZ, Val}
+use @/tree/Expr
+use @/types/Ty
+
+// Fields of rt.wat's `$writer`.
+let ARGS = 1
+let GIVEN = 2
+let STOPPED = 3
+
+/// A copy that depends on no types.
+let ANY_TYPES = For { types: [], effs: [] }
+
+/// The code of the function `index`, which writes the Stream that it gives: its parameters'
+/// types are `params`, and its result's is `ret`. `body` compiles its body, given the
+/// function that it is, its parameters and its result.
+pub fn Compiler.writer_function(self, name: Str, index: Int, params: List<Ty>, ret: Ty, body: sync fn(Int, List<Val>, Ty) -> Result<Nil, Str>) -> Result<Nil, Str> {
+    let .Named { args, .. } = ret else { return Err("a Stream's writer gives no Stream") }
+    let ends = Ty.Named { name: "Result", args: [.Nil, args[1]] }
+    let vals = params.iter().map(fn(ty) { self.shapes.val(ty) }).to_list()
+    let writer_ty = self.m.rt_type("writer")
+    let writer = Val.Ref(writer_ty)
+    let kept = self.shapes.frame_type(vals)
+    let ends_val = self.shapes.val(ends)
+    let written = self.m.add_func(self.m.func_type(params: vals + [writer], results: [ends_val]))
+    body(written, vals + [writer], ends)?
+
+    let run = self.m.add_func(self.m.rt_type("writer_fn"))
+    self.m.declare(run)
+    let runs = Gen.new(self, "{name}.run", ANY_TYPES, [writer], ret: .Nil)
+    let arguments = runs.local(.Ref(kept))
+    runs.get_field(local: 0, ty: writer_ty, field: ARGS)
+    runs.emit_all([.Cast(kept), .LocalSet(arguments)])
+    // Resuming, they are the body's to restore: these go in again, unused.
+    for i in 0..vals.len() {
+        runs.get_field(local: arguments, ty: kept, field: i)
+    }
+    runs.emit_all([.LocalGet(0), .Call(written)])
+    let outcome = runs.stash(ends_val)
+    runs.emit_all([.GlobalGet(self.m.rt_global("mode")), I32_EQZ])
+    runs.when(fn() { runs.emit_all([.LocalGet(0), .LocalGet(outcome), .Set { ty: writer_ty, field: GIVEN }]) })
+    runs.define(run)?
+
+    let .Record { ty: stream, .. } = self.shapes.shape(ret) else { return Err("a Stream is a record") }
+    let made = Gen.new(self, name, ANY_TYPES, vals, ret: .Nil)
+    made.emit(.RefFunc(run))
+    made.keep_locals(count: vals.len(), ty: kept, with: "writer_new")
+    // It has not ended.
+    made.emit_all([.I32(0), .New(stream)])
+    made.define(index)
+}
+
+/// Whether the code being compiled is a Stream's writer's own, not an Iter's or another
+/// function's compiled into it.
+pub fn Gen.is_writers(self) -> Bool { self.writer is Some(_) && self.context.inline is None && self.expansions.len() == 0 }
+
+/// Push what the writer whose code this is ends with, if not with an error: an Ok.
+pub fn Gen.ended_well(self) -> Result<Nil, Str> {
+    let (_, cases) = self.enum_parts(self.context.ret)?
+    // The first case, holding nil.
+    self.emit_all([.I32(0), .I32(0), .New(cases[0].ty)])
+    Ok(nil)
+}
+
+/// Return, as a writer, if its reader left.
+pub fn Gen.leave_if_stopped(self, writer: Int) -> Result<Nil, Str> {
+    self.get_field(local: writer, ty: self.c.m.rt_type("writer"), field: STOPPED)
+    let _ = self.open(.If(None))
+    self.ended_well()?
+    self.give_result()?
+    self.close()
+    Ok(nil)
+}
+
+/// `yield value`, in a Stream's writer.
+pub fn Gen.yield_part(self, value: Expr) -> Result<Nil, Str> {
+    let writer = self.writer.ok_or("yield outside a Stream's writer")?
+    self.take(value)?
+    let val = self.val(self.ty(value))
+    let item = self.stash(val)
+    self.emit_all([.LocalGet(writer), .LocalGet(item)])
+    if !(val is .Ref(_)) {
+        self.emit(.New(self.c.shapes.box_type(val)))
+    }
+    self.run("give")
+    self.suspended()?
+    self.leave_if_stopped(writer)?
+    self.emit(.I32(0))
+    Ok(nil)
+}
+
+/// `__item(writer)` and `__outcome(writer)`: what it gave last, of type `ret`.
+pub fn Gen.given(self, ret: Ty) {
+    self.run("given")
+    match self.val(ret) {
+        .Ref(ty) => self.emit(.Cast(ty)),
+        val => {
+            let boxed = self.c.shapes.box_type(val)
+            self.emit_all([.Cast(boxed), .Get { ty: boxed, field: 0 }])
+        }
+    }
+}

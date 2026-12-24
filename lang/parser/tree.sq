@@ -10,9 +10,14 @@ pub class Name {
     /// Its name in the whole program: its text, until something says
     /// otherwise.
     var means: Str,
+    /// Whether it defines a variable that lives in a box (boxes.sq).
+    var is_boxed: Bool,
 }
 
-pub fn Name.of(text: Str) -> Name { Name { text, means: text } }
+pub fn Name.of(text: Str) -> Name { Name.meaning(text, means: text) }
+
+/// The name `text`, which is `means` in the whole program.
+pub fn Name.meaning(text: Str, means: Str) -> Name { Name { text, means, is_boxed: false } }
 
 /// Two names are equal if they are written the same.
 impl Eq for Name { fn eq(self, other: Name) -> Bool { self.text == other.text } }
@@ -259,6 +264,17 @@ pub record Expr {
 }
 
 pub fn Expr.of(at: Pos, kind: ExprKind) -> Expr { Expr { at, kind, note: Note.new() } }
+
+/// What runs, once it is checked: the code that it is short for, if it is. (The loop over a
+/// Stream's own is in the note too, but it needs the Stream, which this has.)
+pub fn Expr.runs(self) -> ExprKind {
+    match (self.kind, self.note.means) {
+        // Its body once for each number.
+        (.For { comptime: true, .. }, Some(longer)) => longer.kind,
+        (.For { .. }, _) | (_, None) => self.kind,
+        (_, Some(longer)) => longer.kind,
+    }
+}
 
 pub enum ExprKind {
     Nil,

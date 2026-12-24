@@ -160,7 +160,7 @@ pub record Holds {
     /// It can hold a type parameter's type.
     has_any: Bool,
     /// The types, as text.
-    types: Set<Str>,
+    types: Set<Ty>,
     /// The resources in it.
     resources: List<Str>,
 }
@@ -173,16 +173,15 @@ fn Known.held_in(self, ty: Ty) -> Holds {
     var is_fixed = true
     var has_functions = false
     var has_any = false
-    var types: Set<Str> = Set()
+    var types: Set<Ty> = Set()
     var resources: Set<Str> = Set()
     var next = [ty]
     while next.len() > 0 {
         let one = next.pop()
-        let text = one.unique()
-        if types.contains(text) {
+        if types.contains(one) {
             continue
         }
-        types.insert(text)
+        types.insert(one)
         match one {
             .Bytes => {
                 is_fixed = false
@@ -235,7 +234,7 @@ fn Known.held_in(self, ty: Ty) -> Holds {
 pub class Purity {
     checker: Checker,
     /// What types can hold, by `Ty.unique`.
-    var held: Map<Str, Holds>,
+    var held: Map<Ty, Holds>,
     /// What is known so far.
     var summaries: Map<Str, Summary>,
     /// Who asked for each one, to look again when it grows.
@@ -249,12 +248,11 @@ pub class Purity {
 pub fn Purity.new(checker: Checker) -> Purity { Purity { checker, held: Map(), summaries: Map(), users: Map(), next: [], done: Set() } }
 
 pub fn Purity.holds(self, ty: Ty) -> Holds {
-    let text = ty.unique()
-    if let Some(known) = self.held.get(text) {
+    if let Some(known) = self.held.get(ty) {
         return known
     }
     let holds = self.checker.known.held_in(ty)
-    self.held.insert(text, holds)
+    self.held.insert(ty, holds)
     holds
 }
 

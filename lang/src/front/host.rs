@@ -39,73 +39,116 @@ const SEED: &[u8] = include_bytes!("../../parser/seed.wasm");
 const MADE_FROM: &str = include_str!("../../parser/seed.txt");
 /// The files of `lang/parser`, by name, without its tests.
 const FILES: &[(&str, &str)] = &[
+    ("abi.sq", include_str!("../../parser/abi.sq")),
     ("args.sq", include_str!("../../parser/args.sq")),
     ("auto_traits.sq", include_str!("../../parser/auto_traits.sq")),
+    ("blocks.sq", include_str!("../../parser/blocks.sq")),
+    ("boxes.sq", include_str!("../../parser/boxes.sq")),
+    ("builder.sq", include_str!("../../parser/builder.sq")),
+    ("builtin_code.sq", include_str!("../../parser/builtin_code.sq")),
     ("builtins.sq", include_str!("../../parser/builtins.sq")),
+    ("calling.sq", include_str!("../../parser/calling.sq")),
     ("calls.sq", include_str!("../../parser/calls.sq")),
     ("changes.sq", include_str!("../../parser/changes.sq")),
     ("checker.sq", include_str!("../../parser/checker.sq")),
     ("checking.sq", include_str!("../../parser/checking.sq")),
     ("claims.sq", include_str!("../../parser/claims.sq")),
+    ("comparing.sq", include_str!("../../parser/comparing.sq")),
+    ("compiler.sq", include_str!("../../parser/compiler.sq")),
+    ("compiling.sq", include_str!("../../parser/compiling.sq")),
     ("comptime.sq", include_str!("../../parser/comptime.sq")),
+    ("concrete.sq", include_str!("../../parser/concrete.sq")),
     (
         "const_patterns.sq",
         include_str!("../../parser/const_patterns.sq"),
     ),
+    ("constants.sq", include_str!("../../parser/constants.sq")),
     ("consts.sq", include_str!("../../parser/consts.sq")),
     ("covers.sq", include_str!("../../parser/covers.sq")),
+    ("crossing.sq", include_str!("../../parser/crossing.sq")),
+    (
+        "crossing_streams.sq",
+        include_str!("../../parser/crossing_streams.sq"),
+    ),
     ("data_files.sq", include_str!("../../parser/data_files.sq")),
     ("define.sq", include_str!("../../parser/define.sq")),
+    ("defs.sq", include_str!("../../parser/defs.sq")),
     ("does.sq", include_str!("../../parser/does.sq")),
+    ("dropping.sq", include_str!("../../parser/dropping.sq")),
     ("effects.sq", include_str!("../../parser/effects.sq")),
     ("exprs.sq", include_str!("../../parser/exprs.sq")),
     ("fakes.sq", include_str!("../../parser/fakes.sq")),
     ("fixed.sq", include_str!("../../parser/fixed.sq")),
     ("flow.sq", include_str!("../../parser/flow.sq")),
+    ("frames.sq", include_str!("../../parser/frames.sq")),
     ("functions.sq", include_str!("../../parser/functions.sq")),
+    ("gen.sq", include_str!("../../parser/gen.sq")),
     ("generic.sq", include_str!("../../parser/generic.sq")),
+    ("handles.sq", include_str!("../../parser/handles.sq")),
     ("header.sq", include_str!("../../parser/header.sq")),
     ("impls.sq", include_str!("../../parser/impls.sq")),
+    ("in_place.sq", include_str!("../../parser/in_place.sq")),
+    ("ints.sq", include_str!("../../parser/ints.sq")),
+    ("iters.sq", include_str!("../../parser/iters.sq")),
+    ("joining.sq", include_str!("../../parser/joining.sq")),
     ("known.sq", include_str!("../../parser/known.sq")),
     ("layout.sq", include_str!("../../parser/layout.sq")),
     ("lending.sq", include_str!("../../parser/lending.sq")),
     ("lexer.sq", include_str!("../../parser/lexer.sq")),
+    ("lifting.sq", include_str!("../../parser/lifting.sq")),
+    ("lists.sq", include_str!("../../parser/lists.sq")),
     ("lists_handed.sq", include_str!("../../parser/lists_handed.sq")),
     ("literals.sq", include_str!("../../parser/literals.sq")),
     ("lookup.sq", include_str!("../../parser/lookup.sq")),
+    ("loops.sq", include_str!("../../parser/loops.sq")),
+    ("lowering.sq", include_str!("../../parser/lowering.sq")),
     ("main.sq", include_str!("../../parser/main.sq")),
+    ("matching.sq", include_str!("../../parser/matching.sq")),
     ("module.sq", include_str!("../../parser/module.sq")),
     ("names.sq", include_str!("../../parser/names.sq")),
     ("notes.sq", include_str!("../../parser/notes.sq")),
     ("numbers.sq", include_str!("../../parser/numbers.sq")),
+    ("ops.sq", include_str!("../../parser/ops.sq")),
     ("own.sq", include_str!("../../parser/own.sq")),
     ("package.sq", include_str!("../../parser/package.sq")),
     ("package.sqd", include_str!("../../parser/package.sqd")),
     ("parser.sq", include_str!("../../parser/parser.sq")),
     ("patterns.sq", include_str!("../../parser/patterns.sq")),
     ("places.sq", include_str!("../../parser/places.sq")),
+    ("printing.sq", include_str!("../../parser/printing.sq")),
     ("program.sq", include_str!("../../parser/program.sq")),
+    ("program_code.sq", include_str!("../../parser/program_code.sq")),
     ("promises.sq", include_str!("../../parser/promises.sq")),
     ("purity.sq", include_str!("../../parser/purity.sq")),
     ("records.sq", include_str!("../../parser/records.sq")),
     ("refined.sq", include_str!("../../parser/refined.sq")),
     ("rules.sq", include_str!("../../parser/rules.sq")),
     ("scope.sq", include_str!("../../parser/scope.sq")),
+    ("shapes.sq", include_str!("../../parser/shapes.sq")),
+    ("sharing.sq", include_str!("../../parser/sharing.sq")),
+    ("sites.sq", include_str!("../../parser/sites.sq")),
+    ("split.sq", include_str!("../../parser/split.sq")),
+    ("steps.sq", include_str!("../../parser/steps.sq")),
     ("stmts.sq", include_str!("../../parser/stmts.sq")),
+    ("streams.sq", include_str!("../../parser/streams.sq")),
+    ("structs.sq", include_str!("../../parser/structs.sq")),
+    ("tasks.sq", include_str!("../../parser/tasks.sq")),
     ("things.sq", include_str!("../../parser/things.sq")),
     ("tree.sq", include_str!("../../parser/tree.sq")),
     ("types.sq", include_str!("../../parser/types.sq")),
     ("unknowns.sq", include_str!("../../parser/unknowns.sq")),
+    ("values.sq", include_str!("../../parser/values.sq")),
     ("vars_given.sq", include_str!("../../parser/vars_given.sq")),
     ("walk.sq", include_str!("../../parser/walk.sq")),
     ("wire.sq", include_str!("../../parser/wire.sq")),
     ("wire_checked.sq", include_str!("../../parser/wire_checked.sq")),
+    ("world_code.sq", include_str!("../../parser/world_code.sq")),
     ("written.sq", include_str!("../../parser/written.sq")),
 ];
 /// How large the heap of the parser and the checker starts, in bytes. One that starts small is
 /// collected many times as it grows, which took a fifth of the time to check a package. Memory
 /// that is never used costs nothing: half of it is in use at a time, and most programs need less.
-const HEAP: u64 = 384 << 20;
+const HEAP: u64 = 768 << 20;
 /// The world every package's own is made from.
 const CONSOLE: &str = include_str!("../../../wit/console.wit");
 
@@ -390,6 +433,10 @@ impl Checker {
         self.run(|checker, store, this| checker.call_undo(store, this));
     }
 
+    pub fn module(&self, given: &wire::Given) -> Result<Vec<u8>, String> {
+        self.run(|checker, store, this| checker.call_module(store, this, given))
+    }
+
     pub fn purity(&self, name: &str) -> Purity {
         purity(self.run(|checker, store, this| checker.call_is_pure(store, this, name)))
     }
@@ -432,11 +479,6 @@ pub fn program(sources: &Sources, world: &[&str], tests: bool) -> Result<Encoded
     run(|syntax, store| syntax.call_program(store, &sources, &world, tests))
         .map(encoded)
         .map_err(|all| all.into_iter().map(problem).collect())
-}
-
-/// The module of `parts`, in pieces.
-pub fn module(parts: &wire::Parts) -> Result<Vec<Vec<u8>>, String> {
-    run(|syntax, store| syntax.call_module(store, parts))
 }
 
 #[cfg(test)]

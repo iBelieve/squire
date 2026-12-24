@@ -1,0 +1,250 @@
+// Streams that cross a component's boundary: how a `Stream<Bytes, E>` becomes a
+// `tuple<stream<u8>, future<result<_, E>>>` of the component model's, and the other way
+// round.
+//
+// Most of it is Squire code, which the code made for a world's imports has (`preamble` in
+// lang/src/module.rs): one function reads a stream that comes in, as the writer of the Stream
+// that the file gets, and one writes a stream that goes out, reading the file's. That one is a
+// task of the call that gave the stream away, which goes on after its result is given.
+//
+// Here is what those call, with the component model's functions for it. A read or write that
+// is not done at once suspends the task, as a call of an async import does, until the event
+// that says how it went.
+use @/compiler/Compiler
+use @/gen/Gen
+use @/handles/{Glue, StreamKind}
+use @/ops/{DROP, ELSE, I32_EQ, I32_EQZ, Op, RETURN, Val}
+use @/sites/REWINDING
+use @/structs/{EXTEND_U, WRAP}
+use @/tasks/F
+use @/types/{Ty, Width}
+
+/// The most bytes that one read takes (`MAX_PART` in lang/src/module.rs).
+let MAX_PART = 64 << 10
+
+let I64_AND = Op.Plain(0x83)
+let I64_OR = Op.Plain(0x84)
+let I64_SHL = Op.Plain(0x86)
+let I64_SHR_U = Op.Plain(0x88)
+
+/// Where the functions of a kind of stream come from: the core module and the function that
+/// they are named after (`[stream-new-0]open`), and the places of the stream and the future
+/// among those that the function passes.
+pub record StreamNames { module: Str, func: Str, stream: U32, future: U32 }
+
+/// The component model's functions for one kind, which the module imports.
+pub record Model {
+    new: Int,
+    read: Int,
+    write: Int,
+    drop_read: Int,
+    drop_write: Int,
+    new_end: Int,
+    read_end: Int,
+    write_end: Int,
+    drop_read_end: Int,
+    drop_write_end: Int,
+}
+
+/// What the Squire code calls for a kind of stream, by number after the world's imports.
+pub enum StreamCall {
+    /// `(stream) -> Bytes`: read a part. Waits.
+    Read,
+    /// `(stream, Bytes) -> U32`: write some of a part. Waits; gives what `Copied` does.
+    Write,
+    /// `() -> U32`: how the last read or write went: how many bytes it copied, above 4 bits
+    /// that are not 0 if the other end is gone.
+    Copied,
+    /// `(future) -> Result<Nil, E>`: how the stream ended. Waits.
+    ReadEnd,
+    /// `(future, Result<Nil, E>)`: say how it ended. Waits.
+    WriteEnd,
+    /// `(stream, future)`: drop the ends that were read.
+    DropRead,
+    /// `(stream)`, and `(future)`: drop the end that was written.
+    DropWrite,
+    DropWriteEnd,
+}
+
+/// A kind of stream: its model's functions, and room for what makes and takes one.
+pub fn Compiler.stream_kind(self, names: StreamNames, stream: Ty) -> (Model, StreamKind) {
+    let StreamNames { module, func, stream: s, future: e } = names
+    let make = fn(name: Str, takes: Int, gives: Option<Val>) {
+        self.model_function(module, name: "{name}]{func}", params: [Val.I32].repeat(takes), results: match gives { Some(val) => [val], None => [] })
+    }
+    let model = Model {
+        new: make("[stream-new-{s}", 0, Some(.I64)),
+        read: make("[async-lower][stream-read-{s}", 3, Some(.I32)),
+        write: make("[async-lower][stream-write-{s}", 3, Some(.I32)),
+        drop_read: make("[stream-drop-readable-{s}", 1, None),
+        drop_write: make("[stream-drop-writable-{s}", 1, None),
+        new_end: make("[future-new-{e}", 0, Some(.I64)),
+        read_end: make("[async-lower][future-read-{e}", 2, Some(.I32)),
+        write_end: make("[async-lower][future-write-{e}", 2, Some(.I32)),
+        drop_read_end: make("[future-drop-readable-{e}", 1, None),
+        drop_write_end: make("[future-drop-writable-{e}", 1, None),
+    }
+    let val = self.shapes.val(stream)
+    let lift = self.m.func_type(params: [.I64, .I64], results: [val])
+    let lower = self.m.func_type(params: [val], results: [.I64])
+    (model, StreamKind { lift: self.m.add_func(lift), lower: self.m.add_func(lower) })
+}
+
+/// What a call for streams of kind `k` takes and gives.
+pub fn Glue.stream_call_type(self, k: Int, call: StreamCall) -> (List<Ty>, Ty) {
+    let number = Ty.Integer(Width.U32)
+    let how = self.abis.squire(self.abis.ending(k))
+    match call {
+        .Read => ([number], .Bytes),
+        .Write => ([number, .Bytes], number),
+        .Copied => ([], number),
+        .ReadEnd => ([number], how),
+        .WriteEnd => ([number, how], .Nil),
+        .DropRead => ([number, number], .Nil),
+        .DropWrite | .DropWriteEnd => ([number], .Nil),
+    }
+}
+
+/// Push the handle in the local `at`, a U32 of the file's.
+fn Gen.handle(self, at: Int) { self.emit_all([.LocalGet(at), WRAP]) }
+
+/// Free the region in the local `region`.
+fn Gen.free_region(self, region: Int) {
+    self.emit(.LocalGet(region))
+    self.run("region_free")
+}
+
+/// The code of the function `index`, which is what `call` does for streams of kind `k`.
+pub fn Compiler.define_stream_call(self, glue: Glue, k: Int, model: Model, call: StreamCall, index: Int) -> Result<Nil, Str> {
+    let (params, ret) = glue.stream_call_type(k, call)
+    let gen = self.plain_gen("stream.{k}.{call.index()}", params.iter().map(fn(ty) { self.shapes.val(ty) }).to_list())
+    let ending = glue.abis.ending(k)
+    let size = glue.abis.layout(ending).0
+    let copied = [Op.GlobalGet(self.m.rt_global("copied")), EXTEND_U]
+    match call {
+        .Read => {
+            let region = gen.copying(ret, model.read, fn() {
+                gen.emit(.I32(MAX_PART))
+                gen.run("alloc")
+                gen.emit(.I32(MAX_PART))
+                Ok(nil)
+            })?
+            gen.emit(.LocalGet(region))
+            gen.run("part_read")
+            gen.free_region(region)
+        }
+        .Write => {
+            let region = gen.copying(ret, model.write, fn() {
+                gen.emit(.LocalGet(1))
+                gen.run("bytes_to_mem")
+                gen.get_field(local: 1, ty: self.m.rt_type("buf"), field: 0)
+                Ok(nil)
+            })?
+            gen.free_region(region)
+            gen.emit_all(copied)
+        }
+        .Copied => gen.emit_all(copied),
+        .ReadEnd => {
+            let region = gen.copying(ret, model.read_end, fn() {
+                gen.emit(.I32(size))
+                gen.run("alloc")
+                Ok(nil)
+            })?
+            gen.from_memory(glue, ending, ptr: region, offset: 0)?
+            gen.free_region(region)
+        }
+        .WriteEnd => {
+            let region = gen.copying(ret, model.write_end, fn() {
+                let ptr = gen.room(size)
+                gen.to_memory(glue, ending, value: 1, ptr: ptr, offset: 0)?
+                gen.emit(.LocalGet(ptr))
+                Ok(nil)
+            })?
+            gen.free_region(region)
+            gen.emit(.I32(0))
+        }
+        .DropRead => {
+            gen.handle(0)
+            gen.emit(.Call(model.drop_read))
+            gen.handle(1)
+            gen.emit_all([.Call(model.drop_read_end), .I32(0)])
+        }
+        .DropWrite | .DropWriteEnd => {
+            gen.handle(0)
+            gen.emit_all([.Call(if call is .DropWrite { model.drop_write } else { model.drop_write_end }), .I32(0)])
+        }
+    }
+    gen.define(index)
+}
+
+/// Read from or write to the handle that is the first parameter, with the component model's
+/// function `with`. `memory` pushes where, in the open region, and for a stream, how much. If
+/// it is not done at once, the task suspends, and the function runs again as it resumes. After
+/// this, it is done; gives a local that holds the region, as rt/fmt.rs names it: the address of
+/// its last buffer.
+fn Gen.copying(self, ret: Ty, with: Int, memory: sync fn() -> Result<Nil, Str>) -> Result<Int, Str> {
+    let mode = Op.GlobalGet(self.c.m.rt_global("mode"))
+    let region = self.local(.I32)
+    self.emit_all([mode, .I32(REWINDING), I32_EQ])
+    let _ = self.open(.If(None))
+    self.run("copy_resumed")
+    self.emit_all([.LocalSet(region), ELSE])
+    self.run("region")
+    self.emit(.LocalSet(region))
+    self.handle(0)
+    memory()?
+    self.emit(.LocalGet(region))
+    self.run("region_end")
+    self.emit_all([.LocalSet(region), .Call(with)])
+    self.handle(0)
+    self.emit(.LocalGet(region))
+    self.run("copying")
+    // If it waits, unwind.
+    self.emit(mode)
+    self.when(fn() { self.emit_all([self.val(ret).zero(), RETURN]) })
+    self.close()
+    Ok(region)
+}
+
+/// The code of what makes and takes the streams of kind `k`.
+pub fn Compiler.define_stream(self, glue: Glue, k: Int, model: Model) -> Result<Nil, Str> {
+    let kind = glue.streams[k]
+    let from = self.copy("__stream_in{k}", [], [])?
+    let lift = self.plain_gen("stream.{k}.lift", [.I64, .I64])
+    lift.emit_all([.LocalGet(0), .LocalGet(1), .Call(from)])
+    lift.define(kind.lift)?
+
+    // The task that writes it, given the Stream and the handles.
+    let to = self.copy("__stream_out{k}", [], [])?
+    let stream = self.shapes.val(glue.abis.squire(.Stream(k)))
+    let args = self.shapes.frame_type([stream, .I64, .I64])
+    let run = self.m.add_func(self.m.rt_type("task_fn"))
+    self.m.declare(run)
+    let task = self.m.rt_type("task")
+    let writes = self.plain_gen("stream.{k}.write", [.Ref(task)])
+    let given = writes.local(.Ref(args))
+    writes.get_field(local: 0, ty: task, field: F)
+    writes.emit_all([.Cast(args), .LocalSet(given)])
+    for field in 0..3 {
+        writes.get_field(local: given, ty: args, field: field)
+    }
+    writes.emit_all([.Call(to), DROP, .GlobalGet(self.m.rt_global("mode")), I32_EQZ])
+    writes.when(fn() { writes.run("spawned_done") })
+    writes.define(run)?
+
+    // `new` gives the end to read, and above its 32 bits the one to write.
+    let lower = self.plain_gen("stream.{k}.lower", [stream])
+    let ends = [model.new, model.new_end].iter().map(fn(new) {
+        let both = lower.local(.I64)
+        lower.emit_all([.Call(new), .LocalSet(both)])
+        both
+    }).to_list()
+    lower.emit(.LocalGet(0))
+    for both in ends {
+        lower.emit_all([.LocalGet(both), .I64(32), I64_SHR_U])
+    }
+    lower.emit_all([.New(args), .RefFunc(run)])
+    lower.run("spawn")
+    lower.emit_all([.LocalGet(ends[0]), .I64(0xffff_ffff), I64_AND, .LocalGet(ends[1]), .I64(32), I64_SHL, I64_OR])
+    lower.define(kind.lower)
+}

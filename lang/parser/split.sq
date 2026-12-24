@@ -1,0 +1,164 @@
+// Lists held in locals: `var w = [u32(0)].repeat(64)`, read and set only at numbers that the
+// compiler knows (`w[t - 2]`, in the code that a `comptime for` gives each round), is 64
+// locals, not a list.
+//
+// An item of a list costs far more to reach than a local (its bounds, its sharing, the heap's
+// checks), and the standards' way to write a hash, a cipher or a checksum keeps a few words
+// in a small list. The program does the same: every index is known to be in the list, so no
+// check of one could fail, and no other code sees the list.
+//
+// A list goes in locals if it is a `var` of a top-level function, made by `repeat` with a
+// known size or by a list literal, and the function names it only to read or set an item at a
+// known index, never in a function inside it, and defines no other `var` with its name. The
+// function cannot suspend, and the items are numbers or Bools: `Gen.split_items` checks those
+// as it compiles the `var`, as a copy of the function may differ from the others.
+use @/gen/Gen
+use @/notes/Note
+use @/tree/{Expr, Function, Stmt}
+use @/walk/{Node, stmts}
+
+/// The most items of a list held in locals.
+let MOST = 256
+
+/// The numbers that the compiler works with here are no further from 0 than this, so that a
+/// sum or a product of two fits an Int.
+let FURTHEST = 0x8000_0000
+
+/// What a function does with a name that a `var` gives a list.
+class Uses {
+    /// The note of what the `var` makes, and how many items that has.
+    note: Note,
+    size: Int,
+    /// How many times the code names it, functions inside included.
+    var named: Int,
+    /// How many of those, outside functions inside, read or set an item in the list.
+    var items: Int,
+    /// Whether the code sets it, or another `var` has its name.
+    var is_other: Bool,
+    /// The highest index of an item. (None is below 0.)
+    var highest: Int,
+}
+
+/// Note which lists of the function go in locals.
+pub fn Function.mark_split(self) {
+    var all: Map<Str, Uses> = Map()
+    each_node(stmts(self.body), into_functions: false, fn(node) {
+        if let .Stmt(Stmt { kind: .Let { name, value, mutable: true, .. }, .. }) = node {
+            if let Some(size) = value.list_size() {
+                match all.get(name.means) {
+                    // Which of them code names is not looked into.
+                    Some(uses) => { uses.is_other = true }
+                    None => { let _ = all.insert(name.means, Uses { note: value.note, size, named: 0, items: 0, is_other: false, highest: 0 }) }
+                }
+            }
+        }
+    })
+    if all.len() == 0 {
+        return nil
+    }
+    each_node(stmts(self.body), into_functions: false, fn(node) {
+        match node {
+            .Stmt(Stmt { kind: .Let { name, value, mutable: true, .. }, .. }) if value.list_size() is None => {
+                if let Some(uses) = all.get(name.means) {
+                    uses.is_other = true
+                }
+            }
+            .Stmt(Stmt { kind: .Assign { target, .. }, .. }) => note_item(all, target),
+            .Expr(expr) => note_item(all, expr),
+            _ => {}
+        }
+    })
+    each_node(stmts(self.body), into_functions: true, fn(node) {
+        match node {
+            .Stmt(Stmt { kind: .Assign { target, .. }, .. }) => if let Some(uses) = named_in(all, target) { uses.is_other = true },
+            .Expr(expr) => if let Some(uses) = named_in(all, expr) { uses.named += 1 },
+            _ => {}
+        }
+    })
+    for uses in all.values() {
+        if !uses.is_other && uses.named == uses.items && uses.highest < uses.size {
+            uses.note.in_locals = Some(uses.size)
+        }
+    }
+}
+
+/// What `all` has for the name that `expr` is, if it is one.
+fn named_in(all: Map<Str, Uses>, expr: Expr) -> Option<Uses> { match expr.runs() { .Var(name) | .Argument(name) => all.get(name.means), _ => None } }
+
+/// Count `expr` if it is an item, at a known index, of a list in `all`.
+fn note_item(all: Map<Str, Uses>, expr: Expr) {
+    let .Index { base, index } = expr.runs() else { return nil }
+    if let (Some(uses), Some(at)) = (named_in(all, base), index.known_number()) {
+        if at >= 0 {
+            uses.items += 1
+            uses.highest = max(uses.highest, at)
+        }
+    }
+}
+
+/// Do `see` with each node, and with all that is in it, as it runs.
+fn each_node(nodes: List<Node>, into_functions: Bool, see: sync fn(Node)) {
+    for node in nodes {
+        see(node)
+        each_node(match node { .Expr(expr) => expr.runs().parts(into_functions), .Stmt(_) => node.parts(into_functions) }, into_functions, see)
+    }
+}
+
+/// How many items the code makes a list of, if it is `[item].repeat(n)` with a known `n`, or
+/// a list literal, and that is not too many.
+fn Expr.list_size(self) -> Option<Int> {
+    let size = match self.runs() {
+        .List(items) => items.len(),
+        .Method { base, name: "repeat", args } if args.len() == 1 && base.items().len() == 1 => args[0].value.known_number()?,
+        _ => return None,
+    }
+    if size > 0 && size <= MOST { Some(size) } else { None }
+}
+
+/// The items of a list literal.
+fn Expr.items(self) -> List<Expr> { match self.runs() { .List(items) => items, _ => [] } }
+
+/// The Int that the expression always is, if it is a number, `int(n)` of one, or a sum, a
+/// difference or a product of those: an index in the code of a `comptime for` is
+/// `int(16) - 2`.
+fn Expr.known_number(self) -> Option<Int> {
+    let n = match self.runs() {
+        .Int(n) => n.held(),
+        .Call { callee: Expr { kind: .Var(f), .. }, args } if args.len() == 1 && f.means == "int" => args[0].value.known_number()?,
+        .Binary { op, left, right } => {
+            let (a, b) = (left.known_number()?, right.known_number()?)
+            match op { .Add => a + b, .Sub => a - b, .Mul => a * b, _ => return None }
+        }
+        _ => return None,
+    }
+    if n >= -FURTHEST && n <= FURTHEST { Some(n) } else { None }
+}
+
+/// `var name = value`, if `mark_split` found that the list can be in locals and it can be
+/// here: one for each item, which are worked out in order.
+pub fn Gen.split_list(self, value: Expr) -> Result<Option<List<Int>>, Str> {
+    let Some(size) = value.note.in_locals else { return Ok(None) }
+    let items = match value.runs() { .Method { base, .. } => base.items(), _ => value.items() }
+    let val = self.val(self.ty(items[0]))
+    if self.can_suspend() || !(val is .I32 | .I64 | .F32 | .F64) {
+        return Ok(None)
+    }
+    var locals: List<Int> = []
+    for item in items {
+        self.expr(item)?
+        locals.push(self.stash(val))
+    }
+    // The same item in each.
+    for _ in items.len()..size {
+        self.emit(.LocalGet(locals[0]))
+        locals.push(self.stash(val))
+    }
+    Ok(Some(locals))
+}
+
+/// The local that holds `list[index]`, if the list is held in locals.
+pub fn Gen.split_item(self, list: Expr, index: Expr) -> Option<Int> {
+    let .Var(name) | .Argument(name) = list.runs() else { return None }
+    let Some(.Split(locals)) = self.lookup(name.means) else { return None }
+    locals.get(index.known_number()?)
+}

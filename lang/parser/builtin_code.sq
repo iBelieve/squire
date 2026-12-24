@@ -1,0 +1,434 @@
+// How each built-in compiles.
+//
+// Each finds the arguments' values on the stack (its object's first, for a method), and
+// leaves the result. The type rules of the built-ins are in builtins.sq, and the interpreter
+// has how it runs them.
+use @/gen/Gen
+use @/ops/{ELSE, I32_AND, I32_EQZ, I32_OR, I32_SHL, I64_GE_U, I64_LT_S, I64_SUB, Op, REF_IS_NULL}
+use @/structs/{EXTEND, EXTEND_U, WRAP}
+use @/types/{Ty, Width, width_named}
+
+let I32_SHR_U = Op.Plain(0x76)
+let I32_ROTL = Op.Plain(0x77)
+let I32_ROTR = Op.Plain(0x78)
+let I32_CTZ = Op.Plain(0x68)
+let I64_AND = Op.Plain(0x83)
+let I64_OR = Op.Plain(0x84)
+let I64_SHL = Op.Plain(0x86)
+let I64_SHR_U = Op.Plain(0x88)
+let I64_ROTL = Op.Plain(0x89)
+let F64_ABS = Op.Plain(0x99)
+let F64_SQRT = Op.Plain(0x9f)
+
+/// The built-in `name`, for arguments of these types and a result of type `ret`.
+pub fn Gen.run_builtin(self, name: Str, types: List<Ty>, ret: Ty) -> Result<Nil, Str> {
+    match name {
+        "print" | "str" | "assert" | "todo" | "embed_bytes" | "embed_text" | "hash" | "__key_order" | "min" | "max" => self.general(name, types),
+        "len" | "push" | "insert" | "pop" | "pop_first" | "list" | "slice" | "sort" | "bytes" => self.collections(name, types),
+        "int" | "float" | "char" | "u8" | "u16" | "u32" | "u64" | "s8" | "s16" | "s32" | "abs" | "signed" | "unsigned" | "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "hex" => self.numbers(name, types, ret),
+        "u16_be" | "u16_le" | "u32_be" | "u32_le" | "u64_be" | "u64_le" => {
+            self.read(name)
+            Ok(nil)
+        }
+        "set_be" | "set_le" => self.write(name, types),
+        "utf8" => self.utf8(ret),
+        "at_once" => self.at_once(types, ret),
+        "__item" | "__outcome" => {
+            self.given(ret)
+            Ok(nil)
+        }
+        _ => {
+            self.simple(name, types)
+            Ok(nil)
+        }
+    }
+}
+
+/// A call that the checker would not have let through.
+fn bad(name: Str, types: List<Ty>) -> Str { "{name}({types.iter().map(fn(ty) { ty.shown() }).to_list().join(", ")}) does not type-check" }
+
+/// The width of an integer type.
+fn width(name: Str, types: List<Ty>, ty: Ty) -> Result<Width, Str> { match ty { .Integer(width) => Ok(width), _ => Err(bad(name, types)) } }
+
+/// The function of the runtime that is the whole built-in, and whether it gives something.
+fn Str.in_runtime(self) -> Option<(Str, Bool)> {
+    match self {
+        "char_len" | "join" | "split" => Some((self, true)),
+        "char_at" => Some(("str_char_at", true)),
+        "char_at_byte" => Some(("str_char_at_byte", true)),
+        "byte_slice" => Some(("str_byte_slice", true)),
+        "substring" => Some(("str_substring", true)),
+        "__written" => Some(("written", true)),
+        "__stop" => Some(("stop_writer", false)),
+        "__graft" => Some(("graft", false)),
+        "push_str" => Some(("bytes_push_str", false)),
+        "push_bytes" => Some(("bytes_push_bytes", false)),
+        "yield_now" => Some((self, false)),
+        "__look" => Some(("look", false)),
+        _ => None,
+    }
+}
+
+/// One whose code is always the same.
+fn Gen.simple(self, name: Str, types: List<Ty>) {
+    if let Some((func, gives)) = name.in_runtime() {
+        self.run(func)
+        if !gives {
+            self.emit(.I32(0))
+        }
+        return nil
+    }
+    match name {
+        // Nothing that is not a resource has anything to end.
+        "drop" => self.emit_all([.Plain(0x1a), .I32(0)]),
+        "byte_len" => self.emit_all([.ArrayLen, EXTEND_U]),
+        "byte_at" => self.byte_at(),
+        "sqrt" => self.emit(F64_SQRT),
+        "set_bytes" => {
+            self.text("set_bytes")
+            self.run("bytes_set_bytes")
+            self.emit(.I32(0))
+        }
+        "u8x16_at" => self.vector_at(types[0]),
+        "equals" => self.mask(.Vector(35)),
+        "less_than" => self.mask(.Vector(38)),
+        "any_set" => self.emit(.Vector(83)),
+        // The end counts as one that it holds for.
+        "before_first" => self.emit_all([.Vector(100), .I32(1 << 16), I32_OR, I32_CTZ, EXTEND_U]),
+        _ => assert(false, "a built-in without code: {name}"),
+    }
+}
+
+/// `compare` each of the 16 bytes under the U8 on the stack with that.
+fn Gen.mask(self, compare: Op) { self.emit_all([WRAP, .Vector(15), compare]) }
+
+/// Store the values on the stack (of `types`) in new locals: the first first.
+fn Gen.store(self, types: List<Ty>) -> List<Int> {
+    let locals = types.iter().map(fn(ty) { self.local(self.val(ty)) }).to_list()
+    for local in locals.rev() {
+        self.emit(.LocalSet(local))
+    }
+    locals
+}
+
+/// `print(a, b)` and `str(x)`: each value as it shows, with spaces between. Every argument is
+/// worked out before any shows, so a list that an argument changes shows as it is after.
+fn Gen.show_all(self, types: List<Ty>) -> Result<Nil, Str> {
+    let values = self.store(types)
+    if types.len() == 0 {
+        self.text("")
+    }
+    for (i, local) in values.iter().enumerate() {
+        if i > 0 {
+            self.text(" ")
+            self.run("concat")
+        }
+        self.emit(.LocalGet(local))
+        self.display(types[i])?
+        if i > 0 {
+            self.run("concat")
+        }
+    }
+    Ok(nil)
+}
+
+/// One for values of any type, or that fails.
+fn Gen.general(self, name: Str, types: List<Ty>) -> Result<Nil, Str> {
+    match name {
+        "print" => {
+            self.show_all(types)?
+            self.run("print")
+            self.emit(.I32(0))
+        }
+        "str" => return self.show_all(types),
+        "assert" => {
+            let why = self.stash(.Ref(self.c.m.rt_type("bytes")))
+            self.emit(I32_EQZ)
+            self.when(fn() {
+                self.emit(.LocalGet(why))
+                self.run("fail_assert")
+            })
+            self.emit(.I32(0))
+        }
+        // Nothing after it runs, so the stack holds whatever its type is.
+        "todo" => {
+            if types.len() == 0 {
+                self.emit(.Null(self.c.m.rt_type("bytes")))
+            }
+            self.run("fail_todo")
+        }
+        "hash" => {
+            let value = self.store(types)[0]
+            self.emit_all([.I64(0), .LocalGet(value)])
+            return self.hash(types[0])
+        }
+        "__key_order" => {
+            self.compare(types[0], .Placed)?
+            self.emit(EXTEND)
+        }
+        "min" | "max" => return self.pick(types[0], is_min: name == "min"),
+        // The build worked their values out: no code calls them.
+        _ => return Err("embed_bytes and embed_text run only as the program is built, in a const"),
+    }
+    Ok(nil)
+}
+
+/// `min(a, b)` or `max(a, b)`: `a <= b` picks a for min and b for max.
+fn Gen.pick(self, ty: Ty, is_min: Bool) -> Result<Nil, Str> {
+    let val = self.val(ty)
+    let b = self.local(val)
+    let a = self.local(val)
+    self.emit_all([.LocalSet(b), .LocalSet(a)])
+    self.emit_all(if is_min { [.LocalGet(a), .LocalGet(b)] } else { [.LocalGet(b), .LocalGet(a)] })
+    self.emit_all([.LocalGet(a), .LocalGet(b)])
+    self.operator(.LessOrEqual, ty, right: ty, known: None)?
+    self.emit(.Select(val))
+    // It has the name it was given by too.
+    if let Some(second) = self.c.second_name(ty)? {
+        self.emit(.Call(second))
+    }
+    Ok(nil)
+}
+
+/// Push the start and end of the range on the stack.
+fn Gen.range_ends(self) {
+    let range = self.c.m.rt_type("range")
+    let local = self.local(.Ref(range))
+    self.emit_all([.LocalTee(local), .Get { ty: range, field: 0 }])
+    self.get_field(local, ty: range, field: 1)
+}
+
+/// One for lists and Bytes.
+fn Gen.collections(self, name: Str, types: List<Ty>) -> Result<Nil, Str> {
+    let ty = types[0]
+    match name {
+        "len" => return self.len_of(ty),
+        "list" => return self.list_of(ty),
+        "bytes" => self.run(match ty {
+            .Integer(.S64) => "bytes_zeros",
+            .Str => "bytes_of_str",
+            .Bytes => "bytes_copy",
+            .List(_) => "bytes_of_list",
+            _ => return Err(bad(name, types)),
+        }),
+        _ if ty is .Bytes => self.run("bytes_{name}"),
+        _ if !(ty is .List(_)) => return Err(bad(name, types)),
+        "push" => self.emit(.Call(self.c.list_push(ty)?)),
+        "insert" => self.emit(.Call(self.c.list_insert(ty)?)),
+        "pop" => self.emit(.Call(self.c.list_pop(ty)?)),
+        "pop_first" => self.emit(.Call(self.c.list_pop_first(ty)?)),
+        "slice" => self.emit(.Call(self.c.list_slice(ty)?)),
+        _ => self.emit(.Call(self.c.list_sort(ty)?)),
+    }
+    if name == "push" || name == "insert" {
+        self.emit(.I32(0))
+    }
+    Ok(nil)
+}
+
+fn Gen.len_of(self, ty: Ty) -> Result<Nil, Str> {
+    match ty {
+        .List(_) => self.emit_all([.Get { ty: self.c.list_parts(ty)?.0, field: 0 }, EXTEND_U]),
+        .Bytes => self.emit_all([.Get { ty: self.c.m.rt_type("buf"), field: 0 }, EXTEND_U]),
+        .Range => {
+            self.range_ends()
+            self.run("range_len")
+        }
+        _ => return Err(bad("len", [ty])),
+    }
+    Ok(nil)
+}
+
+/// `list(x)`: a list of its own.
+fn Gen.list_of(self, ty: Ty) -> Result<Nil, Str> {
+    match ty {
+        .Range => {
+            self.range_ends()
+            self.run("range_list")
+        }
+        .Str => self.run("chars"),
+        .Bytes => self.run("bytes_list"),
+        .List(_) => {
+            // A slice of all of it.
+            let (made, _, _) = self.c.list_parts(ty)?
+            let of = self.local(.Ref(made))
+            self.emit_all([.LocalTee(of), .I64(0), .LocalGet(of), .Get { ty: made, field: 0 }, EXTEND_U])
+            self.emit(.Call(self.c.list_slice(ty)?))
+        }
+        _ => return Err(bad("list", [ty])),
+    }
+    Ok(nil)
+}
+
+/// One for numbers.
+fn Gen.numbers(self, name: Str, types: List<Ty>, ret: Ty) -> Result<Nil, Str> {
+    let ty = types[0]
+    match name {
+        "int" if ty is .Float => self.run("float_to_int"),
+        "int" if ty is .Str => self.run("parse_int"),
+        "float" if ty is .Float => {}
+        "float" if ty is .Str => self.run("parse_float"),
+        "float" => self.emit(.Plain(if width(name, types, ty)? is .U64 { 0xba } else { 0xb9 })),
+        "abs" if ty is .Float => self.emit(F64_ABS),
+        "abs" => return self.absolute(width(name, types, ty)?),
+        // The same bits, as the result's type.
+        "signed" | "unsigned" => self.normalize(width(name, types, ret)?),
+        "wrapping_add" => self.wrapping(.Add, width(name, types, ty)?),
+        "wrapping_sub" => self.wrapping(.Sub, width(name, types, ty)?),
+        "wrapping_mul" => self.wrapping(.Mul, width(name, types, ty)?),
+        "hex" if ty is .Bytes => self.run("bytes_hex"),
+        "hex" => self.hex(width(name, types, ty)?),
+        "char" => {
+            self.to_width(types, .S64, name)?
+            self.run("to_char")
+        }
+        _ => return self.to_width(types, to_named(name), name),
+    }
+    Ok(nil)
+}
+
+/// The integers that the conversion `name` makes.
+fn to_named(name: Str) -> Width { width_named("{if name.starts_with("u") { "U" } else { "S" }}{name.byte_slice(start: 1, end: name.byte_len())}").unwrap_or(.S64) }
+
+/// A conversion to `to`, as the built-in `who`.
+fn Gen.to_width(self, types: List<Ty>, to: Width, who: Str) -> Result<Nil, Str> {
+    if types[0] is .Char {
+        // A code point fits a U32.
+        self.emit(EXTEND_U)
+        return self.convert(from: .U32, to, who)
+    }
+    self.convert(from: width(who, types, types[0])?, to, who)
+}
+
+/// `b.utf8()`: a null string is a None.
+fn Gen.utf8(self, ret: Ty) -> Result<Nil, Str> {
+    let (base, cases) = self.enum_parts(ret)?
+    let text = self.local(.Ref(self.c.m.rt_type("bytes")))
+    self.run("bytes_utf8")
+    self.emit_all([.LocalTee(text), REF_IS_NULL])
+    let _ = self.open(.If(Some(.Ref(base))))
+    // None, then Some.
+    self.emit_all([.GlobalGet(self.c.constant_case(base, ty: base, tag: 0, .Nothing)), ELSE])
+    self.emit_all([.I32(1), .LocalGet(text), .New(cases[1].ty)])
+    self.close()
+    Ok(nil)
+}
+
+// Places in strings and Bytes.
+
+/// `s.byte_at(i)`.
+fn Gen.byte_at(self) {
+    let bytes_ty = self.c.m.rt_type("bytes")
+    let text = self.scratch_local(.Ref(bytes_ty), 0)
+    let at = self.scratch_local(.I64, 0)
+    // Unsigned, so a negative place is past the end.
+    self.emit_all([.LocalSet(at), .LocalSet(text), .LocalGet(at), .LocalGet(text), .ArrayLen, EXTEND_U, I64_GE_U])
+    self.when(fn() {
+        self.emit_all([.LocalGet(text), .LocalGet(at)])
+        self.run("fail_byte_at")
+    })
+    self.emit_all([.LocalGet(text), .LocalGet(at), WRAP, .Array { code: 0x0d, ty: bytes_ty }, EXTEND_U])
+}
+
+/// Take the place in Bytes on the stack, and check that `size` bytes are there: if not, fail
+/// as the built-in `who`. Then push the array and the index that they start at. If the access
+/// `changes` the Bytes, that is an array of their own.
+fn Gen.place_of(self, size: Int, who: Str, changes: Bool) {
+    let buf = self.c.m.rt_type("buf")
+    let of = self.scratch_local(.Ref(buf), 0)
+    let at = self.scratch_local(.I64, 0)
+    self.emit_all([.LocalSet(at), .LocalSet(of)])
+    self.check_place([.LocalGet(of), .Get { ty: buf, field: 0 }], at, size, who)
+    if changes {
+        self.bytes_changeable(of)
+    }
+    self.get_field(local: of, ty: buf, field: 1)
+    self.emit_all([.LocalGet(at), WRAP])
+}
+
+/// Check that `size` bytes are at the place in the local `at`, where there are as many as
+/// `length` pushes: if not, fail as the built-in `who`.
+fn Gen.check_place(self, length: List<Op>, at: Int, size: Int, who: Str) {
+    // Before the start, or with too little after it.
+    self.emit_all([.LocalGet(at), .I64(0), I64_LT_S])
+    self.emit_all(length)
+    self.emit_all([EXTEND_U, .LocalGet(at), I64_SUB, .I64(size), I64_LT_S, I32_OR])
+    self.when(fn() {
+        self.emit_all(length)
+        self.emit_all([.LocalGet(at), .I32(size)])
+        self.text(who)
+        self.run("fail_place")
+    })
+}
+
+/// Push the i32 in the local `x`, of `size` bytes, with their order turned around.
+fn Gen.swap_32(self, x: Int, size: Int) {
+    if size == 2 {
+        self.emit_all([.LocalGet(x), .I32(8), I32_SHL, .I32(0xff00), I32_AND, .LocalGet(x), .I32(8), I32_SHR_U, .I32(0xff), I32_AND, I32_OR])
+    } else {
+        // Every other byte moves up by one, and the rest down.
+        self.emit_all([.LocalGet(x), .I32(8), I32_ROTL, .I32(0x00ff00ff), I32_AND, .LocalGet(x), .I32(8), I32_ROTR, .I32(-0x00ff0100), I32_AND, I32_OR])
+    }
+}
+
+/// The same for the 8 bytes of the i64 in the local `x`, which it changes.
+fn Gen.swap_64(self, x: Int) {
+    // Pairs of bytes in each half, then the bytes of each pair.
+    for (by, mask) in [(16, 0x0000ffff0000ffff), (8, 0x00ff00ff00ff00ff)] {
+        self.emit_all([.LocalGet(x), .I64(by), I64_SHR_U, .I64(mask), I64_AND, .LocalGet(x), .I64(mask), I64_AND, .I64(by), I64_SHL, I64_OR, .LocalSet(x)])
+    }
+    self.emit_all([.LocalGet(x), .I64(32), I64_ROTL])
+}
+
+/// `b.u32_be(at)` and the like: a read of 2, 4 or 8 bytes.
+fn Gen.read(self, name: Str) {
+    let is_big = name.ends_with("_be")
+    let size = match name { "u16_be" | "u16_le" => 2, "u32_be" | "u32_le" => 4, _ => 8 }
+    self.place_of(size, who: name, changes: false)
+    self.emit(.LoadItems { code: match size { 2 => 0x2f, 4 => 0x28, _ => 0x29 }, ty: self.c.m.rt_type("bytes") })
+    if is_big {
+        let x = self.scratch_local(if size == 8 { .I64 } else { .I32 }, 0)
+        self.emit(.LocalSet(x))
+        if size == 8 { self.swap_64(x) } else { self.swap_32(x, size) }
+    }
+    if size < 8 {
+        self.emit(EXTEND_U)
+    }
+}
+
+/// `b.set_be(at, n)` or `set_le`: a write of an integer, in as many bytes as its type has.
+fn Gen.write(self, name: Str, types: List<Ty>) -> Result<Nil, Str> {
+    let is_big = name == "set_be"
+    let size = width(name, types, types[2])?.bits() / 8
+    let bytes_ty = self.c.m.rt_type("bytes")
+    let x = self.scratch_local(.I64, 1)
+    self.emit(.LocalSet(x))
+    self.place_of(size, who: name, changes: true)
+    if size == 8 && is_big { self.swap_64(x) } else { self.emit(.LocalGet(x)) }
+    if size < 8 {
+        self.emit(WRAP)
+        if is_big && size > 1 {
+            let small = self.scratch_local(.I32, 0)
+            self.emit(.LocalSet(small))
+            self.swap_32(x: small, size)
+        }
+    }
+    self.emit(match size { 1 => .Array { code: 0x0e, ty: bytes_ty }, 2 => .LoadItems { code: 0x3b, ty: bytes_ty }, 4 => .LoadItems { code: 0x36, ty: bytes_ty }, _ => .LoadItems { code: 0x37, ty: bytes_ty } })
+    self.emit(.I32(0))
+    Ok(nil)
+}
+
+/// `u8x16_at(at)`, of Bytes or a string.
+fn Gen.vector_at(self, ty: Ty) {
+    let bytes_ty = self.c.m.rt_type("bytes")
+    if ty is .Bytes {
+        self.place_of(16, who: "u8x16_at", changes: false)
+    } else {
+        let text = self.scratch_local(.Ref(bytes_ty), 0)
+        let at = self.scratch_local(.I64, 0)
+        self.emit_all([.LocalSet(at), .LocalSet(text)])
+        self.check_place([.LocalGet(text), .ArrayLen], at, size: 16, who: "u8x16_at")
+        self.emit_all([.LocalGet(text), .LocalGet(at), WRAP])
+    }
+    self.emit(.LoadVector(bytes_ty))
+}

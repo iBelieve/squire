@@ -176,7 +176,7 @@ fn Pattern.parts_of(self, case: Str, held: Held) -> Option<List<Pattern>> {
 }
 
 /// The record's name, or the case's without its enum.
-fn Maker.own_name(self) -> Str { match self { .Record(name) => name.means, .Case(case) => case.name } }
+pub fn Maker.own_name(self) -> Str { match self { .Record(name) => name.means, .Case(case) => case.name } }
 
 /// The pattern for the field `name`: `_` if they leave it out.
 fn field_of(fields: List<FieldPattern>, name: Str) -> Pattern {

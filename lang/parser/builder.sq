@@ -1,0 +1,453 @@
+// What goes in the module a program compiles to, as the code generator adds it, for
+// module.sq to write: the runtime (lang/rt) first, whose types, globals and data segments
+// keep their numbers, then the program's own, numbered after them.
+//
+// While code is generated, functions have stand-ins for their numbers: the runtime's are
+// first, and the program's come after them. module.sq leaves out the functions that
+// nothing can reach, and numbers the others.
+//
+// The program's types are one recursive group, so they can refer to each other in any
+// order (a record can hold an option of itself).
+//
+// The names are those of the program's functions (`fib` or `List.map<Int, Str>`), their
+// parameters and locals, its globals, and its types and their fields.
+use @/module/{Code, Func, Global, HostFunc, Names, Parts, Print, Section, Segment}
+use @/ops/{Op, Sink, Val, function_code, value_code}
+use @/structs/{Field, Layout}
+
+/// The runtime that every compiled program carries, as lang/rt/link.rs makes it.
+pub record Runtime {
+    /// Its sections, but those with its functions and data, with their items written.
+    sections: List<Section>,
+    /// Its functions by number. The first is its `print`, which has no code.
+    funcs: List<Func>,
+    segments: List<Segment>,
+    /// How many types and globals it has.
+    types: U32,
+    globals: U32,
+    /// The names of its functions, types, globals and tags, each with its number.
+    func_names: List<(Str, U32)>,
+    type_names: List<(Str, U32)>,
+    global_names: List<(Str, U32)>,
+    tag_names: List<(Str, U32)>,
+    /// What it has in the section with a module's names.
+    names: Names,
+}
+
+/// Function types that are each in a group of their own are numbered from here, until the
+/// module is finished.
+let PLAIN = 0x4000_0000
+
+/// A signature.
+record Signature { params: List<Val>, results: List<Val> }
+
+/// Text that only this list of types has.
+pub fn vals_key(vals: List<Val>) -> Str {
+    vals.iter().map(fn(val) {
+        match val {
+            .I32 => "i",
+            .I64 => "l",
+            .F32 => "f",
+            .F64 => "d",
+            .V128 => "v",
+            .Any => "a",
+            .Ref(ty) => "r{ty}",
+            .Exact(ty) => "e{ty}",
+        }
+    }).to_list().join(",")
+}
+
+fn Signature.key(self) -> Str { "{vals_key(self.params)}:{vals_key(self.results)}" }
+
+/// Write it as a type.
+fn Signature.write(self, to: Sink) {
+    to.byte(0x60)
+    for vals in [self.params, self.results] {
+        to.number(vals.len())
+        for val in vals {
+            to.val(val)
+        }
+    }
+}
+
+/// The names of the program's own things, by number.
+class OwnNames {
+    var funcs: Map<Int, Str>,
+    var locals: Map<Int, List<(Int, Str)>>,
+    var types: Map<Int, Str>,
+    var fields: Map<Int, List<(Int, Str)>>,
+    var globals: Map<Int, Str>,
+}
+
+pub class Builder {
+    runtime: Runtime,
+    funcs_at: Map<Str, Int>,
+    types_at: Map<Str, Int>,
+    globals_at: Map<Str, Int>,
+    tags_at: Map<Str, Int>,
+    /// The program's types, as they are written, from the runtime's last on: empty until
+    /// defined, so that a type can refer to itself.
+    var types: List<Bytes>,
+    /// The layouts of the structs whose fields are not kept as code handles them.
+    var layouts: Map<Int, Layout>,
+    var func_types: Map<Str, Int>,
+    /// Its functions: the type, and the code once generated.
+    var funcs: List<Func>,
+    /// The functions that are imports.
+    var imports: List<HostFunc>,
+    /// What the runtime's `print` is.
+    var print: Print,
+    var globals: List<Global>,
+    /// The program's texts, one after another: its one data segment.
+    var texts: Bytes,
+    /// Each text's number, and where it starts.
+    var text_at: Map<Str, (Int, Int)>,
+    /// The same for bytes that are no string, by their digits.
+    var data_at: Map<Str, (Int, Int)>,
+    /// The function that gives a text's string, and the global with the strings so far.
+    var text_func: Option<(Int, Int)>,
+    /// The functions that `ref.func` names: they must be declared.
+    var declared: Set<Int>,
+    var exports: List<(Str, U32)>,
+    /// Function types that are each in a group of their own, after the program's group:
+    /// those of the functions that the component model lifts and lowers (a file's exports
+    /// and imports), whose types must be the plain ones it makes.
+    var plain: List<Signature>,
+    names: OwnNames,
+}
+
+fn numbered(names: List<(Str, U32)>) -> Map<Str, Int> { Map.from(names.iter().map(fn(one) { (one.0, int(one.1)) })) }
+
+pub fn Builder.new(runtime: Runtime) -> Builder {
+    Builder {
+        runtime,
+        funcs_at: numbered(runtime.func_names),
+        types_at: numbered(runtime.type_names),
+        globals_at: numbered(runtime.global_names),
+        tags_at: numbered(runtime.tag_names),
+        types: [],
+        layouts: Map(),
+        func_types: Map(),
+        funcs: [],
+        imports: [],
+        print: .Console,
+        globals: [],
+        texts: bytes(0),
+        text_at: Map(),
+        data_at: Map(),
+        text_func: None,
+        declared: Set(),
+        exports: [],
+        plain: [],
+        names: OwnNames { funcs: Map(), locals: Map(), types: Map(), fields: Map(), globals: Map() },
+    }
+}
+
+/// The runtime's function, type, global or tag with this name.
+pub fn Builder.rt(self, name: Str) -> Int { self.funcs_at[name] }
+
+pub fn Builder.rt_type(self, name: Str) -> Int { self.types_at[name] }
+
+pub fn Builder.rt_global(self, name: Str) -> Int { self.globals_at[name] }
+
+pub fn Builder.rt_tag(self, name: Str) -> Int { self.tags_at[name] }
+
+// Types.
+
+/// A type's number, to define it later.
+pub fn Builder.reserve_type(self) -> Int {
+    self.types.push(bytes(0))
+    int(self.runtime.types) + self.types.len() - 1
+}
+
+fn Builder.define_type(self, index: Int, write: fn(Sink) -> Nil) {
+    let sink = Sink.new()
+    await write(sink)
+    self.types[index - int(self.runtime.types)] = sink.finish().bytes
+}
+
+/// Define a struct whose fields are kept as `layout` says: final, or open to subtypes, and
+/// its supertype.
+pub fn Builder.define_struct(self, index: Int, layout: Layout, is_final: Bool, of: Option<Int>) {
+    self.define_type(index, fn(sink) {
+        // One with a supertype, or that is not final, says so first.
+        if !is_final || of is Some(_) {
+            sink.byte(if is_final { 0x4f } else { 0x50 })
+            sink.number(if of is Some(_) { 1 } else { 0 })
+            if let Some(ty) = of {
+                sink.number(ty)
+            }
+        }
+        sink.byte(0x5f)
+        layout.write(sink)
+    })
+    self.layouts[index] = layout
+}
+
+/// A struct type whose fields are kept as code handles them, in their order.
+pub fn Builder.define_plain_struct(self, index: Int, fields: List<Field>, is_final: Bool, of: Option<Int>) {
+    self.define_struct(index, Layout.new(fields, fixed: fields.len()), is_final, of)
+    let _ = self.layouts.remove(index)
+}
+
+pub fn Builder.plain_struct(self, fields: List<Field>, is_final: Bool, of: Option<Int>) -> Int {
+    let index = self.reserve_type()
+    self.define_plain_struct(index, fields, is_final, of)
+    index
+}
+
+/// Define an array of these, which can change.
+pub fn Builder.define_array(self, index: Int, item: Val) {
+    self.define_type(index, fn(sink) {
+        sink.byte(0x5e)
+        sink.val(item)
+        sink.byte(1)
+    })
+}
+
+pub fn Builder.define_func_type(self, index: Int, params: List<Val>, results: List<Val>) {
+    self.define_type(index, fn(sink) { Signature { params, results }.write(sink) })
+}
+
+/// A function type, made once for each signature.
+pub fn Builder.func_type(self, params: List<Val>, results: List<Val>) -> Int {
+    let key = Signature { params, results }.key()
+    if let Some(index) = self.func_types.get(key) {
+        return index
+    }
+    let index = self.reserve_type()
+    self.define_func_type(index, params: params, results: results)
+    self.func_types[key] = index
+    index
+}
+
+/// A function type in a group of its own, for a function's type only: its number is a
+/// stand-in until the module is finished.
+pub fn Builder.plain_func_type(self, params: List<Val>, results: List<Val>) -> Int {
+    let one = Signature { params: list(params), results: list(results) }
+    let i = (0..self.plain.len()).iter().find(fn(i) { self.plain[i] == one }).unwrap_or(self.plain.len())
+    if i == self.plain.len() {
+        self.plain.push(one)
+    }
+    PLAIN + i
+}
+
+// Functions and globals.
+
+/// Add a function of type `ty`, whose code comes later.
+pub fn Builder.add_func(self, ty: Int) -> Int {
+    self.funcs.push(Func { ty: u32(ty), code: None })
+    self.runtime.funcs.len() + self.funcs.len() - 1
+}
+
+pub fn Builder.define_func(self, index: Int, code: Code) {
+    let i = index - self.runtime.funcs.len()
+    self.funcs[i] = Func { code: Some(code), ..self.funcs[i] }
+}
+
+/// Make the function `index`, the runtime's or the program's, an import: code it has is
+/// left out.
+pub fn Builder.import(self, index: Int, module: Str, name: Str) { self.imports.push(HostFunc { func: u32(index), module, name }) }
+
+/// Print with `func`, or nowhere, in place of the runtime's own import.
+pub fn Builder.print_to(self, func: Option<Int>) { self.print = match func { Some(f) => .Func(u32(f)), None => .Nowhere } }
+
+/// Add a global that starts with the value `init` gives.
+pub fn Builder.add_global(self, val: Val, is_mutable: Bool, init: List<Op>) -> Int {
+    let sink = Sink.new()
+    sink.val(val)
+    sink.byte(if is_mutable { 1 } else { 0 })
+    self.globals.push(Global { ty: sink.finish().bytes, init: value_code(init) })
+    int(self.runtime.globals) + self.globals.len() - 1
+}
+
+/// Note that `ref.func` names `func`.
+pub fn Builder.declare(self, func: Int) { self.declared.insert(func) }
+
+pub fn Builder.export_func(self, name: Str, func: Int) { self.exports.push((name, u32(func))) }
+
+// Texts.
+
+/// The text among the program's texts (one of each distinct text): its number and where it
+/// starts, and the function that gives its string, given those and its length.
+///
+/// Every string constant calls that one function, which makes each string once and keeps
+/// it: strings never change, so a constant is not a new string each time code comes past
+/// it. `array.new_data` in its place would be shorter WebAssembly, but about 450 bytes of
+/// native code: an allocation, a copy, and a check for each way they can fail.
+pub fn Builder.text(self, text: Str) -> (Int, Int, Int) {
+    let (number, at) = match self.text_at.get(text) {
+        Some(known) => known,
+        None => {
+            let place = self.place_text(bytes(text))
+            self.text_at[text] = place
+            place
+        }
+    }
+    (number, at, self.texts_func())
+}
+
+/// Where the same bytes start among the texts: any, not only a string's.
+pub fn Builder.data(self, data: Bytes) -> Int {
+    if let Some(text) = data.utf8() {
+        return self.text(text).1
+    }
+    let key = data.hex()
+    let (_, at) = match self.data_at.get(key) {
+        Some(known) => known,
+        None => {
+            let place = self.place_text(data)
+            self.data_at[key] = place
+            place
+        }
+    }
+    let _ = self.texts_func()
+    at
+}
+
+/// Add these bytes to the texts: their number, and where they start.
+fn Builder.place_text(self, data: Bytes) -> (Int, Int) {
+    let place = (self.text_at.len() + self.data_at.len(), self.texts.len())
+    self.texts.push_bytes(data)
+    place
+}
+
+/// Its global's array holds each text's string, by number, or null until something first
+/// asks for it.
+fn Builder.texts_func(self) -> Int {
+    if let Some((func, _)) = self.text_func {
+        return func
+    }
+    let string = Val.Ref(self.rt_type("bytes"))
+    let strings = self.rt_type("arr_str")
+    // `finish` knows how many texts there are.
+    let made = self.add_global(.Ref(strings), false, [.Null(strings)])
+    self.name_global(made, "texts")
+    let func = self.add_func(self.func_type(params: [.I32, .I32, .I32], results: [string]))
+    let (number, at, count, text) = (0, 1, 2, 3)
+    self.define_func(func, function_code([string], [
+        .GlobalGet(made),
+        .LocalGet(number),
+        .Array { code: 0x0b, ty: strings },
+        .LocalTee(text),
+        .Plain(0xd1),
+        .If(None),
+        .GlobalGet(made),
+        .LocalGet(number),
+        .LocalGet(at),
+        .LocalGet(count),
+        .ArrayData { ty: self.rt_type("bytes"), data: self.runtime.segments.len() },
+        .LocalTee(text),
+        .Array { code: 0x0e, ty: strings },
+        .Plain(0x0b),
+        .LocalGet(text),
+    ]))
+    self.name_func(func, "text")
+    self.name_locals(func, [(number, "number"), (at, "at"), (count, "len"), (text, "text")])
+    self.text_func = Some((func, made))
+    func
+}
+
+// Names.
+
+pub fn Builder.name_func(self, index: Int, name: Str) { self.names.funcs[index] = name }
+
+/// Name a function's parameters and locals.
+pub fn Builder.name_locals(self, index: Int, names: List<(Int, Str)>) {
+    if names.len() > 0 {
+        self.names.locals[index] = names.iter().to_list().sort_by(fn(one) { one.0 })
+    }
+}
+
+/// Name a type and its fields, in the order that the code generator lists them.
+pub fn Builder.name_type(self, index: Int, name: Str, fields: List<Str>) {
+    self.names.types[index] = name
+    if fields.len() > 0 {
+        self.names.fields[index] = fields.iter().enumerate().to_list()
+    }
+}
+
+pub fn Builder.name_global(self, index: Int, name: Str) { self.names.globals[index] = name }
+
+fn in_order<T>(names: Map<Int, T>) -> List<(U32, T)> {
+    names.iter().map(fn(one) { (u32(one.0), one.1) }).to_list().sort_by(fn(one) { one.0 })
+}
+
+/// The runtime's names, and the program's.
+fn Builder.all_names(self) -> Names {
+    let mine = self.names
+    let known = self.runtime.names
+    let fields = in_order(mine.fields).iter().map(fn(one) {
+        let layout = self.layouts.get(int(one.0))
+        let placed = one.1.iter().map(fn(field) {
+            let place = match layout { Some(kept) => kept.places[field.0], None => field.0 }
+            (u32(place), field.1)
+        }).to_list()
+        (one.0, placed.sort_by(fn(field) { field.0 }))
+    }).to_list()
+    Names {
+        // A function that is there twice has the first name.
+        funcs: in_order(mine.funcs) + known.funcs,
+        locals: in_order(mine.locals).iter().map(fn(one) { (one.0, one.1.iter().map(fn(local) { (u32(local.0), local.1) }).to_list()) }).to_list(),
+        types: known.types + in_order(mine.types),
+        globals: in_order(mine.globals),
+        fields: known.fields + fields,
+        ..known
+    }
+}
+
+// The module.
+
+/// The finished module, which ends with its names if `is_named`.
+pub fn Builder.finish(self, is_named: Bool) -> Result<Bytes, Str> {
+    if let Some((_, made)) = self.text_func {
+        let i = made - int(self.runtime.globals)
+        self.globals[i] = Global { init: value_code([.I32(self.text_at.len() + self.data_at.len()), .Array { code: 7, ty: self.rt_type("arr_str") }]), ..self.globals[i] }
+    }
+    // The component model calls it for room in memory.
+    self.export_func("cabi_realloc", self.rt("cabi_realloc"))
+    let types = self.all_types()?
+    let plain = int(self.runtime.types) + self.types.len()
+    let program = self.funcs.iter().map(fn(func) { if int(func.ty) >= PLAIN { Func { ty: u32(int(func.ty) - PLAIN + plain), ..func } } else { func } }).to_list()
+    var sections: List<Section> = []
+    for section in self.runtime.sections {
+        sections.push(match int(section.id) {
+            // Types, and imports.
+            1 => Section { count: section.count + u32(types.1), items: section.items + types.0, ..section },
+            2 if self.print is Print.Func(_) | Print.Nowhere => Section { count: 0, items: bytes(0), ..section },
+            _ => section,
+        })
+    }
+    Parts {
+        sections,
+        print: self.print,
+        funcs: self.runtime.funcs + program,
+        runtime_funcs: u32(self.runtime.funcs.len()),
+        imports: self.imports,
+        globals: self.globals,
+        exports: self.exports,
+        declared: self.declared.iter().map(u32).to_list().sort(),
+        segments: self.runtime.segments,
+        texts: if self.text_func is Some(_) { Some(self.texts) } else { None },
+        names: if is_named { Some(self.all_names()) } else { None },
+    }.module()
+}
+
+/// The program's types as items of their section, and how many those are.
+fn Builder.all_types(self) -> Result<(Bytes, Int), Str> {
+    let sink = Sink.new()
+    if self.types.len() > 0 {
+        sink.byte(0x4e)
+        sink.number(self.types.len())
+        for ty in self.types {
+            if ty.len() == 0 {
+                return Err("a type was never defined")
+            }
+            sink.add(ty)
+        }
+    }
+    for one in self.plain {
+        one.write(sink)
+    }
+    Ok((sink.finish().bytes, (if self.types.len() > 0 { 1 } else { 0 }) + self.plain.len()))
+}

@@ -1,0 +1,466 @@
+// Iters, compiled away: an `Iter` is never a value. Its function's code is compiled where a
+// loop uses it, and at each `yield` the loop's body, so a chain like
+// `xs.iter().map(f).filter(g).sum()` is one loop. A function that takes an Iter is compiled
+// into its caller too.
+//
+// An Iter is the call of the function that makes it (`IterCall`): its arguments are worked
+// out where the call is, as the interpreter does, and its code runs where the Iter is used.
+// The checker sees to it that each Iter is used once, where it is made (never stored), and
+// that the code that takes or makes one cannot suspend.
+//
+// While an Iter's code is compiled for a loop (`Expansion`), its names are its own: the code
+// around it (`Context`) is set aside, and put back for the loop's body at each `yield`.
+use @/compiler/Compiler
+use @/gen/{Binding, ClosureArg, Consumer, Context, Expansion, For, Gen, Inline, IterCall, Loop, NOTHING_PASSED, Passed}
+use @/ops/DROP
+use @/tree/{Expr, Function, Stmt}
+use @/types/{INT, Ty, WIDTHS, Width}
+use @/walk/yields
+
+/// The most calls of functions that take or make an Iter compiled one inside another: past
+/// it, they likely call themselves.
+let MOST_INSIDE = 64
+
+/// The function that a call calls, and its parameters' types there.
+record Called { def: Function, copy: For, params: List<Ty> }
+
+/// The Iter that `expr` is, working out the arguments of the call that makes it.
+pub fn Gen.iter_of(self, expr: Expr) -> Result<IterCall, Str> {
+    match (expr.runs(), expr.note.callee) {
+        (.Await(inner), _) => self.iter_of(inner),
+        (.Var(name) | .Argument(name), _) => match self.lookup(name.means) { Some(.Iter(call)) => Ok(call), _ => Err("{name.means} is not an Iter here") },
+        (.Method { base, args, .. }, Some(.Method(method))) => self.iter_call(expr, method, [base] + expr.all_args(args)),
+        (.Method { args, .. }, Some(.Static(f))) => self.iter_call(expr, f, expr.all_args(args)),
+        (.Method { .. }, _) => Err("a trait's method cannot make an Iter (not yet)"),
+        (.Call { callee, args }, None | Some(.Builtin)) => match callee.runs() {
+            .Var(name) | .Argument(name) => self.iter_call(expr, name.means, expr.all_args(args)),
+            _ => Err("this call cannot make an Iter"),
+        },
+        _ => Err("only a call makes an Iter"),
+    }
+}
+
+/// The call `expr` of the function `name`, which makes an Iter, with these arguments.
+fn Gen.iter_call(self, expr: Expr, name: Str, args: List<Expr>) -> Result<IterCall, Str> {
+    let Called { def, copy, params } = self.called(expr, name)?
+    let (bound, passed) = self.bind_args(args, params)?
+    Ok(IterCall { name, def, copy, args: bound, lends: self.is_lending(name, def, copy, bound), passed })
+}
+
+/// Whether the Iter that the function `name` makes only lends its items: they have a resource
+/// of a type that the caller chose, out of an argument that is lent too.
+fn Gen.is_lending(self, name: Str, def: Function, copy: For, args: List<Binding>) -> Bool {
+    let Some(global) = self.c.checker.known.globals.get(name) else { return false }
+    let .Fn { params, ret: .Iter { item, .. }, .. } = global.scheme.ty else { return false }
+    let made = (0..copy.types.len()).iter().filter(fn(i) { self.c.checker.is_affine(copy.types[i]) && item.has_param(i) }).to_list()
+    made.len() > 0 && params.iter().enumerate().any(fn(param) {
+        let (i, ty) = param
+        let is_lent = match args[i] { .Iter(call) => call.lends, _ => !(ty is .Fn { .. }) && !def.params[i].owned }
+        is_lent && made.iter().any(fn(n) { ty.has_param(n) })
+    })
+}
+
+/// What the user of `expr`, which is the Iter `call`, gives up after it: nothing, if it is a
+/// name for one that other code made.
+fn made_for(expr: Expr, call: IterCall) -> Passed {
+    let made = match expr.runs() { .Await(inner) => inner.runs(), kind => kind }
+    if (made is .Var(_) | .Argument(_)) { NOTHING_PASSED } else { call.passed }
+}
+
+/// The function `name`, as `expr` calls it.
+fn Gen.called(self, expr: Expr, name: Str) -> Result<Called, Str> {
+    let ty = self.concrete(expr.note.callee_type.ok_or("a call of {name} without a type")?)
+    let def = self.c.defs.fns.get(name).ok_or("{name} is not a function the compiler knows")?
+    let .Fn { params, .. } = ty else { return Err("{name} is not a function") }
+    let (types, effs) = self.c.arguments(name, ty)
+    Ok(Called { def, copy: For { types, effs }, params })
+}
+
+/// Work out the arguments, for parameters of these types, in order: how the code that they
+/// are passed to reaches each, and what that uses. It gives that up here if a later argument
+/// leaves (with `?`, say).
+fn Gen.bind_args(self, args: List<Expr>, params: List<Ty>) -> Result<(List<Binding>, Passed), Str> {
+    self.frames.push([])
+    let bound = self.bind_each(args, params)?
+    Ok((bound, self.take_passed()))
+}
+
+/// The same, with what they use in the innermost frame.
+fn Gen.bind_each(self, args: List<Expr>, params: List<Ty>) -> Result<List<Binding>, Str> {
+    var bound: List<Binding> = []
+    for (arg, ty) in args.iter().zip(params) {
+        if (ty is .Iter { .. }) {
+            let call = self.iter_of(arg)?
+            self.uses(made_for(arg, call))
+            bound.push(.Iter(call))
+            continue
+        }
+        var function: Option<Str> = None
+        match arg.runs() {
+            .Fn(def) => {
+                bound.push(self.closure_arg(arg, def)?)
+                continue
+            }
+            .Var(name) | .Argument(name) => match self.lookup(name.means) {
+                Some(.Closure(literal)) => {
+                    bound.push(.Closure(literal))
+                    continue
+                }
+                Some(.Function { name: known, value }) => {
+                    bound.push(.Function { name: known, value })
+                    continue
+                }
+                None if self.c.defs.fns.contains_key(name.means) && !self.c.globals.contains_key(name.means) => { function = Some(name.means) }
+                _ => {}
+            },
+            _ => {}
+        }
+        // The checker lets it have no resource for good.
+        self.expr(arg)?
+        let value = self.stash(self.val(ty))
+        self.lent.insert(value)
+        if arg.runs().is_place() {
+            self.lend(arg, at: value, ty, is_named: fn(_) { true })?
+        } else if self.c.checker.is_affine(ty) {
+            self.owns(value, ty)
+        }
+        bound.push(match function { Some(name) => .Function { name, value }, None => .Local(value) })
+    }
+    Ok(bound)
+}
+
+/// The function literal `expr` (`def`), passed to code compiled here.
+fn Gen.closure_arg(self, expr: Expr, def: Function) -> Result<Binding, Str> {
+    let ty = self.ty(expr)
+    self.closure(def, ty, is_named: false)?
+    let value = self.stash(self.val(ty))
+    var captured: List<(Str, Binding)> = []
+    for name in def.free_names() {
+        if let Some(binding) = self.lookup(name) {
+            captured.push((name, binding))
+        }
+    }
+    Ok(.Closure(ClosureArg { def, ty, value, captured, copy: self.context.copy }))
+}
+
+/// Code goes into a function's code compiled here: one too many inside another fails.
+fn Gen.go_inside(self, name: Str) -> Result<Nil, Str> {
+    self.inlined += 1
+    if self.inlined > MOST_INSIDE {
+        return Err("{name} takes or makes an Iter and calls itself, which cannot compile (not yet): pass it a function instead")
+    }
+    Ok(nil)
+}
+
+/// Compile `code` where names mean what `context` says. Its result is in a local, which this
+/// pushes: `context` says which.
+fn Gen.code_inside(self, context: Context, result: Int, code: sync fn() -> Result<Nil, Str>) -> Result<Nil, Str> {
+    let outer = replace(self.context, context)
+    code()?
+    self.emit(.LocalSet(result))
+    self.context = outer
+    self.close()
+    Ok(nil)
+}
+
+/// A call of the function literal `literal`: its code, compiled here.
+pub fn Gen.inline_closure(self, literal: ClosureArg, args: List<Expr>) -> Result<Nil, Str> {
+    self.go_inside("a function")?
+    let .Fn { params, ret, .. } = literal.ty else { return Err("not a function") }
+    // A function literal is lent what it is given: what was made just for that drops once it
+    // returns.
+    let passed = self.args(args, [])?
+    var scope: List<(Str, Binding)> = []
+    for (i, param) in literal.def.params.iter().enumerate().to_list().rev() {
+        let local = self.stash(self.val(params[i]))
+        self.lent.insert(local)
+        scope.push((param.name, .Local(local)))
+    }
+    let result = self.local(self.val(ret))
+    let end = self.open(.Block(None))
+    let inline = Inline { label: end, result: Some(result), frames: self.frames.len() }
+    self.code_inside(Context { scopes: [literal.captured, scope], loops: [], elses: [], copy: literal.copy, ret, inline: Some(inline) }, result, fn() { self.block(literal.def.body) })?
+    self.give_up(passed)?
+    self.emit(.LocalGet(result))
+    self.inlined -= 1
+    Ok(nil)
+}
+
+/// The scope of a function's parameters, bound to `args`.
+fn params_scope(def: Function, args: List<Binding>) -> List<(Str, Binding)> { def.params.iter().zip(args).map(fn(one) { (one.0.name, one.1) }).to_list() }
+
+/// `for name in items { body }`, over an Iter: its code, compiled here, with the body where
+/// it yields.
+pub fn Gen.for_iter(self, name: Str, is_boxed: Bool, items: Expr, item: Ty, body: List<Stmt>) -> Result<Nil, Str> {
+    let call = self.iter_of(items)?
+    self.open_frame(made_for(items, call))
+    let done = self.open(.Block(None))
+    self.expand(call, Consumer { name, is_boxed, item, body, is_lent: call.lends, done, frames: self.frames.len(), level: self.expansions.len(), list_of: None })?
+    self.close()
+    self.close_frame()?
+    self.emit(.I32(0))
+    Ok(nil)
+}
+
+/// Compile the code of the Iter `iter` for `consumer`.
+fn Gen.expand(self, iter: IterCall, consumer: Consumer) -> Result<Nil, Str> {
+    let (call, loop) = match self.chunks_at_once(iter) {
+        Some((chunks, width)) => (chunks, Consumer { list_of: Some(width), ..consumer }),
+        None => (iter, consumer),
+    }
+    self.go_inside(call.name)?
+    let body = call.def.body
+    self.begin_expansion(loop.body)
+    let end = self.open(.Block(None))
+    let inline = Inline { label: end, result: None, frames: self.frames.len() }
+    let outer = replace(self.context, Context { scopes: [params_scope(call.def, call.args)], loops: [], elses: [], copy: call.copy, ret: .Nil, inline: Some(inline) })
+    self.expansions.push(Expansion { consumer: loop, outer })
+    if yields(body) {
+        self.block(body)?
+        self.emit(DROP)
+    } else {
+        self.hand_on(body)?
+    }
+    let around = self.expansions.pop()
+    self.context = around.outer
+    self.end_expansion()
+    // Its code handed on an Iter: that one's code, for the same loop.
+    if let Some((inner, made)) = take(self.handed_on) {
+        self.open_frame(made)
+        self.expand(inner, loop)?
+        self.close_frame()?
+    }
+    self.close()
+    self.inlined -= 1
+    Ok(nil)
+}
+
+/// The code of a function making an Iter without yielding: its last line is the Iter that it
+/// hands on, which `expand` then compiles for the same loop, with the code around this one in
+/// place.
+fn Gen.hand_on(self, body: List<Stmt>) -> Result<Nil, Str> {
+    let Some(Stmt { kind: .Expr(made), .. }) = body.last() else { return Err("a function making an Iter without yielding ends with the Iter it hands on") }
+    self.framed(fn() {
+        self.resumable(sites: false, None, fn() { self.block_start(body) })?
+        for stmt in body.iter().take(body.len() - 1) {
+            self.stmt(stmt.kind)?
+            self.emit(DROP)
+        }
+        let inner = self.iter_of(made)?
+        self.handed_on = Some((inner, made_for(made, inner)))
+        Ok(nil)
+    })
+}
+
+/// `yield value`: the loop's body, with its variable the value, in the loop's own code (its
+/// names, its `break` and `continue`).
+pub fn Gen.yield_item(self, value: Expr) -> Result<Nil, Str> {
+    if self.expansions.len() == 0 {
+        return Err("yield outside an Iter's code")
+    }
+    let Expansion { consumer, outer } = self.expansions.pop()
+    let ty = self.ty(value)
+    self.take(value)?
+    var item = self.stash(self.val(ty))
+    if let Some(width) = consumer.list_of {
+        let chunk = self.local(self.val(.List(.Integer(width))))
+        let given = item
+        // As the loop's body resumes, it has its list.
+        self.resumable(sites: false, None, fn() {
+            self.emit(.LocalGet(given))
+            self.list_at_once(Source { of: ty, item: .U8, to: Some(width) })?
+            self.emit(.LocalSet(chunk))
+            Ok(nil)
+        })?
+        item = chunk
+    }
+    let inner = replace(self.context, outer)
+    let consumed = self.enter_consumer(consumer.level)
+    let others = self.expansions.iter().skip(consumer.level).to_list()
+    self.expansions = self.expansions.iter().take(consumer.level).to_list()
+    let next = self.open(.Block(None))
+    self.context.loops.push(Loop { done: consumer.done, next, outside: consumer.frames, round: self.frames.len() })
+    // The round owns its item, unless it moves it on, or is lent it.
+    self.framed(fn() {
+        // As it resumes, the round under way has its item, or moved it on.
+        self.resumable(sites: false, None, fn() {
+            self.emit(.LocalGet(item))
+            let is_lending = replace(self.matching.lending, consumer.is_lent)
+            self.bind_value(consumer.name, consumer.is_boxed, consumer.item)
+            self.matching.lending = is_lending
+            Ok(nil)
+        })?
+        self.discarded_block(consumer.body)
+    })?
+    let _ = self.context.loops.pop()
+    self.close()
+    for other in others {
+        self.expansions.push(other)
+    }
+    self.leave_consumer(consumed)
+    self.expansions.push(Expansion { consumer, outer: replace(self.context, inner) })
+    self.emit(.I32(0))
+    Ok(nil)
+}
+
+/// The call `expr` of the function `name`, which takes or makes an Iter: its code, compiled
+/// here.
+pub fn Gen.inline_call(self, expr: Expr, name: Str, args: List<Expr>) -> Result<Nil, Str> {
+    let ret = self.ty(expr)
+    // A call making an Iter is compiled where the Iter is used: here, only its arguments.
+    if (ret is .Iter { .. }) {
+        let _ = self.iter_of(expr)?
+        self.emit(.I32(0))
+        return Ok(nil)
+    }
+    let Called { def, copy, params } = self.called(expr, name)?
+    let (bound, passed) = self.bind_args(args, params)?
+    let result = self.local(self.val(ret))
+    self.open_frame(passed)
+    if self.count_at_once(name, bound)? || self.collect_at_once(name, bound)? {
+        self.emit(.LocalSet(result))
+        self.close_frame()?
+        self.emit(.LocalGet(result))
+        return Ok(nil)
+    }
+    self.go_inside(name)?
+    let end = self.open(.Block(None))
+    let inline = Inline { label: end, result: Some(result), frames: self.frames.len() }
+    self.called_here(name, def, params, Context { scopes: [params_scope(def, bound)], loops: [], elses: [], copy, ret, inline: Some(inline) }, result)?
+    self.close_frame()?
+    self.emit(.LocalGet(result))
+    self.inlined -= 1
+    Ok(nil)
+}
+
+/// The code of the function `name` in its `context`, which leaves what it gives in `result`.
+fn Gen.called_here(self, name: Str, def: Function, params: List<Ty>, context: Context, result: Int) -> Result<Nil, Str> {
+    self.code_inside(context, result, fn() {
+        let place = self.begin_inlined()
+        if self.c.defs.keepers.contains(name) { self.keeping(def.body, params[0])? } else { self.block(def.body)? }
+        self.end_inlined(place)
+        Ok(nil)
+    })
+}
+
+// Iters of all the items of a list, a string or Bytes, without a loop.
+
+/// Integers walked in order: those of a list or Bytes.
+record Source {
+    /// The type of what holds them.
+    of: Ty,
+    item: Width,
+    /// What `map` makes each of them, if it does: a type that holds them all.
+    to: Option<Width>,
+}
+
+/// `count` of the items of a list, a range, a string or Bytes, as their length: nothing else
+/// happens as they are walked, so it is the same. Whether it was one.
+fn Gen.count_at_once(self, name: Str, bound: List<Binding>) -> Result<Bool, Str> {
+    if name != "Iter.count" || !self.c.defs.prelude.contains(name) {
+        return Ok(false)
+    }
+    let Some(.Iter(call)) = bound.first() else { return Ok(false) }
+    let Some(source) = self.c.walked_by(call) else { return Ok(false) }
+    self.get(call.args[0])
+    self.run_builtin(if source is .Str { "char_len" } else { "len" }, [source], INT)?
+    Ok(true)
+}
+
+/// `to_list` of the integers of a list or Bytes, or of all of them made bigger
+/// (`bytes.iter().map(u32)`): the whole array at once. Whether it was one.
+fn Gen.collect_at_once(self, name: Str, bound: List<Binding>) -> Result<Bool, Str> {
+    if name != "Iter.to_list" || !self.c.defs.prelude.contains(name) {
+        return Ok(false)
+    }
+    let Some(.Iter(call)) = bound.first() else { return Ok(false) }
+    let Some((binding, source)) = self.c.widened(call) else { return Ok(false) }
+    self.get(binding)
+    self.list_at_once(source)?
+    Ok(true)
+}
+
+/// If `call` is `chunks` of the integers of Bytes, or of all of them made bigger: the call of
+/// `Bytes.chunks` whose items, as lists of the integers given, are the same.
+fn Gen.chunks_at_once(self, call: IterCall) -> Option<(IterCall, Width)> {
+    let prelude = self.c.defs.prelude
+    if call.name != "Iter.chunks" || !prelude.contains("Iter.chunks") || !prelude.contains("Bytes.chunks") {
+        return None
+    }
+    let .Iter(items) = call.args[0] else { return None }
+    let (binding, source) = self.c.widened(items)?
+    if source.of != .Bytes {
+        return None
+    }
+    let chunks = IterCall { name: "Bytes.chunks", def: self.c.defs.fns["Bytes.chunks"], copy: For { types: [], effs: [] }, args: [binding, call.args[1]], lends: false, passed: NOTHING_PASSED }
+    Some((chunks, source.to.unwrap_or(source.item)))
+}
+
+/// The integers of the list or Bytes on the stack, as `source` has them, in a new list.
+fn Gen.list_at_once(self, source: Source) -> Result<Nil, Str> {
+    let from = source.item
+    let to = source.to.unwrap_or(from)
+    if to == from {
+        return self.run_builtin("list", [source.of], .List(.Integer(from)))
+    }
+    let given = match source.of { .Bytes => self.c.m.rt_type("buf"), ty => self.c.list_parts(ty)?.0 }
+    let (list_ty, _, _) = self.c.list_parts(.List(.Integer(to)))?
+    let items = self.scratch_local(.Ref(given), 0)
+    self.emit(.LocalSet(items))
+    // The length twice: the new list's, and how many to widen.
+    for field in [0, 1, 0] {
+        self.get_field(local: items, ty: given, field)
+    }
+    self.run("widen_{if from.signed() { "s" } else { "u" }}{from.bits()}_{to.bits()}")
+    self.new_list(list_ty)
+    Ok(nil)
+}
+
+/// What `call` walks from end to end, if it is the prelude's Iter of all the items of a list,
+/// a range, a string or Bytes: the type of its one argument.
+fn Compiler.walked_by(self, call: IterCall) -> Option<Ty> {
+    if !self.defs.prelude.contains(call.name) {
+        return None
+    }
+    match call.name {
+        "List.iter" => call.copy.types.first().map(fn(item) { Ty.List(item) }),
+        "Range.iter" => Some(.Range),
+        "Str.chars" => Some(.Str),
+        "Bytes.iter" => Some(.Bytes),
+        _ => None,
+    }
+}
+
+/// If `call` walks all the integers of a list or Bytes, each perhaps made a bigger one by
+/// `map(u32)` or the like: what it walks, and how. A conversion that can fail does so at its
+/// item, so it is not one.
+fn Compiler.widened(self, call: IterCall) -> Option<(Binding, Source)> {
+    if call.name == "Iter.map" {
+        if let (.Iter(inner), .Closure(literal)) = (call.args[0], call.args[1]) {
+            let to = literal.converts_to()?
+            let (binding, source) = self.widened(inner)?
+            let from = source.to.unwrap_or(source.item)
+            if !self.defs.prelude.contains("Iter.map") || from.min().is_less(to.min()) || to.max().is_less(from.max()) {
+                return None
+            }
+            return Some((binding, Source { to: Some(to), ..source }))
+        }
+    }
+    let of = self.walked_by(call)?
+    let item = match of { .Bytes => Width.U8, .List(.Integer(width)) => width, _ => return None }
+    Some((call.args.first()?, Source { of, item, to: None }))
+}
+
+/// The integers that the function converts its argument to, if that is all that it does:
+/// `u32` as a function, or `fn(x) { u32(x) }`.
+fn ClosureArg.converts_to(self) -> Option<Width> {
+    let (Some(param), Some(Stmt { kind: .Expr(value), .. })) = (self.def.params.first(), self.def.body.first()) else { return None }
+    let .Call { callee, args } = value.runs() else { return None }
+    let (.Var(name) | .Argument(name), Some(arg)) = (callee.runs(), args.first()) else { return None }
+    let is_param = match arg.value.runs() { .Var(given) | .Argument(given) => given.means == param.name, _ => false }
+    let is_all = self.def.params.len() == 1 && self.def.body.len() == 1 && args.len() == 1
+    if !is_all || !is_param || name.means == param.name || self.captured.iter().any(fn(one) { one.0 == name.means }) {
+        return None
+    }
+    WIDTHS.iter().find(fn(width) { width.conversion() == name.means })
+}

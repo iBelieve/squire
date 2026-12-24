@@ -1,0 +1,358 @@
+// Calls of small functions, compiled in place: `self.peek(0)` is the code of `peek`, not a
+// call. A lexer looks at the next byte, and asks what kind it is, for every byte: a call costs
+// more than either. Cranelift could do this too, but it looks at every call and takes about
+// three times as long; the compiler knows which functions are small.
+//
+// A function goes into its callers if its code is small (`LIMIT`, by `Size`) and has no loop
+// (whose time dwarfs the call's), makes no function, handles no resource (what a call replaced
+// drops as it returns) and cannot suspend. What it does is the same as when called: its
+// arguments are worked out first, in order, and its names are its own.
+//
+// One argument can wait: text, as in `ports.get(name).ok_or("no port for {name}")`, is made
+// only where the function's code uses it. Most of the time it does not, and making it costs
+// far more than the rest. Nobody can tell, as making it changes nothing and cannot fail
+// (`Gen.can_wait`; a string that is too long can, which is then an error only if it is used),
+// and the code does nothing before it that could change what it says (`Quiet`).
+//
+// Text for a parameter used in one place, as in `out.push("{a}, {b}")`, is handed over as its
+// parts, so that `push_str` can add each of them with no string made of them first
+// (joining.sq).
+use @/compiler/Compiler
+use @/gen/{Binding, Context, For, Gen, Inline}
+use @/joining/Joined
+use @/tree/{Arg, Expr, ExprKind, Function, Pattern, Stmt, StmtKind}
+use @/types/{Ty, WIDTHS}
+
+/// The biggest function compiled in place, by `Size`. What it calls is too, as long as they
+/// fit in this together. This much takes in a check of what kind a character is, or a read
+/// with a check for the end; twice as much makes neither a lexer faster nor programs bigger.
+let LIMIT = 24
+
+/// How much code a call is, with an operator as 1 and a name or a number as nothing.
+let CALL = 3
+
+/// How much code making an object is.
+let MAKE = 8
+
+/// A function small enough to compile in place.
+pub record Small {
+    /// About how much code it is.
+    size: Int,
+    /// Whether it leaves before its end (`return` or `?`).
+    leaves: Bool,
+    /// The types of its expressions: a generic function's depend on the copy.
+    types: List<Ty>,
+    /// Whether its last parameter can be made late: it is used in one place, and the code
+    /// only looks at values until then.
+    late: Bool,
+    /// Whether each parameter is used in one place at most.
+    once: List<Bool>,
+    /// Whether the first thing that it does is hand its parameters to a call, as `push` does:
+    /// nothing can be seen before that.
+    direct: List<Bool>,
+}
+
+/// The function `name`, in this copy, if calls of it here are compiled in place.
+pub fn Gen.small(self, name: Str, copy: For) -> Option<Small> {
+    let small = self.c.small_function(name)?
+    if small.size > self.inlining.left.unwrap_or(LIMIT) || self.inlining.names.contains(name) {
+        return None
+    }
+    let .Fn { params, eff, .. } = self.c.type_of(name, copy.types, copy.effs) else { return None }
+    let types = self.c.body_types(name, copy.types)
+    let is_plain = fn(ty: Ty) { !(ty is .Iter { .. }) && !self.c.checker.is_affine(ty) }
+    if eff is .Suspends || !params.iter().all(is_plain) || !small.types.iter().all(fn(ty) { is_plain(ty.concrete(types, effs: copy.effs)) }) {
+        return None
+    }
+    Some(small)
+}
+
+/// The function `name`, if it is small and holds nothing that keeps it a call.
+fn Compiler.small_function(self, name: Str) -> Option<Small> {
+    if let Some(known) = self.small.get(name) {
+        return known
+    }
+    let small = self.sized(name, self.defs.fns[name])
+    self.small[name] = small
+    small
+}
+
+fn Compiler.sized(self, name: Str, def: Function) -> Option<Small> {
+    if self.defs.keepers.contains(name) {
+        return None
+    }
+    let size = Size { c: self, size: 0, leaves: false, types: [] }
+    if !size.block(def.body) {
+        return None
+    }
+    let quiet = Quiet { name: match def.params.last() { Some(param) => param.name, None => "" }, uses: 0 }
+    let is_quiet = quiet.block(def.body)
+    Some(Small {
+        size: size.size,
+        leaves: size.leaves,
+        types: list(size.types),
+        late: is_quiet && quiet.uses == 1,
+        once: def.params.iter().map(fn(param) { def.body.iter().map(fn(stmt) { stmt.uses(param.name, into_functions: true) }).sum() <= 1 }).to_list(),
+        direct: def.params.iter().map(fn(param) { def.hands_on(param.name) }).to_list(),
+    })
+}
+
+/// A call of the function `name` with `args` (its object first), as its code.
+pub fn Gen.call_small(self, name: Str, small: Small, copy: For, args: List<Expr>) -> Result<Nil, Str> {
+    let def = self.c.defs.fns[name]
+    let (_, ret) = self.c.signature(name, copy.types)?
+    // The arguments: a number stays one in the function's code.
+    var scope: List<(Str, Binding)> = []
+    let kept = Joined.new()
+    for (i, arg) in args.iter().enumerate() {
+        scope.push((def.params[i].name, self.small_argument(small, i, args, arg, kept)?))
+    }
+    let val = self.val(ret)
+    // As the caller resumes, all of it ran before.
+    self.resumable(sites: false, Some(val), fn() {
+        let inlining = self.inlining
+        let left = inlining.left
+        inlining.left = Some(left.unwrap_or(LIMIT) - small.size)
+        let used = replace(inlining.used, take(kept.locals))
+        inlining.names.push(name)
+        var leaving: Option<Inline> = None
+        let result = if small.leaves { self.local(val) } else { 0 }
+        if small.leaves {
+            leaving = Some(Inline { label: self.open(.Block(None)), result: Some(result), frames: self.frames.len() })
+        }
+        let types = self.c.body_types(name, copy.types)
+        let outer = replace(self.context, Context { scopes: [list(scope)], loops: [], elses: [], copy: For { types, effs: copy.effs }, ret, inline: leaving })
+        let place = self.begin_inlined()
+        self.block(def.body)?
+        self.end_inlined(place)
+        self.context = outer
+        if small.leaves {
+            self.emit(.LocalSet(result))
+            self.close()
+            self.emit(.LocalGet(result))
+        }
+        let _ = inlining.names.pop()
+        inlining.left = left
+        self.free_locals(replace(inlining.used, list(used)))
+        Ok(nil)
+    })
+}
+
+/// How the code of `small` reaches `arg`, argument `i` of `args`.
+fn Gen.small_argument(self, small: Small, i: Int, args: List<Expr>, arg: Expr, kept: Joined) -> Result<Binding, Str> {
+    if small.late && i + 1 == args.len() && self.can_wait(arg) {
+        let start = self.code.len()
+        // Its locals are its own until the function's code, where it goes, is done.
+        let free = take(self.inlining.free)
+        self.expr(arg)?
+        for (_, local) in replace(self.inlining.free, list(free)) {
+            kept.locals.push(local)
+        }
+        let code = self.code.slice(start, end: self.code.len())
+        while self.code.len() > start {
+            let _ = self.code.pop()
+        }
+        return Ok(.Late(code))
+    }
+    if small.once[i] {
+        if let Some(parts) = self.text_parts(arg, kept)? {
+            if !small.direct[i] || !args.iter().skip(i + 1).all(fn(later) { self.is_quiet(later) }) {
+                self.check_length(parts)?
+            }
+            return Ok(.Text(parts))
+        }
+    }
+    self.expr(arg)?
+    Ok(self.hold(self.val(self.ty(arg)), kept))
+}
+
+/// Whether `expr` is text that can as well be made later, or never: its parts are names,
+/// fields and lengths, which cannot fail.
+pub fn Gen.can_wait(self, expr: Expr) -> Bool {
+    match expr.runs() {
+        .Str(_) => true,
+        .Interp(pieces) => pieces.iter().all(fn(piece) { match piece { .Text(_) => true, .Code(code) => self.is_quiet(code) } }),
+        _ => false,
+    }
+}
+
+/// Whether `expr` only reads what is there for sure.
+pub fn Gen.only_reads(self, expr: Expr) -> Bool {
+    match expr.runs() {
+        .Str(_) | .Int(_) | .Bool(_) | .Char(_) | .Float(_) => true,
+        // A global may have no value yet.
+        .Var(name) | .Argument(name) => self.lookup(name.means) is Some(_) || self.c.consts.contains_key(name.means),
+        .Field { base, .. } => self.only_reads(base),
+        .Method { base, name: "len" | "byte_len" | "char_len", args } => expr.note.callee is None | Some(.Builtin) && args.len() == 0 && self.only_reads(base),
+        _ => false,
+    }
+}
+
+/// Adds up how much code a function is. Each of its functions says whether that is still a
+/// little.
+class Size {
+    c: Compiler,
+    var size: Int,
+    var leaves: Bool,
+    var types: List<Ty>,
+}
+
+fn Size.add(self, n: Int) -> Bool {
+    self.size += n
+    self.size <= LIMIT
+}
+
+fn Size.block(self, body: List<Stmt>) -> Bool { body.iter().all(fn(stmt) { self.stmt(stmt.kind) }) }
+
+fn Size.stmt(self, kind: StmtKind) -> Bool {
+    match kind {
+        .Let { value, .. } | .Expr(value) => self.expr(value),
+        .Unpack { pattern, value } => self.pattern(pattern) && self.expr(value),
+        .LetElse { pattern, value, otherwise, .. } => self.pattern(pattern) && self.expr(value) && self.block(otherwise),
+        .Assign { target, op, value } => self.add(if op is Some(_) { 2 } else { 1 }) && self.target(target.runs()) && self.expr(value),
+        .Return(value) => {
+            self.leaves = true
+            self.add(1) && match value { Some(given) => self.expr(given), None => true }
+        }
+        // One that cannot fail is no code.
+        .Contract(claim) => claim.condition.note.is_proved,
+        .ToElse => true,
+        _ => false,
+    }
+}
+
+fn Size.target(self, target: ExprKind) -> Bool {
+    match target {
+        .Index { base, index } => self.add(CALL) && self.expr(base) && self.expr(index),
+        .Field { base, .. } => self.expr(base),
+        _ => true,
+    }
+}
+
+fn Size.all(self, exprs: List<Expr>) -> Bool { exprs.iter().all(fn(expr) { self.expr(expr) }) }
+
+fn Size.optional(self, expr: Option<Expr>) -> Bool { match expr { Some(given) => self.expr(given), None => true } }
+
+fn Size.expr(self, expr: Expr) -> Bool {
+    if let Some(ty) = expr.note.ty {
+        self.types.push(ty)
+    }
+    let kind = expr.runs()
+    match kind {
+        .Nil | .Bool(_) | .Int(_) | .Float(_) | .Char(_) | .Var(_) | .Argument(_) | .Case(_) => true,
+        .Str(_) | .Available(_) => self.add(CALL),
+        .Await(inner) => self.expr(inner),
+        .Not(inner) | .Negative(inner) | .Field { base: inner, .. } => self.add(1) && self.expr(inner),
+        .Try(inner) => {
+            self.leaves = true
+            self.add(MAKE) && self.expr(inner)
+        }
+        .Binary { op, left, right } => self.add(if op is .To { MAKE } else { 1 }) && self.expr(left) && self.expr(right),
+        .Index { base, index } => self.add(CALL) && self.expr(base) && self.expr(index),
+        .Call { callee, args } => self.call(expr, callee, args),
+        .Method { base, args, .. } => self.add(CALL) && self.expr(base) && self.all(expr.all_args(args)),
+        .List(items) | .Tuple(items) => self.add(MAKE + items.len()) && self.all(items),
+        // A `return` in a Body only ends that.
+        .Block(body) | .Body(body) => self.block(body),
+        .If { cond, then, otherwise } => self.add(1) && self.expr(cond) && self.block(then) && self.optional(otherwise),
+        .IfAll { all, otherwise } => self.expr(all) && self.expr(otherwise),
+        .Match { subject, arms, .. } => self.expr(subject) && arms.iter().all(fn(arm) { self.pattern(arm.pattern) && self.optional(arm.guard) && self.expr(arm.body) }),
+        .Record { fields, base, .. } => {
+            // The fields left out are code here too.
+            let defaults = match expr.note.filled { Some(filled) => filled.defaults, None => [] }
+            self.add(MAKE + fields.len() + defaults.len()) && self.all(defaults.iter().map(fn(one) { one.1 }).to_list()) && self.all(fields.iter().map(fn(one) { one.value }).to_list()) && self.optional(base)
+        }
+        // It only ends by failing, so there is no loop to speak of.
+        .While { cond, body } => cond.runs() is .Bool(true) && only_fails(body) && self.block(body),
+        _ => false,
+    }
+}
+
+fn Size.call(self, expr: Expr, callee: Expr, args: List<Arg>) -> Bool {
+    let first = args.first().map(fn(arg) { arg.value.runs() })
+    match callee.runs() {
+        // `u8('a')`: a number.
+        .Var(name) | .Argument(name) if args.len() == 1 && first is Some(.Int(_) | .Char(_)) && WIDTHS.iter().any(fn(width) { width.conversion() == name.means }) => true,
+        // Its message is code for when it fails: next to nothing where the function is called,
+        // but it has to go somewhere.
+        .Var(name) | .Argument(name) if name.means == "assert" && args.len() > 1 && (args[1].value.runs() is .Interp(_)) => self.add(CALL) && self.expr(args[0].value) && self.message(args[1].value.runs()),
+        _ => self.add(CALL) && self.expr(callee) && self.all(expr.all_args(args)),
+    }
+}
+
+fn Size.message(self, why: ExprKind) -> Bool {
+    let .Interp(pieces) = why else { return false }
+    pieces.iter().all(fn(piece) { match piece { .Text(_) => self.add(1), .Code(code) => self.add(CALL) && self.expr(code) } })
+}
+
+fn Size.pattern(self, pattern: Pattern) -> Bool {
+    match pattern {
+        .Any | .Bind(_) => true,
+        .Tuple(parts) => self.add(parts.len()) && parts.iter().all(fn(part) { self.pattern(part) }),
+        .Fields { fields, .. } => self.add(fields.len()) && fields.iter().all(fn(one) { self.pattern(one.pattern) }),
+        .Case { inner, .. } => self.add(2) && match inner { Some(part) => self.pattern(part), None => true },
+        .Or(either) => either.iter().all(fn(one) { self.pattern(one) }),
+        _ => self.add(2),
+    }
+}
+
+/// Whether the first thing that the function does is call something with its parameter `name`,
+/// and other parameters and their fields.
+fn Function.hands_on(self, name: Str) -> Bool {
+    let Some(Stmt { kind: .Expr(first), .. }) = self.body.first() else { return false }
+    let args = match first.runs() {
+        .Method { base, args, .. } => [base] + first.all_args(args),
+        .Call { args, .. } => first.all_args(args),
+        _ => return false,
+    }
+    args.iter().all(fn(arg) { self.is_own(arg) }) && args.iter().any(fn(arg) { match arg.runs() { .Var(given) | .Argument(given) => given.means == name, _ => false } })
+}
+
+/// Whether `expr` is one of the function's parameters, or a field of one: reading a global can
+/// fail, or run code.
+fn Function.is_own(self, expr: Expr) -> Bool {
+    match expr.runs() {
+        .Var(name) | .Argument(name) => self.params.iter().any(fn(param) { param.name == name.means }),
+        .Field { base, .. } => self.is_own(base),
+        _ => false,
+    }
+}
+
+/// Whether the code is just `assert(false, why)`: in a `while true`, code that fails where a
+/// value of any type goes.
+fn only_fails(body: List<Stmt>) -> Bool {
+    let Some(Stmt { kind: .Expr(call), .. }) = body.first() else { return false }
+    let .Call { callee, args } = call.runs() else { return false }
+    body.len() == 1 && callee.is_assert() && args.len() > 0 && args[0].value.runs() is .Bool(false)
+}
+
+fn Expr.is_assert(self) -> Bool { match self.runs() { .Var(name) | .Argument(name) => name.means == "assert", _ => false } }
+
+/// Looks for the uses of the parameter `name` in code that changes nothing and calls nothing,
+/// but for an `assert`.
+class Quiet { name: Str, var uses: Int }
+
+fn Quiet.block(self, body: List<Stmt>) -> Bool {
+    body.iter().all(fn(stmt) { match stmt.kind { .Expr(value) | .Return(Some(value)) => self.expr(value), .Return(None) => true, _ => false } })
+}
+
+fn Quiet.expr(self, expr: Expr) -> Bool {
+    match expr.runs() {
+        .Var(name) | .Argument(name) => {
+            if name.means == self.name {
+                self.uses += 1
+            }
+            true
+        }
+        .Nil | .Bool(_) | .Int(_) | .Float(_) | .Char(_) | .Str(_) | .Case(_) => true,
+        .Field { base: inner, .. } | .Not(inner) | .Negative(inner) => self.expr(inner),
+        .Binary { op, left, right } => !(op is .To) && self.expr(left) && self.expr(right),
+        .Interp(pieces) => pieces.iter().all(fn(piece) { match piece { .Text(_) => true, .Code(code) => self.expr(code) } }),
+        .Call { callee, args } => (callee.runs() is .Case(_) || callee.is_assert()) && expr.all_args(args).iter().all(fn(arg) { self.expr(arg) }),
+        .Block(body) => self.block(body),
+        .If { cond, then, otherwise } => self.expr(cond) && self.block(then) && match otherwise { Some(other) => self.expr(other), None => true },
+        .Match { subject, arms, .. } => self.expr(subject) && arms.iter().all(fn(arm) { match arm.guard { Some(guard) => self.expr(guard), None => true } && self.expr(arm.body) }),
+        .While { body, .. } => only_fails(body) && self.block(body),
+        _ => false,
+    }
+}

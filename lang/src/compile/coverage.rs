@@ -1,46 +1,351 @@
-//! What the compiler compiled, for the test that the shared test programs
-//! (`lang/programs`) cover the whole language: every form of syntax, and
+//! What a program uses of the language, for the test that the shared test
+//! programs (`lang/programs`) cover all of it: every form of syntax, and
 //! every operator and built-in with every kind of type the checker lets
 //! it take. Those programs run through the interpreter and the compiler
 //! both, so a feature one of them lacks fails the tests.
 //!
-//! The compiler notes each thing it compiles here; outside tests that
-//! does nothing.
+//! [`Uses`] goes through a checked program's code from its top level: each
+//! function it calls, once for each set of type arguments, as the code
+//! generator does.
 
-use crate::ast::{Args, Callee, Expr, Form, Pattern, Piece, StmtKind, Target};
-use crate::check::{Body, Checker};
+use crate::ast::{
+    Args, At, BinOp, Block, Callee, Expr, FnDef, Form, Holds, Node, Pattern, Piece, Seen, StmtKind, Target,
+    UnOp, walk, walk_expr, walk_stmt,
+};
+use crate::check::{Body, Checker, replace_params, type_key};
 use crate::types::Ty;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
-#[cfg(test)]
-thread_local! {
-    static SEEN: std::cell::RefCell<Option<std::collections::BTreeSet<String>>> =
-        const { std::cell::RefCell::new(None) };
+/// What programs use, as the test names it: `binary + Int Int`, `expr if`.
+#[derive(Default)]
+pub struct Uses {
+    pub seen: BTreeSet<String>,
 }
 
-/// Note that the compiler compiled `what`, if a test is watching.
-#[cfg(test)]
-pub fn note(what: impl FnOnce() -> String) {
-    SEEN.with(|seen| {
-        if let Some(seen) = &mut *seen.borrow_mut() {
-            seen.insert(what());
+impl Uses {
+    /// Add what the last of `blocks` uses, which are all of a program's.
+    pub fn program(&mut self, checker: &Checker, blocks: &[&Block]) {
+        let proved = super::Proved::new(checker, blocks, None);
+        let mut code = Code {
+            checker,
+            fns: &proved.fns,
+            types: Vec::new(),
+            seen: &mut self.seen,
+            next: Vec::new(),
+        };
+        let program = blocks.last().expect("the program");
+        code.top_level(program);
+        // A trait's own code of a method, which a type without one gets: its
+        // body's first type parameter is the type.
+        let all = || blocks.iter().flat_map(|block| &block.stmts).map(|it| &it.kind);
+        let trait_of = |def: &Rc<FnDef>| {
+            all().find_map(|it| match it {
+                StmtKind::Trait(it) if it.methods.iter().any(|m| Rc::ptr_eq(&m.def, def)) => Some(&it.name),
+                _ => None,
+            })
+        };
+        let impl_of = |name: &str, of: &Rc<str>| {
+            all().find_map(|it| match it {
+                StmtKind::Impl(it) if it.trait_name == *of && name.split('.').next() == Some(&it.target) => {
+                    Some(it)
+                }
+                _ => None,
+            })
+        };
+        let mut done = HashSet::new();
+        while let Some((name, args)) = code.next.pop() {
+            if done.insert((name.clone(), args.clone())) {
+                let def = &proved.fns[&name];
+                code.types = match trait_of(def).and_then(|of| impl_of(&name, of)) {
+                    Some(it) => {
+                        let (own, rest) = args.split_at(it.generics.len());
+                        let target = replace_params(&checker.impl_target(it), own);
+                        [&[target][..], rest].concat()
+                    }
+                    None => args,
+                };
+                code.block(&def.body);
+            }
         }
-    });
+    }
 }
 
-#[cfg(not(test))]
-#[inline(always)]
-pub fn note(_: impl FnOnce() -> String) {}
-
-/// Watch what the compiler compiles (on this thread) from now on.
-#[cfg(test)]
-pub fn watch() {
-    SEEN.with(|seen| *seen.borrow_mut() = Some(Default::default()));
+/// The code of one function, with its type arguments.
+struct Code<'a> {
+    checker: &'a Checker,
+    fns: &'a HashMap<Rc<str>, Rc<FnDef>>,
+    types: Vec<Ty>,
+    seen: &'a mut BTreeSet<String>,
+    /// The functions that code calls, with their type arguments.
+    next: Vec<(Rc<str>, Vec<Ty>)>,
 }
 
-/// What it compiled since [`watch`].
-#[cfg(test)]
-pub fn seen() -> std::collections::BTreeSet<String> {
-    SEEN.with(|seen| seen.borrow_mut().take().unwrap_or_default())
+impl Code<'_> {
+    fn note(&mut self, what: impl Into<String>) {
+        self.seen.insert(what.into());
+    }
+
+    fn concrete(&self, ty: &Ty) -> Ty {
+        self.checker.plain(&replace_params(ty, &self.types))
+    }
+
+    fn ty(&self, e: &At<Expr>) -> Ty {
+        self.concrete(e.ty())
+    }
+
+    fn kind(&self, e: &At<Expr>) -> String {
+        kind(self.checker, &self.ty(e))
+    }
+
+    fn block(&mut self, block: &Block) {
+        walk(block, true, &mut |node, seen| self.node(node, seen));
+    }
+
+    /// The code that runs as the program starts. A function's is looked at where
+    /// it is called.
+    fn top_level(&mut self, block: &Block) {
+        for it in &block.stmts {
+            match &it.kind {
+                // The build runs it.
+                StmtKind::Let(..) if it.comptime => self.note("stmt const"),
+                _ if it.comptime => self.note("stmt comptime assert"),
+                StmtKind::Fn(_) | StmtKind::Impl(_) | StmtKind::Trait(_) => self.stmt(&it.kind),
+                _ => walk_stmt(it, true, &mut |node, seen| self.node(node, seen)),
+            }
+        }
+    }
+
+    fn node(&mut self, node: Node, seen: Seen) {
+        match node {
+            Node::Stmt(kind) => self.stmt(kind),
+            Node::Expr(e) => self.expr(e, seen),
+        }
+    }
+
+    fn stmt(&mut self, it: &StmtKind) {
+        self.note(stmt(it));
+        match it {
+            StmtKind::Unpack(pattern, value) => self.pattern(pattern, &self.ty(value)),
+            StmtKind::LetElse(pattern, value, _) => self.pattern(&pattern.node, &self.ty(value)),
+            StmtKind::Assign(target, op, value) => {
+                if let Target::Index(list, _) = target {
+                    self.note(format!("index= {}", self.kind(list)));
+                }
+                if let Some(op) = op {
+                    // The place has the type of what it is set to, but for a shift.
+                    self.note(format!("binary {op} {0} {0}", self.kind(value)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn expr(&mut self, e: &Expr, seen: Seen) {
+        self.note(expr(e));
+        // What an unreached copy has may have no type.
+        let ty = seen.ty.map(|ty| self.concrete(ty)).unwrap_or(Ty::Nil);
+        match e {
+            Expr::Int(_, width) => self.note(format!("integer {}", width.name())),
+            Expr::List(items, _) if items.len() > 1 && items.iter().all(is_number) => {
+                self.note("expr list of number literals");
+            }
+            Expr::Var(name) if self.fns.contains_key(name) => self.call(name, &ty),
+            Expr::Unary(UnOp::Neg, of) => self.note(format!("unary - {}", self.kind(of))),
+            Expr::Unary(UnOp::Not, of) => self.note(format!("unary ! {}", self.kind(of))),
+            Expr::Binary(op, a, b) => {
+                self.note(format!("binary {op} {} {}", self.kind(a), self.kind(b)));
+                if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+                    self.compared(&self.ty(a));
+                }
+            }
+            Expr::Index(on, _) => self.note(format!("index {}", self.kind(on))),
+            Expr::For(_, of, ..) => self.note(format!("for {}", self.kind(of))),
+            Expr::Interp(pieces) => pieces.iter().for_each(|it| self.note(piece(it))),
+            Expr::Record(..) if self.is_enum(&ty) => self.note("expr case with fields"),
+            Expr::WhileLet(pattern, value, _) => self.pattern(pattern, &self.ty(value)),
+            Expr::Match(value, arms, _) => {
+                let ty = self.ty(value);
+                for arm in arms {
+                    self.pattern(&arm.pattern, &ty);
+                    if let Some(guard) = &arm.guard {
+                        self.note("expr match with a guard");
+                        walk_expr(guard, false, &mut |node, _| {
+                            if let Node::Expr(Expr::Await(_)) = node {
+                                self.note("expr match with a guard that suspends");
+                            }
+                        });
+                    }
+                }
+            }
+            Expr::Call(callee, args, new) => {
+                self.args(args);
+                let callee_ty = seen.callee.map(|ty| self.concrete(ty));
+                match (new, &callee.node, callee_ty) {
+                    (Some(name), _, Some(ty)) => self.call(name, &ty),
+                    (None, Expr::Var(name), Some(ty)) if self.fns.contains_key(name) => self.call(name, &ty),
+                    (None, Expr::Var(name), _)
+                        if crate::builtins::find(name).is_some()
+                            || crate::builtins::is_place_form(name, args.given.len()) =>
+                    {
+                        self.builtin(name, &args.all());
+                    }
+                    _ => {}
+                }
+            }
+            Expr::Method(on, name, args, chosen) => {
+                self.args(args);
+                self.note(callee(chosen));
+                let to = match chosen {
+                    Callee::Method(name) | Callee::Static(name) => name.clone(),
+                    Callee::Trait(_) => {
+                        let ty = self.ty(on);
+                        format!("{}.{name}", type_key(&ty).expect("it has the method")).into()
+                    }
+                    Callee::Builtin => {
+                        let mut all = vec![&**on];
+                        all.extend(&args.given);
+                        self.builtin(name, &all);
+                        return;
+                    }
+                    Callee::Cases(_) | Callee::CaseIndex => return,
+                };
+                if let Some(ty) = seen.callee {
+                    self.call(&to, &self.concrete(ty));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn is_enum(&self, ty: &Ty) -> bool {
+        let Ty::Named(name, _) = ty else { return false };
+        matches!(self.checker.type_info(name), Some(info) if matches!(info.body, Body::Enum(_)))
+    }
+
+    /// Note how a call gives its arguments.
+    fn args(&mut self, args: &Args) {
+        for name in &args.names {
+            let form = if name.is_some() {
+                "argument with a name"
+            } else {
+                "argument"
+            };
+            self.note(form);
+        }
+        if args.all().len() > args.given.len() {
+            self.note("argument left out");
+        }
+    }
+
+    /// A call of the global function `name`, whose type there is `ty`.
+    fn call(&mut self, name: &Rc<str>, ty: &Ty) {
+        if self.fns.contains_key(name) {
+            let scheme = &self.checker.globals()[name].scheme;
+            let mut args = vec![None; scheme.params.len()];
+            bind(&self.checker.plain(&scheme.ty), ty, &mut args);
+            let args = args.into_iter().map(|arg| arg.unwrap_or(Ty::Nil)).collect();
+            self.next.push((name.clone(), args));
+        }
+    }
+
+    fn builtin(&mut self, name: &str, args: &[&At<Expr>]) {
+        if crate::builtins::is_place_form(name, args.len()) {
+            let place = match args[0].node {
+                Expr::Field(..) => "field",
+                Expr::Index(..) => "item",
+                _ => "var",
+            };
+            self.note(format!("call {name} {place}"));
+            return;
+        }
+        self.note(format!("call {name}/{}", args.len()));
+        for (i, arg) in args.iter().enumerate() {
+            self.note(format!("call {name}/{} {i} {}", args.len(), self.kind(arg)));
+        }
+        match (name, args.first().map(|arg| self.ty(arg))) {
+            ("sort", Some(Ty::List(item))) => self.compared(&item),
+            ("min" | "max" | "__key_order", Some(ty)) => self.compared(&ty),
+            _ => {}
+        }
+    }
+
+    /// Two values of type `ty` are put in order, and so what they hold.
+    fn compared(&mut self, ty: &Ty) {
+        if !self.seen.insert(format!("compare {}", kind(self.checker, ty))) {
+            return;
+        }
+        let parts = match ty {
+            Ty::List(item) => vec![(**item).clone()],
+            Ty::Tuple(parts) => parts.to_vec(),
+            Ty::Named(name, args) => match self.checker.type_info(name) {
+                Some(info) => info.body.types().map(|ty| replace_params(ty, args)).collect(),
+                None => return,
+            },
+            _ => return,
+        };
+        parts.iter().for_each(|part| self.compared(part));
+    }
+
+    /// `it`, which values of type `ty` are matched with.
+    fn pattern(&mut self, it: &Pattern, ty: &Ty) {
+        self.note(pattern(it));
+        let is_byte = ty.width().is_some();
+        match (it, ty) {
+            (Pattern::Int(_), _) => self.note(format!("pattern integer {}", kind(self.checker, ty))),
+            (Pattern::Char(_), _) if is_byte => self.note("pattern Char for a U8"),
+            (Pattern::Range(range), _) if range.chars && is_byte => {
+                self.note("pattern range of characters for a U8");
+            }
+            (Pattern::Or(either), _) => either.iter().for_each(|one| self.pattern(one, ty)),
+            (Pattern::Tuple(parts), Ty::Tuple(types)) => {
+                for (part, ty) in parts.iter().zip(types.iter()) {
+                    self.pattern(part, ty);
+                }
+            }
+            (Pattern::Case(case, Some(held)), Ty::Named(name, args)) => {
+                let info = self.checker.type_info(name).expect("an enum");
+                let full = case.full();
+                let case = full.rsplit('.').next().expect("a name");
+                let Body::Enum(cases) = &info.body else { return };
+                if let Some((_, Holds::One(ty))) = cases.iter().find(|(name, _)| **name == *case) {
+                    let ty = self.checker.plain(&replace_params(ty, args));
+                    self.pattern(held, &ty);
+                }
+            }
+            (Pattern::Fields(_), _) if self.is_enum(ty) => self.note("pattern case with fields"),
+            _ => {}
+        }
+    }
+}
+
+/// Whether it is a number as written, maybe negative.
+fn is_number(e: &At<Expr>) -> bool {
+    match &e.node {
+        Expr::Int(..) | Expr::Float(_) | Expr::Char(..) => true,
+        Expr::Unary(_, e) => is_number(e),
+        _ => false,
+    }
+}
+
+/// Match `pattern`, a type in a function's scheme, with `actual`: note what each
+/// type parameter is.
+fn bind(pattern: &Ty, actual: &Ty, out: &mut [Option<Ty>]) {
+    let mut all = |a: &[Ty], b: &[Ty]| a.iter().zip(b).for_each(|(a, b)| bind(a, b, out));
+    match (pattern, actual) {
+        (Ty::Param(i), _) => {
+            if let Some(slot @ None) = out.get_mut(*i as usize) {
+                *slot = Some(actual.clone());
+            }
+        }
+        (Ty::List(a), Ty::List(b)) | (Ty::Iter(a, _), Ty::Iter(b, _)) => bind(a, b, out),
+        (Ty::Tuple(a), Ty::Tuple(b)) | (Ty::Named(_, a), Ty::Named(_, b)) => all(a, b),
+        (Ty::Fn(params, ret, _), Ty::Fn(given, given_ret, _)) => {
+            all(params, given);
+            bind(ret, given_ret, out);
+        }
+        _ => {}
+    }
 }
 
 /// The kind of a type, as coverage counts them: each type, but a list by
@@ -79,26 +384,10 @@ pub fn kind(checker: &Checker, ty: &Ty) -> String {
     }
 }
 
-/// Note how a call gives its arguments.
-pub fn args(args: &Args) {
-    for name in &args.names {
-        let form = if name.is_some() {
-            "argument with a name"
-        } else {
-            "argument"
-        };
-        note(|| form.into());
-    }
-    if args.all().len() > args.given.len() {
-        note(|| "argument left out".into());
-    }
-}
-
 /// Every form of expression, statement, pattern and call: what
 /// [`expr`], [`stmt`], [`pattern`], [`callee`] and [`piece`] name. Each of
 /// those matches without a catch-all, so syntax added to the language
 /// does not build until it is named, and listed here.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const FORMS: &[&str] = &[
     "expr nil",
     "expr Bool",
@@ -285,7 +574,7 @@ pub fn pattern(p: &Pattern) -> &'static str {
         Pattern::Case(_, None) => "pattern case",
         Pattern::Case(_, Some(_)) => "pattern case holding",
         Pattern::Tuple(_) => "pattern tuple",
-        // The compiler notes a case with fields too, by the type matched.
+        // A case with fields is one of these too: the type matched says.
         Pattern::Fields(_) => "pattern record",
         Pattern::Or(either) if either[0].names().is_empty() => "pattern |",
         Pattern::Or(_) => "pattern | with names",

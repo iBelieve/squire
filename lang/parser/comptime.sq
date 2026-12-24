@@ -173,7 +173,7 @@ pub fn Checker.copy_for(self, call: ComptimeCall) -> Result<(Str, Option<Copy>),
         return Err(message)
     }
     let Some(original) = def.name else { return Err("{call.of} has no name") }
-    let copy = Function { name: Some(Name { text: original.text, means: name }), ..made }
+    let copy = Function { name: Some(Name.meaning(text: original.text, means: name)), ..made }
     self.comptime.made.insert(key, name)
     self.comptime.origins.push(place)
     self.comptime.copies.push(name)
@@ -515,7 +515,7 @@ fn Copier.fail(self, at: Pos, message: Str) -> ExprKind {
     .Nil
 }
 
-fn fresh(name: Name) -> Name { Name { text: name.text, means: name.means } }
+fn fresh(name: Name) -> Name { Name.meaning(text: name.text, means: name.means) }
 
 fn Copier.function(self, def: Function) -> Function {
     for param in def.params {

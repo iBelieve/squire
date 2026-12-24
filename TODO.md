@@ -143,7 +143,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let `break` and `continue` inside a `comptime for` mean the code for one field (`continue` skips to the next field). Each field gets its own copy of the code, with no loop around it, so they are errors now unless a loop inside the `comptime for` holds them.
 - At the REPL's prompt, call a copy that can suspend of a function from an earlier input: its calls were checked as the function's, which had no code then, so it is an error now (define the function again in that input).
 - Let a comptime parameter be a list or a record, and take its value from what a `const` that calls a function was built to (the checker works out literals, consts of them, and operators on those, as it checks).
-- Hold lists of records or tuples in locals, and lists in functions that can suspend (lang/src/compile/split.rs): only numbers and Bools in functions that cannot are now.
+- Hold lists of records or tuples in locals, and lists in functions that can suspend (lang/parser/split.sq): only numbers and Bools in functions that cannot are now.
 - Say which copy an error is in by the call that made it, too: an error in one ends with `(in show for Point)`, at the line of the function's code.
 - Fold a call of a pure function whose arguments are all constant, such as `entry(5)` or `bytes("abc")`, into its value as the program is built, within a small step budget and only for a small result; one that fails stays a call. Measure what it saves first: for now a `const` is the way to have it.
 - Count the `unwrap_or` calls that fall back to 0, `""` or empty bytes again in a few weeks. If new ones hide mistakes, have `squire check` ask for a comment that says why the default is right.
@@ -157,10 +157,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Use functions of types as values, such as `args.iter().map(Expr.again)`, in `lang/parser`, once the seed is made from a parser that knows them.
 - Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
 - Use `repeat`, and `use` lists over several lines, in `lang/parser`.
-- Make a new seed (`tools/seed.sh`) once Maps with bounded searches are on master. The compiler's own Maps, compiled into `lang/parser/seed.wasm`, still slow down with keys picked to have one hash.
 - Let a Map hold more than 600,000 keys. Its table and its tree number them with 20 bits.
-- Send the compiler's tokens and trees as one list, not in parts (`PART` in `lang/parser/wire.sq`), and take source files over 1 MiB (`LONGEST` in `lang/src/front.rs`), once the seed is made by a compiler whose lists can be longer than 1,048,576 items.
-- Use types as keys of Maps and Sets in `lang/parser`, once the seed is made from a parser that lets keys hold lists, and remove `Ty.unique`, which makes text of them.
 - Let code change a Set or a list of a field through a name of its own. The checker in `lang/parser` writes the whole path.
 - Let a `provide` block take a class or a resource from a module, not only records and enums, so that a service's handles and their functions can be in files of their own.
 - Let `.Red` get its enum from what comes after it, as in `.Red == color`, `assert_eq(.Red, color)` or `[.Red, Color.Green]`. Today the first one has to be `Color.Red`.

@@ -1,0 +1,228 @@
+// How the fields of records, objects, tuples and enum cases are kept.
+//
+// In code, a small integer (`U8` to `S32`) is an i64 and a Bool an i32, but a field takes
+// only the room its type needs, and the fields go in an order that leaves no gaps between
+// them. So a struct's fields have two sets of numbers: the code generator names a field by
+// its place in the type (after the tag, in an enum's case) and handles values as they are
+// in code; `packed`, the last step of generating a function, turns that into the struct's
+// real fields. Nothing else knows of the difference, but constant expressions, which make
+// only cases that hold nothing or nil.
+use @/ops/{Op, Sink, Val}
+use @/types/{Ty, Width}
+
+/// Where a struct's first field is, from a multiple of 8 bytes: the copying collector of
+/// Squire's Wasmtime puts 12 bytes before it. Only how well fields fit depends on it.
+let START = 4
+
+/// How a field is kept, if not as its value is in code.
+pub enum Kept {
+    AsIs,
+    /// An i32 that is 0 to 255 in code: a Bool, a nil, a small tag.
+    Byte,
+    /// An integer of under 64 bits, an i64 in code.
+    Small(Width),
+}
+
+/// A field, as the code generator lists them.
+pub record Field {
+    /// Its type in code.
+    val: Val,
+    kept: Kept,
+    is_mutable: Bool,
+}
+
+/// A field for a value of type `ty`, which is a `val` in code.
+pub fn Field.new(ty: Ty, val: Val, is_mutable: Bool) -> Field {
+    let kept = match ty {
+        .Nil | .Bool => Kept.Byte,
+        .Integer(width) if width.bits() < 64 => Kept.Small(width),
+        _ => Kept.AsIs,
+    }
+    Field { val, kept, is_mutable }
+}
+
+/// A field that is kept as code has it.
+pub fn Field.plain(val: Val, is_mutable: Bool) -> Field { Field { val, kept: .AsIs, is_mutable } }
+
+/// The tag of an enum with this many cases.
+pub fn Field.tag(cases: Int) -> Field { Field { val: .I32, kept: if cases <= 256 { .Byte } else { .AsIs }, is_mutable: false } }
+
+/// How many bytes it takes.
+fn Field.size(self) -> Int {
+    match self.kept {
+        .Byte => 1,
+        .Small(width) => width.bits() / 8,
+        .AsIs => match self.val {
+            .I64 | .F64 => 8,
+            .V128 => 16,
+            _ => 4,
+        },
+    }
+}
+
+/// Write the struct's field to the module's types.
+fn Field.write(self, to: Sink) {
+    match self.size() {
+        1 => to.byte(0x78),
+        2 => to.byte(0x77),
+        _ => to.val(if self.is_small() { .I32 } else { self.val }),
+    }
+    to.byte(if self.is_mutable { 1 } else { 0 })
+}
+
+/// Whether code has it as an i64, and the struct does not.
+fn Field.is_small(self) -> Bool { self.kept is .Small(_) }
+
+/// A struct's fields, and where each is.
+pub record Layout {
+    fields: List<Field>,
+    /// Each field's number in the struct.
+    places: List<Int>,
+    /// Those the other way round: the field at each place.
+    order: List<Int>,
+}
+
+/// A layout of `fields`, the first `fixed` of them (an enum's tag) staying first.
+///
+/// References come before numbers: Wasmtime's collector finds those among an object's
+/// first 92 bytes faster. Then, each place takes the largest field that needs no gap
+/// before it.
+pub fn Layout.new(fields: List<Field>, fixed: Int) -> Layout {
+    var order = (0..fixed).iter().to_list()
+    var end = START + fields[0..fixed].iter().map(fn(f) { f.size() }).sum()
+    var left = (fixed..fields.len()).iter().to_list().sort_by(fn(i) { (if fields[i].val is .Ref(_) { 0 } else { 1 }, -fields[i].size()) })
+    while left.len() > 0 {
+        let at = (0..left.len()).iter().find(fn(k) { end % fields[left[k]].size() == 0 })
+        if let Some(k) = at {
+            let i = left[k]
+            left = left[0..k] + left[k + 1..left.len()]
+            end += fields[i].size()
+            order.push(i)
+        } else {
+            // A gap.
+            end += 1
+        }
+    }
+    var places = [0].repeat(fields.len())
+    for (place, i) in order.iter().enumerate() {
+        places[i] = place
+    }
+    Layout { fields: list(fields), places, order }
+}
+
+/// Write the struct's fields, in its order.
+pub fn Layout.write(self, to: Sink) {
+    to.number(self.order.len())
+    for i in self.order {
+        self.fields[i].write(to)
+    }
+}
+
+/// The first field that moves, or is not as in code: how many there are if none is.
+fn Layout.first_changed(self) -> Int {
+    for (i, field) in self.order.iter().enumerate() {
+        if field != i || self.fields[i].is_small() {
+            return i
+        }
+    }
+    self.order.len()
+}
+
+/// `i32.wrap_i64`, `i64.extend_i32_s` and `i64.extend_i32_u`.
+pub let WRAP = Op.Plain(0xa7)
+pub let EXTEND = Op.Plain(0xac)
+pub let EXTEND_U = Op.Plain(0xad)
+
+/// The instructions of a function being packed.
+class Packer {
+    layouts: Map<Int, Layout>,
+    /// The types of the function's locals, its parameters first.
+    var locals: List<Val>,
+    /// The first of the locals that hold a struct's fields on their way into it: each
+    /// new struct uses the same ones.
+    first: Int,
+    var out: List<Op>,
+}
+
+/// `ops`, with what they do to the structs of `layouts` as those are kept, and the types
+/// of the function's locals: `locals`, its parameters first, and those this needs.
+pub fn packed(ops: List<Op>, layouts: Map<Int, Layout>, locals: List<Val>) -> (List<Op>, List<Val>) {
+    let packer = Packer { layouts, locals: list(locals), first: locals.len(), out: [] }
+    for op in ops {
+        match op {
+            .Get { ty, field } => match layouts.get(ty) {
+                Some(layout) => packer.read(layout, ty, field),
+                None => packer.out.push(op),
+            },
+            .Set { ty, field } => match layouts.get(ty) {
+                Some(layout) => {
+                    packer.cut(layout.fields[field])
+                    packer.out.push(.Set { ty, field: layout.places[field] })
+                }
+                None => packer.out.push(op),
+            },
+            .New(ty) => {
+                if let Some(layout) = layouts.get(ty) {
+                    packer.reorder(layout)
+                }
+                packer.out.push(op)
+            }
+            _ => packer.out.push(op),
+        }
+    }
+    (take(packer.out), take(packer.locals))
+}
+
+/// Cut the value of `field` on the stack to what the struct has of it.
+fn Packer.cut(self, field: Field) {
+    if field.is_small() {
+        self.out.push(WRAP)
+    }
+}
+
+fn Packer.read(self, layout: Layout, ty: Int, field: Int) {
+    let Field { kept, .. } = layout.fields[field]
+    let place = layout.places[field]
+    match kept {
+        .AsIs => self.out.push(.Get { ty, field: place }),
+        .Byte => self.out.push(.GetSmall { ty, field: place, is_signed: false }),
+        .Small(width) => {
+            self.out.push(if width.bits() == 32 { .Get { ty, field: place } } else { .GetSmall { ty, field: place, is_signed: width.signed() } })
+            self.out.push(if width.signed() { EXTEND } else { EXTEND_U })
+        }
+    }
+}
+
+/// Turn the values on the stack, a struct's fields as code lists and handles them, into the
+/// struct's own.
+fn Packer.reorder(self, layout: Layout) {
+    let count = layout.order.len()
+    // The fields before this stay on the stack.
+    let same = layout.first_changed()
+    if same == count {
+        return
+    }
+    // Only the last changes, and it is on top of the stack.
+    if same + 1 == count {
+        self.cut(layout.fields[same])
+        return
+    }
+    var taken = [false].repeat(self.locals.len() - self.first)
+    var local_of = [0].repeat(count)
+    for i in (same..count).rev() {
+        let val = layout.fields[i].val
+        let free = (0..taken.len()).iter().find(fn(k) { !taken[k] && self.locals[self.first + k] == val })
+        let k = free.unwrap_or(taken.len())
+        if k == taken.len() {
+            self.locals.push(val)
+            taken.push(false)
+        }
+        taken[k] = true
+        local_of[i] = self.first + k
+        self.out.push(.LocalSet(local_of[i]))
+    }
+    for i in layout.order[same..count] {
+        self.out.push(.LocalGet(local_of[i]))
+        self.cut(layout.fields[i])
+    }
+}

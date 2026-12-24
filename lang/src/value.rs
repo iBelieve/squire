@@ -897,7 +897,7 @@ fn graft_at(tree: &mut [Value], mut top: i64, path: i64, number: i64) -> i64 {
 /// Mix `part` into the hash `hash`, so that each bit of it changes about
 /// half of the bits (MurmurHash3's finalizer): a Map uses the low bits.
 /// Compiled programs hash the same way
-/// (`$hash_mix` and `$hash_str` in rt.wat, `compile::helpers::hash`).
+/// (`$hash_mix` and `$hash_str` in rt.wat, `lang/parser/comparing.sq`).
 fn hash_mix(hash: u64, part: u64) -> u64 {
     let mut hash = hash ^ part;
     hash = (hash ^ (hash >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);

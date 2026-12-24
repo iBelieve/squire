@@ -3,10 +3,12 @@ use @/changes/Input
 use @/checker/Checker
 use @/package/code_only
 use @/program/Shown
+use @/tree/Stmt
+use @/wire/Writer
 
 /// Some of lang/src/prelude.sq: what the code in the tests uses, most of it with less
 /// in it.
-let PRELUDE = [
+pub let PRELUDE = [
     "enum Option<T> {{ None, Some(T) }}",
     "enum Result<T, E> {{ Ok(T), Err(E) }}",
     "trait Eq {{ fn eq(self, other: Self) -> Bool }}",
@@ -27,9 +29,10 @@ let PRELUDE = [
     "resource Lock<T> {{ value: T }}",
     "fn Lock<T>.new(value: T) -> Lock<T> {{ Lock {{ value }} }}",
     "fn Lock<T>.hold<R>(self, use_it: fn(T) -> R) -> R {{ await yield_now(); await use_it(self.value) }}",
-    "class Map<K: Hash, V> {{ var keys: List<K>, var values: List<V> }}",
-    "fn Map<K, V>.new() -> Map<K, V> {{ Map {{ keys: [], values: [] }} }}",
+    "class Map<K: Hash, V> {{ var hashes: List<Int>, var keys: List<K>, var values: List<V> }}",
+    "fn Map<K, V>.new() -> Map<K, V> {{ Map {{ hashes: [], keys: [], values: [] }} }}",
     "fn Map<K, V>.from(pairs: Iter<(K, V)>) -> Map<K, V> {{ var out = Map(); for await (key, value) in pairs {{ out.insert(key, value) }}; out }}",
+    "fn Map<K, V: Eq>.same(self, _other: Map<K, V>) -> Bool {{ todo() }}",
     "fn Map<K, V>.len(self) -> Int {{ self.keys.len() }}",
     "fn Map<K, V>.contains_key(self, _key: K) -> Bool {{ todo() }}",
     "fn Map<K, V>.get(self, _key: K) -> Option<V> {{ todo() }}",
@@ -108,6 +111,14 @@ fn Checker.shown_by(self, source: Str) -> Result<(Input, Str), Str> {
         all.iter().map(fn(e) { "{e.at.line}:{e.at.col}: {e.message}" }).to_list().join("; ")
     })?
     Ok((checked.input, checked.shown.iter().map(shown_text).filter(fn(text) { text != "" }).to_list().join("; ")))
+}
+
+/// The code `source`, checked, with every type in it settled.
+pub fn Checker.settled(self, source: Str) -> Result<List<Stmt>, Str> {
+    let stmts = code_only(source, line: 1).map_err(fn(e) { e.message })?
+    let _ = self.check(stmts, wants_all: false).map_err(fn(all) { all[0].message })?
+    Writer.new(checker: Some(self)).stmts(stmts)
+    Ok(stmts)
 }
 
 fn shown_text(shown: Shown) -> Str {

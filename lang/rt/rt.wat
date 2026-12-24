@@ -42,7 +42,7 @@
   (type $drop_fn (func (param anyref)))
   (type $owed (struct (field $value anyref) (field $drop (ref $drop_fn))))
   (type $owed_list (array (mut (ref null $owed))))
-  ;; Tasks (see `src/compile/suspend.rs`): the program, and each call
+  ;; Tasks (see `../parser/tasks.sq`): the program, and each call
   ;; `at_once` starts. Each keeps the frames of its functions while it is
   ;; suspended, the last saved (the outermost) on top.
   (type $frames (array (mut anyref)))
@@ -102,7 +102,7 @@
     (field $last_looking (mut (ref null $task)))
     (field $bell (mut i32))
     (field $ringer (mut i32))))
-  ;; What writes a Stream (`src/compile/stream.rs`): how to run its code,
+  ;; What writes a Stream (`../parser/streams.sq`): how to run its code,
   ;; until it is done, and what that was passed.
   (type $writer (struct
     (field $run (mut funcref))
@@ -162,7 +162,7 @@
   ;; A run-time error, and its message.
   (tag $fail (param (ref null $bytes)))
 
-  ;; What the program owes a drop to later (`src/compile/helpers.rs`,
+  ;; What the program owes a drop to later (`../parser/dropping.sq`,
   ;; `Owed`): each list and its length. Fields a call replaced (the running
   ;; task's: each task keeps its own), what globals held before, with
   ;; fields replaced while other calls wait, and what a drop has left to
@@ -350,7 +350,7 @@
         (br $next)))
     (struct.new $list_str (local.get $len) (local.get $items) (i32.const 0)))
 
-;; The canonical ABI, for a file's world (`src/compile/wit.rs`): what its
+;; The canonical ABI, for a file's world (`../parser/crossing.sq`): what its
   ;; glue copies between GC values and linear memory. Nothing a program
   ;; keeps lives there: what the glue makes for a call is a region, freed
   ;; when the call is over, and what the host hands over (allocated with
@@ -2327,7 +2327,7 @@
   ;; its calls to the host is done.
 
   ;; The component model's functions for this: stand-ins, which
-  ;; `src/compile/link.rs` makes imports in a file with async functions
+  ;; `../parser/module.sq` makes imports in a file with async functions
   ;; (no other calls them).
   (func $waitable_set_new (result i32) (unreachable))
   (func $waitable_set_poll (param i32 i32) (result i32) (unreachable))
@@ -2521,7 +2521,7 @@
     (global.set $mode (i32.const 1)))
 
   ;; Reading and writing the component model's streams
-  ;; (`src/compile/wit_stream.rs`). How the last read or write went: how many
+  ;; (`../parser/crossing_streams.sq`). How the last read or write went: how many
   ;; bytes it copied, above 4 bits that are not 0 if the other end is gone.
   (global $copied (mut i32) (i32.const 0))
 

@@ -1,0 +1,323 @@
+// Lists whose names share their items: a second name for a list is a struct of its own on
+// the same array, and both know it, so the first to change copies the array. These are the
+// functions that do it, one of each for each type that needs it.
+use @/compiler/Compiler
+use @/gen/Gen
+use @/ops/{DROP, ELSE, I32_ADD, I32_AND, I32_EQ, I32_LT_S, I32_NE, I32_OR, I32_SUB, Op, REF_EQ, RETURN, Val}
+use @/own/collection
+use @/shapes/Case
+use @/types/Ty
+
+/// The field of a list's struct that says who else has its items: how many loops walk it
+/// (the lowest bits), how many names only read it, and whether another list may have its
+/// array.
+pub let WALKERS = 2
+
+pub let WALKS = 0xffff
+
+/// One name that only reads the list: the list copies its array to change while there is
+/// one, as if it were shared. The name's own list has just this.
+let READER = 0x1_0000
+let READERS = 0x7fff_0000
+let SHARED = -0x8000_0000
+
+/// The parts of a list type: its struct, its array and what an item is in code.
+pub fn Compiler.list_parts(self, ty: Ty) -> Result<(Int, Int, Val), Str> {
+    match (ty, self.shapes.shape_of(ty)) {
+        (.List(item), Some(.List { ty: list_ty, array })) => Ok((list_ty, array, self.shapes.val(item))),
+        _ => Err("a {ty.shown()} is not a list"),
+    }
+}
+
+/// Whether a `ty` is a list, or Bytes, a Map or a Set, whose names share its items.
+pub fn Compiler.is_shared(self, ty: Ty) -> Bool { collection(ty) is Some(_) && !self.checker.is_affine(ty) }
+
+pub fn Gen.walkers(self, ty: Int, at: Int) { self.get_field(local: at, ty, field: WALKERS) }
+
+/// Push how many loops of the running task walk the list in the local `at`.
+pub fn Gen.walked_by_this(self, ty: Int, at: Int) {
+    self.walkers(ty, at)
+    self.emit_all([.I32(WALKS), I32_AND, .LocalGet(at), .I32(0)])
+    self.run("walks_of_others")
+    self.emit(I32_SUB)
+}
+
+/// Before the list in the local `at`, a `ty`, changes: give it items of its own if it shares
+/// them, or if a loop of another task walks it, and fail (saying `what` it was to do) if one
+/// of this task does.
+pub fn Gen.changeable(self, ty: Ty, at: Int, what: Int) -> Result<Nil, Str> {
+    let (list_ty, _, _) = self.c.list_parts(ty)?
+    let copies = self.c.items_of_its_own(ty)?
+    // Neither, nearly always.
+    self.walkers(ty: list_ty, at)
+    let _ = self.open(.If(None))
+    self.emit_all([.LocalGet(at), .Call(copies)])
+    self.walked_by_this(ty: list_ty, at)
+    let _ = self.open(.If(None))
+    self.emit(.I32(what))
+    self.run("fail_walked")
+    self.close()
+    self.close()
+    Ok(nil)
+}
+
+/// Before the Bytes in the local `at` change: give them an array of their own if they share
+/// it.
+pub fn Gen.bytes_changeable(self, at: Int) {
+    self.get_field(local: at, ty: self.c.m.rt_type("buf"), field: 2)
+    let _ = self.open(.If(None))
+    self.emit(.LocalGet(at))
+    self.run("buf_own")
+    self.close()
+}
+
+/// Note that another list may have the array of the one in the local `at`.
+fn Gen.set_shared(self, ty: Int, at: Int) { self.change_walkers(ty, at, by: .I32(SHARED), how: I32_OR) }
+
+/// Change the count of the loops walking the list in the local `at`, or its marks.
+pub fn Gen.change_walkers(self, ty: Int, at: Int, by: Op, how: Op) {
+    self.emit(.LocalGet(at))
+    self.walkers(ty, at)
+    self.emit_all([by, how, .Set { ty, field: WALKERS }])
+}
+
+/// The function that gives a value of this type a second name, if it is or holds a list. The
+/// lists in anything but a list only note that it has two names, and get a struct of their
+/// own as they come out of it (`taken_out`).
+pub fn Compiler.second_name(self, ty: Ty) -> Result<Option<Int>, Str> {
+    if self.is_shared(ty) { self.share(ty).map(fn(func) { Some(func) }) } else { self.hold(ty) }
+}
+
+/// The function that gives a list a struct of its own on the same array.
+fn Compiler.share(self, ty: Ty) -> Result<Int, Str> {
+    if ty is .Bytes {
+        return Ok(self.m.rt("buf_share"))
+    }
+    let val = self.shapes.val(ty)
+    self.helper("share", ty, [val], Some(val), fn(gen) {
+        match self.shapes.shape_of(ty) {
+            Some(.List { ty: list_ty, .. }) => {
+                gen.set_shared(ty: list_ty, at: 0)
+                gen.same_items(list_ty, .I32(SHARED))
+                Ok(nil)
+            }
+            // A Map or a Set: its lists, each shared.
+            Some(.Record { ty: struct_ty, fields }) => gen.each_list(struct_ty, fields, fn(field) { self.share(field) }),
+            _ => Err("a {ty.shown()} is not a list"),
+        }
+    })
+}
+
+/// A new list of the length and the array of the one in local 0.
+fn Gen.same_items(self, ty: Int, walkers: Op) {
+    self.get_field(local: 0, ty, field: 0)
+    self.get_field(local: 0, ty, field: 1)
+    self.emit_all([walkers, .New(ty)])
+}
+
+/// A new struct like the one in local 0, with each list in it given to the function that
+/// `made` gives for its type.
+fn Gen.each_list(self, ty: Int, fields: List<(Str, Ty)>, made: sync fn(Ty) -> Result<Int, Str>) -> Result<Nil, Str> {
+    for (i, (_, field)) in fields.iter().enumerate() {
+        self.get_field(local: 0, ty, field: i)
+        if self.c.is_shared(field) {
+            self.emit(.Call(made(field)?))
+        }
+    }
+    self.emit(.New(ty))
+    Ok(nil)
+}
+
+/// The function that gives a list a second name that only reads it, until `give_back` says
+/// that it is done with.
+pub fn Compiler.lend(self, ty: Ty) -> Result<Int, Str> {
+    if ty is .Bytes {
+        return Ok(self.m.rt("buf_lend"))
+    }
+    let val = self.shapes.val(ty)
+    self.helper("lend", ty, [val], Some(val), fn(gen) {
+        match self.shapes.shape_of(ty) {
+            Some(.List { ty: list_ty, .. }) => {
+                // With as many as can be counted, it is as any name.
+                let share = self.share(ty)?
+                gen.walkers(ty: list_ty, at: 0)
+                gen.emit_all([.I32(READERS), I32_AND, .I32(READERS), I32_EQ])
+                let _ = gen.open(.If(None))
+                gen.emit_all([.LocalGet(0), .Call(share), RETURN])
+                gen.close()
+                gen.change_walkers(ty: list_ty, at: 0, by: .I32(READER), how: I32_ADD)
+                gen.same_items(list_ty, .I32(READER))
+                Ok(nil)
+            }
+            Some(.Record { ty: struct_ty, fields }) => gen.each_list(struct_ty, fields, fn(field) { self.lend(field) }),
+            _ => Err("a {ty.shown()} is not a list"),
+        }
+    })
+}
+
+/// The function that ends what `lend` started, given the list and the name that it made for
+/// it. If nothing has the array through that name, and the list has not got one of its own
+/// since, the list can change without a copy, as before.
+pub fn Compiler.give_back(self, ty: Ty) -> Result<Int, Str> {
+    if ty is .Bytes {
+        return Ok(self.m.rt("buf_give_back"))
+    }
+    let val = self.shapes.val(ty)
+    self.helper("give back", ty, [val, val], None, fn(gen) {
+        match self.shapes.shape_of(ty) {
+            Some(.List { ty: list_ty, .. }) => {
+                gen.walkers(ty: list_ty, at: 1)
+                gen.emit_all([.I32(READER), I32_EQ])
+                gen.walkers(ty: list_ty, at: 0)
+                gen.emit_all([.I32(READERS), I32_AND, .I32(0), I32_NE, I32_AND])
+                gen.get_field(local: 0, ty: list_ty, field: 1)
+                gen.get_field(local: 1, ty: list_ty, field: 1)
+                gen.emit_all([REF_EQ, I32_AND])
+                let _ = gen.open(.If(None))
+                gen.change_walkers(ty: list_ty, at: 0, by: .I32(-READER), how: I32_ADD)
+                gen.close()
+                Ok(nil)
+            }
+            Some(.Record { ty: struct_ty, fields }) => {
+                for (i, (_, field)) in fields.iter().enumerate() {
+                    if self.is_shared(field) {
+                        let back = self.give_back(field)?
+                        gen.get_field(local: 0, ty: struct_ty, field: i)
+                        gen.get_field(local: 1, ty: struct_ty, field: i)
+                        gen.emit(.Call(back))
+                    }
+                }
+                Ok(nil)
+            }
+            _ => Err("a {ty.shown()} is not a list"),
+        }
+    })
+}
+
+/// The function that notes that something else has the lists in a value of this type too, and
+/// gives the value back; none if it has no lists.
+fn Compiler.hold(self, ty: Ty) -> Result<Option<Int>, Str> {
+    let known = self.checker.known
+    if self.checker.is_affine(ty) || !known.has_lists(ty) {
+        return Ok(None)
+    }
+    let val = self.shapes.val(ty)
+    let func = self.helper("hold", ty, [val], Some(val), fn(gen) {
+        match self.shapes.shape_of(ty) {
+            Some(.Record { ty: struct_ty, fields }) => {
+                for (i, (_, field)) in fields.iter().enumerate() {
+                    if known.has_lists(field) {
+                        gen.get_field(local: 0, ty: struct_ty, field: i)
+                        gen.hold_part(part: field, whole: ty)?
+                    }
+                }
+            }
+            Some(.Enum { base, cases }) => {
+                gen.hold_cases(base, cases, whole: ty)?
+            }
+            _ => {}
+        }
+        gen.emit(.LocalGet(0))
+        Ok(nil)
+    })?
+    Ok(Some(func))
+}
+
+/// With more cases than this that hold lists, code jumps to the one that it is.
+let FEW_CASES = 3
+
+/// Note it for the lists in the enum in local 0, whichever of `cases` it is.
+fn Gen.hold_cases(self, base: Int, cases: List<Case>, whole: Ty) -> Result<Nil, Str> {
+    let known = self.c.checker.known
+    let holding = cases.iter().enumerate().filter(fn(one) { one.1.holds.types().iter().any(fn(held) { known.has_lists(held) }) }).to_list()
+    let tag = fn() { self.get_field(local: 0, ty: base, field: 0) }
+    if holding.len() <= FEW_CASES {
+        for (n, case) in holding {
+            tag()
+            self.emit_all([.I32(n), I32_EQ])
+            let _ = self.open(.If(None))
+            self.hold_case(case, whole)?
+            self.close()
+        }
+        return Ok(nil)
+    }
+    let done = self.open(.Block(None))
+    var labels = [done].repeat(cases.len())
+    for (n, _) in holding.rev() {
+        labels[n] = self.open(.Block(None))
+    }
+    tag()
+    self.br_table(labels, default: done)
+    for (_, case) in holding {
+        self.close()
+        self.hold_case(case, whole)?
+        self.br(done)
+    }
+    self.close()
+    Ok(nil)
+}
+
+/// Note it for the lists in the enum in local 0, which is this case.
+fn Gen.hold_case(self, case: Case, whole: Ty) -> Result<Nil, Str> {
+    for (field, held) in case.fields() {
+        if self.c.checker.known.has_lists(held) {
+            self.emit_all([.LocalGet(0), .Cast(case.ty), .Get { ty: case.ty, field }])
+            self.hold_part(part: held, whole)?
+        }
+    }
+    Ok(nil)
+}
+
+/// Note it for the lists in the `part` on the stack, of a value of type `whole`. Not for
+/// those in a part that can hold a `whole` in turn, like a tree's: the checker has those
+/// shared as they come out, noted or not.
+fn Gen.hold_part(self, part: Ty, whole: Ty) -> Result<Nil, Str> {
+    if part is .Bytes {
+        self.run("buf_hold")
+        return Ok(nil)
+    }
+    if part is .List(_) {
+        let (list_ty, _, _) = self.c.list_parts(part)?
+        let local = self.stash(.Ref(list_ty))
+        self.set_shared(ty: list_ty, at: local)
+        return Ok(nil)
+    }
+    if !self.c.checker.known.holds(ty: part, part: whole) {
+        if let Some(hold) = self.c.hold(part)? {
+            self.emit(.Call(hold))
+        }
+    }
+    self.emit(DROP)
+    Ok(nil)
+}
+
+/// The function that a list goes through as it comes out of a value that may have two names:
+/// it shares the list if so.
+pub fn Compiler.taken_out(self, ty: Ty) -> Result<Option<Int>, Str> {
+    if !self.is_shared(ty) {
+        return Ok(None)
+    }
+    if ty is .Bytes {
+        return Ok(Some(self.m.rt("buf_out")))
+    }
+    let val = self.shapes.val(ty)
+    let share = self.share(ty)?
+    let func = self.helper("taken out", ty, [val], Some(val), fn(gen) {
+        // A Map notes it on its lists, and a Set on its Map's: on the first.
+        var part = ty
+        var at = 0
+        while let Some(.Record { ty: struct_ty, fields }) = self.shapes.shape_of(part) {
+            part = fields[0].1
+            gen.get_field(local: at, ty: struct_ty, field: 0)
+            at = gen.stash(gen.val(part))
+        }
+        let (list_ty, _, _) = self.list_parts(part)?
+        gen.walkers(ty: list_ty, at)
+        gen.emit_all([.I32(0), I32_LT_S])
+        let _ = gen.open(.If(Some(val)))
+        gen.emit_all([.LocalGet(0), .Call(share), ELSE, .LocalGet(0)])
+        gen.close()
+        Ok(nil)
+    })?
+    Ok(Some(func))
+}

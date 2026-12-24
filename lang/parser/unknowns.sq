@@ -334,5 +334,3 @@ pub fn Unknowns.with_fresh_effects(self, ty: Ty, scheme: Scheme, name: Str, at: 
     }
     .Fn { params: params.iter().map(inner).to_list(), ret: inner(ret), eff: own_effect }
 }
-
-let HERE = Pos { line: 1, col: 1 }

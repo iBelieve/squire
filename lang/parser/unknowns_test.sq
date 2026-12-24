@@ -5,6 +5,8 @@ fn unified(known: Unknowns, a: Ty, b: Ty) -> Str symmetric(a, b) {
     if known.unify(a, b, HERE) { known.settled(a).shown() } else { "different" }
 }
 
+let HERE = Pos { line: 1, col: 1 }
+
 test "unknowns become what they are used as" {
     let known = Unknowns.new()
     let (a, n, c) = (known.fresh(), known.fresh(can_be: .Integer), known.fresh(can_be: .Character))

@@ -1,0 +1,654 @@
+// The code of functions, blocks and statements.
+//
+// Every statement leaves a value, a Nil for all but expressions, and so does a block: its
+// last statement's.
+use @/gen/{Binding, ClosureArg, Gen, Inline, Loop, Reading}
+use @/ops/{DROP, I32_EQZ, UNREACHABLE, Val}
+use @/own/map_types
+use @/rules/KEEPER
+use @/tree/{Claim, Expr, Function, Name, Op as Sign, Stmt, StmtKind}
+use @/types/{INT, Ty}
+use @/steps/shares_late
+
+/// A function's body: its parameters bound, and its value left as its result. A closure's has
+/// `captures`, what the names that it captured are.
+pub fn Gen.function_body(self, def: Function, params: List<Ty>, captures: Option<List<(Str, Binding)>>) -> Result<Nil, Str> {
+    if self.block_has_sites(def.body) {
+        self.begin_suspending()
+    }
+    self.context.scopes.push([])
+    self.frames.push([])
+    // As it resumes, all this was done before it suspended.
+    self.resumable(sites: false, None, fn() { self.begin_function(def, params, captures) })?
+    if self.c.defs.keepers.contains(def.global_name()) {
+        self.keeping(def.body, params[0])?
+    } else {
+        self.block_in_scope(def.body)?
+    }
+    if self.writer is Some(_) {
+        // Its last line has no value.
+        self.emit(DROP)
+        self.ended_well()?
+    }
+    let _ = self.context.scopes.pop()
+    self.close_frame()?
+    if self.can_suspend() { self.end_suspending(Some(self.val(self.context.ret))) } else { Ok(nil) }
+}
+
+/// Bind the parameters, whose types are `params`, after what a closure captured: then its
+/// own struct is the first.
+fn Gen.begin_function(self, def: Function, params: List<Ty>, captures: Option<List<(Str, Binding)>>) -> Result<Nil, Str> {
+    let first = if captures is Some(_) { 1 } else { 0 }
+    for (name, binding) in captures.unwrap_or([]) {
+        self.bind(name, binding)
+    }
+    for (i, param) in def.params.iter().enumerate() {
+        let local = first + i
+        if def.note.boxed.contains(i) {
+            self.emit(.LocalGet(local))
+            self.bind_value(param.name, is_boxed: true, params[i])
+            continue
+        }
+        self.bind(param.name, .Local(local))
+        // A parameter not marked own is lent: the caller drops it.
+        if param.owned {
+            self.own(local, params[i])
+        } else {
+            self.lent.insert(local)
+        }
+    }
+    // Never read: it ends as it starts.
+    match self.writer { Some(writer) => self.leave_if_stopped(writer), None => Ok(nil) }
+}
+
+/// The code of a function with an `ensures`: a `return` in it goes to its end.
+pub fn Gen.body(self, body: List<Stmt>) -> Result<Nil, Str> {
+    let result = self.local(self.val(self.context.ret))
+    let outer = self.context.inline
+    self.context.inline = Some(Inline { label: self.open(.Block(None)), result: Some(result), frames: self.frames.len() })
+    self.block(body)?
+    self.context.inline = outer
+    self.emit(.LocalSet(result))
+    self.close()
+    self.emit(.LocalGet(result))
+    Ok(nil)
+}
+
+/// The code of a method that changes its object, a `ty`, and after it the check of the
+/// object's rules.
+pub fn Gen.keeping(self, body: List<Stmt>, ty: Ty) -> Result<Nil, Str> {
+    self.body(body)?
+    self.get(self.lookup("self").ok_or("a method without a self")?)
+    self.keep_rules(ty)?
+    self.emit(DROP)
+    Ok(nil)
+}
+
+/// Fail if the value on the stack breaks one of its type's rules. It stays there.
+pub fn Gen.keep_rules(self, ty: Ty) -> Result<Nil, Str> {
+    let .Named { name, args } = ty else { return Ok(nil) }
+    match self.c.checker.known.types.get(name) {
+        Some(info) if info.rules.len() > 0 => {}
+        _ => return Ok(nil),
+    }
+    let func = self.c.copy("{name}.{KEEPER}", args, [])?
+    let value = self.local(self.val(ty))
+    self.emit_all([.LocalTee(value), .Call(func), DROP, .LocalGet(value)])
+    Ok(nil)
+}
+
+// Function values.
+
+/// Make a closure of `def`, whose type is `ty`, from the names in scope that it uses. One of
+/// a named local function (`is_named`) is made as its block starts, so it also captures the
+/// boxes of names that the block defines later.
+pub fn Gen.closure(self, def: Function, ty: Ty, is_named: Bool) -> Result<Nil, Str> {
+    let (closure, func_ty) = self.c.shapes.fn_types(ty)
+    let .Fn { params, ret, .. } = ty else { return Err("a function value of a type that is not a function") }
+    // What it captures: the names it uses that are locals here. (A function cannot capture
+    // an Iter: the checker sees to it.)
+    var captured: List<(Str, Binding)> = []
+    for name in def.free_names() {
+        var binding = self.lookup(name)
+        if is_named && binding is None {
+            binding = self.lookup(" box {name}")
+        }
+        match binding {
+            None | Some(.Iter(_)) => {}
+            Some(found) => captured.push((name, found)),
+        }
+    }
+    let vals = captured.iter().map(fn(one) { self.kept_as(one.1) }).to_list()
+    let env = self.c.shapes.env_type(closure, func: func_ty, vals)
+    let func = self.c.m.add_func(func_ty)
+    self.c.m.declare(func)
+
+    // The closure's code.
+    self.c.closures += 1
+    let given = [Val.Ref(closure)] + params.iter().map(fn(param) { self.val(param) }).to_list()
+    let inner = Gen.new(self.c, "{self.name}.fn#{self.c.closures}", self.context.copy, given, ret)
+    inner.local_names[0] = "closure"
+    let local = inner.local(.Ref(env))
+    inner.local_names[local] = "env"
+    inner.emit_all([.LocalGet(0), .Cast(env), .LocalSet(local)])
+    let inside = captured.iter().enumerate().map(fn(one) {
+        let (i, (name, binding)) = one
+        let field = i + 2
+        (name, match binding {
+            .Boxed { ty: box, .. } | .CapturedBox { ty: box, .. } => Binding.CapturedBox { local, env, field, ty: box },
+            _ => Binding.Captured { local, env, field },
+        })
+    }).to_list()
+    inner.function_body(def, params, Some(inside))?
+    if inner.can_suspend() && !ty.can_suspend() {
+        return Err("internal error: a function that can suspend, typed as one that cannot")
+    }
+    inner.define(func)?
+
+    // The closure itself.
+    self.emit(.RefFunc(func))
+    self.text(def.shown())
+    for (_, binding) in captured {
+        match binding {
+            .Boxed { local: box, .. } => self.emit(.LocalGet(box)),
+            .CapturedBox { local: around, env: outer, field, .. } => self.get_field(local: around, ty: outer, field),
+            _ => self.get(binding),
+        }
+    }
+    self.emit(.New(env))
+    Ok(nil)
+}
+
+/// The type of the field in which a closure keeps what `binding` reaches.
+fn Gen.kept_as(self, binding: Binding) -> Val {
+    match binding {
+        .Local(local) | .Closure(ClosureArg { value: local, .. }) | .Function { value: local, .. } => self.locals[local],
+        .Captured { env, field, .. } => self.c.shapes.env_field(env, field),
+        .Boxed { ty, .. } | .CapturedBox { ty, .. } => .Ref(ty),
+        // Code compiled in place makes no function.
+        _ => .I32,
+    }
+}
+
+// Blocks.
+
+pub fn Gen.block(self, body: List<Stmt>) -> Result<Nil, Str> { self.framed(fn() { self.block_in_scope(body) }) }
+
+/// The type of a block's value: its last statement's, if that is an expression.
+pub fn Gen.block_type(self, body: List<Stmt>) -> Ty { match body.last() { Some(Stmt { kind: .Expr(value), .. }) => self.ty(value), _ => Ty.Nil } }
+
+/// A block whose value is not kept.
+pub fn Gen.discarded_block(self, body: List<Stmt>) -> Result<Nil, Str> {
+    self.block(body)?
+    self.discard(self.block_type(body))
+}
+
+/// The code that follows is the body of a loop: `break` goes to `done`, and `continue` to
+/// `next`.
+pub fn Gen.enter_loop(self, done: Int, next: Int) {
+    let frames = self.frames.len()
+    self.context.loops.push(Loop { done, next, outside: frames, round: frames })
+}
+
+/// A block's statements, leaving its value.
+pub fn Gen.block_in_scope(self, body: List<Stmt>) -> Result<Nil, Str> {
+    // As a function that suspended resumes, its boxes and functions are made already.
+    self.resumable(sites: false, None, fn() { self.block_start(body) })?
+    if body.len() == 0 {
+        self.emit(.I32(0))
+    }
+    for (i, stmt) in body.iter().enumerate() {
+        let is_last = i + 1 == body.len()
+        let until = self.read_until(body, at: i)
+        match stmt.kind {
+            // The block's value moves out of it.
+            .Expr(value) if is_last => self.take(value)?,
+            kind => self.one_of_block(kind, is_last, until)?,
+        }
+        // The block's value may be on the stack: after the last statement, closing the frame
+        // does it.
+        if !is_last {
+            self.done_reading(at: i)?
+        }
+    }
+    Ok(nil)
+}
+
+/// A statement of a block. It leaves a value if it is the last, but none if code leaves
+/// there.
+fn Gen.one_of_block(self, kind: StmtKind, is_last: Bool, until: Option<Int>) -> Result<Nil, Str> {
+    let sites = self.can_suspend() && self.stmt_has_sites(kind)
+    // Nothing after it runs: the block's value can be of any type.
+    let leaves = kind is .Return(_) | .Break | .Continue | .ToElse
+    self.resumable(sites, if is_last && !leaves { Some(.I32) } else { None }, fn() {
+        match (kind, until) {
+            // A resource made and not kept ends here.
+            (.Expr(value), _) if !value.runs().is_place() => {
+                self.expr(value)?
+                return self.discard(self.ty(value))
+            }
+            (.Let { name, value, .. }, Some(last_use)) => self.let_reading(name, value, until: last_use)?,
+            _ => self.stmt(kind)?,
+        }
+        if !is_last && !leaves {
+            self.emit(DROP)
+        }
+        Ok(nil)
+    })?
+    if leaves {
+        self.emit(UNREACHABLE)
+    }
+    Ok(nil)
+}
+
+/// The statement of the block after which the name that its statement `at` defines is done
+/// with, if that is a `let` name that only reads a list that can change where it is, and
+/// nothing can have the list through the name after that. (What the name is lent to can: the
+/// list knows, as it runs.)
+fn Gen.read_until(self, body: List<Stmt>, at: Int) -> Option<Int> {
+    let .Let { name, value, .. } = body[at].kind else { return None }
+    // `old(x)` is read where the function ends, wherever that is.
+    if !value.note.only_read || value.note.share != .Yes || name.means.contains("(") || name.is_boxed {
+        return None
+    }
+    if self.can_suspend() && self.has_sites(value) {
+        return None
+    }
+    // An Iter walks the list later.
+    if (self.block_type(body) is .Iter { .. }) {
+        return None
+    }
+    var until = at
+    for (i, stmt) in body.iter().enumerate().skip(at + 1) {
+        let all = stmt.uses(name.means, into_functions: true)
+        if all == 0 {
+            continue
+        }
+        let is_iter = match stmt.kind { .Let { value: made, .. } => self.ty(made) is .Iter { .. }, _ => false }
+        // A function in it can run later too.
+        if is_iter || stmt.uses(name.means, into_functions: false) != all {
+            return None
+        }
+        until = i
+    }
+    Some(until)
+}
+
+/// `let name = value`, where the name only reads the list at the place `value`.
+fn Gen.let_reading(self, name: Name, value: Expr, until: Int) -> Result<Nil, Str> {
+    let ty = self.ty(value)
+    let lend = self.c.lend(ty)?
+    self.value(value)?
+    let read = self.local(self.val(ty))
+    self.emit_all([.LocalTee(read), .Call(lend)])
+    self.bind_value(name.means, name.is_boxed, ty)
+    let Some(.Local(local)) = self.lookup(name.means) else { return Err("{name.means}, which only reads a list, is not a local") }
+    self.reading.push((self.frames.len() - 1, Reading { list: read, name: local, ty, until }))
+    self.emit(.I32(0))
+    Ok(nil)
+}
+
+/// As a block starts: boxes for its boxed names first, so that the named functions made next
+/// can capture them; then the named functions.
+pub fn Gen.block_start(self, body: List<Stmt>) -> Result<Nil, Str> {
+    for stmt in body {
+        match stmt.kind {
+            .Fn(def) => {
+                if let Some(name) = def.name {
+                    if name.is_boxed {
+                        self.new_box(name.means, self.function_type(def))
+                    }
+                }
+            }
+            .Let { name, value, .. } if name.is_boxed => self.new_box(" box {name.means}", self.ty(value)),
+            .Unpack { pattern, value } | .LetElse { pattern, value, .. } => {
+                for (name, ty) in self.names_in(pattern, self.ty(value))? {
+                    if name.is_boxed {
+                        self.new_box(" box {name.means}", ty)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for stmt in body {
+        let .Fn(def) = stmt.kind else { continue }
+        let Some(name) = def.name else { continue }
+        let ty = self.function_type(def)
+        self.closure(def, ty, is_named: true)?
+        let value = self.stash(self.val(ty))
+        match self.lookup(name.means) {
+            Some(.Boxed { local, ty: box }) if name.is_boxed => self.set(.Boxed { local, ty: box }, value),
+            _ => self.bind(name.means, .Local(value)),
+        }
+    }
+    Ok(nil)
+}
+
+fn Gen.function_type(self, def: Function) -> Ty { self.concrete(def.note.ty.unwrap_or(Ty.Nil)) }
+
+/// A box, holding the zero of the type until it is set. That of a name that a `let` defines
+/// goes by a hidden one until then, so the name is not in scope before its definition.
+fn Gen.new_box(self, name: Str, ty: Ty) {
+    let val = self.val(ty)
+    let box = self.c.shapes.box_type(val)
+    let local = self.local(.Ref(box))
+    self.emit_all([val.zero(), .New(box), .LocalSet(local)])
+    self.bind(name, .Boxed { local, ty: box })
+}
+
+// Statements.
+
+/// A statement, leaving its value (a Nil for all but expressions). What leaves the code
+/// leaves none.
+pub fn Gen.stmt(self, kind: StmtKind) -> Result<Nil, Str> {
+    match kind {
+        .Expr(value) => return self.expr(value),
+        .Test { body, .. } => {
+            let ty = self.block_type(body)
+            let sites = self.can_suspend() && self.block_has_sites(body)
+            return self.resumable(sites, Some(self.val(ty)), fn() { self.block_value(body, ty) })
+        }
+        .Yield(value) => return if self.is_writers() { self.yield_part(value) } else { self.yield_item(value) },
+        .Return(value) => return self.return_value(value),
+        .Break | .Continue => return self.leave_loop(kind is .Break),
+        .ToElse => return self.leave_to_else(),
+        .Let { name, value, .. } => self.let_name(name, value)?,
+        // As a match with one arm, whose names are the block's.
+        .Unpack { pattern, value } => {
+            let ty = self.ty(value)
+            let lends = self.subject(value)?
+            let whole = self.stash(self.val(ty))
+            let left_out = self.match_pattern(pattern, whole, ty, lends, unpacking: true, None)?
+            self.drop_left_out(left_out)?
+        }
+        .LetElse { pattern, value, otherwise, .. } => self.let_else(pattern, value, otherwise)?,
+        .Assign { target, op, value } => return self.assign(target, op, value),
+        .Contract(claim) => self.claim(claim)?,
+        .Type(_) | .Trait(_) | .Impl(_) | .Fn(_) => {}
+    }
+    self.emit(.I32(0))
+    Ok(nil)
+}
+
+/// A block as an expression that gives a `ty`.
+pub fn Gen.block_value(self, body: List<Stmt>, ty: Ty) -> Result<Nil, Str> {
+    let _ = self.open(.Block(Some(self.val(ty))))
+    self.block(body)?
+    self.close()
+    Ok(nil)
+}
+
+fn Gen.return_value(self, value: Option<Expr>) -> Result<Nil, Str> {
+    match value {
+        Some(given) => self.take(given)?,
+        None if self.is_writers() => self.ended_well()?,
+        None => self.emit(.I32(0)),
+    }
+    self.give_result()
+}
+
+/// A condition of an `IfAll` is false.
+fn Gen.leave_to_else(self) -> Result<Nil, Str> {
+    let (label, outside) = self.context.elses.last().ok_or("no else to go to")?
+    self.unwind(from: outside)?
+    self.br(label)
+    Ok(nil)
+}
+
+fn Gen.leave_loop(self, is_break: Bool) -> Result<Nil, Str> {
+    let Loop { done, next, outside, round } = self.context.loops.last().ok_or("a break or continue outside a loop")?
+    self.unwind(from: if is_break { outside } else { round })?
+    self.br(if is_break { done } else { next })
+    Ok(nil)
+}
+
+fn Gen.let_name(self, name: Name, value: Expr) -> Result<Nil, Str> {
+    let ty = self.ty(value)
+    if (ty is .Iter { .. }) {
+        self.bind(name.means, .Iter(self.iter_of(value)?))
+        return Ok(nil)
+    }
+    if let Some(locals) = self.split_list(value)? {
+        self.bind(name.means, .Split(locals))
+        return Ok(nil)
+    }
+    self.take(value)?
+    if !name.is_boxed || !self.fill_box(name.means, self.val(ty)) {
+        self.bind_value(name.means, name.is_boxed, ty)
+    }
+    Ok(nil)
+}
+
+fn Gen.claim(self, claim: Claim) -> Result<Nil, Str> {
+    if claim.condition.note.is_proved {
+        return Ok(nil)
+    }
+    self.expr(claim.condition)?
+    self.emit(I32_EQZ)
+    let _ = self.open(.If(None))
+    self.broken(claim)?
+    self.close()
+    Ok(nil)
+}
+
+/// Fail, as the claim is false: with what it says, and the values that it shows.
+fn Gen.broken(self, claim: Claim) -> Result<Nil, Str> {
+    self.text("")
+    if claim.shown.len() == 0 {
+        self.text(claim.title)
+        self.run("concat")
+    }
+    for (i, shown) in claim.shown.iter().enumerate() {
+        self.text(if i == 0 { "{claim.title}, but {shown.name} is " } else { " and {shown.name} is " })
+        self.run("concat")
+        self.expr(shown.value)?
+        self.emit(.Call(self.c.repr(self.ty(shown.value))?))
+        self.run("clip")
+        self.run("concat")
+    }
+    self.text(if claim.shown.len() == 0 { ", but that is false" } else { "" })
+    self.run("concat")
+    self.run("fail")
+    Ok(nil)
+}
+
+// Assignments.
+
+/// `target = value`, or `target op= value`.
+fn Gen.assign(self, target: Expr, op: Option<Sign>, value: Expr) -> Result<Nil, Str> {
+    match target.runs() {
+        .Field { base, name } => self.assign_field(base, name, op, value)?,
+        .Var(name) | .Argument(name) => self.assign_name(name.means, self.ty(target), op, value)?,
+        .Index { base, index } => return self.assign_item(list: base, index, op, value),
+        _ => return Err("an assignment to what is no place"),
+    }
+    self.emit(.I32(0))
+    Ok(nil)
+}
+
+fn Gen.assign_field(self, object: Expr, field: Str, op: Option<Sign>, value: Expr) -> Result<Nil, Str> {
+    let ty = self.ty(object)
+    let (made, fields, index) = self.field_place(ty, field)?
+    let field_ty = fields[index].1
+    let val = self.val(field_ty)
+    // The object first, then the value, as the interpreter.
+    self.expr(object)?
+    let o = self.stash(.Ref(made))
+    self.take(value)?
+    var new = self.keep(val)
+    if let Some(sign) = op {
+        self.get_field(local: o, ty: made, field: index)
+        self.get(new)
+        self.assign_op(sign, ty: field_ty, value)?
+        new = self.keep(val)
+    }
+    // What the field held drops once it has the new value.
+    let old = if self.c.checker.is_affine(field_ty) { Some(self.local(val)) } else { None }
+    if let Some(local) = old {
+        self.get_field(local: o, ty: made, field: index)
+        self.emit(.LocalSet(local))
+    }
+    self.emit(.LocalGet(o))
+    self.get(new)
+    self.emit(.Set { ty: made, field: index })
+    if let Some(local) = old {
+        self.drop_old(local, field_ty)?
+    }
+    // A method's own object is checked when it returns.
+    let is_self = match object.runs() { .Var(name) | .Argument(name) => name.means == "self", _ => false }
+    if !is_self && !value.note.fits {
+        self.emit(.LocalGet(o))
+        self.keep_rules(ty)?
+        self.emit(DROP)
+    }
+    Ok(nil)
+}
+
+/// `op` for `x op= value`, on the two values on the stack: `ty` is x's.
+fn Gen.assign_op(self, op: Sign, ty: Ty, value: Expr) -> Result<Nil, Str> { self.operator(op, ty, right: self.ty(value), None, is_sure: value.note.sets_number) }
+
+/// What a place held, in the local `old`, was replaced: it drops.
+fn Gen.drop_old(self, old: Int, ty: Ty) -> Result<Nil, Str> {
+    let func = self.c.drop(ty)?
+    self.emit_all([.LocalGet(old), .Call(func)])
+    Ok(nil)
+}
+
+/// The global `name`, holding a resource, is defined again: what it held drops when the
+/// program is done.
+pub fn Gen.retire_global(self, name: Str, ty: Ty) -> Result<Nil, Str> {
+    let drop_old = self.c.drop_any(ty)?
+    let owe = self.c.owe(.Retired)
+    self.emit_all([.GlobalGet(self.c.globals[name].0), .RefFunc(drop_old), .Call(owe)])
+    Ok(nil)
+}
+
+/// `ty` is the variable's type: a shift's value may be of another.
+fn Gen.assign_name(self, name: Str, ty: Ty, op: Option<Sign>, value: Expr) -> Result<Nil, Str> {
+    let val = self.val(ty)
+    let value_ty = self.ty(value)
+    self.take(value)?
+    let binding = self.lookup(name)
+    if let Some(sign) = op {
+        let by = self.keep(self.val(value_ty))
+        match binding { Some(known) => self.get(known), None => self.get_global(name, message: "{name} has no value yet") }
+        self.get(by)
+        self.assign_op(sign, ty, value)?
+    }
+    let new = self.stash(val)
+    // What the variable held drops: a local's now, a global's when the program is done.
+    let drops = op is None && self.c.checker.is_affine(ty)
+    match binding {
+        Some(known) if drops => {
+            self.get(known)
+            let old = self.stash(val)
+            self.set(known, new)
+            self.emit(.LocalGet(old))
+            self.emit(.Call(self.c.drop(ty)?))
+        }
+        Some(known) => self.set(known, new),
+        None => {
+            if drops {
+                self.retire_global(name, ty)?
+            }
+            self.emit(.LocalGet(new))
+            self.set_global(name)
+        }
+    }
+    Ok(nil)
+}
+
+/// An item that is to change: the locals of its list (or Map), of its index, and of the value
+/// for there.
+pub record Found { at: Int, i: Int, new: Option<Int> }
+
+/// Work out the list (or Map) `list` that is to change at `index`, the index, and `new`, the
+/// value for there, in this order; then the list is found once more if that may have moved it,
+/// and gets items of its own. Unless it `is_sure`, a check that the index is in it follows.
+pub fn Gen.item_to_change(self, list: Expr, index: Expr, index_ty: Ty, new: Option<Expr>, is_sure: Bool) -> Result<Found, Str> {
+    let ty = self.ty(list)
+    let args = match new { Some(value) => [index, value], None => [index] }
+    let is_late = match list.steps() { Some(indexes) => shares_late(indexes, args), None => false }
+    let steps = if is_late { self.steps_to(list)? } else { [] }
+    if !is_late {
+        self.expr(list)?
+    }
+    let at = self.stash(self.val(ty))
+    // A Map keeps its key.
+    self.take(index)?
+    let i = self.stash(self.val(index_ty))
+    var given: Option<Int> = None
+    if let Some(value) = new {
+        self.take(value)?
+        given = Some(self.stash(self.val(self.ty(value))))
+    }
+    if steps.len() > 0 {
+        self.again(steps)?
+        self.emit(.LocalSet(at))
+    }
+    // A Map's own code does this.
+    let found = Found { at, i, new: given }
+    let struct_ty = match ty {
+        .Bytes => {
+            self.bytes_changeable(at)
+            self.c.m.rt_type("buf")
+        }
+        .List(_) => {
+            self.changeable(ty, at, what: 2)?
+            self.c.list_parts(ty)?.0
+        }
+        _ => return Ok(found),
+    }
+    if !is_sure {
+        self.check_index(ty: struct_ty, at, i)
+    }
+    Ok(found)
+}
+
+fn Gen.assign_item(self, list: Expr, index: Expr, op: Option<Sign>, value: Expr) -> Result<Nil, Str> {
+    let ty = self.ty(list)
+    if let Some(local) = self.split_item(list, index) {
+        self.take(value)?
+        if let Some(sign) = op {
+            let by = self.keep(self.val(self.ty(value)))
+            self.emit(.LocalGet(local))
+            self.get(by)
+            self.assign_op(sign, ty: ty.item(), value)?
+        }
+        self.emit_all([.LocalSet(local), .I32(0)])
+        return Ok(nil)
+    }
+    let map = map_types(ty)
+    let item_ty = match (map, ty) { (Some((_, held)), _) => held, (_, .List(item)) => item, _ => Ty.Integer(.U8) }
+    let item_val = self.val(item_ty)
+    let index_ty = match map { Some((key, _)) => key, None => INT }
+    let Found { at, i, new: given } = self.item_to_change(list, index, index_ty, Some(value), is_sure: value.note.sets_index)?
+    var new = given.ok_or("an assignment has a value")?
+    if let Some(sign) = op {
+        self.item(ty, at, i)?
+        self.emit(.LocalGet(new))
+        self.assign_op(sign, ty: item_ty, value)?
+        new = self.stash(item_val)
+    }
+    // As for a field.
+    let old = if self.c.checker.is_affine(item_ty) { Some(self.local(item_val)) } else { None }
+    if let Some(local) = old {
+        self.item(ty, at, i)?
+        self.emit(.LocalSet(local))
+    }
+    if map is Some(_) {
+        let set = self.c.map_method("Map.insert", ty)?
+        // A function like any other: it gives a Nil itself.
+        self.emit_all([.LocalGet(at), .LocalGet(i), .LocalGet(new), .Call(set)])
+    } else {
+        let array = self.items_at(ty, at, i)?
+        self.emit(.LocalGet(new))
+        self.array_set(array, item_ty)
+        if let Some(local) = old {
+            self.drop_old(local, item_ty)?
+        }
+        self.emit(.I32(0))
+    }
+    Ok(nil)
+}

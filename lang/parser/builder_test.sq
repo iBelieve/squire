@@ -1,0 +1,75 @@
+// Tests of builder.sq.
+
+/// What the small runtime's one function goes by.
+let SMALL_FUNCS = "abs add add_char add_float add_int add_part add_short add_str add_u64 alloc buf_give_back buf_hold buf_lend buf_new buf_out buf_own buf_share byte_text bytes_concat bytes_copy bytes_eq bytes_given bytes_hex bytes_items bytes_list bytes_of_list bytes_of_str bytes_pop bytes_pop_first bytes_push bytes_push_bytes bytes_push_str bytes_set_bytes bytes_slice bytes_to_mem bytes_utf8 bytes_zeros cabi_realloc char_len char_str chars check_byte_slice check_char child_done clip close_call concat context_get context_set copy_resumed copying debug_char debug_str div err_result fail fail_added fail_assert fail_byte_at fail_div0 fail_empty_in fail_index fail_index_in fail_overflow fail_place fail_pop fail_slice fail_slice_in fail_todo fail_too_long fail_too_long_in fail_walked fail_walked_in float_to_int float_to_str fmod free give given given_up go_on_spawned graft hash_mix hash_str hex_str int_to_str is_used join leave_walks lend lent_past mul neg ok_result open_call parse_float parse_int part_read pop_frame post_return print push_frame range_index range_len range_list region region_end region_free rem resume resumed run_program spawn spawned_done split stop_writer str_byte_slice str_char_at str_char_at_byte str_cmp str_eq str_given str_substring str_to_mem sub substr subtask_drop switch_to task_new text_made text_start to_char total_key u64_to_str unlend wait_host waitable_join waitable_set_drop waitable_set_new waitable_set_poll walk_off walk_on walks_of_others writer_new written yield_now widen_u8_32 widen_u8_64 widen_s32_64 from_mem from_mem_16 from_mem_32 from_mem_int from_mem_float start_to_mem to_mem_16 to_mem_32 to_mem_int to_mem_float check_byte_slice add_short look tell future_new future_read future_write future_drop_read future_drop_write"
+
+/// And the types with the same number.
+let SMALL_TYPES = "arr_16 arr_32 arr_float arr_int arr_str buf call drop_fn frames list_16 list_32 list_8 list_float list_int list_str main_fn owed owed_list range run task task_fn used walk writer writer_fn"
+
+/// A runtime with a print, a function `fail` and the types that texts need.
+pub fn small_runtime() -> Runtime {
+    let no_items = fn(id: U8) { Section { id, count: 0, items: bytes(0) } }
+    Runtime {
+        sections: [1, 2, 3, 6, 7, 10, 11, 12].iter().map(fn(id) { no_items(u8(id)) }).to_list(),
+        funcs: [Func { ty: 0, code: None }, Func { ty: 1, code: Some(function_code([], [])) }],
+        segments: [Segment { bytes: bytes([1, 1, 7]), is_passive: true }],
+        types: 3,
+        globals: 1,
+        func_names: SMALL_FUNCS.split(" ").iter().map(fn(name) { (name, u32(1)) }).to_list(),
+        type_names: [("bytes", 1)] + SMALL_TYPES.split(" ").iter().map(fn(name) { (name, u32(2)) }).to_list(),
+        global_names: ["mode", "owed_unowned", "owed_unowned_len", "owed_retired", "owed_retired_len", "owed_work", "owed_work_len", "drop_error", "lent_len", "may_drop", "call", "copied", "current", "main_part", "returned"].iter().map(fn(name) { (name, u32(0)) }).to_list(),
+        tag_names: [("fail", 0)],
+        names: Names { funcs: [(1, "rt.fail")], locals: [], types: [(1, "rt.bytes")], globals: [], datas: [], fields: [(1, [(0, "a")])], tags: [] },
+    }
+}
+
+test "the runtime's things have numbers" {
+    let m = Builder.new(small_runtime())
+    assert_eq((m.rt("fail"), m.rt_type("arr_str"), m.rt_global("mode"), m.rt_tag("fail")), (1, 2, 0, 0))
+}
+
+test "types are written once each, after the runtime's" {
+    let m = Builder.new(small_runtime())
+    let f = m.func_type(params: [.I32], results: [.I64])
+    assert_eq((f, m.func_type(params: [.I32], results: [.I64]), m.func_type(params: [], results: [.V128])), (3, 3, 4))
+    let array = m.reserve_type()
+    m.define_array(array, .Ref(200))
+    let _ = m.plain_struct([Field.plain(.F64, true)], is_final: false, of: None)
+    let of = m.plain_struct([Field.plain(.F32, false)], is_final: true, of: Some(6))
+    m.define_struct(m.reserve_type(), Layout.new([Field.tag(2)], fixed: 1), is_final: false, of: None)
+    assert_eq((of, m.layouts.keys().to_list()), (7, [8]))
+    assert_eq((m.plain_func_type(params: [], results: [.I32]), m.plain_func_type(params: [], results: [.I32])), (PLAIN, PLAIN))
+    let written = [0x4e, 6, 0x60, 1, 0x7f, 1, 0x7e, 0x60, 0, 1, 0x7b, 0x5e, 0x63, 0xc8, 1, 1, 0x50, 0, 0x5f, 1, 0x7c, 1, 0x4f, 1, 6, 0x5f, 1, 0x7d, 0, 0x50, 0, 0x5f, 1, 0x78, 0]
+    assert_eq(m.all_types()?, (bytes((written + [0x60, 0, 1, 0x7f]).iter().map(u8).to_list()), 2))
+    let _ = m.reserve_type()
+    assert_eq(m.all_types(), Err("a type was never defined"))
+}
+
+test "texts are kept once each" {
+    let m = Builder.new(small_runtime())
+    assert_eq((m.text("ab"), m.text("c"), m.text("ab")), ((0, 0, 2), (1, 2, 2), (0, 0, 2)))
+    assert_eq(m.data(bytes([255])), 3)
+    assert_eq(m.texts, bytes([97, 98, 99, 255]))
+}
+
+test "a module has what the program adds" {
+    let m = Builder.new(small_runtime())
+    let run = m.add_func(m.plain_func_type(params: [], results: []))
+    let host = m.add_func(m.func_type(params: [], results: []))
+    m.import(host, module: "a", name: "b")
+    m.print_to(Some(host))
+    m.define_func(run, function_code([.I32], [.Call(host), .RefFunc(run)]))
+    m.declare(run)
+    m.name_func(run, "main")
+    m.name_locals(run, [(1, "y"), (0, "x")])
+    m.name_type(3, "T", ["z"])
+    m.name_global(m.add_global(.I32, true, [.I32(0)]), "g")
+    m.export_func("run", run)
+    let _ = m.text("hi")
+    let whole = m.finish(true)?.hex()
+    for name in ["run", "main", "rt.fail", "cabi_realloc", "hi", "texts"] {
+        assert(whole.contains(bytes(name).hex()), "{name}")
+    }
+    m.print_to(None)
+    assert(m.finish(false)?.len() > 0, "it is written without names too")
+}

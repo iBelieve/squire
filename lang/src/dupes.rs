@@ -311,7 +311,7 @@ struct CodeLines(Vec<u32>);
 /// of lines `1..=n` have a token.
 fn code_lines(source: &str) -> CodeLines {
     let mut has = Vec::new();
-    for token in lex(source).unwrap_or_default() {
+    for token in lex(source).expect("the code was read already") {
         if !matches!(token.tok, Tok::Newline | Tok::Eof) {
             let line = token.line as usize;
             if has.len() <= line {

@@ -8,7 +8,7 @@ use @/tree/{Arg, CaseName, Expr, FieldValue, Name}
 /// the parameter of that name.
 fn Arg.variable(self) -> Option<Str> { match self.value.kind { .Var(name) | .Argument(name) => Some(name.text), _ => None } }
 
-fn CaseName.again(self) -> CaseName { CaseName { owner: Name { text: self.owner.text, means: self.owner.means }, ..self } }
+fn CaseName.again(self) -> CaseName { CaseName { owner: Name.meaning(text: self.owner.text, means: self.owner.means), ..self } }
 
 /// A copy of a constant, for one more place that it goes.
 pub fn Expr.again(self) -> Expr {

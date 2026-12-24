@@ -1,0 +1,471 @@
+// The code of patterns: `match`, `let` with a pattern, `let ... else` and `while let`.
+//
+// A pattern's code goes to a label if the value in a local does not fit, and otherwise binds
+// its names. What it leaves out that holds a resource drops, unless the match only looks.
+use @/gen/{Gen, LeftOut}
+use @/ops/{I32_EQ, I32_EQZ, I32_GT_U, I32_NE, I32_SUB, I64_GT_U, I64_NE, I64_SUB, Op, UNREACHABLE}
+use @/shapes/Case
+use @/tree/{Arm, Expr, FieldPattern, Form, Integer, Maker, Name, Pattern, Stmt}
+use @/types/Ty
+use @/numbers/whole
+use @/walk/{in_arms, stmts, uses_name}
+
+/// Whether a match on `expr` (or a `let` taking it apart) only looks, lending what it names:
+/// a field, a global or a lent variable. Otherwise it takes the value.
+fn Gen.lends(self, expr: Expr) -> Bool {
+    match expr.runs() {
+        .Var(name) | .Argument(name) => match self.lookup(name.means) { Some(.Local(local)) => self.lent.contains(local), _ => true },
+        kind => kind.is_place(),
+    }
+}
+
+/// Push the value that a match or a `while let` matches, and say whether it only looks at it.
+pub fn Gen.subject(self, expr: Expr) -> Result<Bool, Str> {
+    let lends = self.lends(expr)
+    if lends { self.expr(expr)? } else { self.take(expr)? }
+    Ok(lends)
+}
+
+/// The number of a character past the last.
+let CHARS = 0x10ffff
+
+/// Match the value in the local `at`, a `ty`, against `pattern`, going to `misfit` if it does
+/// not fit (a `let`'s always does), and binding its names, lent if `lends`. Gives the parts
+/// holding resources that it does not name, to drop, unless it lends.
+pub fn Gen.match_pattern(self, pattern: Pattern, at: Int, ty: Ty, lends: Bool, unpacking: Bool, misfit: Option<Int>) -> Result<List<LeftOut>, Str> {
+    let matching = self.matching
+    let lending = matching.lending
+    let unpacks = matching.unpacking
+    let outer = take(matching.left_out)
+    matching.lending = lends
+    matching.unpacking = unpacking
+    // A `let`'s pattern never fails, so never goes there.
+    self.pattern(pattern, at, ty, misfit.unwrap_or(0))?
+    matching.lending = lending
+    matching.unpacking = unpacks
+    Ok(replace(matching.left_out, list(outer)))
+}
+
+/// Go to `misfit` if the value in the local is not this one.
+fn Gen.must_be(self, at: Int, value: Op, misfit: Int) {
+    self.emit_all([.LocalGet(at), value, if value is .I64(_) { I64_NE } else { I32_NE }])
+    self.br_if(misfit)
+}
+
+fn Gen.pattern(self, pattern: Pattern, at: Int, ty: Ty, misfit: Int) -> Result<Nil, Str> {
+    match pattern {
+        .Any => if !self.matching.lending && self.c.checker.is_affine(ty) { self.leave_out(at, ty) },
+        .Bind(name) => self.name_part(name, at, ty),
+        .Or(either) => return self.match_either(pattern, either, at, ty, misfit),
+        .Tuple(parts) => {
+            let Some(.Record { ty: made, fields }) = self.c.shapes.shape_of(ty) else { return Err("a {ty.shown()} is not a tuple") }
+            for (i, part) in parts.iter().enumerate() {
+                self.part(part, struct_at: at, made, field: i, fields[i].1, misfit)?
+            }
+        }
+        // A number that the type cannot hold never matches.
+        .Int(n) => match ty.width() {
+            Some(width) if !width.fits(n) => self.br(misfit),
+            _ => self.must_be(at, .I64(n.held()), misfit),
+        },
+        .Char(ch) => self.must_be(at, if ty.width() is Some(_) { .I64(int(ch)) } else { .I32(int(ch)) }, misfit),
+        .Range { start, end, included, .. } => self.in_range(at, ty, start, end, included, misfit),
+        .Bool(b) => self.must_be(at, .I32(if b { 1 } else { 0 }), misfit),
+        .Const(name) => match self.c.checker.with_values(pattern) {
+            .Const(_) => return Err("{name.means} has no known value"),
+            value => return self.pattern(value, at, ty, misfit),
+        },
+        .Str(text) => self.must_be_text(at, text, misfit),
+        .Case { case, inner } => return self.case_pattern(case.name, inner, at, ty, misfit),
+        .Fields { maker, fields, .. } => return self.fields_of(maker, fields, at, ty, misfit),
+    }
+    Ok(nil)
+}
+
+/// Match field `field` of the struct in a local.
+fn Gen.part(self, pattern: Pattern, struct_at: Int, made: Int, field: Int, ty: Ty, misfit: Int) -> Result<Nil, Str> {
+    let local = self.local(self.val(ty))
+    self.get_field(local: struct_at, ty: made, field)
+    self.emit(.LocalSet(local))
+    self.pattern(pattern, local, ty, misfit)
+}
+
+/// The value in the local goes by `name`.
+fn Gen.name_part(self, name: Name, at: Int, ty: Ty) {
+    match self.matching.named {
+        Some(named) => { self.matching.named = Some(named + [(name, at, ty)]) }
+        None => {
+            self.emit(.LocalGet(at))
+            self.bind_value(name.means, name.is_boxed, ty)
+        }
+    }
+}
+
+/// Within the range if as far from its start as it is long, or less: one test, unsigned.
+fn Gen.in_range(self, at: Int, ty: Ty, start: Option<Integer>, end: Option<Integer>, included: Bool, misfit: Int) {
+    let (least, most) = match ty.width() { Some(width) => (width.min(), width.max()), None => (whole(0), whole(CHARS)) }
+    let from = start.unwrap_or(least)
+    let to = match end { Some(last) if included => last, Some(after) => after.previous(), None => most }
+    if to.is_less(from) {
+        self.br(misfit)
+        return nil
+    }
+    let length = to.held().wrapping_sub(from.held())
+    self.emit(.LocalGet(at))
+    // Nothing is below an unsigned type's 0.
+    if ty.width() is Some(_) {
+        self.emit_all([.I64(from.held()), I64_SUB, .I64(length), I64_GT_U])
+    } else {
+        self.emit_all([.I32(from.held()), I32_SUB, .I32(length), I32_GT_U])
+    }
+    self.br_if(misfit)
+}
+
+/// Most texts differ in length, or in their first byte: no call for those.
+fn Gen.must_be_text(self, at: Int, text: Str, misfit: Int) {
+    let content = bytes(text)
+    self.emit_all([.LocalGet(at), .ArrayLen, .I32(content.len()), I32_NE])
+    self.br_if(misfit)
+    if content.len() == 0 {
+        return nil
+    }
+    self.emit_all([.LocalGet(at), .I32(0), .Array { code: 0x0d, ty: self.c.m.rt_type("bytes") }, .I32(int(content[0])), I32_NE])
+    self.br_if(misfit)
+    self.emit(.LocalGet(at))
+    self.text(text)
+    self.run("str_eq")
+    self.emit(I32_EQZ)
+    self.br_if(misfit)
+}
+
+/// The enum's struct, and its cases.
+pub fn Gen.enum_parts(self, ty: Ty) -> Result<(Int, List<Case>), Str> {
+    match self.c.shapes.shape_of(ty) { Some(.Enum { base, cases }) => Ok((base, cases)), _ => Err("{ty.shown()} is not an enum") }
+}
+
+/// The number of the case `name`, and the case.
+pub fn case_named(ty: Ty, cases: List<Case>, name: Str) -> Result<(Int, Case), Str> { cases.iter().enumerate().find(fn(one) { one.1.name == name }).ok_or("{ty.shown()} has no case {name}") }
+
+/// Go to `misfit` unless the value in the local is the case with this number.
+fn Gen.must_be_case(self, at: Int, base: Int, tag: Int, misfit: Int) {
+    self.get_field(local: at, ty: base, field: 0)
+    self.emit_all([.I32(tag), I32_NE])
+    self.br_if(misfit)
+}
+
+fn Gen.case_pattern(self, name: Str, inner: Option<Pattern>, at: Int, ty: Ty, misfit: Int) -> Result<Nil, Str> {
+    let (base, cases) = self.enum_parts(ty)?
+    let (tag, case) = case_named(ty, cases, name)?
+    self.must_be_case(at, base, tag, misfit)
+    if let (Some(within), .One(held)) = (inner, case.holds) {
+        let val = self.val(held)
+        self.held(local: at, ty: case.ty, field: 1)
+        let part = self.stash(val)
+        return self.pattern(within, part, held, misfit)
+    }
+    Ok(nil)
+}
+
+/// Match a record's fields, or a case's.
+fn Gen.fields_of(self, maker: Maker, patterns: List<FieldPattern>, at: Int, ty: Ty, misfit: Int) -> Result<Nil, Str> {
+    match self.c.shapes.shape_of(ty) {
+        Some(.Record { ty: made, fields }) => self.fields_pattern(patterns, at, made, first: 0, fields, misfit),
+        Some(.Enum { base, cases }) => {
+            let (tag, made, fields) = case_fields(ty, cases, maker.own_name())?
+            self.must_be_case(at, base, tag, misfit)
+            let case = self.local(.Ref(made))
+            self.emit_all([.LocalGet(at), .Cast(made), .LocalSet(case)])
+            self.fields_pattern(patterns, at: case, made, first: 1, fields, misfit)
+        }
+        _ => Err("a {ty.shown()} has no fields"),
+    }
+}
+
+/// The case `name` of the enum `ty`, one with named fields: its number, its struct and its
+/// fields.
+pub fn case_fields(ty: Ty, cases: List<Case>, name: Str) -> Result<(Int, Int, List<(Str, Ty)>), Str> {
+    let (tag, case) = case_named(ty, cases, name)?
+    match case.holds {
+        .Fields(fields) => Ok((tag, case.ty, fields)),
+        _ => Err("{ty.shown()} has no case {name} with named fields"),
+    }
+}
+
+/// What the patterns of some of the fields say of this one.
+fn field_pattern(patterns: List<FieldPattern>, name: Str) -> Pattern { patterns.iter().find(fn(one) { one.name == name }).map(fn(one) { one.pattern }).unwrap_or(Pattern.Any) }
+
+/// Match the fields of the struct in the local, the first of which is its field `first`: in
+/// the type's order, as the interpreter.
+fn Gen.fields_pattern(self, patterns: List<FieldPattern>, at: Int, made: Int, first: Int, fields: List<(Str, Ty)>, misfit: Int) -> Result<Nil, Str> {
+    for (i, (name, ty)) in fields.iter().enumerate() {
+        let inner = field_pattern(patterns, name)
+        // Nothing to look at, or to drop.
+        if inner is .Any && (self.matching.lending || !self.c.checker.is_affine(ty)) {
+            continue
+        }
+        self.part(inner, struct_at: at, made, field: first + i, ty, misfit)?
+    }
+    Ok(nil)
+}
+
+/// Match `either`, the patterns between the `|`s of `pattern`: the first that fits. What it
+/// names goes in the same locals, whichever that is.
+fn Gen.match_either(self, pattern: Pattern, either: List<Pattern>, at: Int, ty: Ty, misfit: Int) -> Result<Nil, Str> {
+    let matching = self.matching
+    let names = pattern.names()
+    let outer = replace(matching.named, Some([]))
+    let before = list(matching.left_out)
+    let owns = !matching.lending && self.c.checker.is_affine(ty)
+    var bound: List<(Name, Int, Ty)> = []
+    // Which one fits, if they may leave out different parts.
+    let which = if owns && names.len() > 0 { Some(self.local(.I32)) } else { None }
+    let fits = self.open(.Block(None))
+    for (i, one) in either.iter().enumerate() {
+        let next = self.open(.Block(None))
+        let from = matching.left_out.len()
+        self.pattern(one, at, ty, misfit: next)?
+        let named = replace(matching.named, Some([])).unwrap_or([])
+        for (n, name) in names.iter().enumerate() {
+            let (_, local, part_ty) = named.iter().find(fn(other) { other.0.means == name.means }).ok_or("a pattern between | does not name {name.text}")?
+            if i == 0 {
+                bound.push((name, self.local(self.val(part_ty)), part_ty))
+            }
+            self.emit_all([.LocalGet(local), .LocalSet(bound[n].1)])
+        }
+        if let Some(chosen) = which {
+            self.emit_all([.I32(i), .LocalSet(chosen)])
+            for k in from..matching.left_out.len() {
+                let part = matching.left_out[k]
+                matching.left_out[k] = LeftOut { when: part.when + [(chosen, i)], ..part }
+            }
+        }
+        self.br(fits)
+        self.close()
+    }
+    self.br(misfit)
+    self.close()
+    matching.named = outer
+    if names.len() == 0 {
+        // The whole value is left out, whichever fits.
+        matching.left_out = list(before)
+        if owns {
+            self.leave_out(at, ty)
+        }
+    }
+    for (name, local, part_ty) in bound {
+        self.name_part(name, local, part_ty)
+    }
+    Ok(nil)
+}
+
+/// The part in the local, holding a resource, has no name.
+fn Gen.leave_out(self, local: Int, ty: Ty) { self.matching.left_out.push(LeftOut { local, ty, when: [] }) }
+
+/// Drop the parts that a match left out, the last first.
+pub fn Gen.drop_left_out(self, parts: List<LeftOut>) -> Result<Nil, Str> {
+    if parts.len() == 0 {
+        return Ok(nil)
+    }
+    let first = self.local(.Ref(self.c.m.rt_type("bytes")))
+    for part in parts.rev() {
+        for (which, i) in part.when {
+            self.emit_all([.LocalGet(which), .I32(i), I32_EQ])
+            let _ = self.open(.If(None))
+        }
+        self.drop_guarded(part.local, part.ty, first)?
+        for _ in part.when {
+            self.close()
+        }
+    }
+    self.throw_first(first)
+    Ok(nil)
+}
+
+/// The names that the pattern of a `let` binds, in a value of type `ty`, and the type of what
+/// each names.
+pub fn Gen.names_in(self, pattern: Pattern, ty: Ty) -> Result<List<(Name, Ty)>, Str> {
+    var names: List<(Name, Ty)> = []
+    match pattern {
+        .Bind(name) => names.push((name, ty)),
+        .Or(either) => return self.names_in(either[0], ty),
+        .Case { case, inner: Some(within) } => {
+            let (_, cases) = self.enum_parts(ty)?
+            return self.names_in(within, case_named(ty, cases, case.name)?.1.one()?)
+        }
+        .Tuple(_) | .Fields { .. } => {
+            let fields = match (self.c.shapes.shape_of(ty), pattern) {
+                (Some(.Record { fields, .. }), _) => fields,
+                (Some(.Enum { cases, .. }), .Fields { maker, .. }) => case_fields(ty, cases, maker.own_name())?.2,
+                _ => [],
+            }
+            for (part, part_ty) in inner_patterns(pattern, fields) {
+                for name in self.names_in(part, part_ty)? {
+                    names.push(name)
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(names)
+}
+
+/// The pattern within that of a `let` for each of the fields of the tuple or record that it
+/// takes apart, and the field's type.
+pub fn inner_patterns(pattern: Pattern, fields: List<(Str, Ty)>) -> List<(Pattern, Ty)> {
+    fields.iter().enumerate().map(fn(field) {
+        let (i, (name, ty)) = field
+        match pattern {
+            .Tuple(parts) => (parts[i], ty),
+            .Fields { fields: patterns, .. } => (field_pattern(patterns, name), ty),
+            _ => (Pattern.Any, ty),
+        }
+    }).to_list()
+}
+
+// Matches.
+
+/// `match subject { ... }`, which gives a `ty`.
+pub fn Gen.match_arms(self, subject: Expr, arms: List<Arm>, form: Form, ty: Ty) -> Result<Nil, Str> {
+    let subject_ty = self.ty(subject)
+    let subject_val = self.val(subject_ty)
+    let val = self.val(ty)
+    // `is` only looks at a variable too.
+    let only_looks = form is .Is && subject.runs().is_place()
+    if only_looks {
+        self.expr(subject)?
+    }
+    let lends = only_looks || self.subject(subject)?
+    let at = self.stash(subject_val)
+    self.frames.push([])
+    if lends {
+        self.lend(subject, at, subject_ty, is_named: fn(name) { uses_name(in_arms(arms), name) })?
+    }
+    let done = self.open(.Block(Some(val)))
+    let taken = self.local(.I32)
+    for (i, arm) in arms.iter().enumerate() {
+        let next = self.open(.Block(None))
+        self.context.scopes.push([])
+        self.frames.push([])
+        var left_out: List<LeftOut> = []
+        self.chosen(taken, i, next, fn() {
+            left_out = self.match_pattern(arm.pattern, at, subject_ty, lends, unpacking: false, Some(next))?
+            Ok(nil)
+        })?
+        if let Some(guard) = arm.guard {
+            self.guard(guard, at, subject_ty, lends, next)?
+        }
+        // Resources that the pattern does not name end here; those that it names are the
+        // arm's.
+        self.resumable(sites: false, None, fn() { self.drop_left_out(left_out) })?
+        self.take(arm.body)?
+        let _ = self.context.scopes.pop()
+        // Without an else, nothing takes the value.
+        if form is .IfLet {
+            self.discard(self.ty(arm.body))?
+            self.emit(.I32(0))
+        }
+        self.close_frame()?
+        self.br(done)
+        self.close()
+    }
+    // The checker made sure that some arm fits.
+    self.emit(UNREACHABLE)
+    self.close()
+    self.close_frame()
+}
+
+/// The guard of a match's arm whose pattern fits: go to `next` if it is false. It only looks
+/// at what the pattern names; until it is true, the value matched, in the local `at`, is whole
+/// and the match's.
+fn Gen.guard(self, guard: Expr, at: Int, ty: Ty, lends: Bool, next: Int) -> Result<Nil, Str> {
+    let sites = self.can_suspend() && self.has_sites(guard)
+    var named: List<Int> = []
+    for (_, binding) in self.context.scopes[self.context.scopes.len() - 1] {
+        if let .Local(local) = binding {
+            if !self.lent.contains(local) {
+                named.push(local)
+                self.lent.insert(local)
+            }
+        }
+    }
+    let frame = self.frames.len() - 1
+    let owned = self.frames[frame]
+    self.frames[frame] = if !lends && self.c.checker.is_affine(ty) { [(at, ty)] } else { [] }
+    self.resumable(sites, Some(.I32), fn() { self.expr(guard) })?
+    self.emit(I32_EQZ)
+    self.br_if(next)
+    self.frames[frame] = owned
+    for local in named {
+        let _ = self.lent.remove(local)
+    }
+    Ok(nil)
+}
+
+/// `let pattern = value else { ... }`: the names are the block's, and so are the resources
+/// that they hold, but not in the `else`.
+pub fn Gen.let_else(self, pattern: Pattern, value: Expr, otherwise: List<Stmt>) -> Result<Nil, Str> {
+    let ty = self.ty(value)
+    let lends = self.subject(value)?
+    let at = self.stash(self.val(ty))
+    let fits = self.open(.Block(None))
+    let misfit = self.open(.Block(None))
+    self.resuming_in(misfit)
+    self.context.scopes.push([])
+    self.frames.push([])
+    let left_out = self.match_pattern(pattern, at, ty, lends, unpacking: true, Some(misfit))?
+    let named = self.context.scopes.pop()
+    let owned = self.frames.pop()
+    self.drop_left_out(left_out)?
+    self.br(fits)
+    self.close()
+    if !lends && self.c.checker.is_affine(ty) {
+        self.resumable(sites: false, None, fn() { self.drop_all([(at, ty)]) })?
+    }
+    self.block(otherwise)?
+    self.emit(UNREACHABLE)
+    self.close()
+    let scope = self.context.scopes.len() - 1
+    for one in named {
+        self.context.scopes[scope].push(one)
+    }
+    for (local, part_ty) in owned {
+        self.owns(local, part_ty)
+    }
+    Ok(nil)
+}
+
+/// `while let pattern = value { ... }`.
+pub fn Gen.while_let(self, pattern: Pattern, value: Expr, body: List<Stmt>) -> Result<Nil, Str> {
+    let ty = self.ty(value)
+    let at = self.local(self.val(ty))
+    let done = self.open(.Block(None))
+    let top = self.open(.Loop)
+    let lends = self.subject(value)?
+    self.emit(.LocalSet(at))
+    let misfit = self.open(.Block(None))
+    self.enter_loop(done, next: top)
+    self.context.scopes.push([])
+    self.frames.push([])
+    // Resuming in the body, its names have their values already.
+    self.resumable(sites: false, None, fn() {
+        let left_out = self.match_pattern(pattern, at, ty, lends, unpacking: false, Some(misfit))?
+        self.drop_left_out(left_out)
+    })?
+    if lends {
+        self.lend(value, at, ty, is_named: fn(name) { uses_name(stmts(body), name) })?
+    }
+    self.discarded_block(body)?
+    let _ = self.context.scopes.pop()
+    let _ = self.context.loops.pop()
+    self.close_frame()?
+    self.br(top)
+    self.close()
+    // What does not fit ends here, and so does the loop.
+    if !lends && self.c.checker.is_affine(ty) {
+        self.drop_all([(at, ty)])?
+    }
+    self.close()
+    self.close()
+    self.emit(.I32(0))
+    Ok(nil)
+}

@@ -95,7 +95,10 @@ impl Reader<'_> {
             return None;
         }
         let has = self.number();
+        let number = self.notes;
+        self.notes += 1;
         Some(Box::new(Note {
+            number,
             ty: (has & HAS_TYPE != 0).then(|| self.known_type()),
             callee: (has & HAS_CALLEE_TYPE != 0).then(|| self.known_type()),
             target: None,

@@ -1,0 +1,343 @@
+// Functions that can suspend, as code that can stop and pick up again where it stopped
+// (WebAssembly has no way yet to switch stacks on every engine that Squire runs on).
+//
+// The checker works out which functions can suspend, and in a copy of a function each call
+// either can or cannot. A function with a call that can (a site) runs in one of three modes,
+// in the runtime's global `mode`:
+//
+// - running (0): as any function;
+// - unwinding (1): a call that it made suspended. At once, it notes the site in its local
+//   `resume`, saves all its locals in a struct on the running task's stack, and returns, so
+//   its caller unwinds too, up to the task's start;
+// - rewinding (2): its task resumes. It takes its locals back, then goes straight to the
+//   site: each piece of code before it is skipped, and each value that it made is taken from
+//   the local that kept it (`resumable`). At the site the call is made again, rewinding the
+//   callee, until the place that suspended sees mode 2, goes back to running, and carries on.
+//
+// Only code that can suspend pays: a function with no site is compiled as any other, and a
+// piece with no site in one that can suspend runs as before but for one test of the mode.
+use @/calls/HOST
+use @/compiler/Compiler
+use @/gen/{For, Gen}
+use @/ops/{ELSE, END, I32_EQ, I32_LT_U, I32_NE, I32_OR, I32_SUB, RETURN, Val}
+use @/tree/{Expr, Stmt, StmtKind}
+use @/types/Ty
+use @/walk/Node
+
+/// The most fields that a struct may have, so the most locals that a function that can
+/// suspend may save.
+let MAX_FRAME = 10_000
+
+pub let UNWINDING = 1
+pub let REWINDING = 2
+
+/// A function that can suspend, as it is compiled.
+class Suspends {
+    /// The local with the site that it suspended at.
+    resume: Int,
+    /// The label of the block that its code is in: leaving it saves the locals.
+    unwind: Int,
+    /// How many sites so far: each one's number.
+    var sites: Int,
+    /// Whether the code being compiled holds a site, so that each piece of it is
+    /// `resumable`: what runs before the site must not run again as it resumes.
+    var is_path: Bool,
+}
+
+/// Whether a function can suspend, and which of its code holds sites.
+pub class Suspending {
+    var how: Option<Suspends>,
+    /// The number of the place where the code being compiled goes. The notes of its
+    /// expressions say what they hold there: the same code in another place, or given other
+    /// functions, may hold others.
+    var place: Int,
+    /// For each loop over an Iter whose function's code is being compiled in place (the
+    /// innermost last): whether the loop's body holds a site, and the place around it. Each
+    /// `yield` there runs that body, so it holds a site if the body does.
+    var expansions: List<(Bool, Int)>,
+}
+
+pub fn Suspending.new(c: Compiler) -> Suspending { Suspending { how: None, place: c.new_place(), expansions: [] } }
+
+fn Compiler.new_place(self) -> Int {
+    self.places.count += 1
+    self.places.count
+}
+
+/// Whether calling something of this type, which is concrete, can suspend.
+pub fn Ty.can_suspend(self) -> Bool { self is .Fn { eff: .Suspends, .. } }
+
+/// Whether this function can suspend.
+pub fn Gen.can_suspend(self) -> Bool { self.suspending.how is Some(_) }
+
+/// Whether the code being compiled has to be resumable.
+fn Gen.on_path(self) -> Bool { match self.suspending.how { Some(how) => how.is_path, None => false } }
+
+// Which code holds sites.
+
+/// Whether `expr` holds a site, not counting the functions that it makes.
+pub fn Gen.has_sites(self, expr: Expr) -> Bool {
+    let place = self.suspending.place
+    if let Some((looked_at, found)) = expr.note.sites {
+        if looked_at == place {
+            return found
+        }
+    }
+    let found = self.sites_in(expr)
+    expr.note.sites = Some((place, found))
+    found
+}
+
+fn Gen.sites_in(self, expr: Expr) -> Bool {
+    // An Iter that a function hands on runs the loop's body too.
+    if self.yield_sites() && expr.note.ty is Some(.Iter { .. }) {
+        return true
+    }
+    let kind = expr.runs()
+    match kind {
+        .Call { .. } | .Method { .. } if self.is_site(expr) => true,
+        .For { items, .. } => match expr.note.means {
+            Some(loop) => self.has_sites(items) || self.has_sites(loop),
+            // The code of an Iter that suspends is compiled in the loop.
+            None => self.ty(items) is .Iter { eff: .Suspends, .. } || self.any_sites(kind.parts(into_functions: false)),
+        },
+        _ => self.any_sites(kind.parts(into_functions: false)),
+    }
+}
+
+fn Gen.any_sites(self, nodes: List<Node>) -> Bool {
+    nodes.iter().any(fn(node) { match node { .Expr(expr) => self.has_sites(expr), .Stmt(stmt) => self.stmt_has_sites(stmt.kind) } })
+}
+
+pub fn Gen.block_has_sites(self, body: List<Stmt>) -> Bool { body.iter().any(fn(stmt) { self.stmt_has_sites(stmt.kind) }) }
+
+pub fn Gen.stmt_has_sites(self, kind: StmtKind) -> Bool {
+    match kind {
+        .Test { body, .. } => self.block_has_sites(body),
+        .Yield(value) => self.yield_sites() || self.has_sites(value),
+        .Let { value, .. } | .Unpack { value, .. } | .Expr(value) | .Return(Some(value)) => self.has_sites(value),
+        .LetElse { value, otherwise, .. } => self.has_sites(value) || self.block_has_sites(otherwise),
+        // Of its target, only what is in it runs.
+        .Assign { target, value, .. } => self.has_sites(value) || self.any_sites(target.kind.parts(into_functions: false)),
+        _ => false,
+    }
+}
+
+/// Whether a `yield` in the code being compiled runs a loop's body that holds a site, or
+/// writes to a Stream, which waits.
+fn Gen.yield_sites(self) -> Bool { match self.suspending.expansions.last() { Some((sites, _)) => sites, None => self.writer is Some(_) } }
+
+/// Whether the call `expr` can suspend: by the type of what it calls, or for a built-in, by
+/// which it is.
+pub fn Gen.is_site(self, expr: Expr) -> Bool {
+    // A call that makes an Iter runs nothing yet.
+    if (self.ty(expr) is .Iter { .. }) {
+        return false
+    }
+    if let Some(ty) = expr.note.callee_type {
+        return self.concrete(ty).can_suspend()
+    }
+    match expr.runs() {
+        .Call { callee, args } => match callee.runs() {
+            .Var(name) => self.builtin_suspends(name.means, args.first().map(fn(arg) { arg.value })),
+            .Case(_) => false,
+            _ => self.ty(callee).can_suspend(),
+        },
+        .Method { base, name, .. } if expr.note.callee == None || expr.note.callee == Some(.Builtin) => self.builtin_suspends(name, Some(base)),
+        _ => false,
+    }
+}
+
+fn Gen.builtin_suspends(self, name: Str, first: Option<Expr>) -> Bool {
+    match name {
+        "yield_now" | "__look" | "__written" => true,
+        "at_once" => match first.map(fn(given) { self.ty(given) }) { Some(.List(item)) => item.can_suspend(), _ => false },
+        _ if name == HOST => match first { Some(Expr { kind: .Int(n), .. }) => self.c.checker.import_waits.get(int(n.size)) == Some(true), _ => false },
+        _ => false,
+    }
+}
+
+// Code compiled in other places.
+
+/// Start compiling, in place, the code of an Iter's function for a loop with this body.
+pub fn Gen.begin_expansion(self, body: List<Stmt>) {
+    let sites = self.can_suspend() && self.block_has_sites(body)
+    self.suspending.expansions.push((sites, self.suspending.place))
+    self.suspending.place = self.c.new_place()
+}
+
+/// End what `begin_expansion` started.
+pub fn Gen.end_expansion(self) {
+    if self.suspending.expansions.len() > 0 {
+        let (_, place) = self.suspending.expansions.pop()
+        self.suspending.place = place
+    }
+}
+
+/// What `enter_consumer` set aside.
+pub record Consumed { sites: Bool, place: Int, others: List<(Bool, Int)> }
+
+/// At a `yield`, go back to the code of the loop of the innermost expansion, `level`
+/// expansions in, to compile its body there.
+pub fn Gen.enter_consumer(self, level: Int) -> Consumed {
+    let inner = self.suspending.place
+    let (sites, around) = self.suspending.expansions.pop()
+    self.suspending.place = around
+    let others = self.suspending.expansions.iter().skip(level).to_list()
+    self.suspending.expansions = self.suspending.expansions.iter().take(level).to_list()
+    Consumed { sites, place: inner, others }
+}
+
+/// Go back from where `enter_consumer` went.
+pub fn Gen.leave_consumer(self, consumed: Consumed) {
+    for other in consumed.others {
+        self.suspending.expansions.push(other)
+    }
+    self.suspending.expansions.push((consumed.sites, self.suspending.place))
+    self.suspending.place = consumed.place
+}
+
+/// Start compiling a function into its caller: what its code holds depends on what it is
+/// given. The place around it goes to `end_inlined`.
+pub fn Gen.begin_inlined(self) -> Int {
+    let around = self.suspending.place
+    self.suspending.place = self.c.new_place()
+    around
+}
+
+pub fn Gen.end_inlined(self, around: Int) { self.suspending.place = around }
+
+// Making code that can suspend.
+
+fn Gen.mode_is(self, mode: Int) { self.emit_all([.GlobalGet(self.c.m.rt_global("mode")), .I32(mode), I32_EQ]) }
+
+/// Start compiling a function, or a part of `main`, that can suspend: its code goes in a
+/// block that leaving saves its locals.
+pub fn Gen.begin_suspending(self) {
+    let resume = self.local(.I32)
+    let unwind = self.open(.Block(None))
+    self.suspending.how = Some(Suspends { resume, unwind, sites: 0, is_path: true })
+}
+
+/// Put the first `count` locals in a struct of the type, and give that to the runtime's
+/// function `with`.
+pub fn Gen.keep_locals(self, count: Int, ty: Int, with: Str) {
+    for local in 0..count {
+        self.emit(.LocalGet(local))
+    }
+    self.emit(.New(ty))
+    self.run(with)
+}
+
+/// End what `begin_suspending` started, once the code has left its result, if it has one, on
+/// the stack: return it; or, unwinding, save the locals and return a zero. And as the
+/// function starts, rewinding, take them back.
+pub fn Gen.end_suspending(self, result: Option<Val>) -> Result<Nil, Str> {
+    self.emit(RETURN)
+    self.close()
+    // All the locals but the one with the frame as it is taken back.
+    let vals = list(self.locals)
+    let frame_local = self.local(.Any)
+    if vals.len() > MAX_FRAME {
+        return Err("a function that can suspend keeps {vals.len()} WebAssembly locals, more than the {MAX_FRAME} its saved frame can hold: split it into smaller functions")
+    }
+    let frame = self.c.shapes.frame_type(vals)
+    self.keep_locals(count: vals.len(), ty: frame, with: "push_frame")
+    if let Some(val) = result {
+        self.emit(val.zero())
+    }
+    let code = take(self.code)
+    self.mode_is(REWINDING)
+    self.emit(.If(None))
+    self.run("pop_frame")
+    self.emit(.LocalSet(frame_local))
+    for local in 0..vals.len() {
+        self.emit_all([.LocalGet(frame_local), .Cast(frame), .Get { ty: frame, field: local }, .LocalSet(local)])
+    }
+    self.emit(END)
+    self.emit_all(code)
+    Ok(nil)
+}
+
+/// `code`, which leaves a value of the type `result`, if any, as one piece of a function that
+/// can suspend. As the function resumes, the piece runs only if it holds the site to resume
+/// at (`sites`: whether it holds any). If it ran before that site, its value is the one that
+/// it left then, kept in a local. Elsewhere, it is `code` as it is.
+pub fn Gen.resumable(self, sites: Bool, result: Option<Val>, code: sync fn() -> Result<Nil, Str>) -> Result<Nil, Str> {
+    let how = match self.suspending.how { Some(how) if how.is_path => how, _ => return code() }
+    let first = how.sites
+    // Runs unless rewinding, or if the site is in it: first <= resume < last.
+    self.emit_all([.GlobalGet(self.c.m.rt_global("mode")), .I32(REWINDING), I32_NE])
+    let count_at = self.code.len() + 3
+    if sites {
+        self.emit_all([.LocalGet(how.resume), .I32(first), I32_SUB, .I32(0), I32_LT_U, I32_OR])
+    }
+    let _ = self.open(.If(result))
+    how.is_path = sites
+    let made = code()
+    how.is_path = true
+    made?
+    if sites {
+        self.code[count_at] = .I32(how.sites - first)
+    } else if how.sites != first {
+        return Err("internal error: a site where none was expected")
+    }
+    if let Some(val) = result {
+        let kept = self.local(val)
+        self.emit_all([.LocalTee(kept), ELSE, .LocalGet(kept)])
+    }
+    self.close()
+    Ok(nil)
+}
+
+/// `matching`, which goes to `next` unless arm `i` of a match fits, and otherwise names what
+/// the arm has. As the function resumes, in the arm that ran before (kept in the local
+/// `taken`), its names have their values already: matching again would bring back what the
+/// arm gave away.
+pub fn Gen.chosen(self, taken: Int, i: Int, next: Int, matching: sync fn() -> Result<Nil, Str>) -> Result<Nil, Str> {
+    if !self.on_path() {
+        return matching()
+    }
+    self.mode_is(REWINDING)
+    let _ = self.open(.If(None))
+    self.emit_all([.LocalGet(taken), .I32(i), I32_NE])
+    self.br_if(next)
+    self.emit(ELSE)
+    matching()?
+    self.emit_all([.I32(i), .LocalSet(taken)])
+    self.close()
+    Ok(nil)
+}
+
+/// Go to `label` if the function resumes in the code there.
+pub fn Gen.resuming_in(self, label: Int) {
+    if self.on_path() {
+        self.mode_is(REWINDING)
+        self.br_if(label)
+    }
+}
+
+/// After the call `expr`: if it can suspend, and did, unwind.
+pub fn Gen.site(self, expr: Expr) -> Result<Nil, Str> { if self.is_site(expr) { self.suspended() } else { Ok(nil) } }
+
+/// After code that may have suspended: if it did, unwind.
+pub fn Gen.suspended(self) -> Result<Nil, Str> {
+    let Some(how) = self.suspending.how else { return Err("internal error: a call that can suspend, in a function that cannot") }
+    let site = how.sites
+    how.sites += 1
+    self.mode_is(UNWINDING)
+    let _ = self.open(.If(None))
+    self.emit_all([.I32(site), .LocalSet(how.resume)])
+    self.br(how.unwind)
+    self.close()
+    Ok(nil)
+}
+
+/// Check that a copy of the function `name` that can suspend is called where the checker
+/// says that the call `expr` can.
+pub fn Gen.check_suspends(self, expr: Expr, name: Str, copy: For) -> Result<Nil, Str> {
+    if self.c.type_of(name, copy.types, copy.effs).can_suspend() && !self.is_site(expr) {
+        return Err("internal error: {name} can suspend, but this call of it was typed as one that cannot")
+    }
+    Ok(nil)
+}

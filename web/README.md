@@ -2,7 +2,7 @@
 
 The Squire language in a browser, in two tabs. **REPL** evaluates as you
 type, with the same REPL the OS runs. **Compile to WebAssembly** compiles a
-program with the language's compiler (`lang/src/compile`, the one behind
+program with the language's compiler (`lang/parser`, the one behind
 `squire build`) to a WebAssembly component with GC, and shows its core
 module as text: the program's functions, types and globals by name, with
 the runtime every program carries (`lang/rt`, about 24,000 lines of text)

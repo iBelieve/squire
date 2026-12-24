@@ -11,7 +11,7 @@
 //! (`lang/parser/promises.sq`), so the interpreter can
 //! work them out before anything runs: [`run`] does, over the checked
 //! program. The values go into the program as it is built: compiled code
-//! holds them as data (`compile::constant`), and the interpreter is given
+//! holds them as data (`lang/parser/constants.sq`), and the interpreter is given
 //! them ([`crate::interp::Interp::set_constants`]), so the two engines
 //! cannot differ on one. A failure is a build error, at its line.
 //!

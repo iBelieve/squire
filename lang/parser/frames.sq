@@ -1,0 +1,358 @@
+// What leaving code has to do: drop the resources that it owns, end its walks of lists, and
+// give back the lists that names only read.
+//
+// Each block has a frame with the locals that own a resource there, and so has each call
+// whose arguments run, for what it has taken so far. As in the interpreter, what a frame
+// owns drops the last first; one failing does not stop the rest, and the first failure is
+// thrown once all are dropped.
+use @/gen/{Gen, Passed, Reading, Walk}
+use @/ops/{DROP, I32_ADD, RETURN, Val}
+use @/tree/{Expr, ExprKind}
+use @/types/Ty
+
+/// Whether an expression names a place, which goes on having its value.
+pub fn ExprKind.is_place(self) -> Bool { self is .Var(_) | .Argument(_) | .Field { .. } | .Index { .. } }
+
+/// Run `code` in a scope and a frame of its own: what it owns drops as it ends. The value on
+/// the stack stays.
+pub fn Gen.framed(self, code: sync fn() -> Result<Nil, Str>) -> Result<Nil, Str> {
+    self.context.scopes.push([])
+    self.frames.push([])
+    code()?
+    let _ = self.context.scopes.pop()
+    self.close_frame()
+}
+
+/// Close the innermost frame: drop what it owns. The value on the stack (the block's) stays:
+/// the code that drops is in blocks of its own, which leave what is below them alone.
+pub fn Gen.close_frame(self) -> Result<Nil, Str> {
+    let owned = self.frames.pop()
+    let at = self.frames.len()
+    self.end_uses(at)?
+    self.walking = self.walking.iter().filter(fn(one) { one.0 != at }).to_list()
+    self.reading = self.reading.iter().filter(fn(one) { one.0 != at }).to_list()
+    self.lends = self.lends.iter().filter(fn(one) { one.0 != at }).to_list()
+    self.drop_all(owned)
+}
+
+/// End the walks, the reads and the lends of the frame `at`, as code leaves it.
+fn Gen.end_uses(self, at: Int) -> Result<Nil, Str> {
+    let walks = self.walking.iter().filter(fn(one) { one.0 == at }).map(fn(one) { one.1 }).to_list()
+    for walk in walks.rev() {
+        self.end_walk(walk)
+    }
+    for (frame, reading) in self.reading {
+        if frame == at {
+            self.done_with(reading)?
+        }
+    }
+    let lent = self.lends.iter().filter(fn(one) { one.0 == at }).map(fn(one) { one.1 }).to_list()
+    self.end_lends(lent)?
+    if lent.len() == 0 && walks.iter().any(fn(walk) { walk.owns }) {
+        self.drop_unused()
+    }
+    Ok(nil)
+}
+
+/// End the walk, if it has not ended yet: code leaving the loop ends it, and so does a
+/// failure passing through it (which may come after, as what leaving drops fails).
+pub fn Gen.end_walk(self, walk: Walk) {
+    self.emit(.LocalGet(walk.on))
+    self.when(fn() {
+        if let Some(noted) = walk.noted {
+            self.emit(.LocalGet(noted))
+            self.run("walk_off")
+        }
+        self.change_walkers(ty: walk.ty, at: walk.list, by: .I32(-1), how: I32_ADD)
+        if walk.owns {
+            self.emit(.LocalGet(walk.list))
+            self.run("given_up")
+        }
+        self.emit_all([.I32(0), .LocalSet(walk.on)])
+    })
+}
+
+/// The name of `reading` is done with.
+fn Gen.done_with(self, reading: Reading) -> Result<Nil, Str> {
+    let func = self.c.give_back(reading.ty)?
+    self.emit_all([.LocalGet(reading.list), .LocalGet(reading.name), .Call(func)])
+    Ok(nil)
+}
+
+/// Statement `at` of the block that the innermost frame is for has run: the names that it
+/// was the last to use are done with.
+pub fn Gen.done_reading(self, at: Int) -> Result<Nil, Str> {
+    let frame = self.frames.len() - 1
+    let is_done = fn(one: (Int, Reading)) { one.0 == frame && one.1.until == at }
+    let done = self.reading.iter().filter(is_done).to_list()
+    if done.len() == 0 {
+        return Ok(nil)
+    }
+    self.reading = self.reading.iter().filter(fn(one) { !is_done(one) }).to_list()
+    self.resumable(sites: false, None, fn() {
+        for (_, reading) in done {
+            self.done_with(reading)?
+        }
+        Ok(nil)
+    })
+}
+
+/// Drop what the frames from `from` up own, the innermost first, as code leaving them does
+/// (`return`, `break`, `continue`, `?`).
+pub fn Gen.unwind(self, from: Int) -> Result<Nil, Str> {
+    var at = self.frames.len() - 1
+    while at >= from {
+        self.end_uses(at)?
+        self.drop_all(self.frames[at])?
+        at -= 1
+    }
+    Ok(nil)
+}
+
+/// Drop the values in the locals `owned`, the last first.
+pub fn Gen.drop_all(self, owned: List<(Int, Ty)>) -> Result<Nil, Str> {
+    if owned.len() == 0 {
+        return Ok(nil)
+    }
+    let first = self.local(.Ref(self.c.m.rt_type("bytes")))
+    for (local, ty) in owned.rev() {
+        self.drop_guarded(local, ty, first)?
+    }
+    self.throw_first(first)
+    Ok(nil)
+}
+
+/// Drop the value in the local, catching what that throws (`guarded`).
+pub fn Gen.drop_guarded(self, local: Int, ty: Ty, first: Int) -> Result<Nil, Str> {
+    let func = self.c.drop(ty)?
+    self.guarded(first, fn() {
+        self.emit_all([.LocalGet(local), .Call(func)])
+        Ok(nil)
+    })
+}
+
+/// The value on the stack is not kept: drop it if it holds a resource.
+pub fn Gen.discard(self, ty: Ty) -> Result<Nil, Str> {
+    self.emit(if self.c.checker.is_affine(ty) { .Call(self.c.drop(ty)?) } else { DROP })
+    Ok(nil)
+}
+
+/// Note that the local owns its value, if it holds a resource: it drops when the innermost
+/// frame closes.
+pub fn Gen.own(self, local: Int, ty: Ty) {
+    if self.frames.len() > 0 && !self.lent.contains(local) && self.c.checker.is_affine(ty) {
+        self.owns(local, ty)
+    }
+}
+
+/// Note that the innermost frame owns what the local holds, a resource or what holds one.
+pub fn Gen.owns(self, local: Int, ty: Ty) {
+    let frame = self.frames.len() - 1
+    self.frames[frame].push((local, ty))
+}
+
+// What code uses where it stays.
+
+/// The code from here on uses the value of the place `expr`, in the local `at`, a `ty`, where
+/// it stays, until the innermost frame closes or code leaves that: if it holds resources, they
+/// do not drop meanwhile. (A variable's cannot, if it was lent them all along, or if it owns
+/// them and the code run before then does not name it: `is_named`.)
+pub fn Gen.lend(self, expr: Expr, at: Int, ty: Ty, is_named: sync fn(Str) -> Bool) -> Result<Nil, Str> {
+    if !self.c.checker.is_affine(ty) {
+        return Ok(nil)
+    }
+    if let .Var(name) | .Argument(name) = expr.runs() {
+        let is_safe = match self.lookup(name.means) {
+            Some(.Local(local)) if self.lent.contains(local) => true,
+            Some(_) => !is_named(name.means),
+            None => false,
+        }
+        if is_safe {
+            return Ok(nil)
+        }
+    }
+    let uses = self.c.in_use(ty, ends: false)?
+    self.resumable(sites: false, None, fn() {
+        self.emit_all([.LocalGet(at), .Call(uses)])
+        Ok(nil)
+    })?
+    self.lends.push((self.frames.len() - 1, (at, ty)))
+    Ok(nil)
+}
+
+/// The values in the locals `lent` are used no more: drop what waited for that.
+fn Gen.end_lends(self, lent: List<(Int, Ty)>) -> Result<Nil, Str> {
+    for (local, ty) in lent.rev() {
+        let ends = self.c.in_use(ty, ends: true)?
+        self.emit_all([.LocalGet(local), .Call(ends)])
+    }
+    if lent.len() > 0 {
+        self.drop_unused()
+    }
+    Ok(nil)
+}
+
+/// Drop what waited until nothing used it, if that is so now, throwing the first failure.
+fn Gen.drop_unused(self) {
+    let settle = self.c.settle(.Unowned)
+    let first = self.local(.Ref(self.c.m.rt_type("bytes")))
+    let may_drop = self.c.m.rt_global("may_drop")
+    self.emit(.GlobalGet(may_drop))
+    self.when(fn() {
+        self.emit_all([.I32(0), .GlobalSet(may_drop), .Call(settle), .LocalSet(first)])
+        self.throw_first(first)
+    })
+}
+
+/// Close the innermost frame, which was for the arguments of a call: gives what they use.
+pub fn Gen.take_passed(self) -> Passed {
+    let temps = self.frames.pop()
+    let at = self.frames.len()
+    let lent = self.lends.iter().filter(fn(one) { one.0 == at }).map(fn(one) { one.1 }).to_list()
+    self.lends = self.lends.iter().filter(fn(one) { one.0 != at }).to_list()
+    Passed { lent, temps }
+}
+
+/// Open a frame for code that uses `passed`, which it gives up as the frame closes.
+pub fn Gen.open_frame(self, passed: Passed) {
+    self.frames.push([])
+    self.uses(passed)
+}
+
+/// The innermost frame gives up `passed` as it closes.
+pub fn Gen.uses(self, passed: Passed) {
+    for (local, ty) in passed.temps {
+        self.owns(local, ty)
+    }
+    let at = self.frames.len() - 1
+    for one in passed.lent {
+        self.lends.push((at, one))
+    }
+}
+
+/// After a call: what it was lent is used no more, and what was made just for it drops. The
+/// call's value on the stack stays.
+pub fn Gen.give_up(self, passed: Passed) -> Result<Nil, Str> {
+    self.end_lends(passed.lent)?
+    self.drop_all(passed.temps)
+}
+
+/// Return the value on the stack: what the function owns drops first. In code compiled in place, or that has an `ensures`, that goes to its end.
+pub fn Gen.give_result(self) -> Result<Nil, Str> {
+    if let Some(inline) = self.context.inline {
+        self.emit(match inline.result { Some(result) => .LocalSet(result), None => DROP })
+        self.unwind(from: inline.frames)?
+        self.br(inline.label)
+        return Ok(nil)
+    }
+    self.unwind(from: 0)?
+    self.emit(RETURN)
+    Ok(nil)
+}
+
+// Taking a value.
+
+/// The value of `expr`, moved out of the local that holds it if it holds a resource: the
+/// local is not read again (the checker made sure), and not dropped when its block ends. An
+/// Iter that lends its items yields what is lent to it, which stays where it is.
+pub fn Gen.take(self, expr: Expr) -> Result<Nil, Str> {
+    if !self.can_suspend() {
+        return self.take_here(expr)
+    }
+    self.resumable(self.has_sites(expr), Some(self.val(self.ty(expr))), fn() { self.take_here(expr) })
+}
+
+fn Gen.take_here(self, expr: Expr) -> Result<Nil, Str> {
+    self.shared_value(expr)?
+    match expr.runs() {
+        .Var(name) | .Argument(name) => match self.lookup(name.means) {
+            Some(.Local(local)) if !self.lent.contains(local) && self.c.checker.is_affine(self.ty(expr)) => self.emit_all([self.locals[local].zero(), .LocalSet(local)]),
+            _ => {}
+        },
+        .Field { .. } if self.c.checker.is_affine(self.ty(expr)) => self.leave_field(expr)?,
+        _ => {}
+    }
+    Ok(nil)
+}
+
+/// A record on the way to a field moved out: its local, its struct, which field that is, and
+/// how many it has.
+record Opened { local: Int, ty: Int, index: Int, count: Int }
+
+/// The field `expr` of a local was moved out: leave the local a copy of its record with
+/// nothing there, so what else it holds drops when its block ends.
+fn Gen.leave_field(self, expr: Expr) -> Result<Nil, Str> {
+    var path: List<(Expr, Str)> = []
+    var place = expr
+    while let .Field { base, name } = place.runs() {
+        path.push((base, name))
+        place = base
+    }
+    let name = match place.runs() { .Var(name) | .Argument(name) => name.means, _ => return Err("a resource moved out of a field of no variable") }
+    let Some(.Local(root)) = self.lookup(name) else { return Err("a resource moved out of {name}, which is not a local") }
+    if self.lent.contains(root) {
+        return Ok(nil)
+    }
+    // From the variable in, the fields before the moved one are left on the stack, and those
+    // after it follow once it is replaced.
+    var local = root
+    var opened: List<Opened> = []
+    for (base, field) in path.rev() {
+        let (ty, fields, index) = self.field_place(self.ty(base), field)?
+        for i in 0..index {
+            self.get_field(local, ty, field: i)
+        }
+        opened.push(Opened { local, ty, index, count: fields.len() })
+        self.get_field(local, ty, field: index)
+        local = self.stash(self.val(fields[index].1))
+    }
+    self.emit(self.locals[local].zero())
+    for inner in opened.rev() {
+        for i in inner.index + 1..inner.count {
+            self.get_field(local: inner.local, ty: inner.ty, field: i)
+        }
+        self.emit(.New(inner.ty))
+    }
+    self.emit(.LocalSet(root))
+    Ok(nil)
+}
+
+/// The struct of a record, its fields, and which of them is `field`.
+pub fn Gen.field_place(self, ty: Ty, field: Str) -> Result<(Int, List<(Str, Ty)>, Int), Str> {
+    let Some(.Record { ty: made, fields }) = self.c.shapes.shape_of(ty) else { return Err("a {ty.shown()} has no fields") }
+    match fields.iter().enumerate().find(fn(one) { one.1.0 == field }) {
+        Some((index, _)) => Ok((made, fields, index)),
+        None => Err("{ty.shown()} has no field {field}"),
+    }
+}
+
+/// Name the value on the stack, of type `ty`, with `name`: in a box if it is `is_boxed`.
+pub fn Gen.bind_value(self, name: Str, is_boxed: Bool, ty: Ty) {
+    let val = self.val(ty)
+    if !is_boxed {
+        let local = self.stash(val)
+        self.bind(name, .Local(local))
+        if self.matching.lending {
+            self.lent.insert(local)
+        } else {
+            self.own(local, ty)
+        }
+        return nil
+    }
+    if self.matching.unpacking && self.fill_box(name, val) {
+        return nil
+    }
+    let box = self.c.shapes.box_type(val)
+    self.emit(.New(box))
+    self.bind(name, .Boxed { local: self.stash(.Ref(box)), ty: box })
+}
+
+/// Put the value on the stack in the box that a `let`'s block made for the name as it
+/// started, if it did. From here on, the name is in scope.
+pub fn Gen.fill_box(self, name: Str, val: Val) -> Bool {
+    let Some(.Boxed { local, ty }) = self.lookup(" box {name}") else { return false }
+    let value = self.stash(val)
+    self.set(.Boxed { local, ty }, value)
+    self.bind(name, .Boxed { local, ty })
+    true
+}

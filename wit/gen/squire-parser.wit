@@ -3,6 +3,84 @@
 package squire:parser@0.1.0;
 
 interface syntax {
+  /// A record, variant (or WIT `enum`) or resource of a world, with its Squire names.
+  variant world-def {
+    %record(world-def-record),
+    /// A case with named fields holds a record of them.
+    %enum(world-def-enum),
+    /// One that the world exports is a class or a resource of the file's.
+    %resource(world-def-resource),
+  }
+
+  /// The fields of `world-def`'s `%record`.
+  record world-def-record {
+    name: string,
+    fields: list<tuple<string, u32>>,
+  }
+
+  /// The fields of `world-def`'s `%enum`.
+  record world-def-enum {
+    name: string,
+    cases: list<tuple<string, option<u32>>>,
+  }
+
+  /// The fields of `world-def`'s `%resource`.
+  record world-def-resource {
+    name: string,
+    imported: bool,
+  }
+
+  /// A WIT type, as what a world imports and exports uses it. The types that it holds are
+  /// numbers of others in the same list.
+  variant world-type {
+    %bool,
+    /// An integer of so many bits.
+    signed(u8),
+    unsigned(u8),
+    float32,
+    float64,
+    %char,
+    text,
+    %list(u32),
+    %option(u32),
+    /// A type that is missing is Squire's Nil.
+    %result(world-type-result),
+    %tuple(list<u32>),
+    /// A record or variant, by its number among the world's definitions.
+    named(u32),
+    /// A handle that owns a resource, and one that is lent it for the call, by the same.
+    %own(u32),
+    %borrow(u32),
+    /// `tuple<stream<u8>, future<result<_, E>>>`, Squire's `Stream<Bytes, E>`, by its number
+    /// among the world's streams.
+    %stream(u32),
+  }
+
+  /// The fields of `world-type`'s `%result`.
+  record world-type-result {
+    ok: option<u32>,
+    err: option<u32>,
+  }
+
+  /// The runtime that every compiled program carries, as lang/rt/link.rs makes it.
+  record runtime {
+    /// Its sections, but those with its functions and data, with their items written.
+    sections: list<section>,
+    /// Its functions by number. The first is its `print`, which has no code.
+    funcs: list<%func>,
+    segments: list<segment>,
+    /// How many types and globals it has.
+    types: u32,
+    globals: u32,
+    /// The names of its functions, types, globals and tags, each with its number.
+    func-names: list<tuple<string, u32>>,
+    type-names: list<tuple<string, u32>>,
+    global-names: list<tuple<string, u32>>,
+    tag-names: list<tuple<string, u32>>,
+    /// What it has in the section with a module's names.
+    names: names,
+  }
+
   /// Why code is wrong.
   record refusal {
     problems: list<problem>,
@@ -24,6 +102,72 @@ interface syntax {
     /// whether that has to be there to call it, or to be missing.
     optional: list<tuple<string, string, bool>>,
     imports: list<%import>,
+  }
+
+  /// The values of the program's consts, each one's name first (lang/src/compile/given.rs
+  /// writes them): the numbers count texts and Bytes from 0.
+  record consts {
+    numbers: list<u32>,
+    texts: list<string>,
+    bytes: list<list<u8>>,
+  }
+
+  /// What it is compiled with, besides its code.
+  record given {
+    runtime: runtime,
+    consts: consts,
+    proofs: proofs,
+    making: making,
+  }
+
+  /// What the last input is compiled as.
+  variant making {
+    /// A program, which exports `run`.
+    program,
+    /// The tests at these places among its statements, in an order of their own, and its
+    /// world's imports, which they cannot call.
+    tests(making-tests),
+    /// A file of a world.
+    %world(boundary),
+  }
+
+  /// The fields of `making`'s `tests`.
+  record making-tests {
+    places: list<u32>,
+    known: world-types,
+    imports: list<world-absent>,
+  }
+
+  /// What the prover found.
+  record proofs {
+    /// The contracts and the records made whose checks are not needed: a contract goes by its
+    /// condition.
+    proved: list<u32>,
+    /// The values given to a field that keep the rules of its object.
+    fitting: list<u32>,
+    /// The `list[i]`s whose index is in the list, and the values that `list[i] = value` gives
+    /// to an index that is.
+    indexes: list<u32>,
+    set-indexes: list<u32>,
+    /// The operators whose number fits its type and that do not divide by 0, and the values
+    /// of `x += value` where that is so.
+    math: list<u32>,
+    set-math: list<u32>,
+    /// The methods that keep the rules of their object.
+    kept: list<string>,
+    /// The functions that it looked at, if it left out some that it takes for ones that
+    /// nothing calls.
+    covered: option<list<string>>,
+  }
+
+  /// Where the functions of a kind of stream come from: the core module and the function that
+  /// they are named after (`[stream-new-0]open`), and the places of the stream and the future
+  /// among those that the function passes.
+  record stream-names {
+    module: string,
+    %func: string,
+    %stream: u32,
+    %future: u32,
   }
 
   /// A function that the world of a file imports, as calls of it go.
@@ -104,26 +248,6 @@ interface syntax {
     tags: list<tuple<u32, string>>,
   }
 
-  /// All that goes in a module.
-  record parts {
-    /// The sections in their order, with the items that are complete.
-    sections: list<section>,
-    print: print,
-    /// By their stand-ins: the runtime's, then the program's.
-    funcs: list<%func>,
-    /// How many of them are the runtime's.
-    runtime-funcs: u32,
-    imports: list<host-func>,
-    globals: list<global>,
-    exports: list<tuple<string, u32>>,
-    /// The functions that `ref.func` names, which have to be declared.
-    declared: list<u32>,
-    segments: list<segment>,
-    /// The program's one data segment, in pieces.
-    texts: option<list<list<u8>>>,
-    names: option<names>,
-  }
-
   /// What the runtime's `print`, the first function, is.
   variant print {
     /// The runtime's own import: a program's console.
@@ -197,15 +321,74 @@ interface syntax {
     no(string),
   }
 
+  /// The world of a file, as code that crosses to and from it needs it.
+  record boundary {
+    known: world-types,
+    imports: list<world-import>,
+    exports: list<world-export>,
+    resources: list<world-resource>,
+    /// Where the functions of each kind of stream come from.
+    streams: list<stream-names>,
+    /// Which import prints a line on the console: `print` prints there.
+    console: option<u32>,
+    /// The core name of the export that runs the file's top-level code.
+    lifecycle: option<string>,
+  }
+
+  /// An import that the tests of a file cannot call, and the error that calling it is.
+  record world-absent {
+    params: list<u32>,
+    %result: option<u32>,
+    message: string,
+  }
+
+  /// An export: the file's function for it, and its core name.
+  record world-export {
+    %func: world-func,
+    target: string,
+    name: string,
+  }
+
+  /// A function of the world, whose types are numbers in its list of them.
+  record world-func {
+    /// What messages call it.
+    name: string,
+    params: list<u32>,
+    %result: option<u32>,
+    is-async: bool,
+  }
+
+  /// An import: the core module that it comes from, and its name there.
+  record world-import {
+    %func: world-func,
+    module: string,
+    name: string,
+  }
+
+  /// A resource that the world exports, by its number among the definitions: the core module
+  /// that its intrinsics come from, its WIT name, and what its destructor is exported as.
+  record world-resource {
+    number: u32,
+    module: string,
+    name: string,
+    destructor: string,
+  }
+
+  /// The types that a world's functions use.
+  record world-types {
+    types: list<world-type>,
+    defs: list<world-def>,
+    /// The streams that it passes, by the type of error that each can end with.
+    streams: list<option<u32>>,
+  }
+
   /// Tokens or a syntax tree, as numbers: lang/parser/wire.sq says how.
   ///
   /// It is not types of its own because a compiler reads the parser's
   /// source with the parser from before a change to it (the seed): new
   /// syntax must not change what the two agree on.
   record encoded {
-    /// All of the numbers are one list, in parts because a list holds
-    /// only so many.
-    numbers: list<list<u32>>,
+    numbers: list<u32>,
     /// Names and strings, which the numbers count from 0.
     texts: list<string>,
     floats: list<f64>,
@@ -228,6 +411,8 @@ interface syntax {
     fork: func() -> checker;
     /// Forget what the last input defined.
     undo: func();
+    /// The WebAssembly module of the program last checked.
+    module: func(given: given) -> result<list<u8>, string>;
     /// Whether the global function `name` is pure.
     is-pure: func(name: string) -> pure;
     /// Whether the global function `name` does nothing outside its arguments, which it can
@@ -251,7 +436,4 @@ interface syntax {
   /// tests, with its fakes, or without them. `world` names what its imports
   /// define, once that is known.
   program: func(sources: sources, %world: list<string>, tests: bool) -> result<encoded, list<problem>>;
-
-  /// The WebAssembly module of `parts`, in pieces because a list holds only so much.
-  module: func(parts: parts) -> result<list<list<u8>>, string>;
 }

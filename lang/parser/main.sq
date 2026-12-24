@@ -1,6 +1,6 @@
 // The front of the Squire compiler, written in Squire: the lexer (lexer.sq),
-// the parser (parser.sq), packages (package.sq) and the checker (checking.sq). And the
-// end of its back: the module that a program compiles to (module.sq).
+// the parser (parser.sq), packages (package.sq) and the checker (checking.sq). And
+// the code generator (compiling.sq).
 // The rest (lang/src) calls it as a component: see lang/src/front.rs, and
 // tools/seed.sh for how it is compiled when there is no compiler yet.
 use @/checking/Session
@@ -9,12 +9,17 @@ use @/package/{code_only, parsed}
 use @/wire/Writer
 
 provide Syntax {
+    use @/abi/{WorldDef, WorldType}
+    use @/builder/Runtime
     use @/checking/{Refusal, World}
+    use @/compiling/{Consts, Given, Making, Proofs}
+    use @/crossing_streams/StreamNames
     use @/fakes/{Import, ImportParam}
     use @/lexer/{Pos, SyntaxError}
-    use @/module/{Code, Func, Global, HostFunc, Names, Parts, Print, Section, Segment}
+    use @/module/{Code, Func, Global, HostFunc, Names, Print, Section, Segment}
     use @/package/{Library, Package, Problem, Source, Sources}
     use @/purity/Pure
+    use @/world_code/{Boundary, WorldAbsent, WorldExport, WorldFunc, WorldImport, WorldResource, WorldTypes}
 
     /// Tokens or a syntax tree, as numbers: lang/parser/wire.sq says how.
     ///
@@ -22,9 +27,7 @@ provide Syntax {
     /// source with the parser from before a change to it (the seed): new
     /// syntax must not change what the two agree on.
     record Encoded {
-        /// All of the numbers are one list, in parts because a list holds
-        /// only so many.
-        numbers: List<List<U32>>,
+        numbers: List<U32>,
         /// Names and strings, which the numbers count from 0.
         texts: List<Str>,
         floats: List<Float>,
@@ -64,9 +67,6 @@ provide Syntax {
         Ok(finished(writer))
     }
 
-    /// The WebAssembly module of `parts`, in pieces because a list holds only so much.
-    fn module(parts: Parts) -> Result<List<Bytes>, Str> { parts.module() }
-
     /// Checks one input after another, each with what those before it define: the
     /// prelude first. A checked input is written as lang/parser/wire_checked.sq says.
     class Checker { session: Session }
@@ -97,6 +97,9 @@ provide Syntax {
     /// Forget what the last input defined.
     fn Checker.undo(self) { self.session.undo() }
 
+    /// The WebAssembly module of the program last checked.
+    fn Checker.module(self, given: Given) -> Result<Bytes, Str> { self.session.program_module(given) }
+
     /// Whether the global function `name` is pure.
     fn Checker.is_pure(self, name: Str) -> Pure { self.session.is_pure(name) }
 
@@ -112,5 +115,3 @@ fn finished(writer: Writer) -> Encoded {
     let (numbers, texts, floats) = writer.finish()
     Encoded { numbers, texts, floats }
 }
-
-fn why(e: Refusal) -> Str { e.problems.iter().map(fn(p) { "{p.at.line}:{p.at.col}: {p.message}" }).to_list().join("; ") }

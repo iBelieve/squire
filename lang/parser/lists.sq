@@ -1,0 +1,400 @@
+// The items of lists and Bytes, and the functions that change and copy lists, one of each
+// for each type of list that needs it.
+use @/compiler/Compiler
+use @/gen/Gen
+use @/ops/{ELSE, I32_ADD, I32_AND, I32_EQZ, I32_GE_U, I32_GT_U, I32_MUL, I32_OR, I32_SUB, I64_GE_U, I64_GT_S, I64_GT_U, I64_LT_S, I64_SUB, Op, RETURN}
+use @/own/collection
+use @/sharing/{WALKERS, WALKS}
+use @/structs/{EXTEND, EXTEND_U, WRAP}
+use @/types/{INT, Ty}
+
+/// The most items that a list may hold, as in the interpreter.
+pub let MAX_LEN = 1 << 28
+
+/// The type of a list's items.
+pub fn Ty.item(self) -> Ty { match self { .List(item) => item, _ => .Nil } }
+
+/// A new array, each of whose items is the zero of its type.
+pub fn new_array(ty: Int) -> Op { .Array { code: 7, ty } }
+
+/// Push the item of a list of `item`s at the array and index on the stack. Small integers
+/// take only their own size there.
+pub fn Gen.array_get(self, array: Int, item: Ty) {
+    let .Integer(width) = item else { return self.emit(.Array { code: 0x0b, ty: array }) }
+    let code = match width.bits() { 8 | 16 => if width.signed() { 0x0c } else { 0x0d }, _ => 0x0b }
+    self.emit(.Array { code, ty: array })
+    if width.bits() < 64 {
+        self.emit(if width.signed() { EXTEND } else { EXTEND_U })
+    }
+}
+
+/// Set the item at the array and index on the stack to the value after them.
+pub fn Gen.array_set(self, array: Int, item: Ty) {
+    self.stored(item)
+    self.emit(.Array { code: 0x0e, ty: array })
+}
+
+/// The `item` on the stack, as a list's array takes it.
+pub fn Gen.stored(self, item: Ty) {
+    if let .Integer(width) = item {
+        if width.bits() < 64 {
+            self.wrap()
+        }
+    }
+}
+
+/// Fail unless the i64 in the local `i` is an index of the list or Bytes in the local `at`,
+/// of the struct type `ty`.
+pub fn Gen.check_index(self, ty: Int, at: Int, i: Int) {
+    // A negative index is a huge one, unsigned.
+    self.emit(.LocalGet(i))
+    self.length(ty, at)
+    self.emit_all([EXTEND_U, I64_GE_U])
+    self.when(fn() {
+        self.emit(.LocalGet(i))
+        self.length(ty, at)
+        self.emit(EXTEND_U)
+        self.run("fail_index")
+    })
+}
+
+pub fn Gen.length(self, ty: Int, at: Int) { self.get_field(local: at, ty, field: 0) }
+
+pub fn Gen.items(self, ty: Int, at: Int) { self.get_field(local: at, ty, field: 1) }
+
+/// Push the array and the index of item `i` of the list or Bytes in the local `at`, once
+/// `check_index` has checked it: gives the array's type.
+pub fn Gen.items_at(self, ty: Ty, at: Int, i: Int) -> Result<Int, Str> {
+    let (list_ty, array) = if ty is .Bytes {
+        (self.c.m.rt_type("buf"), self.c.m.rt_type("bytes"))
+    } else {
+        let (list_ty, array, _) = self.c.list_parts(ty)?
+        (list_ty, array)
+    }
+    self.items(ty: list_ty, at)
+    self.emit_all([.LocalGet(i), WRAP])
+    Ok(array)
+}
+
+/// Copy items from one array to another of its type, as `array.copy` takes them.
+fn Gen.copy_items(self, array: Int) { self.emit(.ArrayCopy { to: array, from: array }) }
+
+/// The array on the stack is the new one of the list in local 0.
+fn Gen.returns_if(self) { self.when(fn() { self.emit(RETURN) }) }
+
+/// The function that copies the array of a list if it shares it, or if a loop of another task
+/// walks it, which goes on with the old one. An item then has two names: one in each array.
+pub fn Compiler.items_of_its_own(self, ty: Ty) -> Result<Int, Str> {
+    let (list_ty, array, _) = self.list_parts(ty)?
+    self.helper("own", ty, [.Ref(list_ty)], None, fn(gen) {
+        let new = gen.local(.Ref(array))
+        let n = gen.local(.I32)
+        gen.walkers(ty: list_ty, at: 0)
+        gen.emit(I32_EQZ)
+        gen.returns_if()
+        gen.emit_all([.LocalGet(0), .I32(1)])
+        gen.run("walks_of_others")
+        let _ = gen.open(.If(None))
+        // They go on with the old items.
+        gen.emit(.LocalGet(0))
+        gen.items(ty: list_ty, at: 0)
+        gen.keep_for_walks(ty, list_ty, array)?
+        gen.run("leave_walks")
+        gen.emit(ELSE)
+        gen.walkers(ty: list_ty, at: 0)
+        gen.emit_all([.I32(-WALKS - 1), I32_AND, I32_EQZ])
+        gen.returns_if()
+        gen.close()
+        // Room for a few more, as it is about to change.
+        gen.length(ty: list_ty, at: 0)
+        gen.emit_all([.LocalTee(n), .I32(4), I32_ADD, new_array(array), .LocalTee(new), .I32(0)])
+        gen.items(ty: list_ty, at: 0)
+        gen.emit_all([.I32(0), .LocalGet(n)])
+        gen.copy_items(array)
+        gen.items_copied(n, array, new, ty.item())?
+        gen.emit_all([.LocalGet(0), .LocalGet(new), .Set { ty: list_ty, field: 1 }, .LocalGet(0)])
+        gen.get_field(local: 0, ty: list_ty, field: WALKERS)
+        gen.emit_all([.I32(WALKS), I32_AND, .Set { ty: list_ty, field: WALKERS }])
+        Ok(nil)
+    })
+}
+
+/// Push what keeps the resources of the list in local 0, a `ty`, for the loops of other tasks
+/// that walk it, as if lent: null, if it has none.
+fn Gen.keep_for_walks(self, ty: Ty, list_ty: Int, array: Int) -> Result<Nil, Str> {
+    if !self.c.checker.is_affine(ty) {
+        self.emit(.Null(self.c.m.rt_type("used")))
+        return Ok(nil)
+    }
+    let uses = self.c.in_use(ty.item(), ends: false)?
+    let before = self.local(.I32)
+    let i = self.local(.I32)
+    self.emit_all([.GlobalGet(self.c.m.rt_global("lent_len")), .LocalSet(before), .I32(0), .LocalSet(i)])
+    self.count_to(i, fn() { self.length(ty: list_ty, at: 0) }, fn() {
+        self.items(ty: list_ty, at: 0)
+        self.emit_all([.LocalGet(i), .Array { code: 0x0b, ty: array }, .Call(uses)])
+        Ok(nil)
+    })?
+    self.emit(.LocalGet(before))
+    self.run("lent_past")
+    Ok(nil)
+}
+
+/// The first `n` items of the array `new` were copied there from another, which still has
+/// them.
+pub fn Gen.items_copied(self, n: Int, array: Int, new: Int, item: Ty) -> Result<Nil, Str> {
+    let Some(second) = self.c.second_name(item)? else { return Ok(nil) }
+    let i = self.local(.I32)
+    self.emit_all([.I32(0), .LocalSet(i)])
+    self.count_to(i, fn() { self.emit(.LocalGet(n)) }, fn() {
+        self.emit_all([.LocalGet(new), .LocalGet(i), .LocalGet(new), .LocalGet(i)])
+        self.array_get(array, item)
+        self.emit(.Call(second))
+        self.array_set(array, item)
+        Ok(nil)
+    })
+}
+
+/// The function that gives a list, or a Map's values, items of its own if it shares them,
+/// before one changes in place (`xs[0].push(1)`); none for what has no such items.
+pub fn Compiler.own_items(self, ty: Ty) -> Result<Option<Int>, Str> {
+    if self.checker.is_affine(ty) {
+        return Ok(None)
+    }
+    match (collection(ty), self.shapes.shape_of(ty)) {
+        (Some(.List), _) => Ok(Some(self.items_of_its_own(ty)?)),
+        (Some(.Map), Some(.Record { ty: struct_ty, fields })) => {
+            let Some((i, (_, values))) = fields.iter().enumerate().find(fn(field) { field.1.0 == "values" }) else { return Err("a Map with no values") }
+            let copies = self.items_of_its_own(values)?
+            let func = self.helper("own values", ty, [self.shapes.val(ty)], None, fn(gen) {
+                gen.get_field(local: 0, ty: struct_ty, field: i)
+                gen.emit(.Call(copies))
+                Ok(nil)
+            })?
+            Ok(Some(func))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Push an empty list, Bytes, Map or Set.
+pub fn Gen.empty(self, ty: Ty) -> Result<Nil, Str> {
+    if ty is .Bytes {
+        self.emit(.I32(0))
+        self.run("buf_new")
+        return Ok(nil)
+    }
+    match self.c.shapes.shape_of(ty) {
+        Some(.List { ty: list_ty, array }) => self.emit_all([.I32(0), .I32(4), new_array(array), .I32(0), .New(list_ty)]),
+        // A Map's lists and how many keys it has, or a Set's Map.
+        Some(.Record { ty: struct_ty, fields }) => {
+            for (_, field) in fields {
+                if field == INT {
+                    self.emit(.I64(0))
+                } else {
+                    self.empty(field)?
+                }
+            }
+            self.emit(.New(struct_ty))
+        }
+        _ => return Err("a {ty.shown()} cannot be empty"),
+    }
+    Ok(nil)
+}
+
+/// The same as `changeable`, for the list in local 0, naming the method `who` if it fails.
+fn Gen.changeable_in(self, ty: Ty, who: Str) -> Result<Nil, Str> {
+    let (list_ty, _, _) = self.c.list_parts(ty)?
+    let copies = self.c.items_of_its_own(ty)?
+    self.walkers(ty: list_ty, at: 0)
+    self.when(fn() {
+        self.emit_all([.LocalGet(0), .Call(copies)])
+        self.walked_by_this(ty: list_ty, at: 0)
+        self.fail_in(how: "fail_walked_in", who)
+    })
+    Ok(nil)
+}
+
+/// Fail with `how`, naming the method `who`, if the i32 on the stack is not 0.
+fn Gen.fail_in(self, how: Str, who: Str) {
+    self.when(fn() {
+        self.text(who)
+        self.run(how)
+    })
+}
+
+/// `xs.push(x)`: in place, growing the array when it is full.
+pub fn Compiler.list_push(self, ty: Ty) -> Result<Int, Str> {
+    let (list_ty, array, item) = self.list_parts(ty)?
+    self.helper("push", ty, [.Ref(list_ty), item], None, fn(gen) {
+        let n = gen.local(.I32)
+        let grown = gen.local(.Ref(array))
+        gen.changeable(ty, at: 0, what: 0)?
+        gen.length(ty: list_ty, at: 0)
+        gen.emit_all([.LocalTee(n), .I32(MAX_LEN), I32_GE_U])
+        gen.when(fn() {
+            gen.emit(.I32(0))
+            gen.run("fail_too_long")
+        })
+        gen.emit(.LocalGet(n))
+        gen.items(ty: list_ty, at: 0)
+        gen.emit_all([.ArrayLen, I32_GE_U])
+        gen.when(fn() {
+            // Twice as big, and room for a few more.
+            gen.emit_all([.LocalGet(n), .I32(2), I32_MUL, .I32(4), I32_ADD, new_array(array), .LocalTee(grown), .I32(0)])
+            gen.items(ty: list_ty, at: 0)
+            gen.emit_all([.I32(0), .LocalGet(n)])
+            gen.copy_items(array)
+            gen.emit_all([.LocalGet(0), .LocalGet(grown), .Set { ty: list_ty, field: 1 }])
+        })
+        gen.items(ty: list_ty, at: 0)
+        gen.emit_all([.LocalGet(n), .LocalGet(1)])
+        gen.array_set(array, ty.item())
+        gen.emit_all([.LocalGet(0), .LocalGet(n), .I32(1), I32_ADD, .Set { ty: list_ty, field: 0 }])
+        Ok(nil)
+    })
+}
+
+/// `xs.insert(i, x)`: in place, moving the items from `i` on along.
+pub fn Compiler.list_insert(self, ty: Ty) -> Result<Int, Str> {
+    let (list_ty, array, item) = self.list_parts(ty)?
+    let adds = self.list_push(ty)?
+    self.helper("insert", ty, [.Ref(list_ty), .I64, item], None, fn(gen) {
+        let n = gen.local(.I32)
+        let at = gen.local(.I32)
+        gen.changeable_in(ty, "insert")?
+        gen.length(ty: list_ty, at: 0)
+        gen.emit(.LocalSet(n))
+        // As unsigned, a negative index is past every length.
+        gen.emit_all([.LocalGet(1), .LocalGet(n), EXTEND_U, I64_GT_U])
+        gen.when(fn() {
+            gen.emit_all([.LocalGet(1), .LocalGet(n), EXTEND_U])
+            gen.text("insert")
+            gen.run("fail_index_in")
+        })
+        gen.emit_all([.LocalGet(n), .I32(MAX_LEN), I32_GE_U])
+        gen.fail_in(how: "fail_too_long_in", who: "insert")
+        gen.emit_all([.LocalGet(1), WRAP, .LocalSet(at)])
+        // One longer, then everything from `at` on moves up by one.
+        gen.emit_all([.LocalGet(0), .LocalGet(2), .Call(adds)])
+        gen.items(ty: list_ty, at: 0)
+        gen.emit_all([.LocalGet(at), .I32(1), I32_ADD])
+        gen.items(ty: list_ty, at: 0)
+        gen.emit_all([.LocalGet(at), .LocalGet(n), .LocalGet(at), I32_SUB])
+        gen.copy_items(array)
+        gen.items(ty: list_ty, at: 0)
+        gen.emit_all([.LocalGet(at), .LocalGet(2)])
+        gen.array_set(array, ty.item())
+        Ok(nil)
+    })
+}
+
+/// The list in local 0 is one shorter: its new length goes in the local `n`.
+fn Gen.shorten(self, ty: Int, n: Int) {
+    self.emit(.LocalGet(0))
+    self.length(ty, at: 0)
+    self.emit_all([.I32(1), I32_SUB, .LocalTee(n), .Set { ty, field: 0 }])
+}
+
+/// `xs.pop()`.
+pub fn Compiler.list_pop(self, ty: Ty) -> Result<Int, Str> {
+    let (list_ty, array, item) = self.list_parts(ty)?
+    self.helper("pop", ty, [.Ref(list_ty)], Some(item), fn(gen) {
+        let n = gen.local(.I32)
+        gen.changeable(ty, at: 0, what: 1)?
+        gen.length(ty: list_ty, at: 0)
+        gen.emit(I32_EQZ)
+        gen.when(fn() { gen.run("fail_pop") })
+        gen.shorten(ty: list_ty, n)
+        gen.items(ty: list_ty, at: 0)
+        gen.emit(.LocalGet(n))
+        gen.array_get(array, ty.item())
+        Ok(nil)
+    })
+}
+
+/// `xs.pop_first()`: in place, moving the other items down by one.
+pub fn Compiler.list_pop_first(self, ty: Ty) -> Result<Int, Str> {
+    let (list_ty, array, item) = self.list_parts(ty)?
+    self.helper("pop_first", ty, [.Ref(list_ty)], Some(item), fn(gen) {
+        let n = gen.local(.I32)
+        let gone = gen.local(item)
+        gen.changeable_in(ty, "pop_first")?
+        gen.length(ty: list_ty, at: 0)
+        gen.emit(I32_EQZ)
+        gen.fail_in(how: "fail_empty_in", who: "pop_first")
+        gen.items(ty: list_ty, at: 0)
+        gen.emit(.I32(0))
+        gen.array_get(array, ty.item())
+        gen.emit(.LocalSet(gone))
+        gen.shorten(ty: list_ty, n)
+        gen.items(ty: list_ty, at: 0)
+        gen.emit(.I32(0))
+        gen.items(ty: list_ty, at: 0)
+        gen.emit_all([.I32(1), .LocalGet(n)])
+        gen.copy_items(array)
+        // An object that the list has no more would stay in memory.
+        if let .Ref(object) = item {
+            gen.items(ty: list_ty, at: 0)
+            gen.emit_all([.LocalGet(n), .Null(object), .Array { code: 0x0e, ty: array }])
+        }
+        gen.emit(.LocalGet(gone))
+        Ok(nil)
+    })
+}
+
+/// `a + b`: a new list.
+pub fn Compiler.list_concat(self, ty: Ty) -> Result<Int, Str> {
+    let (list_ty, array, _) = self.list_parts(ty)?
+    self.helper("concat", ty, [.Ref(list_ty), .Ref(list_ty)], Some(.Ref(list_ty)), fn(gen) {
+        let total = gen.local(.I32)
+        let out = gen.local(.Ref(array))
+        gen.length(ty: list_ty, at: 0)
+        gen.length(ty: list_ty, at: 1)
+        gen.emit_all([I32_ADD, .LocalTee(total), .I32(MAX_LEN), I32_GT_U])
+        gen.when(fn() {
+            gen.emit(.I32(1))
+            gen.run("fail_too_long")
+        })
+        gen.emit_all([.LocalGet(total), new_array(array), .LocalTee(out), .I32(0)])
+        gen.items(ty: list_ty, at: 0)
+        gen.emit(.I32(0))
+        gen.length(ty: list_ty, at: 0)
+        gen.copy_items(array)
+        gen.emit(.LocalGet(out))
+        gen.length(ty: list_ty, at: 0)
+        gen.items(ty: list_ty, at: 1)
+        gen.emit(.I32(0))
+        gen.length(ty: list_ty, at: 1)
+        gen.copy_items(array)
+        gen.items_copied(n: total, array, new: out, ty.item())?
+        gen.emit_all([.LocalGet(total), .LocalGet(out), .I32(0), .New(list_ty)])
+        Ok(nil)
+    })
+}
+
+/// `xs.slice(start: a, end: b)`: a new list (`list(xs)` copies it whole).
+pub fn Compiler.list_slice(self, ty: Ty) -> Result<Int, Str> {
+    let (list_ty, array, _) = self.list_parts(ty)?
+    self.helper("slice", ty, [.Ref(list_ty), .I64, .I64], Some(.Ref(list_ty)), fn(gen) {
+        let n = gen.local(.I32)
+        let out = gen.local(.Ref(array))
+        // 0 <= start <= end <= len
+        gen.emit_all([.LocalGet(1), .I64(0), I64_LT_S, .LocalGet(1), .LocalGet(2), I64_GT_S, I32_OR, .LocalGet(2)])
+        gen.length(ty: list_ty, at: 0)
+        gen.emit_all([EXTEND_U, I64_GT_S, I32_OR])
+        gen.when(fn() {
+            gen.emit_all([.LocalGet(1), .LocalGet(2)])
+            gen.length(ty: list_ty, at: 0)
+            gen.emit(EXTEND_U)
+            gen.run("fail_slice")
+        })
+        gen.emit_all([.LocalGet(2), .LocalGet(1), I64_SUB, WRAP, .LocalTee(n), new_array(array), .LocalTee(out), .I32(0)])
+        gen.items(ty: list_ty, at: 0)
+        gen.emit_all([.LocalGet(1), WRAP, .LocalGet(n)])
+        gen.copy_items(array)
+        gen.items_copied(n, array, new: out, ty.item())?
+        gen.emit_all([.LocalGet(n), .LocalGet(out), .I32(0), .New(list_ty)])
+        Ok(nil)
+    })
+}

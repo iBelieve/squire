@@ -29,6 +29,7 @@ pub fn Writer.noted(self, expr: Expr) -> ExprKind {
     if self.checker is None {
         return expr.kind
     }
+    self.notes.push(note)
     let share = match note.share { .No => u32(0), .IfHeld => IF_HELD, .Yes => SHARES }
     self.put(
         bit(note.ty is Some(_), HAS_TYPE)
@@ -42,18 +43,13 @@ pub fn Writer.noted(self, expr: Expr) -> ExprKind {
         note.ty = Some(self.solved_type(ty))
     }
     if let Some(ty) = note.callee_type {
-        let _ = self.solved_type(ty)
+        note.callee_type = Some(self.solved_type(ty))
     }
     if let Some(names) = note.looks {
         note.looks = Some(names.iter().map(fn(one) { (one.0, self.solved(one.1)) }).to_list())
     }
-    match (note.means, expr.kind) {
-        // Its body once for each number.
-        (Some(longer), .For { comptime: true, .. }) => longer.kind,
-        // The loop over a Stream's own is there too (`stream_loop`).
-        (_, .For { .. }) | (None, _) => expr.kind,
-        (Some(longer), _) => longer.kind,
-    }
+    // Not a loop over a Stream's own: see `stream_loop`.
+    expr.runs()
 }
 
 /// The type of a checked function, and the built-in function that it stands for, if it

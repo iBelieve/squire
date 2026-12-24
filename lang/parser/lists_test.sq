@@ -1,0 +1,66 @@
+// Tests of lists.sq.
+use @/gen_test/small_gen
+use @/known/{Body, TypeInfo}
+use @/types/width_named
+
+test "small integers take their own size in an array" {
+    let gen = small_gen()
+    let get = fn(item: Ty) { made(gen, fn() { gen.array_get(9, item) }) }
+    let plain = Op.Array { code: 0x0b, ty: 9 }
+    assert_eq((get(.Bool), get(INT), get(sized("U64"))), ([plain], [plain], [plain]))
+    assert_eq((get(sized("S32")), get(sized("U32"))), ([plain, EXTEND], [plain, EXTEND_U]))
+    assert_eq((get(sized("S16")), get(sized("U8"))), ([.Array { code: 0x0c, ty: 9 }, EXTEND], [.Array { code: 0x0d, ty: 9 }, EXTEND_U]))
+    let set = fn(item: Ty) { made(gen, fn() { gen.emit(.LocalGet(1)); gen.array_set(9, item) }) }
+    let store = Op.Array { code: 0x0e, ty: 9 }
+    assert_eq((set(sized("U8")), set(INT), set(.Str)), ([.LocalGet(1), WRAP, store], [.LocalGet(1), store], [.LocalGet(1), store]))
+}
+
+test "each kind of list has functions of its own, made once" {
+    let gen = small_gen()
+    let c = gen.c
+    let lists = Ty.List(.List(.Bool))
+    let all = fn(ty: Ty) {
+        [c.list_push(ty), c.list_insert(ty), c.list_pop(ty), c.list_pop_first(ty), c.list_concat(ty), c.list_slice(ty), c.items_of_its_own(ty), c.lend(ty), c.give_back(ty)]
+    }
+    let first = all(lists)
+    assert_eq((first.iter().all(fn(func) { func is Ok(_) }), all(lists) == first), (true, true))
+    // They have the list of Bools in them share its items.
+    assert_eq(c.helpers.keys().to_list().iter().map(fn(key) { key.0 }).to_list(), ["push", "own", "share", "insert", "pop", "pop_first", "concat", "slice", "lend", "share", "give back"])
+    assert_eq(c.list_push(.Bool), Err("a Bool is not a list"))
+    let (list_ty, _, _) = c.list_parts(lists)?
+    assert_eq(made(gen, fn() { gen.check_index(ty: list_ty, at: 0, i: 1) }).len(), 13)
+    let array = gen.items_at(lists, at: 0, i: 1)?
+    assert_eq(array, list_ty + 1)
+}
+
+test "an empty list has room" {
+    let gen = small_gen()
+    let empty = fn(ty: Ty) {
+        gen.code = []
+        gen.empty(ty)?
+        Ok(list(gen.code))
+    }
+    let ty = Ty.List(.Bool)
+    let (list_ty, array, _) = gen.c.list_parts(ty)?
+    assert_eq(empty(ty)?, [.I32(0), .I32(4), new_array(array), .I32(0), .New(list_ty)])
+    assert_eq((empty(.Bytes)?.len(), empty(.Tuple([INT, ty]))?.len()), (2, 7))
+    assert_eq(empty(.Bool), Err("a Bool cannot be empty"))
+}
+
+test "what gets items of its own before one changes" {
+    let c = small_gen().c
+    let ty = Ty.List(.Bool)
+    assert_eq((c.own_items(ty)? == Some(c.items_of_its_own(ty)?), c.own_items(.Str)?, c.own_items(.Bytes)?), (true, None, None))
+    let pairs = Ty.Named { name: "Map", args: [.Str, .Bool] }
+    c.checker.known.define_type("Map", TypeInfo { generics: ["K", "V"], bounds: [[], []], body: Body.Record([("keys", .List(.Param(0))), ("values", .List(.Param(1)))]), is_class: true, is_resource: false, vars: [], defaults: [], rules: [] })
+    assert(c.own_items(pairs)? is Some(_), "a Map's values")
+}
+
+/// The code that `make` adds.
+fn made(gen: Gen, make: sync fn()) -> List<Op> {
+    gen.code = []
+    make()
+    list(gen.code)
+}
+
+fn sized(name: Str) -> Ty { width_named(name).map(fn(width) { Ty.Integer(width) }).unwrap_or(Ty.Nil) }

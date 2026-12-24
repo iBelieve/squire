@@ -1,0 +1,262 @@
+// The WebAssembly type of each Squire type that a program's code has: what a value of it is
+// in code, and how the structs and arrays behind that are made.
+//
+// References are all nullable, so locals need no first value; the only null a program sees
+// is a local that a resource was moved out of.
+use @/builder/{Builder, vals_key}
+use @/known/{Held, Known}
+use @/ops/{ANY, Op, Val}
+use @/structs/{Field, Layout}
+use @/types/Ty
+
+/// How a type is laid out.
+pub enum Shape {
+    /// A list: its struct and its array.
+    List { ty: Int, array: Int },
+    /// A function value: the closure struct that every closure of this type extends, and
+    /// the type of its code.
+    Fn { closure: Int, func: Int },
+    /// A record, class or resource, or a tuple (its fields named 0, 1, ...).
+    Record { ty: Int, fields: List<(Str, Ty)> },
+    /// An enum: the struct with the tag, and its cases.
+    Enum { base: Int, cases: List<Case> },
+}
+
+/// An enum's case. What it holds, if anything, is in a subtype of the enum's struct, which
+/// has a field for each value after the tag.
+pub record Case { name: Str, ty: Int, holds: Held }
+
+/// The type of the one value it holds, if it has no named fields.
+pub fn Case.one(self) -> Result<Ty, Str> { match self.holds { .One(ty) => Ok(ty), _ => Err("a case with named fields, where one value goes") } }
+
+/// The fields of its struct with what it holds, and their types.
+pub fn Case.fields(self) -> List<(Int, Ty)> { self.holds.types().iter().enumerate().map(fn(held) { (held.0 + 1, held.1) }).to_list() }
+
+/// The structs and arrays made so far.
+pub class Shapes {
+    known: Known,
+    m: Builder,
+    var types: Map<Ty, Shape>,
+    var boxes: Map<Str, Int>,
+    var envs: Map<Str, Int>,
+    /// The frames of functions that can suspend, by the types of their locals.
+    var frames: Map<Str, Int>,
+    /// What each closure's struct captures, from its third field on.
+    var env_fields: Map<Int, List<Val>>,
+}
+
+pub fn Shapes.new(known: Known, m: Builder) -> Shapes { Shapes { known, m, types: Map(), boxes: Map(), envs: Map(), frames: Map(), env_fields: Map() } }
+
+/// The first value of a local or a global.
+pub fn Val.zero(self) -> Op {
+    match self {
+        .I32 => .I32(0),
+        .I64 => .I64(0),
+        .F64 | .F32 => .F64(0),
+        .V128 => .ZeroVector,
+        .Any => .Null(ANY),
+        .Ref(ty) | .Exact(ty) => .Null(ty),
+    }
+}
+
+/// What a value of the type is in code. The type is concrete: it has no parameters.
+pub fn Shapes.val(self, ty: Ty) -> Val {
+    match ty {
+        // A Char is its code point. An Iter is no value: its code is compiled where it is
+        // used.
+        .Nil | .Bool | .Char | .Var(_) | .Param(_) | .Iter { .. } => .I32,
+        .Integer(_) => .I64,
+        .Float => .F64,
+        .U8x16 | .Mask16 => .V128,
+        .Bytes => .Ref(self.m.rt_type("buf")),
+        .Str => .Ref(self.m.rt_type("bytes")),
+        .Range => .Ref(self.m.rt_type("range")),
+        .Writer => .Ref(self.m.rt_type("writer")),
+        .List(_) | .Fn { .. } | .Named { .. } | .Tuple(_) => .Ref(match self.shape(ty) {
+            .List { ty: made, .. } => made,
+            .Fn { closure, .. } => closure,
+            .Record { ty: made, .. } => made,
+            .Enum { base, .. } => base,
+        }),
+    }
+}
+
+fn Shapes.field(self, ty: Ty, is_mutable: Bool) -> Field { Field.new(ty, self.val(ty), is_mutable) }
+
+/// The runtime's list of these, if it has one: the names of its struct and its array.
+fn runtime_list(item: Ty) -> Option<(Str, Str)> {
+    match item {
+        .Str => Some(("list_str", "arr_str")),
+        .Float => Some(("list_float", "arr_float")),
+        .Char => Some(("list_32", "arr_32")),
+        .Integer(width) => Some(match width.bits() {
+            8 => ("list_8", "bytes"),
+            16 => ("list_16", "arr_16"),
+            32 => ("list_32", "arr_32"),
+            _ => ("list_int", "arr_int"),
+        }),
+        _ => None,
+    }
+}
+
+/// How values of the type are laid out, if they are lists, functions, records, tuples or
+/// enums.
+pub fn Shapes.shape_of(self, ty: Ty) -> Option<Shape> { match ty { .List(_) | .Fn { .. } | .Tuple(_) | .Named { .. } => Some(self.shape(ty)), _ => None } }
+
+/// How a list, a function, a record, a tuple or an enum is laid out.
+pub fn Shapes.shape(self, of: Ty) -> Shape {
+    let ty = of.erased()
+    if let Some(found) = self.types.get(ty) {
+        return found
+    }
+    match ty {
+        .List(item) => self.list_shape(ty, item),
+        .Fn { params, ret, .. } => self.fn_shape(ty, params, ret),
+        .Tuple(parts) => {
+            let fields = parts.iter().enumerate().map(fn(part) { ("{part.0}", part.1) }).to_list()
+            self.record_shape(ty, fields, vars: [], name: None)
+        }
+        .Named { name, args } => {
+            let info = self.known.types[name]
+            let given = fn(held: Ty) { self.known.plain(held.with_params(args)) }
+            match info.body {
+                .Record(fields) => {
+                    let known = fields.iter().map(fn(field) { (field.0, given(field.1)) }).to_list()
+                    self.record_shape(ty, known, vars: if info.is_class { info.vars } else { [] }, name: Some(ty.shown()))
+                }
+                .Enum(cases) => {
+                    let known = cases.iter().map(fn(case) { (case.0, case.1.map(given)) }).to_list()
+                    self.enum_shape(ty, known)
+                }
+                // Code runs with what it is made of.
+                .Refined(base) => self.shape(base),
+            }
+        }
+        _ => { assert(false, "{ty.shown()} is not a struct"); self.shape(ty) }
+    }
+}
+
+/// The same, holding what `part` gives for each type.
+fn Held.map(self, part: fn(Ty) -> Ty) -> Held {
+    match self {
+        .Nothing => .Nothing,
+        .One(ty) => .One(await part(ty)),
+        .Fields(fields) => .Fields(await fields.iter().map(fn(field) { (field.0, await part(field.1)) }).to_list()),
+    }
+}
+
+fn Shapes.list_shape(self, ty: Ty, item: Ty) -> Shape {
+    if let Some((made, items)) = runtime_list(item) {
+        let known = Shape.List { ty: self.m.rt_type(made), array: self.m.rt_type(items) }
+        self.types[ty] = known
+        return known
+    }
+    let made = self.m.reserve_type()
+    let array = self.m.reserve_type()
+    self.m.name_type(made, ty.shown(), ["len", "items"])
+    self.m.name_type(array, "{ty.shown()}.items", [])
+    self.types[ty] = .List { ty: made, array }
+    self.m.define_array(array, self.val(item))
+    // Its length, its items, and how many loops are walking it and what else has its items.
+    let fields = [Field.plain(.I32, true), Field.plain(.Ref(array), true), Field.plain(.I32, true)]
+    self.m.define_plain_struct(made, fields, is_final: true, of: None)
+    .List { ty: made, array }
+}
+
+fn Shapes.record_shape(self, ty: Ty, fields: List<(Str, Ty)>, vars: List<Str>, name: Option<Str>) -> Shape {
+    let index = self.m.reserve_type()
+    if let Some(shown) = name {
+        self.m.name_type(index, shown, fields.iter().map(fn(field) { field.0 }).to_list())
+    }
+    let made = Shape.Record { ty: index, fields }
+    self.types[ty] = made
+    // A class's `var` fields change.
+    let kept = fields.iter().map(fn(field) { self.field(field.1, vars.contains(field.0)) }).to_list()
+    self.m.define_struct(index, Layout.new(kept, fixed: 0), is_final: true, of: None)
+    made
+}
+
+fn Shapes.enum_shape(self, of: Ty, cases: List<(Str, Held)>) -> Shape {
+    let base = self.m.reserve_type()
+    let tag = Field.tag(cases.len())
+    self.m.define_struct(base, Layout.new([tag], fixed: 1), is_final: false, of: None)
+    // The cases' subtypes come right after, reserved before any type that they hold is.
+    let made = cases.iter().map(fn(case) { Case { name: case.0, ty: if case.1 is .Nothing { base } else { self.m.reserve_type() }, holds: case.1 } }).to_list()
+    let shown = of.shown()
+    self.m.name_type(base, shown, ["tag"])
+    for Case { name, ty, holds } in made {
+        match holds {
+            .Nothing => {}
+            .One(_) => self.m.name_type(ty, "{shown}.{name}", ["tag", "value"]),
+            .Fields(fields) => self.m.name_type(ty, "{shown}.{name}", ["tag"] + fields.iter().map(fn(field) { field.0 }).to_list()),
+        }
+    }
+    self.types[of] = .Enum { base, cases: made }
+    for Case { ty, holds, .. } in made {
+        if holds is .Nothing {
+            continue
+        }
+        let fields = [tag] + holds.types().iter().map(fn(held) { self.field(held, false) }).to_list()
+        self.m.define_struct(ty, Layout.new(fields, fixed: 1), is_final: true, of: Some(base))
+    }
+    .Enum { base, cases: made }
+}
+
+/// Every closure starts with its code, and the text that it prints as.
+fn Shapes.closure_fields(self, func: Int) -> List<Field> { [Field.plain(.Ref(func), false), Field.plain(.Ref(self.m.rt_type("bytes")), false)] }
+
+fn Shapes.fn_shape(self, ty: Ty, params: List<Ty>, ret: Ty) -> Shape {
+    let closure = self.m.reserve_type()
+    let func = self.m.reserve_type()
+    self.m.name_type(closure, ty.shown(), ["code"])
+    self.m.name_type(func, "{ty.shown()}.code", [])
+    self.types[ty] = .Fn { closure, func }
+    self.m.define_plain_struct(closure, self.closure_fields(func), is_final: false, of: None)
+    let vals = [Val.Ref(closure)] + params.iter().map(fn(param) { self.val(param) }).to_list()
+    self.m.define_func_type(func, params: vals, results: [self.val(ret)])
+    .Fn { closure, func }
+}
+
+/// A function type's closure struct, and the type of its code.
+pub fn Shapes.fn_types(self, ty: Ty) -> (Int, Int) { match self.shape(ty) { .Fn { closure, func } => (closure, func), _ => (0, 0) } }
+
+/// The struct that a captured variable lives in.
+pub fn Shapes.box_type(self, val: Val) -> Int {
+    let key = vals_key([val])
+    if let Some(index) = self.boxes.get(key) {
+        return index
+    }
+    let index = self.m.plain_struct([Field.plain(val, true)], is_final: true, of: None)
+    self.m.name_type(index, "box.{self.boxes.len() + 1}", ["value"])
+    self.boxes[key] = index
+    index
+}
+
+/// The struct with the locals of a function that suspended, of these types.
+pub fn Shapes.frame_type(self, locals: List<Val>) -> Int {
+    let key = vals_key(locals)
+    if let Some(index) = self.frames.get(key) {
+        return index
+    }
+    let index = self.m.plain_struct(locals.iter().map(fn(val) { Field.plain(val, false) }).to_list(), is_final: true, of: None)
+    self.frames[key] = index
+    index
+}
+
+/// The struct of a closure of the type `closure`, with code of the type `func`, that
+/// captures values of these types.
+pub fn Shapes.env_type(self, closure: Int, func: Int, captures: List<Val>) -> Int {
+    let key = "{closure}:{vals_key(captures)}"
+    if let Some(index) = self.envs.get(key) {
+        return index
+    }
+    let fields = self.closure_fields(func) + captures.iter().map(fn(val) { Field.plain(val, false) }).to_list()
+    let index = self.m.plain_struct(fields, is_final: true, of: Some(closure))
+    self.m.name_type(index, "env.{self.envs.len() + 1}", ["code"])
+    self.env_fields[index] = list(captures)
+    self.envs[key] = index
+    index
+}
+
+/// The type of a field of a closure's struct, from the third on.
+pub fn Shapes.env_field(self, env: Int, field: Int) -> Val { self.env_fields[env][field - 2] }
