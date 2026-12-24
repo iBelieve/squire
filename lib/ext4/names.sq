@@ -1,0 +1,371 @@
+// The names in a folder: finding them, adding them and taking them out. In a
+// folder with an index (index.sq) that is by the index, which is kept right.
+//
+// An index that makes no sense, or is of a kind this does not know, is not
+// used: names are found by going through all of them, and it is dropped as
+// the folder changes. Programs go through all names then, too.
+use @/directory/{MAX_NAME, Raw, add, after_parent, check_name, damaged, entry_size, first_block, halves, has_tail, inode_of}
+use @/directory/{next_block, packed, raw_entries, remove, size_of, with_new_sum, with_tail, without_tail}
+use @/hash/{Hasher, hasher}
+use @/index/{Node, inner, new_inner, new_root, root}
+use @/inode/{Base, INDEXED, Inode, Kind}
+use @/volume/Volume
+use @/write/taken
+
+/// Where a name is: the folder's block `block`, which has `entries`; and what
+/// it names. `by_index` if the index led there.
+pub record Place {
+    block: Int,
+    entries: Bytes,
+    inode: Int,
+    by_index: Bool,
+} where block >= 0
+
+/// A node on the way through an index, the folder's block it is, and the pair
+/// that the way goes on from.
+class Step {
+    block: Int,
+    node: Node,
+    var at: Int,
+    invariant at >= 0
+}
+
+/// The way through an index to a block that names with a hash are in, from the
+/// root on.
+class Path {
+    hasher: Hasher,
+    hash: U32,
+    /// How many levels of nodes are below the root.
+    levels: Int,
+    var steps: List<Step>,
+    var leaf: Int,
+}
+
+/// What `folder` calls `name`.
+pub fn Volume<D>.lookup(self, folder: Inode, name: Str) -> Result<Option<Inode>, Str> {
+    // `folder` can be from before names moved to other blocks.
+    match self.name_in(self.inode(folder.number)?, bytes(name))? {
+        Some(place) => Ok(Some(self.inode(place.inode)?)),
+        None => Ok(None),
+    }
+}
+
+/// Where `folder`, as it is now, has `name`.
+pub fn Volume<D>.name_in(self, folder: Inode, name: Bytes) -> Result<Option<Place>, Str> {
+    if folder.has_index && name != bytes(".") && name != bytes("..") {
+        // An index that leads nowhere is not used.
+        match self.name_by_index(folder, name) {
+            Ok(Some(found)) => { return Ok(found) }
+            _ => {}
+        }
+    }
+    var next = 0
+    while let Some((i, block)) = self.folder_block(folder, next)? {
+        if let Some(number) = inode_of(block, name)? {
+            return Ok(Some(Place { block: i, entries: block, inode: number, by_index: false }))
+        }
+        next = i + 1
+    }
+    Ok(None)
+}
+
+/// Where the index of `folder` says that `name` is, or that it is nowhere;
+/// None if it has none that this knows.
+fn Volume<D>.name_by_index(self, folder: Inode, name: Bytes) -> Result<Option<Option<Place>>, Str> {
+    let Some(path) = self.path(folder, name)? else { return Ok(None) }
+    // A damaged index can lead in circles.
+    for _ in 0..self.blocks_of(folder) {
+        let block = self.entries_in(folder, path.leaf)?
+        if let Some(number) = inode_of(block, name)? {
+            return Ok(Some(Some(Place { block: path.leaf, entries: block, inode: number, by_index: true })))
+        }
+        if !self.follow(folder, path)? {
+            return Ok(Some(None))
+        }
+    }
+    damaged()
+}
+
+/// The way through the index of `folder` to the first block that can have
+/// `name`; None if it has no index that this knows.
+fn Volume<D>.path(self, folder: Inode, name: Bytes) -> Result<Option<Path>, Str> {
+    let Some(about) = self.superblock.index else { return Ok(None) }
+    if !folder.has_index {
+        return Ok(None)
+    }
+    let (node, kind, levels) = root(bytes(self.whole_block(folder, 0)?), self.has_sums())?
+    let Some(hasher) = hasher(kind, about.seed, about.signed) else { return Ok(None) }
+    if levels > about.levels {
+        return damaged()
+    }
+    let wanted = hasher.hash(name)
+    let first = Step { block: 0, node: node, at: node.find(wanted) }
+    let path = Path { hasher: hasher, hash: wanted, levels: levels, steps: [first], leaf: 0 }
+    self.descend(folder, path, false)?
+    Ok(Some(path))
+}
+
+/// Go on from the last step of `path` to the block it leads to: by the hash, or
+/// always by the first pair.
+fn Volume<D>.descend(self, folder: Inode, path: Path, by_first: Bool) -> Result<Nil, Str> {
+    while true {
+        let last = path.steps[path.steps.len() - 1]
+        let block = last.node.block(last.at)
+        if path.steps.iter().any(fn(step) { step.block == block }) {
+            return damaged()
+        }
+        if path.steps.len() > path.levels {
+            path.leaf = block
+            return Ok(nil)
+        }
+        let node = inner(bytes(self.whole_block(folder, block)?), self.has_sums())?
+        path.steps.push(Step { block: block, node: node, at: if by_first { 0 } else { node.find(path.hash) } })
+    }
+}
+
+/// Go on to the next block that has names with the path's hash. Gives false if
+/// there is none.
+fn Volume<D>.follow(self, folder: Inode, path: Path) -> Result<Bool, Str> {
+    // From the last pair of a node, the way is over the one above it.
+    while path.steps.len() > 1 && path.steps[path.steps.len() - 1].is_last() {
+        let _ = path.steps.pop()
+    }
+    let step = path.steps[path.steps.len() - 1]
+    if !step.node.goes_on(step.at, path.hash) {
+        return Ok(false)
+    }
+    step.at += 1
+    self.descend(folder, path, true)?
+    Ok(true)
+}
+
+fn Step.is_last(self) -> Bool { self.at + 1 == self.node.count }
+
+fn Volume<D>.has_sums(self) -> Bool { self.superblock.seed != None }
+
+/// Block `i` of `folder`, all of it.
+pub fn Volume<D>.whole_block(self, folder: Inode, i: Int) -> Result<Bytes, Str>
+    ensures Ok(block) => block.len() == self.superblock.block_size
+{
+    if i >= self.blocks_of(folder) {
+        return damaged()
+    }
+    let Some(at) = self.run(folder, i)?.start else { return damaged() }
+    self.blocks.block(at, .Entries { seed: folder.seed })
+}
+
+/// Block `i` of `folder`, without its checksum.
+fn Volume<D>.entries_in(self, folder: Inode, i: Int) -> Result<Bytes, Str>
+    ensures Ok(block) => block.len() == self.entries_size()
+{
+    let block = self.whole_block(folder, i)?
+    if self.has_sums() { without_tail(block) } else { Ok(block) }
+}
+
+/// Put the name `name` for inode `number` in `folder`, as it is now.
+pub fn Volume<D>.enter(self, folder: Inode, name: Str, number: Int, kind: Kind) -> Result<Nil, Str> {
+    check_name(name)?
+    let wanted = bytes(name)
+    if self.name_in(folder, wanted)? is Some(_) {
+        return taken(name)
+    }
+    if folder.has_index {
+        if let Ok(Some(path)) = self.path(folder, wanted) {
+            if self.enter_at(folder, path, wanted, number, kind)? {
+                return Ok(nil)
+            }
+        }
+        self.drop_index(folder)?
+    }
+    var next = 0
+    while let Some((i, block)) = self.folder_block(folder, next)? {
+        if let Some(new) = add(block: bytes(block), name: wanted, number, kind)? {
+            return self.put_entries(folder, i, new)
+        }
+        next = i + 1
+    }
+    let count = self.blocks_of(folder)
+    if count == 1 {
+        if self.make_index(folder)? {
+            return self.enter(self.inode(folder.number)?, name, number, kind)
+        }
+    }
+    self.put_entries(folder, count, next_block(wanted, number, kind, self.entries_size()))
+}
+
+/// Put `name` in the block that `path` leads to, which gets split if it is
+/// full. Gives false, with nothing changed, if the index has no room for that.
+fn Volume<D>.enter_at(self, folder: Inode, path: Path, name: Bytes, number: Int, kind: Kind) -> Result<Bool, Str>
+    requires name.len() >= 1 && name.len() <= MAX_NAME
+{
+    let size = self.entries_size()
+    let block = self.entries_in(folder, path.leaf)?
+    if let Some(new) = add(block: bytes(block), name, number, kind)? {
+        self.put_entries(folder, path.leaf, new)?
+        return Ok(true)
+    }
+    let all = raw_entries(block)?
+    if size_of(all) + entry_size(name.len()) <= size {
+        // There is room, but in pieces.
+        self.put_with(folder, path.leaf, block: packed(all, size), name, number, kind)?
+        return Ok(true)
+    }
+    let most = self.superblock.index.map(fn(about) { about.levels }).unwrap_or(0)
+    if path.levels >= most && path.steps.iter().all(fn(step) { step.node.is_full() }) {
+        return Ok(false)
+    }
+    self.split(folder, path, all, name, number, kind)?
+    Ok(true)
+}
+
+/// Move about half of `all`, which is in the block that `path` leads to, to a
+/// new block, and put `name` in one of the two.
+fn Volume<D>.split(self, folder: Inode, path: Path, all: List<Raw>, name: Bytes, number: Int, kind: Kind) -> Result<Nil, Str>
+    requires all.len() >= 2 && name.len() >= 1 && name.len() <= MAX_NAME
+{
+    let size = self.entries_size()
+    let (first, second, key) = halves(all, path.hasher)
+    let new = self.blocks_of(folder)
+    var low = packed(first, size)
+    var high = packed(second, size)
+    if path.hash >= key {
+        self.put_entries(folder, path.leaf, low)?
+        self.put_with(folder, new, block: high, name, number, kind)?
+    } else {
+        self.put_with(folder, path.leaf, block: low, name, number, kind)?
+        self.put_entries(folder, new, high)?
+    }
+    self.add_pair(folder, path, key, new)
+}
+
+/// Make `block`, which has room for `name`, block `i` of `folder`, with it.
+fn Volume<D>.put_with(self, folder: Inode, i: Int, own block: Bytes, name: Bytes, number: Int, kind: Kind) -> Result<Nil, Str>
+    requires i >= 0 && name.len() >= 1 && name.len() <= MAX_NAME
+{
+    match add(block, name, number, kind)? {
+        Some(new) => self.put_entries(folder, i, new),
+        None => damaged(),
+    }
+}
+
+/// Put the pair of `hash` and `block` in the index after where `path` leads,
+/// splitting the nodes that are full.
+fn Volume<D>.add_pair(self, folder: Inode, path: Path, hash: U32, block: Int) -> Result<Nil, Str> {
+    let size = self.superblock.block_size
+    var key = hash
+    var leads_to = block
+    while path.steps.len() > 0 {
+        let step = path.steps.pop()
+        let node = step.node
+        if !node.is_full() {
+            node.insert(step.at, key, leads_to)
+            return self.put_node(folder, step.block, node)
+        }
+        let number = self.blocks_of(self.inode(folder.number)?)
+        let new = new_inner(size, block: 0, self.has_sums())
+        if path.steps.len() == 0 {
+            // The root stays where it is, and a new node gets its pairs, with
+            // room for a few more.
+            node.deepen(new, number)
+            new.insert(step.at, key, leads_to)
+            self.put_node(folder, number, new)?
+            return self.put_node(folder, step.block, node)
+        }
+        let middle = node.count / 2
+        let above = node.split(middle, new)
+        if step.at < middle {
+            node.insert(step.at, key, leads_to)
+        } else {
+            new.insert(step.at - middle, key, leads_to)
+        }
+        self.put_node(folder, number, new)?
+        self.put_node(folder, step.block, node)?
+        key = above
+        leads_to = number
+    }
+    Ok(nil)
+}
+
+/// Give `folder`, whose names are all in its first block, an index: they move
+/// to its second. Gives false, with nothing changed, if it cannot have one.
+fn Volume<D>.make_index(self, folder: Inode) -> Result<Bool, Str> {
+    let Some(about) = self.superblock.index else { return Ok(false) }
+    let Some((parent, others)) = after_parent(self.entries_in(folder, 0)?)? else { return Ok(false) }
+    if hasher(about.kind, about.seed, about.signed) == None {
+        return Ok(false)
+    }
+    self.put_entries(folder, 1, packed(others, self.entries_size()))?
+    var first = first_block(inode: folder.number, parent: parent, size: self.superblock.block_size)
+    self.put_node(folder, 0, new_root(first, kind: about.kind, block: 1, self.has_sums()))?
+    let base = self.base(folder.number)?
+    self.put_base(folder.number, Base { flags: base.flags | INDEXED, ..base }, true)?
+    Ok(true)
+}
+
+/// Make `folder` one without an index. Its nodes are blocks with no entries
+/// then, and get their checksum where those have it.
+fn Volume<D>.drop_index(self, folder: Inode) -> Result<Nil, Str> {
+    let base = self.base(folder.number)?
+    self.put_base(folder.number, Base { flags: base.flags & !INDEXED, ..base }, true)?
+    if !self.has_sums() {
+        return Ok(nil)
+    }
+    var i = 0
+    while i < self.blocks_of(folder) {
+        let run = self.run(folder, i)?
+        if let Some(at) = run.start {
+            let block = self.blocks.block(at, .Entries { seed: folder.seed })?
+            if !has_tail(block) {
+                self.blocks.put(at, with_tail(without_tail(block)?, folder.seed))
+            }
+            i += 1
+        } else {
+            i += run.count
+        }
+    }
+    Ok(nil)
+}
+
+/// Take the name `name` out of `folder`, as it is now.
+pub fn Volume<D>.leave(self, folder: Inode, name: Str) -> Result<Nil, Str> {
+    let wanted = bytes(name)
+    let Some(place) = self.name_in(folder, wanted)? else {
+        return Err("there is nothing named '{name}'")
+    }
+    if folder.has_index && !place.by_index {
+        self.drop_index(folder)?
+    }
+    match remove(block: bytes(place.entries), name: wanted)? {
+        // Its block stays in the index, even with no names.
+        Some(new) => self.put_entries(folder, place.block, new),
+        None => damaged(),
+    }
+}
+
+/// Make `data`, entries without a checksum, block `i` of `folder`.
+pub fn Volume<D>.put_entries(self, folder: Inode, i: Int, data: Bytes) -> Result<Nil, Str>
+    requires i >= 0 && data.len() == self.entries_size()
+{
+    self.put_block(folder, i, if self.has_sums() { with_tail(data, folder.seed) } else { bytes(data) })
+}
+
+/// Make `node` block `i` of `folder`.
+fn Volume<D>.put_node(self, folder: Inode, i: Int, node: Node) -> Result<Nil, Str>
+    requires i >= 0
+{
+    self.put_block(folder, i, if self.has_sums() { with_new_sum(bytes(node.data), folder.seed) } else { bytes(node.data) })
+}
+
+/// Make `data` block `i` of `folder`, which can be its first new one.
+fn Volume<D>.put_block(self, folder: Inode, i: Int, own data: Bytes) -> Result<Nil, Str>
+    requires i >= 0 && data.len() == self.superblock.block_size
+{
+    let now = self.inode(folder.number)?
+    if i < self.blocks_of(now) {
+        if let Some(at) = self.run(now, i)?.start {
+            self.blocks.put(at, data)
+            return self.put_base(folder.number, self.base(folder.number)?, true)
+        }
+    }
+    self.put_contents(now, i * self.superblock.block_size, data)
+}

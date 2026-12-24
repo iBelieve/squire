@@ -55,7 +55,7 @@ pub const MKE2FS_ARGS: [&str; 14] = [
     "-I",
     "256",
     "-O",
-    "none,has_journal,ext_attr,resize_inode,filetype,extent,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,64bit,metadata_csum",
+    "none,has_journal,ext_attr,resize_inode,dir_index,filetype,extent,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,64bit,metadata_csum",
     "-J",
     "size=16",
     "-U",
