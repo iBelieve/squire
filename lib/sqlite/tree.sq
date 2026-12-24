@@ -110,12 +110,6 @@ fn Tree<F>.search(self, page: Page, wanted: Wanted) -> Result<(Int, Bool), Str> 
     }
 }
 
-/// Put `cursor` after what is found.
-pub fn Tree<F>.go_after(self, cursor: Cursor<F>, wanted: Wanted) -> Result<Nil, Str> {
-    let found = self.find(wanted)?
-    cursor.go_after(found.path.iter().map(fn(place) { (place.number, place.i) }).to_list(), found.exact)
-}
-
 /// The cell that was found.
 pub fn Tree<F>.cell_at(self, found: Found) -> Result<Cell, Str> {
     let place = found.path[found.path.len() - 1]

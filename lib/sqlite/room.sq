@@ -1,5 +1,7 @@
 // How much a query keeps in memory.
 
+use @/value/Value
+
 /// A quarter of what an app has, 64 MiB: half of that has to be free, to
 /// move everything over when memory is tidied up, and the app needs some.
 pub const ROOM = 16777216
@@ -61,4 +63,18 @@ test "there is only so much room" {
     other.keep(second)
     other.leave(first)
     assert_eq(other.left, ROOM - 10)
+}
+
+/// About how much memory `values` take.
+pub fn size_of(values: List<Value>) -> Int {
+    var size = EACH
+    for value in values {
+        size += EACH
+        match value {
+            .Text(s) => { size += s.byte_len() }
+            .Blob(b) => { size += b.len() }
+            _ => {}
+        }
+    }
+    size
 }

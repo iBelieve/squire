@@ -302,7 +302,8 @@ fn Parser.several(self) -> Result<List<(Str, Expr)>, Str> {
 fn Parser.changed_table(self) -> Result<(Str, Str), Str> {
     let table = self.name_in_main()?
     let alias = if self.word("AS") { self.name()? } else { table }
-    self.not_indexed()?
+    // Its rows are changed in the order of the table with an index too.
+    let _ = self.not_indexed()?
     Ok((table, alias))
 }
 

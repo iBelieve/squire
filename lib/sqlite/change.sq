@@ -4,10 +4,10 @@ use @/btree/Cursor
 use @/code/{Code, Row}
 use @/file/File
 use @/parser/Expr
-use @/plan/{Query, Scope, Single}
+use @/plan/{Direction, Query, Scope, Single}
 use @/record/Record
-use @/run/{Feed, Run, Walk}
-use @/scan/size_of
+use @/room/size_of
+use @/run/{Entry, Feed, Run, Walk, sorted}
 use @/schema/Table
 use @/select/Select
 use @/statements/{Change, Delete, Insert, Update}
@@ -255,12 +255,13 @@ fn setter_of(table: Table, name: Str, change: Change, given: Given, with_exclude
 }
 
 /// What says which rows of the table, which the statement calls `name`,
-/// `filter` is true for. All are found before one changes: a change can move
-/// a row to where it would be found again.
+/// `filter` is true for, in the order of the table. All are found before one
+/// changes: a change can move a row to where it would be found again.
 fn matching<F: File>(target: Target<F>, name: Str, filter: Option<Expr>, given: Given) -> Result<List<Wanted>, Str> {
     let run = Run(target.tree.pages)
     target.around = Some(run.around(None))
-    let rows = Walk(Single.of_table(target.table, name, filter, given)?, run, None)
+    let single = Single.of_table(target.table, name, filter, given)?
+    let rows = Walk(single, run, None)
     var found = []
     while let Some(row) = rows.next()? {
         let id = target.id_in(row)?
@@ -270,7 +271,30 @@ fn matching<F: File>(target: Target<F>, name: Str, filter: Option<Expr>, given: 
         })?
         found.push(id)
     }
-    Ok(found)
+    // An index can have given them in another order.
+    Ok(if single.sources[0].look is .Path(_) { target.table.in_order(found) } else { found })
+}
+
+/// `ids` in the order of the table.
+fn Table.in_order(self, ids: List<Wanted>) -> List<Wanted> {
+    let Some(key) = self.key() else {
+        return ids.sort_by(fn(id) {
+            match id {
+                .Rowid(n) => n,
+                .Key(_) => 0,
+            }
+        })
+    }
+    let order = key.collations.iter().zip(key.descending).map(fn(both) {
+        Direction { collation: both.0, descending: both.1, nulls_first: !both.1 }
+    }).to_list()
+    var entries = []
+    for id in ids {
+        if let .Key(values) = id {
+            entries.push(Entry { row: [], keys: values, size: 0 })
+        }
+    }
+    sorted(entries, order).iter().map(fn(entry) { Wanted.Key(entry.keys) }).to_list()
 }
 
 pub fn run_update<F: File>(target: Target<F>, what: Update, given: Given) -> Result<Nil, Str> {

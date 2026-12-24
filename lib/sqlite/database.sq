@@ -131,7 +131,7 @@ fn Database<F>.given(self, parser: Parser, with: List<Common>, parameters: List<
         }
     }).to_list()
     let clock = Clock(fn() { self.file.now() })
-    Ok(Given { values, with_queries: true, find: fn(name) { self.relation(name) }, with, ..Given.alone(clock) })
+    Ok(Given { values, with_queries: true, find: fn(name) { self.relation(name) }, size: fn(table) { self.pages.rows_in(table.root, table.has_rowid) }, with, ..Given.alone(clock) })
 }
 
 /// See what others changed in the file, unless a transaction is under way.

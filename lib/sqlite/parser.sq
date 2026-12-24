@@ -174,12 +174,16 @@ pub fn Parser.alias(self) -> Result<Option<Str>, Str> {
     }
 }
 
-/// Read NOT INDEXED, if it is there. No query uses an index yet.
-pub fn Parser.not_indexed(self) -> Result<Nil, Str> {
+/// Read NOT INDEXED, and give whether it is there.
+pub fn Parser.not_indexed(self) -> Result<Bool, Str> {
     if self.word("INDEXED") {
         return Err("INDEXED BY is not supported yet")
     }
-    if self.word("NOT") { self.expect_word("INDEXED") } else { Ok(nil) }
+    if self.word("NOT") {
+        self.expect_word("INDEXED")?
+        return Ok(true)
+    }
+    Ok(false)
 }
 
 /// The name of a table or an index, which can have the database's name,

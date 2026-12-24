@@ -56,6 +56,8 @@ pub record From {
     of: Of,
     /// The name the query has for it.
     alias: Option<Str>,
+    /// Whether it says to use no index.
+    not_indexed: Bool,
     join: Join,
     on: Option<Expr>,
     using: Option<List<Str>>,
@@ -72,9 +74,16 @@ pub enum Of {
 
 /// Whether rows without a partner are kept, of all before it (`left`) and of
 /// the new one (`right`).
-pub record Join { left: Bool, right: Bool, natural: Bool }
+pub record Join {
+    left: Bool,
+    right: Bool,
+    natural: Bool,
+    /// Whether what is before it has to be gone through first: that is all
+    /// that CROSS says.
+    cross: Bool,
+}
 
-const INNER = Join { left: false, right: false, natural: false }
+pub const INNER = Join { left: false, right: false, natural: false, cross: false }
 
 /// All of `table`.
 pub fn Select.of_table(table: Of) -> Select {
@@ -87,7 +96,7 @@ fn Select.of_parts(with: List<Common>, parts: List<(Compound, Core)>) -> Select 
 
 /// SELECT * FROM `of`.
 fn Core.whole(of: Of) -> Core {
-    let from = From { of, alias: None, join: INNER, on: None, using: None }
+    let from = From { of, alias: None, not_indexed: false, join: INNER, on: None, using: None }
     Core { distinct: false, outputs: [.All(None)], from: [from], filter: None, group: [], having: None }
 }
 
@@ -267,9 +276,7 @@ fn Parser.from(self) -> Result<List<From>, Str> {
         let first = all.len() == 0
         let of = self.from_one()?
         let alias = self.alias()?
-        if (of is .Table { .. }) {
-            self.not_indexed()?
-        }
+        let not_indexed = of is .Table { .. } && self.not_indexed()?
         let on = if self.word("ON") { Some(self.expr()?) } else { None }
         let using = if on is None && self.word("USING") {
             self.expect_sign("(")?
@@ -284,8 +291,8 @@ fn Parser.from(self) -> Result<List<From>, Str> {
             // These parentheses mean nothing.
             .Group(inside) if first && alias is None => { all = list(inside) }
             // Of a single table, the name inside is lost.
-            .Group(inside) if inside.len() == 1 => all.push(From { of: inside[0].of, alias, join: how, on, using }),
-            _ => all.push(From { of, alias, join: how, on, using }),
+            .Group(inside) if inside.len() == 1 => all.push(From { of: inside[0].of, alias, not_indexed: inside[0].not_indexed, join: how, on, using }),
+            _ => all.push(From { of, alias, not_indexed, join: how, on, using }),
         }
         let Some(next) = self.join()? else { break }
         how = next
@@ -343,7 +350,7 @@ fn Parser.join(self) -> Result<Option<Join>, Str> {
     if words.len() > 3 || inner && (outer || has("OUTER")) || has("OUTER") && !outer {
         return Err("unknown join type: {words.join(" ")}")
     }
-    Ok(Some(Join { left, right, natural: has("NATURAL") }))
+    Ok(Some(Join { left, right, natural: has("NATURAL"), cross: has("CROSS") }))
 }
 
 fn Parser.order(self) -> Result<Order, Str> {

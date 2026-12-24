@@ -2,7 +2,7 @@
 use @/bind/{Binder, Bound}
 use @/code/Code
 use @/schema/{Table, is_schema}
-use @/select/Join
+use @/select/{INNER, Join}
 use @/value/same_name
 
 /// A table that an expression can be about, and how the query has it.
@@ -20,8 +20,10 @@ pub class Named {
     /// the same there.
     join: Join,
     var using: List<Str>,
-    /// How many of a row's values are needed, from the first on.
+    /// How many of a row's values are needed, from the first on, and which
+    /// columns: the number after the last is the rowid's.
     var most: Int,
+    var used: Set<Int>,
 }
 
 /// Where a column of a join in parentheses is from.
@@ -42,9 +44,10 @@ pub fn Named.new(table: Table, name: Str) -> Named {
         aliased: !same_name(table.name, name),
         bounds: None,
         origins: None,
-        join: Join { left: false, right: false, natural: false },
+        join: INNER,
         using: [],
         most: 0,
+        used: Set(),
     }
 }
 
@@ -178,12 +181,10 @@ pub fn merged(bounds: List<Bound>) -> Bound {
 pub fn Binder.field(self, i: Int, j: Int) -> Found {
     let source = self.sources[i]
     let table = source.table
-    self.highest = max(self.highest, i)
-    if table.rowid_column == Some(j) {
-        self.uses.insert(table.columns.len())
-    } else {
+    let is_rowid = table.rowid_column == Some(j)
+    self.note(i, j: if is_rowid { table.columns.len() } else { j })
+    if !is_rowid {
         source.most = max(source.most, table.columns[j].place + 1)
-        self.uses.insert(j)
     }
     let column = table.columns[j]
     let code = if self.sources.len() == 1 { Code.Column(j) } else { Code.Of { source: i, column: j } }
@@ -194,14 +195,21 @@ pub fn Binder.field(self, i: Int, j: Int) -> Found {
     Found { bound, name: Some(column.name) }
 }
 
+/// Column `j` of table `i` is used, or its rowid.
+fn Binder.note(self, i: Int, j: Int) -> Nil {
+    self.highest = max(self.highest, i)
+    self.tables = self.tables | 1 << i
+    self.uses.insert(j)
+    self.sources[i].used.insert(j)
+}
+
 /// The rowid of table `i`.
 pub fn Binder.rowid_field(self, i: Int) -> Found {
     let table = self.sources[i].table
     if let Some(j) = table.rowid_column {
         return self.field(i, j)
     }
-    self.highest = max(self.highest, i)
-    self.uses.insert(table.columns.len())
+    self.note(i, j: table.columns.len())
     let code = if self.sources.len() == 1 { Code.Rowid } else { Code.RowidOf(i) }
     Found { bound: Bound { code, affinity: Some(.Integer), explicit: None, column: Some(.Binary) }, name: Some("rowid") }
 }

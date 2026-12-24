@@ -1,0 +1,219 @@
+// Tests of which way a query takes to its rows, and of what it finds there.
+// The answers are SQLite's; the ways are our own.
+use @/database/Database
+use @/file/Memory
+use @/plan/Source
+use @/tests/{answer, outcome}
+
+/// A database with some tables, `t` with the most rows.
+fn indexed() -> Result<Database<Memory>, Str> {
+    let db = Database.open(file: Memory(bytes(0)), journal: Memory(bytes(0)))?
+    for sql in [
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT, c, d REAL)",
+        "CREATE INDEX t_ab ON t(a, b DESC)",
+        "CREATE INDEX t_b ON t(b COLLATE NOCASE)",
+        "CREATE INDEX t_c ON t(c DESC)",
+        "CREATE UNIQUE INDEX t_d ON t(d)",
+        "CREATE INDEX t_part ON t(a) WHERE b > 'b'",
+        "CREATE INDEX t_sum ON t(a + 1)",
+        "CREATE TABLE k(x TEXT, n INT, y, z INT, PRIMARY KEY(x COLLATE NOCASE, n DESC)) WITHOUT ROWID",
+        "CREATE INDEX k_y ON k(y, x)",
+        "CREATE TABLE s(a, e)",
+        "CREATE TABLE one(o)",
+    ] {
+        let _ = db.execute(sql)?
+    }
+    for sql in [
+        "INSERT INTO t WITH n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 60) SELECT i, i % 12, char(97 + i % 5 - i % 2 * 32), CASE i % 3 WHEN 0 THEN i ELSE 'c' || i % 4 END, i * 1.5 FROM n",
+        "INSERT INTO t VALUES (100, NULL, NULL, NULL, NULL), (101, NULL, 'x', NULL, NULL)",
+        "INSERT INTO k SELECT b, id, a, c FROM t WHERE id < 40",
+        "INSERT INTO s SELECT a, id FROM t WHERE id > 40",
+        "INSERT INTO one VALUES (3)",
+    ] {
+        let _ = db.execute(sql)?
+    }
+    Ok(db)
+}
+
+/// Where it finds the rows of `source` in `db`.
+fn way(db: Database<Memory>, source: Source) -> Result<Str, Str> {
+    let name = source.named.name
+    Ok(match source.look {
+        .All => name,
+        .Rowid(_) => "{name} rowid",
+        .Made(matches) => "{name} made {matches.len()}",
+        .Path(access) => {
+            let found = answer(db, "SELECT name FROM sqlite_schema WHERE rootpage = {access.path.root}")?
+            let edges = "{if access.more is Some(_) { ">" } else { "" }}{if access.less is Some(_) { "<" } else { "" }}"
+            let turned = if access.backward { " backward" } else { "" }
+            let covering = if access.covering && !access.path.is_table { " only" } else { "" }
+            "{name} {found.replace(from: "'", to: "")} {access.equal.len()}{edges}{turned}{covering}"
+        }
+    })
+}
+
+/// The ways of the first part of `sql`, in their order.
+fn ways(db: Database<Memory>, sql: Str) -> Result<Str, Str> {
+    let single = db.query(sql)?.feed.query.parts[0].1
+    var all = []
+    for i in single.places {
+        all.push(way(db, single.sources[i])?)
+    }
+    Ok(all.join(", ") + if single.sorted { ", sorted" } else { "" } + if single.quick { ", quick" } else { "" })
+}
+
+fn check(queries: List<(Str, Str, Str)>) -> Result<Nil, Str> {
+    let db = indexed()?
+    for (sql, way, want) in queries {
+        assert_eq((sql, ways(db, sql)?, outcome(db, sql)), (sql, way, want))
+    }
+    Ok(nil)
+}
+
+test "rows found by an index or a rowid" {
+    check([
+        ("SELECT id FROM t WHERE a = 3 AND id < 30", "t t_ab 1 only", "3; 27; 15"),
+        ("SELECT id FROM t WHERE a = 3 AND b < 'b' ORDER BY id", "t t_ab 1< only", "3; 15; 27; 39; 51"),
+        ("SELECT id FROM t WHERE '3' = a AND b BETWEEN 'A' AND 'b' ORDER BY id", "t t_ab 1>< only", "3; 15; 27; 39; 51"),
+        ("SELECT id FROM t WHERE a > 10 ORDER BY id", "t t_ab 0> only", "11; 23; 35; 47; 59"),
+        ("SELECT id FROM t WHERE a < 1 ORDER BY id", "t t_ab 0< only", "12; 24; 36; 48; 60"),
+        ("SELECT id FROM t WHERE a IS NULL ORDER BY id", "t t_ab 1 only", "100; 101"),
+        ("SELECT id FROM t WHERE a IS NULL AND b IS NULL", "t t_ab 2 only", "100"),
+        ("SELECT id FROM t WHERE a = NULL", "t t_ab 1 only", ""),
+        ("SELECT id FROM t WHERE a > NULL", "t t_ab 0> only", ""),
+        ("SELECT id FROM t WHERE a IN (3, 7, 3, NULL, '7') AND b > 'c' ORDER BY id", "t t_ab 1> only", ""),
+        ("SELECT id FROM t WHERE (a = 3 OR a = 5 OR a IN (7)) AND id < 20 ORDER BY id", "t t 0<, sorted", "3; 5; 7; 15; 17; 19"),
+        ("SELECT id FROM t WHERE (a = 3 OR b = 'a') AND id < 20", "t t 0<", "3; 10; 15"),
+        ("SELECT id FROM t WHERE a IN (SELECT o FROM one) AND id < 20 ORDER BY id", "t t_ab 1 only", "3; 15"),
+        ("SELECT id FROM t WHERE b = 'a' ORDER BY id", "t, sorted", "10; 20; 30; 40; 50; 60"),
+        ("SELECT id FROM t WHERE b = 'a' COLLATE NOCASE ORDER BY id", "t t_b 1 only, sorted", "5; 10; 15; 20; 25; 30; 35; 40; 45; 50; 55; 60"),
+        ("SELECT id FROM t WHERE c = 'c1' AND id < 20 ORDER BY id", "t t_c 1< only, sorted", ""),
+        ("SELECT id FROM t WHERE c > 40 AND c < 'c' ORDER BY id", "t t_c 0>< only", "42; 45; 48; 51; 54; 57; 60"),
+        ("SELECT id FROM t WHERE c >= 'c3' AND id < 30 ORDER BY id", "t t 0<, sorted", ""),
+        ("SELECT id FROM t WHERE d = 6", "t t_d 1 only", "4"),
+        ("SELECT id FROM t WHERE d = '6.0'", "t t_d 1 only", "4"),
+        ("SELECT id FROM t WHERE id = 6", "t rowid", "6"),
+        ("SELECT id FROM t WHERE id IN (6, 4, 6) AND a > 0", "t t 1", "4; 6"),
+        ("SELECT id FROM t WHERE id BETWEEN 6 AND 8.5", "t t 0><", "6; 7; 8"),
+        ("SELECT id FROM t WHERE id > '97'", "t t 0>", "100; 101"),
+        ("SELECT id FROM t NOT INDEXED WHERE a = 3 AND id < 30", "t t 0<", "3; 15; 27"),
+    ])?
+}
+
+test "values that a query gives, and rows that an index only points to" {
+    check([
+        ("SELECT id FROM t WHERE a IN (SELECT o FROM one) ORDER BY id", "t t_ab 1 only", "3; 15; 27; 39; 51"),
+        ("SELECT id FROM t WHERE b COLLATE NOCASE IN (SELECT a FROM one JOIN s ON o = a UNION SELECT 'E') AND a = 3", "t t_ab 1 only", "39"),
+        ("SELECT o, (SELECT count(*) FROM t WHERE a IN (SELECT o + n FROM k WHERE n < 3)) FROM one", "one", "3, 10"),
+        ("SELECT id, c FROM t WHERE d IN (SELECT 1.5 * z FROM k WHERE n < 10) ORDER BY id", "t, sorted", "3, 3; 6, 6; 9, 9"),
+        ("SELECT id, c FROM t WHERE d = 6", "t t_d 1", "4, 0"),
+        ("SELECT id, d FROM t WHERE a = 3 AND b = 'E'", "t t_ab 2", "39, 58.5"),
+        ("SELECT z, y FROM k WHERE y = 3 AND x = 'D'", "k k_y 2", "3, 3"),
+        ("SELECT id, c FROM t WHERE d IN (6, 9, 7) AND a > 0 ORDER BY id", "t t_d 1", "4, 0; 6, 6"),
+    ])?
+}
+
+test "rows that come sorted" {
+    check([
+        ("SELECT a, id FROM t ORDER BY a LIMIT 3", "t t_ab 0 only, sorted", "NULL, 101; NULL, 100; 0, 24"),
+        ("SELECT a, b, id FROM t ORDER BY a DESC, b, id DESC LIMIT 3", "t t_ab 0 backward only, sorted", "11, 'A', 35; 11, 'B', 11; 11, 'C', 47"),
+        ("SELECT a, b, id FROM t ORDER BY a DESC, b DESC, id LIMIT 3", "t", "11, 'E', 59; 11, 'D', 23; 11, 'C', 47"),
+        ("SELECT a, id FROM t ORDER BY a NULLS LAST, id LIMIT 3", "t", "0, 12; 0, 24; 0, 36"),
+        ("SELECT b, id FROM t WHERE a = 3 ORDER BY a, b DESC, id", "t t_ab 1 only, sorted", "'E', 39; 'D', 3; 'C', 27; 'B', 51; 'A', 15"),
+        ("SELECT id FROM t WHERE a = 3 ORDER BY id LIMIT 1", "t, sorted", "3"),
+        ("SELECT id FROM t ORDER BY id DESC, a LIMIT 2 OFFSET 1", "t t 0 backward, sorted", "100; 60"),
+        ("SELECT d FROM t WHERE d > 6 ORDER BY d LIMIT 2", "t t_d 0> only, sorted", "7.5; 9.0"),
+        ("SELECT d FROM t WHERE d < 6 ORDER BY d DESC LIMIT 2", "t t_d 0< backward only, sorted", "4.5; 3.0"),
+        ("SELECT b, id FROM t ORDER BY b COLLATE NOCASE, id LIMIT 3", "t t_b 0 only, sorted", "NULL, 100; 'A', 5; 'a', 10"),
+        ("SELECT a, id, e FROM t JOIN s USING (a) ORDER BY t.id, e LIMIT 3", "s, t made 1", "1, 1, 49; 2, 2, 50; 3, 3, 51"),
+        ("SELECT max(a), id > 0 FROM t", "t t_ab 0 backward only, quick", "11, 1"),
+        ("SELECT min(a) FROM t", "t t_ab 0 only, quick", "0"),
+        ("SELECT min(d) FROM t WHERE d > 80", "t t_d 0> only, quick", "81.0"),
+        ("SELECT max(d) FROM t WHERE a = 100", "t t_d 0 backward, quick", "NULL"),
+        ("SELECT max(id), count(*) FROM t", "t", "101, 62"),
+        ("SELECT max(DISTINCT id) FROM t", "t t 0 backward, quick", "101"),
+    ])?
+}
+
+test "tables without rowids, and more than one table" {
+    check([
+        ("SELECT n, z FROM k WHERE x = 'a' COLLATE NOCASE ORDER BY n", "k k 1 backward, sorted", "5, 0; 10, 0; 15, 15; 20, 0; 25, 0; 30, 30; 35, 0"),
+        ("SELECT n FROM k WHERE x = 'a' COLLATE NOCASE AND n = 5", "k k 2", "5"),
+        ("SELECT x, n, z FROM k WHERE y = 3 ORDER BY n", "k", "'D', 3, 3; 'A', 15, 15; 'C', 27, 27; 'E', 39, 39"),
+        ("SELECT x, n FROM k WHERE y = 3 ORDER BY n", "k k_y 1 only", "'D', 3; 'A', 15; 'C', 27; 'E', 39"),
+        ("SELECT x, n FROM k ORDER BY x COLLATE NOCASE DESC, n LIMIT 2", "k k 0 backward, sorted", "'e', 4; 'E', 9"),
+        ("SELECT id FROM s JOIN t ON t.id = s.e WHERE s.a = 3", "s, t rowid", "51"),
+        ("SELECT id FROM t JOIN s ON t.id = s.e WHERE s.a = 3", "s, t rowid", "51"),
+        ("SELECT id, e FROM t CROSS JOIN s ON t.id = s.e WHERE s.a = 3", "t, s made 1", "51, 51"),
+        ("SELECT s.e, q.e FROM s JOIN s AS q ON s.a = q.a AND s.e < q.e WHERE s.a < 3 ORDER BY 1, 2", "s, q made 1", "48, 60"),
+        ("SELECT o, id FROM t JOIN one ON o = a ORDER BY id", "one, t t_ab 1 only", "3, 3; 3, 15; 3, 27; 3, 39; 3, 51"),
+        ("SELECT o, id FROM one LEFT JOIN t ON o = a AND id > 90", "one, t t_ab 1 only", "3, NULL"),
+        ("SELECT o, id FROM t LEFT JOIN one ON o = id WHERE id < 5", "t t 0<, one", "NULL, 1; NULL, 2; 3, 3; NULL, 4"),
+        ("SELECT o, id FROM one RIGHT JOIN t ON o = id WHERE id < 5", "one, t rowid", "3, 3; NULL, 1; NULL, 2; NULL, 4"),
+        ("SELECT o, m FROM one JOIN (SELECT max(id) AS m, a FROM t GROUP BY a) AS q ON q.a = o", "q, one", "3, 51"),
+        ("SELECT o, z FROM one JOIN k ON o = y AND n < 20", "one, k", "3, 15; 3, 3"),
+        ("SELECT o FROM one WHERE EXISTS (SELECT 1 FROM t WHERE a = o)", "one", "3"),
+    ])?
+}
+
+test "tables made for a query, also with no room for them" {
+    let db = indexed()?
+    let _ = db.execute("CREATE TABLE q(n NUMERIC, t TEXT, x)")?
+    let _ = db.execute("INSERT INTO q VALUES (1, 1, '1'), (2.0, 2.0, 2), ('x', 'x', 'X'), (NULL, NULL, NULL), (1, '1.0', 1)")?
+    let _ = db.execute("INSERT INTO q SELECT id + 1000, 'f' || id, 'g' || id FROM t WHERE id < 16")?
+    for (sql, way, want) in [
+        ("SELECT p.x, q.n FROM q AS p JOIN q ON p.x = q.n ORDER BY p.rowid, q.rowid", "p, q made 1", "'1', 1; '1', 1; 2, 2; 1, 1; 1, 1"),
+        ("SELECT p.x, q.t FROM q AS p JOIN q ON p.x = q.t ORDER BY p.rowid, q.rowid", "p, q made 1", "'1', '1'"),
+        ("SELECT p.t, q.t FROM q AS p JOIN q ON p.t = q.t COLLATE NOCASE AND q.x = p.x WHERE p.rowid < 6 ORDER BY p.rowid", "p q 0<, q made 2, sorted", "'1', '1'; '2.0', '2.0'; 'x', 'x'; '1.0', '1.0'"),
+        ("SELECT p.x, q.x FROM q AS p LEFT JOIN q ON p.x = q.x WHERE p.rowid < 6 ORDER BY p.rowid", "p q 0<, q made 1, sorted", "'1', '1'; 2, 2; 'X', 'X'; NULL, NULL; 1, 1"),
+    ] {
+        assert_eq((sql, ways(db, sql)?, answer(db, sql)?), (sql, way, want))
+        // Sorting would need some too.
+        let rows = db.query(sql.split(" ORDER BY")[0])?
+        rows.feed.run.room.left = 1500
+        var count = 0
+        while let Some(_) = rows.next()? {
+            count += 1
+        }
+        assert_eq(count, want.split("; ").len())
+    }
+    let sql = "SELECT p.n, q.b FROM q AS p JOIN (SELECT rowid AS a, x AS b FROM q LIMIT 50) AS q ON p.n = q.a ORDER BY p.rowid"
+    assert_eq((ways(db, sql)?, answer(db, sql)?), ("p, q made 1, sorted", "1, '1'; 2, 2; 1, '1'"))
+}
+
+test "a table that changes while its rows are found by an index" {
+    let db = indexed()?
+    for (sql, gone) in [
+        ("SELECT id FROM t WHERE a > 2 ORDER BY a, b DESC", 39),
+        ("SELECT id FROM t WHERE a < 4 ORDER BY a DESC, b", 15),
+    ] {
+        let rows = db.query(sql)?
+        let first = rows.next()?.expect("a row")
+        assert_eq(first, [.Integer(gone)])
+        // One that is gone, one that comes later now, and one that is new.
+        let _ = db.execute("DELETE FROM t WHERE id = ?", parameters: first)?
+        let _ = db.execute("UPDATE t SET a = 3, b = 'Aa' WHERE id = 51")?
+        let _ = db.execute("INSERT INTO t VALUES (1015, 3, 'Ab', 0, -1)")?
+        var ids: Set<Str> = Set()
+        while let Some(row) = rows.next()? {
+            let id = row[0].text()
+            assert(!ids.contains(id), "{id} came twice")
+            ids.insert(id)
+        }
+        assert(ids.contains("1015") && ids.contains("51") && !ids.contains("{gone}"), "the rows are {ids}")
+        db.run("DELETE FROM t WHERE id = 1015")?
+    }
+}
+
+test "rows changed that an index finds" {
+    let db = indexed()?
+    for (sql, count, query, want) in [
+        ("UPDATE t SET a = a + 1 WHERE a >= 10", 10, "SELECT count(*), sum(a) FROM t WHERE a >= 10", "10, 115"),
+        ("DELETE FROM t WHERE a = 12 AND id > 20", 4, "SELECT count(*) FROM t WHERE a = 12", "1"),
+        ("UPDATE k SET y = 50, n = n + 100 WHERE y IN (1, 2)", 8, "SELECT count(*), min(n) FROM k WHERE y = 50", "8, 101"),
+        ("DELETE FROM k WHERE x = 'a' COLLATE NOCASE AND n < 20", 3, "SELECT count(*) FROM k", "36"),
+        ("UPDATE OR IGNORE t SET d = 7 WHERE a = 5", 1, "SELECT id FROM t WHERE d = 7", "5"),
+    ] {
+        assert_eq((sql, db.execute(sql)?, answer(db, query)?), (sql, count, want))
+    }
+}

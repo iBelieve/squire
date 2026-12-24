@@ -126,8 +126,26 @@ fn odd_statements_do_what_they_do_in_sqlite() {
     });
 }
 
+/// The same for the planner's choices, with all indexes in order after them.
+#[test]
+fn planned_changes_do_what_they_do_in_sqlite() {
+    let Some(judge) = Judge::find("planner-changes") else {
+        return;
+    };
+    let database = judge.make(crate::planner::TABLES);
+    let seeds: Vec<u64> = (0..setting("SEEDS", 8)).map(|i| setting("SEED", 1) + i).collect();
+    each(&seeds, |_, seed| {
+        let judge = Judge::find(&format!("planner-changes-{seed}")).unwrap();
+        let mut rng = Rng(*seed);
+        let some: Vec<String> = (0..60)
+            .map(|_| crate::planner::made_up_change(&mut rng))
+            .collect();
+        judge.same_changes(&database, &some, &format!("seed {seed}"));
+    });
+}
+
 /// A number from the environment, for longer runs by hand.
-fn setting(name: &str, usual: u64) -> u64 {
+pub fn setting(name: &str, usual: u64) -> u64 {
     std::env::var(name).map_or(usual, |v| v.parse().unwrap())
 }
 
