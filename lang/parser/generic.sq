@@ -129,7 +129,7 @@ pub fn Checker.check_given(self, program: List<Stmt>) -> Result<Nil, Str> {
     Ok(nil)
 }
 
-/// A checker that knows what this one does, to check functions again whose types are solved. It keeps none of what it notes.
+/// A checker that knows what this one does, to check functions again whose types are solved. It keeps none of what it notes, but for what the code lends (loans.sq).
 fn Checker.trial(self) -> Checker {
     let trial = Checker.new()
     trial.known = self.known
@@ -154,7 +154,9 @@ fn Checker.moves(self, def: Function, ty: Ty, param: Int, is_lent: Bool) -> Resu
     self.resource_param = Some(param)
     self.is_param_lent = is_lent
     self.at = def.at
-    if let Err(why) = self.takes_resource(def, ty) {
+    let taken = self.takes_resource(def, ty)
+    self.restore_loan_notes()
+    if let Err(why) = taken {
         return Err(self.why_at(self.at, why))
     }
     var asks: List<Ask> = []

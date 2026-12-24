@@ -38,6 +38,11 @@ pub struct Note {
     /// Whether it is the list of a `let` name that never goes on to
     /// anything that keeps it (other than a call the name is lent to).
     pub only_read: bool,
+    /// Whether the resources in its value, if it holds any, are lent: the
+    /// value counts as a use of each, which dropping it ends.
+    pub lent: bool,
+    /// Whether it only names what is lent so: taking it adds the use.
+    pub borrows: bool,
 }
 
 /// How much of a second name for a list an expression is. Two names
@@ -72,6 +77,16 @@ impl<T> At<T> {
     /// Whether an item of the list changes where it is.
     pub fn changes(&self) -> bool {
         self.note.as_ref().is_some_and(|note| note.changes)
+    }
+
+    /// Whether the resources in its value are lent.
+    pub fn is_lent(&self) -> bool {
+        self.note.as_ref().is_some_and(|note| note.lent)
+    }
+
+    /// Whether it only names what is lent.
+    pub fn borrows(&self) -> bool {
+        self.note.as_ref().is_some_and(|note| note.borrows)
     }
 
     /// The type of a checked expression.
@@ -1128,6 +1143,22 @@ impl FnDef {
                 })
     }
 
+    /// Whether a call of this gives back items of the Iter that its
+    /// parameter `at` is, as `find` does. If that Iter only lends them, the
+    /// code of this has a loan of each, and what it gives is lent too.
+    pub fn gives_items(&self, at: usize) -> bool {
+        let Some(Ty::Fn(params, ret, _)) = &self.ty else {
+            return false;
+        };
+        let Some(Ty::Iter(item, _)) = params.get(at) else {
+            return false;
+        };
+        let (mut items, mut given) = (Vec::new(), Vec::new());
+        crate::check::params_in(item, &mut items);
+        crate::check::params_in(ret, &mut given);
+        ret.shows_params() && given.iter().any(|i| items.contains(i))
+    }
+
     /// The parameter beside parameter `i` that a call could swap with it
     /// and nothing would tell: another required one of the same type,
     /// unless `symmetric` says that swapping them changes nothing. A call
@@ -1217,6 +1248,8 @@ pub enum TypeExpr {
     Fn(Vec<TypeExpr>, Option<Box<TypeExpr>>, IsSync),
     /// `(Int, Str)`.
     Tuple(Vec<TypeExpr>),
+    /// `lent File`: a function's result.
+    Lent(Box<TypeExpr>),
 }
 
 impl Pattern {

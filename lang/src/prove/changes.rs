@@ -5,7 +5,6 @@
 //! Here one set for each function does, by the names of fields and the types
 //! of lists: a call that sets a `Reader`'s `at` may have set any Reader's.
 
-use super::generic;
 use super::linear::{HashMap, HashSet};
 use crate::ast::{
     Args, At, BinOp, Block, Callee, Contract, Expr, FnDef, Maker, Node, Stmt, StmtKind, Target, walk,
@@ -41,7 +40,8 @@ impl Lists {
     /// Those of the type `ty`, if it is one of these, change: also in length,
     /// if `sized`.
     pub fn note(&mut self, ty: Option<&Ty>, sized: bool) {
-        let ty = ty.unwrap_or(&Ty::Param(0));
+        // A secret of Bytes is the same Bytes.
+        let ty = ty.unwrap_or(&Ty::Param(0)).open();
         if is_counted(ty) || matches!(ty, Ty::Param(_) | Ty::Var(_)) {
             match sized {
                 true => self.sized.insert(ty.clone()),
@@ -69,7 +69,7 @@ impl Lists {
             return Touched::All;
         }
         let within = |ty: &Ty| self.touch(ty) != Touched::No;
-        let inside = match ty {
+        let inside = match ty.open() {
             // Which type it is, nothing here says.
             Ty::Nil => return Touched::All,
             Ty::List(item) => within(item),
@@ -96,13 +96,13 @@ pub fn lends(ty: &Ty) -> bool {
 /// Whether the types may be the same, for some type parameters.
 fn may_be(a: &Ty, b: &Ty) -> bool {
     let all = |a: &[Ty], b: &[Ty]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| may_be(a, b));
-    match (a, b) {
+    match (a.open(), b.open()) {
         (Ty::Param(_) | Ty::Var(_), _) | (_, Ty::Param(_) | Ty::Var(_)) => true,
         (Ty::List(a), Ty::List(b)) => may_be(a, b),
         (Ty::Tuple(a), Ty::Tuple(b)) => all(a, b),
         (Ty::Named(of, a), Ty::Named(as_, b)) => of == as_ && all(a, b),
         (Ty::Fn(..), Ty::Fn(..)) | (Ty::Iter(..), Ty::Iter(..)) => true,
-        _ => a == b,
+        (a, b) => a == b,
     }
 }
 
@@ -809,7 +809,7 @@ impl<'a> Program<'a> {
     /// Whether a `ty` is dropped when its owner is done with it. A type
     /// parameter may be.
     pub fn is_ended(&self, ty: &Ty) -> bool {
-        generic(ty) || self.checker.affine(ty)
+        ty.is_generic() || self.checker.affine(ty)
     }
 
     /// Whether functions of the type `ty` take something that is.
@@ -821,7 +821,7 @@ impl<'a> Program<'a> {
     /// not counting what it calls: `ty` is its type. If `any`, a value of a
     /// type parameter may be one.
     pub fn ends_in(&self, def: &FnDef, ty: Option<&Ty>, any: bool) -> bool {
-        let ended = |ty: &Ty| self.checker.affine(ty) || any && generic(ty);
+        let ended = |ty: &Ty| self.checker.affine(ty) || any && ty.is_generic();
         let mut ends = matches!(ty, Some(Ty::Fn(params, ..)) if params.iter().any(ended));
         // What it makes only to give it to its caller does not end here.
         let mut given: HashSet<*const Expr> = HashSet::default();
@@ -1286,13 +1286,13 @@ fn looks_at(rule: &Contract, field: Option<&str>) -> bool {
 
 /// Whether it is a list, or Bytes.
 pub fn is_list(ty: &Ty) -> bool {
-    matches!(ty, Ty::List(_) | Ty::Bytes)
+    matches!(ty.open(), Ty::List(_) | Ty::Bytes)
 }
 
 /// Whether it is one of the values that have a length: a list, Bytes, a Map
 /// or a Set.
 pub fn is_counted(ty: &Ty) -> bool {
-    collection(ty).is_some()
+    collection(ty.open()).is_some()
 }
 
 /// Whether a function of type `ty` gives a function or an Iter.

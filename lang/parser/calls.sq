@@ -4,6 +4,7 @@ use @/auto_traits/auto_named
 use @/builtins/{Builtin, builtin, is_place_form}
 use @/checker/{Checker, HOLD}
 use @/known/{Slot, TraitMethod}
+use @/loans/LendingCall
 use @/notes/{Filled, Note}
 use @/places/Place
 use @/scope/BUILT_IN_TYPES
@@ -312,7 +313,7 @@ fn Checker.built_in_takes(self, name: Str, types: List<Ty>) -> Result<Nil, Str> 
     }
 }
 
-/// Check the arguments `args` of a call of `called`, for what it gives.
+/// Check the arguments `args` of a call of `called`, whose note is `note`, for what it gives.
 fn Checker.call(self, note: Note, called: Called, args: List<Expr>) -> Result<Ty, Str> {
     let name = called.name
     var ty = self.unknowns.concrete(called.ty)
@@ -326,16 +327,39 @@ fn Checker.call(self, note: Note, called: Called, args: List<Expr>) -> Result<Ty
     if params.len() != args.len() {
         return Err("{name} takes {params.len()} argument{if params.len() == 1 { "" } else { "s" }}, not {args.len()}")
     }
+    let call = self.lending(called, args, params)
     let before = self.lent_now()
+    var lent: List<Int> = []
     for (i, arg) in args.iter().enumerate() {
         self.expect(arg, params[i], argument(name, i, called.slots))?
         self.start_lending(self.iter_holds(arg), to: "this call")
-        if called.owns.get(i) == Some(true) { self.give(arg, params[i])? } else { self.lend(arg, params[i]) }
+        if self.gives_away(call, i)? {
+            lent.push(i)
+        }
     }
-    self.lent_once(name, args, params)?
-    self.stop_lending(before)
+    self.lent_once(call, before)?
     self.note_lends(note, name, args, params, called.first)?
-    Ok(ret)
+    self.call_gives(note, call, ret, lent + self.items_lent(call))
+}
+
+fn Checker.lending(self, called: Called, args: List<Expr>, params: List<Ty>) -> LendingCall {
+    let global = if self.local(called.name) is None { self.known.globals.get(called.name) } else { None }
+    LendingCall { f: called.name, args, params, owns: called.owns, declared: global.map(fn(f) { f.scheme.ty }) }
+}
+
+/// Argument `i` of the call goes where its parameter says: away for an own one. Else, or if it is lent
+/// to an own one, which this gives, it stays put while the other arguments are checked.
+fn Checker.gives_away(self, call: LendingCall, i: Int) -> Result<Bool, Str> {
+    if call.owns.get(i) != Some(true) {
+        self.lend(call.args[i], call.params[i])
+        return Ok(false)
+    }
+    if self.takes_loan(call, i) {
+        self.lend(call.args[i], call.params[i])
+        return Ok(true)
+    }
+    self.give(call.args[i], call.params[i])?
+    Ok(false)
 }
 
 // Methods.
@@ -458,7 +482,8 @@ fn Checker.method_of_param(self, param: Int, name: Str) -> Result<Option<(Str, T
     Ok(found.first())
 }
 
-/// Check a call of the method `called` on `base`, which is a `base_type`, with `args` after it.
+/// Check a call of the method `called` on `base`, which is a `base_type`, with `args` after it. Its
+/// note is `note`.
 fn Checker.apply_method(self, note: Note, called: Called, base: Expr, base_type: Ty, args: List<Expr>) -> Result<Ty, Str> {
     let method = called.name
     let .Fn { params, ret, .. } = called.ty else { return Err("{method} is not a function") }
@@ -471,16 +496,19 @@ fn Checker.apply_method(self, note: Note, called: Called, base: Expr, base_type:
         return Err("{method} works on {self.shown(params[0])}, not {self.shown(base_type)}")
     }
     let all = [base] + args
+    let call = self.lending(called, all, params)
     let before = self.lent_now()
+    var lent: List<Int> = []
     for (i, arg) in all.iter().enumerate() {
         if i > 0 {
             self.expect(arg, params[i], argument(method, i - 1, called.slots))?
         }
         self.start_lending(self.iter_holds(arg), to: "this call")
-        if called.owns.get(i) == Some(true) { self.give(arg, params[i])? } else { self.lend(arg, params[i]) }
+        if self.gives_away(call, i)? {
+            lent.push(i)
+        }
     }
-    self.lent_once(method, all, params)?
-    self.stop_lending(before)
+    self.lent_once(call, before)?
     self.note_lends(note, method, all, params, called.first)?
     if COLLECTION_CHANGES.contains(method) {
         self.list_may_change(base)?
@@ -495,7 +523,7 @@ fn Checker.apply_method(self, note: Note, called: Called, base: Expr, base_type:
             self.list_may_change(all[i])?
         }
     }
-    Ok(ret)
+    self.call_gives(note, call, ret, lent + self.items_lent(call))
 }
 
 /// `base.name(args)`, where `found` is a built-in and `base` is a `base_type`.
