@@ -3,6 +3,7 @@
 use @/checker/{Checker, LOOP_ITER}
 use @/define/STREAM
 use @/lists_handed/{NO_SNAPSHOTS, Snapshots}
+use @/lending/Held
 use @/loans/{Hold, LentPlace}
 use @/notes/Note
 use @/own/{LoopMoves, collection}
@@ -387,12 +388,7 @@ pub fn Checker.for_type(self, name: Str, items: Expr, body: List<Stmt>, note: No
     let local = Local.new(item, .Let, self.at)
     local.is_lent = may_be_lent || held.lends
     local.lender = lender
-    if lent.len() > 0 || (is_lent && walks.note.lent_from is Some(_)) {
-        local.lent_from = Some(lent.iter().map(fn(one) { one.place }).to_list())
-    }
-    if held.lends && !held.is_made && !held.of_param {
-        local.lent_from = Some(held.places.iter().map(fn(one) { one.place }).to_list())
-    }
+    local.lent_from = items_from(lent, held, is_loan: is_lent && walks.note.lent_from is Some(_))
     if let (true, Some(walked_at)) = (has_lists, walks.place()) {
         local.item_of = Some(walked_at.under(ITEM))
     }
@@ -419,6 +415,16 @@ pub fn Checker.for_type(self, name: Str, items: Expr, body: List<Stmt>, note: No
     self.stop_lending(before)
     self.end_loop()?
     Ok(.Nil)
+}
+
+/// Where the items of a loop are lent from: those of a list from `lent` (nowhere known if a function
+/// lent that, `is_loan`), those of an Iter from what that `held`.
+fn items_from(lent: List<LentPlace>, held: Held, is_loan: Bool) -> Option<List<Place>> {
+    let places = fn(all: List<LentPlace>) { all.iter().map(fn(one) { one.place }).to_list() }
+    if held.lends && !held.is_made && !held.of_param {
+        return Some(places(held.places))
+    }
+    if lent.len() > 0 || is_loan { Some(places(lent)) } else { None }
 }
 
 /// What a loop over `items`, a list of resources of the type `item`, lends its body.

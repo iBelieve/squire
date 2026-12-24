@@ -130,15 +130,16 @@ pub fn Checker.stmt(self, kind: StmtKind) -> Result<Ty, Str> {
     Ok(.Nil)
 }
 
+/// The type of `name`, a let or a var of `value`, which has to be the `written` one.
+fn Checker.type_of_let(self, name: Str, written: Option<Type>, value: Expr) -> Result<Ty, Str> {
+    let Some(one) = written else { return self.expr(value) }
+    let ty = self.written_type(one)?
+    self.expect(value, ty, name)?
+    Ok(ty)
+}
+
 fn Checker.let_one(self, name: Str, written: Option<Type>, value: Expr, is_var: Bool) -> Result<Nil, Str> {
-    let ty = match written {
-        Some(one) => {
-            let ty = self.written_type(one)?
-            self.expect(value, ty, name)?
-            ty
-        }
-        None => self.expr(value)?,
-    }
+    let ty = self.type_of_let(name, written, value)?
     if self.can_name_loan(name, value, ty, is_var)? {
         self.define(name, ty, .Let)?
         self.names_lent([name], value.note.lent_from.unwrap_or([]), ty)

@@ -4,6 +4,21 @@ use @/checks/all_follow
 /// What the code in the tests uses.
 let SHELF = ("resource H {{ name: Str, var n: Int }}\nresource S {{ var hs: List<H>, var one: H, var n: Int, var maybe: Option<H> }}\nfn S.at(self, i: Int) -> lent H {{ self.hs[i] }}\nfn S.find(self, i: Int) -> lent Option<H> {{ if i < 0 {{ return None }}; Some(self.hs[i]) }}\nfn S.get(self, i: Int) -> lent Result<H, Str> {{ match self.find(i) {{ Some(h) => Ok(h), None => Err(\"none\") }} }}\nfn H.name(self) -> Str {{ self.name }}\nfn eat(own h: H) {{}}\nfn look(h: H) -> Int {{ h.n }}\nfn both(a: H, s: S) {{}}\nfn make() -> H {{ H {{ name: \"\", n: 0 }} }}", "resource H; resource S; S.at: fn(S, Int) -> lent H; S.find: fn(S, Int) -> lent Option<H>; S.get: fn(S, Int) -> lent Result<H, Str>; H.name: fn(H) -> Str; eat: fn(H); look: fn(H) -> Int; both: fn(H, S); make: fn() -> H")
 
+test "a branch that has no resource goes with one that lends some" {
+    all_follow([
+        [SHELF, ("fn a(s: S, c: Bool) -> Bool {{ let h = if c {{ s.find(0) }} else {{ None }}; h is None }}", "a: fn(S, Bool) -> Bool")],
+        [SHELF, ("fn a(s: S, c: Bool) -> Bool {{ let h = if c {{ s.find(0) }} else {{ Some(make()) }}; h is None }}", "1:65: another branch gives something lent, and this one a value of its own: give the same in each, or name this value before")],
+        [SHELF, ("fn a(s: S, c: Bool) -> Bool {{ let h = if c {{ s.get(0) }} else {{ Err(\"no\") }}; h is Ok(_) }}", "a: fn(S, Bool) -> Bool")],
+        [SHELF, ("fn a(s: S, c: Bool) -> Bool {{ let h = match c {{ true => s.find(0), false => todo() }}; h is None }}", "a: fn(S, Bool) -> Bool")],
+        [SHELF, ("fn a(s: S, c: Bool) -> Bool {{ let h = if c {{ s.find(0) }} else {{ empty() }}; h is None }}; fn empty<T>() -> Option<T> {{ None }}", "a: fn(S, Bool) -> Bool; empty: fn<T>() -> Option<T>")],
+        [SHELF, ("fn a(s: S, c: Bool) -> Bool {{ let h = if c {{ s.find(0) }} else {{ some(make()) }}; h is None }}; fn some<T>(own x: T) -> Option<T> {{ Some(x) }}", "1:65: another branch gives something lent, and this one a value of its own: give the same in each, or name this value before")],
+        [SHELF, ("fn two(s: S) -> lent (List<H>, Option<H>) {{ (s.hs, s.maybe) }}; fn a(s: S, c: Bool) -> Int {{ let (hs, _) = if c {{ two(s) }} else {{ ([], None) }}; hs.len() }}", "two: fn(S) -> lent (List<H>, Option<H>); a: fn(S, Bool) -> Int")],
+        [SHELF, ("fn two(s: S) -> lent (List<H>, Option<H>) {{ (s.hs, s.maybe) }}; fn a(s: S, c: Bool) -> Int {{ let (hs, _) = if c {{ two(s) }} else {{ ([make()], None) }}; hs.len() }}", "1:130: another branch gives something lent, and this one a value of its own: give the same in each, or name this value before")],
+        [SHELF, ("fn a(s: S, c: Bool) -> lent List<H> {{ if c {{ s.hs }} else {{ [] }} }}", "a: fn(S, Bool) -> lent List<H>")],
+        [SHELF, ("fn a(s: S, c: Bool, f: fn() -> Option<H>) -> Bool {{ let h = if c {{ s.find(0) }} else {{ await f() }}; h is None }}", "1:87: another branch gives something lent, and this one a value of its own: give the same in each, or name this value before")],
+    ])
+}
+
 test "generic functions are lent what the program lends" {
     all_follow([
         [SHELF, ("fn Option<T>.unwrap_or(self, default: T) -> lent T {{ match self {{ Some(x) => x, None => default }} }}; fn Iter<T>.find(self, test: fn(T) -> Bool) -> Option<T> {{ for await x in self {{ if await test(x) {{ return Some(x) }} }}; None }}; fn a(s: S, other: H) -> Int {{ s.find(0).unwrap_or(other).n }}", "Option.unwrap_or: fn<T>(Option<T>, T) -> lent T; Iter.find: fn<T>(Iter<T>, fn(T) -> Bool) -> Option<T>; a: fn(S, H) -> Int")],
