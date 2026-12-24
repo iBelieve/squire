@@ -31,6 +31,8 @@ pub record Inode {
     map: Bytes,
     /// Whether `map` is that root.
     has_extents: Bool,
+    /// Whether it is a folder with an index of its names (index.sq).
+    has_index: Bool,
     /// Its extended attributes: those that fit in the inode, and the block
     /// with the others, or 0.
     attributes: Bytes,
@@ -180,6 +182,7 @@ pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int, seed: Option<U32> =
         modified: int(base.modified) + later,
         map: base.map,
         has_extents: base.flags & HAS_EXTENTS != 0,
+        has_index: mode >> 12 == 0x4 && base.flags & INDEXED != 0,
         attributes: raw[attributes..raw.len()],
         attribute_block: int(base.attribute_block_low) | int(base.attribute_block_high) << 32,
         seed: match seed {
