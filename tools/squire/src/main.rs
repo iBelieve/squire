@@ -5,7 +5,7 @@
 //! squire fix [--json] [--wit DIR] FILE...     make the fixes that errors name
 //! squire health [--json] [--wit DIR] FILE...  how close each file is to the limits
 //! squire test [--json] [--wit DIR] [--only TEXT] FILE...   run its tests
-//! squire api [--json] [--wit DIR] FILE...     what each offers other code, as signatures
+//! squire api [--json] [--wit DIR] FILE|INTERFACE...   what each offers other code, as signatures
 //! squire prove [--json] [--wit DIR] FILE...   which contracts it proves
 //! squire explain CODE                         why an error is one, and the fix
 //! squire explain                              every code
@@ -61,6 +61,11 @@
 //! one JSON object on a line. It exits with 1 if a file does not parse, or
 //! a package's modules do not fit together.
 //!
+//! INTERFACE is one whose WIT is in `--wit`, named as a `use` line does:
+//! `squire api squire:net/Egress` prints its types and functions as code that
+//! uses it calls them, and `squire api squire:net` which interfaces that
+//! package has.
+//!
 //! `test` runs the `test "name" { ... }` blocks of each file or package
 //! (with `--only`, those with TEXT in their name): see [`test`]. For it,
 //! FILE can also be any folder, for every program in it.
@@ -82,7 +87,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: squire check [--json] [--wit DIR] FILE...\n       squire fix [--json] [--wit DIR] FILE...\n       squire health [--json] [--wit DIR] FILE...\n       squire test [--json] [--wit DIR] [--only TEXT] FILE...\n       squire api [--json] [--wit DIR] FILE...\n       squire prove [--json] [--wit DIR] FILE...\n       squire explain [CODE]";
+const USAGE: &str = "usage: squire check [--json] [--wit DIR] FILE...\n       squire fix [--json] [--wit DIR] FILE...\n       squire health [--json] [--wit DIR] FILE...\n       squire test [--json] [--wit DIR] [--only TEXT] FILE...\n       squire api [--json] [--wit DIR] FILE|INTERFACE...\n       squire prove [--json] [--wit DIR] FILE...\n       squire explain [CODE]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -516,6 +521,20 @@ fn check_source(source: impl Into<Source>, wit: &Path) -> Result<Vec<Diagnostic>
 fn print_api(options: &Options) -> ExitCode {
     let mut status = ExitCode::SUCCESS;
     for (i, file) in options.files.iter().enumerate() {
+        if i > 0 && !options.json {
+            println!();
+        }
+        if is_interface(file) {
+            match lang::wit::api(file, &options.wit) {
+                Ok(api) if options.json => println!("{}", api.json(file, 0)),
+                Ok(api) => print!("{}", api.text()),
+                Err(e) => {
+                    eprintln!("{file}: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+            continue;
+        }
         let (source, checked) = match read(file, &options.wit, false) {
             Ok(read) => read,
             Err(code) => return code,
@@ -528,9 +547,6 @@ fn print_api(options: &Options) -> ExitCode {
                     eprintln!(
                         "{file}: {errors} error(s), so it is not known which functions are pure or suspend: squire check lists them"
                     );
-                }
-                if i > 0 {
-                    println!();
                 }
                 print!("{}", api.text());
             }
@@ -551,6 +567,13 @@ fn print_api(options: &Options) -> ExitCode {
         }
     }
     status
+}
+
+/// Whether `name` is that of an interface or a WIT package, `squire:net/Egress`,
+/// and no file's.
+fn is_interface(name: &str) -> bool {
+    let path = Path::new(name);
+    name.contains(':') && path.extension().is_none_or(|e| e != "sq") && !path.exists()
 }
 
 /// What `file`, read as `source`, offers, or why that cannot be told; and
@@ -735,6 +758,27 @@ mod tests {
             ("print(\"f\")", "duplicate-code"),
             "{found:?}"
         );
+    }
+
+    #[test]
+    fn interfaces_are_told_from_files() {
+        for name in [
+            "squire:net/Egress",
+            "squire:net/Egress@0.1",
+            "squire:net",
+            "squire:net/x",
+        ] {
+            assert!(is_interface(name), "{name}");
+        }
+        // One that is there is a file, whatever it is called.
+        let file = std::env::temp_dir().join(format!("squire:api-{}", std::process::id()));
+        std::fs::write(&file, "").unwrap();
+        let there = is_interface(file.to_str().unwrap());
+        std::fs::remove_file(&file).unwrap();
+        assert!(!there);
+        for name in ["system/net.sq", "squire:missing.sq", "lib/http", "net/Egress"] {
+            assert!(!is_interface(name), "{name}");
+        }
     }
 
     #[test]

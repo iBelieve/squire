@@ -983,6 +983,32 @@ pub fn list_slice(c: &mut Compiler, ty: &Ty) -> u32 {
     .expect("list helpers do not fail")
 }
 
+/// For each index of the list in local `at`, of the struct type `list`, in a
+/// local: what `each` does.
+fn each_index(
+    f: &mut FnGen,
+    list: u32,
+    at: u32,
+    each: impl FnOnce(&mut FnGen, u32) -> Result<(), String>,
+) -> Result<(), String> {
+    let i = f.local(ValType::I32);
+    let done = f.open(I::Block(BlockType::Empty));
+    let top = f.open(I::Loop(BlockType::Empty));
+    f.emit(I::LocalGet(i));
+    len(f, list, at);
+    f.emit(I::I32GeU);
+    f.br_if(done);
+    each(f, i)?;
+    f.emit(I::LocalGet(i));
+    f.emit(I::I32Const(1));
+    f.emit(I::I32Add);
+    f.emit(I::LocalSet(i));
+    f.br(top);
+    f.close();
+    f.close();
+    Ok(())
+}
+
 /// Whether two values of `ty` are equal: lists, records and cases part by
 /// part, as the interpreter compares them.
 pub fn equal(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
@@ -1016,7 +1042,6 @@ pub fn equal(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
             }
             Ty::List(item) => {
                 let (list, array, _) = list_parts(c, ty);
-                let i = f.local(ValType::I32);
                 len(f, list, 0);
                 len(f, list, 1);
                 f.emit(I::I32Ne);
@@ -1024,30 +1049,20 @@ pub fn equal(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                 f.emit(I::I32Const(0));
                 f.emit(I::Return);
                 f.close();
-                let done = f.open(I::Block(BlockType::Empty));
-                let top = f.open(I::Loop(BlockType::Empty));
-                f.emit(I::LocalGet(i));
-                len(f, list, 0);
-                f.emit(I::I32GeU);
-                f.br_if(done);
-                for side in 0..2 {
-                    items(f, list, side);
-                    f.emit(I::LocalGet(i));
-                    f.array_get(array, item);
-                }
-                f.equal(c, item)?;
-                f.emit(I::I32Eqz);
-                f.open(I::If(BlockType::Empty));
-                f.emit(I::I32Const(0));
-                f.emit(I::Return);
-                f.close();
-                f.emit(I::LocalGet(i));
-                f.emit(I::I32Const(1));
-                f.emit(I::I32Add);
-                f.emit(I::LocalSet(i));
-                f.br(top);
-                f.close();
-                f.close();
+                each_index(f, list, 0, |f, i| {
+                    for side in 0..2 {
+                        items(f, list, side);
+                        f.emit(I::LocalGet(i));
+                        f.array_get(array, item);
+                    }
+                    f.equal(c, item)?;
+                    f.emit(I::I32Eqz);
+                    f.open(I::If(BlockType::Empty));
+                    f.emit(I::I32Const(0));
+                    f.emit(I::Return);
+                    f.close();
+                    Ok(())
+                })?;
                 f.emit(I::I32Const(1));
             }
             // As the prelude compares them.
@@ -1140,7 +1155,8 @@ pub fn equal(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
 
 /// How two values of `ty` compare (see [`FnGen::compare`]): a record or
 /// tuple by the first field or part that differs, an enum by its case and
-/// then what that holds.
+/// then what that holds, a list (which only a Map orders) by its length and
+/// then the first item that differs.
 pub fn compare(c: &mut Compiler, ty: &Ty, floats: Floats) -> Result<u32, String> {
     let kind = match floats {
         Floats::Numbers => "compare",
@@ -1173,6 +1189,21 @@ pub fn compare(c: &mut Compiler, ty: &Ty, floats: Floats) -> Result<u32, String>
                 both(f, rt::ty::range, field);
                 decide(c, f, &Ty::Int)?;
             }
+            f.emit(I::I32Const(0));
+            return Ok(());
+        }
+        if let Ty::List(item) = ty {
+            let (list, array, _) = list_parts(c, ty);
+            both(f, list, 0);
+            decide(c, f, &Ty::Char)?;
+            each_index(f, list, 0, |f, i| {
+                for side in 0..2 {
+                    items(f, list, side);
+                    f.emit(I::LocalGet(i));
+                    f.array_get(array, item);
+                }
+                decide(c, f, item)
+            })?;
             f.emit(I::I32Const(0));
             return Ok(());
         }
@@ -1242,6 +1273,24 @@ pub fn hash(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
                     });
                     f.emit(I::Call(rt::func::hash_mix));
                 }
+            }
+            Ty::List(item) => {
+                let (list, array, _) = list_parts(c, ty);
+                f.emit(I::LocalGet(0));
+                len(f, list, 1);
+                f.emit(I::I64ExtendI32U);
+                f.emit(I::Call(rt::func::hash_mix));
+                f.emit(I::LocalSet(0));
+                each_index(f, list, 1, |f, i| {
+                    f.emit(I::LocalGet(0));
+                    items(f, list, 1);
+                    f.emit(I::LocalGet(i));
+                    f.array_get(array, item);
+                    f.hash(c, item)?;
+                    f.emit(I::LocalSet(0));
+                    Ok(())
+                })?;
+                f.emit(I::LocalGet(0));
             }
             Ty::Named(..) | Ty::Tuple(_) => match c.lower(ty) {
                 Lowered::Record { ty: st, fields } => {

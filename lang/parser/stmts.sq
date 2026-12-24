@@ -362,7 +362,8 @@ fn Checker.assign_item(self, items: Expr, index: Expr, op: Option<Op>, value: Ex
     let ty = self.resolve(of)
     if let Some((key, item)) = map_types(ty) {
         self.expect(index, key, "the key")?
-        self.consume(index, key)?
+        // The key in the Map stays as it is, so the name for it can go on changing.
+        self.consume_to(.OnlyRead, index, key)?
         self.assign(item, op, value, "the value")?
         self.list_may_change(items)?
         self.not_lost(items, of)?

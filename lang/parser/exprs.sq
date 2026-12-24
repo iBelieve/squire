@@ -185,7 +185,8 @@ fn Checker.running_type(self, expr: Expr, wanted: Option<Ty>) -> Result<Ty, Str>
         .Match { subject, arms, form } => self.match_type(subject, arms, form, wanted),
         .While { cond, body } => self.while_type(cond, body, note),
         .WhileLet { at, pattern, value, body } => self.while_let_type(pattern, at, value, body),
-        .For { name, items, body } => self.for_type(name, items, body, note),
+        .For { comptime: true, .. } => Err(COMPTIME_FOR),
+        .For { name, items, body, .. } => self.for_type(name, items, body, note),
         _ => Err("this is no expression"),
     }
 }
@@ -246,6 +247,7 @@ pub fn Checker.named(self, name: Name) -> Result<Ty, Str> {
     self.note_read(text)
     let first = self.instances.len()
     let ty = self.variable(text)?
+    self.not_comptime_value(text)?
     for i in first..self.instances.len() {
         self.instances[i] = Instance { how: .Value, ..self.instances[i] }
     }
@@ -536,3 +538,6 @@ fn Checker.try_at_top(self, ty: Ty) -> Result<Ty, Str> {
         }
     }
 }
+
+/// Why a `comptime for` is not where it can be.
+let COMPTIME_FOR = "a comptime for goes over the fields of a comptime type parameter, in its function: fn show<comptime T>(x: T) {{ comptime for f in T.fields {{ ... }} }}"

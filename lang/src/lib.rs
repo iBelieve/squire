@@ -54,8 +54,8 @@
 //! The checker also works out which functions are pure, when something asks,
 //! as the REPL does to show it with a function's type (`lang/parser/purity.sq`).
 //!
-//! What a package offers other code, with its signatures, is what
-//! `squire api` prints: see [`api`].
+//! What a package or a WIT interface offers other code, with its signatures,
+//! is what `squire api` prints: see [`api`].
 //!
 //! `test "name" { ... }` blocks beside the code are its unit tests, which
 //! `squire test` runs both ways and builds leave out: see [`testing`]. It

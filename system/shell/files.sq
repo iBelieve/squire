@@ -118,10 +118,14 @@ pub fn restore(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
 pub fn versions(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     let file = place.open_file(one(args, "takes a file")?, false)?
     var lines = ["labels: {file.labels()?.join(", ")}"]
-    for v in file.versions()? {
+    for v in history(file)?.versions()? {
         lines.push("v{str(v.number).pad_end(4)} {when(if v.time == 0 { None } else { Some(v.time) })} {size(v.size)}  {v.hash.byte_slice(start: 0, end: 16)}")
     }
     Ok(lines)
+}
+
+fn history(file: File) -> Result<History, Str> {
+    file.history()?.ok_or("it keeps no old versions")
 }
 
 pub fn revert(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
@@ -131,7 +135,7 @@ pub fn revert(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     match number(args[1]) {
         Some(n) => {
             let file = place.open_file(args[0], false)?
-            let version = file.revert(n)?
+            let version = history(file)?.revert(n)?
             Ok(["{name_of(file, args[0])} version {version} is version {n} again"])
         }
         None => Err("not a version number: {args[1]}"),
@@ -192,6 +196,10 @@ test "files keep their versions" {
     ])
     assert_eq(revert(place, ["note", "1"])?, ["note version 3 is version 1 again"])
     assert_eq((await cat(place, ["note"]))?, ["one"])
+    // A database keeps none.
+    let _ = write(place, ["notes.db", "one"])?
+    assert_eq(versions(place, ["notes.db"]), Err("it keeps no old versions"))
+    assert_eq(revert(place, ["notes.db", "1"]), Err("it keeps no old versions"))
 }
 
 test "files and folders are made, moved and removed" {

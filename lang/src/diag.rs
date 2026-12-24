@@ -503,6 +503,30 @@ static CODES: &[Code] = &[
         ],
     },
     Code {
+        name: "comptime-type",
+        title: "a function with a comptime type parameter, used as it cannot be",
+        explain: "A function with a comptime type parameter has a copy for each type it is called with,\n\
+                  and each copy is checked as a function of its own. In it, T.name is the type's name,\n\
+                  comptime for f in T.fields goes over the fields of a record or a class, f.name is a\n\
+                  field's name, and x.field(f) is that field of x. So T has to be known at each call,\n\
+                  the function can only be called (it is no one value), and something has to call it.\n\n\
+                  fn names<comptime T>(_x: T) -> List<Str> { var all: List<Str> = []; comptime for f in T.fields { all.push(f.name) }; all }\n\
+                  print(names(Point { x: 1, y: 2 }))",
+        patterns: &[
+            "has a copy for each type that",
+            "its code is checked for each type that it is called with",
+            "fields in a comptime for",
+            "fields are for a comptime for",
+            "as comptime for gives it",
+            "a field that comptime for gives",
+            "a comptime for goes over",
+            "which has no fields: only a record's or a class's",
+            "is the field that comptime for gives here",
+            "inside a comptime for is not of a loop",
+            "so its calls here were checked as",
+        ],
+    },
+    Code {
         name: "where",
         title: "a type's where or invariant that is not kept, or cannot be checked",
         explain: "A type can say what is true of every value of it, which is checked when one is made:\n\n\
@@ -1081,7 +1105,7 @@ static CODES: &[Code] = &[
         title: "a type that cannot be compared, ordered or used as a key",
         explain: "Eq (a == b), Hash (a Map's keys, a Set's items) and Ord (a < b, sort) are built in. A type\n\
                   has Eq or Hash when everything it holds does, so the two always agree. Functions have\n\
-                  neither, and Floats, classes and what can change (a list, say) are no keys. Integers,\n\
+                  neither, and Floats, classes, Maps and Sets are no keys. Integers,\n\
                   Floats, Chars and Strs have Ord, and so do tuples and records of them: the first part or field\n\
                   that differs decides. For a Bool, say which comes first: x.sort_true_first() or x.sort_false_first().\n\
                   A generic function asks for the one it uses.\n\n\
@@ -1291,6 +1315,18 @@ mod tests {
                 "comptime",
             ),
             ("comptime assert failed: one is two", "comptime"),
+            (
+                "f has a copy for each type that it is called with, so code can only call it: write fn(x) { f(x) } for a function that does",
+                "comptime-type",
+            ),
+            (
+                "nothing calls f, and its code is checked for each type that it is called with: call it, or remove it",
+                "comptime-type",
+            ),
+            (
+                "a field that comptime for gives has g.name, not g.size",
+                "comptime-type",
+            ),
             (
                 "SIZE is data fixed before the program runs, so it is a const: const SIZE = ...",
                 "use-const",

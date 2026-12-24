@@ -42,6 +42,13 @@ const INTERNET = u16(1)
 /// A length with both of these bits is a pointer to the rest of the name.
 const POINTER = u8(0xc0)
 
+/// The most bytes in a name's labels, with their lengths, and the most
+/// aliases on the way to an address. A reply can have 64 KiB, and its names
+/// can share their bytes: without limits a small reply would take far more
+/// memory than it has bytes.
+const MAX_NAME = 254
+const MAX_ALIASES = 16
+
 /// The query for `name`'s addresses, with the random `id`.
 pub fn query(id: U16, name: Str) -> Result<Bytes, Str> {
     let labels = name.split(".")
@@ -117,6 +124,7 @@ fn Reader.take(self, count: Int) -> Option<Bytes>
 /// A name, in lower case.
 fn Reader.name(self) -> Option<Str> {
     var labels: List<Str> = []
+    var length = 0
     // Where to go on after the name, once a pointer has led elsewhere.
     var after: Option<Int> = None
     while true {
@@ -135,10 +143,11 @@ fn Reader.name(self) -> Option<Str> {
             after = Some(after.unwrap_or(self.at))
             self.at = target
         } else {
+            length += 1 + int(size)
+            if length > MAX_NAME {
+                return None
+            }
             labels.push(self.take(int(size))?.utf8()?.to_ascii_lowercase())
-        }
-        if labels.len() > 127 {
-            return None
         }
     }
 }
@@ -154,7 +163,12 @@ fn Reader.addresses(self, name: Str, count: Int) -> Option<List<Bytes>> {
         if start.class_ == INTERNET && names.contains(owner) {
             match start.kind {
                 ADDRESS if start.size == 4 => found.push(self.take(4)?),
-                ALIAS => names.push(self.name()?),
+                ALIAS => {
+                    if names.len() > MAX_ALIASES {
+                        return None
+                    }
+                    names.push(self.name()?)
+                }
                 _ => {}
             }
         }
@@ -224,4 +238,21 @@ test "a lookup can fail" {
     ] {
         assert_eq(addresses(reply("a.test", flags, []), 7, "a.test"), Err(why))
     }
+}
+
+test "a reply cannot take much memory with long names or many aliases" {
+    let address = record_of(12, ADDRESS, bytes([1, 2, 3, 4]))
+    // An alias to a name of some labels of 63 letters.
+    let long = fn(labels: Int) {
+        var name = bytes(0)
+        for _ in 0..labels { name.push_bytes(bytes([u8(63)]) + bytes(63)) }
+        record_of(12, ALIAS, name + bytes(1))
+    }
+    let read = fn(records: List<Bytes>) { addresses(reply("squire.test", 0, records), 7, "squire.test") }
+    assert_eq(read([long(3), address]), Ok(Some([bytes([1, 2, 3, 4])])))
+    assert_eq(read([long(4), address]), Ok(None))
+    let alias = record_of(12, ALIAS, bytes([0xc0, 12]))
+    let aliases = fn(count: Int) { (0..count).iter().map(fn(_) { alias }).to_list() }
+    assert_eq(read(aliases(MAX_ALIASES) + [address]), Ok(Some([bytes([1, 2, 3, 4])])))
+    assert_eq(read(aliases(MAX_ALIASES + 1) + [address]), Ok(None))
 }

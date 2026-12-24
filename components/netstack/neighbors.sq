@@ -15,26 +15,30 @@ const EARLY = 15 * SECOND
 const TRIES = 3
 const WAIT = SECOND
 
-/// The most addresses to ask for at once, and packets to keep for each.
+/// The most addresses to ask for at once, and packets to keep for each: one
+/// that goes in fragments can have 45.
 const MAX_ASKED = 16
-const MAX_HELD = 16
+const MAX_HELD = 48
 
 record Known { mac: Bytes, until: Int }
 
 class Question {
     address: U32,
-    var held: List<Bytes>,
+    /// Those that belong together, as fragments do, are in one list.
+    var held: List<List<Bytes>>,
     var tries: Int,
     /// When to ask again, or to give up.
     var next: Int,
-    invariant held.len() <= MAX_HELD
 }
 
-/// Keep `packet` too, if there is room.
-fn Question.hold(self, own packet: Bytes) {
-    if self.held.len() < MAX_HELD {
-        self.held.push(packet)
+/// Keep `packets` too, if there is room for all of them. Gives whether there
+/// was.
+fn Question.hold(self, own packets: List<Bytes>) -> Bool {
+    if self.held.iter().map(fn(some) { some.len() }).sum() + packets.len() > MAX_HELD {
+        return false
     }
+    self.held.push(packets)
+    true
 }
 
 pub class Neighbors {
@@ -54,26 +58,33 @@ pub fn Neighbors.find(self, address: U32, now: Int) -> Option<Bytes> {
         return None
     }
     if now >= known.until - EARLY && !self.questions.iter().any(fn(question) { question.address == address }) {
-        self.ask(Question { address, held: [], tries: 0, next: now })
+        let _ = self.ask(Question { address, held: [], tries: 0, next: now })
     }
     Some(known.mac)
 }
 
-fn Neighbors.ask(self, question: Question) {
-    if self.questions.len() < MAX_ASKED {
-        self.questions.push(question)
+/// Ask `question`, unless there are too many.
+fn Neighbors.ask(self, question: Question) -> Bool {
+    if self.questions.len() == MAX_ASKED {
+        return false
     }
+    self.questions.push(question)
+    true
 }
 
-/// Keep `packet` until it is known where `address` is.
-pub fn Neighbors.hold(self, address: U32, own packet: Bytes, now: Int) {
-    for question in self.questions {
-        if question.address == address {
-            question.hold(packet)
-            return
-        }
+/// Keep `packets`, which belong together, until it is known where `address`
+/// is. Gives whether there is room for them.
+pub fn Neighbors.hold(self, address: U32, own packets: List<Bytes>, now: Int) -> Bool {
+    if let Some(question) = self.questions.iter().find(fn(question) { question.address == address }) {
+        return question.hold(packets)
     }
-    self.ask(Question { address, held: [packet], tries: 0, next: now })
+    let question = Question { address, held: [], tries: 0, next: now }
+    question.hold(packets) && self.ask(question)
+}
+
+/// Whether packets wait until it is known where `address` is.
+pub fn Neighbors.holds(self, address: U32) -> Bool {
+    self.questions.iter().any(fn(question) { question.address == address && question.held.len() > 0 })
 }
 
 /// The addresses to ask for now.
@@ -102,8 +113,8 @@ pub fn Neighbors.next(self) -> Int {
 
 /// Note where `address` is. Gives the packets that waited for that. Of an
 /// address nobody asked for, `is_wanted` says whether to keep it.
-pub fn Neighbors.learn(self, address: U32, mac: Bytes, now: Int, is_wanted: Bool) -> List<Bytes> {
-    var held: List<Bytes> = []
+pub fn Neighbors.learn(self, address: U32, mac: Bytes, now: Int, is_wanted: Bool) -> List<List<Bytes>> {
+    var held: List<List<Bytes>> = []
     var open: List<Question> = []
     var is_asked = false
     for question in self.questions {
@@ -138,15 +149,15 @@ test "a packet waits for the answer, and the answer counts for a minute" {
     let neighbors = Neighbors()
     let mac = bytes("abcdef")
     assert_eq(neighbors.find(5, now: 0), None)
-    neighbors.hold(5, bytes("one"), now: 0)
-    neighbors.hold(5, bytes("two"), now: 0)
+    let _ = neighbors.hold(5, [bytes("one")], now: 0)
+    let _ = neighbors.hold(5, [bytes("two")], now: 0)
     assert_eq(neighbors.due(0), [u32(5)])
     assert_eq(neighbors.due(1), [])
     assert_eq(neighbors.next(), WAIT)
     // Somebody else's answer.
     assert_eq(neighbors.learn(6, mac, now: 2, is_wanted: false), [])
     assert_eq(neighbors.find(6, now: 2), None)
-    assert_eq(neighbors.learn(5, mac, now: 2, is_wanted: false), [bytes("one"), bytes("two")])
+    assert_eq(neighbors.learn(5, mac, now: 2, is_wanted: false), [[bytes("one")], [bytes("two")]])
     assert_eq(neighbors.find(5, now: 2), Some(mac))
     assert_eq(neighbors.find(5, now: 2 + KNOWN_FOR), None)
     assert_eq(neighbors.next(), NEVER)
@@ -154,7 +165,7 @@ test "a packet waits for the answer, and the answer counts for a minute" {
 
 test "without an answer it gives up" {
     let neighbors = Neighbors()
-    neighbors.hold(5, bytes("one"), now: 0)
+    let _ = neighbors.hold(5, [bytes("one")], now: 0)
     for i in 0..TRIES {
         assert_eq(neighbors.due(i * WAIT).len(), 1)
     }
@@ -165,14 +176,18 @@ test "without an answer it gives up" {
 test "a flood fills only so much" {
     let neighbors = Neighbors()
     for i in 0..100 {
-        neighbors.hold(u32(i), bytes(1), now: 0)
-        neighbors.hold(7, bytes(1), now: 0)
+        let _ = neighbors.hold(u32(i), [bytes(1)], now: 0)
+        let _ = neighbors.hold(7, [bytes(1)], now: 0)
         let _ = neighbors.learn(u32(1000 + i), bytes(6), now: 0, is_wanted: true)
     }
     assert_eq(neighbors.due(0).len(), MAX_ASKED)
     assert_eq(neighbors.find(1000 + 99, now: 0), Some(bytes(6)))
     assert_eq(neighbors.find(1000, now: 0), None)
     assert_eq(neighbors.learn(7, bytes(6), now: 0, is_wanted: false).len(), MAX_HELD)
+    // What belongs together is kept whole or not at all.
+    let three = (0..3).iter().map(fn(_) { bytes(1) }).to_list()
+    let kept = (0..20).iter().filter(fn(_) { neighbors.hold(8, list(three), now: 0) }).count()
+    assert_eq(kept, (MAX_HELD - 1) / 3)
     neighbors.clear()
     assert_eq((neighbors.known.len(), neighbors.questions.len()), (0, 0))
 }

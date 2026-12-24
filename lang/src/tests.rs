@@ -1417,6 +1417,21 @@ fn a_map_stays_whole_when_a_key_has_no_hash() {
 }
 
 #[test]
+fn lists_nest_as_deep_in_a_key_as_in_a_comparison() {
+    // Nine keys, so that the map hashes them.
+    let nested = |lists: usize| {
+        let key = |i: &str| format!("{}{i}{}", "[".repeat(lists), "]".repeat(lists));
+        let (key, one_key) = (key("i"), key("1"));
+        one(&format!(
+            "{{ var m = Map(); for i in 0..9 {{ m[{key}] = i }}; ({one_key} == {one_key}, m.get({one_key})) }}"
+        ))
+    };
+    assert_eq!(nested(17), "(true, Some(1)) : (Bool, Option<Int>)");
+    let refused = nested(18);
+    assert!(refused.contains("nested too deeply"), "{refused}");
+}
+
+#[test]
 fn maps_with_long_keys_compare() {
     // Their keys' hashes are known, and do not count as work to compare.
     let lines = eval(&[
@@ -6599,10 +6614,10 @@ fn nothing_else_changes_how_a_map_works() {
         ]),
         ["false : Bool"]
     );
-    // What can change is no key.
+    // A Map is no key.
     assert_eq!(
-        one("{ var m = Map(); m[[1]] = 1; m.len() }"),
-        "type error: List<Int> does not implement Hash: a list or Bytes can change, so it cannot be a key: use a tuple, or a Str made from it"
+        one("{ var m = Map(); m[Map.from([(1, 2)].iter())] = 1; m.len() }"),
+        "type error: Map<Int, Int> does not implement Hash: a Map or a Set cannot be a key (not yet): use a list of what is in it, in an order that is always the same"
     );
     // A frozen list does not change through a map or a list it is put in.
     assert_eq!(
@@ -7180,4 +7195,69 @@ fn deep_comparisons_fit_the_stack() {
         .spawn(compare)
         .unwrap();
     thread.join().unwrap();
+}
+
+/// A function with a comptime type parameter has its copies made in the input
+/// that calls it, which can come after the one that defines it.
+#[test]
+fn comptime_functions_at_the_prompt() {
+    assert_eq!(
+        eval(&["fn name_of<comptime T>(_x: T) -> Str { T.name }", "name_of(1)"]),
+        ["\"Int\" : Str"]
+    );
+    assert_eq!(
+        eval(&["fn two<comptime T>(_x: T) -> Str { T.name }; two(1.5)"]),
+        ["two : fn<T>(T) -> Str", "\"Float\" : Str"]
+    );
+    assert_eq!(
+        eval(&[
+            "fn three<comptime T>(_x: T) -> Str { T.name }",
+            "fn three(x: Int) -> Int { x }",
+            "three(2)"
+        ]),
+        ["2 : Int"]
+    );
+    // A failed input leaves what the ones before it defined.
+    assert_eq!(
+        eval(&[
+            "fn four(x: Int) -> Int { x }",
+            "fn four<comptime T>(_x: T) -> Int { 1 }; let bad: Int = \"a\"",
+            "four(2)"
+        ])
+        .last()
+        .unwrap(),
+        "2 : Int"
+    );
+    assert_eq!(
+        eval(&[
+            "fn five<comptime T>(_x: T) -> Int { 1 }",
+            "fn five(x: Int) -> Int { x }; let bad: Int = \"a\"",
+            "five(2)"
+        ])
+        .last()
+        .unwrap(),
+        "1 : Int"
+    );
+    assert_eq!(
+        eval(&["fn six<comptime T>(_x: T) -> Int { 1 }", "let six = 3", "six"])
+            .last()
+            .unwrap(),
+        "3 : Int"
+    );
+    // A copy made in a later input is checked against its function, which then did not suspend.
+    assert_eq!(
+        eval(&[
+            "fn seven<comptime T>(_x: T) -> Int { await yield_now(); 1 }",
+            "seven(1)"
+        ])
+        .last()
+        .unwrap(),
+        "type error: seven for Int can suspend, and its function is of an earlier input, so its calls here were checked as if it did not (not yet): define it again in this input"
+    );
+    assert_eq!(
+        eval(&["fn eight<comptime T>(_x: T) -> Int { await yield_now(); 1 }; await eight(1)"])
+            .last()
+            .unwrap(),
+        "1 : Int"
+    );
 }
