@@ -62,6 +62,7 @@ let BUILTINS = [
     Builtin { name: "embed_text", is_method: false, usage: "embed_text(path)", rule: .By(embeds_text) },
     Builtin { name: "yield_now", is_method: false, usage: "yield_now()", rule: .By(yields_now) },
     Builtin { name: "at_once", is_method: false, usage: "at_once(fs)", rule: .By(runs_at_once) },
+    Builtin { name: "__look", is_method: false, usage: "__look(is_first)", rule: .By(looks) },
     Builtin { name: "__written", is_method: false, usage: "__written(w)", rule: .By(writer_runs) },
     Builtin { name: "__item", is_method: false, usage: "__item(w)", rule: .By(writer_item) },
     Builtin { name: "__outcome", is_method: false, usage: "__outcome(w)", rule: .By(writer_outcome) },
@@ -147,7 +148,7 @@ pub fn Builtin.does(self) -> Does {
     match self.name {
         "push" | "insert" | "push_str" | "push_bytes" | "pop" | "pop_first" | "__graft" | "set_be" | "set_le" | "set_bytes" => .Changes,
         "at_once" => .Runs,
-        "print" | "yield_now" | "__written" | "__stop" => .More,
+        "print" | "yield_now" | "__look" | "__written" | "__stop" => .More,
         _ => .Nothing,
     }
 }
@@ -375,6 +376,16 @@ fn of_writer(checker: Checker, args: List<Ty>) -> Result<Nil, Str> {
     }
     arity(args, 1)?
     checker.want(found: args[0], expected: .Writer, "the writer")
+}
+
+fn looks(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
+    if !checker.in_prelude {
+        return Err("only the prelude's until and Lock use this")
+    }
+    arity(args, 1)?
+    checker.want(found: args[0], expected: .Bool, "whether it looks for the first time")?
+    checker.reaches(Eff.Suspends, "until")
+    Ok(.Nil)
 }
 
 fn writer_runs(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {

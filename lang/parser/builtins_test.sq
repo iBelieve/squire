@@ -67,10 +67,12 @@ test "built-in functions that wait" {
     assert_eq((given("at_once", [.List(task)]), given("yield_now", []), given("todo", [])), ("List<Int>", "Nil", "_"))
     assert_eq(given("todo", [.Str, .Str]), "takes a note or nothing, not 2 arguments")
     assert_eq(given("__item", [.Writer]), "only the prelude's Stream uses this")
+    assert_eq(given("__look", [.Bool]), "only the prelude's until and Lock use this")
     let checker = Checker.new()
     checker.in_prelude = true
     let parts = ["__written", "__item", "__outcome", "__stop"].iter()
     assert_eq(parts.map(fn(name) { taken(checker, name, [.Writer]) }).to_list(), ["Bool", "_", "Result<Nil, _>", "Nil"])
+    assert_eq((taken(checker, "__look", [.Bool]), taken(checker, "__look", [.Str]).contains("whether it looks")), ("Nil", true))
 }
 
 test "built-in functions of the prelude's Map" {

@@ -114,6 +114,9 @@ pub class Checker {
     /// outside functions, and those it does inside, which run again later.
     var reads: Set<Str>,
     var uses: Set<Str>,
+    /// The calls of `Lock.hold` in this input, and the globals used by what each runs
+    /// while it has the lock.
+    var held: List<(Pos, Set<Str>)>,
     /// Globals used by code that a top-level statement stored somewhere: nothing
     /// says where that code went, so their types must stay.
     var pinned: Set<Str>,
@@ -255,6 +258,9 @@ pub class Checker {
     var in_fieldless_copy: Bool,
 }
 
+/// The method that takes a lock.
+pub let HOLD = "Lock.hold"
+
 pub let NO_GENERICS = Generics { names: [], bounds: [] }
 
 pub fn Checker.new() -> Checker {
@@ -279,6 +285,7 @@ pub fn Checker.new() -> Checker {
         user: .Now,
         reads: Set(),
         uses: Set(),
+        held: [],
         pinned: Set(),
         gives: Map(),
         top_never: None,

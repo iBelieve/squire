@@ -35,6 +35,12 @@
 //! takes other calls, each with tasks of its own: another call may run,
 //! and change the program's globals, at any `await` and nowhere else.
 //!
+//! `until(ready)` waits for other tasks and calls to make something true,
+//! and a `Lock` holds what one task at a time may use, also as it waits.
+//! Both look again each time code ran that may have changed something
+//! (`$look` in rt.wat). Code that has a lock cannot take another, which the
+//! checker makes sure of, so tasks cannot wait for each other's.
+//!
 //! What code is using stays as it was meanwhile. A loop that waits goes on
 //! with its list as it was, though other tasks change it (its own task
 //! cannot), and a resource that is replaced or taken out while a call, a

@@ -717,6 +717,16 @@ static CODES: &[Code] = &[
         patterns: &["is set before ", "is not set yet when"],
     },
     Code {
+        name: "two-locks",
+        title: "code that has a lock takes another",
+        explain: "While a task runs what it gave to a Lock's hold, it cannot take a lock, that one or another: two\n\
+                  tasks that each have one and wait for the other's would wait forever. End the first hold before the\n\
+                  second, and pass on what it gave; or put what both locks protect in one Lock:\n\n\
+                  let price = await prices.hold(fn(all) { all.of(item) })\n\
+                  await account.hold(fn(a) { a.balance -= price })",
+        patterns: &[" has a lock and takes another"],
+    },
+    Code {
         name: "todo",
         title: "code not written yet",
         explain: "todo() stands for code not written yet: it fits any type, so the code around it checks,\n\

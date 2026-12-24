@@ -263,7 +263,7 @@ fn Checker.record_pattern(self, name: Str) -> Result<(Ty, List<(Str, Ty)>), Str>
     let Some(info) = self.known.types.get(name) else { return Err("there is no record named {name}{self.as_a_case(name)}") }
     let .Record(def) = info.body else { return Err("{name} is an enum, not a record: match its cases") }
     if !self.may_look_into(name) {
-        return Err("a pattern looks into records and cases, and {name} is a class: name it, and use its methods, like x.len()")
+        return Err("a pattern looks into records and cases, and {name} is a class: name it, and use its methods")
     }
     if info.is_class {
         let first = match def.first() { Some((field, _)) => field, None => "field" }
