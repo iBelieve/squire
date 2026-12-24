@@ -39,6 +39,8 @@ pub record Superblock {
     spare_blocks: Int,
     /// Which groups start with a copy of the superblock and descriptors.
     copies: Copies,
+    /// How folders are indexed, if they are.
+    index: Option<Indexes>,
 } where block_size >= 1024 && block_size <= 32768 && block_size % 1024 == 0 &&
     inode_size >= 128 && inode_size <= block_size &&
     descriptor_size >= 32 && descriptor_size <= block_size &&
@@ -47,6 +49,18 @@ pub record Superblock {
     inodes_per_group > 0 && inodes_per_group <= block_size * 8 &&
     inodes == groups_of(blocks: blocks - first_block, per_group: blocks_per_group) * inodes_per_group &&
     groups_together > 0
+
+/// What the indexes of a disk's folders (index.sq) have in common.
+pub record Indexes {
+    /// What the names' hashes go on from, and whether a name's bytes are signed
+    /// numbers in them (hash.sq).
+    seed: Bytes,
+    signed: Bool,
+    /// The number of the kind of hashes that new ones get.
+    kind: Int,
+    /// The most levels of nodes below the root.
+    levels: Int,
+} where seed.len() == 16 && kind >= 0 && kind < 256
 
 /// Groups: all of them; the first, the second, and those whose number is a
 /// power of 3, 5 or 7; or the first and these two (0 for none).
@@ -86,9 +100,14 @@ record OnDisk le {
     journal: U32 at 0xe0
     /// The first of the files to remove or cut (orphans.sq).
     orphans: U32 at 0xe8
+    /// What folders' indexes hash names with.
+    hash_seed: Bytes at 0xec..0xfc
+    hash_kind: U8 at 0xfc
     /// These two count only with the feature WIDE.
     descriptor_size: U16 at 0xfe
     blocks_high: U32 at 0x150
+    /// Whether names' bytes are signed numbers there: one of these is set.
+    flags: U32 at 0x160
     /// How many groups are together is 1 shifted by this.
     group_shift: U8 at 0x174
     /// Which checksum it has: there is only one.
@@ -134,10 +153,15 @@ const REFUSED = [
 /// What a journal that is not replayed sets in `incompat`.
 const RECOVER = u32(0x4)
 
-/// Features in `compat`: a journal, and copies of the superblock in only two
-/// groups.
+/// Features in `compat`: a journal, indexes of folders, and copies of the
+/// superblock in only two groups.
 const JOURNAL = u32(0x4)
+const INDEXES = u32(0x20)
 const TWO_COPIES = u32(0x200)
+
+/// In `flags`: what the names' bytes are.
+const SIGNED = u32(0x1)
+const UNSIGNED = u32(0x2)
 
 /// Features one has to know to write to the disk ("ro_compat"): copies of
 /// the superblock in some groups only, files of 2 GiB and more, files of
@@ -248,6 +272,24 @@ fn OnDisk.superblock(self, disk_size: Int, sound: Bool) -> Result<Superblock, St
         groups_together: if raw.incompat & FLEXIBLE_GROUPS != 0 { 1 << min(int(raw.group_shift), 31) } else { 1 },
         spare_blocks: int(raw.spare_blocks),
         copies: raw.copies(),
+        index: raw.indexes(),
+    })
+}
+
+/// None too if nothing says what the names' bytes are: then a hash can be one
+/// of two.
+fn OnDisk.indexes(self) -> Option<Indexes>
+    requires self.hash_seed.len() == 16
+
+{
+    if self.compat & INDEXES == 0 || self.flags & (SIGNED | UNSIGNED) == 0 {
+        return None
+    }
+    Some(Indexes {
+        seed: self.hash_seed,
+        signed: self.flags & UNSIGNED == 0,
+        kind: int(self.hash_kind),
+        levels: if self.incompat & LARGE_FOLDERS != 0 { 2 } else { 1 },
     })
 }
 

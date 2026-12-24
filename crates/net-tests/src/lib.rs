@@ -4,10 +4,12 @@
 #![cfg(target_os = "linux")]
 
 mod cable;
+mod far;
 mod machine;
 mod tap;
 
 pub use cable::Faults;
+pub use far::{FAR, Far};
 pub use machine::{Connection, Guest, Machine};
 
 /// Linux's address on the cable, and the stack's.

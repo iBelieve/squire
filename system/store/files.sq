@@ -132,6 +132,11 @@ pub fn labels<D: Disk>(store: Store<D>, place: Place) -> Result<List<Str>, Str> 
     Ok([])
 }
 
+/// Whether the file at `place` is one that keeps its versions.
+pub fn keeps_versions<D: Disk>(store: Store<D>, place: Place) -> Result<Bool, Str> {
+    Ok(!is_unversioned(store, any_file(store, place)?)?)
+}
+
 /// The versions of the file `place`, oldest first.
 pub fn versions<D: Disk>(store: Store<D>, place: Place) -> Result<List<Version>, Str> {
     listed(store, file(store, place)?)

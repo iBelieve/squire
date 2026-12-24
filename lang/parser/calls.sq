@@ -22,7 +22,14 @@ pub let HOST = "__host"
 
 /// A function that code calls: its name, its type here, its parameters, and which of those take what they are
 /// given for good.
-record Called { name: Str, ty: Ty, slots: Option<List<Slot>>, owns: List<Bool> }
+record Called {
+    name: Str,
+    ty: Ty,
+    slots: Option<List<Slot>>,
+    owns: List<Bool>,
+    /// Where the type arguments chosen for it start, among `Checker.instances`.
+    first: Int,
+}
 
 /// Note, in `note`, the type arguments chosen since `first` for the generic function called.
 fn Checker.note_type_args(self, note: Note, first: Int) {
@@ -46,7 +53,7 @@ pub fn Checker.call_type(self, note: Note, callee: Expr, args: List<Arg>) -> Res
             self.note_callee_type(note, ty)
             self.note_type_args(note, first)
         }
-        return self.call(Called { name: "this function", ty, slots: None, owns: [] }, all)
+        return self.call(note, Called { name: "this function", ty, slots: None, owns: [], first }, all)
     }
     let of = name.means
     if self.is_type(of) {
@@ -61,7 +68,10 @@ pub fn Checker.call_type(self, note: Note, callee: Expr, args: List<Arg>) -> Res
         return Err("{of}(...) calls {of}.new, which is not defined: fn {of}.new(...) defines it, {other}")
     }
     self.note_read(of)
-    self.call_named(note, of, args)
+    let at = self.at
+    let ty = self.call_named(note, of, args)?
+    self.note_comptime_call(name, note, at)
+    Ok(ty)
 }
 
 /// Whether `name` means a type here, not a value.
@@ -114,7 +124,7 @@ fn Checker.static_call(self, note: Note, of: Str, name: Str, args: List<Arg>) ->
         None => return Err(self.left_to_tests(f).unwrap_or("{of} has no static function {name}: fn {of}.{name}(...) defines one")),
     }
     let (called, all) = self.called_global(note, f, args)?
-    let ret = self.call(called, all)?
+    let ret = self.call(note, called, all)?
     note.callee = Some(.Static(f))
     Ok(ret)
 }
@@ -161,7 +171,7 @@ fn Checker.called_global(self, note: Note, f: Str, args: List<Arg>) -> Result<(C
     let owns = self.owns_of(f)
     let all = self.arranged(note, f, slots, args)?
     self.note_type_args(note, first)
-    Ok((Called { name: f, ty, slots, owns }, all))
+    Ok((Called { name: f, ty, slots, owns, first }, all))
 }
 
 fn Checker.note_callee_type(self, note: Note, ty: Ty) {
@@ -181,7 +191,7 @@ fn Checker.call_named(self, note: Note, name: Str, args: List<Arg>) -> Result<Ty
     let ty = self.variable(name)?
     self.note_callee_type(note, ty)
     self.note_type_args(note, first)
-    self.call(Called { name, ty, slots, owns: self.owns_of(name) }, all)
+    self.call(note, Called { name, ty, slots, owns: self.owns_of(name), first }, all)
 }
 
 /// `call_named` for a name that the program does not define.
@@ -289,7 +299,7 @@ fn Checker.built_in_takes(self, name: Str, types: List<Ty>) -> Result<Nil, Str> 
 }
 
 /// Check the arguments `args` of a call of `called`, for what it gives.
-fn Checker.call(self, called: Called, args: List<Expr>) -> Result<Ty, Str> {
+fn Checker.call(self, note: Note, called: Called, args: List<Expr>) -> Result<Ty, Str> {
     let name = called.name
     var ty = self.unknowns.concrete(called.ty)
     if ty is .Var(_) {
@@ -302,13 +312,17 @@ fn Checker.call(self, called: Called, args: List<Expr>) -> Result<Ty, Str> {
     if params.len() != args.len() {
         return Err("{name} takes {params.len()} argument{if params.len() == 1 { "" } else { "s" }}, not {args.len()}")
     }
+    let before = self.lent_now()
     for (i, arg) in args.iter().enumerate() {
         self.expect(arg, params[i], argument(name, i, called.slots))?
+        self.start_lending(self.iter_holds(arg), to: "this call")
         if called.owns.get(i) == Some(true) {
             self.give(name, i, args, params)?
         }
     }
     self.lent_once(name, args, params)?
+    self.stop_lending(before)
+    self.note_lends(note, name, args, params, called.first)?
     Ok(ret)
 }
 
@@ -339,7 +353,7 @@ pub fn Checker.method_call(self, note: Note, base: Expr, name: Str, args: List<A
         if self.has_method(key, name)? {
             let method = "{key}.{name}"
             let (called, all) = self.called_global(note, method, args)?
-            let ret = self.apply_method(called, base, ty, all)?
+            let ret = self.apply_method(note, called, base, ty, all)?
             note.callee = Some(.Method(method))
             return Ok(ret)
         }
@@ -348,10 +362,11 @@ pub fn Checker.method_call(self, note: Note, base: Expr, name: Str, args: List<A
         if let Some((trait_name, method)) = self.method_of_param(i, name)? {
             self.use_type(trait_name)
             let f = "{trait_name}.{name}"
+            let first = self.instances.len()
             let of = self.instantiate_trait_method(method.scheme, f)
             self.note_callee_type(note, of)
             let all = self.arranged(note, f, method.slots, args)?
-            let ret = self.apply_method(Called { name: f, ty: of, slots: method.slots, owns: [] }, base, ty, all)?
+            let ret = self.apply_method(note, Called { name: f, ty: of, slots: method.slots, owns: [], first }, base, ty, all)?
             note.callee = Some(.Trait(name))
             return Ok(ret)
         }
@@ -411,7 +426,7 @@ fn Checker.method_of_param(self, param: Int, name: Str) -> Result<Option<(Str, T
 }
 
 /// Check a call of the method `called` on `base`, which is a `base_type`, with `args` after it.
-fn Checker.apply_method(self, called: Called, base: Expr, base_type: Ty, args: List<Expr>) -> Result<Ty, Str> {
+fn Checker.apply_method(self, note: Note, called: Called, base: Expr, base_type: Ty, args: List<Expr>) -> Result<Ty, Str> {
     let method = called.name
     let .Fn { params, ret, .. } = called.ty else { return Err("{method} is not a function") }
     self.calls(called.ty, method)
@@ -423,15 +438,19 @@ fn Checker.apply_method(self, called: Called, base: Expr, base_type: Ty, args: L
         return Err("{method} works on {self.shown(params[0])}, not {self.shown(base_type)}")
     }
     let all = [base] + args
+    let before = self.lent_now()
     for (i, arg) in all.iter().enumerate() {
         if i > 0 {
             self.expect(arg, params[i], argument(method, i - 1, called.slots))?
         }
+        self.start_lending(self.iter_holds(arg), to: "this call")
         if called.owns.get(i) == Some(true) {
             self.give(method, i, all, params)?
         }
     }
     self.lent_once(method, all, params)?
+    self.stop_lending(before)
+    self.note_lends(note, method, all, params, called.first)?
     if COLLECTION_CHANGES.contains(method) {
         self.list_may_change(base)?
         // Set.remove says whether it did, and Map.remove what it held.

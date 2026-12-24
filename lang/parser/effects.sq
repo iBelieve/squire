@@ -176,6 +176,17 @@ pub fn Effects.define(self, name: Str, known: Provisional) { self.functions.inse
 /// The function `name` of this input.
 pub fn Effects.function(self, name: Str) -> Option<Provisional> { self.functions.get(name) }
 
+/// The functions `original` and `copy`, of this input, suspend as one: a copy of a
+/// function with a comptime type parameter, whose calls are checked as the function's.
+pub fn Effects.as_one(self, original: Str, copy: Str) {
+    let (Some(of), Some(made)) = (self.functions.get(original), self.functions.get(copy)) else { return nil }
+    // Their parameters are alike: a comptime type parameter holds no function type.
+    for (a, b) in of.params.iter().zip(made.params) {
+        self.union(a, with: b)
+    }
+    self.union(a: of.own_node, with: made.own_node)
+}
+
 /// A call of `callee`, a function of this input, at which its effect parameters
 /// are the nodes `params`, and nodes of its type are copied as `outs`: its own
 /// effect's, and those of the functions it gives back.

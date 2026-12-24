@@ -23,7 +23,7 @@ pub enum Dest {
     /// A `let` name.
     Let,
     /// A `var` that the code never changes the list of: a name as a `let` is, until it is
-    /// assigned again.
+    /// assigned again. Or a Map, as a key.
     OnlyRead,
     /// Something that can change it: a `var`, an own parameter, a class's var field, an
     /// item of a list.

@@ -15,7 +15,7 @@ const MAX_NEEDLES = 6
 
 /// The steps to go on from, in the order in which they count, and what the
 /// byte before was. Which places are here depends on the next byte too.
-record State { steps: List<Int>, before: Side } where steps.iter().all(fn(step) { step >= 0 && step < 0xd800 })
+record State { steps: List<Int>, before: Side }
 
 pub class Dfa {
     walker: Walker,
@@ -32,7 +32,7 @@ pub class Dfa {
     var table: List<Int>,
     var states: List<State>,
     /// The row of each state there is.
-    var rows: Map<Str, Int>,
+    var rows: Map<State, Int>,
     /// The rows to start at, one for each side before the text, or 0 if it is
     /// not known yet.
     var firsts: List<Int>,
@@ -135,19 +135,7 @@ fn Dfa.clear(self) {
 
 /// The row of `state`, which is new if there was none.
 fn Dfa.row_of(self, state: State) -> Int {
-    // A list cannot be a key, but a Str of characters with its numbers can.
-    let key = StrBuilder()
-    key.push_char(match state.before {
-        .Edge => 'e',
-        .Newline => 'n',
-        .Word => 'w',
-        .Other => 'o',
-    })
-    for step in state.steps {
-        key.push_char(char(step))
-    }
-    let name = key.to_str()
-    if let Some(row) = self.rows.get(name) {
+    if let Some(row) = self.rows.get(state) {
         return row
     }
     let row = self.table.len()
@@ -156,7 +144,7 @@ fn Dfa.row_of(self, state: State) -> Int {
     }
     self.kept += state.steps.len()
     self.states.push(state)
-    self.rows[name] = row
+    self.rows[state] = row
     row
 }
 

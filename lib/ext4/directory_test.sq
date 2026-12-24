@@ -1,4 +1,5 @@
 // Tests of directory.sq.
+use @/hash/hasher
 
 /// For the tests: an entry `length` bytes long.
 fn entry(inode: Int, name: Str, length: Int, code: Int) -> Bytes {
@@ -34,6 +35,18 @@ test "a block's checksum looks like an unused entry" {
         wrong[at] ^= 1
         assert(!is_sound_folder(wrong, 7), "a change of byte {at}")
     }
+}
+
+test "an index can have what looks like a checksum of entries" {
+    // Its room is for pairs up to the last 8 bytes.
+    var block = first_block(inode: 12, parent: 2, size: LEAST)
+    IndexCount { room: 123, count: 2 }.write_to(block, 32)
+    block.set_bytes(LEAST - TAIL, with_tail(bytes(0), 7))
+    block = with_new_sum(block, 7)
+    assert(is_sound_folder(block, 7) && !has_tail(block), "it is taken for a block of entries")
+    assert_eq(entries(without_tail(block)?)?, [])
+    block[36] ^= 1
+    assert(!is_sound_folder(block, 7), "a change of a pair")
 }
 
 test "damaged entries are an error, not an endless loop" {
@@ -73,6 +86,39 @@ test "entries go where there is room, and leave it to the one before them" {
     assert_eq(entries(alone)?, [])
     let again = add(block: alone, name: bytes("a name of 24 bytes, whole"), 16, .File)?
     assert_eq(again, None)
+}
+
+test "entries are packed into one block, or split by their hashes" {
+    let hasher = hasher(1, bytes(16), true).ok_or("there is no such kind")?
+    let names = (0..20).iter().map(fn(i) { "name {i}" }).to_list()
+    var block = first_block(inode: 12, parent: 2, size: 1024)
+    for (i, name) in names.iter().enumerate() {
+        block = add(block, name: bytes(name), 20 + i, .File)?.ok_or("there is no room")?
+    }
+    block = remove(block, name: bytes("name 7"))?.ok_or("it is not there")?
+    let (parent, others) = after_parent(block)?.ok_or("they do not come first")?
+    assert_eq((parent, others.len(), size_of(others)), (2, 19, 19 * 16))
+    let whole = packed(others, 19 * 16)
+    assert_eq(add(block: bytes(whole), name: bytes("a"), 5, .File)?, None)
+    assert_eq(raw_entries(whole)?, others)
+
+    let (first, second, key) = halves(others, hasher)
+    assert_eq((first.len(), second.len()), (10, 9))
+    assert(first.iter().all(fn(one) { hasher.hash(one.name) < key }), "one is in the wrong part")
+    assert(second.iter().all(fn(one) { hasher.hash(one.name) >= key }), "one is in the wrong part")
+    // Two with one hash.
+    let (_, _, shared) = halves([others[0], others[0]], hasher)
+    assert_eq(shared, hasher.hash(others[0].name) | 1)
+
+    let parts = by_hash(others + [others[0]].repeat(30), hasher, most: 264)
+    assert(parts.iter().all(fn(part) { size_of(part.1) <= 264 }), "a part is too large")
+    assert_eq(parts.iter().map(fn(part) { part.1.len() }).sum(), 49)
+    // Those 31 are in more than one part.
+    assert(parts.iter().any(fn(part) { part.0 == hasher.hash(others[0].name) | 1 }), "no part goes on")
+    assert_eq(by_hash([], hasher, most: 264), [(0, [])])
+
+    assert_eq(raw_entries(packed([], 64))?, [])
+    assert_eq(after_parent(packed(others, 1024))?, None)
 }
 
 test "a folder's first block says what it is in" {

@@ -37,6 +37,7 @@ fn small() -> Superblock {
         groups_together: 1,
         spare_blocks: 0,
         copies: .InAll,
+        index: None,
     }
 }
 

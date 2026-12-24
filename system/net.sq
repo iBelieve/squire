@@ -66,8 +66,9 @@ interface Sockets {
     /// A UDP socket, on a local port of its own.
     resource UdpSocket
 
-    /// Send `data` to `address` on `port`.
-    fn UdpSocket.send_to(self, address: Ipv4Address, port: U16, data: Bytes) -> Result<Nil, Str>
+    /// Send `data` to `address` on `port`: 65,507 bytes at most. This waits
+    /// until the network card has taken it, for a second at most.
+    async fn UdpSocket.send_to(self, address: Ipv4Address, port: U16, data: Bytes) -> Result<Nil, Str>
 
     /// A datagram that arrived, after waiting for one.
     async fn UdpSocket.receive_from(self) -> Result<Option<Datagram>, Str>

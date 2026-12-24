@@ -43,6 +43,13 @@ const INTERNET = u16(1)
 /// A length with both of these bits is a pointer to the rest of the name.
 const POINTER = u8(0xc0)
 
+/// The most bytes in a name's labels, with their lengths, and the most
+/// aliases on the way to an address. A reply can have 64 KiB, and its names
+/// can share their bytes: without limits a small reply would take far more
+/// memory than it has bytes.
+const MAX_NAME = 254
+const MAX_ALIASES = 16
+
 /// The query for `name`'s addresses, with the random `id`.
 pub fn query(id: U16, name: Str) -> Result<Bytes, Str> {
     let labels = name.split(".")
@@ -119,6 +126,7 @@ fn Reader.take(self, count: Int) -> Option<Bytes>
 /// A name, in lower case.
 fn Reader.name(self) -> Option<Str> {
     var labels: List<Str> = []
+    var length = 0
     // Where to go on after the name, once a pointer has led elsewhere.
     var after: Option<Int> = None
     while true {
@@ -137,10 +145,11 @@ fn Reader.name(self) -> Option<Str> {
             after = Some(after.unwrap_or(self.at))
             self.at = target
         } else {
+            length += 1 + int(size)
+            if length > MAX_NAME {
+                return None
+            }
             labels.push(lower(self.take(int(size))?.utf8()?))
-        }
-        if labels.len() > 127 {
-            return None
         }
     }
 }
@@ -156,7 +165,12 @@ fn Reader.addresses(self, name: Str, count: Int) -> Option<List<Bytes>> {
         if start.class_ == INTERNET && names.contains(owner) {
             match start.kind {
                 ADDRESS if start.size == 4 => found.push(self.take(4)?),
-                ALIAS => names.push(self.name()?),
+                ALIAS => {
+                    if names.len() > MAX_ALIASES {
+                        return None
+                    }
+                    names.push(self.name()?)
+                }
                 _ => {}
             }
         }

@@ -1,0 +1,156 @@
+// Puts packets together that came in fragments (RFC 791): a router splits
+// one that is too large for the next network, and so does who sends more than
+// fits in a frame.
+//
+// Anyone can send fragments, with any address as their source. So only a few
+// packets wait for the rest, for a short time and with little memory. Pieces
+// that overlap are a trick to get something past a firewall, which sees one
+// and not the other: the whole packet is refused then (as RFC 5722 says for
+// IPv6).
+use @/time/SECOND
+use @/wire/{Fragment, Packet}
+
+/// How long a packet may take from its first piece to its last.
+const PATIENCE = 30 * SECOND
+
+/// The most packets that wait for the rest, and bytes in all of them. The
+/// oldest makes way for a new one.
+const MAX_PARTIAL = 16
+const MAX_BYTES = 256 * 1024
+
+/// The most pieces of a packet: enough for the largest there is, in frames
+/// of 552 bytes. Without a limit, tiny ones would take far more memory than
+/// their bytes.
+const MAX_PIECES = 128
+
+record Piece { at: Int, data: Bytes }
+
+fn Piece.end(self) -> Int { self.at + self.data.len() }
+
+/// A packet of which only a part is here.
+class Partial {
+    // These four say which packet a piece is of.
+    source: U32,
+    target: U32,
+    protocol: U8,
+    id: U16,
+    var pieces: List<Piece>,
+    /// How many bytes those have.
+    var held: Int,
+    /// How many the whole packet has, once its last piece came.
+    var size: Option<Int>,
+    /// Whether its pieces made no sense. It stays until its time is over, so
+    /// that those still to come are not taken for another packet.
+    var is_refused: Bool,
+    until: Int,
+    invariant pieces.len() <= MAX_PIECES
+}
+
+/// Whether `piece` goes with the others, as the last one or not.
+fn Partial.has_place(self, piece: Piece, is_last: Bool) -> Bool {
+    let is_within = match self.size {
+        Some(size) => if is_last { piece.end() == size } else { piece.end() < size },
+        None => !is_last || self.pieces.iter().all(fn(other) { other.end() <= piece.at }),
+    }
+    is_within && self.pieces.len() < MAX_PIECES &&
+        self.pieces.iter().all(fn(other) { other.end() <= piece.at || piece.end() <= other.at })
+}
+
+fn Partial.add(self, piece: Piece, is_last: Bool) {
+    // The network can deliver one twice.
+    if self.is_refused || self.pieces.iter().any(fn(other) { other == piece }) {
+        return
+    }
+    if !self.has_place(piece, is_last) {
+        self.is_refused = true
+        self.pieces = []
+        self.held = 0
+        return
+    }
+    self.pieces.push(piece)
+    self.held += piece.data.len()
+    if is_last {
+        self.size = Some(piece.end())
+    }
+}
+
+/// The whole packet, if all of it is here.
+fn Partial.whole(self) -> Option<Packet> {
+    // No two pieces overlap, so there is no gap if there are enough bytes.
+    if self.size != Some(self.held) {
+        return None
+    }
+    var data = bytes(0)
+    for piece in self.pieces.sort_by(fn(piece) { piece.at }) {
+        data.push_bytes(piece.data)
+    }
+    Some(Packet { source: self.source, target: self.target, protocol: self.protocol, data })
+}
+
+/// The packets that wait for the rest, the oldest first.
+pub class Fragments {
+    var partial: List<Partial>,
+    invariant partial.len() <= MAX_PARTIAL
+}
+
+pub fn Fragments.new() -> Fragments {
+    Fragments { partial: [] }
+}
+
+/// Take in `packet`, which is only `fragment` of one. Gives the whole one
+/// if this was all that was missing.
+pub fn Fragments.add(self, packet: Packet, fragment: Fragment, now: Int) -> Option<Packet> {
+    self.forget_old(now)
+    let partial = self.partial_of(packet, fragment.id, now)
+    partial.add(Piece { at: fragment.at, data: packet.data }, is_last: !fragment.has_more)
+    if let Some(whole) = partial.whole() {
+        self.forget(partial)
+        return Some(whole)
+    }
+    // One packet is always small enough, so this never drops the new one.
+    while self.held() > MAX_BYTES {
+        let _ = self.partial.pop_first()
+    }
+    None
+}
+
+/// The one that `packet` is a piece of, which may be new.
+fn Fragments.partial_of(self, packet: Packet, id: U16, now: Int) -> Partial {
+    let found = self.partial.iter().find(fn(one) {
+        one.id == id && one.source == packet.source && one.target == packet.target && one.protocol == packet.protocol
+    })
+    if let Some(partial) = found {
+        return partial
+    }
+    let new = Partial {
+        source: packet.source,
+        target: packet.target,
+        protocol: packet.protocol,
+        id,
+        pieces: [],
+        held: 0,
+        size: None,
+        is_refused: false,
+        until: now + PATIENCE,
+    }
+    if self.partial.len() == MAX_PARTIAL {
+        let _ = self.partial.pop_first()
+    }
+    self.partial.push(new)
+    new
+}
+
+fn Fragments.held(self) -> Int {
+    self.partial.iter().map(fn(one) { one.held }).sum()
+}
+
+fn Fragments.forget(self, gone: Partial) {
+    self.partial = self.partial.iter().filter(fn(one) { !(one === gone) }).to_list()
+}
+
+/// Forget the packets whose rest took too long.
+pub fn Fragments.forget_old(self, now: Int) {
+    while self.partial.len() > 0 && now >= self.partial[0].until {
+        let _ = self.partial.pop_first()
+    }
+}

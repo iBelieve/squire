@@ -48,3 +48,20 @@ test "a lookup can fail" {
         assert_eq(addresses(reply("a.test", flags, []), 7, "a.test"), Err(why))
     }
 }
+
+test "a reply cannot take much memory with long names or many aliases" {
+    let address = record_of(12, ADDRESS, bytes([1, 2, 3, 4]))
+    // An alias to a name of some labels of 63 letters.
+    let long = fn(labels: Int) {
+        var name = bytes(0)
+        for _ in 0..labels { name.push_bytes(bytes([u8(63)]) + bytes(63)) }
+        record_of(12, ALIAS, name + bytes(1))
+    }
+    let read = fn(records: List<Bytes>) { addresses(reply("squire.test", 0, records), 7, "squire.test") }
+    assert_eq(read([long(3), address]), Ok(Some([bytes([1, 2, 3, 4])])))
+    assert_eq(read([long(4), address]), Ok(None))
+    let alias = record_of(12, ALIAS, bytes([0xc0, 12]))
+    let aliases = fn(count: Int) { (0..count).iter().map(fn(_) { alias }).to_list() }
+    assert_eq(read(aliases(MAX_ALIASES) + [address]), Ok(Some([bytes([1, 2, 3, 4])])))
+    assert_eq(read(aliases(MAX_ALIASES + 1) + [address]), Ok(None))
+}

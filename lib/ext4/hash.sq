@@ -1,0 +1,173 @@
+// The hashes of names that a folder's index is sorted by (index.sq). There
+// are three kinds, and what the names' bytes above 127 count as depends on
+// the disk: the machine that made it had a signed or an unsigned `char`.
+//
+// The description of the disk layout only names them. What they do is known
+// from FreeBSD's ext2fs, whose license lets anyone use it. The half MD4 is
+// derived from the RSA Data Security, Inc. MD4 Message-Digest Algorithm
+// (RFC 1320), and the TEA is Wheeler and Needham's Tiny Encryption Algorithm.
+
+/// A way to hash names.
+pub enum HashKind {
+    Legacy,
+    HalfMd4,
+    Tea,
+}
+
+/// The kinds' numbers on the disk are their places here. Those after them are
+/// the same kinds, but always with unsigned bytes.
+const KINDS = [HashKind.Legacy, .HalfMd4, .Tea]
+
+/// How a folder's index hashes names.
+pub record Hasher {
+    kind: HashKind,
+    /// What the last two kinds start from.
+    start: State,
+    /// Whether a name's bytes are numbers from -128 to 127.
+    signed: Bool,
+}
+
+/// What the hashes of a name's parts go on from.
+pub record State {
+    a: U32,
+    b: U32,
+    c: U32,
+    d: U32,
+}
+
+/// The state that MD4 starts from.
+const MD4_START = State { a: 0x6745_2301, b: 0xefcd_ab89, c: 0x98ba_dcfe, d: 0x1032_5476 }
+
+/// The highest hash there is: the one above it stands for the end of all.
+const HIGHEST = u32(0xffff_fffc)
+
+/// The hasher whose kind has the number `code`, on a disk with the `seed`, 16
+/// bytes: zeros stand for none. None if there is no such kind.
+pub fn hasher(code: Int, seed: Bytes, signed: Bool) -> Option<Hasher>
+    requires code >= 0 && seed.len() == 16
+
+{
+    if code >= 2 * KINDS.len() {
+        return None
+    }
+    let start = if seed == bytes(16) {
+        MD4_START
+    } else {
+        State { a: seed.u32_le(0), b: seed.u32_le(4), c: seed.u32_le(8), d: seed.u32_le(12) }
+    }
+    Some(Hasher { kind: KINDS[code % KINDS.len()], start: start, signed: signed && code < KINDS.len() })
+}
+
+/// The hash of `name`. It is even: an index uses the lowest bit for something
+/// else.
+pub fn Hasher.hash(self, name: Bytes) -> U32
+    ensures result & 1 == 0
+
+{
+    let whole = match self.kind {
+        .Legacy => self.legacy(name),
+        .HalfMd4 => self.half_md4(name),
+        .Tea => self.tea(name),
+    }
+    min(whole & !1, HIGHEST)
+}
+
+/// Byte `at` of `name`, as a number that others can be added to.
+fn Hasher.byte(self, name: Bytes, at: Int) -> U32 {
+    let byte = u32(name[at])
+    if self.signed && byte > 127 { byte | 0xffff_ff00 } else { byte }
+}
+
+fn Hasher.legacy(self, name: Bytes) -> U32 {
+    var before = u32(0x37ab_e8f9)
+    var now = u32(0x12a3_fe2d)
+    for i in 0..name.len() {
+        let sum = before.wrapping_add(now ^ self.byte(name, i).wrapping_mul(0x6d_22f5))
+        before = now
+        now = if sum > 0x7fff_ffff { sum - 0x7fff_ffff } else { sum }
+    }
+    now << 1
+}
+
+/// Word `i` of the part of `name` from byte `from` on. Where the name has
+/// ended, there is its length from there on, in each byte.
+fn Hasher.word(self, name: Bytes, from: Int, i: Int) -> U32 {
+    let length = u32(name.len() - from & 0xff)
+    var word = length | length << 8 | length << 16 | length << 24
+    let first = from + i * 4
+    for at in first..max(first, min(first + 4, name.len())) {
+        word = (word << 8).wrapping_add(self.byte(name, at))
+    }
+    word
+}
+
+/// How often TEA mixes, and what it adds each time: from the golden ratio.
+const TEA_ROUNDS = 16
+const TEA_STEP = u32(0x9e37_79b9)
+
+/// TEA, of 16 bytes at a time. They are its key.
+fn Hasher.tea(self, name: Bytes) -> U32 {
+    var a = self.start.a
+    var b = self.start.b
+    var from = 0
+    while from < name.len() {
+        let key = [self.word(name, from, i: 0), self.word(name, from, i: 1), self.word(name, from, i: 2), self.word(name, from, i: 3)]
+        var x = a
+        var y = b
+        var sum = u32(0)
+        for _ in 0..TEA_ROUNDS {
+            sum = sum.wrapping_add(TEA_STEP)
+            x = x.wrapping_add((y << 4).wrapping_add(key[0]) ^ y.wrapping_add(sum) ^ (y >> 5).wrapping_add(key[1]))
+            y = y.wrapping_add((x << 4).wrapping_add(key[2]) ^ x.wrapping_add(sum) ^ (x >> 5).wrapping_add(key[3]))
+        }
+        a = a.wrapping_add(x)
+        b = b.wrapping_add(y)
+        from += 16
+    }
+    a
+}
+
+/// For each step of the half MD4, which of the 8 words it adds, and by how
+/// many bits it turns the sum. A round has 8 steps.
+const STEPS = [
+    (0, 3), (1, 7), (2, 11), (3, 19), (4, 3), (5, 7), (6, 11), (7, 19),
+    (1, 3), (3, 5), (5, 9), (7, 13), (0, 3), (2, 5), (4, 9), (6, 13),
+    (3, 3), (7, 9), (2, 11), (6, 15), (1, 3), (5, 9), (0, 11), (4, 15),
+]
+
+/// MD4 with half of its steps, of 32 bytes at a time.
+fn Hasher.half_md4(self, name: Bytes) -> U32 {
+    var state = self.start
+    var from = 0
+    while from < name.len() {
+        var words = []
+        for i in 0..8 {
+            words.push(self.word(name, from, i))
+        }
+        var a = state.a
+        var b = state.b
+        var c = state.c
+        var d = state.d
+        for (i, (word, turn)) in STEPS.iter().enumerate() {
+            // What each round mixes them with, and adds.
+            let mixed = match i / 8 {
+                0 => b & c | !b & d,
+                1 => (b & c | b & d | c & d).wrapping_add(0x5a82_7999),
+                _ => (b ^ c ^ d).wrapping_add(0x6ed9_eba1),
+            }
+            let sum = a.wrapping_add(mixed).wrapping_add(words[word])
+            a = d
+            d = c
+            c = b
+            b = sum << turn | sum >> 32 - turn
+        }
+        state = State {
+            a: state.a.wrapping_add(a),
+            b: state.b.wrapping_add(b),
+            c: state.c.wrapping_add(c),
+            d: state.d.wrapping_add(d),
+        }
+        from += 32
+    }
+    state.b
+}

@@ -1,7 +1,7 @@
 // Tests of main.sq.
-use @/stack_test/stack as stack_of
 use @/dhcp/{DISCOVER, GIVEN, OFFER, said}
 use @/wire/{Datagram as Asked, Packet, framed}
+use @/stack_test/stack as stack_of
 
 // A card on a network with a DHCP server, and a machine that repeats what
 // comes to its port 7. That is a stack of its own.
@@ -17,6 +17,8 @@ fake Link {
     var so_far = u64(0)
     // How many more frames the link has room for.
     var room = 100000
+    // Whether it has room for 16 more each time someone waits.
+    var is_slow = false
     // Whether frames for nobody keep coming.
     var is_noisy = false
 
@@ -68,6 +70,7 @@ fake Link {
     fn arrival(seen: U64, timeout_ns: U64) -> Result<Nil, Str> {
         assert_eq(seen, so_far)
         await yield_now()
+        if is_slow { room = 16 }
         // Nothing comes by itself: the time passes.
         time += max(min(timeout_ns, 5_000_000), 1000)
         Ok(nil)
@@ -157,7 +160,7 @@ test "datagrams arrive one at a time" {
     let _ = await Sockets.current_settings()?
     let socket = Sockets.udp_bind()?
     let theirs = far.bind()?
-    socket.send_to(to_address(FAR), theirs.port, bytes("a"))?
+    await socket.send_to(to_address(FAR), theirs.port, bytes("a"))?
     let _ = await socket.receive_from()?
     let got = theirs.next().ok_or("nothing came")?
     for text in ["b", "c"] { far.send_to(theirs, got.address, got.port, bytes(text), now())? }
@@ -166,6 +169,19 @@ test "datagrams arrive one at a time" {
     }
     drop(socket)
     assert_eq(handles, 0)
+}
+
+test "a large datagram goes whole, though the card takes a little at a time" {
+    let _ = await Sockets.current_settings()?
+    let socket = Sockets.udp_bind()?
+    let theirs = far.bind()?
+    is_slow = true
+    room = 16
+    await socket.send_to(to_address(FAR), theirs.port, bytes(60_000))?
+    await socket.send_to(to_address(FAR), theirs.port, bytes(50_000))?
+    // The last frames are with the other machine already.
+    let sizes = [theirs.next(), theirs.next()].iter().map(fn(got) { got.map(fn(one) { one.data.len() }) }).to_list()
+    assert_eq(sizes, [Some(60_000), Some(50_000)])
 }
 
 test "a call that waits holds up no other" {

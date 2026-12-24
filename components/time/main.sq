@@ -135,7 +135,7 @@ fn ask(address: Ipv4Address, port: U16) -> Result<Int, Str> {
     let socket = Sockets.udp_bind()?
     let number = Entropy.read(8)?.u64_be(0)
     let start = Clock.now()
-    socket.send_to(address, port, request(number))?
+    await socket.send_to(address, port, request(number))?
     while let Some(answer) = await receive(socket, address, port, start)? {
         if let Some(now) = time_in(answer, number, waited: int(Clock.now() - start))? {
             return Ok(now)
@@ -151,7 +151,7 @@ fn look_up(name: Str, config: Config, settings: Settings) -> Result<List<Bytes>,
         let socket = Sockets.udp_bind()?
         let id = Entropy.read(2)?.u16_be(0)
         let start = Clock.now()
-        socket.send_to(server, port, query(id, name)?)?
+        await socket.send_to(server, port, query(id, name)?)?
         while let Some(reply) = await receive(socket, server, port, start)? {
             if let Some(found) = addresses(reply, id, name)? {
                 return Ok(found)

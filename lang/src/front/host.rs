@@ -47,6 +47,7 @@ const FILES: &[(&str, &str)] = &[
     ("checker.sq", include_str!("../../parser/checker.sq")),
     ("checking.sq", include_str!("../../parser/checking.sq")),
     ("claims.sq", include_str!("../../parser/claims.sq")),
+    ("comptime.sq", include_str!("../../parser/comptime.sq")),
     (
         "const_patterns.sq",
         include_str!("../../parser/const_patterns.sq"),
@@ -67,6 +68,7 @@ const FILES: &[(&str, &str)] = &[
     ("impls.sq", include_str!("../../parser/impls.sq")),
     ("known.sq", include_str!("../../parser/known.sq")),
     ("layout.sq", include_str!("../../parser/layout.sq")),
+    ("lending.sq", include_str!("../../parser/lending.sq")),
     ("lexer.sq", include_str!("../../parser/lexer.sq")),
     ("lists_handed.sq", include_str!("../../parser/lists_handed.sq")),
     ("literals.sq", include_str!("../../parser/literals.sq")),

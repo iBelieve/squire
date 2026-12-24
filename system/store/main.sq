@@ -27,7 +27,7 @@
 use @/cache/{get_part, put_done, put_part}
 use @/disk/Device
 use @/files/{
-    Found, copy, create_file, create_folder, entries, labels, look, read, read_all,
+    Found, copy, create_file, create_folder, entries, keeps_versions, labels, look, read, read_all,
     remove, rename, revert, versions, what, write, write_all,
 }
 use @/place/{Place, Zone}
@@ -178,22 +178,28 @@ provide squire:storage/Files {
         Ok(u32(write_all(store()?, self.place, data)?))
     }
 
-    fn File.versions(self) -> Result<List<Version>, Str> {
+    fn File.history(self) -> Result<Option<History>, Str> {
+        Ok(if keeps_versions(store()?, self.place)? { Some(History { place: self.place }) } else { None })
+    }
+
+    fn File.labels(self) -> Result<List<Str>, Str> {
+        labels(store()?, self.place)
+    }
+
+    resource History { place: Place }
+
+    fn History.versions(self) -> Result<List<Version>, Str> {
         Ok(versions(store()?, self.place)?.iter().map(fn(v) {
             Version { number: u32(v.number), size: u64(v.saved.size), hash: v.saved.hash, time: u64(v.time) }
         }).to_list())
     }
 
-    fn File.read_version(self, number: U32) -> Result<Stream<Bytes, Str>, Str> {
+    fn History.read(self, number: U32) -> Result<Stream<Bytes, Str>, Str> {
         read(store()?, self.place, Some(int(number)))
     }
 
-    fn File.revert(self, number: U32) -> Result<U32, Str> {
+    fn History.revert(self, number: U32) -> Result<U32, Str> {
         Ok(u32(revert(store()?, self.place, int(number))?))
-    }
-
-    fn File.labels(self) -> Result<List<Str>, Str> {
-        labels(store()?, self.place)
     }
 
     resource UnversionedFile { place: Place }

@@ -275,3 +275,12 @@ test "a let of data fixed before the program runs is a const" {
         assert_eq(const_errors(text), ("nothing", "nothing"))
     }
 }
+
+test "a program calls each function with a comptime type parameter" {
+    let uncalled = "fn f<comptime T>(_x: T) -> Int {{ 1 }}"
+    assert_eq(first_wrong([("", uncalled)]), "1:1: nothing calls f, and its code is checked for each type that it is called with: call it, or remove it")
+    assert_eq(first_wrong([("", "{uncalled}\nprint(f(1))")]), "nothing")
+    assert_eq(first_wrong([("", "print(1)"), ("geo", "pub fn show<comptime T>(x: T) -> Str {{ inner(x) }}\nfn inner<comptime T>(_x: T) -> Str {{ T.name }}")]), "nothing")
+    assert_eq(first_wrong([("", "print(1)"), ("geo", "pub fn show<comptime T>(_x: T) -> Str {{ T.name }}\nfn inner<comptime T>(_x: T) -> Str {{ T.name }}")]), "102:1: nothing calls geo/inner, and its code is checked for each type that it is called with: call it, or remove it")
+    assert_eq(first_wrong([("", "use @/geo/{{Box, show}}\nprint(show(Box {{ n: 1 }}))"), ("geo", "record Item {{ n: Int }}\npub record Box {{ n: Int }}\npub fn show<comptime Item>(_x: Item) -> Str {{\n    var s = Item.name\n    comptime for f in Item.fields {{ s = f.name }}\n    s\n}}")]), "nothing")
+}
