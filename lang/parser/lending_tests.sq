@@ -27,8 +27,8 @@ fn with_lists(code: Str) -> Str { with_files("{{ let xs = [File {{ n: 1 }}, File
 
 test "the Iter of a list lends its resources" {
     let all = [
-        ("for f in xs.iter() {{ let _g = f }}", "10:22: f is lent to this function, which cannot keep it or give it away: take it with own f"),
-        ("for (_, f) in xs.iter().skip(1).enumerate() {{ let _g = f }}", "10:47: f is lent to this function, which cannot keep it or give it away: take it with own f"),
+        ("for f in xs.iter() {{ let _g = f }}", "10:22: f is lent from xs[_], so it cannot be kept or given away"),
+        ("for (_, f) in xs.iter().skip(1).enumerate() {{ let _g = f }}", "10:47: f is lent from xs[_], so it cannot be kept or given away"),
         ("for _ in ys.iter() {{ let _ = ys.pop() }}", "10:33: ys[_] is lent to this loop, so it cannot be changed in it"),
         ("for (_, _f) in [1].iter().zip(ys) {{ let _ = ys.pop() }}", "10:48: ys[_] is lent to this loop, so it cannot be changed in it"),
         ("for _ in ys.iter().skip({{ let _ = ys.pop(); 1 }}) {{}}", "10:38: ys[_] is lent to this call, so it cannot be changed in it"),
@@ -72,7 +72,7 @@ fn with_later(first: Str, more: Str, code: Str) -> Str { with_files("fn go() {{ 
 test "what turns out to be a resource later was lent too" {
     let file = "File {{ n: i }}"
     let some = "Some({file})"
-    let kept = "z is lent to this function, which cannot keep it or give it away: take it with own z"
+    let kept = "z is lent from zs[_], so it cannot be kept or given away"
     let mixed = "Iter.zip would make an Iter that lends some resources and gives others for good: loop over one of them, and use the other in the loop"
     let fine = with_later(first: "", more: "i", code: "for (a, _) in [1].iter().zip(zs) {{ let _ = zs.pop(); print(a) }}")
     all_answer([

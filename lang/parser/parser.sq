@@ -110,7 +110,7 @@ let MAX_LAYOUT = u64(1 << 20)
 
 /// What a loop calls its item when its body starts by making the program's
 /// own names of it: a name no program can write.
-let LOOP_ITEM = "(item)"
+pub let LOOP_ITEM = "(item)"
 
 /// Parse a file, its first line being number `line` in the whole program. If
 /// others can use what it defines (`shared`), it marks that `pub`.

@@ -3,11 +3,11 @@
 use @/checker/Checker
 use @/lexer/Pos
 use @/lists_handed/{Dest, Snapshots}
+use @/parser/LOOP_ITEM
 use @/places/{ITEM, Place}
-use @/scope/{Lender, Move, Moves}
+use @/scope/{Lender, Local, Move, Moves}
 use @/tree/Expr
 use @/types/Ty
-use @/scope/Local
 
 /// What holds others and can change in place.
 pub enum Collection { List, Bytes, Map, Set }
@@ -106,11 +106,14 @@ pub record LentMove { ty: Ty, name: Str, at: Pos, lender: Option<Lender> }
 
 pub fn lent_error(name: Str) -> Str { "{name} is lent to this function, which cannot keep it or give it away: take it with own {name}" }
 
-/// `lent_error` for the variable `name`, which is this one.
-pub fn Local.lent_error(self, name: Str) -> Str {
-    match self.lent_from {
-        Some(places) if places.len() > 0 => "{name} is lent from {places[0].shown()}, so it cannot be kept or given away",
-        _ => lent_error(name),
+/// `lent_error` for the variable `name`, which is `local`.
+pub fn Checker.lent_error_of(self, name: Str, local: Local) -> Str {
+    let place = match local.lent_from { Some(places) => places.first(), None => None }
+    match place {
+        // A part of what a loop goes through, which its pattern took apart.
+        Some(Place { root, .. }) if root == LOOP_ITEM => match self.local(root) { Some((_, item)) => self.lent_error_of(name, item), None => lent_error(name) },
+        Some(of) => "{name} is lent from {of.shown()}, so it cannot be kept or given away",
+        None => lent_error(name),
     }
 }
 
@@ -133,7 +136,7 @@ fn Checker.can_move(self, expr: Expr, ty: Ty) -> Result<Nil, Str> {
             return Err("{name} is a global, which the session keeps: lend it to functions, or define it again to drop it")
         }
         if local.is_lent {
-            return Err(local.lent_error(name))
+            return Err(self.lent_error_of(name, local))
         }
         return self.not_lent_place(expr.place(), ty, "moved")
     }
@@ -263,7 +266,7 @@ pub fn Checker.lent_once(self, f: Str, args: List<Expr>, params: List<Ty>) -> Re
     // change that place under the arm.
     for (_, place) in places {
         for lent in self.lent_places.iter().filter(fn(one) { one.is_reached_by(place) }) {
-            self.if_resource(lent.ty, lent.problem(place, "passed to {f}"))?
+            self.if_resource(lent.ty, lent.problem(place, "passed to {f}", is_named: true))?
         }
     }
     for (i, (arg, place)) in places.iter().enumerate() {
