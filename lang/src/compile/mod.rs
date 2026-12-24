@@ -1,5 +1,4 @@
-//! The compiler: a checked Squire program to WebAssembly with GC (the
-//! language roadmap's "Compile to WASM GC" step).
+//! The compiler: a checked Squire program to WebAssembly with GC.
 //!
 //! A program is a file of top-level statements, compiled with the prelude
 //! into one core module (and then a component in the `squire:console/app`
@@ -40,8 +39,8 @@
 //! must print the same, as their `.out` files say, and together they must
 //! use every form of syntax and every operator and built-in with every
 //! kind of value the checker lets it take (`coverage`). A built-in is
-//! one entry in [`crate::builtins::BUILTINS`] holding its type rule, how
-//! the interpreter runs it and how this compiles it ([`builtins`]).
+//! one entry in [`crate::builtins::BUILTINS`] holding how the
+//! interpreter runs it and how this compiles it ([`builtins`]).
 //!
 //! What a program can get wrong at run time (an index out of range, an Int
 //! overflowing) throws the runtime's `fail` exception, which `run` returns
