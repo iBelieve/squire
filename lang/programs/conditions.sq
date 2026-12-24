@@ -224,6 +224,9 @@ resource File { name: Str }
 fn File.drop(self) { print("closing {self.name}") }
 fn name_of(own x: Option<File>) -> Str { if let Some(f) = x and f.name != "b" { f.name } else { "none" } }
 print(name_of(Some(File { name: "a" })), name_of(Some(File { name: "b" })), name_of(None))
+enum Shape { Box { wide: Int, high: Int }, Dot }
+fn wide(shape: Shape) -> Int { if let .Box { wide, .. } = shape and wide > 3 { wide } else { 0 } }
+print(wide(.Box { wide: 5, high: 1 }), wide(.Box { wide: 2, high: 1 }), wide(.Dot))
 record Size { wide: Int, high: Int }
 // Copied for each field, and for each type.
 fn over_all<comptime T>(value: T, most: Option<Int>) -> Str {
