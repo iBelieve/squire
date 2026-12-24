@@ -164,7 +164,7 @@ fn Database<F>.forget_tables(self) -> Nil {
 
 /// The table or the view called `name`.
 fn Database<F>.relation(self, name: Str) -> Result<Relation, Str> {
-    if self.tables.get(lower(name)) is None && let Some(view) = find_view(self.all_things()?, name)? {
+    if self.tables.get(lower(name)) is None and let Some(view) = find_view(self.all_things()?, name)? {
         return Ok(.View(view))
     }
     Ok(.Table(self.table(name)?))

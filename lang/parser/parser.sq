@@ -51,8 +51,9 @@
 //          | "for" ["await"] (NAME | tuple) ["?"] "in" expr block
 //          | case | (NAME | case) "{" {NAME [":" expr] ","} [".." expr] "}"
 //          | "match" expr "{" {pattern ["if" expr] "=>" expr ","} "}"
-// conditions = expr | condition {"&&" condition}
-// condition = cmp | "let" pattern "=" cmp            (its names are for what comes after it)
+// conditions = condition {"and" condition}           (with a `let` before or after each `and`,
+//                                                     which is a name anywhere else)
+// condition = expr | "let" pattern "=" expr          (its names are for what comes after it)
 // case     = "." NAME | NAME "." NAME                (or the NAME alone, the prelude's)
 // pattern  = one {"|" one}
 // one      = range | "_" | NAME | ["-"] INT | STRING | "true" | "false" | case ["(" pattern ")"]
@@ -107,8 +108,14 @@ use @/numbers/whole
 /// running) the program stays within the stack.
 let MAX_NESTING = 64
 
+/// How deep operators, calls and what else goes on from a value may nest it,
+/// besides MAX_NESTING: `a + b + c` is `(a + b) + c`, so two deep. The tightest
+/// stack is a browser's worker: Chromium's ran out at 101 `&&`s in 58 brackets,
+/// and at 163 with none around them.
+let MAX_CHAIN = 64
+
 /// Where the last field of a byte layout can end: the most Bytes can hold.
-let MAX_LAYOUT = u64(1 << 20)
+let MAX_LAYOUT = u64(1 << 28)
 
 /// What a loop calls its item when its body starts by making the program's
 /// own names of it: a name no program can write.
@@ -140,6 +147,9 @@ class Parser {
     var tokens: List<Token>,
     var at: Int,
     var nesting: Int,
+    /// How deep operators, calls and the like nest what was just parsed: see
+    /// MAX_CHAIN.
+    var chained: Int,
     /// Whether `Name {` starts a block, not a record: in the condition of an
     /// `if` or `while`, what a `for` loops over, what a `match` matches.
     var no_record: Bool,
@@ -188,8 +198,8 @@ class Parser {
 
 fn Parser.new(source: Str, own tokens: List<Token>, shared: Bool) -> Parser {
     Parser {
-        source, tokens, at: 0, nesting: 0, no_record: false, leaves_round: None, locals: [], tests: [], fakes: [], in_ensures: false,
-        not_old: (0, 0), wrongly_old: None, olds: [], own_fields: [], contracts: [], docs: [], documented: 0, interfaces: [],
+        source, tokens, at: 0, nesting: 0, chained: 0, no_record: false, leaves_round: None, locals: [], tests: [], fakes: [],
+        in_ensures: false, not_old: (0, 0), wrongly_old: None, olds: [], own_fields: [], contracts: [], docs: [], documented: 0, interfaces: [],
         documents: false, contract_uses: [], tested: false, in_fake: false, mentions: [], prints: false, made: [], shared,
     }
 }
@@ -376,6 +386,16 @@ fn Parser.nest(self) -> Result<Nil, SyntaxError> {
     self.nesting += 1
     if self.nesting > MAX_NESTING {
         return Err(self.wrong("nested more than {MAX_NESTING} deep"))
+    }
+    Ok(nil)
+}
+
+/// Count the operator, call or the like at `at`, which goes on from what was
+/// just parsed.
+fn Parser.chain(self, at: Pos) -> Result<Nil, SyntaxError> {
+    self.chained += 1
+    if self.chained > MAX_CHAIN {
+        return Err(wrong_at(at, "more than {MAX_CHAIN} operators and calls in a row: name a part of this with a let"))
     }
     Ok(nil)
 }
@@ -1238,6 +1258,8 @@ fn Parser.expr_stmt(self) -> Result<StmtKind, SyntaxError> {
         .Method { name: "slice", .. } =>
             return Err(wrong_at(target.at, "a part of a list cannot be assigned at once: assign its items one by one, in a loop")),
         .Var(_) | .Index { .. } | .Field { .. } => {}
+        // In a function with a comptime type parameter: `x.field(f) = value`.
+        .Method { name: "field", args, .. } if args.len() == 1 => {}
         _ => return Err(wrong_at(target.at, "can only assign to a variable, an element or a field, like x, xs[i] or c.count")),
     }
     Ok(.Assign { target, op, value: self.expr()? })
@@ -1366,7 +1388,7 @@ fn Parser.type_def(self) -> Result<TypeDef, SyntaxError> {
     }
     // `record Map<K: Key, V> { ... }`: its type parameters, and the traits
     // each must have.
-    let generics = self.type_params([])?
+    let generics = self.plain_type_params([])?
     // `record Extent le { ... }`: its fields' places in Bytes.
     let ordered = self.is_word("le") || self.is_word("be")
     let big_endian = self.is_word("be")
@@ -1696,6 +1718,18 @@ fn Parser.ret(self) -> Result<Option<Type>, SyntaxError> {
     if self.eat(.Arrow) { Ok(Some(self.ty()?)) } else { Ok(None) }
 }
 
+/// `before`, and the type parameters `<T, U: Show + Eq>`, if there, none of them
+/// `comptime`: only a function that is no method can have a copy for each type.
+fn Parser.plain_type_params(self, before: List<Generic>) -> Result<List<Generic>, SyntaxError> {
+    let at = self.at
+    let generics = self.type_params(before)?
+    if generics.iter().any(fn(g) { g.comptime }) {
+        self.at = at
+        return Err(self.wrong("only a function that is no method takes a comptime type parameter"))
+    }
+    Ok(generics)
+}
+
 /// `before`, and the type parameters `<T, U: Show + Eq>`, if there.
 fn Parser.type_params(self, before: List<Generic>) -> Result<List<Generic>, SyntaxError> {
     var generics = list(before)
@@ -1703,11 +1737,19 @@ fn Parser.type_params(self, before: List<Generic>) -> Result<List<Generic>, Synt
         return Ok(generics)
     }
     while true {
+        // `<comptime T>`: a function has a copy for each type it is called with.
+        let comptime = (self.peek() is .Name("comptime")) && (self.ahead(1) is .Name(_))
+        if comptime {
+            self.at += 1
+        }
         let name = self.new_name()?
         if generics.iter().any(fn(g) { g.name == name }) {
             return Err(self.error("two type parameters named {name}"))
         }
         var traits: List<Name> = []
+        if comptime && self.peek() == .Colon {
+            return Err(self.wrong("a comptime type parameter takes no traits: each copy is checked with its own type"))
+        }
         if self.eat(.Colon) {
             while true {
                 let bound = self.name()?
@@ -1719,7 +1761,7 @@ fn Parser.type_params(self, before: List<Generic>) -> Result<List<Generic>, Synt
                 }
             }
         }
-        generics.push(Generic { name, traits })
+        generics.push(Generic { name, traits, comptime })
         if !self.eat(.Comma) {
             break
         }
@@ -1771,7 +1813,7 @@ fn Parser.signature(self) -> Result<Function, SyntaxError> {
             is_method = true
             receiver = Some(.Named { name: Name.of(first), args: generics.iter().map(fn(g) { named_type(g.name) }).to_list() })
             name = Some("{first}.{self.function_name()?}")
-            generics = self.type_params(generics)?
+            generics = self.plain_type_params(generics)?
         } else {
             self.lowercase(first)?
         }
@@ -2074,7 +2116,7 @@ fn Parser.impl_def(self) -> Result<ImplDef, SyntaxError> {
     let start = self.start()
     let at = self.pos()
     self.expect(.Impl)?
-    let generics = self.type_params([])?
+    let generics = self.plain_type_params([])?
     let trait_name = self.name()?
     self.expect(.For)?
     let target = self.name()?
@@ -2130,7 +2172,7 @@ fn Parser.method(self, owner: Str, receiver: Type, outer: List<Generic>, need_bo
     let at = self.pos()
     self.expect(.Fn)?
     let name = self.function_name()?
-    let generics = self.type_params(outer)?
+    let generics = self.plain_type_params(outer)?
     let params = self.params(method: true, need_self: true, named: false)?
     // A trait's method can't leave its result to inference: no result is Nil.
     let ret = match self.ret()? {
@@ -2183,10 +2225,16 @@ fn Parser.head(self) -> Result<Expr, SyntaxError> {
     let no_record = replace(self.no_record, true)
     let expr = self.expr()?
     self.no_record = no_record
-    if self.is(.AndAnd) {
-        return Err(self.wrong("a let in a condition goes only in those of an if or a while"))
-    }
+    self.no_and()?
     Ok(expr)
+}
+
+/// Fail at an `and` that joins no `let` of a condition to the rest.
+fn Parser.no_and(self) -> Result<Nil, SyntaxError> {
+    if self.is_word("and") {
+        return Err(self.wrong("and only joins a let to the conditions beside it, as in if a and let Some(b) = c: use &&"))
+    }
+    Ok(nil)
 }
 
 /// The operator between two values that `tok` is, if it is one.
@@ -2218,7 +2266,6 @@ fn operator(tok: Tok) -> Option<Op> {
     }
 }
 
-let ANDS = 2
 let COMPARES = 3
 let RANGES = 4
 
@@ -2228,7 +2275,7 @@ let RANGES = 4
 fn Op.level(self) -> Int {
     match self {
         .Or => 1,
-        .And => ANDS,
+        .And => 2,
         .Equal | .NotEqual | .Same | .NotSame | .Less | .LessOrEqual | .Greater | .GreaterOrEqual => COMPARES,
         .To => RANGES,
         .BitOr => 5,
@@ -2242,6 +2289,8 @@ fn Op.level(self) -> Int {
 
 /// Values joined by the operators of `level` and up, left to right.
 fn Parser.operation(self, level: Int) -> Result<Expr, SyntaxError> {
+    // What is next to this in the expression around it is not in it.
+    let beside = replace(self.chained, 0)
     // Whether `left` is all of a `!x`, which `is` would test, not `x`.
     var negated = self.is(.Bang)
     var left = self.unary()?
@@ -2259,13 +2308,6 @@ fn Parser.operation(self, level: Int) -> Result<Expr, SyntaxError> {
         }
         let Some(op) = operator(self.peek()) else { break }
         let binds = op.level()
-        // `a && let ...`: `conditions` goes on.
-        if op == .And && self.no_record && self.lets_after_and() {
-            if level == 1 && most < ANDS {
-                return Err(self.wrong(LET_PLACE))
-            }
-            break
-        }
         if binds < level || binds > most {
             break
         }
@@ -2275,6 +2317,7 @@ fn Parser.operation(self, level: Int) -> Result<Expr, SyntaxError> {
         self.skip_newlines()
         let last = self.operation(binds + 1)?
         let right = if takes_last { after(last, at) } else { last }
+        self.chain(at)?
         left = Expr.of(at, .Binary { op, left, right })
         negated = false
         // `a < b < c` and `a..b..c` mean nothing.
@@ -2283,16 +2326,12 @@ fn Parser.operation(self, level: Int) -> Result<Expr, SyntaxError> {
             self.compares_once()?
         }
     }
-    Ok(left)
-}
-
-/// Whether a `let` comes after the `&&` here.
-fn Parser.lets_after_and(self) -> Bool {
-    var n = 1
-    while self.ahead(n) == .Newline {
-        n += 1
+    // In what `head` and `conditions` read, they look at it.
+    if !self.no_record {
+        self.no_and()?
     }
-    self.ahead(n) == .Let
+    self.chained = max(self.chained, beside)
+    Ok(left)
 }
 
 /// The end of the range `a..=last`, whose operator is at `at`: a Range has none of
@@ -2417,7 +2456,6 @@ fn Parser.argument(self) -> Result<Expr, SyntaxError> {
 
 fn Parser.postfix(self) -> Result<Expr, SyntaxError> {
     var expr = self.primary()?
-    let nesting = self.nesting
     while true {
         // A method call may start the next line: `xs\n  .map(f)`. (`.Red`
         // there is a case, which starts a match's next arm.)
@@ -2455,10 +2493,8 @@ fn Parser.postfix(self) -> Result<Expr, SyntaxError> {
             }
             _ => break,
         }
-        // Each of these nests the expression before it one deeper.
-        self.nest()?
+        self.chain(start)?
     }
-    self.nesting = nesting
     Ok(expr)
 }
 
@@ -2500,6 +2536,12 @@ fn Parser.primary(self) -> Result<Expr, SyntaxError> {
         .True => .Bool(true),
         .False => .Bool(false),
         .Nil => .Nil,
+        .Name("comptime") if self.ahead(1) == .For => {
+            self.at += 1
+            let looped = self.for_expr()?
+            let .For { name, items, body, .. } = looped.kind else { return Ok(looped) }
+            return Ok(Expr { kind: .For { name, items, body, comptime: true }, ..looped })
+        }
         .Name(name) => {
             self.at += 1
             if !self.no_record && is_capital(name) && self.eat(.LBrace) {
@@ -2638,6 +2680,7 @@ fn Parser.code(self, start: U32, end: U32, at: Pos) -> Result<Expr, SyntaxError>
                 self.mentions.push(mention)
             }
             self.prints = self.prints || parser.prints
+            self.chained = max(self.chained, parser.chained)
             Ok(expr)
         }
         Ok(_) => Err(parser.error("expected }} in the string, found {parser.peek().shown()}")),
@@ -2661,7 +2704,7 @@ fn Parser.if_expr(self) -> Result<Expr, SyntaxError> {
 }
 
 /// The conditions of an `if` or a `while`: a value, or `let pattern = value`s and other
-/// values with `&&` between them. Each can use what those before it name, and so can the
+/// values with `and` between them. Each can use what those before it name, and so can the
 /// block after them, which `close_conditions` follows.
 fn Parser.conditions(self) -> Result<Conditions, SyntaxError> {
     let no_record = replace(self.no_record, true)
@@ -2676,25 +2719,33 @@ fn Parser.conditions(self) -> Result<Conditions, SyntaxError> {
             let pattern = self.pattern()?
             self.expect(.Assign)?
             self.skip_newlines()
-            let value = self.operation(COMPARES)?
+            let value = self.operation(1)?
             let _ = self.add_locals(pattern.texts())
             all.push(.Fits { at: start, pattern, value })
         } else {
-            let value = self.operation(if all.len() == 0 { 1 } else { ANDS })?
-            all.push(.Holds { at, value })
+            all.push(.Holds { at, value: self.operation(1)? })
         }
-        if !self.eat(.AndAnd) {
+        if !self.is_word("and") {
             break
         }
+        if all.last() is Some(.Holds { .. }) && !self.lets_after() {
+            self.no_and()?
+        }
+        self.at += 1
         self.skip_newlines()
-    }
-    // After a first one that names nothing, it is part of that.
-    if self.is(.OrOr) {
-        return Err(self.wrong(LET_PLACE))
     }
     self.no_record = no_record
     self.nesting -= 1
     Ok(Conditions { all, locals })
+}
+
+/// Whether a `let` comes after the token here.
+fn Parser.lets_after(self) -> Bool {
+    var n = 1
+    while self.ahead(n) == .Newline {
+        n += 1
+    }
+    self.ahead(n) == .Let
 }
 
 /// After the block that `conditions` are for.
@@ -2704,7 +2755,7 @@ fn Parser.close_conditions(self, conditions: Conditions) {
 }
 
 /// Where a `let` can be in an expression.
-let LET_PLACE = "a let in a condition names parts of a value for what comes after it, so only && can join it to the rest: put what has an || in parentheses, and the let outside them"
+let LET_PLACE = "a let in a condition is joined to the rest with and, as in if a and let Some(b) = c: it cannot be in parentheses, or after &&, || or !"
 
 /// A part of the condition of an `if` or a `while`.
 enum Condition {
@@ -2755,7 +2806,7 @@ fn Conditions.nested(self, at: Pos, then: Then, leave: Option<StmtKind>) -> Expr
 }
 
 fn Condition.inside(self, at: Pos, then: Then, leave: Option<StmtKind>, is_last: Bool) -> Expr {
-    // `let x = f() && x > 3`: a name for the conditions after it, which always fits.
+    // `let x = f() and x > 3`: a name for the conditions after it, which always fits.
     if let (.Fits { at: start, pattern, value }, false) = (self, is_last) {
         if pattern.is_plain() {
             let arm = Arm { at: start, pattern, guard: None, body: Expr.of(then.at, .Block(then.stmts)) }
@@ -2863,7 +2914,7 @@ fn Parser.for_expr(self) -> Result<Expr, SyntaxError> {
     for stmt in stmts {
         body.push(stmt)
     }
-    Ok(Expr.of(at, .For { name: item, items, body }))
+    Ok(Expr.of(at, .For { name: item, items, body, comptime: false }))
 }
 
 /// `match x { pattern => value, ... }`, at `match`.

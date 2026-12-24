@@ -1,11 +1,12 @@
 // The prelude: Squire's standard library, written in Squire and loaded
 // into every session. Redefine any of it to change it live.
 
-// A value that may be missing, and one that may be an error. Every file
+// A value that may be missing, and one that may be an error. (An Option's
+// cases are in the order that < gives them: None < Some(1).) Every file
 // knows the prelude's enums, so their cases need no dot: Some(1), not
 // .Some(1). (The parser has a list of them: BARE in lang/parser/parser.sq.)
 
-enum Option<T> { Some(T), None }
+enum Option<T> { None, Some(T) }
 enum Result<T, E> { Ok(T), Err(E) }
 
 // a == b, for objects of a class: a class has Eq when an impl says when two
@@ -52,6 +53,8 @@ fn List<T>.repeat(self, n: Int) -> List<T> {
     if n == 0 {
         return []
     }
+    // Now, not once it has made most of them.
+    assert(self.len() == 0 || n <= 268435456 / self.len(), "lists can hold at most 268435456 items")
     // Twice the half: + copies many items at a time, which push does not.
     let half = self.repeat(n / 2)
     let twice = half + half
@@ -66,13 +69,15 @@ fn List<T>.get(self, i: Int) -> Option<T> {
 // people.sort_by(fn(p) { (p.city, p.age) }). Items with equal keys keep
 // their order.
 fn List<T>.sort_by<K: Ord>(self, key: fn(T) -> K) -> List<T> {
+    // The list as it is now: it may change while key waits.
+    let items = self
     var places = []
-    for x in self {
+    for x in items {
         places.push((await key(x), places.len()))
     }
     var out = []
     for (_, i) in places.sort() {
-        out.push(self[i])
+        out.push(items[i])
     }
     out
 }
@@ -139,14 +144,10 @@ fn Bytes.chunks(self, n: Int) -> Iter<Bytes> {
     }
 }
 
-// The items backwards.
+// The items backwards. A loop over a list whose variable has this name
+// starts at the last one.
 fn List<T>.rev(self) -> Iter<T> {
-    var i = self.len()
-    // Walking it (forwards, once per item) locks it, as iter does.
-    for _ in self {
-        i -= 1
-        yield self[i]
-    }
+    for __backwards in self { yield __backwards }
 }
 
 fn Range.rev(self) -> Iter<Int> {
@@ -298,8 +299,10 @@ fn Iter<T>.to_list(self) -> List<T> {
 
 // Maps and sets. Both keep the order things went in, so a program does
 // the same each time it runs. A key's type needs Hash, which a type has
-// when everything it holds does (Floats, functions, classes and lists do not).
-// Like a list, one that can change is held by a var, any name may read
+// when everything it holds does (Floats, functions, classes and Maps do
+// not). A list that is a key never changes in the map: whoever changes the
+// list it was made with gets a copy.
+// Like a list, a map that can change is held by a var, any name may read
 // it, and m.copy() makes another to change. m[key] is the value of a
 // key that is there, and m[key] = value puts one in.
 
@@ -426,7 +429,7 @@ fn Map<K, V>.at(self, key: K) -> V {
 
 // Give the key this value: a new key goes last, and one already there
 // keeps its place. m[key] = value does this.
-fn Map<K, V>.insert(self, own key: K, own value: V) -> Nil {
+fn Map<K, V>.insert(self, key: K, own value: V) -> Nil {
     var code = self.code(key)
     let i = self.search(key, code)
     if i >= 0 {
@@ -519,7 +522,7 @@ fn Map<K, V>.rebuild(self) -> Nil {
         return
     }
     var table = [0, 0, 0, 0, 0, 0, 0, 0]
-    // A list holds at most 1048576 items.
+    // A place in it has 20 bits (see search).
     while table.len() < self.count * 2 && table.len() < 1048576 {
         table = table + table
     }
@@ -541,32 +544,41 @@ fn Map<K, V>.copy(self) -> Map<K, V> {
 }
 
 // Each key with its value, in the order the keys went in:
-// for (key, value) in m.iter().
+// for (key, value) in m.iter(). They are the keys the map has as this
+// starts, though another task may change it while the loop waits.
 fn Map<K, V>.iter(self) -> Iter<(K, V)> {
-    var i = 0
-    for code in self.hashes {
-        if code >= 0 {
-            yield (self.keys[i], self.values[i])
-        }
-        i += 1
-    }
+    Map.entries(self.hashes, self.keys, self.values)
 }
 
 fn Map<K, V>.keys(self) -> Iter<K> {
+    Map.each_of(self.hashes, self.keys)
+}
+
+fn Map<K, V>.values(self) -> Iter<V> {
+    Map.each_of(self.hashes, self.values)
+}
+
+// The entries in a map's lists. A change of the map as a loop waits is a
+// change of its hashes, which that loop walks, so it goes on with those it
+// began with, and with the keys and values they had then.
+fn Map<K, V>.entries(hashes: List<Int>, keys: List<K>, values: List<V>) -> Iter<(K, V)> {
+    let (old_keys, old_values) = (keys, values)
     var i = 0
-    for code in self.hashes {
+    for code in hashes {
         if code >= 0 {
-            yield self.keys[i]
+            yield (old_keys[i], old_values[i])
         }
         i += 1
     }
 }
 
-fn Map<K, V>.values(self) -> Iter<V> {
+// The items, of a map's keys or values, that are not removed.
+fn Map<K, V>.each_of<T>(hashes: List<Int>, items: List<T>) -> Iter<T> {
+    let old = items
     var i = 0
-    for code in self.hashes {
+    for code in hashes {
         if code >= 0 {
-            yield self.values[i]
+            yield old[i]
         }
         i += 1
     }
@@ -614,7 +626,7 @@ fn Set<T>.contains(self, item: T) -> Bool {
 }
 
 // Put the item in, last, unless it is there already.
-fn Set<T>.insert(self, own item: T) -> Nil {
+fn Set<T>.insert(self, item: T) -> Nil {
     self.map.insert(item, nil)
 }
 

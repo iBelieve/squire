@@ -251,9 +251,11 @@ provide squire:net/Sockets {
 
     fn UdpSocket.send_to(self, address: Ipv4Address, port: U16, data: Bytes) -> Result<Nil, Str> {
         let stack = stack()?
-        stack.send_to(self.socket, from_address(address), port, data, now())?
-        let _ = turn(stack)?
-        Ok(nil)
+        let to = from_address(address)
+        await until(stack, fn() { stack.has_room_for(data.len()) })?
+        stack.send_to(self.socket, to, port, data, now())?
+        // A large one goes in more frames than the card takes at once.
+        await until(stack, fn() { stack.is_sent(to) })
     }
 
     fn UdpSocket.receive_from(self) -> Result<Option<Datagram>, Str> {
@@ -340,6 +342,8 @@ fake Link {
     var so_far = u64(0)
     // How many more frames the link has room for.
     var room = 100000
+    // Whether it has room for 16 more each time someone waits.
+    var is_slow = false
     // Whether frames for nobody keep coming.
     var is_noisy = false
 
@@ -357,7 +361,7 @@ fake Link {
     // Answer as a DHCP server, if that is asked.
     fn give(frame: Bytes) {
         let asked = Packet.from_bytes(frame, 14).and_then(Asked.from_packet)
-        if let (Ok(datagram), Some(near)) = (asked, started) && datagram.target == 67 {
+        if let (Ok(datagram), Some(near)) = (asked, started) and datagram.target == 67 {
             let kind = if int(datagram.data[242]) == DISCOVER { OFFER } else { GIVEN }
             let answer = Asked { source: 67, target: 68, data: said(near.dhcp, kind: kind, time: 1000) }
             let packet = answer.packet(source: FAR, target: 0xffff_ffff)
@@ -367,7 +371,7 @@ fake Link {
 
     fn receive() -> Result<Received, Str> {
         if is_broken { return Err("it is broken") }
-        if let Some(port) = far_port && let Some(called) = far.accept(port) {
+        if let Some(port) = far_port and let Some(called) = far.accept(port) {
             echoing.push(called)
         }
         for tcp in echoing {
@@ -389,6 +393,7 @@ fake Link {
     fn arrival(seen: U64, timeout_ns: U64) -> Result<Nil, Str> {
         assert_eq(seen, so_far)
         await yield_now()
+        if is_slow { room = 16 }
         // Nothing comes by itself: the time passes.
         time += max(min(timeout_ns, 5_000_000), 1000)
         Ok(nil)
@@ -478,7 +483,7 @@ test "datagrams arrive one at a time" {
     let _ = await Sockets.current_settings()?
     let socket = Sockets.udp_bind()?
     let theirs = far.bind()?
-    socket.send_to(to_address(FAR), theirs.port, bytes("a"))?
+    await socket.send_to(to_address(FAR), theirs.port, bytes("a"))?
     let _ = await socket.receive_from()?
     let got = theirs.next().ok_or("nothing came")?
     for text in ["b", "c"] { far.send_to(theirs, got.address, got.port, bytes(text), now())? }
@@ -487,6 +492,19 @@ test "datagrams arrive one at a time" {
     }
     drop(socket)
     assert_eq(handles, 0)
+}
+
+test "a large datagram goes whole, though the card takes a little at a time" {
+    let _ = await Sockets.current_settings()?
+    let socket = Sockets.udp_bind()?
+    let theirs = far.bind()?
+    is_slow = true
+    room = 16
+    await socket.send_to(to_address(FAR), theirs.port, bytes(60_000))?
+    await socket.send_to(to_address(FAR), theirs.port, bytes(50_000))?
+    // The last frames are with the other machine already.
+    let sizes = [theirs.next(), theirs.next()].iter().map(fn(got) { got.map(fn(one) { one.data.len() }) }).to_list()
+    assert_eq(sizes, [Some(60_000), Some(50_000)])
 }
 
 test "a call that waits holds up no other" {

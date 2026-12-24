@@ -141,6 +141,49 @@ test "how tightly operators bind" {
     }
 }
 
+/// `a`, with `next` after it `n` times.
+fn chain(next: Str, n: Int) -> Str { "a{[next].repeat(n).join("")}" }
+
+test "how long operators and calls go on" {
+    let too_long = "more than 64 operators and calls in a row: name a part of this with a let"
+    // Each with the column of the operator, call or name in it, from 0.
+    for (next, col) in [
+        (" + a", 1),
+        (" && a", 1),
+        (" + \"{{a}}\"", 1),
+        (" + [a, a]", 1),
+        (".b", 0),
+        (".b()", 0),
+        (".b(a, a)", 0),
+        ("[0]", 0),
+        ("()", 0),
+        ("?", 0),
+    ] {
+        assert_eq((next, wrong_in(chain(next, 64))), (next, None))
+        let last = 2 + 64 * next.byte_len() + col
+        assert_eq((next, wrong_in(chain(next, 65))), (next, Some("1:{last}: {too_long}")))
+    }
+    // It counts how deep they go: in brackets and strings too, but not what is
+    // next to each other.
+    for (code, last) in [
+        ("({chain(" + a", 30)}){[".b"].repeat(34).join("")}", ".b"),
+        ("a * ({chain(" + a", 63)})", " * a"),
+        ("a + \"{{{chain(" + a", 63)}}}\"", " + a"),
+        ("f({chain(" + a", 63)})", ".b"),
+        ("[{chain(" + a", 64)}, {chain(".b", 64)}]", ".b"),
+        ("fn() {{ {chain(" + a", 64)}; {chain(".b", 64)} }}", "()"),
+    ] {
+        assert_eq((code, wrong_in(code)), (code, None))
+        let longer = wrong_in("{code}{last}").unwrap_or("nothing")
+        assert(longer.ends_with(too_long), "{longer}: {code}{last}")
+    }
+}
+
+/// What is wrong with `source`, if anything is.
+fn wrong_in(source: Str) -> Option<Str> {
+    match parse(source, 1, shared: false) { Ok(_) => None, Err(e) => Some(shown(e)) }
+}
+
 test "lets, and what they take apart" {
     check([
         ("let a = 1\nvar b: List<Int> = [2]; b[0] += 3", "a b List Int"),
@@ -202,7 +245,7 @@ test "code" {
         ("if a {{ b }} else if c {{ d }} else {{ e }}", "a b c d e"),
         ("if a {{ b }}\nelse {{ c }}", "a b c"),
         ("if let Some(n) = a {{ n }} else {{ b }}\nif let .Red = c {{ d }}", "a Some Option n b c Red d"),
-        ("if a && let Some(n) = b && c == n {{ d }} else {{ e }}\nif let x = f && x {{ g }}\nwhile h && let .Red = i {{ j }}", "a b Some Option n c d e f x g h i Red j"),
+        ("if a and let Some(n) = b and c == n {{ d }} else {{ e }}\nif let x = f && g || h and x {{ and }}\nwhile i and let .Red = j {{ k }}", "a b Some Option n c d e f g h x and i j Red k"),
         ("while a < b {{ break; continue }}\nwhile let Some(x) = it.next() {{ print(x) }}", "a b Some Option x it next print"),
         (
             "for x in xs {{ print(x) }}\nfor (a, b) in ys {{ a }}\nfor Point {{ x: px, .. }}? in zs {{ px }}",
@@ -334,7 +377,7 @@ test "what is wrong with a type" {
         ("record P le {{ x: U8 at y }}", "1:24: expected a byte's number, found y"),
         ("record P le {{ x: Bytes at 5 }}", "1:29: expected where x ends, like at 5..21, found }}"),
         ("record P le {{ x: Bytes at 5..5 }}", "1:32: x has no bytes: its range is empty"),
-        ("record P le {{ x: U8 at 9999999 }}", "1:32: x ends past 1048576, the most Bytes can hold"),
+        ("record P le {{ x: U8 at 999999999 }}", "1:34: x ends past 268435456, the most Bytes can hold"),
         ("record P le {{ x: U32 at 0, y: U8 at 3 }}", "1:39: y (bytes 3..4) overlaps x (bytes 0..4)"),
         ("record P<T, T> {{ x: T }}", "1:14: two type parameters named T"),
         ("record P<T: 5> {{ x: T }}", "1:13: expected a name, found 5"),
@@ -458,17 +501,19 @@ test "what is wrong with code" {
         ("a.5.", "1:5: expected a name, found the end of the input..."),
         ("if a", "1:5: expected {{, found the end of the input..."),
         ("if a {{ b }} else", "1:16: expected {{, found the end of the input..."),
-        ("if a || let x = b {{}}", "1:9: a let in a condition names parts of a value for what comes after it, so only && can join it to the rest: put what has an || in parentheses, and the let outside them"),
-        ("if a || b && let x = c {{}}", "1:11: a let in a condition names parts of a value for what comes after it, so only && can join it to the rest: put what has an || in parentheses, and the let outside them"),
-        ("if let x = a || b {{}}", "1:14: a let in a condition names parts of a value for what comes after it, so only && can join it to the rest: put what has an || in parentheses, and the let outside them"),
-        ("if let x = a && b || c {{}}", "1:19: a let in a condition names parts of a value for what comes after it, so only && can join it to the rest: put what has an || in parentheses, and the let outside them"),
-        ("if (let x = a) {{}}", "1:5: a let in a condition names parts of a value for what comes after it, so only && can join it to the rest: put what has an || in parentheses, and the let outside them"),
-        ("while !let x = a {{}}", "1:8: a let in a condition names parts of a value for what comes after it, so only && can join it to the rest: put what has an || in parentheses, and the let outside them"),
-        ("let y = a && let x = b", "1:14: a let in a condition names parts of a value for what comes after it, so only && can join it to the rest: put what has an || in parentheses, and the let outside them"),
-        ("match a && let x = b {{ _ => 1 }}", "1:9: a let in a condition goes only in those of an if or a while"),
-        ("while true {{ while {{ break; true }} && let x = a {{}} }}", "1:22: break and continue cannot be in a while's conditions if one of those is a let: go on, or not, by what the conditions give"),
-        ("while let x = \"{{if y {{ break }} else {{ 1 }} }}\" && x {{}}", "1:24: break and continue cannot be in a while's conditions if one of those is a let: go on, or not, by what the conditions give"),
-        ("if let x = a &&", "1:16: expected an expression, found the end of the input..."),
+        ("if a || let x = b {{}}", "1:9: a let in a condition is joined to the rest with and, as in if a and let Some(b) = c: it cannot be in parentheses, or after &&, || or !"),
+        ("if (let x = a) {{}}", "1:5: a let in a condition is joined to the rest with and, as in if a and let Some(b) = c: it cannot be in parentheses, or after &&, || or !"),
+        ("while !let x = a {{}}", "1:8: a let in a condition is joined to the rest with and, as in if a and let Some(b) = c: it cannot be in parentheses, or after &&, || or !"),
+        ("let y = a && let x = b", "1:14: a let in a condition is joined to the rest with and, as in if a and let Some(b) = c: it cannot be in parentheses, or after &&, || or !"),
+        ("if a && let x = b {{}}", "1:9: a let in a condition is joined to the rest with and, as in if a and let Some(b) = c: it cannot be in parentheses, or after &&, || or !"),
+        ("if a and b {{}}", "1:6: and only joins a let to the conditions beside it, as in if a and let Some(b) = c: use &&"),
+        ("if let x = a and b and c {{}}", "1:20: and only joins a let to the conditions beside it, as in if a and let Some(b) = c: use &&"),
+        ("while (a and b) {{}}", "1:10: and only joins a let to the conditions beside it, as in if a and let Some(b) = c: use &&"),
+        ("let y = a == b and c", "1:16: and only joins a let to the conditions beside it, as in if a and let Some(b) = c: use &&"),
+        ("match a and let x = b {{ _ => 1 }}", "1:9: and only joins a let to the conditions beside it, as in if a and let Some(b) = c: use &&"),
+        ("while true {{ while {{ break; true }} and let x = a {{}} }}", "1:22: break and continue cannot be in a while's conditions if one of those is a let: go on, or not, by what the conditions give"),
+        ("while let x = \"{{if y {{ break }} else {{ 1 }} }}\" and x {{}}", "1:24: break and continue cannot be in a while's conditions if one of those is a let: go on, or not, by what the conditions give"),
+        ("if let x = a and", "1:17: expected an expression, found the end of the input..."),
         ("while {{ }}", "1:10: expected {{, found the end of the input..."),
         ("for in xs {{}}", "1:5: expected a name, found in"),
         (

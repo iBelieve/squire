@@ -162,6 +162,7 @@ fn Checker.let_one(self, name: Str, written: Option<Type>, value: Expr, is_var: 
     } else if uses_lent == None {
         self.consume_to(.Let, value, ty)?
     }
+    self.keeps_no_held(name, value)?
     if (self.resolve(ty) is .Iter { .. }) {
         if is_var {
             return Err("{name} is an Iter, used once, so it cannot be a var: let {name} = ...")
@@ -271,8 +272,10 @@ fn Checker.yields_item(self, value: Expr) -> Result<Nil, Str> {
     let f = self.functions.last()
     let item = match f { Some(one) => one.yields, None => None }
     if let Some(ty) = item {
+        let is_lent = self.is_item_lent(ty)
+        self.is_tuple_lent = is_lent && value.kind is .Tuple(_)
         self.expect(value, ty, "the item yielded")?
-        return self.consume(value, ty)
+        return if is_lent { self.yields_lent(value, ty) } else { self.consume(value, ty) }
     }
     match f {
         Some(one) if self.resolve(one.ret) is .Iter { .. } => Err("a closure cannot make an Iter yet: use a named function"),
@@ -380,7 +383,8 @@ fn Checker.assign_item(self, items: Expr, index: Expr, op: Option<Op>, value: Ex
     let ty = self.resolve(of)
     if let Some((key, item)) = map_types(ty) {
         self.expect(index, key, "the key")?
-        self.consume(index, key)?
+        // The key in the Map stays as it is, so the name for it can go on changing.
+        self.consume_to(.OnlyRead, index, key)?
         self.assign(item, op, value, "the value")?
         self.list_may_change(items)?
         self.not_lost(items, of)?

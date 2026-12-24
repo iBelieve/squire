@@ -436,7 +436,7 @@ fn Binder.look(self, table: Option<Str>, name: Str) -> Result<Option<Bound>, Str
     if self.with_excluded && lower(table.unwrap_or("")) == "excluded" {
         return Ok(Some(self.excluded(name)?))
     }
-    if self.with_aliases && table is None && let Some(expr) = self.meant_by(name) {
+    if self.with_aliases && table is None and let Some(expr) = self.meant_by(name) {
         return Ok(Some(self.of_alias(expr)?))
     }
     let Some(outer) = self.outer else { return Ok(None) }
@@ -485,7 +485,7 @@ fn Binder.of_alias(self, expr: Expr) -> Result<Bound, Str> {
 
 /// What an ORDER BY sorts by. Here the query's names are before columns.
 pub fn Binder.order_term(self, expr: Expr) -> Result<Bound, Str> {
-    if let .Name { table: None, name, .. } = expr && let Some(meant) = self.meant_by(name) {
+    if let .Name { table: None, name, .. } = expr and let Some(meant) = self.meant_by(name) {
         return self.of_alias(meant)
     }
     self.bind(expr)
@@ -606,7 +606,7 @@ fn Binder.aggregate(self, name: Str, kind: Kind, arguments: List<Expr>, distinct
     if inside.reaches {
         self.reaches = true
         // One that is only about a query around this one is of that.
-        if !inside.local && let Some(outer) = self.outer {
+        if !inside.local and let Some(outer) = self.outer {
             let bound = outer.aggregate(name, kind, arguments, distinct, filter, scope)?
             return Ok(Bound { code: .Outer(bound.code), ..bound })
         }

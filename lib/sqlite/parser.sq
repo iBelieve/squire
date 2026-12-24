@@ -520,7 +520,7 @@ pub fn Parser.prefixed(self) -> Result<Expr, Str> {
     }
     self.depth -= 1
     self.grow(0)?
-    if let (.Negate, .Constant(number)) = (op, of) && let Some(least) = self.least(first, number)? {
+    if let (.Negate, .Constant(number)) = (op, of) and let Some(least) = self.least(first, number)? {
         return Ok(.Constant(least))
     }
     Ok(.Unary { op, of })
@@ -609,7 +609,7 @@ fn Parser.column(self) -> Result<Expr, Str> {
     // The name of the database, which is main, can be before the table's.
     var parts = 1
     while parts < 3 && self.sign(".") {
-        if let Some(database) = table && !same_name(database, "main") {
+        if let Some(database) = table and !same_name(database, "main") {
             return Err("no such database: {database}")
         }
         table = Some(name)

@@ -377,7 +377,7 @@ fn Journal.put_back<D: Disk>(self, blocks: Blocks<D>, found: Ended) -> Result<Ni
             continue
         }
         var data = read_block(blocks, self.places[copy.from])?
-        if let Some(sum) = copy.sum && crc32c(sum.start, data) != sum.sum {
+        if let Some(sum) = copy.sum and crc32c(sum.start, data) != sum.sum {
             return needs_repair()
         }
         if copy.escaped {

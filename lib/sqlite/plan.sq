@@ -298,7 +298,7 @@ const ANY = 7
 /// The kinds of values that `expr` can give, as far as SQLite looks: this is
 /// what `binder` binds it to.
 fn Bound.kinds(self, expr: Expr, binder: Binder) -> Result<Int, Str> {
-    if let .Constant(value) = self.code && !(expr is .Parameter(_) | .Now(_)) {
+    if let .Constant(value) = self.code and !(expr is .Parameter(_) | .Now(_)) {
         return Ok(match value {
             .Null => 0,
             .Integer(_) | .Real(_) => NUMBERS,
@@ -441,7 +441,7 @@ fn check_number(n: Int, i: Int, count: Int, what: Str) -> Result<Nil, Str> {
 /// is a step of, if it is recursive.
 fn Place.single(self, core: Core, order: List<Order>, itself: Option<Recursion>) -> Result<Planned, Str> {
     let is_row = core.is_row()
-    if is_row && let Some(first) = self.first {
+    if is_row and let Some(first) = self.first {
         return self.row_after(first, core)
     }
     self.given.reads.plan(1500)?
@@ -1065,7 +1065,7 @@ fn Source.look_up(self, condition: Condition, i: Int) -> Nil {
 
 /// The parts of `expr` that all have to be true.
 fn conditions(expr: Expr, binder: Binder) -> Result<List<Condition>, Str> {
-    if let .Binary { op: .And, left, right } = expr && binder.decided(expr) is None {
+    if let .Binary { op: .And, left, right } = expr and binder.decided(expr) is None {
         var all = conditions(left, binder)?
         for one in conditions(right, binder)? {
             all.push(one)
@@ -1098,7 +1098,7 @@ fn equality(op: Binary, left: Expr, right: Expr, binder: Binder) -> Result<Condi
         if !(expr is .Name { .. }) {
             continue
         }
-        if let Some(i) = binder.rowid_of(one.code) && last < i {
+        if let Some(i) = binder.rowid_of(one.code) and last < i {
             rowids.push((i, other.code))
         }
     }

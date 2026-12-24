@@ -10,6 +10,7 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+mod index;
 mod journal;
 #[cfg(target_os = "linux")]
 mod linux;

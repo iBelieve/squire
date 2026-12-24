@@ -156,9 +156,9 @@ fn Adder<F>.add_from(self, select: Select, given: Given) -> Result<Nil, Str> {
     let from = given.apart()
     let query = Query(select, from, None, Scope.of(given.with, None, None), .All)?
     self.check_count(query.names.len())?
-    if self.what.columns is None && given.with.len() == 0 && let Some(name) = select.whole_table() && let .Table(table) = (given.find)(name)? {
+    if self.what.columns is None && given.with.len() == 0 and let Some(name) = select.whole_table() and let .Table(table) = (given.find)(name)? {
         // What this can't change, it can still read.
-        if let Ok(source) = Target(self.target.tree.pages, table, given) && self.target.takes_rowids_of(source)? {
+        if let Ok(source) = Target(self.target.tree.pages, table, given) and self.target.takes_rowids_of(source)? {
             return self.copy(source)
         }
     }

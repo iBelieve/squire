@@ -164,7 +164,9 @@ pub record Claim {
 pub record Fake { name: Str, at: Pos, end: U32, stmts: List<Stmt> }
 
 /// `T: Show + Eq`: a type parameter, and the traits it must have.
-pub record Generic { name: Str, traits: List<Name> }
+/// A type parameter. A function's can be `comptime`: it has a copy for each type it is
+/// called with (comptime.sq).
+pub record Generic { name: Str, traits: List<Name>, comptime: Bool = false }
 
 pub record TypeDef {
     name: Name,
@@ -294,7 +296,9 @@ pub enum ExprKind {
     While { cond: Expr, body: List<Stmt> },
     /// `at` is where the pattern is.
     WhileLet { at: Pos, pattern: Pattern, value: Expr, body: List<Stmt> },
-    For { name: Str, items: Expr, body: List<Stmt> },
+    /// A `comptime for` goes over a comptime type parameter's fields, and each copy of its
+    /// function has its body once for each.
+    For { name: Str, items: Expr, body: List<Stmt>, comptime: Bool },
     Fn(Function),
     Interp(List<Part>),
     /// `Name { field: value, ..base }`: a record, or a case with named fields.

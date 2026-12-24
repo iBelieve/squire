@@ -45,8 +45,8 @@ pub fn Checker.function(self, def: Function, ty: Ty) -> Result<Nil, Str> {
 /// Fail if a function that takes `params` and gives `ret` has an Iter where none can be.
 fn Checker.iters_fit(self, name: Str, def: Function, params: List<Ty>, ret: Ty) -> Result<Nil, Str> {
     if def.mentions_iter() {
-        if let Some(ty) = params.iter().find(fn(ty) { self.is_affine(ty) }) {
-            return Err("{name} takes or makes an Iter, so it cannot take a resource ({self.shown(ty)}) (not yet): pass it what it needs from the resource")
+        if let Some(ty) = self.resource_kept(def, params) {
+            return Err("{name} takes or makes an Iter, so it cannot take a resource for good ({self.shown(ty)}) (not yet): lend it one, without own")
         }
     }
     for ty in params + [ret] {
@@ -56,6 +56,17 @@ fn Checker.iters_fit(self, name: Str, def: Function, params: List<Ty>, ret: Ty) 
         }
     }
     Ok(nil)
+}
+
+/// The type of a resource that the function `def`, which takes or makes an Iter, is passed as one of its `params`, for good:
+/// it can only be lent one.
+fn Checker.resource_kept(self, def: Function, params: List<Ty>) -> Option<Ty> {
+    for (param, ty) in def.params.iter().zip(params) {
+        if param.owned && self.is_affine(ty) {
+            return Some(ty)
+        }
+    }
+    None
 }
 
 /// A node for the effect of the function `name`.
@@ -127,10 +138,11 @@ fn Checker.function_body(self, def: Function, ty: Ty) -> Result<Nil, Str> {
     if yielded is Some(_) {
         return self.gives_nothing(name, def, found, at)
     }
-    if self.hands_on(found, ret: gives, at: def.last_at(at)) {
-        return Ok(nil)
+    if !self.hands_on(found, ret: gives, at: def.last_at(at)) {
+        self.gives(name, def.body, found, ret: gives, is_endless: is_endless && !context.returns)?
     }
-    self.gives(name, def.body, found, ret: gives, is_endless: is_endless && !context.returns)
+    self.at = def.last_at(at)
+    self.hands_on_lent(def, found)
 }
 
 /// Where its last line is; `at` if it has none.

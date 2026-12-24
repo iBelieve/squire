@@ -166,7 +166,7 @@ fn damaged<T>() -> Result<T, Str> {
 
 /// How many clusters are free. Only the first time are they counted.
 pub fn Table<D>.count_free(self) -> Result<Int, Str> {
-    if self.counted && let Some(free) = self.free {
+    if self.counted and let Some(free) = self.free {
         return Ok(free)
     }
     var free = 0

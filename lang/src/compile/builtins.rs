@@ -1,6 +1,6 @@
 //! How each built-in compiles: the `compile` of its entry in
-//! [`crate::builtins::BUILTINS`], beside its type rule and how the
-//! interpreter runs it, so that a built-in cannot be added to one and not
+//! [`crate::builtins::BUILTINS`], beside how the interpreter
+//! runs it, so that a built-in cannot be added to one and not
 //! the other.
 //!
 //! Each takes the call's argument types and result type, with the
@@ -381,6 +381,10 @@ fn pick(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], smaller: bool) -> Gen {
     f.emit(I::LocalGet(b));
     f.binary_op(c, BinOp::Le, ty, ty)?;
     f.emit(I::TypedSelect(val));
+    // It has the name it was given by too.
+    if let Some(second) = helpers::second_name(c, ty)? {
+        f.emit(I::Call(second));
+    }
     Ok(())
 }
 
@@ -511,7 +515,8 @@ pub fn utf8(f: &mut FnGen, c: &mut Compiler, _: &[Ty], result: &Ty) -> Gen {
     let Lowered::Enum { base, cases } = c.lower(result) else {
         return Err("utf8 gives an Option".into());
     };
-    let Some(some) = &cases[0].1 else {
+    // None, then Some.
+    let [(_, None), (_, Some(some))] = &cases[..] else {
         return Err("utf8 gives an Option".into());
     };
     let s = f.local(reference(rt::ty::bytes));
@@ -519,10 +524,10 @@ pub fn utf8(f: &mut FnGen, c: &mut Compiler, _: &[Ty], result: &Ty) -> Gen {
     f.emit(I::LocalTee(s));
     f.emit(I::RefIsNull);
     f.open(I::If(BlockType::Result(reference(base))));
-    let none = c.constant_case(base, base, 1, Constant::Nothing);
+    let none = c.constant_case(base, base, 0, Constant::Nothing);
     f.emit(I::GlobalGet(none));
     f.emit(I::Else);
-    f.emit(I::I32Const(0));
+    f.emit(I::I32Const(1));
     f.emit(I::LocalGet(s));
     f.emit(I::StructNew(some.ty));
     f.close();

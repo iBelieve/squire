@@ -9,7 +9,10 @@
 //!   what each of its modules marks `pub`, for its other files;
 //! - one module of a package: what it marks `pub`;
 //! - a file on its own: the interfaces it provides, or if it provides none,
-//!   all it defines, as nothing in it is marked.
+//!   all it defines, as nothing in it is marked;
+//! - an interface, `squire:net/Egress`: its types and functions as a file that
+//!   uses it calls them ([`crate::wit::api`]);
+//! - a WIT package, `squire:net`: the `use` line of each interface it has.
 //!
 //! Signatures are the source's own text, up to a function's body, so they
 //! have all that is written there: names, defaults, `own`, bounds. With the
@@ -30,7 +33,7 @@ use std::rc::Rc;
 /// What a file or a package offers.
 #[derive(Debug)]
 pub struct Api {
-    /// `library`, `component`, `module` or `file`.
+    /// `library`, `component`, `module`, `file`, `interface` or `package`.
     pub kind: &'static str,
     /// Its name and version, if it has them: `squire:http@0.1.0`.
     pub package: Option<String>,
@@ -47,7 +50,7 @@ pub struct Api {
 #[derive(Debug)]
 pub struct Item {
     /// `fn`, `let`, `var`, `record`, `class`, `resource`, `enum`, `type`, `trait`,
-    /// `impl`, `provide` or `interface`.
+    /// `impl`, `provide`, `interface` or `use`.
     pub kind: &'static str,
     /// Its name, as other code writes it: `Url.parse`.
     pub name: String,
@@ -74,7 +77,7 @@ pub struct Facts {
     /// Whether a call of it needs `await`, or, if it makes an Iter, a loop
     /// over that.
     pub suspends: bool,
-    makes_iter: bool,
+    pub makes_iter: bool,
 }
 
 impl Facts {
@@ -152,7 +155,7 @@ pub fn of(source: &Source, module: Option<&str>, checker: Option<&Checker>) -> R
 }
 
 /// A `use` line for each interface of `one`.
-fn use_lines(one: &Use) -> impl Iterator<Item = String> {
+pub(crate) fn use_lines(one: &Use) -> impl Iterator<Item = String> {
     one.interfaces.iter().map(|(name, alias)| {
         let mut line = String::from(match (one.optional, one.every) {
             (true, _) => "use optional ",
@@ -574,6 +577,7 @@ impl Api {
         if let Some(package) = self.package.as_ref().filter(|_| !alone) {
             out.push_str(&match self.kind {
                 "module" => format!("// a module of {package}\n"),
+                "interface" => format!("// an interface of {package}\n"),
                 kind => format!("// {kind} {package}\n"),
             });
         }
@@ -680,7 +684,7 @@ fn items_json(items: &[Item]) -> String {
 }
 
 /// `text` as comment lines.
-fn commented(slashes: &str, text: &str, indent: &str) -> String {
+pub(crate) fn commented(slashes: &str, text: &str, indent: &str) -> String {
     let line = |line: &str| match line.is_empty() {
         true => format!("{indent}{slashes}\n"),
         false => format!("{indent}{slashes} {line}\n"),

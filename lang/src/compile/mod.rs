@@ -1,5 +1,4 @@
-//! The compiler: a checked Squire program to WebAssembly with GC (the
-//! language roadmap's "Compile to WASM GC" step).
+//! The compiler: a checked Squire program to WebAssembly with GC.
 //!
 //! A program is a file of top-level statements, compiled with the prelude
 //! into one core module (and then a component in the `squire:console/app`
@@ -29,9 +28,10 @@
 //! as `return`, `break`, `continue` or `?` leaves it. Moving a resource
 //! (`let`, `own` arguments, a block's value, a field) nulls the local it
 //! was in. A resource made just to be lent to a call, read or shown drops
-//! right after. A replaced field drops when the call replacing it ends,
-//! and a global's old value when the program ends, so each is kept in a
-//! list of what is owed until then (`helpers::Owed`). A failing drop does
+//! right after. What a field held drops as it is replaced, unless
+//! something still uses it: then once nothing does ([`crate::interp`]'s
+//! `lend`). A global's old value drops when the program ends. Each is kept
+//! in a list of what is owed until then (`helpers::Owed`). A failing drop does
 //! not stop the others: each runs in a `try_table`, and the first failure
 //! is thrown once all ran.
 //!
@@ -40,8 +40,8 @@
 //! must print the same, as their `.out` files say, and together they must
 //! use every form of syntax and every operator and built-in with every
 //! kind of value the checker lets it take (`coverage`). A built-in is
-//! one entry in [`crate::builtins::BUILTINS`] holding its type rule, how
-//! the interpreter runs it and how this compiles it ([`builtins`]).
+//! one entry in [`crate::builtins::BUILTINS`] holding how the
+//! interpreter runs it and how this compiles it ([`builtins`]).
 //!
 //! What a program can get wrong at run time (an index out of range, an Int
 //! overflowing) throws the runtime's `fail` exception, which `run` returns
@@ -67,7 +67,7 @@ mod wit_stream;
 
 use crate::ast::{Block, Callee, Expr, FnDef, Holds, Mutable, Stmt, StmtKind, TypeBody, TypeExpr, UnOp};
 use crate::check::{Body, Checker, replace_params};
-use crate::prove::Proofs;
+use crate::prove::{Proofs, Which};
 use crate::types::{Eff, Ty, Width};
 pub use func::FnGen;
 use layout::{Field, Layout};
@@ -78,14 +78,14 @@ use wasm_encoder::{
     ArrayType, CompositeInnerType, FieldType, GlobalType, HeapType, RefType, StorageType, StructType, ValType,
 };
 
-/// What compiled code does with the contracts in it (`requires`, `ensures`,
-/// `where` and `invariant`).
+/// What compiled code does with the checks in it: of contracts (`requires`,
+/// `ensures`, `where` and `invariant`), indexes and numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
     /// Check each as the program runs. The compiler is quick.
     Debug,
-    /// Leave out those that the prover ([`crate::prove`]) shows to be true,
-    /// and refuse one that is never true somewhere. That takes longer.
+    /// Leave out those that the prover ([`crate::prove`]) shows to pass,
+    /// and refuse a contract that is never true somewhere. That takes longer.
     Release,
 }
 
@@ -143,7 +143,7 @@ pub(crate) fn build(source: &str, refuse_todo: bool, refuse_mistakes: bool) -> R
     if refuse_todo && let Some(error) = crate::diag::todo_error(&checker) {
         return Err(error);
     }
-    let mut c = Compiler::new(&checker, &[&prelude.block, &program], Some(&[]));
+    let mut c = Compiler::new(&checker, &[&prelude.block, &program], Some((&[], Which::All)));
     if refuse_mistakes && let Some(error) = crate::diag::mistake(&c.proofs) {
         return Err(error);
     }
@@ -172,7 +172,7 @@ pub fn world_module(
     }
     let blocks: Vec<&Block> = checked.blocks.iter().collect();
     let roots = desc.called_by_glue();
-    let prove = (profile == Profile::Release).then_some(&roots[..]);
+    let prove = (profile == Profile::Release).then_some((&roots[..], Which::All));
     let mut c = Compiler::new(checker, &blocks, prove);
     if let Some(error) = crate::diag::mistake(&c.proofs) {
         return Err(error);
@@ -311,9 +311,9 @@ pub fn world_module(
 /// The contracts of the last of `blocks` (all checked by `checker`, which
 /// recorded them), and those that compiled code does not check. `roots` are
 /// the functions that other code calls.
-pub(crate) fn proofs(checker: &Checker, blocks: &[Block], roots: &[Rc<str>]) -> Proofs {
+pub(crate) fn proofs(checker: &Checker, blocks: &[Block], roots: &[Rc<str>], which: Which) -> Proofs {
     let all: Vec<&Block> = blocks.iter().collect();
-    Compiler::new(checker, &all, Some(roots)).proofs
+    Compiler::new(checker, &all, Some((roots, which))).proofs
 }
 
 /// Compile the last of `blocks` (all checked by `checker`, which recorded
@@ -567,8 +567,8 @@ pub struct Compiler<'a> {
 
 impl<'a> Compiler<'a> {
     /// With `prove`, the functions that other code calls, compiled code does
-    /// not check the contracts that are proved.
-    fn new(checker: &'a Checker, blocks: &[&'a Block], prove: Option<&[Rc<str>]>) -> Compiler<'a> {
+    /// make the checks that are proved.
+    fn new(checker: &'a Checker, blocks: &[&'a Block], prove: Option<(&[Rc<str>], Which)>) -> Compiler<'a> {
         let mut fns = HashMap::new();
         let mut defaults = HashMap::new();
         let mut traits = HashMap::new();
@@ -628,8 +628,8 @@ impl<'a> Compiler<'a> {
                 _ => None,
             })
             .collect();
-        let proofs = prove.map_or_else(Proofs::default, |roots| {
-            crate::prove::prove(checker, &fns, &prelude, blocks, roots)
+        let proofs = prove.map_or_else(Proofs::default, |(roots, which)| {
+            crate::prove::prove(checker, &fns, &prelude, blocks, roots, which)
         });
         Compiler {
             checker,
@@ -1112,13 +1112,13 @@ impl<'a> Compiler<'a> {
 
     /// The globals of the lists of what is owed (see `helpers::Owed`),
     /// made the first time they are asked for: each list's array and
-    /// length (deferred, retired, and what a drop still has to drop), and
+    /// length (unowned, retired, and what a drop still has to drop), and
     /// the first failure of the drop running.
     pub fn owed_globals(&mut self) -> [u32; 7] {
         use rt::global as g;
         [
-            g::owed_deferred,
-            g::owed_deferred_len,
+            g::owed_unowned,
+            g::owed_unowned_len,
             g::owed_retired,
             g::owed_retired_len,
             g::owed_work,

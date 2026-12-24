@@ -7,7 +7,7 @@ use @/data_files/with_readers
 use @/fakes/Import
 use @/lexer/Pos
 use @/package/{Placed, Problem, Program, Sources, code_only, forget_parsed, parsed}
-use @/program/Checked
+use @/program/{Checked, Shown}
 use @/purity/{Pure, Purity}
 use @/tree/Stmt
 use @/wire/Writer
@@ -94,6 +94,7 @@ pub fn Session.files(self, world: Option<World>, wants_all: Bool) -> Result<Writ
     let Some((read, sources)) = take(self.program) else { return Err(refused([])) }
     let checker = self.checker
     checker.data_lets = self.keeps_data_lets
+    checker.comptime.in_files = true
     checker.private = Map.from(read.private.iter().map(fn(one) { (one.name, lines_of(sources, one.file)) }))
     let Some(of) = world else { return self.check(read.stmts, wants_all) }
     let program = read.fit_fakes(of.imports).map_err(refused)?
@@ -132,12 +133,14 @@ fn Session.check(self, program: List<Placed>, wants_all: Bool) -> Result<Writer,
     let Checked { input, shown } = checker.check(stmts, wants_all).map_err(fn(problems) { Refusal { problems, todos: checker.todos, incomplete: false } })?
     let writer = Writer.new(checker: Some(checker))
     writer.defined(input, checker.known, checker.removed)
-    writer.placed(program)
-    writer.shown(shown)
+    let (placed, shows) = with_copies(program, shown, input, checker)
+    writer.placed(placed)
+    writer.shown(shows)
     writer.places(checker.todos)
     // The types in the tree's notes are solved now.
+    // Copies in place of the functions with comptime type parameters, whose code is not checked.
     let purity = Purity.new(checker)
-    match purity.keepers(stmts) {
+    match purity.keepers(placed.iter().map(fn(one) { one.stmt }).to_list()) {
         Ok(keepers) => writer.names(keepers),
         Err(problem) => {
             input.undo(checker)
@@ -147,6 +150,39 @@ fn Session.check(self, program: List<Placed>, wants_all: Bool) -> Result<Writer,
     self.input = Some(input)
     self.purity = Some(purity)
     Ok(writer)
+}
+
+/// The program's statements as the rest of the compiler gets them, and what each shows:
+/// with the copies of each function with comptime type parameters in its place. The first
+/// shows what the function does.
+fn with_copies(program: List<Placed>, shown: List<Shown>, input: Input, checker: Checker) -> (List<Placed>, List<Shown>) {
+    var placed: List<Placed> = []
+    var shows: List<Shown> = []
+    // Not `let origins = checker.comptime.origins`: the seed compiles such a `let` as
+    // the checker of PR 196 does not, and the parser has to compile itself the same.
+    for (i, one) in program.iter().enumerate() {
+        if !one.stmt.is_comptime_fn() {
+            placed.push(one)
+            shows.push(shown[i])
+            continue
+        }
+        var first = true
+        for k in 0..checker.comptime.origins.len() {
+            if checker.comptime.origins[k] == Some(i) {
+                placed.push(Placed { stmt: input.program[program.len() + k], ..one })
+                shows.push(if first { shown[i] } else { .Nothing })
+                first = false
+            }
+        }
+    }
+    // At the REPL's prompt, of functions of earlier inputs.
+    for k in 0..checker.comptime.origins.len() {
+        if checker.comptime.origins[k] == None {
+            placed.push(Placed { file: 0, stmt: input.program[program.len() + k], in_library: false, in_fake: false })
+            shows.push(.Nothing)
+        }
+    }
+    (placed, shows)
 }
 
 /// Which functions are pure, of those defined.

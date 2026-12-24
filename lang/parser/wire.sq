@@ -398,7 +398,12 @@ fn Writer.stmt(self, kind: StmtKind) {
         }
         .Assign { target, op, value } => {
             self.put(8)
-            self.expr(target)
+            self.expr(match target.kind {
+                // Only in a function with a comptime type parameter, which is not written
+                // once it is checked: its copies have the field.
+                .Method { base, name, .. } => Expr { kind: .Field { base, name }, ..target },
+                _ => target,
+            })
             match op {
                 None => self.put(0),
                 Some(joined) => {
@@ -445,7 +450,7 @@ fn Writer.fitting(self, at: Pos, pattern: Pattern, value: Expr, stmts: List<Stmt
 
 fn Writer.generics(self, generics: List<Generic>) {
     self.count(generics.len())
-    for Generic { name, traits } in generics {
+    for Generic { name, traits, .. } in generics {
         self.text(name)
         self.count(traits.len())
         for bound in traits {
@@ -773,7 +778,7 @@ pub fn Writer.expr(self, expr: Expr) {
             self.put(20)
             self.fitting(at, pattern, value, body)
         }
-        .For { name, items, body } => {
+        .For { name, items, body, .. } => {
             self.put(21)
             self.text(name)
             self.expr(items)

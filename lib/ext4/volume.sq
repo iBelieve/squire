@@ -1,13 +1,13 @@
 use @/attributes/{Attribute, in_block, in_inode}
 use @/blocks/Blocks
-use @/directory/{Entry, TAIL, entries, inode_of, without_tail}
+use @/directory/{Entry, TAIL, entries, without_tail}
 use @/extents/{Run, find_run}
 use @/inode/{Inode, sealed}
 use @/journal/Journal
 use @/superblock/Superblock
 use disk/Disk
 
-/// The most bytes `Volume.read` reads at a time: the most Bytes can hold.
+/// The most bytes `Volume.read` reads at a time, to take little memory.
 pub const MAX_READ = 1048576
 
 /// The most names `Volume.list` lists.
@@ -27,6 +27,9 @@ pub class Volume<D: Disk> {
     var failed: Option<Str>,
     /// The time that what changes gets, in seconds since 1970.
     var now: Int,
+    /// How many blocks the transaction under way changed to give folders an
+    /// index.
+    var indexed: Int,
     invariant blocks.size == superblock.block_size && blocks.count == superblock.blocks
 }
 
@@ -37,7 +40,7 @@ pub fn Volume<D>.open(disk: D) -> Result<Volume<D>, Str> {
 
 pub fn volume<D: Disk>(disk: D, superblock: Superblock, journal: Option<Journal>) -> Volume<D> {
     let blocks = Blocks(disk, size: superblock.block_size, count: superblock.blocks, seed: superblock.seed)
-    Volume { superblock: superblock, blocks: blocks, journal: journal, failed: None, now: 0 }
+    Volume { superblock: superblock, blocks: blocks, journal: journal, failed: None, now: 0, indexed: 0 }
 }
 
 /// Its name; often it has none ("").
@@ -71,7 +74,7 @@ pub fn Volume<D>.raw_inode(self, number: Int) -> Result<Bytes, Str>
 {
     let (block, at) = self.place_of(number)?
     let raw = self.blocks.block(block, .Several)?[at..at + self.superblock.inode_size]
-    if let Some(seed) = self.superblock.seed && sealed(bytes(raw), number, seed) != raw {
+    if let Some(seed) = self.superblock.seed and sealed(bytes(raw), number, seed) != raw {
         return Err("the file system is damaged: inode {number} is not as it was written")
     }
     Ok(raw)
@@ -98,31 +101,20 @@ pub fn Volume<D>.find(self, path: Str) -> Result<Option<Inode>, Str> {
         if here.kind != .Folder {
             return Ok(None)
         }
-        let Some(inode) = self.lookup(here, name)? else { return Ok(None) }
-        here = inode
+        let Some(place) = self.name_in(here, bytes(name))? else { return Ok(None) }
+        here = self.inode(place.inode)?
     }
     Ok(Some(here))
-}
-
-/// What `folder` calls `name`.
-pub fn Volume<D>.lookup(self, folder: Inode, name: Str) -> Result<Option<Inode>, Str> {
-    let wanted = bytes(name)
-    var next = 0
-    while let Some((i, block)) = self.folder_block(folder, next)? {
-        if let Some(number) = inode_of(block, name: wanted)? {
-            return Ok(Some(self.inode(number)?))
-        }
-        next = i + 1
-    }
-    Ok(None)
 }
 
 /// What is in `folder`, other than `.` and `..`, in the disk's order: at
 /// most a million names. An error if one is not UTF-8.
 pub fn Volume<D>.list(self, folder: Inode) -> Result<List<Entry>, Str> {
+    // `folder` can be from before names moved to other blocks.
+    let now = self.inode(folder.number)?
     var all = []
     var next = 0
-    while let Some((i, block)) = self.folder_block(folder, next)? {
+    while let Some((i, block)) = self.folder_block(now, next)? {
         for entry in entries(block)? {
             all.push(entry)
         }
@@ -201,7 +193,7 @@ fn Volume<D>.read_some(self, file: Inode, start: Int, most: Int) -> Result<Bytes
     let run = self.run(file, start / size)?
     // Some of the first block may be before `start`.
     let skipped = start % size
-    // The whole blocks read for it have to fit in Bytes.
+    // The whole blocks read for it are at most `MAX_READ` too.
     let taken = min(most, min(run.count * size, MAX_READ) - skipped)
     match run.start {
         Some(from) => {

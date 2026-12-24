@@ -208,12 +208,20 @@ image_files+=("system/tests/pong.wasm=$root/components/pong.sq")
 image_files+=("system/tests/todo-client.wasm=$root/system/tests/todo-client.sq")
 image_files+=("system/tests/drive.wasm=$root/system/tests/drive.sq" "system/tests/drive-client.wasm=$root/system/tests/drive-client.sq")
 image_files+=("system/tests/alarm.wasm=$root/system/tests/alarm.sq" "system/tests/alarm-client.wasm=$root/system/tests/alarm-client.sq")
-# A file on the disk larger than one call between components can pass (1 MiB).
+# A file on the disk larger than the store reads or saves at once (1 MiB).
 large="$net/numbers.txt"
 seq 200000 >"$large"
 large_size=$(wc -c <"$large" | tr -d ' ')
 large_hash=$(openssl dgst -sha256 -r "$large" | cut -c1-16)
 image_files+=("disk:user/numbers.txt=$large")
+# A component that is larger too: one with nothing in it but a custom section
+# (0) of 1.5 MiB, whose length and one-letter name come first.
+padded="$net/padded.wasm"
+{
+    printf '\0asm\x0d\0\x01\0\0\x82\x80\x60\x01x'
+    head -c $((3 << 19)) /dev/zero
+} >"$padded"
+image_files+=("disk:user/apps/padded.wasm=$padded")
 image_args=()
 [[ "$profile" == release ]] || image_args+=(--debug)
 boot_image=$("$root/tools/build-image.sh" ${image_args[@]+"${image_args[@]}"} "$target_dir/squire/test.img" "${image_files[@]}")
@@ -336,6 +344,9 @@ shell_typist() {
     wait_for_line "deep : fn(Int) -> Int, pure" || return 0
     printf 'deep(0)\r'
     wait_for_match "^error: nested too deeply: is there endless recursion\\? \\(in deep line 1" || return 0
+    # The longest expression the parser takes, in brackets, fits the stack.
+    printf '[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]].len()\r'
+    wait_for_line "1 : Int" || return 0
     # A small address book: a record, an Option instead of nil, a match.
     printf 'record P { name: Str, mail: Option<Str> }\r'
     wait_for_line "record P" || return 0
@@ -446,6 +457,9 @@ shell_typist() {
     printf 'cd apps\r'
     printf 'run hello.wasm disk\r'
     wait_for_line "hello finished" || return 0
+    # The shell reads one of 1.5 MiB too, which has nothing to run.
+    printf 'run padded.wasm\r'
+    wait_for_match "^run: padded is not an app: " || return 0
     printf 'spawn spinner.wasm\r'
     wait_for_line "spinner runs in the background: stop spinner stops it" || return 0
     printf 'ps\r'
@@ -714,6 +728,7 @@ expected_shell=(
     "type error: argument 1 of fib should be Int, not Str"
     "deep : fn(Int) -> Int, pure"
     "error: nested too deeply: is there endless recursion? (in deep line 1"
+    "1 : Int"
     "record P"
     "ps : List<P>"
     '["a@x", "Al: none"] : List<Str>'
@@ -747,6 +762,7 @@ expected_shell=(
     "wasm: compiled hello ("
     "[hello] hello, disk!"
     "hello finished"
+    "run: padded is not an app: "
     "started spinner in "
     "spinner runs in the background: stop spinner stops it"
     "wasm: stopped spinner"
@@ -1065,7 +1081,7 @@ first_boot() {
 shell_machine() {
     local app size waited shell_line mnt copy newest blob ts_lines rest want name
     first_boot shell "$shell_graphs" "${expected_shell[@]}"
-    check_compiled "" "pong ts-hello+wasi ts-greet+wasi hello spinner fib"
+    check_compiled "padded" "pong ts-hello+wasi ts-greet+wasi hello spinner fib"
     check_failures "wasm: pl011 trapped: wasm trap: wasm \`unreachable\` instruction executed"
     # The TypeScript apps were only composed, so only the compositions were
     # compiled, and without SpiderMonkey: the boot image has it once, as a

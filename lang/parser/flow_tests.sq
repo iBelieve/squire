@@ -269,25 +269,25 @@ test "a const that a match knows keeps its value" {
 
 test "conditions that name parts" {
     all_answer([
-        ("fn f(x: Option<Int>, y: Int) -> Int {{ if y > 1 && let Some(n) = x && n > y {{ n }} else {{ 0 }} }}", "f: fn(Option<Int>, Int) -> Int"),
-        ("fn f(x: Option<Int>) {{ if let Some(n) = x && n > 1 {{ print(n) }} }}", "f: fn(Option<Int>)"),
-        ("fn f(x: Option<Int>) {{ if let Some(n) = x && n > 1 {{ n }} }}", "1:54: the Int this gives is not used: use it, or drop it on purpose with let _ = ..."),
-        ("fn f(x: Option<Int>) {{ while let Some(n) = x && n > 1 {{ n }} }}", "1:57: the Int this gives is not used: use it, or drop it on purpose with let _ = ..."),
-        ("fn f(x: Option<Int>) {{ while x is Some(_) && let Some(n) = x {{ n }} }}", "1:64: the Int this gives is not used: use it, or drop it on purpose with let _ = ..."),
-        ("fn f(x: Option<Int>) -> Int {{ if let Some(n) = x && n > 1 {{ n }} else {{ \"none\" }} }}", "1:31: the branches of this if give different types, Int and Str: end both with the same type"),
-        ("fn f(x: Option<Int>) -> Int {{ if let Some(n) = x && n > 1 {{ n }} else {{ n }} }}", "1:72: n is not defined"),
-        ("fn f(x: Option<Int>) -> Int {{ if let Some(n) = x && n {{ 1 }} else {{ 0 }} }}", "1:53: the condition should be Bool, not Int"),
-        ("fn f(x: Option<Int>) {{ if let Some(n) = x && true {{}} }}", "1:31: n is never used: use it, delete it, or name it _n"),
+        ("fn f(x: Option<Int>, y: Int) -> Int {{ if y > 1 and let Some(n) = x and n > y {{ n }} else {{ 0 }} }}", "f: fn(Option<Int>, Int) -> Int"),
+        ("fn f(x: Option<Int>) {{ if let Some(n) = x and n > 1 {{ print(n) }} }}", "f: fn(Option<Int>)"),
+        ("fn f(x: Option<Int>) {{ if let Some(n) = x and n > 1 {{ n }} }}", "1:55: the Int this gives is not used: use it, or drop it on purpose with let _ = ..."),
+        ("fn f(x: Option<Int>) {{ while let Some(n) = x and n > 1 {{ n }} }}", "1:58: the Int this gives is not used: use it, or drop it on purpose with let _ = ..."),
+        ("fn f(x: Option<Int>) {{ while x is Some(_) and let Some(n) = x {{ n }} }}", "1:65: the Int this gives is not used: use it, or drop it on purpose with let _ = ..."),
+        ("fn f(x: Option<Int>) -> Int {{ if let Some(n) = x and n > 1 {{ n }} else {{ \"none\" }} }}", "1:31: the branches of this if give different types, Int and Str: end both with the same type"),
+        ("fn f(x: Option<Int>) -> Int {{ if let Some(n) = x and n > 1 {{ n }} else {{ n }} }}", "1:73: n is not defined"),
+        ("fn f(x: Option<Int>) -> Int {{ if let Some(n) = x and n {{ 1 }} else {{ 0 }} }}", "1:54: the condition should be Bool, not Int"),
+        ("fn f(x: Option<Int>) {{ if let Some(n) = x and true {{}} }}", "1:31: n is never used: use it, delete it, or name it _n"),
         // One that always fits is a name for the conditions after it.
-        ("fn f(x: Int) -> Int {{ if let y = x * x && y > 4 {{ y }} else {{ 0 }} }}", "f: fn(Int) -> Int"),
-        ("fn f(x: Int) -> Int {{ if x > 0 && let y = x * x {{ y }} else {{ 0 }} }}", "1:39: this pattern fits every Int, so there is no else to go to: use a plain let"),
+        ("fn f(x: Int) -> Int {{ if let y = x * x and y > 4 {{ y }} else {{ 0 }} }}", "f: fn(Int) -> Int"),
+        ("fn f(x: Int) -> Int {{ if x > 0 and let y = x * x {{ y }} else {{ 0 }} }}", "1:40: this pattern fits every Int, so there is no else to go to: use a plain let"),
         // Whatever a branch leaves by.
-        ("fn f(x: Option<Int>) -> Int {{ let n = if let Some(n) = x && n > 1 {{ n }} else {{ return 0 }}; n }}", "f: fn(Option<Int>) -> Int"),
-        ("fn f(x: Option<Int>) -> Int {{ let m = if let Some(n) = x && n > 1 {{ n }} else {{ return 0 }}; m }}", "f: fn(Option<Int>) -> Int"),
-        ("fn f(x: Option<Int>) -> Int {{ if let Some(n) = x && n > 1 {{ return n }} else {{ return 0 }} }}", "f: fn(Option<Int>) -> Int"),
-        ("fn f(x: Option<Int>) -> Int {{ while let Some(n) = x && n > 1 {{ return n }}; 0 }}", "f: fn(Option<Int>) -> Int"),
-        ("fn f(x: Option<Int>) -> Int {{ while let Some(n) = x && n > 1 {{ return n }} }}", "1:31: f should return Int, but its last line is Nil"),
-        ("fn f(x: Option<List<Int>>, y: List<Int>) -> List<Int> {{ if let Some(xs) = x && xs.len() > 1 {{ xs }} else {{ y }} }}", "f: fn(Option<List<Int>>, List<Int>) -> List<Int>"),
+        ("fn f(x: Option<Int>) -> Int {{ let n = if let Some(n) = x and n > 1 {{ n }} else {{ return 0 }}; n }}", "f: fn(Option<Int>) -> Int"),
+        ("fn f(x: Option<Int>) -> Int {{ let m = if let Some(n) = x and n > 1 {{ n }} else {{ return 0 }}; m }}", "f: fn(Option<Int>) -> Int"),
+        ("fn f(x: Option<Int>) -> Int {{ if let Some(n) = x and n > 1 {{ return n }} else {{ return 0 }} }}", "f: fn(Option<Int>) -> Int"),
+        ("fn f(x: Option<Int>) -> Int {{ while let Some(n) = x and n > 1 {{ return n }}; 0 }}", "f: fn(Option<Int>) -> Int"),
+        ("fn f(x: Option<Int>) -> Int {{ while let Some(n) = x and n > 1 {{ return n }} }}", "1:31: f should return Int, but its last line is Nil"),
+        ("fn f(x: Option<List<Int>>, y: List<Int>) -> List<Int> {{ if let Some(xs) = x and xs.len() > 1 {{ xs }} else {{ y }} }}", "f: fn(Option<List<Int>>, List<Int>) -> List<Int>"),
     ])
 }
 
@@ -297,12 +297,12 @@ test "what conditions that name parts move" {
             ("resource File {{ name: Str }}", "resource File"),
             ("fn eat(own f: File) -> Bool {{ f.name == \"\" }}", "eat: fn(File) -> Bool"),
             // Only what a condition before the one that is false moved is gone in the else.
-            ("fn f(own a: File, x: Option<Int>) -> Bool {{ if let Some(n) = x && n > 1 {{ eat(a) }} else {{ eat(a) }} }}", "f: fn(File, Option<Int>) -> Bool"),
-            ("fn g(own a: File, x: Option<Int>) -> Bool {{ if let Some(n) = x && eat(a) && n > 1 {{ true }} else {{ eat(a) }} }}", "1:103: a was moved on line 1, so it cannot be used after that"),
-            ("fn h(own a: File, x: Option<Int>) -> Bool {{ if let Some(n) = x && n > 1 && eat(a) {{ return true }}; eat(a) }}", "1:104: a was moved on line 1, so it cannot be used after that"),
-            ("fn i(own a: Option<File>, n: Int) -> Bool {{ if let Some(f) = a && n > 1 {{ eat(f) }} else {{ a is None }} }}", "1:91: a was moved on line 1, so it cannot be used after that"),
-            ("fn j(own a: Option<File>, n: Int) -> Bool {{ if n > 1 && let Some(f) = a {{ eat(f) }} else {{ a is None }} }}", "1:91: a was moved on line 1, so it cannot be used after that"),
-            ("fn k(own a: File, x: Option<Int>) {{ while let Some(n) = x && n > 1 {{ let _ = eat(a) }} }}", "1:78: a is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"),
+            ("fn f(own a: File, x: Option<Int>) -> Bool {{ if let Some(n) = x and n > 1 {{ eat(a) }} else {{ eat(a) }} }}", "f: fn(File, Option<Int>) -> Bool"),
+            ("fn g(own a: File, x: Option<Int>) -> Bool {{ if let Some(n) = x and eat(a) && n > 1 {{ true }} else {{ eat(a) }} }}", "1:104: a was moved on line 1, so it cannot be used after that"),
+            ("fn h(own a: File, x: Option<Int>) -> Bool {{ if let Some(n) = x and n > 1 && eat(a) {{ return true }}; eat(a) }}", "1:105: a was moved on line 1, so it cannot be used after that"),
+            ("fn i(own a: Option<File>, n: Int) -> Bool {{ if let Some(f) = a and n > 1 {{ eat(f) }} else {{ a is None }} }}", "1:92: a was moved on line 1, so it cannot be used after that"),
+            ("fn j(own a: Option<File>, n: Int) -> Bool {{ if n > 1 and let Some(f) = a {{ eat(f) }} else {{ a is None }} }}", "1:92: a was moved on line 1, so it cannot be used after that"),
+            ("fn k(own a: File, x: Option<Int>) {{ while let Some(n) = x and n > 1 {{ let _ = eat(a) }} }}", "1:79: a is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"),
         ],
     ])
 }
