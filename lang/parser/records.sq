@@ -5,9 +5,10 @@ use @/define/{COLLECTIONS, STREAM}
 use @/known/TypeInfo
 use @/lookup/{Part, case_of, hints_of}
 use @/notes/{Filled, Note}
-use @/own/collection
+use @/own/{collection, map_types}
+use @/places/ITEM
 use @/tree/{CaseName, Expr, FieldValue}
-use @/types/Ty
+use @/types/{INT, Ty}
 
 /// Those of the fields `def` that are not `given`, if any: `x, y`.
 pub fn left_out<T>(def: List<(Str, T)>, given: List<Str>) -> Option<Str> {
@@ -214,7 +215,37 @@ pub fn Checker.changeable_field(self, base: Expr, field: Str) -> Result<(Ty, Ty)
     Ok((holder, ty))
 }
 
-/// The type of the place that `take` or `replace` (`f`) changes: a `var` or a changeable field.
+/// What `f`, `take` or `replace`, says of what is no place.
+fn no_place(f: Str) -> Str { "{f} changes a variable, a field or an item of a list, like {f}(x.file) or {f}(xs[i])" }
+
+/// The type of the items of a list or Bytes of type `of`, for code that puts another in one's place.
+pub fn Checker.item_to_change(self, of: Ty) -> Result<Ty, Str> {
+    match self.resolve(of) {
+        .List(item) => Ok(item),
+        .Bytes => Ok(.Integer(.U8)),
+        .Str => Err("strings cannot change: build a new one"),
+        .Var(_) => Err("cannot tell what this is a list of: add a type"),
+        ty => Err("cannot assign into a {self.shown(ty)}"),
+    }
+}
+
+/// Fail unless an item, of type `item`, of the list `items` may get another value. What that is, is known by now.
+pub fn Checker.item_may_change(self, items: Expr, item: Ty) -> Result<Nil, Str> {
+    self.list_may_change(items)?
+    self.not_walked(items)?
+    if self.is_affine(item) {
+        if !items.is_place() {
+            return Err("the resources in this list would end with it: put the list in a variable first")
+        }
+        self.not_global_list(items)?
+        self.not_lent_place(match items.place() { Some(place) => Some(place.under(ITEM)), None => None }, "changed")?
+    }
+    Ok(nil)
+}
+
+/// The type of the place that `take` or `replace` (`f`) changes: a `var`, a changeable field or an item of a list.
+/// Whether the list may change is for later (`item_may_change`): the new value could still give it away.
+/// If it is a field, what has it is being changed (`changes_in`) until the caller has checked the new value.
 pub fn Checker.changeable_place(self, f: Str, place: Expr) -> Result<Ty, Str> {
     if let Some(root) = self.global_resource(place) {
         return Err("{root} is a global, which the session keeps: define it again to change what it holds")
@@ -229,16 +260,27 @@ pub fn Checker.changeable_place(self, f: Str, place: Expr) -> Result<Ty, Str> {
             }
             Some(_) => return Err("{f} changes {name}, so define it with var {name} = ..."),
             None if builtin(name) is None => return Err("{name} is not defined"),
-            None => return Err("{f} changes a variable or a field, like {f}(x.file)"),
+            None => return Err(no_place(f)),
         },
         (None, .Field { base, name }) => {
             let (holder, held) = self.changeable_field(base, name)?
+            let _ = self.changes_in(base, holder)
             match self.ruled(holder) {
                 Some(of) if !self.checked_at_end(base.variable()) => return Err(self.unchecked_change(of, base, name)),
                 _ => held,
             }
         }
-        _ => return Err("{f} changes a variable or a field, like {f}(x.file)"),
+        (None, .Index { base, index }) => {
+            let of = self.expr(base)?
+            if map_types(self.resolve(of)) is Some(_) {
+                return Err("{f} changes no value of a Map: m.remove(key) takes one out, and m[key] = new puts one in")
+            }
+            let item = self.item_to_change(of)?
+            self.expect(index, INT, "the index")?
+            self.note_type(place, item)
+            item
+        }
+        _ => return Err(no_place(f)),
     }
     self.not_lent_place(place.place(), "changed")?
     Ok(ty)
