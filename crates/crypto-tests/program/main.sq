@@ -1,0 +1,71 @@
+// Runs lib/crypto for the tests in ../tests:
+//
+//     program NAME CASE...
+//
+// prints a line for each case of the cipher or curve NAME: what comes of it, in
+// hexadecimal, or `none`. In a case, `-` stands for no bytes. For a cipher, the
+// line has what sealing the data gives, and what opening the message does.
+//
+//     program speed NAME ROUNDS
+//
+// uses it that often on 16 KiB of data, or on a pair of keys.
+use crypto/{AesGcm, ChaCha20Poly1305, p256_public_key, p256_shared, x25519_public_key, x25519_shared}
+
+record Message { nonce: Bytes, extra: Bytes, data: Bytes, sealed: Bytes }
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    if args[1] == "speed" {
+        return repeat(args[2], args[3].parse_int()?)
+    }
+    for line in args.iter().skip(2) {
+        let fields = line.split(" ").iter().map(from_hex).to_list()
+        print(match args[1] {
+            "x25519" => shown(x25519_shared(secret(fields[0]), public: fields[1])),
+            "p256" => shown(p256_shared(secret(fields[0]), public: fields[1])),
+            name => answers(name, secret(fields[0]), Message { nonce: fields[1], extra: fields[2], data: fields[3], sealed: fields[4] }),
+        })
+    }
+    Ok(nil)
+}
+
+fn answers(cipher: Str, key: Secret<Bytes>, message: Message) -> Str {
+    let Message { nonce, extra, data, sealed } = message
+    if cipher == "aes-gcm" {
+        let aes = AesGcm(key)
+        "{aes.seal(nonce, extra, secret(data)).hex()} {shown(aes.open(nonce, extra, sealed))}"
+    } else {
+        let chacha = ChaCha20Poly1305(key)
+        "{chacha.seal(nonce, extra, secret(data)).hex()} {shown(chacha.open(nonce, extra, sealed))}"
+    }
+}
+
+fn repeat(name: Str, rounds: Int) -> Result<Nil, Str> {
+    let key = secret(bytes([7].repeat(32)))
+    let data = secret(bytes(16 * 1024))
+    let nonce = bytes(12)
+    for _ in 0..rounds {
+        let size = match name {
+            "x25519" => x25519_shared(key, public: x25519_public_key(key)).ok_or("no key")?.len(),
+            "p256" => p256_shared(key, public: p256_public_key(key).ok_or("no key")?).ok_or("no key")?.len(),
+            "aes-gcm" => AesGcm(key).seal(nonce, extra: bytes(0), data).len(),
+            _ => ChaCha20Poly1305(key).seal(nonce, extra: bytes(0), data).len(),
+        }
+        assert(size > 0, "it makes something")
+    }
+    Ok(nil)
+}
+
+fn shown(found: Option<Secret<Bytes>>) -> Str {
+    match found {
+        Some(one) => if one.len() == 0 { "-" } else { one.reveal().hex() },
+        None => "none",
+    }
+}
+
+fn from_hex(text: Str) -> Bytes {
+    let digit = fn(at: Int) {
+        let c = text.byte_at(at)
+        if c <= '9' { c - '0' } else { c - 'a' + 10 }
+    }
+    bytes((0..text.byte_len() / 2).iter().map(fn(i) { digit(2 * i) << 4 | digit(2 * i + 1) }).to_list())
+}

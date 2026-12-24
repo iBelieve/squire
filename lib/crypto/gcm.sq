@@ -1,6 +1,6 @@
 // AES-GCM, from NIST's SP 800-38D: AES makes a stream that data is mixed with,
 // and GHASH the tag.
-use @/aes/{Aes, STEP}
+use @/aes/{Aes, Eight, STEP, four_times}
 use @/hex/unhex
 use @/sealed/{NONCE, TAG, is_same, padded}
 
@@ -15,9 +15,10 @@ pub fn AesGcm.new(key: Secret<Bytes>) -> AesGcm
     requires key.len() == 16 || key.len() == 32
 {
     let cipher = Aes(key)
-    let zeros = cipher.encrypted([secret(0)].repeat(STEP / 8))
+    let zero: Secret<U64> = secret(0)
+    let zeros = cipher.encrypted(four_times(low: zero, high: zero))
     // The hash has the first byte highest.
-    AesGcm { cipher, hash: Factor(Element { high: swapped(zeros[0]), low: swapped(zeros[1]) }) }
+    AesGcm { cipher, hash: Factor(Element { high: swapped(zeros.a), low: swapped(zeros.b) }) }
 }
 
 /// `data`, encrypted, and its tag.
@@ -52,19 +53,30 @@ fn AesGcm.mixed(self, nonce: Bytes, data: Secret<Bytes>) -> (Secret<Bytes>, Secr
     let size = TAG + data.len()
     let steps = (size + STEP - 1) / STEP
     var out = secret(bytes(TAG)) + data + bytes(steps * STEP - size)
-    let start = nonce.u64_le(0)
-    let end = u64(nonce.u32_le(8))
+    let start = secret(nonce.u64_le(0))
+    // Each block is the nonce and its number, from 1 on.
+    let numbered = fn(i: Int) { secret(u64(nonce.u32_le(8)) | swapped_32(u32(i)) << 32) }
     for i in 0..steps {
-        // Each block is the nonce and its number, from 1 on.
-        var words: List<Secret<U64>> = []
-        for block in 1..5 {
-            words.push(secret(start))
-            words.push(secret(end | swapped_32(u32(4 * i + block)) << 32))
-        }
-        for (k, word) in self.cipher.encrypted(words).iter().enumerate() {
-            let at = i * STEP + 8 * k
-            out.set_le(at, out.u64_le(at) ^ word)
-        }
+        let n = 4 * i
+        let stream = self.cipher.encrypted(Eight {
+            a: start,
+            b: numbered(n + 1),
+            c: start,
+            d: numbered(n + 2),
+            e: start,
+            f: numbered(n + 3),
+            g: start,
+            h: numbered(n + 4),
+        })
+        let at = i * STEP
+        out.set_le(at + 0, out.u64_le(at + 0) ^ stream.a)
+        out.set_le(at + 8, out.u64_le(at + 8) ^ stream.b)
+        out.set_le(at + 16, out.u64_le(at + 16) ^ stream.c)
+        out.set_le(at + 24, out.u64_le(at + 24) ^ stream.d)
+        out.set_le(at + 32, out.u64_le(at + 32) ^ stream.e)
+        out.set_le(at + 40, out.u64_le(at + 40) ^ stream.f)
+        out.set_le(at + 48, out.u64_le(at + 48) ^ stream.g)
+        out.set_le(at + 56, out.u64_le(at + 56) ^ stream.h)
     }
     (out.slice(start: 0, end: TAG), out.slice(start: TAG, end: size))
 }

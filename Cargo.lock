@@ -2061,6 +2061,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "squire-crypto-tests"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "lang",
+ "squire-engine",
+ "wasmtime",
+]
+
+[[package]]
 name = "squire-engine"
 version = "0.1.0"
 dependencies = [

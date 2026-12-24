@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "kernel",
     "crates/compose",
+    "crates/crypto-tests",
     "crates/engine",
     "crates/link",
     "crates/optional",
