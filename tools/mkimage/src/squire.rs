@@ -310,6 +310,7 @@ mod tests {
             "system/shell",
             "system/store",
             "system/disks",
+            "system/fat",
             "apps/hello.sq",
             "apps/beat.sq",
             "apps/spinner.sq",

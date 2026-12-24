@@ -25,3 +25,37 @@ interface block-device {
   /// Make every write so far durable.
   flush: func() -> result<_, string>;
 }
+
+/// The partitions of the disk but Squire's own, for the components that know
+/// other file systems. Whoever holds this can read and change all that other
+/// systems keep on the disk.
+interface partitions {
+  record partition {
+    /// Its place in the disk's table, from 1, by which it is called.
+    number: u32,
+    /// Its size, in sectors of 512 bytes.
+    sectors: u64,
+    /// What the table says it is for: a GUID in lowercase, or in a table of
+    /// the older kind (MBR) a number, such as "0x0c".
+    kind: string,
+    /// The name the table has for it; "" if it has none.
+    name: string,
+  }
+
+  /// Those there are, as the disk's table has them now.
+  %list: func() -> result<list<partition>, string>;
+
+  /// Whether the disk refuses writes.
+  read-only: func() -> result<bool, string>;
+
+  /// `count` sectors from sector `sector` of the partition `number`: 1 to
+  /// 128 (64 KiB).
+  read: func(number: u32, sector: u64, count: u32) -> result<list<u8>, string>;
+
+  /// Write `data`, whole sectors (at most 128), at sector `sector` of the
+  /// partition `number`. It may sit in the disk's cache until `flush`.
+  write: func(number: u32, sector: u64, data: list<u8>) -> result<_, string>;
+
+  /// Make every write so far durable.
+  flush: func() -> result<_, string>;
+}

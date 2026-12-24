@@ -11,6 +11,7 @@ start terminal {
     give Launcher
     give Power
     give Zones
+    give Volumes
 
     allow "example.com"
     allow "*.example.com"
@@ -28,6 +29,7 @@ start ssh {
     give Launcher
     give Power
     give Zones
+    give Volumes
 
     allow "example.com"
     allow "*.example.com"

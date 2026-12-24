@@ -1,12 +1,16 @@
-description: "Files, versions, labels and zones, in an ext4 file system on the disk"
+description: "Files, versions, labels and zones, in an ext4 file system on the disk, and the disk's other volumes"
 
 // The store is the only component that reads and writes files on the disk.
 // It gets Squire's partition from disks (system/disks), which gets the whole
-// disk from the block driver.
-provide Files
+// disk from the block driver. (The interface Files needs no line here: it has
+// only the types of what Zones and Volumes give out.)
 
 // The folders everything is in: with them, a component reaches every file.
 provide Zones { restricted: true }
+
+// The file systems of other kinds on the rest of the disk: fat (system/fat)
+// serves the FAT ones.
+provide Volumes { restricted: true }
 
 // The kernel keeps the code it compiles here, sealed with a key the store
 // never sees, so a reboot skips compiling what was compiled before.

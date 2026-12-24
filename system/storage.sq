@@ -208,6 +208,42 @@ interface Zones {
     fn app(name: Str) -> Result<Folder, Str>
 }
 
+/// The volumes: file systems of other kinds than the store's own, on the
+/// partitions of a disk that are not Squire's, such as one with FAT that other
+/// computers read. Each component that knows a kind of file system provides
+/// those of that kind. Their files have no versions, no labels but "private",
+/// and are gone once they are removed.
+///
+/// Whoever holds this holds all that is on them, so the graph gives it only to
+/// trusted components, like `Zones`.
+interface Volumes {
+    record VolumeInfo {
+        /// What it is called, the same for as long as the disk's partitions
+        /// are: "fat2", for the second partition.
+        id: Str,
+        /// The name that its users gave it; "" if none did.
+        name: Str,
+        /// Its size in bytes.
+        size: U64,
+        state: VolumeState,
+    }
+
+    /// What can be done with a volume.
+    enum VolumeState {
+        Ready,
+        /// It can only be read.
+        ReadOnly { why: Str },
+        /// It says that it is of this kind, and it cannot be read.
+        Unreadable { why: Str },
+    }
+
+    /// Those that are there now.
+    fn list() -> Result<List<VolumeInfo>, Str>
+
+    /// The folder everything on the volume `id` is in.
+    fn open(id: Str) -> Result<Folder, Str>
+}
+
 /// Compiled components, kept across reboots. The kernel links its compile
 /// cache to this (init's `keep-compiled`); the kernel signs what it puts here
 /// and checks what it gets back, so the store and the block driver can lose

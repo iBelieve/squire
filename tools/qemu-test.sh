@@ -66,7 +66,7 @@
 # system_powerdown), and the kernel powers off as soon as the code it
 # has compiled is on disk. It also powers off on
 # panic, and by itself after `test-exit-after` seconds, which is only a
-# limit. After QEMU powers off, e2fsck checks the disk (and, with
+# limit. After QEMU powers off, e2fsck and fsck.fat check the disk (and, with
 # SQUIRE_TEST_MOUNT=1 and sudo, Linux mounts the shell machine's and checks
 # the saved file's blob).
 #
@@ -442,6 +442,32 @@ shell_typist() {
     printf 'cd ..\r'
     wait_for_line "cd: this is the top of the zone" || return 0
     printf 'zone user\r'
+    # The FAT volume on the disk: a file from mtools, and the large file,
+    # copied there and back, which still has its hash.
+    printf 'volumes\r'
+    wait_for_match "^fat2: +STICK +[0-9]+ bytes\$" || return 0
+    printf 'cat fat2:from-host.txt\r'
+    wait_for_line "hello from mtools" || return 0
+    printf 'mkdir "fat2:A long name"\r'
+    printf 'cp numbers.txt "fat2:A long name/"\r'
+    wait_for_line "copied to numbers.txt" || return 0
+    printf 'cd "fat2:A long name"\r'
+    printf 'write note.txt from Squire\r'
+    wait_for_line "saved note.txt" || return 0
+    printf 'ls\r'
+    wait_for_match "^20[0-9: -]{14}  note\\.txt +11 bytes\$" || return 0
+    printf 'cp numbers.txt user:back.txt\r'
+    wait_for_line "saved user:back.txt version 1" || return 0
+    printf 'zone user\r'
+    printf 'cp apps fat2:\r'
+    wait_for_line "copied 2 files to fat2:apps" || return 0
+    printf 'cp "fat2:A long name" fat2:apps/\r'
+    wait_for_line "copied 2 files to A long name" || return 0
+    printf 'mv "fat2:apps/A long name" moved\r'
+    printf 'cat moved/note.txt\r'
+    wait_for_line "from Squire" || return 0
+    printf 'versions back.txt\r'
+    wait_for_match "^v1 +20[0-9: -]{14} +$large_size bytes  $large_hash\$" 2 || return 0
     # Ctrl-C cancels the line, and uptime counts hours, minutes and seconds.
     printf 'cancelled\x03uptime\r'
     wait_for_match "^up 0:[0-9]{2}:[0-9]{2}\$" || return 0
@@ -576,11 +602,56 @@ boot() {
 # Where Squire's partition starts on a disk that tools/build-image.sh made.
 partition_at=$((1 << 20))
 
+# Where the tool $1 is, from the package $2.
+disk_tool() {
+    PATH="$PATH:/sbin:/usr/sbin:/opt/homebrew/opt/$2/sbin:/usr/local/opt/$2/sbin" command -v "$1" ||
+        fail "$1 is needed to make and check the disk (install $2)"
+}
+
+# The size of the FAT volume that add_volume makes: small, for FAT16.
+volume_mib=16
+
+# Give $disk a second partition, with a FAT volume called STICK that has a
+# file on it. It comes after all else on the disk.
+add_volume() {
+    local sfdisk mkfs volume="$log.fat"
+    sfdisk=$(disk_tool sfdisk util-linux)
+    mkfs=$(disk_tool mkfs.fat dosfstools)
+    volume_at=$(wc -c <"$disk")
+    # One MiB more than the volume, for the end of the partition table, which
+    # moves there.
+    truncate -s "$((volume_at + (volume_mib + 1) * (1 << 20)))" "$disk"
+    "$sfdisk" --quiet --relocate gpt-bak-std "$disk"
+    echo "start=$((volume_at / 512)), size=$((volume_mib * 2048)), type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7" |
+        "$sfdisk" --quiet --append "$disk"
+    rm -f "$volume"
+    truncate -s "${volume_mib}M" "$volume"
+    "$mkfs" -n STICK "$volume" >/dev/null
+    echo "hello from mtools" | mcopy -i "$volume" - ::from-host.txt
+    dd if="$volume" of="$disk" bs=1048576 seek="$((volume_at >> 20))" conv=notrunc status=none
+    rm -f "$volume"
+}
+
+# The FAT volume on $disk is in order, and has what the shell saved on it.
+check_volume() {
+    local fsck volume="$log.fat"
+    fsck=$(disk_tool fsck.fat dosfstools)
+    dd if="$disk" of="$volume" bs=1048576 skip="$((volume_at >> 20))" count="$volume_mib" status=none
+    "$fsck" -n "$volume" >"$log.fsck" 2>&1 || {
+        sed 's/^/  ! /' "$log.fsck"
+        fail "fsck.fat found the volume damaged"
+    }
+    mcopy -i "$volume" "::A long name/numbers.txt" - | cmp - "$large" ||
+        fail "mtools read another numbers.txt than the shell copied to the volume"
+    [[ "$(mcopy -i "$volume" "::A long name/note.txt" -)" == "from Squire" ]] ||
+        fail "mtools did not find the shell's note.txt on the volume"
+    rm -f "$log.fsck" "$volume"
+}
+
 # The disk is whole after QEMU powers off: e2fsck finds nothing to fix.
 check_disk() {
     local e2fsck copy
-    e2fsck=$(PATH="$PATH:/sbin:/usr/sbin:/opt/homebrew/opt/e2fsprogs/sbin:/usr/local/opt/e2fsprogs/sbin" command -v e2fsck) ||
-        fail "e2fsck is needed to check the disk (install e2fsprogs)"
+    e2fsck=$(disk_tool e2fsck e2fsprogs)
     # The power can go off in the middle of a change (the compile cache
     # saves in the background), leaving it in the journal: on a copy,
     # e2fsck recovers the journal first, as Linux would on mount, and then
@@ -621,7 +692,7 @@ expected_boot=(
     "wasm: virtio-blk ("
     # The block driver, written in Squire, sets its device up as it starts,
     # as the entropy driver below does.
-    "[virtio-blk] virtio-blk driver ready: 258 MiB"
+    "[virtio-blk] virtio-blk driver ready: 275 MiB"
     "[init] started virtio-blk (restarts if it traps): console <- kernel, device <- kernel virtio-blk"
     # What finds Squire's partition on the disk, for the store.
     "wasm: disks ("
@@ -1045,6 +1116,7 @@ first_boot() {
     fi
     disk="$target_dir/squire/test-disk-$machine.img"
     cp "${boot_image%.img}-fresh-disk.img" "$disk"
+    add_volume
     boot "test-exit-after=$seconds $options-- $graphs" "${machine}_typist" \
         -device virtio-rng-device -device virtio-rng-device -device virtio-rng-device \
         -netdev "user,id=testnet$testnet" -device "virtio-net-device,netdev=testnet"
@@ -1069,6 +1141,7 @@ first_boot() {
 shell_machine() {
     local app size waited shell_line mnt copy newest blob ts_lines rest want name
     first_boot shell "$shell_graphs" "${expected_shell[@]}"
+    check_volume
     check_compiled "" "pong ts-hello+wasi ts-greet+wasi hello spinner fib"
     check_failures "wasm: pl011 trapped: wasm trap: wasm \`unreachable\` instruction executed"
     # The TypeScript apps were only composed, so only the compositions were
@@ -1357,7 +1430,7 @@ rm -rf "$results"
 
 cat <<'PASS'
 PASS: on four machines at once, the kernel booted, with init and the services precompiled in the boot image.
-- shell: two TypeScript apps shared one engine; the shell ran commands, Squire code, and programs from the disk, and carried on after its serial driver trapped; e2fsck found the disk whole, and a second boot compiled nothing and found the saved file.
+- shell: two TypeScript apps shared one engine; the shell ran commands, Squire code, and programs from the disk, and carried on after its serial driver trapped; it copied files to a FAT volume and back; e2fsck, fsck.fat and mtools found the disk whole, and a second boot compiled nothing and found the saved file.
 - demos: ping called pong over both kinds of link, and two endless spinners made progress while the shell answered.
 - tests: a rogue driver was refused, a page came over TLS, GC programs ran, a service took calls while others waited, OpenSSH logged in and ran programs, and traps in Winch's and Cranelift's code reached Wasmtime.
 - bare: with no network card and no disk, the shell started, said what was missing, restarted the machine and powered it off.

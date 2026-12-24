@@ -1,0 +1,335 @@
+// The FAT volumes: SD cards, USB sticks and what computers start from have
+// this file system, so its files are shared with other systems.
+//
+// It gets the partitions of the disk that are not Squire's (system/disks),
+// and serves those with FAT on them (lib/fat) as volumes, whose folders and
+// files are like the store's (system/storage.sq), but for what FAT cannot
+// keep: no versions, no files that come back once they were removed, and
+// nothing that changes in place.
+//
+// Each change is on the disk when its function returns, so a volume has
+// nothing to close.
+use squire:block/Partitions
+use squire:clock/WallClock
+use @/volumes/{Mounted, Place, is_for_fat, mount}
+use @/files/{read_whole, save_all, save_stream, streamed}
+use fat/Entry as FatEntry
+
+/// The volumes that could be read, by partition.
+var mounted: Map<Int, Mounted> = Map()
+
+/// The volume on the partition `number`.
+fn volume(number: Int) -> Result<Mounted, Str> {
+    if let Some(found) = mounted.get(number) {
+        return Ok(found)
+    }
+    let found = mount(number)?
+    mounted.insert(number, found)
+    Ok(found)
+}
+
+/// The volume that `place` is on, to change it.
+fn to_change(place: Place) -> Result<Mounted, Str> {
+    let found = volume(place.number)?
+    if let Some(why) = found.read_only {
+        return Err("{place.volume()} can only be read: {why}")
+    }
+    found.volume.set_time(int(WallClock.now()))
+    Ok(found)
+}
+
+provide squire:storage/Volumes {
+    fn list() -> Result<List<VolumeInfo>, Str> {
+        var all = []
+        for one in Partitions.list()? {
+            if is_for_fat(one.kind) {
+                let (name, state) = match volume(int(one.number)) {
+                    Ok(found) => (found.name, match found.read_only {
+                        None => VolumeState.Ready,
+                        Some(why) => VolumeState.ReadOnly { why },
+                    }),
+                    Err(why) => (one.name, VolumeState.Unreadable { why }),
+                }
+                all.push(VolumeInfo { id: "fat{one.number}", name, size: one.sectors * 512, state })
+            }
+        }
+        Ok(all)
+    }
+
+    fn open(id: Str) -> Result<Folder, Str> {
+        for one in Partitions.list()? {
+            if is_for_fat(one.kind) && id == "fat{one.number}" {
+                let _ = volume(int(one.number))?
+                return Ok(Folder { place: Place { number: int(one.number), path: "" } })
+            }
+        }
+        Err("there is no volume {id}")
+    }
+}
+
+/// `entry`, as a folder lists it.
+fn listed(entry: FatEntry) -> Entry {
+    Entry {
+        name: entry.name,
+        modified: if entry.modified > 0 { Some(u64(entry.modified)) } else { None },
+        file: if entry.kind == .Folder { None } else { Some(FileInfo { size: u64(entry.size), version: 0, unversioned: false }) },
+    }
+}
+
+provide squire:storage/Files {
+    resource Folder { place: Place }
+
+    fn Folder.name(self) -> Result<Str, Str> { Ok(self.place.name()) }
+
+    fn Folder.entries(self) -> Result<List<Entry>, Str> {
+        let on = volume(self.place.number)?.volume
+        let entries = on.list(self.place.folder(on)?)?.sort_by(fn(entry) { entry.name })
+        Ok(entries.iter().map(fn(entry) { listed(entry) }).to_list())
+    }
+
+    fn Folder.open_folder(self, path: Str) -> Result<Folder, Str> {
+        let place = self.place.join(path)?
+        let _ = place.folder(volume(place.number)?.volume)?
+        Ok(Folder { place })
+    }
+
+    fn Folder.create_folder(self, path: Str) -> Result<Folder, Str> {
+        let place = self.place.join(path)?
+        to_change(place)?.volume.create_folder(place.path)?
+        Ok(Folder { place })
+    }
+
+    fn Folder.open_file(self, path: Str, create: Bool) -> Result<File, Str> {
+        let place = self.place.join(path)?
+        if create && volume(place.number)?.volume.find(place.path)? is None {
+            to_change(place)?.volume.save(place.path, bytes(0))?
+        }
+        let _ = place.file(volume(place.number)?.volume)?
+        Ok(File { place })
+    }
+
+    fn Folder.open_unversioned(self, _path: Str, _create: Bool) -> Result<UnversionedFile, Str> {
+        Err("{self.place.volume()} has no files that change in place")
+    }
+
+    fn Folder.remove(self, path: Str) -> Result<Nil, Str> {
+        let place = self.place.join(path)?
+        to_change(place)?.volume.remove(place.path)
+    }
+
+    fn Folder.rename(self, old_path: Str, new_path: Str, replace: Bool) -> Result<Nil, Str> {
+        let from = self.place.join(old_path)?
+        let to = self.place.join(new_path)?
+        to_change(from)?.volume.rename(path: from.path, new_path: to.path, replace)
+    }
+
+    fn Folder.save(self, path: Str, own data: Stream<Bytes, Str>) -> Result<U32, Str> {
+        let place = self.place.join(path)?
+        (await save_stream(to_change(place)?.volume, place, data))?
+        Ok(0)
+    }
+
+    fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str> {
+        let from = self.place.join(path)?
+        let to = self.place.join(copy_path)?
+        let on = to_change(to)?.volume
+        let file = from.file(on)?
+        if on.find(to.path)? == Some(file) {
+            return Err("a file cannot be copied to itself")
+        }
+        (await save_stream(on, to, streamed(on, from, file)))?
+        Ok(0)
+    }
+
+    fn Folder.deleted(self) -> Result<List<Deleted>, Str> { Ok([]) }
+
+    fn Folder.restore(self, _path: Str) -> Result<File, Str> {
+        Err("{self.place.volume()} does not keep what was deleted")
+    }
+
+    resource File { place: Place }
+
+    fn File.name(self) -> Result<Str, Str> { Ok(self.place.name()) }
+
+    fn File.read(self) -> Result<Stream<Bytes, Str>, Str> {
+        let on = volume(self.place.number)?.volume
+        Ok(streamed(on, self.place, self.place.file(on)?))
+    }
+
+    fn File.read_all(self) -> Result<Bytes, Str> {
+        let on = volume(self.place.number)?.volume
+        read_whole(on, self.place.file(on)?)
+    }
+
+    fn File.write(self, own data: Stream<Bytes, Str>) -> Result<U32, Str> {
+        (await save_stream(to_change(self.place)?.volume, self.place, data))?
+        Ok(0)
+    }
+
+    fn File.write_all(self, data: Bytes) -> Result<U32, Str> {
+        save_all(to_change(self.place)?.volume, self.place, data)?
+        Ok(0)
+    }
+
+    fn File.history(self) -> Result<Option<History>, Str> { Ok(None) }
+
+    /// What is on such a volume came from the user, or from who knows where.
+    fn File.labels(self) -> Result<List<Str>, Str> { Ok(["private"]) }
+
+    // Nothing makes these two: FAT has neither.
+
+    resource History { none: Nil }
+
+    fn History.versions(self) -> Result<List<Version>, Str> { Ok([]) }
+
+    fn History.read(self, number: U32) -> Result<Stream<Bytes, Str>, Str> { Err("the file has no version {number}") }
+
+    fn History.revert(self, number: U32) -> Result<U32, Str> { Err("the file has no version {number}") }
+
+    resource UnversionedFile { none: Nil }
+
+    fn UnversionedFile.size(self) -> Result<U64, Str> { Ok(0) }
+
+    fn UnversionedFile.read(self, _offset: U64, _count: U32) -> Result<Bytes, Str> { Ok(bytes(0)) }
+
+    fn UnversionedFile.write(self, _offset: U64, _data: Bytes) -> Result<Nil, Str> { not_here() }
+
+    fn UnversionedFile.set_size(self, _size: U64) -> Result<Nil, Str> { not_here() }
+
+    fn UnversionedFile.flush(self) -> Result<Nil, Str> { not_here() }
+}
+
+fn not_here() -> Result<Nil, Str> { Err("FAT has no files that change in place") }
+
+fake WallClock {
+    fn now() -> U64 { 1_800_000_000 }
+}
+
+fn stick() -> Result<Folder, Str> { Volumes.open("fat2") }
+
+fn sent(own parts: List<Str>) -> Stream<Bytes, Str> {
+    for part in parts {
+        if part == "broken" { Err("it broke off")? }
+        yield bytes(part)
+    }
+}
+
+/// All of `data`.
+fn whole(own data: Stream<Bytes, Str>) -> Result<Bytes, Str> {
+    var all = bytes(0)
+    for await part? in data { all.push_bytes(part) }
+    Ok(all)
+}
+
+fn names(folder: Folder) -> Result<List<Str>, Str> {
+    Ok(folder.entries()?.iter().map(fn(entry) { entry.name }).to_list())
+}
+
+test "the partitions that could have FAT are listed" {
+    let volumes = Volumes.list()?
+    assert_eq(volumes.iter().map(fn(one) { (one.id, one.name) }).to_list(), [("fat2", "STICK"), ("fat3", "")])
+    assert_eq(volumes[0].state, .Ready)
+    assert(volumes[1].state is .Unreadable { .. }, "there is nothing on it")
+    assert_eq(volumes[0].size, 407 * 512)
+    for id in ["fat5", "fat3", "fat02", "store", ""] {
+        assert(Volumes.open(id) is Err(_), id)
+    }
+}
+
+test "a disk that refuses writes can be read" {
+    Partitions.refuse()
+    assert_eq(Volumes.list()?[0].state, .ReadOnly { why: "the disk refuses writes" })
+    let top = stick()?
+    assert_eq(names(top)?, [])
+    assert_eq(top.remove("a"), Err("fat2 can only be read: the disk refuses writes"))
+    assert(top.open_file("a", create: true) is Err(_), "it made a file")
+}
+
+test "a volume that was not closed can be read" {
+    var first = Partitions.formatted(0)
+    first[37] = 1
+    Partitions.write(u32(2), u64(0), first)?
+    assert(Volumes.list()?[0].state is .ReadOnly { .. }, "it has to be checked first")
+    assert_eq(names(stick()?)?, [])
+}
+
+test "files and folders are kept" {
+    let top = stick()?
+    let docs = top.create_folder("docs")?
+    assert_eq((top.name()?, docs.name()?), ("fat2", "docs"))
+    let note = docs.open_file("note.txt", create: true)?
+    assert_eq((note.name()?, note.read_all()?), ("note.txt", bytes("")))
+    assert_eq(note.write_all(bytes("hello"))?, 0)
+    assert_eq(docs.entries()?, [Entry {
+        name: "note.txt", modified: Some(1_800_000_000), file: Some(FileInfo { size: 5, version: 0, unversioned: false }),
+    }])
+    assert_eq(top.entries()?[0].file, None)
+    assert_eq(top.open_folder("docs")?.open_file("note.txt", create: false)?.read_all()?, bytes("hello"))
+    assert(top.open_folder("docs/note.txt") is Err(_), "it is a file")
+    assert(top.open_folder("none") is Err(_), "there is no such folder")
+    assert(top.open_file("docs", create: false) is Err(_), "it is a folder")
+    assert(top.open_file("docs/none", create: false) is Err(_), "there is no such file")
+    assert(docs.open_folder("..") is Err(_), "it is not in it")
+}
+
+test "files are moved and removed" {
+    let top = stick()?
+    drop(top.create_folder("docs")?)
+    let _ = (await top.save("a", sent(["one"])))?
+    let _ = (await top.save("b", sent(["two"])))?
+    top.rename(old_path: "a", new_path: "docs/a", replace: false)?
+    top.rename(old_path: "docs/a", new_path: "c", replace: true)?
+    assert(top.rename(old_path: "b", new_path: "c", replace: false) is Err(_), "there is a file")
+    top.rename(old_path: "b", new_path: "c", replace: true)?
+    assert_eq(top.open_file("c", create: false)?.read_all()?, bytes("two"))
+    top.remove("docs")?
+    assert_eq(names(top)?, ["c"])
+    assert_eq(top.deleted()?, [])
+    assert(top.restore("b") is Err(_), "it is gone")
+}
+
+test "files come and go in parts" {
+    let top = stick()?
+    let long = ["0123456789abcdef"].repeat(5000).join("")
+    assert_eq((await top.save("long", sent([long, "end"])))?, 0)
+    let file = top.open_file("long", create: false)?
+    assert_eq((await whole(file.read()?))?, bytes(long + "end"))
+    assert_eq((await file.write(sent(["short"])))?, 0)
+    assert_eq((await top.copy(path: "long", copy_path: "copy"))?, 0)
+    assert_eq(top.open_file("copy", create: false)?.read_all()?, bytes("short"))
+    assert_eq((await top.copy(path: "copy", copy_path: "COPY")), Err("a file cannot be copied to itself"))
+
+    // One that breaks off changes nothing.
+    assert_eq((await file.write(sent(["new", "broken"]))), Err("it broke off"))
+    assert_eq(file.read_all()?, bytes("short"))
+    drop(top.create_folder("docs")?)
+    assert_eq((await top.save("docs", sent(["new"]))), Err("docs is a folder"))
+    assert(file.write_all(bytes(300_000)) is Err(_), "there is no room for it")
+    assert_eq(file.read_all()?, bytes("short"))
+}
+
+test "a file that changes while it is read is not mixed up" {
+    let top = stick()?
+    let file = top.open_file("long", create: true)?
+    let _ = file.write_all(bytes(100_000))?
+    let reading = file.read()?
+    let _ = file.write_all(bytes(90_000))?
+    assert((await whole(reading)) is Err(_), "it is another file")
+}
+
+test "what FAT cannot do says so" {
+    let top = stick()?
+    let file = top.open_file("a", create: true)?
+    assert(file.history()? is None, "it keeps no versions")
+    assert_eq(file.labels()?, ["private"])
+    assert(top.open_unversioned("a", create: true) is Err(_), "nothing changes in place")
+    let history = History { none: nil }
+    assert_eq(history.versions()?, [])
+    assert(history.read(1) is Err(_), "there is none")
+    assert(history.revert(1) is Err(_), "there is none")
+    let unversioned = UnversionedFile { none: nil }
+    assert_eq((unversioned.size()?, unversioned.read(0, 5)?), (0, bytes("")))
+    assert(unversioned.write(0, bytes("a")) is Err(_), "nothing changes in place")
+    assert(unversioned.set_size(9) is Err(_), "nothing changes in place")
+    assert(unversioned.flush() is Err(_), "nothing changes in place")
+}

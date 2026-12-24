@@ -1,0 +1,83 @@
+// The volumes: file systems of other kinds than Squire's own, such as FAT, on
+// the rest of the disk. Each kind has a component that provides its volumes.
+use @/files/size
+use squire:storage/Zones
+use every squire:storage/Volumes
+use terminal/pad_end
+
+/// `volumes`: a line for each.
+pub fn volumes(args: List<Str>) -> Result<List<Str>, Str> {
+    if args.len() > 0 {
+        return Err("takes nothing: it lists the volumes, and `cd NAME:` goes to one")
+    }
+    var lines = []
+    for provider in Volumes.providers() {
+        match provider.list() {
+            Ok(all) => for one in all { lines.push(volume_line(one)) },
+            Err(why) => lines.push("{provider.provider_name()}: {why}"),
+        }
+    }
+    Ok(if lines.len() == 0 { ["there are no volumes"] } else { lines })
+}
+
+fn volume_line(one: VolumeInfo) -> Str {
+    let state = match one.state {
+        .Ready => "",
+        .ReadOnly { why } => "  read-only: {why}",
+        .Unreadable { why } => "  unreadable: {why}",
+    }
+    "{pad_end("{one.id}:", 8)} {pad_end(one.name, 12)} {size(one.size)}{state}"
+}
+
+/// The top folder of the volume `id`, or of the zone "user" or "system"; None
+/// if there is none of that name.
+pub fn open_top(id: Str) -> Result<Option<Folder>, Str> {
+    if id == "user" {
+        return Ok(Some(Zones.user()?))
+    }
+    if id == "system" {
+        return Ok(Some(Zones.system()?))
+    }
+    for provider in Volumes.providers() {
+        // (One that fails to list its own does not hide the others.)
+        if let Ok(all) = provider.list() {
+            if all.iter().any(fn(one) { one.id == id }) {
+                return Ok(Some(provider.open(id)?))
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Two components with volumes, one of which fails. What is on the stick is
+/// what the fake of the zones has in "fat2".
+fake Volumes {
+    resource Volumes { name: Str }
+
+    fn Volumes.providers() -> List<Volumes> { [Volumes { name: "ext4" }, Volumes { name: "fat" }] }
+
+    fn Volumes.provider_name(self) -> Str { self.name }
+
+    fn Volumes.list(self) -> Result<List<VolumeInfo>, Str> {
+        if self.name == "ext4" {
+            return Err("it stopped")
+        }
+        Ok([
+            VolumeInfo { id: "fat2", name: "STICK", size: 1024, state: .Ready },
+            VolumeInfo { id: "fat3", name: "", size: 512, state: .ReadOnly { why: "locked" } },
+            VolumeInfo { id: "fat4", name: "", size: 512, state: .Unreadable { why: "no FAT" } },
+        ])
+    }
+
+    fn Volumes.open(self, id: Str) -> Result<Folder, Str> { Zones.zone(id) }
+}
+
+test "volumes are listed" {
+    assert_eq(volumes([])?, [
+        "ext4: it stopped",
+        "fat2:    STICK             1024 bytes",
+        "fat3:                       512 bytes  read-only: locked",
+        "fat4:                       512 bytes  unreadable: no FAT",
+    ])
+    assert(volumes(["a"]) is Err(_), "it takes nothing")
+}

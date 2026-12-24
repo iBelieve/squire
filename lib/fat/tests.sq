@@ -212,6 +212,36 @@ fn change_folders(bits: Int) -> Result<Nil, Str> {
     Ok(nil)
 }
 
+test "what is moved can replace what is there" {
+    for bits in [12, 16, 32] {
+        let volume = Volume.open_to_write(formatted(bits))?
+        let room = volume.free_bytes()?
+        volume.create_folder("/docs")?
+        volume.create_folder("/kept")?
+        volume.create_folder("/kept/empty")?
+        volume.save("/docs/five", bytes("five"))?
+        volume.save("/six", bytes("six"))?
+        volume.rename(path: "/six", new_path: "/docs/FIVE", replace: true)?
+        volume.rename(path: "/docs/five", new_path: "/docs/Five", replace: true)?
+        assert_eq((names(volume, "/docs")?, read(volume, "/docs/five")?), (["Five"], Some(bytes("six"))))
+        let refused = [
+            ("/docs", "/kept", "the folder 'kept' is not empty"),
+            ("/docs/five", "/kept", "'kept' is a folder, and only the same can replace it"),
+            ("/kept/empty", "/docs/five", "'five' is a file, and only the same can replace it"),
+        ]
+        for (path, new_path, why) in refused {
+            assert_eq(volume.rename(path, new_path, replace: true), Err(why))
+        }
+        volume.rename(path: "/docs", new_path: "/kept/empty", replace: true)?
+        assert_eq((names(volume, "/")?, names(volume, "/kept/empty")?), (["kept"], ["Five"]))
+        // What was replaced freed its room.
+        for path in ["/kept/empty/five", "/kept/empty", "/kept"] {
+            volume.remove(path)?
+        }
+        assert_eq(volume.free_bytes()?, room)
+    }
+}
+
 test "FAT12's folders are made, grow, move and go" {
     change_folders(12)?
 }

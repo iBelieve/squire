@@ -16,7 +16,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## FAT in Squire (`lib/fat`)
 
-- Use it: nothing in the system does yet. The Pi's boot partition is first, so that Squire can update its own kernel there, then USB sticks. The `disks` component has to let a file system have those partitions: it serves only Squire's.
 - Repair a disk that a crash left out of order, or that was pulled out while something else wrote to it. Squire only reads it then, until another system has checked it.
 - Rename in one step. A crash in the middle of it can leave a file with both names.
 - Change part of a file, or add to its end. Files are written whole now.

@@ -19,6 +19,7 @@ use @/place/Place
 use @/power/{reboot, shutdown}
 use @/repl/Conversation
 use @/services/{fetch, random, todo_list}
+use @/volumes/volumes
 use terminal/{Editor, words}
 
 // The most bytes typed ahead that it keeps while a command runs.
@@ -32,7 +33,7 @@ const CR = u8(0x0d)
 // have restarted.
 const STORAGE_COMMANDS = [
     "ls", "cd", "cat", "write", "cp", "mkdir", "rm", "mv", "deleted", "restore", "versions", "revert", "run", "spawn",
-    "zone", "squire",
+    "zone", "volumes", "squire",
 ]
 
 const HELP = [
@@ -48,13 +49,15 @@ const HELP = [
     "  shutdown          power the machine off",
     "  reboot            start the machine again",
     "  todo [add TEXT | done N]   the to-do list, a service written in Squire",
-    "storage (paths are relative to the folder you are in):",
+    "storage (paths are relative to the folder you are in; \"a b\" is one with a space):",
     "  ls [PATH]         what is in a folder, and when it changed (UTC)",
     "  cd [PATH | ..]    go into a folder, back out of one, or to the zone's top",
     "  zone user|system|app NAME   go to a zone",
+    "  volumes           other file systems on the disk; cd fat2: goes to one, and",
+    "                    cp note.txt fat2:docs/ copies to it (user: is your zone)",
     "  cat FILE          print a file",
     "  write FILE TEXT   save TEXT as FILE's newest version",
-    "  cp FILE COPY      save FILE's newest version as COPY's",
+    "  cp FILE COPY      save FILE's newest version as COPY's, or copy a folder",
     "  mkdir PATH        make a folder",
     "  rm PATH           remove a file or empty folder",
     "  mv PATH NEWPATH   move a file or folder; mv --replace replaces a file there",
@@ -349,7 +352,13 @@ fn Shell.run_line(self, line: Str) -> List<Str> {
             self.repl = None
             lines
         }
-        None => await self.command(words(line)),
+        None => match words(line) {
+            Ok(all) => await self.command(all),
+            Err(why) => {
+                self.has_failed = true
+                [why]
+            }
+        },
     }
 }
 
@@ -404,12 +413,13 @@ fn Shell.storage_lines(self, verb: Str, args: List<Str>) -> Result<List<Str>, St
         "ls" => ls(self.place, args),
         "cd" => nothing(self.place.cd(args)),
         "zone" => nothing(self.place.go_to_zone(args)),
+        "volumes" => volumes(args),
         "cat" => await cat(self.place, args),
         "write" => write_file(self.place, args),
         "cp" => await cp(self.place, args),
         "mkdir" => mkdir(self.place, args),
         "rm" => rm(self.place, args),
-        "mv" => mv(self.place, args),
+        "mv" => await mv(self.place, args),
         "deleted" => deleted(self.place, args),
         "restore" => restore(self.place, args),
         "versions" => versions(self.place, args),

@@ -1,0 +1,6 @@
+// FAT volumes: the partitions of the disk that other systems read too
+// (main.sq).
+package: "squire:fat-volumes@0.1.0"
+
+library disk { path: "../../lib/disk" }
+library fat { path: "../../lib/fat" }

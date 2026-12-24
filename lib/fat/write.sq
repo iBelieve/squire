@@ -276,27 +276,26 @@ pub fn Volume<D>.remove(self, path: Str) -> Result<Nil, Str> {
 }
 
 /// Move the file or folder `path` to `new_path`, where nothing can be,
-/// unless only the case of its letters changes.
-pub fn Volume<D>.rename(self, path: Str, new_path: Str) -> Result<Nil, Str> {
+/// unless only the case of its letters changes, or `replace`: then a file
+/// takes the place of a file there, and a folder that of an empty one. After a
+/// crash it can have both names, but never neither.
+pub fn Volume<D>.rename(self, path: Str, new_path: Str, replace: Bool = false) -> Result<Nil, Str> {
     let from = self.place(path)?
     let entry = from.entry()?
     let to = self.place(new_path)?
     check_name(to.name)?
     let moves = to.folder.cluster != from.folder.cluster
-    if let Some(there) = to.found {
-        if moves || there.last != entry.last {
-            return Err("there is something named '{to.name}' already")
-        }
-    }
-    if entry.kind == .Folder && to.way.contains(entry.cluster) {
-        return Err("a folder cannot move into itself")
-    }
+    let replaced = if !moves && to.found == Some(entry) { None } else { to.found }
+    self.check_move(entry, to, replaced, replace)?
     let slot = self.slots(from.folder)?.slot(entry.last)?
     // Read before anything changes, as it can be damaged.
     let inside = if moves && entry.kind == .Folder { Some(self.slots(entry)?) } else { None }
 
     self.set_in_order(false)?
-    let entered = self.enter(to.folder, to.name, slot, if moves { None } else { Some(entry.last) })
+    let entered = match replaced {
+        Some(there) => self.lead_to(slot, folder: to.folder, there),
+        None => self.enter(to.folder, to.name, slot, if moves { None } else { Some(entry.last) }),
+    }
     if let Err(why) = entered {
         // Nothing has changed, unless the disk failed.
         self.set_in_order(true)?
@@ -306,7 +305,40 @@ pub fn Volume<D>.rename(self, path: Str, new_path: Str) -> Result<Nil, Str> {
         self.put_parent(slots, to.folder)?
     }
     self.leave(folder: from.folder, entry)?
-    self.set_in_order(true)
+    self.set_in_order(true)?
+    match replaced {
+        Some(there) => self.free(there.cluster),
+        None => Ok(nil),
+    }
+}
+
+/// `entry` can go to `to`, and take the place of `replaced` there, if any.
+fn Volume<D>.check_move(self, entry: Entry, to: Place, replaced: Option<Entry>, replace: Bool) -> Result<Nil, Str> {
+    if entry.kind == .Folder && to.way.contains(entry.cluster) {
+        return Err("a folder cannot move into itself")
+    }
+    if replaced is None {
+        return Ok(nil)
+    }
+    if !replace {
+        return Err("there is something named '{to.name}' already")
+    }
+    let there = to.entry()?
+    if entry.kind != there.kind {
+        return Err("'{to.name}' is a {if there.kind == .Folder { "folder" } else { "file" }}, and only the same can replace it")
+    }
+    if there.kind == .Folder && self.list(there)?.len() > 0 {
+        return Err("the folder '{to.name}' is not empty")
+    }
+    Ok(nil)
+}
+
+/// Make `there`, in `folder`, lead to what `slot` does, in one step. It keeps
+/// its name.
+fn Volume<D>.lead_to(self, slot: Slot, folder: Entry, there: Entry) -> Result<Nil, Str> {
+    let slots = self.slots(folder)?
+    let old = slots.slot(there.last)?
+    self.put_slots(slots, there.last, Slot { name: old.name, small: old.small, ..slot }.to_bytes())
 }
 
 /// Say in the folder with `slots` that it is in `folder` now.
