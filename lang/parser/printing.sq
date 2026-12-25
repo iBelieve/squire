@@ -201,8 +201,12 @@ fn Compiler.write(self, ty: Ty) -> Result<Int, Str> {
                 Ok(nil)
             }
             .Iter { .. } => Err("an Iter cannot print"),
-            .Writer => {
-                gen.put("Writer")
+            .Writer | .Started => {
+                gen.put(if ty is .Writer { "Writer" } else { "Task" })
+                Ok(nil)
+            }
+            .Lent(inner) => {
+                gen.emit_all([.LocalGet(0), .Call(self.write(inner)?)])
                 Ok(nil)
             }
             .Fn { .. } => {

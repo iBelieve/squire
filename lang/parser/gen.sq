@@ -5,6 +5,7 @@
 // a block's value is its last statement's. Control flow is structured: `if`, loops and
 // `match` are blocks, and `break`, `continue` and `return` branch out of them.
 use @/compiler/Compiler
+use @/concrete/lent
 use @/ops/{END, I32_ADD, I32_GE_U, Op, UNREACHABLE, Val, function_code}
 use @/sites/Suspending
 use @/structs/{EXTEND, EXTEND_U, WRAP, packed}
@@ -89,7 +90,7 @@ pub record Consumer {
     is_boxed: Bool,
     item: Ty,
     body: List<Stmt>,
-    /// Whether the loop is only lent its items.
+    /// Whether the loop is only lent its items: it has a loan of each, if their type says so.
     is_lent: Bool,
     /// The label after the loop (`break`), and how many frames were open inside the loop's
     /// own.
@@ -174,6 +175,9 @@ pub record LeftOut {
 pub class Matching {
     /// Whether the names that it binds are lent what they name.
     var lending: Bool,
+    /// Whether what gets names is lent by a function: the names lend it on, and it ends with
+    /// their scope.
+    var is_loan: Bool,
     /// Whether it is a `let`'s, whose boxed names have boxes from when the block started.
     var unpacking: Bool,
     /// If it matches, and does not lend, these drop.
@@ -248,7 +252,7 @@ pub fn Gen.new(c: Compiler, name: Str, copy: For, params: List<Val>, ret: Ty) ->
         expansions: [],
         inlined: 0,
         handed_on: None,
-        matching: Matching { lending: false, unpacking: false, left_out: [], named: None },
+        matching: Matching { lending: false, is_loan: false, unpacking: false, left_out: [], named: None },
         suspending: Suspending.new(c),
         inlining: Inlining { names: [], left: None, used: [], free: [] },
     }
@@ -271,8 +275,15 @@ pub fn Gen.define(self, index: Int) -> Result<Nil, Str> {
 /// The type of a value here: concrete, as this copy of the function has it.
 pub fn Gen.concrete(self, ty: Ty) -> Ty { ty.concrete(self.context.copy.types, effs: self.context.copy.effs) }
 
-/// The type of what an expression gives.
-pub fn Gen.ty(self, expr: Expr) -> Ty { self.concrete(expr.note.ty.unwrap_or(Ty.Nil)) }
+/// The type of what an expression gives, for code that only uses that.
+pub fn Gen.ty(self, expr: Expr) -> Ty { self.concrete(expr.note.ty.unwrap_or(Ty.Nil)).unlent() }
+
+/// The type of what an expression gives, for code that keeps or drops that: it says whether
+/// it is lent.
+pub fn Gen.kept_type(self, expr: Expr) -> Ty {
+    let ty = self.concrete(expr.note.ty.unwrap_or(Ty.Nil))
+    if expr.note.is_lent && self.c.checker.is_affine(ty) { lent(ty) } else { ty }
+}
 
 pub fn Gen.val(self, ty: Ty) -> Val { self.c.shapes.val(ty) }
 

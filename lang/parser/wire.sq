@@ -599,6 +599,10 @@ fn Writer.ty(self, ty: Type) {
             self.put(2)
             self.types(parts)
         }
+        .Lent(one) => {
+            self.put(4)
+            self.ty(one)
+        }
     }
 }
 
@@ -720,6 +724,10 @@ pub fn Writer.expr(self, expr: Expr) {
         .Await(value) => {
             self.put(11)
             self.expr(value)
+        }
+        .Start(call) => {
+            self.put(32)
+            self.expr(call)
         }
         .Binary { op, left, right } => {
             self.put(12)

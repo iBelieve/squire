@@ -4,6 +4,7 @@ use @/checker/Checker
 use @/define/STREAM
 use @/effects/Why
 use @/lexer/Pos
+use @/loans/mark_last
 use @/own/collection
 use @/scope/{FnContext, Local, Moves}
 use @/tree/{Claim, Expr, Function, Stmt}
@@ -86,7 +87,11 @@ fn Checker.node_of(self, eff: Eff, name: Str) -> Int {
 
 fn Checker.function_body(self, def: Function, ty: Ty) -> Result<Nil, Str> {
     let name = match def.name { Some(known) => known.means, None => "this function" }
-    let .Fn { params, ret, eff } = self.resolve(ty) else { return Err("{name} is not a function here") }
+    let .Fn { params, ret: declared, eff } = self.resolve(ty) else { return Err("{name} is not a function here") }
+    let (ret, lends) = match self.resolve(declared) { .Lent(given) => (given, true), other => (other, false) }
+    if lends && yields(def.body) {
+        return Err("{name} yields, so it cannot lend what it gives: leave out lent")
+    }
     let at = self.at
     self.iters_fit(name, def, params, ret)?
     let own_node = self.node_of(eff, name)
@@ -108,6 +113,7 @@ fn Checker.function_body(self, def: Function, ty: Ty) -> Result<Nil, Str> {
     let context = FnContext {
         name,
         ret: gives,
+        lends,
         own_node: if error is Some(_) { self.unknowns.effects.fresh() } else { own_node },
         loops: 0,
         base: self.scopes.len(),
@@ -126,7 +132,11 @@ fn Checker.function_body(self, def: Function, ty: Ty) -> Result<Nil, Str> {
     let diverges = replace(self.diverges, false)
     self.in_map_at = self.in_prelude && name == "Map.at"
     self.wanted = Some(gives)
+    if lends {
+        mark_last(def.body)
+    }
     let found = self.statements_here(def.body)?
+    self.gives_no_loan(def.body, found)?
     self.result_given(def.body, found)?
     self.in_map_at = false
     self.walked = list(walked)
@@ -166,6 +176,7 @@ fn Checker.open_params(self, name: Str, def: Function, params: List<Ty>, at: Pos
         if !param.owned {
             local.lender = Some(.Caller)
             local.has = .Some
+            local.lent_from = Some([])
         }
         scope.insert(param.name, local)
     }
@@ -233,7 +244,11 @@ pub fn Checker.body(self, block: List<Stmt>) -> Result<Ty, Str> {
     self.wanted = Some(f.ret)
     let outside = self.scopes.len()
     self.open_scope()
+    if f.lends {
+        mark_last(block)
+    }
     let found = self.statements_here(block)?
+    self.gives_no_loan(block, found)?
     self.result_given(block, found)?
     self.close_scope(is_checked: true)
     for ((depth, name), moved) in f.left.all.iter() {

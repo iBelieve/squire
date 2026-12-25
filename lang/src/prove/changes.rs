@@ -5,7 +5,6 @@
 //! Here one set for each function does, by the names of fields and the types
 //! of lists: a call that sets a `Reader`'s `at` may have set any Reader's.
 
-use super::generic;
 use super::linear::{HashMap, HashSet};
 use crate::ast::{
     Args, At, BinOp, Block, Callee, Contract, Expr, FnDef, Maker, Node, Stmt, StmtKind, Target, walk,
@@ -233,6 +232,12 @@ pub const COLLECTION_CHANGES: &[&str] = &[
     "Set.remove",
     "Set.clear",
 ];
+
+/// The `drop`s that change nothing the program can see. A Stream's ends its
+/// writer, where it waits, and a Task's its work: what those had drops, as
+/// others do. The ends of a pipe change what is between them, which only the
+/// prelude's code uses.
+const UNSEEN: &[&str] = &["Stream.drop", "Task.drop", "Sender.drop", "PipeReader.drop"];
 
 /// The name that stands for every function that is a value.
 const VALUES: &str = "(values)";
@@ -660,9 +665,7 @@ impl<'a> Program<'a> {
             grew = next;
         }
         for (name, changes) in &now {
-            // A Stream's drop ends its writer, where it waits: what that
-            // had drops, as these do.
-            if name.ends_with(".drop") && &**name != "Stream.drop" {
+            if name.ends_with(".drop") && !UNSEEN.contains(&&**name) {
                 self.any_time.add(changes);
             }
         }
@@ -809,7 +812,7 @@ impl<'a> Program<'a> {
     /// Whether a `ty` is dropped when its owner is done with it. A type
     /// parameter may be.
     pub fn is_ended(&self, ty: &Ty) -> bool {
-        generic(ty) || self.checker.affine(ty)
+        ty.is_generic() || self.checker.affine(ty)
     }
 
     /// Whether functions of the type `ty` take something that is.
@@ -821,7 +824,7 @@ impl<'a> Program<'a> {
     /// not counting what it calls: `ty` is its type. If `any`, a value of a
     /// type parameter may be one.
     pub fn ends_in(&self, def: &FnDef, ty: Option<&Ty>, any: bool) -> bool {
-        let ended = |ty: &Ty| self.checker.affine(ty) || any && generic(ty);
+        let ended = |ty: &Ty| self.checker.affine(ty) || any && ty.is_generic();
         let mut ends = matches!(ty, Some(Ty::Fn(params, ..)) if params.iter().any(ended));
         // What it makes only to give it to its caller does not end here.
         let mut given: HashSet<*const Expr> = HashSet::default();

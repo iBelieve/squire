@@ -44,7 +44,12 @@ pub record Model {
     write_end: Int,
     drop_read_end: Int,
     drop_write_end: Int,
+    /// What stops each of the four that wait, if tasks can stop.
+    cancels: Option<Cancels>,
 }
+
+/// The functions that stop a read or a write.
+pub record Cancels { read: Int, write: Int, read_end: Int, write_end: Int }
 
 /// What the Squire code calls for a kind of stream, by number after the world's imports.
 pub enum StreamCall {
@@ -83,6 +88,16 @@ pub fn Compiler.stream_kind(self, names: StreamNames, stream: Ty) -> (Model, Str
         write_end: make("[async-lower][future-write-{e}", 2, Some(.I32)),
         drop_read_end: make("[future-drop-readable-{e}", 1, None),
         drop_write_end: make("[future-drop-writable-{e}", 1, None),
+        cancels: if self.defs.starts {
+            Some(Cancels {
+                read: make("[stream-cancel-read-{s}", 1, Some(.I32)),
+                write: make("[stream-cancel-write-{s}", 1, Some(.I32)),
+                read_end: make("[future-cancel-read-{e}", 1, Some(.I32)),
+                write_end: make("[future-cancel-write-{e}", 1, Some(.I32)),
+            })
+        } else {
+            None
+        },
     }
     let val = self.shapes.val(stream)
     let lift = self.m.func_type(params: [.I64, .I64], results: [val])
@@ -109,7 +124,7 @@ pub fn Glue.stream_call_type(self, k: Int, call: StreamCall) -> (List<Ty>, Ty) {
 fn Gen.handle(self, at: Int) { self.emit_all([.LocalGet(at), WRAP]) }
 
 /// Free the region in the local `region`.
-fn Gen.free_region(self, region: Int) {
+pub fn Gen.free_region(self, region: Int) {
     self.emit(.LocalGet(region))
     self.run("region_free")
 }
@@ -123,7 +138,7 @@ pub fn Compiler.define_stream_call(self, glue: Glue, k: Int, model: Model, call:
     let copied = [Op.GlobalGet(self.m.rt_global("copied")), EXTEND_U]
     match call {
         .Read => {
-            let region = gen.copying(ret, model.read, fn() {
+            let region = gen.copying(ret, model.read, cancel: model.cancels.map(fn(all) { all.read }), fn() {
                 gen.emit(.I32(MAX_PART))
                 gen.run("alloc")
                 gen.emit(.I32(MAX_PART))
@@ -134,7 +149,7 @@ pub fn Compiler.define_stream_call(self, glue: Glue, k: Int, model: Model, call:
             gen.free_region(region)
         }
         .Write => {
-            let region = gen.copying(ret, model.write, fn() {
+            let region = gen.copying(ret, model.write, cancel: model.cancels.map(fn(all) { all.write }), fn() {
                 gen.emit(.LocalGet(1))
                 gen.run("bytes_to_mem")
                 gen.get_field(local: 1, ty: self.m.rt_type("buf"), field: 0)
@@ -145,7 +160,7 @@ pub fn Compiler.define_stream_call(self, glue: Glue, k: Int, model: Model, call:
         }
         .Copied => gen.emit_all(copied),
         .ReadEnd => {
-            let region = gen.copying(ret, model.read_end, fn() {
+            let region = gen.copying(ret, model.read_end, cancel: model.cancels.map(fn(all) { all.read_end }), fn() {
                 gen.emit(.I32(size))
                 gen.run("alloc")
                 Ok(nil)
@@ -154,7 +169,7 @@ pub fn Compiler.define_stream_call(self, glue: Glue, k: Int, model: Model, call:
             gen.free_region(region)
         }
         .WriteEnd => {
-            let region = gen.copying(ret, model.write_end, fn() {
+            let region = gen.copying(ret, model.write_end, cancel: model.cancels.map(fn(all) { all.write_end }), fn() {
                 let ptr = gen.room(size)
                 gen.to_memory(glue, ending, value: 1, ptr: ptr, offset: 0)?
                 gen.emit(.LocalGet(ptr))
@@ -178,17 +193,31 @@ pub fn Compiler.define_stream_call(self, glue: Glue, k: Int, model: Model, call:
 }
 
 /// Read from or write to the handle that is the first parameter, with the component model's
-/// function `with`. `memory` pushes where, in the open region, and for a stream, how much. If
+/// function `with`, which `cancel` stops. `memory` pushes where, in the open region, and for a stream, how much. If
 /// it is not done at once, the task suspends, and the function runs again as it resumes. After
 /// this, it is done; gives a local that holds the region, as rt/fmt.rs names it: the address of
 /// its last buffer.
-fn Gen.copying(self, ret: Ty, with: Int, memory: sync fn() -> Result<Nil, Str>) -> Result<Int, Str> {
+fn Gen.copying(self, ret: Ty, with: Int, cancel: Option<Int>, memory: sync fn() -> Result<Nil, Str>) -> Result<Int, Str> {
     let mode = Op.GlobalGet(self.c.m.rt_global("mode"))
     let region = self.local(.I32)
     self.emit_all([mode, .I32(REWINDING), I32_EQ])
     let _ = self.open(.If(None))
     self.run("copy_resumed")
-    self.emit_all([.LocalSet(region), ELSE])
+    self.emit(.LocalSet(region))
+    if let Some(stops) = cancel {
+        // The task is to stop, and with it this, unless it is done.
+        self.emit(mode)
+        self.when(fn() {
+            self.run("leave_copy")
+            self.when(fn() {
+                self.handle(0)
+                self.emit_all([.Call(stops), DROP])
+            })
+            self.free_region(region)
+            self.emit_all([self.val(ret).zero(), RETURN])
+        })
+    }
+    self.emit(ELSE)
     self.run("region")
     self.emit(.LocalSet(region))
     self.handle(0)

@@ -27,6 +27,10 @@ pub fn Gen.expr(self, expr: Expr) -> Result<Nil, Str> {
 pub fn Gen.shared_value(self, expr: Expr) -> Result<Nil, Str> {
     self.value(expr)?
     let note = expr.note
+    // A part of a value lends it before that ends.
+    if note.borrows && !(expr.runs() is .Field { .. } | .Index { .. }) && self.c.checker.is_affine(self.ty(expr)) {
+        return self.borrow(expr)
+    }
     if !note.item_changes && note.share == .No {
         return Ok(nil)
     }
@@ -41,6 +45,37 @@ pub fn Gen.shared_value(self, expr: Expr) -> Result<Nil, Str> {
     Ok(nil)
 }
 
+/// Note that the resources in the value of `expr`, which is on the stack, are lent once more,
+/// and leave it there.
+fn Gen.borrow(self, expr: Expr) -> Result<Nil, Str> {
+    let ty = self.ty(expr)
+    if self.c.checker.is_affine(ty) {
+        self.keep_calling(ty, Some(self.c.in_use(ty, ends: false)?))
+    }
+    Ok(nil)
+}
+
+/// The type of the value of `base`, if code that reads a part of it has to drop it.
+pub fn Gen.ends_after(self, base: Expr) -> Option<Ty> {
+    if base.stays() {
+        return None
+    }
+    let ty = self.kept_type(base)
+    if self.c.checker.is_affine(ty) { Some(ty) } else { None }
+}
+
+/// The value on the stack is a part, which `expr` reads, of one that was made, or lent, just
+/// for that if it is in a local, `held`: it ends now.
+fn Gen.part_of(self, expr: Expr, held: Option<(Int, Ty)>) -> Result<Nil, Str> {
+    if expr.note.borrows {
+        self.borrow(expr)?
+    }
+    if let Some((local, ty)) = held {
+        self.emit_all([.LocalGet(local), .Call(self.c.drop(ty)?)])
+    }
+    Ok(nil)
+}
+
 /// The value, as it is.
 pub fn Gen.value(self, expr: Expr) -> Result<Nil, Str> {
     let kind = expr.runs()
@@ -50,6 +85,7 @@ pub fn Gen.value(self, expr: Expr) -> Result<Nil, Str> {
     }
     match kind {
         .Await(inner) => self.expr(inner),
+        .Start(call) => self.start(call),
         .Str(text) => {
             self.text(text)
             Ok(nil)
@@ -59,8 +95,8 @@ pub fn Gen.value(self, expr: Expr) -> Result<Nil, Str> {
         .Not(operand) => self.not(operand),
         .Negative(operand) => self.minus(operand, is_sure: expr.note.has_number),
         .Binary { op, left, right } => self.binary(op, left, right, is_sure: expr.note.has_number),
-        .Index { base, index } => self.index(base, index, is_sure: expr.note.has_index),
-        .Field { base, name } => self.field(base, name),
+        .Index { base, index } => self.index(expr, base, index),
+        .Field { base, name } => self.field(expr, base, name),
         .Available(asked) => {
             expr.note.callee_type = Some(function([], ret: .Bool))
             self.call_global(expr, "{asked.name.means}.__available", [])
@@ -190,7 +226,7 @@ fn Gen.taken(self, values: List<Expr>) -> Result<List<Int>, Str> {
     self.frames.push([])
     var locals: List<Int> = []
     for value in values {
-        let ty = self.ty(value)
+        let ty = self.kept_type(value)
         self.take(value)?
         let local = self.stash(self.val(ty))
         locals.push(local)
@@ -334,33 +370,41 @@ fn Gen.method(self, expr: Expr, base: Expr, name: Str, args: List<Arg>) -> Resul
     }
 }
 
-fn Gen.field(self, base: Expr, name: Str) -> Result<Nil, Str> {
-    let ty = self.ty(base)
-    let (made, _, index) = self.field_place(ty, name)?
+/// `expr` is `base.name`.
+fn Gen.field(self, expr: Expr, base: Expr, name: Str) -> Result<Nil, Str> {
+    let (made, _, index) = self.field_place(self.ty(base), name)?
     self.expr(base)?
     // A resource made just to read its field ends here.
-    let ends = !base.runs().is_place() && self.c.checker.is_affine(ty)
-    let object = self.local(.Ref(made))
-    if ends {
+    let held = self.ends_after(base).map(fn(ty) { (self.local(.Ref(made)), ty) })
+    if let Some((object, _)) = held {
         self.emit(.LocalTee(object))
     }
     self.emit(.Get { ty: made, field: index })
-    if ends {
-        self.emit(.LocalGet(object))
-        self.emit(.Call(self.c.drop(ty)?))
-    }
-    Ok(nil)
+    self.part_of(expr, held)
 }
 
-/// If it `is_sure`, the index is in the list.
-fn Gen.index(self, base: Expr, index: Expr, is_sure: Bool) -> Result<Nil, Str> {
+/// `expr` is `base[index]`.
+fn Gen.index(self, expr: Expr, base: Expr, index: Expr) -> Result<Nil, Str> {
     if let Some(local) = self.split_item(list: base, index) {
         self.emit(.LocalGet(local))
         return Ok(nil)
     }
     let ty = self.ty(base)
     self.expr(base)?
+    let held = self.ends_after(base).map(fn(kept) { (self.local(self.val(kept)), kept) })
+    if let Some((whole, _)) = held {
+        self.emit(.LocalTee(whole))
+    }
+    // It ends too if the index leaves.
+    self.frames.push(match held { Some(one) => [one], None => [] })
     self.expr(index)?
+    let _ = self.frames.pop()
+    self.item_of(ty, is_sure: expr.note.has_index)?
+    self.part_of(expr, held)
+}
+
+/// The item of the `ty` on the stack at the index on it, which is in it if it `is_sure`.
+fn Gen.item_of(self, ty: Ty, is_sure: Bool) -> Result<Nil, Str> {
     if map_types(ty) is Some(_) {
         self.emit(.Call(self.c.map_method("Map.at", ty)?))
         return Ok(nil)
@@ -554,6 +598,7 @@ fn Gen.if_all(self, all: Expr, otherwise: Expr, ty: Ty) -> Result<Nil, Str> {
 /// (Some or Ok), and which it returns.
 fn Ty.good_and_bad(self) -> Result<(Int, Int), Str> {
     match self {
+        .Lent(inner) => inner.good_and_bad(),
         .Named { name: "Option", .. } => Ok((1, 0)),
         .Named { name: "Result", .. } => Ok((0, 1)),
         _ => Err("? on a {self.shown()}, which is not an Option or Result"),

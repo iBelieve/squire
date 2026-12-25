@@ -233,12 +233,12 @@ fn Gen.add_shown(self, expr: Expr, to: Joined) -> Result<Nil, Str> {
     self.resumable(sites, Some(text), fn() {
         self.expr(expr)?
         // A resource made just to show ends once shown.
-        if !expr.runs().is_place() && self.c.checker.is_affine(ty) {
+        if let Some(kept) = self.ends_after(expr) {
             let value = self.local(self.val(ty))
             self.emit(.LocalTee(value))
             self.display(ty)?
             self.emit(.LocalGet(value))
-            self.emit(.Call(self.c.drop(ty)?))
+            self.emit(.Call(self.c.drop(kept)?))
             return Ok(nil)
         }
         self.display(ty)

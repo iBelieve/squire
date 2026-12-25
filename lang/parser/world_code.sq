@@ -127,9 +127,10 @@ fn Compiler.world_exports(self, glue: Glue, of: Boundary, start: Int) -> Result<
     for one in of.exports {
         let func = of.known.crosses(one.func)
         let target = self.copy(one.target, [], [])?
-        // An async export that can suspend runs as tasks, and so does one that passes a
-        // stream: that is written after it returned.
-        if self.checker.known.globals[one.target].scheme.ty.can_suspend() || func.passes_stream(glue.abis) {
+        // An async export that can suspend runs as tasks, and so does one that starts some, or
+        // passes a stream: that is written after it returned.
+        let global = self.checker.known.globals[one.target]
+        if global.scheme.ty.can_suspend() || global.starts || func.passes_stream(glue.abis) {
             self.export_tasks(glue, func, one.name, target, start)?
         } else {
             self.export(glue, func, one.name, target, start)?

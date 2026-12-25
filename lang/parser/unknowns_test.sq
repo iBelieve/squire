@@ -51,6 +51,8 @@ test "functions unify with their effects" {
     known.effects.solve().map_err(fn(e) { e.0 })?
     assert_eq(known.settled(g), waits)
     assert_eq(unified(known, g, never), "fn(Int) -> Str")
+    assert_eq(unified(known, .Lent(known.fresh()), .Lent(INT)), "lent Int")
+    assert_eq((unified(known, known.fresh(), .Lent(INT)), unified(known, INT, .Lent(INT))), ("different", "different"))
     assert_eq(known.effects.solve().map_err(fn(e) { e.0 }), Err("it goes where a function that cannot suspend goes, but it calls a function that can suspend (line 1), which can suspend"))
 }
 

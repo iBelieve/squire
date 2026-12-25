@@ -17,6 +17,8 @@ test "any other use needs the list" {
         "var w = [1]\nw[p]", "var w = [1]\nw[1]", "var w = [1]\nw[0 - 1]", "var w = [1]\nw[1 / 2]", "var w = [1]\nw[size(0)]", "var w = [1]\nw[0x9000_0000 * 0]",
         // The list itself.
         "var w = [1]\nw.len()", "var w = [1]\nw = [2]", "var w = [1]\nw[0] = w", "var w = xs", "var w = list(xs)\nw[0]",
+        // The place of an item.
+        "var w = [1]\nreplace(w[0], 2)", "var w = [1]\ntake(w[0])",
         // In a function, or another variable with its name.
         "var w = [1]\nfn g() {{ w[0] }}", "var w = [1]\nfn g() {{ w[0] = 2 }}",
     ]

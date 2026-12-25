@@ -37,6 +37,11 @@ pub fn Gen.run_builtin(self, name: Str, types: List<Ty>, ret: Ty) -> Result<Nil,
             self.given(ret)
             Ok(nil)
         }
+        "__result" => {
+            self.run("work_given")
+            self.from_any(ret)
+            Ok(nil)
+        }
         _ => {
             self.simple(name, types)
             Ok(nil)
@@ -60,6 +65,9 @@ fn Str.in_runtime(self) -> Option<(Str, Bool)> {
         "substring" => Some(("str_substring", true)),
         "__written" => Some(("written", true)),
         "__stop" => Some(("stop_writer", false)),
+        "__done" => Some(("work_ended", true)),
+        "__end" => Some(("end_work", false)),
+        "__finish" => Some(("finish", true)),
         "__graft" => Some(("graft", false)),
         "push_str" => Some(("bytes_push_str", false)),
         "push_bytes" => Some(("bytes_push_bytes", false)),

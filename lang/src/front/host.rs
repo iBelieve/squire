@@ -99,6 +99,7 @@ const FILES: &[(&str, &str)] = &[
     ("lists.sq", include_str!("../../parser/lists.sq")),
     ("lists_handed.sq", include_str!("../../parser/lists_handed.sq")),
     ("literals.sq", include_str!("../../parser/literals.sq")),
+    ("loans.sq", include_str!("../../parser/loans.sq")),
     ("lookup.sq", include_str!("../../parser/lookup.sq")),
     ("loops.sq", include_str!("../../parser/loops.sq")),
     ("lowering.sq", include_str!("../../parser/lowering.sq")),
@@ -128,6 +129,8 @@ const FILES: &[(&str, &str)] = &[
     ("sharing.sq", include_str!("../../parser/sharing.sq")),
     ("sites.sq", include_str!("../../parser/sites.sq")),
     ("split.sq", include_str!("../../parser/split.sq")),
+    ("start.sq", include_str!("../../parser/start.sq")),
+    ("started.sq", include_str!("../../parser/started.sq")),
     ("steps.sq", include_str!("../../parser/steps.sq")),
     ("stmts.sq", include_str!("../../parser/stmts.sq")),
     ("streams.sq", include_str!("../../parser/streams.sq")),
@@ -341,6 +344,9 @@ fn fingerprint() -> String {
 
 fn start(parser: &Component) -> Running {
     let mut store = Store::new(engine(), ());
+    // What it gives for a long source takes more than Wasmtime lets a component
+    // that nobody trusts give.
+    store.set_hostcall_fuel(usize::MAX);
     let front = Front::instantiate(&mut store, parser, &Linker::new(engine())).expect(
         "the parser has the interface wit/gen/squire-parser.wit (if that changed, run tools/seed.sh)",
     );
@@ -491,6 +497,31 @@ mod tests {
     #[test]
     fn the_parser_compiles_itself() {
         assert!(component().expect("it compiles") == rebuilt().expect("it compiles"));
+    }
+
+    /// Code too long for its heap is an error, not a crash.
+    #[test]
+    fn too_much_source_text_is_an_error() {
+        use crate::front::{LONGEST, SourceFile, Sources, lex, outline, parse};
+        let long = "1\n".repeat(LONGEST / 2);
+        let message = "a program's source text can be at most 4 MiB";
+        assert!(lex(&long[..LONGEST / 8], 1).is_ok());
+        let refused = parse(&(long.clone() + "1"), 1).expect_err("it is too long");
+        assert_eq!((refused.line, refused.message.as_str()), (1, message));
+        let file = |line, text| SourceFile {
+            path: "a.sq",
+            package: 0,
+            module: "",
+            line,
+            text,
+        };
+        let sources = Sources {
+            files: vec![file(1, "1"), file(2, &long)],
+            packages: Vec::new(),
+            library: false,
+        };
+        let refused = outline(&sources).expect_err("they are too long");
+        assert_eq!((refused.pos.line, refused.message.as_str()), (2, message));
     }
 
     #[test]

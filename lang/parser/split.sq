@@ -9,9 +9,10 @@
 //
 // A list goes in locals if it is a `var` of a top-level function, made by `repeat` with a
 // known size or by a list literal, and the function names it only to read or set an item at a
-// known index, never in a function inside it, and defines no other `var` with its name. The
+// known index, never in a function inside it nor to take the item out (`replace(w[0], 1)`), and defines no other `var` with its name. The
 // function cannot suspend, and the items are numbers or Bools: `Gen.split_items` checks those
 // as it compiles the `var`, as a copy of the function may differ from the others.
+use @/builtins/is_place_form
 use @/gen/Gen
 use @/notes/Note
 use @/tree/{Expr, Function, Stmt}
@@ -71,7 +72,10 @@ pub fn Function.mark_split(self) {
     each_node(stmts(self.body), into_functions: true, fn(node) {
         match node {
             .Stmt(Stmt { kind: .Assign { target, .. }, .. }) => if let Some(uses) = named_in(all, target) { uses.is_other = true },
-            .Expr(expr) => if let Some(uses) = named_in(all, expr) { uses.named += 1 },
+            .Expr(expr) => {
+                if let Some(uses) = named_in(all, expr) { uses.named += 1 }
+                if let Some(uses) = taken_from(all, expr) { uses.is_other = true }
+            }
             _ => {}
         }
     })
@@ -84,6 +88,14 @@ pub fn Function.mark_split(self) {
 
 /// What `all` has for the name that `expr` is, if it is one.
 fn named_in(all: Map<Str, Uses>, expr: Expr) -> Option<Uses> { match expr.runs() { .Var(name) | .Argument(name) => all.get(name.means), _ => None } }
+
+/// What `all` has for the list that `expr` takes an item from, which needs the item's place.
+fn taken_from(all: Map<Str, Uses>, expr: Expr) -> Option<Uses> {
+    match expr.runs() {
+        .Call { callee: Expr { kind: .Var(f), .. }, args } if is_place_form(f.means, args.len()) => match args[0].value.runs() { .Index { base, .. } => named_in(all, base), _ => None },
+        _ => None,
+    }
+}
 
 /// Count `expr` if it is an item, at a known index, of a list in `all`.
 fn note_item(all: Map<Str, Uses>, expr: Expr) {

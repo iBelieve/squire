@@ -365,6 +365,7 @@ pub fn kind(checker: &Checker, ty: &Ty) -> String {
         Ty::Mask16 => "Mask16".into(),
         Ty::Range => "Range".into(),
         Ty::Writer => "Writer".into(),
+        Ty::Started => "Started".into(),
         Ty::List(item) => format!("List<{}>", kind(checker, item)),
         Ty::Iter(item, _) => format!("Iter<{}>", kind(checker, item)),
         Ty::Tuple(_) => "tuple".into(),
@@ -380,6 +381,7 @@ pub fn kind(checker: &Checker, ty: &Ty) -> String {
             },
             None => format!("unknown type {name}"),
         },
+        Ty::Lent(ty) => format!("lent {}", kind(checker, ty)),
         Ty::Var(_) | Ty::Param(_) => "unknown".into(),
     }
 }
@@ -496,6 +498,7 @@ pub fn expr(e: &Expr) -> &'static str {
         Expr::Case(_) => "expr case",
         Expr::Unary(..) => "expr unary",
         Expr::Await(_) => "expr await",
+        Expr::Start(_) => "expr start",
         Expr::Binary(..) => "expr binary",
         Expr::And(..) => "expr and",
         Expr::Or(..) => "expr or",

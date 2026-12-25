@@ -32,9 +32,9 @@ use crate::lexer::{Pos, SyntaxError};
 use std::fmt;
 use std::rc::Rc;
 
-/// The most source text it takes, in bytes: its tokens and its tree take
-/// several numbers for a byte, and all are in one Squire list.
-const LONGEST: usize = 16 << 20;
+/// The most source text of a program that it takes, in bytes. The trees of the
+/// densest, a statement for every two bytes, fill its heap at twice this.
+const LONGEST: usize = 4 << 20;
 
 /// What it gave for some source: `lang/parser/wire.sq` says how it is
 /// written.
@@ -314,8 +314,12 @@ pub fn parse(source: &str, line: u32) -> Result<Encoded, SyntaxError> {
 
 /// What the program in `sources` is, apart from its code.
 pub fn outline(sources: &Sources) -> Result<Encoded, Problem> {
+    let mut len = 0;
     for file in &sources.files {
-        fits(file.text, file.line)?;
+        len += file.text.len();
+        if len > LONGEST {
+            return Err(too_long(file.line).into());
+        }
     }
     part::outline(sources)
 }
@@ -359,13 +363,17 @@ impl Checker {
 
 fn fits(source: &str, line: u32) -> Result<(), SyntaxError> {
     match source.len() > LONGEST {
-        true => Err(SyntaxError {
-            line,
-            col: 1,
-            message: format!("source text can be at most {LONGEST} bytes: split it into files"),
-            incomplete: false,
-        }),
+        true => Err(too_long(line)),
         false => Ok(()),
+    }
+}
+
+fn too_long(line: u32) -> SyntaxError {
+    SyntaxError {
+        line,
+        col: 1,
+        message: format!("a program's source text can be at most {} MiB", LONGEST >> 20),
+        incomplete: false,
     }
 }
 

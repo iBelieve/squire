@@ -53,6 +53,8 @@ pub class Global {
     /// Whether it is a static function, `fn Counter.new(...)`, called on the
     /// type rather than on a value.
     var is_static: Bool,
+    /// For a function, whether it can start tasks, itself or through others.
+    var starts: Bool,
     /// For a function, which parameters are `own`: it takes those resources for
     /// good.
     var owns: List<Bool>,
@@ -85,6 +87,7 @@ pub fn Global.new(scheme: Scheme, kind: Kind) -> Global {
         uses: Set(),
         held: [],
         is_static: false,
+        starts: false,
         owns: [],
         slots: None,
         changes: None,
@@ -222,7 +225,7 @@ pub class Known {
 /// never does, or was looked at before.
 pub fn Known.known_affine(self, ty: Ty) -> Option<Bool> {
     match ty {
-        .List(item) => self.known_affine(item),
+        .List(item) | .Lent(item) => self.known_affine(item),
         .Named { name, args } if args.len() == 0 => self.hold_resources.get(name),
         .Named { .. } | .Tuple(_) | .Var(_) | .Param(_) => None,
         _ => Some(false),

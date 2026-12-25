@@ -651,6 +651,10 @@ impl Items<'_> {
                 self.label("await");
                 self.expr(e);
             }
+            Expr::Start(e) => {
+                self.label("start");
+                self.expr(e);
+            }
             Expr::Try(e) => {
                 self.label("try");
                 self.expr(e);

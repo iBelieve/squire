@@ -86,7 +86,7 @@ pub fn Compiler.new(checker: Checker, m: Builder, defs: Defs, covered: Option<Se
     Compiler {
         checker,
         m,
-        shapes: Shapes.new(checker.known, m),
+        shapes: Shapes.new(checker, m),
         defs,
         covered,
         globals: Map(),

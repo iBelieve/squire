@@ -703,6 +703,42 @@ pub const BUILTINS: &[Builtin] = &[
         run: |_, _| Err("runs only in a Stream".into()),
     },
     Builtin {
+        name: "__done",
+        walks: false,
+        method: false,
+        effect: Does::Nothing,
+        doc: "__done(t) -> Bool   whether the work t that start started is done",
+        // The interpreter's scheduler knows (`interp::Interp::of_work`).
+        run: |_, _| Err("runs only in a Task".into()),
+    },
+    Builtin {
+        name: "__result",
+        walks: false,
+        method: false,
+        effect: Does::Nothing,
+        doc: "__result(t) -> T    what the work t, which is done, gave",
+        // The interpreter's scheduler has it (`interp::Interp::of_work`).
+        run: |_, _| Err("runs only in a Task".into()),
+    },
+    Builtin {
+        name: "__end",
+        walks: false,
+        method: false,
+        effect: Does::Runs,
+        doc: "__end(t)            ask the work t to stop where it waits",
+        // The interpreter's scheduler does it (`interp::Interp::of_work`).
+        run: |_, _| Err("runs only in a Task".into()),
+    },
+    Builtin {
+        name: "__finish",
+        walks: false,
+        method: false,
+        effect: Does::Runs,
+        doc: "__finish(starts)    the running task does not stop from __finish(true) until __finish(false), and whether it is to stop where it waits next",
+        // The interpreter's scheduler does it (`interp::Interp::finish_first`).
+        run: |_, _| Err("runs only in a Lock".into()),
+    },
+    Builtin {
         name: "u8",
         walks: false,
         method: false,

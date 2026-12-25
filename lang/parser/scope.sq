@@ -38,6 +38,11 @@ pub class Local {
     /// Whether it is a parameter that borrows a resource for the call: it can be
     /// used and lent on, but not kept, given back or given away.
     var is_lent: Bool,
+    /// If it is lent, by what: the places that are, or hold, what it names. None of them is the
+    /// function's for a parameter: the caller's.
+    var lent_from: Option<List<Place>>,
+    /// Whether a function lent it: it could be anything in those.
+    var by_call: Bool,
     /// Whether code reads it: a local nothing reads is an error.
     var is_used: Bool,
     /// Whether code changes it (assigns it, or changes the list or Bytes in it):
@@ -80,6 +85,8 @@ pub fn Local.new(ty: Ty, kind: Kind, at: Pos) -> Local {
         kind,
         at,
         is_lent: false,
+        lent_from: None,
+        by_call: false,
         is_used: false,
         is_changed: false,
         is_owned: false,
@@ -157,6 +164,8 @@ pub class FnContext {
     /// What it gives, or, if it writes a Stream, what its code ends with: a
     /// Result, whose Err ends the Stream.
     ret: Ty,
+    /// Whether that is lent.
+    lends: Bool,
     /// The node of its effect: what it calls that suspends reaches it.
     own_node: Int,
     /// How many loops the code being checked is in.
@@ -181,10 +190,13 @@ pub class FnContext {
 pub fn is_ignored(name: Str) -> Bool { name.starts_with("_") }
 
 /// The local `name`, innermost first, and the depth of its scope.
-pub fn Checker.local(self, name: Str) -> Option<(Int, Local)> {
-    for depth in (0..self.scopes.len()).rev() {
-        if let Some(found) = self.scopes[depth].get(name) {
-            return Some((depth, found))
+pub fn Checker.local(self, name: Str) -> Option<(Int, Local)> { self.local_in(name, self.scopes.len()) }
+
+/// `local`, looking only in the outer `depth` scopes.
+pub fn Checker.local_in(self, name: Str, depth: Int) -> Option<(Int, Local)> {
+    for at in (0..depth).rev() {
+        if let Some(found) = self.scopes[at].get(name) {
+            return Some((at, found))
         }
     }
     None

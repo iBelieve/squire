@@ -4,7 +4,7 @@ use @/compiler/Compiler
 use @/gen/Gen
 use @/lists/new_array
 use @/ops/{ELSE, I32_ADD, I32_EQ, I32_EQZ, I32_GE_U, Op, REF_IS_NULL, RETURN, UNREACHABLE}
-use @/sites/{REWINDING, UNWINDING}
+use @/sites/{REWINDING, STOPPING, UNWINDING}
 use @/types/Ty
 
 // The fields of rt.wat's `$task`.
@@ -15,6 +15,7 @@ let LEFT = 7
 let RESULTS = 8
 let FAILED = 9
 pub let MEMORY = 10
+let KIDS = 14
 
 /// `at_once(fs)`, the list on the stack.
 pub fn Gen.at_once(self, types: List<Ty>, ret: Ty) -> Result<Nil, Str> {
@@ -111,6 +112,13 @@ fn Compiler.at_once_tasks(self, f: Ty, parts: AtOnce) -> Result<Int, Str> {
         gen.emit_all([.GlobalGet(mode), .I32(REWINDING), I32_EQ])
         gen.when(fn() {
             gen.run("resumed")
+            // The task is to stop, and so did they, or one failed first.
+            gen.emit(.GlobalGet(mode))
+            gen.when(fn() {
+                gen.emit_all([.I32(0), .GlobalSet(mode)])
+                gen.fail_with_child(parent)
+                gen.emit_all([.I32(STOPPING), .GlobalSet(mode), .Null(parts.out.0), RETURN])
+            })
             gen.fail_with_child(parent)
             gen.get_field(local: parent, ty: task, field: RESULTS)
             gen.emit_all([.Cast(parts.out.1), .LocalTee(results), .ArrayLen, .LocalGet(results), .I32(0), .New(parts.out.0), RETURN])
@@ -118,7 +126,7 @@ fn Compiler.at_once_tasks(self, f: Ty, parts: AtOnce) -> Result<Int, Str> {
         // Start each.
         gen.get_field(local: 0, ty: parts.fs.0, field: 0)
         gen.emit_all([.LocalTee(n), new_array(parts.out.1), .LocalSet(results)])
-        for (field, value_of) in [(RESULTS, Op.LocalGet(results)), (LEFT, Op.I32(0)), (FAILED, Op.Null(bytes_ty))] {
+        for (field, value_of) in [(RESULTS, Op.LocalGet(results)), (LEFT, Op.I32(0)), (KIDS, Op.Null(task)), (FAILED, Op.Null(bytes_ty))] {
             gen.emit_all([.LocalGet(parent), value_of, .Set { ty: task, field }])
         }
         gen.each_function(i, n, body: fn() {
@@ -177,6 +185,13 @@ fn Compiler.run_task(self, f: Ty, parts: AtOnce) -> Result<Int, Str> {
         gen.get_field(local: closure, ty: parts.closure.0, field: 0)
         gen.emit_all([.CallRef(parts.closure.1), .LocalSet(value), .GlobalGet(self.m.rt_global("mode")), .I32(UNWINDING), I32_EQ])
         gen.when(fn() { gen.emit(RETURN) })
+        // It stopped: so does the task that waits for it.
+        gen.emit(.GlobalGet(self.m.rt_global("mode")))
+        gen.when(fn() {
+            gen.emit_all([.I32(0), .GlobalSet(self.m.rt_global("mode")), .LocalGet(0)])
+            gen.run("child_done")
+            gen.emit(RETURN)
+        })
         gen.get_field(local: 0, ty: task, field: PARENT)
         gen.emit_all([.Get { ty: task, field: RESULTS }, .Cast(parts.out.1), .LocalTee(results)])
         gen.get_field(local: 0, ty: task, field: INDEX)

@@ -15,7 +15,7 @@ use @/walk/{in_arms, stmts, uses_name}
 fn Gen.lends(self, expr: Expr) -> Bool {
     match expr.runs() {
         .Var(name) | .Argument(name) => match self.lookup(name.means) { Some(.Local(local)) => self.lent.contains(local), _ => true },
-        kind => kind.is_place(),
+        _ => expr.stays(),
     }
 }
 
@@ -29,20 +29,22 @@ pub fn Gen.subject(self, expr: Expr) -> Result<Bool, Str> {
 /// The number of a character past the last.
 let CHARS = 0x10ffff
 
-/// Match the value in the local `at`, a `ty`, against `pattern`, going to `misfit` if it does
+/// Match the value of `of`, in the local `at`, a `ty`, against `pattern`, going to `misfit` if it does
 /// not fit (a `let`'s always does), and binding its names, lent if `lends`. Gives the parts
 /// holding resources that it does not name, to drop, unless it lends.
-pub fn Gen.match_pattern(self, pattern: Pattern, at: Int, ty: Ty, lends: Bool, unpacking: Bool, misfit: Option<Int>) -> Result<List<LeftOut>, Str> {
+pub fn Gen.match_pattern(self, of: Expr, pattern: Pattern, at: Int, ty: Ty, lends: Bool, unpacking: Bool, misfit: Option<Int>) -> Result<List<LeftOut>, Str> {
     let matching = self.matching
     let lending = matching.lending
     let unpacks = matching.unpacking
     let outer = take(matching.left_out)
     matching.lending = lends
     matching.unpacking = unpacking
+    let is_loan = replace(matching.is_loan, of.note.is_lent)
     // A `let`'s pattern never fails, so never goes there.
     self.pattern(pattern, at, ty, misfit.unwrap_or(0))?
     matching.lending = lending
     matching.unpacking = unpacks
+    matching.is_loan = is_loan
     Ok(replace(matching.left_out, list(outer)))
 }
 
@@ -326,11 +328,11 @@ pub fn inner_patterns(pattern: Pattern, fields: List<(Str, Ty)>) -> List<(Patter
 
 /// `match subject { ... }`, which gives a `ty`.
 pub fn Gen.match_arms(self, subject: Expr, arms: List<Arm>, form: Form, ty: Ty) -> Result<Nil, Str> {
-    let subject_ty = self.ty(subject)
+    let subject_ty = self.kept_type(subject)
     let subject_val = self.val(subject_ty)
     let val = self.val(ty)
     // `is` only looks at a variable too.
-    let only_looks = form is .Is && subject.runs().is_place()
+    let only_looks = form is .Is && subject.stays()
     if only_looks {
         self.expr(subject)?
     }
@@ -348,7 +350,7 @@ pub fn Gen.match_arms(self, subject: Expr, arms: List<Arm>, form: Form, ty: Ty) 
         self.frames.push([])
         var left_out: List<LeftOut> = []
         self.chosen(taken, i, next, fn() {
-            left_out = self.match_pattern(arm.pattern, at, subject_ty, lends, unpacking: false, Some(next))?
+            left_out = self.match_pattern(subject, arm.pattern, at, subject_ty, lends, unpacking: false, Some(next))?
             Ok(nil)
         })?
         if let Some(guard) = arm.guard {
@@ -361,7 +363,7 @@ pub fn Gen.match_arms(self, subject: Expr, arms: List<Arm>, form: Form, ty: Ty) 
         let _ = self.context.scopes.pop()
         // Without an else, nothing takes the value.
         if form is .IfLet {
-            self.discard(self.ty(arm.body))?
+            self.discard(self.kept_type(arm.body))?
             self.emit(.I32(0))
         }
         self.close_frame()?
@@ -404,7 +406,7 @@ fn Gen.guard(self, guard: Expr, at: Int, ty: Ty, lends: Bool, next: Int) -> Resu
 /// `let pattern = value else { ... }`: the names are the block's, and so are the resources
 /// that they hold, but not in the `else`.
 pub fn Gen.let_else(self, pattern: Pattern, value: Expr, otherwise: List<Stmt>) -> Result<Nil, Str> {
-    let ty = self.ty(value)
+    let ty = self.kept_type(value)
     let lends = self.subject(value)?
     let at = self.stash(self.val(ty))
     let fits = self.open(.Block(None))
@@ -412,7 +414,7 @@ pub fn Gen.let_else(self, pattern: Pattern, value: Expr, otherwise: List<Stmt>) 
     self.resuming_in(misfit)
     self.context.scopes.push([])
     self.frames.push([])
-    let left_out = self.match_pattern(pattern, at, ty, lends, unpacking: true, Some(misfit))?
+    let left_out = self.match_pattern(value, pattern, at, ty, lends, unpacking: true, Some(misfit))?
     let named = self.context.scopes.pop()
     let owned = self.frames.pop()
     self.drop_left_out(left_out)?
@@ -436,7 +438,7 @@ pub fn Gen.let_else(self, pattern: Pattern, value: Expr, otherwise: List<Stmt>) 
 
 /// `while let pattern = value { ... }`.
 pub fn Gen.while_let(self, pattern: Pattern, value: Expr, body: List<Stmt>) -> Result<Nil, Str> {
-    let ty = self.ty(value)
+    let ty = self.kept_type(value)
     let at = self.local(self.val(ty))
     let done = self.open(.Block(None))
     let top = self.open(.Loop)
@@ -448,7 +450,7 @@ pub fn Gen.while_let(self, pattern: Pattern, value: Expr, body: List<Stmt>) -> R
     self.frames.push([])
     // Resuming in the body, its names have their values already.
     self.resumable(sites: false, None, fn() {
-        let left_out = self.match_pattern(pattern, at, ty, lends, unpacking: false, Some(misfit))?
+        let left_out = self.match_pattern(value, pattern, at, ty, lends, unpacking: false, Some(misfit))?
         self.drop_left_out(left_out)
     })?
     if lends {

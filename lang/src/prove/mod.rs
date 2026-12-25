@@ -53,7 +53,6 @@ use crate::ast::{
 use crate::check::Checker;
 use crate::diag::Diagnostic;
 use crate::package::{Source, own_name};
-use crate::types::Ty;
 use changes::{Program, is_list};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -660,15 +659,4 @@ fn calls_in(
     }
     let used = values.into_iter().filter(|(at, _)| !callees.contains(at));
     unknown.extend(used.map(|(_, def)| def));
-}
-
-/// Whether `ty` is not the same in each copy of a generic function.
-fn generic(ty: &Ty) -> bool {
-    match ty {
-        Ty::Param(_) | Ty::Var(_) => true,
-        Ty::List(item) | Ty::Iter(item, _) => generic(item),
-        Ty::Tuple(parts) | Ty::Named(_, parts) => parts.iter().any(generic),
-        Ty::Fn(params, ret, _) => generic(ret) || params.iter().any(generic),
-        _ => false,
-    }
 }

@@ -2,6 +2,7 @@
 // functions, with what their arguments lend and give away.
 use @/builtins/is_place_form
 use @/calls/HOST
+use @/concrete/lent
 use @/gen/{For, Gen, NOTHING_PASSED, Passed}
 use @/lists/{MAX_LEN, new_array}
 use @/ops/{ELSE, I32_EQZ, I64_GT_U}
@@ -24,22 +25,49 @@ pub fn Gen.call_global(self, expr: Expr, name: Str, args: List<Expr>) -> Result<
         return self.inline_call(expr, name, args)
     }
     let (types, effs) = self.c.arguments(name, ty)
-    let copy = For { types, effs }
+    let copy = For { types: self.c.with_loans(name, types, args), effs }
     self.check_suspends(expr, name, copy)?
     if !args.iter().any(fn(arg) { arg.changes_late(args) }) {
         if let Some(small) = self.small(name, copy) {
             return self.call_small(name, small, copy, args)
         }
     }
-    let func = self.c.copy(name, types, effs)?
+    let func = self.c.copy(name, copy.types, effs)?
     let passed = self.args(args, def.params.iter().map(fn(param) { param.owned }).to_list())?
     self.emit(.Call(func))
     self.after_call(expr, passed)
 }
 
+/// The type arguments `types` of a call of the function `name` with `args`, those that stand
+/// for what the call is lent although the parameter is `own` saying so: dropping it there ends
+/// that use.
+fn Compiler.with_loans(self, name: Str, types: List<Ty>, args: List<Expr>) -> List<Ty> {
+    if !args.iter().any(fn(arg) { arg.note.is_lent }) {
+        return types
+    }
+    let .Fn { params, .. } = self.checker.known.globals[name].scheme.ty else { return types }
+    let owned = self.defs.fns[name].params
+    var out = list(types)
+    for (i, arg) in args.iter().enumerate() {
+        if i < owned.len() && owned[i].owned && arg.note.is_lent {
+            out = self.with_loan(params[i], out)
+        }
+    }
+    out
+}
+
+/// The type arguments `types`, those that the parameter type `param` has saying that they are
+/// lent.
+pub fn Compiler.with_loan(self, param: Ty, types: List<Ty>) -> List<Ty> {
+    types.iter().enumerate().map(fn(one) {
+        let (i, ty) = one
+        if param.has_param(i) && self.checker.is_affine(ty) && !ty.has_lent() { lent(ty) } else { ty }
+    }).to_list()
+}
+
 /// A call has returned: it uses no more what it was passed.
 fn Gen.after_call(self, expr: Expr, passed: Passed) -> Result<Nil, Str> {
-    self.site(expr)?
+    self.site(expr, passed)?
     self.give_up(passed)
 }
 
@@ -83,7 +111,7 @@ fn Gen.call_built_in(self, expr: Expr, name: Str, args: List<Expr>) -> Result<Ni
     // `drop(x)`: end it now.
     if name == "drop" && args.len() == 1 {
         self.take(args[0])?
-        self.discard(self.ty(args[0]))?
+        self.discard(self.kept_type(args[0]))?
         self.emit(.I32(0))
         return Ok(nil)
     }
@@ -165,7 +193,7 @@ pub fn Gen.builtin(self, expr: Expr, name: Str, args: List<Expr>) -> Result<Nil,
     let types = args.iter().map(fn(arg) { self.ty(arg) }).to_list()
     if name == "push_str" && self.push_text(content: args[0], text: args[1])? {
         self.emit(.I32(0))
-        return self.site(expr)
+        return self.site(expr, NOTHING_PASSED)
     }
     // A message is made only for a check that fails.
     if name == "assert" && self.can_wait(args[1]) {
@@ -176,7 +204,7 @@ pub fn Gen.builtin(self, expr: Expr, name: Str, args: List<Expr>) -> Result<Nil,
         self.run("fail_assert")
         self.close()
         self.emit(.I32(0))
-        return self.site(expr)
+        return self.site(expr, NOTHING_PASSED)
     }
     // Built-ins are lent what they are given, but for the item that push and insert take.
     let owned = match name { "push" => Some(1), "insert" => Some(2), _ => None }
@@ -214,10 +242,11 @@ pub fn Gen.args(self, args: List<Expr>, owned: List<Bool>) -> Result<Passed, Str
         let ty = types[i]
         let local = self.stash(self.val(ty))
         locals.push(local)
-        if self.c.checker.is_affine(ty) && (is_owned || !arg.runs().is_place()) {
-            self.owns(local, ty)
+        if self.c.checker.is_affine(ty) && (is_owned || !arg.stays()) {
+            let kept = self.kept_type(arg)
+            self.owns(local, kept)
             if !is_owned {
-                temps.push((local, ty))
+                temps.push((local, kept))
             }
         } else if !late[i] {
             let after = args.iter().skip(i + 1).to_list()

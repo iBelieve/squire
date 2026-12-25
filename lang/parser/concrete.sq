@@ -18,6 +18,7 @@ fn Ty.is_concrete(self) -> Bool {
     match self {
         .Param(_) | .Var(_) => false,
         .List(item) => item.is_concrete(),
+        .Lent(item) => item.is_concrete() && !item.has_lent(),
         .Tuple(parts) | .Named { args: parts, .. } => all_concrete(parts),
         .Iter { item, eff } => eff.is_concrete() && item.is_concrete(),
         .Fn { params, ret, eff } => eff.is_concrete() && all_concrete(params) && ret.is_concrete(),
@@ -44,14 +45,57 @@ pub fn Ty.concrete(self, args: List<Ty>, effs: List<Bool> = []) -> Ty {
         .Param(i) => args.get(i).unwrap_or(Ty.Nil),
         .Var(_) => .Nil,
         _ if self.is_concrete() => self,
+        .Lent(item) => lent(item.concrete(args, effs)),
         _ => self.with(fn(part) { part.concrete(args, effs) }, effect: fn(eff) { if eff.suspends_with(effs) { .Suspends } else { NEVER } }),
     }
 }
 
-/// The type with every function's effect taken out: what it is as data, since a function
-/// value is the same whether it suspends or not.
+/// The type with every function's effect taken out, and all that says that something is lent:
+/// what it is as data, since a function value is the same whether it suspends or not.
 pub fn Ty.erased(self) -> Ty {
-    if self.is_simple() { self } else { self.with(fn(part) { part.erased() }, effect: fn(_) { NEVER }) }
+    match self {
+        .Lent(item) => item.erased(),
+        _ if self.is_simple() => self,
+        _ => self.with(fn(part) { part.erased() }, effect: fn(_) { NEVER }),
+    }
+}
+
+// Values that are a loan have the type `Lent` in code that keeps or drops them: their drop
+// ends a use of each resource in them.
+
+/// `ty`, lent. What is in it is too, so that says it no more.
+pub fn lent(ty: Ty) -> Ty { .Lent(ty.given()) }
+
+/// The type without what it says is lent.
+pub fn Ty.given(self) -> Ty {
+    match self {
+        .Lent(item) => item.given(),
+        _ if !self.has_lent() => self,
+        _ => self.with(fn(part) { part.given() }, effect: fn(eff) { eff }),
+    }
+}
+
+/// The type, if it is lent as a whole, without saying so.
+pub fn Ty.unlent(self) -> Ty { match self { .Lent(item) => item, _ => self } }
+
+/// Whether something in the type is lent.
+pub fn Ty.has_lent(self) -> Bool {
+    match self {
+        .Lent(_) => true,
+        .List(item) | .Iter { item, .. } => item.has_lent(),
+        .Tuple(parts) | .Named { args: parts, .. } => any_lent(parts),
+        .Fn { params, ret, .. } => ret.has_lent() || any_lent(params),
+        _ => false,
+    }
+}
+
+fn any_lent(types: List<Ty>) -> Bool {
+    for ty in types {
+        if ty.has_lent() {
+            return true
+        }
+    }
+    false
 }
 
 /// Which copy of a function it is: its name, type arguments and which of its effect
@@ -77,11 +121,14 @@ pub fn Ty.arguments(self, actual: Ty, args: Int, effs: Int) -> (List<Ty>, List<B
 
 fn Bound.match_types(self, pattern: Ty, with: Ty) {
     match (pattern, with) {
+        (.Lent(a), .Lent(b)) => self.match_types(pattern: a, with: b),
         (.Param(i), _) => {
             if self.args.get(i) == Some(None) {
                 self.args[i] = Some(with)
             }
         }
+        (.Lent(a), _) => self.match_types(pattern: a, with),
+        (_, .Lent(b)) => self.match_types(pattern, with: b),
         (.List(a), .List(b)) => self.match_types(pattern: a, with: b),
         (.Iter { item: a, eff }, .Iter { item: b, eff: known }) => {
             self.match_effects(eff, with: known)

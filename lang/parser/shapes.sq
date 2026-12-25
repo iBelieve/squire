@@ -4,7 +4,9 @@
 // References are all nullable, so locals need no first value; the only null a program sees
 // is a local that a resource was moved out of.
 use @/builder/{Builder, vals_key}
-use @/known/{Held, Known}
+use @/checker/Checker
+use @/concrete/lent
+use @/known/Held
 use @/ops/{ANY, Op, Val}
 use @/structs/{Field, Layout}
 use @/types/Ty
@@ -34,7 +36,7 @@ pub fn Case.fields(self) -> List<(Int, Ty)> { self.holds.types().iter().enumerat
 
 /// The structs and arrays made so far.
 pub class Shapes {
-    known: Known,
+    checker: Checker,
     m: Builder,
     var types: Map<Ty, Shape>,
     var boxes: Map<Str, Int>,
@@ -45,7 +47,7 @@ pub class Shapes {
     var env_fields: Map<Int, List<Val>>,
 }
 
-pub fn Shapes.new(known: Known, m: Builder) -> Shapes { Shapes { known, m, types: Map(), boxes: Map(), envs: Map(), frames: Map(), env_fields: Map() } }
+pub fn Shapes.new(checker: Checker, m: Builder) -> Shapes { Shapes { checker, m, types: Map(), boxes: Map(), envs: Map(), frames: Map(), env_fields: Map() } }
 
 /// The first value of a local or a global.
 pub fn Val.zero(self) -> Op {
@@ -72,6 +74,8 @@ pub fn Shapes.val(self, ty: Ty) -> Val {
         .Str => .Ref(self.m.rt_type("bytes")),
         .Range => .Ref(self.m.rt_type("range")),
         .Writer => .Ref(self.m.rt_type("writer")),
+        .Started => .Ref(self.m.rt_type("task")),
+        .Lent(inner) => self.val(inner),
         .List(_) | .Fn { .. } | .Named { .. } | .Tuple(_) => .Ref(match self.shape(ty) {
             .List { ty: made, .. } => made,
             .Fn { closure, .. } => closure,
@@ -101,11 +105,14 @@ fn runtime_list(item: Ty) -> Option<(Str, Str)> {
 
 /// How values of the type are laid out, if they are lists, functions, records, tuples or
 /// enums.
-pub fn Shapes.shape_of(self, ty: Ty) -> Option<Shape> { match ty { .List(_) | .Fn { .. } | .Tuple(_) | .Named { .. } => Some(self.shape(ty)), _ => None } }
+pub fn Shapes.shape_of(self, ty: Ty) -> Option<Shape> { match ty { .List(_) | .Fn { .. } | .Tuple(_) | .Named { .. } | .Lent(_) => Some(self.shape(ty)), _ => None } }
 
 /// How a list, a function, a record, a tuple or an enum is laid out.
 pub fn Shapes.shape(self, of: Ty) -> Shape {
     let ty = of.erased()
+    if of.has_lent() {
+        return self.lent_shape(of, self.shape(ty))
+    }
     if let Some(found) = self.types.get(ty) {
         return found
     }
@@ -117,8 +124,8 @@ pub fn Shapes.shape(self, of: Ty) -> Shape {
             self.record_shape(ty, fields, vars: [], name: None)
         }
         .Named { name, args } => {
-            let info = self.known.types[name]
-            let given = fn(held: Ty) { self.known.plain(held.with_params(args)) }
+            let info = self.checker.known.types[name]
+            let given = fn(held: Ty) { self.checker.known.plain(held.with_params(args)) }
             match info.body {
                 .Record(fields) => {
                     let known = fields.iter().map(fn(field) { (field.0, given(field.1)) }).to_list()
@@ -133,6 +140,30 @@ pub fn Shapes.shape(self, of: Ty) -> Shape {
             }
         }
         _ => { assert(false, "{ty.shown()} is not a struct"); self.shape(ty) }
+    }
+}
+
+/// The shape `made` of a type that says what in it is lent: the same data, where the types of
+/// the parts say it too.
+fn Shapes.lent_shape(self, of: Ty, made: Shape) -> Shape {
+    let inner = of.unlent()
+    let is_whole = of is .Lent(_)
+    // One resource, or list of them, is lent as a whole.
+    if is_whole && (inner is .List(_) || self.checker.is_resource(inner)) {
+        return made
+    }
+    let part = fn(ty: Ty) { if is_whole && self.checker.is_affine(ty) { lent(ty) } else { ty } }
+    match (made, inner) {
+        (.Record { ty, fields }, .Tuple(parts)) => .Record { ty, fields: fields.iter().zip(parts).map(fn(one) { (one.0.0, part(one.1)) }).to_list() },
+        (_, .Named { name, args }) => {
+            let given = fn(held: Ty) { part(self.checker.known.plain(held.with_params(args))) }
+            match (made, self.checker.known.types[name].body) {
+                (.Record { ty, .. }, .Record(fields)) => .Record { ty, fields: fields.iter().map(fn(field) { (field.0, given(field.1)) }).to_list() },
+                (.Enum { base, cases }, .Enum(known)) => .Enum { base, cases: cases.iter().zip(known).map(fn(one) { Case { holds: one.1.1.map(given), ..one.0 } }).to_list() },
+                _ => made,
+            }
+        }
+        _ => made,
     }
 }
 

@@ -20,6 +20,7 @@ test "types are sent as numbers" {
         (.Bytes, [6]),
         (.Range, [7]),
         (.Writer, [8]),
+        (.Started, [19]),
         (.List(.Bool), [9, 1]),
         (.Iter { item: big, eff: .Suspends }, [10, 2, 7, 0]),
         (.Tuple([.Str, .Nil]), [11, 2, 5, 0]),

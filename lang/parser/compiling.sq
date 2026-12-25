@@ -54,84 +54,103 @@ pub enum Making {
 /// What it is compiled with, besides its code.
 pub record Given { runtime: Runtime, consts: Consts, proofs: Proofs, making: Making }
 
-/// What a session keeps of the inputs that were right, to compile them.
+/// What a session keeps of its inputs, to compile the last one: what was checked before the
+/// session was forked, such as the prelude, and the last input. A REPL's other inputs would
+/// only fill its memory.
 pub class Kept {
-    /// The code of each.
-    var blocks: List<List<Stmt>>,
-    /// The notes of all the expressions, in the order that they were written.
-    var notes: List<Note>,
-    /// The methods that check their object's rules as they return.
-    var keepers: List<Str>,
+    /// The inputs from before, in order.
+    before: List<Part>,
+    var last: Option<Part>,
+    /// How many notes all of its inputs had, those that are kept no more too.
+    var notes: Int,
     places: Places,
 }
 
-pub fn Kept.new() -> Kept { Kept { blocks: [], notes: [], keepers: [], places: Places { count: 0 } } }
-
-/// The same, for another session: the code is the same, not a copy.
-pub fn Kept.fork(self) -> Kept { Kept { blocks: list(self.blocks), notes: list(self.notes), keepers: list(self.keepers), places: self.places } }
-
-/// An input was right: its code, its notes, and the methods of it that check rules.
-pub fn Kept.add(self, own stmts: List<Stmt>, notes: List<Note>, keepers: List<Str>) {
-    self.blocks.push(stmts)
-    for note in notes {
-        self.notes.push(note)
-    }
-    for name in keepers {
-        self.keepers.push(name)
-    }
+/// An input that was right.
+record Part {
+    code: List<Stmt>,
+    /// The number of its first note, and the notes of its expressions in the order that they
+    /// were written.
+    first: Int,
+    notes: List<Note>,
+    /// The methods that check their object's rules as they return.
+    keepers: List<Str>,
 }
 
-/// Forget the code of the last input. What it was found to say stays, as the numbers of
-/// notes go on after it.
-pub fn Kept.undo(self) { let _ = self.blocks.pop() }
+pub fn Kept.new() -> Kept { Kept { before: [], last: None, notes: 0, places: Places { count: 0 } } }
 
-/// The module that the last input compiles to with those before it.
+/// The same, for another session: the code is the same, not a copy.
+pub fn Kept.fork(self) -> Kept { Kept { before: self.parts(), last: None, notes: self.notes, places: self.places } }
+
+/// An input was right: its code, its notes, and the methods of it that check rules.
+pub fn Kept.add(self, code: List<Stmt>, notes: List<Note>, keepers: List<Str>) {
+    self.last = Some(Part { code, first: self.notes, notes, keepers })
+    self.notes += notes.len()
+}
+
+/// Forget the last input. The numbers of notes go on after its own.
+pub fn Kept.undo(self) { self.last = None }
+
+fn Kept.parts(self) -> List<Part> { match self.last { Some(last) => self.before + [last], None => list(self.before) } }
+
+/// The module that the last input compiles to with those from before.
 /// What is said of the code is of this program only: the next one with the same prelude
 /// starts afresh.
 pub fn Kept.module(self, checker: Checker, known: Given) -> Result<Bytes, Str> {
     let proofs = known.proofs
-    self.mark(proofs, is_right: true)
+    let parts = self.parts()
+    mark(parts, proofs, is_right: true)
     let kept = Set.from(proofs.kept.iter())
-    let defs = Defs.new(self.blocks)
-    for name in self.keepers {
-        if !kept.contains(name) {
-            defs.keepers.insert(name)
+    let defs = Defs.new(parts.iter().map(fn(part) { part.code }).to_list())
+    for part in parts {
+        for name in part.keepers {
+            if !kept.contains(name) {
+                defs.keepers.insert(name)
+            }
         }
     }
     let covered = match proofs.covered { Some(names) => Some(Set.from(names.iter())), None => None }
     let c = Compiler.new(checker, Builder.new(known.runtime), defs, covered, self.places)
     c.built = known.consts.values()
-    let stmts = self.blocks[self.blocks.len() - 1]
+    let stmts = parts[parts.len() - 1].code
     let made = match known.making {
         .Program => c.program(stmts),
         .Tests { places, known: types, imports } => c.tests(stmts, places, types.absent(imports)),
         .World(boundary) => c.world(stmts, boundary),
     }
-    self.mark(proofs, is_right: false)
+    mark(parts, proofs, is_right: false)
     made?
     // Names would make a component 10 to 20% larger.
     c.m.finish(is_named: !(known.making is .World(_)))
 }
 
-fn Kept.mark(self, proofs: Proofs, is_right: Bool) {
+/// Note what was proved of the code, or that nothing is.
+fn mark(parts: List<Part>, proofs: Proofs, is_right: Bool) {
     for n in proofs.proved {
-        self.notes[int(n)].is_proved = is_right
+        note(parts, n).is_proved = is_right
     }
     for n in proofs.fitting {
-        self.notes[int(n)].fits = is_right
+        note(parts, n).fits = is_right
     }
     for n in proofs.indexes {
-        self.notes[int(n)].has_index = is_right
+        note(parts, n).has_index = is_right
     }
     for n in proofs.set_indexes {
-        self.notes[int(n)].sets_index = is_right
+        note(parts, n).sets_index = is_right
     }
     for n in proofs.math {
-        self.notes[int(n)].has_number = is_right
+        note(parts, n).has_number = is_right
     }
     for n in proofs.set_math {
-        self.notes[int(n)].sets_number = is_right
+        note(parts, n).sets_number = is_right
     }
+}
+
+/// The note with that number.
+fn note(parts: List<Part>, n: U32) -> Note {
+    var i = parts.len() - 1
+    while parts[i].first > int(n) { i -= 1 }
+    parts[i].notes[int(n) - parts[i].first]
 }
 
 /// Reads what `Consts` holds.

@@ -42,7 +42,8 @@ pub fn Gen.guarded(self, first: Int, code: sync fn() -> Result<Nil, Str>) -> Res
         // Keep it if it is the first.
         let message = self.stash(string)
         if let Some(local) = saved {
-            self.emit_all([.LocalGet(local), .GlobalSet(size), .I32(1), .GlobalSet(self.c.m.rt_global("may_drop"))])
+            self.emit(.LocalGet(local))
+            self.run("caught")
         }
         self.emit_all([.LocalGet(first), REF_IS_NULL])
         self.when(fn() { self.emit_all([.LocalGet(message), .LocalSet(first)]) })
@@ -130,6 +131,12 @@ fn Compiler.drop_step(self, ty: Ty) -> Result<Int, Str> {
     let index = self.helper_typed("drop step", ty, func: self.m.rt_type("drop_fn"), [.Any], fn(gen) {
         let value = gen.local(.Ref(struct_ty))
         gen.stop_if([.LocalGet(0), .Cast(struct_ty), .LocalTee(value), REF_IS_NULL])
+        if let .Lent(of) = ty {
+            if of is .List(_) || self.checker.is_resource(of) {
+                gen.end_loan(value)
+                return Ok(nil)
+            }
+        }
         gen.wait_if_used(ty, value)?
         match self.shapes.shape_of(ty) {
             // A tuple's parts drop as a record's fields.
@@ -168,6 +175,22 @@ fn Compiler.drop_step(self, ty: Ty) -> Result<Int, Str> {
     Ok(index)
 }
 
+/// What the local `value` is lent is in use no more, and drops if that is what it, or
+/// something else, waited for. A failure is kept if it is the walk's first.
+fn Gen.end_loan(self, value: Int) {
+    self.emit(.LocalGet(value))
+    self.run("unlend")
+    let first = self.settle_unowned()
+    self.keep_failure(first)
+}
+
+/// Keep the message in the local `first`, or null, for the walk, unless it has one.
+fn Gen.keep_failure(self, first: Int) {
+    let error = self.c.m.rt_global("drop_error")
+    self.emit_all([.GlobalGet(error), REF_IS_NULL])
+    self.when(fn() { self.emit_all([.LocalGet(first), .GlobalSet(error)]) })
+}
+
 /// If the resource or the list in the local `value` is still in use, it waits until it is not:
 /// return.
 fn Gen.wait_if_used(self, ty: Ty, value: Int) -> Result<Nil, Str> {
@@ -195,7 +218,8 @@ fn Gen.wait_if_used(self, ty: Ty, value: Int) -> Result<Nil, Str> {
 /// The function that notes that the resources in a value of the type are in use, or are no
 /// more if it `ends` that. Not those in a resource's fields or a list's items: what uses one
 /// of those lends it itself.
-pub fn Compiler.in_use(self, ty: Ty, ends: Bool) -> Result<Int, Str> {
+pub fn Compiler.in_use(self, of: Ty, ends: Bool) -> Result<Int, Str> {
+    let ty = of.given()
     let note = if ends { "unlend" } else { "lend" }
     self.helper(if ends { "end use" } else { "use" }, ty, [self.shapes.val(ty)], None, fn(gen) {
         gen.stop_if([.LocalGet(0), REF_IS_NULL])
@@ -230,7 +254,6 @@ fn Gen.run_drop(self, ty: Ty, value: Int) -> Result<Nil, Str> {
     if !self.c.checker.is_resource(ty) || !self.c.defs.fns.contains_key(method) {
         return Ok(nil)
     }
-    let error = self.c.m.rt_global("drop_error")
     let (args, _) = self.c.arguments(method, function([ty], ret: .Nil))
     let func = self.c.copy(method, args, [])?
     let first = self.local(.Ref(self.c.m.rt_type("bytes")))
@@ -238,8 +261,7 @@ fn Gen.run_drop(self, ty: Ty, value: Int) -> Result<Nil, Str> {
         self.emit_all([.LocalGet(value), .Call(func), DROP])
         Ok(nil)
     })?
-    self.emit_all([.GlobalGet(error), REF_IS_NULL])
-    self.when(fn() { self.emit_all([.LocalGet(first), .GlobalSet(error)]) })
+    self.keep_failure(first)
     Ok(nil)
 }
 

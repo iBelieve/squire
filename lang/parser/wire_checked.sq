@@ -18,6 +18,8 @@ let ITEM_CHANGES = u32(8)
 let IF_HELD = u32(16)
 let SHARES = u32(32)
 let ONLY_READ = u32(64)
+let IS_LENT = u32(128)
+let BORROWS = u32(256)
 
 fn bit(is_set: Bool, of: U32) -> U32 { if is_set { of } else { 0 } }
 
@@ -37,6 +39,8 @@ pub fn Writer.noted(self, expr: Expr) -> ExprKind {
             | bit(note.is_endless, IS_ENDLESS)
             | bit(note.item_changes, ITEM_CHANGES)
             | bit(note.only_read, ONLY_READ)
+            | bit(note.is_lent, IS_LENT)
+            | bit(note.borrows, BORROWS)
             | share,
     )
     if let Some(ty) = note.ty {
@@ -158,6 +162,7 @@ fn Writer.known_type(self, ty: Ty) {
         .Bytes => self.put(6),
         .Range => self.put(7),
         .Writer => self.put(8),
+        .Started => self.put(19),
         .List(item) => {
             self.put(9)
             self.known_type(item)
@@ -176,6 +181,10 @@ fn Writer.known_type(self, ty: Ty) {
             self.known_types(params)
             self.known_type(ret)
             self.effect(eff)
+        }
+        .Lent(item) => {
+            self.put(18)
+            self.known_type(item)
         }
         .U8x16 => self.put(16),
         .Mask16 => self.put(17),
@@ -257,6 +266,7 @@ fn Writer.global(self, of: Global) {
     self.scheme(of.scheme)
     self.put(match of.kind { .Let => 0, .Var => 1, .Fn => 2 })
     self.flag(of.is_static)
+    self.flag(of.starts)
 }
 
 fn Writer.scheme(self, scheme: Scheme) {

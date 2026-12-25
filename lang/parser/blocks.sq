@@ -175,7 +175,7 @@ fn Gen.kept_as(self, binding: Binding) -> Val {
 pub fn Gen.block(self, body: List<Stmt>) -> Result<Nil, Str> { self.framed(fn() { self.block_in_scope(body) }) }
 
 /// The type of a block's value: its last statement's, if that is an expression.
-pub fn Gen.block_type(self, body: List<Stmt>) -> Ty { match body.last() { Some(Stmt { kind: .Expr(value), .. }) => self.ty(value), _ => Ty.Nil } }
+pub fn Gen.block_type(self, body: List<Stmt>) -> Ty { match body.last() { Some(Stmt { kind: .Expr(value), .. }) => self.kept_type(value), _ => Ty.Nil } }
 
 /// A block whose value is not kept.
 pub fn Gen.discarded_block(self, body: List<Stmt>) -> Result<Nil, Str> {
@@ -223,9 +223,9 @@ fn Gen.one_of_block(self, kind: StmtKind, is_last: Bool, until: Option<Int>) -> 
     self.resumable(sites, if is_last && !leaves { Some(.I32) } else { None }, fn() {
         match (kind, until) {
             // A resource made and not kept ends here.
-            (.Expr(value), _) if !value.runs().is_place() => {
+            (.Expr(value), _) if !value.stays() => {
                 self.expr(value)?
-                return self.discard(self.ty(value))
+                return self.discard(self.kept_type(value))
             }
             (.Let { name, value, .. }, Some(last_use)) => self.let_reading(name, value, until: last_use)?,
             _ => self.stmt(kind)?,
@@ -356,10 +356,10 @@ pub fn Gen.stmt(self, kind: StmtKind) -> Result<Nil, Str> {
         .Let { name, value, .. } => self.let_name(name, value)?,
         // As a match with one arm, whose names are the block's.
         .Unpack { pattern, value } => {
-            let ty = self.ty(value)
+            let ty = self.kept_type(value)
             let lends = self.subject(value)?
             let whole = self.stash(self.val(ty))
-            let left_out = self.match_pattern(pattern, whole, ty, lends, unpacking: true, None)?
+            let left_out = self.match_pattern(value, pattern, whole, ty, lends, unpacking: true, None)?
             self.drop_left_out(left_out)?
         }
         .LetElse { pattern, value, otherwise, .. } => self.let_else(pattern, value, otherwise)?,
@@ -404,7 +404,7 @@ fn Gen.leave_loop(self, is_break: Bool) -> Result<Nil, Str> {
 }
 
 fn Gen.let_name(self, name: Name, value: Expr) -> Result<Nil, Str> {
-    let ty = self.ty(value)
+    let ty = self.kept_type(value)
     if (ty is .Iter { .. }) {
         self.bind(name.means, .Iter(self.iter_of(value)?))
         return Ok(nil)
@@ -415,7 +415,9 @@ fn Gen.let_name(self, name: Name, value: Expr) -> Result<Nil, Str> {
     }
     self.take(value)?
     if !name.is_boxed || !self.fill_box(name.means, self.val(ty)) {
+        let outer = replace(self.matching.is_loan, value.note.is_lent)
         self.bind_value(name.means, name.is_boxed, ty)
+        self.matching.is_loan = outer
     }
     Ok(nil)
 }
@@ -459,7 +461,7 @@ fn Gen.broken(self, claim: Claim) -> Result<Nil, Str> {
 fn Gen.assign(self, target: Expr, op: Option<Sign>, value: Expr) -> Result<Nil, Str> {
     match target.runs() {
         .Field { base, name } => self.assign_field(base, name, op, value)?,
-        .Var(name) | .Argument(name) => self.assign_name(name.means, self.ty(target), op, value)?,
+        .Var(name) | .Argument(name) => self.assign_name(name.means, self.kept_type(target), op, value)?,
         .Index { base, index } => return self.assign_item(list: base, index, op, value),
         _ => return Err("an assignment to what is no place"),
     }

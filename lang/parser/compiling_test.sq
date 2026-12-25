@@ -33,11 +33,11 @@ fn compiled(from: Session, lines: List<Str>, making: Making) -> Str { made(from,
 /// if anything is. If `all_proved`, no check in them can fail.
 fn made(from: Session, lines: List<Str>, making: Making, consts: Consts, all_proved: Bool) -> Str {
     let session = from.fork()
-    let before = session.kept.notes.len()
+    let before = session.kept.notes
     if let Err(refused) = session.code(lines.join("\n"), line: u32(1), waits: None) {
         return refused.problems.iter().map(fn(one) { "{one.at.line}:{one.at.col}: {one.message}" }).to_list().join("; ")
     }
-    let every = (before..session.kept.notes.len()).iter().map(u32).to_list()
+    let every = (before..session.kept.notes).iter().map(u32).to_list()
     let proofs = if all_proved {
         Proofs { proved: every, fitting: every, indexes: every, set_indexes: every, math: every, set_math: every, kept: ["Tally.add"], covered: Some(["Tally.add", "sure"]) }
     } else {
@@ -293,7 +293,64 @@ test "small lists held in locals have code" {
             r"    w[1] = a",
             r"    w[0]",
             r"}",
-            r#"print(numbers(2), texts("a"))"#,
+            // An item's place needs the list.
+            r"fn places(a: Int) -> Int {",
+            r"    var w = [a, a]",
+            r"    let old = replace(w[0], 9)",
+            r"    old + w[0]",
+            r"}",
+            r#"print(numbers(2), texts("a"), places(3))"#,
+        ],
+    ])
+}
+
+test "tasks, and functions that lend, have code" {
+    all_compile([
+        [
+            r"resource File { name: Str }",
+            r#"fn File.drop(self) { print("closing {self.name}") }"#,
+            r"record Pair { left: File, right: Option<File>, n: Int }",
+            r"enum Held { One(File), Both { a: File, b: File }, Number(Int), Empty }",
+            r"resource Desk { var top: Option<File>, drawer: List<File>, pair: Pair, held: Held, two: (File, Int) }",
+            r"fn Desk.top(self) -> lent Option<File> { self.top }",
+            r"fn Desk.drawer(self) -> lent List<File> { self.drawer }",
+            r"fn Desk.pair(self) -> lent Pair { self.pair }",
+            r"fn Desk.held(self) -> lent Held { self.held }",
+            r"fn Desk.two(self) -> lent (File, Int) { self.two }",
+            r"fn Desk.first(self) -> lent File { self.drawer[0] }",
+            r"fn open(name: Str) -> File { File { name } }",
+            r"fn end(own x: File) -> Str { x.name }",
+            r"fn swallow<T>(own _x: T, _n: Int) -> Nil {}",
+            r"fn desk() -> Desk {",
+            r#"    let pair = Pair { left: open("l"), right: None, n: 1 }"#,
+            r#"    Desk { top: Some(open("t")), drawer: [open("d")], pair, held: .Both { a: open("a"), b: open("b") }, two: (open("2"), 2) }"#,
+            r"}",
+            r"fn names(d: Desk) -> Str {",
+            r#"    var out = match d.top() { Some(file) => file.name, None => "none" }"#,
+            r"    for file in d.drawer() { out = out + file.name }",
+            r"    if true {",
+            r"        let pair = d.pair()",
+            r"        if let Some(file) = pair.right { out = out + file.name }",
+            r"        out = out + pair.left.name",
+            r"    }",
+            r"    match d.held() { .One(file) => { out = file.name }, .Both { a, b } => { out = a.name + b.name }, .Number(n) => { out = str(n) }, .Empty => {} }",
+            r"    let (file, n) = d.two()",
+            r#"    "{out}{file.name}{n}""#,
+            r"}",
+            r"fn work(own f: File, n: Int) -> File {",
+            r"    for _ in 0..n { await yield_now() }",
+            r"    f",
+            r"}",
+            r"fn count(n: Int) -> Int { await yield_now(); n + 1 }",
+            r"let mine = desk()",
+            r"swallow(mine.first(), 1)",
+            r#"print(names(mine), mine.first().name, end(open("e")))"#,
+            r"fn both() -> Int {",
+            r#"    let _one = start work(open("w"), 2)"#,
+            r"    let two = start count(1)",
+            r"    await two.result()",
+            r"}",
+            r"print(await both())",
         ],
     ])
 }
@@ -837,7 +894,7 @@ fn known_boundary() -> Boundary {
 
 /// A session that has checked the imports too.
 fn world_session() -> Session {
-    let from = session()
+    let from = session().fork()
     let waits = [false, false, false, true, false, false, true, false, false, true, true, false, true, true, false, false, false]
     if let Err(refused) = from.code(IMPORTS.join("\n"), line: u32(1), waits: Some(waits)) {
         assert_eq(refused.problems.iter().map(fn(one) { "{one.at.line}: {one.message}" }).to_list(), [])
@@ -849,6 +906,22 @@ test "a file of a world has code for all that crosses" {
     let from = world_session()
     assert_eq(compiled(from, WORLD_FILE, .World(known_boundary())), "compiled")
     assert_eq(compiled(from, ["fn slow() {{ await yield_now() }}", "await slow()"], .World(Boundary { exports: [], ..known_boundary() })), "a module's top-level code cannot suspend")
+    // Nothing goes on after its result.
+    let slow = WorldExport { func: func("slow", [], None, is_async: true), target: "slow", name: "test:a/file#slow" }
+    assert_eq(compiled(from, ["fn slow() {{ await yield_now() }}"], .World(Boundary { exports: [slow], streams: [], ..known_boundary() })), "compiled")
+}
+
+test "a file of a world that starts tasks has code to stop them where they wait" {
+    let file = WORLD_FILE + [
+        r"fn reads(own f: File) -> Int { match await f.read(2) { Some(n) => int(n), None => 0 } }",
+        r"fn begins(name: Str) -> Int {",
+        "    let task = start reads(Host.open(name))",
+        "    await task.result()",
+        r"}",
+    ]
+    let known = known_boundary()
+    let begins = WorldExport { func: func("begins", [12], Some(4), is_async: true), target: "begins", name: "test:a/file#begins" }
+    assert_eq(compiled(world_session(), file, .World(Boundary { exports: known.exports + [begins], ..known })), "compiled")
 }
 
 test "tests have code" {

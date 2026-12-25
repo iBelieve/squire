@@ -59,7 +59,7 @@ fn Compiler.generate(self, job: Copy) -> Result<Nil, Str> {
 /// that.
 pub fn Compiler.program(self, stmts: List<Stmt>) -> Result<Nil, Str> {
     let (main, suspends) = self.main(stmts, drops_globals: true)?
-    self.run_export("run", main, suspends)
+    self.run_export("run", main, suspends || self.defs.starts)
     self.finish_copies()
 }
 
@@ -264,9 +264,9 @@ fn Gen.top_level(self, stmt: Stmt) -> Result<Nil, Str> {
             .Fn(_) | .Type(_) => {}
             .Let { name, value, .. } => if stmt.comptime { self.top_const(name)? } else { self.top_let(name, value)? },
             .Unpack { pattern, value } => self.top_unpack(pattern, value)?,
-            .Expr(value) if !value.runs().is_place() && self.c.checker.is_affine(self.ty(value)) => {
+            .Expr(value) if self.ends_after(value) is Some(_) => {
                 self.stmt(stmt.kind)?
-                let ty = self.ty(value)
+                let ty = self.kept_type(value)
                 made = Some((self.stash(self.val(ty)), ty))
             }
             kind => {

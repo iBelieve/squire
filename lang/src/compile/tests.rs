@@ -2927,7 +2927,9 @@ interface P {
 provide Q {
     enum Event { Conn, Other(U32) }
     fn next() -> Event { .Conn }
+    fn begin() -> Bool { let task = start work(); task.is_done() }
 }
+fn work() { await yield_now() }
 ";
     let file = crate::wit::package_file(source, "p.sq", resolve).unwrap();
     let wit = file.wit.unwrap();
@@ -2937,6 +2939,8 @@ provide Q {
         "  give: func(p: pair);\n",
         "    wait: async func() -> bool;\n",
         "  later: async func(n: u32);\n",
+        // Tasks run only while an async func does.
+        "  begin: async func() -> bool;\n",
     ] {
         assert!(wit.contains(line), "{wit}");
     }
@@ -2992,6 +2996,10 @@ fn a_package_file_is_checked() {
         (
             "provide Points {\n    fn f(g: fn(Int) -> Int) -> Int { 1 }\n}\n",
             "a function value cannot cross a component boundary",
+        ),
+        (
+            "provide Points {\n    resource Row { n: Int }\n    fn same(r: Row) -> lent Row { r }\n}\n",
+            "only this component can be lent what a function gives",
         ),
         (
             "provide Points {\n    fn f() -> Int { \"no\" }\n}\n",
@@ -4882,6 +4890,138 @@ fn calls_of_async_exports_overlap() {
     );
 }
 
+/// Work that a call starts goes on after it: later calls can wait for it, and
+/// stop it.
+#[test]
+fn what_a_call_starts_outlives_it() {
+    use Arg::{Call, Str, U32};
+    let source = std::fs::read_to_string(world_dir().join("tasks.sq")).unwrap();
+    let begin = |name, ticks| Call("begin", vec![Str(name), U32(ticks)]);
+    let printed = worlds_agree(
+        &source,
+        &[
+            ("begin", vec![Str("a"), U32(5)]),
+            ("begin", vec![Str("b"), U32(2)]),
+            ("first-result", vec![]),
+            ("first-result", vec![]),
+            // Stopped as it waits for the host, whose answer is for nobody.
+            (
+                TOGETHER,
+                vec![
+                    begin("c", 5),
+                    Call("both", vec![U32(1)]),
+                    Call("stop-jobs", vec![]),
+                ],
+            ),
+            ("begin", vec![Str("d"), U32(1)]),
+            ("stop-jobs", vec![]),
+            // One has the desk, and is done with it first; one waits for it.
+            (
+                TOGETHER,
+                vec![
+                    Call("begin-at-desk", vec![Str("e"), U32(6)]),
+                    Call("begin-at-desk", vec![Str("f"), U32(1)]),
+                    Call("until-raised", vec![]),
+                    Call("raise", vec![]),
+                    Call("stop-jobs", vec![]),
+                    Call("at-desk", vec![Str("g"), U32(1)]),
+                ],
+            ),
+            ("stops-own", vec![]),
+            ("begin-to-fail", vec![]),
+        ],
+    );
+    assert_eq!(
+        printed,
+        [
+            "began a",
+            "a starts",
+            "began b",
+            "b starts",
+            "b is done",
+            "b is out",
+            "a is done",
+            "a is out",
+            "began c",
+            "c starts",
+            "a starts",
+            "b starts",
+            "stopping",
+            "c is out",
+            "a got 1",
+            "a ends",
+            "b got 2",
+            "b ends",
+            "call 1: 1 and 2",
+            "began d",
+            "d starts",
+            "stopping",
+            "d is out",
+            "e has the desk",
+            "raising",
+            "stopping",
+            "it is raised",
+            "e leaves the desk",
+            "g has the desk",
+            "g leaves the desk",
+            "a starts",
+            "b starts",
+            "dropped",
+            "it will fail",
+            "begin_to_fail: error: index 0 is out of range (the length is 0)",
+            "trap",
+        ]
+    );
+}
+
+/// The same, of work that stops as something else happens.
+#[test]
+fn started_work_stops_at_any_time() {
+    use Arg::{Str, U32};
+    let source = std::fs::read_to_string(world_dir().join("tasks.sq")).unwrap();
+    let agree = |steps: &[Step]| worlds_agree(&source, steps);
+    let printed = agree(&[
+        ("replace", vec![Str("a"), U32(20)]),
+        ("replace", vec![Str("b"), U32(20)]),
+        ("begin", vec![Str("c"), U32(1)]),
+        ("first-result", vec![]),
+    ]);
+    assert_eq!(
+        printed,
+        [
+            "a starts",
+            "b starts",
+            "a is out",
+            "began c",
+            "c starts",
+            "c is done",
+            "c is out"
+        ]
+    );
+    let printed = agree(&[("stops-after", vec![U32(0)]), ("stops-after", vec![U32(1)])]);
+    assert_eq!(printed, ["t0 is out", "t1 starts", "t1 is done", "t1 is out"]);
+    // The answer may come at any of these.
+    for turns in 2..8 {
+        agree(&[("stops-after", vec![U32(turns)])]);
+    }
+    let printed = agree(&[("fails-as-it-stops", vec![])]);
+    assert_eq!(
+        printed,
+        [
+            "fails_as_it_stops: error: index 0 is out of range (the length is 0)",
+            "trap"
+        ]
+    );
+    let printed = agree(&[("add-hook", vec![]), ("run-hooks", vec![])]);
+    assert_eq!(
+        printed,
+        [
+            "run_hooks: error: a task cannot start here: tasks run only while a call of an async export does",
+            "trap"
+        ]
+    );
+}
+
 #[test]
 fn a_world_s_resources_are_checked() {
     let source = res_source();
@@ -4895,6 +5035,11 @@ fn a_world_s_resources_are_checked() {
             "fn peek(t: Tally)",
             "fn peek(own t: Tally)",
             "the world lends peek its parameter 1: it cannot be own",
+        ),
+        (
+            "fn peek(t: Tally) -> U32 {",
+            "fn work() -> Int { await yield_now(); 1 }\nfn peek(t: Tally) -> U32 {\n    let _work = start work()",
+            "peek starts tasks, but the world exports it as a func, not an async func: tasks run only while an async func does",
         ),
         (
             "class Counter { var total: U64 }",

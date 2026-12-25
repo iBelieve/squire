@@ -5,6 +5,7 @@ use @/define/STREAM
 use @/tree/{Function, Stmt, TraitDef, Type}
 use @/types/Ty
 use @/package/code_only
+use @/started/starts_tasks
 
 pub class Defs {
     var fns: Map<Str, Function>,
@@ -22,11 +23,13 @@ pub class Defs {
     /// Whether the program defines a resource: only then does code keep track of what it
     /// has to drop later.
     has_resources: Bool,
+    /// Whether it starts tasks: only then does code that waits have a way to stop there.
+    starts: Bool,
 }
 
 /// Those that `blocks` define, whose last is the program, and whose first is the prelude.
 pub fn Defs.new(blocks: List<List<Stmt>>) -> Defs {
-    let defs = Defs { fns: Map(), prelude: Set(), defaults: Map(), keepers: Set(), has_resources: blocks.iter().any(fn(block) { block.iter().any(makes_resources) }) }
+    let defs = Defs { fns: Map(), prelude: Set(), defaults: Map(), keepers: Set(), has_resources: blocks.iter().any(fn(block) { block.iter().any(makes_resources) }), starts: blocks.iter().any(starts_tasks) }
     var traits: Map<Str, TraitDef> = Map()
     for (i, block) in blocks.iter().enumerate() {
         for stmt in block {
@@ -91,6 +94,7 @@ fn Type.has_stream(self) -> Bool {
         .Named { name, args } => name.means == STREAM || args.iter().any(fn(arg) { arg.has_stream() }),
         .Fn { params, ret, .. } => params.iter().any(fn(param) { param.has_stream() }) || names_stream(ret),
         .Tuple(parts) => parts.iter().any(fn(part) { part.has_stream() }),
+        .Lent(inner) => inner.has_stream(),
     }
 }
 

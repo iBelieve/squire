@@ -13,6 +13,10 @@ use @/types/Ty
 /// Whether an expression names a place, which goes on having its value.
 pub fn ExprKind.is_place(self) -> Bool { self is .Var(_) | .Argument(_) | .Field { .. } | .Index { .. } }
 
+/// Whether what the expression gives stays in a place, so that code which only looks at it
+/// does not drop it: not a value or a loan made for that code.
+pub fn Expr.stays(self) -> Bool { self.runs().is_place() && !self.note.is_lent }
+
 /// Run `code` in a scope and a frame of its own: what it owns drops as it ends. The value on
 /// the stack stays.
 pub fn Gen.framed(self, code: sync fn() -> Result<Nil, Str>) -> Result<Nil, Str> {
@@ -181,7 +185,7 @@ pub fn Gen.lend(self, expr: Expr, at: Int, ty: Ty, is_named: sync fn(Str) -> Boo
 }
 
 /// The values in the locals `lent` are used no more: drop what waited for that.
-fn Gen.end_lends(self, lent: List<(Int, Ty)>) -> Result<Nil, Str> {
+pub fn Gen.end_lends(self, lent: List<(Int, Ty)>) -> Result<Nil, Str> {
     for (local, ty) in lent.rev() {
         let ends = self.c.in_use(ty, ends: true)?
         self.emit_all([.LocalGet(local), .Call(ends)])
@@ -194,14 +198,20 @@ fn Gen.end_lends(self, lent: List<(Int, Ty)>) -> Result<Nil, Str> {
 
 /// Drop what waited until nothing used it, if that is so now, throwing the first failure.
 fn Gen.drop_unused(self) {
+    let first = self.settle_unowned()
+    self.throw_first(first)
+}
+
+/// Drop what waited until nothing used it, if that is so now: gives the local that the first
+/// failure is in, or null.
+pub fn Gen.settle_unowned(self) -> Int {
     let settle = self.c.settle(.Unowned)
-    let first = self.local(.Ref(self.c.m.rt_type("bytes")))
+    let string = self.c.m.rt_type("bytes")
+    let first = self.local(.Ref(string))
     let may_drop = self.c.m.rt_global("may_drop")
-    self.emit(.GlobalGet(may_drop))
-    self.when(fn() {
-        self.emit_all([.I32(0), .GlobalSet(may_drop), .Call(settle), .LocalSet(first)])
-        self.throw_first(first)
-    })
+    self.emit_all([.Null(string), .LocalSet(first), .GlobalGet(may_drop)])
+    self.when(fn() { self.emit_all([.I32(0), .GlobalSet(may_drop), .Call(settle), .LocalSet(first)]) })
+    first
 }
 
 /// Close the innermost frame, which was for the arguments of a call: gives what they use.
@@ -264,6 +274,10 @@ pub fn Gen.take(self, expr: Expr) -> Result<Nil, Str> {
 
 fn Gen.take_here(self, expr: Expr) -> Result<Nil, Str> {
     self.shared_value(expr)?
+    // It stays where it is.
+    if expr.note.is_lent {
+        return Ok(nil)
+    }
     match expr.runs() {
         .Var(name) | .Argument(name) => match self.lookup(name.means) {
             Some(.Local(local)) if !self.lent.contains(local) && self.c.checker.is_affine(self.ty(expr)) => self.emit_all([self.locals[local].zero(), .LocalSet(local)]),
@@ -332,10 +346,11 @@ pub fn Gen.bind_value(self, name: Str, is_boxed: Bool, ty: Ty) {
     if !is_boxed {
         let local = self.stash(val)
         self.bind(name, .Local(local))
-        if self.matching.lending {
-            self.lent.insert(local)
-        } else {
+        if !self.matching.lending {
             self.own(local, ty)
+        }
+        if self.matching.lending || self.matching.is_loan {
+            self.lent.insert(local)
         }
         return nil
     }

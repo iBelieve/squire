@@ -22,7 +22,7 @@ use @/handles/Glue
 use @/ops/{ELSE, I32_EQ, I32_EQZ, I32_NE, Op, REF_IS_NULL, RETURN, Val, function_code}
 use @/sites/REWINDING
 use @/structs/EXTEND_U
-use @/tasks/MEMORY
+use @/tasks/{F, MEMORY}
 use @/types/Ty
 
 /// A function that crosses: what messages call it, and what it takes and gives.
@@ -184,7 +184,15 @@ fn Gen.call_async(self, glue: Glue, func: Crosses, import: Int, value: Int, regi
     self.emit_all([.GlobalGet(m.rt_global("mode")), .I32(REWINDING), I32_EQ])
     let _ = self.open(.If(None))
     self.run("resumed")
-    self.emit_all([.GlobalGet(m.rt_global("current")), .Get { ty: m.rt_type("task"), field: MEMORY }, .LocalSet(region), ELSE])
+    self.emit_all([.GlobalGet(m.rt_global("current")), .Get { ty: m.rt_type("task"), field: MEMORY }, .LocalSet(region)])
+    if self.c.defs.starts {
+        self.emit(.GlobalGet(m.rt_global("mode")))
+        let _ = self.open(.If(None))
+        self.leave_call(glue, func)?
+        self.emit_all([.LocalGet(value), RETURN])
+        self.close()
+    }
+    self.emit(ELSE)
     self.run("region")
     self.emit(.LocalSet(region))
     let status = self.local(.I32)
@@ -210,6 +218,53 @@ fn Gen.call_async(self, glue: Glue, func: Crosses, import: Int, value: Int, regi
         self.emit(.LocalSet(value))
         Ok(nil)
     })
+}
+
+/// In the code of the async import `func`, the task that called it is to stop: the call goes on
+/// with what it was lent, and once it is done, its result drops.
+fn Gen.leave_call(self, glue: Glue, func: Crosses) -> Result<Nil, Str> {
+    let c = self.c
+    let is_affine = fn(ty: Ty) { c.checker.is_affine(ty) }
+    let lent = func.params.iter().enumerate().filter(fn(param) { param.1 is .Borrow(_) }).map(fn(param) { (param.0, glue.abis.squire(param.1)) }).filter(fn(param) { is_affine(param.1) }).to_list()
+    let kept = c.shapes.frame_type(lent.iter().map(fn(param) { self.val(param.1) }).to_list())
+    let task = c.m.rt_type("task")
+    let run = c.m.add_func(c.m.rt_type("task_fn"))
+    c.m.declare(run)
+    let gen = c.plain_gen("{func.name}.left", [.Ref(task)])
+    gen.emit_all([.I32(0), .GlobalSet(c.m.rt_global("mode"))])
+    gen.get_field(local: 0, ty: task, field: MEMORY)
+    let region = gen.stash(.I32)
+    var owned: List<(Int, Ty)> = []
+    if let Some(ty) = func.result {
+        let given = glue.abis.squire(ty)
+        if is_affine(given) {
+            let result = gen.local(gen.val(given))
+            gen.from_memory(glue, ty, ptr: region, offset: 0)?
+            gen.emit(.LocalSet(result))
+            owned.push((result, given))
+        }
+    }
+    gen.free_region(region)
+    gen.run("spawned_done")
+    let used = lent.iter().enumerate().map(fn(one) {
+        let (field, (_, ty)) = one
+        let local = gen.local(gen.val(ty))
+        gen.get_field(local: 0, ty: task, field: F)
+        gen.emit_all([.Cast(kept), .Get { ty: kept, field }, .LocalSet(local)])
+        (local, ty)
+    }).to_list()
+    gen.end_lends(used)?
+    gen.drop_all(owned)?
+    gen.define(run)?
+    for (local, ty) in lent {
+        self.emit_all([.LocalGet(local), .Call(c.in_use(ty, ends: false)?)])
+    }
+    for (local, _) in lent {
+        self.emit(.LocalGet(local))
+    }
+    self.emit_all([.New(kept), .RefFunc(run)])
+    self.run("leave_call")
+    Ok(nil)
 }
 
 // Exports.
@@ -385,6 +440,20 @@ pub fn Compiler.export_tasks(self, glue: Glue, func: Crosses, name: Str, target:
     Ok(nil)
 }
 
+/// Drop what was lent to the call of the export `func`.
+fn Gen.drop_lent(self, glue: Glue, func: Crosses) -> Result<Nil, Str> {
+    for (place, i) in glue.lent(func).iter().enumerate().to_list().rev() {
+        let ty = glue.abis.squire(func.params[i])
+        let drops = self.c.drop(ty)?
+        self.emit_all([.GlobalGet(self.c.m.rt_global("call")), .Get { ty: self.c.m.rt_type("call"), field: CALL_ARGS }, .I32(place), .Array { code: 0x0b, ty: self.c.m.rt_type("frames") }])
+        if let .Ref(held) = self.val(ty) {
+            self.emit(.Cast(held))
+        }
+        self.emit(.Call(drops))
+    }
+    Ok(nil)
+}
+
 /// The function that ends a call of the export, given what to wait for next: if that is
 /// nothing, its result goes to `returned`. It gives what it is given.
 fn Compiler.end_tasks(self, glue: Glue, func: Crosses, task: AsTask, returned: Int) -> Result<Int, Str> {
@@ -394,13 +463,14 @@ fn Compiler.end_tasks(self, glue: Glue, func: Crosses, task: AsTask, returned: I
     let failed = "{func.name}: error: "
     gen.emit(.LocalGet(0))
     gen.when(fn() { gen.emit_all([.LocalGet(0), RETURN]) })
-    // The call ends once its result is given, and the streams that it gave away are written.
-    let has_streams = glue.streams.len() > 0
+    // The call ends once its result is given, the streams that it gave away are written, and the
+    // tasks that it started are done.
+    let goes_on = glue.streams.len() > 0 || self.defs.starts
     let close = fn() {
         gen.run("close_call")
         gen.settle_retired()
     }
-    if has_streams {
+    if goes_on {
         gen.emit_all([.GlobalGet(m.rt_global("call")), .Get { ty: m.rt_type("call"), field: CALL_DONE }])
         let _ = gen.open(.If(None))
         gen.reported(failed, fn() {
@@ -414,18 +484,8 @@ fn Compiler.end_tasks(self, glue: Glue, func: Crosses, task: AsTask, returned: I
     gen.emit_all([.GlobalGet(task.result), .LocalSet(value)])
     gen.reported(failed, fn() {
         // What was lent to it drops, and then what globals held.
-        for (place, i) in glue.lent(func).iter().enumerate().to_list().rev() {
-            let ty = glue.abis.squire(func.params[i])
-            let drops = self.drop(ty)?
-            gen.emit_all([.GlobalGet(m.rt_global("call")), .Get { ty: m.rt_type("call"), field: CALL_ARGS }, .I32(place), .Array { code: 0x0b, ty: m.rt_type("frames") }])
-            if let .Ref(held) = gen.val(ty) {
-                gen.emit(.Cast(held))
-            }
-            gen.emit(.Call(drops))
-        }
-        if !has_streams {
-            close()
-        }
+        gen.drop_lent(glue, func)?
+        if goes_on { gen.settle_retired() } else { close() }
         Ok(nil)
     })?
     let region = gen.open_region()
@@ -436,7 +496,7 @@ fn Compiler.end_tasks(self, glue: Glue, func: Crosses, task: AsTask, returned: I
     gen.emit_all([.Call(returned), .LocalGet(region)])
     gen.run("region_end")
     gen.run("region_free")
-    if has_streams {
+    if goes_on {
         let next = gen.local(.I32)
         gen.reported(failed, fn() {
             gen.run("go_on_spawned")

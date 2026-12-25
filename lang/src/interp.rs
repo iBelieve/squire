@@ -72,6 +72,9 @@ pub struct Scope {
     /// A function's parameters that borrow a resource for the call: the
     /// caller still owns them, so they are not dropped when it returns.
     lent: RefCell<Vec<Rc<str>>>,
+    /// The variables that name a loan: nothing moves it out of them, and it
+    /// ends with the scope.
+    loans: RefCell<Vec<Rc<str>>>,
     /// The type parameters (as bits) of the function this is in that stand
     /// for resources in this call of it.
     resources: u64,
@@ -90,6 +93,7 @@ impl Scope {
         Rc::new(Scope {
             vars: RefCell::new(Vec::new()),
             lent: RefCell::new(Vec::new()),
+            loans: RefCell::new(Vec::new()),
             resources,
             parent,
         })
@@ -107,6 +111,22 @@ impl Scope {
             Some((_, slot)) => *slot = value,
             None => vars.push((name.clone(), value)),
         }
+    }
+
+    /// Note how it keeps the value of its variable `name`: `lent` for the
+    /// call, or as a loan.
+    fn keeps(&self, name: Rc<str>, lent: bool, is_loan: bool) {
+        if lent {
+            self.lent.borrow_mut().push(name);
+        } else if is_loan {
+            self.loans.borrow_mut().push(name);
+        }
+    }
+
+    /// Note that all its variables name a loan.
+    fn names_loan(&self) {
+        let names = self.vars.borrow().iter().map(|(name, _)| name.clone()).collect();
+        *self.loans.borrow_mut() = names;
     }
 }
 
@@ -193,6 +213,8 @@ pub enum Flow {
     Continue,
     /// To the `else` of the [`Expr::IfAll`] around it.
     ToElse,
+    /// The task is to stop: it leaves every function ([`started`]).
+    Stop,
 }
 
 type Eval = Result<Value, Flow>;
@@ -266,8 +288,10 @@ struct TraitDefaults {
 }
 
 mod lend;
+mod started;
 use lend::Lent;
 pub(crate) use lend::Made;
+pub use started::Work;
 
 /// The interpreter. A clone runs the same program: they share its
 /// [`State`]. A Stream's writer keeps one, as it runs between the calls
@@ -330,8 +354,16 @@ pub struct State {
     walks: RefCell<Vec<Rc<lend::Walk>>>,
     /// How many calls of a module's exports [`Interp::calls`] made so far.
     called: Cell<u64>,
+    /// Whether the program is a module: only calls of its exports that can
+    /// wait may start tasks ([`Tasks::can_start`]).
+    pub in_module: Cell<bool>,
     /// The tasks `at_once` started, and which may run.
     tasks: RefCell<Tasks>,
+    /// The calls of a module's exports that are done, but started what goes
+    /// on ([`Interp::calls`]).
+    open: RefCell<Vec<Open>>,
+    /// What the running call asked to stop that another one started.
+    elsewhere: RefCell<Vec<Rc<Work>>>,
     /// Where `yield` puts its item: the slot of each Iter whose code is
     /// running, the innermost last.
     yielding: RefCell<Vec<Rc<Slot>>>,
@@ -633,7 +665,10 @@ impl Interp {
         self.retired.borrow_mut().clear();
         // What a Stream that a global holds still uses drops once it is done.
         self.unowned.borrow_mut().retain(lend::is_used);
-        *self.tasks.borrow_mut() = Tasks::default();
+        // What an earlier input started goes on.
+        if !self.tasks.borrow().goes_on() {
+            self.tasks.take();
+        }
     }
 
     /// Drop `old`, which a global held, once this input (or call) ends.
@@ -669,7 +704,7 @@ impl Interp {
         self.hoist_globals(program);
         for stmt in &program.stmts {
             let value = self.run_top(stmt).map_err(|e| e.message)?;
-            if matches!(&stmt.kind, StmtKind::Expr(expr) if !is_place(expr)) {
+            if matches!(&stmt.kind, StmtKind::Expr(expr) if !stays(expr)) {
                 self.drop_value(value).map_err(message)?;
             }
         }
@@ -688,7 +723,9 @@ impl Interp {
             }
         }
         // A Stream among them is done with what it used.
-        first.and(self.drop_unused().map_err(message))
+        first
+            .and(self.drop_unused().map_err(message))
+            .and_then(|()| self.settle().map_err(message))
     }
 
     /// Drop every global's resources, as the session forgets them.
@@ -926,7 +963,8 @@ impl Interp {
             Value::Mask16(_) => "Mask16".into(),
             Value::List(_) => "List".into(),
             Value::Iter(_) => "Iter".into(),
-            Value::Writer(_) => return None,
+            Value::Writer(_) | Value::Started(_) => return None,
+            Value::Loan(_) => return self.type_key(&value.seen()),
             Value::Range(..) => "Range".into(),
             Value::Record(record) => record.name.clone(),
             Value::Object(object) => object.name.clone(),
@@ -968,7 +1006,7 @@ impl Interp {
             Err(Flow::Return(Value::Case(name, Some(e)))) if &*name == "Result.Err" => {
                 Err(self.error(e.value().display()))
             }
-            Err(Flow::Return(_) | Flow::Break | Flow::Continue | Flow::ToElse) => {
+            Err(Flow::Return(_) | Flow::Break | Flow::Continue | Flow::ToElse | Flow::Stop) => {
                 Err(self.error("return, break or continue outside where it belongs".into()))
             }
         }
@@ -1072,7 +1110,7 @@ impl Interp {
                     self.take(expr, env).await
                 }
                 // A resource made and not kept ends here.
-                StmtKind::Expr(expr) if !is_place(expr) => self
+                StmtKind::Expr(expr) if !stays(expr) => self
                     .stmt(stmt, env.clone())
                     .await
                     .and_then(|value| self.drop_value(value).map(|()| Value::Nil)),
@@ -1121,6 +1159,15 @@ impl Interp {
         while let Some(value) = stack.pop() {
             match value {
                 value if value.holds_resource() && self.drops_later(&value) => {}
+                // Its owner may have waited for this.
+                Value::Loan(loan) => {
+                    if loan.end() {
+                        let dropped = self.drop_unused();
+                        if first.is_ok() {
+                            first = dropped;
+                        }
+                    }
+                }
                 Value::Object(object) if object.resource => {
                     let method = format!("{}.drop", object.name);
                     if let Some(f) = self.global(&method) {
@@ -1204,6 +1251,7 @@ impl Interp {
         if let Expr::Field(..) = expr.node {
             let value = self.expr(expr, env).await?;
             if value.holds_resource()
+                && !expr.is_lent()
                 && let Some((name, path)) = field_path(expr)
                 && !is_lent(name, env)
             {
@@ -1218,11 +1266,12 @@ impl Interp {
         let mut scope = env.as_deref();
         while let Some(s) = scope {
             if let Some((_, slot)) = s.vars.borrow_mut().iter_mut().find(|(n, _)| n == name) {
-                return Ok(if slot.holds_resource() && !lent {
-                    std::mem::replace(slot, Value::Nil)
-                } else {
-                    self.shared(expr, slot.clone())?
-                });
+                return match slot.holds_resource() {
+                    // A use of it, which leaves it where it is.
+                    true if expr.borrows() => Ok(slot.loaned()),
+                    true if !lent && !expr.is_lent() => Ok(std::mem::replace(slot, Value::Nil)),
+                    _ => self.shared(expr, slot.clone()),
+                };
             }
             scope = s.parent.as_deref();
         }
@@ -1259,14 +1308,15 @@ impl Interp {
                 None if own => self.take(arg, env).await,
                 None => self.expr(arg, env).await,
             };
-            let value = match value {
+            let mut value = match value {
                 Ok(value) => value,
                 Err(flow) => return Err(self.abandon_lent(lent, flow, taken)),
             };
-            if value.holds_resource() && (own || !is_place(arg)) {
+            if value.holds_resource() && (own || !stays(arg)) {
                 taken.push(value.clone());
                 if !own {
-                    temps.push(value.clone());
+                    let seen = value.seen();
+                    temps.push(std::mem::replace(&mut value, seen));
                 }
             } else if value.holds_resource() {
                 lent.join(self.lend(&value));
@@ -1420,8 +1470,13 @@ impl Interp {
                 Ok(Value::Nil)
             }
             StmtKind::Expr(expr) => self.expr(expr, env).await,
-            StmtKind::Let(name, _, value, _) => {
-                let value = self.take(value, env).await?;
+            StmtKind::Let(name, _, expr, _) => {
+                let value = self.take(expr, env).await?;
+                if expr.is_lent()
+                    && let Some(scope) = env
+                {
+                    scope.loans.borrow_mut().push(name.clone());
+                }
                 // A global defined again drops what it held.
                 if env.is_none()
                     && let Some(old) = self.global(name).filter(|v| v.holds_resource())
@@ -1437,8 +1492,9 @@ impl Interp {
                 let lends = env.is_some()
                     && match &value.node {
                         Expr::Var(name) => !is_owned(name, env),
-                        value => is_place(value),
+                        _ => stays(value),
                     };
+                let is_loan = value.is_lent();
                 let value = match lends {
                     true => self.expr(value, env).await?,
                     false => self.take(value, env).await?,
@@ -1460,14 +1516,15 @@ impl Interp {
                         self.retire(old);
                     }
                     self.define(&name, part, env);
-                    if lends && let Some(scope) = env {
-                        scope.lent.borrow_mut().push(name);
+                    if let Some(scope) = env {
+                        scope.keeps(name, lends, is_loan);
                     }
                 }
                 Ok(Value::Nil)
             }
             StmtKind::LetElse(pattern, value, otherwise) => {
                 let (subject, lends) = self.subject(value, env).await?;
+                let is_loan = value.is_lent();
                 let Some((parts, unbound)) = self.fits(pattern, &subject, lends, env) else {
                     // What does not fit ends here, before the else.
                     if !lends {
@@ -1482,8 +1539,8 @@ impl Interp {
                 self.drop_all(unbound)?;
                 for (name, part) in std::mem::take(&mut *parts.vars.borrow_mut()) {
                     self.define(&name, part, env);
-                    if lends && let Some(scope) = env {
-                        scope.lent.borrow_mut().push(name);
+                    if let Some(scope) = env {
+                        scope.keeps(name, lends, is_loan);
                     }
                 }
                 Ok(Value::Nil)
@@ -1609,8 +1666,14 @@ impl Interp {
             let item = item?;
             self.goes(expr, risk::IN);
             // The round owns its item, unless it moves it on, or is lent it.
+            let is_lent = it.lends && !item.has_loan();
+            let item = if is_lent && it.loans.get() {
+                item.loaned()
+            } else {
+                item
+            };
             let scope = Scope::new(env.clone());
-            if it.lends {
+            if is_lent && !it.loans.get() {
                 scope.lent.borrow_mut().push(name.clone());
             }
             scope.define(name, item);
@@ -1774,7 +1837,7 @@ impl Interp {
             },
             Expr::Str(s) => Value::Str(s.clone()),
             Expr::Var(name) => match self.lookup(name, env) {
-                Some(value) => value,
+                Some(value) => value.seen(),
                 None => return self.fail(format!("{name} has no value yet (its definition has not run)")),
             },
             Expr::Case(case) => Value::Case(case.full(), None),
@@ -1791,6 +1854,7 @@ impl Interp {
             _ => unreachable!("not a simple expression"),
         })
         .and_then(|value| self.shared(expr, value))
+        .map(|value| if expr.borrows() { value.loaned() } else { value })
     }
 
     fn step(&self) -> Result<(), Flow> {
@@ -1807,8 +1871,15 @@ impl Interp {
     /// Evaluate an expression that needs a future.
     fn nested<'a>(&'a self, expr: &'a At<Expr>, env: &'a Option<Env>) -> Fut<'a, Eval> {
         match &expr.node {
-            Expr::Call(..) => self.counted(None, self.eval_call(expr, env)),
-            Expr::Method(..) => self.counted(None, self.eval_method(expr, env)),
+            Expr::Call(..) if !expr.borrows() => self.counted(None, self.eval_call(expr, env)),
+            Expr::Method(..) if !expr.borrows() => self.counted(None, self.eval_method(expr, env)),
+            Expr::Call(..) | Expr::Method(..) => self.counted(None, async move {
+                let value = match &expr.node {
+                    Expr::Call(..) => self.eval_call(expr, env).await?,
+                    _ => self.eval_method(expr, env).await?,
+                };
+                Ok(value.loaned())
+            }),
             Expr::While(..) | Expr::WhileLet(..) | Expr::For(..) => {
                 self.counted(None, self.eval_loop(expr, env))
             }
@@ -1860,6 +1931,11 @@ impl Interp {
             | Expr::Case(_)
             | Expr::Await(_) => {
                 unreachable!("Interp::expr evaluates these")
+            }
+            Expr::List(items, owns) if expr.borrows() => {
+                // It has no items: nothing that is made here is lent.
+                debug_assert!(items.is_empty());
+                Value::list_of(Vec::new(), owns.given(resources_in(env))).loaned()
             }
             Expr::List(items, owns) => {
                 let mut values = Vec::with_capacity(items.len());
@@ -1921,12 +1997,17 @@ impl Interp {
                 unreachable!("Interp::nested evaluates these apart, which keeps this one's stack small")
             }
             Expr::Index(base, index) => {
-                let base = self.expr(base, env).await?;
-                let index = self.expr(index, env).await?;
-                match base {
+                let held = self.expr(base, env).await?;
+                let index = match self.expr(index, env).await {
+                    Ok(index) => index,
+                    Err(flow) if stays(base) => return Err(flow),
+                    Err(flow) => return Err(self.abandon(flow, vec![held])),
+                };
+                let value = match held.seen() {
                     map @ Value::Object(_) => self.call_method("Map.at", vec![map, index]).await?,
-                    base => self.item_now(&base, &index)?,
-                }
+                    list => self.item_now(&list, &index)?,
+                };
+                self.part_of(expr, base, held, value)?
             }
             Expr::Block(block) | Expr::Body(block) => match self.block(block, env).await {
                 Err(Flow::Return(value)) if matches!(expr.node, Expr::Body(_)) => value,
@@ -1964,7 +2045,7 @@ impl Interp {
                         Piece::Code(expr) => {
                             let value = self.expr(expr, env).await?;
                             let shown = value.display();
-                            if !is_place(expr) {
+                            if !stays(expr) {
                                 self.drop_value(value)?;
                             }
                             let value = shown;
@@ -1978,49 +2059,35 @@ impl Interp {
                 }
                 Value::str(&text)
             }
-            Expr::Field(base, field) => match self.expr(base, env).await? {
-                Value::Record(record) => {
-                    let Some((_, value)) = record.fields.iter().find(|(f, _)| f == field) else {
-                        return self.fail(format!("{} has no field {field}", record.name));
-                    };
-                    let value = value.clone();
-                    // Resources made just to read a field end here.
-                    if record.owns && !is_place(base) {
-                        self.drop_value(Value::Record(record))?;
+            Expr::Field(base, field) => {
+                let held = self.expr(base, env).await?;
+                let value = match held.seen() {
+                    Value::Record(record) => match record.fields.iter().find(|(f, _)| f == field) {
+                        Some((_, value)) => value.clone(),
+                        None => return self.fail(format!("{} has no field {field}", record.name)),
+                    },
+                    Value::Tuple(tuple) => {
+                        match field.parse::<usize>().ok().and_then(|i| tuple.parts.get(i)) {
+                            Some(value) => value.clone(),
+                            None => return self.fail(format!("this tuple has no part {field}")),
+                        }
                     }
-                    value
-                }
-                Value::Tuple(tuple) => {
-                    let Some(value) = field.parse::<usize>().ok().and_then(|i| tuple.parts.get(i)) else {
-                        return self.fail(format!("this tuple has no part {field}"));
-                    };
-                    let value = value.clone();
-                    // As a record's field.
-                    if tuple.owns && !is_place(base) {
-                        self.drop_value(Value::Tuple(tuple))?;
+                    Value::Object(object) => match object.get(field) {
+                        Some(value) => value,
+                        None => return self.fail(format!("{} has no field {field}", object.name)),
+                    },
+                    _ => {
+                        return self.fail(format!(
+                            "only records, tuples and objects have fields, like .{field}"
+                        ));
                     }
-                    value
-                }
-                Value::Object(object) => {
-                    let Some(value) = object.get(field) else {
-                        return self.fail(format!("{} has no field {field}", object.name));
-                    };
-                    // A resource made just to read its field ends here.
-                    if !is_place(base) {
-                        self.drop_value(Value::Object(object))?;
-                    }
-                    value
-                }
-                _ => {
-                    return self.fail(format!(
-                        "only records, tuples and objects have fields, like .{field}"
-                    ));
-                }
-            },
+                };
+                self.part_of(expr, base, held, value)?
+            }
             Expr::Match(subject_expr, arms, form) => {
                 let (subject, lends) = match form {
                     // It only looks at a variable too.
-                    Form::Is if is_place(subject_expr) => (self.expr(subject_expr, env).await?, true),
+                    Form::Is if stays(subject_expr) => (self.expr(subject_expr, env).await?, true),
                     _ => self.subject(subject_expr, env).await?,
                 };
                 if lends && subject.holds_resource() {
@@ -2030,6 +2097,7 @@ impl Interp {
                 }
                 return self.arms(expr, subject, lends, arms, form, env).await;
             }
+            Expr::Start(call) => Box::pin(self.start_work(call, env)).await?,
             Expr::Try(inner) => match self.take(inner, env).await? {
                 Value::Case(name, Some(value)) if matches!(&*name, "Option.Some" | "Result.Ok") => {
                     self.goes(expr, risk::IN);
@@ -2042,6 +2110,19 @@ impl Interp {
                 _ => return self.fail("? works on an Option or a Result".into()),
             },
         })
+    }
+
+    /// `value`, a field or an item that `expr` read from `held`, the value of
+    /// `base`: resources made, or lent, just to read it end here.
+    fn part_of(&self, expr: &At<Expr>, base: &At<Expr>, held: Value, value: Value) -> Eval {
+        let value = match expr.borrows() {
+            true => value.loaned(),
+            false => value.seen(),
+        };
+        if held.holds_resource() && !stays(base) {
+            self.drop_value(held)?;
+        }
+        Ok(value)
     }
 
     /// Evaluate a loop.
@@ -2074,6 +2155,9 @@ impl Interp {
                         break;
                     };
                     self.goes(expr, risk::IN);
+                    if !lends && value_expr.is_lent() {
+                        scope.names_loan();
+                    }
                     let lent = match lends {
                         true => self.lend(&subject),
                         false => Lent::default(),
@@ -2114,9 +2198,9 @@ impl Interp {
                 let iterated = self.expr(iter, env).await?;
                 // A list of resources made just to loop over ends after
                 // the loop, however it ends; its items are lent to it.
-                let temp = (!is_place(crate::ast::loop_head(iter)) && iterated.holds_resource())
+                let temp = (!stays(crate::ast::loop_head(iter)) && iterated.holds_resource())
                     .then(|| iterated.clone());
-                let result = match iterated {
+                let result = match iterated.seen() {
                     // A list is walked where it is.
                     Value::List(list) => {
                         let len = list.borrow().len();
@@ -2338,6 +2422,9 @@ impl Interp {
                     }
                 }
                 self.goes(expr, risk::arm(i));
+                if !lends && matches!(expr, Expr::Match(subject, ..) if subject.is_lent()) {
+                    scope.names_loan();
+                }
                 drop(subject);
                 self.drop_all(unbound)?;
                 self.line.set(arm.pos.line);
@@ -2368,7 +2455,7 @@ impl Interp {
     async fn subject(&self, expr: &At<Expr>, env: &Option<Env>) -> Result<(Value, bool), Flow> {
         let lends = match &expr.node {
             Expr::Var(name) => !is_owned(name, env),
-            expr => is_place(expr),
+            _ => stays(expr),
         };
         let value = match lends {
             true => self.expr(expr, env).await?,
@@ -2836,17 +2923,31 @@ impl Interp {
         {
             let import = *import as u32;
             // The import's index, and which arguments it owns.
-            args.drain(..2.min(args.len()));
+            let owned = args.drain(..2.min(args.len())).nth(1);
+            let owned = owned.map_or(0, |mask| if let Value::Int(mask) = mask { mask } else { 0 });
+            let lent: Vec<Value> = (args.iter().enumerate())
+                .filter(|(i, arg)| owned >> i & 1 == 0 && arg.holds_resource())
+                .map(|(_, arg)| arg.clone())
+                .collect();
             self.charge(args.iter().map(size).sum())?;
-            let result = match host.call(import, args) {
-                Ok(Called::Done(value)) => return Ok(value),
-                Ok(Called::UnderWay(call)) => self.wait_host(call).await,
-                Err(message) => Err(message),
+            return match host.call(import, args) {
+                Ok(Called::Done(value)) => Ok(value),
+                Ok(Called::UnderWay(call)) => self.wait_host(call, &lent).await,
+                Err(message) => self.fail(message),
             };
-            return result.or_else(|message| self.fail(message));
         }
         match name {
             "yield_now" => return self.yield_now().await,
+            "__finish" => {
+                let stops = self.finish_first(matches!(args[0], Value::Bool(true)));
+                return Ok(Value::Bool(stops));
+            }
+            "__done" | "__result" | "__end" => {
+                return match args.first() {
+                    Some(Value::Started(work)) => self.of_work(name, work),
+                    _ => self.fail(format!("{name}: expected a task")),
+                };
+            }
             "__look" => return self.look(matches!(args[0], Value::Bool(true))).await,
             "at_once" => {
                 let fs = match &args[0] {
@@ -2930,11 +3031,22 @@ impl Interp {
             );
             return Ok(Value::Iter(Rc::new(IterCall {
                 lends,
+                loans: Cell::default(),
                 f: f.clone(),
                 args: RefCell::new(Some(args)),
                 made: RefCell::default(),
                 resources,
             })));
+        }
+        if let Value::Fn(closure) = f {
+            for (at, arg) in args.iter().enumerate() {
+                if let Value::Iter(it) = arg
+                    && it.lends
+                    && closure.def.gives_items(at)
+                {
+                    it.loans.set(true);
+                }
+            }
         }
         self.apply_now(f, args, resources).await
     }
@@ -3229,12 +3341,13 @@ fn resources_in(env: &Option<Env>) -> u64 {
 }
 
 /// Whether `name` is a local variable in `env` that owns its value: not
-/// a global, and not lent to the function.
+/// a global, and not lent to the function or by one.
 fn is_owned(name: &str, env: &Option<Env>) -> bool {
     let mut scope = env.as_deref();
     while let Some(s) = scope {
         if s.vars.borrow().iter().any(|(n, _)| &**n == name) {
-            return !s.lent.borrow().iter().any(|n| &**n == name);
+            let is_noted = |names: &RefCell<Vec<Rc<str>>>| names.borrow().iter().any(|n| &**n == name);
+            return !is_noted(&s.lent) && !is_noted(&s.loans);
         }
         scope = s.parent.as_deref();
     }
@@ -3339,15 +3452,22 @@ pub fn is_place(expr: &Expr) -> bool {
     matches!(expr, Expr::Var(_) | Expr::Field(..) | Expr::Index(..))
 }
 
+/// Whether what `expr` gives stays in a place, so that code which only looks
+/// at it does not drop it: not a value or a loan made for that code.
+pub fn stays(expr: &At<Expr>) -> bool {
+    is_place(expr) && !expr.is_lent()
+}
+
 // Tasks.
 //
-// A task is a call `at_once` started, or the program itself (task 0).
-// The program is one future, and polling it runs one task: the one
-// `Tasks::current` names, which each `AtOnce` on the way down passes
+// A task is a call `at_once` started, one `start` did, or the program itself
+// (task 0). The program is one future, as is each call that `start` started
+// ([`started`]), and polling one runs one task under it: the one
+// `Tasks::current` names, which each `at_once` on the way down passes
 // to the child it belongs to. A task suspends by returning `Pending`,
 // after it put itself in the run queue (`yield_now`) or while its
 // children run (`at_once`) or a call of the host's is under way
-// (`wait_host`); `drive` then runs the next one queued. Each call of a
+// (`wait_host`); `Interp::drive` then runs the next one queued. Each call of a
 // module's export is a program of its own: `calls` runs several that
 // overlap.
 
@@ -3379,6 +3499,20 @@ struct Tasks {
     ran: bool,
     looked: bool,
     news: bool,
+    /// What `start` started that is not done, by its task.
+    works: HashMap<usize, Rc<Work>>,
+    /// The task that has its turn.
+    turn: Option<usize>,
+    /// The tasks that are to stop, those of them that waited since and now
+    /// do, and how many things each task is to finish before it does.
+    asked: HashSet<usize>,
+    stopping: HashSet<usize>,
+    finishing: HashMap<usize, u32>,
+    /// The calls of the host's under way whose callers stopped, with what
+    /// they still use.
+    orphans: HashMap<u32, lend::Lent>,
+    /// Whether tasks can start, in a call of a module's export.
+    can_start: bool,
 }
 
 /// In the queue of tasks of a call of a module's export, once it first
@@ -3394,9 +3528,10 @@ const LINE: &str = "line";
 /// Why [`Interp::drive`] fails.
 const STUCK: &str = "every task is waiting, and nothing will wake them";
 
-/// A call of a module's export that is not done.
-struct Open<'a> {
-    call: Fut<'a, Eval>,
+/// A call of a module's export that is not done, or started what goes on.
+struct Open {
+    /// Its code, until it is done.
+    call: Option<Fut<'static, Eval>>,
     started: bool,
     /// Its tasks and what the running one keeps, while it has no turn.
     tasks: Tasks,
@@ -3425,6 +3560,11 @@ impl Tasks {
         }
     }
 
+    /// Whether the host's call `number` is one of theirs.
+    fn called(&self, number: u32) -> bool {
+        self.callers.contains_key(&number) || self.orphans.contains_key(&number)
+    }
+
     /// Whether `task` is `ancestor` or one it started, or one they started...
     fn within(&self, mut task: usize, ancestor: usize) -> bool {
         loop {
@@ -3440,45 +3580,26 @@ impl Tasks {
 }
 
 impl Interp {
-    /// Run `future` (a top-level statement, or a call), and every task it
-    /// starts, until it is done.
-    fn drive(&self, future: impl Future<Output = Eval>) -> Eval {
-        let mut future = pin!(future);
-        let mut cx = Context::from_waker(Waker::noop());
-        loop {
-            self.tasks.borrow_mut().ran = true;
-            if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
-                return value;
-            }
-            let next = {
-                let mut tasks = self.tasks.borrow_mut();
-                tasks.turn_done();
-                tasks.queue.pop_front()
-            };
-            let Some(task) = next else {
-                return self.fail(STUCK.into());
-            };
-            self.switch(task);
-        }
-    }
-
     /// Call each function with its arguments, as a component does whose
     /// callers don't wait for each other: each starts, in order, and has a
     /// turn until it is done or all its tasks that can run did; then they
     /// go on in turns, while the host finishes calls of theirs. As each is
     /// done, `ended` gets its place in `calls` and what it gave. The first
-    /// error `ended` gives ends them all, as a component traps.
+    /// error `ended` gives ends them all, as a component traps. Each says
+    /// whether it can start tasks.
     pub fn calls(
         &self,
-        calls: Vec<(Value, Vec<Value>)>,
+        calls: Vec<(Value, Vec<Value>, bool)>,
         mut ended: impl FnMut(usize, Eval) -> Result<(), String>,
     ) -> Result<(), String> {
-        let mut open: Vec<Option<Open>> = Vec::new();
+        // Calls that are done but started what goes on.
+        let mut open: Vec<Option<Open>> = self.open.take().into_iter().map(Some).collect();
+        let before = open.len();
         let mut turn = |open: &mut Vec<Option<Open>>, i: usize, done| {
             let call = open[i].as_mut().expect("an open call");
             let result = self.turn(call, done);
             let news = std::mem::take(&mut call.tasks.news);
-            if result.is_some() {
+            if call.call.is_none() && !call.tasks.goes_on() {
                 open[i] = None;
             }
             if news {
@@ -3486,25 +3607,44 @@ impl Interp {
                     other.can_run |= !other.tasks.looking.is_empty();
                 }
             }
-            result.map_or(Ok(()), |result| ended(i, result))
+            self.stop_elsewhere(open.iter_mut().flatten());
+            match result {
+                Some(result) if i >= before => {
+                    let after = ended(i - before, result);
+                    // What it drops may be what another call started.
+                    self.stop_elsewhere(open.iter_mut().flatten());
+                    after
+                }
+                Some(Err(Flow::Error(e))) => Err(e.report(true)),
+                _ => Ok(()),
+            }
         };
-        let count = calls.len();
-        for (i, (f, args)) in calls.iter().enumerate() {
+        for i in 0..before {
+            if open[i].as_ref().is_some_and(|call| call.can_run) {
+                turn(&mut open, i, None)?;
+            }
+        }
+        for (f, args, can_start) in calls {
             self.called.set(self.called.get() + 1);
+            let own = self.clone();
             open.push(Some(Open {
-                call: Box::pin(self.apply(f, args.clone(), 0)),
+                call: Some(Box::pin(async move { own.apply(&f, args, 0).await })),
                 started: false,
                 tasks: Tasks {
                     call: self.called.get(),
+                    can_start,
                     ..Tasks::default()
                 },
                 saved: Saved::default(),
                 can_run: true,
             }));
-            turn(&mut open, i, None)?;
+            let last = open.len() - 1;
+            turn(&mut open, last, None)?;
         }
+        let count = open.len();
         let mut last = 0;
-        while let Some(any) = open.iter().position(Option::is_some) {
+        // What they started goes on in the next ones.
+        while open.iter().flatten().any(|call| call.call.is_some()) {
             // The next that can run, after the last that did.
             let next = (1..=count)
                 .map(|k| (last + k) % count)
@@ -3513,68 +3653,104 @@ impl Interp {
             let i = match (&done, next) {
                 (Some((number, _)), _) => open
                     .iter()
-                    .position(|call| {
-                        call.as_ref()
-                            .is_some_and(|c| c.tasks.callers.contains_key(number))
-                    })
+                    .position(|call| call.as_ref().is_some_and(|c| c.tasks.called(*number)))
                     .expect("a call under way"),
                 (None, Some(i)) => i,
-                (None, None) => return ended(any, self.fail(STUCK.into())),
+                (None, None) => break,
             };
             last = i;
             turn(&mut open, i, done)?;
         }
+        if let Some(any) = open
+            .iter()
+            .position(|call| call.as_ref().is_some_and(|c| c.call.is_some()))
+        {
+            return ended(any - before, self.fail(STUCK.into()));
+        }
+        *self.open.borrow_mut() = open.into_iter().flatten().collect();
         Ok(())
     }
 
     /// Run the tasks of `open` that can, each once, after a call of the
-    /// host's it made is `done`, if one is: its result, if that ends it.
+    /// host's it made is `done`, if one is: its result, if it gave that now,
+    /// or how something failed.
     fn turn(&self, open: &mut Open, done: Option<(u32, Result<Value, String>)>) -> Option<Eval> {
         self.swap(open);
+        let result = self.turn_in(open, done);
+        self.tasks.borrow_mut().queue.retain(|&task| task != OTHERS_TURN);
+        open.can_run = !self.tasks.borrow().queue.is_empty();
+        self.swap(open);
+        result
+    }
+
+    fn turn_in(&self, open: &mut Open, done: Option<(u32, Result<Value, String>)>) -> Option<Eval> {
         let mut start = !std::mem::replace(&mut open.started, true);
         if !start {
-            let mut tasks = self.tasks.borrow_mut();
             if let Some((number, result)) = done {
-                let task = tasks.callers.remove(&number).expect("a call under way");
-                tasks.results.insert(task, result);
-                tasks.queue.push_back(task);
+                let caller = self.tasks.borrow_mut().callers.remove(&number);
+                match (caller, result) {
+                    (Some(task), result) => {
+                        let mut tasks = self.tasks.borrow_mut();
+                        tasks.results.insert(task, result);
+                        tasks.queue.push_back(task);
+                    }
+                    // Who made it stopped.
+                    (None, Ok(value)) => {
+                        let lent = self
+                            .tasks
+                            .borrow_mut()
+                            .orphans
+                            .remove(&number)
+                            .unwrap_or_default();
+                        let used = self.give_back(lent, Ok(Value::Nil));
+                        if let Err(flow) = used.and_then(|_| self.drop_value(value)) {
+                            return Some(Err(flow));
+                        }
+                    }
+                    (None, Err(message)) => return Some(self.fail(message)),
+                }
             }
+            let mut tasks = self.tasks.borrow_mut();
             // Other calls may have run.
             let looking = std::mem::take(&mut tasks.looking);
             tasks.queue.extend(looking);
             tasks.queue.push_back(OTHERS_TURN);
         }
-        let mut cx = Context::from_waker(Waker::noop());
-        let result = loop {
+        let mut given = None;
+        loop {
             if !start {
                 let next = self.tasks.borrow_mut().queue.pop_front();
                 let Some(task) = next else {
-                    break Some(self.fail(STUCK.into()));
+                    return Some(self.fail(STUCK.into()));
                 };
                 if task == OTHERS_TURN {
                     let tasks = self.tasks.borrow();
-                    open.can_run = !tasks.queue.is_empty();
-                    if open.can_run || !tasks.callers.is_empty() || !tasks.looking.is_empty() {
-                        break None;
-                    }
+                    let stuck = tasks.queue.is_empty()
+                        && tasks.callers.is_empty()
+                        && tasks.looking.is_empty()
+                        && open.call.is_some();
                     drop(tasks);
-                    break Some(self.fail(STUCK.into()));
+                    return if stuck {
+                        Some(self.fail(STUCK.into()))
+                    } else {
+                        given
+                    };
                 }
                 self.switch(task);
             }
-            self.tasks.borrow_mut().ran = true;
-            let polled = open.call.as_mut().poll(&mut cx);
-            self.tasks.borrow_mut().turn_done();
-            if let Poll::Ready(value) = polled {
-                break Some(value);
+            if let Poll::Ready(value) = self.resume(open.call.as_mut()) {
+                open.call = None;
+                if value.is_err() || !self.tasks.borrow().goes_on() {
+                    return Some(value);
+                }
+                // What it started runs on until all of that waits.
+                given = Some(value);
             }
             if start {
                 self.tasks.borrow_mut().queue.push_back(OTHERS_TURN);
                 start = false;
             }
-        };
-        self.swap(open);
-        result
+        }
     }
 
     /// Put the tasks of `open` in the interpreter, or take them out.
@@ -3585,19 +3761,37 @@ impl Interp {
     }
 
     /// Wait for the host's call number `call`, for its result: the other
-    /// tasks run meanwhile.
-    async fn wait_host(&self, call: u32) -> Result<Value, String> {
+    /// tasks run meanwhile. If this one stops, the call goes on, and still
+    /// uses what is `lent` to it.
+    async fn wait_host(&self, call: u32, lent: &[Value]) -> Eval {
         let task = {
             let mut tasks = self.tasks.borrow_mut();
             let task = tasks.current;
             tasks.callers.insert(call, task);
             task
         };
-        std::future::poll_fn(|_| match self.tasks.borrow_mut().results.remove(&task) {
-            Some(result) => Poll::Ready(result),
-            None => Poll::Pending,
+        let result = std::future::poll_fn(|_| {
+            let mut tasks = self.tasks.borrow_mut();
+            match tasks.results.remove(&task) {
+                None if !tasks.stopping.contains(&task) => Poll::Pending,
+                result => Poll::Ready(result),
+            }
         })
-        .await
+        .await;
+        match result {
+            Some(Err(message)) => self.fail(message),
+            Some(Ok(value)) if self.is_stopping() => {
+                self.drop_value(value)?;
+                Err(Flow::Stop)
+            }
+            Some(Ok(value)) => Ok(value),
+            None => {
+                if let Some(uses) = self.tasks.borrow_mut().orphans.get_mut(&call) {
+                    lent.iter().for_each(|value| uses.join(self.lend(value)));
+                }
+                Err(Flow::Stop)
+            }
+        }
     }
 
     /// Make `task` the running one.
@@ -3612,7 +3806,7 @@ impl Interp {
         };
         let current = tasks.current;
         // A task that ended keeps nothing.
-        if current == 0 || tasks.parents.contains_key(&current) {
+        if current == 0 || tasks.parents.contains_key(&current) || tasks.works.contains_key(&current) {
             tasks.saved.insert(current, saved);
         }
         let next = tasks.saved.remove(&task).unwrap_or_default();
@@ -3636,6 +3830,7 @@ impl Interp {
             Poll::Pending
         })
         .await;
+        self.waited()?;
         Ok(Value::Nil)
     }
 
@@ -3655,6 +3850,7 @@ impl Interp {
             Poll::Pending
         })
         .await;
+        self.waited()?;
         Ok(Value::Nil)
     }
 
@@ -3725,9 +3921,9 @@ impl Interp {
                 drop(tasks);
                 match kid.call.as_mut().expect("running").as_mut().poll(cx) {
                     Poll::Pending => Poll::Pending,
-                    Poll::Ready(Ok(value)) => {
+                    Poll::Ready(result @ (Ok(_) | Err(Flow::Stop))) => {
                         kid.call = None;
-                        kid.value = Some(value);
+                        kid.value = result.ok();
                         self.end_task(kid.id);
                         left -= 1;
                         if left == 0 {
@@ -3745,6 +3941,7 @@ impl Interp {
             if let Some(flow) = failed {
                 return Err(self.abandon_tasks(parent, &kids, flow));
             }
+            self.waited()?;
         }
         Ok(Value::list(
             kids.into_iter().map(|kid| kid.value.expect("done")).collect(),
@@ -3756,6 +3953,8 @@ impl Interp {
         let mut tasks = self.tasks.borrow_mut();
         tasks.parents.remove(&task);
         tasks.saved.remove(&task);
+        tasks.asked.remove(&task);
+        tasks.stopping.remove(&task);
     }
 
     /// One of `kids` failed with `flow`: end them all, and every task they

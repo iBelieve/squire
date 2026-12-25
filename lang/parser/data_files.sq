@@ -150,6 +150,7 @@ fn Readers.reader(self, ty: Type) -> Result<Str, Str> {
         .Named { name, args: given } => (name.means, given),
         .Fn { .. } => return Err("a function is not data"),
         .Tuple(_) => return Err("a tuple is not data"),
+        .Lent(_) => return Err("what is lent is not data"),
     }
     if ["Bool", "Float", "Char", "Str"].contains(name) || width_named(name) is Some(_) {
         return Ok(in_reader("sqd_{lower(name)}"))

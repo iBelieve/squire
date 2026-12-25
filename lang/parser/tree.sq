@@ -252,6 +252,8 @@ pub enum Type {
     /// `sync fn(Int) -> Str` if `is_sync`: one that cannot suspend.
     Fn { params: List<Type>, ret: Option<Type>, is_sync: Bool },
     Tuple(List<Type>),
+    /// `lent File`, which only a function's result can be.
+    Lent(Type),
 }
 
 /// An expression and where it is: for an operator where that is, for `x.f`
@@ -295,6 +297,9 @@ pub enum ExprKind {
     Not(Expr),
     Negative(Expr),
     Await(Expr),
+    /// `start f(x)`: run the call as a task of its own. The Call inside calls a function
+    /// that makes the call, with what that keeps for it (start.sq).
+    Start(Expr),
     /// `available Clock`: whether the interface is there.
     Available(Needed),
     Binary { op: Op, left: Expr, right: Expr },

@@ -2,7 +2,7 @@
 // (WebAssembly has no way yet to switch stacks on every engine that Squire runs on).
 //
 // The checker works out which functions can suspend, and in a copy of a function each call
-// either can or cannot. A function with a call that can (a site) runs in one of three modes,
+// either can or cannot. A function with a call that can (a site) runs in one of four modes,
 // in the runtime's global `mode`:
 //
 // - running (0): as any function;
@@ -12,13 +12,15 @@
 // - rewinding (2): its task resumes. It takes its locals back, then goes straight to the
 //   site: each piece of code before it is skipped, and each value that it made is taken from
 //   the local that kept it (`resumable`). At the site the call is made again, rewinding the
-//   callee, until the place that suspended sees mode 2, goes back to running, and carries on.
+//   callee, until the place that suspended sees mode 2, goes back to running, and carries on;
+// - stopping (3): instead of carrying on, if its task is to stop (started.sq). It drops all
+//   that it owns, and returns, and so do its callers.
 //
 // Only code that can suspend pays: a function with no site is compiled as any other, and a
 // piece with no site in one that can suspend runs as before but for one test of the mode.
 use @/calls/HOST
 use @/compiler/Compiler
-use @/gen/{For, Gen}
+use @/gen/{For, Gen, Passed}
 use @/ops/{ELSE, END, I32_EQ, I32_LT_U, I32_NE, I32_OR, I32_SUB, RETURN, Val}
 use @/tree/{Expr, Stmt, StmtKind}
 use @/types/Ty
@@ -30,6 +32,7 @@ let MAX_FRAME = 10_000
 
 pub let UNWINDING = 1
 pub let REWINDING = 2
+pub let STOPPING = 3
 
 /// A function that can suspend, as it is compiled.
 class Suspends {
@@ -96,6 +99,8 @@ fn Gen.sites_in(self, expr: Expr) -> Bool {
     let kind = expr.runs()
     match kind {
         .Call { .. } | .Method { .. } if self.is_site(expr) => true,
+        // The task waits, not the code that starts it.
+        .Start(call) => match call.runs() { .Call { args, .. } => args.iter().any(fn(arg) { self.has_sites(arg.value) }), _ => false },
         .For { items, .. } => match expr.note.means {
             Some(loop) => self.has_sites(items) || self.has_sites(loop),
             // The code of an Iter that suspends is compiled in the loop.
@@ -235,6 +240,16 @@ pub fn Gen.keep_locals(self, count: Int, ty: Int, with: Str) {
 pub fn Gen.end_suspending(self, result: Option<Val>) -> Result<Nil, Str> {
     self.emit(RETURN)
     self.close()
+    // One that stops never resumes.
+    if self.c.defs.starts {
+        self.mode_is(STOPPING)
+        self.when(fn() {
+            if let Some(val) = result {
+                self.emit(val.zero())
+            }
+            self.emit(RETURN)
+        })
+    }
     // All the locals but the one with the frame as it is taken back.
     let vals = list(self.locals)
     let frame_local = self.local(.Any)
@@ -317,16 +332,28 @@ pub fn Gen.resuming_in(self, label: Int) {
     }
 }
 
-/// After the call `expr`: if it can suspend, and did, unwind.
-pub fn Gen.site(self, expr: Expr) -> Result<Nil, Str> { if self.is_site(expr) { self.suspended() } else { Ok(nil) } }
+/// After the call `expr`, which had what `passed` says: if it can suspend, and did, unwind.
+pub fn Gen.site(self, expr: Expr, passed: Passed) -> Result<Nil, Str> { if self.is_site(expr) { self.suspended(passed) } else { Ok(nil) } }
 
-/// After code that may have suspended: if it did, unwind.
-pub fn Gen.suspended(self) -> Result<Nil, Str> {
+/// After code that may have suspended, and was given what `passed` says: if it did, unwind; if
+/// it stopped, drop all that is owned here first.
+pub fn Gen.suspended(self, passed: Passed) -> Result<Nil, Str> {
     let Some(how) = self.suspending.how else { return Err("internal error: a call that can suspend, in a function that cannot") }
     let site = how.sites
     how.sites += 1
-    self.mode_is(UNWINDING)
+    let mode = self.c.m.rt_global("mode")
+    self.emit(.GlobalGet(mode))
     let _ = self.open(.If(None))
+    if self.c.defs.starts {
+        self.mode_is(STOPPING)
+        let _ = self.open(.If(None))
+        self.emit_all([.I32(0), .GlobalSet(mode)])
+        self.give_up(passed)?
+        self.unwind(from: 0)?
+        self.emit_all([.I32(STOPPING), .GlobalSet(mode)])
+        self.br(how.unwind)
+        self.close()
+    }
     self.emit_all([.I32(site), .LocalSet(how.resume)])
     self.br(how.unwind)
     self.close()

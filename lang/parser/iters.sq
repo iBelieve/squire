@@ -48,11 +48,12 @@ fn Gen.iter_call(self, expr: Expr, name: Str, args: List<Expr>) -> Result<IterCa
 }
 
 /// Whether the Iter that the function `name` makes only lends its items: they have a resource
-/// of a type that the caller chose, out of an argument that is lent too.
+/// of a type that the caller chose, out of an argument that is lent too. (One of a type that says
+/// that it is lent is given for good.)
 fn Gen.is_lending(self, name: Str, def: Function, copy: For, args: List<Binding>) -> Bool {
     let Some(global) = self.c.checker.known.globals.get(name) else { return false }
     let .Fn { params, ret: .Iter { item, .. }, .. } = global.scheme.ty else { return false }
-    let made = (0..copy.types.len()).iter().filter(fn(i) { self.c.checker.is_affine(copy.types[i]) && item.has_param(i) }).to_list()
+    let made = (0..copy.types.len()).iter().filter(fn(i) { self.c.checker.is_affine(copy.types[i]) && !copy.types[i].has_lent() && item.has_param(i) }).to_list()
     made.len() > 0 && params.iter().enumerate().any(fn(param) {
         let (i, ty) = param
         let is_lent = match args[i] { .Iter(call) => call.lends, _ => !(ty is .Fn { .. }) && !def.params[i].owned }
@@ -119,10 +120,10 @@ fn Gen.bind_each(self, args: List<Expr>, params: List<Ty>) -> Result<List<Bindin
         self.expr(arg)?
         let value = self.stash(self.val(ty))
         self.lent.insert(value)
-        if arg.runs().is_place() {
+        if arg.stays() {
             self.lend(arg, at: value, ty, is_named: fn(_) { true })?
         } else if self.c.checker.is_affine(ty) {
-            self.owns(value, ty)
+            self.owns(value, self.kept_type(arg))
         }
         bound.push(match function { Some(name) => .Function { name, value }, None => .Local(value) })
     }
@@ -280,12 +281,15 @@ pub fn Gen.yield_item(self, value: Expr) -> Result<Nil, Str> {
     self.expansions = self.expansions.iter().take(consumer.level).to_list()
     let next = self.open(.Block(None))
     self.context.loops.push(Loop { done: consumer.done, next, outside: consumer.frames, round: self.frames.len() })
+    let has_loan = consumer.is_lent && consumer.item.has_lent()
+    let lends = if has_loan { Some(self.c.in_use(consumer.item, ends: false)?) } else { None }
     // The round owns its item, unless it moves it on, or is lent it.
     self.framed(fn() {
         // As it resumes, the round under way has its item, or moved it on.
         self.resumable(sites: false, None, fn() {
             self.emit(.LocalGet(item))
-            let is_lending = replace(self.matching.lending, consumer.is_lent)
+            self.keep_calling(consumer.item, lends)
+            let is_lending = replace(self.matching.lending, consumer.is_lent && !has_loan)
             self.bind_value(consumer.name, consumer.is_boxed, consumer.item)
             self.matching.lending = is_lending
             Ok(nil)
@@ -313,8 +317,9 @@ pub fn Gen.inline_call(self, expr: Expr, name: Str, args: List<Expr>) -> Result<
         self.emit(.I32(0))
         return Ok(nil)
     }
-    let Called { def, copy, params } = self.called(expr, name)?
+    let Called { def, copy: called, params } = self.called(expr, name)?
     let (bound, passed) = self.bind_args(args, params)?
+    let copy = For { types: self.c.with_items_lent(name, called.types, bound), ..called }
     let result = self.local(self.val(ret))
     self.open_frame(passed)
     if self.count_at_once(name, bound)? || self.collect_at_once(name, bound)? {
@@ -331,6 +336,22 @@ pub fn Gen.inline_call(self, expr: Expr, name: Str, args: List<Expr>) -> Result<
     self.emit(.LocalGet(result))
     self.inlined -= 1
     Ok(nil)
+}
+
+/// The type arguments `types` of a call of the function `name` with `args`, those of items that
+/// it gives back out of an Iter which only lends them saying so: its code has a loan of each,
+/// and what it gives is lent too.
+fn Compiler.with_items_lent(self, name: Str, types: List<Ty>, args: List<Binding>) -> List<Ty> {
+    let .Fn { params, ret, .. } = self.checker.known.globals[name].scheme.ty else { return types }
+    var out = list(types)
+    for (i, arg) in args.iter().enumerate() {
+        if let (.Iter(call), .Iter { item, .. }) = (arg, params[i]) {
+            if call.lends && (0..types.len()).iter().any(fn(n) { item.has_param(n) && ret.shows_param(n) }) {
+                out = self.with_loan(item, out)
+            }
+        }
+    }
+    out
 }
 
 /// The code of the function `name` in its `context`, which leaves what it gives in `result`.

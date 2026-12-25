@@ -1,6 +1,7 @@
 // Tests of sites.sq.
 use @/checker/Checker
 use @/checks_test/with_prelude
+use @/gen/NOTHING_PASSED
 use @/gen_test/small_gen
 use @/known/Global
 use @/lexer/Pos
@@ -26,25 +27,25 @@ test "a piece with no site is skipped as the function resumes" {
     let gen = suspending_gen()
     gen.resumable(false, Some(.I64), fn() { gen.emit(.I64(7)); Ok(nil) })?
     assert_eq(gen.code, [.GlobalGet(0), .I32(2), I32_NE, .If(Some(.I64)), .I64(7), .LocalTee(2), ELSE, .LocalGet(2), END])
-    let hides = gen.resumable(false, None, fn() { gen.suspended() })
+    let hides = gen.resumable(false, None, fn() { gen.suspended(NOTHING_PASSED) })
     assert_eq(hides, Err("internal error: a site where none was expected"))
 }
 
 test "a piece with a site runs if the function resumes there" {
     let gen = suspending_gen()
-    gen.suspended()?
-    assert_eq(gen.code, [.GlobalGet(0), .I32(1), I32_EQ, .If(None), .I32(0), .LocalSet(1), .Br(1), END])
+    gen.suspended(NOTHING_PASSED)?
+    assert_eq(gen.code, [.GlobalGet(0), .If(None), .I32(0), .LocalSet(1), .Br(1), END])
     gen.code = []
     gen.resumable(true, None, fn() {
-        gen.suspended()?
-        gen.suspended()
+        gen.suspended(NOTHING_PASSED)?
+        gen.suspended(NOTHING_PASSED)
     })?
     assert_eq(gen.code.iter().take(10).to_list(), [.GlobalGet(0), .I32(2), I32_NE, .LocalGet(1), .I32(1), I32_SUB, .I32(2), I32_LT_U, I32_OR, .If(None)])
     // In another function, it is only its code.
     let plain = small_gen()
     plain.resumable(true, None, fn() { plain.emit(.I32(1)); Ok(nil) })?
     plain.resuming_in(0)
-    assert_eq((plain.code, plain.suspended()), ([.I32(1)], Err("internal error: a call that can suspend, in a function that cannot")))
+    assert_eq((plain.code, plain.suspended(NOTHING_PASSED)), ([.I32(1)], Err("internal error: a call that can suspend, in a function that cannot")))
 }
 
 test "an arm that was chosen is not matched again" {
@@ -100,7 +101,7 @@ test "a call of a copy that suspends is typed as one" {
     let call = Expr.of(Pos { line: 1, col: 1 }, .Nil)
     assert_eq(gen.check_suspends(call, "w", For { types: [], effs: [] }), Err("internal error: w can suspend, but this call of it was typed as one that cannot"))
     global.scheme = mono(function([], ret: .Nil))
-    assert_eq((gen.check_suspends(call, "w", For { types: [], effs: [] }), gen.site(call)), (Ok(nil), Ok(nil)))
+    assert_eq((gen.check_suspends(call, "w", For { types: [], effs: [] }), gen.site(call, NOTHING_PASSED)), (Ok(nil), Ok(nil)))
 }
 
 /// Whether the code `source` holds a site, in a function with those that it uses of a

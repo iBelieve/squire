@@ -64,7 +64,7 @@ class Round {
     var walk: Option<Walk>,
     /// The local with a list of resources made just to loop over: it ends after the loop,
     /// however that ends, and its items are lent to it.
-    var made: Option<Int>,
+    var made: Option<(Int, Ty)>,
 }
 
 /// `for name in items { ... }`.
@@ -83,7 +83,7 @@ pub fn Gen.for_loop(self, name: Str, is_boxed: Bool, items: Expr, body: List<Stm
     let sites = self.can_suspend() && self.has_sites(items)
     let waits = self.can_suspend() && self.block_has_sites(body)
     self.resumable(sites, None, fn() { self.begin_round(round, items, ty, walked, waits) })?
-    self.frames.push(match round.made { Some(made) => [(made, ty)], None => [] })
+    self.frames.push(match round.made { Some(made) => [made], None => [] })
     // A failure passing through the loop ends its walk too (the export or task that it ends
     // may not end the program).
     var caught: Option<(Walk, Int)> = None
@@ -148,9 +148,7 @@ fn Gen.begin_round(self, round: Round, items: Expr, ty: Ty, walked: Ty, waits: B
     let local = self.local(.Ref(array))
     let n = self.local(.I32)
     self.emit(.LocalTee(walks))
-    if !items.loop_head().runs().is_place() && self.c.checker.is_affine(ty) {
-        round.made = Some(walks)
-    }
+    round.made = self.ends_after(items.loop_head()).map(fn(kept) { (walks, kept) })
     // From the start, each time the loop runs (in a loop).
     self.emit_all([.Get { ty: list_ty, field: 0 }, .LocalTee(n), EXTEND_U, .LocalSet(round.end), .I64(0), .LocalSet(round.i)])
     // The list is walked where it is: it cannot change until the loop ends (a string's

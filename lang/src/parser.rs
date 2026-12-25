@@ -473,6 +473,7 @@ impl<'a> Reader<'a> {
                 IsSync(kind == 3),
             ),
             2 => TypeExpr::Tuple(self.list(Self::ty)),
+            4 => TypeExpr::Lent(Box::new(self.ty())),
             kind => unknown("written type", kind),
         }
     }
@@ -561,6 +562,7 @@ impl<'a> Reader<'a> {
             }
             30 => Expr::Body(self.block()),
             31 => Expr::IfAll(self.boxed(), self.boxed()),
+            32 => Expr::Start(self.boxed()),
             kind => unknown("expression", kind),
         };
         At { pos, node, note }

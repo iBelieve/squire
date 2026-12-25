@@ -32,9 +32,9 @@ test "functions, and what their closures hold" {
 }
 
 test "an enum's cases are structs of their own" {
-    let known = Known.new()
-    known.define_type("Option", TypeInfo { generics: ["T"], bounds: [[]], body: Body.Enum([("None", .Nothing), ("Some", .One(.Param(0))), ("Two", .Fields([("a", .Param(0)), ("b", INT)]))]), is_class: false, is_resource: false, vars: [], defaults: [], rules: [] })
-    let s = Shapes.new(known, Builder.new(small_runtime()))
+    let checker = Checker.new()
+    checker.known.define_type("Option", TypeInfo { generics: ["T"], bounds: [[]], body: Body.Enum([("None", .Nothing), ("Some", .One(.Param(0))), ("Two", .Fields([("a", .Param(0)), ("b", INT)]))]), is_class: false, is_resource: false, vars: [], defaults: [], rules: [] })
+    let s = Shapes.new(checker, Builder.new(small_runtime()))
     let (base, cases) = match s.shape(option(.Bool)) { .Enum { base, cases } => (base, cases), _ => (0, []) }
     assert_eq((base, cases.iter().map(fn(case) { case.ty }).to_list()), (3, [3, 4, 5]))
     assert_eq((cases[1].one(), cases[2].one()), (Ok(.Bool), Err("a case with named fields, where one value goes")))
@@ -47,4 +47,8 @@ test "lists that the runtime has too use its types" {
     assert_eq(names([sized("U8"), sized("S16"), sized("U32")]), ["list_8", "list_16", "list_32"])
 }
 
-fn shapes(fields: List<(Str, Ty)>) -> Shapes { Shapes.new(known_with("Box", fields, is_class: false), Builder.new(small_runtime())) }
+fn shapes(fields: List<(Str, Ty)>) -> Shapes {
+    let checker = Checker.new()
+    checker.known.define_type("Box", known_with("Box", fields, is_class: false).types["Box"])
+    Shapes.new(checker, Builder.new(small_runtime()))
+}
