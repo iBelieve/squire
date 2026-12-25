@@ -1306,7 +1306,7 @@ pub struct Module {
     /// Each export's function name, and which of its arguments are
     /// imported resources lent to it, which it drops (the borrow's
     /// handle) once it returns.
-    exports: Vec<(Rc<str>, Vec<bool>)>,
+    exports: Vec<Export>,
     /// The resources the world exports that the file handed out.
     pub tables: Tables,
 }
@@ -1728,6 +1728,9 @@ fn check_exports(desc: &Descriptor, checker: &Checker) -> Result<(), Found> {
             Misfit::Suspends => format!(
                 "type error: {name} suspends, but the world exports it as a func, not an async func: only an async func can wait"
             ),
+            Misfit::Starts => format!(
+                "type error: {name} starts tasks, but the world exports it as a func, not an async func: tasks run only while an async func does"
+            ),
         }));
     }
     Ok(())
@@ -1748,6 +1751,8 @@ enum Misfit {
     Default { param: String, value: String },
     /// It can suspend, and the world's is no async func.
     Suspends,
+    /// It can start tasks, and the world's is no async func.
+    Starts,
 }
 
 /// How the file's global `name` is not the world's function `func`, if it
@@ -1798,7 +1803,11 @@ fn misfit(desc: &Descriptor, checker: &Checker, func: &Func, name: &str, is_stat
             }
         }
     }
-    (!func.is_async && global.scheme.suspends()).then_some(Misfit::Suspends)
+    match func.is_async {
+        true => None,
+        false if global.scheme.suspends() => Some(Misfit::Suspends),
+        false => global.starts.then_some(Misfit::Starts),
+    }
 }
 
 /// Why `fakes` do not stand in for interfaces of `desc`'s world, before
@@ -1892,6 +1901,7 @@ fn fake_misfits(desc: &Descriptor, checker: &Checker, fakes: &[Faked]) -> Vec<(P
                     unreachable!("the checker made them alike")
                 }
                 Misfit::Suspends => cannot_wait(name),
+                Misfit::Starts => format!("{name} starts tasks, but the interface has it as a func, not an async func: tasks run only while an async func does"),
             },
         ));
     }
@@ -1906,12 +1916,16 @@ fn cannot_wait(name: &str) -> String {
 }
 
 /// Which of the functions of these global names (`Todos.add`) can
-/// suspend, once `desc`'s file is checked (its exports are not). `desc`
+/// suspend or start tasks, once `desc`'s file is checked (its exports are not). `desc`
 /// has it as [`Known`] then.
 pub fn suspends(desc: &Descriptor, names: &[String]) -> Result<Vec<bool>, String> {
     let checked = check_file(desc)?;
     let globals = checked.checker.globals();
-    let suspending = |name: &String| globals.get(name.as_str()).is_some_and(|g| g.scheme.suspends());
+    let suspending = |name: &String| {
+        globals
+            .get(name.as_str())
+            .is_some_and(|g| g.scheme.suspends() || g.starts)
+    };
     let found = names.iter().map(suspending).collect();
     desc.known.0.replace(Some((desc.source.clone(), checked)));
     Ok(found)
@@ -1988,11 +2002,21 @@ impl Module {
         let exports = desc
             .exports
             .iter()
-            .map(|f| (Rc::from(desc.export_name(f).as_str()), lent_imported(desc, f)))
+            .map(|f| {
+                let name: Rc<str> = desc.export_name(f).into();
+                let global = &checked.checker.globals()[&name];
+                let can_start = global.scheme.suspends() || global.starts || desc.passes_stream(f);
+                Export {
+                    name,
+                    lent: lent_imported(desc, f),
+                    can_start,
+                }
+            })
             .collect();
         let mut interp = Interp::default();
         interp.max_steps = u64::MAX;
         interp.set_constants(built);
+        interp.in_module.set(true);
         Ok(Module {
             interp,
             programs,
@@ -2035,7 +2059,11 @@ impl Module {
         let mut temps: Vec<Vec<Value>> = Vec::new();
         let mut fns = Vec::new();
         for (index, args) in calls {
-            let (name, lent) = self.exports.get(index).ok_or("no such export")?.clone();
+            let Export {
+                name,
+                lent,
+                can_start,
+            } = self.exports.get(index).ok_or("no such export")?.clone();
             let f = self
                 .interp
                 .globals
@@ -2051,7 +2079,7 @@ impl Module {
                     .collect(),
             );
             names.push(name);
-            fns.push((f, args));
+            fns.push((f, args, can_start));
         }
         self.interp.start();
         let mut values = vec![Value::Nil; fns.len()];
@@ -2084,6 +2112,16 @@ impl Module {
         }
         self.interp.finish().map_err(|e| format!("{name}.drop: {e}"))
     }
+}
+
+/// A function that the world exports, as the file defines it.
+#[derive(Clone)]
+struct Export {
+    name: Rc<str>,
+    /// Which parameters are imported resources lent to it.
+    lent: Vec<bool>,
+    /// Whether a call can start tasks: only one that can wait.
+    can_start: bool,
 }
 
 /// Which parameters of `func` are imported resources lent to it.

@@ -61,6 +61,7 @@ pub mod plain;
 mod resolve;
 pub mod rt;
 mod split;
+pub mod started;
 pub(crate) mod stream;
 mod suspend;
 mod wit;
@@ -256,8 +257,9 @@ pub fn world_module(
         let fn_name = Rc::from(desc.export_name(func).as_str());
         let target = c.instance(&fn_name, vec![], vec![])?;
         // An async export that can suspend runs as tasks, as one does that
-        // passes a stream: that is written after it returned.
-        let tasks = checker.globals()[&fn_name].scheme.suspends() || desc.passes_stream(func);
+        // starts some, or passes a stream: that is written after it returned.
+        let global = &checker.globals()[&fn_name];
+        let tasks = global.scheme.suspends() || global.starts || desc.passes_stream(func);
         let target = match tasks {
             true => {
                 let params = func.params.iter().map(|t| c.val(&desc.squire_type(t))).collect();
@@ -575,6 +577,9 @@ pub struct Compiler<'a> {
     pub closures: u32,
     /// Each function looked at, if it is small enough to compile in place.
     small: HashMap<(*const FnDef, bool), Option<Rc<func::Small>>>,
+    /// Whether the program starts tasks: only then does code that waits have a
+    /// way to stop there.
+    pub starts: bool,
 }
 
 impl<'a> Compiler<'a> {
@@ -663,6 +668,7 @@ impl<'a> Compiler<'a> {
             envs: HashMap::new(),
             frames: HashMap::new(),
             main_suspends: false,
+            starts: started::starts(blocks),
             env_fields: HashMap::new(),
             instances: HashMap::new(),
             trampolines: HashMap::new(),
@@ -683,7 +689,7 @@ impl<'a> Compiler<'a> {
     /// `run` export calls it, returning what it threw as its error.
     fn program(&mut self, program: &Block) -> Result<(), String> {
         let main = self.main(program, true)?;
-        self.run_export("run", main, self.main_suspends);
+        self.run_export("run", main, self.main_suspends || self.starts);
         while let Some(job) = self.jobs.pop() {
             self.generate(job)?;
         }
@@ -1278,6 +1284,7 @@ impl<'a> Compiler<'a> {
             Ty::Str => reference(rt::ty::bytes),
             Ty::Range => reference(rt::ty::range),
             Ty::Writer => reference(rt::ty::writer),
+            Ty::Started => reference(rt::ty::task),
             // An Iter is no value: its code is compiled where it is used.
             Ty::Iter(..) => ValType::I32,
             Ty::List(_) => match self.lower(ty) {

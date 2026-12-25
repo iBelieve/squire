@@ -386,6 +386,7 @@ impl Size<'_> {
                 self.all(items)
             }
             Expr::Await(x) => self.expr(x),
+            Expr::Start(_) => None,
             Expr::Unary(_, x) | Expr::Field(x, _) => {
                 self.add(1)?;
                 self.expr(x)

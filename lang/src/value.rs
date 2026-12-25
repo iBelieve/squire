@@ -1,7 +1,7 @@
 //! Values, and how they print.
 
 use crate::ast::{CaseName, FnDef};
-use crate::interp::{Env, Made, Writer};
+use crate::interp::{Env, Made, Work, Writer};
 use crate::package::{case_name, own_name};
 use crate::text;
 use crate::types::Width;
@@ -70,6 +70,8 @@ pub enum Value {
     Iter(Rc<IterCall>),
     /// What writes a Stream: in the prelude's `Stream`, its only owner.
     Writer(Rc<Writer>),
+    /// What the prelude's `Task` holds.
+    Started(Rc<Work>),
     /// A resource, or a list of them, that a function lent: only where
     /// something holds it, as what reads that gets the resource.
     Loan(Rc<Loan>),
@@ -744,6 +746,7 @@ impl Value {
             }
             Value::Iter(_) => out.push_str("Iter"),
             Value::Writer(_) => out.push_str("Writer"),
+            Value::Started(_) => out.push_str("Task"),
             Value::Loan(loan) => loan.of.write_repr(out, depth, lists),
             Value::Fn(f) => out.push_str(&f.def.shown()),
         }
@@ -1084,6 +1087,7 @@ fn hash_at(value: &Value, hash: u64, depth: u32, lists: u32, work: &mut usize) -
         | Value::Object(_)
         | Value::Iter(_)
         | Value::Writer(_)
+        | Value::Started(_)
         | Value::Loan(_)
         | Value::U8x16(_)
         | Value::Mask16(_) => {
