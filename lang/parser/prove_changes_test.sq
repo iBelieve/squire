@@ -1,0 +1,237 @@
+// Tests of the prover on what other code changes, and on the rules of records and classes.
+use @/compiling_test/session
+use @/prove_test/outcomes
+
+test "an object whose rules are broken for a while" {
+    let from = session()
+    assert_eq(outcomes(from, [
+        r"class K { var xs: List<Int>, var n: Int, invariant n >= 0 && n < xs.len() }",
+        r"let k = K { xs: [1], n: 0 }",
+        r"fn peek() -> Int { k.n }",
+        r"fn pick(xs: List<Int>, m: Int) -> Int requires m > 0 { let i = peek()",
+        r"if i < xs.len() { xs[i] } else { 0 } }",
+        r"fn K.go(self) -> Int { self.n = -9",
+        "let x = pick(xs: [1], m: 1)",
+        "self.n = 0",
+        r"x }",
+        "print(k.go())",
+    ]), [
+        ("the rules of the K made here", .Proved),
+        ("pick requires m > 0", .Proved),
+        ("the invariants that K.go keeps", .Proved),
+    ])
+    assert_eq(outcomes(from, [
+        r"class K { var xs: List<Int>, var n: Int, invariant n >= 0 && n < xs.len() }",
+        r"fn K.now(self) -> Int { self.xs[self.n] }",
+        r"fn K.go(self) -> Int { self.n = 9",
+        "let x = self.now()",
+        "self.n = 0",
+        r"x }",
+        r"print(K { xs: [1], n: 0 }.go())",
+    ]), [("the invariants that K.go keeps", .Proved), ("the rules of the K made here", .Proved)])
+    assert_eq(outcomes(from, [
+        r"class C { var n: Int, invariant n > 0 }",
+        r"fn look(n: Int) -> Int requires n > 0 { n }",
+        r"fn C.set(self, bad: Bool) -> Int { if bad { self.n = 0 }",
+        "let seen = look(self.n)",
+        "self.n = 1",
+        r"seen }",
+        r"print(C { n: 1 }.set(true))",
+    ]), [
+        ("look requires n > 0", .Checked),
+        ("the invariants that C.set keeps", .Proved),
+        ("the rules of the C made here", .Proved),
+    ])
+}
+
+test "which rules a method breaks" {
+    let from = session()
+    assert_eq(outcomes(from, [
+        r"class K { size: Int, var n: Int, var m: Int, invariant size > 0 && n > 0, invariant m > 0 }",
+        r"fn a(n: Int) -> Int requires n > 0 { n }",
+        r"fn b(n: Int) -> Int requires n > 0 { n }",
+        r"fn c(n: Int) -> Int requires n > 0 { n }",
+        r"fn look(k: K) -> Int { print(a(k.size))",
+        "print(b(k.m))",
+        r"c(k.n) }",
+        r"let k = K { size: 1, n: 1, m: 1 }",
+        r"fn K.go(self) -> Int { self.n = 0",
+        "let x = look(self)",
+        "self.n = 1",
+        r"x }",
+        "print(k.go())",
+    ]), [
+        ("a requires n > 0", .Proved),
+        ("b requires n > 0", .Proved),
+        ("c requires n > 0", .Checked),
+        ("the rules of the K made here", .Proved),
+    ])
+    assert_eq(outcomes(from, [
+        r"class K { var a: Int, var b: Int, invariant a > 0, invariant b > 0 }",
+        r"let k = K { a: 1, b: 1 }",
+        r"resource R { n: Int }",
+        r"fn need(n: Int) -> Int requires n > 0 { n }",
+        r"fn R.drop(self) { print(need(k.b)) }",
+        r"fn K.go(self) { self.a = 2",
+        "self.b = 0",
+        r"if self.a > 0 { let r = R { n: 1 }",
+        r"print(r.n) }",
+        r"self.b = 1 }",
+        "k.go()",
+    ]), [
+        ("the rules of the K made here", .Proved),
+        ("need requires n > 0", .Checked),
+        ("the invariants that K.go keeps", .Proved),
+    ])
+    assert_eq(outcomes(from, [
+        r"class Box { var m: Map<Int, Int>, var n: Int, invariant n == m.len() }",
+        r"fn same(a: Int, b: Int) -> Int requires a == b { a + b }",
+        r"fn Box.fill(self) { for i in 0..3 { print(same(a: self.n, b: self.m.len()))",
+        r"self.m.insert(i, i) }",
+        r"self.n = self.m.len() }",
+        r"let b = Box { m: Map(), n: 0 }",
+        "b.fill()",
+    ]), [
+        ("same requires a == b", .Checked),
+        ("the invariants that Box.fill keeps", .Proved),
+        ("the rules of the Box made here", .Proved),
+    ])
+}
+
+test "what the rules of a type read" {
+    let from = session()
+    assert_eq(outcomes(from, [
+        r"class Seen { var at: Map<Int, Int>, invariant at.len() <= 2 }",
+        r"fn Seen.add(self, n: Int) { if self.at.len() < 2 { self.at.insert(n, 1) } }",
+        r"let seen = Seen { at: Map() }",
+        r"for i in 0..5 { seen.add(i) }",
+        "print(seen.at.len())",
+    ]), [("the invariants that Seen.add keeps", .Proved), ("the rules of the Seen made here", .Proved)])
+    assert_eq(outcomes(from, [
+        r"class K { n: Int, invariant fine(self), invariant n > 0 }",
+        r"fn a(n: Int) -> Int requires n > 0 { n }",
+        r"fn fine(k: K) -> Bool { a(k.n) > 0 }",
+        r"print(K { n: 0 }.n)",
+    ]), [("a requires n > 0", .Checked), ("the rules of the K made here", .Checked)])
+    assert_eq(outcomes(from, [
+        r"fn need(n: Int) -> Int requires n > 0 { n }",
+        r"class Limits { var max: Int }",
+        r"let CFG = Limits { max: 5 }",
+        r"fn most() -> Int { CFG.max }",
+        r"record R { n: Int } where n <= CFG.max",
+        r"fn f(r: R) -> Int { let m = CFG.max",
+        r"need(m - r.n + 1) }",
+        r"let r = R { n: 5 }",
+        "CFG.max = 0",
+        "print(f(r))",
+    ]), [("need requires n > 0", .Checked), ("the rules of the R made here", .Checked)])
+}
+
+test "what other code changes" {
+    let from = session()
+    assert_eq(outcomes(from, [
+        r"class C { var n: Int }",
+        r"fn f(a: C, b: C) -> Int ensures result == a.n { let n = a.n",
+        "b.n = n + 1",
+        r"n }",
+        r"let c = C { n: 1 }",
+        "print(f(a: c, b: c))",
+    ]), [("f ensures result == a.n", .Checked)])
+    assert_eq(outcomes(from, [
+        "var n = 1",
+        r"resource R {}",
+        r"fn R.drop(self) { n += 1 }",
+        r"fn end(own _r: R) {}",
+        r"fn f() -> Int ensures result == n { let r = R {}",
+        "let old_n = n",
+        "end(r)",
+        r"old_n }",
+        "print(f())",
+    ]), [("f ensures result == n", .Checked)])
+    assert_eq(outcomes(from, [
+        "var n = 1",
+        r"fn f() -> Int ensures result == n { let old_n = n",
+        "await yield_now()",
+        r"old_n }",
+        r"print(await at_once([fn() { await f() }, fn() { n += 1",
+        r"0 }]))",
+    ]), [("f ensures result == n", .Checked)])
+}
+
+test "code that runs later" {
+    let from = session()
+    assert_eq(outcomes(from, [
+        r"class K { var n: Int }",
+        r"fn base(k: K) -> Iter<Int> { yield k.n }",
+        r"fn g(k: K) -> Iter<Int> requires k.n > 0 { base(k) }",
+        r"fn go(n: Int) { let k = K { n: 1 }",
+        "let it = g(k)",
+        "k.n = n",
+        r"for x in it { print(x) } }",
+        "go(0)",
+    ]), [("g requires k.n > 0", .Checked)])
+    assert_eq(outcomes(from, [
+        r"fn need(n: Int) -> Int requires n > 0 { n }",
+        r"class K { var n: Int }",
+        r"fn items(k: K) -> Iter<Int> { yield 1",
+        "k.n = 0",
+        r"yield 2 }",
+        r"fn f(k: K) -> Int { let it = items(k)",
+        "k.n = 1",
+        r"for x in it { print(x) }",
+        r"need(k.n) }",
+        r"print(f(K { n: 1 }))",
+    ]), [("need requires n > 0", .Checked)])
+    assert_eq(outcomes(from, [
+        "var n = 1",
+        r"fn add(x: Int) -> Int { n += x",
+        r"x }",
+        r"fn keep(x: Int) -> Int { x }",
+        r"record Holds { code: fn(Int) -> Int }",
+        r"fn twice(g: fn(Int) -> Int) -> Int { await g(1) + await g(2) }",
+        r"fn through(g: fn(Int) -> Int) -> Int { await twice(g) }",
+        r"fn same(g: fn(Int) -> Int) -> fn(Int) -> Int { g }",
+        r"fn make() -> fn(Int) -> Int { fn(x) { add(x) } }",
+        r"fn maker(m: fn() -> fn(Int) -> Int) -> Int { await twice(await m()) }",
+        r"fn both(a: Option<fn(Int) -> Int>) -> Int { await twice(a.unwrap_or(keep)) }",
+        r"fn held(h: Holds) -> Int { twice(h.code) }",
+        r"fn f() -> Int ensures result == n { let old_n = n",
+        "let _ = twice(keep)",
+        r"old_n }",
+        "print(f())",
+        r"print(twice(keep) + through(keep) + twice(same(make())) + maker(make) + both(None) + held(Holds { code: add }))",
+    ]), [("f ensures result == n", .Proved)])
+}
+
+test "where the rules of a type hold" {
+    let from = session()
+    assert_eq(outcomes(from, [
+        r"record Span { from: Int, to: Int } where from <= to",
+        r"fn Span.len(self) -> Int ensures result >= 0 { self.to - self.from }",
+        r"fn grow(span: Span, by: Int) -> Span { Span { from: span.from, to: span.to + max(by, 0) } }",
+        r"print(grow(Span { from: 1, to: 3 }, 2).len())",
+    ]), [
+        ("Span.len ensures result >= 0", .Proved),
+        ("the rules of the Span made here", .Proved),
+        ("the rules of the Span made here", .Proved),
+    ])
+    assert_eq(outcomes(from, [
+        r"class Buffer { var items: List<Int>, var at: Int, invariant 0 <= at && at <= items.len() }",
+        r"fn Buffer.next(self) -> Option<Int> { if self.at == self.items.len() { return None }",
+        "self.at += 1",
+        r"Some(self.items[self.at - 1]) }",
+        r"fn Buffer.skip(self, n: Int) { self.at += n }",
+        r"let b = Buffer { items: [1, 2], at: 0 }",
+        "b.skip(1)",
+        "print(b.next())",
+    ]), [
+        ("the invariants that Buffer.next keeps", .Proved),
+        ("the invariants that Buffer.skip keeps", .Checked),
+        ("the rules of the Buffer made here", .Proved),
+    ])
+    assert_eq(outcomes(from, [
+        "type Port = U16 where self > 0",
+        r"fn next(p: Port) -> Port { if u16(p) < 9 { Port(u16(p) + 1) } else { p } }",
+        "print(next(Port(3)))",
+    ]), [("Port needs self > 0", .Proved)])
+}

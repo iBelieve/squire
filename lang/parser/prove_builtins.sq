@@ -1,0 +1,385 @@
+// Calls of built-in functions, and of the methods of Maps and Sets, for the prover (prove.sq):
+// what they give, and when they are sure not to fail.
+use @/builtins/Builtin
+use @/prove_fact/{all_told, any_told, Fact}
+use @/prove_number/number
+use @/prove_state/State
+use @/prove_sum/{NO_SUM, Sum, unknown, whole}
+use @/prove_value/{NONE, Part, SOME, Val, is_plain}
+use @/prove_walk/Walk
+use @/scope/method_parts
+use @/tree/Expr
+use @/types/{INT, Ty, Width}
+use @/prove_places/Changed
+
+/// The arguments of a call of a built-in: what they are, and the type of the first.
+record Args { vals: List<Val>, first: Ty }
+
+/// Call `known` with `args`; it gives a `ty`.
+pub fn Walk.built_in(self, s: State, known: Builtin, args: List<Expr>, ty: Ty) -> Option<Val> {
+    if (known.does() is .Changes) {
+        return self.changes(s, known.name, args, ty)
+    }
+    let vals = self.exprs(s, args)?
+    if s.is_dead {
+        return Some(.Nil)
+    }
+    let given = Args { vals, first: match args.first() { Some(arg) => self.ty(arg), None => .Nil } }
+    if let Some(val) = self.known_call(s, known.name, given, ty) {
+        return Some(val)
+    }
+    self.may_fail()
+    match known.does() {
+        .Runs | .Stops => self.calls_out(s, self.program.of_values())?,
+        .Waits => self.calls_out(s, self.program.anything)?,
+        .Nothing | .Prints | .Changes => {}
+    }
+    Some(self.any(ty))
+}
+
+/// What the built-in `name` gives, if more is known of that than its type.
+fn Walk.known_call(self, s: State, name: Str, args: Args, ty: Ty) -> Option<Val> {
+    match name {
+        "len" | "byte_len" | "char_len" | "byte_at" | "char_at" | "byte_slice" | "substring" | "slice" => Some(self.part_call(s, name, args.vals, ty)),
+        "list" | "bytes" | "sort" | "split" | "str" | "utf8" => self.copy_call(s, name, args, ty),
+        "min" | "max" | "abs" | "int" | "u8" | "u16" | "u32" | "u64" | "s8" | "s16" | "s32" | "char" if (args.first is .Integer(_) | .Char) => self.number_call(s, name, args, ty),
+        "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "signed" | "unsigned" => Some(self.wrapping_call(s, name, args, ty)),
+        "u16_be" | "u16_le" | "u32_be" | "u32_le" | "u64_be" | "u64_le" => {
+            self.bytes_at(s, raw: args.vals[0], at: args.vals[1], whole(size_of(ty)))
+            Some(self.any(ty))
+        }
+        "assert" => {
+            self.or_fails(s, Some(self.truth(args.vals[0])))
+            Some(.Nil)
+        }
+        "todo" => {
+            self.may_fail()
+            s.is_dead = true
+            Some(.Nil)
+        }
+        _ => None,
+    }
+}
+
+/// How many bytes an integer of the type `ty` takes.
+fn size_of(ty: Ty) -> Int { match ty { .Integer(width) => width.bits() / 8, _ => 0 } }
+
+/// Lengths, and what is at some place.
+fn Walk.part_call(self, s: State, name: Str, vals: List<Val>, ty: Ty) -> Val {
+    let val = vals[0]
+    let part = if name is "byte_len" | "byte_at" | "byte_slice" { Part.ByteLen } else { Part.CharLen }
+    match name {
+        "len" => {
+            let length = self.len(val)
+            let fits = (Sum { terms: [], constant: Width.S64.most() }).at_least(length)
+            // One too long for an Int says it is as long as an Int can be.
+            if (val is .Range { .. }) && !self.follows(s, fits) { self.any(INT) } else { .Int(length) }
+        }
+        "byte_len" | "char_len" => .Int(self.str_len(val, part)),
+        "byte_at" | "char_at" => {
+            let length = self.str_len(val, part)
+            self.in_range(s, i: self.int(vals[1]), length)
+            self.any(ty)
+        }
+        "slice" => {
+            let start = self.int(vals[1])
+            self.slice(s, val, ty, start, end: self.int(vals[2]))
+        }
+        _ => {
+            let all = self.str_len(val, part)
+            let start = self.int(vals[1])
+            let end = self.int(vals[2])
+            self.within_len(s, start: start, end: end, length: all)
+            if part is .ByteLen {
+                // It may start or end inside a character.
+                self.may_fail()
+            }
+            let cut = self.thing(.Str)
+            let length = self.str_len(cut, part)
+            s.learn(end.minus(start).and_then(fn(size) { length.equals(size) }))
+            cut
+        }
+    }
+}
+
+/// What makes a list or a string of something else.
+fn Walk.copy_call(self, s: State, name: Str, args: Args, ty: Ty) -> Option<Val> {
+    let val = args.vals[0]
+    match name {
+        "split" => {
+            self.may_fail()
+            // Without the separator in it, it is one part.
+            let parts = self.thing(ty)
+            s.learn(self.len(parts).at_least(whole(1)))
+            Some(parts)
+        }
+        "str" => match args.first {
+            .Str => Some(val),
+            .Char => Some(self.char_str(s, self.number(val, .Char))),
+            _ => None,
+        },
+        "utf8" => {
+            let text = self.thing(.Str)
+            let size = self.str_len(text, .ByteLen)
+            s.learn(size.equals(self.len(val)))
+            let which = self.up_to(1)
+            self.may_fail()
+            Some(.Case { which, held: [(NONE, []), (SOME, [text])], ty })
+        }
+        _ => {
+            let length = match args.first {
+                .Str => self.str_len(val, if name == "bytes" { .ByteLen } else { .CharLen }),
+                .Integer(.S64) => {
+                    let size = self.int(val)
+                    self.or_fails(s, size.at_least(NO_SUM))
+                    size
+                }
+                _ => self.len(val),
+            }
+            // There may be no room for it.
+            self.may_fail()
+            Some(self.new_list(ty, Some(length)))
+        }
+    }
+}
+
+/// The string that is only the character `n`.
+fn Walk.char_str(self, s: State, n: Sum) -> Val {
+    let text = self.thing(.Str)
+    if let .Thing { n: at, .. } = text {
+        self.things[at].set(.CharLen, .Int(whole(1)))
+        if self.follows(s, whole(128).more_than(n)) {
+            self.things[at].set(.ByteLen, .Int(whole(1)))
+        }
+    }
+    self.may_fail()
+    text
+}
+
+/// What gives a number for one or two others.
+fn Walk.number_call(self, s: State, name: Str, args: Args, ty: Ty) -> Option<Val> {
+    let a = self.number(args.vals[0], args.first)
+    match name {
+        "min" | "max" => {
+            let b = self.number(args.vals[1], args.first)
+            let x = self.unknowns.new_one()
+            let out = unknown(x)
+            for of in [a, b] {
+                self.defines(x, if name == "min" { of.at_least(out) } else { out.at_least(of) })
+            }
+            self.defines(x, any_told([out.equals(a), out.equals(b)]))
+            Some(.Int(out))
+        }
+        "abs" => {
+            let .Integer(width) = args.first else { return None }
+            let out = self.any_size()
+            if let Some(x) = out.only() and let Some(is_up) = a.at_least(NO_SUM) {
+                self.defines(x, any_told([
+                    all_told([Some(is_up), out.equals(a)]),
+                    all_told([Some(is_up.not()), a.times(-1).and_then(fn(minus) { out.equals(minus) })]),
+                ]))
+            }
+            Some(self.fit(s, Some(out), width))
+        }
+        "char" => {
+            // There are numbers past these that are no character.
+            self.may_fail_unless(s, self.is_within(a, least: number(0), most: number(0xd7ff)))
+            let asks = self.asks
+            self.asks = .Nothing
+            self.within(s, a, least: number(0), most: number(0x10_ffff))
+            self.asks = asks
+            Some(.Int(a))
+        }
+        _ => {
+            let .Integer(width) = ty else { return None }
+            Some(self.fit(s, Some(a), width))
+        }
+    }
+}
+
+/// What takes a number to another by leaving out the bits that do not fit.
+fn Walk.wrapping_call(self, s: State, name: Str, args: Args, ty: Ty) -> Val {
+    let a = self.number(args.vals[0], args.first)
+    let other = args.vals.get(1).map(fn(val) { self.number(val, args.first) })
+    let exact = match (name, other) {
+        ("wrapping_add", Some(b)) => a.plus(1, b),
+        ("wrapping_sub", Some(b)) => a.minus(b),
+        ("wrapping_mul", Some(b)) => self.product(a, b),
+        _ => Some(a),
+    }
+    let val = self.any(ty)
+    if let .Int(out) = val and let Some(sum) = exact and let .Integer(width) = ty {
+        let fits = self.is_within(sum, least: width.least(), most: width.most())
+        s.learn(any_told([fits.map(Fact.not), out.equals(sum)]))
+    }
+    val
+}
+
+/// It fails unless `bytes` has `size` bytes at `at`.
+fn Walk.bytes_at(self, s: State, raw: Val, at: Val, size: Sum) {
+    let length = self.len(raw)
+    let start = self.int(at)
+    match start.plus(1, size) {
+        Some(end) => self.within_len(s, start: start, end: end, length: length),
+        None => self.may_fail(),
+    }
+}
+
+/// Call the built-in `name`, which changes the list its first argument is.
+fn Walk.changes(self, s: State, name: Str, args: List<Expr>, ty: Ty) -> Option<Val> {
+    let after = args[1..args.len()]
+    self.change(s, args[0], after, fn(xs, vals) {
+        let length = self.len(xs)
+        if name is "pop" | "pop_first" {
+            self.or_fails(s, length.at_least(whole(1)))
+            let less = length.and(-1)
+            let which = if name == "pop" { less } else { Some(NO_SUM) }
+            let gives = match (xs, which) { (.Thing { n, .. }, Some(at)) => self.part(n, .At(at), ty), _ => self.any(ty) }
+            self.learn_rules(s, gives, ty)?
+            return Some(Changed { length: less, gives })
+        }
+        let now = match name {
+            "push" => length.and(1),
+            "insert" => {
+                let i = self.int(vals[0])
+                self.within_len(s, start: i, end: i, length: length)
+                length.and(1)
+            }
+            "push_str" => length.plus(1, self.str_len(vals[0], .ByteLen)),
+            "push_bytes" | "push_all" => length.plus(1, self.len(vals[0])),
+            "set_be" | "set_le" => {
+                self.bytes_at(s, raw: xs, at: vals[0], whole(match after.get(1) { Some(value) => size_of(self.ty(value)), None => 0 }))
+                Some(length)
+            }
+            "set_bytes" => {
+                self.bytes_at(s, raw: xs, at: vals[0], self.len(vals[1]))
+                Some(length)
+            }
+            _ => {
+                self.may_fail()
+                return Some(Changed { length: None, gives: self.any(ty) })
+            }
+        }
+        Some(Changed { length: now, gives: .Nil })
+    })
+}
+
+// Maps and Sets.
+
+/// Whether a key is known by what it is: `==` of other types is the program's.
+fn is_known_key(key: Val) -> Bool { key is .Int(_) | .Thing { ty: .Str, .. } }
+
+/// What says that the Map or Set `map` has `key`.
+pub fn Walk.has_key(self, map: Val, key: Val) -> Fact {
+    if self.len(map) == NO_SUM {
+        return .False
+    }
+    let .Thing { n, .. } = map else { return self.any_truth() }
+    if !is_known_key(key) {
+        return self.any_truth()
+    }
+    for (known, has) in self.has.get(n).unwrap_or([]) {
+        if known == key {
+            return has
+        }
+    }
+    let has = self.any_truth()
+    if let .NotNegative(sum) = has and sum.terms.len() > 0 {
+        self.defines(sum.terms[0], any_told([Some(has.not()), self.len(map).at_least(whole(1))]))
+    }
+    self.say_has(map, key, has)
+    has
+}
+
+/// Say that `map` has `key`, or has not.
+fn Walk.say_has(self, map: Val, key: Val, has: Fact) {
+    if let .Thing { n, .. } = map and is_known_key(key) {
+        self.has.insert(n, [(key, has)] + self.has.get(n).unwrap_or([]))
+    }
+}
+
+/// `map` once `key` is in it, for which there may be no room, or is not, if not `is_in`.
+pub fn Walk.with_key(self, s: State, map: Val, key: Val, is_in: Bool = true) -> Val {
+    if is_in {
+        self.may_fail()
+    }
+    let has = self.has_key(map, key)
+    let length = self.len(map)
+    let new = self.new_list(map.type_of(), None)
+    self.say_has(map: new, key, if is_in { .True } else { .False })
+    let now = self.len(new)
+    let is_same = now.equals(length)
+    let is_other = length.and(if is_in { 1 } else { -1 }).and_then(fn(other) { now.equals(other) })
+    let (if_there, if_not) = if is_in { (is_same, is_other) } else { (is_other, is_same) }
+    s.learn(any_told([all_told([Some(has), if_there]), all_told([Some(has.not()), if_not])]))
+    new
+}
+
+/// Call `name` if it is a method of a Map or Set that is known here: what it gives.
+pub fn Walk.collection(self, s: State, name: Str, args: List<Expr>, ty: Ty) -> Option<Option<Val>> {
+    let Some((of, method)) = method_parts(name) else { return Some(None) }
+    if !(of is "Map" | "Set") {
+        return Some(None)
+    }
+    let out = match method {
+        "new" => return Some(Some(self.new_list(ty, Some(NO_SUM)))),
+        "len" => {
+            let map = self.expr(s, args[0])?
+            return Some(Some(.Int(self.len(map))))
+        }
+        "copy" => {
+            let map = self.expr(s, args[0])?
+            let length = self.len(map)
+            self.may_fail()
+            self.new_list(ty, Some(length))
+        }
+        "contains_key" | "contains" | "get" => {
+            let vals = self.exprs(s, args)?
+            let has = self.has_key(map: vals[0], key: vals[1])
+            let val = if method == "get" { self.option(s, has, ty) } else { Val.Bool(has) }
+            if is_plain(self.ty(args[1])) {
+                return Some(Some(val))
+            }
+            val
+        }
+        "insert" | "remove" | "clear" => self.changes_map(s, method, args, ty)?,
+        _ => return Some(None),
+    }
+    // The keys' `hash` and `==`, and the `drop` of what goes.
+    self.may_fail()
+    self.calls_out(s, self.program.of(name))?
+    Some(Some(out))
+}
+
+/// Call the method `method` of a Map or Set, which changes it.
+fn Walk.changes_map(self, s: State, method: Str, args: List<Expr>, ty: Ty) -> Option<Val> {
+    let (was, place) = self.place(s, args[0])?
+    let vals = self.each_expr(s, args[1..args.len()])?
+    let map_ty = self.ty(args[0])
+    let map = if self.is_still(s, place, was) { was } else { self.any(map_ty) }
+    var out = Val.Nil
+    let new = match method {
+        "insert" => self.with_key(s, map, key: vals[0]),
+        "clear" => self.new_list(map_ty, Some(NO_SUM)),
+        _ => {
+            let has = self.has_key(map, key: vals[0])
+            let left = self.with_key(s, map, key: vals[0], is_in: false)
+            out = if (ty is .Bool) { .Bool(has) } else { self.option(s, has, ty) }
+            left
+        }
+    }
+    self.changed_into(s, place, was: was, val: new, map_ty)
+    self.breaks(s, args[0])
+    Some(out)
+}
+
+/// An Option, of the type `ty`, that is a Some if `has`.
+fn Walk.option(self, s: State, has: Fact, ty: Ty) -> Val {
+    let val = self.any(ty)
+    let which = self.case_of(val)
+    s.learn(any_told([
+        all_told([Some(has), which.equals(whole(SOME))]),
+        all_told([Some(has.not()), which.equals(whole(NONE))]),
+    ]))
+    val
+}

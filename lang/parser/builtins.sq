@@ -117,6 +117,9 @@ let BUILTINS = [
     Builtin { name: "before_first", is_method: true, usage: "m.before_first()", rule: .Fixed { takes: [("the argument", .Mask16)], gives: INT } },
 ]
 
+/// Them all, by name.
+pub fn builtins() -> Map<Str, Builtin> { Map.from(BUILTINS.iter().map(fn(one) { (one.name, one) })) }
+
 pub fn builtin(name: Str) -> Option<Builtin> { BUILTINS.iter().find(fn(b) { b.name == name }) }
 
 /// Its arguments that a call has to name, like any function's that are side by
@@ -148,23 +151,27 @@ pub fn Builtin.arity_as_value(self) -> Option<Int> {
     }
 }
 
-/// What a call of a built-in function does, besides giving a result or failing. The
-/// prover's is `Does` in lang/src/builtins.rs.
+/// What a call of a built-in function does, besides giving a result or failing.
 pub enum Does {
     Nothing,
     /// It changes its first argument, and puts the others in it.
     Changes,
     /// It calls the functions in its first argument.
     Runs,
-    /// More: it prints, or lets other code run.
-    More,
+    Prints,
+    /// It lets other code run: other tasks, or what writes a Stream.
+    Waits,
+    /// It has to do with how a task stops, whose functions may run then.
+    Stops,
 }
 
 pub fn Builtin.does(self) -> Does {
     match self.name {
         "push" | "push_all" | "insert" | "push_str" | "push_bytes" | "pop" | "pop_first" | "__graft" | "set_be" | "set_le" | "set_bytes" => .Changes,
         "at_once" => .Runs,
-        "print" | "yield_now" | "__look" | "__written" | "__stop" | "__end" | "__finish" | "__stop_others" | "__cleanup_limit" | "__cleanup_over" => .More,
+        "print" => .Prints,
+        "yield_now" | "__look" | "__written" | "__stop" | "__stop_others" => .Waits,
+        "__end" | "__finish" | "__cleanup_limit" | "__cleanup_over" => .Stops,
         _ => .Nothing,
     }
 }

@@ -1,0 +1,263 @@
+// What the prover (prove.sq) knows, or is to prove, about unknown whole numbers. A Bool is one
+// that is 0 or 1.
+use @/prove_number/NOTHING
+use @/prove_rows/{Limits, Rows}
+use @/prove_sum/{Sum}
+
+pub enum Fact {
+    True,
+    False,
+    /// The sum is 0 or more.
+    NotNegative(Sum),
+    /// The sum is 0.
+    Zero(Sum),
+    All(List<Fact>),
+    Any(List<Fact>),
+}
+
+pub fn fact(is_true: Bool) -> Fact { if is_true { .True } else { .False } }
+
+/// `sum >= 0`.
+pub fn not_negative(sum: Sum) -> Fact {
+    match sum.known() { Some(n) => fact(!n.is_negative()), None => .NotNegative(sum) }
+}
+
+/// `sum == 0`.
+pub fn is_zero(sum: Sum) -> Fact { match sum.known() { Some(n) => fact(n == NOTHING), None => .Zero(sum) } }
+
+/// `self >= b`; None, as of the others here, if a number in it is too large to say.
+pub fn Sum.at_least(self, b: Sum) -> Option<Fact> { Some(not_negative(self.minus(b)?)) }
+
+/// `self > b`.
+pub fn Sum.more_than(self, b: Sum) -> Option<Fact> { Some(not_negative(self.minus(b)?.and(-1)?)) }
+
+/// `self == b`.
+pub fn Sum.equals(self, b: Sum) -> Option<Fact> { Some(is_zero(self.minus(b)?)) }
+
+pub fn all_of(facts: List<Fact>) -> Fact {
+    var out: List<Fact> = []
+    for one in facts {
+        match one {
+            .True => {}
+            .False => return .False,
+            .All(more) => out.push_all(more),
+            _ => out.push(one),
+        }
+    }
+    match out.len() { 0 => .True, 1 => out[0], _ => .All(out) }
+}
+
+pub fn any_of(facts: List<Fact>) -> Fact {
+    var out: List<Fact> = []
+    for one in facts {
+        match one {
+            .False => {}
+            .True => return .True,
+            .Any(more) => out.push_all(more),
+            _ => out.push(one),
+        }
+    }
+    match out.len() { 0 => .False, 1 => out[0], _ => .Any(out) }
+}
+
+/// All of them, or any: None if one of them cannot be told.
+pub fn all_told(facts: List<Option<Fact>>) -> Option<Fact> { Some(all_of(each_told(facts)?)) }
+
+pub fn any_told(facts: List<Option<Fact>>) -> Option<Fact> { Some(any_of(each_told(facts)?)) }
+
+/// Each of them, unless one cannot be told.
+pub fn each_told(facts: List<Option<Fact>>) -> Option<List<Fact>> {
+    var out: List<Fact> = []
+    for one in facts {
+        out.push(one?)
+    }
+    Some(out)
+}
+
+/// Its opposite.
+pub fn Fact.not(self) -> Fact {
+    match self {
+        .True => .False,
+        .False => .True,
+        .NotNegative(sum) => .NotNegative(sum.below()),
+        .Zero(sum) => .Any([.NotNegative(sum.below()), .NotNegative(sum.opposite().below())]),
+        .All(facts) => any_of(facts.iter().map(fn(one) { one.not() }).to_list()),
+        .Any(facts) => all_of(facts.iter().map(fn(one) { one.not() }).to_list()),
+    }
+}
+
+/// With what `with` gives for each unknown that it gives something for. None if a number in it is
+/// too large.
+pub fn Fact.replace(self, with: sync fn(Int) -> Option<Sum>) -> Option<Fact> {
+    match self {
+        .True | .False => Some(self),
+        .NotNegative(sum) => Some(not_negative(sum.replace(with)?)),
+        .Zero(sum) => Some(is_zero(sum.replace(with)?)),
+        .All(facts) => Some(all_of(replaced(facts, with)?)),
+        .Any(facts) => Some(any_of(replaced(facts, with)?)),
+    }
+}
+
+fn replaced(facts: List<Fact>, with: sync fn(Int) -> Option<Sum>) -> Option<List<Fact>> {
+    var out: List<Fact> = []
+    for one in facts {
+        out.push(one.replace(with)?)
+    }
+    Some(out)
+}
+
+/// Call `f` with each unknown in it.
+pub fn Fact.each(self, f: sync fn(Int)) {
+    match self {
+        .True | .False => {}
+        .NotNegative(sum) | .Zero(sum) => sum.each(f),
+        .All(facts) | .Any(facts) => for one in facts {
+            one.each(f)
+        },
+    }
+}
+
+/// A fact, and the unknowns in it, each once.
+pub record Told { fact: Fact, about: List<Int> }
+
+pub fn told(fact: Fact) -> Told {
+    var about: List<Int> = []
+    fact.each(fn(x) {
+        if !about.contains(x) {
+            about.push(x)
+        }
+    })
+    Told { fact, about }
+}
+
+/// The facts there are, to find them by.
+class Seen {
+    rows: Rows,
+    /// Those that are choices, and their hashes.
+    var choices: List<Fact>,
+    var codes: List<Int>,
+}
+
+/// What is known at one place. What it is told that follows at a glance from what it was told before
+/// is left out: a proof looks at only so many.
+pub class Facts {
+    var all: List<Told>,
+    var seen: Seen,
+    /// Whether another has the same `seen`, which then may not change.
+    var is_shared: Bool,
+    /// The facts that say something of each unknown: the place in `links` of the latest plus one, or
+    /// 0. A link is a fact's place, and the link before it.
+    var latest: List<Int>,
+    var links: List<(Int, Int)>,
+    /// What each unknown can be at all.
+    bounds: Bounds,
+}
+
+/// The least and the most of each unknown, wherever it is met.
+pub class Bounds { var each: List<Limits> }
+
+/// Nothing known yet, but for what is true of the unknowns wherever they are met.
+pub fn Facts.new(bounds: Bounds) -> Facts {
+    Facts { all: [], seen: Seen { rows: Rows.new(), choices: [], codes: [] }, is_shared: false, latest: [], links: [], bounds }
+}
+
+pub fn Facts.copy(self) -> Facts {
+    self.is_shared = true
+    Facts { all: list(self.all), seen: self.seen, is_shared: true, latest: list(self.latest), links: list(self.links), bounds: self.bounds }
+}
+
+/// Add `fact`. False if that cannot be, with the others.
+pub fn Facts.add(self, fact: Fact) -> Bool {
+    match self.seen.settle(fact, self.bounds.each) {
+        .True => true,
+        .False => false,
+        .All(facts) => facts.iter().all(fn(one) { self.add(one) }),
+        settled => {
+            if self.is_shared {
+                self.seen = self.seen.copy()
+                self.is_shared = false
+            }
+            self.seen.note(settled)
+            self.keep(told(settled))
+            true
+        }
+    }
+}
+
+fn Facts.keep(self, one: Told) {
+    for x in one.about {
+        if x >= self.latest.len() {
+            self.latest.push_all([0].repeat(self.bounds.each.len() - self.latest.len()))
+        }
+        self.links.push((self.all.len(), self.latest[x]))
+        self.latest[x] = self.links.len()
+    }
+    self.all.push(one)
+}
+
+/// Take out all but the first `n`.
+pub fn Facts.truncate(self, n: Int) {
+    if n >= self.all.len() {
+        return
+    }
+    let kept = self.all[0..n]
+    self.all = []
+    self.seen = Seen { rows: Rows.new(), choices: [], codes: [] }
+    self.is_shared = false
+    self.latest = []
+    self.links = []
+    for one in kept {
+        self.seen.note(one.fact)
+        self.keep(one)
+    }
+}
+
+fn Seen.copy(self) -> Seen { Seen { rows: self.rows.copy(), choices: list(self.choices), codes: list(self.codes) } }
+
+fn Seen.note(self, fact: Fact) {
+    match fact {
+        .NotNegative(sum) => self.rows.note(sum, from: 0),
+        .Zero(sum) => {
+            self.rows.note(sum, from: 0)
+            self.rows.note(sum.opposite(), from: 0)
+        }
+        .Any(_) => {
+            self.choices.push(fact)
+            self.codes.push(fact.hash())
+        }
+        .True | .False | .All(_) => {}
+    }
+}
+
+fn Seen.has_choice(self, fact: Fact) -> Bool {
+    let code = fact.hash()
+    self.codes.iter().enumerate().any(fn(one) { one.1 == code && self.choices[one.0] == fact })
+}
+
+/// `fact`, without what is known in it already.
+fn Seen.settle(self, fact: Fact, bounds: List<Limits>) -> Fact {
+    match fact {
+        .True | .False => fact,
+        .NotNegative(sum) => {
+            if self.rows.tell(sum, bounds) >= 0 {
+                .True
+            } else if self.rows.deny(sum, bounds) >= 0 {
+                .False
+            } else {
+                fact
+            }
+        }
+        .Zero(sum) => {
+            let opposite = sum.opposite()
+            if self.rows.deny(sum, bounds) >= 0 || self.rows.deny(opposite, bounds) >= 0 {
+                .False
+            } else if self.rows.tell(sum, bounds) >= 0 && self.rows.tell(opposite, bounds) >= 0 {
+                .True
+            } else {
+                fact
+            }
+        }
+        .All(facts) => all_of(facts.iter().map(fn(one) { self.settle(one, bounds) }).to_list()),
+        .Any(facts) => if self.has_choice(fact) { .True } else { any_of(facts.iter().map(fn(one) { self.settle(one, bounds) }).to_list()) },
+    }
+}

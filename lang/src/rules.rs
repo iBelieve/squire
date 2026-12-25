@@ -5,7 +5,7 @@
 //! It takes no running code, so a condition that calls a function says
 //! nothing here.
 
-use crate::ast::{Args, At, BinOp, Block, Contract, Expr, FnDef, Form, Pattern, StmtKind, UnOp};
+use crate::ast::{Args, BinOp, Block, Contract, Expr, FnDef, Form, Pattern, StmtKind, UnOp};
 use std::rc::Rc;
 
 /// The variable of a loop that walks its list from the last item to the
@@ -19,43 +19,12 @@ pub const KEEPER: &str = "(rules)";
 /// fails.
 pub const MAKER: &str = "new";
 
-/// Whether two types' rules, each in the function that checks them, say the
-/// same.
-pub fn same(a: Option<&FnDef>, b: Option<&FnDef>) -> bool {
-    let titles = |def: Option<&FnDef>| -> Vec<Rc<str>> {
-        def.into_iter()
-            .flat_map(rules)
-            .map(|rule| rule.title.clone())
-            .collect()
-    };
-    titles(a) == titles(b)
-}
-
 /// The rules that the function `def` checks.
 pub fn rules(def: &FnDef) -> impl Iterator<Item = &Contract> {
     def.body.stmts.iter().filter_map(|stmt| match &stmt.kind {
         StmtKind::Contract(contract) => Some(&**contract),
         _ => None,
     })
-}
-
-/// What the rules that the function `def` checks say: each side of an `&&` by
-/// itself, with the rule that it is of.
-pub fn parts(def: &FnDef) -> Vec<(&Contract, &At<Expr>)> {
-    fn split<'a>(rule: &'a Contract, condition: &'a At<Expr>, parts: &mut Vec<(&'a Contract, &'a At<Expr>)>) {
-        match &condition.node {
-            Expr::And(a, b) => {
-                split(rule, a, parts);
-                split(rule, b, parts);
-            }
-            _ => parts.push((rule, condition)),
-        }
-    }
-    let mut parts = Vec::new();
-    for rule in rules(def) {
-        split(rule, &rule.condition, &mut parts);
-    }
-    parts
 }
 
 /// A value known before the program runs.

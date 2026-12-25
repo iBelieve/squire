@@ -26,10 +26,10 @@ pub struct Uses {
 impl Uses {
     /// Add what the last of `blocks` uses, which are all of a program's.
     pub fn program(&mut self, checker: &Checker, blocks: &[&Block]) {
-        let proved = super::Proved::new(checker, blocks, None);
+        let fns = functions(blocks);
         let mut code = Code {
             checker,
-            fns: &proved.fns,
+            fns: &fns,
             types: Vec::new(),
             seen: &mut self.seen,
             next: Vec::new(),
@@ -56,7 +56,7 @@ impl Uses {
         let mut done = HashSet::new();
         while let Some((name, args)) = code.next.pop() {
             if done.insert((name.clone(), args.clone())) {
-                let def = &proved.fns[&name];
+                let def = &fns[&name];
                 code.types = match trait_of(def).and_then(|of| impl_of(&name, of)) {
                     Some(it) => {
                         let (own, rest) = args.split_at(it.generics.len());
@@ -69,6 +69,33 @@ impl Uses {
             }
         }
     }
+}
+
+/// The functions of `blocks`, by name (methods as `Type.name`, an impl's too, and those that
+/// a type gets from a trait's default).
+fn functions(blocks: &[&Block]) -> HashMap<Rc<str>, Rc<FnDef>> {
+    let mut fns = HashMap::new();
+    let mut traits = HashMap::new();
+    let stmts = || blocks.iter().flat_map(|block| &block.stmts);
+    for stmt in stmts() {
+        match &stmt.kind {
+            StmtKind::Fn(def) => _ = fns.insert(def.name.clone().expect("named"), def.clone()),
+            StmtKind::Trait(def) => _ = traits.insert(def.name.clone(), def.clone()),
+            _ => {}
+        }
+    }
+    for stmt in stmts() {
+        let StmtKind::Impl(def) = &stmt.kind else { continue };
+        for method in &def.methods {
+            fns.insert(method.name.clone().expect("named"), method.clone());
+        }
+        let methods = traits.get(&def.trait_name).map_or(&[][..], |t| &t.methods);
+        for method in methods.iter().filter(|m| m.default) {
+            let name = format!("{}.{}", def.target, method.def.method_name());
+            fns.entry(name.into()).or_insert_with(|| method.def.clone());
+        }
+    }
+    fns
 }
 
 /// The code of one function, with its type arguments.

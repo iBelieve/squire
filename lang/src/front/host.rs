@@ -27,6 +27,7 @@ wasmtime::component::bindgen!({
         }
     ",
     path: ["../wit/gen/squire-parser.wit"],
+    additional_derives: [PartialEq],
 });
 
 pub use exports::squire::parser::syntax as wire;
@@ -121,6 +122,36 @@ const FILES: &[(&str, &str)] = &[
     ("program.sq", include_str!("../../parser/program.sq")),
     ("program_code.sq", include_str!("../../parser/program_code.sq")),
     ("promises.sq", include_str!("../../parser/promises.sq")),
+    ("prove.sq", include_str!("../../parser/prove.sq")),
+    (
+        "prove_builtins.sq",
+        include_str!("../../parser/prove_builtins.sq"),
+    ),
+    ("prove_calls.sq", include_str!("../../parser/prove_calls.sq")),
+    ("prove_changes.sq", include_str!("../../parser/prove_changes.sq")),
+    ("prove_exprs.sq", include_str!("../../parser/prove_exprs.sq")),
+    ("prove_fact.sq", include_str!("../../parser/prove_fact.sq")),
+    ("prove_found.sq", include_str!("../../parser/prove_found.sq")),
+    ("prove_fresh.sq", include_str!("../../parser/prove_fresh.sq")),
+    ("prove_given.sq", include_str!("../../parser/prove_given.sq")),
+    ("prove_join.sq", include_str!("../../parser/prove_join.sq")),
+    ("prove_loops.sq", include_str!("../../parser/prove_loops.sq")),
+    ("prove_math.sq", include_str!("../../parser/prove_math.sq")),
+    ("prove_nodes.sq", include_str!("../../parser/prove_nodes.sq")),
+    ("prove_number.sq", include_str!("../../parser/prove_number.sq")),
+    ("prove_places.sq", include_str!("../../parser/prove_places.sq")),
+    ("prove_program.sq", include_str!("../../parser/prove_program.sq")),
+    ("prove_rows.sq", include_str!("../../parser/prove_rows.sq")),
+    ("prove_rules.sq", include_str!("../../parser/prove_rules.sq")),
+    ("prove_scan.sq", include_str!("../../parser/prove_scan.sq")),
+    ("prove_solver.sq", include_str!("../../parser/prove_solver.sq")),
+    ("prove_state.sq", include_str!("../../parser/prove_state.sq")),
+    ("prove_stmts.sq", include_str!("../../parser/prove_stmts.sq")),
+    ("prove_suiting.sq", include_str!("../../parser/prove_suiting.sq")),
+    ("prove_sum.sq", include_str!("../../parser/prove_sum.sq")),
+    ("prove_table.sq", include_str!("../../parser/prove_table.sq")),
+    ("prove_value.sq", include_str!("../../parser/prove_value.sq")),
+    ("prove_walk.sq", include_str!("../../parser/prove_walk.sq")),
     ("purity.sq", include_str!("../../parser/purity.sq")),
     ("records.sq", include_str!("../../parser/records.sq")),
     ("refined.sq", include_str!("../../parser/refined.sq")),
@@ -440,6 +471,10 @@ impl Checker {
 
     pub fn undo(&self) {
         self.run(|checker, store, this| checker.call_undo(store, this));
+    }
+
+    pub fn prove(&self, consts: &wire::Consts, asked: &wire::Asked) -> wire::Findings {
+        self.run(|checker, store, this| checker.call_prove(store, this, consts, asked))
     }
 
     pub fn module(&self, given: &wire::Given) -> Result<Vec<u8>, String> {

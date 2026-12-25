@@ -1,0 +1,455 @@
+// Calls, for the prover (prove.sq): what the code of a function gives, or what is known of
+// that without looking.
+use @/builtins/is_place_form
+use @/calls/HOST
+use @/prove_changes/{Changes, is_counted, is_generic, lends}
+use @/prove_found/Never
+use @/prove_given/before_code
+use @/prove_nodes/each_node
+use @/prove_scan/changes_param
+use @/prove_state/{Called, Shelf, State, Var}
+use @/prove_sum/{NO_SUM, whole}
+use @/prove_value/{NONE, Place, Val}
+use @/prove_walk/{Small, Walk}
+use @/scope/method_parts
+use @/tree/{Arg, Claim, Expr, Function, Stmt}
+use @/types/Ty
+use @/walk/{Node, yields}
+use @/prove_scan/passes_code
+
+/// The biggest function a call is followed into, by its expressions.
+let SMALL = 60
+/// How far into calls it follows.
+let DEEP = 4
+
+/// A call, or what is one in the end.
+pub fn Walk.calling(self, s: State, expr: Expr) -> Option<Val> {
+    let ty = self.ty(expr)
+    match expr.runs() {
+        .Call { callee, args } => self.call(s, expr, callee, args, ty),
+        .Method { base, name, args } => self.method(s, expr, base, name, expr.all_args(args), ty),
+        .Available(asked) => self.call_function(s, expr, "{asked.name.means}.__available", [], ty),
+        // Its code runs only once the code here waits.
+        .Start(inner) => {
+            if let .Call { args, .. } = inner.runs() {
+                let _ = self.each_expr(s, inner.all_args(args))?
+            }
+            Some(self.any(ty))
+        }
+        _ => Some(self.any(ty)),
+    }
+}
+
+fn Walk.call(self, s: State, expr: Expr, callee: Expr, args: List<Arg>, ty: Ty) -> Option<Val> {
+    let all = expr.all_args(args)
+    let name = match (expr.note.callee, callee.runs()) {
+        (Some(.Static(known)), _) => known,
+        (_, .Case(case)) => {
+            let held = self.each_expr(s, all)?
+            return Some(match self.place_of(case) { Some(i) => .Case { which: whole(i), held: [(i, held)], ty }, None => self.any(ty) })
+        }
+        (_, .Var(known) | .Argument(known)) if !s.vars.has(known.means) => known.means,
+        _ => {
+            let _ = self.expr(s, callee)?
+            return self.call_value(s, all, ty)
+        }
+    }
+    if self.program.fns.contains_key(name) {
+        return self.call_function(s, expr, name, all, ty)
+    }
+    if is_place_form(name, args.len()) {
+        return self.place_form(s, all, ty)
+    }
+    if name == HOST {
+        let _ = self.each_expr(s, all)?
+        self.may_fail()
+        // If it waits, other code runs. A call that is followed does not.
+        if self.into.len() == 0 {
+            self.calls_out(s, self.program.anything)?
+        }
+        return Some(self.any(ty))
+    }
+    match self.program.built_ins.get(name) {
+        Some(known) => self.built_in(s, known, all, ty),
+        None => self.call_value(s, all, ty),
+    }
+}
+
+/// Call a function that is a value.
+fn Walk.call_value(self, s: State, args: List<Expr>, ty: Ty) -> Option<Val> {
+    let _ = self.each_expr(s, args)?
+    self.may_fail()
+    self.calls_out(s, self.program.of_values())?
+    Some(self.any(ty))
+}
+
+fn Walk.method(self, s: State, expr: Expr, base: Expr, name: Str, args: List<Expr>, ty: Ty) -> Option<Val> {
+    match expr.note.callee {
+        Some(.Method(f)) => self.call_function(s, expr, f, [base] + args, ty),
+        Some(.Static(f)) => self.call_function(s, expr, f, args, ty),
+        Some(.Trait(f)) => {
+            let _ = self.each_expr(s, [base] + args)?
+            self.may_fail()
+            let changes = self.program.of_code(self.program.of_passed([base] + args, self.in_prelude))
+            let method = match method_parts(f) { Some((_, last)) => last, None => f }
+            self.program.add_methods(changes, method)
+            self.calls_out(s, changes)?
+            Some(self.any(ty))
+        }
+        Some(.Cases(of)) => Some(self.new_list(ty, Some(whole(self.program.known.cases_of(of).len())))),
+        Some(.CaseIndex) => {
+            let val = self.expr(s, base)?
+            Some(.Int(self.case_of(val)))
+        }
+        Some(.Builtin) | None => match self.program.built_ins.get(name) {
+            Some(known) => self.built_in(s, known, [base] + args, ty),
+            None => {
+                let _ = self.expr(s, base)?
+                self.call_value(s, args, ty)
+            }
+        },
+    }
+}
+
+/// Two of the type `ty` are compared, which runs the `eq` of the objects in them.
+pub fn Walk.runs_eq(self, s: State, ty: Ty) -> Option<Nil> {
+    let changes = Changes.new()
+    for name in self.program.equals(Some(ty)) {
+        let _ = changes.add(self.program.of(name))
+        self.may_fail()
+    }
+    self.shows(s, changes)
+}
+
+/// Other code runs, which can change `changes`.
+pub fn Walk.calls_out(self, s: State, changes: Changes) -> Option<Nil> {
+    self.shows(s, changes)?
+    self.forget(s, changes)
+    Some(nil)
+}
+
+/// Other code runs, which can use what `uses` does: an object that is being changed has to be
+/// right for it.
+pub fn Walk.shows(self, s: State, uses: Changes) -> Option<Nil> {
+    for (class_name, object) in s.broken {
+        if !uses.all && !uses.uses.contains(class_name) {
+            continue
+        }
+        let broken = self.broken_rules(s, object, object.type_of(), all: true)?
+        if broken.len() == 0 {
+            s.broken = s.broken.iter().filter(fn(one) { one.1 != object }).to_list()
+        } else if !self.is_trial {
+            self.found.note_broken(broken.iter().map(fn(i) { (class_name, i) }).to_list())
+        }
+    }
+    Some(nil)
+}
+
+// Functions of the program.
+
+/// Bytes that a call is lent and changes: the argument, what it was, and where.
+record Given { arg: Expr, val: Val, place: Place }
+
+/// A function that is called: its name, what the call gives, and what it can change.
+record Call { name: Str, def: Function, args: List<Val>, changes: Changes, ret: Ty, suspends: Bool }
+
+/// Call the function `name` of the program with `args`, all it takes.
+fn Walk.call_function(self, s: State, expr: Expr, name: Str, args: List<Expr>, ty: Ty) -> Option<Val> {
+    if let Some(val) = self.collection(s, name, args, ty)? {
+        return Some(val)
+    }
+    let Some(def) = self.program.fns.get(name) else {
+        let _ = self.each_expr(s, args)?
+        self.may_fail()
+        self.calls_out(s, self.changes_of(name, args))?
+        return Some(self.any(ty))
+    }
+    let (types, given, suspends) = match self.program.type_of(name) {
+        Some(.Fn { params, ret, eff }) => (params, ret.given(), eff is .Suspends),
+        _ => ([], ty, true),
+    }
+    let ret = if is_generic(given) { ty } else { given }
+    let (params, places) = self.arguments(s, name, def, args, types)?
+    if s.is_dead {
+        return Some(.Nil)
+    }
+    let of = params.first().map(fn(one) { one.val })
+    let vars: Shelf<Str, Var> = Shelf.new()
+    for (param, one) in def.params.iter().zip(params) {
+        vars.set(param.name, Var { lent: param.lent(), ..one })
+    }
+    for place in places {
+        // An argument after it may have changed it.
+        if !self.is_still(s, place.place, place.val) {
+            let now = self.any(self.ty(place.arg))
+            for (key, one) in vars.all() {
+                if one.val == place.val {
+                    vars.set(key, Var { val: now, ..one })
+                }
+            }
+        }
+    }
+    let changes = self.changes_of(name, args)
+    self.shows(s, changes)?
+    let outer = s.vars
+    s.vars = vars
+    let call = Call { name, def, args: params.iter().map(fn(one) { one.val }).to_list(), changes, ret, suspends }
+    let gave = self.gives(s, expr, call)?
+    s.vars = outer
+    if let Some(within) = of and (within is .Range { .. }) && (name is "Range.iter" | "Range.rev" | "Range.step_by") && self.program.is_prelude(def) and let .Thing { n, ty: .Iter { .. } } = gave {
+        self.things[n].set(.Within, within)
+    }
+    self.touch(s, changes, .Param)
+    // Bytes that it was lent and changed are as long as before.
+    for Given { arg, val, place } in places {
+        let length = if self.is_still(s, place, val) { Some(self.len(val)) } else { None }
+        self.put_back(s, place, was: val, val: self.new_list(self.ty(arg), length))
+        self.breaks(s, arg)
+    }
+    Some(gave)
+}
+
+/// What a call of the function `name` with `args` can change.
+fn Walk.changes_of(self, name: Str, args: List<Expr>) -> Changes {
+    if !passes_code(args) {
+        return self.program.of(name)
+    }
+    let changes = self.program.of_code(self.program.of_passed(args, self.in_prelude))
+    let _ = changes.add(self.program.of(name))
+    changes
+}
+
+/// Work out `args`, for the parameters of `def`, whose types are `types`.
+fn Walk.arguments(self, s: State, name: Str, def: Function, args: List<Expr>, types: List<Ty>) -> Option<(List<Var>, List<Given>)> {
+    var vals: List<Var> = []
+    var places: List<Given> = []
+    var held: List<(Int, Str)> = []
+    for (i, (param, arg)) in def.params.iter().zip(args).enumerate() {
+        let ty = match types.get(i) { Some(known) if !is_generic(known) => known, _ => self.ty(arg) }
+        if changes_param(name, def, param) {
+            let (val, place) = self.place(s, arg)?
+            places.push(Given { arg, val, place })
+            vals.push(Var { val, ty })
+        } else {
+            let val = self.expr(s, arg)?
+            if let Some(kept) = self.hold(s, val, ty, args[i + 1..args.len()]) {
+                held.push((i, kept))
+            }
+            vals.push(Var { val, ty })
+        }
+    }
+    if !s.is_dead {
+        for (i, kept) in held {
+            vals[i] = Var { val: self.let_go(s, kept), ..vals[i] }
+        }
+    }
+    Some((vals, places))
+}
+
+/// Follow a statement of a function that is called from here, whose checks are not of this
+/// code.
+fn Walk.theirs(self, s: State, stmt: Stmt) -> Option<Nil> {
+    let counts = self.counts
+    self.counts = false
+    let done = self.stmt(s, stmt)
+    self.counts = counts
+    let _ = done?
+    Some(nil)
+}
+
+/// Whether the condition of `claim`, which `def` asks for, stays as it is if other code runs
+/// before `def` does.
+fn Walk.stays(self, s: State, def: Function, claim: Claim) -> Bool {
+    var is_lent = false
+    claim.condition.each(into_functions: true, fn(node) {
+        if let .Expr(expr) = node and let Some(name) = expr.names() {
+            // The caller's own list, which it can change.
+            let is_param = def.params.iter().any(fn(param) { param.name == name && !param.owned })
+            is_lent = is_lent || (is_param && (match s.vars.get(name) { Some(var_of) => lends(var_of.ty), None => true }))
+        }
+    })
+    !is_lent && self.program.is_steady(claim.condition, self.program.is_prelude(def))
+}
+
+/// What the call `expr` gives, with the function's parameters in `s`.
+fn Walk.gives(self, s: State, expr: Expr, call: Call) -> Option<Val> {
+    let def = call.def
+    // What makes an Iter or a Stream runs as the first item is asked for, if ever, and may
+    // find something changed since.
+    let is_later = yields(def.body) || (call.ret is .Iter { .. })
+    let asks = before_code(def)
+    self.asked_right(s, expr, def, asks, is_later)?
+    let types = def.params.iter().map(fn(param) { s.vars.get(param.name) }).flatten().map(fn(var_of) { var_of.ty }).to_list() + [call.ret]
+    if !call.suspends && !is_later && self.into.len() < DEEP && !self.into.contains(call.name) && self.is_small(def, types) {
+        return self.follow_into(s, call, asks.len())
+    }
+    let is_plain = call.ret is .Integer(_) | .Bool | .Char | .Str
+    let is_same = is_plain && call.changes.none() && !call.changes.outside && self.any_time().none() && !types.iter().any(fn(one) { self.program.has_code(one) })
+    if is_same and let Some(known) = s.called(call.name, call.args) {
+        self.may_fail_unless(s, Some(known.ran))
+        return Some(known.val)
+    }
+    self.may_fail()
+    let asking = self.asks
+    self.asks = .Nothing
+    let val = self.promised(s, call, def.body[asks.len()..def.body.len()], is_later)?
+    self.asks = asking
+    if is_same {
+        s.note_call(call.name, Called { args: call.args, val, ran: .True })
+    }
+    Some(val)
+}
+
+/// Whether what `def` asks of its caller, in the statements `asks`, is so here.
+fn Walk.asked_right(self, s: State, expr: Expr, def: Function, asks: List<Stmt>, is_later: Bool) -> Option<Nil> {
+    for stmt in asks {
+        let .Contract(claim) = stmt.kind else {
+            self.theirs(s, stmt)?
+            continue
+        }
+        let is_right = self.holds_here(s, claim.condition)? && (!is_later || self.stays(s, def, claim))
+        self.is_never = self.is_never && !is_later
+        if self.counts {
+            let places = self.program.places
+            self.found.note_call((places.of(expr), places.of(claim.condition)), is_right)
+            if self.is_never {
+                self.found.never.push(Never { at: expr.at, is_here: true, title: claim.title })
+            }
+        }
+        if !is_right {
+            self.may_fail()
+        }
+        if !is_later {
+            self.learn_condition(s, claim.condition)?
+        }
+    }
+    Some(nil)
+}
+
+/// What a call that is not followed gives: what its type and its `ensures`, in the statements
+/// `after` those that ask something, say.
+fn Walk.promised(self, s: State, call: Call, after: List<Stmt>, is_later: Bool) -> Option<Val> {
+    // The code of the function, if it has an `ensures`: before it is what `old(..)`s in those
+    // are.
+    let code = after.iter().position(fn(stmt) { match stmt.kind { .Let { value, .. } => value.runs() is .Body(_), _ => false } })
+    if let Some(at) = code {
+        for stmt in after[0..at] {
+            self.theirs(s, stmt)?
+        }
+    }
+    self.forget(s, call.changes)
+    // What it was given for good, it may have changed.
+    for param in call.def.params {
+        if param.owned and let Some(given) = s.vars.get(param.name) and lends(given.ty) {
+            s.vars.set(param.name, Var { val: self.any(given.ty), ty: given.ty })
+        }
+    }
+    let val = self.any(call.ret)
+    self.learn_rules(s, val, call.ret)?
+    if !is_later and let Some(at) = code and let .Let { name, .. } = after[at].kind {
+        s.vars.set(name.means, Var { val, ty: call.ret })
+        for stmt in after[at + 1..after.len()] {
+            if let .Contract(claim) = stmt.kind {
+                self.learn_condition(s, claim.condition)?
+            }
+        }
+    }
+    Some(val)
+}
+
+/// Whether a call of `def`, which takes and gives these `types`, is followed into its code:
+/// little of it, that runs once.
+fn Walk.is_small(self, def: Function, types: List<Ty>) -> Bool {
+    let known = self.size_of(def)
+    known.is_small && (self.ends || !(known.ends || (known.asks && types.iter().any(fn(ty) { self.program.is_ended(ty) }))))
+}
+
+fn Walk.size_of(self, def: Function) -> Small {
+    let place = self.program.places.of_function(def)
+    if let Some(known) = self.small.get(place) {
+        return known
+    }
+    var size = 0
+    var is_plain = true
+    each_node(def.body, into_functions: false, fn(node) {
+        size += 1
+        is_plain = is_plain && runs_once(node)
+    })
+    let ty = def.name.and_then(fn(name) { self.program.type_of(name.means) })
+    let known = Small { is_small: is_plain && size <= SMALL, ends: self.program.ends_in(def, ty, any: false), asks: self.program.ends_in(def, ty, any: true) }
+    self.small.insert(place, known)
+    known
+}
+
+fn runs_once(node: Node) -> Bool {
+    match node {
+        .Stmt(stmt) => !(stmt.kind is .Yield(_) | .Fn(_)),
+        .Expr(expr) => match expr.runs() {
+            .WhileLet { .. } | .For { .. } | .Fn(_) | .Body(_) | .Defer { .. } | .Await(_) => false,
+            // One that goes on for good only stops the program.
+            .While { cond, .. } => cond.runs() is .Bool(true),
+            _ => true,
+        },
+    }
+}
+
+/// What the call does and gives, with its parameters in `s`, by following the function's code
+/// after the first `asks` statements.
+fn Walk.follow_into(self, s: State, call: Call, asks: Int) -> Option<Val> {
+    let def = call.def
+    // No resource ends in it that ends in the code that calls it.
+    let ends = self.ends
+    // A rule is only looked at.
+    self.ends = ends && (self.size_of(def).asks || self.checking.len() > 0)
+    let counts = self.counts
+    self.counts = false
+    // Nor does what it calls count on them, if it cannot.
+    let of_contracts = self.of_contracts
+    self.of_contracts = of_contracts && self.program.counts_on(def)
+    let shared = self.shared
+    self.shared = Set()
+    let outer = self.ret
+    self.ret = call.ret
+    self.into.push(call.name)
+    let broken = s.broken
+    let before = s.count()
+    let ways = self.returns(s, fn() { self.stmts(s, def.body[asks..def.body.len()]) })
+    let _ = self.into.pop()
+    self.ret = outer
+    self.shared = shared.copy()
+    self.counts = counts
+    self.of_contracts = of_contracts
+    let val = self.go_on(s, before, ways?)?
+    if ends && !self.ends {
+        self.ends = true
+        self.forget(s, self.any_time())
+    }
+    // A method checks its object as it returns.
+    s.broken = s.broken.iter().filter(fn(one) { broken.contains(one) }).to_list()
+    self.learn_rules(s, val, call.ret)?
+    Some(val)
+}
+
+/// `take(x.f)` or `replace(x.f, v)`, or of an item, `xs[i]`.
+fn Walk.place_form(self, s: State, args: List<Expr>, ty: Ty) -> Option<Val> {
+    let expr = args[0]
+    if let .Index { base, index } = expr.runs() {
+        let new = fn() { match args.get(1) { Some(value) => self.expr(s, value), None => Some(Val.Nil) } }
+        self.set_item(s, xs: base, index, .Index(self.program.places.of(expr)), expr.at, new, fn(_val, _ty, _is_map) {})?
+        // Which item it was is not followed.
+        let old = self.any(ty)
+        self.learn_rules(s, old, ty)?
+        return Some(old)
+    }
+    let (old, place) = self.place(s, expr)?
+    let new = match args.get(1) {
+        Some(value) => self.expr(s, value)?,
+        None if is_counted(ty) => self.new_list(ty, Some(NO_SUM)),
+        None => Val.Case { which: whole(NONE), held: [(NONE, [])], ty },
+    }
+    // Working out the new one may have changed the old one.
+    let gives = if self.is_still(s, place, old) { old } else { self.any(ty) }
+    self.put_back(s, place, was: old, val: new)
+    self.breaks(s, expr)
+    Some(gives)
+}

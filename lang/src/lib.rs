@@ -110,7 +110,8 @@ pub mod only_tests;
 pub mod package;
 pub mod parser;
 pub mod property;
-pub mod prove;
+#[cfg(test)]
+mod prove_tests;
 pub mod risk;
 pub mod rules;
 pub mod session;

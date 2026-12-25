@@ -1,6 +1,7 @@
 //! The compiler: a checked Squire program to WebAssembly with GC. The code
 //! generator is written in Squire (`lang/parser/compiling.sq` and what it
-//! uses); this gives it the runtime and what the prover found ([`given`]).
+//! uses), as is the prover (`prove.sq`); this gives them the runtime and the
+//! values of `const`s ([`given`]).
 //!
 //! A program is a file of top-level statements, compiled with the prelude
 //! into one core module (and then a component in the `squire:console/app`
@@ -62,11 +63,9 @@ mod stream_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use crate::ast::{Block, FnDef, Stmt, StmtKind};
+use crate::ast::{Stmt, StmtKind};
 use crate::check::Checker;
-use crate::front::wire::{Given, Making};
-use crate::prove::{Proofs, Which};
-use std::collections::HashMap;
+use crate::front::wire::{Asked, Findings, Given, Making};
 use std::rc::Rc;
 
 /// What compiled code does with the checks in it: of contracts (`requires`,
@@ -75,7 +74,7 @@ use std::rc::Rc;
 pub enum Profile {
     /// Check each as the program runs. The compiler is quick.
     Debug,
-    /// Leave out those that the prover ([`crate::prove`]) shows to pass,
+    /// Leave out those that the prover (`lang/parser/prove.sq`) shows to pass,
     /// and refuse a contract that is never true somewhere. That takes longer.
     Release,
 }
@@ -134,12 +133,11 @@ pub fn build(source: &str, refuse_todo: bool, refuse_mistakes: bool) -> Result<V
     if refuse_todo && let Some(error) = crate::diag::todo_error(&checker) {
         return Err(error);
     }
-    let blocks = [&prelude.block, &program];
-    let proved = Proved::new(&checker, &blocks, Some((&[], Which::All)));
-    if refuse_mistakes && let Some(error) = crate::diag::mistake(&proved.proofs) {
+    let findings = prove(&checker, &[], true)?;
+    if refuse_mistakes && let Some(error) = crate::diag::mistake(&findings) {
         return Err(error);
     }
-    proved.compile(&checker, &blocks, Making::Program)
+    compile(&checker, Making::Program, Profile::Release)
 }
 
 /// Compile the file of a world (see [`crate::module`]) to a core module:
@@ -161,26 +159,26 @@ pub fn world_module(
     {
         return Err(error);
     }
-    let blocks: Vec<&Block> = checked.blocks.iter().collect();
-    let roots = desc.called_by_glue();
-    let prove = (profile == Profile::Release).then_some((&roots[..], Which::All));
-    let proved = Proved::new(checker, &blocks, prove);
-    if let Some(error) = crate::diag::mistake(&proved.proofs) {
-        return Err(error);
+    if profile == Profile::Release {
+        let findings = prove(checker, &desc.called_by_glue(), true)?;
+        if let Some(error) = crate::diag::mistake(&findings) {
+            return Err(error);
+        }
     }
-    proved.compile(checker, &blocks, Making::World(given::boundary(desc, names)))
+    compile(checker, Making::World(given::boundary(desc, names)), profile)
 }
 
-/// The contracts of the last of `blocks` (all checked by `checker`, which
-/// recorded them), and those that compiled code does not check. `roots` are
-/// the functions that other code calls.
-pub(crate) fn proofs(checker: &Checker, blocks: &[Block], roots: &[Rc<str>], which: Which) -> Proofs {
-    let all: Vec<&Block> = blocks.iter().collect();
-    Proved::new(checker, &all, Some((roots, which))).proofs
+/// What the prover says of the program that `checker` checked last: of its contracts, and with
+/// `all`, of its indexes and numbers too. `roots` are the functions that other code calls.
+pub(crate) fn prove(checker: &Checker, roots: &[Rc<str>], all: bool) -> Result<Findings, String> {
+    let asked = Asked {
+        roots: roots.iter().map(|name| name.to_string()).collect(),
+        is_all: all,
+    };
+    Ok(checker.prove(&given::consts(&checker.built)?, &asked))
 }
 
-/// Compile the last of `blocks` (all checked by `checker`, which recorded
-/// them) to run its tests, which `making` has ([`given::tests`]): a core
+/// Compile the program that `checker` checked last to run its tests, which `making` has ([`given::tests`]): a core
 /// module like a program's ([`module`]), but instead of `run` it exports
 /// [`test_export`]`(i)` for each test, which sets the file's `let`s and
 /// `var`s and then runs that test, each in an instance of its own.
@@ -193,69 +191,18 @@ pub(crate) fn proofs(checker: &Checker, blocks: &[Block], roots: &[Rc<str>], whi
 /// `secret(x)` makes a secret goes through the import [`MARKS`]`.hide`, an
 /// `(i64) -> i64`, and every one that `reveal()` gives through `show`. They are
 /// to give what they get, but can note that it is a secret, or none any more.
-pub(crate) fn test_module(checker: &Checker, blocks: &[Block], making: Making) -> Result<Vec<u8>, String> {
-    let all: Vec<&Block> = blocks.iter().collect();
-    Proved::new(checker, &all, None).compile(checker, &all, making)
+pub(crate) fn test_module(checker: &Checker, making: Making) -> Result<Vec<u8>, String> {
+    compile(checker, making, Profile::Debug)
 }
 
-/// The functions of a program, and what the prover says of its contracts.
-struct Proved {
-    /// The top-level functions, by name (methods as `Type.name`, an impl's too,
-    /// and those that a type gets from a trait's default).
-    fns: HashMap<Rc<str>, Rc<FnDef>>,
-    proofs: Proofs,
-}
-
-impl Proved {
-    /// With `prove`, the functions that other code calls, compiled code does
-    /// not make the checks that are proved.
-    fn new(checker: &Checker, blocks: &[&Block], prove: Option<(&[Rc<str>], Which)>) -> Proved {
-        let mut fns = HashMap::new();
-        let mut traits = HashMap::new();
-        for stmt in blocks.iter().flat_map(|block| &block.stmts) {
-            match &stmt.kind {
-                StmtKind::Fn(def) => {
-                    fns.insert(def.name.clone().expect("named"), def.clone());
-                }
-                StmtKind::Trait(def) => {
-                    traits.insert(def.name.clone(), def.clone());
-                }
-                _ => {}
-            }
-        }
-        for stmt in blocks.iter().flat_map(|block| &block.stmts) {
-            let StmtKind::Impl(def) = &stmt.kind else { continue };
-            for method in &def.methods {
-                fns.insert(method.name.clone().expect("named"), method.clone());
-            }
-            let methods = traits.get(&def.trait_name).map_or(&[][..], |t| &t.methods);
-            for method in methods.iter().filter(|m| m.default) {
-                let name = format!("{}.{}", def.target, method.def.method_name());
-                fns.entry(name.into()).or_insert_with(|| method.def.clone());
-            }
-        }
-        let proofs = prove.map_or_else(Proofs::default, |(roots, which)| {
-            // Code may redefine the prelude's own functions.
-            let prelude = (blocks.first().into_iter().flat_map(|block| &block.stmts))
-                .filter_map(|stmt| match &stmt.kind {
-                    StmtKind::Fn(def) => Some(Rc::as_ptr(def)),
-                    _ => None,
-                })
-                .collect();
-            crate::prove::prove(checker, &fns, &prelude, blocks, roots, which)
-        });
-        Proved { fns, proofs }
-    }
-
-    /// The module of the program that `checker` checked last, which is `blocks`.
-    fn compile(&self, checker: &Checker, blocks: &[&Block], making: Making) -> Result<Vec<u8>, String> {
-        checker.module(&Given {
-            runtime: given::runtime(),
-            consts: given::consts(&checker.built)?,
-            proofs: given::proofs(&self.proofs, &self.fns, blocks),
-            making,
-        })
-    }
+/// The module of the program that `checker` checked last, and for a release, [`prove`]d.
+fn compile(checker: &Checker, making: Making, profile: Profile) -> Result<Vec<u8>, String> {
+    checker.module(&Given {
+        runtime: given::runtime(),
+        consts: given::consts(&checker.built)?,
+        making,
+        leaves_out_proved: profile == Profile::Release,
+    })
 }
 
 /// The module of the imports of a marked [`test_module`].

@@ -31,7 +31,6 @@ pub fn Writer.noted(self, expr: Expr) -> ExprKind {
     if self.checker is None {
         return expr.kind
     }
-    self.notes.push(note)
     let share = match note.share { .No => u32(0), .IfHeld => IF_HELD, .Yes => SHARES }
     self.put(
         bit(note.ty is Some(_), HAS_TYPE)

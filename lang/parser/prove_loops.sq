@@ -1,0 +1,706 @@
+// Loops, for the prover (prove.sq).
+//
+// What a round can change is unknown at its start, so the code is followed from there once,
+// for all rounds. To know more, there are guesses: that a number is no less than before the
+// loop, or grows by the same each round, or that what was known of it still is. Those that are
+// true before the loop, and true after a round if all were before it, are true in every round.
+use @/prove_changes/{Changes, Doing, is_counted}
+use @/prove_fact/Fact
+use @/prove_nodes/each_node
+use @/prove_number/{Number, divisor, least_of, most_of, number}
+use @/prove_state/{State, Var}
+use @/prove_sum/{NO_SUM, Sum, unknown, whole}
+use @/prove_value/{Part, Val, field_in, held_by}
+use @/prove_walk/{Ends, Walk, Way}
+use @/tree/{Expr, Pattern, Stmt}
+use @/types/{INT, Ty}
+use @/walk/Node
+use @/walk/yields
+
+/// What a loop's rounds go through.
+pub enum Over {
+    /// As long as this is true.
+    While(Expr),
+    WhileLet { pattern: Pattern, value: Expr },
+    /// Numbers from the first to before the second.
+    Numbers { name: Str, start: Sum, end: Sum },
+    /// So many items, of this type.
+    Items { name: Str, count: Sum, ty: Ty },
+    /// Some number of items, which this gives: Ints from the first number to before the second,
+    /// if there are two.
+    Unknown { name: Str, ty: Ty, items: Expr, within: Option<(Sum, Sum)> },
+}
+
+/// A loop.
+record Around {
+    over: Over,
+    body: List<Stmt>,
+    /// How many rounds there were before the one it is followed in.
+    count: Sum,
+}
+
+/// A number, which was `old` before a loop, and the unknown `now` at the start of any round.
+record Changing { old: Sum, now: Int }
+
+/// That each round of a loop adds `by` to the number.
+record Grows { of: Changing, by: Sum }
+
+/// What a loop's guesses are looked for in: what is known before it, and at the start of any
+/// round but for them.
+record Rounds {
+    before: State,
+    head: State,
+    around: Around,
+    numbers: List<Changing>,
+    /// What there was before the loop has numbers below these: the unknowns, and the things.
+    unknowns: Int,
+    things: Int,
+}
+
+/// Where a round ends: the states where the next one starts, and those after the loop.
+record Round { nexts: List<State>, done: List<State> }
+
+/// What is true at the start of every round, and which numbers grow in each.
+record Guesses { facts: List<Fact>, grown: List<Grows> }
+
+/// What it is after `count` rounds.
+fn Walk.after(self, grows: Grows, count: Sum) -> Option<Fact> {
+    let by = self.product(grows.by, count)?
+    unknown(grows.of.now).equals(grows.of.old.plus(1, by)?)
+}
+
+/// What a `for` goes through, whose `items` are `val`.
+pub fn Walk.over(self, name: Str, items: Expr, val: Val) -> Over {
+    // With `await`, a Stream, or a call that gives what it goes through.
+    let head = match items.runs() { .Await(inner) => inner, _ => items }
+    match (val.real(self.ty(head)), val) {
+        (_, .Range { start, end }) => .Numbers { name, start, end },
+        (.List(item), _) => .Items { name, count: self.len(val), ty: item },
+        (.Bytes, _) => .Items { name, count: self.len(val), ty: .Integer(.U8) },
+        (.Str, _) => .Items { name, count: self.str_len(val, .CharLen), ty: .Char },
+        (.Range, _) => .Unknown { name, ty: INT, items, within: None },
+        (.Iter { item, .. }, _) => .Unknown { name, ty: item, items, within: self.items_in(val) },
+        _ => .Unknown { name, ty: .Nil, items, within: None },
+    }
+}
+
+/// Follow a loop, for what is known after it.
+pub fn Walk.rounds(self, s: State, over: Over, body: List<Stmt>) -> Option<Val> {
+    let does = self.program.scan(body, self.in_prelude)
+    match over {
+        .While(cond) | .WhileLet { value: cond, .. } => self.program.scan_expr(cond, self.in_prelude, does),
+        .Unknown { items, .. } => self.makes_items(items, does),
+        _ => {}
+    }
+    // What takes an item from this runs its own code then.
+    if yields(body) {
+        does.own_changes.all = true
+    }
+    let changes = self.program.of_code(does)
+    self.shows(s, changes)?
+    let before = s.count()
+    let unknowns = self.unknowns.count()
+    let things = self.things.len()
+    let (all, numbers) = self.any_round(s, does, changes)
+    let around = Around { over, body, count: self.any_size() }
+    let start = Rounds { before: s, head: self.broken_round(all, around), around, numbers, unknowns, things }
+    let counts = self.counts
+    let is_trial = self.is_trial
+    self.counts = false
+    self.is_trial = true
+    let found = self.guess(start, all)
+    self.counts = counts
+    self.is_trial = is_trial
+    let (head, guesses, heals) = found?
+    for fact in guesses.facts {
+        head.assume(fact)
+    }
+    let Round { nexts, done } = self.round(head, around)?
+    // What the code says of itself has to be all that a round did.
+    if !nexts.iter().all(fn(end) { is_as_told(before: s, head, end, does, heals) }) {
+        return None
+    }
+    if let Some(out) = done.first() and out.is_at_end {
+        out.is_at_end = false
+        self.learn_total(s, out, over, guesses.grown)
+    }
+    let outside = s.vars.copy()
+    let _ = self.go_on(s, before, done.iter().map(fn(state) { Way { state, val: .Nil } }).to_list())?
+    s.leave(outside)
+    Some(.Nil)
+}
+
+/// What is known at the start of any round, which may start with what the one before left
+/// broken.
+fn Walk.broken_round(self, all: State, around: Around) -> State {
+    let head = all.copy()
+    self.may_break(head, around.body)
+    if let .While(cond) | .WhileLet { value: cond, .. } = around.over {
+        cond.each(into_functions: false, fn(node) { self.node_may_break(head, node) })
+    }
+    head
+}
+
+/// What `code` may leave broken, if it runs.
+fn Walk.may_break(self, s: State, code: List<Stmt>) {
+    each_node(code, into_functions: false, fn(node) { self.node_may_break(s, node) })
+}
+
+fn Walk.node_may_break(self, s: State, node: Node) {
+    if let .Stmt(Stmt { kind: .Assign { target, .. }, .. }) = node and let .Field { base, name } = target.runs() and base.is_self() {
+        self.breaks_own(s, base, name)
+    } else {
+        self.program.changed_places(node, fn(place) { self.breaks(s, place) })
+    }
+}
+
+/// `defer { cleanup }`, and the function's code after it, `body`. That can be stopped at any
+/// place, so the cleanup knows as little as a round of a loop with that code.
+pub fn Walk.defers(self, s: State, body: List<Stmt>, cleanup: List<Stmt>) -> Option<Val> {
+    let stopped = self.after_any(s, body)?
+    let before = s.count()
+    let ways = self.returns(s, fn() { self.block(s, body) })?
+    let val = self.go_on(s, before, ways)?
+    let _ = self.block(stopped, cleanup)?
+    s.become(self.after_any(s, cleanup)?)
+    Some(val)
+}
+
+/// What is known once some of `code` ran.
+fn Walk.after_any(self, s: State, code: List<Stmt>) -> Option<State> {
+    let does = self.program.scan(code, self.in_prelude)
+    let changes = self.program.of_code(does)
+    self.shows(s, changes)?
+    let (after, _) = self.any_round(s, does, changes)
+    self.may_break(after, code)
+    Some(after)
+}
+
+/// The state that every round starts in, what else is true there, and whether a round leaves
+/// whole what it changes.
+fn Walk.guess(self, start: Rounds, all: State) -> Option<(State, Guesses, Bool)> {
+    if start.head.broken != all.broken {
+        // Or leave whole, if its invariants are true again after each round.
+        let from = all.copy()
+        let known = self.guesses(Rounds { head: all, ..start })?
+        for fact in known.facts {
+            from.assume(fact)
+        }
+        if self.round_heals(from, start.around)? {
+            return Some((all, known, true))
+        }
+    }
+    Some((start.head, self.guesses(start)?, false))
+}
+
+/// Whether the round from `head` to `end` did no more than `does` says.
+fn is_as_told(before: State, head: State, end: State, does: Doing, heals: Bool) -> Bool {
+    if !heals && !end.broken.iter().all(fn(one) { head.broken.contains(one) }) {
+        return false
+    }
+    head.vars.all().iter().all(fn(one) {
+        let (name, is) = one
+        let is_changed = match before.vars.get(name) { Some(was) => was.val != is.val, None => true }
+        does.assigned.contains(name) || (!(is.lent is .No) && is_changed) || (match end.vars.get(name) { Some(now) => now.val == is.val, None => false })
+    })
+}
+
+/// Past the last item, the rounds were as many as there are.
+fn Walk.learn_total(self, s: State, out: State, over: Over, grown: List<Grows>) {
+    let count = match over {
+        .Numbers { start, end, .. } => if self.follows(s, end.at_least(start)) { end.minus(start) } else { None },
+        .Items { count, .. } => Some(count),
+        _ => None,
+    }
+    if let Some(times) = count {
+        for one in grown {
+            out.learn(self.after(one, times))
+        }
+    }
+}
+
+/// What the code does that makes the items of `iter`.
+fn Walk.makes_items(self, iter: Expr, does: Doing) {
+    self.program.scan_expr(iter, self.in_prelude, does)
+    self.program.goes_through(iter, self.in_prelude, does)
+}
+
+/// What is known at the start of any round, and each number there that a round may change.
+fn Walk.any_round(self, s: State, does: Doing, changes: Changes) -> (State, List<Changing>) {
+    let head = s.copy()
+    var numbers: List<Changing> = []
+    for name in does.assigned.iter().to_list().sort() {
+        if let Some(var_of) = s.vars.get(name) {
+            let (val, more_numbers) = self.like(var_of.val, var_of.ty)
+            numbers.push_all(more_numbers)
+            head.vars.set(name, Var { val, ..var_of })
+        }
+    }
+    self.changed(head)
+    head.ruled.clear()
+    self.forget(head, changes)
+    self.touch_lists(head, does.lists, .Here)
+    for key in s.fields.keys().sort() {
+        // Its type says how big it can be.
+        if !head.fields.has(key) and let Some(ty) = self.program.known.type_of_field(self.things[key.0].ty, key.1) and let Some((class_name, old)) = s.fields.get(key) {
+            let (val, more_numbers) = self.like(old, ty)
+            numbers.push_all(more_numbers)
+            head.fields.set(key, (class_name, val))
+        }
+    }
+    for name in s.globals.keys().sort() {
+        if !head.globals.has(name) and let Some(ty) = self.program.type_of(name) and let Some(old) = s.globals.get(name) {
+            let (val, more_numbers) = self.like(old, ty)
+            numbers.push_all(more_numbers)
+            head.globals.set(name, val)
+        }
+    }
+    (head, numbers)
+}
+
+/// Any value of the type of `old`, a `ty`, and each number in it, and each length, with what
+/// that is in `old`.
+fn Walk.like(self, old: Val, ty: Ty) -> (Val, List<Changing>) {
+    let numbered = fn(was: Sum, is: Sum) {
+        match is.only() { Some(now) => [Changing { old: was, now }], None => [] }
+    }
+    match old {
+        .Int(was) => {
+            let new = self.any(ty)
+            (new, if let .Int(is) = new { numbered(was, is) } else { [] })
+        }
+        .Record { fields, ty: of } => {
+            var all: List<(Str, Val)> = []
+            var numbers: List<Changing> = []
+            for (name, val) in fields {
+                let (new, more_numbers) = self.like(val, self.program.known.type_of_field(of, name).unwrap_or(.Nil))
+                all.push((name, new))
+                numbers.push_all(more_numbers)
+            }
+            (.Record { fields: all, ty: of }, numbers)
+        }
+        .Case { which: was, held, ty: of } => {
+            let which = self.case_of(self.any(of))
+            var numbers = numbered(was, which)
+            // What one that is another case would hold says nothing.
+            var all: List<(Int, List<Val>)> = []
+            for (i, vals) in held {
+                var each: List<Val> = []
+                for (val, one) in vals.iter().zip(self.program.known.held_types(of, i)) {
+                    let (new, more_numbers) = self.like(val, one)
+                    each.push(new)
+                    numbers.push_all(more_numbers)
+                }
+                all.push((i, each))
+            }
+            (.Case { which, held: all, ty: of }, numbers)
+        }
+        .Thing { ty: of, .. } if is_counted(of) || (of is .Str) => {
+            let new = self.thing(of)
+            let len_of = fn(val: Val) { if (of is .Str) { self.str_len(val, .ByteLen) } else { self.len(val) } }
+            let was = len_of(old)
+            (new, numbered(was, len_of(new)))
+        }
+        _ => (self.any(ty), []),
+    }
+}
+
+/// Follow one round from `head`.
+fn Walk.round(self, head: State, around: Around) -> Option<Round> {
+    let s = head.copy()
+    self.loops.push(Ends { breaks: [], nexts: [] })
+    let out = self.enters(s, around)?
+    if !s.is_dead {
+        let _ = self.block(s, around.body)?
+    }
+    let ends = self.loops.pop()
+    Some(Round {
+        nexts: (ends.nexts + [s]).iter().filter(fn(one) { !one.is_dead }).to_list(),
+        done: ([out] + ends.breaks).iter().filter(fn(one) { !one.is_dead }).to_list(),
+    })
+}
+
+/// Go from `s`, where a round starts, into the loop's code, and give what is known if there is
+/// no other round.
+fn Walk.enters(self, s: State, around: Around) -> Option<State> {
+    match around.over {
+        .While(cond) => {
+            let val = self.expr(s, cond)?
+            let so = self.truth(val)
+            let out = s.copy()
+            out.assume(so.not())
+            s.assume(so)
+            Some(out)
+        }
+        .WhileLet { pattern, value } => {
+            let (val, ty, out) = self.splits(s, pattern, value)?
+            if !s.is_dead {
+                self.bind_all(s, pattern, val, ty)?
+                self.lend(s, pattern, value)
+            }
+            Some(out)
+        }
+        .Numbers { name, start, end } => {
+            let out = self.next_of(s, count: around.count, all: self.len(.Range { start, end }))
+            self.bind(s, name, match start.plus(1, around.count) { Some(sum) => .Int(sum), None => self.any(INT) }, INT)
+            Some(out)
+        }
+        .Items { name, count, ty } => {
+            let out = self.next_of(s, count: around.count, all: count)
+            let val = self.any(ty)
+            self.learn_rules(s, val, ty)?
+            self.bind(s, name, val, ty, lent: .Here)
+            Some(out)
+        }
+        .Unknown { name, ty, items, within } => {
+            let does = Doing.new()
+            self.makes_items(items, does)
+            self.calls_out(s, self.program.of_code(does))?
+            let out = s.copy()
+            let val = self.any(ty)
+            self.learn_rules(s, val, ty)?
+            if let Some((start, end)) = within {
+                let item = self.number(val, ty)
+                s.learn(item.at_least(start))
+                s.learn(end.more_than(item))
+            }
+            self.bind(s, name, val, ty)
+            Some(out)
+        }
+    }
+}
+
+/// The round `count` starts in `s`, of as many as `all`: what is known if it does not.
+fn Walk.next_of(self, s: State, count: Sum, all: Sum) -> State {
+    let out = s.copy()
+    out.is_at_end = true
+    out.learn(count.equals(all))
+    s.learn(all.more_than(count))
+    out
+}
+
+/// Whether the objects that a round from `head` changes have their invariants again at its end.
+fn Walk.round_heals(self, head: State, around: Around) -> Option<Bool> {
+    let Round { nexts, .. } = self.tried(head, around)?
+    for end in nexts {
+        for (_, object) in end.broken {
+            if !head.breaks(object) && !self.rules_hold(end, object, object.type_of())? {
+                return Some(false)
+            }
+        }
+    }
+    Some(true)
+}
+
+/// Follow a round only to see what it does.
+fn Walk.tried(self, head: State, around: Around) -> Option<Round> {
+    let exits = self.exits
+    let round = self.round(head, around)
+    self.exits = list(exits)
+    round
+}
+
+// Guesses.
+
+/// Facts that are true at the start of every round, and how numbers grow in each.
+fn Walk.guesses(self, start: Rounds) -> Option<Guesses> {
+    let Round { nexts, .. } = self.tried(start.head, start.around)?
+    var guesses = first_guesses(start)
+    for end in nexts {
+        guesses.push_all(self.asked_in(start, end))
+    }
+    let (steps, grown) = self.steps(start, nexts)
+    guesses.push_all(steps)
+    let multiples = self.multiples(start)
+    // Those that are so at the start.
+    let at_start = fn(x: Int) {
+        if start.around.count.only() == Some(x) { Some(NO_SUM) } else { start.numbers.iter().find(fn(one) { one.now == x }).map(fn(one) { one.old }) }
+    }
+    var kept: List<Fact> = []
+    for guess in guesses {
+        if !(guess is .True) && !kept.contains(guess) && self.follows(start.before, guess.replace(at_start)) {
+            kept.push(guess)
+        }
+    }
+    self.keep_those(start, Kept { facts: kept, grown, multiples })
+}
+
+/// Guesses that may be so: facts, how numbers grow, and which are multiples of what.
+record Kept { facts: List<Fact>, grown: List<Grows>, multiples: List<(Int, Int)> }
+
+fn Kept.len(self) -> Int { self.facts.len() + self.grown.len() + self.multiples.len() }
+
+/// Those of the guesses that a round keeps: all of them, or none.
+fn Walk.keep_those(self, start: Rounds, guesses: Kept) -> Option<Guesses> {
+    var kept = guesses
+    // How many a round started with.
+    var all = -1
+    for _ in 0..8 {
+        let left = kept.len()
+        if left == 0 || left == all {
+            break
+        }
+        all = left
+        let from = start.head.copy()
+        for fact in kept.facts {
+            from.assume(fact)
+        }
+        for one in kept.grown {
+            from.learn(self.after(one, start.around.count))
+        }
+        for (x, by) in kept.multiples {
+            from.learn(self.multiple(x, by))
+        }
+        let Round { nexts, .. } = self.tried(from, start.around)?
+        for end in nexts {
+            kept = self.still(start, end, kept)
+        }
+    }
+    if kept.len() != all {
+        return Some(Guesses { facts: [], grown: [] })
+    }
+    var facts = list(kept.facts)
+    for one in kept.grown {
+        if let Some(fact) = self.after(one, start.around.count) {
+            facts.push(fact)
+        }
+    }
+    for (x, by) in kept.multiples {
+        if let Some(fact) = self.multiple(x, by) {
+            facts.push(fact)
+        }
+    }
+    Some(Guesses { facts, grown: kept.grown })
+}
+
+/// Those of `kept` that are so where the round ends, for the next one.
+fn Walk.still(self, start: Rounds, end: State, kept: Kept) -> Kept {
+    var next: Map<Int, Sum> = Map()
+    for (one, sum) in start.numbers.iter().zip(self.ends_of(start, end)) {
+        next.insert(one.now, match sum { Some(known) => known, None => self.any_number() })
+    }
+    let count = start.around.count
+    let more_rounds = count.and(1)
+    if let Some(x) = count.only() and let Some(sum) = more_rounds {
+        next.insert(x, sum)
+    }
+    let with = fn(x: Int) { next.get(x) }
+    Kept {
+        facts: kept.facts.iter().filter(fn(fact) { self.follows(end, fact.replace(with)) }).to_list(),
+        grown: kept.grown.iter().filter(fn(one) {
+            let after = more_rounds.and_then(fn(sum) { self.after(one, sum) })
+            self.follows(end, after.and_then(fn(fact) { fact.replace(fn(x) { if x == one.of.now { next.get(x) } else { None } }) }))
+        }).to_list(),
+        multiples: kept.multiples.iter().filter(fn(one) { self.is_multiple(end, next[one.0], one.1) }).to_list(),
+    }
+}
+
+/// That a number is no less than before, or no more, and what was known of it.
+fn first_guesses(start: Rounds) -> List<Fact> {
+    var guesses: List<Fact> = []
+    // What was known before, of what it is now.
+    var now: Map<Int, Sum> = Map()
+    for one in start.numbers {
+        let new = unknown(one.now)
+        guesses.push_all([new.at_least(one.old), one.old.at_least(new)].iter().flatten().to_list())
+        if let Some(x) = one.old.only() and one.old == unknown(x) {
+            now.insert(x, new)
+        }
+    }
+    var left = 30
+    for one in start.before.facts.all.rev() {
+        if left > 0 && one.about.iter().any(fn(x) { now.contains_key(x) }) {
+            left -= 1
+            if let Some(fact) = one.fact.replace(fn(x) { now.get(x) }) {
+                guesses.push(fact)
+            }
+        }
+    }
+    guesses
+}
+
+fn Rounds.is_new(self, x: Int) -> Bool { self.numbers.iter().any(fn(one) { one.now == x }) }
+
+/// Whether the unknown is from before the loop, or a part of something that is.
+fn Walk.is_old(self, start: Rounds, x: Int) -> Bool {
+    x < start.unknowns || (match self.part_of.get(x) { Some(n) => n < start.things, None => false })
+}
+
+/// The unknowns in `sum`.
+fn unknowns_in(sum: Sum) -> List<Int> {
+    var all: List<Int> = []
+    sum.each(fn(x) { all.push(x) })
+    all
+}
+
+/// What `end` says that `head` does not.
+fn news(head: State, end: State) -> List<Fact> { end.facts.all[head.count()..end.count()].iter().map(fn(one) { one.fact }).to_list() }
+
+/// A round that goes on only if `a < b` may leave `a <= b`.
+fn Walk.asked_in(self, start: Rounds, end: State) -> List<Fact> {
+    var guesses: List<Fact> = []
+    var left = 20
+    for fact in news(head: start.head, end) {
+        if let .NotNegative(sum) = fact and left > 0 {
+            let xs = unknowns_in(sum)
+            if xs.iter().any(fn(x) { start.is_new(x) }) && xs.iter().all(fn(x) { start.is_new(x) || self.is_old(start, x) }) {
+                left -= 1
+                if let Some(next) = sum.and(1) {
+                    guesses.push(.NotNegative(next))
+                }
+            }
+        }
+    }
+    guesses
+}
+
+/// `sum`, told by what there was before the loop, or at the start of the round, if it can be.
+fn Walk.told_by(self, start: Rounds, end: State, sum: Sum) -> Sum {
+    var told = sum
+    for _ in 0..4 {
+        let Some(x) = unknowns_in(told).iter().find(fn(x) { !self.is_old(start, x) && !start.is_new(x) }) else { break }
+        let is = news(head: start.head, end).iter().map(fn(fact) { match fact { .Zero(zero) => zero.gives(x), _ => None } }).flatten().first()
+        let Some(known) = is else { break }
+        let Some(next) = told.replace(fn(y) { if y == x { Some(known) } else { None } }) else { break }
+        told = next
+    }
+    told
+}
+
+/// Guesses of how much is added to each number in a round, and those that always grow by the
+/// same.
+fn Walk.steps(self, start: Rounds, ends: List<State>) -> (List<Fact>, List<Grows>) {
+    let each = ends.iter().map(fn(end) {
+        self.ends_of(start, end).iter().map(fn(sum) { sum.map(fn(known) { self.told_by(start, end, known) }) }).to_list()
+    }).to_list()
+    var guesses: List<Fact> = []
+    var grown: List<Grows> = []
+    for (i, of) in start.numbers.iter().enumerate() {
+        let one = fn(by: Number, is_least: Bool) {
+            // As many times as there were rounds.
+            let bound = of.old.plus(by.small()?, start.around.count)?
+            if is_least { unknown(of.now).at_least(bound) } else { bound.at_least(unknown(of.now)) }
+        }
+        var steps: List<Sum> = []
+        for sums in each {
+            if let Some(by) = sums[i].and_then(fn(sum) { sum.minus(unknown(of.now)) }) and unknowns_in(by).iter().all(fn(x) { self.is_old(start, x) }) {
+                steps.push(by)
+            }
+        }
+        if steps.len() < each.len() {
+            // Not always the same: by one now and then, or none.
+            guesses.push_all([one(number(1), false), one(number(-1), true)].iter().flatten().to_list())
+            continue
+        }
+        let Some(by) = steps.first() else { continue }
+        if steps.iter().all(fn(other) { other == by }) {
+            if by != NO_SUM {
+                grown.push(Grows { of, by })
+            }
+            continue
+        }
+        // Not always as much: at least the least, at most the most.
+        let known = steps.iter().map(Sum.known).flatten().to_list()
+        if known.len() == steps.len() {
+            let least = known.iter().reduce(known[0], fn(a, b) { least_of(a, b) })
+            let most = known.iter().reduce(known[0], fn(a, b) { most_of(a, b) })
+            guesses.push_all([one(least, true), one(most, false)].iter().flatten().to_list())
+        }
+    }
+    (guesses, grown)
+}
+
+/// Which numbers are multiples of what before the loop: of the numbers the code divides by, or
+/// of what it is made of.
+fn Walk.multiples(self, start: Rounds) -> List<(Int, Int)> {
+    let divided = self.quotients.keys().map(fn(key) { key.1.known().and_then(Number.small) }).flatten().filter(fn(by) { by > 1 })
+    let all = Set.from(divided).iter().to_list().sort()
+    var multiples: List<(Int, Int)> = []
+    for of in start.numbers {
+        var each = all[0..min(all.len(), 6)]
+        if let Some(by) = made_of(of.old) and by > 1 && !each.contains(by) {
+            each.push(by)
+        }
+        for by in each.sort() {
+            let is_part = fn(at: Int) { of.old.terms[at * 2 + 1] % by == 0 || self.quotients.contains_key((unknown(of.old.terms[at * 2]), whole(by))) }
+            if of.old.constant.split(by).1 == 0 && (0..of.old.terms.len() / 2).iter().all(is_part) && self.is_multiple(start.before, of.old, by) {
+                multiples.push((of.now, by))
+            }
+        }
+    }
+    multiples
+}
+
+/// What all that is added up in `sum` is a multiple of, if it has an unknown.
+fn made_of(sum: Sum) -> Option<Int> {
+    if sum.terms.len() == 0 {
+        return None
+    }
+    var by = sum.constant.small()?
+    for i in 0..sum.terms.len() / 2 {
+        by = divisor(by, sum.terms[i * 2 + 1])
+    }
+    Some(by)
+}
+
+/// What each of the numbers is in `end`, where a round ends.
+fn Walk.ends_of(self, start: Rounds, end: State) -> List<Option<Sum>> {
+    var pairs: List<(Val, Val)> = []
+    let head = start.head
+    for (name, var_of) in head.vars.all() {
+        if let Some(now) = end.vars.get(name) {
+            pairs.push((var_of.val, now.val))
+        }
+    }
+    for (key, (_, val)) in head.fields.all() {
+        if let Some((_, now)) = end.fields.get(key) {
+            pairs.push((val, now))
+        }
+    }
+    for (name, val) in head.globals.all() {
+        if let Some(now) = end.globals.get(name) {
+            pairs.push((val, now))
+        }
+    }
+    var found: Map<Int, Sum> = Map()
+    for (then, now) in pairs {
+        for (x, sum) in self.paired(then, now) {
+            found.insert(x, sum)
+        }
+    }
+    start.numbers.iter().map(fn(one) { found.get(one.now) }).to_list()
+}
+
+/// What each number that `like` made in `then` is in `now`.
+fn Walk.paired(self, then: Val, now: Val) -> List<(Int, Sum)> {
+    let of_sums = fn(was: Sum, is: Sum) { match was.only() { Some(x) => [(x, is)], None => [] } }
+    match (then, now) {
+        (.Int(was), .Int(is)) => of_sums(was, is),
+        (.Record { fields, .. }, .Record { fields: others, .. }) => {
+            var found: List<(Int, Sum)> = []
+            for (name, val) in fields {
+                if let Some(other) = field_in(others, name) {
+                    found.push_all(self.paired(then: val, now: other))
+                }
+            }
+            found
+        }
+        (.Case { which: was, held, .. }, .Case { which: is, held: holds, .. }) => {
+            var found = of_sums(was, is)
+            for (i, vals) in held {
+                // It holds nothing of this now, so it may as well be what it was.
+                let is_other = match is.known() { Some(n) => n != number(i), None => false }
+                let others = if is_other { vals } else { held_by(holds, i).unwrap_or([]) }
+                for (val, other) in vals.iter().zip(others) {
+                    found.push_all(self.paired(then: val, now: other))
+                }
+            }
+            found
+        }
+        (.Thing { n: was, ty }, .Thing { n: is, .. }) => {
+            let part = if (ty is .Str) { Part.ByteLen } else { Part.Len }
+            match (self.things[was].get(part), self.things[is].get(part)) { (Some(.Int(old)), Some(.Int(new))) => of_sums(old, new), _ => [] }
+        }
+        _ => [],
+    }
+}

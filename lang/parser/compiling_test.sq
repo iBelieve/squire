@@ -5,12 +5,12 @@ use @/builder_test/small_runtime
 use @/checking/Session
 use @/checks_test/PRELUDE
 use @/crossing_streams/StreamNames
+use @/prove_test/outcomes
 use @/world_code/{WorldExport, WorldFunc, WorldImport, WorldResource}
-
-let NOTHING_PROVED = Proofs { proved: [], fitting: [], indexes: [], set_indexes: [], math: [], set_math: [], right: [], kept: [], covered: None }
 
 /// More of the prelude: what the compiler has its own code for.
 let MORE_PRELUDE = [
+    r"fn Option<T>.unwrap_or(self, other: T) -> T { match self { Some(x) => x, None => other } }",
     r"fn List<T>.repeat(self, n: Int) -> List<T> { if n < 2 { list(self) } else { self + self.repeat(n - 1) } }",
     r"fn Bytes.chunks(self, n: Int) -> Iter<Bytes> { for i in 0..self.len() { yield self.slice(start: i, end: i + n) } }",
     r"fn Iter<T>.chunks(self, n: Int) -> Iter<List<T>> { for await x in self { yield [x].repeat(n) } }",
@@ -19,7 +19,7 @@ let MORE_PRELUDE = [
 ]
 
 /// A session whose parent has checked the prelude.
-fn session() -> Session {
+pub fn session() -> Session {
     let session = Session.new()
     let checked = session.code((PRELUDE + MORE_PRELUDE).join("\n"), line: u32(1), waits: None).map_err(fn(refused) { refused.problems[0].message })
     assert(checked is Ok(_), "the prelude is wrong")
@@ -28,27 +28,34 @@ fn session() -> Session {
 
 let NO_CONSTS = Consts { numbers: [u32(0)], texts: [], bytes: [] }
 
-/// What compiling `lines` gives after what `from` knows, with nothing that was proved.
-fn compiled(from: Session, lines: List<Str>, making: Making) -> Str { made(from, lines, making, NO_CONSTS, all_proved: false) }
+/// What compiling `lines` gives after what `from` knows.
+fn compiled(from: Session, lines: List<Str>, making: Making) -> Str { made(from, lines, making, NO_CONSTS) }
 
 /// Compiles `lines` as `making` says, with the values of their consts, and says what is wrong
-/// if anything is. If `all_proved`, no check in them can fail.
-fn made(from: Session, lines: List<Str>, making: Making, consts: Consts, all_proved: Bool) -> Str {
-    let session = from.fork()
-    let before = session.kept.notes
-    if let Err(refused) = session.code(lines.join("\n"), line: u32(1), waits: None) {
-        return refused.problems.iter().map(fn(one) { "{one.at.line}:{one.at.col}: {one.message}" }).to_list().join("; ")
-    }
-    let every = (before..session.kept.notes).iter().map(u32).to_list()
-    let proofs = if all_proved {
-        Proofs { proved: every, fitting: every, indexes: every, set_indexes: every, math: every, set_math: every, right: [], kept: ["Tally.add"], covered: Some(["Tally.add", "sure"]) }
-    } else {
-        NOTHING_PROVED
-    }
-    match session.program_module(Given { runtime: small_runtime(), consts, proofs, making }) {
+/// if anything is.
+fn made(from: Session, lines: List<Str>, making: Making, consts: Consts) -> Str {
+    match module(from, lines, making, consts, leaves_out_proved: false) {
         Ok(module) => if module.slice(start: 0, end: 4) == bytes("\0asm") { "compiled" } else { "no module" },
         Err(message) => message,
     }
+}
+
+fn module(from: Session, lines: List<Str>, making: Making, consts: Consts, leaves_out_proved: Bool) -> Result<Bytes, Str> {
+    let session = from.fork()
+    let _ = session.code(lines.join("\n"), line: u32(1), waits: None).map_err(fn(refused) {
+        refused.problems.iter().map(fn(one) { "{one.at.line}:{one.at.col}: {one.message}" }).to_list().join("; ")
+    })?
+    if leaves_out_proved {
+        let _ = session.prove(consts, Asked { roots: [], is_all: true })
+    }
+    session.program_module(Given { runtime: small_runtime(), consts, making, leaves_out_proved })
+}
+
+/// How long the module of `lines` is with all its checks, and without those that are proved.
+fn sizes(from: Session, lines: List<Str>) -> Result<(Int, Int), Str> {
+    let checked = module(from, lines, .Program, NO_CONSTS, leaves_out_proved: false)?
+    let proved = module(from, lines, .Program, NO_CONSTS, leaves_out_proved: true)?
+    Ok((checked.len(), proved.len()))
 }
 
 /// Checks that each of these programs compiles.
@@ -747,68 +754,69 @@ test "small functions go in their callers" {
             r"fn twice(xs: List<Int>, by: Int) -> Iter<Int> { let more = by + 1; xs.iter().map(fn(x) { x * more }) }",
             r"fn all(xs: List<Int>) -> Iter<Int> { twice(xs, 2).filter(fn(x) { x > 1 }) }",
             r"fn sum_of(own it: Iter<Int>) -> Int { await it.sum() }",
+            r"fn moves(own xs: List<Int>) -> List<Int> { xs.insert(0, 1); xs.push_all([2, 3]); let _ = xs.pop_first(); xs.sort() }",
             r"let t = Tally { n: 0 }",
             "t.add(2)",
             "twice([1], 2)",
-            "print(t.next(), at(2), moved(at(3)), half(4), first([1]), after([1]), kind(3), range(3).len(), twice([1], 2).to_list(), all([1]).sum(), sum_of(all([2])))",
+            "print(t.next(), at(2), moved(at(3)), half(4), first([1]), after([1]), kind(3), range(3).len(), twice([1], 2).to_list(), all([1]).sum(), sum_of(all([2])), moves([1]))",
             r"if t.n > 100 { print(never()) }",
         ],
     ])
 }
 
-test "what was proved needs no checks" {
-    let lines = [
-        r"class Tally { var n: Int, invariant n >= 0 }",
-        r"fn Tally.add(self, by: Int) requires by > 0 ensures self.n > 0 { self.n += by }",
-        r"fn sure(xs: List<Int>, b: Bytes, i: Int, n: U64, w: U8) -> Int {",
-        "    var ys = list(xs)",
-        "    ys[i] = i + i - i * i",
-        "    ys[i] += ys[i] / i % i",
-        "    ys[0] = ys[1] << i >> i",
-        "    let more = n + n - n * n / n % n",
-        "    let small = w + w - w * w / w % w",
-        "    let last = b[i]",
-        r"    ys.len() + int(small) + int(last) + (if more > 3 { 2 + 3 } else { 4 * 2 - 1 })",
-        r"}",
-        r"let t = Tally { n: 1 }",
-        "t.add(2)",
-        r#"print(t.n, sure([1], bytes("a"), 0, 1, 1))"#,
-    ]
-    assert_eq(made(session(), lines, .Program, NO_CONSTS, all_proved: true), "compiled")
-    let more = [r"fn other() {}", "other()"]
-    assert_eq(made(session(), more, .Program, NO_CONSTS, all_proved: true), "the prover did not expect a call of other")
+/// Checks that these programs are smaller without the checks that are proved.
+fn need_fewer_checks(programs: List<List<Str>>) -> Result<Nil, Str> {
+    let from = session()
+    for lines in programs {
+        let (checked, proved) = sizes(from, lines)?
+        assert(proved < checked, "{lines}: {proved} bytes, and {checked} with its checks")
+    }
+    Ok(nil)
+}
+
+test "a contract that was proved needs no check" {
+    need_fewer_checks([
+        [r"fn half(n: Int) -> Int requires n > 0 { n }", "print(half(3))"],
+        [r"fn more(n: Int) -> Int ensures result > 3 { max(n, 4) }", "print(more(3))"],
+    ])?
+}
+
+test "the rules of an object need no check where they were proved" {
+    need_fewer_checks([
+        [r"class Tally { var n: Int, invariant n >= 0 }", r"print(Tally { n: 1 }.n)"],
+        [r"class Tally { var n: Int, invariant n >= 0 }", r#"let t = Tally { n: int("1") }"#, "t.n = 5"],
+        [r"class Tally { var n: Int, invariant n >= 0 }", r"fn Tally.clear(self) { self.n = 0 }", r#"Tally { n: int("1") }.clear()"#],
+    ])?
+}
+
+test "an index that was proved needs no check" {
+    need_fewer_checks([
+        [r"fn f() -> Int { let xs = [1, 2]; xs[1] }", "print(f())"],
+        [r#"fn f() -> U8 { let b = bytes("ab"); b[1] }"#, "print(f(), (0..9)[4])"],
+        [r"fn f() -> List<Int> { var xs = [1, 2]; xs[1] = 3; xs }", "print(f())"],
+        [r"fn f() -> List<Int> { var xs = [1, 2]; xs[1] += 3; xs }", "print(f())"],
+    ])?
+}
+
+test "a number that was proved needs no check" {
+    need_fewer_checks([
+        [r"fn sum(a: U8, b: U8) -> Int symmetric(a, b) { int(a) + int(b) - int(a) * 2 }", "print(sum(1, 2))"],
+        [r"fn part(n: U64) -> U64 { n / 3 + n % 5 }", "print(part(9))"],
+        [r"fn count(n: U8) -> Int { var sum = 0; sum += int(n); -sum }", "print(count(9))"],
+        [r"fn mixed(n: U8, m: U32) -> Int { (int(n) - 3) * 2 / 3 + int(n) % 5 - int(m * 0 + 2 - 1) }", "print(mixed(9, 2))"],
+    ])?
 }
 
 test "calls that are right need no check, though others of the function do" {
     let from = session()
-    let lines = [
-        r"fn half(n: Int) -> Int requires n > 0 { n / 2 }",
-        r"fn longer(n: Int) -> Int requires n > 1 { var sum = 0; for i in 0..n { sum += i }; sum }",
-        r"fn up_to(n: Int) -> Iter<Int> requires n > 2 { for i in (0..n).iter() { yield i } }",
-        "print(half(1), longer(2), up_to(3).count(), (0..9)[4])",
-        "var xs = [[1], [2]]",
-        "xs.push_all(xs)",
-        "print(xs)",
-    ]
-    // How long the module is if all calls are right for these functions, and, if `is_inside`, all
-    // indexes are inside.
-    let size = fn(names: List<Str>, is_inside: Bool) {
-        let session = from.fork()
-        let before = session.kept.notes
-        assert(session.code(lines.join("\n"), line: u32(1), waits: None) is Ok(_), "it is right")
-        let notes = (before..session.kept.notes).iter().map(u32).to_list()
-        var right: List<(U32, Str)> = []
-        for name in names {
-            for n in notes { right.push((n, name)) }
-        }
-        let proofs = Proofs { right: list(right), indexes: if is_inside { notes } else { [] }, ..NOTHING_PROVED }
-        session.program_module(Given { runtime: small_runtime(), consts: NO_CONSTS, proofs, making: .Program }).map(fn(module) { module.len() })
+    for (def, call) in [
+        (r"fn half(n: Int) -> Int requires n > 0 { n / 2 }", "half"),
+        (r"fn up_to(n: Int) -> Iter<Int> requires n > 2 { for i in (0..n).iter() { yield i } }", "up_to"),
+    ] {
+        let lines = [def, "let n = int(\"5\")", "{call}(n)", "{call}(5)", "{call}(5)"]
+        assert_eq(outcomes(from, lines).iter().map(fn(one) { one.1 }).to_list(), [.InPart { right: 2, all: 3 }])
+        assert_eq(module(from, lines, .Program, NO_CONSTS, leaves_out_proved: true).map(fn(made) { made.len() > 0 }), Ok(true))
     }
-    let checked = size([], false)?
-    for name in ["half", "longer", "up_to"] {
-        assert(size([name], false)? < checked, "a call of {name} has no check")
-    }
-    assert(size([], true)? < checked, "an item of a range needs no check")
 }
 
 test "the values of consts go in the program's data" {
@@ -851,8 +859,8 @@ test "the values of consts go in the program's data" {
         texts: "s a x name Dot Circle Slab wide tall nothing yes n f c b ints none names pair point shapes".split(" "),
         bytes: [bytes("b")],
     }
-    assert_eq(made(session(), lines, .Program, consts, all_proved: false), "compiled")
-    assert_eq(made(session(), lines, .Program, NO_CONSTS, all_proved: false), "nothing has no value from the build")
+    assert_eq(made(session(), lines, .Program, consts), "compiled")
+    assert_eq(made(session(), lines, .Program, NO_CONSTS), "nothing has no value from the build")
 }
 
 /// The code made for the imports of a world with each kind of type, function and stream.

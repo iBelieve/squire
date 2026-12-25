@@ -1,0 +1,518 @@
+// What a call can change, and which objects it can look at, for every function of a program
+// (`Changes`), and what else the prover (prove.sq) asks of the whole program.
+use @/builtins/{Builtin, builtins}
+use @/checker/Checker
+use @/constants/Data
+use @/known/{Known, TypeInfo}
+use @/prove_changes/{Changes, Doing, anything, is_generic}
+use @/prove_fresh/fresh_in
+use @/prove_nodes/{Places, looks_at, parts_of}
+use @/prove_scan/{gives_code, makes_iter}
+use @/rules/{KEEPER, claims_of, is_check}
+use @/scope/method_parts
+use @/tree/{Claim, Expr, Function, Stmt}
+use @/types/Ty
+use @/walk/yields
+
+/// The `drop`s that change nothing the program can see. A Stream's ends its writer, where it
+/// waits, and a Task's its work: what those had drops, as others do. The ends of a pipe change
+/// what is between them, which only the prelude's code uses.
+let UNSEEN = ["Stream.drop", "Task.drop", "Sender.drop", "PipeReader.drop"]
+
+/// The name that stands for every function that is a value.
+let VALUES = "(values)"
+
+/// What is true of every value of a type.
+pub record Rules {
+    /// The function that checks it.
+    def: Function,
+    claims: List<Claim>,
+    /// Each side of an `&&` in them by itself.
+    parts: List<(Claim, Expr)>,
+    /// Which of the parts are only about what never changes, and so are true of each value
+    /// there is.
+    lasting: List<Bool>,
+}
+
+/// The names of the parameters and variables anywhere in some code: a call of one may be of
+/// the function in it.
+pub class Names {
+    var all: Set<Str>,
+    /// Those of them that are not only parameters.
+    var bound: Set<Str>,
+}
+
+pub class Program {
+    checker: Checker,
+    known: Known,
+    /// Those that may run. The prelude's are in `prelude` too, by their places.
+    fns: Map<Str, Function>,
+    prelude: Set<Int>,
+    /// The methods that check their object's rules as they return.
+    keepers: Set<Str>,
+    built_ins: Map<Str, Builtin>,
+    places: Places,
+    /// The names in the prelude's code, and in the program's.
+    prelude_names: Names,
+    own_names: Names,
+    var by_name: Map<Str, Changes>,
+    /// The functions that can count on the `invariant`s of objects: no code that broke one
+    /// calls them (`Changes.uses`).
+    var counting: Set<Int>,
+    /// Where code changes a variable whose list the function itself made.
+    var fresh: Set<Int>,
+    /// What can change at any time: a resource's `drop` runs wherever it ends.
+    any_time: Changes,
+    nothing: Changes,
+    /// What code that is not known can change.
+    anything: Changes,
+    var rules: Map<Str, Rules>,
+    /// The types whose rules read a global variable: they can stop being true with nothing to
+    /// check them.
+    var unsteady: Set<Str>,
+    /// Where each global gets its value: by the place of its statement.
+    var defined: Map<Str, Int>,
+    /// The first statement at the top level that each function can run in, for those that run
+    /// in any.
+    var runs: Map<Str, Int>,
+    /// The values of the program's consts.
+    built: Map<Str, Data>,
+    /// Which globals may not stay as they are.
+    var changing: Map<Str, Bool>,
+    /// Every type's method that a trait gives it, by its own name.
+    var of_traits: Map<Str, List<Str>>,
+}
+
+/// What `blocks`, the first of which is the prelude, are, with the functions `fns`.
+pub fn Program.new(checker: Checker, fns: Map<Str, Function>, prelude: Set<Int>, keepers: Set<Str>, places: Places, built: Map<Str, Data>, blocks: List<List<Stmt>>) -> Program {
+    let program = Program {
+        checker,
+        known: checker.known,
+        fns,
+        prelude,
+        keepers,
+        built_ins: builtins(),
+        places,
+        prelude_names: Names { all: Set(), bound: Set() },
+        own_names: Names { all: Set(), bound: Set() },
+        by_name: Map(),
+        counting: Set(),
+        fresh: Set(),
+        any_time: Changes.new(),
+        nothing: Changes.new(),
+        anything: anything(),
+        rules: Map(),
+        unsteady: Set(),
+        defined: Map(),
+        runs: Map(),
+        built,
+        changing: Map(),
+        of_traits: Map(),
+    }
+    for name in checker.known.owners.keys() {
+        if let Some((_, method)) = method_parts(name) {
+            program.of_traits.insert(method, program.methods_named(method) + [name])
+        }
+    }
+    program.note_names(blocks)
+    for def in fns.values() {
+        program.note_fresh(def, program.is_prelude(def))
+    }
+    let work = Work { each: Map(), made: Map(), values: Doing.new() }
+    program.look(work, blocks)
+    program.follow_calls(work)
+    program.note_rules()
+    program.order(work, blocks)
+    program
+}
+
+/// Whether the function is the prelude's own.
+pub fn Program.is_prelude(self, def: Function) -> Bool { self.prelude.contains(self.places.of_function(def)) }
+
+/// Whether the code of `def` can count on the `invariant`s of objects.
+pub fn Program.counts_on(self, def: Function) -> Bool { self.counting.contains(self.places.of_function(def)) }
+
+/// The function that `name` is, if it is one: `in_prelude`, one of the prelude's own.
+pub fn Program.function(self, name: Str, in_prelude: Bool) -> Option<Function> {
+    match self.fns.get(name) {
+        Some(def) if !in_prelude || self.is_prelude(def) => Some(def),
+        _ => None,
+    }
+}
+
+/// What a call of the function `name` can change.
+pub fn Program.of(self, name: Str) -> Changes { self.by_name.get(name).unwrap_or(self.anything) }
+
+/// What a call of a function that is a value can.
+pub fn Program.of_values(self) -> Changes { self.of(VALUES) }
+
+/// What `does` can, with all it calls.
+pub fn Program.of_code(self, does: Doing) -> Changes {
+    let all = Changes.new()
+    let _ = all.add(does.own_changes)
+    for name in does.calls.iter() {
+        let _ = all.add(self.of(name))
+    }
+    if does.values || does.passed {
+        let _ = all.add(self.of_values())
+    }
+    all
+}
+
+/// Add what the methods called `method` can change.
+pub fn Program.add_methods(self, changes: Changes, method: Str) {
+    for one in self.methods_named(method) {
+        let _ = changes.add(self.of(one))
+    }
+}
+
+/// Every type's method `method` that a trait gives it, by global name.
+pub fn Program.methods_named(self, method: Str) -> List<Str> { self.of_traits.get(method).unwrap_or([]) }
+
+pub fn Program.info(self, name: Str) -> Option<TypeInfo> { self.known.types.get(name) }
+
+pub fn Program.is_class(self, name: Str) -> Bool { match self.info(name) { Some(info) => info.is_class, None => false } }
+
+pub fn Program.has_rules(self, name: Str) -> Bool { match self.info(name) { Some(info) => info.rules.len() > 0, None => false } }
+
+/// Whether the rule at the place `i` of the type `name` is only about what never changes.
+pub fn Program.lasts(self, name: Str, i: Int) -> Bool { match self.rules.get(name) { Some(rules) => rules.lasting[i], None => false } }
+
+/// The rules of the type `name`: of those that say something of its field `field`, if that is
+/// given.
+pub fn Program.rules_of(self, name: Str, field: Option<Str>) -> List<(Str, Int)> {
+    let Some(rules) = self.rules.get(name) else { return [] }
+    var about: List<(Str, Int)> = []
+    for (i, (_, part)) in rules.parts.iter().enumerate() {
+        if field is None || looks_at(part, field) {
+            about.push((name, i))
+        }
+    }
+    about
+}
+
+/// Whether an `invariant` of the type `name` may say something of its field `field`.
+pub fn Program.is_ruled(self, name: Str, field: Str) -> Bool {
+    match self.rules.get(name) {
+        Some(rules) => rules.claims.iter().any(fn(rule) { looks_at(rule.condition, Some(field)) }),
+        None => false,
+    }
+}
+
+/// Those that can stop being true with nothing to check them.
+pub fn Program.unsteady_rules(self) -> List<(Str, Int)> {
+    var all: List<(Str, Int)> = []
+    for name in self.unsteady.iter() {
+        all.push_all(self.rules_of(name, None))
+    }
+    all
+}
+
+/// Whether the global `name` is sure to have its value while the statement at the place
+/// `during`, or a later one, runs: a `const` is.
+pub fn Program.has_value(self, name: Str, during: Int) -> Bool {
+    self.built.contains_key(name) || (match self.defined.get(name) { Some(at) => at < during, None => false })
+}
+
+/// The first statement at the top level that the function `name` can run in: past them all, if
+/// it runs in none.
+pub fn Program.first_run(self, name: Str) -> Int { self.runs.get(name).unwrap_or(1 << 62) }
+
+/// Whether values of a `ty` are resources or hold one. An unknown that is left is no matter:
+/// nothing looks at its values.
+pub fn Program.is_affine(self, ty: Ty) -> Bool { self.checker.is_affine(ty.concrete([])) }
+
+/// Whether a `ty` is dropped when its owner is done with it. A type parameter may be.
+pub fn Program.is_ended(self, ty: Ty) -> Bool { is_generic(ty) || self.is_affine(ty) }
+
+/// Whether functions of the type `ty` take something that is.
+pub fn Program.takes_resource(self, ty: Ty) -> Bool {
+    match ty { .Fn { params, .. } => params.iter().any(fn(param) { self.is_affine(param) }), _ => false }
+}
+
+pub fn Program.type_of(self, name: Str) -> Option<Ty> { match self.known.globals.get(name) { Some(global) => Some(global.scheme.ty), None => None } }
+
+/// Note which variables of `def`, and of the functions made in it, are only for lists that it
+/// made.
+fn Program.note_fresh(self, def: Function, in_prelude: Bool) {
+    for place in fresh_in(self, def, in_prelude) {
+        self.fresh.insert(place)
+    }
+}
+
+/// What the functions do, as it is worked out.
+class Work {
+    /// What each one does.
+    var each: Map<Str, Doing>,
+    /// What the functions made in each, or named, do.
+    var made: Map<Str, Doing>,
+    /// What any function that is a value can.
+    values: Doing,
+}
+
+/// Look at each function by itself.
+fn Program.look(self, work: Work, blocks: List<List<Stmt>>) {
+    for (name, def) in self.fns.iter() {
+        let in_prelude = self.is_prelude(def)
+        let does = self.scan(def.body, in_prelude)
+        let ty = self.type_of(name)
+        if let Some(known) = ty {
+            let mine = does.own_changes
+            mine.ends = mine.ends || self.takes_resource(known)
+            mine.all = mine.all || (known is .Fn { eff: .Suspends, .. })
+            if gives_code(known) {
+                self.gives(def, in_prelude, does)
+            }
+        }
+        let of = Doing.new()
+        self.values_in(def.body, in_prelude, of)
+        work.made.insert(name, of)
+        work.values.add(of)
+        does.own_changes.proves = self.is_worth(def.body)
+        let keeps = self.keepers.contains(name)
+        if keeps and let Some((class_name, _)) = method_parts(name) {
+            self.keeps(class_name, does)
+        }
+        // One with nothing to prove assumes nothing of them.
+        if does.own_changes.proves || keeps {
+            self.counting.insert(self.places.of_function(def))
+        } else {
+            does.own_changes.uses = Set()
+        }
+        // Its code runs as its items are asked for.
+        if yields(def.body) || makes_iter(ty) {
+            work.values.calls.insert(name)
+        }
+        work.each.insert(name, does)
+    }
+    for (i, block) in blocks.iter().enumerate() {
+        // The functions there are above.
+        self.values_in(block.iter().filter(fn(stmt) { !(stmt.kind is .Fn(_)) }).to_list(), in_prelude: i == 0, work.values)
+    }
+}
+
+/// The names of the functions, each after those that it calls where it can be, so that most of
+/// what they can change is known the first time.
+fn callees_first(each: Map<Str, Doing>) -> List<Str> {
+    var order: List<Str> = []
+    var seen: Set<Str> = Set()
+    // Each to look at, or to put in its place once those that it calls are in theirs.
+    var next = each.keys().map(fn(name) { (name, false) }).to_list()
+    while next.len() > 0 {
+        let (name, is_done) = next.pop()
+        if is_done {
+            order.push(name)
+        } else if !seen.contains(name) {
+            seen.insert(name)
+            next.push((name, true))
+            let does = each[name]
+            for callee in does.calls.iter() {
+                if each.contains_key(callee) && !seen.contains(callee) {
+                    next.push((callee, false))
+                }
+            }
+            if does.values && !seen.contains(VALUES) {
+                next.push((VALUES, false))
+            }
+        }
+    }
+    order
+}
+
+/// Add to what each function can change what those that it calls can.
+fn Program.follow_calls(self, work: Work) {
+    var each = work.each.copy()
+    each.insert(VALUES, work.values)
+    // Whether what each can change was found to be more, last time.
+    var grew: Set<Str> = Set.from(each.keys())
+    var by_name: Map<Str, Changes> = Map()
+    for (name, does) in each.iter() {
+        by_name.insert(name, does.own_changes)
+    }
+    let order = callees_first(each)
+    while grew.len() > 0 {
+        var next: Set<Str> = Set()
+        for name in order {
+            let does = each[name]
+            let mine = by_name[name]
+            var is_more = false
+            for callee in does.calls.iter() {
+                match by_name.get(callee) {
+                    None => { is_more = mine.add(self.anything) || is_more }
+                    Some(more) if grew.contains(callee) => { is_more = mine.add(more) || is_more }
+                    Some(_) => {}
+                }
+            }
+            if does.values && grew.contains(VALUES) {
+                is_more = mine.add(by_name[VALUES]) || is_more
+            }
+            if is_more {
+                next.insert(name)
+            }
+        }
+        grew = next.copy()
+    }
+    for (name, changes) in by_name.iter() {
+        if name.ends_with(".drop") && !UNSEEN.contains(name) {
+            let _ = self.any_time.add(changes)
+        }
+    }
+    for changes in by_name.values() {
+        if changes.ends {
+            let _ = changes.add(self.any_time)
+        }
+    }
+    self.by_name = by_name.copy()
+}
+
+/// Find the rules of each type, and which of them can stop being true, or never do.
+fn Program.note_rules(self) {
+    for (name, info) in self.known.types.iter() {
+        if info.rules.len() == 0 {
+            continue
+        }
+        let Some(def) = self.checker_of(name) else { continue }
+        let claims = claims_of(def)
+        let parts = parts_of(claims)
+        // What looks at all of the object as one of them is checked cannot count on the others.
+        let looks = claims.iter().any(fn(rule) { looks_at(rule.condition, None) })
+        let does = self.of_code(self.scan(def.body, in_prelude: false))
+        // What proves something of its parameter takes the rules to be true, that are not known
+        // to be yet.
+        let is_unsteady = does.reads || (does.proves && looks)
+        if is_unsteady {
+            self.unsteady.insert(name)
+        }
+        let is_steady = !looks && !is_unsteady
+        let lasting = parts.iter().map(fn(part) { is_steady && self.is_steady(part.1, in_prelude: false) }).to_list()
+        self.rules.insert(name, Rules { def, claims, parts, lasting })
+    }
+}
+
+/// The function that comes with the type `name` to check its rules.
+fn Program.checker_of(self, name: Str) -> Option<Function> {
+    for method in [KEEPER, "new"] {
+        if let Some(def) = self.known.code.get("{name}.{method}") and is_check(def) {
+            return Some(def)
+        }
+    }
+    None
+}
+
+/// Find where each global gets its value, and which functions can run before that.
+fn Program.order(self, work: Work, blocks: List<List<Stmt>>) {
+    var i = -1
+    for block in blocks {
+        for stmt in block {
+            i += 1
+            // It ran as the program was built.
+            if stmt.comptime || (stmt.kind is .Type(_) | .Trait(_) | .Impl(_) | .Fn(_) | .Test { .. }) {
+                continue
+            }
+            match stmt.kind {
+                .Let { name, .. } => self.defined.insert(name.means, i),
+                .Unpack { pattern, .. } => for name in pattern.names() {
+                    self.defined.insert(name.means, i)
+                },
+                _ => {}
+            }
+            let does = self.scan([stmt], in_prelude: false)
+            // A function that is a value runs only if something that ran made it one.
+            self.values_in([stmt], in_prelude: false, does)
+            self.runs_in(work, does, i)
+        }
+    }
+}
+
+/// What `does` can run for the first time in the statement at the place `at`.
+fn Program.runs_in(self, work: Work, does: Doing, at: Int) {
+    var waits = does.own_changes.all
+    var next = does.runs()
+    while next.len() > 0 {
+        let name = next.pop()
+        if self.runs.contains_key(name) {
+            continue
+        }
+        self.runs.insert(name, at)
+        for of in [work.each.get(name), work.made.get(name)] {
+            if let Some(more) = of {
+                waits = waits || more.own_changes.all
+                next.push_all(more.runs())
+            }
+        }
+    }
+    // Anything can run while it waits.
+    if waits {
+        for name in work.each.keys().to_list() + [VALUES] {
+            if !self.runs.contains_key(name) {
+                self.runs.insert(name, at)
+            }
+        }
+    }
+}
+
+/// Whether `name` is a global that may not stay as it is: a variable, or one with an object in
+/// it that can change.
+pub fn Program.may_change(self, name: Str) -> Bool {
+    if let Some(known) = self.changing.get(name) {
+        return known
+    }
+    let may = match self.known.globals.get(name) {
+        Some(global) if !self.fns.contains_key(name) => global.kind == .Var || self.has(global.scheme.ty, fn(ty) {
+            match ty {
+                .Fn { .. } => true,
+                .Named { name: of, .. } => match self.info(of) { Some(info) => info.vars.len() > 0, None => true },
+                _ => false,
+            }
+        }),
+        _ => false,
+    }
+    self.changing.insert(name, may)
+    may
+}
+
+/// Whether a `ty` may have a function or an Iter in it, which can read what changes.
+pub fn Program.has_code(self, ty: Ty) -> Bool { self.has(ty, fn(one) { one is .Fn { .. } | .Iter { .. } }) }
+
+/// What `a == b` runs, for two of the type `ty`: the `eq` of a class.
+pub fn Program.equals(self, ty: Option<Ty>) -> List<Str> {
+    let eqs = self.methods_named("eq")
+    if eqs.len() > 0 and let Some(of) = ty and !self.has(of, fn(one) { match one { .Named { name, .. } => self.is_class(name), _ => false } }) {
+        return []
+    }
+    eqs
+}
+
+/// Whether a `ty` is or holds what `fits` looks for, or what is not known.
+fn Program.has(self, ty: Ty, fits: sync fn(Ty) -> Bool) -> Bool { Search { program: self, fits, seen: Set() }.finds(ty) }
+
+class Search {
+    program: Program,
+    fits: sync fn(Ty) -> Bool,
+    /// The types it has looked into.
+    var seen: Set<Str>,
+}
+
+fn Search.finds(self, ty: Ty) -> Bool {
+    let test = self.fits
+    if test(ty) || (ty is .Param(_) | .Var(_)) {
+        return true
+    }
+    match ty {
+        .List(item) | .Iter { item, .. } => self.finds(item),
+        .Tuple(parts) => parts.iter().any(fn(part) { self.finds(part) }),
+        .Named { name, args } => {
+            if args.iter().any(fn(arg) { self.finds(arg) }) {
+                return true
+            }
+            let Some(info) = self.program.info(name) else { return true }
+            if self.seen.contains(name) {
+                return false
+            }
+            self.seen.insert(name)
+            // What it says of its own parameters is in `args`.
+            info.body.types().iter().any(fn(held) { !(held is .Param(_)) && self.finds(held) })
+        }
+        _ => false,
+    }
+}

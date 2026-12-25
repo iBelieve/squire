@@ -116,8 +116,10 @@ interface syntax {
   record given {
     runtime: runtime,
     consts: consts,
-    proofs: proofs,
     making: making,
+    /// Whether to leave out the checks that the prover, asked before this, found not to be
+    /// needed.
+    leaves-out-proved: bool,
   }
 
   /// What the last input is compiled as.
@@ -139,31 +141,6 @@ interface syntax {
     known: world-types,
     imports: list<world-absent>,
     marked: bool,
-  }
-
-  /// What the prover found.
-  record proofs {
-    /// The contracts and the records made whose checks are not needed: a contract goes by its
-    /// condition.
-    proved: list<u32>,
-    /// The values given to a field that keep the rules of its object.
-    fitting: list<u32>,
-    /// The `list[i]`s whose index is in the list, and the values that `list[i] = value` gives
-    /// to an index that is.
-    indexes: list<u32>,
-    set-indexes: list<u32>,
-    /// The operators whose number fits its type and that do not divide by 0, and the values
-    /// of `x += value` where that is so.
-    math: list<u32>,
-    set-math: list<u32>,
-    /// The calls that are right for all that a function asks of them, and that function: of
-    /// those whose others are not.
-    right: list<tuple<u32, string>>,
-    /// The methods that keep the rules of their object.
-    kept: list<string>,
-    /// The functions that it looked at, if it left out some that it takes for ones that
-    /// nothing calls.
-    covered: option<list<string>>,
   }
 
   /// Where the functions of a kind of stream come from: the core module and the function that
@@ -317,6 +294,68 @@ interface syntax {
     library: bool,
   }
 
+  /// What to prove.
+  record asked {
+    /// The functions that something else calls: those that nothing uses are left out, such as
+    /// what only its tests call.
+    roots: list<string>,
+    /// Whether to prove the checks of indexes and numbers too, which takes longer, and not
+    /// only what the code says: its contracts, and the rules of its types.
+    is-all: bool,
+  }
+
+  /// A check of an index, or else of a number, and whether it is proved.
+  record built-in {
+    at: pos,
+    is-index: bool,
+    is-proved: bool,
+  }
+
+  /// What the prover says of a program.
+  record findings {
+    /// The mistakes found: each contract that is not true whenever the program comes to a
+    /// place.
+    never: list<mistake>,
+    /// Each check of a contract there is, in the order of the code.
+    contracts: list<shown>,
+    /// Each of an index or a number.
+    built-in: list<built-in>,
+  }
+
+  /// A contract that is never true somewhere, and where.
+  record mistake {
+    at: pos,
+    what: string,
+  }
+
+  /// What came of a check.
+  variant outcome {
+    /// It cannot fail, so compiled code does not have it.
+    proved,
+    /// It is checked as the program runs.
+    checked,
+    /// A `requires` that so many calls need no check of, out of all: a use of the function as
+    /// a value is one more.
+    in-part(outcome-in-part),
+    /// A `requires` of what nothing here calls, as in a library on its own: the program that
+    /// uses the library decides.
+    not-called,
+  }
+
+  /// The fields of `outcome`'s `in-part`.
+  record outcome-in-part {
+    right: s64,
+    all: s64,
+  }
+
+  /// A check of a contract, to show.
+  record shown {
+    at: pos,
+    /// What it checks: `take requires n > 0`, or `the rules of Span`.
+    what: string,
+    outcome: outcome,
+  }
+
   /// What is known of a function.
   variant pure {
     yes,
@@ -417,6 +456,9 @@ interface syntax {
     fork: func() -> checker;
     /// Forget what the last input defined.
     undo: func();
+    /// Find the checks in the program last checked that cannot fail, which `module` can
+    /// leave out then, and the contracts that are never true.
+    prove: func(consts: consts, asked: asked) -> findings;
     /// The WebAssembly module of the program last checked.
     module: func(given: given) -> result<list<u8>, string>;
     /// Whether the global function `name` is pure.

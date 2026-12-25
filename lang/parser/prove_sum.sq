@@ -1,0 +1,180 @@
+// The sums of the prover (prove.sq): `3 * a - b + 7`, over unknown whole numbers.
+use @/prove_number/{LOW_BITS, NOTHING, Number, SMALL, divisor, number}
+
+/// `n * x + m * y + ... + constant`.
+pub record Sum {
+    /// Each unknown, by its number, and how many times it is there: `[x, n, y, m]`. None is
+    /// there twice, or 0 times, and they are in order.
+    terms: List<Int>,
+    constant: Number,
+}
+
+/// The most times that an unknown can be in a sum.
+pub let MOST_TIMES = 1 << 61
+
+pub let NO_SUM = Sum { terms: [], constant: NOTHING }
+
+pub fn sum_of(constant: Number) -> Sum { Sum { terms: [], constant } }
+
+/// The Int, as a sum.
+pub fn whole(n: Int) -> Sum { sum_of(number(n)) }
+
+pub fn unknown(x: Int) -> Sum { Sum { terms: [x, 1], constant: NOTHING } }
+
+/// Whether an unknown can be in a sum `n` times.
+pub fn is_times(n: Int) -> Bool { -MOST_TIMES <= n && n <= MOST_TIMES }
+
+/// Whether `a * b` is at most `MOST_TIMES`, or as far below 0.
+pub fn is_product(a: Int, b: Int) -> Bool symmetric(a, b) {
+    a == 0 || b == 0 || is_times(a) && is_times(b) && ((a.abs() < SMALL && b.abs() < SMALL) || a.abs() <= MOST_TIMES / b.abs())
+}
+
+/// How many times `terms` have `x`.
+pub fn times_in(terms: List<Int>, x: Int) -> Int {
+    var i = 0
+    while i < terms.len() {
+        if terms[i] >= x {
+            return if terms[i] == x { terms[i + 1] } else { 0 }
+        }
+        i += 2
+    }
+    0
+}
+
+/// How many times it has `x`.
+pub fn Sum.times_of(self, x: Int) -> Int { times_in(self.terms, x) }
+
+/// Its value, if it has no unknowns.
+pub fn Sum.known(self) -> Option<Number> { if self.terms.len() == 0 { Some(self.constant) } else { None } }
+
+/// `self + by * other`, or None if a number in it is too large.
+pub fn Sum.plus(self, by: Int, other: Sum) -> Option<Sum> {
+    let terms = joined(self.terms, by, other.terms)?
+    let constant = if by == 1 { other.constant } else { other.constant.times(by)? }
+    Some(Sum { terms, constant: self.constant.plus(constant)? })
+}
+
+/// The terms of `ours + by * theirs`.
+fn joined(ours: List<Int>, by: Int, theirs: List<Int>) -> Option<List<Int>> {
+    if theirs.len() == 0 {
+        return Some(ours)
+    }
+    var terms: List<Int> = []
+    var i = 0
+    var j = 0
+    while i < ours.len() || j < theirs.len() {
+        let is_ours = j == theirs.len() || (i < ours.len() && ours[i] <= theirs[j])
+        let is_theirs = i == ours.len() || (j < theirs.len() && theirs[j] <= ours[i])
+        let x = if is_ours { ours[i] } else { theirs[j] }
+        var n = 0
+        if is_ours {
+            n = ours[i + 1]
+            i += 2
+        }
+        if is_theirs {
+            if !is_product(theirs[j + 1], by) {
+                return None
+            }
+            n += theirs[j + 1] * by
+            j += 2
+        }
+        if !is_times(n) {
+            return None
+        }
+        if n != 0 {
+            terms.push(x)
+            terms.push(n)
+        }
+    }
+    Some(terms)
+}
+
+pub fn Sum.minus(self, other: Sum) -> Option<Sum> { self.plus(by: -1, other) }
+
+pub fn Sum.times(self, by: Int) -> Option<Sum> { NO_SUM.plus(by, self) }
+
+/// `self + n`.
+pub fn Sum.and(self, n: Int) -> Option<Sum> { Some(Sum { terms: self.terms, constant: self.constant.plus(number(n))? }) }
+
+/// `by * terms`, where no number gets larger.
+fn scaled(terms: List<Int>, by: fn(Int) -> Int) -> List<Int> {
+    var out: List<Int> = []
+    var i = 0
+    while i < terms.len() {
+        out.push(terms[i])
+        out.push(await by(terms[i + 1]))
+        i += 2
+    }
+    out
+}
+
+pub fn Sum.opposite(self) -> Sum { Sum { terms: scaled(self.terms, fn(n) { -n }), constant: self.constant.minus() } }
+
+/// What is 0 or more if this is less than 0: its opposite, less 1.
+pub fn Sum.below(self) -> Sum {
+    let opposite = self.opposite()
+    let Number { high, low } = opposite.constant
+    // Not too large to say, as no unknown's number comes near that.
+    let constant = if low > 0 { Number { high, low: low - 1 } } else { Number { high: high - 1, low: LOW_BITS } }
+    Sum { terms: opposite.terms, constant }
+}
+
+/// What `x` is if this is 0 and has `x` once.
+pub fn Sum.gives(self, x: Int) -> Option<Sum> {
+    let n = self.times_of(x)
+    if n.abs() != 1 {
+        return None
+    }
+    // n * x + rest = 0, so x = -n * rest.
+    Sum { terms: joined(self.terms, -n, [x, 1])?, constant: self.constant }.times(-n)
+}
+
+/// The greatest number that goes into how many times each unknown is there: 0 if there is
+/// none.
+pub fn Sum.divisor(self) -> Int {
+    var by = 0
+    var i = 1
+    while i < self.terms.len() && by != 1 {
+        by = divisor(by, self.terms[i])
+        i += 2
+    }
+    by
+}
+
+/// `self / by`, rounded down, where `by` goes into how many times each unknown is there.
+pub fn Sum.over(self, by: Int) -> Sum { Sum { terms: scaled(self.terms, fn(n) { n / by }), constant: self.constant.split(by).0 } }
+
+/// The same, if it says that it is 0 or more, as tight as that is for whole numbers:
+/// `2 * x >= 1` is `x >= 1`.
+pub fn Sum.tight(self) -> Sum {
+    let by = self.divisor()
+    if by > 1 { self.over(by) } else { self }
+}
+
+/// With what `with` gives for each unknown that it gives something for.
+pub fn Sum.replace(self, with: sync fn(Int) -> Option<Sum>) -> Option<Sum> {
+    var out: Option<Sum> = None
+    var i = 0
+    while i < self.terms.len() {
+        let x = self.terms[i]
+        let n = self.terms[i + 1]
+        match (with(x), out) {
+            // Nothing is replaced so far.
+            (None, None) => {}
+            (None, Some(sum)) => { out = Some(sum.plus(by: n, unknown(x))?) }
+            (Some(sum), None) => { out = Some(Sum { terms: self.terms[0..i], constant: self.constant }.plus(by: n, sum)?) }
+            (Some(sum), Some(so_far)) => { out = Some(so_far.plus(by: n, sum)?) }
+        }
+        i += 2
+    }
+    Some(out.unwrap_or(self))
+}
+
+/// Call `f` with each unknown in it.
+pub fn Sum.each(self, f: sync fn(Int)) {
+    var i = 0
+    while i < self.terms.len() {
+        f(self.terms[i])
+        i += 2
+    }
+}

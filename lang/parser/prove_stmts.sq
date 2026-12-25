@@ -1,0 +1,486 @@
+// Statements, patterns and whole functions, for the prover (prove.sq): what is known after
+// each.
+use @/lexer/Pos
+use @/own/map_types
+use @/prove_fact/{all_of, all_told, any_of, Fact}
+use @/prove_found/Check
+use @/prove_nodes/each_node
+use @/prove_number/number_of
+use @/prove_state/{Lent, State, Var}
+use @/prove_sum/{Sum, sum_of, whole}
+use @/prove_value/{Val, item_of}
+use @/prove_walk/{Walk, Way}
+use @/rules/KEEPER
+use @/tree/{CaseName, Claim, Expr, Function, Integer, Maker, Op, Param, Pattern, Stmt}
+use @/types/Ty
+
+/// How many ways out of a function are looked at one by one.
+let EXITS = 16
+
+/// Whether the code of `stmts` has the name `name` in it.
+fn has_name(stmts: List<Stmt>, name: Str) -> Bool {
+    var found = false
+    each_node(stmts, into_functions: true, fn(node) {
+        if let .Expr(expr) = node {
+            found = found || expr.names() == Some(name)
+        }
+    })
+    found
+}
+
+/// Who lends a function its parameter.
+pub fn Param.lent(self) -> Lent { if self.owned { .No } else { .Param } }
+
+/// Note which variables `stmts`, the code to follow, assign, and which the functions made in
+/// them do.
+pub fn Walk.note_assigned(self, stmts: List<Stmt>) {
+    for name in self.program.assigned(stmts, self.in_prelude).iter() {
+        self.assigned.insert(name)
+    }
+    let shares = fn(def: Function) {
+        for name in self.program.assigned(def.body, self.in_prelude).iter() {
+            self.shared.insert(name)
+        }
+    }
+    each_node(stmts, into_functions: false, fn(node) {
+        match node {
+            .Stmt(Stmt { kind: .Fn(def), .. }) => shares(def),
+            .Expr(expr) => if let .Fn(def) = expr.runs() {
+                shares(def)
+            },
+            _ => {}
+        }
+    })
+}
+
+/// Follow a whole function, whose type is `ty`, from what is known where it is made: `s`.
+/// `keeps` says whether it checks the rules of its object as it returns.
+pub fn Walk.whole_function(self, def: Function, ty: Option<Ty>, s: State, keeps: Bool) -> Option<Nil> {
+    self.note_assigned(def.body)
+    let (params, ret) = match ty { Some(.Fn { params, ret, .. }) => (params, ret.given()), _ => ([], Ty.Nil) }
+    let outer = self.ret
+    self.ret = ret
+    let is_keeper = def.method_name() == KEEPER
+    for (i, param) in def.params.iter().enumerate() {
+        let of = params.get(i).unwrap_or(.Nil)
+        let val = self.any(of)
+        s.vars.set(param.name, Var { val, ty: of, lent: param.lent() })
+        if !is_keeper {
+            self.learn_rules(s, val, of)?
+        } else if let .Thing { n, .. } = val {
+            // What checks the rules cannot count on them.
+            self.checking.push(n)
+        }
+    }
+    let before = s.count()
+    let exits = self.returns(s, fn() { self.stmts(s, def.body) })?
+    self.ret = outer
+    if keeps {
+        self.check_kept(def, self.few(before, exits)?)?
+    }
+    Some(nil)
+}
+
+/// Whether the object of the method `def` has its rules wherever that returns.
+fn Walk.check_kept(self, def: Function, exits: List<Way>) -> Option<Nil> {
+    let check = Check.Kept(self.program.places.of_function(def))
+    let of = match def.name { Some(name) => name.means, None => "" }
+    for Way { state, .. } in exits {
+        let Some(object) = def.params.first().and_then(fn(param) { state.vars.get(param.name) }) else {
+            self.is_never = false
+            self.note(check, false, of)
+            continue
+        }
+        // They were never broken, or were right again since.
+        let is_known = match object.ty { .Named { name, .. } => !self.is_unreliable(name), _ => false }
+        let is_right = (is_known && !state.breaks(object.val)) || self.rules_hold(state, object.val, object.ty)?
+        self.at = def.at
+        self.note(check, is_right, of)
+    }
+    Some(nil)
+}
+
+/// Follow `code` from `s`, for each way it ends: at its end, or at a `return`.
+pub fn Walk.returns(self, s: State, code: sync fn() -> Option<Val>) -> Option<List<Way>> {
+    let exits = self.exits
+    let loops = self.loops
+    self.exits = []
+    self.loops = []
+    let val = code()
+    self.loops = list(loops)
+    let ways = self.exits
+    self.exits = list(exits)
+    Some((ways + [Way { state: s.copy(), val: val? }]).iter().filter(fn(way) { !way.state.is_dead }).to_list())
+}
+
+/// `ways`, joined if there are too many to look at each.
+fn Walk.few(self, before: Int, ways: List<Way>) -> Option<List<Way>> { if ways.len() <= EXITS { Some(ways) } else { Some([self.join(before, ways)?]) } }
+
+pub fn Walk.block(self, s: State, stmts: List<Stmt>) -> Option<Val> {
+    let outside = s.vars.copy()
+    let val = self.stmts(s, stmts)?
+    // The names it made are gone. (It cannot hide those of others.)
+    s.leave(outside)
+    Some(val)
+}
+
+pub fn Walk.stmts(self, s: State, stmts: List<Stmt>) -> Option<Val> {
+    var last = Val.Nil
+    let start = s.count()
+    // The functions made here can be called from the first statement on.
+    for stmt in stmts {
+        if let .Fn(def) = stmt.kind and let Some(name) = def.name {
+            let ty = def.note.ty.unwrap_or(.Nil)
+            self.bind(s, name.means, self.thing(ty), ty)
+        }
+    }
+    for (i, stmt) in stmts.iter().enumerate() {
+        if s.is_dead {
+            return Some(.Nil)
+        }
+        if let .Fn(def) = stmt.kind and let Some(name) = def.name and has_name(stmts[0..i], name.means) {
+            // It may run before what is known here is true.
+            let then = s.copy()
+            then.facts.truncate(start)
+            then.lasting.clear()
+            let _ = self.stmt(then, stmt)?
+            continue
+        }
+        // The code of a function with an `ensures`, which is looked at for each way the
+        // function returns.
+        if let .Let { name, value, .. } = stmt.kind and let .Body(code) = value.runs() {
+            let before = s.count()
+            let ways = self.returns(s, fn() { self.block(s, code) })?
+            var after: List<Way> = []
+            for Way { state, val } in self.few(before, ways)? {
+                state.vars.set(name.means, Var { val, ty: self.ty(value) })
+                after.push(Way { state, val: self.stmts(state, stmts[i + 1..stmts.len()])? })
+            }
+            return self.go_on(s, before, after)
+        }
+        last = self.stmt(s, stmt)?
+    }
+    Some(last)
+}
+
+/// Back to the statement around this one, or the call, at its end.
+pub fn Walk.stmt(self, s: State, stmt: Stmt) -> Option<Val> {
+    let around = self.at
+    self.at = stmt.at
+    let val = self.stmt_kind(s, stmt)
+    self.at = around
+    val
+}
+
+fn Walk.stmt_kind(self, s: State, stmt: Stmt) -> Option<Val> {
+    match stmt.kind {
+        .Expr(expr) => return self.expr(s, expr),
+        .Let { name, value, .. } => {
+            let val = self.expr(s, value)?
+            self.bind(s, name.means, val, self.ty(value))
+        }
+        .Unpack { pattern, value } => {
+            let val = self.expr(s, value)?
+            self.bind_all(s, pattern, val, self.ty(value))?
+        }
+        .LetElse { pattern, value, otherwise, .. } => {
+            let (val, ty, other) = self.splits(s, pattern, value)?
+            let _ = self.block(other, otherwise)?
+            self.bind_all(s, pattern, val, ty)?
+        }
+        .Fn(def) => {
+            let ty = def.note.ty.unwrap_or(.Nil)
+            let val = self.closure(s, def, ty)?
+            if let Some(name) = def.name {
+                self.bind(s, name.means, val, ty)
+            }
+        }
+        .Assign { target, op, value } => self.assign(s, target, op, value)?,
+        .Return(value) => {
+            let val = match value { Some(given) => self.expr(s, given)?, None => Val.Nil }
+            self.exits.push(Way { state: s.copy(), val })
+            s.is_dead = true
+        }
+        .Yield(value) => {
+            let _ = self.expr(s, value)?
+            // The code that asked for the item runs.
+            self.calls_out(s, self.program.anything)?
+        }
+        .Break => self.leaves_round(s, is_next: false),
+        .Continue => self.leaves_round(s, is_next: true),
+        .ToElse => {
+            if self.elses.len() > 0 {
+                self.elses[self.elses.len() - 1].push(s.copy())
+            }
+            s.is_dead = true
+        }
+        .Contract(claim) => self.claims(s, claim)?,
+        .Type(_) | .Trait(_) | .Impl(_) | .Test { .. } => {}
+    }
+    Some(.Nil)
+}
+
+/// The code says that `claim` is so here.
+fn Walk.claims(self, s: State, claim: Claim) -> Option<Nil> {
+    if claim.ensures && self.counts {
+        self.asked = claim.title
+        let is_right = self.holds_here(s, claim.condition)?
+        self.note(.Claim(self.program.places.of(claim.condition)), is_right, claim.title)
+    }
+    self.work_out(s, claim.condition)
+}
+
+/// The code goes to the end of the loop's round, or of the loop.
+fn Walk.leaves_round(self, s: State, is_next: Bool) {
+    if let Some(ends) = self.loops.last() {
+        if is_next { ends.nexts.push(s.copy()) } else { ends.breaks.push(s.copy()) }
+    }
+    s.is_dead = true
+}
+
+pub fn Walk.bind(self, s: State, name: Str, val: Val, ty: Ty, lent: Lent = .No) {
+    // `_` names nothing.
+    if name != "_" {
+        s.vars.set(name, Var { val, ty, lent })
+    }
+}
+
+// Patterns.
+
+/// What `pattern` names is lent by the place that `of` is, if it is one.
+pub fn Walk.lend(self, s: State, pattern: Pattern, of: Expr) {
+    if (of.runs() is .Call { .. } | .Method { .. }) {
+        return nil
+    }
+    for name in pattern.meanings() {
+        if let Some(var_of) = s.vars.get(name) {
+            s.vars.set(name, Var { lent: .Here, ..var_of })
+        }
+    }
+}
+
+/// Name what `pattern`, which fits, names in `val`.
+pub fn Walk.bind_all(self, s: State, pattern: Pattern, val: Val, ty: Ty) -> Option<Nil> {
+    match pattern {
+        .Bind(name) => {
+            self.learn_rules(s, val, ty)?
+            self.bind(s, name.means, val, ty)
+        }
+        .Tuple(parts) => {
+            for (i, part) in parts.iter().enumerate() {
+                let of = tuple_type(ty, i)
+                self.bind_all(s, part, self.tuple_part(val, i, of), of)?
+            }
+        }
+        .Case { case, inner } => {
+            self.learn_rules(s, val, ty)?
+            if let Some(held) = inner and let Some(i) = self.place_of(case) and let Some((of, of_ty)) = self.first_held(val, ty, i) {
+                self.bind_all(s, held, of, of_ty)?
+            }
+        }
+        .Fields { maker, fields, .. } => {
+            self.learn_rules(s, val, ty)?
+            for field in fields {
+                let (of, of_ty) = self.pattern_field(s, maker, field.name, val, ty)?
+                self.bind_all(s, field.pattern, of, of_ty)?
+            }
+        }
+        // Whichever it was of the patterns: anything.
+        .Or(_) => for name in pattern.meanings() {
+            self.bind(s, name, self.thing(.Nil), .Nil)
+        },
+        _ => {}
+    }
+    Some(nil)
+}
+
+fn tuple_type(ty: Ty, i: Int) -> Ty { match ty { .Tuple(types) => types.get(i).unwrap_or(.Nil), _ => .Nil } }
+
+/// What `val` holds, and its type, if it is the case `i` and that holds something.
+fn Walk.first_held(self, val: Val, ty: Ty, i: Int) -> Option<(Val, Ty)> {
+    let held = self.held(val, i)
+    Some((held.first()?, self.program.known.held_types(val.real(ty), i).first()?))
+}
+
+/// The field `name` that a pattern of `maker` names in `val`, and its type.
+fn Walk.pattern_field(self, s: State, maker: Maker, name: Str, val: Val, ty: Ty) -> Option<(Val, Ty)> {
+    let of = val.real(ty)
+    match maker {
+        .Record(_) => {
+            let field_ty = self.program.known.type_of_field(of, name).unwrap_or(.Nil)
+            Some((self.field(s, val, name, field_ty)?, field_ty))
+        }
+        .Case(case) => {
+            let known = self.case_field(case, name).and_then(fn(at) {
+                let (i, j) = at
+                Some((self.held(val, i).get(j)?, self.program.known.held_types(of, i).get(j)?))
+            })
+            Some(match known { Some(both) => both, None => (.Nil, .Nil) })
+        }
+    }
+}
+
+/// The place of the case `case` in its enum, and of its field `name` in that.
+pub fn Walk.case_field(self, case: CaseName, name: Str) -> Option<(Int, Int)> {
+    let i = self.place_of(case)?
+    match self.program.known.cases_of(case.owner.means)[i].1 {
+        .Fields(fields) => Some((i, fields.iter().position(fn(field) { field.0 == name })?)),
+        _ => None,
+    }
+}
+
+/// What says that `val`, a `ty`, fits `pattern`.
+pub fn Walk.fits(self, pattern: Pattern, val: Val, ty: Ty) -> Fact {
+    match pattern {
+        .Any | .Bind(_) => .True,
+        .Const(_) => match self.program.checker.with_values(pattern) {
+            .Const(_) => self.any_truth(),
+            known => self.fits(known, val, ty),
+        },
+        .Int(n) => self.is_number(val, ty, sum_for(n)),
+        .Char(ch) => self.is_number(val, ty, whole(int(ch))),
+        .Range { start, end, included, .. } => {
+            let sum = self.number(val, ty)
+            let least = match start { Some(n) => sum.at_least(sum_for(n)), None => Some(Fact.True) }
+            let most = match end { Some(n) => sum_for(if included { n } else { n.previous() }).at_least(sum), None => Some(Fact.True) }
+            self.told(all_told([least, most]))
+        }
+        .Bool(is_true) => {
+            let so = self.truth(val)
+            if is_true { so } else { so.not() }
+        }
+        .Str(text) => {
+            let known = self.literal(text)
+            self.same_str(val, known)
+        }
+        .Case { case, inner } => {
+            let Some(i) = self.place_of(case) else { return self.any_truth() }
+            let is = self.is_case(val, i)
+            let Some(held) = inner else { return is }
+            let fits = match self.first_held(val, ty, i) { Some((of, of_ty)) => self.fits(held, of, of_ty), None => self.any_truth() }
+            all_of([is, fits])
+        }
+        .Tuple(parts) => all_of(parts.iter().enumerate().map(fn(one) {
+            let of = tuple_type(ty, one.0)
+            self.fits(one.1, self.tuple_part(val, one.0, of), of)
+        }).to_list()),
+        .Fields { maker, fields, .. } => {
+            var all: List<Fact> = []
+            if let .Case(case) = maker {
+                let Some(i) = self.place_of(case) else { return self.any_truth() }
+                all.push(self.is_case(val, i))
+            }
+            for field in fields {
+                if !(field.pattern is .Any | .Bind(_)) {
+                    // A record's fields never change, so no state is needed.
+                    let part = self.pattern_field(self.start(), maker, field.name, val, ty)
+                    all.push(match part { Some((of, of_ty)) => self.fits(field.pattern, of, of_ty), None => self.any_truth() })
+                }
+            }
+            all_of(all)
+        }
+        .Or(some) => any_of(some.iter().map(fn(one) { self.fits(one, val, ty) }).to_list()),
+    }
+}
+
+/// `fact`, or if it cannot be told, one that nothing is known of.
+pub fn Walk.told(self, fact: Option<Fact>) -> Fact { match fact { Some(known) => known, None => self.any_truth() } }
+
+pub fn sum_for(n: Integer) -> Sum { sum_of(number_of(n.size, is_negative: n.negative)) }
+
+fn Walk.is_number(self, val: Val, ty: Ty, n: Sum) -> Fact { self.told(self.number(val, ty).equals(n)) }
+
+/// What says that `val` is the case `i`.
+fn Walk.is_case(self, val: Val, i: Int) -> Fact { self.told(self.case_of(val).equals(whole(i))) }
+
+// Assignments.
+
+fn Walk.assign(self, s: State, target: Expr, op: Option<Op>, value: Expr) -> Option<Nil> {
+    match target.runs() {
+        .Var(name) | .Argument(name) => {
+            let ty = target.note.ty.unwrap_or(self.ty(value))
+            let new = self.expr(s, value)?
+            // What the target was is read once the new value is worked out.
+            let old = if op is Some(_) { self.name(s, name.means, ty)? } else { Val.Nil }
+            self.put(s, .Var { name: name.means, is_fresh: false }, self.combined(s, op, old: old, new: new, value, ty))
+        }
+        .Index { base, index } => self.set_item(s, xs: base, index, .SetIndex(self.program.places.of(value)), value.at, fn() { self.expr(s, value) }, fn(new, item, is_map) {
+            let old = if op is Some(_) { self.any(item) } else { Val.Nil }
+            if is_map && op is Some(_) {
+                self.may_fail()
+            }
+            let _ = self.combined(s, op, old: old, new: new, value, item)
+        })?,
+        .Field { base, name } => self.assign_field(s, base, name, op, value)?,
+        _ => {}
+    }
+    Some(nil)
+}
+
+/// What `target op= value` puts in the target, a `ty` that was `old`, where the value is `new`.
+fn Walk.combined(self, s: State, op: Option<Op>, old: Val, new: Val, value: Expr, ty: Ty) -> Val {
+    let Some(known) = op else { return new }
+    self.checked(s, .SetMath(self.program.places.of(value)), value.at, fn() { self.binary(s, known, a: old, b: new, ty) })
+}
+
+fn Walk.assign_field(self, s: State, base: Expr, field: Str, op: Option<Op>, value: Expr) -> Option<Nil> {
+    let object = self.expr(s, base)?
+    let ty = self.ty(value)
+    let new = self.expr(s, value)?
+    let old = if op is Some(_) { self.field(s, object, field, ty)? } else { Val.Nil }
+    let class_ty = self.ty(base)
+    let of = if (op is Some(.ShiftLeft | .ShiftRight)) { self.program.known.type_of_field(class_ty, field).unwrap_or(ty) } else { ty }
+    let val = self.combined(s, op, old: old, new: new, value, of)
+    // They still are true.
+    self.learn_invariants(s, object)?
+    self.set_field(s, object, field, val)
+    let .Named { name, .. } = class_ty else { return Some(nil) }
+    let Some(rules) = self.program.rules.get(name) else { return Some(nil) }
+    if base.is_self() {
+        self.breaks_own(s, base, field)
+        return Some(nil)
+    }
+    // It is checked at once.
+    let is_right = self.rules_hold(s, object, class_ty)?
+    self.note_made(.Set(self.program.places.of(value)), value, is_right, name)
+    self.learn_claims(s, rules.claims, object, class_ty)
+}
+
+/// The item of `list` (or the value of a Map) at `index` gets another value. `new` works it
+/// out, before the index is checked, which is `check`; `put` comes after that, with it, the
+/// type of the item, and whether it is a Map's.
+pub fn Walk.set_item(self, s: State, xs: Expr, index: Expr, check: Check, at: Pos, new: sync fn() -> Option<Val>, put: sync fn(Val, Ty, Bool)) -> Option<Nil> {
+    let (was, place) = self.place(s, xs)?
+    let i = self.expr(s, index)?
+    let ty = self.ty(xs)
+    let value = new()?
+    let now = if self.is_still(s, place, was) { was } else { self.any(ty) }
+    if let Some((_, item)) = map_types(ty) {
+        put(value, item, true)
+        self.changed_into(s, place, was: was, val: self.with_key(s, map: now, key: i), ty)
+        self.breaks(s, xs)
+        return self.calls_out(s, self.program.of("Map.insert"))
+    }
+    let sum = self.number(i, self.ty(index))
+    let length = self.len(now)
+    let _ = self.checked(s, check, at, fn() {
+        self.in_range(s, i: sum, length)
+        .Nil
+    })
+    put(value, item_of(ty), false)
+    self.changed_into(s, place, was: was, val: self.new_list(ty, Some(length)), ty)
+    self.breaks(s, xs)
+    Some(nil)
+}
+
+/// Go on where `value` fits the pattern: what it is, its type, and how things are where it does
+/// not fit.
+pub fn Walk.splits(self, s: State, pattern: Pattern, value: Expr) -> Option<(Val, Ty, State)> {
+    let val = self.expr(s, value)?
+    let ty = self.ty(value)
+    let fits = self.fits(pattern, val, ty)
+    let other = s.copy()
+    other.assume(fits.not())
+    s.assume(fits)
+    Some((val, ty, other))
+}
