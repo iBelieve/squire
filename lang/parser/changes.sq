@@ -4,7 +4,7 @@ use @/checker/{Checker, HOLD, User, impl_tag}
 use @/known/{Global, Known, Slot, TypeInfo, TypeParam}
 use @/lexer/Pos
 use @/scope/method_parts
-use @/tree/{Function, ImplDef, Stmt, StmtKind}
+use @/tree/{Expr, Function, ImplDef, Stmt, StmtKind}
 use @/types/Scheme
 use @/const_patterns/value_of
 use @/written/constants_text
@@ -19,6 +19,9 @@ pub class Input {
     pinned: Set<Str>,
     gives: Map<User, Set<TypeParam>>,
     comptime_fns: Map<Str, (Function, Stmt)>,
+    /// The consts, and the code of each, for comptime parameters.
+    consts: Set<Str>,
+    comptime_consts: Map<Str, Expr>,
     /// Where each global is first used by code that keeps it: the statement, and
     /// whose code that is.
     var used_at: Map<Str, (Int, Str)>,
@@ -53,6 +56,8 @@ pub fn Input.new(program: List<Stmt>, checker: Checker) -> Input {
         pinned: checker.pinned.copy(),
         gives: checker.gives.copy(),
         comptime_fns: checker.comptime.fns.copy(),
+        consts: checker.consts.copy(),
+        comptime_consts: checker.comptime.consts.copy(),
         used_at: Map(),
         set_from: Map(),
         defined: Set(),
@@ -74,6 +79,8 @@ pub fn Input.undo(self, checker: Checker) {
     checker.pinned = self.pinned.copy()
     checker.gives = self.gives.copy()
     checker.comptime.fns = self.comptime_fns.copy()
+    checker.consts = self.consts.copy()
+    checker.comptime.consts = self.comptime_consts.copy()
 }
 
 /// Note that the code of `user`, which the `i`th statement defines, uses `names`.
@@ -322,7 +329,7 @@ fn Checker.keeps_type(self, input: Input, name: Str, at: Int) -> Result<Nil, Str
     let settled = if global.kind == .Fn { ty } else { self.unknowns.effects.settled_type(ty, labels: false) }
     global.scheme = Scheme { ty: settled, ..global.scheme }
     let Some(old) = input.known.globals.get(name) else { return Ok(nil) }
-    if old.value is Some(_) && old.value != global.value {
+    if (old.value is Some(_) && old.value != global.value) || self.comptime_value_changed(name) {
         self.at = stmt.at
         no_users("{name} would have another value", self.users_of(input, [value_of(name)], fn(_, user) { user.uses.contains(value_of(name)) }))?
     }

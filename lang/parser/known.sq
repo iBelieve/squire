@@ -221,6 +221,17 @@ pub class Known {
     var defaults: Map<Str, Function>,
 }
 
+/// Whether values of the type hold a resource, if that takes no search: the type is one that
+/// never does, or was looked at before.
+pub fn Known.known_affine(self, ty: Ty) -> Option<Bool> {
+    match ty {
+        .List(item) | .Lent(item) => self.known_affine(item),
+        .Named { name, args } if args.len() == 0 => self.hold_resources.get(name),
+        .Named { .. } | .Tuple(_) | .Var(_) | .Param(_) => None,
+        _ => Some(false),
+    }
+}
+
 pub fn Known.new() -> Known { Known { globals: Map(), types: Map(), hold_resources: Map(), hold_lists: Map(), traits: Map(), impls: Map(), owners: Map(), code: Map(), defaults: Map() } }
 
 /// The type `name` is `info` now.

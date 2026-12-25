@@ -6,20 +6,12 @@ clippy-wasm = [
     "clippy",
     "--target=wasm32-unknown-unknown",
     "--package=squire-compiler",
-    "--package=ssh",
     "--package=lang",
     "--package=test-upper",
     "--package=web-printer",
     "--package=rogue-driver",
     "--package=wasi-adapter",
 ]
-
-# Random numbers for the crates in the SSH server (components/ssh) that get
-# them from `getrandom`: from the component's own function, which asks the
-# entropy driver. The crate has no other way for this target, and takes this
-# one only by a flag.
-[target.wasm32-unknown-unknown]
-rustflags = ["--cfg", 'getrandom_backend="custom"']
 
 # Tests run on threads, whose stacks are 2 MiB if nothing says otherwise. In a
 # debug build that is as much as the Squire interpreter takes for 20 calls

@@ -1,6 +1,7 @@
 // The one way out to the network (main.sq).
 package: "squire:egress@0.1.0"
 
+library base64 { path: "../../lib/base64" }
 library der { path: "../../lib/der" }
 library dns { path: "../../lib/dns" }
 library tls { path: "../../lib/tls" }

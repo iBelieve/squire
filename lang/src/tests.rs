@@ -7486,6 +7486,92 @@ fn a_failed_input_has_no_lock() {
     assert_eq!(eval(&inputs), ["1 : Int"]);
 }
 
+/// At the prompt, a comptime parameter takes a const's value as it is now, and a const
+/// that a copy was made for keeps its value.
+#[test]
+fn comptime_values_at_the_prompt() {
+    let f = "fn f(comptime n: Int) -> Int { n }";
+    assert_eq!(
+        eval(&[f, "const N = 3", "var N = 10", "f(n: N)"]).last().unwrap(),
+        "type error: n is comptime, so each call of f gives it a value known as the program is built: a literal, a const, or a sum of those"
+    );
+    assert_eq!(eval(&[f, "const N = 3", "const N = 4", "f(n: N)"]), ["4 : Int"]);
+    // A failed input leaves the const as it was.
+    assert_eq!(
+        eval(&[f, "const N = 3", "var N = 10; let bad: Int = \"a\"", "f(n: N)"]),
+        ["3 : Int"]
+    );
+    assert_eq!(
+        eval(&[f, "const N = 3", "fn g() -> Int { f(n: N) }", "const N = 5"])
+            .last()
+            .unwrap(),
+        "type error: N would have another value, but g uses it: redefine it too, in the same input"
+    );
+    assert_eq!(
+        eval(&[
+            f,
+            "const N = 3",
+            "fn g() -> Int { f(n: N) }",
+            "const N = 5; fn g() -> Int { f(n: N) }",
+            "g() + N"
+        ]),
+        ["10 : Int"]
+    );
+}
+
+/// A const that a copy has the value of cannot change without its users, however it is
+/// worked out; a const that only a plain parameter is given can.
+#[test]
+fn consts_in_copies_at_the_prompt() {
+    let f = "fn f(comptime n: Int) -> Int { n }";
+    assert_eq!(
+        eval(&[
+            f,
+            "const N = 1 << 2",
+            "fn g() -> Int { f(n: N) }",
+            "const N = 1 << 3"
+        ])
+        .last()
+        .unwrap(),
+        "type error: N would have another value, but g uses it: redefine it too, in the same input"
+    );
+    let h = "fn h(comptime k: Int, m: Int) -> Int { k + m }";
+    assert_eq!(
+        eval(&[
+            h,
+            "const N = 3",
+            "fn g() -> Int { h(k: 1, m: N) }",
+            "const N = 5",
+            "g()"
+        ]),
+        ["6 : Int"]
+    );
+}
+
+/// A function that calls itself with new types has a limit on its copies too.
+#[test]
+fn copies_for_new_types_end() {
+    let source = "fn f<comptime T>(x: T) -> Int { f(x: (x, 1)) + f(x: (1, x)) + f(x: (x, true)) }\nf(1)";
+    let found = eval(&[source]);
+    assert!(
+        found.last().unwrap().contains("would have more than 512 copies"),
+        "{found:?}"
+    );
+}
+
+/// A function with a comptime type parameter has a copy for each type, however many there are.
+#[test]
+fn copies_for_many_types() {
+    let mut source = String::from("fn name_of<comptime T>(_x: T) -> Str { T.name }\nvar all = \"\"\n");
+    for i in 0..70 {
+        source.push_str(&format!(
+            "record R{i} {{ x: Int }}\nall = all + name_of(R{i} {{ x: 1 }})\n"
+        ));
+    }
+    source.push_str("all.byte_len()");
+    assert_eq!(eval(&[&source]).last().unwrap(), "200 : Int");
+}
+
 /// Work that an input starts goes on in it until it waits, and in the later
 /// ones; an input that fails stops all of it.
 #[test]

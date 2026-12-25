@@ -3,6 +3,7 @@
 // define.
 use @/changes/Input
 use @/checker/Checker
+use @/compiling/{Given, Kept}
 use @/data_files/with_readers
 use @/fakes/Import
 use @/lexer/Pos
@@ -53,12 +54,13 @@ pub class Session {
     /// Whether its top-level `let`s of data may stay `let`s: lang/parser's, which the
     /// seed reads, until a seed knows `const` (TODO.md).
     var keeps_data_lets: Bool,
+    kept: Kept,
 }
 
-pub fn Session.new() -> Session { Session { checker: Checker.new(), input: None, purity: None, program: None, keeps_data_lets: false } }
+pub fn Session.new() -> Session { Session { checker: Checker.new(), input: None, purity: None, program: None, keeps_data_lets: false, kept: Kept.new() } }
 
 /// Another whose checker knows what this one's does.
-pub fn Session.fork(self) -> Session { Session { checker: self.checker.fork(), input: None, purity: None, program: None, keeps_data_lets: false } }
+pub fn Session.fork(self) -> Session { Session { checker: self.checker.fork(), input: None, purity: None, program: None, keeps_data_lets: false, kept: self.kept.fork() } }
 
 /// Parse and check code that is no file, whose first line is number `line`: all that is
 /// wrong with it is the first thing found. If it is the code made for a world's imports,
@@ -70,7 +72,11 @@ pub fn Session.code(self, source: Str, line: U32, waits: Option<List<Bool>>) -> 
     self.checker.made_lines = if waits is Some(_) { (0, NO_LINE) } else { (0, 0) }
     self.checker.import_waits = list(waits.unwrap_or([]))
     self.checker.data_lets = true
-    self.check(stmts.iter().map(fn(stmt) { Placed { file: 0, stmt, in_library: false, in_fake: false } }).to_list(), wants_all: false)
+    let checked = self.check(stmts.iter().map(fn(stmt) { Placed { file: 0, stmt, in_library: false, in_fake: false } }).to_list(), wants_all: false)?
+    if waits is Some(_) {
+        self.kept.keep_last()
+    }
+    Ok(checked)
 }
 
 /// Read a program's files, for its tests or not, to check them next. Gives what it is
@@ -148,7 +154,10 @@ fn Session.check(self, program: List<Placed>, wants_all: Bool) -> Result<Writer,
     // Copies in place of the functions with comptime type parameters, whose code is not checked.
     let purity = Purity.new(checker)
     match purity.keepers(placed.iter().map(fn(one) { one.stmt }).to_list()) {
-        Ok(keepers) => writer.names(keepers),
+        Ok(keepers) => {
+            writer.names(keepers)
+            self.kept.add(placed.iter().map(fn(one) { one.stmt }).to_list(), writer.notes, keepers)
+        }
         Err(problem) => {
             input.undo(checker)
             return Err(Refusal { problems: [problem], todos: checker.todos, incomplete: false })
@@ -214,8 +223,12 @@ pub fn Session.undo(self) {
     self.purity = None
     if let Some(input) = take(self.input) {
         input.undo(self.checker)
+        self.kept.undo()
     }
 }
+
+/// The module that the program last checked compiles to, in pieces.
+pub fn Session.program_module(self, given: Given) -> Result<Bytes, Str> { self.kept.module(self.checker, given) }
 
 /// The type of the expression that the code `source` is, without running it.
 pub fn Session.type_of(self, source: Str) -> Result<Str, Problem> {

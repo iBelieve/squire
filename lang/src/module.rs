@@ -536,7 +536,7 @@ pub fn type_name(wit: &str) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Header {
     /// No `world` or `use` lines: a program, its top-level code being
-    /// what it runs (`crate::compile::module`).
+    /// what it runs (`crate::compile`).
     Program,
     /// `world squire:console/app`: a component of that WIT world.
     World(String),

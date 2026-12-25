@@ -32,22 +32,21 @@ use crate::lexer::{Pos, SyntaxError};
 use std::fmt;
 use std::rc::Rc;
 
-/// The most source text it takes, in bytes: a Squire string holds no more,
-/// nor does a list (of tokens).
-pub const LONGEST: usize = (1 << 20) - 1;
+/// The most source text of a program that it takes, in bytes. The trees of the
+/// densest, a statement for every two bytes, fill its heap at twice this.
+const LONGEST: usize = 4 << 20;
 
 /// What it gave for some source: `lang/parser/wire.sq` says how it is
 /// written.
 #[derive(Debug, Clone)]
 pub struct Encoded {
-    /// One list, in parts.
-    numbers: Vec<Vec<u32>>,
+    numbers: Vec<u32>,
     texts: Vec<String>,
     floats: Vec<f64>,
 }
 
 impl Encoded {
-    fn new(numbers: Vec<Vec<u32>>, texts: Vec<String>, floats: Vec<f64>) -> Encoded {
+    fn new(numbers: Vec<u32>, texts: Vec<String>, floats: Vec<f64>) -> Encoded {
         Encoded {
             numbers,
             texts,
@@ -60,11 +59,12 @@ impl Encoded {
     pub fn reader<'a>(&'a self, source: &'a str) -> Reader<'a> {
         Reader {
             source,
-            numbers: self.numbers.iter().flatten(),
+            numbers: self.numbers.iter(),
             texts: &self.texts,
             read: vec![None; self.texts.len()],
             floats: &self.floats,
             facts: None,
+            notes: 0,
         }
     }
 
@@ -81,7 +81,7 @@ impl Encoded {
 /// An [`Encoded`] being read.
 pub struct Reader<'a> {
     source: &'a str,
-    numbers: std::iter::Flatten<std::slice::Iter<'a, Vec<u32>>>,
+    numbers: std::slice::Iter<'a, u32>,
     texts: &'a [String],
     /// Those already read, which share their text.
     read: Vec<Option<Rc<str>>>,
@@ -89,6 +89,8 @@ pub struct Reader<'a> {
     /// For a tree that is checked, whose expressions have what the checker found:
     /// what is known of their types.
     pub(crate) facts: Option<Rc<Facts>>,
+    /// How many expressions were read, in this input and those before it.
+    pub(crate) notes: u32,
 }
 
 /// A file, or the files of a package and of the libraries it uses.
@@ -312,8 +314,12 @@ pub fn parse(source: &str, line: u32) -> Result<Encoded, SyntaxError> {
 
 /// What the program in `sources` is, apart from its code.
 pub fn outline(sources: &Sources) -> Result<Encoded, Problem> {
+    let mut len = 0;
     for file in &sources.files {
-        fits(file.text, file.line)?;
+        len += file.text.len();
+        if len > LONGEST {
+            return Err(too_long(file.line).into());
+        }
     }
     part::outline(sources)
 }
@@ -348,20 +354,26 @@ pub fn program(sources: &Sources, world: &[&str], tests: bool) -> Result<Encoded
     part::program(sources, world, tests)
 }
 
-/// The WebAssembly module of `parts` (`lang/parser/module.sq`).
-pub fn module(parts: &wire::Parts) -> Result<Vec<u8>, String> {
-    Ok(part::module(parts)?.concat())
+impl Checker {
+    /// The WebAssembly module of the program last checked.
+    pub fn module(&self, given: &wire::Given) -> Result<Vec<u8>, String> {
+        self.0.module(given)
+    }
 }
 
 fn fits(source: &str, line: u32) -> Result<(), SyntaxError> {
     match source.len() > LONGEST {
-        true => Err(SyntaxError {
-            line,
-            col: 1,
-            message: format!("source text can be at most {LONGEST} bytes: split it into files"),
-            incomplete: false,
-        }),
+        true => Err(too_long(line)),
         false => Ok(()),
+    }
+}
+
+fn too_long(line: u32) -> SyntaxError {
+    SyntaxError {
+        line,
+        col: 1,
+        message: format!("a program's source text can be at most {} MiB", LONGEST >> 20),
+        incomplete: false,
     }
 }
 

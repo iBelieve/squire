@@ -86,6 +86,17 @@ fn ed25519() {
     });
 }
 
+/// The fields are the random bytes, the public key, the encrypted secret and the
+/// secret. The file has a fifth of the valid ones: each is 5 KB.
+#[test]
+fn mlkem768() {
+    let vectors = include_str!("../vectors/mlkem768.txt");
+    check("mlkem768", vectors, |verdict, fields, answer| match verdict {
+        "valid" => answer == format!("{} {}", fields[2], fields[3]),
+        _ => answer == "none",
+    });
+}
+
 /// The fields are the key, the data and the start of the hash.
 #[test]
 fn hmac() {
@@ -189,6 +200,7 @@ fn speed() {
         ("aes-gcm", "ms for 1 MiB in 64 messages"),
         ("x25519", "ms for 64 public keys and shared secrets"),
         ("p256", "ms for 64 public keys and shared secrets"),
+        ("mlkem768", "ms for 64 shared secrets"),
         ("ed25519", "ms for 64 public keys, signatures and checks"),
     ] {
         println!("{name}: {:.2} {what}", best_time(&["speed", name, "64"]));

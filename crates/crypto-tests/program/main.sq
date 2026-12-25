@@ -11,8 +11,8 @@
 // uses it that often on 16 KiB of data, or on a pair of keys.
 use crypto/{
     AesGcm, ChaCha20Poly1305, Digest,
-    ecdsa_verify, ed25519_public_key, ed25519_sign, ed25519_verify, p256_public_key, p256_shared, rsa_verify,
-    x25519_public_key, x25519_shared,
+    ecdsa_verify, ed25519_public_key, ed25519_sign, ed25519_verify, mlkem768_shared, p256_public_key, p256_shared,
+    rsa_verify, x25519_public_key, x25519_shared,
 }
 
 record Message { nonce: Bytes, extra: Bytes, data: Bytes, sealed: Bytes }
@@ -26,6 +26,10 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
         print(match args[1] {
             "x25519" => shown(x25519_shared(secret(fields[0]), public: fields[1])),
             "p256" => shown(p256_shared(secret(fields[0]), public: fields[1])),
+            "mlkem768" => match mlkem768_shared(random: secret(fields[0]), public: fields[1]) {
+                Some(made) => "{made.encrypted.hex()} {made.shared.reveal().hex()}",
+                None => "none",
+            },
             "ed25519" => "{ed25519_verify(public: fields[0], message: fields[1], signature: fields[2])}",
             "hmac-sha256" => hmac(.Sha256, fields),
             "hmac-sha384" => hmac(.Sha384, fields),
@@ -78,6 +82,7 @@ fn repeat(name: Str, rounds: Int) -> Result<Nil, Str> {
         let size = match name {
             "x25519" => x25519_shared(key, public: x25519_public_key(key)).ok_or("no key")?.len(),
             "p256" => p256_shared(key, public: p256_public_key(key).ok_or("no key")?).ok_or("no key")?.len(),
+            "mlkem768" => mlkem768_shared(random: key, public: bytes(1184)).ok_or("no key")?.encrypted.len(),
             "ed25519" => {
                 let signature = ed25519_sign(key, message: nonce)
                 if ed25519_verify(public: ed25519_public_key(key), message: nonce, signature) { 1 } else { 0 }

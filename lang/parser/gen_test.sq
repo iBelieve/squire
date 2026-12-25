@@ -1,0 +1,110 @@
+// Tests of gen.sq.
+use @/builder/Builder
+use @/builder_test/small_runtime
+use @/checker/Checker
+use @/checks_test/with_prelude
+use @/compiler/Places
+use @/defs/Defs
+use @/types/INT
+
+/// Code being made for a function of one Int.
+pub fn small_gen() -> Gen {
+    let c = Compiler.new(Checker.new(), Builder.new(small_runtime()), Defs.new([]), covered: None, Places { count: 0 })
+    let gen = Gen.new(c, "f", For { types: [INT], effs: [] }, [.I64], ret: INT)
+    gen.context.scopes.push([])
+    gen
+}
+
+/// The same, with the prelude and what `source` defines.
+pub fn gen_with(source: Str) -> Result<Gen, Str> {
+    let checker = with_prelude()
+    let block = checker.settled(source)?
+    let c = Compiler.new(checker, Builder.new(small_runtime()), Defs.new([[], block]), covered: None, Places { count: 0 })
+    Ok(Gen.new(c, "f", For { types: [INT], effs: [] }, [.I64], ret: INT))
+}
+
+test "constants are taken back" {
+    let gen = small_gen()
+    gen.emit_all([.I64(5), .I32(-1), EXTEND_U])
+    assert_eq((gen.take_constant(), gen.take_number(), gen.take_constant()), (Some(0xffff_ffff), Some(.I64(5)), None))
+    gen.emit(.I32(3))
+    assert_eq((gen.take_constant(), gen.take_number(), gen.take_number()), (None, Some(.I32(3)), None))
+    gen.emit_all([.LocalGet(0), EXTEND_U])
+    assert_eq((gen.take_constant(), gen.code.len()), (None, 2))
+}
+
+test "an i64 made of an i32 is that again" {
+    let gen = small_gen()
+    let wrapped = fn(ops: List<Op>) {
+        gen.code = list(ops)
+        gen.wrap()
+        list(gen.code)
+    }
+    assert_eq(wrapped([.I64(0x1_ffff_ffff)]), [.I32(-1)])
+    assert_eq(wrapped([.LocalGet(1), EXTEND]), [.LocalGet(1)])
+    assert_eq(wrapped([.LocalGet(1), EXTEND_U]), [.LocalGet(1)])
+    assert_eq(wrapped([.LocalGet(1)]), [.LocalGet(1), WRAP])
+}
+
+test "labels count the blocks from the inside" {
+    let gen = small_gen()
+    let outer = gen.open(.Block(None))
+    let inner = gen.open(.Loop)
+    gen.br(outer)
+    gen.br_if(inner)
+    gen.br_table([inner, outer], default: outer)
+    gen.close()
+    gen.br(outer)
+    assert_eq(gen.code, [.Block(None), .Loop, .Br(1), .BrIf(0), .BrTable { labels: [0, 1], default: 1 }, END, .Br(0)])
+}
+
+test "locals are used again where they can be" {
+    let gen = small_gen()
+    assert_eq((gen.local(.I32), gen.scratch_local(.I64, 1), gen.scratch_local(.I64, 0), gen.scratch_local(.I32, 0)), (1, 3, 2, 4))
+    gen.inlining.left = Some(9)
+    gen.free_locals([1, 2, 4])
+    assert_eq((gen.local(.I32), gen.local(.I32), gen.local(.I32), gen.local(.I64)), (4, 1, 5, 2))
+    assert_eq(gen.inlining.used, [4, 1, 5, 2])
+}
+
+test "names reach their values" {
+    let gen = small_gen()
+    gen.bind("a", .Local(0))
+    gen.bind("b", .Local(0))
+    gen.bind(" box c", .Boxed { local: 1, ty: 7 })
+    assert_eq((gen.local_names.get(0), gen.local_names.get(1)), (Some("a"), None))
+    assert_eq((gen.lookup("a") is Some(.Local(0)), gen.lookup("z") is None), (true, true))
+    let code = fn(act: sync fn()) {
+        gen.code = []
+        act()
+        list(gen.code)
+    }
+    let field = Op.Get { ty: 8, field: 2 }
+    let captured = Binding.CapturedBox { local: 1, env: 8, field: 2, ty: 7 }
+    assert_eq(code(fn() { gen.get(captured) }), [.LocalGet(1), field, .Get { ty: 7, field: 0 }])
+    assert_eq(code(fn() { gen.get(.Captured { local: 1, env: 8, field: 2 }) }), [.LocalGet(1), field])
+    assert_eq(code(fn() { gen.get(.Boxed { local: 1, ty: 7 }) }), [.LocalGet(1), .Get { ty: 7, field: 0 }])
+    assert_eq(code(fn() { gen.get(.Late([.I32(1), .I32(2)])) }), [.I32(1), .I32(2)])
+    assert_eq(code(fn() { gen.set(captured, value: 5) }), [.LocalGet(1), field, .LocalGet(5), .Set { ty: 7, field: 0 }])
+    assert_eq(code(fn() { gen.set(.Boxed { local: 1, ty: 7 }, value: 5) }), [.LocalGet(1), .LocalGet(5), .Set { ty: 7, field: 0 }])
+    assert_eq(code(fn() { gen.set(.Local(3), value: 5) }), [.LocalGet(5), .LocalSet(3)])
+}
+
+test "a value is kept as a number, or in a local" {
+    let gen = small_gen()
+    gen.emit(.I64(4))
+    assert(gen.keep(.I64) is .Constant(.I64(4)), "a number needs no local")
+    gen.emit(.LocalGet(0))
+    assert(gen.keep(.I64) is .Local(1), "anything else does")
+    assert_eq(gen.code, [.LocalGet(0), .LocalSet(1)])
+}
+
+test "a function goes in the module" {
+    let gen = small_gen()
+    let index = gen.c.m.add_func(gen.c.m.func_type(params: [.I64], results: [gen.val(gen.concrete(.Param(0)))]))
+    gen.run("fail")
+    assert_eq(gen.code, [.Call(1), UNREACHABLE])
+    gen.define(index)?
+    gen.locals = [Val.I64].repeat(MAX_LOCALS + 2)
+    assert(gen.define(index) is Err(_), "it has one local too many")
+}

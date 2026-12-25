@@ -26,11 +26,6 @@ pub fn program(sources: &Sources, world: &[&str], tests: bool) -> Result<Encoded
         .map_err(|all| all.into_iter().map(problem).collect())
 }
 
-/// The module of `parts`, in pieces.
-pub fn module(parts: &wire::Parts) -> Result<Vec<Vec<u8>>, String> {
-    wire::module(parts)
-}
-
 pub struct Checker(wire::Checker);
 
 impl Checker {
@@ -71,6 +66,10 @@ impl Checker {
 
     pub fn undo(&self) {
         self.0.undo();
+    }
+
+    pub fn module(&self, given: &wire::Given) -> Result<Vec<u8>, String> {
+        self.0.module(given)
     }
 
     pub fn purity(&self, name: &str) -> Purity {

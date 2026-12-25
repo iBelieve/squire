@@ -1,0 +1,187 @@
+// Packets, which carry all messages, and how they are protected (RFC 4253,
+// section 6; RFC 5647 and OpenSSH's PROTOCOL for the ciphers).
+use @/queue/Queue
+use @/wire/number
+use crypto/{AesGcm, OpenSshChaCha20, TAG}
+
+/// The ciphers, the one that is quicker here first. The client chooses. All of
+/// them also protect a packet from changes, so none needs a code (MAC) for that.
+pub enum Cipher { ChaCha20Poly1305, Aes128Gcm, Aes256Gcm }
+
+pub fn Cipher.name(self) -> Str {
+    match self {
+        .ChaCha20Poly1305 => "chacha20-poly1305@openssh.com",
+        .Aes128Gcm => "aes128-gcm@openssh.com",
+        .Aes256Gcm => "aes256-gcm@openssh.com",
+    }
+}
+
+pub fn Cipher.key_size(self) -> Int
+    ensures result == 16 || result == 32 || result == 64
+{
+    match self {
+        .ChaCha20Poly1305 => 64,
+        .Aes128Gcm => 16,
+        .Aes256Gcm => 32,
+    }
+}
+
+/// How many bytes the nonce of the first packet has.
+pub const NONCE = 12
+
+/// The bytes before a packet, which say its size.
+const SIZE = 4
+
+/// The largest packet to take: what the standard asks for. The data of a channel
+/// comes in smaller ones, as the server says so (`MAX_DATA` in channels.sq).
+const MAX_PACKET = 35_000
+
+/// How much one key may protect, as the standard advises: 1 GiB. The number of
+/// packets matters too, as their numbers must not come again.
+const MAX_BYTES = 1 << 30
+const MAX_COUNT = 1 << 30
+
+enum Protection {
+    None,
+    ChaCha20(OpenSshChaCha20),
+    Aes(Gcm),
+}
+
+/// AES-GCM, with the nonce of the first packet.
+record Gcm {
+    cipher: AesGcm
+    nonce: Bytes
+} where nonce.len() == NONCE
+
+/// The packets in one direction.
+pub class Packets {
+    var protection: Protection,
+    /// The number of the next one, which starts again after 2^32.
+    var number: Int,
+    /// How many these keys protected, and how many bytes.
+    var count: Int,
+    var size: Int,
+    /// How many bytes they may.
+    var most: Int,
+    /// The size of the packet that is on its way here, or 0 until its start has come.
+    var expected: Int,
+    invariant number >= 0 && number < 1 << 32 && count >= 0 && (expected == 0 || expected > SIZE)
+}
+
+/// Those before there are keys.
+pub fn Packets.new() -> Packets {
+    Packets { protection: .None, number: 0, count: 0, size: 0, most: MAX_BYTES, expected: 0 }
+}
+
+/// Protect what follows with `cipher`.
+pub fn Packets.protect(self, cipher: Cipher, key: Secret<Bytes>, nonce: Bytes)
+    requires key.len() == cipher.key_size() && nonce.len() == NONCE
+{
+    self.protection = match cipher {
+        .ChaCha20Poly1305 => .ChaCha20(OpenSshChaCha20(key)),
+        _ => .Aes(Gcm { cipher: AesGcm(key), nonce }),
+    }
+    self.count = 0
+    self.size = 0
+}
+
+/// Start again with number 0.
+pub fn Packets.restart(self) { self.number = 0 }
+
+/// Whether it is time for new keys.
+pub fn Packets.is_worn(self) -> Bool { self.size >= self.most || self.count >= MAX_COUNT }
+
+fn Packets.is_open(self) -> Bool { self.protection is .None }
+
+/// What the size of what is encrypted together is a multiple of.
+fn Packets.step(self) -> Int
+    ensures result == 8 || result == 16
+{
+    if self.protection is .Aes(_) { 16 } else { 8 }
+}
+
+/// Count one more packet.
+fn Packets.pass(self, size: Int) {
+    self.number = (self.number + 1) % (1 << 32)
+    self.count += 1
+    self.size += size
+}
+
+/// The nonce of the next packet, from that of the first: its last 8 bytes count.
+fn Packets.nonce(self, first: Bytes) -> Bytes
+    requires first.len() == NONCE
+    ensures result.len() == NONCE
+{
+    var nonce = bytes(first)
+    nonce.set_be(4, first.u64_be(4).wrapping_add(u64(self.count)))
+    nonce
+}
+
+/// The packet with `message`.
+pub fn Packets.seal(self, message: Bytes) -> Bytes
+    requires message.len() < 1 << 20
+{
+    // Before there are keys, the size counts for the steps too. At least 4 bytes
+    // more make them whole. They are zeros, as each packet has its own nonce, and
+    // needs nothing at random in it.
+    let counted = 1 + message.len() + if self.is_open() { SIZE } else { 0 }
+    let more = 4 + (-counted - 4 & self.step() - 1)
+    let packet = bytes([u8(more)]) + message + bytes(more)
+    let sealed = match self.protection {
+        .None => number(packet.len()) + packet,
+        .ChaCha20(cipher) => cipher.seal(self.number, secret(packet)),
+        .Aes(Gcm { cipher, nonce }) => {
+            let size = number(packet.len())
+            size + cipher.seal(nonce: self.nonce(nonce), extra: size, data: secret(packet))
+        }
+    }
+    self.pass(sealed.len())
+    sealed
+}
+
+/// How many bytes the next packet has in all, which starts with `start`.
+pub fn Packets.expect(self, start: Bytes) -> Result<Int, Str>
+    requires start.len() == SIZE
+    ensures Ok(size) => size > SIZE && size < 40_000
+{
+    let size = match self.protection {
+        .ChaCha20(cipher) => cipher.size(self.number, start),
+        _ => int(start.u32_be(0)),
+    }
+    let counted = size + if self.is_open() { SIZE } else { 0 }
+    if size < 6 || size > MAX_PACKET || counted % self.step() != 0 {
+        return Err("a packet of {size} bytes")
+    }
+    Ok(SIZE + size + if self.is_open() { 0 } else { TAG })
+}
+
+/// The next message, once all of it is in `queue`, out of that.
+pub fn Packets.next(self, queue: Queue) -> Result<Option<Bytes>, Str>
+    ensures Ok(Some(message)) => message.len() > 0
+{
+    if self.expected == 0 && queue.len() >= SIZE { self.expected = self.expect(queue.peek(SIZE))? }
+    let size = self.expected
+    if size == 0 || queue.len() < size { return Ok(None) }
+    self.expected = 0
+    Ok(Some(self.open(queue.take(size))?))
+}
+
+/// The message in the packet `sealed`.
+fn Packets.open(self, sealed: Bytes) -> Result<Bytes, Str>
+    requires sealed.len() > SIZE
+    ensures Ok(message) => message.len() > 0
+{
+    let changed = "a packet was changed on its way"
+    if sealed.len() < SIZE + TAG && !self.is_open() { return Err(changed) }
+    let packet = match self.protection {
+        .None => sealed[SIZE..sealed.len()],
+        .ChaCha20(cipher) => cipher.open(self.number, sealed).ok_or(changed)?.reveal(),
+        .Aes(Gcm { cipher, nonce }) => cipher.open(nonce: self.nonce(nonce), extra: sealed[0..SIZE], sealed: sealed[SIZE..sealed.len()]).ok_or(changed)?.reveal(),
+    }
+    self.pass(sealed.len())
+    // The first byte says how many at the end are no part of the message.
+    let more = if packet.len() > 0 { int(packet[0]) } else { 0 }
+    let end = packet.len() - more
+    if more < 4 || end < 2 { return Err("a packet without a message") }
+    Ok(packet[1..end])
+}

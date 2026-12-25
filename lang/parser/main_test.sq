@@ -1,33 +1,16 @@
 // Tests of main.sq.
+use @/builder_test/small_runtime
 
 test "tokens and trees are sent as numbers" {
     // How many there are; for each its line, its column, its bytes and what
     // it is: a name with its text, an operator, an integer in halves.
     let Encoded { numbers, texts, .. } = Syntax.lex("a+5", 3).map_err(fn(e) { e.message })?
-    assert_eq(numbers, [[4, 3, 1, 0, 1, 6, 0, 3, 2, 1, 2, 0, 3, 3, 2, 3, 1, 5, 0, 3, 4, 3, 3, 8]])
+    assert_eq(numbers, [4, 3, 1, 0, 1, 6, 0, 3, 2, 1, 2, 0, 3, 3, 2, 3, 1, 5, 0, 3, 4, 3, 3, 8])
     assert_eq(texts, ["a"])
     // One statement on line 3 to its end there, not public, a value: the text
     // of a variable.
     let tree = Syntax.parse("a", 3).map_err(fn(e) { e.message })?
-    assert_eq((tree.numbers, tree.texts), ([[1, 3, 1, 3, 0, 0, 3, 1, 7, 0]], ["a"]))
-}
-
-test "a module is written from its parts" {
-    let parts = Parts {
-        sections: [Section { id: 3, count: 0, items: bytes(0) }],
-        print: .Nowhere,
-        funcs: [Func { ty: 5, code: None }],
-        runtime_funcs: 1,
-        imports: [],
-        globals: [],
-        exports: [("run", 0)],
-        declared: [],
-        segments: [],
-        texts: None,
-        names: None,
-    }
-    // Its start, and the section 3 with a function of type 5.
-    assert_eq(Syntax.module(parts)?, [bytes([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 3, 2, 1, 5])])
+    assert_eq((tree.numbers, tree.texts), ([1, 3, 1, 3, 0, 0, 3, 1, 7, 0], ["a"]))
 }
 
 test "what is wrong is sent with its place" {
@@ -46,7 +29,7 @@ test "a program is sent as what it is, and then as its code" {
     let sources = Sources { files: [file], packages: [], library: false }
     let outline = Syntax.outline(sources).map_err(fn(e) { e.message })?
     // It uses interfaces (3), and its file defines x.
-    assert_eq((outline.numbers[0][0], outline.texts), (3, ["a:b", "C", "f", "x"]))
+    assert_eq((outline.numbers[0], outline.texts), (3, ["a:b", "C", "f", "x"]))
     let program = Syntax.program(sources, ["C"], tests: false).map_err(fn(all) { all[0].message })?
     assert_eq(program.texts, ["x", "C", "f"])
     let wrong = Sources { files: [Source { text: "use a:b/C\nuse @/x/y\n", ..file }], packages: [], library: false }
@@ -55,6 +38,8 @@ test "a program is sent as what it is, and then as its code" {
         Err(e) => assert_eq((e.at.line, e.is_syntax), (2, false)),
     }
 }
+
+fn why(e: Refusal) -> Str { e.problems.iter().map(fn(p) { "{p.at.line}:{p.at.col}: {p.message}" }).to_list().join("; ") }
 
 /// A checker that knows a little.
 fn begun() -> Result<Checker, Str> {
@@ -71,12 +56,12 @@ test "checked code is sent with what the checker found out" {
     // file 0, is as `Syntax.parse` sends it, but its expression has a note after its
     // place: it has a type, an integer's, the eighth. It shows an Int, has no todo(),
     // and no method that checks invariants.
-    assert_eq(one.numbers, [[0, 0, 0, 0, 1, 0, 1, 1, 1, 0, 0, 1, 1, 1, 2, 7, 2, 0, 1, 0, 1, 1, 0, 0, 0]])
+    assert_eq(one.numbers, [0, 0, 0, 0, 1, 0, 1, 1, 1, 0, 0, 1, 1, 1, 2, 7, 2, 0, 1, 0, 1, 1, 0, 0, 0])
     assert_eq(one.texts, ["Int"])
     // A call says what it runs, a static function (3), and what it leaves out: one
     // argument, the second, which is a 2.
     let call = checker.code("P.new(3)", 1, None).map_err(why)?
-    let numbers = call.numbers[0]
+    let numbers = call.numbers
     assert_eq((call.texts, numbers[47..59]), (["P", "new", "P.new"], [3, 2, 1, 1, 1, 3, 1, 2, 7, 2, 0, 2]))
     let cases = [
         ("P {{ n: 1 }}.more()", ["P", "n", "more", "P.more", "Int"]),
@@ -103,7 +88,7 @@ test "a program is read, and then checked with its world" {
     let sources = Sources { files: [file], packages: [], library: false }
     let read = fn(tests: Bool) { checker.read(sources, ["C"], tests, "").map_err(fn(all) { all[0].message }) }
     // It has no fakes, and passes nothing on.
-    assert_eq(read(true)?.numbers, [[0, 0, 0]])
+    assert_eq(read(true)?.numbers, [0, 0, 0])
     let param = ImportParam { name: "n", is_named: false, default: None, is_symmetric: false }
     let world = World {
         preamble: "record C {{}}\nfn C.f(n: Int) -> Int {{ await __host(0, 0, n) }}",
@@ -129,4 +114,13 @@ test "a program is read, and then checked with its world" {
         Ok(_) => assert(false, "it is in no package"),
         Err(all) => assert_eq(all.len(), 1),
     }
+}
+
+test "a checked program becomes a module" {
+    let checker = Checker.new()
+    let _ = checker.code("fn twice(n: Int) -> Int {{ n * 2 }}\nlet four = twice(2)", 1, None).map_err(fn(e) { e.problems[0].message })?
+    let proofs = Proofs { proved: [], fitting: [], indexes: [], set_indexes: [], math: [], set_math: [], right: [], kept: [], covered: None }
+    let given = Given { runtime: small_runtime(), consts: Consts { numbers: [u32(0)], texts: [], bytes: [] }, proofs, making: .Program }
+    // What every module starts with.
+    assert_eq(checker.module(given)?.slice(start: 0, end: 8), bytes("\0asm") + bytes([1, 0, 0, 0]))
 }

@@ -353,6 +353,8 @@ pub struct Checker {
     todos: Vec<Pos>,
     /// Whether each import of the world waits.
     pub(crate) host_async: Vec<bool>,
+    /// How many expressions the inputs so far have.
+    notes: u32,
     /// The values of the program's `const`s, once [`crate::comptime::build`]
     /// worked them out.
     pub built: Rc<crate::comptime::Constants>,
@@ -406,6 +408,7 @@ impl Checker {
             before: Rc::default(),
             todos: Vec::new(),
             host_async: Vec::new(),
+            notes: 0,
             built: Rc::default(),
         };
         let prelude = checker.keep(Ok(prelude), &[PRELUDE]);
@@ -465,6 +468,7 @@ impl Checker {
     fn keep(&mut self, result: Result<Encoded, Refusal>, texts: &[&str]) -> Result<Checked, Refusal> {
         let given = result.inspect_err(|refusal| self.todos.clone_from(&refusal.todos))?;
         let mut reader = given.checked(self.facts.clone());
+        reader.notes = self.notes;
         let defined = reader.defined();
         let mut facts = Facts::clone(&self.facts);
         facts.add(defined);
@@ -476,6 +480,7 @@ impl Checker {
         };
         self.todos = reader.places();
         let keepers = reader.list(|reader| reader.text());
+        self.notes = reader.notes;
         drop(reader);
         self.before = std::mem::replace(&mut self.facts, facts);
         Rc::get_mut(&mut self.facts)
@@ -487,6 +492,11 @@ impl Checker {
             def.keeps.set(true);
         }
         Ok(checked)
+    }
+
+    /// The WebAssembly module of the program last checked.
+    pub(crate) fn module(&self, given: &front::wire::Given) -> Result<Vec<u8>, String> {
+        self.part.module(given)
     }
 
     /// Whether the function `name` is pure.

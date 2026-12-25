@@ -1,0 +1,113 @@
+// The functions that a program has, for the code generator: by name, a method's as
+// `Type.name`, those of the prelude, the file and what it uses together.
+use @/boxes/mark_boxes
+use @/define/STREAM
+use @/tree/{Function, Stmt, TraitDef, Type}
+use @/types/Ty
+use @/package/code_only
+use @/started/starts_tasks
+
+pub class Defs {
+    var fns: Map<Str, Function>,
+    /// The prelude's own functions that nothing defines again: those whose meaning the
+    /// compiler knows.
+    var prelude: Set<Str>,
+    /// The methods that a type gets from a trait's default: the type that the impl is for
+    /// (with the impl's type parameters), and how many type parameters the impl has. The
+    /// default's body was checked with `Self` as its first type parameter, and then the
+    /// method's own.
+    var defaults: Map<Str, (Ty, Int)>,
+    /// The methods that check their object's rules as they return: those that the prover did
+    /// not show to keep them.
+    var keepers: Set<Str>,
+    /// Whether the program defines a resource: only then does code keep track of what it
+    /// has to drop later.
+    has_resources: Bool,
+    /// Whether it starts tasks: only then does code that waits have a way to stop there.
+    starts: Bool,
+}
+
+/// Those that `blocks` define, whose last is the program, and whose first is the prelude.
+pub fn Defs.new(blocks: List<List<Stmt>>) -> Defs {
+    let defs = Defs { fns: Map(), prelude: Set(), defaults: Map(), keepers: Set(), has_resources: blocks.iter().any(fn(block) { block.iter().any(makes_resources) }), starts: blocks.iter().any(starts_tasks) }
+    var traits: Map<Str, TraitDef> = Map()
+    for (i, block) in blocks.iter().enumerate() {
+        for stmt in block {
+            match stmt.kind {
+                .Fn(def) => {
+                    let name = def.global_name()
+                    defs.fns[name] = def
+                    if i == 0 {
+                        defs.prelude.insert(name)
+                    } else {
+                        let _ = defs.prelude.remove(name)
+                    }
+                }
+                .Trait(def) => { traits[def.name.means] = def }
+                _ => {}
+            }
+        }
+    }
+    for block in blocks {
+        for stmt in block {
+            let .Impl(def) = stmt.kind else { continue }
+            for method in def.methods {
+                defs.fns[method.global_name()] = method
+            }
+            let Some(known) = traits.get(def.trait_name.means) else { continue }
+            for method in known.methods {
+                let name = "{def.target.means}.{method.def.method_name()}"
+                if method.has_body && !defs.fns.contains_key(name) {
+                    defs.fns[name] = method.def
+                    defs.defaults[name] = (def.target_type(), def.generics.len())
+                }
+            }
+        }
+    }
+    for block in blocks {
+        mark_boxes([], block)
+    }
+    mark_boxes(defs.fns.values().to_list(), [])
+    for def in defs.fns.values() {
+        def.mark_split()
+    }
+    defs
+}
+
+/// Its name in the whole program.
+pub fn Function.global_name(self) -> Str { match self.name { Some(name) => name.means, None => "" } }
+
+/// Whether the statement defines a resource, or a function that takes or gives a Stream. The
+/// prelude's resource is there only for those.
+fn makes_resources(stmt: Stmt) -> Bool {
+    match stmt.kind {
+        .Type(def) => def.body is .Resource(_) && def.name.means != STREAM,
+        .Fn(def) => !names_stream(def.receiver) && (def.params.iter().any(fn(param) { names_stream(param.ty) }) || names_stream(def.ret)),
+        _ => false,
+    }
+}
+
+fn names_stream(ty: Option<Type>) -> Bool { match ty { Some(known) => known.has_stream(), None => false } }
+
+fn Type.has_stream(self) -> Bool {
+    match self {
+        .Named { name, args } => name.means == STREAM || args.iter().any(fn(arg) { arg.has_stream() }),
+        .Fn { params, ret, .. } => params.iter().any(fn(param) { param.has_stream() }) || names_stream(ret),
+        .Tuple(parts) => parts.iter().any(fn(part) { part.has_stream() }),
+        .Lent(inner) => inner.has_stream(),
+    }
+}
+
+test "what blocks define, by name" {
+    let block = fn(source: Str) { code_only(source, line: 1).map_err(fn(e) { e.message }) }
+    let defs = Defs.new([
+        block("fn one() {{ }}\nfn two() {{ }}\ntrait Show {{ fn show(self) -> Str {{ \"\" }}\nfn size(self) -> Int {{ 0 }} }}")?,
+        block("fn two() {{ }}\nrecord Pair<T> {{ x: T }}\nimpl<T> Show for Pair<T> {{ fn size(self) -> Int {{ 1 }} }}")?,
+    ])
+    assert_eq(defs.fns.keys().to_list().sort(), ["Pair.show", "Pair.size", "one", "two"])
+    assert_eq((defs.prelude.contains("one"), defs.prelude.contains("two")), (true, false))
+    assert_eq(defs.defaults.get("Pair.show"), Some((.Named { name: "Pair", args: [.Param(0)] }, 1)))
+    for (source, has) in [("resource File {{ n: Int }}", true), ("resource Stream<T, E> {{ writer: Writer }}\nfn Stream<T, E>.f(self, _s: Stream<T, E>) {{ }}", false), ("fn f(x: Option<Stream<Int, Str>>) {{ }}", true), ("fn f() -> (Int, fn() -> Stream<Int, Str>) {{ }}", true), ("fn f(x: Int) {{ }}", false)] {
+        assert_eq((source, Defs.new([block(source)?]).has_resources), (source, has))
+    }
+}

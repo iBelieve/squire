@@ -1,0 +1,26 @@
+// Tests of mlkem768.sq. Whether secrets are right, crates/crypto-tests tries with
+// the examples of Wycheproof.
+
+test "what is no key" {
+    let random = secret(bytes(32))
+    let public = bytes(MLKEM768_PUBLIC)
+    assert(mlkem768_shared(random, public: public[1..MLKEM768_PUBLIC]) is None, "a byte is missing")
+    // The first number is the prime.
+    var large = bytes(public)
+    large[0] = 0x01
+    large[1] = 0x0d
+    assert(mlkem768_shared(random, public: large) is None, "a number that is not below the prime")
+}
+
+test "a polynomial comes back from its points" {
+    let numbers = (0..SIZE).iter().map(fn(i) { secret(i * 13) }).to_list()
+    let shown = fn(all: List<Secret<Int>>) { all.iter().map(fn(one) { one.reveal() }).to_list() }
+    assert_eq(shown(gathered(spread(numbers))), shown(numbers))
+    assert_eq(shown(unpacked(packed(numbers, 12))), shown(numbers))
+}
+
+test "a secret, whose time shows nothing of it" {
+    let made = mlkem768_shared(random: secret(bytes([7].repeat(32))), public: bytes(MLKEM768_PUBLIC)).ok_or("no key")?
+    assert_eq(made.encrypted[0..8].hex(), "49ac6bd2b0fe2ff6")
+    assert_eq(made.shared.reveal().hex(), "2368729f48b70f73cd9107595f490acdf5c3e314e1fe57dea78da0a99802c999")
+}

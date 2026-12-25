@@ -470,17 +470,30 @@ fn write_pieces(linked: &Linked, out_dir: &Path) -> Result<()> {
     }
     rs.push_str("];\n");
     write_uses(&linked.module, &mut rs)?;
-    for (kind, names) in &linked.names {
-        let _ = writeln!(
-            rs,
-            "\n#[allow(non_upper_case_globals, dead_code)]\npub mod {kind} {{"
-        );
-        for (name, index) in names {
-            let name = name.trim_start_matches('$').replace(['.', '-'], "_");
-            let _ = writeln!(rs, "    pub const {name}: u32 = {index};");
-        }
-        rs.push_str("}\n");
+    rs.push_str(
+        "\n/// How many of each it has.\n#[allow(non_upper_case_globals, dead_code)]\npub mod count {\n",
+    );
+    for (name, count) in linked.names.get("count").into_iter().flatten() {
+        let _ = writeln!(rs, "    pub const {name}: u32 = {count};");
     }
+    rs.push_str("}\n");
+    rs.push_str(
+        "\n/// Its numbers by name, for the code generator (`lang/parser/builder.sq`).\npub mod by_name {\n",
+    );
+    for (kind, konst) in [
+        ("func", "FUNCS"),
+        ("ty", "TYPES"),
+        ("global", "GLOBALS"),
+        ("tag", "TAGS"),
+    ] {
+        let _ = writeln!(rs, "    pub const {konst}: &[(&str, u32)] = &[");
+        for (name, index) in linked.names.get(kind).into_iter().flatten() {
+            let name = name.trim_start_matches('$').replace(['.', '-'], "_");
+            let _ = writeln!(rs, "        ({name:?}, {index}),");
+        }
+        rs.push_str("    ];\n");
+    }
+    rs.push_str("}\n");
     // The runtime's names, for the name section of every program: rt.wat's
     // functions, types and tags (fmt.rs's go unnamed).
     rs.push_str("\n/// The runtime's names, by index, for the name section.\npub mod names {\n");

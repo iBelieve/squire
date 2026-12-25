@@ -1,0 +1,233 @@
+// ML-KEM-768, from its standard (FIPS 203): a shared secret that also a quantum
+// computer cannot find out. It is not made from two keys, as with a curve: who
+// gets a public key picks the secret, and sends it encrypted. Here is that side
+// only.
+//
+// Numbers are modulo the prime 3329, and always below it. Most come 256 at a
+// time, as a polynomial modulo x^256 + 1.
+use sha3/{Sponge, sha3_256, sha3_512}
+
+const PRIME = 3329
+
+/// How many numbers a polynomial has.
+const SIZE = 256
+
+/// How many polynomials are in a key.
+const RANK = 3
+
+/// How many bytes a polynomial takes with 12 bits for a number.
+const WHOLE = 384
+
+/// How many bytes a public key has.
+pub const MLKEM768_PUBLIC = RANK * WHOLE + 32
+
+/// How many bytes an encrypted secret has.
+pub const MLKEM768_ENCRYPTED = RANK * 320 + 128
+
+/// The powers of 17, a 256th root of 1, in the order that `spread` takes them:
+/// the bits of each exponent are those of its place, backwards.
+const ROOTS = [
+    1, 1729, 2580, 3289, 2642, 630, 1897, 848, 1062, 1919, 193, 797, 2786, 3260, 569, 1746,
+    296, 2447, 1339, 1476, 3046, 56, 2240, 1333, 1426, 2094, 535, 2882, 2393, 2879, 1974, 821,
+    289, 331, 3253, 1756, 1197, 2304, 2277, 2055, 650, 1977, 2513, 632, 2865, 33, 1320, 1915,
+    2319, 1435, 807, 452, 1438, 2868, 1534, 2402, 2647, 2617, 1481, 648, 2474, 3110, 1227, 910,
+    17, 2761, 583, 2649, 1637, 723, 2288, 1100, 1409, 2662, 3281, 233, 756, 2156, 3015, 3050,
+    1703, 1651, 2789, 1789, 1847, 952, 1461, 2687, 939, 2308, 2437, 2388, 733, 2337, 268, 641,
+    1584, 2298, 2037, 3220, 375, 2549, 2090, 1645, 1063, 319, 2773, 757, 2099, 561, 2466, 2594,
+    2804, 1092, 403, 1026, 1143, 2150, 2775, 886, 1722, 1212, 1874, 1029, 2110, 2935, 885, 2154,
+]
+
+/// What one side makes for the other's public key.
+pub record Mlkem768 {
+    shared: Secret<Bytes>
+    /// The secret for the holder of the private key.
+    encrypted: Bytes
+} where shared.len() == 32 && encrypted.len() == MLKEM768_ENCRYPTED
+
+/// A secret to share with the holder of the key `public`, made from 32 random
+/// bytes. None if `public` is no key.
+pub fn mlkem768_shared(random: Secret<Bytes>, public: Bytes) -> Option<Mlkem768>
+    requires random.len() == 32
+{
+    if public.len() != MLKEM768_PUBLIC {
+        return None
+    }
+    let known = secret(public)
+    let numbers = (0..RANK).iter().map(fn(i) { unpacked(known[i * WHOLE..(i + 1) * WHOLE]) }).to_list()
+    if numbers.iter().any(fn(all) { all.iter().any(fn(one) { one.reveal() >= PRIME }) }) {
+        return None
+    }
+    let both = sha3_512(random + sha3_256(known))
+    let encrypted = encrypt(numbers, seed: public[RANK * WHOLE..MLKEM768_PUBLIC], data: random, noise: both[32..64])
+    Some(Mlkem768 { shared: both[0..32], encrypted })
+}
+
+/// `data`, 32 bytes, encrypted for the key of `numbers` and `seed`.
+fn encrypt(numbers: List<List<Secret<Int>>>, seed: Bytes, data: Secret<Bytes>, noise: Secret<Bytes>) -> Bytes
+    requires numbers.len() == RANK && numbers.iter().all(fn(all) { all.len() == SIZE }) && data.len() == 32
+    ensures result.len() == MLKEM768_ENCRYPTED
+{
+    let small = fn(i: Int) { small_numbers(noise + bytes([u8(i)])) }
+    let own_key = (0..RANK).iter().map(fn(i) { spread(small(i)) }).to_list()
+    var out = bytes(0)
+    for i in 0..RANK {
+        let row = (0..RANK).iter().map(fn(j) { any_numbers(seed + bytes([u8(i), u8(j)])) }).to_list()
+        let sum = sums(gathered(product(a: row, b: own_key)), small(RANK + i))
+        out.push_bytes(packed(shortened(sum, 10), 10).reveal())
+    }
+    // A bit of the data is 0 or half the prime.
+    let bits = (0..SIZE).iter().map(fn(i) { int(data[i / 8] >> i % 8 & 1).wrapping_mul((PRIME + 1) / 2) }).to_list()
+    let last = sums(sums(gathered(product(a: numbers, b: own_key)), small(2 * RANK)), bits)
+    out + packed(shortened(last, 4), 4).reveal()
+}
+
+/// `x / PRIME`, rounded down. The processor's division would take longer for
+/// some numbers. This is right for all below 2^28.
+fn over_prime(x: Secret<Int>) -> Secret<Int> { x.wrapping_mul((1 << 40) / PRIME + 1) >> 40 }
+
+/// `x` modulo the prime, for an `x` that is not negative and below 2^28.
+fn reduced(x: Secret<Int>) -> Secret<Int> { x.wrapping_sub(over_prime(x).wrapping_mul(PRIME)) }
+
+fn sums(a: List<Secret<Int>>, b: List<Secret<Int>>) -> List<Secret<Int>> symmetric(a, b)
+    requires a.len() == b.len()
+    ensures result.len() == a.len()
+{
+    (0..a.len()).iter().map(fn(i) { reduced(a[i].wrapping_add(b[i])) }).to_list()
+}
+
+/// The polynomial at the points where it is quick to multiply: the standard's
+/// NTT. It leaves 128 pairs, each a polynomial modulo x^2 less a root.
+fn spread(from: List<Secret<Int>>) -> List<Secret<Int>>
+    requires from.len() == SIZE
+    ensures result.len() == SIZE
+{
+    var all = list(from)
+    var root = 0
+    var step = SIZE / 2
+    while step >= 2 {
+        for block in 0..SIZE / (2 * step) {
+            root += 1
+            for i in 2 * step * block..2 * step * block + step {
+                let far = reduced(all[i + step].wrapping_mul(ROOTS[root]))
+                all[i + step] = reduced(all[i].wrapping_add(PRIME).wrapping_sub(far))
+                all[i] = reduced(all[i].wrapping_add(far))
+            }
+        }
+        step /= 2
+    }
+    all
+}
+
+/// What `spread` was given, for what it gave.
+fn gathered(from: List<Secret<Int>>) -> List<Secret<Int>>
+    requires from.len() == SIZE
+    ensures result.len() == SIZE
+{
+    var all = list(from)
+    var root = SIZE / 2
+    var step = 2
+    while step < SIZE {
+        for block in 0..SIZE / (2 * step) {
+            root -= 1
+            for i in 2 * step * block..2 * step * block + step {
+                let near = all[i]
+                all[i] = reduced(near.wrapping_add(all[i + step]))
+                all[i + step] = reduced(all[i + step].wrapping_add(PRIME).wrapping_sub(near).wrapping_mul(ROOTS[root]))
+            }
+        }
+        step *= 2
+    }
+    // Each of the 7 steps made all twice as much: this is 1 / 128.
+    all.iter().map(fn(one) { reduced(one.wrapping_mul(3303)) }).to_list()
+}
+
+/// The sum of the products of the polynomials in `a` and `b`, all as `spread`
+/// gives them.
+fn product(a: List<List<Secret<Int>>>, b: List<List<Secret<Int>>>) -> List<Secret<Int>>
+    requires a.len() == RANK && b.len() == RANK
+    requires a.iter().all(fn(all) { all.len() == SIZE }) && b.iter().all(fn(all) { all.len() == SIZE })
+    ensures result.len() == SIZE
+{
+    var out = [secret(0)].repeat(SIZE)
+    for pair in 0..SIZE / 2 {
+        let root = ROOTS[64 + pair / 2]
+        let square = if pair % 2 == 0 { root } else { PRIME - root }
+        let at = 2 * pair
+        for i in 0..RANK {
+            let (a0, a1, b0, b1) = (a[i][at], a[i][at + 1], b[i][at], b[i][at + 1])
+            // At most 6 products of two numbers come together before `reduced`.
+            out[at] = out[at].wrapping_add(a0.wrapping_mul(b0)).wrapping_add(reduced(a1.wrapping_mul(b1)).wrapping_mul(square))
+            out[at + 1] = out[at + 1].wrapping_add(a0.wrapping_mul(b1)).wrapping_add(a1.wrapping_mul(b0))
+        }
+    }
+    out.iter().map(reduced).to_list()
+}
+
+/// Numbers that `seed` says, which is no secret, each as likely as any other.
+fn any_numbers(seed: Bytes) -> List<Secret<Int>>
+    ensures result.len() == SIZE
+{
+    let source = Sponge.shake128(secret(seed))
+    var found = []
+    while true {
+        let part = source.next().reveal()
+        for i in 0..part.len() / 3 {
+            let three = int(part[3 * i]) | int(part[3 * i + 1]) << 8 | int(part[3 * i + 2]) << 16
+            for one in [three & 4095, three >> 12] {
+                if one < PRIME {
+                    found.push(secret(one))
+                    if found.len() == SIZE { return found }
+                }
+            }
+        }
+    }
+}
+
+/// Numbers from -2 to 2 that `seed` says, those in the middle more often.
+fn small_numbers(seed: Secret<Bytes>) -> List<Secret<Int>>
+    ensures result.len() == SIZE
+{
+    let data = Sponge.shake256(seed).next()
+    let bit = fn(at: Int) { int(data[at / 8] >> at % 8 & 1) }
+    (0..SIZE).iter().map(fn(i) {
+        reduced(bit(4 * i).wrapping_add(bit(4 * i + 1)).wrapping_add(PRIME).wrapping_sub(bit(4 * i + 2)).wrapping_sub(bit(4 * i + 3)))
+    }).to_list()
+}
+
+/// Each number as so many `bits`, which are less exact.
+fn shortened(from: List<Secret<Int>>, bits: Int) -> List<Secret<Int>>
+    requires bits > 0 && bits < 12
+    ensures result.len() == from.len()
+{
+    from.iter().map(fn(one) { over_prime((one << bits).wrapping_add(PRIME / 2)) & (1 << bits) - 1 }).to_list()
+}
+
+/// Numbers of `bits` in as few bytes as they fit in, the lowest bit first.
+fn packed(from: List<Secret<Int>>, bits: Int) -> Secret<Bytes>
+    requires bits > 0 && bits <= 12 && from.len() == SIZE
+    ensures result.len() == SIZE / 8 * bits
+{
+    var out = secret(bytes(SIZE / 8 * bits))
+    var left = secret(0)
+    var count = 0
+    var at = 0
+    for one in from {
+        left |= one << count
+        count += bits
+        while count >= 8 && at < out.len() {
+            out[at] = left.low_u8()
+            left = left >> 8
+            count -= 8
+            at += 1
+        }
+    }
+    out
+}
+
+/// The numbers of 12 bits in `data`.
+fn unpacked(data: Secret<Bytes>) -> List<Secret<Int>>
+    requires data.len() == WHOLE
+    ensures result.len() == SIZE
+{
+    (0..SIZE).iter().map(fn(i) { int(data.u16_le(i * 3 / 2) >> i % 2 * 4 & 4095) }).to_list()
+}

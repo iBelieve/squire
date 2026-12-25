@@ -23,6 +23,9 @@ pub struct At<T> {
 /// What the checker found out about an expression.
 #[derive(Debug, Default)]
 pub struct Note {
+    /// Its place among all those the checker wrote, by which the code generator
+    /// knows it (`lang/parser/compiling.sq`).
+    pub number: u32,
     /// Its type. Inside a generic function it can hold [`Ty::Param`]s.
     pub ty: Option<Ty>,
     /// For a call of a function or a method by name: its type at this call.
@@ -1347,6 +1350,10 @@ pub struct Seen<'a> {
     pub pos: Pos,
     /// An expression's type, if it is checked.
     pub ty: Option<&'a Ty>,
+    /// For a call of a function by name, the type of that at this call.
+    pub callee: Option<&'a Ty>,
+    /// The number of its note, if it is.
+    pub number: Option<u32>,
 }
 
 /// Visit every statement and expression in `block`, and (if `into_fns`)
@@ -1365,6 +1372,8 @@ pub fn walk_stmt<'a>(stmt: &'a Stmt, into_fns: bool, visit: &mut impl FnMut(Node
         Seen {
             pos: stmt.pos,
             ty: None,
+            callee: None,
+            number: None,
         },
     );
     match &stmt.kind {
@@ -1426,6 +1435,8 @@ pub fn walk_expr<'a>(expr: &'a At<Expr>, into_fns: bool, visit: &mut impl FnMut(
         Seen {
             pos: expr.pos,
             ty: expr.known_ty(),
+            callee: expr.callee_ty(),
+            number: expr.note.as_ref().map(|note| note.number),
         },
     );
     let go = |e: &'a At<Expr>, visit: &mut _| walk_expr(e, into_fns, visit);

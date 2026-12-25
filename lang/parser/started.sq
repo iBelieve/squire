@@ -1,0 +1,107 @@
+// `start f(x)`: a task (rt.wat's `$start`) with the function literal that the parser made of
+// the call, and what that is passed. Dropping its `Task` asks it to stop, which the code of
+// functions that can suspend does as they resume (sites.sq).
+use @/compiler/Compiler
+use @/gen/Gen
+use @/ops/{ANY, I32_AND, I32_EQ, I32_EQZ, Op, RETURN, Val}
+use @/sites/{STOPPING, UNWINDING}
+use @/tasks/F
+use @/tree/{Expr, Stmt}
+use @/types/Ty
+use @/walk/any_node
+
+// The fields of rt.wat's `$task`.
+let ASKED = 19
+let IS_STOPPING = 21
+
+/// Whether the code starts tasks anywhere.
+pub fn starts_tasks(body: List<Stmt>) -> Bool { any_node(body, into_functions: true, fn(node) { node is .Expr(Expr { kind: .Start(_), .. }) }) }
+
+/// `start f(x)`, where `call` is the call of a function literal.
+pub fn Gen.start(self, call: Expr) -> Result<Nil, Str> {
+    let .Call { callee, args } = call.runs() else { return Err("start takes a call") }
+    let (kept, run) = self.c.started_work(self.ty(callee))?
+    self.expr(callee)?
+    // The function owns all that it is given.
+    let _ = self.args(args.iter().map(fn(arg) { arg.value }).to_list(), [true].repeat(args.len()))?
+    self.emit_all([.New(kept), .RefFunc(run)])
+    self.run("start")
+    let .Record { ty: task, .. } = self.c.shapes.shape(.Named { name: "Task", args: [self.ty(call)] }) else { return Err("a Task is a record") }
+    // It is not over.
+    self.emit_all([.I32(0), .New(task)])
+    Ok(nil)
+}
+
+/// How the run loop runs (or resumes) a task that calls a function of type `f`, and the struct
+/// that it keeps: that function, then what it is passed.
+fn Compiler.started_work(self, f: Ty) -> Result<(Int, Int), Str> {
+    let .Fn { params, ret, .. } = f else { return Err("only a function can start") }
+    let (closure, code) = self.shapes.fn_types(f)
+    let vals = [Val.Ref(closure)] + params.iter().map(fn(ty) { self.shapes.val(ty) }).to_list()
+    let kept = self.shapes.frame_type(vals)
+    let task = self.m.rt_type("task")
+    let mode = Op.GlobalGet(self.m.rt_global("mode"))
+    let run = self.helper_typed("run work", f, func: self.m.rt_type("task_fn"), [.Ref(task)], fn(gen) {
+        let work = gen.local(.Ref(kept))
+        gen.get_field(local: 0, ty: task, field: F)
+        gen.emit_all([.Cast(kept), .LocalSet(work)])
+        let given = vals.iter().enumerate().map(fn(one) {
+            let (field, val) = one
+            let local = gen.local(val)
+            gen.get_field(local: work, ty: kept, field)
+            gen.emit(.LocalSet(local))
+            local
+        }).to_list()
+        // It is to stop before it starts: only what it was passed drops.
+        gen.emit_all([mode, I32_EQZ])
+        gen.get_field(local: 0, ty: task, field: IS_STOPPING)
+        gen.emit(I32_AND)
+        gen.when_so(fn() {
+            gen.drop_all(given.iter().skip(1).zip(params).filter(fn(one) { self.checker.is_affine(one.1) }).to_list())?
+            gen.done_without()
+            Ok(nil)
+        })?
+        // Resuming, what it was passed is the function's to restore: it goes in again, unused.
+        for local in given {
+            gen.emit(.LocalGet(local))
+        }
+        gen.get_field(local: given[0], ty: closure, field: 0)
+        let val = self.shapes.val(ret)
+        gen.emit(.CallRef(code))
+        let result = gen.stash(val)
+        gen.emit_all([mode, .I32(UNWINDING), I32_EQ])
+        gen.when(fn() { gen.emit(RETURN) })
+        gen.emit_all([mode, .I32(STOPPING), I32_EQ])
+        gen.when(fn() { gen.done_without() })
+        // Nobody wants its result.
+        if self.checker.is_affine(ret) {
+            gen.get_field(local: 0, ty: task, field: ASKED)
+            gen.when_so(fn() {
+                gen.drop_all([(result, ret)])?
+                gen.done_without()
+                Ok(nil)
+            })?
+        }
+        gen.emit(.LocalGet(result))
+        gen.as_any(val)
+        gen.run("work_done")
+        Ok(nil)
+    })?
+    self.m.declare(run)
+    Ok((kept, run))
+}
+
+/// Do `then`, which may not compile, if the i32 on the stack is not 0.
+fn Gen.when_so(self, then: sync fn() -> Result<Nil, Str>) -> Result<Nil, Str> {
+    let _ = self.open(.If(None))
+    then()?
+    self.close()
+    Ok(nil)
+}
+
+/// The task is done, and gave nothing.
+fn Gen.done_without(self) {
+    self.emit(.Null(ANY))
+    self.run("work_done")
+    self.emit(RETURN)
+}

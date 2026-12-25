@@ -1,0 +1,40 @@
+// Tests of printing.sq.
+use @/gen_test/{gen_with, small_gen}
+use @/types/{INT, NEVER, function, width_named}
+
+test "values that the runtime prints" {
+    let gen = small_gen()
+    let c = gen.c
+    let shown = fn(ty: Ty) {
+        gen.code = []
+        gen.display(ty)?
+        Ok(list(gen.code))
+    }
+    assert_eq((shown(.Str), shown(.Char), shown(.Float), shown(INT)), (Ok([]), Ok([.Call(1)]), Ok([.Call(1)]), Ok([.Call(1)])))
+    let names = [Ty.Str, INT, .Float, .Char, .Bool].iter().map(runtime_repr).to_list()
+    assert_eq(names, [Some("debug_str"), Some("int_to_str"), Some("float_to_str"), Some("debug_char"), None])
+    assert_eq(width_named("U64").map(fn(width) { width.to_str() }), Some("u64_to_str"))
+    assert(c.out is None, "nothing needed a buffer")
+}
+
+test "every kind of value prints" {
+    let gen = gen_with("enum Shape {{ Dot, Box(Int), Line {{ from: Int, to: Str }} }}\nrecord Pair {{ shape: Shape, all: (Bool, Range) }}\nclass Open {{ n: Int }}")?
+    let c = gen.c
+    let named = fn(name: Str, args: List<Ty>) { Ty.Named { name, args } }
+    let all = [
+        Ty.Nil, .Bool, .Range, .Bytes, .Writer, .U8x16, .Mask16, function([], ret: .Nil), .List(.Char),
+        named("Pair", []), named("Open", []), named("Map", [.Str, .Float]), named("Set", [INT]),
+    ]
+    for ty in all {
+        let made = c.repr(ty)
+        assert_eq((ty.shown(), made is Ok(_), c.repr(ty) == made), (ty.shown(), true, true))
+    }
+    assert_eq(c.repr(.Iter { item: INT, eff: NEVER }), Err("an Iter cannot print"))
+    assert_eq((gen.field_named(named("Open", []), "m"), gen.field_named(INT, "n")), (Err("Open has no field m"), Err("a Int has no fields")))
+}
+
+test "text stops where it is full" {
+    let gen = small_gen()
+    gen.stop_if([.LocalGet(0)])
+    assert_eq(gen.code, [.LocalGet(0), .If(None), RETURN, .Plain(0x0b)])
+}

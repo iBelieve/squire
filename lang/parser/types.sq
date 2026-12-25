@@ -84,6 +84,12 @@ pub fn Width.name(self) -> Str {
     }
 }
 
+/// The size of an integer type.
+pub fn Ty.width(self) -> Option<Width> { match self { .Integer(width) => Some(width), _ => None } }
+
+/// The built-in function that converts to it: `u8`, or `int`.
+pub fn Width.conversion(self) -> Str { if self is .S64 { "int" } else { "{if self.signed() { "s" } else { "u" }}{self.bits()}" } }
+
 /// Its type's name with "a" or "an" before it: "a U8", "an S8".
 pub fn Width.a_name(self) -> Str { "{if self.signed() { "an" } else { "a" }} {self.name()}" }
 
@@ -231,14 +237,8 @@ pub fn Ty.key(self) -> Option<Str> {
 fn Ty.marker(self) -> Str { match self { .Fn { eff, .. } if eff == NEVER => "sync ", _ => "" } }
 
 /// The type as source text, with `names` for its type parameters.
-pub fn Ty.shown(self, names: List<Str> = []) -> Str { self.written(names, param: "T", writer: "Writer") }
-
-/// Text that only this type has: a program can name a type `T0` or `Writer`.
-pub fn Ty.unique(self) -> Str { self.written([], param: "'", writer: "'writer") }
-
-/// `param` goes before the number of a type parameter that `names` has no name for.
-fn Ty.written(self, names: List<Str>, param: Str, writer: Str) -> Str {
-    let all = fn(types: List<Ty>) { types.iter().map(fn(ty) { ty.written(names, param, writer) }).to_list().join(", ") }
+pub fn Ty.shown(self, names: List<Str> = []) -> Str {
+    let all = fn(types: List<Ty>) { types.iter().map(fn(ty) { ty.shown(names) }).to_list().join(", ") }
     match self {
         .Nil => "Nil",
         .Bool => "Bool",
@@ -250,17 +250,17 @@ fn Ty.written(self, names: List<Str>, param: Str, writer: Str) -> Str {
         .U8x16 => "U8x16",
         .Mask16 => "Mask16",
         .Range => "Range",
-        .Writer => writer,
+        .Writer => "Writer",
         .Started => "Started",
-        .List(item) => "List<{item.written(names, param, writer)}>",
-        .Secret(item) => "Secret<{item.written(names, param, writer)}>",
-        .Iter { item, .. } => "Iter<{item.written(names, param, writer)}>",
-        .Lent(item) => "lent {item.written(names, param, writer)}",
+        .List(item) => "List<{item.shown(names)}>",
+        .Secret(item) => "Secret<{item.shown(names)}>",
+        .Iter { item, .. } => "Iter<{item.shown(names)}>",
+        .Lent(item) => "lent {item.shown(names)}",
         .Tuple(parts) => "({all(parts)})",
-        .Fn { params, ret, .. } => "fn({params.iter().map(fn(ty) { "{ty.marker()}{ty.written(names, param, writer)}" }).to_list().join(", ")}){if ret == .Nil { "" } else { " -> {ret.written(names, param, writer)}" }}",
+        .Fn { params, ret, .. } => "fn({params.iter().map(fn(ty) { "{ty.marker()}{ty.shown(names)}" }).to_list().join(", ")}){if ret == .Nil { "" } else { " -> {ret.shown(names)}" }}",
         .Named { name, args } => if args.len() == 0 { name } else { "{name}<{all(args)}>" },
         .Var(_) => "_",
-        .Param(i) => names.get(i).unwrap_or("{param}{i}"),
+        .Param(i) => names.get(i).unwrap_or("T{i}"),
     }
 }
 
@@ -353,4 +353,8 @@ test "what types hold" {
     assert_eq(of.with_params([.Nil, .Str]).shown(), "fn(Box<Str>) -> (_, Nil)")
     let scheme = Scheme { params: ["T"], bounds: [["Show"]], ty: of, effects: 0 }
     assert_eq((scheme.mentions("Show"), scheme.mentions("Box"), scheme.mentions("T")), (true, true, false))
+}
+
+test "the function that converts to a type" {
+    assert_eq(WIDTHS.iter().map(fn(width) { width.conversion() }).to_list(), ["u8", "u16", "u32", "u64", "s8", "s16", "s32", "int"])
 }

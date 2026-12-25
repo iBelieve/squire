@@ -1,0 +1,232 @@
+// Types as code has them: generated code is a copy for some type arguments, so none of its
+// types has a type parameter, and each function type in it suspends or does not.
+use @/known/{Known}
+use @/own/collection
+use @/tree/ImplDef
+use @/types/{Eff, NEVER, Ty, width_named}
+
+/// Whether it suspends, given whether each effect parameter does.
+pub fn Eff.suspends_with(self, effs: List<Bool>) -> Bool {
+    match self {
+        .Suspends | .Node(_) => true,
+        .Params(params) => params.iter().any(fn(p) { effs.get(p) != Some(false) }),
+    }
+}
+
+/// Whether `concrete` leaves the type as it is, as most are: that makes no new one.
+fn Ty.is_concrete(self) -> Bool {
+    match self {
+        .Param(_) | .Var(_) => false,
+        .List(item) => item.is_concrete(),
+        .Lent(item) => item.is_concrete() && !item.has_lent(),
+        .Tuple(parts) | .Named { args: parts, .. } => all_concrete(parts),
+        .Iter { item, eff } => eff.is_concrete() && item.is_concrete(),
+        .Fn { params, ret, eff } => eff.is_concrete() && all_concrete(params) && ret.is_concrete(),
+        _ => true,
+    }
+}
+
+fn all_concrete(types: List<Ty>) -> Bool {
+    for ty in types {
+        if !ty.is_concrete() {
+            return false
+        }
+    }
+    true
+}
+
+fn Eff.is_concrete(self) -> Bool { match self { .Suspends => true, .Params(params) => params.len() == 0, .Node(_) => false } }
+
+/// The type with each type parameter replaced by its type in `args`, and every unknown left
+/// (a value no code looks at, like an empty list never used) as Nil; and each effect as
+/// whether it suspends, given whether each effect parameter does.
+pub fn Ty.concrete(self, args: List<Ty>, effs: List<Bool> = []) -> Ty {
+    match self {
+        .Param(i) => args.get(i).unwrap_or(Ty.Nil),
+        .Var(_) => .Nil,
+        _ if self.is_concrete() => self,
+        .Lent(item) => lent(item.concrete(args, effs)),
+        _ => self.with(fn(part) { part.concrete(args, effs) }, effect: fn(eff) { if eff.suspends_with(effs) { .Suspends } else { NEVER } }),
+    }
+}
+
+/// The type with every function's effect taken out, and all that says that something is lent:
+/// what it is as data, since a function value is the same whether it suspends or not.
+pub fn Ty.erased(self) -> Ty {
+    match self {
+        .Lent(item) => item.erased(),
+        _ if self.is_simple() => self,
+        _ => self.with(fn(part) { part.erased() }, effect: fn(_) { NEVER }),
+    }
+}
+
+// Values that are a loan have the type `Lent` in code that keeps or drops them: their drop
+// ends a use of each resource in them.
+
+/// `ty`, lent. What is in it is too, so that says it no more.
+pub fn lent(ty: Ty) -> Ty { .Lent(ty.given()) }
+
+/// The type without what it says is lent.
+pub fn Ty.given(self) -> Ty {
+    match self {
+        .Lent(item) => item.given(),
+        _ if !self.has_lent() => self,
+        _ => self.with(fn(part) { part.given() }, effect: fn(eff) { eff }),
+    }
+}
+
+/// The type, if it is lent as a whole, without saying so.
+pub fn Ty.unlent(self) -> Ty { match self { .Lent(item) => item, _ => self } }
+
+/// The type, or what it is a secret of: compiled code holds a secret as that.
+pub fn Ty.open(self) -> Ty { match self { .Secret(of) => of, _ => self } }
+
+/// Whether something in the type is lent.
+pub fn Ty.has_lent(self) -> Bool {
+    match self {
+        .Lent(_) => true,
+        .List(item) | .Iter { item, .. } => item.has_lent(),
+        .Tuple(parts) | .Named { args: parts, .. } => any_lent(parts),
+        .Fn { params, ret, .. } => ret.has_lent() || any_lent(params),
+        _ => false,
+    }
+}
+
+fn any_lent(types: List<Ty>) -> Bool {
+    for ty in types {
+        if ty.has_lent() {
+            return true
+        }
+    }
+    false
+}
+
+/// Which copy of a function it is: its name, type arguments and which of its effect
+/// parameters suspend, and whether it is for calls that are right for all that it asks of them.
+pub record Key { name: Str, args: List<Ty>, effs: List<Bool>, is_right: Bool = false }
+
+/// A copy of a function, as the name section names it: `fib`, `List.map<Int, Str>`.
+pub fn copy_name(name: Str, args: List<Ty>) -> Str {
+    if args.len() == 0 { name } else { "{name}<{args.iter().map(fn(ty) { ty.shown() }).to_list().join(", ")}>" }
+}
+
+/// What code finds out about a function's type parameters and effect parameters from a type
+/// that it has somewhere.
+class Bound { var args: List<Option<Ty>>, var effs: List<Bool> }
+
+/// What the `args` type parameters and `effs` effect parameters of the type `pattern` are
+/// where it is `actual`, which is concrete.
+pub fn Ty.arguments(self, actual: Ty, args: Int, effs: Int) -> (List<Ty>, List<Bool>) {
+    let bound = Bound { args: [None].repeat(args), effs: [false].repeat(effs) }
+    bound.match_types(pattern: self, with: actual)
+    (bound.args.iter().map(fn(ty) { ty.unwrap_or(Ty.Nil) }).to_list(), list(bound.effs))
+}
+
+fn Bound.match_types(self, pattern: Ty, with: Ty) {
+    match (pattern, with) {
+        (.Lent(a), .Lent(b)) => self.match_types(pattern: a, with: b),
+        (.Param(i), _) => {
+            if self.args.get(i) == Some(None) {
+                self.args[i] = Some(with)
+            }
+        }
+        (.Lent(a), _) => self.match_types(pattern: a, with),
+        (_, .Lent(b)) => self.match_types(pattern, with: b),
+        (.List(a), .List(b)) => self.match_types(pattern: a, with: b),
+        (.Iter { item: a, eff }, .Iter { item: b, eff: known }) => {
+            self.match_effects(eff, with: known)
+            self.match_types(pattern: a, with: b)
+        }
+        (.Fn { params: a, ret, eff }, .Fn { params: b, ret: known_ret, eff: known }) => {
+            self.match_effects(eff, with: known)
+            self.match_all(patterns: a, with: b)
+            self.match_types(pattern: ret, with: known_ret)
+        }
+        (.Tuple(a), .Tuple(b)) | (.Named { args: a, .. }, .Named { args: b, .. }) => self.match_all(patterns: a, with: b),
+        _ => {}
+    }
+}
+
+fn Bound.match_all(self, patterns: List<Ty>, with: List<Ty>) {
+    for (a, b) in patterns.iter().zip(with) {
+        self.match_types(pattern: a, with: b)
+    }
+}
+
+fn Bound.match_effects(self, eff: Eff, with: Eff) {
+    let .Params(params) = eff else { return nil }
+    if with.suspends_with([]) {
+        for p in params {
+            if p < self.effs.len() {
+                self.effs[p] = true
+            }
+        }
+    }
+}
+
+// What values of a type hold.
+
+/// Whether a value of type `ty` can have a list in it that another value has too: a list
+/// itself (or Bytes, a Map, a Set), or one in a tuple, a record or an enum's case. Not one
+/// in a class's object, which every name for the object reaches there.
+pub fn Known.has_lists(self, ty: Ty) -> Bool { self.finds(ty, fn(part) { part is .Param(_) || collection(part) is Some(_) }) }
+
+/// Whether a value of type `ty` can hold one of type `part`, however deep, but not in a
+/// list.
+pub fn Known.holds(self, ty: Ty, part: Ty) -> Bool { self.finds(ty, fn(one) { one == part }) }
+
+/// Whether `test` holds for `ty` or a type that a value of it can hold, but for those in a
+/// list or a class's object. A type holds only so many others: the checker refuses one that
+/// holds itself with other type arguments.
+fn Known.finds(self, ty: Ty, test: fn(Ty) -> Bool) -> Bool {
+    var seen: Set<Ty> = Set()
+    var next = [ty]
+    while next.len() > 0 {
+        let one = next.pop()
+        if await test(one) {
+            return true
+        }
+        if one is .List(_) | .Bytes || collection(one) is Some(_) || !(one is .Tuple(_) | .Named { .. }) {
+            continue
+        }
+        if seen.contains(one) {
+            continue
+        }
+        seen.insert(one)
+        next += self.held_by(one)
+    }
+    false
+}
+
+/// The types of what a value of type `ty` holds; none for a class.
+fn Known.held_by(self, ty: Ty) -> List<Ty> {
+    match ty {
+        .Tuple(parts) => parts,
+        .Named { name, args } => match self.types.get(name) {
+            Some(info) if !info.is_class => info.body.types().iter().map(fn(held) { held.with_params(args) }).to_list(),
+            _ => [],
+        },
+        _ => [],
+    }
+}
+
+/// The type that an impl gives a trait.
+pub fn ImplDef.target_type(self) -> Ty {
+    let args = self.args.iter().map(fn(name) {
+        Ty.Param((0..self.generics.len()).iter().find(fn(i) { self.generics[i].name == name }).unwrap_or(0))
+    }).to_list()
+    let name = self.target.means
+    match name {
+        "List" => .List(args[0]),
+        "Nil" => .Nil,
+        "Bool" => .Bool,
+        "Float" => .Float,
+        "Char" => .Char,
+        "Str" => .Str,
+        "Bytes" => .Bytes,
+        "U8x16" => .U8x16,
+        "Mask16" => .Mask16,
+        "Range" => .Range,
+        _ => match width_named(name) { Some(width) => .Integer(width), None => .Named { name, args } },
+    }
+}

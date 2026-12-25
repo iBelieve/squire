@@ -1,0 +1,492 @@
+// Integers: Int and the sized ones (U8 to S32, U64), as i64s.
+//
+// An integer is an i64 holding its value: a U8 200 is 200, an S8 -56 is -56. A U64 holds
+// its bits, so one past the largest Int is negative as an i64, and U64s compare and divide
+// unsigned. Arithmetic on a narrow type is exact in 64 bits, so it overflows when the
+// result does not hold its own value cut to size (`Gen.normalize`). What fails fails with
+// the interpreter's message.
+use @/compiler/Compiler
+use @/gen/Gen
+use @/ops/{I64_ADD, DROP, I32_ADD, I32_AND, I32_EQZ, I32_MUL, I32_OR, I32_SHL, I32_SUB, I64_EQ, I64_GE_S, I64_GE_U, I64_GT_S, I64_GT_U, I64_LT_S, I64_LT_U, I64_NE, I64_SUB, Op, SELECT, UNREACHABLE}
+use @/structs/{EXTEND, EXTEND_U}
+use @/tree/{Integer, Op as Sign}
+use @/types/{Width, function}
+
+let I64_EQZ = Op.Plain(0x50)
+let I64_LE_S = Op.Plain(0x57)
+let I64_LE_U = Op.Plain(0x58)
+
+let I64_MUL = Op.Plain(0x7e)
+let I64_DIV_S = Op.Plain(0x7f)
+let I64_DIV_U = Op.Plain(0x80)
+let I64_REM_S = Op.Plain(0x81)
+let I64_REM_U = Op.Plain(0x82)
+let I64_AND = Op.Plain(0x83)
+let I64_OR = Op.Plain(0x84)
+let I64_XOR = Op.Plain(0x85)
+let I64_SHL = Op.Plain(0x86)
+let I64_SHR_S = Op.Plain(0x87)
+let I64_SHR_U = Op.Plain(0x88)
+let I32_XOR = Op.Plain(0x73)
+let I32_SHR_S = Op.Plain(0x75)
+let I32_SHR_U = Op.Plain(0x76)
+
+/// The i64 that the integer is held as.
+pub fn Integer.held(self) -> Int { (if self.negative { !(self.size - 1) } else { self.size }).signed() }
+
+/// The bits of the width, of a type of under 64 bits.
+fn Width.mask(self) -> Int { (1 << self.bits()) - 1 }
+
+/// Cut the i64 on the stack to the width's bits, as its value: masked for an unsigned type,
+/// sign-extended for a signed one.
+pub fn Gen.normalize(self, width: Width) {
+    match width {
+        .U8 | .U16 | .U32 => self.emit_all([.I64(width.mask()), I64_AND]),
+        .S8 => self.emit(.Plain(0xc2)),
+        .S16 => self.emit(.Plain(0xc3)),
+        .S32 => self.emit(.Plain(0xc4)),
+        .U64 | .S64 => {}
+    }
+}
+
+/// The i32 on the stack, the bits of a 32-bit integer, as its value.
+fn Gen.extend(self, width: Width) { self.emit(if width.signed() { EXTEND } else { EXTEND_U }) }
+
+/// `a op b` (`&`, `|` or `^`) for two integers of the 32-bit type `width`, on the stack as
+/// i32s: leaves the i64. Calculations on 32 bits stay in i32s from one operator to the next
+/// (see `Gen.wrap`). That is what lets Cranelift make a rotation, say, of two shifts and an
+/// `|`.
+pub fn Gen.bits_32(self, op: Sign, width: Width) {
+    self.emit(match op { .BitAnd => I32_AND, .BitOr => I32_OR, _ => I32_XOR })
+    self.extend(width)
+}
+
+/// Fail with `message`, then the integer in the local `value`, then `rest`.
+fn Gen.fail_with(self, message: Str, value: Int, width: Width, rest: Str) {
+    self.text(message)
+    self.emit(.LocalGet(value))
+    self.run(width.to_str())
+    self.run("concat")
+    self.text(rest)
+    self.run("concat")
+    self.run("fail")
+}
+
+/// The instruction for an operator that only gives its result.
+fn Sign.simple(self, is_unsigned: Bool) -> Option<Op> {
+    Some(match self {
+        .Equal => I64_EQ,
+        .NotEqual => I64_NE,
+        .Less => if is_unsigned { I64_LT_U } else { I64_LT_S },
+        .LessOrEqual => if is_unsigned { I64_LE_U } else { I64_LE_S },
+        .Greater => if is_unsigned { I64_GT_U } else { I64_GT_S },
+        .GreaterOrEqual => if is_unsigned { I64_GE_U } else { I64_GE_S },
+        .BitAnd => I64_AND,
+        .BitOr => I64_OR,
+        .BitXor => I64_XOR,
+        _ => return None,
+    })
+}
+
+/// `a op b` for two integers of type `width` (for a shift, `b` is of type `by`): leaves the
+/// result, an i64, or an i32 Bool for a comparison. If it `is_sure`, a shift is by fewer bits
+/// than there are.
+pub fn Gen.integers(self, op: Sign, width: Width, by: Width, is_sure: Bool = false) -> Result<Nil, Str> {
+    if let Some(simple) = op.simple(is_unsigned: width is .U64) {
+        self.emit(simple)
+        return Ok(nil)
+    }
+    if op is .ShiftLeft | .ShiftRight {
+        return self.shift(op, width, by, is_sure)
+    }
+    self.emit(.Call(self.c.arithmetic(op, width)?))
+    Ok(nil)
+}
+
+fn Gen.shift(self, op: Sign, width: Width, by: Width, is_sure: Bool) -> Result<Nil, Str> {
+    // By a number known to be in range, there is nothing to check.
+    if let Some(k) = self.take_constant() {
+        if width.bits() == 32 && k >= 0 && k < 32 {
+            self.wrap()
+            self.emit_all([.I32(k), if op is .ShiftLeft { I32_SHL } else if width.signed() { I32_SHR_S } else { I32_SHR_U }])
+            self.extend(width)
+            return Ok(nil)
+        }
+        self.emit(.I64(k))
+        if k >= 0 && k < width.bits() {
+            self.shift_bits(op, width)
+            return Ok(nil)
+        }
+    }
+    if is_sure {
+        self.shift_bits(op, width)
+    } else {
+        self.emit(.Call(self.c.shifting(op, width, by)?))
+    }
+    Ok(nil)
+}
+
+/// `a op b`, of `+ - * / %`, where the prover found that it cannot fail.
+pub fn Gen.sure_math(self, op: Sign, width: Width) {
+    // Of two numbers, as code put in place of a call can have, it is one: a shift by a number
+    // is far shorter.
+    if op is .Add | .Sub | .Mul {
+        if let Some(b) = self.take_constant() {
+            if let Some(a) = self.take_constant() {
+                self.emit(.I64(match op { .Add => a.wrapping_add(b), .Sub => a.wrapping_sub(b), _ => a.wrapping_mul(b) }))
+                return nil
+            }
+            self.emit(.I64(b))
+        }
+    }
+    self.emit(match op {
+        .Add => I64_ADD,
+        .Sub => I64_SUB,
+        .Mul => I64_MUL,
+        .Div => if width is .U64 { I64_DIV_U } else { I64_DIV_S },
+        _ => if width is .U64 { I64_REM_U } else { I64_REM_S },
+    })
+}
+
+/// Fail as the runtime does for an overflow, if the i32 on the stack is not 0: 0 is one in
+/// `+`, 1 in `-` and 2 in `*`.
+fn Gen.overflows_if(self, which: Int) {
+    self.when(fn() {
+        self.emit(.I32(which))
+        self.run("fail_overflow")
+    })
+}
+
+/// Checked `a op b` on two Ints right here, rather than as a call, where that is short: `+`
+/// and `-` always, and `*`, `/` and `%` when the right operand is `known`. Whether it did
+/// so; if not, it added no code. It fails just as the runtime's functions do.
+pub fn Gen.inline_int(self, op: Sign, known: Option<Int>) -> Bool {
+    match (op, known) {
+        (.Add, _) | (.Sub, _) => {
+            match self.take_constant() {
+                Some(k) => self.add_known(op is .Add, k),
+                None => self.add_ints(op is .Add),
+            }
+            true
+        }
+        // a * k fits exactly when a is within least..=most.
+        (.Mul, Some(k)) if k < -1 || k > 1 => {
+            let (least, most) = if k > 0 { (MIN / k, MAX / k) } else { (MAX / k, MIN / k) }
+            let a = self.scratch_local(.I64, 0)
+            self.emit_all([DROP, .LocalTee(a), .I64(least), I64_SUB, .I64(most.wrapping_sub(least)), I64_GT_U])
+            self.overflows_if(2)
+            self.emit_all([.LocalGet(a), .I64(k), I64_MUL])
+            true
+        }
+        // Not by zero, and (for /) not the least by -1: no check left.
+        (.Rem, Some(k)) if k != 0 => {
+            self.emit(I64_REM_S)
+            true
+        }
+        (.Div, Some(k)) if k != 0 && k != -1 => {
+            self.emit(I64_DIV_S)
+            true
+        }
+        _ => false,
+    }
+}
+
+let MAX = 0x7fff_ffff_ffff_ffff
+let MIN = -MAX - 1
+
+/// `a + k`, or `a - k`, or None if that is no Int.
+fn exact(is_add: Bool, a: Int, k: Int) -> Option<Int> {
+    let out = if is_add { a.wrapping_add(k) } else { a.wrapping_sub(k) }
+    if (out < a) == (is_add == (k < 0)) { Some(out) } else { None }
+}
+
+/// Add `k`, which is not 0, to the Int on the stack, or take it off.
+fn Gen.add_known(self, is_add: Bool, k: Int) {
+    if k == 0 {
+        return nil
+    }
+    // Two numbers, as code put in place of a call can have: one.
+    if let Some(a) = self.take_constant() {
+        let sum = exact(is_add, a: a, k: k)
+        if let Some(n) = sum {
+            self.emit(.I64(n))
+            return nil
+        }
+        self.emit(.I64(a))
+    }
+    let a = self.scratch_local(.I64, 0)
+    let out = self.scratch_local(.I64, 1)
+    self.emit_all([.LocalTee(a), .I64(k), if is_add { I64_ADD } else { I64_SUB }, .LocalTee(out), .LocalGet(a)])
+    // It overflowed if it went the other way.
+    self.emit(if is_add == (k > 0) { I64_LT_S } else { I64_GT_S })
+    self.overflows_if(if is_add { 0 } else { 1 })
+    self.emit(.LocalGet(out))
+}
+
+fn Gen.add_ints(self, is_add: Bool) {
+    // Both operands are on the stack already.
+    let a = self.scratch_local(.I64, 0)
+    let b = self.scratch_local(.I64, 1)
+    let out = self.scratch_local(.I64, 2)
+    self.emit_all([.LocalSet(b), .LocalTee(a), .LocalGet(b), if is_add { I64_ADD } else { I64_SUB }, .LocalSet(out)])
+    // Overflow: for a + b, both operands' signs differ from the sum's; for a - b, the
+    // operands' signs differ and the result's is b's.
+    let (one, other) = if is_add { (b, out) } else { (a, b) }
+    self.emit_all([.LocalGet(a), .LocalGet(out), I64_XOR, .LocalGet(one), .LocalGet(other), I64_XOR, I64_AND, .I64(0), I64_LT_S])
+    self.overflows_if(if is_add { 0 } else { 1 })
+    self.emit(.LocalGet(out))
+}
+
+/// The function doing checked `a op b` (`+ - * / %`) on the width.
+fn Compiler.arithmetic(self, op: Sign, width: Width) -> Result<Int, Str> {
+    let kind = match op {
+        .Add => "add",
+        .Sub => "sub",
+        .Mul => "mul",
+        .Div => "div",
+        .Rem => "rem",
+        _ => return Err("{op.shown()} is for objects, not integers"),
+    }
+    if width is .S64 {
+        return Ok(self.m.rt(kind))
+    }
+    self.helper("int{op.shown()}", .Integer(width), [.I64, .I64], Some(.I64), fn(gen) {
+        let result = gen.local(.I64)
+        gen.sized(op, width, a: 0, b: 1, result, None)
+        Ok(nil)
+    })
+}
+
+/// Fail with "U8 overflow in +" if the i32 on the stack is not 0: through a function of its
+/// own, so the code here stays short.
+fn Gen.overflowed(self, op: Sign, width: Width) {
+    let fail = self.c.helper("overflow{op.shown()}", .Integer(width), [], None, fn(gen) {
+        gen.text("{width.name()} overflow in {op.shown()}")
+        gen.run("fail")
+        Ok(nil)
+    }).expect("it makes no other helper")
+    self.when(fn() { self.emit_all([.Call(fail), UNREACHABLE]) })
+}
+
+/// Checked `a op b` (`+ - * / %`) on two sized integers right here: as `arithmetic`'s
+/// function does, but where the right operand is `known`, only the checks that can fail
+/// (and a power of two divides an unsigned one with a mask or a shift).
+pub fn Gen.inline_sized(self, op: Sign, width: Width, known: Option<Int>) {
+    // Both operands are on the stack already.
+    let a = self.scratch_local(.I64, 0)
+    let b = self.scratch_local(.I64, 1)
+    let result = self.scratch_local(.I64, 2)
+    self.emit_all([.LocalSet(b), .LocalSet(a)])
+    self.sized(op, width, a: a, b: b, result, known)
+}
+
+/// Which power of two these bits are, if they are one.
+fn power_of_two(n: Int) -> Option<Int> {
+    let bits = n.unsigned()
+    (0..64).iter().find(fn(i) { u64(1) << i == bits })
+}
+
+/// Checked `a op b` on the width (not Int's), with these locals: leaves the result.
+fn Gen.sized(self, op: Sign, width: Width, a: Int, b: Int, result: Int, known: Option<Int>) {
+    if op is .Div | .Rem {
+        // By a power of two, an unsigned value divides as bits.
+        if let Some(k) = known {
+            if let (false, Some(power)) = (width.signed(), power_of_two(k)) {
+                self.emit(.LocalGet(a))
+                self.emit_all(if op is .Rem { [.I64(k.wrapping_sub(1)), I64_AND] } else { [.I64(power), I64_SHR_U] })
+                return nil
+            }
+        }
+        if known.unwrap_or(0) == 0 {
+            self.emit_all([.LocalGet(b), I64_EQZ])
+            self.when(fn() { self.run("fail_div0") })
+        }
+    }
+    self.emit_all([.LocalGet(a), .LocalGet(b)])
+    if width is .U64 {
+        self.sized_64(op, a: a, b: b, result)
+    } else {
+        // Exact in 64 bits (a U32 product as unsigned bits), so it overflowed if it is not
+        // its own value cut to size. A remainder never does, nor a quotient unless it is a
+        // signed one by -1.
+        self.emit_all([
+            match op { .Add => I64_ADD, .Sub => I64_SUB, .Mul => I64_MUL, .Div => I64_DIV_S, _ => I64_REM_S },
+            .LocalSet(result),
+        ])
+        let fits = match op {
+            .Rem => true,
+            .Div => !width.signed() || known.unwrap_or(-1) != -1,
+            _ => false,
+        }
+        if !fits {
+            self.emit_all([.LocalGet(result), .LocalGet(result)])
+            self.normalize(width)
+            self.emit(I64_NE)
+            self.overflowed(op, width)
+        }
+    }
+    self.emit(.LocalGet(result))
+}
+
+/// The same for two U64s, which are on the stack too: puts the result in its local.
+fn Gen.sized_64(self, op: Sign, a: Int, b: Int, result: Int) {
+    match op {
+        // Overflow: the sum is smaller than a.
+        .Add => {
+            self.emit_all([I64_ADD, .LocalTee(result), .LocalGet(a), I64_LT_U])
+            self.overflowed(op, .U64)
+        }
+        .Sub => {
+            self.emit(I64_LT_U)
+            self.overflowed(op, .U64)
+            self.emit_all([.LocalGet(a), .LocalGet(b), I64_SUB, .LocalSet(result)])
+        }
+        // Overflow: a is not 0 and the product over a is not b.
+        .Mul => {
+            self.emit_all([I64_MUL, .LocalSet(result), .LocalGet(a), I64_EQZ, I32_EQZ])
+            self.when(fn() {
+                self.emit_all([.LocalGet(result), .LocalGet(a), I64_DIV_U, .LocalGet(b), I64_NE])
+                self.overflowed(op, .U64)
+            })
+        }
+        .Div => self.emit_all([I64_DIV_U, .LocalSet(result)]),
+        _ => self.emit_all([I64_REM_U, .LocalSet(result)]),
+    }
+}
+
+/// The function doing `a << b` or `a >> b` on the width, by an integer of type `by`: a
+/// shift by as many bits as it has or more fails.
+fn Compiler.shifting(self, op: Sign, width: Width, by: Width) -> Result<Int, Str> {
+    self.helper("int{op.shown()}", function([.Integer(width), .Integer(by)], ret: .Nil), [.I64, .I64], Some(.I64), fn(gen) {
+        // A negative b is a huge one, unsigned.
+        gen.emit_all([.LocalGet(1), .I64(width.bits()), I64_GE_U])
+        gen.when(fn() { gen.fail_with("cannot shift {width.a_name()} by ", value: 1, by, rest: ": it has {width.bits()} bits") })
+        gen.emit_all([.LocalGet(0), .LocalGet(1)])
+        gen.shift_bits(op, width)
+        Ok(nil)
+    })
+}
+
+/// Shift by fewer bits than the width has.
+fn Gen.shift_bits(self, op: Sign, width: Width) {
+    if op is .ShiftLeft {
+        self.emit(I64_SHL)
+        self.normalize(width)
+    } else {
+        // A signed value is sign-extended: the sign fills in.
+        self.emit(if width.signed() { I64_SHR_S } else { I64_SHR_U })
+    }
+}
+
+/// `-a`, only on signed types. If it `is_sure`, that fits.
+pub fn Gen.negate(self, width: Width, is_sure: Bool = false) -> Result<Nil, Str> {
+    if is_sure {
+        self.emit_all([.I64(-1), I64_MUL])
+        return Ok(nil)
+    }
+    if width is .S64 {
+        self.run("neg")
+        return Ok(nil)
+    }
+    // 0 - a, which fails as "S8 overflow in -", as the interpreter's -a.
+    let a = self.stash(.I64)
+    self.emit_all([.I64(0), .LocalGet(a), .Call(self.c.arithmetic(.Sub, width)?)])
+    Ok(nil)
+}
+
+/// `!a` on an integer: every bit flipped.
+pub fn Gen.flip_bits(self, width: Width) {
+    if width.bits() == 32 {
+        self.wrap()
+        self.emit_all([.I32(-1), I32_XOR])
+        self.extend(width)
+    } else {
+        self.emit_all([.I64(-1), I64_XOR])
+        self.normalize(width)
+    }
+}
+
+/// `a.abs()`.
+pub fn Gen.absolute(self, width: Width) -> Result<Nil, Str> {
+    if width is .S64 {
+        self.run("abs")
+    } else if width.signed() {
+        let func = self.c.helper("abs", .Integer(width), [.I64], Some(.I64), fn(gen) {
+            gen.emit_all([.LocalGet(0), .I64(width.min().held()), I64_EQ])
+            gen.when(fn() {
+                gen.text("abs: {width.name()} overflow")
+                gen.run("fail")
+            })
+            gen.emit_all([.I64(0), .LocalGet(0), I64_SUB, .LocalGet(0), .LocalGet(0), .I64(0), I64_LT_S, SELECT])
+            Ok(nil)
+        })?
+        self.emit(.Call(func))
+    }
+    Ok(nil)
+}
+
+/// Make the integer of type `from` on the stack one of type `to`, failing as the built-in
+/// `who` does if it does not fit ("u8: 300 does not fit in a U8 (0 to 255)").
+pub fn Gen.convert(self, from: Width, to: Width, who: Str) -> Result<Nil, Str> {
+    // Every value fits: the i64 stays as it is.
+    if to.fits(from.min()) && to.fits(from.max()) {
+        return Ok(nil)
+    }
+    // A constant that fits is one of the new type.
+    if let Some(n) = self.take_constant() {
+        self.emit(.I64(n))
+        let negative = n < 0 && from != Width.U64
+        if to.fits(Integer { negative, size: if negative { u64(0).wrapping_sub(n.unsigned()) } else { n.unsigned() } }) {
+            return Ok(nil)
+        }
+    }
+    let fail = self.c.helper(who, function([.Integer(from)], ret: .Integer(to)), [.I64], None, fn(gen) {
+        gen.fail_with("{who}: ", value: 0, from, rest: " does not fit in {to.a_name()} ({to.min().shown()} to {to.max().shown()})")
+        Ok(nil)
+    })?
+    let x = self.scratch_local(.I64, 0)
+    self.emit_all([.LocalSet(x), .LocalGet(x)])
+    if to.bits() == 64 {
+        // Between Int and U64, or to a U64 from a signed one: what is negative as an i64
+        // does not fit.
+        self.emit_all([.I64(0), I64_LT_S])
+    } else if from is .U64 && to.signed() {
+        // A U64 past the largest Int, negative as an i64, does not fit, though cutting it to
+        // a signed size could keep it.
+        self.emit_all([.I64(to.max().held()), I64_GT_U])
+    } else {
+        // It fits if cutting it to size keeps it.
+        self.emit(.LocalGet(x))
+        self.normalize(to)
+        self.emit(I64_NE)
+    }
+    self.when(fn() { self.emit_all([.LocalGet(x), .Call(fail), UNREACHABLE]) })
+    self.emit(.LocalGet(x))
+    Ok(nil)
+}
+
+/// `a.wrapping_add(b)` and the like: `op` on the i64s, cut to size.
+pub fn Gen.wrapping(self, op: Sign, width: Width) {
+    if width.bits() == 32 {
+        // The right operand is an i32 now; the left is under it.
+        let b = self.scratch_local(.I32, 0)
+        self.wrap()
+        self.emit(.LocalSet(b))
+        self.wrap()
+        self.emit_all([.LocalGet(b), match op { .Add => I32_ADD, .Sub => I32_SUB, _ => I32_MUL }])
+        self.extend(width)
+    } else {
+        self.emit(match op { .Add => I64_ADD, .Sub => I64_SUB, _ => I64_MUL })
+        self.normalize(width)
+    }
+}
+
+/// `x.hex()`: an Int's bits in hex (two's complement), a sized integer's with all its
+/// digits.
+pub fn Gen.hex(self, width: Width) {
+    match width {
+        .S64 => self.emit(.I32(0)),
+        _ => self.emit_all([.I64(if width.bits() == 64 { -1 } else { width.mask() }), I64_AND, .I32(width.bits() / 4)]),
+    }
+    self.run("hex_str")
+}

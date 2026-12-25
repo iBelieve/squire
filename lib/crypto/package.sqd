@@ -3,4 +3,5 @@ package: "squire:crypto@0.1.0"
 
 library der { path: "../der" }
 library sha256 { path: "../sha256" }
+library sha3 { path: "../sha3" }
 library sha512 { path: "../sha512" }

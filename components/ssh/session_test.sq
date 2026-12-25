@@ -1,0 +1,177 @@
+// Tests of session.sq, with a client.
+use @/client_test/{Client, HOST, USER, toy_config, toy_crypto}
+use @/crypto/HASH
+use @/exchange/Way
+use @/kinds/{DATA, OPEN, OPEN_CONFIRMATION, REQUEST, SUCCESS, WINDOW_ADJUST}
+use @/packets/Cipher
+
+/// What a client gets that breaks the rules.
+fn goodbye(why: Str, code: Int) -> Bytes { message(DISCONNECT, number(code) + text(why) + text("")) }
+
+/// Open a channel and have it run `line`: its number is 0.
+fn run(client: Client, line: Str) -> Result<Nil, Str> {
+    client.say(OPEN, text("session") + number(7) + number(1000) + number(100))?
+    assert_eq(client.heard()?[0..9], message(OPEN_CONFIRMATION, number(7) + number(0)))
+    client.say(REQUEST, number(0) + text("exec") + bool(true) + text(line))?
+    assert_eq(client.heard()?, message(SUCCESS, number(7)))
+    Ok(nil)
+}
+
+test "each way to exchange keys, and each cipher" {
+    for (way, cipher) in [(Way.Curve, Cipher.Aes128Gcm), (Way.Both, Cipher.ChaCha20Poly1305)] {
+        let client = Client.logged_in(way, cipher)?
+        assert_eq(client.session.user, Some("me@laptop"))
+        run(client, line: "ls")?
+        assert_eq(client.session.channels.take_requests(), [(0, .Command { line: "ls", has_terminal: false })])
+        client.session.channels.show(0, bytes("hello"))
+        assert(client.session.has_outgoing(), "it has something to show")
+        assert_eq(client.heard()?, message(DATA, number(7) + text("hello")))
+        assert_eq(client.next()?, None)
+        assert(!client.session.has_outgoing(), "that was all")
+    }
+}
+
+test "a cipher with longer keys" {
+    let client = Client()
+    client.exchange(.Curve, .Aes256Gcm)?
+    client.say(EXTENSIONS, number(0))?
+    assert_eq(client.next()?, None)
+}
+
+/// Offer a key that may not log in, or none.
+fn offer_other(client: Client) -> Result<Nil, Str> { client.log_in(key: HOST, is_signed: true) }
+
+test "only who has the key logs in" {
+    let client = Client()
+    client.exchange(.Curve, .ChaCha20Poly1305)?
+    let refusal = message(REFUSED, names(["publickey"]) + bool(false))
+    let start = text("me") + text("ssh-connection")
+    client.say(LOG_IN, start + text("none"))?
+    assert_eq(client.heard()?, refusal)
+    client.say(LOG_IN, start + text("password") + bool(false) + text("secret"))?
+    assert_eq(client.heard()?, refusal)
+    offer_other(client)?
+    assert_eq(client.heard()?, refusal)
+    // The right key, but signed with another.
+    client.id = Some(bytes(HASH))
+    client.log_in(key: USER, is_signed: true)?
+    assert_eq(client.heard()?, refusal)
+    assert_eq(client.session.user, None)
+    assert_eq(client.say(LOG_IN, text("me") + text("ssh-other")), Err("it wants the service ssh-other, which is not there"))
+}
+
+test "there is an end to keys to try" {
+    let client = Client()
+    client.exchange(.Curve, .ChaCha20Poly1305)?
+    for _ in 0..MAX_REFUSED {
+        offer_other(client)?
+        let _ = client.heard()?
+    }
+    let why = "it offered too many keys"
+    assert_eq(offer_other(client), Err(why))
+    assert_eq(client.heard()?, goodbye(why, NO_MORE_KEYS))
+    assert(client.session.is_over && client.session.is_closed(0), "it is over")
+    // Nothing more is heard or said.
+    offer_other(client)?
+    assert_eq(client.next()?, None)
+}
+
+test "nothing goes before the keys and the login" {
+    let early = Client()
+    let why = "a message of kind 5 before the keys were exchanged"
+    assert_eq(early.say(SERVICE_REQUEST, text("ssh-userauth")), Err(why))
+    // The server's offer comes first.
+    let _ = early.heard()?
+    assert_eq(early.heard()?, goodbye(why, PROTOCOL_ERROR))
+    assert_eq(Client().say(SHARE, data(bytes(KEY))), Err("keys without an offer"))
+    assert_eq(Client().say(NEW_KEYS, bytes(0)), Err("new keys without an exchange"))
+
+    let client = Client()
+    client.exchange(.Curve, .ChaCha20Poly1305)?
+    assert_eq(client.say(OPEN, bytes(0)), Err("a message of kind 90 before it logged in"))
+}
+
+test "a strict client's exchange has nothing before it or in it" {
+    let before = Client()
+    before.say(IGNORE, text("x"))?
+    let why = match before.exchange(.Curve, .ChaCha20Poly1305) { Ok(_) => "", Err(why) => why }
+    assert_eq(why, "a message before the exchange of keys")
+    let within = Client()
+    let _ = within.begin_exchange(.Curve, .ChaCha20Poly1305)?
+    assert_eq(within.say(IGNORE, text("x")), Err("a message of kind 2 before the keys were exchanged"))
+    let twice = Client()
+    let _ = twice.begin_exchange(.Curve, .ChaCha20Poly1305)?
+    assert_eq(twice.begin_exchange(.Curve, .ChaCha20Poly1305), Err("an offer of keys in an exchange of keys"))
+}
+
+test "a wrong guess is passed over" {
+    let client = Client()
+    let ours = client.begin_exchange(.Curve, .ChaCha20Poly1305, guesses: true)?
+    client.say(SHARE, data(bytes("a guess")))?
+    client.finish_exchange(.Curve, .ChaCha20Poly1305, ours, theirs: client.heard()?)?
+    client.say(SERVICE_REQUEST, text("ssh-userauth"))?
+    assert_eq(client.heard()?, message(SERVICE_ACCEPT, text("ssh-userauth")))
+}
+
+test "a bad key" {
+    let client = Client()
+    let _ = client.begin_exchange(.Curve, .ChaCha20Poly1305)?
+    assert_eq(client.say(SHARE, data(bytes(KEY))), Err("the client sent a bad key"))
+    let other = Client()
+    let _ = other.begin_exchange(.Both, .ChaCha20Poly1305)?
+    assert_eq(other.say(SHARE, data(bytes([1].repeat(KEY)))), Err("the client sent a bad key"))
+}
+
+test "either side changes keys, also while a command shows something" {
+    let client = Client.logged_in()?
+    client.exchange(.Curve, .Aes128Gcm)?
+    run(client, line: "ls")?
+    client.session.channels.show(0, bytes("one"))
+    // These keys have protected enough.
+    client.session.sender.most = 1
+    let theirs = client.heard()?
+    assert_eq(theirs[0], u8(OFFER))
+    assert_eq(client.next()?, None)
+    client.say(WINDOW_ADJUST, number(0) + number(5))?
+    let ours = client.begin_exchange(.Curve, .ChaCha20Poly1305)?
+    assert_eq(client.next()?, None)
+    client.finish_exchange(.Curve, .ChaCha20Poly1305, ours, theirs)?
+    assert_eq(client.heard()?, message(DATA, number(7) + text("one")))
+}
+
+test "messages that need no answer, and one that nobody knows" {
+    let client = Client.logged_in()?
+    for kind in [IGNORE, DEBUG, UNIMPLEMENTED, EXTENSIONS, LOG_IN] { client.say(kind, bytes(0))? }
+    assert_eq(client.next()?, None)
+    client.say(200, bytes(0))?
+    let answer = client.heard()?
+    assert_eq((answer[0], answer.u32_be(1) + 1), (u8(UNIMPLEMENTED), u32(client.sender.number)))
+    client.say(DISCONNECT, number(11) + text("bye") + text(""))?
+    assert(client.session.is_over, "the client left")
+    assert_eq(client.next()?, None)
+}
+
+test "what does not speak SSH" {
+    let why = fn(first: Str) {
+        let session = Session(toy_config(), toy_crypto())
+        let result = session.take_in(bytes(first))
+        // It is only told who this is.
+        assert_eq(session.take_outgoing().len(), VERSION.byte_len() + 2)
+        match result { Ok(_) => "", Err(why) => why }
+    }
+    assert_eq(why("GET / HTTP/1.1\r\n"), "it does not speak SSH 2")
+    assert_eq(why("SSH-1.5-Old\n"), "it does not speak SSH 2")
+    assert_eq(why("x".repeat(MAX_VERSION)), "it does not speak SSH")
+    assert_eq(why("SSH-2.0-"), "")
+}
+
+test "a client that takes no answers has to wait" {
+    let client = Client.logged_in()?
+    assert(!client.session.is_full(), "nothing waits")
+    client.say(80, text("keepalive@openssh.com") + bool(true))?
+    assert(client.session.is_full(), "an answer waits")
+    assert_eq(client.heard()?, message(82, bytes(0)))
+    assert(!client.session.is_full(), "it was sent")
+    client.session.end()
+    assert(!client.session.is_full(), "nobody waits for a client that is gone")
+}

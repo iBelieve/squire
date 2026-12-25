@@ -1,0 +1,116 @@
+// Items of lists that change where they are, as in `xs[0][i].push(1)`: each list on the way
+// to one gets items of its own first, if it shares them.
+use @/gen/Gen
+use @/own/map_types
+use @/tree/Expr
+use @/types/Ty
+
+/// A step on the way to an item that changes where it is: the locals of the list (or Map)
+/// that it goes into, a `ty`, and of the index there.
+pub record Step { list: Int, index: Int, ty: Ty }
+
+/// If this is the item of a list that is to change where it is, as `xs[0][i]` in
+/// `xs[0][i].push(1)`: the indexes after `xs`.
+pub fn Expr.steps(self) -> Option<List<Expr>> {
+    var indexes: List<Expr> = []
+    var at = self
+    while let .Index { base, index } = at.runs() {
+        if !base.note.item_changes {
+            break
+        }
+        indexes.push(index)
+        at = base
+    }
+    if indexes.len() == 0 { None } else { Some(indexes.reverse()) }
+}
+
+/// Whether working this out only reads: no code of the program runs, and no list gets a
+/// second name.
+fn Expr.only_reads(self) -> Bool {
+    self.note.share == .No && match self.runs() {
+        .Nil | .Bool(_) | .Int(_) | .Float(_) | .Char(_) | .Str(_) | .Var(_) | .Argument(_) | .Case(_) => true,
+        .Binary { op: .And | .Or | .To, .. } => false,
+        .Binary { left: a, right: b, .. } | .Index { base: a, index: b } => a.only_reads() && b.only_reads(),
+        .Field { base, .. } => base.only_reads(),
+        _ => false,
+    }
+}
+
+/// Whether a list on the way to an item that changes, which `indexes` lead to, may get a
+/// second name after its items became its own: as an index is worked out, or one of `args`.
+/// Then code finds the item once more, by the same indexes, just before the change.
+pub fn shares_late(indexes: List<Expr>, args: List<Expr>) -> Bool { !(indexes + args).iter().all(fn(expr) { expr.only_reads() }) }
+
+/// Whether this, one of `args`, is an item that changes, on such a way.
+pub fn Expr.changes_late(self, args: List<Expr>) -> Bool { match self.steps() { Some(indexes) => shares_late(indexes, args), None => false } }
+
+/// Push the item `expr` of a list, which is to change where it is. Gives the lists on the
+/// way, the outermost first.
+pub fn Gen.steps_to(self, expr: Expr) -> Result<List<Step>, Str> {
+    let .Index { base, index } = expr.runs() else { return Err("not an item") }
+    let ty = self.ty(base)
+    let val = self.val(self.ty(expr))
+    let sites = self.can_suspend() && self.has_sites(expr)
+    var steps: List<Step> = []
+    let step = Step { list: self.local(self.val(ty)), index: self.local(self.val(self.ty(index))), ty }
+    self.resumable(sites, Some(val), fn() {
+        if base.steps() is Some(_) {
+            steps = self.steps_to(base)?
+            self.keep_calling(ty, self.c.own_items(ty)?)
+        } else {
+            self.expr(base)?
+        }
+        self.emit(.LocalSet(step.list))
+        self.expr(index)?
+        self.emit(.LocalSet(step.index))
+        self.item_at(step, is_sure: expr.note.has_index)
+    })?
+    steps.push(step)
+    Ok(steps)
+}
+
+/// Push the item that `steps` lead to, now that all that the change needs is worked out: that
+/// may have given a list on the way a second name, which is to keep its items as they are.
+pub fn Gen.again(self, steps: List<Step>) -> Result<Nil, Str> {
+    for (n, step) in steps.iter().enumerate() {
+        if n > 0 {
+            self.emit(.LocalSet(step.list))
+        }
+        if let Some(copy) = self.c.own_items(step.ty)? {
+            self.emit_all([.LocalGet(step.list), .Call(copy)])
+        }
+        // The list may be shorter than when it was found.
+        self.item_at(step, is_sure: false)?
+    }
+    Ok(nil)
+}
+
+/// If it `is_sure`, the index is in the list.
+fn Gen.item_at(self, step: Step, is_sure: Bool) -> Result<Nil, Str> {
+    if !is_sure && step.ty is .List(_) {
+        let (list_ty, _, _) = self.c.list_parts(step.ty)?
+        self.check_index(ty: list_ty, at: step.list, i: step.index)
+    }
+    self.item(step.ty, at: step.list, i: step.index)
+}
+
+/// Push item `i` of the list, Bytes or Map in the local `at`. For a list or Bytes,
+/// `i` is known to be in it.
+pub fn Gen.item(self, ty: Ty, at: Int, i: Int) -> Result<Nil, Str> {
+    if map_types(ty) is Some(_) {
+        self.emit_all([.LocalGet(at), .LocalGet(i), .Call(self.c.map_method("Map.at", ty)?)])
+        return Ok(nil)
+    }
+    let array = self.items_at(ty, at, i)?
+    self.array_get(array, match ty { .List(held) => held, _ => Ty.Integer(.U8) })
+    Ok(nil)
+}
+
+/// Call `func`, if there is one, with the value of type `ty` on the stack, and leave that
+/// there.
+pub fn Gen.keep_calling(self, ty: Ty, func: Option<Int>) {
+    if let Some(given) = func {
+        let value = self.local(self.val(ty))
+        self.emit_all([.LocalTee(value), .Call(given), .LocalGet(value)])
+    }
+}

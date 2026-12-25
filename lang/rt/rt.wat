@@ -42,7 +42,7 @@
   (type $drop_fn (func (param anyref)))
   (type $owed (struct (field $value anyref) (field $drop (ref $drop_fn))))
   (type $owed_list (array (mut (ref null $owed))))
-  ;; Tasks (see `src/compile/suspend.rs`): the program, and each call
+  ;; Tasks (see `../parser/tasks.sq`): the program, and each call
   ;; `at_once` starts. Each keeps the frames of its functions while it is
   ;; suspended, the last saved (the outermost) on top.
   (type $frames (array (mut anyref)))
@@ -124,7 +124,7 @@
     ;; How many tasks that `start` started are not done: another call may ask
     ;; one of them to stop.
     (field $works (mut i32))))
-  ;; What writes a Stream (`src/compile/stream.rs`): how to run its code,
+  ;; What writes a Stream (`../parser/streams.sq`): how to run its code,
   ;; until it is done, and what that was passed.
   (type $writer (struct
     (field $run (mut funcref))
@@ -184,7 +184,7 @@
   ;; A run-time error, and its message.
   (tag $fail (param (ref null $bytes)))
 
-  ;; What the program owes a drop to later (`src/compile/helpers.rs`,
+  ;; What the program owes a drop to later (`../parser/dropping.sq`,
   ;; `Owed`): each list and its length. Fields a call replaced (the running
   ;; task's: each task keeps its own), what globals held before, with
   ;; fields replaced while other calls wait, and what a drop has left to
@@ -373,7 +373,7 @@
         (br $next)))
     (struct.new $list_str (local.get $len) (local.get $items) (i32.const 0)))
 
-;; The canonical ABI, for a file's world (`src/compile/wit.rs`): what its
+;; The canonical ABI, for a file's world (`../parser/crossing.sq`): what its
   ;; glue copies between GC values and linear memory. Nothing a program
   ;; keeps lives there: what the glue makes for a call is a region, freed
   ;; when the call is over, and what the host hands over (allocated with
@@ -2532,7 +2532,7 @@
   ;; its calls to the host is done.
 
   ;; The component model's functions for this: stand-ins, which
-  ;; `src/compile/link.rs` makes imports in a file with async functions
+  ;; `../parser/module.sq` makes imports in a file with async functions
   ;; (no other calls them).
   (func $waitable_set_new (result i32) (unreachable))
   (func $waitable_set_poll (param i32 i32) (result i32) (unreachable))
@@ -2598,34 +2598,43 @@
     (local $c (ref null $call))
     (local.set $c (array.get $open_calls (global.get $open_calls) (call $context_get)))
     (global.set $call (local.get $c))
-    ;; It did not wait: maybe a call is done all the same.
-    (if (i32.eqz (local.get $event))
-      (then (if (i32.or (struct.get $call $under_way (local.get $c)) (struct.get $call $bell (local.get $c)))
+    (if (local.get $event)
+      (then (call $heard (local.get $event) (local.get $handle) (local.get $state))))
+    ;; Hear all else that is done, not just the first of it: that could be done
+    ;; again by the next turn, and the rest would never be heard.
+    (loop $each
+      (if (i32.or (struct.get $call $under_way (local.get $c)) (struct.get $call $bell (local.get $c)))
         (then
           (local.set $event
             (call $waitable_set_poll (struct.get $call $set (local.get $c)) (global.get $event)))
-          (local.set $handle (i32.load (global.get $event)))
-          (local.set $state (i32.load offset=4 (global.get $event)))))))
-    ;; A subtask returned (its other events say that it started).
-    (if (i32.and (i32.eq (local.get $event) (i32.const 1)) (i32.eq (local.get $state) (i32.const 2)))
-      (then
-        (call $subtask_drop (local.get $handle))
-        (call $answered (local.get $handle))))
-    (if (i32.and (i32.ge_u (local.get $event) (i32.const 2))
-          (i32.eq (local.get $handle) (struct.get $call $bell (local.get $c))))
-      (then
-        (call $take_bell)
-        (local.set $event (i32.const 0))))
-    (if (i32.ge_u (local.get $event) (i32.const 2))
-      (then
-        (call $waitable_join (local.get $handle) (i32.const 0))
-        (struct.set $task $copied (array.get $tasks (global.get $callers) (local.get $handle))
-          (local.get $state))
-        (call $answered (local.get $handle))))
+          (if (local.get $event)
+            (then
+              (call $heard (local.get $event) (i32.load (global.get $event))
+                (i32.load offset=4 (global.get $event)))
+              (br $each))))))
     ;; Other calls may have run.
     (call $look_again)
     (call $enqueue (struct.get $call $turn (local.get $c)))
     (call $turn_over (call $go_on)))
+
+  ;; The running call hears of an event, as $resume has it.
+  (func $heard (param $event i32) (param $handle i32) (param $state i32)
+    ;; A subtask returned (its other events say that it started).
+    (if (i32.eq (local.get $event) (i32.const 1))
+      (then
+        (if (i32.eq (local.get $state) (i32.const 2))
+          (then
+            (call $subtask_drop (local.get $handle))
+            (call $answered (local.get $handle))))
+        (return)))
+    (if (i32.eq (local.get $handle) (struct.get $call $bell (global.get $call)))
+      (then
+        (call $take_bell)
+        (return)))
+    (call $waitable_join (local.get $handle) (i32.const 0))
+    (struct.set $task $copied (array.get $tasks (global.get $callers) (local.get $handle))
+      (local.get $state))
+    (call $answered (local.get $handle)))
 
   ;; What a task of the running call waits for with `handle` is done.
   (func $answered (param $handle i32)
@@ -2733,7 +2742,7 @@
     (global.set $mode (i32.const 1)))
 
   ;; Reading and writing the component model's streams
-  ;; (`src/compile/wit_stream.rs`). How the last read or write went: how many
+  ;; (`../parser/crossing_streams.sq`). How the last read or write went: how many
   ;; bytes it copied, above 4 bits that are not 0 if the other end is gone.
   (global $copied (mut i32) (i32.const 0))
 

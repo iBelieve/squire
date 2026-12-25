@@ -1,0 +1,43 @@
+// Tests of sharing.sq.
+use @/gen_test/small_gen
+use @/known/{Body, TypeInfo}
+use @/types/INT
+
+test "a second name for a list shares its items" {
+    let gen = small_gen()
+    let c = gen.c
+    let ty = Ty.List(.Bool)
+    let (list_ty, _, _) = c.list_parts(ty)?
+    gen.set_shared(ty: list_ty, at: 0)
+    assert_eq(gen.code, [.LocalGet(0), .LocalGet(0), .Get { ty: list_ty, field: 2 }, .I32(SHARED), I32_OR, .Set { ty: list_ty, field: 2 }])
+    assert_eq(c.second_name(ty)?, Some(c.share(ty)?))
+    assert_eq((c.second_name(.Bytes)?, c.taken_out(.Bytes)?, c.lend(.Bytes)?, c.give_back(.Bytes)?), (Some(1), Some(1), 1, 1))
+    assert_eq((c.second_name(INT)?, c.taken_out(INT)?), (None, None))
+}
+
+test "what holds lists notes that they are shared" {
+    let c = small_gen().c
+    let pair = Ty.Tuple([.List(.Bool), INT, .Bytes, .Tuple([.List(INT)])])
+    let func = c.second_name(pair)?
+    assert(func is Some(_), "a tuple has lists")
+    c.checker.known.define_type("Tree", TypeInfo { generics: [], bounds: [], body: Body.Enum([("None", .Nothing), ("Of", .One(.List(.Bool))), ("Num", .One(INT))]), is_class: false, is_resource: false, vars: [], defaults: [], rules: [] })
+    let tree = Ty.Named { name: "Tree", args: [] }
+    assert_eq((c.second_name(tree)? is Some(_), c.taken_out(tree)?), (true, None))
+    assert_eq((c.share(tree) is Err(_), c.lend(tree) is Err(_), c.give_back(tree) is Err(_)), (true, true, true))
+}
+
+test "a Map's lists are shared, lent and given back" {
+    let c = small_gen().c
+    c.checker.known.define_type("Map", TypeInfo { generics: ["K", "V"], bounds: [[], []], body: Body.Record([("keys", .List(.Param(0))), ("n", INT)]), is_class: true, is_resource: false, vars: [], defaults: [], rules: [] })
+    let ty = Ty.Named { name: "Map", args: [.Bool, .Bool] }
+    assert_eq((c.taken_out(ty)? is Some(_), c.lend(ty)? != c.give_back(ty)?), (true, true))
+}
+
+test "code checks a list before it changes" {
+    let gen = small_gen()
+    gen.changeable(.List(.Bool), at: 0, what: 1)?
+    assert_eq(gen.code.iter().filter(fn(op) { op is .If(_) }).to_list().len(), 2)
+    gen.code = []
+    gen.bytes_changeable(0)
+    assert_eq(gen.code.len(), 6)
+}

@@ -1,0 +1,484 @@
+// How values show as text. A value's text is written into one growing buffer, in globals,
+// as the interpreter writes into one string, and it is cut the same way: past a length, and
+// where it goes too deep.
+use @/compiler/Compiler
+use @/gen/Gen
+use @/ops/{ELSE, I32_ADD, I32_AND, I32_EQZ, I32_GT_S, I32_GT_U, I32_LT_U, I32_MUL, I32_NE, I32_OR, I32_SHL, I32_SUB, I64_GE_S, Op, REF_IS_NULL, RETURN, SELECT, UNREACHABLE, Val}
+use @/lists/new_array
+use @/own/collection
+use @/scope/own_name
+use @/shapes/Case
+use @/types/{Ty, Width}
+
+/// The most text that a value shows as: past it, the text is cut and ends in `...`.
+let MAX_TEXT = 64 * 1024
+
+/// How many records, cases and lists deep a value shows before `...`.
+let MAX_DEPTH = 100
+
+/// How many lists and objects deep a value shows before `...`: past that, they likely hold
+/// themselves (an object can).
+let MAX_NEST = 16
+
+/// The output buffer's globals: the bytes, how many are used, how many lists and objects
+/// deep the value being written is, and how many records, cases and lists.
+pub record Out { buf: Int, used: Int, nest: Int, depth: Int }
+
+fn Compiler.out_globals(self) -> Out {
+    if let Some(known) = self.out {
+        return known
+    }
+    let string = Val.Ref(self.m.rt_type("bytes"))
+    let out = Out { buf: self.variable(string, "out.0"), used: self.variable(.I32, "out.1"), nest: self.variable(.I32, "out.2"), depth: self.variable(.I32, "out.3") }
+    self.out = Some(out)
+    out
+}
+
+/// The value of this type on the stack as `print` and `str` show it.
+pub fn Gen.display(self, ty: Ty) -> Result<Nil, Str> {
+    match ty {
+        .Str => {}
+        .Char => self.run("char_str"),
+        _ => self.emit(.Call(self.c.repr(ty)?)),
+    }
+    Ok(nil)
+}
+
+/// The runtime's function for a type that has one: from a value to its text, as code has it.
+fn runtime_repr(ty: Ty) -> Option<Str> {
+    match ty {
+        .Str => Some("debug_str"),
+        .Integer(width) => Some(width.to_str()),
+        .Float => Some("float_to_str"),
+        .Char => Some("debug_char"),
+        _ => None,
+    }
+}
+
+/// The runtime's function that gives such a number as text.
+pub fn Width.to_str(self) -> Str { if self is .U64 { "u64_to_str" } else { "int_to_str" } }
+
+/// The function that gives how a value of the type shows as source text, with its strings
+/// quoted.
+pub fn Compiler.repr(self, ty: Ty) -> Result<Int, Str> {
+    if let Some(name) = runtime_repr(ty) {
+        return Ok(self.m.rt(name))
+    }
+    let write = self.write(ty)?
+    let reset = self.out_reset()
+    let text = self.out_take()
+    self.helper("repr", ty, [self.shapes.val(ty)], Some(.Ref(self.m.rt_type("bytes"))), fn(gen) {
+        gen.emit_all([.Call(reset), .LocalGet(0), .Call(write), .Call(text)])
+        Ok(nil)
+    })
+}
+
+/// Start writing a value's text.
+fn Compiler.out_reset(self) -> Int {
+    let Out { used, nest, depth, .. } = self.out_globals()
+    self.small_helper("out_reset", [], None, fn(gen) {
+        for global in [used, nest, depth] {
+            gen.emit_all([.I32(0), .GlobalSet(global)])
+        }
+    })
+}
+
+/// Whether the text is past `MAX_TEXT`: nothing more shows.
+fn is_full(used: Int) -> List<Op> { [.GlobalGet(used), .I32(MAX_TEXT), I32_GT_S] }
+
+/// The function that adds a string to the text, unless it is full.
+fn Compiler.out(self) -> Int {
+    let Out { buf, used, .. } = self.out_globals()
+    let array = self.m.rt_type("bytes")
+    self.small_helper("out", [.Ref(array)], None, fn(gen) {
+        let n = gen.local(.I32)
+        let cap = gen.local(.I32)
+        let grown = gen.local(.Ref(array))
+        gen.stop_if(is_full(used))
+        gen.emit_all([.LocalGet(0), .ArrayLen, .LocalSet(n)])
+        // Room for it: twice the room, or more if it needs more.
+        let need = gen.local(.I32)
+        gen.emit_all([.GlobalGet(used), .LocalGet(n), I32_ADD, .LocalSet(need), .GlobalGet(buf), REF_IS_NULL])
+        let _ = gen.open(.If(Some(.I32)))
+        gen.emit_all([.I32(0), ELSE, .GlobalGet(buf), .ArrayLen])
+        gen.close()
+        gen.emit_all([.LocalTee(cap), .LocalGet(need), I32_LT_U])
+        gen.when(fn() {
+            let twice = [Op.LocalGet(cap), .I32(1), I32_SHL]
+            let enough = [Op.LocalGet(need), .I32(256), I32_ADD]
+            gen.emit_all(twice + enough + twice + enough + [I32_GT_U, SELECT, new_array(array), .LocalSet(grown), .GlobalGet(buf), REF_IS_NULL, I32_EQZ])
+            gen.when(fn() { gen.emit_all([.LocalGet(grown), .I32(0), .GlobalGet(buf), .I32(0), .GlobalGet(used), .ArrayCopy { to: array, from: array }]) })
+            gen.emit_all([.LocalGet(grown), .GlobalSet(buf)])
+        })
+        gen.emit_all([.GlobalGet(buf), .GlobalGet(used), .LocalGet(0), .I32(0), .LocalGet(n), .ArrayCopy { to: array, from: array }])
+        gen.emit_all([.GlobalGet(used), .LocalGet(n), I32_ADD, .GlobalSet(used)])
+    })
+}
+
+/// The function that gives the text written: cut at `MAX_TEXT` bytes (on a character's
+/// start) with `...` added, if it is longer.
+fn Compiler.out_take(self) -> Int {
+    let Out { buf, used, .. } = self.out_globals()
+    let array = self.m.rt_type("bytes")
+    self.small_helper("out_take", [], Some(.Ref(array)), fn(gen) {
+        let end = gen.local(.I32)
+        let text = gen.local(.Ref(array))
+        gen.emit_all([Op.GlobalGet(used), .LocalSet(end)] + is_full(used))
+        gen.when(fn() {
+            gen.emit_all([.I32(MAX_TEXT), .LocalSet(end)])
+            // Back to a character's first byte.
+            gen.until([.GlobalGet(buf), .LocalGet(end), .Array { code: 0x0d, ty: array }, .I32(0xc0), I32_AND, .I32(0x80), I32_NE], fn() {
+                gen.emit_all([.LocalGet(end), .I32(1), I32_SUB, .LocalSet(end)])
+                Ok(nil)
+            }).expect("it always compiles")
+        })
+        gen.emit_all([Op.LocalGet(end)] + is_full(used) + [.I32(3), I32_MUL, I32_ADD, new_array(array), .LocalSet(text), .GlobalGet(used)])
+        gen.when(fn() { gen.emit_all([.LocalGet(text), .I32(0), .GlobalGet(buf), .I32(0), .LocalGet(end), .ArrayCopy { to: array, from: array }]) })
+        gen.emit_all(is_full(used))
+        gen.when(fn() { gen.emit_all([.LocalGet(text), .LocalGet(end), .I32(int('.')), .I32(3), .Array { code: 0x10, ty: array }]) })
+        gen.emit(.LocalGet(text))
+    })
+}
+
+/// Return if `test` pushes an i32 that is not 0.
+pub fn Gen.stop_if(self, test: List<Op>) {
+    self.emit_all(test)
+    self.when(fn() { self.emit(RETURN) })
+}
+
+/// If the text is full, return: the rest would not show.
+fn Gen.stop_if_full(self) { self.stop_if(is_full(self.c.out_globals().used)) }
+
+/// Write `text` to the output.
+fn Gen.put(self, text: Str) {
+    let out = self.c.out()
+    self.text(text)
+    self.emit(.Call(out))
+}
+
+/// Start writing a list, record, object or case: if it is too deep, write `short` and
+/// return. Else count it: `nests` for a list or an object. A list is only too deep in others.
+fn Gen.enter(self, short: Str, nests: Bool, is_list: Bool = false) {
+    let Out { nest, depth, .. } = self.c.out_globals()
+    if nests {
+        self.emit_all([.GlobalGet(nest), .I32(MAX_NEST), I32_GT_S])
+    }
+    if !is_list {
+        self.emit_all([.GlobalGet(depth), .I32(MAX_DEPTH), I32_GT_S])
+        if nests {
+            self.emit(I32_OR)
+        }
+    }
+    self.when(fn() {
+        self.put(short)
+        self.emit(RETURN)
+    })
+    self.count_depth(nests, I32_ADD)
+}
+
+/// Done writing what `enter` started.
+fn Gen.leave(self, nests: Bool) { self.count_depth(nests, I32_SUB) }
+
+fn Gen.count_depth(self, nests: Bool, how: Op) {
+    let Out { nest, depth, .. } = self.c.out_globals()
+    for global in if nests { [depth, nest] } else { [depth] } {
+        self.emit_all([.GlobalGet(global), .I32(1), how, .GlobalSet(global)])
+    }
+}
+
+/// The function that writes how a value of the type shows as source text to the output.
+fn Compiler.write(self, ty: Ty) -> Result<Int, Str> {
+    let val = self.shapes.val(ty)
+    let out = self.out()
+    self.helper("write", ty, [val], None, fn(gen) {
+        match ty {
+            .Str | .Char | .Integer(_) | .Float => {
+                gen.emit_all([.LocalGet(0), .Call(self.repr(ty)?), .Call(out)])
+                Ok(nil)
+            }
+            .Nil | .Var(_) | .Param(_) => {
+                gen.put("nil")
+                Ok(nil)
+            }
+            .Iter { .. } => Err("an Iter cannot print"),
+            .Writer | .Started => {
+                gen.put(if ty is .Writer { "Writer" } else { "Task" })
+                Ok(nil)
+            }
+            .Lent(inner) => {
+                gen.emit_all([.LocalGet(0), .Call(self.write(inner)?)])
+                Ok(nil)
+            }
+            .Fn { .. } => {
+                // Its text is in the closure.
+                gen.get_field(local: 0, ty: self.shapes.fn_types(ty).0, field: 1)
+                gen.emit(.Call(out))
+                Ok(nil)
+            }
+            .Bool => {
+                gen.emit(.LocalGet(0))
+                gen.either(yes: "true", no: "false")
+                gen.emit(.Call(out))
+                Ok(nil)
+            }
+            .Range => {
+                for field in [0, 1] {
+                    if field == 1 {
+                        gen.put("..")
+                    }
+                    gen.get_field(local: 0, ty: self.m.rt_type("range"), field)
+                    gen.run("int_to_str")
+                    gen.emit(.Call(out))
+                }
+                Ok(nil)
+            }
+            .Bytes => gen.write_bytes(out),
+            .Secret(_) => {
+                gen.put("secret")
+                Ok(nil)
+            }
+            .U8x16 | .Mask16 => {
+                gen.write_vector(out, is_mask: ty is .Mask16)
+                Ok(nil)
+            }
+            .List(item) => gen.write_list(ty, item),
+            .Tuple(_) | .Named { .. } => gen.write_struct(ty),
+        }
+    })
+}
+
+/// The first text if the i32 on the stack is not 0, else the other.
+fn Gen.either(self, yes: Str, no: Str) {
+    let _ = self.open(.If(Some(.Ref(self.c.m.rt_type("bytes")))))
+    self.text(yes)
+    self.emit(ELSE)
+    self.text(no)
+    self.close()
+}
+
+/// `bytes([0x01, 0x02])`, stopping where the text is full.
+fn Gen.write_bytes(self, out: Int) -> Result<Nil, Str> {
+    let buf = self.c.m.rt_type("buf")
+    let i = self.local(.I32)
+    self.put("bytes([")
+    self.write_items(ty: buf, i, fn() {
+        self.items(ty: buf, at: 0)
+        self.emit_all([.LocalGet(i), .Array { code: 0x0d, ty: self.c.m.rt_type("bytes") }])
+        self.run("byte_text")
+        self.emit(.Call(out))
+    })?
+    self.put("])")
+    Ok(nil)
+}
+
+/// Do `each` for each item `i` of the list or Bytes in local 0, of the struct type `ty`,
+/// with commas between them.
+fn Gen.write_items(self, ty: Int, i: Int, each: sync fn()) -> Result<Nil, Str> {
+    self.count_to(i, fn() { self.length(ty, at: 0) }, fn() {
+        self.emit(.LocalGet(i))
+        self.when(fn() { self.put(", ") })
+        each()
+        self.stop_if_full()
+        Ok(nil)
+    })
+}
+
+/// `u8x16([0x01, ...])`, or `mask16(01...)`, the first byte's first.
+fn Gen.write_vector(self, out: Int, is_mask: Bool) {
+    self.put(if is_mask { "mask16(" } else { "u8x16([" })
+    for lane in 0..16 {
+        if lane > 0 && !is_mask {
+            self.put(", ")
+        }
+        self.emit_all([.LocalGet(0), .ByteOf(u8(lane))])
+        if is_mask {
+            self.either(yes: "1", no: "0")
+        } else {
+            self.run("byte_text")
+        }
+        self.emit(.Call(out))
+    }
+    self.put(if is_mask { ")" } else { "])" })
+}
+
+fn Gen.write_list(self, ty: Ty, item: Ty) -> Result<Nil, Str> {
+    let (list_ty, array, _) = self.c.list_parts(ty)?
+    let write = self.c.write(item)?
+    let i = self.local(.I32)
+    self.enter("[...]", nests: true, is_list: true)
+    self.put("[")
+    self.write_items(ty: list_ty, i, fn() {
+        self.items(ty: list_ty, at: 0)
+        self.emit(.LocalGet(i))
+        self.array_get(array, item)
+        self.emit(.Call(write))
+    })?
+    self.put("]")
+    self.leave(nests: true)
+    Ok(nil)
+}
+
+/// A tuple, a Map or a Set, a record or object, or an enum.
+fn Gen.write_struct(self, ty: Ty) -> Result<Nil, Str> {
+    if collection(ty) is Some(.Map | .Set) {
+        return self.write_map(ty)
+    }
+    match (ty, self.c.shapes.shape_of(ty)) {
+        // `(1, "a")`.
+        (.Tuple(parts), Some(.Record { ty: struct_ty, .. })) => {
+            self.enter("(...)", nests: false)
+            self.put("(")
+            for (i, part) in parts.iter().enumerate() {
+                if i > 0 {
+                    self.put(", ")
+                }
+                self.write_field(value: 0, ty: struct_ty, field: i, part)?
+            }
+            self.put(")")
+            self.leave(nests: false)
+            Ok(nil)
+        }
+        (.Named { name, .. }, Some(.Record { ty: struct_ty, fields })) => {
+            let is_class = self.c.checker.known.types[name].is_class
+            let shown = own_name(name)
+            self.enter("{shown} {{ ... }}", nests: is_class)
+            self.put("{shown} {{ ")
+            self.write_fields(value: 0, ty: struct_ty, first: 0, fields)?
+            self.put(" }}")
+            self.leave(nests: is_class)
+            Ok(nil)
+        }
+        (_, Some(.Enum { base, cases })) => self.write_case(base, cases),
+        _ => Err("cannot print a {ty.shown()}"),
+    }
+}
+
+/// Write a field of the struct in the local `value`.
+fn Gen.write_field(self, value: Int, ty: Int, field: Int, of: Ty) -> Result<Nil, Str> {
+    let write = self.c.write(of)?
+    self.get_field(local: value, ty, field)
+    self.emit(.Call(write))
+    self.stop_if_full()
+    Ok(nil)
+}
+
+/// Write these fields of the struct in the local `value`, whose number `first` is the first
+/// of them: `x: 1, y: 2`.
+fn Gen.write_fields(self, value: Int, ty: Int, first: Int, fields: List<(Str, Ty)>) -> Result<Nil, Str> {
+    for (i, (name, of)) in fields.iter().enumerate() {
+        self.put(if i == 0 { "{name}: " } else { ", {name}: " })
+        self.write_field(value, ty, field: first + i, of)?
+    }
+    Ok(nil)
+}
+
+/// The enum's case that local 0 holds: `None`, `Some(1)`, `Rect { width: 1 }`.
+fn Gen.write_case(self, base: Int, cases: List<Case>) -> Result<Nil, Str> {
+    let done = self.open(.Block(None))
+    for (k, one) in cases.iter().enumerate() {
+        let Case { name, ty, holds } = one
+        self.in_case([.LocalGet(0), .Get { ty: base, field: 0 }], k, fn() {
+            match holds {
+                .Nothing => self.put(name),
+                .Fields(fields) => {
+                    self.enter("{name} {{ ... }}", nests: false)
+                    self.put("{name} {{ ")
+                    let value = self.local(.Ref(ty))
+                    self.emit_all([.LocalGet(0), .Cast(ty), .LocalSet(value)])
+                    self.write_fields(value, ty, first: 1, fields)?
+                    self.put(" }}")
+                    self.leave(nests: false)
+                }
+                .One(held) => {
+                    let write = self.c.write(held)?
+                    self.enter("{name}(...)", nests: false)
+                    self.put("{name}(")
+                    self.held(local: 0, ty, field: 1)
+                    self.emit(.Call(write))
+                    self.put(")")
+                    self.leave(nests: false)
+                }
+            }
+            self.br(done)
+            Ok(nil)
+        })?
+    }
+    self.emit(UNREACHABLE)
+    self.close()
+    Ok(nil)
+}
+
+/// Replace the record or object of the type `ty` on the stack with its field `name`: gives
+/// that one's type.
+pub fn Gen.field_named(self, ty: Ty, name: Str) -> Result<Ty, Str> {
+    let Some(.Record { ty: struct_ty, fields }) = self.c.shapes.shape_of(ty) else { return Err("a {ty.shown()} has no fields") }
+    let Some(field) = (0..fields.len()).iter().find(fn(i) { fields[i].0 == name }) else { return Err("{ty.shown()} has no field {name}") }
+    self.emit(.Get { ty: struct_ty, field })
+    Ok(fields[field].1)
+}
+
+/// `Map { "a": 1, "b": 2 }`, or `Set { 1, 2 }`.
+fn Gen.write_map(self, ty: Ty) -> Result<Nil, Str> {
+    let .Named { name, .. } = ty else { return Err("a {ty.shown()} is not a Map") }
+    self.enter("{name} {{ ... }}", nests: true)
+    self.put("{name} {{")
+    self.emit(.LocalGet(0))
+    // A Set's Map, whose keys are its items.
+    let is_set = collection(ty) is Some(.Set)
+    let map_ty = if is_set { self.field_named(ty, "map")? } else { ty }
+    let map = self.stash(self.c.shapes.val(map_ty))
+    let hashes = self.map_list(map, map_ty, "hashes")?
+    let keys = self.map_list(map, map_ty, "keys")?
+    let values = self.map_list(map, map_ty, "values")?
+    let i = self.local(.I32)
+    let shown = self.local(.I32)
+    self.count_to(i, fn() { self.length(ty: hashes.ty, at: hashes.local) }, fn() {
+        // One that is not removed.
+        self.map_item(hashes, i)
+        self.emit_all([.I64(0), I64_GE_S])
+        let _ = self.open(.If(None))
+        self.emit(.LocalGet(shown))
+        let _ = self.open(.If(None))
+        self.put(", ")
+        self.emit(ELSE)
+        self.put(" ")
+        self.close()
+        self.emit_all([.I32(1), .LocalSet(shown)])
+        self.write_item(keys, i)?
+        if !is_set {
+            self.put(": ")
+            self.write_item(values, i)?
+        }
+        self.stop_if_full()
+        self.close()
+        Ok(nil)
+    })?
+    self.emit(.LocalGet(shown))
+    self.when(fn() { self.put(" ") })
+    self.put("}}")
+    self.leave(nests: true)
+    Ok(nil)
+}
+
+/// One of a Map's lists, in a local: what its items are, its struct and its array.
+record MapList { item: Ty, ty: Int, array: Int, local: Int }
+
+fn Gen.map_list(self, map: Int, map_ty: Ty, name: Str) -> Result<MapList, Str> {
+    self.emit(.LocalGet(map))
+    let ty = self.field_named(map_ty, name)?
+    let (list_ty, array, _) = self.c.list_parts(ty)?
+    Ok(MapList { item: ty.item(), ty: list_ty, array, local: self.stash(.Ref(list_ty)) })
+}
+
+fn Gen.map_item(self, of: MapList, i: Int) {
+    self.items(ty: of.ty, at: of.local)
+    self.emit(.LocalGet(i))
+    self.array_get(of.array, of.item)
+}
+
+fn Gen.write_item(self, of: MapList, i: Int) -> Result<Nil, Str> {
+    let write = self.c.write(of.item)?
+    self.map_item(of, i)
+    self.emit(.Call(write))
+    Ok(nil)
+}

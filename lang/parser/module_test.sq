@@ -35,11 +35,7 @@ fn example() -> Parts {
 }
 
 /// The sections of a module, by id, without their sizes.
-fn sections_of(pieces: List<Bytes>) -> Map<Int, List<U8>> {
-    var all = bytes(0)
-    for piece in pieces {
-        all.push_bytes(piece)
-    }
+fn sections_of(all: Bytes) -> Map<Int, List<U8>> {
     assert_eq(all[0..8], bytes([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]))
     var found: Map<Int, List<U8>> = Map()
     var at = 8
@@ -72,7 +68,7 @@ test "globals and declared functions are numbered, and texts are a segment" {
     let found = sections_of(Parts {
         globals: [Global { ty: bytes([0x70, 0]), init }],
         declared: [2, 5],
-        texts: Some([bytes("ab"), bytes("c")]),
+        texts: Some(bytes("abc")),
         ..example()
     }.module()?)
     // The global starts with the function 5, which is now the fourth of its own.
@@ -101,7 +97,7 @@ test "names are of what the module keeps" {
         fields: [(7, [(1, "f")])],
         tags: [(0, "g")],
     }
-    let found = sections_of(Parts { names: Some(names), texts: Some([]), ..example() }.module()?)
+    let found = sections_of(Parts { names: Some(names), texts: Some(bytes(0)), ..example() }.module()?)
     let text = fn(s: Str) { [u8(s.byte_len())] + list(bytes(s)) }
     let part = fn(id: U8, content: List<U8>) { [id, u8(content.len())] + content }
     assert_eq(found[0], text("name")
@@ -124,16 +120,13 @@ test "a function that is missing is an error" {
     assert_eq(Kept { numbers: [None], defined: [], segments: [] }.number(0), Err("the module has no function 0"))
 }
 
-test "what is written can be longer than Bytes can" {
+test "a section starts with how long it is" {
     let out = Out.new()
-    out.byte(1)
-    out.add(bytes(LONGEST))
+    out.add(bytes(300))
     out.number(300)
     let whole = Out.new()
     whole.section(9, out)
-    assert_eq(whole.len(), LONGEST + 7)
-    assert_eq(whole.pieces.iter().map(fn(piece) { piece.len() }).to_list(), [5, LONGEST])
-    assert_eq(whole.last, bytes([0xac, 2]))
-    assert_eq(whole.pieces[0], bytes([9, 0x83, 0x80, 0x40, 1]))
-    assert_eq(whole.pieces[0].leb_at(1), (LONGEST + 3, 4))
+    assert_eq(whole.bytes.len(), 305)
+    assert_eq((whole.bytes[0..3], whole.bytes[303..305]), (bytes([9, 0xae, 2]), bytes([0xac, 2])))
+    assert_eq(whole.bytes.leb_at(1), (302, 3))
 }

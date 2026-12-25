@@ -1,0 +1,101 @@
+// How SSH writes numbers, texts and lists (RFC 4251, section 5).
+
+const SHORT = "a message is too short"
+
+/// Reads the fields of a message, in order.
+pub class Fields {
+    data: Bytes,
+    var at: Int,
+    invariant 0 <= at && at <= data.len()
+}
+
+/// Those after the first byte of `message`, which says its kind.
+pub fn Fields.new(message: Bytes) -> Fields
+    requires message.len() > 0
+{
+    Fields { data: message, at: 1 }
+}
+
+/// The next `count` bytes.
+pub fn Fields.take(self, count: Int) -> Result<Bytes, Str>
+    requires count >= 0
+{
+    let end = self.at + count
+    if end > self.data.len() { return Err(SHORT) }
+    let taken = self.data[self.at..end]
+    self.at = end
+    Ok(taken)
+}
+
+pub fn Fields.bool(self) -> Result<Bool, Str> {
+    Ok(self.take(1)? != bytes([0]))
+}
+
+pub fn Fields.number(self) -> Result<Int, Str>
+    ensures Ok(number) => number >= 0
+{
+    let four = self.take(4)?
+    if four.len() < 4 { return Err(SHORT) }
+    Ok(int(four.u32_be(0)))
+}
+
+/// Bytes after how many there are, which SSH calls a string.
+pub fn Fields.data(self) -> Result<Bytes, Str> {
+    self.take(self.number()?)
+}
+
+pub fn Fields.text(self) -> Result<Str, Str> {
+    self.data()?.utf8().ok_or("a message has a text that is not UTF-8")
+}
+
+/// Names with commas between them.
+pub fn Fields.names(self) -> Result<List<Str>, Str> {
+    Ok(self.text()?.split(","))
+}
+
+/// A message of `kind` (kinds.sq).
+pub fn message(kind: Int, fields: Bytes) -> Bytes
+    requires kind >= 0 && kind < 256
+    ensures result.len() == 1 + fields.len()
+{
+    bytes([u8(kind)]) + fields
+}
+
+/// `value` as SSH writes it.
+pub fn number(value: Int) -> Bytes
+    requires value >= 0 && value < 1 << 32
+    ensures result.len() == 4
+{
+    var four = bytes(4)
+    four.set_be(0, u32(value))
+    four
+}
+
+pub fn data(value: Bytes) -> Bytes
+    requires value.len() < 1 << 32
+{
+    number(value.len()) + value
+}
+
+pub fn text(value: Str) -> Bytes { data(bytes(value)) }
+
+pub fn bool(value: Bool) -> Bytes { bytes([if value { 1 } else { 0 }]) }
+
+pub fn names(all: List<Str>) -> Bytes { text(all.join(",")) }
+
+test "what is written is read again" {
+    let fields = Fields(message(9, number(70_000) + data(bytes([1, 2])) + text("é") + bool(true) + bool(false) + names(["a", "b"])))
+    assert_eq(fields.number(), Ok(70_000))
+    assert_eq(fields.data(), Ok(bytes([1, 2])))
+    assert_eq(fields.text(), Ok("é"))
+    assert_eq((fields.bool(), fields.bool()), (Ok(true), Ok(false)))
+    assert_eq(fields.names(), Ok(["a", "b"]))
+    assert_eq(fields.bool(), Err(SHORT))
+}
+
+test "a message that ends too soon, or is no text" {
+    assert_eq(Fields(bytes([9, 0, 0, 0])).number(), Err(SHORT))
+    assert_eq(Fields(bytes([9, 0, 0, 0, 2, 1])).data(), Err(SHORT))
+    assert_eq(Fields(bytes([9, 0xff, 0xff, 0xff, 0xff])).data(), Err(SHORT))
+    assert_eq(Fields(bytes([9, 0, 0, 0, 1, 0xff])).text(), Err("a message has a text that is not UTF-8"))
+}

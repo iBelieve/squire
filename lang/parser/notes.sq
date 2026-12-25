@@ -81,11 +81,34 @@ pub class Note {
     /// If it is a list in a field of an object that is in no place, like
     /// `find(id).lines`: whether the field is a var.
     var object_field: Option<Bool>,
+    /// Whether it is a loop whose variable lives in a box (boxes.sq).
+    var is_boxed: Bool,
+    /// If it is a list that a `var` names, and that can be held in locals (split.sq): how many.
+    var in_locals: Option<Int>,
+    /// Whether the prover showed that what is checked at it holds: if it is a contract's
+    /// condition, that, and if it makes a record, the record's rules.
+    var is_proved: Bool,
+    /// The functions that the prover showed this call to be right for: all that they ask of it
+    /// is true, which it is not of all their calls.
+    var right_for: List<Str>,
+    /// Whether it showed that the object that gets it as a field's value keeps its rules.
+    var fits: Bool,
+    /// Whether it showed that this `list[i]` has an index in the list, and the same of the
+    /// `list[i] = value` that this is the value of.
+    var has_index: Bool,
+    var sets_index: Bool,
+    /// Whether it showed that this operator gives a number that fits its type (and divides by
+    /// no 0), and the same of the `x += value` that this is the value of.
+    var has_number: Bool,
+    var sets_number: Bool,
+    /// Whether it holds a call that can suspend, where the code was looked at last, and
+    /// the number of that place (sites.sq).
+    var sites: Option<(Int, Bool)>,
     /// If it makes an Iter: the resources lent to that (lending.sq).
     var held: Held,
 }
 
-pub fn Note.new() -> Note { Note { ty: None, means: None, callee: None, callee_type: None, filled: None, is_endless: false, looks: None, share: .No, item_changes: false, only_read: false, nests: false, is_lent: false, borrows: false, is_result: false, lent_from: None, object_field: None, held: NOTHING_HELD } }
+pub fn Note.new() -> Note { Note { ty: None, means: None, callee: None, callee_type: None, filled: None, is_endless: false, looks: None, share: .No, item_changes: false, only_read: false, nests: false, is_lent: false, borrows: false, is_result: false, lent_from: None, object_field: None, is_boxed: false, in_locals: None, is_proved: false, right_for: [], fits: false, has_index: false, sets_index: false, has_number: false, sets_number: false, sites: None, held: NOTHING_HELD } }
 
 /// Say that the expression shares its list as `share` says, or more.
 pub fn Note.shares(self, share: Share) {
@@ -95,9 +118,13 @@ pub fn Note.shares(self, share: Share) {
 }
 
 /// About a function.
-pub class FunctionNote { var ty: Option<Ty> }
+pub class FunctionNote {
+    var ty: Option<Ty>,
+    /// The places of the parameters that live in a box (boxes.sq).
+    var boxed: Set<Int>,
+}
 
-pub fn FunctionNote.new() -> FunctionNote { FunctionNote { ty: None } }
+pub fn FunctionNote.new() -> FunctionNote { FunctionNote { ty: None, boxed: Set() } }
 
 test "a note starts empty" {
     assert_eq((Note.new().ty, FunctionNote.new().ty), (None, None))
