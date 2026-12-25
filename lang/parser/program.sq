@@ -123,10 +123,8 @@ fn Checker.start_input(self, program: List<Stmt>) {
 /// Check the statements, then what only all of them together show.
 fn Checker.whole_input(self, input: Input, found: Option<Wrong>) -> Result<List<Gave>, Str> {
     let gave = self.top(input, found)?
-    if let Some(wrong) = found {
-        if wrong.all.len() > 0 {
-            return Err("")
-        }
+    if let Some(wrong) = found and wrong.all.len() > 0 {
+        return Err("")
     }
     self.settle_literals()?
     self.solve_effects()?
@@ -250,10 +248,8 @@ fn Checker.top_stmt(self, input: Input, i: Int, stmt: Stmt, found: Option<Wrong>
     self.user = stmt.kind.user()
     self.let_at = if (stmt.kind is .Let { .. } | .Unpack { .. }) { Some(i) } else { None }
     self.in_const = stmt.comptime
-    if let .Let { name, .. } = stmt.kind {
-        if stmt.comptime {
-            self.consts.insert(name.means)
-        }
+    if let .Let { name, .. } = stmt.kind and stmt.comptime {
+        self.consts.insert(name.means)
     }
     self.note_const_value(stmt)
     let result = self.top_kind(input, i, stmt)
@@ -262,10 +258,8 @@ fn Checker.top_stmt(self, input: Input, i: Int, stmt: Stmt, found: Option<Wrong>
     for name in stmt.kind.defined() {
         let _ = self.redefined.remove(name)
     }
-    if let (true, .Let { name, value, .. }) = (stmt.comptime, stmt.kind) {
-        if let Some(global) = self.known.globals.get(name.means) {
-            global.value = self.fixed_value(value)
-        }
+    if stmt.comptime and let .Let { name, value, .. } = stmt.kind and let Some(global) = self.known.globals.get(name.means) {
+        global.value = self.fixed_value(value)
     }
     self.check_instances()?
     if let Some(wrong) = found {
@@ -488,13 +482,11 @@ fn Checker.types_keep_their_keys(self) -> Result<Nil, Str> {
 /// Fail if a type written in `ty`, which `holder` holds, lacks a built-in trait it
 /// is asked for.
 fn Checker.args_have_traits(self, ty: Ty, holder: TypeInfo) -> Result<Nil, Str> {
-    if let .Named { name, args } = ty {
-        if let Some(info) = self.known.types.get(name) {
-            for (arg, traits) in args.iter().zip(info.bounds) {
-                for one in traits {
-                    if let Some(which) = auto_named(one) {
-                        which.check(arg, self, Generics { names: holder.generics, bounds: holder.bounds }, Looked.new())?
-                    }
+    if let .Named { name, args } = ty and let Some(info) = self.known.types.get(name) {
+        for (arg, traits) in args.iter().zip(info.bounds) {
+            for one in traits {
+                if let Some(which) = auto_named(one) {
+                    which.check(arg, self, Generics { names: holder.generics, bounds: holder.bounds }, Looked.new())?
                 }
             }
         }
@@ -510,10 +502,8 @@ fn Checker.args_have_traits(self, ty: Ty, holder: TypeInfo) -> Result<Nil, Str> 
 fn Checker.iters_do_not_recurse(self, program: List<Stmt>) -> Result<Nil, Str> {
     var called: Map<Str, List<Str>> = Map()
     for stmt in program {
-        if let .Fn(def) = stmt.kind {
-            if def.mentions_iter() {
-                called.insert(def.title(), calls(def.body))
-            }
+        if let .Fn(def) = stmt.kind and def.mentions_iter() {
+            called.insert(def.title(), calls(def.body))
         }
     }
     for stmt in program {

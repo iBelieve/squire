@@ -38,7 +38,7 @@ fn Checker.note_type_args(self, note: Note, first: Int) {
         return nil
     }
     let types = self.instances.iter().skip(first).map(fn(i) { i.ty }).to_list()
-    if let (true, Some(filled)) = (types.len() > 0, note.filled) {
+    if types.len() > 0 and let Some(filled) = note.filled {
         note.filled = Some(Filled { type_args: types, ..filled })
     }
 }
@@ -245,10 +245,8 @@ fn Checker.call_import(self, args: List<Expr>) -> Result<Ty, Str> {
         }
     }
     // An async import's call waits for it.
-    if let .Int(n) = index.kind {
-        if self.import_waits.get(int(n.size)) == Some(true) {
-            self.reaches(.Suspends, "an async import")
-        }
+    if let .Int(n) = index.kind and self.import_waits.get(int(n.size)) == Some(true) {
+        self.reaches(.Suspends, "an async import")
     }
     Ok(self.unknowns.fresh())
 }
@@ -268,7 +266,7 @@ fn Checker.change_place(self, name: Str, args: List<Expr>) -> Result<Ty, Str> {
     } else {
         self.expect(args[1], ty, "the new value")?
         // An item can be a list that never changes elsewhere, as in xs[0] = ys: it has a copy once one changes.
-        if let (false, Some(of)) = (args[0].kind is .Index { .. }, args[0].place()) {
+        if !(args[0].kind is .Index { .. }) and let Some(of) = args[0].place() {
             self.not_shared(of.shown(), args[1], ty)?
         }
         self.consume_to(.Change, args[1], ty)?
@@ -288,10 +286,8 @@ fn Checker.change_place(self, name: Str, args: List<Expr>) -> Result<Ty, Str> {
 
 /// Fail if the variable that `place` is in was moved.
 fn Checker.still_there(self, place: Expr) -> Result<Nil, Str> {
-    if let Some(Place { root, .. }) = place.place() {
-        if self.local(root) is Some(_) {
-            let _ = self.variable(root)?
-        }
+    if let Some(Place { root, .. }) = place.place() and self.local(root) is Some(_) {
+        let _ = self.variable(root)?
     }
     Ok(nil)
 }
@@ -367,48 +363,40 @@ fn Checker.gives_away(self, call: LendingCall, i: Int) -> Result<Bool, Str> {
 /// whose type is a type parameter, the method of a trait it must have.
 pub fn Checker.method_call(self, note: Note, base: Expr, name: Str, args: List<Arg>) -> Result<Ty, Str> {
     // `Counter.new(...)`: a type's name, not a value's.
-    if let .Var(of) = base.kind {
-        if self.is_type(of.means) {
-            return self.static_call(note, of: of.means, name, args)
-        }
+    if let .Var(of) = base.kind and self.is_type(of.means) {
+        return self.static_call(note, of: of.means, name, args)
     }
     var base_type = self.expr(base)?
     var ty = self.unknowns.concrete(base_type)
     // A Port has its own methods, and a U16's.
-    if let Some(of) = self.known.refined(ty) {
-        if !self.is_method_of(ty, name) && (self.is_method_of(of, name) || builtin(name) is Some(_)) {
-            base_type = of
-            ty = of
-        }
+    if let Some(of) = self.known.refined(ty) and !self.is_method_of(ty, name) && (self.is_method_of(of, name) || builtin(name) is Some(_)) {
+        base_type = of
+        ty = of
     }
     if name == "drop" && self.is_affine(ty) {
         return Err("drop runs by itself when the owner is done with it: drop(x) ends it early")
     }
-    if let Some(key) = ty.key() {
-        if self.has_method(key, name)? {
-            let method = "{key}.{name}"
-            let (called, all) = self.called_global(note, method, args)?
-            let ret = if method == HOLD && !self.in_prelude {
-                self.hold(note, called, base, ty, all)?
-            } else {
-                self.apply_method(note, called, base, ty, all)?
-            }
-            note.callee = Some(.Method(method))
-            return Ok(ret)
+    if let Some(key) = ty.key() and self.has_method(key, name)? {
+        let method = "{key}.{name}"
+        let (called, all) = self.called_global(note, method, args)?
+        let ret = if method == HOLD && !self.in_prelude {
+            self.hold(note, called, base, ty, all)?
+        } else {
+            self.apply_method(note, called, base, ty, all)?
         }
+        note.callee = Some(.Method(method))
+        return Ok(ret)
     }
-    if let .Param(i) = ty {
-        if let Some((trait_name, method)) = self.method_of_param(i, name)? {
-            self.use_type(trait_name)
-            let f = "{trait_name}.{name}"
-            let first = self.instances.len()
-            let of = self.instantiate_trait_method(method.scheme, f)
-            self.note_callee_type(note, of)
-            let all = self.arranged(note, f, method.slots, args)?
-            let ret = self.apply_method(note, Called { name: f, ty: of, slots: method.slots, owns: [], first }, base, ty, all)?
-            note.callee = Some(.Trait(name))
-            return Ok(ret)
-        }
+    if let .Param(i) = ty and let Some((trait_name, method)) = self.method_of_param(i, name)? {
+        self.use_type(trait_name)
+        let f = "{trait_name}.{name}"
+        let first = self.instances.len()
+        let of = self.instantiate_trait_method(method.scheme, f)
+        self.note_callee_type(note, of)
+        let all = self.arranged(note, f, method.slots, args)?
+        let ret = self.apply_method(note, Called { name: f, ty: of, slots: method.slots, owns: [], first }, base, ty, all)?
+        note.callee = Some(.Trait(name))
+        return Ok(ret)
     }
     if name == "index" && self.known.is_enum(ty) {
         return self.index_call(note, ty, args)
@@ -517,10 +505,8 @@ fn Checker.apply_method(self, note: Note, called: Called, base: Expr, base_type:
         }
         self.not_walked(base)?
     }
-    if let Some(global) = self.known.globals.get(method) {
-        if let Some(i) = global.changes {
-            self.list_may_change(all[i])?
-        }
+    if let Some(global) = self.known.globals.get(method) and let Some(i) = global.changes {
+        self.list_may_change(all[i])?
     }
     self.call_gives(note, call, ret, lent + self.items_lent(call))
 }
@@ -573,7 +559,7 @@ fn Checker.no_method(self, ty: Ty, name: Str) -> Str {
 /// What to write in place of `x.name()`, on a value of the type `key`, which has no such method.
 fn Checker.instead_of(self, key: Str, name: Str) -> Str {
     // map, filter, sum and the like are methods of Iter.
-    if let (true, Some(global)) = (["List", "Range", "Str"].contains(key), self.known.globals.get("Iter.{name}")) {
+    if ["List", "Range", "Str"].contains(key) and let Some(global) = self.known.globals.get("Iter.{name}") {
         let makes_iter = match global.scheme.ty { .Fn { ret: .Iter { .. }, .. } => true, _ => false }
         let source = if key == "Str" { "s.chars()" } else { "xs.iter()" }
         return ": {name} is a method of Iter, so write {source}.{name}(...){if makes_iter { ".to_list() for a list" } else { "" }}"

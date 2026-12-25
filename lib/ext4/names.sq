@@ -467,11 +467,9 @@ fn Volume<D>.put_block(self, folder: Inode, i: Int, own data: Bytes) -> Result<N
     requires i >= 0 && data.len() == self.superblock.block_size
 {
     let now = self.inode(folder.number)?
-    if i < self.blocks_of(now) {
-        if let Some(at) = self.run(now, i)?.start {
-            self.blocks.put(at, data)
-            return self.put_base(folder.number, self.base(folder.number)?, true)
-        }
+    if i < self.blocks_of(now) and let Some(at) = self.run(now, i)?.start {
+        self.blocks.put(at, data)
+        return self.put_base(folder.number, self.base(folder.number)?, true)
     }
     self.put_contents(now, i * self.superblock.block_size, data)
 }

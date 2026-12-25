@@ -406,11 +406,9 @@ fn Connection.advance(self, acked: Int, now: Int) {
         self.timed = None
     }
     self.patience.tries = 0
-    if let Some(probe) = self.probe {
-        if acked >= probe.end {
-            self.path.passed(probe.size)
-            self.probe = None
-        }
+    if let Some(probe) = self.probe and acked >= probe.end {
+        self.path.passed(probe.size)
+        self.probe = None
     }
     if acked == 1 {
         // That was only our SYN.
