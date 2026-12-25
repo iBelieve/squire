@@ -42,7 +42,7 @@
 // cmp      = range [("==" | "!=" | "===" | "!==" | "<" | "<=" | ">" | ">=") range | "is" pattern]
 //                                                    (`is` is a name anywhere else)
 // range    = sum [(".." | "..=") sum];  sum = product {("+" | "-") product}
-// product  = unary {("*" | "/" | "%") unary};  unary = ("-" | "!") unary | "available" NAME | postfix
+// product  = unary {("*" | "/" | "%") unary};  unary = ("-" | "!") unary | "available" NAME | "start" postfix | postfix
 // postfix  = primary {"(" args ")" | "[" expr "]" (a range: a slice) | "." NAME ["(" args ")"] | "." INT | "?"}
 // primary  = INT | FLOAT | STRING | "true" | "false" | "nil" | NAME
 //          | "(" expr ")" | "(" expr "," expr {"," expr} ")" | "[" [expr {"," expr}] "]" | block
@@ -106,6 +106,7 @@ use @/tree/{Maker, Mention, Method, Name, Named, Needed, Op, Package, Param, Par
 use @/tree/{Type, TypeBody, TypeDef, Used}
 use @/notes/FunctionNote
 use @/numbers/whole
+use @/start/started_call
 
 let COMPTIME_IN_METHOD = "only a function that is no method takes a comptime type parameter"
 
@@ -608,10 +609,8 @@ fn Parser.interfaces(self, at: Pos, hint: Str) -> Result<InterfaceUse, SyntaxErr
     let is_list = parts[1] == "" && self.is(.LBrace)
     let listed = if is_list { self.used_names()? } else { [] }
     let (name, version) = versioned(if !is_list { parts[1] } else if self.is(.At) { self.path() } else { "" })
-    if let Some(numbers) = version {
-        if !is_version(numbers) {
-            return Err(wrong_at(at, "`{numbers}` is not a version: {hint}"))
-        }
+    if let Some(numbers) = version and !is_version(numbers) {
+        return Err(wrong_at(at, "`{numbers}` is not a version: {hint}"))
     }
     let names = if is_list { listed } else { [Used { at, name, alias: None }] }
     for Used { name: one, alias, .. } in names {
@@ -792,10 +791,8 @@ fn Parser.contract(self) -> Result<List<Stmt>, SyntaxError> {
 
 /// Note the `///` comment on `of`, which starts at `at`, the byte `start`.
 fn Parser.note_doc(self, of: Str, at: Pos, start: U32) {
-    if at.line != replace(self.documented, at.line) {
-        if let Some(text) = doc_above(self.source, int(start)) {
-            self.docs.push(Doc { of, text })
-        }
+    if at.line != replace(self.documented, at.line) and let Some(text) = doc_above(self.source, int(start)) {
+        self.docs.push(Doc { of, text })
     }
 }
 
@@ -1010,10 +1007,8 @@ fn Parser.names_none(self, tokens: List<Token>, resources: List<(Str, Str)>, stm
     for token in tokens {
         match token.tok {
             .Name(name) => {
-                if let Some((_, owner)) = resources.iter().find(fn(r) { r.0 == name }) {
-                    if !stmts.iter().any(fn(s) { has_case(s, name) }) {
-                        return Err(wrong_at(token.at, "{name} is a resource of a contract only (interface {owner}): nothing here serves it, so only an interface block can name it"))
-                    }
+                if let Some((_, owner)) = resources.iter().find(fn(r) { r.0 == name }) and !stmts.iter().any(fn(s) { has_case(s, name) }) {
+                    return Err(wrong_at(token.at, "{name} is a resource of a contract only (interface {owner}): nothing here serves it, so only an interface block can name it"))
                 }
             }
             .Interp(pieces) => {
@@ -1996,10 +1991,8 @@ fn Parser.symmetric(self, params: List<Param>) -> Result<List<Str>, SyntaxError>
         if params[at].default is Some(_) {
             return Err(self.error("{name} has a default, so a call names it anyway: leave it out of symmetric"))
         }
-        if let Some(last) = names.last() {
-            if at == 0 || params[at - 1].name != last || params[at - 1].ty != params[at].ty {
-                return Err(self.error("symmetric is for parameters of one type side by side, in order: {last} and {name} are not"))
-            }
+        if let Some(last) = names.last() and at == 0 || params[at - 1].name != last || params[at - 1].ty != params[at].ty {
+            return Err(self.error("symmetric is for parameters of one type side by side, in order: {last} and {name} are not"))
         }
         names.push(name)
         if !self.eat(.Comma) {
@@ -2037,13 +2030,11 @@ fn Parser.claims(self, owner: Option<Str>, params: List<Param>) -> Result<Claims
             }
             continue
         }
-        if let (false, Some(interface_name)) = (ends, mixed_in(condition)) {
+        if !ends and let Some(interface_name) = mixed_in(condition) {
             return Err(wrong_at(at, "give this a requires of its own: requires available {interface_name}"))
         }
-        if let .Var(called) = condition.kind {
-            if is_capital(called.text) {
-                return Err(wrong_at(at, "requires takes a condition: write requires available {called.text}"))
-            }
+        if let .Var(called) = condition.kind and is_capital(called.text) {
+            return Err(wrong_at(at, "requires takes a condition: write requires available {called.text}"))
         }
         let Some(name) = owner else {
             return Err(wrong_at(at, "only a function with a name has requires and ensures"))
@@ -2108,11 +2099,9 @@ fn Parser.condition(self, params: List<Param>, ends: Bool) -> Result<(Expr, List
 /// here: else nothing is taken.
 fn Parser.result_pattern(self) -> Option<Pattern> {
     let (at, nesting) = (self.at, self.nesting)
-    if let Ok(pattern) = self.pattern() {
-        if self.eat(.FatArrow) {
-            self.skip_newlines()
-            return Some(pattern)
-        }
+    if let Ok(pattern) = self.pattern() and self.eat(.FatArrow) {
+        self.skip_newlines()
+        return Some(pattern)
     }
     self.at = at
     self.nesting = nesting
@@ -2476,6 +2465,7 @@ fn Parser.unary(self) -> Result<Expr, SyntaxError> {
             }
             _ => return self.postfix(),
         },
+        .Name("start") if self.starts_call() => return self.started(),
         _ => return self.postfix(),
     }
     self.at += 1
@@ -2490,6 +2480,25 @@ fn Parser.unary(self) -> Result<Expr, SyntaxError> {
         _ => .Await(operand),
     }
     Ok(Expr.of(at, kind))
+}
+
+/// Whether the word `start` here starts a call as a task: one is after it. It is a name
+/// anywhere else.
+fn Parser.starts_call(self) -> Bool { match self.ahead(1) { .Name(name) => name != "is", .Await => true, _ => false } }
+
+/// `start f(x)`: a call of a function that makes the call, with what the task keeps for it.
+fn Parser.started(self) -> Result<Expr, SyntaxError> {
+    let at = self.pos()
+    self.at += 1
+    if self.is(.Await) {
+        return Err(self.wrong("start does not wait for the call, so leave out await: start f(x)"))
+    }
+    let first = self.pos()
+    let call = self.postfix()?
+    match started_call(at, call) {
+        Some(made) => Ok(Expr.of(at, .Start(made))),
+        None => Err(wrong_at(first, "start takes a call, like start f(x)")),
+    }
 }
 
 /// A list's items, up to its `]`, which this takes.
@@ -2551,10 +2560,8 @@ fn Parser.postfix(self) -> Result<Expr, SyntaxError> {
             .LParen if self.in_ensures && is_old(expr) => self.old(expr.at)?,
             .LParen => {
                 self.at += 1
-                if let .Var(called) = expr.kind {
-                    if called.text == "print" && !self.tested {
-                        self.prints = true
-                    }
+                if let .Var(called) = expr.kind and called.text == "print" && !self.tested {
+                    self.prints = true
                 }
                 // A call is where what it calls is: `f` in `f(x)`.
                 Expr.of(expr.at, .Call { callee: expr, args: self.args()? })
@@ -2593,10 +2600,8 @@ fn Parser.member(self, base: Expr) -> Result<ExprKind, SyntaxError> {
         return Ok(.Field { base, name: "{n}" })
     }
     let name = self.name()?
-    if let .Var(of) = base.kind {
-        if is_capital(of.text) {
-            self.mention(base.at, of: of.text, name)
-        }
+    if let .Var(of) = base.kind and is_capital(of.text) {
+        self.mention(base.at, of: of.text, name)
     }
     Ok(if self.eat(.LParen) { .Method { base, name, args: self.args()? } } else { .Field { base, name } })
 }
@@ -2891,12 +2896,12 @@ fn Conditions.nested(self, at: Pos, then: Then, leave: Option<StmtKind>) -> Expr
 
 fn Condition.inside(self, at: Pos, then: Then, leave: Option<StmtKind>, is_last: Bool) -> Expr {
     // `let x = f() and x > 3`: a name for the conditions after it, which always fits.
-    if let (.Fits { at: start, pattern, value }, false) = (self, is_last) {
+    if let .Fits { at: start, pattern, value } = self and !is_last {
         let names = pattern.texts().len()
         let named: Option<StmtKind> = match pattern {
             .Bind(name) => Some(.Let { name, ty: None, value, mutable: false }),
-            _ if names > 0 && pattern.only_unpacks() => Some(.Unpack { pattern, value }),
-            _ if pattern.only_unpacks() => Some(.Let { name: Name.of("_"), ty: None, value, mutable: false }),
+            _ if names > 0 && pattern.is_plain() => Some(.Unpack { pattern, value }),
+            _ if pattern.is_plain() => Some(.Let { name: Name.of("_"), ty: None, value, mutable: false }),
             _ => None,
         }
         if let Some(kind) = named {
@@ -2904,6 +2909,16 @@ fn Condition.inside(self, at: Pos, then: Then, leave: Option<StmtKind>, is_last:
         }
     }
     self.runs(at, then, leave.map(fn(kind) { Expr.of(at, .Block([stmt_of(at, kind)])) }))
+}
+
+/// Whether it fits every value, by how it is written: names and `_` only, but for a case's.
+fn Pattern.is_plain(self) -> Bool {
+    match self {
+        .Any | .Bind(_) => true,
+        .Tuple(parts) => parts.iter().all(Pattern.is_plain),
+        .Fields { maker: .Record(_), fields, .. } => fields.iter().all(fn(f) { f.pattern.is_plain() }),
+        _ => false,
+    }
 }
 
 fn stmt_of(at: Pos, kind: StmtKind) -> Stmt { Stmt { at, end: at.line, public: false, kind } }
@@ -3184,11 +3199,9 @@ fn Parser.range_pattern(self) -> Result<Pattern, SyntaxError> {
         }
         _ => {}
     }
-    if let (Some(low), Some(high)) = (first, last) {
-        if high.is_less(low) || (!included && high == low) {
-            let dots = if included { "..=" } else { ".." }
-            return Err(self.wrong("nothing is in {from}{dots}{high.shown(is_char: chars)}: a range goes from low to high"))
-        }
+    if let (Some(low), Some(high)) = (first, last) and high.is_less(low) || (!included && high == low) {
+        let dots = if included { "..=" } else { ".." }
+        return Err(self.wrong("nothing is in {from}{dots}{high.shown(is_char: chars)}: a range goes from low to high"))
     }
     Ok(.Range { chars, start: first, end: last, included })
 }

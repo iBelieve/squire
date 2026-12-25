@@ -53,6 +53,8 @@ pub class Global {
     /// Whether it is a static function, `fn Counter.new(...)`, called on the
     /// type rather than on a value.
     var is_static: Bool,
+    /// For a function, whether it can start tasks, itself or through others.
+    var starts: Bool,
     /// For a function, which parameters are `own`: it takes those resources for
     /// good.
     var owns: List<Bool>,
@@ -85,6 +87,7 @@ pub fn Global.new(scheme: Scheme, kind: Kind) -> Global {
         uses: Set(),
         held: [],
         is_static: false,
+        starts: false,
         owns: [],
         slots: None,
         changes: None,
@@ -250,10 +253,8 @@ pub fn Known.add_code(self, program: List<Stmt>) {
             .Impl(def) => {
                 // Those it leaves to the trait may have had code of their own.
                 for name in self.defaults.keys().to_list() {
-                    if let Some((of, method)) = method_parts(name) {
-                        if of == def.trait_name.means {
-                            let _ = self.code.remove("{def.target.means}.{method}")
-                        }
+                    if let Some((of, method)) = method_parts(name) and of == def.trait_name.means {
+                        let _ = self.code.remove("{def.target.means}.{method}")
                     }
                 }
                 for method in def.methods {

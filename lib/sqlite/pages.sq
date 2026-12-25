@@ -272,7 +272,7 @@ pub fn Pages<F>.read(self, number: Int) -> Result<Bytes, Str> {
 }
 
 fn Pages<F>.keep(self, page: Page) -> Nil {
-    if self.kept.len() >= min(KEPT, KEPT_BYTES / self.size) and let Some(first) = self.kept.keys().find(fn(_) { true }) {
+    if self.kept.len() >= min(KEPT, KEPT_BYTES / self.size) and let Some(first) = self.kept.keys().first() {
         let _ = self.kept.remove(first)
     }
     self.kept.insert(page.number, page)

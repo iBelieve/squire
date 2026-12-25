@@ -151,9 +151,8 @@ fn read_args(args: List<Str>) -> Result<Asked, Str> {
                 body = bytes(value)
             }
             "--header" => {
-                let colon = value.byte_find(":").ok_or("{value} is no header: {usage}")?
-                let rest = value.byte_slice(start: colon + 1, end: value.byte_len())
-                headers.push((value.byte_slice(start: 0, end: colon), rest.trim()))
+                let (name, rest) = value.split_once(":").ok_or("{value} is no header: {usage}")?
+                headers.push((name, rest.trim()))
             }
             _ => return Err(usage)
         }
@@ -192,11 +191,9 @@ fake Http {
 
     /// `data`, `step` bytes at a time.
     fn parts(own data: Bytes, step: Int) -> Stream<Bytes, Str> {
-        var at = 0
-        while at < data.len() {
+        for part in data.chunks(step) {
             await yield_now()
-            yield data[at..min(at + step, data.len())]
-            at += step
+            yield part
         }
     }
 }
@@ -220,7 +217,7 @@ test "a long response is cut" {
 test "a response is printed while it comes" {
     assert_eq(await run(["fetch", "--stream", "--post", "one\ntwo and three\n", "https://a.test/"]), Ok(nil))
     // A line too long to wait for the end of.
-    assert_eq(await run(["fetch", "--stream", "--post", ["long"].repeat(5000).join(""), "https://a.test/"]), Ok(nil))
+    assert_eq(await run(["fetch", "--stream", "--post", "long".repeat(5000), "https://a.test/"]), Ok(nil))
     assert_eq(asked, 2)
 }
 

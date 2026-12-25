@@ -145,10 +145,8 @@ fn Checker.iter_where_made(self, expr: Expr, ty: Ty) -> Result<Nil, Str> {
 
 /// The type of `expr`, by its kind.
 pub fn Checker.kind_type(self, expr: Expr, wanted: Option<Ty>) -> Result<Ty, Str> {
-    if let Some(ty) = wanted {
-        if let Some(found) = self.refined_literal(expr, ty)? {
-            return Ok(found)
-        }
+    if let Some(ty) = wanted and let Some(found) = self.refined_literal(expr, ty)? {
+        return Ok(found)
     }
     match expr.kind {
         .Nil => Ok(.Nil),
@@ -189,6 +187,7 @@ fn Checker.running_type(self, expr: Expr, wanted: Option<Ty>) -> Result<Ty, Str>
             let _ = self.under.pop()
             Ok(ty)
         }
+        .Start(call) => self.start_type(call),
         .Try(inner) => self.try_type(inner, note),
         .Block(body) => self.block_for(body, wanted),
         .Body(body) => self.body(body),
@@ -243,10 +242,8 @@ fn Checker.tuple_type(self, parts: List<Expr>, wanted: Option<Ty>) -> Result<Ty,
 
 fn Checker.interpolated(self, pieces: List<Piece>) -> Result<Ty, Str> {
     for piece in pieces {
-        if let .Code(expr) = piece {
-            if holds_iter(self.unknowns.resolve_deep(self.expr(expr)?)) {
-                return Err("a string cannot show an Iter: use its items, like it.to_list()")
-            }
+        if let .Code(expr) = piece and holds_iter(self.unknowns.resolve_deep(self.expr(expr)?)) {
+            return Err("a string cannot show an Iter: use its items, like it.to_list()")
         }
     }
     Ok(.Str)
@@ -460,10 +457,8 @@ fn Checker.has_identity(self, op: Op, ty: Ty) -> Result<Nil, Str> {
     if self.is_affine(known) {
         return Err("resources cannot be compared ({shown})")
     }
-    if let .Named { name, .. } = known {
-        if collection(known) is None && self.is_class(name) {
-            return Ok(nil)
-        }
+    if let .Named { name, .. } = known and collection(known) is None && self.is_class(name) {
+        return Ok(nil)
     }
     let instead = if op == .Same { "==" } else { "!=" }
     Err("{op.shown()} asks whether two values are the same object of a class, and {shown} is not a class: write {instead}")
@@ -531,10 +526,8 @@ fn Checker.try_type(self, inner: Expr, note: Note) -> Result<Ty, Str> {
     let Some(f) = self.functions.last() else {
         return self.try_at_top(known)
     }
-    if let .Named { name: "Result", args } = known {
-        if (is_loan || f.lends) && self.is_affine(args[1]) {
-            return Err("? would give back the resource in an Err here, and what is lent and what is given do not mix: match on this")
-        }
+    if let .Named { name: "Result", args } = known and (is_loan || f.lends) && self.is_affine(args[1]) {
+        return Err("? would give back the resource in an Err here, and what is lent and what is given do not mix: match on this")
     }
     match known {
         .Named { name: "Option", args } => {

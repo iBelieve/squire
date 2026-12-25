@@ -6,7 +6,7 @@
 //! (`compile::tests`).
 
 use crate::compile::builtins as compiled;
-use crate::compile::stream;
+use crate::compile::{started, stream};
 use crate::interp::{Interp, range_len};
 use crate::types::Width;
 use crate::value::{Floats, Held, Value, by_name, compare, copied, float_plain, graft, hash, quote, sorted};
@@ -66,6 +66,7 @@ pub fn changes(name: &str) -> bool {
     matches!(
         name,
         "push"
+            | "push_all"
             | "insert"
             | "pop"
             | "pop_first"
@@ -305,6 +306,27 @@ pub const BUILTINS: &[Builtin] = &[
             let mut items = items.change();
             interp.check_len(items.len() + 1)?;
             items.push(item);
+            Ok(Value::Nil)
+        },
+    },
+    Builtin {
+        name: "push_all",
+        // It charges for the items it copies.
+        walks: false,
+        method: true,
+        effect: Does::Changes,
+        compile: compiled::push_all,
+        doc: "xs.push_all(more)   add a copy of each item of the list more to the end of the list xs",
+        run: |interp, args| {
+            let (Value::List(items), Value::List(more)) = (&args[0], &args[1]) else {
+                return Err("bad arguments".into());
+            };
+            interp.changeable(items)?;
+            // A copy first: they can be the same list.
+            let more = copied(&more.borrow());
+            interp.charge_builtin(more.len())?;
+            interp.check_len(items.borrow().len() + more.len())?;
+            items.change().extend(more);
             Ok(Value::Nil)
         },
     },
@@ -747,6 +769,46 @@ pub const BUILTINS: &[Builtin] = &[
         doc: "__stop(w)           end the writer w at the yield where it waits",
         // The interpreter runs it (`interp::Interp::call_builtin`).
         run: |_, _| Err("runs only in a Stream".into()),
+    },
+    Builtin {
+        name: "__done",
+        walks: false,
+        method: false,
+        effect: Does::Nothing,
+        compile: started::done,
+        doc: "__done(t) -> Bool   whether the work t that start started is done",
+        // The interpreter's scheduler knows (`interp::Interp::of_work`).
+        run: |_, _| Err("runs only in a Task".into()),
+    },
+    Builtin {
+        name: "__result",
+        walks: false,
+        method: false,
+        effect: Does::Nothing,
+        compile: started::result,
+        doc: "__result(t) -> T    what the work t, which is done, gave",
+        // The interpreter's scheduler has it (`interp::Interp::of_work`).
+        run: |_, _| Err("runs only in a Task".into()),
+    },
+    Builtin {
+        name: "__end",
+        walks: false,
+        method: false,
+        effect: Does::Runs,
+        compile: started::end,
+        doc: "__end(t)            ask the work t to stop where it waits",
+        // The interpreter's scheduler does it (`interp::Interp::of_work`).
+        run: |_, _| Err("runs only in a Task".into()),
+    },
+    Builtin {
+        name: "__finish",
+        walks: false,
+        method: false,
+        effect: Does::Runs,
+        compile: started::finish,
+        doc: "__finish(starts)    the running task does not stop from __finish(true) until __finish(false), and whether it is to stop where it waits next",
+        // The interpreter's scheduler does it (`interp::Interp::finish_first`).
+        run: |_, _| Err("runs only in a Lock".into()),
     },
     Builtin {
         name: "u8",

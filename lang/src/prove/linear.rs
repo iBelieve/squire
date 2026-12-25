@@ -77,6 +77,14 @@ pub struct Sum {
 /// unknown to it, so that none of its own sums overflows.
 const HUGE: i128 = 1 << 100;
 
+/// How many times `terms` have `x`.
+fn count(terms: &[(Unknown, i128)], x: Unknown) -> i128 {
+    match terms.binary_search_by_key(&x, |t| t.0) {
+        Ok(i) => terms[i].1,
+        Err(_) => 0,
+    }
+}
+
 fn small(n: i128) -> Option<i128> {
     (-HUGE..=HUGE).contains(&n).then_some(n)
 }
@@ -181,10 +189,43 @@ impl Sum {
 
     /// How many times it has `x`.
     fn count(&self, x: Unknown) -> i128 {
-        match self.terms.binary_search_by_key(&x, |t| t.0) {
-            Ok(i) => self.terms[i].1,
-            Err(_) => 0,
+        count(&self.terms, x)
+    }
+
+    /// Make this `n * a + m * b`, as tight as [`Sum::tight`]. False if a number
+    /// in it is too big.
+    fn join(&mut self, [(n, a), (m, b)]: [(i128, &Row); 2]) -> bool {
+        self.terms.clear();
+        let (mut i, mut j) = (0, 0);
+        let mut by = 0;
+        let sum = |c: i128, d: i128| small(small(c.checked_mul(n)?)?.checked_add(small(d.checked_mul(m)?)?)?);
+        while i < a.terms.len() || j < b.terms.len() {
+            let x = a.terms.get(i).map_or(Unknown::MAX, |t| t.0);
+            let y = b.terms.get(j).map_or(Unknown::MAX, |t| t.0);
+            let (mut c, mut d) = (0, 0);
+            if x <= y {
+                c = a.terms[i].1;
+                i += 1;
+            }
+            if y <= x {
+                d = b.terms[j].1;
+                j += 1;
+            }
+            let Some(count) = sum(c, d) else { return false };
+            if count != 0 {
+                self.terms.push((x.min(y), count));
+                by = if by == 1 { 1 } else { divisor(by, count) };
+            }
         }
+        let Some(constant) = sum(a.constant, b.constant) else {
+            return false;
+        };
+        self.constant = constant;
+        if by > 1 {
+            self.terms.iter_mut().for_each(|(_, n)| *n /= by);
+            self.constant = constant.div_euclid(by);
+        }
+        true
     }
 
     /// With `with(x)` for each unknown `x` that it gives one for.
@@ -447,14 +488,18 @@ impl Seen {
 type Sides = u64;
 
 /// Sums that are each 0 or more: by its terms, the least constant.
-type Sums = HashMap<Vec<(Unknown, i128)>, (i128, Sides)>;
+type Sums = HashMap<Terms, (i128, Sides)>;
+
+/// The terms of a sum that is in several places.
+type Terms = Rc<[(Unknown, i128)]>;
 
 /// Put in `sums` that `sum` is 0 or more.
 fn note(sums: &mut Sums, sum: Sum, from: Sides) {
     let sum = sum.tight();
-    let least = sums.entry(sum.terms).or_insert((sum.constant, from));
-    if sum.constant < least.0 {
-        *least = (sum.constant, from);
+    match sums.get_mut(&sum.terms[..]) {
+        Some(least) if sum.constant < least.0 => *least = (sum.constant, from),
+        Some(_) => {}
+        None => drop(sums.insert(sum.terms.into(), (sum.constant, from))),
     }
 }
 
@@ -462,7 +507,7 @@ fn note(sums: &mut Sums, sum: Sum, from: Sides) {
 /// one of them does, or what they, or `bounds`, say of each of its unknowns.
 fn is_told(sums: &Sums, bounds: &[[Option<i128>; 2]], sum: &Sum) -> Option<Sides> {
     let sum = sum.clone().tight();
-    if let Some((c, from)) = sums.get(&sum.terms)
+    if let Some((c, from)) = sums.get(&sum.terms[..])
         && *c <= sum.constant
     {
         return Some(*from);
@@ -568,24 +613,29 @@ impl Unknowns {
     /// something about `goal`: the ones that share an unknown with it, or
     /// with another of these.
     fn relevant(&self, facts: &[Rc<Fact>], goal: &Fact) -> Vec<Rc<Fact>> {
-        let mut by_unknown: HashMap<Unknown, Vec<usize>> = HashMap::default();
+        // The facts that say something of each unknown: the place in `links` of
+        // the latest, which has that of the one before.
+        const NONE: usize = usize::MAX;
+        let mut last = vec![NONE; self.facts.len()];
+        let mut links: Vec<(usize, usize)> = Vec::with_capacity(facts.len() * 4);
         for (i, fact) in facts.iter().enumerate() {
-            fact.unknowns(&mut |x| {
-                let at = by_unknown.entry(x).or_default();
-                if at.last() != Some(&i) {
-                    at.push(i);
-                }
-            });
             if **fact == False {
                 return vec![fact.clone()];
             }
+            fact.unknowns(&mut |x| {
+                let last = &mut last[x as usize];
+                if links.get(*last).is_none_or(|(at, _)| *at != i) {
+                    links.push((i, *last));
+                    *last = links.len() - 1;
+                }
+            });
         }
         let mut out: Vec<Rc<Fact>> = Vec::new();
         let mut taken = vec![false; facts.len()];
-        let mut seen: HashSet<Unknown> = HashSet::default();
+        let mut seen = vec![false; self.facts.len()];
         let mut next: VecDeque<Unknown> = VecDeque::new();
-        let mut see = |x| {
-            if seen.insert(x) {
+        let mut see = |x: Unknown| {
+            if !std::mem::replace(&mut seen[x as usize], true) {
                 next.push_back(x);
             }
         };
@@ -606,7 +656,7 @@ impl Unknowns {
             out.extend(most.map(|n| one(-1, n)));
             let mut take = |fact: &Rc<Fact>| {
                 fact.unknowns(&mut |y| {
-                    if seen.insert(y) {
+                    if !std::mem::replace(&mut seen[y as usize], true) {
                         next.push_back(y);
                     }
                 });
@@ -614,10 +664,12 @@ impl Unknowns {
             };
             self.facts[x as usize].iter().for_each(&mut take);
             // The latest are the likeliest to help.
-            for i in by_unknown.get(&x).into_iter().flatten().rev() {
+            let mut at = last[x as usize];
+            while let Some((i, before)) = links.get(at) {
                 if !std::mem::replace(&mut taken[*i], true) {
                     take(&facts[*i]);
                 }
+                at = *before;
             }
         }
         out
@@ -667,10 +719,18 @@ impl Known {
 
     /// Take out the sums that `x` is in.
     fn take(&mut self, x: Unknown) -> Vec<(Sum, Sides)> {
-        let has = |terms: &Vec<(Unknown, i128)>| terms.binary_search_by_key(&x, |t| t.0).is_ok();
+        let has = |terms: &Terms| terms.binary_search_by_key(&x, |t| t.0).is_ok();
         let taken = self.sums.extract_if(|terms, _| has(terms));
         taken
-            .map(|(terms, (constant, from))| (Sum { terms, constant }, from))
+            .map(|(terms, (constant, from))| {
+                (
+                    Sum {
+                        terms: terms.to_vec(),
+                        constant,
+                    },
+                    from,
+                )
+            })
             .collect()
     }
 
@@ -754,7 +814,10 @@ impl Known {
             let numbers = match self.eliminate(work) {
                 Solved::Impossible(from) => return Some(from),
                 Solved::Suit(mut numbers) => {
-                    let rest = self.is.iter().map(|(x, sum)| (*x, value(sum, &numbers)));
+                    let rest = self
+                        .is
+                        .iter()
+                        .map(|(x, sum)| (*x, value(&sum.terms, sum.constant, &numbers)));
                     let rest: Vec<(Unknown, f64)> = rest.collect();
                     numbers.extend(rest);
                     Some(numbers)
@@ -863,53 +926,149 @@ impl Known {
 
     /// Whether the sums alone can all be 0 or more.
     fn eliminate(&self, work: &mut usize) -> Solved {
-        let mut now = Known {
-            sums: self.sums.clone(),
-            ..Known::default()
-        };
+        let mut table = Table::default();
+        for (terms, (constant, from)) in &self.sums {
+            table.add(terms.clone(), *constant, *from);
+        }
         // Each unknown taken out, with what bounds it from below and above.
         let mut out: Vec<(Unknown, Bounding, Bounding)> = Vec::new();
-        loop {
-            // The unknown that leaves the fewest sums goes first.
-            let mut signs: HashMap<Unknown, (usize, usize)> = HashMap::default();
-            for terms in now.sums.keys() {
-                for (x, n) in terms {
-                    let count = signs.entry(*x).or_default();
-                    if *n > 0 { count.0 += 1 } else { count.1 += 1 }
-                }
-            }
-            let Some((x, _)) = signs
-                .into_iter()
-                .min_by_key(|(x, (up, down))| ((up * down) as i64 - (up + down) as i64, *x))
-            else {
-                return Solved::Suit(suiting(&out));
-            };
+        let mut sum = Sum::default();
+        while let Some(x) = table.next() {
             let (up, down): (Bounding, Bounding) =
-                now.take(x).into_iter().partition(|(sum, _)| sum.count(x) > 0);
-            for (a, from_a) in &up {
-                for (b, from_b) in &down {
-                    if *work == 0 || now.sums.len() > CROWD {
+                table.take(x).into_iter().partition(|row| row.count(x) > 0);
+            for a in &up {
+                for b in &down {
+                    if *work == 0 || table.count > CROWD {
                         return Solved::Unclear;
                     }
                     *work -= 1;
                     let (n, m) = (a.count(x), -b.count(x));
                     let by = divisor(n, m);
                     // m * a + n * b, which has no x.
-                    if let Some(sum) = a.times(m / by).and_then(|a| a.plus(n / by, b)) {
-                        now.not_negative(sum, from_a | from_b);
+                    if !sum.join([(m / by, a), (n / by, b)]) {
+                        continue;
                     }
-                    if let Some(from) = now.contradiction {
+                    let from = a.from | b.from;
+                    if !sum.terms.is_empty() {
+                        table.note(&sum, from);
+                    } else if sum.constant < 0 {
                         return Solved::Impossible(from);
                     }
                 }
             }
             out.push((x, up, down));
         }
+        Solved::Suit(suiting(&out))
+    }
+}
+
+/// A sum that is 0 or more, and which sides that is from.
+#[derive(Debug, Clone)]
+struct Row {
+    terms: Terms,
+    constant: i128,
+    from: Sides,
+}
+
+impl Row {
+    /// How many times it has `x`.
+    fn count(&self, x: Unknown) -> i128 {
+        count(&self.terms, x)
+    }
+}
+
+/// Sums that are each 0 or more, to take one unknown out of after the other.
+#[derive(Debug, Default)]
+struct Table {
+    /// None where one was taken out.
+    rows: Vec<Option<Row>>,
+    /// How many there are.
+    count: usize,
+    /// Where each is, by its terms.
+    places: HashMap<Terms, usize>,
+    /// The place in `unknowns` of each.
+    known: HashMap<Unknown, usize>,
+    unknowns: Vec<Column>,
+}
+
+/// Where an unknown of a [`Table`] is.
+#[derive(Debug)]
+struct Column {
+    x: Unknown,
+    /// The rows that have it, and those that had it and were taken out.
+    rows: Vec<usize>,
+    /// How many have it more and less than 0 times.
+    up: usize,
+    down: usize,
+}
+
+impl Table {
+    fn add(&mut self, terms: Terms, constant: i128, from: Sides) {
+        let place = self.rows.len();
+        for (x, n) in &*terms {
+            let i = *self.known.entry(*x).or_insert_with(|| {
+                self.unknowns.push(Column {
+                    x: *x,
+                    rows: Vec::new(),
+                    up: 0,
+                    down: 0,
+                });
+                self.unknowns.len() - 1
+            });
+            let column = &mut self.unknowns[i];
+            column.rows.push(place);
+            *if *n > 0 { &mut column.up } else { &mut column.down } += 1;
+        }
+        self.places.insert(terms.clone(), place);
+        self.rows.push(Some(Row {
+            terms,
+            constant,
+            from,
+        }));
+        self.count += 1;
+    }
+
+    /// Put in that `sum` is 0 or more.
+    fn note(&mut self, sum: &Sum, from: Sides) {
+        let place = self.places.get(&sum.terms[..]);
+        match place.and_then(|place| self.rows[*place].as_mut()) {
+            Some(row) if sum.constant < row.constant => (row.constant, row.from) = (sum.constant, from),
+            Some(_) => {}
+            None => self.add(sum.terms[..].into(), sum.constant, from),
+        }
+    }
+
+    /// The unknown to take out next: the one that leaves the fewest sums.
+    fn next(&self) -> Option<Unknown> {
+        let there = self.unknowns.iter().filter(|column| column.up + column.down > 0);
+        let next = there.min_by_key(|column| {
+            let (up, down) = (column.up as i64, column.down as i64);
+            (up * down - (up + down), column.x)
+        });
+        next.map(|column| column.x)
+    }
+
+    /// Take out the sums that `x` is in.
+    fn take(&mut self, x: Unknown) -> Bounding {
+        let places = std::mem::take(&mut self.unknowns[self.known[&x]].rows);
+        let rows: Bounding = places
+            .into_iter()
+            .filter_map(|place| self.rows[place].take())
+            .collect();
+        for row in &rows {
+            self.places.remove(&row.terms);
+            for (x, n) in &*row.terms {
+                let column = &mut self.unknowns[self.known[x]];
+                *if *n > 0 { &mut column.up } else { &mut column.down } -= 1;
+            }
+        }
+        self.count -= rows.len();
+        rows
     }
 }
 
 /// Sums that say how large an unknown is at least, or at most.
-type Bounding = Vec<(Sum, Sides)>;
+type Bounding = Vec<Row>;
 
 /// What is known of sums that all are 0 or more.
 enum Solved {
@@ -924,7 +1083,7 @@ enum Solved {
 fn suiting(out: &[(Unknown, Bounding, Bounding)]) -> HashMap<Unknown, f64> {
     let mut numbers = HashMap::default();
     for (x, up, down) in out.iter().rev() {
-        let bound = |(sum, _): &(Sum, Sides)| -value(sum, &numbers) / sum.count(*x) as f64;
+        let bound = |row: &Row| -value(&row.terms, row.constant, &numbers) / row.count(*x) as f64;
         let least = up.iter().map(bound).fold(f64::NEG_INFINITY, f64::max);
         let most = down.iter().map(bound).fold(f64::INFINITY, f64::min);
         let whole = if least > 0.0 {
@@ -937,10 +1096,10 @@ fn suiting(out: &[(Unknown, Bounding, Bounding)]) -> HashMap<Unknown, f64> {
     numbers
 }
 
-/// What `sum` is with these numbers, and 0 for any other unknown.
-fn value(sum: &Sum, numbers: &HashMap<Unknown, f64>) -> f64 {
+/// What a sum is with these numbers, and 0 for any other unknown.
+fn value(terms: &[(Unknown, i128)], constant: i128, numbers: &HashMap<Unknown, f64>) -> f64 {
     let one = |(x, n): &(Unknown, i128)| numbers.get(x).unwrap_or(&0.0) * *n as f64;
-    sum.terms.iter().map(one).sum::<f64>() + sum.constant as f64
+    terms.iter().map(one).sum::<f64>() + constant as f64
 }
 
 /// How far off `value` may be: not at all with small numbers, but the least and
@@ -960,8 +1119,8 @@ fn is_so(fact: &Fact, numbers: &HashMap<Unknown, f64>) -> bool {
     match fact {
         True => true,
         False => false,
-        NotNegative(sum) => value(sum, numbers) >= rounded(sum, numbers),
-        Zero(sum) => value(sum, numbers) == 0.0 && rounded(sum, numbers) == 0.0,
+        NotNegative(sum) => value(&sum.terms, sum.constant, numbers) >= rounded(sum, numbers),
+        Zero(sum) => value(&sum.terms, sum.constant, numbers) == 0.0 && rounded(sum, numbers) == 0.0,
         All(facts) => facts.iter().all(|fact| is_so(fact, numbers)),
         Any(facts) => facts.iter().any(|fact| is_so(fact, numbers)),
     }

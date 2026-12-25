@@ -733,6 +733,26 @@ static CODES: &[Code] = &[
         patterns: &[" has a lock and takes another"],
     },
     Code {
+        name: "start",
+        title: "a task started where it cannot be",
+        explain: "start f(x) runs f(x) as a task beside the code that starts it, and gives a Task: keep that\n\
+                  as long as the task should run, as dropping it stops the task. The task can go on after the\n\
+                  code that started it, so what it is passed moves into it or is copied: nothing is lent to it,\n\
+                  and an Iter ends too soon for it. A module's top-level code and a drop cannot start one.\n\n\
+                  let task = start copy_all(from: old, to: new)\n\
+                  print(\"copying\")\n\
+                  let count = await task.result()",
+        patterns: &[
+            "dropping a task stops it",
+            "start takes a call",
+            "start does not wait for the call",
+            "a task goes on after the code that starts it",
+            "a task cannot give an Iter",
+            "tasks run only while",
+            " starts a task, and what drops ",
+        ],
+    },
+    Code {
         name: "todo",
         title: "code not written yet",
         explain: "todo() stands for code not written yet: it fits any type, so the code around it checks,\n\

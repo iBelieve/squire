@@ -260,10 +260,8 @@ fn Modules.library(self, package: Int, one: ItemUse, is_module: Bool) -> Result<
 fn Modules.offered(self, file: Int, name: Str) -> Result<Item, Str> {
     // A library's root passes on what its `pub use` lines name.
     for one in self.files[file].header.items {
-        if one.public {
-            if let Some(passed) = one.names.iter().find(fn(n) { n.alias.unwrap_or(n.name) == name }) {
-                return self.offered(self.target(file, one)?, passed.name)
-            }
+        if one.public and let Some(passed) = one.names.iter().find(fn(n) { n.alias.unwrap_or(n.name) == name }) {
+            return self.offered(self.target(file, one)?, passed.name)
         }
     }
     let path = self.sources.files[file].path
@@ -290,7 +288,7 @@ fn Modules.take(self) {
             for used in one.names {
                 if let Ok(item) = self.offered(target, used.name) {
                     let name = own_name(item.global)
-                    if let (Some(file), true) = (self.file_of(item.global), item.is_data && name == used.name) {
+                    if let Some(file) = self.file_of(item.global) and item.is_data && name == used.name {
                         item.global = name
                         self.taken.insert(name, self.sources.files[file].path)
                     }
@@ -466,10 +464,8 @@ pub fn Modules.file(self, file: Int, code: List<Placed>) {
     }
     for Placed { stmt, .. } in code {
         names.top(stmt)
-        if let .Fn(Function { receiver: Some(_), name: Some(name), .. }) = stmt.kind {
-            if !stmt.public && !self.faked.contains(name.means.split(".")[0]) {
-                self.private.push(Private { name: name.means, file })
-            }
+        if let .Fn(Function { receiver: Some(_), name: Some(name), .. }) = stmt.kind and !stmt.public && !self.faked.contains(name.means.split(".")[0]) {
+            self.private.push(Private { name: name.means, file })
         }
     }
     if self.left_out {
@@ -680,10 +676,8 @@ fn Names.exposes(self, what: Str, ty: Type, generics: List<Generic>) {
 }
 
 fn Names.exposes_name(self, what: Str, name: Str, generics: List<Generic>) {
-    if let Some(item) = self.modules.items[self.file].get(name) {
-        if !item.public && !generics.iter().any(fn(g) { g.name == name }) {
-            self.wrong("{what} is pub, but {name} in it is private to this file: mark {name} pub too")
-        }
+    if let Some(item) = self.modules.items[self.file].get(name) and !item.public && !generics.iter().any(fn(g) { g.name == name }) {
+        self.wrong("{what} is pub, but {name} in it is private to this file: mark {name} pub too")
     }
 }
 
@@ -995,7 +989,7 @@ fn Names.expr(self, expr: Expr) {
         }
         .Case(case) => self.case(case),
         .List(items) | .Tuple(items) => self.exprs(items),
-        .Not(value) | .Negative(value) | .Await(value) | .Try(value) | .Field { base: value, .. } => self.expr(value),
+        .Not(value) | .Negative(value) | .Await(value) | .Start(value) | .Try(value) | .Field { base: value, .. } => self.expr(value),
         .Binary { left, right, .. } | .Index { base: left, index: right } | .IfAll { all: left, otherwise: right } => {
             self.expr(left)
             self.expr(right)

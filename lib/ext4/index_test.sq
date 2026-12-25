@@ -10,7 +10,7 @@ use @/volume/Volume
 
 /// So long that three of them fit in a block.
 fn long_name(i: Int) -> Str {
-    "{i} is the number of a name that is so long that few fit in a block: " + ["-"].repeat(180).join("")
+    "{i} is the number of a name that is so long that few fit in a block: " + "-".repeat(180)
 }
 
 fn folder_of(volume: Volume<Memory>) -> Result<Inode, Str> {
@@ -73,13 +73,13 @@ test "a folder gets an index with its second block, and keeps it" {
 
 test "the room that removed names leave is used, in pieces too" {
     let (disk, volume) = with_names(.Checked, 0)?
-    let short = (0..30).iter().map(fn(i) { "{i}" + ["-"].repeat(50).join("") }).to_list()
+    let short = (0..30).iter().map(fn(i) { "{i}" + "-".repeat(50) }).to_list()
     add_names(volume, short)?
     let size = folder_of(volume)?.size
     for name in short.iter().skip(3) {
         volume.remove(folder_of(volume)?, name)?
     }
-    let long = (0..5).iter().map(fn(i) { "{i}" + ["+"].repeat(100).join("") }).to_list()
+    let long = (0..5).iter().map(fn(i) { "{i}" + "+".repeat(100) }).to_list()
     add_names(volume, long)?
     assert_eq((folder_of(volume)?.has_index, folder_of(volume)?.size), (true, size))
     assert_eq(names_on(disk)?, (short.iter().take(3).to_list() + long).sort())
@@ -247,7 +247,7 @@ const ENDS = [
 ]
 
 test "names with one hash can fill several blocks" {
-    let start = ["x"].repeat(240).join("")
+    let start = "x".repeat(240)
     let legacy = hasher(0, bytes(16), true).ok_or("there is no such kind")?
     let disk = formatted(.Wide)?
     disk.data[START + 0xfc] = 0

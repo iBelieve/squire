@@ -24,10 +24,10 @@
 
 use super::changes::{Changes, Doing, Lists, Program, Touched, is_counted, is_list, lends};
 use super::linear::{Fact, Facts, HARD_WORK, HashMap, HashSet, Sum, Unknown, Unknowns, WORK, divisor};
-use super::{Check, Found, Seen, Spot, Which, before_code};
+use super::{Check, Found, Rule, Seen, Spot, Which, before_code};
 use crate::ast::{
-    Args, At, BinOp, Block, Callee, CaseName, Expr, FieldsPattern, Filled, FnDef, Maker, Node, Param,
-    Pattern, Piece, Pos, Stmt, StmtKind, Target, UnOp, loop_head, walk as visit, walk_expr, walk_stmt,
+    Args, At, BinOp, Block, Callee, CaseName, Contract, Expr, FieldsPattern, Filled, FnDef, Maker, Node,
+    Param, Pattern, Piece, Pos, Stmt, StmtKind, Target, UnOp, loop_head, walk as visit, walk_expr, walk_stmt,
     yields,
 };
 use crate::builtins::{self, Does};
@@ -130,6 +130,8 @@ enum Part {
     CharLen,
     /// Itself, as a number.
     Number,
+    /// The Range that all the Ints an Iter gives are in.
+    Within,
 }
 
 /// Where code changes a list.
@@ -199,6 +201,8 @@ struct State {
     /// The things whose rules are in `facts`: an object's, for its fields as
     /// they are now.
     ruled: HashSet<u32>,
+    /// Those of which only the rules are that last.
+    lasting: HashSet<u32>,
     /// The objects that a method is changing, whose invariants may not be
     /// true now, with their classes.
     broken: Vec<(Rc<str>, Val)>,
@@ -240,8 +244,9 @@ enum Over<'e> {
     Numbers(&'e Rc<str>, Sum, Sum),
     /// So many items, of this type.
     Items(&'e Rc<str>, Sum, Ty),
-    /// Some number of items, which this gives.
-    Unknown(&'e Rc<str>, Ty, &'e At<Expr>),
+    /// Some number of items, which this gives: Ints from the first number to
+    /// before the second, if there are two.
+    Unknown(&'e Rc<str>, Ty, &'e At<Expr>, Option<(Sum, Sum)>),
 }
 
 /// A loop.
@@ -288,13 +293,25 @@ fn lent(param: &Param) -> Lent {
     }
 }
 
+/// A function whose calls may be followed.
+#[derive(Clone, Copy)]
+struct Small {
+    /// Whether there is little of it, that runs once.
+    small: bool,
+    /// Whether a resource may end in it: then it is not followed in code
+    /// where none does.
+    ends: bool,
+    /// Or may, if it gets one for a type parameter.
+    asks: bool,
+}
+
 struct GaveUp;
 type Go<T> = Result<T, GaveUp>;
 
 pub struct Walk<'p, 'a> {
     program: &'p Program<'a>,
     /// The classes whose invariants cannot be assumed.
-    unreliable: &'p BTreeSet<Rc<str>>,
+    unreliable: &'p BTreeSet<Rule>,
     /// Whether this is code of the prelude.
     inside: bool,
     /// The first statement at the top level that this can run in.
@@ -340,9 +357,8 @@ pub struct Walk<'p, 'a> {
     ret: Ty,
     /// Every variable of the function that is assigned again.
     assigned: HashSet<Rc<str>>,
-    /// Which functions' calls are followed, and whether one that takes any
-    /// type may end a resource, if it gets one.
-    small: HashMap<*const FnDef, (bool, bool)>,
+    /// What is known of the functions called.
+    small: HashMap<*const FnDef, Small>,
     /// Whether a resource may end anywhere in the code being followed.
     ends: bool,
     products: HashMap<(Unknown, Unknown), Unknown>,
@@ -361,6 +377,9 @@ pub struct Walk<'p, 'a> {
     nested: usize,
     /// How hard to look for the next proof.
     work: usize,
+    /// The objects whose rules are being worked out, so that nothing can count
+    /// on them yet.
+    checking: Vec<u32>,
     /// Whether the code has a contract to prove. If not, nothing keeps
     /// others from calling it with an object whose invariants are broken for
     /// now, so it cannot count on them.
@@ -370,7 +389,7 @@ pub struct Walk<'p, 'a> {
 /// Follow the function `name`.
 pub fn function(
     program: &Program<'_>,
-    unreliable: &BTreeSet<Rc<str>>,
+    unreliable: &BTreeSet<Rule>,
     which: Which,
     name: &Rc<str>,
     def: &Rc<FnDef>,
@@ -396,7 +415,7 @@ pub fn function(
 /// Follow a statement at the top level, the one at the place `at`.
 pub fn top(
     program: &Program<'_>,
-    unreliable: &BTreeSet<Rc<str>>,
+    unreliable: &BTreeSet<Rule>,
     which: Which,
     at: usize,
     stmt: &Stmt,
@@ -424,7 +443,7 @@ pub fn top(
 impl<'p, 'a> Walk<'p, 'a> {
     fn new(
         program: &'p Program<'a>,
-        unreliable: &'p BTreeSet<Rc<str>>,
+        unreliable: &'p BTreeSet<Rule>,
         which: Which,
         during: usize,
     ) -> Walk<'p, 'a> {
@@ -469,6 +488,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             held: 0,
             nested: 0,
             work: WORK,
+            checking: Vec::new(),
         }
     }
 
@@ -493,7 +513,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             && let Some((class, _)) = name.split_once('.')
             && self.rules(class).is_some_and(|(info, _)| info.class)
         {
-            found.seen_broken.insert(class.into());
+            found.seen_broken.extend(self.program.rules_of(class, None));
         }
         found
     }
@@ -580,6 +600,16 @@ impl<'p, 'a> Walk<'p, 'a> {
         }
         self.parts.insert((t, part), val.clone());
         val
+    }
+
+    /// The numbers that all the Ints of the Iter `items` are between, if they
+    /// are known: from the first to before the second.
+    fn items_in(&self, items: &Val) -> Option<(Sum, Sum)> {
+        let Val::Thing(t, _) = items else { return None };
+        match self.parts.get(&(*t, Part::Within)) {
+            Some(Val::Range(start, end)) => Some((start.clone(), end.clone())),
+            _ => None,
+        }
     }
 
     /// The number that `val` is, a `ty`.
@@ -762,13 +792,13 @@ impl<'p, 'a> Walk<'p, 'a> {
         if info.class {
             return self.learn_invariants(s, val);
         }
-        if self.unreliable.contains(name) {
+        if self.is_unreliable(name) {
             return Ok(());
         }
         match val {
             // Known since it was made.
             Val::Record(..) => return Ok(()),
-            Val::Thing(t, _) if !s.ruled.insert(*t) => return Ok(()),
+            Val::Thing(t, _) if self.checking.contains(t) || !s.ruled.insert(*t) => return Ok(()),
             _ => {}
         }
         self.learn_contracts(s, &rules, val, ty)
@@ -783,17 +813,39 @@ impl<'p, 'a> Walk<'p, 'a> {
         let Some((info, rules)) = self.rules(name) else {
             return Ok(());
         };
-        if !info.class
-            || !self.of_contracts
-            || self.unreliable.contains(name)
-            || s.broken.iter().any(|(class, _)| class == name)
-        {
+        if !info.class || s.ruled.contains(t) || self.checking.contains(t) {
             return Ok(());
         }
-        if !s.ruled.insert(*t) {
+        let all = self.of_contracts && !s.broken.iter().any(|(class, _)| class == name);
+        if !all && !s.lasting.insert(*t) {
             return Ok(());
         }
-        self.learn_contracts(s, &rules, val, ty)
+        if all {
+            s.ruled.insert(*t);
+            self.found.counted_on.insert(name.clone());
+        }
+        let vars = HashMap::from_iter([(Rc::from("self"), Var::new(val.clone(), ty.clone()))]);
+        let vars = std::mem::replace(&mut s.vars, vars);
+        self.checking.push(*t);
+        let learned = crate::rules::parts(&rules)
+            .into_iter()
+            .enumerate()
+            .try_for_each(|(i, (_, part))| {
+                let known = all && !self.unreliable.contains(&(name.clone(), i));
+                match known || self.program.lasts(name, i) {
+                    true => self.learn_condition(s, part),
+                    false => Ok(()),
+                }
+            });
+        self.checking.pop();
+        s.vars = vars;
+        learned
+    }
+
+    /// Whether a rule of the type `name` may be broken where others see it.
+    fn is_unreliable(&mut self, name: &Rc<str>) -> bool {
+        self.found.counted_on.insert(name.clone());
+        self.unreliable.iter().any(|(of, _)| of == name)
     }
 
     fn learn_contracts(&mut self, s: &mut State, rules: &FnDef, val: &Val, ty: &Ty) -> Go<()> {
@@ -866,24 +918,52 @@ impl<'p, 'a> Walk<'p, 'a> {
 
     /// Whether the rules of `val` are sure to be true here.
     fn rules_hold(&mut self, s: &State, val: &Val, ty: &Ty) -> Go<bool> {
-        let Ty::Named(name, _) = ty else { return Ok(true) };
+        Ok(self.broken_rules(s, val, ty, false)?.is_empty())
+    }
+
+    /// Which rules of `val` are not sure to be true here: each by itself if
+    /// `all`, or else with those before it true, and maybe not all of them.
+    fn broken_rules(&mut self, s: &State, val: &Val, ty: &Ty, all: bool) -> Go<Vec<usize>> {
+        let Ty::Named(name, _) = ty else {
+            return Ok(Vec::new());
+        };
         let Some((_, rules)) = self.rules(name) else {
-            return Ok(true);
+            return Ok(Vec::new());
         };
         let mut here = s.clone();
+        if s.broken.iter().any(|(_, object)| object == val) {
+            // Those that last are true.
+            self.learn_invariants(&mut here, val)?;
+        }
         // Not known to be, so nothing says so.
+        let checking = self.checking.len();
         if let Val::Thing(t, _) = val {
-            here.ruled.insert(*t);
+            self.checking.push(*t);
         }
         here.vars = HashMap::from_iter([(Rc::from("self"), Var::new(val.clone(), ty.clone()))]);
-        for contract in crate::rules::rules(&rules) {
-            self.asked = contract.title.clone();
-            if !self.holds_here(&here, &contract.condition)? {
-                return Ok(false);
+        let broken = self.which_break(here, &rules, all);
+        self.checking.truncate(checking);
+        broken
+    }
+
+    /// Which of `rules`, of the `self` in `here`, are not sure to be true.
+    fn which_break(&mut self, mut here: State, rules: &FnDef, all: bool) -> Go<Vec<usize>> {
+        let mut broken = Vec::new();
+        for (i, (rule, part)) in crate::rules::parts(rules).into_iter().enumerate() {
+            self.asked = rule.title.clone();
+            let holds = self.holds_here(&here, part)?;
+            if !holds {
+                broken.push(i);
+                if !all && (self.never || !self.counts) {
+                    break;
+                }
             }
-            self.learn_condition(&mut here, &contract.condition)?;
+            // The next is only worked out if this is true.
+            if holds || !all {
+                self.learn_condition(&mut here, part)?;
+            }
         }
-        Ok(true)
+        Ok(broken)
     }
 
     /// Note whether the check `check`, of the rules of `of`, is right here.
@@ -958,14 +1038,17 @@ impl<'p, 'a> Walk<'p, 'a> {
         if let Ty::Named(class, _) = self.ty(base)
             && self.program.is_ruled(&class, field)
             && let Some(object) = s.vars.get("self").map(|var| var.val.clone())
-            && !s.broken.iter().any(|(_, known)| *known == object)
         {
             // Nothing says where a `drop` runs.
             let any_time = self.any_time();
             if any_time.all || any_time.uses.contains(&class) {
-                self.found.seen_broken.insert(class.clone());
+                let rules = self.program.rules_of(&class, Some(field));
+                self.found.seen_broken.extend(rules);
             }
-            s.broken.push((class, object));
+            self.found.breaks = true;
+            if !s.broken.iter().any(|(_, known)| *known == object) {
+                s.broken.push((class, object));
+            }
         }
     }
 
@@ -1434,6 +1517,10 @@ impl<'p, 'a> Walk<'p, 'a> {
         states[1..]
             .iter()
             .for_each(|s| out.ruled.retain(|t| s.ruled.contains(t)));
+        out.lasting = first.lasting.clone();
+        states[1..]
+            .iter()
+            .for_each(|s| out.lasting.retain(|t| s.lasting.contains(t)));
         out.calls = first.calls.clone();
         out.calls
             .retain(|key, called| states[1..].iter().all(|s| s.calls.get(key) == Some(called)));
@@ -1683,7 +1770,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             );
             match &val {
                 // What checks the rules cannot count on them.
-                Val::Thing(t, _) if def.method_name() == crate::rules::KEEPER => drop(s.ruled.insert(*t)),
+                Val::Thing(t, _) if def.method_name() == crate::rules::KEEPER => self.checking.push(*t),
                 _ if def.method_name() == crate::rules::KEEPER => {}
                 _ => self.learn_rules(&mut s, &val, &ty)?,
             }
@@ -1700,7 +1787,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                     continue;
                 };
                 // They were never broken, or were right again since.
-                let kept = matches!(&var.ty, Ty::Named(class, _) if !self.unreliable.contains(class))
+                let kept = matches!(&var.ty, Ty::Named(class, _) if !self.is_unreliable(class))
                     && !s.broken.iter().any(|(_, object)| *object == var.val);
                 let right = kept || self.rules_hold(&s, &var.val, &var.ty)?;
                 self.at = def.pos;
@@ -1766,6 +1853,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                 // It may run before what is known here is true.
                 let mut then = s.clone();
                 then.facts.truncate(start);
+                then.lasting.clear();
                 self.stmt(&mut then, stmt)?;
                 continue;
             }
@@ -2303,6 +2391,15 @@ impl Walk<'_, '_> {
             }
             // What it calls says what may change meanwhile.
             Expr::Await(inner) => self.expr(s, inner)?,
+            // Its code runs only once the code here waits.
+            Expr::Start(call) => {
+                if let Expr::Call(_, args, _) = &call.node {
+                    for arg in args.all() {
+                        self.expr(s, arg)?;
+                    }
+                }
+                self.any(&self.ty(e))
+            }
             Expr::Binary(op, a, b) => {
                 let mut left = self.expr(s, a)?;
                 let ty = self.ty(a);
@@ -2392,9 +2489,11 @@ impl Walk<'_, '_> {
                     (Ty::List(item), _) => Over::Items(name, self.len(&items), (*item).clone()),
                     (Ty::Bytes, _) => Over::Items(name, self.len(&items), Ty::Sized(Width::U8)),
                     (Ty::Str, _) => Over::Items(name, self.str_len(&items, Part::CharLen), Ty::Char),
-                    (Ty::Range, _) => Over::Unknown(name, Ty::Int, iter),
-                    (Ty::Iter(item, _), _) => Over::Unknown(name, (*item).clone(), iter),
-                    _ => Over::Unknown(name, Ty::Nil, iter),
+                    (Ty::Range, _) => Over::Unknown(name, Ty::Int, iter, None),
+                    (Ty::Iter(item, _), _) => {
+                        Over::Unknown(name, (*item).clone(), iter, self.items_in(&items))
+                    }
+                    _ => Over::Unknown(name, Ty::Nil, iter, None),
                 };
                 self.rounds(s, &over, body)?;
                 Val::Nil
@@ -3484,10 +3583,12 @@ impl Walk<'_, '_> {
                 continue;
             }
             let ty = self.type_of(&object);
-            if !self.unreliable.contains(&class) && self.rules_hold(s, &object, &ty)? {
+            let broken = self.broken_rules(s, &object, &ty, true)?;
+            if broken.is_empty() {
                 s.broken.retain(|(_, known)| *known != object);
             } else if !self.trial {
-                self.found.seen_broken.insert(class);
+                let rules = broken.into_iter().map(|i| (class.clone(), i));
+                self.found.seen_broken.extend(rules);
             }
         }
         Ok(())
@@ -3552,6 +3653,7 @@ impl Walk<'_, '_> {
         for (i, name) in held {
             vals[i].0 = self.let_go(s, name);
         }
+        let of = vals.first().map(|(val, _)| val.clone());
         for (param, (val, ty)) in def.params.iter().zip(vals) {
             key.push_str(&format!("{val:?}, "));
             let lent = lent(param);
@@ -3573,6 +3675,12 @@ impl Walk<'_, '_> {
         let outer = std::mem::replace(&mut s.vars, vars);
         let gave = self.gives(s, e, name, &def, (&key, &changes), (&ret, ty, suspends))?;
         s.vars = outer;
+        if let (Some(of @ Val::Range(..)), Val::Thing(t, Ty::Iter(..))) = (of, &gave)
+            && matches!(&**name, "Range.iter" | "Range.rev" | "Range.step_by")
+            && self.program.is_prelude(&def)
+        {
+            self.parts.insert((*t, Part::Within), of);
+        }
         self.touch(s, &changes, Lent::Param);
         // Bytes that it was lent and changed are as long as before.
         for (arg, val, place) in places {
@@ -3594,6 +3702,20 @@ impl Walk<'_, '_> {
         done.map(drop)
     }
 
+    /// Whether the condition of `contract`, which `def` asks for, stays as it
+    /// is if other code runs before `def` does.
+    fn stays(&self, s: &State, def: &Rc<FnDef>, contract: &Contract) -> bool {
+        let mut lent = false;
+        walk_expr(&contract.condition, true, &mut |node, _| {
+            if let Node::Expr(Expr::Var(name)) = node {
+                // The caller's own list, which it can change.
+                lent |= def.params.iter().any(|param| param.name == *name && !param.own)
+                    && s.vars.get(name).is_none_or(|var| lends(&var.ty));
+            }
+        });
+        !lent && (self.program).is_steady(&contract.condition, self.program.is_prelude(def))
+    }
+
     /// What a call of `name` gives, with its parameters in `s`.
     fn gives(
         &mut self,
@@ -3604,6 +3726,9 @@ impl Walk<'_, '_> {
         (key, changes): (&str, &Changes),
         (ret, ty, suspends): (&Ty, &Ty, bool),
     ) -> Go<Val> {
+        // What makes an Iter or a Stream runs as the first item is asked for,
+        // if ever, and may find something changed since.
+        let later = yields(&def.body) || matches!(ret, Ty::Iter(..));
         // What it asks of its caller.
         let asks = before_code(def);
         for stmt in asks {
@@ -3611,11 +3736,7 @@ impl Walk<'_, '_> {
                 self.theirs(s, stmt)?;
                 continue;
             };
-            // What makes an Iter or a Stream asks for the first item, so it
-            // may find something changed since.
-            let later = yields(&def.body);
-            let right = self.holds_here(s, &contract.condition)?
-                && (!later || (self.program).is_steady(&contract.condition, self.program.is_prelude(def)));
+            let right = self.holds_here(s, &contract.condition)? && (!later || self.stays(s, def, contract));
             self.never &= !later;
             if self.counts {
                 let call = (&raw const e.node, &raw const **contract);
@@ -3638,12 +3759,18 @@ impl Walk<'_, '_> {
             .filter_map(|p| Some(s.vars.get(&p.name)?.ty.clone()))
             .collect();
         let types: Vec<&Ty> = types.iter().chain([ret]).collect();
-        if !suspends && self.into.len() < DEEP && !self.into.contains(name) && self.is_small(def, &types) {
+        if !suspends
+            && !later
+            && self.into.len() < DEEP
+            && !self.into.contains(name)
+            && self.is_small(def, &types)
+        {
             return self.follow_into(s, name, def, asks.len(), ret);
         }
         let same = changes.none()
             && !changes.outside
             && self.any_time().none()
+            && !types.iter().any(|ty| self.program.has_code(ty))
             && (ty.width().is_some() || matches!(ty, Ty::Bool | Ty::Char | Ty::Str));
         if same && let Some(called) = s.calls.get(key).cloned() {
             if self.fails == Some(false) && !self.follows(s, Some(&called.ran)) {
@@ -3675,7 +3802,8 @@ impl Walk<'_, '_> {
         }
         let val = self.any(ret);
         self.learn_rules(s, &val, ret)?;
-        if let Some(code) = code
+        if !later
+            && let Some(code) = code
             && let StmtKind::Let(result, ..) = &after[code].kind
         {
             s.vars.insert(result.clone(), Var::new(val.clone(), ret.clone()));
@@ -3701,18 +3829,21 @@ impl Walk<'_, '_> {
     /// Whether a call of `def`, which takes and gives these `types`, is
     /// followed into its code: little of it, that runs once.
     fn is_small(&mut self, def: &Rc<FnDef>, types: &[&Ty]) -> bool {
-        let (small, asks) = match self.small.get(&Rc::as_ptr(def)) {
-            Some(known) => *known,
-            None => {
-                let known = self.size_up(def);
-                self.small.insert(Rc::as_ptr(def), known);
-                known
-            }
-        };
-        small && !(asks && types.iter().any(|ty| self.program.is_ended(ty)))
+        let Small { small, ends, asks } = self.small(def);
+        let given = || types.iter().any(|ty| self.program.is_ended(ty));
+        small && (self.ends || !(ends || asks && given()))
     }
 
-    fn size_up(&self, def: &Rc<FnDef>) -> (bool, bool) {
+    fn small(&mut self, def: &Rc<FnDef>) -> Small {
+        if let Some(known) = self.small.get(&Rc::as_ptr(def)) {
+            return *known;
+        }
+        let known = self.size_up(def);
+        self.small.insert(Rc::as_ptr(def), known);
+        known
+    }
+
+    fn size_up(&self, def: &Rc<FnDef>) -> Small {
         let mut size = 0;
         let mut plain = true;
         visit(&def.body, false, &mut |node, _| {
@@ -3731,15 +3862,28 @@ impl Walk<'_, '_> {
             .name
             .as_ref()
             .and_then(|name| self.program.checker.globals().get(name));
-        // Nor one that may end a resource, in code that does not.
         let ty = ty.map(|global| &global.scheme.ty);
-        let ends = |any| !self.ends && self.program.ends_in(def, ty, any);
-        (plain && size <= SMALL && !ends(false), ends(true))
+        Small {
+            small: plain && size <= SMALL,
+            ends: self.program.ends_in(def, ty, false),
+            asks: self.program.ends_in(def, ty, true),
+        }
     }
 
     /// What a call of `def` does and gives, with its parameters in `s`, by
     /// following its code after the first `asks` statements.
-    fn follow_into(&mut self, s: &mut State, name: &Rc<str>, def: &FnDef, asks: usize, ret: &Ty) -> Go<Val> {
+    fn follow_into(
+        &mut self,
+        s: &mut State,
+        name: &Rc<str>,
+        def: &Rc<FnDef>,
+        asks: usize,
+        ret: &Ty,
+    ) -> Go<Val> {
+        // No resource ends in it that ends in the code that calls it.
+        let ends = self.ends;
+        // A rule is only looked at.
+        self.ends &= self.small(def).asks || !self.checking.is_empty();
         let counts = std::mem::replace(&mut self.counts, false);
         // Nor does what it calls count on them, if it cannot.
         let of_contracts = self.of_contracts;
@@ -3756,6 +3900,10 @@ impl Walk<'_, '_> {
         self.counts = counts;
         self.of_contracts = of_contracts;
         let val = self.go_on(s, before, ways?)?;
+        if ends && !self.ends {
+            self.ends = ends;
+            self.forget(s, self.any_time());
+        }
         // A method checks its object as it returns.
         s.broken.retain(|object| broken.contains(object));
         self.learn_rules(s, &val, ret)?;
@@ -4040,7 +4188,7 @@ impl Walk<'_, '_> {
                     let more = walk.str_len(&vals[0], Part::ByteLen);
                     len.plus(1, &more)
                 }
-                "push_bytes" => {
+                "push_bytes" | "push_all" => {
                     let more = walk.len(&vals[0]);
                     len.plus(1, &more)
                 }
@@ -4257,7 +4405,7 @@ impl Walk<'_, '_> {
         match over {
             Over::While(cond) => self.program.scan_expr(cond, self.inside, &mut does),
             Over::WhileLet(_, value) => self.program.scan_expr(value, self.inside, &mut does),
-            Over::Unknown(_, _, iter) => self.makes_items(iter, &mut does),
+            Over::Unknown(_, _, iter, _) => self.makes_items(iter, &mut does),
             _ => {}
         }
         // What takes an item from this runs its own code then.
@@ -4514,13 +4662,18 @@ impl Walk<'_, '_> {
                 var.lent = Lent::Here;
                 s.vars.insert((*name).clone(), var);
             }
-            Over::Unknown(name, ty, iter) => {
+            Over::Unknown(name, ty, iter, within) => {
                 let mut does = Doing::default();
                 self.makes_items(iter, &mut does);
                 self.calls_out(&mut s, &self.program.of_code(&does))?;
                 done.push(s.clone());
                 let val = self.any(ty);
                 self.learn_rules(&mut s, &val, ty)?;
+                if let Some((start, end)) = within {
+                    let item = self.number(&val, ty);
+                    s.learn(Fact::at_least(&item, start));
+                    s.learn(Fact::more(end, &item));
+                }
                 self.bind(&mut s, name, val, ty.clone());
             }
         }
@@ -4544,12 +4697,12 @@ impl Walk<'_, '_> {
         self.exits.truncate(exits);
         self.loops.truncate(loops);
         for end in &ends {
-            for (class, object) in &end.broken {
+            for (_, object) in &end.broken {
                 if head.broken.iter().any(|(_, known)| known == object) {
                     continue;
                 }
                 let ty = self.type_of(object);
-                if self.unreliable.contains(class) || !self.rules_hold(end, object, &ty)? {
+                if !self.rules_hold(end, object, &ty)? {
                     return Ok(false);
                 }
             }

@@ -215,6 +215,7 @@ fn uncompared(ty: Ty) -> Option<Str> {
     match ty {
         .Fn { .. } => Some("functions cannot be compared"),
         .Writer => Some("Streams cannot be compared"),
+        .Started => Some("Tasks cannot be compared"),
         .Iter { .. } => Some("an Iter cannot be compared: compare its items, like a.to_list() == b.to_list()"),
         _ => None,
     }

@@ -1,0 +1,196 @@
+// DER, the one way to write ASN.1 values as bytes that certificates may use:
+// a tag, a length, and the contents, which can be values themselves.
+//
+// Everything here gives None for what is not DER. A value has a single way to
+// be written, so a longer length than needed is an error, for one.
+
+pub const BOOLEAN = u8(0x01)
+pub const INTEGER = u8(0x02)
+pub const BIT_STRING = u8(0x03)
+pub const OCTET_STRING = u8(0x04)
+pub const OBJECT_ID = u8(0x06)
+pub const SEQUENCE = u8(0x30)
+pub const SET = u8(0x31)
+
+/// The byte at `at`, if there is one.
+fn byte_of(data: Bytes, at: Int) -> Option<U8>
+    requires at >= 0
+{
+    if at < data.len() { Some(data[at]) } else { None }
+}
+
+/// A value: its tag and contents.
+pub record Value { tag: U8, contents: Bytes }
+
+/// Reads values that follow each other.
+pub class Reader {
+    data: Bytes,
+    var at: Int,
+    invariant at >= 0
+}
+
+pub fn Reader.new(data: Bytes) -> Reader {
+    Reader { data, at: 0 }
+}
+
+pub fn Reader.is_done(self) -> Bool {
+    self.at >= self.data.len()
+}
+
+/// The next value, whatever it is.
+pub fn Reader.value(self) -> Option<Value> {
+    let tag = byte_of(self.data, self.at)?
+    // A tag of more bytes, which no certificate needs.
+    if tag & 0x1f == 0x1f {
+        return None
+    }
+    let first = int(byte_of(self.data, self.at + 1)?)
+    var start = self.at + 2
+    var size = first
+    if first >= 0x80 {
+        let count = first - 0x80
+        // Nothing here is as long as 16 MiB. A count of 0 is BER, not DER.
+        if count == 0 || count > 3 || start + count > self.data.len() {
+            return None
+        }
+        size = self.data[start..start + count].iter().reduce(0, fn(sum, byte) { sum * 256 + int(byte) })
+        // It has to need the bytes it takes.
+        if size < 0x80 || (count > 1 && size >> (8 * (count - 1)) == 0) {
+            return None
+        }
+        start += count
+    }
+    if start + size > self.data.len() {
+        return None
+    }
+    self.at = start + size
+    Some(Value { tag, contents: self.data[start..self.at] })
+}
+
+/// The contents of the next value, which has this tag.
+pub fn Reader.take(self, tag: U8) -> Option<Bytes> {
+    let value = self.value()?
+    if value.tag == tag { Some(value.contents) } else { None }
+}
+
+/// The contents of the next value if it has this tag, else None, without
+/// going past it.
+pub fn Reader.take_if(self, tag: U8) -> Option<Option<Bytes>> {
+    if byte_of(self.data, self.at) != Some(tag) {
+        return Some(None)
+    }
+    Some(Some(self.take(tag)?))
+}
+
+/// What the next value is made of, tag and length included, going past it.
+pub fn Reader.whole(self) -> Option<Bytes> {
+    let start = self.at
+    let _ = self.value()?
+    Some(self.data[start..self.at])
+}
+
+/// `BOOLEAN DEFAULT FALSE`.
+pub fn Reader.flag(self) -> Option<Bool> {
+    match self.take_if(BOOLEAN)? {
+        None => Some(false),
+        Some(value) if value == bytes([0xff]) => Some(true),
+        // `false` should be left out, but some write it.
+        Some(value) if value == bytes([0]) => Some(false),
+        Some(_) => None,
+    }
+}
+
+/// A number from 0 to 65,535 with the contents `data`.
+pub fn small_number(data: Bytes) -> Option<Int> {
+    if !is_number(data) || data.len() > 3 || data[0] >= 0x80 {
+        return None
+    }
+    let number = data.iter().reduce(0, fn(sum, byte) { sum * 256 + int(byte) })
+    if number < 65536 { Some(number) } else { None }
+}
+
+/// Whether these are an INTEGER's contents, with no byte too many.
+pub fn is_number(data: Bytes) -> Bool {
+    if data.len() < 2 {
+        return data.len() == 1
+    }
+    let is_extra = (data[0] == 0 && data[1] < 0x80) || (data[0] == 0xff && data[1] >= 0x80)
+    !is_extra
+}
+
+/// The contents of a BIT STRING of whole bytes.
+pub fn whole_bits(data: Bytes) -> Option<Bytes> {
+    if byte_of(data, 0) == Some(u8(0)) { Some(data[1..data.len()]) } else { None }
+}
+
+/// The values in `data`, all with the tag `tag`, and at least one.
+pub fn all_of(data: Bytes, tag: U8) -> Option<List<Bytes>> {
+    let reader = Reader(data)
+    var found = [reader.take(tag)?]
+    while !reader.is_done() {
+        found.push(reader.take(tag)?)
+    }
+    Some(found)
+}
+
+/// `contents` with a tag and a length: up to 65,535 bytes.
+pub fn encoded(tag: U8, contents: Bytes) -> Bytes
+    requires contents.len() < 65536
+{
+    let size = contents.len()
+    let length = if size < 0x80 {
+        bytes([u8(size)])
+    } else if size < 256 {
+        bytes([0x81, u8(size)])
+    } else {
+        bytes([0x82, u8(size >> 8), u8(size & 255)])
+    }
+    bytes([tag]) + length + contents
+}
+
+test "values of every length are read back" {
+    for size in [0, 1, 127, 128, 255, 256, 65535] {
+        let reader = Reader(encoded(SEQUENCE, bytes(size)) + bytes([5, 0]))
+        assert_eq(reader.value(), Some(Value { tag: SEQUENCE, contents: bytes(size) }))
+        assert_eq(reader.whole(), Some(bytes([5, 0])))
+        assert(reader.is_done(), "nothing is left")
+        assert_eq(reader.value(), None)
+    }
+}
+
+test "what is not DER is refused" {
+    for bad in [
+        // Too short, of unknown length, and longer lengths than needed.
+        [0x30], [0x30, 1], [0x30, 0x80, 0, 0], [0x30, 0x81], [0x30, 0x81, 1, 0], [0x30, 0x82, 0, 0x80],
+        // A tag or a length of too many bytes.
+        [0x1f, 1, 0], [0x30, 0x84, 0, 0, 0, 0x80],
+    ] {
+        assert_eq((bad, Reader(bytes(bad)).value()), (bad, None))
+    }
+    assert_eq(Reader(bytes(0)).value(), None)
+}
+
+test "values can be asked for by tag" {
+    let reader = Reader(bytes([1, 1, 0xff, 2, 1, 5]))
+    assert_eq(reader.take_if(INTEGER), Some(None))
+    assert_eq(reader.flag(), Some(true))
+    assert_eq(reader.flag(), Some(false))
+    assert_eq(reader.take_if(INTEGER), Some(Some(bytes([5]))))
+    assert_eq(Reader(bytes([2, 1, 5])).take(BOOLEAN), None)
+    assert_eq(Reader(bytes([1, 1, 1])).flag(), None)
+    assert_eq(Reader(bytes([1, 1, 0])).flag(), Some(false))
+    assert_eq(all_of(bytes([2, 1, 5, 2, 1, 6]), INTEGER), Some([bytes([5]), bytes([6])]))
+    assert_eq(all_of(bytes([2, 1, 5, 1, 1, 0]), INTEGER), None)
+    assert_eq(all_of(bytes(0), INTEGER), None)
+}
+
+test "numbers" {
+    for (data, number) in [([0], Some(0)), ([127], Some(127)), ([0, 128], Some(128)), ([0, 255, 255], Some(65535)),
+        ([], None), ([128], None), ([0, 1], None), ([1, 0, 0], None), ([0, 0, 128], None)] {
+        assert_eq((data, small_number(bytes(data))), (data, number))
+    }
+    assert(is_number(bytes([0xff, 0x7f])), "it needs the first byte")
+    assert(!is_number(bytes([0xff, 0x80])), "it does not need the first byte")
+    assert_eq(whole_bits(bytes([0, 1, 2])), Some(bytes([1, 2])))
+    assert_eq(whole_bits(bytes([1, 2])), None)
+}

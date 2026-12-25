@@ -1,0 +1,5 @@
+// What the tests in ../tests/x509.rs use lib/x509 with.
+package: "squire:x509-program@0.1.0"
+
+library dns { path: "../../../lib/dns" }
+library x509 { path: "../../../lib/x509" }

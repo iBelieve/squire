@@ -106,9 +106,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Compile small functions whose contracts are not proved into their callers, as other small functions are. A call of one that still checks something stays a call.
 - Let a `where` or `invariant` say something of each item of a list, such as how long the rows of a matrix are, and the prover count on it. The index in `rows[i][k]` is checked each time now.
 - Let a mark on a function or a loop say that nothing in it is checked as it runs, and make it an error if the prover cannot show that.
-- Prove a contract at each call by itself. Now one call that may be wrong keeps a `requires` checked for all of them.
 - Let the prover follow more: Floats, what is in a list or a `Map` (that all blocks kept are of one size, that a file's pieces are in order), and conditions with a loop in them. Most contracts that ext4, FAT and the store still check are of these kinds.
-- Make the prover faster for large programs: it takes 1.3 of the 1.5 seconds that a release build of the store compiles in.
+- Make the prover faster still for large programs: the store takes 4.7 seconds to check, most of it in proofs that it gives up on.
 - Show in `squire api` which contracts are proved and which are checked as the program runs.
 - Use raw strings (`r"\d{4}"`) in the tests of `lang/parser`, once the seed is made from a parser that knows them. They hold code in ordinary strings now, with each `"`, `{` and `}` escaped.
 - Let a string go over several lines. An ordinary one and a raw one both have to end on their line.
@@ -151,11 +150,10 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give Bytes `insert`. Only lists have it.
 - Make `xs.pop_first()` as fast for a long queue as for a short one. It moves all other items up: 20 ns for 16 items, 0.4 µs for 1,000, 70 µs for 200,000. No queue in Squire is long now. A `Queue` type could do it, but classes cannot hold resources, and a program that has a `Queue` of its own, as the drivers do, could not use it.
 - Let go of what `xs.pop()` takes off a list at once. The list keeps it in memory until another item takes its place, and clearing that made a `pop` with a `push` 8 ns instead of 6.
-- Give Str a `repeat`, as lists have. It is `[" "].repeat(n).join("")` now.
 - Let the built-in methods be values by their names, as the ones written in Squire are: `lines.iter().map(Str.byte_len)`. It has to be `fn(s) { s.byte_len() }` now, as for a trait's methods.
 - Use functions of types as values, such as `args.iter().map(Expr.again)`, in `lang/parser`, once the seed is made from a parser that knows them.
 - Let a file name its own function `insert` or `push`. The names of built-in methods are taken everywhere, though `insert(x)` and `xs.insert(0, x)` cannot be confused.
-- Use `repeat`, and `use` lists over several lines, in `lang/parser`.
+- Use the newer functions of the standard library (`repeat`, `push_all`, `strip_prefix`, `split_once`, `pad_start`, `position`, `first`), and `use` lists over several lines, in `lang/parser`, once the seed is made from a master that has them.
 - Make a new seed (`tools/seed.sh`) once Maps with bounded searches are on master. The compiler's own Maps, compiled into `lang/parser/seed.wasm`, still slow down with keys picked to have one hash.
 - Let a Map hold more than 600,000 keys. Its table and its tree number them with 20 bits.
 - Send the compiler's tokens and trees as one list, not in parts (`PART` in `lang/parser/wire.sq`), and take source files over 1 MiB (`LONGEST` in `lang/src/front.rs`), once the seed is made by a compiler whose lists can be longer than 1,048,576 items.
@@ -174,7 +172,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a parameter be a `sync Iter<T>`, which a plain `for` walks. Only functions can be `sync` now.
 - Make the fields of a record that hold functions say `sync fn`, or let them hold functions that suspend. They hold only `sync` ones now, and nothing says so where they are written.
 - Use `sync fn` in `lang/parser`, for its functions that call what they are passed with an `await` that does nothing, once the seed is made from a parser that knows it.
-- Use `flatten` in `lang/parser`, where a loop or a helper drops the `None`s of a list, once the seed is made by a compiler that has it.
 - Flatten an Iter of lists or of Iters into one of their items. `flatten` is only for Options, and a type has one method of a name.
 - Give a function that takes or makes an `Iter` a resource for good, with `own`. It can only be lent one.
 - Implement traits for generic types that hold a resource, such as `Box<File>`.
@@ -220,6 +217,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Correct a clock that is a little off by running it slower or faster for a while, as Linux does. It jumps now, maybe back.
 - Show times in the user's time zone. `ls` shows UTC.
 - Egress: check the labels of the data a program sends, once there are any. It only checks the host now.
+- TLS (`lib/tls`): take up earlier sessions again (tickets). Every connection does a whole handshake now.
+- TLS (`lib/x509`): ask whether a certificate was revoked. Nothing does now, so one that its owner reported as stolen counts until it expires.
+- TLS: the ciphers and key math are still in Rust (`components/egress/crypto`), as Squire cannot promise yet that code takes the same time whatever a secret is.
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
 - Tell programs that the machine is about to stop, and give them a short, fixed time to save. `shutdown` and `reboot` cut them off now.

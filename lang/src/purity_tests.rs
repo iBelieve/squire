@@ -476,10 +476,13 @@ Iter.skip is pure if its arguments are
 Iter.chunks is pure if its arguments are
 Iter.enumerate is pure if its arguments are
 Iter.zip is pure if its arguments are
+Iter.zip_bytes is pure if its arguments are
 Iter.reduce is pure if its arguments are
 Iter.sum is pure if its arguments are
 Iter.count is pure if its arguments are
 Iter.find is pure if its arguments are
+Iter.position is pure if its arguments are
+Iter.first is pure if its arguments are
 Iter.any is pure if its arguments are
 Iter.all is pure if its arguments are
 Iter.to_list is pure if its arguments are
@@ -494,9 +497,19 @@ Set.insert is not pure: it calls Map.insert, which changes self
 Set.remove is not pure: it calls Map.remove, which changes self
 Set.clear is not pure: it calls Map.clear, which changes self
 until is not pure: it lets other tasks run
-Lock.hold is not pure: it lets other tasks run
+Lock.hold is not pure: it calls __finish
+Task.result is not pure: it calls Task.done, which lets other tasks run
+Task.stop is not pure: it calls __end
+Task.done is not pure: it lets other tasks run
+Task.drop is not pure: it calls __end
 Stream.next is not pure: it runs what writes the Stream
 Stream.drop is not pure: it ends what writes the Stream
+pipe is not pure: it calls PipeReader.items, which lets other tasks run
+PipeReader.items is not pure: it lets other tasks run
+PipeReader.drop is not pure: it changes self
+Sender.send is not pure: it lets other tasks run
+Sender.end is not pure: it changes self
+Sender.drop is not pure: it changes self
 Option.map is pure if its arguments are
 Option.and_then is pure if its arguments are
 Option.ok_or is pure if its arguments are

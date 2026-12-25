@@ -714,11 +714,9 @@ fn Walk.field(self, value: Things, ty: Str, field: Str) -> Things {
 // Code.
 
 fn Walk.returns(self, value: Things) {
-    if let Some(body) = self.bodies.last() {
-        if body.of == self.function_here() {
-            body.value = body.value.and(value)
-            return
-        }
+    if let Some(body) = self.bodies.last() and body.of == self.function_here() {
+        body.value = body.value.and(value)
+        return
     }
     let doing = self.here()
     if !doing.result.has_all(value) {
@@ -872,6 +870,11 @@ fn Walk.value(self, expr: Expr, kind: ExprKind, node: Int) -> Things {
         .Var(name) | .Argument(name) => self.named(name.means),
         .List(items) | .Tuple(items) => self.made(node, which: VALUE, self.exprs(items)),
         .Await(e) => self.expr(e),
+        .Start(call) => {
+            let _ = self.expr(call)
+            self.does(Why.new(expr.at, "starts a task"))
+            self.outside()
+        }
         .Not(e) | .Negative(e) => {
             let _ = self.expr(e)
             NOTHING
@@ -1149,7 +1152,8 @@ fn Walk.call_builtin(self, expr: Expr, name: Str, first: Option<Expr>, args: Lis
         (.Changes, Some(place)) => {
             self.change(on, changing(expr.at, place))
             for value in args[1..args.len()] {
-                self.put(into: on, value, is_part: false)
+                // push_all puts in the items of the list, not the list.
+                self.put(into: on, value: if name == "push_all" { self.held(value) } else { value }, is_part: false)
             }
         }
         (.Runs, _) => {

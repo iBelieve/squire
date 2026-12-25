@@ -346,10 +346,8 @@ fn adjacent(a: Pattern, b: Pattern, place: Str) -> List<Gap> symmetric(a, b) {
                 gaps = gaps + adjacent(field.pattern, field_of(theirs, field.name), "{place}.{maker.own_name()}.{field.name}")
             }
         },
-        (.Range { chars, start, end: Some(end), included: false }, _) => if let Some(Numbers { start: Some(next), .. }) = b.numbers() {
-            if next == end.next() {
-                gaps = [Gap { at: Pos { line: 0, col: 0 }, place, range: Numbers { chars, start, end: Some(end), included: false }, end }]
-            }
+        (.Range { chars, start, end: Some(end), included: false }, _) => if let Some(Numbers { start: Some(next), .. }) = b.numbers() and next == end.next() {
+            gaps = [Gap { at: Pos { line: 0, col: 0 }, place, range: Numbers { chars, start, end: Some(end), included: false }, end }]
         },
         _ => {}
     }

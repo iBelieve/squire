@@ -22,7 +22,7 @@ pub let COLLECTIONS = ["Map", "Set"]
 pub let STREAM = "Stream"
 
 /// The prelude's types whose fields and methods only it says: the language counts on them.
-pub let KEPT = ["Map", "Set", STREAM, "Lock"]
+pub let KEPT = ["Map", "Set", STREAM, "Lock", "Task", "Sender", "PipeState", "PipeReader"]
 
 fn starts_with_capital(name: Str) -> Bool {
     let short = own_name(name)
@@ -329,10 +329,8 @@ fn rules_in(block: List<Stmt>) -> Map<Str, List<Claim>> {
     for stmt in block {
         let .Fn(def) = stmt.kind else { continue }
         for of in [kept_by(def), made_by(def)] {
-            if let (Some(name), claims) = (of, claims_of(def)) {
-                if claims.len() > 0 {
-                    rules[name] = claims
-                }
+            if let (Some(name), claims) = (of, claims_of(def)) and claims.len() > 0 {
+                rules[name] = claims
             }
         }
     }
@@ -473,10 +471,8 @@ fn TypeBody.types(self) -> List<Type> {
 fn Checker.define_body(self, def: TypeDef) -> Result<Nil, Str> {
     let name = def.name.means
     let (from, to) = self.made_lines
-    if def.at.line < from || def.at.line >= to {
-        if let Some(field) = def.body.all_fields().iter().find(fn(f) { f.name.starts_with("__") }) {
-            return Err("{field.name}: names starting with __ are for the code made for a world's imports")
-        }
+    if def.at.line < from || def.at.line >= to and let Some(field) = def.body.all_fields().iter().find(fn(f) { f.name.starts_with("__") }) {
+        return Err("{field.name}: names starting with __ are for the code made for a world's imports")
     }
     if def.body.types().iter().any(names_iter) {
         return Err("{name} cannot keep an Iter: an Iter is used where it is made, like xs.iter().map(f).sum()")
@@ -487,8 +483,9 @@ fn Checker.define_body(self, def: TypeDef) -> Result<Nil, Str> {
     self.generics = before
     let body = made?
     let held = body.types()
-    // A Stream's say what its writer gives, which its type does not.
-    if !held.contains(.Writer) {
+    // A Stream's say what its writer gives, and a Task's what its work does, which their
+    // types do not.
+    if !held.contains(.Writer) && !held.contains(.Started) {
         for (i, generic) in def.generics.iter().enumerate() {
             if !held.iter().any(fn(ty) { ty.has_param(i) }) {
                 return Err("{name} never uses its type parameter {generic.name}: give a field or case a {generic.name}, or leave {generic.name} out")
@@ -610,10 +607,8 @@ fn Checker.resource_in(self, body: Body) -> Option<(Str, Ty)> {
 /// owner.)
 fn Checker.class_holds_no_resource(self, def: TypeDef) -> Result<Nil, Str> {
     let name = def.name.means
-    if def.body is .Class(_) {
-        if let Some((field, ty)) = self.resource_in(self.known.types[name].body) {
-            return Err("a class cannot hold a resource ({field}: {self.shown(ty)}): make {name} a resource too")
-        }
+    if def.body is .Class(_) and let Some((field, ty)) = self.resource_in(self.known.types[name].body) {
+        return Err("a class cannot hold a resource ({field}: {self.shown(ty)}): make {name} a resource too")
     }
     Ok(nil)
 }
@@ -674,10 +669,8 @@ fn Checker.set_defaults(self, defs: List<TypeDef>) -> Result<Nil, Str> {
         let info = self.known.types[name]
         let before = replace(self.generics, Generics { names: info.generics, bounds: info.bounds })
         for field in def.defaults {
-            if let .Record(fields) = info.body {
-                if let Some((_, ty)) = fields.iter().find(fn(f) { f.0 == field.name }) {
-                    self.constant(field.value, ty, field.name)?
-                }
+            if let .Record(fields) = info.body and let Some((_, ty)) = fields.iter().find(fn(f) { f.0 == field.name }) {
+                self.constant(field.value, ty, field.name)?
             }
         }
         self.generics = before

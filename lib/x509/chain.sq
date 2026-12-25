@@ -1,0 +1,210 @@
+// Whether to believe a server's certificate: a chain from it to a root that is
+// trusted, each signed by the next (RFC 5280, section 6).
+use @/certificate/{Certificate, DIGITAL_SIGNATURE, Key, SIGN_CERTIFICATES}
+use @/names/{Constraints, Name, is_for}
+use @/signing/{Signing, signing_of}
+use dns/Host
+
+/// An authority that is trusted from the start.
+pub record Root {
+    /// Its name and its key, both without their tags.
+    subject: Bytes
+    key: Key
+    constraints: Option<Constraints>
+}
+
+/// What the program brings: a library reaches neither.
+pub record Trust {
+    /// The roots with this name.
+    roots: fn(Bytes) -> List<Root>
+    /// Whether `signature` is one of `message`, made this way by the holder of
+    /// the key `bits`.
+    is_signed: fn(Signing, Bytes, Bytes, Bytes) -> Bool
+}
+
+/// Why a certificate is not believed. The later ones say more: of all chains
+/// that were tried, the last of these is told.
+pub enum Problem {
+    BadlyEncoded
+    UnknownIssuer
+    TooManyTries
+    TooLong
+    NotAnAuthority
+    WrongUse
+    NotYet
+    Expired
+    BadSignature
+    NameNotAllowed
+    WrongHost
+}
+
+pub fn Problem.message(self) -> Str {
+    match self {
+        .BadlyEncoded => "badly encoded",
+        .UnknownIssuer => "not from a root that is trusted",
+        .TooManyTries => "too many ways to a root to try",
+        .TooLong => "too far from a root",
+        .NotAnAuthority => "signed by one that may not sign certificates",
+        .WrongUse => "not for a server",
+        .NotYet => "not valid yet (is the clock right?)",
+        .Expired => "expired",
+        .BadSignature => "a bad signature",
+        .NameNotAllowed => "for a name that its issuer may not give",
+        .WrongHost => "not for this host",
+    }
+}
+
+/// The most certificates between a server's and a root.
+const MAX_BETWEEN = 6
+
+/// The most signatures to check for one server: it chooses how many
+/// certificates it sends, and every signature takes a while.
+const MAX_CHECKS = 100
+
+/// The most comparisons of a name with a constraint, for the same reason.
+const MAX_COMPARED = 250_000
+
+/// TLS servers: 1.3.6.1.5.5.7.3.1.
+const FOR_SERVERS = bytes([0x2b, 6, 1, 5, 5, 7, 3, 1])
+
+/// Check that the first of `sent`, certificates in DER as a server sends them,
+/// is one for `host`, and good at `now`, in seconds since 1970. The others help
+/// to find a way to a root, in any order. Gives the server's key.
+pub fn check_server(sent: List<Bytes>, host: Host, now: Int, trust: Trust) -> Result<Key, Problem> {
+    let first = sent.first().and_then(Certificate.parse).ok_or(Problem.BadlyEncoded)?
+    if first.is_authority || !first.may(DIGITAL_SIGNATURE) || !first.is_for_servers() {
+        return Err(.WrongUse)
+    }
+    // Only an authority gives names.
+    if first.constraints is Some(_) {
+        return Err(.BadlyEncoded)
+    }
+    first.check_time(now)?
+    // One that cannot be read is no help, but no harm either.
+    var others: List<Certificate> = []
+    for der in sent.iter().skip(1) {
+        if let Some(other) = Certificate.parse(der) { others.push(other) }
+    }
+    Search { others, now, trust, checks: 0, compared: 0 }.climb([first])?
+    if is_for(first.names, host) { Ok(first.key) } else { Err(.WrongHost) }
+}
+
+/// Whether its key may be used for this, one of the bits of `uses`.
+fn Certificate.may(self, use_: Int) -> Bool {
+    match self.uses {
+        Some(uses) => uses & use_ != 0,
+        None => true,
+    }
+}
+
+fn Certificate.is_for_servers(self) -> Bool {
+    match self.purposes {
+        Some(purposes) => purposes.contains(FOR_SERVERS),
+        None => true,
+    }
+}
+
+fn Certificate.check_time(self, now: Int) -> Result<Nil, Problem> {
+    if now < self.from { return Err(.NotYet) }
+    if now > self.to { return Err(.Expired) }
+    Ok(nil)
+}
+
+/// A look for a way to a root.
+class Search {
+    others: List<Certificate>,
+    now: Int,
+    trust: Trust,
+    /// How many signatures were checked.
+    var checks: Int,
+    /// How many names were compared with a constraint.
+    var compared: Int,
+}
+
+/// Find a way from the last of `path`, which leads there from the server's
+/// certificate, to a root.
+fn Search.climb(self, path: List<Certificate>) -> Result<Nil, Problem>
+    requires path.len() > 0
+{
+    let last = path[path.len() - 1]
+    var problem = Problem.UnknownIssuer
+    for root in (self.trust.roots)(last.issuer) {
+        match self.is_from(path, root.key, root.constraints) {
+            Ok(_) => return Ok(nil),
+            Err(.TooManyTries) => return Err(.TooManyTries),
+            Err(why) => { problem = worse(problem, why) }
+        }
+    }
+    for other in self.others {
+        if other.subject != last.issuer || path.iter().any(fn(one) { one.is_same(other) }) {
+            continue
+        }
+        let found = other.may_sign(path, self.now)
+            .and_then(fn(_) { self.is_from(path, other.key, other.constraints) })
+            .and_then(fn(_) { self.climb(path + [other]) })
+        match found {
+            Ok(_) => return Ok(nil),
+            Err(.TooManyTries) => return Err(.TooManyTries),
+            Err(why) => { problem = worse(problem, why) }
+        }
+    }
+    Err(problem)
+}
+
+fn worse(a: Problem, b: Problem) -> Problem
+symmetric(a, b) {
+    if a.index() > b.index() { a } else { b }
+}
+
+/// Whether two certificates are of the same authority: a way that comes back
+/// to one goes in circles.
+fn Certificate.is_same(self, other: Certificate) -> Bool {
+    self.subject == other.subject && self.key == other.key && self.names == other.names
+}
+
+/// Whether this one may have signed the last of `path`, by what it says.
+fn Certificate.may_sign(self, path: List<Certificate>, now: Int) -> Result<Nil, Problem> {
+    if !self.is_authority || !self.may(SIGN_CERTIFICATES) {
+        return Err(.NotAnAuthority)
+    }
+    if !self.is_for_servers() {
+        return Err(.WrongUse)
+    }
+    // An authority that signed its own next certificate does not count.
+    let between = path.iter().skip(1).filter(fn(one) { one.issuer != one.subject }).count()
+    if path.len() > MAX_BETWEEN || between > self.max_between.unwrap_or(MAX_BETWEEN) {
+        return Err(.TooLong)
+    }
+    self.check_time(now)
+}
+
+/// Whether the holder of `key`, who may only give the names that
+/// `constraints` allow, signed the last of `path`.
+fn Search.is_from(self, path: List<Certificate>, key: Key, constraints: Option<Constraints>) -> Result<Nil, Problem> {
+    let last = path[path.len() - 1]
+    let signing = signing_of(last.algorithm, key).ok_or(Problem.BadSignature)?
+    if self.checks >= MAX_CHECKS {
+        return Err(.TooManyTries)
+    }
+    self.checks += 1
+    if !(self.trust.is_signed)(signing, key.bits, last.body, last.signature) {
+        return Err(.BadSignature)
+    }
+    if let Some(limits) = constraints {
+        for (i, one) in path.iter().enumerate() {
+            if i > 0 && one.issuer == one.subject { continue }
+            self.compared += limits.work(one.names.len() + 1)
+            if self.compared > MAX_COMPARED {
+                return Err(.TooManyTries)
+            }
+            if !limits.allow(one.all_names()) {
+                return Err(.NameNotAllowed)
+            }
+        }
+    }
+    Ok(nil)
+}
+
+fn Certificate.all_names(self) -> List<Name> {
+    if self.subject.len() == 0 { self.names } else { self.names + [.Directory(self.subject)] }
+}

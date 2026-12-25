@@ -155,7 +155,7 @@ pub fn Checker.lets_are_set(self, input: Input) -> Result<Nil, Str> {
 }
 
 /// What a call through a trait, or `==`, may run: the methods of each impl, by its tag.
-fn Checker.run_by_impls(self) -> Map<Str, List<Str>> {
+pub fn Checker.run_by_impls(self) -> Map<Str, List<Str>> {
     var run: Map<Str, List<Str>> = Map()
     for ((of, key), _) in self.known.impls.iter() {
         let methods = match self.known.traits.get(of) { Some(info) => info.methods, None => [] }
@@ -230,10 +230,8 @@ let STORED = "code stored by an earlier input"
 
 /// The user of a global, as the person wrote it: an impl's method is its impl.
 fn Input.title(self, user: Str) -> Str {
-    if let (Some(owner), Some((key, _))) = (self.known.owners.get(user), method_parts(user)) {
-        if let Some(info) = self.known.impls.get((owner, key)) {
-            return "impl {info.title}"
-        }
+    if let (Some(owner), Some((key, _))) = (self.known.owners.get(user), method_parts(user)) and let Some(info) = self.known.impls.get((owner, key)) {
+        return "impl {info.title}"
     }
     user
 }
@@ -340,10 +338,8 @@ fn Checker.keeps_type(self, input: Input, name: Str, at: Int) -> Result<Nil, Str
     // This input's code that used it before a `let` changed it (a `fn`'s new type
     // holds from the input's start).
     let by_let = stmt.kind is .Let { .. } | .Unpack { .. }
-    if let (true, Some((i, user))) = (by_let, input.used_at.get(name)) {
-        if i < at && user != name {
-            users.push(user)
-        }
+    if by_let and let Some((i, user)) = input.used_at.get(name) and i < at && user != name {
+        users.push(user)
     }
     self.at = stmt.at
     no_users("{name} {change}", users, how: if by_let { ", after it" } else { "" })
@@ -422,10 +418,8 @@ fn Checker.keeps_gifts(self, input: Input) -> Result<Nil, Str> {
 
 fn Checker.still_takes(self, input: Input, user: User, one: TypeParam) -> Result<Nil, Str> {
     // One its type no longer has is no value's.
-    if let Some(global) = self.known.globals.get(one.function) {
-        if one.param >= global.scheme.params.len() {
-            return Ok(nil)
-        }
+    if let Some(global) = self.known.globals.get(one.function) and one.param >= global.scheme.params.len() {
+        return Ok(nil)
     }
     if self.refusal(one) == None {
         return Ok(nil)

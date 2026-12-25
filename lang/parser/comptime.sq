@@ -137,7 +137,7 @@ fn Checker.given_here(self, of: Str, note: Note, args: List<Arg>) -> List<Option
 
 /// Note the value of the statement, if it is a `const`: a comptime parameter can be given it.
 pub fn Checker.note_const_value(self, stmt: Stmt) {
-    if let (true, .Let { name, value, .. }) = (stmt.comptime, stmt.kind) {
+    if stmt.comptime and let .Let { name, value, .. } = stmt.kind {
         self.comptime.consts.insert(name.means, value)
         return
     }
@@ -761,6 +761,7 @@ fn Copier.expr_kind(self, at: Pos, kind: ExprKind) -> ExprKind {
         .Not(e) => .Not(self.expr(e)),
         .Negative(e) => .Negative(self.expr(e)),
         .Await(e) => .Await(self.expr(e)),
+        .Start(e) => .Start(self.expr(e)),
         .Try(e) => .Try(self.expr(e)),
         .Available(needed) => .Available(Needed { at: needed.at, name: fresh(needed.name) }),
         .Binary { op, left, right } => .Binary { op, left: self.expr(left), right: self.expr(right) },
@@ -801,11 +802,9 @@ fn Copier.args(self, args: List<Arg>) -> List<Arg> { args.iter().map(fn(a) { Arg
 /// An argument: one that names a value known as the program is built is passed on by
 /// that name, which may name a parameter of what it calls.
 fn Copier.arg(self, arg: Arg) -> Expr {
-    if let (None, .Var(name)) = (arg.name, arg.value.kind) {
-        if self.values.contains_key(name.text) {
-            self.kept.insert(name.text)
-            return Expr.of(arg.value.at, .Var(fresh(name)))
-        }
+    if let (None, .Var(name)) = (arg.name, arg.value.kind) and self.values.contains_key(name.text) {
+        self.kept.insert(name.text)
+        return Expr.of(arg.value.at, .Var(fresh(name)))
     }
     self.expr(arg.value)
 }
@@ -909,10 +908,8 @@ fn Copier.field(self, at: Pos, base: Expr, name: Str) -> ExprKind {
 
 /// `x.field(f)` is the field that `f` is at; other methods are as they are.
 fn Copier.method(self, base: Expr, name: Str, args: List<Arg>) -> ExprKind {
-    if let (true, Some(Arg { name: None, value: Expr { kind: .Var(f), .. } })) = (name == "field" && args.len() == 1, args.first()) {
-        if let Some(field) = self.fields.get(f.text) {
-            return .Field { base: self.expr(base), name: field }
-        }
+    if name == "field" && args.len() == 1 and let Some(Arg { name: None, value: Expr { kind: .Var(f), .. } }) = args.first() and let Some(field) = self.fields.get(f.text) {
+        return .Field { base: self.expr(base), name: field }
     }
     .Method { base: self.expr(base), name, args: self.args(args) }
 }

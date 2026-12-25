@@ -69,3 +69,16 @@ error: u8: 8364 does not fit in a U8 (0 to 255)
 Some("Aame") same false
 Some("Bame") same false
 Some("Came") same false
+---
+ababab éé true true
+07 é  |   é long long
+Some("x") None Some("") Some("a")
+Some("ab") None Some("a")
+Some(("a", "b=c")) Some(("a=b", "c")) None None
+Some(("é", "ü")) Some(("", "")) Some(("", ":")) Some((":", "")) None
+Àbz[@ àBZ[`
+[Some(0), Some(9), Some(10), Some(15), None, None, None] Some(35) None
+---
+error: assert: cannot repeat a string -1 times
+---
+error: assert: digits up to 1: ask for 2 to 36

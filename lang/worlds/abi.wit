@@ -272,6 +272,23 @@ interface tasker {
   next-kept: async func() -> option<u32>;
   /// Puts `n` at the end of that list.
   add-kept: func(n: u32);
+  /// Starts work with a lamp for `ticks` ticks, and does not wait for it.
+  begin: async func(name: string, ticks: u32);
+  /// The same, with the desk.
+  begin-at-desk: async func(name: string, ticks: u32);
+  /// Waits for the first of what was begun.
+  first-result: async func() -> u32;
+  /// Stops all of it.
+  stop-jobs: func();
+  /// Waits for work that fails.
+  begin-to-fail: async func();
+  replace: async func(name: string, ticks: u32);
+  stops-after: async func(turns: u32);
+  fails-as-it-stops: async func();
+  add-hook: async func();
+  run-hooks: func();
+  /// Stops work that waits for the host.
+  stops-own: async func() -> u32;
 }
 
 /// Async functions: tasks in an export call (`tasks.sq`).

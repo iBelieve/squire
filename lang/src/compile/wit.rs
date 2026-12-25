@@ -1432,6 +1432,14 @@ impl<'d> Glue<'d> {
             field_index: super::suspend::TASK_MEMORY,
         });
         f.emit(I::LocalSet(region));
+        if c.starts {
+            f.emit(I::GlobalGet(rt::global::mode));
+            f.open(I::If(BlockType::Empty));
+            self.leave_call(c, f, func)?;
+            f.emit(I::LocalGet(value));
+            f.emit(I::Return);
+            f.close();
+        }
         f.emit(I::Else);
         f.emit(I::Call(rt::func::region));
         f.emit(I::LocalSet(region));
@@ -1699,8 +1707,8 @@ impl<'d> Glue<'d> {
         f.emit(I::Return);
         f.close();
         // The call ends once its result is given, and the streams it gave
-        // away are written (`wit_stream`).
-        let streams = !self.desc.streams.is_empty();
+        // away are written (`wit_stream`), and the tasks it started done.
+        let streams = !self.desc.streams.is_empty() || c.starts;
         let close = |c: &mut Compiler, f: &mut FnGen| {
             f.emit(I::Call(rt::func::close_call));
             if let Some(settle) = settle_retired(c) {
@@ -1747,8 +1755,14 @@ impl<'d> Glue<'d> {
                 }
                 f.emit(I::Call(drop));
             }
-            if !streams {
-                close(c, f);
+            // What it started, or writes a stream it gave, goes on.
+            match streams {
+                true => {
+                    if let Some(settle) = settle_retired(c) {
+                        f.emit(I::Call(settle));
+                    }
+                }
+                false => close(c, f),
             }
             Ok(())
         })?;

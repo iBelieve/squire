@@ -1,0 +1,170 @@
+// The SHA-512 and SHA-384 hashes, from their standard (FIPS 180-4):
+//
+//     sha384(bytes("hello")).hex()
+
+/// The round constants: the first 64 bits of the fractions of the cube roots
+/// of the first 80 primes.
+const ROUNDS: List<U64> = [
+    0x428a_2f98_d728_ae22, 0x7137_4491_23ef_65cd, 0xb5c0_fbcf_ec4d_3b2f, 0xe9b5_dba5_8189_dbbc,
+    0x3956_c25b_f348_b538, 0x59f1_11f1_b605_d019, 0x923f_82a4_af19_4f9b, 0xab1c_5ed5_da6d_8118,
+    0xd807_aa98_a303_0242, 0x1283_5b01_4570_6fbe, 0x2431_85be_4ee4_b28c, 0x550c_7dc3_d5ff_b4e2,
+    0x72be_5d74_f27b_896f, 0x80de_b1fe_3b16_96b1, 0x9bdc_06a7_25c7_1235, 0xc19b_f174_cf69_2694,
+    0xe49b_69c1_9ef1_4ad2, 0xefbe_4786_384f_25e3, 0x0fc1_9dc6_8b8c_d5b5, 0x240c_a1cc_77ac_9c65,
+    0x2de9_2c6f_592b_0275, 0x4a74_84aa_6ea6_e483, 0x5cb0_a9dc_bd41_fbd4, 0x76f9_88da_8311_53b5,
+    0x983e_5152_ee66_dfab, 0xa831_c66d_2db4_3210, 0xb003_27c8_98fb_213f, 0xbf59_7fc7_beef_0ee4,
+    0xc6e0_0bf3_3da8_8fc2, 0xd5a7_9147_930a_a725, 0x06ca_6351_e003_826f, 0x1429_2967_0a0e_6e70,
+    0x27b7_0a85_46d2_2ffc, 0x2e1b_2138_5c26_c926, 0x4d2c_6dfc_5ac4_2aed, 0x5338_0d13_9d95_b3df,
+    0x650a_7354_8baf_63de, 0x766a_0abb_3c77_b2a8, 0x81c2_c92e_47ed_aee6, 0x9272_2c85_1482_353b,
+    0xa2bf_e8a1_4cf1_0364, 0xa81a_664b_bc42_3001, 0xc24b_8b70_d0f8_9791, 0xc76c_51a3_0654_be30,
+    0xd192_e819_d6ef_5218, 0xd699_0624_5565_a910, 0xf40e_3585_5771_202a, 0x106a_a070_32bb_d1b8,
+    0x19a4_c116_b8d2_d0c8, 0x1e37_6c08_5141_ab53, 0x2748_774c_df8e_eb99, 0x34b0_bcb5_e19b_48a8,
+    0x391c_0cb3_c5c9_5a63, 0x4ed8_aa4a_e341_8acb, 0x5b9c_ca4f_7763_e373, 0x682e_6ff3_d6b2_b8a3,
+    0x748f_82ee_5def_b2fc, 0x78a5_636f_4317_2f60, 0x84c8_7814_a1f0_ab72, 0x8cc7_0208_1a64_39ec,
+    0x90be_fffa_2363_1e28, 0xa450_6ceb_de82_bde9, 0xbef9_a3f7_b2c6_7915, 0xc671_78f2_e372_532b,
+    0xca27_3ece_ea26_619c, 0xd186_b8c7_21c0_c207, 0xeada_7dd6_cde0_eb1e, 0xf57d_4f7f_ee6e_d178,
+    0x06f0_67aa_7217_6fba, 0x0a63_7dc5_a2c8_98a6, 0x113f_9804_bef9_0dae, 0x1b71_0b35_131c_471b,
+    0x28db_77f5_2304_7d84, 0x32ca_ab7b_40c7_2493, 0x3c9e_be0a_15c9_bebc, 0x431d_67c4_9c10_0d4c,
+    0x4cc5_d4be_cb3e_42b6, 0x597f_299c_fc65_7e2a, 0x5fcb_6fab_3ad6_faec, 0x6c44_198c_4a47_5817,
+]
+
+/// How many bytes are hashed at a time.
+const BLOCK = 128
+
+record State be {
+    a: U64 at 0,
+    b: U64 at 8,
+    c: U64 at 16,
+    d: U64 at 24,
+    e: U64 at 32,
+    f: U64 at 40,
+    g: U64 at 48,
+    h: U64 at 56,
+}
+
+record Length be { bits: U64 at 0 }
+
+/// The SHA-512 hash of `data`: 64 bytes.
+pub fn sha512(data: Bytes) -> Bytes
+    ensures result.len() == 64
+{
+    // The first 64 bits of the fractions of the square roots of the first 8
+    // primes.
+    hash_from(State {
+        a: 0x6a09_e667_f3bc_c908,
+        b: 0xbb67_ae85_84ca_a73b,
+        c: 0x3c6e_f372_fe94_f82b,
+        d: 0xa54f_f53a_5f1d_36f1,
+        e: 0x510e_527f_ade6_82d1,
+        f: 0x9b05_688c_2b3e_6c1f,
+        g: 0x1f83_d9ab_fb41_bd6b,
+        h: 0x5be0_cd19_137e_2179,
+    }, data)
+}
+
+/// The SHA-384 hash of `data`: 48 bytes.
+pub fn sha384(data: Bytes) -> Bytes
+    ensures result.len() == 48
+{
+    // The same of the 9th to the 16th prime.
+    hash_from(State {
+        a: 0xcbbb_9d5d_c105_9ed8,
+        b: 0x629a_292a_367c_d507,
+        c: 0x9159_015a_3070_dd17,
+        d: 0x152f_ecd8_f70e_5939,
+        e: 0x6733_2667_ffc0_0b31,
+        f: 0x8eb4_4a87_6858_1511,
+        g: 0xdb0c_2e0d_64f9_8fa7,
+        h: 0x47b5_481d_befa_4fa4,
+    }, data)[0..48]
+}
+
+fn hash_from(start: State, data: Bytes) -> Bytes
+    ensures result.len() == 64
+{
+    var state = start
+    let whole = data.len() - data.len() % BLOCK
+    for block in 0..whole / BLOCK {
+        state = state.after(data, block * BLOCK)
+    }
+    // A bit that is 1, zeros, and the length in bits, in 16 bytes, end the
+    // last block. The first 8 of those are always 0 here.
+    var end = data[whole..data.len()]
+    end.push(0x80)
+    end.push_bytes(bytes(8))
+    end.push_bytes(bytes((2 * BLOCK - 8 - end.len()) % BLOCK))
+    end.push_bytes(Length { bits: u64(data.len() * 8) }.to_bytes())
+    for block in 0..end.len() / BLOCK {
+        state = state.after(end, block * BLOCK)
+    }
+    state.to_bytes()
+}
+
+/// The state after the block at `at` in `data`.
+fn State.after(self, data: Bytes, at: Int) -> State
+    requires at >= 0 && at + BLOCK <= data.len()
+{
+    var words = (0..16).iter().map(fn(i) { data.u64_be(at + i * 8) }).to_list()
+    for i in 16..80 {
+        words.push(words[i - 16].wrapping_add(small_0(words[i - 15])).wrapping_add(words[i - 7]).wrapping_add(small_1(words[i - 2])))
+    }
+    var a = self.a
+    var b = self.b
+    var c = self.c
+    var d = self.d
+    var e = self.e
+    var f = self.f
+    var g = self.g
+    var h = self.h
+    for (word, round) in words.iter().zip(ROUNDS) {
+        let first = h.wrapping_add(big_1(e)).wrapping_add((e & f) ^ (!e & g)).wrapping_add(round).wrapping_add(word)
+        let second = big_0(a).wrapping_add((a & b) ^ (a & c) ^ (b & c))
+        h = g
+        g = f
+        f = e
+        e = d.wrapping_add(first)
+        d = c
+        c = b
+        b = a
+        a = first.wrapping_add(second)
+    }
+    State {
+        a: self.a.wrapping_add(a),
+        b: self.b.wrapping_add(b),
+        c: self.c.wrapping_add(c),
+        d: self.d.wrapping_add(d),
+        e: self.e.wrapping_add(e),
+        f: self.f.wrapping_add(f),
+        g: self.g.wrapping_add(g),
+        h: self.h.wrapping_add(h),
+    }
+}
+
+// The standard's functions of one word: its large sigmas, for a round, and
+// its small ones, for the next words.
+
+fn big_0(x: U64) -> U64 { right(x, 28) ^ right(x, 34) ^ right(x, 39) }
+
+fn big_1(x: U64) -> U64 { right(x, 14) ^ right(x, 18) ^ right(x, 41) }
+
+fn small_0(x: U64) -> U64 { right(x, 1) ^ right(x, 8) ^ (x >> 7) }
+
+fn small_1(x: U64) -> U64 { right(x, 19) ^ right(x, 61) ^ (x >> 6) }
+
+/// `x` with its bits turned right by `n`.
+fn right(x: U64, n: Int) -> U64 { (x >> n) | (x << (64 - n)) }
+
+test "the hashes the standard gives" {
+    assert_eq(sha512(bytes("abc")).hex(), "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a" +
+        "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
+    assert_eq(sha384(bytes("abc")).hex(), "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7")
+}
+
+test "data of any size" {
+    // What Python's hashlib gives for the hashes of these sizes, hashed.
+    var hashes = bytes(0)
+    for size in [0, 1, 111, 112, 113, 127, 128, 129, 239, 240, 300] {
+        hashes.push_bytes(sha512(bytes((0..size).iter().map(fn(i) { u8(i % 251) }).to_list())))
+    }
+    assert_eq(sha512(hashes).hex(), "298e55d743e7fa23922c9f458872c981e5d6f40cf1e97e3e38388ec1013229fb" +
+        "de47e9ac86c9081f1ed65a174b9898895030ca4f0ea814bee84315074c8a4c02")
+}
