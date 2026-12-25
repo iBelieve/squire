@@ -1644,12 +1644,24 @@ impl<'p, 'a> Walk<'p, 'a> {
             });
             return Val::Tuple(Rc::new(parts.collect()));
         }
-        let Some(ty) = each.iter().find_map(|val| match val {
-            Val::Thing(_, ty) | Val::Case(_, _, ty) | Val::Record(_, ty) => Some(ty.clone()),
-            _ => None,
-        }) else {
+        let types = || {
+            each.iter().filter_map(|val| match val {
+                Val::Thing(_, ty) | Val::Case(_, _, ty) | Val::Record(_, ty) => Some(ty),
+                _ => None,
+            })
+        };
+        // What a generic function gave can have its `T` for a type still.
+        let Some(ty) = types().find(|ty| !ty.is_generic()).or(types().next()).cloned() else {
             return self.any(ty);
         };
+        let each: Vec<Val> = each
+            .iter()
+            .map(|val| match val {
+                Val::Thing(_, Ty::Param(_)) => self.any(&ty),
+                _ => val.clone(),
+            })
+            .collect();
+        let each = &each[..];
         match &ty {
             list if is_counted(list) => {
                 let lens: Vec<Sum> = each.iter().map(|val| self.len(val)).collect();
