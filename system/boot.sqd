@@ -119,6 +119,14 @@ instance terminal {
     run { background: true }
 }
 
+instance sftp {
+    component: "services/ssh/sftp.wasm"
+    restart: true
+    link files { from: .Instance("store") }
+    link "wall-clock" { from: .Kernel }
+    link zones { from: .Instance("store") }
+}
+
 instance "ssh-shell-egress" {
     component: "services/network/egress.wasm"
     link clock { from: .Kernel }
@@ -156,14 +164,6 @@ instance "ssh-shell" {
     link power { from: .Kernel }
     link repl { from: .Instance("lang") }
     link todos { from: .Instance("todo") }
-    link zones { from: .Instance("store") }
-}
-
-instance sftp {
-    component: "services/ssh/sftp.wasm"
-    restart: true
-    link files { from: .Instance("store") }
-    link "wall-clock" { from: .Kernel }
     link zones { from: .Instance("store") }
 }
 

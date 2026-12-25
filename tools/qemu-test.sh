@@ -669,14 +669,14 @@ expected_boot=(
     "wasm: terminal ("
     "[init] started terminal: console <- kernel, port <- pl011, shells <- terminal-shell"
     "[init] spawned terminal"
+    # Copying files over SSH.
+    "wasm: sftp ("
+    "[init] started sftp (restarts if it traps): files <- store, wall-clock <- kernel, zones <- store"
     # Logins over SSH get shells of another instance, with an egress of its
     # own.
     "[init] started ssh-shell-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng, sockets <- netstack, wall-clock <- kernel"
     "[init] started ssh-shell-http (restarts if it traps): clock <- kernel, egress <- ssh-shell-egress, timer <- kernel"
     "[init] started ssh-shell (restarts if it traps): clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- ssh-shell-http, launcher <- kernel, power <- kernel, repl <- lang, todos <- todo, zones <- store"
-    # Copying files over SSH, written in Squire.
-    "wasm: sftp ("
-    "[init] started sftp (restarts if it traps): files <- store, wall-clock <- kernel, zones <- store"
     "wasm: ssh ("
     "[init] started ssh: clock <- kernel, console <- kernel, entropy <- virtio-rng, listen <- netstack, sftp <- sftp, shells <- ssh-shell, timer <- kernel"
     "[init] spawned ssh"

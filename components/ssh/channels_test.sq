@@ -30,6 +30,7 @@ test "what a channel can run" {
     let script = opened()?
     assert_eq(ask(script, name: "env", more: text("LANG") + text("C"))?, failure())
     assert_eq(ask(script, name: "subsystem", more: text("other"))?, failure())
+    assert_eq(ask(script, name: "exec", more: data(bytes([0xe9])))?, failure())
     assert_eq(ask(script, name: "shell", more: bytes(0))?, success())
     // It runs one thing.
     assert_eq(ask(script, name: "exec", more: text("ls"))?, failure())
@@ -95,6 +96,20 @@ test "a channel shows as much as the client takes, and then how it ended" {
     send(channels, bytes("late"))?
     channels.take_in(message(CLOSE, number(0)))?
     assert_eq(send(channels, bytes("x")), Err("a message for channel 0, which is not open"))
+}
+
+test "channels show what they have in turn" {
+    let channels = Channels()
+    for _ in 0..2 {
+        open_one(channels, window: 1000)?
+        let _ = channels.next()
+    }
+    channels.show(0, bytes(30))
+    channels.show(1, bytes("one"))
+    channels.finish(number: 1, status: 0)
+    let zeros = Some(message(DATA, number(7) + data(bytes(10))))
+    assert_eq([channels.next(), channels.next(), channels.next()], [zeros, Some(message(DATA, number(7) + text("one"))), zeros])
+    assert_eq(channels.next(), Some(message(REQUEST, number(7) + text("exit-status") + bool(false) + number(0))))
 }
 
 test "a client that ends its input, and closes the channel" {

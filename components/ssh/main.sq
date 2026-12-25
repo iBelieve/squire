@@ -94,7 +94,11 @@ fn take_connections(port: Listener, config: Config) -> Str {
 
 fn now() -> Int { int(Clock.now()) }
 
-fn random(count: Int) -> Result<Bytes, Str> { Entropy.read(u32(count)) }
+/// So many random bytes. If their driver traps, it restarts.
+fn random(count: Int) -> Result<Bytes, Str> {
+    let found = match Entropy.read(u32(count)) { Ok(found) => found, Err(_) => Entropy.read(u32(count))? }
+    if found.len() == count { Ok(found) } else { Err("there are no random bytes") }
+}
 
 /// Serve the client in `place`, until either side is done.
 fn serve_client(place: Int, config: Config) {

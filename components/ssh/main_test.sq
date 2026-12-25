@@ -90,8 +90,14 @@ fake Timer {
     }
 }
 
+/// A source that traps every other time.
 fake Entropy {
-    fn read(len: U32) -> Result<Bytes, Str> { Ok(bytes(int(len))) }
+    var works = true
+
+    fn read(len: U32) -> Result<Bytes, Str> {
+        works = !works
+        if works { Ok(bytes(int(len))) } else { Err("it trapped") }
+    }
 }
 
 test "what a server needs" {

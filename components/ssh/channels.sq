@@ -185,10 +185,11 @@ fn Channels.start(self, channel: Channel, name: Str, fields: Fields) -> Result<B
         }
         "shell" => if channel.has_terminal { .Terminal } else { .Script },
         "exec" => {
+            let Some(line) = fields.data()?.utf8() else { return Ok(false) }
             channel.keeps_input = channel.has_terminal
-            .Command { line: fields.text()?, has_terminal: channel.has_terminal }
+            .Command { line, has_terminal: channel.has_terminal }
         }
-        "subsystem" if fields.text()? == "sftp" => .Files,
+        "subsystem" if fields.data()? == bytes("sftp") => .Files,
         // Such as `env`: the shell has no environment.
         _ => return Ok(false),
     }
@@ -285,14 +286,17 @@ pub fn Channels.has_next(self) -> Bool {
 /// The next message to send, if there is one for now.
 pub fn Channels.next(self) -> Option<Bytes> {
     if self.answers.len() > 0 { return Some(self.answers.pop_first()) }
-    if let Some(channel) = self.all.iter().find(Channel.can_show) {
-        let part = channel.output.take(min(channel.window, channel.most))
-        channel.window -= part.len()
-        return Some(message(DATA, number(channel.theirs) + data(part)))
+    let channel = self.all.iter().find(fn(one) { one.can_show() || one.is_done() })?
+    if channel.is_done() {
+        self.close(channel)
+        return Some(self.answers.pop_first())
     }
-    let channel = self.all.iter().find(Channel.is_done)?
-    self.close(channel)
-    Some(self.answers.pop_first())
+    // The others come first the next time.
+    self.forget(channel)
+    self.all.push(channel)
+    let part = channel.output.take(min(channel.window, channel.most))
+    channel.window -= part.len()
+    Some(message(DATA, number(channel.theirs) + data(part)))
 }
 
 /// Tell the client how a channel ended, and close it.
@@ -309,7 +313,7 @@ fn Channels.close(self, channel: Channel)
     if channel.is_closed { self.forget(channel) }
 }
 
-/// Both sides closed it.
+/// Take it off the list, as when both sides closed it.
 fn Channels.forget(self, channel: Channel) {
     self.all = self.all.iter().filter(fn(one) { one.number != channel.number }).to_list()
 }

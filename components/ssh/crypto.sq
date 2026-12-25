@@ -47,7 +47,7 @@ pub fn Crypto.random_secret(self) -> Result<Secret<Bytes>, Str>
     ensures Ok(found) => found.len() == KEY
 {
     let found = (self.random)(KEY)?
-    if found.len() == KEY { Ok(secret(found)) } else { Err("there are no random bytes") }
+    if found.len() == KEY { Ok(secret(found)) } else { Err("there are no {KEY} random bytes") }
 }
 
 /// The hash (SHA-256) of `data`.

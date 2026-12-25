@@ -105,8 +105,16 @@ fn next_line(session: Session, channel: Int, input: Queue) -> Result<Option<Str>
         line = input.line()
         if line is None && input.len() > MAX_INPUT { return Err("a line is too long") }
     }
-    let text = line.and_then(fn(whole) { whole.utf8() }).ok_or("a line is not UTF-8")?
-    Ok(Some(text))
+    Ok(line.map(text_of))
+}
+
+/// `line` as text. In one that is not UTF-8, all bytes that are not ASCII become
+/// marks.
+fn text_of(line: Bytes) -> Str {
+    if let Some(text) = line.utf8() { return text }
+    let text = StrBuilder()
+    for byte in line { text.push(bytes([byte]).utf8().unwrap_or("\u{fffd}")) }
+    text.to_str()
 }
 
 /// A shell for the command `line`. If the client `has_terminal`, that is raw: it
@@ -128,7 +136,12 @@ fn run_line(session: Session, channel: Int, shell: Shell, first: Shown, has_term
         await until_shown(session, channel)
         if shown.doing != .Running { return Ok(shown) }
         let is_stopped = session.is_closed(channel) || has_terminal && session.channels.take_input(channel).iter().any(fn(byte) { byte == CTRL_C })
-        shown = if is_stopped { await shell.typed(bytes([CTRL_C]))? } else { await shell.more()? }
+        if is_stopped {
+            shown = await shell.typed(bytes([CTRL_C]))?
+            show(session, channel, shown, has_terminal)
+        }
+        // The shell is done with what it stopped only here.
+        if shown.doing == .Running { shown = await shell.more()? } else { return Ok(shown) }
     }
 }
 
@@ -199,7 +212,7 @@ fn Terminal.pass_on(self) -> Result<Bool, Str> {
         })
         if self.doing == .Over { return Ok(false) }
         if session.is_closed(channel) {
-            // Stop what runs: nobody else can.
+            // `run_commands` may be waiting for what runs.
             if self.doing == .Running { await self.press(bytes([CTRL_C]))? }
             return Ok(false)
         }
@@ -226,6 +239,8 @@ fn Terminal.run_commands(self) -> Result<Bool, Str> {
     while true {
         await until(fn() { self.doing != .Waiting || session.is_closed(channel) })
         if self.doing != .Running { return Ok(has_failed) }
+        // Nobody else can stop it, and it takes that only once it has started.
+        if session.is_closed(channel) { await self.press(bytes([CTRL_C]))? }
         let shown = await shells.at(self.place).ok_or("it is gone")?.more()?
         session.channels.show(channel, bytes(shown.text))
         has_failed = shown.has_failed
