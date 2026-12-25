@@ -1,0 +1,2 @@
+// DER, the way certificates, keys and signatures are written: see lib.sq.
+package: "squire:der@0.1.0"

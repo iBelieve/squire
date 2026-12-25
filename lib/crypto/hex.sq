@@ -1,4 +1,4 @@
-// Bytes written as text, for the examples in the tests.
+// Bytes written as text, for constants and examples.
 
 /// The bytes that `text` is in hexadecimal.
 pub fn unhex(text: Str) -> Bytes {

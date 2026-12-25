@@ -217,7 +217,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - TLS (`lib/x509`): ask whether a certificate was revoked. Nothing does now, so one that its owner reported as stolen counts until it expires.
 - Secrets: measure on a Raspberry Pi 4 whether `squire test --timing` misses something: Valgrind sees branches and addresses, but not an instruction that takes longer for some numbers. ARM promises that for multiplication only where the processor has a mode for it (DIT), and the Pi's Cortex-A72 has none.
 - Ciphers (`lib/crypto`): use the processor's own AES instructions. AES-GCM takes 20 to 40 ms for 1 MiB on a PC, four times as long as ChaCha20-Poly1305, and WebAssembly has no way to reach them.
-- TLS (`lib/x509`): check signatures in Squire. They have no secrets, but take RSA, P-384 and Ed25519, which are still in Rust (`components/egress/certificates`).
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
 - Tell programs that the machine is about to stop, and give them a short, fixed time to save. `shutdown` and `reboot` cut them off now.

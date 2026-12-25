@@ -1,0 +1,34 @@
+// Tests of modulus.sq, with what Python makes of the same numbers.
+use @/hex/unhex
+
+fn made(number: Number) -> Str { number.to_bytes().hex() }
+
+test "math modulo numbers of all sizes" {
+    for (modulus, a, b, sum, left, product, power) in [
+        ("d76d4330f1446beab0c11fdecb91ce375bc8fbbcbde5c0994164d8399f767c45", "1cfb10f62827688de6a16a3b0d464138a62332553fc1ea36f17fd374c6a53877", "92edcf451a1afe878b33e968617959ce3f1f65a8de5271007814e8a25f2dd97f", "afe8e03b4242671571d553a36ebf9b06e54297fe1e145b376994bc1725d311f6", "617a84e1ff50d5f10c2ea0b1775eb5a1c2ccc8691f5539cfbacfc30c06eddb3d", "7bb2b828e06e2d55d97d19c15b108e0421cb8a3504de94d10725838798867898", "0f8b66cbdb7f863f319c0846d8b71053565c0d65cd3ee08119fb264275444499"),
+        ("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffec3", "28dbd25e63b229f1c4069545de11cc9dea959c212e9c82b1478c281d687c966c377b9aa2bb2edb20035b73993fd42359", "df1461aaf8eb18b90074513021da8978206f5c6671e0c07e9e115e4b9e30691c238642ea126a1e48cc11d357c30d8b76", "07f034095c9d42aac47ae675ffec56160b04f887a07d432fe59d866906acff885b01dd8ccd98f968cf6d46f102e1b00c", "49c770b36ac71138c3924415bc374325ca263fbabcbbc232a97ac9d1ca4c2d5013f557b8a8c4bcd73749a0417cc696a6", "243c59da1c5591157c44156fe05593490248cceb01ec28a1f3ce5477d931d130b187ee54564f774686055127b463f9f2", "58a9c994891fa0fd5247c137dcfac5ab3bcef8738703de851ffff244876769287c8c3ae66f22e9c6b40805e60612bc39"),
+        ("f7d7210dff076ce2ef87b0b125ec1d7da0a6eb8c9ebd69fe29", "2afb7ff337f5cae3bf3729c619c60a3cab359eeefb015c33b2", "8a32ea6928f6236bf2504b74ba4a0fe75d2a9eba0cdf561d80", "b52e6a5c60ebee4fb187753ad4101a2408603da907e0b25132", "989fb6980e07145abc6e8f02856817d2eeb1ebc18cdf70145b", "3830eed1c46c680d6d5bc524d1d46478bd58cc75432e469d48", "0b368ec4eedcf88f343f6794a9b93c1f746b22fecc7cf78111"),
+        ("03", "02", "02", "01", "00", "01", "02"),
+        ("0100000000000000000000000000000000000000000000000000000001", "004f59672710e6d8e6568068b9b52a43abad8d194a9892139600ddb74d", "007b3120df2f4d4c8650d7d13fb24891917b121dc54e5a3a26d18a669a", "00ca8a88064034256ca75839f96772d53d289f370fe6ec4dbcd2681de7", "00d4284647e1998c6005a8977a02e1b21a327afb854a37d96f2f5350b4", "0045570b5de71852600b237c5e392a8cb9f461c1fe9e89a7571b86bb9b", "00c00a84dbc4afefe7c57de9a45603bfe67ee94ba70194ab0d5f7b42ff"),
+        ("ffffffffffffffffffffffffffff", "41950e979cf32d1634b4b4653252", "f30005da8467f06313fff9a01fe8", "34951472215b1d7948b4ae05523b", "4e9508bd188b3cb320b4bac51269", "c3f8431e56c97d34aed841980e19", "5161e6503c938d92a6bc40064d07"),
+        ("81", "5b", "67", "41", "75", "55", "1c"),
+    ] {
+        let whole = Modulus(unhex(modulus))
+        let one = whole.read(unhex(a)).expect("it is less")
+        let other = whole.read(unhex(b)).expect("it is less")
+        assert_eq((made(one), made(one.plus(other)), made(one.less(other))), (a, sum, left))
+        assert_eq((made(one.times(other)), made(one.power(bytes([1, 0, 1])))), (product, power))
+        assert(one.is_same(whole.rest(unhex(a))), "both ways to read it")
+        assert(one.is_same(other) == (a == b), "only the same are the same")
+        // The number itself is too much, and the one before it is not.
+        assert(whole.read(unhex(modulus)) is None && made(whole.rest(unhex(modulus))) == made(whole.small(0)), "0 is left")
+        assert_eq(made(whole.small(0).less(whole.small(1)).plus(whole.small(1))), made(whole.small(0)))
+    }
+}
+
+test "1 divided by a number" {
+    let prime = Modulus(unhex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"))
+    let number = prime.rest(unhex("d75b1e249419cf4d60597bdc5dbe44096b384309c9a937a68c8f95ef04a012e8"))
+    assert_eq(made(number.inverse()), "76a4d5ff2b8849770f70ebb2cbe9878089f1705598c569af423556eecbb61576")
+    assert_eq(made(number.power(bytes(1))), made(prime.small(1)))
+}
