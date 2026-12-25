@@ -1,0 +1,73 @@
+// The cipher `chacha20-poly1305@openssh.com` of SSH, as OpenSSH's file
+// PROTOCOL.chacha20poly1305 has it. It hides the size of a packet too, with a key
+// of its own, as whoever gets one has to know that before the rest is there.
+use @/chacha20/{KEY, mixed}
+use @/poly1305/Poly1305
+use @/sealed/{NONCE, TAG, is_same, parts}
+
+/// How many bytes the size of a packet has.
+const SIZE = 4
+
+pub record OpenSshChaCha20 {
+    key: Secret<Bytes>
+    size_key: Secret<Bytes>
+} where key.len() == KEY && size_key.len() == KEY
+
+pub fn OpenSshChaCha20.new(keys: Secret<Bytes>) -> OpenSshChaCha20
+    requires keys.len() == 2 * KEY
+{
+    OpenSshChaCha20 { key: keys[0..KEY], size_key: keys[KEY..2 * KEY] }
+}
+
+/// The nonce of packet `number`.
+fn nonce_of(number: Int) -> Bytes
+    requires number >= 0
+    ensures result.len() == NONCE
+{
+    var nonce = bytes(NONCE)
+    nonce.set_be(4, u64(number))
+    nonce
+}
+
+/// `packet`, encrypted, after its size, and before its tag. A key must never seal
+/// two packets with the same `number`.
+pub fn OpenSshChaCha20.seal(self, number: Int, packet: Secret<Bytes>) -> Bytes
+    requires number >= 0 && packet.len() < 1 << 32
+    ensures result.len() == SIZE + packet.len() + TAG
+{
+    let nonce = nonce_of(number)
+    var size = bytes(SIZE)
+    size.set_be(0, u32(packet.len()))
+    let sealed = (mixed(self.size_key, nonce, 0, secret(size)) + mixed(self.key, nonce, 1, packet)).reveal()
+    sealed + self.tag(nonce, encrypted: sealed).reveal()
+}
+
+/// How many bytes the packet has that starts with `start`. Nothing says yet that
+/// this is as it was sent.
+pub fn OpenSshChaCha20.size(self, number: Int, start: Bytes) -> Int
+    requires number >= 0 && start.len() == SIZE
+    ensures result >= 0
+{
+    int(mixed(self.size_key, nonce_of(number), 0, secret(start)).reveal().u32_be(0))
+}
+
+/// The packet of what `seal` gave. None if anything is not as it was then.
+pub fn OpenSshChaCha20.open(self, number: Int, sealed: Bytes) -> Option<Secret<Bytes>>
+    requires number >= 0 && sealed.len() >= SIZE + TAG
+{
+    let nonce = nonce_of(number)
+    let (encrypted, tag) = parts(sealed)?
+    if !is_same(self.tag(nonce, encrypted), tag) {
+        return None
+    }
+    Some(mixed(self.key, nonce, 1, secret(encrypted[SIZE..encrypted.len()])))
+}
+
+fn OpenSshChaCha20.tag(self, nonce: Bytes, encrypted: Bytes) -> Secret<Bytes>
+    requires nonce.len() == NONCE
+    ensures result.len() == TAG
+{
+    let tags = Poly1305(mixed(self.key, nonce, 0, secret(bytes(KEY))))
+    tags.add_end(encrypted)
+    tags.finish()
+}

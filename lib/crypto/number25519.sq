@@ -1,0 +1,195 @@
+// Numbers modulo the prime 2^255 - 19, for the curves of x25519.sq and
+// ed25519.sq.
+
+/// How many bytes a number has, and so a key of these curves.
+pub const KEY = 32
+
+const EVEN = (1 << 26) - 1
+const ODD = (1 << 25) - 1
+
+/// A number modulo the prime, in ten parts of 26 and 25 bits in turn, the
+/// lowest first. They can be negative, and have a bit more, so that numbers are
+/// added and subtracted part by part, and still multiply in 64 bits.
+pub record Number {
+    a: Secret<Int>
+    b: Secret<Int>
+    c: Secret<Int>
+    d: Secret<Int>
+    e: Secret<Int>
+    f: Secret<Int>
+    g: Secret<Int>
+    h: Secret<Int>
+    i: Secret<Int>
+    j: Secret<Int>
+}
+
+/// A small number.
+pub fn Number.new(small: Int) -> Number {
+    let zero = secret(0)
+    Number { a: secret(small), b: zero, c: zero, d: zero, e: zero, f: zero, g: zero, h: zero, i: zero, j: zero }
+}
+
+/// The number with these parts, which is no secret.
+pub fn Number.known(parts: List<Int>) -> Number
+    requires parts.len() == 10
+{
+    Number {
+        a: secret(parts[0]), b: secret(parts[1]), c: secret(parts[2]), d: secret(parts[3]), e: secret(parts[4]),
+        f: secret(parts[5]), g: secret(parts[6]), h: secret(parts[7]), i: secret(parts[8]), j: secret(parts[9]),
+    }
+}
+
+/// The number that `bytes` are, the lowest first. The top bit does not count.
+pub fn Number.read(data: Secret<Bytes>) -> Number
+    requires data.len() == KEY
+{
+    let part = fn(at: Int, over: Int) { (data.u64_le(at) >> over).signed() }
+    Number {
+        a: part(0, 0) & EVEN,
+        b: part(3, 2) & ODD,
+        c: part(6, 3) & EVEN,
+        d: part(9, 5) & ODD,
+        e: part(12, 6) & EVEN,
+        f: part(16, 0) & ODD,
+        g: part(19, 1) & EVEN,
+        h: part(22, 3) & ODD,
+        i: part(24, 12) & EVEN,
+        j: part(24, 38) & ODD,
+    }
+}
+
+pub fn Number.plus(self, other: Number) -> Number {
+    Number {
+        a: self.a.wrapping_add(other.a),
+        b: self.b.wrapping_add(other.b),
+        c: self.c.wrapping_add(other.c),
+        d: self.d.wrapping_add(other.d),
+        e: self.e.wrapping_add(other.e),
+        f: self.f.wrapping_add(other.f),
+        g: self.g.wrapping_add(other.g),
+        h: self.h.wrapping_add(other.h),
+        i: self.i.wrapping_add(other.i),
+        j: self.j.wrapping_add(other.j),
+    }
+}
+
+pub fn Number.less(self, other: Number) -> Number {
+    Number {
+        a: self.a.wrapping_sub(other.a),
+        b: self.b.wrapping_sub(other.b),
+        c: self.c.wrapping_sub(other.c),
+        d: self.d.wrapping_sub(other.d),
+        e: self.e.wrapping_sub(other.e),
+        f: self.f.wrapping_sub(other.f),
+        g: self.g.wrapping_sub(other.g),
+        h: self.h.wrapping_sub(other.h),
+        i: self.i.wrapping_sub(other.i),
+        j: self.j.wrapping_sub(other.j),
+    }
+}
+
+/// The product. What is over 2^255 counts 19 times at the bottom, and as a part
+/// with an odd place has a bit less than half of 51, two of those count twice.
+pub fn Number.times(self, by: Number) -> Number {
+    let a0 = self.a; let a1 = self.b; let a2 = self.c; let a3 = self.d; let a4 = self.e
+    let a5 = self.f; let a6 = self.g; let a7 = self.h; let a8 = self.i; let a9 = self.j
+    let b0 = by.a; let b1 = by.b; let b2 = by.c; let b3 = by.d; let b4 = by.e
+    let b5 = by.f; let b6 = by.g; let b7 = by.h; let b8 = by.i; let b9 = by.j
+    let b1_2 = b1.wrapping_mul(2); let b1_38 = b1.wrapping_mul(38)
+    let b2_19 = b2.wrapping_mul(19)
+    let b3_2 = b3.wrapping_mul(2); let b3_19 = b3.wrapping_mul(19); let b3_38 = b3.wrapping_mul(38)
+    let b4_19 = b4.wrapping_mul(19)
+    let b5_2 = b5.wrapping_mul(2); let b5_19 = b5.wrapping_mul(19); let b5_38 = b5.wrapping_mul(38)
+    let b6_19 = b6.wrapping_mul(19)
+    let b7_2 = b7.wrapping_mul(2); let b7_19 = b7.wrapping_mul(19); let b7_38 = b7.wrapping_mul(38)
+    let b8_19 = b8.wrapping_mul(19)
+    let b9_19 = b9.wrapping_mul(19); let b9_38 = b9.wrapping_mul(38)
+    Number {
+        a: a0.wrapping_mul(b0).wrapping_add(a1.wrapping_mul(b9_38)).wrapping_add(a2.wrapping_mul(b8_19)).wrapping_add(a3.wrapping_mul(b7_38)).wrapping_add(a4.wrapping_mul(b6_19)).wrapping_add(a5.wrapping_mul(b5_38)).wrapping_add(a6.wrapping_mul(b4_19)).wrapping_add(a7.wrapping_mul(b3_38)).wrapping_add(a8.wrapping_mul(b2_19)).wrapping_add(a9.wrapping_mul(b1_38)),
+        b: a0.wrapping_mul(b1).wrapping_add(a1.wrapping_mul(b0)).wrapping_add(a2.wrapping_mul(b9_19)).wrapping_add(a3.wrapping_mul(b8_19)).wrapping_add(a4.wrapping_mul(b7_19)).wrapping_add(a5.wrapping_mul(b6_19)).wrapping_add(a6.wrapping_mul(b5_19)).wrapping_add(a7.wrapping_mul(b4_19)).wrapping_add(a8.wrapping_mul(b3_19)).wrapping_add(a9.wrapping_mul(b2_19)),
+        c: a0.wrapping_mul(b2).wrapping_add(a1.wrapping_mul(b1_2)).wrapping_add(a2.wrapping_mul(b0)).wrapping_add(a3.wrapping_mul(b9_38)).wrapping_add(a4.wrapping_mul(b8_19)).wrapping_add(a5.wrapping_mul(b7_38)).wrapping_add(a6.wrapping_mul(b6_19)).wrapping_add(a7.wrapping_mul(b5_38)).wrapping_add(a8.wrapping_mul(b4_19)).wrapping_add(a9.wrapping_mul(b3_38)),
+        d: a0.wrapping_mul(b3).wrapping_add(a1.wrapping_mul(b2)).wrapping_add(a2.wrapping_mul(b1)).wrapping_add(a3.wrapping_mul(b0)).wrapping_add(a4.wrapping_mul(b9_19)).wrapping_add(a5.wrapping_mul(b8_19)).wrapping_add(a6.wrapping_mul(b7_19)).wrapping_add(a7.wrapping_mul(b6_19)).wrapping_add(a8.wrapping_mul(b5_19)).wrapping_add(a9.wrapping_mul(b4_19)),
+        e: a0.wrapping_mul(b4).wrapping_add(a1.wrapping_mul(b3_2)).wrapping_add(a2.wrapping_mul(b2)).wrapping_add(a3.wrapping_mul(b1_2)).wrapping_add(a4.wrapping_mul(b0)).wrapping_add(a5.wrapping_mul(b9_38)).wrapping_add(a6.wrapping_mul(b8_19)).wrapping_add(a7.wrapping_mul(b7_38)).wrapping_add(a8.wrapping_mul(b6_19)).wrapping_add(a9.wrapping_mul(b5_38)),
+        f: a0.wrapping_mul(b5).wrapping_add(a1.wrapping_mul(b4)).wrapping_add(a2.wrapping_mul(b3)).wrapping_add(a3.wrapping_mul(b2)).wrapping_add(a4.wrapping_mul(b1)).wrapping_add(a5.wrapping_mul(b0)).wrapping_add(a6.wrapping_mul(b9_19)).wrapping_add(a7.wrapping_mul(b8_19)).wrapping_add(a8.wrapping_mul(b7_19)).wrapping_add(a9.wrapping_mul(b6_19)),
+        g: a0.wrapping_mul(b6).wrapping_add(a1.wrapping_mul(b5_2)).wrapping_add(a2.wrapping_mul(b4)).wrapping_add(a3.wrapping_mul(b3_2)).wrapping_add(a4.wrapping_mul(b2)).wrapping_add(a5.wrapping_mul(b1_2)).wrapping_add(a6.wrapping_mul(b0)).wrapping_add(a7.wrapping_mul(b9_38)).wrapping_add(a8.wrapping_mul(b8_19)).wrapping_add(a9.wrapping_mul(b7_38)),
+        h: a0.wrapping_mul(b7).wrapping_add(a1.wrapping_mul(b6)).wrapping_add(a2.wrapping_mul(b5)).wrapping_add(a3.wrapping_mul(b4)).wrapping_add(a4.wrapping_mul(b3)).wrapping_add(a5.wrapping_mul(b2)).wrapping_add(a6.wrapping_mul(b1)).wrapping_add(a7.wrapping_mul(b0)).wrapping_add(a8.wrapping_mul(b9_19)).wrapping_add(a9.wrapping_mul(b8_19)),
+        i: a0.wrapping_mul(b8).wrapping_add(a1.wrapping_mul(b7_2)).wrapping_add(a2.wrapping_mul(b6)).wrapping_add(a3.wrapping_mul(b5_2)).wrapping_add(a4.wrapping_mul(b4)).wrapping_add(a5.wrapping_mul(b3_2)).wrapping_add(a6.wrapping_mul(b2)).wrapping_add(a7.wrapping_mul(b1_2)).wrapping_add(a8.wrapping_mul(b0)).wrapping_add(a9.wrapping_mul(b9_38)),
+        j: a0.wrapping_mul(b9).wrapping_add(a1.wrapping_mul(b8)).wrapping_add(a2.wrapping_mul(b7)).wrapping_add(a3.wrapping_mul(b6)).wrapping_add(a4.wrapping_mul(b5)).wrapping_add(a5.wrapping_mul(b4)).wrapping_add(a6.wrapping_mul(b3)).wrapping_add(a7.wrapping_mul(b2)).wrapping_add(a8.wrapping_mul(b1)).wrapping_add(a9.wrapping_mul(b0)),
+    }.carried()
+}
+
+/// The same number, with what each part has over its bits in the next one, and
+/// at most a bit left over in `b`.
+fn Number.carried(self) -> Number {
+    let up = self.carried_up()
+    let a = up.a.wrapping_add((up.j >> 25).wrapping_mul(19))
+    Number { a: a & EVEN, b: up.b.wrapping_add(a >> 26), j: up.j & ODD, ..up }
+}
+
+/// Itself times itself, `times` times.
+pub fn Number.squared(self, times: Int) -> Number {
+    var square = self
+    for _ in 0..times {
+        square = square.times(square)
+    }
+    square
+}
+
+/// It to the power of 2^250 - 1, and of 11: what the powers below start with.
+fn Number.powers(self) -> (Number, Number) {
+    // Each name says how many bits of the power are 1.
+    let two = self.squared(1)
+    let nine = two.squared(2).times(self)
+    let eleven = nine.times(two)
+    let bits_5 = eleven.squared(1).times(nine)
+    let bits_10 = bits_5.squared(5).times(bits_5)
+    let bits_20 = bits_10.squared(10).times(bits_10)
+    let bits_40 = bits_20.squared(20).times(bits_20)
+    let bits_50 = bits_40.squared(10).times(bits_10)
+    let bits_100 = bits_50.squared(50).times(bits_50)
+    let bits_200 = bits_100.squared(100).times(bits_100)
+    (bits_200.squared(50).times(bits_50), eleven)
+}
+
+/// 1 divided by it: it to the power of the prime less 2.
+pub fn Number.inverse(self) -> Number {
+    let (bits_250, eleven) = self.powers()
+    bits_250.squared(5).times(eleven)
+}
+
+/// It to the power of (the prime + 3) / 8. If it is a square, that times itself
+/// is it, or it negated.
+pub fn Number.near_root(self) -> Number {
+    let (bits_250, _) = self.powers()
+    // The power is 2^252 - 2.
+    bits_250.squared(1).times(self).squared(1)
+}
+
+/// Its bytes, the lowest first, once it is less than the prime.
+pub fn Number.to_bytes(self) -> Secret<Bytes>
+    ensures result.len() == KEY
+{
+    // It is less than twice the prime, and not negative. With 19 more it has bit
+    // 255 if the prime is in it once, which then goes.
+    let whole = self.carried().carried()
+    let more = whole.plus(Number(19)).carried_up()
+    let has_prime = (more.j >> 25).equals(0)
+    let left = has_prime.pick(yes: whole, no: Number { j: more.j & ODD, ..more }).carried_up()
+    // Two parts have 51 bits.
+    let parts = [(left.a, left.b), (left.c, left.d), (left.e, left.f), (left.g, left.h), (left.i, left.j)].iter()
+        .map(fn(two) { (two.0 | two.1 << 26).unsigned() }).to_list()
+    var data = secret(bytes(KEY))
+    data.set_le(0, parts[0] | parts[1] << 51)
+    data.set_le(8, parts[1] >> 13 | parts[2] << 38)
+    data.set_le(16, parts[2] >> 26 | parts[3] << 25)
+    data.set_le(24, parts[3] >> 39 | parts[4] << 12)
+    data
+}
+
+/// `carried`, but what the top part has over its bits stays there.
+fn Number.carried_up(self) -> Number {
+    let b = self.b.wrapping_add(self.a >> 26); let c = self.c.wrapping_add(b >> 25); let d = self.d.wrapping_add(c >> 26)
+    let e = self.e.wrapping_add(d >> 25); let f = self.f.wrapping_add(e >> 26); let g = self.g.wrapping_add(f >> 25)
+    let h = self.h.wrapping_add(g >> 26); let i = self.i.wrapping_add(h >> 25); let j = self.j.wrapping_add(i >> 26)
+    Number { a: self.a & EVEN, b: b & ODD, c: c & EVEN, d: d & ODD, e: e & EVEN, f: f & ODD, g: g & EVEN, h: h & ODD, i: i & EVEN, j }
+}

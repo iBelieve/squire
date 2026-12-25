@@ -67,6 +67,29 @@ fn spins() -> Bool {
     soon_is_done
 }
 
+// One task calls the host again and again, and is always answered by the time
+// this call goes on, which the second task makes it do soon. The third hears of
+// its answer all the same.
+fn hears() -> Bool {
+    var calls_made = 0
+    var has_heard = false
+    await at_once([
+        fn() {
+            while !has_heard && calls_made < 1000 {
+                await Waiter.next()
+                calls_made += 1
+            }
+        },
+        fn() { await until(fn() { has_heard || calls_made == 1000 }) },
+        fn() {
+            await Waiter.next()
+            has_heard = true
+        }
+    ])
+    print("heard in time: {calls_made < 1000}")
+    has_heard
+}
+
 fn churn(name: Str, rounds: U32, after: U32) -> Int {
     var total = 0
     for _ in 0..int(rounds) {

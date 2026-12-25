@@ -12,6 +12,8 @@
 // bytes, is no secret, but a key must never seal two messages with the same
 // one: that would show both.
 //
+// SSH has a cipher of its own that is made of the same parts, `OpenSshChaCha20`.
+//
 // Curves, for two who never met to make a secret that only they know. Each
 // makes a private key at random, and sends the other its public key:
 //
@@ -19,11 +21,20 @@
 //     x25519_public_key(private)                 // for the other
 //     x25519_shared(private, public: theirs)     // the same for both
 //
+// `mlkem768_shared` does the same another way, for one side, which also a quantum
+// computer cannot undo.
+//
 // What they share is no good key by itself. HKDF makes good ones from it, as
 // many as are needed:
 //
 //     let main = Digest.Sha256.extract(salt, from: shared)
 //     Digest.Sha256.expand(main, info: bytes("what for"), size: 32)
+//
+// Signatures, which show everybody that a message comes from the holder of a
+// private key:
+//
+//     let signature = ed25519_sign(private, message)
+//     ed25519_verify(public: ed25519_public_key(private), message, signature)
 //
 // And HMAC (`Digest.hmac`) shows that something comes from one with a key.
 //
@@ -33,6 +44,9 @@
 pub use @/chacha20/ChaCha20Poly1305
 pub use @/gcm/AesGcm
 pub use @/hmac/Digest
+pub use @/openssh/OpenSshChaCha20
 pub use @/sealed/{NONCE, TAG}
 pub use @/x25519/{x25519_public_key, x25519_shared}
+pub use @/mlkem768/{MLKEM768_ENCRYPTED, MLKEM768_PUBLIC, Mlkem768, mlkem768_shared}
+pub use @/ed25519/{ed25519_public_key, ed25519_sign, ed25519_verify}
 pub use @/p256/{p256_public_key, p256_shared}

@@ -12,11 +12,11 @@ members = [
     "crates/virtio",
     "crates/net-tests",
     "crates/tls-tests",
+    "crates/ssh-tests",
     "crates/store",
     "components/compiler",
     "components/wasi-adapter",
     "components/egress/certificates",
-    "components/ssh",
     "lang",
     "lang/packages/rust/crate",
     "web/printer",
@@ -63,11 +63,6 @@ squire-store = { path = "crates/store" }
 wasmtime = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.1" }
 cranelift-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.1" }
 winch-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.1" }
-
-# The SSH server's protocol library. Its last release (0.6.0) cannot send a
-# command's exit status, nor handle a client that ends its input; the author's
-# own open pull requests (75 and 85) do, and this is the second's commit.
-sunset = { git = "https://github.com/mkj/sunset", rev = "2cf26e52791315844596adddbfc953e8c2030daf" }
 
 [profile.dev]
 panic = "abort"

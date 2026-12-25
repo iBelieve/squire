@@ -1,0 +1,12 @@
+// The steps to a multiple of a curve's point.
+
+/// The bits of `times`, which has the highest byte first, 4 at a time.
+pub fn digits(times: Secret<Bytes>) -> List<Secret<U8>>
+    ensures result.len() == 2 * times.len()
+{
+    (0..2 * times.len()).iter().map(fn(i) { if i % 2 == 0 { times[i / 2] >> 4 } else { times[i / 2] & 15 } }).to_list()
+}
+
+test "digits" {
+    assert_eq(digits(secret(bytes([0x12, 0xf0]))).iter().map(fn(one) { one.reveal() }).to_list(), [1, 2, 15, 0])
+}

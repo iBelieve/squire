@@ -1,0 +1,319 @@
+// A connection's channels: each runs one shell, command or copy of files (RFC
+// 4254). What a client may do there is here, and how much either side may send.
+use @/kinds/{CLOSE, DATA, EOF, EXTENDED_DATA, FAILURE, GLOBAL_REQUEST, OPEN, OPEN_CONFIRMATION, OPEN_FAILURE, REQUEST, REQUEST_FAILURE, SUCCESS, WINDOW_ADJUST}
+use @/queue/Queue
+use @/wire/{Fields, bool, data, message, number, text}
+
+/// Whether messages of this kind are about channels.
+pub fn is_for_channels(kind: Int) -> Bool { kind == GLOBAL_REQUEST || kind >= OPEN && kind <= FAILURE }
+
+/// The most channels at a time, as OpenSSH's server has it.
+const MAX_CHANNELS = 10
+
+/// The most bytes of a channel that wait here. A client has to wait with more. All
+/// channels of all connections share one memory, of 32 MiB.
+pub const MAX_INPUT = 1 << 17
+
+/// How many bytes that were taken in let the client send more. Less is not worth a
+/// message.
+const WORTH = 1 << 15
+
+/// The most bytes of data in a message, in both directions.
+const MAX_DATA = 1 << 15
+
+/// What a client asks a channel to run.
+pub enum Request {
+    /// A shell on a terminal.
+    Terminal,
+    /// A shell without one: its input is lines to run.
+    Script,
+    /// A command. It gets no input, but `take_input` has what is typed if it
+    /// `has_terminal`.
+    Command { line: Str, has_terminal: Bool },
+    /// Files to copy, with SFTP.
+    Files,
+}
+
+class Channel {
+    number: Int,
+    /// The number that the client knows it by.
+    theirs: Int,
+    /// How many bytes the client still takes, and in one message.
+    var window: Int,
+    most: Int,
+    /// How many bytes the client may still send, and how many more it may but was
+    /// not told yet.
+    var room: Int,
+    var untold: Int,
+    var has_terminal: Bool,
+    /// Whether it asked for one of the `Request`s: it can only once.
+    var is_started: Bool,
+    var keeps_input: Bool,
+    input: Queue,
+    output: Queue,
+    /// Whether the client sends no more, and whether it closed the channel.
+    var has_ended: Bool,
+    var is_closed: Bool,
+    /// How its shell ended, and whether the client was told: then it is only here
+    /// until the client closes it too.
+    var status: Option<Int>,
+    var is_over: Bool,
+}
+
+pub class Channels {
+    var all: List<Channel>,
+    var opened: Int,
+    /// Answers to send.
+    var answers: List<Bytes>,
+    /// What the channels asked for, by number.
+    var requests: List<(Int, Request)>,
+}
+
+pub fn Channels.new() -> Channels { Channels { all: [], opened: 0, answers: [], requests: [] } }
+
+/// Channel `number`, unless it is gone.
+fn Channels.find(self, number: Int) -> Option<Channel> {
+    self.all.iter().find(fn(one) { one.number == number })
+}
+
+/// How many answers wait.
+pub fn Channels.waiting(self) -> Int { self.answers.len() }
+
+fn Channels.answer(self, kind: Int, fields: Bytes)
+    requires kind >= 0 && kind < 256
+{
+    self.answers.push(message(kind, fields))
+}
+
+/// Do what `message` says.
+pub fn Channels.take_in(self, message: Bytes) -> Result<Nil, Str>
+    requires message.len() > 0
+{
+    let kind = int(message[0])
+    let fields = Fields(message)
+    match kind {
+        // Such as whether the server is still there.
+        GLOBAL_REQUEST => {
+            let _name = fields.data()?
+            if fields.bool()? { self.answer(REQUEST_FAILURE, bytes(0)) }
+            return Ok(nil)
+        }
+        OPEN => return self.open(fields),
+        _ => {}
+    }
+    let which = fields.number()?
+    let channel = self.find(which).ok_or("a message for channel {which}, which is not open")?
+    if channel.is_over {
+        // What the client sent before it knew.
+        if kind == CLOSE { self.forget(channel) }
+        return Ok(nil)
+    }
+    self.pass_on(channel, kind, fields)
+}
+
+/// Do what a message of `kind` for `channel` says.
+fn Channels.pass_on(self, channel: Channel, kind: Int, fields: Fields) -> Result<Nil, Str> {
+    match kind {
+        WINDOW_ADJUST => {
+            channel.window = min(channel.window + fields.number()?, (1 << 32) - 1)
+        }
+        DATA => self.receive(channel, fields.data()?)?,
+        EXTENDED_DATA => {
+            // There is nothing to do with another kind of input.
+            let _kind = fields.number()?
+            let size = fields.data()?.len()
+            channel.use_room(size)?
+            self.make_room(channel, size)
+        }
+        EOF => { channel.has_ended = true }
+        CLOSE => {
+            channel.has_ended = true
+            channel.is_closed = true
+            // Nobody sees it.
+            let _ = channel.output.take(channel.output.len())
+        }
+        REQUEST => {
+            let name = fields.text()?
+            let wants_answer = fields.bool()?
+            let is_done = !channel.is_started && self.start(channel, name, fields)?
+            if wants_answer { self.answer(if is_done { SUCCESS } else { FAILURE }, number(channel.theirs)) }
+        }
+        // Answers to what the server never asks.
+        _ => return Err("a message of kind {kind}, which has no place there"),
+    }
+    Ok(nil)
+}
+
+fn Channels.open(self, fields: Fields) -> Result<Nil, Str> {
+    let kind = fields.text()?
+    let theirs = fields.number()?
+    let window = fields.number()?
+    let most = min(fields.number()?, MAX_DATA)
+    // The numbers are the protocol's.
+    let refusal = if kind != "session" {
+        Some((3, "there are only sessions"))
+    } else if self.all.len() >= MAX_CHANNELS {
+        Some((4, "there are {MAX_CHANNELS} already"))
+    } else if most == 0 {
+        Some((2, "it takes no data"))
+    } else {
+        None
+    }
+    if let Some((code, why)) = refusal {
+        self.answer(OPEN_FAILURE, number(theirs) + number(code) + text(why) + text(""))
+        return Ok(nil)
+    }
+    let number_here = self.opened
+    self.opened += 1
+    self.all.push(Channel {
+        number: number_here, theirs, window, most, room: MAX_INPUT, untold: 0,
+        has_terminal: false, is_started: false, keeps_input: true,
+        input: Queue(), output: Queue(), has_ended: false, is_closed: false, status: None, is_over: false,
+    })
+    self.answer(OPEN_CONFIRMATION, number(theirs) + number(number_here) + number(MAX_INPUT) + number(MAX_DATA))
+    Ok(nil)
+}
+
+/// Do what a client asks of a channel that runs nothing yet. Gives false for what
+/// is not there.
+fn Channels.start(self, channel: Channel, name: Str, fields: Fields) -> Result<Bool, Str> {
+    let request: Request = match name {
+        // The shell does not know its terminal's size.
+        "pty-req" => {
+            channel.has_terminal = true
+            return Ok(true)
+        }
+        "shell" => if channel.has_terminal { .Terminal } else { .Script },
+        "exec" => {
+            let Some(line) = fields.data()?.utf8() else { return Ok(false) }
+            channel.keeps_input = channel.has_terminal
+            .Command { line, has_terminal: channel.has_terminal }
+        }
+        "subsystem" if fields.data()? == bytes("sftp") => .Files,
+        // Such as `env`: the shell has no environment.
+        _ => return Ok(false),
+    }
+    channel.is_started = true
+    self.requests.push((channel.number, request))
+    Ok(true)
+}
+
+fn Channels.receive(self, channel: Channel, part: Bytes) -> Result<Nil, Str> {
+    channel.use_room(part.len())?
+    if channel.keeps_input {
+        channel.input.add(part)
+    } else {
+        self.make_room(channel, part.len())
+    }
+    Ok(nil)
+}
+
+/// The client sent `size` bytes.
+fn Channel.use_room(self, size: Int) -> Result<Nil, Str> {
+    if size > self.room { return Err("more data than the server has room for") }
+    self.room -= size
+    Ok(nil)
+}
+
+/// The client may send `size` bytes more.
+fn Channels.make_room(self, channel: Channel, size: Int) {
+    channel.untold += size
+    if channel.untold >= WORTH && !channel.has_ended {
+        self.answer(WINDOW_ADJUST, number(channel.theirs) + number(channel.untold))
+        channel.room += channel.untold
+        channel.untold = 0
+    }
+}
+
+/// What was asked for since the last call, with the channels.
+pub fn Channels.take_requests(self) -> List<(Int, Request)> { take(self.requests) }
+
+/// What came on a channel since the last call.
+pub fn Channels.take_input(self, number: Int) -> Bytes {
+    let Some(channel) = self.find(number) else { return bytes(0) }
+    let input = channel.input.take(channel.input.len())
+    self.make_room(channel, input.len())
+    input
+}
+
+/// Whether `take_input` has something, or never will again.
+pub fn Channels.has_input(self, number: Int) -> Bool {
+    match self.find(number) {
+        Some(channel) => channel.input.len() > 0 || channel.has_ended,
+        None => true,
+    }
+}
+
+/// Whether the client sends nothing more on a channel, after what `take_input`
+/// has.
+pub fn Channels.is_input_over(self, number: Int) -> Bool {
+    match self.find(number) { Some(channel) => channel.has_ended, None => true }
+}
+
+/// Whether nobody listens to a channel any more.
+pub fn Channels.is_closed(self, number: Int) -> Bool {
+    match self.find(number) { Some(channel) => channel.is_closed, None => true }
+}
+
+/// Show `part` on a channel.
+pub fn Channels.show(self, number: Int, part: Bytes) {
+    if let Some(channel) = self.find(number) and !channel.is_closed { channel.output.add(part) }
+}
+
+/// How much a channel has yet to show.
+pub fn Channels.unshown(self, number: Int) -> Int {
+    match self.find(number) { Some(channel) => channel.output.len(), None => 0 }
+}
+
+/// Close a channel once it has shown everything: its shell ended with `status`.
+pub fn Channels.finish(self, number: Int, status: Int) {
+    if let Some(channel) = self.find(number) { channel.status = Some(status) }
+}
+
+/// Whether the client can get some of what it shows.
+fn Channel.can_show(self) -> Bool { self.output.len() > 0 && self.window > 0 }
+
+/// Whether the server is done with it.
+fn Channel.is_done(self) -> Bool {
+    !self.is_over && self.output.len() == 0 && (self.status is Some(_) || self.is_closed && !self.is_started)
+}
+
+/// Whether `next` has something.
+pub fn Channels.has_next(self) -> Bool {
+    self.answers.len() > 0 || self.all.iter().any(fn(channel) { channel.can_show() || channel.is_done() })
+}
+
+/// The next message to send, if there is one for now.
+pub fn Channels.next(self) -> Option<Bytes> {
+    if self.answers.len() > 0 { return Some(self.answers.pop_first()) }
+    let channel = self.all.iter().find(fn(one) { one.can_show() || one.is_done() })?
+    if channel.is_done() {
+        self.close(channel)
+        return Some(self.answers.pop_first())
+    }
+    // The others come first the next time.
+    self.forget(channel)
+    self.all.push(channel)
+    let part = channel.output.take(min(channel.window, channel.most))
+    channel.window -= part.len()
+    Some(message(DATA, number(channel.theirs) + data(part)))
+}
+
+/// Tell the client how a channel ended, and close it.
+fn Channels.close(self, channel: Channel)
+    ensures self.answers.len() > 0
+{
+    let theirs = number(channel.theirs)
+    if let Some(status) = channel.status and !channel.is_closed {
+        self.answer(REQUEST, theirs + text("exit-status") + bool(false) + number(status))
+        self.answer(EOF, theirs)
+    }
+    self.answer(CLOSE, theirs)
+    channel.is_over = true
+    if channel.is_closed { self.forget(channel) }
+}
+
+/// Take it off the list, as when both sides closed it.
+fn Channels.forget(self, channel: Channel) {
+    self.all = self.all.iter().filter(fn(one) { one.number != channel.number }).to_list()
+}

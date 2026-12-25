@@ -1,0 +1,19 @@
+// Tests of openssh.sq. crates/ssh-tests has OpenSSH open what it seals.
+
+test "a packet, sealed and opened" {
+    let cipher = OpenSshChaCha20(secret(bytes((0..64).iter().map(u8).to_list())))
+    let packet = bytes((100..140).iter().map(u8).to_list())
+    let sealed = cipher.seal(number: 7, secret(packet))
+    // What a short program in Python makes of it, by OpenSSH's description.
+    assert_eq(sealed.hex(), "a39afc824c23732426ea40350000d59fa7fea15f40c74641069a47f83c1765a0" +
+        "00d281d720d277229deb7e32924c7d12a48dbc46d2b6590657724823")
+    assert_eq(cipher.size(number: 7, start: sealed[0..SIZE]), packet.len())
+    let open = fn(number: Int, whole: Bytes) { cipher.open(number, sealed: whole).map(fn(one) { one.reveal() }) }
+    assert_eq(open(7, sealed), Some(packet))
+    assert_eq(open(8, sealed), None)
+    for i in [0, 4, 43, 44, 59] {
+        var other = bytes(sealed)
+        other[i] ^= 1
+        assert_eq(open(7, other), None)
+    }
+}

@@ -1,0 +1,45 @@
+// Things that several tasks use at once, by the number of their place. A task that
+// is started cannot be lent anything, but it can know a number.
+
+pub resource Places<T> { var held: List<Option<T>> }
+
+pub fn Places<T>.new() -> Places<T> { Places { held: [] } }
+
+/// The first place that is free: maybe a new one.
+pub fn Places<T>.free(self) -> Int
+    ensures result >= 0
+{
+    var place = 0
+    while place < self.held.len() && !(self.held[place] is None) { place += 1 }
+    place
+}
+
+/// Put `thing` in a free place: which one.
+pub fn Places<T>.add(self, own thing: T) -> Int {
+    let place = self.free()
+    self.put(place, thing)
+    place
+}
+
+/// Put `thing` in `place`, instead of what is there.
+pub fn Places<T>.put(self, place: Int, own thing: T) -> Nil
+    requires place >= 0
+{
+    while self.held.len() <= place { self.held.push(None) }
+    self.held[place] = Some(thing)
+}
+
+/// What is in `place`.
+pub fn Places<T>.at(self, place: Int) -> lent Option<T>
+    requires place >= 0
+{
+    if place >= self.held.len() { return None }
+    self.held[place]
+}
+
+/// Drop what is in `place`.
+pub fn Places<T>.clear(self, place: Int) -> Nil
+    requires place >= 0
+{
+    if place < self.held.len() { self.held[place] = None }
+}

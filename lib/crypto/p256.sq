@@ -1,6 +1,7 @@
 // P-256, the curve y^2 = x^3 - 3 x + b modulo the prime
 // 2^256 - 2^224 + 2^192 + 2^96 - 1, from NIST's SP 800-186: a shared secret,
 // as SEC 1 has it.
+use @/digits/digits
 
 /// How many bytes a private key has, and each half of a public one.
 const KEY = 32
@@ -243,12 +244,10 @@ fn Point.multiple(self, times: Secret<Bytes>) -> Point
         multiples.push(multiples[i].plus(self))
     }
     var sum = nothing
-    for i in 0..2 * KEY {
+    for bits in digits(times) {
         for _ in 0..4 {
             sum = sum.plus(sum)
         }
-        let both = times[i / 2]
-        let bits = if i % 2 == 0 { both >> 4 } else { both & 15 }
         // All are read, so that which one it takes does not show.
         var next = nothing
         for (k, one) in multiples.iter().enumerate() {
