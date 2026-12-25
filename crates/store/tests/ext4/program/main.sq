@@ -6,7 +6,7 @@
 //     program change CHANGE...   makes changes (changes.sq), such as
 //                                "write|/a.txt|0|100|7"
 use squire:block/BlockDevice
-use @/changes/change
+use @/changes/{Ahead, change}
 use @/data/{SUM, sum}
 use ext4/{Disk, Inode, MAX_READ, Volume}
 
@@ -36,8 +36,9 @@ const MAX_DEPTH = 8
 fn run(args: List<Str>) -> Result<Nil, Str> {
     if args.get(1) == Some("change") {
         let changed = Volume.open_to_write(Device {})?
+        let ahead = Ahead { contents: None }
         for line in args.iter().skip(2) {
-            change(changed, line)?
+            change(changed, ahead, line)?
         }
         return Ok(nil)
     }

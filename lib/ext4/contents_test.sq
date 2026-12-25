@@ -1,0 +1,155 @@
+// Tests of contents.sq.
+use @/memory/{BLOCK, Format, Memory, formatted}
+use @/superblock/START
+
+/// Bytes that are none of them 0, and not all alike.
+fn data_of(count: Int) -> Bytes {
+    var data = bytes(count)
+    for i in 0..count {
+        data[i] = u8(1 + i * 7 % 255)
+    }
+    data
+}
+
+/// All of the file at `path`.
+fn all_of(volume: Volume<Memory>, path: Str) -> Result<Bytes, Str> {
+    let file = volume.find(path)?.ok_or("there is no {path}")?
+    volume.read(file, start: 0, count: file.size)
+}
+
+fn free_on(disk: Memory) -> U32 { disk.data.u32_le(START + 0xc) }
+
+const LOST = "what was written of the file is gone: the disk failed, or it was used or discarded"
+
+test "contents become a file" {
+    for format in [Format.Plain, .Wide, .Checked] {
+        let disk = formatted(format)?
+        // What the disk had before.
+        disk.data.set_bytes(400 * BLOCK, data_of(100 * BLOCK))
+        let volume = Volume.open_to_write(disk)?
+        volume.set_time(1_000_000)
+        let before = free_on(disk)
+        let contents = volume.new_contents()
+        let data = data_of(6000)
+        // Within a block, up to the end of one, over several, and nothing.
+        for (from, to) in [(0, 10), (10, 700), (700, 1024), (1024, 1024), (1024, 4000), (4000, 6000)] {
+            volume.append(contents, data[from..to])?
+        }
+        // Nothing on the disk says that they are there.
+        assert_eq((contents.size, free_on(disk)), (6000, before))
+        let file = volume.create_with(volume.root()?, "file", contents)?
+        assert_eq((file.size, file.modified), (6000, 1_000_000))
+        volume.commit()?
+        assert_eq(free_on(disk), before - 6)
+
+        let again = Volume.open_to_write(disk)?
+        assert_eq(all_of(again, "/file")?, data)
+        // After its end are zeros, not what the disk had.
+        let _ = again.truncate(file, 6144)?
+        assert_eq(all_of(again, "/file")?, data + bytes(144))
+    }
+}
+
+test "contents with nothing in them are an empty file" {
+    let volume = Volume.open_to_write(formatted(.Plain)?)?
+    let _ = volume.create_with(volume.root()?, "file", volume.new_contents())?
+    volume.commit()?
+    assert_eq(all_of(volume, "/file")?, bytes(0))
+}
+
+test "nothing else takes the place of contents" {
+    let disk = formatted(.Checked)?
+    let volume = Volume.open_to_write(disk)?
+    let root = volume.root()?
+    let old = volume.write(volume.create(root, "old")?, 0, data_of(20 * BLOCK))?
+    volume.commit()?
+    let before = free_on(disk)
+    let a = volume.new_contents()
+    let b = volume.new_contents()
+    // Both go on after other changes, one of which frees blocks.
+    for i in 0..4 {
+        volume.append(a, bytes(["a".byte_at(0)].repeat(15 * BLOCK)))?
+        volume.append(b, bytes(["b".byte_at(0)].repeat(15 * BLOCK)))?
+        let _ = volume.write(volume.create(root, "{i}")?, 0, bytes(["c".byte_at(0)].repeat(5 * BLOCK)))?
+        if i == 1 {
+            volume.remove(root, "old")?
+        }
+        volume.commit()?
+    }
+    let _ = volume.create_with(root, "a", a)?
+    volume.commit()?
+    let _ = volume.create_with(root, "b", b)?
+    volume.commit()?
+    let again = Volume.open(disk)?
+    for (path, letter, count) in [("/a", "a", 60), ("/b", "b", 60), ("/0", "c", 5), ("/3", "c", 5)] {
+        assert_eq(all_of(again, path)?, bytes([letter.byte_at(0)].repeat(count * BLOCK)))
+    }
+    assert(free_on(disk) <= before - 120, "their blocks are not in use")
+    assert_eq(old.size, 20 * BLOCK)
+}
+
+test "contents that are discarded, or do not fit, leave their place to others" {
+    let disk = formatted(.Plain)?
+    let volume = Volume.open_to_write(disk)?
+    let before = free_on(disk)
+    let most = data_of(300 * BLOCK)
+    for _ in 0..3 {
+        let contents = volume.new_contents()
+        volume.append(contents, most)?
+        // Not even a change gets what is set aside.
+        let file = volume.create(volume.root()?, "file")?
+        assert_eq(volume.write(file, 0, most), Err("the disk is full"))
+        volume.abort()
+        // Nor more of the same, after which it is gone.
+        assert_eq(volume.append(contents, most), Err("the disk is full"))
+        assert_eq(volume.append(contents, bytes("x")), Err(LOST))
+    }
+    let contents = volume.new_contents()
+    volume.append(contents, most)?
+    volume.discard(contents)
+    volume.discard(contents)
+    assert_eq(volume.create_with(volume.root()?, "file", contents), Err(LOST))
+    volume.abort()
+
+    // One that is taken back is gone too, and its place is free.
+    for _ in 0..3 {
+        let again = volume.new_contents()
+        volume.append(again, most)?
+        let _ = volume.create_with(volume.root()?, "file", again)?
+        volume.abort()
+        assert_eq(volume.append(again, bytes("x")), Err(LOST))
+    }
+    assert_eq((volume.find("/file")?, free_on(disk)), (None, before))
+}
+
+test "contents are written between transactions" {
+    let volume = Volume.open_to_write(formatted(.Plain)?)?
+    let contents = volume.new_contents()
+    let _ = volume.create(volume.root()?, "file")?
+    assert_eq(volume.append(contents, bytes("x")), Err("contents can only be written between transactions"))
+    volume.commit()?
+    let reader = Volume.open(formatted(.Plain)?)?
+    assert_eq(reader.append(reader.new_contents(), bytes("x")), Err("the volume was opened only to read it"))
+}
+
+test "contents do not outlive a failure of the disk" {
+    let disk = formatted(.Plain)?
+    let volume = Volume.open_to_write(disk)?
+    let contents = volume.new_contents()
+    volume.append(contents, data_of(3000))?
+    disk.left = 0
+    assert_eq(volume.flush(), Err("the disk failed"))
+    disk.left = -1
+    // The next flush may work, but not say that these were lost.
+    volume.flush()?
+    assert_eq(volume.append(contents, bytes("x")), Err(LOST))
+
+    let others = volume.new_contents()
+    volume.append(others, data_of(3000))?
+    assert_eq(Volume.open_to_write(disk)?.append(others, bytes("x")), Err(LOST))
+    let last = volume.new_contents()
+    disk.left = 0
+    assert_eq(volume.append(last, bytes("x")), Err("the disk failed"))
+    disk.left = -1
+    assert_eq(volume.append(last, bytes("x")), Err(LOST))
+}

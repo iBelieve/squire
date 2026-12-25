@@ -324,7 +324,7 @@ fn they_take_turns() {
             let mut script = Script::new(4000 + seed as u64, kind);
             for round in 0..3 {
                 let what = format!("{}, seed {seed}, round {round}", kind.name);
-                script.lines.clear();
+                script.clear();
                 for _ in 0..10 {
                     script.changes(12);
                     script.commit();
@@ -334,7 +334,7 @@ fn they_take_turns() {
                 judges.check(&disk, false, &by_linux);
                 same(&walk(&disk, &by_linux), &script.model.lines(), &by_linux);
 
-                script.lines.clear();
+                script.clear();
                 for _ in 0..10 {
                     script.batch(12);
                 }
@@ -711,7 +711,7 @@ fn it_finishes_the_journal_of_linux() {
                     let mut copies = Vec::new();
                     let mut open = Vec::new();
                     for _ in 0..4 {
-                        script.lines.clear();
+                        script.clear();
                         for _ in 0..4 {
                             script.changes(10);
                             script.commit();

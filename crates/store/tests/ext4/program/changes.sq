@@ -1,13 +1,16 @@
 // Changes to a volume, as lines of a word and what it is about, with `|`
 // between them.
 use @/data/made_up
-use ext4/{Disk, Inode, Volume}
+use ext4/{Contents, Disk, Inode, Volume}
+
+/// The contents that no file has yet, if there are some.
+pub class Ahead { var contents: Option<Contents> }
 
 /// Make the change `line`. One that starts with `!` has to fail, and what
 /// was changed before it cannot be committed then: its error is printed.
-pub fn change<D: Disk>(volume: Volume<D>, line: Str) -> Result<Nil, Str> {
-    let Some(refused) = line.strip_prefix("!") else { return make(volume, line) }
-    match make(volume, refused) {
+pub fn change<D: Disk>(volume: Volume<D>, ahead: Ahead, line: Str) -> Result<Nil, Str> {
+    let Some(refused) = line.strip_prefix("!") else { return make(volume, ahead, line) }
+    match make(volume, ahead, refused) {
         Ok(_) => { return Err("this did not fail: {refused}") }
         Err(why) => {
             print(why)
@@ -19,7 +22,7 @@ pub fn change<D: Disk>(volume: Volume<D>, line: Str) -> Result<Nil, Str> {
     Ok(nil)
 }
 
-fn make<D: Disk>(volume: Volume<D>, line: Str) -> Result<Nil, Str> {
+fn make<D: Disk>(volume: Volume<D>, ahead: Ahead, line: Str) -> Result<Nil, Str> {
     let parts = line.split("|")
     let what = parts[0]
     if what == "commit" {
@@ -35,11 +38,30 @@ fn make<D: Disk>(volume: Volume<D>, line: Str) -> Result<Nil, Str> {
         volume.set_time(parts[1].parse_int()?)
         return Ok(nil)
     }
+    // Contents for a file to come, or more of them: LENGTH|SEED|PART.
+    if what == "contents" {
+        let contents = ahead.contents.unwrap_or(volume.new_contents())
+        ahead.contents = Some(contents)
+        let data = made_up(count: parts[1].parse_int()?, seed: parts[2].parse_int()?)
+        let part = parts[3].parse_int()?
+        var at = 0
+        while at < data.len() {
+            let end = min(at + part, data.len())
+            volume.append(contents, data[at..end])?
+            at = end
+        }
+        return Ok(nil)
+    }
 
     let path = parts[1]
     let (folder, name) = path.rsplit_once("/").unwrap_or(("", path))
     match what {
         "file" => { let _ = volume.create(at(volume, folder)?, name)? }
+        "place" => {
+            let contents = ahead.contents.ok_or("there are no contents")?
+            ahead.contents = None
+            let _ = volume.create_with(at(volume, folder)?, name, contents)?
+        }
         "folder" => { let _ = volume.create_folder(at(volume, folder)?, name)? }
         "files" => {
             for i in 0..parts[2].parse_int()? {

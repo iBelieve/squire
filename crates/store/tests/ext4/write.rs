@@ -20,6 +20,8 @@ pub struct Model {
     pub files: BTreeMap<usize, Node>,
     /// The folders, by path; the root's is "".
     pub folders: BTreeMap<String, Node>,
+    /// What was written ahead for a file to come.
+    ahead: Vec<u8>,
     next: usize,
     now: u64,
 }
@@ -57,6 +59,7 @@ impl Model {
             names: BTreeMap::from([("/lost+found".to_string(), None)]),
             files: BTreeMap::new(),
             folders: BTreeMap::from(folders),
+            ahead: Vec::new(),
             next: 0,
             now: 0,
         }
@@ -80,6 +83,12 @@ impl Model {
                 );
                 self.enter(path, Some(self.next));
                 self.next += 1;
+            }
+            "contents" => self.ahead.extend(bytes(number(1), number(2) as u8)),
+            "place" => {
+                self.change(&format!("file|{path}"));
+                let data = std::mem::take(&mut self.ahead);
+                self.put(&path, 0, &data);
             }
             "folder" => {
                 let node = Node {
@@ -244,6 +253,8 @@ pub struct Script {
     attributes: usize,
     /// The first time that changes have.
     start: u64,
+    /// Whether contents were written ahead that no file has yet.
+    ahead: bool,
 }
 
 impl Script {
@@ -255,7 +266,15 @@ impl Script {
             states: vec![Model::new()],
             attributes: disk.attributes,
             start: disk.start,
+            ahead: false,
         }
+    }
+
+    /// Start with no lines, for a volume that is opened again.
+    pub fn clear(&mut self) {
+        self.lines.clear();
+        self.model.ahead.clear();
+        self.ahead = false;
     }
 
     fn some_folder(&mut self) -> String {
@@ -311,6 +330,10 @@ impl Script {
 
     /// A change that can be made, if there is something for it.
     fn some_change(&mut self) -> Option<String> {
+        if self.ahead && self.rng.below(12) == 0 {
+            self.ahead = false;
+            return Some(format!("place|{}", self.new_path()));
+        }
         Some(match self.rng.below(28) {
             0..=4 => format!("file|{}", self.new_path()),
             5..=6 => format!("folder|{}", self.new_path()),
@@ -431,8 +454,22 @@ impl Script {
 
     /// Up to `most` changes, and a commit; or changes that come to nothing.
     pub fn batch(&mut self, most: usize) {
-        let before = self.model.clone();
+        // Between commits, contents go to the disk.
+        if self.rng.below(2) == 0 {
+            let most = [3000, 40_000, 600_000][self.rng.below(3)];
+            let len = self.rng.below(most);
+            let part = [700, 4096, 100_000][self.rng.below(3)];
+            let line = format!("contents|{len}|{}|{part}", self.rng.below(256));
+            self.model.change(&line);
+            self.lines.push(line);
+            self.ahead = true;
+        }
+        let mut before = self.model.clone();
         self.changes(most);
+        if !self.ahead {
+            // They are used up, even if the file is taken back.
+            before.ahead.clear();
+        }
         let ends = self.rng.below(8);
         if ends == 0 {
             self.lines.push("abort".into());
@@ -639,7 +676,7 @@ fn it_writes_what_it_is_told() {
         // The volume is opened anew a few times.
         for round in 0..4 {
             let what = format!("{what}, round {round}");
-            script.lines.clear();
+            script.clear();
             for _ in 0..12 {
                 script.batch(12);
             }
@@ -730,7 +767,7 @@ fn a_crash_can_tear_the_superblock() {
         let empty = judges.empty(&kind.args, kind.least);
         let mut machine = Machine::on(&empty);
         let mut script = Script::new(3000 + seed as u64, kind);
-        while script.states.len() < 4 {
+        while script.states.len() < 4 || script.model.files.is_empty() {
             script.batch(8);
         }
         assert_eq!(run(&mut machine, &script.args(), &what), Ok(()), "{what}");
@@ -747,7 +784,10 @@ fn a_crash_can_tear_the_superblock() {
             (found, machine.log)
         };
         let all = torn(&empty, &machine.log);
-        assert!(all.len() >= 2 * commits.len(), "{what}: {} torn", all.len());
+        // A commit of nothing writes nothing.
+        let changed = states.windows(2).filter(|two| two[0] != two[1]).count();
+        assert!(changed > 0, "{what}: nothing changed");
+        assert!(all.len() >= 2 * changed, "{what}: {} torn", all.len());
         for (disk, at) in all {
             let what = format!("{what}: torn by write {at}");
             let done = commits.iter().filter(|&&end| end <= at).count();
@@ -1177,7 +1217,7 @@ fn damaged_disks_do_not_stop_its_changes() {
         let mut machine = Machine::on(&judges.empty(&kind.args, kind.least));
         assert_eq!(run(&mut machine, &script.args(), kind.name), Ok(()));
         // More of the same, noting what it reads.
-        script.lines.clear();
+        script.clear();
         while script.lines.len() < 30 {
             script.batch(12);
         }

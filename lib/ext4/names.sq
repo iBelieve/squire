@@ -333,7 +333,7 @@ fn Volume<D>.has_room_for(self, leaves: Int, old: Int, levels: Int) -> Result<Bo
     let (free, _) = self.counted_free()?
     Ok(
         // The old blocks are not counted as free yet.
-        new <= free &&
+        new <= free - self.reserved.count &&
             change + self.indexed <= self.room_for_indexes() &&
             change + self.blocks.changed.len() <= journal.capacity() &&
             2 * leaves <= most_leaves(size: self.superblock.block_size, levels),

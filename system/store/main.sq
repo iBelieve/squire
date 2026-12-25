@@ -3,8 +3,9 @@
 //
 // The disk is ext4 (lib/ext4), so that independent judges can check every
 // disk Squire writes: `e2fsck`, and Linux mounting it. Every change goes
-// through its journal, file contents included, so a crash leaves each change
-// all there or not at all.
+// through its journal, so a crash leaves each change all there or not at all.
+// The contents of small files do too. Those of large ones go straight to
+// free blocks before the change that makes them a file (blobs.sq).
 //
 // All that the store keeps is in the folder `/squire`:
 //
@@ -19,8 +20,8 @@
 // - `trash`: files that were deleted in the last 30 days (trash.sq).
 // - The labels of a file are in an extended attribute of it.
 // - `compile-cache`: compiled components, plain files (cache.sq).
-// - `tmp`: blobs and compile cache entries that are not all there yet.
-//   Opening the disk removes them.
+// - `tmp`: compile cache entries that are not all there yet. Opening the disk
+//   removes them.
 //
 // A Folder or File handle is a place in a zone (place.sq). It never leads to
 // its parent, so what someone was handed is all they can reach.

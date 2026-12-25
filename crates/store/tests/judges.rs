@@ -234,6 +234,12 @@ fn workload(store: &mut Store, mut after_each: impl FnMut(&mut Store)) {
     step!(write(User, "drafts.txt", b"one draft too many"));
     NOW.set(NOW.get() + 31 * DAY);
     save!(User, "later.txt", b"a month later");
+    // One written to what these had, twice: the first goes a month later.
+    save!(User, "again.bin", &bytes(700_000, 4));
+    step!(remove(User, "again.bin"));
+    NOW.set(NOW.get() + 31 * DAY);
+    step!(create_folder(User, "Last"));
+    save!(User, "Last/again.bin", &bytes(600_000, 5));
 }
 
 #[test]
@@ -483,10 +489,6 @@ fn heals(test: &str, after: &[u8]) {
             &format!("healed after failing after {n} writes"),
         );
         drop(store);
-        let disk = judges.dir.join("disk.img");
-        write_sparse(&disk, &data.lock().unwrap());
-        let left = judges.debugfs(&disk, "ls -p /squire/tmp");
-        assert!(!left.contains("draft"), "failing after {n} writes left {left}");
         let mut store = open(&data, &Arc::default());
         assert_eq!(store.read(Zone::User, note, None).unwrap(), b"more");
         store.write(Zone::User, note, b"again").unwrap();
@@ -753,7 +755,7 @@ fn a_stream_that_fails_leaves_nothing() {
     let data = Arc::new(Mutex::new(judges.mkfs()));
     let fail_after = Arc::new(Mutex::new(None));
     let mut store = open_failing(&data, &Arc::default(), &fail_after);
-    *fail_after.lock().unwrap() = Some(1000);
+    *fail_after.lock().unwrap() = Some(300);
     let e = store.write(Zone::User, "cut", &bytes(30 << 20, 1)).unwrap_err();
     assert!(e.contains("the disk failed"), "{e}");
     drop(store);
@@ -778,8 +780,13 @@ fn damaged_contents_are_noticed() {
     let block = whole[..4096].to_vec();
     let at = {
         let disk = data.lock().unwrap();
-        // The last copy: the journal has an earlier one.
-        disk.chunks(4096).rposition(|b| b == block).unwrap() * 4096
+        // The only copy: the contents of a large file do not go to the journal.
+        let copies: Vec<usize> = (0..disk.len())
+            .step_by(4096)
+            .filter(|&at| disk[at..at + 4096] == block)
+            .collect();
+        assert_eq!(copies.len(), 1);
+        copies[0]
     };
     data.lock().unwrap()[at] ^= 1;
     let mut store = open(&data, &Arc::default());
