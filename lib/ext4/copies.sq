@@ -1,0 +1,187 @@
+// What to do when the first superblock is damaged. Some block groups start
+// with a copy of it, made with the file system. A copy says how the disk is
+// laid out, but not what changed since: whether the journal has changes to
+// replay, which files were being removed, or whether errors were found. So
+// what the first one still says counts wherever that can be shown to be right
+// (`mended`). Else the disk can only be read, unless its journal has all of the
+// first superblock (Journal.open).
+//
+// A leftover copy must not bring back a file system that something else took
+// the place of. The first superblock has to be recognizable as the one that
+// the copy is of.
+use @/checksum/{NOTHING, crc32c}
+use @/superblock/{CHECKSUMS, CRC32C, First, JOURNAL, MAGIC, OnDisk, RECOVER, SIZE, SUM_AT}
+use disk/{Disk, read_bytes}
+
+/// Where a copy has the number of its group.
+const GROUP_AT = 0x5a
+
+/// Where the superblock says when the file system was made, and with which
+/// UUID: together, no two have the same.
+const MADE_AT = 0x108
+const UUID_AT = 0x68
+const UUID_SIZE = 16
+
+/// The parts of the superblock that change as the file system is used, so that
+/// a copy does not have them: from which byte on, and up to which. If one is
+/// missing here, no checksum fits, and nothing worse happens.
+const CHANGING: List<(Int, Int)> = [
+    // What is free.
+    (0xc, 0x14),
+    // Mounts and writes, the state, and the last check.
+    (0x2c, 0x36),
+    (0x3a, 0x3c),
+    (0x40, 0x44),
+    (GROUP_AT, GROUP_AT + 2),
+    // The features that only matter for writing: one says that the orphan file
+    // has something.
+    (0x64, 0x68),
+    // Where it was last mounted, and the files to remove.
+    (0x88, 0xc8),
+    (0xe8, 0xec),
+    // More of what is free, and how much was written.
+    (0x158, 0x15c),
+    (0x178, 0x180),
+    // Errors, and more of the times and of the errors.
+    (0x194, 0x200),
+    (0x274, 0x27e),
+]
+
+/// A copy that is of the damaged superblock, and what that makes of the first.
+pub record Copied {
+    raw: Bytes,
+    first: First,
+}
+
+/// Where to look for a copy: at the start of group `group`, on a disk with
+/// blocks and groups of these sizes.
+record Place {
+    block_size: Int,
+    per_group: Int,
+    group: Int,
+}
+
+fn Place.start(self) -> Int {
+    ((if self.block_size == 1024 { 1 } else { 0 }) + self.group * self.per_group) * self.block_size
+}
+
+/// The first sound copy on `disk`, of `size` bytes, of the superblock that
+/// `first` was before it was damaged.
+pub fn find_copy<D: Disk>(disk: D, size: Int, first: Bytes) -> Result<Option<Copied>, Str>
+    requires first.len() == SIZE
+{
+    // Tools that wipe a disk put zeros here, if nowhere else.
+    if OnDisk.from_bytes(first, 0)?.magic == 0 {
+        return Ok(None)
+    }
+    for place in places(first, size)? {
+        let start = place.start()
+        if start > size - SIZE {
+            continue
+        }
+        // Another one will do if the disk cannot read this one.
+        let Ok(raw) = read_bytes(disk, start: start, count: SIZE) else { continue }
+        if !is_copy(raw, place, size)? {
+            continue
+        }
+        if let Some(whole) = mended(first: first, copy: raw) {
+            return Ok(Some(Copied { raw: raw, first: .Mended { raw: whole } }))
+        }
+        if is_same(first: first, copy: raw) {
+            return Ok(Some(Copied { raw: raw, first: .Lost }))
+        }
+    }
+    Ok(None)
+}
+
+/// Where copies can be on a disk of `size` bytes: first as `first`, which is
+/// damaged, says that the disk is laid out, then as `mke2fs` does it.
+fn places(first: Bytes, size: Int) -> Result<List<Place>, Str> {
+    let said = OnDisk.from_bytes(first, 0)?
+    var shapes = []
+    if said.block_shift <= 5 {
+        let block_size = 1024 << said.block_shift
+        let per_group = int(said.blocks_per_group)
+        if per_group > 0 && per_group <= block_size * 8 {
+            shapes.push((block_size, per_group))
+        }
+    }
+    for shift in 0..6 {
+        let block_size = 1024 << shift
+        shapes.push((block_size, min(block_size * 8, 65528)))
+    }
+    var all = []
+    for (block_size, per_group) in shapes {
+        // The last group has a copy on disks with only two.
+        let last = max(1, (size / block_size - 2) / per_group)
+        for group in [1, 3, 5, 7, 9, 25, 27, 49, last] {
+            all.push(Place { block_size: block_size, per_group: per_group, group: group })
+        }
+    }
+    Ok(all)
+}
+
+/// Whether `raw`, found at `place`, is a sound copy of a superblock, and one
+/// that belongs there.
+fn is_copy(raw: Bytes, place: Place, size: Int) -> Result<Bool, Str>
+    requires raw.len() == SIZE
+{
+    let copy = OnDisk.from_bytes(raw, 0)?
+    if copy.magic != MAGIC || int(raw.u16_le(GROUP_AT)) != place.group & 0xffff {
+        return Ok(false)
+    }
+    if copy.read_only & CHECKSUMS != 0 && (copy.checksum_type != CRC32C || !has_sum(raw)) {
+        return Ok(false)
+    }
+    // Nothing here can look at a journal on another disk.
+    if copy.compat & JOURNAL != 0 && copy.journal == 0 {
+        return Ok(false)
+    }
+    match copy.superblock(size, .Lost) {
+        Ok(layout) => Ok(
+            layout.block_size == place.block_size && layout.blocks_per_group == place.per_group &&
+                place.group < layout.groups() && layout.has_copy(place.group),
+        ),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Whether `raw` has just the checksum that it should.
+fn has_sum(raw: Bytes) -> Bool
+    requires raw.len() == SIZE
+{
+    raw.u32_le(SUM_AT) == crc32c(NOTHING, raw[0..SUM_AT])
+}
+
+/// Whether `first`, which is damaged, is of the file system that `copy` is of.
+fn is_same(first: Bytes, copy: Bytes) -> Bool
+    requires first.len() == SIZE && copy.len() == SIZE
+{
+    let uuid = copy[UUID_AT..UUID_AT + UUID_SIZE]
+    uuid != bytes(UUID_SIZE) && first[UUID_AT..UUID_AT + UUID_SIZE] == uuid &&
+        first.u32_le(MADE_AT) == copy.u32_le(MADE_AT)
+}
+
+/// The first superblock as it was before it was damaged, if all of the damage
+/// is in what `copy` has too. Its checksum, which is of all of it, says so.
+fn mended(first: Bytes, copy: Bytes) -> Option<Bytes>
+    requires first.len() == SIZE && copy.len() == SIZE
+{
+    if copy.u32_le(0x64) & CHECKSUMS == 0 {
+        return None
+    }
+    var raw = bytes(copy)
+    for (from, end) in CHANGING {
+        raw.set_bytes(from, first[from..end])
+    }
+    raw.set_le(SUM_AT, first.u32_le(SUM_AT))
+    // Which of the two it was is not known if that is damaged.
+    let features = copy.u32_le(0x60) & !RECOVER
+    for recovers in [0, RECOVER] {
+        raw.set_le(0x60, features | recovers)
+        if has_sum(raw) {
+            return Some(raw)
+        }
+    }
+    None
+}

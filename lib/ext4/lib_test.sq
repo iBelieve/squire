@@ -2,7 +2,7 @@
 // crates/store/tests/ext4 has the tests on disks that e2fsprogs makes, and
 // has e2fsck check what this library writes.
 use @/checksum/{NOTHING, crc32c, sum_without}
-use @/memory/{BLOCK, BLOCKS, INODES, JOURNAL_AT, JOURNAL_SIZE}
+use @/memory/{BLOCK, BLOCKS, COPY_AT, INODES, JOURNAL_AT, JOURNAL_SIZE}
 use @/superblock/{START, recovering}
 
 /// Bytes that are not all alike.
@@ -195,6 +195,8 @@ test "a disk whose checksums are wrong is damaged" {
     for place in [START + 0x80, 2 * BLOCK, inode_at(2) + 0x10, (JOURNAL_AT - 1) * BLOCK + 40] {
         let disk = formatted(.Checked)?
         disk.data[place] ^= 1
+        // Nor is there a copy of the superblock (copies_test.sq).
+        disk.data[COPY_AT] ^= 1
         assert(count_on(disk) is Err(_), "it was read")
     }
 }
@@ -211,6 +213,7 @@ test "a disk that has something else, or something new, is refused" {
     ] {
         let disk = formatted(format)?
         disk.data.set_le(START + place, u32(value))
+        disk.data.set_le(COPY_AT + place, u32(value))
         assert_eq(count_on(disk), Err(why))
     }
     assert_eq(count_on(Memory { data: bytes(1024), left: -1 }), Err("the disk is too small to have a file system"))

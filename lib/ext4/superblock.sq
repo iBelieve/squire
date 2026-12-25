@@ -1,4 +1,5 @@
 use @/checksum/{NOTHING, crc32c}
+use @/copies/{Copied, find_copy}
 use @/orphans/PRESENT
 use disk/{Disk, SECTOR, read_bytes}
 
@@ -31,8 +32,8 @@ pub record Superblock {
     huge_files: Bool,
     /// What the checksums go on from (checksum.sq), if it has any.
     seed: Option<U32>,
-    /// Whether it has the checksum it should, if it has any.
-    sound: Bool,
+    /// What became of the first one on the disk, which should say all this.
+    first: First,
     /// How many groups after each other keep their maps and inodes together.
     groups_together: Int,
     /// How many blocks after the descriptors are for those of more groups.
@@ -62,6 +63,17 @@ pub record Indexes {
     levels: Int,
 } where seed.len() == 16 && kind >= 0 && kind < 256
 
+/// What became of the first superblock.
+pub enum First {
+    /// It has the checksum it should, if it has any.
+    Sound,
+    /// It was damaged, and is `raw` once that is written there.
+    Mended { raw: Bytes },
+    /// It is damaged, or a crash cut it short: this is what a copy, or what is
+    /// left of it, says. Only the journal can have what changed since.
+    Lost,
+}
+
 /// Groups: all of them; the first, the second, and those whose number is a
 /// power of 3, 5 or 7; or the first and these two (0 for none).
 pub enum Copies {
@@ -75,7 +87,7 @@ pub const START = 1024
 pub const SIZE = 1024
 
 /// The superblock on the disk: the fields this uses.
-record OnDisk le {
+pub record OnDisk le {
     inodes: U32 at 0x0
     blocks_low: U32 at 0x4
     first_block: U32 at 0x14
@@ -122,10 +134,10 @@ record OnDisk le {
 }
 
 /// Where its checksum is, which is of all before it.
-const SUM_AT = 0x3fc
-const CRC32C = u8(1)
+pub const SUM_AT = 0x3fc
+pub const CRC32C = u8(1)
 
-const MAGIC = u16(0xef53)
+pub const MAGIC = u16(0xef53)
 
 /// Features a program has to know to read the disk ("incompat"): those this
 /// one needs or can read, then the names of those it cannot. Others only
@@ -151,11 +163,11 @@ const REFUSED = [
 ]
 
 /// What a journal that is not replayed sets in `incompat`.
-const RECOVER = u32(0x4)
+pub const RECOVER = u32(0x4)
 
 /// Features in `compat`: a journal, indexes of folders, and copies of the
 /// superblock in only two groups.
-const JOURNAL = u32(0x4)
+pub const JOURNAL = u32(0x4)
 const INDEXES = u32(0x20)
 const TWO_COPIES = u32(0x200)
 
@@ -171,7 +183,7 @@ const UNSIGNED = u32(0x2)
 const FEW_COPIES = u32(0x1)
 const LARGE_FILES = u32(0x2)
 const HUGE_FILES = u32(0x8)
-const CHECKSUMS = u32(0x400)
+pub const CHECKSUMS = u32(0x400)
 const WRITES = FEW_COPIES | LARGE_FILES | HUGE_FILES | u32(0x20) | u32(0x40) | CHECKSUMS | PRESENT
 
 /// The state of a file system found to have errors.
@@ -179,13 +191,46 @@ const ERRORS = u16(0x2)
 
 /// The superblock of the file system on `disk`, or why this cannot read it,
 /// or write to it if it is to be `written`. One that is may have changes in
-/// its journal.
+/// its journal. So may one of which the first superblock is `Lost`.
 pub fn Superblock.read<D: Disk>(disk: D, written: Bool) -> Result<Superblock, Str> {
     let size = disk.sectors()? * SECTOR
     if size < START + SIZE {
         return Err("the disk is too small to have a file system")
     }
     let all = read_bytes(disk, start: START, count: SIZE)?
+    let found = read_first(all, size, written)
+    if !is_damaged(all, size)? {
+        return found
+    }
+    match find_copy(disk, size, first: all)? {
+        Some(copy) => read_copied(copy, all, size, written),
+        None => found,
+    }
+}
+
+/// The same from `copy`, as the first superblock, `all`, is damaged.
+fn read_copied(copy: Copied, all: Bytes, size: Int, written: Bool) -> Result<Superblock, Str>
+    requires all.len() == SIZE && copy.raw.len() == SIZE
+{
+    if let .Mended { raw } = copy.first {
+        return Ok(Superblock { first: copy.first, ..read_first(raw, size, written)? })
+    }
+    let raw = OnDisk.from_bytes(copy.raw, 0)?
+    check_features(raw.incompat & !RECOVER)?
+    if written {
+        raw.check_writable()?
+        // The copy does not know, and this can be the damage, but may be true.
+        if OnDisk.from_bytes(all, 0)?.state & ERRORS != 0 {
+            return has_errors()
+        }
+    }
+    raw.superblock(size, .Lost)
+}
+
+/// What the first superblock, `all`, says of a disk of `size` bytes.
+fn read_first(all: Bytes, size: Int, written: Bool) -> Result<Superblock, Str>
+    requires all.len() == SIZE
+{
     let raw = OnDisk.from_bytes(all, 0)?
     if raw.magic != MAGIC {
         return Err("the disk has no ext4 file system")
@@ -209,13 +254,22 @@ pub fn Superblock.read<D: Disk>(disk: D, written: Bool) -> Result<Superblock, St
     if written {
         raw.check_writable()?
     }
+    raw.superblock(size, if sound { .Sound } else { .Lost })
+}
 
-    raw.superblock(size, sound)
+/// Whether `all`, the first superblock, cannot be what a file system wrote
+/// there.
+fn is_damaged(all: Bytes, size: Int) -> Result<Bool, Str>
+    requires all.len() == SIZE
+{
+    let raw = OnDisk.from_bytes(all, 0)?
+    let sound = raw.read_only & CHECKSUMS == 0 || is_sound(all)
+    Ok(raw.magic != MAGIC || !sound || raw.superblock(size, .Sound) is Err(_))
 }
 
 /// What this says, if the sizes and counts fit each other and a disk of
 /// `disk_size` bytes, so that all that is worked out from them is on it.
-fn OnDisk.superblock(self, disk_size: Int, sound: Bool) -> Result<Superblock, Str> {
+pub fn OnDisk.superblock(self, disk_size: Int, first: First) -> Result<Superblock, Str> {
     let raw = self
     if raw.block_shift > 5 {
         return Err("the file system's blocks are larger than 32 KiB")
@@ -268,7 +322,7 @@ fn OnDisk.superblock(self, disk_size: Int, sound: Bool) -> Result<Superblock, St
         } else {
             Some(crc32c(NOTHING, raw.uuid))
         },
-        sound: sound,
+        first: first,
         groups_together: if raw.incompat & FLEXIBLE_GROUPS != 0 { 1 << min(int(raw.group_shift), 31) } else { 1 },
         spare_blocks: int(raw.spare_blocks),
         copies: raw.copies(),
@@ -375,8 +429,13 @@ pub fn has_errors<T>() -> Result<T, Str> {
     Err("the file system has errors to repair, with e2fsck, before it can be written to")
 }
 
-pub fn damaged_superblock<T>() -> Result<T, Str> {
+fn damaged_superblock<T>() -> Result<T, Str> {
     Err("the file system's superblock is damaged")
+}
+
+/// The error if what the first superblock said cannot be known.
+pub fn lost_superblock<T>() -> Result<T, Str> {
+    Err("the file system's superblock is damaged: let e2fsck repair it before it is written to")
 }
 
 /// The block that has the superblock, and where in it.

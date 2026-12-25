@@ -9,8 +9,8 @@ use @/attributes/{Attribute, SUM_AT, block_sum, check_attribute, files_of, laid_
 use @/directory/{check_name, first_block, with_new_sum, with_parent}
 use @/extents/{Piece, Tree, empty_root}
 use @/inode/{Base, IN_BLOCKS, Inode, Kind, new_inode, sealed, stamp}
-use @/journal/{Journal, MAX_JOURNAL}
-use @/superblock/{Superblock, has_errors}
+use @/journal/Journal
+use @/superblock/{START, Superblock, has_errors, lost_superblock}
 use @/volume/{ROOT, Volume, volume}
 use @/blocks/BlockNumber
 use disk/Disk
@@ -28,29 +28,18 @@ const FILE_MODE = 0x1a4
 const FOLDER_MODE = 0x1ed
 
 /// The file system on `disk`, to read it and write to it, after finishing
-/// what a crash left in its journal, and removing the files that were only
-/// there until a program closed them. Or why it cannot be written to: `open`
-/// may still read it.
+/// what a crash left in its journal, writing the first superblock again if it
+/// was damaged and all of it is known (copies.sq), and removing the files that
+/// were only there until a program closed them. Or why it cannot be written
+/// to: `open` may still read it.
 pub fn Volume<D>.open_to_write(disk: D) -> Result<Volume<D>, Str> {
     let found = volume(disk, Superblock.read(disk, true)?, None)
-    let layout = found.superblock
-    let file = found.inode(layout.journal)?
-    if !file.has_extents {
-        return Err("the file system's journal has no extents, as those of ext3 do not")
+    let places = found.journal_places()?
+    if let .Mended { raw } = found.superblock.first {
+        found.blocks.queue(START, raw)?
+        found.blocks.flush()?
     }
-    var places: List<BlockNumber> = []
-    for piece in Tree.read(found.blocks, file.map, file.seed)?.pieces {
-        if piece.block != places.len() {
-            return Err("the file system's journal is damaged")
-        }
-        if places.len() + piece.count > MAX_JOURNAL {
-            return Err("the file system's journal is too large, or damaged")
-        }
-        for place in piece.start..piece.start + piece.count {
-            places.push(BlockNumber(place))
-        }
-    }
-    let journal = Journal.open(found.blocks, places, sound: layout.sound)?
+    let journal = Journal.open(found.blocks, places, sound: !(found.superblock.first is .Lost))?
     let result = replayed(disk, journal)
     // Even if it cannot be written to, it can be read now: unless the disk
     // failed, and the journal has changes again.
@@ -66,6 +55,9 @@ pub fn Volume<D>.open_to_write(disk: D) -> Result<Volume<D>, Str> {
 /// else, may be new.
 fn replayed<D: Disk>(disk: D, journal: Journal) -> Result<Volume<D>, Str> {
     let made = volume(disk, Superblock.read(disk, true)?, Some(journal))
+    if !(made.superblock.first is .Sound) {
+        return lost_superblock()
+    }
     if made.superblock.has_errors {
         return has_errors()
     }

@@ -569,7 +569,7 @@ impl Judges {
     }
 
     /// `disk`, with a new file system over what it had.
-    fn format(&self, path: &Path, args: &[&str], disk: Vec<u8>) -> Arc<Vec<u8>> {
+    pub fn format(&self, path: &Path, args: &[&str], disk: Vec<u8>) -> Arc<Vec<u8>> {
         fs::write(path, disk).unwrap();
         tool(
             Command::new(&self.mke2fs)
