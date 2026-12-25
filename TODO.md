@@ -243,5 +243,4 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## CI
 
-- Record in `lang/parser/seed.txt` which Rust made the seed, and make it with that one again. The check of the seed (`tools/seed.sh --verify`) fails after each new Rust until there is a new seed.
 - Make the boot tests in QEMU faster: they are the slowest jobs, with the unit tests.
