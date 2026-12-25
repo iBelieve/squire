@@ -1,0 +1,4 @@
+// The SSH service's SFTP server: copying files (main.sq).
+package: "squire:sftp@0.1.0"
+
+library dates { path: "../../lib/dates" }
