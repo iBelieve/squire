@@ -12,6 +12,7 @@ members = [
     "crates/virtio",
     "crates/net-tests",
     "crates/tls-tests",
+    "crates/ssh-tests",
     "crates/store",
     "components/compiler",
     "components/wasi-adapter",

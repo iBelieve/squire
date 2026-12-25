@@ -2598,34 +2598,43 @@
     (local $c (ref null $call))
     (local.set $c (array.get $open_calls (global.get $open_calls) (call $context_get)))
     (global.set $call (local.get $c))
-    ;; It did not wait: maybe a call is done all the same.
-    (if (i32.eqz (local.get $event))
-      (then (if (i32.or (struct.get $call $under_way (local.get $c)) (struct.get $call $bell (local.get $c)))
+    (if (local.get $event)
+      (then (call $heard (local.get $event) (local.get $handle) (local.get $state))))
+    ;; Hear all else that is done, not just the first of it: that could be done
+    ;; again by the next turn, and the rest would never be heard.
+    (loop $each
+      (if (i32.or (struct.get $call $under_way (local.get $c)) (struct.get $call $bell (local.get $c)))
         (then
           (local.set $event
             (call $waitable_set_poll (struct.get $call $set (local.get $c)) (global.get $event)))
-          (local.set $handle (i32.load (global.get $event)))
-          (local.set $state (i32.load offset=4 (global.get $event)))))))
-    ;; A subtask returned (its other events say that it started).
-    (if (i32.and (i32.eq (local.get $event) (i32.const 1)) (i32.eq (local.get $state) (i32.const 2)))
-      (then
-        (call $subtask_drop (local.get $handle))
-        (call $answered (local.get $handle))))
-    (if (i32.and (i32.ge_u (local.get $event) (i32.const 2))
-          (i32.eq (local.get $handle) (struct.get $call $bell (local.get $c))))
-      (then
-        (call $take_bell)
-        (local.set $event (i32.const 0))))
-    (if (i32.ge_u (local.get $event) (i32.const 2))
-      (then
-        (call $waitable_join (local.get $handle) (i32.const 0))
-        (struct.set $task $copied (array.get $tasks (global.get $callers) (local.get $handle))
-          (local.get $state))
-        (call $answered (local.get $handle))))
+          (if (local.get $event)
+            (then
+              (call $heard (local.get $event) (i32.load (global.get $event))
+                (i32.load offset=4 (global.get $event)))
+              (br $each))))))
     ;; Other calls may have run.
     (call $look_again)
     (call $enqueue (struct.get $call $turn (local.get $c)))
     (call $turn_over (call $go_on)))
+
+  ;; The running call hears of an event, as $resume has it.
+  (func $heard (param $event i32) (param $handle i32) (param $state i32)
+    ;; A subtask returned (its other events say that it started).
+    (if (i32.eq (local.get $event) (i32.const 1))
+      (then
+        (if (i32.eq (local.get $state) (i32.const 2))
+          (then
+            (call $subtask_drop (local.get $handle))
+            (call $answered (local.get $handle))))
+        (return)))
+    (if (i32.eq (local.get $handle) (struct.get $call $bell (global.get $call)))
+      (then
+        (call $take_bell)
+        (return)))
+    (call $waitable_join (local.get $handle) (i32.const 0))
+    (struct.set $task $copied (array.get $tasks (global.get $callers) (local.get $handle))
+      (local.get $state))
+    (call $answered (local.get $handle)))
 
   ;; What a task of the running call waits for with `handle` is done.
   (func $answered (param $handle i32)
