@@ -17,8 +17,16 @@ pub fn Places<T>.free(self) -> Int
 /// Put `thing` in a free place: which one.
 pub fn Places<T>.add(self, own thing: T) -> Int {
     let place = self.free()
-    if place == self.held.len() { self.held.push(Some(thing)) } else { self.held[place] = Some(thing) }
+    self.put(place, thing)
     place
+}
+
+/// Put `thing` in `place`, instead of what is there.
+pub fn Places<T>.put(self, place: Int, own thing: T) -> Nil
+    requires place >= 0
+{
+    while self.held.len() <= place { self.held.push(None) }
+    self.held[place] = Some(thing)
 }
 
 /// What is in `place`.

@@ -49,6 +49,9 @@ const MAX_RANDOM = 4096
 /// The connections. Two tasks use each at once.
 let connections: Places<Accepted> = Places.new()
 
+/// The task of the connection in each place. It goes on if the port does not.
+let clients: Places<Task<Nil>> = Places.new()
+
 fn run(args: List<Str>) -> Result<Nil, Str> {
     let config = Config.parse(args.get(1).ok_or("it needs its keys")?)?
     for line in config.skipped { print("skipped a key: {line}") }
@@ -79,15 +82,12 @@ fn listen(config: Config) -> Result<Nil, Str> {
 
 /// Take connections from `port` until that fails: why.
 fn take_connections(port: Listener, config: Config) -> Str {
-    // The task of the connection in each place.
-    var tasks: List<Option<Task<Nil>>> = []
     while true {
         await until(fn() { connections.free() < MAX_CONNECTIONS })
         match await port.accept() {
             Ok(Some(connection)) => {
                 let place = connections.add(connection)
-                if place == tasks.len() { tasks.push(None) }
-                tasks[place] = Some(start serve_client(place, config))
+                clients.put(place, start serve_client(place, config))
             }
             Ok(None) => {}
             Err(why) => return why,
@@ -108,8 +108,16 @@ fn serve_client(place: Int, config: Config) {
         Some(connection) => connection.peer().ok().unwrap_or("a client"),
         None => return nil,
     }
-    let session = Session(config, Crypto(random))
-    let results = await at_once([fn() { await receive(place, session, peer) }, fn() { await send(place, session) }])
+    await serve_session(place, peer, Session(config, Crypto(random)))
+}
+
+/// Serve `peer`, the client in `place`, which `session` is with.
+fn serve_session(place: Int, peer: Str, session: Session) {
+    let login_by = now() + LOGIN_TIME
+    let results = await at_once([
+        fn() { await receive(place, session, peer, login_by) },
+        fn() { await send(place, session, login_by) },
+    ])
     connections.clear(place)
     let why = match results.iter().find(fn(result) { result is Err(_) }) { Some(Err(why)) => ": {why}", _ => "" }
     match session.user {
@@ -118,10 +126,16 @@ fn serve_client(place: Int, config: Config) {
     }
 }
 
+/// End a session if its client did not log in by the time `login_by`.
+fn check_login(session: Session, login_by: Int) -> Result<Nil, Str> {
+    if session.is_over || session.user is Some(_) || now() <= login_by { return Ok(nil) }
+    session.end()
+    Err("it took too long")
+}
+
 /// Pass what comes from the client to its session, and start what that asks for.
-fn receive(place: Int, session: Session, peer: Str) -> Result<Nil, Str> {
+fn receive(place: Int, session: Session, peer: Str, login_by: Int) -> Result<Nil, Str> {
     let Some(connection) = connections.at(place) else { return Ok(nil) }
-    let login_by = now() + LOGIN_TIME
     var is_in = false
     var tasks: List<Task<Nil>> = []
     var result = Ok(nil)
@@ -145,12 +159,9 @@ fn receive(place: Int, session: Session, peer: Str) -> Result<Nil, Str> {
                 is_in = true
                 print("{user} logged in from {peer}")
             }
-            None if !session.is_over && now() > login_by => {
-                result = Err("it took too long")
-                session.end()
-            }
             _ => {}
         }
+        if let Err(why) = check_login(session, login_by) { result = Err(why) }
     }
     // Each sees that the session is over, and stops what it runs.
     while tasks.len() > 0 { await tasks.pop().result() }
@@ -159,7 +170,7 @@ fn receive(place: Int, session: Session, peer: Str) -> Result<Nil, Str> {
 
 /// Send what the session has for the client, until it is over and everything was
 /// sent, or the client does not take it.
-fn send(place: Int, session: Session) -> Result<Nil, Str> {
+fn send(place: Int, session: Session, login_by: Int) -> Result<Nil, Str> {
     let Some(connection) = connections.at(place) else { return Ok(nil) }
     var last: Option<Int> = None
     while true {
@@ -183,6 +194,8 @@ fn send(place: Int, session: Session) -> Result<Nil, Str> {
                 session.end()
                 return Err(why)
             }
+            // It may take nothing, while the other side waits for that.
+            check_login(session, login_by)?
         }
     }
     // The client is gone already, or need not be told why.

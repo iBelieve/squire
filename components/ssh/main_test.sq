@@ -1,0 +1,194 @@
+// Tests of main.sq, with a network that has arriving in it.
+use @/client_test/Client
+use @/wire/text
+use @/wire/number
+use @/wire/message
+use @/kinds/OPEN
+use @/kinds/REQUEST
+use @/wire/bool
+use @/kinds/DATA
+use @/kinds/CLOSE
+use @/kinds/DISCONNECT
+
+const LINE = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDLWxEZjeBDD88+BI079cDcocDwEsy9ed2s31qYIzdol me"
+
+/// A network whose arriving each send some parts, and then leave, or stay and say
+/// nothing. A second goes by for each wait that brings nothing.
+fake Listen {
+    /// What the next arriving send, last first. The last port is gone after them.
+    var arriving: List<List<Bytes>> = []
+    var stays = false
+    /// What a client that stays sends after its parts.
+    var later: List<Bytes> = []
+    /// How many ports cannot be had.
+    var failures = 0
+    /// What was sent to all of them, and how much a connection takes at a time, and
+    /// in all.
+    var sent = bytes(0)
+    var room = 10_000
+    var takes = 1_000_000
+
+    resource Listener { number: Int }
+    resource Accepted { var parts: List<Bytes>, var left: Int }
+
+    fn tcp_listen(port: U16) -> Result<Listener, Str> {
+        if failures > 0 {
+            failures -= 1
+            return Err("the port is taken")
+        }
+        Ok(Listener { number: int(port) })
+    }
+
+    fn Listener.accept(self) -> Result<Option<Accepted>, Str> {
+        await yield_now()
+        if arriving.len() == 0 { return if stays { Ok(None) } else { Err("port {self.number} is gone") } }
+        Ok(Some(Accepted { parts: arriving.pop(), left: room }))
+    }
+
+    fn Accepted.peer(self) -> Result<Str, Str> { Ok("client {self.parts.len()}") }
+
+    fn Accepted.send(self, bytes: Bytes) -> Result<U32, Str> {
+        if takes == 0 { return Err("the connection is reset") }
+        let count = min(bytes.len(), min(self.left, takes))
+        self.left -= count
+        takes -= count
+        sent.push_bytes(bytes[0..count])
+        Ok(u32(count))
+    }
+
+    fn Accepted.has_room(self) -> Result<Bool, Str> {
+        await yield_now()
+        if room == 0 { time += u64(SECOND) }
+        self.left = room
+        Ok(room > 0)
+    }
+
+    fn Accepted.receive(self, _max: U32) -> Result<Option<Bytes>, Str> {
+        await yield_now()
+        if self.parts.len() > 0 { return Ok(Some(self.parts.pop_first())) }
+        if !stays { return Ok(None) }
+        if later.len() > 0 { return Ok(Some(later.pop_first())) }
+        time += u64(SECOND)
+        Ok(Some(bytes(0)))
+    }
+
+    fn Accepted.close(self) -> Result<Nil, Str> { Ok(nil) }
+}
+
+fake Clock {
+    var time = u64(0)
+
+    fn now() -> U64 { time }
+}
+
+fake Timer {
+    var waits = 0
+
+    fn wait_for(_ns: U64) {
+        waits += 1
+        await yield_now()
+    }
+}
+
+fake Entropy {
+    fn read(len: U32) -> Result<Bytes, Str> { Ok(bytes(int(len))) }
+}
+
+test "what a server needs" {
+    let host = "host-key {"01".repeat(32)}\n"
+    let why = fn(args: List<Str>) { match await run(args) { Ok(_) => "", Err(why) => why } }
+    assert_eq(await why(["ssh"]), "it needs its keys")
+    assert_eq(await why(["ssh", ""]), "there is no host-key line")
+    assert_eq(await why(["ssh", "{host}ssh-rsa AAAA me"]), "no key may log in")
+}
+
+test "a server goes on after arriving that do not speak SSH, and without its port" {
+    failures = 2
+    arriving = [[bytes("GET / HTTP/1.1\r\n")], [], [bytes("SSH-"), bytes("2.0-Nmap\r\n")]]
+    let server = start run(["ssh", "host-key {"01".repeat(32)}\n{LINE}\n{LINE}"])
+    while waits < 4 { await yield_now() }
+    await server.stop()
+    // All three heard who this is, and the last one the server's offer.
+    let version = bytes("SSH-2.0-Squire\r\n")
+    assert_eq((sent[0..version.len()], sent.len() > 300), (version, true))
+    while connections.free() > 0 { await yield_now() }
+}
+
+/// Put a client in the network that sends these messages at first: its place.
+fn arrive(client: Client, messages: List<Bytes>) -> Int {
+    connections.add(Accepted { parts: messages.iter().map(fn(one) { client.sender.seal(one) }).to_list(), left: room })
+}
+
+/// Ask for a channel that runs `line`.
+fn command(line: Str) -> List<Bytes> {
+    let ask = text("session") + number(7) + number(100_000) + number(1000)
+    [message(OPEN, ask), message(REQUEST, number(0) + text("exec") + bool(false) + text(line))]
+}
+
+/// What the client is shown until its channel is closed.
+fn shown(client: Client) -> Result<Str, Str> {
+    let all = StrBuilder()
+    while true {
+        await yield_now()
+        client.incoming.add(take(sent))
+        while let Some(one) = client.receiver.next(client.incoming)? {
+            if one[0] == u8(DATA) { all.push(one[9..one.len()].utf8().unwrap_or("?")) }
+            if one[0] == u8(CLOSE) { return Ok(all.to_str()) }
+        }
+    }
+}
+
+test "a client that runs a command and leaves" {
+    stays = true
+    room = 50
+    let client = Client.logged_in()?
+    let place = arrive(client, command("run"))
+    let task = start serve_session(place, "a client", client.session)
+    assert_eq(await shown(client)?, "<run>\nmore\nmore\n")
+    later = [client.sender.seal(message(CLOSE, number(0))), client.sender.seal(message(DISCONNECT, bytes(0)))]
+    await task.result()
+    assert_eq(connections.free(), place)
+}
+
+test "a client that is gone while its command runs" {
+    let client = Client.logged_in()?
+    let place = arrive(client, command("forever"))
+    await serve_session(place, "a client", client.session)
+    assert(client.session.is_over, "its shell is stopped")
+
+    stays = true
+    takes = 100
+    let other = Client.logged_in()?
+    let other_place = arrive(other, command("forever"))
+    await serve_session(other_place, "a client", other.session)
+    assert_eq((other.session.is_over, sent.len() >= 100), (true, true))
+}
+
+test "a client has a minute to log in" {
+    stays = true
+    let client = Client()
+    await serve_session(arrive(client, []), "a client", client.session)
+    assert_eq(time / u64(SECOND), u64(61))
+    // Also one that takes nothing, however much it asks.
+    room = 0
+    let other = Client()
+    let offer = other.begin_exchange(.Curve, .ChaCha20Poly1305)?
+    assert(offer.len() > 0, "it offers something")
+    await serve_session(arrive(other, []), "a client", other.session)
+    assert(time / u64(SECOND) < u64(130), "it had a minute, and a little for the rest")
+}
+
+test "a client that breaks the rules is told so, if it listens" {
+    stays = true
+    let client = Client.logged_in()?
+    let place = arrive(client, [message(DATA, number(9))])
+    await serve_session(place, "a client", client.session)
+    client.incoming.add(sent)
+    let goodbye = client.receiver.next(client.incoming)?.ok_or("nothing came")?
+    assert_eq(goodbye[0], u8(DISCONNECT))
+
+    room = 0
+    let other = Client.logged_in()?
+    await serve_session(arrive(other, [message(DATA, number(9))]), "a client", other.session)
+    assert_eq(time / u64(SECOND), u64(6))
+}
