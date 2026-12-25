@@ -304,7 +304,7 @@ impl Kinds<'_> {
     /// in: one that holds itself can be if another of its cases does not.
     fn can_make(&self, ty: &Ty, inside: &mut Vec<Rc<str>>) -> bool {
         let (name, args) = match ty {
-            Ty::Iter(..) | Ty::Writer | Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) => return false,
+            Ty::Iter(..) | Ty::Writer | Ty::Started | Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) => return false,
             Ty::List(item) => return self.can_make(item, inside),
             Ty::Tuple(parts) => return parts.iter().all(|ty| self.can_make(ty, inside)),
             Ty::Named(name, args) => (name, args),

@@ -99,6 +99,7 @@ fn Checker.start_input(self, program: List<Stmt>) {
     self.unknown_results = []
     self.sites = []
     self.awaits = []
+    self.starts = Set()
     self.held = []
     self.todos = []
     self.todo_types = []
@@ -137,6 +138,7 @@ fn Checker.whole_input(self, input: Input, found: Option<Wrong>) -> Result<List<
     self.consts_are_built(input)?
     self.data_is_const(input, found)?
     self.locks_are_alone()?
+    self.note_starts(input)?
     self.commit(input)?
     Ok(gave)
 }

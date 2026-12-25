@@ -156,7 +156,7 @@ impl FnGen {
             self.emit(I::StructNew(boxed));
         }
         self.emit(I::Call(rt::func::give));
-        self.suspended()?;
+        self.suspended(c, &Default::default())?;
         self.leave_if_stopped(c, writer)?;
         self.emit(I::I32Const(0));
         Ok(())
@@ -180,6 +180,12 @@ pub fn stop(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
 /// `ret`.
 pub fn given(f: &mut FnGen, c: &mut Compiler, _: &[Ty], ret: &Ty) -> Gen {
     f.emit(I::Call(rt::func::given));
+    unbox(f, c, ret);
+    Ok(())
+}
+
+/// The value of type `ret` that the `anyref` on the stack is, or is a box of.
+pub(super) fn unbox(f: &mut FnGen, c: &mut Compiler, ret: &Ty) {
     match c.val(ret) {
         ValType::Ref(r) => f.emit(I::RefCastNullable(r.heap_type)),
         val => {
@@ -191,5 +197,4 @@ pub fn given(f: &mut FnGen, c: &mut Compiler, _: &[Ty], ret: &Ty) -> Gen {
             });
         }
     }
-    Ok(())
 }

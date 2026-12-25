@@ -2315,6 +2315,15 @@ impl Walk<'_, '_> {
             }
             // What it calls says what may change meanwhile.
             Expr::Await(inner) => self.expr(s, inner)?,
+            // Its code runs only once the code here waits.
+            Expr::Start(call) => {
+                if let Expr::Call(_, args, _) = &call.node {
+                    for arg in args.all() {
+                        self.expr(s, arg)?;
+                    }
+                }
+                self.any(&self.ty(e))
+            }
             Expr::Binary(op, a, b) => {
                 let mut left = self.expr(s, a)?;
                 let ty = self.ty(a);

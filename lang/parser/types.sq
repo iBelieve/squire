@@ -26,6 +26,8 @@ pub enum Ty {
     /// What writes a Stream, in the prelude's `Stream`: the call of the
     /// function that yields its items, under way.
     Writer,
+    /// What the prelude's Task holds: work that `start` started.
+    Started,
     /// `(Int, Str)`: two or more values, together.
     Tuple(List<Ty>),
     Fn { params: List<Ty>, ret: Ty, eff: Eff },
@@ -211,7 +213,7 @@ pub fn Ty.mentions(self, wanted: Str) -> Bool {
 /// unknowns and type parameters have none.
 pub fn Ty.key(self) -> Option<Str> {
     match self {
-        .Tuple(_) | .Fn { .. } | .Lent(_) | .Var(_) | .Param(_) | .Writer => None,
+        .Tuple(_) | .Fn { .. } | .Lent(_) | .Var(_) | .Param(_) | .Writer | .Started => None,
         .List(_) => Some("List"),
         .Iter { .. } => Some("Iter"),
         .Named { name, .. } => Some(name),
@@ -244,6 +246,7 @@ fn Ty.written(self, names: List<Str>, param: Str, writer: Str) -> Str {
         .Mask16 => "Mask16",
         .Range => "Range",
         .Writer => writer,
+        .Started => "Started",
         .List(item) => "List<{item.written(names, param, writer)}>",
         .Iter { item, .. } => "Iter<{item.written(names, param, writer)}>",
         .Lent(item) => "lent {item.written(names, param, writer)}",
