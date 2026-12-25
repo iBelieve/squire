@@ -124,6 +124,25 @@ let LONG = [
     r"}",
 ].join("\n")
 
+let CONSTS = [
+    "const LOW = 1",
+    "const TOP = 9",
+    r"fn a(x: Int) -> Int {",
+    "    print(1)",
+    "    print(2)",
+    "    print(3)",
+    "    print(4)",
+    r"    match x { LOW => 5, _ => 6 }",
+    r"}",
+    r"fn b(x: Int) -> Int {",
+    "    print(1)",
+    "    print(2)",
+    "    print(3)",
+    "    print(4)",
+    r"    match x { TOP => 5, _ => 6 }",
+    r"}",
+].join("\n")
+
 test "what makes two pieces of code copies" {
     let print_twice = "    print(\"a\")\n    print(1)\n"
     let branch = "    var n = 0\n    for x in xs {{\n        n += x\n    }}\n    print(n)\n"
@@ -139,6 +158,8 @@ test "what makes two pieces of code copies" {
         // Literals of different types.
         (TYPED, []),
         (TYPED.replace(from: "U8", to: "Int"), [9]),
+        // The const that a pattern names is a parameter, like a literal in its place.
+        (CONSTS, [11]),
         // Two copies of 6 lines, each three pairs: they do not overlap.
         ("fn f() {{\n{print_twice.repeat(6)}}}", [8]),
         // The third function copies the end of both others. Only the new copies are errors.

@@ -1,6 +1,7 @@
 // The front of the Squire compiler, written in Squire: the lexer (lexer.sq),
-// the parser (parser.sq), packages (package.sq) and the checker (checking.sq). And
-// the code generator (compiling.sq).
+// the parser (parser.sq), packages (package.sq) and the checker (checking.sq); the
+// code generator (compiling.sq); and what the tools show of a program and of what is
+// wrong with it (own_code.sq, api.sq, codes.sq, fix.sq).
 // The rest (lang/src) calls it as a component: see lang/src/front.rs, and
 // tools/seed.sh for how it is compiled when there is no compiler yet.
 use @/api/api as offered

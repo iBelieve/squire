@@ -300,6 +300,6 @@ fn Items.pattern(self, pattern: Pattern) {
         .Range { .. } => self.literal(ty: "pattern range", raw: pattern.code()),
         .Str(text) => self.literal(ty: "pattern Str", raw: quoted(text)),
         .Bool(_) => self.literal(ty: "pattern Bool", raw: pattern.code()),
-        .Const(name) => self.name(name.means),
+        .Const(name) => self.literal(ty: "pattern const", raw: name.means),
     }
 }

@@ -283,14 +283,15 @@ pub fn Checker.comptime_called(self, input: Input) -> Result<Nil, Str> {
     Ok(nil)
 }
 
-/// The text with the module of each name in it left out: `geometry/Point` is `Point`.
+/// The text with the module of each name in it left out: `geometry/Point` is `Point`, and so
+/// is a library's, `a:my-shapes/geometry/Point`.
 pub fn without_modules(text: Str) -> Str {
     let kept = StrBuilder.new()
     var word = StrBuilder.new()
     for c in text.chars() {
         if c == '/' {
             word = StrBuilder.new()
-        } else if c.is_ascii_alphanumeric() || c == '_' {
+        } else if c.is_ascii_alphanumeric() || c == '_' || c == ':' || c == '-' {
             word.push_char(c)
         } else {
             kept.push(word.to_str())
