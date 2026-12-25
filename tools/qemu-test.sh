@@ -655,7 +655,7 @@ expected_boot=(
     "[virtio-net] virtio-net driver ready: MAC "
     "[init] started virtio-net (restarts if it traps): console <- kernel, device <- kernel virtio-net"
     "wasm: netstack ("
-    "[init] started netstack (restarts if it traps): clock <- kernel, console <- kernel, entropy <- virtio-rng, link <- virtio-net"
+    "[init] started netstack (restarts if it traps): clock <- kernel, console <- kernel, entropy <- virtio-rng, link <- virtio-net, timer <- kernel"
     "wasm: egress ("
     "[init] started terminal-shell-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng, sockets <- netstack, wall-clock <- kernel"
     "[terminal-shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"

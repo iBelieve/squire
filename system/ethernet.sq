@@ -27,10 +27,9 @@ interface Link {
     /// if there are many, the next call returns the rest.
     fn receive() -> Result<Received, Str>
 
-    /// Wait until `receive` has a frame, up to `timeout_ns` nanoseconds (at
-    /// most 100 ms). `seen` is the `so_far` of the last call of `receive` that
+    /// Wait until `receive` has a frame, however long that takes. `seen` is the `so_far` of the last call of `receive` that
     /// the caller knows of: if there was one after it, this returns at once.
     /// The driver takes other calls meanwhile, more of these too, and a frame
     /// ends them all.
-    async fn arrival(seen: U64, timeout_ns: U64) -> Result<Nil, Str>
+    async fn arrival(seen: U64) -> Result<Nil, Str>
 }
