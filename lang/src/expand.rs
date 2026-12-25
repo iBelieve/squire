@@ -240,6 +240,7 @@ fn ty_code(ty: &TypeExpr) -> String {
             format!("{sync}fn({}){ret}", all(params))
         }
         TypeExpr::Tuple(parts) => format!("({})", all(parts)),
+        TypeExpr::Lent(ty) => format!("lent {}", ty_code(ty)),
     }
 }
 

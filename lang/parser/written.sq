@@ -51,6 +51,7 @@ pub fn Checker.written_type(self, ty: Type) -> Result<Ty, Str> {
             let takes = self.written_types(params)?
             Ok(.Fn { params: takes, ret: match ret { Some(given) => self.written_type(given)?, None => .Nil }, eff })
         }
+        .Lent(one) => Ok(.Lent(self.written_type(one)?)),
         .Named { name, args } => self.named_type(name.means, args),
     }
 }
@@ -159,7 +160,7 @@ fn names_type(ty: Type, name: Str) -> Bool {
     match ty {
         .Named { name: one, args } => one.means == name || args.iter().any(fn(arg) { names_type(arg, name) }),
         .Tuple(parts) => parts.iter().any(fn(part) { names_type(part, name) }),
-        .Fn { .. } => false,
+        .Fn { .. } | .Lent(_) => false,
     }
 }
 
@@ -211,6 +212,7 @@ fn Checker.asked_of(self, param: Str, ty: Type) -> List<Str> {
     var inside: List<Type> = []
     match ty {
         .Tuple(parts) => { inside = list(parts) }
+        .Lent(one) => { inside = [one] }
         .Fn { params, ret, .. } => {
             inside = list(params)
             if let Some(given) = ret {
@@ -269,6 +271,7 @@ pub fn names_iter(ty: Type) -> Bool {
     match ty {
         .Named { name, args } => name.means == "Iter" || args.iter().any(names_iter),
         .Tuple(parts) => parts.iter().any(names_iter),
+        .Lent(one) => names_iter(one),
         .Fn { params, ret, .. } => params.iter().any(names_iter) || names_iter_too(ret),
     }
 }
@@ -363,7 +366,11 @@ fn Checker.untyped(self, def: Function, param: Str, is_first: Bool) -> Result<Ty
 
 fn Checker.signature_ret(self, def: Function) -> Result<Ty, Str> {
     if let Some(ty) = def.ret {
-        return self.written_type(ty)
+        let given = self.written_type(ty)?
+        if let .Lent(inner) = given {
+            self.can_be_lent(inner)?
+        }
+        return Ok(given)
     }
     if def.name is Some(_) && self.function_generics(def).names.len() > 0 {
         return Err("generic functions need a result type: fn f<T>(x: T) -> T")

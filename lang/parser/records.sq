@@ -149,7 +149,7 @@ pub fn Checker.field(self, expr: Expr, base: Expr, field: Str) -> Result<Ty, Str
     let holder = self.expr(base)?
     let ty = self.field_of(holder, field)?
     // A resource made just for this ends as soon as its field is read.
-    if !base.is_place() && self.is_affine(ty) {
+    if !base.is_place() && base.note.lent_from is None && self.is_affine(ty) {
         return Err("the resource in .{field} would end with the one holding it: put that in a variable first")
     }
     if let (None, Some(_), .Named { name, .. }) = (expr.place(), collection(self.resolve(ty)), self.resolve(holder)) {
@@ -201,7 +201,7 @@ pub fn Checker.changeable_field(self, base: Expr, field: Str) -> Result<(Ty, Ty)
     let holder = self.expr(base)?
     let ty = self.field_of(holder, field)?
     // A resource made just for this would never be dropped.
-    if !base.is_place() && self.is_affine(holder) {
+    if (!base.is_place() || base.note.lent_from is Some(_)) && self.is_affine(holder) {
         return Err("the resource whose .{field} changes is made just for this: put it in a variable first")
     }
     let .Named { name, .. } = self.resolve(holder) else { return Err("only a class's var fields can change, not .{field}") }
@@ -234,11 +234,11 @@ pub fn Checker.item_may_change(self, items: Expr, item: Ty) -> Result<Nil, Str> 
     self.list_may_change(items)?
     self.not_walked(items)?
     if self.is_affine(item) {
-        if !items.is_place() {
+        if !items.is_place() || items.note.lent_from is Some(_) {
             return Err("the resources in this list would end with it: put the list in a variable first")
         }
         self.not_global_list(items)?
-        self.not_lent_place(match items.place() { Some(place) => Some(place.under(ITEM)), None => None }, "changed")?
+        self.not_lent_place(match items.place() { Some(place) => Some(place.under(ITEM)), None => None }, item, "changed")?
     }
     Ok(nil)
 }
@@ -282,6 +282,6 @@ pub fn Checker.changeable_place(self, f: Str, place: Expr) -> Result<Ty, Str> {
         }
         _ => return Err(no_place(f)),
     }
-    self.not_lent_place(place.place(), "changed")?
+    self.not_lent_place(place.place(), ty, "changed")?
     Ok(ty)
 }
