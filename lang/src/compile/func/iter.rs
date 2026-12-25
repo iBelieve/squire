@@ -32,6 +32,8 @@ pub(in crate::compile) struct IterCall {
     args: Vec<Binding>,
     /// Whether something else owns its items, which it only lends.
     lends: bool,
+    /// Whether all it asks of its caller is known to be true.
+    right: bool,
     /// What this call uses, and those of the Iters it is given: the loop or
     /// the call that uses it gives that up when it is done.
     passed: Passed,
@@ -59,6 +61,8 @@ struct CalleeDef {
     effs: Rc<[bool]>,
     /// Its parameters' types.
     params: Vec<Ty>,
+    /// Whether all it asks of its caller is known to be true.
+    right: bool,
 }
 
 /// A loop using an Iter: its body runs where the Iter's code yields.
@@ -91,6 +95,7 @@ pub(super) struct Ctx {
     pub(super) effs: Rc<[bool]>,
     pub(super) ret: Ty,
     pub(super) inline: Option<Inline>,
+    pub(super) right: Option<Rc<FnDef>>,
 }
 
 /// Where `return` goes in a function compiled into its caller: the label
@@ -128,6 +133,7 @@ impl FnGen {
             effs: std::mem::replace(&mut self.effs, ctx.effs),
             ret: std::mem::replace(&mut self.ret, ctx.ret),
             inline: std::mem::replace(&mut self.inline, ctx.inline),
+            right: std::mem::replace(&mut self.right, ctx.right),
         }
     }
 
@@ -168,6 +174,7 @@ impl FnGen {
             subst,
             effs,
             params,
+            right,
         } = self.callee(c, e, name)?;
         let mut all: Vec<&At<Expr>> = receiver.into_iter().collect();
         all.extend(args);
@@ -184,6 +191,7 @@ impl FnGen {
             effs,
             args,
             lends,
+            right,
             passed,
         }))
     }
@@ -207,6 +215,7 @@ impl FnGen {
         let subst: Rc<[Ty]> = c.type_args(name, &callee_ty).into();
         let effs: Rc<[bool]> = c.effect_args(name, &callee_ty).into();
         Ok(CalleeDef {
+            right: c.proofs.is_right(&e.node, &def),
             def,
             subst,
             effs,
@@ -354,6 +363,7 @@ impl FnGen {
                 result: Some(result),
                 frames: self.frames.len(),
             }),
+            right: None,
         });
         let generated = self.block(c, &f.def.body);
         if generated.is_ok() {
@@ -449,6 +459,7 @@ impl FnGen {
             effs: call.effs.clone(),
             ret: Ty::Nil,
             inline: Some(inline),
+            right: call.right.then(|| def.clone()),
         });
         self.expansions.push(Expansion {
             consumer: consumer.clone(),
@@ -597,6 +608,7 @@ impl FnGen {
             mut subst,
             effs,
             params,
+            right,
         } = self.callee(c, e, name)?;
         let mut all: Vec<&At<Expr>> = receiver.into_iter().collect();
         all.extend(args);
@@ -631,6 +643,7 @@ impl FnGen {
                 result: Some(result),
                 frames: self.frames.len(),
             }),
+            right: right.then(|| def.clone()),
         });
         let memo = self.begin_inlined();
         let generated = match Self::keeps(c, &def) {
@@ -710,6 +723,7 @@ impl FnGen {
             effs: Rc::new([]),
             args: vec![bytes, n.clone()],
             lends: false,
+            right: call.right,
             passed: Passed::default(),
         };
         Some((chunks, source.to.unwrap_or(source.item)))

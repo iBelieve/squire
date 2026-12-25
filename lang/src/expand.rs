@@ -325,7 +325,7 @@ fn operand(e: &Expr, depth: usize) -> String {
 /// `-`, which the parser keeps as one.
 fn base(e: &Expr, depth: usize) -> String {
     match e {
-        Expr::Unary(..) | Expr::Await(..) => format!("({})", expr(e, depth)),
+        Expr::Unary(..) | Expr::Await(..) | Expr::Start(..) => format!("({})", expr(e, depth)),
         Expr::Int(n, _) if *n < 0 => format!("({})", expr(e, depth)),
         Expr::Float(x) if x.is_sign_negative() || !x.is_finite() => format!("({})", expr(e, depth)),
         _ => operand(e, depth),
@@ -373,15 +373,57 @@ fn list(items: &[crate::ast::At<Expr>], depth: usize) -> String {
 }
 
 fn args(a: &crate::ast::Args, depth: usize) -> String {
+    args_of_task(a, &[], depth)
+}
+
+/// Those of a call that a task makes, with what it keeps for them as the
+/// values that `start` was given ([`given`]).
+fn args_of_task(a: &crate::ast::Args, kept: &[(&str, &Expr)], depth: usize) -> String {
     a.given
         .iter()
         .zip(a.names.iter().chain(std::iter::repeat(&None)))
         .map(|(value, name)| match name {
-            Some(name) => format!("{}: {}", name.node, expr(&value.node, depth)),
-            None => expr(&value.node, depth),
+            Some(name) => format!("{}: {}", name.node, expr(given(&value.node, kept), depth)),
+            None => expr(given(&value.node, kept), depth),
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// `e`, or the value that `start` was given for it, if it is a parameter of
+/// the function that the parser made of a started call (`parser/start.sq`).
+fn given<'a>(e: &'a Expr, kept: &[(&str, &'a Expr)]) -> &'a Expr {
+    match e {
+        Expr::Var(name) => kept
+            .iter()
+            .find(|(n, _)| *n == &**name)
+            .map_or(e, |(_, value)| value),
+        _ => e,
+    }
+}
+
+/// `start f(x)`, whose call the parser made one of a function literal.
+fn start(call: &Expr, depth: usize) -> Option<String> {
+    let Expr::Call(made, passed, _) = call else {
+        return None;
+    };
+    let Expr::Fn(def) = &made.node else { return None };
+    let Some(StmtKind::Expr(body)) = def.body.stmts.last().map(|stmt| &stmt.kind) else {
+        return None;
+    };
+    let Expr::Await(call) = &body.node else {
+        return None;
+    };
+    let names = def.params.iter().map(|param| &*param.name);
+    let kept: Vec<(&str, &Expr)> = names.zip(passed.given.iter().map(|value| &value.node)).collect();
+    let on = |e| base(given(e, &kept), depth);
+    Some(match &call.node {
+        Expr::Call(f, a, _) => format!("start {}({})", on(&f.node), args_of_task(a, &kept, depth)),
+        Expr::Method(of, name, a, _) => {
+            format!("start {}.{name}({})", on(&of.node), args_of_task(a, &kept, depth))
+        }
+        _ => return None,
+    })
 }
 
 /// An expression as code, `depth` in.
@@ -403,6 +445,7 @@ pub fn expr(e: &Expr, depth: usize) -> String {
         Expr::Unary(UnOp::Neg, x) => format!("-{}", on(&x.node)),
         Expr::Unary(UnOp::Not, x) => format!("!{}", on(&x.node)),
         Expr::Await(x) => format!("await {}", on(&x.node)),
+        Expr::Start(call) => start(&call.node, depth).unwrap_or_else(|| e2(&call.node)),
         Expr::Binary(o, a, b) => format!("{} {o} {}", op(&a.node), op(&b.node)),
         Expr::And(a, b) => format!("{} && {}", op(&a.node), op(&b.node)),
         Expr::Or(a, b) => format!("{} || {}", op(&a.node), op(&b.node)),
@@ -683,6 +726,8 @@ fn all<comptime T>(value: T, shape: Shape, items: List<Int>) -> Result<Str, Str>
     if let Some(n) = nothing and n > 1 and let (d, e) = (n, n) and (d > 2 || e > 3) { print(d) } else if a > 1 { print(a) } else { print(0) }
     let p = P { x: 1, y: size }
     let q = P { x: 2, ..p }
+    let (point, length) = (start p_of(x: first + 1), start items.len())
+    print(point.is_done(), length.is_done())
     print(q.x, c, y, nothing, [1, 2].len(), "a" + "b", int(size) % 2, i)
     Ok(out.to_str())
 }

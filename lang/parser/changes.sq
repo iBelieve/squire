@@ -148,7 +148,7 @@ pub fn Checker.lets_are_set(self, input: Input) -> Result<Nil, Str> {
 }
 
 /// What a call through a trait, or `==`, may run: the methods of each impl, by its tag.
-fn Checker.run_by_impls(self) -> Map<Str, List<Str>> {
+pub fn Checker.run_by_impls(self) -> Map<Str, List<Str>> {
     var run: Map<Str, List<Str>> = Map()
     for ((of, key), _) in self.known.impls.iter() {
         let methods = match self.known.traits.get(of) { Some(info) => info.methods, None => [] }

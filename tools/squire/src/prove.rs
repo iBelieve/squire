@@ -3,7 +3,8 @@
 //!
 //! It prints a line for each contract, record or object whose rules are
 //! checked: `proved` if compiled code leaves the check out, `checked` if it
-//! is made as the program runs, and `not called` for what a function that
+//! is made as the program runs, `in part` if it is made for some of the calls
+//! only, and `not called` for what a function that
 //! nothing calls asks of its caller, as in a library on its own. Code that
 //! only tests use is left out, as when the program is built. Only the
 //! file's or package's own are listed, not those of the libraries it uses.
@@ -57,14 +58,19 @@ fn prove_file(file: &str, options: &Options) -> Result<(), String> {
     };
     let (mut proved, mut all) = (0, 0);
     for shown in proofs.all().iter().filter(|shown| source.is_own(shown.at.line)) {
+        let mut what = shown.what.clone();
         let outcome = match shown.outcome {
             Outcome::Proved => "proved",
             Outcome::Checked => "checked",
+            Outcome::InPart(right, all) => {
+                what = format!("{what} ({right} of {all} calls)");
+                "in part"
+            }
             Outcome::NotCalled => "not called",
         };
         all += usize::from(shown.outcome != Outcome::NotCalled);
         proved += usize::from(shown.outcome == Outcome::Proved);
-        show(shown.at, &shown.what, outcome);
+        show(shown.at, &what, outcome);
     }
     let mut counts = vec![format!("{proved} of {all} contracts")];
     for (index, what, kind) in [

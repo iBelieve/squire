@@ -20,6 +20,7 @@ test "types are sent as numbers" {
         (.Bytes, [6]),
         (.Range, [7]),
         (.Writer, [8]),
+        (.Started, [19]),
         (.List(.Bool), [9, 1]),
         (.Iter { item: big, eff: .Suspends }, [10, 2, 7, 0]),
         (.Tuple([.Str, .Nil]), [11, 2, 5, 0]),
@@ -30,7 +31,7 @@ test "types are sent as numbers" {
         (.Param(1), [15, 1]),
         (.U8x16, [16]),
         (.Mask16, [17]),
-        (.Secret(.Bytes), [19, 6]),
+        (.Secret(.Bytes), [20, 6]),
     ]
     for (ty, numbers) in cases {
         assert_eq(sent(fn(writer) { writer.known_type(ty) }).0, numbers)

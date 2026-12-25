@@ -6,7 +6,7 @@
 //! (`compile::tests`).
 
 use crate::compile::builtins as compiled;
-use crate::compile::stream;
+use crate::compile::{started, stream};
 use crate::interp::{Interp, range_len};
 use crate::types::Width;
 use crate::value::{Floats, Held, Value, by_name, compare, copied, float_plain, graft, hash, quote, sorted};
@@ -771,6 +771,46 @@ pub const BUILTINS: &[Builtin] = &[
         doc: "__stop(w)           end the writer w at the yield where it waits",
         // The interpreter runs it (`interp::Interp::call_builtin`).
         run: |_, _| Err("runs only in a Stream".into()),
+    },
+    Builtin {
+        name: "__done",
+        walks: false,
+        method: false,
+        effect: Does::Nothing,
+        compile: started::done,
+        doc: "__done(t) -> Bool   whether the work t that start started is done",
+        // The interpreter's scheduler knows (`interp::Interp::of_work`).
+        run: |_, _| Err("runs only in a Task".into()),
+    },
+    Builtin {
+        name: "__result",
+        walks: false,
+        method: false,
+        effect: Does::Nothing,
+        compile: started::result,
+        doc: "__result(t) -> T    what the work t, which is done, gave",
+        // The interpreter's scheduler has it (`interp::Interp::of_work`).
+        run: |_, _| Err("runs only in a Task".into()),
+    },
+    Builtin {
+        name: "__end",
+        walks: false,
+        method: false,
+        effect: Does::Runs,
+        compile: started::end,
+        doc: "__end(t)            ask the work t to stop where it waits",
+        // The interpreter's scheduler does it (`interp::Interp::of_work`).
+        run: |_, _| Err("runs only in a Task".into()),
+    },
+    Builtin {
+        name: "__finish",
+        walks: false,
+        method: false,
+        effect: Does::Runs,
+        compile: started::finish,
+        doc: "__finish(starts)    the running task does not stop from __finish(true) until __finish(false), and whether it is to stop where it waits next",
+        // The interpreter's scheduler does it (`interp::Interp::finish_first`).
+        run: |_, _| Err("runs only in a Lock".into()),
     },
     Builtin {
         name: "u8",

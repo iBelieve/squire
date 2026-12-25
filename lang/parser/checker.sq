@@ -132,6 +132,8 @@ pub class Checker {
     /// The input's `await`s, and which of them the code being checked is under,
     /// innermost last.
     var awaits: List<Pos>,
+    /// Where a `start` is: the call after it needs no `await`, whether it can suspend or not.
+    var starts: Set<Pos>,
     var under: List<Int>,
     /// This input's trait methods: none can suspend by itself.
     var trait_methods: List<Str>,
@@ -296,6 +298,7 @@ pub fn Checker.new() -> Checker {
         removed: Set(),
         sites: [],
         awaits: [],
+        starts: Set(),
         under: [],
         trait_methods: [],
         todos: [],
@@ -608,7 +611,7 @@ pub fn Checker.check_awaits(self) -> Result<Nil, Str> {
         }
     }
     for (i, at) in self.awaits.iter().enumerate() {
-        if !used.contains(i) {
+        if !used.contains(i) && !self.starts.contains(at) {
             wrong.push((at, "nothing after this `await` can suspend: remove the `await`"))
         }
     }

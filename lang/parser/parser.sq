@@ -42,7 +42,7 @@
 // cmp      = range [("==" | "!=" | "===" | "!==" | "<" | "<=" | ">" | ">=") range | "is" pattern]
 //                                                    (`is` is a name anywhere else)
 // range    = sum [(".." | "..=") sum];  sum = product {("+" | "-") product}
-// product  = unary {("*" | "/" | "%") unary};  unary = ("-" | "!") unary | "available" NAME | postfix
+// product  = unary {("*" | "/" | "%") unary};  unary = ("-" | "!") unary | "available" NAME | "start" postfix | postfix
 // postfix  = primary {"(" args ")" | "[" expr "]" (a range: a slice) | "." NAME ["(" args ")"] | "." INT | "?"}
 // primary  = INT | FLOAT | STRING | "true" | "false" | "nil" | NAME
 //          | "(" expr ")" | "(" expr "," expr {"," expr} ")" | "[" [expr {"," expr}] "]" | block
@@ -106,6 +106,7 @@ use @/tree/{Maker, Mention, Method, Name, Named, Needed, Op, Package, Param, Par
 use @/tree/{Type, TypeBody, TypeDef, Used}
 use @/notes/FunctionNote
 use @/numbers/whole
+use @/start/started_call
 
 let COMPTIME_IN_METHOD = "only a function that is no method takes a comptime type parameter"
 
@@ -2476,6 +2477,7 @@ fn Parser.unary(self) -> Result<Expr, SyntaxError> {
             }
             _ => return self.postfix(),
         },
+        .Name("start") if self.starts_call() => return self.started(),
         _ => return self.postfix(),
     }
     self.at += 1
@@ -2490,6 +2492,25 @@ fn Parser.unary(self) -> Result<Expr, SyntaxError> {
         _ => .Await(operand),
     }
     Ok(Expr.of(at, kind))
+}
+
+/// Whether the word `start` here starts a call as a task: one is after it. It is a name
+/// anywhere else.
+fn Parser.starts_call(self) -> Bool { match self.ahead(1) { .Name(name) => name != "is", .Await => true, _ => false } }
+
+/// `start f(x)`: a call of a function that makes the call, with what the task keeps for it.
+fn Parser.started(self) -> Result<Expr, SyntaxError> {
+    let at = self.pos()
+    self.at += 1
+    if self.is(.Await) {
+        return Err(self.wrong("start does not wait for the call, so leave out await: start f(x)"))
+    }
+    let first = self.pos()
+    let call = self.postfix()?
+    match started_call(at, call) {
+        Some(made) => Ok(Expr.of(at, .Start(made))),
+        None => Err(wrong_at(first, "start takes a call, like start f(x)")),
+    }
 }
 
 /// A list's items, up to its `]`, which this takes.
@@ -2895,8 +2916,8 @@ fn Condition.inside(self, at: Pos, then: Then, leave: Option<StmtKind>, is_last:
         let names = pattern.texts().len()
         let named: Option<StmtKind> = match pattern {
             .Bind(name) => Some(.Let { name, ty: None, value, mutable: false }),
-            _ if names > 0 && pattern.only_unpacks() => Some(.Unpack { pattern, value }),
-            _ if pattern.only_unpacks() => Some(.Let { name: Name.of("_"), ty: None, value, mutable: false }),
+            _ if names > 0 && pattern.is_plain() => Some(.Unpack { pattern, value }),
+            _ if pattern.is_plain() => Some(.Let { name: Name.of("_"), ty: None, value, mutable: false }),
             _ => None,
         }
         if let Some(kind) = named {
@@ -2904,6 +2925,16 @@ fn Condition.inside(self, at: Pos, then: Then, leave: Option<StmtKind>, is_last:
         }
     }
     self.runs(at, then, leave.map(fn(kind) { Expr.of(at, .Block([stmt_of(at, kind)])) }))
+}
+
+/// Whether it fits every value, by how it is written: names and `_` only, but for a case's.
+fn Pattern.is_plain(self) -> Bool {
+    match self {
+        .Any | .Bind(_) => true,
+        .Tuple(parts) => parts.iter().all(Pattern.is_plain),
+        .Fields { maker: .Record(_), fields, .. } => fields.iter().all(fn(f) { f.pattern.is_plain() }),
+        _ => false,
+    }
 }
 
 fn stmt_of(at: Pos, kind: StmtKind) -> Stmt { Stmt { at, end: at.line, public: false, kind } }

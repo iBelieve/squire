@@ -102,6 +102,7 @@ fn Checker.not_data(self, ty: Ty, seen: DataSeen) -> Option<Str> {
         .Iter { .. } => return Some("an Iter: make it a list with .to_list()"),
         .Writer => return Some("a stream's writer"),
         .Secret(_) => return Some("a secret, which anyone could read in the program"),
+        .Started => return Some("a task"),
         .Fn { .. } => return Some("a function"),
         .Named { name: named, args: given } => (named, given),
         _ => return Some("a type it does not say ({self.shown(resolved)})"),

@@ -640,6 +640,7 @@ fn Copier.expr_kind(self, at: Pos, kind: ExprKind) -> ExprKind {
         .Not(e) => .Not(self.expr(e)),
         .Negative(e) => .Negative(self.expr(e)),
         .Await(e) => .Await(self.expr(e)),
+        .Start(e) => .Start(self.expr(e)),
         .Try(e) => .Try(self.expr(e)),
         .Available(needed) => .Available(Needed { at: needed.at, name: fresh(needed.name) }),
         .Binary { op, left, right } => .Binary { op, left: self.expr(left), right: self.expr(right) },

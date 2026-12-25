@@ -68,6 +68,10 @@ let BUILTINS = [
     Builtin { name: "__item", is_method: false, usage: "__item(w)", rule: .By(writer_item) },
     Builtin { name: "__outcome", is_method: false, usage: "__outcome(w)", rule: .By(writer_outcome) },
     Builtin { name: "__stop", is_method: false, usage: "__stop(w)", rule: .By(writer_stops) },
+    Builtin { name: "__done", is_method: false, usage: "__done(t)", rule: .By(task_done) },
+    Builtin { name: "__result", is_method: false, usage: "__result(t)", rule: .By(task_result) },
+    Builtin { name: "__end", is_method: false, usage: "__end(t)", rule: .By(task_ends) },
+    Builtin { name: "__finish", is_method: false, usage: "__finish(is_start)", rule: .By(finishes) },
     Builtin { name: "u8", is_method: false, usage: "u8(x)", rule: .Converts(.U8) },
     Builtin { name: "u16", is_method: false, usage: "u16(x)", rule: .Converts(.U16) },
     Builtin { name: "u32", is_method: false, usage: "u32(x)", rule: .Converts(.U32) },
@@ -156,7 +160,7 @@ pub fn Builtin.does(self) -> Does {
     match self.name {
         "push" | "insert" | "push_str" | "push_bytes" | "pop" | "pop_first" | "__graft" | "set_be" | "set_le" | "set_bytes" => .Changes,
         "at_once" => .Runs,
-        "print" | "yield_now" | "__look" | "__written" | "__stop" => .More,
+        "print" | "yield_now" | "__look" | "__written" | "__stop" | "__end" | "__finish" => .More,
         _ => .Nothing,
     }
 }
@@ -422,6 +426,39 @@ fn writer_outcome(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
 fn writer_stops(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
     of_writer(checker, args)?
     Ok(.Nil)
+}
+
+/// The prelude's Task is made of these: they take what `start` started.
+fn of_started(checker: Checker, args: List<Ty>) -> Result<Nil, Str> {
+    if !checker.in_prelude {
+        return Err("only the prelude's Task uses this")
+    }
+    arity(args, 1)?
+    checker.want(found: args[0], expected: .Started, "the task")
+}
+
+fn task_done(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
+    of_started(checker, args)?
+    Ok(.Bool)
+}
+
+fn task_result(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
+    of_started(checker, args)?
+    Ok(checker.unknowns.fresh())
+}
+
+fn task_ends(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
+    of_started(checker, args)?
+    Ok(.Nil)
+}
+
+fn finishes(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
+    if !checker.in_prelude {
+        return Err("only the prelude's Lock uses this")
+    }
+    arity(args, 1)?
+    checker.want(found: args[0], expected: .Bool, "whether that starts")?
+    Ok(.Bool)
 }
 
 fn to_char(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
