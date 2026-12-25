@@ -12,31 +12,31 @@ pub enum Padding {
     Pss
 }
 
-// How many bits a key may have: smaller ones are weak, and bigger ones take
-// long to check (a way to keep a program busy).
-const LEAST_BITS = 2048
-const MOST_BITS = 8192
+// How many bytes a key may have, all bits of the least ones used: smaller ones
+// are weak, and bigger ones take long to check (a way to keep a program busy).
+const LEAST = 256
+const MOST = 1024
 
 /// The most bytes of a key's power, for the same reason. All in use have 3.
 const MOST_POWER = 4
 
-record Key { modulus: Modulus, power: Bytes }
+/// The bytes of a key's numbers.
+record Key { modulus: Bytes, power: Bytes }
 
 /// The key in `der`, as PKCS #1 has it. None if it is badly encoded, or a kind
 /// that is not taken here.
 fn Key.parse(der: Bytes) -> Option<Key> {
     let both = Reader(der)
     let numbers = Reader(both.take(SEQUENCE)?)
-    let number = odd_number(numbers.take(INTEGER)?)?
+    let modulus = odd_number(numbers.take(INTEGER)?)?
     let power = odd_number(numbers.take(INTEGER)?)?
     if !both.is_done() || !numbers.is_done() || power.len() > MOST_POWER || power == bytes([1]) {
         return None
     }
-    if number.len() < LEAST_BITS / 8 || number.len() > MOST_BITS / 8 {
+    if modulus.len() < LEAST || modulus.len() > MOST || (modulus.len() == LEAST && modulus[0] < 0x80) {
         return None
     }
-    let modulus = Modulus(number)
-    if modulus.bits < LEAST_BITS { None } else { Some(Key { modulus, power }) }
+    Some(Key { modulus, power })
 }
 
 /// The bytes of the number with the contents `data`, if it is odd and more than
@@ -50,21 +50,22 @@ fn odd_number(data: Bytes) -> Option<Bytes> {
 /// which is in DER (PKCS #1) and has 2,048 to 8,192 bits.
 pub fn rsa_verify(padding: Padding, digest: Digest, public: Bytes, message: Bytes, signature: Bytes) -> Bool {
     let Some(key) = Key.parse(public) else { return false }
-    if signature.len() != key.modulus.size() {
+    if signature.len() != key.modulus.len() {
         return false
     }
-    let Some(number) = key.modulus.read(signature) else { return false }
+    let modulus = Modulus(key.modulus)
+    let Some(number) = modulus.read(signature) else { return false }
     let padded = number.power(key.power).to_bytes()
     let hashed = digest.of(message)
     match padding {
         .Pkcs1 => padded == pkcs1(digest, hashed, size: padded.len()),
-        .Pss => is_pss(digest, hashed, padded, key.modulus.bits - 1),
+        .Pss => is_pss(digest, hashed, padded, modulus.bits - 1),
     }
 }
 
 /// `hashed` as PKCS #1 v1.5 makes it `size` bytes long.
 fn pkcs1(digest: Digest, hashed: Bytes, size: Int) -> Bytes
-    requires size >= LEAST_BITS / 8
+    requires size >= LEAST && hashed.len() == digest.size()
 {
     // SHA-2 is 2.16.840.1.101.3.4.2.N.
     let number = match digest {

@@ -1,5 +1,5 @@
 // Which names count for which hosts, and what constraints say about them.
-use @/der/encoded
+use der/encoded
 
 test "a certificate is for the names in it" {
     let names = [Name.Dns("a.test"), .Dns("*.b.test"), .Dns("*.test"), .Address(bytes([10, 0, 0, 1])), .Other(0x81)]

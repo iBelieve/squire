@@ -3,7 +3,8 @@
 use @/crypto/{Cipher, Group}
 use @/wire/{Fault, HANDSHAKE_FAILURE, PROTOCOL_VERSION, Reader, extension, extensions_in, illegal, malformed, number, only_kinds, vector}
 use dns/Host
-use x509/{Hash, Scheme, Signing}
+use crypto/Digest
+use x509/{Scheme, Signing}
 
 // The kinds of handshake messages.
 pub const CLIENT_HELLO = 1
@@ -29,7 +30,7 @@ pub const ASKS_AGAIN = bytes([
 
 /// The ways to sign that a server may use, best first. PKCS #1 is for its
 /// certificates only.
-const SIGNINGS: List<(Int, Scheme, Hash)> = [
+const SIGNINGS: List<(Int, Scheme, Digest)> = [
     (0x0403, .EcdsaP256, .Sha256),
     (0x0503, .EcdsaP384, .Sha384),
     (0x0807, .Ed25519, .Sha512),
@@ -44,7 +45,7 @@ const SIGNINGS: List<(Int, Scheme, Hash)> = [
 /// How a handshake is signed that says `code`. None if a server may not.
 pub fn signing_for(code: Int) -> Option<Signing> {
     let found = SIGNINGS.iter().find(fn(one) { one.0 == code })?
-    if found.1 is .RsaPkcs1 { None } else { Some(Signing { scheme: found.1, hash: found.2 }) }
+    if found.1 is .RsaPkcs1 { None } else { Some(Signing { scheme: found.1, digest: found.2 }) }
 }
 
 /// A handshake message.

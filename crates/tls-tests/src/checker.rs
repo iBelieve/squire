@@ -1,6 +1,6 @@
 //! The program that checks certificates (`program/main.sq`).
 
-use crate::{compiled, host};
+use crate::compiled;
 use std::sync::OnceLock;
 use wasmtime::component::{Accessor, Component, HasSelf, Linker};
 use wasmtime::{Engine, Store};
@@ -11,12 +11,10 @@ mod bindings {
             package squire:tls-tests;
             world checker {
                 import squire:console/console@0.1.0;
-                import squire:certificates/signatures@0.1.0;
-                import squire:certificates/roots@0.1.0;
                 export run: async func(args: list<string>) -> result<_, string>;
             }
         ",
-        path: ["../../wit/console.wit", "../../wit/gen/squire-certificates.wit"],
+        path: "../../wit/console.wit",
         world: "squire:tls-tests/checker",
         exports: { default: async },
     });
@@ -27,7 +25,11 @@ struct Host {
     lines: Vec<String>,
 }
 
-host!(Host, bindings);
+impl bindings::squire::console::console::Host for Host {
+    fn print(&mut self, line: String) {
+        self.lines.push(line);
+    }
+}
 
 /// The program, running.
 pub struct Checker {

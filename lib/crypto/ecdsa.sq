@@ -1,164 +1,40 @@
-// ECDSA (FIPS 186-5): checking signatures, on the curves P-256 and P-384 of
-// NIST's SP 800-186. Nothing here is secret, so unlike in p256.sq the time it
-// takes may show the numbers.
+// ECDSA (FIPS 186-5): checking signatures. Nothing here is secret.
+use @/hex/unhex
 use @/hmac/Digest
 use @/modulus/{Modulus, Number}
+use @/p256/p256_combined
+use @/p384/p384_combined
 use der/{INTEGER, Reader, SEQUENCE, is_number}
 
 pub enum Curve { P256, P384 }
 
-/// A curve y^2 = x^3 - 3 x + b.
-record Shape {
-    /// What x and y are modulo.
-    field: Modulus
-    /// How many points there are: what else is modulo that.
-    count: Modulus
-    b: Number
-    /// The first 16 multiples of the point that all public keys are multiples
-    /// of, from 0 times it.
-    base: List<Point>
-}
-
-/// A point of a curve: x/z^2 and y/z^3. With 0 for z, it is the point at
-/// infinity, the 0 of points.
-record Point {
-    x: Number
-    y: Number
-    z: Number
-}
-
-const P256 = Shape(
-    prime: "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
-    count: "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
-    b: "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b",
-    x: "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
-    y: "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
-)
-const P384 = Shape(
-    prime: "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
-    count: "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973",
-    b: "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef",
-    x: "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
-    y: "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f",
-)
-
-/// The one with these numbers, in hexadecimal.
-fn Shape.new(prime: Str, count: Str, b: Str, x: Str, y: Str) -> Shape {
-    let digit = fn(c: U8) { if c <= '9' { c - '0' } else { c - 'a' + 10 } }
-    let read = fn(text: Str) {
-        bytes(bytes(text).chunks(2).map(fn(two) { digit(two[0]) << 4 | digit(two[1]) }).to_list())
-    }
-    let field = Modulus(read(prime))
-    let bare = Shape { field, count: Modulus(read(count)), b: field.rest(read(b)), base: [] }
-    let point = bare.point(read(x) + read(y)).expect("a point")
-    Shape { base: point.multiples(), ..bare }
-}
-
-/// The point with this x and y, if there is one.
-fn Shape.point(self, both: Bytes) -> Option<Point>
-    requires both.len() == 2 * self.field.size()
-{
-    let size = self.field.size()
-    let x = self.field.read(both[0..size])?
-    let y = self.field.read(both[size..both.len()])?
-    let right = x.times(x.times(x).less(self.field.small(3))).plus(self.b)
-    if y.times(y).is_same(right) { Some(Point { x, y, z: self.field.small(1) }) } else { None }
-}
-
-/// The first 16 multiples of the point, from 0 times it.
-fn Point.multiples(self) -> List<Point>
-    ensures result.len() == 16
-{
-    var found = [Point { z: self.z.less(self.z), ..self }, self]
-    for i in 1..15 {
-        found.push(found[i].plus(self))
-    }
-    found
-}
-
-fn Number.twice(self) -> Number { self.plus(self) }
-
-/// The point added to itself.
-fn Point.twice(self) -> Point {
-    let zz = self.z.times(self.z)
-    let yy = self.y.times(self.y)
-    let middle = self.x.times(yy).twice().twice()
-    let part = self.x.less(zz).times(self.x.plus(zz))
-    let slope = part.twice().plus(part)
-    let x = slope.times(slope).less(middle.twice())
-    let y = slope.times(middle.less(x)).less(yy.times(yy).twice().twice().twice())
-    Point { x, y, z: self.y.times(self.z).twice() }
-}
-
-/// The sum of two points, whichever they are.
-fn Point.plus(self, other: Point) -> Point {
-    if self.z.is_zero() { return other }
-    if other.z.is_zero() { return self }
-    let zz = self.z.times(self.z)
-    let other_zz = other.z.times(other.z)
-    // Both as if they had the same z.
-    let from_x = self.x.times(other_zz)
-    let from_y = self.y.times(other.z.times(other_zz))
-    let across = other.x.times(zz).less(from_x)
-    let up = other.y.times(self.z.times(zz)).less(from_y)
-    // With only `across` 0, one is the other's opposite, and z comes out as 0.
-    if across.is_zero() && up.is_zero() { return self.twice() }
-    let square = across.times(across)
-    let cube = across.times(square)
-    let middle = from_x.times(square)
-    let x = up.times(up).less(cube).less(middle.twice())
-    let y = up.times(middle.less(x)).less(from_y.times(cube))
-    Point { x, y, z: across.times(self.z.times(other.z)) }
-}
-
-/// The base as often as `first` says and `point` as often as `second` does,
-/// together.
-fn Shape.combined(self, first: Number, point: Point, second: Number) -> Point {
-    let multiples = point.multiples()
-    let base_times = first.to_bytes()
-    let point_times = second.to_bytes()
-    var sum = self.base[0]
-    // For 4 bits of both at a time.
-    for i in 0..2 * base_times.len() {
-        for _ in 0..4 { sum = sum.twice() }
-        let shift = 4 * (1 - i % 2)
-        sum = sum.plus(self.base[int(base_times[i / 2] >> shift & 15)])
-        sum = sum.plus(multiples[int(point_times[i / 2] >> shift & 15)])
-    }
-    sum
-}
+// How many points a curve has, which is a prime. The numbers of a signature
+// count modulo this.
+const P256_COUNT = Modulus(unhex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"))
+const P384_COUNT = Modulus(unhex("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"))
 
 /// Whether `signature` is one of `message`, by the holder of the key `public`.
 /// The key is a point as SEC 1 has it, not compressed, and the signature is in
 /// DER.
 pub fn ecdsa_verify(curve: Curve, digest: Digest, public: Bytes, message: Bytes, signature: Bytes) -> Bool {
-    let shape = if curve is .P256 { P256 } else { P384 }
-    is_signed(shape, public, hash: digest.of(message), signature) == Some(true)
+    let count = if curve is .P256 { P256_COUNT } else { P384_COUNT }
+    let Some((r, s)) = numbers_in(signature, count) else { return false }
+    let hashed = digest.of(message)
+    let part = s.inverse()
+    let times = count.rest(hashed[0..min(hashed.len(), count.size())]).times(part).to_bytes()
+    let public_times = r.times(part).to_bytes()
+    let x = if curve is .P256 { p256_combined(times, public, public_times) } else { p384_combined(times, public, public_times) }
+    // The point at infinity is not right either: r is not 0.
+    x.map(fn(found) { count.rest(found).is_same(r) }) == Some(true)
 }
 
-/// None if the key or the signature is not one.
-fn is_signed(shape: Shape, public: Bytes, hash: Bytes, signature: Bytes) -> Option<Bool> {
-    let Shape { field, count, .. } = shape
-    if public.len() != 1 + 2 * field.size() || public[0] != 4 {
-        return None
-    }
-    let point = shape.point(public[1..public.len()])?
+/// The two numbers of a signature.
+fn numbers_in(signature: Bytes, count: Modulus) -> Option<(Number, Number)> {
     let both = Reader(signature)
     let numbers = Reader(both.take(SEQUENCE)?)
     let r = number_in(numbers, count)?
     let s = number_in(numbers, count)?
-    if !both.is_done() || !numbers.is_done() {
-        return None
-    }
-    let part = s.inverse()
-    let start = count.rest(hash[0..min(hash.len(), count.size())])
-    let made = shape.combined(start.times(part), point, r.times(part))
-    if made.z.is_zero() {
-        return None
-    }
-    // Its x is x/z^2.
-    let x = made.x.times(made.z.times(made.z).inverse())
-    Some(count.rest(x.to_bytes()).is_same(r))
+    if both.is_done() && numbers.is_done() { Some((r, s)) } else { None }
 }
 
 /// The next number, which has to be from 1 to less than `count`.

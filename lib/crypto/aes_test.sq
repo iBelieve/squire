@@ -1,5 +1,5 @@
 // Tests of aes.sq.
-use @/hex_test/unhex
+use @/hex/unhex
 
 /// A block encrypted with a key, both in hexadecimal.
 fn example(key: Str, block: Str) -> Str {

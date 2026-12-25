@@ -75,6 +75,17 @@ fn p256() {
     });
 }
 
+/// The fields are the public key, the message and the signature. The
+/// `acceptable` ones have keys that nobody makes who follows the standard, which
+/// says nothing of them.
+#[test]
+fn ed25519() {
+    let vectors = include_str!("../vectors/ed25519.txt");
+    check("ed25519", vectors, |verdict, _, answer| {
+        verdict == "acceptable" || answer == (verdict == "valid").to_string()
+    });
+}
+
 /// The fields are the key, the data and the start of the hash.
 #[test]
 fn hmac() {
@@ -178,6 +189,7 @@ fn speed() {
         ("aes-gcm", "ms for 1 MiB in 64 messages"),
         ("x25519", "ms for 64 public keys and shared secrets"),
         ("p256", "ms for 64 public keys and shared secrets"),
+        ("ed25519", "ms for 64 public keys, signatures and checks"),
     ] {
         println!("{name}: {:.2} {what}", best_time(&["speed", name, "64"]));
     }

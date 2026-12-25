@@ -145,8 +145,6 @@ fn is_less(parts: List<Int>, than: List<Int>) -> Bool
     false
 }
 
-pub fn Number.is_zero(self) -> Bool { self.parts.iter().all(fn(part) { part == 0 }) }
-
 /// Whether two numbers modulo the same are the same.
 pub fn Number.is_same(self, other: Number) -> Bool { self.parts == other.parts }
 

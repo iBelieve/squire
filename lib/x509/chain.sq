@@ -13,7 +13,7 @@ pub record Root {
     constraints: Option<Constraints>
 }
 
-/// What the program brings: a library reaches neither.
+/// Whom to believe.
 pub record Trust {
     /// The roots with this name.
     roots: fn(Bytes) -> List<Root>

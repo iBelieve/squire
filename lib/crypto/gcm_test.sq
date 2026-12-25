@@ -1,5 +1,5 @@
 // Tests of gcm.sq.
-use @/hex_test/unhex
+use @/hex/unhex
 
 // One of the examples of Wycheproof; crates/crypto-tests has the others.
 test "a message, sealed and opened" {

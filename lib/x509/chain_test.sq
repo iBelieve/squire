@@ -1,6 +1,6 @@
 // Chains of made-up certificates, most of them wrong.
 use @/certificate/{ALTERNATIVE_NAMES, BASIC, KEY_USE, NAME_CONSTRAINTS, PURPOSES}
-use @/der/{SEQUENCE, encoded}
+use der/{SEQUENCE, encoded}
 use @/maker/{Draft, time, toy_trust}
 
 const NOW = 1_800_000_000

@@ -1,10 +1,7 @@
 // The one way out to the network (main.sq).
 package: "squire:egress@0.1.0"
 
+library der { path: "../../lib/der" }
 library dns { path: "../../lib/dns" }
 library tls { path: "../../lib/tls" }
 library x509 { path: "../../lib/x509" }
-
-// Signatures and Mozilla's roots: serves `squire:certificates`
-// (system/certificates.sq).
-rust "certificates"
