@@ -1,0 +1,207 @@
+// Tests of the fixes of errors (fix.sq): those that the checker finds in a program are fixed
+// until none is left that has a fix.
+use @/checks_test/{begun, sources}
+use @/checking/Session
+use @/codes/classify
+
+let TYPES = [
+    r"enum Hue { Red, Blue(Int), Both { a: Int, b: Int } }",
+    r"record P { x: Int, y: Int }",
+    r"fn copy(from: Str, to: Str, times: Int = 1) -> Int { print(from + to); times }",
+    r"fn wait(x: Str) -> Str { await yield_now(); x }",
+    "",
+].join("\n")
+
+/// The files with the fixes of the first one's errors made, and the codes of the errors that
+/// stay.
+fn fixed(session: Session, files: List<(Str, Str)>) -> (Str, List<Str>) {
+    var text = files[0].1
+    while true {
+        let of = sources([("", text)] + files.slice(start: 1, end: files.len()))
+        let checking = session.fork()
+        let found = match checking.read(of, Set(), tests: false, "") {
+            Ok(_) => match checking.files(None, wants_all: true) { Ok(_) => [], Err(e) => e.problems },
+            Err(problems) => problems,
+        }
+        let fixes = found.iter().map(fn(one) { fix(code: classify(one.message), message: one.message, one.at, text) }).flatten().to_list()
+        if fixes.len() == 0 {
+            return (text, found.iter().map(fn(one) { classify(one.message) }).to_list())
+        }
+        text = apply(text, fixes).0
+    }
+}
+
+/// Checks that each code becomes what goes with it, which has no errors.
+fn all_fixed(cases: List<(Str, Str)>) {
+    let session = begun()
+    for (before, after) in cases {
+        assert_eq((before, fixed(session, [("", "{TYPES}{before}")])), (before, ("{TYPES}{after}", [])))
+    }
+}
+
+/// Checks that each has the error that goes with it, which has no fix, and stays as it is.
+fn all_left(cases: List<(Str, Str)>) {
+    let session = begun()
+    for (code, error) in cases {
+        assert_eq(fixed(session, [("", "{TYPES}{code}")]), ("{TYPES}{code}", [error]))
+    }
+}
+
+test "unused names get their underscore" {
+    all_fixed([
+        ("fn f(a: Int, own b: List<Int>) -> Int {{ 1 }}", "fn f(_a: Int, own _b: List<Int>) -> Int {{ 1 }}"),
+        ("fn f() -> Int {{ let x: Int = 3; let (a, b) = (1, 2); a }}", "fn f() -> Int {{ let _x: Int = 3; let (a, _b) = (1, 2); a }}"),
+        ("fn f(p: P) -> Int {{ let P {{ x, y }} = p; x }}", "fn f(p: P) -> Int {{ let P {{ x, y: _y }} = p; x }}"),
+        ("fn f(p: P) -> Int {{ let P {{ x: y, y: x }} = p; y }}", "fn f(p: P) -> Int {{ let P {{ x: y, y: _x }} = p; y }}"),
+        ("fn f(ps: List<P>) {{ for P {{ x, y }} in ps {{ print(x) }} }}", "fn f(ps: List<P>) {{ for P {{ x, y: _y }} in ps {{ print(x) }} }}"),
+        ("fn f(h: Hue) -> Int {{ match h {{ .Red => 1, .Blue(n) | .Both {{ a: n, .. }} => 2 }} }}", "fn f(h: Hue) -> Int {{ match h {{ .Red => 1, .Blue(_n) | .Both {{ a: _n, .. }} => 2 }} }}"),
+        ("fn f(h: Hue) -> Int {{ if let .Both {{ a, b }} = h {{ b }} else {{ 2 }} }}", "fn f(h: Hue) -> Int {{ if let .Both {{ a: _a, b }} = h {{ b }} else {{ 2 }} }}"),
+    ])
+}
+
+test "unused names get their underscore, too" {
+    all_fixed([
+        ("fn f(h: Hue) -> Int {{ match h {{ .Red => 1, .Blue(_n) => 2, .Both {{ a: n, .. }} => 3 }} }}", "fn f(h: Hue) -> Int {{ match h {{ .Red => 1, .Blue(_n) => 2, .Both {{ a: _n, .. }} => 3 }} }}"),
+        ("fn f(xs: List<Int>) -> List<Int> {{ xs.iter().map(fn(x) {{ 1 }}).to_list() }}", "fn f(xs: List<Int>) -> List<Int> {{ xs.iter().map(fn(_x) {{ 1 }}).to_list() }}"),
+    ])
+}
+
+test "unused names get their underscore: not always" {
+    all_left([
+        ("fn f() {{ var x = 1; x = 2 }}", "unused-name"),
+        ("fn f() {{ fn g() {{}} }}", "unused-name"),
+        ("fn f() -> Int {{ let _x = 5; let x = 1; _x }}", "unused-name"),
+        ("fn f(_x: Int, x: Int) -> Int {{ 1 }}", "unused-name"),
+        ("fn f(_x: Int) {{ for x in [1] {{ print(\"{{_x}}\") }} }}", "unused-name"),
+        ("fn f(o: Option<Int>, _n: Int) -> Int {{ if let Some(n) = o and\n    _n > 3 {{ 1 }} else {{ 0 }} }}", "unused-name"),
+    ])
+}
+
+test "a var that never changes becomes a let" {
+    all_fixed([
+        ("fn f() -> Int {{ var x = 1; x }}", "fn f() -> Int {{ let x = 1; x }}"),
+    ])
+}
+
+test "a dropped value says so, unless it holds an error" {
+    all_fixed([
+        ("fn f(m: Map<Int, Int>) {{\n    // Why.\n    m.copy()\n        .remove(1)\n    print(1)\n}}", "fn f(m: Map<Int, Int>) {{\n    // Why.\n    let _ = m.copy()\n        .remove(1)\n    print(1)\n}}"),
+        ("fn f() {{ await wait(\"a\"); print(1) }}", "fn f() {{ let _ = await wait(\"a\"); print(1) }}"),
+        ("fn f(own a: List<Int>, b: Bool) -> Int {{\n    var xs = a\n    if b {{ xs.pop() }}\n    xs.len()\n}}", "fn f(own a: List<Int>, b: Bool) -> Int {{\n    var xs = a\n    if b {{ let _ = xs.pop() }}\n    xs.len()\n}}"),
+        ("fn f() -> Option<Nil> {{ [1].first().map(fn(e) {{ e }})?; Some(nil) }}", "fn f() -> Option<Nil> {{ let _ = [1].first().map(fn(e) {{ e }})?; Some(nil) }}"),
+    ])
+}
+
+test "a dropped value says so, unless it holds an error: not always" {
+    all_left([
+        ("fn f() {{ g(); print(1) }}\nfn g() -> Result<Int, Str> {{ Ok(1) }}", "unused-value"),
+        ("fn f(x: Int) {{ x == 1; print(1) }}", "unused-value"),
+        ("fn f(s: Str) {{ s.byte_len(); print(s) }}", "unused-value"),
+        ("fn f() {{ g(); print(1) }}\nfn g() -> Int {{ 1 }}", "unused-value"),
+    ])
+}
+
+test "arguments get their names" {
+    all_fixed([
+        ("fn f(s: Str) -> Int {{ copy(\"a\" + s, (\"b\" + \"c\") + s, 2) }}", "fn f(s: Str) -> Int {{ copy(from: \"a\" + s, to: (\"b\" + \"c\") + s, times: 2) }}"),
+        ("fn f(s: Str) -> Str {{ \"é {{copy(s, \"{{copy(s, s)}}\")}}\" }}", "fn f(s: Str) -> Str {{ \"é {{copy(from: s, to: \"{{copy(from: s, to: s)}}\")}}\" }}"),
+        ("fn f(g: fn(Int) -> Int) -> Int {{ await g(x: 1) }}", "fn f(g: fn(Int) -> Int) -> Int {{ await g(1) }}"),
+    ])
+}
+
+test "arguments get their names: not always" {
+    all_left([
+        ("fn f() -> Int {{ copy(to: \"a\", \"b\") }}", "argument-names"),
+        ("fn f(from: Str, to: Str) -> Int {{ copy(to, from) }}", "argument-names"),
+        ("fn f(x: Str, from: Str) -> Int {{ copy(x, from) }}", "argument-names"),
+    ])
+}
+
+test "await goes where code can wait" {
+    all_fixed([
+        ("fn f(xs: List<Str>) -> Int {{ 1 + wait(\"a\").byte_len() * [wait(xs[0])].len() }}", "fn f(xs: List<Str>) -> Int {{ 1 + await wait(\"a\").byte_len() * [await wait(xs[0])].len() }}"),
+        ("fn f() {{ print(\"{{wait(\"a\")}}\") }}", "fn f() {{ print(\"{{await wait(\"a\")}}\") }}"),
+        ("fn f(xs: List<Str>) {{ for x in xs.iter().map(fn(x) {{ wait(x) }}) {{ print(x) }} }}", "fn f(xs: List<Str>) {{ for await x in xs.iter().map(fn(x) {{ await wait(x) }}) {{ print(x) }} }}"),
+        ("fn f() {{ await print(1) }}", "fn f() {{ print(1) }}"),
+        ("fn f(xs: List<Str>) {{ for await x in xs {{ print(x) }} }}", "fn f(xs: List<Str>) {{ for x in xs {{ print(x) }} }}"),
+        ("fn f(xs: List<Str>) {{ for x in await xs {{ print(x) }} }}", "fn f(xs: List<Str>) {{ for x in xs {{ print(x) }} }}"),
+    ])
+}
+
+test "await goes where code can wait: not always" {
+    all_left([
+        ("fn f(g: fn()) {{ g() }}", "needs-await"),
+    ])
+}
+
+test "cases get their dot" {
+    all_fixed([
+        ("fn f() -> Hue {{ Blue(1) }}", "fn f() -> Hue {{ .Blue(1) }}"),
+        ("fn f() -> Hue {{ let h = Red; h }}", "fn f() -> Hue {{ let h = Hue.Red; h }}"),
+    ])
+}
+
+test "cases get their dot: not always" {
+    all_left([
+        ("enum Lamp {{ Red, Off }}\nfn f(l: Lamp) -> Bool {{ let x = .Red; x == l }}", "undefined"),
+        ("fn f() {{ let x = .Nope; print(1); let _ = x }}", "undefined"),
+    ])
+}
+
+test "use lines come and go" {
+    let a = "pub fn f() -> Int {{ 1 }}\npub fn g() -> Int {{ 2 }}\npub fn h() -> Int {{ 3 }}\npub fn i() -> Int {{ 4 }}\n"
+    let session = begun()
+    for (before, after) in [
+        ("// P.\nuse @/a/f\nprint(1)", "// P.\nprint(1)"),
+        ("use @/a/{{f, g}}\nprint(g())", "use @/a/g\nprint(g())"),
+        ("use @/a/{{f, g, h}}\nprint(g() + h())", "use @/a/{{g, h}}\nprint(g() + h())"),
+        ("use @/a/{{\n    f,\n    g,\n    h as i,\n}}\nprint(f() + g())", "use @/a/{{\n    f,\n    g,\n}}\nprint(f() + g())"),
+        ("use @/a/{{f, g}}\nprint(1)", "print(1)"),
+        ("use @/a/f; print(1)\nprint(2)", "print(1)\nprint(2)"),
+    ] {
+        assert_eq((before, fixed(session, [("", before), ("a", a)])), (before, (after, [])))
+    }
+}
+
+test "the use line that a message names is added" {
+    let start = Pos { line: 1, col: 1 }
+    for (before, after) in [
+        ("// P.\nprint(1)", "// P.\nuse @/a/f\n\nprint(1)"),
+        ("use @/a/g // One.\n\nprint(1)", "use @/a/g // One.\nuse @/a/f\n\nprint(1)"),
+        ("use @/a/g", "use @/a/g\nuse @/a/f\n"),
+        ("// P.\nworld w:w/w\nprint(1)", "// P.\nworld w:w/w\nuse @/a/f\nprint(1)"),
+    ] {
+        // Rust adds the hint (lang/src/package.rs).
+        let found = fix(code: "undefined", message: "no function named f; to use a module's, add `use @/a/f`", start, before)
+        assert_eq((before, found.map(fn(one) { apply(before, [one]).0 })), (before, Some(after)))
+        assert_eq(fix(code: "undefined", message: "no function named f; to use a module's, add `use @/a/f` or `use @/b/f`", start, before), None)
+    }
+}
+
+test "an interface that a file never calls goes from its use line" {
+    let message = "the file uses a:b/Clock but never calls it (Clock.name(...)): take it out"
+    for (before, after) in [
+        ("use a:b/{{\n    Clock,\n    Timer,\n}}\nprint(1)", Some("use a:b/Timer\nprint(1)")),
+        // A test calls it.
+        ("use a:b/Clock\nprint(1)\ntest \"t\" {{ Clock.now() }}", None),
+        // Which of them it is about is not known, or others use it.
+        ("use a:b/Clock; use a:c/Clock\nprint(1)", None),
+        ("pub use a:b/Clock\nprint(1)", None),
+        ("use a:b/{{Timer, Ticks}}\nprint(1)", None),
+    ] {
+        let found = fix(code: "module-use", message: message, Pos { line: 1, col: 1 }, before)
+        assert_eq((before, found.map(fn(one) { apply(before, [one]).0 })), (before, after))
+    }
+}
+
+test "a fix that touches another waits" {
+    let edit = fn(from: U32, to: U32, text: Str) { Edit { start: Pos { line: 2, col: from }, end: Pos { line: 2, col: to }, text } }
+    let fixes = [
+        [edit(4, 5, "X"), edit(1, 1, ">")],
+        [edit(2, 3, "Y"), edit(5, 6, "Z")],
+        [edit(6, 7, "<")],
+        // No such place.
+        [edit(9, 9, "!")],
+    ].iter().map(fn(edits) { Fix { title: "", edits } }).to_list()
+    assert_eq(apply("é\néabcde\né", fixes), ("é\n>éabXd<\né", [0, 2]))
+}

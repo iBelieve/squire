@@ -37,7 +37,7 @@ fn Numbers.is_before(self, other: Numbers) -> Bool {
 }
 
 /// As code writes it.
-fn Numbers.shown(self) -> Str {
+pub fn Numbers.shown(self) -> Str {
     let end = fn(n: Option<Integer>) { match n { Some(one) => one.shown(is_char: self.chars), None => "" } }
     "{end(self.start)}{if self.included { "..=" } else { ".." }}{end(self.end)}"
 }

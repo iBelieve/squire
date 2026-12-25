@@ -1,0 +1,47 @@
+// Tests of the lists of items that two statements are compared by (items.sq), of checked
+// functions.
+use @/checks_test/{EVERY, EVERY_NEEDS, begun}
+use @/checking/Session
+
+/// How many code lines two functions share, the longest run of them.
+fn shared(session: Session, first: Str, second: Str) -> Int {
+    let found = session.checked_file("{EVERY_NEEDS}\n{first}\n{second}").program().repeats(1)
+    match found.first() { Some(longest) => int(longest.lines), None => 0 }
+}
+
+test "a function is a copy of itself, whatever it has in it" {
+    let session = begun()
+    let copy = EVERY.replace(from: "fn every", to: "fn again")
+    let whole = EVERY.lines().len() - 2
+    assert_eq(shared(session, first: EVERY, second: copy), whole)
+    // Its local names say nothing.
+    assert_eq(shared(session, first: EVERY, second: copy.replace(from: "doubled", to: "twice").replace(from: "running", to: "going")), whole)
+}
+
+test "statements that differ in more than a name or a value are not copies" {
+    let pairs = [
+        ("i += 1", "i -= 1"),
+        ("while i > 5 {{ break }}", "while i > 5 {{ continue }}"),
+        ("for n in 0..i {{ print(n) }}", "for n in 0..=i {{ print(n) }}"),
+        ("print(match p.x {{ 1 => 1, _ => 2 }})", "print(if p.x is 1 {{ 1 }} else {{ 2 }})"),
+        ("print(match p.x {{ 1 => true, _ => false }})", "print(match p.x {{ 1 => true, n => false && n > 1 }})"),
+        ("print(P {{ x: 2, ..p }})", "print(P {{ x: 2, y: 3.0 }})"),
+        ("print(-i)", "print(i)"),
+        ("print(p.x)", "print(p.y)"),
+        ("print((1, 'a'))", "print((1, \"a\"))"),
+        ("print([i])", "print([i, i])"),
+        ("print(fn(n: Int) {{ n }})", "print(fn(n: Str) {{ n }})"),
+        ("print(bigger(i))", "print(bigger(i, by: i))"),
+        ("print(shape is .Dot)", "print(shape is .Circle(_))"),
+        ("let P {{ x, .. }} = p; print(x)", "let P {{ x, y: _ }} = p; print(x)"),
+        ("print(\"{{i}}\")", "print(\"{{i}}{{i}}\")"),
+        ("if i > 1 {{ print(i) }}", "if i > 1 {{ print(i) }} else {{ print(true) }}"),
+    ]
+    let code = pairs.iter().enumerate().map(fn(pair) {
+        let (i, (one, other)) = pair
+        let of = fn(name: Str, body: Str) { "fn {name}{i}(p: P, shape: Shape) {{ var i = 1; i *= 2; print(p, shape, i)\n{body} }}" }
+        "{of("a", one)}\n{of("b", other)}"
+    }).to_list().join("\n")
+    let program = begun().checked_file("{EVERY_NEEDS}\nfn bigger(n: Int, by: Int = 1) -> Int {{ n + by }}\n{code}").program()
+    assert_eq(program.repeats(2).iter().map(fn(one) { one.copies[0].line }).to_list(), [])
+}

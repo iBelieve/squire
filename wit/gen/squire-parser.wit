@@ -62,6 +62,56 @@ interface syntax {
     err: option<u32>,
   }
 
+  /// What a file or a package offers.
+  record api {
+    /// `library`, `component`, `module`, `file`, `interface` or `package`.
+    kind: string,
+    /// Its name and version, if it has them: `squire:http@0.1.0`.
+    %package: option<string>,
+    /// The comment its file starts with.
+    about: string,
+    /// The world it is of, if it names one.
+    %world: option<string>,
+    /// Each interface it uses, as a `use` line of its own.
+    uses: list<string>,
+    items: list<offer>,
+  }
+
+  /// What a function does that its source does not say.
+  record facts {
+    /// `pure`, `not pure` or `pure if its arguments are`; none for a function of an
+    /// `interface`, whose code is somewhere else.
+    purity: option<string>,
+    /// Whether a call of it needs `await`, or, if it makes an Iter, a loop over that.
+    suspends: bool,
+    makes-iter: bool,
+  }
+
+  /// Something that other code can use, and what is in it, if it is a `provide` or `interface`
+  /// block.
+  record offer {
+    item: offer-item,
+    inside: list<offer-item>,
+  }
+
+  record offer-item {
+    /// `fn`, `let`, `var`, `const`, `record`, `class`, `resource`, `enum`, `type`, `trait`,
+    /// `impl`, `provide`, `interface` or `use`.
+    kind: string,
+    /// Its name, as other code writes it: `Url.parse`.
+    name: string,
+    /// The text of its doc comment.
+    doc: string,
+    /// What the source says of it, without the code of its functions. For a block, its first
+    /// line.
+    signature: string,
+    /// Where it is.
+    file: string,
+    line: u32,
+    /// What the checker found, of a function.
+    facts: option<facts>,
+  }
+
   /// The runtime that every compiled program carries, as lang/rt/link.rs makes it.
   record runtime {
     /// Its sections, but those with its functions and data, with their items written.
@@ -176,6 +226,38 @@ interface syntax {
     %future: u32,
   }
 
+  /// A piece of code found more than once.
+  record repeat {
+    /// The code lines in its shortest copy.
+    lines: u32,
+    /// Its copies: the original, then the others in line order. The original is the first
+    /// copy, or the first that is part of a longer repeat (which the others copy).
+    copies: list<site>,
+  }
+
+  /// One copy of a repeat.
+  record site {
+    /// Its first and last line.
+    line: u32,
+    end: u32,
+    /// What differs from the original, as `this vs that`: the names and literals a function
+    /// shared by both would take as parameters (not the names defined in it, which it can
+    /// rename).
+    differs: list<string>,
+    /// Whether it is new: not inside a copy of a longer repeat (and not the original). Only
+    /// new copies are errors.
+    is-new: bool,
+  }
+
+  /// One thing comptime made.
+  record expanded {
+    /// The line of what it is made from.
+    line: u32,
+    /// The const's or the copy's name.
+    name: string,
+    code: string,
+  }
+
   /// A function that the world of a file imports, as calls of it go.
   record %import {
     /// `Clock.now`.
@@ -193,6 +275,22 @@ interface syntax {
     default: option<string>,
     /// Whether a call can swap it with those beside it.
     is-symmetric: bool,
+  }
+
+  /// What to write instead of the text from `start` to `end`.
+  record edit {
+    start: pos,
+    /// Where the text that goes ends: `start`, if none does.
+    end: pos,
+    text: string,
+  }
+
+  /// The edits that fix one error.
+  record fix {
+    /// What they do, like `name it _x`.
+    title: string,
+    /// In order, none touching another.
+    edits: list<edit>,
   }
 
   /// A place in the source: a line and a column (in characters), from 1.
@@ -426,6 +524,18 @@ interface syntax {
     stays-inside: func(name: string) -> bool;
     /// The type of the expression `source`, without running it.
     type-of: func(source: string) -> result<string, problem>;
+    /// The code found more than once in the program's own files, as last checked, that is
+    /// `lines` code lines or longer, the longest first.
+    repeats: func(lines: u32) -> list<repeat>;
+    /// What is wrong with those files besides what the checker finds: what only tests use, if
+    /// `called` says what other components call, and repeats that are too long, if `repeated`.
+    problems: func(called: option<list<string>>, repeated: bool) -> list<problem>;
+    /// What comptime made of those files. `values` has the value of each const as code, or
+    /// why it has none.
+    expanded: func(values: list<tuple<string, result<string, string>>>) -> list<expanded>;
+    /// What the program last checked offers other code, or only its file `module`, by its
+    /// path. `package` is the name and version in its manifest, if it has one.
+    api: func(module: option<string>, %package: option<string>) -> result<api, list<problem>>;
   }
 
   /// The tokens of `source`, whose first line is number `line`.
@@ -442,4 +552,32 @@ interface syntax {
   /// tests, with its fakes, or without them. `world` names what its imports
   /// define, once that is known.
   program: func(sources: sources, %world: list<string>, tests: bool) -> result<encoded, list<problem>>;
+
+  /// The same of a program that may not check: no function says whether it is pure or
+  /// suspends.
+  api-of: func(sources: sources, module: option<string>, %package: option<string>) -> result<api, list<problem>>;
+
+  /// It as Squire code without the functions' bodies.
+  api-text: func(api: api) -> string;
+
+  /// It as one JSON object: `name` is what was asked about, and `errors` how many the code
+  /// has.
+  api-json: func(api: api, name: string, errors: s64) -> string;
+
+  /// The edits that do what the type error `code` at the place `at` asks, if it has some:
+  /// `text` is its file's.
+  fix-for: func(code: string, message: string, at: pos, text: string) -> option<fix>;
+
+  /// `text` with the edits of `fixes` made, and which of the fixes those are: one that
+  /// touches what an earlier one changes waits.
+  apply: func(text: string, fixes: list<fix>) -> tuple<string, list<s64>>;
+
+  /// The code of the type error that says `message`: `unused-name`.
+  classify: func(message: string) -> string;
+
+  /// The name and the title of each code.
+  codes: func() -> list<tuple<string, string>>;
+
+  /// What each error with the code is, why, and how to fix it.
+  explain: func(code: string) -> option<string>;
 }

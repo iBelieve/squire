@@ -1,0 +1,52 @@
+// Tests of what comptime made of a program, as code (expand.sq), of checked programs.
+use @/checks_test/{begun, sources}
+
+let MADE = [
+    "const N = 2 + 1",
+    r"record P { x: Int, y: Int }",
+    r"fn total<comptime T>(value: T) -> Int {",
+    "    var sum = 0",
+    r"    comptime for f in T.fields { sum += value.field(f) }",
+    "    sum",
+    r"}",
+    r"fn rotate(x: U32, comptime by: U32) -> U32 { (x >> by) | (x << (32 - by)) }",
+    r"print(N, total(P { x: 1, y: 2 }), rotate(x: 1, by: 3))",
+].join("\n")
+
+test "consts and copies are shown as code" {
+    let program = begun().checked_file(MADE).program()
+    let found = program.expanded([("N", Ok("3"))])
+    assert_eq(found.iter().map(fn(one) { "{one.line} {one.name}" }).to_list(), ["1 N", "3 total for P", "8 rotate for 3"])
+    assert_eq(found[0].code, "const N = 3")
+    assert_eq(found[1].code, [
+        r"fn total for P(value: P) -> Int {",
+        "    var sum = 0",
+        r"    {",
+        r"        {",
+        "            sum += value.x",
+        r"        }",
+        r"        {",
+        "            sum += value.y",
+        r"        }",
+        "        nil",
+        r"    }",
+        "    sum",
+        r"}",
+    ].join("\n"))
+    assert_eq(found[2].code, [
+        r"fn rotate for 3(x: U32, _by: U32) -> U32 {",
+        "    (x >> u32(3)) | (x << (32 - u32(3)))",
+        r"}",
+    ].join("\n"))
+    assert_eq(program.expanded([("N", Err("is too long to show"))])[0].code, "// N is too long to show")
+    assert_eq(program.expanded([])[0].code, "// N is not built")
+}
+
+test "names lose only their module" {
+    let root = "use @/a/Url\nfn route(comptime path: Str) -> Url {{ Url {{ host: path }} }}\nprint(route(path: \"/api/users\").host)"
+    let program = begun().checked(sources([("", root), ("a", "pub record Url {{ host: Str }}\nconst A: List<Url> = []")])).program()
+    let found = program.expanded([("a/A", Ok("[]"))])
+    assert_eq(found.iter().map(fn(one) { one.name }).to_list(), ["route for \"/api/users\"", "A"])
+    assert_eq(found[0].code, "fn route for \"/api/users\"(_path: Str) -> Url {{\n    Url {{ host: \"/api/users\" }}\n}}")
+    assert_eq(found[1].code, "const A: List<Url> = []")
+}

@@ -1,0 +1,64 @@
+// Tests of which code an error has, and of what is said of each (codes.sq).
+
+test "messages get their codes" {
+    let cases = [
+        ("x is never used: use it, delete it, or name it _x", "unused-name"),
+        ("n never changes: define it with let n = ...", "var-never-changes"),
+        ("x is already defined on line 1: pick another name for this one", "shadowed-name"),
+        ("the Int g(...) gives is not used: use it, or drop it on purpose with let _ = ...", "unused-value"),
+        ("this never runs: the code on line 2 leaves the block first", "unreachable-code"),
+        ("xs is not a var, so the list in it cannot change: define it with var xs = ...", "frozen-list"),
+        ("ys could change the list it is given, but xs never changes: give it a copy: list(xs)", "list-stays"),
+        ("x should be Int, not Str", "type-mismatch"),
+        ("const A is worked out as the program is built, so it only works with values, but calls f, which prints", "comptime"),
+        ("const A reads L, through g, which is set as the program starts, after the build: make it a const too, or work it out inside the const", "comptime"),
+        ("const F goes into the program as a value, so it holds only data, not a function", "comptime"),
+        ("const B cannot be worked out as the program is built: reading x.bin: No such file or directory", "comptime"),
+        ("comptime assert failed: one is two", "comptime"),
+        ("f has a copy for each type that it is called with, so code can only call it: write fn(x) {{ f(x) }} for a function that does", "comptime-type"),
+        ("nothing calls f, and its code is checked for each type that it is called with: call it, or remove it", "comptime-type"),
+        ("a field that comptime for gives has g.name, not g.size", "comptime-type"),
+        ("SIZE is data fixed before the program runs, so it is a const: const SIZE = ...", "use-const"),
+        ("embed_bytes: embed_bytes reads a file as the program is built, so it goes in a const: const DATA = embed_bytes(\"data.bin\")", "comptime"),
+        ("nope is not defined", "undefined"),
+        ("_ is no name: it drops a value on purpose, so give the value a name to use it", "undefined"),
+        ("List<Int> has no method map: map is a method of Iter, so write xs.iter().map(...)", "undefined"),
+        ("Iter.sum works on Iter<Int>, not Iter<Str>", "type-mismatch"),
+        ("it is an Iter, used once, so it cannot be a var: let it = ...", "iter-rules"),
+        ("f was moved on line 1, so it cannot be used after that", "resource-moved"),
+        ("xs was moved on line 1, so it cannot be used after that: to keep using it, move a copy there: list(xs)", "list-moved"),
+        ("k.xs is a var field, so what it holds stays in it: keep a copy: list(k.xs)", "list-stays"),
+        ("xs is lent to this function, so the list cannot go where it could change: take it with own xs, or give a copy: list(xs)", "list-lent"),
+        ("row is an item of a list, so it cannot go where it could change: give a copy: list(row)", "list-lent"),
+        ("only some of the patterns between | name x: name it in each, or write _ for it", "either-pattern"),
+        ("x is a different type in the patterns between |, Int and Str: use another name in an arm of its own", "either-pattern"),
+        ("'é' is more than one byte, so it is not a U8: only an ASCII character can be one", "type-mismatch"),
+        ("this match does not cover None: add an arm for it", "not-exhaustive"),
+        ("? returns early, so it works only inside a function", "control-flow"),
+        ("print is built in: pick another name", "reserved-name"),
+        ("lines 9-14 repeat lines 2-7 (6 code lines; a repeat may have at most 4): move them into a function and call it from both places", "duplicate-code"),
+        ("parse has a CRAP score of 42.0, and it must be below 30: its complexity is 6, and tests take 0 of the 10 ways it can go: test more of it", "risky-code"),
+        ("no test calls Todos.add, which other components can call: write a test that does", "untested-export"),
+        ("Clock.now needs Clock, which may be missing (its use line says optional): put this in if available Clock {{ ... }}, or in a function with requires available Clock", "optional-interface"),
+        ("anything new", "type"),
+    ]
+    for (message, code) in cases {
+        assert_eq((message, classify(message)), (message, code))
+    }
+}
+
+test "a part of a longer name is no word" {
+    // `resource` is a word of some messages.
+    assert_eq(classify("a resource cannot go there") == "type", false)
+    assert_eq(classify("resource_count and my_resource are two names"), "type")
+}
+
+test "every code has a name of its own and an explanation" {
+    let names = Set.from(codes().iter().map(fn(code) { code.0 }))
+    assert_eq(names.len(), codes().len())
+    for (name, title) in codes() {
+        let text = explain(name).unwrap_or("")
+        assert_eq((name, text.starts_with("{name}: {title}\n\n"), text.byte_len() > name.byte_len() + title.byte_len() + 40), (name, true, true))
+    }
+    assert_eq(explain("nope"), None)
+}

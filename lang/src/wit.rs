@@ -135,7 +135,7 @@ pub fn proofs(source: &Source, wit_dir: &Path) -> Result<crate::prove::Proofs, S
 }
 
 /// What comptime made of a component's file (`squire expand`).
-pub fn expanded(source: &Source, wit_dir: &Path) -> Result<Vec<crate::expand::Expanded>, String> {
+pub fn expanded(source: &Source, wit_dir: &Path) -> Result<Vec<crate::front::wire::Expanded>, String> {
     let desc = descriptor(source, wit_dir)?.map_err(|e| source.locate(e))?;
     crate::testing::world_expanded(&desc)
 }

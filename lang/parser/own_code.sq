@@ -1,0 +1,45 @@
+// What the tools that look at a program's code as it is written ask of it, once it is
+// checked: code that is there twice (dupes.sq), what only its tests use (only_tests.sq) and
+// what comptime made of it (expand.sq).
+use @/dupes/{Repeat, errors, repeats}
+use @/expand/{Expanded, expanded}
+use @/lexer/Token
+use @/only_tests/only_tested
+use @/package/{Placed, Problem, Sources}
+
+/// The code of a program's own package, not of the libraries that it uses.
+pub class OwnCode {
+    sources: Sources,
+    /// In the order of its lines.
+    code: List<Placed>,
+    /// Those of its files, once something asked.
+    var tokens: Option<List<Token>>,
+}
+
+/// That of a program that was checked, whose files are `sources`.
+pub fn OwnCode.new(sources: Sources, program: List<Placed>) -> OwnCode {
+    let code = program.iter().filter(fn(one) { !one.in_library && one.file < sources.files.len() }).to_list()
+    OwnCode { sources, code: code.sort_by(fn(one) { one.stmt.at.line }), tokens: None }
+}
+
+fn OwnCode.tokens(self) -> List<Token> {
+    if self.tokens is None {
+        self.tokens = Some(self.sources.own_tokens())
+    }
+    self.tokens.unwrap_or([])
+}
+
+/// The code found more than once that is `lines` code lines or longer, the longest first.
+pub fn OwnCode.repeats(self, lines: U32) -> List<Repeat> { repeats(self.tokens(), self.code.iter().map(fn(one) { one.stmt }).to_list(), lines) }
+
+/// What is wrong with it besides what the checker finds: what only tests use, if `called`
+/// says what other components call, and repeats that are too long, if `repeated`.
+pub fn OwnCode.problems(self, called: Option<List<Str>>, repeated: Bool) -> List<Problem> {
+    let tested = match called { Some(names) => only_tested(self.sources, self.tokens(), self.code, names), None => [] }
+    let repeats = if repeated { errors(self.tokens(), self.code.iter().map(fn(one) { one.stmt }).to_list()) } else { [] }
+    tested + repeats
+}
+
+/// What comptime made of it. `values` has the value of each of its consts as code, or why it
+/// has none.
+pub fn OwnCode.expanded(self, values: List<(Str, Result<Str, Str>)>) -> List<Expanded> { expanded(self.code, Map.from(values.iter())) }
