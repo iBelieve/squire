@@ -33,7 +33,7 @@ pub fn Checker.whole_var(self, expr: Expr) -> Option<(Int, Local)> {
 /// list goes to any other as to a place that can change.
 pub fn Checker.give_var(self, name: Str, value: Expr, ty: Ty, is_own: Bool) -> Result<Given, Str> {
     let kind = self.list_like(value, ty)
-    if let (true, Some(of)) = (is_own, kind) {
+    if is_own and let Some(of) = kind {
         if let Some(why) = self.why_stays(name, value, of)? {
             self.consume_to(.OnlyRead, value, ty)?
             let places = self.changing_places(value)?.iter().filter(fn(place) { place.root != name }).to_list()

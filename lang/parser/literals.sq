@@ -46,11 +46,9 @@ pub fn Checker.settle_literals(self) -> Result<Nil, Str> {
         }
     }
     for (ty, at) in self.negated {
-        if let .Integer(width) = self.resolve(ty) {
-            if !width.signed() {
-                self.at = at
-                return Err("cannot negate a {width.name()}: it has no sign")
-            }
+        if let .Integer(width) = self.resolve(ty) and !width.signed() {
+            self.at = at
+            return Err("cannot negate a {width.name()}: it has no sign")
         }
     }
     Ok(nil)

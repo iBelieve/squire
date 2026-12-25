@@ -179,17 +179,8 @@ pub fn generics_of(params: List<Generic>) -> Generics {
 /// be one instance of its type (`List<Int>`).
 pub fn Checker.function_generics(self, def: Function) -> Generics {
     let own_params = generics_of(def.generics.iter().filter(fn(g) { !self.names_a_type(def, g.name) }).to_list())
-    var written: List<Type> = []
-    var types = [def.receiver]
-    for param in def.params {
-        types.push(param.ty)
-    }
-    types.push(def.ret)
-    for ty in types {
-        if let Some(one) = ty {
-            written.push(one)
-        }
-    }
+    let types = [def.receiver] + def.params.iter().map(fn(param) { param.ty }).to_list() + [def.ret]
+    let written = types.iter().flatten().to_list()
     // Each has, without saying so, the traits that the types it is given to ask:
     // `fn Map<K, V>.get(self, key: K)` has `K: Hash`, if the record is `Map<K: Hash,
     // V>`.
@@ -347,7 +338,7 @@ fn Checker.signature_params(self, def: Function) -> Result<List<Ty>, Str> {
     }
     // A static function's type is checked here, as a method's is as the type of
     // self.
-    if let (true, Some(receiver)) = (def.is_static(), def.receiver) {
+    if def.is_static() and let Some(receiver) = def.receiver {
         let _ = self.written_type(receiver)?
     }
     Ok(params)
