@@ -134,6 +134,7 @@ const FILES: &[(&str, &str)] = &[
     ("split.sq", include_str!("../../parser/split.sq")),
     ("start.sq", include_str!("../../parser/start.sq")),
     ("started.sq", include_str!("../../parser/started.sq")),
+    ("stays.sq", include_str!("../../parser/stays.sq")),
     ("steps.sq", include_str!("../../parser/steps.sq")),
     ("stmts.sq", include_str!("../../parser/stmts.sq")),
     ("streams.sq", include_str!("../../parser/streams.sq")),
@@ -142,10 +143,12 @@ const FILES: &[(&str, &str)] = &[
     ("things.sq", include_str!("../../parser/things.sq")),
     ("tree.sq", include_str!("../../parser/tree.sq")),
     ("types.sq", include_str!("../../parser/types.sq")),
+    ("unboxing.sq", include_str!("../../parser/unboxing.sq")),
     ("unknowns.sq", include_str!("../../parser/unknowns.sq")),
     ("values.sq", include_str!("../../parser/values.sq")),
     ("vars_given.sq", include_str!("../../parser/vars_given.sq")),
     ("walk.sq", include_str!("../../parser/walk.sq")),
+    ("whole.sq", include_str!("../../parser/whole.sq")),
     ("wire.sq", include_str!("../../parser/wire.sq")),
     ("wire_checked.sq", include_str!("../../parser/wire_checked.sq")),
     ("world_code.sq", include_str!("../../parser/world_code.sq")),
@@ -301,11 +304,10 @@ pub fn component_for_browsers() -> Result<Vec<u8>, String> {
     compiled_with(None, true)
 }
 
-/// `lang/parser` compiled, by this compiler with [`component`] as its parser:
-/// the same bytes, if the two read it the same.
+/// `lang/parser` compiled, by this compiler with `by` as its parser.
 #[cfg(test)]
-fn rebuilt() -> Result<Vec<u8>, String> {
-    compiled_with(Some(load(&component()?)), false)
+fn rebuilt(by: &[u8]) -> Result<Vec<u8>, String> {
+    compiled_with(Some(load(by)), false)
 }
 
 fn compiled_with(parser: Option<Component>, plain: bool) -> Result<Vec<u8>, String> {
@@ -494,12 +496,13 @@ pub fn program(sources: &Sources, world: &[&str], tests: bool) -> Result<Encoded
 mod tests {
     use super::*;
 
-    /// The parser, compiled with the seed as the compiler's parser and then
-    /// with the parser that made, is the same: nothing in it is left from the
-    /// seed.
+    /// The parser compiles itself to what it is: nothing in it is left from
+    /// the seed. The first that is compiled with this source, which the seed
+    /// does, may have other code, if the source changes what code is made.
     #[test]
     fn the_parser_compiles_itself() {
-        assert!(component().expect("it compiles") == rebuilt().expect("it compiles"));
+        let own = rebuilt(&component().expect("it compiles")).expect("it compiles");
+        assert!(rebuilt(&own).expect("it compiles") == own);
     }
 
     /// Code too long for its heap is an error, not a crash.

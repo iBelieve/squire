@@ -1,0 +1,491 @@
+// Which structs that a function makes, or is given as parts, it can do without: those that
+// stay in it (an escape analysis).
+//
+// A value goes from where it is made through locals and the results of blocks to where it is
+// used. All the places that it can be in are one group: two places are of the same group if a
+// value goes from one to the other anywhere. If nothing but its parts is used of any value of
+// a group, no value there needs its struct, and unboxing.sq keeps the parts in locals. If one
+// is used as a whole (an argument, a field of a struct that is made, an item of a list), all of
+// them stay structs.
+use @/builder/Builder
+use @/ops/{DROP, ELSE, END, Op, RETURN, UNREACHABLE, Val}
+use @/whole/Whole
+
+/// `drop`: the instructions after it calculate, and leave a value.
+let LAST_THAT_MOVES = 0x1a
+
+/// In place of a group: a value that is only known as a struct, or is none.
+pub let OTHER = -1
+/// In place of what an instruction does: it never runs.
+pub let NEVER_RUNS = -2
+
+/// Places that values go between. Each starts as a group of its own.
+class Place {
+    /// Another place of the same group, unless this is the one that stands for it.
+    var next: Option<Int>,
+    /// The struct of its values.
+    var ty: Int,
+    /// Whether a value is used as a whole.
+    var is_used: Bool,
+    /// Whether a value is made here, or given as parts by a call: or else, there is nothing to
+    /// gain.
+    var is_made: Bool,
+    /// Whether a value that is a struct already goes in.
+    var is_opened: Bool,
+    /// The parts that something reads, a bit for each.
+    var read: Int,
+}
+
+/// A value of the group of `value` that becomes the part `part` of one of the group of `of`.
+record Within { of: Int, part: Int, value: Int }
+
+/// A block, a loop or an if: how many values were on the stack before it, the group of its
+/// result, if it has one, and whether going to its label gives that.
+record Around { below: Int, result: Option<Int>, is_loop: Bool }
+
+pub class Finder {
+    m: Builder,
+    ops: List<Op>,
+    /// The places: first one for each local, and then the others.
+    var places: List<Place>,
+    /// For each local, whether it is one of them.
+    var local_is: List<Bool>,
+    /// The values on the stack: the place of each, or `OTHER`.
+    var stack: List<Int>,
+    var around: List<Around>,
+    /// Within how many blocks of code that never runs this is: 0 if this does run.
+    var skipped: Int,
+    var within: List<Within>,
+    /// Whether the function gives its result as parts.
+    gives_parts: Bool,
+    /// For each instruction, the place of the value that it takes or makes.
+    var at: List<Int>,
+    /// The instructions that take a struct to a place.
+    var opens: Set<Int>,
+    /// For each that makes a struct, the places of its fields, if any has one.
+    var fields: Map<Int, List<Int>>,
+}
+
+/// What `find` learned.
+pub record Found {
+    /// For each instruction, the place of the value that it takes or makes, or `OTHER`, or
+    /// `NEVER_RUNS`. There is one more, for the end of the code.
+    at: List<Int>,
+    opens: Set<Int>,
+    fields: Map<Int, List<Int>>,
+    /// What each place has of its values, if those go without their structs.
+    kept: List<Option<Kept>>,
+}
+
+/// The parts of a group's values that are read, in order.
+pub class Kept { whole: Whole, parts: List<Int> }
+
+/// Whether the code makes a struct that it may not need, or is given one as parts.
+pub fn Builder.has_parts(self, ops: List<Op>) -> Bool {
+    ops.iter().any(fn(op) { match op { .New(ty) => self.wholes.contains_key(ty), _ => self.gives_parts(op) } })
+}
+
+/// Whether the instruction is a call that gives a struct as parts.
+pub fn Builder.gives_parts(self, op: Op) -> Bool { match op { .Call(func) => self.in_parts.contains_key(func), _ => false } }
+
+/// Look at the code of a function with these locals, the first `params` of them its
+/// parameters.
+pub fn Builder.find(self, ops: List<Op>, locals: List<Val>, params: Int, gives_parts: Bool) -> Found {
+    let finder = Finder {
+        m: self,
+        ops,
+        places: [],
+        local_is: [],
+        stack: [],
+        around: [],
+        skipped: 0,
+        within: [],
+        gives_parts,
+        at: [],
+        opens: Set(),
+        fields: Map(),
+    }
+    for (i, val) in locals.iter().enumerate() {
+        let made = if i < params { OTHER } else { finder.place_for(val) }
+        finder.local_is.push(made != OTHER)
+        if made == OTHER {
+            let _ = finder.place(0)
+        }
+    }
+    for (i, op) in ops.iter().enumerate() {
+        finder.at.push(OTHER)
+        if finder.skipped > 0 {
+            finder.at[i] = finder.skip(op)
+        } else {
+            finder.op(i, op)
+        }
+    }
+    finder.at.push(if finder.skipped > 0 { NEVER_RUNS } else { OTHER })
+    if finder.skipped == 0 {
+        finder.result(ops.len())
+    }
+    finder.found()
+}
+
+// Places.
+
+fn Finder.place(self, ty: Int) -> Int {
+    self.places.push(Place { next: None, ty, is_used: false, is_made: false, is_opened: false, read: 0 })
+    self.places.len() - 1
+}
+
+/// A place for a value of this type, if it is a struct whose parts can do.
+fn Finder.place_for(self, val: Val) -> Int { match val { .Ref(ty) if self.m.wholes.contains_key(ty) => self.place(self.m.wholes[ty].base), _ => OTHER } }
+
+/// The place that stands for the group.
+fn Finder.group(self, place: Int) -> Int {
+    var top = place
+    while let Some(next) = self.places[top].next {
+        top = next
+    }
+    // Shorter the next time.
+    var on = place
+    while on != top {
+        let next = self.places[on].next.unwrap_or(top)
+        self.places[on].next = Some(top)
+        on = next
+    }
+    top
+}
+
+fn Finder.of(self, place: Int) -> Place { self.places[self.group(place)] }
+
+/// Values go from one of these places to the other.
+fn Finder.join(self, a: Int, b: Int) {
+    let (from, to) = (self.group(a), self.group(b))
+    if from == to {
+        return
+    }
+    let (one, other) = (self.places[from], self.places[to])
+    one.next = Some(to)
+    self.typed(place: to, ty: one.ty)
+    other.is_used = other.is_used || one.is_used
+    other.is_made = other.is_made || one.is_made
+    other.is_opened = other.is_opened || one.is_opened
+    other.read = other.read | one.read
+}
+
+/// The values in the place are structs of the type `ty`, or one that extends it.
+fn Finder.typed(self, place: Int, ty: Int) {
+    let known = self.of(place)
+    if known.ty == ty {
+        return
+    }
+    let extends = fn(sub: Int, base: Int) { self.m.wholes[sub].of == Some(base) }
+    if extends(ty, known.ty) {
+        known.ty = ty
+    } else if !extends(known.ty, ty) {
+        known.is_used = true
+    }
+}
+
+// The stack.
+
+fn Finder.pop(self) -> Int { if self.stack.len() > 0 { self.stack.pop() } else { OTHER } }
+
+/// The value is used as a whole.
+fn Finder.uses(self, value: Int) {
+    if value != OTHER {
+        self.of(value).is_used = true
+    }
+}
+
+fn Finder.take(self, count: Int) {
+    for _ in 0..count {
+        self.uses(self.pop())
+    }
+}
+
+/// The instruction `i` takes the value on the stack to the place, or `OTHER`.
+fn Finder.goes(self, i: Int, to: Int) {
+    let value = self.pop()
+    self.at[i] = to
+    if to == OTHER {
+        self.uses(value)
+    } else if value == OTHER {
+        self.opens.insert(i)
+        self.of(to).is_opened = true
+    } else {
+        self.join(a: value, b: to)
+    }
+}
+
+/// The function returns here: what is on the stack, if it gives something.
+fn Finder.result(self, i: Int) {
+    let value = self.pop()
+    self.at[i] = value
+    if value == OTHER {
+        return
+    }
+    let of = self.of(value)
+    if self.gives_parts {
+        of.read = of.read | (1 << self.m.wholes[of.ty].parts.len()) - 1
+    } else {
+        of.is_used = true
+    }
+}
+
+// Instructions.
+
+fn Finder.op(self, i: Int, op: Op) {
+    match op {
+        .LocalGet(local) => self.push(i, place: self.local(local)),
+        .LocalSet(local) => self.goes(i, to: self.local(local)),
+        .LocalTee(local) => {
+            let to = self.local(local)
+            self.goes(i, to)
+            self.stack.push(to)
+        }
+        .Null(ty) => self.push(i, place: if ty < 0 { OTHER } else { self.place_for(.Ref(ty)) }),
+        .New(ty) => self.makes(i, ty),
+        .Get { ty, field } => self.reads(i, ty, field),
+        .Cast(ty) => self.casts(i, ty),
+        .Call(func) => self.calls(i, func),
+        .CallRef(ty) => {
+            let (params, results) = self.m.sizes[ty]
+            self.take(params + 1)
+            self.gives(results)
+        }
+        .Block(_) | .Loop | .If(_) | .Try { .. } | .Br(_) | .BrIf(_) | .BrTable { .. } => self.control(i, op),
+        .I32(_) | .I64(_) | .GlobalGet(_) => self.stack.push(OTHER),
+        .Plain(code) => self.plain(i, op, code),
+        _ => self.other(op),
+    }
+}
+
+/// One that does nothing that this has to know of, but to the stack.
+fn Finder.other(self, op: Op) {
+    let (takes, gives) = op.effect()
+    self.take(takes)
+    self.gives(gives)
+}
+
+fn Finder.plain(self, i: Int, op: Op, code: Int) {
+    if code > LAST_THAT_MOVES {
+        return self.other(op)
+    }
+    match op {
+        _ if op == DROP => { self.at[i] = self.pop() }
+        _ if op == ELSE || op == END => self.leaves(i, op),
+        _ if op == RETURN || op == UNREACHABLE => {
+            if op == RETURN {
+                self.result(i)
+            }
+            self.stops()
+        }
+        _ => self.other(op),
+    }
+}
+
+fn Finder.local(self, local: Int) -> Int { if self.local_is[local] { local } else { OTHER } }
+
+fn Finder.push(self, i: Int, place: Int) {
+    self.at[i] = place
+    self.stack.push(place)
+}
+
+fn Finder.gives(self, count: Int) {
+    for _ in 0..count {
+        self.stack.push(OTHER)
+    }
+}
+
+fn Finder.makes(self, i: Int, ty: Int) {
+    let count = self.m.sizes[ty].0
+    if !self.m.wholes.contains_key(ty) {
+        self.take(count)
+        self.stack.push(OTHER)
+        return
+    }
+    let whole = self.m.wholes[ty]
+    let made = self.place(whole.base)
+    self.places[made].is_made = true
+    let below = self.stack.len() - count
+    let values = self.stack[below..self.stack.len()]
+    if values.iter().any(fn(value) { value != OTHER }) {
+        self.fields[i] = values
+        for (k, value) in values.iter().enumerate() {
+            if value != OTHER {
+                self.within.push(Within { of: made, part: whole.at[k], value })
+            }
+        }
+    }
+    for _ in 0..count {
+        let _ = self.pop()
+    }
+    self.push(i, place: made)
+}
+
+fn Finder.reads(self, i: Int, ty: Int, field: Int) {
+    let value = self.pop()
+    self.at[i] = value
+    if value != OTHER {
+        match self.m.wholes.get(ty) {
+            Some(whole) => {
+                self.typed(place: value, ty: whole.base)
+                let of = self.of(value)
+                of.read = of.read | 1 << whole.at[field]
+            }
+            None => self.uses(value),
+        }
+    }
+    self.stack.push(OTHER)
+}
+
+fn Finder.casts(self, i: Int, ty: Int) {
+    let value = self.pop()
+    if value != OTHER {
+        match self.m.wholes.get(ty) {
+            Some(whole) => self.typed(place: value, ty: whole.base),
+            None => self.uses(value),
+        }
+    }
+    self.push(i, place: value)
+}
+
+fn Finder.calls(self, i: Int, func: Int) {
+    let (params, results) = self.m.func_size(func)
+    self.take(params)
+    if let Some(ty) = self.m.in_parts.get(func) {
+        let made = self.place(ty)
+        self.places[made].is_made = true
+        self.push(i, place: made)
+    } else {
+        self.gives(results)
+    }
+}
+
+// Where code goes on.
+
+fn Finder.control(self, i: Int, op: Op) {
+    match op {
+        .Block(val) => self.opens_block(i, val, is_loop: false),
+        .If(val) => {
+            let _ = self.pop()
+            self.opens_block(i, val, is_loop: false)
+        }
+        .Loop | .Try { .. } => self.opens_block(i, None, is_loop: op == .Loop),
+        .Br(label) => {
+            self.branches(i, label)
+            self.stops()
+        }
+        .BrIf(label) => {
+            let _ = self.pop()
+            self.may_branch(label)
+        }
+        .BrTable { labels, default } => {
+            let _ = self.pop()
+            for label in labels + [default] {
+                self.may_branch(label)
+            }
+            self.stops()
+        }
+        _ => {}
+    }
+}
+
+fn Finder.opens_block(self, i: Int, val: Option<Val>, is_loop: Bool) {
+    let result = val.map(fn(given) { self.place_for(given) })
+    self.at[i] = result.unwrap_or(OTHER)
+    self.around.push(Around { below: self.stack.len(), result, is_loop })
+}
+
+fn Finder.label(self, label: Int) -> Option<Around> { self.around.get(self.around.len() - 1 - label) }
+
+fn Finder.branches(self, i: Int, label: Int) {
+    match self.label(label) {
+        Some(around) => {
+            if let (Some(result), false) = (around.result, around.is_loop) {
+                self.goes(i, to: result)
+            }
+        }
+        None => self.result(i),
+    }
+}
+
+/// The code may go to the label, and else goes on with the value it would give there: that is
+/// kept whole.
+fn Finder.may_branch(self, label: Int) {
+    if let Some(Around { result: Some(result), is_loop: false, .. }) = self.label(label) {
+        if let Some(value) = self.stack.last() {
+            self.uses(value)
+        }
+        self.uses(result)
+    }
+}
+
+/// The code of an if's first branch or of a block is over.
+fn Finder.leaves(self, i: Int, op: Op) {
+    let around = self.around[self.around.len() - 1]
+    if let Some(result) = around.result {
+        self.goes(i, to: result)
+    }
+    self.starts(op, around)
+}
+
+fn Finder.starts(self, op: Op, around: Around) {
+    while self.stack.len() > around.below {
+        let _ = self.stack.pop()
+    }
+    if op == END {
+        let _ = self.around.pop()
+        if let Some(result) = around.result {
+            self.stack.push(result)
+        }
+    }
+}
+
+/// The code from here to the end of its block never runs.
+fn Finder.stops(self) { self.skipped = 1 }
+
+/// Go past an instruction that never runs. What this gives says so, or that it ends that.
+fn Finder.skip(self, op: Op) -> Int {
+    match op {
+        .Block(_) | .Loop | .If(_) | .Try { .. } => { self.skipped += 1 }
+        _ if op == END && self.skipped > 1 => { self.skipped -= 1 }
+        _ if op == END || op == ELSE && self.skipped == 1 => {
+            self.skipped = 0
+            self.starts(op, self.around[self.around.len() - 1])
+            return OTHER
+        }
+        _ => {}
+    }
+    NEVER_RUNS
+}
+
+// What was found.
+
+fn Finder.keeps(self, place: Place) -> Bool {
+    if place.is_used || !place.is_made {
+        return false
+    }
+    !place.is_opened || self.m.wholes[place.ty].is_small()
+}
+
+fn Finder.found(self) -> Found {
+    // A value within one that stays a struct, or that is read from it, is used as a whole.
+    var changes = true
+    while changes {
+        changes = false
+        for one in self.within {
+            let (of, value) = (self.of(one.of), self.of(one.value))
+            if !value.is_used && (!self.keeps(of) || of.read >> one.part & 1 == 1) {
+                value.is_used = true
+                changes = true
+            }
+        }
+    }
+    let kept = self.places.iter().map(fn(place) {
+        if place.next is Some(_) || !self.keeps(place) {
+            return None
+        }
+        let whole = self.m.wholes[place.ty]
+        Some(Kept { whole, parts: whole.all().iter().filter(fn(part) { place.read >> part & 1 == 1 }).to_list() })
+    }).to_list()
+    Found { at: self.at, opens: self.opens, fields: self.fields, kept: (0..kept.len()).iter().map(fn(i) { kept[self.group(i)] }).to_list() }
+}

@@ -1,0 +1,95 @@
+// Tests of stays.sq.
+use @/builder_test/small_runtime
+use @/structs/Field
+
+/// The numbers of a struct of two Ints, of an Option's struct and its `Some` of an Int, and of
+/// a list's array; and of a function that gives such an Option as its parts, and one that
+/// takes the pair.
+pub let PAIR = 3
+pub let OPTION = 4
+pub let SOME = 5
+let ITEMS = 6
+pub let GIVES = 2
+pub let TAKES = 3
+
+/// A module with those.
+pub fn with_wholes() -> Builder {
+    let m = Builder.new(small_runtime())
+    for count in [2, 1, 2] {
+        let _ = m.plain_struct([Field.plain(.I64, false)].repeat(count), is_final: false, of: None)
+    }
+    m.define_array(m.reserve_type(), .Ref(PAIR))
+    if let (Some(pair), Some(option)) = (Whole.plain(PAIR, of: None, [.I64, .I64]), Whole.of_enum(OPTION, [(OPTION, [], false), (SOME, [.I64], false)])) {
+        m.wholes[PAIR] = pair
+        m.wholes[OPTION] = option
+        m.wholes[SOME] = Whole { base: OPTION, of: None, parts: option.parts, at: [0, 1], cases: option.cases }
+    }
+    m.in_parts[m.add_func(m.func_type(params: [.I64], results: [.I32, .I64]))] = OPTION
+    let _ = m.add_func(m.func_type(params: [.Ref(PAIR)], results: []))
+    m
+}
+
+/// The parts kept of what the local 1, a `val`, has in a function of an Int.
+fn kept(ops: List<Op>, val: Val) -> Option<List<Int>> {
+    let found = with_wholes().find(ops, [.I64, val], params: 1, gives_parts: false)
+    found.kept[1].map(fn(kept) { kept.parts })
+}
+
+let MAKES: List<Op> = [.LocalGet(0), .LocalGet(0), .New(PAIR), .LocalSet(1)]
+
+test "a struct that is only read is not needed" {
+    let reads = fn(field: Int) -> List<Op> { [.LocalGet(1), .Get { ty: PAIR, field }, DROP] }
+    assert_eq((kept(MAKES, .Ref(PAIR)), kept(MAKES + reads(1), .Ref(PAIR)), kept(MAKES + reads(1) + reads(0), .Ref(PAIR))), (Some([]), Some([1]), Some([0, 1])))
+    // A local of another type holds it whole.
+    assert_eq(kept(MAKES, .Any), None)
+}
+
+test "one that is used as a whole is" {
+    let uses = fn(ops: List<Op>) { kept(MAKES + [.LocalGet(1)] + ops, .Ref(PAIR)) }
+    assert_eq((uses([.Call(TAKES)]), uses([.ArrayOf { ty: ITEMS, count: 1 }, DROP]), uses([RETURN])), (None, None, None))
+    assert_eq((uses([.LocalGet(1), .Plain(0xd3), DROP]), uses([.Cast(ITEMS), DROP]), uses([.Null(PAIR), .I32(1), .Select(.Ref(PAIR)), DROP])), (None, None, None))
+    assert_eq(uses([DROP]), Some([]))
+}
+
+test "one that is not made here has nothing to gain" {
+    assert_eq(kept([.Null(PAIR), .LocalSet(1)], .Ref(PAIR)), None)
+}
+
+test "what comes out of blocks is what went in" {
+    let either = fn(other: List<Op>) -> List<Op> {
+        let last: List<Op> = [END, .LocalTee(1), .Get { ty: PAIR, field: 0 }, DROP]
+        [Op.I32(1), .If(Some(.Ref(PAIR))), .LocalGet(0), .LocalGet(0), .New(PAIR), ELSE] + other + last
+    }
+    assert_eq(kept(either([.Null(PAIR)]), .Ref(PAIR)), Some([0]))
+    // A struct that is there already is small, and can be taken apart.
+    assert_eq(kept(either([.I32(0), .GlobalGet(0), .Array { code: 0x0b, ty: ITEMS }]), .Ref(PAIR)), Some([0]))
+    assert_eq(kept(either([.LocalGet(0), RETURN, .Block(None), END]), .Ref(PAIR)), Some([0]))
+    assert_eq(kept(either([UNREACHABLE]), .Ref(PAIR)), Some([0]))
+    let leaves = fn(op: Op) -> List<Op> { [Op.Block(Some(.Ref(PAIR)))] + MAKES + [.LocalGet(1), .I32(0), op, .Br(0), END, DROP] }
+    assert_eq((kept(leaves(DROP), .Ref(PAIR)), kept(leaves(.BrIf(0)), .Ref(PAIR))), (Some([]), None))
+    let table = Op.BrTable { labels: [0], default: 0 }
+    assert_eq(kept([Op.Block(Some(.Ref(PAIR)))] + MAKES + [.LocalGet(1), .I32(0), table, END, DROP], .Ref(PAIR)), None)
+}
+
+test "a call's result, and what an enum's case holds" {
+    let code: List<Op> = [.LocalGet(0), .Call(GIVES), .LocalTee(1), .Get { ty: OPTION, field: 0 }, DROP, .LocalGet(1), .Cast(SOME), .Get { ty: SOME, field: 1 }, DROP]
+    assert_eq((kept(code, .Ref(OPTION)), kept(code[0..5], .Ref(OPTION))), (Some([0, 1]), Some([0])))
+    let m = with_wholes()
+    assert_eq((m.has_parts(code), m.has_parts([.New(PAIR)]), m.has_parts([.Call(TAKES), .New(9)])), (true, true, false))
+    assert_eq((m.gives_parts(.Call(GIVES)), m.gives_parts(.Call(TAKES)), m.gives_parts(RETURN)), (true, false, false))
+}
+
+test "a struct within one that nothing reads is not needed" {
+    let m = with_wholes()
+    let outer = m.plain_struct([Field.plain(.Ref(PAIR), false)], is_final: true, of: None)
+    if let Some(whole) = Whole.plain(outer, of: None, [.Ref(PAIR)]) {
+        m.wholes[outer] = whole
+    }
+    let within = fn(after: List<Op>) {
+        let found = m.find([Op.LocalGet(0), .LocalGet(0), .New(PAIR), .New(outer)] + after + [DROP], [.I64], params: 1, gives_parts: false)
+        found.kept.iter().map(fn(kept) { kept is Some(_) }).to_list()
+    }
+    assert_eq(within([]), [false, true, true])
+    // The one that is read is a struct, but not the one that it was in.
+    assert_eq(within([.Get { ty: outer, field: 0 }]), [false, false, true])
+}

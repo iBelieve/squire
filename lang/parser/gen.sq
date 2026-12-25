@@ -267,6 +267,10 @@ pub fn Gen.define(self, index: Int) -> Result<Nil, Str> {
     let m = self.c.m
     m.name_func(index, self.name)
     m.name_locals(index, self.local_names.iter().to_list())
+    // One that can suspend did this before it saved its locals.
+    if !self.can_suspend() {
+        self.unbox(m.in_parts.get(index).map(fn(ty) { m.wholes[ty] }))
+    }
     let (ops, locals) = packed(self.code, m.layouts, self.locals)
     let needed = locals.len() - self.params
     if needed > MAX_LOCALS {

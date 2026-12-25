@@ -14,6 +14,7 @@
 use @/module/{Code, Func, Global, HostFunc, Names, Parts, Print, Section, Segment}
 use @/ops/{Op, Sink, Val, function_code, value_code}
 use @/structs/{Field, Layout}
+use @/whole/{Whole, type_sizes}
 
 /// The runtime that every compiled program carries, as lang/rt/link.rs makes it.
 pub record Runtime {
@@ -90,6 +91,14 @@ pub class Builder {
     var types: List<Bytes>,
     /// The layouts of the structs whose fields are not kept as code handles them.
     var layouts: Map<Int, Layout>,
+    /// The parameters and results of each function type, and the fields of each struct.
+    var sizes: List<(Int, Int)>,
+    /// The structs whose values code may keep the parts of instead (unboxing.sq).
+    var wholes: Map<Int, Whole>,
+    /// The functions that give a value of such a struct as its parts.
+    var in_parts: Map<Int, Int>,
+    /// The globals with a struct that never changes, and what makes it: its type and fields.
+    var constants: Map<Int, (Int, List<Op>)>,
     var func_types: Map<Str, Int>,
     /// Its functions: the type, and the code once generated.
     var funcs: List<Func>,
@@ -118,6 +127,14 @@ pub class Builder {
 
 fn numbered(names: List<(Str, U32)>) -> Map<Str, Int> { Map.from(names.iter().map(fn(one) { (one.0, int(one.1)) })) }
 
+/// The sizes of its types, as `Builder.sizes` has them.
+fn Runtime.sizes(self) -> List<(Int, Int)> {
+    let of_types = self.sections.iter().find(fn(section) { section.id == 1 })
+    let read = match of_types { Some(section) => type_sizes(section.items, int(section.count)), None => [] }
+    // A test's runtime may not say what its types are.
+    read + [(0, 0)].repeat(int(self.types) - read.len())
+}
+
 pub fn Builder.new(runtime: Runtime) -> Builder {
     Builder {
         runtime,
@@ -127,6 +144,10 @@ pub fn Builder.new(runtime: Runtime) -> Builder {
         tags_at: numbered(runtime.tag_names),
         types: [],
         layouts: Map(),
+        sizes: runtime.sizes(),
+        wholes: Map(),
+        in_parts: Map(),
+        constants: Map(),
         func_types: Map(),
         funcs: [],
         imports: [],
@@ -157,6 +178,7 @@ pub fn Builder.rt_tag(self, name: Str) -> Int { self.tags_at[name] }
 /// A type's number, to define it later.
 pub fn Builder.reserve_type(self) -> Int {
     self.types.push(bytes(0))
+    self.sizes.push((0, 0))
     int(self.runtime.types) + self.types.len() - 1
 }
 
@@ -182,6 +204,7 @@ pub fn Builder.define_struct(self, index: Int, layout: Layout, is_final: Bool, o
         layout.write(sink)
     })
     self.layouts[index] = layout
+    self.sizes[index] = (layout.fields.len(), 0)
 }
 
 /// A struct type whose fields are kept as code handles them, in their order.
@@ -206,6 +229,7 @@ pub fn Builder.define_array(self, index: Int, item: Val) {
 }
 
 pub fn Builder.define_func_type(self, index: Int, params: List<Val>, results: List<Val>) {
+    self.sizes[index] = (params.len(), results.len())
     self.define_type(index, fn(sink) { Signature { params, results }.write(sink) })
 }
 
@@ -230,6 +254,17 @@ pub fn Builder.plain_func_type(self, params: List<Val>, results: List<Val>) -> I
         self.plain.push(one)
     }
     PLAIN + i
+}
+
+/// How many parameters and results the function `index` has.
+pub fn Builder.func_size(self, index: Int) -> (Int, Int) {
+    let known = self.runtime.funcs.len()
+    let ty = int(if index < known { self.runtime.funcs[index].ty } else { self.funcs[index - known].ty })
+    if ty >= PLAIN {
+        let one = self.plain[ty - PLAIN]
+        return (one.params.len(), one.results.len())
+    }
+    self.sizes[ty]
 }
 
 // Functions and globals.
