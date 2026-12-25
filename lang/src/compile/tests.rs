@@ -1656,7 +1656,7 @@ where
     fn done(&self, wait: bool) -> Option<(u32, Result<crate::value::Value, String>)> {
         let mut waits = self.waits.borrow_mut();
         for call in waits.calls.iter_mut().filter(|c| c.0 >= u32::MAX - SOON) {
-            call.0 += 1;
+            call.0 = call.0.saturating_add(1);
         }
         if let Some(i) = waits.calls.iter().position(|c| c.0 == u32::MAX) {
             let (_, call, value) = waits.calls.remove(i);
