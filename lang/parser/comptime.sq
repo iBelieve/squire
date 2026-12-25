@@ -46,9 +46,12 @@ pub class Comptime {
     var in_files: Bool,
     /// The value of each `const`, as the code writes it: those of earlier inputs too.
     var consts: Map<Str, Expr>,
+    /// The value each const had where a comptime parameter was given it: those of earlier
+    /// inputs too, as their copies stay.
+    var used: Map<Str, Option<Fixed>>,
 }
 
-pub fn Comptime.new() -> Comptime { Comptime { fns: Map(), places: Map(), calls: [], made: Map(), origins: [], copies: [], counts: Map(), called: Set(), named: Set(), in_files: false, consts: Map() } }
+pub fn Comptime.new() -> Comptime { Comptime { fns: Map(), places: Map(), calls: [], made: Map(), origins: [], copies: [], counts: Map(), called: Set(), named: Set(), in_files: false, consts: Map(), used: Map() } }
 
 /// How deep in each other the types of a copy can be: a function that calls itself
 /// with a larger type each time would have no end of copies.
@@ -67,6 +70,7 @@ pub fn Checker.note_comptime(self, input: Input) {
     fresh.fns = take(self.comptime.fns)
     fresh.in_files = self.comptime.in_files
     fresh.consts = take(self.comptime.consts)
+    fresh.used = take(self.comptime.used)
     self.comptime = fresh
     for i in 0..input.program.len() {
         let stmt = input.program[i]
@@ -118,8 +122,15 @@ fn Checker.given_here(self, of: Str, note: Note, args: List<Arg>) -> List<Option
     let params = match self.comptime.fns.get(of) { Some((def, _)) => def.params, None => [] }
     var given: List<Option<Fixed>> = []
     for (i, (value, of_call)) in all.iter().enumerate() {
-        let width = match params.get(i) { Some(Param { ty: Some(.Named { name, .. }), .. }) => width_named(name.means), _ => None }
-        given.push(self.fixed_of(value, values: Map(), depth: 0, is_local: fn(n) { of_call && self.local(n) is Some(_) }, width))
+        let fixed = match params.get(i) {
+            Some(Param { comptime: true, ty, .. }) => {
+                let width = match ty { Some(.Named { name, .. }) => width_named(name.means), _ => None }
+                self.fixed_of(value, values: Map(), depth: 0, is_local: fn(n) { of_call && self.local(n) is Some(_) }, width)
+            }
+            // Only a comptime parameter's value is in a copy.
+            _ => None,
+        }
+        given.push(fixed)
     }
     given
 }
@@ -176,6 +187,9 @@ pub fn Checker.copy_for(self, call: ComptimeCall) -> Result<(Str, Option<Copy>),
     }
     // Copies for new types end, as types are only so deep; copies for new values need not.
     let counted = "{call.of} for {comptime.iter().map(fn(ty) { ty.shown() }).to_list().join(", ")}"
+    if self.comptime.counts.get(call.of).unwrap_or(0) >= MOST_ALL_COPIES {
+        return Err("{call.of} would have more than {MOST_ALL_COPIES} copies, one for each set of comptime types and values it is called with: does it call itself with a new type each time? Every branch of a copy is checked")
+    }
     if self.comptime.counts.get(counted).unwrap_or(0) >= MOST_COPIES {
         return Err("{call.of} has a copy for each set of comptime values it is called with, and it would have more than {MOST_COPIES}: does it call itself with a new value each time? Every branch of a copy is checked, so use a comptime for instead")
     }
@@ -193,6 +207,7 @@ pub fn Checker.copy_for(self, call: ComptimeCall) -> Result<(Str, Option<Copy>),
     self.comptime.origins.push(place)
     self.comptime.copies.push(name)
     self.comptime.counts.insert(counted, self.comptime.counts.get(counted).unwrap_or(0) + 1)
+    self.comptime.counts.insert(call.of, self.comptime.counts.get(call.of).unwrap_or(0) + 1)
     let stmt = Stmt { kind: .Fn(copy), public: false, comptime: false, ..origin }
     Ok((name, Some(Copy { stmt, fieldless: copier.fieldless })))
 }
@@ -340,12 +355,12 @@ fn Checker.typed_of(self, expr: Expr, values: Map<Str, Given>, depth: Int, is_lo
         .Var(name) | .Argument(name) => match values.get(name.text) {
             Some(given) => Some(given),
             None if is_local(name.text) => None,
-            None => self.const_typed(name, depth, width),
+            None => self.const_typed(name, depth),
         },
         .Negative(inner) => negative(deeper(inner, width)?),
         .Not(inner) => not(deeper(inner, width)?),
         .Binary { op, left, right } => binary(op, (left, right), width, deeper),
-        .Call { callee, args } if args.len() == 1 => converted(callee, deeper(args[0].value, None)?),
+        .Call { callee, args } if args.len() == 1 && converter_width(callee) is Some(_) => converted(callee, deeper(args[0].value, None)?),
         .Block(body) if body.len() == 1 => match body[0].kind { .Expr(only) => deeper(only, width), _ => None },
         .Bool(b) => Some(Given { value: .Bool(b), width: None }),
         kind => Some(Given { value: kind.literal()?, width }),
@@ -353,13 +368,28 @@ fn Checker.typed_of(self, expr: Expr, values: Map<Str, Given>, depth: Int, is_lo
 }
 
 /// The value of the const `name`, if it is known as the program is built.
-fn Checker.const_typed(self, name: Name, depth: Int, width: Option<Width>) -> Option<Given> {
+fn Checker.const_typed(self, name: Name, depth: Int) -> Option<Given> {
     if !self.consts.contains(name.means) {
         return None
     }
     // At the prompt, a new value for the const would not reach the copy made for this one.
     self.use_global(value_of(name.means))
-    self.typed_of(self.comptime.consts.get(name.means)?, values: Map(), depth: depth + 1, is_local: fn(_n) { false }, width)
+    let value = self.const_value(name.means, depth)
+    self.comptime.used.insert(name.means, value.map(fn(v) { v.value }))
+    value
+}
+
+/// The value of the const `name`, worked out in its type.
+fn Checker.const_value(self, name: Str, depth: Int) -> Option<Given> {
+    let width = match self.known.globals.get(name) { Some(global) => match global.scheme.ty { .Integer(w) => Some(w), _ => None }, None => None }
+    self.typed_of(self.comptime.consts.get(name)?, values: Map(), depth: depth + 1, is_local: fn(_n) { false }, width)
+}
+
+/// Whether the const `name` now has another value than a comptime parameter was given.
+pub fn Checker.comptime_value_changed(self, name: Str) -> Bool {
+    let Some(was) = self.comptime.used.get(name) else { return false }
+    let now = if self.consts.contains(name) { self.const_value(name, depth: 0).map(fn(v) { v.value }) } else { None }
+    now is None || now != was
 }
 
 /// `left op right`, if both are known: each worked out by `deeper` in the type it wants.
@@ -395,10 +425,15 @@ fn typed(n: Integer, width: Width) -> Option<Given> {
     if width.fits(n) { Some(Given { value: .Int(n), width: Some(width) }) } else { None }
 }
 
+/// The type of number that `callee` makes, if it is a built-in function that makes one.
+fn converter_width(callee: Expr) -> Option<Width> {
+    let .Var(f) = callee.kind else { return None }
+    WIDTHS.iter().find(fn(w) { converter(w) == f.means })
+}
+
 /// What `callee(given)` makes, if `callee` makes a number of a type that holds `given`.
 fn converted(callee: Expr, given: Given) -> Option<Given> {
-    let .Var(f) = callee.kind else { return None }
-    let width = WIDTHS.iter().find(fn(w) { converter(w) == f.means })?
+    let width = converter_width(callee)?
     match given.value {
         .Int(n) => typed(n, width),
         .Char(c) => typed(Integer { negative: false, size: u64(c) }, width),
@@ -911,6 +946,9 @@ let MOST_ROUNDS = 1024
 /// The most copies of one function for one set of types: one that calls itself with another
 /// value each time would have no end of them.
 let MOST_COPIES = 64
+
+/// The most copies of one function, for all its types.
+let MOST_ALL_COPIES = 512
 
 /// `comptime for name in start..end { body }`: the body once for each number, in a block of
 /// its own.

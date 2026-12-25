@@ -555,6 +555,7 @@ static CODES: &[Code] = &[
             "is comptime, so it is a number",
             "is comptime, and only a function at the top level",
             "has a copy for each set of comptime values",
+            "copies, one for each set of comptime types",
         ],
     },
     Code {

@@ -331,7 +331,7 @@ fn Checker.keeps_type(self, input: Input, name: Str, at: Int) -> Result<Nil, Str
     let settled = if global.kind == .Fn { ty } else { self.unknowns.effects.settled_type(ty, labels: false) }
     global.scheme = Scheme { ty: settled, ..global.scheme }
     let Some(old) = input.known.globals.get(name) else { return Ok(nil) }
-    if old.value is Some(_) && old.value != global.value {
+    if (old.value is Some(_) && old.value != global.value) || self.comptime_value_changed(name) {
         self.at = stmt.at
         no_users("{name} would have another value", self.users_of(input, [value_of(name)], fn(_, user) { user.uses.contains(value_of(name)) }))?
     }

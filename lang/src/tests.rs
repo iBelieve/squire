@@ -7519,6 +7519,46 @@ fn comptime_values_at_the_prompt() {
     );
 }
 
+/// A const that a copy has the value of cannot change without its users, however it is
+/// worked out; a const that only a plain parameter is given can.
+#[test]
+fn consts_in_copies_at_the_prompt() {
+    let f = "fn f(comptime n: Int) -> Int { n }";
+    assert_eq!(
+        eval(&[
+            f,
+            "const N = 1 << 2",
+            "fn g() -> Int { f(n: N) }",
+            "const N = 1 << 3"
+        ])
+        .last()
+        .unwrap(),
+        "type error: N would have another value, but g uses it: redefine it too, in the same input"
+    );
+    let h = "fn h(comptime k: Int, m: Int) -> Int { k + m }";
+    assert_eq!(
+        eval(&[
+            h,
+            "const N = 3",
+            "fn g() -> Int { h(k: 1, m: N) }",
+            "const N = 5",
+            "g()"
+        ]),
+        ["6 : Int"]
+    );
+}
+
+/// A function that calls itself with new types has a limit on its copies too.
+#[test]
+fn copies_for_new_types_end() {
+    let source = "fn f<comptime T>(x: T) -> Int { f(x: (x, 1)) + f(x: (1, x)) + f(x: (x, true)) }\nf(1)";
+    let found = eval(&[source]);
+    assert!(
+        found.last().unwrap().contains("would have more than 512 copies"),
+        "{found:?}"
+    );
+}
+
 /// A function with a comptime type parameter has a copy for each type, however many there are.
 #[test]
 fn copies_for_many_types() {
