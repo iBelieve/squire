@@ -69,6 +69,17 @@ pub fn Poly1305.add(self, data: Bytes) -> Nil
     }
 }
 
+/// Go on with `data`, the end of the message, whose last block can be short.
+pub fn Poly1305.add_end(self, data: Bytes) -> Nil {
+    let whole = data.len() - data.len() % BLOCK
+    self.add(data[0..whole])
+    if whole < data.len() {
+        // A 1 says where it ends, in the place that a whole block has it.
+        let last = data[whole..data.len()] + bytes([1]) + bytes(whole + BLOCK - 1 - data.len())
+        self.sum = self.sum.plus(Number.read(secret(last), 0, top: 0)).times(self.r)
+    }
+}
+
 fn Number.plus(self, other: Number) -> Number {
     Number {
         a: self.a.wrapping_add(other.a),

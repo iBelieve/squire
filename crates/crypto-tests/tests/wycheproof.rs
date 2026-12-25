@@ -75,6 +75,28 @@ fn p256() {
     });
 }
 
+/// The fields are the public key, the message and the signature. The
+/// `acceptable` ones have keys that nobody makes who follows the standard, which
+/// says nothing of them.
+#[test]
+fn ed25519() {
+    let vectors = include_str!("../vectors/ed25519.txt");
+    check("ed25519", vectors, |verdict, _, answer| {
+        verdict == "acceptable" || answer == (verdict == "valid").to_string()
+    });
+}
+
+/// The fields are the random bytes, the public key, the encrypted secret and the
+/// secret. The file has a fifth of the valid ones: each is 5 KB.
+#[test]
+fn mlkem768() {
+    let vectors = include_str!("../vectors/mlkem768.txt");
+    check("mlkem768", vectors, |verdict, fields, answer| match verdict {
+        "valid" => answer == format!("{} {}", fields[2], fields[3]),
+        _ => answer == "none",
+    });
+}
+
 /// The fields are the key, the data and the start of the hash.
 #[test]
 fn hmac() {
@@ -117,6 +139,8 @@ fn speed() {
         ("aes-gcm", "ms for 1 MiB in 64 messages"),
         ("x25519", "ms for 64 public keys and shared secrets"),
         ("p256", "ms for 64 public keys and shared secrets"),
+        ("mlkem768", "ms for 64 shared secrets"),
+        ("ed25519", "ms for 64 public keys, signatures and checks"),
     ] {
         let mut program = Program::start();
         let mut time = || {

@@ -1,0 +1,39 @@
+// Tests of keys.sq.
+
+const HOST = "host-key 000102030405060708090a0b0c0d0e0f101112131415161718191A1B1C1D1E1F\n"
+// Made with `ssh-keygen -t ed25519`, which gave the fingerprint too.
+const LINE = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDLWxEZjeBDD88+BI079cDcocDwEsy9ed2s31qYIzdol"
+const FINGERPRINT = "SHA256:70md6z62W3QpHSlXez6lUoQ4NOY8Xh4qJvL6k5qNRA4"
+
+test "keys of OpenSSH's files may log in" {
+    let config = Config.parse("# keys\n{HOST}\n{LINE} me@laptop two\u{1b}\n{LINE}\n")?
+    assert_eq(config.skipped, [])
+    assert_eq(config.users.iter().map(fn(user) { user.name }).to_list(), ["me@laptop two", FINGERPRINT])
+    assert_eq(fingerprint(config.users[0].key), FINGERPRINT)
+    assert_eq(config.host.reveal(), bytes((0..32).iter().map(u8).to_list()))
+    assert_eq(config.host_public[0..4], bytes([0x03, 0xa1, 0x07, 0xbf]))
+}
+
+/// Why nobody logs in with `line`.
+fn why_not(line: Str) -> Str {
+    match UserKey.parse(line) { Ok(_) => "", Err(why) => why }
+}
+
+test "other lines let nobody in" {
+    let kind = "it does not start with ssh-ed25519, the only kind of key that can log in"
+    assert_eq(Config.parse("{HOST}ssh-rsa AAAA me")?.skipped, ["line 2: {kind}"])
+    // Options limit what a key may do, so it is not let in without them.
+    assert_eq(why_not("restrict {LINE}"), kind)
+    assert_eq(why_not("ssh-ed25519"), "the key is not a whole ed25519 key")
+    assert_eq(why_not("ssh-ed25519 !!"), "the key is not base64")
+    assert_eq(why_not(LINE.byte_slice(start: 0, end: LINE.byte_len() - 4)), "the key is not a whole ed25519 key")
+}
+
+test "there is one host key" {
+    let why = fn(text: Str) { match Config.parse(text) { Ok(_) => "", Err(why) => why } }
+    assert_eq(why(LINE), "there is no host-key line")
+    assert_eq(why("{HOST}{HOST}"), "line 2: a second host key")
+    for bad in ["host-key 12", "host-key zz", HOST.byte_slice(start: 0, end: HOST.byte_len() - 2)] {
+        assert_eq(why(bad), "line 1: a host key is 64 hex digits")
+    }
+}

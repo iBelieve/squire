@@ -1,0 +1,251 @@
+// What a channel runs: a shell (system/shell) on a terminal, for a command or for a
+// script, or the SFTP server (components/sftp).
+use squire:sftp/Sftp
+use squire:shells/Shells
+use @/channels/{MAX_INPUT, Request}
+use @/places/Places
+use @/queue/Queue
+use @/session/Session
+
+/// A command waits once this much of what it showed has not been sent.
+const MAX_UNSHOWN = 1 << 16
+
+const CTRL_C = u8(0x03)
+
+/// The shells on terminals. Two tasks use each at once.
+let shells: Places<Shell> = Places.new()
+
+/// Do what `channel` asked for, until either side is done.
+pub fn serve(session: Session, channel: Int, request: Request) {
+    let result = match request {
+        .Terminal => await serve_terminal(session, channel),
+        .Script => await serve_script(session, channel),
+        .Command { line, has_terminal } => await serve_command(session, channel, line, has_terminal),
+        .Files => Ok(await serve_files(session, channel)),
+    }
+    let has_failed = match result {
+        Ok(has_failed) => has_failed,
+        Err(why) => {
+            session.channels.show(channel, bytes("the shell failed: {why}\r\n"))
+            true
+        }
+    }
+    session.channels.finish(number: channel, status: if has_failed { 1 } else { 0 })
+}
+
+/// Wait until the client has most of what `channel` shows.
+fn until_shown(session: Session, channel: Int) {
+    await until(fn() { session.is_closed(channel) || session.channels.unshown(channel) < MAX_UNSHOWN })
+}
+
+/// Wait until something came on `channel`, or nothing more will.
+fn until_input(session: Session, channel: Int) {
+    await until(fn() { session.is_closed(channel) || session.channels.has_input(channel) })
+}
+
+/// What comes on `channel`.
+fn input_of(session: Session, channel: Int) -> Stream<Bytes, Str> {
+    while true {
+        await until_input(session, channel)
+        let part = session.channels.take_input(channel)
+        // It was all taken before it is over.
+        if part.len() == 0 { break }
+        yield part
+    }
+}
+
+/// Copy files for the client. Gives whether that failed. The console says why: the
+/// client would take a text for a part of the protocol.
+fn serve_files(session: Session, channel: Int) -> Bool {
+    let result = await pass_answers(session, channel)
+    if let Err(why) = result { print("cannot copy files: {why}") }
+    result is Err(_)
+}
+
+fn pass_answers(session: Session, channel: Int) -> Result<Nil, Str> {
+    for await answer in Sftp.serve(input_of(session, channel))? {
+        session.channels.show(channel, answer?)
+        await until_shown(session, channel)
+    }
+    Ok(nil)
+}
+
+/// A shell without a terminal, for the lines that the client sends. Gives whether
+/// the last one failed.
+fn serve_script(session: Session, channel: Int) -> Result<Bool, Str> {
+    let shell = await Shells.open(false)?
+    let input = Queue()
+    var shown = await shell.typed(bytes(0))?
+    while true {
+        shown = await run_line(session, channel, shell, shown, has_terminal: false)?
+        if shown.doing == .Over { return Ok(shown.has_failed) }
+        let line = await next_line(session, channel, input)?
+        if session.is_closed(channel) { return Ok(true) }
+        shown = match line {
+            Some(text) => await shell.enter(text)?,
+            None => await shell.end_input()?,
+        }
+    }
+}
+
+/// The next line that the client sends, or None after the last. `input` has what
+/// came after the one before.
+fn next_line(session: Session, channel: Int, input: Queue) -> Result<Option<Str>, Str> {
+    var line = input.line()
+    while line is None {
+        await until_input(session, channel)
+        let part = session.channels.take_input(channel)
+        if part.len() == 0 {
+            // The last line may have no end.
+            if input.len() == 0 { return Ok(None) }
+            input.add(bytes("\n"))
+        } else {
+            input.add(part)
+        }
+        line = input.line()
+        if line is None && input.len() > MAX_INPUT { return Err("a line is too long") }
+    }
+    Ok(line.map(text_of))
+}
+
+/// `line` as text. In one that is not UTF-8, all bytes that are not ASCII become
+/// marks.
+fn text_of(line: Bytes) -> Str {
+    if let Some(text) = line.utf8() { return text }
+    let text = StrBuilder()
+    for byte in line { text.push(bytes([byte]).utf8().unwrap_or("\u{fffd}")) }
+    text.to_str()
+}
+
+/// A shell for the command `line`. If the client `has_terminal`, that is raw: it
+/// shows lines as they are, and Ctrl-C comes as a byte. Gives whether the command
+/// failed.
+fn serve_command(session: Session, channel: Int, line: Str, has_terminal: Bool) -> Result<Bool, Str> {
+    let shell = await Shells.open(false)?
+    show(session, channel, await shell.typed(bytes(0))?, has_terminal)
+    let shown = await run_line(session, channel, shell, await shell.enter(line)?, has_terminal)?
+    Ok(shown.has_failed)
+}
+
+/// Show `first`, and what `shell` does after it, until it waits or is over: what it
+/// answered last.
+fn run_line(session: Session, channel: Int, shell: Shell, first: Shown, has_terminal: Bool) -> Result<Shown, Str> {
+    var shown = first
+    while true {
+        show(session, channel, shown, has_terminal)
+        await until_shown(session, channel)
+        if shown.doing != .Running { return Ok(shown) }
+        let is_stopped = session.is_closed(channel) || has_terminal && session.channels.take_input(channel).iter().any(fn(byte) { byte == CTRL_C })
+        if is_stopped {
+            shown = await shell.typed(bytes([CTRL_C]))?
+            show(session, channel, shown, has_terminal)
+        }
+        // The shell is done with what it stopped only here.
+        if shown.doing == .Running { shown = await shell.more()? } else { return Ok(shown) }
+    }
+}
+
+/// Show `shown` on `channel`. The client's terminal, if it `has_terminal`, needs to
+/// be told to go back to the start of a line.
+fn show(session: Session, channel: Int, shown: Shown, has_terminal: Bool) {
+    let text = if has_terminal { shown.text.replace(from: "\n", to: "\r\n") } else { shown.text }
+    session.channels.show(channel, bytes(text))
+}
+
+/// A shell on a client's terminal.
+class Terminal {
+    session: Session,
+    channel: Int,
+    /// The place of its shell.
+    place: Int,
+    /// What the shell does, as it answered last.
+    var doing: Doing,
+    /// Whether the shell is taking what was typed. It takes one thing at a time.
+    var is_busy: Bool,
+}
+
+/// A shell on a terminal. Gives whether its last command failed.
+fn serve_terminal(session: Session, channel: Int) -> Result<Bool, Str> {
+    let place = shells.add(await Shells.open(true)?)
+    let terminal = Terminal { session, channel, place, doing: .Waiting, is_busy: false }
+    // One passes on what is typed, also while the other runs a command, so that
+    // Ctrl-C can stop it. If one fails, so does the other.
+    let results = await at_once([
+        fn() { terminal.give_up_after(await terminal.pass_on()) },
+        fn() { terminal.give_up_after(await terminal.run_commands()) },
+    ])
+    shells.clear(place)
+    let _ = results[0]?
+    results[1]
+}
+
+fn Terminal.give_up_after(self, result: Result<Bool, Str>) -> Result<Bool, Str> {
+    if result is Err(_) { self.doing = .Over }
+    result
+}
+
+/// Pass `keys` on to the shell, and show what it answers.
+fn Terminal.press(self, keys: Bytes) -> Result<Nil, Str> {
+    await until(fn() { !self.is_busy })
+    self.is_busy = true
+    let result = await self.typed(keys)
+    self.is_busy = false
+    result
+}
+
+fn Terminal.typed(self, keys: Bytes) -> Result<Nil, Str> {
+    let shell = shells.at(self.place).ok_or("it is gone")?
+    let shown = await shell.typed(keys)?
+    self.doing = shown.doing
+    self.session.channels.show(self.channel, bytes(shown.text))
+    Ok(nil)
+}
+
+/// Pass on what is typed, until the shell does nothing any more.
+fn Terminal.pass_on(self) -> Result<Bool, Str> {
+    let (session, channel) = (self.session, self.channel)
+    await self.press(bytes(0))?
+    var has_ended = false
+    while true {
+        await until(fn() {
+            self.doing == .Over || session.is_closed(channel) || session.channels.has_input(channel) && !has_ended
+        })
+        if self.doing == .Over { return Ok(false) }
+        if session.is_closed(channel) {
+            // `run_commands` may be waiting for what runs.
+            if self.doing == .Running { await self.press(bytes([CTRL_C]))? }
+            return Ok(false)
+        }
+        let keys = session.channels.take_input(channel)
+        if keys.len() == 0 {
+            has_ended = true
+            await self.end_input()?
+        }
+        // With no keys, for what the shell does now.
+        await self.press(keys)?
+    }
+}
+
+fn Terminal.end_input(self) -> Result<Nil, Str> {
+    let _ = await shells.at(self.place).ok_or("it is gone")?.end_input()?
+    Ok(nil)
+}
+
+/// Run what is entered, until the shell is over or the channel is closed. Gives
+/// whether the last command failed.
+fn Terminal.run_commands(self) -> Result<Bool, Str> {
+    let (session, channel) = (self.session, self.channel)
+    var has_failed = false
+    while true {
+        await until(fn() { self.doing != .Waiting || session.is_closed(channel) })
+        if self.doing != .Running { return Ok(has_failed) }
+        // Nobody else can stop it, and it takes that only once it has started.
+        if session.is_closed(channel) { await self.press(bytes([CTRL_C]))? }
+        let shown = await shells.at(self.place).ok_or("it is gone")?.more()?
+        session.channels.show(channel, bytes(shown.text))
+        has_failed = shown.has_failed
+        // More may have been typed since the shell answered.
+        await self.press(bytes(0))?
+        await until_shown(session, channel)
+    }
+}

@@ -1632,7 +1632,7 @@ where
             "fetch" => (Some(0), Some(1)),
             "reshape" => (Some(1), Some(0)),
             "rest" => (None, Some(0)),
-            "soon" => (None, None),
+            "soon" | "next" => (None, None),
             other => panic!("no async import {other}"),
         };
         let args: Vec<_> = func
@@ -1649,6 +1649,7 @@ where
                 0 => return Ok(Called::Done(value)),
                 ticks => waits.now + ticks,
             },
+            None if func.name == "next" => u32::MAX - 1,
             None => u32::MAX - SOON,
         };
         Ok(Called::UnderWay(waits.add(due, value)))
@@ -1657,7 +1658,7 @@ where
     fn done(&self, wait: bool) -> Option<(u32, Result<crate::value::Value, String>)> {
         let mut waits = self.waits.borrow_mut();
         for call in waits.calls.iter_mut().filter(|c| c.0 >= u32::MAX - SOON) {
-            call.0 += 1;
+            call.0 = call.0.saturating_add(1);
         }
         if let Some(i) = waits.calls.iter().position(|c| c.0 == u32::MAX) {
             let (_, call, value) = waits.calls.remove(i);
@@ -1956,23 +1957,25 @@ fn world_compiled(source: &Source, steps: &[Step]) -> Vec<String> {
             })
             .unwrap();
     }
-    waiter
-        .func_new_concurrent("soon", |_, _, _, _| {
-            Box::pin(async move {
-                let mut polls = 0;
-                std::future::poll_fn(|cx| {
-                    polls += 1;
-                    cx.waker().wake_by_ref();
-                    match polls > SOON {
-                        true => std::task::Poll::Ready(()),
-                        false => std::task::Poll::Pending,
-                    }
+    for (name, looks) in [("soon", SOON), ("next", 1)] {
+        waiter
+            .func_new_concurrent(name, move |_, _, _, _| {
+                Box::pin(async move {
+                    let mut polls = 0;
+                    std::future::poll_fn(|cx| {
+                        polls += 1;
+                        cx.waker().wake_by_ref();
+                        match polls > looks {
+                            true => std::task::Poll::Ready(()),
+                            false => std::task::Poll::Pending,
+                        }
+                    })
+                    .await;
+                    Ok(())
                 })
-                .await;
-                Ok(())
             })
-        })
-        .unwrap();
+            .unwrap();
+    }
     let mut store = wasmtime::Store::new(&engine, Printed::default());
     store.limiter(|printed| printed);
     // With an async import, the store runs async, as the kernel's do.
@@ -4686,6 +4689,7 @@ fn an_async_export_runs_its_tasks_to_the_end() {
             ("both", vec![Arg::U32(7)]),
             ("overlaps", vec![]),
             ("spins", vec![]),
+            ("hears", vec![]),
             ("churns", vec![Arg::U32(200)]),
             ("fails", vec![]),
         ],
@@ -4718,6 +4722,7 @@ fn an_async_export_runs_its_tasks_to_the_end() {
             "second of two: 20",
             "slow: 30",
             "soon came while the other ran",
+            "heard in time: true",
             "churned [13107400, 13107400]",
             "ok starts",
             "fails: error: index 0 is out of range (the length is 0)",
