@@ -8,8 +8,8 @@ use squire_engine::Tier;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::OnceLock;
 use std::pin::Pin;
+use std::sync::OnceLock;
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 use wasmtime::component::{
@@ -88,7 +88,11 @@ impl Shell {
             _ => Doing::Waiting,
         };
         let has_failed = self.has_failed;
-        Shown { text, doing, has_failed }
+        Shown {
+            text,
+            doing,
+            has_failed,
+        }
     }
 
     fn typed(&mut self, bytes: Vec<u8>) -> Shown {
@@ -341,7 +345,10 @@ impl shells::Host for Host {}
 
 impl shells::HostWithStore<Host> for HasSelf<Host> {
     async fn open(host: &Accessor<Host, Self>, is_terminal: bool) -> Result<Resource<Shell>, String> {
-        let shell = Shell { is_terminal, ..Shell::default() };
+        let shell = Shell {
+            is_terminal,
+            ..Shell::default()
+        };
         Ok(host.with(|mut access| access.get().table.push(shell).unwrap()))
     }
 }
@@ -432,12 +439,20 @@ async fn run(port: TcpListener, config: String) {
     });
     let mut linker = Linker::new(engine);
     bindings::Machine::add_to_linker::<_, HasSelf<Host>>(&mut linker, |host| host).unwrap();
-    let host = Host { table: ResourceTable::new(), start: Instant::now(), port: Some(port) };
+    let host = Host {
+        table: ResourceTable::new(),
+        start: Instant::now(),
+        port: Some(port),
+    };
     let mut store = Store::new(engine, host);
     // Nothing moves the engine's epoch on.
     store.set_epoch_deadline(1);
-    let server = bindings::Machine::instantiate_async(&mut store, component, &linker).await.unwrap();
+    let server = bindings::Machine::instantiate_async(&mut store, component, &linker)
+        .await
+        .unwrap();
     let args = vec!["ssh".to_string(), config];
-    let end = store.run_concurrent(async |store| server.call_run(store, args).await).await;
+    let end = store
+        .run_concurrent(async |store| server.call_run(store, args).await)
+        .await;
     panic!("the server ended: {end:?}");
 }

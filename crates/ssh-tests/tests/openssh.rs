@@ -55,8 +55,20 @@ impl Server {
         let mut child = ssh()
             .current_dir(&self.folder)
             .args(["-F", "none", "-p", &port, "-i", key, "-o", "IdentitiesOnly=yes"])
-            .args(["-o", "IdentityAgent=none", "-o", "BatchMode=yes", "-o", "LogLevel=INFO"])
-            .args(["-o", "UserKnownHostsFile=known", "-o", "StrictHostKeyChecking=accept-new"])
+            .args([
+                "-o",
+                "IdentityAgent=none",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "LogLevel=INFO",
+            ])
+            .args([
+                "-o",
+                "UserKnownHostsFile=known",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+            ])
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -77,7 +89,11 @@ impl Server {
     fn ssh(&self, args: &[&str], input: &str) -> (String, i32) {
         let out = self.ssh_with("key", args, input.as_bytes());
         let status = out.status.code().unwrap();
-        assert!(status != 255, "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            status != 255,
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         (String::from_utf8(out.stdout).unwrap(), status)
     }
 }
@@ -90,10 +106,16 @@ impl Drop for Server {
 
 #[test]
 fn each_key_exchange_and_cipher() {
-    let Some(server) = Server::start("ciphers") else { return };
+    let Some(server) = Server::start("ciphers") else {
+        return;
+    };
     let known = ssh().args(["-Q", "kex"]).output().unwrap().stdout;
     let known = String::from_utf8(known).unwrap();
-    let ways = ["curve25519-sha256", "curve25519-sha256@libssh.org", "mlkem768x25519-sha256"];
+    let ways = [
+        "curve25519-sha256",
+        "curve25519-sha256@libssh.org",
+        "mlkem768x25519-sha256",
+    ];
     for way in ways {
         if !known.lines().any(|line| line == way) {
             eprintln!("skipped: this ssh has no {way}");
@@ -101,7 +123,10 @@ fn each_key_exchange_and_cipher() {
         }
         for cipher in CIPHERS {
             let way = format!("KexAlgorithms={way}");
-            let got = server.ssh(&["-o", &way, "-c", cipher, "localhost", "echo", "hello, squire"], "");
+            let got = server.ssh(
+                &["-o", &way, "-c", cipher, "localhost", "echo", "hello, squire"],
+                "",
+            );
             assert_eq!(got, ("hello, squire\n".into(), 0), "{way} {cipher}");
         }
     }
@@ -111,9 +136,13 @@ fn each_key_exchange_and_cipher() {
 
 #[test]
 fn much_comes_whole_while_keys_change() {
-    let Some(server) = Server::start("much") else { return };
+    let Some(server) = Server::start("much") else {
+        return;
+    };
     let numbers: String = (0..400_000).map(|number| format!("{number}\n")).collect();
-    let some: Vec<u8> = (0..6_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let some: Vec<u8> = (0..6_000_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
     for cipher in CIPHERS {
         let options = ["-c", cipher, "-o", "RekeyLimit=1M", "localhost"];
         let got = server.ssh(&[&options[..], &["count", "400000"]].concat(), "");
@@ -121,14 +150,23 @@ fn much_comes_whole_while_keys_change() {
         // The server's SFTP sends back all it gets.
         let start = std::time::Instant::now();
         let out = server.ssh_with("key", &[&["-s"], &options[..], &["sftp"]].concat(), &some);
-        eprintln!("{cipher}: {} MB both ways in {:?}", some.len() / 1_000_000, start.elapsed());
-        assert!(out.stdout == some && out.status.success(), "{cipher}: the bytes differ");
+        eprintln!(
+            "{cipher}: {} MB both ways in {:?}",
+            some.len() / 1_000_000,
+            start.elapsed()
+        );
+        assert!(
+            out.stdout == some && out.status.success(),
+            "{cipher}: the bytes differ"
+        );
     }
 }
 
 #[test]
 fn scripts_and_terminals() {
-    let Some(server) = Server::start("terminal") else { return };
+    let Some(server) = Server::start("terminal") else {
+        return;
+    };
     let script = server.ssh(&["-T", "localhost"], "echo one\nfalse\necho two\nfalse");
     assert_eq!(script, ("one\ntwo\n".into(), 1));
     let terminal = ["-tt", "localhost"];
@@ -141,7 +179,9 @@ fn scripts_and_terminals() {
 
 #[test]
 fn only_the_right_key_logs_in() {
-    let Some(server) = Server::start("keys") else { return };
+    let Some(server) = Server::start("keys") else {
+        return;
+    };
     let out = server.ssh_with("other", &["localhost", "echo", "in"], b"");
     let why = String::from_utf8_lossy(&out.stderr).into_owned();
     assert_eq!((out.status.code(), out.stdout.len()), (Some(255), 0));
@@ -153,7 +193,9 @@ fn only_the_right_key_logs_in() {
 
 #[test]
 fn several_at_once() {
-    let Some(server) = Server::start("several") else { return };
+    let Some(server) = Server::start("several") else {
+        return;
+    };
     let ask = |args: &[&str], number: usize| {
         let number = number.to_string();
         let got = server.ssh(&[args, &["localhost", "echo", &number]].concat(), "");
@@ -167,8 +209,25 @@ fn several_at_once() {
     // Over one connection, with a channel for each.
     let mut first = ssh()
         .current_dir(&server.folder)
-        .args(["-F", "none", "-p", &server.port.to_string(), "-i", "key", "-N", "-M", "-S", "shared"])
-        .args(["-o", "UserKnownHostsFile=known", "-o", "IdentityAgent=none", "localhost"])
+        .args([
+            "-F",
+            "none",
+            "-p",
+            &server.port.to_string(),
+            "-i",
+            "key",
+            "-N",
+            "-M",
+            "-S",
+            "shared",
+        ])
+        .args([
+            "-o",
+            "UserKnownHostsFile=known",
+            "-o",
+            "IdentityAgent=none",
+            "localhost",
+        ])
         .spawn()
         .unwrap();
     while !server.folder.join("shared").exists() {
