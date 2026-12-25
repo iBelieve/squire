@@ -4549,6 +4549,48 @@ provide test:named/Terminal {
     crate::wit::componentize(core, &file.resolve, file.world).unwrap();
 }
 
+/// A package exports the types that the interfaces it provides are made of,
+/// so that nothing need provide them, unless it imports them anyway with one
+/// that it uses.
+#[test]
+fn a_provide_block_exports_its_interface_s_types() {
+    let (mut resolve, _) = world_wit();
+    let wit = "package test:typed@0.1.0;
+interface units { type mark = u64; }
+interface clock { use units.{mark}; now: func() -> mark; }
+interface source { use units.{mark}; read: func() -> mark; }
+interface tapes { use units.{mark}; resource tape { at: func() -> mark; } }
+interface player { use tapes.{tape}; use units.{mark}; play: func(what: borrow<tape>) -> mark; }
+";
+    resolve.push_str("typed.wit", wit).unwrap();
+    let worlds = |uses: &str, provided: &str| {
+        let source = format!("package test:served@0.1.0\n{uses}\nprovide test:typed/{provided} }}\n");
+        let file = crate::wit::package_file(source, "served.sq", resolve.clone()).unwrap();
+        let world = &file.resolve.worlds[file.world];
+        let units = |items: &wit_parser::IndexMap<wit_parser::WorldKey, wit_parser::WorldItem>| {
+            let mut names = items.keys().map(|key| file.resolve.name_world_key(key));
+            names.any(|name| name == "test:typed/units@0.1.0")
+        };
+        let found = (units(&world.imports), units(&world.exports));
+        let core = crate::compile::world_module(&file.desc, &file.names, super::Profile::Release).unwrap();
+        crate::wit::componentize(core, &file.resolve, file.world).unwrap();
+        found
+    };
+    assert_eq!(worlds("", "Clock { fn now() -> U64 { u64(1) }"), (false, true));
+    assert_eq!(
+        worlds(
+            "use test:typed/Source\n",
+            "Clock { fn now() -> U64 { Source.read() }"
+        ),
+        (true, false)
+    );
+    // The tapes that the player is given are another component's.
+    assert_eq!(
+        worlds("", "Player { fn play(what: Tape) -> U64 { what.at() }"),
+        (true, false)
+    );
+}
+
 /// What such a block can get wrong.
 #[test]
 fn a_provide_block_defines_the_contract_s_resources() {

@@ -1,11 +1,11 @@
 // system/init.sqd: what the system decides, and nothing that follows from
-// the services themselves (tools/mkimage/src/wiring.rs).
-record Init {
+// the services themselves (main.sq).
+pub record Init {
     start: List<Start> = []
 }
 
 /// A service started at boot, which keeps running.
-record Start {
+pub record Start {
     /// The service.
     name: Str
     /// The restricted interfaces it can use.

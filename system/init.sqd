@@ -3,7 +3,7 @@
 // follows from what the services provide (services/NAME/service.sqd) and
 // what their components import: tools/build-image.sh --wire works them all
 // out and writes them to system/boot.sqd, which init follows. See
-// tools/mkimage/src/wiring.rs for the rules.
+// tools/wiring/main.sq for the rules.
 
 // The shell on the serial port.
 start terminal {

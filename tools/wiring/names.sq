@@ -1,0 +1,39 @@
+// The names of interfaces, hosts and devices.
+use @/component/short_name
+
+/// `Files` for `squire:storage/files@0.1.0`: its name in Squire.
+pub fn squire_name(full: Str) -> Str {
+    short_name(full).split("-").iter().map(capitalized).to_list().join("")
+}
+
+fn capitalized(word: Str) -> Str {
+    if word == "" { return "" }
+    word.byte_slice(start: 0, end: 1).to_ascii_uppercase() + word.byte_slice(start: 1, end: word.byte_len())
+}
+
+/// Whether `written`, as in a data file, names `full`: `Files`,
+/// `squire:storage/Files` or `squire:storage/Files@0.1.0`.
+pub fn is_named(full: Str, written: Str) -> Bool {
+    let (path, version) = full.split_once("@").unwrap_or((full, ""))
+    let (name, wanted) = written.split_once("@").unwrap_or((written, version))
+    let (package, _) = path.rsplit_once("/").unwrap_or(("", ""))
+    let its = squire_name(path)
+    (name == its || name == "{package}/{its}") && wanted == version
+}
+
+/// Whether `full` is some version of `unversioned`.
+pub fn is_version_of(full: Str, unversioned: Str) -> Bool { full.split("@")[0] == unversioned }
+
+/// Whether `text` could be a host, or `*.` and a domain, and not a word that
+/// means something else to egress, which checks the rest.
+pub fn is_host(text: Str) -> Bool {
+    let name = text.strip_prefix("*.").unwrap_or(text)
+    let is_word = name == "" || ["allow", "trust", "dns"].contains(name)
+    !is_word && name.chars().all(fn(c) { c.is_ascii_alphanumeric() || ".-_:".contains(str(c)) })
+}
+
+/// The kernel's name for the first device with the ID `id`. Until init matches
+/// drivers to the devices the machine has, the graph names them.
+pub fn device_name(id: Str) -> Option<Str> {
+    if id == "dt:arm,pl011" { Some("uart") } else { id.strip_prefix("virtio:").map(fn(kind) { "virtio-{kind}" }) }
+}

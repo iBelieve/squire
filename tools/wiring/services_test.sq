@@ -1,0 +1,59 @@
+// Tests of services.sq.
+const FILES = "squire:storage/files@0.1.0"
+const ZONES = "squire:storage/zones@0.1.0"
+const BLOCK = "squire:block/block-device@0.1.0"
+
+fn service_file(text: Str) -> DataFile { DataFile { path: "services/s/service.sqd", text } }
+
+fn at(path: Str, exports: List<Str> = []) -> Component { Component { path, imports: [], exports, runs: false } }
+
+fn provided(provides: Str) -> Result<List<Service>, Str> {
+    let components = [at("services/s/a.wasm", exports: [FILES, ZONES, BLOCK]), at("services/s/b.wasm", exports: [BLOCK])]
+    services_in([service_file(provides)], components)
+}
+
+test "services provide what one component exports" {
+    let interfaces = provided("provide Files\nprovide Zones")?[0].provides.iter().map(fn(p) { p.interface }).to_list()
+    assert_eq(interfaces, [FILES, ZONES])
+    assert_eq(provided("provide Egress"), Err("the service s provides Egress, but none of its components exports it"))
+    assert_eq(provided("provide BlockDevice"), Err("the service s provides BlockDevice, which could be {BLOCK} of a or {BLOCK} of b"))
+    assert_eq(provided("provide Files {{ per_app: true }}\nprovide Zones"), Err("the service s provides Files and Zones from a: both have to be per app, or neither"))
+}
+
+test "a component is in a service's folder" {
+    let where_to = "a service's component is services/SERVICE/NAME.wasm or services/SERVICE/drivers/NAME.wasm"
+    for (path, why) in [
+        ("services/s", "services/s: {where_to}"),
+        ("services/s/other/a.wasm", "services/s/other/a.wasm: {where_to}"),
+        ("apps/s/a.wasm", "apps/s/a.wasm: {where_to}"),
+        ("services/s/a.txt", "services/s/a.txt is not a component"),
+        ("services/t/a.wasm", "services/t/a.wasm: there is no t/service.sqd"),
+    ] {
+        assert_eq(services_in([service_file("")], [at(path)]), Err(why))
+    }
+    assert(at("services/s/drivers/a.wasm").is_driver() && !at("services/drivers/a.wasm").is_driver(), "only the folder in a service's is for drivers")
+}
+
+test "repeats are errors" {
+    let path = "services/s/service.sqd"
+    assert_eq(provided("provide A\nprovide A {{ restricted: true }}"), Err("{path}: A is provided twice"))
+    let text = "start shell {{ give A, give B, give A }}\nstart shell {{ allow \"a.b\", allow \"a.b\" }}"
+    assert_eq(read_starts(DataFile { path: "i.sqd", text }), Err("i.sqd: shell is started twice\ni.sqd: A is given to shell twice\ni.sqd: a.b is allowed for shell twice"))
+}
+
+test "a data file's errors say where they are" {
+    assert_eq(provided("provide A\nserve B"), Err("services/s/service.sqd: line 2: a Service has no field serve: it has description, provide"))
+    assert(read_starts(DataFile { path: "i.sqd", text: "start" }) is Err(_), "it has no name")
+}
+
+test "allowed hosts are hosts" {
+    let allow = fn(host) { read_starts(DataFile { path: "i.sqd", text: "start shell {{ allow \"{host}\" }}" }) }
+    for host in ["example.com", "*.example.com", "10.0.2.2", "my-host"] {
+        assert(allow(host) is Ok(_), host)
+    }
+    for host in ["", "*.", "a.com b.com", "a.com # x", "dns"] {
+        let why = "i.sqd: shell is allowed \"{host}\", which is not a host, like \"example.com\" or \"*.example.com\""
+        assert_eq(allow(host), Err(why))
+    }
+    assert(allow("a.com\\nrun shell-egress dns 1.2.3.4") is Err(_), "a line end is in no host")
+}

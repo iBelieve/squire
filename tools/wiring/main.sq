@@ -1,0 +1,67 @@
+// Works out how the services in the boot image are linked, and writes the
+// composition graph init follows at boot (`system/boot.sqd`, a data file:
+// system/init/graph.sq has its schema). squire-mkimage runs it as it builds
+// the image, and says what each component imports and exports.
+//
+// A service is a folder of components, `services/NAME/` in the image: its
+// drivers in `drivers/`, the rest beside it. Its `service.sqd`
+// (`services/NAME/service.sqd` in the repository) says what it provides, and
+// everything else in the folder is private to it:
+//
+//     provide Files                       any component may link to it
+//     provide Zones { restricted: true }  only one the init file gives it to
+//     provide Egress { per_app: true }    each service using it gets an instance,
+//                                         which this service's others use for it
+//
+// The init file (`system/init.sqd`) holds only what the system decides:
+//
+//     start shell {                       start the service at boot
+//         give Launcher                   a restricted interface it gets
+//         allow "example.com"             a host its egress lets it reach
+//         config: "system/shell.conf"     a file in the image whose text it gets;
+//                                         without the file, it does not run
+//     }
+//
+// Both are data files, with their schemas in service.sq and init.sq. They name
+// an interface as Squire code does, by its own name (`Files`) or its full one
+// (`"squire:storage/Files"`).
+//
+// The rest follows from what each component imports and exports. An import is
+// linked to the first of these that has it:
+//
+// 1. The kernel: the console and the clocks for anyone, a device only for a
+//    driver (its import says which, by ID), and the launcher, the machine's
+//    power and setting the clock only for a service they are given to.
+// 2. Another component of the same service, except for a driver. One that is
+//    not a driver goes before a driver that exports the same: it stands between
+//    the driver and the others, as `disks` does.
+// 3. The one service that provides it, if it is not restricted, or is given.
+//
+// An import that takes every provider (`use every`) is linked to all that step
+// 2, or else step 3, finds, which can be none. So are the interfaces that it
+// has types from, if its providers export them.
+//
+// What a service is given, or allowed, is also for the instances of per-app
+// components that work for it: they serve nobody else.
+//
+// An optional import (`use optional`) that no service in the image provides, or
+// whose restricted interface is not given, is linked to `.Nothing`: the graph
+// shows it, and the component starts without it.
+//
+// Anything else is an error, and so no image: an import nobody provides, one
+// that two could, or one its component may not have. What the graph starts is
+// what the init file's services need, and the compile cache, which the kernel
+// uses if a service provides it.
+use @/linker/link
+use @/services/{read_starts, services_in}
+
+provide Wiring {
+    use @/component/{Component, Import}
+    use @/data_file/DataFile
+
+    /// The graph for the services that these components are in, by the init
+    /// file and the `service.sqd` of each service.
+    fn wire(init: DataFile, services: List<DataFile>, components: List<Component>) -> Result<Str, Str> {
+        link(services_in(services, components)?, read_starts(init)?)
+    }
+}

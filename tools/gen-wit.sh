@@ -12,4 +12,4 @@
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
-cargo run --quiet --release -p squire-mkimage -- wit wit components apps drivers lang/parser system
+cargo run --quiet --release -p squire-mkimage -- wit wit components apps drivers lang/parser system tools/wiring

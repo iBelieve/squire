@@ -1,0 +1,176 @@
+// The WASI 0.3 adapter: WASI's clocks, randomness, environment and exit,
+// served from Squire's own capabilities. Programs built with standard
+// toolchains, such as JavaScript apps componentized with StarlingMonkey,
+// import these. The composition graph composes such a program with this
+// adapter (`plug "system/wasi.wasm"`), so each program gets an adapter of its
+// own, which reaches only what the program's links give it: the console, the
+// clocks and the entropy driver.
+//
+// The standard streams (`wasi:cli/stdout` and friends) are not here: they
+// hand the callee a stream to drain after the call returns, which a component
+// can only do in an async function, and they are not async functions. Neither
+// is the filesystem (Squire's storage comes as handles) nor sockets (programs
+// reach the network through egress).
+package squire:wasi@0.1.0
+use squire:clock/{Clock, Timer, WallClock}
+use squire:random/Entropy
+
+/// The most bytes one call to the entropy driver returns.
+const MAX_ENTROPY = 4096
+
+const SECOND = u64(1_000_000_000)
+
+/// No variables, no arguments (a console app gets its arguments from `run`)
+/// and no working directory.
+provide wasi:cli/Environment {
+    fn get_environment() -> List<(Str, Str)> { [] }
+
+    fn get_arguments() -> List<Str> { [] }
+
+    fn get_initial_cwd() -> Option<Str> { None }
+}
+
+/// A failure ends the program, the only way that a component can end itself. The
+/// console shows its message: this file has one, as `entropy` prints.
+provide wasi:cli/Exit {
+    fn exit(status: Result<Nil, Nil>) {
+        assert(false, "exited with status {if status is Ok(_) { 0 } else { 1 }}")
+    }
+
+    fn exit_with_code(status_code: U8) {
+        assert(false, "exited with status {status_code}")
+    }
+}
+
+/// The kernel's clock, and its timer for waiting.
+provide wasi:clocks/MonotonicClock {
+    fn now() -> U64 { Clock.now() }
+
+    /// The kernel reads a counter of at least 1 MHz. It does not say how much
+    /// finer it is.
+    fn get_resolution() -> U64 { 1_000 }
+
+    fn wait_until(when: U64) {
+        let now = Clock.now()
+        if when > now {
+            await Timer.wait_for(when - now)
+        }
+    }
+
+    fn wait_for(how_long: U64) { await Timer.wait_for(how_long) }
+}
+
+/// The wall clock, to the second.
+provide wasi:clocks/SystemClock {
+    fn now() -> Instant { Instant { seconds: int(WallClock.now()), nanoseconds: 0 } }
+
+    fn get_resolution() -> U64 { SECOND }
+}
+
+/// The entropy driver.
+provide wasi:random/Random {
+    fn get_random_bytes(max_len: U64) -> Bytes { entropy_up_to(max_len) }
+
+    fn get_random_u64() -> U64 { entropy(8).u64_be(0) }
+}
+
+/// The same: a program gets no weaker randomness than it could.
+provide wasi:random/Insecure {
+    fn get_insecure_random_bytes(max_len: U64) -> Bytes { entropy_up_to(max_len) }
+
+    fn get_insecure_random_u64() -> U64 { entropy(8).u64_be(0) }
+}
+
+provide wasi:random/InsecureSeed {
+    fn get_insecure_seed() -> (U64, U64) {
+        let seed = entropy(16)
+        (seed.u64_be(0), seed.u64_be(8))
+    }
+}
+
+/// As many bytes as the driver gives in one call, but no more than `most`:
+/// WASI allows short reads.
+fn entropy_up_to(most: U64) -> Bytes {
+    if most == 0 { bytes(0) } else { entropy(int(min(most, u64(MAX_ENTROPY)))) }
+}
+
+/// `len` bytes from the driver. WASI's random functions cannot fail, so if the
+/// driver cannot give them, the program traps rather than run on without
+/// randomness.
+fn entropy(len: Int) -> Bytes
+    requires len >= 1 && len <= MAX_ENTROPY
+
+{
+    match Entropy.read(u32(len)) {
+        Ok(random) => random,
+        Err(why) => {
+            print("no entropy for WASI's random functions: {why}")
+            assert(false, "a program cannot go on without them")
+            bytes(0)
+        }
+    }
+}
+
+fake Clock {
+    var time = u64(1_000)
+
+    fn now() -> U64 { time }
+}
+
+fake Timer {
+    fn wait_for(ns: U64) {
+        await yield_now()
+        time += ns
+    }
+}
+
+fake WallClock {
+    fn now() -> U64 { 1_800_000_000 }
+}
+
+// A driver whose bytes count up.
+fake Entropy {
+    var last = 0
+
+    fn read(len: U32) -> Result<Bytes, Str> {
+        if len == 0 || len > 4096 { return Err("not {len} bytes") }
+        var random = bytes(int(len))
+        for i in 0..random.len() {
+            last = (last + 1) % 256
+            random[i] = u8(last)
+        }
+        Ok(random)
+    }
+}
+
+test "the environment is empty" {
+    assert_eq((Environment.get_environment(), Environment.get_arguments(), Environment.get_initial_cwd()), ([], [], None))
+}
+
+test "waiting ends at its time" {
+    assert_eq(MonotonicClock.now(), 1_000)
+    await MonotonicClock.wait_for(500)
+    await MonotonicClock.wait_until(2_000)
+    assert_eq(MonotonicClock.now(), 2_000)
+    // It is past that.
+    await MonotonicClock.wait_until(10)
+    assert_eq(MonotonicClock.now(), 2_000)
+    assert_eq(MonotonicClock.get_resolution(), 1_000)
+}
+
+test "the wall clock is in seconds" {
+    assert_eq(SystemClock.now(), Instant { seconds: 1_800_000_000, nanoseconds: 0 })
+    assert_eq(SystemClock.get_resolution(), SECOND)
+}
+
+test "random bytes are the driver's, and may be fewer than asked for" {
+    for read in [Random.get_random_bytes, Insecure.get_insecure_random_bytes] {
+        assert_eq((read(0).len(), read(5).len(), read(0xffff_ffff_ffff_ffff).len()), (0, 5, MAX_ENTROPY))
+    }
+}
+
+test "random numbers are different bytes" {
+    assert_eq(Random.get_random_u64(), 0x0102_0304_0506_0708)
+    assert_eq(Insecure.get_insecure_random_u64(), 0x090a_0b0c_0d0e_0f10)
+    assert_eq(InsecureSeed.get_insecure_seed(), (0x1112_1314_1516_1718, 0x191a_1b1c_1d1e_1f20))
+}

@@ -638,7 +638,8 @@ static CODES: &[Code] = &[
         explain: "Every function that a component offers others, in a provide block or for its world (run), has\n\
                   to be called by a test of the file or package, itself or through another function: its\n\
                   callers cannot see its code, so what it promises them must be checked. If it calls other\n\
-                  components, a fake stands in for them.\n\n\
+                  components, a fake stands in for them. One that is only an assert(false, ...) needs\n\
+                  no test: it ends the program, and would end the test.\n\n\
                   provide Todos { fn all() -> Result<List<Item>, Str> { Ok(list(items)) } }\n\
                   test \"there is nothing to do at first\" { assert_eq(Todos.all()?, []) }",
         patterns: &["which other components can call: write a test"],

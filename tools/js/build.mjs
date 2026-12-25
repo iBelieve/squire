@@ -23,7 +23,7 @@
 //   tools/js/install-starling.sh builds) without WASI's HTTP, filesystem
 //   and standard streams, which Squire does not serve: apps print with
 //   squire:console. What it does import of WASI (clocks, random, the
-//   environment, exit) the WASI adapter serves (wit/wasi-adapter.wit).
+//   environment, exit) the WASI adapter serves (components/wasi.sq).
 //
 // Environment:
 //   STARLING_COMPONENTIZE  the starling-componentize binary (default: the
