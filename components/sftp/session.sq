@@ -76,12 +76,12 @@ fn Session.serve(self, id: U32, kind: U8, fields: Fields) -> Result<Bytes, Failu
             return Ok(attributes(id, size: item.size, modified: item.modified))
         }
         .LookAt(number) => {
-            let (size, modified) = self.look_at(number)?
+            let (size, modified) = self.at(number)?.look()
             return Ok(attributes(id, size: size, modified: modified))
         }
         .WholePath(path) => return Ok(whole_path(id, path)),
         .Close(number) => self.close(number)?,
-        .Write { number, offset, data } => self.write(number, offset, data)?,
+        .Write { number, offset, data } => self.file_at(number)?.write(offset, data)?,
         .Change { path, size } => self.change(path, size)?,
         .ChangeOpen { number, size } => self.resize(number, size)?,
         .Remove(path) => self.remove(path, is_folder: false)?,
@@ -129,9 +129,21 @@ fn Session.add(self, own handle: Handle) -> Int {
     number
 }
 
-/// Fail unless `number` is that of something open.
-fn Session.check(self, number: Int) -> Result<Nil, Failure> {
-    if number >= self.handles.len() || self.handles[number] is None { no_handle() } else { Ok(nil) }
+/// What is open as `number`.
+fn Session.at(self, number: Int) -> lent Result<Handle, Failure> {
+    if number >= self.handles.len() { return no_handle() }
+    match self.handles[number] {
+        Some(handle) => Ok(handle),
+        None => no_handle(),
+    }
+}
+
+/// The file that is open as `number`, to be changed.
+fn Session.file_at(self, number: Int) -> lent Result<OpenFile, Failure> {
+    match self.at(number)? {
+        .File(file) => Ok(file),
+        _ => failed("it was not opened to be written"),
+    }
 }
 
 fn Session.open_folder(self, path: Path) -> Result<Handle, Failure> {
@@ -152,9 +164,10 @@ fn Session.open(self, path: Path, flags: Flags) -> Result<Handle, Failure> {
         _ => return Ok(.File(OpenFile(path, flags, bytes(0), Hold(), 0, modified, is_new: true))),
     }
     let hold = Hold()
-    if let Some(number) = self.unsaved(path) {
+    if let Some(file) = self.unsaved(path) {
+        if !file.is_all_here() { return failed("it is still being copied") }
         hold.set(size)?
-        return Ok(.File(OpenFile(path, flags, self.copy(number)?, hold, 0, modified, is_new: false)))
+        return Ok(.File(OpenFile(path, flags, bytes(file.data), hold, 0, modified, is_new: false)))
     }
     if size <= MAX_KEPT {
         // Before the store sends it.
@@ -195,62 +208,35 @@ fn whole(path: Path, size: Int) -> Result<Bytes, Failure> {
     Ok(all)
 }
 
-/// The contents of the open file `number`, which is not saved.
-fn Session.copy(self, number: Int) -> Result<Bytes, Failure> {
-    match self.handles[number] {
-        Some(.File(file)) if file.is_all_here() => Ok(bytes(file.data)),
-        _ => failed("it is still being copied"),
-    }
-}
-
 fn Session.read(self, number: Int, offset: Int, length: Int) -> Result<Bytes, Failure>
     requires length >= 0
 {
-    self.check(number)?
-    let part = match self.handles[number] {
-        Some(.File(file)) => file.read(offset, length)?,
-        Some(.Large(file)) => await file.read(offset, length)?,
-        _ => return failed("this is a folder"),
+    let part = match self.at(number)? {
+        .File(file) => file.read(offset, length)?,
+        .Large(file) => await file.read(offset, length)?,
+        .Folder(_) => return failed("this is a folder"),
     }
     if part.len() == 0 { Err(Failure { status: .End, why: "End of file" }) } else { Ok(part) }
 }
 
-fn Session.write(self, number: Int, offset: Int, part: Bytes) -> Result<Nil, Failure> {
-    self.check(number)?
-    match self.handles[number] {
-        Some(.File(file)) => file.write(offset, part),
-        _ => failed(NOT_WRITTEN),
-    }
-}
-
-const NOT_WRITTEN = "it was not opened to be written"
-
 fn Session.resize(self, number: Int, size: Option<Int>) -> Result<Nil, Failure> {
-    self.check(number)?
-    let Some(end) = size else { return Ok(nil) }
-    match self.handles[number] {
-        Some(.File(file)) => file.resize(end),
-        _ => failed(NOT_WRITTEN),
-    }
+    let _ = self.at(number)?
+    if let Some(end) = size { self.file_at(number)?.resize(end) } else { Ok(nil) }
 }
 
-/// The size of what is open as `number`, None for a folder, and when it last
-/// changed.
-fn Session.look_at(self, number: Int) -> Result<(Option<Int>, Option<Int>), Failure> {
-    self.check(number)?
-    Ok(match self.handles[number] {
-        Some(.File(file)) => (Some(file.size()), file.last_changed()),
-        Some(.Large(file)) => (Some(file.size), file.modified),
-        Some(.Folder(listing)) => (None, listing.modified),
-        None => (None, None),
-    })
+/// The size of what is open, None for a folder, and when it last changed.
+fn Handle.look(self) -> (Option<Int>, Option<Int>) {
+    match self {
+        .File(file) => (Some(file.size()), file.last_changed()),
+        .Large(file) => (Some(file.size), file.modified),
+        .Folder(listing) => (None, listing.modified),
+    }
 }
 
 /// The next entries of the folder that is open as `number`.
 fn Session.next_items(self, number: Int) -> Result<List<Item>, Failure> {
-    self.check(number)?
-    match self.handles[number] {
-        Some(.Folder(listing)) => {
+    match self.at(number)? {
+        .Folder(listing) => {
             let next = listing.items[listing.given..min(listing.given + MAX_ITEMS, listing.items.len())]
             if next.len() == 0 {
                 return Err(Failure { status: .End, why: "End of folder" })
@@ -263,7 +249,7 @@ fn Session.next_items(self, number: Int) -> Result<List<Item>, Failure> {
 }
 
 fn Session.close(self, number: Int) -> Result<Nil, Failure> {
-    self.check(number)?
+    let _ = self.at(number)?
     match take(self.handles[number]) {
         Some(.File(file)) => file.save(),
         _ => Ok(nil),
@@ -329,12 +315,10 @@ fn Session.move_files(self, from: Path, to: Option<Path>) {
     }
 }
 
-/// The number of the file at `path`, if it is open and has changes to save.
-fn Session.unsaved(self, path: Path) -> Option<Int> {
-    var number = 0
+/// The open file at `path`, if it has changes to save.
+fn Session.unsaved(self, path: Path) -> lent Option<OpenFile> {
     for handle in self.handles {
-        if let Some(.File(file)) = handle and file.is_unsaved_at(path) { return Some(number) }
-        number += 1
+        if let Some(.File(file)) = handle and file.is_unsaved_at(path) { return Some(file) }
     }
     None
 }
@@ -342,10 +326,7 @@ fn Session.unsaved(self, path: Path) -> Option<Int> {
 /// What is at `path`, as the client sees it: with what it did not save yet.
 fn Session.item(self, path: Path) -> Result<Item, Failure> {
     match self.unsaved(path) {
-        Some(number) => {
-            let (size, modified) = self.look_at(number)?
-            Ok(Item { name: path.name(), size: size, modified: modified })
-        }
+        Some(file) => Ok(Item { name: path.name(), size: Some(file.size()), modified: file.last_changed() }),
         None => stored(path),
     }
 }

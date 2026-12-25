@@ -632,6 +632,9 @@ test "files and folders have the store's dates" {
     }
     let folder = await open_folder(session, "dated")?
     assert_eq(await look(session, FSTAT, handle_of(folder))?, (None, Some(NOW - 60)))
+    // Setting dates only does nothing, also for a folder, which has no size.
+    assert_eq(await outcome(session, FSETSTAT, handle_of(folder) + number(8) + number(0) + number(0))?, DONE)
+    assert(await resize(session, folder, 1)? != DONE, "a folder has a size")
     assert_eq(await entries(session, folder)?, [
         ("file", "-rw------- 1 squire squire          3 Feb 28  2000 file"),
         ("large", "-rw------- 1 squire squire    1048577 Jan 15 07:00 large"),

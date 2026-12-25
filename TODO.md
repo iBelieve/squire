@@ -192,7 +192,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - See what a function in a global `let` does. A call of one counts as not pure now, whatever it does.
 - Let `drop` count only where it can run. A function that makes a resource and gives it back counts as running its `drop`. `fn wrap<T>(own x: T) -> Option<T> { Some(x) }` counts as pure only if its arguments are, for the same reason.
 - Run a function next to the code that started it, such as a save that takes its Stream while a program goes on answering. Only `at_once` runs two things at once, and it waits for both. The store has `Folder.draft`, which is given a file's contents a part at a time, because of this.
-- Let a function give back a lent resource, such as the open file that a number stands for. `components/sftp` looks it up and matches on it in each place.
 - Show in `squire api` what `use every` makes of an interface: its functions as methods of a provider, `providers()` and `provider_name()`. `squire api squire:block/BlockDevice` shows it only as a plain `use` line has it.
 - Make the tests of the checker in `lang/parser` quicker. Each one checks a small prelude first, which the interpreter takes most of a second for. Tests could share what a `lazy let` makes.
 - Make closures cheaper in compiled code. Wasmtime looks a function up in a table of its own each time a closure is made or called, which takes about 7% of `squire check`. A closure could hold the function's number in a table of the module instead, for `call_indirect`.
