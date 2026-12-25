@@ -1,6 +1,7 @@
 // The journal, by which a change of many blocks happens as a whole or not
 // at all, whenever the power fails. (The disk layout's description calls it
-// JBD2.) File contents go through it too.
+// JBD2.) File contents go through it too, but for those written ahead
+// (contents.sq) or in place.
 //
 // The blocks of a transaction are first written to the journal, with a
 // block before them that says where they belong. `Journal.commit` has the
@@ -239,7 +240,8 @@ pub fn Journal.commit<D: Disk>(self, blocks: Blocks<D>) -> Result<Nil, Str> {
     let superblock = read_bytes(blocks.disk, start: START, count: SIZE)?
 
     // 1. The blocks go to the journal, and the superblock says to look in
-    // it. The journal still says that it has nothing.
+    // it. The journal still says that it has nothing. Contents that were
+    // written ahead of this transaction are durable after this too.
     let (home, at) = place_of_start(size)
     if blocks.changed.contains_key(home) {
         // Its copy says so too: who finishes this may be cut short as well.
@@ -264,7 +266,8 @@ pub fn Journal.commit<D: Disk>(self, blocks: Blocks<D>) -> Result<Nil, Str> {
     }
     blocks.flush()?
 
-    // 4. The journal is empty again.
+    // 4. The journal is empty again: from here on, a block that this freed
+    // can be written to at once, as nothing would be put back there.
     self.write_log(blocks, 0)?
     let after = if blocks.changed.contains_key(home) {
         blocks.changed[home][at..at + SIZE]

@@ -8,6 +8,7 @@
 use @/attributes/{Attribute, SUM_AT, block_sum, check_attribute, files_of, laid_out, with_one_less}
 use @/directory/{check_name, first_block, with_new_sum, with_parent}
 use @/extents/{Piece, Tree, empty_root}
+use @/groups/Reserved
 use @/inode/{Base, IN_BLOCKS, Inode, Kind, new_inode, sealed, stamp}
 use @/journal/{Journal, MAX_JOURNAL}
 use @/superblock/{Superblock, has_errors}
@@ -20,7 +21,7 @@ use disk/Disk
 const MAX_LINKS = 65000
 
 /// Where a file can end: extents count its blocks in 32 bits.
-const MAX_BLOCKS = 0xffff_ffff
+pub const MAX_BLOCKS = 0xffff_ffff
 
 /// What the modes of new files and folders say: their owner may read and
 /// write them, and others read them.
@@ -125,7 +126,7 @@ pub fn Volume<D>.room_for_indexes(self) -> Int {
 const READ_ONLY = "the volume was opened only to read it"
 
 /// Fail unless changes can be made.
-fn Volume<D>.writable(self) -> Result<Nil, Str> {
+pub fn Volume<D>.writable(self) -> Result<Nil, Str> {
     match (self.failed, self.journal) {
         (Some(why), _) => Err(why),
         (_, None) => Err(READ_ONLY),
@@ -140,7 +141,7 @@ fn Volume<D>.writable(self) -> Result<Nil, Str> {
 }
 
 /// `result`, of a change: after an error, no more can follow it.
-fn Volume<D>.changed<T>(self, result: Result<T, Str>) -> Result<T, Str> {
+pub fn Volume<D>.changed<T>(self, result: Result<T, Str>) -> Result<T, Str> {
     match result {
         Ok(_) => {}
         Err(why) => { self.failed = Some(self.failed.unwrap_or(why)) }
@@ -195,7 +196,13 @@ pub fn Volume<D>.overwrite(self, file: Inode, start: Int, data: Bytes) -> Result
 /// Make all that `overwrite` wrote durable.
 pub fn Volume<D>.flush(self) -> Result<Nil, Str> {
     self.writable()?
-    self.blocks.flush()
+    let result = self.blocks.flush()
+    if result is Err(_) {
+        // The disk may have lost what it was sent, and not say so again at the
+        // next flush.
+        self.reserved = Reserved()
+    }
+    result
 }
 
 /// Make `file` `size` bytes long: what is past them is gone, and what is
@@ -420,7 +427,8 @@ pub fn Volume<D>.cut_at_end(self, file: Inode) -> Result<Nil, Str> {
     Ok(nil)
 }
 
-fn Volume<D>.make(self, folder: Inode, name: Str, kind: Kind) -> Result<Inode, Str> {
+/// Make the empty file or folder `name` in `folder`.
+pub fn Volume<D>.make(self, folder: Inode, name: Str, kind: Kind) -> Result<Inode, Str> {
     let is_folder = kind == .Folder
     let parent = self.now_of_kind(folder, .Folder)?
     let (group, _) = self.group_of(parent.number)?

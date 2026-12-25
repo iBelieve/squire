@@ -1,0 +1,140 @@
+// The contents of a file that is not there yet. They go straight to blocks
+// that are free, which are set aside in memory only, and not through the
+// journal: until a transaction makes them a file, nothing on the disk says
+// that these blocks are used, so a crash leaves them as free as they were.
+//
+// This is safe because
+//
+// - blocks are only set aside between transactions, when those that are free
+//   are free on the disk too, and the journal has nothing to put back there
+//   (journal.sq);
+// - the transaction that makes the file first makes all that was written
+//   before it durable, and only then gets its end;
+// - the last block is written whole, with zeros after the contents, so a file
+//   never shows what the disk had there before.
+use @/extents/{Piece, Tree}
+use @/groups/Reserved
+use @/inode/Inode
+use @/volume/Volume
+use @/write/MAX_BLOCKS
+
+/// What `Volume.append` writes, until `Volume.create_with` makes a file of
+/// it, or `Volume.discard` gives its blocks back.
+pub class Contents {
+    /// What its blocks are set aside in; None once it is made a file or
+    /// discarded.
+    var held: Option<Reserved>,
+    /// Where its blocks are.
+    tree: Tree,
+    var size: Int,
+    /// What its last block has, if that is not full.
+    var rest: Bytes,
+    invariant size >= rest.len()
+}
+
+/// Count `data` as the end of it. Gives what that takes on the disk, in blocks
+/// of `size` bytes: the last one again if it was not full, `data`, and zeros
+/// up to the end of a block.
+fn Contents.grow(self, data: Bytes, size: Int) -> Bytes
+    requires size > 0
+{
+    var whole = take(self.rest)
+    whole.push_bytes(data)
+    self.size += data.len()
+    let left = whole.len() % size
+    if left > 0 {
+        self.rest = whole[whole.len() - left..whole.len()]
+        whole.push_bytes(bytes(size - left))
+    }
+    whole
+}
+
+/// Contents with nothing in them yet, for this volume alone.
+pub fn Volume<D>.new_contents(self) -> Contents {
+    Contents { held: Some(self.reserved), tree: Tree { seed: 0, pieces: [], nodes: [] }, size: 0, rest: bytes(0) }
+}
+
+/// Whether the blocks of `contents` are still set aside, and what was written
+/// there can be counted on.
+fn Volume<D>.holds(self, contents: Contents) -> Bool {
+    if let Some(reserved) = contents.held { reserved === self.reserved } else { false }
+}
+
+fn lost<T>() -> Result<T, Str> {
+    Err("what was written of the file is gone: the disk failed, or it was used or discarded")
+}
+
+/// Write `data` at the end of `contents`, at once: this is not part of a
+/// transaction, and cannot happen while one is under way. After an error
+/// they are discarded.
+pub fn Volume<D>.append(self, contents: Contents, data: Bytes) -> Result<Nil, Str> {
+    let result = self.append_to(contents, data)
+    if result is Err(_) {
+        self.discard(contents)
+    }
+    result
+}
+
+fn Volume<D>.append_to(self, contents: Contents, data: Bytes) -> Result<Nil, Str> {
+    self.writable()?
+    if !self.holds(contents) {
+        return lost()
+    }
+    if self.blocks.changed.len() > 0 {
+        return Err("contents can only be written between transactions")
+    }
+    let size = self.superblock.block_size
+    if contents.size > MAX_BLOCKS * size - data.len() {
+        return Err("a file cannot have bytes at {contents.size}")
+    }
+    var block = (contents.size - contents.rest.len()) / size
+    let whole = contents.grow(data, size)
+    let end = block + whole.len() / size
+    var done = 0
+    while block < end {
+        var piece = contents.tree.find(block, end)
+        if !piece.written {
+            let goal = contents.tree.goal(block).unwrap_or(self.superblock.first_block)
+            let (start, count) = self.reserve_blocks(goal, most: piece.count)?
+            piece = Piece { block: block, start: start, count: count, written: true }
+            contents.tree.put(piece)
+        }
+        let next = done + piece.count * size
+        self.blocks.overwrite(start: piece.start, at: 0, whole[done..next])?
+        done = next
+        block += piece.count
+    }
+    Ok(nil)
+}
+
+/// Give back the blocks of `contents`, which cannot be used after this. It can
+/// happen at any time, and more than once.
+pub fn Volume<D>.discard(self, contents: Contents) -> Nil {
+    if self.holds(contents) {
+        for piece in contents.tree.pieces {
+            self.release_blocks(start: piece.start, count: piece.count)
+        }
+    }
+    contents.held = None
+}
+
+/// Make the file `name` in `folder`, with `contents`: a change, like all
+/// others. They cannot be used after this, even if it is taken back.
+pub fn Volume<D>.create_with(self, folder: Inode, name: Str, contents: Contents) -> Result<Inode, Str> {
+    self.changed(self.make_with(folder, name, contents))
+}
+
+fn Volume<D>.make_with(self, folder: Inode, name: Str, contents: Contents) -> Result<Inode, Str> {
+    self.writable()?
+    if !self.holds(contents) {
+        return lost()
+    }
+    // From here on, the transaction has the blocks.
+    self.discard(contents)
+    for piece in contents.tree.pieces {
+        self.mark_blocks(start: piece.start, count: piece.count, used: true)?
+    }
+    let file = self.make(folder, name, .File)?
+    self.put_tree(file.number, Tree { seed: file.seed, pieces: take(contents.tree.pieces), nodes: [] }, contents.size)?
+    self.inode(file.number)
+}

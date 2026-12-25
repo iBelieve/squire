@@ -14,7 +14,7 @@ fn sent(own parts: List<Bytes>, why: Str) -> Stream<Bytes, Str> {
 
 /// Save `parts` as the file `place`, through a draft.
 fn save_parts(store: Store<Memory>, place: Place, own parts: List<Bytes>, why: Str) -> Result<Int, Str> {
-    let draft = Draft.new(store)
+    let draft = Draft.new(store)?
     let result = await write_draft(store, place, sent(parts, why), draft, 1000)
     if result is Err(_) {
         draft.discard(store)
