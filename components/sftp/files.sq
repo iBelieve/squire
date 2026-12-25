@@ -4,10 +4,6 @@ use @/item/Item
 use @/messages/{Failure, failure, no_file}
 use @/path/{Path, ZONES}
 
-/// The most bytes of a file to give the store at a time, so that its other
-/// callers do not wait long.
-const PART = 256 * 1024
-
 /// The folder at `path`, which has to be in a zone or one.
 fn folder(path: Path) -> Result<Folder, Str> {
     let zone = match path.names.first() {
@@ -64,16 +60,9 @@ pub fn contents(path: Path) -> Result<Stream<Bytes, Str>, Failure> {
     (await file.read()).map_err(failure)
 }
 
-/// A new version of the file at `path`.
-pub fn draft(path: Path) -> Result<Draft, Failure> {
-    folder(path.folder()).map_err(failure)?.draft(path.name()).map_err(failure)
-}
-
-/// Add `data` to `draft`.
-pub fn add(draft: Draft, data: Bytes) -> Result<Nil, Failure> {
-    for part in data.chunks(PART) {
-        draft.add(part).map_err(failure)?
-    }
+/// Save `data` as a new version of the file at `path`.
+pub fn save(path: Path, own data: Stream<Bytes, Str>) -> Result<Nil, Failure> {
+    let _ = (await folder(path.folder()).map_err(failure)?.save(path.name(), data)).map_err(failure)?
     Ok(nil)
 }
 

@@ -52,10 +52,11 @@ fake Zones {
     /// out to have one part more or less than their folder says.
     var broken = Set()
     var changed: Map<Str, Int> = Map()
+    /// The files that the disk has no room for.
+    var full = Set()
 
     resource Folder { path: Str }
     resource File { path: Str }
-    resource Draft { path: Str, var parts: List<Bytes> }
 
     /// Put the file `path` there, or a folder if it has no `parts`.
     fn put(path: Str, own parts: Option<List<Bytes>>, modified: Option<Int>) {
@@ -76,6 +77,9 @@ fake Zones {
 
     /// Let reading the file `path` fail before its last part.
     fn break_off(path: Str) { broken.insert(path) }
+
+    /// Let saving the file `path` fail after its first parts.
+    fn fill_up(path: Str) { full.insert(path) }
 
     /// Let the file `path` have `more` parts than its size says.
     fn change(path: Str, more: Int) { changed.insert(path, more) }
@@ -128,17 +132,16 @@ fake Zones {
         }
     }
 
-    fn Folder.draft(self, path: Str) -> Result<Draft, Str> {
-        Ok(Draft { path: "{self.path}/{path}", parts: [] })
-    }
-
-    fn Draft.add(self, data: Bytes) -> Result<Nil, Str> {
-        self.parts.push(bytes(data))
-        Ok(nil)
-    }
-
-    fn Draft.save(self) -> Result<U32, Str> {
-        kept.insert(self.path, Some(take(self.parts)))
+    fn Folder.save(self, path: Str, own data: Stream<Bytes, Str>) -> Result<U32, Str> {
+        let whole = "{self.path}/{path}"
+        var parts = []
+        for await part? in data {
+            if full.contains(whole) && parts.len() == 2 { return Err("the disk is full") }
+            parts.push(part)
+            // The disk takes its time.
+            for _ in 0..3 { await yield_now() }
+        }
+        kept.insert(whole, Some(parts))
         Ok(1)
     }
 
@@ -478,6 +481,44 @@ test "a large file is whole or not saved" {
     assert_eq(await write(session, file, 80 * PART, bytes(PART))?, DONE)
     assert_eq(await close(session, file)?, DONE)
     assert_eq(Zones.saved("user/notes"), None)
+}
+
+test "uploads go on side by side" {
+    let session = Zones.session()
+    let names = ["a", "b", "c"]
+    var files = []
+    for name in names { files.push(await open(session, name, UPLOAD)?) }
+    for i in 0..90 {
+        for (n, file) in files.iter().enumerate() {
+            assert_eq(await write(session, file, i * PART, parts(1, start: n * 1000 + i)[0])?, DONE)
+        }
+    }
+    assert_eq(Zones.paths(), ["user/apps", "user/notes"])
+    // One that is not closed is not saved.
+    for n in 0..2 { assert_eq(await close(session, files[n])?, DONE) }
+    drop(session)
+    for _ in 0..20 { await yield_now() }
+    assert_eq(Zones.paths(), ["user/a", "user/apps", "user/b", "user/notes"])
+    for (n, name) in ["a", "b"].iter().enumerate() {
+        assert(Zones.has("user/{name}", parts(90, start: n * 1000))?, "{name} changed on the way")
+    }
+    assert(is_empty(), "their room was not given back")
+}
+
+test "a client is told when the store cannot save" {
+    let session = Zones.session()
+    Zones.fill_up("user/notes")
+    let file = await open(session, "notes", UPLOAD)?
+    var written = 0
+    while await write(session, file, written * PART, bytes(PART))? == DONE { written += 1 }
+    assert(written < 100, "it never failed")
+    assert_eq(await close(session, file)?, FAILED)
+    // It can also fail only at the end.
+    let other = await open(session, "notes", UPLOAD)?
+    await write_all(session, other, parts(40))?
+    assert_eq(await close(session, other)?, FAILED)
+    assert_eq(Zones.saved("user/notes"), Some(bytes("some notes")))
+    assert(is_empty(), "its room was not given back")
 }
 
 /// `scp` opens the file it replaces without saying that nothing of it stays,

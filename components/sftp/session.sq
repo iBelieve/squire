@@ -80,8 +80,8 @@ fn Session.serve(self, id: U32, kind: U8, fields: Fields) -> Result<Bytes, Failu
             return Ok(attributes(id, size: size, modified: modified))
         }
         .WholePath(path) => return Ok(whole_path(id, path)),
-        .Close(number) => self.close(number)?,
-        .Write { number, offset, data } => self.file_at(number)?.write(offset, data)?,
+        .Close(number) => await self.close(number)?,
+        .Write { number, offset, data } => await self.file_at(number)?.write(offset, data)?,
         .Change { path, size } => self.change(path, size)?,
         .ChangeOpen { number, size } => self.resize(number, size)?,
         .Remove(path) => self.remove(path, is_folder: false)?,
@@ -251,7 +251,7 @@ fn Session.next_items(self, number: Int) -> Result<List<Item>, Failure> {
 fn Session.close(self, number: Int) -> Result<Nil, Failure> {
     let _ = self.at(number)?
     match take(self.handles[number]) {
-        Some(.File(file)) => file.save(),
+        Some(.File(file)) => await file.save(),
         _ => Ok(nil),
     }
 }

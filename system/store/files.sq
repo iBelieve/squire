@@ -196,101 +196,46 @@ fn version(versions: List<Version>, number: Int) -> Result<Version, Str> {
 
 /// Save `data` as the newest version of the file `place`, which is made if
 /// it is not there. Gives the version's number.
-pub fn write<D: Disk>(store: Store<D>, place: Place, own data: Stream<Bytes, Str>) -> Result<Int, Str> {
-    let saving = Saving(store, place, PART)?
-    for await part in data {
-        match part {
-            Ok(more) => saving.add(store, more)?,
-            Err(why) => {
-                saving.discard(store)
-                return Err(why)
-            }
-        }
-    }
-    saving.finish(store)
-}
-
-/// A version of a file whose contents come a part at a time. It ends with
-/// `finish`, `discard` or an error.
 ///
-/// Other changes happen until all of them came. So what came goes to a
-/// draft, `size` bytes at a time, and the version is there once all of it is.
+/// Other changes happen while it waits for more of `data`. So what came goes
+/// to a draft, a part at a time, and the version is there once all of it is.
 /// If the file was removed or moved by then, that stands, and this fails.
-pub class Saving {
-    place: Place,
-    /// The file that was there at first.
-    before: Option<Inode>,
-    draft: Draft,
-    size: Int,
-    /// What came since the draft last grew.
-    var part: Bytes,
-    invariant size > 0 && part.len() < size
-}
-
-pub fn Saving.new<D: Disk>(store: Store<D>, place: Place, size: Int) -> Result<Saving, Str>
-    requires size > 0
-{
+pub fn write<D: Disk>(store: Store<D>, place: Place, own data: Stream<Bytes, Str>) -> Result<Int, Str> {
     clean_up(store)
-    let before = store.find(place.path())?
-    if before is Some(_) {
-        // It fails before its contents came if it can't be saved.
-        let _ = file(store, place)?
-    }
-    Ok(Saving { place: place, before: before, draft: Draft.new(store), size: size, part: bytes(0) })
-}
-
-/// Add `data` to its end.
-pub fn Saving.add<D: Disk>(self, store: Store<D>, data: Bytes) -> Result<Nil, Str> {
-    self.or_discard(store, self.add_parts(store, data))
-}
-
-fn Saving.add_parts<D: Disk>(self, store: Store<D>, data: Bytes) -> Result<Nil, Str> {
-    var at = 0
-    while at < data.len() {
-        let end = min(data.len(), at + self.size - self.part.len())
-        let more = data[at..end]
-        at = end
-        if self.part.len() + more.len() < self.size {
-            self.part.push_bytes(more)
-        } else {
-            self.draft.add(store, take(self.part) + more)?
-        }
-    }
-    Ok(nil)
-}
-
-/// Save it. Gives the version's number.
-pub fn Saving.finish<D: Disk>(self, store: Store<D>) -> Result<Int, Str> {
-    self.or_discard(store, self.save(store))
-}
-
-fn Saving.save<D: Disk>(self, store: Store<D>) -> Result<Int, Str> {
-    if let Some(file) = self.before and !is_at(store, self.place, file)? {
-        return Err("the file was removed or moved while it was saved")
-    }
-    if self.draft.size == 0 {
-        return write_all(store, self.place, self.part)
-    }
-    if self.part.len() > 0 {
-        self.draft.add(store, self.part)?
-    }
-    store.change(fn() {
-        let there = file_or_new(store, self.place)?
-        add_version(store, there, self.draft.keep(store)?)
-    })
-}
-
-/// `result`, after removing what there is of it if that is an error.
-fn Saving.or_discard<D: Disk, T>(self, store: Store<D>, result: Result<T, Str>) -> Result<T, Str> {
+    let draft = Draft.new(store)
+    let result = await write_draft(store, place, data, draft, PART)
     if result is Err(_) {
-        self.discard(store)
+        draft.discard(store)
     }
     result
 }
 
-/// Remove what there is of it.
-pub fn Saving.discard<D: Disk>(self, store: Store<D>) -> Nil {
-    self.draft.discard(store)
+/// `write`, with parts of `size` bytes, to `draft`.
+fn write_draft<D: Disk>(store: Store<D>, place: Place, own data: Stream<Bytes, Str>, draft: Draft, size: Int) -> Result<Int, Str> {
+    let before = store.find(place.path())?
+    if before is Some(_) {
+        // It fails before all of `data` came if it can't be saved.
+        let _ = file(store, place)?
+    }
+    var part = bytes(0)
+    for await more? in data {
+        part.push_bytes(more)
+        while part.len() >= size {
+            draft.add(store, part[0..size])?
+            part = part[size..part.len()]
+        }
+    }
+    if let Some(file) = before and !is_at(store, place, file)? {
+        return Err("the file was removed or moved while it was saved")
+    }
+    if draft.size == 0 {
+        return write_all(store, place, part)
+    }
+    draft.add(store, part)?
+    store.change(fn() {
+        let there = file_or_new(store, place)?
+        add_version(store, there, draft.keep(store)?)
+    })
 }
 
 /// Whether `file` is still the one at `place`.

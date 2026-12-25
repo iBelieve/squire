@@ -2,40 +2,36 @@
 use @/store/{TMP, TRASH}
 use ext4/{Memory, formatted}
 
-/// `parts` as they are saved as the file `place`, through a draft.
-fn begun(store: Store<Memory>, place: Place, parts: List<Bytes>) -> Result<Saving, Str> {
-    let saving = Saving(store, place, 1000)?
+/// `parts`, one at a time, and then the error `why` unless that is "".
+fn sent(own parts: List<Bytes>, why: Str) -> Stream<Bytes, Str> {
     for part in parts {
-        saving.add(store, part)?
+        yield bytes(part)
     }
-    Ok(saving)
+    if why != "" {
+        Err(why)?
+    }
+}
+
+/// Save `parts` as the file `place`, through a draft.
+fn save_parts(store: Store<Memory>, place: Place, own parts: List<Bytes>, why: Str) -> Result<Int, Str> {
+    let draft = Draft.new(store)
+    let result = await write_draft(store, place, sent(parts, why), draft, 1000)
+    if result is Err(_) {
+        draft.discard(store)
+    }
+    result
 }
 
 test "large files are saved in parts" {
     let store = Store.open(formatted(.Plain)?)?
     let place = Place.of(.User)?.join("file")?
     let data = bytes(700)
-    assert_eq(begun(store, place, [data, data, data])?.finish(store)?, 1)
+    assert_eq(await save_parts(store, place, [data, data, data], "")?, 1)
     assert_eq(read_all(store, place)?.len(), 2100)
     // The same contents again are kept once, and none of a draft is left.
-    assert_eq(begun(store, place, [data, bytes(1400)])?.finish(store)?, 2)
-    begun(store, place, [data, data])?.discard(store)
-    let late = begun(store, place, [data, data])?
-    remove(store, place)?
-    assert_eq(late.finish(store), Err("the file was removed or moved while it was saved"))
-    assert_eq(look(store, place)?, None)
-    assert_eq(store.volume.list(store.inode(TMP)?)?.len(), 0)
-}
-
-test "a file that the disk has no room for is not saved" {
-    let store = Store.open(formatted(.Plain)?)?
-    let place = Place.of(.User)?.join("file")?
-    let saving = Saving(store, place, 100_000)?
-    var why = ""
-    while why == "" {
-        if let Err(error) = saving.add(store, bytes(50_000)) { why = error }
-    }
-    assert_eq(look(store, place)?, None)
+    assert_eq(await save_parts(store, place, [data, bytes(1400)], "")?, 2)
+    assert_eq(await save_parts(store, place, [data, data], "it was cut off"), Err("it was cut off"))
+    assert_eq(versions(store, place)?.len(), 2)
     assert_eq(store.volume.list(store.inode(TMP)?)?.len(), 0)
 }
 

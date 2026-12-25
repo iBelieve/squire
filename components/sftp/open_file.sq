@@ -1,15 +1,15 @@
 // An open file. The store saves a file whole, as a new version. What a
 // client writes is kept here until it closes the file, or, once that is more
-// than `MAX_KEPT`, passed on to a draft in the store as it comes. The store
-// keeps none of it unless the client closes the file: if the connection ends
-// before, the file stays as it was.
+// than `MAX_KEPT`, passed on to the store as it comes. The store keeps none
+// of it unless the client closes the file: if the connection ends before, the
+// file stays as it was.
 //
 // So clients can go back and forth in small files, but have to write large
 // ones in order, as `scp` and `sftp` do.
-use @/files/{add, draft}
-use @/messages/{Failure, Flags, failed, failure}
+use @/messages/{Failure, Flags, failed}
 use @/path/Path
 use @/room/Hold
+use @/upload/Upload
 
 /// The most bytes of an open file to keep.
 pub const MAX_KEPT = 1024 * 1024
@@ -26,7 +26,7 @@ pub resource OpenFile {
     var data: Bytes,
     var passed_on: Int,
     /// Where those went.
-    var draft: Option<Draft>,
+    var upload: Option<Upload>,
     /// The room that `data` takes.
     hold: Hold,
     writes: Bool,
@@ -51,7 +51,7 @@ pub fn OpenFile.new(path: Path, flags: Flags, own data: Bytes, own hold: Hold, o
         path: Some(path),
         data: data,
         passed_on: 0,
-        draft: None,
+        upload: None,
         hold: hold,
         writes: flags.writes,
         appends: flags.appends,
@@ -89,7 +89,7 @@ pub fn OpenFile.is_all_here(self) -> Bool {
 /// Whether some of it went to the store, which has been told where to save
 /// it.
 pub fn OpenFile.is_under_way(self) -> Bool {
-    !(self.draft is None)
+    !(self.upload is None)
 }
 
 /// Whether it has changes to save at `path`.
@@ -118,7 +118,7 @@ fn OpenFile.check_writes(self) -> Result<Nil, Failure> {
 /// Write `part` at `offset`.
 pub fn OpenFile.write(self, offset: Int, part: Bytes) -> Result<Nil, Failure> {
     self.check_writes()?
-    self.or_broken(self.put(if self.appends { self.size() } else { offset }, part))
+    self.or_broken(await self.put(if self.appends { self.size() } else { offset }, part))
 }
 
 fn OpenFile.put(self, offset: Int, part: Bytes) -> Result<Nil, Failure> {
@@ -130,7 +130,7 @@ fn OpenFile.put(self, offset: Int, part: Bytes) -> Result<Nil, Failure> {
     if end - self.passed_on > MAX_KEPT {
         // Half of what is there, so that parts can still come somewhat out
         // of order.
-        self.pass_on(min(min(place, MAX_KEPT / 2), self.data.len()))?
+        await self.pass_on(min(min(place, MAX_KEPT / 2), self.data.len()))?
     }
     if offset == self.end() {
         // As nearly all parts come.
@@ -191,18 +191,17 @@ fn OpenFile.pass_on(self, count: Int) -> Result<Nil, Failure>
     self.data = self.data[count..self.data.len()]
     self.passed_on += count
     self.hold.set(self.data.len())?
-    self.send(part)
+    await self.send(part)
 }
 
-/// Add `part` to the store's draft. That of a file which was removed goes
-/// nowhere.
+/// Send `part` to the store. That of a file which was removed goes nowhere.
 fn OpenFile.send(self, part: Bytes) -> Result<Nil, Failure> {
     let Some(path) = self.path else { return Ok(nil) }
-    if self.draft is None {
-        self.draft = Some(draft(path)?)
+    if self.upload is None {
+        self.upload = Some(Upload(path))
     }
-    match self.draft {
-        Some(draft) => add(draft, part),
+    match self.upload {
+        Some(upload) => await upload.add(part),
         None => Ok(nil),
     }
 }
@@ -222,9 +221,9 @@ pub fn OpenFile.save(self) -> Result<Nil, Failure> {
         return no_part()
     }
     let rest = take(self.data)
-    self.send(rest)?
-    if let Some(draft) = self.draft {
-        let _ = draft.save().map_err(failure)?
+    await self.send(rest)?
+    match self.upload {
+        Some(upload) => await upload.finish(),
+        None => Ok(nil),
     }
-    Ok(nil)
 }

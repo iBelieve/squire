@@ -201,24 +201,6 @@ test "files are read and saved as streams" {
     assert_eq(await whole(note.read()?)?, bytes("three"))
 }
 
-test "a file is saved from a draft" {
-    let user = Zones.user()?
-    let draft = user.draft("note")?
-    draft.add(bytes("one, "))?
-    draft.add(bytes("two"))?
-    assert_eq(user.entries()?, [])
-    assert_eq(draft.save()?, 1)
-    assert_eq(user.open_file("note", create: false)?.read_all()?, bytes("one, two"))
-    assert_eq((draft.save(), draft.add(bytes("two"))), (Err(OVER), Err(OVER)))
-    // One that is dropped.
-    drop(draft)
-    let other = user.draft("note")?
-    other.add(bytes("two"))?
-    drop(other)
-    assert_eq(history_of(user.open_file("note", create: false)?)?.versions()?.len(), 1)
-    assert_eq(why(user.draft("../note")), "'..' is not a name for a file or folder")
-}
-
 fn sent(own parts: List<Str>) -> Stream<Bytes, Str> {
     for part in parts {
         yield bytes(part)

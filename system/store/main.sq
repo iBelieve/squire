@@ -27,11 +27,11 @@
 use @/cache/{get_part, put_done, put_part}
 use @/disk/Device
 use @/files/{
-    Found, Saving, copy, create_file, create_folder, entries, keeps_versions, labels, look,
-    read, read_all, remove, rename, revert, versions, what, write, write_all,
+    Found, copy, create_file, create_folder, entries, keeps_versions, labels, look, read, read_all,
+    remove, rename, revert, versions, what, write, write_all,
 }
 use @/place/{Place, Zone}
-use @/store/{PART, Store}
+use @/store/Store
 use @/trash/{deleted_from, restore}
 use @/unversioned/{create_unversioned, unversioned_size, flush, read_at, resize, write_at}
 
@@ -40,9 +40,6 @@ const NOTHING = FileInfo { size: 0, version: 0, unversioned: false }
 
 /// The store, opened when it is first used.
 var opened: Option<Store<Device>> = None
-
-/// Why a draft takes nothing more.
-const OVER = "the draft was saved, or failed, already"
 
 fn store() -> Result<Store<Device>, Str> {
     match opened {
@@ -157,28 +154,6 @@ provide squire:storage/Files {
 
     fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str> {
         Ok(u32((await copy(store()?, from: self.place.join(path)?, to: self.place.join(copy_path)?))?))
-    }
-
-    fn Folder.draft(self, path: Str) -> Result<Draft, Str> {
-        Ok(Draft { saving: Some(Saving(store()?, self.place.join(path)?, PART)?) })
-    }
-
-    resource Draft { var saving: Option<Saving> }
-
-    fn Draft.add(self, data: Bytes) -> Result<Nil, Str> {
-        // It is over, unless this succeeds.
-        let saving = take(self.saving).ok_or(OVER)?
-        saving.add(store()?, data)?
-        self.saving = Some(saving)
-        Ok(nil)
-    }
-
-    fn Draft.save(self) -> Result<U32, Str> {
-        Ok(u32(take(self.saving).ok_or(OVER)?.finish(store()?)?))
-    }
-
-    fn Draft.drop(self) {
-        if let Some(saving) = self.saving and let Some(store) = opened { saving.discard(store) }
     }
 
     resource File { place: Place }

@@ -1,0 +1,48 @@
+// A large file on its way to the store. The store reads it as a Stream in a
+// task of its own, while the session goes on answering the client.
+use @/files/save
+use @/messages/{Failure, failed}
+use @/path/Path
+
+/// The most bytes to send at a time, so that the store's other callers do
+/// not wait long.
+const PART = 256 * 1024
+
+/// Dropping it leaves the file as it was.
+pub resource Upload {
+    /// What sends its contents, and what saves them. None once that is over.
+    var saving: Option<(Sender<Bytes, Str>, Task<Result<Nil, Failure>>)>,
+}
+
+/// Begin a new version of the file at `path`.
+pub fn Upload.new(path: Path) -> Upload {
+    let (sender, parts) = pipe(broken: "the client did not close the file")
+    Upload { saving: Some((sender, start save(path, parts))) }
+}
+
+/// Add `data` to its end, once the store took what came before.
+pub fn Upload.add(self, data: Bytes) -> Result<Nil, Failure> {
+    for part in data.chunks(PART) {
+        if !await self.send(part) {
+            // It ended early, so it says why.
+            await self.finish()?
+            return failed("the store took only some of it")
+        }
+    }
+    Ok(nil)
+}
+
+/// Whether the store still takes more.
+fn Upload.send(self, part: Bytes) -> Bool {
+    match self.saving {
+        Some((sender, _)) => await sender.send(bytes(part)),
+        None => false,
+    }
+}
+
+/// Save what was added.
+pub fn Upload.finish(self) -> Result<Nil, Failure> {
+    let Some((sender, saving)) = take(self.saving) else { return failed("it was not saved") }
+    sender.end()
+    await saving.result()
+}
