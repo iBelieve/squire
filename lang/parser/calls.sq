@@ -537,7 +537,8 @@ fn Checker.built_in_method(self, note: Note, found: Builtin, base: Expr, base_ty
     // What a list is given is likely one of its items, and what sixteen bytes are, one of those.
     let item = match self.resolve(base_type) { .List(of) => Some(of), .U8x16 => Some(Ty.Integer(.U8)), _ => None }
     for (i, arg) in all.iter().enumerate() {
-        let ty = self.expr_for(arg, if name == "insert" && i == 0 { Some(INT) } else { item })?
+        let wanted = match name { "insert" if i == 0 => Some(INT), "push_all" => Some(base_type), _ => item }
+        let ty = self.expr_for(arg, wanted)?
         types.push(match item { Some(of) if self.resolve(of) == self.resolve(ty) => ty, _ => self.base(ty) })
     }
     self.built_in_takes(name, types)?

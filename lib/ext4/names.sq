@@ -365,9 +365,7 @@ fn Volume<D>.entries_after_first(self, folder: Inode) -> Result<List<Raw>, Str> 
     var all = []
     var next = 1
     while let Some((i, block)) = self.folder_block(folder, next)? {
-        for one in raw_entries(block)? {
-            all.push(one)
-        }
+        all.push_all(raw_entries(block)?)
         next = i + 1
     }
     Ok(all)

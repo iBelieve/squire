@@ -113,5 +113,5 @@ fn Editor.rub_out(self, n: Int) -> Edit
 
 {
     self.line = self.line.byte_slice(start: 0, end: self.line.byte_len() - n)
-    if n == 0 { .Nothing } else { .Echo([RUB_OUT].repeat(n).join("")) }
+    if n == 0 { .Nothing } else { .Echo(RUB_OUT.repeat(n)) }
 }

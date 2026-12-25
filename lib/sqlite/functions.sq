@@ -2,7 +2,7 @@
 use @/matching/fits
 use @/number/{LEAST, MOST}
 use @/digits/round_to
-use @/value/{Collation, MAX_SIZE, Value, joined, lower, too_big, truth, upper}
+use @/value/{Collation, MAX_SIZE, Value, joined, too_big, truth}
 
 pub enum Function {
     Abs, Char, Concat, ConcatWs, Glob, Hex, Instr, Length, Like, Lower, LTrim, Max, Min, NullIf, OctetLength,
@@ -144,8 +144,8 @@ fn Function.of_text(self, texts: List<Str>) -> Result<Value, Str> {
     let first = texts[0]
     let removed = texts.get(1).unwrap_or(" ")
     Ok(match self {
-        .Lower => .Text(lower(first)),
-        .Upper => .Text(upper(first)),
+        .Lower => .Text(first.to_ascii_lowercase()),
+        .Upper => .Text(first.to_ascii_uppercase()),
         .Trim => .Text(trim(s: first, removed, start: true, end: true)),
         .LTrim => .Text(trim(s: first, removed, start: true, end: false)),
         .RTrim => .Text(trim(s: first, removed, start: false, end: true)),
@@ -217,7 +217,7 @@ fn in_hex(b: Bytes) -> Result<Value, Str> {
     if b.len() > MAX_SIZE / 2 {
         return too_big()
     }
-    Ok(.Text(upper(b.hex())))
+    Ok(.Text(b.hex().to_ascii_uppercase()))
 }
 
 /// The value as SQL has it in a statement.
@@ -232,7 +232,7 @@ fn quote(value: Value) -> Result<Value, Str> {
             if b.len() > MAX_SIZE / 2 - 2 {
                 return too_big()
             }
-            Ok(.Text("X'{upper(b.hex())}'"))
+            Ok(.Text("X'{b.hex().to_ascii_uppercase()}'"))
         }
         // No number that is written gives the text `Inf`.
         .Real(x) if x.abs() == 1.0 / 0.0 => Ok(.Text(if x > 0.0 { "9.0e+999" } else { "-9.0e+999" })),

@@ -158,6 +158,22 @@ fn Range.rev(self) -> Iter<Int> {
     }
 }
 
+// Every nth Int: (0..10).step_by(4) is 0, 4 and 8.
+fn Range.step_by(self, n: Int) -> Iter<Int> {
+    assert(n > 0, "steps of {n}: ask for at least 1")
+    let size = self.len()
+    // A longer one is said to be this long.
+    assert(size < 9223372036854775807, "step_by: the range holds too many Ints")
+    var i = 0
+    while i < size {
+        yield self[i]
+        if n >= size - i {
+            return
+        }
+        i += n
+    }
+}
+
 fn Iter<T>.map<U>(self, f: fn(T) -> U) -> Iter<U> {
     for await x in self {
         yield await f(x)
@@ -247,6 +263,16 @@ fn Iter<T>.zip<U>(self, other: List<U>) -> Iter<(T, U)> {
     }
 }
 
+// The same with Bytes: (a0, b0), (a1, b1), ...
+fn Iter<T>.zip_bytes(self, other: Bytes) -> Iter<(T, U8)> {
+    for await (i, x) in self.enumerate() {
+        if i >= other.len() {
+            return
+        }
+        yield (x, other[i])
+    }
+}
+
 fn Iter<T>.reduce<A>(self, start: A, f: fn(A, T) -> A) -> A {
     var acc = start
     for await x in self {
@@ -276,6 +302,26 @@ fn Iter<T>.find(self, test: fn(T) -> Bool) -> Option<T> {
         if await test(x) {
             return Some(x)
         }
+    }
+    None
+}
+
+// The place of the first item that passes the test: 0 for the first of all.
+fn Iter<T>.position(self, test: fn(T) -> Bool) -> Option<Int> {
+    var i = 0
+    for await x in self {
+        if await test(x) {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+// The first item, or None if there are none.
+fn Iter<T>.first(self) -> Option<T> {
+    for await x in self {
+        return Some(x)
     }
     None
 }
@@ -1049,6 +1095,21 @@ fn Char.to_ascii_lowercase(self) -> Char {
     if self.is_ascii_uppercase() { char(u32(self) + 32) } else { self }
 }
 
+// The number that a digit is, up to radix (at most 36): 'f'.to_digit(16) is
+// Some(15). None if it is no such digit.
+fn Char.to_digit(self, radix: Int) -> Option<Int> {
+    assert(radix >= 2 && radix <= 36, "digits up to {radix}: ask for 2 to 36")
+    let c = self.to_ascii_lowercase()
+    let digit = if c.is_ascii_digit() {
+        int(c) - int('0')
+    } else if c.is_ascii_lowercase() {
+        int(c) - int('a') + 10
+    } else {
+        radix
+    }
+    if digit < radix { Some(digit) } else { None }
+}
+
 // Bytes, as ASCII: for code that reads text a byte at a time.
 
 fn U8.is_ascii_digit(self) -> Bool {
@@ -1161,6 +1222,94 @@ fn Str.find(self, part: Str) -> Option<Int> {
 
 fn Str.contains(self, part: Str) -> Bool {
     self.byte_find(part) is Some(_)
+}
+
+// What is after part at the string's start, or None if it does not start
+// with it.
+fn Str.strip_prefix(self, part: Str) -> Option<Str> {
+    if self.starts_with(part) { Some(self.byte_slice(start: part.byte_len(), end: self.byte_len())) } else { None }
+}
+
+// What is before part at the string's end, or None if it does not end
+// with it.
+fn Str.strip_suffix(self, part: Str) -> Option<Str> {
+    if self.ends_with(part) { Some(self.byte_slice(start: 0, end: self.byte_len() - part.byte_len())) } else { None }
+}
+
+// What is before and after the first sep: "a=b=c".split_once("=") is
+// Some(("a", "b=c")). None if there is no sep.
+fn Str.split_once(self, sep: Str) -> Option<(Str, Str)> {
+    self.byte_find(sep).map(fn(at) { self.around_byte(at, sep) })
+}
+
+// What is before and after the last sep: ("a=b", "c").
+fn Str.rsplit_once(self, sep: Str) -> Option<(Str, Str)> {
+    var at = self.byte_len() - sep.byte_len()
+    while at >= 0 {
+        if self.holds_at_byte(at, sep) {
+            return Some(self.around_byte(at, sep))
+        }
+        at -= 1
+    }
+    None
+}
+
+// The string before and after sep, which is at byte at.
+fn Str.around_byte(self, at: Int, sep: Str) -> (Str, Str) {
+    (self.byte_slice(start: 0, end: at), self.byte_slice(start: at + sep.byte_len(), end: self.byte_len()))
+}
+
+// The string n times over: "ab".repeat(3) is "ababab".
+fn Str.repeat(self, n: Int) -> Str {
+    assert(n >= 0, "cannot repeat a string {n} times")
+    if n == 0 {
+        return ""
+    }
+    let half = self.repeat(n / 2)
+    if n % 2 == 0 { half + half } else { half + half + self }
+}
+
+// The string with as many fill before it as make it width characters long,
+// if it is shorter: "7".pad_start(2, fill: '0') is "07".
+fn Str.pad_start(self, width: Int, fill: Char = ' ') -> Str {
+    str(fill).repeat(max(width - self.char_len(), 0)) + self
+}
+
+// The string with as many fill after it as make it width characters long,
+// if it is shorter.
+fn Str.pad_end(self, width: Int, fill: Char = ' ') -> Str {
+    self + str(fill).repeat(max(width - self.char_len(), 0))
+}
+
+// The string with its ASCII letters in lower case.
+fn Str.to_ascii_lowercase(self) -> Str {
+    self.with_other_case('A')
+}
+
+// The string with its ASCII letters in upper case.
+fn Str.to_ascii_uppercase(self) -> Str {
+    self.with_other_case('a')
+}
+
+// The string with the ASCII letters of one case in the other: those from
+// first, 'A' or 'a', on.
+fn Str.with_other_case(self, first: U8) -> Str {
+    let last = first + 25
+    // Most have none, and need no copy.
+    var i = 0
+    while i < self.byte_len() && (self.byte_at(i) < first || self.byte_at(i) > last) {
+        i += 1
+    }
+    if i == self.byte_len() {
+        return self
+    }
+    var all = bytes(self)
+    for at in i..all.len() {
+        if all[at] >= first && all[at] <= last {
+            all[at] = all[at] ^ 0x20
+        }
+    }
+    all.utf8().expect("only ASCII letters changed")
 }
 
 // The string with each `from` (which must not be empty) replaced by `to`.

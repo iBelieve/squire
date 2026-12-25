@@ -57,7 +57,7 @@ test "a host is a name or an address" {
 }
 
 test "what is no host name is refused" {
-    let long = ["a"].repeat(64).join("")
+    let long = "a".repeat(64)
     for host in ["", ".", "a..b", "-a.com", "a-.com", "a_b.com", "a b", "1.2.3", "999.1.1.1", "*.com", "é.com", "{long}.com"] {
         assert_eq(Host.parse(host), Err("\"{host}\" is not a host name"))
     }

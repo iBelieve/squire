@@ -233,21 +233,17 @@ fn written(digits: Str, power: Int) -> Str {
     let count = digits.byte_len()
     if power < -4 || power > 16 {
         let rest = if count > 1 { digits.byte_slice(start: 1, end: count) } else { "0" }
-        let size = if power.abs() < 10 { "0{power.abs()}" } else { "{power.abs()}" }
+        let size = str(power.abs()).pad_start(2, fill: '0')
         let direction = if power < 0 { "-" } else { "+" }
         return "{digits.byte_slice(start: 0, end: 1)}.{rest}e{direction}{size}"
     }
     if power < 0 {
-        return "0.{zeros(-power - 1)}{digits}"
+        return "0.{"0".repeat(-power - 1)}{digits}"
     }
     if count <= power + 1 {
-        return "{digits}{zeros(power + 1 - count)}.0"
+        return "{digits.pad_end(power + 1, fill: '0')}.0"
     }
     "{digits.byte_slice(start: 0, end: power + 1)}.{digits.byte_slice(start: power + 1, end: count)}"
-}
-
-fn zeros(count: Int) -> Str {
-    "00000000000000000".byte_slice(start: 0, end: count)
 }
 
 /// `x` to `places` digits after the point, 0 to 30, and halves away from

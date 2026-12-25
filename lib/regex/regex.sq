@@ -166,8 +166,8 @@ pub fn Groups.get(self, number: Int) -> Option<Match>
 pub fn Groups.named(self, name: Str) -> Option<Match>
     requires self.names.contains(Some(name))
 {
-    let place = self.names.iter().enumerate().find(fn(n) { n.1 == Some(name) })
-    self.get(place.expect("the pattern has a group {name}").0)
+    let place = self.names.iter().position(fn(one) { one == Some(name) })
+    self.get(place.expect("the pattern has a group {name}"))
 }
 
 /// The text of group `number`, or "" if it is not in what was found.

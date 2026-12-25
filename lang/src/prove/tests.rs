@@ -1296,6 +1296,28 @@ fn indexes_and_numbers() {
             (1, 1),
             (0, 0),
         ),
+        // An Iter of a range has numbers in the range.
+        (
+            "fn f(xs: List<Int>) -> Int { var all = 0\nfor i in (0..xs.len()).step_by(2) { all = all ^ xs[i] }\n\
+             for i in (0..xs.len()).rev() { all = all ^ xs[i] }\nfor i in (0..xs.len()).iter() { all = all ^ xs[i] }\nall }\n\
+             print(f([1, 2, 4]), f([]))",
+            (3, 3),
+            (0, 0),
+        ),
+        (
+            "fn f(xs: List<Int>) -> Int { var all = 0\nfor i in (0..xs.len() + 1).step_by(2) { all = all ^ xs[i] }\nall }\n\
+             print(f([1, 2, 4]), f([1, 2]))",
+            (0, 1),
+            (1, 1),
+        ),
+        // What a program has in their place gives anything.
+        (
+            "fn Range.step_by(self, n: Int) -> Iter<Int> { yield n }\n\
+             fn f(xs: List<Int>) -> Int { var all = 0\nfor i in (0..xs.len()).step_by(2) { all = all ^ xs[i] }\nall }\n\
+             print(f([1, 2, 4]), f([1]))",
+            (0, 1),
+            (0, 0),
+        ),
         (
             "fn f(s: Str) -> Str { s.split(\",\")[0] }\nprint(f(\"\"))",
             (1, 1),
