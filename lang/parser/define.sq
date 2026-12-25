@@ -160,7 +160,10 @@ fn Checker.define_with(self, def: Function, sort: Sort) -> Result<Nil, Str> {
     self.define(name, ty, .Fn)?
     match self.local(name) {
         Some((_, local)) => { local.slots = Some(slots) }
-        None => if let Some(global) = self.known.globals.get(name) { global.slots = Some(slots) },
+        None => if let Some(global) = self.known.globals.get(name) {
+            global.slots = Some(slots)
+            global.runs_work = self.runs_work(name)
+        },
     }
     Ok(nil)
 }

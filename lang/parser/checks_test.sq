@@ -35,7 +35,7 @@ pub let PRELUDE = [
     "fn Task<T>.drop(self) -> Nil {{ __end(self.handle) }}",
     "fn __wait(_ns: Int) {{ await yield_now() }}",
     "class FirstDone {{ var is_known: Bool }}",
-    "fn within<T>(limit: Int, work: fn() -> T) -> Option<T> {{ let _ = FirstDone {{ is_known: true }}; await __wait(limit); Some(await work()) }}",
+    "fn within<T>(limit: Int, work: fn() -> T, cleanup: Int = 1) -> Option<T> {{ let _ = cleanup; let _ = FirstDone {{ is_known: true }}; await __wait(limit); Some(await work()) }}",
     "fn first_of<T>(works: List<fn() -> T>) -> T {{ let _ = FirstDone {{ is_known: true }}; await works[0]() }}",
     "class Map<K: Hash, V> {{ var hashes: List<Int>, var keys: List<K>, var values: List<V> }}",
     "fn Map<K, V>.new() -> Map<K, V> {{ Map {{ hashes: [], keys: [], values: [] }} }}",
@@ -60,6 +60,8 @@ pub let PRELUDE = [
     "fn Stream<T, E>.next(self) -> Option<Result<T, E>> {{ await yield_now(); None }}",
     "fn Stream<T, E>.drop(self) -> Nil {{ todo() }}",
     "fn Option<T>.map<U>(self, f: fn(T) -> U) -> Option<U> {{ match self {{ .Some(x) => Some(await f(x)), .None => None }} }}",
+    "fn finish<T>(work: fn() -> T) -> T {{ await work() }}",
+    "fn until(ready: sync fn() -> Bool) {{ while !ready() {{ await yield_now() }} }}",
     "fn Str.contains(self, _part: Str) -> Bool {{ todo() }}",
 ]
 

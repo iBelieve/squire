@@ -563,6 +563,7 @@ pub fn Checker.forget_statement(self) {
     self.lent_moves = []
     self.unsure_uses = []
     self.lent_functions = Map()
+    self.borrowers = Map()
     self.last_lent = None
     self.loops = []
     self.heads = []

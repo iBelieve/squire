@@ -195,7 +195,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let the interpreter pass Streams between components. Only compiled ones can.
 - Let a Stream between components hold any type, not only bytes, and end with any error, not only a Str or none. Records and resources need a patch to Wasmtime.
 - Drop what a global held as soon as it gets a new value. Now a resource waits for the call that replaced it to end, so a call that never ends keeps them all. A field's old value drops at once. The REPL has to keep it until its input is done, to put it back if that fails.
-- Wait with giving a resource away to another component until nothing uses it. When one task passes on a handle that another uses in a call, the component model ends the program.
+- Wait with giving a resource away to another component until nothing uses it. When one task passes on a handle that another uses in a call, or that a call still uses which `within` or `first_of` stopped waiting for, the component model ends the program.
 - Notice code that takes a second lock in a function it was passed as a value or gets from a field. The checker follows only calls it knows by name. Two tasks that do this can wait for each other forever.
 - Refuse a condition of `until` that changes something. Other tasks that wait do not hear of the change.
 - Wake only the tasks whose condition may have changed. Now each task in `until` or waiting for a `Lock` looks again after each turn of another task.

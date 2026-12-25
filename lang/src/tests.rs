@@ -3879,7 +3879,9 @@ fn a_moved_resource_cannot_be_used() {
             FILE,
             "{ let f = File { name: \"x\" }; let g = fn() { f.name }; 1 }"
         ]),
-        ["type error: a function cannot capture the resource f: pass it in as a parameter"]
+        [
+            "type error: a function cannot capture the resource f, as it could run later: pass it in as a parameter, or write the function right in the call that runs it, if that is within, first_of, at_once, finish, until or a Lock's hold"
+        ]
     );
 }
 

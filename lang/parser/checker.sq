@@ -6,6 +6,7 @@
 // A method that finds something wrong gives back only the message: `at` says
 // where, as it is where the code being checked is.
 use @/auto_traits/{Auto, Generics, Looked, auto_named}
+use @/borrowing/Borrower
 use @/changes/Input
 use @/comptime/Comptime
 use @/effects/{Solved, Why}
@@ -226,6 +227,8 @@ pub class Checker {
     /// The closures that use a list lent to the function around them, by where they
     /// are, and which list.
     var lent_functions: Map<Pos, Str>,
+    /// The functions written in calls that run them, by where they are (borrowing.sq).
+    var borrowers: Map<Pos, Borrower>,
     /// What is lent to the arms, loops, Iters and blocks being checked.
     var lent_places: List<LentPlace>,
     /// The resources a field of which is being given the value being checked.
@@ -344,6 +347,7 @@ pub fn Checker.new() -> Checker {
         failing: [],
         last_lent: None,
         lent_functions: Map(),
+        borrowers: Map(),
         lent_places: [],
         changing: [],
         walked: [],

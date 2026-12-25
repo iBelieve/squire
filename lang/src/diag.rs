@@ -1099,13 +1099,17 @@ static CODES: &[Code] = &[
                   that a loop over a list, or over xs.iter(), gives its body. A function whose result is\n\
                   lent gives a part of what it was lent, which stays where it is. What its caller passed\n\
                   it cannot change, or go to another function, until the statement that uses the result\n\
-                  ends, or the block of a let that names it.\n\n\
+                  ends, or the block of a let that names it.\n\
+                  A function written right in a call of within, first_of, at_once, finish, until or a\n\
+                  Lock's hold is lent the resources of the code around it. No other function can use\n\
+                  those: it could run after they end.\n\n\
                   for f in files.iter().filter(fn(f) { f.is_open() }) { print(f.name) }\n\
                   fn Folder.find(self, name: Str) -> lent Option<File> {\n\
                   \u{20}   self.files.iter().find(fn(f) { f.name == name })\n\
                   }",
         patterns: &[
             "is lent to",
+            "belongs to the code around",
             "is being given a value, so",
             "a resource is lent to one parameter at a time",
             "which cannot keep it or give it away",
@@ -1134,7 +1138,8 @@ static CODES: &[Code] = &[
         name: "resource-rules",
         title: "a resource where one cannot go",
         explain: "Resources are dropped by their owner, so they cannot be copied, compared, captured by a\n\
-                  closure, held by a class, kept in a global by a function, or left without an owner.",
+                  function that could run later, held by a class, kept in a global by a function, or\n\
+                  left without an owner.",
         patterns: &[
             "resource",
             "resources",

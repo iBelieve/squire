@@ -50,9 +50,9 @@ let pool = Pool { kept: [] }
 // network stack's few sockets, which all apps share.
 const MAX_OPEN = 8
 
-// The longest a body may bring nothing, in seconds, even if other bytes come,
-// such as the sizes of chunks.
-const MAX_QUIET = 30
+// The longest a body may bring nothing, even if other bytes come, such as the
+// sizes of chunks.
+const MAX_QUIET = 30 * SECOND
 
 let places = Places { taken: 0 }
 
@@ -273,7 +273,13 @@ fn Exchange.read_head(self) -> Result<Head, Str> {
 
 /// The next part of the body, or None at its end.
 fn Exchange.next(self) -> Result<Option<Bytes>, Str> {
-    let end = after(MAX_QUIET)
+    match await within(MAX_QUIET, fn() { await self.next_part() }) {
+        Some(part) => part,
+        None => Err(TOO_LONG),
+    }
+}
+
+fn Exchange.next_part(self) -> Result<Option<Bytes>, Str> {
     while true {
         let part = self.reader.take()
         if part.len() > 0 {
@@ -282,7 +288,6 @@ fn Exchange.next(self) -> Result<Option<Bytes>, Str> {
         if self.reader.is_done() {
             return Ok(None)
         }
-        if Clock.now() > end { return Err(TOO_LONG) }
         await self.receive()?
     }
 }

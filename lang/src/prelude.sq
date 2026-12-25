@@ -744,6 +744,10 @@ fn Set<T>.is_subset(self, other: Set<T>) -> Bool {
 //
 //     await until(fn() { letters.len() > 0 })
 //     let letter = letters.pop()
+//
+// A function written right in a call of until, hold, finish, first_of, within
+// or at_once can use the resources of the code around it, as the call is done
+// with it before it returns. They are lent to it.
 
 fn until(ready: sync fn() -> Bool) {
     var is_first = true

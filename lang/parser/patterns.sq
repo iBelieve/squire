@@ -27,8 +27,9 @@ pub fn Checker.subject(self, subject: Expr) -> Result<Looked, Str> {
     if let Some(loan) = self.looked_loan(subject, ty) {
         return Ok(loan)
     }
-    let is_lent = match (subject.kind, self.local(subject.variable().unwrap_or(""))) {
-        (.Var(_), Some((_, local))) => local.is_lent,
+    let name = subject.variable().unwrap_or("")
+    let is_lent = match (subject.kind, self.local(name)) {
+        (.Var(_), Some((_, local))) => local.is_lent || self.is_borrowed(name),
         _ => subject.is_place(),
     }
     if is_lent { self.lends(subject, ty) } else { self.consume(subject, ty)? }
@@ -65,7 +66,7 @@ pub fn Checker.unpacked(self, value: Expr) -> Result<Looked, Str> {
     // Taking apart a lent variable lends its parts, as a match on it does. A global's or a
     // field's resources would be lent for the rest of the block: match on it.
     let is_lent = match (value.variable(), local) {
-        (Some(_), Some((_, of))) => of.is_lent,
+        (Some(name), Some((_, of))) => of.is_lent || self.is_borrowed(name),
         (Some(_), None) => self.scopes.len() > 0,
         _ => value.is_place(),
     }

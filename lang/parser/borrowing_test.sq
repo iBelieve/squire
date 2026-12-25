@@ -1,0 +1,91 @@
+// Tests of what a function uses of the resources around it (borrowing.sq).
+use @/checks_test/all_answer
+
+let FILES = "resource File {{ var n: Int, var inner: Option<File> }}; fn File.read(self) -> Int {{ self.n }}; fn eat(own file: File) -> Int {{ file.n }}; fn make() -> File {{ File {{ n: 1, inner: None }} }}; fn __wait(ns: Int) {{ print(ns); await yield_now() }}\n"
+let SHOWN = "resource File; File.read: fn(File) -> Int; eat: fn(File) -> Int; make: fn() -> File; __wait: fn(Int), suspends"
+
+/// Checks that each of these programs, after `FILES`, gives what goes with it.
+fn all_give(cases: List<(Str, Str)>) {
+    all_answer(cases.iter().map(fn(one) {
+        // An error says no more than where it is.
+        ("{FILES}{one.0}", if one.1.starts_with("f: ") || one.1.starts_with("g: ") || one.1.starts_with("resource ") { "{SHOWN}; {one.1}" } else { one.1 })
+    }).to_list())
+}
+
+test "a call that runs a function lends it the resources around" {
+    all_give([
+        ("fn f(file: File) -> Int {{ finish(fn() {{ file.read() }}) }}", "f: fn(File) -> Int"),
+        ("fn f(file: File) -> Option<Int> {{ await within(1, fn() {{ file.read() }}) }}", "f: fn(File) -> Option<Int>, suspends"),
+        ("fn f(file: File) -> Int {{ await first_of([fn() {{ await yield_now(); file.read() }}, fn() {{ 2 }}]) }}", "f: fn(File) -> Int, suspends"),
+        ("fn f(file: File) -> List<Int> {{ at_once([fn() {{ file.read() }}, fn() {{ file.read() }}]) }}", "f: fn(File) -> List<Int>"),
+        ("fn f(file: File) {{ await until(fn() {{ file.n > 1 }}) }}", "f: fn(File), suspends"),
+        ("fn f(file: File, lock: Lock<Int>) -> Int {{ await lock.hold(fn(n) {{ n + file.n }}) }}", "f: fn(File, Lock<Int>) -> Int, suspends"),
+        // It is the code's again after the call.
+        ("fn f() -> Int {{ let file = make(); let n = finish(fn() {{ file.read() }}); n + eat(file) }}", "f: fn() -> Int"),
+        // Through each function between.
+        ("fn f(file: File) -> Int {{ finish(fn() {{ finish(fn() {{ file.read() }}) }}) }}", "f: fn(File) -> Int"),
+        // Its fields change as they do elsewhere.
+        ("fn f(file: File) {{ finish(fn() {{ file.n = 2; file.inner = None }}) }}", "f: fn(File)"),
+        ("fn f(files: List<File>) -> Int {{ finish(fn() {{ files[0].read() + files.len() }}) }}", "f: fn(List<File>) -> Int"),
+        ("fn f(file: Option<File>) -> Int {{ finish(fn() {{ match file {{ Some(it) => it.n, None => 0 }} }}) }}", "f: fn(Option<File>) -> Int"),
+    ])
+}
+
+let LATER = "as it could run later: pass it in as a parameter, or write the function right in the call that runs it, if that is within, first_of, at_once, finish, until or a Lock's hold"
+
+test "one that could run later has none of them" {
+    all_give([
+        ("fn f(file: File) -> Int {{ let g = fn() {{ file.n }}; finish(g) }}", "2:42: a function cannot capture the resource file, {LATER}"),
+        ("fn f(file: File) -> fn() -> Int {{ finish(fn() {{ fn() {{ file.n }} }}) }}", "2:56: a function cannot capture the resource file, {LATER}"),
+        ("fn f(file: File) {{ let task = start eat2(file); await task.result() }}\nfn eat2(file: File) {{ await yield_now(); print(file.n) }}", "2:42: file is lent to this function, which cannot keep it or give it away: take it with own file"),
+        // The program's own function could keep it.
+        ("fn first_of(run: fn() -> Int) -> Int {{ await run() }}\nfn f(file: File) -> Int {{ first_of(fn() {{ file.n }}) }}", "3:43: a function cannot capture the resource file, {LATER}"),
+        ("fn f(file: File) -> Int {{ let finish = fn(run: fn() -> Int) {{ await run() }}; finish(fn() {{ file.n }}) }}", "2:92: a function cannot capture the resource file, {LATER}"),
+    ])
+}
+
+test "it is only lent them" {
+    all_give([
+        ("fn f(files: List<File>) -> Int {{ finish(fn() {{ files.iter() }}).count() }}", "2:48: the Iter it hands on uses resources that could end first: loop over it here, and yield its items"),
+        ("fn f(files: List<File>) -> Int {{ finish(fn() {{ files.iter().map(fn(one) {{ one.n }}) }}).sum() }}", "2:48: the Iter it hands on uses resources that could end first: loop over it here, and yield its items"),
+        ("fn f() -> Int {{ let one = Some(make()); finish(fn() {{ match one {{ Some(file) => eat(file), None => 0 }} }}) }}", "2:81: file is lent from one, so it cannot be kept or given away"),
+        ("fn f() -> Int {{ let pair = (make(), make()); finish(fn() {{ let (left, _) = pair; eat(left) }}) }}", "2:82: left is lent from pair, so it cannot be kept or given away"),
+        ("fn f(files: List<File>) -> List<File> {{ finish(fn() {{ files }}) }}", "2:55: files belongs to the code around this function, which can use it, but not keep it or give it away"),
+        ("fn f(file: File) -> List<File> {{ finish(fn() {{ [file] }}) }}", "2:48: file belongs to the code around this function, which can use it, but not keep it or give it away"),
+        ("fn f() -> Int {{ let file = make(); finish(fn() {{ eat(file) }}) }}", "2:50: file belongs to the code around this function, which can use it, but not keep it or give it away"),
+        ("fn f() -> File {{ let file = make(); finish(fn() {{ file }}) }}", "2:51: file belongs to the code around this function, which can use it, but not keep it or give it away"),
+        ("fn f() {{ let pair = (make(), 1); finish(fn() {{ let _ = eat(pair.0) }}) }}", "2:56: a resource cannot be moved out of its field (.0): lend it, like x.0.f()"),
+        ("fn f() -> Int {{ let file = make(); finish(fn() {{ let it = file; it.n }}) }}", "2:50: file belongs to the code around this function, which can use it, but not keep it or give it away"),
+        ("fn f() -> Int {{ var file = make(); file = make(); finish(fn() {{ file = make() }}); file.n }}", "2:65: file belongs to the code around this function, which can use the resources in it, but not change what it holds"),
+        ("fn f() -> Int {{ var files = [make()]; finish(fn() {{ files.push(make()) }}); files.len() }}", "2:59: files belongs to the code around this function, which can use the resources in it, but not change what it holds"),
+        ("fn f(own files: List<File>) -> Int {{ finish(fn() {{ files[0] = make() }}); files.len() }}", "2:52: files belongs to the code around this function, which can use the resources in it, but not change what it holds"),
+        ("fn f() -> Int {{ var one = Some(make()); let _ = finish(fn() {{ take(one) is None }}); if one is None {{ 1 }} else {{ 2 }} }}", "2:63: one belongs to the code around this function, which can use the resources in it, but not change what it holds"),
+        ("fn f() -> Int {{ let one = None; let n = finish(fn() {{ if one is None {{ 1 }} else {{ 2 }} }}); let _: Option<File> = one; n }}", "2:58: cannot tell yet whether one is a resource, which a function would use of the code around it: add a type"),
+    ])
+}
+
+test "they stay put until the call returns" {
+    all_give([
+        ("fn f() -> Option<Int> {{ let file = make(); await within(1, fn() {{ file.n }}, cleanup: eat(file)) }}", "2:86: file is lent to a function in this call, so it cannot be moved in it"),
+        ("fn f() -> List<Int> {{ let file = make(); at_once([fn() {{ file.n }}, {{ let _ = eat(file); fn() {{ 2 }} }}]) }}", "2:78: file is lent to a function in this call, so it cannot be moved in it"),
+        ("fn f() -> List<Int> {{ var file = make(); file = make(); at_once([fn() {{ file.n }}, {{ file = make(); fn() {{ 2 }} }}]) }}", "2:85: file is lent to a function in this call, so it cannot be changed in it"),
+        ("fn f() -> Int {{ let file = make(); first_of([fn() {{ file.n }}, {{ let _ = eat(file); fn() {{ 2 }} }}]) }}", "2:73: file is lent to a function in this call, so it cannot be moved in it"),
+        // It is lent to each of them.
+        ("fn f() -> (List<Int>, Int) {{ let file = make(); (at_once([fn() {{ file.n }}, fn() {{ file.n + 1 }}]), eat(file)) }}", "f: fn() -> (List<Int>, Int)"),
+        ("fn f() -> Int {{ let file = make(); finish(fn() {{ file.n }}) + eat(file) }}", "f: fn() -> Int"),
+        ("fn f() -> Int {{ let file = make(); let _ = eat(file); finish(fn() {{ file.n }}) }}", "2:69: file was moved on line 2, so it cannot be used after that"),
+        ("fn f(all: List<File>) -> Int {{ var n = 0; for file in all {{ n += finish(fn() {{ file.n + all.len() }}) }}; n }}", "f: fn(List<File>) -> Int"),
+        ("fn f(times: Int) {{ let file = make(); for _ in 0..times {{ let n = finish(fn() {{ file.n }}); print(n + eat(file)) }} }}", "2:102: file is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"),
+        ("fn f() -> Int {{ let file = make(); defer {{ print(finish(fn() {{ file.n }})) }}; eat(file) }}", "2:64: file was moved on line 2, so it cannot be used after that"),
+        // What holds a lock can use all that has it.
+        ("resource Shared {{ lock: Lock<Int>, var n: Int }}\nfn Shared.add(self) {{ self.n += 1 }}\nfn f(it: Shared) {{ await it.lock.hold(fn(_) {{ it.add() }}) }}", "resource Shared; Shared.add: fn(Shared); f: fn(Shared), suspends"),
+    ])
+}
+
+test "of any type" {
+    all_give([
+        ("fn g<T>(x: T, look: fn(T) -> Int) -> Int {{ await finish(fn() {{ await look(x) }}) }}\nfn f(file: File) -> Int {{ g(file, fn(one) {{ one.n }}) }}", "g: fn<T>(T, fn(T) -> Int) -> Int; f: fn(File) -> Int"),
+        ("fn g<T>(own x: T, y: T, look: fn(T) -> Int) -> Int {{ var z = x; let n = await finish(fn() {{ await look(z) }}); z = y; n + await look(z) }}\nfn f() -> Int {{ g(x: 1, y: 2, fn(one) {{ one }}) }}", "g: fn<T>(T, T, fn(T) -> Int) -> Int; f: fn() -> Int"),
+        ("fn g<T>(own x: T, own y: T, look: fn(T) -> Int) -> Int {{ var z = x; let n = await finish(fn() {{ await look(z) }}); z = y; n + await look(z) }}\nfn f() -> Int {{ g(x: make(), y: make(), fn(one) {{ one.n }}) }}", "3:17: g cannot take a resource (File): on line 2, z is a var of a type that can be any, so a function can only use it if that is no resource: name it with let"),
+    ])
+}
