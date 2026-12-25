@@ -98,10 +98,8 @@ fn Net.step(self, until: Int) {
     let come = self.flying.iter().filter(fn(one) { one.at <= self.now }).to_list()
     self.flying = self.flying.iter().filter(fn(one) { one.at > self.now }).to_list()
     for one in come {
-        if let Ok(packet) = Packet.from_bytes(one.frame, 14) {
-            if let Ok(segment) = Segment.from_packet(packet) {
-                self.seen.push(segment)
-            }
+        if let Ok(packet) = Packet.from_bytes(one.frame, 14) and let Ok(segment) = Segment.from_packet(packet) {
+            self.seen.push(segment)
         }
         let _ = (if one.to_a { self.a } else { self.b }).take(one.frame, self.now)
     }

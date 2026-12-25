@@ -26,9 +26,13 @@ pub enum Ty {
     /// What writes a Stream, in the prelude's `Stream`: the call of the
     /// function that yields its items, under way.
     Writer,
+    /// What the prelude's Task holds: work that `start` started.
+    Started,
     /// `(Int, Str)`: two or more values, together.
     Tuple(List<Ty>),
     Fn { params: List<Ty>, ret: Ty, eff: Eff },
+    /// `lent File`: only the result of a function that lends what it gives.
+    Lent(Ty),
     /// A record, a class or an enum, by name, with its type arguments:
     /// `Option<Int>`, `Contact`.
     Named { name: Str, args: List<Ty> },
@@ -138,7 +142,7 @@ pub fn result(ok: Ty, err: Ty) -> Ty { .Named { name: "Result", args: [ok, err] 
 /// The types it is made of: a function's result is the last.
 pub fn Ty.parts(self) -> List<Ty> {
     match self {
-        .List(item) | .Iter { item, .. } => [item],
+        .List(item) | .Iter { item, .. } | .Lent(item) => [item],
         .Tuple(parts) | .Named { args: parts, .. } => parts,
         .Fn { params, ret, .. } => {
             var all = list(params)
@@ -153,7 +157,7 @@ pub fn Ty.parts(self) -> List<Ty> {
 /// is nothing in one to replace or to look for.
 pub fn Ty.is_simple(self) -> Bool {
     match self {
-        .List(_) | .Iter { .. } | .Tuple(_) | .Fn { .. } => false,
+        .List(_) | .Iter { .. } | .Tuple(_) | .Fn { .. } | .Lent(_) => false,
         .Named { args, .. } => args.len() == 0,
         _ => true,
     }
@@ -164,6 +168,7 @@ pub fn Ty.is_simple(self) -> Bool {
 pub fn Ty.with(self, part: fn(Ty) -> Ty, effect: fn(Eff) -> Eff) -> Ty {
     match self {
         .List(item) => .List(await part(item)),
+        .Lent(item) => .Lent(await part(item)),
         .Iter { item, eff } => .Iter { item: await part(item), eff: await effect(eff) },
         .Tuple(parts) => .Tuple(await parts.iter().map(part).to_list()),
         .Named { name, args } if args.len() > 0 => .Named { name, args: await args.iter().map(part).to_list() },
@@ -178,7 +183,7 @@ pub fn Ty.any(self, fits: fn(Ty) -> Bool) -> Bool {
         return true
     }
     match self {
-        .List(item) | .Iter { item, .. } => await item.any(fits),
+        .List(item) | .Iter { item, .. } | .Lent(item) => await item.any(fits),
         .Tuple(parts) | .Named { args: parts, .. } => await parts.iter().any(fn(part) { await part.any(fits) }),
         .Fn { params, ret, .. } => await params.iter().any(fn(part) { await part.any(fits) }) || await ret.any(fits),
         _ => false,
@@ -208,7 +213,7 @@ pub fn Ty.mentions(self, wanted: Str) -> Bool {
 /// unknowns and type parameters have none.
 pub fn Ty.key(self) -> Option<Str> {
     match self {
-        .Tuple(_) | .Fn { .. } | .Var(_) | .Param(_) | .Writer => None,
+        .Tuple(_) | .Fn { .. } | .Lent(_) | .Var(_) | .Param(_) | .Writer | .Started => None,
         .List(_) => Some("List"),
         .Iter { .. } => Some("Iter"),
         .Named { name, .. } => Some(name),
@@ -241,8 +246,10 @@ fn Ty.written(self, names: List<Str>, param: Str, writer: Str) -> Str {
         .Mask16 => "Mask16",
         .Range => "Range",
         .Writer => writer,
+        .Started => "Started",
         .List(item) => "List<{item.written(names, param, writer)}>",
         .Iter { item, .. } => "Iter<{item.written(names, param, writer)}>",
+        .Lent(item) => "lent {item.written(names, param, writer)}",
         .Tuple(parts) => "({all(parts)})",
         .Fn { params, ret, .. } => "fn({params.iter().map(fn(ty) { "{ty.marker()}{ty.written(names, param, writer)}" }).to_list().join(", ")}){if ret == .Nil { "" } else { " -> {ret.written(names, param, writer)}" }}",
         .Named { name, args } => if args.len() == 0 { name } else { "{name}<{all(args)}>" },
@@ -305,6 +312,7 @@ test "types print as source" {
     let items = Ty.Iter { item: .Range, eff: .Suspends }
     assert_eq(mono(.Fn { params: [], ret: items, eff: .Suspends }).shown(), "fn() -> Iter<Range>, its items suspend")
     assert_eq(result(ok: option(INT), err: .Str).shown(), "Result<Option<Int>, Str>")
+    assert_eq(function([INT], ret: .Lent(option(.Str))).shown(), "fn(Int) -> lent Option<Str>")
     let rest = Ty.Tuple([.Nil, .Bool, .Integer(.U8), .Float, .Char, .Bytes, .U8x16, .Mask16, .Writer, .Var(3)])
     assert_eq(rest.shown(), "(Nil, Bool, U8, Float, Char, Bytes, U8x16, Mask16, Writer, _)")
 }

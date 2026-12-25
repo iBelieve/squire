@@ -71,10 +71,8 @@ fn walk(volume: Volume<Device>, folder: Entry, path: Str, most: Int, depth: Int)
         let marks = "{if entry.read_only { "r" } else { "" }}{if entry.hidden { "h" } else { "" }}"
         if entry.kind == .Folder {
             print("{name} Folder {entry.modified} {marks}")
-            if depth < MAX_DEPTH {
-                if let Err(e) = walk(volume, entry, name, most, depth: depth + 1) {
-                    print("{name} error: {e}")
-                }
+            if depth < MAX_DEPTH and let Err(e) = walk(volume, entry, name, most, depth: depth + 1) {
+                print("{name} error: {e}")
             }
             continue
         }

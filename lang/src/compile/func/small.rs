@@ -346,6 +346,7 @@ impl Size<'_> {
                 .proofs
                 .proved(Check::Contract(&raw const **contract))
                 .then_some(()),
+            StmtKind::ToElse => Some(()),
             StmtKind::Fn(_)
             | StmtKind::Type(_)
             | StmtKind::Trait(_)
@@ -377,6 +378,7 @@ impl Size<'_> {
                 self.all(items)
             }
             Expr::Await(x) => self.expr(x),
+            Expr::Start(_) => None,
             Expr::Unary(_, x) | Expr::Field(x, _) => {
                 self.add(1)?;
                 self.expr(x)
@@ -456,6 +458,10 @@ impl Size<'_> {
                 self.expr(cond)?;
                 self.block(then)?;
                 self.all(otherwise.as_deref())
+            }
+            Expr::IfAll(all, otherwise) => {
+                self.expr(all)?;
+                self.expr(otherwise)
             }
             Expr::Match(subject, arms, _) => {
                 self.expr(subject)?;

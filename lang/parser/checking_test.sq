@@ -96,6 +96,9 @@ test "a program is checked with what it imports" {
         ("fn f() {{ Clock.wait(5) }}", "3:16: Clock.wait can suspend, so its call needs `await` before it: other tasks may run while it waits"),
         ("await Clock.wait(1)", "3:13: a module's top-level code runs as its instance starts, so it cannot suspend (not yet): move this into a function an export calls, but it calls Clock.wait (line 3), which can suspend"),
         ("fn f() -> Int {{ Spare.ask() }}", "3:23: Spare.ask needs Spare, which may be missing (its use line says optional): put this in if available Spare {{ ... }}, or in a function with requires available Spare"),
+        ("fn f(x: Option<Int>) -> Int {{ if available Spare and let Some(n) = x {{ n + Spare.ask() }} else {{ 0 }} }}", "nothing"),
+        ("fn f(x: Option<Int>) -> Int {{ if let Some(n) = x and available Spare && n > 1 {{ print(n) }} else {{ return 0 }}; Spare.ask() }}", "nothing"),
+        ("fn f(x: Option<Int>) -> Int {{ if let Some(n) = x and available Spare {{ n }} else {{ Spare.ask() }} }}", "3:89: Spare.ask needs Spare, which may be missing (its use line says optional): put this in if available Spare {{ ... }}, or in a function with requires available Spare"),
         ("fn f() -> Str {{ Spare.why() }}", "3:23: Spare.why says why Spare is missing, so it is for where that is known: put this in if !available Spare {{ ... }}, or in the else of an if available Spare"),
         ("fn f() -> Int {{ __host(0, 0) }}", "3:17: no function named __host"),
     ] {

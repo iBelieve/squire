@@ -177,3 +177,97 @@ fn at_desk(name: Str, ticks: U32) -> U32 {
         got
     })
 }
+
+// Tasks that go on after the call that starts them.
+resource Jobs { var all: List<Task<U32>> }
+
+let jobs = Jobs { all: [] }
+
+fn Jobs.add(self, own job: Task<U32>) { self.all.push(job) }
+
+fn Jobs.take_first(self) -> Task<U32> { self.all.pop_first() }
+
+fn Jobs.clear(self) { self.all = [] }
+
+fn job(own lamp: Lamp, ticks: U32) -> U32 {
+    print("{lamp.name} starts")
+    let names = await Waiter.fetch([lamp.name], ticks)
+    print("{names[0]} is done")
+    ticks
+}
+
+fn begin(name: Str, ticks: U32) {
+    jobs.add(start job(Lamp { name: name }, ticks))
+    print("began {name}")
+}
+
+fn begin_at_desk(name: Str, ticks: U32) { jobs.add(start at_desk(name, ticks)) }
+
+fn first_result() -> U32 {
+    let task = jobs.take_first()
+    await task.result()
+}
+
+// Not a call that can wait: what it stops ends once their own calls have a turn.
+fn stop_jobs() {
+    jobs.clear()
+    print("stopping")
+}
+
+// Each one ends what the last one started.
+var current: Option<Task<U32>> = None
+
+fn replace(name: Str, ticks: U32) { current = Some(start job(Lamp { name: name }, ticks)) }
+
+// Stops the work about when the host answers it: before, or after.
+fn stops_after(turns: U32) {
+    let task = start job(Lamp { name: "t{turns}" }, ticks: u32(0))
+    for _ in 0..int(turns) { await yield_now() }
+    drop(task)
+    await Waiter.rest(u32(1))
+}
+
+// A task in at_once fails as the work around it is to stop.
+fn fails_as_it_stops() {
+    let task = start at_once([fn() {
+        await desk.hold(fn(_) {
+            await Waiter.rest(u32(2))
+            let none: List<U32> = []
+            print(none[0])
+        })
+    }])
+    await yield_now()
+    drop(task)
+    await Waiter.rest(u32(5))
+    print("it did not fail")
+}
+
+var hooks: List<fn() -> Nil> = []
+
+fn add_hook() {
+    hooks.push(fn() { jobs.add(start job(Lamp { name: "hook" }, u32(1))) })
+}
+
+// Nothing says that it starts work, and it cannot.
+fn run_hooks() { for hook in hooks { hook() } }
+
+fn begin_to_fail() {
+    let task = start until_it_fails()
+    print("it will fail")
+    await task.result()
+}
+
+fn until_it_fails() {
+    await Waiter.rest(u32(2))
+    let none: List<U32> = []
+    print(none[0])
+}
+
+// Both start work, stop it as it waits in at_once, and go on.
+fn stops_own() -> U32 {
+    let task = start both(u32(20))
+    await Waiter.rest(u32(3))
+    drop(task)
+    print("dropped")
+    await Waiter.wait(u32(1))
+}

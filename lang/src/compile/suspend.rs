@@ -27,6 +27,7 @@
 //! (`rt.wat`: tasks, frames and the run queue) and the generated helpers
 //! here (`at_once` for each type) do the rest.
 
+use super::func::Passed;
 use super::func::{FnGen, emit_zero};
 use super::helpers::helper;
 use super::{Compiler, Lowered, reference, rt};
@@ -40,8 +41,9 @@ use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 const MAX_FRAME: usize = 10_000;
 
 /// The modes, as in `rt.wat`.
-const UNWINDING: i32 = 1;
+pub(super) const UNWINDING: i32 = 1;
 pub(super) const REWINDING: i32 = 2;
+pub(super) const STOPPING: i32 = 3;
 
 /// The state of a function that can suspend, as it is compiled.
 pub(super) struct Susp {
@@ -125,11 +127,17 @@ impl FnGen {
             | Expr::Fn(_) => false,
             Expr::List(items, _) | Expr::Tuple(items) => items.iter().any(|i| self.has_sites(c, i)),
             Expr::Unary(_, x) | Expr::Await(x) | Expr::Field(x, _) | Expr::Try(x) => self.has_sites(c, x),
+            // The task waits, not the code that starts it.
+            Expr::Start(call) => match &call.node {
+                Expr::Call(_, args, _) => args.given.iter().any(|arg| self.has_sites(c, arg)),
+                _ => false,
+            },
             Expr::Binary(_, a, b)
             | Expr::And(a, b)
             | Expr::Or(a, b)
             | Expr::Range(a, b)
-            | Expr::Index(a, b) => self.has_sites(c, a) | self.has_sites(c, b),
+            | Expr::Index(a, b)
+            | Expr::IfAll(a, b) => self.has_sites(c, a) | self.has_sites(c, b),
             Expr::Call(callee, args, _) => {
                 let mut found = self.call_site(c, e) | self.has_sites(c, callee);
                 for arg in &args.given {
@@ -321,6 +329,18 @@ impl FnGen {
     pub(super) fn end_suspending(&mut self, c: &mut Compiler, result: Option<ValType>) -> Result<(), String> {
         self.emit(I::Return);
         self.close();
+        // One that stops never resumes.
+        if c.starts {
+            self.emit(I::GlobalGet(rt::global::mode));
+            self.emit(I::I32Const(STOPPING));
+            self.emit(I::I32Eq);
+            self.open(I::If(BlockType::Empty));
+            if let Some(val) = result {
+                emit_zero(self, val);
+            }
+            self.emit(I::Return);
+            self.close();
+        }
         // All the locals but the one holding the frame as it is taken back.
         let frame_local = self.local(ValType::Ref(wasm_encoder::RefType::ANYREF));
         let vals: Vec<ValType> = (0..frame_local).map(|l| self.local_type(l)).collect();
@@ -454,25 +474,39 @@ impl FnGen {
         }
     }
 
-    /// After the call `e`: if it can suspend, and did, unwind.
-    pub(super) fn site(&mut self, c: &mut Compiler, e: &At<Expr>) -> Result<(), String> {
+    /// After the call `e`: if it can suspend, and did, unwind. The call had
+    /// what `passed` says.
+    pub(super) fn site(&mut self, c: &mut Compiler, e: &At<Expr>, passed: &Passed) -> Result<(), String> {
         if !self.call_site(c, e) {
             return Ok(());
         }
-        self.suspended()
+        self.suspended(c, passed)
     }
 
-    /// After code that may have suspended: if it did, unwind.
-    pub(super) fn suspended(&mut self) -> Result<(), String> {
+    /// After code that may have suspended, and was given what `passed` says:
+    /// if it did, unwind; if it stopped, drop all that is owned here first.
+    pub(super) fn suspended(&mut self, c: &mut Compiler, passed: &Passed) -> Result<(), String> {
         let Some(susp) = self.suspending.susp.as_mut() else {
             return Err("internal error: a call that can suspend, in a function that cannot".into());
         };
         let (k, resume, unwind) = (susp.sites, susp.resume, susp.unwind);
         susp.sites += 1;
         self.emit(I::GlobalGet(rt::global::mode));
-        self.emit(I::I32Const(UNWINDING));
-        self.emit(I::I32Eq);
         self.open(I::If(BlockType::Empty));
+        if c.starts {
+            self.emit(I::GlobalGet(rt::global::mode));
+            self.emit(I::I32Const(STOPPING));
+            self.emit(I::I32Eq);
+            self.open(I::If(BlockType::Empty));
+            self.emit(I::I32Const(0));
+            self.emit(I::GlobalSet(rt::global::mode));
+            self.after(c, passed)?;
+            self.unwind(c, 0)?;
+            self.emit(I::I32Const(STOPPING));
+            self.emit(I::GlobalSet(rt::global::mode));
+            self.br(unwind);
+            self.close();
+        }
         self.emit(I::I32Const(k as i32));
         self.emit(I::LocalSet(resume));
         self.br(unwind);
@@ -671,6 +705,17 @@ fn at_once_tasks(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
             g.emit(I::I32Eq);
             g.open(I::If(BlockType::Empty));
             g.emit(I::Call(rt::func::resumed));
+            // The task is to stop, and so did they, or one failed first.
+            g.emit(I::GlobalGet(rt::global::mode));
+            g.open(I::If(BlockType::Empty));
+            g.emit(I::I32Const(0));
+            g.emit(I::GlobalSet(rt::global::mode));
+            failed(g, parent);
+            g.emit(I::I32Const(STOPPING));
+            g.emit(I::GlobalSet(rt::global::mode));
+            g.emit(I::RefNull(HeapType::Concrete(p.out.0)));
+            g.emit(I::Return);
+            g.close();
             failed(g, parent);
             g.emit(I::LocalGet(parent));
             g.emit(I::StructGet {
@@ -697,6 +742,9 @@ fn at_once_tasks(c: &mut Compiler, f: &Ty, ret: &Ty) -> Result<u32, String> {
             g.emit(I::LocalSet(results));
             set_field(g, parent, TASK_RESULTS, |g| g.emit(I::LocalGet(results)));
             set_field(g, parent, TASK_LEFT, |g| g.emit(I::I32Const(0)));
+            set_field(g, parent, TASK_KIDS, |g| {
+                g.emit(I::RefNull(HeapType::Concrete(rt::ty::task)))
+            });
             set_field(g, parent, TASK_FAILED, |g| {
                 g.emit(I::RefNull(HeapType::Concrete(rt::ty::bytes)))
             });
@@ -837,6 +885,15 @@ fn run_task(c: &mut Compiler, f: &Ty, p: &Parts, item_ty: &Ty) -> Result<u32, St
     g.open(I::If(BlockType::Empty));
     g.emit(I::Return);
     g.close();
+    // It stopped: so does the task that waits for it.
+    g.emit(I::GlobalGet(rt::global::mode));
+    g.open(I::If(BlockType::Empty));
+    g.emit(I::I32Const(0));
+    g.emit(I::GlobalSet(rt::global::mode));
+    g.emit(I::LocalGet(0));
+    g.emit(I::Call(rt::func::child_done));
+    g.emit(I::Return);
+    g.close();
     g.emit(I::LocalGet(0));
     g.emit(I::StructGet {
         struct_type_index: rt::ty::task,
@@ -864,11 +921,23 @@ fn run_task(c: &mut Compiler, f: &Ty, p: &Parts, item_ty: &Ty) -> Result<u32, St
 // The fields of rt.wat's $task.
 const TASK_PARENT: u32 = 3;
 const TASK_INDEX: u32 = 4;
-const TASK_F: u32 = 5;
+/// What it runs.
+pub(super) const TASK_F: u32 = 5;
 const TASK_LEFT: u32 = 7;
 const TASK_RESULTS: u32 = 8;
 const TASK_FAILED: u32 = 9;
 pub(super) const TASK_MEMORY: u32 = 10;
+const TASK_KIDS: u32 = 14;
+pub(super) const TASK_ASKED: u32 = 19;
+pub(super) const TASK_STOPPING: u32 = 21;
+
+/// Gives the field `field` of the task on the stack.
+pub(super) fn field(field: u32) -> I<'static> {
+    I::StructGet {
+        struct_type_index: rt::ty::task,
+        field_index: field,
+    }
+}
 
 /// Set the field `field` of the task in local `task` to what `value` pushes.
 fn set_field(g: &mut FnGen, task: u32, field: u32, value: impl FnOnce(&mut FnGen)) {

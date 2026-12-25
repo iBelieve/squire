@@ -24,7 +24,7 @@
 
 use super::changes::{Changes, Doing, Lists, Program, Touched, is_counted, is_list, lends};
 use super::linear::{Fact, Facts, HARD_WORK, HashMap, HashSet, Sum, Unknown, Unknowns, WORK, divisor};
-use super::{Check, Found, Seen, Spot, Which, before_code, generic};
+use super::{Check, Found, Seen, Spot, Which, before_code};
 use crate::ast::{
     Args, At, BinOp, Block, Callee, CaseName, Expr, FieldsPattern, Filled, FnDef, Maker, Node, Param,
     Pattern, Piece, Pos, Stmt, StmtKind, Target, UnOp, loop_head, walk as visit, walk_expr, walk_stmt,
@@ -327,6 +327,9 @@ pub struct Walk<'p, 'a> {
     /// While working out a condition to prove: whether that could fail.
     fails: Option<bool>,
     loops: Vec<Ends>,
+    /// For each [`Expr::IfAll`] whose conditions are being followed: the
+    /// states where one is false.
+    elses: Vec<Vec<State>>,
     /// Where the function being followed returns, and with what.
     exits: Vec<(State, Val)>,
     /// The functions whose calls are being followed.
@@ -447,6 +450,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             trial: false,
             fails: None,
             loops: Vec::new(),
+            elses: Vec::new(),
             exits: Vec::new(),
             into: Vec::new(),
             shared: HashSet::default(),
@@ -1662,7 +1666,7 @@ impl<'p, 'a> Walk<'p, 'a> {
     fn whole_function(&mut self, def: &FnDef, ty: Option<&Ty>, mut s: State) -> Go<()> {
         self.note_assigned(&def.body.stmts);
         let (params, ret) = match ty {
-            Some(Ty::Fn(params, ret, _)) => (params.to_vec(), (**ret).clone()),
+            Some(Ty::Fn(params, ret, _)) => (params.to_vec(), ret.given()),
             _ => (Vec::new(), Ty::Nil),
         };
         let outer = std::mem::replace(&mut self.ret, ret);
@@ -1850,6 +1854,12 @@ impl<'p, 'a> Walk<'p, 'a> {
                         StmtKind::Break => ends.breaks.push(s.clone()),
                         _ => ends.nexts.push(s.clone()),
                     }
+                }
+                s.dead = true;
+            }
+            StmtKind::ToElse => {
+                if let Some(ways) = self.elses.last_mut() {
+                    ways.push(s.clone());
                 }
                 s.dead = true;
             }
@@ -2293,6 +2303,15 @@ impl Walk<'_, '_> {
             }
             // What it calls says what may change meanwhile.
             Expr::Await(inner) => self.expr(s, inner)?,
+            // Its code runs only once the code here waits.
+            Expr::Start(call) => {
+                if let Expr::Call(_, args, _) = &call.node {
+                    for arg in args.all() {
+                        self.expr(s, arg)?;
+                    }
+                }
+                self.any(&self.ty(e))
+            }
             Expr::Binary(op, a, b) => {
                 let mut left = self.expr(s, a)?;
                 let ty = self.ty(a);
@@ -2350,6 +2369,20 @@ impl Walk<'_, '_> {
                     Some(otherwise) => self.expr(&mut other, otherwise)?,
                     None => Val::Nil,
                 };
+                let ways = vec![(std::mem::take(s), yes), (other, no)];
+                self.go_on(s, before, ways)?
+            }
+            Expr::IfAll(all, otherwise) => {
+                let before = s.facts.len();
+                let outside: HashSet<Rc<str>> = s.vars.keys().cloned().collect();
+                self.elses.push(Vec::new());
+                let yes = self.expr(s, all);
+                let ways = self.elses.pop().unwrap_or_default();
+                let yes = yes?;
+                let ways = ways.into_iter().map(|s| (s, Val::Nil)).collect();
+                let (mut other, _) = self.join(before, ways)?;
+                other.vars.retain(|name, _| outside.contains(name));
+                let no = self.expr(&mut other, otherwise)?;
                 let ways = vec![(std::mem::take(s), yes), (other, no)];
                 self.go_on(s, before, ways)?
             }
@@ -2511,7 +2544,7 @@ impl Walk<'_, '_> {
         let Some(global) = checker.globals().get(name) else {
             return Ok(self.any(ty));
         };
-        let own = match generic(&global.scheme.ty) {
+        let own = match global.scheme.ty.is_generic() {
             true => ty.clone(),
             false => global.scheme.ty.clone(),
         };
@@ -3498,16 +3531,16 @@ impl Walk<'_, '_> {
             .get(name)
             .map(|g| g.scheme.ty.clone());
         let (types, ret, suspends) = match &signature {
-            Some(Ty::Fn(types, ret, eff)) => (types.to_vec(), (**ret).clone(), *eff == Eff::Suspends),
+            Some(Ty::Fn(types, ret, eff)) => (types.to_vec(), ret.given(), *eff == Eff::Suspends),
             _ => (Vec::new(), ty.clone(), true),
         };
-        let ret = if generic(&ret) { ty.clone() } else { ret };
+        let ret = if ret.is_generic() { ty.clone() } else { ret };
         let mut vars = HashMap::default();
         let mut key = format!("{name}(");
         let (mut places, mut vals, mut held) = (Vec::new(), Vec::new(), Vec::new());
         for (i, (param, arg)) in def.params.iter().zip(args).enumerate() {
             let ty = match types.get(i) {
-                Some(ty) if !generic(ty) => ty.clone(),
+                Some(ty) if !ty.is_generic() => ty.clone(),
                 _ => self.ty(arg),
             };
             let val = if param.changes {

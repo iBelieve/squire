@@ -39,6 +39,8 @@ pub struct Global {
     /// Whether it is a static function, `fn Counter.new(...)`, called on
     /// the type rather than on a value.
     pub static_fn: bool,
+    /// For a function, whether it can start tasks, itself or through others.
+    pub starts: bool,
 }
 
 /// What a top-level statement gave, for the REPL to show.
@@ -231,6 +233,7 @@ impl Facts {
                 self.plain(ret),
                 eff.clone(),
             ),
+            Ty::Lent(ty) => Ty::Lent(self.plain(ty).into()),
             Ty::Named(name, args) => match self.refined(ty) {
                 Some(base) => base.clone(),
                 None => Ty::Named(name.clone(), args.iter().map(|a| self.plain(a)).collect()),
@@ -255,7 +258,7 @@ impl Facts {
     fn affine_in(&self, ty: &Ty, resource: Option<u32>, seen: &mut Vec<Rc<str>>) -> bool {
         let (name, args) = match ty {
             // A list of resources owns them.
-            Ty::List(item) => return self.affine_in(item, resource, seen),
+            Ty::List(item) | Ty::Lent(item) => return self.affine_in(item, resource, seen),
             // So does a tuple, as a record.
             Ty::Tuple(parts) => return parts.iter().any(|p| self.affine_in(p, resource, seen)),
             Ty::Named(name, args) => (name, args),
@@ -523,6 +526,7 @@ pub fn replace_params(ty: &Ty, with: &[Ty]) -> Ty {
             replace_params(ret, with),
             eff.clone(),
         ),
+        Ty::Lent(ty) => Ty::Lent(replace_params(ty, with).into()),
         Ty::Named(name, args) => Ty::Named(
             name.clone(),
             args.iter().map(|a| replace_params(a, with)).collect(),
@@ -549,7 +553,8 @@ pub fn type_key(ty: &Ty) -> Option<&str> {
         Ty::List(_) => "List",
         Ty::Iter(..) => "Iter",
         Ty::Named(name, _) => name,
-        Ty::Tuple(_) | Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) | Ty::Writer => return None,
+        Ty::Lent(ty) => return type_key(ty),
+        Ty::Tuple(_) | Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) | Ty::Writer | Ty::Started => return None,
     })
 }
 
@@ -561,6 +566,7 @@ fn names_iter(te: &TypeExpr) -> bool {
             params.iter().any(names_iter) || ret.as_deref().is_some_and(names_iter)
         }
         TypeExpr::Tuple(parts) => parts.iter().any(names_iter),
+        TypeExpr::Lent(ty) => names_iter(ty),
     }
 }
 
@@ -576,7 +582,7 @@ pub fn mentions_iter(def: &FnDef) -> bool {
 pub(crate) fn params_in(ty: &Ty, out: &mut Vec<u32>) {
     match ty {
         Ty::Param(i) => out.push(*i),
-        Ty::List(item) | Ty::Iter(item, _) => params_in(item, out),
+        Ty::List(item) | Ty::Iter(item, _) | Ty::Lent(item) => params_in(item, out),
         Ty::Tuple(parts) | Ty::Named(_, parts) => parts.iter().for_each(|p| params_in(p, out)),
         _ => {}
     }

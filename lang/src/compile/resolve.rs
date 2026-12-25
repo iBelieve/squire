@@ -150,7 +150,8 @@ impl Resolver {
             | StmtKind::Trait(_)
             | StmtKind::Impl(_)
             | StmtKind::Break
-            | StmtKind::Continue => {}
+            | StmtKind::Continue
+            | StmtKind::ToElse => {}
             StmtKind::Yield(value) => self.expr(value),
             StmtKind::Assign(target, _, value) => {
                 match target {
@@ -199,12 +200,15 @@ impl Resolver {
             | Expr::Case(_) => {}
             Expr::Var(name) => self.use_name(name),
             Expr::List(items, _) | Expr::Tuple(items) => items.iter().for_each(|e| self.expr(e)),
-            Expr::Unary(_, e) | Expr::Await(e) | Expr::Field(e, _) | Expr::Try(e) => self.expr(e),
+            Expr::Unary(_, e) | Expr::Await(e) | Expr::Start(e) | Expr::Field(e, _) | Expr::Try(e) => {
+                self.expr(e)
+            }
             Expr::Binary(_, a, b)
             | Expr::And(a, b)
             | Expr::Or(a, b)
             | Expr::Range(a, b)
-            | Expr::Index(a, b) => {
+            | Expr::Index(a, b)
+            | Expr::IfAll(a, b) => {
                 self.expr(a);
                 self.expr(b);
             }
@@ -326,8 +330,15 @@ fn walk(expr: &Expr, add: &mut impl FnMut(&Rc<str>)) {
     match expr {
         Expr::Var(name) => add(name),
         Expr::List(items, _) | Expr::Tuple(items) => items.iter().for_each(|e| walk(e, add)),
-        Expr::Unary(_, e) | Expr::Await(e) | Expr::Field(e, _) | Expr::Try(e) => walk(e, add),
-        Expr::Binary(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Range(a, b) | Expr::Index(a, b) => {
+        Expr::Unary(_, e) | Expr::Await(e) | Expr::Start(e) | Expr::Field(e, _) | Expr::Try(e) => {
+            walk(e, add)
+        }
+        Expr::Binary(_, a, b)
+        | Expr::And(a, b)
+        | Expr::Or(a, b)
+        | Expr::Range(a, b)
+        | Expr::Index(a, b)
+        | Expr::IfAll(a, b) => {
             walk(a, add);
             walk(b, add);
         }

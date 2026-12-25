@@ -22,7 +22,7 @@ pub let COLLECTIONS = ["Map", "Set"]
 pub let STREAM = "Stream"
 
 /// The prelude's types whose fields and methods only it says: the language counts on them.
-pub let KEPT = ["Map", "Set", STREAM, "Lock"]
+pub let KEPT = ["Map", "Set", STREAM, "Lock", "Task", "Sender", "PipeState", "PipeReader"]
 
 fn starts_with_capital(name: Str) -> Bool {
     let short = own_name(name)
@@ -207,15 +207,33 @@ fn Checker.requirements_fit(self, name: Str, def: Function) -> Result<Nil, Str> 
 /// Whether the interface is one that may be missing (`use optional`).
 pub fn Checker.may_be_missing(self, name: Str) -> Bool { self.optional.values().any(fn(one) { one.0 == name }) }
 
+/// Whether the method `name` is for every type that `key`, the type `info`, can be:
+/// for `Box<T>`, not only for `Box<Int>` or `Box<(A, B)>`, or a T with a trait.
+fn Checker.is_for_every(self, name: Str, key: Str, info: TypeInfo) -> Bool {
+    let Some(global) = self.known.globals.get(name) else { return true }
+    let scheme = global.scheme
+    let every = Ty.Named { name: key, args: (0..info.generics.len()).iter().map(fn(i) { Ty.Param(i) }).to_list() }
+    let is_every = match scheme.ty { .Fn { params, .. } => params.first() == Some(every), _ => false }
+    let asks_more = scheme.bounds.iter().zip(info.bounds).any(fn(both) { both.0.iter().any(fn(t) { !both.1.contains(t) }) })
+    is_every && !asks_more && scheme.params.len() == info.generics.len()
+}
+
 /// Fail unless `name`, if it is a resource's drop method, is one that can run by
 /// itself as its owner finishes.
 fn Checker.is_drop_method(self, name: Str, def: Function) -> Result<Nil, Str> {
     let Some((key, "drop")) = method_parts(name) else { return Ok(nil) }
-    let Some(TypeInfo { is_resource: true, .. }) = self.known.types.get(key) else { return Ok(nil) }
+    let Some(info) = self.known.types.get(key) else { return Ok(nil) }
+    if !info.is_resource {
+        return Ok(nil)
+    }
     let gives_nil = match def.ret { None => true, Some(.Named { name: ret, .. }) => ret.means == "Nil", Some(_) => false }
     let takes_self = def.params.len() == 1 && def.params[0].name == "self" && !def.params[0].owned
     if !takes_self || !gives_nil {
         return Err("{key}.drop runs by itself when a {key} is done with, so it is fn {key}.drop(self), taking nothing else and giving back nothing")
+    }
+    if !self.is_for_every(name, key, info) {
+        let every = "{key}<{info.generics.join(", ")}>"
+        return Err("{name} runs by itself when any {key} is done with, so it is for every one, asking no more of what it holds than {key} does: fn {every}.drop(self) -> Nil")
     }
     if let Some(function) = self.unknowns.effects.function(name) {
         self.unknowns.effects.pin_never(function.own_node, "{name} runs by itself once its {key} is done with, so it cannot suspend", self.at)
@@ -469,8 +487,9 @@ fn Checker.define_body(self, def: TypeDef) -> Result<Nil, Str> {
     self.generics = before
     let body = made?
     let held = body.types()
-    // A Stream's say what its writer gives, which its type does not.
-    if !held.contains(.Writer) {
+    // A Stream's say what its writer gives, and a Task's what its work does, which their
+    // types do not.
+    if !held.contains(.Writer) && !held.contains(.Started) {
         for (i, generic) in def.generics.iter().enumerate() {
             if !held.iter().any(fn(ty) { ty.has_param(i) }) {
                 return Err("{name} never uses its type parameter {generic.name}: give a field or case a {generic.name}, or leave {generic.name} out")

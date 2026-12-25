@@ -1,0 +1,99 @@
+// Tests of `start f(x)` (start.sq).
+use @/checks_test/{all_answer, all_follow}
+
+/// Code after functions to start, and what those show.
+fn with_work(code: Str) -> Str {
+    let lines = [
+        "fn work(n: Int) -> Int {{ await yield_now(); n }}",
+        "fn total(xs: List<Int>) -> Int {{ xs.len() }}",
+        "resource File {{ n: Int }}",
+        "fn send(own file: File) {{ await yield_now(); print(file.n) }}",
+        "fn look(file: File) {{ await yield_now(); print(file.n) }}",
+        code,
+    ]
+    lines.join("\n")
+}
+
+let SHOWN = "work: fn(Int) -> Int, suspends; total: fn(List<Int>) -> Int; resource File; send: fn(File), suspends; look: fn(File), suspends"
+
+/// Checks that each of these, after those functions, gives what goes with it: what it
+/// shows, or what is wrong.
+fn all_give(cases: List<(Str, Str)>) {
+    let whole = fn(one: (Str, Str)) { (with_work(one.0), if char(one.1.byte_at(0)).is_ascii_digit() { one.1 } else { "{SHOWN}; {one.1}" }) }
+    all_answer(cases.iter().map(whole).to_list())
+}
+
+test "start gives a Task of what the call gives" {
+    all_give([
+        ("let t = start work(1)", "t: Task<Int>"),
+        ("let t = start total([1, 2])", "t: Task<Int>"),
+        ("let t = start send(File {{ n: 1 }})", "t: Task<Nil>"),
+        ("var all = []\nall.push(start work(n: 1))", "all: List<Task<Int>>"),
+        // It is an item of a list then.
+        ("let start = [5]\nlet n = start[0]", "start: List<Int>; n: Int"),
+        ("let f = fn(n: Int) {{ File {{ n }} }}\nlet t = start f(1)", "f: fn(Int) -> File; t: Task<File>"),
+        // The function that starts work does not wait for it.
+        ("fn go() -> Task<Int> {{ start work(1) }}", "go: fn() -> Task<Int>"),
+        // What it is lent is the task's, which drops it.
+        ("let t = start look(File {{ n: 1 }})", "t: Task<Nil>"),
+    ])
+}
+
+test "start is a name too" {
+    all_answer([
+        ("let start = 1\nprint(start + 1)", "start: Int"),
+        ("fn start(n: Int) -> Int {{ n }}\nlet x = start(1)", "start: fn(Int) -> Int; x: Int"),
+        ("record Span {{ start: Int }}\nlet s = Span {{ start: 1 }}\nlet n = s.start", "record Span; s: Span; n: Int"),
+    ])
+}
+
+test "a task is kept" {
+    all_give([
+        ("fn go() {{ start work(1) }}\nlet t = go()", "go: fn() -> Task<Int>; t: Task<Int>"),
+        ("{{ start work(1); print(1) }}", "6:3: dropping a task stops it, so keep what start gives for as long as it should run: let task = start f(x)"),
+        ("{{ let _ = start work(1); print(1) }}", "6:3: dropping a task stops it, so keep what start gives for as long as it should run: let task = start f(x)"),
+        // Until the end of its block.
+        ("fn go() {{ let _t = start work(1); print(1) }}", "go: fn()"),
+    ])
+}
+
+test "start takes a call" {
+    all_give([
+        ("let t = start work", "6:15: start takes a call, like start f(x)"),
+        ("let t = start await work(1)", "6:15: start does not wait for the call, so leave out await: start f(x)"),
+        ("let t = start Some(1)", "6:15: start takes a call, like start f(x)"),
+        ("var f = total\nf = total\nlet t = start f([1])", "8:9: f is a var, which can change before the task runs: start a let of what it holds, like let now = f"),
+        ("let t = start 3", "6:15: expected the end of the line or ;, found 3"),
+    ])
+}
+
+test "a task has what it uses to itself" {
+    all_give([
+        ("fn go(file: File) {{ let t = start look(file); print(await t.is_done()) }}", "6:40: file is lent to this function, which cannot keep it or give it away: take it with own file"),
+        ("fn go(own file: File) -> Int {{ let _t = start look(file); file.n }}", "6:59: file was moved on line 6, so it cannot be used after that"),
+        ("fn run(f: fn() -> Int) -> Int {{ await f() }}\nfn go(xs: List<Int>) {{ let _t = start run(fn() {{ xs.len() }}) }}", "7:39: a task goes on after the code that starts it, so it cannot use xs, a list lent to the function around it: pass it a copy"),
+        ("fn go(xs: List<Int>) {{ let _t = start xs.contains(1) }}", "go: fn(List<Int>)"),
+        ("fn count(it: Iter<Int>) -> Int {{ await it.count() }}\nlet t = start count([1].iter())", "7:25: a task goes on after the code that starts it, and an Iter ends with that: give it a list, like xs.to_list()"),
+        ("let xs = [1]\nlet t = start xs.iter()", "7:18: a task cannot give an Iter: give a list, or a Stream"),
+    ])
+}
+
+test "a task takes and gives nothing lent" {
+    let lends = "resource Desk {{ var files: List<File> }}\nfn Desk.top(self) -> lent File {{ self.files[0] }}\n"
+    all_give([
+        ("{lends}fn go(own d: Desk) {{ let _t = start d.top() }}", "8:39: a task cannot give what is lent from something it was passed, which ends with the task"),
+        ("{lends}fn go(d: Desk) {{ let _t = start look(d.top()) }}", "8:40: what .top(...) gives is lent, so it cannot be kept or given away: use it here, or name it with let"),
+        ("{lends}fn go(d: Desk) {{ let file = d.top(); let _t = start look(file) }}", "8:58: file is lent from d, so it cannot be kept or given away"),
+        ("{lends}fn go(d: Desk) {{ let _t = start work(d.top().n) }}", "resource Desk; Desk.top: fn(Desk) -> lent File; go: fn(Desk)"),
+    ])
+}
+
+test "a drop starts no task" {
+    all_give([
+        ("fn go() -> Task<Int> {{ start work(1) }}\nfn File.drop(self) {{ let _t = go() }}", "7:1: File.drop starts a task, and what drops a File may be code that no task can start in: start it before"),
+    ])
+}
+
+test "a file that serves others starts tasks in functions" {
+    all_follow([[("fn work(n: Int) -> Int {{ await yield_now(); n }}", "work: fn(Int) -> Int, suspends"), ("fn go() -> Task<Int> {{ start work(1) }}", "go: fn() -> Task<Int>")]])
+}

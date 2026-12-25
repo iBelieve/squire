@@ -548,6 +548,7 @@ static CODES: &[Code] = &[
             "a comptime for goes over",
             "which has no fields: only a record's or a class's",
             "is the field that comptime for gives here",
+            "is a number known as the program is built here",
             "inside a comptime for is not of a loop",
             "so its calls here were checked as",
         ],
@@ -725,6 +726,26 @@ static CODES: &[Code] = &[
                   let price = await prices.hold(fn(all) { all.of(item) })\n\
                   await account.hold(fn(a) { a.balance -= price })",
         patterns: &[" has a lock and takes another"],
+    },
+    Code {
+        name: "start",
+        title: "a task started where it cannot be",
+        explain: "start f(x) runs f(x) as a task beside the code that starts it, and gives a Task: keep that\n\
+                  as long as the task should run, as dropping it stops the task. The task can go on after the\n\
+                  code that started it, so what it is passed moves into it or is copied: nothing is lent to it,\n\
+                  and an Iter ends too soon for it. A module's top-level code and a drop cannot start one.\n\n\
+                  let task = start copy_all(from: old, to: new)\n\
+                  print(\"copying\")\n\
+                  let count = await task.result()",
+        patterns: &[
+            "dropping a task stops it",
+            "start takes a call",
+            "start does not wait for the call",
+            "a task goes on after the code that starts it",
+            "a task cannot give an Iter",
+            "tasks run only while",
+            " starts a task, and what drops ",
+        ],
     },
     Code {
         name: "todo",
@@ -1033,8 +1054,14 @@ static CODES: &[Code] = &[
         title: "a lent resource kept, given away or lent twice",
         explain: "A resource lent to a function or a match arm stays its owner's: the borrower cannot keep\n\
                   it, give it away, change it under the owner, or get it twice in one call. So does one\n\
-                  that a loop over a list, or over xs.iter(), gives its body.\n\n\
-                  for f in files.iter().filter(fn(f) { f.is_open() }) { print(f.name) }",
+                  that a loop over a list, or over xs.iter(), gives its body. A function whose result is\n\
+                  lent gives a part of what it was lent, which stays where it is. What its caller passed\n\
+                  it cannot change, or go to another function, until the statement that uses the result\n\
+                  ends, or the block of a let that names it.\n\n\
+                  for f in files.iter().filter(fn(f) { f.is_open() }) { print(f.name) }\n\
+                  fn Folder.find(self, name: Str) -> lent Option<File> {\n\
+                  \u{20}   self.files.iter().find(fn(f) { f.name == name })\n\
+                  }",
         patterns: &[
             "is lent to",
             "is being given a value, so",
@@ -1046,6 +1073,19 @@ static CODES: &[Code] = &[
             "Iter lends its items",
             "and an Iter gives it others for good",
             "a resource that it is only lent",
+            "is lent from",
+            "is lent, so",
+            "is never lent",
+            "is lent a resource here",
+            "is lent one resource here",
+            "would keep what it is lent",
+            "lends what it gives",
+            "would lend",
+            "would only lend",
+            "cannot lend it",
+            "cannot lend what it gives",
+            "another branch gives something lent",
+            "nothing to lend",
         ],
     },
     Code {
@@ -1138,7 +1178,8 @@ static CODES: &[Code] = &[
         name: "pattern-always-fits",
         title: "an if let, a let ... else or an is whose pattern always fits",
         explain: "if let, let ... else and is are for a pattern that some values do not fit. A name, or a\n\
-                  tuple or a record of names, fits them all: use a plain let, or leave the is out.\n\n\
+                  tuple or a record of names, fits them all: use a plain let, or leave the is out. It can\n\
+                  still name a value for a condition after it: if let n = f() and n > 3 { ... }.\n\n\
                   let Some(port) = parse_port(text) else { return Err(\"a bad port\") }",
         patterns: &["so there is no else to go to", "so this is always true"],
     },

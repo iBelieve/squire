@@ -41,6 +41,14 @@
 //! (`$look` in rt.wat). Code that has a lock cannot take another, which the
 //! checker makes sure of, so tasks cannot wait for each other's.
 //!
+//! `start f(x)` makes the call a task of its own (`lang/parser/start.sq`),
+//! which goes on beside the code that starts it and can outlive it, and
+//! gives a `Task`, a resource: dropping it stops the work at the `await`
+//! where it waits, with all that it holds dropped (`interp::started`,
+//! `compile::started`). A task that a call of an export started goes on
+//! once that has given its result. `pipe()` gives a `Sender` and the
+//! `Stream` of what it sends, for a task that reads what another makes.
+//!
 //! What code is using stays as it was meanwhile. A loop that waits goes on
 //! with its list as it was, though other tasks change it (its own task
 //! cannot), and a resource that is replaced or taken out while a call, a
@@ -91,6 +99,7 @@ pub mod comptime;
 pub mod data;
 pub mod diag;
 pub mod dupes;
+pub mod expand;
 pub mod export;
 pub mod fix;
 pub mod front;

@@ -38,6 +38,11 @@ pub struct Note {
     /// Whether it is the list of a `let` name that never goes on to
     /// anything that keeps it (other than a call the name is lent to).
     pub only_read: bool,
+    /// Whether the resources in its value, if it holds any, are lent: the
+    /// value counts as a use of each, which dropping it ends.
+    pub lent: bool,
+    /// Whether it only names what is lent so: taking it adds the use.
+    pub borrows: bool,
 }
 
 /// How much of a second name for a list an expression is. Two names
@@ -72,6 +77,16 @@ impl<T> At<T> {
     /// Whether an item of the list changes where it is.
     pub fn changes(&self) -> bool {
         self.note.as_ref().is_some_and(|note| note.changes)
+    }
+
+    /// Whether the resources in its value are lent.
+    pub fn is_lent(&self) -> bool {
+        self.note.as_ref().is_some_and(|note| note.lent)
+    }
+
+    /// Whether it only names what is lent.
+    pub fn borrows(&self) -> bool {
+        self.note.as_ref().is_some_and(|note| note.borrows)
     }
 
     /// The type of a checked expression.
@@ -170,6 +185,10 @@ pub enum Expr {
     /// `await f(x)`: the calls in it may suspend. The checker requires it
     /// exactly where they can; it changes nothing when the code runs.
     Await(Box<At<Expr>>),
+    /// `start f(x)`: run the call as a task of its own. The [`Expr::Call`]
+    /// inside calls a function literal that makes the call, with what that
+    /// keeps for it.
+    Start(Box<At<Expr>>),
     Binary(BinOp, Box<At<Expr>>, Box<At<Expr>>),
     And(Box<At<Expr>>, Box<At<Expr>>),
     Or(Box<At<Expr>>, Box<At<Expr>>),
@@ -188,6 +207,11 @@ pub enum Expr {
     /// its body runs: a `return` in it gives this its value.
     Body(Block),
     If(Box<At<Expr>>, Block, Option<Box<At<Expr>>>),
+    /// An `if` that has an `else` and several conditions, of which some name
+    /// things. The first is an if in an if for each condition, which has a
+    /// [`StmtKind::ToElse`] where its condition is false: that goes on with
+    /// the second.
+    IfAll(Box<At<Expr>>, Box<At<Expr>>),
     While(Box<At<Expr>>, Rc<Block>),
     /// `while let pattern = value { ... }`: works out the value each time
     /// round, and ends the first time it does not fit the pattern.
@@ -849,6 +873,8 @@ pub enum StmtKind {
     Yield(At<Expr>),
     Break,
     Continue,
+    /// Go to the `else` of the [`Expr::IfAll`] around it.
+    ToElse,
     Expr(At<Expr>),
     /// A function's `requires` or `ensures`: it fails if that is not so.
     Contract(Box<Contract>),
@@ -1121,6 +1147,22 @@ impl FnDef {
                 })
     }
 
+    /// Whether a call of this gives back items of the Iter that its
+    /// parameter `at` is, as `find` does. If that Iter only lends them, the
+    /// code of this has a loan of each, and what it gives is lent too.
+    pub fn gives_items(&self, at: usize) -> bool {
+        let Some(Ty::Fn(params, ret, _)) = &self.ty else {
+            return false;
+        };
+        let Some(Ty::Iter(item, _)) = params.get(at) else {
+            return false;
+        };
+        let (mut items, mut given) = (Vec::new(), Vec::new());
+        crate::check::params_in(item, &mut items);
+        crate::check::params_in(ret, &mut given);
+        ret.shows_params() && given.iter().any(|i| items.contains(i))
+    }
+
     /// The parameter beside parameter `i` that a call could swap with it
     /// and nothing would tell: another required one of the same type,
     /// unless `symmetric` says that swapping them changes nothing. A call
@@ -1210,6 +1252,8 @@ pub enum TypeExpr {
     Fn(Vec<TypeExpr>, Option<Box<TypeExpr>>, IsSync),
     /// `(Int, Str)`.
     Tuple(Vec<TypeExpr>),
+    /// `lent File`: a function's result.
+    Lent(Box<TypeExpr>),
 }
 
 impl Pattern {
@@ -1356,7 +1400,8 @@ pub fn walk_stmt<'a>(stmt: &'a Stmt, into_fns: bool, visit: &mut impl FnMut(Node
         | StmtKind::Test(..)
         | StmtKind::Fn(_)
         | StmtKind::Break
-        | StmtKind::Continue => {}
+        | StmtKind::Continue
+        | StmtKind::ToElse => {}
     }
 }
 
@@ -1403,8 +1448,15 @@ pub fn walk_expr<'a>(expr: &'a At<Expr>, into_fns: bool, visit: &mut impl FnMut(
                 go(item, visit);
             }
         }
-        Expr::Unary(_, e) | Expr::Await(e) | Expr::Field(e, _) | Expr::Try(e) => go(e, visit),
-        Expr::Binary(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Range(a, b) | Expr::Index(a, b) => {
+        Expr::Unary(_, e) | Expr::Await(e) | Expr::Start(e) | Expr::Field(e, _) | Expr::Try(e) => {
+            go(e, visit)
+        }
+        Expr::Binary(_, a, b)
+        | Expr::And(a, b)
+        | Expr::Or(a, b)
+        | Expr::Range(a, b)
+        | Expr::Index(a, b)
+        | Expr::IfAll(a, b) => {
             go(a, visit);
             go(b, visit);
         }
