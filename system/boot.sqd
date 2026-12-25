@@ -63,6 +63,7 @@ instance netstack {
     link console { from: .Kernel }
     link entropy { from: .Instance("virtio-rng") }
     link link { from: .Instance("virtio-net") }
+    link timer { from: .Kernel }
 }
 
 instance "terminal-shell-egress" {

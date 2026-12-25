@@ -32,6 +32,7 @@ instance "net-2" {
     link clock { from: .Kernel }
     link entropy { from: .Instance("rng-3") }
     link link { from: .Instance("nic-2") }
+    link timer { from: .Kernel }
 }
 
 instance "test-egress" {

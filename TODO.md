@@ -107,6 +107,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a `where` or `invariant` say something of each item of a list, such as how long the rows of a matrix are, and the prover count on it. The index in `rows[i][k]` is checked each time now.
 - Let a mark on a function or a loop say that nothing in it is checked as it runs, and make it an error if the prover cannot show that.
 - Let the prover follow more: Floats, what is in a list or a `Map` (that all blocks kept are of one size, that a file's pieces are in order), and conditions with a loop in them. Most contracts that ext4, FAT and the store still check are of these kinds.
+- Fix a crash of the prover (`walk.rs`, "index out of bounds"): a function that has `let _ = await within(5, fn() { await yield_now() })` and then `if n < 9 { let _ = turn() }`, where `turn` gives a `Result<Nil, Str>`, cannot be compiled. `rest` in `components/netstack/main.sq` is a function of its own to avoid that.
 - Make the prover faster still for large programs: the store takes 4.7 seconds to check, most of it in proofs that it gives up on.
 - Show in `squire api` which contracts are proved and which are checked as the program runs.
 - Use raw strings (`r"\d{4}"`) in the tests of `lang/parser`, once the seed is made from a parser that knows them. They hold code in ordinary strings now, with each `"`, `{` and `}` escaped.
@@ -227,8 +228,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## The network stack (`components/netstack`)
 
-- Run between calls. The stack only works while a call waits, so what got lost is sent again, and a peer or a ping answered, only then. A program that leaves a connection with bytes still under way depends on someone else's call.
-- Wake a waiting call when what it waits for is there, once the language has `until`. Now each one looks again after every frame, and at least every 100 ms (`until` in main.sq).
 - Have more than 64 KiB under way on a connection (window scaling). Over a long way that limits its speed: about 0.6 MB/s at 100 ms.
 - Use what the peer says it has after a gap (SACK). The stack tells peers, but only counts their repeated acknowledgements itself, so several losses at once take it longer.
 - Speak IPv6.

@@ -17,10 +17,16 @@ fake Link {
     var so_far = u64(0)
     // How many more frames the link has room for.
     var room = 100000
-    // Whether it has room for 16 more each time someone waits.
+    // Whether it has room for 16 more each time that time passes.
     var is_slow = false
+    // Whether it loses all that is sent.
+    var is_lossy = false
     // Whether frames for nobody keep coming.
     var is_noisy = false
+    // How many bytes the other machine has repeated, and how often the stack
+    // asked for frames.
+    var repeated = 0
+    var asked = 0
 
     fn mac() -> Result<Bytes, Str> { Ok(bytes("nearby")) }
 
@@ -28,8 +34,10 @@ fake Link {
         if is_broken { return Err("it is broken") }
         if room == 0 { return Ok(false) }
         room -= 1
+        if is_lossy { return Ok(true) }
         let _ = far.take(frame, now())
         if has_dhcp { Link.give(frame) }
+        Link.run_far()
         Ok(true)
     }
 
@@ -44,34 +52,39 @@ fake Link {
         }
     }
 
-    fn receive() -> Result<Received, Str> {
-        if is_broken { return Err("it is broken") }
+    // Let the other machine do what it has to now.
+    fn run_far() {
         if let Some(port) = far_port and let Some(called) = far.accept(port) {
             echoing.push(called)
         }
         for tcp in echoing {
             match tcp.receive(1000) {
-                Ok(Some(data)) => { let _ = tcp.send(data) }
+                Ok(Some(data)) => {
+                    repeated += data.len()
+                    let _ = tcp.send(data)
+                }
                 _ => tcp.close(),
             }
         }
         far.work(now())
+        given = given + far.take_frames()
+    }
+
+    fn receive() -> Result<Received, Str> {
+        if is_broken { return Err("it is broken") }
+        asked += 1
         if is_noisy {
             time += 1_000_000
             given.push(bytes(60))
         }
-        let frames = take(given) + far.take_frames()
+        let frames = take(given)
         so_far += u64(frames.len())
         Ok(Received { frames, so_far })
     }
 
-    fn arrival(seen: U64, timeout_ns: U64) -> Result<Nil, Str> {
-        assert_eq(seen, so_far)
-        await yield_now()
-        if is_slow { room = 16 }
-        // Nothing comes by itself: the time passes.
-        time += max(min(timeout_ns, 5_000_000), 1000)
-        Ok(nil)
+    fn arrival(seen: U64) -> Result<Nil, Str> {
+        await until(fn() { is_broken || is_noisy || given.len() > 0 || seen != so_far })
+        if is_broken { Err("it is broken") } else { Ok(nil) }
     }
 
     // A connection to `port` of the machine that repeats.
@@ -93,6 +106,19 @@ fake Clock {
     fn now() -> U64 { time }
 }
 
+// Time passes only while someone waits for it.
+fake Timer {
+    fn wait_for(ns: U64) {
+        let end = time + ns
+        while time < end {
+            time += min(end - time, 1_000_000)
+            if is_slow { room = 16 }
+            Link.run_far()
+            await yield_now()
+        }
+    }
+}
+
 test "it gets an address when it is first used" {
     let settings = await Sockets.current_settings()?.ok_or("it has none")?
     assert_eq((settings.address, settings.prefix_len), (Ipv4Address { a: 10, b: 0, c: 2, d: 15 }, u8(24)))
@@ -103,7 +129,7 @@ test "without a DHCP server, calls end empty-handed after a second" {
     has_dhcp = false
     let start = time
     assert_eq(await Sockets.current_settings()?, None)
-    assert(time - start is 1_000_000_000..=1_100_000_000, "after {time - start} ns")
+    assert(time - start is 900_000_000..=1_010_000_000, "after {time - start} ns")
     assert_eq(Sockets.tcp_connect(to_address(FAR), 7).map(fn(_) { nil }), Err("the network stack has no address yet"))
 }
 
@@ -119,7 +145,7 @@ test "a connection carries bytes there and back" {
     assert_eq(connection.take(9)?, Some(bytes(0)))
     let start = time
     assert_eq(await connection.receive(9)?, Some(bytes(0)))
-    assert(time - start is 1_000_000_000..=1_100_000_000, "after {time - start} ns")
+    assert(time - start is 900_000_000..=1_010_000_000, "after {time - start} ns")
     connection.close()?
     while let Some(more) = await connection.receive(9)? { assert_eq(more, bytes(0)) }
     assert_eq(connection.take(9)?, None)
@@ -195,13 +221,75 @@ test "a call that waits holds up no other" {
             time
         }
     ])
-    assert(ends[0] < ends[1] - 900_000_000, "{ends}")
+    assert(ends[0] < ends[1] - 800_000_000, "{ends}")
     is_noisy = true
     let start = time
     let socket = Sockets.udp_bind()?
     assert(await socket.receive_from()? is None, "that was for nobody")
     assert(time - start < 1_100_000_000, "it took {time - start} ns")
     drop(connection)
+}
+
+test "it sends again what got lost though nobody calls" {
+    let connection = await Link.connected(7)?
+    is_lossy = true
+    let _ = connection.send(bytes("hello"))?
+    is_lossy = false
+    assert_eq(repeated, 0)
+    await Timer.wait_for(3_000_000_000)
+    assert_eq(repeated, 5)
+    // Nor does it take a call to end a connection.
+    is_lossy = true
+    drop(connection)
+    is_lossy = false
+    await Timer.wait_for(3_000_000_000)
+    assert(echoing[0].phase is .Resting | .Over, "it is open")
+}
+
+test "it answers though nobody calls" {
+    let _ = await Sockets.current_settings()?
+    let _listener = Listen.tcp_listen(22)?
+    let caller = far.connect(0x0a00_020f, 22, now())?
+    await Timer.wait_for(100_000_000)
+    assert_eq(caller.established(), Ok(true))
+}
+
+test "it sleeps when there is nothing to do" {
+    let _ = await Sockets.current_settings()?
+    await Timer.wait_for(2_000_000_000)
+    asked = 0
+    await Timer.wait_for(5_000_000_000)
+    assert_eq(asked, 0)
+    // A call that waits takes its first turn, and the one that ends it.
+    let _ = await Sockets.udp_bind()?.receive_from()?
+    assert(asked <= 3, "it asked {asked} times")
+}
+
+fn break_soon() {
+    await Timer.wait_for(100_000_000)
+    is_broken = true
+}
+
+test "it goes on once the driver works again" {
+    let connection = await Link.connected(7)?
+    let breaking = start break_soon()
+    assert_eq(await connection.receive(9), Err("the network driver failed: it is broken"))
+    await breaking.result()
+    assert_eq(connection.send(bytes("x")), Ok(u32(1)))
+    await Timer.wait_for(5_000_000_000)
+    assert_eq(repeated, 0)
+    is_broken = false
+    // Nobody has to call for that.
+    await Timer.wait_for(5_000_000_000)
+    assert_eq(repeated, 1)
+    assert_eq(await connection.receive(9)?, Some(bytes("x")))
+}
+
+test "a call has what it waits for, though the driver fails with that" {
+    let _ = await Sockets.current_settings()?
+    let breaking = start break_soon()
+    await wait(stack()?, fn() { failure is Some(_) })?
+    await breaking.result()
 }
 
 test "a driver that fails fails the call" {

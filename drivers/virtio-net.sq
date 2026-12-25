@@ -41,8 +41,8 @@ const MIN_FRAME = 14
 // A buffer holds a header and the largest frame.
 const BUFFER = u32(HEADER + MAX_FRAME)
 
-// The longest `arrival` waits, whatever it is asked.
-const MAX_WAIT_NS = u64(100_000_000)
+// How long `arrival` waits: longer than any machine runs.
+const FOREVER = u64(9223372036854775807)
 
 // The card's queues: queue 0 receives, queue 1 transmits.
 var queues = start()?
@@ -97,9 +97,9 @@ provide squire:ethernet/Link {
         Ok(Received { frames, so_far: u64(given) })
     }
 
-    fn arrival(seen: U64, timeout_ns: U64) -> Result<Nil, Str> {
+    fn arrival(seen: U64) -> Result<Nil, Str> {
         if seen == u64(given) {
-            await receiving.wait_up_to(min(timeout_ns, MAX_WAIT_NS))
+            await receiving.wait_up_to(FOREVER)
         }
         Ok(nil)
     }

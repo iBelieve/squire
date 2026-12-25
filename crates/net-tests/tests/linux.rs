@@ -10,6 +10,7 @@ use futures::future::{join, join_all, select};
 use squire_net_tests::{FAR, Far, Faults, Guest, LINUX, Machine, STACK};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::fd::FromRawFd;
 use std::pin::pin;
 use std::process::Command;
 use std::thread::{JoinHandle, spawn};
@@ -32,6 +33,8 @@ const BAD: Faults = Faults {
     forged: 0,
     silent: false,
 };
+/// A cable that is cut.
+const CUT: Faults = Faults { lost: 1000, ..GOOD };
 
 /// Do `work` on a machine with the stack and a cable with `faults`, in a run
 /// of its own of the test `name`; or skip it, where that does not work.
@@ -94,11 +97,12 @@ fn on_linux<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Joi
     spawn(work)
 }
 
-/// What the thread gives, once it is done. The stack runs until then.
+/// What the thread gives, once it is done. Nobody has to call the stack for
+/// that: it runs by itself.
 async fn done<T>(guest: &Guest<'_>, thread: JoinHandle<T>) -> T {
     let end = Instant::now() + Duration::from_secs(60);
     guest
-        .listen_until(|| {
+        .until(|| {
             assert!(Instant::now() < end, "Linux waits for good");
             thread.is_finished()
         })
@@ -245,6 +249,45 @@ fn what_is_not_read_waits() {
         same(&got.unwrap(), &data(len));
         connection.close().await.unwrap();
         done(guest, caller).await;
+    });
+}
+
+/// Whether the stack answers a ping.
+fn pings() -> bool {
+    // SAFETY: this makes a socket, of which the descriptor is.
+    let socket = unsafe { libc::socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_ICMP) };
+    assert!(socket >= 0, "a socket for pings");
+    // SAFETY: the descriptor is a socket's, and nobody else has it.
+    let socket = unsafe { UdpSocket::from_raw_fd(socket) };
+    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    // An echo request with its checksum, number 0 and no data.
+    socket.send_to(&[8, 0, 0xf7, 0xff, 0, 0, 0, 0], stack(0)).unwrap();
+    let mut answer = [0; 100];
+    // Its IPv4 header comes with it.
+    matches!(socket.recv(&mut answer), Ok(28)) && answer[20..28] == [0, 0, 0xff, 0xff, 0, 0, 0, 0]
+}
+
+#[test]
+fn it_runs_while_nobody_calls() {
+    on_a_cable("it_runs_while_nobody_calls", GOOD, async |guest| {
+        assert!(done(guest, on_linux(pings)).await, "no answer to a ping");
+        let listener = guest.listen(7).await.unwrap();
+        let caller = on_linux(|| {
+            let mut stream = connected(7);
+            let mut got = Vec::new();
+            stream.read_to_end(&mut got).unwrap();
+            got
+        });
+        let connection = guest.accept(listener).await.unwrap();
+        // The bytes and the end get lost, with all calls about them over.
+        guest.set_faults(CUT);
+        connection.send_all(&data(50_000)).await.unwrap();
+        connection.close().await.unwrap();
+        connection.drop().await;
+        guest.sleep(Duration::from_millis(50)).await;
+        assert!(!caller.is_finished());
+        guest.set_faults(GOOD);
+        same(&done(guest, caller).await, &data(50_000));
     });
 }
 
