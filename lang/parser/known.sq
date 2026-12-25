@@ -253,10 +253,8 @@ pub fn Known.add_code(self, program: List<Stmt>) {
             .Impl(def) => {
                 // Those it leaves to the trait may have had code of their own.
                 for name in self.defaults.keys().to_list() {
-                    if let Some((of, method)) = method_parts(name) {
-                        if of == def.trait_name.means {
-                            let _ = self.code.remove("{def.target.means}.{method}")
-                        }
+                    if let Some((of, method)) = method_parts(name) and of == def.trait_name.means {
+                        let _ = self.code.remove("{def.target.means}.{method}")
                     }
                 }
                 for method in def.methods {

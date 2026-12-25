@@ -159,17 +159,23 @@ instance "ssh-shell" {
     link zones { from: .Instance("store") }
 }
 
+instance sftp {
+    component: "services/ssh/sftp.wasm"
+    restart: true
+    link files { from: .Instance("store") }
+    link "wall-clock" { from: .Kernel }
+    link zones { from: .Instance("store") }
+}
+
 instance ssh {
     component: "services/ssh/ssh.wasm"
     link clock { from: .Kernel }
     link console { from: .Kernel }
     link entropy { from: .Instance("virtio-rng") }
-    link files { from: .Instance("store") }
     link listen { from: .Instance("netstack") }
+    link sftp { from: .Instance("sftp") }
     link shells { from: .Instance("ssh-shell") }
     link timer { from: .Kernel }
-    link "wall-clock" { from: .Kernel }
-    link zones { from: .Instance("store") }
     run {
         background: true
         config: "system/ssh.conf"

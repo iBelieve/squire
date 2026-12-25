@@ -130,6 +130,8 @@ enum Part {
     CharLen,
     /// Itself, as a number.
     Number,
+    /// The Range that all the Ints an Iter gives are in.
+    Within,
 }
 
 /// Where code changes a list.
@@ -242,8 +244,9 @@ enum Over<'e> {
     Numbers(&'e Rc<str>, Sum, Sum),
     /// So many items, of this type.
     Items(&'e Rc<str>, Sum, Ty),
-    /// Some number of items, which this gives.
-    Unknown(&'e Rc<str>, Ty, &'e At<Expr>),
+    /// Some number of items, which this gives: Ints from the first number to
+    /// before the second, if there are two.
+    Unknown(&'e Rc<str>, Ty, &'e At<Expr>, Option<(Sum, Sum)>),
 }
 
 /// A loop.
@@ -598,6 +601,16 @@ impl<'p, 'a> Walk<'p, 'a> {
         }
         self.parts.insert((t, part), val.clone());
         val
+    }
+
+    /// The numbers that all the Ints of the Iter `items` are between, if they
+    /// are known: from the first to before the second.
+    fn items_in(&self, items: &Val) -> Option<(Sum, Sum)> {
+        let Val::Thing(t, _) = items else { return None };
+        match self.parts.get(&(*t, Part::Within)) {
+            Some(Val::Range(start, end)) => Some((start.clone(), end.clone())),
+            _ => None,
+        }
     }
 
     /// The number that `val` is, a `ty`.
@@ -1631,12 +1644,24 @@ impl<'p, 'a> Walk<'p, 'a> {
             });
             return Val::Tuple(Rc::new(parts.collect()));
         }
-        let Some(ty) = each.iter().find_map(|val| match val {
-            Val::Thing(_, ty) | Val::Case(_, _, ty) | Val::Record(_, ty) => Some(ty.clone()),
-            _ => None,
-        }) else {
+        let types = || {
+            each.iter().filter_map(|val| match val {
+                Val::Thing(_, ty) | Val::Case(_, _, ty) | Val::Record(_, ty) => Some(ty),
+                _ => None,
+            })
+        };
+        // What a generic function gave can have its `T` for a type still.
+        let Some(ty) = types().find(|ty| !ty.is_generic()).or(types().next()).cloned() else {
             return self.any(ty);
         };
+        let each: Vec<Val> = each
+            .iter()
+            .map(|val| match val {
+                Val::Thing(_, Ty::Param(_)) => self.any(&ty),
+                _ => val.clone(),
+            })
+            .collect();
+        let each = &each[..];
         match &ty {
             list if is_counted(list) => {
                 let lens: Vec<Sum> = each.iter().map(|val| self.len(val)).collect();
@@ -2477,9 +2502,11 @@ impl Walk<'_, '_> {
                     (Ty::List(item), _) => Over::Items(name, self.len(&items), (*item).clone()),
                     (Ty::Bytes, _) => Over::Items(name, self.len(&items), Ty::Sized(Width::U8)),
                     (Ty::Str, _) => Over::Items(name, self.str_len(&items, Part::CharLen), Ty::Char),
-                    (Ty::Range, _) => Over::Unknown(name, Ty::Int, iter),
-                    (Ty::Iter(item, _), _) => Over::Unknown(name, (*item).clone(), iter),
-                    _ => Over::Unknown(name, Ty::Nil, iter),
+                    (Ty::Range, _) => Over::Unknown(name, Ty::Int, iter, None),
+                    (Ty::Iter(item, _), _) => {
+                        Over::Unknown(name, (*item).clone(), iter, self.items_in(&items))
+                    }
+                    _ => Over::Unknown(name, Ty::Nil, iter, None),
                 };
                 self.rounds(s, &over, body)?;
                 Val::Nil
@@ -3639,6 +3666,7 @@ impl Walk<'_, '_> {
         for (i, name) in held {
             vals[i].0 = self.let_go(s, name);
         }
+        let of = vals.first().map(|(val, _)| val.clone());
         for (param, (val, ty)) in def.params.iter().zip(vals) {
             key.push_str(&format!("{val:?}, "));
             let lent = lent(param);
@@ -3660,6 +3688,12 @@ impl Walk<'_, '_> {
         let outer = std::mem::replace(&mut s.vars, vars);
         let gave = self.gives(s, e, name, &def, (&key, &changes), (&ret, ty, suspends))?;
         s.vars = outer;
+        if let (Some(of @ Val::Range(..)), Val::Thing(t, Ty::Iter(..))) = (of, &gave)
+            && matches!(&**name, "Range.iter" | "Range.rev" | "Range.step_by")
+            && self.program.is_prelude(&def)
+        {
+            self.parts.insert((*t, Part::Within), of);
+        }
         self.touch(s, &changes, Lent::Param);
         // Bytes that it was lent and changed are as long as before.
         for (arg, val, place) in places {
@@ -4167,7 +4201,7 @@ impl Walk<'_, '_> {
                     let more = walk.str_len(&vals[0], Part::ByteLen);
                     len.plus(1, &more)
                 }
-                "push_bytes" => {
+                "push_bytes" | "push_all" => {
                     let more = walk.len(&vals[0]);
                     len.plus(1, &more)
                 }
@@ -4384,7 +4418,7 @@ impl Walk<'_, '_> {
         match over {
             Over::While(cond) => self.program.scan_expr(cond, self.inside, &mut does),
             Over::WhileLet(_, value) => self.program.scan_expr(value, self.inside, &mut does),
-            Over::Unknown(_, _, iter) => self.makes_items(iter, &mut does),
+            Over::Unknown(_, _, iter, _) => self.makes_items(iter, &mut does),
             _ => {}
         }
         // What takes an item from this runs its own code then.
@@ -4641,13 +4675,18 @@ impl Walk<'_, '_> {
                 var.lent = Lent::Here;
                 s.vars.insert((*name).clone(), var);
             }
-            Over::Unknown(name, ty, iter) => {
+            Over::Unknown(name, ty, iter, within) => {
                 let mut does = Doing::default();
                 self.makes_items(iter, &mut does);
                 self.calls_out(&mut s, &self.program.of_code(&does))?;
                 done.push(s.clone());
                 let val = self.any(ty);
                 self.learn_rules(&mut s, &val, ty)?;
+                if let Some((start, end)) = within {
+                    let item = self.number(&val, ty);
+                    s.learn(Fact::at_least(&item, start));
+                    s.learn(Fact::more(end, &item));
+                }
                 self.bind(&mut s, name, val, ty.clone());
             }
         }

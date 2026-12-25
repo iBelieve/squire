@@ -1,0 +1,87 @@
+// Where a client says something is.
+
+/// The zones there are.
+pub const ZONES = ["system", "user"]
+
+pub record Path {
+    /// The names in it, from the top: the first is a zone.
+    names: List<Str>,
+    /// Whether it can only be a folder's, as `apps/` is.
+    is_folder: Bool,
+}
+
+/// What `text` leads to. Without a `/` in front it starts in `/user`.
+pub fn Path.of(text: Str) -> Path {
+    var names = if text.starts_with("/") { [] } else { ["user"] }
+    var last = ""
+    for name in text.split("/") {
+        last = name
+        if name == ".." {
+            if names.len() > 0 { let _ = names.pop() }
+        } else if name != "" && name != "." {
+            names.push(name)
+        }
+    }
+    Path { names: names, is_folder: ["", ".", ".."].contains(last) }
+}
+
+pub fn Path.text(self) -> Str {
+    "/{self.names.join("/")}"
+}
+
+/// Whether it is in a zone, and so not one itself.
+pub fn Path.is_in_zone(self) -> Bool {
+    self.names.len() > 1 && ZONES.contains(self.names[0])
+}
+
+/// The folder it is in.
+pub fn Path.folder(self) -> Path
+    requires self.names.len() > 0
+{
+    Path { names: self.names[0..self.names.len() - 1], is_folder: true }
+}
+
+/// Its last name.
+pub fn Path.name(self) -> Str
+    requires self.names.len() > 0
+{
+    self.names[self.names.len() - 1]
+}
+
+/// Where it is once `from` has moved to `to`, if it is that or in it.
+pub fn Path.moved(self, from: Path, to: Path) -> Option<Path> {
+    let count = from.names.len()
+    if self.names.len() < count || self.names[0..count] != from.names {
+        return None
+    }
+    Some(Path { names: to.names + self.names[count..self.names.len()], is_folder: self.is_folder })
+}
+
+test "paths start at the top or in the user's zone" {
+    let paths = [
+        ("", "/user", true),
+        (".", "/user", true),
+        ("/", "/", true),
+        ("notes", "/user/notes", false),
+        ("/user/./apps/../notes", "/user/notes", false),
+        ("apps//x/", "/user/apps/x", true),
+        ("apps/x/..", "/user/apps", true),
+        ("../../../system", "/system", false),
+    ]
+    for (text, whole, is_folder) in paths {
+        let path = Path.of(text)
+        assert_eq((path.text(), path.is_folder), (whole, is_folder))
+    }
+}
+
+test "only what is in a zone can change" {
+    let inside = ["a", "/system/a", "/app/a", "/user", "/", "/user/a/b"].iter().map(fn(text) { Path.of(text).is_in_zone() })
+    assert_eq(inside.to_list(), [true, true, false, false, false, true])
+}
+
+test "what is in a folder moves with it" {
+    let from = Path.of("a/b")
+    let to = Path.of("c")
+    let moved = fn(text: Str) { Path.of(text).moved(from, to).map(fn(path) { path.text() }) }
+    assert_eq([moved("a/b"), moved("a/b/x/y"), moved("a"), moved("a/bc")], [Some("/user/c"), Some("/user/c/x/y"), None, None])
+}

@@ -775,6 +775,26 @@ fn keeps(code: &str) -> String {
     )
 }
 
+/// Its result has the type of its own `T` where it is followed, and meets one
+/// that has the caller's.
+#[test]
+fn what_a_generic_function_gives() {
+    let source = "resource File { var n: Int }\n\
+        enum Handle { File(File), Folder(Int) }\n\
+        resource Desk { var all: List<Option<Handle>> }\n\
+        fn failed<T>(why: Str) -> Result<T, Str> { Err(why) }\n\
+        fn closed<T>() -> Result<T, Str> { failed(\"closed\") }\n\
+        fn Desk.at(self, i: Int) -> lent Result<Handle, Str> {\n\
+        if i >= self.all.len() { return closed() }\n\
+        match self.all[i] { Some(handle) => Ok(handle), None => closed() }\n}\n\
+        fn Desk.file_at(self, i: Int) -> lent Result<File, Str> {\n\
+        match self.at(i)? { .File(file) => Ok(file), _ => failed(\"a folder\") }\n}\n\
+        fn far(n: Int) -> Int requires n >= 0 { n }\n\
+        fn Desk.far(self, i: Int) -> Result<Int, Str> { Ok(far(self.file_at(i)?.n)) }\n\
+        print(Desk { all: [Some(.File(File { n: 1 })), None] }.far(0))";
+    finds(source, &[], &["far requires n >= 0"]);
+}
+
 #[test]
 fn code_passed_to_a_function() {
     for code in [
@@ -1294,6 +1314,28 @@ fn indexes_and_numbers() {
         (
             "const TABLE = bytes(256)\nfn f(a: U8, b: U8) -> U8 { TABLE[int(a) ^ int(b)] }\nprint(f(a: 255, b: 1))",
             (1, 1),
+            (0, 0),
+        ),
+        // An Iter of a range has numbers in the range.
+        (
+            "fn f(xs: List<Int>) -> Int { var all = 0\nfor i in (0..xs.len()).step_by(2) { all = all ^ xs[i] }\n\
+             for i in (0..xs.len()).rev() { all = all ^ xs[i] }\nfor i in (0..xs.len()).iter() { all = all ^ xs[i] }\nall }\n\
+             print(f([1, 2, 4]), f([]))",
+            (3, 3),
+            (0, 0),
+        ),
+        (
+            "fn f(xs: List<Int>) -> Int { var all = 0\nfor i in (0..xs.len() + 1).step_by(2) { all = all ^ xs[i] }\nall }\n\
+             print(f([1, 2, 4]), f([1, 2]))",
+            (0, 1),
+            (1, 1),
+        ),
+        // What a program has in their place gives anything.
+        (
+            "fn Range.step_by(self, n: Int) -> Iter<Int> { yield n }\n\
+             fn f(xs: List<Int>) -> Int { var all = 0\nfor i in (0..xs.len()).step_by(2) { all = all ^ xs[i] }\nall }\n\
+             print(f([1, 2, 4]), f([1]))",
+            (0, 1),
             (0, 0),
         ),
         (

@@ -217,8 +217,8 @@ fn hash_of(name: Str, value: Bytes) -> U32 {
     }
     var words = bytes(padded(value.len()))
     words.set_bytes(0, value)
-    for i in 0..words.len() / 4 {
-        sum = rotated(n: sum, by: 16) ^ int(words.u32_le(i * 4))
+    for at in (0..words.len()).step_by(4) {
+        sum = rotated(n: sum, by: 16) ^ int(words.u32_le(at))
     }
     u32(sum)
 }

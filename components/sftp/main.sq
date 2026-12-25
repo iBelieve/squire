@@ -1,0 +1,38 @@
+// Copying files: the SFTP protocol, version 3, which `scp` and `sftp` speak
+// (draft-ietf-secsh-filexfer-02).
+//
+// It serves the store's zones: `/user` and `/system`, as the shell's `zone`
+// does. A path that does not start with `/` is in `/user`. The apps' zones
+// are not there, since asking for one makes it.
+//
+// The SSH server (components/ssh) passes on what clients send, and sends
+// them the answers. All clients share this component, but not their open
+// files: each `serve` has its own session (session.sq).
+use @/inbox/Inbox
+use @/session/Session
+
+/// SFTP, for whoever has the connection to the client.
+provide Sftp {
+    /// Serve a client: `requests` is what it sends, and the answers come out.
+    /// Both are cut into parts anywhere. It ends when `requests` does, or
+    /// with an error if the client breaks the protocol. What the client did
+    /// not close by then is not saved.
+    ///
+    /// The result is an error only if this component fails: the caller goes
+    /// on then.
+    fn serve(own requests: Stream<Bytes, Str>) -> Result<Stream<Bytes, Str>, Str> {
+        Ok(answers(requests))
+    }
+}
+
+fn answers(own requests: Stream<Bytes, Str>) -> Stream<Bytes, Str> {
+    let session = Session()
+    let inbox = Inbox()
+    for await part? in requests {
+        inbox.add(part)
+        // One at a time, since a short message can have a long answer.
+        while let Some(message) = inbox.next()? {
+            yield await session.answer(message)?
+        }
+    }
+}

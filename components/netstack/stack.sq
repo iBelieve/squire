@@ -228,10 +228,8 @@ fn Stack.take_packet(self, packet: Packet, is_mine: Bool, now: Int) -> Result<Ni
 /// machine down, so it has to fit one that is under way (RFC 5927).
 fn Stack.hear_too_large(self, news: TooLarge, now: Int) {
     let limit = if news.limit == 0 { smaller(news.size) } else { news.limit }
-    if limit < news.size {
-        if let Some(connection) = self.connections.iter().find(fn(connection) { connection.has_sent(news) }) {
-            connection.path.hear(size: limit, now)
-        }
+    if limit < news.size and let Some(connection) = self.connections.iter().find(fn(connection) { connection.has_sent(news) }) {
+        connection.path.hear(size: limit, now)
     }
 }
 

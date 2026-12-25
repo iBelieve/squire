@@ -149,10 +149,8 @@ pub fn Checker.data_is_const(self, input: Input, found: Option<Wrong>) -> Result
         if stmt.comptime {
             continue
         }
-        if let .Let { name, value, mutable: false, .. } = stmt.kind {
-            if name.means != "_" {
-                lets.push((i, name.means, value))
-            }
+        if let .Let { name, value, mutable: false, .. } = stmt.kind and name.means != "_" {
+            lets.push((i, name.means, value))
         }
     }
     var fixed = self.consts.copy()

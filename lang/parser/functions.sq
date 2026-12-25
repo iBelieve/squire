@@ -18,10 +18,8 @@ use @/exprs/iter_inside
 pub fn Checker.function(self, def: Function, ty: Ty) -> Result<Nil, Str> {
     var known = def.requires.iter().map(fn(r) { (r.name.means, true) }).to_list()
     // A fake's functions are the interface's own.
-    if let Some(name) = def.name {
-        if let (true, Some((of, _))) = (self.faked.contains(name.means), method_parts(name.means)) {
-            known.push((of, true))
-        }
+    if let Some(name) = def.name and let (true, Some((of, _))) = (self.faked.contains(name.means), method_parts(name.means)) {
+        known.push((of, true))
     }
     let relied_on = replace(self.relied_on, Set())
     let before = self.know(known)
@@ -45,10 +43,8 @@ pub fn Checker.function(self, def: Function, ty: Ty) -> Result<Nil, Str> {
 
 /// Fail if a function that takes `params` and gives `ret` has an Iter where none can be.
 fn Checker.iters_fit(self, name: Str, def: Function, params: List<Ty>, ret: Ty) -> Result<Nil, Str> {
-    if def.mentions_iter() {
-        if let Some(ty) = self.resource_kept(def, params) {
-            return Err("{name} takes or makes an Iter, so it cannot take a resource for good ({self.shown(ty)}) (not yet): lend it one, without own")
-        }
+    if def.mentions_iter() and let Some(ty) = self.resource_kept(def, params) {
+        return Err("{name} takes or makes an Iter, so it cannot take a resource for good ({self.shown(ty)}) (not yet): lend it one, without own")
     }
     for ty in params + [ret] {
         let known = self.unknowns.resolve_deep(ty)
