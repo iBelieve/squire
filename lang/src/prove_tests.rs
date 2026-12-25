@@ -2198,3 +2198,28 @@ fn conditions_that_name_parts() {
         "fn f(xs: List<Int>) -> Int { var i = 0\nwhile let Some(x) = xs.get(i) and i < 9 { i += 1\nif x == 0 { return small(i) } }\n0 }",
     );
 }
+
+/// `_` is no variable, and a name in each side of an `|` is one.
+#[test]
+fn names_of_two_values() {
+    finds(
+        "fn many(n: Int) -> List<Int> { [n] }
+fn maybe(n: Int) -> Option<Int> { if n > 0 { Some(n) } else { None } }
+enum Way { Left(Int), Right(Int), Neither }
+fn half(n: Int) -> Int requires n > 0 { n / 2 }
+fn all(n: Int) {
+    let _ = many(n)
+    if n > 2 { let _ = maybe(n) }
+}
+fn of(way: Way) -> Int {
+    match way {
+        .Left(n) | .Right(n) if n > 0 => half(n),
+        _ => 0,
+    }
+}
+all(3)
+print(of(.Left(1)), of(.Right(2)), of(.Neither))",
+        &["half requires n > 0"],
+        &[],
+    );
+}
