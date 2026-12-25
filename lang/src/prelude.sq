@@ -728,14 +728,74 @@ fn Lock<T>.hold<R>(self, use_it: fn(T) -> R) -> R {
     self.last += 1
     let number = self.last
     self.line.push(number)
+    let _ = __finish(true)
     var is_first = true
     while self.line[0] != number {
         await __look(is_first)
         is_first = false
+        // A task that is to stop leaves the line first.
+        if __finish(false) {
+            self.line = self.line.iter().filter(fn(n) { n != number }).to_list()
+            await yield_now()
+        }
+        let _ = __finish(true)
     }
+    // One that has the value is done with it first.
     let result = await use_it(self.value)
     let _ = self.line.pop_first()
+    let _ = __finish(false)
     result
+}
+
+// Tasks. start f(x) runs f(x) beside the code that starts it, which goes on
+// at once. The task first runs when that code waits, and can outlive it: a
+// Task is kept as any resource is. Dropping it stops the work, at the await
+// where it waits, with all it holds dropped. What it does with a Lock it
+// finishes first.
+//
+//     let saving = start folder.save(name, letter)
+//     show("Saving...")
+//     let saved = await saving.result()
+
+resource Task<T> {
+    handle: Started
+    var is_over: Bool
+}
+
+fn Task<T>.is_done(self) -> Bool { __done(self.handle) }
+
+// What the call gave, once it is done.
+fn Task<T>.result(own self) -> T {
+    await self.done()
+    self.is_over = true
+    __result(self.handle)
+}
+
+// Stop the work, and wait until all it held is dropped.
+fn Task<T>.stop(own self) -> Nil {
+    self.is_over = true
+    __end(self.handle)
+    await self.done()
+}
+
+fn Task<T>.done(self) -> Nil {
+    var is_first = true
+    while !__done(self.handle) {
+        await __look(is_first)
+        is_first = false
+    }
+}
+
+fn Task<T>.drop(self) -> Nil {
+    if self.is_over {
+        return
+    }
+    self.is_over = true
+    if __done(self.handle) {
+        let _unused: T = __result(self.handle)
+    } else {
+        __end(self.handle)
+    }
 }
 
 // Streams: values that arrive over time, from another task or another
@@ -775,6 +835,78 @@ fn Stream<T, E>.drop(self) -> Nil {
         self.ended = true
         __stop(self.writer)
     }
+}
+
+// Pipes. What one task sends, another reads as a Stream. send waits while
+// the reader has not taken the item before, and is false once nobody reads.
+// The Stream ends with end(). A Sender dropped without that, as by a task
+// that is stopped, ends it with the error broken.
+//
+//     let (sender, parts) = pipe(broken: "the upload stopped")
+//     let saving = start save(name, parts)
+//     let is_read = await sender.send(part)
+//     sender.end()
+//     await saving.result()?
+//
+// If is_read is false, the reader's own result says why. end() and result()
+// take what they are called on, so a type that keeps a Sender and a Task has
+// them in an Option: var upload: Option<(Sender<Bytes, Str>, Task<Nil>)>,
+// and take(self.upload) to end it.
+
+class PipeState<T, E> {
+    var item: Option<T>
+    var end: Option<Result<Nil, E>>
+    var is_read: Bool
+}
+
+resource Sender<T, E> {
+    state: PipeState<T, E>
+    broken: E
+}
+
+resource PipeReader<T, E> { state: PipeState<T, E> }
+
+fn pipe<T, E>(broken: E) -> (Sender<T, E>, Stream<T, E>) {
+    let state = PipeState { item: None, end: None, is_read: true }
+    (Sender { state: state, broken: broken }, PipeReader { state: state }.items())
+}
+
+fn PipeReader<T, E>.items(own self) -> Stream<T, E> {
+    let state = self.state
+    while true {
+        var is_first = true
+        while state.item is None && state.end is None {
+            await __look(is_first)
+            is_first = false
+        }
+        match take(state.item) {
+            Some(item) => { yield item }
+            None => break
+        }
+    }
+    match state.end { Some(Err(error)) => Err(error)?, _ => nil }
+}
+
+fn PipeReader<T, E>.drop(self) -> Nil {
+    self.state.is_read = false
+    self.state.item = None
+}
+
+fn Sender<T, E>.send(self, item: T) -> Bool {
+    let state = self.state
+    var is_first = true
+    while state.item is Some(_) && state.is_read {
+        await __look(is_first)
+        is_first = false
+    }
+    if state.is_read { state.item = Some(item) }
+    state.is_read
+}
+
+fn Sender<T, E>.end(own self) -> Nil { self.state.end = Some(Ok(nil)) }
+
+fn Sender<T, E>.drop(self) -> Nil {
+    if self.state.end is None { self.state.end = Some(Err(self.broken)) }
 }
 
 // Option. Without a value, ok_or gives an error to return with ?, and

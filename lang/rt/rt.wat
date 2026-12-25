@@ -69,7 +69,26 @@
     ;; As it waited for a read or write of a stream: how that went.
     (field $copied (mut i32))
     ;; Whether it did not start yet, though it is in the run queue ($spawn).
-    (field $fresh (mut i32))))
+    (field $fresh (mut i32))
+    ;; The $call it is of; the tasks its `at_once` started, in order, and the
+    ;; next of those its parent started.
+    (field $call (mut eqref))
+    (field $kids (mut (ref null $task)))
+    (field $last_kid (mut (ref null $task)))
+    (field $sibling (mut (ref null $task)))
+    ;; What it waits for, unless that is its turn or its tasks: to look again
+    ;; ($look), or the host's call (or read or write) of this handle.
+    (field $looks (mut i32))
+    (field $handle (mut i32))
+    ;; Whether it is to stop where it waits next; how many things it is to
+    ;; finish first ($finish); and whether it waited since, so it stops now.
+    (field $asked (mut i32))
+    (field $finishing (mut i32))
+    (field $stopping (mut i32))
+    ;; Whether it is done, and for one that `start` started, what it gave (a
+    ;; number in a box).
+    (field $ended (mut i32))
+    (field $given (mut anyref))))
   (type $tasks (array (mut (ref null $task))))
   (type $task_fn (func (param (ref null $task))))
   (type $main_fn (func))
@@ -101,7 +120,10 @@
     (field $looking (mut (ref null $task)))
     (field $last_looking (mut (ref null $task)))
     (field $bell (mut i32))
-    (field $ringer (mut i32))))
+    (field $ringer (mut i32))
+    ;; How many tasks that `start` started are not done: another call may ask
+    ;; one of them to stop.
+    (field $works (mut i32))))
   ;; What writes a Stream (`src/compile/stream.rs`): how to run its code,
   ;; until it is done, and what that was passed.
   (type $writer (struct
@@ -192,6 +214,7 @@
   (data $d_reading "this Stream is being read")
   (data $d_writer_failed "this Stream's writer failed")
   (data $d_waiting "every task is waiting, and nothing will wake them")
+  (data $d_no_start "a task cannot start here: tasks run only while a call of an async export does")
   (data $d_in " in ")
   (data $d_div0 "division by zero")
   (data $d_index "index ")
@@ -1755,7 +1778,9 @@
   ;; in a frame on the task's stack and returns at once, as its callers
   ;; do; or rewinding (2), as its task resumes: it takes its frame back
   ;; and goes straight to the call it suspended in, which rewinds too,
-  ;; until the place that suspended sees mode 2 and goes on running.
+  ;; until the place that suspended sees mode 2 and goes on running. If its
+  ;; task is to stop, that is mode 3 instead: it returns at once, as its
+  ;; callers do, each after it dropped what it holds.
   (global $mode (mut i32) (i32.const 0))
   ;; The running task (none in a call of an export that cannot wait), and
   ;; the call it is part of (or was: the last that ran).
@@ -1770,11 +1795,22 @@
 
   (func $task_new (param $parent (ref null $task)) (param $index i32) (param $f anyref) (param $run funcref)
     (result (ref $task))
-    (struct.new $task
+    (local $t (ref $task))
+    (local.set $t (struct.new $task
       (ref.null $frames) (i32.const 0) (ref.null $task)
       (local.get $parent) (local.get $index) (local.get $f) (local.get $run)
       (i32.const 0) (ref.null any) (ref.null $bytes)
-      (i32.const 0) (i32.const 0) (i32.const 0)))
+      (i32.const 0) (i32.const 0) (i32.const 0)
+      (global.get $call) (ref.null $task) (ref.null $task) (ref.null $task)
+      (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)
+      (i32.const 0) (ref.null any)))
+    (if (i32.eqz (ref.is_null (local.get $parent)))
+      (then
+        (if (ref.is_null (struct.get $task $kids (local.get $parent)))
+          (then (struct.set $task $kids (local.get $parent) (local.get $t)))
+          (else (struct.set $task $sibling (struct.get $task $last_kid (local.get $parent)) (local.get $t))))
+        (struct.set $task $last_kid (local.get $parent) (local.get $t))))
+    (local.get $t))
 
   ;; What is lent now, in no order that matters: of what code that cannot
   ;; wait lends, the last lent is last, so a failure caught cuts the rest off.
@@ -1981,8 +2017,9 @@
     (local.get $frame))
 
   (func $enqueue (param $t (ref null $task))
-    (local $c (ref null $call))
-    (local.set $c (global.get $call))
+    (call $enqueue_in (global.get $call) (local.get $t)))
+
+  (func $enqueue_in (param $c (ref null $call)) (param $t (ref null $task))
     (struct.set $task $next (local.get $t) (ref.null $task))
     (if (ref.is_null (struct.get $call $tail (local.get $c)))
       (then (struct.set $call $head (local.get $c) (local.get $t)))
@@ -2031,6 +2068,7 @@
     (local.set $c (global.get $call))
     (local.set $t (global.get $current))
     (struct.set $task $next (local.get $t) (ref.null $task))
+    (struct.set $task $looks (local.get $t) (i32.const 1))
     (if (ref.is_null (struct.get $call $looking (local.get $c)))
       (then (struct.set $call $looking (local.get $c) (local.get $t)))
       (else (struct.set $task $next (struct.get $call $last_looking (local.get $c)) (local.get $t))))
@@ -2046,6 +2084,7 @@
     (struct.set $call $last_looking (global.get $call) (ref.null $task))
     (loop $each
       (local.set $next (struct.get $task $next (local.get $t)))
+      (struct.set $task $looks (local.get $t) (i32.const 0))
       (call $enqueue (local.get $t))
       (local.set $t (local.get $next))
       (br_if $each (i32.eqz (ref.is_null (local.get $t))))))
@@ -2061,10 +2100,144 @@
         (call $look_again))))
 
   ;; The place a task suspended in sees it resume (mode 2): it goes on
-  ;; running, unless the task is being cancelled.
+  ;; running, unless the task is being cancelled, or is to stop.
   (func $resumed
+    (call $goes_on)
+    (if (struct.get $task $stopping (global.get $current)) (then (global.set $mode (i32.const 3)))))
+
+  (func $goes_on
     (global.set $mode (i32.const 0))
     (if (global.get $cancel) (then (throw $fail (ref.null $bytes)))))
+
+  ;; The task that has its turn, until that is over.
+  (global $turn (mut (ref null $task)) (ref.null $task))
+
+  ;; Work that `start` started: a task that runs `run` with `f` once the
+  ;; running one waits.
+  (func $start (param $f anyref) (param $run funcref) (result (ref null $task))
+    (if (ref.is_null (global.get $current))
+      (then (throw $fail (array.new_data $bytes $d_no_start (i32.const 0) (i32.const 77)))))
+    (struct.set $call $works (global.get $call)
+      (i32.add (struct.get $call $works (global.get $call)) (i32.const 1)))
+    (call $spawn (local.get $f) (local.get $run))
+    (struct.get $call $tail (global.get $call)))
+
+  ;; The running task, which $start made, is done, and gave `given`.
+  (func $work_done (param $given anyref)
+    (local $t (ref null $task))
+    (local.set $t (global.get $current))
+    (global.set $mode (i32.const 0))
+    (struct.set $task $ended (local.get $t) (i32.const 1))
+    (struct.set $task $given (local.get $t) (local.get $given))
+    (struct.set $task $f (local.get $t) (ref.null any))
+    (struct.set $call $works (global.get $call)
+      (i32.sub (struct.get $call $works (global.get $call)) (i32.const 1)))
+    (call $spawned_done))
+
+  ;; `__done(work)`, and `__result(work)`.
+  (func $work_ended (param $t (ref null $task)) (result i32)
+    (struct.get $task $ended (local.get $t)))
+
+  (func $work_given (param $t (ref null $task)) (result anyref)
+    (local $given anyref)
+    (local.set $given (struct.get $task $given (local.get $t)))
+    (struct.set $task $given (local.get $t) (ref.null any))
+    (local.get $given))
+
+  ;; `__end(work)`: ask it to stop. Another call hears of it as of any change.
+  (func $end_work (param $t (ref null $task))
+    (if (struct.get $task $asked (local.get $t)) (then (return)))
+    (if (i32.or (ref.is_null (global.get $current))
+          (i32.eqz (ref.eq (struct.get $task $call (local.get $t)) (global.get $call))))
+      (then (global.set $news (i32.const 1))))
+    (call $ask (local.get $t)))
+
+  ;; Ask `t` to stop: at once if it waits, or else where it waits next.
+  (func $ask (param $t (ref null $task))
+    (if (struct.get $task $ended (local.get $t)) (then (return)))
+    (struct.set $task $asked (local.get $t) (i32.const 1))
+    (if (i32.eqz (ref.eq (local.get $t) (global.get $turn)))
+      (then (call $stop_waiting (local.get $t)))))
+
+  ;; If `t`, which waits, is to stop, and can: the tasks it waits for stop
+  ;; first, or else it runs next, to stop.
+  (func $stop_waiting (param $t (ref null $task))
+    (local $kid (ref null $task))
+    (if (i32.eqz (struct.get $task $asked (local.get $t))) (then (return)))
+    (if (i32.or (struct.get $task $finishing (local.get $t)) (struct.get $task $stopping (local.get $t)))
+      (then (return)))
+    (struct.set $task $stopping (local.get $t) (i32.const 1))
+    (if (struct.get $task $left (local.get $t))
+      (then
+        (local.set $kid (struct.get $task $kids (local.get $t)))
+        (loop $each
+          (call $ask (local.get $kid))
+          (local.set $kid (struct.get $task $sibling (local.get $kid)))
+          (br_if $each (i32.eqz (ref.is_null (local.get $kid)))))
+        (return)))
+    (if (struct.get $task $looks (local.get $t))
+      (then (call $stop_looking (local.get $t)))
+      (else (if (i32.eqz (struct.get $task $handle (local.get $t))) (then (return)))))
+    (call $enqueue_in (ref.cast (ref null $call) (struct.get $task $call (local.get $t))) (local.get $t)))
+
+  ;; Take `t` from the tasks of its call that look again.
+  (func $stop_looking (param $t (ref null $task))
+    (local $c (ref null $call)) (local $at (ref null $task)) (local $before (ref null $task))
+    (local.set $c (ref.cast (ref null $call) (struct.get $task $call (local.get $t))))
+    (local.set $at (struct.get $call $looking (local.get $c)))
+    (block $found
+      (loop $each
+        (br_if $found (ref.eq (local.get $at) (local.get $t)))
+        (local.set $before (local.get $at))
+        (local.set $at (struct.get $task $next (local.get $at)))
+        (br $each)))
+    (if (ref.is_null (local.get $before))
+      (then (struct.set $call $looking (local.get $c) (struct.get $task $next (local.get $t))))
+      (else (struct.set $task $next (local.get $before) (struct.get $task $next (local.get $t)))))
+    (if (ref.eq (struct.get $call $last_looking (local.get $c)) (local.get $t))
+      (then (struct.set $call $last_looking (local.get $c) (local.get $before))))
+    (struct.set $task $looks (local.get $t) (i32.const 0)))
+
+  ;; `__finish(starts)`: the running task (none, in a call that cannot wait)
+  ;; does not stop until it ends what it starts here. Whether it is to stop
+  ;; where it waits next.
+  (func $finish (param $starts i32) (result i32)
+    (if (ref.is_null (global.get $current)) (then (return (i32.const 0))))
+    (struct.set $task $finishing (global.get $current)
+      (i32.add (struct.get $task $finishing (global.get $current))
+        (select (i32.const 1) (i32.const -1) (local.get $starts))))
+    (i32.and (i32.eqz (struct.get $task $finishing (global.get $current)))
+      (struct.get $task $asked (global.get $current))))
+
+  ;; The running task stopped as it waited for a call of the host's: that
+  ;; goes on, and `run` then runs with `f`, in a task that has what the call
+  ;; uses of linear memory.
+  (func $leave_call (param $f anyref) (param $run funcref)
+    (local $t (ref null $task)) (local $handle i32)
+    (local.set $handle (struct.get $task $handle (global.get $current)))
+    (local.set $t (call $task_new (ref.null $task) (i32.const 0) (local.get $f) (local.get $run)))
+    (struct.set $task $memory (local.get $t) (struct.get $task $memory (global.get $current)))
+    (struct.set $call $spawned (global.get $call)
+      (i32.add (struct.get $call $spawned (global.get $call)) (i32.const 1)))
+    ;; It may be done by now.
+    (if (i32.eqz (local.get $handle)) (then (call $enqueue (local.get $t)) (return)))
+    (struct.set $task $handle (local.get $t) (local.get $handle))
+    (struct.set $task $handle (global.get $current) (i32.const 0))
+    (array.set $tasks (global.get $callers) (local.get $handle) (local.get $t)))
+
+  ;; The running task stopped as it waited for a read or write of a stream:
+  ;; its handle, if that is not done, which nobody waits for any more.
+  (func $leave_copy (result i32)
+    (local $handle i32)
+    (local.set $handle (struct.get $task $handle (global.get $current)))
+    (if (local.get $handle)
+      (then
+        (struct.set $task $handle (global.get $current) (i32.const 0))
+        (array.set $tasks (global.get $callers) (local.get $handle) (ref.null $task))
+        (call $waitable_join (local.get $handle) (i32.const 0))
+        (struct.set $call $under_way (global.get $call)
+          (i32.sub (struct.get $call $under_way (global.get $call)) (i32.const 1)))))
+    (local.get $handle))
 
   ;; Whether a task failed that `t` runs for: then `t` never runs again.
   (func $dead (param $t (ref null $task)) (result i32)
@@ -2082,6 +2255,7 @@
   ;; one queues the task waiting for them.
   (func $child_done (param $t (ref null $task))
     (local $p (ref null $task))
+    (struct.set $task $ended (local.get $t) (i32.const 1))
     (local.set $p (struct.get $task $parent (local.get $t)))
     (struct.set $task $left (local.get $p) (i32.sub (struct.get $task $left (local.get $p)) (i32.const 1)))
     (if (i32.eqz (struct.get $task $left (local.get $p)))
@@ -2105,7 +2279,12 @@
     (global.set $main_part (i32.const 0))
     (call $new_call (local.get $main) (ref.null $frames))
     ;; Nothing outside gets turns: it is done.
-    (drop (call $begin)))
+    (drop (call $begin))
+    ;; What it started goes on, until all of that waits: for nobody.
+    (if (struct.get $call $spawned (global.get $call))
+      (then
+        (struct.set $call $done (global.get $call) (i32.const 1))
+        (drop (call $go_on)))))
 
   ;; A call that runs `main`, as the one running.
   (func $new_call (param $main (ref null $main_fn)) (param $args (ref null $frames))
@@ -2116,7 +2295,8 @@
       (i32.const 0) (i32.const 0)
       (local.get $args)
       (i32.const 0) (i32.const 0)
-      (ref.null $task) (ref.null $task) (i32.const 0) (i32.const 0))))
+      (ref.null $task) (ref.null $task) (i32.const 0) (i32.const 0) (i32.const 0)))
+    (struct.set $task $call (struct.get $call $program (global.get $call)) (global.get $call)))
 
   ;; A task of the running call's that runs `run` with `f`, once the running
   ;; one waits. Nobody waits for it but the end of the call, which it fails
@@ -2163,6 +2343,7 @@
     (global.set $mode (i32.const 0))
     (global.set $ran (i32.const 1))
     (call $switch_to (struct.get $call $program (local.get $c)))
+    (global.set $turn (global.get $current))
     (call_ref $main_fn (struct.get $call $main (local.get $c)))
     (if (i32.ne (global.get $mode) (i32.const 1)) (then (return (i32.const 0))))
     (if (i32.eqz (ref.is_null (struct.get $call $turn (local.get $c))))
@@ -2178,21 +2359,32 @@
     (local $c (ref null $call)) (local $t (ref null $task)) (local $message (ref null $bytes))
     (local.set $c (global.get $call))
     (loop $next
+      (if (i32.eqz (ref.is_null (global.get $turn)))
+        (then
+          (local.set $t (global.get $turn))
+          (global.set $turn (ref.null $task))
+          (call $stop_waiting (local.get $t))))
       (call $turn_done)
       (global.set $mode (i32.const 0))
       (local.set $t (call $dequeue))
-      (if (ref.is_null (local.get $t)) (then (call $stuck)))
+      (if (ref.is_null (local.get $t))
+        (then
+          (if (i32.and (struct.get $call $done (local.get $c)) (ref.is_null (struct.get $call $turn (local.get $c))))
+            (then (return (i32.const 0))))
+          (call $stuck)))
       (if (ref.eq (local.get $t) (struct.get $call $turn (local.get $c)))
         (then
           (if (i32.eqz (ref.is_null (struct.get $call $head (local.get $c))))
             (then (return (i32.const 1))))
-          (if (ref.is_null (struct.get $call $looking (local.get $c)))
+          (if (i32.and (ref.is_null (struct.get $call $looking (local.get $c)))
+                (i32.eqz (struct.get $call $works (local.get $c))))
             (then
               (if (i32.eqz (struct.get $call $under_way (local.get $c))) (then (call $stuck))))
             (else (call $hang_bell)))
           (return (i32.or (i32.const 2)
             (i32.shl (struct.get $call $set (local.get $c)) (i32.const 4))))))
       (call $switch_to (local.get $t))
+      (global.set $turn (local.get $t))
       (global.set $ran (i32.const 1))
       (if (struct.get $task $fresh (local.get $t))
         (then (struct.set $task $fresh (local.get $t) (i32.const 0)))
@@ -2289,6 +2481,12 @@
       (struct.set $writer $run (local.get $w) (ref.null func))
       (throw $fail (local.get $message)))
     (call $swap_writer (local.get $w))
+    ;; Its reader stops as it waits, and so did it.
+    (if (i32.eq (global.get $mode) (i32.const 3))
+      (then
+        (struct.set $writer $reading (local.get $w) (i32.const 0))
+        (struct.set $writer $run (local.get $w) (ref.null func))
+        (return (i32.const 0))))
     (if (global.get $mode)
       (then
         (if (struct.get $writer $yielded (local.get $w))
@@ -2305,7 +2503,7 @@
   ;; take the item, and goes on when that asks for more.
   (func $give (param $w (ref null $writer)) (param $item anyref)
     (if (i32.eq (global.get $mode) (i32.const 2))
-      (then (call $resumed) (return)))
+      (then (call $goes_on) (return)))
     (struct.set $writer $given (local.get $w) (local.get $item))
     (struct.set $writer $yielded (local.get $w) (i32.const 1))
     (global.set $mode (i32.const 1)))
@@ -2389,6 +2587,7 @@
   (func $turn_over (param $next i32) (result i32)
     (call $turn_done)
     (global.set $current (ref.null $task))
+    (global.set $turn (ref.null $task))
     (local.get $next))
 
   ;; Go on with a call of an async export, which the component model calls
@@ -2411,10 +2610,7 @@
     (if (i32.and (i32.eq (local.get $event) (i32.const 1)) (i32.eq (local.get $state) (i32.const 2)))
       (then
         (call $subtask_drop (local.get $handle))
-        (call $enqueue (array.get $tasks (global.get $callers) (local.get $handle)))
-        (array.set $tasks (global.get $callers) (local.get $handle) (ref.null $task))
-        (struct.set $call $under_way (local.get $c)
-          (i32.sub (struct.get $call $under_way (local.get $c)) (i32.const 1)))))
+        (call $answered (local.get $handle))))
     (if (i32.and (i32.ge_u (local.get $event) (i32.const 2))
           (i32.eq (local.get $handle) (struct.get $call $bell (local.get $c))))
       (then
@@ -2425,17 +2621,25 @@
         (call $waitable_join (local.get $handle) (i32.const 0))
         (struct.set $task $copied (array.get $tasks (global.get $callers) (local.get $handle))
           (local.get $state))
-        (call $enqueue (array.get $tasks (global.get $callers) (local.get $handle)))
-        (array.set $tasks (global.get $callers) (local.get $handle) (ref.null $task))
-        (struct.set $call $under_way (local.get $c)
-          (i32.sub (struct.get $call $under_way (local.get $c)) (i32.const 1)))))
+        (call $answered (local.get $handle))))
     ;; Other calls may have run.
     (call $look_again)
     (call $enqueue (struct.get $call $turn (local.get $c)))
     (call $turn_over (call $go_on)))
 
-  ;; The running call waits, with tasks that look again: another call that
-  ;; changes something wakes it.
+  ;; What a task of the running call waits for with `handle` is done.
+  (func $answered (param $handle i32)
+    (local $t (ref null $task))
+    (local.set $t (array.get $tasks (global.get $callers) (local.get $handle)))
+    (array.set $tasks (global.get $callers) (local.get $handle) (ref.null $task))
+    (struct.set $task $handle (local.get $t) (i32.const 0))
+    (struct.set $call $under_way (global.get $call)
+      (i32.sub (struct.get $call $under_way (global.get $call)) (i32.const 1)))
+    ;; One that is to stop is in the run queue.
+    (if (i32.eqz (struct.get $task $stopping (local.get $t))) (then (call $enqueue (local.get $t)))))
+
+  ;; The running call waits, with tasks that look again, or that another call
+  ;; can stop: another call that changes something wakes it.
   (func $hang_bell
     (local $c (ref null $call)) (local $ends i64)
     (local.set $c (global.get $call))
@@ -2514,6 +2718,7 @@
     (local.set $c (global.get $call))
     (local.set $handle (i32.shr_u (local.get $status) (i32.const 4)))
     (struct.set $task $memory (global.get $current) (local.get $memory))
+    (struct.set $task $handle (global.get $current) (local.get $handle))
     (call $need_set)
     (call $waitable_join (local.get $handle) (struct.get $call $set (local.get $c)))
     (if (i32.ge_u (local.get $handle) (array.len (global.get $callers)))

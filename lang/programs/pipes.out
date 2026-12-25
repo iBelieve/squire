@@ -1,0 +1,27 @@
+sent a: true
+got a
+sent b: true
+got b
+sent c: true
+got c
+the end
+3
+---
+ Err("stopped after 0")
+ Ok(0) Ok(1) Err("stopped after 2")
+ Ok(0) Ok(1) Ok(2) Ok(3) Ok(4) Ok(5) Err("stopped")
+---
+true
+nobody reads
+false
+false
+true
+Some(Ok("one"))
+false
+false
+---
+a: Ok(nil), b: Ok(nil)
+a: Ok(nil), b: Ok(nil)
+a: Ok(nil), b: Ok(nil)
+a: Err("a is too long"), b: Ok(nil)
+a: Err("it failed before"), b: Ok(nil)

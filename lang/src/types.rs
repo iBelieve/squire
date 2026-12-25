@@ -32,6 +32,8 @@ pub enum Ty {
     /// What writes a Stream, in the prelude's `Stream`: the call of the
     /// function that yields its items, under way.
     Writer,
+    /// What the prelude's `Task` holds: work that `start` started.
+    Started,
     /// `(Int, Str)`: two or more values, together.
     Tuple(Rc<[Ty]>),
     /// Parameters, result, and whether calling it can suspend the caller
@@ -428,6 +430,7 @@ impl fmt::Display for Show<'_> {
             Ty::Str => f.write_str("Str"),
             Ty::Range => f.write_str("Range"),
             Ty::Writer => f.write_str("Writer"),
+            Ty::Started => f.write_str("Started"),
             Ty::List(item) => write!(f, "List<{}>", show(item)),
             Ty::Iter(item, _) => write!(f, "Iter<{}>", show(item)),
             Ty::Lent(ty) => write!(f, "lent {}", show(ty)),
