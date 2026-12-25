@@ -1815,6 +1815,13 @@
     (array.set $used (global.get $lent) (global.get $lent_len) (ref.null eq))
     (call $given_up (local.get $x)))
 
+  ;; A failure is caught: what the code that failed lent, it uses no more.
+  ;; `n` is `$lent_len` from before it, but it may have ended a loan from then.
+  (func $caught (param $n i32)
+    (if (i32.lt_u (local.get $n) (global.get $lent_len))
+      (then (global.set $lent_len (local.get $n))))
+    (global.set $may_drop (i32.const 1)))
+
   ;; Something is done with the resource, or list of them, `x`: note it if
   ;; that waits to drop, and nothing else uses it.
   (func $given_up (param $x eqref)

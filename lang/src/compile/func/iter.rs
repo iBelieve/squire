@@ -72,7 +72,8 @@ pub(super) struct Consumer {
     site: usize,
     item: Ty,
     body: Rc<Block>,
-    /// Whether the loop is only lent its items.
+    /// Whether the loop is only lent its items: it has a loan of each, if
+    /// the type of those says so.
     lent: bool,
     /// The label after the loop (`break`), and how many frames were open
     /// inside the loop's own.
@@ -179,7 +180,8 @@ impl FnGen {
         all.extend(args);
         let (args, passed) = self.bind_args(c, &all, &params)?;
         let lends = def.lends(
-            |i| c.checker.affine(&subst[i as usize]),
+            // One that stands for a loan is given for good.
+            |i| c.checker.affine(&subst[i as usize]) && !subst[i as usize].has_lent(),
             |i| matches!(&args[i], Binding::Iter(call) if call.lends),
         );
         Ok(Rc::new(IterCall {
@@ -288,10 +290,11 @@ impl FnGen {
             let local = self.local(c.val(ty));
             self.emit(I::LocalSet(local));
             self.lent.insert(local);
-            if is_place(arg) {
+            if stays(arg) {
                 self.lend(c, &arg.node, local, ty, |_| true)?;
             } else if c.checker.affine(ty) {
-                self.frames.last_mut().expect("pushed").push((local, ty.clone()));
+                let held = self.held(c, arg);
+                self.frames.last_mut().expect("pushed").push((local, held));
             }
             out.push(match function {
                 Some(name) => Binding::Function(name, local),
@@ -564,15 +567,21 @@ impl FnGen {
     /// A round of the loop `consumer`, whose item is in the local `item`.
     fn round(&mut self, c: &mut Compiler, consumer: &Consumer, item: u32) -> Gen {
         // As it resumes, the round under way has its item, or moved it on.
+        let loans = consumer.lent && consumer.item.has_lent();
+        let lend = match loans {
+            true => Some(helpers::in_use(c, "use", &consumer.item.given())?),
+            false => None,
+        };
         self.resumable(c, false, None, |f, c| {
             f.emit(I::LocalGet(item));
-            let lending = std::mem::replace(&mut f.lending, consumer.lent);
+            f.keep_calling(c, &consumer.item, lend);
+            let lending = std::mem::replace(&mut f.lending, consumer.lent && !loans);
             f.bind_value(c, &consumer.name, consumer.site, &consumer.item);
             f.lending = lending;
             Ok(())
         })?;
         self.block(c, &consumer.body)?;
-        let ty = self.block_ty(&consumer.body);
+        let ty = self.block_ty(c, &consumer.body);
         self.discard(c, &ty)?;
         self.close_frame(c)
     }
@@ -596,7 +605,7 @@ impl FnGen {
         }
         let CalleeDef {
             def,
-            subst,
+            mut subst,
             effs,
             params,
             right,
@@ -605,6 +614,13 @@ impl FnGen {
         all.extend(args);
         let self_ty = params.first().cloned().unwrap_or(Ty::Nil);
         let (bound, passed) = self.bind_args(c, &all, &params)?;
+        for (at, arg) in bound.iter().enumerate() {
+            if matches!(arg, Binding::Iter(call) if call.lends) && def.gives_items(at) {
+                let mut types = subst.to_vec();
+                c.lend_items(name, at, &mut types);
+                subst = types.into();
+            }
+        }
         let ret = self.ty(e);
         let result = self.local(c.val(&ret));
         self.open_frame(passed);
