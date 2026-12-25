@@ -384,6 +384,14 @@ pub fn Gen.when(self, then: sync fn()) {
     self.close()
 }
 
+/// Do `then`, which may not compile, if the i32 on the stack is not 0.
+pub fn Gen.when_so(self, then: sync fn() -> Result<Nil, Str>) -> Result<Nil, Str> {
+    let _ = self.open(.If(None))
+    then()?
+    self.close()
+    Ok(nil)
+}
+
 /// Do `body` with the i32 in the local `i` as each number from what it is to below what
 /// `end` pushes.
 pub fn Gen.count_to(self, i: Int, end: sync fn(), body: sync fn() -> Result<Nil, Str>) -> Result<Nil, Str> {

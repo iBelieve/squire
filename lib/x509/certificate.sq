@@ -1,5 +1,5 @@
 // What a certificate says (RFC 5280), read but not believed yet.
-use @/der/{
+use der/{
     BIT_STRING, INTEGER, OBJECT_ID, OCTET_STRING, Reader, SEQUENCE,
     all_of, encoded, is_number, small_number, whole_bits,
 }

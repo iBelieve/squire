@@ -781,6 +781,7 @@ fn Copier.expr_kind(self, at: Pos, kind: ExprKind) -> ExprKind {
         .Field { base, name } => self.field(at, base, name),
         .Block(body) => .Block(self.stmts(body)),
         .Body(body) => .Body(self.stmts(body)),
+        .Defer { body, cleanup } => .Defer { body: self.stmts(body), cleanup: self.stmts(cleanup) },
         .If { cond, then, otherwise } => match self.if_case(at, cond, then, otherwise) {
             Some(narrowed) => narrowed,
             None => self.if_known(cond, then, otherwise),

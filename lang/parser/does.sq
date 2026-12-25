@@ -907,6 +907,15 @@ fn Walk.value(self, expr: Expr, kind: ExprKind, node: Int) -> Things {
     }
 }
 
+/// Code whose value is also what a return in it gives.
+fn Walk.returning(self, stmts: List<Stmt>) -> Things {
+    let body = Returned { of: self.function_here(), value: NOTHING }
+    self.bodies.push(body)
+    let value = self.block(stmts)
+    let _ = self.bodies.pop()
+    value.and(body.value)
+}
+
 /// What code that runs other code, or some of it, may be.
 fn Walk.flow(self, expr: Expr, kind: ExprKind, node: Int) -> Things {
     match kind {
@@ -917,13 +926,11 @@ fn Walk.flow(self, expr: Expr, kind: ExprKind, node: Int) -> Things {
             self.held(value)
         }
         .Block(stmts) => self.block(stmts),
-        .Body(stmts) => {
-            // What a return in it gives is its value.
-            let body = Returned { of: self.function_here(), value: NOTHING }
-            self.bodies.push(body)
-            let value = self.block(stmts)
-            let _ = self.bodies.pop()
-            value.and(body.value)
+        .Body(stmts) => self.returning(stmts),
+        .Defer { body, cleanup } => {
+            let value = self.returning(body)
+            let _ = self.block(cleanup)
+            value
         }
         .If { cond, then, otherwise } => {
             let _ = self.expr(cond)

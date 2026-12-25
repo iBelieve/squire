@@ -502,6 +502,11 @@ Set.remove is not pure: it calls Map.remove, which changes self
 Set.clear is not pure: it calls Map.clear, which changes self
 until is not pure: it lets other tasks run
 Lock.hold is not pure: it calls __finish
+finish is not pure: it calls __finish
+first_of is not pure: it calls __stop_others
+within is not pure: it calls __stop_others
+__wait is not pure: it lets other tasks run
+__limit_cleanup is not pure: it calls __cleanup_limit
 Task.result is not pure: it calls Task.done, which lets other tasks run
 Task.stop is not pure: it calls __end
 Task.done is not pure: it lets other tasks run

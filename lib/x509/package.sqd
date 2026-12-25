@@ -1,5 +1,7 @@
 // Certificates of servers (X.509), and whom to believe them: see lib.sq.
 package: "squire:x509@0.1.0"
 
+library crypto { path: "../crypto" }
 library dates { path: "../dates" }
+library der { path: "../der" }
 library dns { path: "../dns" }

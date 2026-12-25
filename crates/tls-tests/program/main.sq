@@ -4,9 +4,8 @@
 //
 // It believes the first ROOTS certificates, in hex like all, checks the others
 // as those that HOST sends, and prints what comes of it.
-use squire:certificates/Signatures
 use dns/Host
-use x509/{Certificate, Root, Trust, check_server}
+use x509/{Certificate, Root, Signing, Trust, check_server}
 
 fn run(args: List<Str>) -> Result<Nil, Str> {
     let count = args[3].parse_int()?
@@ -19,10 +18,7 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
     }
     let trust = Trust {
         roots: fn(subject) { roots.iter().filter(fn(root) { root.subject == subject }).to_list() },
-        is_signed: fn(signing, key, message, signature) {
-            let kind = Signature.cases()[signing.scheme.index()]
-            Signatures.is_signed(kind, Digest.cases()[signing.hash.index()], public: key, message, signature)
-        },
+        is_signed: Signing.is_right,
     }
     let now = args[2].parse_int()?
     match check_server(all.iter().skip(count).to_list(), Host.parse(args[1])?, now, trust) {

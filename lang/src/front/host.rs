@@ -71,6 +71,7 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../../parser/crossing_streams.sq"),
     ),
     ("data_files.sq", include_str!("../../parser/data_files.sq")),
+    ("defers.sq", include_str!("../../parser/defers.sq")),
     ("define.sq", include_str!("../../parser/define.sq")),
     ("defs.sq", include_str!("../../parser/defs.sq")),
     ("does.sq", include_str!("../../parser/does.sq")),

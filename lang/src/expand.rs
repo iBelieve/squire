@@ -454,6 +454,14 @@ pub fn expr(e: &Expr, depth: usize) -> String {
         Expr::Method(of, name, a, _) => format!("{}.{name}({})", on(&of.node), args(a, depth)),
         Expr::Index(of, index) => format!("{}[{}]", on(&of.node), e2(&index.node)),
         Expr::Block(b) | Expr::Body(b) => block(b, depth),
+        // The code after it, in the block around it.
+        Expr::Defer(body, cleanup) => {
+            let mut out = format!("defer {}", block(cleanup, depth));
+            for s in &body.stmts {
+                let _ = write!(out, "\n{}{}", pad(depth), stmt(s, depth));
+            }
+            out
+        }
         Expr::If(cond, then, otherwise) => {
             let mut out = format!("if {} {}", head(cond, depth), block(then, depth));
             if let Some(otherwise) = otherwise {

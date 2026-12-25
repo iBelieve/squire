@@ -751,6 +751,42 @@ static CODES: &[Code] = &[
         patterns: &[" has a lock and takes another"],
     },
     Code {
+        name: "defer",
+        title: "a defer where it cannot be",
+        explain: "defer { ... } runs that code as its function ends, however it does: at its end, by a return or\n\
+                  a ?, or because the task it runs in was stopped at an await. Only an error that ends the\n\
+                  program leaves it out. It goes directly in the function's block, before the code that it\n\
+                  cleans up after, and several run the last one first. It cannot leave the function itself,\n\
+                  and it can only use what the function still has whenever it ends.\n\n\
+                  fn save(folder: Folder, data: Bytes) -> Result<Nil, Str> {\n    \
+                  let draft = folder.draft()?\n    \
+                  defer { folder.clear_drafts() }\n    \
+                  await draft.write(data)?\n    \
+                  await draft.publish()\n\
+                  }",
+        patterns: &[
+            "a defer goes directly in",
+            "a defer goes before",
+            "a defer runs as its function ends",
+            "only a function has a defer",
+            " cannot have a defer: ",
+        ],
+    },
+    Code {
+        name: "time-limit",
+        title: "a time limit with no timer",
+        explain: "within(limit, work) stops the work once its time is over, so it needs something that waits that\n\
+                  long: the clock's timer, which a file asks for with a use line. When work is stopped, what its\n\
+                  defers do has a limit too, so a defer that waits needs the timer if anything stops work: first_of,\n\
+                  or a task that start gave.\n\n\
+                  use squire:clock/Timer\n\n\
+                  let page = await within(5_000_000_000, fn() { await get(url) })",
+        patterns: &[
+            "within waits for a time limit",
+            "this defer waits, and work can be stopped here",
+        ],
+    },
+    Code {
         name: "start",
         title: "a task started where it cannot be",
         explain: "start f(x) runs f(x) as a task beside the code that starts it, and gives a Task: keep that\n\

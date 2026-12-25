@@ -244,6 +244,15 @@ interface waiter {
   next: async func();
 }
 
+interface tickets {
+  /// Something of the host's, which says when it drops.
+  resource ticket {
+    constructor(n: u32);
+    /// Gives its number, `after` ticks later.
+    number: async func(after: u32) -> u32;
+  }
+}
+
 interface tasker {
   /// Runs tasks, which wait on `waiter` and yield to each other.
   both: async func(n: u32) -> u32;
@@ -299,4 +308,42 @@ world tasks {
   import console;
   import waiter;
   export tasker;
+}
+
+interface limiter {
+  /// Work that is done in time, and work that is not.
+  in-time: async func();
+  /// What the `defer`s of stopped work do, which can take so long.
+  cleanup: async func();
+  /// The same, in work that has a limit too.
+  cleanup-in-cleanup: async func();
+  /// Work that is finished before its cleanup, beside other work.
+  after-the-others: async func();
+  /// Work in the rounds of a loop.
+  rounds: async func();
+  /// A `defer` that waits its turn for a Lock.
+  locks: async func();
+  /// A limit in work that has one.
+  nested: async func();
+  /// Work that is finished even so.
+  finished: async func();
+  /// The first of several.
+  first: async func();
+  /// Stops work whose call to the host cannot be cancelled.
+  left: async func();
+  /// Starts work whose `defer` waits for `ticks` ticks twice.
+  begin: async func(name: string, ticks: u32);
+  /// Stops all of that.
+  stop-all: func();
+  stop-and-wait: async func();
+  fails: async func();
+}
+
+/// Time limits (`limits.sq`).
+world limits {
+  import console;
+  import waiter;
+  import tickets;
+  import squire:clock/timer@0.1.0;
+  export limiter;
 }

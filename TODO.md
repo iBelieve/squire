@@ -174,7 +174,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Implement traits for generic types that hold a resource, such as `Box<File>`.
 - Give a trait's method a resource for a type parameter of its own, such as the `U` of `trait Dup { fn dup<U>(self, x: U) -> U }`.
 - Let a library use WIT interfaces that the package using it allows.
-- Cancel a call to another component that is under way.
+- Stop the work that another component does for a call once its caller is stopped. The caller does not wait for it, but it carries on, for nobody: a request that `squire:net/Http` gave up on can have a socket for a while after its place is free.
 - Tell a component with `use every` when a provider comes or goes. It asks again with `providers()` for now, and the providers it can have are those of the graph.
 - Let `use every` have a provider in a closure, and two of one list in one call: each is a resource, so a closure cannot use `disks[0]`, and `copy(disks[0], disks[1])` is an error.
 - Let a component use an interface that hands out resources and serve it too. Squire cannot tell the two types of one name apart, so no component can stand between a file system and the programs that use it.
@@ -196,7 +196,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a Stream between components hold any type, not only bytes, and end with any error, not only a Str or none. Records and resources need a patch to Wasmtime.
 - Drop what a global held as soon as it gets a new value. Now a resource waits for the call that replaced it to end, so a call that never ends keeps them all. A field's old value drops at once. The REPL has to keep it until its input is done, to put it back if that fails.
 - Wait with giving a resource away to another component until nothing uses it. When one task passes on a handle that another uses in a call, the component model ends the program.
-- Give `until` a time limit, which takes a way to cancel a wait. Then use it in `components/http`, which looks for a free place every 10 ms for at most 100 ms.
 - Notice code that takes a second lock in a function it was passed as a value or gets from a field. The checker follows only calls it knows by name. Two tasks that do this can wait for each other forever.
 - Refuse a condition of `until` that changes something. Other tasks that wait do not hear of the change.
 - Wake only the tasks whose condition may have changed. Now each task in `until` or waiting for a `Lock` looks again after each turn of another task.
@@ -218,7 +217,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - TLS (`lib/x509`): ask whether a certificate was revoked. Nothing does now, so one that its owner reported as stolen counts until it expires.
 - Secrets: measure on a Raspberry Pi 4 whether `squire test --timing` misses something: Valgrind sees branches and addresses, but not an instruction that takes longer for some numbers. ARM promises that for multiplication only where the processor has a mode for it (DIT), and the Pi's Cortex-A72 has none.
 - Ciphers (`lib/crypto`): use the processor's own AES instructions. AES-GCM takes 20 to 40 ms for 1 MiB on a PC, four times as long as ChaCha20-Poly1305, and WebAssembly has no way to reach them.
-- TLS (`lib/x509`): check signatures in Squire. They have no secrets, but take RSA, P-384 and Ed25519, which are still in Rust (`components/egress/certificates`).
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
 - Tell programs that the machine is about to stop, and give them a short, fixed time to save. `shutdown` and `reboot` cut them off now.

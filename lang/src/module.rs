@@ -175,6 +175,9 @@ pub struct Descriptor {
     /// The full name of each optional import, by its Squire name
     /// (`entropy`).
     pub optional: Vec<(String, String)>,
+    /// The Squire name of the clock's timer, if it is an import that is not
+    /// optional: time limits wait with it.
+    pub timer: Option<String>,
     /// In a package file, the interfaces it defines: those whose WIT is
     /// generated from it.
     pub contracts: Vec<String>,
@@ -1008,6 +1011,13 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
         Ty::func(params, ret)
     }
 
+    /// Whether a call of the async import `func` is cancelled when the task
+    /// that waits for it stops: only the clock's timer is known to end at
+    /// once. The rest go on, for nobody.
+    pub fn can_cancel(&self, func: &Func) -> bool {
+        self.timer.is_some() && func.interface == self.timer
+    }
+
     /// The global name of the import `func` in the file: `wait_for`,
     /// `Counter.add`, or `Clock.now`, a function of an interface.
     pub fn import_name(&self, func: &Func) -> String {
@@ -1192,6 +1202,11 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
                 taken(&func.name)?;
             }
             _ = writeln!(out, "{} {{ {call} }}", self.signature(func));
+        }
+        // What the prelude waits with for its time limits.
+        if let Some(timer) = &self.timer {
+            let timer = type_name(timer);
+            _ = writeln!(out, "fn __wait(ns: Int) {{ await {timer}.wait_for(u64(ns)) }}");
         }
         self.stream_code(&mut out);
         Ok(out)

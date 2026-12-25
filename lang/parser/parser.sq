@@ -37,6 +37,8 @@
 //                                                     types, lets and vars; `fake` is a name
 //                                                     anywhere else)
 //          | "return" [expr] | "yield" expr | "break" | "continue"
+//          | "defer" block                            (directly in a function's block; `defer`
+//                                                     is a name anywhere else)
 //          | expr [("=" | "+=" | "-=" | "*=" | "/=") expr]
 // expr     = or;  or = and {"||" and};  and = cmp {"&&" cmp}
 // cmp      = range [("==" | "!=" | "===" | "!==" | "<" | "<=" | ">" | ">=") range | "is" pattern]
@@ -107,6 +109,7 @@ use @/tree/{Type, TypeBody, TypeDef, Used}
 use @/notes/FunctionNote
 use @/numbers/whole
 use @/start/started_call
+use @/defers/{leaves_cleanup, waits, with_defers}
 
 let COMPTIME_IN_METHOD = "only a function that is no method takes a comptime type parameter"
 
@@ -153,6 +156,8 @@ class Parser {
     var tokens: List<Token>,
     var at: Int,
     var nesting: Int,
+    /// The nesting of the function's own block, where a `defer` can be: -1 outside one.
+    var defers_in: Int,
     /// How deep operators, calls and the like nest what was just parsed: see
     /// MAX_CHAIN.
     var chained: Int,
@@ -207,7 +212,7 @@ class Parser {
 
 fn Parser.new(source: Str, own tokens: List<Token>, shared: Bool) -> Parser {
     Parser {
-        source, tokens, at: 0, nesting: 0, chained: 0, no_record: false, leaves_round: None, locals: [], tests: [], fakes: [],
+        source, tokens, at: 0, nesting: 0, defers_in: -1, chained: 0, no_record: false, leaves_round: None, locals: [], tests: [], fakes: [],
         in_ensures: false, not_old: (0, 0), wrongly_old: None, olds: [], own_fields: [], in_comptime: false, contracts: [], docs: [], documented: 0, interfaces: [],
         documents: false, contract_uses: [], tested: false, in_fake: false, mentions: [], prints: false, made: [], shared,
     }
@@ -1179,12 +1184,30 @@ fn Parser.stmt_kind(self) -> Result<StmtKind, SyntaxError> {
             self.at += 1
             Ok(.Continue)
         }
+        .Name("defer") if self.ahead(1) is .LBrace => self.defer_stmt(),
         .Name("test") => match self.ahead(1) {
             .Str(_) | .Interp(_) => self.test(),
             _ => self.expr_stmt(),
         },
         _ if self.at_refined() => Ok(.Type(self.refined()?)),
         _ => self.expr_stmt(),
+    }
+}
+
+/// `defer { ... }`, at the word.
+fn Parser.defer_stmt(self) -> Result<StmtKind, SyntaxError> {
+    let at = self.pos()
+    if self.nesting != self.defers_in {
+        return Err(self.wrong("a defer goes directly in a function's own block, as it runs when the function ends: put this code in a function of its own"))
+    }
+    self.at += 1
+    let cleanup = self.block()?
+    if waits(cleanup) {
+        self.waits_for_limit(at)
+    }
+    match leaves_cleanup(cleanup) {
+        Some(why) => Err(why),
+        None => Ok(.Expr(Expr.of(at, .Defer { body: [], cleanup }))),
     }
 }
 
@@ -1326,7 +1349,10 @@ fn Parser.test(self) -> Result<StmtKind, SyntaxError> {
     self.tests.push(name)
     self.at += 1
     let at = self.pos()
-    Ok(.Test { name, at, body: self.tested_block()? })
+    self.defers_in = self.nesting + 1
+    let body = with_defers(self.tested_block()?)?
+    self.defers_in = -1
+    Ok(.Test { name, at, body })
 }
 
 /// The block of a test or a fake.
@@ -2157,8 +2183,10 @@ fn Parser.text_from(self, first: Int) -> Str {
 /// A function's block, with what it `claims`.
 fn Parser.body(self, claims: Claims, params: List<Param>) -> Result<List<Stmt>, SyntaxError> {
     let at = self.pos()
-    var stmts = self.block_with(params.iter().map(fn(p) { p.name }).to_list())?
-    Ok(claims.around(stmts, at, end: self.tokens[self.at - 1].at.line))
+    let outer = replace(self.defers_in, self.nesting + 1)
+    let stmts = self.block_with(params.iter().map(fn(p) { p.name }).to_list())?
+    self.defers_in = outer
+    Ok(claims.around(with_defers(stmts)?, at, end: self.tokens[self.at - 1].at.line))
 }
 
 /// `trait NAME { fn ... }`, at `trait`.
@@ -2566,8 +2594,13 @@ fn Parser.postfix(self) -> Result<Expr, SyntaxError> {
             .LParen if self.in_ensures && is_old(expr) => self.old(expr.at)?,
             .LParen => {
                 self.at += 1
-                if let .Var(called) = expr.kind and called.text == "print" && !self.tested {
-                    self.prints = true
+                if let .Var(called) = expr.kind {
+                    if called.text == "print" && !self.tested {
+                        self.prints = true
+                    }
+                    if called.text == "within" {
+                        self.waits_for_limit(expr.at)
+                    }
                 }
                 // A call is where what it calls is: `f` in `f(x)`.
                 Expr.of(expr.at, .Call { callee: expr, args: self.args()? })
@@ -2616,6 +2649,14 @@ fn Parser.member(self, base: Expr) -> Result<ExprKind, SyntaxError> {
 fn Parser.mention(self, at: Pos, of: Str, name: Str) {
     self.mentions.push(Mention { at, of, name, tested: self.tested })
 }
+
+/// Note that the code at `at` may wait for a time limit, which takes the clock's timer.
+fn Parser.waits_for_limit(self, at: Pos) { self.mention(at, of: TIMER, name: LIMITS) }
+
+/// The interface that time limits take, and the name of a mention of it by code that only may
+/// need it: `lang/src/wit.rs` knows them.
+let TIMER = "Timer"
+let LIMITS = "limits"
 
 fn Parser.primary(self) -> Result<Expr, SyntaxError> {
     let at = self.pos()

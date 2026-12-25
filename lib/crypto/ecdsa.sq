@@ -1,0 +1,46 @@
+// ECDSA (FIPS 186-5): checking signatures. Nothing here is secret.
+use @/hex/unhex
+use @/hmac/Digest
+use @/modulus/{Modulus, Number}
+use @/p256/p256_combined
+use @/p384/p384_combined
+use der/{INTEGER, Reader, SEQUENCE, is_number}
+
+pub enum Curve { P256, P384 }
+
+// How many points a curve has, which is a prime. The numbers of a signature
+// count modulo this.
+const P256_COUNT = Modulus(unhex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"))
+const P384_COUNT = Modulus(unhex("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"))
+
+/// Whether `signature` is one of `message`, by the holder of the key `public`.
+/// The key is a point as SEC 1 has it, not compressed, and the signature is in
+/// DER.
+pub fn ecdsa_verify(curve: Curve, digest: Digest, public: Bytes, message: Bytes, signature: Bytes) -> Bool {
+    let count = if curve is .P256 { P256_COUNT } else { P384_COUNT }
+    let Some((r, s)) = numbers_in(signature, count) else { return false }
+    let hashed = digest.of(message)
+    let part = s.inverse()
+    let times = count.rest(hashed[0..min(hashed.len(), count.size())]).times(part).to_bytes()
+    let public_times = r.times(part).to_bytes()
+    let x = if curve is .P256 { p256_combined(times, public, public_times) } else { p384_combined(times, public, public_times) }
+    // The point at infinity is not right either: r is not 0.
+    x.map(fn(found) { count.rest(found).is_same(r) }) == Some(true)
+}
+
+/// The two numbers of a signature.
+fn numbers_in(signature: Bytes, count: Modulus) -> Option<(Number, Number)> {
+    let both = Reader(signature)
+    let numbers = Reader(both.take(SEQUENCE)?)
+    let r = number_in(numbers, count)?
+    let s = number_in(numbers, count)?
+    if both.is_done() && numbers.is_done() { Some((r, s)) } else { None }
+}
+
+/// The next number, which has to be from 1 to less than `count`.
+fn number_in(reader: Reader, count: Modulus) -> Option<Number> {
+    let data = reader.take(INTEGER)?
+    if !is_number(data) || data[0] >= 0x80 { return None }
+    let plain = if data[0] == 0 { data[1..data.len()] } else { data }
+    if plain.len() == 0 || plain.len() > count.size() { None } else { count.read(plain) }
+}
