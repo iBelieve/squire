@@ -7,6 +7,7 @@ use @/tree/{Expr, Function, Op, Pattern, Stmt, StmtKind, Type}
 use @/types/{INT, Ty}
 use @/lexer/Pos
 use @/places/last_value
+use @/start/STOPS_AT_ONCE
 use @/vars_given/GIVEN
 use @/patterns/always_fits
 
@@ -93,6 +94,9 @@ fn Checker.not_dropped(self, expr: Expr, ty: Ty) -> Result<Nil, Str> {
     if holds_nothing(known) || (known is .Var(_) && self.unknowns.can_be(known) == Some(.Anything)) {
         return Ok(nil)
     }
+    if expr.kind is .Start(_) {
+        return Err(STOPS_AT_ONCE)
+    }
     Err("the {self.shown(known)} {expr.described()} gives is not used: use it, or drop it on purpose with let _ = ...")
 }
 
@@ -156,6 +160,9 @@ fn Checker.type_of_let(self, name: Str, written: Option<Type>, value: Expr) -> R
 }
 
 fn Checker.let_one(self, name: Str, written: Option<Type>, value: Expr, is_var: Bool) -> Result<Nil, Str> {
+    if name == "_" && value.kind is .Start(_) {
+        return Err(STOPS_AT_ONCE)
+    }
     let ty = self.type_of_let(name, written, value)?
     if self.can_name_loan(name, value, ty, is_var)? {
         self.define(name, ty, .Let)?

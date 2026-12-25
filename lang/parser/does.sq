@@ -872,6 +872,11 @@ fn Walk.value(self, expr: Expr, kind: ExprKind, node: Int) -> Things {
         .Var(name) | .Argument(name) => self.named(name.means),
         .List(items) | .Tuple(items) => self.made(node, which: VALUE, self.exprs(items)),
         .Await(e) => self.expr(e),
+        .Start(call) => {
+            let _ = self.expr(call)
+            self.does(Why.new(expr.at, "starts a task"))
+            self.outside()
+        }
         .Not(e) | .Negative(e) => {
             let _ = self.expr(e)
             NOTHING

@@ -1,0 +1,209 @@
+// `start f(x)`: work that goes on beside the code that starts it, as a task of its own.
+//
+// The task can outlive that code, so it keeps what the call is passed: each argument is
+// worked out as the task starts, and moves into it, or is copied. The parser makes that
+// plain: `start f(x, 1)` is a call of `fn(own a) { await f(a, 1) }` with `x`, where `a` is a
+// name that no program can write.
+use @/changes/Input
+use @/checker/Checker
+use @/exprs/holds_iter
+use @/lexer/Pos
+use @/notes/FunctionNote
+use @/scope/method_parts
+use @/tree/{Arg, Expr, Function, Name, Param, Stmt}
+use @/types/Ty
+
+/// The name that code which starts a task uses, as it uses the globals that it names.
+pub let START = "(start)"
+
+pub let STOPS_AT_ONCE = "dropping a task stops it, so keep what start gives for as long as it should run: let task = start f(x)"
+
+// What the parser makes.
+
+/// How the names start of what a task keeps: none that a program can write.
+let KEPT = "(start "
+
+/// What a task keeps: its function's parameters, and what they are given.
+class Kept {
+    var params: List<Param>,
+    var args: List<Arg>,
+}
+
+/// `value`, or the parameter that is given it.
+fn Kept.keep(self, value: Expr) -> Expr {
+    if value.stays_written() {
+        return value
+    }
+    let name = "{KEPT}{self.params.len()})"
+    self.params.push(Param { name, ty: None, owned: true, default: None })
+    self.args.push(Arg { name: None, value })
+    Expr.of(value.at, .Var(Name.of(name)))
+}
+
+/// Whether it can be worked out in the task: it is the same then. It gets its type from what
+/// the call wants there.
+fn Expr.stays_written(self) -> Bool {
+    match self.kind {
+        .Nil | .Bool(_) | .Int(_) | .Float(_) | .Char(_) | .Str(_) | .Case(_) | .Fn(_) => true,
+        .Negative(inner) => inner.stays_written(),
+        .List(items) | .Tuple(items) => items.iter().all(fn(item) { item.stays_written() }),
+        _ => false,
+    }
+}
+
+/// Whether it names a type, whose function is called on it: `Clock` in `Clock.now()`.
+fn Expr.names_type(self) -> Bool { match self.kind { .Var(name) => char(name.text.byte_at(0)).is_ascii_uppercase(), _ => false } }
+
+/// The call that a task started at `at` makes, `call`, as one of a function with what the task
+/// keeps; None if it is no call.
+pub fn started_call(at: Pos, call: Expr) -> Option<Expr> {
+    let kept = Kept { params: [], args: [] }
+    let keep_all = fn(args: List<Arg>) { args.iter().map(fn(arg) { Arg { name: arg.name, value: kept.keep(arg.value) } }).to_list() }
+    let made = Expr.of(call.at, match call.kind {
+        .Call { callee, args } => {
+            let called = match callee.kind { .Var(_) => callee, .Case(_) => return None, _ => kept.keep(callee) }
+            .Call { callee: called, args: keep_all(args) }
+        }
+        .Method { base, name, args } => {
+            let on = if base.names_type() { base } else { kept.keep(base) }
+            .Method { base: on, name, args: keep_all(args) }
+        }
+        _ => return None,
+    })
+    let def = Function {
+        name: None,
+        receiver: None,
+        generics: [],
+        params: list(kept.params),
+        ret: None,
+        symmetric: [],
+        requires: [],
+        body: [Stmt { at: call.at, end: call.at.line, public: false, kind: .Expr(Expr.of(at, .Await(made))) }],
+        of_layout: false,
+        builtin: None,
+        note: FunctionNote.new(),
+        at,
+        start: 0,
+        end: 0,
+    }
+    Some(Expr.of(at, .Call { callee: Expr.of(at, .Fn(def)), args: list(kept.args) }))
+}
+
+// What the checker makes of it.
+
+/// The type of `start`, where `call` is what the parser made.
+pub fn Checker.start_type(self, call: Expr) -> Result<Ty, Str> {
+    let .Call { callee, args } = call.kind else { return Err("start takes a call") }
+    let .Fn(def) = callee.kind else { return Err("start takes a call") }
+    if let Some(name) = called_variable(def) {
+        if self.kind_of(name) is Some(.Var) {
+            return Err("{name} is a var, which can change before the task runs: start a let of what it holds, like let now = {name}")
+        }
+    }
+    self.use_global(START)
+    if self.top_never is Some(_) && !self.in_test && self.functions.len() == 0 {
+        return Err(STARTS_TOO_SOON)
+    }
+    self.starts.insert(self.at)
+    var params: List<Ty> = []
+    for arg in args {
+        let ty = self.expr(arg.value)?
+        let outer = replace(self.at, arg.value.at)
+        if holds_iter(self.unknowns.resolve_deep(ty)) {
+            return Err("a task goes on after the code that starts it, and an Iter ends with that: give it a list, like xs.to_list()")
+        }
+        self.consume(arg.value, ty)?
+        self.at = outer
+        params.push(ty)
+    }
+    let gives = self.unknowns.fresh()
+    let ty = self.signature(def, .Local)?
+    self.want(found: ty, expected: self.unknowns.fresh_fn(list(params), ret: gives), "the call")?
+    self.note_type(callee, ty)
+    self.note_function(def, ty)
+    if let Err(why) = self.function(def, ty) {
+        // No program has the names of what a task keeps.
+        return Err(if why.starts_with(KEPT) { "a task cannot give what is lent from something it was passed, which ends with the task" } else { why })
+    }
+    if let Some(lent) = take(self.last_lent) {
+        return Err("a task goes on after the code that starts it, so it cannot use {lent}, a list lent to the function around it: pass it a copy")
+    }
+    if holds_iter(self.unknowns.resolve_deep(gives)) {
+        return Err("a task cannot give an Iter: give a list, or a Stream")
+    }
+    self.note_type(call, gives)
+    Ok(.Named { name: "Task", args: [gives] })
+}
+
+/// The variable that the function `def`, which `started_call` made, calls.
+fn called_variable(def: Function) -> Option<Str> {
+    match def.body[0].kind {
+        .Expr(Expr { kind: .Await(Expr { kind: .Call { callee, .. }, .. }), .. }) => callee.variable(),
+        _ => None,
+    }
+}
+
+let STARTS_TOO_SOON = "a module's top-level code runs as its instance starts, and tasks run only while a call of an async export does: start this in a function that an export calls"
+
+/// Note which functions can start tasks, themselves or through others. A module's top-level code
+/// cannot.
+pub fn Checker.note_starts(self, input: Input) -> Result<Nil, Str> {
+    let reached = self.reach_starts()
+    for name in reached.iter() {
+        if let Some(global) = self.known.globals.get(name) {
+            global.starts = true
+        }
+    }
+    for stmt in input.program {
+        for name in stmt.kind.defined() {
+            if let (true, Some((key, "drop"))) = (reached.contains(name), method_parts(name)) {
+                self.at = stmt.at
+                return Err("{name} starts a task, and what drops a {key} may be code that no task can start in: start it before")
+            }
+        }
+    }
+    if self.top_never is None {
+        return Ok(nil)
+    }
+    for (i, stmt) in input.program.iter().enumerate() {
+        let used = match input.set_from.get(i) { Some(names) => names, None => continue }
+        if used.iter().any(fn(name) { reached.contains(name) }) {
+            self.at = stmt.at
+            return Err(STARTS_TOO_SOON)
+        }
+    }
+    Ok(nil)
+}
+
+/// All that uses `START`, itself or through others: functions, and impls by their tags.
+fn Checker.reach_starts(self) -> Set<Str> {
+    var users: Map<Str, List<Str>> = Map()
+    let note = fn(user: Str, used: Str) {
+        if !users.contains_key(used) {
+            users.insert(used, [])
+        }
+        users[used].push(user)
+    }
+    for (name, global) in self.known.globals.iter() {
+        for used in global.uses.iter() {
+            note(name, used)
+        }
+    }
+    for (tag, methods) in self.run_by_impls().iter() {
+        for method in methods {
+            note(tag, method)
+        }
+    }
+    var reached: Set<Str> = Set()
+    var left = [START]
+    while left.len() > 0 {
+        let name = left.pop()
+        for user in users.get(name).unwrap_or([]) {
+            if !reached.contains(user) {
+                reached.insert(user)
+                left.push(user)
+            }
+        }
+    }
+    reached
+}

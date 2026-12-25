@@ -185,6 +185,10 @@ pub enum Expr {
     /// `await f(x)`: the calls in it may suspend. The checker requires it
     /// exactly where they can; it changes nothing when the code runs.
     Await(Box<At<Expr>>),
+    /// `start f(x)`: run the call as a task of its own. The [`Expr::Call`]
+    /// inside calls a function literal that makes the call, with what that
+    /// keeps for it.
+    Start(Box<At<Expr>>),
     Binary(BinOp, Box<At<Expr>>, Box<At<Expr>>),
     And(Box<At<Expr>>, Box<At<Expr>>),
     Or(Box<At<Expr>>, Box<At<Expr>>),
@@ -1444,7 +1448,9 @@ pub fn walk_expr<'a>(expr: &'a At<Expr>, into_fns: bool, visit: &mut impl FnMut(
                 go(item, visit);
             }
         }
-        Expr::Unary(_, e) | Expr::Await(e) | Expr::Field(e, _) | Expr::Try(e) => go(e, visit),
+        Expr::Unary(_, e) | Expr::Await(e) | Expr::Start(e) | Expr::Field(e, _) | Expr::Try(e) => {
+            go(e, visit)
+        }
         Expr::Binary(_, a, b)
         | Expr::And(a, b)
         | Expr::Or(a, b)

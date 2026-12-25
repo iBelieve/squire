@@ -143,7 +143,7 @@ const WALK_WAS: u32 = 2;
 
 /// What a call was lent, and was made for it, both to give up after it.
 #[derive(Default, Clone)]
-struct Passed {
+pub(super) struct Passed {
     /// What is in use, in locals, that stays where it is.
     lent: Vec<(u32, Ty)>,
     /// What was made just to be lent.
@@ -988,7 +988,7 @@ impl FnGen {
 
     /// The values in the locals `lent` are used no more: drop what waited
     /// for that.
-    fn end_lends(&mut self, c: &mut Compiler, lent: &[(u32, Ty)]) -> Gen {
+    pub(super) fn end_lends(&mut self, c: &mut Compiler, lent: &[(u32, Ty)]) -> Gen {
         for (local, ty) in lent.iter().rev() {
             let unlend = helpers::in_use(c, "end use", ty)?;
             self.emit(I::LocalGet(*local));
@@ -1026,7 +1026,7 @@ impl FnGen {
 
     /// After a call: what it was lent is used no more, and what was made
     /// just for it drops. The call's value on the stack stays.
-    fn after(&mut self, c: &mut Compiler, passed: &Passed) -> Gen {
+    pub(super) fn after(&mut self, c: &mut Compiler, passed: &Passed) -> Gen {
         self.end_lends(c, &passed.lent)?;
         self.drop_all(c, &passed.temps, true)
     }
@@ -1372,7 +1372,7 @@ impl FnGen {
 
     /// Drop what the frames from `from` up own, the innermost first, as
     /// code leaving them does (`return`, `break`, `continue`, `?`).
-    fn unwind(&mut self, c: &mut Compiler, from: usize) -> Gen {
+    pub(super) fn unwind(&mut self, c: &mut Compiler, from: usize) -> Gen {
         let frames: Vec<(usize, Vec<(u32, Ty)>)> =
             self.frames.iter().cloned().enumerate().skip(from).rev().collect();
         for (at, owned) in frames {
@@ -2190,6 +2190,7 @@ impl FnGen {
         note(|| coverage::expr(e).into());
         match &e.node {
             Expr::Await(inner) => self.expr(c, inner)?,
+            Expr::Start(call) => self.start_work(c, call)?,
             Expr::Nil => self.emit(I::I32Const(0)),
             Expr::Bool(b) => self.emit(I::I32Const(i32::from(*b))),
             Expr::Int(n, width) => {
@@ -3048,7 +3049,7 @@ impl FnGen {
         let own = owns(&c.fns[name]);
         let passed = self.args(c, &all, &own)?;
         self.emit(I::Call(func));
-        self.site(c, e)?;
+        self.site(c, e, &passed)?;
         self.after(c, &passed)
     }
 
@@ -3285,7 +3286,7 @@ impl FnGen {
             field_index: 0,
         });
         self.emit(I::CallRef(func));
-        self.site(c, e)?;
+        self.site(c, e, &passed)?;
         self.after(c, &passed)
     }
 
@@ -3316,7 +3317,7 @@ impl FnGen {
         let args: Vec<&At<Expr>> = args.to_vec();
         let passed = self.args(c, &args, &owns)?;
         self.emit(I::Call(glue));
-        self.site(c, e)?;
+        self.site(c, e, &passed)?;
         self.after(c, &passed)
     }
 
@@ -4360,7 +4361,7 @@ impl FnGen {
         {
             self.note_builtin(c, name, args);
             self.emit(I::I32Const(0));
-            return self.site(c, e);
+            return self.site(c, e, &Passed::default());
         }
         self.note_builtin(c, name, args);
         // A message is made only for a check that fails.
@@ -4374,13 +4375,13 @@ impl FnGen {
             self.emit(I::Call(rt::func::fail_assert));
             self.close();
             self.emit(I::I32Const(0));
-            return self.site(c, e);
+            return self.site(c, e, &Passed::default());
         }
         // Built-ins are lent what they are given, but for the item push and insert take.
         let owns: Vec<bool> = (0..args.len()).map(|i| crate::builtins::owns(name, i)).collect();
         let passed = self.args(c, args, &owns)?;
         (builtin.compile)(self, c, &tys, &result)?;
-        self.site(c, e)?;
+        self.site(c, e, &passed)?;
         self.after(c, &passed)
     }
 
@@ -4389,7 +4390,12 @@ impl FnGen {
     /// rest. Returns what to give up once the call returns (with
     /// [`after`](Self::after)). What is taken or made for the call so far drops if a
     /// later argument leaves (with `?`, `return` or `break`).
-    fn args(&mut self, c: &mut Compiler, args: &[&At<Expr>], own: &[bool]) -> Result<Passed, String> {
+    pub(super) fn args(
+        &mut self,
+        c: &mut Compiler,
+        args: &[&At<Expr>],
+        own: &[bool],
+    ) -> Result<Passed, String> {
         let tys: Vec<Ty> = args.iter().map(|a| self.ty(a)).collect();
         let late: Vec<bool> = args.iter().map(|arg| changes_late(arg, args)).collect();
         if !tys.iter().any(|ty| c.checker.affine(ty)) && !late.contains(&true) {

@@ -995,7 +995,7 @@ fn Names.expr(self, expr: Expr) {
         }
         .Case(case) => self.case(case),
         .List(items) | .Tuple(items) => self.exprs(items),
-        .Not(value) | .Negative(value) | .Await(value) | .Try(value) | .Field { base: value, .. } => self.expr(value),
+        .Not(value) | .Negative(value) | .Await(value) | .Start(value) | .Try(value) | .Field { base: value, .. } => self.expr(value),
         .Binary { left, right, .. } | .Index { base: left, index: right } | .IfAll { all: left, otherwise: right } => {
             self.expr(left)
             self.expr(right)

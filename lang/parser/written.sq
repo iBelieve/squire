@@ -105,6 +105,7 @@ fn Checker.named_type(self, name: Str, args: List<Type>) -> Result<Ty, Str> {
         None if self.is_trait(name) =>
             return Err("{name} is a trait, not a type: take a type parameter that has it, like fn f<T: {name}>(x: T)"),
         None if name == "Writer" && self.in_prelude => Some(Ty.Writer),
+        None if name == "Started" && self.in_prelude => Some(Ty.Started),
         None => simple_type(name),
     }
     if let Some(ty) = plain {

@@ -1741,6 +1741,7 @@ fn write(c: &mut Compiler, ty: &Ty) -> Result<u32, String> {
             }
             Ty::Iter(..) => return Err("an Iter cannot print".into()),
             Ty::Writer => put(c, f, "Writer"),
+            Ty::Started => put(c, f, "Task"),
             Ty::Fn(..) => {
                 // Its text is in the closure.
                 let (closure, _) = c.fn_types(ty);
