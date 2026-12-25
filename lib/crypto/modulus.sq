@@ -1,0 +1,253 @@
+// Math modulo a large odd number, for numbers that are no secret, such as
+// public keys and signatures: the time it takes shows them.
+
+/// How many bits a part of a number has.
+const BITS = 28
+const PART = (1 << BITS) - 1
+
+/// How many parts are multiplied at a time. A number has a multiple of that,
+/// and as many more on top that are 0, which hold what a sum has over.
+const ROWS = 4
+
+/// An odd number to calculate modulo.
+pub record Modulus {
+    /// The lowest first.
+    parts: List<Int>
+    /// How many bits it has.
+    bits: Int
+    /// What makes the lowest part -1 when multiplied with it.
+    inverse: Int
+    /// The parts of 1, and of what makes a `Number` of a plain one.
+    one: List<Int>
+    to_number: List<Int>
+}
+    where one.len() == parts.len() && to_number.len() == parts.len() && parts.len() >= 2 * ROWS
+
+/// A number less than `modulus`, in as many parts. They stand for the number
+/// times 2^28 for each part but the top ones, as the product of two such is
+/// quick to bring back below the modulus (Montgomery's way).
+pub record Number {
+    parts: List<Int>
+    modulus: Modulus
+}
+    where parts.len() == modulus.parts.len()
+
+/// The number in `data`, the highest byte first, which is not 0.
+pub fn Modulus.new(data: Bytes) -> Modulus
+    requires data.len() > 0 && data[0] != 0 && data[data.len() - 1] & 1 == 1
+{
+    let bits = 8 * data.len() - (0..8).iter().find(fn(i) { data[0] >> (7 - i) != 0 }).expect("a bit")
+    let used = (bits + ROWS * BITS - 1) / (ROWS * BITS) * ROWS
+    let size = used + ROWS
+    let parts = parts_of(data, size)
+    // The lowest part times itself is 1 in the lowest 3 bits. Each step makes
+    // twice as many right.
+    let low = parts[0]
+    var inverse = low
+    for _ in 0..4 {
+        inverse = inverse * (2 - (low * inverse & PART)) & PART
+    }
+    let zero = [0].repeat(size)
+    let start = Modulus { parts, bits, inverse: -inverse & PART, one: zero, to_number: zero }
+    // From the highest power of 2 that is less.
+    var one = [0].repeat(size)
+    one[(bits - 1) / BITS] = 1 << (bits - 1) % BITS
+    var power = Number { parts: one, modulus: start }
+    for _ in 0..used * BITS - bits + 1 {
+        power = power.plus(power)
+    }
+    let known = Modulus { one: power.parts, ..start }
+    let first = Number { parts: power.parts, modulus: known }
+    var shift = bytes(4)
+    shift.set_be(0, u32(used * BITS))
+    Modulus { to_number: first.plus(first).power(shift).parts, ..known }
+}
+
+/// How many bytes it has.
+pub fn Modulus.size(self) -> Int { (self.bits + 7) / 8 }
+
+/// A small number.
+pub fn Modulus.small(self, number: Int) -> Number
+    requires number >= 0 && number <= PART
+{
+    self.of_plain(self.only(number))
+}
+
+/// The parts of `part` alone.
+fn Modulus.only(self, part: Int) -> List<Int>
+    ensures result.len() == self.parts.len()
+{
+    var parts = [0].repeat(self.parts.len())
+    parts[0] = part
+    parts
+}
+
+fn Modulus.of_plain(self, parts: List<Int>) -> Number
+    requires parts.len() == self.parts.len()
+{
+    Number { parts, modulus: self }.times(Number { parts: self.to_number, modulus: self })
+}
+
+/// The number in `data`, the highest byte first, if it is less than this one.
+pub fn Modulus.read(self, data: Bytes) -> Option<Number>
+    requires data.len() <= self.size()
+{
+    let parts = parts_of(data, self.parts.len())
+    if is_less(parts, than: self.parts) { Some(self.of_plain(parts)) } else { None }
+}
+
+/// What is left of the number in `data` when this one is taken from it as often
+/// as it can be.
+pub fn Modulus.rest(self, data: Bytes) -> Number
+    requires data.len() <= self.size()
+{
+    self.of_plain(parts_of(data, self.parts.len()))
+}
+
+/// The bytes of the number, the highest first, as many as the modulus has.
+pub fn Number.to_bytes(self) -> Bytes
+    ensures result.len() == self.modulus.size()
+{
+    let plain = self.times(Number { parts: self.modulus.only(1), modulus: self.modulus }).parts
+    let size = self.modulus.size()
+    var data = bytes(size)
+    for i in 0..size {
+        let (at, shift) = (8 * i / BITS, 8 * i % BITS)
+        let above = if at + 1 < plain.len() { plain[at + 1] << BITS } else { 0 }
+        data[size - 1 - i] = ((plain[at] | above) >> shift).low_u8()
+    }
+    data
+}
+
+/// The parts of the number in `data`, the highest byte first.
+fn parts_of(data: Bytes, count: Int) -> List<Int>
+    requires 8 * data.len() < BITS * count + 8
+    ensures result.len() == count
+{
+    var parts = [0].repeat(count)
+    for i in 0..data.len() {
+        let (at, shift) = (8 * i / BITS, 8 * i % BITS)
+        let bits = int(data[data.len() - 1 - i]) << shift
+        parts[at] |= bits & PART
+        if bits > PART { parts[at + 1] |= bits >> BITS }
+    }
+    parts
+}
+
+/// Whether the number with the parts `parts` is less than that with those of
+/// `than`.
+fn is_less(parts: List<Int>, than: List<Int>) -> Bool
+    requires parts.len() == than.len()
+{
+    for i in (0..parts.len()).rev() {
+        if parts[i] != than[i] { return parts[i] < than[i] }
+    }
+    false
+}
+
+pub fn Number.is_zero(self) -> Bool { self.parts.iter().all(fn(part) { part == 0 }) }
+
+/// Whether two numbers modulo the same are the same.
+pub fn Number.is_same(self, other: Number) -> Bool { self.parts == other.parts }
+
+pub fn Number.plus(self, other: Number) -> Number
+    requires self.parts.len() == other.parts.len()
+{
+    self.modulus.below(added(self.parts, times: 1, to: other.parts))
+}
+
+pub fn Number.less(self, other: Number) -> Number
+    requires self.parts.len() == other.parts.len()
+{
+    let modulus = self.modulus
+    let more = if is_less(parts: self.parts, than: other.parts) { added(modulus.parts, times: 1, to: self.parts) } else { self.parts }
+    Number { parts: added(other.parts, times: -1, to: more), modulus }
+}
+
+/// `parts` added to those of `to` as often as `times` says, 1 or -1. The sum is
+/// not negative.
+fn added(parts: List<Int>, times: Int, to: List<Int>) -> List<Int>
+    requires parts.len() == to.len()
+    ensures result.len() == parts.len()
+{
+    var sum = [0].repeat(parts.len())
+    var over = 0
+    for i in 0..parts.len() {
+        over = over.wrapping_add(to[i]).wrapping_add(times.wrapping_mul(parts[i]))
+        sum[i] = over & PART
+        over = over >> BITS
+    }
+    sum
+}
+
+/// The number with the parts `parts`, which is less than twice this one, less
+/// this one if it is in there.
+fn Modulus.below(self, parts: List<Int>) -> Number
+    requires parts.len() == self.parts.len()
+{
+    Number { parts: if is_less(parts, than: self.parts) { parts } else { added(self.parts, times: -1, to: parts) }, modulus: self }
+}
+
+pub fn Number.times(self, by: Number) -> Number
+    requires self.parts.len() == by.parts.len()
+{
+    let mine = self.parts
+    let theirs = by.parts
+    let modulus = self.modulus.parts
+    let inverse = self.modulus.inverse
+    let (t0, t1, t2, t3) = (theirs[0], theirs[1], theirs[2], theirs[3])
+    let (m0, m1, m2, m3) = (modulus[0], modulus[1], modulus[2], modulus[3])
+    var sum = [0].repeat(mine.len())
+    for i in 0..mine.len() / ROWS - 1 {
+        // Add the products of four parts, and the modulus as often as makes the
+        // lowest four parts of the sum 0 (`n0` to `n3`). Those then go. No sum
+        // of a column has more than 60 bits.
+        let (a0, a1, a2, a3) = (mine[ROWS * i], mine[ROWS * i + 1], mine[ROWS * i + 2], mine[ROWS * i + 3])
+        let c0 = sum[0].wrapping_add(a0.wrapping_mul(t0))
+        let n0 = (c0 & PART).wrapping_mul(inverse) & PART
+        let c1 = (c0.wrapping_add(n0.wrapping_mul(m0)) >> BITS).wrapping_add(sum[1]).wrapping_add(a0.wrapping_mul(t1)).wrapping_add(a1.wrapping_mul(t0)).wrapping_add(n0.wrapping_mul(m1))
+        let n1 = (c1 & PART).wrapping_mul(inverse) & PART
+        let c2 = (c1.wrapping_add(n1.wrapping_mul(m0)) >> BITS).wrapping_add(sum[2]).wrapping_add(a0.wrapping_mul(t2)).wrapping_add(a1.wrapping_mul(t1)).wrapping_add(a2.wrapping_mul(t0)).wrapping_add(n0.wrapping_mul(m2)).wrapping_add(n1.wrapping_mul(m1))
+        let n2 = (c2 & PART).wrapping_mul(inverse) & PART
+        let c3 = (c2.wrapping_add(n2.wrapping_mul(m0)) >> BITS).wrapping_add(sum[3]).wrapping_add(a0.wrapping_mul(t3)).wrapping_add(a1.wrapping_mul(t2)).wrapping_add(a2.wrapping_mul(t1)).wrapping_add(a3.wrapping_mul(t0)).wrapping_add(n0.wrapping_mul(m3)).wrapping_add(n1.wrapping_mul(m2)).wrapping_add(n2.wrapping_mul(m1))
+        let n3 = (c3 & PART).wrapping_mul(inverse) & PART
+        var over = c3.wrapping_add(n3.wrapping_mul(m0)) >> BITS
+        // The last parts of both that were read.
+        var t_1 = t3; var t_2 = t2; var t_3 = t1
+        var m_1 = m3; var m_2 = m2; var m_3 = m1
+        for j in ROWS..mine.len() {
+            let t = theirs[j]
+            let m = modulus[j]
+            over = over.wrapping_add(sum[j])
+                .wrapping_add(a0.wrapping_mul(t)).wrapping_add(a1.wrapping_mul(t_1)).wrapping_add(a2.wrapping_mul(t_2)).wrapping_add(a3.wrapping_mul(t_3))
+                .wrapping_add(n0.wrapping_mul(m)).wrapping_add(n1.wrapping_mul(m_1)).wrapping_add(n2.wrapping_mul(m_2)).wrapping_add(n3.wrapping_mul(m_3))
+            sum[j - ROWS] = over & PART
+            over = over >> BITS
+            t_3 = t_2; t_2 = t_1; t_1 = t
+            m_3 = m_2; m_2 = m_1; m_1 = m
+        }
+        // The top parts are 0, but for the lowest of them.
+        sum[mine.len() - ROWS] = over
+    }
+    self.modulus.below(sum)
+}
+
+/// The number to the power in `power`, the highest byte first.
+pub fn Number.power(self, power: Bytes) -> Number {
+    var made = Number { parts: self.modulus.one, modulus: self.modulus }
+    var is_one = true
+    for i in 0..8 * power.len() {
+        if !is_one { made = made.times(made) }
+        if power[i / 8] >> (7 - i % 8) & 1 == 1 {
+            made = if is_one { self } else { made.times(self) }
+            is_one = false
+        }
+    }
+    made
+}
+
+/// 1 divided by the number, if the modulus is a prime: it to the power of the
+/// prime less 2.
+pub fn Number.inverse(self) -> Number {
+    self.power(self.modulus.small(0).less(self.modulus.small(2)).to_bytes())
+}

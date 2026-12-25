@@ -90,6 +90,11 @@ fn hmac() {
         include_str!("../vectors/hmac-sha384.txt"),
         is_right,
     );
+    check(
+        "hmac-sha512",
+        include_str!("../vectors/hmac-sha512.txt"),
+        is_right,
+    );
 }
 
 /// The fields are the secret, the salt, what it is for, and what is made.
@@ -106,6 +111,62 @@ fn hkdf() {
         include_str!("../vectors/hkdf-sha384.txt"),
         is_right,
     );
+    check(
+        "hkdf-sha512",
+        include_str!("../vectors/hkdf-sha512.txt"),
+        is_right,
+    );
+}
+
+/// The vectors of signatures made as `name` says. The key of one is `=` in its
+/// file if it is that of the line before.
+fn signatures(name: &str) -> String {
+    let file = format!("{}/vectors/{name}.txt", env!("CARGO_MANIFEST_DIR"));
+    let mut key = String::new();
+    let mut lines = String::new();
+    for line in std::fs::read_to_string(file).unwrap().lines() {
+        let parts: Vec<&str> = line.splitn(4, ' ').collect();
+        if parts[2] != "=" {
+            key = parts[2].to_string();
+        }
+        lines += &format!("{} {} {key} {}\n", parts[0], parts[1], parts[3]);
+    }
+    lines
+}
+
+/// The fields are the key, the message and the signature. The `acceptable`
+/// ones are not encoded as they should be.
+fn check_signatures(name: &str) {
+    check(name, &signatures(name), |verdict, _, answer| {
+        answer == (verdict == "valid").to_string()
+    });
+}
+
+#[test]
+fn ecdsa() {
+    check_signatures("ecdsa-p256-sha256");
+    check_signatures("ecdsa-p384-sha384");
+}
+
+#[test]
+fn rsa() {
+    check_signatures("rsa-pkcs1-sha256");
+    check_signatures("rsa-pkcs1-sha384");
+    check_signatures("rsa-pkcs1-sha512");
+    check_signatures("rsa-pss-sha256");
+    check_signatures("rsa-pss-sha384");
+    check_signatures("rsa-pss-sha512");
+}
+
+/// The shortest of 10 runs with `args`, in milliseconds.
+fn best_time(args: &[&str]) -> f64 {
+    let mut program = Program::start();
+    let mut time = || {
+        let start = std::time::Instant::now();
+        program.run(args);
+        start.elapsed().as_secs_f64() * 1e3
+    };
+    (0..10).map(|_| time()).fold(f64::INFINITY, f64::min)
 }
 
 /// `cargo test --release -p squire-crypto-tests -- --ignored --nocapture`
@@ -118,13 +179,23 @@ fn speed() {
         ("x25519", "ms for 64 public keys and shared secrets"),
         ("p256", "ms for 64 public keys and shared secrets"),
     ] {
-        let mut program = Program::start();
-        let mut time = || {
-            let start = std::time::Instant::now();
-            program.run(&["speed", name, "64"]);
-            start.elapsed().as_secs_f64() * 1e3
-        };
-        let best = (0..10).map(|_| time()).fold(f64::INFINITY, f64::min);
-        println!("{name}: {best:.2} {what}");
+        println!("{name}: {:.2} {what}", best_time(&["speed", name, "64"]));
+    }
+    for name in [
+        "ecdsa-p256-sha256",
+        "ecdsa-p384-sha384",
+        "rsa-pkcs1-sha256",
+        "rsa-pss-sha512",
+    ] {
+        let lines = signatures(name);
+        let fields = |line: &'_ str| line.splitn(3, ' ').nth(2).unwrap().to_string();
+        let case = lines
+            .lines()
+            .find(|line| line.contains(" valid "))
+            .map(fields)
+            .unwrap();
+        let mut args = vec![name];
+        args.extend([case.as_str(); 64]);
+        println!("{name}: {:.2} ms for 64 signatures", best_time(&args));
     }
 }
