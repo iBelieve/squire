@@ -551,6 +551,10 @@ static CODES: &[Code] = &[
             "is a number known as the program is built here",
             "inside a comptime for is not of a loop",
             "so its calls here were checked as",
+            "is comptime, so each call of",
+            "is comptime, so it is a number",
+            "is comptime, and only a function at the top level",
+            "has a copy for each set of comptime values",
         ],
     },
     Code {
@@ -981,6 +985,7 @@ static CODES: &[Code] = &[
             "would go, its trait no longer having it",
             "would go, its type no longer giving it",
             "would change the Bytes it is given",
+            "would have another value, but",
         ],
     },
     Code {

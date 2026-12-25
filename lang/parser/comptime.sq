@@ -7,6 +7,7 @@
 // compiler sees only its copies.
 use @/changes/Input
 use @/checker/Checker
+use @/const_patterns/value_of
 use @/lexer/Pos
 use @/notes/{Filled, FunctionNote, Note}
 use @/tree/{Arg, Arm, CaseName, Claim, Expr, ExprKind, FieldPattern, FieldValue, Function, Generic, Integer, Maker, Name, Needed, Op, Param, Part, Pattern, Stmt, StmtKind, Type}
@@ -100,27 +101,39 @@ fn Checker.not_comptime_now(self, kind: StmtKind) {
 /// calls a copy, once what its types are is known.
 pub fn Checker.note_comptime_call(self, name: Name, note: Note, args: List<Arg>, at: Pos) {
     if !self.is_trial && self.local(name.means) is None && self.comptime.fns.contains_key(name.means) {
-        self.comptime.calls.push(ComptimeCall { of: name.means, name, note, given: self.given_here(note, args), at })
+        self.comptime.calls.push(ComptimeCall { of: name.means, name, note, given: self.given_here(name.means, note, args), at })
     }
 }
 
-/// What each argument of a call is, in the order of the parameters, if it is known as the
-/// program is built: worked out here, where the call's locals are known. A default is the
-/// function's, so no local of the call's is in it.
-fn Checker.given_here(self, note: Note, args: List<Arg>) -> List<Option<Fixed>> {
-    var all = args.iter().map(fn(a) { self.fixed_of(a.value, values: Map(), depth: 0, is_local: fn(n) { self.local(n) is Some(_) }) }).to_list()
+/// What each argument of a call of `of` is, in the order of the parameters, if it is known
+/// as the program is built: worked out here, where the call's locals are known, in the
+/// parameter's type. A default is the function's, so no local of the call's is in it.
+fn Checker.given_here(self, of: Str, note: Note, args: List<Arg>) -> List<Option<Fixed>> {
+    var all: List<(Expr, Bool)> = args.iter().map(fn(a) { (a.value, true) }).to_list()
     if let Some(filled) = note.filled {
         for (place, value) in filled.defaults {
-            all.insert(place, self.fixed_of(value, values: Map(), depth: 0, is_local: fn(_n) { false }))
+            all.insert(place, (value, false))
         }
     }
-    all
+    let params = match self.comptime.fns.get(of) { Some((def, _)) => def.params, None => [] }
+    var given: List<Option<Fixed>> = []
+    for (i, (value, of_call)) in all.iter().enumerate() {
+        let width = match params.get(i) { Some(Param { ty: Some(.Named { name, .. }), .. }) => width_named(name.means), _ => None }
+        given.push(self.fixed_of(value, values: Map(), depth: 0, is_local: fn(n) { of_call && self.local(n) is Some(_) }, width))
+    }
+    given
 }
 
 /// Note the value of the statement, if it is a `const`: a comptime parameter can be given it.
 pub fn Checker.note_const_value(self, stmt: Stmt) {
     if let (true, .Let { name, value, .. }) = (stmt.comptime, stmt.kind) {
         self.comptime.consts.insert(name.means, value)
+        return
+    }
+    // At the prompt, a name that was a const's and is defined again as something else.
+    for name in stmt.kind.defined() {
+        let _ = self.consts.remove(name)
+        let _ = self.comptime.consts.remove(name)
     }
 }
 
@@ -161,7 +174,9 @@ pub fn Checker.copy_for(self, call: ComptimeCall) -> Result<(Str, Option<Copy>),
     if let Some(made) = self.comptime.made.get(key) {
         return Ok((made, None))
     }
-    if self.comptime.counts.get(call.of).unwrap_or(0) >= MOST_COPIES {
+    // Copies for new types end, as types are only so deep; copies for new values need not.
+    let counted = "{call.of} for {comptime.iter().map(fn(ty) { ty.shown() }).to_list().join(", ")}"
+    if self.comptime.counts.get(counted).unwrap_or(0) >= MOST_COPIES {
         return Err("{call.of} has a copy for each set of comptime values it is called with, and it would have more than {MOST_COPIES}: does it call itself with a new value each time? Every branch of a copy is checked, so use a comptime for instead")
     }
     let name = self.copy_name(call.of, comptime, given)
@@ -177,7 +192,7 @@ pub fn Checker.copy_for(self, call: ComptimeCall) -> Result<(Str, Option<Copy>),
     self.comptime.made.insert(key, name)
     self.comptime.origins.push(place)
     self.comptime.copies.push(name)
-    self.comptime.counts.insert(call.of, self.comptime.counts.get(call.of).unwrap_or(0) + 1)
+    self.comptime.counts.insert(counted, self.comptime.counts.get(counted).unwrap_or(0) + 1)
     let stmt = Stmt { kind: .Fn(copy), public: false, comptime: false, ..origin }
     Ok((name, Some(Copy { stmt, fieldless: copier.fieldless })))
 }
@@ -308,89 +323,161 @@ fn Checker.given(self, of: Str, param: Param, given: Option<Fixed>) -> Result<Gi
 }
 
 /// The value of `expr`, if it is known as the program is built: a literal, a const, one of
-/// `values`, or what operators make of those. A name that `is_local` is not a const's.
-pub fn Checker.fixed_of(self, expr: Expr, values: Map<Str, Given>, depth: Int, is_local: sync fn(Str) -> Bool) -> Option<Fixed> {
+/// `values`, or what operators make of those. A name that `is_local` is not a const's. A
+/// number is worked out in its type, as the program would: `width` if the code gives it no
+/// other (`Int` if neither does).
+pub fn Checker.fixed_of(self, expr: Expr, values: Map<Str, Given>, depth: Int, is_local: sync fn(Str) -> Bool, width: Option<Width> = None) -> Option<Fixed> {
+    Some(self.typed_of(expr, values, depth, is_local, width)?.value)
+}
+
+/// [`fixed_of`], with the number's type, if the code gives it one.
+fn Checker.typed_of(self, expr: Expr, values: Map<Str, Given>, depth: Int, is_local: sync fn(Str) -> Bool, width: Option<Width>) -> Option<Given> {
     if depth > 20 {
         return None
     }
-    let deeper = fn(e: Expr) { self.fixed_of(e, values, depth: depth + 1, is_local) }
+    let deeper = fn(e: Expr, wanted: Option<Width>) { self.typed_of(e, values, depth: depth + 1, is_local, width: wanted) }
     match expr.kind {
         .Var(name) | .Argument(name) => match values.get(name.text) {
-            Some(given) => Some(given.value),
+            Some(given) => Some(given),
             None if is_local(name.text) => None,
-            None => self.fixed_of(self.comptime.consts.get(name.means)?, values: Map(), depth: depth + 1, is_local: fn(_n) { false }),
+            None => self.const_typed(name, depth, width),
         },
-        .Negative(inner) => negative(deeper(inner)?),
-        .Not(inner) => not(deeper(inner)?),
-        .Binary { op, left, right } => worked(op, left: deeper(left)?, right: deeper(right)?),
-        .Call { callee, args } if args.len() == 1 && is_converter(callee) => deeper(args[0].value),
-        .Block(body) if body.len() == 1 => match body[0].kind { .Expr(only) => deeper(only), _ => None },
-        .Bool(b) => Some(.Bool(b)),
-        kind => kind.literal(),
+        .Negative(inner) => negative(deeper(inner, width)?),
+        .Not(inner) => not(deeper(inner, width)?),
+        .Binary { op, left, right } => binary(op, (left, right), width, deeper),
+        .Call { callee, args } if args.len() == 1 => converted(callee, deeper(args[0].value, None)?),
+        .Block(body) if body.len() == 1 => match body[0].kind { .Expr(only) => deeper(only, width), _ => None },
+        .Bool(b) => Some(Given { value: .Bool(b), width: None }),
+        kind => Some(Given { value: kind.literal()?, width }),
     }
 }
 
-/// `-value`, if it is a number.
-fn negative(value: Fixed) -> Option<Fixed> {
-    match value {
-        .Float(x) => Some(.Float(-x)),
-        .Int(n) => Some(.Int(n.negated())),
+/// The value of the const `name`, if it is known as the program is built.
+fn Checker.const_typed(self, name: Name, depth: Int, width: Option<Width>) -> Option<Given> {
+    if !self.consts.contains(name.means) {
+        return None
+    }
+    // At the prompt, a new value for the const would not reach the copy made for this one.
+    self.use_global(value_of(name.means))
+    self.typed_of(self.comptime.consts.get(name.means)?, values: Map(), depth: depth + 1, is_local: fn(_n) { false }, width)
+}
+
+/// `left op right`, if both are known: each worked out by `deeper` in the type it wants.
+fn binary(op: Op, sides: (Expr, Expr), width: Option<Width>, deeper: sync fn(Expr, Option<Width>) -> Option<Given>) -> Option<Given> {
+    let (left, right) = sides
+    let shift = op is .ShiftLeft | .ShiftRight
+    let first = deeper(left, width)?
+    let second = deeper(right, if shift { None } else { either(first: first.width, then: width) })?
+    // A literal on the left has the type of the number on the right.
+    let typed = if first.width is None && !shift && second.width is Some(_) { deeper(left, second.width)? } else { first }
+    worked(op, left: typed, right: second)
+}
+
+/// `first`, or `then` if it is None.
+fn either(first: Option<Width>, then: Option<Width>) -> Option<Width> { if first is Some(_) { first } else { then } }
+
+/// `-value`, if it is a number that its type holds.
+fn negative(given: Given) -> Option<Given> {
+    match given.value {
+        .Float(x) => Some(Given { value: .Float(-x), width: None }),
+        .Int(n) => typed(n.negated(), width: given.width.unwrap_or(.S64)),
         _ => None,
     }
 }
 
 /// `!value`, if it is a Bool.
-fn not(value: Fixed) -> Option<Fixed> { if let .Bool(b) = value { Some(.Bool(!b)) } else { None } }
-
-/// Whether the code is the name of a built-in function that makes a number of a type: `u32`.
-fn is_converter(callee: Expr) -> Bool {
-    let .Var(f) = callee.kind else { return false }
-    WIDTHS.iter().any(fn(w) { converter(w) == f.means })
+fn not(given: Given) -> Option<Given> {
+    if let .Bool(b) = given.value { Some(Given { value: .Bool(!b), width: None }) } else { None }
 }
 
-/// `left op right`, if both are small enough numbers, Bools, or values to compare.
-fn worked(op: Op, left: Fixed, right: Fixed) -> Option<Fixed> {
-    match (left, right) {
-        (.Int(a), .Int(b)) => worked_out(op, a: small(a)?, b: small(b)?),
-        (.Float(a), .Float(b)) => floats(op, a, b),
-        (.Bool(a), .Bool(b)) if op == .And => Some(.Bool(a && b)),
-        (.Bool(a), .Bool(b)) if op == .Or => Some(.Bool(a || b)),
-        _ if op == .Equal => Some(.Bool(left == right)),
-        _ if op == .NotEqual => Some(.Bool(left != right)),
+/// The number, as one of the type `width`, if it holds it.
+fn typed(n: Integer, width: Width) -> Option<Given> {
+    if width.fits(n) { Some(Given { value: .Int(n), width: Some(width) }) } else { None }
+}
+
+/// What `callee(given)` makes, if `callee` makes a number of a type that holds `given`.
+fn converted(callee: Expr, given: Given) -> Option<Given> {
+    let .Var(f) = callee.kind else { return None }
+    let width = WIDTHS.iter().find(fn(w) { converter(w) == f.means })?
+    match given.value {
+        .Int(n) => typed(n, width),
+        .Char(c) => typed(Integer { negative: false, size: u64(c) }, width),
         _ => None,
     }
 }
 
-/// The number, if it is no larger than 2^31: a sum or a product of two of them fits an Int.
-fn small(n: Integer) -> Option<Int> {
-    if n.size > 0x8000_0000 {
+/// `left op right`, as the program would work it out: numbers in their type, Bools, or
+/// values to compare.
+fn worked(op: Op, left: Given, right: Given) -> Option<Given> {
+    let truth = fn(b: Bool) { Some(Given { value: .Bool(b), width: None }) }
+    match (left.value, right.value) {
+        (.Int(a), .Int(b)) => integers(op, left.width.unwrap_or(.S64), a, b),
+        (.Float(a), .Float(b)) => Some(Given { value: floats(op, a, b)?, width: None }),
+        (.Bool(a), .Bool(b)) if op == .And => truth(a && b),
+        (.Bool(a), .Bool(b)) if op == .Or => truth(a || b),
+        _ if op == .Equal => truth(left.value == right.value),
+        _ if op == .NotEqual => truth(left.value != right.value),
+        _ => None,
+    }
+}
+
+/// The number, if it is no larger than 2^32: what two of them make fits an Int.
+fn exact(n: Integer) -> Option<Int> {
+    if n.size > 0x1_0000_0000 {
         return None
     }
     let size = int(n.size)
     Some(if n.negative { -size } else { size })
 }
 
-fn worked_out(op: Op, a: Int, b: Int) -> Option<Fixed> {
-    let number = fn(n: Int) { Some(Fixed.Int(whole(n))) }
+/// `a op b`, of numbers of the type `width` (but for how far a shift goes), as the program
+/// works it out: a result the type cannot hold fails there, so it is not known here; a shift
+/// drops the bits that go past the type's.
+fn integers(op: Op, width: Width, a: Integer, b: Integer) -> Option<Given> {
+    let shift = op is .ShiftLeft | .ShiftRight
+    if !width.fits(a) || (!shift && !width.fits(b)) {
+        return None
+    }
+    let (x, y) = (exact(a)?, exact(b)?)
+    let number = fn(n: Int) { typed(whole(n), width) }
+    let bits = fn(n: Int) { typed(of_bits(n, width), width) }
+    let truth = fn(t: Bool) { Some(Given { value: .Bool(t), width: None }) }
+    let small = x >= -0x8000_0000 && x <= 0x8000_0000 && y >= -0x8000_0000 && y <= 0x8000_0000
     match op {
-        .Add => number(a + b),
-        .Sub => number(a - b),
-        .Mul => number(a * b),
-        .Div if b != 0 => number(a / b),
-        .Rem if b != 0 => number(a % b),
-        .BitAnd => number(a & b),
-        .BitOr => number(a | b),
-        .BitXor => number(a ^ b),
-        .ShiftLeft if b >= 0 && b < 31 => number(a << b),
-        .ShiftRight if b >= 0 && b < 63 => number(a >> b),
-        .Equal => Some(.Bool(a == b)),
-        .NotEqual => Some(.Bool(a != b)),
-        .Less => Some(.Bool(a < b)),
-        .LessOrEqual => Some(.Bool(a <= b)),
-        .Greater => Some(.Bool(a > b)),
-        .GreaterOrEqual => Some(.Bool(a >= b)),
+        .Add => number(x + y),
+        .Sub => number(x - y),
+        .Mul if small => number(x * y),
+        .Div if y != 0 => number(x / y),
+        .Rem if y != 0 => number(x % y),
+        .BitAnd => bits(x & y),
+        .BitOr => bits(x | y),
+        .BitXor => bits(x ^ y),
+        .ShiftLeft if y >= 0 && y < width.bits() && width.bits() <= 32 => bits(in_bits(x, width) << y),
+        // Of a 64-bit number, only what an Int holds without dropping bits.
+        .ShiftLeft if y >= 0 && y < 31 && small => number(x << y),
+        .ShiftRight if y >= 0 && y < width.bits() && width.signed() => number(x >> y),
+        .ShiftRight if y >= 0 && y < width.bits() => number(in_bits(x, width) >> y),
+        .Equal => truth(x == y),
+        .NotEqual => truth(x != y),
+        .Less => truth(x < y),
+        .LessOrEqual => truth(x <= y),
+        .Greater => truth(x > y),
+        .GreaterOrEqual => truth(x >= y),
         _ => None,
     }
+}
+
+/// The bits of `n` that a number of the type `width` has, as a number with no sign. (An Int
+/// has them all.)
+fn in_bits(n: Int, width: Width) -> Int {
+    if width.bits() >= 64 { n } else { n & ((1 << width.bits()) - 1) }
+}
+
+/// The number of the type `width` whose bits are the low bits of `n`.
+fn of_bits(n: Int, width: Width) -> Integer {
+    let low = in_bits(n, width)
+    let size = width.bits()
+    if size < 64 && width.signed() && low >= 1 << (size - 1) { whole(low - (1 << size)) } else { whole(low) }
 }
 
 /// `a op b`, of two Floats: as the program would work it out.
@@ -821,14 +908,14 @@ fn Copier.unrolled(self, at: Pos, name: Str, items: Expr, body: List<Stmt>) -> E
 /// The most rounds that a `comptime for` over numbers can have.
 let MOST_ROUNDS = 1024
 
-/// The most copies of one function: one that calls itself with another value each time
-/// would have no end of them.
+/// The most copies of one function for one set of types: one that calls itself with another
+/// value each time would have no end of them.
 let MOST_COPIES = 64
 
 /// `comptime for name in start..end { body }`: the body once for each number, in a block of
 /// its own.
 fn Copier.counted(self, at: Pos, name: Str, bounds: (Expr, Expr), body: List<Stmt>) -> ExprKind {
-    let known = fn(e: Expr) { match self.checker.fixed_of(e, values: self.values, depth: 0, is_local: fn(n) { self.is_local(n) }) { Some(.Int(n)) => small(n), _ => None } }
+    let known = fn(e: Expr) { match self.checker.fixed_of(e, values: self.values, depth: 0, is_local: fn(n) { self.is_local(n) }) { Some(.Int(n)) => exact(n), _ => None } }
     let (Some(start), Some(end)) = (known(bounds.0), known(bounds.1)) else {
         return self.fail(at, "a comptime for goes over numbers known as the program is built: literals, consts and comptime parameters, and sums of those")
     }
@@ -887,33 +974,49 @@ test "numbers are worked out as the program is built" {
     let n = fn(k: Int) { Some(Fixed.Int(whole(k))) }
     let yes = Some(Fixed.Bool(true))
     let no = Some(Fixed.Bool(false))
+    let plain = fn(k: Int) { Given { value: .Int(whole(k)), width: None } }
+    let of = fn(given: Option<Given>) { given.map(fn(g) { g.value }) }
     let cases = [
         (Op.Add, 7, 2, n(9)), (Op.Sub, 7, 2, n(5)), (Op.Mul, 7, 2, n(14)), (Op.Div, 7, 2, n(3)), (Op.Div, 7, 0, None),
         (Op.Rem, 7, 2, n(1)), (Op.Rem, 7, 0, None), (Op.BitAnd, 6, 3, n(2)), (Op.BitOr, 6, 3, n(7)), (Op.BitXor, 6, 3, n(5)),
         (Op.ShiftLeft, 1, 4, n(16)), (Op.ShiftLeft, 1, 31, None), (Op.ShiftLeft, 1, -1, None),
-        (Op.ShiftRight, 64, 2, n(16)), (Op.ShiftRight, 64, 63, None), (Op.ShiftRight, 64, -1, None),
+        (Op.ShiftRight, 64, 2, n(16)), (Op.ShiftRight, -64, 2, n(-16)), (Op.ShiftRight, 64, 64, None), (Op.ShiftRight, 64, -1, None),
         (Op.Equal, 1, 1, yes), (Op.NotEqual, 1, 1, no), (Op.Less, 1, 2, yes), (Op.LessOrEqual, 2, 1, no),
-        (Op.Greater, 2, 1, yes), (Op.GreaterOrEqual, 1, 2, no), (Op.To, 1, 2, None),
+        (Op.Greater, 2, 1, yes), (Op.GreaterOrEqual, 1, 2, no), (Op.To, 1, 2, None), (Op.Mul, 0x1_0000_0000, 2, None),
     ]
     for (op, a, b, want) in cases {
-        assert_eq(worked_out(op, a, b), want)
+        assert_eq(of(worked(op, left: plain(a), right: plain(b))), want)
     }
-    let big = Fixed.Int(Integer { negative: false, size: 0x1_0000_0000 })
-    assert_eq(worked(.Add, left: big, right: .Int(whole(1))), None)
-    assert_eq(worked(.Add, left: .Int(whole(-3)), right: .Int(whole(1))), n(-2))
-    assert_eq(worked(.And, left: .Bool(true), right: .Bool(false)), no)
-    assert_eq(worked(.Or, left: .Bool(true), right: .Bool(false)), yes)
-    assert_eq(worked(.Equal, left: .Str("a"), right: .Str("a")), yes)
-    assert_eq(worked(.NotEqual, left: .Char('a'), right: .Char('a')), no)
-    assert_eq(worked(.Add, left: .Str("a"), right: .Str("b")), None)
-    assert_eq((not(.Bool(true)), not(.Int(whole(1)))), (no, None))
-    assert_eq((negative(.Float(1.5)), negative(.Int(whole(2))), negative(.Bool(true))), (Some(Fixed.Float(-1.5)), n(-2), None))
+    // In the type of the numbers: bits past the type's go, and what it cannot hold is not known.
+    let u8s = fn(op: Op, a: Int, b: Int) { of(integers(op, width: .U8, a: whole(a), b: whole(b))) }
+    assert_eq([u8s(.ShiftLeft, 0xff, 4), u8s(.ShiftLeft, 1, 8), u8s(.Add, 200, 100), u8s(.Sub, 1, 2), u8s(.Add, 300, 1)], [n(0xf0), None, None, None, None])
+    assert_eq([u8s(.ShiftRight, 0xf0, 4), u8s(.BitXor, 0xff, 0x0f), u8s(.Mul, 16, 16)], [n(0x0f), n(0xf0), None])
+    let s8s = fn(op: Op, a: Int, b: Int) { of(integers(op, width: .S8, a: whole(a), b: whole(b))) }
+    assert_eq([s8s(.ShiftLeft, 1, 7), s8s(.ShiftRight, -128, 7), s8s(.BitAnd, -1, 0x7f), s8s(.Div, -128, -1)], [n(-128), n(-1), n(0x7f), None])
+    assert_eq(of(integers(.ShiftLeft, width: .U64, a: whole(1), b: whole(40))), None)
+    assert_eq(of(integers(.Add, width: .U64, a: Integer { negative: false, size: 0xffff_ffff_ffff }, b: whole(1))), None)
+    assert_eq(of(converted(Expr.of(Pos { line: 1, col: 1 }, .Var(Name.of("u8"))), plain(300))), None)
+    assert_eq(of(converted(Expr.of(Pos { line: 1, col: 1 }, .Var(Name.of("u32"))), Given { value: .Char('a'), width: None })), n(97))
+    assert_eq(of(converted(Expr.of(Pos { line: 1, col: 1 }, .Var(Name.of("print"))), plain(1))), None)
+    assert_eq(of(converted(Expr.of(Pos { line: 1, col: 1 }, .Int(whole(1))), plain(1))), None)
+    assert_eq(of(converted(Expr.of(Pos { line: 1, col: 1 }, .Var(Name.of("int"))), Given { value: .Str("a"), width: None })), None)
+    let truth = fn(b: Bool) { Given { value: .Bool(b), width: None } }
+    let other = fn(value: Fixed) { Given { value, width: None } }
+    assert_eq(of(worked(.And, left: truth(true), right: truth(false))), no)
+    assert_eq(of(worked(.Or, left: truth(true), right: truth(false))), yes)
+    assert_eq(of(worked(.Equal, left: other(.Str("a")), right: other(.Str("a")))), yes)
+    assert_eq(of(worked(.NotEqual, left: other(.Char('a')), right: other(.Char('a')))), no)
+    assert_eq(of(worked(.Add, left: other(.Str("a")), right: other(.Str("b")))), None)
+    assert_eq((of(not(truth(true))), of(not(plain(1)))), (no, None))
+    assert_eq((of(negative(other(.Float(1.5)))), of(negative(plain(2))), of(negative(truth(true)))), (Some(Fixed.Float(-1.5)), n(-2), None))
+    assert_eq(of(negative(Given { value: .Int(whole(1)), width: Some(.U8) })), None)
+    assert_eq((either(first: Some(.U8), then: Some(.U16)), either(first: None, then: Some(.U16))), (Some(Width.U8), Some(Width.U16)))
     let float_cases = [
         (Op.Add, Some(Fixed.Float(3.5))), (Op.Sub, Some(Fixed.Float(-0.5))), (Op.Mul, Some(Fixed.Float(3.0))), (Op.Div, Some(Fixed.Float(0.75))),
         (Op.Less, yes), (Op.LessOrEqual, yes), (Op.Greater, no), (Op.GreaterOrEqual, no), (Op.Equal, no), (Op.NotEqual, yes), (Op.Rem, None),
     ]
     for (op, want) in float_cases {
-        assert_eq(worked(op, left: .Float(1.5), right: .Float(2.0)), want)
+        assert_eq(of(worked(op, left: other(.Float(1.5)), right: other(.Float(2.0)))), want)
     }
     assert_eq(Given { value: .Float(-1.5), width: None }.code(Pos { line: 1, col: 1 }) is .Negative(_), true)
 }

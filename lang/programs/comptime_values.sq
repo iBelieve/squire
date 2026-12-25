@@ -78,5 +78,7 @@ fn main() {
     print(total, rotate(x: 1, by: 1), rotate(x: u32(0x8000_0000), by: 31), powers(4), powers(COUNT + 1), sum_to(n: 3))
     print(schedule(5), listed(1), listed(3), picked(), scaled(x: 2.0, by: -1.5))
     print(placed(1, n), passed(a: 3, b: 1), joined(a: "x\", \"y", b: "z"), joined(a: "x", b: "y\", \"z"), same(-9223372036854775808), reset())
+    // Worked out in the numbers' own types, as the program does.
+    print(same(int(u8(0xff) << 4)), same(int(s8(-128) >> 7)), same(int(u16(0xff00) | 0x00ff)))
 }
 main()
