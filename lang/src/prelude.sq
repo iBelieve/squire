@@ -1422,3 +1422,114 @@ fn Str.parse_int(self) -> Result<Int, Str> {
         Ok(-n)
     }
 }
+
+// Data files.
+
+// The data file (.sqd) that `T.from_sqd` reads as `value`, a record: a line for
+// each field, and one for each item of a field that is a list. (A list field
+// with no items has no lines, so it needs a default to be read back.)
+fn to_sqd<comptime T>(value: T) -> Str {
+    match T.kind {
+        .Record => sqd_entries(value).join("\n"),
+    }
+}
+
+// What sets each field of the record or case `value`.
+fn sqd_entries<comptime T>(value: T) -> List<Str> {
+    var entries: List<Str> = []
+    comptime for f in T.fields {
+        entries.push_all(sqd_entry(f.name, value.field(f)))
+    }
+    entries
+}
+
+// What sets `field` to `value`: a list is a line for each item.
+fn sqd_entry<comptime F>(field: Str, value: F) -> List<Str> {
+    match F.kind {
+        .List(_) => value.iter().map(fn(item) { "{field} {sqd_item(item)}" }).to_list(),
+        _ => ["{field}: {sqd_written(value)}"],
+    }
+}
+
+// An item of a list field: a record's fields go in braces after the field's name.
+fn sqd_item<comptime T>(value: T) -> Str {
+    match T.kind {
+        .Record => "{{ {sqd_entries(value).join(", ")} }}",
+        _ => sqd_written(value),
+    }
+}
+
+// A value, as a data file writes it.
+fn sqd_written<comptime T>(value: T) -> Str {
+    match T.kind {
+        .Bool | .Int => "{value}",
+        .Float => {
+            let text = "{value}"
+            if text.contains(".") || text.contains("e") { text } else { "{text}.0" }
+        }
+        .Char => "'{sqd_escaped(str(value), quote: '\'')}'",
+        .Str => "\"{sqd_escaped(value, quote: '"')}\"",
+        .Option(_) => match value {
+            Some(held) => sqd_written(held),
+            None => "None",
+        },
+        .List(_) => "[{value.iter().map(fn(item) { sqd_written(item) }).to_list().join(", ")}]",
+        .Record => "{{ {sqd_entries(value).join(", ")} }}",
+        .Enum => {
+            var written = ""
+            comptime for c in T.cases {
+                if value.is(c) {
+                    var parts: List<Str> = []
+                    comptime for f in c.fields {
+                        if f.name == "0" {
+                            parts.push(sqd_written(value.field(f)))
+                        } else {
+                            parts.push_all(sqd_entry(f.name, value.field(f)))
+                        }
+                    }
+                    written = if c.holds == "nothing" { ".{c.name}" } else if c.holds == "one" { ".{c.name}({parts[0]})" } else { ".{c.name} {{ {parts.join(", ")} }}" }
+                }
+            }
+            written
+        }
+    }
+}
+
+// `text` with what a data file's strings cannot hold as it is escaped.
+fn sqd_escaped(text: Str, quote: Char) -> Str {
+    let out = StrBuilder.new()
+    for c in text {
+        match c {
+            '\n' => out.push("\\n"),
+            '\r' => out.push("\\r"),
+            '\t' => out.push("\\t"),
+            '\0' => out.push("\\0"),
+            '\\' => out.push("\\\\"),
+            '{' | '}' if quote == '"' => {
+                out.push_char(c)
+                out.push_char(c)
+            }
+            _ if c == quote => {
+                out.push_char('\\')
+                out.push_char(c)
+            }
+            _ if u32(c) < 0x20 || u32(c) == 0x7f => out.push("\\u{{{sqd_hex(u32(c))}}}"),
+            _ => out.push_char(c),
+        }
+    }
+    out.to_str()
+}
+
+fn sqd_hex(n: U32) -> Str {
+    let digits = "0123456789abcdef"
+    var text = ""
+    var left = n
+    while true {
+        text = "{digits.byte_slice(start: int(left % 16), end: int(left % 16) + 1)}{text}"
+        left /= 16
+        if left == 0 {
+            break
+        }
+    }
+    text
+}

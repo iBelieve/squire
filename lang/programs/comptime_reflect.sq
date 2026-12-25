@@ -1,0 +1,121 @@
+// A copy of a function with a comptime type parameter goes by the kind of type it
+// is for: a match on T.kind keeps only that kind's code.
+record Point { x: Int, y: Int }
+record Named { name: Str, at: Point, tags: List<Str> }
+enum Shape { Dot, Circle(Int), Box { w: U8, h: U8 } }
+
+fn show<comptime T>(x: T) -> Str {
+    match T.kind {
+        .Str => "\"{x}\"",
+        .Int | .Bool | .Char | .Float => "{x}",
+        .List(_) => "[{x.iter().map(fn(item) { show(item) }).to_list().join(", ")}]",
+        .Tuple => {
+            var parts: List<Str> = []
+            comptime for f in T.fields {
+                parts.push(show(x.field(f)))
+            }
+            "({parts.join(", ")})"
+        }
+        .Record | .Class => {
+            var parts: List<Str> = []
+            comptime for f in T.fields {
+                parts.push("{f.name}: {show(x.field(f))}")
+            }
+            "{T.name} {{ {parts.join(", ")} }}"
+        }
+        .Enum => {
+            var shown = ""
+            comptime for c in T.cases {
+                if x.is(c) {
+                    var parts: List<Str> = []
+                    comptime for f in c.fields {
+                        parts.push(show(x.field(f)))
+                    }
+                    shown = if parts.len() == 0 { c.name } else { "{c.name}({parts.join(", ")})" }
+                }
+            }
+            shown
+        }
+        _ => "?",
+    }
+}
+
+fn kind<comptime T>(_x: T) -> Str {
+    match T.kind {
+        .Int => "an integer from {T.min} to {T.max}",
+        .List(A) => {
+            let none: List<A> = []
+            "a list, of {none.len()} here"
+        }
+        .Map(K, _) => "a map with keys like {K.name}",
+        .Refined(B) => "some of the values of {B.name}",
+        _ => "something else",
+    }
+}
+
+/// The least of each field.
+fn least<comptime T>() -> T {
+    match T.kind {
+        .Int => T.min,
+        .Bool => false,
+        .Str => "",
+        .List(_) => [],
+        .Record | .Tuple => T.make(f, least()),
+    }
+}
+
+/// Each case of an enum, with the least of what it holds.
+fn every_case<comptime T>() -> List<T> {
+    var all: List<T> = []
+    comptime for c in T.cases {
+        all.push(c.make(f, least()))
+    }
+    all
+}
+
+/// Counts the cases that `x` is not.
+fn others<comptime T>(x: T) -> Int {
+    var n = 0
+    comptime for c in T.cases {
+        if !x.is(c) {
+            n += 1
+        }
+    }
+    n
+}
+
+type Port = U16 where self != 0
+
+fn port_of<comptime T>(n: U16) -> Option<T> {
+    match T.kind {
+        .Refined(_) => T.from(n),
+        _ => None,
+    }
+}
+
+fn defaults<comptime T>(_x: T) -> Str {
+    var parts: List<Str> = []
+    comptime for f in T.fields {
+        parts.push(if f.has_default { "{f.name} = {f.default}" } else { f.name })
+    }
+    parts.join(", ")
+}
+
+record Settings { name: Str, size: Int = 4, on: Bool = true }
+
+print(show(Point { x: 1, y: -2 }))
+print(show(Named { name: "a", at: Point { x: 0, y: 3 }, tags: ["b", "c"] }))
+print(show([Shape.Dot, .Circle(2), .Box { w: 3, h: 4 }]))
+print(show((1, "two", 'c')))
+print(kind(u8(1)), "/", kind(s16(1)), "/", kind([1]), "/", kind(true))
+print(kind(Map.from([("a", 1)].iter())), "/", kind(Port(80)))
+let p: Point = least()
+let n: Named = least()
+print(show(p), show(n))
+let shapes: List<Shape> = every_case()
+print(show(shapes))
+print(others(Shape.Dot), others(Shape.Circle(1)))
+let port: Option<Port> = port_of(8)
+let none: Option<Port> = port_of(0)
+print(port, none)
+print(defaults(Settings { name: "s" }))

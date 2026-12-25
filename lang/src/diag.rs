@@ -546,7 +546,7 @@ static CODES: &[Code] = &[
             "as comptime for gives it",
             "a field that comptime for gives",
             "a comptime for goes over",
-            "which has no fields: only a record's or a class's",
+            "which has no fields: only a record's",
             "is the field that comptime for gives here",
             "is a number known as the program is built here",
             "inside a comptime for is not of a loop",
@@ -556,6 +556,24 @@ static CODES: &[Code] = &[
             "is comptime, and only a function at the top level",
             "has a copy for each set of comptime values",
             "copies, one for each set of comptime types",
+            "a match on a type's kind takes its kinds",
+            ".kind takes only",
+            ".kind has no guard",
+            "names 1 type that it holds",
+            "names 2 types that it holds",
+            "takes the name of each field and what to make it",
+            "which is made of no fields: only a record",
+            "goes inside if ",
+            "a case that comptime for gives has",
+            "which has no cases: only an enum's",
+            "which is no integer type, so it has no",
+            "is a field without a default: ask",
+            "a comptime assert's condition is known as the program is built",
+            "has no function from: only a named type's",
+            "is a type: what code can use of it is",
+            "cases are for a comptime for",
+            ".kind is for a match",
+            "a type gives",
         ],
     },
     Code {
@@ -1442,6 +1460,86 @@ mod tests {
             ),
             (
                 "a field that comptime for gives has g.name, not g.size",
+                "comptime-type",
+            ),
+            (
+                "a match on a type's kind takes its kinds, like .Int, .List(A) or .Record: .Lsit is none of .Nil, .Bool",
+                "comptime-type",
+            ),
+            (
+                "T is Int here, and this match on T.kind takes only .Str, .Bool: it has no code for .Int",
+                "comptime-type",
+            ),
+            (
+                "an arm of a match on T.kind has no guard: its pattern is all it takes",
+                "comptime-type",
+            ),
+            (
+                "the pattern of .List names 1 type that it holds, like .List(A)",
+                "comptime-type",
+            ),
+            (
+                "the pattern of .Map names 2 types that it holds, like .Map(K, V)",
+                "comptime-type",
+            ),
+            (
+                "T.make(f, value) takes the name of each field and what to make it, like T.make(f, default_of(f))",
+                "comptime-type",
+            ),
+            (
+                "T is Int here, which is made of no fields: only a record, an object or a tuple is made with T.make",
+                "comptime-type",
+            ),
+            (
+                "T is Int here, which has no fields: only a record's, a class's or a tuple's are known",
+                "comptime-type",
+            ),
+            (
+                "g is a field of the case c, so x.field(g) goes inside if x.is(c) { ... }, with x a variable",
+                "comptime-type",
+            ),
+            (
+                "a case that comptime for gives has c.name, c.holds, and c.fields in a comptime for, not c.size",
+                "comptime-type",
+            ),
+            (
+                "c is a case, as comptime for gives it: use c.name, x.is(c), c.make(f, value), or c.fields in a comptime for",
+                "comptime-type",
+            ),
+            (
+                "T is Int here, which has no cases: only an enum's are known",
+                "comptime-type",
+            ),
+            (
+                "T is Str here, which is no integer type, so it has no min",
+                "comptime-type",
+            ),
+            (
+                "x is a field without a default: ask g.has_default first",
+                "comptime-type",
+            ),
+            (
+                "a comptime assert's condition is known as the program is built: of comptime parameters and what a type gives, like T.has_rules",
+                "comptime-type",
+            ),
+            (
+                "(Int, Int) has no function from: only a named type's are known",
+                "comptime-type",
+            ),
+            (
+                "T is a type: what code can use of it is T.name, T.kind in a match, T.make(f, value), its functions, and T.fields and T.cases in a comptime for",
+                "comptime-type",
+            ),
+            (
+                "T.cases are for a comptime for: comptime for f in T.cases { ... }",
+                "comptime-type",
+            ),
+            (
+                "T.kind is for a match: match T.kind { .Int => ..., _ => ... }",
+                "comptime-type",
+            ),
+            (
+                "a type gives T.name, T.kind, T.has_rules, T.min and T.max, not T.size",
                 "comptime-type",
             ),
             (

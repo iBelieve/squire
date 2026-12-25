@@ -1,0 +1,556 @@
+// What a copy of a function with a comptime type parameter knows of the type it is for.
+//
+// ```text
+// fn show<comptime T>(x: T) -> Str {
+//     match T.kind {
+//         .Int | .Str => str(x),
+//         .List(A) => "[{x.iter().map(fn(item) { show(item) }).to_list().join(", ")}]",
+//         .Record | .Class | .Tuple => {
+//             var parts: List<Str> = []
+//             comptime for f in T.fields { parts.push("{f.name}: {show(x.field(f))}") }
+//             "{T.name} {{ {parts.join(", ")} }}"
+//         }
+//         .Enum => {
+//             comptime for c in T.cases {
+//                 if x.is(c) { ... x.field(f) for each f in c.fields ... }
+//             }
+//         }
+//         _ => "?",
+//     }
+// }
+// ```
+//
+// - `T.name` is the type's name, without its module.
+// - `match T.kind { ... }` keeps only the arm for the kind of type T is, and the copy
+//   has only that arm's code, so only it is checked there. The kinds are those of
+//   `KINDS`; a name in an arm's pattern is a type: the item type of a list in
+//   `.List(A)`, the key and value types of a Map in `.Map(K, V)`, the type that a
+//   `where` type is some of the values of in `.Refined(B)`. An Option or a Result is
+//   `.Option(A)` or `.Result(A, E)`, and also an `.Enum`, so code for enums takes them
+//   too. An arm has no guard.
+// - `comptime for f in T.fields` goes over the fields of a record, an object or a
+//   tuple (named 0, 1 ...), and `comptime for c in T.cases` over an enum's cases.
+//   `f.name` and `c.name` are their names; `comptime for f in c.fields` goes over what a
+//   case holds: one that holds one value has one field, named 0. `c.holds` is
+//   "nothing", "one" or "fields".
+// - `x.field(f)` is the field of `x` that `f` is: of a case's, only inside an
+//   `if x.is(c) { ... }`. `x.is(c)` is whether `x` is that case.
+// - `T.make(f, value)` makes a T, and `c.make(f, value)` the case: `value` is the
+//   field's, once for each field, with `f` that field. Like a comptime for's body, it
+//   is in the function's code: a `?` or `return` in it is the function's.
+// - `f.has_default` says whether a record's field can be left out, and `f.default` is
+//   what it is then; `T.has_rules` whether the type has a `where` or `invariant`;
+//   `T.min` and `T.max` are the least and greatest of an integer type.
+// - `T.from(x)`, and any other function of the type, is that type's.
+// - `comptime assert(condition, "message")` in the code fails the copy, with that
+//   message, if the condition is false.
+// - An `if` whose condition is only what the copy knows, like `if f.has_default`,
+//   keeps only the branch it takes, so code in the other may use what this type does
+//   not have.
+use @/comptime/{Copier, Given, without_modules}
+use @/known/Held
+use @/lexer/Pos
+use @/tree/{Arg, Arm, CaseName, Expr, ExprKind, FieldPattern, FieldValue, Name, Pattern, Stmt, StmtKind}
+use @/types/Ty
+
+/// What `match T.kind` tells apart.
+pub let KINDS = [
+    "Nil", "Bool", "Int", "Float", "Char", "Str", "Bytes", "Range", "U8x16", "Mask16", "List", "Secret", "Map", "Set",
+    "Iter", "Tuple", "Fn", "Record", "Class", "Resource", "Enum", "Option", "Result", "Refined",
+]
+
+/// A field that a `comptime for` gives: a record's, an object's, a tuple's, or a case's.
+pub record Reflected {
+    name: Str,
+    /// The `comptime for` variable that gives the case it is of, if it is a case's.
+    case: Option<Str>,
+    /// What it is if code leaves it out.
+    default: Option<Expr>,
+}
+
+/// A case that `comptime for c in T.cases` gives, and what it holds.
+pub record CaseOf { name: CaseName, holds: Held }
+
+/// A variable that an `if x is c` knows is the case `c`: the names that the fields of it
+/// that code uses are bound to.
+pub class Narrowed {
+    case: Str,
+    var bound: Map<Str, Str>,
+}
+
+/// What a `comptime for` goes over.
+pub enum Each {
+    Fields(List<Reflected>),
+    Cases(List<CaseOf>),
+}
+
+fn Copier.shown_type(self, ty: Ty) -> Str { without_modules(self.checker.shown(ty)) }
+
+/// The fields or cases that `items`, `T.fields`, `c.fields` or `T.cases`, gives.
+pub fn Copier.went_over(self, items: Expr) -> Option<Each> {
+    let wanted = "a comptime for goes over numbers known as the program is built, comptime for i in 0..4 {{ ... }}, or over the fields or cases of a comptime type parameter, comptime for f in T.fields {{ ... }}"
+    let .Field { base: Expr { kind: .Var(of), .. }, name } = items.kind else {
+        let _ = self.fail(items.at, wanted)
+        return None
+    }
+    if let Some(case) = self.cases.get(of.text) and name == "fields" {
+        return Some(.Fields(case_fields(of.text, case.holds)))
+    }
+    let Some(ty) = self.types.get(of.text) else {
+        let _ = self.fail(items.at, wanted)
+        return None
+    }
+    let found = match name {
+        "fields" => self.fields_of(ty).map(fn(fields) { Each.Fields(fields) }),
+        "cases" => self.cases_of(ty).map(fn(cases) { Each.Cases(cases) }),
+        _ => None,
+    }
+    if found is None {
+        let what = if name == "cases" { "no cases: only an enum's are known" } else { "no fields: only a record's, a class's or a tuple's are known" }
+        let _ = self.fail(items.at, if name == "fields" || name == "cases" { "{of.text} is {self.shown_type(ty)} here, which has {what}" } else { wanted })
+    }
+    found
+}
+
+/// The fields of a case, which the `comptime for` variable `case` gives.
+fn case_fields(case: Str, holds: Held) -> List<Reflected> {
+    match holds {
+        .Nothing => [],
+        .One(_) => [Reflected { name: "0", case: Some(case), default: None }],
+        .Fields(fields) => fields.iter().map(fn(f) { Reflected { name: f.0, case: Some(case), default: None } }).to_list(),
+    }
+}
+
+/// The fields of a record, a class or a tuple.
+fn Copier.fields_of(self, ty: Ty) -> Option<List<Reflected>> {
+    if let .Tuple(parts) = ty {
+        return Some((0..parts.len()).iter().map(fn(i) { Reflected { name: "{i}", case: None, default: None } }).to_list())
+    }
+    let .Named { name, .. } = ty else { return None }
+    let info = self.checker.known.types.get(name)?
+    let .Record(fields) = info.body else { return None }
+    let default = fn(field: Str) { info.defaults.iter().find(fn(d) { d.name == field }).map(fn(d) { d.value }) }
+    Some(fields.iter().map(fn(f) { Reflected { name: f.0, case: None, default: default(f.0) } }).to_list())
+}
+
+/// The cases of an enum.
+fn Copier.cases_of(self, ty: Ty) -> Option<List<CaseOf>> {
+    let .Named { name, .. } = ty else { return None }
+    let .Enum(cases) = self.checker.known.types.get(name)?.body else { return None }
+    let owner = Name.meaning(text: without_modules(name), means: name)
+    Some(cases.iter().map(fn(c) { CaseOf { name: CaseName { name: c.0, owner, bare: false }, holds: c.1 } }).to_list())
+}
+
+/// The kind of type that `ty` is, for `match T.kind`, and the types that the kind's
+/// pattern names: `.List(A)`, `.Map(K, V)`.
+pub fn Copier.kind(self, ty: Ty) -> (Str, List<Ty>) {
+    match ty {
+        .Integer(_) => ("Int", []),
+        .Nil | .Bool | .Float | .Char | .Str | .Bytes | .Range | .U8x16 | .Mask16 => (ty.shown(), []),
+        .List(item) => ("List", [item]),
+        .Secret(of) => ("Secret", [of]),
+        .Iter { item, .. } => ("Iter", [item]),
+        .Tuple(_) => ("Tuple", []),
+        .Fn { .. } => ("Fn", []),
+        .Named { name, args } => self.named_kind(name, args),
+        _ => ("", []),
+    }
+}
+
+fn Copier.named_kind(self, name: Str, args: List<Ty>) -> (Str, List<Ty>) {
+    if (name == "Map" && args.len() == 2) || (name == "Set" && args.len() == 1) || (name == "Option" && args.len() == 1) || (name == "Result" && args.len() == 2) {
+        return (name, args)
+    }
+    let Some(info) = self.checker.known.types.get(name) else { return ("", []) }
+    match info.body {
+        .Refined(base) => ("Refined", [base]),
+        .Enum(_) => ("Enum", []),
+        .Record(_) if info.is_resource => ("Resource", []),
+        .Record(_) if info.is_class => ("Class", []),
+        .Record(_) => ("Record", []),
+    }
+}
+
+/// `match T.kind { ... }`: the code of the arm for the kind of T.
+pub fn Copier.kind_match(self, at: Pos, of: Str, arms: List<Arm>) -> ExprKind {
+    let ty = self.types[of]
+    let (kind, parts) = self.kind(ty)
+    var chosen: Option<(Arm, List<(Str, Ty)>)> = None
+    for arm in arms {
+        if arm.guard is Some(_) {
+            return self.fail(arm.at, "an arm of a match on {of}.kind has no guard: its pattern is all it takes")
+        }
+        match kind_binds(arm.pattern, kind, parts) {
+            Err(why) => return self.fail(arm.at, why),
+            Ok(Some(binds)) if chosen is None => { chosen = Some((arm, binds)) }
+            Ok(_) => {}
+        }
+    }
+    let Some((arm, binds)) = chosen else {
+        return self.fail(at, "{of} is {self.shown_type(ty)} here, and this match on {of}.kind takes only {taken(arms)}: it has no code for .{kind}")
+    }
+    // What the code does with its names, the other arms may do.
+    if arms.len() > 1 {
+        self.fieldless = true
+    }
+    let outside = self.types.copy()
+    for (name, part) in binds {
+        self.types.insert(name, part)
+    }
+    let body = self.expr(arm.body)
+    self.types = outside.copy()
+    body.kind
+}
+
+/// The kinds that the arms take, as their patterns show them.
+fn taken(arms: List<Arm>) -> Str {
+    var kinds: List<Str> = []
+    for arm in arms {
+        kinds.push_all(kinds_in(arm.pattern))
+    }
+    kinds.join(", ")
+}
+
+fn kinds_in(pattern: Pattern) -> List<Str> {
+    match pattern {
+        .Case { case, .. } => [".{case.name}"],
+        .Or(either) => {
+            var all: List<Str> = []
+            for one in either {
+                all.push_all(kinds_in(one))
+            }
+            all
+        }
+        _ => [],
+    }
+}
+
+/// Whether the pattern takes the kind `kind`, whose types are `parts`, and the types that
+/// it names if it does.
+fn kind_binds(pattern: Pattern, kind: Str, parts: List<Ty>) -> Result<Option<List<(Str, Ty)>>, Str> {
+    match pattern {
+        .Any => Ok(Some([])),
+        .Or(either) => {
+            var found: Option<List<(Str, Ty)>> = None
+            for one in either {
+                let binds = kind_binds(one, kind, parts)?
+                if found is None {
+                    found = binds
+                }
+            }
+            Ok(found)
+        }
+        .Case { case, inner } => {
+            if !KINDS.contains(case.name) || !case.is_implied() {
+                return Err("a match on a type's kind takes its kinds, like .Int, .List(A) or .Record: {case.shown()} is none of {KINDS.iter().map(fn(k) { ".{k}" }).to_list().join(", ")}")
+            }
+            // An Option and a Result are enums too.
+            if case.name != kind && !(case.name == "Enum" && (kind == "Option" || kind == "Result")) {
+                return Ok(None)
+            }
+            if case.name != kind {
+                return Ok(Some([]))
+            }
+            let Some(held) = inner else { return Ok(Some([])) }
+            let named = match held { .Tuple(all) => all, one => [one] }
+            if named.len() != parts.len() {
+                return Err("the pattern of .{kind} names {parts.len()} {if parts.len() == 1 { "type" } else { "types" }} that it holds, like .{kind}({if parts.len() == 1 { "A" } else { "K, V" }})")
+            }
+            var binds: List<(Str, Ty)> = []
+            for (one, part) in named.iter().zip(parts) {
+                match one {
+                    .Bind(name) | .Const(name) => binds.push((name.text, part)),
+                    .Case { case: CaseName { name, bare: true, .. }, inner: None } => binds.push((name, part)),
+                    .Any => {}
+                    _ => return Err("what a kind holds is named by a type's name, like .List(A), or _"),
+                }
+            }
+            Ok(Some(binds))
+        }
+        _ => Err("a match on a type's kind takes its kinds, like .Int, .List(A) or .Record, or _"),
+    }
+}
+
+// The names that a comptime type parameter and a `comptime for` give.
+
+pub fn Copier.variable(self, at: Pos, name: Name) -> ExprKind {
+    // By how the code writes it: in a module, a type of its own of that name is the
+    // parameter here.
+    let text = name.text
+    if self.types.contains_key(text) {
+        return self.fail(at, "{text} is a type: what code can use of it is {text}.name, {text}.kind in a match, {text}.make(f, value), its functions, and {text}.fields and {text}.cases in a comptime for")
+    }
+    if self.fields.contains_key(text) {
+        return self.fail(at, "{text} is a field, as comptime for gives it: use {text}.name, or x.field({text}) for the field of x")
+    }
+    if self.cases.contains_key(text) {
+        return self.fail(at, "{text} is a case, as comptime for gives it: use {text}.name, x.is({text}), {text}.make(f, value), or {text}.fields in a comptime for")
+    }
+    if let Some(given) = self.values.get(text) {
+        return given.code(at)
+    }
+    .Var(fresh_name(name))
+}
+
+fn fresh_name(name: Name) -> Name { Name.meaning(text: name.text, means: name.means) }
+
+pub fn Copier.argument(self, at: Pos, name: Name) -> ExprKind {
+    match self.variable(at, name) {
+        .Var(copy) => .Argument(copy),
+        other => other,
+    }
+}
+
+/// `T.name`, `f.name`, `c.name` and what else they give, or another field.
+pub fn Copier.field(self, at: Pos, base: Expr, name: Str) -> ExprKind {
+    let .Var(of) = base.kind else { return .Field { base: self.expr(base), name } }
+    if let Some(ty) = self.types.get(of.text) {
+        return self.of_type(at, of.text, ty, name)
+    }
+    if let Some(field) = self.fields.get(of.text) {
+        return match name {
+            "name" => .Str(field.name),
+            "has_default" => .Bool(field.default is Some(_)),
+            "default" => match field.default {
+                Some(value) => value.again().kind,
+                None => self.fail(at, "{field.name} is a field without a default: ask {of.text}.has_default first"),
+            },
+            _ => self.fail(at, "a field that comptime for gives has {of.text}.name, {of.text}.has_default and {of.text}.default, not {of.text}.{name}"),
+        }
+    }
+    if let Some(case) = self.cases.get(of.text) {
+        return match name {
+            "name" => .Str(case.name.name),
+            "holds" => .Str(match case.holds { .Nothing => "nothing", .One(_) => "one", .Fields(_) => "fields" }),
+            "fields" => self.fail(at, "{of.text}.fields are for a comptime for: comptime for f in {of.text}.fields {{ ... }}"),
+            _ => self.fail(at, "a case that comptime for gives has {of.text}.name, {of.text}.holds, and {of.text}.fields in a comptime for, not {of.text}.{name}"),
+        }
+    }
+    .Field { base: self.expr(base), name }
+}
+
+/// `T.name`, and the rest that a type gives.
+fn Copier.of_type(self, at: Pos, of: Str, ty: Ty, name: Str) -> ExprKind {
+    match name {
+        "name" => .Str(self.shown_type(ty)),
+        "has_rules" => .Bool(match ty { .Named { name: known, .. } => self.checker.known.types.get(known).map(fn(info) { info.rules.len() > 0 }).unwrap_or(false), _ => false }),
+        "min" | "max" => match ty {
+            .Integer(width) => Given { value: .Int(if name == "min" { width.min() } else { width.max() }), width: Some(width) }.code(at),
+            _ => self.fail(at, "{of} is {self.shown_type(ty)} here, which is no integer type, so it has no {name}"),
+        },
+        "fields" | "cases" => self.fail(at, "{of}.{name} are for a comptime for: comptime for f in {of}.{name} {{ ... }}"),
+        "kind" => self.fail(at, "{of}.kind is for a match: match {of}.kind {{ .Int => ..., _ => ... }}"),
+        _ => self.fail(at, "a type gives {of}.name, {of}.kind, {of}.has_rules, {of}.min and {of}.max, not {of}.{name}"),
+    }
+}
+
+/// `x.field(f)`, `T.make(f, value)`, `c.make(f, value)`, and a type's own functions;
+/// other methods are as they are.
+pub fn Copier.method(self, at: Pos, base: Expr, name: Str, args: List<Arg>) -> ExprKind {
+    if let .Var(of) = base.kind {
+        if let Some(ty) = self.types.get(of.text) {
+            return if name == "make" { self.made(at, of.text, args, ty) } else { self.type_function(base, ty, name, args) }
+        }
+        if let Some(case) = self.cases.get(of.text) {
+            return if name == "make" { self.case_made(at, of.text, case, args) } else { self.fail(at, "a case that comptime for gives has {of.text}.make(f, value), not {of.text}.{name}(...)") }
+        }
+    }
+    if name == "is" and let Some((_, case)) = self.case_asked(args) {
+        return self.is_case(at, base, case)
+    }
+    if name == "field" && args.len() == 1 and let Some(Arg { name: None, value: Expr { kind: .Var(f) | .Argument(f), .. } }) = args.first() and let Some(field) = self.fields.get(f.text) {
+        return self.field_of(at, base, f.text, field)
+    }
+    .Method { base: self.expr(base), name, args: self.args(args) }
+}
+
+/// `T.from(x)`: the function of the type that T is.
+fn Copier.type_function(self, base: Expr, ty: Ty, name: Str, args: List<Arg>) -> ExprKind {
+    let .Named { name: of, .. } = ty else { return self.fail(base.at, "{self.shown_type(ty)} has no function {name}: only a named type's are known") }
+    .Method { base: Expr.of(base.at, .Var(Name.meaning(text: without_modules(of), means: of))), name, args: self.args(args) }
+}
+
+/// `x.field(f)`: of a case's field, the name an `if x is c` around it binds it to.
+fn Copier.field_of(self, at: Pos, base: Expr, f: Str, field: Reflected) -> ExprKind {
+    let Some(case) = field.case else { return .Field { base: self.expr(base), name: field.name } }
+    if let .Var(x) = base.kind and let Some(known) = self.narrowed.get(x.text) and known.case == case {
+        let bound = match known.bound.get(field.name) {
+            Some(name) => name,
+            None => {
+                let name = self.unused_name("{x.text}_{field.name}")
+                known.bound.insert(field.name, name)
+                name
+            }
+        }
+        return .Var(Name.of(bound))
+    }
+    self.fail(at, "{f} is a field of the case {case}, so x.field({f}) goes inside if x.is({case}) {{ ... }}, with x a variable")
+}
+
+/// `name`, or it with `_` after it until nothing is named that.
+fn Copier.unused_name(self, name: Str) -> Str {
+    var tried = name
+    while self.is_local(tried) || self.narrowed.values().any(fn(n) { n.bound.values().any(fn(b) { b == tried }) }) {
+        tried = "{tried}_"
+    }
+    tried
+}
+
+/// The field's values that `f, value` gives, once for each field.
+fn Copier.field_values_for(self, at: Pos, fields: List<Reflected>, args: List<Arg>, made: Str) -> Option<List<(Str, Expr)>> {
+    let shape = "{made}.make(f, value) takes the name of each field and what to make it, like {made}.make(f, default_of(f))"
+    if fields.len() == 0 {
+        // What the code does with its names, it would do with fields.
+        self.fieldless = true
+        if args.len() == 0 {
+            return Some([])
+        }
+    }
+    let (2, Some(Arg { name: None, value: Expr { kind: .Var(f) | .Argument(f), .. } }), Some(Arg { name: None, value })) = (args.len(), args.first(), args.get(1)) else {
+        let _ = self.fail(at, shape)
+        return None
+    }
+    self.binds(f.text)
+    var values: List<(Str, Expr)> = []
+    for field in fields {
+        self.fields.insert(f.text, field)
+        values.push((field.name, self.expr(value)))
+    }
+    let _ = self.fields.remove(f.text)
+    Some(values)
+}
+
+/// `T.make(f, value)`: a record, an object or a tuple.
+fn Copier.made(self, at: Pos, of: Str, args: List<Arg>, ty: Ty) -> ExprKind {
+    let Some(fields) = self.fields_of(ty) else { return self.fail(at, "{of} is {self.shown_type(ty)} here, which is made of no fields: only a record, an object or a tuple is made with {of}.make") }
+    let Some(values) = self.field_values_for(at, fields, args, made: of) else { return .Nil }
+    let .Named { name, .. } = ty else { return .Tuple(values.iter().map(fn(v) { v.1 }).to_list()) }
+    .Record { maker: .Record(Name.meaning(text: without_modules(name), means: name)), fields: values.iter().map(fn(v) { FieldValue { name: v.0, value: v.1 } }).to_list(), base: None }
+}
+
+/// `c.make(f, value)`: the case.
+fn Copier.case_made(self, at: Pos, of: Str, case: CaseOf, args: List<Arg>) -> ExprKind {
+    let Some(values) = self.field_values_for(at, case_fields(of, case.holds), args, made: of) else { return .Nil }
+    match case.holds {
+        .Nothing => .Case(case.name),
+        .One(_) => .Call { callee: Expr.of(at, .Case(case.name)), args: [Arg { name: None, value: values[0].1 }] },
+        .Fields(_) => .Record { maker: .Case(case.name), fields: values.iter().map(fn(v) { FieldValue { name: v.0, value: v.1 } }).to_list(), base: None },
+    }
+}
+
+/// The pattern of the case, with each field in `bound` bound to its name there.
+fn case_pattern(case: CaseOf, bound: Map<Str, Str>) -> Pattern {
+    let bind = fn(field: Str) { match bound.get(field) { Some(name) => Pattern.Bind(Name.of(name)), None => Pattern.Any } }
+    match case.holds {
+        .Nothing => .Case { case: case.name, inner: None },
+        .One(_) => .Case { case: case.name, inner: Some(bind("0")) },
+        .Fields(fields) => .Fields { maker: .Case(case.name), fields: fields.iter().filter(fn(f) { bound.contains_key(f.0) }).map(fn(f) { FieldPattern { name: f.0, pattern: bind(f.0) } }).to_list(), rest: bound.len() < fields.len() },
+    }
+}
+
+/// `x.is(c)`, with `c` a case that a comptime for gives: whether `x` is that case.
+fn Copier.is_case(self, at: Pos, base: Expr, case: CaseOf) -> ExprKind {
+    let arms = [Arm { at, pattern: case_pattern(case, Map()), guard: None, body: Expr.of(at, .Bool(true)) }, Arm { at, pattern: .Any, guard: None, body: Expr.of(at, .Bool(false)) }]
+    .Match { subject: self.expr(base), arms, form: .Is }
+}
+
+/// The case that `args`, of `x.is(c)`, names, if `c` is one that a comptime for gives.
+fn Copier.case_asked(self, args: List<Arg>) -> Option<(Str, CaseOf)> {
+    let (1, Some(Arg { name: None, value: Expr { kind: .Var(c) | .Argument(c), .. } })) = (args.len(), args.first()) else { return None }
+    self.cases.get(c.text).map(fn(case) { (c.text, case) })
+}
+
+/// `if x.is(c) { then } else ...`: in `then`, `x.field(f)` is the field of the case.
+pub fn Copier.if_case(self, at: Pos, cond: Expr, then: List<Stmt>, otherwise: Option<Expr>) -> Option<ExprKind> {
+    let .Method { base: Expr { kind: .Var(x), .. }, name: "is", args } = cond.kind else { return None }
+    let (c, case) = self.case_asked(args)?
+    let outside = self.narrowed.get(x.text)
+    let narrowed = Narrowed { case: c, bound: Map() }
+    self.narrowed.insert(x.text, narrowed)
+    let body = self.stmts(then)
+    match outside {
+        Some(before) => { self.narrowed.insert(x.text, before) }
+        None => { let _ = self.narrowed.remove(x.text) }
+    }
+    for name in narrowed.bound.values() {
+        self.bound.insert(name)
+    }
+    let pattern = case_pattern(case, narrowed.bound)
+    let rest = match otherwise {
+        Some(other) => self.expr(other),
+        None => Expr.of(at, .Nil),
+    }
+    let both = [Arm { at: cond.at, pattern, guard: None, body: Expr.of(at, .Block(body)) }, Arm { at: cond.at, pattern: .Any, guard: None, body: rest }]
+    Some(.Match { subject: Expr.of(cond.at, .Var(fresh_name(x))), arms: both, form: if otherwise is Some(_) { .IfLetElse } else { .IfLet } })
+}
+
+/// A `comptime assert(condition, message)` in the code: nothing, if the condition is true
+/// in this copy.
+pub fn Copier.asserted(self, at: Pos, kind: StmtKind) -> StmtKind {
+    let .Expr(Expr { kind: .Call { args, .. }, .. }) = kind else { return kind }
+    let (2, Some(Arg { value: condition, .. }), Some(Arg { value: message, .. })) = (args.len(), args.first(), args.get(1)) else { return kind }
+    let copied = self.expr(condition)
+    let holds = self.checker.fixed_of(copied, values: self.values, depth: 0, is_local: fn(n) { self.is_local(n) })
+    match holds {
+        Some(.Bool(true)) => .Expr(Expr.of(at, .Nil)),
+        Some(.Bool(false)) => {
+            let _ = self.fail(at, "comptime assert failed: {self.message(message)}")
+            .Expr(Expr.of(at, .Nil))
+        }
+        _ => {
+            let _ = self.fail(at, "a comptime assert's condition is known as the program is built: of comptime parameters and what a type gives, like T.has_rules")
+            .Expr(Expr.of(at, .Nil))
+        }
+    }
+}
+
+/// The text of a comptime assert's message, with what a type gives in it.
+fn Copier.message(self, message: Expr) -> Str {
+    match self.expr(message).kind {
+        .Str(text) => text,
+        .Interp(parts) => {
+            let text = StrBuilder.new()
+            for part in parts {
+                match part {
+                    .Text(piece) => text.push(piece),
+                    .Code(Expr { kind: .Str(piece), .. }) => text.push(piece),
+                    .Code(code) => match self.checker.fixed_of(code, values: self.values, depth: 0, is_local: fn(n) { self.is_local(n) }) {
+                        Some(.Str(piece)) => text.push(piece),
+                        Some(other) => text.push(other.shown()),
+                        None => text.push("?"),
+                    },
+                }
+            }
+            text.to_str()
+        }
+        _ => "a comptime assert failed",
+    }
+}
+
+/// Whether the code asks what a type, a field or a case that the copy is for gives.
+fn Copier.reflects(self, expr: Expr) -> Bool {
+    match expr.kind {
+        .Field { base: Expr { kind: .Var(of), .. }, .. } => self.types.contains_key(of.text) || self.fields.contains_key(of.text) || self.cases.contains_key(of.text),
+        .Not(inner) => self.reflects(inner),
+        .Binary { left, right, .. } => self.reflects(left) || self.reflects(right),
+        _ => false,
+    }
+}
+
+/// `if cond { then } else ...`: if `cond` asks what the type gives, as in `if f.has_default`,
+/// only the branch it takes, whose code may hold for this type only.
+pub fn Copier.if_known(self, cond: Expr, then: List<Stmt>, otherwise: Option<Expr>) -> ExprKind {
+    let copied = self.expr(cond)
+    if self.reflects(cond) and let Some(.Bool(holds)) = self.checker.fixed_of(copied, values: self.values, depth: 0, is_local: fn(n) { self.is_local(n) }) {
+        // What the code does with its names, the other branch may do.
+        self.fieldless = true
+        if holds {
+            return .Block(self.stmts(then))
+        }
+        return match otherwise {
+            Some(other) => self.expr(other).kind,
+            None => .Nil,
+        }
+    }
+    .If { cond: copied, then: self.stmts(then), otherwise: self.optional(otherwise) }
+}

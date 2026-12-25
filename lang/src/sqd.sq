@@ -583,3 +583,83 @@ fn SqdFields.items<T>(self, field: Str, read: sync fn(SqdValue) -> Result<T, Str
     }
     Ok(out)
 }
+
+// What a data file says a `T` is, for each kind of type it can hold.
+fn sqd_value<comptime T>(value: SqdValue) -> Result<T, Str> {
+    match T.kind {
+        .Bool => sqd_bool(value),
+        .Float => sqd_float(value),
+        .Char => sqd_char(value),
+        .Str => sqd_str(value),
+        .Int => sqd_integer(value),
+        .Option(_) => sqd_option(value, fn(held) { sqd_value(held) }),
+        .List(_) => sqd_list(value, fn(item) { sqd_value(item) }),
+        .Record => sqd_record(value),
+        .Enum => sqd_case(value),
+    }
+}
+
+fn sqd_integer<comptime T>(value: SqdValue) -> Result<T, Str> {
+    if T.name == "Int" {
+        sqd_int(value)
+    } else if T.name == "U64" {
+        sqd_u64(value)
+    } else if T.name == "U32" {
+        sqd_u32(value)
+    } else if T.name == "U16" {
+        sqd_u16(value)
+    } else if T.name == "U8" {
+        sqd_u8(value)
+    } else if T.name == "S32" {
+        sqd_s32(value)
+    } else if T.name == "S16" {
+        sqd_s16(value)
+    } else {
+        sqd_s8(value)
+    }
+}
+
+// The field `field` of a record or a case: a list has a line for each of its items.
+fn sqd_field<comptime F>(fields: SqdFields, field: Str) -> Result<F, Str> {
+    match F.kind {
+        .List(_) => fields.items(field, fn(item) { sqd_value(item) }),
+        _ => fields.one(field, fn(one) { sqd_value(one) }),
+    }
+}
+
+fn sqd_record<comptime T>(value: SqdValue) -> Result<T, Str> {
+    var names: List<Str> = []
+    comptime for f in T.fields {
+        names.push(f.name)
+    }
+    let fields = value.fields(T.name, names)?
+    Ok(T.make(f, if f.has_default { if fields.has(f.name) { sqd_field(fields, f.name)? } else { f.default } } else { sqd_field(fields, f.name)? }))
+}
+
+// The case of the enum `T` that the value is.
+fn sqd_case<comptime T>(value: SqdValue) -> Result<T, Str> {
+    var shapes: List<Str> = []
+    comptime for c in T.cases {
+        shapes.push(if c.holds == "nothing" { ".{c.name}" } else if c.holds == "one" { ".{c.name}(...)" } else { ".{c.name} {{ ... }}" })
+    }
+    let case = value.one_of(shapes)?
+    comptime for c in T.cases {
+        if c.holds == "nothing" {
+            if case == ".{c.name}" {
+                return Ok(c.make(f, nil))
+            }
+        } else if c.holds == "one" {
+            if case == ".{c.name}(...)" {
+                return Ok(c.make(f, sqd_value(value.held()?)?))
+            }
+        } else if case == ".{c.name} {{ ... }}" {
+            var names: List<Str> = []
+            comptime for f in c.fields {
+                names.push(f.name)
+            }
+            let fields = value.held()?.fields(c.name, names)?
+            return Ok(c.make(f, sqd_field(fields, f.name)?))
+        }
+    }
+    Err(value.wrong("one of {shapes.join(", ")}"))
+}

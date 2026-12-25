@@ -318,7 +318,7 @@ test "what is wrong with a let" {
         ("fn f() {{ const X = 1 }}", "1:10: a const is defined at the top level: inside a block, use let"),
         ("fake A {{ const X = 1; fn f() {{ const Y = 1 }} }}", "1:32: a const is defined at the top level: inside a block, use let"),
         ("fake A {{ const X = 1 }}; test \"t\" {{ const Y = 1 }}", "1:36: a const is defined at the top level: inside a block, use let"),
-        ("fn f() {{ comptime assert(x, \"x\") }}", "1:10: comptime assert goes at the top level: inside a block, use assert"),
+        ("fn f() {{ comptime assert(x, \"x\") }}", "1:10: comptime assert goes at the top level, or in a function with a comptime parameter: inside a block, use assert"),
         ("comptime assert", "1:10: comptime assert takes a condition and a message: comptime assert(x > 0, \"x is positive\")"),
         ("fn f() {{ pub let x = 5 }}", "1:10: pub is for what is defined at the top level"),
         ("fn f() {{ pub pub let x = 5 }}", "1:10: pub is for what is defined at the top level"),

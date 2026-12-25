@@ -459,7 +459,11 @@ fn the_prelude() {
     let block = crate::parser::parse(crate::session::PRELUDE).unwrap();
     let mut found = Vec::new();
     for stmt in &block.stmts {
-        if let StmtKind::Fn(def) = &stmt.kind {
+        // A function with a comptime parameter is checked in its copies, so
+        // `:type` says only its signature.
+        if let StmtKind::Fn(def) = &stmt.kind
+            && !def.source.contains("<comptime ")
+        {
             let line = pure(&mut session, def.name.as_ref().unwrap());
             if !line.ends_with("is pure") {
                 found.push(line);

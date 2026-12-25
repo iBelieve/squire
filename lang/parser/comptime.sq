@@ -13,6 +13,7 @@ use @/notes/{Filled, FunctionNote, Note}
 use @/tree/{Arg, Arm, CaseName, Claim, Expr, ExprKind, FieldPattern, FieldValue, Function, Generic, Integer, Maker, Name, Needed, Op, Param, Part, Pattern, Stmt, StmtKind, Type}
 use @/fixed/Fixed
 use @/numbers/whole
+use @/reflect/{CaseOf, Narrowed, Reflected}
 use @/types/{NEVER, Ty, WIDTHS, Width, width_named}
 use @/walk/calls
 
@@ -195,7 +196,7 @@ pub fn Checker.copy_for(self, call: ComptimeCall) -> Result<(Str, Option<Copy>),
     }
     let name = self.copy_name(call.of, comptime, given)
     let place = self.comptime.places.get(call.of)
-    let copier = Copier { types, values: values.copy(), fields: Map(), checker: self, wrong: None, fieldless: false, at: Pos { line: 1, col: 1 }, loops: None, elsewhere: place is None, bound: Set(), kept: Set() }
+    let copier = Copier { types: types.copy(), values: values.copy(), fields: Map(), cases: Map(), narrowed: Map(), checker: self, wrong: None, fieldless: false, at: Pos { line: 1, col: 1 }, loops: None, elsewhere: place is None, bound: Set(), kept: Set() }
     let made = copier.function(def)
     if let Some((at, message)) = copier.wrong {
         self.at = at
@@ -557,7 +558,7 @@ fn escaped(text: Str, quote: Char) -> Str {
 }
 
 /// The code that is the value: `u32(5)` for a number of a type other than Int's.
-fn Given.code(self, at: Pos) -> ExprKind {
+pub fn Given.code(self, at: Pos) -> ExprKind {
     let literal: ExprKind = match self.value {
         // The smallest Int has no literal of its size: it is one less than -(2^63 - 1).
         .Int(n) if n.negative && n.size > 0x7fff_ffff_ffff_ffff => .Binary { op: .Sub, left: Expr.of(at, .Negative(Expr.of(at, .Int(n.negated().previous())))), right: Expr.of(at, .Int(whole(1))) },
@@ -585,7 +586,7 @@ pub fn Checker.comptime_loop(self, name: Str, items: Expr, body: List<Stmt>, not
     let longer = match note.means {
         Some(known) => known,
         None => {
-            let copier = Copier { types: Map(), values: Map(), fields: Map(), checker: self, wrong: None, fieldless: false, at, loops: None, elsewhere: false, bound: Set(), kept: Set() }
+            let copier = Copier { types: Map(), values: Map(), fields: Map(), cases: Map(), narrowed: Map(), checker: self, wrong: None, fieldless: false, at, loops: None, elsewhere: false, bound: Set(), kept: Set() }
             let kind = copier.unrolled(at, name, items, body)
             if let Some((place, message)) = copier.wrong {
                 self.at = place
@@ -603,14 +604,19 @@ pub fn Checker.comptime_loop(self, name: Str, items: Expr, body: List<Stmt>, not
 }
 
 /// Makes the code of a copy: the same as the function's, with new notes and names.
-class Copier {
+pub class Copier {
     /// The comptime type parameters, and what each is in this copy.
-    types: Map<Str, Ty>,
+    var types: Map<Str, Ty>,
     /// The comptime parameters, and the variables of the `comptime for`s around the code
     /// that go over numbers: what each is in this copy.
     var values: Map<Str, Given>,
     /// The field that each `comptime for` around the code is at, by its variable.
-    var fields: Map<Str, Str>,
+    var fields: Map<Str, Reflected>,
+    /// The case that each `comptime for` over cases around the code is at, by its variable.
+    var cases: Map<Str, CaseOf>,
+    /// The variables that an `if x is c` around the code knows the case of, and the names
+    /// that the case's fields are bound to there.
+    var narrowed: Map<Str, Narrowed>,
     checker: Checker,
     /// The first thing found wrong, and where.
     var wrong: Option<(Pos, Str)>,
@@ -632,7 +638,7 @@ class Copier {
     var kept: Set<Str>,
 }
 
-fn Copier.fail(self, at: Pos, message: Str) -> ExprKind {
+pub fn Copier.fail(self, at: Pos, message: Str) -> ExprKind {
     if self.wrong is None {
         self.wrong = Some((at, message))
     }
@@ -670,17 +676,20 @@ fn Copier.function(self, def: Function) -> Function {
     }
 }
 
-fn Copier.stmts(self, stmts: List<Stmt>) -> List<Stmt> {
+pub fn Copier.stmts(self, stmts: List<Stmt>) -> List<Stmt> {
     stmts.iter().map(fn(s) {
         self.at = s.at
+        if s.comptime && s.kind is .Expr(_) {
+            return Stmt { kind: self.asserted(s.at, s.kind), comptime: false, ..s }
+        }
         Stmt { kind: self.stmt(s.kind), ..s }
     }).to_list()
 }
 
 /// Fail if code inside a `comptime for` names something else as its variable is named.
-fn Copier.binds(self, name: Str) {
-    if self.fields.contains_key(name) {
-        let _ = self.fail(self.at, "{name} is the field that comptime for gives here, so code inside it cannot name something else {name}")
+pub fn Copier.binds(self, name: Str) {
+    if self.fields.contains_key(name) || self.cases.contains_key(name) {
+        let _ = self.fail(self.at, "{name} is the {if self.fields.contains_key(name) { "field" } else { "case" }} that comptime for gives here, so code inside it cannot name something else {name}")
     } else if self.values.contains_key(name) {
         let _ = self.fail(self.at, "{name} is a number known as the program is built here, so code cannot name something else {name}")
     }
@@ -688,7 +697,7 @@ fn Copier.binds(self, name: Str) {
 }
 
 /// Whether `name` is a local where the code being copied is, not a const.
-fn Copier.is_local(self, name: Str) -> Bool { self.bound.contains(name) || self.checker.local(name) is Some(_) }
+pub fn Copier.is_local(self, name: Str) -> Bool { self.bound.contains(name) || self.checker.local(name) is Some(_) }
 
 /// The code, with a `let` first for each of `names` that it passes on by its name.
 fn Copier.keeping(self, names: List<Str>, body: List<Stmt>, at: Pos) -> List<Stmt> {
@@ -746,11 +755,11 @@ fn Copier.stmt(self, kind: StmtKind) -> StmtKind {
     }
 }
 
-fn Copier.optional(self, expr: Option<Expr>) -> Option<Expr> { expr.map(fn(e) { self.expr(e) }) }
+pub fn Copier.optional(self, expr: Option<Expr>) -> Option<Expr> { expr.map(fn(e) { self.expr(e) }) }
 
-fn Copier.exprs(self, exprs: List<Expr>) -> List<Expr> { exprs.iter().map(fn(e) { self.expr(e) }).to_list() }
+pub fn Copier.exprs(self, exprs: List<Expr>) -> List<Expr> { exprs.iter().map(fn(e) { self.expr(e) }).to_list() }
 
-fn Copier.expr(self, expr: Expr) -> Expr { Expr.of(expr.at, self.expr_kind(expr.at, expr.kind)) }
+pub fn Copier.expr(self, expr: Expr) -> Expr { Expr.of(expr.at, self.expr_kind(expr.at, expr.kind)) }
 
 fn Copier.expr_kind(self, at: Pos, kind: ExprKind) -> ExprKind {
     match kind {
@@ -767,12 +776,15 @@ fn Copier.expr_kind(self, at: Pos, kind: ExprKind) -> ExprKind {
         .Available(needed) => .Available(Needed { at: needed.at, name: fresh(needed.name) }),
         .Binary { op, left, right } => .Binary { op, left: self.expr(left), right: self.expr(right) },
         .Call { callee, args } => .Call { callee: self.expr(callee), args: self.call_args(callee, args) },
-        .Method { base, name, args } => self.method(base, name, args),
+        .Method { base, name, args } => self.method(at, base, name, args),
         .Index { base, index } => .Index { base: self.expr(base), index: self.expr(index) },
         .Field { base, name } => self.field(at, base, name),
         .Block(body) => .Block(self.stmts(body)),
         .Body(body) => .Body(self.stmts(body)),
-        .If { cond, then, otherwise } => .If { cond: self.expr(cond), then: self.stmts(then), otherwise: self.optional(otherwise) },
+        .If { cond, then, otherwise } => match self.if_case(at, cond, then, otherwise) {
+            Some(narrowed) => narrowed,
+            None => self.if_known(cond, then, otherwise),
+        },
         .IfAll { all, otherwise } => .IfAll { all: self.expr(all), otherwise: self.expr(otherwise) },
         .While { cond, body } => .While { cond: self.expr(cond), body: self.loop_body(body) },
         .WhileLet { at: pattern_at, pattern, value, body } => .WhileLet { at: pattern_at, pattern: self.pattern(pattern), value: self.expr(value), body: self.loop_body(body) },
@@ -784,6 +796,7 @@ fn Copier.expr_kind(self, at: Pos, kind: ExprKind) -> ExprKind {
         .Fn(def) => .Fn(self.function(def)),
         .Interp(parts) => .Interp(parts.iter().map(fn(p) { match p { .Code(e) => Part.Code(self.expr(e)), .Text(_) => p } }).to_list()),
         .Record { maker, fields, base } => .Record { maker: self.maker(maker), fields: self.field_values(fields), base: self.optional(base) },
+        .Match { subject: Expr { kind: .Field { base: Expr { kind: .Var(of), .. }, name: "kind" }, .. }, arms, .. } if self.types.contains_key(of.text) => self.kind_match(at, of.text, arms),
         .Match { subject, arms, form } => .Match { subject: self.expr(subject), arms: arms.iter().map(fn(a) { self.arm(a) }).to_list(), form },
         _ => kind,
     }
@@ -798,7 +811,7 @@ fn Copier.call_args(self, callee: Expr, args: List<Arg>) -> List<Arg> {
     }
 }
 
-fn Copier.args(self, args: List<Arg>) -> List<Arg> { args.iter().map(fn(a) { Arg { name: a.name, value: self.arg(a) } }).to_list() }
+pub fn Copier.args(self, args: List<Arg>) -> List<Arg> { args.iter().map(fn(a) { Arg { name: a.name, value: self.arg(a) } }).to_list() }
 
 /// An argument: one that names a value known as the program is built is passed on by
 /// that name, which may name a parameter of what it calls.
@@ -814,7 +827,7 @@ fn Copier.field_values(self, fields: List<FieldValue>) -> List<FieldValue> {
     fields.iter().map(fn(f) { FieldValue { name: f.name, value: self.expr(f.value) } }).to_list()
 }
 
-fn Copier.arm(self, arm: Arm) -> Arm { Arm { at: arm.at, pattern: self.pattern(arm.pattern), guard: self.optional(arm.guard), body: self.expr(arm.body) } }
+pub fn Copier.arm(self, arm: Arm) -> Arm { Arm { at: arm.at, pattern: self.pattern(arm.pattern), guard: self.optional(arm.guard), body: self.expr(arm.body) } }
 
 fn fresh_case(case: CaseName) -> CaseName { CaseName { owner: fresh(case.owner), ..case } }
 
@@ -866,74 +879,31 @@ fn Copier.ty(self, ty: Type) -> Type {
     }
 }
 
-// What a comptime type parameter gives.
-
-fn Copier.variable(self, at: Pos, name: Name) -> ExprKind {
-    // By how the code writes it: in a module, a type of its own of that name is the
-    // parameter here.
-    let text = name.text
-    if self.types.contains_key(text) {
-        return self.fail(at, "{text} is a type: what code can use of it is {text}.name, and {text}.fields in a comptime for")
-    }
-    if self.fields.contains_key(text) {
-        return self.fail(at, "{text} is a field, as comptime for gives it: use {text}.name, or x.field({text}) for the field of x")
-    }
-    if let Some(given) = self.values.get(text) {
-        return given.code(at)
-    }
-    .Var(fresh(name))
-}
-
-fn Copier.argument(self, at: Pos, name: Name) -> ExprKind {
-    match self.variable(at, name) {
-        .Var(copy) => .Argument(copy),
-        other => other,
-    }
-}
-
-/// `T.name`, `f.name`, or another field.
-fn Copier.field(self, at: Pos, base: Expr, name: Str) -> ExprKind {
-    let .Var(of) = base.kind else { return .Field { base: self.expr(base), name } }
-    if let Some(ty) = self.types.get(of.text) {
-        return match name {
-            "name" => .Str(without_modules(self.checker.shown(ty))),
-            "fields" => self.fail(at, "{of.text}.fields are for a comptime for: comptime for f in {of.text}.fields {{ ... }}"),
-            _ => self.fail(at, "a type gives {of.text}.name, and {of.text}.fields in a comptime for, not {of.text}.{name}"),
-        }
-    }
-    if let Some(field) = self.fields.get(of.text) {
-        return if name == "name" { .Str(field) } else { self.fail(at, "a field that comptime for gives has {of.text}.name, not {of.text}.{name}") }
-    }
-    .Field { base: self.expr(base), name }
-}
-
-/// `x.field(f)` is the field that `f` is at; other methods are as they are.
-fn Copier.method(self, base: Expr, name: Str, args: List<Arg>) -> ExprKind {
-    if name == "field" && args.len() == 1 and let Some(Arg { name: None, value: Expr { kind: .Var(f), .. } }) = args.first() and let Some(field) = self.fields.get(f.text) {
-        return .Field { base: self.expr(base), name: field }
-    }
-    .Method { base: self.expr(base), name, args: self.args(args) }
-}
-
-/// `comptime for name in T.fields { body }`: the body once for each field, in a block of its own.
+/// `comptime for name in T.fields { body }`, or `T.cases`: the body once for each field or
+/// case, in a block of its own.
 fn Copier.unrolled(self, at: Pos, name: Str, items: Expr, body: List<Stmt>) -> ExprKind {
     if let .Binary { op: .To, left, right } = items.kind {
         return self.counted(at, name, (left, right), body)
     }
-    let Some(fields) = self.fields_of(items) else { return .Nil }
-    if fields.len() == 0 {
+    let Some(each) = self.went_over(items) else { return .Nil }
+    let rounds = match each { .Fields(fields) => fields.len(), .Cases(cases) => cases.len() }
+    if rounds == 0 {
         self.fieldless = true
     }
     self.binds(name)
     let outside = self.loops
     self.loops = Some(0)
     var stmts: List<Stmt> = []
-    for field in fields {
-        self.fields.insert(name, field)
+    for i in 0..rounds {
+        match each {
+            .Fields(fields) => { self.fields.insert(name, fields[i]) }
+            .Cases(cases) => { self.cases.insert(name, cases[i]) }
+        }
         stmts.push(Stmt { at, end: at.line, public: false, kind: .Expr(Expr.of(at, .Block(self.stmts(body)))) })
     }
     self.loops = outside
     let _ = self.fields.remove(name)
+    let _ = self.cases.remove(name)
     stmts.push(Stmt { at, end: at.line, public: false, kind: .Expr(Expr.of(at, .Nil)) })
     .Block(stmts)
 }
@@ -976,34 +946,6 @@ fn Copier.counted(self, at: Pos, name: Str, bounds: (Expr, Expr), body: List<Stm
     let _ = self.values.remove(name)
     stmts.push(Stmt { at, end: at.line, public: false, kind: .Expr(Expr.of(at, .Nil)) })
     .Block(stmts)
-}
-
-/// The names of the fields of `T`, for `T.fields`.
-fn Copier.fields_of(self, items: Expr) -> Option<List<Str>> {
-    let wanted = "a comptime for goes over numbers known as the program is built, comptime for i in 0..4 {{ ... }}, or over the fields of a comptime type parameter, comptime for f in T.fields {{ ... }}"
-    let .Field { base: Expr { kind: .Var(of), .. }, name: "fields" } = items.kind else {
-        let _ = self.fail(items.at, wanted)
-        return None
-    }
-    let Some(ty) = self.types.get(of.text) else {
-        let _ = self.fail(items.at, wanted)
-        return None
-    }
-    let shown = without_modules(self.checker.shown(ty))
-    let found = match ty { .Named { name, .. } => self.checker.known.types.get(name), _ => None }
-    match found {
-        Some(info) => match info.body {
-            .Record(fields) => Some(fields.iter().map(fn(f) { f.0 }).to_list()),
-            _ => {
-                let _ = self.fail(items.at, "{of.text} is {shown} here, which has no fields: only a record's or a class's are known (not yet an enum's cases)")
-                None
-            }
-        },
-        None => {
-            let _ = self.fail(items.at, "{of.text} is {shown} here, which has no fields: only a record's or a class's are known")
-            None
-        }
-    }
 }
 
 test "numbers are worked out as the program is built" {
