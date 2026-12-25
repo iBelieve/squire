@@ -33,7 +33,7 @@ fn small() -> Superblock {
         orphan_file: None,
         huge_files: true,
         seed: None,
-        sound: true,
+        first: .Sound,
         groups_together: 1,
         spare_blocks: 0,
         copies: .InAll,
@@ -52,10 +52,10 @@ test "a superblock whose numbers do not fit is refused" {
         ..OnDisk.from_bytes(bytes(SIZE), 0)?
     }
     let disk = 9000 * 1024
-    assert_eq(good.superblock(disk, sound: true)?.groups(), 2)
-    assert_eq(good.superblock(disk - 1, sound: true), Err("the file system is larger than its disk"))
+    assert_eq(good.superblock(disk, .Sound)?.groups(), 2)
+    assert_eq(good.superblock(disk - 1, .Sound), Err("the file system is larger than its disk"))
     assert_eq(
-        OnDisk { block_shift: 6, ..good }.superblock(disk, sound: true),
+        OnDisk { block_shift: 6, ..good }.superblock(disk, .Sound),
         Err("the file system's blocks are larger than 32 KiB"),
     )
     for bad in [
@@ -67,7 +67,7 @@ test "a superblock whose numbers do not fit is refused" {
         OnDisk { blocks_per_group: 0, ..good },
         OnDisk { inodes_per_group: 8193, ..good },
     ] {
-        assert_eq(bad.superblock(disk, sound: true), damaged_superblock())
+        assert_eq(bad.superblock(disk, .Sound), damaged_superblock())
     }
 }
 

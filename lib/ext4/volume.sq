@@ -1,9 +1,9 @@
 use @/attributes/{Attribute, in_block, in_inode}
-use @/blocks/Blocks
+use @/blocks/{BlockNumber, Blocks}
 use @/directory/{Entry, TAIL, entries, without_tail}
-use @/extents/{Run, find_run}
+use @/extents/{Run, Tree, find_run}
 use @/inode/{Inode, sealed}
-use @/journal/Journal
+use @/journal/{Journal, MAX_JOURNAL, check_empty}
 use @/superblock/Superblock
 use disk/Disk
 
@@ -35,7 +35,33 @@ pub class Volume<D: Disk> {
 
 /// The file system on `disk`, to read it, or why it cannot be read.
 pub fn Volume<D>.open(disk: D) -> Result<Volume<D>, Str> {
-    Ok(volume(disk, Superblock.read(disk, false)?, None))
+    let made = volume(disk, Superblock.read(disk, false)?, None)
+    // The superblock would say so if there was anything to replay.
+    if made.superblock.first is .Lost && made.superblock.journal != 0 {
+        check_empty(made.blocks, made.journal_places()?)?
+    }
+    Ok(made)
+}
+
+/// Where on the disk each block of the journal is.
+pub fn Volume<D>.journal_places(self) -> Result<List<BlockNumber>, Str> {
+    let file = self.inode(self.superblock.journal)?
+    if !file.has_extents {
+        return Err("the file system's journal has no extents, as those of ext3 do not")
+    }
+    var places: List<BlockNumber> = []
+    for piece in Tree.read(self.blocks, file.map, file.seed)?.pieces {
+        if piece.block != places.len() {
+            return Err("the file system's journal is damaged")
+        }
+        if places.len() + piece.count > MAX_JOURNAL {
+            return Err("the file system's journal is too large, or damaged")
+        }
+        for place in piece.start..piece.start + piece.count {
+            places.push(BlockNumber(place))
+        }
+    }
+    Ok(places)
 }
 
 pub fn volume<D: Disk>(disk: D, superblock: Superblock, journal: Option<Journal>) -> Volume<D> {

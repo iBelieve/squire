@@ -23,7 +23,9 @@
 // Squire's own disks have (crates/store/src/lib.rs), and refuses others
 // (superblock.sq). On disks with checksums, it checks those of all it reads,
 // but files' contents, which have none (checksum.sq). What is on a disk is
-// not trusted: a damaged one gives errors, and never stops the program.
+// not trusted: a damaged one gives errors, and never stops the program. If only
+// the first superblock is damaged, a copy of it can do (copies.sq): always to
+// read the disk, but to write to it only if nothing that changed since is lost.
 //
 // A program's own tests can have a small disk in memory: `formatted(.Plain)`.
 pub use disk/Disk

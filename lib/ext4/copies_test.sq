@@ -1,0 +1,188 @@
+// Tests of what a damaged first superblock leaves of a small disk in memory.
+// crates/store/tests/ext4 has those on disks of e2fsprogs and Linux.
+use @/memory/{BLOCK, COPY_AT, Format, JOURNAL_AT, Memory, formatted}
+use @/superblock/{START, recovering}
+use @/volume/Volume
+
+const MAGIC_AT = 0x38
+const NONE = "the disk has no ext4 file system"
+const DAMAGED = "the file system's superblock is damaged"
+const LOST = "the file system's superblock is damaged: let e2fsck repair it before it is written to"
+const NOT_YET = "the file system's superblock is damaged, and its journal has changes that are not replayed: it cannot be read yet"
+const ERRORS = "the file system has errors to repair, with e2fsck, before it can be written to"
+
+/// A disk with the file `/a`.
+fn with_file(format: Format) -> Result<Memory, Str> {
+    let disk = formatted(format)?
+    let volume = Volume.open_to_write(disk)?
+    let _ = volume.write(volume.create(volume.root()?, "a")?, 0, bytes("hello"))?
+    volume.commit()?
+    Ok(disk)
+}
+
+/// `disk` as it is now, with other bits in byte `at` of its first superblock.
+fn damaged(disk: Memory, at: Int) -> Memory {
+    var data = bytes(disk.data)
+    data[START + at] ^= 0x15
+    Memory { data: data, left: -1 }
+}
+
+/// The names in the root folder.
+fn names(volume: Volume<Memory>) -> Result<List<Str>, Str> {
+    Ok(volume.list(volume.root()?)?.iter().map(fn(entry) { entry.name }).to_list())
+}
+
+fn why<T>(result: Result<T, Str>) -> Str {
+    match result {
+        Ok(_) => "",
+        Err(why) => why,
+    }
+}
+
+test "with a checksum, what a copy has too is written again" {
+    let good = with_file(.Checked)?
+    for at in [0x0, 0x4, 0x18, 0x20, MAGIC_AT, 0x4c, 0x58, 0x60, 0x68, 0x100, 0x175, 0x300] {
+        // A copy is found where the disk's groups are, so not without that.
+        if at == 0x18 || at == 0x20 {
+            assert_eq((at, why(Volume.open(damaged(good, at)))), (at, DAMAGED))
+            continue
+        }
+        let disk = damaged(good, at)
+        assert_eq((at, names(Volume.open(disk)?)?), (at, ["a"]))
+        assert(disk.data != good.data, "a disk that is only read is not written to")
+        let volume = Volume.open_to_write(disk)?
+        assert(disk.data == good.data, "byte {at} is not as it was")
+        let _ = volume.create(volume.root()?, "b")?
+        volume.commit()?
+        assert_eq(names(Volume.open(disk)?)?, ["a", "b"])
+    }
+    // The error stays one.
+    let disk = with_file(.Checked)?
+    disk.data[START + 0x3a] |= 2
+    disk.data = recovering(take(disk.data), START, false)
+    let broken = damaged(disk, 0x0)
+    assert_eq(why(Volume.open_to_write(broken)), ERRORS)
+    assert_eq(names(Volume.open(broken)?)?, ["a"])
+}
+
+test "a disk that lost what changed can only be read" {
+    for (format, at) in [(Format.Plain, MAGIC_AT), (.Wide, MAGIC_AT), (.Plain, 0x0), (.Checked, 0x10), (.Checked, 0x3fc)] {
+        let disk = damaged(with_file(format)?, at)
+        let before = bytes(disk.data)
+        assert_eq(names(Volume.open(disk)?)?, ["a"])
+        assert_eq(why(Volume.open_to_write(disk)), LOST)
+        assert(disk.data == before, "it was written to")
+    }
+}
+
+test "the journal can have the superblock" {
+    for format in [Format.Plain, .Checked] {
+        var replayed = 0
+        // The disk fails after each write and flush of a commit, until none is
+        // left to fail.
+        for left in 0..100 {
+            let disk = with_file(format)?
+            let volume = Volume.open_to_write(disk)?
+            let _ = volume.write(volume.create(volume.root()?, "b")?, 0, bytes("more"))?
+            disk.left = left
+            let done = volume.commit() is Ok(_)
+            // What is free is damaged, too, which no copy has.
+            let after = damaged(damaged(disk, MAGIC_AT), 0x10)
+            match Volume.open(after) {
+                Ok(read) => assert(names(read)? == if done { ["a", "b"] } else { ["a"] } || !done, "{left}: it was read half done"),
+                Err(why) => {
+                    assert_eq((left, why), (left, NOT_YET))
+                    let whole = Volume.open_to_write(after)?
+                    assert_eq((left, names(whole)?), (left, ["a", "b"]))
+                    whole.remove(whole.root()?, "b")?
+                    whole.commit()?
+                    assert_eq(names(Volume.open(after)?)?, ["a"])
+                    replayed += 1
+                }
+            }
+            if done {
+                break
+            }
+        }
+        assert(replayed > 0, "no journal had changes")
+    }
+}
+
+test "a file system that something took the place of does not come back" {
+    for format in [Format.Plain, .Checked] {
+        let good = with_file(format)?
+        // Its magic number wiped, or all of it, or another's there.
+        let wiped = Memory { data: bytes(good.data), left: -1 }
+        wiped.data.set_le(START + MAGIC_AT, u16(0))
+        assert_eq(why(Volume.open(wiped)), NONE)
+        assert_eq(why(Volume.open_to_write(wiped)), NONE)
+        wiped.data.set_bytes(START, bytes(BLOCK))
+        assert_eq(why(Volume.open(wiped)), NONE)
+        wiped.data.set_bytes(START, bytes([u8(0xa5)].repeat(BLOCK)))
+        assert_eq(why(Volume.open(wiped)), NONE)
+        // One with another UUID, or made at another time.
+        for at in [0x68, 0x108] {
+            let other = damaged(damaged(damaged(good, at), MAGIC_AT), 0x10)
+            assert_eq((at, why(Volume.open(other))), (at, NONE))
+        }
+    }
+}
+
+test "a copy has to be sound, and where it belongs" {
+    for format in [Format.Plain, .Checked] {
+        // Its magic number, its group, how many blocks the disk has, and its
+        // journal, which is on another disk.
+        for (at, value) in [(MAGIC_AT, 0), (0x5a, 3), (0x4, 0), (0xe0, 0)] {
+            let disk = damaged(with_file(format)?, MAGIC_AT)
+            if at == MAGIC_AT || at == 0x5a {
+                disk.data.set_le(COPY_AT + at, u16(value))
+            } else {
+                disk.data.set_le(COPY_AT + at, u32(value))
+            }
+            disk.data = recovering(take(disk.data), COPY_AT, false)
+            assert_eq((at, why(Volume.open(disk))), (at, NONE))
+        }
+    }
+    let disk = damaged(with_file(.Checked)?, MAGIC_AT)
+    disk.data[COPY_AT + 0x300] = 1
+    assert_eq(why(Volume.open(disk)), NONE)
+    // A feature this does not know.
+    let new = damaged(with_file(.Plain)?, MAGIC_AT)
+    new.data[COPY_AT + 0x63] = 0x80
+    assert_eq(why(Volume.open(new)), "the file system has unknown features (80000000)")
+    assert_eq(why(Volume.open(Memory { data: bytes(1024), left: -1 })), "the disk is too small to have a file system")
+}
+
+test "errors that the disk noted are not forgotten" {
+    let disk = with_file(.Plain)?
+    disk.data[START + 0x3a] |= 2
+    assert_eq(why(Volume.open_to_write(damaged(disk, MAGIC_AT))), ERRORS)
+
+    // The journal's first block says that it was stopped for one: its
+    // changes are ready to be replayed.
+    for left in 0..100 {
+        let half = with_file(.Plain)?
+        let volume = Volume.open_to_write(half)?
+        let _ = volume.create(volume.root()?, "b")?
+        half.left = left
+        assert(volume.commit() is Err(_), "no journal had changes")
+        if half.data.u32_be(JOURNAL_AT * BLOCK + 0x1c) != 0 {
+            let after = damaged(half, MAGIC_AT)
+            after.data.set_be(JOURNAL_AT * BLOCK + 0x20, u32(5))
+            let before = bytes(after.data)
+            assert_eq(why(Volume.open_to_write(after)), ERRORS)
+            assert(after.data == before, "it was written to")
+            break
+        }
+    }
+}
+
+test "a journal with commits of the shorter form is not empty" {
+    let disk = damaged(with_file(.Plain)?, MAGIC_AT)
+    let journal = JOURNAL_AT * BLOCK
+    disk.data.set_be(journal + 0x28, u32(0x20))
+    assert_eq(why(Volume.open(disk)), NOT_YET)
+    // Its first block is no journal's.
+    disk.data.set_be(journal, u32(0))
+    assert_eq(why(Volume.open(disk)), "the file system's journal is damaged")
+}

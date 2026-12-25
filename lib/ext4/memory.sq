@@ -5,7 +5,7 @@ use @/checksum/{NOTHING, crc32c, file_seed, sum_without}
 use @/directory/{TAIL, first_block, with_tail}
 use @/extents/{ROOT_SIZE, leaf}
 use @/inode/{new_inode, sealed}
-use @/superblock/{START, recovering}
+use @/superblock/{SIZE, START, recovering}
 use disk/{Disk, SECTOR}
 
 /// The size of its blocks, and how many it and each of its groups has.
@@ -31,6 +31,13 @@ const USED = JOURNAL_AT + JOURNAL_SIZE
 
 /// The size of a descriptor on a disk that is `Wide`.
 const WIDE_SIZE = 64
+
+/// What tells it from other disks, and when it was made.
+const UUID = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+const MADE = 1_000_000
+
+/// Where the second group has its copy of the superblock.
+pub const COPY_AT = (1 + PER_GROUP) * BLOCK
 
 /// The features of a disk, other than those that all of them have.
 pub enum Format {
@@ -101,6 +108,7 @@ pub fn formatted(format: Format) -> Result<Memory, Str> {
         // What names are hashed with, of which the bytes are signed numbers.
         (0xec, 0x5e1f_0c2a),
         (0xfc, 1),
+        (0x108, MADE),
         (0x160, 1),
     ] {
         data.set_le(START + at, u32(value))
@@ -108,6 +116,7 @@ pub fn formatted(format: Format) -> Result<Memory, Str> {
     data.set_le(START + 0x38, u16(0xef53))
     data.set_le(START + 0x58, u16(INODE))
     data.set_le(START + 0xfe, u16(descriptor))
+    data.set_bytes(START + 0x68, uuid())
     data.set_bytes(START + 0x78, bytes("memory"))
 
     for group in 0..2 {
@@ -133,7 +142,19 @@ pub fn formatted(format: Format) -> Result<Memory, Str> {
     for (at, value) in [(0, 0xc03b3998), (4, 4), (0xc, BLOCK), (0x10, JOURNAL_SIZE), (0x14, 1), (0x18, 1)] {
         data.set_be(JOURNAL_AT * BLOCK + at, u32(value))
     }
-    Ok(Memory { data: if format == .Checked { with_checksums(data) } else { data }, left: -1 })
+    Ok(Memory { data: with_copy(if format == .Checked { with_checksums(data) } else { data }), left: -1 })
+}
+
+pub fn uuid() -> Bytes {
+    bytes(UUID.iter().map(fn(n) { u8(n) }).to_list())
+}
+
+/// The disk `data` with a copy of its superblock, which says of which group it
+/// is.
+fn with_copy(own data: Bytes) -> Bytes {
+    data.set_bytes(COPY_AT, data[START..START + SIZE])
+    data.set_le(COPY_AT + 0x5a, u16(1))
+    recovering(data, COPY_AT, false)
 }
 
 /// The disk `data`, `Checked` but for its checksums, with them.

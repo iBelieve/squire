@@ -13,7 +13,7 @@
 // to write, but can replay a journal that Linux wrote with them.
 use @/blocks/{BlockNumber, Blocks}
 use @/checksum/{NOTHING, crc32c, sum_without}
-use @/superblock/{START, SIZE, damaged_superblock, place_of_start, recovering}
+use @/superblock/{START, SIZE, has_errors, lost_superblock, place_of_start, recovering}
 use disk/{Disk, SECTOR, read_bytes}
 
 /// What each of its own blocks starts with.
@@ -51,6 +51,12 @@ record Features be {
 const REVOKES = u32(0x1)
 const WIDE = u32(0x2)
 const CHECKSUMS = u32(0x10)
+
+/// The one of commits that Linux writes in a shorter form, after the others.
+const QUICK = u32(0x20)
+
+/// Where the first block has the error that the journal was stopped for, or 0.
+const ERROR_AT = 0x20
 
 /// Which checksum its first block says it has, where that has its own, and
 /// how many bytes of it that is of.
@@ -136,7 +142,25 @@ pub class Journal {
 /// The journal in the blocks `places`, after finishing what a crash left in
 /// it. If the superblock on the disk is not `sound`, that has to give it a new
 /// one. It still says that there may be something to replay, until `rest`.
-pub fn Journal.open<D: Disk>(blocks: Blocks<D>, own places: List<BlockNumber>, sound: Bool) -> Result<Journal, Str> {
+pub fn Journal.open<D: Disk>(blocks: Blocks<D>, places: List<BlockNumber>, sound: Bool) -> Result<Journal, Str> {
+    let journal = Journal.find(blocks, places)?
+    journal.replay(blocks, sound)?
+    Ok(journal)
+}
+
+/// Fail unless the journal in the blocks `places` has nothing to replay.
+pub fn check_empty<D: Disk>(blocks: Blocks<D>, places: List<BlockNumber>) -> Result<Nil, Str> {
+    let journal = Journal.find(blocks, places)?
+    let log = Log.from_bytes(journal.log, 0)?
+    let quick = log.kind == LOG_2 && Features.from_bytes(journal.log, 0)?.incompat & QUICK != 0
+    if log.start != 0 || quick {
+        return Err("the file system's superblock is damaged, and its journal has changes that are not replayed: it cannot be read yet")
+    }
+    Ok(nil)
+}
+
+/// The journal in the blocks `places`, as it is.
+fn Journal.find<D: Disk>(blocks: Blocks<D>, places: List<BlockNumber>) -> Result<Journal, Str> {
     if places.len() < 2 {
         return damaged()
     }
@@ -148,7 +172,7 @@ pub fn Journal.open<D: Disk>(blocks: Blocks<D>, own places: List<BlockNumber>, s
         int(log.block_size) != blocks.size || length > places.len() || first < 1 || first >= length {
         return damaged()
     }
-    let journal = Journal {
+    Ok(Journal {
         places: places[0..length],
         first: first,
         size: blocks.size,
@@ -157,9 +181,7 @@ pub fn Journal.open<D: Disk>(blocks: Blocks<D>, own places: List<BlockNumber>, s
         sequence: log.sequence,
         stale: true,
         broken: false,
-    }
-    journal.replay(blocks, sound)?
-    Ok(journal)
+    })
 }
 
 fn damaged<T>() -> Result<T, Str> {
@@ -331,14 +353,19 @@ fn Journal.replay<D: Disk>(self, blocks: Blocks<D>, sound: Bool) -> Result<Nil, 
     if log.start != 0 {
         let found = self.ended(blocks, int(log.start), self.form(features)?)?
         let (home, _) = place_of_start(blocks.size)
-        if !sound && !found.copies.iter().any(fn(copy) { copy.to == home }) {
-            return damaged_superblock()
+        if !sound {
+            if !found.copies.iter().any(fn(copy) { copy.to == home }) {
+                return lost_superblock()
+            }
+            if self.log.u32_be(ERROR_AT) != 0 {
+                return has_errors()
+            }
         }
         self.put_back(blocks, found)?
         blocks.flush()?
     }
     if log.start == 0 && !sound {
-        return damaged_superblock()
+        return lost_superblock()
     }
     // Linux gives an empty journal features again as it needs them.
     if log.kind == LOG_2 {

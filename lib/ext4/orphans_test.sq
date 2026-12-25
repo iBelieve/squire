@@ -3,7 +3,7 @@
 // on disks that Linux left.
 use @/checksum/NOTHING
 use @/inode/sealed
-use @/memory/{BLOCK, Format, INODE, Memory, ROOT_AT, formatted, inode_at}
+use @/memory/{BLOCK, Format, INODE, Memory, ROOT_AT, formatted, inode_at, uuid}
 use @/superblock/{START, recovering}
 
 /// Where the superblock has the first of the list, the features that only
@@ -13,7 +13,7 @@ const FEATURES = START + 0x64
 const LIST = START + 0x280
 
 /// What the checksums of a disk in memory go on from.
-fn disk_seed() -> U32 { crc32c(NOTHING, bytes(16)) }
+fn disk_seed() -> U32 { crc32c(NOTHING, uuid()) }
 
 /// `count` bytes that are not zero.
 fn filled(count: Int) -> Bytes {
