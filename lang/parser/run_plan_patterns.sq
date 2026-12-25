@@ -1,0 +1,288 @@
+// The steps of patterns: `match`, and the parts of `let`s and loops that take a value apart.
+//
+// A pattern's steps go to a place if the value does not fit, and otherwise leave each part that
+// it names in a place. What it leaves out that holds a resource drops, unless the match only
+// looks.
+use @/numbers/whole
+use @/run_code/{Place, Step}
+use @/run_plan/{Holding, Known, Plan}
+use @/run_value/{Value, int_value}
+use @/known/Held
+use @/tree/{Arm, Expr, FieldPattern, Form, Integer, Maker, Name, Pattern}
+use @/types/Ty
+
+/// What a pattern found in a value that fits: the parts that it names, and the places of those
+/// that hold a resource and that it does not name.
+pub record Fit { named: List<(Name, Int, Ty)>, left_out: List<Int> }
+
+/// A pattern being made: whether it only looks at the value, and where one goes that does not
+/// fit.
+class Fitting {
+    is_lent: Bool,
+    var misfit: Place,
+    var named: List<(Name, Int, Ty)>,
+    var left_out: List<Int>,
+}
+
+/// Whether a match on `expr` (or a `let` taking it apart) only looks, lending what it names: a
+/// field, a global or a lent variable. Otherwise it takes the value.
+pub fn Plan.lends(self, expr: Expr) -> Bool {
+    if expr.note.means is None and let Some(name) = expr.variable() {
+        return match self.lookup(name) { Some(Known { holding, .. }) => holding is .Lent | .Loan, None => true }
+    }
+    expr.stays()
+}
+
+/// Put the value that is matched in a place of its own.
+pub fn Plan.subject(self, expr: Expr, is_lent: Bool) -> Result<Int, Str> {
+    let at = self.place()
+    if is_lent { self.into(expr, at)? } else { self.take(expr, at)? }
+    Ok(at)
+}
+
+/// Match the value at the place, a `ty`, against `pattern`, going to `misfit` if it does not
+/// fit (a `let`'s always does).
+pub fn Plan.fits(self, pattern: Pattern, at: Int, ty: Ty, is_lent: Bool, misfit: Option<Place>) -> Result<Fit, Str> {
+    let fitting = Fitting { is_lent, misfit: misfit.unwrap_or(Place { at: 0 }), named: [], left_out: [] }
+    self.pattern(fitting, pattern, at, ty.open().unlent())?
+    Ok(Fit { named: list(fitting.named), left_out: list(fitting.left_out) })
+}
+
+/// Drop the parts that a match left out, the last first.
+pub fn Plan.drop_left_out(self, fit: Fit) {
+    if fit.left_out.len() > 0 {
+        self.emit(.Change(.Keep(.Drop(fit.left_out))))
+    }
+}
+
+/// The names of a pattern are the scope's.
+pub fn Plan.name_parts(self, fit: Fit, holding: Holding) {
+    for (name, at, ty) in fit.named {
+        self.define_name(name, at, is_var: false, holding, ty)
+    }
+}
+
+fn Plan.pattern(self, fitting: Fitting, pattern: Pattern, at: Int, ty: Ty) -> Result<Nil, Str> {
+    let misfit = fitting.misfit
+    match pattern {
+        .Any => if !fitting.is_lent && self.may_own(ty) { fitting.left_out.push(at) },
+        .Bind(name) => fitting.named.push((name, at, ty)),
+        .Case { case, inner } => {
+            self.emit(.IsCase { of: at, kind: self.program.kind(case.whole()), misfit })
+            if let Some(within) = inner and let .One(held) = self.held_by(ty, case.name) {
+                let part = self.place()
+                self.emit(.Field { of: at, at: 0, to: part })
+                return self.pattern(fitting, within, part, held)
+            }
+        }
+        .Fields { maker, fields, .. } => return self.fields_pattern(fitting, maker, fields, at, ty),
+        .Tuple(parts) => {
+            for (i, (_, part_ty)) in self.fields_of(ty).iter().enumerate() {
+                self.part(fitting, parts[i], .Field { of: at, at: i, to: self.next }, part_ty)?
+            }
+        }
+        .Or(either) => return self.either_pattern(fitting, pattern, either, at, ty),
+        .Const(name) => match self.program.checker.with_values(pattern) {
+            .Const(_) => return Err("{name.means} has no known value"),
+            value => return self.pattern(fitting, value, at, ty),
+        },
+        .Range { start, end, included, .. } => self.in_range(at, ty, start, end, included, misfit),
+        // A number that the type cannot hold never matches.
+        .Int(n) => if ty.width().map(fn(width) { width.fits(n) }).unwrap_or(true) { self.must_be(at, int_value(n.held()), misfit) } else { self.go(misfit) },
+        .Char(ch) => self.must_be(at, if ty is .Integer(_) { int_value(int(ch)) } else { .Char(ch) }, misfit),
+        .Bool(b) => self.must_be(at, .Bool(b), misfit),
+        .Str(text) => self.must_be(at, .Str(text), misfit),
+    }
+    Ok(nil)
+}
+
+fn Plan.must_be(self, of: Int, value: Value, misfit: Place) { self.emit(.Flow(.Is { of, value, misfit })) }
+
+/// Match a part of the value, which `step` puts in the next place.
+fn Plan.part(self, fitting: Fitting, pattern: Pattern, step: Step, ty: Ty) -> Result<Nil, Str> {
+    // Nothing to look at, or to drop.
+    if pattern is .Any && (fitting.is_lent || !self.may_own(ty)) {
+        return Ok(nil)
+    }
+    let at = self.place()
+    self.emit(step)
+    self.pattern(fitting, pattern, at, ty)
+}
+
+/// What the case `name` of the enum `ty` holds.
+fn Plan.held_by(self, ty: Ty, name: Str) -> Held {
+    let .Named { name: owner, args } = ty else { return .Nothing }
+    let Some(info) = self.program.checker.known.types.get(owner) else { return .Nothing }
+    match info.body.case(name) {
+        Some(.One(held)) => .One(held.with_params(args)),
+        Some(.Fields(fields)) => .Fields(fields.iter().map(fn(field) { (field.0, field.1.with_params(args)) }).to_list()),
+        _ => .Nothing,
+    }
+}
+
+/// Match a record's fields, or a case's, in the order that the type defines them.
+fn Plan.fields_pattern(self, fitting: Fitting, maker: Maker, patterns: List<FieldPattern>, at: Int, ty: Ty) -> Result<Nil, Str> {
+    let fields = match maker {
+        .Record(_) => self.fields_of(ty),
+        .Case(case) => {
+            self.emit(.IsCase { of: at, kind: self.program.kind(case.whole()), misfit: fitting.misfit })
+            match self.held_by(ty, case.name) { .Fields(held) => held, _ => [] }
+        }
+    }
+    for (i, (name, field_ty)) in fields.iter().enumerate() {
+        let inner = match patterns.iter().find(fn(one) { one.name == name }) { Some(found) => found.pattern, None => Pattern.Any }
+        self.part(fitting, inner, .Field { of: at, at: i, to: self.next }, field_ty)?
+    }
+    Ok(nil)
+}
+
+/// Match `either`, the patterns between the `|`s of `pattern`: the first that fits. What it
+/// names goes in the same places, whichever that is.
+fn Plan.either_pattern(self, fitting: Fitting, pattern: Pattern, either: List<Pattern>, at: Int, ty: Ty) -> Result<Nil, Str> {
+    let names = pattern.names()
+    let to = names.iter().map(fn(_name) { self.place() }).to_list()
+    var types: List<Ty> = []
+    var found: List<Fitting> = []
+    let fits = either.iter().map(fn(_one) { Place { at: 0 } }).to_list()
+    let next = either.iter().map(fn(_one) { Place { at: 0 } }).to_list()
+    for (i, one) in either.iter().enumerate() {
+        let inner = Fitting { is_lent: fitting.is_lent, misfit: next[i], named: [], left_out: [] }
+        self.pattern(inner, one, at, ty)?
+        for (n, name) in names.iter().enumerate() {
+            let (_, part, part_ty) = inner.named.iter().find(fn(other) { other.0.means == name.means }).ok_or("a pattern between | does not name {name.text}")?
+            self.emit(.Copy { from: part, to: to[n] })
+            if i == 0 {
+                types.push(part_ty)
+            }
+        }
+        self.go(fits[i])
+        self.land(next[i])
+        found.push(inner)
+    }
+    self.go(fitting.misfit)
+    if names.len() == 0 {
+        // The whole value is left out, whichever fits.
+        for place in fits {
+            self.land(place)
+        }
+        if !fitting.is_lent && self.may_own(ty) {
+            fitting.left_out.push(at)
+        }
+        return Ok(nil)
+    }
+    self.only_left_out(fitting, found, fits)
+    for (n, name) in names.iter().enumerate() {
+        fitting.named.push((name, to[n], types[n]))
+    }
+    Ok(nil)
+}
+
+/// Each of several patterns that fits goes to its own of `fits`: what the others leave out is
+/// not left out then.
+fn Plan.only_left_out(self, fitting: Fitting, found: List<Fitting>, fits: List<Place>) {
+    let end = Place { at: 0 }
+    for (i, one) in found.iter().enumerate() {
+        self.land(fits[i])
+        for (k, other) in found.iter().enumerate() {
+            if k != i {
+                for at in other.left_out {
+                    self.emit(.Set { value: .Nil, to: at })
+                }
+            }
+        }
+        if i + 1 < found.len() {
+            self.go(end)
+        }
+        for at in one.left_out {
+            fitting.left_out.push(at)
+        }
+    }
+    self.land(end)
+}
+
+/// The number of a character past the last.
+let CHARS = 0x10ffff
+
+fn Plan.in_range(self, of: Int, ty: Ty, start: Option<Integer>, end: Option<Integer>, included: Bool, misfit: Place) {
+    let (least, most) = match ty.width() { Some(width) => (width.min(), width.max()), None => (whole(0), whole(CHARS)) }
+    let low = start.unwrap_or(least)
+    let high = match end { Some(last) if included => last, Some(after) => after.previous(), None => most }
+    if high.is_less(low) { self.go(misfit) } else { self.emit(.Flow(.IsIn { of, low: low.held(), high: high.held(), misfit })) }
+}
+
+// Matches.
+
+/// `match subject {{ ... }}`.
+pub fn Plan.match_arms(self, expr: Expr, subject: Expr, arms: List<Arm>, form: Form, to: Int) -> Result<Nil, Str> {
+    // `is` only looks at a variable too.
+    let is_lent = (form is .Is && subject.stays()) || self.lends(subject)
+    let at = self.subject(subject, is_lent)?
+    let ty = subject.ty()
+    let holds = self.held.len()
+    if is_lent {
+        self.lend(ty, at)
+    }
+    let done = Place { at: 0 }
+    let line = self.line
+    let holding = if is_lent { Holding.Lent } else if subject.note.is_lent { Holding.Loan } else { Holding.Own }
+    for (i, arm) in arms.iter().enumerate() {
+        let next = Place { at: 0 }
+        self.for_now(fn() {
+            let inside = self.held.len()
+            self.scopes.push([])
+            let fit = self.fits(arm.pattern, at, ty, is_lent, Some(next))?
+            if let Some(guard) = arm.guard {
+                self.guard(expr, i, guard, fit, next, if is_lent { None } else { Some((at, ty)) })?
+            }
+            self.goes(expr.note, 2 * i)
+            self.name_parts(fit, holding)
+            self.drop_left_out(fit)
+            self.line = int(arm.at.line)
+            self.arm_value(arm.body, form, to)?
+            self.end_held(from: inside)
+            let _ = self.scopes.pop()
+            self.line = line
+            self.go(done)
+            Ok(nil)
+        })?
+        self.land(next)
+    }
+    self.emit(.Flow(.NoArm(at)))
+    self.land(done)
+    self.end_held(from: holds)
+    Ok(nil)
+}
+
+/// The value of an arm goes to the place. Without an else, nothing takes that of an `if let`.
+fn Plan.arm_value(self, body: Expr, form: Form, to: Int) -> Result<Nil, Str> {
+    if !(form is .IfLet) {
+        return self.take(body, to)
+    }
+    let value = self.place()
+    self.take(body, value)?
+    self.drop_made(body, value)
+    self.emit(.Set { value: .Nil, to })
+    Ok(nil)
+}
+
+/// The guard of arm `i`, whose pattern fits: go to `next` if it is false. It only looks at
+/// what the pattern names; until it is true, the value matched, `taken`, is whole and the
+/// match's.
+fn Plan.guard(self, expr: Expr, i: Int, guard: Expr, fit: Fit, next: Place, taken: Option<(Int, Ty)>) -> Result<Nil, Str> {
+    let passes = Place { at: 0 }
+    let holds = self.held.len()
+    if let Some((at, ty)) = taken {
+        self.hold(ty, at)
+    }
+    self.scopes.push([])
+    self.name_parts(fit, .Lent)
+    self.line = int(guard.at.line)
+    let cond = self.value(guard)?
+    let _ = self.scopes.pop()
+    self.forget_held(holds)
+    self.emit(.When { cond, to: passes })
+    self.goes(expr.note, 2 * i + 1)
+    self.go(next)
+    self.land(passes)
+    Ok(nil)
+}

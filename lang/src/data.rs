@@ -811,7 +811,7 @@ impl Reader<'_> {
                 _ => Value::Char(*c),
             },
             Expr::Str(text) => Value::Str(text.clone()),
-            Expr::List(items, _) if let Some(item) = held => {
+            Expr::List(items) if let Some(item) = held => {
                 let items: Vec<_> = items.iter().map(|i| self.default(i, item, pos)).collect();
                 Value::List(items.into_iter().collect::<Option<_>>()?)
             }

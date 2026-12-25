@@ -104,18 +104,9 @@ interface syntax {
     imports: list<%import>,
   }
 
-  /// The values of the program's consts, each one's name first (lang/src/compile/given.rs
-  /// writes them): the numbers count texts and Bytes from 0.
-  record consts {
-    numbers: list<u32>,
-    texts: list<string>,
-    bytes: list<list<u8>>,
-  }
-
   /// What it is compiled with, besides its code.
   record given {
     runtime: runtime,
-    consts: consts,
     proofs: proofs,
     making: making,
   }
@@ -327,6 +318,71 @@ interface syntax {
     no(string),
   }
 
+  record values {
+    numbers: list<u32>,
+    texts: list<string>,
+    floats: list<f64>,
+    bytes: list<list<u8>>,
+  }
+
+  /// What came of a call: how many steps it took, and why it failed.
+  record called {
+    steps: s64,
+    /// None too if one of its arguments could not be made.
+    failure: option<failure>,
+    is-made: bool,
+    /// Whether it gave a None.
+    is-none: bool,
+  }
+
+  /// A file that a const embeds: the line and the path that name it, and what is in it or why it
+  /// cannot be read.
+  record embedded {
+    line: u32,
+    path: string,
+    given: result<list<u8>, string>,
+  }
+
+  /// Why it failed.
+  record failure {
+    message: string,
+    /// Whether a contract or a rule of a type is false.
+    contract: bool,
+    /// The line, in the source of the statement at the top level.
+    line: u32,
+    /// The functions that it was in, innermost first, each with its line unless it is the
+    /// prelude's.
+    within: list<tuple<string, option<u32>>>,
+    /// Why a global that it used has no value.
+    note: option<string>,
+  }
+
+  /// What code did.
+  record ran {
+    printed: list<string>,
+    failure: option<failure>,
+  }
+
+  /// Why the consts have no values.
+  variant unbuilt {
+    /// One embeds this file.
+    reads(unbuilt-reads),
+    wrong(problem),
+  }
+
+  /// The fields of `unbuilt`'s `reads`.
+  record unbuilt-reads {
+    line: u32,
+    path: string,
+  }
+
+  /// Which way the code went at an expression, by the number of its note, and which functions it
+  /// called, by name and line.
+  record went {
+    ways: list<tuple<u32, s64>>,
+    called: list<tuple<string, u32>>,
+  }
+
   /// The world of a file, as code that crosses to and from it needs it.
   record boundary {
     known: world-types,
@@ -426,6 +482,34 @@ interface syntax {
     stays-inside: func(name: string) -> bool;
     /// The type of the expression `source`, without running it.
     type-of: func(source: string) -> result<string, problem>;
+    /// Run the last input at a prompt: gives the lines to show, and whether it failed, which
+    /// forgets what it defined. If it `is_long`, errors say on which line.
+    run: func(is-long: bool) -> tuple<list<string>, bool>;
+    /// Drop all that the inputs defined: gives the lines to show.
+    reset: func() -> list<string>;
+    /// How the value of a global shows.
+    shown: func(name: string) -> option<string>;
+    /// Work out the program's consts, with the files that they embed: if one is missing, call
+    /// this again with it. If `notes_ways`, it is for tests, and `went` is to say which ways
+    /// the code goes.
+    build: func(files: list<embedded>, notes-ways: bool) -> result<_, unbuilt>;
+    /// The value of a global, if it is data: a const, or any once `get_ready` ran.
+    value: func(name: string) -> option<values>;
+    /// Run the program that was checked, in up to so many steps.
+    whole: func(most-steps: s64) -> ran;
+    /// Run the test at that place among the program's statements. Each import of its world is
+    /// the error in `imports` to call.
+    test: func(place: u32, imports: list<string>) -> ran;
+    /// Which ways the code of the program went in the tests that ran.
+    went: func() -> went;
+    /// Set the program's globals, to call its functions in up to so many steps each.
+    get-ready: func(imports: list<string>, most-steps: s64) -> result<_, string>;
+    /// Call a function with these arguments (lang/parser/run_data.sq).
+    call: func(name: string, args: values) -> called;
+    /// How what the last call gave shows, or the one before it.
+    last: func(is-before: bool) -> string;
+    /// Whether the last two calls gave the same.
+    are-equal: func() -> bool;
   }
 
   /// The tokens of `source`, whose first line is number `line`.

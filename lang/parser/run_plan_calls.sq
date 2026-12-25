@@ -1,0 +1,334 @@
+// The steps of calls: of the program's functions, of function values and of the built-in
+// functions, with what they lend and give away.
+use @/builtins/is_place_form
+use @/calls/HOST
+use @/run_code/{Passing, Place, TaskCall}
+use @/run_plan/{Plan, Program}
+use @/steps/shares_late
+use @/tree/{Arg, Expr}
+use @/types/Ty
+
+/// What a call is given: its arguments are `count` places from `first`, and `uses` is the
+/// place with what they use, if they may use something.
+record Given { first: Int, count: Int, uses: Option<Int> }
+
+/// The call `expr` of `callee`.
+pub fn Plan.call(self, expr: Expr, callee: Expr, args: List<Expr>, to: Int) -> Result<Nil, Str> {
+    // `Counter(args)`: `Counter.new(args)`.
+    if let Some(.Static(made)) = expr.note.callee {
+        return self.call_global(made, args, to)
+    }
+    let kind = callee.runs()
+    if let .Case(case) = kind {
+        let from = self.place()
+        self.take(args[0], from)?
+        self.emit(.Make(.Case { kind: self.program.kind(case.whole()), from, to }))
+        return Ok(nil)
+    }
+    if let .Var(name) | .Argument(name) = kind and self.lookup(name.means) is None {
+        return if self.program.checker.known.globals.contains_key(name.means) { self.call_global(name.means, args, to) } else { self.call_built_in(name.means, args, to) }
+    }
+    let f = self.value(callee)?
+    // A function value is lent what it is given.
+    let given = self.given(args, [])?
+    self.emit_call(.CallValue { f, first: given.first, count: given.count, to })
+    self.called(given, to)
+    Ok(nil)
+}
+
+/// A call of the global function `name`, perhaps a method, whose object is the first argument.
+pub fn Plan.call_global(self, name: Str, args: List<Expr>, to: Int) -> Result<Nil, Str> {
+    let owned = match self.program.fns.get(name) { Some(def) => def.params.iter().map(fn(param) { param.owned }).to_list(), None => [] }
+    let given = self.given(args, owned)?
+    self.emit_call(.Call { f: self.program.global(name), first: given.first, count: given.count, to })
+    self.called(given, to)
+    Ok(nil)
+}
+
+/// `base.name(args)`.
+pub fn Plan.method(self, expr: Expr, base: Expr, name: Str, args: List<Arg>, to: Int) -> Result<Nil, Str> {
+    let all = expr.all_args(args)
+    match expr.note.callee {
+        Some(.Method(method)) => self.call_global(method, [base] + all, to),
+        Some(.Static(f)) => self.call_global(f, all, to),
+        Some(.Trait(method)) => {
+            let given = self.given([base] + all, [])?
+            self.emit_call(.Flow(.CallTrait { method, first: given.first, count: given.count, to }))
+            self.called(given, to)
+            Ok(nil)
+        }
+        Some(.Cases(of)) => {
+            let first = self.next
+            let cases = self.program.cases_of(of)
+            for case in cases {
+                self.set(.Case { kind: self.program.kind("{of}.{case}"), holds: .Nothing })
+            }
+            self.emit(.Make(.List { first, count: cases.len(), owns: .Its, to }))
+            Ok(nil)
+        }
+        Some(.CaseIndex) => {
+            self.into(base, to)?
+            self.emit(.Make(.CaseIndex(to)))
+            Ok(nil)
+        }
+        Some(.Builtin) | None => self.builtin(name, [base] + all, to),
+    }
+}
+
+/// The names of the cases of the enum `name`, in order.
+pub fn Program.cases_of(self, name: Str) -> List<Str> {
+    match self.checker.known.types.get(name) {
+        Some(info) => match info.body { .Enum(cases) => cases.iter().map(fn(case) { case.0 }).to_list(), _ => [] },
+        None => [],
+    }
+}
+
+/// Work out the arguments of a call: moved into the parameters that `owned` marks, and lent
+/// to the rest. If a later one leaves, what the call has so far ends.
+fn Plan.given(self, args: List<Expr>, owned: List<Bool>) -> Result<Given, Str> {
+    let uses = if args.iter().any(fn(arg) { self.may_own(arg.ty()) || arg.ty() is .Iter { .. } }) { Some(self.place()) } else { None }
+    let holds = self.held.len()
+    if let Some(at) = uses {
+        self.emit(.Change(.Keep(.Uses(at))))
+        self.held.push(.Uses(at))
+    }
+    let first = self.next
+    for _ in args {
+        let _ = self.place()
+    }
+    // The items to change where they are.
+    var changing: List<(Int, List<(Int, Int, Ty)>)> = []
+    for (i, arg) in args.iter().enumerate() {
+        let to = first + i
+        let is_owned = owned.get(i) == Some(true)
+        if arg.changes_late(args) {
+            changing.push((to, self.steps_to(arg, to)?))
+        } else if is_owned {
+            self.take(arg, to)?
+        } else {
+            self.into(arg, to)?
+        }
+        if let Some(at) = uses and (self.may_own(arg.ty()) || arg.ty() is .Iter { .. }) {
+            let how = if is_owned { Passing.Own } else if arg.stays() { Passing.Lent } else { Passing.Made }
+            self.emit(.Change(.Keep(.Pass { of: to, how, uses: at })))
+        }
+    }
+    for (to, steps) in changing {
+        self.again(steps, to)
+    }
+    if let Some(at) = uses {
+        self.emit(.Change(.Keep(.Passed(at))))
+    }
+    self.forget_held(holds)
+    if let Some(at) = uses {
+        // While the call runs too, if it can be stopped.
+        self.held.push(.Uses(at))
+    }
+    Ok(Given { first, count: args.len(), uses })
+}
+
+/// The call returned, and gave what is at `to`.
+fn Plan.called(self, given: Given, to: Int) {
+    if let Some(uses) = given.uses {
+        let _ = self.held.pop()
+        self.emit(.Change(.Keep(.Done { uses, to })))
+    }
+}
+
+// Built-in functions.
+
+/// `name(args)`, where that is no variable's name.
+fn Plan.call_built_in(self, name: Str, args: List<Expr>, to: Int) -> Result<Nil, Str> {
+    if is_place_form(name, args.len()) {
+        return self.change_place(args[0], args.get(1), to)
+    }
+    // `drop(x)`: end it now.
+    if name == "drop" && args.len() == 1 {
+        let at = self.place()
+        self.take(args[0], at)?
+        self.drop_made(args[0], at)
+        self.emit(.Set { value: .Nil, to })
+        return Ok(nil)
+    }
+    // A message is made only for a check that fails.
+    if name == "assert" {
+        let holds = Place { at: 0 }
+        self.into(args[0], to)?
+        self.emit(.When { cond: to, to: holds })
+        let message = self.value(args[1])?
+        self.emit(.Flow(.Assert(message)))
+        self.land(holds)
+        self.emit(.Set { value: .Nil, to })
+        return Ok(nil)
+    }
+    // It names an import by its number: only a component has those.
+    if name == HOST {
+        if let .Int(import) = args[0].runs() {
+            self.emit(.Flow(.Host(import.held())))
+        }
+        return Ok(nil)
+    }
+    self.builtin(name, args, to)
+}
+
+/// A call of the built-in `name`, or of the method, whose object is the first argument.
+fn Plan.builtin(self, name: Str, args: List<Expr>, to: Int) -> Result<Nil, Str> {
+    // It is lent what it is given, but for the item that push and insert take.
+    let owned = match name { "push" => 1, "insert" => 2, _ => -1 }
+    let given = self.given(args, args.iter().enumerate().map(fn(arg) { arg.0 == owned }).to_list())?
+    if let Some(call) = task_call(name) {
+        self.emit_call(.Flow(.Task { call, first: given.first, to }))
+    } else {
+        // A list holds secrets as it does anything else.
+        let has_secret = args.iter().any(fn(arg) { arg.ty() is .Secret(_) }) && !(args[0].ty() is .List(_))
+        let call = self.program.builtin(name, has_secret).ok_or("{name} is not defined")?
+        self.emit(.Builtin { call, first: given.first, count: given.count, to })
+    }
+    self.called(given, to)
+    Ok(nil)
+}
+
+fn task_call(name: Str) -> Option<TaskCall> {
+    match name {
+        "yield_now" => Some(.YieldNow),
+        "at_once" => Some(.AtOnce),
+        "__look" => Some(.Look),
+        "__written" => Some(.Written),
+        "__stop" => Some(.Stop),
+        "__item" => Some(.Item),
+        "__outcome" => Some(.Outcome),
+        "__done" => Some(.Done),
+        "__result" => Some(.Result),
+        "__end" => Some(.End),
+        "__finish" => Some(.Finish),
+        "__stop_others" => Some(.StopOthers),
+        "__cleanup_limit" => Some(.CleanupLimit),
+        "__cleanup_over" => Some(.CleanupOver),
+        _ => None,
+    }
+}
+
+/// `start f(x)`: a task that calls the function literal that the parser made of the call.
+pub fn Plan.start(self, call: Expr, to: Int) -> Result<Nil, Str> {
+    let .Call { callee, args } = call.runs() else { return Err("start takes a call") }
+    let f = self.value(callee)?
+    let first = self.taken(args.iter().map(fn(arg) { arg.value }).to_list())?
+    self.emit(.Flow(.Start { f, first, count: args.len(), to }))
+    Ok(nil)
+}
+
+// Places that change.
+
+/// `take(place)`, or `replace(place, new)`: what was there goes to `to`.
+fn Plan.change_place(self, place: Expr, new: Option<Expr>, to: Int) -> Result<Nil, Str> {
+    let ty = place.ty()
+    match place.runs() {
+        .Index { base, index } => {
+            let (from, i, given) = self.item_to_change(list: base, index, new)?
+            if new is None {
+                self.emit(.Item { list: from, index: i, to: given })
+                self.emit(.Change(.Emptied(given)))
+            }
+            self.emit(.Change(.Item { list: from, index: i, from: given }))
+            self.emit(.Copy { from: given, to })
+        }
+        // The place's object first, then the new value, as for an assignment.
+        .Field { base, name } => {
+            let of = self.place()
+            self.into(base, of)?
+            let (at, _) = self.field_of(base.ty(), name)?
+            let given = self.place()
+            match new {
+                Some(value) => self.take(value, given)?,
+                None => {
+                    self.emit(.Field { of, at, to: given })
+                    self.emit(.Change(.Emptied(given)))
+                }
+            }
+            self.emit(.Change(.Field { of, at, from: given }))
+            self.emit(.Copy { from: given, to })
+        }
+        .Var(name) | .Argument(name) => return self.change_name(name.means, ty, new, to),
+        _ => return Err("take and replace change a variable, a field or an item"),
+    }
+    Ok(nil)
+}
+
+fn Plan.change_name(self, name: Str, _ty: Ty, new: Option<Expr>, to: Int) -> Result<Nil, Str> {
+    let given = self.place()
+    if let Some(value) = new {
+        self.take(value, given)?
+    }
+    let known = self.lookup(name)
+    let old = self.place()
+    self.emit(match known {
+        Some(local) if local.is_boxed => .Unbox { from: local.at, to: old },
+        Some(local) => .Copy { from: local.at, to: old },
+        None => .Read { global: self.program.global(name), to: old },
+    })
+    if new is None {
+        self.emit(.Copy { from: old, to: given })
+        self.emit(.Change(.Emptied(given)))
+    }
+    self.emit(match known {
+        Some(local) if local.is_boxed => .Change(.Boxed { box: local.at, from: given }),
+        Some(local) => .Copy { from: given, to: local.at },
+        None => .Change(.Global { global: self.program.global(name), from: given, retires: false }),
+    })
+    self.emit(.Copy { from: old, to })
+    Ok(nil)
+}
+
+/// Work out the list (or Map) that is to change at `index`, the index, and `new`, the value
+/// for there, in this order, in places side by side; then the list is found once more if that
+/// may have moved it. The place for `new` is there without one too.
+pub fn Plan.item_to_change(self, list: Expr, index: Expr, new: Option<Expr>) -> Result<(Int, Int, Int), Str> {
+    let at = self.place()
+    let i = self.place()
+    let given = self.place()
+    let args = match new { Some(value) => [index, value], None => [index] }
+    let is_late = match list.steps() { Some(indexes) => shares_late(indexes, args), None => false }
+    let steps = if is_late { self.steps_to(list, at)? } else { [] }
+    if !is_late {
+        self.into(list, at)?
+    }
+    // A Map keeps its key.
+    self.take(index, i)?
+    if let Some(value) = new {
+        self.take(value, given)?
+    }
+    if is_late {
+        self.again(steps, at)
+    }
+    Ok((at, i, given))
+}
+
+/// Put the item `expr` of a list, which is to change where it is, in the place. Gives the
+/// lists on the way, the outermost first: the places of each and of the index there, and its
+/// type.
+fn Plan.steps_to(self, expr: Expr, to: Int) -> Result<List<(Int, Int, Ty)>, Str> {
+    let .Index { base, index } = expr.runs() else { return Err("not an item") }
+    let from = self.place()
+    let i = self.place()
+    var steps: List<(Int, Int, Ty)> = []
+    if base.steps() is Some(_) {
+        steps = self.steps_to(base, from)?
+        self.emit(.Change(.OwnItems(from)))
+    } else {
+        self.into(base, from)?
+    }
+    self.into(index, i)?
+    self.item(base.ty(), list: from, index: i, to)
+    steps.push((from, i, base.ty()))
+    Ok(steps)
+}
+
+/// Put the item that `steps` lead to in the place, now that all that the change needs is
+/// worked out: that may have given a list on the way a second name, which is to keep its items
+/// as they are.
+fn Plan.again(self, steps: List<(Int, Int, Ty)>, to: Int) {
+    for (n, (from, index, ty)) in steps.iter().enumerate() {
+        self.emit(.Change(.OwnItems(from)))
+        self.item(ty, list: from, index, to: match steps.get(n + 1) { Some((next, _, _)) => next, None => to })
+    }
+}

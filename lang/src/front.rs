@@ -16,6 +16,8 @@
 mod guest;
 #[cfg(not(target_arch = "wasm32"))]
 mod host;
+pub(crate) mod values;
+
 #[cfg(target_arch = "wasm32")]
 use guest as part;
 #[cfg(not(target_arch = "wasm32"))]
@@ -29,6 +31,7 @@ pub use part::wire;
 
 use crate::check::Facts;
 use crate::lexer::{Pos, SyntaxError};
+use crate::value::Value;
 use std::fmt;
 use std::rc::Rc;
 
@@ -296,6 +299,74 @@ impl Checker {
     pub fn type_of(&mut self, source: &str) -> Result<String, Problem> {
         fits(source, 1)?;
         self.0.type_of(source)
+    }
+
+    /// Run the last input at a prompt: gives the lines to show, and whether it
+    /// failed, which forgets what it defined. If it `is_long`, errors say on
+    /// which line.
+    pub fn run(&self, is_long: bool) -> (Vec<String>, bool) {
+        self.0.run_input(is_long)
+    }
+
+    /// Drop all that the inputs defined: gives the lines to show.
+    pub fn reset(&self) -> Vec<String> {
+        self.0.reset()
+    }
+
+    /// How the value of a global shows.
+    pub fn shown(&self, name: &str) -> Option<String> {
+        self.0.shown(name)
+    }
+
+    /// Work out the consts of the program last checked, with the files that
+    /// they embed: if one is missing, call this again with it. If
+    /// `notes_ways`, it is for tests, and `went` is to say which ways the
+    /// code goes.
+    pub fn build(&self, files: &[wire::Embedded], notes_ways: bool) -> Result<(), wire::Unbuilt> {
+        self.0.build(files, notes_ways)
+    }
+
+    /// The value of a global, if it is data: a const, or any once
+    /// `get_ready` ran.
+    pub fn value(&self, name: &str) -> Option<Value> {
+        self.0.value(name).map(|given| values::read(&given))
+    }
+
+    /// Run the program last checked, in up to so many steps.
+    pub fn whole(&self, most_steps: i64) -> wire::Ran {
+        self.0.whole(most_steps)
+    }
+
+    /// Run the test at `place` among its statements. Each import of its
+    /// world is the error in `imports` to call.
+    pub fn test(&self, place: u32, imports: &[String]) -> wire::Ran {
+        self.0.test(place, imports)
+    }
+
+    /// Which ways the code went in the tests that ran.
+    pub fn went(&self) -> wire::Went {
+        self.0.went()
+    }
+
+    /// Set the program's globals, to call its functions in up to so many
+    /// steps each.
+    pub fn get_ready(&self, imports: &[String], most_steps: i64) -> Result<(), String> {
+        self.0.get_ready(imports, most_steps)
+    }
+
+    /// Call the function `name`.
+    pub fn call(&self, name: &str, args: &wire::Values) -> wire::Called {
+        self.0.call(name, args)
+    }
+
+    /// How what the last call gave shows, or the one before it.
+    pub fn last(&self, is_before: bool) -> String {
+        self.0.last(is_before)
+    }
+
+    /// Whether the last two calls gave the same.
+    pub fn are_equal(&self) -> bool {
+        self.0.are_equal()
     }
 }
 

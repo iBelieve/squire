@@ -1,0 +1,292 @@
+// The steps of code that goes one way or another: `if`, `?`, and loops.
+use @/defers/waits
+use @/flow/LOOP_STREAM
+use @/notes/Note
+use @/run_code/{Place, Step}
+use @/run_plan/{Around, Holding, Plan}
+use @/run_value/{ERR, NONE}
+use @/tree/{Expr, Pattern, Stmt}
+use @/types/Ty
+
+/// The variable of a loop that walks its list from the last item to the first: the prelude's
+/// `List.rev` has one.
+let BACKWARDS = "__backwards"
+
+/// Go to `past` unless `cond` is true.
+fn Plan.unless(self, cond: Expr, past: Place) -> Result<Nil, Str> {
+    self.for_now(fn() {
+        let at = self.value(cond)?
+        self.emit(.Unless { cond: at, to: past })
+        Ok(nil)
+    })
+}
+
+pub fn Plan.if_value(self, note: Note, cond: Expr, then: List<Stmt>, otherwise: Option<Expr>, to: Int) -> Result<Nil, Str> {
+    let past = Place { at: 0 }
+    let end = Place { at: 0 }
+    self.unless(cond, past)?
+    self.goes(note, 0)
+    match otherwise {
+        Some(_) => self.block(then, to)?,
+        None => {
+            self.discarded_block(then)?
+            self.emit(.Set { value: .Nil, to })
+        }
+    }
+    self.go(end)
+    self.land(past)
+    self.goes(note, 1)
+    match otherwise {
+        Some(other) => self.into(other, to)?,
+        None => self.emit(.Set { value: .Nil, to }),
+    }
+    self.land(end)
+    Ok(nil)
+}
+
+/// An `if` with several conditions, `all`: where one is false, code goes to the else.
+pub fn Plan.if_all(self, all: Expr, otherwise: Expr, to: Int) -> Result<Nil, Str> {
+    let past = Place { at: 0 }
+    let end = Place { at: 0 }
+    self.elses.push((past, self.held.len()))
+    self.into(all, to)?
+    let _ = self.elses.pop()
+    self.go(end)
+    self.land(past)
+    self.into(otherwise, to)?
+    self.land(end)
+    Ok(nil)
+}
+
+/// `x?`: the value in a Some or Ok, or return the None or Err.
+pub fn Plan.leave_or_open(self, note: Note, inner: Expr, to: Int) -> Result<Nil, Str> {
+    let goes_on = Place { at: 0 }
+    let value = self.place()
+    self.take(inner, value)?
+    let bad = if (inner.ty() is .Named { name: "Option", .. }) { NONE } else { ERR }
+    self.emit(.IsCase { of: value, kind: bad, misfit: goes_on })
+    self.goes(note, 1)
+    self.give(value)
+    self.land(goes_on)
+    self.goes(note, 0)
+    self.emit(.Field { of: value, at: 0, to })
+    Ok(nil)
+}
+
+/// `defer {{ cleanup }}`, and the code after it, `body`, whose value goes to the place: a `return`
+/// there goes to the cleanup, and so does code that is stopped.
+pub fn Plan.deferred(self, body: List<Stmt>, cleanup: List<Stmt>, ty: Ty, to: Int) -> Result<Nil, Str> {
+    let holds = self.held.len()
+    let stopped = Place { at: 0 }
+    let start = Place { at: 0 }
+    self.held.push(.Defer(stopped))
+    // A `?` that leaves a test is its failure.
+    if self.code.def is None {
+        self.block(body, to)?
+    } else {
+        self.body(body, to)?
+    }
+    self.forget_held(holds)
+    self.go(start)
+    self.land(stopped)
+    self.emit(.Set { value: .Nil, to })
+    self.land(start)
+    let can_wait = waits(cleanup)
+    if can_wait {
+        self.emit(.Flow(.Clean(true)))
+    }
+    self.hold(ty, to)
+    self.discarded_block(cleanup)?
+    self.forget_held(holds)
+    if can_wait {
+        self.emit(.Flow(.Clean(false)))
+    }
+    self.emit_stop(.Flow(.Cleaned))
+    Ok(nil)
+}
+
+// Loops.
+
+pub fn Plan.while_loop(self, note: Note, cond: Expr, body: List<Stmt>) -> Result<Nil, Str> {
+    let done = Place { at: 0 }
+    let past = Place { at: 0 }
+    let top = Place { at: self.code.steps.len() }
+    let line = self.line
+    if !(cond.runs() is .Bool(true)) {
+        self.unless(cond, past)?
+    }
+    self.goes(note, 0)
+    self.round(body, done, next: top)?
+    self.line = line
+    self.end_loop(note, top, past, done)
+    Ok(nil)
+}
+
+/// Go round again from `top`. From `past`, where the loop has no more rounds, and from `done`,
+/// the code after it goes on.
+fn Plan.end_loop(self, note: Note, top: Place, past: Place, done: Place) {
+    self.emit(.Again(top))
+    self.land(past)
+    self.goes(note, 1)
+    self.land(done)
+}
+
+/// The body of a loop, where `break` goes to `done` and `continue` to `next`, which ends what
+/// the round holds.
+fn Plan.round(self, body: List<Stmt>, done: Place, next: Place) -> Result<Nil, Str> {
+    let holds = self.held.len()
+    self.loops.push(Around { done, next, outside: holds, round: holds })
+    self.discarded_block(body)?
+    let _ = self.loops.pop()
+    Ok(nil)
+}
+
+/// `while let pattern = value {{ ... }}`.
+pub fn Plan.while_let(self, note: Note, pattern: Pattern, value: Expr, body: List<Stmt>) -> Result<Nil, Str> {
+    let done = Place { at: 0 }
+    let misfit = Place { at: 0 }
+    let top = Place { at: self.code.steps.len() }
+    let line = self.line
+    let is_lent = self.lends(value)
+    let holds = self.held.len()
+    self.for_now(fn() {
+        let at = self.subject(value, is_lent)?
+        self.scopes.push([])
+        let fit = self.fits(pattern, at, value.ty(), is_lent, Some(misfit))?
+        self.goes(note, 0)
+        if is_lent {
+            self.lend(value.ty(), at)
+        }
+        self.name_parts(fit, if is_lent { .Lent } else if value.note.is_lent { .Loan } else { .Own })
+        self.drop_left_out(fit)
+        // What the round holds ends as it goes round again, and as the loop does.
+        self.loops.push(Around { done, next: top, outside: holds, round: holds })
+        self.discarded_block(body)?
+        let _ = self.loops.pop()
+        self.end_held(from: holds)
+        let _ = self.scopes.pop()
+        self.line = line
+        self.emit(.Again(top))
+        self.land(misfit)
+        self.goes(note, 1)
+        // What does not fit ends here, and so does the loop.
+        if !is_lent {
+            self.drop_made(value, at)
+        }
+        Ok(nil)
+    })?
+    self.land(done)
+    Ok(nil)
+}
+
+/// Something uses the resources of the value at the place until what the code holds past here
+/// ends.
+pub fn Plan.lend(self, ty: Ty, at: Int) {
+    if self.may_own(ty) {
+        let uses = self.place()
+        self.emit(.Change(.Keep(.Uses(uses))))
+        self.emit(.Change(.Keep(.Pass { of: at, how: .Lent, uses })))
+        self.emit(.Change(.Keep(.Passed(uses))))
+        self.held.push(.Uses(uses))
+    }
+}
+
+/// What a loop walks: with `for await`, what the `await` around it holds.
+fn Expr.head(self) -> Expr { match self.runs() { .Await(inner) => inner, _ => self } }
+
+/// A loop over the Stream `items`: it takes the Stream, runs the `while let` that it is short
+/// for, and drops it.
+pub fn Plan.stream_loop(self, items: Expr, loop: Expr, is_boxed: Bool) -> Result<Nil, Str> {
+    let stream = items.head()
+    let holds = self.held.len()
+    self.for_now(fn() {
+        let at = self.place()
+        self.take(stream, at)?
+        self.scopes.push([])
+        self.define(LOOP_STREAM, at: if is_boxed { self.in_box(at) } else { at }, is_boxed, is_var: true, .Own, stream.ty())
+        self.into(loop, self.place())?
+        let _ = self.scopes.pop()
+        self.end_held(from: holds)
+        Ok(nil)
+    })
+}
+
+/// `for name in items {{ ... }}`.
+pub fn Plan.for_loop(self, note: Note, name: Str, items: Expr, body: List<Stmt>) -> Result<Nil, Str> {
+    let ty = items.ty().open()
+    let holds = self.held.len()
+    let line = self.line
+    self.for_now(fn() {
+        let past = Place { at: 0 }
+        let done = Place { at: 0 }
+        let walk = self.place()
+        let item = self.place()
+        let step = if ty is .Range { self.count(items, at: walk, to: item, past)? } else { self.walk(items, walk, to: item, backwards: name == BACKWARDS, past)? }
+        let inside = self.held.len()
+        let top = Place { at: self.code.steps.len() }
+        if (ty is .Iter { .. }) { self.emit_call(step) } else { self.emit(step) }
+        self.goes(note, 0)
+        self.scopes.push([])
+        let (holding, item_ty) = match ty { .Iter { item: of, .. } => (Holding.Unsure, of), _ => (Holding.Lent, Ty.Nil) }
+        self.define(name, at: if note.is_boxed { self.in_box(item) } else { item }, is_boxed: note.is_boxed, is_var: false, holding, item_ty)
+        self.loops.push(Around { done, next: top, outside: inside, round: inside })
+        self.discarded_block(body)?
+        let _ = self.loops.pop()
+        let _ = self.scopes.pop()
+        self.end_held(from: inside)
+        self.line = line
+        self.end_loop(note, top, past, done)
+        self.end_held(from: holds)
+        Ok(nil)
+    })
+}
+
+/// Start a loop over the numbers of a range: its next is at `at`, and its end in a new place.
+fn Plan.count(self, items: Expr, at: Int, to: Int, done: Place) -> Result<Step, Str> {
+    let end = self.place()
+    if let .Binary { op: .To, left, right } = items.runs() {
+        self.into(left, at)?
+        self.into(right, end)?
+    } else {
+        let range = self.value(items)?
+        self.emit(.Make(.Ends { of: range, start: at, end }))
+    }
+    Ok(.Count { at, end, to, done })
+}
+
+/// Start one over a list, a string, Bytes or an Iter, whose place is `walk`.
+fn Plan.walk(self, items: Expr, walk: Int, to: Int, backwards: Bool, done: Place) -> Result<Step, Str> {
+    let ty = items.ty().open()
+    if (ty is .Iter { .. }) {
+        self.into(items, walk)?
+        self.emit(.Change(.Keep(.Iter(walk))))
+    } else {
+        // It is walked where it is: nothing can change it until the loop ends. One made just
+        // for the loop ends after it.
+        let of = self.value(items)?
+        if !items.head().stays() {
+            self.hold(ty, of)
+        }
+        self.emit(.Change(.Keep(.Walk { of, backwards, to: walk })))
+    }
+    self.held.push(.Walk(walk))
+    Ok(.Next { walk, to, done })
+}
+
+/// Give the items of the Iter at the place as those of the one whose function this is.
+pub fn Plan.hand_on(self, iter: Int) {
+    let holds = self.held.len()
+    let walk = self.place()
+    let item = self.place()
+    let past = Place { at: 0 }
+    self.emit(.Copy { from: iter, to: walk })
+    self.emit(.Change(.Keep(.Iter(walk))))
+    self.held.push(.Walk(walk))
+    let top = Place { at: self.code.steps.len() }
+    self.emit(.Next { walk, to: item, done: past })
+    self.emit_stop(.Flow(.Yield(item)))
+    self.emit(.Again(top))
+    self.land(past)
+    self.end_held(from: holds)
+    self.next = walk
+}

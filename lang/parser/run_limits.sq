@@ -1,0 +1,20 @@
+// What code that the interpreter runs may use: compiled code has other limits.
+
+/// How many steps a program may take, or an input at the prompt: about a second's.
+pub let MOST_STEPS = 50_000_000
+
+/// How many bytes read or copied count as one, and items of a list copied.
+pub let WORK_PER_STEP = 16
+pub let ITEMS_PER_STEP = 4
+
+/// How many calls may be under way, one inside another, and how many loops of the interpreter:
+/// those take the stack.
+pub let MOST_FRAMES = 10_000
+pub let MOST_RUNS = 100
+
+/// How much an input, or a program, may print, and how many functions an error names.
+pub let MOST_PRINTED = 64 * 1024
+pub let MOST_NAMED = 8
+
+/// How much of a value the message of a claim that is false shows.
+pub let MOST_SHOWN = 200

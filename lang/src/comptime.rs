@@ -9,11 +9,10 @@
 //! The checker sees that each holds only data and reads no global but other
 //! constants (`lang/parser/consts.sq`), and that it is pure
 //! (`lang/parser/promises.sq`), so the interpreter can
-//! work them out before anything runs: [`run`] does, over the checked
-//! program. The values go into the program as it is built: compiled code
-//! holds them as data (`lang/parser/constants.sq`), and the interpreter is given
-//! them ([`crate::interp::Interp::set_constants`]), so the two engines
-//! cannot differ on one. A failure is a build error, at its line.
+//! work them out before anything runs: [`work_out`] has it do so. The values
+//! go into the program as it is built: compiled code holds them as data
+//! (`lang/parser/constants.sq`), and the interpreter is given them, so the two
+//! engines cannot differ on one. A failure is a build error, at its line.
 //!
 //! In the REPL, which builds nothing, a `const` runs when it is entered, as
 //! a `let` does, and so does a `comptime assert`.
@@ -21,7 +20,7 @@
 use crate::ast::{Block, Pos, StmtKind};
 use crate::check::{Checker, wrong};
 use crate::front::Problem;
-use crate::interp::Interp;
+use crate::front::wire::{Embedded, Unbuilt, UnbuiltReads};
 use crate::value::Value;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -35,72 +34,54 @@ pub type Embed = dyn Fn(u32, &str) -> Result<Vec<u8>, String>;
 
 /// The largest file a const can embed, 16 MiB, and the most items a string,
 /// Bytes or list can hold as a program is built: a list takes 16 bytes for
-/// each then, so with the language's own limit (`interp::MAX_LEN`) a mistake
+/// each then, so with the language's own limit (`run_limits.sq`) a mistake
 /// in one line could take all the memory of the computer that builds it.
 pub const MAX_EMBED: usize = 16 << 20;
 
-/// Work out the constants of `blocks`, which `checker` checked, as [`run`]
-/// does, and keep them in the checker, for the engines.
+/// Work out the constants of `blocks`, which `checker` checked, and keep
+/// them in the checker. `embed` reads the files the program embeds; without
+/// it, embedding one fails.
 pub fn build(checker: &mut Checker, blocks: &[&Block], embed: Option<Rc<Embed>>) -> Result<(), Problem> {
-    let built = run(blocks, embed, None).map_err(|(pos, message)| wrong(pos, message))?;
+    work_out(checker, embed, false)?;
+    let mut built = Constants::new();
+    for stmt in blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .filter(|s| s.comptime)
+    {
+        if let StmtKind::Let(name, ..) = &stmt.kind
+            && let Some(value) = checker.part.value(name)
+        {
+            built.insert(name.clone(), value);
+        }
+    }
     checker.built = Rc::new(built);
     Ok(())
 }
 
-/// Work out the constants of `blocks` (the prelude first, the program
-/// last), checked together, and run their `comptime assert`s, in order:
-/// their values, or the first that failed, with its line. `embed` reads
-/// the files the program embeds; without it, embedding one fails. With
-/// `taken`, it notes which ways the code went, as a test run does: what
-/// runs as the program is built counts as tested.
-pub fn run(
-    blocks: &[&Block],
-    embed: Option<Rc<Embed>>,
-    taken: Option<Rc<crate::risk::Taken>>,
-) -> Result<Constants, (Pos, String)> {
-    let mut constants = Constants::new();
-    if !blocks.iter().any(|b| b.stmts.iter().any(|s| s.comptime)) {
-        return Ok(constants);
-    }
-    let mut interp = Interp::default();
-    interp.taken = taken;
-    interp.max_len = interp.max_len.min(MAX_EMBED);
-    if let Some(embed) = embed {
-        interp.set_embed(embed);
-    }
-    for block in blocks {
-        interp.hoist_globals(block);
-    }
-    for block in blocks {
-        for stmt in block.stmts.iter().filter(|s| s.comptime) {
-            // Each has the steps of a statement of its own.
-            interp.start();
-            let name = match &stmt.kind {
-                StmtKind::Let(name, ..) => Some(name),
-                _ => None,
-            };
-            if let Err(e) = interp.run_top(stmt) {
-                let report = e.report(false);
-                let report = report.strip_prefix("error: ").unwrap_or(&report);
-                let message = match name {
-                    Some(name) => format!(
-                        "const {} cannot be worked out as the program is built: {report}",
-                        crate::package::own_name(name)
-                    ),
-                    None => format!(
-                        "comptime assert failed: {}",
-                        report.strip_prefix("assert: ").unwrap_or(report)
-                    ),
-                };
-                return Err((stmt.pos, message));
+/// Work them out, and run the `comptime assert`s, in order, up to the first
+/// that fails. If `notes_ways`, it is for tests: what runs as the program is
+/// built counts as tested.
+pub(crate) fn work_out(checker: &Checker, embed: Option<Rc<Embed>>, notes_ways: bool) -> Result<(), Problem> {
+    let mut files = Vec::new();
+    loop {
+        match checker.part.build(&files, notes_ways) {
+            Ok(()) => return Ok(()),
+            Err(Unbuilt::Wrong(problem)) => {
+                return Err(wrong(Pos::new(problem.at.line, problem.at.col), problem.message));
             }
-            if let Some(name) = name {
-                let value = interp.global(name).expect("it was just defined");
-                constants.insert(name.clone(), value);
+            // It starts anew with that file.
+            Err(Unbuilt::Reads(UnbuiltReads { line, path })) => {
+                let given = match &embed {
+                    Some(embed) => embed(line, &path),
+                    None => Err(format!(
+                        "{path} cannot be read here: a const reads files as its package is built, by squire check, test or squire-mkimage"
+                    )),
+                };
+                files.push(Embedded { line, path, given });
             }
         }
     }
-    Ok(constants)
 }
 
 /// An [`Embed`] that reads files from the folders of a program's files:
@@ -199,7 +180,7 @@ mod tests {
         let (mut checker, prelude) = Checker::new();
         let program = checker.code(source, 1, None).unwrap();
         build(&mut checker, &[&prelude.block, &program.block], None).unwrap();
-        assert_eq!(checker.built["B"].display(), "145");
+        assert_eq!(checker.built["B"], Value::Int(crate::types::Width::S64, 145));
         assert_eq!(checker.built.len(), 2);
     }
 

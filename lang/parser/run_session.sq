@@ -1,0 +1,554 @@
+// The code that a checker checked, run by the interpreter: the inputs at a prompt, one after
+// another, a program's consts as it is built, its tests, and calls of its functions.
+use @/checker/Checker
+use @/compiling/Part
+use @/constants/Data
+use @/package/Problem
+use @/program/Shown
+use @/purity/{Pure, Purity}
+use @/run_data/{Reader, Values}
+use @/run_hoist/Defined
+use @/run_machine/Machine
+use @/run_plan/Program
+use @/run_state/{Failed, Frame}
+use @/run_compare/Comparing
+use @/run_owners/earlier
+use @/run_value/{NONE, Value}
+use @/scope/own_name
+use @/tree/{Function, Stmt}
+
+/// How many items a list may have, and how many bytes a string: at a prompt, as a program is
+/// built and otherwise.
+let MOST_AT_PROMPT = 1 << 20
+let MOST_IN_CONST = 16 << 20
+let MOST_ITEMS = 1 << 28
+
+/// The first line of the code made for a world's imports (lang/src/module.rs).
+let IMPORTS_LINE = 1 << 30
+
+/// What code did.
+pub record Ran { printed: List<Str>, failure: Option<Failure> }
+
+/// Why it failed.
+pub record Failure {
+    message: Str,
+    /// Whether a contract or a rule of a type is false.
+    contract: Bool,
+    /// The line, in the source of the statement at the top level.
+    line: U32,
+    /// The functions that it was in, innermost first, each with its line unless it is the
+    /// prelude's.
+    within: List<(Str, Option<U32>)>,
+    /// Why a global that it used has no value.
+    note: Option<Str>,
+}
+
+/// A file that a const embeds: the line and the path that name it, and what is in it or why it
+/// cannot be read.
+pub record Embedded { line: U32, path: Str, given: Result<Bytes, Str> }
+
+/// Why the consts have no values.
+pub enum Unbuilt {
+    /// One embeds this file.
+    Reads { line: U32, path: Str },
+    Wrong(Problem),
+}
+
+/// Which way the code went at an expression, by the number of its note, and which functions it
+/// called, by name and line.
+pub record Went { ways: List<(U32, Int)>, called: List<(Str, U32)> }
+
+/// The interpreter, with what one program or the inputs so far defined.
+pub class Runner {
+    program: Program,
+    var machine: Machine,
+    parts: List<Part>,
+    /// Whether the program has all that the parts define.
+    var is_hoisted: Bool,
+    /// The values of the consts, once they are worked out.
+    var consts: Option<List<(Str, Value)>>,
+    /// What there is before any statement runs.
+    var start: Option<Defined>,
+    /// Why some globals have no value: what would set them calls another component.
+    var unset: List<(Str, Str)>,
+    /// What the last calls gave, the last one first.
+    var gave: List<Value>,
+}
+
+pub fn Runner.new(checker: Checker, parts: List<Part>) -> Runner {
+    let program = Program.new(checker)
+    Runner { program, machine: Machine.new(program, MOST_ITEMS), parts: list(parts), is_hoisted: false, consts: None, start: None, unset: [], gave: [] }
+}
+
+/// One for the inputs at a prompt, after what the prelude defines.
+pub fn Runner.at_prompt(checker: Checker, parts: List<Part>) -> Runner {
+    let program = Program.new(checker)
+    let machine = Machine.new(program, MOST_AT_PROMPT)
+    let runner = Runner { program, machine, parts: list(parts), is_hoisted: true, consts: None, start: None, unset: [], gave: [] }
+    for part in parts {
+        machine.retired = program.hoist(part.code, part.keepers)
+        for stmt in part.code {
+            if (stmt.kind is .Let { .. }) {
+                let _ = machine.statement(stmt)
+            }
+        }
+    }
+    runner
+}
+
+// Running a statement, and errors.
+
+/// Start with fresh limits, and nothing printed.
+fn Machine.begin(self) {
+    self.steps = 0
+    self.printed = 0
+    self.output = []
+    self.retired = []
+    self.failure = None
+    self.is_broken = false
+    // What a Stream that a global holds still uses drops once it is done.
+    self.unowned = self.unowned.iter().filter(Value.is_used).to_list()
+}
+
+/// Run a statement at the top level, for its value.
+fn Machine.statement(self, stmt: Stmt) -> Result<Value, Failed> {
+    let code = match self.program.statement(stmt) { Ok(made) => made, Err(message) => return Err(Failed { message, contract: false, line: int(stmt.at.line), frames: [] }) }
+    self.outcome(self.drive(Frame.new(code, [Value.Nil].repeat(code.size), .Alone, None)), line: int(stmt.at.line))
+}
+
+/// Call the global function with these arguments, as a program of its own.
+fn Machine.call_global(self, name: Str, given: List<Value>) -> Result<Value, Failed> {
+    self.outcome(self.called(name, given), line: 0)
+}
+
+pub fn Machine.called(self, name: Str, given: List<Value>) -> Result<Value, Str> {
+    let Some(.Fn(closure)) = self.program.global(name).value else { return Err("no method {name}") }
+    if closure.code.gives is .Value { self.drive(self.frame(closure, given, .Alone, None)?) } else { self.call(.Fn(closure), given) }
+}
+
+fn Machine.outcome<T>(self, result: Result<T, Str>, line: Int) -> Result<T, Failed> {
+    let failed = take(self.failure)
+    result.map_err(fn(message) { failed.unwrap_or(Failed { message, contract: false, line, frames: [] }) })
+}
+
+fn Result<Nil, Failed>.failed(self) -> Option<Failed> { match self { Ok(_) => None, Err(why) => Some(why) } }
+
+/// The same, of something that no statement did, with the error as the prompt shows it.
+fn Machine.shown_outcome(self, result: Result<Nil, Str>, is_long: Bool) -> Result<Nil, Str> { self.outcome(result, line: 1).map_err(fn(failed) { failed.shown(is_long) }) }
+
+/// The error as the prompt shows it, with the line if the input `is_long`.
+fn Failed.shown(self, is_long: Bool) -> Str {
+    if self.frames.len() == 0 {
+        return if is_long { "error: {self.message} (line {self.line})" } else { "error: {self.message}" }
+    }
+    // Where a line of the source says little: a line of the function.
+    let frames = self.frames.iter().map(fn(frame) { "{frame.0.title()} line {frame.1 - int(frame.0.at.line) + 1}" }).to_list().join(", called from ")
+    let from = if is_long { ", called from line {self.line}" } else { "" }
+    "error: {self.message} (in {frames}{from})"
+}
+
+/// Whether the statement is an expression that makes a value, which nothing keeps.
+fn Stmt.makes(self) -> Bool { match self.kind { .Expr(expr) => !expr.runs().is_place() || expr.note.is_lent, _ => false } }
+
+/// Drop what globals held before they were set again.
+fn Machine.drop_retired(self) -> Result<Nil, Str> {
+    var first: Result<Nil, Str> = Ok(nil)
+    for value in take(self.retired) {
+        first = earlier(first, then: self.shown_outcome(self.drop_value(value), is_long: false))
+    }
+    // A Stream among them is done with what it used.
+    earlier(first, then: self.shown_outcome(self.drop_unused(), is_long: false))
+}
+
+/// The values of globals that own resources, by the globals' names.
+fn Program.owned(self) -> List<Value> {
+    let globals = self.globals.values().filter(fn(global) { match global.value { Some(value) => value.owns(), None => false } }).to_list()
+    globals.iter().map(fn(global) { global.name }).to_list().sort().iter().map(fn(name) { self.global(name).value.unwrap_or(Value.Nil) }).to_list()
+}
+
+/// The program is over: drop what its globals held and hold.
+fn Machine.end_program(self) -> Result<Nil, Str> {
+    var first: Result<Nil, Str> = Ok(nil)
+    for value in take(self.retired) + self.program.owned() {
+        first = earlier(first, then: self.drop_value(value))
+    }
+    earlier(first, then: self.drop_unused())?
+    self.settle()
+}
+
+// The prompt.
+
+/// Run the last input, and give the lines to show and whether it failed: then it defines
+/// nothing. The changes that it made inside lists stay. If it `is_long`, errors say on which
+/// line.
+pub fn Runner.input(self, part: Part, shows: List<Shown>, purity: Purity, is_long: Bool) -> (List<Str>, Bool) {
+    let machine = self.machine
+    let before = self.program.defined()
+    machine.begin()
+    machine.retired = self.program.hoist(part.code, part.keepers)
+    let done = machine.input(part.code, shows, purity, is_long)
+    var lines = take(machine.output)
+    if let Err(error) = done {
+        lines.push_all(self.forget(before, error))
+        return (lines, true)
+    }
+    // Globals defined again drop what they held, once all is done.
+    let dropped = machine.drop_retired()
+    lines.push_all(take(machine.output))
+    if let Err(error) = dropped {
+        lines.push(as_error(error))
+    }
+    // Tasks among that stop.
+    let settled = machine.shown_outcome(machine.settle(), is_long)
+    lines.push_all(take(machine.output))
+    if let Err(error) = settled {
+        lines.push(as_error(error))
+        machine.end_tasks()
+    }
+    (lines, false)
+}
+
+fn Machine.input(self, code: List<Stmt>, shows: List<Shown>, purity: Purity, is_long: Bool) -> Result<Nil, Str> {
+    for (stmt, shown) in code.iter().zip(shows) {
+        let value = self.statement(stmt).map_err(fn(failed) { failed.shown(is_long) })?
+        // What a statement shows counts against the limit on output too.
+        match shown {
+            .Value(ty) => self.print("{value.repr()} : {ty}{purity.of_named(stmt)}")?,
+            .Defined(all) => self.print(all.iter().map(fn(one) { "{one.0} : {one.1}{purity.of_named(stmt)}" }).to_list().join("\n"))?,
+            .Test(name) => self.print("test {Value.Str(name).repr()} passed")?,
+            .Note(note) => self.print(note)?,
+            .Nothing => {}
+        }
+        // What was made and not kept ends after it is shown.
+        if stmt.makes() {
+            self.shown_outcome(self.drop_value(value), is_long: false)?
+        }
+    }
+    // What the input started runs until all of it waits or is done.
+    self.shown_outcome(self.settle(), is_long)
+}
+
+/// Whether the function that the statement defines or names is pure, to show after its type.
+fn Purity.of_named(self, stmt: Stmt) -> Str {
+    let name = match stmt.kind {
+        .Fn(def) => def.global_name(),
+        .Expr(expr) => match expr.kind { .Var(name) => name.means, _ => return "" },
+        _ => return "",
+    }
+    if self.checker.is_function(name) { ", {self.function(name).brief()}" } else { "" }
+}
+
+fn Checker.is_function(self, name: Str) -> Bool { match self.known.globals.get(name) { Some(global) => global.kind == .Fn, None => false } }
+
+fn Pure.brief(self) -> Str {
+    match self {
+        .Yes => "pure",
+        .IfPassed => "pure if its arguments are",
+        .No(_) => "not pure",
+    }
+}
+
+fn as_error(error: Str) -> Str { if error.starts_with("error: ") { error } else { "error: {error}" } }
+
+/// Go back to what there was before an input, which failed with `error`. Gives the lines to show.
+fn Runner.forget(self, before: Defined, error: Str) -> List<Str> {
+    let machine = self.machine
+    machine.end_tasks()
+    // Resources that it put in globals go with it.
+    let had = before.values.iter().map(fn(one) { one.1 }).flatten().filter(Value.owns).to_list()
+    let doomed = self.program.owned().iter().filter(fn(value) { !had.iter().any(fn(old) { is_same_resource(old, value) }) }).to_list()
+    self.program.undo(before)
+    machine.begin()
+    machine.retired = list(doomed)
+    let dropped = machine.drop_retired()
+    let lines = [as_error(error)] + take(machine.output)
+    match dropped { Err(why) => lines + [as_error(why)], Ok(_) => lines }
+}
+
+fn is_same_resource(a: Value, b: Value) -> Bool symmetric(a, b) {
+    match (a, b) { (.Object(x), .Object(y)) => x === y, _ => false }
+}
+
+/// Drop all that the inputs defined. Gives the lines to show.
+pub fn Runner.reset(self) -> List<Str> {
+    let machine = self.machine
+    machine.begin()
+    machine.retired = self.program.owned()
+    let dropped = machine.drop_retired()
+    let settled = machine.shown_outcome(machine.settle(), is_long: false)
+    var lines = take(machine.output)
+    for result in [dropped, settled] {
+        if let Err(error) = result {
+            lines.push(error)
+        }
+    }
+    lines
+}
+
+/// The value of a global, as code shows it.
+pub fn Runner.shown(self, name: Str) -> Option<Str> { Some(self.program.globals.get(name)?.value?.repr()) }
+
+/// The value of a global, if it is data.
+pub fn Runner.value(self, name: Str) -> Option<Values> {
+    if let Some(all) = self.consts and let Some((_, value)) = all.iter().find(fn(one) { one.0 == name }) {
+        return value.written()
+    }
+    self.program.globals.get(name)?.value?.written()
+}
+
+// Consts.
+
+/// Work out the values of the consts, and run each `comptime assert`, with the files that they
+/// embed. If one is not there yet, this starts anew once it is.
+pub fn Runner.build(self, files: List<Embedded>) -> Result<Nil, Unbuilt> {
+    self.consts = Some([])
+    if !self.parts.iter().any(fn(part) { part.code.iter().any(fn(stmt) { stmt.comptime }) }) {
+        return Ok(nil)
+    }
+    let machine = Machine.new(self.program, MOST_IN_CONST)
+    let known_files = list(files)
+    var missing: Option<(Int, Str)> = None
+    machine.embed = Some(fn(line, path) {
+        for file in known_files {
+            if int(file.line) == line && file.path == path {
+                return file.given
+            }
+        }
+        missing = Some((line, path))
+        Err("it is not read yet")
+    })
+    self.hoist()
+    var known: List<(Str, Value)> = []
+    for part in self.parts {
+        for stmt in part.code {
+            if !stmt.comptime {
+                continue
+            }
+            // Each has the steps of a statement of its own.
+            machine.begin()
+            let result = machine.statement(stmt)
+            if let Some((line, path)) = missing {
+                return Err(.Reads { line: u32(line), path })
+            }
+            let name = stmt.let_names().first()
+            if let Err(failed) = result {
+                return Err(.Wrong(Problem { at: stmt.at, message: const_error(name, failed), is_syntax: false }))
+            }
+            if let Some(of) = name and let Some(value) = self.program.global(of).value {
+                known.push((of, value))
+            }
+        }
+    }
+    self.consts = Some(known)
+    Ok(nil)
+}
+
+fn const_error(name: Option<Str>, failed: Failed) -> Str {
+    let shown = failed.shown(is_long: false)
+    let why = shown.strip_prefix("error: ").unwrap_or(shown)
+    match name {
+        Some(of) => "const {own_name(of)} cannot be worked out as the program is built: {why}",
+        None => "comptime assert failed: {why.strip_prefix("assert: ").unwrap_or(why)}",
+    }
+}
+
+/// The values of the consts, as a program is built with them.
+pub fn Runner.data(self) -> Result<Map<Str, Data>, Str> {
+    var all: Map<Str, Data> = Map()
+    for (name, value) in self.consts.unwrap_or([]) {
+        all[name] = value.data().ok_or("the const {name} is not data a program can be built with")?
+    }
+    Ok(all)
+}
+
+// Programs and tests.
+
+fn Runner.hoist(self) {
+    if !self.is_hoisted {
+        for part in self.parts {
+            let _ = self.program.hoist(part.code, part.keepers)
+        }
+    }
+    self.is_hoisted = true
+}
+
+/// Define everything, with none of it run, and the consts as they were worked out.
+fn Runner.ready(self, max_len: Int) {
+    self.machine = Machine.new(self.program, max_len)
+    self.unset = []
+    if let Some(start) = self.start {
+        return self.program.reset(start)
+    }
+    self.hoist()
+    for global in self.program.globals.values() {
+        if !(global.value is Some(.Fn(_))) {
+            global.value = None
+        }
+    }
+    for (name, value) in self.consts.unwrap_or([]) {
+        self.program.global(name).value = Some(value.second_name())
+    }
+    self.start = Some(self.program.defined())
+}
+
+/// Run the statements of a whole program, in up to so many steps, as it runs once it is
+/// compiled.
+pub fn Runner.whole(self, most_steps: Int) -> Ran {
+    self.ready(MOST_ITEMS)
+    let machine = self.machine
+    machine.max_steps = most_steps
+    let failed = self.all_statements()
+    Ran { printed: take(machine.output), failure: failed.map(fn(one) { self.failure(one) }) }
+}
+
+fn Runner.all_statements(self) -> Option<Failed> {
+    let machine = self.machine
+    for part in self.parts {
+        for stmt in part.code {
+            if stmt.comptime {
+                continue
+            }
+            let value = match machine.statement(stmt) { Ok(given) => given, Err(failed) => return Some(failed) }
+            if stmt.makes() and let Err(failed) = machine.outcome(machine.drop_value(value), line: int(stmt.at.line)) {
+                return Some(failed)
+            }
+        }
+    }
+    machine.outcome(machine.end_program(), line: 0).failed()
+}
+
+/// Run the test at that place among the statements of the program, whose imports are errors to
+/// call.
+pub fn Runner.test(self, place: Int, imports: List<Str>) -> Ran {
+    self.ready(MOST_ITEMS)
+    self.machine.imports = list(imports)
+    let failed = self.one_test(self.parts[self.parts.len() - 1].code[place])
+    Ran { printed: take(self.machine.output), failure: failed.map(fn(one) { self.failure(one) }) }
+}
+
+fn Runner.one_test(self, test: Stmt) -> Option<Failed> {
+    if let Some(failed) = self.set_globals() {
+        return Some(failed)
+    }
+    let machine = self.machine
+    match machine.statement(test) {
+        Ok(_) => machine.outcome(machine.end_program(), line: int(test.at.line)).failed(),
+        Err(failed) => Some(failed),
+    }
+}
+
+/// Run what sets the globals. Those whose code called an import stay unset.
+fn Runner.set_globals(self) -> Option<Failed> {
+    let machine = self.machine
+    for part in self.parts {
+        for stmt in part.code {
+            if stmt.comptime || !(stmt.kind is .Let { .. } || stmt.kind is .Unpack { .. }) {
+                continue
+            }
+            if let Err(failed) = machine.statement(stmt) {
+                let is_missing = replace(machine.is_missing, false)
+                let why = match self.why_unset(failed.message) {
+                    _ if is_missing => failed.message,
+                    Some(known) => known,
+                    None => return Some(failed),
+                }
+                for name in stmt.let_names() {
+                    self.unset.push((name, why))
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Why the global has no value whose use is this error.
+fn Runner.why_unset(self, message: Str) -> Option<Str> {
+    let (name, _) = message.split_once(" has no value yet")?
+    let (_, why) = self.unset.iter().find(fn(one) { one.0 == name })?
+    Some(why)
+}
+
+fn Runner.failure(self, failed: Failed) -> Failure {
+    Failure {
+        message: failed.message,
+        contract: failed.contract,
+        line: u32(max(failed.line, 0)),
+        within: failed.frames.iter().map(fn(frame) { self.place(frame.0, frame.1) }).flatten().to_list(),
+        note: self.why_unset(failed.message).map(fn(why) { "the let that sets it could not run: {why}" }),
+    }
+}
+
+/// The function, and the line that the program was at in it, unless they say nothing of where
+/// an error is.
+fn Runner.place(self, def: Function, line: Int) -> Option<(Str, Option<U32>)> {
+    // The part that defines it, unless it is inside another.
+    let part = self.parts.iter().position(fn(one) { one.code.iter().any(fn(stmt) { match stmt.kind { .Fn(of) => of.note === def.note, _ => false } }) })
+    let name = def.title()
+    match part {
+        Some(0) => if name == "assert_eq" { None } else { Some((name, None)) },
+        Some(i) if i + 1 != self.parts.len() || int(def.at.line) >= IMPORTS_LINE => None,
+        _ => Some((own_name(name), Some(u32(line)))),
+    }
+}
+
+/// Note which ways the code goes from here on, which has not run yet.
+pub fn Runner.note_ways(self) { self.program.ways = Some([]) }
+
+/// The ways that it went.
+pub fn Runner.went(self) -> Went {
+    let ways = self.program.ways.unwrap_or([]).iter().filter(fn(way) { way.is_taken })
+    Went { ways: ways.map(fn(way) { (u32(way.note.number), way.way) }).to_list(), called: self.program.called.iter().map(fn(def) { (def.title(), def.at.line) }).to_list() }
+}
+
+// Calls.
+
+/// Set the globals, but for those that call an import, to call functions in up to so many steps
+/// each.
+pub fn Runner.get_ready(self, imports: List<Str>, most_steps: Int) -> Result<Nil, Str> {
+    self.ready(MOST_ITEMS)
+    self.machine.imports = list(imports)
+    if let Some(failed) = self.set_globals() {
+        return Err(failed.message)
+    }
+    self.machine.max_steps = most_steps
+    Ok(nil)
+}
+
+/// What came of a call: how many steps it took, and why it failed.
+pub record Called {
+    steps: Int,
+    /// None too if one of its arguments could not be made.
+    failure: Option<Failure>,
+    is_made: Bool,
+    /// Whether it gave a None.
+    is_none: Bool,
+}
+
+/// Call a function with `args`, some of which call functions themselves.
+pub fn Runner.call(self, name: Str, args: Values) -> Called {
+    let machine = self.machine
+    machine.begin()
+    let given = match Reader.new(args, machine).values() {
+        Ok(all) => all,
+        Err(_) => {
+            machine.failure = None
+            return Called { steps: machine.steps, failure: None, is_made: false, is_none: false }
+        }
+    }
+    match machine.call_global(name, given) {
+        Ok(value) => {
+            self.gave = [value] + self.gave.iter().take(1).to_list()
+            Called { steps: machine.steps, failure: None, is_made: true, is_none: match value { .Case { kind, .. } => kind === NONE, _ => false } }
+        }
+        Err(failed) => Called { steps: machine.steps, failure: Some(self.failure(failed)), is_made: true, is_none: false },
+    }
+}
+
+/// What the last call gave, or the one before it.
+pub fn Runner.last(self, is_before: Bool) -> Str { self.gave[if is_before { 1 } else { 0 }].repr() }
+
+/// Whether the last two calls gave the same. Objects always are.
+pub fn Runner.are_equal(self) -> Bool {
+    let comparing = Comparing.new(fn(_x, _y, _depth) { Ok(true) })
+    match comparing.equal(self.gave[0], self.gave[1]) { Ok(equal) => equal, Err(_) => true }
+}

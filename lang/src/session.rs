@@ -1,11 +1,9 @@
 //! A REPL session: definitions that last from one input to the next.
 
-use crate::ast::{Block, Expr, StmtKind};
+use crate::ast::{Block, FnDef, StmtKind};
 use crate::builtins::{BUILTINS, is_internal};
-use crate::check::{Body, Checked, Checker, Kind, Purity, Shown};
-use crate::interp::{Interp, MAX_SESSION_LEN, Types, stays};
+use crate::check::{Body, Checker, Kind, Purity};
 use crate::parser::parse;
-use crate::value::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
@@ -21,14 +19,12 @@ pub enum Outcome {
     Done(Vec<String>),
 }
 
-/// The globals' values and types before an input.
-type Saved = (HashMap<Rc<str>, Value>, Rc<Types>);
-
 pub struct Session {
     checker: Checker,
-    pub(crate) interp: Interp,
     /// The globals, types and traits the prelude defined.
     prelude: BTreeSet<Rc<str>>,
+    /// The code of each function defined, for `:show`.
+    sources: HashMap<Rc<str>, Rc<str>>,
     /// The last syntax or type error shown, for `:explain`.
     last_error: Option<(crate::diag::Kind, String)>,
 }
@@ -36,22 +32,18 @@ pub struct Session {
 impl Default for Session {
     fn default() -> Session {
         let (checker, checked) = Checker::new();
-        let mut session = Session {
+        let globals = checker.globals().keys();
+        let prelude = globals
+            .chain(checker.types().keys())
+            .chain(checker.traits().keys());
+        let mut sources = HashMap::new();
+        add_sources(&checked.block, &mut sources);
+        Session {
+            prelude: prelude.cloned().collect(),
             checker,
-            interp: Interp::default(),
-            prelude: BTreeSet::new(),
+            sources,
             last_error: None,
-        };
-        session.interp.max_len = MAX_SESSION_LEN;
-        let out = session.run(checked, true);
-        assert!(
-            out.iter().all(|line| !line.contains("error")),
-            "the prelude failed: {out:?}"
-        );
-        session.prelude = session.checker.globals().keys().cloned().collect();
-        session.prelude.extend(session.checker.types().keys().cloned());
-        session.prelude.extend(session.checker.traits().keys().cloned());
-        session
+        }
     }
 }
 
@@ -199,117 +191,22 @@ impl Session {
                 let kind = if first.is_syntax { "syntax" } else { "type" };
                 Outcome::Done(vec![format!("{kind} error: {}", first.message)])
             }
-            Ok(checked) => Outcome::Done(self.run(checked, multiline)),
+            Ok(checked) => Outcome::Done(self.run(&checked.block, multiline)),
         }
     }
 
-    /// Run a program just checked, for the lines to show. A program that
-    /// stops with an error defines nothing: its globals' types and values
-    /// go back to what they were (what it printed, and changes it made
-    /// inside lists, stay).
-    fn run(&mut self, checked: Checked, multiline: bool) -> Vec<String> {
-        let Checked { block, mut shown } = checked;
-        let program = &block;
-        let saved_values = (
-            self.interp.globals.borrow().clone(),
-            self.interp.types.borrow().clone(),
-        );
-        // Nobody sees the prelude defined.
-        if !self.prelude.is_empty() {
-            self.add_purity(program, &mut shown);
+    /// Run what was just checked, for the lines to show. A program that stops
+    /// with an error defines nothing: its globals' types and values go back to
+    /// what they were (what it printed, and changes it made inside lists,
+    /// stay).
+    fn run(&mut self, program: &Block, multiline: bool) -> Vec<String> {
+        let (lines, failed) = self.checker.part.run(multiline);
+        if failed {
+            self.checker.undo();
+        } else {
+            add_sources(program, &mut self.sources);
         }
-        self.interp.start();
-        self.interp.hoist_globals(program);
-        let mut out = Vec::new();
-        for (stmt, shown) in program.stmts.iter().zip(shown) {
-            let result = match &stmt.kind {
-                StmtKind::Test(_, body) => self.interp.run_test(body).map(|()| Value::Nil),
-                _ => self.interp.run_top(stmt),
-            };
-            // A resource made and not kept ends after it is shown.
-            let made = matches!(&stmt.kind, StmtKind::Expr(expr) if !stays(expr));
-            // What a statement shows counts against the output limit too.
-            let shown = match (result, shown) {
-                (Err(e), _) => Err(e.report(multiline)),
-                (Ok(value), Shown::Value(ty)) => {
-                    let printed = self.interp.print(&format!("{} : {ty}", value.repr()));
-                    let dropped = self.interp.finish_value(made.then_some(value));
-                    printed.and(dropped)
-                }
-                (Ok(_), Shown::Defined(defined)) => {
-                    let lines: Vec<String> = defined
-                        .iter()
-                        .map(|(name, ty)| format!("{name} : {ty}"))
-                        .collect();
-                    self.interp.print(&lines.join("\n"))
-                }
-                (Ok(_), Shown::Test(name)) => self.interp.print(&format!("test {name:?} passed")),
-                (Ok(_), Shown::Note(note)) => self.interp.print(&note),
-                (Ok(value), Shown::Nothing) => self.interp.finish_value(made.then_some(value)),
-            };
-            out.append(&mut self.interp.output.borrow_mut());
-            if let Err(e) = shown {
-                self.forget_input(saved_values, e, &mut out);
-                return out;
-            }
-        }
-        // What the input started runs until all of it waits or is done.
-        if let Err(e) = self.interp.run_started() {
-            out.append(&mut self.interp.output.borrow_mut());
-            self.forget_input(saved_values, e.report(multiline), &mut out);
-            return out;
-        }
-        // Globals defined again drop what they held, once all is done.
-        let dropped = self.interp.finish();
-        out.append(&mut self.interp.output.borrow_mut());
-        if let Err(e) = dropped {
-            out.push(as_error(e));
-        }
-        // Tasks among that stop.
-        if let Err(e) = self.interp.run_started() {
-            out.append(&mut self.interp.output.borrow_mut());
-            out.push(as_error(e.report(multiline)));
-            self.interp.end_tasks();
-            self.interp.free_locks();
-        }
-        out.append(&mut self.interp.output.borrow_mut());
-        out
-    }
-
-    /// Put back the globals' values and types, as `saved`, after an input that
-    /// failed with `error`. Work that goes on beside the code stops with it.
-    fn forget_input(&mut self, (globals, types): Saved, error: String, out: &mut Vec<String>) {
-        out.push(as_error(error));
-        self.interp.end_tasks();
-        self.interp.free_locks();
-        // Resources the failed input put in globals go with it.
-        let doomed: Vec<Value> = self
-            .interp
-            .globals
-            .borrow()
-            .iter()
-            .filter(|(name, value)| {
-                value.resource_ptr().is_some()
-                    && globals.get(*name).and_then(Value::resource_ptr) != value.resource_ptr()
-            })
-            .map(|(_, value)| value.clone())
-            .collect();
-        self.checker.undo();
-        self.interp.globals.replace(globals);
-        self.interp.types.replace(types);
-        self.interp.start();
-        doomed.into_iter().for_each(|old| self.interp.retire(old));
-        let dropped = self.interp.finish();
-        out.append(&mut self.interp.output.borrow_mut());
-        if let Err(e) = dropped {
-            out.push(as_error(e));
-        }
-    }
-
-    /// A global's value, for tests.
-    #[cfg(test)]
-    pub fn global(&self, name: &str) -> Option<Value> {
-        self.interp.globals.borrow().get(name).cloned()
+        lines
     }
 
     fn command(&mut self, command: &str) -> Vec<String> {
@@ -383,19 +280,18 @@ impl Session {
                 if let Some(info) = self.checker.type_info(arg) {
                     return info.source.lines().map(String::from).collect();
                 }
-                match (
-                    self.checker.globals().get(arg),
-                    self.interp.globals.borrow().get(arg),
-                ) {
-                    (Some(global), Some(Value::Fn(f))) if global.kind == Kind::Fn => {
-                        f.def.source.lines().map(String::from).collect()
-                    }
-                    (Some(global), Some(value)) => {
+                let Some(global) = self.checker.globals().get(arg) else {
+                    return vec![format!("{arg} is not defined")];
+                };
+                if let (Kind::Fn, Some(source)) = (global.kind, self.source(arg)) {
+                    return source.lines().map(String::from).collect();
+                }
+                match self.checker.part.shown(arg) {
+                    Some(value) => {
                         let keyword = if global.kind == Kind::Var { "var" } else { "let" };
-                        vec![format!("{keyword} {arg}: {} = {}", global.scheme, value.repr())]
+                        vec![format!("{keyword} {arg}: {} = {value}", global.scheme)]
                     }
-                    (Some(global), None) => vec![format!("{arg} : {} has no value", global.scheme)],
-                    (None, _) => vec![format!("{arg} is not defined")],
+                    None => vec![format!("{arg} : {} has no value", global.scheme)],
                 }
             }
             "type" if self.is_fn(arg) => {
@@ -443,11 +339,7 @@ impl Session {
                 diag::explain(code).lines().map(String::from).collect()
             }
             "reset" => {
-                self.interp.start();
-                let dropped = self.interp.drop_globals();
-                let stopped = self.interp.run_started().map_err(|e| e.report(false));
-                let mut out = self.interp.output.take();
-                out.extend([dropped, stopped].into_iter().filter_map(Result::err));
+                let mut out = self.checker.part.reset();
                 *self = Session::default();
                 out.push("forgot your definitions".into());
                 out
@@ -456,25 +348,13 @@ impl Session {
         }
     }
 
-    /// The type of each function `program` defines or names, with whether it
-    /// is pure: `fn(Int) -> Int, pure`.
-    fn add_purity(&self, program: &Block, shown: &mut [Shown]) {
-        for (stmt, shown) in program.stmts.iter().zip(shown) {
-            let (name, ty) = match (&stmt.kind, shown) {
-                (StmtKind::Fn(_), Shown::Defined(defined)) => {
-                    let (name, ty) = &mut defined[0];
-                    (&*name, ty)
-                }
-                (StmtKind::Expr(expr), Shown::Value(ty)) => match &expr.node {
-                    Expr::Var(name) if self.is_fn(name) => (name, ty),
-                    _ => continue,
-                },
-                _ => continue,
-            };
-            let purity = self.checker.purity(name);
-            ty.push_str(", ");
-            ty.push_str(purity.brief());
-        }
+    /// The code of the function `name`: its own, or its trait's default.
+    fn source(&self, name: &str) -> Option<&Rc<str>> {
+        self.sources.get(name).or_else(|| {
+            let (_, method) = name.rsplit_once('.')?;
+            let owner = self.checker.owner(name)?;
+            self.sources.get(&*format!("{owner}.{method}"))
+        })
     }
 
     /// Whether the global `name` is a function defined with `fn`.
@@ -486,11 +366,35 @@ impl Session {
     }
 }
 
-/// `e` as an error line: `error: ...`.
-fn as_error(e: String) -> String {
-    if e.starts_with("error: ") {
-        e
-    } else {
-        format!("error: {e}")
+/// Add the functions that a program defines to `known`, each with its code. A
+/// trait's defaults have the trait's name: `Show.loud`.
+fn add_sources(program: &Block, known: &mut HashMap<Rc<str>, Rc<str>>) {
+    for stmt in &program.stmts {
+        let defs: Vec<&Rc<FnDef>> = match &stmt.kind {
+            StmtKind::Fn(def) => vec![def],
+            StmtKind::Impl(def) => {
+                // Those of the impl before it may go back to the defaults.
+                let of_trait = format!("{}.", def.trait_name);
+                let defaults: Vec<String> = known
+                    .keys()
+                    .filter_map(|name| name.strip_prefix(&of_trait))
+                    .map(|method| format!("{}.{method}", def.target))
+                    .collect();
+                for name in &defaults {
+                    known.remove(&**name);
+                }
+                def.methods.iter().collect()
+            }
+            StmtKind::Trait(def) => {
+                for method in def.methods.iter().filter(|m| m.default) {
+                    let name = format!("{}.{}", def.name, method.def.method_name());
+                    known.insert(name.into(), method.def.source.clone());
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        let named = |def: &Rc<FnDef>| Some((def.name.clone()?, def.source.clone()));
+        known.extend(defs.into_iter().filter_map(named));
     }
 }

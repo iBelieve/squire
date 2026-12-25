@@ -1,0 +1,330 @@
+// The tasks of a program that the interpreter runs: which one runs, which wait, and how they
+// stop. And Streams, whose writers run in the task of who reads them.
+//
+// The program is a task, each function of an `at_once` is one, and so is what `start` started.
+// One runs until it waits: for all the tasks of its `at_once`, for its next turn (`yield_now`)
+// or for another task to have run (`__look`, which the prelude's `until` and the like use). How
+// one stops is in run_stops.sq.
+use @/run_code/TaskCall
+use @/run_ints/bool_value
+use @/run_machine/Machine
+use @/run_owners/abandon
+use @/run_state/{Frame, Job, Writer}
+use @/run_stops/without_task
+use @/run_value/{Listed, Object, Shape, Value, int_value, list_value, none}
+
+/// The prelude's resources that the interpreter makes or looks into.
+pub let LOCK = "Lock"
+pub let STREAM = "Stream"
+let STREAM_SHAPE = Shape { name: STREAM, names: ["writer", "ended"], is_resource: true }
+let TASK_SHAPE = Shape { name: "Task", names: ["handle", "is_over"], is_resource: true }
+
+/// Why nothing goes on.
+let STUCK = "every task is waiting, and nothing will wake them"
+
+// The scheduler.
+
+/// Run the frame as the program's own task, and the others that can run meanwhile, until it is
+/// done: gives what it gave.
+pub fn Machine.drive(self, frame: Frame) -> Result<Value, Str> {
+    let main = self.task
+    frame.base = .Task(main)
+    main.at = Some(frame)
+    main.is_done = false
+    while true {
+        self.resume()?
+        if main.is_done {
+            return take(main.result).ok_or("the program stopped")
+        }
+        if self.queue.len() == 0 {
+            return Err(STUCK)
+        }
+        self.task = self.queue.pop_first()
+    }
+}
+
+/// Run what `start` started, once the program is done or waits for an input, until all of it is
+/// done or waits.
+pub fn Machine.settle(self) -> Result<Nil, Str> {
+    let main = self.task
+    while self.queue.len() > 0 {
+        self.task = self.queue.pop_first()
+        self.resume()?
+    }
+    self.task = main
+    Ok(nil)
+}
+
+/// Give the task its turn.
+fn Machine.resume(self) -> Result<Nil, Str> {
+    let task = self.task
+    if task.at is None && task.limits is Some(_) {
+        self.start_limiter(task)?
+    }
+    let Some(frame) = take(task.at) else { return Ok(nil) }
+    self.has_run = true
+    self.turn = Some(task)
+    task.is_ready = false
+    self.go_on(task, frame)?
+    self.turn = None
+    self.stop_waiting(task)
+    // Those that look for something look again, unless this one only did that itself, in vain.
+    let has_looked = replace(self.has_looked, false)
+    if self.has_run && !has_looked {
+        self.queue.push_all(take(self.looking))
+    }
+    self.has_run = false
+    Ok(nil)
+}
+
+/// Go on where the task waited, or stop there.
+fn Machine.go_on(self, task: Job, frame: Frame) -> Result<Nil, Str> {
+    // What it waited for, if that was its `at_once`.
+    if task.kids.len() > 0 {
+        let results = task.kids_gave()
+        if task.is_stopping {
+            self.drop_value(results)?
+        } else {
+            frame.places[task.to] = results
+        }
+    }
+    var next = Some(frame)
+    if task.is_stopping {
+        var at = Some(frame)
+        while let Some(one) = at {
+            one.rest = None
+            at = one.up
+        }
+        let outer = self.at
+        next = self.stop_frame(frame)?
+        self.at = outer
+    }
+    if let Some(code) = next {
+        let _ = self.run(code)?
+    }
+    Ok(nil)
+}
+
+/// The task waits at the frame.
+fn Machine.wait(self, frame: Frame) -> Option<Frame> {
+    self.task.at = Some(frame)
+    None
+}
+
+/// The code of the task is done, and gave `value`.
+pub fn Machine.task_gave(self, task: Job, value: Value) -> Result<Nil, Str> {
+    if task.is_unwanted {
+        self.has_stopped(task)
+        return self.drop_value(value)
+    }
+    task.result = Some(value)
+    self.has_stopped(task)
+    Ok(nil)
+}
+
+/// The task is over. If it is the last one that an `at_once` waits for, that goes on.
+pub fn Machine.has_stopped(self, task: Job) {
+    task.is_done = true
+    task.is_stopping = false
+    self.cleaned_up(task)
+    let Some(parent) = task.parent else {
+        self.works = without_task(self.works, task)
+        return nil
+    }
+    // Before all are started, none waits.
+    if parent.at is Some(_) {
+        parent.left -= 1
+        if parent.left == 0 {
+            parent.is_ready = !parent.is_stopping
+            self.queue.push(parent)
+        }
+    }
+}
+
+/// What the tasks of an `at_once` gave. One that `first_of` or `within` stopped gave nothing: a
+/// None there.
+fn Job.kids_gave(self) -> Value { list_value(take(self.kids).iter().map(fn(kid) { kid.result.unwrap_or(none()) }).to_list()) }
+
+/// `at_once(fs)`: call each of the functions as a task of its own, in order, each until it is
+/// done or first waits. Then wait for them all.
+fn Machine.at_once(self, frame: Frame, fs: Listed, to: Int) -> Result<Option<Frame>, Str> {
+    let parent = self.task
+    parent.kids = []
+    for f in list(fs.of.all) {
+        let .Fn(closure) = f else { return Err("only functions can be called") }
+        let kid = Job.new(Some(parent), frame.line())
+        parent.kids.push(kid)
+        self.task = kid
+        if closure.code.gives is .Value {
+            let _ = self.run(self.frame(closure, [], .Task(kid), Some(frame))?)?
+        } else {
+            kid.result = Some(self.call(f, [])?)
+            kid.is_done = true
+        }
+    }
+    self.task = parent
+    parent.left = parent.kids.iter().filter(fn(kid) { !kid.is_done }).count()
+    parent.to = to
+    if parent.left > 0 {
+        return Ok(self.wait(frame))
+    }
+    frame.places[to] = parent.kids_gave()
+    Ok(Some(frame))
+}
+
+/// `start f(args)`: a task that calls the function, which owns what it is given. It runs once
+/// the code here waits.
+pub fn Machine.start(self, f: Value, given: List<Value>, line: Int) -> Result<Value, Str> {
+    let .Fn(closure) = f else { return Err("only functions can be called") }
+    let work = Job.new(None, line)
+    work.at = Some(self.frame(closure, given, .Task(work), None)?)
+    self.works.push(work)
+    self.queue.push(work)
+    Ok(.Object(Object.new(TASK_SHAPE, [.Started(work), .Bool(false)])))
+}
+
+// The built-in functions.
+
+/// Run one that waits, or needs the tasks. Gives the frame that goes on, or None if the task
+/// waits.
+pub fn Machine.of_tasks(self, frame: Frame, call: TaskCall, first: Int, to: Int) -> Result<Option<Frame>, Str> {
+    let given = frame.places.get(first).unwrap_or(Value.Nil)
+    match call {
+        .YieldNow => {
+            frame.places[to] = .Nil
+            self.queue.push(self.task)
+            return Ok(self.wait(frame))
+        }
+        .Look => {
+            frame.places[to] = .Nil
+            self.looking.push(self.task)
+            if !(given is .Bool(true)) {
+                self.has_looked = true
+            }
+            return Ok(self.wait(frame))
+        }
+        .AtOnce => {
+            let .List(fs) = given else { return Err("at_once: expected a list of functions") }
+            return self.at_once(frame, fs, to)
+        }
+        .Finish => { frame.places[to] = bool_value(self.finish(starts: given is .Bool(true))) }
+        .StopOthers => {
+            if let .Integer { n, .. } = given {
+                self.stop_others(n)
+            }
+            frame.places[to] = .Nil
+        }
+        .CleanupLimit => { frame.places[to] = int_value(self.cleanup_limit()) }
+        .CleanupOver => {
+            self.cleanup_over()
+            frame.places[to] = .Nil
+        }
+        .Done | .Result | .End => {
+            let .Started(work) = given else { return Err("expected a task") }
+            frame.places[to] = match call {
+                .Done => bool_value(work.is_done),
+                .Result => take(work.result).ok_or("this task has no result")?,
+                _ => {
+                    self.unwanted(work)
+                    .Nil
+                }
+            }
+        }
+        .Written | .Item | .Outcome | .Stop => {
+            let .Writer(writer) = given else { return Err("expected a Stream's writer") }
+            match call {
+                .Written => return Ok(Some(self.read(writer, frame, to)?)),
+                .Stop => {
+                    self.stop_writer(writer)?
+                    frame.places[to] = .Nil
+                }
+                _ => { frame.places[to] = take(writer.given).ok_or("a Stream's writer gave nothing")? }
+            }
+        }
+    }
+    Ok(Some(frame))
+}
+
+// The end of all.
+
+/// Something failed: no task goes on.
+pub fn Machine.end_tasks(self) {
+    var tasks = take(self.works) + take(self.queue) + take(self.looking)
+    var at: Option<Job> = Some(self.task)
+    while let Some(task) = at {
+        tasks.push(task)
+        at = task.parent
+    }
+    while tasks.len() > 0 {
+        let task = tasks.pop()
+        tasks.push_all(take(task.kids))
+        if let Some(frame) = take(task.at) {
+            self.abandon_all(frame)
+        }
+    }
+    self.task = Job.new(None, 1)
+    self.turn = None
+    self.has_run = false
+    self.has_looked = false
+}
+
+fn Machine.abandon_all(self, innermost: Frame) {
+    var next = Some(innermost)
+    while let Some(frame) = next {
+        next = frame.up
+        abandon(self, frame)
+    }
+}
+
+// Streams.
+
+/// The Stream that the code of the frame writes.
+pub fn stream_of(frame: Frame) -> Value {
+    let writer = Writer { frame, is_over: false, is_read: false, given: None }
+    frame.base = .Stream(writer)
+    .Object(Object.new(STREAM_SHAPE, [.Writer(writer), .Bool(false)]))
+}
+
+/// An Iter's code, or a writer's, yields an item: who asked for it goes on.
+pub fn Machine.yielded(self, frame: Frame, item: Value) -> Result<Option<Frame>, Str> {
+    let Some(up) = take(frame.up) else { return Err("yield outside an Iter's function") }
+    match frame.base {
+        // The round uses an item that is lent.
+        .Iter(making) => { up.places[frame.to] = if making.lends { item.all_lent() } else { item } }
+        .Stream(writer) => {
+            writer.given = Some(item)
+            writer.is_read = false
+            up.places[frame.to] = .Bool(true)
+        }
+        _ => return Err("yield outside an Iter's function"),
+    }
+    Ok(Some(up))
+}
+
+/// `__written(writer)`: run it until it yields an item or ends. The place gets whether it
+/// yielded one.
+fn Machine.read(self, writer: Writer, frame: Frame, to: Int) -> Result<Frame, Str> {
+    if writer.is_read {
+        return Err("this Stream is being read")
+    }
+    if writer.is_over {
+        return Err("this Stream's writer failed")
+    }
+    writer.is_read = true
+    self.go_to(code: writer.frame, from: frame, to)
+}
+
+/// Its reader left: end its code where it yielded.
+fn Machine.stop_writer(self, writer: Writer) -> Result<Nil, Str> {
+    if writer.is_read {
+        return Err("this Stream is being read")
+    }
+    if writer.is_over {
+        return Ok(nil)
+    }
+    let outer = self.at
+    writer.frame.up = None
+    let next = self.stop_frame(writer.frame)?
+    self.at = outer
+    if next is Some(_) { Err("a Stream's writer suspended as it ended") } else { Ok(nil) }
+}

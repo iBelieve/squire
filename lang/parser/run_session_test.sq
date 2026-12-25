@@ -1,0 +1,82 @@
+// Programs that the interpreter runs, for what they print or how they fail: each part of the
+// language, and each way that code can fail. lang/programs compares many more with what the
+// compiled ones do.
+use @/checking/Session
+
+// Parts of lang/src/prelude.sq: to check all of it for each test takes too long.
+pub const BASICS = embed_text("run_prelude/basics.txt")
+const MAPS = embed_text("run_prelude/maps.txt")
+const TASKS = embed_text("run_prelude/tasks.txt")
+
+// Programs, and what they print.
+const NUMBERS_PROGRAMS = embed_text("run_programs/numbers.txt")
+const BUILTINS_PROGRAMS = embed_text("run_programs/builtins.txt")
+const TEXT_PROGRAMS = embed_text("run_programs/text.txt")
+const VALUES_PROGRAMS = embed_text("run_programs/values.txt")
+const OWNED_PROGRAMS = embed_text("run_programs/owned.txt")
+const SECRETS_PROGRAMS = embed_text("run_programs/secrets.txt")
+const PATTERNS_PROGRAMS = embed_text("run_programs/patterns.txt")
+const FLOW_PROGRAMS = embed_text("run_programs/flow.txt")
+const ENDLESS_PROGRAMS = embed_text("run_programs/endless.txt")
+const THINGS_PROGRAMS = embed_text("run_programs/things.txt")
+const MAPS_PROGRAMS = embed_text("run_programs/maps.txt")
+const TASKS_PROGRAMS = embed_text("run_programs/tasks.txt")
+
+/// A session that knows these parts of the prelude, for one program after another.
+pub fn session(prelude: List<Str>) -> Session {
+    let session = Session.new()
+    let checked = session.code(prelude.join("\n"), line: u32(1), waits: None).map_err(fn(refused) { refused.problems[0].message })
+    assert_eq(checked.map(fn(_) { nil }), Ok(nil))
+    session
+}
+
+/// What `source` prints, a line each, and then why it fails, if it does.
+fn Session.prints(self, source: Str, steps: Int = 100_000) -> List<Str> {
+    let one = self.fork()
+    if let Err(refused) = one.code(source, line: u32(1), waits: None) {
+        return refused.problems.iter().map(fn(problem) { "{problem.at.line}: {problem.message}" }).to_list()
+    }
+    if let Err(why) = one.build([], false) {
+        return [match why { .Reads { path, .. } => "it embeds {path}", .Wrong(problem) => problem.message }]
+    }
+    let ran = one.running().whole(steps)
+    match ran.failure { Some(failure) => ran.printed + ["stops: {failure.message}"], None => ran.printed }
+}
+
+/// Runs the programs of a file in run_programs, which `---` parts from each other, and compares
+/// what each prints with the lines after it that start with `> `.
+fn check(prelude: List<Str>, programs: Str, steps: Int = 100_000) {
+    let session = session(prelude)
+    for program in programs.trim().split("\n---\n") {
+        let (code, expected) = program.split_once("\n> ").ok_or("it prints nothing").expect(program)
+        let printed = session.prints(code, steps: steps).join("\n").split("\n")
+        assert_eq((code, printed), (code, expected.split("\n> ")))
+    }
+}
+
+test "numbers of every size are worked out, converted and shown" { check([BASICS], NUMBERS_PROGRAMS) }
+test "lists, Bytes and the other built-in values" { check([BASICS], BUILTINS_PROGRAMS) }
+test "strings and characters" { check([BASICS], TEXT_PROGRAMS, steps: 20_000) }
+test "secret values" { check([BASICS], SECRETS_PROGRAMS) }
+test "patterns of every kind" { check([BASICS], PATTERNS_PROGRAMS) }
+test "loops, calls, contracts and failures" { check([BASICS], FLOW_PROGRAMS) }
+test "programs without an end" { check([BASICS], ENDLESS_PROGRAMS, steps: 5_000) }
+test "records, classes and resources" { check([BASICS], THINGS_PROGRAMS) }
+test "Maps and Sets" { check([BASICS, MAPS], MAPS_PROGRAMS) }
+test "tasks that wait for each other" { check([BASICS, TASKS], TASKS_PROGRAMS) }
+test "values of each type, and places that change" { check([BASICS], VALUES_PROGRAMS) }
+test "resources in values, and what an error leaves" { check([BASICS, TASKS], OWNED_PROGRAMS) }
+
+test "a Map that changes as its steps run out holds together" {
+    let session = session([BASICS, MAPS]).fork()
+    let eval = fn(input: Str) { session.code(input, line: u32(1), waits: None).map(fn(_) { session.run(is_long: false).0 }).map_err(fn(refused) { refused.problems[0].message }) }
+    assert_eq(eval("var m: Map<Int, Int> = Map()"), Ok(["m : Map<Int, Int>"]))
+    let _ = eval("fn fill(n: Int) {{ for _ in 0..n {{ }}; var i = 0; while true {{ m[i % 12] = i; if i % 3 == 0 {{ let _ = m.remove(i % 7) }}; i += 1 }} }}")?
+    for start in 0..8 {
+        session.running().machine.max_steps = 800
+        let lines = eval("fill({start * 3})")?
+        assert(lines[0].starts_with("error: stopped after 800 steps: is there an endless loop?"), lines[0])
+        session.running().machine.max_steps = 100_000
+        assert_eq(eval("var same = m.copy(); for (k, _) in m.iter() {{ same[k] += 0 }}; same == m && same.len() == m.iter().to_list().len()"), Ok(["same : Map<Int, Int>", "true : Bool"]))
+    }
+}

@@ -1,0 +1,160 @@
+// What there is while code runs: frames, tasks, and what loops, Iters and Streams keep.
+//
+// Each call has a frame, which knows the one that it returns to. A task is where its code is,
+// the innermost frame, so one that waits is only that. The code of an Iter runs in a frame of
+// its own that returns to whichever loop asks for the next item, and so does that of a Stream's
+// writer.
+use @/run_code/{Code, Held, Place}
+use @/run_value/{Buffer, Listed, Value}
+use @/tree/Function
+
+/// A call, or a statement at the top level, that has not ended.
+pub class Frame {
+    code: Code,
+    /// The step after the one that it is at, while other code runs.
+    var pc: Int,
+    var places: List<Value>,
+    /// The frame that it returns to, and the place there for what it gives.
+    var up: Option<Frame>,
+    var to: Int,
+    /// What it means that it returns.
+    var base: Base,
+    /// How many frames it is under.
+    var depth: Int,
+    /// Whether nothing may stop it halfway.
+    is_whole: Bool,
+    /// What it is still to end, before it goes on or, if it `is_stopped`, never does.
+    var rest: Option<Rest>,
+    var is_stopped: Bool,
+}
+
+/// The first `left` of what a frame holds are to end, the last first.
+pub class Rest { held: List<Held>, var left: Int }
+
+/// What it means that a frame returns.
+pub enum Base {
+    /// The code that called it goes on.
+    Call,
+    /// The interpreter ran it by itself, for the value.
+    Alone,
+    /// All of the task is done.
+    Task(Job),
+    /// An Iter has no more items.
+    Iter(Making),
+    /// A Stream is over.
+    Stream(Writer),
+}
+
+/// An Iter: the call that makes its items.
+pub class Making {
+    frame: Frame,
+    /// Whether what it lends stays its own: each item is given as a use of that.
+    lends: Bool,
+    /// Whether a loop is or was over it.
+    var has_started: Bool,
+    var is_done: Bool,
+    /// What it uses for as long as it runs.
+    var made: Option<Made>,
+    /// Where the loop goes on when there are no more.
+    var done: Option<Place>,
+}
+
+/// What writes a Stream: the call of a function that yields its items, which runs, in the task
+/// of who reads the Stream, as it is read.
+pub class Writer {
+    frame: Frame,
+    /// Whether it ended, failed or was stopped.
+    var is_over: Bool,
+    /// Whether a task reads it: from when it asks for an item until it has it. Nobody else can
+    /// meanwhile, not even the writer's own code.
+    var is_read: Bool,
+    /// What it gave last: an item, or as it ended, its Result.
+    var given: Option<Value>,
+}
+
+/// The program itself, a call that `at_once` started, or one that `start` did.
+pub class Job {
+    /// The task whose `at_once` started it.
+    parent: Option<Job>,
+    /// The line that started it.
+    line: Int,
+    /// Where it is, while it waits.
+    var at: Option<Frame>,
+    /// The tasks that its `at_once` waits for, how many of them are not done, and the place
+    /// for what they give.
+    var kids: List<Job>,
+    var left: Int,
+    var to: Int,
+    /// Whether it can run now, as it has what it waited for: it goes on, to stop where it waits
+    /// next.
+    var is_ready: Bool,
+    /// Why it is to stop, if it is, and whether it does as soon as it runs.
+    var stops: List<Stop>,
+    var is_stopping: Bool,
+    /// How many things it is to finish before it does, and how many `defer`s that can wait it
+    /// is in.
+    var finishing: Int,
+    var cleaning: Int,
+    /// The cleanup that it ends, once that took too long.
+    var limits: Option<Stop>,
+    var is_done: Bool,
+    /// Whether nobody wants its result.
+    var is_unwanted: Bool,
+    var result: Option<Value>,
+}
+
+/// How a task, and those that it waits for, are to stop.
+pub class Stop {
+    /// The first that was asked.
+    root: Job,
+    /// How long their `defer`s can take, in nanoseconds; the task that ends them then, once one
+    /// of them runs; and whether it did.
+    cleanup: Int,
+    var limiter: Option<Job>,
+    var is_over: Bool,
+}
+
+pub fn Job.new(parent: Option<Job>, line: Int) -> Job {
+    Job { parent, line, at: None, kids: [], left: 0, to: 0, is_ready: false, stops: [], is_stopping: false, finishing: 0, cleaning: 0, limits: None, is_done: false, is_unwanted: false, result: None }
+}
+
+/// Whether it is `ancestor`, or one that it started, or one that they started...
+pub fn Job.is_within(self, ancestor: Job) -> Bool { self === ancestor || match self.parent { Some(parent) => parent.is_within(ancestor), None => false } }
+
+/// What a call uses, or an Iter's code, until it is done.
+pub class Made {
+    /// The resources made just for it, to drop then.
+    var temps: List<Value>,
+    /// Those lent from where they stay, and lists of them.
+    var lent: List<Value>,
+    /// While its arguments are worked out: all that is dropped if one leaves.
+    var taken: List<Value>,
+}
+
+/// A loop walking a list, a string or Bytes.
+pub class Walk {
+    of: Walked,
+    count: Int,
+    backwards: Bool,
+    task: Job,
+    /// The next one's place: in a string, the byte that it starts at.
+    var at: Int,
+    /// The items as they were, once another task changed the list, and the resources among
+    /// them.
+    var was: Option<Listed>,
+    var lent: List<Value>,
+    var has_ended: Bool,
+}
+
+pub enum Walked { List(Listed), Text(Str), Bytes { all: Buffer, is_secret: Bool } }
+
+/// Why a program stopped.
+pub record Failed {
+    message: Str,
+    /// Whether a contract or a rule of a type is false.
+    contract: Bool,
+    /// The line it stopped on, in the source of the statement at the top level.
+    line: Int,
+    /// Where it was: the functions it was in, innermost first, and the line in each.
+    frames: List<(Function, Int)>,
+}

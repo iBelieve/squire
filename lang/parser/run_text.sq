@@ -1,0 +1,224 @@
+// What the built-in functions on text and Bytes do.
+use @/run_builtins/{Known, bad, out_of_range, quick, walks, within}
+use @/run_machine/Machine
+use @/run_value/{Value, byte_value, bytes_value, int_value, list_value, none, some}
+use @/types/Width
+
+/// The built-in functions on text and Bytes.
+pub fn texts() -> List<Known> {
+    [
+        quick("byte_len", fn(_m, args, at, _count) { match args[at] { .Str(text) => Ok(int_value(text.byte_len())), _ => bad() } }),
+        walks("char_len", fn(_m, args, at, _count) { match args[at] { .Str(text) => Ok(int_value(text.char_len())), _ => bad() } }),
+        quick("byte_at", run_byte_at),
+        walks("char_at", run_char_at),
+        quick("char_at_byte", run_char_at_byte),
+        quick("byte_slice", run_byte_slice),
+        walks("substring", run_substring),
+        walks("join", run_join),
+        walks("split", run_split),
+        walks("hex", to_hex),
+        walks("bytes", to_bytes),
+        walks("utf8", fn(_m, args, at, _count) { match args[at] { .Bytes(buffer) => Ok(match buffer.of.all.utf8() { Some(text) => some(.Str(text)), None => none() }), _ => bad() } }),
+        quick("push_str", run_push_str),
+        quick("push_bytes", run_push_bytes),
+        quick("set_bytes", run_set_bytes),
+        quick("u16_be", fn(_m, args, at, _count) { read(args, at, .U16, big: true) }),
+        quick("u16_le", fn(_m, args, at, _count) { read(args, at, .U16, big: false) }),
+        quick("u32_be", fn(_m, args, at, _count) { read(args, at, .U32, big: true) }),
+        quick("u32_le", fn(_m, args, at, _count) { read(args, at, .U32, big: false) }),
+        quick("u64_be", fn(_m, args, at, _count) { read(args, at, .U64, big: true) }),
+        quick("u64_le", fn(_m, args, at, _count) { read(args, at, .U64, big: false) }),
+        quick("set_be", fn(_m, args, at, _count) { write(args, at, big: true) }),
+        quick("set_le", fn(_m, args, at, _count) { write(args, at, big: false) }),
+        quick("u8x16_at", sixteen_at),
+        quick("embed_bytes", fn(m, args, at, _count) { Ok(bytes_value(m.embedded(args[at].display())?)) }),
+        quick("embed_text", run_embed_text),
+    ]
+}
+
+// Text.
+
+/// The text and the number that a function is given.
+fn text_and_number(args: List<Value>, at: Int) -> (Str, Int) { match (args[at], args[at + 1]) { (.Str(text), .Integer { n, .. }) => (text, n), _ => ("", 0) } }
+
+fn run_byte_at(_m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    let (text, i) = text_and_number(args, at)
+    if i < 0 || i >= text.byte_len() { Err(out_of_range(i, len: text.byte_len())) } else { Ok(byte_value(text.byte_at(i))) }
+}
+
+fn run_char_at(_m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    let (text, i) = text_and_number(args, at)
+    let count = text.char_len()
+    if i < 0 || i >= count { Err(out_of_range(i, len: count)) } else { Ok(.Char(text.char_at(i))) }
+}
+
+fn run_char_at_byte(_m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    let (text, i) = text_and_number(args, at)
+    if i < 0 || i >= text.byte_len() {
+        return Err(out_of_range(i, len: text.byte_len()))
+    }
+    starts_char(text, i)?
+    Ok(.Char(text.char_at_byte(i)))
+}
+
+/// That a character starts at byte `i` of the text, or the text ends there.
+fn starts_char(text: Str, i: Int) -> Result<Nil, Str> { if text.is_char_start(i) { Ok(nil) } else { Err("byte {i} is inside a character") } }
+
+fn run_byte_slice(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    let (text, start) = text_and_number(args, at)
+    let .Integer { n: end, .. } = args[at + 2] else { return bad() }
+    within(start, end, len: text.byte_len())?
+    m.charge(end - start)?
+    starts_char(text, start)?
+    starts_char(text, end)?
+    Ok(.Str(text.byte_slice(start, end)))
+}
+
+fn run_substring(_m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    let (text, start) = text_and_number(args, at)
+    let .Integer { n: end, .. } = args[at + 2] else { return bad() }
+    within(start, end, len: text.char_len())?
+    Ok(.Str(text.substring(start, end)))
+}
+
+fn run_join(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    let (.List(listed), .Str(between)) = (args[at], args[at + 1]) else { return bad() }
+    let texts = listed.of.all.iter().map(Value.display).to_list()
+    m.check_len(texts.iter().map(fn(text) { text.byte_len() }).sum() + max(texts.len() - 1, 0) * between.byte_len())?
+    Ok(.Str(texts.join(between)))
+}
+
+fn run_split(_m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    let (.Str(text), .Str(between)) = (args[at], args[at + 1]) else { return bad() }
+    if between == "" {
+        return Err("the separator is empty")
+    }
+    Ok(list_value(text.split(between).iter().map(fn(part) { Value.Str(part) }).to_list()))
+}
+
+fn to_hex(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    match args[at] {
+        .Integer { width: .S64, n } => Ok(.Str(n.hex())),
+        // All the digits that its type has.
+        .Integer { width, n } => {
+            let bits = if width is .U64 { n } else { n & ((1 << width.bits()) - 1) }
+            Ok(.Str(bits.hex().pad_start(width.bits() / 4, fill: '0')))
+        }
+        .Bytes(buffer) => {
+            m.check_len(buffer.of.all.len() * 2)?
+            m.charge(buffer.of.all.len())?
+            Ok(.Str(buffer.of.all.hex()))
+        }
+        _ => bad(),
+    }
+}
+
+// Bytes.
+
+fn to_bytes(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    match args[at] {
+        .Integer { n, .. } => {
+            if n < 0 {
+                return Err("cannot make {n} bytes")
+            }
+            m.check_len(n)?
+            m.charge(n)?
+            Ok(bytes_value(bytes(n)))
+        }
+        .List(listed) => Ok(bytes_value(bytes(listed.of.all.iter().map(fn(item) { match item { .Integer { n, .. } => u8(n), _ => u8(0) } }).to_list()))),
+        .Str(text) => Ok(bytes_value(bytes(text))),
+        .Bytes(buffer) => Ok(bytes_value(bytes(buffer.of.all))),
+        _ => bad(),
+    }
+}
+
+fn run_push_str(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    let (.Bytes(buffer), .Str(text)) = (args[at], args[at + 1]) else { return bad() }
+    m.charge(text.byte_len())?
+    m.check_len(buffer.of.all.len() + text.byte_len())?
+    buffer.to_change().all.push_str(text)
+    Ok(.Nil)
+}
+
+fn run_push_bytes(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    let (.Bytes(buffer), .Bytes(more)) = (args[at], args[at + 1]) else { return bad() }
+    m.charge(more.of.all.len())?
+    m.check_len(buffer.of.all.len() + more.of.all.len())?
+    // A copy first: they can be the same Bytes.
+    let copied = bytes(more.of.all)
+    buffer.to_change().all.push_bytes(copied)
+    Ok(.Nil)
+}
+
+/// That `size` bytes from byte `at` on are among the `len` there are.
+fn placed(size: Int, at: Int, len: Int) -> Result<Nil, Str> { if at >= 0 && at <= len && len - at >= size { Ok(nil) } else { Err("{size} bytes at {at} are not within the {len} there are") } }
+
+fn run_set_bytes(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    let (.Bytes(buffer), .Integer { n: to, .. }, .Bytes(from)) = (args[at], args[at + 1], args[at + 2]) else { return bad() }
+    m.charge(from.of.all.len())?
+    placed(size: from.of.all.len(), at: to, len: buffer.of.all.len())?
+    let copied = bytes(from.of.all)
+    buffer.to_change().all.set_bytes(to, copied)
+    Ok(.Nil)
+}
+
+/// Read a number of this width out of Bytes, whose first byte is its highest if `big`.
+fn read(args: List<Value>, at: Int, width: Width, big: Bool) -> Result<Value, Str> {
+    let (.Bytes(buffer), .Integer { n: from, .. }) = (args[at], args[at + 1]) else { return bad() }
+    let size = width.bits() / 8
+    placed(size, at: from, len: buffer.of.all.len())?
+    var n = 0
+    for i in 0..size {
+        n = n << 8 | int(buffer.of.all[if big { from + i } else { from + size - 1 - i }])
+    }
+    Ok(.Integer { width, n })
+}
+
+/// Write an integer into Bytes, in as many bytes as its type has.
+fn write(args: List<Value>, at: Int, big: Bool) -> Result<Value, Str> {
+    let (.Bytes(buffer), .Integer { n: to, .. }, .Integer { width, n }) = (args[at], args[at + 1], args[at + 2]) else { return bad() }
+    let size = width.bits() / 8
+    placed(size, at: to, len: buffer.of.all.len())?
+    let octets = buffer.to_change()
+    for i in 0..size {
+        octets.all[if big { to + size - 1 - i } else { to + i }] = (n >> (8 * i)).low_u8()
+    }
+    Ok(.Nil)
+}
+
+fn sixteen_at(_m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    let .Integer { n: from, .. } = args[at + 1] else { return bad() }
+    match args[at] {
+        .Str(text) => {
+            placed(size: 16, at: from, len: text.byte_len())?
+            Ok(.U8x16(text.u8x16_at(from)))
+        }
+        .Bytes(buffer) => {
+            placed(size: 16, at: from, len: buffer.of.all.len())?
+            Ok(.U8x16(buffer.of.all.u8x16_at(from)))
+        }
+        _ => bad(),
+    }
+}
+
+// Files.
+
+fn run_embed_text(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    let path = args[at].display()
+    let content = m.embedded(path)?
+    match content.utf8() { Some(text) => Ok(.Str(text)), None => Err("{path} is not UTF-8 text (at byte {content.valid_up_to()}): embed_bytes reads any file") }
+}
+
+/// How many bytes there are before the first that is no part of UTF-8 text.
+fn Bytes.valid_up_to(self) -> Int {
+    var at = 0
+    while at < self.len() {
+        let first = int(self[at])
+        let size = if first < 0x80 { 1 } else if first < 0xe0 { 2 } else if first < 0xf0 { 3 } else { 4 }
+        if at + size > self.len() || self.slice(start: at, end: at + size).utf8() is None {
+            return at
+        }
+        at += size
+    }
+    at
+}

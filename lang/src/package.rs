@@ -110,12 +110,6 @@ pub fn own_name(name: &str) -> &str {
     name.rsplit_once('/').map_or(name, |(_, own)| own)
 }
 
-/// The own name of a case the interpreter has as `Kind.Folder`: `Folder`, as
-/// a value shows when it is printed.
-pub fn case_name(full: &str) -> &str {
-    full.rsplit_once('.').map_or(full, |(_, case)| case)
-}
-
 /// What a package's manifest says.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Manifest {

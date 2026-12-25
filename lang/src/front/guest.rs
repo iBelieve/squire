@@ -83,4 +83,52 @@ impl Checker {
     pub fn type_of(&self, source: &str) -> Result<String, Problem> {
         self.0.type_of(source).map_err(problem)
     }
+
+    pub fn run_input(&self, is_long: bool) -> (Vec<String>, bool) {
+        self.0.run(is_long)
+    }
+
+    pub fn reset(&self) -> Vec<String> {
+        self.0.reset()
+    }
+
+    pub fn shown(&self, name: &str) -> Option<String> {
+        self.0.shown(name)
+    }
+
+    pub fn build(&self, files: &[wire::Embedded], notes_ways: bool) -> Result<(), wire::Unbuilt> {
+        self.0.build(files, notes_ways)
+    }
+
+    pub fn value(&self, name: &str) -> Option<wire::Values> {
+        self.0.value(name)
+    }
+
+    pub fn whole(&self, most_steps: i64) -> wire::Ran {
+        self.0.whole(most_steps)
+    }
+
+    pub fn test(&self, place: u32, imports: &[String]) -> wire::Ran {
+        self.0.test(place, imports)
+    }
+
+    pub fn went(&self) -> wire::Went {
+        self.0.went()
+    }
+
+    pub fn get_ready(&self, imports: &[String], most_steps: i64) -> Result<(), String> {
+        self.0.get_ready(imports, most_steps)
+    }
+
+    pub fn call(&self, name: &str, args: &wire::Values) -> wire::Called {
+        self.0.call(name, args)
+    }
+
+    pub fn last(&self, is_before: bool) -> String {
+        self.0.last(is_before)
+    }
+
+    pub fn are_equal(&self) -> bool {
+        self.0.are_equal()
+    }
 }

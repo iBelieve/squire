@@ -14,10 +14,6 @@ use @/notes/Note
 use @/tree/Stmt
 use @/world_code/{Boundary, WorldAbsent, WorldTypes}
 
-/// The values of the program's consts, each one's name first (lang/src/compile/given.rs
-/// writes them): the numbers count texts and Bytes from 0.
-pub record Consts { numbers: List<U32>, texts: List<Str>, bytes: List<Bytes> }
-
 /// What the prover found.
 pub record Proofs {
     /// The contracts and the records made whose checks are not needed: a contract goes by its
@@ -57,7 +53,7 @@ pub enum Making {
 }
 
 /// What it is compiled with, besides its code.
-pub record Given { runtime: Runtime, consts: Consts, proofs: Proofs, making: Making }
+pub record Given { runtime: Runtime, proofs: Proofs, making: Making }
 
 /// What a session keeps of its inputs, to compile the last one: what was checked before the
 /// session was forked, such as the prelude, the code made for a world's imports, and the last
@@ -72,7 +68,7 @@ pub class Kept {
 }
 
 /// An input that was right.
-record Part {
+pub record Part {
     code: List<Stmt>,
     /// The number of its first note, and the notes of its expressions in the order that they
     /// were written.
@@ -89,6 +85,9 @@ pub fn Kept.fork(self) -> Kept { Kept { before: self.parts(), last: None, notes:
 
 /// An input was right: its code, its notes, and the methods of it that check rules.
 pub fn Kept.add(self, code: List<Stmt>, notes: List<Note>, keepers: List<Str>) {
+    for (i, one) in notes.iter().enumerate() {
+        one.number = self.notes + i
+    }
     self.last = Some(Part { code, first: self.notes, notes, keepers })
     self.notes += notes.len()
 }
@@ -100,14 +99,17 @@ pub fn Kept.keep_last(self) {
 }
 
 /// Forget the last input. The numbers of notes go on after its own.
+/// The last input.
+pub fn Kept.last_part(self) -> Part { self.last.unwrap_or(Part { code: [], first: 0, notes: [], keepers: [] }) }
+
 pub fn Kept.undo(self) { self.last = None }
 
-fn Kept.parts(self) -> List<Part> { match self.last { Some(last) => self.before + [last], None => list(self.before) } }
+pub fn Kept.parts(self) -> List<Part> { match self.last { Some(last) => self.before + [last], None => list(self.before) } }
 
 /// The module that the last input compiles to with those from before.
 /// What is said of the code is of this program only: the next one with the same prelude
 /// starts afresh.
-pub fn Kept.module(self, checker: Checker, known: Given) -> Result<Bytes, Str> {
+pub fn Kept.module(self, checker: Checker, consts: Map<Str, Data>, known: Given) -> Result<Bytes, Str> {
     let proofs = known.proofs
     let parts = self.parts()
     mark(parts, proofs, is_right: true)
@@ -122,7 +124,7 @@ pub fn Kept.module(self, checker: Checker, known: Given) -> Result<Bytes, Str> {
     }
     let covered = match proofs.covered { Some(names) => Some(Set.from(names.iter())), None => None }
     let c = Compiler.new(checker, Builder.new(known.runtime), defs, covered, self.places)
-    c.built = known.consts.values()
+    c.built = consts.copy()
     let stmts = parts[parts.len() - 1].code
     let made = match known.making {
         .Program => c.program(stmts),
@@ -166,64 +168,4 @@ fn note(parts: List<Part>, n: U32) -> Note {
     var i = parts.len() - 1
     while parts[i].first > int(n) { i -= 1 }
     parts[i].notes[int(n) - parts[i].first]
-}
-
-/// Reads what `Consts` holds.
-class Reader { of: Consts, var at: Int }
-
-fn Consts.values(self) -> Map<Str, Data> {
-    let reader = Reader { of: self, at: 0 }
-    var values: Map<Str, Data> = Map()
-    for _ in 0..reader.count() {
-        let name = reader.text()
-        values[name] = reader.value()
-    }
-    values
-}
-
-fn Reader.count(self) -> Int {
-    self.at += 1
-    int(self.of.numbers[self.at - 1])
-}
-
-fn Reader.text(self) -> Str { self.of.texts[self.count()] }
-
-/// A number of 64 bits: its low half, and then the other.
-fn Reader.bits(self) -> Int {
-    let low = self.count()
-    self.count() << 32 | low
-}
-
-fn Reader.list(self) -> List<Data> {
-    var items: List<Data> = []
-    for _ in 0..self.count() {
-        items.push(self.value())
-    }
-    items
-}
-
-fn Reader.value(self) -> Data {
-    match self.count() {
-        0 => .Nil,
-        1 => .Bool(self.count() == 1),
-        2 => .Integer(self.bits()),
-        3 => .Float(self.bits()),
-        4 => .Char(char(self.count())),
-        5 => .Str(self.text()),
-        6 => .Bytes(self.of.bytes[self.count()]),
-        7 => .List(self.list()),
-        8 => .Tuple(self.list()),
-        9 => {
-            var fields: List<(Str, Data)> = []
-            for _ in 0..self.count() {
-                let name = self.text()
-                fields.push((name, self.value()))
-            }
-            .Record(fields)
-        }
-        _ => {
-            let name = self.text()
-            .Case { name, holds: if self.count() == 1 { Some(self.value()) } else { None } }
-        }
-    }
 }

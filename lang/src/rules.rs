@@ -8,10 +8,6 @@
 use crate::ast::{Args, At, BinOp, Block, Contract, Expr, FnDef, Form, Pattern, StmtKind, UnOp};
 use std::rc::Rc;
 
-/// The variable of a loop that walks its list from the last item to the
-/// first: the prelude's `List.rev` has one.
-pub const BACKWARDS: &str = "__backwards";
-
 /// The method that fails if a value of the type breaks its rules.
 pub const KEEPER: &str = "(rules)";
 

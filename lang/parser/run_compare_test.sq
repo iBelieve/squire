@@ -1,0 +1,122 @@
+// Tests of run_compare.sq.
+use @/run_value_test/{listed, map, object}
+use @/run_value/{Fields, Kind, NONE, SOME, Shape, bytes_value, int_value, tuple_value}
+
+let AT = Kind { name: "Shape.At", place: 0 }
+let POINT = Shape { name: "Point", names: ["x", "y"], is_resource: false }
+
+fn case(kind: Kind, own holds: List<Value>) -> Value {
+    .Case { kind, holds: if let Some(value) = holds.first() { .One(value) } else { .Nothing } }
+}
+
+fn point(x: Int, y: Int) -> Fields { Fields.new(POINT, [int_value(x), int_value(y)]) }
+
+fn data(items: List<Int>) -> Value { bytes_value(bytes(items.iter().map(u8).to_list())) }
+
+/// `value` in `depth` more tuples.
+fn deep(value: Value, depth: Int) -> Value { if depth == 0 { value } else { tuple_value([deep(value, depth - 1)]) } }
+
+fn never(_a: Object, _b: Object, _depth: Int) -> Result<Bool, Str> { Err("no eq") }
+
+fn equal(a: Value, b: Value) -> Result<Bool, Str> symmetric(a, b) { Comparing.new(never).equal(a, b) }
+
+/// Values in order, each different from the others of its type.
+fn ordered() -> List<List<Value>> {
+    [
+        [.Nil],
+        [.Bool(false), .Bool(true)],
+        [int_value(-5), int_value(2), int_value(30)],
+        [.Integer { width: .U64, n: 1 }, .Integer { width: .U64, n: -1 }],
+        [.Float(-2.5), .Float(1.0), .Float(1.5)],
+        [.Char('a'), .Char('b')],
+        [.Str(""), .Str("a"), .Str("ab"), .Str("b")],
+        [data([1]), data([1, 2]), data([3])],
+        [.Range { start: 1, end: 2 }, .Range { start: 1, end: 3 }],
+        [listed([]), listed([int_value(1)]), listed([int_value(1), int_value(2)]), listed([int_value(2)])],
+        [tuple_value([int_value(1), .Str("b")]), tuple_value([int_value(2), .Str("a")])],
+        [.Record(point(x: 1, y: 2)), .Record(point(x: 1, y: 3))],
+        [case(NONE, []), case(SOME, [int_value(1)]), case(SOME, [int_value(2)])],
+        [.Case { kind: AT, holds: .Fields(point(x: 1, y: 2)) }, .Case { kind: AT, holds: .Fields(point(x: 2, y: 1)) }],
+    ]
+}
+
+test "values of each type are equal only to themselves, and have an order" {
+    let order = Ordering.new(.Placed)
+    let numbers = Ordering.new(.Numbers)
+    for values in ordered() {
+        for (i, a) in values.iter().enumerate() {
+            for (j, b) in values.iter().enumerate() {
+                assert_eq((a.repr(), b.repr(), equal(a, b)), (a.repr(), b.repr(), Ok(i == j)))
+                let expected = if i < j { -1 } else if i > j { 1 } else { 0 }
+                assert_eq((a.repr(), b.repr(), order.compare(a, b)), (a.repr(), b.repr(), Ok(Some(expected))))
+                assert_eq(numbers.compare(a, b), Ok(Some(expected)))
+            }
+        }
+    }
+    assert(order.work > 100, "it counts what it looked at")
+}
+
+test "what only equals, and what has no order" {
+    let vector = Value.U8x16(bytes("0123456789abcdef").u8x16_at(0))
+    let mask = Value.Mask16(bytes("0123456789abcdef").u8x16_at(0).equals(48))
+    assert_eq((equal(vector, vector), equal(mask, mask), equal(vector, mask)), (Ok(true), Ok(true), Ok(false)))
+    assert_eq((equal(.Secret(int_value(1)), .Secret(int_value(1))), equal(int_value(1), .Str("1"))), (Ok(true), Ok(false)))
+    assert_eq(Ordering.new(.Numbers).compare(a: vector, b: vector), Ok(None))
+    let nan = Value.Float(0.0 / 0.0)
+    assert_eq((equal(nan, nan), equal(.Float(0.0), .Float(-0.0))), (Ok(false), Ok(true)))
+    assert_eq(Ordering.new(.Numbers).compare(a: nan, b: .Float(1.0)), Ok(None))
+    let placed = Ordering.new(.Placed)
+    assert_eq((placed.compare(a: nan, b: .Float(1.0)), placed.compare(a: .Float(-0.0), b: .Float(0.0))), (Ok(Some(1)), Ok(Some(-1))))
+}
+
+test "objects are equal by their eq, and Maps by what they hold" {
+    let counter = object("Counter", [("n", int_value(1))])
+    let other = object("Counter", [("n", int_value(1))])
+    assert_eq((equal(.Object(counter), .Object(counter)), equal(.Object(counter), .Object(other))), (Ok(true), Err("no eq")))
+    let by_n = Comparing.new(fn(a, b, depth) { Ok(depth == 1 && a.get("n") is Some(_) && b.get("n") is Some(_)) })
+    assert_eq(by_n.equal(listed([.Object(counter)]), listed([.Object(other)])), Ok(true))
+    let maps = [map([(1, "a", 1), (2, "b", 2)]), map([(2, "b", 2), (-1, "c", 3), (1, "a", 1)]), map([(1, "a", 1), (2, "b", 3)]), map([(1, "a", 1), (2, "c", 2)]), map([(1, "a", 1)])]
+    let same = maps.iter().map(fn(one) { equal(.Object(maps[0]), .Object(one)) == Ok(true) }).to_list()
+    assert_eq(same, [true, true, false, false, false])
+}
+
+test "hashes are those of compiled programs" {
+    let hash_of = fn(value: Value) { match (Hashing { work: 0 }).hash(value) { Ok(code) => code, Err(_) => -1 } }
+    assert_eq((hash_of(int_value(5)), hash_of(.Str("text")), hash_of(.Bool(true)), hash_of(.Nil)), (5.hash(), "text".hash(), true.hash(), nil.hash()))
+    assert_eq((hash_of(.Char('x')), hash_of(.Range { start: 1, end: 3 }), hash_of(data([1, 2]))), ('x'.hash(), (1..3).hash(), bytes([1, 2]).hash()))
+    assert_eq(hash_of(listed([int_value(1), int_value(2)])), [1, 2].hash())
+    assert_eq(hash_of(tuple_value([int_value(1), .Str("a")])), (1, "a").hash())
+    assert_eq((hash_of(case(SOME, [int_value(1)])), hash_of(case(NONE, []))), (Some(1).hash(), None.map(fn(x: Int) { x }).hash()))
+    assert_eq(Hashing { work: 0 }.hash(.Float(1.0)), Err("this value cannot be hashed"))
+}
+
+test "a sort keeps equal items in their order" {
+    let pairs = [(3, "a"), (1, "b"), (3, "c"), (2, "d"), (1, "e")]
+    let items = pairs.iter().map(fn(pair) { Value.Float(float(pair.0)) }).to_list()
+    let order = Ordering.new(.Placed)
+    assert_eq(order.sorted(items).map(fn(sorted) { Value.List(Listed.new(list(sorted))).repr() }), Ok("[1.0, 1.0, 2.0, 3.0, 3.0]"))
+    assert_eq(order.sorted([.Str("b"), .Str("a")]).map(fn(sorted) { sorted.len() }), Ok(2))
+}
+
+test "what is too deep or too big has no answer" {
+    let near = Depth { all: MAX_DEPTH, lists: 0 }
+    let lists = Depth { all: 0, lists: MAX_NEST + 1 }
+    let tuple = deep(.Nil, 2)
+    let ones = listed([.Nil])
+    let comparing = Comparing.new(never)
+    assert_eq(comparing.equal_at(tuple, tuple, near), Err("tuples nested too deeply to compare"))
+    assert_eq(comparing.equal_at(ones, listed([.Nil]), lists), Err("lists nested too deeply to compare"))
+    let past = Depth { all: MAX_DEPTH + 1, lists: 0 }
+    assert_eq(comparing.equal_at(case(SOME, [.Nil]), case(SOME, [.Nil]), past), Err("values nested too deeply to compare"))
+    assert_eq(comparing.equal_at(.Object(map([])), .Object(map([])), past), Err("maps nested too deeply to compare"))
+    let order = Ordering.new(.Placed)
+    assert_eq((order.order(one: tuple, other: tuple, near), order.order(one: ones, other: ones, lists)), (Err("values nested too deeply to compare"), Err("lists nested too deeply to compare")))
+    let hashing = Hashing { work: 0 }
+    assert_eq((hashing.add(tuple, 0, near), hashing.add(ones, 0, lists)), (Err("this value is nested too deeply to hash"), Err("this value is nested too deeply to hash")))
+    hashing.work = MAX_COMPARE
+    assert_eq(hashing.hash(.Nil), Err("this value is too big to hash"))
+    comparing.work = MAX_COMPARE
+    assert_eq(comparing.equal(.Nil, .Nil), Err("these values are too big to compare"))
+    order.values = MAX_COMPARE
+    assert_eq(order.order(one: .Nil, other: .Nil, TOP), Err("these values are too big to compare"))
+}

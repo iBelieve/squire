@@ -1,0 +1,502 @@
+// The values of a program that the interpreter runs, and how they show.
+//
+// A list of the program's is a `Listed`: two names of a list have the same `Items` until one
+// changes them, as in compiled programs.
+use @/literals/{quoted, quoted_char}
+use @/run_code/{Code, Hidden}
+use @/run_state/{Job, Writer}
+use @/scope/own_name
+use @/types/Width
+
+/// The most text that a value shows as, as in compiled programs (printing.sq): past it, the
+/// text is cut and ends in `...`.
+let MAX_TEXT = 64 * 1024
+
+/// How deep records, tuples and cases in each other show, and lists and objects, which likely
+/// hold themselves if they are deeper.
+let MAX_DEPTH = 100
+let MAX_NEST = 16
+
+pub enum Value {
+    Nil,
+    Bool(Bool),
+    /// An integer of any width, as an Int with the same number; a U64, with the same bits.
+    Integer { width: Width, n: Int },
+    Float(Float),
+    Char(Char),
+    Str(Str),
+    Bytes(Buffer),
+    U8x16(U8x16),
+    Mask16(Mask16),
+    List(Listed),
+    /// What nothing but `reveal` takes out: it does not show.
+    Secret(Value),
+    /// `start..end`.
+    Range { start: Int, end: Int },
+    Tuple(Fields),
+    Record(Fields),
+    /// A class's object, or a resource.
+    Object(Object),
+    /// An enum's case, and what it holds.
+    Case { kind: Kind, holds: Holds },
+    Fn(Closure),
+    /// A resource, or a list of them, that something else owns: this is one use of it.
+    Loan(Loan),
+    /// What a Stream's `writer` is, and a Task's `handle`.
+    Writer(Writer),
+    Started(Job),
+    /// What only a function's own places hold (run_code.sq).
+    Hidden(Hidden),
+}
+
+/// Bytes: what has them, which others may have too, as for a `Listed`.
+pub class Buffer { var of: Octets }
+
+pub class Octets { var all: Bytes, var is_shared: Bool }
+
+/// A list: what has its items, which other lists may have too.
+pub class Listed {
+    var of: Items,
+    /// Whether it holds, or held, a resource.
+    var owns: Bool,
+    /// Whether a list in it may get a resource later, in code that does not know its type.
+    var is_open: Bool,
+    /// How many times it is lent now, if it does.
+    var uses: Int,
+    /// How many loops walk it now.
+    var walkers: Int,
+}
+
+/// The items of one list or more, and whether more than one has had them: then the next to
+/// change them copies them, and has those for itself.
+pub class Items { var all: List<Value>, var is_shared: Bool }
+
+/// What a record, a tuple, an object or a case with fields is one of: its whole name, and
+/// those of its fields, in the order that define them.
+pub class Shape { name: Str, names: List<Str>, is_resource: Bool }
+
+/// The values of a record's fields, or a tuple's parts, and whether one is or holds a resource.
+pub record Fields { shape: Shape, values: List<Value>, owns: Bool }
+
+pub class Object {
+    shape: Shape,
+    var values: List<Value>,
+    /// How many times it is lent now, if it is a resource.
+    var uses: Int,
+}
+
+/// An enum's case, by its whole name (`Shape.Rect`): there is one of these for each name.
+pub class Kind {
+    name: Str,
+    /// Where it is in its enum.
+    var place: Int,
+}
+
+pub enum Holds { Nothing, One(Value), Fields(Fields) }
+
+/// A function, and the values that it captured, which its code finds after its arguments.
+pub class Closure { code: Code, captured: List<Value> }
+
+/// One use of a resource, or of a list of them, until it ends.
+pub class Loan { of: Value, var has_ended: Bool }
+
+let TUPLE = Shape { name: "", names: [], is_resource: false }
+
+pub let NONE = Kind { name: "Option.None", place: 0 }
+pub let SOME = Kind { name: "Option.Some", place: 1 }
+pub let OK = Kind { name: "Result.Ok", place: 0 }
+pub let ERR = Kind { name: "Result.Err", place: 1 }
+
+pub fn some(value: Value) -> Value { .Case { kind: SOME, holds: .One(value) } }
+
+pub fn none() -> Value { .Case { kind: NONE, holds: .Nothing } }
+
+/// An Ok with nothing in it.
+pub fn ok_value() -> Value { .Case { kind: OK, holds: .One(.Nil) } }
+
+/// An Int.
+pub fn int_value(n: Int) -> Value { .Integer { width: .S64, n } }
+
+pub fn byte_value(byte: U8) -> Value { .Integer { width: .U8, n: int(byte) } }
+
+pub fn bytes_value(own all: Bytes) -> Value { .Bytes(Buffer { of: Octets { all, is_shared: false } }) }
+
+pub fn list_value(own items: List<Value>) -> Value { .List(Listed.new(items)) }
+
+pub fn tuple_value(own values: List<Value>) -> Value { .Tuple(Fields.new(TUPLE, values)) }
+
+pub fn Fields.new(shape: Shape, own values: List<Value>) -> Fields { Fields { shape, owns: values.iter().any(Value.owns), values } }
+
+pub fn Object.new(shape: Shape, own values: List<Value>) -> Object { Object { shape, values, uses: 0 } }
+
+pub fn Listed.new(own items: List<Value>) -> Listed { Listed { owns: items.iter().any(Value.owns), of: Items { all: items, is_shared: false }, is_open: false, uses: 0, walkers: 0 } }
+
+pub fn Listed.len(self) -> Int { self.of.all.len() }
+
+pub fn Listed.at(self, i: Int) -> Value { self.of.all[i] }
+
+/// Its items, to change: this list's alone.
+pub fn Listed.to_change(self) -> Items {
+    if self.of.is_shared {
+        self.of = Items { all: named_again(self.of.all), is_shared: false }
+    }
+    self.of
+}
+
+/// Whether it holds a resource, or held one.
+pub fn Listed.has_resource(self) -> Bool {
+    if self.is_open && !self.owns {
+        self.owns = self.of.all.iter().any(Value.owns)
+    }
+    self.owns
+}
+
+/// It gets one more item.
+pub fn Listed.holds(self, item: Value) {
+    if !self.owns && item.owns() {
+        self.owns = true
+    }
+}
+
+/// Its bytes, to change: these Bytes' alone.
+pub fn Buffer.to_change(self) -> Octets {
+    if self.of.is_shared {
+        self.of = Octets { all: bytes(self.of.all), is_shared: false }
+    }
+    self.of
+}
+
+/// A second name for each of the values.
+pub fn named_again(values: List<Value>) -> List<Value> {
+    // Most lists hold none that can change, and those take no work.
+    if values.iter().any(fn(value) { value is .List(_) | .Bytes(_) | .Object(_) | .Secret(_) }) {
+        values.iter().map(Value.second_name).to_list()
+    } else {
+        values
+    }
+}
+
+/// Another name for the value: for a list or Bytes, one with the same items, and the first
+/// of the two to change copies them.
+pub fn Value.second_name(self) -> Value {
+    match self {
+        .List(listed) if !listed.has_resource() => {
+            listed.of.is_shared = true
+            .List(Listed { of: listed.of, owns: false, is_open: false, uses: 0, walkers: 0 })
+        }
+        .Bytes(buffer) => .Bytes(buffer.second_name()),
+        .Secret(of) => .Secret(of.second_name()),
+        // Their lists are plain ones to a program.
+        .Object(object) if object.is_plain() => .Object(Object.new(object.shape, named_again(object.values))),
+        _ => self,
+    }
+}
+
+pub fn Buffer.second_name(self) -> Buffer {
+    self.of.is_shared = true
+    Buffer { of: self.of }
+}
+
+/// Whether it is a Map or a Set, which is a value to a program.
+fn Object.is_plain(self) -> Bool { self.shape.name is "Map" | "Set" }
+
+/// What `take` leaves in a place that held this: an empty list, or None.
+pub fn Value.emptied(self) -> Value {
+    match self {
+        .List(listed) => .List(Listed { of: Items { all: [], is_shared: false }, owns: listed.owns, is_open: false, uses: 0, walkers: 0 }),
+        .Bytes(_) => bytes_value(bytes(0)),
+        .Secret(of) => .Secret(of.emptied()),
+        // A Map's lists and how many keys it has, or a Set's Map.
+        .Object(object) => .Object(Object.new(object.shape, object.values.iter().map(Value.emptied).to_list())),
+        .Integer { .. } => int_value(0),
+        _ => none(),
+    }
+}
+
+/// What it is a secret of, or itself.
+pub fn Value.opened(self) -> Value { match self { .Secret(of) => of, _ => self } }
+
+// Resources.
+
+/// Whether it is a resource, or holds one: something to drop, and to move rather than copy.
+pub fn Value.owns(self) -> Bool {
+    match self {
+        .Object(object) => object.shape.is_resource,
+        .List(listed) => listed.has_resource(),
+        .Record(fields) | .Tuple(fields) => fields.owns,
+        .Case { holds, .. } => holds.owns(),
+        .Loan(_) => true,
+        _ => false,
+    }
+}
+
+fn Holds.owns(self) -> Bool { match self { .Nothing => false, .One(value) => value.owns(), .Fields(fields) => fields.owns } }
+
+/// Whether it is or holds a loan.
+pub fn Value.has_loan(self) -> Bool {
+    match self {
+        .Loan(_) => true,
+        .Record(fields) | .Tuple(fields) => fields.has_loan(),
+        .Case { holds: .One(value), .. } => value.has_loan(),
+        .Case { holds: .Fields(fields), .. } => fields.has_loan(),
+        _ => false,
+    }
+}
+
+fn Fields.has_loan(self) -> Bool { self.owns && self.values.iter().any(Value.has_loan) }
+
+/// The value with each resource in it (but for those in another's fields, or in a list) lent
+/// once more.
+pub fn Value.lent(self) -> Value { if self.owns() { self.with_resources(lent_once) } else { self } }
+
+/// The value with each resource in it lent, if it is no loan yet.
+pub fn Value.all_lent(self) -> Value { if self.owns() { self.with_resources(fn(one) { if one is .Loan(_) { one } else { lent_once(one) } }) } else { self } }
+
+fn lent_once(one: Value) -> Value {
+    let of = one.seen()
+    of.use_more(1)
+    .Loan(Loan { of, has_ended: false })
+}
+
+/// Count `more` uses of it, a resource or a list of them.
+pub fn Value.use_more(self, more: Int) {
+    match self {
+        .Object(object) => { object.uses += more }
+        .List(listed) => { listed.uses += more }
+        _ => {}
+    }
+}
+
+/// Whether something uses it, a resource or a list of them.
+pub fn Value.is_used(self) -> Bool {
+    match self {
+        .Object(object) => object.uses > 0,
+        .List(listed) => listed.uses > 0 || listed.walkers > 0,
+        _ => false,
+    }
+}
+
+/// End the loan, if it has not: gives whether it did.
+pub fn Loan.end(self) -> Bool {
+    if self.has_ended {
+        return false
+    }
+    self.has_ended = true
+    self.of.use_more(-1)
+    true
+}
+
+/// The value as code that does not hold it sees it: with the resources themselves in it, where
+/// it has loans of them.
+pub fn Value.seen(self) -> Value {
+    match self {
+        .Loan(loan) => loan.of,
+        _ if self.has_loan() => self.with_resources(Value.seen),
+        _ => self,
+    }
+}
+
+/// The value with `change` of each resource, or list of them, that it is or has in it.
+fn Value.with_resources(self, change: sync fn(Value) -> Value) -> Value {
+    match self {
+        .Record(fields) => .Record(fields.with_resources(change)),
+        .Tuple(fields) => .Tuple(fields.with_resources(change)),
+        .Case { kind, holds: .One(value) } => .Case { kind, holds: .One(value.with_resources(change)) },
+        .Case { kind, holds: .Fields(fields) } => .Case { kind, holds: .Fields(fields.with_resources(change)) },
+        _ => if self.owns() { change(self) } else { self },
+    }
+}
+
+fn Fields.with_resources(self, change: sync fn(Value) -> Value) -> Fields { if self.owns { Fields.new(self.shape, self.values.iter().map(fn(value) { value.with_resources(change) }).to_list()) } else { self } }
+
+/// The resources, and lists of them, that it is or has in it: not those in another's fields or
+/// a list's items.
+pub fn Value.add_resources(self, found: List<Value>) -> List<Value> {
+    match self {
+        .Record(fields) | .Tuple(fields) | .Case { holds: .Fields(fields), .. } => {
+            var all = list(found)
+            if fields.owns {
+                for value in fields.values {
+                    all = value.add_resources(all)
+                }
+            }
+            all
+        }
+        .Case { holds: .One(value), .. } => value.add_resources(found),
+        .Loan(loan) => found + [loan.of],
+        _ => if self.owns() { found + [self] } else { found },
+    }
+}
+
+// How they show.
+
+/// How `print` and `str` show it: a string or a character as it is.
+pub fn Value.display(self) -> Str {
+    match self {
+        .Str(text) => text,
+        .Char(ch) => str(ch),
+        _ => self.repr(),
+    }
+}
+
+/// How the prompt shows it: as source text.
+pub fn Value.repr(self) -> Str {
+    let shown = Shown { out: StrBuilder(), depth: 0, nest: 0 }
+    shown.write(self)
+    let text = shown.out.to_str()
+    if text.byte_len() <= MAX_TEXT {
+        return text
+    }
+    // A character that the end cuts in two goes too.
+    var end = MAX_TEXT
+    while !text.is_char_start(end) {
+        end -= 1
+    }
+    text.byte_slice(start: 0, end) + "..."
+}
+
+/// Whether a character of the text starts at the byte `at`.
+pub fn Str.is_char_start(self, at: Int) -> Bool { at == self.byte_len() || self.byte_at(at) & 0xc0 != 0x80 }
+
+/// The text of a value so far, and how deep in it the part being written is.
+class Shown { out: StrBuilder, var depth: Int, var nest: Int }
+
+fn Shown.is_full(self) -> Bool { self.out.byte_len() > MAX_TEXT }
+
+fn Shown.write(self, value: Value) {
+    if self.is_full() {
+        return nil
+    }
+    match value {
+        .Nil => self.out.push("nil"),
+        .Bool(b) => self.out.push("{b}"),
+        .Integer { width, n } => self.out.push(if width is .U64 { "{n.unsigned()}" } else { "{n}" }),
+        .Float(x) => self.out.push("{x}"),
+        .Char(ch) => self.out.push(quoted_char(ch)),
+        .Str(text) => self.out.push(quoted(text)),
+        .U8x16(v) => self.out.push("{v}"),
+        .Mask16(m) => self.out.push("{m}"),
+        .Bytes(buffer) => self.out.push("{buffer.of.all}"),
+        .Secret(_) => self.out.push("secret"),
+        .Range { start, end } => self.out.push("{start}..{end}"),
+        .Fn(closure) => self.out.push(closure.code.shown),
+        .Loan(loan) => self.write(loan.of),
+        .Writer(_) => self.out.push("Writer"),
+        .Started(_) => self.out.push("Task"),
+        .Hidden(hidden) => self.out.push(hidden.shown()),
+        .List(listed) => self.within("[...]", nests: true, fn() { self.write_items(listed.of.all, open: "[", close: "]") }),
+        .Tuple(parts) => self.within("(...)", nests: false, fn() { self.write_items(parts.values, open: "(", close: ")") }),
+        .Record(fields) => self.write_fields(own_name(fields.shape.name), fields, nests: false),
+        .Object(object) => self.write_object(object),
+        .Case { kind, holds } => self.write_case(kind.name.split(".").last().unwrap_or(kind.name), holds),
+    }
+}
+
+/// Write a part that holds others, as `write` does, or `instead` where it is too deep. Lists
+/// and objects `nest`.
+fn Shown.within(self, instead: Str, nests: Bool, write: sync fn()) {
+    if self.depth > MAX_DEPTH || (nests && self.nest > MAX_NEST) {
+        return self.out.push(instead)
+    }
+    let more = if nests { 1 } else { 0 }
+    self.depth += 1
+    self.nest += more
+    write()
+    self.depth -= 1
+    self.nest -= more
+}
+
+fn Shown.write_items(self, items: List<Value>, open: Str, close: Str) {
+    self.out.push(open)
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            self.out.push(", ")
+        }
+        self.write(item)
+        if self.is_full() {
+            return nil
+        }
+    }
+    self.out.push(close)
+}
+
+/// `Point {{ x: 1, y: 2 }}`.
+fn Shown.write_fields(self, shown: Str, fields: Fields, nests: Bool) {
+    self.within("{shown} {{ ... }}", nests, fn() {
+        self.out.push("{shown} {{ ")
+        for (i, (name, value)) in fields.shape.names.iter().zip(fields.values).enumerate() {
+            if i > 0 {
+                self.out.push(", ")
+            }
+            self.out.push("{name}: ")
+            self.write(value)
+            if self.is_full() {
+                return nil
+            }
+        }
+        self.out.push(" }}")
+    })
+}
+
+/// `Counter {{ n: 1 }}`, `Map {{ "a": 1, "b": 2 }}` or `Set {{ 1, 2 }}`.
+fn Shown.write_object(self, object: Object) {
+    let name = object.shape.name
+    let Some(entries) = object.entries() else {
+        return self.write_fields(own_name(name), Fields { shape: object.shape, values: list(object.values), owns: false }, nests: true)
+    }
+    self.within("{name} {{ ... }}", nests: true, fn() {
+        self.out.push("{name} {{")
+        for (i, Entry { key, value, .. }) in entries.iter().enumerate() {
+            self.out.push(if i > 0 { ", " } else { " " })
+            self.write(key)
+            if name == "Map" {
+                self.out.push(": ")
+                self.write(value)
+            }
+            if self.is_full() {
+                return nil
+            }
+        }
+        self.out.push(if entries.len() > 0 { " }}" } else { "}}" })
+    })
+}
+
+fn Shown.write_case(self, shown: Str, holds: Holds) {
+    match holds {
+        .Nothing => self.out.push(shown),
+        .One(value) => self.within("{shown}(...)", nests: false, fn() { self.write_items([value], open: "{shown}(", close: ")") }),
+        .Fields(fields) => self.write_fields(shown, fields, nests: false),
+    }
+}
+
+/// The value of the field `name`.
+pub fn Object.get(self, name: Str) -> Option<Value> {
+    for (i, one) in self.shape.names.iter().enumerate() {
+        if one == name {
+            return Some(self.values[i])
+        }
+    }
+    None
+}
+
+/// A key of a Map with its value, and its hash, or 0 while the Map has not worked that out.
+pub record Entry { hash_code: Int, key: Value, value: Value }
+
+/// The keys of a Map with their values, or the items of a Set, which are its Map's keys, in
+/// order. The prelude's Map keeps the hash of each in `hashes`, which is less than 0 once it
+/// is removed.
+pub fn Object.entries(self) -> Option<List<Entry>> {
+    let map = match self.shape.name {
+        "Map" => self,
+        "Set" => match self.get("map")? { .Object(map) => map, _ => return None },
+        _ => return None,
+    }
+    let (.List(hashes), .List(keys), .List(values)) = (map.get("hashes")?, map.get("keys")?, map.get("values")?) else { return None }
+    var found: List<Entry> = []
+    for (i, code) in hashes.of.all.iter().enumerate() {
+        if let .Integer { n, .. } = code and n >= 0 {
+            found.push(Entry { hash_code: n, key: keys.at(i), value: values.at(i) })
+        }
+    }
+    Some(found)
+}

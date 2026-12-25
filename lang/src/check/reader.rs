@@ -2,7 +2,7 @@
 //! writes it: the types of its expressions, and what it defines.
 
 use super::{Body, Facts, Global, Kind, Shown, TypeInfo};
-use crate::ast::{Args, At, Block, Callee, Expr, Filled, Holds, Maker, Note, Owns, Share, StmtKind};
+use crate::ast::{Args, At, Block, Callee, Expr, Fields, Holds, Maker, Note, StmtKind};
 use crate::front::Reader;
 use crate::lexer::Pos;
 use crate::types::{Eff, Scheme, Ty, Width};
@@ -11,13 +11,6 @@ use std::rc::Rc;
 // The parts of a note, each of which is there if its bit is.
 const HAS_TYPE: u32 = 1;
 const HAS_CALLEE_TYPE: u32 = 2;
-const IS_ENDLESS: u32 = 4;
-const ITEM_CHANGES: u32 = 8;
-const IF_HELD: u32 = 16;
-const SHARES: u32 = 32;
-const ONLY_READ: u32 = 64;
-const IS_LENT: u32 = 128;
-const BORROWS: u32 = 256;
 
 /// What an input defines.
 pub struct Defined {
@@ -104,25 +97,7 @@ impl Reader<'_> {
             ty: (has & HAS_TYPE != 0).then(|| self.known_type()),
             callee: (has & HAS_CALLEE_TYPE != 0).then(|| self.known_type()),
             target: None,
-            endless: has & IS_ENDLESS != 0,
-            share: match has {
-                _ if has & IF_HELD != 0 => Share::IfHeld,
-                _ if has & SHARES != 0 => Share::Yes,
-                _ => Share::No,
-            },
-            changes: has & ITEM_CHANGES != 0,
-            only_read: has & ONLY_READ != 0,
-            lent: has & IS_LENT != 0,
-            borrows: has & BORROWS != 0,
         }))
-    }
-
-    /// Whether the items of the list with this note are resources.
-    pub fn owns_items(&self, note: Option<&Note>) -> Owns {
-        match (&self.facts, note.and_then(|note| note.ty.as_ref())) {
-            (Some(facts), Some(Ty::List(item))) => facts.owns(item),
-            _ => Owns::default(),
-        }
     }
 
     /// The type of a function, and the built-in one that it stands for, if it does.
@@ -148,38 +123,25 @@ impl Reader<'_> {
             kind => panic!("the checker gave a callee of kind {kind}, which this compiler does not know"),
         };
         args.defaults = self.list(|p| (p.number() as usize, p.expr()));
-        args.resources = self.type_args();
         callee
     }
 
-    /// Whether each of some type arguments is a resource.
-    fn type_args(&mut self) -> Vec<Owns> {
-        self.list(|p| {
-            let ty = p.known_type();
-            p.facts.as_ref().map(|facts| facts.owns(&ty)).unwrap_or_default()
-        })
-    }
-
     /// What `maker { ... }` leaves out.
-    pub fn filled(&mut self, maker: &Maker) -> Option<Box<Filled>> {
-        let facts = self.facts.clone()?;
-        let defaults = self.list(|p| (p.number() as usize, p.expr()));
-        let types = self.list(Self::known_type);
+    pub fn filled(&mut self, maker: &Maker) -> Fields {
+        let Some(facts) = self.facts.clone() else {
+            return Vec::new();
+        };
         let info = match maker {
             Maker::Record(name) => facts.type_info(name),
             Maker::Case(_) => None,
         };
-        let field = |(at, value): (usize, At<Expr>)| match info.map(|info| &info.body) {
-            Some(Body::Record(fields)) => (fields[at].0.clone(), value),
-            _ => panic!("only a record has defaults"),
-        };
-        Some(Box::new(Filled {
-            defaults: defaults.into_iter().map(field).collect(),
-            resources: match info {
-                Some(info) if info.resource => types.iter().map(|ty| facts.owns(ty)).collect(),
-                _ => Vec::new(),
-            },
-        }))
+        self.list(|p| {
+            let (at, value) = (p.number() as usize, p.expr());
+            match info.map(|info| &info.body) {
+                Some(Body::Record(fields)) => (fields[at].0.clone(), value),
+                _ => panic!("only a record has defaults"),
+            }
+        })
     }
 
     /// The `while let` that a loop over a Stream is short for, which has the loop's

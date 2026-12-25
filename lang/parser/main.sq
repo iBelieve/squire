@@ -12,13 +12,15 @@ provide Syntax {
     use @/abi/{WorldDef, WorldType}
     use @/builder/Runtime
     use @/checking/{Refusal, World}
-    use @/compiling/{Consts, Given, Making, Proofs}
+    use @/compiling/{Given, Making, Proofs}
     use @/crossing_streams/StreamNames
     use @/fakes/{Import, ImportParam}
     use @/lexer/{Pos, SyntaxError}
     use @/module/{Code, Func, Global, HostFunc, Names, Print, Section, Segment}
     use @/package/{Library, Package, Problem, Source, Sources}
     use @/purity/Pure
+    use @/run_data/Values
+    use @/run_session/{Called, Embedded, Failure, Ran, Unbuilt, Went}
     use @/world_code/{Boundary, WorldAbsent, WorldExport, WorldFunc, WorldImport, WorldResource, WorldTypes}
 
     /// Tokens or a syntax tree, as numbers: lang/parser/wire.sq says how.
@@ -109,6 +111,46 @@ provide Syntax {
 
     /// The type of the expression `source`, without running it.
     fn Checker.type_of(self, source: Str) -> Result<Str, Problem> { self.session.type_of(source) }
+
+    /// Run the last input at a prompt: gives the lines to show, and whether it failed, which
+    /// forgets what it defined. If it `is_long`, errors say on which line.
+    fn Checker.run(self, is_long: Bool) -> (List<Str>, Bool) { self.session.run(is_long) }
+
+    /// Drop all that the inputs defined: gives the lines to show.
+    fn Checker.reset(self) -> List<Str> { self.session.running().reset() }
+
+    /// How the value of a global shows.
+    fn Checker.shown(self, name: Str) -> Option<Str> { self.session.running().shown(name) }
+
+    /// Work out the program's consts, with the files that they embed: if one is missing, call
+    /// this again with it. If `notes_ways`, it is for tests, and `went` is to say which ways
+    /// the code goes.
+    fn Checker.build(self, files: List<Embedded>, notes_ways: Bool) -> Result<Nil, Unbuilt> { self.session.build(files, notes_ways) }
+
+    /// The value of a global, if it is data: a const, or any once `get_ready` ran.
+    fn Checker.value(self, name: Str) -> Option<Values> { self.session.calling().value(name) }
+
+    /// Run the program that was checked, in up to so many steps.
+    fn Checker.whole(self, most_steps: Int) -> Ran { self.session.running().whole(most_steps) }
+
+    /// Run the test at that place among the program's statements. Each import of its world is
+    /// the error in `imports` to call.
+    fn Checker.test(self, place: U32, imports: List<Str>) -> Ran { self.session.running().test(int(place), imports) }
+
+    /// Which ways the code of the program went in the tests that ran.
+    fn Checker.went(self) -> Went { self.session.running().went() }
+
+    /// Set the program's globals, to call its functions in up to so many steps each.
+    fn Checker.get_ready(self, imports: List<Str>, most_steps: Int) -> Result<Nil, Str> { self.session.get_ready(imports, most_steps) }
+
+    /// Call a function with these arguments (lang/parser/run_data.sq).
+    fn Checker.call(self, name: Str, args: Values) -> Called { self.session.calling().call(name, args) }
+
+    /// How what the last call gave shows, or the one before it.
+    fn Checker.last(self, is_before: Bool) -> Str { self.session.calling().last(is_before) }
+
+    /// Whether the last two calls gave the same.
+    fn Checker.are_equal(self) -> Bool { self.session.calling().are_equal() }
 }
 
 fn finished(writer: Writer) -> Encoded {

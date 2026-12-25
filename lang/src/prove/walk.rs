@@ -26,8 +26,8 @@ use super::changes::{Changes, Doing, Lists, Program, Touched, is_counted, is_lis
 use super::linear::{Fact, Facts, HARD_WORK, HashMap, HashSet, Sum, Unknown, Unknowns, WORK, divisor};
 use super::{Check, Found, Rule, Seen, Spot, Which, before_code};
 use crate::ast::{
-    Args, At, BinOp, Block, Callee, CaseName, Contract, Expr, FieldsPattern, Filled, FnDef, Maker, Node,
-    Param, Pattern, Piece, Pos, Stmt, StmtKind, Target, UnOp, loop_head, walk as visit, walk_expr, walk_stmt,
+    Args, At, BinOp, Block, Callee, CaseName, Contract, Expr, FieldsPattern, FnDef, Maker, Node, Param,
+    Pattern, Piece, Pos, Stmt, StmtKind, Target, UnOp, loop_head, walk as visit, walk_expr, walk_stmt,
     yields,
 };
 use crate::builtins::{self, Does};
@@ -1978,6 +1978,10 @@ impl<'p, 'a> Walk<'p, 'a> {
     }
 
     fn bind(&mut self, s: &mut State, name: &Rc<str>, val: Val, ty: Ty) {
+        // Nothing reads `_`, which can be of another type each time.
+        if &**name == "_" {
+            return;
+        }
         // At the top level of a program, it is a global.
         s.vars.insert(name.clone(), Var::new(val, ty));
     }
@@ -2364,7 +2368,7 @@ impl Walk<'_, '_> {
             Expr::Char(c, _) => Val::Int(Sum::number(u32::from(*c).into())),
             Expr::Float(_) => self.thing(&Ty::Float),
             Expr::Str(text) => self.literal(text),
-            Expr::List(items, _) => {
+            Expr::List(items) => {
                 for item in items {
                     self.expr(s, item)?;
                 }
@@ -2687,23 +2691,15 @@ impl Walk<'_, '_> {
 
     /// The value of a `const`, a `ty`: what the build worked out.
     fn constant(&mut self, value: &Value, ty: &Ty) -> Val {
-        if let Some((_, n)) = value.int() {
-            return Val::Int(Sum::number(n));
-        }
         match value {
+            Value::Int(_, n) => Val::Int(Sum::number(*n)),
             Value::Char(c) => Val::Int(Sum::number(u32::from(*c).into())),
             Value::Bool(yes) => Val::Bool(Rc::new(if *yes { Fact::True } else { Fact::False })),
             Value::Str(text) => self.literal(text),
-            Value::Bytes(bytes) => {
-                let len = bytes.borrow().len();
-                self.new_list(ty, Some(Sum::number(len as i128)))
-            }
-            Value::List(list) => {
-                let len = list.items.borrow().len();
-                self.new_list(ty, Some(Sum::number(len as i128)))
-            }
-            Value::Record(record) => {
-                let fields = record.fields.iter().map(|(name, value)| {
+            Value::Bytes(bytes) => self.new_list(ty, Some(Sum::number(bytes.len() as i128))),
+            Value::List(items) => self.new_list(ty, Some(Sum::number(items.len() as i128))),
+            Value::Record(_, fields) => {
+                let fields = fields.iter().map(|(name, value)| {
                     let ty = self.field_type(ty, name).unwrap_or(Ty::Nil);
                     (name.clone(), self.constant(value, &ty))
                 });
@@ -2790,11 +2786,11 @@ impl Walk<'_, '_> {
         maker: &Maker,
         fields: &[(Rc<str>, At<Expr>)],
         base: Option<&At<Expr>>,
-        filled: &Option<Box<Filled>>,
+        filled: &[(Rc<str>, At<Expr>)],
     ) -> Go<Val> {
         let ty = self.ty(e);
         let mut given: BTreeMap<Rc<str>, Val> = BTreeMap::new();
-        for (name, value) in fields.iter().chain(Filled::defaults(filled)) {
+        for (name, value) in fields.iter().chain(filled) {
             let val = self.expr(s, value)?;
             given.insert(name.clone(), val);
         }

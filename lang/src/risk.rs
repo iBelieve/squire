@@ -28,44 +28,51 @@
 //! The interpreter notes each way it goes ([`Taken`]).
 
 use crate::ast::{Block, Expr, FnDef, Form, Node, StmtKind, walk, walk_expr};
+use crate::front::wire::Went;
 use crate::lexer::Pos;
-use std::cell::RefCell;
 use std::collections::HashSet;
 
 /// The lowest score that is an error.
 pub const LIMIT: f64 = 30.0;
 
 /// The ways a choice with two can go: into what it guards, or past it.
-pub const IN: usize = 0;
-pub const PAST: usize = 1;
+pub const IN: i64 = 0;
+pub const PAST: i64 = 1;
 
 /// The ways that a match goes for arm `i`: into it, and past it because
 /// its guard says no.
-pub const fn arm(i: usize) -> usize {
-    2 * i + IN
+pub const fn arm(i: usize) -> i64 {
+    2 * i as i64 + IN
 }
-pub const fn guard_fails(i: usize) -> usize {
-    2 * i + PAST
+pub const fn guard_fails(i: usize) -> i64 {
+    2 * i as i64 + PAST
 }
 
-/// The ways that code went: each by the address of the node of the syntax
-/// tree where it chose, and which way it was. A function's own node has
-/// one, that it was called. The tree must stay where it is meanwhile.
-#[derive(Default)]
-pub struct Taken(RefCell<HashSet<(usize, usize)>>);
+/// The ways of a `let ... else`, by the note of its value, which can be a
+/// match or an `&&` with its own.
+pub const FITS: i64 = -2;
+pub const FITS_NOT: i64 = -1;
+
+/// The ways that code went: each by the number of the note of the expression
+/// that chose, and which way it was; and the functions that were called, each
+/// by its name and its line.
+pub struct Taken {
+    ways: HashSet<(u32, i64)>,
+    called: HashSet<(String, u32)>,
+}
 
 impl Taken {
-    pub fn note<T>(&self, node: &T, way: usize) {
-        self.0.borrow_mut().insert((address(node), way));
-    }
-
-    fn has(&self, node: usize, way: usize) -> bool {
-        self.0.borrow().contains(&(node, way))
+    pub fn of(went: Went) -> Taken {
+        Taken {
+            ways: went.ways.into_iter().collect(),
+            called: went.called.into_iter().collect(),
+        }
     }
 
     /// Whether `def` was called.
     pub fn called(&self, def: &FnDef) -> bool {
-        self.has(address(def), IN)
+        let name = def.name.as_deref().unwrap_or_default();
+        self.called.contains(&(name.into(), def.pos.line))
     }
 }
 
@@ -108,7 +115,7 @@ impl Risk {
             risk.branches += usize::from(choice.branches);
             for &(way, missed) in &choice.ways {
                 risk.ways += 1;
-                match taken.has(choice.node, way) {
+                match taken.ways.contains(&(choice.number, way)) {
                     true => risk.taken += 1,
                     false => risk.missed.push((choice.line, missed)),
                 }
@@ -182,22 +189,22 @@ impl Risk {
 
 /// A place where code can go more than one way.
 struct Choice {
-    node: usize,
+    number: u32,
     line: u32,
     /// Whether it is one of the function's branches: not a match's arm
     /// after its first.
     branches: bool,
     /// Each way, and what is missing if it was not taken.
-    ways: Vec<(usize, &'static str)>,
+    ways: Vec<(i64, &'static str)>,
 }
 
 /// The choices in `block`, and in the functions inside it.
 fn choices_in(block: &Block, out: &mut Vec<Choice>) {
     let mut in_contracts = HashSet::new();
     walk(block, true, &mut |node, at| {
-        let mut add = |node: usize, line: u32, branches: bool, ways: &[(usize, &'static str)]| {
+        let mut add = |number: Option<u32>, line: u32, branches: bool, ways: &[(i64, &'static str)]| {
             out.push(Choice {
-                node,
+                number: number.expect("it was checked"),
                 line,
                 branches,
                 ways: ways.to_vec(),
@@ -213,9 +220,10 @@ fn choices_in(block: &Block, out: &mut Vec<Choice>) {
                     }
                 });
             }
-            Node::Stmt(StmtKind::LetElse(_, _, otherwise)) => {
-                let ways = [(IN, "a value that fits"), (PAST, "the else")];
-                return add(address(otherwise), at.pos.line, true, &ways);
+            Node::Stmt(StmtKind::LetElse(_, value, _)) => {
+                let ways = [(FITS, "a value that fits"), (FITS_NOT, "the else")];
+                let number = value.note.as_ref().map(|note| note.number);
+                return add(number, at.pos.line, true, &ways);
             }
             Node::Stmt(_) => return,
         };
@@ -231,14 +239,14 @@ fn choices_in(block: &Block, out: &mut Vec<Choice>) {
                     (arm(0), "a value that fits"),
                     (arm(1), "a value that does not fit"),
                 ];
-                return add(address(expr), at.pos.line, true, &ways);
+                return add(at.number, at.pos.line, true, &ways);
             }
             Expr::Match(_, arms, Form::Match) => {
                 for (i, a) in arms.iter().enumerate() {
-                    add(address(expr), a.pos.line, i == 0, &[(arm(i), "the arm")]);
+                    add(at.number, a.pos.line, i == 0, &[(arm(i), "the arm")]);
                     if let Some(guard) = &a.guard {
                         let ways = [(guard_fails(i), "the arm's guard being false")];
-                        add(address(expr), guard.pos.line, true, &ways);
+                        add(at.number, guard.pos.line, true, &ways);
                     }
                 }
                 return;
@@ -246,6 +254,6 @@ fn choices_in(block: &Block, out: &mut Vec<Choice>) {
             // `is` is no choice, as `==` is none: what asks it is one.
             _ => return,
         };
-        add(address(expr), at.pos.line, true, &[(IN, into), (PAST, past)]);
+        add(at.number, at.pos.line, true, &[(IN, into), (PAST, past)]);
     });
 }

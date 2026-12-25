@@ -1,0 +1,46 @@
+let s = "héllo"; print(s.byte_len(), s.char_len(), s.byte_at(1), s.char_at(1), s.char_at_byte(3), s.byte_slice(start: 0, end: 3), s.substring(start: 1, end: 3), "{s}!", s == "héllo", s < "z")
+> 6 5 195 é l hé él héllo! true true
+---
+let s = "hé"; print(s.byte_slice(start: 0, end: 2))
+> stops: byte_slice: byte 2 is inside a character
+---
+let s = "hé"; print(s.char_at_byte(2))
+> stops: char_at_byte: byte 2 is inside a character
+---
+let s = "hé"; print(s.char_at(2))
+> stops: char_at: index 2 is out of range (the length is 2)
+---
+let s = "hé"; print(s.char_at(-1))
+> stops: char_at: index -1 is out of range (the length is 2)
+---
+let s = "hé"; print(s.byte_at(3))
+> stops: byte_at: index 3 is out of range (the length is 3)
+---
+let s = "hé"; print(s.byte_slice(start: 0, end: 9))
+> stops: byte_slice: 0..9 is not within 0..3
+---
+let s = "hé"; print(s.substring(start: 1, end: 9))
+> stops: substring: 1..9 is not within 0..2
+---
+let s = "hé"; print(s.substring(start: 2, end: 1))
+> stops: substring: 2..1 is not within 0..2
+---
+let s = "hé"; print(s.substring(start: 0, end: 2), s.substring(start: 2, end: 2), s.char_at_byte(9))
+> stops: char_at_byte: index 9 is out of range (the length is 3)
+---
+for c in "né" { print(c, [c]) }
+> n ['n']
+> é ['é']
+---
+print(["a", "b", "c"].join(""), [""].join(","), "a\tb\"", ["a\tb\"\u{1}"], nil, [nil], (1, 'x'), 0..3)
+> abc  a	b" ["a\tb\"\u{1}"] nil [nil] (1, 'x') 0..3
+---
+var s = "x"; while true { s = s + s }
+> stops: stopped after 20000 steps: is there an endless loop?
+---
+let v = "0123456789abcdef!".u8x16_at(0); print(v, v.equals('4'), v.less_than('4').any_set(), v.equals('4').before_first(), v.equals('z').before_first(), v.less_than('9').any_set())
+> u8x16([0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66]) mask16(0000100000000000) true 4 16 true
+---
+let b = bytes(20); print(b.u8x16_at(4)); print(b.u8x16_at(5))
+> u8x16([0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+> stops: u8x16_at: 16 bytes at 5 are not within the 20 there are

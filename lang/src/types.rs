@@ -84,15 +84,6 @@ impl Eff {
     pub fn is_never(&self) -> bool {
         matches!(self, Eff::Params(p) if p.is_empty())
     }
-
-    /// Whether it suspends, given whether each effect parameter does.
-    pub fn suspends_with(&self, effs: &[bool]) -> bool {
-        match self {
-            Eff::Suspends => true,
-            Eff::Params(ps) => ps.iter().any(|p| effs.get(*p as usize).copied().unwrap_or(true)),
-            Eff::Node(_) => true,
-        }
-    }
 }
 
 /// The size of an integer type, and whether it is signed. [`Width::S64`]
@@ -217,11 +208,6 @@ impl Width {
             bits as i128
         }
     }
-
-    /// `n`'s low bits, as many as it has: two's complement, cut to size.
-    pub fn bits_of(self, n: i128) -> u64 {
-        n as u64 & self.mask()
-    }
 }
 
 impl Ty {
@@ -289,14 +275,6 @@ impl Ty {
     /// `ty`, lent. What is in it is too, so that says it no more.
     pub fn lent(ty: &Ty) -> Ty {
         Ty::Lent(Rc::new(ty.given()))
-    }
-
-    /// The type, if it is lent as a whole, without saying so.
-    pub fn unlent(self) -> Ty {
-        match self {
-            Ty::Lent(ty) => (*ty).clone(),
-            ty => ty,
-        }
     }
 
     /// The type without what it says is lent.
@@ -371,20 +349,6 @@ impl Ty {
             Ty::Tuple(parts) | Ty::Named(_, parts) => parts.iter().any(|p| p.has_param(i)),
             Ty::Fn(params, ret, _) => ret.has_param(i) || params.iter().any(|p| p.has_param(i)),
             _ => false,
-        }
-    }
-
-    /// Whether type parameters are only where a value of the type shows what
-    /// stands for them, not in a list or an object. The checker has the same
-    /// rule (`lang/parser/loans.sq`).
-    pub fn shows_params(&self) -> bool {
-        match self {
-            Ty::Param(_) => true,
-            Ty::Tuple(parts) => parts.iter().all(Ty::shows_params),
-            Ty::Named(name, parts) if ["Option", "Result"].contains(&&**name) => {
-                parts.iter().all(Ty::shows_params)
-            }
-            ty => !ty.is_generic(),
         }
     }
 
@@ -611,7 +575,6 @@ mod tests {
         assert_eq!((Width::S8.min(), Width::S8.max()), (-128, 127));
         assert_eq!(Width::U64.max(), u64::MAX as i128);
         assert_eq!(Width::S64.min(), i64::MIN as i128);
-        assert_eq!(Width::S8.bits_of(-1), 0xff);
         assert_eq!(Width::S8.value(0xff), -1);
         assert_eq!(Width::U8.value(0xff), 255);
         assert_eq!(Width::S64.value(u64::MAX), -1);
@@ -620,8 +583,8 @@ mod tests {
         for w in Width::ALL {
             assert_eq!(Width::named(w.name()), Some(w));
             assert_eq!(w.flip().flip(), w);
-            assert_eq!(w.value(w.bits_of(w.min())), w.min());
-            assert_eq!(w.value(w.bits_of(w.max())), w.max());
+            assert_eq!(w.value(w.min() as u64 & w.mask()), w.min());
+            assert_eq!(w.value(w.max() as u64), w.max());
         }
     }
 }

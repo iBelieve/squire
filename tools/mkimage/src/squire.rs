@@ -278,7 +278,6 @@ fn out_of_date(stale: &[String]) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lang::module::Module;
 
     fn repo() -> &'static Path {
         Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
@@ -327,7 +326,6 @@ mod tests {
             let source = load(&repo().join(file)).unwrap();
             let (_, _, desc, names) =
                 lang::wit::world(&source, &repo().join("wit")).unwrap_or_else(|e| panic!("{file}: {e}"));
-            Module::check(&desc).unwrap_or_else(|e| panic!("{file}: {e}"));
             assert_eq!(names.exports.len(), desc.exports.len());
             compile(&repo().join(file), &repo().join("wit"), Profile::Release)
                 .unwrap_or_else(|e| panic!("{file}: {e:#}"));

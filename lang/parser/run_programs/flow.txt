@@ -1,0 +1,154 @@
+var total = 0
+for i in 0..10 {
+    if i == 3 { continue }
+    if i == 6 { break }
+    total += i
+}
+print(total)
+var n = 0
+while true { n += 1; if n > 4 { break } }
+print(n, if n > 3 { "more" } else if n > 1 { "some" } else { "few" })
+for c in "ab" { for x in [1, 2] { if x == 2 { continue }; print(c, x) } }
+for i in 3..3 { print("never {i}") }
+let xs = [1, 2, 3]
+for x in xs { if x == 2 { break }; print(x) }
+fn first_big(xs: List<Int>) -> Int { for x in xs { if x > 1 { return x } }; -1 }
+print(first_big(xs), first_big([]))
+> 12
+> 5 more
+> a 1
+> b 1
+> 1
+> 2 -1
+---
+fn add(a: Int, b: Int = 10) -> Int { a + b }
+print(add(1), add(1, b: 2), add(4, b: 3))
+fn fact_of(n: Int) -> Int { n * 3 }
+fn twice(f: sync fn(Int) -> Int, x: Int) -> Int { f(f(x)) }
+let k = 5
+print(twice(fn(x) { x + k }, 1), twice(fact_of, 1), [1, 2].iter().map(fn(x) { x * k }).to_list())
+fn counter() -> fn() -> Int { var n = 0; fn() { n += 1; n } }
+let tick = counter()
+let _ = tick()
+print(tick(), tick(), counter()())
+fn fact(n: Int) -> Int { if n < 2 { 1 } else { n * fact(n - 1) } }
+print(fact(10), fact)
+fn even(n: Int) -> Bool { if n == 0 { true } else { odd(n - 1) } }
+fn odd(n: Int) -> Bool { if n == 0 { false } else { even(n - 1) } }
+print(even(10), odd(10))
+> 11 3 7
+> 11 9 [5, 10]
+> 2 3 1
+> 3628800 fn fact(n)
+> true false
+---
+assert(1 + 1 == 2, "sums")
+fn f(n: Int) -> Int { assert(n > 0, "n is {n}"); n }
+print(f(1))
+print(f(-1))
+> 1
+> stops: assert: n is -1
+---
+fn later() -> Int { todo("write this") }
+print(later())
+> stops: todo: write this
+---
+fn later() -> Int { todo() }
+print(later())
+> stops: todo: not written yet
+---
+fn say(s: Str) -> Bool { print(s); true }
+print(say("a") && say("b"), say("c") || say("d"), !say("e"), false && say("f"))
+let x = { let y = 2; y * 3 }
+print(x)
+> a
+> b
+> c
+> e
+> true true false false
+> 6
+---
+fn work(name: Str) -> Int {
+    defer { print("done {name}") }
+    defer { print("first") }
+    if name == "early" { return 1 }
+    print("working")
+    2
+}
+print(work("a"), work("early"))
+fn stops() { defer { print("still runs") }; let _ = [1][2] }
+stops()
+> working
+> first
+> done a
+> first
+> done early
+> 2 1
+> stops: index 2 is out of range (the length is 1)
+---
+fn sum(a: Int, b: Int) -> Int requires a >= 0 ensures result >= b { a + b }
+print(sum(a: 1, b: 2))
+print(sum(a: -1, b: 2))
+> 3
+> stops: sum requires a >= 0, but a is -1
+---
+fn wrong(a: Int) -> Int ensures result > a { a }
+print(wrong(1))
+> stops: wrong ensures result > a, but result is 1 and a is 1
+---
+type Port = U16 where self != 0
+record Range2 { low: Int, high: Int } where self.low <= self.high
+print(Port(80), Range2 { low: 1, high: 2 })
+let n = 0
+print(Port(u16(n)))
+> 80 Range2 { low: 1, high: 2 }
+> stops: Port needs self != 0, but self is 0
+---
+record Span { low: Int, high: Int } where self.low <= self.high
+let n = 5
+print(Span { low: n, high: 2 })
+> stops: Span needs self.low <= self.high, but low is 5 and high is 2
+---
+const TABLE = [1, 2, 3].iter().map(fn(x) { x * x }).to_list()
+comptime assert(TABLE[2] == 9, "squares")
+print(TABLE, TABLE.len())
+> [1, 4, 9] 3
+---
+fn evens(n: Int) -> Iter<Int> { for i in 0..n { if i % 2 == 0 { yield i } }; print("end") }
+print(evens(5).to_list(), evens(100).map(fn(x) { x + 1 }).filter(fn(x) { x > 3 }).enumerate().to_list().len())
+for x in evens(10) { if x > 2 { break }; print(x) }
+fn total() -> Int { let it = evens(3); it.sum() }
+print(total())
+> end
+> end
+> [0, 2, 4] 48
+> 0
+> 2
+> end
+> 2
+---
+trait Show {
+    fn show(self) -> Str { "a thing" }
+    fn loud(self) -> Str { self.show() + "!" }
+}
+record Dog { name: Str }
+impl Show for Dog { fn show(self) -> Str { "dog {self.name}" } }
+impl Show for Int {}
+fn shout<T: Show>(x: T) -> Str { x.loud() }
+print(shout(Dog { name: "rex" }), shout(3), Dog { name: "b" }.show())
+> dog rex! a thing! dog b
+---
+let r = 2..4
+for i in r { print(i) }
+fn pairs(r: Range) -> Int { var n = 0; for i in r { for j in i..r.len() + 3 { n += j } }; n }
+print(pairs(r), pairs(0..0))
+fn none<T>() -> List<T> { let all = []; all }
+var files: List<Int> = none()
+files.push(1)
+print(files)
+for i in 9223372036854775806..9223372036854775807 { print(i) }
+> 2
+> 3
+> 16 0
+> [1]
+> 9223372036854775806

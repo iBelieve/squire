@@ -1,0 +1,193 @@
+fn until(ready: sync fn() -> Bool) {
+    var is_first = true
+    while !ready() {
+        await __look(is_first)
+        is_first = false
+    }
+}
+resource Lock<T> {
+    value: T
+    var line: List<Int>
+    var last: Int
+}
+fn Lock<T>.new(value: T) -> Lock<T> { Lock { value: value, line: [], last: 0 } }
+fn Lock<T>.hold<R>(self, use_it: fn(T) -> R) -> R {
+    self.last += 1
+    let number = self.last
+    self.line.push(number)
+    let _ = __finish(true)
+    var is_first = true
+    while self.line[0] != number {
+        await __look(is_first)
+        is_first = false
+        if __finish(false) {
+            self.line = self.line.iter().filter(fn(n) { n != number }).to_list()
+            await yield_now()
+        }
+        let _ = __finish(true)
+    }
+    let result = await use_it(self.value)
+    let _ = self.line.pop_first()
+    let _ = __finish(false)
+    result
+}
+fn finish<T>(work: fn() -> T) -> T {
+    let _ = __finish(true)
+    let result = await work()
+    let _ = __finish(false)
+    result
+}
+class FirstDone { var is_known: Bool }
+fn first_of<T>(works: List<fn() -> T>) -> T {
+    assert(works.len() > 0, "first_of needs some work to do")
+    let first = FirstDone { is_known: false }
+    var runs: List<fn() -> Option<T>> = []
+    for work in works {
+        runs.push(fn() {
+            if first.is_known { return None }
+            let value = await work()
+            if first.is_known { return None }
+            first.is_known = true
+            await __stop_others(1_000_000_000)
+            Some(value)
+        })
+    }
+    var results = await at_once(runs)
+    while true {
+        if let Some(value) = results.pop() { return value }
+    }
+}
+fn within<T>(limit: Int, work: fn() -> T, cleanup: Int = 1_000_000_000) -> Option<T> {
+    assert(limit >= 0 && cleanup >= 0, "a time limit is 0 or more")
+    let first = FirstDone { is_known: false }
+    var results = await at_once([
+        fn() {
+            let value = await work()
+            first.is_known = true
+            await __stop_others(0)
+            Some(value)
+        },
+        fn() {
+            if first.is_known { return None }
+            await __wait(limit)
+            if first.is_known { return None }
+            await __stop_others(cleanup)
+            None
+        }
+    ])
+    take(results[0])
+}
+fn __wait(ns: Int) {
+    var is_first = true
+    while ns >= 0 {
+        await __look(is_first)
+        is_first = false
+    }
+}
+fn __limit_cleanup() {
+    await __wait(__cleanup_limit())
+    __cleanup_over()
+}
+resource Task<T> {
+    handle: Started
+    var is_over: Bool
+}
+fn Task<T>.is_done(self) -> Bool { __done(self.handle) }
+fn Task<T>.result(own self) -> T {
+    await self.done()
+    self.is_over = true
+    __result(self.handle)
+}
+fn Task<T>.stop(own self) -> Nil {
+    self.is_over = true
+    __end(self.handle)
+    await self.done()
+}
+fn Task<T>.done(self) -> Nil {
+    var is_first = true
+    while !__done(self.handle) {
+        await __look(is_first)
+        is_first = false
+    }
+}
+fn Task<T>.drop(self) -> Nil {
+    if self.is_over {
+        return
+    }
+    self.is_over = true
+    if __done(self.handle) {
+        let _unused: T = __result(self.handle)
+    } else {
+        __end(self.handle)
+    }
+}
+resource Stream<T, E> {
+    writer: Writer
+    var ended: Bool
+}
+fn Stream<T, E>.next(self) -> Option<Result<T, E>> {
+    if self.ended {
+        return None
+    }
+    if await __written(self.writer) {
+        return Some(Ok(__item(self.writer)))
+    }
+    self.ended = true
+    match __outcome(self.writer) {
+        Ok(_) => None
+        Err(error) => Some(Err(error))
+    }
+}
+fn Stream<T, E>.drop(self) -> Nil {
+    if !self.ended {
+        self.ended = true
+        __stop(self.writer)
+    }
+}
+class PipeState<T, E> {
+    var item: Option<T>
+    var end: Option<Result<Nil, E>>
+    var is_read: Bool
+}
+resource Sender<T, E> {
+    state: PipeState<T, E>
+    broken: E
+}
+resource PipeReader<T, E> { state: PipeState<T, E> }
+fn pipe<T, E>(broken: E) -> (Sender<T, E>, Stream<T, E>) {
+    let state = PipeState { item: None, end: None, is_read: true }
+    (Sender { state: state, broken: broken }, PipeReader { state: state }.items())
+}
+fn PipeReader<T, E>.items(own self) -> Stream<T, E> {
+    let state = self.state
+    while true {
+        var is_first = true
+        while state.item is None && state.end is None {
+            await __look(is_first)
+            is_first = false
+        }
+        match take(state.item) {
+            Some(item) => { yield item }
+            None => break
+        }
+    }
+    match state.end { Some(Err(error)) => Err(error)?, _ => nil }
+}
+fn PipeReader<T, E>.drop(self) -> Nil {
+    self.state.is_read = false
+    self.state.item = None
+}
+fn Sender<T, E>.send(self, item: T) -> Bool {
+    let state = self.state
+    var is_first = true
+    while state.item is Some(_) && state.is_read {
+        await __look(is_first)
+        is_first = false
+    }
+    if state.is_read { state.item = Some(item) }
+    state.is_read
+}
+fn Sender<T, E>.end(own self) -> Nil { self.state.end = Some(Ok(nil)) }
+fn Sender<T, E>.drop(self) -> Nil {
+    if self.state.end is None { self.state.end = Some(Err(self.broken)) }
+}

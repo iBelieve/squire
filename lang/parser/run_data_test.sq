@@ -1,0 +1,67 @@
+// Values as numbers, there and back.
+use @/run_session_test/{BASICS, session}
+use @/run_session/Runner
+
+/// A runner of a program with these lines, whose functions can be called.
+fn ready(lines: List<Str>) -> Result<Runner, Str> {
+    let session = session([BASICS]).fork()
+    let _ = session.code(lines.join("\n"), line: u32(1), waits: None).map_err(fn(refused) { refused.problems[0].message })?
+    session.build([], false).map_err(fn(_) { "its consts fail" })?
+    session.get_ready([], 100_000)?
+    Ok(session.calling())
+}
+
+/// These values as the arguments of a call.
+fn as_args(all: List<Values>) -> Values {
+    var joined = Values { numbers: [u32(all.len())], texts: [], floats: [], bytes: [] }
+    for one in all {
+        joined = Values { numbers: joined.numbers + one.numbers, texts: joined.texts + one.texts, floats: joined.floats + one.floats, bytes: joined.bytes + one.bytes }
+    }
+    joined
+}
+
+test "data of every kind is the same once it was written and read" {
+    let runner = ready([
+        r#"record Point { x: Int, name: Str }"#,
+        r#"enum Shape { Dot, Round(Int), Box { wide: Int, tall: U8 } }"#,
+        r#"let all = [(nil, true, -5, 1.5, 'é', "text", bytes("ab"), 2..5, Point { x: 1 << 40, name: "p" }, Shape.Dot), (nil, false, 5, 0.1, 'x', "", bytes(0), 0..0, Point { x: 0, name: "" }, .Round(3)), (nil, false, 5, 0.1, 'x', "", bytes(0), 0..0, Point { x: 0, name: "" }, .Box { wide: 3, tall: u8(200) })]"#,
+        r#"let f = fn() { 1 }"#,
+        r#"let held = [f]"#,
+        r#"let some = Some(f)"#,
+        r#"let pair = (1, f)"#,
+        r#"fn same<T>(given: T) -> T { given }"#,
+    ])?
+    let written = runner.value("all").ok_or("all is data")?
+    let called = runner.call("same", as_args([written]))
+    assert_eq((called.is_made, called.failure), (true, None))
+    assert_eq(Some(runner.last(is_before: false)), runner.shown("all"))
+    // What holds a function is no data.
+    for name in ["f", "held", "some", "pair", "nothing"] {
+        assert_eq(runner.value(name), None)
+    }
+}
+
+test "objects, secrets and what new makes are only read" {
+    let runner = ready([
+        r#"class Cell { var n: Int }"#,
+        r#"record Even { n: Int }"#,
+        r#"fn Even.new(n: Int) -> Even { assert(n % 2 == 0, "odd"); Even { n } }"#,
+        r#"fn cell(c: Cell) -> Int { c.n += 1; c.n }"#,
+        r#"fn even(e: Even) -> Even { e }"#,
+        r#"fn hidden(s: Secret<Int>) -> Int { s.reveal() }"#,
+        r#"fn none(_n: Int) -> Option<Int> { None }"#,
+        r#"fn fails(n: Int) -> Int { [1][n] }"#,
+    ])?
+    let number = fn(n: Int) { [u32(2), u32(7), u32(n), u32(0)] }
+    let args = fn(numbers: List<U32>, texts: List<Str>) { Values { numbers: [u32(1)] + numbers, texts, floats: [], bytes: [] } }
+    assert_eq(runner.call("cell", args([u32(12), u32(0), u32(1), u32(1)] + number(4), ["Cell", "n"])).failure, None)
+    assert_eq(runner.last(is_before: false), "5")
+    assert_eq(runner.call("even", args([u32(13), u32(0), u32(1)] + number(4), ["Even"])).is_made, true)
+    assert_eq(runner.last(is_before: false), "Even {{ n: 4 }}")
+    // One that cannot be made.
+    assert_eq(runner.call("even", args([u32(13), u32(0), u32(1)] + number(3), ["Even"])).is_made, false)
+    assert_eq(runner.call("hidden", args([u32(14)] + number(9), [])).failure, None)
+    assert_eq(runner.call("none", args(number(1), [])).is_none, true)
+    let failure = runner.call("fails", args(number(7), [])).failure
+    assert_eq(failure.map(fn(one) { (one.message, one.within) }), Some(("index 7 is out of range (the length is 1)", [("fails", Some(u32(8)))])))
+}

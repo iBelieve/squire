@@ -1,11 +1,11 @@
 //! The Squire language: its interpreter and compiler, and the REPL
-//! component. The lexer, the parser and the checker are written in Squire
-//! (`lang/parser`).
+//! component. The lexer, the parser, the checker, the code generator and the
+//! interpreter are written in Squire (`lang/parser`).
 //!
 //! Squire is statically typed with familiar syntax (braces, `let`, `fn`),
 //! designed to compile to WebAssembly GC. The REPL interprets it: source is
-//! lexed ([`lexer`]), parsed ([`parser`]), type-checked ([`check`]) and
-//! then walked ([`interp`]), all inside this component, which exports
+//! lexed, parsed, type-checked ([`check`]) and then run a step at a time
+//! (`lang/parser/run_machine.sq`), all inside this component, which exports
 //! `squire:lang/repl` (`wit/lang.wit`) and imports nothing. The shell's
 //! `squire` command opens a [`session::Session`] through it.
 //!
@@ -27,9 +27,10 @@
 //! that does. `yield_now()` suspends; `at_once(fs)` runs a list of
 //! closures as tasks, each until it is done or suspends, in turn, and
 //! gives their results in order; a world's async import suspends too, and
-//! the component's other tasks run until it is done. The
-//! interpreter evaluates with Rust futures, and the compiler makes only
-//! the functions that can suspend resumable ([`compile`]'s `suspend`). A
+//! the component's other tasks run until it is done. In the
+//! interpreter each call has a frame, which can wait at any step, and the
+//! compiler makes only the functions that can suspend resumable
+//! (`lang/parser/sites.sq`). A
 //! world's async export may suspend; its sync exports and its top-level
 //! code may not. While a call of an async export waits, the component
 //! takes other calls, each with tasks of its own: another call may run,
@@ -44,15 +45,16 @@
 //! `start f(x)` makes the call a task of its own (`lang/parser/start.sq`),
 //! which goes on beside the code that starts it and can outlive it, and
 //! gives a `Task`, a resource: dropping it stops the work at the `await`
-//! where it waits, with all that it holds dropped (`interp::started`,
-//! `compile::started`). A task that a call of an export started goes on
+//! where it waits, with all that it holds dropped
+//! (`lang/parser/run_stops.sq`, and `sites.sq` for the compiler). A task that a call of an export started goes on
 //! once that has given its result. `pipe()` gives a `Sender` and the
 //! `Stream` of what it sends, for a task that reads what another makes.
 //!
 //! What code is using stays as it was meanwhile. A loop that waits goes on
 //! with its list as it was, though other tasks change it (its own task
 //! cannot), and a resource that is replaced or taken out while a call, a
-//! match or a loop uses it drops once they are done ([`interp`]'s `lend`).
+//! match or a loop uses it drops once they are done
+//! (`lang/parser/run_owners.sq`).
 //!
 //! The cases of an enum are numbered from 0, in the order it defines them.
 //! If they all hold nothing, `side.index()` is a case's number, and
@@ -65,9 +67,8 @@
 //! naming the interfaces it imports, or that is a package file defining its
 //! contracts and serving them in Squire ([`export`]), is a component of
 //! its own:
-//! `squire-mkimage` compiles it ([`compile::world_module`]), and
-//! [`module`] runs it in the interpreter, the reference the compiled glue
-//! is tested against.
+//! `squire-mkimage` compiles it ([`compile::world_module`]), as [`module`]
+//! describes its world.
 //!
 //! The checker also works out which functions are pure, when something asks,
 //! as the REPL does to show it with a function's type (`lang/parser/purity.sq`).
@@ -103,7 +104,6 @@ pub mod expand;
 pub mod export;
 pub mod fix;
 pub mod front;
-pub mod interp;
 pub mod lexer;
 pub mod module;
 pub mod only_tests;
