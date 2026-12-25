@@ -99,6 +99,7 @@ pub fn Checker.start_type(self, call: Expr) -> Result<Ty, Str> {
         return Err("{name} is a var, which can change before the task runs: start a let of what it holds, like let now = {name}")
     }
     self.use_global(START)
+    self.stops = true
     if self.top_never is Some(_) && !self.in_test && self.functions.len() == 0 {
         return Err(STARTS_TOO_SOON)
     }

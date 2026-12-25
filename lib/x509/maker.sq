@@ -2,7 +2,7 @@
 // Nobody could trust them: anyone can sign as anyone (`toy_signature`).
 use @/certificate/{ALTERNATIVE_NAMES, BASIC, Key}
 use @/chain/{Root, Trust}
-use @/der/{BIT_STRING, BOOLEAN, INTEGER, OBJECT_ID, OCTET_STRING, SEQUENCE, SET, encoded}
+use der/{BIT_STRING, BOOLEAN, INTEGER, OBJECT_ID, OCTET_STRING, SEQUENCE, SET, encoded}
 use @/names/{ADDRESS, DNS}
 use @/signing/{ECDSA, P256_KEY}
 use dns/Host

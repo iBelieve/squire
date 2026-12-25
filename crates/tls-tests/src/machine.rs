@@ -1,7 +1,7 @@
 //! The machine that egress runs on. Its network is this machine's: a DNS server
 //! that says that every name is 127.0.0.1, and TCP to there.
 
-use crate::{compiled, host};
+use crate::compiled;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::OnceLock;
@@ -21,8 +21,6 @@ mod bindings {
                 import squire:random/entropy@0.1.0;
                 import squire:net/sockets@0.1.0;
                 import squire:link/optional@0.1.0;
-                import squire:certificates/signatures@0.1.0;
-                import squire:certificates/roots@0.1.0;
                 export run: async func(args: list<string>) -> result<_, string>;
                 export squire:net/egress@0.1.0;
             }
@@ -31,7 +29,6 @@ mod bindings {
             "../../wit/clock.wit",
             "../../wit/console.wit",
             "../../wit/link.wit",
-            "../../wit/gen/squire-certificates.wit",
             "../../wit/gen/squire-net.wit",
             "../../wit/gen/squire-random.wit",
         ],
@@ -45,6 +42,7 @@ mod bindings {
 }
 
 use bindings::squire::clock::{clock, wall_clock};
+use bindings::squire::console::console;
 use bindings::squire::link::optional;
 use bindings::squire::net::sockets;
 use bindings::squire::random::entropy;
@@ -70,7 +68,11 @@ struct Host {
     seconds: u64,
 }
 
-host!(Host, bindings);
+impl console::Host for Host {
+    fn print(&mut self, line: String) {
+        self.lines.push(line);
+    }
+}
 
 impl clock::Host for Host {
     fn now(&mut self) -> u64 {

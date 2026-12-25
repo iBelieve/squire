@@ -142,7 +142,7 @@ fn Gen.change_item(self, ty: Ty, list: Expr, index: Expr, new: Option<Expr>, is_
 }
 
 /// Push what `take` leaves in a place of type `ty`: an empty list, or None.
-fn Gen.nothing(self, ty: Ty) -> Result<Nil, Str> { if collection(ty) is Some(_) { self.empty(ty) } else { self.case("None", ty, None) } }
+pub fn Gen.nothing(self, ty: Ty) -> Result<Nil, Str> { if collection(ty) is Some(_) { self.empty(ty) } else { self.case("None", ty, None) } }
 
 /// `take(place)` or `replace(place, new)`: put the new value (an empty one for `take`) in the
 /// place, leaving what it held.

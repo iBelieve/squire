@@ -9,7 +9,11 @@
 //     program speed NAME ROUNDS
 //
 // uses it that often on 16 KiB of data, or on a pair of keys.
-use crypto/{AesGcm, ChaCha20Poly1305, Digest, ed25519_public_key, ed25519_sign, ed25519_verify, mlkem768_shared, p256_public_key, p256_shared, x25519_public_key, x25519_shared}
+use crypto/{
+    AesGcm, ChaCha20Poly1305, Digest,
+    ecdsa_verify, ed25519_public_key, ed25519_sign, ed25519_verify, mlkem768_shared, p256_public_key, p256_shared,
+    rsa_verify, x25519_public_key, x25519_shared,
+}
 
 record Message { nonce: Bytes, extra: Bytes, data: Bytes, sealed: Bytes }
 
@@ -31,6 +35,9 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
             "hmac-sha384" => hmac(.Sha384, fields),
             "hkdf-sha256" => hkdf(.Sha256, fields),
             "hkdf-sha384" => hkdf(.Sha384, fields),
+            "hmac-sha512" => hmac(.Sha512, fields),
+            "hkdf-sha512" => hkdf(.Sha512, fields),
+            name if name.starts_with("ecdsa") || name.starts_with("rsa") => str(is_signed(name, public: fields[0], message: fields[1], signature: fields[2])),
             name => answers(name, secret(fields[0]), Message { nonce: fields[1], extra: fields[2], data: fields[3], sealed: fields[4] }),
         })
     }
@@ -45,6 +52,16 @@ fn answers(cipher: Str, key: Secret<Bytes>, message: Message) -> Str {
     } else {
         let chacha = ChaCha20Poly1305(key)
         "{chacha.seal(nonce, extra, secret(data)).hex()} {shown(chacha.open(nonce, extra, sealed))}"
+    }
+}
+
+/// `name` says how it is signed, such as `rsa-pss-sha256`.
+fn is_signed(name: Str, public: Bytes, message: Bytes, signature: Bytes) -> Bool {
+    let digest = Digest.cases().iter().find(fn(one) { name.ends_with(str(8 * one.size())) }).expect("a hash")
+    if name.starts_with("ecdsa") {
+        ecdsa_verify(if name.contains("p256") { .P256 } else { .P384 }, digest, public, message, signature)
+    } else {
+        rsa_verify(if name.contains("pss") { .Pss } else { .Pkcs1 }, digest, public, message, signature)
     }
 }
 

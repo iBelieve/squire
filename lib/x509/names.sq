@@ -1,6 +1,6 @@
 // The names in a certificate: which hosts it is for, and which names an
 // authority may give.
-use @/der/{Reader, SEQUENCE, all_of}
+use der/{Reader, SEQUENCE, all_of}
 use dns/{Host, is_name}
 
 // The tags of the kinds of names (GeneralName).

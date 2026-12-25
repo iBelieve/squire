@@ -45,6 +45,12 @@ fn Gen.call_item(self, parts: AtOnce, i: Int) {
     self.emit(.CallRef(parts.closure.1))
 }
 
+/// Push the list of the results that the task in the local `parent` has.
+fn Gen.results_of(self, parent: Int, results: Int, parts: AtOnce) {
+    self.get_field(local: parent, ty: self.c.m.rt_type("task"), field: RESULTS)
+    self.emit_all([.Cast(parts.out.1), .LocalTee(results), .ArrayLen, .LocalGet(results), .I32(0), .New(parts.out.0)])
+}
+
 /// Push the list of the `n` results in the local `results`.
 fn Gen.results_made(self, n: Int, results: Int, parts: AtOnce) {
     // No loop is walking it yet.
@@ -110,22 +116,36 @@ fn Compiler.at_once_tasks(self, f: Ty, parts: AtOnce) -> Result<Int, Str> {
         gen.emit_all([.GlobalGet(self.m.rt_global("current")), .LocalSet(parent)])
         // Resumed: all are done, or one failed.
         gen.emit_all([.GlobalGet(mode), .I32(REWINDING), I32_EQ])
-        gen.when(fn() {
+        gen.when_so(fn() {
             gen.run("resumed")
             // The task is to stop, and so did they, or one failed first.
             gen.emit(.GlobalGet(mode))
-            gen.when(fn() {
+            gen.when_so(fn() {
                 gen.emit_all([.I32(0), .GlobalSet(mode)])
                 gen.fail_with_child(parent)
+                if self.checker.is_affine(parts.item) {
+                    gen.results_of(parent, results, parts)
+                    gen.emit(.Call(self.drop(.List(parts.item))?))
+                }
                 gen.emit_all([.I32(STOPPING), .GlobalSet(mode), .Null(parts.out.0), RETURN])
-            })
+                Ok(nil)
+            })?
             gen.fail_with_child(parent)
-            gen.get_field(local: parent, ty: task, field: RESULTS)
-            gen.emit_all([.Cast(parts.out.1), .LocalTee(results), .ArrayLen, .LocalGet(results), .I32(0), .New(parts.out.0), RETURN])
-        })
+            gen.results_of(parent, results, parts)
+            gen.emit(RETURN)
+            Ok(nil)
+        })?
         // Start each.
         gen.get_field(local: 0, ty: parts.fs.0, field: 0)
-        gen.emit_all([.LocalTee(n), new_array(parts.out.1), .LocalSet(results)])
+        gen.emit(.LocalSet(n))
+        // One that `first_of` or `within` stops leaves its None there.
+        if (parts.item is .Named { name: "Option", .. }) {
+            gen.nothing(parts.item)?
+            gen.emit_all([.LocalGet(n), .Array { code: 6, ty: parts.out.1 }])
+        } else {
+            gen.emit_all([.LocalGet(n), new_array(parts.out.1)])
+        }
+        gen.emit(.LocalSet(results))
         for (field, value_of) in [(RESULTS, Op.LocalGet(results)), (LEFT, Op.I32(0)), (KIDS, Op.Null(task)), (FAILED, Op.Null(bytes_ty))] {
             gen.emit_all([.LocalGet(parent), value_of, .Set { ty: task, field }])
         }

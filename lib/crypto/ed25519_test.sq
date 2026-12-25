@@ -1,5 +1,5 @@
 // Tests of ed25519.sq.
-use @/hex_test/unhex
+use @/hex/unhex
 
 // The third of RFC 8032, section 7.1. crates/crypto-tests has those of
 // Wycheproof.

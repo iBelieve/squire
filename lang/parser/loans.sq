@@ -55,7 +55,7 @@ fn Checker.loan_of(self, expr: Expr) -> Option<List<Place>> {
         // Part of a loan that nothing has a name for.
         .Field { base, .. } | .Index { base, .. } => base.note.lent_from,
         .Block(body) => tail_loan(body),
-        .Body(_) => if self.lends_result() { Some([]) } else { None },
+        .Body(_) | .Defer { .. } => if self.lends_result() { Some([]) } else { None },
         .If { then, otherwise, .. } => {
             let rest = match otherwise { Some(other) => other.note.lent_from, None => None }
             all_of([tail_loan(then), rest])
@@ -263,7 +263,7 @@ pub fn Expr.mark_result(self) {
     note.is_lent = true
     note.is_result = true
     match self.kind {
-        .Block(body) | .Body(body) => mark_last(body),
+        .Block(body) | .Body(body) | .Defer { body, .. } => mark_last(body),
         .If { then, otherwise, .. } => {
             mark_last(then)
             if let Some(other) = otherwise {
@@ -290,7 +290,7 @@ pub fn mark_last(body: List<Stmt>) { if let Some(value) = last_value(body) { val
 fn Checker.lends_out(self, expr: Expr, ty: Ty) -> Result<Nil, Str> {
     match expr.kind {
         // Their parts are checked as they are.
-        .Block(_) | .Body(_) | .If { .. } | .IfAll { .. } | .Match { .. } | .Case(_) | .Tuple(_) | .Record { .. } | .Call { callee: Expr { kind: .Case(_), .. }, .. } => return Ok(nil),
+        .Block(_) | .Body(_) | .Defer { .. } | .If { .. } | .IfAll { .. } | .Match { .. } | .Case(_) | .Tuple(_) | .Record { .. } | .Call { callee: Expr { kind: .Case(_), .. }, .. } => return Ok(nil),
         _ => {}
     }
     if let Some(places) = expr.note.lent_from {

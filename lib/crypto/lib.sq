@@ -1,4 +1,4 @@
-// The cryptography with secret keys that TLS and others are made of.
+// The cryptography that TLS and others are made of.
 //
 // Ciphers, for messages between two that have the same key. Each also protects
 // a message from changes, and something `extra` that is sent beside it, open to
@@ -36,11 +36,14 @@
 //     let signature = ed25519_sign(private, message)
 //     ed25519_verify(public: ed25519_public_key(private), message, signature)
 //
+// Those of others can also be of ECDSA (`ecdsa_verify`) or RSA (`rsa_verify`).
+//
 // And HMAC (`Digest.hmac`) shows that something comes from one with a key.
 //
-// The time all of these take shows how long a message is, and nothing of keys
-// or of what a message says: they work on `Secret`s, and `squire test --timing`
-// checks what the compiler makes of that.
+// The time all of these take shows how long a message is, and nothing of secret
+// keys or of what a sealed message says: they work on `Secret`s, and `squire
+// test --timing` checks what the compiler makes of that. Checking a signature
+// has nothing secret in it, so that may take longer for some than for others.
 pub use @/chacha20/ChaCha20Poly1305
 pub use @/gcm/AesGcm
 pub use @/hmac/Digest
@@ -50,3 +53,5 @@ pub use @/x25519/{x25519_public_key, x25519_shared}
 pub use @/mlkem768/{MLKEM768_ENCRYPTED, MLKEM768_PUBLIC, Mlkem768, mlkem768_shared}
 pub use @/ed25519/{ed25519_public_key, ed25519_sign, ed25519_verify}
 pub use @/p256/{p256_public_key, p256_shared}
+pub use @/ecdsa/{Curve, ecdsa_verify}
+pub use @/rsa/{Padding, rsa_verify}

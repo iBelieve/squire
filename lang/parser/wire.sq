@@ -849,6 +849,11 @@ pub fn Writer.expr(self, expr: Expr) {
             self.put(30)
             self.stmts(stmts)
         }
+        .Defer { body, cleanup } => {
+            self.put(33)
+            self.stmts(body)
+            self.stmts(cleanup)
+        }
         .IfAll { all, otherwise } => {
             self.put(31)
             self.expr(all)

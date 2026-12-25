@@ -28,7 +28,7 @@ use @/grants/check
 use @/tls/trust_in
 use dns/{Host, answer, query}
 use tls/{Crypto, RANDOM, Server, Session, toy_crypto}
-use x509/Trust
+use x509/{Trust, toy_trust}
 
 const SECOND = 1_000_000_000
 
@@ -62,7 +62,8 @@ var configured: Option<Config> = None
 /// Whom to believe who a server is.
 var trust: Option<Trust> = None
 
-/// The tests have another, which protects nothing but is quick.
+/// The tests have another, which protects nothing but is quick, and trust
+/// others.
 var crypto = Crypto()
 
 /// Addresses that were looked up, 4 bytes each, and until when they are good.
@@ -532,6 +533,7 @@ fake Sockets {
     // Connect to `host`, with grants for `a.test` and 10.0.0.5.
     fn connect_to(host: Str) -> Result<Connection, Str> {
         run(["egress", "allow", "a.test", "10.0.0.5"])?
+        trust = Some(toy_trust())
         answers = ["welcome"] + answers
         await Egress.connect(host, 443)
     }

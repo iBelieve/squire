@@ -30,7 +30,8 @@ provide wasi:cli/Environment {
     fn get_initial_cwd() -> Option<Str> { None }
 }
 
-/// A trap ends the program, the only way that a component can end itself.
+/// A failure ends the program, the only way that a component can end itself. The
+/// console shows its message: this file has one, as `entropy` prints.
 provide wasi:cli/Exit {
     fn exit(status: Result<Nil, Nil>) {
         assert(false, "exited with status {if status is Ok(_) { 0 } else { 1 }}")
@@ -103,7 +104,8 @@ fn entropy(len: Int) -> Bytes
     match Entropy.read(u32(len)) {
         Ok(random) => random,
         Err(why) => {
-            assert(false, "no entropy for WASI's random functions: {why}")
+            print("no entropy for WASI's random functions: {why}")
+            assert(false, "a program cannot go on without them")
             bytes(0)
         }
     }

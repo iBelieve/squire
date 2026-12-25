@@ -719,6 +719,46 @@ mod tests {
             "FAIL  :7: t\n      assert: got [\"1\"], want [\"2\"]\n      it printed:\n        a\n        b"
         );
         assert_eq!(one(code, "\nprint(half(3)?)"), "FAIL  :7: t\n      odd: 3");
+        assert_eq!(
+            one(code, "defer { print(\"cleanup\") }\nprint(half(3)?)"),
+            "FAIL  :7: t\n      odd: 3"
+        );
+    }
+
+    /// Work stops with its defers, though only a test ever stops any.
+    #[test]
+    fn a_test_can_stop_work() {
+        let code = "var is_over = false\nfn slow() -> Int {\n    defer { is_over = true }\n    for _ in 0..9 { await yield_now() }\n    1\n}";
+        let body = "let got = await first_of([fn() { await slow() }, fn() { await yield_now(); 2 }])\nassert_eq((got, is_over), (2, true))";
+        assert_eq!(one(code, body), "ok    : t");
+    }
+
+    /// A library's time limits wait with the timer of the program that uses it.
+    #[test]
+    fn a_library_can_have_time_limits() {
+        let dir = std::env::temp_dir().join(format!("squire-library-limits-{}", std::process::id()));
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("soon/package.sqd", "package: \"test:soon@0.1.0\"\n");
+        write(
+            "soon/lib.sq",
+            "pub fn soon(work: fn() -> Int) -> Option<Int> { await within(5, work) }\ntest \"in time\" { assert_eq(await soon(fn() { 1 }), Some(1)) }\n",
+        );
+        write(
+            "p/package.sqd",
+            "package: \"test:p@0.1.0\"\nlibrary soon { path: \"../soon\" }\n",
+        );
+        write(
+            "p/main.sq",
+            "use squire:clock/Timer\nuse soon/soon\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(await soon(fn() { 1 }))\n    Ok(nil)\n}\nfake Timer { fn wait_for(_ns: U64) { await yield_now() } }\ntest \"t\" { await run([])? }\n",
+        );
+        let shown = ["soon", "p"].map(|name| Source::load(&dir.join(name)).map(run).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+        let ok = |file: &str, test: &str| [format!("ok    {}: {test}", dir.join(file).display())];
+        assert_eq!(shown, [ok("soon/lib.sq", "in time"), ok("p/main.sq", "t")]);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 // Tests of poly1305.sq.
-use @/hex_test/unhex
+use @/hex/unhex
 
 /// The tag of `data` with a key given in hexadecimal, for tests.
 fn tag_of(r: Str, s: Str, data: Bytes) -> Str {

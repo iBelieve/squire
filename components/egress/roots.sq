@@ -1,0 +1,45 @@
+// Whom Mozilla trusts to say who a server is.
+use der/{Reader, SEQUENCE}
+use x509/{Key, Root, constraints_in}
+
+/// The tag of the names that a root may give.
+const LIMITS = u8(0xa0)
+
+/// Mozilla's root certificates for servers, in roots.der. For each, there is a
+/// SEQUENCE of its name, its key (a SubjectPublicKeyInfo) and, if it may only
+/// give some names, those (its NameConstraints, with the tag `LIMITS`).
+/// crates/tls-tests/tests/roots.rs makes the file.
+pub const ROOTS: List<Root> = read(embed_bytes("roots.der"))
+
+fn read(data: Bytes) -> List<Root> {
+    var roots: List<Root> = []
+    let reader = Reader(data)
+    while !reader.is_done() {
+        roots.push(next_root(reader).expect("a root"))
+    }
+    roots
+}
+
+fn next_root(reader: Reader) -> Option<Root> {
+    let parts = Reader(reader.take(SEQUENCE)?)
+    let subject = parts.take(SEQUENCE)?
+    let key = Key.parse(parts.take(SEQUENCE)?)?
+    let constraints = match parts.take_if(LIMITS)? {
+        Some(limits) => Some(constraints_in(limits)?),
+        None => None,
+    }
+    if parts.is_done() { Some(Root { subject, key, constraints }) } else { None }
+}
+
+/// Those with the name `subject`.
+pub fn mozilla(subject: Bytes) -> List<Root> {
+    ROOTS.iter().filter(fn(root) { root.subject == subject }).to_list()
+}
+
+test "Mozilla's roots are found by name" {
+    assert(ROOTS.len() > 100, "there are {ROOTS.len()}")
+    for root in ROOTS {
+        assert(mozilla(root.subject).contains(root), "it is found")
+    }
+    assert_eq(mozilla(bytes("nobody")), [])
+}

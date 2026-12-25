@@ -1,5 +1,5 @@
 // Tests of x25519.sq.
-use @/hex_test/unhex
+use @/hex/unhex
 
 test "the example of RFC 7748, section 6.1" {
     let mine = secret(unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"))

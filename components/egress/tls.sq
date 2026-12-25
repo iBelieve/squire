@@ -1,8 +1,6 @@
-// Whom the TLS of lib/tls trusts, with the Rust crate's signatures and roots
-// (system/certificates.sq).
-use squire:certificates/{Roots, Signatures}
-use dns/Host
-use x509/{Certificate, Draft, Hash, Key, Root, Scheme, Trust, check_server, constraints_in, toy_name, toy_signature}
+// Whom the TLS of lib/tls trusts.
+use @/roots/{ROOTS, mozilla}
+use x509/{Certificate, Draft, Root, Signing, Trust, toy_name}
 
 /// Trust Mozilla's roots and the certificates `extra`, in DER.
 pub fn trust_in(extra: List<Bytes>) -> Result<Trust, Str> {
@@ -13,66 +11,17 @@ pub fn trust_in(extra: List<Bytes>) -> Result<Trust, Str> {
     }
     Ok(Trust {
         roots: fn(subject) { ours.iter().filter(fn(root) { root.subject == subject }).to_list() + mozilla(subject) },
-        is_signed: fn(signing, key, message, signature) {
-            Signatures.is_signed(kind_of(signing.scheme), digest_of(signing.hash), public: key, message, signature)
-        },
+        is_signed: Signing.is_right,
     })
 }
 
-/// Mozilla's roots with the name `subject`.
-fn mozilla(subject: Bytes) -> List<Root> {
-    var found: List<Root> = []
-    for one in Roots.named(subject) {
-        if let Some(key) = Key.parse(one.key) {
-            // One whose limits cannot be read is not trusted at all.
-            let constraints = one.constraints.map(constraints_in)
-            if constraints != Some(None) {
-                found.push(Root { subject, key, constraints: constraints.and_then(fn(some) { some }) })
-            }
-        }
-    }
-    found
-}
-
-fn kind_of(scheme: Scheme) -> Signature {
-    match scheme {
-        .EcdsaP256 => .EcdsaP256,
-        .EcdsaP384 => .EcdsaP384,
-        .Ed25519 => .Ed25519,
-        .RsaPkcs1 => .RsaPkcs1,
-        .RsaPss => .RsaPss,
-    }
-}
-
-fn digest_of(hash: Hash) -> Digest {
-    match hash {
-        .Sha256 => .Sha256,
-        .Sha384 => .Sha384,
-        .Sha512 => .Sha512,
-    }
-}
-
-// The signatures are made up.
-fake Signatures {
-    fn is_signed(_kind: Signature, _digest: Digest, public: Bytes, message: Bytes, signature: Bytes) -> Bool {
-        signature == toy_signature(key: public, message)
-    }
-}
-
-fake Roots {
-    fn named(subject: Bytes) -> List<Authority> {
-        let key = Draft.authority(subject: "root", issuer: "root").key_info()
-        if subject == toy_name("root") { [Authority { subject, key, constraints: None }] } else { [] }
-    }
-}
-
 test "Mozilla's roots are trusted, and those that it is told to" {
-    let is_trusted = fn(issuer: Str, trust: Trust) {
-        let server = Draft.server(Host.Name("a.test"), issuer).to_der()
-        check_server([server], Host.Name("a.test"), 1_800_000_000, trust) is Ok(_)
-    }
+    let count = fn(trust: Trust, subject: Bytes) { (trust.roots)(subject).len() }
     let mine = trust_in([Draft.authority(subject: "mine", issuer: "mine").to_der()])?
-    assert_eq((is_trusted("root", mine), is_trusted("mine", mine)), (true, true))
-    assert_eq((is_trusted("root", trust_in([])?), is_trusted("mine", trust_in([])?)), (true, false))
+    let plain = trust_in([])?
+    assert_eq((count(mine, toy_name("mine")), count(plain, toy_name("mine"))), (1, 0))
+    let known = ROOTS[0].subject
+    assert(count(mine, known) > 0 && count(plain, known) > 0, "Mozilla's are there")
+    assert(!(plain.is_signed)(Signing { scheme: .Ed25519, digest: .Sha512 }, bytes(32), bytes("message"), bytes(64)), "no signature")
     assert(trust_in([bytes("mine")]) is Err(_), "that is no certificate")
 }
