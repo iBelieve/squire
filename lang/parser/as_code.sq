@@ -75,7 +75,7 @@ fn block(body: List<Stmt>, depth: Int) -> Str {
     "{{\n{lines}{pad(depth)}}}"
 }
 
-pub fn Stmt.code(self, depth: Int) -> Str {
+fn Stmt.code(self, depth: Int) -> Str {
     match self.kind {
         .Let { name, ty, value, mutable } => {
             let word = if self.comptime { "const" } else if mutable { "var" } else { "let" }
@@ -90,14 +90,10 @@ pub fn Stmt.code(self, depth: Int) -> Str {
         .Yield(value) => "yield {value.code(depth)}",
         .Break => "break",
         .Continue => "continue",
-        // `conditions` has these.
-        .ToElse => "",
-        .Expr(value) => if self.comptime { "comptime {value.code(depth)}" } else { value.code(depth) },
+        .Expr(value) => value.code(depth),
         .Contract(Claim { ensures, condition, .. }) => "{if ensures { "ensures" } else { "requires" }} {condition.code(depth)}",
-        .Test { name, body, .. } => "test {quoted(name)} {block(body, depth)}",
-        .Type(def) => "// type {short(def.name.means)}",
-        .Trait(def) => "// trait {short(def.name.means)}",
-        .Impl(def) => "// impl {def.trait_name.means} for {short(def.target.means)}",
+        // `conditions` has these, and the others are in no function.
+        .ToElse | .Test { .. } | .Type(_) | .Trait(_) | .Impl(_) => "",
     }
 }
 

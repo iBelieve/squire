@@ -1,0 +1,270 @@
+// Tests of what a program offers other code (api.sq).
+use @/checks_test/{begun, shown_problems, sources}
+use @/package/parsed
+
+/// What a file on its own offers, once it is checked.
+fn of_file(text: Str) -> Api {
+    begun().checked(Sources { packages: [], ..sources([("", text)]) }).api(module: None, package: None).map_err(shown_problems).expect("it has an API")
+}
+
+/// What files offer that are not checked.
+fn of_files(of: Sources, module: Option<Str>) -> Api {
+    let program = parsed(of).map_err(fn(e) { e.message }).expect("they parse")
+    api(program, module, package: Some("a:p@0.1.0"), None).map_err(shown_problems).expect("they have an API")
+}
+
+fn names(of: Api) -> List<Str> { of.items.iter().map(fn(one) { one.item.name }).to_list() }
+
+test "a file shows all it defines without the code" {
+    let source = [
+        "// Shapes.",
+        "",
+        "/// Something with an area.",
+        r"trait Area {",
+        "    /// In square meters.",
+        "    fn area(self) -> Float",
+        r"    fn is_large(self) -> Bool {",
+        r"        if self.area() > 10.0 { true } else { false }",
+        r"    }",
+        r"    fn is_flat(self) -> Bool { self.area() == 0.0 }",
+        r"}",
+        "",
+        "/// A square.",
+        r"record Square {",
+        "    /// In meters.",
+        "    side: Float = 1.0,",
+        r"}",
+        "",
+        r"impl Area for Square {",
+        r"    fn area(self) -> Float { self.side * self.side }",
+        r"}",
+        "",
+        r"/// How `s` is written, with a { in it.",
+        r#"fn shown(s: Square, before: Str = "{{") -> Str { "{before}{s.side}" }"#,
+        "",
+        "fn say(",
+        "    s: Square,",
+        r"    // Not a doc comment: { }.",
+        r#"    after: Str = "}}","#,
+        r") {",
+        r#"    print("{shown(s)}{after}")"#,
+        r"}",
+        "const small = 2",
+        "const sizes = [",
+        "    1.0,",
+        "    2.0,",
+        "]",
+        "const pair: (",
+        "    Int,",
+        "    Str,",
+        r#") = (1, "=")"#,
+        r#"let (left, right) = (1, "r")"#,
+        r"fn each(sizes: List<Float>, f: fn(Float) -> Float) -> Float { await f(sizes[0]) }",
+        r"fn later() -> Int {",
+        "    await yield_now()",
+        "    small",
+        r"}",
+        r"fn all() -> Iter<Int> {",
+        "    await yield_now()",
+        "    yield 1",
+        r"}",
+        "",
+        r#"test "a square" { assert_eq(shown(Square { side: each(sizes, fn(x) { x }) }), "{{1.0") }"#,
+        "",
+    ].join("\n")
+    let want = [
+        "// Shapes.",
+        "",
+        "/// Something with an area.",
+        r"trait Area {",
+        "    /// In square meters.",
+        "    fn area(self) -> Float",
+        r"    fn is_large(self) -> Bool { ... }",
+        r"    fn is_flat(self) -> Bool { ... }",
+        r"}",
+        "",
+        "/// A square.",
+        r"record Square {",
+        "    /// In meters.",
+        "    side: Float = 1.0,",
+        r"}",
+        "",
+        "impl Area for Square",
+        "",
+        r"/// How `s` is written, with a { in it.",
+        r#"fn shown(s: Square, before: Str = "{{") -> Str // pure"#,
+        "",
+        "fn say(",
+        "    s: Square,",
+        r"    // Not a doc comment: { }.",
+        r#"    after: Str = "}}","#,
+        ")",
+        "",
+        "const small = 2",
+        "",
+        "const sizes: List<Float>",
+        "",
+        "const pair: (",
+        "    Int,",
+        "    Str,",
+        ")",
+        "",
+        "let left: Int",
+        "",
+        "let right: Str",
+        "",
+        "fn each(sizes: List<Float>, f: fn(Float) -> Float) -> Float // pure if its arguments are",
+        "",
+        "fn later() -> Int // suspends",
+        "",
+        "fn all() -> Iter<Int> // its items suspend",
+        "",
+    ].join("\n")
+    assert_eq(of_file(source).text(), want)
+}
+
+test "contracts and rules are part of what is offered" {
+    let source = [
+        "/// Where a server listens.",
+        "type Port = U16 where self > 0",
+        "",
+        r"record Span {",
+        "    from: Int,",
+        "    to: Int,",
+        r"} where from <= to",
+        "",
+        r"class Tank {",
+        "    var level: Int",
+        "    invariant level >= 0",
+        r"}",
+        "",
+        "fn half(n: Int) -> Int",
+        "    requires n % 2 == 0",
+        "    ensures result * 2 == n",
+        r"{",
+        "    n / 2",
+        r"}",
+        "",
+    ].join("\n")
+    let want = [
+        "/// Where a server listens.",
+        "type Port = U16 where self > 0",
+        "",
+        r"record Span {",
+        "    from: Int,",
+        "    to: Int,",
+        r"} where from <= to",
+        "",
+        r"class Tank {",
+        "    var level: Int",
+        "    invariant level >= 0",
+        r"}",
+        "",
+        "fn half(n: Int) -> Int",
+        "    requires n % 2 == 0",
+        "    ensures result * 2 == n // pure",
+        "",
+    ].join("\n")
+    assert_eq(of_file(source).text(), want)
+}
+
+test "a service offers its blocks" {
+    let source = [
+        "package acme:notes@0.1.0",
+        r"use optional squire:clock/{WallClock, Timer}",
+        "use squire:todo/Todos@0.1 as Tasks",
+        r#"use squire:hw/Device for "virtio:rng""#,
+        "",
+        "/// Notes others keep.",
+        r"interface Archive {",
+        "    /// Keep it.",
+        "    fn keep(text: Str)",
+        "    resource Box",
+        "    fn Box.add(self, text: Str) -> Result<Nil, Str>",
+        r"}",
+        "",
+        r"fn helper() -> Int { 1 }",
+        "",
+        "/// Notes.",
+        r"provide Notes {",
+        "    /// One.",
+        r"    record Note { text: Str }",
+        r"    fn all() -> List<Note> {",
+        "        let _ = helper()",
+        "        []",
+        r"    }",
+        r"}",
+        "",
+    ].join("\n")
+    let want = [
+        "package acme:notes@0.1.0",
+        "use optional squire:clock/WallClock",
+        "use optional squire:clock/Timer",
+        "use squire:todo/Todos@0.1 as Tasks",
+        r#"use squire:hw/Device for "virtio:rng""#,
+        "",
+        "/// Notes others keep.",
+        r"interface Archive {",
+        "    /// Keep it.",
+        "    fn keep(text: Str)",
+        "",
+        "    resource Box",
+        "",
+        "    fn Box.add(self, text: Str) -> Result<Nil, Str>",
+        r"}",
+        "",
+        "/// Notes.",
+        r"provide Notes {",
+        "    /// One.",
+        r"    record Note { text: Str }",
+        "",
+        "    fn all() -> List<Note>",
+        r"}",
+        "",
+    ].join("\n")
+    let alone = Sources { packages: [], ..sources([("", source)]) }
+    let program = parsed(alone).map_err(fn(e) { e.message }).expect("it parses")
+    assert_eq(api(program, module: None, package: None, None).map_err(shown_problems).expect("it has an API").text(), want)
+}
+
+let GEOMETRY = [
+    ("", "// Points.\n\n/// Where.\npub use @/point/{{Point as Place, Shown, half_way as middle, TABLE}}\npub fn origin() -> Place {{ Place {{ x: 0 }} }}\nfn hidden() -> Int {{ 1 }}"),
+    ("point", "// A point.\npub record Point {{ x: Int }}\npub fn Point.at(x: Int) -> Point {{ Point {{ x }} }}\npub trait Shown {{ fn shown(self) -> Str }}\nimpl Shown for Point {{ fn shown(self) -> Str {{ \"\" }} }}\ntrait Mine {{ fn mine(self) }}\nimpl Mine for Point {{ fn mine(self) {{}} }}\n/// Between them.\npub fn half_way(a: Point, b: Point) -> Point symmetric(a, b) {{ Point {{ x: (a.x + b.x) / 2 }} }}\nfn helper() -> Int {{ 1 }}\npub const TABLE = [\n    Point {{ x: 1 }},\n]"),
+]
+
+test "a library offers what its root does, by the names that has" {
+    let found = of_files(sources(GEOMETRY, library: true), None)
+    assert_eq((found.kind, found.package, found.about), ("library", Some("a:p@0.1.0"), "Points."))
+    assert_eq(names(found), ["Place", "Place.at", "Shown for Point", "Shown", "middle", "TABLE", "origin"])
+    let middle = found.items[4].item
+    assert_eq((middle.signature, middle.doc, middle.file, middle.line, middle.facts), ("pub fn half_way(a: Point, b: Point) -> Point symmetric(a, b)", "Between them.\n\nHere it is called `middle`.", "point.sq", 9, None))
+    assert_eq(found.items[2].item.doc, "Here `Point` is called `Place`.")
+    assert_eq(found.text().contains("\n// point.sq\n\n/// Here it is called `Place`.\npub record Point"), true)
+}
+
+test "a module offers what it marks pub" {
+    let found = of_files(sources(GEOMETRY, library: true), Some("point.sq"))
+    assert_eq(names(found), ["Point", "Point.at", "Shown", "Shown for Point", "half_way", "TABLE"])
+    assert_eq(found.text().starts_with("// a module of a:p@0.1.0\n//\n// A point.\n\npub record Point"), true)
+    // A package's modules, after what its root provides.
+    assert_eq(names(of_files(sources([("", "fn f() {{}}"), GEOMETRY[1]]), None)), names(found))
+}
+
+test "a library's users decide what its traits do" {
+    let shows = "pub trait Shown {{ fn shown(self) -> Str }}\npub fn twice<T: Shown>(x: T) -> Str {{ x.shown() + x.shown() }}\npub fn one() -> Int {{ 1 }}"
+    let of = fn(library: Bool) { begun().checked(sources([("", shows)], library)).api(module: None, package: None).map_err(shown_problems).expect("it has an API") }
+    let text = of(true).text().lines()
+    assert_eq(text.contains("pub fn twice<T: Shown>(x: T) -> Str // pure if its arguments are"), true)
+    assert_eq(text.contains("pub fn one() -> Int // pure"), true)
+}
+
+test "it prints as JSON" {
+    let source = "/// One \"more\".\nfn f(n: Int) -> Int {{ n + 1 }}\n"
+    let want = r#"{"file":"a.sq","kind":"file","package":null,"about":"","errors":0,"world":null,"uses":[],"items":[{"kind":"fn","name":"f","signature":"fn f(n: Int) -> Int","doc":"One \"more\".","file":"main.sq","line":2,"purity":"pure","suspends":false}]}"#
+    assert_eq(of_file(source).json("a.sq", errors: 0), want)
+    let block = "package a:p@0.1.0\ninterface Clock {{\n    /// A\\\tb.\n    async fn wait()\n}}"
+    let alone = Sources { packages: [], ..sources([("", block)]) }
+    let found = begun().checked(alone).api(module: None, package: None).map_err(shown_problems).expect("it has an API")
+    assert_eq(found.json("\r\u{1}\u{1f}", errors: 2).starts_with(r#"{"file":"\r\u0001\u001f","kind":"file","package":"a:p@0.1.0","about":"","errors":2"#), true)
+    assert_eq(found.json("", errors: 0).ends_with(r#""items":[{"kind":"fn","name":"Clock.wait","signature":"async fn wait()","doc":"A\\\tb.","file":"main.sq","line":4,"purity":null,"suspends":true}]}]}"#), true)
+}

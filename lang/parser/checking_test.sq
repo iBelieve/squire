@@ -1,7 +1,7 @@
 // Tests of what the rest of the compiler asks of the checker (checking.sq): programs
 // with what they import, their fakes and the data files they read.
+use @/checks_test/{shown_problems, sources}
 use @/fakes/ImportParam
-use @/package/{Package, Source}
 
 /// Stands in for lang/src/sqd.sq.
 let READER = [
@@ -24,9 +24,7 @@ let READER = [
 /// The first line of the code made for a world's imports.
 let IMPORTS_LINE = u32(5000)
 
-fn shown(problems: List<Problem>) -> Str { problems.iter().map(fn(e) { "{e.at.line}:{e.at.col}: {e.message}" }).to_list().join("; ") }
-
-fn refusal(e: Refusal) -> Str { shown(e.problems) }
+fn refusal(e: Refusal) -> Str { shown_problems(e.problems) }
 
 /// A session that knows as much of the prelude as these programs need.
 fn begun() -> Result<Session, Str> {
@@ -35,21 +33,11 @@ fn begun() -> Result<Session, Str> {
     Ok(session)
 }
 
-/// A program of one package, `a:p`: its modules, each with its text, the root first. The
-/// lines of each start at the next hundred.
-fn sources(files: List<(Str, Str)>) -> Sources {
-    let all = files.iter().enumerate().map(fn(one) {
-        let (i, (module, text)) = one
-        Source { path: "{module}.sq", package: 0, module, line: u32(i * 100 + 1), text }
-    }).to_list()
-    Sources { files: all, packages: [Package { name: "a:p", libraries: [] }], library: false }
-}
-
 /// The names and strings that a program is sent with once it is checked, its tests too,
 /// or all that is wrong with it.
 fn texts_of(files: List<(Str, Str)>, world: Option<World>) -> Result<List<Str>, Str> {
     let session = begun()?
-    let _ = session.read(sources(files), Set(), true, READER.join("\n")).map_err(shown)?
+    let _ = session.read(sources(files), Set(), true, READER.join("\n")).map_err(shown_problems)?
     let (_, texts, _) = session.files(world, wants_all: true).map_err(refusal)?.finish()
     Ok(texts)
 }
@@ -196,7 +184,7 @@ test "one input after another" {
     assert_eq(session.type_of("[x]").map_err(fn(e) { e.message }), Ok("List<Int>"))
     assert_eq(session.type_of("let y = 1"), Ok(""))
     for (source, why) in [("(", "1:2: expected an expression, found the end of the input"), ("y", "1:1: y is not defined")] {
-        match session.type_of(source) { Ok(ty) => assert_eq(ty, why), Err(e) => assert_eq(shown([e]), why) }
+        match session.type_of(source) { Ok(ty) => assert_eq(ty, why), Err(e) => assert_eq(shown_problems([e]), why) }
     }
     session.undo()
     // There is nothing left to undo.
@@ -229,7 +217,7 @@ test "a name is what it stands for, in whatever module it is" {
 /// The first thing wrong with them.
 fn first_wrong(files: List<(Str, Str)>) -> Str {
     let found = begun().and_then(fn(session) {
-        let _ = session.read(sources(files), Set(), true, READER.join("\n")).map_err(shown)?
+        let _ = session.read(sources(files), Set(), true, READER.join("\n")).map_err(shown_problems)?
         session.files(None, wants_all: false).map_err(refusal)
     })
     match found { Ok(_) => "nothing", Err(why) => why }

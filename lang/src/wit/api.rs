@@ -448,7 +448,10 @@ mod tests {
             code.push_str(&format!("record {interface} {{}}\n"));
         }
         for Offer { item, .. } in &api.items {
-            let rest = match (item.kind.as_str(), item.facts.is_some_and(|f| f.suspends)) {
+            let rest = match (
+                item.kind.as_str(),
+                item.facts.as_ref().is_some_and(|f| f.suspends),
+            ) {
                 ("fn", true) => " { await yield_now(); todo() }",
                 ("fn", false) => " { todo() }",
                 ("resource", _) => " { handle: U32 }",
@@ -503,7 +506,7 @@ mod tests {
         let (resolve, packages) = load_wits(&[&wit]).unwrap();
         let mut refused = Vec::new();
         for id in packages {
-            for item in of_package(&resolve, id, None).items {
+            for Offer { item, .. } in of_package(&resolve, id, None).items {
                 match api(&item.name, &wit) {
                     Ok(api) => {
                         assert_eq!(api.uses, [item.signature]);
@@ -629,15 +632,15 @@ fn ShapeStore.join(own one: Canvas, other: Canvas, in_: (Bool, Char)) -> Canvas
 record Paint { red: U8, in: U8 }
 "#;
         let api = made("text", &files, "acme:shapes/ShapeStore@0.2").unwrap();
-        assert_eq!(api.text(), want);
-        let canvas = &api.items[1];
+        assert_eq!(crate::front::api_text(&api), want);
+        let canvas = &api.items[1].item;
         assert!(canvas.file.ends_with("shapes.wit"), "{}", canvas.file);
         let line = SHAPES
             .lines()
             .position(|l| l.contains("resource canvas"))
             .unwrap();
         assert_eq!(canvas.line as usize, line + 1);
-        let json = api.json("acme:shapes/ShapeStore@0.2", 0);
+        let json = crate::front::api_json(&api, "acme:shapes/ShapeStore@0.2", 0);
         assert!(json.contains(r#""kind":"interface","package":"acme:shapes@0.2.0""#));
         assert!(json.contains(r#""purity":"not pure","suspends":true"#));
     }
@@ -647,12 +650,12 @@ record Paint { red: U8, in: U8 }
         let files = [("shapes.wit", SHAPES)];
         let api = made("list", &files, "acme:shapes").unwrap();
         assert_eq!(
-            api.text(),
+            crate::front::api_text(&api),
             "// package acme:shapes@0.2.0\n\n/// Colors.\nuse acme:shapes/Colors\n\n/// Things to draw.\nuse acme:shapes/ShapeStore\n"
         );
         let devices = super::api("squire:hw", &wit()).unwrap();
         assert_eq!(
-            devices.items[0].signature,
+            devices.items[0].item.signature,
             "use squire:hw/Device for \"dt:arm,pl011\""
         );
         let versions = [
@@ -663,7 +666,7 @@ record Paint { red: U8, in: U8 }
             files[0],
         ];
         let old = made("versions", &versions, "acme:shapes@0.1").unwrap();
-        assert_eq!(old.items[0].signature, "use acme:shapes/Old@0.1");
+        assert_eq!(old.items[0].item.signature, "use acme:shapes/Old@0.1");
         // That a file is generated says nothing of the package in it.
         assert_eq!(super::api("squire:net", &wit()).unwrap().about, "");
     }

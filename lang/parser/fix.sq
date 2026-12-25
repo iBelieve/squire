@@ -521,20 +521,23 @@ fn add_use(text: Str, message: Str) -> Option<Changes> {
     Some(Changes { title, changes: [change] })
 }
 
+/// The one `use` that is on `line`, if no other is: its token, and the one that ends it. An
+/// error may be at a name on a later line than its start.
+fn Code.use_on(self, line: U32) -> Option<(Int, Int)> {
+    let uses = (0..self.tokens.len()).iter().filter(fn(i) { self.is_a(i, .Use) && self.tokens[i].at.line <= line })
+        .map(fn(i) { (i, self.end(i, Tok.ends_line).unwrap_or(i)) })
+        .filter(fn(one) { self.tokens[one.1].at.line >= line }).to_list()
+    if uses.len() == 1 { uses.first() } else { None }
+}
+
 /// What a file never uses goes out of its `use` line, or the line does.
 fn remove_use(text: Str, line: U32, message: Str) -> Option<Changes> {
-    let unused = if message.contains("never uses it") { between(text: message, before: "the file takes ", after: " from ") } else { None }
-    let name = match unused { Some(name) => name, None => between(text: message, before: "but never calls it (", after: ".name(")? }
+    let name = if message.contains("never uses it") { between(text: message, before: "the file takes ", after: " from ")? } else { between(text: message, before: "but never calls it (", after: ".name(")? }
     let code = all_tokens(text)?
-    // The error may be at a name on a later line of its `use`. Its line could have several.
-    let uses = (0..code.tokens.len()).iter().filter(fn(i) {
-        code.is_a(i, .Use) && code.tokens[i].at.line <= line && match code.end(i, Tok.ends_line) { Some(end) => code.tokens[end].at.line >= line, None => false }
-    }).to_list()
-    let here = uses.first()?
-    if uses.len() > 1 || code.is_a(here - 1, .Pub) {
+    let (here, end) = code.use_on(line)?
+    if code.is_a(here - 1, .Pub) {
         return None
     }
-    let end = code.end(here, Tok.ends_line)?
     // A test may call an interface that the rest of the file does not.
     if message.contains("never calls it") && code.names(from: end, to: code.tokens.len(), name) {
         return None

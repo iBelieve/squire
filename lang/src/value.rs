@@ -1549,6 +1549,24 @@ mod tests {
     }
 
     #[test]
+    fn consts_show_values_as_code() {
+        let source = "record P { x: Int, y: Str }\nenum Kind { File, Folder { size: Int } }\nconst A = \"{{x}}\\n\"\nconst B: List<U32> = [u32(1), u32(2)]\nconst C = P { x: -1, y: \"\" }\nconst D = (Kind.Folder { size: 2 }, Kind.File, Some('a'), 1.5)\nconst E = bytes([u8(1), u8(255)])\nconst F = bytes(100000)\nprint(A, B, C, D, E, F)\n";
+        let all = crate::testing::expanded(&source.into()).unwrap();
+        let codes: Vec<String> = all.into_iter().map(|one| one.code).collect();
+        assert_eq!(
+            codes,
+            [
+                "const A = \"{{x}}\\n\"",
+                "const B: List<U32> = [u32(1), u32(2)]",
+                "const C = P { x: -1, y: \"\" }",
+                "const D = (Kind.Folder { size: 2 }, Kind.File, Some('a'), 1.5)",
+                "const E = bytes([u8(1), u8(255)])",
+                "// F is too long to show",
+            ]
+        );
+    }
+
+    #[test]
     fn values_print_as_source() {
         assert_eq!(Value::Float(1.0).repr(), "1.0");
         assert_eq!(Value::Float(0.5).repr(), "0.5");

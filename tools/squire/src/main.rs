@@ -805,7 +805,7 @@ mod tests {
             let source = Source::from(text);
             let checked = checked_source(&source, &wit(), false).unwrap();
             let (found, errors) = api_of("a.sq", &source, &checked);
-            (found.map(|api| api.text()), errors)
+            (found.map(|api| front::api_text(&api)), errors)
         };
         let (found, errors) = api("fn f() -> Int { nope }\nfn g() -> Int { 1 }\n");
         assert_eq!(

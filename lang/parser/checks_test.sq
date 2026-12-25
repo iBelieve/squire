@@ -1,7 +1,8 @@
 // What the tests of the checker share: they check code against a small prelude.
 use @/changes/Input
 use @/checker/Checker
-use @/package/code_only
+use @/checking/Session
+use @/package/{Package, Problem, Source, Sources, code_only}
 use @/program/Shown
 use @/tree/Stmt
 use @/wire/Writer
@@ -133,3 +134,77 @@ fn shown_text(shown: Shown) -> Str {
         .Defined(names) => names.iter().map(fn(one) { "{one.0}: {one.1}" }).to_list().join(", "),
     }
 }
+
+/// Problems as text, each with its line and column.
+pub fn shown_problems(problems: List<Problem>) -> Str { problems.iter().map(fn(e) { "{e.at.line}:{e.at.col}: {e.message}" }).to_list().join("; ") }
+
+/// A program of one package, `a:p`: its modules, each with its text, the root first. The
+/// lines of each start at the next hundred.
+pub fn sources(files: List<(Str, Str)>, library: Bool = false) -> Sources {
+    let all = files.iter().enumerate().map(fn(one) {
+        let (i, (module, text)) = one
+        Source { path: "{if module == "" { "main" } else { module }}.sq", package: 0, module, line: u32(i * 100 + 1), text }
+    }).to_list()
+    Sources { files: all, packages: [Package { name: "a:p", libraries: [] }], library }
+}
+
+/// A session that knows the prelude.
+pub fn begun() -> Session {
+    let session = Session.new()
+    let _ = session.code(PRELUDE.join("\n"), 1, None).map_err(fn(e) { shown_problems(e.problems) }).expect("the prelude")
+    session
+}
+
+/// Another that checked the program of these files too, with its tests, which has to be
+/// right.
+pub fn Session.checked(self, of: Sources) -> Session {
+    let session = self.fork()
+    let _ = session.read(of, Set(), tests: true, "").map_err(shown_problems).expect("it reads")
+    let _ = session.files(None, wants_all: true).map_err(fn(e) { shown_problems(e.problems) }).expect("it checks")
+    session
+}
+
+/// The same of a file on its own.
+pub fn Session.checked_file(self, text: Str) -> Session { self.checked(Sources { packages: [], ..sources([("", text)]) }) }
+
+/// Every kind of statement and expression, and what it needs.
+pub let EVERY = [
+    r"fn every(value: P, shape: Shape, items: List<Int>) -> Result<Str, Str> {",
+    "    let (a, b) = (1, -2)",
+    r#"    let Some(first) = items.first() else { return Err("none") }"#,
+    r"    let size = match shape {",
+    "        .Dot => 0.5,",
+    "        .Circle(r) if r > 1.0 && !(r > 9.0) => r * 2.0,",
+    "        .Circle(_) => 1.0,",
+    r"        .Box { w, .. } => float(w),",
+    r"    }",
+    "    var i = 0",
+    r"    while i < 3 || false {",
+    "        i += 1",
+    r"        if i == 2 { continue } else if i > 5 { break }",
+    r"    }",
+    r"    for n in 0..first { i -= n }",
+    r"    let doubled = items.iter().map(fn(n: Int) -> Int { n * 2 }).to_list()",
+    r"    let c = match 'x' { 'a'..='z' => 1, _ => 2 }",
+    r#"    let named = match "{{" { "{{" => r"{x}", MARK => "m", _ => "a{{b}}" }"#,
+    r"    let y = if doubled.len() > a { doubled[0] } else { b }",
+    "    let nothing: Option<Int> = None",
+    r"    if let Some(n) = nothing and n > 1 and let (d, e) = (n, n) and (d > 2 || e > 3) { print(d) } else if a > 1 { print(a) } else { print(0) }",
+    r"    let p = P { x: 1, y: size }",
+    r"    let q = P { x: 2, ..p }",
+    "    let running = start p_of(x: first + 1)",
+    r"    fn inner(more: Int = 1) -> Int { var ys = [1]; ys[0] = more; ys.len() }",
+    r#"    while let Some(-1 | 1) = nothing { print("{p.x}{named} is {c}") }"#,
+    "    print(running.is_done(), (-3).abs(), (-y).abs(), value.x, q, nothing is None, inner(), true, nil, i)",
+    "    let _ = await p_of(x: 1)",
+    "    let _ = u8('a')",
+    "    Err(give(p)?)",
+    r"}",
+].join("\n")
+pub let EVERY_NEEDS = [
+    r"record P { x: Int, y: Float }",
+    r"enum Shape { Dot, Circle(Float), Box { w: Int, h: Int } }",
+    r#"const MARK = "}}""#,
+    r"fn p_of(x: Int) -> P { await yield_now(); P { x, y: 2.0 } }",
+    r#"fn give(p: P) -> Result<Str, Str> { Ok("{p.x}") }"#,
+].join("\n")

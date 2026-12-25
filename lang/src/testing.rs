@@ -207,13 +207,6 @@ pub fn world_expanded(desc: &Descriptor) -> Result<Vec<crate::front::wire::Expan
     Ok(checked.checker.expanded())
 }
 
-/// A program on its own, checked and built, and its blocks: the prelude's,
-/// then its own.
-#[cfg(test)]
-pub(crate) fn checked_program(text: &str) -> Result<(Checker, Vec<Block>), String> {
-    program(&Source::from(text.to_string()))
-}
-
 /// The same of a world's file.
 pub fn world_proofs(desc: &Descriptor) -> Result<Proofs, String> {
     let checked = crate::module::check_world(desc).map_err(|e| desc.source.locate(e))?;

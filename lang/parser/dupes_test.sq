@@ -1,0 +1,173 @@
+// Tests of the search for duplicate code (dupes.sq), of checked programs.
+use @/checks_test/{begun, shown_problems}
+
+let SUMS = [
+    r"fn total(xs: List<Int>) -> Int {",
+    "    var n = 0",
+    r"    for x in xs {",
+    "        n += x",
+    r"    }",
+    "    // a comment",
+    "",
+    "    n",
+    r"}",
+    r"fn sum(ys: List<Int>) -> Int {",
+    "    var m = 0",
+    r"    for y in ys {",
+    "        m += y",
+    r"    }",
+    "    m",
+    r"}",
+].join("\n")
+
+/// The errors for the repeats in a program.
+fn repeated(source: Str) -> Str { shown_problems(begun().checked_file(source).program().problems(None, repeated: true)) }
+
+test "copies with names renamed are found" {
+    // The comment and the blank line do not count: 5 code lines each.
+    assert_eq(repeated(SUMS), "11:1: lines 11-15 repeat lines 2-8 (5 code lines; a repeat may have at most 4), differing only in xs vs ys: move them into a function that takes these as parameters")
+    // A literal changed is a parameter too.
+    assert_eq(repeated(SUMS.replace(from: "var m = 0", to: "var m = 10")).contains("differing only in 0 vs 10, xs vs ys"), true)
+    // The same code, names and all: nothing to pass.
+    let same = SUMS.replace(from: "ys", to: "xs").replace(from: "for y", to: "for x").replace(from: "m += y", to: "n += x").replace(from: "var m", to: "var n").replace(from: "    m\n", to: "    n\n")
+    assert_eq(repeated(same).ends_with("4): move them into a function and call it from both places"), true)
+}
+
+test "a repeat below the limit is no error, and health lists it" {
+    let short = SUMS.replace(from: "    m += y\n", to: "    m += y }}\n").replace(from: "    }}\n    m\n}}", to: "    m\n}}")
+    let program = begun().checked_file(short).program()
+    assert_eq(program.problems(None, repeated: true), [])
+    let found = program.repeats(2).iter().map(fn(one) { (one.lines, one.copies.iter().map(fn(copy) { int(copy.line) }).to_list()) }).to_list()
+    assert_eq(found, [(4, [2, 11])])
+}
+
+let CALLS = [
+    r"fn double(x: Int) -> Int { x * 2 }",
+    r"fn triple(x: Int) -> Int { x * 3 }",
+    r"fn a(xs: List<Int>) -> Int {",
+    "    var n = 0",
+    r"    for x in xs {",
+    "        n += double(x)",
+    r"    }",
+    "    n",
+    r"}",
+    r"fn b(xs: List<Int>) -> Int {",
+    "    var n = 0",
+    r"    for x in xs {",
+    "        n += triple(x)",
+    r"    }",
+    "    n",
+    r"}",
+].join("\n")
+
+let SIZES = [
+    r"record Box { w: Int }",
+    r"record Bag { n: Int }",
+    r"fn Box.size(self) -> Int { self.w }",
+    r"fn Bag.size(self) -> Int { self.n }",
+    r"fn a(p: Box) -> Int {",
+    "    var n = 0",
+    "    n += p.size()",
+    "    n += p.size()",
+    "    n += p.size()",
+    "    n",
+    r"}",
+    r"fn b(p: Bag) -> Int {",
+    "    var n = 0",
+    "    n += p.size()",
+    "    n += p.size()",
+    "    n += p.size()",
+    "    n",
+    r"}",
+].join("\n")
+
+let TYPED = [
+    r"fn a() -> U8 {",
+    "    var n: U8 = 0",
+    "    n += 1",
+    "    n += 2",
+    "    n += 3",
+    "    n",
+    r"}",
+    r"fn b() -> Int {",
+    "    var n: Int = 0",
+    "    n += 1",
+    "    n += 2",
+    "    n += 3",
+    "    n",
+    r"}",
+].join("\n")
+
+let LONG = [
+    r"fn a(xs: List<Int>) -> Int {",
+    r#"    print("start")"#,
+    "    var n = 0",
+    r"    for x in xs {",
+    "        n += x",
+    r"    }",
+    "    n",
+    r"}",
+    r"fn b(xs: List<Int>) -> Int {",
+    r#"    print("start")"#,
+    "    var n = 0",
+    r"    for x in xs {",
+    "        n += x",
+    r"    }",
+    "    n",
+    r"}",
+    r"fn c(xs: List<Int>) -> Int {",
+    "    var n = 0",
+    r"    for x in xs {",
+    "        n += x",
+    r"    }",
+    "    n",
+    r"}",
+].join("\n")
+
+test "what makes two pieces of code copies" {
+    let print_twice = "    print(\"a\")\n    print(1)\n"
+    let branch = "    var n = 0\n    for x in xs {{\n        n += x\n    }}\n    print(n)\n"
+    let again = "n = 0\nfor x in [3] {{\n    n += x\n}}\nprint(n)\n"
+    let named = "var n = 0\nfor x in [1, 2] {{\n    n += x\n}}\nprint(n)\n"
+    let cases: List<(Str, List<Int>)> = [
+        // Another function called, or another operator.
+        (CALLS, []),
+        (CALLS.replace(from: "n += triple(x)", to: "n -= double(x)"), []),
+        (CALLS.replace(from: "triple(x)\n    }}", to: "double(x)\n    }}"), [11]),
+        // p.size() is Box.size in one place and Bag.size in the other.
+        (SIZES, []),
+        // Literals of different types.
+        (TYPED, []),
+        (TYPED.replace(from: "U8", to: "Int"), [9]),
+        // Two copies of 6 lines, each three pairs: they do not overlap.
+        ("fn f() {{\n{print_twice.repeat(6)}}}", [8]),
+        // The third function copies the end of both others. Only the new copies are errors.
+        (LONG, [10, 18]),
+        // The two branches of an if.
+        ("fn f(xs: List<Int>, up: Bool) {{\n  if up {{\n{branch}  }} else {{\n{branch}  }}\n}}", [9]),
+        // Top-level code, between definitions: its names are global, so other names make no
+        // copy.
+        ("{named}fn g() {{}}\n{named.replace(from: "n =", to: "m =").replace(from: "n +", to: "m +").replace(from: "(n)", to: "(m)")}", []),
+        ("var n = 0\n{again}fn g() {{}}\n{again}", [8]),
+        // A closure's body.
+        ("let f = fn(xs: List<Int>) {{\n{branch}}}\nlet g = fn(ys: List<Int>) {{\n{branch.replace(from: "xs", to: "ys")}}}", [9]),
+        // A trait's methods, and an impl's.
+        ("trait T {{\n  fn f(self, xs: List<Int>) {{\n{branch}  }}\n}}\nimpl T for Int {{\n  fn f(self, xs: List<Int>) {{\n{branch}  }}\n}}", [12]),
+        // The rules of two types, though alike: the compiler makes their code.
+        ("type A = Int\n    where self > 0 &&\n        self < 90 &&\n        self != 7 &&\n        self != 8 &&\n        self != 9\ntype B = Int\n    where self > 0 &&\n        self < 90 &&\n        self != 7 &&\n        self != 8 &&\n        self != 9", []),
+        // Two copies that comptime makes of one function.
+        ("fn f(comptime k: Int, xs: List<Int>) {{\n{branch}    print(k)\n}}\nf(k: 1, xs: [1])\nf(k: 2, xs: [1])", []),
+    ]
+    let session = begun()
+    for (source, lines) in cases {
+        // The lines that each error starts on.
+        let found = session.checked_file(source).program().problems(None, repeated: true)
+        assert_eq((source, found.iter().map(fn(one) { int(one.at.line) }).to_list()), (source, lines))
+    }
+}
+
+test "only the first few differences are listed" {
+    let sum = "fn f() -> Int {{\n    var n = 1\n    n += 2\n    n += 3\n    n += 4\n    n += 5\n    n\n}}"
+    let other = "fn g() -> Int {{\n    var n = 11\n    n += 12\n    n += 13\n    n += 14\n    n += 15\n    n\n}}"
+    assert_eq(repeated("{sum}\n{other}").contains("differing only in 1 vs 11, 2 vs 12, 3 vs 13, 4 vs 14, more:"), true)
+}

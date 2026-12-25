@@ -124,3 +124,29 @@ test "a checked program becomes a module" {
     // What every module starts with.
     assert_eq(checker.module(given)?.slice(start: 0, end: 8), bytes("\0asm") + bytes([1, 0, 0, 0]))
 }
+
+test "the tools ask about a checked program" {
+    let checker = begun()?
+    let file = Source { path: "a.sq", package: 0, module: "", line: 1, text: "const N = 1\nfn f() -> Int {{ N }}\ntest \"t\" {{ assert(f() == 1, \"\") }}" }
+    let sources = Sources { files: [file], packages: [], library: false }
+    let _ = checker.read(sources, [], true, "").map_err(fn(all) { all[0].message })?
+    let _ = checker.files(None, true).map_err(why)?
+    assert_eq(checker.repeats(1).len(), 0)
+    assert_eq(checker.problems(Some([]), true).iter().map(fn(one) { one.at.line }).to_list(), [2, 1])
+    assert_eq(checker.expanded([("N", Ok("1"))]).iter().map(fn(one) { one.code }).to_list(), ["const N = 1"])
+    let api = checker.api(module: None, package: None).map_err(fn(all) { all[0].message })?
+    assert_eq(Syntax.api_text(api), "const N = 1\n\nfn f() -> Int // pure\n")
+    let unchecked = Syntax.api_of(sources, module: None, package: None).map_err(fn(all) { all[0].message })?
+    assert(Syntax.api_json(unchecked, "a.sq", 3).contains("\"errors\":3"), "it says how many there are")
+}
+
+test "errors have codes, and some a fix" {
+    let message = "n never changes: define it with let n = ..."
+    let code = Syntax.classify(message)
+    assert_eq(code, "var-never-changes")
+    assert(Syntax.codes().iter().any(fn(one) { one.0 == code }), "it is one of them")
+    assert(Syntax.explain(code) is Some(_), "it is explained")
+    let text = "var n = 1; print(n)"
+    let fix = Syntax.fix_for(code, message, Pos { line: 1, col: 1 }, text).ok_or("it has a fix")?
+    assert_eq(Syntax.apply(text, [fix]), ("let n = 1; print(n)", [0]))
+}
