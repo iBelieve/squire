@@ -306,9 +306,6 @@ const OPTIONAL: &str = "@optional";
 
 /// The clock's timer, which the time limits of a file that uses it wait with.
 const TIMER: &str = "squire:clock/timer";
-/// What the parser says code that may wait for a time limit mentions of it
-/// (`lang/parser/parser.sq`).
-pub(crate) const LIMITS: &str = "limits";
 
 /// Whether the import `item` says that its component can do without it.
 fn is_optional(item: &WorldItem) -> bool {
@@ -964,7 +961,7 @@ fn unused_in(file: &Asks, resolve: &Resolve, desc: &Descriptor, has_limits: bool
     } in &file.mentions
     {
         // The checker says when a limit lacks its timer.
-        if **name == *LIMITS {
+        if **name == *crate::package::LIMITS {
             continue;
         }
         if imported.iter().any(|i| **i == **ty) || file.defined.iter().any(|d| d.is_type && d.name == *ty) {
