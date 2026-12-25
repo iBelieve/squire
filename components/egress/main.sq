@@ -598,9 +598,13 @@ test "it keeps the addresses of a name as long as they are good" {
     let _ = await Sockets.connect_to("a.test")?
     let _ = await Sockets.connect_to("a.test")?
     assert_eq(called, ["1:53", "2:443", "2:443"])
+}
+
+test "it looks a name up again after that, and does not keep too many" {
+    remember("a.test", [bytes([10, 0, 0, 3])], 60)
     time += 60 * SECOND
     let _ = await Sockets.connect_to("a.test")?
-    assert_eq(called.len(), 5)
+    assert_eq(called, ["1:53", "2:443"])
     // Names that the client makes up do not fill the memory.
     for i in 0..MAX_NAMES { remember("{i}.test", [], 1000) }
     assert_eq(known.len(), 1)
@@ -724,6 +728,9 @@ test "a server that takes nothing holds a write only so long" {
 test "a kept connection says whether it is quiet" {
     assert_eq(await Sockets.is_quiet_after([]), Ok(true))
     assert_eq(await Sockets.is_quiet_after(["ticket"]), Ok(true))
+}
+
+test "one with something to read is not quiet, nor one that is closed" {
     let connection = await Sockets.connect_to("a.test")?
     answers = ["hello"]
     assert(!connection.is_quiet(), "there is something to read")
@@ -734,9 +741,12 @@ test "a kept connection says whether it is quiet" {
 }
 
 test "a connection that ends or goes wrong is not quiet" {
-    for next in ["end", "gone", "forged"] {
-        assert_eq((next, await Sockets.is_quiet_after([next])), (next, Ok(false)))
-    }
+    assert_eq(await Sockets.is_quiet_after(["end"]), Ok(false))
+    assert_eq(await Sockets.is_quiet_after(["gone"]), Ok(false))
+}
+
+test "one that got something forged is not quiet" {
+    assert_eq(await Sockets.is_quiet_after(["forged"]), Ok(false))
 }
 
 test "a server that keeps sending is not quiet" {
