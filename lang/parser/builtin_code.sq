@@ -32,6 +32,16 @@ pub fn Gen.run_builtin(self, name: Str, types: List<Ty>, ret: Ty) -> Result<Nil,
         }
         "set_be" | "set_le" => self.write(name, types),
         "utf8" => self.utf8(ret),
+        "secret" | "reveal" => self.mark(types[0], shows: name == "reveal"),
+        "pick" => self.secret_pick(types[1]),
+        "low_u8" | "low_u16" | "low_u32" => {
+            self.normalize(to_named(name.byte_slice(start: 4, end: name.byte_len())))
+            Ok(nil)
+        }
+        "equals" | "less_than" if !(types[0] is .U8x16) => {
+            if name == "equals" { self.secret_equals(types[0]) } else { self.secret_less(width(name, types, types[0])?) }
+            Ok(nil)
+        }
         "at_once" => self.at_once(types, ret),
         "__item" | "__outcome" => {
             self.given(ret)
@@ -174,7 +184,7 @@ fn Gen.general(self, name: Str, types: List<Ty>) -> Result<Nil, Str> {
             self.compare(types[0], .Placed)?
             self.emit(EXTEND)
         }
-        "min" | "max" => return self.pick(types[0], is_min: name == "min"),
+        "min" | "max" => return self.one_of_two(types[0], is_min: name == "min"),
         // The build worked their values out: no code calls them.
         _ => return Err("embed_bytes and embed_text run only as the program is built, in a const"),
     }
@@ -182,7 +192,7 @@ fn Gen.general(self, name: Str, types: List<Ty>) -> Result<Nil, Str> {
 }
 
 /// `min(a, b)` or `max(a, b)`: `a <= b` picks a for min and b for max.
-fn Gen.pick(self, ty: Ty, is_min: Bool) -> Result<Nil, Str> {
+fn Gen.one_of_two(self, ty: Ty, is_min: Bool) -> Result<Nil, Str> {
     let val = self.val(ty)
     let b = self.local(val)
     let a = self.local(val)

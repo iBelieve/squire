@@ -125,7 +125,9 @@ interface syntax {
     /// A program, which exports `run`.
     program,
     /// The tests at these places among its statements, in an order of their own, and its
-    /// world's imports, which they cannot call.
+    /// world's imports, which they cannot call. If `marked`, every number, Bool and byte that
+    /// `secret(x)` makes a secret goes through an import, and every one that `reveal()` gives
+    /// through another.
     tests(making-tests),
     /// A file of a world.
     %world(boundary),
@@ -136,6 +138,7 @@ interface syntax {
     places: list<u32>,
     known: world-types,
     imports: list<world-absent>,
+    marked: bool,
   }
 
   /// What the prover found.

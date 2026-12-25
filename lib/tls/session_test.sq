@@ -1,6 +1,6 @@
 // The client against a server, most of all one that does not do as it should.
 use @/hello/{ASKS_AGAIN, MAX_COOKIE}
-use @/schedule/Digest
+use @/schedule/expand
 use @/server/Server
 use @/toy/toy_crypto
 use @/wire/number
@@ -141,7 +141,7 @@ test "keys change" {
 
 test "an open session has no private keys any more" {
     let session = connected(Server("a.test"))?
-    assert_eq((session.random, session.private_key, session.secret), (bytes(0), bytes(0), bytes(0)))
+    assert_eq((session.random.len(), session.private_key.len(), session.latest.len()), (0, 0, 0))
 }
 
 test "tickets are nothing to read" {
@@ -174,16 +174,16 @@ fn refuses(server: Server, answer: sync fn(Server, Bytes) -> Bytes) -> Result<(S
     Ok((why, -1))
 }
 
-// The same for a ServerHello that `change` makes from a good one.
-fn hello(change: sync fn(Bytes) -> Bytes) -> (Str, Int) {
+// What the client says of a ServerHello that is changed like this.
+fn refused_hello(change: sync fn(Bytes) -> Bytes) -> (Str, Int) {
     refusal(Server("a.test"), fn(server, sent) { plain_record(HANDSHAKE, change(server.hello(sent))) })
 }
 
-test "a bad ServerHello" {
+test "a ServerHello with a bad byte" {
     // The first 4 bytes are its kind and size. Then the version, 32 random
     // bytes, 33 of the ID, 2 of the cipher, 1, and the extensions after 2.
     let with = fn(at: Int, value: Int) {
-        hello(fn(message) {
+        refused_hello(fn(message) {
             var bad = bytes(message)
             bad[at] = u8(value)
             bad
@@ -205,14 +205,14 @@ test "a bad ServerHello" {
 test "a ServerHello that is too short or too long" {
     for size in [2, 34, 60, 68, 69, 71] {
         assert_eq(
-            (size, hello(fn(good) { message(SERVER_HELLO, good[4..4 + size]) }).0),
+            (size, refused_hello(fn(good) { message(SERVER_HELLO, good[4..4 + size]) }).0),
             (size, "the server sent a badly encoded ServerHello"),
         )
     }
     // One without extensions is of an older version.
-    assert_eq(hello(fn(good) { message(SERVER_HELLO, good[4..74]) }), ("the server does not speak TLS 1.3", 70))
+    assert_eq(refused_hello(fn(good) { message(SERVER_HELLO, good[4..74]) }), ("the server does not speak TLS 1.3", 70))
     // Nothing else may come with the last message before new keys.
-    assert_eq(hello(fn(good) { good + bytes([8]) }), ("the server sent a message with old keys when it should not", 10))
+    assert_eq(refused_hello(fn(good) { good + bytes([8]) }), ("the server sent a message with old keys when it should not", 10))
 }
 
 // A HelloRetryRequest with these extensions besides the version.
@@ -311,6 +311,9 @@ test "bad extensions" {
         sealed_flight(fn(_) { message(EXTENSIONS, vector(2, unknown_extension())) }),
         ("the server sent extension 16 in its EncryptedExtensions, which has no place there", 110),
     )
+}
+
+test "too many extensions" {
     let many = bytes((0..65).iter().map(fn(i) { [u8(1), u8(i), u8(0), u8(0)] }).to_list().iter().reduce([], fn(all, one) { all + one }))
     assert_eq(sealed_flight(fn(_) { message(EXTENSIONS, vector(2, many)) }), ("the server sent too many extensions in its EncryptedExtensions", 47))
 }
@@ -408,30 +411,29 @@ test "a server can do wrong after the handshake too" {
 }
 
 test "other things that have no place after the handshake" {
-    assert_eq(
-        late_refusal(fn(s) { s.seal(HANDSHAKE, s.request()) }),
-        Ok("the server sent a message of kind 13 when it should not"),
-    )
-    assert_eq(
-        late_refusal(fn(_) { plain_record(CHANGE_CIPHER_SPEC, bytes([1])) }),
-        Ok("the server sent a record that is not encrypted when it should not"),
-    )
+    let cases: List<(sync fn(Server) -> Bytes, Str)> = [
+        (fn(s: Server) { s.seal(HANDSHAKE, s.request()) }, "the server sent a message of kind 13 when it should not"),
+        (fn(_: Server) { plain_record(CHANGE_CIPHER_SPEC, bytes([1])) }, "the server sent a record that is not encrypted when it should not"),
+    ]
+    for (answer, why) in cases {
+        assert_eq(late_refusal(answer), Ok(why))
+    }
 }
 
-test "a server can end the session with an error" {
+test "an alert ends an open session" {
     assert_eq(late_refusal(fn(s) { s.seal(ALERT, bytes([2, 80])) }), Ok("the server ended TLS: internal error"))
 }
 
 test "a record says its kind after its data, and any number of zeros" {
     let toy = toy_crypto()
-    let secret = bytes(32)
+    let from = secret(bytes(32))
     let header = bytes([23, 3, 3, 0, 9])
     let opened = fn(inner: Bytes) {
-        let theirs = Keys(.Aes128Gcm, secret)
+        let theirs = Keys(.Aes128Gcm, from)
         // The same key and nonce as those of the first record.
-        let nonce = Digest.Sha256.expand(secret, "iv", context: bytes(0), size: 12)
-        let key = Digest.Sha256.expand(secret, "key", context: bytes(0), size: 16)
-        theirs.open(toy, header, sealed: (toy.seal)(Cipher.Aes128Gcm, key, nonce, header, inner)).map_err(fn(fault) { fault.why })
+        let nonce = expand(.Sha256, from, "iv", context: bytes(0), size: 12).reveal()
+        let key = expand(.Sha256, from, "key", context: bytes(0), size: 16)
+        theirs.open(toy, header, sealed: (toy.seal)(Cipher.Aes128Gcm, key, nonce, header, secret(inner))).map_err(fn(fault) { fault.why })
     }
     assert_eq(opened(bytes([7, 0, 23, 0, 0])), Ok((23, bytes([7, 0]))))
     assert_eq(opened(bytes([21])), Ok((21, bytes(0))))
@@ -441,8 +443,8 @@ test "a record says its kind after its data, and any number of zeros" {
 }
 
 test "each record has another nonce" {
-    let ours = Keys(.Aes128Gcm, bytes(32))
-    let theirs = Keys(.Aes128Gcm, bytes(32))
+    let ours = Keys(.Aes128Gcm, secret(bytes(32)))
+    let theirs = Keys(.Aes128Gcm, secret(bytes(32)))
     let toy = toy_crypto()
     assert(ours.seal(toy, DATA, bytes("x")) != ours.seal(toy, DATA, bytes("x")), "the second is not the first")
     ours.count = 0

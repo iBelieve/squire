@@ -5,12 +5,14 @@ use @/crypto/{Cipher, Crypto, Group}
 use @/hello/{ASKS_AGAIN, SERVER_HELLO, message}
 use @/records/{ALERT, DATA, HANDSHAKE, HEADER, Keys, plain_record}
 use @/session/{CERTIFICATE, CERTIFICATE_PROOF, CERTIFICATE_REQUEST, EXTENSIONS, FINISHED, HASH_OF_FIRST, KEY_UPDATE}
+use @/schedule/{derive, handshake_secret, next, proof}
 use @/toy/toy_crypto
 use @/wire/{Reader, extension, extensions_in, number, vector}
 use dns/Host
 use x509/{Draft, toy_key, toy_signature}
 
-const PRIVATE = bytes([9].repeat(32))
+/// Its private key.
+fn private() -> Secret<Bytes> { secret(bytes([9].repeat(32))) }
 
 pub class Server {
     cipher: Cipher,
@@ -24,7 +26,7 @@ pub class Server {
     var asks: Bool,
     /// All handshake messages so far.
     var messages: Bytes,
-    var secret: Bytes,
+    var latest: Secret<Bytes>,
     /// The keys for what it sends, and for what it gets.
     var ours: Option<Keys>,
     var theirs: Option<Keys>,
@@ -41,7 +43,7 @@ pub fn Server.new(host: Str, cipher: Cipher = .ChaCha20Poly1305) -> Server {
     Server {
         cipher, crypto: toy_crypto(),
         certificates: [Draft.server(named, "root").to_der()], holder: host,
-        group: .X25519, asks: false, messages: bytes(0), secret: bytes(0),
+        group: .X25519, asks: false, messages: bytes(0), latest: secret(bytes(0)),
         ours: None, theirs: None, later: None, seen: [], incoming: bytes(0),
     }
 }
@@ -127,10 +129,10 @@ pub fn Server.hello(self, hello: Bytes) -> Bytes {
         return again
     }
     let digest = self.cipher.digest()
-    let ours = (self.crypto.public_key)(self.group, PRIVATE).unwrap_or(bytes(0))
+    let ours = (self.crypto.public_key)(self.group, private()).unwrap_or(bytes(0))
     let answer = self.server_hello(random: bytes(32), id, share: number(size: 2, value: self.group.code()) + vector(2, ours))
     self.messages.push_bytes(answer)
-    self.secret = digest.handshake_secret((self.crypto.shared_secret)(self.group, PRIVATE, key).unwrap_or(bytes(0)))
+    self.latest = handshake_secret(digest, shared: (self.crypto.shared_secret)(self.group, private(), key).unwrap_or(secret(bytes(0))))
     self.use_secrets(client: "c hs traffic", server: "s hs traffic")
     answer
 }
@@ -143,8 +145,8 @@ pub fn Server.server_hello(self, random: Bytes, id: Bytes, share: Bytes) -> Byte
 
 fn Server.use_secrets(self, client: Str, server: Str) {
     let digest = self.cipher.digest()
-    self.theirs = Some(Keys(self.cipher, digest.derive(self.secret, client, self.messages)))
-    self.ours = Some(Keys(self.cipher, digest.derive(self.secret, server, self.messages)))
+    self.theirs = Some(Keys(self.cipher, derive(digest, self.latest, client, self.messages)))
+    self.ours = Some(Keys(self.cipher, derive(digest, self.latest, server, self.messages)))
 }
 
 // The messages after that. Each function gives one, and notes that it is sent.
@@ -177,15 +179,15 @@ pub fn Server.proof(self) -> Bytes {
 }
 
 pub fn Server.finished(self) -> Bytes {
-    let secret = self.ours.map(fn(keys) { keys.secret }).unwrap_or(bytes(0))
-    self.say(FINISHED, self.cipher.digest().proof(secret, messages: self.messages))
+    let of = self.ours.map(fn(keys) { keys.from }).unwrap_or(secret(bytes(0)))
+    self.say(FINISHED, proof(self.cipher.digest(), of, self.messages).reveal())
 }
 
 /// Use the keys for data for what it sends from here on.
 pub fn Server.open(self) {
     let before = self.theirs
     let digest = self.cipher.digest()
-    self.secret = digest.next(secret: self.secret, fresh: bytes(digest.size()))
+    self.latest = next(digest, last: self.latest, fresh: secret(bytes(digest.size())))
     self.use_secrets(client: "c ap traffic", server: "s ap traffic")
     self.later = self.theirs
     self.theirs = before
@@ -199,8 +201,8 @@ pub fn Server.take_message(self, whole: Bytes)
     self.seen.push(kind)
     match kind {
         FINISHED => {
-            let secret = self.theirs.map(fn(keys) { keys.secret }).unwrap_or(bytes(0))
-            assert_eq(whole[4..whole.len()], self.cipher.digest().proof(secret, messages: self.messages))
+            let of = self.theirs.map(fn(keys) { keys.from }).unwrap_or(secret(bytes(0)))
+            assert_eq(whole[4..whole.len()], proof(self.cipher.digest(), of, self.messages).reveal())
             self.theirs = self.later
         }
         KEY_UPDATE => { self.theirs = self.theirs.map(Keys.renewed) }

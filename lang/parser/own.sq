@@ -36,7 +36,7 @@ pub fn Collection.copy(self, place: Str) -> Str {
 pub fn collection(ty: Ty) -> Option<Collection> {
     match ty {
         .List(_) => Some(.List),
-        .Bytes => Some(.Bytes),
+        .Bytes | .Secret(.Bytes) => Some(.Bytes),
         .Named { name: "Map", .. } => Some(.Map),
         .Named { name: "Set", .. } => Some(.Set),
         _ => None,

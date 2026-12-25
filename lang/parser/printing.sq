@@ -233,6 +233,10 @@ fn Compiler.write(self, ty: Ty) -> Result<Int, Str> {
                 Ok(nil)
             }
             .Bytes => gen.write_bytes(out),
+            .Secret(_) => {
+                gen.put("secret")
+                Ok(nil)
+            }
             .U8x16 | .Mask16 => {
                 gen.write_vector(out, is_mask: ty is .Mask16)
                 Ok(nil)

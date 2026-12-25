@@ -33,7 +33,7 @@ pub record Field {
 
 /// A field for a value of type `ty`, which is a `val` in code.
 pub fn Field.new(ty: Ty, val: Val, is_mutable: Bool) -> Field {
-    let kept = match ty {
+    let kept = match ty.open() {
         .Nil | .Bool => Kept.Byte,
         .Integer(width) if width.bits() < 64 => Kept.Small(width),
         _ => Kept.AsIs,

@@ -37,7 +37,7 @@ fn Data.bits(self) -> Option<Int> { match self { .Integer(n) | .Float(n) => Some
 /// The numbers in a list of `item`s, as its array holds them, the lowest byte first; none
 /// for a list of anything else.
 fn packed_items(items: List<Data>, item: Ty) -> Option<Bytes> {
-    let size = match item { .Integer(width) => width.bits() / 8, .Float => 8, .Char => 4, _ => return None }
+    let size = match item.open() { .Integer(width) => width.bits() / 8, .Float => 8, .Char => 4, _ => return None }
     var packed = bytes(items.len() * size)
     for (i, one) in items.iter().enumerate() {
         let bits = one.bits()?

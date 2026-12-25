@@ -1,0 +1,28 @@
+// Tests of gcm.sq.
+use @/hex_test/unhex
+
+// One of the examples of Wycheproof; crates/crypto-tests has the others.
+test "a message, sealed and opened" {
+    let cipher = AesGcm(secret(unhex("38449890234eb8afab0bbf82e2385454")))
+    let nonce = unhex("33e90658416e7c1a7c005f11")
+    let extra = unhex("4020855c66ac4595058395f367201c4c")
+    let data = unhex("f762776bf83163b323ca63a6b3adeac1e1357262")
+    let sealed = cipher.seal(nonce, extra, secret(data))
+    assert_eq(sealed.hex(), "a6f2ef3c7ef74a126dd2d5f6673964e27d5b34b6b8bbdc4f5014bc752c8b4e9b87f650a3")
+    let open = fn(whole: Bytes) { cipher.open(nonce, extra, sealed: whole).map(fn(one) { one.reveal() }) }
+    assert_eq(open(sealed), Some(data))
+    assert_eq(open(sealed[0..15]), None)
+    for i in [0, 19, 20, 35] {
+        var other = bytes(sealed)
+        other[i] ^= 1
+        assert_eq(open(other), None)
+    }
+}
+
+test "more than four blocks" {
+    let cipher = AesGcm(secret(bytes(32)))
+    let data = bytes([7].repeat(200))
+    let sealed = cipher.seal(nonce: bytes(12), extra: bytes(0), secret(data))
+    let opened = cipher.open(nonce: bytes(12), extra: bytes(0), sealed)
+    assert_eq(opened.map(fn(one) { one.reveal() }), Some(data))
+}

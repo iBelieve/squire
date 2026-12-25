@@ -6,7 +6,7 @@ clippy-wasm = [
     "clippy",
     "--target=wasm32-unknown-unknown",
     "--package=squire-compiler",
-    "--package=egress-crypto",
+    "--package=egress-certificates",
     "--package=ssh",
     "--package=lang",
     "--package=test-upper",

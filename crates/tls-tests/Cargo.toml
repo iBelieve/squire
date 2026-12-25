@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-egress-crypto = { path = "../../components/egress/crypto" }
+egress-certificates = { path = "../../components/egress/certificates" }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await", "executor"] }
 lang = { path = "../../lang", default-features = false }
 squire-engine = { workspace = true, features = ["compiler"] }

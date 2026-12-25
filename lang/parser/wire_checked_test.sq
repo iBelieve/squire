@@ -31,6 +31,7 @@ test "types are sent as numbers" {
         (.Param(1), [15, 1]),
         (.U8x16, [16]),
         (.Mask16, [17]),
+        (.Secret(.Bytes), [20, 6]),
     ]
     for (ty, numbers) in cases {
         assert_eq(sent(fn(writer) { writer.known_type(ty) }).0, numbers)

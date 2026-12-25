@@ -3,6 +3,7 @@ use @/builtins/builtin
 use @/checker/Checker
 use @/lookup/Part
 use @/own/{collection, map_types}
+use @/secrets/no_secret_compares
 use @/tree/{Arg, Expr, ExprKind, Function, Name, Op, Param, Part as Piece, Stmt}
 use @/types/{INT, Ty}
 use @/generic/Instance
@@ -242,8 +243,14 @@ fn Checker.tuple_type(self, parts: List<Expr>, wanted: Option<Ty>) -> Result<Ty,
 
 fn Checker.interpolated(self, pieces: List<Piece>) -> Result<Ty, Str> {
     for piece in pieces {
-        if let .Code(expr) = piece and holds_iter(self.unknowns.resolve_deep(self.expr(expr)?)) {
-            return Err("a string cannot show an Iter: use its items, like it.to_list()")
+        if let .Code(expr) = piece {
+            let ty = self.expr(expr)?
+            if self.is_secret(ty) {
+                return Err("a string cannot show a secret. x.reveal() is for what is no secret any more")
+            }
+            if holds_iter(self.unknowns.resolve_deep(ty)) {
+                return Err("a string cannot show an Iter: use its items, like it.to_list()")
+            }
         }
     }
     Ok(.Str)
@@ -350,6 +357,7 @@ fn Checker.indexed(self, base: Expr, of: Ty, index: Expr) -> Result<Ty, Str> {
             Err("the resources in this list would end with it: put the list in a variable first"),
         .List(item) => Ok(item),
         .Bytes => Ok(.Integer(.U8)),
+        .Secret(.Bytes) => Ok(.Secret(.Integer(.U8))),
         .Str => Err("a string counts in bytes or in characters: say which, with s.byte_at(i) or s.char_at(i) (or for c in s)"),
         .Range => Ok(INT),
         .Var(_) => Err("cannot tell what is being indexed: add a type"),
@@ -394,6 +402,7 @@ fn Checker.not_type(self, operand: Ty) -> Result<Ty, Str> {
         .Bool => Ok(.Bool),
         // On an integer, ! flips every bit.
         .Integer(width) => Ok(.Integer(width)),
+        .Secret(of) if self.unknowns.is_integer(of) || of == .Bool => Ok(operand),
         // On a Mask16, it is each of the others.
         .Mask16 => Ok(.Mask16),
         .Var(_) => Err("cannot tell the type of this operand: add a type"),
@@ -412,6 +421,7 @@ fn Checker.negative_type(self, operand: Ty) -> Result<Ty, Str> {
         .Integer(width) if width.signed() => Ok(.Integer(width)),
         .Integer(width) => Err("cannot negate a {width.name()}: it has no sign"),
         .Var(_) => Err("cannot tell the type of this operand: add a type"),
+        .Secret(_) => Err("- stops when a number does not fit, which would show something of a secret: write x.wrapping_mul(-1)"),
         ty => Err("cannot negate a {self.shown(ty)}"),
     }
 }
@@ -428,7 +438,9 @@ fn Checker.binary(self, _expr: Expr, op: Op, left: Expr, right: Expr) -> Result<
     }
     let l = self.base(self.expr(left)?)
     let r = self.base(self.expr_for(right, Some(l))?)
+    let is_secret = self.is_secret(l) || self.is_secret(r)
     match op {
+        .Equal | .NotEqual | .Same | .NotSame | .Less | .LessOrEqual | .Greater | .GreaterOrEqual if is_secret => Err(no_secret_compares(op)),
         .Equal | .NotEqual => {
             self.same(op, l, r)?
             if self.is_affine(l) {
@@ -486,6 +498,9 @@ fn Checker.same(self, op: Op, l: Ty, r: Ty) -> Result<Nil, Str> {
 }
 
 pub fn Checker.arithmetic(self, op: Op, l: Ty, r: Ty) -> Result<Ty, Str> {
+    if self.is_secret(l) || self.is_secret(r) {
+        return self.secret_arithmetic(op, l, r)
+    }
     if op is .ShiftLeft | .ShiftRight {
         // How far to shift can be any integer.
         if !self.unify(r, self.unknowns.fresh(can_be: .Integer)) {

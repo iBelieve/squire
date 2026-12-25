@@ -251,6 +251,7 @@ pub fn tests(places: &[usize], desc: Option<&Descriptor>, errors: &[String]) -> 
         places: places.iter().map(|&i| i as u32).collect(),
         known,
         imports,
+        marked: false,
     })
 }
 

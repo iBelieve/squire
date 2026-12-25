@@ -399,6 +399,11 @@ impl<'a> Contract<'a> {
                             }
                         }
                     }
+                    ("Secret", 1) => {
+                        return wrong(
+                            "a Secret cannot cross a component boundary, as nothing says what is on the other side: x.reveal() is what can",
+                        );
+                    }
                     (name, 0) if self.types.contains_key(name) => wit_name(name)?,
                     (name, 0) if self.defined.contains(name) && name.contains('/') => {
                         let own = own_name(name);

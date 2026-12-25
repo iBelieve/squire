@@ -90,7 +90,7 @@ pub fn Compiler.second_name(self, ty: Ty) -> Result<Option<Int>, Str> {
 
 /// The function that gives a list a struct of its own on the same array.
 fn Compiler.share(self, ty: Ty) -> Result<Int, Str> {
-    if ty is .Bytes {
+    if ty.open() is .Bytes {
         return Ok(self.m.rt("buf_share"))
     }
     let val = self.shapes.val(ty)
@@ -131,7 +131,7 @@ fn Gen.each_list(self, ty: Int, fields: List<(Str, Ty)>, made: sync fn(Ty) -> Re
 /// The function that gives a list a second name that only reads it, until `give_back` says
 /// that it is done with.
 pub fn Compiler.lend(self, ty: Ty) -> Result<Int, Str> {
-    if ty is .Bytes {
+    if ty.open() is .Bytes {
         return Ok(self.m.rt("buf_lend"))
     }
     let val = self.shapes.val(ty)
@@ -159,7 +159,7 @@ pub fn Compiler.lend(self, ty: Ty) -> Result<Int, Str> {
 /// it. If nothing has the array through that name, and the list has not got one of its own
 /// since, the list can change without a copy, as before.
 pub fn Compiler.give_back(self, ty: Ty) -> Result<Int, Str> {
-    if ty is .Bytes {
+    if ty.open() is .Bytes {
         return Ok(self.m.rt("buf_give_back"))
     }
     let val = self.shapes.val(ty)
@@ -272,7 +272,7 @@ fn Gen.hold_case(self, case: Case, whole: Ty) -> Result<Nil, Str> {
 /// those in a part that can hold a `whole` in turn, like a tree's: the checker has those
 /// shared as they come out, noted or not.
 fn Gen.hold_part(self, part: Ty, whole: Ty) -> Result<Nil, Str> {
-    if part is .Bytes {
+    if part.open() is .Bytes {
         self.run("buf_hold")
         return Ok(nil)
     }
@@ -297,7 +297,7 @@ pub fn Compiler.taken_out(self, ty: Ty) -> Result<Option<Int>, Str> {
     if !self.is_shared(ty) {
         return Ok(None)
     }
-    if ty is .Bytes {
+    if ty.open() is .Bytes {
         return Ok(Some(self.m.rt("buf_out")))
     }
     let val = self.shapes.val(ty)

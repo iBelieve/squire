@@ -371,7 +371,7 @@ pub fn Checker.want(self, found: Ty, expected: Ty, what: Str) -> Result<Nil, Str
     if let Some(e) = self.unknowns.effect_error {
         return Err("{what}: {e}")
     }
-    Err("{what} should be {self.shown(expected)}, not {self.shown(found)}")
+    Err("{what} should be {self.shown(expected)}, not {self.shown(found)}{self.secret_hint(found, expected)}")
 }
 
 /// Whether `ty` is a resource, rather than something that may hold some.

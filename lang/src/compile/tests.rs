@@ -1228,6 +1228,16 @@ fn programs_cover_the_language() {
     samples.push(Ty::result(Ty::Int, Ty::Str));
     samples.push(Ty::func(vec![Ty::Int], Ty::Int));
     samples.push(Ty::tuple(vec![Ty::Int, Ty::Str]));
+    for of in [
+        Ty::Bool,
+        Ty::Bytes,
+        Ty::Int,
+        Ty::Sized(Width::U8),
+        Ty::Sized(Width::U32),
+        Ty::Sized(Width::U64),
+    ] {
+        samples.push(Ty::Secret(of.into()));
+    }
     let kind = |c: &Checker, ty: &Ty| coverage::kind(c, ty);
     let probe = |checker: &mut Checker, source: String| match checker.code(&source, 1, None) {
         Ok(_) => true,
@@ -2996,6 +3006,10 @@ fn a_package_file_is_checked() {
         (
             "provide Points {\n    fn f(g: fn(Int) -> Int) -> Int { 1 }\n}\n",
             "a function value cannot cross a component boundary",
+        ),
+        (
+            "provide Points {\n    fn f(key: Secret<Bytes>) -> Int { key.len() }\n}\n",
+            "a Secret cannot cross a component boundary",
         ),
         (
             "provide Points {\n    resource Row { n: Int }\n    fn same(r: Row) -> lent Row { r }\n}\n",

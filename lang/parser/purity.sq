@@ -186,6 +186,7 @@ fn Known.held_in(self, ty: Ty) -> Holds {
             .Bytes => {
                 is_fixed = false
             }
+            .Secret(of) => next.push(of),
             .Param(_) => {
                 is_fixed = false
                 has_functions = true

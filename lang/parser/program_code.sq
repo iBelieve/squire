@@ -369,7 +369,10 @@ pub record Absent { params: List<Ty>, ret: Ty, message: Str }
 /// The code of the file `stmts` for its tests: an export `test-0` and so on for each, which
 /// gives the file's variables their values and then runs that test, each in an instance of
 /// its own. `tests` are the places of the file's tests, in the order to export them.
-pub fn Compiler.tests(self, stmts: List<Stmt>, tests: List<U32>, imports: List<Absent>) -> Result<Nil, Str> {
+pub fn Compiler.tests(self, stmts: List<Stmt>, tests: List<U32>, imports: List<Absent>, marked: Bool) -> Result<Nil, Str> {
+    if marked {
+        self.import_marks()
+    }
     self.absent_imports(imports)
     let lets = consts_first(stmts.iter().filter(fn(stmt) { stmt.kind is .Let { .. } | .Unpack { .. } }).to_list())
     self.define_globals(lets)

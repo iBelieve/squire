@@ -133,7 +133,7 @@ fn Gen.add_pieces(self, pieces: List<Part>, to: Joined) -> Result<Nil, Str> {
 }
 
 /// Whether nobody can tell when `expr` is worked out and shown.
-pub fn Gen.is_quiet(self, expr: Expr) -> Bool { self.ty(expr).shows_late() && self.only_reads(expr) }
+pub fn Gen.is_quiet(self, expr: Expr) -> Bool { self.shown_ty(expr).shows_late() && self.only_reads(expr) }
 
 /// Fail if a string of `parts` would be too long: before something else runs that a program
 /// can see, as making the string first would. Most strings need no check, or only the sum of a
@@ -219,7 +219,7 @@ fn Gen.place(self, at: Binding) {
 
 /// Work out `expr` and add its text, as `str(expr)` gives it, to `to`.
 fn Gen.add_shown(self, expr: Expr, to: Joined) -> Result<Nil, Str> {
-    let ty = self.ty(expr)
+    let ty = self.shown_ty(expr)
     if ty is .Str && self.has_parts(expr) {
         return self.add_parts(expr, to)
     }

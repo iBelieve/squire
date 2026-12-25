@@ -1,0 +1,109 @@
+// What is made with a hash: HMAC (RFC 2104) and HKDF (RFC 5869).
+use sha256/{Hasher, sha256}
+use sha512/{secret_sha384, sha384}
+
+/// A hash to make things with.
+pub enum Digest { Sha256, Sha384 }
+
+/// How many bytes a hash has.
+pub fn Digest.size(self) -> Int
+    ensures result == 32 || result == 48
+{
+    if self is .Sha256 { 32 } else { 48 }
+}
+
+fn Digest.block(self) -> Int
+    ensures result >= self.size()
+{
+    if self is .Sha256 { 64 } else { 128 }
+}
+
+/// The hash of `data`, which is no secret.
+pub fn Digest.of(self, data: Bytes) -> Bytes
+    ensures result.len() == self.size()
+{
+    if self is .Sha256 { sha256(data) } else { sha384(data) }
+}
+
+fn Digest.of_secret(self, data: Secret<Bytes>) -> Secret<Bytes>
+    ensures result.len() == self.size()
+{
+    if self is .Sha384 { return secret_sha384(data) }
+    let hasher = Hasher()
+    hasher.add(data)
+    hasher.finish()
+}
+
+/// HMAC: a hash of `data` that only those with `key` can make.
+pub fn Digest.hmac(self, key: Secret<Bytes>, data: Secret<Bytes>) -> Secret<Bytes>
+    ensures result.len() == self.size()
+{
+    let short = if key.len() > self.block() { self.of_secret(key) } else { key }
+    let whole = short + bytes(self.block() - short.len())
+    self.of_secret(masked(whole, 0x5c) + self.of_secret(masked(whole, 0x36) + data))
+}
+
+fn masked(data: Secret<Bytes>, mask: U8) -> Secret<Bytes>
+    ensures result.len() == data.len()
+{
+    var out = bytes(data)
+    for i in 0..data.len() { out[i] = data[i] ^ mask }
+    out
+}
+
+/// `HKDF-Extract`: a good key from something secret that is not one, such as
+/// what a curve gives. The `salt` need not be secret, and can be empty.
+pub fn Digest.extract(self, salt: Secret<Bytes>, from: Secret<Bytes>) -> Secret<Bytes>
+    ensures result.len() == self.size()
+{
+    self.hmac(key: salt, data: from)
+}
+
+/// `HKDF-Expand`: `size` bytes made from a good key, for the purpose `info`.
+/// Those for one purpose say nothing of those for another.
+pub fn Digest.expand(self, key: Secret<Bytes>, info: Bytes, size: Int) -> Secret<Bytes>
+    requires size >= 0 && size <= 255 * self.size()
+    ensures result.len() == size
+{
+    var out = secret(bytes(0))
+    var last = secret(bytes(0))
+    var count = 0
+    while out.len() < size {
+        count += 1
+        last = self.hmac(key, data: last + info + bytes([u8(count)]))
+        out.push_bytes(last)
+    }
+    out[0..size]
+}
+
+// What Python's hmac gives. crates/crypto-tests has the examples of Wycheproof.
+test "HMAC" {
+    for (size, short, long) in [
+        (3, "8d81dda6744408e991c841cfd365429354622661f36c25d6e8747b56527d172e", "a9ae00b6ce37e3c3f079b9966f22fd44e042601bbb4be882462bd4e8c49444ec873fdbdd41a3344b5e394549e3ba8422"),
+        (200, "0163658d479ec73f2b801df07141db1426aaae2c6b5e8e6d9e6789f92f5e2b4f", "b43d9b641c5b4566ffa375032128130382b21cd30639b529f1748825aa451da98dc91ad6d023bcb2c81849996cbd05a7"),
+    ] {
+        let key = secret(bytes(['k'].repeat(size)))
+        assert_eq(Digest.Sha256.hmac(key, data: secret(bytes("data"))).reveal().hex(), short)
+        assert_eq(Digest.Sha384.hmac(key, data: secret(bytes("data"))).reveal().hex(), long)
+    }
+}
+
+test "HKDF" {
+    for (digest, key, made) in [
+        (
+            Digest.Sha256,
+            "c7cda4085add6031fc14f0062a440d4d7ebec534317fb9e5a8c18c4bb946208d",
+            "50cad3bfbb616b3f9a093194a1073e8a2da5e3049c2648e8de1c144a6e33bf6d5a45296dc39e4b8e3e1dbf77943490afb8f1cb74bdb7c35f2c74307c1680434a67bc0d836c0d",
+        ),
+        (
+            Digest.Sha384,
+            "907983ec042a536c4d6d47a3971e90af90f7d907179bcc216264a66f92109d7f49e38a939fe2bde0cfc490b936904515",
+            "4875aabe29d0e26b0c44795a358772b6d7d7d629de98279f96876fed9f8f8c9a1ba9bede97a8968b5f67449dd68bcb5e89a5d0a08a94a507e8505852fe11d27c5ef74d8bd250",
+        ),
+    ] {
+        let found = digest.extract(salt: secret(bytes("salt")), from: secret(bytes("shared")))
+        assert_eq(found.reveal().hex(), key)
+        assert_eq(digest.expand(found, info: bytes("info"), size: 70).reveal().hex(), made)
+        assert_eq(digest.of(bytes("x")).len(), digest.size())
+    }
+}

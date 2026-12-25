@@ -26,6 +26,9 @@ pub enum Ty {
     /// `start..end`: a range of Ints.
     Range,
     List(Rc<Ty>),
+    /// `Secret<U32>`: an integer, a Bool or Bytes that code must not show by
+    /// how long it takes. Compiled code holds it as what it is a secret of.
+    Secret(Rc<Ty>),
     /// `Iter<T>`: items made one at a time, as code asks for them, by a
     /// function that yields them. It is used once, where it was made.
     Iter(Rc<Ty>, Eff),
@@ -222,6 +225,14 @@ impl Width {
 }
 
 impl Ty {
+    /// The type, or what it is a secret of.
+    pub fn open(&self) -> &Ty {
+        match self {
+            Ty::Secret(of) => of,
+            ty => ty,
+        }
+    }
+
     /// An integer type's width.
     pub fn width(&self) -> Option<Width> {
         match self {
@@ -432,6 +443,7 @@ impl fmt::Display for Show<'_> {
             Ty::Writer => f.write_str("Writer"),
             Ty::Started => f.write_str("Started"),
             Ty::List(item) => write!(f, "List<{}>", show(item)),
+            Ty::Secret(of) => write!(f, "Secret<{}>", show(of)),
             Ty::Iter(item, _) => write!(f, "Iter<{}>", show(item)),
             Ty::Lent(ty) => write!(f, "lent {}", show(ty)),
             Ty::Tuple(parts) => {

@@ -279,8 +279,12 @@ pub fn Gen.define(self, index: Int) -> Result<Nil, Str> {
 /// The type of a value here: concrete, as this copy of the function has it.
 pub fn Gen.concrete(self, ty: Ty) -> Ty { ty.concrete(self.context.copy.types, effs: self.context.copy.effs) }
 
-/// The type of what an expression gives, for code that only uses that.
-pub fn Gen.ty(self, expr: Expr) -> Ty { self.concrete(expr.note.ty.unwrap_or(Ty.Nil)).unlent() }
+/// The type of what an expression gives, for code that only uses that: a secret is as what it
+/// is a secret of.
+pub fn Gen.ty(self, expr: Expr) -> Ty { self.shown_ty(expr).open() }
+
+/// The type of what an expression gives as it shows, which a secret does not.
+pub fn Gen.shown_ty(self, expr: Expr) -> Ty { self.concrete(expr.note.ty.unwrap_or(Ty.Nil)).unlent() }
 
 /// The type of what an expression gives, for code that keeps or drops that: it says whether
 /// it is lent.

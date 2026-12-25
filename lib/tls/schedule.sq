@@ -1,78 +1,47 @@
-// The keys, made from what both sides know (RFC 8446, section 7), with HMAC
-// (RFC 2104) and HKDF (RFC 5869).
-use @/crypto/Cipher
+// The keys, made from what both sides know (RFC 8446, section 7), with HKDF.
 use @/wire/{number, vector}
-use sha256/sha256
-use sha512/sha384
+use crypto/Digest
 
-pub enum Digest { Sha256, Sha384 }
-
-pub fn Cipher.digest(self) -> Digest {
-    if self is .Aes256Gcm { .Sha384 } else { .Sha256 }
-}
-
-/// How many bytes a hash has.
-pub fn Digest.size(self) -> Int
-    ensures result == 32 || result == 48
-{
-    if self is .Sha256 { 32 } else { 48 }
-}
-
-fn Digest.block(self) -> Int { if self is .Sha256 { 64 } else { 128 } }
-
-pub fn Digest.of(self, data: Bytes) -> Bytes {
-    if self is .Sha256 { sha256(data) } else { sha384(data) }
-}
-
-/// HMAC: a hash of `data` that only those with `key` can make.
-pub fn Digest.hmac(self, key: Bytes, data: Bytes) -> Bytes {
-    let short = if key.len() > self.block() { self.of(key) } else { key }
-    let whole = short + bytes(self.block() - short.len())
-    self.of(masked(whole, 0x5c) + self.of(masked(whole, 0x36) + data))
-}
-
-fn masked(data: Bytes, mask: U8) -> Bytes { bytes(data.iter().map(fn(byte) { byte ^ mask }).to_list()) }
-
-/// `HKDF-Extract`: one good secret from a `secret`.
-pub fn Digest.extract(self, salt: Bytes, secret: Bytes) -> Bytes { self.hmac(key: salt, data: secret) }
-
-/// `HKDF-Expand-Label`: `size` bytes made from `secret` for the purpose
-/// `label`.
-pub fn Digest.expand(self, secret: Bytes, label: Str, context: Bytes, size: Int) -> Bytes
-    requires size >= 0 && size <= self.size()
+/// `HKDF-Expand-Label`: `size` bytes made from the secret `from` for the
+/// purpose `label`.
+pub fn expand(digest: Digest, from: Secret<Bytes>, label: Str, context: Bytes, size: Int) -> Secret<Bytes>
+    requires size >= 0 && size <= digest.size()
+    ensures result.len() == size
 {
     let info = number(size: 2, value: size) + vector(1, bytes("tls13 {label}")) + vector(1, context)
-    // The first of the parts HKDF makes is enough for all of these.
-    self.hmac(key: secret, data: info + bytes([1]))[0..size]
+    digest.expand(key: from, info, size)
 }
 
-/// `Derive-Secret`: a secret made from `secret` and all messages so far.
-pub fn Digest.derive(self, secret: Bytes, label: Str, messages: Bytes) -> Bytes {
-    self.expand(secret, label, context: self.of(messages), size: self.size())
+/// `Derive-Secret`: a secret made from another one and all messages so far.
+pub fn derive(digest: Digest, from: Secret<Bytes>, label: Str, messages: Bytes) -> Secret<Bytes> {
+    expand(digest, from, label, context: digest.of(messages), size: digest.size())
 }
 
-/// The secret after `secret`, with something new mixed in.
-pub fn Digest.next(self, secret: Bytes, fresh: Bytes) -> Bytes {
-    self.extract(salt: self.derive(secret, "derived", bytes(0)), secret: fresh)
+/// The secret after `last`, with something new mixed in.
+pub fn next(digest: Digest, last: Secret<Bytes>, fresh: Secret<Bytes>) -> Secret<Bytes> {
+    digest.extract(salt: derive(digest, last, "derived", bytes(0)), from: fresh)
 }
 
 /// The secret that a handshake starts with, made from what both sides share.
-pub fn Digest.handshake_secret(self, shared: Bytes) -> Bytes {
+pub fn handshake_secret(digest: Digest, shared: Secret<Bytes>) -> Secret<Bytes> {
     // There could be a key from an earlier session here.
-    let early = self.extract(salt: bytes(self.size()), secret: bytes(self.size()))
-    self.next(secret: early, fresh: shared)
+    let zeros = secret(bytes(digest.size()))
+    next(digest, last: digest.extract(salt: zeros, from: zeros), fresh: shared)
 }
 
-/// What the side whose traffic has `secret` ends the handshake with, to show
-/// that it saw the same `messages`.
-pub fn Digest.proof(self, secret: Bytes, messages: Bytes) -> Bytes {
-    self.hmac(key: self.expand(secret, "finished", context: bytes(0), size: self.size()), data: self.of(messages))
+/// What the side whose traffic has the secret `of` ends the handshake with, to
+/// show that it saw the same `messages`.
+pub fn proof(digest: Digest, of: Secret<Bytes>, messages: Bytes) -> Secret<Bytes>
+    ensures result.len() == digest.size()
+{
+    let key = expand(digest, from: of, label: "finished", context: bytes(0), size: digest.size())
+    digest.hmac(key, data: secret(digest.of(messages)))
 }
 
 test "secrets are those that others make" {
     // Without an earlier session the first ones are always the same: those for
     // SHA-256 are in RFC 8448 too. The others are from Python's hmac.
-    for (digest, first, second, proof) in [
+    for (digest, first, second, last) in [
         (
             Digest.Sha256,
             "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba",
@@ -86,19 +55,11 @@ test "secrets are those that others make" {
             "d5c1a4f4289cf55f6a6b1104f3454f87b885a9fba0218fb19381875fd28696e1505f03f096b1edd766c4bdb2af7e99c5",
         ),
     ] {
-        let early = digest.extract(salt: bytes(digest.size()), secret: bytes(digest.size()))
-        assert_eq(digest.derive(early, "derived", messages: bytes(0)).hex(), first)
-        let secret = digest.handshake_secret(bytes("shared"))
-        assert_eq(secret.hex(), second)
-        assert_eq(digest.proof(secret, messages: bytes("messages")).hex(), proof)
+        let zeros = secret(bytes(digest.size()))
+        let early = digest.extract(salt: zeros, from: zeros)
+        assert_eq(derive(digest, early, "derived", messages: bytes(0)).reveal().hex(), first)
+        let made = handshake_secret(digest, shared: secret(bytes("shared")))
+        assert_eq(made.reveal().hex(), second)
+        assert_eq(proof(digest, of: made, messages: bytes("messages")).reveal().hex(), last)
     }
-}
-
-test "HMAC with a key that is longer than a block" {
-    let key = bytes(['k'].repeat(200))
-    assert_eq(Digest.Sha256.hmac(key, data: bytes("data")).hex(), "0163658d479ec73f2b801df07141db1426aaae2c6b5e8e6d9e6789f92f5e2b4f")
-    assert_eq(
-        Digest.Sha384.hmac(key, data: bytes("data")).hex(),
-        "b43d9b641c5b4566ffa375032128130382b21cd30639b529f1748825aa451da98dc91ad6d023bcb2c81849996cbd05a7",
-    )
 }

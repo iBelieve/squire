@@ -75,7 +75,7 @@ pub fn Shapes.val(self, ty: Ty) -> Val {
         .Range => .Ref(self.m.rt_type("range")),
         .Writer => .Ref(self.m.rt_type("writer")),
         .Started => .Ref(self.m.rt_type("task")),
-        .Lent(inner) => self.val(inner),
+        .Lent(inner) | .Secret(inner) => self.val(inner),
         .List(_) | .Fn { .. } | .Named { .. } | .Tuple(_) => .Ref(match self.shape(ty) {
             .List { ty: made, .. } => made,
             .Fn { closure, .. } => closure,
@@ -89,7 +89,7 @@ fn Shapes.field(self, ty: Ty, is_mutable: Bool) -> Field { Field.new(ty, self.va
 
 /// The runtime's list of these, if it has one: the names of its struct and its array.
 fn runtime_list(item: Ty) -> Option<(Str, Str)> {
-    match item {
+    match item.open() {
         .Str => Some(("list_str", "arr_str")),
         .Float => Some(("list_float", "arr_float")),
         .Char => Some(("list_32", "arr_32")),

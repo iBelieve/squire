@@ -970,6 +970,34 @@ test "tests have code" {
     ]
     let known = known_types()
     let imports = [absent].repeat(17)
-    assert_eq(compiled(world_session(), file, .Tests { places: [u32(5), u32(3)], known, imports }), "compiled")
-    assert_eq(compiled(session(), ["test \"only\" {{ assert(1 < 2, \"less\") }}"], .Tests { places: [u32(0)], known, imports: [] }), "compiled")
+    assert_eq(compiled(world_session(), file, .Tests { places: [u32(5), u32(3)], known, imports, marked: false }), "compiled")
+    assert_eq(compiled(session(), ["test \"only\" {{ assert(1 < 2, \"less\") }}"], .Tests { places: [u32(0)], known, imports: [], marked: false }), "compiled")
+}
+
+/// A program that makes a secret of each kind, works with it and reveals it.
+let SECRETS = [
+    r"record Pair { left: Secret<U32>, right: (Secret<Bool>, Secret<Int>) }",
+    r"fn sums(a: Secret<U32>, b: Secret<U32>) -> Secret<U32> symmetric(a, b) { a.wrapping_add(b) & a | b ^ a << 1 }",
+    r"fn tests<T>(x: T) -> Str { str(x) }",
+    r"fn words(a: Secret<U64>, b: Secret<U64>) -> Bool symmetric(a, b) { (a.less_than(b) | a.equals(b)).reveal() }",
+    r"fn ints(a: Secret<Int>, b: Secret<Int>) -> Bool symmetric(a, b) { (a.less_than(b) & a.equals(b) ^ secret(true)).reveal() }",
+    r"let key = secret(bytes([1, 2, 3]))",
+    r"let some = secret(u32(5))",
+    r"let is_one = some.equals(5)",
+    r"var many = [secret(u8(1)), secret(2)]",
+    r"many[0] = key[1]",
+    r"for one in key { print(one.low_u8().reveal()) }",
+    r"let first = Pair { left: some, right: (is_one, secret(1)) }",
+    r"let picked = is_one.pick(yes: first, no: Pair { left: secret(1), right: (secret(false), secret(2)) })",
+    r"print(sums(some, picked.left).reveal(), picked, tests(key), is_one.equals(false).reveal(), (key + key).reveal(), many)",
+    r"print(words(secret(1), secret(2)), ints(secret(1), secret(2)), secret(300).low_u16().reveal(), secret(300).low_u32().reveal(), some.less_than(3).reveal())",
+]
+
+test "secrets have code, marked or not" {
+    assert_eq(compiled(session(), SECRETS, .Program), "compiled")
+    let known = known_types()
+    let file = SECRETS + [r#"test "only" { assert(secret(key.reveal()).len() == 3, "the same") }"#]
+    for marked in [false, true] {
+        assert_eq(compiled(session(), file, .Tests { places: [u32(file.len() - 1)], known, imports: [], marked }), "compiled")
+    }
 }

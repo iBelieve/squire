@@ -188,6 +188,10 @@ fn Writer.known_type(self, ty: Ty) {
         }
         .U8x16 => self.put(16),
         .Mask16 => self.put(17),
+        .Secret(of) => {
+            self.put(20)
+            self.known_type(of)
+        }
         .Named { name, args } => {
             self.put(13)
             self.text(name)

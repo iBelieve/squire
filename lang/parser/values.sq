@@ -1,7 +1,7 @@
 // The code of expressions: names, operators, and what makes a list, a tuple, a record or a
 // case.
 use @/gen/Gen
-use @/ops/{DROP, ELSE, I32_EQ, I32_EQZ, I32_GE_S, I32_GT_S, I32_GT_U, I32_GE_U, I32_LE_S, I32_LE_U, I32_LT_S, I32_LT_U, F64_GT, F64_LT, I64_ADD, Op, REF_EQ, UNREACHABLE}
+use @/ops/{DROP, ELSE, I32_EQ, I32_EQZ, I32_GE_S, I32_GT_S, I32_GT_U, I32_GE_U, I32_LE_S, I32_LE_U, I32_LT_S, I32_LT_U, I32_AND, I32_OR, F64_GT, F64_LT, I64_ADD, Op, REF_EQ, UNREACHABLE}
 use @/constants/literal_numbers
 use @/lists/new_array
 use @/matching/{case_fields, case_named}
@@ -499,7 +499,7 @@ fn Gen.binary(self, op: Sign, left: Expr, right: Expr, is_sure: Bool) -> Result<
 /// for a shift) `right`. The right one is always `known`, if that is a number.
 /// If it `is_sure`, it cannot fail.
 pub fn Gen.operator(self, op: Sign, ty: Ty, right: Ty, known: Option<Int>, is_sure: Bool = false) -> Result<Nil, Str> {
-    if let (.Integer(width), .Integer(by)) = (ty, right) {
+    if let (.Integer(width), .Integer(by)) = (ty.open(), right.open()) {
         // Dividing by a number that is known has a shorter way.
         if is_sure && (op is .Add | .Sub | .Mul || (known is None && op is .Div | .Rem)) {
             self.sure_math(op, width)
@@ -523,7 +523,7 @@ pub fn Gen.operator(self, op: Sign, ty: Ty, right: Ty, known: Option<Int>, is_su
             self.emit(I32_EQZ)
         }
         .Less | .LessOrEqual | .Greater | .GreaterOrEqual => return self.ordered(op, ty),
-        .Add => match ty {
+        .Add => match ty.open() {
             .Float => self.emit(.Plain(0xa0)),
             .Str => self.run("concat"),
             .Bytes => self.run("bytes_concat"),
@@ -532,7 +532,18 @@ pub fn Gen.operator(self, op: Sign, ty: Ty, right: Ty, known: Option<Int>, is_su
         },
         .Sub | .Mul | .Div if ty is .Float => self.emit(.Plain(match op { .Sub => 0xa1, .Mul => 0xa2, _ => 0xa3 })),
         .Rem if ty is .Float => self.run("fmod"),
-        .BitAnd | .BitOr | .BitXor if ty is .Mask16 => self.emit(.Vector(match op { .BitAnd => 0x4e, .BitOr => 0x50, _ => 0x51 })),
+        _ => return self.bitwise(op, ty.open()),
+    }
+    Ok(nil)
+}
+
+/// `&`, `|` or `^` on two Bools or masks.
+fn Gen.bitwise(self, op: Sign, ty: Ty) -> Result<Nil, Str> {
+    let (on_bools, on_masks) = match op { .BitAnd => (I32_AND, 0x4e), .BitOr => (I32_OR, 0x50), .BitXor => (Op.Plain(0x73), 0x51), _ => return Err(cannot_use(op, ty)) }
+    match ty {
+        // Secret ones: on others, code writes `&&`, `||` and `!=`.
+        .Bool => self.emit(on_bools),
+        .Mask16 => self.emit(.Vector(on_masks)),
         _ => return Err(cannot_use(op, ty)),
     }
     Ok(nil)

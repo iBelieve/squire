@@ -78,6 +78,9 @@ pub fn Ty.given(self) -> Ty {
 /// The type, if it is lent as a whole, without saying so.
 pub fn Ty.unlent(self) -> Ty { match self { .Lent(item) => item, _ => self } }
 
+/// The type, or what it is a secret of: compiled code holds a secret as that.
+pub fn Ty.open(self) -> Ty { match self { .Secret(of) => of, _ => self } }
+
 /// Whether something in the type is lent.
 pub fn Ty.has_lent(self) -> Bool {
     match self {

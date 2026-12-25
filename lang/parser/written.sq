@@ -116,13 +116,19 @@ fn Checker.named_type(self, name: Str, args: List<Type>) -> Result<Ty, Str> {
         takes_arguments(name, args: args.len(), wanted: 1)?
         return Ok(.List(self.written_type(args[0])?))
     }
+    if name == "Secret" {
+        takes_arguments(name, args: args.len(), wanted: 1)?
+        let of = self.written_type(args[0])?
+        self.can_be_secret(of)?
+        return Ok(.Secret(of))
+    }
     if name == "Iter" {
         takes_arguments(name, args: args.len(), wanted: 1)?
         let eff = self.written_effect(of_iter: true)
         return Ok(.Iter { item: self.written_type(args[0])?, eff })
     }
     let Some(info) = self.known.types.get(name) else {
-        return Err("unknown type {name} (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, U8x16, Mask16, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)")
+        return Err("unknown type {name} (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, U8x16, Mask16, Range, List<T>, Secret<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)")
     }
     takes_arguments(name, args: args.len(), wanted: info.generics.len())?
     let given = self.written_types(args)?

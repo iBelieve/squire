@@ -1,0 +1,323 @@
+// P-256, the curve y^2 = x^3 - 3 x + b modulo the prime
+// 2^256 - 2^224 + 2^192 + 2^96 - 1, from NIST's SP 800-186: a shared secret,
+// as SEC 1 has it.
+
+/// How many bytes a private key has, and each half of a public one.
+const KEY = 32
+
+/// How many bytes a public key has: 4, for one that is not compressed, x and y.
+const PUBLIC = 65
+
+/// The bits of a part.
+const PART = (1 << 29) - 1
+
+/// A number modulo the prime, in nine parts of 29 bits, the lowest first. They
+/// can be negative, and the top one has a few bits less. It stands for the
+/// number times 2^261, as the product of two such is quick to bring back below
+/// the prime (Montgomery's way).
+record Number {
+    a: Secret<Int>
+    b: Secret<Int>
+    c: Secret<Int>
+    d: Secret<Int>
+    e: Secret<Int>
+    f: Secret<Int>
+    g: Secret<Int>
+    h: Secret<Int>
+    i: Secret<Int>
+}
+
+// As such numbers: 2^261 (so that a product with it makes one), 1, the curve's
+// b, and x and y of the point that all public keys are multiples of.
+const TO_NUMBER = [0xc00, 0x0, 0x1fff_0000, 0x1fdf_ffff, 0x1fbf_ffff, 0x1fff_ffff, 0x1fff_ffff, 0x1fff_fffe, 0x13]
+const ONE = [0x20, 0x0, 0x0, 0x1fff_c000, 0x1fff_ffff, 0x1fff_ffff, 0x1f7f_ffff, 0x03ff_ffff, 0x0]
+const B = [0x1897_bbfb, 0x1cdf_6229, 0x0184_86c4, 0x0173_2821, 0x1dad_59e0, 0x0abf_7212, 0x1a06_d110, 0x1772_1d20, 0x0086_00c3]
+const BASE_X = [0x1522_8783, 0x0730_d418, 0x0db0_0bcf, 0x057f_11fb, 0x0a20_eb75, 0x12b7_7622, 0x0330_fdb9, 0x1af4_dd57, 0x0012_0bee]
+const BASE_Y = [0x12aa_c150, 0x1253_57ce, 0x0f22_e6ef, 0x0e39_0e86, 0x064b_1695, 0x088d_d21f, 0x02a9_7443, 0x0296_2176, 0x00ae_3fe3]
+
+fn Number.known(parts: List<Int>) -> Number
+    requires parts.len() == 9
+{
+    let part = fn(i: Int) { secret(parts[i]) }
+    Number { a: part(0), b: part(1), c: part(2), d: part(3), e: part(4), f: part(5), g: part(6), h: part(7), i: part(8) }
+}
+
+/// The number in the 32 bytes at `at`, the highest first.
+fn Number.read(data: Secret<Bytes>, at: Int) -> Number
+    requires at >= 0 && at + KEY <= data.len()
+{
+    let part = fn(from: Int, over: Int) { (data.u64_be(at + from) >> over).signed() }
+    let plain = Number {
+        a: part(24, 0) & PART,
+        b: part(21, 5) & PART,
+        c: part(17, 2) & PART,
+        d: part(14, 7) & PART,
+        e: part(10, 4) & PART,
+        f: part(6, 1) & PART,
+        g: part(3, 6) & PART,
+        h: part(0, 11) & PART,
+        i: part(0, 40) & PART,
+    }
+    plain.times(Number.known(TO_NUMBER))
+}
+
+fn Number.plus(self, other: Number) -> Number {
+    Number {
+        a: self.a.wrapping_add(other.a),
+        b: self.b.wrapping_add(other.b),
+        c: self.c.wrapping_add(other.c),
+        d: self.d.wrapping_add(other.d),
+        e: self.e.wrapping_add(other.e),
+        f: self.f.wrapping_add(other.f),
+        g: self.g.wrapping_add(other.g),
+        h: self.h.wrapping_add(other.h),
+        i: self.i.wrapping_add(other.i),
+    }.small()
+}
+
+fn Number.less(self, other: Number) -> Number {
+    Number {
+        a: self.a.wrapping_sub(other.a),
+        b: self.b.wrapping_sub(other.b),
+        c: self.c.wrapping_sub(other.c),
+        d: self.d.wrapping_sub(other.d),
+        e: self.e.wrapping_sub(other.e),
+        f: self.f.wrapping_sub(other.f),
+        g: self.g.wrapping_sub(other.g),
+        h: self.h.wrapping_sub(other.h),
+        i: self.i.wrapping_sub(other.i),
+    }.small()
+}
+
+fn Number.tripled(self) -> Number { self.plus(self).plus(self) }
+
+/// The same number, with what each part has over its bits in the next one. What
+/// the top one has over stays there.
+fn Number.carried(self) -> Number {
+    let b = self.b.wrapping_add(self.a >> 29)
+    let c = self.c.wrapping_add(b >> 29)
+    let d = self.d.wrapping_add(c >> 29)
+    let e = self.e.wrapping_add(d >> 29)
+    let f = self.f.wrapping_add(e >> 29)
+    let g = self.g.wrapping_add(f >> 29)
+    let h = self.h.wrapping_add(g >> 29)
+    let i = self.i.wrapping_add(h >> 29)
+    Number { a: self.a & PART, b: b & PART, c: c & PART, d: d & PART, e: e & PART, f: f & PART, g: g & PART, h: h & PART, i }
+}
+
+/// The same number, about as large as the prime at most: 2^256 is as much as
+/// 2^224 - 2^192 - 2^96 + 1.
+fn Number.small(self) -> Number {
+    let one = self.carried()
+    let over = one.i >> 24
+    Number {
+        a: one.a.wrapping_add(over),
+        d: one.d.wrapping_sub(over << 9),
+        g: one.g.wrapping_sub(over << 18),
+        h: one.h.wrapping_add(over << 21),
+        i: one.i & (1 << 24) - 1,
+        ..one
+    }
+}
+
+/// The product, divided by 2^261: a multiple of the prime, which is -1 in its
+/// lowest 96 bits, makes the lowest 261 bits of the product 0.
+fn Number.times(self, by: Number) -> Number {
+    let a0 = self.a; let a1 = self.b; let a2 = self.c; let a3 = self.d; let a4 = self.e; let a5 = self.f; let a6 = self.g; let a7 = self.h; let a8 = self.i
+    let b0 = by.a; let b1 = by.b; let b2 = by.c; let b3 = by.d; let b4 = by.e; let b5 = by.f; let b6 = by.g; let b7 = by.h; let b8 = by.i
+    // Each part of the product with what the ones below add to it. Of the first
+    // nine, `m` times the prime makes the 29 bits 0.
+    let t0 = a0.wrapping_mul(b0)
+    let m0 = t0 & PART
+    let t1 = a0.wrapping_mul(b1).wrapping_add(a1.wrapping_mul(b0)).wrapping_add(t0 >> 29)
+    let m1 = t1 & PART
+    let t2 = a0.wrapping_mul(b2).wrapping_add(a1.wrapping_mul(b1)).wrapping_add(a2.wrapping_mul(b0)).wrapping_add(t1 >> 29)
+    let m2 = t2 & PART
+    let t3 = a0.wrapping_mul(b3).wrapping_add(a1.wrapping_mul(b2)).wrapping_add(a2.wrapping_mul(b1)).wrapping_add(a3.wrapping_mul(b0)).wrapping_add(m0 << 9).wrapping_add(t2 >> 29)
+    let m3 = t3 & PART
+    let t4 = a0.wrapping_mul(b4).wrapping_add(a1.wrapping_mul(b3)).wrapping_add(a2.wrapping_mul(b2)).wrapping_add(a3.wrapping_mul(b1)).wrapping_add(a4.wrapping_mul(b0)).wrapping_add(m1 << 9).wrapping_add(t3 >> 29)
+    let m4 = t4 & PART
+    let t5 = a0.wrapping_mul(b5).wrapping_add(a1.wrapping_mul(b4)).wrapping_add(a2.wrapping_mul(b3)).wrapping_add(a3.wrapping_mul(b2)).wrapping_add(a4.wrapping_mul(b1)).wrapping_add(a5.wrapping_mul(b0)).wrapping_add(m2 << 9).wrapping_add(t4 >> 29)
+    let m5 = t5 & PART
+    let t6 = a0.wrapping_mul(b6).wrapping_add(a1.wrapping_mul(b5)).wrapping_add(a2.wrapping_mul(b4)).wrapping_add(a3.wrapping_mul(b3)).wrapping_add(a4.wrapping_mul(b2)).wrapping_add(a5.wrapping_mul(b1)).wrapping_add(a6.wrapping_mul(b0)).wrapping_add(m0 << 18).wrapping_add(m3 << 9).wrapping_add(t5 >> 29)
+    let m6 = t6 & PART
+    let t7 = a0.wrapping_mul(b7).wrapping_add(a1.wrapping_mul(b6)).wrapping_add(a2.wrapping_mul(b5)).wrapping_add(a3.wrapping_mul(b4)).wrapping_add(a4.wrapping_mul(b3)).wrapping_add(a5.wrapping_mul(b2)).wrapping_add(a6.wrapping_mul(b1)).wrapping_add(a7.wrapping_mul(b0)).wrapping_sub(m0 << 21).wrapping_add(m1 << 18).wrapping_add(m4 << 9).wrapping_add(t6 >> 29)
+    let m7 = t7 & PART
+    let t8 = a0.wrapping_mul(b8).wrapping_add(a1.wrapping_mul(b7)).wrapping_add(a2.wrapping_mul(b6)).wrapping_add(a3.wrapping_mul(b5)).wrapping_add(a4.wrapping_mul(b4)).wrapping_add(a5.wrapping_mul(b3)).wrapping_add(a6.wrapping_mul(b2)).wrapping_add(a7.wrapping_mul(b1)).wrapping_add(a8.wrapping_mul(b0)).wrapping_add(m0 << 24).wrapping_sub(m1 << 21).wrapping_add(m2 << 18).wrapping_add(m5 << 9).wrapping_add(t7 >> 29)
+    let m8 = t8 & PART
+    Number {
+        a: a1.wrapping_mul(b8).wrapping_add(a2.wrapping_mul(b7)).wrapping_add(a3.wrapping_mul(b6)).wrapping_add(a4.wrapping_mul(b5)).wrapping_add(a5.wrapping_mul(b4)).wrapping_add(a6.wrapping_mul(b3)).wrapping_add(a7.wrapping_mul(b2)).wrapping_add(a8.wrapping_mul(b1)).wrapping_add(t8 >> 29).wrapping_add(m1 << 24).wrapping_sub(m2 << 21).wrapping_add(m3 << 18).wrapping_add(m6 << 9),
+        b: a2.wrapping_mul(b8).wrapping_add(a3.wrapping_mul(b7)).wrapping_add(a4.wrapping_mul(b6)).wrapping_add(a5.wrapping_mul(b5)).wrapping_add(a6.wrapping_mul(b4)).wrapping_add(a7.wrapping_mul(b3)).wrapping_add(a8.wrapping_mul(b2)).wrapping_add(m2 << 24).wrapping_sub(m3 << 21).wrapping_add(m4 << 18).wrapping_add(m7 << 9),
+        c: a3.wrapping_mul(b8).wrapping_add(a4.wrapping_mul(b7)).wrapping_add(a5.wrapping_mul(b6)).wrapping_add(a6.wrapping_mul(b5)).wrapping_add(a7.wrapping_mul(b4)).wrapping_add(a8.wrapping_mul(b3)).wrapping_add(m3 << 24).wrapping_sub(m4 << 21).wrapping_add(m5 << 18).wrapping_add(m8 << 9),
+        d: a4.wrapping_mul(b8).wrapping_add(a5.wrapping_mul(b7)).wrapping_add(a6.wrapping_mul(b6)).wrapping_add(a7.wrapping_mul(b5)).wrapping_add(a8.wrapping_mul(b4)).wrapping_add(m4 << 24).wrapping_sub(m5 << 21).wrapping_add(m6 << 18),
+        e: a5.wrapping_mul(b8).wrapping_add(a6.wrapping_mul(b7)).wrapping_add(a7.wrapping_mul(b6)).wrapping_add(a8.wrapping_mul(b5)).wrapping_add(m5 << 24).wrapping_sub(m6 << 21).wrapping_add(m7 << 18),
+        f: a6.wrapping_mul(b8).wrapping_add(a7.wrapping_mul(b7)).wrapping_add(a8.wrapping_mul(b6)).wrapping_add(m6 << 24).wrapping_sub(m7 << 21).wrapping_add(m8 << 18),
+        g: a7.wrapping_mul(b8).wrapping_add(a8.wrapping_mul(b7)).wrapping_add(m7 << 24).wrapping_sub(m8 << 21),
+        h: a8.wrapping_mul(b8).wrapping_add(m8 << 24),
+        i: secret(0),
+    }.carried()
+}
+
+/// 1 divided by it: it to the power of the prime less 2.
+fn Number.inverse(self) -> Number {
+    // The bits of the power, which is no secret, in 32s: the highest first.
+    var power = Number.known(ONE)
+    for bits in [0xffff_ffff, 1, 0, 0, 0, 0xffff_ffff, 0xffff_ffff, 0xffff_fffd] {
+        for i in 0..32 {
+            power = power.times(power)
+            if bits >> (31 - i) & 1 == 1 {
+                power = power.times(self)
+            }
+        }
+    }
+    power
+}
+
+/// Its bytes, the highest first, once it is less than the prime.
+fn Number.to_bytes(self) -> Secret<Bytes>
+    ensures result.len() == KEY
+{
+    // Not times 2^261 any more, it is the prime at most.
+    let zero = secret(0)
+    let one = Number { a: secret(1), b: zero, c: zero, d: zero, e: zero, f: zero, g: zero, h: zero, i: zero }
+    let whole = self.times(one)
+    let less = Number {
+        a: whole.a.wrapping_add(1),
+        d: whole.d.wrapping_sub(1 << 9),
+        g: whole.g.wrapping_sub(1 << 18),
+        h: whole.h.wrapping_add(1 << 21),
+        i: whole.i.wrapping_sub(1 << 24),
+        ..whole
+    }.carried()
+    let left = less.i.less_than(0).pick(yes: whole, no: less)
+    let part = fn(part: Secret<Int>) { part.unsigned() }
+    var data = secret(bytes(KEY))
+    data.set_be(24, part(left.a) | part(left.b) << 29 | part(left.c) << 58)
+    data.set_be(16, part(left.c) >> 6 | part(left.d) << 23 | part(left.e) << 52)
+    data.set_be(8, part(left.e) >> 12 | part(left.f) << 17 | part(left.g) << 46)
+    data.set_be(0, part(left.g) >> 18 | part(left.h) << 11 | part(left.i) << 40)
+    data
+}
+
+/// A point of the curve: x/z and y/z. With 0 for z, it is the point at
+/// infinity, the 0 of points.
+record Point {
+    x: Number
+    y: Number
+    z: Number
+}
+
+/// The sum of two points, whichever they are, the same one also: algorithm 4 of
+/// Renes, Costello and Batina, "Complete addition formulas for prime order
+/// elliptic curves" (2016).
+fn Point.plus(self, other: Point) -> Point {
+    let b = Number.known(B)
+    let xx = self.x.times(other.x)
+    let yy = self.y.times(other.y)
+    let zz = self.z.times(other.z)
+    let xy = self.x.plus(self.y).times(other.x.plus(other.y)).less(xx.plus(yy))
+    let yz = self.y.plus(self.z).times(other.y.plus(other.z)).less(yy.plus(zz))
+    let xz = self.x.plus(self.z).times(other.x.plus(other.z)).less(xx.plus(zz))
+    let zz_3 = zz.tripled()
+    let part = xz.less(b.times(zz)).tripled()
+    let low = yy.less(part)
+    let high = yy.plus(part)
+    let left = b.times(xz).less(zz_3).less(xx).tripled()
+    let right = xx.tripled().less(zz_3)
+    Point {
+        x: xy.times(high).less(yz.times(left)),
+        y: high.times(low).plus(right.times(left)),
+        z: yz.times(low).plus(xy.times(right)),
+    }
+}
+
+/// The point added to itself as often as `times` says.
+fn Point.multiple(self, times: Secret<Bytes>) -> Point
+    requires times.len() == KEY
+{
+    // Its first 16 multiples, for 4 bits at a time.
+    let zero = self.x.less(self.x)
+    let nothing = Point { x: zero, y: Number.known(ONE), z: zero }
+    var multiples = [nothing]
+    for i in 0..15 {
+        multiples.push(multiples[i].plus(self))
+    }
+    var sum = nothing
+    for i in 0..2 * KEY {
+        for _ in 0..4 {
+            sum = sum.plus(sum)
+        }
+        let both = times[i / 2]
+        let bits = if i % 2 == 0 { both >> 4 } else { both & 15 }
+        // All are read, so that which one it takes does not show.
+        var next = nothing
+        for (k, one) in multiples.iter().enumerate() {
+            next = bits.equals(u8(k)).pick(yes: one, no: next)
+        }
+        sum = sum.plus(next)
+    }
+    sum
+}
+
+/// The point of the public key `data`, if it is one of the curve.
+fn Point.read(data: Bytes) -> Option<Point> {
+    if data.len() != PUBLIC || data[0] != 4 {
+        return None
+    }
+    let known = secret(data)
+    let x = Number.read(known, 1)
+    let y = Number.read(known, 1 + KEY)
+    // Both are less than the prime if they are the same again.
+    let same = x.to_bytes() + y.to_bytes()
+    let right = x.times(x).times(x).less(x.tripled()).plus(Number.known(B))
+    if same.reveal() != data[1..PUBLIC] || y.times(y).to_bytes().reveal() != right.to_bytes().reveal() {
+        return None
+    }
+    Some(Point { x, y, z: Number.known(ONE) })
+}
+
+/// How many points there are, the highest 32 bits first. A private key is less.
+const COUNT = [0xffff_ffff, 0, 0xffff_ffff, 0xffff_ffff, 0xbce6_faad, 0xa717_9e84, 0xf3b9_cac2, 0xfc63_2551]
+
+/// Whether `private` is one: not 0, and less than `COUNT`.
+fn is_key(private: Secret<Bytes>) -> Bool
+    requires private.len() == KEY
+{
+    var bits: Secret<U32> = secret(0)
+    // What is left of it less `COUNT`, so far: -1 if there is less than that.
+    var over = secret(0)
+    for i in 0..8 {
+        let word = private.u32_be(28 - 4 * i)
+        bits |= word
+        over = int(word).wrapping_sub(COUNT[7 - i]).wrapping_add(over) >> 32
+    }
+    (!bits.equals(0) & over.less_than(0)).reveal()
+}
+
+/// What the holder of `private` makes of a point. None if that is no key.
+fn with_key(point: Point, private: Secret<Bytes>) -> Option<Point>
+    requires private.len() == KEY
+{
+    if is_key(private) { Some(point.multiple(private)) } else { None }
+}
+
+/// The public key of the private key `private`, 32 random bytes: 65 bytes. None
+/// if they are no key, which a few of all 32 bytes are not.
+pub fn p256_public_key(private: Secret<Bytes>) -> Option<Bytes>
+    requires private.len() == KEY
+{
+    let base = Point { x: Number.known(BASE_X), y: Number.known(BASE_Y), z: Number.known(ONE) }
+    let point = with_key(base, private)?
+    let part = point.z.inverse()
+    let both = point.x.times(part).to_bytes() + point.y.times(part).to_bytes()
+    Some(bytes([4]) + both.reveal())
+}
+
+/// The secret that the holder of `private` shares with that of the key
+/// `public`. None if one of the two is no key.
+pub fn p256_shared(private: Secret<Bytes>, public: Bytes) -> Option<Secret<Bytes>>
+    requires private.len() == KEY
+{
+    let point = with_key(Point.read(public)?, private)?
+    Some(point.x.times(point.z.inverse()).to_bytes())
+}

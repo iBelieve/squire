@@ -475,7 +475,7 @@ fn Compiler.widened(self, call: IterCall) -> Option<(Binding, Source)> {
         }
     }
     let of = self.walked_by(call)?
-    let item = match of { .Bytes => Width.U8, .List(.Integer(width)) => width, _ => return None }
+    let item = match of { .Bytes => Width.U8, .List(one) => match one.open() { .Integer(width) => width, _ => return None }, _ => return None }
     Some((call.args.first()?, Source { of, item, to: None }))
 }
 

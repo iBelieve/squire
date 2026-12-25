@@ -48,8 +48,10 @@ pub enum Making {
     /// A program, which exports `run`.
     Program,
     /// The tests at these places among its statements, in an order of their own, and its
-    /// world's imports, which they cannot call.
-    Tests { places: List<U32>, known: WorldTypes, imports: List<WorldAbsent> },
+    /// world's imports, which they cannot call. If `marked`, every number, Bool and byte that
+    /// `secret(x)` makes a secret goes through an import, and every one that `reveal()` gives
+    /// through another.
+    Tests { places: List<U32>, known: WorldTypes, imports: List<WorldAbsent>, marked: Bool },
     /// A file of a world.
     World(Boundary),
 }
@@ -124,7 +126,7 @@ pub fn Kept.module(self, checker: Checker, known: Given) -> Result<Bytes, Str> {
     let stmts = parts[parts.len() - 1].code
     let made = match known.making {
         .Program => c.program(stmts),
-        .Tests { places, known: types, imports } => c.tests(stmts, places, types.absent(imports)),
+        .Tests { places, known: types, imports, marked } => c.tests(stmts, places, types.absent(imports), marked),
         .World(boundary) => c.world(stmts, boundary),
     }
     mark(parts, proofs, is_right: false)

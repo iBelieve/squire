@@ -190,7 +190,9 @@ fn Gen.change_place(self, ty: Ty, args: List<Expr>) -> Result<Nil, Str> {
 
 /// A call of the built-in `name`, or of the method, whose object is the first argument.
 pub fn Gen.builtin(self, expr: Expr, name: Str, args: List<Expr>) -> Result<Nil, Str> {
-    let types = args.iter().map(fn(arg) { self.ty(arg) }).to_list()
+    // What shows its arguments must not show a secret.
+    let shows = name is "print" | "str"
+    let types = args.iter().map(fn(arg) { if shows { self.shown_ty(arg) } else { self.ty(arg) } }).to_list()
     if name == "push_str" && self.push_text(content: args[0], text: args[1])? {
         self.emit(.I32(0))
         return self.site(expr, NOTHING_PASSED)

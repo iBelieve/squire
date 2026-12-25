@@ -188,6 +188,11 @@ pub(crate) fn proofs(checker: &Checker, blocks: &[Block], roots: &[Rc<str>], whi
 /// Nothing stands in for an import of the file's world, so calling it fails
 /// the test, but a top-level `let` that needs one (a driver's device) only
 /// stays unset: see [`crate::testing`].
+///
+/// If `making` says that it is `marked`, every number, Bool and byte that
+/// `secret(x)` makes a secret goes through the import [`MARKS`]`.hide`, an
+/// `(i64) -> i64`, and every one that `reveal()` gives through `show`. They are
+/// to give what they get, but can note that it is a secret, or none any more.
 pub(crate) fn test_module(checker: &Checker, blocks: &[Block], making: Making) -> Result<Vec<u8>, String> {
     let all: Vec<&Block> = blocks.iter().collect();
     Proved::new(checker, &all, None).compile(checker, &all, making)
@@ -252,6 +257,9 @@ impl Proved {
         })
     }
 }
+
+/// The module of the imports of a marked [`test_module`].
+pub const MARKS: &str = "squire:secrets/marks";
 
 /// The names a top-level `let` or `var` defines. `_` is none: no code can
 /// read it, and each may have a type of its own.

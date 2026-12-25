@@ -15,6 +15,7 @@ use @/gen/{For, Gen}
 use @/notes/Note
 use @/ops/{Op, Val, function_code}
 use @/scope/own_name
+use @/secret_code/Marks
 use @/shapes/Shapes
 use @/tree/Function
 use @/types/{Scheme, Ty}
@@ -56,6 +57,8 @@ pub class Compiler {
     /// In a test, a global: whether the error under way is one that a `let` may stay unset
     /// for, as it calls an import that is not there, or reads a global unset for that.
     var missing: Option<Int>,
+    /// In tests that a tool watches the time of, what a secret goes through.
+    var marks: Option<Marks>,
     /// There, for each top-level variable, a global: whether it is unset for that.
     var unset: Map<Str, Int>,
     /// The function that calls each import of the world, by its number in the preamble.
@@ -97,6 +100,7 @@ pub fn Compiler.new(checker: Checker, m: Builder, defs: Defs, covered: Option<Se
         built: Map(),
         consts: Map(),
         missing: None,
+        marks: None,
         unset: Map(),
         host_imports: [],
         tables: Map(),

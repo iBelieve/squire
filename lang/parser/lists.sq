@@ -20,7 +20,7 @@ pub fn new_array(ty: Int) -> Op { .Array { code: 7, ty } }
 /// Push the item of a list of `item`s at the array and index on the stack. Small integers
 /// take only their own size there.
 pub fn Gen.array_get(self, array: Int, item: Ty) {
-    let .Integer(width) = item else { return self.emit(.Array { code: 0x0b, ty: array }) }
+    let .Integer(width) = item.open() else { return self.emit(.Array { code: 0x0b, ty: array }) }
     let code = match width.bits() { 8 | 16 => if width.signed() { 0x0c } else { 0x0d }, _ => 0x0b }
     self.emit(.Array { code, ty: array })
     if width.bits() < 64 {
@@ -36,7 +36,7 @@ pub fn Gen.array_set(self, array: Int, item: Ty) {
 
 /// The `item` on the stack, as a list's array takes it.
 pub fn Gen.stored(self, item: Ty) {
-    if let .Integer(width) = item {
+    if let .Integer(width) = item.open() {
         if width.bits() < 64 {
             self.wrap()
         }
@@ -184,7 +184,7 @@ pub fn Compiler.own_items(self, ty: Ty) -> Result<Option<Int>, Str> {
 
 /// Push an empty list, Bytes, Map or Set.
 pub fn Gen.empty(self, ty: Ty) -> Result<Nil, Str> {
-    if ty is .Bytes {
+    if ty.open() is .Bytes {
         self.emit(.I32(0))
         self.run("buf_new")
         return Ok(nil)
