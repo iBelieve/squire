@@ -71,5 +71,9 @@ test "functions with comptime value parameters" {
         ("fn h(a: Int, b: Int) -> Int {{ a - b }}\nfn f(comptime a: Int, comptime b: Int) -> Int {{ h(a, b) }}\nprint(f(a: 3, b: 1))", "h: fn(Int, Int) -> Int; f: fn(Int, Int) -> Int"),
         ("fn g() -> Int {{\n    var t = 0\n    comptime for _ in 0..0 {{ t += 1 }}\n    t\n}}\nprint(g())", "g: fn() -> Int"),
         ("fn outer(k: Int) -> Int {{\n    fn inner(comptime n: Int) -> Int {{ n * 2 }}\n    inner(k)\n}}\nprint(outer(1))", "2:5: n is comptime, and only a function at the top level takes a comptime parameter"),
+        // Worked out in the numbers' types: what the type cannot hold is not known.
+        ("fn f(comptime n: U8) -> U8 {{ n }}\nprint(f(u8(200) + 100), f(200 + 100 - 150))", "2:7: n is comptime, so each call of f gives it a value known as the program is built: a literal, a const, or a sum of those"),
+        ("fn f(comptime n: Int) -> Int {{ n }}\nprint(f(int(u8(300))))", "2:7: n is comptime, so each call of f gives it a value known as the program is built: a literal, a const, or a sum of those"),
+        ("const M: U8 = 0xf0\nfn f(comptime n: U8) -> U8 {{ n }}\nprint(f(M >> 4), f(u8(0xff) << 4))", "M: U8; f: fn(U8) -> U8"),
     ])
 }
