@@ -1,0 +1,99 @@
+// Tests of unboxing.sq.
+use @/compiler/Places
+use @/defs/Defs
+use @/checker/Checker
+use @/gen/For
+use @/ops/{I32_ADD, REF_EQ}
+use @/stays_test/{GIVES, OPTION, PAIR, SOME, TAKES, with_wholes}
+use @/types/INT
+use @/ops/ELSE
+
+/// The code of a function of an Int that does the same as `ops`, with a local of each of the
+/// types `locals`, and its locals after them.
+fn unboxed(ops: List<Op>, locals: List<Val>, gives: Bool = false) -> (List<Op>, List<Val>) {
+    let m = with_wholes()
+    let c = Compiler.new(Checker.new(), m, Defs.new([]), covered: None, Places { count: 0 })
+    let gen = Gen.new(c, "f", For { types: [INT], effs: [] }, [.I64], ret: INT)
+    gen.code = list(ops)
+    gen.locals = [Val.I64] + locals
+    gen.unbox(if gives { m.wholes.get(OPTION) } else { None })
+    (gen.code, gen.locals.iter().skip(1 + locals.len()).to_list())
+}
+
+let PAIRS: List<Op> = [.I64(7), .LocalGet(0), .New(PAIR), .LocalSet(1)]
+
+test "a pair's parts have locals of their own" {
+    let read = fn(field: Int) -> List<Op> { [.LocalGet(1), .Get { ty: PAIR, field }] }
+    assert_eq(unboxed(PAIRS + read(1), [.Ref(PAIR)]), ([.LocalGet(0), .LocalSet(2), .LocalGet(2)], [.I64]))
+    assert_eq(unboxed(PAIRS + read(1) + read(0), [.Ref(PAIR)]).0, [.I64(7), .LocalGet(0), .LocalSet(3), .LocalSet(2), .LocalGet(3), .LocalGet(2)])
+    // What is taken out of the local leaves zeros there.
+    let taken: List<Op> = [.LocalGet(1), .Null(PAIR), .LocalSet(1), .Get { ty: PAIR, field: 0 }]
+    assert_eq(unboxed(PAIRS + taken, [.Ref(PAIR)]).0, [.I64(7), .LocalSet(2), .LocalGet(2), .I64(0), .LocalSet(2)])
+    let kept = PAIRS + [.LocalGet(1), .Call(TAKES)]
+    assert_eq(unboxed(kept, [.Ref(PAIR)]), (kept, []))
+}
+
+test "what only a struct that goes needs is not made" {
+    // The runtime's struct 9 has no fields here.
+    let unread: List<Op> = [.LocalGet(0), .Get { ty: PAIR, field: 1 }, .LocalGet(0), .LocalGet(0), .New(PAIR), .New(PAIR), DROP]
+    assert_eq(unboxed(unread, []).0, [])
+    assert_eq(unboxed([.LocalGet(0), .Call(1), .I64(1), .New(PAIR), DROP], []).0, [.LocalGet(0), .Call(1), DROP])
+}
+
+test "the values on the stack are put in order" {
+    let made: List<Op> = [.LocalGet(0), .I64(1), .Plain(0x7c), .LocalGet(0), .I64(2), .Plain(0x7c), .New(PAIR)]
+    let get = fn(field: Int) { unboxed(made + [.Get { ty: PAIR, field }], []) }
+    let (first, second) = (made[0..3], made[3..6])
+    assert_eq(get(0), (first + second + [DROP], []))
+    assert_eq(get(1), (first + second + [.LocalSet(1), DROP, .LocalGet(1)], [.I64]))
+}
+
+test "a call leaves an Option as its parts" {
+    let called: List<Op> = [.LocalGet(0), .Call(GIVES), .LocalSet(1), .LocalGet(1)]
+    let holds: List<Op> = [.Cast(SOME), .Get { ty: SOME, field: 1 }]
+    assert_eq(unboxed(called + holds, [.Ref(OPTION)]).0, [.LocalGet(0), .Call(GIVES), .LocalSet(2), DROP, .LocalGet(2), .LocalSet(3), .LocalGet(3)])
+    assert_eq(unboxed(called + [.Get { ty: OPTION, field: 0 }], [.Ref(OPTION)]).0, [.LocalGet(0), .Call(GIVES), DROP, .LocalSet(2), .LocalGet(2)])
+    // Used as a whole, a helper makes it one.
+    assert_eq(unboxed(called + [.LocalGet(1), REF_EQ], [.Ref(OPTION)]).0.slice(start: 0, end: 4), [.LocalGet(0), .Call(GIVES), .Call(4), .LocalSet(1)])
+}
+
+test "a function gives an Option as its parts" {
+    let gives = fn(ops: List<Op>) { unboxed(ops, [], gives: true) }
+    let some: List<Op> = [.I32(1), .LocalGet(0), .New(SOME)]
+    assert_eq(gives(some), ([.I32(1), .LocalGet(0)], []))
+    assert_eq(gives([Op.I32(1), .If(None)] + some + [RETURN, END, .Null(OPTION)]).0, [.I32(1), .If(None), .I32(1), .LocalGet(0), RETURN, END, .Null(OPTION), .Call(4)])
+    assert_eq(gives([.Block(None), .Null(OPTION), .Br(1), END, UNREACHABLE]).0, [.Block(None), .Null(OPTION), .Call(4), RETURN, END, UNREACHABLE])
+    // One that is a struct already is taken apart.
+    assert_eq(gives([.GlobalGet(90)]).0, [.GlobalGet(90), .Call(4)])
+}
+
+test "a block's result comes out in locals" {
+    let either: List<Op> = [.I32(1), .If(Some(.Ref(OPTION))), .I32(1), .LocalGet(0), .New(SOME), ELSE, .GlobalGet(90), END, .Get { ty: OPTION, field: 0 }]
+    assert_eq(unboxed(either, []), ([.I32(1), .If(None), .I32(1), .LocalSet(1), ELSE, .GlobalGet(90), .Get { ty: OPTION, field: 0 }, .LocalSet(1), END, .LocalGet(1)], [.I32]))
+    let leaves: List<Op> = [Op.Block(Some(.Ref(PAIR))), .I32(1), .If(None)] + PAIRS + [.LocalGet(1), .Br(1), END, .GlobalGet(90), END, .Get { ty: PAIR, field: 1 }]
+    let after = unboxed(leaves, [.Ref(PAIR)]).0
+    assert_eq(after.slice(start: 0, end: 8), [.Block(None), .I32(1), .If(None), .LocalGet(0), .LocalSet(3), .LocalGet(3), .LocalSet(2), .Br(1)])
+    assert_eq(after.slice(start: 8, end: after.len()), [END, .GlobalGet(90), .LocalSet(4), .LocalGet(4), .Get { ty: PAIR, field: 1 }, .LocalSet(2), END, .LocalGet(2)])
+}
+
+test "a constant case is taken apart as code is made" {
+    let m = with_wholes()
+    m.constants[90] = (OPTION, [Op.I32(0)])
+    let c = Compiler.new(Checker.new(), m, Defs.new([]), covered: None, Places { count: 0 })
+    let gen = Gen.new(c, "f", For { types: [INT], effs: [] }, [.I64], ret: INT)
+    gen.code = [.GlobalGet(90)]
+    gen.unbox(m.wholes.get(OPTION))
+    assert_eq(gen.code, [.I32(0), .I64(0)])
+    assert_eq((c.whole_call(TAKES), c.whole_call(GIVES)), ([.Call(TAKES)], [.Call(GIVES), .Call(4)]))
+}
+
+test "locals that no code uses are left out" {
+    let c = Compiler.new(Checker.new(), with_wholes(), Defs.new([]), covered: None, Places { count: 0 })
+    let gen = Gen.new(c, "f", For { types: [INT], effs: [] }, [.I64], ret: INT)
+    gen.locals = [.I64, .I32, .F64, .V128]
+    gen.local_names = Map.from([(0, "a"), (1, "b"), (3, "c")].iter())
+    gen.code = [.LocalGet(3), .LocalTee(3), .LocalSet(2), .I32(1), .I32(2), I32_ADD]
+    gen.drop_unused_locals()
+    assert_eq((gen.code, gen.locals), ([.LocalGet(1), .LocalTee(1), .LocalSet(2), .I32(1), .I32(2), I32_ADD], [.I64, .V128, .F64]))
+    assert_eq(gen.local_names.iter().to_list(), [(0, "a"), (1, "c")])
+}

@@ -1,0 +1,80 @@
+// Options, Results and tuples that functions give, which compiled code has as parts: kept,
+// read at once, and wanted as whole values.
+fn half(n: Int) -> Option<Int> { if n % 2 == 0 { Some(n / 2) } else { None } }
+fn digit(c: Char) -> Result<Int, Str> { if c >= '0' && c <= '9' { Ok(int(c) - int('0')) } else { Err("{c} is no digit") } }
+fn number(text: Str) -> Result<Int, Str> {
+    var n = 0
+    for c in text.chars() {
+        n = n * 10 + digit(c)?
+    }
+    Ok(n)
+}
+fn ends(xs: List<Int>) -> (Int, Int) { (xs[0], xs[xs.len() - 1]) }
+fn checked(n: Int) -> Result<Nil, Str> { if n > 3 { Err("{n} is too many") } else { Ok(nil) } }
+fn both(n: Int) -> Result<Option<Int>, Str> { if n < 0 { Err("below 0") } else { Ok(half(n)) } }
+fn yes(n: Int) -> Option<Bool> { if n == 0 { None } else { Some(n > 1) } }
+print("{half(4)} {half(3)} {number("120")} {number("1x")} {ends([4, 5, 6])}")
+print("{checked(1)} {checked(4)} {both(-1)} {both(3)} {both(8)} {yes(0)} {yes(1)} {yes(2)}")
+let (first, last) = ends([7, 8])
+let kept = [half(first), half(last), Some(first)]
+print("{first} {last} {kept} {half(first) == None} {half(8) == Some(4)}")
+match (half(6), number("12")) {
+    (Some(h), Ok(n)) => print(h + n),
+    _ => print("no"),
+}
+// From different places, in a loop, and from what holds it.
+fn pick(kept: List<Option<Int>>, i: Int) -> Option<Int> {
+    if i == 1 { return kept[i] }
+    if i == 2 { half(i * 10) } else { kept[0] }
+}
+print("{pick(kept, 0)} {pick(kept, 1)} {pick(kept, 2)}")
+fn longest(words: List<Str>) -> Option<(Str, Int)> {
+    var best: Option<(Str, Int)> = None
+    for word in words {
+        match best {
+            Some((_, n)) if n >= word.byte_len() => {}
+            _ => { best = Some((word, word.byte_len())) }
+        }
+    }
+    best
+}
+print("{longest([])} {longest(["a", "abc", "de"])}")
+// A function as a value gives them whole.
+let halves = [half, fn(n) { Some(n + 1) }]
+print("{halves.iter().map(fn(f) { f(6) }).to_list()} {[1, 2].iter().map(half).to_list()}")
+record Step { at: Int, by: Float, name: Str, seen: Option<Int>, small: U8, on: Bool }
+fn steps(n: Int) -> Str {
+    var step = Step { at: 0, by: 0.5, name: "start", seen: None, small: u8(250), on: false }
+    for i in 0..n {
+        let before = step
+        step = Step { at: before.at + i, by: before.by * 2.0, seen: half(before.at), on: !before.on, ..before }
+    }
+    "{step.at} {step.by} {step.name} {step.seen} {step.small} {step.on}"
+}
+print("{steps(0)}; {steps(5)}")
+---
+// The same across a wait: what is kept has its parts back after it.
+fn later(n: Int) -> Option<Int> {
+    await yield_now()
+    if n > 1 { Some(n) } else { None }
+}
+fn pair(n: Int) -> (Int, Str) { (n, "n{n}") }
+fn work(n: Int) -> Str {
+    let (number, name) = pair(n)
+    let kept = pair(n + 1)
+    var best: Option<Int> = None
+    for i in 0..3 {
+        let found = await later(i * n)
+        if let Some(x) = found {
+            best = Some(x + kept.0)
+        }
+        await yield_now()
+    }
+    "{number} {name} {kept.1} {best} {await later(n)}"
+}
+print("{await at_once([fn() { await work(1) }, fn() { await work(2) }])}")
+---
+// What is matched fails as it did.
+fn first(xs: List<Int>) -> Option<Int> { if xs.len() > 0 { Some(xs[0]) } else { None } }
+print(first([3]).unwrap_or(0))
+print(first([]).expect("it has one"))

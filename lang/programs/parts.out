@@ -1,0 +1,13 @@
+Some(2) None Ok(120) Err("x is no digit") (4, 6)
+Ok(nil) Err("4 is too many") Err("below 0") Ok(None) Ok(Some(4)) None Some(false) Some(true)
+7 8 [None, Some(4), Some(7)] true true
+15
+None Some(4) Some(10)
+None Some(("abc", 3))
+[Some(3), Some(7)] [None, Some(1)]
+0 0.5 start None 250 false; 10 16.0 start Some(3) 250 true
+---
+["1 n1 n2 Some(4) None", "2 n2 n3 Some(7) Some(2)"]
+---
+3
+error: assert: it has one

@@ -10,6 +10,7 @@ use @/known/Held
 use @/ops/{ANY, Op, Val}
 use @/structs/{Field, Layout}
 use @/types/Ty
+use @/whole/Whole
 
 /// How a type is laid out.
 pub enum Shape {
@@ -194,6 +195,26 @@ fn Shapes.list_shape(self, ty: Ty, item: Ty) -> Shape {
     .List { ty: made, array }
 }
 
+/// Code may keep the parts of a `ty` instead, if these are what they are.
+fn Shapes.whole(self, ty: Int, parts: Option<Whole>) {
+    if let Some(whole) = parts {
+        self.m.wholes[ty] = whole
+    }
+}
+
+/// How a function that gives a `ty` gives it as its parts, if it does: an enum that holds
+/// something, such as an Option, or a tuple, unless there are many. Those are mostly made to
+/// be returned and are looked into at once.
+pub fn Shapes.in_parts(self, ty: Ty) -> Option<Whole> {
+    let made = match self.shape_of(ty.open().unlent())? {
+        .Enum { base, .. } => base,
+        .Record { ty: made, .. } if ty.open().unlent() is .Tuple(_) => made,
+        _ => return None,
+    }
+    let whole = self.m.wholes.get(made)?
+    if whole.is_small() && whole.parts.len() > 1 { Some(whole) } else { None }
+}
+
 fn Shapes.record_shape(self, ty: Ty, fields: List<(Str, Ty)>, vars: List<Str>, name: Option<Str>) -> Shape {
     let index = self.m.reserve_type()
     if let Some(shown) = name {
@@ -204,6 +225,7 @@ fn Shapes.record_shape(self, ty: Ty, fields: List<(Str, Ty)>, vars: List<Str>, n
     // A class's `var` fields change.
     let kept = fields.iter().map(fn(field) { self.field(field.1, vars.contains(field.0)) }).to_list()
     self.m.define_struct(index, Layout.new(kept, fixed: 0), is_final: true, of: None)
+    self.whole(index, Whole.plain(index, None, kept.iter().map(fn(field) { field.val }).to_list()))
     made
 }
 
@@ -230,6 +252,15 @@ fn Shapes.enum_shape(self, of: Ty, cases: List<(Str, Held)>) -> Shape {
         let fields = [tag] + holds.types().iter().map(fn(held) { self.field(held, false) }).to_list()
         self.m.define_struct(ty, Layout.new(fields, fixed: 1), is_final: true, of: Some(base))
     }
+    let held = made.iter().map(fn(case) { (case.ty, case.holds.types().iter().map(fn(ty) { self.val(ty) }).to_list(), case.holds is .One(.Nil)) }).to_list()
+    if let Some(whole) = Whole.of_enum(base, held) {
+        self.m.wholes[base] = whole
+        for case in whole.cases {
+            if case.ty != base {
+                self.m.wholes[case.ty] = Whole { base, of: None, parts: whole.parts, at: case.at, cases: whole.cases }
+            }
+        }
+    }
     .Enum { base, cases: made }
 }
 
@@ -242,7 +273,9 @@ fn Shapes.fn_shape(self, ty: Ty, params: List<Ty>, ret: Ty) -> Shape {
     self.m.name_type(closure, ty.shown(), ["code"])
     self.m.name_type(func, "{ty.shown()}.code", [])
     self.types[ty] = .Fn { closure, func }
-    self.m.define_plain_struct(closure, self.closure_fields(func), is_final: false, of: None)
+    let kept = self.closure_fields(func)
+    self.m.define_plain_struct(closure, kept, is_final: false, of: None)
+    self.whole(closure, Whole.plain(closure, None, kept.iter().map(fn(field) { field.val }).to_list()))
     let vals = [Val.Ref(closure)] + params.iter().map(fn(param) { self.val(param) }).to_list()
     self.m.define_func_type(func, params: vals, results: [self.val(ret)])
     .Fn { closure, func }
@@ -283,6 +316,7 @@ pub fn Shapes.env_type(self, closure: Int, func: Int, captures: List<Val>) -> In
     }
     let fields = self.closure_fields(func) + captures.iter().map(fn(val) { Field.plain(val, false) }).to_list()
     let index = self.m.plain_struct(fields, is_final: true, of: Some(closure))
+    self.whole(index, Whole.plain(index, Some(closure), fields.iter().map(fn(field) { field.val }).to_list()))
     self.m.name_type(index, "env.{self.envs.len() + 1}", ["code"])
     self.env_fields[index] = list(captures)
     self.envs[key] = index
