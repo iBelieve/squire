@@ -15,7 +15,7 @@
 // The protocol is in session.sq and what that uses, which neither waits nor knows
 // the network. Here are the tasks around it, for each connection: one receives, one
 // sends, and one runs each shell (shells.sq). They share a `Session`.
-use optional squire:random/Entropy
+use squire:random/Entropy
 use squire:clock/{Clock, Timer}
 use squire:net/Listen
 use @/crypto/Crypto
@@ -42,9 +42,6 @@ const RETRY_TIME = u64(SECOND)
 
 /// The most bytes to take from the network at a time.
 const MAX_RECEIVE = u32(16 * 1024)
-
-/// The most bytes that a call for random ones gives.
-const MAX_RANDOM = 4096
 
 /// The connections. Two tasks use each at once.
 let connections: Places<Accepted> = Places.new()
@@ -97,10 +94,7 @@ fn take_connections(port: Listener, config: Config) -> Str {
 
 fn now() -> Int { int(Clock.now()) }
 
-fn random(count: Int) -> Result<Bytes, Str> {
-    if !available Entropy { return Err(Entropy.why_missing().message()) }
-    Entropy.read(u32(count))
-}
+fn random(count: Int) -> Result<Bytes, Str> { Entropy.read(u32(count)) }
 
 /// Serve the client in `place`, until either side is done.
 fn serve_client(place: Int, config: Config) {
