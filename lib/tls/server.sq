@@ -1,0 +1,209 @@
+// The server's side of TLS, as far as the tests here and of those who use this
+// library need it. It believes what it is sent, and its certificate is made up
+// (`Draft` of lib/x509), so it is no server to use.
+use @/crypto/{Cipher, Crypto, Group}
+use @/hello/{ASKS_AGAIN, SERVER_HELLO, message}
+use @/records/{ALERT, DATA, HANDSHAKE, HEADER, Keys, plain_record}
+use @/session/{CERTIFICATE, CERTIFICATE_PROOF, CERTIFICATE_REQUEST, EXTENSIONS, FINISHED, HASH_OF_FIRST, KEY_UPDATE}
+use @/toy/toy_crypto
+use @/wire/{Reader, extension, extensions_in, number, vector}
+use dns/Host
+use x509/{Draft, toy_key, toy_signature}
+
+const PRIVATE = bytes([9].repeat(32))
+
+pub class Server {
+    cipher: Cipher,
+    crypto: Crypto,
+    /// Its certificates, in DER, the first of them for `holder`.
+    var certificates: List<Bytes>,
+    var holder: Str,
+    /// The only group it takes.
+    var group: Group,
+    /// Whether it asks the client for a certificate.
+    var asks: Bool,
+    /// All handshake messages so far.
+    var messages: Bytes,
+    var secret: Bytes,
+    /// The keys for what it sends, and for what it gets.
+    var ours: Option<Keys>,
+    var theirs: Option<Keys>,
+    /// Those for what it gets after the client's Finished.
+    var later: Option<Keys>,
+    /// The kinds of the messages that the client sent.
+    var seen: List<Int>,
+    var incoming: Bytes,
+}
+
+/// One for `host`, a name or an address, with a certificate that `toy_trust` believes.
+pub fn Server.new(host: Str, cipher: Cipher = .ChaCha20Poly1305) -> Server {
+    let named = Host.parse(host).ok().unwrap_or(Host.Name(host))
+    Server {
+        cipher, crypto: toy_crypto(),
+        certificates: [Draft.server(named, "root").to_der()], holder: host,
+        group: .X25519, asks: false, messages: bytes(0), secret: bytes(0),
+        ours: None, theirs: None, later: None, seen: [], incoming: bytes(0),
+    }
+}
+
+/// Take what the client sent, and give what there is to answer: the messages
+/// of the handshake, and `echo: ` before any data. None once the client ends
+/// TLS.
+pub fn Server.answer(self, sent: Bytes) -> Option<Bytes> {
+    self.incoming.push_bytes(sent)
+    var out = bytes(0)
+    while let Some((kind, data)) = self.next_record() {
+        match kind {
+            HANDSHAKE if self.ours is None => out.push_bytes(self.welcome(data)),
+            HANDSHAKE => self.take_message(data),
+            DATA => out.push_bytes(self.seal(DATA, bytes("echo: ") + data)),
+            ALERT => return None,
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+/// What the next whole record that came holds.
+pub fn Server.next_record(self) -> Option<(Int, Bytes)> {
+    let reader = Reader(self.incoming)
+    let header = reader.take(HEADER)?
+    let contents = reader.take(int(header.u16_be(3)))?
+    self.incoming = self.incoming[HEADER + contents.len()..self.incoming.len()]
+    let kind = int(header[0])
+    match self.theirs {
+        Some(keys) if kind == DATA => keys.open(self.crypto, header, sealed: contents).ok(),
+        _ => Some((kind, contents)),
+    }
+}
+
+/// Protect `data` as the server's next record.
+pub fn Server.seal(self, kind: Int, data: Bytes) -> Bytes
+    requires kind > 0 && kind < 256 && data.len() <= 16384
+{
+    match self.ours {
+        Some(keys) => keys.seal(self.crypto, kind, data),
+        None => plain_record(kind, data),
+    }
+}
+
+/// A message that wants the client to change its keys too, before a change of
+/// its own.
+pub fn Server.renew(self) -> Bytes {
+    let sealed = self.seal(HANDSHAKE, message(KEY_UPDATE, bytes([1])))
+    self.ours = self.ours.map(Keys.renewed)
+    sealed
+}
+
+/// The answer to a ClientHello: all up to the server's Finished, or that it
+/// wants a key in another group.
+pub fn Server.welcome(self, hello: Bytes) -> Bytes {
+    let first = self.hello(hello)
+    if self.ours is None { return plain_record(HANDSHAKE, first) }
+    var out = plain_record(HANDSHAKE, first)
+    let flight = self.extensions() + if self.asks { self.request() } else { bytes(0) } +
+        self.certificate() + self.proof() + self.finished()
+    out.push_bytes(self.seal(HANDSHAKE, flight))
+    self.open()
+    out
+}
+
+/// Its ServerHello for the client's `hello`, with keys for what follows, unless
+/// it asks for another one.
+pub fn Server.hello(self, hello: Bytes) -> Bytes {
+    self.messages.push_bytes(hello)
+    let reader = Reader(hello[4..hello.len()])
+    let _ = reader.take(34)
+    let id = reader.vector(1).unwrap_or(bytes(0))
+    let _ = (reader.vector(2), reader.vector(1))
+    let found = extensions_in(reader.vector(2).unwrap_or(bytes(0)), "ClientHello").ok().unwrap_or([])
+    let share = Reader(extension(found, 51).unwrap_or(bytes(6)))
+    let _ = share.number(2)
+    let group = share.number(2)
+    let key = share.vector(2).unwrap_or(bytes(0))
+    if group != Some(self.group.code()) {
+        let again = self.server_hello(random: ASKS_AGAIN, id, share: number(size: 2, value: self.group.code()))
+        self.messages = message(HASH_OF_FIRST, self.cipher.digest().of(self.messages)) + again
+        return again
+    }
+    let digest = self.cipher.digest()
+    let ours = (self.crypto.public_key)(self.group, PRIVATE).unwrap_or(bytes(0))
+    let answer = self.server_hello(random: bytes(32), id, share: number(size: 2, value: self.group.code()) + vector(2, ours))
+    self.messages.push_bytes(answer)
+    self.secret = digest.handshake_secret((self.crypto.shared_secret)(self.group, PRIVATE, key).unwrap_or(bytes(0)))
+    self.use_secrets(client: "c hs traffic", server: "s hs traffic")
+    answer
+}
+
+/// A ServerHello with this in its `key_share`.
+pub fn Server.server_hello(self, random: Bytes, id: Bytes, share: Bytes) -> Bytes {
+    let extensions = number(size: 2, value: 43) + vector(2, bytes([3, 4])) + number(size: 2, value: 51) + vector(2, share)
+    message(SERVER_HELLO, bytes([3, 3]) + random + vector(1, id) + number(size: 2, value: self.cipher.code()) + bytes(1) + vector(2, extensions))
+}
+
+fn Server.use_secrets(self, client: Str, server: Str) {
+    let digest = self.cipher.digest()
+    self.theirs = Some(Keys(self.cipher, digest.derive(self.secret, client, self.messages)))
+    self.ours = Some(Keys(self.cipher, digest.derive(self.secret, server, self.messages)))
+}
+
+// The messages after that. Each function gives one, and notes that it is sent.
+
+fn Server.say(self, kind: Int, contents: Bytes) -> Bytes
+    requires kind >= 0 && kind < 256 && contents.len() < 1 << 24
+{
+    let whole = message(kind, contents)
+    self.messages.push_bytes(whole)
+    whole
+}
+
+pub fn Server.extensions(self) -> Bytes { self.say(EXTENSIONS, vector(2, bytes(0))) }
+
+pub fn Server.request(self) -> Bytes {
+    let signatures = number(size: 2, value: 13) + vector(2, vector(2, bytes([4, 3])))
+    self.say(CERTIFICATE_REQUEST, vector(1, bytes(0)) + vector(2, signatures))
+}
+
+pub fn Server.certificate(self) -> Bytes {
+    var all = bytes(0)
+    for one in self.certificates { all.push_bytes(vector(3, one) + vector(2, bytes(0))) }
+    self.say(CERTIFICATE, vector(1, bytes(0)) + vector(3, all))
+}
+
+pub fn Server.proof(self) -> Bytes {
+    let content = bytes([' '].repeat(64)) + bytes("TLS 1.3, server CertificateVerify") + bytes(1) + self.cipher.digest().of(self.messages)
+    let signature = toy_signature(key: toy_key(self.holder), message: content)
+    self.say(CERTIFICATE_PROOF, bytes([4, 3]) + vector(2, signature))
+}
+
+pub fn Server.finished(self) -> Bytes {
+    let secret = self.ours.map(fn(keys) { keys.secret }).unwrap_or(bytes(0))
+    self.say(FINISHED, self.cipher.digest().proof(secret, messages: self.messages))
+}
+
+/// Use the keys for data for what it sends from here on.
+pub fn Server.open(self) {
+    let before = self.theirs
+    let digest = self.cipher.digest()
+    self.secret = digest.next(secret: self.secret, fresh: bytes(digest.size()))
+    self.use_secrets(client: "c ap traffic", server: "s ap traffic")
+    self.later = self.theirs
+    self.theirs = before
+}
+
+/// Take a message of the client after its first.
+pub fn Server.take_message(self, whole: Bytes)
+    requires whole.len() >= 4
+{
+    let kind = int(whole[0])
+    self.seen.push(kind)
+    match kind {
+        FINISHED => {
+            let secret = self.theirs.map(fn(keys) { keys.secret }).unwrap_or(bytes(0))
+            assert_eq(whole[4..whole.len()], self.cipher.digest().proof(secret, messages: self.messages))
+            self.theirs = self.later
+        }
+        KEY_UPDATE => { self.theirs = self.theirs.map(Keys.renewed) }
+        _ => self.messages.push_bytes(whole),
+    }
+}
