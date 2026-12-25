@@ -17,7 +17,8 @@
 #   runs hello.wasm from the disk, spawns spinner.wasm and stops it, and
 #   compiles fib.sq with `squire build` and runs it. Then the same disk
 #   boots again: the file saved in the first boot is there, and what the
-#   device compiled comes from the compile cache on the disk.
+#   device compiled comes from the compile cache on the disk. A program that
+#   does not end runs on when the serial driver traps, until Ctrl-C stops it.
 # - demos: system/demos.sqd. hello greets the argument the graph gives it;
 #   ping calls a shared pong instance over kernel links, then a copy of
 #   itself composed with pong on the device (fused links), timing its calls
@@ -270,9 +271,9 @@ wait_for_line() {
 }
 
 # Wait until the serial log has a line matching the extended regular
-# expression $1, or give up after the time QEMU has left.
+# expression $1, or $2 of them, or give up after the time QEMU has left.
 wait_for_match() {
-    until tr -d '\r' <"$log" | grep -qE -- "$1"; do
+    until [[ $(tr -d '\r' <"$log" | grep -cE -- "$1") -ge "${2:-1}" ]]; do
         [[ -e "$typing/qemu-done" ]] && return 1
         sleep 0.1
     done
@@ -526,8 +527,9 @@ bare_typist() {
 }
 
 # The second boot's typing: the file saved in the first boot is there, and
-# hello.wasm runs from the disk again.
+# hello.wasm runs from the disk again. Ctrl-C stops a program.
 second_typist() {
+    local seconds_shown
     wait_for_line "Squire shell. Type help for the commands." || return 0
     printf 'cat note.txt\r'
     wait_for_line "first" || return 0
@@ -536,6 +538,21 @@ second_typist() {
     wait_for_line "hello finished" || return 0
     # Init still starts the TypeScript apps meanwhile.
     wait_for_line "wasm: init finished" || return 0
+    # A program that does not end by itself, through a crash of the serial
+    # driver, until Ctrl-C stops it.
+    printf 'run spinner.wasm\r'
+    wait_for_match "^\\[spinner\\] 1 s: " || return 0
+    printf '\x1c'
+    wait_for_line "[pl011] PL011 driver ready" 2 || return 0
+    seconds_shown=$(grep -c "^\[spinner\] " "$log" || true)
+    wait_for_match "^\\[spinner\\] " $((seconds_shown + 2)) || return 0
+    printf '\x03'
+    wait_for_line "stopped spinner" || return 0
+    # What is typed while a program runs is run after it.
+    printf 'run spinner.wasm 3\r'
+    wait_for_match "^\\[spinner\\] 1 s: " 2 || return 0
+    printf 'echo typed ahead\r'
+    wait_for_line "typed ahead" || return 0
     touch "$typing/done"
     press_power_button
 }
@@ -1175,6 +1192,14 @@ shell_machine() {
         "wasm: hello (" \
         "[hello] hello, again!" \
         "hello finished" \
+        "[spinner] 1 s: " \
+        "wasm: pl011 trapped: " \
+        "[terminal] lost the serial port, trying again: pl011 trapped: " \
+        "[spinner] " \
+        "stopped spinner" \
+        "[spinner] 1 s: " \
+        "spinner finished" \
+        "typed ahead" \
         "power button: powering off once compiled code is saved" \
         "test run complete"
     serial=$(tr -d '\r' <"$log")
@@ -1374,7 +1399,7 @@ rm -rf "$results"
 
 cat <<'PASS'
 PASS: on four machines at once, the kernel booted, with init and the services precompiled in the boot image.
-- shell: two TypeScript apps shared one engine; the shell ran commands, Squire code, and programs from the disk, and carried on after its serial driver trapped; e2fsck found the disk whole, and a second boot compiled nothing and found the saved file.
+- shell: two TypeScript apps shared one engine; the shell ran commands, Squire code, and programs from the disk, and carried on after its serial driver trapped; e2fsck found the disk whole, and a second boot compiled nothing, found the saved file, and stopped a program with Ctrl-C.
 - demos: ping called pong over both kinds of link, and two endless spinners made progress while the shell answered.
 - tests: a rogue driver was refused, a page came over TLS, GC programs ran, a service took calls while others waited, OpenSSH logged in and ran programs, and traps in Winch's and Cranelift's code reached Wasmtime.
 - bare: with no network card and no disk, the shell started, said what was missing, restarted the machine and powered it off.

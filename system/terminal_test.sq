@@ -1,0 +1,132 @@
+// Tests of terminal.sq.
+
+// What comes at the port: `keys`, once the terminal shows `after`. After the
+// last, the port fails.
+record Typed {
+    after: Str,
+    keys: Result<Str, Str>,
+}
+
+fake Port {
+    var coming: List<Typed> = []
+    let screen = StrBuilder()
+
+    // Have `typed` come at the port.
+    fn expect(own typed: List<Typed>) { coming = typed }
+
+    // What the terminal shows.
+    fn shown() -> Str { screen.to_str() }
+
+    fn read() -> Result<Bytes, Str> {
+        await yield_now()
+        if coming.len() == 0 {
+            return Err("no port")
+        }
+        let next = coming.pop_first()
+        await until(fn() { screen.to_str().contains(next.after) })
+        Ok(bytes(next.keys?))
+    }
+
+    fn write(data: Bytes) -> Result<Nil, Str> {
+        match data.utf8() {
+            Some(text) => {
+                screen.push(text)
+                Ok(nil)
+            }
+            None => Err("not text"),
+        }
+    }
+}
+
+// A shell that shows what is typed after its number, ends at `exit`, and traps
+// at `trap`. `run` runs a program until Ctrl-C.
+fake Shells {
+    var opened = 0
+
+    class Program {
+        var is_running: Bool,
+        var has_trapped: Bool,
+    }
+
+    resource Shell {
+        number: Int,
+        program: Program,
+        var is_greeted: Bool,
+        var is_started: Bool,
+        var ahead: Str,
+    }
+
+    fn open(is_terminal: Bool) -> Result<Shell, Str> {
+        await yield_now()
+        assert(is_terminal, "the port is a terminal")
+        opened += 1
+        Ok(Shell { number: opened, program: Program { is_running: false, has_trapped: false }, is_greeted: false, is_started: false, ahead: "" })
+    }
+
+    fn Shell.typed(self, bytes: Bytes) -> Result<Shown, Str> {
+        await yield_now()
+        let text = bytes.utf8().unwrap_or("").replace(from: "\u{3}", to: "^C")
+        if text == "trap" {
+            self.program.has_trapped = true
+            return Err("trapped")
+        }
+        if self.program.is_running {
+            if text == "^C" { self.program.is_running = false } else { self.ahead = self.ahead + text }
+            return Ok(Shown { text: "", doing: .Running, has_failed: false })
+        }
+        self.program.is_running = text == "run"
+        self.is_started = false
+        let doing: Doing = match text {
+            "run" => .Running,
+            "exit" => .Over,
+            _ => .Waiting,
+        }
+        let shown = if replace(self.is_greeted, true) && text == "" { "" } else { "{self.number}{text} " }
+        Ok(Shown { text: shown, doing: doing, has_failed: false })
+    }
+
+    fn Shell.more(self) -> Result<Shown, Str> {
+        await yield_now()
+        if !replace(self.is_started, true) {
+            return Ok(Shown { text: "started ", doing: .Running, has_failed: false })
+        }
+        let program = self.program
+        await until(fn() { !program.is_running || program.has_trapped })
+        if program.has_trapped { return Err("trapped") }
+        Ok(Shown { text: "stopped, then {self.ahead} ", doing: .Waiting, has_failed: false })
+    }
+}
+
+const CTRL_C_KEY = "\u{3}"
+
+// What the terminal shows for what is `typed`, until the port has failed too
+// often.
+fn screen_for(typed: List<(Str, Result<Str, Str>)>) -> Str {
+    Port.expect(typed.iter().map(fn(one) { Typed { after: one.0, keys: one.1 } }).to_list())
+    assert_eq(await run([]), Err("the serial port failed 3 times in a row"))
+    Port.shown().replace(from: CTRL_C_KEY, to: "^C")
+}
+
+test "what is typed goes to the shell, and what it shows to the port" {
+    // The shell gets a Ctrl-C each time the port failed.
+    assert_eq(await screen_for([("1 ", Ok("a")), ("1a ", Err("restarted")), ("1^C ", Ok("b"))]), "1 1a 1^C 1b 1^C 1^C 1^C ")
+}
+
+test "another shell takes the place of one that is over or trapped" {
+    assert_eq(await screen_for([("1 ", Ok("exit")), ("2 ", Ok("trap")), ("3 ", Ok("a"))]), "1 1exit 2 3 3a 3^C 3^C 3^C ")
+}
+
+test "Ctrl-C stops what runs, and the rest waits for its end" {
+    assert_eq(await screen_for([("1 ", Ok("run")), ("started", Ok("a")), ("started", Ok("b")), ("started", Ok(CTRL_C_KEY)), ("stopped", Ok("c"))]),
+        "1 1run started stopped, then ab 1c 1^C 1^C 1^C ")
+}
+
+test "a command runs on when the port fails" {
+    assert_eq(await screen_for([("1 ", Ok("run")), ("started", Err("restarted")), ("started", Ok("a")), ("started", Ok(CTRL_C_KEY)), ("stopped", Ok("b"))]),
+        "1 1run started stopped, then a 1b 1^C 1^C 1^C ")
+}
+
+test "a shell that traps while a command runs is replaced once" {
+    assert_eq(await screen_for([("1 ", Ok("run")), ("started", Ok("trap")), ("2 ", Ok("a"))]), "1 1run started 2 2a 2^C 2^C 2^C ")
+    assert_eq(opened, 2)
+}

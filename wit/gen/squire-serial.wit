@@ -9,8 +9,10 @@ package squire:serial@0.1.0;
 /// the driver traps, and calls after that reach the driver the kernel
 /// restarted (if the graph says to restart it).
 interface port {
-  /// Wait for bytes from the other end, and return them: at least one.
-  read: func() -> result<list<u8>, string>;
+  /// Wait for bytes from the other end, and return them: at least one. An
+  /// async function, so that the caller can write, and do other things,
+  /// meanwhile. One call at a time.
+  read: async func() -> result<list<u8>, string>;
 
   /// Send `bytes`.
   write: func(bytes: list<u8>) -> result<_, string>;

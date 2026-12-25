@@ -28,8 +28,10 @@ interface irq {
     /// Wait for the interrupt. The kernel unmasks the line while the driver
     /// waits, and masks it again when it fires, so the driver handles what
     /// caused it (for a level-triggered line, makes the device lower it)
-    /// before it waits again. Other tasks run meanwhile.
-    wait: func();
+    /// before it waits again. An async function, so the driver's own other
+    /// tasks run meanwhile too. Several of them can wait at once: the
+    /// interrupt ends all their waits.
+    wait: async func();
   }
 }
 
