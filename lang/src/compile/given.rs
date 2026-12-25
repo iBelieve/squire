@@ -91,6 +91,7 @@ pub fn proofs(proofs: &Proofs, fns: &HashMap<Rc<str>, Rc<FnDef>>, blocks: &[&Blo
         set_indexes: list(numbers.set_indexes),
         math: list(numbers.math),
         set_math: list(numbers.set_math),
+        right: proofs.right_calls(fns, blocks),
         kept: named(&|def| proofs.proved(Check::Kept(def))),
         covered: proofs.looked().then(|| named(&|def| proofs.covers(def))),
     }

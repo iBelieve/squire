@@ -74,7 +74,7 @@ fn Gen.called(self, expr: Expr, name: Str) -> Result<Called, Str> {
     let def = self.c.defs.fns.get(name).ok_or("{name} is not a function the compiler knows")?
     let .Fn { params, .. } = ty else { return Err("{name} is not a function") }
     let (types, effs) = self.c.arguments(name, ty)
-    Ok(Called { def, copy: For { types, effs }, params })
+    Ok(Called { def, copy: For { types, effs, right: self.c.asked(name, expr.note.right_for.contains(name)) }, params })
 }
 
 /// Work out the arguments, for parameters of these types, in order: how the code that they
@@ -118,6 +118,13 @@ fn Gen.bind_each(self, args: List<Expr>, params: List<Ty>) -> Result<List<Bindin
         }
         // The checker lets it have no resource for good.
         self.expr(arg)?
+        if ty is .Range {
+            let (start, end) = (self.local(.I64), self.local(.I64))
+            self.range_ends()
+            self.emit_all([.LocalSet(end), .LocalSet(start)])
+            bound.push(.Range { start, end })
+            continue
+        }
         let value = self.stash(self.val(ty))
         self.lent.insert(value)
         if arg.stays() {
@@ -413,7 +420,7 @@ fn Gen.chunks_at_once(self, call: IterCall) -> Option<(IterCall, Width)> {
     if source.of != .Bytes {
         return None
     }
-    let chunks = IterCall { name: "Bytes.chunks", def: self.c.defs.fns["Bytes.chunks"], copy: For { types: [], effs: [] }, args: [binding, call.args[1]], lends: false, passed: NOTHING_PASSED }
+    let chunks = IterCall { name: "Bytes.chunks", def: self.c.defs.fns["Bytes.chunks"], copy: For { types: [], effs: [], right: self.c.asked("Bytes.chunks", call.copy.right.len() > 0) }, args: [binding, call.args[1]], lends: false, passed: NOTHING_PASSED }
     Some((chunks, source.to.unwrap_or(source.item)))
 }
 

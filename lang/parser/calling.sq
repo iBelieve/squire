@@ -25,14 +25,14 @@ pub fn Gen.call_global(self, expr: Expr, name: Str, args: List<Expr>) -> Result<
         return self.inline_call(expr, name, args)
     }
     let (types, effs) = self.c.arguments(name, ty)
-    let copy = For { types: self.c.with_loans(name, types, args), effs }
+    let copy = For { types: self.c.with_loans(name, types, args), effs, right: self.c.asked(name, expr.note.right_for.contains(name)) }
     self.check_suspends(expr, name, copy)?
     if !args.iter().any(fn(arg) { arg.changes_late(args) }) {
         if let Some(small) = self.small(name, copy) {
             return self.call_small(name, small, copy, args)
         }
     }
-    let func = self.c.copy(name, copy.types, effs)?
+    let func = self.c.copy(name, copy.types, effs, is_right: copy.right.len() > 0)?
     let passed = self.args(args, def.params.iter().map(fn(param) { param.owned }).to_list())?
     self.emit(.Call(func))
     self.after_call(expr, passed)

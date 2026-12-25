@@ -1,0 +1,100 @@
+// Makes certificates, for the tests here and of those who use this library.
+// Nobody could trust them: anyone can sign as anyone (`toy_signature`).
+use @/certificate/{ALTERNATIVE_NAMES, BASIC, Key}
+use @/chain/{Root, Trust}
+use @/der/{BIT_STRING, BOOLEAN, INTEGER, OBJECT_ID, OCTET_STRING, SEQUENCE, SET, encoded}
+use @/names/{ADDRESS, DNS}
+use @/signing/{ECDSA, P256_KEY}
+use dns/Host
+
+/// What a certificate should say. It is good from 1970 to 2049 at first.
+pub class Draft {
+    var subject: Str,
+    var issuer: Str,
+    /// Whose key is in it, and whose signed it.
+    var holder: Str,
+    var signer: Str,
+    /// Two of its times, with their tags.
+    var times: Bytes,
+    /// The last part of each extension's ID, whether it is critical, and what
+    /// it says.
+    var extensions: List<(Int, Bool, Bytes)>,
+    var version: Int,
+    /// The ways its key is made, and its signature.
+    var key_algorithm: Bytes,
+    var algorithm: Bytes,
+}
+
+/// One of the server `host`, signed by `issuer`.
+pub fn Draft.server(host: Host, issuer: Str) -> Draft {
+    let name = match host {
+        .Name(text) => encoded(DNS, bytes(text)),
+        .Address(address) => encoded(ADDRESS, address),
+    }
+    Draft.of(subject: host.show(), issuer, (ALTERNATIVE_NAMES, false, encoded(SEQUENCE, name)))
+}
+
+/// One of an authority, which may sign others.
+pub fn Draft.authority(subject: Str, issuer: Str) -> Draft {
+    Draft.of(subject, issuer, (BASIC, true, encoded(SEQUENCE, encoded(BOOLEAN, bytes([0xff])))))
+}
+
+fn Draft.of(subject: Str, issuer: Str, extension: (Int, Bool, Bytes)) -> Draft {
+    Draft {
+        subject, issuer, holder: subject, signer: issuer,
+        times: time("700101000000Z") + time("491231235959Z"),
+        extensions: [extension], version: 2,
+        key_algorithm: bytes(P256_KEY), algorithm: ECDSA + bytes([2]),
+    }
+}
+
+/// A time with two digits of the year.
+pub fn time(text: Str) -> Bytes { encoded(0x17, bytes(text)) }
+
+/// The public key of `holder`.
+pub fn toy_key(holder: Str) -> Bytes { bytes("key of {holder}") }
+
+/// What `holder` signs `message` with.
+pub fn toy_signature(key: Bytes, message: Bytes) -> Bytes {
+    var sum = 1
+    for byte in message { sum = (sum * 31 + int(byte)) % 1_000_003 }
+    key + bytes(" signed {sum}")
+}
+
+/// The name of `subject`, as the contents of a Name.
+pub fn toy_name(subject: Str) -> Bytes {
+    // Its common name is 2.5.4.3.
+    let part = encoded(OBJECT_ID, bytes([0x55, 4, 3])) + encoded(0x0c, bytes(subject))
+    encoded(SET, encoded(SEQUENCE, part))
+}
+
+/// The contents of the SubjectPublicKeyInfo for the key of `holder`.
+pub fn Draft.key_info(self) -> Bytes {
+    encoded(SEQUENCE, self.key_algorithm) + encoded(BIT_STRING, bytes(1) + toy_key(self.holder))
+}
+
+/// It in DER.
+pub fn Draft.to_der(self) -> Bytes {
+    var all = bytes(0)
+    for (id, is_critical, value) in self.extensions {
+        let flag = if is_critical { encoded(BOOLEAN, bytes([0xff])) } else { bytes(0) }
+        let contents = encoded(OBJECT_ID, bytes([0x55, 0x1d, u8(id)])) + flag + encoded(OCTET_STRING, value)
+        all.push_bytes(encoded(SEQUENCE, contents))
+    }
+    let end = if self.extensions.len() == 0 { bytes(0) } else { encoded(0xa3, encoded(SEQUENCE, all)) }
+    let version = if self.version == 0 { bytes(0) } else { encoded(0xa0, encoded(INTEGER, bytes([u8(self.version)]))) }
+    let body = encoded(SEQUENCE, version + encoded(INTEGER, bytes([7])) + encoded(SEQUENCE, self.algorithm) +
+        encoded(SEQUENCE, toy_name(self.issuer)) + encoded(SEQUENCE, self.times) +
+        encoded(SEQUENCE, toy_name(self.subject)) + encoded(SEQUENCE, self.key_info()) + end)
+    let signature = toy_signature(key: toy_key(self.signer), message: body)
+    encoded(SEQUENCE, body + encoded(SEQUENCE, self.algorithm) + encoded(BIT_STRING, bytes(1) + signature))
+}
+
+/// Trust the authority called `root`, and toy signatures.
+pub fn toy_trust() -> Trust {
+    let root = Root { subject: toy_name("root"), key: Key { algorithm: P256_KEY, bits: toy_key("root") }, constraints: None }
+    Trust {
+        roots: fn(subject) { if subject == root.subject { [root] } else { [] } },
+        is_signed: fn(_, key, message, signature) { signature == toy_signature(key, message) },
+    }
+}

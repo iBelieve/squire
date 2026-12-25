@@ -168,10 +168,8 @@ fn Purity.eqs_are_pure(self, program: List<Stmt>) -> Result<Nil, Problem> {
         // The code of one from before is not this input's.
         var at = end_of(program, Pos { line: 1, col: 1 })
         for stmt in program {
-            if let .Impl(def) = stmt.kind {
-                if def.trait_name.means == "Eq" && def.target.means == name {
-                    at = def.methods[0].at
-                }
+            if let .Impl(def) = stmt.kind and def.trait_name.means == "Eq" && def.target.means == name {
+                at = def.methods[0].at
             }
         }
         return Err(wrong(at, "{name}.eq says whether two values are equal, so it can only look at them, but it {does}"))

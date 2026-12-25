@@ -143,9 +143,14 @@ fn Gen.keep_for_walks(self, ty: Ty, list_ty: Int, array: Int) -> Result<Nil, Str
 /// The first `n` items of the array `new` were copied there from another, which still has
 /// them.
 pub fn Gen.items_copied(self, n: Int, array: Int, new: Int, item: Ty) -> Result<Nil, Str> {
-    let Some(second) = self.c.second_name(item)? else { return Ok(nil) }
     let i = self.local(.I32)
     self.emit_all([.I32(0), .LocalSet(i)])
+    self.copied_from(i, n, array, new, item)
+}
+
+/// The same of the items from the one in the local `i`, which it changes, to `n`.
+fn Gen.copied_from(self, i: Int, n: Int, array: Int, new: Int, item: Ty) -> Result<Nil, Str> {
+    let Some(second) = self.c.second_name(item)? else { return Ok(nil) }
     self.count_to(i, fn() { self.emit(.LocalGet(n)) }, fn() {
         self.emit_all([.LocalGet(new), .LocalGet(i), .LocalGet(new), .LocalGet(i)])
         self.array_get(array, item)
@@ -252,6 +257,39 @@ pub fn Compiler.list_push(self, ty: Ty) -> Result<Int, Str> {
         gen.array_set(array, ty.item())
         gen.emit_all([.LocalGet(0), .LocalGet(n), .I32(1), I32_ADD, .Set { ty: list_ty, field: 0 }])
         Ok(nil)
+    })
+}
+
+/// `xs.push_all(more)`: in place, growing the array when they do not fit. `more` can be `xs`.
+pub fn Compiler.list_push_all(self, ty: Ty) -> Result<Int, Str> {
+    let (list_ty, array, _) = self.list_parts(ty)?
+    self.helper("push_all", ty, [.Ref(list_ty), .Ref(list_ty)], None, fn(gen) {
+        let n = gen.local(.I32)
+        let total = gen.local(.I32)
+        let into = gen.local(.Ref(array))
+        gen.changeable_in(ty, "push_all")?
+        gen.length(ty: list_ty, at: 0)
+        gen.emit(.LocalTee(n))
+        gen.length(ty: list_ty, at: 1)
+        gen.emit_all([I32_ADD, .LocalTee(total), .I32(MAX_LEN), I32_GT_U])
+        gen.fail_in(how: "fail_too_long_in", who: "push_all")
+        gen.items(ty: list_ty, at: 0)
+        gen.emit_all([.LocalSet(into), .LocalGet(total), .LocalGet(into), .ArrayLen, I32_GT_U])
+        gen.when(fn() {
+            // Twice what it holds then, so that many small ones cost little.
+            gen.emit_all([.LocalGet(total), .I32(2), I32_MUL, new_array(array), .LocalTee(into), .I32(0)])
+            gen.items(ty: list_ty, at: 0)
+            gen.emit_all([.I32(0), .LocalGet(n)])
+            gen.copy_items(array)
+            gen.emit_all([.LocalGet(0), .LocalGet(into), .Set { ty: list_ty, field: 1 }])
+        })
+        gen.emit_all([.LocalGet(into), .LocalGet(n)])
+        gen.items(ty: list_ty, at: 1)
+        gen.emit(.I32(0))
+        gen.length(ty: list_ty, at: 1)
+        gen.copy_items(array)
+        gen.emit_all([.LocalGet(0), .LocalGet(total), .Set { ty: list_ty, field: 0 }])
+        gen.copied_from(i: n, n: total, array, new: into, ty.item())
     })
 }
 

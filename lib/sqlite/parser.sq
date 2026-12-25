@@ -3,7 +3,7 @@
 use @/number/{LEAST, TOO_BIG, whole_number}
 use @/select/Select
 use @/tokens/{Tok, Token, tokens}
-use @/value/{Collation, Value, lower, same_name}
+use @/value/{Collation, Value, same_name}
 
 pub enum Binary {
     Or, And,
@@ -634,7 +634,7 @@ pub fn Parser.quotes(self) -> Quotes {
 }
 
 fn Parser.call(self) -> Result<Expr, Str> {
-    let name = lower(self.name()?)
+    let name = self.name()?.to_ascii_lowercase()
     self.expect_sign("(")?
     let all = self.sign("*")
     let distinct = !all && self.word("DISTINCT")

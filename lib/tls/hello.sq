@@ -1,0 +1,179 @@
+// The first message of each side (RFC 8446, section 4.1), in which they agree
+// on how to go on.
+use @/crypto/{Cipher, Group}
+use @/wire/{Fault, HANDSHAKE_FAILURE, PROTOCOL_VERSION, Reader, extension, extensions_in, illegal, malformed, number, only_kinds, vector}
+use dns/Host
+use x509/{Hash, Scheme, Signing}
+
+// The kinds of handshake messages.
+pub const CLIENT_HELLO = 1
+pub const SERVER_HELLO = 2
+
+// The extensions used here.
+pub const SERVER_NAME = 0
+pub const GROUPS = 10
+pub const SIGNATURES = 13
+const VERSIONS = 43
+const COOKIE = 44
+const KEY_SHARE = 51
+
+const TLS_1_2 = bytes([3, 3])
+const TLS_1_3 = bytes([3, 4])
+
+/// A ServerHello with this in place of random bytes (the hash of
+/// `HelloRetryRequest`) asks for another ClientHello.
+pub const ASKS_AGAIN = bytes([
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+])
+
+/// The ways to sign that a server may use, best first. PKCS #1 is for its
+/// certificates only.
+const SIGNINGS: List<(Int, Scheme, Hash)> = [
+    (0x0403, .EcdsaP256, .Sha256),
+    (0x0503, .EcdsaP384, .Sha384),
+    (0x0807, .Ed25519, .Sha512),
+    (0x0806, .RsaPss, .Sha512),
+    (0x0805, .RsaPss, .Sha384),
+    (0x0804, .RsaPss, .Sha256),
+    (0x0601, .RsaPkcs1, .Sha512),
+    (0x0501, .RsaPkcs1, .Sha384),
+    (0x0401, .RsaPkcs1, .Sha256),
+]
+
+/// How a handshake is signed that says `code`. None if a server may not.
+pub fn signing_for(code: Int) -> Option<Signing> {
+    let found = SIGNINGS.iter().find(fn(one) { one.0 == code })?
+    if found.1 is .RsaPkcs1 { None } else { Some(Signing { scheme: found.1, hash: found.2 }) }
+}
+
+/// A handshake message.
+pub fn message(kind: Int, contents: Bytes) -> Bytes
+    requires kind >= 0 && kind < 256 && contents.len() < 1 << 24
+{
+    number(size: 1, value: kind) + vector(3, contents)
+}
+
+/// The longest cookie of a server: with it, a ClientHello still fits in one
+/// record. Those in use have some hundred bytes.
+pub const MAX_COOKIE = 8192
+
+/// What a client says first.
+pub record ClientHello {
+    random: Bytes
+    /// 32 random bytes too. They mean nothing: TLS 1.3 has them so that it
+    /// looks like TLS 1.2 to what is between the two sides.
+    id: Bytes
+    host: Host
+    group: Group
+    /// Its public key in that group.
+    share: Bytes
+    /// What the server wants to have back, if it asked for this one.
+    cookie: Option<Bytes>
+}
+
+pub fn ClientHello.to_message(self) -> Bytes {
+    let suites = [Cipher.ChaCha20Poly1305, .Aes128Gcm, .Aes256Gcm]
+    let groups = [Group.X25519, .P256]
+    var extensions = named(VERSIONS, vector(1, TLS_1_3)) +
+        named(GROUPS, codes(groups.iter().map(Group.code).to_list())) +
+        named(SIGNATURES, codes(SIGNINGS.iter().map(fn(one) { one.0 }).to_list())) +
+        named(KEY_SHARE, vector(2, number(size: 2, value: self.group.code()) + vector(2, self.share)))
+    // Only names: a server cannot be asked for by address.
+    if let Host.Name(name) = self.host {
+        extensions.push_bytes(named(SERVER_NAME, vector(2, number(size: 1, value: 0) + vector(2, bytes(name)))))
+    }
+    if let Some(cookie) = self.cookie {
+        extensions.push_bytes(named(COOKIE, vector(2, cookie)))
+    }
+    // The 1 and the 0 are a list of ways to compress: none.
+    let contents = TLS_1_2 + self.random + vector(1, self.id) +
+        codes(suites.iter().map(Cipher.code).to_list()) + bytes([1, 0]) + vector(2, extensions)
+    message(CLIENT_HELLO, contents)
+}
+
+fn named(kind: Int, contents: Bytes) -> Bytes { number(size: 2, value: kind) + vector(2, contents) }
+
+/// A list of numbers of two bytes each.
+fn codes(all: List<Int>) -> Bytes {
+    var out = bytes(0)
+    for code in all { out.push_bytes(number(size: 2, value: code)) }
+    vector(2, out)
+}
+
+/// What a server answers.
+pub record ServerHello {
+    cipher: Cipher
+    kind: Answer
+}
+
+pub enum Answer {
+    /// The server's public key, in the group with this number.
+    Share { group: Int, key: Bytes }
+    /// It asks for another ClientHello, with a key in this group, and with this
+    /// cookie.
+    Again { group: Option<Int>, cookie: Option<Bytes> }
+}
+
+/// Read the ServerHello `contents`, which has to have the client's `id`.
+pub fn ServerHello.parse(contents: Bytes, id: Bytes) -> Result<ServerHello, Fault> {
+    let what = "ServerHello"
+    let bad = malformed(what)
+    let reader = Reader(contents)
+    let version = reader.take(2).ok_or(bad)?
+    let random = reader.take(32).ok_or(bad)?
+    let same_id = reader.vector(1).ok_or(bad)?
+    let suite = reader.number(2).ok_or(bad)?
+    let compression = reader.number(1).ok_or(bad)?
+    // Before TLS 1.3 a server could leave them out.
+    let extensions = if reader.is_done() { bytes(0) } else { reader.vector(2).ok_or(bad)? }
+    if !reader.is_done() {
+        return Err(bad)
+    }
+    let found = extensions_in(extensions, what)?
+    if version != TLS_1_2 || extension(found, VERSIONS) != Some(TLS_1_3) {
+        return Err(Fault { alert: PROTOCOL_VERSION, why: "the server does not speak TLS 1.3" })
+    }
+    if same_id != id || compression != 0 {
+        return Err(illegal("the server's {what} does not answer the ClientHello"))
+    }
+    let cipher = Cipher.of(suite).ok_or(illegal("the server chose a cipher that was not offered"))?
+    let kind = if random == ASKS_AGAIN { again_in(found)? } else { share_in(found)? }
+    Ok(ServerHello { cipher, kind })
+}
+
+fn share_in(found: List<(Int, Bytes)>) -> Result<Answer, Fault> {
+    only_kinds(found, known: [VERSIONS, KEY_SHARE], what: "ServerHello")?
+    let share = extension(found, KEY_SHARE)
+        .ok_or(Fault { alert: HANDSHAKE_FAILURE, why: "the server sent no key" })?
+    let reader = Reader(share)
+    let bad = malformed("ServerHello")
+    let group = reader.number(2).ok_or(bad)?
+    let key = reader.vector(2).ok_or(bad)?
+    if reader.is_done() { Ok(.Share { group, key }) } else { Err(bad) }
+}
+
+fn again_in(found: List<(Int, Bytes)>) -> Result<Answer, Fault> {
+    let what = "HelloRetryRequest"
+    only_kinds(found, known: [VERSIONS, KEY_SHARE, COOKIE], what)?
+    let bad = malformed(what)
+    let group = match extension(found, KEY_SHARE) {
+        None => None,
+        Some(code) if code.len() == 2 => Some(int(code.u16_be(0))),
+        Some(_) => return Err(bad),
+    }
+    let cookie = match extension(found, COOKIE) {
+        None => None,
+        Some(contents) => {
+            let reader = Reader(contents)
+            let cookie = reader.vector(2).ok_or(bad)?
+            if !reader.is_done() || cookie.len() == 0 { return Err(bad) }
+            if cookie.len() > MAX_COOKIE { return Err(illegal("the server sent a cookie that is too long")) }
+            Some(cookie)
+        }
+    }
+    if group is None && cookie is None {
+        return Err(illegal("the server asked for the same ClientHello again"))
+    }
+    Ok(.Again { group, cookie })
+}

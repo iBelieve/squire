@@ -7,7 +7,7 @@ use @/checks_test/PRELUDE
 use @/crossing_streams/StreamNames
 use @/world_code/{WorldExport, WorldFunc, WorldImport, WorldResource}
 
-let NOTHING_PROVED = Proofs { proved: [], fitting: [], indexes: [], set_indexes: [], math: [], set_math: [], kept: [], covered: None }
+let NOTHING_PROVED = Proofs { proved: [], fitting: [], indexes: [], set_indexes: [], math: [], set_math: [], right: [], kept: [], covered: None }
 
 /// More of the prelude: what the compiler has its own code for.
 let MORE_PRELUDE = [
@@ -16,12 +16,12 @@ let MORE_PRELUDE = [
     r"fn Iter<T>.chunks(self, n: Int) -> Iter<List<T>> { for await x in self { yield [x].repeat(n) } }",
 ]
 
-/// A session that has checked the prelude.
+/// A session whose parent has checked the prelude.
 fn session() -> Session {
     let session = Session.new()
     let checked = session.code((PRELUDE + MORE_PRELUDE).join("\n"), line: u32(1), waits: None).map_err(fn(refused) { refused.problems[0].message })
     assert(checked is Ok(_), "the prelude is wrong")
-    session
+    session.fork()
 }
 
 let NO_CONSTS = Consts { numbers: [u32(0)], texts: [], bytes: [] }
@@ -39,7 +39,7 @@ fn made(from: Session, lines: List<Str>, making: Making, consts: Consts, all_pro
     }
     let every = (before..session.kept.notes).iter().map(u32).to_list()
     let proofs = if all_proved {
-        Proofs { proved: every, fitting: every, indexes: every, set_indexes: every, math: every, set_math: every, kept: ["Tally.add"], covered: Some(["Tally.add", "sure"]) }
+        Proofs { proved: every, fitting: every, indexes: every, set_indexes: every, math: every, set_math: every, right: [], kept: ["Tally.add"], covered: Some(["Tally.add", "sure"]) }
     } else {
         NOTHING_PROVED
     }
@@ -735,6 +735,38 @@ test "what was proved needs no checks" {
     assert_eq(made(session(), more, .Program, NO_CONSTS, all_proved: true), "the prover did not expect a call of other")
 }
 
+test "calls that are right need no check, though others of the function do" {
+    let from = session()
+    let lines = [
+        r"fn half(n: Int) -> Int requires n > 0 { n / 2 }",
+        r"fn longer(n: Int) -> Int requires n > 1 { var sum = 0; for i in 0..n { sum += i }; sum }",
+        r"fn up_to(n: Int) -> Iter<Int> requires n > 2 { for i in (0..n).iter() { yield i } }",
+        "print(half(1), longer(2), up_to(3).count(), (0..9)[4])",
+        "var xs = [[1], [2]]",
+        "xs.push_all(xs)",
+        "print(xs)",
+    ]
+    // How long the module is if all calls are right for these functions, and, if `is_inside`, all
+    // indexes are inside.
+    let size = fn(names: List<Str>, is_inside: Bool) {
+        let session = from.fork()
+        let before = session.kept.notes
+        assert(session.code(lines.join("\n"), line: u32(1), waits: None) is Ok(_), "it is right")
+        let notes = (before..session.kept.notes).iter().map(u32).to_list()
+        var right: List<(U32, Str)> = []
+        for name in names {
+            for n in notes { right.push((n, name)) }
+        }
+        let proofs = Proofs { right: list(right), indexes: if is_inside { notes } else { [] }, ..NOTHING_PROVED }
+        session.program_module(Given { runtime: small_runtime(), consts: NO_CONSTS, proofs, making: .Program }).map(fn(module) { module.len() })
+    }
+    let checked = size([], false)?
+    for name in ["half", "longer", "up_to"] {
+        assert(size([name], false)? < checked, "a call of {name} has no check")
+    }
+    assert(size([], true)? < checked, "an item of a range needs no check")
+}
+
 test "the values of consts go in the program's data" {
     let lines = [
         r"record Point { x: Int, name: Str }",
@@ -894,7 +926,7 @@ fn known_boundary() -> Boundary {
 
 /// A session that has checked the imports too.
 fn world_session() -> Session {
-    let from = session().fork()
+    let from = session()
     let waits = [false, false, false, true, false, false, true, false, false, true, true, false, true, true, false, false, false]
     if let Err(refused) = from.code(IMPORTS.join("\n"), line: u32(1), waits: Some(waits)) {
         assert_eq(refused.problems.iter().map(fn(one) { "{one.at.line}: {one.message}" }).to_list(), [])
@@ -906,9 +938,11 @@ test "a file of a world has code for all that crosses" {
     let from = world_session()
     assert_eq(compiled(from, WORLD_FILE, .World(known_boundary())), "compiled")
     assert_eq(compiled(from, ["fn slow() {{ await yield_now() }}", "await slow()"], .World(Boundary { exports: [], ..known_boundary() })), "a module's top-level code cannot suspend")
-    // Nothing goes on after its result.
+}
+
+test "a call of a world's export ends with its result if nothing goes on" {
     let slow = WorldExport { func: func("slow", [], None, is_async: true), target: "slow", name: "test:a/file#slow" }
-    assert_eq(compiled(from, ["fn slow() {{ await yield_now() }}"], .World(Boundary { exports: [slow], streams: [], ..known_boundary() })), "compiled")
+    assert_eq(compiled(session(), ["fn slow() {{ await yield_now() }}"], .World(Boundary { imports: [], exports: [slow], resources: [], streams: [], console: None, ..known_boundary() })), "compiled")
 }
 
 test "a file of a world that starts tasks has code to stop them where they wait" {

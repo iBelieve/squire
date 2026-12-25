@@ -96,11 +96,9 @@ fn Checker.fields_left_out(self, name: Str, info: TypeInfo, args: List<Ty>, give
     var names = given.iter().map(fn(f) { f.name }).to_list()
     var defaults: List<(Int, Expr)> = []
     for (i, (field, _)) in def.iter().enumerate() {
-        if let Some(default) = info.defaults.iter().find(fn(f) { f.name == field }) {
-            if !names.contains(field) {
-                defaults.push((i, default.value.again()))
-                names.push(field)
-            }
+        if let Some(default) = info.defaults.iter().find(fn(f) { f.name == field }) and !names.contains(field) {
+            defaults.push((i, default.value.again()))
+            names.push(field)
         }
     }
     let filled = match note.filled { Some(known) => known, None => Filled { defaults, type_args: if info.is_resource { list(args) } else { [] } } }

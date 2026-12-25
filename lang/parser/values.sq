@@ -1,7 +1,7 @@
 // The code of expressions: names, operators, and what makes a list, a tuple, a record or a
 // case.
 use @/gen/Gen
-use @/ops/{ELSE, I32_EQ, I32_EQZ, I32_GE_S, I32_GT_S, I32_GT_U, I32_GE_U, I32_LE_S, I32_LE_U, I32_LT_S, I32_LT_U, F64_GT, F64_LT, Op, REF_EQ, UNREACHABLE}
+use @/ops/{DROP, ELSE, I32_EQ, I32_EQZ, I32_GE_S, I32_GT_S, I32_GT_U, I32_GE_U, I32_LE_S, I32_LE_U, I32_LT_S, I32_LT_U, F64_GT, F64_LT, I64_ADD, Op, REF_EQ, UNREACHABLE}
 use @/constants/literal_numbers
 use @/lists/new_array
 use @/matching/{case_fields, case_named}
@@ -391,6 +391,14 @@ fn Gen.index(self, expr: Expr, base: Expr, index: Expr) -> Result<Nil, Str> {
     }
     let ty = self.ty(base)
     self.expr(base)?
+    if ty is .Range && expr.note.has_index {
+        // Within the range, so it is no larger than its end.
+        self.range_ends()
+        self.emit(DROP)
+        self.expr(index)?
+        self.emit(I64_ADD)
+        return Ok(nil)
+    }
     let held = self.ends_after(base).map(fn(kept) { (self.local(self.val(kept)), kept) })
     if let Some((whole, _)) = held {
         self.emit(.LocalTee(whole))

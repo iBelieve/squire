@@ -1,0 +1,515 @@
+// A session: which message may come when, and what each does (RFC 8446,
+// section 4).
+use @/crypto/{Cipher, Crypto, Group}
+use @/hello/{ClientHello, GROUPS, SERVER_HELLO, SERVER_NAME, SIGNATURES, ServerHello, message, signing_for}
+use @/records/{
+    ALERT, CHANGE_CIPHER_SPEC, DATA, HANDSHAKE, HEADER, Keys, MAX_ADDED, MAX_PLAIN,
+    plain_record, too_long,
+}
+use @/wire/{
+    BAD_CERTIFICATE, CLOSE_NOTIFY, DECRYPT_ERROR, EXPIRED, Fault, HANDSHAKE_FAILURE,
+    UNEXPECTED_MESSAGE, UNKNOWN_AUTHORITY, USER_CANCELED,
+    Reader, alert_name, extension, extensions_in, illegal, malformed, only_kinds, vector,
+}
+use dns/Host
+use x509/{Key, Problem, Trust, check_server}
+
+// The other kinds of handshake messages.
+pub const TICKET = 4
+pub const EXTENSIONS = 8
+pub const CERTIFICATE = 11
+pub const CERTIFICATE_REQUEST = 13
+pub const CERTIFICATE_PROOF = 15
+pub const FINISHED = 20
+pub const KEY_UPDATE = 24
+/// Stands for the first ClientHello, once there is a second one.
+pub const HASH_OF_FIRST = 254
+
+/// How many random bytes a session needs.
+pub const RANDOM = 256
+
+/// Where the private keys start in the random bytes. Those before that are
+/// sent as they are.
+const PRIVATE = 64
+const KEY_SIZE = 32
+
+/// The longest handshake message: a server's certificates have a few thousand
+/// bytes.
+pub const MAX_MESSAGE = 65536
+
+/// How many records without a meaning to pass over. A server has one at most,
+/// and one alert before it ends.
+const MAX_PASSED = 3
+
+/// What the session waits for.
+enum Step { Hello, Extensions, Certificate, Proof, Finished, Nothing }
+
+/// The client's side of a connection.
+pub class Session {
+    crypto: Crypto,
+    trust: Trust,
+    host: Host,
+    now: Int,
+    /// Empty once the handshake is done, as private keys are in it.
+    var random: Bytes,
+    var step: Step,
+    /// The key of the last ClientHello.
+    var group: Group,
+    var private_key: Bytes,
+    /// Whether the server asked for a second ClientHello.
+    var is_second: Bool,
+    /// What it chose.
+    var cipher: Option<Cipher>,
+    /// All handshake messages so far.
+    var messages: Bytes,
+    /// The latest secret that others are made from.
+    var secret: Bytes,
+    /// The server's key, from its certificate.
+    var key: Option<Key>,
+    /// Whether the server wants to see a certificate.
+    var is_asked: Bool,
+    /// What protects the records of each side, once something does.
+    var theirs: Option<Keys>,
+    var ours: Option<Keys>,
+    /// Received, and not whole yet: a record, and a handshake message.
+    var incoming: Bytes,
+    var part: Bytes,
+    /// Records to send.
+    var to_send: Bytes,
+    /// Data from the server that nobody has read yet.
+    var arrived: Bytes,
+    /// Whether the server said that no more comes, and whether we did.
+    var has_ended: Bool,
+    var is_closed: Bool,
+    /// How many records without a meaning came.
+    var passed: Int,
+    /// Why it cannot go on, if so.
+    var failure: Option<Str>,
+}
+
+/// Begin a handshake with `host`, whose certificate has to be good at `now`, in
+/// seconds since 1970. The `random` bytes must not be used for anything else.
+pub fn Session.start(host: Host, now: Int, random: Bytes, crypto: Crypto, trust: Trust) -> Result<Session, Str>
+    requires random.len() == RANDOM
+{
+    let session = Session {
+        crypto, trust, host, now, random: bytes(random),
+        step: .Hello, group: .X25519, private_key: random[PRIVATE..PRIVATE + KEY_SIZE],
+        is_second: false, cipher: None, messages: bytes(0), secret: bytes(0), key: None, is_asked: false,
+        theirs: None, ours: None, incoming: bytes(0), part: bytes(0), to_send: bytes(0), arrived: bytes(0),
+        has_ended: false, is_closed: false, passed: 0, failure: None,
+    }
+    session.say_hello(None).map_err(fn(fault) { fault.why })?
+    Ok(session)
+}
+
+/// Take the records to send.
+pub fn Session.outgoing(self) -> Bytes { take(self.to_send) }
+
+/// Whether the handshake is done.
+pub fn Session.is_open(self) -> Bool { self.step is .Nothing }
+
+/// Whether a part of a record came whose rest is still to come.
+pub fn Session.is_in_record(self) -> Bool { self.incoming.len() > 0 }
+
+/// The data that came since the last call, which can be nothing. None once the
+/// server has said that no more comes.
+pub fn Session.read(self) -> Option<Bytes> {
+    if self.arrived.len() == 0 && self.has_ended { None } else { Some(take(self.arrived)) }
+}
+
+/// The version and the cipher suite, for the log.
+pub fn Session.describe(self) -> Str {
+    "TLS 1.3, {self.cipher.map(Cipher.suite_name).unwrap_or("?")}"
+}
+
+/// Take in what the server sent. An error ends the session, and `outgoing` has
+/// the alert that tells the server.
+pub fn Session.take_in(self, data: Bytes) -> Result<Nil, Str> {
+    if let Some(why) = self.failure { return Err(why) }
+    self.incoming.push_bytes(data)
+    if let Err(fault) = self.take_records() {
+        self.failure = Some(fault.why)
+        self.incoming = bytes(0)
+        if !self.is_closed {
+            self.is_closed = true
+            self.say(ALERT, bytes([2, u8(fault.alert)]))
+        }
+        return Err(fault.why)
+    }
+    Ok(nil)
+}
+
+/// Send `data`.
+pub fn Session.write(self, data: Bytes) -> Result<Nil, Str> {
+    if !self.is_open() { return Err("the TLS handshake is not done") }
+    if self.is_closed { return Err("the connection is closed") }
+    var at = 0
+    while at < data.len() {
+        let end = min(at + MAX_PLAIN, data.len())
+        if self.ours.map(Keys.is_used_up) == Some(true) { self.renew_ours() }
+        self.say(DATA, data[at..end])
+        at = end
+    }
+    Ok(nil)
+}
+
+/// Tell the server, once, that no more comes. It may still send.
+pub fn Session.close(self) {
+    if self.is_open() && !self.is_closed {
+        self.is_closed = true
+        self.say(ALERT, bytes([1, u8(CLOSE_NOTIFY)]))
+    }
+}
+
+/// Add a record to what there is to send.
+fn Session.say(self, kind: Int, data: Bytes)
+    requires kind > 0 && kind < 256 && data.len() <= MAX_PLAIN
+{
+    self.to_send.push_bytes(match self.ours {
+        Some(keys) => keys.seal(self.crypto, kind, data),
+        None => plain_record(kind, data),
+    })
+}
+
+/// Send new keys' first message, and use them from here on.
+fn Session.renew_ours(self) {
+    self.say(HANDSHAKE, message(KEY_UPDATE, bytes([0])))
+    self.ours = self.ours.map(Keys.renewed)
+}
+
+fn unexpected(what: Str) -> Fault {
+    Fault { alert: UNEXPECTED_MESSAGE, why: "the server sent {what} when it should not" }
+}
+
+/// Take in all whole records of `incoming`.
+fn Session.take_records(self) -> Result<Nil, Fault> {
+    let data = take(self.incoming)
+    var at = 0
+    // What comes after the end is not TLS any more.
+    while !self.has_ended && data.len() >= at + HEADER {
+        let header = data[at..at + HEADER]
+        let size = int(header.u16_be(3))
+        if header[1] != 3 {
+            return Err(malformed("record: this is not TLS"))
+        }
+        if size > MAX_PLAIN + if self.theirs is Some(_) { MAX_ADDED } else { 0 } {
+            return Err(too_long())
+        }
+        let start = at + HEADER
+        if data.len() < start + size { break }
+        self.take_record(header, contents: data[start..start + size])?
+        at = start + size
+    }
+    if !self.has_ended { self.incoming = data[at..data.len()] }
+    Ok(nil)
+}
+
+fn Session.take_record(self, header: Bytes, contents: Bytes) -> Result<Nil, Fault> {
+    let kind = int(header[0])
+    // It means nothing, but looks like TLS 1.2 to what is between the sides.
+    if kind == CHANGE_CIPHER_SPEC && !self.is_open() && contents == bytes([1]) {
+        return self.pass_over()
+    }
+    match self.theirs {
+        None => self.take_contents(kind, contents),
+        Some(keys) if kind == DATA => {
+            let (inner, data) = keys.open(self.crypto, header, sealed: contents)?
+            self.take_contents(inner, data)
+        }
+        Some(_) => Err(unexpected("a record that is not encrypted")),
+    }
+}
+
+fn Session.take_contents(self, kind: Int, data: Bytes) -> Result<Nil, Fault> {
+    if kind != HANDSHAKE && self.part.len() > 0 {
+        return Err(unexpected("something else in the middle of a message"))
+    }
+    match kind {
+        HANDSHAKE if data.len() > 0 => {
+            self.part.push_bytes(data)
+            self.take_messages()
+        }
+        ALERT if data.len() == 2 => self.take_alert(int(data[1])),
+        DATA if self.is_open() => {
+            self.arrived.push_bytes(data)
+            Ok(nil)
+        }
+        _ => Err(unexpected("a record of kind {kind}")),
+    }
+}
+
+/// Take in a record that means nothing.
+fn Session.pass_over(self) -> Result<Nil, Fault> {
+    self.passed += 1
+    if self.passed > MAX_PASSED { Err(unexpected("one more record without a meaning")) } else { Ok(nil) }
+}
+
+fn Session.take_alert(self, code: Int) -> Result<Nil, Fault> {
+    if code == USER_CANCELED {
+        // The end comes right after it.
+        return self.pass_over()
+    }
+    if code == CLOSE_NOTIFY && self.is_open() {
+        self.has_ended = true
+        return Ok(nil)
+    }
+    // There is no use in an answer.
+    self.is_closed = true
+    if code != CLOSE_NOTIFY {
+        return Err(Fault { alert: CLOSE_NOTIFY, why: "the server ended TLS: {alert_name(code)}" })
+    }
+    Err(Fault { alert: CLOSE_NOTIFY, why: "the server ended TLS during the handshake" })
+}
+
+/// Take in all whole messages of `part`.
+fn Session.take_messages(self) -> Result<Nil, Fault> {
+    while self.part.len() >= 4 {
+        let size = int(self.part.u32_be(0)) & 0xff_ffff
+        if size > MAX_MESSAGE {
+            return Err(malformed("message: it is too long"))
+        }
+        if self.part.len() < 4 + size { break }
+        let whole = self.part[0..4 + size]
+        self.part = self.part[4 + size..self.part.len()]
+        self.take_message(int(whole[0]), whole)?
+    }
+    Ok(nil)
+}
+
+/// Take in the message `whole`: 4 bytes with its kind and length, and its
+/// contents.
+fn Session.take_message(self, kind: Int, whole: Bytes) -> Result<Nil, Fault> {
+    let contents = whole[4..whole.len()]
+    match (self.step, kind) {
+        (.Hello, SERVER_HELLO) => return self.take_hello(contents, whole),
+        (.Extensions, EXTENSIONS) => self.take_extensions(contents)?,
+        (.Certificate, CERTIFICATE_REQUEST) if !self.is_asked => self.take_request(contents)?,
+        (.Certificate, CERTIFICATE) => self.take_certificate(contents)?,
+        (.Proof, CERTIFICATE_PROOF) => self.take_proof(contents)?,
+        (.Finished, FINISHED) => return self.take_finished(contents, whole),
+        // For a later session, which starts anew here.
+        (.Nothing, TICKET) => return Ok(nil),
+        (.Nothing, KEY_UPDATE) => return self.take_key_update(contents),
+        _ => return Err(unexpected("a message of kind {kind}")),
+    }
+    self.messages.push_bytes(whole)
+    Ok(nil)
+}
+
+/// An error if more came with the last message before new keys: it would have
+/// the wrong ones.
+fn Session.is_last(self) -> Result<Nil, Fault> {
+    if self.part.len() == 0 { Ok(nil) } else { Err(unexpected("a message with old keys")) }
+}
+
+/// Send a ClientHello, with the server's cookie if this is the second.
+fn Session.say_hello(self, cookie: Option<Bytes>) -> Result<Nil, Fault> {
+    let share = (self.crypto.public_key)(self.group, self.private_key).ok_or(Fault {
+        alert: HANDSHAKE_FAILURE, why: "the random bytes do not make a key",
+    })?
+    let hello = ClientHello {
+        random: self.random[0..32], id: self.random[32..64], host: self.host,
+        group: self.group, share, cookie,
+    }.to_message()
+    self.messages.push_bytes(hello)
+    self.say(HANDSHAKE, hello)
+    Ok(nil)
+}
+
+fn Session.take_hello(self, contents: Bytes, whole: Bytes) -> Result<Nil, Fault> {
+    let hello = ServerHello.parse(contents, id: self.random[32..64])?
+    if self.cipher.unwrap_or(hello.cipher) != hello.cipher {
+        return Err(illegal("the server chose another cipher the second time"))
+    }
+    self.cipher = Some(hello.cipher)
+    let digest = hello.cipher.digest()
+    match hello.kind {
+        .Again { group, cookie } => {
+            if self.is_second {
+                return Err(unexpected("a second HelloRetryRequest"))
+            }
+            self.is_second = true
+            if let Some(code) = group { self.use_group(code)? }
+            self.messages = message(HASH_OF_FIRST, digest.of(self.messages)) + whole
+            self.change_cipher()
+            self.say_hello(cookie)
+        }
+        .Share { group, key } => {
+            if group != self.group.code() {
+                return Err(illegal("the server sent a key of another group"))
+            }
+            self.is_last()?
+            let shared = (self.crypto.shared_secret)(self.group, self.private_key, key)
+                .ok_or(illegal("the server sent a bad key"))?
+            self.messages.push_bytes(whole)
+            self.secret = digest.handshake_secret(shared)
+            self.use_secrets(hello.cipher, client: "c hs traffic", server: "s hs traffic")
+            self.step = .Extensions
+            Ok(nil)
+        }
+    }
+}
+
+/// Take a new private key, for the group `code`, which the server wants.
+fn Session.use_group(self, code: Int) -> Result<Nil, Fault> {
+    // The keys before were for the only other one there is.
+    if code != Group.P256.code() {
+        return Err(illegal("the server asked for a key of a group that was not offered"))
+    }
+    self.group = .P256
+    // Not all 32 bytes are a key for this one, but nearly all are.
+    for i in 1..(RANDOM - PRIVATE) / KEY_SIZE {
+        let at = PRIVATE + i * KEY_SIZE
+        self.private_key = self.random[at..at + KEY_SIZE]
+        if (self.crypto.public_key)(self.group, self.private_key) is Some(_) { break }
+    }
+    Ok(nil)
+}
+
+/// Send the record that makes this look like TLS 1.2.
+fn Session.change_cipher(self) {
+    self.to_send.push_bytes(plain_record(CHANGE_CIPHER_SPEC, bytes([1])))
+}
+
+/// Protect records with secrets made from the latest one and all messages so
+/// far.
+fn Session.use_secrets(self, cipher: Cipher, client: Str, server: Str) {
+    let digest = cipher.digest()
+    self.ours = Some(Keys(cipher, digest.derive(self.secret, client, self.messages)))
+    self.theirs = Some(Keys(cipher, digest.derive(self.secret, server, self.messages)))
+}
+
+fn Session.take_extensions(self, contents: Bytes) -> Result<Nil, Fault> {
+    let what = "EncryptedExtensions"
+    let reader = Reader(contents)
+    let extensions = reader.vector(2).ok_or(malformed(what))?
+    if !reader.is_done() {
+        return Err(malformed(what))
+    }
+    // Nothing in those two matters here.
+    only_kinds(extensions_in(extensions, what)?, known: [SERVER_NAME, GROUPS], what)?
+    self.step = .Certificate
+    Ok(nil)
+}
+
+fn Session.take_request(self, contents: Bytes) -> Result<Nil, Fault> {
+    let bad = malformed("CertificateRequest")
+    let reader = Reader(contents)
+    // The first is for requests after the handshake.
+    if reader.vector(1) != Some(bytes(0)) { return Err(bad) }
+    let found = extensions_in(reader.vector(2).ok_or(bad)?, "CertificateRequest")?
+    if !reader.is_done() || extension(found, SIGNATURES) is None { return Err(bad) }
+    self.is_asked = true
+    Ok(nil)
+}
+
+fn Session.take_certificate(self, contents: Bytes) -> Result<Nil, Fault> {
+    let bad = malformed("Certificate")
+    let reader = Reader(contents)
+    if reader.vector(1) != Some(bytes(0)) { return Err(bad) }
+    let entries = Reader(reader.vector(3).ok_or(bad)?)
+    if !reader.is_done() || entries.is_done() { return Err(bad) }
+    var sent: List<Bytes> = []
+    while !entries.is_done() {
+        sent.push(entries.vector(3).ok_or(bad)?)
+        // Nothing was asked for that could be in there.
+        only_kinds(extensions_in(entries.vector(2).ok_or(bad)?, "Certificate")?, known: [], what: "Certificate")?
+    }
+    let key = check_server(sent, self.host, self.now, self.trust).map_err(fn(problem) {
+        Fault { alert: alert_for(problem), why: "invalid peer certificate: {problem.message()}" }
+    })?
+    self.key = Some(key)
+    self.step = .Proof
+    Ok(nil)
+}
+
+fn alert_for(problem: Problem) -> Int {
+    match problem {
+        .UnknownIssuer => UNKNOWN_AUTHORITY,
+        .NotYet | .Expired => EXPIRED,
+        _ => BAD_CERTIFICATE,
+    }
+}
+
+/// The server signed all messages so far, to show that it has the
+/// certificate's key.
+fn Session.take_proof(self, contents: Bytes) -> Result<Nil, Fault> {
+    let bad = malformed("CertificateVerify")
+    let reader = Reader(contents)
+    let code = reader.number(2).ok_or(bad)?
+    let signature = reader.vector(2).ok_or(bad)?
+    if !reader.is_done() { return Err(bad) }
+    let signing = signing_for(code).ok_or(illegal("the server signed in a way that was not offered"))?
+    let key = self.key.ok_or(unexpected("no certificate"))?
+    if !signing.fits(key) {
+        return Err(illegal("the server signed in a way that is not for its key"))
+    }
+    let content = bytes([' '].repeat(64)) + bytes("TLS 1.3, server CertificateVerify") + bytes(1) + self.hash_so_far()?
+    if !(self.trust.is_signed)(signing, key.bits, content, signature) {
+        return Err(Fault { alert: DECRYPT_ERROR, why: "the server does not have its certificate's key" })
+    }
+    self.step = .Finished
+    Ok(nil)
+}
+
+fn Session.hash_so_far(self) -> Result<Bytes, Fault> {
+    Ok(self.chosen()?.digest().of(self.messages))
+}
+
+fn Session.chosen(self) -> Result<Cipher, Fault> { self.cipher.ok_or(unexpected("no ServerHello")) }
+
+/// The server ends the handshake, and so do we.
+fn Session.take_finished(self, contents: Bytes, whole: Bytes) -> Result<Nil, Fault> {
+    let cipher = self.chosen()?
+    let digest = cipher.digest()
+    let proof = fn(keys: Option<Keys>) { keys.map(fn(some) { digest.proof(secret: some.secret, messages: self.messages) }).unwrap_or(bytes(0)) }
+    if !is_same(contents, proof(self.theirs)) {
+        return Err(Fault { alert: DECRYPT_ERROR, why: "the server saw another handshake" })
+    }
+    self.is_last()?
+    self.messages.push_bytes(whole)
+    let seen = bytes(self.messages)
+    if !self.is_second { self.change_cipher() }
+    if self.is_asked {
+        // There is none.
+        self.say_message(message(CERTIFICATE, vector(1, bytes(0)) + vector(3, bytes(0))))
+    }
+    self.say_message(message(FINISHED, proof(self.ours)))
+    // What follows is protected with keys that the client's end has no part in.
+    self.messages = bytes(seen)
+    self.secret = digest.next(secret: self.secret, fresh: bytes(digest.size()))
+    self.use_secrets(cipher, client: "c ap traffic", server: "s ap traffic")
+    // Nothing needs these any more.
+    self.messages = bytes(0)
+    self.secret = bytes(0)
+    self.private_key = bytes(0)
+    self.random = bytes(0)
+    self.step = .Nothing
+    Ok(nil)
+}
+
+fn Session.say_message(self, whole: Bytes)
+    requires whole.len() <= MAX_PLAIN
+{
+    self.messages.push_bytes(whole)
+    self.say(HANDSHAKE, whole)
+}
+
+/// Whether two are the same, without telling by the time it takes where they
+/// are not.
+fn is_same(a: Bytes, b: Bytes) -> Bool
+symmetric(a, b) {
+    a.len() == b.len() && (0..a.len()).iter().reduce(u8(0), fn(seen, i) { seen | (a[i] ^ b[i]) }) == 0
+}
+
+/// The server's next records have new keys. It may want us to change ours too.
+fn Session.take_key_update(self, contents: Bytes) -> Result<Nil, Fault> {
+    if contents != bytes([0]) && contents != bytes([1]) {
+        return Err(malformed("KeyUpdate"))
+    }
+    self.is_last()?
+    self.theirs = self.theirs.map(Keys.renewed)
+    if contents[0] == 1 && !self.is_closed { self.renew_ours() }
+    Ok(nil)
+}

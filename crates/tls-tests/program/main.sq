@@ -1,0 +1,41 @@
+// Checks a server's certificates, as the tests in ../tests/x509.rs tell it to:
+//
+//     program HOST SECONDS ROOTS CERTIFICATE...
+//
+// It believes the first ROOTS certificates, in hex like all, checks the others
+// as those that HOST sends, and prints what comes of it.
+use squire:crypto/Crypto
+use dns/Host
+use x509/{Certificate, Root, Trust, check_server}
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    let count = args[3].parse_int()?
+    let all = args.iter().skip(4).map(from_hex).to_list()
+    var roots: List<Root> = []
+    for der in all.iter().take(count) {
+        if let Some(one) = Certificate.parse(der) {
+            roots.push(Root { subject: one.subject, key: one.key, constraints: one.constraints })
+        }
+    }
+    let trust = Trust {
+        roots: fn(subject) { roots.iter().filter(fn(root) { root.subject == subject }).to_list() },
+        is_signed: fn(signing, key, message, signature) {
+            let kind = Signature.cases()[signing.scheme.index()]
+            Crypto.is_signed(kind, Digest.cases()[signing.hash.index()], public: key, message, signature)
+        },
+    }
+    let now = args[2].parse_int()?
+    match check_server(all.iter().skip(count).to_list(), Host.parse(args[1])?, now, trust) {
+        Ok(_) => print("good"),
+        Err(problem) => print(problem.message()),
+    }
+    Ok(nil)
+}
+
+fn from_hex(text: Str) -> Bytes {
+    let digit = fn(at: Int) {
+        let c = int(text.byte_at(at))
+        if c < 58 { c - 48 } else { c - 87 }
+    }
+    bytes((0..text.byte_len() / 2).iter().map(fn(i) { u8(digit(2 * i) * 16 + digit(2 * i + 1)) }).to_list())
+}

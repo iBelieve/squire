@@ -99,8 +99,8 @@ fn any_lent(types: List<Ty>) -> Bool {
 }
 
 /// Which copy of a function it is: its name, type arguments and which of its effect
-/// parameters suspend.
-pub record Key { name: Str, args: List<Ty>, effs: List<Bool> }
+/// parameters suspend, and whether it is for calls that are right for all that it asks of them.
+pub record Key { name: Str, args: List<Ty>, effs: List<Bool>, is_right: Bool = false }
 
 /// A copy of a function, as the name section names it: `fib`, `List.map<Int, Str>`.
 pub fn copy_name(name: Str, args: List<Ty>) -> Str {

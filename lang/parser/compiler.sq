@@ -12,6 +12,7 @@ use @/printing/Out
 use @/in_place/Small
 use @/constants/Data
 use @/gen/{For, Gen}
+use @/notes/Note
 use @/ops/{Op, Val, function_code}
 use @/scope/own_name
 use @/shapes/Shapes
@@ -19,8 +20,9 @@ use @/tree/Function
 use @/types/{Scheme, Ty}
 
 /// A copy of a function whose code is still to be made: for these type arguments, and
-/// whether each of its effect parameters suspends.
-pub record Copy { name: Str, args: List<Ty>, effs: List<Bool>, index: Int }
+/// whether each of its effect parameters suspends. If it `is_right`, it is for calls that are
+/// right for all that it asks of them, so that it does not check that.
+pub record Copy { name: Str, args: List<Ty>, effs: List<Bool>, is_right: Bool, index: Int }
 
 /// What a constant case holds.
 pub enum Constant {
@@ -62,8 +64,9 @@ pub class Compiler {
     /// table (handles.sq).
     var tables: Map<Int, Int>,
     var copies: Map<Key, Int>,
-    /// The functions that are small enough to compile in place, of those looked at.
-    var small: Map<Str, Option<Small>>,
+    /// The functions that are small enough to compile in place, of those looked at: without
+    /// the checks of what they ask of their caller, or with them.
+    var small: Map<(Str, Bool), Option<Small>>,
     /// The functions made for each type that needs them, by what they do and the type.
     var helpers: Map<(Str, Ty), Int>,
     /// The code of each copy that is used as a value, and the global with its closure: made
@@ -157,9 +160,9 @@ pub fn Compiler.arguments(self, name: Str, ty: Ty) -> (List<Ty>, List<Bool>) {
 fn Ty.in_and_out(self) -> Ty { match self { .Fn { params, ret, .. } => .Tuple(params + [ret]), _ => self } }
 
 /// The function that is the copy of `name` for these arguments, which is made if this is
-/// the first use of it.
-pub fn Compiler.copy(self, name: Str, args: List<Ty>, effs: List<Bool>) -> Result<Int, Str> {
-    let key = Key { name, args, effs }
+/// the first use of it. (See `Copy` for `is_right`.)
+pub fn Compiler.copy(self, name: Str, args: List<Ty>, effs: List<Bool>, is_right: Bool = false) -> Result<Int, Str> {
+    let key = Key { name, args, effs, is_right }
     if let Some(index) = self.copies.get(key) {
         return Ok(index)
     }
@@ -167,8 +170,17 @@ pub fn Compiler.copy(self, name: Str, args: List<Ty>, effs: List<Bool>) -> Resul
     let vals = params.iter().map(fn(param) { self.shapes.val(param) }).to_list()
     let index = self.m.add_func(self.m.func_type(params: vals, results: [self.shapes.val(ret)]))
     self.copies[key] = index
-    self.jobs.push(Copy { name, args, effs, index })
+    self.jobs.push(Copy { name, args, effs, is_right, index })
     Ok(index)
+}
+
+/// The notes of the conditions that the function `name` asks of its caller, if calls of it
+/// here are right for all of those (`is_right`).
+pub fn Compiler.asked(self, name: Str, is_right: Bool) -> List<Note> {
+    if !is_right {
+        return []
+    }
+    self.defs.fns[name].body.iter().map(fn(stmt) { match stmt.kind { .Contract(claim) if !claim.ensures => Some(claim.condition.note), _ => None } }).flatten().to_list()
 }
 
 /// Fail if the prover left the function out, as one that nothing calls.

@@ -10,7 +10,7 @@ use squire:launch/Launcher
 use @/args/one
 use @/files/{last_name, name_of}
 use @/place/Place
-use terminal/{cut, pad_end}
+use terminal/cut
 
 // The interfaces the shell passes on to what it starts, when they import
 // them.
@@ -166,7 +166,7 @@ pub fn ps() -> List<Str> {
 }
 
 fn ps_line(name: Str, component: Str, notes: Str) -> Str {
-    "{pad_end(name, 24)} {pad_end(component, 16)} {notes}"
+    "{name.pad_end(24)} {component.pad_end(16)} {notes}"
 }
 
 /// `squire build`: compile the Squire program in a file to a component, and
@@ -229,7 +229,7 @@ fn short(name: Str) -> Str {
 // `fib.wasm` for `fib.sq`, and `notes.wasm` for `notes`: where `squire
 // build` saves the component, unless told.
 fn wasm_name(source: Str) -> Str {
-    "{without(name: source, ending: ".sq")}.wasm"
+    "{source.strip_suffix(".sq").unwrap_or(source)}.wasm"
 }
 
 // A name for an instance of the component in `file`, not among `taken`:
@@ -238,7 +238,7 @@ fn instance_name(file: Str, taken: List<Str>) -> Str
     ensures !taken.contains(result)
 
 {
-    let plain = without(name: file, ending: ".wasm").chars().take(MAX_NAME).map(fn(c) { str(plain_char(c)) }).to_list()
+    let plain = file.strip_suffix(".wasm").unwrap_or(file).chars().take(MAX_NAME).map(fn(c) { str(plain_char(c)) }).to_list()
     let base = if plain.len() == 0 { "component" } else { plain.join("") }
     var name = base
     var n = 1
@@ -247,10 +247,6 @@ fn instance_name(file: Str, taken: List<Str>) -> Str
         name = "{base}-{n}"
     }
     name
-}
-
-fn without(name: Str, ending: Str) -> Str {
-    if name.ends_with(ending) { name.byte_slice(start: 0, end: name.byte_len() - ending.byte_len()) } else { name }
 }
 
 fn plain_char(c: Char) -> Char {

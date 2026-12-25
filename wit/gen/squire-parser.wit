@@ -153,6 +153,9 @@ interface syntax {
     /// of `x += value` where that is so.
     math: list<u32>,
     set-math: list<u32>,
+    /// The calls that are right for all that a function asks of them, and that function: of
+    /// those whose others are not.
+    right: list<tuple<u32, string>>,
     /// The methods that keep the rules of their object.
     kept: list<string>,
     /// The functions that it looked at, if it left out some that it takes for ones that

@@ -24,7 +24,7 @@ let F64_SQRT = Op.Plain(0x9f)
 pub fn Gen.run_builtin(self, name: Str, types: List<Ty>, ret: Ty) -> Result<Nil, Str> {
     match name {
         "print" | "str" | "assert" | "todo" | "embed_bytes" | "embed_text" | "hash" | "__key_order" | "min" | "max" => self.general(name, types),
-        "len" | "push" | "insert" | "pop" | "pop_first" | "list" | "slice" | "sort" | "bytes" => self.collections(name, types),
+        "len" | "push" | "push_all" | "insert" | "pop" | "pop_first" | "list" | "slice" | "sort" | "bytes" => self.collections(name, types),
         "int" | "float" | "char" | "u8" | "u16" | "u32" | "u64" | "s8" | "s16" | "s32" | "abs" | "signed" | "unsigned" | "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "hex" => self.numbers(name, types, ret),
         "u16_be" | "u16_le" | "u32_be" | "u32_le" | "u64_be" | "u64_le" => {
             self.read(name)
@@ -198,12 +198,15 @@ fn Gen.pick(self, ty: Ty, is_min: Bool) -> Result<Nil, Str> {
     Ok(nil)
 }
 
-/// Push the start and end of the range on the stack.
-fn Gen.range_ends(self) {
-    let range = self.c.m.rt_type("range")
-    let local = self.local(.Ref(range))
-    self.emit_all([.LocalTee(local), .Get { ty: range, field: 0 }])
-    self.get_field(local, ty: range, field: 1)
+/// The function of the runtime that `bytes` is for a value of the type.
+fn Ty.to_bytes(self) -> Option<Str> {
+    match self {
+        .Integer(.S64) => Some("bytes_zeros"),
+        .Str => Some("bytes_of_str"),
+        .Bytes => Some("bytes_copy"),
+        .List(_) => Some("bytes_of_list"),
+        _ => None,
+    }
 }
 
 /// One for lists and Bytes.
@@ -212,23 +215,18 @@ fn Gen.collections(self, name: Str, types: List<Ty>) -> Result<Nil, Str> {
     match name {
         "len" => return self.len_of(ty),
         "list" => return self.list_of(ty),
-        "bytes" => self.run(match ty {
-            .Integer(.S64) => "bytes_zeros",
-            .Str => "bytes_of_str",
-            .Bytes => "bytes_copy",
-            .List(_) => "bytes_of_list",
-            _ => return Err(bad(name, types)),
-        }),
+        "bytes" => self.run(ty.to_bytes().ok_or(bad(name, types))?),
         _ if ty is .Bytes => self.run("bytes_{name}"),
         _ if !(ty is .List(_)) => return Err(bad(name, types)),
         "push" => self.emit(.Call(self.c.list_push(ty)?)),
+        "push_all" => self.emit(.Call(self.c.list_push_all(ty)?)),
         "insert" => self.emit(.Call(self.c.list_insert(ty)?)),
         "pop" => self.emit(.Call(self.c.list_pop(ty)?)),
         "pop_first" => self.emit(.Call(self.c.list_pop_first(ty)?)),
         "slice" => self.emit(.Call(self.c.list_slice(ty)?)),
         _ => self.emit(.Call(self.c.list_sort(ty)?)),
     }
-    if name == "push" || name == "insert" {
+    if ["push", "push_all", "insert"].contains(name) {
         self.emit(.I32(0))
     }
     Ok(nil)

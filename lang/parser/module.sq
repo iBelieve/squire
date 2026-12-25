@@ -348,15 +348,13 @@ fn Parts.named(self, names: Names, kept: Kept) -> Out {
     // A world's console can be the runtime's `print` too: its own name goes first.
     var by_number: List<Option<Str>> = [None].repeat(self.imports.len() + kept.defined.len() + 1)
     for (func, name) in names.funcs {
-        if let Some(number) = kept.numbers[int(func)] {
-            if by_number[number] is None {
-                by_number[number] = Some(name)
-            }
+        if let Some(number) = kept.numbers[int(func)] and by_number[number] is None {
+            by_number[number] = Some(name)
         }
     }
     // Every function of the program has a name, which a tool tells it from the
     // runtime's by.
-    for number in kept.numbers[int(self.runtime_funcs)..kept.numbers.len()].iter().flatten().to_list() {
+    for number in kept.numbers[int(self.runtime_funcs)..kept.numbers.len()].iter().flatten() {
         if by_number[number] is None {
             by_number[number] = Some("func.{number}")
         }

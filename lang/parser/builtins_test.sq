@@ -27,6 +27,8 @@ test "built-in functions of lists and Bytes" {
     assert_eq(given("len", [INT]), "takes a list, Bytes or range, not Int")
     assert_eq((given("push", [ints, INT]), given("push", [.Bytes, .Integer(.U8)])), ("Nil", "Nil"))
     assert_eq(given("push", [ints, .Str]), "the list should be List<Str>, not List<Int>")
+    assert_eq((given("push_all", [ints, ints]), given("push_all", [ints])), ("Nil", "takes 2 arguments, not 1"))
+    assert_eq((given("push_all", [.Bytes, .Bytes]), given("push_all", [ints, .List(.Str)])), ("the list should be List<_>, not Bytes", "the list to add should be List<Int>, not List<Str>"))
     assert_eq((given("insert", [ints, INT, INT]), given("pop", [ints]), given("pop_first", [.Bytes])), ("Nil", "Int", "U8"))
     let lists = [Ty.Range, .Bytes, .Str, ints, INT].iter().map(fn(ty) { given("list", [ty]) }).to_list()
     assert_eq(lists, ["List<Int>", "List<U8>", "List<Char>", "List<Int>", "takes a range, string or list, not Int"])

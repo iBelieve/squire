@@ -113,21 +113,10 @@ pub fn Gen.for_loop(self, name: Str, is_boxed: Bool, items: Expr, body: List<Stm
 /// Set the locals of a loop over `items`, a `ty`, as it starts. Its body `waits` if it may
 /// suspend.
 fn Gen.begin_round(self, round: Round, items: Expr, ty: Ty, walked: Ty, waits: Bool) -> Result<Nil, Str> {
-    // `a..b` written here needs no Range.
-    if let .Binary { op: .To, left, right } = items.runs() {
-        self.expr(left)?
-        self.emit(.LocalSet(round.i))
-        self.expr(right)?
-        self.emit(.LocalSet(round.end))
-        return Ok(nil)
-    }
     self.expr(items)?
     if ty is .Range {
-        let range = self.c.m.rt_type("range")
-        let local = self.local(.Ref(range))
-        self.emit_all([.LocalTee(local), .Get { ty: range, field: 0 }, .LocalSet(round.i)])
-        self.get_field(local, ty: range, field: 1)
-        self.emit(.LocalSet(round.end))
+        self.range_ends()
+        self.emit_all([.LocalSet(round.end), .LocalSet(round.i)])
         return Ok(nil)
     }
     if ty is .Bytes {

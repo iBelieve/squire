@@ -9,6 +9,7 @@ use @/rules/KEEPER
 use @/tree/{Claim, Expr, Function, Name, Op as Sign, Stmt, StmtKind}
 use @/types/{INT, Ty}
 use @/steps/shares_late
+use @/gen/For
 
 /// A function's body: its parameters bound, and its value left as its result. A closure's has
 /// `captures`, what the names that it captured are.
@@ -163,6 +164,7 @@ pub fn Gen.closure(self, def: Function, ty: Ty, is_named: Bool) -> Result<Nil, S
 fn Gen.kept_as(self, binding: Binding) -> Val {
     match binding {
         .Local(local) | .Closure(ClosureArg { value: local, .. }) | .Function { value: local, .. } => self.locals[local],
+        .Range { .. } => .Ref(self.c.m.rt_type("range")),
         .Captured { env, field, .. } => self.c.shapes.env_field(env, field),
         .Boxed { ty, .. } | .CapturedBox { ty, .. } => .Ref(ty),
         // Code compiled in place makes no function.
@@ -422,8 +424,11 @@ fn Gen.let_name(self, name: Name, value: Expr) -> Result<Nil, Str> {
     Ok(nil)
 }
 
+/// Whether all calls that this copy is for are right for the claim.
+pub fn For.is_right_for(self, claim: Claim) -> Bool { self.right.iter().any(fn(note) { note === claim.condition.note }) }
+
 fn Gen.claim(self, claim: Claim) -> Result<Nil, Str> {
-    if claim.condition.note.is_proved {
+    if claim.condition.note.is_proved || self.context.copy.is_right_for(claim) {
         return Ok(nil)
     }
     self.expr(claim.condition)?

@@ -33,6 +33,9 @@ pub record Proofs {
     /// of `x += value` where that is so.
     math: List<U32>,
     set_math: List<U32>,
+    /// The calls that are right for all that a function asks of them, and that function: of
+    /// those whose others are not.
+    right: List<(U32, Str)>,
     /// The methods that keep the rules of their object.
     kept: List<Str>,
     /// The functions that it looked at, if it left out some that it takes for ones that
@@ -55,11 +58,11 @@ pub enum Making {
 pub record Given { runtime: Runtime, consts: Consts, proofs: Proofs, making: Making }
 
 /// What a session keeps of its inputs, to compile the last one: what was checked before the
-/// session was forked, such as the prelude, and the last input. A REPL's other inputs would
-/// only fill its memory.
+/// session was forked, such as the prelude, the code made for a world's imports, and the last
+/// input. A REPL's other inputs would only fill its memory.
 pub class Kept {
     /// The inputs from before, in order.
-    before: List<Part>,
+    var before: List<Part>,
     var last: Option<Part>,
     /// How many notes all of its inputs had, those that are kept no more too.
     var notes: Int,
@@ -86,6 +89,12 @@ pub fn Kept.fork(self) -> Kept { Kept { before: self.parts(), last: None, notes:
 pub fn Kept.add(self, code: List<Stmt>, notes: List<Note>, keepers: List<Str>) {
     self.last = Some(Part { code, first: self.notes, notes, keepers })
     self.notes += notes.len()
+}
+
+/// The inputs after the last one use it.
+pub fn Kept.keep_last(self) {
+    self.before = self.parts()
+    self.last = None
 }
 
 /// Forget the last input. The numbers of notes go on after its own.
@@ -128,6 +137,10 @@ pub fn Kept.module(self, checker: Checker, known: Given) -> Result<Bytes, Str> {
 fn mark(parts: List<Part>, proofs: Proofs, is_right: Bool) {
     for n in proofs.proved {
         note(parts, n).is_proved = is_right
+    }
+    for (n, name) in proofs.right {
+        let of = note(parts, n)
+        if is_right { of.right_for.push(name) } else { of.right_for = [] }
     }
     for n in proofs.fitting {
         note(parts, n).fits = is_right

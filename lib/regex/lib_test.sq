@@ -68,7 +68,7 @@ test "what is skipped on the way" {
     // At every place in the 16 bytes that are looked at together.
     for before in 0..18 {
         for dots in [0, 1, 15, 16, 17] {
-            let text = "{["."].repeat(before).join("")}ab{["."].repeat(dots).join("")}éab"
+            let text = "{".".repeat(before)}ab{".".repeat(dots)}éab"
             assert_eq(ab.find_all(text).map(fn(found) { found.start }).to_list(), [before, before + dots + 4])
             assert_eq(other.find(text).map(fn(found) { found.start }), Some(before + dots + 2))
         }
@@ -76,7 +76,7 @@ test "what is skipped on the way" {
 }
 
 test "patterns that are slow elsewhere" {
-    let text = ["a"].repeat(2000).join("")
+    let text = "a".repeat(2000)
     for pattern in ["(a*)*b", "(a|aa)+$b", r"(?:a?){50}a{50}b"] {
         assert_eq(all(pattern, text)?, [])
     }

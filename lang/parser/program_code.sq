@@ -40,7 +40,7 @@ fn Compiler.generate(self, job: Copy) -> Result<Nil, Str> {
     let def = self.defs.fns[job.name]
     let (params, ret) = self.signature(job.name, job.args)?
     let name = copy_name(job.name, job.args)
-    let copy = For { types: self.body_types(job.name, job.args), effs: job.effs }
+    let copy = For { types: self.body_types(job.name, job.args), effs: job.effs, right: self.asked(job.name, job.is_right) }
     if def.writes_stream() is Some(_) {
         return self.writer_function(name, job.index, params, ret, fn(index, vals, ends) {
             let gen = Gen.new(self, "{name}.writer", copy, vals, ret: ends)

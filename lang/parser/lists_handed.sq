@@ -236,10 +236,8 @@ fn Checker.hand_on_place(self, dest: Dest, expr: Expr, place: Place, kind: Optio
         return Ok(nil)
     }
     let is_frozen = kind is Some(_) && self.list_frozen(expr)? is Some(_)
-    if let (.Change, Some(of)) = (dest, kind) {
-        if self.moves_list(place, of, is_frozen)? {
-            return Ok(nil)
-        }
+    if let (.Change, Some(of)) = (dest, kind) and self.moves_list(place, of, is_frozen)? {
+        return Ok(nil)
     }
     if let Some((depth, has)) = self.gives_all(place) {
         expr.note.shares(if has == .Out { .IfHeld } else { .No })
@@ -273,11 +271,9 @@ fn Checker.moves_list(self, place: Place, kind: Collection, is_frozen: Bool) -> 
     if let Some(why) = self.why_not_moved(place, kind, is_frozen) {
         return Err(why)
     }
-    if let (0, Some((depth, local))) = (place.fields.len(), self.local(place.root)) {
-        if local.gives_away() {
-            self.moved.all.insert((depth, place.root), Move.sure(self.at))
-            return Ok(true)
-        }
+    if let (0, Some((depth, local))) = (place.fields.len(), self.local(place.root)) and local.gives_away() {
+        self.moved.all.insert((depth, place.root), Move.sure(self.at))
+        return Ok(true)
     }
     Ok(false)
 }
@@ -293,7 +289,7 @@ pub fn Checker.why_not_moved(self, place: Place, kind: Collection, is_frozen: Bo
     let copy = kind.copy(place.copied())
     let found = self.local(root)
     if let Some((_, local)) = found {
-        if let (true, Some(lender)) = (place.only_items(), local.lender) {
+        if place.only_items() and let Some(lender) = local.lender {
             return Some(lent_list_error(shown, root, lender, kind, copy))
         }
         if is_whole && local.gives_away() {
@@ -327,11 +323,9 @@ pub fn Checker.reads_at(self, local: Local, value: Expr, ty: Ty) {
 
 /// The list in the variable `root` itself goes on to something that may keep it.
 fn Checker.kept_by_other(self, root: Str) {
-    if let Some((_, local)) = self.local(root) {
-        if let Some(note) = local.reads {
-            note.only_read = false
-            local.reads = None
-        }
+    if let Some((_, local)) = self.local(root) and let Some(note) = local.reads {
+        note.only_read = false
+        local.reads = None
     }
 }
 
@@ -383,11 +377,9 @@ pub fn Checker.names_differ(self, expr: Expr) -> Result<Nil, Str> {
     for around in self.loops + self.heads {
         around.places_changed.push(place)
     }
-    if let (true, Some((depth, _))) = (place.only_items(), self.local(root)) {
-        if let Some(Move { at, is_kept: true, .. }) = self.moved.all.get((depth, root)) {
-            let kind = self.kind_at(root)
-            return Err("the {kind.noun()} in {root} was given away on line {at.line}, and what has it would not change with it: to go on changing {root}, give a copy there: {kind.copy(root)}")
-        }
+    if place.only_items() and let Some((depth, _)) = self.local(root) and let Some(Move { at, is_kept: true, .. }) = self.moved.all.get((depth, root)) {
+        let kind = self.kind_at(root)
+        return Err("the {kind.noun()} in {root} was given away on line {at.line}, and what has it would not change with it: to go on changing {root}, give a copy there: {kind.copy(root)}")
     }
     for old in self.snapshots.all {
         if !old.place.holds_items(place) {
@@ -523,7 +515,7 @@ pub fn Checker.not_lost(self, expr: Expr, ty: Ty) -> Result<Nil, Str> {
     let Some(place) = expr.place() else {
         return Err("nothing keeps the {kind.noun()} this changes, so the change is lost: change it where it is kept, or name it first (var x = ...)")
     }
-    if let (true, Some((_, local))) = (place.only_items(), self.local(place.root)) {
+    if place.only_items() and let Some((_, local)) = self.local(place.root) {
         local.only_changed += 1
     }
     Ok(nil)

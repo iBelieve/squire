@@ -104,7 +104,7 @@ fn Checker.have_parts(self, names: List<Str>, looked: Looked) {
 
 /// The names of a pattern are lent the parts of `value`, of type `ty`.
 fn Checker.lends(self, value: Expr, ty: Ty) {
-    if let (true, Some(place)) = (self.has_lists(ty), value.place()) {
+    if self.has_lists(ty) and let Some(place) = value.place() {
         self.lends_part(place.root)
     }
 }

@@ -119,7 +119,7 @@ test "a program is read, and then checked with its world" {
 test "a checked program becomes a module" {
     let checker = Checker.new()
     let _ = checker.code("fn twice(n: Int) -> Int {{ n * 2 }}\nlet four = twice(2)", 1, None).map_err(fn(e) { e.problems[0].message })?
-    let proofs = Proofs { proved: [], fitting: [], indexes: [], set_indexes: [], math: [], set_math: [], kept: [], covered: None }
+    let proofs = Proofs { proved: [], fitting: [], indexes: [], set_indexes: [], math: [], set_math: [], right: [], kept: [], covered: None }
     let given = Given { runtime: small_runtime(), consts: Consts { numbers: [u32(0)], texts: [], bytes: [] }, proofs, making: .Program }
     // What every module starts with.
     assert_eq(checker.module(given)?.slice(start: 0, end: 8), bytes("\0asm") + bytes([1, 0, 0, 0]))

@@ -558,10 +558,8 @@ pub fn Checker.own_node(self) -> Int {
 /// suspends, so does this code.
 pub fn Checker.calls(self, ty: Ty, what: Str) {
     // A call making an Iter runs nothing yet: the loop using it does.
-    if let .Fn { ret, eff, .. } = self.resolve(ty) {
-        if !(self.resolve(ret) is .Iter { .. }) {
-            self.reaches(eff, what)
-        }
+    if let .Fn { ret, eff, .. } = self.resolve(ty) and !(self.resolve(ret) is .Iter { .. }) {
+        self.reaches(eff, what)
     }
 }
 

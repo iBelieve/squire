@@ -462,5 +462,5 @@ fn two_digits(n: Int) -> Str
     requires n >= 0 && n < 100
 
 {
-    if n < 10 { "0{n}" } else { "{n}" }
+    str(n).pad_start(2, fill: '0')
 }

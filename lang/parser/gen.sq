@@ -6,6 +6,7 @@
 // `match` are blocks, and `break`, `continue` and `return` branch out of them.
 use @/compiler/Compiler
 use @/concrete/lent
+use @/notes/Note
 use @/ops/{END, I32_ADD, I32_GE_U, Op, UNREACHABLE, Val, function_code}
 use @/sites/Suspending
 use @/structs/{EXTEND, EXTEND_U, WRAP, packed}
@@ -23,8 +24,9 @@ pub let NEVER_RETURN = [
 ]
 
 /// What a copy of a function is for: its type arguments, and whether each of its effect
-/// parameters suspends.
-pub record For { types: List<Ty>, effs: List<Bool> }
+/// parameters suspends. If it is for calls that are right for all that the function asks of
+/// them, it does not check that: `right` has the notes of those conditions.
+pub record For { types: List<Ty>, effs: List<Bool>, right: List<Note> = [] }
 
 /// How code reaches a name.
 pub enum Binding {
@@ -35,6 +37,8 @@ pub enum Binding {
     Captured { local: Int, env: Int, field: Int },
     /// A box that this closure captured.
     CapturedBox { local: Int, env: Int, field: Int, ty: Int },
+    /// A Range: where it starts and ends, in two locals.
+    Range { start: Int, end: Int },
     /// An Iter: no value, but the call that makes it.
     Iter(IterCall),
     /// A function literal passed to code compiled into its caller: a call of it is its code.
@@ -334,6 +338,19 @@ pub fn Gen.take_number(self) -> Option<Op> {
     self.take_constant().map(fn(n) { Op.I64(n) })
 }
 
+/// Push the start and the end of the Range on the stack in its place. One that the code so far
+/// ends with making is not made.
+pub fn Gen.range_ends(self) {
+    let range = self.c.m.rt_type("range")
+    if self.code.last() == Some(.New(range)) {
+        let _ = self.code.pop()
+        return nil
+    }
+    let local = self.local(.Ref(range))
+    self.emit_all([.LocalTee(local), .Get { ty: range, field: 0 }])
+    self.get_field(local, ty: range, field: 1)
+}
+
 /// Cut the i64 on the stack to an i32. One that was just made of an i32 is that again: the
 /// parts of a calculation on 32-bit integers are i64s only where something else looks.
 pub fn Gen.wrap(self) {
@@ -501,6 +518,7 @@ pub fn Gen.get(self, binding: Binding) {
         .Closure(ClosureArg { value: local, .. }) | .Function { value: local, .. } | .Local(local) => self.emit(.LocalGet(local)),
         .Constant(op) => self.emit(op),
         .Late(code) => self.emit_all(code),
+        .Range { start, end } => self.emit_all([.LocalGet(start), .LocalGet(end), .New(self.c.m.rt_type("range"))]),
         .Text(_) => assert(false, "only a name's value makes the string"),
         .Split(_) => assert(false, "a list held in locals is only named to reach an item"),
         .Boxed { local, ty } => self.get_field(local, ty, field: 0),

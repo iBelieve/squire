@@ -59,6 +59,7 @@ pub fn changes(name: &str) -> bool {
     matches!(
         name,
         "push"
+            | "push_all"
             | "insert"
             | "pop"
             | "pop_first"
@@ -286,6 +287,26 @@ pub const BUILTINS: &[Builtin] = &[
             let mut items = items.change();
             interp.check_len(items.len() + 1)?;
             items.push(item);
+            Ok(Value::Nil)
+        },
+    },
+    Builtin {
+        name: "push_all",
+        // It charges for the items it copies.
+        walks: false,
+        method: true,
+        effect: Does::Changes,
+        doc: "xs.push_all(more)   add a copy of each item of the list more to the end of the list xs",
+        run: |interp, args| {
+            let (Value::List(items), Value::List(more)) = (&args[0], &args[1]) else {
+                return Err("bad arguments".into());
+            };
+            interp.changeable(items)?;
+            // A copy first: they can be the same list.
+            let more = copied(&more.borrow());
+            interp.charge_builtin(more.len())?;
+            interp.check_len(items.borrow().len() + more.len())?;
+            items.change().extend(more);
             Ok(Value::Nil)
         },
     },

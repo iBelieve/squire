@@ -95,10 +95,8 @@ pub fn started_call(at: Pos, call: Expr) -> Option<Expr> {
 pub fn Checker.start_type(self, call: Expr) -> Result<Ty, Str> {
     let .Call { callee, args } = call.kind else { return Err("start takes a call") }
     let .Fn(def) = callee.kind else { return Err("start takes a call") }
-    if let Some(name) = called_variable(def) {
-        if self.kind_of(name) is Some(.Var) {
-            return Err("{name} is a var, which can change before the task runs: start a let of what it holds, like let now = {name}")
-        }
+    if let Some(name) = called_variable(def) and self.kind_of(name) is Some(.Var) {
+        return Err("{name} is a var, which can change before the task runs: start a let of what it holds, like let now = {name}")
     }
     self.use_global(START)
     if self.top_never is Some(_) && !self.in_test && self.functions.len() == 0 {
@@ -156,7 +154,7 @@ pub fn Checker.note_starts(self, input: Input) -> Result<Nil, Str> {
     }
     for stmt in input.program {
         for name in stmt.kind.defined() {
-            if let (true, Some((key, "drop"))) = (reached.contains(name), method_parts(name)) {
+            if reached.contains(name) and let Some((key, "drop")) = method_parts(name) {
                 self.at = stmt.at
                 return Err("{name} starts a task, and what drops a {key} may be code that no task can start in: start it before")
             }

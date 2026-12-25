@@ -72,7 +72,11 @@ pub fn Session.code(self, source: Str, line: U32, waits: Option<List<Bool>>) -> 
     self.checker.made_lines = if waits is Some(_) { (0, NO_LINE) } else { (0, 0) }
     self.checker.import_waits = list(waits.unwrap_or([]))
     self.checker.data_lets = true
-    self.check(stmts.iter().map(fn(stmt) { Placed { file: 0, stmt, in_library: false, in_fake: false } }).to_list(), wants_all: false)
+    let checked = self.check(stmts.iter().map(fn(stmt) { Placed { file: 0, stmt, in_library: false, in_fake: false } }).to_list(), wants_all: false)?
+    if waits is Some(_) {
+        self.kept.keep_last()
+    }
+    Ok(checked)
 }
 
 /// Read a program's files, for its tests or not, to check them next. Gives what it is
