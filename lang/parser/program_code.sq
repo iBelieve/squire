@@ -244,6 +244,9 @@ pub fn Compiler.run_export(self, name: Str, main: Int, suspends: Bool) {
     let run = self.m.add_func(self.m.rt_type("run"))
     self.m.name_func(run, name)
     // A program that can suspend runs as tasks.
+    if suspends {
+        self.m.declare(main)
+    }
     let start = if suspends { [Op.RefFunc(main), .Call(self.m.rt("run_program"))] } else { [Op.Call(main)] }
     let caught = [Op.Block(Some(.Ref(self.m.rt_type("bytes")))), .Try { tag: self.m.rt_tag("fail"), label: 0 }]
     self.m.define_func(run, function_code([], caught + start + [END, .Call(self.m.rt("ok_result")), RETURN, END, .Call(self.m.rt("err_result"))]))

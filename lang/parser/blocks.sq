@@ -4,6 +4,7 @@
 // last statement's.
 use @/gen/{Binding, ClosureArg, Gen, Inline, Loop, Reading}
 use @/ops/{DROP, I32_EQZ, UNREACHABLE, Val}
+use @/sites/Cleanup
 use @/own/map_types
 use @/rules/KEEPER
 use @/tree/{Claim, Expr, Function, Name, Op as Sign, Stmt, StmtKind}
@@ -65,13 +66,26 @@ fn Gen.begin_function(self, def: Function, params: List<Ty>, captures: Option<Li
 /// The code of a function with an `ensures`: a `return` in it goes to its end.
 pub fn Gen.body(self, body: List<Stmt>) -> Result<Nil, Str> {
     let result = self.local(self.val(self.context.ret))
-    let outer = self.context.inline
-    self.context.inline = Some(Inline { label: self.open(.Block(None)), result: Some(result), frames: self.frames.len() })
+    self.body_in(body, result)?
+    self.emit(.LocalGet(result))
+    Ok(nil)
+}
+
+/// The same, whose value goes in the local `result`. If the task stops there, the local
+/// `stopped` is set, if there is one, and it ends too.
+pub fn Gen.body_in(self, body: List<Stmt>, result: Int, stopped: Option<Int> = None) -> Result<Nil, Str> {
+    let label = self.open(.Block(None))
+    let frames = self.frames.len()
+    let outer = replace(self.context.inline, Some(Inline { label, result: Some(result), frames }))
+    let around = self.suspending.cleanup
+    if let Some(local) = stopped {
+        self.suspending.cleanup = Some(Cleanup { label, frames, stopped: local })
+    }
     self.block(body)?
+    self.suspending.cleanup = around
     self.context.inline = outer
     self.emit(.LocalSet(result))
     self.close()
-    self.emit(.LocalGet(result))
     Ok(nil)
 }
 

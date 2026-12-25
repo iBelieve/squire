@@ -206,6 +206,11 @@ fn called(callee: Option<Callee>) -> Str {
 fn Items.longer(self, kind: ExprKind) {
     match kind {
         .Block(body) | .Body(body) => self.block(body),
+        .Defer { body, cleanup } => {
+            self.label("defer")
+            self.block(cleanup)
+            self.block(body)
+        }
         .If { cond, then, otherwise } => {
             self.label("if {otherwise is Some(_)}")
             self.expr(cond)

@@ -3,7 +3,7 @@
 //     sha384(bytes("hello")).hex()
 //
 // They take the same time whatever is hashed: only its length shows. For a
-// `Secret`, there are `secret_sha512` and `secret_sha384`.
+// `Secret`, there are `secret_sha384` and `secret_sha512`.
 
 /// The round constants: the first 64 bits of the fractions of the cube roots
 /// of the first 80 primes.

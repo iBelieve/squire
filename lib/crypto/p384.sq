@@ -1,0 +1,260 @@
+// Numbers of the curve P-384, y^2 = x^3 - 3 x + b modulo the prime
+// 2^384 - 2^128 - 2^96 + 2^32 - 1, from NIST's SP 800-186. They are only for
+// what is public: the time some of this takes shows them.
+use @/curve/{Field, Point, of_curve}
+use @/hex/unhex
+
+/// How many bytes a number has.
+pub const SIZE = 48
+
+/// The bits of a part.
+const PART = (1 << 28) - 1
+
+/// A number modulo the prime, in 14 parts of 28 bits, the lowest first. They
+/// can be negative, and the top one has fewer bits. It stands for the number
+/// times 2^392, as the product of two such is quick to bring back below the
+/// prime (Montgomery's way).
+record Number {
+    a: Int
+    b: Int
+    c: Int
+    d: Int
+    e: Int
+    f: Int
+    g: Int
+    h: Int
+    i: Int
+    j: Int
+    k: Int
+    l: Int
+    m: Int
+    n: Int
+}
+
+/// 2^392 as such a number (so that a product with it makes one), and 1.
+const TO_NUMBER = Number { a: 0x10000, b: 0xfe00000, c: 0xffffff, d: 0x0, e: 0x2, f: 0x0, g: 0xffffe00, h: 0xfff, i: 0x20000, j: 0x100000, k: 0x0, l: 0x0, m: 0x0, n: 0x0 }
+const ONE = Number { a: 0x100, b: 0xffff000, c: 0xfffffff, d: 0xfffff, e: 0x1000000, f: 0x0, g: 0x0, h: 0x0, i: 0x0, j: 0x0, k: 0x0, l: 0x0, m: 0x0, n: 0x0 }
+
+// The curve's b, and the point that all public keys are multiples of.
+const B = number("b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef")
+const BASE = Point {
+    x: number("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"),
+    y: number("3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"),
+    z: ONE,
+}
+
+fn number(hex: Str) -> Number { Number.read(unhex(hex)) }
+
+/// The number in `data`, the highest byte first.
+fn Number.read(data: Bytes) -> Number
+    requires data.len() == SIZE
+{
+    let part = fn(at: Int, over: Int) { int(data.u32_be(at) >> over) & PART }
+    Number {
+        a: part(44, 0),
+        b: part(41, 4),
+        c: part(37, 0),
+        d: part(34, 4),
+        e: part(30, 0),
+        f: part(27, 4),
+        g: part(23, 0),
+        h: part(20, 4),
+        i: part(16, 0),
+        j: part(13, 4),
+        k: part(9, 0),
+        l: part(6, 4),
+        m: part(2, 0),
+        n: part(0, 12),
+    }.times(TO_NUMBER)
+}
+
+/// The same number, with what each part has over its bits in the next one. What
+/// the top one has over stays there.
+fn Number.carried(self) -> Number {
+    let b = self.b.wrapping_add(self.a >> 28); let c = self.c.wrapping_add(b >> 28); let d = self.d.wrapping_add(c >> 28)
+    let e = self.e.wrapping_add(d >> 28); let f = self.f.wrapping_add(e >> 28); let g = self.g.wrapping_add(f >> 28)
+    let h = self.h.wrapping_add(g >> 28); let i = self.i.wrapping_add(h >> 28); let j = self.j.wrapping_add(i >> 28)
+    let k = self.k.wrapping_add(j >> 28); let l = self.l.wrapping_add(k >> 28); let m = self.m.wrapping_add(l >> 28)
+    let n = self.n.wrapping_add(m >> 28)
+    Number { a: self.a & PART, b: b & PART, c: c & PART, d: d & PART, e: e & PART, f: f & PART, g: g & PART, h: h & PART, i: i & PART, j: j & PART, k: k & PART, l: l & PART, m: m & PART, n }
+}
+
+/// The same number, about as large as the prime at most: 2^384 is as much as
+/// 2^128 + 2^96 - 2^32 + 1.
+fn Number.small(self) -> Number {
+    let one = self.carried()
+    let over = one.n >> 20
+    Number {
+        a: one.a.wrapping_add(over),
+        b: one.b.wrapping_sub(over << 4),
+        d: one.d.wrapping_add(over << 12),
+        e: one.e.wrapping_add(over << 16),
+        n: one.n & (1 << 20) - 1,
+        ..one
+    }
+}
+
+impl Field for Number {
+    fn one(self) -> Number { ONE }
+
+    fn b(self) -> Number { B }
+
+    fn plus(self, other: Number) -> Number {
+        Number {
+            a: self.a.wrapping_add(other.a),
+            b: self.b.wrapping_add(other.b),
+            c: self.c.wrapping_add(other.c),
+            d: self.d.wrapping_add(other.d),
+            e: self.e.wrapping_add(other.e),
+            f: self.f.wrapping_add(other.f),
+            g: self.g.wrapping_add(other.g),
+            h: self.h.wrapping_add(other.h),
+            i: self.i.wrapping_add(other.i),
+            j: self.j.wrapping_add(other.j),
+            k: self.k.wrapping_add(other.k),
+            l: self.l.wrapping_add(other.l),
+            m: self.m.wrapping_add(other.m),
+            n: self.n.wrapping_add(other.n),
+        }.small()
+    }
+
+    fn less(self, other: Number) -> Number {
+        Number {
+            a: self.a.wrapping_sub(other.a),
+            b: self.b.wrapping_sub(other.b),
+            c: self.c.wrapping_sub(other.c),
+            d: self.d.wrapping_sub(other.d),
+            e: self.e.wrapping_sub(other.e),
+            f: self.f.wrapping_sub(other.f),
+            g: self.g.wrapping_sub(other.g),
+            h: self.h.wrapping_sub(other.h),
+            i: self.i.wrapping_sub(other.i),
+            j: self.j.wrapping_sub(other.j),
+            k: self.k.wrapping_sub(other.k),
+            l: self.l.wrapping_sub(other.l),
+            m: self.m.wrapping_sub(other.m),
+            n: self.n.wrapping_sub(other.n),
+        }.small()
+    }
+
+    /// The product, divided by 2^392: a multiple of the prime, which is -1 in
+    /// its lowest 32 bits, makes the lowest 392 bits of the product 0.
+    fn times(self, by: Number) -> Number {
+        let a0 = self.a; let a1 = self.b; let a2 = self.c; let a3 = self.d; let a4 = self.e; let a5 = self.f; let a6 = self.g
+        let a7 = self.h; let a8 = self.i; let a9 = self.j; let a10 = self.k; let a11 = self.l; let a12 = self.m; let a13 = self.n
+        let b0 = by.a; let b1 = by.b; let b2 = by.c; let b3 = by.d; let b4 = by.e; let b5 = by.f; let b6 = by.g
+        let b7 = by.h; let b8 = by.i; let b9 = by.j; let b10 = by.k; let b11 = by.l; let b12 = by.m; let b13 = by.n
+        // Each part of the product with what the ones below add to it. Of the
+        // first 14, `m` times the prime makes the 28 bits 0.
+        let t0 = a0.wrapping_mul(b0)
+        let m0 = t0 & PART
+        let t1 = a0.wrapping_mul(b1).wrapping_add(a1.wrapping_mul(b0)).wrapping_add(m0 << 4).wrapping_add(t0 >> 28)
+        let m1 = t1 & PART
+        let t2 = a0.wrapping_mul(b2).wrapping_add(a1.wrapping_mul(b1)).wrapping_add(a2.wrapping_mul(b0)).wrapping_add(m1 << 4).wrapping_add(t1 >> 28)
+        let m2 = t2 & PART
+        let t3 = a0.wrapping_mul(b3).wrapping_add(a1.wrapping_mul(b2)).wrapping_add(a2.wrapping_mul(b1)).wrapping_add(a3.wrapping_mul(b0)).wrapping_add(m2 << 4).wrapping_sub(m0 << 12).wrapping_add(t2 >> 28)
+        let m3 = t3 & PART
+        let t4 = a0.wrapping_mul(b4).wrapping_add(a1.wrapping_mul(b3)).wrapping_add(a2.wrapping_mul(b2)).wrapping_add(a3.wrapping_mul(b1)).wrapping_add(a4.wrapping_mul(b0)).wrapping_add(m3 << 4).wrapping_sub(m1 << 12).wrapping_sub(m0 << 16).wrapping_add(t3 >> 28)
+        let m4 = t4 & PART
+        let t5 = a0.wrapping_mul(b5).wrapping_add(a1.wrapping_mul(b4)).wrapping_add(a2.wrapping_mul(b3)).wrapping_add(a3.wrapping_mul(b2)).wrapping_add(a4.wrapping_mul(b1)).wrapping_add(a5.wrapping_mul(b0)).wrapping_add(m4 << 4).wrapping_sub(m2 << 12).wrapping_sub(m1 << 16).wrapping_add(t4 >> 28)
+        let m5 = t5 & PART
+        let t6 = a0.wrapping_mul(b6).wrapping_add(a1.wrapping_mul(b5)).wrapping_add(a2.wrapping_mul(b4)).wrapping_add(a3.wrapping_mul(b3)).wrapping_add(a4.wrapping_mul(b2)).wrapping_add(a5.wrapping_mul(b1)).wrapping_add(a6.wrapping_mul(b0)).wrapping_add(m5 << 4).wrapping_sub(m3 << 12).wrapping_sub(m2 << 16).wrapping_add(t5 >> 28)
+        let m6 = t6 & PART
+        let t7 = a0.wrapping_mul(b7).wrapping_add(a1.wrapping_mul(b6)).wrapping_add(a2.wrapping_mul(b5)).wrapping_add(a3.wrapping_mul(b4)).wrapping_add(a4.wrapping_mul(b3)).wrapping_add(a5.wrapping_mul(b2)).wrapping_add(a6.wrapping_mul(b1)).wrapping_add(a7.wrapping_mul(b0)).wrapping_add(m6 << 4).wrapping_sub(m4 << 12).wrapping_sub(m3 << 16).wrapping_add(t6 >> 28)
+        let m7 = t7 & PART
+        let t8 = a0.wrapping_mul(b8).wrapping_add(a1.wrapping_mul(b7)).wrapping_add(a2.wrapping_mul(b6)).wrapping_add(a3.wrapping_mul(b5)).wrapping_add(a4.wrapping_mul(b4)).wrapping_add(a5.wrapping_mul(b3)).wrapping_add(a6.wrapping_mul(b2)).wrapping_add(a7.wrapping_mul(b1)).wrapping_add(a8.wrapping_mul(b0)).wrapping_add(m7 << 4).wrapping_sub(m5 << 12).wrapping_sub(m4 << 16).wrapping_add(t7 >> 28)
+        let m8 = t8 & PART
+        let t9 = a0.wrapping_mul(b9).wrapping_add(a1.wrapping_mul(b8)).wrapping_add(a2.wrapping_mul(b7)).wrapping_add(a3.wrapping_mul(b6)).wrapping_add(a4.wrapping_mul(b5)).wrapping_add(a5.wrapping_mul(b4)).wrapping_add(a6.wrapping_mul(b3)).wrapping_add(a7.wrapping_mul(b2)).wrapping_add(a8.wrapping_mul(b1)).wrapping_add(a9.wrapping_mul(b0)).wrapping_add(m8 << 4).wrapping_sub(m6 << 12).wrapping_sub(m5 << 16).wrapping_add(t8 >> 28)
+        let m9 = t9 & PART
+        let t10 = a0.wrapping_mul(b10).wrapping_add(a1.wrapping_mul(b9)).wrapping_add(a2.wrapping_mul(b8)).wrapping_add(a3.wrapping_mul(b7)).wrapping_add(a4.wrapping_mul(b6)).wrapping_add(a5.wrapping_mul(b5)).wrapping_add(a6.wrapping_mul(b4)).wrapping_add(a7.wrapping_mul(b3)).wrapping_add(a8.wrapping_mul(b2)).wrapping_add(a9.wrapping_mul(b1)).wrapping_add(a10.wrapping_mul(b0)).wrapping_add(m9 << 4).wrapping_sub(m7 << 12).wrapping_sub(m6 << 16).wrapping_add(t9 >> 28)
+        let m10 = t10 & PART
+        let t11 = a0.wrapping_mul(b11).wrapping_add(a1.wrapping_mul(b10)).wrapping_add(a2.wrapping_mul(b9)).wrapping_add(a3.wrapping_mul(b8)).wrapping_add(a4.wrapping_mul(b7)).wrapping_add(a5.wrapping_mul(b6)).wrapping_add(a6.wrapping_mul(b5)).wrapping_add(a7.wrapping_mul(b4)).wrapping_add(a8.wrapping_mul(b3)).wrapping_add(a9.wrapping_mul(b2)).wrapping_add(a10.wrapping_mul(b1)).wrapping_add(a11.wrapping_mul(b0)).wrapping_add(m10 << 4).wrapping_sub(m8 << 12).wrapping_sub(m7 << 16).wrapping_add(t10 >> 28)
+        let m11 = t11 & PART
+        let t12 = a0.wrapping_mul(b12).wrapping_add(a1.wrapping_mul(b11)).wrapping_add(a2.wrapping_mul(b10)).wrapping_add(a3.wrapping_mul(b9)).wrapping_add(a4.wrapping_mul(b8)).wrapping_add(a5.wrapping_mul(b7)).wrapping_add(a6.wrapping_mul(b6)).wrapping_add(a7.wrapping_mul(b5)).wrapping_add(a8.wrapping_mul(b4)).wrapping_add(a9.wrapping_mul(b3)).wrapping_add(a10.wrapping_mul(b2)).wrapping_add(a11.wrapping_mul(b1)).wrapping_add(a12.wrapping_mul(b0)).wrapping_add(m11 << 4).wrapping_sub(m9 << 12).wrapping_sub(m8 << 16).wrapping_add(t11 >> 28)
+        let m12 = t12 & PART
+        let t13 = a0.wrapping_mul(b13).wrapping_add(a1.wrapping_mul(b12)).wrapping_add(a2.wrapping_mul(b11)).wrapping_add(a3.wrapping_mul(b10)).wrapping_add(a4.wrapping_mul(b9)).wrapping_add(a5.wrapping_mul(b8)).wrapping_add(a6.wrapping_mul(b7)).wrapping_add(a7.wrapping_mul(b6)).wrapping_add(a8.wrapping_mul(b5)).wrapping_add(a9.wrapping_mul(b4)).wrapping_add(a10.wrapping_mul(b3)).wrapping_add(a11.wrapping_mul(b2)).wrapping_add(a12.wrapping_mul(b1)).wrapping_add(a13.wrapping_mul(b0)).wrapping_add(m12 << 4).wrapping_sub(m10 << 12).wrapping_sub(m9 << 16).wrapping_add(m0 << 20).wrapping_add(t12 >> 28)
+        let m13 = t13 & PART
+        Number {
+            a: a1.wrapping_mul(b13).wrapping_add(a2.wrapping_mul(b12)).wrapping_add(a3.wrapping_mul(b11)).wrapping_add(a4.wrapping_mul(b10)).wrapping_add(a5.wrapping_mul(b9)).wrapping_add(a6.wrapping_mul(b8)).wrapping_add(a7.wrapping_mul(b7)).wrapping_add(a8.wrapping_mul(b6)).wrapping_add(a9.wrapping_mul(b5)).wrapping_add(a10.wrapping_mul(b4)).wrapping_add(a11.wrapping_mul(b3)).wrapping_add(a12.wrapping_mul(b2)).wrapping_add(a13.wrapping_mul(b1)).wrapping_add(m13 << 4).wrapping_sub(m11 << 12).wrapping_sub(m10 << 16).wrapping_add(m1 << 20).wrapping_add(t13 >> 28),
+            b: a2.wrapping_mul(b13).wrapping_add(a3.wrapping_mul(b12)).wrapping_add(a4.wrapping_mul(b11)).wrapping_add(a5.wrapping_mul(b10)).wrapping_add(a6.wrapping_mul(b9)).wrapping_add(a7.wrapping_mul(b8)).wrapping_add(a8.wrapping_mul(b7)).wrapping_add(a9.wrapping_mul(b6)).wrapping_add(a10.wrapping_mul(b5)).wrapping_add(a11.wrapping_mul(b4)).wrapping_add(a12.wrapping_mul(b3)).wrapping_add(a13.wrapping_mul(b2)).wrapping_sub(m12 << 12).wrapping_sub(m11 << 16).wrapping_add(m2 << 20),
+            c: a3.wrapping_mul(b13).wrapping_add(a4.wrapping_mul(b12)).wrapping_add(a5.wrapping_mul(b11)).wrapping_add(a6.wrapping_mul(b10)).wrapping_add(a7.wrapping_mul(b9)).wrapping_add(a8.wrapping_mul(b8)).wrapping_add(a9.wrapping_mul(b7)).wrapping_add(a10.wrapping_mul(b6)).wrapping_add(a11.wrapping_mul(b5)).wrapping_add(a12.wrapping_mul(b4)).wrapping_add(a13.wrapping_mul(b3)).wrapping_sub(m13 << 12).wrapping_sub(m12 << 16).wrapping_add(m3 << 20),
+            d: a4.wrapping_mul(b13).wrapping_add(a5.wrapping_mul(b12)).wrapping_add(a6.wrapping_mul(b11)).wrapping_add(a7.wrapping_mul(b10)).wrapping_add(a8.wrapping_mul(b9)).wrapping_add(a9.wrapping_mul(b8)).wrapping_add(a10.wrapping_mul(b7)).wrapping_add(a11.wrapping_mul(b6)).wrapping_add(a12.wrapping_mul(b5)).wrapping_add(a13.wrapping_mul(b4)).wrapping_sub(m13 << 16).wrapping_add(m4 << 20),
+            e: a5.wrapping_mul(b13).wrapping_add(a6.wrapping_mul(b12)).wrapping_add(a7.wrapping_mul(b11)).wrapping_add(a8.wrapping_mul(b10)).wrapping_add(a9.wrapping_mul(b9)).wrapping_add(a10.wrapping_mul(b8)).wrapping_add(a11.wrapping_mul(b7)).wrapping_add(a12.wrapping_mul(b6)).wrapping_add(a13.wrapping_mul(b5)).wrapping_add(m5 << 20),
+            f: a6.wrapping_mul(b13).wrapping_add(a7.wrapping_mul(b12)).wrapping_add(a8.wrapping_mul(b11)).wrapping_add(a9.wrapping_mul(b10)).wrapping_add(a10.wrapping_mul(b9)).wrapping_add(a11.wrapping_mul(b8)).wrapping_add(a12.wrapping_mul(b7)).wrapping_add(a13.wrapping_mul(b6)).wrapping_add(m6 << 20),
+            g: a7.wrapping_mul(b13).wrapping_add(a8.wrapping_mul(b12)).wrapping_add(a9.wrapping_mul(b11)).wrapping_add(a10.wrapping_mul(b10)).wrapping_add(a11.wrapping_mul(b9)).wrapping_add(a12.wrapping_mul(b8)).wrapping_add(a13.wrapping_mul(b7)).wrapping_add(m7 << 20),
+            h: a8.wrapping_mul(b13).wrapping_add(a9.wrapping_mul(b12)).wrapping_add(a10.wrapping_mul(b11)).wrapping_add(a11.wrapping_mul(b10)).wrapping_add(a12.wrapping_mul(b9)).wrapping_add(a13.wrapping_mul(b8)).wrapping_add(m8 << 20),
+            i: a9.wrapping_mul(b13).wrapping_add(a10.wrapping_mul(b12)).wrapping_add(a11.wrapping_mul(b11)).wrapping_add(a12.wrapping_mul(b10)).wrapping_add(a13.wrapping_mul(b9)).wrapping_add(m9 << 20),
+            j: a10.wrapping_mul(b13).wrapping_add(a11.wrapping_mul(b12)).wrapping_add(a12.wrapping_mul(b11)).wrapping_add(a13.wrapping_mul(b10)).wrapping_add(m10 << 20),
+            k: a11.wrapping_mul(b13).wrapping_add(a12.wrapping_mul(b12)).wrapping_add(a13.wrapping_mul(b11)).wrapping_add(m11 << 20),
+            l: a12.wrapping_mul(b13).wrapping_add(a13.wrapping_mul(b12)).wrapping_add(m12 << 20),
+            m: a13.wrapping_mul(b13).wrapping_add(m13 << 20),
+            n: 0,
+        }.carried()
+    }
+}
+
+/// 1 divided by it: it to the power of the prime less 2.
+fn Number.inverse(self) -> Number {
+    // The bits of the power in 32s: the highest first.
+    var power = ONE
+    for bits in [0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0xffff_fffe, 0xffff_ffff, 0, 0, 0xffff_fffd] {
+        for i in 0..32 {
+            power = power.times(power)
+            if bits >> (31 - i) & 1 == 1 { power = power.times(self) }
+        }
+    }
+    power
+}
+
+/// Its bytes, the highest first, once it is less than the prime.
+fn Number.to_bytes(self) -> Bytes
+    ensures result.len() == SIZE
+{
+    // Not times 2^392 any more, it is the prime at most.
+    let whole = self.times(Number { a: 0x1, b: 0x0, c: 0x0, d: 0x0, e: 0x0, f: 0x0, g: 0x0, h: 0x0, i: 0x0, j: 0x0, k: 0x0, l: 0x0, m: 0x0, n: 0x0 })
+    let less = Number {
+        a: whole.a.wrapping_add(1),
+        b: whole.b.wrapping_sub(1 << 4),
+        d: whole.d.wrapping_add(1 << 12),
+        e: whole.e.wrapping_add(1 << 16),
+        n: whole.n.wrapping_sub(1 << 20),
+        ..whole
+    }.carried()
+    let left = if less.n < 0 { whole } else { less }
+    var data = bytes(SIZE)
+    // Two parts have 7 bytes. The top bytes are written over by the next two.
+    for (i, two) in [
+        (left.m, left.n), (left.k, left.l), (left.i, left.j), (left.g, left.h), (left.e, left.f), (left.c, left.d), (left.a, left.b),
+    ].iter().enumerate() {
+        let both = two.0 | two.1 << 28
+        for j in 0..7 {
+            let at = 7 * i + j - 1
+            if at >= 0 { data[at] = (both >> 8 * (6 - j)).low_u8() }
+        }
+    }
+    data
+}
+
+/// The point of the public key `data`, if it is one of the curve.
+fn read_point(data: Bytes) -> Option<Point<Number>> {
+    if data.len() != 1 + 2 * SIZE || data[0] != 4 {
+        return None
+    }
+    let x = Number.read(data[1..1 + SIZE])
+    let y = Number.read(data[1 + SIZE..data.len()])
+    // Both are less than the prime if they are the same again.
+    if x.to_bytes() + y.to_bytes() != data[1..data.len()] || y.times(y).to_bytes() != of_curve(x).to_bytes() {
+        return None
+    }
+    Some(Point { x, y, z: ONE })
+}
+
+/// The x of the sum of the base, as often as `times` says, and the point of the
+/// key `public`, as often as `public_times` does. 0 for the point at infinity,
+/// and None if that is no key.
+pub fn p384_combined(times: Bytes, public: Bytes, public_times: Bytes) -> Option<Bytes>
+    requires times.len() == SIZE && public_times.len() == SIZE
+{
+    let point = BASE.combined(times, read_point(public)?, public_times)
+    Some(point.x.times(point.z.inverse()).to_bytes())
+}

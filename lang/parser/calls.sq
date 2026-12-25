@@ -230,6 +230,10 @@ fn Checker.call_undefined(self, note: Note, name: Str, args: List<Arg>) -> Resul
     if name is "drop" | "secret" {
         self.consume(all[0], types[0])?
     }
+    // The list it makes owns the resources in it.
+    if let (false, "at_once", .List(given)) = (self.is_trial, name, ty) {
+        note.filled = Some(Filled { defaults: [], type_args: [given] })
+    }
     Ok(ty)
 }
 

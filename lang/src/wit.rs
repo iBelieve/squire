@@ -304,6 +304,9 @@ fn built_in(resolve: &mut Resolve, path: &str, wit: &str) -> Result<String, Stri
 /// ([`squire_optional`]).
 const OPTIONAL: &str = "@optional";
 
+/// The clock's timer, which the time limits of a file that uses it wait with.
+const TIMER: &str = "squire:clock/timer";
+
 /// Whether the import `item` says that its component can do without it.
 fn is_optional(item: &WorldItem) -> bool {
     let WorldItem::Interface { docs, .. } = item else {
@@ -920,19 +923,22 @@ pub fn load_wits_for(paths: &[&Path], skip: Option<&str>) -> Result<(Resolve, Ve
 /// needs), and for a call of an interface the file does not use, saying
 /// which line to add.
 fn unused(source: &Source, resolve: &Resolve, desc: &Descriptor) -> Result<(), String> {
+    let limits = source.has_limits()?;
     source
         .calls()?
         .iter()
-        .try_for_each(|file| unused_in(file, resolve, desc))
+        .try_for_each(|file| unused_in(file, resolve, desc, limits))
 }
 
-fn unused_in(file: &Asks, resolve: &Resolve, desc: &Descriptor) -> Result<(), String> {
+fn unused_in(file: &Asks, resolve: &Resolve, desc: &Descriptor, has_limits: bool) -> Result<(), String> {
     // What only a test calls, the component does not need.
     let called = |ty: &str| file.mentions.iter().any(|m| !m.tested && *m.of == *ty);
     for one in &file.uses {
         for (name, alias) in &one.interfaces {
             let ty = alias.clone().unwrap_or_else(|| type_name(name));
-            if !called(&ty) {
+            // Time limits wait with the clock's timer, by whatever name.
+            let limits = has_limits && one.path(name) == "squire:clock/Timer";
+            if !called(&ty) && !limits {
                 return Err(format!(
                     "line {}: the file uses {} but never calls it ({ty}.name(...)): take the use line out, so the file asks only for what it needs",
                     one.line,
@@ -950,7 +956,14 @@ fn unused_in(file: &Asks, resolve: &Resolve, desc: &Descriptor) -> Result<(), St
         .chain(desc.types.iter().map(|t| t.name().to_string()))
         .chain(file.taken.iter().map(|(_, name)| name.clone()))
         .collect();
-    for Mention { of: ty, line, .. } in &file.mentions {
+    for Mention {
+        of: ty, line, name, ..
+    } in &file.mentions
+    {
+        // The checker says when a limit lacks its timer.
+        if **name == *crate::package::LIMITS {
+            continue;
+        }
         if imported.iter().any(|i| **i == **ty) || file.defined.iter().any(|d| d.is_type && d.name == *ty) {
             continue;
         }
@@ -1266,6 +1279,9 @@ fn describe_types(
                 continue;
             }
             let interface = interface.as_deref().map(value_name).transpose()?;
+            if imports && !is_optional(item) && !of_every && module.split('@').next() == Some(TIMER) {
+                desc.timer.clone_from(&interface);
+            }
             if imports
                 && is_optional(item)
                 && let Some(name) = &interface

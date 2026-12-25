@@ -26,7 +26,7 @@ use @/tasks/{F, MEMORY}
 use @/types/Ty
 
 /// A function that crosses: what messages call it, and what it takes and gives.
-pub record Crosses { name: Str, params: List<Abi>, result: Option<Abi>, is_async: Bool }
+pub record Crosses { name: Str, params: List<Abi>, result: Option<Abi>, is_async: Bool, can_cancel: Bool }
 
 /// The state of an async call that is done, as its status says.
 let RETURNED = 2
@@ -188,7 +188,7 @@ fn Gen.call_async(self, glue: Glue, func: Crosses, import: Int, value: Int, regi
     if self.c.defs.starts {
         self.emit(.GlobalGet(m.rt_global("mode")))
         let _ = self.open(.If(None))
-        self.leave_call(glue, func)?
+        self.leave_call(glue, func, region)?
         self.emit_all([.LocalGet(value), RETURN])
         self.close()
     }
@@ -220,9 +220,15 @@ fn Gen.call_async(self, glue: Glue, func: Crosses, import: Int, value: Int, regi
     })
 }
 
-/// In the code of the async import `func`, the task that called it is to stop: the call goes on
-/// with what it was lent, and once it is done, its result drops.
-fn Gen.leave_call(self, glue: Glue, func: Crosses) -> Result<Nil, Str> {
+/// In the code of the async import `func`, the task that called it is to stop, and the call is
+/// cancelled if it can be. Or else it goes on with what it was lent, and once it is done, its
+/// result drops.
+fn Gen.leave_call(self, glue: Glue, func: Crosses, region: Int) -> Result<Nil, Str> {
+    if func.can_cancel {
+        self.run("cancel_call")
+        self.free_region(region)
+        return Ok(nil)
+    }
     let c = self.c
     let is_affine = fn(ty: Ty) { c.checker.is_affine(ty) }
     let lent = func.params.iter().enumerate().filter(fn(param) { param.1 is .Borrow(_) }).map(fn(param) { (param.0, glue.abis.squire(param.1)) }).filter(fn(param) { is_affine(param.1) }).to_list()
@@ -233,18 +239,18 @@ fn Gen.leave_call(self, glue: Glue, func: Crosses) -> Result<Nil, Str> {
     let gen = c.plain_gen("{func.name}.left", [.Ref(task)])
     gen.emit_all([.I32(0), .GlobalSet(c.m.rt_global("mode"))])
     gen.get_field(local: 0, ty: task, field: MEMORY)
-    let region = gen.stash(.I32)
+    let buffer = gen.stash(.I32)
     var owned: List<(Int, Ty)> = []
     if let Some(ty) = func.result {
         let given = glue.abis.squire(ty)
         if is_affine(given) {
             let result = gen.local(gen.val(given))
-            gen.from_memory(glue, ty, ptr: region, offset: 0)?
+            gen.from_memory(glue, ty, ptr: buffer, offset: 0)?
             gen.emit(.LocalSet(result))
             owned.push((result, given))
         }
     }
-    gen.free_region(region)
+    gen.free_region(buffer)
     gen.run("spawned_done")
     let used = lent.iter().enumerate().map(fn(one) {
         let (field, (_, ty)) = one

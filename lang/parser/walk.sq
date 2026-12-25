@@ -51,6 +51,7 @@ pub fn ExprKind.parts(self, into_functions: Bool) -> List<Node> {
         .Index { base, index } => exprs([base, index]),
         .Call { callee: first, args } | .Method { base: first, args, .. } => exprs([first]) + exprs(values(args)),
         .Block(body) | .Body(body) => stmts(body),
+        .Defer { body, cleanup } => stmts(body) + stmts(cleanup),
         .If { cond, then, otherwise } => exprs([cond]) + stmts(then) + optional(otherwise),
         .IfAll { all, otherwise } => exprs([all, otherwise]),
         .While { cond: head, body } | .WhileLet { value: head, body, .. } | .For { items: head, body, .. } =>

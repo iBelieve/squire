@@ -782,6 +782,7 @@ fn Copier.expr_kind(self, at: Pos, kind: ExprKind) -> ExprKind {
         .Field { base, name } => self.field(at, base, name),
         .Block(body) => .Block(self.stmts(body)),
         .Body(body) => .Body(self.stmts(body)),
+        .Defer { body, cleanup } => .Defer { body: self.stmts(body), cleanup: self.stmts(cleanup) },
         .If { cond, then, otherwise } => .If { cond: self.expr(cond), then: self.stmts(then), otherwise: self.optional(otherwise) },
         .IfAll { all, otherwise } => .IfAll { all: self.expr(all), otherwise: self.expr(otherwise) },
         .While { cond, body } => .While { cond: self.expr(cond), body: self.loop_body(body) },

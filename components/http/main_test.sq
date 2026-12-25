@@ -93,23 +93,29 @@ fake Clock {
 }
 
 fake Timer {
-    // How many bodies the app left give up their places as it waits.
-    var leaving = 0
-    fn wait_for(_ns: U64) {
-        places.taken -= leaving
-        leaving = 0
+    // How long each turn of the others takes, as something waits here.
+    var turn = u64(10_000_000)
+    fn wait_for(ns: U64) {
+        let end = time + ns
+        while time < end {
+            await yield_now()
+            time += turn
+        }
     }
 }
 
 test "a request waits a moment for the place of a body just left" {
     answers = ["HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"]
     places.taken = MAX_OPEN
-    match await Http.get("https://example.com/") {
-        Ok(_) => assert(false, "there is no place left"),
-        Err(why) => assert(why.starts_with("{MAX_OPEN} requests"), why),
+    let get = fn() { await text_at("/") }
+    let why = await get()
+    assert(why.starts_with("{MAX_OPEN} requests"), why)
+    let leave = fn() {
+        await Timer.wait_for(u64(50_000_000))
+        places.taken -= 1
+        "left"
     }
-    leaving = 1
-    assert_eq((await Http.get("https://example.com/")?).body, bytes("ok"))
+    assert_eq(await at_once([get, leave]), ["ok", "left"])
     assert_eq(places.taken, MAX_OPEN - 1)
     places.taken = 0
 }
@@ -209,23 +215,19 @@ test "with no answer, the error is the write's" {
 
 test "a server that never finishes is cut off" {
     answers = ["HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n"] + ["x"].repeat(100)
-    tick = u64(1_000_000_000)
-    match await Http.get("https://example.com/") {
-        Ok(_) => assert(false, "it never finished"),
-        Err(e) => assert_eq(e, "the server took too long to answer"),
-    }
-    // It took the head, and then one piece a second.
-    assert_eq(101 - answers.len(), 1 + 60)
+    turn = u64(1_000_000_000)
+    assert_eq(await text_at("/"), TOO_LONG)
+    // It connected, and then took the head and a piece a second.
+    assert_eq(101 - answers.len(), 59)
+    // Its connection is closed.
+    assert_eq((open, places.taken), (0, 0))
 }
 
 test "a server that sends anything but the body is cut off too" {
     answers = ["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"] + ["0"].repeat(100)
     tick = u64(1_000_000_000)
-    match await Http.get("https://example.com/") {
-        Ok(_) => assert(false, "it never finished"),
-        Err(e) => assert_eq(e, "the server took too long to answer"),
-    }
-    assert(answers.len() > 0, "it stopped in time")
+    assert_eq(await text_at("/"), TOO_LONG)
+    assert(answers.len() > 70, "it stopped after half a minute")
 }
 
 /// A GET, for `Http.stream`.

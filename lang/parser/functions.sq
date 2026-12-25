@@ -230,11 +230,11 @@ pub fn Checker.leaves(self) {
     }
 }
 
-/// A function's own code, which the check of its `ensures` comes after.
-pub fn Checker.body(self, block: List<Stmt>) -> Result<Ty, Str> {
-    let Some(f) = self.functions.last() else { return Err("only a function has an ensures") }
+/// A function's own code, which its `ensures` or `defer`, the `word`, comes after.
+pub fn Checker.body(self, block: List<Stmt>, word: Str) -> Result<Ty, Str> {
+    let Some(f) = self.functions.last() else { return Err("only a function has {word}") }
     if (self.resolve(f.ret) is .Iter { .. }) {
-        return Err("{f.name} cannot have ensures: it makes an Iter, whose items come after it returns")
+        return Err("{f.name} cannot have {word}: it makes an Iter, whose items come after it returns")
     }
     let diverges = replace(self.diverges, false)
     self.wanted = Some(f.ret)

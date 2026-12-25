@@ -20,6 +20,9 @@ arguments back, and check that both print the same.
 - `tasks.sq`: an async export that runs tasks, which wait on async imports:
   while one waits, the others run. The tests also make several calls of it
   at once, which overlap.
+- `limits.sq`: time limits on work that waits for the host, and what its
+  `defer`s do once it is stopped; `limits.out` is what it prints
+  (`SQUIRE_BLESS=1` writes it).
 - `streams.wit` + `streams.sq`: streams of bytes both ways, alone and in
   records. Compiled only: the interpreter's host has no streams. The tests
   (`lang/src/compile/stream_tests.rs`) are its host.

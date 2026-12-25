@@ -103,6 +103,14 @@ pub class Checker {
     var top_node: Int,
     /// What moved away, so far.
     var moved: Moves,
+    /// What did since the last `defer`, though it may have a new value, or the code that moved it
+    /// does not go on.
+    var moved_ever: Moves,
+    /// The `defer`s that wait; whether work can be stopped in this input; and whether the
+    /// module uses the `Timer`.
+    var waiting_defers: List<Pos>,
+    var stops: Bool,
+    var has_timer: Bool,
     /// Errors found as scopes close (a local never used, a `var` never changed),
     /// which count only if nothing else is wrong.
     var strict: List<(Pos, Str)>,
@@ -285,6 +293,10 @@ pub fn Checker.new() -> Checker {
         functions: [],
         top_node,
         moved: Moves.new(),
+        moved_ever: Moves.new(),
+        waiting_defers: [],
+        stops: false,
+        has_timer: false,
         strict: [],
         needs: [],
         let_at: None,

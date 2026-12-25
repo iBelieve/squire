@@ -4,6 +4,7 @@ use @/rules/is_check
 use @/auto_traits/{Generics, Looked, auto_named}
 use @/changes/Input
 use @/checker/{Checker, User, earliest}
+use @/defers/WAIT
 use @/effects/Provisional
 use @/flow/{Interfaces, NOTHING_KNOWN}
 use @/known/{Global, TypeInfo}
@@ -104,6 +105,11 @@ fn Checker.start_input(self, program: List<Stmt>) {
     self.todos = []
     self.todo_types = []
     self.removed = Set()
+    self.waiting_defers = []
+    self.stops = false
+    if !self.in_prelude && program.iter().any(fn(stmt) { stmt.kind.defined().contains(WAIT) }) {
+        self.has_timer = true
+    }
     self.user = .Now
     self.redefined = Set()
     for stmt in program {
@@ -137,6 +143,7 @@ fn Checker.whole_input(self, input: Input, found: Option<Wrong>) -> Result<List<
     self.data_is_const(input, found)?
     self.locks_are_alone()?
     self.note_starts(input)?
+    self.defers_have_limits()?
     self.commit(input)?
     Ok(gave)
 }

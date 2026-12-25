@@ -246,6 +246,7 @@ fn Checker.hand_on_place(self, dest: Dest, expr: Expr, place: Place, kind: Optio
         if dest == .Keep && kind is Some(_) && !is_frozen {
             let so_far = self.moved.all.get((depth, root)).unwrap_or(Move.none(self.at))
             self.moved.all.insert((depth, root), Move { is_kept: true, at: self.at, ..so_far })
+            self.moved_ever.add(depth, root, Move { is_kept: true, ..Move.none(self.at) })
         }
         return Ok(nil)
     }
@@ -273,6 +274,7 @@ fn Checker.moves_list(self, place: Place, kind: Collection, is_frozen: Bool) -> 
     }
     if let (0, Some((depth, local))) = (place.fields.len(), self.local(place.root)) and local.gives_away() {
         self.moved.all.insert((depth, place.root), Move.sure(self.at))
+        self.moved_ever.add(depth, place.root, Move.sure(self.at))
         return Ok(true)
     }
     Ok(false)

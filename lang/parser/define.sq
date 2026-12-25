@@ -22,7 +22,7 @@ pub let COLLECTIONS = ["Map", "Set"]
 pub let STREAM = "Stream"
 
 /// The prelude's types whose fields and methods only it says: the language counts on them.
-pub let KEPT = ["Map", "Set", STREAM, "Lock", "Task", "Sender", "PipeState", "PipeReader"]
+pub let KEPT = ["Map", "Set", STREAM, "Lock", "Task", "Sender", "PipeState", "PipeReader", "FirstDone"]
 
 fn starts_with_capital(name: Str) -> Bool {
     let short = own_name(name)

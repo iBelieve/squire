@@ -1,15 +1,19 @@
 // What is made with a hash: HMAC (RFC 2104) and HKDF (RFC 5869).
 use sha256/{Hasher, sha256}
-use sha512/{secret_sha384, sha384}
+use sha512/{secret_sha384, secret_sha512, sha384, sha512}
 
 /// A hash to make things with.
-pub enum Digest { Sha256, Sha384 }
+pub enum Digest { Sha256, Sha384, Sha512 }
 
 /// How many bytes a hash has.
 pub fn Digest.size(self) -> Int
-    ensures result == 32 || result == 48
+    ensures result == 32 || result == 48 || result == 64
 {
-    if self is .Sha256 { 32 } else { 48 }
+    match self {
+        .Sha256 => 32,
+        .Sha384 => 48,
+        .Sha512 => 64,
+    }
 }
 
 fn Digest.block(self) -> Int
@@ -22,16 +26,25 @@ fn Digest.block(self) -> Int
 pub fn Digest.of(self, data: Bytes) -> Bytes
     ensures result.len() == self.size()
 {
-    if self is .Sha256 { sha256(data) } else { sha384(data) }
+    match self {
+        .Sha256 => sha256(data),
+        .Sha384 => sha384(data),
+        .Sha512 => sha512(data),
+    }
 }
 
 fn Digest.of_secret(self, data: Secret<Bytes>) -> Secret<Bytes>
     ensures result.len() == self.size()
 {
-    if self is .Sha384 { return secret_sha384(data) }
-    let hasher = Hasher()
-    hasher.add(data)
-    hasher.finish()
+    match self {
+        .Sha256 => {
+            let hasher = Hasher()
+            hasher.add(data)
+            hasher.finish()
+        }
+        .Sha384 => secret_sha384(data),
+        .Sha512 => secret_sha512(data),
+    }
 }
 
 /// HMAC: a hash of `data` that only those with `key` can make.

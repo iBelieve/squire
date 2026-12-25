@@ -143,6 +143,7 @@ fn Checker.trial(self) -> Checker {
     trial.faked = self.faked.copy()
     trial.consts = self.consts.copy()
     trial.in_prelude = self.in_prelude
+    trial.has_timer = self.has_timer
     trial.is_trial = true
     trial
 }

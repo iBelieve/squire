@@ -71,9 +71,10 @@ fn block(body: List<Stmt>, depth: Int) -> Str {
     if body.len() == 0 {
         return "{{}}"
     }
-    let lines = body.iter().map(fn(stmt) { "{pad(depth + 1)}{stmt.code(depth + 1)}\n" }).to_list().join("")
-    "{{\n{lines}{pad(depth)}}}"
+    "{{\n{lines(body, depth + 1)}\n{pad(depth)}}}"
 }
+
+fn lines(body: List<Stmt>, depth: Int) -> Str { body.iter().map(fn(stmt) { "{pad(depth)}{stmt.code(depth)}" }).to_list().join("\n") }
 
 fn Stmt.code(self, depth: Int) -> Str {
     match self.kind {
@@ -191,6 +192,8 @@ pub fn Expr.code(self, depth: Int) -> Str {
 fn long_code(kind: ExprKind, depth: Int) -> Str {
     match kind {
         .Block(body) | .Body(body) => block(body, depth),
+        // The code after it goes in the block around it.
+        .Defer { body, cleanup } => "defer {block(cleanup, depth)}\n{lines(body, depth)}",
         .If { cond, then, otherwise } => "if {cond.head(depth)} {block(then, depth)}{match otherwise { Some(value) => " else {value.code(depth)}", None => "" }}",
         .IfAll { all, otherwise } => {
             let (asked, then) = conditions(all, depth).unwrap_or(([], [Stmt { at: all.at, end: all.at.line, public: false, kind: .Expr(all) }]))

@@ -1,9 +1,10 @@
-// How certificates are signed. The program checks the signatures themselves:
-// see `Signing`.
+// How certificates are signed.
 use @/certificate/Key
+use crypto/{Digest, ecdsa_verify, ed25519_verify, rsa_verify}
+use der/NONE
 
 /// How something is signed: with what kind of key, and of which hash.
-pub record Signing { scheme: Scheme, hash: Hash }
+pub record Signing { scheme: Scheme, digest: Digest }
 
 pub enum Scheme {
     /// ECDSA on the curve P-256 or P-384. The key is a point (SEC 1), and the
@@ -17,8 +18,6 @@ pub enum Scheme {
     RsaPss
 }
 
-pub enum Hash { Sha256, Sha384, Sha512 }
-
 // AlgorithmIdentifiers without their tags. Each has to be written like this,
 // parameters included.
 
@@ -29,7 +28,6 @@ pub const ED25519 = bytes([6, 3, 0x2b, 0x65, 0x70])
 /// Of an RSA key, and of signatures with other last parts, but 1.2.840.113549.1.1
 /// for all.
 pub const RSA = bytes([6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1])
-pub const NONE = bytes([5, 0])
 
 /// Of a key.
 pub const P256_KEY = bytes([6, 7, 0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1, 6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7])
@@ -39,17 +37,17 @@ pub const P384_KEY = bytes([6, 7, 0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1, 6, 5, 0x2b
 /// `key`, is made. None if that is not known here, or they do not fit.
 pub fn signing_of(algorithm: Bytes, key: Key) -> Option<Signing> {
     if algorithm == ED25519 {
-        return if key.algorithm == ED25519 { Some(Signing { scheme: .Ed25519, hash: .Sha512 }) } else { None }
+        return if key.algorithm == ED25519 { Some(Signing { scheme: .Ed25519, digest: .Sha512 }) } else { None }
     }
     if key.algorithm == RSA + bytes([1]) + NONE {
-        for (number, digest) in [(11, Hash.Sha256), (12, Hash.Sha384), (13, Hash.Sha512)] {
+        for (number, digest) in [(11, Digest.Sha256), (12, Digest.Sha384), (13, Digest.Sha512)] {
             if algorithm == RSA + bytes([u8(number)]) + NONE {
-                return Some(Signing { scheme: .RsaPkcs1, hash: digest })
+                return Some(Signing { scheme: .RsaPkcs1, digest })
             }
         }
-        for (number, size, digest) in [(1, 32, Hash.Sha256), (2, 48, Hash.Sha384), (3, 64, Hash.Sha512)] {
+        for (number, size, digest) in [(1, 32, Digest.Sha256), (2, 48, Digest.Sha384), (3, 64, Digest.Sha512)] {
             if algorithm == RSA + bytes([10]) + pss_parameters(number, size) {
-                return Some(Signing { scheme: .RsaPss, hash: digest })
+                return Some(Signing { scheme: .RsaPss, digest })
             }
         }
         return None
@@ -59,8 +57,8 @@ pub fn signing_of(algorithm: Bytes, key: Key) -> Option<Signing> {
         id if id == P384_KEY => Scheme.EcdsaP384,
         _ => return None,
     }
-    for (number, digest) in [(2, Hash.Sha256), (3, Hash.Sha384)] {
-        if algorithm == ECDSA + bytes([u8(number)]) { return Some(Signing { scheme, hash: digest }) }
+    for (number, digest) in [(2, Digest.Sha256), (3, Digest.Sha384)] {
+        if algorithm == ECDSA + bytes([u8(number)]) { return Some(Signing { scheme, digest }) }
     }
     None
 }
@@ -71,6 +69,18 @@ fn pss_parameters(number: Int, size: Int) -> Bytes {
     let digest = bytes([0x30, 13, 6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, u8(number)]) + NONE
     let mask = bytes([0xa1, 28, 0x30, 26, 6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 8]) + digest
     bytes([0x30, 52, 0xa0, 15]) + digest + mask + bytes([0xa2, 3, 2, 1, u8(size)])
+}
+
+/// Whether `signature` is one of `message`, made this way by the holder of the
+/// key `public`.
+pub fn Signing.is_right(self, public: Bytes, message: Bytes, signature: Bytes) -> Bool {
+    match self.scheme {
+        .EcdsaP256 => ecdsa_verify(.P256, self.digest, public, message, signature),
+        .EcdsaP384 => ecdsa_verify(.P384, self.digest, public, message, signature),
+        .Ed25519 => ed25519_verify(public, message, signature),
+        .RsaPkcs1 => rsa_verify(.Pkcs1, self.digest, public, message, signature),
+        .RsaPss => rsa_verify(.Pss, self.digest, public, message, signature),
+    }
 }
 
 /// Whether `key` is one that `signing` is by.
@@ -90,14 +100,14 @@ test "each way to sign goes with its kind of key" {
     let large = Key { algorithm: P384_KEY, bits: bytes(0) }
     let edwards = Key { algorithm: ED25519, bits: bytes(0) }
     let cases: List<(Bytes, Key, Signing)> = [
-        (ED25519, edwards, Signing { scheme: .Ed25519, hash: .Sha512 }),
-        (ECDSA + bytes([2]), small, Signing { scheme: .EcdsaP256, hash: .Sha256 }),
-        (ECDSA + bytes([3]), small, Signing { scheme: .EcdsaP256, hash: .Sha384 }),
-        (ECDSA + bytes([3]), large, Signing { scheme: .EcdsaP384, hash: .Sha384 }),
-        (RSA + bytes([11]) + NONE, rsa, Signing { scheme: .RsaPkcs1, hash: .Sha256 }),
-        (RSA + bytes([13]) + NONE, rsa, Signing { scheme: .RsaPkcs1, hash: .Sha512 }),
-        (RSA + bytes([10]) + pss_parameters(number: 1, size: 32), rsa, Signing { scheme: .RsaPss, hash: .Sha256 }),
-        (RSA + bytes([10]) + pss_parameters(number: 2, size: 48), rsa, Signing { scheme: .RsaPss, hash: .Sha384 }),
+        (ED25519, edwards, Signing { scheme: .Ed25519, digest: .Sha512 }),
+        (ECDSA + bytes([2]), small, Signing { scheme: .EcdsaP256, digest: .Sha256 }),
+        (ECDSA + bytes([3]), small, Signing { scheme: .EcdsaP256, digest: .Sha384 }),
+        (ECDSA + bytes([3]), large, Signing { scheme: .EcdsaP384, digest: .Sha384 }),
+        (RSA + bytes([11]) + NONE, rsa, Signing { scheme: .RsaPkcs1, digest: .Sha256 }),
+        (RSA + bytes([13]) + NONE, rsa, Signing { scheme: .RsaPkcs1, digest: .Sha512 }),
+        (RSA + bytes([10]) + pss_parameters(number: 1, size: 32), rsa, Signing { scheme: .RsaPss, digest: .Sha256 }),
+        (RSA + bytes([10]) + pss_parameters(number: 2, size: 48), rsa, Signing { scheme: .RsaPss, digest: .Sha384 }),
     ]
     for (algorithm, key, signing) in cases {
         assert_eq(signing_of(algorithm, key), Some(signing))
@@ -111,4 +121,12 @@ test "each way to sign goes with its kind of key" {
     assert_eq(signing_of(RSA + bytes([5]) + NONE, rsa), None)
     assert_eq(signing_of(ECDSA + bytes([1]), small), None)
     assert_eq(signing_of(ECDSA + bytes([2]), Key { algorithm: bytes([6, 1, 1]), bits: bytes(0) }), None)
+}
+
+test "what is signed by nobody" {
+    for scheme in Scheme.cases() {
+        for digest in Digest.cases() {
+            assert(!Signing { scheme, digest }.is_right(public: bytes(32), message: bytes("message"), signature: bytes(64)), "it is not right")
+        }
+    }
 }

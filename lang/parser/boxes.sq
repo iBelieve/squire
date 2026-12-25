@@ -162,6 +162,10 @@ fn Boxes.expr(self, expr: Expr) {
     match kind {
         .Var(name) | .Argument(name) => self.uses(name.means),
         .Block(body) | .Body(body) => self.block(body),
+        .Defer { body, cleanup } => {
+            self.block(body)
+            self.block(cleanup)
+        }
         .If { cond, then, otherwise } => {
             self.expr(cond)
             self.block(then)

@@ -382,6 +382,10 @@ impl From<Problem> for Diagnostic {
     }
 }
 
+/// What the parser says code that may wait for a time limit mentions of it
+/// (`lang/parser/parser.sq`).
+pub const LIMITS: &str = "limits";
+
 impl Source {
     /// The same files, to read as their tests run: with the files of tests,
     /// and a `fake` in place of the interface it names. (For anything else
@@ -561,6 +565,14 @@ impl Source {
             .filter(|(_, file)| file.package == 0)
             .map(|(asks, _)| asks)
             .collect())
+    }
+
+    /// Whether any code here, a library's or a test's too, may wait for a
+    /// time limit.
+    pub fn has_limits(&self) -> Result<bool, String> {
+        let files = &self.outline().map_err(Wrong::message)?.files;
+        let mut mentions = files.iter().flat_map(|file| &file.mentions);
+        Ok(mentions.any(|one| *one.name == *LIMITS))
     }
 
     /// Whether the program's code (not its tests') calls `print`, which

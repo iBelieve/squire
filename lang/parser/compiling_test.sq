@@ -14,6 +14,8 @@ let MORE_PRELUDE = [
     r"fn List<T>.repeat(self, n: Int) -> List<T> { if n < 2 { list(self) } else { self + self.repeat(n - 1) } }",
     r"fn Bytes.chunks(self, n: Int) -> Iter<Bytes> { for i in 0..self.len() { yield self.slice(start: i, end: i + n) } }",
     r"fn Iter<T>.chunks(self, n: Int) -> Iter<List<T>> { for await x in self { yield [x].repeat(n) } }",
+    r"fn __limit_cleanup() { await __wait(__cleanup_limit()); __cleanup_over() }",
+    r"fn stop_rest(cleanup: Int) -> Bool { let _ = __finish(true); await __look(true); await __stop_others(cleanup); __finish(false) }",
 ]
 
 /// A session whose parent has checked the prelude.
@@ -351,6 +353,48 @@ test "tasks, and functions that lend, have code" {
             r"    await two.result()",
             r"}",
             r"print(await both())",
+        ],
+    ])
+}
+
+test "defers have code, and work that stops ends in them" {
+    all_compile([
+        [
+            r"resource File { name: Str }",
+            r"fn File.drop(self) -> Nil { print(self.name) }",
+            r"fn open(name: Str) -> File {",
+            r"    defer { print(name) }",
+            r#"    if name == "" { return File { name: "none" } }"#,
+            r"    File { name: name }",
+            r"}",
+            r"fn copy(own f: File, n: Int) -> Result<File, Str> {",
+            r"    var done = 0",
+            r"    defer {",
+            r"        let last = fn() { done }",
+            r"        await yield_now()",
+            r"        print(last())",
+            r"    }",
+            r"    defer { print(done) }",
+            r"    for _ in 0..n {",
+            r#"        if done > 5 { Err("too many")? }"#,
+            r#"        let _part = open("part")"#,
+            r"        await yield_now()",
+            r"        done += 1",
+            r"    }",
+            r"    Ok(f)",
+            r"}",
+            r#"fn some(n: Int) -> Option<File> { await yield_now(); if n > 1 { Some(open("a")) } else { None } }"#,
+            r#"print(open("b").name)"#,
+            r"let all = await at_once([fn() { await some(1) }, fn() { await some(2) }])",
+            r"print(all.len(), await stop_rest(5))",
+            r"print(await first_of([fn() { await some(1) is Some(_) }, fn() {",
+            r#"    match await copy(open("c"), 3) { Ok(f) => f.name == "", Err(e) => e == "" }"#,
+            r"}]))",
+        ],
+        [
+            // Nothing that can be stopped.
+            r"fn count() -> Int { defer { await yield_now() }; await yield_now(); 1 }",
+            r"print(await count())",
         ],
     ])
 }
@@ -956,6 +1000,14 @@ test "a file of a world that starts tasks has code to stop them where they wait"
     let known = known_boundary()
     let begins = WorldExport { func: func("begins", [12], Some(4), is_async: true), target: "begins", name: "test:a/file#begins" }
     assert_eq(compiled(world_session(), file, .World(Boundary { exports: known.exports + [begins], ..known })), "compiled")
+}
+
+test "a call of the clock's timer is cancelled as its task stops" {
+    let known = known_boundary()
+    let imports = known.imports.iter().map(fn(one) { if one.func.name == "Host.wait" { WorldImport { module: "squire:clock/timer@0.1.0", ..one } } else { one } }).to_list()
+    let waits = WorldExport { func: func("waits", [19], None, is_async: true), target: "waits", name: "test:a/file#waits" }
+    let file = ["fn waits(x: All) {{ await first_of([fn() {{ await Host.wait(x) }}]) }}"]
+    assert_eq(compiled(world_session(), file, .World(Boundary { imports, exports: [waits], resources: [], ..known })), "compiled")
 }
 
 test "tests have code" {

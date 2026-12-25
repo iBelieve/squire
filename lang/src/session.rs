@@ -131,6 +131,11 @@ const HELP: &[&str] = &[
     "  let (sender, items) = pipe(broken: e)    a Stream of what other code sends: await sender.send(x),",
     "                                  then sender.end(); dropped without that, it ends with Err(e)",
     "  await until(fn() { c })         waits until other code makes c true",
+    "  await within(ns, fn() { ... })    Some(what that gives), or None if it takes longer: then it stops",
+    "                                  where it waits (a file needs use squire:clock/Timer for this)",
+    "  await first_of([f, g])          what the first one that is done gives; the others stop",
+    "  defer { ... }                   runs as its function ends: by itself, by return or ?, or stopped",
+    "  await finish(fn() { ... })      work that does not stop halfway: what stops it waits until it is done",
     "  let l = Lock.new(x); await l.hold(fn(x) { ... })    x is for one task at a time, also as it waits",
     "  var m = Map(); m[key] = 1; m[key] += 1; m.get(key); m.remove(key)    a Map, in the order keys went in",
     "                                  (m.len() m.contains_key(k) m.keys() m.values() m.copy();",
@@ -362,7 +367,9 @@ impl Session {
                 if lines.is_empty() {
                     lines.push("nothing defined yet".into());
                 }
-                let prelude: Vec<&str> = self.prelude.iter().map(|n| &**n).collect();
+                // Not what only its own code calls.
+                let names = self.prelude.iter().map(|name| &**name);
+                let prelude: Vec<&str> = names.filter(|name| !name.starts_with("__")).collect();
                 lines.push(format!("and the prelude's: {}", prelude.join(", ")));
                 lines
             }

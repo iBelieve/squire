@@ -9,6 +9,8 @@ pub const INTEGER = u8(0x02)
 pub const BIT_STRING = u8(0x03)
 pub const OCTET_STRING = u8(0x04)
 pub const OBJECT_ID = u8(0x06)
+/// A NULL, whole.
+pub const NONE = bytes([5, 0])
 pub const SEQUENCE = u8(0x30)
 pub const SET = u8(0x31)
 

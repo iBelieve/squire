@@ -302,6 +302,7 @@ fn Blocks.look_in(self, code: List<Stmt>) {
             .Expr(expr) => match expr.runs() {
                 .Fn(def) => inner.push(def),
                 .Block(body) | .Body(body) | .If { then: body, .. } | .While { body, .. } | .WhileLet { body, .. } | .For { body, .. } => self.all.push(body),
+                .Defer { body, cleanup } => self.all.push_all([body, cleanup]),
                 _ => {}
             },
         }
