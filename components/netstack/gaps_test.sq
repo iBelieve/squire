@@ -1,0 +1,79 @@
+// Tests of gaps.sq.
+
+/// What a peer tells that has what is between the two places of each pair.
+fn heard(had: List<(Int, Int)>) -> Gaps {
+    let gaps = Gaps()
+    for (from, to) in had {
+        if from < to { let _ = gaps.add(Span { from, to }) }
+    }
+    gaps
+}
+
+test "a gap is a loss once enough after it got there" {
+    let mss = 100
+    assert_eq(heard([]).lost_end(mss), 0)
+    // Two segments may be late. More bytes, or three pieces, say more.
+    assert_eq(heard([(200, 400)]).lost_end(mss), 0)
+    assert_eq(heard([(200, 401)]).lost_end(mss), 200)
+    assert_eq(heard([(200, 210), (300, 310)]).lost_end(mss), 0)
+    assert_eq(heard([(200, 210), (300, 310), (400, 410)]).lost_end(mss), 200)
+    assert_eq(heard([(200, 300), (400, 500), (600, 900)]).lost_end(mss), 600)
+    // Whether that is only what was before some place.
+    assert(heard([(200, 401)]).is_first_lost(end: 200, mss), "only that is lost")
+    assert(!heard([(200, 401)]).is_first_lost(end: 150, mss), "more than that is")
+    assert(!heard([(200, 300), (400, 800)]).is_first_lost(end: 200, mss), "two are lost")
+    assert(heard([]).is_first_lost(end: 200, mss), "nothing says that more are")
+}
+
+test "it knows what is on its way" {
+    let gaps = heard([(200, 300), (400, 800)])
+    assert_eq((gaps.missing(from: 100, to: 1000), gaps.missing(from: 250, to: 450), gaps.missing(from: 9, to: 5)), (400, 100, 0))
+    // Lost are 100 up to 200 and 300 up to 400, and only the end is not.
+    assert_eq(gaps.under_way(acked: 100, top: 1000, mss: 100), 200)
+    gaps.resent = 350
+    assert_eq(gaps.under_way(acked: 100, top: 1000, mss: 100), 350)
+    assert_eq((gaps.skip(100), gaps.skip(200), gaps.skip(799), gaps.skip(800)), (100, 300, 800, 800))
+    assert_eq((gaps.end_of(at: 100, end: 1000), gaps.end_of(at: 100, end: 150), gaps.end_of(at: 900, end: 1000)), (200, 150, 1000))
+}
+
+test "each gap goes again once, and the end too" {
+    let gaps = heard([(200, 300), (400, 800), (900, 950)])
+    let next = fn(is_eager: Bool) { gaps.next(acked: 100, mss: 100, is_eager).map(fn(gap) { (gap.from, gap.to) }) }
+    assert_eq(next(false), Some((100, 200)))
+    gaps.resent = 200
+    assert_eq(next(false), Some((300, 400)))
+    gaps.resent = 400
+    // One more may be lost.
+    assert_eq((next(false), next(true)), (None, Some((800, 900))))
+    gaps.resent = 900
+    assert_eq(next(true), None)
+    assert_eq(gaps.end_to_resend(acked: 100, top: 2000, mss: 100), Some(Span { from: 1900, to: 2000 }))
+    assert_eq(gaps.end_to_resend(acked: 100, top: 990, mss: 100), Some(Span { from: 950, to: 990 }))
+    assert_eq(gaps.end_to_resend(acked: 100, top: 950, mss: 100), None)
+    gaps.is_end_resent = true
+    assert_eq(gaps.end_to_resend(acked: 100, top: 2000, mss: 100), None)
+    gaps.begin()
+    assert_eq(next(false), Some((100, 200)))
+    assert_eq(heard([]).next(acked: 1, mss: 100, is_eager: true), None)
+}
+
+test "a peer that contradicts itself is not believed" {
+    let gaps = heard([(200, 300), (400, 800)])
+    gaps.advance(300)
+    assert_eq(gaps.had, [Span { from: 400, to: 800 }])
+    // It would have acknowledged 500 too.
+    gaps.advance(500)
+    assert_eq(gaps.had, [])
+    let more = heard([(200, 300)])
+    more.forget()
+    assert_eq(more.had, [])
+}
+
+test "it remembers only so much, and knows what is news" {
+    let gaps = Gaps()
+    for i in 0..MAX_SPANS { assert(gaps.add(Span { from: 10 * i + 5, to: 10 * i + 8 }), "{i} is news") }
+    assert(!gaps.add(Span { from: 5, to: 7 }), "that is known")
+    assert(!gaps.add(Span { from: 5000, to: 5001 }), "that is too much")
+    assert(gaps.add(Span { from: 8, to: 9 }), "that joins another")
+    assert_eq(gaps.had.len(), MAX_SPANS)
+}

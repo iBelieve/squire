@@ -125,9 +125,11 @@ pub record Segment {
     flags: U8,
     window: Int = 0,
     /// The options that this stack knows: the most data the sender takes in
-    /// a segment, whether it reads `sacks`, and which data after a gap it
-    /// has (RFC 2018): from and up to which sequence number.
+    /// a segment, how often its windows were halved to fit in here (RFC 7323),
+    /// whether it reads `sacks`, and which data after a gap it has (RFC 2018):
+    /// from and up to which sequence number.
     mss: Option<Int> = None,
+    scale: Option<Int> = None,
     may_sack: Bool = false,
     sacks: List<(U32, U32)> = [],
     data: Bytes,
@@ -304,6 +306,7 @@ pub fn Datagram.from_packet(packet: Packet) -> Result<Datagram, Str> {
 const END = u8(0)
 const NOTHING = u8(1)
 const MSS = u8(2)
+const SCALE = u8(3)
 const MAY_SACK = u8(4)
 const SACK = u8(5)
 
@@ -311,6 +314,9 @@ fn Segment.options(self) -> Bytes {
     var options = bytes(0)
     if let Some(mss) = self.mss {
         options.push_bytes(bytes([MSS, 4, u8(mss >> 8), u8(mss & 255)]))
+    }
+    if let Some(scale) = self.scale {
+        options.push_bytes(bytes([NOTHING, SCALE, 3, u8(scale)]))
     }
     if self.may_sack {
         options.push_bytes(bytes([NOTHING, NOTHING, MAY_SACK, 2]))
@@ -368,17 +374,26 @@ pub fn Segment.from_packet(packet: Packet) -> Result<Segment, Str> {
         flags: tcp.flags,
         window: int(tcp.window),
         mss: options.mss,
+        scale: options.scale,
         may_sack: options.may_sack,
+        sacks: options.sacks,
         data: raw[size..raw.len()],
     })
 }
 
-record Options { mss: Option<Int>, may_sack: Bool }
+record Options {
+    mss: Option<Int> = None,
+    scale: Option<Int> = None,
+    may_sack: Bool = false,
+    sacks: List<(U32, U32)> = [],
+}
 
 /// The options in `raw` that this stack uses. What is no option ends them.
 fn read_options(raw: Bytes) -> Options {
     var mss: Option<Int> = None
+    var scale: Option<Int> = None
     var may_sack = false
+    var sacks: List<(U32, U32)> = []
     var at = 0
     while at < raw.len() && raw[at] != END {
         if raw[at] == NOTHING {
@@ -391,12 +406,18 @@ fn read_options(raw: Bytes) -> Options {
         }
         match raw[at] {
             MSS => if size == 4 { mss = Some(int(raw.u16_be(at + 2))) }
+            SCALE => if size == 3 { scale = Some(int(raw[at + 2])) }
             MAY_SACK => { may_sack = true }
+            SACK => {
+                sacks = (0..(size - 2) / 8).iter().map(fn(i) {
+                    (raw.u32_be(at + 2 + i * 8), raw.u32_be(at + 6 + i * 8))
+                }).to_list()
+            }
             _ => {}
         }
         at += size
     }
-    Options { mss, may_sack }
+    Options { mss, scale, may_sack, sacks }
 }
 
 const ECHO = u8(8)

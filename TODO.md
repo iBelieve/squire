@@ -229,8 +229,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 - Run between calls. The stack only works while a call waits, so what got lost is sent again, and a peer or a ping answered, only then. A program that leaves a connection with bytes still under way depends on someone else's call.
 - Wake a waiting call when what it waits for is there, once the language has `until`. Now each one looks again after every frame, and at least every 100 ms (`until` in main.sq).
-- Have more than 64 KiB under way on a connection (window scaling). Over a long way that limits its speed: about 0.6 MB/s at 100 ms.
-- Use what the peer says it has after a gap (SACK). The stack tells peers, but only counts their repeated acknowledgements itself, so several losses at once take it longer.
 - Speak IPv6.
 
 ## The shell and SSH
