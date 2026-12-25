@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "kernel",
     "crates/compose",
+    "crates/crypto-tests",
     "crates/engine",
     "crates/link",
     "crates/optional",
@@ -14,7 +15,7 @@ members = [
     "crates/store",
     "components/compiler",
     "components/wasi-adapter",
-    "components/egress/crypto",
+    "components/egress/certificates",
     "components/ssh",
     "lang",
     "lang/packages/rust/crate",

@@ -70,7 +70,7 @@ fn all_wrong(cases: List<(Str, Str)>) {
 
 test "what is wrong with functions and traits" {
     all_wrong([
-        ("fn f(x: Foo) {{}}", "1: unknown type Foo (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, U8x16, Mask16, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"),
+        ("fn f(x: Foo) {{}}", "1: unknown type Foo (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, U8x16, Mask16, Range, List<T>, Secret<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"),
         ("fn f(x: List) {{}}", "1: List takes 1 type argument"),
         ("fn f(x: Int<Str>) {{}}", "1: Int takes 0 type arguments"),
         ("trait Show {{ fn show(self) -> Str }}\nfn f(x: Show) {{}}", "2: Show is a trait, not a type: take a type parameter that has it, like fn f<T: Show>(x: T)"),

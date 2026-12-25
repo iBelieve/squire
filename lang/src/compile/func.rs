@@ -493,8 +493,14 @@ impl FnGen {
         self.emit(I::BrIf(self.depth - label));
     }
 
-    /// The type of `e`, for code that only uses its value.
+    /// The type of `e`, for code that only uses its value: a secret is as what
+    /// it is a secret of.
     pub(super) fn ty(&self, e: &At<Expr>) -> Ty {
+        self.shown_ty(e).open().clone()
+    }
+
+    /// The type of `e` as it shows, which a secret does not.
+    pub(super) fn shown_ty(&self, e: &At<Expr>) -> Ty {
         self.concrete(e.ty()).unlent()
     }
 
@@ -2014,7 +2020,7 @@ impl FnGen {
             }
             StmtKind::Assign(Target::Index(list, index), op, value) => {
                 let list_ty = self.ty(list);
-                note(|| format!("index= {}", coverage::kind(c.checker, &list_ty)));
+                note(|| format!("index= {}", coverage::kind(c.checker, &self.shown_ty(list))));
                 let map = map_types(&list_ty);
                 let (index_ty, item_ty) = match (&map, &list_ty) {
                     (Some((key, value)), _) => (key.clone(), value.clone()),
@@ -2269,7 +2275,13 @@ impl FnGen {
             }
             Expr::Unary(op, operand) => {
                 let ty = self.ty(operand);
-                note(|| format!("unary {} {}", unary_text(*op), kind(c.checker, &ty)));
+                note(|| {
+                    format!(
+                        "unary {} {}",
+                        unary_text(*op),
+                        kind(c.checker, &self.shown_ty(operand))
+                    )
+                });
                 self.expr(c, operand)?;
                 match op {
                     UnOp::Neg => match ty {
@@ -2293,9 +2305,9 @@ impl FnGen {
                 }
             }
             Expr::Binary(op, left, right) => {
-                let (lty, rty) = (self.ty(left), self.ty(right));
+                let (lty, rty) = (self.shown_ty(left), self.shown_ty(right));
                 self.expr(c, left)?;
-                if let (Some(width), BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) = (lty.width(), op)
+                if let (Some(width), BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) = (lty.open().width(), op)
                     && width.bits() == 32
                 {
                     self.wrap();
@@ -2389,7 +2401,7 @@ impl FnGen {
             }
             Expr::Index(base, index) => {
                 let ty = self.ty(base);
-                note(|| format!("index {}", kind(c.checker, &ty)));
+                note(|| format!("index {}", kind(c.checker, &self.shown_ty(base))));
                 self.expr(c, base)?;
                 let checked = !c.proofs.proved(Check::Index(&raw const e.node));
                 if ty == Ty::Range && !checked {
@@ -3261,7 +3273,7 @@ impl FnGen {
                 {
                     let ty = self.held(c, arg);
                     note(|| "call drop/1".into());
-                    note(|| format!("call drop/1 0 {}", kind(c.checker, &ty)));
+                    note(|| format!("call drop/1 0 {}", kind(c.checker, &self.shown_ty(arg))));
                     self.take(c, arg)?;
                     if c.checker.affine(&ty) {
                         let drop = helpers::drop(c, &ty)?;
@@ -3779,11 +3791,11 @@ impl FnGen {
     /// Small integers take only their own size there (see
     /// [`super::Lowered::List`]).
     pub(super) fn array_get(&mut self, array: u32, item: &Ty) {
-        let width = match item {
+        let width = match item.open() {
             Ty::Sized(width) => width.bits(),
             _ => 64,
         };
-        let signed = item.width().is_some_and(Width::signed);
+        let signed = item.open().width().is_some_and(Width::signed);
         self.emit(match (width, signed) {
             (8 | 16, true) => I::ArrayGetS(array),
             (8 | 16, false) => I::ArrayGetU(array),
@@ -3863,7 +3875,7 @@ impl FnGen {
 
     /// The `item` on the stack as a list's array takes it.
     pub(super) fn stored(&mut self, item: &Ty) {
-        if let Ty::Sized(width) = item
+        if let Ty::Sized(width) = item.open()
             && width.bits() < 64
         {
             self.wrap();
@@ -3883,7 +3895,7 @@ impl FnGen {
             note(|| "for Iter".into());
             return self.for_iter(c, e, name, iter, body);
         }
-        note(|| format!("for {}", kind(c.checker, &ty)));
+        note(|| format!("for {}", kind(c.checker, &self.shown_ty(iter))));
         // A list to walk (a range is walked as numbers).
         let (list_ty, item_ty) = match &ty {
             Ty::List(item) => (ty.clone(), (**item).clone()),
@@ -4150,6 +4162,7 @@ impl FnGen {
     ) -> Gen {
         use BinOp::*;
         self.note_binary(c, op, ty, right);
+        let (ty, right) = (ty.open(), right.open());
         if let (Some(width), Some(by)) = (ty.width(), right.width()) {
             // Dividing by a number that is known has a shorter way.
             if !checked && (matches!(op, Add | Sub | Mul) || known.is_none() && matches!(op, Div | Rem)) {
@@ -4237,6 +4250,12 @@ impl FnGen {
                 BitAnd => I::V128And,
                 BitOr => I::V128Or,
                 _ => I::V128Xor,
+            }),
+            // Secret ones: on others, code writes `&&`, `||` and `!=`.
+            BitAnd | BitOr | BitXor if *ty == Ty::Bool => self.emit(match op {
+                BitAnd => I::I32And,
+                BitOr => I::I32Or,
+                _ => I::I32Xor,
             }),
             BitAnd | BitOr | BitXor | Shl | Shr => return Err(format!("{op} works on integers, not {ty}")),
         }
@@ -4358,7 +4377,7 @@ impl FnGen {
                 format!(
                     "call {name}/{} {i} {}",
                     args.len(),
-                    kind(c.checker, &self.ty(arg))
+                    kind(c.checker, &self.shown_ty(arg))
                 )
             });
         }
@@ -4368,7 +4387,11 @@ impl FnGen {
     /// receiver first): its arguments, then its compiled form.
     fn builtin(&mut self, c: &mut Compiler, e: &At<Expr>, name: &str, args: &[&At<Expr>]) -> Gen {
         let builtin = crate::builtins::find(name).ok_or_else(|| format!("{name} is not defined"))?;
-        let tys: Vec<Ty> = args.iter().map(|a| self.ty(a)).collect();
+        // What shows its arguments must not show a secret.
+        let tys: Vec<Ty> = match name {
+            "print" | "str" => args.iter().map(|a| self.shown_ty(a)).collect(),
+            _ => args.iter().map(|a| self.ty(a)).collect(),
+        };
         let result = self.ty(e);
         if let ("push_str", [bytes, text]) = (name, args)
             && self.push_text(c, bytes, text)?

@@ -6,6 +6,7 @@ use @/records/{
     ALERT, CHANGE_CIPHER_SPEC, DATA, HANDSHAKE, HEADER, Keys, MAX_ADDED, MAX_PLAIN,
     plain_record, too_long,
 }
+use @/schedule/{derive, handshake_secret, next, proof}
 use @/wire/{
     BAD_CERTIFICATE, CLOSE_NOTIFY, DECRYPT_ERROR, EXPIRED, Fault, HANDSHAKE_FAILURE,
     UNEXPECTED_MESSAGE, UNKNOWN_AUTHORITY, USER_CANCELED,
@@ -51,11 +52,11 @@ pub class Session {
     host: Host,
     now: Int,
     /// Empty once the handshake is done, as private keys are in it.
-    var random: Bytes,
+    var random: Secret<Bytes>,
     var step: Step,
     /// The key of the last ClientHello.
     var group: Group,
-    var private_key: Bytes,
+    var private_key: Secret<Bytes>,
     /// Whether the server asked for a second ClientHello.
     var is_second: Bool,
     /// What it chose.
@@ -63,7 +64,7 @@ pub class Session {
     /// All handshake messages so far.
     var messages: Bytes,
     /// The latest secret that others are made from.
-    var secret: Bytes,
+    var latest: Secret<Bytes>,
     /// The server's key, from its certificate.
     var key: Option<Key>,
     /// Whether the server wants to see a certificate.
@@ -93,9 +94,9 @@ pub fn Session.start(host: Host, now: Int, random: Bytes, crypto: Crypto, trust:
     requires random.len() == RANDOM
 {
     let session = Session {
-        crypto, trust, host, now, random: bytes(random),
-        step: .Hello, group: .X25519, private_key: random[PRIVATE..PRIVATE + KEY_SIZE],
-        is_second: false, cipher: None, messages: bytes(0), secret: bytes(0), key: None, is_asked: false,
+        crypto, trust, host, now, random: secret(random),
+        step: .Hello, group: .X25519, private_key: secret(random[PRIVATE..PRIVATE + KEY_SIZE]),
+        is_second: false, cipher: None, messages: bytes(0), latest: secret(bytes(0)), key: None, is_asked: false,
         theirs: None, ours: None, incoming: bytes(0), part: bytes(0), to_send: bytes(0), arrived: bytes(0),
         has_ended: false, is_closed: false, passed: 0, failure: None,
     }
@@ -309,7 +310,7 @@ fn Session.say_hello(self, cookie: Option<Bytes>) -> Result<Nil, Fault> {
         alert: HANDSHAKE_FAILURE, why: "the random bytes do not make a key",
     })?
     let hello = ClientHello {
-        random: self.random[0..32], id: self.random[32..64], host: self.host,
+        random: self.random[0..32].reveal(), id: self.random[32..64].reveal(), host: self.host,
         group: self.group, share, cookie,
     }.to_message()
     self.messages.push_bytes(hello)
@@ -318,7 +319,7 @@ fn Session.say_hello(self, cookie: Option<Bytes>) -> Result<Nil, Fault> {
 }
 
 fn Session.take_hello(self, contents: Bytes, whole: Bytes) -> Result<Nil, Fault> {
-    let hello = ServerHello.parse(contents, id: self.random[32..64])?
+    let hello = ServerHello.parse(contents, id: self.random[32..64].reveal())?
     if self.cipher.unwrap_or(hello.cipher) != hello.cipher {
         return Err(illegal("the server chose another cipher the second time"))
     }
@@ -343,7 +344,7 @@ fn Session.take_hello(self, contents: Bytes, whole: Bytes) -> Result<Nil, Fault>
             let shared = (self.crypto.shared_secret)(self.group, self.private_key, key)
                 .ok_or(illegal("the server sent a bad key"))?
             self.messages.push_bytes(whole)
-            self.secret = digest.handshake_secret(shared)
+            self.latest = handshake_secret(digest, shared)
             self.use_secrets(hello.cipher, client: "c hs traffic", server: "s hs traffic")
             self.step = .Extensions
             Ok(nil)
@@ -376,8 +377,8 @@ fn Session.change_cipher(self) {
 /// far.
 fn Session.use_secrets(self, cipher: Cipher, client: Str, server: Str) {
     let digest = cipher.digest()
-    self.ours = Some(Keys(cipher, digest.derive(self.secret, client, self.messages)))
-    self.theirs = Some(Keys(cipher, digest.derive(self.secret, server, self.messages)))
+    self.ours = Some(Keys(cipher, derive(digest, self.latest, client, self.messages)))
+    self.theirs = Some(Keys(cipher, derive(digest, self.latest, server, self.messages)))
 }
 
 fn Session.take_extensions(self, contents: Bytes) -> Result<Nil, Fault> {
@@ -463,8 +464,10 @@ fn Session.chosen(self) -> Result<Cipher, Fault> { self.cipher.ok_or(unexpected(
 fn Session.take_finished(self, contents: Bytes, whole: Bytes) -> Result<Nil, Fault> {
     let cipher = self.chosen()?
     let digest = cipher.digest()
-    let proof = fn(keys: Option<Keys>) { keys.map(fn(some) { digest.proof(secret: some.secret, messages: self.messages) }).unwrap_or(bytes(0)) }
-    if !is_same(contents, proof(self.theirs)) {
+    let shown_by = fn(keys: Option<Keys>) {
+        Ok(proof(digest, of: keys.ok_or(unexpected("no keys"))?.from, self.messages))
+    }
+    if !is_same(shown_by(self.theirs)?, contents) {
         return Err(Fault { alert: DECRYPT_ERROR, why: "the server saw another handshake" })
     }
     self.is_last()?
@@ -475,16 +478,16 @@ fn Session.take_finished(self, contents: Bytes, whole: Bytes) -> Result<Nil, Fau
         // There is none.
         self.say_message(message(CERTIFICATE, vector(1, bytes(0)) + vector(3, bytes(0))))
     }
-    self.say_message(message(FINISHED, proof(self.ours)))
+    self.say_message(message(FINISHED, shown_by(self.ours)?.reveal()))
     // What follows is protected with keys that the client's end has no part in.
     self.messages = bytes(seen)
-    self.secret = digest.next(secret: self.secret, fresh: bytes(digest.size()))
+    self.latest = next(digest, last: self.latest, fresh: secret(bytes(digest.size())))
     self.use_secrets(cipher, client: "c ap traffic", server: "s ap traffic")
     // Nothing needs these any more.
     self.messages = bytes(0)
-    self.secret = bytes(0)
-    self.private_key = bytes(0)
-    self.random = bytes(0)
+    self.latest = secret(bytes(0))
+    self.private_key = secret(bytes(0))
+    self.random = secret(bytes(0))
     self.step = .Nothing
     Ok(nil)
 }
@@ -496,11 +499,13 @@ fn Session.say_message(self, whole: Bytes)
     self.say(HANDSHAKE, whole)
 }
 
-/// Whether two are the same, without telling by the time it takes where they
-/// are not.
-fn is_same(a: Bytes, b: Bytes) -> Bool
-symmetric(a, b) {
-    a.len() == b.len() && (0..a.len()).iter().reduce(u8(0), fn(seen, i) { seen | (a[i] ^ b[i]) }) == 0
+/// Whether the server `gave` what should be there, without telling by the time
+/// it takes where it did not.
+fn is_same(made: Secret<Bytes>, gave: Bytes) -> Bool {
+    if made.len() != gave.len() { return false }
+    var differ: Secret<U8> = secret(0)
+    for i in 0..gave.len() { differ = differ | (made[i] ^ gave[i]) }
+    differ.equals(0).reveal()
 }
 
 /// The server's next records have new keys. It may want us to change ours too.

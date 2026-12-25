@@ -1,0 +1,16 @@
+// Bytes written as text, for the examples in the tests.
+
+/// The bytes that `text` is in hexadecimal.
+pub fn unhex(text: Str) -> Bytes {
+    var digits: List<U8> = []
+    for c in bytes(text) {
+        if c != ' ' {
+            digits.push(if c <= '9' { c - '0' } else { c - 'a' + 10 })
+        }
+    }
+    bytes((0..digits.len() / 2).iter().map(fn(i) { digits[2 * i] << 4 | digits[2 * i + 1] }).to_list())
+}
+
+test "what it gives is that text again" {
+    assert_eq(unhex("00 9f a0 ff").hex(), "009fa0ff")
+}

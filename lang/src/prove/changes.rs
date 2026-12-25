@@ -40,7 +40,8 @@ impl Lists {
     /// Those of the type `ty`, if it is one of these, change: also in length,
     /// if `sized`.
     pub fn note(&mut self, ty: Option<&Ty>, sized: bool) {
-        let ty = ty.unwrap_or(&Ty::Param(0));
+        // A secret of Bytes is the same Bytes.
+        let ty = ty.unwrap_or(&Ty::Param(0)).open();
         if is_counted(ty) || matches!(ty, Ty::Param(_) | Ty::Var(_)) {
             match sized {
                 true => self.sized.insert(ty.clone()),
@@ -68,7 +69,7 @@ impl Lists {
             return Touched::All;
         }
         let within = |ty: &Ty| self.touch(ty) != Touched::No;
-        let inside = match ty {
+        let inside = match ty.open() {
             // Which type it is, nothing here says.
             Ty::Nil => return Touched::All,
             Ty::List(item) => within(item),
@@ -95,13 +96,13 @@ pub fn lends(ty: &Ty) -> bool {
 /// Whether the types may be the same, for some type parameters.
 fn may_be(a: &Ty, b: &Ty) -> bool {
     let all = |a: &[Ty], b: &[Ty]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| may_be(a, b));
-    match (a, b) {
+    match (a.open(), b.open()) {
         (Ty::Param(_) | Ty::Var(_), _) | (_, Ty::Param(_) | Ty::Var(_)) => true,
         (Ty::List(a), Ty::List(b)) => may_be(a, b),
         (Ty::Tuple(a), Ty::Tuple(b)) => all(a, b),
         (Ty::Named(of, a), Ty::Named(as_, b)) => of == as_ && all(a, b),
         (Ty::Fn(..), Ty::Fn(..)) | (Ty::Iter(..), Ty::Iter(..)) => true,
-        _ => a == b,
+        (a, b) => a == b,
     }
 }
 
@@ -1339,13 +1340,13 @@ fn looks_at(condition: &At<Expr>, field: Option<&str>) -> bool {
 
 /// Whether it is a list, or Bytes.
 pub fn is_list(ty: &Ty) -> bool {
-    matches!(ty, Ty::List(_) | Ty::Bytes)
+    matches!(ty.open(), Ty::List(_) | Ty::Bytes)
 }
 
 /// Whether it is one of the values that have a length: a list, Bytes, a Map
 /// or a Set.
 pub fn is_counted(ty: &Ty) -> bool {
-    collection(ty).is_some()
+    collection(ty.open()).is_some()
 }
 
 /// Whether a function of type `ty` gives a function or an Iter.

@@ -20,6 +20,9 @@ pub enum Ty {
     /// `start..end`: a range of Ints.
     Range,
     List(Ty),
+    /// `Secret<U32>`: a number, a Bool or Bytes that code must not show by how long it
+    /// takes.
+    Secret(Ty),
     /// `Iter<T>`: items made one at a time, as code asks for them, by a
     /// function that yields them. It is used once, where it was made.
     Iter { item: Ty, eff: Eff },
@@ -142,7 +145,7 @@ pub fn result(ok: Ty, err: Ty) -> Ty { .Named { name: "Result", args: [ok, err] 
 /// The types it is made of: a function's result is the last.
 pub fn Ty.parts(self) -> List<Ty> {
     match self {
-        .List(item) | .Iter { item, .. } | .Lent(item) => [item],
+        .List(item) | .Secret(item) | .Iter { item, .. } | .Lent(item) => [item],
         .Tuple(parts) | .Named { args: parts, .. } => parts,
         .Fn { params, ret, .. } => {
             var all = list(params)
@@ -157,7 +160,7 @@ pub fn Ty.parts(self) -> List<Ty> {
 /// is nothing in one to replace or to look for.
 pub fn Ty.is_simple(self) -> Bool {
     match self {
-        .List(_) | .Iter { .. } | .Tuple(_) | .Fn { .. } | .Lent(_) => false,
+        .List(_) | .Secret(_) | .Iter { .. } | .Tuple(_) | .Fn { .. } | .Lent(_) => false,
         .Named { args, .. } => args.len() == 0,
         _ => true,
     }
@@ -168,6 +171,7 @@ pub fn Ty.is_simple(self) -> Bool {
 pub fn Ty.with(self, part: fn(Ty) -> Ty, effect: fn(Eff) -> Eff) -> Ty {
     match self {
         .List(item) => .List(await part(item)),
+        .Secret(item) => .Secret(await part(item)),
         .Lent(item) => .Lent(await part(item)),
         .Iter { item, eff } => .Iter { item: await part(item), eff: await effect(eff) },
         .Tuple(parts) => .Tuple(await parts.iter().map(part).to_list()),
@@ -183,7 +187,7 @@ pub fn Ty.any(self, fits: fn(Ty) -> Bool) -> Bool {
         return true
     }
     match self {
-        .List(item) | .Iter { item, .. } | .Lent(item) => await item.any(fits),
+        .List(item) | .Secret(item) | .Iter { item, .. } | .Lent(item) => await item.any(fits),
         .Tuple(parts) | .Named { args: parts, .. } => await parts.iter().any(fn(part) { await part.any(fits) }),
         .Fn { params, ret, .. } => await params.iter().any(fn(part) { await part.any(fits) }) || await ret.any(fits),
         _ => false,
@@ -215,6 +219,7 @@ pub fn Ty.key(self) -> Option<Str> {
     match self {
         .Tuple(_) | .Fn { .. } | .Lent(_) | .Var(_) | .Param(_) | .Writer | .Started => None,
         .List(_) => Some("List"),
+        .Secret(_) => Some("Secret"),
         .Iter { .. } => Some("Iter"),
         .Named { name, .. } => Some(name),
         _ => Some(self.shown()),
@@ -248,6 +253,7 @@ fn Ty.written(self, names: List<Str>, param: Str, writer: Str) -> Str {
         .Writer => writer,
         .Started => "Started",
         .List(item) => "List<{item.written(names, param, writer)}>",
+        .Secret(item) => "Secret<{item.written(names, param, writer)}>",
         .Iter { item, .. } => "Iter<{item.written(names, param, writer)}>",
         .Lent(item) => "lent {item.written(names, param, writer)}",
         .Tuple(parts) => "({all(parts)})",

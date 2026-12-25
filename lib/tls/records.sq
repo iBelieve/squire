@@ -1,6 +1,7 @@
 // Records, which carry everything else, and how they are protected (RFC 8446,
 // section 5).
 use @/crypto/{Cipher, Crypto}
+use @/schedule/expand
 use @/wire/{BAD_RECORD, Fault, RECORD_OVERFLOW, UNEXPECTED_MESSAGE, number, vector}
 
 // What a record holds.
@@ -31,11 +32,11 @@ pub fn plain_record(kind: Int, data: Bytes) -> Bytes
     number(size: 1, value: kind) + VERSION + vector(2, data)
 }
 
-/// Protects the records in one direction.
+/// Protects the records in one direction, with a key made `from` a secret.
 pub class Keys {
     cipher: Cipher,
-    var secret: Bytes,
-    var key: Bytes,
+    var from: Secret<Bytes>,
+    var key: Secret<Bytes>,
     /// The nonce of the first record.
     var nonce: Bytes,
     /// How many records it has protected.
@@ -43,19 +44,20 @@ pub class Keys {
     invariant count >= 0 && nonce.len() == 12
 }
 
-pub fn Keys.new(cipher: Cipher, secret: Bytes) -> Keys {
+pub fn Keys.new(cipher: Cipher, from: Secret<Bytes>) -> Keys {
     let digest = cipher.digest()
     Keys {
-        cipher, secret: bytes(secret), count: 0,
-        key: digest.expand(secret, "key", context: bytes(0), size: cipher.key_size()),
-        nonce: digest.expand(secret, "iv", context: bytes(0), size: 12),
+        cipher, from: bytes(from), count: 0,
+        key: expand(digest, from, "key", context: bytes(0), size: cipher.key_size()),
+        // The ciphers need no secret here.
+        nonce: expand(digest, from, "iv", context: bytes(0), size: 12).reveal(),
     }
 }
 
 /// The keys that come after these, which cannot be found out from them.
 pub fn Keys.renewed(self) -> Keys {
     let digest = self.cipher.digest()
-    Keys(self.cipher, digest.expand(self.secret, "traffic upd", context: bytes(0), size: digest.size()))
+    Keys(self.cipher, expand(digest, self.from, "traffic upd", context: bytes(0), size: digest.size()))
 }
 
 /// Whether they can protect one more record only, the one that brings new keys.
@@ -76,13 +78,13 @@ pub fn Keys.seal(self, crypto: Crypto, kind: Int, data: Bytes) -> Bytes
     requires kind > 0 && kind < 256 && data.len() <= MAX_PLAIN
 {
     let header = number(size: 1, value: DATA) + VERSION + number(size: 2, value: data.len() + 1 + TAG)
-    header + (crypto.seal)(self.cipher, self.key, self.next_nonce(), header, data + number(size: 1, value: kind))
+    header + (crypto.seal)(self.cipher, self.key, self.next_nonce(), header, secret(data + number(size: 1, value: kind)))
 }
 
 /// What the record with this `header` holds: its kind and data.
 pub fn Keys.open(self, crypto: Crypto, header: Bytes, sealed: Bytes) -> Result<(Int, Bytes), Fault> {
     let bad = Fault { alert: BAD_RECORD, why: "the server sent a record that cannot be decrypted" }
-    let inner = (crypto.open)(self.cipher, self.key, self.next_nonce(), header, sealed).ok_or(bad)?
+    let inner = (crypto.open)(self.cipher, self.key, self.next_nonce(), header, sealed).ok_or(bad)?.reveal()
     // The kind comes after the data, and then any number of zeros.
     var end = inner.len()
     while end > 0 && inner[end - 1] == 0 { end -= 1 }

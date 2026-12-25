@@ -1,0 +1,13 @@
+[package]
+name = "squire-crypto-tests"
+version = "0.1.0"
+description = "Runs the ciphers and curves of lib/crypto, written in Squire, on the test vectors of Wycheproof"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+futures = { version = "0.3", default-features = false, features = ["std", "async-await", "executor"] }
+lang = { path = "../../lang", default-features = false }
+squire-engine = { workspace = true, features = ["compiler"] }
+wasmtime = { workspace = true, features = ["cranelift", "runtime", "gc", "gc-copying", "std", "component-model", "component-model-async", "async"] }

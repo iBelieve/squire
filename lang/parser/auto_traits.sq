@@ -182,6 +182,7 @@ fn Search.unordered(self, ty: Ty) -> Option<Str> {
         // A list, tuple, record or enum by what it holds.
         .Integer(_) | .Float | .Char | .Str | .Bytes | .Var(_) | .Tuple(_) | .List(_) => None,
         .Named { name, .. } => self.unordered_named(name),
+        .Secret(_) => Some("their order would show something of them: a.less_than(b) gives a Secret<Bool>"),
         .Bool => Some("neither true nor false comes first by itself: say which with x.sort_true_first() or x.sort_false_first()"),
         _ => Some(no_order()),
     }
@@ -213,6 +214,7 @@ fn unhashed(ty: Ty) -> Option<Str> {
 /// Why values of `ty` cannot be compared, whatever they hold, if they cannot.
 fn uncompared(ty: Ty) -> Option<Str> {
     match ty {
+        .Secret(_) => Some("comparing secrets would show something of them: a.equals(b) gives a Secret<Bool>"),
         .Fn { .. } => Some("functions cannot be compared"),
         .Writer => Some("Streams cannot be compared"),
         .Started => Some("Tasks cannot be compared"),

@@ -173,7 +173,7 @@ pub(super) fn literal_numbers(items: &[At<Expr>], item: &Ty) -> Option<Vec<u8>> 
 /// The items of a list of numbers, as its array holds them (little-endian),
 /// or None for a list of anything else.
 fn numbers(items: &[Value], item: &Ty) -> Option<Vec<u8>> {
-    let size = match item {
+    let size = match item.open() {
         Ty::Sized(width) => (width.bits() / 8) as usize,
         Ty::Int | Ty::Float => 8,
         Ty::Char => 4,

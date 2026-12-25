@@ -536,6 +536,7 @@ fn Checker.item_of_loop(self, ty: Ty) -> Result<Ty, Str> {
     match known {
         .List(item) | .Iter { item, .. } => Ok(item),
         .Bytes => Ok(.Integer(.U8)),
+        .Secret(.Bytes) => Ok(.Secret(.Integer(.U8))),
         .Range => Ok(INT),
         .Str => Ok(.Char),
         .Var(_) => Err("cannot tell what this loops over: add a type"),

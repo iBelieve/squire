@@ -10,6 +10,7 @@
 use super::func::FnGen;
 use super::helpers;
 use super::ints;
+use super::secrets;
 use super::{Compiler, Constant, Lowered, reference, rt};
 use crate::ast::BinOp;
 use crate::types::{Ty, Width};
@@ -361,9 +362,36 @@ pub fn abs(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     Ok(())
 }
 
+pub fn secret(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    secrets::mark(f, c, &tys[0], secrets::Mark::Hide)
+}
+
+pub fn reveal(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    secrets::mark(f, c, &tys[0], secrets::Mark::Show)
+}
+
+pub fn pick(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    secrets::pick(f, c, &tys[1])
+}
+
+pub fn low_u8(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    ints::normalize(f, Width::U8);
+    Ok(())
+}
+
+pub fn low_u16(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    ints::normalize(f, Width::U16);
+    Ok(())
+}
+
+pub fn low_u32(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+    ints::normalize(f, Width::U32);
+    Ok(())
+}
+
 /// `min(a, b)` (`smaller`) or `max(a, b)`: `a <= b` picks a for min and b
 /// for max.
-fn pick(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], smaller: bool) -> Gen {
+fn one_of_two(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], smaller: bool) -> Gen {
     let ty = &tys[0];
     let val = c.val(ty);
     let b = f.local(val);
@@ -385,11 +413,11 @@ fn pick(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], smaller: bool) -> Gen {
 }
 
 pub fn min(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
-    pick(f, c, tys, true)
+    one_of_two(f, c, tys, true)
 }
 
 pub fn max(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
-    pick(f, c, tys, false)
+    one_of_two(f, c, tys, false)
 }
 
 pub fn sqrt(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
@@ -768,11 +796,19 @@ fn mask(f: &mut FnGen, compare: I<'static>) -> Gen {
     Ok(())
 }
 
-pub fn equals(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+pub fn equals(f: &mut FnGen, _: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    if tys[0] != Ty::U8x16 {
+        secrets::equals(f, &tys[0]);
+        return Ok(());
+    }
     mask(f, I::I8x16Eq)
 }
 
-pub fn less_than(f: &mut FnGen, _: &mut Compiler, _: &[Ty], _: &Ty) -> Gen {
+pub fn less_than(f: &mut FnGen, _: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    if tys[0] != Ty::U8x16 {
+        secrets::less_than(f, width("less_than", tys, &tys[0])?);
+        return Ok(());
+    }
     mask(f, I::I8x16LtU)
 }
 

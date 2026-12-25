@@ -27,8 +27,9 @@ use std::pin::{Pin, pin};
 use std::rc::{Rc, Weak};
 use std::task::{Context, Poll, Waker};
 
-/// How many steps one input may take before it is stopped.
-pub const MAX_STEPS: u64 = 10_000_000;
+/// How many steps one input may take before it is stopped. A TLS handshake with
+/// a made-up cipher takes about 3 million, nearly all of them for its hashes.
+pub const MAX_STEPS: u64 = 20_000_000;
 
 /// How deeply evaluation may nest (expressions within expressions, calls
 /// within calls), so the interpreter stays within its stack: a Squire call
@@ -961,6 +962,7 @@ impl Interp {
             Value::Bytes(_) => "Bytes".into(),
             Value::U8x16(_) => "U8x16".into(),
             Value::Mask16(_) => "Mask16".into(),
+            Value::Secret(_) => "Secret".into(),
             Value::List(_) => "List".into(),
             Value::Iter(_) => "Iter".into(),
             Value::Writer(_) | Value::Started(_) => return None,
@@ -1399,6 +1401,7 @@ impl Interp {
     /// [`Self::item`], of anything but a Map.
     fn item_now(&self, base: &Value, index: &Value) -> Eval {
         Ok(match base {
+            Value::Secret(of) => Value::secret(self.item_now(of, index)?),
             Value::List(items) => {
                 let items = items.borrow();
                 let i = self.index(index, items.len())?;
@@ -1572,13 +1575,13 @@ impl Interp {
             StmtKind::Assign(Target::Index(list, index), op, value) => {
                 let (list, index, value) = self.item_to_change(list, index, Some(value), env).await?;
                 let mut value = value.expect("it is given one");
-                if let Value::Bytes(bytes) = list {
+                if let Value::Bytes(bytes) = list.open() {
                     let i = self.index(&index, bytes.borrow().len())?;
                     if let Some(op) = op {
                         let old = Value::of_bits(Width::U8, bytes.borrow()[i].into());
                         value = self.binary(*op, old, value)?;
                     }
-                    let Value::Sized(Width::U8, byte) = value else {
+                    let Value::Sized(Width::U8, byte) = *value.open() else {
                         return self.fail("only U8s go in Bytes".into());
                     };
                     Rc::make_mut(&mut bytes.borrow_mut())[i] = byte as u8;
@@ -1973,6 +1976,11 @@ impl Interp {
                 (UnOp::Neg, Value::Float(x)) => Value::Float(-x),
                 (UnOp::Not, Value::Bool(b)) => Value::Bool(!b),
                 (UnOp::Not, Value::Mask16(bits)) => Value::Mask16(!bits),
+                (UnOp::Not, Value::Secret(of)) => Value::secret(match (&*of, of.bits()) {
+                    (Value::Bool(b), _) => Value::Bool(!b),
+                    (_, Some((width, bits))) => Value::of_bits(width, !bits),
+                    _ => return self.fail("bad operand".into()),
+                }),
                 _ => return self.fail("bad operand".into()),
             },
             Expr::And(left, right) => {
@@ -2200,7 +2208,8 @@ impl Interp {
                 // the loop, however it ends; its items are lent to it.
                 let temp = (!stays(crate::ast::loop_head(iter)) && iterated.holds_resource())
                     .then(|| iterated.clone());
-                let result = match iterated.seen() {
+                let is_secret = matches!(iterated, Value::Secret(_));
+                let result = match iterated.open().seen() {
                     // A list is walked where it is.
                     Value::List(list) => {
                         let len = list.borrow().len();
@@ -2215,7 +2224,10 @@ impl Interp {
                     Value::Bytes(bytes) => {
                         let bytes = bytes.borrow().clone();
                         self.charge(bytes.len())?;
-                        let items = bytes.iter().map(|&b| Value::of_bits(Width::U8, b.into()));
+                        let items = bytes.iter().map(|&b| {
+                            let item = Value::of_bits(Width::U8, b.into());
+                            if is_secret { Value::secret(item) } else { item }
+                        });
                         self.rounds(expr, name, items, body, env).await
                     }
                     Value::Range(start, end) => {
@@ -2654,18 +2666,27 @@ impl Interp {
         env: &Option<Env>,
     ) -> Eval {
         let (list, index, new) = self.item_to_change(list, index, new, env).await?;
+        if let Value::Secret(bytes) = &list {
+            let open = new.map(|new| new.open().clone());
+            return self.replace_item(bytes, &index, open).map(Value::secret);
+        }
+        self.replace_item(&list, &index, new)
+    }
+
+    /// Put `new`, or what `take` leaves, at `index` in `list`: what was there.
+    fn replace_item(&self, list: &Value, index: &Value, new: Option<Value>) -> Eval {
         match (list, new) {
             (Value::List(items), new) => {
-                if let Err(e) = self.changeable(&items) {
+                if let Err(e) = self.changeable(items) {
                     return self.fail(e);
                 }
-                let i = self.index(&index, items.borrow().len())?;
+                let i = self.index(index, items.borrow().len())?;
                 let item = &mut items.change()[i];
                 let new = new.unwrap_or_else(|| item.emptied());
                 Ok(std::mem::replace(item, new))
             }
             (Value::Bytes(bytes), Some(Value::Sized(Width::U8, byte))) => {
-                let i = self.index(&index, bytes.borrow().len())?;
+                let i = self.index(index, bytes.borrow().len())?;
                 let byte = std::mem::replace(&mut Rc::make_mut(&mut bytes.borrow_mut())[i], byte as u8);
                 Ok(Value::of_bits(Width::U8, byte.into()))
             }
@@ -2980,7 +3001,15 @@ impl Interp {
         if builtins::changes(name) {
             self.charge_change(&args[0])?;
         }
+        // What is made of a secret is one.
+        let is_secret = builtins::calculates_with_secret(name, &args);
+        if is_secret {
+            args = args.iter().map(|arg| arg.open().clone()).collect();
+        }
         match (builtin.run)(self, args) {
+            Ok(value) if is_secret && name != "len" && !matches!(value, Value::Nil) => {
+                Ok(Value::secret(value))
+            }
             Ok(value) => Ok(value),
             Err(message) => self.fail(format!("{name}: {message}")),
         }
@@ -3116,6 +3145,11 @@ impl Interp {
 
     pub fn binary(&self, op: BinOp, l: Value, r: Value) -> Result<Value, Flow> {
         use Value::{Float, Str};
+        // What is made of a secret is one.
+        if let (Value::Secret(_), _) | (_, Value::Secret(_)) = (&l, &r) {
+            let made = self.binary(op, l.open().clone(), r.open().clone())?;
+            return Ok(Value::secret(made));
+        }
         if let (Some((width, a)), Some((_, b))) = (l.int(), r.int())
             && !matches!(op, BinOp::Eq | BinOp::Ne)
         {
@@ -3187,6 +3221,10 @@ impl Interp {
                     },
                 })
             }
+            // Of secrets.
+            (BinOp::BitAnd, Value::Bool(a), Value::Bool(b)) => Value::Bool(a & b),
+            (BinOp::BitOr, Value::Bool(a), Value::Bool(b)) => Value::Bool(a | b),
+            (BinOp::BitXor, Value::Bool(a), Value::Bool(b)) => Value::Bool(a ^ b),
             (op, _, _) => return self.fail(format!("bad operands for {op}")),
         })
     }
@@ -3298,6 +3336,7 @@ fn size(value: &Value) -> usize {
         Value::Str(s) => s.len(),
         Value::List(items) => items.borrow().len(),
         Value::Bytes(bytes) => bytes.borrow().len(),
+        Value::Secret(of) => size(of),
         _ => 1,
     }
 }

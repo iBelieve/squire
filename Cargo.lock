@@ -208,18 +208,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "chacha20poly1305"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb"
-dependencies = [
- "aead",
- "chacha20 0.10.2",
- "cipher 0.5.2",
- "poly1305",
-]
-
-[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -627,7 +615,6 @@ dependencies = [
  "elliptic-curve",
  "rfc6979",
  "signature",
- "spki",
  "zeroize",
 ]
 
@@ -656,12 +643,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "egress-crypto"
+name = "egress-certificates"
 version = "0.1.0"
 dependencies = [
- "aead",
- "aes-gcm",
- "chacha20poly1305",
  "ed25519-dalek",
  "p256",
  "p384",
@@ -670,7 +654,6 @@ dependencies = [
  "signature",
  "webpki-roots",
  "wit-bindgen",
- "x25519-dalek",
 ]
 
 [[package]]
@@ -691,9 +674,7 @@ dependencies = [
  "digest 0.11.3",
  "ff",
  "group",
- "hkdf",
  "hybrid-array",
- "pkcs8",
  "rand_core",
  "sec1",
  "subtle",
@@ -996,15 +977,6 @@ name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
-
-[[package]]
-name = "hkdf"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018"
-dependencies = [
- "hmac",
-]
 
 [[package]]
 name = "hmac"
@@ -1536,7 +1508,6 @@ checksum = "5c9f42978c78a00e3d68f69fc03e57a234debae69da4020a4fb588fcdcd07b06"
 dependencies = [
  "elliptic-curve",
  "primefield",
- "serdect",
  "wnaf",
 ]
 
@@ -1978,6 +1949,7 @@ version = "0.1.0"
 dependencies = [
  "lang",
  "wasmtime",
+ "wat",
 ]
 
 [[package]]
@@ -2002,6 +1974,16 @@ dependencies = [
  "wasm-encoder 0.264.0",
  "wasmparser 0.264.0",
  "wat",
+]
+
+[[package]]
+name = "squire-crypto-tests"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "lang",
+ "squire-engine",
+ "wasmtime",
 ]
 
 [[package]]
@@ -2111,7 +2093,7 @@ dependencies = [
 name = "squire-tls-tests"
 version = "0.1.0"
 dependencies = [
- "egress-crypto",
+ "egress-certificates",
  "futures",
  "lang",
  "serde_json",

@@ -221,6 +221,7 @@ pub fn Checker.item_to_change(self, of: Ty) -> Result<Ty, Str> {
     match self.resolve(of) {
         .List(item) => Ok(item),
         .Bytes => Ok(.Integer(.U8)),
+        .Secret(.Bytes) => Ok(.Secret(.Integer(.U8))),
         .Str => Err("strings cannot change: build a new one"),
         .Var(_) => Err("cannot tell what this is a list of: add a type"),
         ty => Err("cannot assign into a {self.shown(ty)}"),

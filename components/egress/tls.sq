@@ -1,20 +1,8 @@
-// What the TLS of lib/tls needs from others: the Rust crate's cryptography
-// (system/crypto.sq), and whom to trust.
-use squire:crypto/{Crypto, Roots}
+// Whom the TLS of lib/tls trusts, with the Rust crate's signatures and roots
+// (system/certificates.sq).
+use squire:certificates/{Roots, Signatures}
 use dns/Host
-use tls/{Cipher, Crypto as Math, Group, toy_crypto}
 use x509/{Certificate, Draft, Hash, Key, Root, Scheme, Trust, check_server, constraints_in, toy_name, toy_signature}
-
-pub fn math() -> Math {
-    Math {
-        public_key: fn(group, secret) { Crypto.public_key(curve_of(group), secret) },
-        shared_secret: fn(group, secret, key) { Crypto.shared_secret(curve_of(group), secret, public: key) },
-        seal: fn(cipher, key, nonce, extra, data) {
-            Crypto.seal(aead_of(cipher), key, nonce, extra, data).expect("the key and nonce have their sizes")
-        },
-        open: fn(cipher, key, nonce, extra, sealed) { Crypto.open(aead_of(cipher), key, nonce, extra, sealed) },
-    }
-}
 
 /// Trust Mozilla's roots and the certificates `extra`, in DER.
 pub fn trust_in(extra: List<Bytes>) -> Result<Trust, Str> {
@@ -26,7 +14,7 @@ pub fn trust_in(extra: List<Bytes>) -> Result<Trust, Str> {
     Ok(Trust {
         roots: fn(subject) { ours.iter().filter(fn(root) { root.subject == subject }).to_list() + mozilla(subject) },
         is_signed: fn(signing, key, message, signature) {
-            Crypto.is_signed(kind_of(signing.scheme), digest_of(signing.hash), public: key, message, signature)
+            Signatures.is_signed(kind_of(signing.scheme), digest_of(signing.hash), public: key, message, signature)
         },
     })
 }
@@ -44,21 +32,6 @@ fn mozilla(subject: Bytes) -> List<Root> {
         }
     }
     found
-}
-
-fn curve_of(group: Group) -> Curve {
-    match group {
-        .X25519 => .X25519,
-        .P256 => .P256,
-    }
-}
-
-fn aead_of(cipher: Cipher) -> Aead {
-    match cipher {
-        .ChaCha20Poly1305 => .Chacha20Poly1305,
-        .Aes128Gcm => .Aes128Gcm,
-        .Aes256Gcm => .Aes256Gcm,
-    }
 }
 
 fn kind_of(scheme: Scheme) -> Signature {
@@ -79,24 +52,8 @@ fn digest_of(hash: Hash) -> Digest {
     }
 }
 
-// The cryptography is made up.
-fake Crypto {
-    fn public_key(curve: Curve, secret: Bytes) -> Option<Bytes> {
-        (toy_crypto().public_key)(if curve is .P256 { .P256 } else { .X25519 }, secret)
-    }
-
-    fn shared_secret(curve: Curve, secret: Bytes, public: Bytes) -> Option<Bytes> {
-        (toy_crypto().shared_secret)(if curve is .P256 { .P256 } else { .X25519 }, secret, public)
-    }
-
-    fn seal(_aead: Aead, key: Bytes, nonce: Bytes, extra: Bytes, data: Bytes) -> Option<Bytes> {
-        Some((toy_crypto().seal)(.Aes128Gcm, key, nonce, extra, data))
-    }
-
-    fn open(_aead: Aead, key: Bytes, nonce: Bytes, extra: Bytes, sealed: Bytes) -> Option<Bytes> {
-        (toy_crypto().open)(.Aes128Gcm, key, nonce, extra, sealed)
-    }
-
+// The signatures are made up.
+fake Signatures {
     fn is_signed(_kind: Signature, _digest: Digest, public: Bytes, message: Bytes, signature: Bytes) -> Bool {
         signature == toy_signature(key: public, message)
     }

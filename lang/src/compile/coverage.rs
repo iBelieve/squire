@@ -62,6 +62,7 @@ pub fn kind(checker: &Checker, ty: &Ty) -> String {
         Ty::Writer => "Writer".into(),
         Ty::Started => "Started".into(),
         Ty::List(item) => format!("List<{}>", kind(checker, item)),
+        Ty::Secret(of) => format!("Secret<{}>", kind(checker, of)),
         Ty::Iter(item, _) => format!("Iter<{}>", kind(checker, item)),
         Ty::Tuple(_) => "tuple".into(),
         Ty::Fn(..) => "fn".into(),

@@ -2,6 +2,7 @@
 // (lang/src/builtins.rs), which has them all under the same names.
 use @/checker/Checker
 use @/known/Slot
+use @/secrets/{keeps_low, makes_secret, picks, reveals}
 use @/types/{Eff, INT, Ty, Width, option, result}
 
 pub record Builtin {
@@ -101,6 +102,12 @@ let BUILTINS = [
     Builtin { name: "set_le", is_method: true, usage: "b.set_le(at, x)", rule: .By(writes_number) },
     Builtin { name: "set_bytes", is_method: true, usage: "b.set_bytes(at, from)", rule: .Fixed { takes: [("the Bytes", .Bytes), ("where to write", INT), ("the Bytes to write", .Bytes)], gives: .Nil } },
     Builtin { name: "u8x16_at", is_method: true, usage: "s.u8x16_at(i)", rule: .By(sixteen_at) },
+    Builtin { name: "secret", is_method: false, usage: "secret(x)", rule: .By(makes_secret) },
+    Builtin { name: "reveal", is_method: true, usage: "x.reveal()", rule: .By(reveals) },
+    Builtin { name: "pick", is_method: true, usage: "cond.pick(yes: a, no: b)", rule: .By(picks) },
+    Builtin { name: "low_u8", is_method: true, usage: "x.low_u8()", rule: .By(fn(checker, args) { keeps_low(checker, args, .U8) }) },
+    Builtin { name: "low_u16", is_method: true, usage: "x.low_u16()", rule: .By(fn(checker, args) { keeps_low(checker, args, .U16) }) },
+    Builtin { name: "low_u32", is_method: true, usage: "x.low_u32()", rule: .By(fn(checker, args) { keeps_low(checker, args, .U32) }) },
     Builtin { name: "equals", is_method: true, usage: "v.equals(b)", rule: .Fixed { takes: [("the bytes", .U8x16), ("the byte to compare with", .Integer(.U8))], gives: .Mask16 } },
     Builtin { name: "less_than", is_method: true, usage: "v.less_than(b)", rule: .Fixed { takes: [("the bytes", .U8x16), ("the byte to compare with", .Integer(.U8))], gives: .Mask16 } },
     Builtin { name: "any_set", is_method: true, usage: "m.any_set()", rule: .Fixed { takes: [("the argument", .Mask16)], gives: .Bool } },
@@ -117,6 +124,7 @@ pub fn Builtin.slots(self) -> Option<List<Slot>> {
             Slot { name: "start", twin: Some("end"), default: None },
             Slot { name: "end", twin: Some("start"), default: None },
         ]),
+        "pick" => Some([Slot { name: "yes", twin: Some("no"), default: None }, Slot { name: "no", twin: Some("yes"), default: None }]),
         _ => None,
     }
 }
@@ -158,11 +166,13 @@ pub fn Builtin.does(self) -> Does {
     }
 }
 
-/// The type that it is a method of, where that is only sixteen bytes or a mask of them: anything else can have
-/// a method of its name, and be called that.
-pub fn Builtin.only_on(self) -> Option<Str> {
-    match self.rule {
-        .Fixed { takes, .. } if self.is_method && takes[0].1 is .U8x16 | .Mask16 => takes[0].1.key(),
+/// The types that it is a method of, if anything else can have a method of its name, and be called that.
+pub fn Builtin.only_on(self) -> Option<List<Str>> {
+    match self.name {
+        "equals" | "less_than" => Some(["U8x16", "Secret"]),
+        "any_set" | "before_first" => Some(["Mask16"]),
+        "reveal" | "pick" => Some(["Secret"]),
+        "low_u8" | "low_u16" | "low_u32" => Some(["Int", "U8", "U16", "U32", "U64", "S8", "S16", "S32", "Secret"]),
         _ => None,
     }
 }
@@ -179,6 +189,11 @@ pub fn is_place_form(name: Str, args: Int) -> Bool { (name == "take" && args == 
 /// What a call of it with arguments of the types `args` gives, if it can take
 /// them.
 pub fn Builtin.gives(self, args: List<Ty>, checker: Checker) -> Result<Ty, Str> {
+    match checker.given_secrets(self, args) { Some(given) => given, None => self.gives_public(args, checker) }
+}
+
+/// `gives` where no argument is a secret.
+pub fn Builtin.gives_public(self, args: List<Ty>, checker: Checker) -> Result<Ty, Str> {
     match self.rule {
         .Fixed { takes, gives } => {
             arity(args, takes.len())?
@@ -199,7 +214,7 @@ pub fn Builtin.gives(self, args: List<Ty>, checker: Checker) -> Result<Ty, Str> 
     }
 }
 
-fn arity(args: List<Ty>, wanted: Int) -> Result<Nil, Str> {
+pub fn arity(args: List<Ty>, wanted: Int) -> Result<Nil, Str> {
     if args.len() == wanted {
         return Ok(nil)
     }
@@ -207,7 +222,7 @@ fn arity(args: List<Ty>, wanted: Int) -> Result<Nil, Str> {
 }
 
 /// An integer type, or an unknown that must be one.
-fn Checker.integer(self, ty: Ty, what: Str) -> Result<Ty, Str> {
+pub fn Checker.integer(self, ty: Ty, what: Str) -> Result<Ty, Str> {
     let integer = self.unknowns.fresh(can_be: .Integer)
     if self.unknowns.is_integer(ty) || self.unify(ty, integer) {
         return Ok(self.resolve(ty))

@@ -272,6 +272,7 @@ fn written(ty: Ty) -> Type {
         .Fn { params, ret, eff } => .Fn { params: all(params), ret: Some(written(ret)), is_sync: eff == NEVER },
         .Named { name, args } => .Named { name: Name.of(name), args: all(args) },
         .Lent(of) => .Lent(written(of)),
+        .Secret(of) => .Named { name: Name.of("Secret"), args: [written(of)] },
         _ => .Named { name: Name.of(ty.shown()), args: [] },
     }
 }

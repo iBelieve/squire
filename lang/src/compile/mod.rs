@@ -60,6 +60,7 @@ mod module;
 pub mod plain;
 mod resolve;
 pub mod rt;
+mod secrets;
 mod split;
 pub mod started;
 pub(crate) mod stream;
@@ -333,14 +334,24 @@ pub(crate) fn proofs(checker: &Checker, blocks: &[Block], roots: &[Rc<str>], whi
 /// `imports` are those of the file's world. Nothing stands in for one, so
 /// calling it fails the test, but a top-level `let` that needs one (a
 /// driver's device) only stays unset: see [`crate::testing`].
+///
+/// With `marked`, every number, Bool and byte that `secret(x)` makes a
+/// secret goes through the import [`MARKS`]`.hide`, an `(i64) -> i64`, and
+/// every one that `reveal()` gives through `show`. They are to give what
+/// they get, but can note that it is a secret, or none any more.
 pub(crate) fn test_module(
     checker: &Checker,
     blocks: &[Block],
     tests: &[&Stmt],
     imports: &[TestImport],
+    marked: bool,
 ) -> Result<Vec<u8>, String> {
     let all: Vec<&Block> = blocks.iter().collect();
     let mut c = Compiler::new(checker, &all, None);
+    if marked {
+        use crate::abi::Core::I64;
+        c.marks = Some(["hide", "show"].map(|name| wit::import(&mut c, MARKS, name.into(), &[I64], &[I64])));
+    }
     c.missing_imports(imports);
     let file = blocks.last().expect("the file");
     let lets = crate::testing::lets(file);
@@ -367,6 +378,9 @@ pub(crate) fn test_module(
     }
     c.m.finish(true)
 }
+
+/// The module of the imports of a marked [`test_module`].
+pub const MARKS: &str = "squire:secrets/marks";
 
 /// The names a top-level `let` or `var` defines. `_` is none: no code can
 /// read it, and each may have a type of its own.
@@ -573,6 +587,9 @@ pub struct Compiler<'a> {
     pub host_imports: Vec<u32>,
     /// The functions `wit` generates for each type that needs one.
     pub wit_helpers: HashMap<(&'static str, String), u32>,
+    /// In a [`test_module`] that a tool watches the time of: the imports that
+    /// a secret goes through as it is made, and as it is revealed.
+    pub marks: Option<[u32; 2]>,
     /// How many closures so far, to name each (`f.fn#3`).
     pub closures: u32,
     /// Each function looked at, if it is small enough to compile in place.
@@ -680,6 +697,7 @@ impl<'a> Compiler<'a> {
             resources,
             host_imports: Vec::new(),
             wit_helpers: HashMap::new(),
+            marks: None,
             closures: 0,
             small: HashMap::new(),
         }
@@ -1274,7 +1292,8 @@ impl<'a> Compiler<'a> {
 
     /// The WebAssembly type of a Squire type (concrete: no parameters).
     pub fn val(&mut self, ty: &Ty) -> ValType {
-        match ty {
+        match ty.open() {
+            Ty::Secret(_) => unreachable!("a secret is never of a secret"),
             // A Char is its code point.
             Ty::Nil | Ty::Bool | Ty::Char | Ty::Var(_) | Ty::Param(_) => ValType::I32,
             Ty::Int | Ty::Sized(_) => ValType::I64,
@@ -1312,7 +1331,7 @@ impl<'a> Compiler<'a> {
             return lowered.clone();
         }
         let lowered = match ty {
-            Ty::List(item) => match &**item {
+            Ty::List(item) => match item.open() {
                 Ty::Str => Lowered::List {
                     list: rt::ty::list_str,
                     array: rt::ty::arr_str,

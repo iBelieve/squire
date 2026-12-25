@@ -93,10 +93,34 @@ pub fn find(name: &str) -> Option<&'static Builtin> {
 }
 
 /// Whether nothing else can be called `name`: it is a built-in's, and not a
-/// method that only a `U8x16` or a `Mask16` has (`only_on` in
-/// `lang/parser/builtins.sq`).
+/// method that only some types have (`only_on` in `lang/parser/builtins.sq`).
 pub fn is_taken(name: &str) -> bool {
-    find(name).is_some() && !["equals", "less_than", "any_set", "before_first"].contains(&name)
+    const OF_SOME: [&str; 9] = [
+        "equals",
+        "less_than",
+        "any_set",
+        "before_first",
+        "reveal",
+        "pick",
+        "low_u8",
+        "low_u16",
+        "low_u32",
+    ];
+    find(name).is_some() && !OF_SOME.contains(&name)
+}
+
+/// Whether the built-in `name` with these `args` calculates with a secret: it
+/// is given what that is a secret of, and what it gives is a secret, unless
+/// it is a length.
+pub fn calculates_with_secret(name: &str, args: &[Value]) -> bool {
+    let is_secret = |arg: Option<&Value>| matches!(arg, Some(Value::Secret(_)));
+    match name {
+        "print" | "drop" | "str" | "secret" | "reveal" | "pick" => false,
+        "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "equals" | "less_than" => {
+            is_secret(args.first()) || is_secret(args.get(1))
+        }
+        _ => is_secret(args.first()),
+    }
 }
 
 /// Whether the built-in `name` is one only the prelude calls.
@@ -1172,13 +1196,80 @@ pub const BUILTINS: &[Builtin] = &[
         },
     },
     Builtin {
+        name: "secret",
+        walks: false,
+        method: false,
+        effect: Does::Nothing,
+        compile: compiled::secret,
+        doc: "secret(x)           an integer, a Bool or Bytes as a Secret, which code can calculate with but not show, not even by how long it takes",
+        run: |_, mut args| Ok(Value::secret(args.remove(0))),
+    },
+    Builtin {
+        name: "reveal",
+        walks: false,
+        method: true,
+        effect: Does::Nothing,
+        compile: compiled::reveal,
+        doc: "x.reveal()          what the Secret x is a secret of, once it is no secret any more",
+        run: |_, args| Ok(args[0].open().clone()),
+    },
+    Builtin {
+        name: "pick",
+        walks: false,
+        method: true,
+        effect: Does::Nothing,
+        compile: compiled::pick,
+        doc: "cond.pick(yes: a, no: b)   a if the Secret<Bool> cond is true, or b, without showing which: numbers, Bools, or records and tuples of secret ones",
+        run: |_, mut args| {
+            let Value::Bool(yes) = *args[0].open() else {
+                return Err("bad argument".into());
+            };
+            let picked = args.swap_remove(if yes { 1 } else { 2 });
+            Ok(match picked {
+                Value::Bool(_) | Value::Int(_) | Value::Sized(..) => Value::secret(picked),
+                picked => picked,
+            })
+        },
+    },
+    Builtin {
+        name: "low_u8",
+        walks: false,
+        method: true,
+        effect: Does::Nothing,
+        compile: compiled::low_u8,
+        doc: "x.low_u8() -> U8    the low 8 bits of an integer",
+        run: |_, args| low_bits(&args[0], Width::U8),
+    },
+    Builtin {
+        name: "low_u16",
+        walks: false,
+        method: true,
+        effect: Does::Nothing,
+        compile: compiled::low_u16,
+        doc: "x.low_u16() -> U16  the low 16 bits of an integer",
+        run: |_, args| low_bits(&args[0], Width::U16),
+    },
+    Builtin {
+        name: "low_u32",
+        walks: false,
+        method: true,
+        effect: Does::Nothing,
+        compile: compiled::low_u32,
+        doc: "x.low_u32() -> U32  the low 32 bits of an integer",
+        run: |_, args| low_bits(&args[0], Width::U32),
+    },
+    Builtin {
         name: "equals",
         walks: false,
         method: true,
         effect: Does::Nothing,
         compile: compiled::equals,
-        doc: "v.equals(b) -> Mask16   which of the 16 bytes v are the U8 b",
-        run: |_, args| mask(&args, |byte, than| byte == than),
+        doc: "v.equals(b)         which of the 16 bytes v are the U8 b, as a Mask16; or whether two secrets are equal, as a Secret<Bool>",
+        run: |_, args| match (&args[0], &args[1]) {
+            (Value::U8x16(_), _) => mask(&args, |byte, than| byte == than),
+            (Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a == b)),
+            (a, b) => Ok(Value::Bool(a.int() == b.int())),
+        },
     },
     Builtin {
         name: "less_than",
@@ -1186,8 +1277,14 @@ pub const BUILTINS: &[Builtin] = &[
         method: true,
         effect: Does::Nothing,
         compile: compiled::less_than,
-        doc: "v.less_than(b) -> Mask16   which of the 16 bytes v are less than the U8 b",
-        run: |_, args| mask(&args, |byte, than| byte < than),
+        doc: "v.less_than(b)      which of the 16 bytes v are less than the U8 b, as a Mask16; or whether one secret is less than another, as a Secret<Bool>",
+        run: |_, args| match (&args[0], &args[1]) {
+            (Value::U8x16(_), _) => mask(&args, |byte, than| byte < than),
+            (a, b) => match (a.int(), b.int()) {
+                (Some((_, a)), Some((_, b))) => Ok(Value::Bool(a < b)),
+                _ => Err("bad arguments".into()),
+            },
+        },
     },
     Builtin {
         name: "any_set",
@@ -1259,6 +1356,12 @@ fn convert(value: &Value, width: Width) -> Result<Value, String> {
             width.max()
         )
     })
+}
+
+/// As many of the low bits of an integer as `width` has.
+fn low_bits(value: &Value, width: Width) -> Result<Value, String> {
+    let (_, n) = value.int().ok_or("bad argument")?;
+    Ok(Value::of_bits(width, width.bits_of(n)))
 }
 
 /// `a op b` in `a`'s type, wrapping around (two's complement) instead of

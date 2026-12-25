@@ -42,7 +42,7 @@ pub struct Field {
 impl Field {
     /// A field for a value of type `ty`, which is a `val` in code.
     pub fn new(ty: &Ty, val: ValType, mutable: bool) -> Field {
-        let kept = match ty {
+        let kept = match ty.open() {
             Ty::Nil | Ty::Bool => Kept::Byte,
             Ty::Sized(width) if width.bits() < 64 => Kept::Int(*width),
             _ => Kept::AsIs,

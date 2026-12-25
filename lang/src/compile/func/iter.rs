@@ -858,7 +858,7 @@ fn widened(c: &Compiler, call: &IterCall) -> Option<(Binding, Source)> {
     let of = source_of(c, call)?;
     let item = match &of {
         Ty::Bytes => Width::U8,
-        Ty::List(item) => item.width()?,
+        Ty::List(item) => item.open().width()?,
         _ => return None,
     };
     Some((call.args.first()?.clone(), Source { of, item, to: None }))

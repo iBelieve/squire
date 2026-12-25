@@ -1367,6 +1367,8 @@ fn a_list_that_is_lent_shrinks() {
         "fn h(xs: List<Int>) -> Int { if xs.len() == 2 { for _ in 0..2 { let _ = cut() }\nxs[0] } else { 7 } }\nprint(h(g))",
         "fn C.h(self, xs: List<Int>) -> Int { if xs.len() == 2 { for _ in 0..2 { let _ = self.xs.pop() }\nxs[0] } else { 7 } }\nprint(c.h(c.xs))",
         "fn h<T>(xs: List<T>) -> T { let n = xs.len()\nlet i = both()\nif n == 2 { xs[i] } else { todo(\"no\") } }\nprint(h(g))",
+        // Bytes that are secret in one place, and are the same ones in another.
+        "class K { var key: Secret<Bytes> }\nlet k = K { key: secret(bytes([1])) }\nfn h(key: Secret<Bytes>) -> Int { if key.len() == 1 { let _ = k.key.pop()\nint(key[0].reveal()) } else { 7 } }\nprint(h(k.key))",
         // By a function that it was passed.
         "fn h(xs: List<Int>, k: fn() -> Int) -> Int { if xs.len() == 2 { let i = await k()\nxs[i] } else { 7 } }\nprint(h(xs: g, k: both))",
         // An item of a loop, and what a `match` names.

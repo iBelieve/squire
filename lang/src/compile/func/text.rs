@@ -150,7 +150,7 @@ impl FnGen {
 
     /// Whether nobody can tell when `e` is evaluated and shown.
     pub(super) fn is_quiet(&self, c: &Compiler, e: &At<Expr>) -> bool {
-        let ty = self.ty(e);
+        let ty = self.shown_ty(e);
         let simple = ty.width().is_some() || matches!(ty, Ty::Str | Ty::Bool | Ty::Char | Ty::Float);
         simple && self.only_reads(c, e)
     }
@@ -246,7 +246,7 @@ impl FnGen {
         parts: &mut Vec<Part>,
         locals: &mut Vec<u32>,
     ) -> Gen {
-        let ty = self.ty(e);
+        let ty = self.shown_ty(e);
         if ty == Ty::Str && self.has_parts(c, e) {
             return self.add_parts(c, e, parts, locals);
         }

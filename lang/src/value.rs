@@ -51,6 +51,9 @@ pub enum Value {
     Mask16(u16),
     /// Lists are shared and can change: `let b = a` makes `b` the same list.
     List(Rc<List>),
+    /// An integer, a Bool or Bytes that nothing but `reveal` takes out: it does
+    /// not show.
+    Secret(Rc<Value>),
     /// `start..end`, end excluded.
     Range(i64, i64),
     Fn(Rc<Closure>),
@@ -496,6 +499,19 @@ impl Value {
         Value::Bytes(Rc::new(RefCell::new(Rc::new(bytes))))
     }
 
+    /// `value`, as a secret.
+    pub fn secret(value: Value) -> Value {
+        Value::Secret(Rc::new(value))
+    }
+
+    /// What the value is a secret of, or itself.
+    pub fn open(&self) -> &Value {
+        match self {
+            Value::Secret(of) => of,
+            value => value,
+        }
+    }
+
     /// Another name for the value. For a list (or Bytes, a Map or a Set)
     /// that is a list with the same items, and the first of the two to
     /// change copies them.
@@ -508,6 +524,7 @@ impl Value {
                 lent: Default::default(),
             })),
             Value::Bytes(bytes) => Value::Bytes(Rc::new(RefCell::new(bytes.borrow().clone()))),
+            Value::Secret(of) => Value::secret(of.second_name()),
             Value::Object(object) if matches!(&*object.name, "Map" | "Set") => {
                 let fields = object.fields.borrow();
                 Value::Object(Rc::new(Object {
@@ -528,6 +545,7 @@ impl Value {
         match self {
             Value::List(list) => Value::list_of(Vec::new(), list.owns),
             Value::Bytes(_) => Value::bytes(Vec::new()),
+            Value::Secret(of) => Value::secret(of.emptied()),
             // A Map's lists and how many keys it has, or a Set's Map.
             Value::Object(object) => Value::Object(Rc::new(Object {
                 name: object.name.clone(),
@@ -561,7 +579,7 @@ impl Value {
     /// The length of a list or Bytes that shares its items, so that the
     /// next change copies them.
     pub fn shared_len(&self) -> Option<usize> {
-        match self {
+        match self.open() {
             Value::List(list) => {
                 let items = list.borrow();
                 (Rc::strong_count(&items) > 1).then(|| items.len())
@@ -624,6 +642,7 @@ impl Value {
             return;
         }
         match self {
+            Value::Secret(_) => out.push_str("secret"),
             Value::Nil => out.push_str("nil"),
             Value::Bool(b) => _ = write!(out, "{b}"),
             Value::Int(n) => _ = write!(out, "{n}"),
@@ -1090,7 +1109,8 @@ fn hash_at(value: &Value, hash: u64, depth: u32, lists: u32, work: &mut usize) -
         | Value::Started(_)
         | Value::Loan(_)
         | Value::U8x16(_)
-        | Value::Mask16(_) => {
+        | Value::Mask16(_)
+        | Value::Secret(_) => {
             return Err("this value cannot be hashed".into());
         }
     })
@@ -1313,6 +1333,8 @@ fn equal_at<E>(
             *comparing.work += a.len().min(b.len()) / 16;
             *a == *b
         }
+        // Only for what a property says of a function: code cannot ask.
+        (Value::Secret(a), Value::Secret(b)) => equal_at(a, b, depth, lists, comparing)?,
         (Value::U8x16(a), Value::U8x16(b)) => a == b,
         (Value::Mask16(a), Value::Mask16(b)) => a == b,
         (Value::Float(a), Value::Float(b)) => a == b,
