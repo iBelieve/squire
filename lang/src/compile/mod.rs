@@ -496,6 +496,9 @@ struct Job {
     name: Rc<str>,
     args: Vec<Ty>,
     effs: Vec<bool>,
+    /// Whether it is for calls that are right for all it asks of them, so
+    /// that it does not check that.
+    right: bool,
     index: u32,
 }
 
@@ -548,7 +551,7 @@ pub struct Compiler<'a> {
     frames: HashMap<Vec<ValType>, u32>,
     /// What each closure environment struct captures, by field (from 2).
     env_fields: HashMap<u32, Vec<ValType>>,
-    instances: HashMap<Inst, u32>,
+    instances: HashMap<(Inst, bool), u32>,
     trampolines: HashMap<Inst, u32>,
     /// Each top-level function's value, made once, so that it equals
     /// itself (as in the interpreter): a global holding its closure.
@@ -573,7 +576,7 @@ pub struct Compiler<'a> {
     /// How many closures so far, to name each (`f.fn#3`).
     pub closures: u32,
     /// Each function looked at, if it is small enough to compile in place.
-    small: HashMap<*const FnDef, Option<Rc<func::Small>>>,
+    small: HashMap<(*const FnDef, bool), Option<Rc<func::Small>>>,
     /// Whether the program starts tasks: only then does code that waits have a
     /// way to stop there.
     pub starts: bool,
@@ -999,20 +1002,33 @@ impl<'a> Compiler<'a> {
     /// The function for the top-level function `name` with type arguments
     /// `args`, made the first time it is asked for.
     pub fn instance(&mut self, name: &Rc<str>, args: Vec<Ty>, effs: Vec<bool>) -> Result<u32, String> {
-        let key = (name.clone(), args, effs);
+        self.copy(name, args, effs, false)
+    }
+
+    /// The same: if `right`, for calls that are right for all it asks.
+    pub fn copy(
+        &mut self,
+        name: &Rc<str>,
+        args: Vec<Ty>,
+        effs: Vec<bool>,
+        right: bool,
+    ) -> Result<u32, String> {
+        let key = ((name.clone(), args, effs), right);
         if let Some(&index) = self.instances.get(&key) {
             return Ok(index);
         }
-        let (params, ret) = self.signature(name, &key.1)?;
+        let (params, ret) = self.signature(name, &key.0.1)?;
         let params: Vec<ValType> = params.iter().map(|p| self.val(p)).collect();
         let ret = self.val(&ret);
         let ty = self.m.func_type(params, vec![ret]);
         let index = self.m.add_func(ty);
         self.instances.insert(key.clone(), index);
+        let ((name, args, effs), right) = key;
         self.jobs.push(Job {
-            name: key.0,
-            args: key.1,
-            effs: key.2,
+            name,
+            args,
+            effs,
+            right,
             index,
         });
         Ok(index)
@@ -1086,6 +1102,7 @@ impl<'a> Compiler<'a> {
                 f.name = body_name;
                 f.effs = job.effs.into();
                 f.writer = Some(writer);
+                f.right = job.right.then(|| def.clone());
                 f.function_body(c, &def, &params, None)?;
                 f.define(c, index)
             });
@@ -1099,6 +1116,7 @@ impl<'a> Compiler<'a> {
         f.name = name;
         f.is_code_of(&job.name);
         f.effs = job.effs.into();
+        f.right = job.right.then(|| def.clone());
         f.function_body(self, &def, &params, None)?;
         f.define(self, job.index)?;
         Ok(())
