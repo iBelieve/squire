@@ -319,6 +319,7 @@ mod tests {
             "components/http",
             "components/egress",
             "components/pong.sq",
+            "components/wasi.sq",
             "drivers/pl011.sq",
             "drivers/virtio-rng.sq",
             "drivers/virtio-net.sq",
@@ -441,7 +442,15 @@ mod tests {
     #[test]
     fn generated_wit_is_up_to_date() {
         let root = repo().canonicalize().unwrap();
-        let files = ["components", "apps", "drivers", "lang/parser", "system"].map(PathBuf::from);
+        let files = [
+            "components",
+            "apps",
+            "drivers",
+            "lang/parser",
+            "system",
+            "tools/wiring",
+        ]
+        .map(PathBuf::from);
         wit_in(&root, Path::new("wit"), &files, true).unwrap();
     }
 

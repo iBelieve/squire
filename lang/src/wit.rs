@@ -326,6 +326,33 @@ fn with_deps(resolve: &Resolve, roots: impl Iterator<Item = InterfaceId>) -> Has
     found
 }
 
+/// The interfaces that are only types, and that those named `exports` take types
+/// from: a component exports them too, as WIT would have it import them
+/// otherwise, and nothing need provide them. Not those that it imports with the
+/// interfaces it uses.
+fn types_of_exports(
+    resolve: &Resolve,
+    exports: &[String],
+    used: impl Iterator<Item = InterfaceId>,
+) -> Vec<String> {
+    let exported = |id: &InterfaceId| resolve.id_of(*id).is_some_and(|name| exports.contains(&name));
+    let roots = resolve.interfaces.iter().map(|(id, _)| id).filter(exported);
+    let imported = with_deps(resolve, used);
+    let is_types = |id: &InterfaceId| {
+        let interface = &resolve.interfaces[*id];
+        let mut types = interface.types.values();
+        interface.functions.is_empty()
+            && !types.any(|ty| matches!(resolve.types[*ty].kind, TypeDefKind::Resource))
+    };
+    let mut found: Vec<String> = with_deps(resolve, roots)
+        .into_iter()
+        .filter(|id| is_types(id) && !exported(id) && !imported.contains(id))
+        .filter_map(|id| resolve.id_of(id))
+        .collect();
+    found.sort();
+    found
+}
+
 /// The world `named`, which a file names, and the export that runs its
 /// top-level code: a world of its own that includes it.
 fn with_lifecycle(resolve: &mut Resolve, named: wit_parser::WorldId) -> Result<wit_parser::WorldId, String> {
@@ -444,6 +471,12 @@ fn file_world(
         for (name, alias) in &one.interfaces {
             let (wit, iface) = interface(resolve, id, &type_name(name)).map_err(at)?;
             found.push((one, wit.to_string(), alias.as_ref(), id, iface));
+        }
+    }
+    if let Base::Package { exports, .. } = &base {
+        let used = found.iter().map(|f| f.4);
+        for types in types_of_exports(resolve, exports, used) {
+            text.push_str(&format!("  export {types};\n"));
         }
     }
     let mut aliases = HashMap::new();

@@ -61,10 +61,15 @@ pub const EXTENSION: &str = "sqd";
 /// How deep a file's lists and braces may nest.
 const MAX_NESTING: usize = 64;
 
-/// The files the system knows, by name, and each one's schema.
+/// The files the system knows, by name, and each one's schema: in the package
+/// that reads it, if that is Squire.
 const KNOWN: [(&str, &str, &str); 3] = [
-    ("service.sqd", "Service", include_str!("../schemas/service.sq")),
-    ("init.sqd", "Init", include_str!("../schemas/init.sq")),
+    (
+        "service.sqd",
+        "Service",
+        include_str!("../../tools/wiring/service.sq"),
+    ),
+    ("init.sqd", "Init", include_str!("../../tools/wiring/init.sq")),
     ("package.sqd", "Package", include_str!("../schemas/package.sq")),
 ];
 
@@ -135,7 +140,7 @@ impl Schema {
     /// system knows them.
     pub fn of_file(name: &str) -> Option<Schema> {
         let (_, root, source) = KNOWN.iter().find(|(file, ..)| *file == name)?;
-        let block = crate::parser::parse(source).expect("the system's schemas parse");
+        let block = crate::parser::parse(&alone(source)).expect("the system's schemas parse");
         Some(Schema::new("", root, &block).expect("each has its record"))
     }
 
@@ -169,6 +174,12 @@ impl Schema {
             None => Err(format!("there is no record {name}")),
         }
     }
+}
+
+/// The schema `source`, a module of a package, as a file of its own, which has
+/// nobody to share its records with.
+fn alone(source: &str) -> String {
+    source.replace("pub record", "record")
 }
 
 /// The schema `text` names in its first line, if it does: a package, and
@@ -1198,7 +1209,7 @@ mod tests {
     #[test]
     fn the_system_s_files_fit_their_schemas() {
         for (name, _, source) in KNOWN {
-            assert_eq!(crate::diag::check_program(source), [], "{name}");
+            assert_eq!(crate::diag::check_program(alone(source).as_str()), [], "{name}");
         }
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut files = vec![

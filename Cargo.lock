@@ -2010,13 +2010,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wasi-adapter"
-version = "0.1.0"
-dependencies = [
- "wit-bindgen",
-]
-
-[[package]]
 name = "wasm-encoder"
 version = "0.258.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

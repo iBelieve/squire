@@ -1,0 +1,407 @@
+// How the services are linked: main.sq has the rules.
+use @/component/{Component, Import}
+use @/graph/{From, Link, Run, Setup, written}
+use @/init/Start
+use @/names/{device_name, is_named, is_version_of, squire_name}
+use @/services/{Provided, Service}
+
+/// What the kernel provides to every component.
+const KERNEL = [
+    "squire:console/console@0.1.0",
+    "squire:clock/clock@0.1.0",
+    "squire:clock/timer@0.1.0",
+    "squire:clock/wall-clock@0.1.0",
+]
+
+/// What the kernel provides only to a service it is given to.
+const KERNEL_RESTRICTED = [
+    "squire:launch/launcher@0.1.0",
+    "squire:power/power@0.1.0",
+    "squire:clock/set-clock@0.1.0",
+]
+
+/// Each interface of a device, which only a driver gets, and those of its
+/// resources, which come with it.
+const DEVICES = [
+    ("squire:hw/device@0.1.0", ["squire:hw/mmio@0.1.0", "squire:hw/irq@0.1.0"]),
+    ("squire:virtio/device@0.1.0", ["squire:virtio/dma@0.1.0", "squire:virtio/virtqueue@0.1.0"]),
+]
+
+/// What a component can ask about its own links (`wit/link.wit`): the kernel
+/// gives it to each one that imports it.
+const LINK = "squire:link/optional@0.1.0"
+
+/// The interface the kernel keeps compiled code through.
+const COMPILE_CACHE = "squire:storage/compile-cache"
+
+/// The interface that `allow` configures the provider of.
+const EGRESS = "squire:net/egress"
+
+/// A component of a service, by their numbers.
+record Place { service: Int, component: Int }
+
+/// An instance the graph starts.
+record Instance {
+    place: Place
+    /// Who it is for, if its component is per app: the service that uses it, by
+    /// number, after those it is for itself if that one is per app too. The
+    /// components of one service that are per app work for the same app. Empty
+    /// for an instance that is shared.
+    client: List<Int>
+    setup: Setup
+}
+
+/// Who an instance of another component of the same service is for, if `user` is
+/// whom one of another service's would be for: one that is per app itself uses
+/// the same app's.
+fn same_client(user: List<Int>) -> List<Int> {
+    if user.len() > 1 { user[0..user.len() - 1] } else { user }
+}
+
+class Linker {
+    services: List<Service>
+    starts: List<Start>
+    /// The component each of `starts` runs.
+    var started: List<Place> = []
+    /// Those in the graph so far.
+    var instances: List<Instance> = []
+    /// Those whose providers are being started, outermost first.
+    var starting: List<Place> = []
+    /// The devices linked so far, and to which component.
+    var devices: Map<Str, Str>
+    /// The `give`s used so far: the service, and the interface as written.
+    var used: Set<(Str, Str)>
+    /// The services whose `allow` has configured their egress.
+    var allowed: Set<Str>
+}
+
+/// The composition graph for `services`, starting `starts`.
+pub fn link(services: List<Service>, starts: List<Start>) -> Result<Str, Str> {
+    check_names(services)?
+    let linker = Linker { services, starts, devices: Map(), used: Set(), allowed: Set() }
+    for start in starts { linker.started.push(linker.started_component(start.name)?) }
+    linker.link_cache()?
+    for place in linker.started {
+        let _ = linker.instance(place, [], keep_compiled: false)?
+    }
+    linker.check_used()?
+    Ok(written(linker.instances.iter().map(fn(i) { i.setup }).to_list()))
+}
+
+/// Fail if two components have the same name, or one has init's.
+fn check_names(services: List<Service>) -> Result<Nil, Str> {
+    var paths: Map<Str, Str> = Map()
+    for service in services {
+        for component in service.components {
+            let name = component.name()
+            if name == "init" { return Err("{component.path}: init is not a name for a component") }
+            if let Some(other) = paths.get(name) {
+                return Err("{other} and {component.path} have the same name")
+            }
+            paths.insert(name, component.path)
+        }
+    }
+    Ok(nil)
+}
+
+/// Start the compile cache, before anything else, so that what is compiled
+/// after it can come from the disk.
+fn Linker.link_cache(self) -> Result<Nil, Str> {
+    let caches = self.providers(fn(wanted) { is_version_of(full: wanted, unversioned: COMPILE_CACHE) })
+    if let Some((_, place)) = self.only(COMPILE_CACHE, caches)? {
+        let _ = self.provided(place, [], keep_compiled: true)?
+    }
+    Ok(nil)
+}
+
+/// Fail if the init file gives or allows a service what it does not use. This
+/// is for when everything is linked: another service may be what starts a
+/// component that uses them.
+fn Linker.check_used(self) -> Result<Nil, Str> {
+    for start in self.starts {
+        for give in start.give {
+            if !self.used.contains((start.name, give)) {
+                return Err("the init file gives {give} to {start.name}, which does not use it, or could use it anyway")
+            }
+        }
+        if start.allow.len() > 0 && !self.allowed.contains(start.name) {
+            return Err("the init file allows {start.name} hosts, but neither it nor what it uses needs Egress for it")
+        }
+    }
+    Ok(nil)
+}
+
+/// The component that starting the service `name` runs.
+fn Linker.started_component(self, name: Str) -> Result<Place, Str> {
+    let Some(number) = self.services.iter().position(fn(s) { s.name == name }) else {
+        return Err("the init file starts {name}, but there is no such service")
+    }
+    let service = self.services[number]
+    let components = service.components
+    let runs = (0..components.len()).iter().filter(fn(c) { components[c].runs && !service.is_per_app(c) }).to_list()
+    match runs.len() {
+        0 => Err("the init file starts {name}, but none of its components exports run"),
+        1 => Ok(Place { service: number, component: runs[0] }),
+        _ => Err("the init file starts {name}, but {components[runs[0]].name()} and {components[runs[1]].name()} both export run"),
+    }
+}
+
+fn Linker.component(self, place: Place) -> Component { self.services[place.service].components[place.component] }
+
+/// Who provides an interface that `accepts` takes.
+fn Linker.providers(self, accepts: sync fn(Str) -> Bool) -> List<(Provided, Place)> {
+    var found: List<(Provided, Place)> = []
+    for (number, service) in self.services.iter().enumerate() {
+        for provided in service.provides {
+            if accepts(provided.interface) {
+                found.push((provided, Place { service: number, component: provided.by }))
+            }
+        }
+    }
+    found
+}
+
+/// The only one of `providers`, if there is one.
+fn Linker.only(self, wanted: Str, providers: List<(Provided, Place)>) -> Result<Option<(Provided, Place)>, Str> {
+    if providers.len() < 2 { return Ok(providers.first()) }
+    let ((_, a), (_, b)) = (providers[0], providers[1])
+    Err("the services {self.services[a.service].name} and {self.services[b.service].name} both provide {wanted}: only one may")
+}
+
+/// Put an instance of the component at `place` in the graph, for `client` if it
+/// is per app, after what it is linked to. Returns its name; there is only one.
+fn Linker.instance(self, place: Place, client: List<Int>, keep_compiled: Bool) -> Result<Str, Str> {
+    if let Some(instance) = self.instances.iter().find(fn(i) { i.place == place && i.client == client }) {
+        return Ok(instance.setup.name)
+    }
+    let component = self.component(place)
+    if let Some(first) = self.starting.iter().position(fn(p) { p == place }) {
+        let cycle = self.starting.iter().skip(first).map(fn(p) { self.component(p).name() }).to_list()
+        return Err("components use each other in a circle, so none can start first: {(cycle + [component.name()]).join(" uses ")}")
+    }
+    self.starting.push(place)
+    let links = self.links(place, component, client + [place.service])?
+    let _ = self.starting.pop()
+
+    let users = client.iter().map(fn(service) { self.services[service].name + "-" }).to_list()
+    let name = users.join("") + component.name()
+    let allow = if component.exports.iter().any(fn(e) { is_version_of(full: e, unversioned: EGRESS) }) {
+        self.allow(component, client)?
+    } else {
+        []
+    }
+    if self.instances.iter().any(fn(i) { i.setup.name == name }) {
+        return Err("two instances would be called {name}: rename a component")
+    }
+    let start = self.started.iter().position(fn(p) { p == place })
+    let run = match start {
+        Some(i) => Some(Run { background: true, config: self.starts[i].config }),
+        None if allow.len() > 0 => Some(Run { args: ["allow"] + allow }),
+        None => None,
+    }
+    // One that was run is not restarted: it would come back without running, or
+    // without its configuration.
+    let setup = Setup { name, component: component.path, restart: run == None, keep_compiled, links, run }
+    self.instances.push(Instance { place, client, setup })
+    Ok(name)
+}
+
+/// What the imports of the `component` at `place` are linked to, started if
+/// they are instances. `user` is who the instances of per-app components it
+/// uses are for.
+fn Linker.links(self, place: Place, component: Component, user: List<Int>) -> Result<List<Link>, Str> {
+    var links: List<Link> = []
+    for import in component.imports {
+        let provider = self.provider(place, import, user).map_err(fn(e) { "linking {import.name} of {component.path}: {e}" })?
+        if let Some(from) = provider { links.push(Link { name: component.written(import), from }) }
+    }
+    Ok(links.sort_by(fn(link) { link.name }))
+}
+
+/// The hosts that the egress `component` lets `client` reach: those of the
+/// service it works for in the end. Only one the init file starts can be allowed
+/// any: another's egress would refuse every host, so it is an error.
+fn Linker.allow(self, component: Component, client: List<Int>) -> Result<List<Str>, Str> {
+    let Some(service) = client.first() else {
+        return Err("Egress has to be provided per app: each client has its own hosts")
+    }
+    let name = self.services[service].name
+    let Some(start) = self.starts.iter().find(fn(s) { s.name == name }) else {
+        return Err("{name} uses Egress, but the init file does not start it, so cannot allow it any hosts")
+    }
+    if start.allow.len() > 0 && !component.runs {
+        return Err("{component.path} takes no hosts to allow: it does not export run")
+    }
+    self.allowed.insert(name)
+    Ok(start.allow)
+}
+
+/// Who the graph links `import` of the component at `place` to, started if it is
+/// an instance. None if another of its links covers it, or if the kernel gives
+/// it to whoever imports it.
+fn Linker.provider(self, place: Place, import: Import, user: List<Int>) -> Result<Option<From>, Str> {
+    let component = self.component(place)
+    let wanted = import.interface
+    if import.every {
+        return Ok(Some(self.every(place, wanted, self.each(place, wanted), user)?))
+    }
+    for (device, types) in DEVICES {
+        if types.contains(wanted) && component.imports.iter().any(fn(i) { i.interface == device }) {
+            return Ok(None)
+        }
+        if wanted == device { return Ok(Some(.Device(self.device(component, import)?))) }
+    }
+    if wanted == LINK { return Ok(None) }
+    if KERNEL.contains(wanted) { return Ok(Some(.Kernel)) }
+    if KERNEL_RESTRICTED.contains(wanted) {
+        return Ok(Some(if self.can_use(place, import, user[0])? { .Kernel } else { .Nothing }))
+    }
+    if let Some(each) = self.each_with_types(place, import) {
+        return Ok(Some(self.every(place, wanted, each, user)?))
+    }
+    Ok(Some(self.one(place, import, user)?))
+}
+
+/// Who `import` is linked to, if it is for one provider and the kernel is not
+/// that.
+fn Linker.one(self, place: Place, import: Import, user: List<Int>) -> Result<From, Str> {
+    let wanted = import.interface
+    let short = squire_name(wanted)
+    if !self.component(place).is_driver() {
+        let inside = self.inside(place, wanted)
+        if inside.len() > 1 {
+            let (a, b) = (self.component(inside[0]).name(), self.component(inside[1]).name())
+            return Err("{a} and {b} of its service both export {short}")
+        }
+        if let Some(provider) = inside.first() {
+            return Ok(.Instance(self.provided(provider, same_client(user))?))
+        }
+    }
+    if let Some((provided, provider)) = self.only(short, self.providers(fn(i) { i == wanted }))? {
+        if provided.restricted && !self.can_use(place, import, user[0])? { return Ok(.Nothing) }
+        return Ok(.Instance(self.provided(provider, user)?))
+    }
+    if let Some(service) = self.services.iter().find(fn(s) { s.components.iter().any(fn(c) { c.exports.contains(wanted) }) }) {
+        return Err("{short} is private to the service {service.name}, whose service.sqd does not provide it")
+    }
+    if import.optional { Ok(.Nothing) } else { Err("no service in the image provides {wanted}") }
+}
+
+/// The components of the same service that the one at `place`, which is no
+/// driver, could have `wanted` from.
+fn Linker.inside(self, place: Place, wanted: Str) -> List<Place> {
+    let components = self.services[place.service].components
+    var inside: List<Place> = []
+    for (number, component) in components.iter().enumerate() {
+        if number != place.component && component.exports.contains(wanted) {
+            inside.push(Place { service: place.service, component: number })
+        }
+    }
+    if inside.iter().all(fn(p) { self.component(p).is_driver() }) { return inside }
+    // One that is not a driver stands between the drivers and the others, unless
+    // this one stands there itself.
+    let is_between = components[place.component].exports.contains(wanted)
+    inside.iter().filter(fn(p) { self.component(p).is_driver() == is_between }).to_list()
+}
+
+/// Every provider of `wanted` for the component at `place`, but itself: those
+/// of its own service, or if it has none, one of each service that provides it.
+fn Linker.each(self, place: Place, wanted: Str) -> List<Place> {
+    if !self.component(place).is_driver() {
+        let inside = self.inside(place, wanted)
+        if inside.len() > 0 { return inside }
+    }
+    self.providers(fn(i) { i == wanted }).iter().map(fn(p) {
+        let (_, provider) = p
+        provider
+    }).filter(fn(p) { p != place }).to_list()
+}
+
+/// The providers of what `import` has types for, if it takes every provider of
+/// that and each exports this one too.
+fn Linker.each_with_types(self, place: Place, import: Import) -> Option<List<Place>> {
+    if import.types_of.len() == 0 { return None }
+    var each: List<Place> = []
+    for every in import.types_of {
+        for provider in self.each(place, every) {
+            if !each.contains(provider) { each.push(provider) }
+        }
+    }
+    // With none, it can still have the types from the one that another import
+    // has them from.
+    let is_alone = each.len() == 0 && self.each(place, import.interface).len() == 1
+    let all = each.iter().all(fn(p) { self.component(p).exports.contains(import.interface) })
+    if all && !is_alone { Some(each) } else { None }
+}
+
+/// A link to `wanted` of `each` of these providers, started, for the
+/// component at `place`.
+fn Linker.every(self, place: Place, wanted: Str, each: List<Place>, user: List<Int>) -> Result<From, Str> {
+    var names: List<Str> = []
+    for provider in each {
+        let is_inside = provider.service == place.service
+        let provides = self.services[provider.service].provides
+        if !is_inside && provides.iter().any(fn(p) { p.interface == wanted && p.restricted }) {
+            self.check_given(place, user[0], wanted)?
+        }
+        names.push(self.provided(provider, if is_inside { same_client(user) } else { user })?)
+    }
+    Ok(.Every(names))
+}
+
+/// The instance at `provider`, for `user` if it is per app.
+fn Linker.provided(self, provider: Place, user: List<Int>, keep_compiled: Bool = false) -> Result<Str, Str> {
+    if self.started.contains(provider) {
+        return Err("{self.component(provider).name()} runs from boot on, so it cannot serve calls")
+    }
+    let is_per_app = self.services[provider.service].is_per_app(provider.component)
+    self.instance(provider, if is_per_app { user } else { [] }, keep_compiled)
+}
+
+/// The kernel's device for `import`, a device import of `component`.
+fn Linker.device(self, component: Component, import: Import) -> Result<Str, Str> {
+    if !component.is_driver() {
+        return Err("only a component in a service's drivers/ folder gets a device")
+    }
+    let id = import.device.ok_or("the import does not say which device it is for")?
+    let device = device_name(id).ok_or("the kernel has no device for {id}")?
+    if let Some(other) = self.devices.get(device) {
+        return Err("the device for {id} is linked to {other} already")
+    }
+    self.devices.insert(device, component.name())
+    Ok(device)
+}
+
+/// Whether the component at `place` can use what `import` names, which is
+/// restricted: an error if it is not given to `service`, which the instance
+/// works for, unless the import is optional.
+fn Linker.can_use(self, place: Place, import: Import, service: Int) -> Result<Bool, Str> {
+    if import.optional && self.given(service, import.interface) == None { return Ok(false) }
+    self.check_given(place, service, import.interface)?
+    Ok(true)
+}
+
+/// The `give` of the restricted `wanted` to `service` in the init file, as
+/// written.
+fn Linker.given(self, service: Int, wanted: Str) -> Option<Str> {
+    let start = self.starts.iter().find(fn(s) { s.name == self.services[service].name })
+    start.and_then(fn(s) { s.give.iter().find(fn(give) { is_named(full: wanted, written: give) }) })
+}
+
+/// Fail unless the init file gives the restricted `wanted` to the service
+/// that the instance of the component at `place` works for.
+fn Linker.check_given(self, place: Place, service: Int, wanted: Str) -> Result<Nil, Str> {
+    let short = squire_name(wanted)
+    let name = self.services[service].name
+    if self.component(place).is_driver() {
+        return Err("{short} is restricted, and a driver is given nothing restricted")
+    }
+    if !self.starts.iter().any(fn(s) { s.name == name }) {
+        return Err("{short} is restricted, and the init file does not start {name}, so gives it nothing")
+    }
+    let Some(give) = self.given(service, wanted) else {
+        return Err("{short} is restricted: it needs `give {short}` under `start {name}` in the init file")
+    }
+    self.used.insert((name, give))
+    Ok(nil)
+}

@@ -12,7 +12,7 @@
 # With --debug, the components written in Squire check every contract as they
 # run. Without it, the compiler leaves out those that it can prove.
 #
-# The image's services are wired here: tools/mkimage works out each link of
+# The image's services are wired here: tools/wiring works out each link of
 # system/boot.sqd, which init follows at boot, from system/init.sqd,
 # services/*/service.sqd and what the components import and export. That file
 # is checked in, so that a change shows every link it changes; the build
@@ -66,10 +66,9 @@ mkdir -p "$(dirname "$out")"
 
 # The components that go into the image: crate name and path in the image.
 # A service's are in services/NAME/, and its drivers in services/NAME/drivers/:
-# the folder decides what a component may use (tools/mkimage/src/wiring.rs).
+# the folder decides what a component may use (tools/wiring/main.sq).
 components=(
     rogue-driver=system/tests/rogue-driver.wasm
-    wasi-adapter=system/wasi.wasm
 )
 
 # The TypeScript apps (tools/js/build.mjs): path in the image, world, main
@@ -122,6 +121,7 @@ files+=("services/language/lang.wasm=$lang")
 # WebAssembly GC code.
 squire_files=(
     system/init.wasm=system/init
+    system/wasi.wasm=components/wasi.sq
     services/todo/todo.wasm=components/todo.sq
     services/network/egress.wasm=components/egress
     services/network/http.wasm=components/http
@@ -147,7 +147,7 @@ squire_files=(
 for file in "${squire_files[@]}"; do
     files+=("${file%%=*}=$root/${file#*=}")
 done
-"$target_dir/release/squire-mkimage" "${wire[@]}" "$root/wit" "$root/system/init.sqd" \
+"$target_dir/release/squire-mkimage" "${wire[@]}" "$root/wit" "$root/tools/wiring" "$root/system/init.sqd" \
     "$root/services" "$root/system/boot.sqd" "${files[@]}" >&2
 # StarlingMonkey's componentizer, built from source the first time (and
 # again when tools/js/install-starling.sh pins a newer commit), unless

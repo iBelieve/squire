@@ -1,7 +1,5 @@
 # The system's data files
 
-What each kind of `.sqd` file in Squire OS holds (`lang/src/data.rs` has
-the format's rules). The schema of a data file is a record, the one these
-files' names say: `service.sqd` is read as `service.sq`'s `Service`,
-wherever it is. In a list's record, the field `name` is what follows the
-item's word: `provide Files`.
+What the kinds of `.sqd` file that the compiler knows by name hold (`lang/src/data.rs` has the format's rules). The schema of a data file is a record, the one its name says: `package.sqd` is read as `package.sq`'s `Package`, wherever it is. In a list's record, the field `name` is what follows the item's word: `library http`.
+
+The schemas of `system/init.sqd` and of each service's `service.sqd` are in the package that reads them, `tools/wiring`.

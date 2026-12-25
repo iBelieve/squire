@@ -1,0 +1,15 @@
+/// A data file, and its path for errors.
+pub record DataFile { path: Str, text: Str }
+
+/// The name of the folder it is in: `storage` for
+/// `services/storage/service.sqd`.
+pub fn DataFile.folder(self) -> Str {
+    let parts = self.path.split("/")
+    if parts.len() > 1 { parts[parts.len() - 2] } else { "" }
+}
+
+/// Fail if anything is `wrong` with it, with a line for each.
+pub fn DataFile.refuse(self, wrong: List<Str>) -> Result<Nil, Str> {
+    if wrong.len() == 0 { return Ok(nil) }
+    Err(wrong.iter().map(fn(why) { "{self.path}: {why}" }).to_list().join("\n"))
+}

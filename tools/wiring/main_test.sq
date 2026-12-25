@@ -1,0 +1,354 @@
+// Tests of what follows from the services (main.sq, linker.sq).
+
+const CONSOLE = "squire:console/console@0.1.0"
+const LAUNCHER = "squire:launch/launcher@0.1.0"
+const POWER = "squire:power/power@0.1.0"
+const BLOCK = "squire:block/block-device@0.1.0"
+const FILES = "squire:storage/files@0.1.0"
+const ZONES = "squire:storage/zones@0.1.0"
+const CACHE = "squire:storage/compile-cache@0.1.0"
+const VOLUMES = "squire:storage/volumes@0.1.0"
+const NET = "squire:net/egress@0.1.0"
+const HTTP = "squire:net/http@0.1.0"
+const SEARCH = "squire:search/search@0.1.0"
+const SHELL_GRAPH = embed_text("graphs/shell.sqd")
+const PER_APP_GRAPH = embed_text("graphs/per-app.sqd")
+const NESTED_GRAPH = embed_text("graphs/nested.sqd")
+const DISK = "squire:virtio/device@0.1.0 for virtio:blk"
+
+/// A service: its data file and its components.
+record Parts { file: DataFile, components: List<Component> }
+
+fn service(name: Str, components: List<Component>, provides: Str = "") -> Parts {
+    Parts { file: DataFile { path: "services/{name}/service.sqd", text: provides }, components }
+}
+
+/// A component at `path` in `services/`, with these imports (see `import_of`)
+/// and these exports, of which `run` is the function.
+fn component(path: Str, imports: List<Str> = [], exports: List<Str> = []) -> Component {
+    Component {
+        path: "services/{path}.wasm",
+        imports: imports.iter().map(import_of).to_list(),
+        exports: exports.iter().filter(fn(e) { e != "run" }).to_list(),
+        runs: exports.contains("run"),
+    }
+}
+
+/// `INTERFACE`, `INTERFACE for ID`, `optional INTERFACE`, `every INTERFACE`, or
+/// `INTERFACE with every INTERFACE` for one it has types from. More can follow,
+/// after `with`.
+fn import_of(text: Str) -> Import {
+    let parts = text.split(" with every ")
+    let optional = parts[0].starts_with("optional ")
+    let every = parts[0].starts_with("every ")
+    let named = parts[0].strip_prefix("optional ").unwrap_or(parts[0].strip_prefix("every ").unwrap_or(parts[0]))
+    let types_of = parts[1..parts.len()]
+    match named.split_once(" for ") {
+        Some((full, id)) => Import { name: full, interface: full, every, types_of, optional, device: Some(id) },
+        None => Import { name: named, interface: named, every, types_of, optional },
+    }
+}
+
+fn storage() -> Parts {
+    service("storage", [
+        component("storage/store", imports: [CONSOLE, BLOCK], exports: [FILES, ZONES, CACHE]),
+        component("storage/drivers/virtio-blk", imports: [CONSOLE, "squire:virtio/dma@0.1.0", "squire:virtio/virtqueue@0.1.0", DISK], exports: [BLOCK]),
+    ], provides: "provide Files\nprovide Zones {{ restricted: true }}\nprovide CompileCache {{ restricted: true }}")
+}
+
+fn network() -> Parts {
+    service("network", [component("network/egress", imports: [CONSOLE], exports: ["run", NET])], provides: "provide Egress {{ per_app: true }}")
+}
+
+/// A service that is an app of the same name, with these imports.
+fn app(name: Str, imports: List<Str>) -> Parts {
+    service(name, [component("{name}/{name}", imports, exports: ["run"])])
+}
+
+/// The graph, or the error.
+fn graph(services: List<Parts>, init: Str) -> Result<Str, Str> {
+    var components: List<Component> = []
+    for s in services { components.push_all(s.components) }
+    let files = services.iter().map(fn(s) { s.file }).to_list()
+    Wiring.wire(DataFile { path: "init.sqd", text: init }, files, components)
+}
+
+/// The error, without what it was linking.
+fn error(services: List<Parts>, init: Str) -> Str {
+    match graph(services, init) {
+        Ok(graph) => "it linked: {graph}",
+        Err(why) => match why.rsplit_once(".wasm: ") { Some((_, end)) => end, None => why },
+    }
+}
+
+/// What the instance `name` is linked to: its lines with links.
+fn links_of(name: Str, services: List<Parts>, init: Str) -> List<Str> {
+    let graph = graph(services, init).expect("it links")
+    let (_, rest) = graph.split_once("instance {name} {{\n").expect("the graph has it")
+    let part = rest.split("\n}}\n")[0]
+    part.lines().iter().filter(fn(line) { line.contains(" link ") }).map(fn(line) { line.trim() }).to_list()
+}
+
+test "links follow from imports and exports" {
+    let services = [storage(), network(), app("shell", [CONSOLE, FILES, ZONES, NET, LAUNCHER])]
+    let init = r#"start shell { give Launcher, give Zones, allow "example.com", allow "*.example.com" }"#
+    assert_eq(graph(services, init), Ok(SHELL_GRAPH))
+}
+
+// A component that serves what a driver does, by using the driver, stands
+// between it and the rest of the service.
+test "a component can stand before a driver" {
+    let storage = service("storage", [
+        component("storage/store", imports: [BLOCK], exports: [FILES]),
+        component("storage/disks", imports: [BLOCK], exports: [BLOCK]),
+        component("storage/drivers/virtio-blk", imports: [DISK], exports: [BLOCK]),
+    ], provides: "provide Files")
+    let services = [storage, app("shell", [FILES])]
+    assert_eq(links_of("store", services, "start shell"), [r#"link "block-device" { from: .Instance("disks") }"#])
+    assert_eq(links_of("disks", services, "start shell"), [r#"link "block-device" { from: .Instance("virtio-blk") }"#])
+}
+
+/// The service `name` of one component, `NAME/NAME`, with these exports.
+fn system(name: Str, exports: List<Str>, provides: Str) -> Parts {
+    service(name, [component("{name}/{name}", exports: exports)], provides: provides)
+}
+
+/// The service `name`, which can serve volumes and files.
+fn volumes(name: Str, provides: Str = "provide Volumes") -> Parts { system(name, [VOLUMES, FILES], provides: provides) }
+
+// The providers in the same service, or else in all others, and the interfaces
+// that come with their types.
+test "an import can have every provider" {
+    let shell = app("shell", ["every {VOLUMES}", "{FILES} with every {VOLUMES}"])
+    let both = [r#"link files { from: .Every(["ext4", "fat"]) }"#, r#"link volumes { from: .Every(["ext4", "fat"]) }"#]
+    assert_eq(links_of("shell", [volumes("fat"), volumes("ext4"), shell], "start shell"), both)
+    assert_eq(links_of("shell", [shell], "start shell"), ["link files {{ from: .Every([]) }}", "link volumes {{ from: .Every([]) }}"])
+    // One of them has to be given.
+    let services = [volumes("fat"), volumes("ext4", provides: "provide Volumes {{ restricted: true }}"), shell]
+    assert_eq(error(services, "start shell"), "Volumes is restricted: it needs `give Volumes` under `start shell` in the init file")
+    assert_eq(links_of("shell", services, "start shell {{ give Volumes }}"), both)
+}
+
+// Those of the same service come before others, and what stands between them
+// and the rest uses every driver.
+test "every provider is of the same service first" {
+    let drivers = service("shell", [
+        component("shell/shell", imports: ["every {BLOCK}"], exports: ["run"]),
+        component("shell/disks", imports: ["every {BLOCK}"], exports: [BLOCK]),
+        component("shell/drivers/card", exports: [BLOCK]),
+        component("shell/drivers/stick", exports: [BLOCK]),
+    ])
+    let services = [drivers, system("other", [BLOCK], provides: "provide BlockDevice")]
+    assert_eq(links_of("disks", services, "start shell"), [r#"link "block-device" { from: .Every(["card", "stick"]) }"#])
+    assert_eq(links_of("shell", services, "start shell"), [r#"link "block-device" { from: .Every(["disks"]) }"#])
+}
+
+// The interfaces that come with the types of `use every`: they have to be given
+// like any other, and have the providers of all that use them.
+test "types come from every provider" {
+    let files = "{FILES} with every {VOLUMES}"
+    // A restricted one needs a `give` of its own.
+    let services = [volumes("fat", provides: "provide Volumes\nprovide Files {{ restricted: true }}"), app("shell", ["every {VOLUMES}", files])]
+    assert_eq(error(services, "start shell"), "Files is restricted: it needs `give Files` under `start shell` in the init file")
+    assert_eq(links_of("shell", services, "start shell {{ give Files }}")[0], r#"link files { from: .Every(["fat"]) }"#)
+    // Two that share it.
+    let archives = "squire:storage/archives@0.1.0"
+    let two = [
+        volumes("fat"),
+        system("tar", [archives, FILES], provides: "provide Archives"),
+        app("shell", ["every {VOLUMES}", "every {archives}", "{files} with every {archives}"]),
+    ]
+    assert_eq(links_of("shell", two, "start shell")[1], r#"link files { from: .Every(["fat", "tar"]) }"#)
+    // With no volumes, there can still be files.
+    let only_files = [system("store", [FILES], provides: "provide Files"), app("shell", ["every {VOLUMES}", files])]
+    assert_eq(links_of("shell", only_files, "start shell")[0], r#"link files { from: .Instance("store") }"#)
+}
+
+test "one that stands for all the others is not one of them" {
+    let mirror = service("mirror", [component("mirror/mirror", imports: ["every {BLOCK}"], exports: [BLOCK, "run"])], provides: "provide BlockDevice")
+    let services = [system("card", [BLOCK], provides: "provide BlockDevice"), mirror]
+    assert_eq(links_of("mirror", services, "start mirror"), [r#"link "block-device" { from: .Every(["card"]) }"#])
+}
+
+// Each service using a per-app one gets an instance of it, with its own hosts;
+// they share everything else. One allowed no hosts gets an egress that was never
+// configured, which refuses every host.
+test "per-app services have an instance for each user" {
+    let init = "start mail {{ allow \"mail.example\" }}\nstart chat"
+    assert_eq(graph([network(), app("mail", [NET]), app("chat", [NET])], init), Ok(PER_APP_GRAPH))
+}
+
+// Its HTTP goes out through its own egress, and its raw connections through the
+// same one.
+test "per-app components of a service are the same app's" {
+    let network = service("network", [
+        component("network/egress", exports: ["run", NET]),
+        component("network/http", imports: [NET], exports: [HTTP]),
+    ], provides: "provide Http {{ per_app: true }}\nprovide Egress {{ per_app: true }}")
+    let services = [network, app("shell", [HTTP]), app("chat", [HTTP, NET])]
+    let init = "start shell {{ allow \"a.example\" }}\nstart chat {{ allow \"b.example\" }}"
+    assert_eq(links_of("\"shell-http\"", services, init), [r#"link egress { from: .Instance("shell-egress") }"#])
+    assert_eq(links_of("\"chat-http\"", services, init), [r#"link egress { from: .Instance("chat-egress") }"#])
+    assert_eq(links_of("chat", services, init), [r#"link egress { from: .Instance("chat-egress") }"#, r#"link http { from: .Instance("chat-http") }"#])
+}
+
+// What a service is given and allowed goes for the per-app components that work
+// for it, however far down.
+test "what works for a service gets what it is given" {
+    let shells = "squire:shells/shells@0.1.0"
+    let shell = service("shell", [component("shell/shell", imports: [ZONES, NET, LAUNCHER], exports: [shells])], provides: "provide Shells {{ restricted: true, per_app: true }}")
+    let services = [storage(), network(), shell, app("terminal", [shells]), app("ssh", [shells])]
+    let init = "start terminal {{ give Launcher, give Zones, give Shells, allow \"a.example\" }}\nstart ssh {{ give Launcher, give Zones, give Shells, config: \"system/keys\" }}"
+    assert_eq(graph(services, init), Ok(NESTED_GRAPH))
+    assert_eq(error(services, "start terminal {{ give Shells, give Zones }}"), "Launcher is restricted: it needs `give Launcher` under `start terminal` in the init file")
+}
+
+// A service cannot get hosts that are not its own, nor an egress that nothing
+// could configure.
+test "only started services are allowed hosts" {
+    let http = service("http", [component("http/http", imports: [NET], exports: [HTTP])], provides: "provide Http")
+    let services = [network(), http, app("shell", [HTTP]), app("shell-http", [NET])]
+    let init = "start \"shell-http\" {{ allow \"secret.example\" }}\nstart shell"
+    assert_eq(error(services, init), "http uses Egress, but the init file does not start it, so cannot allow it any hosts")
+    let shared = system("network", [NET], provides: "provide Egress")
+    assert_eq(error([shared, app("shell", [NET])], "start shell"), "Egress has to be provided per app: each client has its own hosts")
+    let fixed = system("network", [NET], provides: "provide Egress {{ per_app: true }}")
+    let allows = "start shell {{ allow \"a.example\" }}"
+    let why = graph([fixed, app("shell", [NET])], allows)
+    assert_eq(why, Err("linking {NET} of services/shell/shell.wasm: services/network/network.wasm takes no hosts to allow: it does not export run"))
+}
+
+// What a component can do without need not be there, or be given; the graph
+// says that nothing is.
+test "optional imports can have no provider" {
+    let shell = app("shell", ["optional {FILES}", "optional {ZONES}", "optional {LAUNCHER}", "squire:link/optional@0.1.0"])
+    let nothing = "{{ from: .Nothing }}"
+    assert_eq(links_of("shell", [shell], "start shell"), ["link files {nothing}", "link launcher {nothing}", "link zones {nothing}"])
+    // Provided, but not given.
+    let store = r#"{ from: .Instance("store") }"#
+    assert_eq(links_of("shell", [storage(), shell], "start shell"), ["link files {store}", "link launcher {nothing}", "link zones {nothing}"])
+    let given = "start shell {{ give Zones, give Launcher }}"
+    assert_eq(links_of("shell", [storage(), shell], given), ["link files {store}", "link launcher {{ from: .Kernel }}", "link zones {store}"])
+    // One that is there, but private, is a mistake.
+    let private = "BlockDevice is private to the service storage, whose service.sqd does not provide it"
+    for import in [BLOCK, "optional {BLOCK}"] {
+        assert_eq(error([storage(), app("shell", [import])], "start shell"), private)
+    }
+}
+
+// The order of the start lines does not matter, even if a service's component is
+// there for another service.
+test "gives may be used by a component started later" {
+    let notes = service("notes", [
+        component("notes/notes", exports: ["run"]),
+        component("notes/indexer", imports: [ZONES], exports: [SEARCH]),
+    ], provides: "provide Search")
+    for init in ["start notes {{ give Zones }}\nstart shell", "start shell\nstart notes {{ give Zones }}"] {
+        let zones = links_of("indexer", [storage(), notes, app("shell", [SEARCH])], init)
+        assert_eq(zones, [r#"link zones { from: .Instance("store") }"#])
+    }
+}
+
+test "a component that could run, but serves calls instead, is restarted" {
+    let graph = graph([system("search", ["run", SEARCH], provides: "provide Search"), app("shell", [SEARCH])], "start shell")?
+    assert(graph.contains("search.wasm\"\n    restart: true\n"), graph)
+    assert(graph.contains("shell.wasm\"\n    link"), graph)
+}
+
+test "a provider is there, and the only one" {
+    let shell = app("shell", [FILES])
+    let of = "linking {FILES} of services/shell/shell.wasm"
+    assert_eq(graph([shell], "start shell"), Err("{of}: no service in the image provides {FILES}"))
+    let other = system("other", [FILES], provides: "provide Files")
+    assert_eq(graph([storage(), other, shell], "start shell"), Err("{of}: the services other and storage both provide Files: only one may"))
+    let twins = service("twins", [
+        component("twins/main", imports: [FILES], exports: ["run"]),
+        component("twins/a", exports: [FILES]),
+        component("twins/b", exports: [FILES]),
+    ])
+    assert_eq(error([twins], "start twins"), "a and b of its service both export Files")
+}
+
+test "restricted interfaces are given" {
+    let services = [storage(), app("shell", [ZONES, LAUNCHER])]
+    for (gives, needs) in [("Launcher", "Zones"), ("Zones", "Launcher")] {
+        assert_eq(error(services, "start shell {{ give {gives} }}"), "{needs} is restricted: it needs `give {needs}` under `start shell` in the init file")
+    }
+    // To a service that is only used, not started.
+    let indexer = service("indexer", [component("indexer/indexer", imports: [ZONES], exports: [SEARCH])], provides: "provide Search")
+    let why = "Zones is restricted, and the init file does not start indexer, so gives it nothing"
+    assert_eq(error([storage(), indexer, app("shell", [SEARCH])], "start shell"), why)
+}
+
+test "what the init file says is used" {
+    let unused = "the init file gives Files to shell, which does not use it, or could use it anyway"
+    assert_eq(error([storage(), app("shell", [FILES])], "start shell {{ give Files, give Launcher }}"), unused)
+    let no_egress = "the init file allows shell hosts, but neither it nor what it uses needs Egress for it"
+    assert_eq(error([app("shell", [])], "start shell {{ allow \"example.com\" }}"), no_egress)
+}
+
+test "the init file starts what runs" {
+    assert_eq(error([], "start shell"), "the init file starts shell, but there is no such service")
+    assert_eq(error([storage()], "start storage"), "the init file starts storage, but none of its components exports run")
+    let two = service("two", [component("two/a", exports: ["run"]), component("two/b", exports: ["run"])])
+    assert_eq(error([two], "start two"), "the init file starts two, but a and b both export run")
+}
+
+/// A service whose driver has this import.
+fn driver(import: Str) -> Parts {
+    service("shell", [
+        component("shell/shell", imports: [BLOCK], exports: ["run"]),
+        component("shell/drivers/disk", imports: [import], exports: [BLOCK]),
+    ])
+}
+
+test "devices are for drivers" {
+    assert_eq(error([app("shell", [DISK])], "start shell"), "only a component in a service's drivers/ folder gets a device")
+    assert_eq(error([driver("squire:virtio/device@0.1.0")], "start shell"), "the import does not say which device it is for")
+    let other = "squire:virtio/device@0.1.0 for pci:8086,100e"
+    assert_eq(error([driver(other)], "start shell"), "the kernel has no device for pci:8086,100e")
+    assert_eq(error([storage(), driver(DISK)], "start shell"), "the device for virtio:blk is linked to virtio-blk already")
+    assert_eq(error([driver(LAUNCHER)], "start shell {{ give Launcher }}"), "Launcher is restricted, and a driver is given nothing restricted")
+    assert_eq(error([app("shell", [POWER])], "start shell"), "Power is restricted: it needs `give Power` under `start shell` in the init file")
+}
+
+// A driver uses what services provide, not the insides of its own.
+test "drivers do not use their service's insides" {
+    let inside = "squire:shell/inside@0.1.0"
+    let shell = service("shell", [
+        component("shell/shell", imports: [BLOCK], exports: ["run"]),
+        component("shell/helper", exports: [inside]),
+        component("shell/drivers/disk", imports: [inside], exports: [BLOCK]),
+    ])
+    assert_eq(error([shell], "start shell"), "Inside is private to the service shell, whose service.sqd does not provide it")
+}
+
+test "components do not use each other in a circle" {
+    let (x, y) = ("squire:x/x@0.1.0", "squire:y/y@0.1.0")
+    let services = [
+        service("a", [component("a/a", imports: [y], exports: [x])], provides: "provide X"),
+        service("b", [component("b/b", imports: [x], exports: [y])], provides: "provide Y"),
+        app("shell", [x]),
+    ]
+    assert_eq(error(services, "start shell"), "components use each other in a circle, so none can start first: a uses b uses a")
+}
+
+// A component the graph runs in the background serves no calls (wit/init.wit).
+test "nothing links to what runs from boot on" {
+    let services = [system("server", ["run", SEARCH], provides: "provide Search"), app("shell", [SEARCH])]
+    assert_eq(error(services, "start shell\nstart server"), "server runs from boot on, so it cannot serve calls")
+}
+
+test "names are clear" {
+    let same = [service("a", [component("a/same")]), service("b", [component("b/same")])]
+    assert_eq(graph(same, ""), Err("services/a/same.wasm and services/b/same.wasm have the same name"))
+    assert_eq(graph([service("a", [component("a/init")])], ""), Err("services/a/init.wasm: init is not a name for a component"))
+    // An instance for an app can be called like a component.
+    let services = [network(), app("shell-egress", []), app("shell", [NET])]
+    assert_eq(error(services, "start \"shell-egress\"\nstart shell"), "two instances would be called shell-egress: rename a component")
+    // Two interfaces of one name are written in full.
+    let (one, two) = ("squire:one/port@0.1.0", "squire:two/port@0.1.0")
+    let ports = system("p", [one, two], provides: "provide \"squire:one/Port\"\nprovide \"squire:two/Port\"")
+    let from = r#"{ from: .Instance("p") }"#
+    assert_eq(links_of("shell", [ports, app("shell", [one, two])], "start shell"), ["link \"{one}\" {from}", "link \"{two}\" {from}"])
+}

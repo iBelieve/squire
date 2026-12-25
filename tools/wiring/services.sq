@@ -1,0 +1,108 @@
+// The services, from their data files and components, and what the init file
+// starts.
+use @/component/Component
+use @/data_file/DataFile
+use @/init/{Init, Start}
+use @/names/{is_host, is_named, squire_name}
+use @/service/Service as Manifest
+
+pub record Service {
+    name: Str
+    provides: List<Provided>
+    components: List<Component>
+}
+
+/// An interface that a service provides.
+pub record Provided {
+    /// Its full name.
+    interface: Str
+    restricted: Bool
+    per_app: Bool
+    /// The component that exports it, by number.
+    by: Int
+}
+
+/// Whether each service that uses the component gets an instance of it.
+pub fn Service.is_per_app(self, component: Int) -> Bool {
+    self.provides.iter().any(fn(p) { p.by == component && p.per_app })
+}
+
+/// The services whose `service.sqd` files these are, by name, with their
+/// components.
+pub fn services_in(files: List<DataFile>, components: List<Component>) -> Result<List<Service>, Str> {
+    var parts: Map<Str, List<Component>> = Map()
+    for file in files { parts.insert(file.folder(), []) }
+    for component in components {
+        component.check_path()?
+        let service = component.service()
+        let Some(found) = parts.get(service) else {
+            return Err("{component.path}: there is no {service}/service.sqd")
+        }
+        parts.insert(service, found + [component])
+    }
+    var services: List<Service> = []
+    for file in files.sort_by(fn(f) { f.folder() }) {
+        let manifest = Manifest.from_sqd(file.text).map_err(fn(e) { "{file.path}: {e}" })?
+        file.refuse(repeats(manifest.provide.iter().map(fn(p) { p.name }).to_list(), "provided"))?
+        let name = file.folder()
+        services.push(service(name, manifest, parts[name])?)
+    }
+    Ok(services)
+}
+
+/// The service `name`, if each interface it provides is one that one of its
+/// components exports.
+fn service(name: Str, manifest: Manifest, components: List<Component>) -> Result<Service, Str> {
+    var provides: List<Provided> = []
+    for p in manifest.provide {
+        var exported: List<(Int, Str)> = []
+        for (i, component) in components.iter().enumerate() {
+            for export in component.exports {
+                if is_named(full: export, written: p.name) { exported.push((i, export)) }
+            }
+        }
+        if exported.len() == 0 {
+            return Err("the service {name} provides {p.name}, but none of its components exports it")
+        }
+        let (by, full) = exported[0]
+        if exported.len() > 1 {
+            let (other, its) = exported[1]
+            return Err("the service {name} provides {p.name}, which could be {full} of {components[by].name()} or {its} of {components[other].name()}")
+        }
+        provides.push(Provided { interface: full, restricted: p.restricted, per_app: p.per_app, by })
+    }
+    for p in provides {
+        if let Some(q) = provides.iter().find(fn(q) { q.by == p.by && q.per_app != p.per_app }) {
+            return Err("the service {name} provides {squire_name(p.interface)} and {squire_name(q.interface)} from {components[p.by].name()}: both have to be per app, or neither")
+        }
+    }
+    Ok(Service { name, provides, components })
+}
+
+/// What the init file starts.
+pub fn read_starts(file: DataFile) -> Result<List<Start>, Str> {
+    let starts = Init.from_sqd(file.text).map_err(fn(e) { "{file.path}: {e}" })?.start
+    var wrong = repeats(starts.iter().map(fn(s) { s.name }).to_list(), "started")
+    for start in starts {
+        for host in start.allow {
+            if !is_host(host) {
+                wrong.push("{start.name} is allowed \"{host}\", which is not a host, like \"example.com\" or \"*.example.com\"")
+            }
+        }
+        wrong.push_all(repeats(start.give, "given to {start.name}"))
+        wrong.push_all(repeats(start.allow, "allowed for {start.name}"))
+    }
+    file.refuse(wrong)?
+    Ok(starts)
+}
+
+/// An error for each of `names` that was there before, which `done` words.
+fn repeats(names: List<Str>, done: Str) -> List<Str> {
+    var seen: Set<Str> = Set()
+    var wrong: List<Str> = []
+    for name in names {
+        if seen.contains(name) { wrong.push("{name} is {done} twice") }
+        seen.insert(name)
+    }
+    wrong
+}

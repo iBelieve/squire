@@ -1,14 +1,13 @@
 // services/NAME/service.sqd: what a service provides. Its folder names it,
-// and whatever else is in the folder is private to it
-// (tools/mkimage/src/wiring.rs).
-record Service {
+// and whatever else is in the folder is private to it (main.sq).
+pub record Service {
     /// What it does, in a line.
     description: Str = ""
     provide: List<Provide> = []
 }
 
 /// An interface other services and apps can use.
-record Provide {
+pub record Provide {
     /// `Files`, or "squire:storage/Files" if two interfaces have that name.
     name: Str
     /// Whether only a service the init file gives it to can use it.

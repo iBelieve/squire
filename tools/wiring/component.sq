@@ -1,0 +1,64 @@
+// A component in the image, as squire-mkimage describes it.
+
+/// An import of a component.
+pub record Import {
+    /// The interface's full name, or the name the component gave it.
+    name: Str
+    /// The interface's full name: `squire:storage/files@0.1.0`.
+    interface: Str
+    /// Whether it takes every provider of it (`use every`).
+    every: Bool = false
+    /// The interfaces, by full name, that the component takes every provider of
+    /// and that have types from this one.
+    types_of: List<Str> = []
+    /// The device it is for, by ID.
+    device: Option<Str> = None
+    /// Whether its component can do without it.
+    optional: Bool = false
+}
+
+pub record Component {
+    /// Where it is in the image: `services/SERVICE/NAME.wasm`, or
+    /// `services/SERVICE/drivers/NAME.wasm`.
+    path: Str
+    imports: List<Import>
+    /// The interfaces it exports, by full name.
+    exports: List<Str>
+    /// Whether it exports `run`: it is started, or configured, by calling it.
+    runs: Bool
+}
+
+/// Fail unless its path is one of a service's component.
+pub fn Component.check_path(self) -> Result<Nil, Str> {
+    let parts = self.path.split("/")
+    if parts[0] != "services" || !(parts.len() == 3 || (parts.len() == 4 && parts[2] == "drivers")) {
+        return Err("{self.path}: a service's component is services/SERVICE/NAME.wasm or services/SERVICE/drivers/NAME.wasm")
+    }
+    if self.path.ends_with(".wasm") { Ok(nil) } else { Err("{self.path} is not a component") }
+}
+
+/// Its file's name in the image, without `.wasm`.
+pub fn Component.name(self) -> Str {
+    let parts = self.path.split("/")
+    let file = parts[parts.len() - 1]
+    file.strip_suffix(".wasm").unwrap_or(file)
+}
+
+pub fn Component.service(self) -> Str { self.path.split("/")[1] }
+
+/// Whether it is in its service's `drivers/`.
+pub fn Component.is_driver(self) -> Bool { self.path.split("/").len() == 4 }
+
+/// How the graph names its import `import`: by the interface's own name, if
+/// only one import has it.
+pub fn Component.written(self, import: Import) -> Str {
+    let short = short_name(import.name)
+    let same = self.imports.iter().filter(fn(i) { short_name(i.name) == short }).count()
+    if same == 1 { short } else { import.name }
+}
+
+/// `files` for `squire:storage/files@0.1.0`.
+pub fn short_name(full: Str) -> Str {
+    let (_, name) = full.rsplit_once("/").unwrap_or(("", full))
+    name.split("@")[0]
+}
