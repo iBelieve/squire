@@ -334,8 +334,8 @@ pub(crate) struct Heard {
     interrupts: AtomicUsize,
 }
 
-/// A `wait` or `wait-up-to` under way. When the last one for the device ends,
-/// or the driver goes, its line is masked: nobody listens to it.
+/// A wait for a device's interrupt, under way. When the last one for the
+/// device ends, or the driver goes, its line is masked: nobody listens to it.
 pub(crate) struct Listening {
     device: &'static Device,
     heard: Arc<Heard>,

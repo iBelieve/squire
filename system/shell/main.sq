@@ -68,7 +68,7 @@ const HELP = [
     "  spawn FILE [ARGS] the same, without waiting",
     "  stop NAME         stop an instance that was started here",
     "What you start gets the console, the clock and entropy, if it wants them.",
-    "Over SSH, Ctrl-C stops what you run.",
+    "Ctrl-C stops what you run.",
     r"Ctrl-\ makes the serial driver trap, to see it restarted.",
 ]
 

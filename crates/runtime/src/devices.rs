@@ -16,6 +16,7 @@
 
 use crate::capabilities::named_imports::squire::hw::device;
 use crate::capabilities::squire::hw::{irq, mmio};
+use crate::virtio::Listening;
 use crate::{Guest, Platform};
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -23,7 +24,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use squire_sched::Signal;
 use squire_virtio::{Dma, Mmio, Session};
-use wasmtime::component::Resource;
+use wasmtime::component::{Accessor, HasSelf, Resource};
 use wasmtime::{Result, bail, format_err};
 
 /// Access to a device's registers, which only the platform can do.
@@ -337,25 +338,31 @@ impl mmio::HostRegisters for Guest {
 impl irq::Host for Guest {}
 
 impl irq::HostLine for Guest {
-    /// Unmask the line and wait for the platform's interrupt handler to
-    /// raise its signal. If the driver is gone meanwhile, the claim masks
-    /// the line again.
-    async fn wait(&mut self, line: Resource<Line>) -> Result<()> {
-        let device = self.device(Slot(line.rep()))?;
-        let wait = self.scheduler.wait(device.irq);
-        device.interrupt.unmask();
-        wait.await;
+    fn drop(&mut self, _: Resource<Line>) -> Result<()> {
         Ok(())
     }
+}
 
-    fn drop(&mut self, _: Resource<Line>) -> Result<()> {
+impl<T> irq::HostLineWithStore<T> for HasSelf<Guest> {
+    /// Unmask the line and wait for the platform's interrupt handler to
+    /// raise its signal. The driver runs meanwhile, so this holds none of the
+    /// driver's state while it waits.
+    async fn wait(accessor: &Accessor<T, Self>, line: Resource<Line>) -> Result<()> {
+        let (device, scheduler, listening) = accessor.with(|mut access| -> Result<_> {
+            let guest = access.get();
+            let slot = Slot(line.rep());
+            let device = guest.device(slot)?;
+            let listening = Listening::start(device, guest.devices[slot.0 as usize].heard.clone());
+            Ok((device, guest.scheduler.clone(), listening))
+        })?;
+        listening.interrupt(scheduler.wait(device.irq)).await;
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Claim, Device, DeviceIo, Interrupt, Kind, Register};
+    use super::{Claim, Device, DeviceIo, Interrupt, Kind, Listening, Register};
     use core::sync::atomic::{AtomicU32, Ordering};
     use squire_sched::Signal;
 
@@ -452,7 +459,6 @@ mod tests {
 
     #[test]
     fn an_interrupt_ends_every_wait_for_the_device() {
-        use crate::virtio::Listening;
         use core::future::Future;
         use core::task::{Context, Waker};
         let mut cx = Context::from_waker(Waker::noop());

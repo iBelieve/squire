@@ -9,7 +9,7 @@
 // the line setup for its own console), and its interrupt line. With them
 // it serves `squire:serial/port` (system/serial.sq) through its `provide`
 // block: `read` waits for the interrupt and returns what was typed,
-// `write` sends bytes.
+// `write` sends bytes, also while a `read` waits.
 //
 // It sets the UART up as it starts: the kernel runs a Squire file's
 // top-level code before anyone can call it (wit/lifecycle.wit).
@@ -58,7 +58,7 @@ provide squire:serial/Port {
     fn read() -> Result<Bytes, Str> {
         var typed = received()
         while typed.len() == 0 {
-            interrupt.wait()
+            await interrupt.wait()
             typed = received()
         }
         Ok(typed)
@@ -122,17 +122,34 @@ fake Device {
         sent = sent + values
     }
 
-    fn Line.wait(self) { arrived = take(later) }
+    fn Line.wait(self) {
+        await yield_now()
+        arrived = take(later)
+    }
 }
 
 test "a read gives what is there, without the bytes that came with an error" {
     arrived = [u32('a'), u32(0x100) | u32('b'), u32('c')]
-    assert_eq(Port.read()?, bytes("ac"))
+    assert_eq(await Port.read()?, bytes("ac"))
 }
 
 test "a read waits for something to be typed" {
     later = [u32('x')]
-    assert_eq(Port.read()?, bytes("x"))
+    assert_eq(await Port.read()?, bytes("x"))
+}
+
+test "a write is sent while a read waits" {
+    later = [u32('x')]
+    let results = await at_once([
+        fn() { await Port.read() },
+        fn() {
+            assert(later.len() == 1, "the read waits")
+            Port.write(bytes("out"))?
+            Ok(bytes(0))
+        },
+    ])
+    assert_eq(results, [Ok(bytes("x")), Ok(bytes(0))])
+    assert_eq(sent, bytes("out").iter().map(u32).to_list())
 }
 
 test "all that is written is sent" {
