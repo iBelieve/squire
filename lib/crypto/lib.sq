@@ -25,6 +25,12 @@
 //     let main = Digest.Sha256.extract(salt, from: shared)
 //     Digest.Sha256.expand(main, info: bytes("what for"), size: 32)
 //
+// Signatures, which show everybody that a message comes from the holder of a
+// private key:
+//
+//     let signature = ed25519_sign(private, message)
+//     ed25519_verify(public: ed25519_public_key(private), message, signature)
+//
 // And HMAC (`Digest.hmac`) shows that something comes from one with a key.
 //
 // The time all of these take shows how long a message is, and nothing of keys
@@ -35,4 +41,5 @@ pub use @/gcm/AesGcm
 pub use @/hmac/Digest
 pub use @/sealed/{NONCE, TAG}
 pub use @/x25519/{x25519_public_key, x25519_shared}
+pub use @/ed25519/{ed25519_public_key, ed25519_sign, ed25519_verify}
 pub use @/p256/{p256_public_key, p256_shared}

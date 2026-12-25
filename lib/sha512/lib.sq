@@ -3,7 +3,7 @@
 //     sha384(bytes("hello")).hex()
 //
 // They take the same time whatever is hashed: only its length shows. For a
-// `Secret`, there is `secret_sha384`.
+// `Secret`, there are `secret_sha512` and `secret_sha384`.
 
 /// The round constants: the first 64 bits of the fractions of the cube roots
 /// of the first 80 primes.
@@ -48,6 +48,13 @@ record State {
 pub fn sha512(data: Bytes) -> Bytes
     ensures result.len() == 64
 {
+    secret_sha512(secret(data)).reveal()
+}
+
+/// The SHA-512 hash of something secret.
+pub fn secret_sha512(data: Secret<Bytes>) -> Secret<Bytes>
+    ensures result.len() == 64
+{
     // The first 64 bits of the fractions of the square roots of the first 8
     // primes.
     hash_from(State {
@@ -59,7 +66,7 @@ pub fn sha512(data: Bytes) -> Bytes
         f: secret(0x9b05_688c_2b3e_6c1f),
         g: secret(0x1f83_d9ab_fb41_bd6b),
         h: secret(0x5be0_cd19_137e_2179),
-    }, secret(data)).reveal()
+    }, data)
 }
 
 /// The SHA-384 hash of `data`: 48 bytes.

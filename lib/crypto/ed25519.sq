@@ -1,0 +1,228 @@
+// Ed25519, from RFC 8032: signatures with the curve
+// -x^2 + y^2 = 1 + D x^2 y^2, modulo the prime 2^255 - 19.
+use @/digits/digits
+use @/number25519/{KEY, Number}
+use @/x25519/clamped
+use sha512/{secret_sha512, sha512}
+
+/// How many bytes a signature has: a point and a number.
+const SIGNATURE = 2 * KEY
+
+// The curve's D and twice that, a root of -1, and x and y of the point that all
+// public keys are multiples of.
+const D = [0x0359_78a3, 0x00d3_7284, 0x0315_6ebd, 0x006a_0a0e, 0x0001_c029, 0x0179_e898, 0x03a0_3cbb, 0x01ce_7198, 0x02e2_b6ff, 0x0148_0db3]
+const TWICE_D = [0x02b2_f159, 0x01a6_e509, 0x022a_dd7a, 0x00d4_141d, 0x0003_8052, 0x00f3_d130, 0x0340_7977, 0x019c_e331, 0x01c5_6dff, 0x0090_1b67]
+const ROOT = [0x020e_a0b0, 0x0186_c9d2, 0x008f_189d, 0x0035_697f, 0x00bd_0c60, 0x01fb_d7a7, 0x0280_4c9e, 0x01e1_6569, 0x0004_fc1d, 0x00ae_0c92]
+const BASE_X = [0x0325_d51a, 0x018b_5823, 0x00f6_592a, 0x0104_a92d, 0x01a4_b31d, 0x01d6_dc5c, 0x0271_18fe, 0x007f_d814, 0x013c_d6e5, 0x0085_a4db]
+const BASE_Y = [0x0266_6658, 0x0199_9999, 0x00cc_cccc, 0x0133_3333, 0x0199_9999, 0x0066_6666, 0x0333_3333, 0x00cc_cccc, 0x0266_6666, 0x0199_9999]
+
+/// A point of the curve: x/z and y/z, and `xy`, which is x y / z.
+record Point {
+    x: Number
+    y: Number
+    z: Number
+    xy: Number
+}
+
+/// The point with these x and y.
+fn Point.new(x: Number, y: Number) -> Point { Point { x, y, z: Number(1), xy: x.times(y) } }
+
+fn Point.base() -> Point { Point(x: Number.known(BASE_X), y: Number.known(BASE_Y)) }
+
+/// The sum of two points, whichever they are, the same one also: section 5.1.4.
+fn Point.plus(self, other: Point) -> Point {
+    let a = self.y.less(self.x).times(other.y.less(other.x))
+    let b = self.y.plus(self.x).times(other.y.plus(other.x))
+    let c = self.xy.times(Number.known(TWICE_D)).times(other.xy)
+    let d = self.z.plus(self.z).times(other.z)
+    let e = b.less(a)
+    let f = d.less(c)
+    let g = d.plus(c)
+    let h = b.plus(a)
+    Point { x: e.times(f), y: g.times(h), z: f.times(g), xy: e.times(h) }
+}
+
+/// The point added to itself, which is quicker than `plus`.
+fn Point.twice(self) -> Point {
+    let a = self.x.squared(1)
+    let b = self.y.squared(1)
+    let zz = self.z.squared(1)
+    let h = a.plus(b)
+    let e = h.less(self.x.plus(self.y).squared(1))
+    let g = a.less(b)
+    let f = zz.plus(zz).plus(g)
+    Point { x: e.times(f), y: g.times(h), z: f.times(g), xy: e.times(h) }
+}
+
+/// The point added to itself as often as `times` says, the lowest byte first.
+fn Point.multiple(self, times: Secret<Bytes>) -> Point
+    requires times.len() == KEY
+{
+    // Its first 16 multiples, for 4 bits at a time.
+    let nothing = Point(x: Number(0), y: Number(1))
+    var multiples = [nothing]
+    for i in 0..15 {
+        multiples.push(multiples[i].plus(self))
+    }
+    var sum = nothing
+    var highest_first = secret(bytes(KEY))
+    for i in 0..KEY { highest_first[i] = times[KEY - 1 - i] }
+    for bits in digits(highest_first) {
+        sum = sum.twice().twice().twice().twice()
+        // All are read, so that which one it takes does not show.
+        var next = nothing
+        for (k, one) in multiples.iter().enumerate() {
+            next = bits.equals(u8(k)).pick(yes: one, no: next)
+        }
+        sum = sum.plus(next)
+    }
+    sum
+}
+
+/// The point's bytes: y, and the lowest bit of x as the top one.
+fn Point.to_bytes(self) -> Secret<Bytes>
+    ensures result.len() == KEY
+{
+    let part = self.z.inverse()
+    let x = self.x.times(part).to_bytes()
+    var data = self.y.times(part).to_bytes()
+    data[KEY - 1] |= x[0] << 7
+    data
+}
+
+/// The point that `to_bytes` gives `data` for. None if there is none.
+fn Point.read(data: Bytes) -> Option<Point> {
+    if data.len() != KEY {
+        return None
+    }
+    let y = Number.read(secret(data))
+    let yy = y.squared(1)
+    let one = Number(1)
+    // The curve says what x^2 is.
+    let xx = yy.less(one).times(yy.times(Number.known(D)).plus(one).inverse())
+    let near = xx.near_root()
+    let x = [near, near.times(Number.known(ROOT))].iter().find(fn(root) { is_same(root.squared(1), xx) })?
+    // This one or the other of the two is right, or none if y has a number that is
+    // not below the prime, or x is 0 and the top bit says it is odd.
+    [x, Number(0).less(x)].iter().map(fn(either) { Point(x: either, y) }).find(fn(point) { point.to_bytes().reveal() == data })
+}
+
+/// Whether two numbers that are no secrets are the same.
+fn is_same(one: Number, other: Number) -> Bool symmetric(one, other) {
+    one.to_bytes().reveal() == other.to_bytes().reveal()
+}
+
+/// Whether it is one of the 8 points that a few steps bring to the 0 of points.
+/// As a key it would let some signatures be right for any message.
+fn Point.is_weak(self) -> Bool { is_same(self.twice().twice().twice().x, Number(0)) }
+
+/// How many multiples `BASE` has, the lowest byte first. The numbers of a
+/// signature count modulo this.
+const COUNT = [
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+]
+
+/// `from + a * b` modulo `COUNT`, all with the lowest byte first.
+fn sum_of(from: Secret<Bytes>, a: Secret<Bytes>, b: Secret<Bytes>) -> Secret<Bytes>
+    requires from.len() <= 2 * KEY && a.len() == KEY && b.len() == KEY
+    ensures result.len() == KEY
+{
+    // A number for each byte, which can be negative and have more bits.
+    var parts = [secret(0)].repeat(2 * KEY)
+    for i in 0..from.len() {
+        parts[i] = int(from[i])
+    }
+    for i in 0..KEY {
+        for j in 0..KEY {
+            parts[i + j] = parts[i + j].wrapping_add(int(a[i]).wrapping_mul(int(b[j])))
+        }
+    }
+    // `COUNT` is 2^252 and a bit more, so 16 of it, 32 places below a part, take
+    // all of that part away. Only the lowest 16 bytes of it change others.
+    for i in 0..KEY {
+        let at = KEY - 1 - i
+        let top = parts[at + KEY].wrapping_mul(16)
+        var carry = secret(0)
+        for j in 0..20 {
+            let part = parts[at + j].wrapping_add(carry).wrapping_sub(top.wrapping_mul(COUNT[j]))
+            carry = part.wrapping_add(128) >> 8
+            parts[at + j] = part.wrapping_sub(carry << 8)
+        }
+        parts[at + 20] = parts[at + 20].wrapping_add(carry)
+    }
+    // Now what is over 2^252, which leaves less than `COUNT`, or that much less
+    // than 0: then it is added once.
+    let over = parts[KEY - 1] >> 4
+    var carry = secret(0)
+    for j in 0..KEY {
+        let part = parts[j].wrapping_add(carry).wrapping_sub(over.wrapping_mul(COUNT[j]))
+        carry = part >> 8
+        parts[j] = part & 255
+    }
+    let missing = carry
+    var data = secret(bytes(KEY))
+    carry = secret(0)
+    for j in 0..KEY {
+        let part = parts[j].wrapping_add(carry).wrapping_sub(missing.wrapping_mul(COUNT[j]))
+        carry = part >> 8
+        data[j] = part.low_u8()
+    }
+    data
+}
+
+/// The number that a hash is.
+fn reduced(hash: Secret<Bytes>) -> Secret<Bytes>
+    requires hash.len() == 2 * KEY
+    ensures result.len() == KEY
+{
+    sum_of(from: hash, a: secret(bytes(KEY)), b: secret(bytes(KEY)))
+}
+
+/// The public key of the private key `private`, 32 random bytes.
+pub fn ed25519_public_key(private: Secret<Bytes>) -> Bytes
+    requires private.len() == KEY
+    ensures result.len() == KEY
+{
+    Point.base().multiple(clamped(secret_sha512(private)[0..KEY])).to_bytes().reveal()
+}
+
+/// The signature of `message` with the private key `private`: 64 bytes, always
+/// the same ones. `message` is no secret.
+pub fn ed25519_sign(private: Secret<Bytes>, message: Bytes) -> Bytes
+    requires private.len() == KEY
+    ensures result.len() == SIGNATURE
+{
+    let both = secret_sha512(private)
+    let key = clamped(both[0..KEY])
+    let base = Point.base()
+    let public = base.multiple(key).to_bytes().reveal()
+    // A secret that no other message has.
+    let once = reduced(secret_sha512(both[KEY..SIGNATURE] + message))
+    let point = base.multiple(once).to_bytes().reveal()
+    let mixed = reduced(secret(sha512(point + public + message)))
+    point + sum_of(from: once, a: mixed, b: key).reveal()
+}
+
+/// Whether `signature` is one of `message` by the holder of the key `public`.
+/// None of the three is a secret. There is only one way to write a key or a
+/// signature, and a few weak keys have none.
+pub fn ed25519_verify(public: Bytes, message: Bytes, signature: Bytes) -> Bool {
+    if signature.len() != SIGNATURE {
+        return false
+    }
+    let Some(key) = Point.read(public) else { return false }
+    let start = signature[0..KEY]
+    let number = signature[KEY..SIGNATURE]
+    // Its number is below `COUNT` if it stays the same modulo that.
+    if key.is_weak() || reduced(secret(number + bytes(KEY))).reveal() != number {
+        return false
+    }
+    let mixed = reduced(secret(sha512(start + public + message)))
+    // The key times that hash, taken from the base times the number, is the
+    // signature's point.
+    let zero = Number(0)
+    let negative = Point { x: zero.less(key.x), y: key.y, z: key.z, xy: zero.less(key.xy) }
+    let point = Point.base().multiple(secret(number)).plus(negative.multiple(mixed))
+    !point.is_weak() && point.to_bytes().reveal() == start
+}
