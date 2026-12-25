@@ -13,10 +13,6 @@ use @/types/{Scheme, Ty}
 use @/written/{Sort, generics_of, names_iter}
 use @/auto_traits/Generics
 
-/// The prelude's classes that are values, like a list: one that can change has one
-/// name at a time, and one held by `let` never changes.
-pub let COLLECTIONS = ["Map", "Set"]
-
 /// The prelude's resource that a function which yields can make, and a `for await`
 /// loop reads.
 pub let STREAM = "Stream"
