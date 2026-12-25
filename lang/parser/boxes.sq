@@ -1,0 +1,270 @@
+// Which local variables live in a box: a small struct that closures share, instead of a
+// local.
+//
+// A closure copies the values that it captures when it is made, which is right for a name
+// that never changes. A variable (`var`) that a closure captures goes in a box, so that the
+// closure and its maker see the same one. So does any name that a named local function
+// captures, and the function's own name: named functions are made when their block starts
+// (so they can call each other and themselves), before the block's names have their values.
+use @/flow/LOOP_STREAM
+use @/notes/{FunctionNote, Note}
+use @/tree/{Expr, Function, Name, Pattern, Stmt}
+use @/walk/Node
+
+/// Where a name is defined.
+enum Site {
+    Name(Name),
+    Param { of: FunctionNote, place: Int },
+    Loop(Note),
+}
+
+fn Site.box(self) {
+    match self {
+        .Name(name) => { name.is_boxed = true }
+        .Param { of, place } => of.boxed.insert(place)
+        .Loop(note) => { note.is_boxed = true }
+    }
+}
+
+record Local {
+    name: Str,
+    site: Site,
+    /// How many functions it is in.
+    level: Int,
+    /// Whether a value captured from it has to be boxed: it can change, or is a function
+    /// that is made before the names of its block are.
+    changes: Bool,
+}
+
+class Boxes {
+    var scopes: List<List<Local>>,
+    /// For each function around the code, whether it is a named local one.
+    var named: List<Bool>,
+}
+
+/// Mark what lives in a box in `functions` (top-level ones) and in `code` (top-level
+/// statements).
+pub fn mark_boxes(functions: List<Function>, code: List<Stmt>) {
+    let boxes = Boxes { scopes: [], named: [] }
+    for def in functions {
+        boxes.function(def, is_named: false)
+    }
+    // The top level's names are globals: only its blocks' are local.
+    boxes.named.push(false)
+    for stmt in code {
+        match stmt.kind {
+            .Fn(_) => {}
+            .Let { value, .. } | .Unpack { value, .. } => boxes.expr(value),
+            _ => boxes.stmt(stmt),
+        }
+    }
+}
+
+fn Boxes.bind(self, name: Str, site: Site, changes: Bool) {
+    let last = self.scopes.len() - 1
+    if last >= 0 {
+        self.scopes[last].push(Local { name, site, level: self.named.len(), changes })
+    }
+}
+
+/// A use of `name`: if it is a local of a function around this one, it is captured.
+fn Boxes.uses(self, name: Str) {
+    for scope in self.scopes.rev() {
+        for local in scope.rev() {
+            if local.name == name {
+                if local.level < self.named.len() && (local.changes || self.named.iter().skip(local.level).any(fn(is_named) { is_named })) {
+                    local.site.box()
+                }
+                return nil
+            }
+        }
+    }
+}
+
+fn Boxes.function(self, def: Function, is_named: Bool) {
+    self.named.push(is_named)
+    self.scopes.push([])
+    for (place, param) in def.params.iter().enumerate() {
+        self.bind(param.name, .Param { of: def.note, place }, changes: false)
+    }
+    self.in_scope(def.body)
+    let _ = self.scopes.pop()
+    let _ = self.named.pop()
+}
+
+fn Boxes.block(self, body: List<Stmt>) {
+    self.scopes.push([])
+    self.in_scope(body)
+    let _ = self.scopes.pop()
+}
+
+fn Boxes.in_scope(self, body: List<Stmt>) {
+    // Named functions are defined for the whole block.
+    for stmt in body {
+        if let .Fn(Function { name: Some(name), .. }) = stmt.kind {
+            self.bind(name.means, .Name(name), changes: true)
+        }
+    }
+    for stmt in body {
+        self.stmt(stmt)
+    }
+}
+
+fn Boxes.stmt(self, stmt: Stmt) {
+    match stmt.kind {
+        .Let { name, value, mutable, .. } => {
+            self.expr(value)
+            self.bind(name.means, .Name(name), changes: mutable)
+        }
+        .Unpack { pattern, value } => {
+            self.expr(value)
+            self.pattern(pattern)
+        }
+        .LetElse { pattern, value, otherwise, .. } => {
+            self.expr(value)
+            self.block(otherwise)
+            self.pattern(pattern)
+        }
+        .Fn(def) => self.function(def, is_named: true),
+        .Assign { target, value, .. } => {
+            self.expr(target)
+            self.expr(value)
+        }
+        .Contract(claim) => {
+            self.expr(claim.condition)
+            for one in claim.shown {
+                self.expr(one.value)
+            }
+        }
+        .Test { body, .. } => self.block(body),
+        _ => self.nodes(Node.Stmt(stmt).parts(into_functions: false)),
+    }
+}
+
+/// The names it defines: an Or's first pattern stands for all, as they name the same.
+fn Boxes.pattern(self, pattern: Pattern) {
+    for name in pattern.names() {
+        self.bind(name.means, .Name(name), changes: false)
+    }
+}
+
+fn Boxes.nodes(self, nodes: List<Node>) {
+    for node in nodes {
+        match node {
+            .Expr(expr) => self.expr(expr),
+            .Stmt(stmt) => self.stmt(stmt),
+        }
+    }
+}
+
+fn Boxes.expr(self, expr: Expr) {
+    let kind = expr.runs()
+    match kind {
+        .Var(name) | .Argument(name) => self.uses(name.means),
+        .Block(body) | .Body(body) => self.block(body),
+        .If { cond, then, otherwise } => {
+            self.expr(cond)
+            self.block(then)
+            if let Some(last) = otherwise {
+                self.expr(last)
+            }
+        }
+        .While { cond, body } => {
+            self.expr(cond)
+            self.block(body)
+        }
+        .WhileLet { pattern, value, body, .. } => {
+            self.expr(value)
+            self.scopes.push([])
+            self.pattern(pattern)
+            self.block(body)
+            let _ = self.scopes.pop()
+        }
+        .For { name, items, body, .. } => {
+            self.expr(items)
+            self.scopes.push([])
+            match expr.note.means {
+                Some(loop) => {
+                    self.bind(LOOP_STREAM, .Loop(expr.note), changes: false)
+                    self.expr(loop)
+                }
+                None => {
+                    self.bind(name, .Loop(expr.note), changes: false)
+                    self.block(body)
+                }
+            }
+            let _ = self.scopes.pop()
+        }
+        .Fn(def) => self.function(def, is_named: false),
+        .Match { subject, arms, .. } => {
+            self.expr(subject)
+            for arm in arms {
+                self.scopes.push([])
+                self.pattern(arm.pattern)
+                if let Some(guard) = arm.guard {
+                    self.expr(guard)
+                }
+                self.expr(arm.body)
+                let _ = self.scopes.pop()
+            }
+        }
+        _ => self.nodes(kind.parts(into_functions: false)),
+    }
+}
+
+/// The names that the code of `def` uses and that are not its parameters: what a closure of
+/// it may capture (and more: the compiler keeps those that are locals where it is made).
+pub fn Function.free_names(self) -> List<Str> {
+    var found: List<Str> = []
+    var seen: Set<Str> = Set()
+    for param in self.params {
+        seen.insert(param.name)
+    }
+    var pending = self.body.iter().map(fn(stmt) { Node.Stmt(stmt) }).to_list().reverse()
+    while pending.len() > 0 {
+        let node = pending.pop()
+        let name = match node {
+            .Expr(expr) => match expr.runs() { .Var(name) | .Argument(name) => Some(name), _ => None },
+            .Stmt(Stmt { kind: .Assign { target: Expr { kind: .Var(name), .. }, .. }, .. }) => Some(name),
+            _ => None,
+        }
+        if let Some(used) = name {
+            if !seen.contains(used.means) {
+                seen.insert(used.means)
+                found.push(used.means)
+            }
+        }
+        for part in node.run_parts(into_functions: true).rev() {
+            pending.push(part)
+        }
+    }
+    found
+}
+
+/// How many times the statement uses the name, not counting what it assigns to.
+pub fn Stmt.uses(self, name: Str, into_functions: Bool) -> Int {
+    var found = 0
+    var pending = [Node.Stmt(self)]
+    while pending.len() > 0 {
+        let node = pending.pop()
+        if let .Expr(expr) = node {
+            match expr.runs() {
+                .Var(used) | .Argument(used) if used.means == name => { found += 1 }
+                _ => {}
+            }
+        }
+        for part in node.run_parts(into_functions) {
+            pending.push(part)
+        }
+    }
+    found
+}
+
+/// What is directly in it, as it runs.
+fn Node.run_parts(self, into_functions: Bool) -> List<Node> {
+    let .Expr(expr) = self else { return self.parts(into_functions) }
+    match (expr.kind, expr.note.means) {
+        (.For { items, .. }, Some(loop)) => [.Expr(items), .Expr(loop)],
+        _ => expr.runs().parts(into_functions),
+    }
+}

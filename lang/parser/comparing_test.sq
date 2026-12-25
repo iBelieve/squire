@@ -1,0 +1,74 @@
+// Tests of comparing.sq.
+use @/gen_test/{gen_with, small_gen}
+use @/types/{function, width_named}
+
+let TYPES = "enum Shape {{ Dot, Box(Int), Line {{ from: Int, to: Str }} }}\nrecord Pair {{ shape: Shape, all: (Bool, Range) }}\nclass Open {{ n: Int }}\nimpl Eq for Open {{ fn eq(self, other: Open) -> Bool {{ self.n == other.n }} }}"
+
+test "simple values compare in place" {
+    let gen = small_gen()
+    let codes = fn(ty: Ty) {
+        let equal = made(gen, fn() { gen.equal(ty) })?
+        let mixes = made(gen, fn() { if (ty is .Float | .U8x16 | .Bytes | .Fn { .. }) { Ok(nil) } else { gen.hash(ty) } })?
+        Ok((equal, mixes))
+    }
+    assert_eq(codes(INT), Ok(([I64_EQ], [.Call(1)])))
+    assert_eq(codes(.Bool), Ok(([I32_EQ], [EXTEND_U, .Call(1)])))
+    assert_eq(codes(.Str), Ok(([.Call(1)], [.Call(1)])))
+    assert_eq((codes(.Float)?.0, codes(.U8x16)?.0, codes(.Bytes)?.0, codes(function([], ret: .Nil))?.0), ([F64_EQ], [BYTES_EQUAL, ALL_TRUE], [.Call(1)], [REF_EQ]))
+}
+
+test "how numbers and texts compare" {
+    let gen = small_gen()
+    let code = fn(ty: Ty, floats: Floats) { made(gen, fn() { gen.compare(ty, floats) }) }
+    assert_eq(code(.Str, .Numbers), Ok([.Call(1)]))
+    assert_eq(code(.Char, .Numbers), Ok([.LocalSet(2), .LocalSet(1), .LocalGet(1), .LocalGet(2), I32_GT_U, .LocalGet(1), .LocalGet(2), I32_LT_U, I32_SUB]))
+    let big = width_named("U64").map(fn(width) { Ty.Integer(width) }).unwrap_or(INT)
+    assert_eq((code(big, .Numbers)?[4], code(INT, .Numbers)?[4]), (I64_GT_U, I64_GT_S))
+    // A NaN is after all others as they are placed, and nowhere among numbers.
+    assert_eq((code(.Float, .Numbers)?.len(), code(.Float, .Placed)?.len()), (19, 11))
+}
+
+test "values with parts have functions, one for each type" {
+    let gen = gen_with(TYPES)?
+    let c = gen.c
+    let pair = named("Pair", [])
+    let all = [pair, .List(pair), .Range, named("Open", []), named("Map", [.Str, pair]), named("Set", [.Str])]
+    for ty in all {
+        assert_eq((ty.shown(), c.equal(ty) is Ok(_), c.equal(ty) == c.equal(ty)), (ty.shown(), true, true))
+    }
+    // Those that the Squire code of a type compares, by what is to be made.
+    assert_eq(c.jobs.iter().map(fn(job) { job.name }).to_list(), ["Open.eq", "Map.same", "Map.same"])
+    assert(c.compare(pair, .Numbers)? != c.compare(pair, .Placed)?, "Floats in it differ")
+    assert(c.hash(pair) is Ok(_), "each of its parts has a hash")
+    let refused = Ty.Writer
+    assert_eq((c.equal(refused), c.compare(refused, .Numbers), c.hash(refused)), (Err("cannot compare Writers"), Err("cannot order Writers"), Err("cannot hash Writers")))
+    assert_eq(c.map_method("Map.same", .Bool), Err("Bool is not a Map"))
+}
+
+test "a list is sorted by one function for its type" {
+    let c = small_gen().c
+    let sorts = c.list_sort(.List(.Str))?
+    assert_eq((c.list_sort(.List(.Str)), c.list_sort(.List(INT))?), (Ok(sorts), sorts + 1))
+    assert_eq(c.list_sort(.Str), Err("a Str is not a list"))
+}
+
+test "an enum's cases are told apart by its tag" {
+    let gen = small_gen()
+    let code = made(gen, fn() {
+        gen.in_case([.LocalGet(0)], k: 2, fn() {
+            gen.held(local: 1, ty: 9, field: 1)
+            Ok(nil)
+        })
+    })
+    assert_eq(code, Ok([.LocalGet(0), .I32(2), I32_EQ, .If(None), .LocalGet(1), .Cast(9), .Get { ty: 9, field: 1 }, .Plain(0x0b)]))
+    let loop = made(gen, fn() { gen.until([.LocalGet(0)], fn() { Ok(nil) }) })
+    assert_eq(loop, Ok([.Block(None), .Loop, .LocalGet(0), .BrIf(1), .Br(0), .Plain(0x0b), .Plain(0x0b)]))
+}
+
+fn named(name: Str, args: List<Ty>) -> Ty { .Named { name, args } }
+
+fn made(gen: Gen, make: sync fn() -> Result<Nil, Str>) -> Result<List<Op>, Str> {
+    gen.code = []
+    make()?
+    Ok(list(gen.code))
+}

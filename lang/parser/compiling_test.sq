@@ -1,0 +1,1003 @@
+// Tests that compile whole programs: that each part of the language has code, and what code
+// is refused. What the code does is for lang/programs and lang/worlds to say, which run it.
+use @/abi/WorldType
+use @/builder_test/small_runtime
+use @/checking/Session
+use @/checks_test/PRELUDE
+use @/crossing_streams/StreamNames
+use @/world_code/{WorldExport, WorldFunc, WorldImport, WorldResource}
+
+let NOTHING_PROVED = Proofs { proved: [], fitting: [], indexes: [], set_indexes: [], math: [], set_math: [], right: [], kept: [], covered: None }
+
+/// More of the prelude: what the compiler has its own code for.
+let MORE_PRELUDE = [
+    r"fn List<T>.repeat(self, n: Int) -> List<T> { if n < 2 { list(self) } else { self + self.repeat(n - 1) } }",
+    r"fn Bytes.chunks(self, n: Int) -> Iter<Bytes> { for i in 0..self.len() { yield self.slice(start: i, end: i + n) } }",
+    r"fn Iter<T>.chunks(self, n: Int) -> Iter<List<T>> { for await x in self { yield [x].repeat(n) } }",
+]
+
+/// A session whose parent has checked the prelude.
+fn session() -> Session {
+    let session = Session.new()
+    let checked = session.code((PRELUDE + MORE_PRELUDE).join("\n"), line: u32(1), waits: None).map_err(fn(refused) { refused.problems[0].message })
+    assert(checked is Ok(_), "the prelude is wrong")
+    session.fork()
+}
+
+let NO_CONSTS = Consts { numbers: [u32(0)], texts: [], bytes: [] }
+
+/// What compiling `lines` gives after what `from` knows, with nothing that was proved.
+fn compiled(from: Session, lines: List<Str>, making: Making) -> Str { made(from, lines, making, NO_CONSTS, all_proved: false) }
+
+/// Compiles `lines` as `making` says, with the values of their consts, and says what is wrong
+/// if anything is. If `all_proved`, no check in them can fail.
+fn made(from: Session, lines: List<Str>, making: Making, consts: Consts, all_proved: Bool) -> Str {
+    let session = from.fork()
+    let before = session.kept.notes
+    if let Err(refused) = session.code(lines.join("\n"), line: u32(1), waits: None) {
+        return refused.problems.iter().map(fn(one) { "{one.at.line}:{one.at.col}: {one.message}" }).to_list().join("; ")
+    }
+    let every = (before..session.kept.notes).iter().map(u32).to_list()
+    let proofs = if all_proved {
+        Proofs { proved: every, fitting: every, indexes: every, set_indexes: every, math: every, set_math: every, right: [], kept: ["Tally.add"], covered: Some(["Tally.add", "sure"]) }
+    } else {
+        NOTHING_PROVED
+    }
+    match session.program_module(Given { runtime: small_runtime(), consts, proofs, making }) {
+        Ok(module) => if module.slice(start: 0, end: 4) == bytes("\0asm") { "compiled" } else { "no module" },
+        Err(message) => message,
+    }
+}
+
+/// Checks that each of these programs compiles.
+fn all_compile(programs: List<List<Str>>) {
+    let known = session()
+    for lines in programs {
+        assert_eq((lines[0], compiled(known, lines, .Program)), (lines[0], "compiled"))
+    }
+}
+
+test "every operator has code" {
+    all_compile([
+        [
+            r"fn ints(a: Int, b: Int) -> Int symmetric(a, b) { -a + b - a * b / 3 % 7 }",
+            r"fn bits(a: Int, b: Int) -> Int symmetric(a, b) { a & 7 | b ^ 1 << 2 >> 1 }",
+            r"fn bytes_of(a: U8, b: U8) -> U8 symmetric(a, b) { a + b - a * b / u8(3) % u8(7) & a | b ^ u8(1) << 2 >> 1 }",
+            r"fn words(a: U32, b: U32) -> U32 symmetric(a, b) { a + b - a * b / u32(3) % u32(7) & a | b ^ u32(1) << 2 >> 1 }",
+            r"fn longs(a: U64, b: U64) -> U64 symmetric(a, b) { a + b - a * b / u64(3) % u64(7) & a | b ^ u64(1) << 2 >> 1 }",
+            r"fn shorts(a: S16, b: S16) -> S16 symmetric(a, b) { -a + b - a * b / s16(3) % s16(7) & a | b }",
+            r"fn floats(a: Float, b: Float) -> Float symmetric(a, b) { -a + b - a * b / 2.0 % 3.0 }",
+            r#"fn joined(a: Str, b: Bytes, c: List<Int>) -> Int { (a + "x" + a).byte_len() + (b + b).len() + (c + [1] + c).len() }"#,
+            r"fn less<T: Ord>(a: T, b: T) -> Bool symmetric(a, b) { a < b && a <= b || a > b && !(a >= b) && a != b }",
+            r"fn both(a: Bool, b: Bool) -> Bool symmetric(a, b) { a == b || a != b }",
+            r#"print(less(1, 2), less(1.5, 2.5), less("a", "b"), less('a', 'b'), less(u64(1), u64(2)), less((1, "a"), (1, "b")))"#,
+            "print(less([1], [2]), less(u8(1), u8(2)), less(Some(1), None), both(true, false))",
+            "print(ints(1, 2), bits(1, 2), bytes_of(u8(1), u8(2)), words(u32(1), u32(2)), longs(u64(1), u64(2)), shorts(s16(1), s16(2)), floats(1.5, 2.5))",
+            r#"print(joined("a", bytes("b"), [1]), 1..3 == 1..4, nil == nil, [1.5] == [2.5], bytes("a") == bytes("b"))"#,
+        ],
+    ])
+}
+
+test "every built-in has code" {
+    all_compile([
+        [
+            r"fn numbers(n: Int, f: Float, s: Str) {",
+            "    print(int(f), int(s), int(u8(1)), int('a'), float(n), float(s), float(f), char(n), n.abs(), f.abs(), s8(-1).abs(), f.sqrt())",
+            "    print(u8(n), u16(n), u32(n), u64(n), s8(n), s16(n), s32(n), u8(u64(9)), u64(s8(1)), s16(u32(4)))",
+            "    let word = u32(n)",
+            "    let long = u64(n)",
+            "    print(word.signed(), long.signed(), s32(1).unsigned(), word.wrapping_add(word), word.wrapping_sub(word), word.wrapping_mul(word))",
+            "    print(long.wrapping_add(long), long.wrapping_sub(long), long.wrapping_mul(long), n.hex(), word.hex(), u8(3).hex(), bytes(s).hex())",
+            r#"    print(min(n, 3), max(n, 3), min(f, 1.5), max(s, "b"), min(word, u32(4)), max([n], [2]))"#,
+            r"}",
+            r"fn texts(s: Str) {",
+            "    print(s.byte_len(), s.char_len(), s.char_at(0), s.char_at_byte(0), s.byte_at(0), s.byte_slice(start: 0, end: 1), s.substring(start: 0, end: 1))",
+            r#"    print(s.split(","), ["a", "b"].join(s), "a{s}b", str(1), str(s), [s], 'x', 1..2, nil, true, 2.5, (1, 'b'), Some(s))"#,
+            r"}",
+            r"fn lists() {",
+            "    var xs = [3, 1, 2]",
+            "    xs.push(4)",
+            "    xs.insert(0, 9)",
+            r#"    print(xs.pop(), xs.pop_first(), xs.len(), xs.slice(start: 0, end: 1), xs.sort(), list(xs), xs[0], (1..3).len(), list(1..3), list("ab"), list(bytes("a")))"#,
+            r#"    var strs = ["b", "a"]"#,
+            r#"    strs.push("c")"#,
+            r#"    print(strs.sort(), [2.5, 1.5].sort(), [u8(1)].sort(), [(1, "a")].sort(), strs.pop(), strs.len())"#,
+            r"}",
+            r"fn data() {",
+            "    var b = bytes(16)",
+            "    b[0] = u8(1)",
+            "    b[1] += u8(1)",
+            "    b.push(u8(2))",
+            r#"    b.push_str("text")"#,
+            "    b.push_bytes(bytes([1, 2]))",
+            "    b.set_be(0, u16(1))",
+            "    b.set_le(0, u32(1))",
+            "    b.set_be(0, u64(1))",
+            r#"    b.set_bytes(0, bytes("ab"))"#,
+            "    print(b.u16_be(0), b.u16_le(0), b.u32_be(0), b.u32_le(0), b.u64_be(0), b.u64_le(0), b.pop(), b.pop_first(), b.len(), b.utf8(), b[0], b.slice(start: 0, end: 1))",
+            r"}",
+            r#"numbers(1, 2.5, "3")"#,
+            r#"texts("a,b")"#,
+            "lists()",
+            "data()",
+            "drop(5)",
+            "let h = 1.hash()",
+            r#"assert(1 < 2, "said")"#,
+            r#"assert(2 < 3, "less")"#,
+        ],
+    ])
+}
+
+test "what code changes has code" {
+    all_compile([
+        [
+            r"record Point { x: Int, y: Int = 2 }",
+            r"class Box { var n: Int, var of: List<Int>, var small: U8, var text: Str, var deep: List<List<Int>>, var data: Bytes, var at: Option<Point> }",
+            r"class Outer { box: Box }",
+            r"fn Box.grow(self, by: Int) {",
+            "    self.n += by",
+            "    self.of[0] += by",
+            "    self.of.push(by)",
+            "    self.of += [by]",
+            "    self.deep[0].push(by)",
+            "    self.deep[0][0] = by",
+            "    self.data.push(u8(1))",
+            "    self.data[0] = u8(2)",
+            "    self.small += u8(1)",
+            r#"    self.text += "x{by}""#,
+            r"    self.at = Some(Point { x: by })",
+            r"}",
+            r"fn spread(p: Point) -> Point { Point { x: 1, ..p } }",
+            r"fn swaps(b: Box) -> Int {",
+            "    let old = replace(b.n, 5)",
+            "    let was = take(b.of)",
+            "    let first = replace(b.deep[0], [1])",
+            "    let gone = take(b.deep[0])",
+            "    old + was.len() + first.len() + gone.len()",
+            r"}",
+            "var n = 1",
+            "n += 1",
+            "n -= 1",
+            "n *= 2",
+            "var xs = [1, 2]",
+            "xs[0] = 5",
+            "xs[1] *= 2",
+            "var names = Map()",
+            r#"names["a"] = 1"#,
+            r#"names["a"] += 1"#,
+            "var grouped: Map<Str, List<Int>> = Map()",
+            r#"grouped["a"] = [1]"#,
+            r#"grouped["a"].push(2)"#,
+            r#"grouped["a"] += [3]"#,
+            r#"let outer = Outer { box: Box { n: 1, of: [1], small: u8(1), text: "", deep: [[1]], data: bytes(1), at: None } }"#,
+            "outer.box.grow(2)",
+            "outer.box.n = 7",
+            "outer.box.of[0] = 7",
+            r"fn inside() -> Int {",
+            "    var a = 1",
+            "    var b = [a]",
+            r#"    var c = "a""#,
+            r#"    let f = fn() { a += 1; b.push(a); c += "b"; b[0] = 2 }"#,
+            "    f()",
+            r"    let Point { x, y } = Point { x: 1 }",
+            "    let (d, _) = (a, b)",
+            "    d + x + y + b.len() + c.byte_len()",
+            r"}",
+            r#"let (one, two) = (1, "two")"#,
+            "let _ = 5",
+            r#"print(n, xs, names["a"], grouped, spread(Point { x: 3 }), swaps(outer.box), inside(), one, two, outer.box === outer.box)"#,
+        ],
+    ])
+}
+
+test "every way to choose has code" {
+    all_compile([
+        [
+            r"enum Shape { Dot, Circle(Float), Named { name: Str, size: Int }, Pair { n: Int, text: Str } }",
+            r"record At { x: Int, shape: Shape }",
+            r"class Holder { var it: Shape }",
+            r"fn known(s: Shape) -> Int {",
+            r"    match s {",
+            "        .Dot => 1,",
+            "        .Circle(r) if r > 1.5 => 2,",
+            "        .Circle(_) => 3,",
+            r#"        .Named { name: "a", .. } => 4,"#,
+            r"        .Named { size, .. } => size,",
+            r"        .Pair { n: 1 | 2, text } => text.byte_len(),",
+            r"        .Pair { n, .. } => n,",
+            r"    }",
+            r"}",
+            r#"fn number(n: Int) -> Str { match n { 0 => "none", 1..5 => "few", -1 => "less", _ => "many" } }"#,
+            r#"fn text(s: Str) -> Int { match s { "a" | "b" => 1, _ => 2 } }"#,
+            r"fn letter(c: Char) -> Bool { match c { 'a'..='z' | '_' => true, _ => false } }",
+            r"fn flag(b: Bool, o: Option<Int>) -> Int { match (b, o) { (true, Some(n)) => n, (false, _) => 0, (true, None) => 2 } }",
+            r"fn wide(n: U64, f: Float, w: U8) -> Int {",
+            r"    let a = match n { 0 => 1, 7 => 2, _ => 3 }",
+            r"    let b = match f { _ if f > 1.5 => 1, _ => 2 }",
+            r"    let c = match w { 0..=9 => 1, _ => 2 }",
+            "    a + b + c",
+            r"}",
+            r"fn some_of(a: At) -> Int {",
+            r"    let At { x, shape } = a",
+            r"    let .Named { size, .. } = shape else { return x }",
+            r"    if let Some(n) = Some(x) { return n }",
+            r"    if shape is .Circle(_) { 1 } else if let .Pair { n, .. } = shape { n } else { size }",
+            r"}",
+            r"fn tried(s: Str) -> Result<Int, Str> {",
+            r#"    let n = if s == "" { Err("empty") } else { Ok(s.byte_len()) }"#,
+            "    Ok(n? + 1)",
+            r"}",
+            r"fn maybe(o: Option<Int>) -> Option<Int> { Some(o? + 1) }",
+            r"fn waits(o: List<Int>) -> Int {",
+            "    var left = list(o)",
+            "    var total = 0",
+            r"    while let Some(n) = left.first() {",
+            "        total += n",
+            "        let _ = left.pop()",
+            r"        if total > 5 { break }",
+            r"        if total == 3 { continue }",
+            r"    }",
+            r"    while total < 9 && !(total == 8) { total += 1 }",
+            r"    while true { total += 1; if total > 20 { return total } }",
+            r"}",
+            r"let h = Holder { it: .Dot }",
+            "h.it = .Circle(2.5)",
+            r#"print(known(h.it), known(.Named { name: "a", size: 1 }), known(.Pair { n: 1, text: "x" }), number(3), text("a"), letter('b'), flag(true, None))"#,
+            r#"print(wide(u64(1), 2.5, u8(1)), some_of(At { x: 1, shape: .Dot }), tried("a"), maybe(Some(1)), waits([1]), h.it, Shape.Dot == h.it, Ok(1) == Err("a"))"#,
+        ],
+        [
+            r"enum Side { Left, Right }",
+            r"enum Json { Null, Many(List<Json>), One(Str) }",
+            r"fn deep(j: Json) -> Int { match j { .Many(all) => all.len(), .Null | .One(_) => 0 } }",
+            r"fn turned(s: Side) -> Side { match s { .Left => .Right, .Right => .Left } }",
+            r#"print(turned(.Left), Side.cases(), Side.Right.index(), deep(.Many([.Null, .One("a")])), Json.Many([]) == .Null, Json.Null.hash(), [Side.Left, .Right].sort())"#,
+        ],
+    ])
+}
+
+test "conditions that name parts have code, where they are false too" {
+    all_compile([
+        [
+            r"record Held { value: Option<Int> }",
+            r"fn first(a: Option<Int>, held: Held) -> Int { if let Some(x) = a and x > 3 and let Some(y) = held.value { x + y } else { 0 } }",
+            r"fn in_loop(all: List<Option<Int>>) -> Int {",
+            r"    var total = 0",
+            r"    for one in all { if let Some(x) = one and x > 1 { total += x } else { continue } }",
+            r"    total",
+            r"}",
+            r"print(first(Some(4), Held { value: Some(1) }), in_loop([Some(1), None]))",
+        ],
+        [
+            r"fn wait(n: Int) -> Option<Int> { await yield_now()",
+            r"    Some(n) }",
+            r"fn later(a: Option<Int>) -> Int { if let Some(x) = a and let Some(y) = await wait(x) { x + y } else { match await wait(2) { Some(z) => z, None => 1 } } }",
+            r"print(await later(Some(4)))",
+        ],
+    ])
+}
+
+test "small lists held in locals have code" {
+    all_compile([
+        [
+            r"fn numbers(a: Int) -> Int {",
+            r"    var w = [a].repeat(4)",
+            r"    var both = [true, a > 1]",
+            r"    both[0] = a > 0",
+            r"    w[1] = w[0] + 1",
+            r"    w[2] <<= w[1]",
+            r"    if both[0] && both[1] { w[3] } else { w[2] }",
+            r"}",
+            // Of Strs, so not in locals.
+            r"fn texts(a: Str) -> Str {",
+            r"    var w = [a, a]",
+            r"    w[1] = a",
+            r"    w[0]",
+            r"}",
+            // An item's place needs the list.
+            r"fn places(a: Int) -> Int {",
+            r"    var w = [a, a]",
+            r"    let old = replace(w[0], 9)",
+            r"    old + w[0]",
+            r"}",
+            r#"print(numbers(2), texts("a"), places(3))"#,
+        ],
+    ])
+}
+
+test "tasks, and functions that lend, have code" {
+    all_compile([
+        [
+            r"resource File { name: Str }",
+            r#"fn File.drop(self) { print("closing {self.name}") }"#,
+            r"record Pair { left: File, right: Option<File>, n: Int }",
+            r"enum Held { One(File), Both { a: File, b: File }, Number(Int), Empty }",
+            r"resource Desk { var top: Option<File>, drawer: List<File>, pair: Pair, held: Held, two: (File, Int) }",
+            r"fn Desk.top(self) -> lent Option<File> { self.top }",
+            r"fn Desk.drawer(self) -> lent List<File> { self.drawer }",
+            r"fn Desk.pair(self) -> lent Pair { self.pair }",
+            r"fn Desk.held(self) -> lent Held { self.held }",
+            r"fn Desk.two(self) -> lent (File, Int) { self.two }",
+            r"fn Desk.first(self) -> lent File { self.drawer[0] }",
+            r"fn open(name: Str) -> File { File { name } }",
+            r"fn end(own x: File) -> Str { x.name }",
+            r"fn swallow<T>(own _x: T, _n: Int) -> Nil {}",
+            r"fn desk() -> Desk {",
+            r#"    let pair = Pair { left: open("l"), right: None, n: 1 }"#,
+            r#"    Desk { top: Some(open("t")), drawer: [open("d")], pair, held: .Both { a: open("a"), b: open("b") }, two: (open("2"), 2) }"#,
+            r"}",
+            r"fn names(d: Desk) -> Str {",
+            r#"    var out = match d.top() { Some(file) => file.name, None => "none" }"#,
+            r"    for file in d.drawer() { out = out + file.name }",
+            r"    if true {",
+            r"        let pair = d.pair()",
+            r"        if let Some(file) = pair.right { out = out + file.name }",
+            r"        out = out + pair.left.name",
+            r"    }",
+            r"    match d.held() { .One(file) => { out = file.name }, .Both { a, b } => { out = a.name + b.name }, .Number(n) => { out = str(n) }, .Empty => {} }",
+            r"    let (file, n) = d.two()",
+            r#"    "{out}{file.name}{n}""#,
+            r"}",
+            r"fn work(own f: File, n: Int) -> File {",
+            r"    for _ in 0..n { await yield_now() }",
+            r"    f",
+            r"}",
+            r"fn count(n: Int) -> Int { await yield_now(); n + 1 }",
+            r"let mine = desk()",
+            r"swallow(mine.first(), 1)",
+            r#"print(names(mine), mine.first().name, end(open("e")))"#,
+            r"fn both() -> Int {",
+            r#"    let _one = start work(open("w"), 2)"#,
+            r"    let two = start count(1)",
+            r"    await two.result()",
+            r"}",
+            r"print(await both())",
+        ],
+    ])
+}
+
+test "every kind of loop has code" {
+    all_compile([
+        [
+            r"fn odd(n: Int) -> Bool { n % 2 == 1 }",
+            r"fn evens(top: Int) -> Iter<Int> {",
+            r"    for i in 0..top {",
+            r"        if odd(i) { continue }",
+            "        yield i",
+            r"    }",
+            r"}",
+            r"fn numbered(xs: List<Str>) -> Iter<(Int, Str)> { for (i, x) in xs.iter().enumerate() { yield (i, x) } }",
+            r"fn total(xs: List<Int>) -> Int {",
+            "    var sum = 0",
+            r"    for x in xs { sum += x }",
+            r"    for i in 0..xs.len() { sum += xs[i] }",
+            r#"    for b in bytes("ab") { sum += int(b) }"#,
+            r#"    for c in "ab" { if c == 'b' { break }; sum += 1 }"#,
+            r"    for (a, b) in [(1, 2), (3, 4)] { sum += a * b }",
+            r"    for n in evens(9) { sum += n }",
+            r#"    for (i, s) in numbered(["a", "b"]) { sum += i + s.byte_len() }"#,
+            r"    for x in xs.iter().map(fn(x) { x + 1 }).filter(odd) { sum += x }",
+            r"    for _ in 1..=3 { sum += 1 }",
+            "    sum",
+            r"}",
+            r"fn chained(xs: List<Int>) -> Int {",
+            "    let offset = xs.len()",
+            r"    xs.iter().map(fn(x) { x + offset }).filter(fn(x) { x > 2 }).sum() + (0..5).iter().map(fn(i) { i * i }).count()",
+            r"}",
+            r"fn kept(xs: List<Int>) -> List<(Int, Bool)> { xs.iter().enumerate().map(fn(one) { (one.0, odd(one.1)) }).to_list() }",
+            r#"print(total([1, 2]), chained([1, 2, 3]), kept([1]), "abc".chars().to_list(), evens(3).to_list(), bytes("a").iter().count())"#,
+            "print(evens(5).sum())",
+        ],
+    ])
+}
+
+test "functions of every kind have code" {
+    all_compile([
+        [
+            r"trait Area {",
+            "    fn area(self) -> Int",
+            r"    fn double(self) -> Int { self.area() * 2 }",
+            r"}",
+            r"record Square { side: Int }",
+            r"record Rect { w: Int, h: Int }",
+            r"impl Area for Square { fn area(self) -> Int { self.side * self.side } }",
+            r"impl Area for Rect {",
+            r"    fn area(self) -> Int { self.w * self.h }",
+            r"    fn double(self) -> Int { self.area() + self.area() }",
+            r"}",
+            r"fn total<T: Area>(a: T, b: T) -> Int { a.double() + b.double() }",
+            r"fn even(n: Int) -> Bool { if n == 0 { true } else { odd(n - 1) } }",
+            r"fn odd(n: Int) -> Bool { if n == 0 { false } else { even(n - 1) } }",
+            r"fn apply(f: sync fn(Int) -> Int, x: Int) -> Int { f(f(x)) }",
+            r"fn adder(by: Int) -> sync fn(Int) -> Int { fn(x) { x + by } }",
+            r"fn pair<A, B>(a: A, b: B) -> (B, A) { (b, a) }",
+            r#"fn with_defaults(a: Int, b: Int = 2, c: Str = "c") -> Str { "{a}{b}{c}" }"#,
+            r"fn halved(n: Int) -> Int requires n > 0 ensures result <= n { n / 2 }",
+            r"fn nothing() {}",
+            r"class Tally { var n: Int, invariant n >= 0 }",
+            r"fn Tally.add(self, by: Int) requires by > 0 ensures self.n > old(self.n) { self.n += by }",
+            r"fn Tally.of(n: Int) -> Tally { Tally { n } }",
+            "let t = Tally.of(1)",
+            "t.add(2)",
+            "let table = [even, odd]",
+            "let g = adder(3)",
+            r"print(total(a: Square { side: 2 }, b: Square { side: 3 }), total(a: Rect { w: 1, h: 2 }, b: Rect { w: 3, h: 4 }), apply(fn(x) { x * 3 }, 5), apply(adder(2), 1))",
+            r#"print(pair(1, "a"), with_defaults(1), with_defaults(1, c: "d"), with_defaults(1, b: 3), halved(4), nothing(), table[0](3), g(4), t.n, even(3))"#,
+        ],
+    ])
+}
+
+test "programs that wait have code" {
+    all_compile([
+        [
+            r"fn slow(n: Int) -> Int {",
+            "    await yield_now()",
+            "    n",
+            r"}",
+            r"record Point { x: Int, y: Int }",
+            r"class Log { var said: List<Str> }",
+            r"let log = Log { said: [] }",
+            r"fn flag(b: Bool) -> Bool { await slow(1) == 1 && b }",
+            r"fn work(tag: Str) -> Str {",
+            "    let sum = 1 + await slow(2) * 3 + await slow(4)",
+            "    let xs = [await slow(5), 6, await slow(7)]",
+            r"    let p = Point { x: await slow(8), y: 9 }",
+            "    let (a, b) = (await slow(12), 13)",
+            r#"    log.said.push("{tag} {await slow(3)}")"#,
+            "    var total = 0",
+            r"    for x in xs { total += await slow(x) }",
+            r"    for i in 0..3 { if await flag(i == 1) { continue }; total += i }",
+            r"    while await flag(total < 90) { total += 40; if await flag(total == 1) { break } }",
+            r"    total += match total { 1 => await slow(1), _ if await flag(false) => 2, _ => { await yield_now(); 3 } }",
+            r"    let bump = fn() { total += 1; await yield_now(); total += await slow(2) }",
+            "    await bump()",
+            r"    if let Some(n) = Some(await slow(3)) { total += n }",
+            r#"    "{tag} {sum} {p.x} {a} {b} {total} {await slow(1)}""#,
+            r"}",
+            r"fn parts() -> Stream<Int, Str> {",
+            "    yield 1",
+            "    await yield_now()",
+            "    yield await slow(2)",
+            r"}",
+            r"fn read() -> Int {",
+            "    var n = 0",
+            r"    for await part in parts() { if let Ok(x) = part { n += x } }",
+            "    n",
+            r"}",
+            r#"fn gives(n: Int) -> Result<Int, Str> { let got = await slow(n); if got > 1 { Err("big") } else { Ok(got) } }"#,
+            r"fn asks(n: Int) -> Result<Int, Str> { Ok(await gives(n)? + 1) }",
+            r#"let both = await at_once([fn() { await work("x") }, fn() { await work("y") }])"#,
+            r"print(both, await read(), await asks(1), [1, 2].iter().map(fn(x) { x }).to_list())",
+            "let f = slow",
+            r#"print(await f(3), await work("z"))"#,
+        ],
+    ])
+}
+
+test "resources have code" {
+    all_compile([
+        [
+            r"resource File { name: Str }",
+            r#"fn File.drop(self) { print("closing {self.name}") }"#,
+            r"fn File.read(self) -> Str { await yield_now(); self.name }",
+            r"resource Desk { var top: Option<File>, var drawer: List<File>, var main: File }",
+            r"fn Desk.clear(self) { self.top = None; self.drawer = [] }",
+            r"fn open(name: Str) -> File { File { name } }",
+            r"fn close(own f: File) { print(f.name) }",
+            r"fn shown(f: File) -> Int { f.name.byte_len() }",
+            r"fn chosen(own f: Option<File>, b: Bool) -> Str {",
+            r"    match f {",
+            "        Some(file) if b => file.name,",
+            r#"        Some(_) => "other","#,
+            r#"        None => "none","#,
+            r"    }",
+            r"}",
+            r"fn passed(b: Bool) -> Option<File> {",
+            r#"    let f = open("p")"#,
+            r"    if b { return Some(f) }",
+            r#"    let g = open("q")"#,
+            "    close(g)",
+            "    None",
+            r"}",
+            r"fn failing(b: Bool) -> Result<File, Str> {",
+            r#"    let f = open("f")"#,
+            r#"    if b { return Err("no") }"#,
+            "    Ok(f)",
+            r"}",
+            r"fn asks() -> Result<Int, Str> {",
+            "    let f = failing(false)?",
+            r#"    var spare = open("s")"#,
+            r#"    spare = open("t")"#,
+            r#"    let old = replace(spare, open("u"))"#,
+            r#"    let (a, b) = (open("a"), 1)"#,
+            r#"    for i in 0..2 { let inner = open("i{i}"); if i == 1 { break }; print(shown(inner)) }"#,
+            "    Ok(shown(f) + shown(old) + shown(a) + b)",
+            r"}",
+            r"fn waits(d: Desk) -> Str {",
+            r#"    let text = match d.top { Some(file) => await file.read(), None => "nothing" }"#,
+            r#"    for file in d.drawer { print(await file.read()); d.main = open("w") }"#,
+            "    text",
+            r"}",
+            r#"let desk = Desk { top: Some(open("t")), drawer: [open("d")], main: open("m") }"#,
+            r#"let held = open("h")"#,
+            r#"open("dropped")"#,
+            r#"let (left, _) = (open("l"), open("r"))"#,
+            r"fn moves(d: Desk) -> Str {",
+            "    let taken = take(d.top)",
+            r#"    d.main = open("n")"#,
+            r#"    d.drawer.push(open("e"))"#,
+            "    let last = d.drawer.pop()",
+            r#"    "{last.name} {chosen(taken, true)}""#,
+            r"}",
+            "print(moves(desk), chosen(passed(true), false), asks() is Ok(_), await waits(desk), shown(held), left.name)",
+        ],
+    ])
+}
+
+test "globals that hold resources have code" {
+    all_compile([
+        [
+            r"resource File { name: Str }",
+            r#"var f = Some(File { name: "a" })"#,
+            r#"f = Some(File { name: "b" })"#,
+            r"fn g() -> Bool { f is Some(_) }",
+            "print(g())",
+        ],
+    ])
+}
+
+test "lists that code only reads, and names that functions change, have code" {
+    all_compile([
+        [
+            r"class Box { var of: List<Int>, var rows: List<List<Int>> }",
+            r"fn total(b: Box) -> Int {",
+            "    let xs = b.of",
+            "    var sum = xs.len()",
+            "    let ys = b.rows[0]",
+            "    sum += ys.len() + xs[0]",
+            r"    if xs.len() > 3 { sum += xs[1] }",
+            "    sum",
+            r"}",
+            r"fn walked(b: Box) -> Int {",
+            "    let xs = b.of",
+            r"    let doubled = xs.iter().map(fn(x) { x * 2 })",
+            r"    let later = fn() { xs.len() }",
+            "    doubled.sum() + later()",
+            r"}",
+            r"fn next(b: Box) -> Int { b.of.push(1); 0 }",
+            r"fn late(b: Box) -> Int {",
+            "    b.rows[next(b)].push(next(b))",
+            "    b.rows[next(b)][0] = next(b)",
+            "    b.rows[next(b)][next(b)] += next(b)",
+            "    let old = replace(b.rows[next(b)][0], next(b))",
+            "    old + b.rows[0].pop()",
+            r"}",
+            r"fn slow(b: Box) -> Int { await yield_now(); b.of.len() }",
+            r"fn waits(b: Box) { b.rows[await slow(b)].push(await slow(b)); b.rows[await slow(b)][0] = await slow(b) }",
+            r"fn named(o: Option<Int>) -> Int {",
+            r"    fn down(n: Int) -> Int { if n < 1 { 0 } else { down(n - 1) } }",
+            r"    fn even(n: Int) -> Bool { if n == 0 { true } else { odd(n - 1) } }",
+            r"    fn odd(n: Int) -> Bool { if n == 0 { false } else { even(n - 1) } }",
+            "    let (first, b) = (1, 2)",
+            "    var a = first",
+            r"    let add = fn() { a += b }",
+            "    add()",
+            r"    let Some(given) = o else { return 0 }",
+            "    var c = given",
+            r"    let more = fn() { c += 1 }",
+            "    more()",
+            r"    if even(a) { down(b) + c } else { 1 }",
+            r"}",
+            r"let b = Box { of: [1], rows: [[1]] }",
+            "print(total(b), walked(b), late(b), named(Some(1)))",
+            "await waits(b)",
+        ],
+    ])
+}
+
+test "resources in records, choices and loops have code" {
+    all_compile([
+        [
+            r"resource File { name: Str }",
+            r#"fn File.drop(self) { print("closing {self.name}") }"#,
+            r"fn open(name: Str) -> File { File { name } }",
+            r"fn close(own f: File) { print(f.name) }",
+            r"fn shut(own fs: List<File>, n: Int) -> Int { fs.len() + n }",
+            r"record Two { n: Int, first: File, more: (File, Int) }",
+            r"enum Held { One(File), Other(File), Both { a: File, b: File }, Nothing }",
+            r"fn moved(own t: Two) { close(t.more.0) }",
+            r"fn first_of(name: Str) -> Str {",
+            r#"    let t = Two { n: 1, first: open(name), more: (open("b"), 2) }"#,
+            "    close(t.first)",
+            r#"    "done""#,
+            r"}",
+            r"fn either(own h: Held) -> Str {",
+            r"    match h {",
+            "        .One(f) | .Other(f) => f.name,",
+            r#"        .Nothing => "x","#,
+            r"        .Both { a: one, .. } => one.name,",
+            r"    }",
+            r"}",
+            r"fn mixed(own h: (Held, Option<File>)) -> Int { match h { (.One(f), _) | (_, Some(f)) => { close(f); 1 }, _ => 0 } }",
+            r"fn taken(d: Desk) -> Int {",
+            "    var n = 0",
+            r#"    while let Some(f) = take(d.top) { n += f.name.byte_len(); d.top = if n < 3 { Some(open("c")) } else { None } }"#,
+            r"    while let Some(f) = d.top { print(f.name) }",
+            "    n",
+            r"}",
+            r"resource Desk { var top: Option<File>, var all: List<File> }",
+            r"fn List<T>.each(self) -> Iter<T> { self.iter() }",
+            r#"fn made(n: Int) -> Iter<File> { for i in 0..n { yield open("{i}") } }"#,
+            r"fn lent(d: Desk) -> Int {",
+            "    var n = 0",
+            r"    for f in d.all.iter() { n += f.name.byte_len() }",
+            r"    for (i, f) in d.all.each().enumerate() { n += i + f.name.byte_len() }",
+            r"    for f in made(2) { close(f) }",
+            r#"    n + d.all.iter().map(fn(f) { f.name.byte_len() }).sum() + shut([open("x"), open("y")], n)"#,
+            r"}",
+            r"fn put(d: Desk) -> Result<Int, Str> {",
+            r#"    d.all[0] = open("new")"#,
+            r#"    let old = replace(d.all[0], open("newer"))"#,
+            r#"    d.all.push(maybe(open("a"))?)"#,
+            r#"    Ok(shut([maybe(open("b"))?, old], maybe_n()?))"#,
+            r"}",
+            r"fn maybe(own f: File) -> Result<File, Str> { Ok(f) }",
+            r#"fn maybe_n() -> Result<Int, Str> { Err("none") }"#,
+            r#"let d = Desk { top: Some(open("t")), all: [open("a")] }"#,
+            r#"moved(Two { n: 1, first: open("a"), more: (open("b"), 2) })"#,
+            r#"print(first_of("a"), either(.One(open("a"))), mixed((.Nothing, None)), taken(d), lent(d), put(d) is Ok(_), "{open("shown")}")"#,
+        ],
+    ])
+}
+
+test "texts and bytes in pieces have code" {
+    all_compile([
+        [
+            r"fn pieces(n: Int, f: Float, c: Char, b: Bool, u: U64, s: Str) -> Str {",
+            r#"    let part = "{n} and {s}""#,
+            r#"    let whole = "<{part}> {str(n)} {s.byte_slice(start: 0, end: 1)}{"in{n}"}""#,
+            r#"    whole + str(part) + "{[n]} {b}{c}{f}{u}""#,
+            r"}",
+            r"fn data(n: Int, f: Float, c: Char, b: Bool, u: U64, s: Str) -> Bytes {",
+            "    var out = bytes(0)",
+            r#"    out.push_str("{n}, {f} {c}{b}{u}{s}{s.byte_slice(start: 0, end: n)} and a text that is too long to be a number")"#,
+            r#"    out.push_str("{[n]}")"#,
+            "    out",
+            r"}",
+            r"fn slow(n: Int) -> List<Int> { await yield_now(); [n] }",
+            r"fn numbers(b: Bytes, xs: List<S32>) -> Int {",
+            "    let wide = b.iter().map(u32).to_list()",
+            r"    let same = b.iter().map(fn(x) { u64(x) }).to_list()",
+            r"    let more = xs.iter().map(fn(x) { int(x) }).to_list()",
+            r"    let narrow = xs.iter().map(fn(x) { u8(x) }).to_list()",
+            r#"    var sum = wide.len() + same.len() + more.len() + narrow.len() + b.iter().to_list().len() + "abc".chars().count() + (0..4).iter().count()"#,
+            r"    for part in b.iter().map(u32).chunks(4) { sum += part.len() }",
+            r"    for part in b.iter().chunks(4) { sum += part.len() }",
+            "    sum",
+            r"}",
+            r#"fn filled(n: Int) -> Int { [0].repeat(9).len() + [1].repeat(n).len() + [n].repeat(3).len() + [[n]].repeat(3).len() + ["a"].repeat(n).len() + [1, 2].repeat(n).len() }"#,
+            r"fn sixteen(s: Str) -> Int {",
+            "    let v = s.u8x16_at(0)",
+            r#"    let either = v.equals('"') | v.less_than(0x20) & v.equals(1) ^ v.equals(2)"#,
+            r"    if either.any_set() && v == v && either != v.equals(3) { either.before_first() } else { bytes(s).u8x16_at(0).equals(1).before_first() }",
+            r"}",
+            r#"print(pieces(1, 1.5, 'c', true, u64(1), "s"), data(1, 1.5, 'c', true, u64(1), "s"), "{await slow(1)}", numbers(bytes("a"), [1]), filled(2), sixteen("0123456789abcdef"))"#,
+        ],
+    ])
+}
+
+test "small functions go in their callers" {
+    all_compile([
+        [
+            r"class Tally { var n: Int, invariant n >= 0 }",
+            r"fn Tally.add(self, by: Int) { self.n += by }",
+            r"fn Tally.next(self) -> Int { self.n += 1; self.n }",
+            r"record Point { x: Int = 1, y: Int }",
+            r"fn at(y: Int) -> Point { Point { y } }",
+            r"fn moved(p: Point) -> Point { Point { y: -p.y, ..p } }",
+            r#"fn never() -> Int { while true { assert(false, "never") } }"#,
+            r#"fn half(n: Int) -> Int { assert(n % 2 == 0, "{n} is odd"); n / 2 }"#,
+            r"fn first(xs: List<Int>) -> Option<Int> { if xs.len() > 0 && !(xs[0] == 3) { Some(xs[0]) } else { None } }",
+            r"fn after(xs: List<Int>) -> Option<Int> { Some(first(xs)? + 1) }",
+            r#"fn kind(n: Int) -> (Int, Str) { match n { 1 | 2 => (n, "few"), _ if n > 9 => (0, "many"), _ => (0, "{n}") } }"#,
+            r"fn range(n: Int) -> Range { 0..n }",
+            r"fn twice(xs: List<Int>, by: Int) -> Iter<Int> { let more = by + 1; xs.iter().map(fn(x) { x * more }) }",
+            r"fn all(xs: List<Int>) -> Iter<Int> { twice(xs, 2).filter(fn(x) { x > 1 }) }",
+            r"fn sum_of(own it: Iter<Int>) -> Int { await it.sum() }",
+            r"let t = Tally { n: 0 }",
+            "t.add(2)",
+            "twice([1], 2)",
+            "print(t.next(), at(2), moved(at(3)), half(4), first([1]), after([1]), kind(3), range(3).len(), twice([1], 2).to_list(), all([1]).sum(), sum_of(all([2])))",
+            r"if t.n > 100 { print(never()) }",
+        ],
+    ])
+}
+
+test "what was proved needs no checks" {
+    let lines = [
+        r"class Tally { var n: Int, invariant n >= 0 }",
+        r"fn Tally.add(self, by: Int) requires by > 0 ensures self.n > 0 { self.n += by }",
+        r"fn sure(xs: List<Int>, b: Bytes, i: Int, n: U64, w: U8) -> Int {",
+        "    var ys = list(xs)",
+        "    ys[i] = i + i - i * i",
+        "    ys[i] += ys[i] / i % i",
+        "    ys[0] = ys[1] << i >> i",
+        "    let more = n + n - n * n / n % n",
+        "    let small = w + w - w * w / w % w",
+        "    let last = b[i]",
+        r"    ys.len() + int(small) + int(last) + (if more > 3 { 2 + 3 } else { 4 * 2 - 1 })",
+        r"}",
+        r"let t = Tally { n: 1 }",
+        "t.add(2)",
+        r#"print(t.n, sure([1], bytes("a"), 0, 1, 1))"#,
+    ]
+    assert_eq(made(session(), lines, .Program, NO_CONSTS, all_proved: true), "compiled")
+    let more = [r"fn other() {}", "other()"]
+    assert_eq(made(session(), more, .Program, NO_CONSTS, all_proved: true), "the prover did not expect a call of other")
+}
+
+test "calls that are right need no check, though others of the function do" {
+    let from = session()
+    let lines = [
+        r"fn half(n: Int) -> Int requires n > 0 { n / 2 }",
+        r"fn longer(n: Int) -> Int requires n > 1 { var sum = 0; for i in 0..n { sum += i }; sum }",
+        r"fn up_to(n: Int) -> Iter<Int> requires n > 2 { for i in (0..n).iter() { yield i } }",
+        "print(half(1), longer(2), up_to(3).count(), (0..9)[4])",
+        "var xs = [[1], [2]]",
+        "xs.push_all(xs)",
+        "print(xs)",
+    ]
+    // How long the module is if all calls are right for these functions, and, if `is_inside`, all
+    // indexes are inside.
+    let size = fn(names: List<Str>, is_inside: Bool) {
+        let session = from.fork()
+        let before = session.kept.notes
+        assert(session.code(lines.join("\n"), line: u32(1), waits: None) is Ok(_), "it is right")
+        let notes = (before..session.kept.notes).iter().map(u32).to_list()
+        var right: List<(U32, Str)> = []
+        for name in names {
+            for n in notes { right.push((n, name)) }
+        }
+        let proofs = Proofs { right: list(right), indexes: if is_inside { notes } else { [] }, ..NOTHING_PROVED }
+        session.program_module(Given { runtime: small_runtime(), consts: NO_CONSTS, proofs, making: .Program }).map(fn(module) { module.len() })
+    }
+    let checked = size([], false)?
+    for name in ["half", "longer", "up_to"] {
+        assert(size([name], false)? < checked, "a call of {name} has no check")
+    }
+    assert(size([], true)? < checked, "an item of a range needs no check")
+}
+
+test "the values of consts go in the program's data" {
+    let lines = [
+        r"record Point { x: Int, name: Str }",
+        r"enum Shape { Dot, Circle(Float), Slab { wide: Int, tall: Int } }",
+        "const nothing = nil",
+        "const yes = true",
+        "const n = 5",
+        "const f = 1.5",
+        "const c = 'c'",
+        r#"const s = "s""#,
+        r#"const b = bytes("b")"#,
+        "const ints = [1, 2]",
+        "const none: List<Int> = []",
+        r#"const names = ["a"]"#,
+        r#"const pair = (1, "a")"#,
+        r#"const point = Point { x: 1, name: "a" }"#,
+        r"const shapes = [Shape.Dot, .Circle(1.5), .Slab { wide: 1, tall: 2 }]",
+        "print(nothing, yes, n, f, c, s, b, ints, none, names, pair, point, shapes)",
+    ]
+    // How many there are, and for each its name, then its kind and what that holds.
+    let consts = Consts {
+        numbers: [
+            13,
+            9, 0,
+            10, 1, 1,
+            11, 2, 5, 0,
+            12, 3, 0, 1073217536,
+            13, 4, 99,
+            0, 5, 0,
+            14, 6, 0,
+            15, 7, 2, 2, 1, 0, 2, 2, 0,
+            16, 7, 0,
+            17, 7, 1, 5, 1,
+            18, 8, 2, 2, 1, 0, 5, 1,
+            19, 9, 2, 2, 2, 1, 0, 3, 5, 1,
+            20, 7, 3, 10, 4, 0, 10, 5, 1, 3, 0, 1073217536, 10, 6, 1, 9, 2, 7, 2, 1, 0, 8, 2, 2, 0,
+        ],
+        texts: "s a x name Dot Circle Slab wide tall nothing yes n f c b ints none names pair point shapes".split(" "),
+        bytes: [bytes("b")],
+    }
+    assert_eq(made(session(), lines, .Program, consts, all_proved: false), "compiled")
+    assert_eq(made(session(), lines, .Program, NO_CONSTS, all_proved: false), "nothing has no value from the build")
+}
+
+/// The code made for the imports of a world with each kind of type, function and stream.
+let IMPORTS = [
+    r"record All { yes: Bool, tiny: S8, short: S16, int: S32, long: Int, byte: U8, ushort: U16, uint: U32, ulong: U64, single: Float, double: Float, letter: Char, text: Str, raw: Bytes, names: List<Str>, maybe: Option<S32>, outcome: Result<Str, U8>, unit: Result<Nil, Nil>, pair: (U8, Float), shapes: List<Shape>, singles: List<Float>, color: Color, shorts: List<S16>, uints: List<U32>, ulongs: List<U64>, doubles: List<Float>, letters: List<Char> }",
+    r"enum Shape { Dot, Circle(Float), Named(Str), Many(Bytes), Pair((U8, Float)) }",
+    r"enum Color { Red, Green }",
+    r"resource File { handle: U32 }",
+    r"record Host {}",
+    r"fn Host.all(x: All) -> All { __host(0, 0, x) }",
+    r"fn Host.color(c: Color, n: S8) -> Color { __host(1, 0, c, n) }",
+    r"fn Host.open(name: Str) -> File { __host(2, 0, name) }",
+    r"fn File.read(self, n: U32) -> Option<S32> { await __host(3, 0, self, n) }",
+    r"fn File.drop(self) -> Nil { __host(4, 0, self) }",
+    r"fn Host.say(text: Str) -> Nil { __host(5, 0, text) }",
+    r"fn Host.wait(x: All) -> Nil { await __host(6, 0, x) }",
+    r"fn Host.stream(own s: Stream<Bytes, Str>) -> Stream<Bytes, Str> { __host(7, 1, s) }",
+    r"fn Host.both(own x: (File, Stream<Bytes, Str>), f: Float) -> (File, Stream<Bytes, Str>) { __host(8, 1, x, f) }",
+    r"resource Ends__0 { stream: U32, end: U32 }",
+    r"fn Ends__0.drop(self) -> Nil { __host(14, 0, self.stream, self.end) }",
+    r"fn __stream_code0() -> U32 { __host(11, 0) }",
+    r"fn __stream_read0(stream: U32) -> Bytes { await __host(9, 0, stream) }",
+    r"fn __stream_read_end0(end: U32) -> Result<Nil, Str> { await __host(12, 0, end) }",
+    r"fn __stream_write0(stream: U32, part: Bytes) -> U32 { await __host(10, 0, stream, part) }",
+    r"fn __stream_write_end0(end: U32, how: Result<Nil, Str>) -> Nil { await __host(13, 0, end, how) }",
+    r"fn __stream_drop0(stream: U32) -> Nil { __host(15, 0, stream) }",
+    r"fn __stream_drop_end0(end: U32) -> Nil { __host(16, 0, end) }",
+    r"fn __stream_in0(stream: U32, end: U32) -> Stream<Bytes, Str> { __stream_parts0(Ends__0 { stream, end }) }",
+    r"fn __stream_parts0(own from: Ends__0) -> Stream<Bytes, Str> {",
+    "    yield await __stream_read0(from.stream)",
+    r"    if int(__stream_code0()) == 0 { return }",
+    "    (await __stream_read_end0(from.end))?",
+    r"}",
+    r"fn __stream_out0(own from: Stream<Bytes, Str>, stream: U32, end: U32) -> Nil {",
+    "    let _ = await __stream_write0(stream, bytes(0))",
+    r"    for await _ in from {}",
+    "    __stream_drop0(stream)",
+    "    await __stream_write_end0(end, Ok(nil))",
+    "    __stream_drop_end0(end)",
+    r"}",
+]
+
+/// A file of that world.
+let WORLD_FILE = [
+    r"resource Counter { var n: Int, log: Option<File> }",
+    r"fn Counter.new(n: Int) -> Counter { Counter { n, log: None } }",
+    r"fn Counter.add(self, by: U32) -> Int { self.n += int(by); self.n }",
+    r#"let first = "first""#,
+    "var count = 0",
+    "Host.say(first)",
+    r"fn all(x: All) -> All { count += 1; Host.all(Host.all(x)) }",
+    r"fn few(a: U8, b: Float, c: Option<S32>, s: Shape) -> Bool { print(a, b, c, s, Host.color(.Red, s8(1))); true }",
+    r"fn read(f: File, name: Str) -> Result<Str, U8> {",
+    "    let mine = Host.open(name)",
+    "    await Host.wait(Host.all(todo_all()))",
+    r#"    match await mine.read(1) { Some(n) => Ok("{n}"), None => Err(1) }"#,
+    r"}",
+    r#"fn todo_all() -> All { All { yes: true, tiny: s8(1), short: s16(1), int: s32(1), long: 1, byte: 1, ushort: 1, uint: 1, ulong: 1, single: 1.5, double: 1.5, letter: 'a', text: "", raw: bytes(1), names: [], maybe: None, outcome: Ok("a"), unit: Ok(nil), pair: (1, 1.5), shapes: [.Dot], singles: [], color: .Red, shorts: [], uints: [], ulongs: [], doubles: [], letters: [] } }"#,
+    r"fn keep(own f: File) -> Counter { Counter { n: 1, log: Some(f) } }",
+    r"fn give(own c: Counter) { print(c.n) }",
+    r"fn flow(own s: Stream<Bytes, Str>) -> Stream<Bytes, Str> { Host.stream(s) }",
+    r"fn later(x: All) -> All { await yield_now(); x }",
+    r"fn nothing() {}",
+    r"fn both(own x: (File, Stream<Bytes, Str>)) -> (File, Stream<Bytes, Str>) { Host.both(x, 1.5) }",
+]
+
+let TYPES: List<WorldType> = [
+    .Bool, .Signed(u8(8)), .Signed(u8(16)), .Signed(u8(32)), .Signed(u8(64)), .Unsigned(u8(8)), .Unsigned(u8(16)), .Unsigned(u8(32)), .Unsigned(u8(64)), .Float32,
+    .Float64, .Char, .Text, .List(u32(5)), .List(u32(12)), .Option(u32(3)), .Result { ok: Some(u32(12)), err: Some(u32(5)) }, .Result { ok: None, err: None }, .Tuple([5, 10]), .Named(u32(0)),
+    .Named(u32(1)), .List(u32(20)), .List(u32(9)), .Own(u32(2)), .Borrow(u32(2)), .Own(u32(3)), .Borrow(u32(3)), .Stream(u32(0)), .Named(u32(4)), .List(u32(2)),
+    .List(u32(7)), .List(u32(8)), .List(u32(10)), .List(u32(11)), .Tuple([23, 27]), .List(u32(25)), .List(u32(26)),
+]
+
+let ALL_FIELDS = "yes tiny short int long byte ushort uint ulong single double letter text raw names maybe outcome unit pair shapes singles color shorts uints ulongs doubles letters"
+
+fn known_types() -> WorldTypes {
+    // The first ones' types go in order.
+    let fields = ALL_FIELDS.split(" ").iter().enumerate().map(fn(one) { (one.1, u32(match one.0 { 19 => 21, 20 => 22, 21 => 28, n if n > 21 => n + 7, n => n })) }).to_list()
+    WorldTypes {
+        types: list(TYPES),
+        defs: [
+            .Record { name: "All", fields },
+            .Enum { name: "Shape", cases: [("Dot", None), ("Circle", Some(u32(10))), ("Named", Some(u32(12))), ("Many", Some(u32(13))), ("Pair", Some(u32(18)))] },
+            .Resource { name: "File", imported: true },
+            .Resource { name: "Counter", imported: false },
+            .Enum { name: "Color", cases: [("Red", None), ("Green", None)] },
+        ],
+        streams: [Some(u32(12))],
+    }
+}
+
+fn func(name: Str, params: List<Int>, result: Option<Int>, is_async: Bool = false) -> WorldFunc {
+    WorldFunc { name, params: params.iter().map(u32).to_list(), result: result.map(u32), is_async }
+}
+
+fn known_boundary() -> Boundary {
+    let imports = [
+        func("Host.all", [19], Some(19)), func("Host.color", [28, 1], Some(28)), func("Host.open", [12], Some(23)), func("File.read", [24, 7], Some(15), is_async: true),
+        func("File.drop", [23], None), func("Host.say", [12], None), func("Host.wait", [19], None, is_async: true), func("Host.stream", [27], Some(27)), func("Host.both", [34, 9], Some(34)),
+    ]
+    let exports = [
+        func("all", [19], Some(19)), func("few", [5, 9, 15, 20], Some(0)), func("read", [24, 12], Some(16), is_async: true), func("keep", [23], Some(25)), func("give", [25], None),
+        func("flow", [27], Some(27)), func("later", [19], Some(19), is_async: true), func("nothing", [], None), func("both", [34], Some(34)), func("Counter.new", [4], Some(25)), func("Counter.add", [26, 7], Some(4)),
+    ]
+    Boundary {
+        known: known_types(),
+        imports: imports.iter().map(fn(func) { WorldImport { func, module: "test:a/host", name: func.name } }).to_list(),
+        exports: exports.iter().map(fn(func) { WorldExport { func, target: func.name, name: if func.name == "flow" { "flow" } else { "test:a/file#{func.name}" } } }).to_list(),
+        resources: [WorldResource { number: u32(3), module: "[export]test:a/file", name: "counter", destructor: "test:a/file#[dtor]counter" }],
+        streams: [StreamNames { module: "test:a/host", func: "stream", stream: u32(0), future: u32(1) }],
+        console: Some(u32(5)),
+        lifecycle: Some("start"),
+    }
+}
+
+/// A session that has checked the imports too.
+fn world_session() -> Session {
+    let from = session()
+    let waits = [false, false, false, true, false, false, true, false, false, true, true, false, true, true, false, false, false]
+    if let Err(refused) = from.code(IMPORTS.join("\n"), line: u32(1), waits: Some(waits)) {
+        assert_eq(refused.problems.iter().map(fn(one) { "{one.at.line}: {one.message}" }).to_list(), [])
+    }
+    from
+}
+
+test "a file of a world has code for all that crosses" {
+    let from = world_session()
+    assert_eq(compiled(from, WORLD_FILE, .World(known_boundary())), "compiled")
+    assert_eq(compiled(from, ["fn slow() {{ await yield_now() }}", "await slow()"], .World(Boundary { exports: [], ..known_boundary() })), "a module's top-level code cannot suspend")
+}
+
+test "a call of a world's export ends with its result if nothing goes on" {
+    let slow = WorldExport { func: func("slow", [], None, is_async: true), target: "slow", name: "test:a/file#slow" }
+    assert_eq(compiled(session(), ["fn slow() {{ await yield_now() }}"], .World(Boundary { imports: [], exports: [slow], resources: [], streams: [], console: None, ..known_boundary() })), "compiled")
+}
+
+test "a file of a world that starts tasks has code to stop them where they wait" {
+    let file = WORLD_FILE + [
+        r"fn reads(own f: File) -> Int { match await f.read(2) { Some(n) => int(n), None => 0 } }",
+        r"fn begins(name: Str) -> Int {",
+        "    let task = start reads(Host.open(name))",
+        "    await task.result()",
+        r"}",
+    ]
+    let known = known_boundary()
+    let begins = WorldExport { func: func("begins", [12], Some(4), is_async: true), target: "begins", name: "test:a/file#begins" }
+    assert_eq(compiled(world_session(), file, .World(Boundary { exports: known.exports + [begins], ..known })), "compiled")
+}
+
+test "tests have code" {
+    let absent = WorldAbsent { params: [u32(12)], result: None, message: "no host" }
+    let file = [
+        "let one = 1",
+        "let (a, b) = (one, 2)",
+        r#"Host.say("left out")"#,
+        r#"test "first" { assert_eq(one, 1) }"#,
+        "let host = Host.color(.Red, 1)",
+        r#"test "second" { await yield_now(); print(a, b, host) }"#,
+    ]
+    let known = known_types()
+    let imports = [absent].repeat(17)
+    assert_eq(compiled(world_session(), file, .Tests { places: [u32(5), u32(3)], known, imports, marked: false }), "compiled")
+    assert_eq(compiled(session(), ["test \"only\" {{ assert(1 < 2, \"less\") }}"], .Tests { places: [u32(0)], known, imports: [], marked: false }), "compiled")
+}
+
+/// A program that makes a secret of each kind, works with it and reveals it.
+let SECRETS = [
+    r"record Pair { left: Secret<U32>, right: (Secret<Bool>, Secret<Int>) }",
+    r"fn sums(a: Secret<U32>, b: Secret<U32>) -> Secret<U32> symmetric(a, b) { a.wrapping_add(b) & a | b ^ a << 1 }",
+    r"fn tests<T>(x: T) -> Str { str(x) }",
+    r"fn words(a: Secret<U64>, b: Secret<U64>) -> Bool symmetric(a, b) { (a.less_than(b) | a.equals(b)).reveal() }",
+    r"fn ints(a: Secret<Int>, b: Secret<Int>) -> Bool symmetric(a, b) { (a.less_than(b) & a.equals(b) ^ secret(true)).reveal() }",
+    r"let key = secret(bytes([1, 2, 3]))",
+    r"let some = secret(u32(5))",
+    r"let is_one = some.equals(5)",
+    r"var many = [secret(u8(1)), secret(2)]",
+    r"many[0] = key[1]",
+    r"for one in key { print(one.low_u8().reveal()) }",
+    r"let first = Pair { left: some, right: (is_one, secret(1)) }",
+    r"let picked = is_one.pick(yes: first, no: Pair { left: secret(1), right: (secret(false), secret(2)) })",
+    r"print(sums(some, picked.left).reveal(), picked, tests(key), is_one.equals(false).reveal(), (key + key).reveal(), many)",
+    r"print(words(secret(1), secret(2)), ints(secret(1), secret(2)), secret(300).low_u16().reveal(), secret(300).low_u32().reveal(), some.less_than(3).reveal())",
+]
+
+test "secrets have code, marked or not" {
+    assert_eq(compiled(session(), SECRETS, .Program), "compiled")
+    let known = known_types()
+    let file = SECRETS + [r#"test "only" { assert(secret(key.reveal()).len() == 3, "the same") }"#]
+    for marked in [false, true] {
+        assert_eq(compiled(session(), file, .Tests { places: [u32(file.len() - 1)], known, imports: [], marked }), "compiled")
+    }
+}

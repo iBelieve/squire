@@ -1,0 +1,593 @@
+// The functions that a file's world has it import and export, as code around the file's own.
+//
+// Each import is a function that takes and gives values of Squire's, which the code made for
+// a world's imports calls as `__host(i, ...)`: it copies the arguments to core values and
+// linear memory, calls the import, and copies the result back. An async import is called
+// with the component model's async ABI: if the call is not done at once, the task that made
+// it suspends and the others run, so only they wait whose call it is.
+//
+// Each export has the core signature that the component model lifts, and the name that
+// `wit-component` expects: it copies its arguments into values, runs the file's top-level
+// code the first time, calls the file's function, and copies the result out. What that took
+// is free once the function after it (`cabi_post_`) runs. An async export whose function can
+// suspend is one of the component model's async functions instead: while its tasks wait, the
+// component takes other calls, each with tasks of its own.
+//
+// Nothing stays in linear memory: what code puts there for a call is a region, free when the
+// call is over, and what the host puts there is free as it is lifted (rt/fmt.rs).
+use @/abi/{Abi, Core, MOST_ASYNC_PARAMS, MOST_PARAMS, core_vals}
+use @/compiler/Compiler
+use @/gen/Gen
+use @/handles/Glue
+use @/ops/{ELSE, I32_EQ, I32_EQZ, I32_NE, Op, REF_IS_NULL, RETURN, Val, function_code}
+use @/sites/REWINDING
+use @/structs/EXTEND_U
+use @/tasks/{F, MEMORY}
+use @/types/Ty
+
+/// A function that crosses: what messages call it, and what it takes and gives.
+pub record Crosses { name: Str, params: List<Abi>, result: Option<Abi>, is_async: Bool }
+
+/// The state of an async call that is done, as its status says.
+let RETURNED = 2
+
+/// Where rt.wat's `$call` keeps an export's arguments, and whether its result is given.
+let CALL_ARGS = 7
+let CALL_DONE = 8
+
+/// A function of the component model's, which the module imports.
+pub fn Compiler.model_function(self, module: Str, name: Str, params: List<Val>, results: List<Val>) -> Int {
+    let index = self.m.add_func(self.m.plain_func_type(params, results))
+    self.m.import(index, module, name)
+    index
+}
+
+/// The core signature of an import. A result in memory goes where its last parameter points;
+/// an async one's always does, and the call gives its status.
+pub fn Glue.lowered(self, func: Crosses) -> (List<Val>, List<Val>) {
+    let most = if func.is_async { MOST_ASYNC_PARAMS } else { MOST_PARAMS }
+    let params = core_vals(self.abis.flat_params(func.params, most).unwrap_or([Core.I32]))
+    if func.is_async {
+        return (if func.result is Some(_) { params + [Val.I32] } else { params }, [.I32])
+    }
+    match self.abis.flat_result(func.result) {
+        Some(results) => (params, core_vals(results)),
+        None => (params + [Val.I32], []),
+    }
+}
+
+fn Glue.ret(self, func: Crosses) -> Ty { match func.result { Some(ty) => self.abis.squire(ty), None => .Nil } }
+
+/// What a function that takes and gives values of Squire's has as its type.
+pub fn Compiler.squire_type(self, glue: Glue, func: Crosses) -> Int {
+    let params = func.params.iter().map(fn(ty) { self.shapes.val(glue.abis.squire(ty)) }).to_list()
+    self.m.func_type(params: params, results: [self.shapes.val(glue.ret(func))])
+}
+
+/// Room in the open region for a value of this size: a local with its address.
+pub fn Gen.room(self, size: Int) -> Int {
+    let ptr = self.local(.I32)
+    self.emit(.I32(size))
+    self.run("alloc")
+    self.emit(.LocalSet(ptr))
+    ptr
+}
+
+/// Open a region: a local for `end_region`.
+pub fn Gen.open_region(self) -> Int {
+    let region = self.local(.I32)
+    self.run("region")
+    self.emit(.LocalSet(region))
+    region
+}
+
+/// Run `code`, and if it fails, fail with the name of the function `name` too: what it does
+/// is with an argument or a result that does not fit its WIT type.
+fn Gen.naming(self, name: Str, code: sync fn() -> Result<Nil, Str>) -> Result<Nil, Str> {
+    self.caught(code, fn() {
+        self.after_text("{name}: ")
+        self.run("fail")
+    })
+}
+
+/// Lower the function's parameters: slots with what to call the import with.
+fn Gen.lower_args(self, glue: Glue, func: Crosses) -> Result<List<(Int, Core)>, Str> {
+    let abis = glue.abis
+    let Some(flat) = abis.flat_params(func.params, if func.is_async { MOST_ASYNC_PARAMS } else { MOST_PARAMS }) else {
+        let ptr = self.room(abis.layout_all(func.params).0)
+        for (i, (ty, at)) in abis.places(func.params).iter().enumerate() {
+            self.to_memory(glue, ty, value: i, ptr, offset: at)?
+        }
+        let slot = self.local(.I64)
+        self.emit_all([.LocalGet(ptr), EXTEND_U, .LocalSet(slot)])
+        return Ok([(slot, Core.I32)])
+    }
+    let slots = flat.iter().map(fn(core) { (self.local(.I64), core) }).to_list()
+    var at = 0
+    for (i, ty) in func.params.iter().enumerate() {
+        let end = at + abis.flat(ty).len()
+        self.lower(glue, ty, value: i, slots.slice(start: at, end: end).iter().map(fn(slot) { slot.0 }).to_list())?
+        at = end
+    }
+    Ok(slots)
+}
+
+/// Push what an import is called with: the slots of its arguments, and where its result goes
+/// if that is in memory.
+fn Gen.push_args(self, args: List<(Int, Core)>, out: Option<Int>) {
+    for (slot, core) in args {
+        self.emit(.LocalGet(slot))
+        self.from_slot(core)
+    }
+    if let Some(ptr) = out {
+        self.emit(.LocalGet(ptr))
+    }
+}
+
+/// The code of the function `index`, which calls the import `import`.
+pub fn Compiler.define_import(self, glue: Glue, func: Crosses, import: Int, index: Int) -> Result<Nil, Str> {
+    let gen = self.plain_gen("import.{func.name}", func.params.iter().map(fn(ty) { self.shapes.val(glue.abis.squire(ty)) }).to_list())
+    let value = gen.local(gen.val(glue.ret(func)))
+    let region = gen.local(.I32)
+    if func.is_async {
+        gen.call_async(glue, func, import, value, region)?
+    } else {
+        gen.call_sync(glue, func, import, value, region)?
+    }
+    gen.emit(.LocalGet(region))
+    gen.run("region_free")
+    gen.emit(.LocalGet(value))
+    gen.define(index)
+}
+
+/// End the region in the local `region`, which then holds what there is to free.
+fn Gen.end_region(self, region: Int) {
+    self.emit(.LocalGet(region))
+    self.run("region_end")
+    self.emit(.LocalSet(region))
+}
+
+/// Call the import, setting the local `value` to its result, and `region` to what the call
+/// used of linear memory.
+fn Gen.call_sync(self, glue: Glue, func: Crosses, import: Int, value: Int, region: Int) -> Result<Nil, Str> {
+    let abis = glue.abis
+    self.run("region")
+    self.emit(.LocalSet(region))
+    self.naming(func.name, fn() {
+        let args = self.lower_args(glue, func)?
+        let flat = abis.flat_result(func.result)
+        let out = match func.result { Some(ty) if flat is None => Some(self.room(abis.layout(ty).0)), _ => None }
+        self.push_args(args, out)
+        self.emit(.Call(import))
+        match (func.result, out, flat) {
+            (Some(ty), Some(ptr), _) => self.from_memory(glue, ty, ptr, offset: 0)?,
+            (Some(ty), _, Some(cores)) => {
+                let slot = self.local(.I64)
+                self.to_slot(cores[0])
+                self.emit(.LocalSet(slot))
+                self.lift(glue, ty, [slot])?
+            }
+            _ => self.emit(.I32(0)),
+        }
+        self.emit(.LocalSet(value))
+        Ok(nil)
+    })?
+    self.end_region(region)
+    Ok(nil)
+}
+
+/// The same for an async import: if the call is not done at once, the running task suspends
+/// here, and the function runs again as the task resumes, the call done.
+fn Gen.call_async(self, glue: Glue, func: Crosses, import: Int, value: Int, region: Int) -> Result<Nil, Str> {
+    let m = self.c.m
+    let size = func.result.map(fn(ty) { glue.abis.layout(ty).0 })
+    self.emit_all([.GlobalGet(m.rt_global("mode")), .I32(REWINDING), I32_EQ])
+    let _ = self.open(.If(None))
+    self.run("resumed")
+    self.emit_all([.GlobalGet(m.rt_global("current")), .Get { ty: m.rt_type("task"), field: MEMORY }, .LocalSet(region)])
+    if self.c.defs.starts {
+        self.emit(.GlobalGet(m.rt_global("mode")))
+        let _ = self.open(.If(None))
+        self.leave_call(glue, func)?
+        self.emit_all([.LocalGet(value), RETURN])
+        self.close()
+    }
+    self.emit(ELSE)
+    self.run("region")
+    self.emit(.LocalSet(region))
+    let status = self.local(.I32)
+    self.naming(func.name, fn() {
+        let args = self.lower_args(glue, func)?
+        // The region's last buffer, which names it: as the task resumes, the result is there.
+        let out = size.map(fn(n) { self.room(n) })
+        self.end_region(region)
+        self.push_args(args, out)
+        self.emit_all([.Call(import), .LocalSet(status)])
+        Ok(nil)
+    })?
+    self.emit_all([.LocalGet(status), .I32(RETURNED), I32_NE])
+    self.when(fn() {
+        self.emit_all([.LocalGet(status), .LocalGet(region)])
+        self.run("wait_host")
+        self.emit_all([.LocalGet(value), RETURN])
+    })
+    self.close()
+    let Some(ty) = func.result else { return Ok(nil) }
+    self.naming(func.name, fn() {
+        self.from_memory(glue, ty, ptr: region, offset: 0)?
+        self.emit(.LocalSet(value))
+        Ok(nil)
+    })
+}
+
+/// In the code of the async import `func`, the task that called it is to stop: the call goes on
+/// with what it was lent, and once it is done, its result drops.
+fn Gen.leave_call(self, glue: Glue, func: Crosses) -> Result<Nil, Str> {
+    let c = self.c
+    let is_affine = fn(ty: Ty) { c.checker.is_affine(ty) }
+    let lent = func.params.iter().enumerate().filter(fn(param) { param.1 is .Borrow(_) }).map(fn(param) { (param.0, glue.abis.squire(param.1)) }).filter(fn(param) { is_affine(param.1) }).to_list()
+    let kept = c.shapes.frame_type(lent.iter().map(fn(param) { self.val(param.1) }).to_list())
+    let task = c.m.rt_type("task")
+    let run = c.m.add_func(c.m.rt_type("task_fn"))
+    c.m.declare(run)
+    let gen = c.plain_gen("{func.name}.left", [.Ref(task)])
+    gen.emit_all([.I32(0), .GlobalSet(c.m.rt_global("mode"))])
+    gen.get_field(local: 0, ty: task, field: MEMORY)
+    let region = gen.stash(.I32)
+    var owned: List<(Int, Ty)> = []
+    if let Some(ty) = func.result {
+        let given = glue.abis.squire(ty)
+        if is_affine(given) {
+            let result = gen.local(gen.val(given))
+            gen.from_memory(glue, ty, ptr: region, offset: 0)?
+            gen.emit(.LocalSet(result))
+            owned.push((result, given))
+        }
+    }
+    gen.free_region(region)
+    gen.run("spawned_done")
+    let used = lent.iter().enumerate().map(fn(one) {
+        let (field, (_, ty)) = one
+        let local = gen.local(gen.val(ty))
+        gen.get_field(local: 0, ty: task, field: F)
+        gen.emit_all([.Cast(kept), .Get { ty: kept, field }, .LocalSet(local)])
+        (local, ty)
+    }).to_list()
+    gen.end_lends(used)?
+    gen.drop_all(owned)?
+    gen.define(run)?
+    for (local, ty) in lent {
+        self.emit_all([.LocalGet(local), .Call(c.in_use(ty, ends: false)?)])
+    }
+    for (local, _) in lent {
+        self.emit(.LocalGet(local))
+    }
+    self.emit_all([.New(kept), .RefFunc(run)])
+    self.run("leave_call")
+    Ok(nil)
+}
+
+// Exports.
+
+/// An export being made: the function's number, its code so far, and the locals with its
+/// arguments.
+record Begun { index: Int, gen: Gen, args: List<Int> }
+
+/// Lift the export's arguments, and then run the file's top-level code (`start`).
+fn Compiler.begin_export(self, glue: Glue, func: Crosses, results: List<Core>, start: Int) -> Result<Begun, Str> {
+    let abis = glue.abis
+    let flat = abis.flat_params(func.params, MOST_PARAMS)
+    let params = flat.unwrap_or([Core.I32])
+    let index = self.m.add_func(self.m.plain_func_type(params: core_vals(params), results: core_vals(results)))
+    let gen = self.plain_gen("export.{func.name}", core_vals(params))
+    let args = func.params.iter().map(fn(ty) { gen.local(gen.val(abis.squire(ty))) }).to_list()
+    if flat is None {
+        for (i, (ty, at)) in abis.places(func.params).iter().enumerate() {
+            gen.from_memory(glue, ty, ptr: 0, offset: at)?
+            gen.emit(.LocalSet(args[i]))
+        }
+        gen.emit_all([.LocalGet(0), .I32(abis.layout_all(func.params).0)])
+        gen.run("free")
+    } else {
+        var slots: List<Int> = []
+        for (i, core) in params.iter().enumerate() {
+            slots.push(gen.local(.I64))
+            gen.emit(.LocalGet(i))
+            gen.to_slot(core)
+            gen.emit(.LocalSet(slots[i]))
+        }
+        var at = 0
+        for (i, ty) in func.params.iter().enumerate() {
+            let end = at + abis.flat(ty).len()
+            gen.lift(glue, ty, slots.slice(start: at, end: end))?
+            gen.emit(.LocalSet(args[i]))
+            at = end
+        }
+    }
+    gen.emit(.Call(start))
+    Ok(Begun { index, gen, args })
+}
+
+/// The parameters that are resources of the world's, lent to the function.
+fn Glue.lent(self, func: Crosses) -> List<Int> { func.params.iter().enumerate().filter(fn(param) { self.abis.is_lent_import(param.1) }).map(fn(param) { param.0 }).to_list() }
+
+/// Export the function `target` as `name`, if it cannot suspend, and what frees its result.
+pub fn Compiler.export(self, glue: Glue, func: Crosses, name: Str, target: Int, start: Int) -> Result<Nil, Str> {
+    let abis = glue.abis
+    let flat = abis.flat_result(func.result)
+    let results = flat.unwrap_or([Core.I32])
+    let Begun { index, gen, args } = self.begin_export(glue, func, results, start)?
+    let value = gen.local(gen.val(glue.ret(func)))
+    gen.reported("{func.name}: error: ", fn() {
+        for arg in args {
+            gen.emit(.LocalGet(arg))
+        }
+        gen.emit_all([.Call(target), .LocalSet(value)])
+        // The handles of what was lent to it drop, the last first.
+        for i in glue.lent(func).rev() {
+            let drops = self.drop(abis.squire(func.params[i]))?
+            gen.emit_all([.LocalGet(args[i]), .Call(drops)])
+        }
+        gen.settle_retired()
+        Ok(nil)
+    })?
+    if let Some(ty) = func.result {
+        let out = gen.local(results[0].val())
+        gen.reported("{func.name}: its result: ", fn() {
+            if flat is None {
+                let region = gen.open_region()
+                let ptr = gen.room(abis.layout(ty).0)
+                gen.emit_all([.LocalGet(ptr), .LocalSet(out)])
+                gen.to_memory(glue, ty, value, ptr, offset: 0)?
+                gen.return_region(region)
+            } else {
+                let slot = gen.local(.I64)
+                gen.lower(glue, ty, value, [slot])?
+                gen.emit(.LocalGet(slot))
+                gen.from_slot(results[0])
+                gen.emit(.LocalSet(out))
+            }
+            Ok(nil)
+        })?
+        gen.emit(.LocalGet(out))
+    }
+    gen.tell(glue)
+    gen.define(index)?
+    self.m.export_func(name, index)
+    self.after_export(name, self.m.add_func(self.m.plain_func_type(params: core_vals(results), results: [])), core_vals(results))
+}
+
+/// End the region of an export's result: the function after it frees that.
+fn Gen.return_region(self, region: Int) {
+    self.emit(.LocalGet(region))
+    self.run("region_end")
+    self.emit(.GlobalSet(self.c.m.rt_global("returned")))
+}
+
+/// The function `index`, which the component model calls once it has the export's result.
+fn Compiler.after_export(self, name: Str, index: Int, params: List<Val>) -> Result<Nil, Str> {
+    let gen = self.plain_gen("export.{name}.post", params)
+    gen.run("post_return")
+    gen.define(index)?
+    self.m.export_func("cabi_post_{name}", index)
+    Ok(nil)
+}
+
+/// An export's function run as tasks: what a call runs, and the globals with the arguments
+/// and the result. Every call uses them, but only at once: as it starts, and as it is done.
+record AsTask { run: Int, args: List<Int>, result: Int }
+
+fn Compiler.as_task(self, glue: Glue, func: Crosses, target: Int) -> AsTask {
+    let params = func.params.iter().map(fn(ty) { self.shapes.val(glue.abis.squire(ty)) }).to_list()
+    let ret = self.shapes.val(glue.ret(func))
+    let args = params.iter().enumerate().map(fn(param) { self.variable(param.1, "{func.name}.arg.{param.0}") }).to_list()
+    let result = self.variable(ret, "{func.name}.result")
+    let run = self.m.add_func(self.m.rt_type("main_fn"))
+    self.m.name_func(run, "{func.name}.task")
+    // Resuming, the arguments are the function's to restore: these go in again, unused.
+    self.m.define_func(run, function_code([], args.iter().map(fn(arg) { Op.GlobalGet(arg) }).to_list() + [.Call(target), .GlobalSet(result)]))
+    self.m.declare(run)
+    AsTask { run, args, result }
+}
+
+/// Export the function `target`, which can suspend. The component model starts a call with one
+/// function, and calls another back each time that what the call waits for happened: both run
+/// the call's tasks as far as they go, and return what it waits for next. Other calls run
+/// meanwhile. The result goes to an import of its own.
+pub fn Compiler.export_tasks(self, glue: Glue, func: Crosses, name: Str, target: Int, start: Int) -> Result<Nil, Str> {
+    let task = self.as_task(glue, func, target)
+    let parts = name.split("#")
+    let (module, method) = if parts.len() == 2 { (parts[0], parts[1]) } else { ("$root", name) }
+    let given = glue.abis.flat_params(match func.result { Some(ty) => [ty], None => [] }, MOST_PARAMS).unwrap_or([Core.I32])
+    let returned = self.model_function(module: "[export]{module}", name: "[task-return]{method}", params: core_vals(given), results: [])
+    let ended = self.end_tasks(glue, func, task, returned)?
+    let failed = "{func.name}: error: "
+
+    let Begun { index, gen, args } = self.begin_export(glue, func, [.I32], start)?
+    let next = gen.local(.I32)
+    gen.reported(failed, fn() {
+        for (i, global) in task.args.iter().enumerate() {
+            gen.emit_all([.LocalGet(args[i]), .GlobalSet(global)])
+        }
+        gen.emit(.RefFunc(task.run))
+        let lent = glue.lent(func)
+        for i in lent {
+            gen.emit(.LocalGet(args[i]))
+        }
+        gen.emit(.ArrayOf { ty: self.m.rt_type("frames"), count: lent.len() })
+        gen.run("open_call")
+        gen.emit(.LocalSet(next))
+        Ok(nil)
+    })?
+    gen.emit_all([.LocalGet(next), .Call(ended), .LocalTee(next), .Call(self.m.rt("tell")), .LocalGet(next)])
+    gen.define(index)?
+    self.m.export_func("[async-lift]{name}", index)
+
+    // An event, and what it is about.
+    let event = [Val.I32].repeat(3)
+    let callback = self.m.add_func(self.m.plain_func_type(params: event, results: [.I32]))
+    let resumes = self.plain_gen("export.{func.name}.callback", event)
+    let then = resumes.local(.I32)
+    resumes.reported(failed, fn() {
+        resumes.emit_all([.LocalGet(0), .LocalGet(1), .LocalGet(2)])
+        resumes.run("resume")
+        resumes.emit(.LocalSet(then))
+        Ok(nil)
+    })?
+    resumes.emit_all([.LocalGet(then), .Call(ended), .LocalTee(then), .Call(self.m.rt("tell")), .LocalGet(then)])
+    resumes.define(callback)?
+    self.m.export_func("[callback][async-lift]{name}", callback)
+    Ok(nil)
+}
+
+/// Drop what was lent to the call of the export `func`.
+fn Gen.drop_lent(self, glue: Glue, func: Crosses) -> Result<Nil, Str> {
+    for (place, i) in glue.lent(func).iter().enumerate().to_list().rev() {
+        let ty = glue.abis.squire(func.params[i])
+        let drops = self.c.drop(ty)?
+        self.emit_all([.GlobalGet(self.c.m.rt_global("call")), .Get { ty: self.c.m.rt_type("call"), field: CALL_ARGS }, .I32(place), .Array { code: 0x0b, ty: self.c.m.rt_type("frames") }])
+        if let .Ref(held) = self.val(ty) {
+            self.emit(.Cast(held))
+        }
+        self.emit(.Call(drops))
+    }
+    Ok(nil)
+}
+
+/// The function that ends a call of the export, given what to wait for next: if that is
+/// nothing, its result goes to `returned`. It gives what it is given.
+fn Compiler.end_tasks(self, glue: Glue, func: Crosses, task: AsTask, returned: Int) -> Result<Int, Str> {
+    let m = self.m
+    let index = m.add_func(m.func_type(params: [.I32], results: [.I32]))
+    let gen = self.plain_gen("export.{func.name}.end", [.I32])
+    let failed = "{func.name}: error: "
+    gen.emit(.LocalGet(0))
+    gen.when(fn() { gen.emit_all([.LocalGet(0), RETURN]) })
+    // The call ends once its result is given, the streams that it gave away are written, and the
+    // tasks that it started are done.
+    let goes_on = glue.streams.len() > 0 || self.defs.starts
+    let close = fn() {
+        gen.run("close_call")
+        gen.settle_retired()
+    }
+    if goes_on {
+        gen.emit_all([.GlobalGet(m.rt_global("call")), .Get { ty: m.rt_type("call"), field: CALL_DONE }])
+        let _ = gen.open(.If(None))
+        gen.reported(failed, fn() {
+            close()
+            Ok(nil)
+        })?
+        gen.emit_all([.I32(0), RETURN])
+        gen.close()
+    }
+    let value = gen.local(gen.val(glue.ret(func)))
+    gen.emit_all([.GlobalGet(task.result), .LocalSet(value)])
+    gen.reported(failed, fn() {
+        // What was lent to it drops, and then what globals held.
+        gen.drop_lent(glue, func)?
+        if goes_on { gen.settle_retired() } else { close() }
+        Ok(nil)
+    })?
+    let region = gen.open_region()
+    if let Some(ty) = func.result {
+        gen.give_back(glue, func.name, ty, value)?
+    }
+    // It copies the result, whose memory is free after.
+    gen.emit_all([.Call(returned), .LocalGet(region)])
+    gen.run("region_end")
+    gen.run("region_free")
+    if goes_on {
+        let next = gen.local(.I32)
+        gen.reported(failed, fn() {
+            gen.run("go_on_spawned")
+            gen.emit_all([.LocalTee(next), I32_EQZ])
+            gen.when(close)
+            Ok(nil)
+        })?
+        gen.emit(.LocalGet(next))
+    } else {
+        gen.emit(.I32(0))
+    }
+    gen.define(index)?
+    Ok(index)
+}
+
+/// Push what the result in the local `value` is given back as: its flat values, or where it is
+/// in memory.
+fn Gen.give_back(self, glue: Glue, name: Str, ty: Abi, value: Int) -> Result<Nil, Str> {
+    let flat = glue.abis.flat_params([ty], MOST_PARAMS)
+    let slots = flat.unwrap_or([Core.I32]).iter().map(fn(core) { (self.local(.I64), core) }).to_list()
+    self.reported("{name}: its result: ", fn() {
+        if flat is Some(_) {
+            return self.lower(glue, ty, value, slots.iter().map(fn(slot) { slot.0 }).to_list())
+        }
+        let ptr = self.room(glue.abis.layout(ty).0)
+        self.to_memory(glue, ty, value, ptr, offset: 0)?
+        self.emit_all([.LocalGet(ptr), EXTEND_U, .LocalSet(slots[0].0)])
+        Ok(nil)
+    })?
+    self.push_args(slots, None)
+    Ok(nil)
+}
+
+// The file's top-level code.
+
+/// The function that runs the file's top-level code (`main`) the first time that it is called,
+/// and gives the message it fails with, or null. The kernel has it run as the instance starts.
+/// The other one, which each export calls first in case nothing did, prints that and traps.
+pub fn Compiler.starts(self, main: Int) -> Result<(Int, Int), Str> {
+    let started = self.variable(.I32, "started")
+    let string = self.m.rt_type("bytes")
+    let first = self.m.add_func(self.m.func_type(params: [], results: [.Ref(string)]))
+    let gen = self.plain_gen("start", [])
+    gen.emit(.GlobalGet(started))
+    gen.when(fn() { gen.emit_all([.Null(string), RETURN]) })
+    gen.emit_all([.I32(1), .GlobalSet(started)])
+    let _ = gen.open(.Block(Some(.Ref(string))))
+    let _ = gen.open(.Try { tag: self.m.rt_tag("fail"), label: 0 })
+    gen.emit(.Call(main))
+    gen.settle_retired()
+    gen.close()
+    gen.emit_all([.Null(string), RETURN])
+    gen.close()
+    gen.define(first)?
+
+    let each = self.m.add_func(self.m.func_type(params: [], results: []))
+    let checks = self.plain_gen("started", [])
+    let message = checks.local(.Ref(string))
+    checks.emit_all([.Call(first), .LocalTee(message), REF_IS_NULL])
+    checks.when(fn() { checks.emit(RETURN) })
+    checks.emit_all([.LocalGet(message), NOT_NULL])
+    checks.report("error: ")
+    checks.define(each)?
+    Ok((first, each))
+}
+
+/// `ref.as_non_null`.
+let NOT_NULL = Op.Plain(0xd4)
+
+/// Export `first` (see `starts`) as the `start` of the lifecycle, `result<_, string>`: the
+/// error is what the top-level code failed with.
+pub fn Compiler.export_start(self, glue: Glue, name: Str, first: Int) -> Result<Nil, Str> {
+    let string = Val.Ref(self.m.rt_type("bytes"))
+    let index = self.m.add_func(self.m.plain_func_type(params: [], results: [.I32]))
+    let after = self.m.add_func(self.m.plain_func_type(params: [.I32], results: []))
+    let gen = self.plain_gen("export.start", [])
+    let message = gen.local(string)
+    let text = gen.local(string)
+    gen.emit_all([.Call(first), .LocalSet(message)])
+    // The result's room: which case it is, then the error's string.
+    let region = gen.open_region()
+    let out = gen.room(12)
+    let case = Op.Memory { code: 0x3a, align: 0, offset: 0 }
+    gen.emit_all([.LocalGet(message), REF_IS_NULL])
+    let _ = gen.open(.If(None))
+    gen.emit_all([.LocalGet(out), .I32(0), case, ELSE, .LocalGet(out), .I32(1), case, .LocalGet(message), NOT_NULL, .LocalSet(text)])
+    gen.to_memory(glue, .Text, value: text, ptr: out, offset: 4)?
+    gen.close()
+    gen.return_region(region)
+    gen.emit(.LocalGet(out))
+    gen.define(index)?
+    self.m.export_func(name, index)
+    self.after_export(name, after, [.I32])
+}

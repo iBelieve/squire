@@ -396,21 +396,20 @@ fn runs_at_once(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
     Ok(.List(given))
 }
 
-/// The prelude's Stream is made of these: they take its writer.
-fn of_writer(checker: Checker, args: List<Ty>) -> Result<Nil, Str> {
+/// The one argument, `what`, of a function that only the prelude's `user` calls.
+fn of_prelude(checker: Checker, args: List<Ty>, user: Str, expected: Ty, what: Str) -> Result<Nil, Str> {
     if !checker.in_prelude {
-        return Err("only the prelude's Stream uses this")
+        return Err("only the prelude's {user} this")
     }
     arity(args, 1)?
-    checker.want(found: args[0], expected: .Writer, "the writer")
+    checker.want(found: args[0], expected, what)
 }
 
+/// The prelude's Stream is made of these: they take its writer.
+fn of_writer(checker: Checker, args: List<Ty>) -> Result<Nil, Str> { of_prelude(checker, args, user: "Stream uses", expected: .Writer, what: "the writer") }
+
 fn looks(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
-    if !checker.in_prelude {
-        return Err("only the prelude's until and Lock use this")
-    }
-    arity(args, 1)?
-    checker.want(found: args[0], expected: .Bool, "whether it looks for the first time")?
+    of_prelude(checker, args, user: "until and Lock use", expected: .Bool, what: "whether it looks for the first time")?
     checker.reaches(Eff.Suspends, "until")
     Ok(.Nil)
 }
@@ -437,13 +436,7 @@ fn writer_stops(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
 }
 
 /// The prelude's Task is made of these: they take what `start` started.
-fn of_started(checker: Checker, args: List<Ty>) -> Result<Nil, Str> {
-    if !checker.in_prelude {
-        return Err("only the prelude's Task uses this")
-    }
-    arity(args, 1)?
-    checker.want(found: args[0], expected: .Started, "the task")
-}
+fn of_started(checker: Checker, args: List<Ty>) -> Result<Nil, Str> { of_prelude(checker, args, user: "Task uses", expected: .Started, what: "the task") }
 
 fn task_done(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
     of_started(checker, args)?
@@ -461,11 +454,7 @@ fn task_ends(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
 }
 
 fn finishes(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
-    if !checker.in_prelude {
-        return Err("only the prelude's Lock uses this")
-    }
-    arity(args, 1)?
-    checker.want(found: args[0], expected: .Bool, "whether that starts")?
+    of_prelude(checker, args, user: "Lock uses", expected: .Bool, what: "whether that starts")?
     Ok(.Bool)
 }
 

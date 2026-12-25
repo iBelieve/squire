@@ -7,9 +7,9 @@ pub enum Node {
     Expr(Expr),
 }
 
-fn exprs(all: List<Expr>) -> List<Node> { all.iter().map(fn(e) { Node.Expr(e) }).to_list() }
+pub fn exprs(all: List<Expr>) -> List<Node> { all.iter().map(fn(e) { Node.Expr(e) }).to_list() }
 
-fn stmts(all: List<Stmt>) -> List<Node> { all.iter().map(fn(s) { Node.Stmt(s) }).to_list() }
+pub fn stmts(all: List<Stmt>) -> List<Node> { all.iter().map(fn(s) { Node.Stmt(s) }).to_list() }
 
 fn optional(expr: Option<Expr>) -> List<Node> { match expr { Some(e) => [.Expr(e)], None => [] } }
 
@@ -19,7 +19,7 @@ pub fn Node.parts(self, into_functions: Bool) -> List<Node> {
         .Stmt(stmt) => stmt_parts(stmt.kind, into_functions),
         .Expr(expr) => match unrolled(expr) {
             Some(longer) => [.Expr(longer)],
-            None => expr_parts(expr.kind, into_functions),
+            None => expr.kind.parts(into_functions),
         },
     }
 }
@@ -41,8 +41,9 @@ fn stmt_parts(kind: StmtKind, into_functions: Bool) -> List<Node> {
     }
 }
 
-fn expr_parts(kind: ExprKind, into_functions: Bool) -> List<Node> {
-    match kind {
+/// What is directly in such an expression: for a function, its code if `into_functions`.
+pub fn ExprKind.parts(self, into_functions: Bool) -> List<Node> {
+    match self {
         .Fn(def) if into_functions => stmts(def.body),
         .List(items) | .Tuple(items) => exprs(items),
         .Not(e) | .Negative(e) | .Await(e) | .Start(e) | .Field { base: e, .. } | .Try(e) => exprs([e]),
@@ -73,7 +74,7 @@ fn code_in(pieces: List<Part>) -> List<Node> {
     code
 }
 
-fn in_arms(arms: List<Arm>) -> List<Node> {
+pub fn in_arms(arms: List<Arm>) -> List<Node> {
     var all: List<Node> = []
     for arm in arms {
         if let Some(guard) = arm.guard {
@@ -103,6 +104,17 @@ fn any_of(nodes: List<Node>, into_functions: Bool, fits: fn(Node) -> Bool) -> Bo
         }
     }
     false
+}
+
+/// Whether the variable `name` is used or assigned in `nodes`, or in what those hold.
+pub fn uses_name(nodes: List<Node>, name: Str) -> Bool {
+    any_of(nodes, into_functions: true, fn(node) {
+        match node {
+            .Expr(expr) => expr.variable() == Some(name),
+            .Stmt(Stmt { kind: .Assign { target, .. }, .. }) => target.variable() == Some(name),
+            _ => false,
+        }
+    })
 }
 
 /// Whether the code yields: has a `yield` of its own, not one in a function in it.

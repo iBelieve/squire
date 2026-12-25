@@ -1,0 +1,365 @@
+// WebAssembly instructions, as the code generator makes them: a function's are a list of
+// `Op`s, which it can look at again and change until they are written as bytes.
+use @/module/Code
+
+/// The type of a value on the stack, in a local, a global or a struct's field.
+pub enum Val {
+    I32,
+    I64,
+    F32,
+    F64,
+    V128,
+    /// A reference to a value of any type, or null.
+    Any,
+    /// A reference to a value of the type with this number, or null.
+    Ref(Int),
+    /// A reference to one that is never null.
+    Exact(Int),
+}
+
+/// The code of a type, before a reference's number.
+fn Val.code(self) -> U8 {
+    match self {
+        .I32 => 0x7f,
+        .I64 => 0x7e,
+        .F32 => 0x7d,
+        .F64 => 0x7c,
+        .V128 => 0x7b,
+        .Any => 0x6e,
+        .Ref(_) => 0x63,
+        .Exact(_) => 0x64,
+    }
+}
+
+pub enum Op {
+    /// An instruction with nothing after its code, like `i32.add`.
+    Plain(Int),
+    /// One of the vector instructions like that.
+    Vector(Int),
+    I32(Int),
+    I64(Int),
+    /// A Float, by its bits.
+    F64(Int),
+    /// A vector of zeros.
+    ZeroVector,
+    /// This byte of a vector.
+    ByteOf(U8),
+    /// A block, loop or if, which leaves a value of this type if any.
+    Block(Option<Val>),
+    Loop,
+    If(Option<Val>),
+    /// A block out of which an exception with this tag goes to a label, with its value.
+    Try { tag: Int, label: Int },
+    Br(Int),
+    BrIf(Int),
+    BrTable { labels: List<Int>, default: Int },
+    /// The function with this stand-in: see module.sq.
+    Call(Int),
+    RefFunc(Int),
+    /// Call the function on the stack, of this type.
+    CallRef(Int),
+    Select(Val),
+    LocalGet(Int),
+    LocalSet(Int),
+    LocalTee(Int),
+    GlobalGet(Int),
+    GlobalSet(Int),
+    /// Null, as a reference to this type, and a reference on the stack as one to it.
+    Null(Int),
+    Cast(Int),
+    New(Int),
+    Get { ty: Int, field: Int },
+    /// Get a field smaller than an i32, as a signed or an unsigned number.
+    GetSmall { ty: Int, field: Int, is_signed: Bool },
+    Set { ty: Int, field: Int },
+    /// One of the instructions with an array's type after their code.
+    Array { code: Int, ty: Int },
+    /// A new array of the items on the stack.
+    ArrayOf { ty: Int, count: Int },
+    /// A new array of bytes of a data segment.
+    ArrayData { ty: Int, data: Int },
+    ArrayCopy { to: Int, from: Int },
+    ArrayLen,
+    /// A load or a store at `offset` past the address on the stack, which is a multiple of
+    /// 2^`align`.
+    Memory { code: Int, align: Int, offset: Int },
+    /// Sixteen bytes of an array of this type, at once.
+    LoadVector(Int),
+    /// A load or a store of several bytes of an array of this type, at once.
+    LoadItems { code: Int, ty: Int },
+}
+
+pub let UNREACHABLE = Op.Plain(0x00)
+pub let ELSE = Op.Plain(0x05)
+pub let END = Op.Plain(0x0b)
+pub let RETURN = Op.Plain(0x0f)
+pub let DROP = Op.Plain(0x1a)
+/// One of two values that are no references, by an i32 after them.
+pub let SELECT = Op.Plain(0x1b)
+pub let I32_EQZ = Op.Plain(0x45)
+pub let I32_EQ = Op.Plain(0x46)
+pub let I32_NE = Op.Plain(0x47)
+pub let I32_LT_S = Op.Plain(0x48)
+pub let I32_LT_U = Op.Plain(0x49)
+pub let I32_GT_S = Op.Plain(0x4a)
+pub let I32_GT_U = Op.Plain(0x4b)
+pub let I32_LE_S = Op.Plain(0x4c)
+pub let I32_LE_U = Op.Plain(0x4d)
+pub let I32_GE_S = Op.Plain(0x4e)
+pub let I32_GE_U = Op.Plain(0x4f)
+pub let I32_ADD = Op.Plain(0x6a)
+pub let I32_SUB = Op.Plain(0x6b)
+pub let I32_MUL = Op.Plain(0x6c)
+pub let I32_AND = Op.Plain(0x71)
+pub let I32_OR = Op.Plain(0x72)
+pub let I32_SHL = Op.Plain(0x74)
+pub let I64_EQ = Op.Plain(0x51)
+pub let I64_NE = Op.Plain(0x52)
+pub let I64_LT_S = Op.Plain(0x53)
+pub let I64_LT_U = Op.Plain(0x54)
+pub let I64_GT_S = Op.Plain(0x55)
+pub let I64_GT_U = Op.Plain(0x56)
+pub let I64_GE_S = Op.Plain(0x59)
+pub let I64_GE_U = Op.Plain(0x5a)
+pub let I64_ADD = Op.Plain(0x7c)
+pub let I64_SUB = Op.Plain(0x7d)
+pub let F64_EQ = Op.Plain(0x61)
+pub let F64_NE = Op.Plain(0x62)
+pub let F64_LT = Op.Plain(0x63)
+pub let F64_GT = Op.Plain(0x64)
+pub let REF_IS_NULL = Op.Plain(0xd1)
+pub let REF_EQ = Op.Plain(0xd3)
+
+/// The number of a null that can be of any type.
+pub let ANY = -18
+
+/// Code being written.
+pub class Sink { var bytes: Bytes, var funcs: List<U32>, var datas: List<U32> }
+
+pub fn Sink.new() -> Sink { Sink { bytes: bytes(0), funcs: [], datas: [] } }
+
+pub fn Sink.byte(self, byte: Int) { self.bytes.push(u8(byte)) }
+
+pub fn Sink.add(self, more: Bytes) { self.bytes.push_bytes(more) }
+
+/// An unsigned number: seven bits in a byte, the lowest first, with the top bit set in all
+/// but the last.
+pub fn Sink.number(self, n: Int) {
+    var rest = n
+    while rest >= 128 {
+        self.byte(rest & 127 | 128)
+        rest = rest >> 7
+    }
+    self.byte(rest)
+}
+
+/// A signed number, the same way: the second highest bit of the last byte is its sign.
+pub fn Sink.integer(self, n: Int) {
+    var rest = n
+    while rest < -64 || rest > 63 {
+        self.byte(rest & 127 | 128)
+        rest = rest >> 7
+    }
+    self.byte(rest & 127)
+}
+
+pub fn Sink.val(self, val: Val) {
+    self.byte(int(val.code()))
+    if let .Ref(ty) | .Exact(ty) = val {
+        self.integer(ty)
+    }
+}
+
+/// What a block gives.
+fn Sink.result(self, val: Option<Val>) {
+    match val {
+        Some(given) => self.val(given),
+        None => self.byte(0x40),
+    }
+}
+
+/// An instruction's code and the numbers after it.
+fn Sink.with(self, code: Int, numbers: List<Int>) {
+    self.byte(code)
+    for n in numbers {
+        self.number(n)
+    }
+}
+
+/// One of the instructions for structs and arrays.
+fn Sink.gc(self, code: Int, numbers: List<Int>) { self.with(0xfb, [code] + numbers) }
+
+fn Sink.vector(self, code: Int) { self.with(0xfd, [code]) }
+
+/// An instruction that names a function.
+fn Sink.names(self, code: Int, func: Int) {
+    self.byte(code)
+    self.funcs.push(u32(self.bytes.len()))
+    self.number(func)
+}
+
+fn Sink.op(self, op: Op) {
+    match op {
+        .Plain(code) => self.byte(code),
+        .Vector(code) => self.vector(code),
+        .I32(n) => {
+            self.byte(0x41)
+            self.integer(n)
+        }
+        .I64(n) => {
+            self.byte(0x42)
+            self.integer(n)
+        }
+        .LocalGet(local) => self.with(0x20, [local]),
+        .LocalSet(local) => self.with(0x21, [local]),
+        .LocalTee(local) => self.with(0x22, [local]),
+        .GlobalGet(global) => self.with(0x23, [global]),
+        .GlobalSet(global) => self.with(0x24, [global]),
+        .Call(func) => self.names(code: 0x10, func),
+        .RefFunc(func) => self.names(code: 0xd2, func),
+        .CallRef(ty) => self.with(0x14, [ty]),
+        .Block(_) | .Loop | .If(_) | .Try { .. } | .Br(_) | .BrIf(_) | .BrTable { .. } => self.control(op),
+        .ZeroVector | .F64(_) | .ByteOf(_) | .Select(_) | .Memory { .. } | .LoadVector(_) | .LoadItems { .. } => self.other(op),
+        _ => self.object(op),
+    }
+}
+
+/// An instruction that says where code goes on.
+fn Sink.control(self, op: Op) {
+    match op {
+        .Block(val) => {
+            self.byte(0x02)
+            self.result(val)
+        }
+        .Loop => self.with(0x03, [0x40]),
+        .If(val) => {
+            self.byte(0x04)
+            self.result(val)
+        }
+        // It gives nothing, and has one place to go to.
+        .Try { tag, label } => self.with(0x1f, [0x40, 1, 0, tag, label]),
+        .Br(label) => self.with(0x0c, [label]),
+        .BrIf(label) => self.with(0x0d, [label]),
+        .BrTable { labels, default } => self.with(0x0e, [labels.len()] + labels + [default]),
+        _ => {}
+    }
+}
+
+fn Sink.other(self, op: Op) {
+    match op {
+        .F64(bits) => {
+            self.byte(0x44)
+            for i in 0..8 {
+                self.byte(bits >> i * 8 & 255)
+            }
+        }
+        .ZeroVector => {
+            self.vector(12)
+            self.bytes.push_bytes(bytes(16))
+        }
+        .ByteOf(lane) => {
+            self.vector(0x16)
+            self.byte(int(lane))
+        }
+        .Select(val) => {
+            self.with(0x1c, [1])
+            self.val(val)
+        }
+        .Memory { code, align, offset } => self.with(code, [align, offset]),
+        // Where it loads from: an array of this type, from its item on.
+        .LoadVector(ty) => {
+            self.vector(0)
+            self.with(1 << 5, [ty, 0])
+        }
+        .LoadItems { code, ty } => self.with(code, [1 << 5, ty, 0]),
+        _ => {}
+    }
+}
+
+/// An instruction for a struct, an array or a reference.
+fn Sink.object(self, op: Op) {
+    match op {
+        .Null(ty) => {
+            self.byte(0xd0)
+            self.integer(ty)
+        }
+        .Cast(ty) => {
+            self.gc(0x17, [])
+            self.integer(ty)
+        }
+        .New(ty) => self.gc(0, [ty]),
+        .ArrayLen => self.gc(0x0f, []),
+        .Get { ty, field } => self.gc(2, [ty, field]),
+        .GetSmall { ty, field, is_signed } => self.gc(if is_signed { 3 } else { 4 }, [ty, field]),
+        .Set { ty, field } => self.gc(5, [ty, field]),
+        .Array { code, ty } => self.gc(code, [ty]),
+        .ArrayOf { ty, count } => self.gc(8, [ty, count]),
+        .ArrayData { ty, data } => {
+            self.gc(9, [ty, data])
+            self.datas.push(u32(data))
+        }
+        .ArrayCopy { to, from } => self.gc(0x11, [to, from]),
+        _ => {}
+    }
+}
+
+pub fn Sink.finish(self) -> Code { Code { bytes: take(self.bytes), funcs: take(self.funcs), datas: take(self.datas) } }
+
+/// The instructions `ops`, which give a value, without an `end`.
+pub fn value_code(ops: List<Op>) -> Code {
+    let sink = Sink.new()
+    for op in ops {
+        sink.op(op)
+    }
+    sink.finish()
+}
+
+/// A function with these locals after its parameters, and the instructions `ops`, without
+/// their last `end`.
+pub fn function_code(locals: List<Val>, ops: List<Op>) -> Code {
+    let sink = Sink.new()
+    // Those of one type in a row go together.
+    var groups: List<(Int, Val)> = []
+    for val in locals {
+        match groups.last() {
+            Some((n, last)) if last == val => { groups[groups.len() - 1] = (n + 1, val) }
+            _ => groups.push((1, val)),
+        }
+    }
+    sink.number(groups.len())
+    for (n, val) in groups {
+        sink.number(n)
+        sink.val(val)
+    }
+    for op in ops {
+        sink.op(op)
+    }
+    sink.byte(0x0b)
+    sink.finish()
+}
+
+test "instructions are written as WebAssembly has them" {
+    let cases = [
+        ([Op.I32(-1), .I64(64), .I32(63)], [0x41, 0x7f, 0x42, 0xc0, 0, 0x41, 63]),
+        ([.F64(0x3ff0_0000_0000_0000)], [0x44, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f]),
+        ([.Block(Some(.Ref(200))), .Loop, .If(Some(.Exact(3))), .Plain(0x0b)], [2, 0x63, 0xc8, 1, 3, 0x40, 4, 0x64, 3, 0x0b]),
+        ([.Try { tag: 1, label: 2 }, .Br(1), .BrIf(2), .BrTable { labels: [0, 3], default: 1 }], [0x1f, 0x40, 1, 0, 1, 2, 0x0c, 1, 0x0d, 2, 0x0e, 2, 0, 3, 1]),
+        ([.LocalGet(1), .LocalSet(2), .LocalTee(300), .GlobalGet(4), .GlobalSet(5)], [0x20, 1, 0x21, 2, 0x22, 0xac, 2, 0x23, 4, 0x24, 5]),
+        ([.CallRef(7), .Select(.I64), .Null(70), .Cast(3)], [0x14, 7, 0x1c, 1, 0x7e, 0xd0, 0xc6, 0, 0xfb, 0x17, 3]),
+        ([.New(1), .Get { ty: 1, field: 2 }, .Set { ty: 1, field: 0 }, .ArrayLen], [0xfb, 0, 1, 0xfb, 2, 1, 2, 0xfb, 5, 1, 0, 0xfb, 15]),
+        ([.GetSmall { ty: 1, field: 2, is_signed: true }, .GetSmall { ty: 1, field: 2, is_signed: false }], [0xfb, 3, 1, 2, 0xfb, 4, 1, 2]),
+        ([.Array { code: 14, ty: 9 }, .ArrayOf { ty: 9, count: 2 }, .ArrayCopy { to: 8, from: 9 }], [0xfb, 14, 9, 0xfb, 8, 9, 2, 0xfb, 0x11, 8, 9]),
+        ([.Memory { code: 0x28, align: 2, offset: 8 }, .LoadVector(6), .LoadItems { code: 0x36, ty: 6 }, .ByteOf(3), .Vector(99)], [0x28, 2, 8, 0xfd, 0, 32, 6, 0, 0x36, 32, 6, 0, 0xfd, 0x16, 3, 0xfd, 99]),
+    ]
+    for (ops, written) in cases {
+        assert_eq(value_code(ops).bytes, bytes(written.iter().map(u8).to_list()))
+    }
+    assert_eq(value_code([.ZeroVector]).bytes.len(), 18)
+}
+
+test "code says where it names functions and data" {
+    let code = function_code([.I32, .I32, .F32, .F64, .V128], [.Call(300), .RefFunc(1), .ArrayData { ty: 2, data: 5 }])
+    let start = [4, 2, 0x7f, 1, 0x7d, 1, 0x7c, 1, 0x7b]
+    let all = start + [0x10, 0xac, 2, 0xd2, 1, 0xfb, 9, 2, 5, 0x0b]
+    assert_eq((code.bytes, code.funcs, code.datas), (bytes(all.iter().map(u8).to_list()), [u32(10), u32(13)], [u32(5)]))
+}

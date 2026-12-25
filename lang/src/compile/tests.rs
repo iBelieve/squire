@@ -1164,15 +1164,17 @@ const NOT_YET: &[&str] = &[];
 fn programs_cover_the_language() {
     use super::coverage;
     use crate::types::{Ty, Width};
-    coverage::watch();
+    let mut uses = coverage::Uses::default();
     for (path, cases) in programs() {
         for (i, case) in cases.iter().enumerate() {
-            if let Err(e) = super::build(case, false, false) {
-                panic!("{}, case {}: {e}\n{case}", path.display(), i + 1);
+            let (mut checker, prelude) = Checker::new();
+            match checker.code(case, 1, None) {
+                Ok(checked) => uses.program(&checker, &[&prelude.block, &checked.block]),
+                Err(e) => panic!("{}, case {}: {}\n{case}", path.display(), i + 1, e.message()),
             }
         }
     }
-    let seen = coverage::seen();
+    let seen = uses.seen;
 
     // What there is to cover: syntax and literals...
     let mut wanted: std::collections::BTreeSet<String> =

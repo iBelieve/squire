@@ -374,9 +374,18 @@ pub fn Checker.want(self, found: Ty, expected: Ty, what: Str) -> Result<Nil, Str
     Err("{what} should be {self.shown(expected)}, not {self.shown(found)}{self.secret_hint(found, expected)}")
 }
 
+/// Whether `ty` is a resource, rather than something that may hold some.
+pub fn Checker.is_resource(self, ty: Ty) -> Bool {
+    let .Named { name, .. } = ty else { return false }
+    match self.known.types.get(name) { Some(info) => info.is_resource, None => false }
+}
+
 /// Whether values of `ty` are resources or hold one (an Option of one, a record
 /// with a field that does, a list of them): moved, never copied.
 pub fn Checker.is_affine(self, ty: Ty) -> Bool {
+    if let Some(known) = self.known.known_affine(ty) {
+        return known
+    }
     let search = HeldResources { checker: self, seen: Set() }
     let found = search.has(ty)
     if !found {
@@ -395,7 +404,7 @@ class HeldResources {
 
 fn HeldResources.has(self, ty: Ty) -> Bool {
     match self.checker.resolve(ty) {
-        .List(item) => self.has(item),
+        .List(item) | .Lent(item) => self.has(item),
         .Tuple(parts) => self.has_any(parts),
         .Param(i) => self.checker.resource_param == Some(i),
         .Named { name, args } => {

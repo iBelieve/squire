@@ -1,0 +1,348 @@
+// The code of calls: of the program's functions, of function values, and of the built-in
+// functions, with what their arguments lend and give away.
+use @/builtins/is_place_form
+use @/calls/HOST
+use @/concrete/lent
+use @/gen/{For, Gen, NOTHING_PASSED, Passed}
+use @/lists/{MAX_LEN, new_array}
+use @/ops/{ELSE, I32_EQZ, I64_GT_U}
+use @/own/collection
+use @/steps/Step
+use @/structs/WRAP
+use @/tree/{Expr, ExprKind}
+use @/types/{INT, Ty}
+use @/blocks/Found
+use @/walk/{exprs, uses_name}
+use @/compiler/Compiler
+
+/// A call `expr` of the top-level function `name`, perhaps a method, with these arguments (the
+/// method's object first).
+pub fn Gen.call_global(self, expr: Expr, name: Str, args: List<Expr>) -> Result<Nil, Str> {
+    let ty = self.concrete(expr.note.callee_type.ok_or("a call of {name} without a type")?)
+    let def = self.c.defs.fns.get(name).ok_or("{name} is not a function the compiler knows")?
+    self.c.expects(name)?
+    if def.mentions_iter() {
+        return self.inline_call(expr, name, args)
+    }
+    let (types, effs) = self.c.arguments(name, ty)
+    let copy = For { types: self.c.with_loans(name, types, args), effs, right: self.c.asked(name, expr.note.right_for.contains(name)) }
+    self.check_suspends(expr, name, copy)?
+    if !args.iter().any(fn(arg) { arg.changes_late(args) }) {
+        if let Some(small) = self.small(name, copy) {
+            return self.call_small(name, small, copy, args)
+        }
+    }
+    let func = self.c.copy(name, copy.types, effs, is_right: copy.right.len() > 0)?
+    let passed = self.args(args, def.params.iter().map(fn(param) { param.owned }).to_list())?
+    self.emit(.Call(func))
+    self.after_call(expr, passed)
+}
+
+/// The type arguments `types` of a call of the function `name` with `args`, those that stand
+/// for what the call is lent although the parameter is `own` saying so: dropping it there ends
+/// that use.
+fn Compiler.with_loans(self, name: Str, types: List<Ty>, args: List<Expr>) -> List<Ty> {
+    if !args.iter().any(fn(arg) { arg.note.is_lent }) {
+        return types
+    }
+    let .Fn { params, .. } = self.checker.known.globals[name].scheme.ty else { return types }
+    let owned = self.defs.fns[name].params
+    var out = list(types)
+    for (i, arg) in args.iter().enumerate() {
+        if i < owned.len() && owned[i].owned && arg.note.is_lent {
+            out = self.with_loan(params[i], out)
+        }
+    }
+    out
+}
+
+/// The type arguments `types`, those that the parameter type `param` has saying that they are
+/// lent.
+pub fn Compiler.with_loan(self, param: Ty, types: List<Ty>) -> List<Ty> {
+    types.iter().enumerate().map(fn(one) {
+        let (i, ty) = one
+        if param.has_param(i) && self.checker.is_affine(ty) && !ty.has_lent() { lent(ty) } else { ty }
+    }).to_list()
+}
+
+/// A call has returned: it uses no more what it was passed.
+fn Gen.after_call(self, expr: Expr, passed: Passed) -> Result<Nil, Str> {
+    self.site(expr, passed)?
+    self.give_up(passed)
+}
+
+/// The call `expr` of `callee`.
+pub fn Gen.call(self, expr: Expr, callee: Expr, args: List<Expr>) -> Result<Nil, Str> {
+    let kind = callee.runs()
+    match kind {
+        .Case(case) => return self.case(case.name, self.ty(expr), args.first()),
+        .Var(name) | .Argument(name) => match self.lookup(name.means) {
+            Some(.Closure(literal)) => return self.inline_closure(literal, args),
+            Some(.Function { name: known, .. }) => return self.call_global(expr, known, args),
+            None if self.c.defs.fns.contains_key(name.means) && !self.c.globals.contains_key(name.means) => return self.call_global(expr, name.means, args),
+            None if !self.c.globals.contains_key(name.means) => return self.call_built_in(expr, name.means, args),
+            _ => {}
+        },
+        _ => {}
+    }
+    // A function value. A name's type is noted at the call.
+    let named = match kind { .Var(name) | .Argument(name) => Some(name.means), _ => None }
+    let ty = if named is Some(_) { self.concrete(expr.note.callee_type.ok_or("a call without a type")?) } else { self.ty(callee) }
+    let (closure, func) = self.c.shapes.fn_types(ty)
+    match named { Some(name) => self.name_value(name, ty)?, None => self.expr(callee)? }
+    let value = self.local(.Ref(closure))
+    self.emit(.LocalTee(value))
+    // A function value is lent what it is given.
+    let passed = self.args(args, [])?
+    self.get_field(local: value, ty: closure, field: 0)
+    self.emit(.CallRef(func))
+    self.after_call(expr, passed)
+}
+
+fn Gen.call_built_in(self, expr: Expr, name: Str, args: List<Expr>) -> Result<Nil, Str> {
+    if is_place_form(name, args.len()) {
+        let ty = self.ty(expr)
+        return if let .Index { base, index } = args[0].runs() {
+            self.change_item(ty, list: base, index, args.get(1), is_sure: args[0].note.has_index)
+        } else {
+            self.change_place(ty, args)
+        }
+    }
+    // `drop(x)`: end it now.
+    if name == "drop" && args.len() == 1 {
+        self.take(args[0])?
+        self.discard(self.kept_type(args[0]))?
+        self.emit(.I32(0))
+        return Ok(nil)
+    }
+    if name == HOST { self.host(expr, args) } else { self.builtin(expr, name, args) }
+}
+
+/// `__host(i, owns, args...)`, in the preamble of a world's file: call its import `i`. The
+/// bits of `owns` say which arguments that takes.
+fn Gen.host(self, expr: Expr, args: List<Expr>) -> Result<Nil, Str> {
+    let (Some(Expr { kind: .Int(i), .. }), Some(Expr { kind: .Int(owns), .. })) = (args.get(0), args.get(1)) else { return Err("__host takes an import's index, then which arguments it owns") }
+    let glue = self.c.host_imports.get(int(i.size)).ok_or("the world has no import {i.size}")?
+    let given = args.iter().skip(2).to_list()
+    let bits = owns.held()
+    let passed = self.args(given, (0..given.len()).iter().map(fn(k) { bits >> min(k, 63) & 1 == 1 }).to_list())?
+    self.emit(.Call(glue))
+    self.after_call(expr, passed)
+}
+
+/// `take(list[index])` or `replace(list[index], new)`, of type `ty`.
+fn Gen.change_item(self, ty: Ty, list: Expr, index: Expr, new: Option<Expr>, is_sure: Bool) -> Result<Nil, Str> {
+    let list_ty = self.ty(list)
+    let Found { at, i, new: given } = self.item_to_change(list, index, INT, new, is_sure)?
+    self.item(list_ty, at, i)?
+    let array = self.items_at(list_ty, at, i)?
+    match given { Some(value) => self.emit(.LocalGet(value)), None => self.nothing(ty)? }
+    self.array_set(array, ty)
+    Ok(nil)
+}
+
+/// Push what `take` leaves in a place of type `ty`: an empty list, or None.
+fn Gen.nothing(self, ty: Ty) -> Result<Nil, Str> { if collection(ty) is Some(_) { self.empty(ty) } else { self.case("None", ty, None) } }
+
+/// `take(place)` or `replace(place, new)`: put the new value (an empty one for `take`) in the
+/// place, leaving what it held.
+fn Gen.change_place(self, ty: Ty, args: List<Expr>) -> Result<Nil, Str> {
+    let val = self.val(ty)
+    // The place's object first, then the new value, as for an assignment: nothing is taken
+    // until both are known.
+    let place = args[0].runs()
+    let field = match place {
+        .Field { base, name } => {
+            let (made, _, index) = self.field_place(self.ty(base), name)?
+            self.expr(base)?
+            Some((self.stash(.Ref(made)), made, index))
+        }
+        _ => None,
+    }
+    match args.get(1) {
+        Some(given) => self.take(given)?,
+        None => self.nothing(ty)?,
+    }
+    let new = self.stash(val)
+    let old = self.local(val)
+    match (field, place) {
+        (Some((object, made, index)), _) => {
+            self.get_field(local: object, ty: made, field: index)
+            self.emit_all([.LocalSet(old), .LocalGet(object), .LocalGet(new), .Set { ty: made, field: index }])
+        }
+        (None, .Var(name) | .Argument(name)) => match self.lookup(name.means) {
+            Some(binding) => {
+                self.get(binding)
+                self.emit(.LocalSet(old))
+                self.set(binding, new)
+            }
+            None => {
+                self.get_global(name: name.means, message: "{name.means} has no value yet")
+                self.emit_all([.LocalSet(old), .LocalGet(new)])
+                self.set_global(name.means)
+            }
+        },
+        _ => return Err("take and replace change a variable, a field or an item"),
+    }
+    self.emit(.LocalGet(old))
+    Ok(nil)
+}
+
+/// A call of the built-in `name`, or of the method, whose object is the first argument.
+pub fn Gen.builtin(self, expr: Expr, name: Str, args: List<Expr>) -> Result<Nil, Str> {
+    // What shows its arguments must not show a secret.
+    let shows = name is "print" | "str"
+    let types = args.iter().map(fn(arg) { if shows { self.shown_ty(arg) } else { self.ty(arg) } }).to_list()
+    if name == "push_str" && self.push_text(content: args[0], text: args[1])? {
+        self.emit(.I32(0))
+        return self.site(expr, NOTHING_PASSED)
+    }
+    // A message is made only for a check that fails.
+    if name == "assert" && self.can_wait(args[1]) {
+        self.expr(args[0])?
+        self.emit(I32_EQZ)
+        let _ = self.open(.If(None))
+        self.expr(args[1])?
+        self.run("fail_assert")
+        self.close()
+        self.emit(.I32(0))
+        return self.site(expr, NOTHING_PASSED)
+    }
+    // Built-ins are lent what they are given, but for the item that push and insert take.
+    let owned = match name { "push" => Some(1), "insert" => Some(2), _ => None }
+    let passed = self.args(args, (0..args.len()).iter().map(fn(i) { owned == Some(i) }).to_list())?
+    self.run_builtin(name, types, self.ty(expr))?
+    self.after_call(expr, passed)
+}
+
+/// Push the arguments of a call: moved into the parameters that `owned` marks, and lent to
+/// the rest. Gives what to give up once the call returns (`give_up`). What is taken or made for the call so far drops if a later argument
+/// leaves (with `?`, `return` or `break`).
+pub fn Gen.args(self, args: List<Expr>, owned: List<Bool>) -> Result<Passed, Str> {
+    let types = args.iter().map(fn(arg) { self.ty(arg) }).to_list()
+    let late = args.iter().map(fn(arg) { arg.changes_late(args) }).to_list()
+    if !types.iter().any(fn(ty) { self.c.checker.is_affine(ty) }) && !late.contains(true) {
+        for arg in args {
+            self.expr(arg)?
+        }
+        return Ok(NOTHING_PASSED)
+    }
+    // The items to change where they are.
+    var changing: List<(Int, List<Step>)> = []
+    var locals: List<Int> = []
+    var temps: List<(Int, Ty)> = []
+    self.frames.push([])
+    for (i, arg) in args.iter().enumerate() {
+        let is_owned = owned.get(i) == Some(true)
+        if late[i] {
+            changing.push((i, self.steps_to(arg)?))
+        } else if is_owned {
+            self.take(arg)?
+        } else {
+            self.expr(arg)?
+        }
+        let ty = types[i]
+        let local = self.stash(self.val(ty))
+        locals.push(local)
+        if self.c.checker.is_affine(ty) && (is_owned || !arg.stays()) {
+            let kept = self.kept_type(arg)
+            self.owns(local, kept)
+            if !is_owned {
+                temps.push((local, kept))
+            }
+        } else if !late[i] {
+            let after = args.iter().skip(i + 1).to_list()
+            self.lend(arg, at: local, ty, is_named: fn(name) { uses_name(exprs(after), name) })?
+        }
+    }
+    let Passed { lent, .. } = self.take_passed()
+    for (i, steps) in changing {
+        self.again(steps)?
+        self.emit(.LocalSet(locals[i]))
+    }
+    for local in locals {
+        self.emit(.LocalGet(local))
+    }
+    Ok(Passed { lent, temps })
+}
+
+// Lists of equal items: `[x].repeat(n)`, for any `x` and `n`, makes the list's array in one
+// instruction, where the prelude's `List.repeat` would make a list with one item and double
+// it.
+
+/// The call of the method `name` on `base`, if it is `[x].repeat(n)`. Whether it was.
+pub fn Gen.filled(self, name: Str, base: Expr, args: List<Expr>) -> Result<Bool, Str> {
+    let .List(items) = base.runs() else { return Ok(false) }
+    if name != "List.repeat" || items.len() != 1 || !self.c.defs.prelude.contains(name) || self.has_sites(base) || self.has_sites(args[0]) {
+        return Ok(false)
+    }
+    let ty = self.ty(base)
+    let count = args[0]
+    let item = items[0]
+    let known = match self.known_int(count) { Some(n) if n >= 0 && n <= MAX_LEN => Some(n), _ => None }
+    match known {
+        Some(n) if self.c.second_name(ty.item())? == None => {
+            let (list_ty, array, _) = self.c.list_parts(ty)?
+            self.emit(.I32(n))
+            if item.runs().is_zero() {
+                self.emit_all([.I32(n), new_array(array)])
+            } else {
+                self.take(item)?
+                self.stored(ty.item())
+                self.emit_all([.I32(n), .Array { code: 6, ty: array }])
+            }
+            self.new_list(list_ty)
+        }
+        _ => {
+            self.take(item)?
+            self.expr(count)?
+            self.emit(.Call(self.c.list_filled(ty)?))
+        }
+    }
+    Ok(true)
+}
+
+fn ExprKind.is_zero(self) -> Bool { match self { .Int(n) => n.size == 0, .Bool(b) => !b, _ => false } }
+
+/// `[x].repeat(n)`: a function from `x` and `n`.
+fn Compiler.list_filled(self, ty: Ty) -> Result<Int, Str> {
+    let (list_ty, array, val) = self.list_parts(ty)?
+    let item = ty.item()
+    self.helper("filled", ty, [val, .I64], Some(.Ref(list_ty)), fn(gen) {
+        // As unsigned, a negative number is past it too.
+        gen.emit_all([.LocalGet(1), .I64(MAX_LEN), I64_GT_U])
+        let _ = gen.open(.If(Some(.Ref(list_ty))))
+        // The prelude's own function gives the error.
+        gen.emit_all([.I32(1), .LocalGet(0)])
+        gen.stored(item)
+        gen.emit_all([.ArrayOf { ty: array, count: 1 }, .I32(0), .New(list_ty), .LocalGet(1)])
+        gen.emit(.Call(self.copy("List.repeat", [item], [])?))
+        gen.emit(ELSE)
+        let n = gen.local(.I32)
+        let new = gen.local(.Ref(array))
+        gen.emit_all([.LocalGet(1), WRAP, .LocalSet(n), .LocalGet(0)])
+        gen.stored(item)
+        gen.emit_all([.LocalGet(n), .Array { code: 6, ty: array }, .LocalSet(new)])
+        // Each list in it is a list of its own.
+        gen.items_copied(n, array, new, item)?
+        gen.emit_all([.LocalGet(n), .LocalGet(new), .I32(0), .New(list_ty)])
+        gen.close()
+        Ok(nil)
+    })
+}
+
+// What the definition of an enum says.
+
+/// What `Side.cases().len()` or `Side.Word.index()` gives, if this is one.
+pub fn Compiler.case_number(self, expr: Expr) -> Option<Int> {
+    let .Method { base, name, .. } = expr.runs() else { return None }
+    match (base.runs(), base.note.callee, expr.note.callee) {
+        (.Method { .. }, Some(.Cases(of)), None | Some(.Builtin)) if name == "len" => Some(self.cases_of(of)?.len()),
+        (.Case(case), _, Some(.CaseIndex)) => self.cases_of(case.owner.means)?.iter().enumerate().find(fn(one) { one.1 == case.name }).map(fn(one) { one.0 }),
+        _ => None,
+    }
+}
+
+fn Compiler.cases_of(self, name: Str) -> Option<List<Str>> {
+    match self.checker.known.types.get(name)?.body { .Enum(cases) => Some(cases.iter().map(fn(case) { case.0 }).to_list()), _ => None }
+}

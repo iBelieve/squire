@@ -1,0 +1,300 @@
+// Lifting: core values and linear memory made values of Squire's, as what a file exports is
+// called with, and what it imports gives.
+//
+// Flat values are in `i64` locals that hold their bits, an `i32` or `f32` zero-extended: so
+// the cases of a variant can share one with no conversion.
+use @/abi/{Abi, Abis, Core, discriminant_size}
+use @/compiler/Compiler
+use @/gen/Gen
+use @/handles/Glue
+use @/lists/new_array
+use @/ops/{DROP, I32_ADD, I32_MUL, I32_NE, I64_NE, Op, UNREACHABLE}
+use @/shapes/Case
+use @/structs/{EXTEND_U, WRAP}
+use @/types/Width
+
+let I64_AND = Op.Plain(0x83)
+let I64_EXTEND8_S = Op.Plain(0xc2)
+let I64_EXTEND16_S = Op.Plain(0xc3)
+let I64_EXTEND32_S = Op.Plain(0xc4)
+let F64_PROMOTE = Op.Plain(0xbb)
+let F32_FROM_BITS = Op.Plain(0xbe)
+let F64_FROM_BITS = Op.Plain(0xbf)
+let I32_FROM_F32 = Op.Plain(0xbc)
+pub let I64_FROM_F64 = Op.Plain(0xbd)
+
+/// The core value on the stack as a slot holds it.
+pub fn Gen.to_slot(self, core: Core) {
+    self.emit_all(match core {
+        .I32 => [EXTEND_U],
+        .I64 => [],
+        .F32 => [I32_FROM_F32, EXTEND_U],
+        .F64 => [I64_FROM_F64],
+    })
+}
+
+/// The slot's bits on the stack as a core value.
+pub fn Gen.from_slot(self, core: Core) {
+    self.emit_all(match core {
+        .I32 => [WRAP],
+        .I64 => [],
+        .F32 => [WRAP, F32_FROM_BITS],
+        .F64 => [F64_FROM_BITS],
+    })
+}
+
+/// The bits of an integer on the stack as code has it: an `i64` with its value.
+fn Gen.integer_from_bits(self, width: Width) {
+    self.emit_all(match width {
+        .S8 => [I64_EXTEND8_S],
+        .S16 => [I64_EXTEND16_S],
+        .S32 => [I64_EXTEND32_S],
+        .U8 => [.I64(0xff), I64_AND],
+        .U16 => [.I64(0xffff), I64_AND],
+        .U32 => [.I64(0xffff_ffff), I64_AND],
+        .S64 | .U64 => [],
+    })
+}
+
+/// Push the value whose flat values these slots hold.
+pub fn Gen.lift(self, glue: Glue, ty: Abi, slots: List<Int>) -> Result<Nil, Str> {
+    let abis = glue.abis
+    match ty {
+        .Bool => self.emit_all([.LocalGet(slots[0]), .I64(0), I64_NE]),
+        .Integer(width) => {
+            self.emit(.LocalGet(slots[0]))
+            self.integer_from_bits(width)
+        }
+        .Float32 => self.emit_all([.LocalGet(slots[0]), WRAP, F32_FROM_BITS, F64_PROMOTE]),
+        .Float64 => self.emit_all([.LocalGet(slots[0]), F64_FROM_BITS]),
+        .Char => {
+            self.emit_all([.LocalGet(slots[0]), WRAP])
+            self.run("check_char")
+        }
+        .Own(_) | .Borrow(_) => {
+            self.emit_all([.LocalGet(slots[0]), WRAP])
+            self.lift_handle(glue, ty)?
+        }
+        .Stream(n) => self.emit_all([.LocalGet(slots[0]), .LocalGet(slots[1]), .Call(glue.streams[n].lift)]),
+        .Text | .List(_) => {
+            self.emit_all([.LocalGet(slots[0]), WRAP, .LocalGet(slots[1]), WRAP])
+            self.lift_buffer(glue, ty)?
+        }
+        _ => match abis.parts(ty) {
+            Some(parts) => {
+                let made = self.struct_of(abis, ty)?
+                self.lift_parts(glue, parts, slots)?
+                self.emit(.New(made))
+            }
+            None => {
+                self.emit_all([.LocalGet(slots[0]), WRAP])
+                let held = slots.slice(start: 1, end: slots.len())
+                self.lift_case(abis, ty, self.stash(.I32), fn(parts, whole) {
+                    match whole { Some(one) => self.lift(glue, one, held), None => self.lift_parts(glue, parts, held) }
+                })?
+            }
+        },
+    }
+    Ok(nil)
+}
+
+/// The struct of a record or a tuple, or of a resource.
+pub fn Gen.struct_of(self, abis: Abis, ty: Abi) -> Result<Int, Str> {
+    let squire = abis.squire(ty)
+    match self.c.shapes.shape_of(squire) { Some(.Record { ty: made, .. }) => Ok(made), _ => Err("a {squire.shown()} is not a record") }
+}
+
+/// Push each of these values, which the slots hold one after another.
+fn Gen.lift_parts(self, glue: Glue, parts: List<Abi>, slots: List<Int>) -> Result<Nil, Str> {
+    var at = 0
+    for part in parts {
+        let end = at + glue.abis.flat(part).len()
+        self.lift(glue, part, slots.slice(start: at, end: end))?
+        at = end
+    }
+    Ok(nil)
+}
+
+/// The cases of an Option, a Result or an enum: its struct and its cases in Squire, and for
+/// each of the ABI's, in its order, the number of its Squire case and what it holds.
+pub fn Gen.both_cases(self, abis: Abis, ty: Abi) -> Result<(Int, List<Case>, List<(Int, Option<Abi>)>), Str> {
+    let (base, cases) = self.enum_parts(abis.squire(ty))?
+    let known = abis.cases(ty).iter().map(fn(case) { (cases.iter().enumerate().find(fn(one) { one.1.name == case.0 }).expect("the file has the world's case").0, case.1) })
+    Ok((base, cases, known.to_list()))
+}
+
+/// Push the case whose ABI number is in the local `tag`. `held` pushes what it holds: one
+/// value, or the parts of a record, for a case with named fields.
+fn Gen.lift_case(self, abis: Abis, ty: Abi, tag: Int, held: sync fn(List<Abi>, Option<Abi>) -> Result<Nil, Str>) -> Result<Nil, Str> {
+    let (base, cases, known) = self.both_cases(abis, ty)?
+    let out = self.open(.Block(Some(.Ref(base))))
+    let bad = self.open(.Block(None))
+    let labels = known.iter().map(fn(_) { self.open(.Block(None)) }).to_list()
+    self.emit(.LocalGet(tag))
+    // Case 0's code follows the innermost block, and each case its own.
+    self.br_table(labels.rev().to_list(), default: bad)
+    for (number, holds) in known {
+        self.close()
+        let case = cases[number]
+        match (case.holds, holds) {
+            (.Nothing, _) => self.emit(.GlobalGet(self.c.constant_case(base, ty: base, tag: number, holds: .Nothing))),
+            // An Ok and an Err always hold a value in Squire: nil, if WIT's has none.
+            (_, None) => self.emit(.GlobalGet(self.c.constant_case(base, ty: case.ty, tag: number, holds: .Small(0)))),
+            (of, Some(one)) => {
+                self.emit(.I32(number))
+                if of is .Fields(_) {
+                    held(abis.parts(one).unwrap_or([]), None)?
+                } else {
+                    held([], Some(one))?
+                }
+                self.emit(.New(case.ty))
+            }
+        }
+        self.br(out)
+    }
+    self.close()
+    self.text("case ")
+    self.emit_all([.LocalGet(tag), EXTEND_U])
+    self.run("int_to_str")
+    self.run("concat")
+    self.text(" is out of range")
+    self.run("concat")
+    self.run("fail")
+    self.emit(UNREACHABLE)
+    self.close()
+    Ok(nil)
+}
+
+/// With the address and length of a string or list on the stack, push its value: its memory
+/// is then free.
+fn Gen.lift_buffer(self, glue: Glue, ty: Abi) -> Result<Nil, Str> {
+    match ty {
+        .Text => self.run("str_given"),
+        .List(.Integer(.U8)) => self.run("bytes_given"),
+        .List(item) => self.emit(.Call(self.c.lift_list(glue, item)?)),
+        _ => assert(false, "a string or a list"),
+    }
+    Ok(nil)
+}
+
+/// For items that a list's array holds as linear memory does: the functions of the runtime
+/// that copy many at once from there, and to there.
+pub fn Abi.copied_whole(self) -> Option<(Str, Str)> {
+    match self {
+        .Integer(.U8 | .S8) => Some(("from_mem", "start_to_mem")),
+        .Integer(.U16 | .S16) => Some(("from_mem_16", "to_mem_16")),
+        .Integer(.U32 | .S32) | .Char => Some(("from_mem_32", "to_mem_32")),
+        .Integer(.U64 | .S64) => Some(("from_mem_int", "to_mem_int")),
+        .Float64 => Some(("from_mem_float", "to_mem_float")),
+        _ => None,
+    }
+}
+
+/// The function that makes a list of so many items at an address, whose memory is then free.
+fn Compiler.lift_list(self, glue: Glue, item: Abi) -> Result<Int, Str> {
+    let squire = glue.abis.squire(item)
+    let (list_ty, array, _) = self.list_parts(.List(squire))?
+    let (size, _) = glue.abis.layout(item)
+    self.helper("lift list of {item}", .Nil, [.I32, .I32], Some(.Ref(list_ty)), fn(gen) {
+        let items = gen.local(.Ref(array))
+        let i = gen.local(.I32)
+        let at = gen.local(.I32)
+        match item.copied_whole() {
+            // Each Char is to be checked.
+            Some((from, _)) if !(item is .Char) => {
+                gen.emit_all([.LocalGet(0), .LocalGet(1)])
+                gen.run(from)
+                gen.emit(.LocalSet(items))
+            }
+            _ => {
+                gen.emit_all([.LocalGet(1), new_array(array), .LocalSet(items)])
+                gen.count_to(i, end: fn() { gen.emit(.LocalGet(1)) }, body: fn() {
+                    gen.emit_all([.LocalGet(0), .LocalGet(i), .I32(size), I32_MUL, I32_ADD, .LocalSet(at), .LocalGet(items), .LocalGet(i)])
+                    gen.from_memory(glue, item, ptr: at, offset: 0)?
+                    gen.array_set(array, squire)
+                    Ok(nil)
+                })?
+            }
+        }
+        gen.emit_all([.LocalGet(0), .LocalGet(1), .I32(size), I32_MUL])
+        gen.run("free")
+        gen.emit_all([.LocalGet(1), .LocalGet(items), .I32(0), .New(list_ty)])
+        Ok(nil)
+    })
+}
+
+fn Width.load(self) -> Int {
+    match self {
+        .S8 => 0x30,
+        .U8 => 0x31,
+        .S16 => 0x32,
+        .U16 => 0x33,
+        .S32 => 0x34,
+        .U32 => 0x35,
+        .S64 | .U64 => 0x29,
+    }
+}
+
+/// An integer's alignment, as the power of two that it is.
+pub fn Width.align(self) -> Int { match self.bits() { 8 => 0, 16 => 1, 32 => 2, _ => 3 } }
+
+/// `i32.load` and `i64.load32_u` from an address that is a multiple of 4.
+fn load_i32(offset: Int) -> Op { .Memory { code: 0x28, align: 2, offset } }
+fn load_half(offset: Int) -> Op { .Memory { code: 0x35, align: 2, offset } }
+
+/// Push the value in memory at the address in the local `ptr` plus `offset`.
+pub fn Gen.from_memory(self, glue: Glue, ty: Abi, ptr: Int, offset: Int) -> Result<Nil, Str> {
+    let abis = glue.abis
+    self.emit(.LocalGet(ptr))
+    match ty {
+        .Bool => self.emit_all([.Memory { code: 0x2d, align: 0, offset }, .I32(0), I32_NE]),
+        .Integer(width) => self.emit(.Memory { code: width.load(), align: width.align(), offset }),
+        .Float32 => self.emit_all([.Memory { code: 0x2a, align: 2, offset }, F64_PROMOTE]),
+        .Float64 => self.emit(.Memory { code: 0x2b, align: 3, offset }),
+        .Char => {
+            self.emit(load_i32(offset))
+            self.run("check_char")
+        }
+        .Own(_) | .Borrow(_) => {
+            self.emit(load_i32(offset))
+            self.lift_handle(glue, ty)?
+        }
+        .Stream(n) => self.emit_all([load_half(offset), .LocalGet(ptr), load_half(offset + 4), .Call(glue.streams[n].lift)]),
+        .Text | .List(_) => {
+            self.emit_all([load_i32(offset), .LocalGet(ptr), load_i32(offset + 4)])
+            self.lift_buffer(glue, ty)?
+        }
+        _ => match abis.parts(ty) {
+            Some(parts) => {
+                self.emit(DROP)
+                let made = self.struct_of(abis, ty)?
+                self.load_parts(glue, parts, ptr, offset)?
+                self.emit(.New(made))
+            }
+            None => {
+                let tag = self.local(.I32)
+                self.emit_all([
+                    match discriminant_size(abis.cases(ty).len()) {
+                        1 => .Memory { code: 0x2d, align: 0, offset },
+                        2 => .Memory { code: 0x2f, align: 1, offset },
+                        _ => load_i32(offset),
+                    },
+                    .LocalSet(tag),
+                ])
+                let held_at = offset + abis.payload_at(ty)
+                self.lift_case(abis, ty, tag, fn(parts, whole) {
+                    match whole { Some(one) => self.from_memory(glue, one, ptr, offset: held_at), None => self.load_parts(glue, parts, ptr, offset: held_at) }
+                })?
+            }
+        },
+    }
+    Ok(nil)
+}
+
+/// Push each of these values, which are one after another in memory.
+fn Gen.load_parts(self, glue: Glue, parts: List<Abi>, ptr: Int, offset: Int) -> Result<Nil, Str> {
+    for (part, at) in glue.abis.places(parts) {
+        self.from_memory(glue, part, ptr, offset: offset + at)?
+    }
+    Ok(nil)
+}

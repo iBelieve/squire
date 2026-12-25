@@ -1,0 +1,252 @@
+// Lowering: values of Squire's made core values, or put in linear memory, as what a file
+// imports is called with, and what it exports gives. (lifting.sq is the other way.)
+use @/abi/{Abi, Abis, discriminant_size}
+use @/compiler/Compiler
+use @/gen/Gen
+use @/handles/Glue
+use @/ops/{DROP, I32_ADD, I32_MUL, I64_GT_U, Op}
+use @/structs/EXTEND_U
+use @/types/Width
+
+let I64_AND = Op.Plain(0x83)
+let I64_SHR_U = Op.Plain(0x88)
+let I64_MUL = Op.Plain(0x7e)
+let F32_DEMOTE = Op.Plain(0xb6)
+let I32_FROM_F32 = Op.Plain(0xbc)
+let I64_FROM_F64 = Op.Plain(0xbd)
+
+/// The parts of a record or tuple, or the named fields of a case: the local with its struct,
+/// that struct's type, and the number of the first there.
+record Parts { local: Int, ty: Int, first: Int }
+
+/// What a case holds: a value in a local, or named fields, laid out as a record of these.
+enum Held {
+    Nothing,
+    One { ty: Abi, local: Int },
+    Fields { types: List<Abi>, of: Parts },
+}
+
+/// Set the slots to the flat values of the value in the local `value`.
+pub fn Gen.lower(self, glue: Glue, ty: Abi, value: Int, slots: List<Int>) -> Result<Nil, Str> {
+    let abis = glue.abis
+    self.emit(.LocalGet(value))
+    match ty {
+        .Bool | .Char => self.emit(EXTEND_U),
+        // A signed integer is an `i32` that holds the same number.
+        .Integer(.S8 | .S16 | .S32) => self.emit_all([.I64(0xffff_ffff), I64_AND]),
+        .Integer(_) => {}
+        .Float32 => self.emit_all([F32_DEMOTE, I32_FROM_F32, EXTEND_U]),
+        .Float64 => self.emit(I64_FROM_F64),
+        .Own(_) | .Borrow(_) => {
+            self.lower_handle(glue, ty)?
+            self.emit(EXTEND_U)
+        }
+        .Stream(n) => self.emit_all([
+            .Call(glue.streams[n].lower), .LocalTee(slots[1]), .I64(32), I64_SHR_U, .LocalGet(slots[1]), .I64(0xffff_ffff), I64_AND, .LocalSet(slots[0]),
+            .LocalSet(slots[1]),
+        ]),
+        .Text | .List(_) => {
+            self.lower_buffer(glue, ty)?
+            self.emit_all([EXTEND_U, .LocalSet(slots[1]), EXTEND_U])
+        }
+        _ => {
+            self.emit(DROP)
+            match abis.parts(ty) {
+                Some(parts) => self.lower_parts(glue, parts, Parts { local: value, ty: self.struct_of(abis, ty)?, first: 0 }, slots)?,
+                None => {
+                    for slot in slots.slice(start: 1, end: slots.len()) {
+                        self.emit_all([.I64(0), .LocalSet(slot)])
+                    }
+                    self.lower_case(abis, ty, value, fn(number, held) {
+                        self.emit_all([.I64(number), .LocalSet(slots[0])])
+                        let rest = fn(types: List<Abi>) { slots.slice(start: 1, end: 1 + abis.flat_all(types).len()) }
+                        match held {
+                            .Nothing => Ok(nil),
+                            .One { ty: one, local } => self.lower(glue, one, local, rest([one])),
+                            .Fields { types, of } => self.lower_parts(glue, types, of, rest(types)),
+                        }
+                    })?
+                }
+            }
+            return Ok(nil)
+        }
+    }
+    if !(ty is .Stream(_)) {
+        self.emit(.LocalSet(slots[0]))
+    }
+    Ok(nil)
+}
+
+/// Do `each` with each part's type and place, its value in a local.
+fn Gen.each_part(self, abis: Abis, of: Parts, types: List<Abi>, each: sync fn(Int, Abi, Int) -> Result<Nil, Str>) -> Result<Nil, Str> {
+    for (i, part) in types.iter().enumerate() {
+        let local = self.local(self.val(abis.squire(part)))
+        self.get_field(local: of.local, ty: of.ty, field: of.first + i)
+        self.emit(.LocalSet(local))
+        each(i, part, local)?
+    }
+    Ok(nil)
+}
+
+/// Set the slots to the flat values of these parts, one after another.
+fn Gen.lower_parts(self, glue: Glue, types: List<Abi>, of: Parts, slots: List<Int>) -> Result<Nil, Str> {
+    var at = 0
+    self.each_part(glue.abis, of, types, fn(_, part, local) {
+        let start = at
+        at += glue.abis.flat(part).len()
+        self.lower(glue, part, local, slots.slice(start: start, end: at))
+    })
+}
+
+/// Do `each` for the case that the value in the local `value` is, with the ABI's number of it
+/// and what it holds.
+fn Gen.lower_case(self, abis: Abis, ty: Abi, value: Int, each: sync fn(Int, Held) -> Result<Nil, Str>) -> Result<Nil, Str> {
+    let (base, cases, known) = self.both_cases(abis, ty)?
+    let out = self.open(.Block(None))
+    let labels = cases.iter().map(fn(_) { self.open(.Block(None)) }).to_list()
+    self.get_field(local: value, ty: base, field: 0)
+    self.br_table(labels.rev().to_list(), default: out)
+    for (number, case) in cases.iter().enumerate() {
+        self.close()
+        let (at, (_, holds)) = known.iter().enumerate().find(fn(one) { one.1.0 == number }).expect("every case is the world's")
+        let held = match (case.holds, holds) {
+            (.One(one), Some(held_ty)) => {
+                let local = self.local(self.val(one))
+                self.emit_all([.LocalGet(value), .Cast(case.ty), .Get { ty: case.ty, field: 1 }, .LocalSet(local)])
+                Held.One { ty: held_ty, local }
+            }
+            (.Fields(_), Some(held_ty)) => {
+                self.emit_all([.LocalGet(value), .Cast(case.ty)])
+                Held.Fields { types: abis.parts(held_ty).unwrap_or([]), of: Parts { local: self.stash(.Ref(case.ty)), ty: case.ty, first: 1 } }
+            }
+            _ => Held.Nothing,
+        }
+        each(at, held)?
+        self.br(out)
+    }
+    self.close()
+    Ok(nil)
+}
+
+/// With a string or list on the stack, push its address in memory, where it is copied, and
+/// its length.
+fn Gen.lower_buffer(self, glue: Glue, ty: Abi) -> Result<Nil, Str> {
+    let m = self.c.m
+    let squire = glue.abis.squire(ty)
+    // How to copy it, and the struct whose first field is its length: a string's is its
+    // array's.
+    let (copy, counted) = match ty {
+        .Text => (m.rt("str_to_mem"), None),
+        .List(.Integer(.U8)) => (m.rt("bytes_to_mem"), Some(m.rt_type("buf"))),
+        .List(item) => (self.c.lower_list(glue, item)?, Some(self.c.list_parts(squire)?.0)),
+        _ => return Err("not a string or a list"),
+    }
+    let local = self.local(self.val(squire))
+    self.emit_all([.LocalTee(local), .Call(copy), .LocalGet(local), match counted { Some(list_ty) => .Get { ty: list_ty, field: 0 }, None => .ArrayLen }])
+    Ok(nil)
+}
+
+/// The function that copies a list to memory, and gives its address.
+fn Compiler.lower_list(self, glue: Glue, item: Abi) -> Result<Int, Str> {
+    let squire = glue.abis.squire(item)
+    let (list_ty, array, _) = self.list_parts(.List(squire))?
+    let (size, _) = glue.abis.layout(item)
+    self.helper("lower list of {item}", .Nil, [.Ref(list_ty)], Some(.I32), fn(gen) {
+        let n = gen.local(.I32)
+        let ptr = gen.local(.I32)
+        let i = gen.local(.I32)
+        let at = gen.local(.I32)
+        let items = gen.local(.Ref(array))
+        let value = gen.local(gen.val(squire))
+        gen.length(ty: list_ty, at: 0)
+        // Its size fits a number of 32 bits, unless its items are large.
+        gen.emit_all([.LocalSet(n), .LocalGet(n), EXTEND_U, .I64(size), I64_MUL, .I64(0xffff_ffff), I64_GT_U])
+        gen.when(fn() {
+            gen.text("a list is too long")
+            gen.run("fail")
+        })
+        gen.emit_all([.LocalGet(n), .I32(size), I32_MUL])
+        gen.run("alloc")
+        gen.emit(.LocalSet(ptr))
+        gen.items(ty: list_ty, at: 0)
+        gen.emit(.LocalSet(items))
+        match item.copied_whole() {
+            Some((_, to)) => {
+                gen.emit_all([.LocalGet(items), .LocalGet(n), .LocalGet(ptr)])
+                gen.run(to)
+            }
+            None => gen.count_to(i, end: fn() { gen.emit(.LocalGet(n)) }, body: fn() {
+                gen.emit_all([.LocalGet(ptr), .LocalGet(i), .I32(size), I32_MUL, I32_ADD, .LocalSet(at), .LocalGet(items), .LocalGet(i)])
+                gen.array_get(array, squire)
+                gen.emit(.LocalSet(value))
+                gen.to_memory(glue, item, value, ptr: at, offset: 0)
+            })?,
+        }
+        gen.emit(.LocalGet(ptr))
+        Ok(nil)
+    })
+}
+
+fn Width.store(self) -> Int { match self.bits() { 8 => 0x3c, 16 => 0x3d, 32 => 0x3e, _ => 0x37 } }
+
+fn store_i32(offset: Int) -> Op { .Memory { code: 0x36, align: 2, offset } }
+
+/// Stores which of so many cases a value is.
+fn store_case(cases: Int, offset: Int) -> Op {
+    match discriminant_size(cases) {
+        1 => .Memory { code: 0x3a, align: 0, offset },
+        2 => .Memory { code: 0x3b, align: 1, offset },
+        _ => store_i32(offset),
+    }
+}
+
+test "the number of a case is as small as it can be" {
+    assert_eq([256, 257, 65537].iter().map(fn(cases) { store_case(cases, offset: 4) }).to_list(), [.Memory { code: 0x3a, align: 0, offset: 4 }, .Memory { code: 0x3b, align: 1, offset: 4 }, store_i32(4)])
+}
+
+/// Put the value in the local `value` in memory, at the address in the local `ptr` plus
+/// `offset`.
+pub fn Gen.to_memory(self, glue: Glue, ty: Abi, value: Int, ptr: Int, offset: Int) -> Result<Nil, Str> {
+    let abis = glue.abis
+    if let Some(parts) = abis.parts(ty) {
+        return self.store_parts(glue, parts, Parts { local: value, ty: self.struct_of(abis, ty)?, first: 0 }, ptr, offset)
+    }
+    let cases = abis.cases(ty).len()
+    if cases > 0 {
+        let held_at = offset + abis.payload_at(ty)
+        return self.lower_case(abis, ty, value, fn(number, held) {
+            self.emit_all([.LocalGet(ptr), .I32(number), store_case(cases, offset)])
+            match held {
+                .Nothing => Ok(nil),
+                .One { ty: one, local } => self.to_memory(glue, one, value: local, ptr, offset: held_at),
+                .Fields { types, of } => self.store_parts(glue, types, of, ptr, offset: held_at),
+            }
+        })
+    }
+    self.emit_all([.LocalGet(ptr), .LocalGet(value)])
+    match ty {
+        .Bool => self.emit(.Memory { code: 0x3a, align: 0, offset }),
+        .Integer(width) => self.emit(.Memory { code: width.store(), align: width.align(), offset }),
+        .Float32 => self.emit_all([F32_DEMOTE, .Memory { code: 0x38, align: 2, offset }]),
+        .Float64 => self.emit(.Memory { code: 0x39, align: 3, offset }),
+        .Char => self.emit(store_i32(offset)),
+        .Own(_) | .Borrow(_) => {
+            self.lower_handle(glue, ty)?
+            self.emit(store_i32(offset))
+        }
+        // Both handles at once, the stream's first.
+        .Stream(n) => self.emit_all([.Call(glue.streams[n].lower), .Memory { code: 0x37, align: 2, offset }]),
+        _ => {
+            self.lower_buffer(glue, ty)?
+            let n = self.stash(.I32)
+            self.emit_all([store_i32(offset), .LocalGet(ptr), .LocalGet(n), store_i32(offset + 4)])
+        }
+    }
+    Ok(nil)
+}
+
+/// Put these parts one after another in memory.
+fn Gen.store_parts(self, glue: Glue, types: List<Abi>, of: Parts, ptr: Int, offset: Int) -> Result<Nil, Str> {
+    let places = glue.abis.places(types)
+    self.each_part(glue.abis, of, types, fn(i, part, local) { self.to_memory(glue, part, value: local, ptr, offset: offset + places[i].1) })
+}
