@@ -1,0 +1,118 @@
+fn slow(name: Str, times: Int) -> Int {
+    for i in 0..times { print("{name} {i}"); await yield_now() }
+    times
+}
+fn main() {
+    let a = start slow("a", 2)
+    let b = start slow("b", 1)
+    print("started {a.is_done()}")
+    print(await a.result(), await b.result())
+}
+await main()
+print(await at_once([fn() { await slow("x", 2) }, fn() { await slow("y", 1) }]))
+> started false
+> a 0
+> b 0
+> a 1
+> 2 1
+> x 0
+> y 0
+> x 1
+> [2, 1]
+---
+resource Noisy { name: Str }
+fn Noisy.drop(self) { print("drop {self.name}") }
+fn hold(own noisy: Noisy) -> Int { defer { print("deferred") }; while true { print(noisy.name); await yield_now() } }
+fn main() {
+    let task = start hold(Noisy { name: "x" })
+    await yield_now()
+    let never = start hold(Noisy { name: "y" })
+    print("end {never.is_done()} {task.is_done()}")
+}
+await main()
+fn stops() { let t = start hold(Noisy { name: "z" }); await yield_now(); await t.stop() }
+await stops()
+print("stopped")
+> x
+> end false false
+> deferred
+> drop x
+> drop y
+> z
+> deferred
+> drop z
+> stopped
+---
+class Flag { var up: Bool }
+let flag = Flag { up: false }
+fn raise() { await yield_now(); flag.up = true; print("raised") }
+let _ = await at_once([fn() { await until(fn() { flag.up }); print("saw it") }, fn() { await raise() }])
+let lock = Lock([1])
+fn use_it(name: Str) { await lock.hold(fn(xs) { print("{name} has {xs}"); await yield_now(); print("{name} done") }) }
+let _ = await at_once([fn() { await use_it("a") }, fn() { await use_it("b") }])
+print(await finish(fn() { await yield_now(); 4 }))
+> raised
+> saw it
+> a has [1]
+> a done
+> b has [1]
+> b done
+> 4
+---
+fn forever() -> Int { while true { await yield_now() } }
+fn quick() -> Int { await yield_now(); 7 }
+print(await first_of([fn() { await forever() }, fn() { await quick() }]))
+print(await first_of([fn() { defer { print("cleaned"); await yield_now(); print("all clean") }; await forever() }, fn() { await quick() }]))
+> 7
+> cleaned
+> all clean
+> 7
+---
+fn numbers(n: Int) -> Stream<Int, Str> {
+    for i in 0..n { yield i; await yield_now() }
+    if n > 2 { Err("too many")? }
+}
+fn read(n: Int) -> Result<Int, Str> { var sum = 0; for await x in numbers(n) { sum += x? + 1 }; Ok(sum) }
+print(await read(2), await read(3))
+fn feed(own to: Sender<Int, Str>) { for i in 0..3 { let _ = await to.send(i) }; to.end() }
+fn main() {
+    let s = numbers(3)
+    while let Some(x) = await s.next() { print(x) }
+    let cut = numbers(5)
+    print(await cut.next())
+    let (sender, reader) = pipe("broken")
+    let feeding = start feed(sender)
+    while let Some(x) = await reader.next() { print("read {x}") }
+    await feeding.result()
+}
+await main()
+> Ok(3) Err("too many")
+> Ok(0)
+> Ok(1)
+> Ok(2)
+> Err("too many")
+> Some(Ok(0))
+> read Ok(0)
+> read Ok(1)
+> read Ok(2)
+---
+fn fails() -> Int { await yield_now(); [1][3] }
+fn main() { let t = start fails(); print("going on"); print(await t.result()) }
+await main()
+> going on
+> stops: index 3 is out of range (the length is 1)
+---
+fn waits() { await until(fn() { false }) }
+await waits()
+> stops: every task is waiting, and nothing will wake them
+---
+let f = fn() { await yield_now(); 1 }
+let xs = [f, f]
+print(await at_once(xs), (await xs[0]()) + 1)
+fn gen() -> Iter<Int> { yield 1; await yield_now(); yield 2 }
+for await x in gen() { print(x) }
+print(await gen().map(fn(x) { await yield_now(); x * 2 }).to_list())
+> [1, 1] 2
+> 1
+> 2
+> [2, 4]

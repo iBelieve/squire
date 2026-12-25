@@ -1,0 +1,110 @@
+fn List<T>.repeat(self, n: Int) -> List<T> {
+    assert(n >= 0, "cannot repeat a list {n} times")
+    if n == 0 {
+        return []
+    }
+    assert(self.len() == 0 || n <= 268435456 / self.len(), "lists can hold at most 268435456 items")
+    let half = self.repeat(n / 2)
+    let twice = half + half
+    if n % 2 == 1 { twice + self } else { twice }
+}
+fn Option<T>.expect(own self, why: Str) -> T {
+    match self {
+        Some(value) => value
+        None => while true {
+            assert(false, why)
+        }
+    }
+}
+fn Result<T, E>.expect(own self, why: Str) -> T {
+    match self {
+        Ok(value) => value
+        Err(error) => while true {
+            assert(false, "{why}: {error}")
+        }
+    }
+}
+enum Option<T> { None, Some(T) }
+enum Result<T, E> { Ok(T), Err(E) }
+trait Eq { fn eq(self, other: Self) -> Bool }
+fn assert_eq<T: Eq>(got: T, want: T) -> Nil symmetric(got, want) {
+    let shown = "got {[got]}, want {[want]}"
+    assert(got == want, shown)
+}
+fn List<T: Eq>.contains(self, item: T) -> Bool {
+    for x in self {
+        if x == item {
+            return true
+        }
+    }
+    false
+}
+fn List<T>.get(self, i: Int) -> lent Option<T> {
+    if i >= 0 && i < self.len() { Some(self[i]) } else { None }
+}
+fn List<T>.iter(self) -> Iter<T> {
+    for x in self {
+        yield x
+    }
+}
+fn Range.iter(self) -> Iter<Int> {
+    for i in self {
+        yield i
+    }
+}
+fn Str.chars(self) -> Iter<Char> {
+    for c in self {
+        yield c
+    }
+}
+fn Iter<T>.map<U>(self, f: fn(T) -> U) -> Iter<U> {
+    for await x in self {
+        yield await f(x)
+    }
+}
+fn Iter<T>.filter(self, keep: fn(T) -> Bool) -> Iter<T> {
+    for await x in self {
+        if await keep(x) {
+            yield x
+        }
+    }
+}
+fn Iter<T>.enumerate(self) -> Iter<(Int, T)> {
+    var i = 0
+    for await x in self {
+        yield (i, x)
+        i += 1
+    }
+}
+fn Iter<Int>.sum(self) -> Int {
+    var total = 0
+    for await x in self {
+        total += x
+    }
+    total
+}
+fn Iter<T>.to_list(self) -> List<T> {
+    var out = []
+    for await x in self {
+        out.push(x)
+    }
+    out
+}
+fn Option<T>.map<U>(self, f: fn(T) -> U) -> Option<U> {
+    match self {
+        Some(value) => Some(await f(value))
+        None => None
+    }
+}
+fn Option<T>.unwrap_or(self, default: T) -> lent T {
+    match self {
+        Some(value) => value
+        None => default
+    }
+}
+fn Result<T, E>.map<U>(self, f: fn(T) -> U) -> Result<U, E> {
+    match self {
+        Ok(value) => Ok(await f(value))
+        Err(error) => Err(error)
+    }
+}

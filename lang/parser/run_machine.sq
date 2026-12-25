@@ -1,0 +1,803 @@
+// The interpreter: it runs the steps of code (run_code.sq), one after another, in the frames of
+// the calls that are under way (run_state.sq).
+//
+// One loop runs all of them. A call goes on in a new frame, a return in the one that called, and
+// an Iter's code in a frame that the loop over it goes to and comes back from. Only what cannot
+// wait runs in a loop inside another: a resource's `drop`, a class's `eq`, and the functions of
+// an `at_once` until they first wait.
+use @/rules/is_check
+use @/run_builtins/{out_of_range, range_len}
+use @/run_builtins/Known
+use @/run_code/{Box, Change, Code, Flow, Global, Maker, Place}
+use @/run_compare/{Comparing, Ordering}
+use @/run_limits/{ITEMS_PER_STEP, MOST_FRAMES, MOST_NAMED, MOST_PRINTED, MOST_RUNS, MOST_SHOWN, MOST_STEPS, WORK_PER_STEP}
+use @/run_ints/{bitwise, bool_value, floats, flipped, ints, negated, sized}
+use @/run_owners/abandon
+use @/run_plan/Program
+use @/run_state/{Base, Failed, Frame, Making, Job, Walk}
+use @/run_tasks/stream_of
+use @/run_value/{ERR, Closure, Fields, Kind, Listed, Object, Value, byte_value, bytes_value, int_value, list_value, named_again, ok_value, tuple_value}
+use @/tree/{Function, Op as Sign}
+
+/// A program that runs.
+pub class Machine {
+    program: Program,
+    /// How many items a list may have, and how many bytes a string.
+    max_len: Int,
+    var max_steps: Int,
+    var steps: Int,
+    /// The lines printed.
+    var output: List<Str>,
+    var printed: Int,
+    /// The frame whose code runs, and how many loops there are inside each other.
+    var at: Frame,
+    var runs: Int,
+    /// Where the error is that is on its way, and whether it is of a claim.
+    var failure: Option<Failed>,
+    var is_broken: Bool,
+    /// What reads a file that a const embeds, named on that line.
+    var embed: Option<sync fn(Int, Str) -> Result<Bytes, Str>>,
+    /// The error of each import of the world, and whether code called one.
+    var imports: List<Str>,
+    var is_missing: Bool,
+    /// What globals held before they were set again: it drops at the end.
+    var retired: List<Value>,
+    /// Resources whose owner is done with them while something uses them: they drop after.
+    var unowned: List<Value>,
+    /// The loops that walk something.
+    var walks: List<Walk>,
+    // The tasks (run_tasks.sq).
+    var task: Job,
+    /// Those that can run, in order; those that look for something once another ran; and what
+    /// `start` started that is not done.
+    var queue: List<Job>,
+    var looking: List<Job>,
+    var works: List<Job>,
+    /// The one that has its turn, whether one had since those that look did, and whether it only
+    /// looked itself.
+    var turn: Option<Job>,
+    var has_run: Bool,
+    var has_looked: Bool,
+}
+
+pub fn Machine.new(program: Program, max_len: Int) -> Machine {
+    Machine {
+        program,
+        max_len,
+        max_steps: MOST_STEPS,
+        steps: 0,
+        output: [],
+        printed: 0,
+        at: Frame.new(Code.new(None, shown: "", [], .Value, is_whole: false), [], .Alone, None),
+        runs: 0,
+        failure: None,
+        is_broken: false,
+        embed: None,
+        imports: [],
+        is_missing: false,
+        retired: [],
+        unowned: [],
+        walks: [],
+        task: Job.new(None, 1),
+        queue: [],
+        looking: [],
+        works: [],
+        turn: None,
+        has_run: false,
+        has_looked: false,
+    }
+}
+
+// What a program may use.
+
+/// Count `work` (items copied, bytes read) against the limit on steps.
+pub fn Machine.charge(self, work: Int) -> Result<Nil, Str> { self.charge_steps(work / WORK_PER_STEP) }
+
+fn Machine.charge_steps(self, steps: Int) -> Result<Nil, Str> {
+    self.steps += steps
+    if self.steps > self.max_steps { self.too_long() } else { Ok(nil) }
+}
+
+/// The same for a copy of so many items.
+pub fn Machine.charge_copy(self, items: Int) -> Result<Nil, Str> { self.charge(items * (WORK_PER_STEP / ITEMS_PER_STEP)) }
+
+/// It took too many steps, unless what runs now may not stop halfway.
+fn Machine.too_long(self) -> Result<Nil, Str> { if self.at.is_whole { Ok(nil) } else { Err("stopped after {self.max_steps} steps: is there an endless loop?") } }
+
+/// That a list or a string of `len` may be made.
+pub fn Machine.check_len(self, len: Int) -> Result<Nil, Str> { if len > self.max_len { Err("lists and strings can hold at most {self.max_len} items") } else { Ok(nil) } }
+
+/// Fail if no text can have so many bytes.
+fn Machine.check_text(self, size: Int) -> Result<Nil, Str> { if size > self.max_len { Err("strings can be at most {self.max_len >> 20} MiB") } else { Ok(nil) } }
+
+/// Print a line, or several.
+pub fn Machine.print(self, text: Str) -> Result<Nil, Str> {
+    self.printed += text.byte_len() + 1
+    if self.printed > MOST_PRINTED {
+        return Err("printed more than {MOST_PRINTED / 1024} KiB")
+    }
+    self.output.push_all(text.split("\n"))
+    Ok(nil)
+}
+
+/// The bytes of the file that the code names here.
+pub fn Machine.embedded(self, path: Str) -> Result<Bytes, Str> {
+    let Some(read) = self.embed else { return Err("{path} cannot be read here: a const reads files as its package is built, by squire check, test or squire-mkimage") }
+    read(self.line(), path)
+}
+
+/// The line of the statement at the top level that runs now.
+fn Machine.line(self) -> Int {
+    var frame = self.at
+    while let Some(up) = frame.up {
+        frame = up
+    }
+    frame.line()
+}
+
+// Frames.
+
+pub fn Frame.new(code: Code, own places: List<Value>, base: Base, under: Option<Frame>) -> Frame {
+    let (depth, is_whole) = match under { Some(frame) => (frame.depth + 1, frame.is_whole), None => (0, false) }
+    Frame { code, pc: 0, places, up: None, to: 0, base, depth, is_whole: is_whole || code.is_whole, rest: None, is_stopped: false }
+}
+
+/// The line that it is at.
+pub fn Frame.line(self) -> Int { self.code.lines.get(max(self.pc - 1, 0)).unwrap_or(0) }
+
+/// The frame of a call of the function, with what it is given.
+pub fn Machine.frame(self, closure: Closure, given: List<Value>, base: Base, under: Option<Frame>) -> Result<Frame, Str> {
+    let code = closure.code
+    if !code.is_made {
+        self.program.make(code)?
+    }
+    if given.len() != code.takes {
+        return Err("expected {code.takes} arguments, got {given.len()}")
+    }
+    var places = [Value.Nil].repeat(code.size)
+    for (i, value) in given.iter().enumerate() {
+        places[i] = value
+    }
+    for (i, value) in closure.captured.iter().enumerate() {
+        places[code.takes + i] = value
+    }
+    let frame = Frame.new(code, places, base, under)
+    if frame.depth > MOST_FRAMES { Err("nested too deeply: is there endless recursion?") } else { Ok(frame) }
+}
+
+/// Call the function with what is in the `count` places of the frame from `first`: gives the
+/// frame that goes on.
+fn Machine.enter(self, closure: Closure, from: Frame, first: Int, count: Int, to: Int) -> Result<Frame, Str> {
+    let code = closure.code
+    if !(code.gives is .Value) {
+        from.places[to] = self.started(closure, from.places.slice(start: first, end: first + count), from)?
+        return Ok(from)
+    }
+    if !code.is_made {
+        self.program.make(code)?
+    }
+    if count != code.takes {
+        return Err("expected {code.takes} arguments, got {count}")
+    }
+    if from.depth >= MOST_FRAMES {
+        return Err("nested too deeply: is there endless recursion?")
+    }
+    if self.steps > self.max_steps {
+        self.too_long()?
+    }
+    var places = [Value.Nil].repeat(code.size)
+    for i in 0..count {
+        places[i] = from.places[first + i]
+    }
+    for i in 0..closure.captured.len() {
+        places[count + i] = closure.captured[i]
+    }
+    self.steps += 1
+    let frame = Frame { code, pc: 0, places, up: Some(from), to, base: .Call, depth: from.depth + 1, is_whole: from.is_whole || code.is_whole, rest: None, is_stopped: false }
+    self.at = frame
+    Ok(frame)
+}
+
+/// What a call gives of a function that makes an Iter or a Stream, whose code runs later.
+fn Machine.started(self, closure: Closure, given: List<Value>, under: Frame) -> Result<Value, Str> {
+    if closure.code.gives is .Stream {
+        let frame = self.frame(closure, given, .Alone, Some(under))?
+        return Ok(stream_of(frame))
+    }
+    let lends = match closure.code.def { Some(def) => def.lends_items(given), None => false }
+    let frame = self.frame(closure, given, .Alone, Some(under))?
+    let making = Making { frame, lends, has_started: false, is_done: false, made: None, done: None }
+    frame.base = .Iter(making)
+    Ok(.Hidden(.Iter(making)))
+}
+
+/// Whether the Iter that a call of the function makes lends the items that it was given: one that
+/// it yields of a type that its caller chose is still what something lent it.
+fn Function.lends_items(self, given: List<Value>) -> Bool {
+    let Some(.Fn { params, ret: .Iter { item, .. }, .. }) = self.note.ty else { return false }
+    params.iter().enumerate().any(fn(param) {
+        let (i, ty) = param
+        let is_lent = match given[i] {
+            .Hidden(.Iter(making)) => making.lends,
+            .Fn(_) => false,
+            value => !self.params[i].owned && value.owns(),
+        }
+        is_lent && item.any(fn(of) { match of { .Param(p) => ty.has_param(p), _ => false } })
+    })
+}
+
+/// Call the function for its value, with a loop of its own: it cannot wait.
+pub fn Machine.call(self, f: Value, given: List<Value>) -> Result<Value, Str> {
+    let .Fn(closure) = f else { return Err("only functions can be called") }
+    if !(closure.code.gives is .Value) {
+        return self.started(closure, given, self.at)
+    }
+    // An error that is on its way already stays the one.
+    let before = take(self.failure)
+    let ended = self.run(self.frame(closure, given, .Alone, Some(self.at))?)
+    if before is Some(_) {
+        self.failure = before
+    }
+    ended?.ok_or("a method that cannot suspend did")
+}
+
+// The loop.
+
+/// Run the frame, and what it calls, until that is done, for its value, or the task waits or is
+/// done.
+pub fn Machine.run(self, frame: Frame) -> Result<Option<Value>, Str> {
+    if self.runs >= MOST_RUNS {
+        return Err("nested too deeply: is there endless recursion?")
+    }
+    let outer = self.at
+    self.runs += 1
+    self.at = frame
+    let ended = self.go(frame)
+    if let Err(message) = ended {
+        self.failed(message)
+    }
+    self.runs -= 1
+    self.at = outer
+    ended
+}
+
+fn Machine.go(self, start: Frame) -> Result<Option<Value>, Str> {
+    var frame = start
+    var pc = frame.pc
+    while true {
+        let step = frame.code.steps[pc]
+        pc += 1
+        // So that an error, or what waits here, knows where it is.
+        frame.pc = pc
+        match step {
+            .Ints { sign, a, b, to } => { frame.places[to] = ints_in(sign, a: frame.places[a], b: frame.places[b])? }
+            .IntsBy { sign, a, by, to } => { frame.places[to] = int_by(sign, frame.places[a], by)? }
+            .Unless { cond, to } => if frame.places[cond] is .Bool(false) { pc = to.at },
+            .Copy { from, to } => { frame.places[to] = frame.places[from] }
+            .Set { value, to } => { frame.places[to] = value }
+            .Field { of, at, to } => { frame.places[to] = field(frame.places[of], at)? }
+            .Call { f, first, count, to } => {
+                frame = self.enter(f.closure()?, frame, first, count, to)?
+                pc = frame.pc
+            }
+            .Return(from) => {
+                self.steps += pc
+                let value = frame.places[from]
+                if let Some(up) = frame.up and frame.base is .Call {
+                    up.places[frame.to] = value
+                    frame = up
+                } else {
+                    match self.returned(frame, value)? {
+                        .On(next) => { frame = next }
+                        .Done(given) => return Ok(given),
+                    }
+                }
+                self.at = frame
+                pc = frame.pc
+            }
+            .Item { list: from, index, to } => { frame.places[to] = self.item(list: frame.places[from], index: frame.places[index])? }
+            .Builtin { call, first, count, to } => { frame.places[to] = self.built_in(call, frame.places, first, count)? }
+            .IsCase { of, kind, misfit } => if !frame.places[of].is_kind(kind) { pc = misfit.at },
+            .Go(to) => { pc = to.at }
+            .Again(to) => {
+                self.charge_steps(pc - to.at)?
+                pc = to.at
+            }
+            .Read { global, to } => { frame.places[to] = global.read()? }
+            .When { cond, to } => if frame.places[cond] is .Bool(true) { pc = to.at },
+            .Unbox { from, to } => { frame.places[to] = unboxed(frame.places[from]) }
+            .Count { at, end, to, done } => { pc = counted(frame, at, end, to, done)? }
+            .Next { walk, to, done } => {
+                frame = self.next(frame, frame.places[walk], to, done)?
+                pc = frame.pc
+            }
+            .Math { sign, a, b, to } => { frame.places[to] = self.math(sign, a: frame.places[a], b: frame.places[b])? }
+            .CallValue { f, first, count, to } => {
+                frame = self.enter(frame.places[f].closure()?, frame, first, count, to)?
+                pc = frame.pc
+            }
+            .Make(maker) => self.make(frame, maker)?,
+            .Change(change) => self.change(frame, change)?,
+            .Flow(flow) => {
+                let Some(next) = self.flow(frame, flow)? else { return Ok(None) }
+                frame = next
+                self.at = frame
+                pc = frame.pc
+            }
+            .Goes(way) => { way.is_taken = true }
+        }
+    }
+}
+
+fn ints_in(sign: Sign, a: Value, b: Value) -> Result<Value, Str> {
+    let (.Integer { n: x, .. }, .Integer { n: y, .. }) = (a, b) else { return Err(no_int(sign)) }
+    ints(sign, a: x, b: y)
+}
+
+fn int_by(sign: Sign, a: Value, by: Int) -> Result<Value, Str> {
+    let .Integer { n, .. } = a else { return Err(no_int(sign)) }
+    ints(sign, a: n, b: by)
+}
+
+/// Start the next round of a loop over a range, if there is one: gives where the frame goes on.
+fn counted(frame: Frame, at: Int, end: Int, to: Int, done: Place) -> Result<Int, Str> {
+    let (.Integer { n, .. }, .Integer { n: last, .. }) = (frame.places[at], frame.places[end]) else { return Err("a loop over what is no range") }
+    if n >= last {
+        return Ok(done.at)
+    }
+    frame.places[to] = frame.places[at]
+    frame.places[at] = int_value(n + 1)
+    Ok(frame.pc)
+}
+
+fn no_int(sign: Sign) -> Str { "bad operands for {sign.shown()}" }
+
+fn Global.read(self) -> Result<Value, Str> { if let Some(value) = self.value { Ok(value) } else { Err(no_value(self.name)) } }
+
+fn Global.closure(self) -> Result<Closure, Str> { if let Some(.Fn(closure)) = self.value { Ok(closure) } else { Err(no_value(self.name)) } }
+
+fn Value.closure(self) -> Result<Closure, Str> { if let .Fn(closure) = self { Ok(closure) } else { Err("only functions can be called") } }
+
+fn no_value(name: Str) -> Str { "{name} has no value yet (its definition has not run)" }
+
+/// What is in the box, or the value if it is in none.
+fn unboxed(value: Value) -> Value { if let .Hidden(.Box(box)) = value { box.value } else { value } }
+
+/// Call the built-in with the values in `count` places, the first of them `first`.
+fn Machine.built_in(self, call: Known, places: List<Value>, first: Int, count: Int) -> Result<Value, Str> {
+    if call.walks {
+        self.charge_all(places, first, count)?
+    }
+    let run = call.run
+    run(self, places, first, count).map_err(fn(why) { "{call.name}: {why}" })
+}
+
+/// What goes on after a frame returned: another, or whoever ran it, which is given a value or
+/// None.
+enum After { On(Frame), Done(Option<Value>) }
+
+/// The frame, which no other called, gave `value`.
+fn Machine.returned(self, frame: Frame, value: Value) -> Result<After, Str> {
+    match frame.base {
+        .Call | .Alone => return Ok(.Done(Some(value))),
+        .Task(task) => {
+            self.task_gave(task, value)?
+            return Ok(.Done(None))
+        }
+        .Iter(making) => {
+            making.is_done = true
+            let Some(up) = frame.up else { return Err("an Iter that nobody asks") }
+            if let Some(done) = making.done {
+                up.pc = done.at
+            }
+            Ok(.On(up))
+        }
+        .Stream(writer) => {
+            let Some(up) = frame.up else { return Err("a Stream that nobody reads") }
+            writer.is_over = true
+            writer.is_read = false
+            // Ok, unless a `?` in it returned an Err.
+            writer.given = Some(if value is .Nil { ok_value() } else { value })
+            up.places[frame.to] = .Bool(false)
+            Ok(.On(up))
+        }
+    }
+}
+
+/// Charge for looking at all of the values.
+fn Machine.charge_all(self, values: List<Value>, first: Int, count: Int) -> Result<Nil, Str> {
+    var work = 0
+    for i in first..first + count {
+        work += values[i].size()
+    }
+    self.charge(work)
+}
+
+/// About how much work it is to look at all of it.
+fn Value.size(self) -> Int {
+    match self {
+        .Str(text) => text.byte_len(),
+        .List(listed) => listed.len(),
+        .Bytes(buffer) => buffer.of.all.len(),
+        .Secret(of) => of.size(),
+        _ => 1,
+    }
+}
+
+// Errors.
+
+/// An error is on its way out of the frame that runs: note where it is, and end what the frames
+/// keep of others.
+fn Machine.failed(self, message: Str) {
+    let known = take(self.failure).unwrap_or(Failed { message, contract: self.is_broken, line: 0, frames: [] })
+    self.is_broken = false
+    var frames = known.frames
+    var line = known.line
+    var next = Some(self.at)
+    while let Some(frame) = next {
+        line = frame.line()
+        if let Some(def) = frame.code.def {
+            if frames.len() < MOST_NAMED && !is_check(def) {
+                frames = frames + [(def, line)]
+            }
+            if let .Task(task) = frame.base {
+                line = task.line
+            }
+        }
+        next = match frame.base {
+            .Alone => None,
+            .Task(task) => match task.parent { Some(parent) => parent.at, None => None },
+            _ => frame.up,
+        }
+        abandon(self, frame)
+    }
+    self.failure = Some(Failed { line, frames, ..known })
+}
+
+// Items and fields.
+
+/// The field at `at`, of a case too, or all that a case holds.
+fn field(value: Value, at: Int) -> Result<Value, Str> {
+    match value {
+        .Record(fields) | .Tuple(fields) => Ok(fields.values[at]),
+        .Object(object) => object.values.get(at).ok_or("this resource has ended"),
+        .Loan(loan) => field(loan.of, at),
+        .Case { holds: .One(inner), .. } => Ok(inner),
+        .Case { holds: .Fields(fields), .. } => Ok(fields.values[at]),
+        .Secret(of) => Ok(.Secret(field(of, at)?)),
+        _ => Err("internal error: no fields"),
+    }
+}
+
+fn Value.is_kind(self, kind: Kind) -> Bool {
+    match self { .Case { kind: of, .. } => of === kind, _ => false }
+}
+
+fn Machine.item(self, list: Value, index: Value) -> Result<Value, Str> {
+    let .Integer { n: i, .. } = index else { return Err("indexes are Ints") }
+    match list {
+        .List(listed) => {
+            let items = listed.of.all
+            if i >= 0 && i < items.len() { Ok(items[i]) } else { Err(out_of_range(i, len: items.len())) }
+        }
+        .Bytes(buffer) => {
+            let all = buffer.of.all
+            if i >= 0 && i < all.len() { Ok(byte_value(all[i])) } else { Err(out_of_range(i, len: all.len())) }
+        }
+        .Range { start, end } => {
+            let count = range_len(start, end)
+            if i >= 0 && i < count { Ok(int_value(start + i)) } else { Err(out_of_range(i, len: count)) }
+        }
+        .Loan(loan) => self.item(list: loan.of, index),
+        .Secret(of) => Ok(.Secret(self.item(list: of, index)?)),
+        _ => Err("cannot index that"),
+    }
+}
+
+/// Put `new` at `index` of the list: gives what was there.
+fn Machine.put(self, list: Value, index: Value, new: Value) -> Result<Value, Str> {
+    let .Integer { n: i, .. } = index else { return Err("indexes are Ints") }
+    match (list, new) {
+        (.List(listed), _) => {
+            self.changing(listed)?
+            if i < 0 || i >= listed.len() {
+                return Err(out_of_range(i, len: listed.len()))
+            }
+            let items = listed.to_change()
+            listed.holds(new)
+            Ok(replace(items.all[i], new))
+        }
+        (.Bytes(buffer), .Integer { n, .. }) => {
+            self.changing_bytes(buffer)?
+            if i < 0 || i >= buffer.of.all.len() {
+                return Err(out_of_range(i, len: buffer.of.all.len()))
+            }
+            let octets = buffer.to_change()
+            let old = octets.all[i]
+            octets.all[i] = u8(n)
+            Ok(byte_value(old))
+        }
+        (.Loan(loan), _) => self.put(list: loan.of, index, new),
+        (.Secret(of), _) => Ok(.Secret(self.put(list: of, index, new: new.opened())?)),
+        _ => Err("only an item of a list can be taken"),
+    }
+}
+
+// Operators.
+
+pub fn Machine.math(self, sign: Sign, a: Value, b: Value) -> Result<Value, Str> {
+    match (a, b) {
+        (.Integer { width, n: x }, .Integer { n: y, .. }) => return sized(sign, width, a: x, b: y),
+        (.Secret(_), _) | (_, .Secret(_)) => return Ok(.Secret(self.math(sign, a: a.opened(), b: b.opened())?)),
+        (.Float(x), .Float(y)) => return floats(sign, a: x, b: y),
+        _ => {}
+    }
+    match sign {
+        .Equal => Ok(bool_value(self.is_equal(a, b)?)),
+        .NotEqual => Ok(bool_value(!self.is_equal(a, b)?)),
+        .Same => Ok(bool_value(is_same(a, b)?)),
+        .NotSame => Ok(bool_value(!is_same(a, b)?)),
+        .Add => self.joined(a, b),
+        .Less | .LessOrEqual | .Greater | .GreaterOrEqual => {
+            let ordering = Ordering.new(.Numbers)
+            let order = ordering.compare(a, b)
+            self.charge(ordering.work)?
+            Ok(bool_value(match order? {
+                None => false,
+                Some(way) => match sign { .Less => way < 0, .LessOrEqual => way <= 0, .Greater => way > 0, _ => way >= 0 },
+            }))
+        }
+        _ => bitwise(sign, a, b),
+    }
+}
+
+fn is_same(a: Value, b: Value) -> Result<Bool, Str> symmetric(a, b) {
+    match (a.seen(), b.seen()) { (.Object(x), .Object(y)) => Ok(x === y), _ => Err("bad operands for ===") }
+}
+
+/// Whether two values are equal: objects of a class as its `impl Eq` says.
+fn Machine.is_equal(self, a: Value, b: Value) -> Result<Bool, Str> symmetric(a, b) {
+    let comparing = Comparing.new(fn(x, y, _depth) {
+        let name = "{x.shape.name}.eq"
+        let Some(eq) = self.program.global(name).value else { return Err("{x.shape.name} has no eq") }
+        Ok(self.call(eq, [.Object(x), .Object(y)])? is .Bool(true))
+    })
+    let equal = comparing.equal(a, b)
+    self.charge(a.size() + comparing.work)?
+    equal
+}
+
+/// `a + b`, of two strings, Bytes or lists.
+fn Machine.joined(self, a: Value, b: Value) -> Result<Value, Str> {
+    let size = a.size() + b.size()
+    if a is .List(_) { self.charge_copy(size)? } else { self.charge(size)? }
+    let is_long = size > self.max_len
+    match (a, b) {
+        (.Str(x), .Str(y)) => if is_long { Err("strings can be at most {self.max_len >> 20} MiB") } else { Ok(.Str(x + y)) },
+        (.Bytes(x), .Bytes(y)) => if is_long { Err("Bytes can hold at most {self.max_len >> 20} MiB") } else { Ok(bytes_value(x.of.all + y.of.all)) },
+        (.List(x), .List(y)) => if is_long { Err("lists can hold at most {self.max_len} items") } else { Ok(list_value(named_again(x.of.all + y.of.all))) },
+        _ => Err("bad operands for +"),
+    }
+}
+
+// Making values.
+
+fn Machine.make(self, frame: Frame, maker: Maker) -> Result<Nil, Str> {
+    let given = fn(first: Int, count: Int) { frame.places.slice(start: first, end: first + count) }
+    match maker {
+        .Case { kind, from, to } => { frame.places[to] = .Case { kind, holds: .One(frame.places[from]) } }
+        .CaseFields { kind, shape, first, to } => { frame.places[to] = .Case { kind, holds: .Fields(Fields.new(shape, given(first, shape.names.len()))) } }
+        .Record { shape, first, to } => { frame.places[to] = .Record(Fields.new(shape, given(first, shape.names.len()))) }
+        .Object { shape, first, to } => { frame.places[to] = .Object(Object.new(shape, given(first, shape.names.len()))) }
+        .List { first, count, owns, to } => {
+            let listed = Listed.new(given(first, count))
+            match owns { .Its => {}, .Yes => { listed.owns = true }, .Open => { listed.is_open = true } }
+            frame.places[to] = .List(listed)
+        }
+        .Tuple { first, count, to } => { frame.places[to] = tuple_value(given(first, count)) }
+        .Range { start, end, to } => {
+            let (.Integer { n: from, .. }, .Integer { n: past, .. }) = (frame.places[start], frame.places[end]) else { return Err("a range is of Ints") }
+            frame.places[to] = .Range { start: from, end: past }
+        }
+        .Ends { of, start, end } => {
+            let .Range { start: from, end: past } = frame.places[of] else { return Err("a loop over what is no range") }
+            frame.places[start] = int_value(from)
+            frame.places[end] = int_value(past)
+        }
+        .Text { first, count, to } => { frame.places[to] = .Str(self.text(frame.places, first, count)?) }
+        .Fits { first, count } => {
+            var size = 0
+            for part in given(first, count) {
+                if let .Str(text) = part {
+                    size += text.byte_len()
+                }
+            }
+            self.check_text(size)?
+        }
+        .Shown(at) => { frame.places[at] = .Str(frame.places[at].display()) }
+        .Repr(at) => { frame.places[at] = .Str(clipped(frame.places[at].repr())) }
+        .Not(at) => { frame.places[at] = flipped(frame.places[at])? }
+        .Negative(at) => { frame.places[at] = negated(frame.places[at])? }
+        .Function { code, captures, to } => { frame.places[to] = .Fn(Closure { code, captured: captures.iter().map(fn(at) { frame.places[at] }).to_list() }) }
+        .Without { of, path, taken } => if frame.places[taken].owns() {
+            var part = frame.places[of]
+            for at in path {
+                part = field(if let .Loan(loan) = part { loan.of } else { part }, at)?
+            }
+            // What is only lent there is lent on, and that loan ends as the variable does.
+            if part.has_loan() { frame.places[taken] = part.seen().lent() } else { frame.places[of] = without(frame.places[of], path, 0) }
+        }
+        .CaseIndex(at) => {
+            let .Case { kind, .. } = frame.places[at] else { return Err("only a case has an index") }
+            frame.places[at] = int_value(kind.place)
+        }
+    }
+    Ok(nil)
+}
+
+/// The texts in these places, joined.
+fn Machine.text(self, places: List<Value>, first: Int, count: Int) -> Result<Str, Str> {
+    let joined = StrBuilder()
+    for i in first..first + count {
+        if let .Str(part) = places[i] {
+            self.check_text(joined.byte_len() + part.byte_len())?
+            joined.push(part)
+        }
+    }
+    self.charge(joined.byte_len())?
+    Ok(joined.to_str())
+}
+
+/// The text, or its start if that is too long for a message.
+fn clipped(text: Str) -> Str {
+    if text.byte_len() <= MOST_SHOWN {
+        return text
+    }
+    var end = MOST_SHOWN
+    while !text.is_char_start(end) {
+        end -= 1
+    }
+    text.byte_slice(start: 0, end) + "..."
+}
+
+/// The record or tuple with nothing in the field that `path` leads to, from its part `from` on.
+fn without(value: Value, path: List<Int>, from: Int) -> Value {
+    let Some(at) = path.get(from) else { return .Nil }
+    let changed = fn(fields: Fields) {
+        let values = fields.values.iter().enumerate().map(fn(part) { if part.0 == at { without(part.1, path, from + 1) } else { part.1 } }).to_list()
+        Fields { shape: fields.shape, values, owns: fields.owns }
+    }
+    match value {
+        .Record(fields) => .Record(changed(fields)),
+        .Tuple(fields) => .Tuple(changed(fields)),
+        _ => value,
+    }
+}
+
+// Changes.
+
+fn Machine.change(self, frame: Frame, change: Change) -> Result<Nil, Str> {
+    match change {
+        .Keep(owner) => self.keep(frame, owner)?,
+        .Boxed { box, from } => {
+            let .Hidden(.Box(shared)) = frame.places[box] else { return Err("internal error: no box") }
+            shared.value = frame.places[from]
+        }
+        .Field { of, at, from } => {
+            let .Object(object) = frame.places[of].seen() else { return Err("only an object's field can change") }
+            frame.places[from] = replace(object.values[at], frame.places[from])
+        }
+        .Item { list: of, index, from } => { frame.places[from] = self.put(list: frame.places[of], index: frame.places[index], new: frame.places[from])? }
+        .Share(at) => { frame.places[at] = frame.places[at].second_name() }
+        .OwnItems(at) => self.own_items(frame.places[at])?,
+        .Box(at) => { frame.places[at] = .Hidden(.Box(Box { value: .Nil })) }
+        .Emptied(at) => { frame.places[at] = frame.places[at].emptied() }
+        .Global { global, from, retires } => {
+            if retires and let Some(old) = global.value and old.owns() {
+                self.retired.push(old)
+            }
+            global.value = Some(frame.places[from])
+        }
+    }
+    Ok(nil)
+}
+
+/// Give a list items of its own, or a Map's values.
+fn Machine.own_items(self, value: Value) -> Result<Nil, Str> {
+    match value {
+        .Object(map) => match map.get("values") { Some(values) => self.own_items(values), None => Ok(nil) },
+        .List(listed) => {
+            if listed.owns {
+                return Ok(nil)
+            }
+            // For other tasks, a change of an item is one of the list.
+            let _ = self.leave_walks(listed)
+            if listed.of.is_shared {
+                self.charge_copy(listed.len())?
+                let _ = listed.to_change()
+            }
+            Ok(nil)
+        }
+        _ => Ok(nil),
+    }
+}
+
+// The other ways that code goes.
+
+/// Give the frame that goes on, or None if the task waits.
+fn Machine.flow(self, frame: Frame, flow: Flow) -> Result<Option<Frame>, Str> {
+    match flow {
+        .Is { of, value, misfit } => if !is_like(value: frame.places[of], given: value) { frame.pc = misfit.at },
+        .IsIn { of, low, high, misfit } => if !is_between(frame.places[of], low, high) { frame.pc = misfit.at },
+        .End(held) => return self.end(frame, held),
+        .Yield(item) => return self.yielded(frame, frame.places[item]),
+        .CallTrait { method, first, count, to } => {
+            let name = "{type_key(frame.places[first])}.{method}"
+            let Some(.Fn(closure)) = self.program.global(name).value else { return Err("no method {name}") }
+            return Ok(Some(self.enter(closure, frame, first, count, to)?))
+        }
+        .Start { f, first, count, to } => { frame.places[to] = self.start(frame.places[f], frame.places.slice(start: first, end: first + count), frame.line())? }
+        .Task { call, first, to } => return self.of_tasks(frame, call, first, to),
+        .Clean(starts) => self.clean(starts),
+        .Cleaned => if frame.is_stopped { return self.stop_frame(frame) },
+        .Broken(message) => {
+            self.is_broken = true
+            return Err(frame.places[message].display())
+        }
+        .Left(at) => return Err(match frame.places[at] {
+            .Case { kind, holds: .One(why) } if kind === ERR => why.display(),
+            _ => "return, break or continue outside where it belongs",
+        }),
+        .Assert(message) => return Err("assert: {frame.places[message].display()}"),
+        .Host(import) => {
+            self.is_missing = true
+            return Err(self.imports.get(import).unwrap_or("this import cannot be called here"))
+        }
+        .NoArm(at) => return Err("no arm of this match fits {frame.places[at].repr()}"),
+    }
+    Ok(Some(frame))
+}
+
+/// Whether the value is this one, which a pattern gives.
+fn is_like(value: Value, given: Value) -> Bool {
+    match (value, given) {
+        (.Integer { n: a, .. }, .Integer { n: b, .. }) => a == b,
+        (.Str(a), .Str(b)) => a == b,
+        (.Char(a), .Char(b)) => a == b,
+        (.Bool(a), .Bool(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn is_between(value: Value, low: Int, high: Int) -> Bool {
+    match value {
+        .Integer { width: .U64, n } => n.unsigned() >= low.unsigned() && n.unsigned() <= high.unsigned(),
+        .Integer { n, .. } => n >= low && n <= high,
+        .Char(ch) => int(ch) >= low && int(ch) <= high,
+        _ => false,
+    }
+}
+
+/// The name that the methods of its type go by: `Point`, `List`, `Option`.
+pub fn type_key(value: Value) -> Str {
+    match value {
+        .Nil => "Nil",
+        .Bool(_) => "Bool",
+        .Integer { width, .. } => width.name(),
+        .Float(_) => "Float",
+        .Char(_) => "Char",
+        .Str(_) => "Str",
+        .Bytes(_) => "Bytes",
+        .U8x16(_) => "U8x16",
+        .Mask16(_) => "Mask16",
+        .Secret(_) => "Secret",
+        .List(_) => "List",
+        .Range { .. } => "Range",
+        .Record(fields) => fields.shape.name,
+        .Object(object) => object.shape.name,
+        .Case { kind, .. } => match kind.name.rsplit_once(".") { Some((owner, _)) => owner, None => kind.name },
+        .Loan(loan) => type_key(loan.of),
+        .Hidden(.Iter(_)) => "Iter",
+        .Tuple(_) | .Fn(_) | .Writer(_) | .Started(_) | .Hidden(_) => "",
+    }
+}

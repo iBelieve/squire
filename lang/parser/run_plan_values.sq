@@ -1,0 +1,468 @@
+// The steps of values: names, literals, operators, and what makes a list, a record or a
+// function.
+use @/notes/Note
+use @/run_code/Place
+use @/run_plan/{Known, Plan, hidden}
+use @/run_value/{Shape, Value}
+use @/tree/{CaseName, Expr, ExprKind, FieldValue, Function, Maker, Op as Sign, Part}
+use @/types/Ty
+use @/walk/any_in
+
+/// Put the value of `expr` in the place, as code that only looks at it sees it.
+pub fn Plan.into(self, expr: Expr, to: Int) -> Result<Nil, Str> { self.for_now(fn() { self.value_into(expr, to) }) }
+
+fn Plan.value_into(self, expr: Expr, to: Int) -> Result<Nil, Str> {
+    let kind = expr.runs()
+    if let .Await(inner) = kind {
+        self.awaits += 1
+        self.into(inner, to)?
+        self.awaits -= 1
+        return Ok(nil)
+    }
+    if let Some(value) = self.constant(expr, kind) {
+        self.emit(.Set { value, to })
+        return Ok(nil)
+    }
+    self.simple_value(expr, kind, to)?
+    self.shared(expr, kind, to)
+    Ok(nil)
+}
+
+/// The value is in the place: give it a second name if something goes on having the list that
+/// it is, or lend it once more, as the checker says.
+fn Plan.shared(self, expr: Expr, kind: ExprKind, to: Int) {
+    let note = expr.note
+    self.own_name(note, to)
+    // A part of a value lends it before that ends.
+    if note.borrows && !(kind is .Field { .. } | .Index { .. }) && self.may_own(expr.ty()) {
+        self.emit(.Change(.Keep(.Lend(to))))
+    }
+}
+
+/// The value in the place, which goes on having the name it had, gets items of its own if it
+/// changes, and another name if it is a list's.
+fn Plan.own_name(self, note: Note, to: Int) {
+    if note.item_changes {
+        self.emit(.Change(.OwnItems(to)))
+    }
+    if note.share != .No {
+        self.emit(.Change(.Share(to)))
+    }
+}
+
+/// The value that the expression always has, if it is one that code writes out.
+fn Plan.constant(self, expr: Expr, kind: ExprKind) -> Option<Value> {
+    match kind {
+        .Nil => Some(.Nil),
+        .Bool(b) => Some(.Bool(b)),
+        .Int(n) => Some(.Integer { width: match expr.ty().open() { .Integer(width) => width, _ => .S64 }, n: n.held() }),
+        .Float(x) => Some(.Float(x)),
+        .Char(ch) => Some(if expr.ty().open() is .Integer(_) { Value.Integer { width: .U8, n: int(ch) } } else { .Char(ch) }),
+        .Str(text) => Some(.Str(text)),
+        .Case(case) => Some(.Case { kind: self.program.kind(case.whole()), holds: .Nothing }),
+        _ => None,
+    }
+}
+
+/// The case's name in the whole program: `Shape.Rect`.
+pub fn CaseName.whole(self) -> Str { "{self.owner.means}.{self.name}" }
+
+/// The value in a place of its own.
+pub fn Plan.set(self, value: Value) { self.emit(.Set { value, to: self.place() }) }
+
+fn Plan.simple_value(self, expr: Expr, kind: ExprKind, to: Int) -> Result<Nil, Str> {
+    match kind {
+        .Var(name) | .Argument(name) => self.name_value(name.means, expr.ty(), to),
+        .Binary { op, left, right } => return self.binary(expr, op, left, right, to),
+        .Call { callee, args } => return self.call(expr, callee, expr.all_args(args), to),
+        .Method { base, name, args } => return self.method(expr, base, name, args, to),
+        .Field { base, name } => return self.field(expr, base, name, to),
+        .Index { base, index } => return self.index(expr, base, index, to),
+        .If { cond, then, otherwise } => return self.if_value(expr.note, cond, then, otherwise, to),
+        .Match { subject, arms, form } => return self.match_arms(expr, subject, arms, form, to),
+        .Try(inner) => return self.leave_or_open(expr.note, inner, to),
+        .Not(operand) => {
+            self.into(operand, to)?
+            self.emit(.Make(.Not(to)))
+        }
+        .Negative(operand) => {
+            self.into(operand, to)?
+            self.emit(.Make(.Negative(to)))
+        }
+        .Interp(parts) => return self.interpolated(parts, to),
+        .Fn(def) => self.function(def, to),
+        _ => return self.larger_value(expr, kind, to),
+    }
+    Ok(nil)
+}
+
+/// The value of one that holds others, or statements.
+fn Plan.larger_value(self, expr: Expr, kind: ExprKind, to: Int) -> Result<Nil, Str> {
+    match kind {
+        .List(items) => {
+            let first = self.taken(items)?
+            self.emit(.Make(.List { first, count: items.len(), owns: self.owning(expr.ty()), to }))
+        }
+        .Tuple(parts) => {
+            let first = self.taken(parts)?
+            self.emit(.Make(.Tuple { first, count: parts.len(), to }))
+        }
+        .Record { maker, fields, base } => return self.record(expr, maker, fields, base, to),
+        .Block(body) => return self.block(body, to),
+        .Body(body) => return self.body(body, to),
+        .Defer { body, cleanup } => return self.deferred(body, cleanup, expr.ty(), to),
+        .IfAll { all, otherwise } => return self.if_all(all, otherwise, to),
+        .While { cond, body } => self.while_loop(expr.note, cond, body)?,
+        .WhileLet { pattern, value, body, .. } => self.while_let(expr.note, pattern, value, body)?,
+        .For { name, items, body, .. } => match expr.note.means {
+            Some(loop) => self.stream_loop(items, loop, is_boxed: expr.note.is_boxed)?,
+            None => self.for_loop(expr.note, name, items, body)?,
+        },
+        .Start(call) => return self.start(call, to),
+        .Available(asked) => {
+            self.emit_call(.Call { f: self.program.global("{asked.name.means}.__available"), first: self.next, count: 0, to })
+            return Ok(nil)
+        }
+        _ => return Err("internal error: an expression with no steps"),
+    }
+    if (kind is .While { .. } | .WhileLet { .. } | .For { .. }) {
+        self.emit(.Set { value: .Nil, to })
+    }
+    Ok(nil)
+}
+
+/// The place with the value of `expr`: a variable's own, or a new one.
+pub fn Plan.value(self, expr: Expr) -> Result<Int, Str> {
+    let note = expr.note
+    if note.share == .No && !note.item_changes and let Some(name) = expr.variable() and note.means is None and let Some(known) = self.lookup(name) {
+        if !known.is_boxed && !self.may_own(expr.ty()) {
+            return Ok(known.at)
+        }
+    }
+    let at = self.place()
+    self.into(expr, at)?
+    Ok(at)
+}
+
+/// The value of `expr`, kept while `next` is worked out.
+fn Plan.value_before(self, expr: Expr, next: Expr) -> Result<Int, Str> {
+    let at = self.value(expr)?
+    let Some(name) = expr.variable() else { return Ok(at) }
+    match self.lookup(name) { Some(Known { is_var: true, .. }) if next.may_assign() => {}, _ => return Ok(at) }
+    let kept = self.place()
+    self.emit(.Copy { from: at, to: kept })
+    Ok(kept)
+}
+
+/// Whether working this out may change a variable: it holds statements, or a `take`.
+fn Expr.may_assign(self) -> Bool {
+    any_in(self, into_functions: false, fn(node) {
+        match node {
+            .Stmt(_) => true,
+            .Expr(expr) => match expr.kind { .Call { callee, .. } => callee.variable() is Some("take" | "replace" | "drop"), _ => false },
+        }
+    })
+}
+
+// Names.
+
+fn Plan.name_value(self, name: Str, ty: Ty, to: Int) {
+    match self.lookup(name) {
+        Some(Known { at, is_boxed: true, .. }) => self.emit(.Unbox { from: at, to }),
+        Some(Known { at, .. }) => self.emit(.Copy { from: at, to }),
+        None => self.emit(.Read { global: self.program.global(name), to }),
+    }
+    if self.may_own(ty) {
+        self.emit(.Change(.Keep(.See(to))))
+    }
+}
+
+/// Put the value of `expr` in the place, moved out of the variable that has it if it is a
+/// resource: that is not read again, and has nothing to drop.
+pub fn Plan.take(self, expr: Expr, to: Int) -> Result<Nil, Str> {
+    let note = expr.note
+    if !self.may_own(expr.ty()) || note.means is Some(_) {
+        return self.into(expr, to)
+    }
+    if let .Field { .. } = expr.kind {
+        self.into(expr, to)?
+        if !note.is_lent {
+            self.empty_field(expr, to)?
+        }
+        return Ok(nil)
+    }
+    let Some(name) = expr.variable() else { return self.into(expr, to) }
+    let Some(Known { at, is_boxed, holding, .. }) = self.lookup(name) else { return self.into(expr, to) }
+    // A box's value stays where a closure can reach it, and no resource is in one.
+    if is_boxed {
+        return self.into(expr, to)
+    }
+    if note.borrows {
+        self.emit(.Copy { from: at, to })
+        self.emit(.Change(.Keep(.Lend(to))))
+        self.own_name(note, to)
+        return Ok(nil)
+    }
+    if holding is .Lent || note.is_lent {
+        self.emit(.Copy { from: at, to })
+    } else {
+        self.emit(.Change(.Keep(.Take { from: at, lends: holding is .Unsure, to })))
+    }
+    self.own_name(note, to)
+    Ok(nil)
+}
+
+/// The value at `taken`, which was the field `expr` of a variable, is no longer the
+/// variable's, if it is a resource and the variable owned it.
+fn Plan.empty_field(self, expr: Expr, taken: Int) -> Result<Nil, Str> {
+    var path: List<Int> = []
+    var at = expr
+    while let .Field { base, name } = at.kind {
+        path.push(self.field_of(base.ty(), name)?.0)
+        at = base
+    }
+    if let Some(name) = at.variable() and let Some(Known { at: root, is_boxed: false, holding, .. }) = self.lookup(name) {
+        if !(holding is .Lent) {
+            self.emit(.Make(.Without { of: root, path: path.reverse(), taken }))
+        }
+    }
+    Ok(nil)
+}
+
+/// Move the values into places side by side, and give the first. If a later one leaves, what
+/// is taken drops.
+pub fn Plan.taken(self, values: List<Expr>) -> Result<Int, Str> {
+    let first = self.next
+    let holds = self.held.len()
+    for value in values {
+        let at = self.place()
+        self.take(value, at)?
+        self.hold(value.ty(), at)
+    }
+    self.forget_held(holds)
+    Ok(first)
+}
+
+/// The code holds the value at the place, of this type, until it is handed on.
+pub fn Plan.hold(self, ty: Ty, at: Int) {
+    if self.may_own(ty) {
+        self.held.push(.Drop(at))
+    }
+}
+
+/// A function's value: it captures the names in scope that it uses.
+pub fn Plan.function(self, def: Function, to: Int) {
+    var captured: List<(Str, Bool)> = []
+    var captures: List<Int> = []
+    for name in def.free_names() {
+        // One that its block defines later has a box already.
+        let known = match self.lookup(name) { Some(found) => Some(found), None => self.lookup(hidden(name)) }
+        if let Some(Known { at, is_boxed, .. }) = known {
+            captured.push((name, is_boxed))
+            captures.push(at)
+        }
+    }
+    self.emit(.Make(.Function { code: self.program.code_of(def, captured), captures, to }))
+}
+
+// Fields and items.
+
+/// The fields of the type, in order, and their types.
+pub fn Plan.fields_of(self, ty: Ty) -> List<(Str, Ty)> {
+    match ty {
+        .Tuple(parts) => parts.iter().enumerate().map(fn(part) { ("{part.0}", part.1) }).to_list(),
+        .Named { name, args } => match self.program.checker.known.types.get(name) {
+            Some(info) => match info.body {
+                .Record(fields) => fields.iter().map(fn(field) { (field.0, field.1.with_params(args)) }).to_list(),
+                .Refined(base) => self.fields_of(base),
+                .Enum(_) => [],
+            },
+            None => [],
+        },
+        .Secret(of) => self.fields_of(of),
+        _ => [],
+    }
+}
+
+/// Where the field `name` of a `ty` is, and its type.
+pub fn Plan.field_of(self, ty: Ty, name: Str) -> Result<(Int, Ty), Str> {
+    for (i, (field, of)) in self.fields_of(ty.unlent()).iter().enumerate() {
+        if field == name {
+            return Ok((i, of))
+        }
+    }
+    Err("a {ty.shown()} has no field {name}")
+}
+
+fn Plan.field(self, expr: Expr, base: Expr, name: Str, to: Int) -> Result<Nil, Str> {
+    let of = self.value(base)?
+    let (at, _) = self.field_of(base.ty(), name)?
+    self.emit(.Field { of, at, to })
+    self.part_of(expr, base, of, to)
+    Ok(nil)
+}
+
+/// What is at `to` is a part, which `expr` reads, of the value of `base`: that ends here if
+/// it was made, or lent, just for this.
+fn Plan.part_of(self, expr: Expr, base: Expr, of: Int, to: Int) {
+    if self.may_own(expr.ty()) {
+        self.emit(.Change(.Keep(if expr.note.borrows { .Lend(to) } else { .See(to) })))
+    }
+    if !base.stays() {
+        self.drop_made(base, of)
+    }
+}
+
+fn Plan.index(self, expr: Expr, base: Expr, index: Expr, to: Int) -> Result<Nil, Str> {
+    let holds = self.held.len()
+    let from = self.value_before(expr: base, next: index)?
+    if !base.stays() {
+        self.hold(base.ty(), from)
+    }
+    let i = self.value(index)?
+    self.forget_held(holds)
+    self.item(base.ty(), list: from, index: i, to)
+    self.part_of(expr, base, of: from, to)
+    Ok(nil)
+}
+
+/// The item at `index` of the list, or the Map, a `ty`.
+pub fn Plan.item(self, ty: Ty, list: Int, index: Int, to: Int) {
+    if !(ty is .Named { .. }) {
+        return self.emit(.Item { list, index, to })
+    }
+    let from = self.next
+    let first = self.place()
+    self.emit(.Copy { from: list, to: first })
+    self.emit(.Copy { from: index, to: self.place() })
+    self.emit_call(.Call { f: self.program.global("Map.at"), first, count: 2, to })
+    self.next = from
+}
+
+// Operators.
+
+fn Plan.binary(self, expr: Expr, op: Sign, left: Expr, right: Expr, to: Int) -> Result<Nil, Str> {
+    if op is .And | .Or {
+        return self.either(expr, op is .And, left, right, to)
+    }
+    let ty = left.ty()
+    let a = self.value_before(expr: left, next: right)?
+    // A number in the code needs no place.
+    if ty == .Integer(.S64) and let .Int(n) = right.runs() and right.ty() == .Integer(.S64) && !(op is .To) {
+        self.emit(.IntsBy { sign: op, a, by: n.held(), to })
+        return Ok(nil)
+    }
+    let b = self.value(right)?
+    if op is .To {
+        self.emit(.Make(.Range { start: a, end: b, to }))
+    } else {
+        self.math(op, ty, a, b, to)
+    }
+    Ok(nil)
+}
+
+/// `a op b`, where a is a `ty`.
+pub fn Plan.math(self, sign: Sign, ty: Ty, a: Int, b: Int, to: Int) { self.emit(if ty == .Integer(.S64) { .Ints { sign, a, b, to } } else { .Math { sign, a, b, to } }) }
+
+/// `left && right`, or `left || right`.
+fn Plan.either(self, expr: Expr, is_and: Bool, left: Expr, right: Expr, to: Int) -> Result<Nil, Str> {
+    let past = Place { at: 0 }
+    self.into(left, to)?
+    self.emit(if is_and { .Unless { cond: to, to: past } } else { .When { cond: to, to: past } })
+    self.goes(expr.note, 0)
+    self.into(right, to)?
+    if self.notes_ways() {
+        let end = Place { at: 0 }
+        self.go(end)
+        self.land(past)
+        self.goes(expr.note, 1)
+        self.land(end)
+    } else {
+        self.land(past)
+    }
+    Ok(nil)
+}
+
+// What holds others.
+
+/// A text with code in it.
+fn Plan.interpolated(self, parts: List<Part>, to: Int) -> Result<Nil, Str> {
+    let first = self.next
+    for (n, part) in parts.iter().enumerate() {
+        match part {
+            .Text(text) => self.set(.Str(text)),
+            .Code(expr) => {
+                // What comes after a text that is too long does not run.
+                if n > 1 && !expr.stays() {
+                    self.emit(.Make(.Fits { first, count: n }))
+                }
+                let shown = self.place()
+                self.into(expr, shown)?
+                if self.may_own(expr.ty()) && !expr.stays() {
+                    let made = self.place()
+                    self.emit(.Copy { from: shown, to: made })
+                    self.emit(.Make(.Shown(shown)))
+                    self.emit(.Change(.Keep(.Drop([made]))))
+                    self.next = made
+                } else {
+                    self.emit(.Make(.Shown(shown)))
+                }
+            }
+        }
+    }
+    self.emit(.Make(.Text { first, count: parts.len(), to }))
+    Ok(nil)
+}
+
+/// `Name {{ field: value, ..base }}`: a record, an object, or a case with named fields. The
+/// values are worked out as they are written, and then the defaults.
+fn Plan.record(self, expr: Expr, maker: Maker, given: List<FieldValue>, base: Option<Expr>, to: Int) -> Result<Nil, Str> {
+    let shape = self.program.shape(maker)
+    let first = self.next
+    for _ in shape.names {
+        let _ = self.place()
+    }
+    let holds = self.held.len()
+    var missing = Set.from((0..shape.names.len()).iter())
+    let fill = fn(at: Int, value: Expr) {
+        self.take(value, first + at)?
+        self.hold(value.ty(), first + at)
+        let _ = missing.remove(at)
+        Ok(nil)
+    }
+    for FieldValue { name, value } in given {
+        fill(shape.place_of(name)?, value)?
+    }
+    if let Some(filled) = expr.note.filled {
+        for (at, value) in filled.defaults {
+            fill(at, value)?
+        }
+    }
+    if let Some(whole) = base {
+        let from = self.value(whole)?
+        for at in missing.iter() {
+            self.emit(.Field { of: from, at, to: first + at })
+            // The base goes on having it.
+            self.emit(.Change(.Share(first + at)))
+        }
+    }
+    self.forget_held(holds)
+    match maker {
+        .Case(case) => self.emit(.Make(.CaseFields { kind: self.program.kind(case.whole()), shape, first, to })),
+        .Record(name) => {
+            let is_class = match self.program.checker.known.types.get(name.means) { Some(info) => info.is_class, None => false }
+            self.emit(.Make(if is_class { .Object { shape, first, to } } else { .Record { shape, first, to } }))
+            self.keep_rules(name.means, at: to)
+        }
+    }
+    Ok(nil)
+}
+
+fn Shape.place_of(self, name: Str) -> Result<Int, Str> {
+    for (i, one) in self.names.iter().enumerate() {
+        if one == name {
+            return Ok(i)
+        }
+    }
+    Err("{self.name} has no field {name}")
+}

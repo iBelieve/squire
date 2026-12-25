@@ -1,0 +1,158 @@
+// What a program defines before any of its statements runs: its functions, the methods of its
+// traits and impls, and what its types are.
+use @/boxes/mark_boxes
+use @/run_code/Global
+use @/run_plan/{Gifts, Program}
+use @/run_value/{Closure, Kind, Shape, Value}
+use @/tree/{Function, ImplDef, Stmt, TraitDef, TypeDef}
+
+/// What a program has defined, to put back if what comes next fails.
+pub record Defined { globals: Map<Str, Global>, values: List<(Global, Option<Value>)>, fns: Map<Str, Function>, kinds: Map<Str, Kind>, shapes: Map<Str, Shape>, keepers: Set<Str>, traits: Map<Str, Gifts> }
+
+pub fn Program.defined(self) -> Defined {
+    Defined {
+        globals: self.globals.copy(),
+        values: self.globals.values().map(fn(global) { (global, global.value) }).to_list(),
+        fns: self.fns.copy(),
+        kinds: self.kinds.copy(),
+        shapes: self.shapes.copy(),
+        keepers: self.keepers.copy(),
+        traits: self.traits.copy(),
+    }
+}
+
+/// Give each global the value that it had, and none to those since.
+pub fn Program.reset(self, to: Defined) {
+    for global in self.globals.values() {
+        global.value = None
+    }
+    for (global, value) in to.values {
+        global.value = value
+    }
+}
+
+/// Forget all that was defined since.
+pub fn Program.undo(self, to: Defined) {
+    self.reset(to)
+    self.globals = to.globals.copy()
+    self.fns = to.fns.copy()
+    self.kinds = to.kinds.copy()
+    self.shapes = to.shapes.copy()
+    self.keepers = to.keepers.copy()
+    self.traits = to.traits.copy()
+}
+
+/// Define what the statements do before they run, of which `keepers` are the methods that check
+/// their object's rules. Gives the resources that functions are now in place of.
+pub fn Program.hoist(self, stmts: List<Stmt>, keepers: List<Str>) -> List<Value> {
+    for stmt in stmts {
+        if let .Type(def) = stmt.kind {
+            self.hoist_type(def)
+        }
+    }
+    // Traits before impls, which take their methods.
+    for stmt in stmts {
+        if let .Trait(def) = stmt.kind {
+            self.hoist_trait(def)
+        }
+    }
+    for stmt in stmts {
+        if let .Impl(def) = stmt.kind {
+            self.hoist_impl(def)
+        }
+    }
+    var retired: List<Value> = []
+    for stmt in stmts {
+        if let .Fn(def) = stmt.kind {
+            if let Some(old) = self.give(def.global_name(), def) and old.owns() {
+                retired.push(old)
+            }
+        }
+    }
+    var functions: List<Function> = []
+    for stmt in stmts {
+        functions.push_all(stmt.functions())
+    }
+    mark_boxes(functions, stmts)
+    for name in keepers {
+        self.keepers.insert(name)
+    }
+    retired
+}
+
+/// The global `name` is the function from now on. Gives what it was.
+fn Program.give(self, name: Str, def: Function) -> Option<Value> {
+    let global = self.global(name)
+    let old = global.value
+    global.value = Some(.Fn(Closure { code: self.function(def), captured: [] }))
+    self.fns[name] = def
+    let _ = self.keepers.remove(name)
+    old
+}
+
+/// The functions that the statement defines.
+fn Stmt.functions(self) -> List<Function> {
+    match self.kind {
+        .Fn(def) => [def],
+        .Impl(def) => def.methods,
+        .Trait(def) => def.methods.iter().filter(fn(method) { method.has_body }).map(fn(method) { method.def }).to_list(),
+        _ => [],
+    }
+}
+
+fn Program.hoist_type(self, def: TypeDef) {
+    let name = def.name.means
+    let _ = self.shapes.remove(name)
+    let .Enum(cases) = def.body else { return nil }
+    for (i, case) in cases.iter().enumerate() {
+        let whole = "{name}.{case.name}"
+        let _ = self.shapes.remove(whole)
+        // The interpreter makes some itself.
+        if name != "Option" && name != "Result" {
+            self.kinds[whole] = Kind { name: whole, place: i }
+        }
+    }
+}
+
+/// A trait defined again gives its new methods to the types that have them.
+fn Program.hoist_trait(self, def: TraitDef) {
+    let known = self.gifts(def.name.means)
+    let defaults = def.methods.iter().filter(fn(method) { method.has_body }).map(fn(method) { method.def }).to_list()
+    for (ty, methods) in known.given {
+        for method in defaults {
+            if methods.contains(method.method_name()) {
+                let _ = self.give("{ty}.{method.method_name()}", method)
+            }
+        }
+    }
+    self.traits[def.name.means] = Gifts { defaults, ..known }
+}
+
+fn Program.gifts(self, trait_name: Str) -> Gifts { self.traits.get(trait_name).unwrap_or(Gifts { defaults: [], had: [], given: [] }) }
+
+/// An impl defined again first loses the methods that it gave its type: its trait may have
+/// dropped some.
+fn Program.hoist_impl(self, def: ImplDef) {
+    let ty = def.target.means
+    let known = self.gifts(def.trait_name.means)
+    for method in methods_of(known.had, ty) + methods_of(known.given, ty) {
+        self.global("{ty}.{method}").value = None
+        let _ = self.fns.remove("{ty}.{method}")
+    }
+    for method in def.methods {
+        let _ = self.give(method.global_name(), method)
+    }
+    let named = def.methods.iter().map(fn(method) { method.method_name() }).to_list()
+    let given = known.defaults.iter().filter(fn(method) { !named.contains(method.method_name()) }).to_list()
+    for method in given {
+        let _ = self.give("{ty}.{method.method_name()}", method)
+    }
+    let names = given.iter().map(fn(method) { method.method_name() }).to_list()
+    self.traits[def.trait_name.means] = Gifts { defaults: known.defaults, had: with_methods(known.had, ty, named), given: with_methods(known.given, ty, names) }
+}
+
+fn methods_of(all: List<(Str, List<Str>)>, ty: Str) -> List<Str> {
+    match all.iter().find(fn(one) { one.0 == ty }) { Some((_, methods)) => methods, None => [] }
+}
+
+fn with_methods(all: List<(Str, List<Str>)>, ty: Str, methods: List<Str>) -> List<(Str, List<Str>)> { all.iter().filter(fn(one) { one.0 != ty }).to_list() + [(ty, methods)] }

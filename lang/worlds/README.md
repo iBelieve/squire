@@ -1,11 +1,11 @@
-# Files of a world, run both ways
+# Files of a world
 
 A Squire file that names a WIT world on its first line, starts with
 `use` lines, or is a package file (a `package` line and `interface` and
 `provide` blocks) is a component of that world (`lang/src/module.rs`). The tests in `lang/src/compile/tests.rs`
-run the files here interpreted (`Module`, the reference) and compiled
-(`lang/parser/world_code.sq`), call their exports, give their imports'
-arguments back, and check that both print the same.
+compile the files here (`lang/parser/world_code.sq`), call their exports, give
+their imports' arguments back, and check what they print: against the `.out`
+file, if there is one (`SQUIRE_BLESS=1` writes it), or what the test says.
 
 - `abi.wit`: the worlds, with every WIT type a Squire file can use.
 - `abi.sq`: passes each of them across the boundary, both ways.
@@ -21,11 +21,9 @@ arguments back, and check that both print the same.
   while one waits, the others run. The tests also make several calls of it
   at once, which overlap.
 - `limits.sq`: time limits on work that waits for the host, and what its
-  `defer`s do once it is stopped; `limits.out` is what it prints
-  (`SQUIRE_BLESS=1` writes it).
+  `defer`s do once it is stopped. `stops.out` has how work that is stopped ends.
 - `streams.wit` + `streams.sq`: streams of bytes both ways, alone and in
-  records. Compiled only: the interpreter's host has no streams. The tests
-  (`lang/src/compile/stream_tests.rs`) are its host.
+  records. The tests (`lang/src/compile/stream_tests.rs`) are its host.
 - `uses.sq`: an app that names no world, only `use` lines: its world is
   `squire:console/app` (from `wit/console.wit`) plus what they name.
 - `twice.sq`: an app that imports one interface three times, under two
@@ -34,10 +32,10 @@ arguments back, and check that both print the same.
   (`package`, `interface Forms`, `provide Points`, and `provide
   test:abi/Swapper` serving another package's; `interface Archive` is a
   contract with a resource, which nothing here serves): the test checks
-  the WIT generated from it, then runs it both ways. Some of its functions
+  the WIT generated from it, then runs it. Some of its functions
   have optional and symmetric parameters, which the WIT notes in their
   documentation; `Host.many` in `abi.wit` has such a note written by hand.
 - `respkg.sq`: a package file whose block defines a class and a resource,
   which become WIT resources (constructor, methods, a static function,
-  lent and given): the test checks their WIT, then runs it both ways
+  lent and given): the test checks their WIT, then runs it
   with the harness of `res.sq`.

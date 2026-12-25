@@ -1,4 +1,4 @@
-//! The syntax tree the parser builds and the interpreter walks.
+//! The syntax tree the parser builds, for the parts of the compiler in Rust.
 
 pub use crate::lexer::Pos;
 use crate::types::{Ty, Width};
@@ -32,35 +32,6 @@ pub struct Note {
     pub callee: Option<Ty>,
     /// For the value of `x op= value`: the type of `x`, as a shift's may differ.
     pub target: Option<Ty>,
-    /// For a `while true` with no `break`, that nothing after it runs.
-    pub endless: bool,
-    /// Whether it is a second name for the list it gives.
-    pub share: Share,
-    /// Whether an item of that list changes where it is: `xs` in `xs[0].push(1)`.
-    pub changes: bool,
-    /// Whether it is the list of a `let` name that never goes on to
-    /// anything that keeps it (other than a call the name is lent to).
-    pub only_read: bool,
-    /// Whether the resources in its value, if it holds any, are lent: the
-    /// value counts as a use of each, which dropping it ends.
-    pub lent: bool,
-    /// Whether it only names what is lent so: taking it adds the use.
-    pub borrows: bool,
-}
-
-/// How much of a second name for a list an expression is. Two names
-/// share the items until code changes one of them: that one gets items of
-/// its own first.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Share {
-    /// None: whatever held the list is done with it.
-    #[default]
-    No,
-    /// One if the list comes out of a value that something else may hold
-    /// too, like `Some(xs)`. The list knows, when the code is compiled.
-    IfHeld,
-    /// One: the list goes on where it is.
-    Yes,
 }
 
 impl<T> At<T> {
@@ -70,26 +41,6 @@ impl<T> At<T> {
             node,
             note: None,
         }
-    }
-
-    /// How the expression shares the list it gives.
-    pub fn share(&self) -> Share {
-        self.note.as_ref().map_or(Share::No, |note| note.share)
-    }
-
-    /// Whether an item of the list changes where it is.
-    pub fn changes(&self) -> bool {
-        self.note.as_ref().is_some_and(|note| note.changes)
-    }
-
-    /// Whether the resources in its value are lent.
-    pub fn is_lent(&self) -> bool {
-        self.note.as_ref().is_some_and(|note| note.lent)
-    }
-
-    /// Whether it only names what is lent.
-    pub fn borrows(&self) -> bool {
-        self.note.as_ref().is_some_and(|note| note.borrows)
     }
 
     /// The type of a checked expression.
@@ -106,56 +57,6 @@ impl<T> At<T> {
     pub fn callee_ty(&self) -> Option<&Ty> {
         self.note.as_ref()?.callee.as_ref()
     }
-}
-
-impl At<Expr> {
-    /// If this is the item of a list that is to change where it is, as
-    /// `xs[0][i]` in `xs[0][i].push(1)`: `xs`, and the indexes after it.
-    pub fn steps(&self) -> Option<(&At<Expr>, Vec<&At<Expr>>)> {
-        let mut indexes = Vec::new();
-        let mut at = self;
-        while let Expr::Index(base, index) = &at.node
-            && base.changes()
-        {
-            indexes.push(&**index);
-            at = base;
-        }
-        indexes.reverse();
-        (!indexes.is_empty()).then_some((at, indexes))
-    }
-
-    /// Whether evaluating this only reads: no code of the program runs,
-    /// and no list gets a second name.
-    pub fn only_reads(&self) -> bool {
-        self.share() == Share::No
-            && match &self.node {
-                Expr::Nil
-                | Expr::Bool(_)
-                | Expr::Int(..)
-                | Expr::Float(_)
-                | Expr::Char(..)
-                | Expr::Str(_)
-                | Expr::Var(_)
-                | Expr::Case(_) => true,
-                Expr::Binary(_, a, b) | Expr::Index(a, b) => a.only_reads() && b.only_reads(),
-                Expr::Field(base, _) => base.only_reads(),
-                _ => false,
-            }
-    }
-}
-
-/// Whether a list on the way to an item that changes, which `indexes` lead
-/// to ([`At::steps`]), may get a second name after its items became its own:
-/// as an index is worked out, or one of `args`. Then code finds the item
-/// once more, by the same indexes, just before the change.
-pub fn shares_late(indexes: &[&At<Expr>], args: &[&At<Expr>]) -> bool {
-    !indexes.iter().chain(args).all(|expr| expr.only_reads())
-}
-
-/// Whether `arg`, one of `args`, is an item that changes, on such a way.
-pub fn changes_late(arg: &At<Expr>, args: &[&At<Expr>]) -> bool {
-    arg.steps()
-        .is_some_and(|(_, indexes)| shares_late(&indexes, args))
 }
 
 impl<T> Deref for At<T> {
@@ -179,7 +80,7 @@ pub enum Expr {
     Char(char, bool),
     Str(Rc<str>),
     /// `[a, b]`, and whether its items are resources (the checker says).
-    List(Vec<At<Expr>>, Owns),
+    List(Vec<At<Expr>>),
     Var(Rc<str>),
     /// An enum's case: `.Folder`, `Kind.Folder` or `None`. One that holds a
     /// value is what a [`Expr::Call`] calls: `Some(1)`.
@@ -232,7 +133,7 @@ pub enum Expr {
     /// `Name { field: value, ..base }`, a record or a case with named fields,
     /// and the fields left out that have defaults, with those (the checker
     /// fills them in).
-    Record(Maker, Fields, Option<Box<At<Expr>>>, Option<Box<Filled>>),
+    Record(Maker, Fields, Option<Box<At<Expr>>>, Fields),
     /// `x.field`.
     Field(Box<At<Expr>>, Rc<str>),
     Match(Box<At<Expr>>, Vec<Arm>, Form),
@@ -362,59 +263,6 @@ pub enum Form {
 /// Values for a record's fields, by name.
 pub type Fields = Vec<(Rc<str>, At<Expr>)>;
 
-/// What the checker fills in where a record, class or resource is made.
-#[derive(Debug, Default)]
-pub struct Filled {
-    /// The fields left out, with their defaults.
-    pub defaults: Fields,
-    /// For a generic resource, whether each of its type arguments is a
-    /// resource.
-    pub resources: TypeArgs,
-}
-
-impl Filled {
-    /// The fields left out of `filled`'s, if the checker filled any in.
-    pub fn defaults(filled: &Option<Box<Filled>>) -> &[(Rc<str>, At<Expr>)] {
-        filled.as_ref().map_or(&[], |filled| &filled.defaults)
-    }
-}
-
-/// The bit of the type parameter `i` in [`Owns`]. Only the first 64 can stand
-/// for a resource: the checker refuses one for others, which have no bit.
-pub fn param_bit(i: usize) -> u64 {
-    1u64.checked_shl(i as u32).unwrap_or(0)
-}
-
-/// Whether each type argument of a call is a resource.
-pub type TypeArgs = Vec<Owns>;
-
-/// Whether a type written in a function is a resource, or holds one: in a
-/// generic function, that can depend on its type arguments.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Owns {
-    /// Whatever they are.
-    pub always: bool,
-    /// If any of these type parameters (as bits) stands for one.
-    pub params: u64,
-}
-
-/// Those of `args` (as bits) that are resources, in a call where the type
-/// parameters `resources` are.
-pub fn resource_args(args: &[Owns], resources: u64) -> u64 {
-    args.iter()
-        .enumerate()
-        .filter(|(_, owns)| owns.given(resources))
-        .fold(0, |bits, (i, _)| bits | param_bit(i))
-}
-
-impl Owns {
-    /// Whether it does in a call where the type parameters `resources` (as
-    /// bits) stand for resources.
-    pub fn given(self, resources: u64) -> bool {
-        self.always || self.params & resources != 0
-    }
-}
-
 /// A call's arguments: `(url, body, headers: hs)`. They come in the order of
 /// the parameters, named or not, so they run in the order they are written.
 #[derive(Debug, Default)]
@@ -430,9 +278,6 @@ pub struct Args {
     /// The defaults of the parameters it leaves out, each with its place
     /// among all the arguments (the checker fills them in).
     pub defaults: Vec<(usize, At<Expr>)>,
-    /// If it calls a generic function by name: whether each of its type
-    /// arguments is a resource (the checker says).
-    pub resources: TypeArgs,
 }
 
 impl Args {
@@ -453,14 +298,7 @@ impl Args {
             names,
             given,
             defaults: Vec::new(),
-            resources: Vec::new(),
         })
-    }
-
-    /// The type parameters (as bits) of the function it calls that stand
-    /// for resources, in a call where those in `resources` do.
-    pub fn resources(&self, resources: u64) -> u64 {
-        resource_args(&self.resources, resources)
     }
 
     /// Whether any names its parameter.
@@ -675,7 +513,7 @@ impl Expr {
             Expr::Float(x) => Expr::Float(*x),
             Expr::Char(c, _) => Expr::char(*c),
             Expr::Str(s) => Expr::Str(s.clone()),
-            Expr::List(items, _) => Expr::List(all(items)?, Owns::default()),
+            Expr::List(items) => Expr::List(all(items)?),
             Expr::Tuple(items) => Expr::Tuple(all(items)?),
             Expr::Unary(UnOp::Neg, e) if matches!(e.node, Expr::Float(_)) => {
                 Expr::Unary(UnOp::Neg, Box::new(at(e)?))
@@ -694,7 +532,7 @@ impl Expr {
                     Maker::Record(name) => Maker::Record(name.clone()),
                     Maker::Case(case) => Maker::Case(case.fresh()),
                 };
-                Expr::Record(name, fields.collect::<Option<_>>()?, None, None)
+                Expr::Record(name, fields.collect::<Option<_>>()?, None, Vec::new())
             }
             _ => return None,
         })
@@ -714,7 +552,7 @@ impl Expr {
             (Expr::Char(a, _), Expr::Char(b, _)) => a == b,
             (Expr::Str(a), Expr::Str(b)) => a == b,
             (Expr::Case(a), Expr::Case(b)) => a.same(b),
-            (Expr::List(a, _), Expr::List(b, _)) | (Expr::Tuple(a), Expr::Tuple(b)) => all(a, b),
+            (Expr::List(a), Expr::List(b)) | (Expr::Tuple(a), Expr::Tuple(b)) => all(a, b),
             (Expr::Unary(a, x), Expr::Unary(b, y)) => a == b && x.same_constant(y),
             (Expr::Call(f, a, _), Expr::Call(g, b, _)) => f.same_constant(g) && all(&a.given, &b.given),
             (Expr::Record(a, x, ..), Expr::Record(b, y, ..)) => {
@@ -773,7 +611,7 @@ impl fmt::Display for Constant<'_> {
                 }
                 f.write_str("\"")
             }
-            Expr::List(items, _) => {
+            Expr::List(items) => {
                 f.write_str("[")?;
                 list(f, items)?;
                 f.write_str("]")
@@ -1035,9 +873,6 @@ pub struct Contract {
     pub shown: Vec<(Rc<str>, At<Expr>)>,
 }
 
-/// How much of a value a contract's failure shows, in bytes.
-pub const MAX_SHOWN: usize = 200;
-
 impl Contract {
     /// The parts of what its failure says: before each value shown, and
     /// after them all.
@@ -1152,22 +987,6 @@ impl FnDef {
                     crate::check::params_in(ty, &mut given);
                     is_lent && given.iter().any(|i| made.contains(i))
                 })
-    }
-
-    /// Whether a call of this gives back items of the Iter that its
-    /// parameter `at` is, as `find` does. If that Iter only lends them, the
-    /// code of this has a loan of each, and what it gives is lent too.
-    pub fn gives_items(&self, at: usize) -> bool {
-        let Some(Ty::Fn(params, ret, _)) = &self.ty else {
-            return false;
-        };
-        let Some(Ty::Iter(item, _)) = params.get(at) else {
-            return false;
-        };
-        let (mut items, mut given) = (Vec::new(), Vec::new());
-        crate::check::params_in(item, &mut items);
-        crate::check::params_in(ret, &mut given);
-        ret.shows_params() && given.iter().any(|i| items.contains(i))
     }
 
     /// The parameter beside parameter `i` that a call could swap with it
@@ -1294,11 +1113,6 @@ pub fn loop_head(iter: &At<Expr>) -> &At<Expr> {
         _ => iter,
     }
 }
-
-/// The name, which no program can write, that a loop over a Stream gives
-/// the Stream: `for await x in xs { ... }` is
-/// `while let Some(x) = await LOOP_STREAM.next() { ... }`.
-pub const LOOP_STREAM: &str = "(stream)";
 
 /// The types of the items and of the error of the Stream that the function
 /// `def` writes, if it does: its result is one, and it yields.
@@ -1458,7 +1272,7 @@ pub fn walk_expr<'a>(expr: &'a At<Expr>, into_fns: bool, visit: &mut impl FnMut(
                 walk(&def.body, into_fns, visit);
             }
         }
-        Expr::List(items, _) | Expr::Tuple(items) => {
+        Expr::List(items) | Expr::Tuple(items) => {
             for item in items {
                 go(item, visit);
             }

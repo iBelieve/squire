@@ -1,0 +1,125 @@
+print(int(" 42 "), int("-7"), int('a'), int(u8(9)), int(3.9), int(-3.9), u8(65), u8('A'), char(65), char(u32(960)), str(1.5), str('x'), str([1]), float(3), float(u8(3)))
+> 42 -7 97 9 3 -3 65 65 A π 1.5 x [1] 3.0 3.0
+---
+print(int("4x"))
+> stops: int: "4x" is not an Int
+---
+print(int(0.0 / 0.0))
+> stops: int: NaN does not fit in an Int
+---
+print(int("99999999999999999999"))
+> stops: int: "99999999999999999999" is not an Int
+---
+let n = 300; print(u8(n))
+> stops: u8: 300 does not fit in a U8 (0 to 255)
+---
+let n = -1; print(u64(n))
+> stops: u64: -1 does not fit in a U64 (0 to 18446744073709551615)
+---
+let n = 55296; print(char(n))
+> stops: char: 55296 is not a character's code point
+---
+let n = -1; print(char(n))
+> stops: char: -1 is not a character's code point
+---
+print(float("2.5"), float("-1e3"), float(" 7 "), float("+.5"), float("inf"), float("1e-2"), float("1."))
+> 2.5 -1000.0 7.0 0.5 inf 0.01 1.0
+---
+print(float("x"))
+> stops: float: "x" is not a Float
+---
+print(float(""))
+> stops: float: "" is not a Float
+---
+print(float("1e"))
+> stops: float: "1e" is not a Float
+---
+print(float("1.5x"))
+> stops: float: "1.5x" is not a Float
+---
+print(float("."))
+> stops: float: "." is not a Float
+---
+var xs = [1, 2]; xs.push(3); xs.push_all(xs); xs.insert(0, 9); xs.insert(7, 8); print(xs, xs.pop(), xs.pop_first(), xs, xs.len(), xs[1..3], xs.slice(start: 0, end: 1))
+> [1, 2, 3, 1, 2, 3] 8 9 [1, 2, 3, 1, 2, 3] 6 [2, 3] [1]
+---
+var xs = [1]; xs.insert(3, 1)
+> stops: insert: index 3 is out of range (the length is 1)
+---
+var xs: List<Int> = []; let _ = xs.pop()
+> stops: pop: the list is empty
+---
+var xs: List<Int> = []; let _ = xs.pop_first()
+> stops: pop_first: the list is empty
+---
+let xs = [1]; print(xs[1..3])
+> stops: slice: 1..3 is not within 0..1
+---
+let xs = [1]; print(xs.slice(start: 1, end: 0))
+> stops: slice: 1..0 is not within 0..1
+---
+print(list(0..3), list("héy"), list([1, 2]), list(bytes("ab")), (0..5).len(), (5..0).len(), (2..9)[3])
+> [0, 1, 2] ['h', 'é', 'y'] [1, 2] [97, 98] 5 0 5
+---
+let xs = [1]; print(xs[1])
+> stops: index 1 is out of range (the length is 1)
+---
+let r = 0..3; print(r[3])
+> stops: index 3 is out of range (the length is 3)
+---
+var xs = [3, 1, 2]; xs[0] = 5; xs[1] += 4; print(xs.sort(), xs, ["b", "a"].sort(), [(2, "a"), (1, "b")].sort(), [2.5, 1.5].sort(), ["a", "b"].join("-"))
+> [2, 5, 5] [5, 5, 2] ["a", "b"] [(1, "b"), (2, "a")] [1.5, 2.5] a-b
+---
+print("a,b,,c".split(","), "abc".split(""), "x".hash() == "x".hash(), (1).hash() == (2).hash(), [1, 2] == [1, 2], [1] == [2], [[1]] == [[1]])
+> stops: split: the separator is empty
+---
+var xs = [[1], [2]]; let ys = xs; xs[0].push(5); xs[1] = []; print(xs, ys, take(xs[0]), replace(xs[1], [7]), xs)
+> [[], [7]] [[1], [2]] [1, 5] [] [[], [7]]
+---
+var xs = [1, 2]; fn f() { xs.push(3) }; for _ in xs { f() }
+> stops: push: the list cannot change while a loop walks it
+---
+let xs = [0].repeat(3); print(xs, xs.len())
+> [0, 0, 0] 3
+---
+let _ = list(0..1000000000)
+> stops: list: lists and strings can hold at most 268435456 items
+---
+var b = bytes(2); b.push(7); b.push_str("hé"); b.push_bytes(bytes([u8(1)])); print(b, b.len(), b.pop(), b.pop_first(), b, b[1], b[0..2], b.hex(), bytes("a") + bytes("b"))
+> bytes([0x00, 0x07, 0x68, 0xc3, 0xa9]) 7 1 0 bytes([0x00, 0x07, 0x68, 0xc3, 0xa9]) 7 bytes([0x00, 0x07]) 000768c3a9 bytes([0x61, 0x62])
+---
+var b = bytes(16); b.set_be(0, u32(1)); b.set_le(4, u16(513)); b.set_be(8, u64(258)); print(b, b.u16_be(2), b.u16_le(4), b.u32_be(0), b.u32_le(0), b.u64_be(8), b.u64_le(8)); b.set_bytes(0, bytes("hi")); print(b[0..3])
+> bytes([0x00, 0x00, 0x00, 0x01, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02]) 1 513 1 16777216 258 144396663052566528
+> bytes([0x68, 0x69, 0x00])
+---
+let b = bytes(3); print(b.u32_be(0))
+> stops: u32_be: 4 bytes at 0 are not within the 3 there are
+---
+let b = bytes(3); print(b.u16_be(-1))
+> stops: u16_be: 2 bytes at -1 are not within the 3 there are
+---
+var b = bytes(3); b.set_be(2, u16(1))
+> stops: set_be: 2 bytes at 2 are not within the 3 there are
+---
+var b = bytes(3); b.set_bytes(2, bytes(2))
+> stops: set_bytes: 2 bytes at 2 are not within the 3 there are
+---
+var b = bytes(1); let _ = b.pop(); let _ = b.pop()
+> stops: pop: the Bytes are empty
+---
+var b = bytes(1); b[0] = 5; b[0] += 1; print(b, b == bytes([u8(6)]), b < bytes("z"), bytes("hi").utf8(), bytes([u8(255)]).utf8()); print(b[4])
+> bytes([0x06]) true true Some("hi") None
+> stops: index 4 is out of range (the length is 1)
+---
+print(bytes(-1))
+> stops: bytes: cannot make -1 bytes
+---
+print(bytes(9999999999))
+> stops: bytes: lists and strings can hold at most 268435456 items
+---
+let b = bytes(3); print(b[2..5])
+> stops: slice: 2..5 is not within 0..3
+---
+for x in bytes("ab") { print(x) }
+> 97
+> 98

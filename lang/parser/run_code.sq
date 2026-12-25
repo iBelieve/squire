@@ -1,0 +1,241 @@
+// The steps that a function's code becomes before the interpreter runs it (run_plan.sq makes
+// them, and run_machine.sq runs them).
+//
+// A call has a frame of numbered places: its arguments, then what its closure captured, then
+// its variables and the values that it is working with. Each step names the places that it
+// reads and the one that it sets. What the code does next is always the next step, or the one
+// that a jump leads to, so code that waits, or yields an item, only has to stay where it is.
+use @/notes/Note
+use @/run_builtins/Known
+use @/run_state/{Made, Making, Walk}
+use @/run_value/{Kind, Shape, Value}
+use @/tree/{Function, Op as Sign}
+
+/// The steps of a function, or of a statement at the top level. They are made as it is first
+/// called.
+pub class Code {
+    /// None for a statement at the top level.
+    def: Option<Function>,
+    /// What a function shows as.
+    shown: Str,
+    /// The names that it captured, and whether each is a box.
+    captured: List<(Str, Bool)>,
+    gives: Gives,
+    /// How many arguments it takes.
+    takes: Int,
+    var steps: List<Step>,
+    /// The line of the source that each is on.
+    var lines: List<Int>,
+    /// What it holds at each step where it can wait, or yields an item: if its task stops
+    /// there, or the loop over what it yields ends, that ends.
+    var stops: Map<Int, List<Held>>,
+    /// How many places its frame has.
+    var size: Int,
+    var is_made: Bool,
+    /// Whether nothing may stop it halfway: it changes a Map in several steps.
+    is_whole: Bool,
+}
+
+/// What a call of a function gives.
+pub enum Gives {
+    /// What its code gives.
+    Value,
+    /// An Iter, whose items its code yields, as they are asked for.
+    Iter,
+    /// A Stream, which its code writes as it is read.
+    Stream,
+}
+
+/// What code has to end as it leaves a block, by its place.
+pub enum Held {
+    /// A value that it owns.
+    Drop(Int),
+    /// What it uses (`Made`).
+    Uses(Int),
+    /// A walk of a list, or an Iter.
+    Walk(Int),
+    /// A `defer`, whose code starts there: it runs as the code is stopped.
+    Defer(Place),
+}
+
+/// Where a jump goes: the number of a step, known once the code before that is made.
+pub class Place { var at: Int }
+
+/// Something defined at the top level: a variable or a function.
+pub class Global { name: Str, var value: Option<Value> }
+
+/// A variable that a closure shares with the code around it.
+pub class Box { var value: Value }
+
+/// What only a frame holds.
+pub enum Hidden { Box(Box), Made(Made), Walk(Walk), Iter(Making) }
+
+/// What an Iter shows as; no program can show the others.
+pub fn Hidden.shown(self) -> Str { if self is .Iter(_) { "Iter" } else { "nil" } }
+
+/// A way that the code can go at the expression with this note, and whether it did
+/// (lang/src/risk.rs has the numbers of the ways).
+pub class Way { note: Note, way: Int, var is_taken: Bool }
+
+/// The arguments of a call are `count` places from `first`.
+pub enum Step {
+    /// `a sign b`, of two Ints, and the same where `b` is a number in the code.
+    Ints { sign: Sign, a: Int, b: Int, to: Int },
+    IntsBy { sign: Sign, a: Int, by: Int, to: Int },
+    /// Go on elsewhere if what is in the place is false, or true.
+    Unless { cond: Int, to: Place },
+    Copy { from: Int, to: Int },
+    Set { value: Value, to: Int },
+    /// The field `at` of a record, an object or what a case holds, all that a case holds, or
+    /// the part of a tuple.
+    Field { of: Int, at: Int, to: Int },
+    Call { f: Global, first: Int, count: Int, to: Int },
+    Return(Int),
+    Item { list: Int, index: Int, to: Int },
+    Builtin { call: Known, first: Int, count: Int, to: Int },
+    /// Go to `misfit` unless the value is this case.
+    IsCase { of: Int, kind: Kind, misfit: Place },
+    /// Go on elsewhere: back, if it is a loop's.
+    Go(Place),
+    Again(Place),
+    Read { global: Global, to: Int },
+    When { cond: Int, to: Place },
+    Unbox { from: Int, to: Int },
+    /// The next of the numbers up to what is in `end`, or go to `done`.
+    Count { at: Int, end: Int, to: Int, done: Place },
+    /// The next item of a loop's walk, or go to `done`.
+    Next { walk: Int, to: Int, done: Place },
+    Math { sign: Sign, a: Int, b: Int, to: Int },
+    CallValue { f: Int, first: Int, count: Int, to: Int },
+    Make(Maker),
+    Change(Change),
+    Flow(Flow),
+    Goes(Way),
+}
+
+/// Whether a new list holds resources: some do from the start, and one of what may be a resource
+/// if its items are, or when a list in it gets one.
+pub enum Owning { Yes, Its, Open }
+
+/// The steps that make a value.
+pub enum Maker {
+    Case { kind: Kind, from: Int, to: Int },
+    CaseFields { kind: Kind, shape: Shape, first: Int, to: Int },
+    /// Of the values from `first`: one for each of the shape's fields.
+    Record { shape: Shape, first: Int, to: Int },
+    Object { shape: Shape, first: Int, to: Int },
+    List { first: Int, count: Int, owns: Owning, to: Int },
+    Tuple { first: Int, count: Int, to: Int },
+    Range { start: Int, end: Int, to: Int },
+    /// The ends of a range.
+    Ends { of: Int, start: Int, end: Int },
+    /// The texts, one after another.
+    Text { first: Int, count: Int, to: Int },
+    /// Fail if the texts are too long for one.
+    Fits { first: Int, count: Int },
+    /// How the value in the place shows, there: to `str`, and in a claim that is false.
+    Shown(Int),
+    Repr(Int),
+    Not(Int),
+    Negative(Int),
+    /// A function, which captures what is in these places.
+    Function { code: Code, captures: List<Int>, to: Int },
+    /// Leave nothing in the field that `path` leads to of the record in a place, if what was
+    /// `taken` from there is a resource.
+    Without { of: Int, path: List<Int>, taken: Int },
+    CaseIndex(Int),
+}
+
+/// The steps that change something that code reaches by a name.
+pub enum Change {
+    /// Keep track of who owns a resource.
+    Keep(Owner),
+    /// Set a global. What it held drops at the end, if `retires`.
+    Global { global: Global, from: Int, retires: Bool },
+    /// A new box, with nothing in it.
+    Box(Int),
+    Boxed { box: Int, from: Int },
+    /// Set the field of an object, whose place then has what the field held.
+    Field { of: Int, at: Int, from: Int },
+    /// Set the item of a list or Bytes. Then `from` has what was there.
+    Item { list: Int, index: Int, from: Int },
+    /// What `take` leaves where it finds the value in the place, there.
+    Emptied(Int),
+    /// A second name for the value in the place.
+    Share(Int),
+    /// Give the list or Bytes in the place, or the Map its values, items of its own.
+    OwnItems(Int),
+}
+
+/// The steps that keep track of who owns a resource, and of what is lent.
+pub enum Owner {
+    /// Move the value on, or read it if it holds no resource. If it may be only lent
+    /// (`lends`), one that is stays, and is lent once more.
+    Take { from: Int, lends: Bool, to: Int },
+    /// The value as code that only looks at it sees it.
+    See(Int),
+    /// The value lent once more.
+    Lend(Int),
+    /// Nothing is used yet.
+    Uses(Int),
+    /// A call is given the value in the place `of`: note what that uses.
+    Pass { of: Int, how: Passing, uses: Int },
+    /// The call has all that it was given: what it takes for good is its own now.
+    Passed(Int),
+    /// The call that gave what is in `to` is done with all that it uses, unless that is an
+    /// Iter, which uses it from now on.
+    Done { uses: Int, to: Int },
+    /// End what is in these places, the last first.
+    Drop(List<Int>),
+    /// Start a loop over the value.
+    Walk { of: Int, backwards: Bool, to: Int },
+    /// Start one over the Iter in the place.
+    Iter(Int),
+}
+
+/// How a call gets a value.
+pub enum Passing {
+    /// For good.
+    Own,
+    /// It only looks at it: made just for that, or somewhere that keeps it.
+    Made,
+    Lent,
+}
+
+/// The other ways that code goes.
+pub enum Flow {
+    /// End what code holds, the last first.
+    End(List<Held>),
+    /// Give an item to the loop, or the task, that asked for it.
+    Yield(Int),
+    /// Go to `misfit` unless the value is equal to this one, or in this range.
+    Is { of: Int, value: Value, misfit: Place },
+    IsIn { of: Int, low: Int, high: Int, misfit: Place },
+    /// A method of a trait: that of the type of the first argument.
+    CallTrait { method: Str, first: Int, count: Int, to: Int },
+    /// Start a task that calls the function.
+    Start { f: Int, first: Int, count: Int, to: Int },
+    /// What needs the tasks, or runs other code.
+    Task { call: TaskCall, first: Int, to: Int },
+    /// A `defer` that can wait starts, or is over.
+    Clean(Bool),
+    /// One is over: if the code was stopped, it ends what else it holds.
+    Cleaned,
+    /// Fail: with the message of a claim, or as no arm fits the value, or a `let`'s
+    /// pattern.
+    Broken(Int),
+    /// A statement at the top level leaves with this value: that is an error.
+    Left(Int),
+    Assert(Int),
+    /// Call that import of the world, which nothing here has.
+    Host(Int),
+    NoArm(Int),
+}
+
+/// The built-in functions that wait, start tasks or run a Stream's writer.
+pub enum TaskCall { YieldNow, AtOnce, Look, Written, Stop, Item, Outcome, Done, Result, End, Finish, StopOthers, CleanupLimit, CleanupOver }
+
+pub fn Code.new(def: Option<Function>, shown: Str, captured: List<(Str, Bool)>, gives: Gives, is_whole: Bool) -> Code { Code { def, shown, captured, gives, takes: match def { Some(of) => of.params.len(), None => 0 }, steps: [], lines: [], stops: Map(), size: 0, is_made: false, is_whole } }
+
+/// The name of the function, as errors show it.
+pub fn Code.name(self) -> Str { match self.def { Some(def) => def.title(), None => "" } }

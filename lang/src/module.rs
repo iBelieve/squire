@@ -96,12 +96,11 @@
 //! `crate::wit`) and checks the file against it, so a file that does not
 //! type-check never makes it into an image. Then the WebAssembly GC
 //! compiler compiles it, with glue for each import and export
-//! (`crate::compile::world_module`). [`Module`] runs the same file in the
-//! interpreter, in the same way, as the reference the compiler is tested
-//! against: its top-level code as it starts ([`Module::start`]; compiled,
-//! the [`LIFECYCLE`] export the kernel calls as the instance starts, whose
-//! error fails the instance), and an error in an export printed on the
-//! console, if the world imports it, before the component traps.
+//! (`crate::compile::world_module`). Its top-level code is the [`LIFECYCLE`]
+//! export, which the kernel calls as the instance starts and whose error
+//! fails the instance. An error in an export is printed on the console, if
+//! the world imports it, before the component traps. The interpreter runs
+//! only the file's consts, and its tests, where imports are errors to call.
 //!
 //! WIT names become Squire's: `wall-clock` is `wall_clock` as a value or
 //! function and `WallClock` as a type, and a WIT record `item` or variant
@@ -113,8 +112,7 @@
 //! `tuple<stream<u8>, future<result<_, e>>>`, which is how WASI 0.3 passes
 //! bytes that come as they are read, is Squire's `Stream<Bytes, E>`: what
 //! the future says is how it ended. Generated code turns each into the
-//! other ([`Descriptor::preamble`]). Only compiled files can pass one, not
-//! those this interpreter runs, whose host has no streams.
+//! other ([`Descriptor::preamble`]).
 //!
 //! Resources cross both ways. One the world imports is a Squire resource
 //! (`Tally`) holding its handle, which only generated code sees: its
@@ -135,12 +133,10 @@ use crate::ast::{Block, Constant, StmtKind, WHY_MISSING};
 use crate::check::{Checker, Kind, same_param};
 use crate::diag::{Diagnostic, Kind as DiagKind};
 use crate::front::{self, Refusal};
-use crate::interp::{Flow, Host, Interp, PrintFn, stays};
 use crate::lexer::Pos;
 use crate::package::{Faked, Read, Source};
 use crate::parser::parse;
 use crate::types::{Scheme, Ty, Width};
-use crate::value::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
@@ -1011,13 +1007,6 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
         Ty::func(params, ret)
     }
 
-    /// Whether a call of the async import `func` is cancelled when the task
-    /// that waits for it stops: only the clock's timer is known to end at
-    /// once. The rest go on, for nobody.
-    pub fn can_cancel(&self, func: &Func) -> bool {
-        self.timer.is_some() && func.interface == self.timer
-    }
-
     /// The global name of the import `func` in the file: `wait_for`,
     /// `Counter.add`, or `Clock.now`, a function of an interface.
     pub fn import_name(&self, func: &Func) -> String {
@@ -1310,154 +1299,6 @@ pub const MAX_PART: u32 = 64 << 10;
 /// whose queues take buffers).
 fn faked_type(fakes: &[Faked], name: &str) -> bool {
     fakes.iter().any(|f| f.types.iter().any(|t| *t.name == *name))
-}
-
-/// A Squire file, checked against its world, ready to run.
-pub struct Module {
-    interp: Interp,
-    /// The prelude, the code [`Descriptor::preamble`] made, and the file:
-    /// checked, to run in this order.
-    programs: Vec<Block>,
-    /// Each export's function name, and which of its arguments are
-    /// imported resources lent to it, which it drops (the borrow's
-    /// handle) once it returns.
-    exports: Vec<Export>,
-    /// The resources the world exports that the file handed out.
-    pub tables: Tables,
-}
-
-/// The resources of the types the world exports that the file handed
-/// out, by type: a handle's representation is the index of its slot.
-#[derive(Default)]
-pub struct Tables {
-    tables: std::collections::BTreeMap<u32, Table>,
-}
-
-#[derive(Default)]
-struct Table {
-    slots: Vec<Option<Value>>,
-    free: Vec<u32>,
-}
-
-impl Tables {
-    /// Keep `value`, of type `t`: its representation.
-    pub fn put(&mut self, t: u32, value: Value) -> u32 {
-        let table = self.tables.entry(t).or_default();
-        match table.free.pop() {
-            Some(rep) => {
-                table.slots[rep as usize] = Some(value);
-                rep
-            }
-            None => {
-                table.slots.push(Some(value));
-                table.slots.len() as u32 - 1
-            }
-        }
-    }
-
-    /// The value represented by `rep`, lent.
-    pub fn get(&self, t: u32, rep: u32) -> Result<Value, String> {
-        self.tables
-            .get(&t)
-            .and_then(|table| table.slots.get(rep as usize).cloned().flatten())
-            .ok_or_else(|| format!("no resource {rep}"))
-    }
-
-    /// The value represented by `rep`, taken out: none if it was already.
-    pub fn take(&mut self, t: u32, rep: u32) -> Option<Value> {
-        let table = self.tables.get_mut(&t)?;
-        let value = table.slots.get_mut(rep as usize)?.take()?;
-        table.free.push(rep);
-        Some(value)
-    }
-}
-
-/// What the component model gives a component for each resource it
-/// exports: its `[resource-new]`, `[resource-rep]` and `[resource-drop]`.
-pub trait Intrinsics {
-    /// A new handle owning the resource of type `t` represented by `rep`.
-    fn resource_new(&mut self, t: u32, rep: u32) -> Result<u32, String>;
-    /// The representation of the resource `handle` owns.
-    fn resource_rep(&mut self, t: u32, handle: u32) -> Result<u32, String>;
-    /// Drop `handle`, which the component owns. Its destructor then runs
-    /// for the representation (and finds it taken: see
-    /// `Boundary`'s `lift_resource`).
-    fn resource_drop(&mut self, t: u32, handle: u32) -> Result<(), String>;
-}
-
-/// A component's memory, with its resources: what lifting and lowering
-/// a module's values needs ([`crate::abi::Abi`]).
-pub struct Boundary<'a> {
-    pub mem: &'a mut dyn crate::abi::Memory,
-    pub tables: &'a mut Tables,
-    pub intrinsics: &'a mut dyn Intrinsics,
-}
-
-impl crate::abi::Memory for Boundary<'_> {
-    fn read(&self, ptr: u32, out: &mut [u8]) -> Result<(), String> {
-        self.mem.read(ptr, out)
-    }
-    fn write(&mut self, ptr: u32, data: &[u8]) -> Result<(), String> {
-        self.mem.write(ptr, data)
-    }
-    fn alloc(&mut self, size: u32, align: u32) -> Result<u32, String> {
-        self.mem.alloc(size, align)
-    }
-    fn free(&mut self, ptr: u32, size: u32, align: u32) {
-        self.mem.free(ptr, size, align)
-    }
-
-    /// An exported resource: lent, the one its representation names; owned,
-    /// the one its handle owns, taken out of the table, the handle then
-    /// dropped (its destructor finds nothing to drop).
-    fn lift_resource(
-        &mut self,
-        t: u32,
-        name: &str,
-        imported: bool,
-        own: bool,
-        bits: u32,
-    ) -> Result<Value, String> {
-        match (imported, own) {
-            (true, _) => Ok(crate::abi::imported_resource(name, bits)),
-            (false, false) => self.tables.get(t, bits),
-            (false, true) => {
-                let rep = self.intrinsics.resource_rep(t, bits)?;
-                let value = self
-                    .tables
-                    .take(t, rep)
-                    .ok_or_else(|| format!("no resource {rep}"))?;
-                self.intrinsics.resource_drop(t, bits)?;
-                Ok(value)
-            }
-        }
-    }
-
-    /// An exported resource, owned: kept in the table, and a new handle
-    /// owning it.
-    fn lower_resource(
-        &mut self,
-        t: u32,
-        name: &str,
-        imported: bool,
-        own: bool,
-        value: &Value,
-    ) -> Result<u32, String> {
-        match (imported, own) {
-            (true, _) => crate::abi::imported_handle(name, value),
-            (false, true) => {
-                let ok = matches!(value, Value::Object(o) if *o.name == *name);
-                if !ok {
-                    return Err(format!("expected a {name}, not {}", value.repr()));
-                }
-                let rep = self.tables.put(t, value.clone());
-                self.intrinsics.resource_new(t, rep)
-            }
-            (false, false) => Err(format!(
-                "Squire cannot lend its own {name} to another component yet"
-            )),
-        }
-    }
 }
 
 /// The core names of a world's functions, as `wit-component` expects
@@ -2007,149 +1848,6 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
     Ok((vec![first, file.block], read))
 }
 
-impl Module {
-    /// Parse and check `desc`'s file, and check that it defines every
-    /// export with the type the world gives it. Nothing runs yet.
-    pub fn check(desc: &Descriptor) -> Result<Module, String> {
-        let checked = check_world(desc).map_err(|e| desc.source.locate(e))?;
-        let built = checked.checker.built.clone();
-        let programs = checked.blocks;
-        let exports = desc
-            .exports
-            .iter()
-            .map(|f| {
-                let name: Rc<str> = desc.export_name(f).into();
-                let global = &checked.checker.globals()[&name];
-                let can_start = global.scheme.suspends() || global.starts || desc.passes_stream(f);
-                Export {
-                    name,
-                    lent: lent_imported(desc, f),
-                    can_start,
-                }
-            })
-            .collect();
-        let mut interp = Interp::default();
-        interp.max_steps = u64::MAX;
-        interp.set_constants(built);
-        interp.in_module.set(true);
-        Ok(Module {
-            interp,
-            programs,
-            exports,
-            tables: Tables::default(),
-        })
-    }
-
-    /// Run the file's top-level code (and the prelude's), with `host` to
-    /// call imports and `print` for what it prints.
-    pub fn start(&mut self, host: Rc<dyn Host>, print: Rc<PrintFn>) -> Result<(), String> {
-        self.interp.host = Some(host);
-        self.interp.print_to = Some(print);
-        for program in std::mem::take(&mut self.programs) {
-            self.interp.start();
-            self.interp.hoist_globals(&program);
-            for stmt in &program.stmts {
-                let value = self.interp.run_top(stmt).map_err(|e| e.report(true))?;
-                // A resource made and not kept ends here, as in the REPL.
-                let made = matches!(&stmt.kind, StmtKind::Expr(expr) if !stays(expr));
-                self.interp.finish_value(made.then_some(value))?;
-            }
-            // Globals given new values drop what they held.
-            self.interp.finish()?;
-        }
-        Ok(())
-    }
-
-    /// Call export `index` with `args`, of the types the world says.
-    pub fn call(&mut self, index: usize, args: Vec<Value>) -> Result<Value, String> {
-        let mut values = self.call_all(vec![(index, args)])?;
-        Ok(values.pop().expect("one call"))
-    }
-
-    /// [`call`](Self::call), for calls that overlap ([`Interp::calls`]):
-    /// their results, or the first error, which ends them all.
-    pub fn call_all(&mut self, calls: Vec<(usize, Vec<Value>)>) -> Result<Vec<Value>, String> {
-        let mut names = Vec::new();
-        // Imported resources lent to each call: their handles drop after.
-        let mut temps: Vec<Vec<Value>> = Vec::new();
-        let mut fns = Vec::new();
-        for (index, args) in calls {
-            let Export {
-                name,
-                lent,
-                can_start,
-            } = self.exports.get(index).ok_or("no such export")?.clone();
-            let f = self
-                .interp
-                .globals
-                .borrow()
-                .get(&name)
-                .cloned()
-                .ok_or_else(|| format!("{name} has no value"))?;
-            temps.push(
-                args.iter()
-                    .zip(&lent)
-                    .filter(|(_, lent)| **lent)
-                    .map(|(arg, _)| arg.clone())
-                    .collect(),
-            );
-            names.push(name);
-            fns.push((f, args, can_start));
-        }
-        self.interp.start();
-        let mut values = vec![Value::Nil; fns.len()];
-        self.interp.calls(fns, |i, result| {
-            let name = &names[i];
-            let temps = std::mem::take(&mut temps[i]);
-            match result.and_then(|value| self.interp.drop_all(temps).map(|()| value)) {
-                Ok(value) => values[i] = value,
-                Err(Flow::Error(e)) => return Err(format!("{name}: {}", e.report(true))),
-                Err(_) => return Err(format!("{name}: break or continue outside a loop")),
-            }
-            // Globals the calls gave new values drop what they held.
-            self.interp.finish().map_err(|e| format!("{name}: {e}"))
-        })?;
-        Ok(values)
-    }
-
-    /// The destructor of the exported resource type `t` (named `name`):
-    /// the last handle to the one `rep` represents is gone, so it drops,
-    /// unless the file took it back already.
-    pub fn dtor(&mut self, t: u32, name: &str, rep: u32) -> Result<(), String> {
-        let Some(value) = self.tables.take(t, rep) else {
-            return Ok(());
-        };
-        self.interp.start();
-        match self.interp.drop_value(value) {
-            Ok(()) => {}
-            Err(Flow::Error(e)) => return Err(format!("{name}.drop: {}", e.report(true))),
-            Err(_) => return Err(format!("{name}.drop: break or continue outside a loop")),
-        }
-        self.interp.finish().map_err(|e| format!("{name}.drop: {e}"))
-    }
-}
-
-/// A function that the world exports, as the file defines it.
-#[derive(Clone)]
-struct Export {
-    name: Rc<str>,
-    /// Which parameters are imported resources lent to it.
-    lent: Vec<bool>,
-    /// Whether a call can start tasks: only one that can wait.
-    can_start: bool,
-}
-
-/// Which parameters of `func` are imported resources lent to it.
-pub fn lent_imported(desc: &Descriptor, func: &Func) -> Vec<bool> {
-    func.params
-        .iter()
-        .map(|t| match t {
-            AbiType::Borrow(i) => matches!(desc.types[*i as usize], TypeDef::Resource { imported: true, .. }),
-            _ => false,
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2202,6 +1900,12 @@ mod tests {
         }
     }
 
+    /// Why the world's file does not fit it.
+    fn wrong_with(desc: Descriptor) -> String {
+        let error = check_world(&desc).err().expect("it does not check");
+        desc.source.locate(error)
+    }
+
     const TODO: &str = "// A test.
 world test:todo/list
 
@@ -2248,45 +1952,17 @@ fn all() -> List<Item> { list(items) }
     }
 
     #[test]
-    fn a_module_runs_its_exports_and_calls_its_imports() {
-        let desc = todo_world(TODO);
-        let mut module = Module::check(&desc).unwrap();
-        let printed = Rc::new(RefCell::new(Vec::<String>::new()));
-        let host: Rc<dyn Host> = {
-            let printed = printed.clone();
-            Rc::new(move |import: u32, args: Vec<Value>| {
-                assert_eq!(import, 0);
-                printed
-                    .borrow_mut()
-                    .push(format!("console: {}", args[0].display()));
-                Ok(Value::Nil)
-            })
-        };
-        let print: Rc<dyn Fn(&str)> = {
-            let printed = printed.clone();
-            Rc::new(move |line| printed.borrow_mut().push(line.to_string()))
-        };
-        module.start(host, print).unwrap();
-        let item = module.call(0, vec![Value::str("milk")]).unwrap();
-        assert_eq!(item.repr(), "Item { id: 1, text: \"milk\", done: false }");
-        module.call(0, vec![Value::str("eggs")]).unwrap();
-        let all = module.call(1, vec![]).unwrap();
-        assert!(all.repr().contains("\"eggs\""));
-        assert_eq!(*printed.borrow(), ["console: starting", "added 1", "added 2"]);
-    }
-
-    #[test]
     fn a_module_must_define_its_exports_with_their_types() {
         let source = TODO.replace("fn all() -> List<Item> { list(items) }", "fn all() -> Int { 1 }");
-        let err = Module::check(&todo_world(&source)).err().unwrap();
+        let err = wrong_with(todo_world(&source));
         assert_eq!(
             err,
             "the world exports all, so the file needs a function all : fn() -> List<Item>, not fn() -> Int"
         );
         let source = TODO.replace("fn all()", "fn every()");
-        let err = Module::check(&todo_world(&source)).err().unwrap();
+        let err = wrong_with(todo_world(&source));
         assert!(err.starts_with("the world exports all"), "{err}");
-        let err = Module::check(&todo_world("fn add(text: Str) {}")).err().unwrap();
+        let err = wrong_with(todo_world("fn add(text: Str) {}"));
         assert!(err.contains("starts with the world"), "{err}");
     }
 
@@ -2296,7 +1972,7 @@ fn all() -> List<Item> { list(items) }
             "fn all() -> List<Item> { list(items) }",
             "fn all() -> List<Item> { __host(0, \"hi\") }",
         );
-        let err = Module::check(&todo_world(&source)).err().unwrap();
+        let err = wrong_with(todo_world(&source));
         assert!(err.contains("no function named __host"), "{err}");
     }
 
@@ -2309,47 +1985,19 @@ fn all() -> List<Item> { list(items) }
     }
 
     #[test]
-    fn a_module_drops_the_resources_it_does_not_keep() {
-        let source = TODO.replace(
-            "fn all() -> List<Item> { list(items) }",
-            "resource File { name: Str }
-fn File.drop(self) { print(\"closing {self.name}\") }
-File { name: \"made\" }
-var kept = File { name: \"first\" }
-kept = File { name: \"second\" }
-fn swap() { kept = File { name: \"third\" } }
-fn all() -> List<Item> { swap(); list(items) }",
-        );
-        let mut module = Module::check(&todo_world(&source)).unwrap();
-        let printed = Rc::new(RefCell::new(Vec::<String>::new()));
-        let host: Rc<dyn Host> = Rc::new(|_: u32, _: Vec<Value>| Ok(Value::Nil));
-        let print: Rc<dyn Fn(&str)> = {
-            let printed = printed.clone();
-            Rc::new(move |line| printed.borrow_mut().push(line.to_string()))
-        };
-        module.start(host, print).unwrap();
-        assert_eq!(*printed.borrow(), ["closing made", "closing first"]);
-        module.call(1, vec![]).unwrap();
-        assert_eq!(
-            *printed.borrow(),
-            ["closing made", "closing first", "closing second"]
-        );
-    }
-
-    #[test]
     fn an_imported_interface_is_not_a_value() {
         let source = TODO.replace(
             "fn all() -> List<Item> { list(items) }",
             "let c = console\nfn all() -> List<Item> { list(items) }",
         );
-        let err = Module::check(&todo_world(&source)).err().unwrap();
+        let err = wrong_with(todo_world(&source));
         assert!(err.contains("console"), "{err}");
     }
 
     #[test]
     fn errors_keep_the_file_s_line_numbers() {
         let source = TODO.replace("    items.push(item)", "    items.push(1)");
-        let err = Module::check(&todo_world(&source)).err().unwrap();
+        let err = wrong_with(todo_world(&source));
         assert!(err.starts_with("type error: line 9:"), "{err}");
     }
 

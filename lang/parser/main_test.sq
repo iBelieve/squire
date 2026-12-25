@@ -82,6 +82,19 @@ test "checked code is sent with what the checker found out" {
     assert_eq((checker.is_pure("P.more"), checker.stays_inside("P.more")), (Pure.Yes, true))
 }
 
+/// A world with the import `C.f`, which gives an Int.
+fn world_of_c(waits: Bool) -> World {
+    let call = if waits { "await __host(0, 0, n)" } else { "__host(0, 0, n)" }
+    let param = ImportParam { name: "n", is_named: false, default: None, is_symmetric: false }
+    World {
+        preamble: "record C {{}}\nfn C.f(n: Int) -> Int {{ {call} }}",
+        line: 1 << 30,
+        waits: [waits],
+        optional: [("C.g", "C", true)],
+        imports: [Import { name: "C.f", params: [param], is_async: waits }],
+    }
+}
+
 test "a program is read, and then checked with its world" {
     let checker = begun()?
     let file = Source { path: "a.sq", package: 0, module: "", line: 1, text: "use a:b/C\nfn x() -> Int {{ await C.f(1) }}\n" }
@@ -89,15 +102,7 @@ test "a program is read, and then checked with its world" {
     let read = fn(tests: Bool) { checker.read(sources, ["C"], tests, "").map_err(fn(all) { all[0].message }) }
     // It has no fakes, and passes nothing on.
     assert_eq(read(true)?.numbers, [0, 0, 0])
-    let param = ImportParam { name: "n", is_named: false, default: None, is_symmetric: false }
-    let world = World {
-        preamble: "record C {{}}\nfn C.f(n: Int) -> Int {{ await __host(0, 0, n) }}",
-        line: 100,
-        waits: [true],
-        optional: [("C.g", "C", true)],
-        imports: [Import { name: "C.f", params: [param], is_async: true }],
-    }
-    let checked = checker.files(Some(world), true).map_err(why)?
+    let checked = checker.files(Some(world_of_c(waits: true)), true).map_err(why)?
     assert(checked.texts.contains("fn(Int) -> Int, suspends"), "{checked.texts}")
     checker.undo()
     let _ = read(false)?
@@ -120,7 +125,81 @@ test "a checked program becomes a module" {
     let checker = Checker.new()
     let _ = checker.code("fn twice(n: Int) -> Int {{ n * 2 }}\nlet four = twice(2)", 1, None).map_err(fn(e) { e.problems[0].message })?
     let proofs = Proofs { proved: [], fitting: [], indexes: [], set_indexes: [], math: [], set_math: [], right: [], kept: [], covered: None }
-    let given = Given { runtime: small_runtime(), consts: Consts { numbers: [u32(0)], texts: [], bytes: [] }, proofs, making: .Program }
+    let given = Given { runtime: small_runtime(), proofs, making: .Program }
     // What every module starts with.
     assert_eq(checker.module(given)?.slice(start: 0, end: 8), bytes("\0asm") + bytes([1, 0, 0, 0]))
+}
+
+/// The lines that the prompt shows for an input, and whether it failed.
+fn at_prompt(checker: Checker, input: Str) -> (List<Str>, Bool) {
+    if let Err(refused) = checker.code(input, 1, None) {
+        return ([why(refused)], true)
+    }
+    checker.run(is_long: false)
+}
+
+test "inputs at a prompt run one after another" {
+    let checker = begun()?.fork()
+    assert_eq(at_prompt(checker, "let p = P(1)"), (["p : P"], false))
+    assert_eq(at_prompt(checker, "print(p); p.n"), (["P {{ n: 1 }}", "1 : Int"], false))
+    assert_eq(checker.shown("p"), Some("P {{ n: 1 }}"))
+    // One that fails defines nothing.
+    assert_eq(at_prompt(checker, "let q = 5; let r = [q][q]"), (["q : Int", "error: index 5 is out of range (the length is 1)"], true))
+    assert_eq(at_prompt(checker, "q"), (["1:1: q is not defined"], true))
+    assert_eq(checker.shown("q"), None)
+    assert_eq(at_prompt(checker, "p.more()"), (["2 : Int"], false))
+    assert_eq(at_prompt(checker, "var s = \"xx\"; for _ in 0..19 {{ s = s + s }}"), (["s : Str"], false))
+    assert_eq(at_prompt(checker, "\"{{s}}{{s}}\""), (["error: strings can be at most 1 MiB"], true))
+    assert_eq(checker.reset(), [])
+}
+
+test "text that a program embeds is UTF-8" {
+    let checker = begun()?.fork()
+    let _ = checker.code("const TEXT = embed_text(\"a.txt\")\nprint(TEXT)", 1, None).map_err(why)?
+    // Text cut short, and a byte that starts none.
+    for (given, at) in [([u8(104), 0xc3, 0xa9, 0xe2, 0x82], 3), ([0xff], 0), ([0xf0, 0x9f, 0x98, 0x80, 0x80], 4)] {
+        let built = checker.build([Embedded { line: 1, path: "a.txt", given: Ok(bytes(given)) }], notes_ways: false)
+        let message = "const TEXT cannot be worked out as the program is built: embed_text: a.txt is not UTF-8 text (at byte {at}): embed_bytes reads any file"
+        assert_eq(match built { Err(.Wrong(problem)) => problem.message, _ => "it is built" }, message)
+    }
+}
+
+test "a program's consts, tests and functions run" {
+    let checker = begun()?.fork()
+    let source = "const TEXT = embed_text(\"a.txt\")\nvar n = 1\nfn same(p: P) -> P {{ if p.n > 1 {{ p }} else {{ P {{ n: n }} }} }}\ntest \"it adds\" {{ print(TEXT); n += same(P(2)).n; print(n) }}\nprint(\"{{TEXT}}{{n}}\")"
+    let _ = checker.code(source, 1, None).map_err(why)?
+    assert_eq(checker.build([], notes_ways: true), Err(.Reads { line: 1, path: "a.txt" }))
+    assert_eq(checker.build([Embedded { line: 1, path: "a.txt", given: Ok(bytes("hi")) }], notes_ways: true), Ok(nil))
+    assert_eq(checker.value("TEXT").map(fn(value) { value.texts }), Some(["hi"]))
+    assert_eq(checker.whole(1000), Ran { printed: ["hi", "3", "hi3"], failure: None })
+    assert_eq(checker.test(3, []), Ran { printed: ["hi", "3"], failure: None })
+    // It took one way of the `if`, and called these.
+    let went = checker.went()
+    assert_eq((went.ways.len(), went.called), (1, [("P.new", 4), ("same", 3)]))
+    assert_eq(checker.get_ready([], most_steps: 1000), Ok(nil))
+    // P(2) and P(1), each as one argument.
+    let p = fn(n: Int) { Values { numbers: [1, 9, 0, 1, 1, 2, 7, u32(n), 0], texts: ["P", "n"], floats: [], bytes: [] } }
+    let called = checker.call("same", p(3))
+    assert_eq((called.is_made, called.is_none, called.failure), (true, false, None))
+    assert_eq(checker.last(is_before: false), "P {{ n: 3 }}")
+    let _ = checker.call("same", p(1))
+    assert_eq((checker.last(is_before: false), checker.last(is_before: true), checker.are_equal()), ("P {{ n: 1 }}", "P {{ n: 3 }}", false))
+}
+
+test "the imports of a program are errors in its tests" {
+    let checker = begun()?.fork()
+    let text = "use a:b/C\nlet far = C.f(1)\nvar near = 2\nfn both() -> Int {{ near += far; near }}\nfn one() -> Int {{ near }}\ntest \"near\" {{ print(one()) }}\ntest \"far\" {{ print(both()) }}\ntest \"calls\" {{ print(C.f(2)) }}\n"
+    let file = Source { path: "a.sq", package: 0, module: "", line: 1, text }
+    let _ = checker.read(Sources { files: [file], packages: [], library: false }, ["C"], tests: true, "").map_err(fn(all) { all[0].message })?
+    let _ = checker.files(Some(world_of_c(waits: false)), true).map_err(why)?
+    assert_eq(checker.build([], notes_ways: true), Ok(nil))
+    // The world's two come first.
+    let test_at = fn(place: Int) { checker.test(u32(place), ["C.f is not here"]) }
+    assert_eq(test_at(6), Ran { printed: ["2"], failure: None })
+    let failed = test_at(7).failure
+    assert_eq(
+        failed.map(fn(one) { (one.message, one.line, one.within, one.note) }),
+        Some(("far has no value yet (its definition has not run)", 7, [("both", Some(4))], Some("the let that sets it could not run: C.f is not here"))),
+    )
+    assert_eq(test_at(8).failure.map(fn(one) { one.message }), Some("C.f is not here"))
 }

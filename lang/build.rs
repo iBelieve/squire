@@ -1,7 +1,7 @@
 //! Two things for the language component:
 //!
-//! - It gets a bigger stack than the default 1 MiB, for the interpreter's
-//!   recursion (`interp::MAX_DEPTH`). Keep in step with `STACK_SIZE` in
+//! - It gets a bigger stack than the default 1 MiB, for code that
+//!   goes through deep syntax trees. Keep in step with `STACK_SIZE` in
 //!   src/lib.rs.
 //! - The runtime that compiled programs carry (`rt/`), and the component
 //!   they go in: built here, on the host, so the language component holds

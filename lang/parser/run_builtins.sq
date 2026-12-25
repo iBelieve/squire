@@ -1,0 +1,467 @@
+// What the built-in functions do. Their type rules are in builtins.sq, and how they are
+// compiled is in builtin_code.sq. Those that need the tasks are in run_tasks.sq, and those on
+// text and Bytes in run_text.sq.
+use @/literals/quoted
+use @/run_compare/{Hashing, Ordering}
+use @/run_ints/{bool_value, fitting, low_bits, shown_integer}
+use @/run_machine/Machine
+use @/run_plan/Program
+use @/run_text/texts
+use @/run_value/{Items, Value, byte_value, bytes_value, int_value, list_value, named_again}
+use @/types/Width
+
+/// A built-in function, as code calls it.
+pub class Known {
+    name: Str,
+    /// Whether it looks at all of what it is given, which counts as so many steps.
+    walks: Bool,
+    /// Its arguments are among the values, from that place on, and so many.
+    run: sync fn(Machine, List<Value>, Int, Int) -> Result<Value, Str>,
+}
+
+/// One that looks at all of what it is given.
+pub fn walks(name: Str, run: sync fn(Machine, List<Value>, Int, Int) -> Result<Value, Str>) -> Known { Known { name, walks: true, run } }
+
+/// One that takes no longer for longer lists, or counts that itself.
+pub fn quick(name: Str, run: sync fn(Machine, List<Value>, Int, Int) -> Result<Value, Str>) -> Known { Known { name, walks: false, run } }
+
+/// The Floats of -2^63 and 2^63.
+let LEAST = -9223372036854775808.0
+let PAST = 9223372036854775808.0
+
+/// A node of a Map's tree is `before | after << 20 | level << 40`.
+let BEFORE = 0xfffff
+let AFTER = BEFORE << 20
+let LEVEL = 1 << 40
+
+fn lists() -> List<Known> {
+    [
+        quick("len", length),
+        quick("push", run_push),
+        quick("pop", run_pop),
+        quick("push_all", run_push_all),
+        quick("insert", run_insert),
+        quick("pop_first", run_pop_first),
+        quick("slice", run_slice),
+        walks("list", to_list),
+        walks("sort", run_sort),
+        quick("__graft", grafts),
+    ]
+}
+
+fn numbers() -> List<Known> {
+    [
+        walks("int", fn(_m, args, at, _count) { to_int(args[at]) }),
+        walks("float", fn(_m, args, at, _count) { to_float(args[at]) }),
+        quick("u8", fn(_m, args, at, _count) { convert(args[at], .U8) }),
+        quick("u16", fn(_m, args, at, _count) { convert(args[at], .U16) }),
+        quick("u32", fn(_m, args, at, _count) { convert(args[at], .U32) }),
+        quick("u64", fn(_m, args, at, _count) { convert(args[at], .U64) }),
+        quick("s8", fn(_m, args, at, _count) { convert(args[at], .S8) }),
+        quick("s16", fn(_m, args, at, _count) { convert(args[at], .S16) }),
+        quick("s32", fn(_m, args, at, _count) { convert(args[at], .S32) }),
+        quick("char", fn(_m, args, at, _count) { to_char(args[at]) }),
+        quick("signed", flips),
+        quick("unsigned", flips),
+        quick("low_u8", fn(_m, args, at, _count) { lows(args[at], .U8) }),
+        quick("low_u16", fn(_m, args, at, _count) { lows(args[at], .U16) }),
+        quick("low_u32", fn(_m, args, at, _count) { lows(args[at], .U32) }),
+        quick("wrapping_add", fn(_m, args, at, _count) { wrap(args, at, fn(a, b) { a.wrapping_add(b) }) }),
+        quick("wrapping_sub", fn(_m, args, at, _count) { wrap(args, at, fn(a, b) { a.wrapping_sub(b) }) }),
+        quick("wrapping_mul", fn(_m, args, at, _count) { wrap(args, at, fn(a, b) { a.wrapping_mul(b) }) }),
+        quick("abs", size_of),
+        quick("sqrt", fn(_m, args, at, _count) { match args[at] { .Float(x) => Ok(.Float(x.sqrt())), _ => bad() } }),
+    ]
+}
+
+fn others() -> List<Known> {
+    [
+        walks("print", print_all),
+        walks("str", to_text),
+        quick("min", fn(m, args, at, _count) { one_of(m, args, at, smaller: true) }),
+        quick("max", fn(m, args, at, _count) { one_of(m, args, at, smaller: false) }),
+        quick("hash", hash_of),
+        quick("__key_order", key_order),
+        quick("todo", fn(_m, args, at, count) { Err(if count > 0 { args[at].display() } else { "not written yet" }) }),
+        quick("secret", fn(_m, args, at, _count) { Ok(.Secret(args[at])) }),
+        quick("reveal", fn(_m, args, at, _count) { Ok(args[at].opened()) }),
+        quick("pick", pick_one),
+        quick("equals", run_equals),
+        quick("less_than", run_less_than),
+        quick("any_set", fn(_m, args, at, _count) { match args[at] { .Mask16(m) => Ok(bool_value(m.any_set())), _ => bad() } }),
+        quick("before_first", fn(_m, args, at, _count) { match args[at] { .Mask16(m) => Ok(int_value(m.before_first())), _ => bad() } }),
+    ]
+}
+
+/// The built-in functions, by name.
+pub fn all_builtins() -> Map<Str, Known> { Map.from((lists() + numbers() + others() + texts()).iter().map(fn(known) { (known.name, known) })) }
+
+/// The built-in `name`, for arguments of which one is a secret, or none.
+pub fn Program.builtin(self, name: Str, has_secret: Bool) -> Option<Known> {
+    let known = self.builtins.get(name)?
+    Some(if has_secret && calculates(name) { Known { name, walks: known.walks, run: fn(m, args, at, count) { with_secrets(known, m, args, at, count) } } } else { known })
+}
+
+/// Whether the built-in works with what a secret is of, so that what it gives is one too.
+fn calculates(name: Str) -> Bool { !(name is "print" | "str" | "secret" | "reveal" | "pick") }
+
+fn with_secrets(known: Known, m: Machine, args: List<Value>, at: Int, count: Int) -> Result<Value, Str> {
+    let opened = args.slice(start: at, end: at + count).iter().map(Value.opened).to_list()
+    let run = known.run
+    let made = run(m, opened, 0, count)?
+    // How long it is is no secret.
+    Ok(if known.name == "len" || made is .Nil { made } else { .Secret(made) })
+}
+
+/// The checker sees to it that a built-in gets what it takes.
+pub fn bad() -> Result<Value, Str> { Err("bad arguments") }
+
+pub fn out_of_range(i: Int, len: Int) -> Str { "index {i} is out of range (the length is {len})" }
+
+/// Whether `start..end` is within `0..len`.
+pub fn within(start: Int, end: Int, len: Int) -> Result<Nil, Str> { if 0 <= start && start <= end && end <= len { Ok(nil) } else { Err("{start}..{end} is not within 0..{len}") } }
+
+/// How many Ints `start..end` holds.
+pub fn range_len(start: Int, end: Int) -> Int {
+    if end <= start {
+        return 0
+    }
+    let size = end.wrapping_sub(start)
+    if size < 0 { 0x7fff_ffff_ffff_ffff } else { size }
+}
+
+// Lists.
+
+fn length(_m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    match args[at] {
+        .List(listed) => Ok(int_value(listed.len())),
+        .Bytes(buffer) => Ok(int_value(buffer.of.all.len())),
+        .Range { start, end } => Ok(int_value(range_len(start, end))),
+        _ => bad(),
+    }
+}
+
+fn run_push(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    match (args[at], args[at + 1]) {
+        (.List(listed), item) => {
+            m.changing(listed)?
+            m.check_len(listed.len() + 1)?
+            listed.to_change().all.push(item)
+            listed.holds(item)
+        }
+        (.Bytes(buffer), .Integer { n, .. }) => {
+            m.check_len(buffer.of.all.len() + 1)?
+            buffer.to_change().all.push(u8(n))
+        }
+        _ => return bad(),
+    }
+    Ok(.Nil)
+}
+
+fn run_push_all(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    let (.List(listed), .List(more)) = (args[at], args[at + 1]) else { return bad() }
+    m.changing(listed)?
+    // A copy first: they can be the same list.
+    let copied = named_again(more.of.all)
+    m.charge_copy(copied.len())?
+    m.check_len(listed.len() + copied.len())?
+    listed.to_change().all.push_all(copied)
+    if more.owns {
+        listed.owns = true
+    }
+    Ok(.Nil)
+}
+
+fn run_insert(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    let (.List(listed), .Integer { n: i, .. }) = (args[at], args[at + 1]) else { return bad() }
+    m.changing(listed)?
+    let size = listed.len()
+    if i < 0 || i > size {
+        return Err(out_of_range(i, len: size))
+    }
+    m.charge(size - i)?
+    m.check_len(size + 1)?
+    listed.to_change().all.insert(i, args[at + 2])
+    listed.holds(args[at + 2])
+    Ok(.Nil)
+}
+
+fn run_pop(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> { take_off(m, args[at], first: false) }
+
+fn run_pop_first(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> { take_off(m, args[at], first: true) }
+
+/// Take the first or the last item off a list or Bytes.
+fn take_off(m: Machine, value: Value, first: Bool) -> Result<Value, Str> {
+    match value {
+        .List(listed) => {
+            m.changing(listed)?
+            if listed.len() == 0 {
+                return Err("the list is empty")
+            }
+            // It moves the others.
+            if first {
+                m.charge(listed.len())?
+            }
+            let items = listed.to_change()
+            Ok(if first { items.all.pop_first() } else { items.all.pop() })
+        }
+        .Bytes(buffer) => {
+            if buffer.of.all.len() == 0 {
+                return Err("the Bytes are empty")
+            }
+            if first {
+                m.charge(buffer.of.all.len())?
+            }
+            let octets = buffer.to_change()
+            Ok(byte_value(if first { octets.all.pop_first() } else { octets.all.pop() }))
+        }
+        _ => bad(),
+    }
+}
+
+fn run_slice(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    let (.Integer { n: start, .. }, .Integer { n: end, .. }) = (args[at + 1], args[at + 2]) else { return bad() }
+    match args[at] {
+        .List(listed) => {
+            within(start, end, len: listed.len())?
+            m.charge_copy(end - start)?
+            Ok(list_value(named_again(listed.of.all.slice(start, end))))
+        }
+        .Bytes(buffer) => {
+            within(start, end, len: buffer.of.all.len())?
+            m.charge(end - start)?
+            Ok(bytes_value(buffer.of.all.slice(start, end)))
+        }
+        _ => bad(),
+    }
+}
+
+fn to_list(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    match args[at] {
+        .Range { start, end } => {
+            let size = range_len(start, end)
+            m.check_len(size)?
+            m.charge_copy(size)?
+            Ok(list_value((start..end).iter().map(int_value).to_list()))
+        }
+        .Str(text) => Ok(list_value(text.chars().map(fn(ch) { Value.Char(ch) }).to_list())),
+        .List(listed) => Ok(list_value(named_again(listed.of.all))),
+        .Bytes(buffer) => Ok(list_value(buffer.of.all.iter().map(byte_value).to_list())),
+        _ => bad(),
+    }
+}
+
+fn run_sort(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    let .List(listed) = args[at] else { return bad() }
+    let ordering = Ordering.new(.Placed)
+    let sorted = ordering.sorted(named_again(listed.of.all))
+    m.charge(ordering.work)?
+    Ok(list_value(sorted?))
+}
+
+// Numbers.
+
+/// The number that `value`, an integer or a Char, is, and whether it is one of a U64 that is
+/// no Int: then it is less than 0 here.
+fn number_of(value: Value) -> Option<(Int, Bool)> {
+    match value {
+        .Integer { width, n } => Some((n, width is .U64 && n < 0)),
+        .Char(ch) => Some((int(ch), false)),
+        _ => None,
+    }
+}
+
+fn convert(value: Value, width: Width) -> Result<Value, Str> {
+    let Some((n, is_large)) = number_of(value) else { return bad() }
+    if is_large {
+        return if width is .U64 { Ok(value) } else { no_fit(shown_integer(.U64, n), width) }
+    }
+    match fitting(width, n) { Some(fits) => Ok(fits), None => no_fit("{n}", width) }
+}
+
+fn no_fit(shown: Str, width: Width) -> Result<Value, Str> { Err("{shown} does not fit in {width.a_name()} ({width.min().shown()} to {width.max().shown()})") }
+
+fn to_int(value: Value) -> Result<Value, Str> {
+    match value {
+        .Float(x) => if x >= LEAST && x < PAST { Ok(int_value(int(x))) } else { Err("{plain(x)} does not fit in an Int") },
+        .Str(text) => text.trim().parse_int().map(int_value).map_err(fn(_e) { "{quoted(text)} is not an Int" }),
+        _ => convert(value, .S64),
+    }
+}
+
+/// A Float too large for an Int as text, with all of its digits.
+fn plain(x: Float) -> Str {
+    let text = "{x}"
+    let Some((digits, zeros)) = text.split_once("e") else { return text.strip_suffix(".0").unwrap_or(text) }
+    let (whole, part) = digits.split_once(".").unwrap_or((digits, ""))
+    let Ok(count) = zeros.parse_int() else { return text }
+    if count < part.byte_len() { text } else { whole + part + "0".repeat(count - part.byte_len()) }
+}
+
+fn to_float(value: Value) -> Result<Value, Str> {
+    match value {
+        .Integer { width: .U64, n } => Ok(.Float(float(n.unsigned()))),
+        .Integer { n, .. } => Ok(.Float(float(n))),
+        .Float(_) => Ok(value),
+        .Str(text) => if is_float(text) { Ok(.Float(float(text))) } else { Err("{quoted(text)} is not a Float") },
+        _ => bad(),
+    }
+}
+
+/// Whether `float` takes the text: digits with an optional point and exponent, or a name.
+fn is_float(text: Str) -> Bool {
+    let trimmed = text.trim()
+    let size = if trimmed.starts_with("-") || trimmed.starts_with("+") { trimmed.byte_slice(start: 1, end: trimmed.byte_len()) } else { trimmed }
+    let lower = size.to_ascii_lowercase()
+    if lower is "inf" | "infinity" | "nan" {
+        return true
+    }
+    let (digits, exponent) = lower.split_once("e").unwrap_or((lower, "0"))
+    let (whole, part) = digits.split_once(".").unwrap_or((digits, ""))
+    let power = if exponent.starts_with("-") || exponent.starts_with("+") { exponent.byte_slice(start: 1, end: exponent.byte_len()) } else { exponent }
+    let are_digits = fn(some: Str) { some.chars().all(fn(ch) { ch.is_ascii_digit() }) }
+    whole.byte_len() + part.byte_len() > 0 && are_digits(whole) && are_digits(part) && power != "" && are_digits(power)
+}
+
+fn to_char(value: Value) -> Result<Value, Str> {
+    let .Integer { n, .. } = convert(value, .S64)? else { return bad() }
+    if n < 0 || n > 0x10ffff || (n >= 0xd800 && n < 0xe000) { Err("{n} is not a character's code point") } else { Ok(.Char(char(n))) }
+}
+
+/// The same bits as an integer of the same size that is signed if this is not, or the other
+/// way round.
+fn flips(_m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> { match args[at] { .Integer { width, n } => Ok(low_bits(width.flip(), n)), _ => bad() } }
+
+fn lows(value: Value, width: Width) -> Result<Value, Str> { match value { .Integer { n, .. } => Ok(low_bits(width, n)), _ => bad() } }
+
+fn wrap(args: List<Value>, at: Int, op: sync fn(Int, Int) -> Int) -> Result<Value, Str> {
+    let (.Integer { width, n: a }, .Integer { n: b, .. }) = (args[at], args[at + 1]) else { return bad() }
+    Ok(low_bits(width, op(a, b)))
+}
+
+fn size_of(_m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    match args[at] {
+        .Integer { width, n } if width.signed() && n < 0 => {
+            let size = n.wrapping_mul(-1)
+            if size < 0 { Err("Int overflow") } else { fitting(width, size).ok_or("{width.name()} overflow") }
+        }
+        .Integer { .. } => Ok(args[at]),
+        .Float(x) => Ok(.Float(x.abs())),
+        _ => bad(),
+    }
+}
+
+// The others.
+
+fn print_all(m: Machine, args: List<Value>, at: Int, count: Int) -> Result<Value, Str> {
+    let text = args.slice(start: at, end: at + count).iter().map(Value.display).to_list().join(" ")
+    m.charge(text.byte_len())?
+    m.print(text)?
+    Ok(.Nil)
+}
+
+fn to_text(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    let text = args[at].display()
+    m.charge(text.byte_len())?
+    Ok(.Str(text))
+}
+
+/// The smaller (or larger) of two values of one type.
+fn one_of(m: Machine, args: List<Value>, at: Int, smaller: Bool) -> Result<Value, Str> {
+    let ordering = Ordering.new(.Numbers)
+    let order = ordering.compare(a: args[at], b: args[at + 1])
+    m.charge(ordering.work)?
+    let is_first = match order? { Some(way) => way <= 0, None => false }
+    // It has the name it was given by too.
+    Ok(args[if is_first == smaller { at } else { at + 1 }].second_name())
+}
+
+fn hash_of(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    let hashing = Hashing { work: 0 }
+    let code = hashing.hash(args[at])?
+    m.charge(hashing.work)?
+    Ok(int_value(code))
+}
+
+/// An order for a Map's keys, whatever their type.
+fn key_order(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    let ordering = Ordering.new(.Placed, by_name: true)
+    let order = ordering.compare(a: args[at], b: args[at + 1])?
+    m.charge(ordering.work)?
+    Ok(int_value(order.ok_or("these keys have no order")?))
+}
+
+fn pick_one(_m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    let .Bool(yes) = args[at].opened() else { return bad() }
+    let picked = args[if yes { at + 1 } else { at + 2 }]
+    Ok(if (picked is .Bool(_) | .Integer { .. }) { .Secret(picked) } else { picked })
+}
+
+fn run_equals(_m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    match (args[at], args[at + 1]) {
+        (.U8x16(v), .Integer { n, .. }) => Ok(.Mask16(v.equals(u8(n)))),
+        (.Bool(a), .Bool(b)) => Ok(bool_value(a == b)),
+        (.Integer { n: a, .. }, .Integer { n: b, .. }) => Ok(bool_value(a == b)),
+        _ => bad(),
+    }
+}
+
+fn run_less_than(_m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    match (args[at], args[at + 1]) {
+        (.U8x16(v), .Integer { n, .. }) => Ok(.Mask16(v.less_than(u8(n)))),
+        (.Integer { width: .U64, n: a }, .Integer { n: b, .. }) => Ok(bool_value(a.unsigned() < b.unsigned())),
+        (.Integer { n: a, .. }, .Integer { n: b, .. }) => Ok(bool_value(a < b)),
+        _ => bad(),
+    }
+}
+
+// A Map's tree: the prelude's `Map.search` and `Map.place` say what it is. Compiled programs do
+// this as `$graft` in rt.wat, which says how the tree stays balanced.
+
+/// `__graft(tree, path, number)`: put entry `number` at the end of `path`.
+fn grafts(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+    let (.List(listed), .Integer { n: path, .. }, .Integer { n: number, .. }) = (args[at], args[at + 1], args[at + 2]) else { return bad() }
+    m.changing(listed)?
+    let tree = listed.to_change()
+    tree.all[0] = int_value(tree.graft(root: tree.node(0), path, number))
+    Ok(.Nil)
+}
+
+/// The number at `i`, or 0 past the end.
+fn Items.node(self, i: Int) -> Int { match self.all.get(i) { Some(.Integer { n, .. }) => n, _ => 0 } }
+
+/// Put entry `number` at the end of `path` from the node `root`: gives the node that is there
+/// then.
+fn Items.graft(self, root: Int, path: Int, number: Int) -> Int {
+    if root == 0 {
+        self.all[number] = int_value(LEVEL)
+        return number
+    }
+    var top = root
+    var node = self.node(top)
+    let level = node >> 40
+    if path & 1 == 0 {
+        let next = self.graft(root: node & BEFORE, path: path >> 1, number)
+        node = node & !BEFORE | next
+        let other = self.node(next)
+        if other >> 40 == level {
+            // The one before it is level with it, so goes on top of it.
+            self.all[top] = int_value(node & !BEFORE | other >> 20 & BEFORE)
+            node = other & !AFTER | top << 20
+            top = next
+        }
+    } else {
+        let next = self.graft(root: node >> 20 & BEFORE, path: path >> 1, number)
+        node = node & !AFTER | next << 20
+    }
+    let next = node >> 20 & BEFORE
+    let other = self.node(next)
+    if self.node(other >> 20 & BEFORE) >> 40 == level {
+        // Of three level in a row, the middle one goes on top, a level up.
+        self.all[top] = int_value(node & !AFTER | (other & BEFORE) << 20)
+        self.all[next] = int_value((other & !BEFORE | top) + LEVEL)
+        return next
+    }
+    self.all[top] = int_value(node)
+    top
+}

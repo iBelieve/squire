@@ -640,7 +640,7 @@ impl Items<'_> {
                 self.literal(ty, format!("{c:?}"))
             }
             Expr::Str(s) => self.literal("Str", format!("{s:?}")),
-            Expr::List(items, _) => self.exprs("list", items),
+            Expr::List(items) => self.exprs("list", items),
             Expr::Tuple(items) => self.exprs("tuple", items),
             Expr::Var(name) => self.name(name),
             Expr::Case(case) => self.label(format!("case {}", case.full())),

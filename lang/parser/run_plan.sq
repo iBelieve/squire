@@ -1,0 +1,702 @@
+// Code into steps (run_code.sq), as the interpreter first runs it: functions, blocks and
+// statements. The values are in run_plan_values.sq, calls in run_plan_calls.sq, what goes one
+// way or another in run_plan_flow.sq, and patterns in run_plan_patterns.sq.
+//
+// Each value goes in a place of the frame. The first places are a function's parameters and
+// what it captured. A variable's is the next one free as it is defined, and the values that an
+// expression works with use those after that, for as long as it needs them.
+use @/checker/Checker
+use @/known/TypeInfo
+use @/notes/Note
+use @/own/map_types
+use @/rules/KEEPER
+use @/run_builtins/{Known as Builtin, all_builtins}
+use @/run_code/{Code, Global, Held, Owning, Place, Gives, Step, Way}
+use @/run_value/{ERR, Kind, NONE, OK, SOME, Shape}
+use @/tree/{Claim, Expr, Function, Maker, Name, Op as Sign, Pattern, Stmt, StmtKind}
+use @/types/Ty
+use @/walk/yields
+
+/// What the code run so far has defined, by whole names. All the steps that name one of these
+/// have the same one from here.
+pub class Program {
+    checker: Checker,
+    var globals: Map<Str, Global>,
+    var fns: Map<Str, Function>,
+    var kinds: Map<Str, Kind>,
+    var shapes: Map<Str, Shape>,
+    /// The methods that check their object's rules as they return.
+    var keepers: Set<Str>,
+    /// The ways that code can go, if it is to note those that it does.
+    var ways: Option<List<Way>>,
+    builtins: Map<Str, Builtin>,
+    /// The functions that it called.
+    var called: List<Function>,
+    /// The traits, by name.
+    var traits: Map<Str, Gifts>,
+}
+
+/// What a trait gives: its methods that have a body, those that each type has of its own, and
+/// those that it has from the trait.
+pub record Gifts { defaults: List<Function>, had: List<(Str, List<Str>)>, given: List<(Str, List<Str>)> }
+
+pub fn Program.new(checker: Checker) -> Program {
+    Program {
+        checker,
+        globals: Map(),
+        fns: Map(),
+        // The interpreter makes these itself.
+        kinds: Map.from([NONE, SOME, OK, ERR].iter().map(fn(kind) { (kind.name, kind) })),
+        shapes: Map(),
+        keepers: Set(),
+        ways: None,
+        builtins: all_builtins(),
+        called: [],
+        traits: Map(),
+    }
+}
+
+/// The global `name`, which may have no value yet.
+pub fn Program.global(self, name: Str) -> Global {
+    if let Some(known) = self.globals.get(name) {
+        return known
+    }
+    let made = Global { name, value: None }
+    self.globals[name] = made
+    made
+}
+
+/// The enum case with this whole name.
+pub fn Program.kind(self, name: Str) -> Kind {
+    if let Some(known) = self.kinds.get(name) {
+        return known
+    }
+    let made = Kind { name, place: 0 }
+    self.kinds[name] = made
+    made
+}
+
+/// What the maker makes: the type's fields, or the case's, in the order that defines them.
+pub fn Program.shape(self, maker: Maker) -> Shape {
+    let name = match maker { .Record(of) => of.means, .Case(case) => case.whole() }
+    if let Some(known) = self.shapes.get(name) {
+        return known
+    }
+    let owner = match maker { .Record(of) => of.means, .Case(case) => case.owner.means }
+    let info = self.checker.known.types.get(owner)
+    let fields = match (info, maker) {
+        (Some(TypeInfo { body: .Record(all), .. }), _) => all,
+        (Some(TypeInfo { body, .. }), .Case(case)) => match body.case(case.name) { Some(.Fields(all)) => all, _ => [] },
+        _ => [],
+    }
+    let made = Shape { name, names: fields.iter().map(fn(field) { field.0 }).to_list(), is_resource: match info { Some(of) => of.is_resource, None => false } }
+    self.shapes[name] = made
+    made
+}
+
+/// What a name in scope is, to code that uses its value.
+pub enum Holding {
+    /// The value is the block's, which drops it.
+    Own,
+    /// A use of what something else owns, which the block ends.
+    Loan,
+    /// The item of a loop over an Iter: the block's, or a use that it ends. Its value tells.
+    Unsure,
+    /// Something else drops it.
+    Lent,
+}
+
+/// A name in scope: its place, and whether that has a box with the value.
+pub record Known { name: Str, at: Int, is_boxed: Bool, is_var: Bool, holding: Holding }
+
+/// Where `break` and `continue` go, and how much of what the code holds stays then.
+pub record Around { done: Place, next: Place, outside: Int, round: Int }
+
+/// Where a `return` goes in a function that does more after its code, the place for what it
+/// gives, and how much of what the code holds stays.
+pub record End { at: Place, result: Int, outside: Int }
+
+/// The making of the steps of one function, or of a statement at the top level.
+pub class Plan {
+    program: Program,
+    code: Code,
+    /// The names of each block that the code is in, the innermost last. None at the top level.
+    var scopes: List<List<Known>>,
+    /// The next place that is free.
+    var next: Int,
+    /// What the code holds here, the last first to end.
+    var held: List<Held>,
+    var loops: List<Around>,
+    /// Where the else is of each `IfAll` that the code is in, and how much of what it holds
+    /// stays.
+    var elses: List<(Place, Int)>,
+    var end: Option<End>,
+    /// Of how many `await`s the code is part.
+    var awaits: Int,
+    var line: Int,
+}
+
+fn Plan.new(program: Program, code: Code) -> Plan { Plan { program, code, scopes: [], next: 0, held: [], loops: [], elses: [], end: None, awaits: 0, line: 0 } }
+
+// Functions.
+
+/// The code of the global function `def`.
+pub fn Program.function(self, def: Function) -> Code { self.code_of(def, []) }
+
+/// The code of a function, still to be made, that captures these names.
+pub fn Program.code_of(self, def: Function, captured: List<(Str, Bool)>) -> Code {
+    let gives = match def.note.ty {
+        Some(.Fn { ret: .Iter { .. }, .. }) => Gives.Iter,
+        _ if def.writes_stream() is Some(_) => Gives.Stream,
+        _ => Gives.Value,
+    }
+    Code.new(Some(def), shown: def.shown(), captured, gives, is_whole: def.global_name() is "Map.insert" | "Map.remove" | "Map.clear")
+}
+
+/// Make the steps of a function.
+pub fn Program.make(self, code: Code) -> Result<Nil, Str> {
+    let Some(def) = code.def else { return Ok(nil) }
+    self.called.push(def)
+    let plan = Plan.new(self, code)
+    plan.line = int(def.at.line)
+    plan.scopes.push([])
+    plan.next = def.params.len() + code.captured.len()
+    for (i, param) in def.params.iter().enumerate() {
+        let is_boxed = def.note.boxed.contains(i)
+        let ty = match def.note.ty { Some(.Fn { params, .. }) => params[i], _ => Ty.Nil }
+        plan.define(param.name, at: if is_boxed { plan.in_box(i) } else { i }, is_boxed, is_var: false, if param.owned { .Own } else { .Lent }, ty)
+    }
+    for (i, (name, is_boxed)) in code.captured.iter().enumerate() {
+        plan.define(name, at: def.params.len() + i, is_boxed, is_var: false, .Lent, .Nil)
+    }
+    let result = plan.place()
+    let keeps = self.keepers.contains(def.global_name())
+    if keeps {
+        plan.end = Some(End { at: Place { at: 0 }, result, outside: plan.held.len() })
+    }
+    plan.statements(def.body, result)?
+    if let Some(End { at, .. }) = plan.end {
+        plan.land(at)
+        plan.keep_rules(owner_of(def.global_name()), at: 0)
+    }
+    if code.gives is .Iter && !yields(def.body) {
+        plan.hand_on(result)
+    }
+    plan.leave(from: 0)
+    plan.emit(.Return(result))
+    plan.finish()
+    Ok(nil)
+}
+
+/// The code of a statement at the top level, or a test's, whose value is what it gives.
+pub fn Program.statement(self, stmt: Stmt) -> Result<Code, Str> {
+    let code = Code.new(None, shown: "", [], .Value, is_whole: false)
+    let plan = Plan.new(self, code)
+    let result = plan.place()
+    plan.line = int(stmt.at.line)
+    match stmt.kind {
+        .Expr(value) => plan.into(value, result)?,
+        .Test { body, .. } => plan.block(body, result)?,
+        kind => plan.statement(kind, result)?,
+    }
+    plan.emit(.Return(result))
+    plan.finish()
+    Ok(code)
+}
+
+/// The type whose method this is.
+fn owner_of(method: Str) -> Str { method.split(".")[0] }
+
+fn Plan.finish(self) { self.code.is_made = true }
+
+// Steps and places.
+
+pub fn Plan.emit(self, step: Step) {
+    self.code.steps.push(step)
+    self.code.lines.push(self.line)
+}
+
+/// A step at which the code may be stopped: note what it holds.
+pub fn Plan.emit_stop(self, step: Step) {
+    if self.held.len() > 0 {
+        self.code.stops[self.code.steps.len()] = list(self.held)
+    }
+    self.emit(step)
+}
+
+/// A step that runs other code, which may wait if this is awaited.
+pub fn Plan.emit_call(self, step: Step) { if self.awaits > 0 { self.emit_stop(step) } else { self.emit(step) } }
+
+/// The next free place, until the code after gives it back.
+pub fn Plan.place(self) -> Int {
+    self.next += 1
+    if self.next > self.code.size {
+        self.code.size = self.next
+    }
+    self.next - 1
+}
+
+/// Do `work`, whose places are free after it.
+pub fn Plan.for_now(self, work: sync fn() -> Result<Nil, Str>) -> Result<Nil, Str> {
+    let from = self.next
+    work()?
+    self.next = from
+    Ok(nil)
+}
+
+/// The next step is where the jumps to `place` go.
+pub fn Plan.land(self, place: Place) { place.at = self.code.steps.len() }
+
+pub fn Plan.go(self, to: Place) { self.emit(.Go(to)) }
+
+/// The code goes `way` at the expression with this note.
+pub fn Plan.goes(self, note: Note, way: Int) {
+    if let Some(ways) = self.program.ways {
+        let new = Way { note, way, is_taken: false }
+        self.program.ways = Some(ways + [new])
+        self.emit(.Goes(new))
+    }
+}
+
+pub fn Plan.notes_ways(self) -> Bool { self.program.ways is Some(_) }
+
+// What the code holds.
+
+/// Whether a value of this type can be or hold a resource. One of a type that a function's
+/// caller chooses may.
+pub fn Plan.may_own(self, ty: Ty) -> Bool { ty.may_be_param() || self.program.checker.is_affine(ty) }
+
+/// Whether a list of this type holds resources, as far as the code knows.
+pub fn Plan.owning(self, ty: Ty) -> Owning {
+    if ty.may_be_param() {
+        return if ty.parts().iter().any(Ty.has_open_list) { .Open } else { .Its }
+    }
+    if self.program.checker.is_affine(ty) { .Yes } else { .Its }
+}
+
+/// Whether it has a list of what a function's caller chooses in it.
+fn Ty.has_open_list(self) -> Bool { match self { .List(_) => self.may_be_param(), .Fn { .. } => false, _ => self.parts().iter().any(Ty.has_open_list) } }
+
+/// Whether the type has a type parameter, other than in a function's.
+fn Ty.may_be_param(self) -> Bool { match self { .Param(_) | .Var(_) => true, .Fn { .. } => false, _ => self.parts().iter().any(Ty.may_be_param) } }
+
+/// The type of what an expression gives.
+pub fn Expr.ty(self) -> Ty { self.note.ty.unwrap_or(Ty.Nil).unlent() }
+
+/// End what the code holds past the first `from`, as it leaves.
+pub fn Plan.leave(self, from: Int) {
+    if self.held.len() > from {
+        self.emit_stop(.Flow(.End(self.held.iter().skip(from).to_list())))
+    }
+}
+
+/// End it, as the code goes on without it.
+pub fn Plan.end_held(self, from: Int) {
+    self.leave(from)
+    self.forget_held(from)
+}
+
+pub fn Plan.forget_held(self, from: Int) { self.held = self.held.iter().take(from).to_list() }
+
+// Names.
+
+/// What `name` is here, if it is a local's.
+pub fn Plan.lookup(self, name: Str) -> Option<Known> {
+    for scope in self.scopes.rev() {
+        for known in scope.rev() {
+            if known.name == name {
+                return Some(known)
+            }
+        }
+    }
+    None
+}
+
+/// From here on `name`, of type `ty`, is what is at the place.
+pub fn Plan.define(self, name: Str, at: Int, is_boxed: Bool, is_var: Bool, holding: Holding, ty: Ty) {
+    self.scopes[self.scopes.len() - 1].push(Known { name, at, is_boxed, is_var, holding })
+    if !(holding is .Lent) && self.may_own(ty) {
+        self.held.push(.Drop(at))
+    }
+}
+
+/// The value at the place goes by `name`: that is its place, unless the name has a box.
+pub fn Plan.define_name(self, name: Name, at: Int, is_var: Bool, holding: Holding, ty: Ty) {
+    let box = if name.is_boxed { Some(self.box_for(name.means, at)) } else { None }
+    self.define(name.means, at: box.unwrap_or(at), is_boxed: name.is_boxed, is_var, holding, ty)
+}
+
+/// The box of `name`, with the value at the place in it: the one that its block made, if a
+/// function that the block defines has it.
+fn Plan.box_for(self, name: Str, at: Int) -> Int {
+    let Some(Known { at: box, .. }) = self.lookup(hidden(name)) else { return self.in_box(at) }
+    self.emit(.Change(.Boxed { box, from: at }))
+    box
+}
+
+/// A new box, with the value at the place in it.
+pub fn Plan.in_box(self, at: Int) -> Int {
+    let box = self.place()
+    self.emit(.Change(.Box(box)))
+    self.emit(.Change(.Boxed { box, from: at }))
+    box
+}
+
+/// What the box of a name goes by before the name is defined.
+pub fn hidden(name: Str) -> Str { " box {name}" }
+
+// Blocks.
+
+/// A block, whose value goes to the place.
+pub fn Plan.block(self, body: List<Stmt>, to: Int) -> Result<Nil, Str> {
+    let line = self.line
+    let holds = self.held.len()
+    self.scopes.push([])
+    self.for_now(fn() { self.statements(body, to) })?
+    let _ = self.scopes.pop()
+    self.end_held(from: holds)
+    self.line = line
+    Ok(nil)
+}
+
+/// A block whose value nothing takes.
+pub fn Plan.discarded_block(self, body: List<Stmt>) -> Result<Nil, Str> {
+    self.for_now(fn() {
+        let value = self.place()
+        self.block(body, value)?
+        if let Some(Stmt { kind: .Expr(last), .. }) = body.last() {
+            self.drop_made(last, value)
+        }
+        Ok(nil)
+    })
+}
+
+/// Drop what `expr` gave, which is at the place, if that is anything to drop.
+pub fn Plan.drop_made(self, expr: Expr, at: Int) {
+    if self.may_own(expr.ty()) {
+        self.emit(.Change(.Keep(.Drop([at]))))
+    }
+}
+
+/// The statements of a block, or a function's: the value of the last goes to the place.
+fn Plan.statements(self, body: List<Stmt>, to: Int) -> Result<Nil, Str> {
+    self.start_block(body)
+    if body.len() == 0 {
+        self.emit(.Set { value: .Nil, to })
+    }
+    for (i, stmt) in body.iter().enumerate() {
+        self.line = int(stmt.at.line)
+        match stmt.kind {
+            // The block's value moves out of it.
+            .Expr(value) if i + 1 == body.len() => self.take(value, to)?,
+            .Expr(value) => self.for_now(fn() {
+                let at = self.place()
+                self.into(value, at)?
+                if !value.stays() {
+                    self.drop_made(value, at)
+                }
+                Ok(nil)
+            })?,
+            kind => self.statement(kind, to)?,
+        }
+    }
+    Ok(nil)
+}
+
+/// As a block starts: boxes for its boxed names, so that its named functions, which are made
+/// next, can capture them.
+fn Plan.start_block(self, body: List<Stmt>) {
+    for stmt in body {
+        let names = match stmt.kind {
+            .Fn(Function { name: Some(name), .. }) | .Let { name, .. } => [name],
+            .Unpack { pattern, .. } | .LetElse { pattern, .. } => pattern.names(),
+            _ => [],
+        }
+        for name in names {
+            if name.is_boxed {
+                let box = self.place()
+                self.emit(.Change(.Box(box)))
+                self.define(hidden(name.means), at: box, is_boxed: true, is_var: false, .Lent, .Nil)
+            }
+        }
+    }
+    for stmt in body {
+        if let .Fn(def) = stmt.kind and let Some(name) = def.name {
+            let at = self.place()
+            self.function(def, at)
+            self.define_name(name, at, is_var: false, .Lent, .Nil)
+        }
+    }
+}
+
+// Statements.
+
+/// A statement that is no expression. Its value, a Nil, goes to the place.
+fn Plan.statement(self, kind: StmtKind, to: Int) -> Result<Nil, Str> {
+    match kind {
+        .Let { name, value, mutable, .. } => self.let_name(name, value, mutable)?,
+        .Unpack { pattern, value } => self.unpack(pattern, value)?,
+        .LetElse { pattern, value, otherwise, .. } => self.let_else(pattern, value, otherwise)?,
+        .Assign { target, op, value } => self.for_now(fn() { self.assign(target, op, value) })?,
+        .Return(value) => return self.returns(value),
+        .Yield(value) => self.for_now(fn() {
+            let item = self.place()
+            self.take(value, item)?
+            self.emit_stop(.Flow(.Yield(item)))
+            Ok(nil)
+        })?,
+        .Break | .Continue => {
+            let Some(Around { done, next, outside, round }) = self.loops.last() else { return Err("a break or continue outside a loop") }
+            self.leave(from: if kind is .Break { outside } else { round })
+            self.go(if kind is .Break { done } else { next })
+            return Ok(nil)
+        }
+        .ToElse => {
+            let Some((otherwise, outside)) = self.elses.last() else { return Err("no else to go to") }
+            self.leave(from: outside)
+            self.go(otherwise)
+            return Ok(nil)
+        }
+        .Contract(claim) => self.for_now(fn() { self.claim(claim) })?,
+        .Expr(_) | .Test { .. } | .Type(_) | .Trait(_) | .Impl(_) | .Fn(_) => {}
+    }
+    self.emit(.Set { value: .Nil, to })
+    Ok(nil)
+}
+
+/// What a name for the value of `value` holds.
+fn holding(value: Expr) -> Holding { if value.note.is_lent { .Loan } else { .Own } }
+
+fn Plan.let_name(self, name: Name, value: Expr, is_var: Bool) -> Result<Nil, Str> {
+    let at = self.place()
+    self.take(value, at)?
+    if self.scopes.len() == 0 {
+        self.define_global(name, at)
+    } else {
+        self.define_name(name, at, is_var, holding(value), value.ty())
+    }
+    Ok(nil)
+}
+
+/// The global `name` is the value at the place. What it was before drops as the program ends.
+fn Plan.define_global(self, name: Name, at: Int) { self.emit(.Change(.Global { global: self.program.global(name.means), from: at, retires: true })) }
+
+/// `let (a, b) = value`: its names are the block's.
+fn Plan.unpack(self, pattern: Pattern, value: Expr) -> Result<Nil, Str> {
+    let is_top = self.scopes.len() == 0
+    let is_lent = !is_top && self.lends(value)
+    let at = self.subject(value, is_lent)?
+    let fit = self.fits(pattern, at, value.ty(), is_lent, misfit: None)?
+    self.drop_left_out(fit)
+    for (name, part, ty) in fit.named {
+        if is_top {
+            self.define_global(name, part)
+        } else {
+            self.define_name(name, part, is_var: false, if is_lent { .Lent } else { holding(value) }, ty)
+        }
+    }
+    Ok(nil)
+}
+
+/// `let Some(n) = value else {{ ... }}`: so are these, where the value fits.
+fn Plan.let_else(self, pattern: Pattern, value: Expr, otherwise: List<Stmt>) -> Result<Nil, Str> {
+    let is_lent = self.lends(value)
+    let at = self.subject(value, is_lent)?
+    let misfit = Place { at: 0 }
+    let fits = Place { at: 0 }
+    let fit = self.fits(pattern, at, value.ty(), is_lent, Some(misfit))?
+    self.goes(value.note, FITS)
+    self.drop_left_out(fit)
+    self.go(fits)
+    self.land(misfit)
+    // What does not fit ends before the else.
+    if !is_lent {
+        self.drop_made(value, at)
+    }
+    self.goes(value.note, FITS + 1)
+    self.for_now(fn() { self.block(otherwise, self.place()) })?
+    self.land(fits)
+    for (name, part, ty) in fit.named {
+        self.define_name(name, part, is_var: false, if is_lent { .Lent } else { holding(value) }, ty)
+    }
+    Ok(nil)
+}
+
+/// The way of a `let ... else` that goes on, by the note of its value, which can go others of
+/// its own. The next is the way of the else.
+pub let FITS = -2
+
+fn Plan.returns(self, value: Option<Expr>) -> Result<Nil, Str> {
+    self.for_now(fn() {
+        let result = self.place()
+        match value {
+            Some(given) => self.take(given, result)?,
+            None => self.emit(.Set { value: .Nil, to: result }),
+        }
+        self.give(result)
+        Ok(nil)
+    })
+}
+
+/// The function gives the value at the place, here.
+pub fn Plan.give(self, result: Int) {
+    if let Some(End { at, result: to, outside }) = self.end {
+        self.emit(.Copy { from: result, to })
+        self.leave(from: outside)
+        self.go(at)
+        return nil
+    }
+    if let Some(def) = self.code.def and self.code.gives is .Iter && !yields(def.body) {
+        self.hand_on(result)
+    }
+    self.leave(from: 0)
+    self.emit(if self.code.def is None { .Flow(.Left(result)) } else { .Return(result) })
+}
+
+/// The code of a function with an `ensures`: a `return` in it goes to its end.
+pub fn Plan.body(self, body: List<Stmt>, to: Int) -> Result<Nil, Str> {
+    let outer = self.end
+    let at = Place { at: 0 }
+    self.end = Some(End { at, result: to, outside: self.held.len() })
+    self.block(body, to)?
+    self.end = outer
+    self.land(at)
+    Ok(nil)
+}
+
+/// Fail if the claim is false, with what it says and the values that it shows.
+fn Plan.claim(self, claim: Claim) -> Result<Nil, Str> {
+    let holds = Place { at: 0 }
+    let cond = self.value(claim.condition)?
+    self.emit(.When { cond, to: holds })
+    let first = self.next
+    for (i, one) in claim.shown.iter().enumerate() {
+        self.set(.Str(if i == 0 { "{claim.title}, but {one.name} is " } else { " and {one.name} is " }))
+        let shown = self.place()
+        self.into(one.value, shown)?
+        self.emit(.Make(.Repr(shown)))
+    }
+    if claim.shown.len() == 0 {
+        self.set(.Str("{claim.title}, but that is false"))
+    }
+    self.emit(.Make(.Text { first, count: self.next - first, to: first }))
+    self.emit(.Flow(.Broken(first)))
+    self.land(holds)
+    Ok(nil)
+}
+
+/// Fail if the value at the place breaks one of the rules of its type, `name`.
+pub fn Plan.keep_rules(self, name: Str, at: Int) {
+    match self.program.checker.known.types.get(name) {
+        Some(info) if info.rules.len() > 0 => {}
+        _ => return nil,
+    }
+    let first = self.next
+    let given = self.place()
+    self.emit(.Copy { from: at, to: given })
+    self.emit(.Call { f: self.program.global("{name}.{KEEPER}"), first: given, count: 1, to: given })
+    self.next = first
+}
+
+// Assignments.
+
+fn Plan.assign(self, target: Expr, op: Option<Sign>, value: Expr) -> Result<Nil, Str> {
+    match target.runs() {
+        .Var(name) | .Argument(name) => self.assign_name(name.means, target.ty(), op, value),
+        .Field { base, name } => self.assign_field(base, name, op, value),
+        .Index { base, index } => self.assign_item(list: base, index, item: target.ty(), op, value),
+        _ => Err("an assignment to what is no place"),
+    }
+}
+
+/// `op` on what a place held, which is at `old`, and the value at `new`, where the result
+/// goes.
+fn Plan.assign_op(self, sign: Sign, ty: Ty, old: Int, new: Int) { self.math(sign, ty, a: old, b: new, to: new) }
+
+fn Plan.assign_name(self, name: Str, ty: Ty, op: Option<Sign>, value: Expr) -> Result<Nil, Str> {
+    let new = self.place()
+    self.take(value, new)?
+    let known = self.lookup(name)
+    let owns = op is None && self.may_own(ty)
+    match known {
+        Some(Known { at, is_boxed: false, .. }) => {
+            if let Some(sign) = op {
+                self.math(sign, ty, a: at, b: new, to: at)
+                return Ok(nil)
+            }
+            let old = self.place()
+            if owns {
+                self.emit(.Copy { from: at, to: old })
+            }
+            self.emit(.Copy { from: new, to: at })
+            if owns {
+                self.emit(.Change(.Keep(.Drop([old]))))
+            }
+        }
+        Some(Known { at, .. }) => {
+            let old = self.place()
+            if owns || op is Some(_) {
+                self.emit(.Unbox { from: at, to: old })
+            }
+            if let Some(sign) = op {
+                self.assign_op(sign, ty, old, new)
+            }
+            self.emit(.Change(.Boxed { box: at, from: new }))
+            if owns {
+                self.emit(.Change(.Keep(.Drop([old]))))
+            }
+        }
+        None => {
+            let global = self.program.global(name)
+            if let Some(sign) = op {
+                let old = self.place()
+                self.emit(.Read { global, to: old })
+                self.assign_op(sign, ty, old, new)
+            }
+            self.emit(.Change(.Global { global, from: new, retires: owns }))
+        }
+    }
+    Ok(nil)
+}
+
+fn Plan.assign_field(self, object: Expr, field: Str, op: Option<Sign>, value: Expr) -> Result<Nil, Str> {
+    let of = self.place()
+    self.into(object, of)?
+    let new = self.place()
+    self.take(value, new)?
+    let (at, ty) = self.field_of(object.ty(), field)?
+    if let Some(sign) = op {
+        let old = self.place()
+        self.emit(.Field { of, at, to: old })
+        self.assign_op(sign, ty, old, new)
+    }
+    self.emit(.Change(.Field { of, at, from: new }))
+    if self.may_own(ty) {
+        self.emit(.Change(.Keep(.Drop([new]))))
+    }
+    // A method's own object is checked when it returns.
+    if object.variable() != Some("self") {
+        self.keep_rules(type_name(object.ty()), at: of)
+    }
+    Ok(nil)
+}
+
+fn type_name(ty: Ty) -> Str { match ty { .Named { name, .. } => name, _ => "" } }
+
+fn Plan.assign_item(self, list: Expr, index: Expr, item: Ty, op: Option<Sign>, value: Expr) -> Result<Nil, Str> {
+    let ty = list.ty()
+    let (at, i, new) = self.item_to_change(list, index, Some(value))?
+    if let Some(sign) = op {
+        let old = self.place()
+        self.item(ty, list: at, index: i, to: old)
+        self.assign_op(sign, item, old, new)
+    }
+    if map_types(ty) is Some(_) {
+        // The three are side by side.
+        self.emit_call(.Call { f: self.program.global("Map.insert"), first: at, count: 3, to: new })
+        return Ok(nil)
+    }
+    self.emit(.Change(.Item { list: at, index: i, from: new }))
+    self.drop_made(value, new)
+    Ok(nil)
+}

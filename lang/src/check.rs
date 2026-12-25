@@ -7,7 +7,7 @@
 mod defs;
 pub(crate) mod reader;
 
-use crate::ast::{Block, Expr, FnDef, Holds, ImplDef, Owns, TypeExpr};
+use crate::ast::{Block, Expr, FnDef, Holds, ImplDef};
 pub use crate::front::Purity;
 use crate::front::{self, Encoded, Problem, Refusal, Sources, World};
 use crate::lexer::Pos;
@@ -246,7 +246,7 @@ impl Facts {
     /// an enum with a case that holds one, a record with a field that
     /// does, a list of them): moved, never copied.
     pub fn affine(&self, ty: &Ty) -> bool {
-        self.affine_in(ty, None, &mut Vec::new())
+        self.affine_in(ty, &mut Vec::new())
     }
 
     /// Whether `ty` is a resource, rather than something that may hold some.
@@ -254,18 +254,17 @@ impl Facts {
         matches!(ty, Ty::Named(name, _) if self.types.get(name).is_some_and(|info| info.resource))
     }
 
-    /// The same, if the type parameter `resource` stands for a resource.
-    fn affine_in(&self, ty: &Ty, resource: Option<u32>, seen: &mut Vec<Rc<str>>) -> bool {
+    /// The same, of a type inside the types `seen`.
+    fn affine_in(&self, ty: &Ty, seen: &mut Vec<Rc<str>>) -> bool {
         let (name, args) = match ty {
             // A list of resources owns them.
-            Ty::List(item) | Ty::Lent(item) => return self.affine_in(item, resource, seen),
+            Ty::List(item) | Ty::Lent(item) => return self.affine_in(item, seen),
             // So does a tuple, as a record.
-            Ty::Tuple(parts) => return parts.iter().any(|p| self.affine_in(p, resource, seen)),
+            Ty::Tuple(parts) => return parts.iter().any(|p| self.affine_in(p, seen)),
             Ty::Named(name, args) => (name, args),
-            Ty::Param(i) => return resource == Some(*i),
             _ => return false,
         };
-        if args.iter().any(|a| self.affine_in(a, resource, seen)) {
+        if args.iter().any(|a| self.affine_in(a, seen)) {
             return true;
         }
         if seen.contains(name) {
@@ -279,29 +278,7 @@ impl Facts {
         }
         seen.push(name.clone());
         // A record holding one owns it; a class cannot hold one.
-        !info.class && (info.body.types()).any(|ty| self.affine_in(&replace_params(ty, args), resource, seen))
-    }
-
-    /// Whether `ty`, in a generic function, is or holds a resource.
-    fn owns(&self, ty: &Ty) -> Owns {
-        let mut params = Vec::new();
-        params_in(ty, &mut params);
-        let given = |i: &u32| self.affine_in(ty, Some(*i), &mut Vec::new());
-        Owns {
-            always: self.affine(ty),
-            params: (params.iter().filter(|i| given(i)))
-                .fold(0, |bits, i| bits | crate::ast::param_bit(*i as usize)),
-        }
-    }
-
-    /// Whether a value of type `ty` can have a list in it that another
-    /// value has too: a list itself (or Bytes, a Map, a Set), or one in a
-    /// tuple, a record or an enum's case. Not one in a class's object,
-    /// which every name for the object reaches there. A type parameter can.
-    pub fn has_lists(&self, ty: &Ty) -> bool {
-        self.finds(ty, &mut Vec::new(), &|ty| {
-            matches!(ty, Ty::Param(_)) || collection(ty).is_some()
-        })
+        !info.class && (info.body.types()).any(|ty| self.affine_in(&replace_params(ty, args), seen))
     }
 
     /// Whether a value of type `ty` can hold one of type `other`, however
@@ -343,7 +320,7 @@ impl Facts {
 
 /// Checks one input after another, each with what those before it define.
 pub struct Checker {
-    part: front::Checker,
+    pub(crate) part: front::Checker,
     facts: Rc<Facts>,
     /// As they were before the last input that checked.
     before: Rc<Facts>,
@@ -567,26 +544,6 @@ pub fn type_key(ty: &Ty) -> Option<&str> {
         Ty::Lent(ty) => return type_key(ty),
         Ty::Tuple(_) | Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) | Ty::Writer | Ty::Started => return None,
     })
-}
-
-/// Whether the type `te` names `Iter`.
-fn names_iter(te: &TypeExpr) -> bool {
-    match te {
-        TypeExpr::Named(name, args) => &**name == "Iter" || args.iter().any(names_iter),
-        TypeExpr::Fn(params, ret, _) => {
-            params.iter().any(names_iter) || ret.as_deref().is_some_and(names_iter)
-        }
-        TypeExpr::Tuple(parts) => parts.iter().any(names_iter),
-        TypeExpr::Lent(ty) => names_iter(ty),
-    }
-}
-
-/// Whether `def`'s signature names `Iter`.
-pub fn mentions_iter(def: &FnDef) -> bool {
-    let names = names_iter;
-    def.receiver.as_ref().is_some_and(names)
-        || def.params.iter().any(|p| p.ty.as_ref().is_some_and(names))
-        || def.ret.as_ref().is_some_and(names)
 }
 
 /// Add the type parameters that `ty` holds to `out`.

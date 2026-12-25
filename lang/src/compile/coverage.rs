@@ -147,7 +147,7 @@ impl Code<'_> {
         let ty = seen.ty.map(|ty| self.concrete(ty)).unwrap_or(Ty::Nil);
         match e {
             Expr::Int(_, width) => self.note(format!("integer {}", width.name())),
-            Expr::List(items, _) if items.len() > 1 && items.iter().all(is_number) => {
+            Expr::List(items) if items.len() > 1 && items.iter().all(is_number) => {
                 self.note("expr list of number literals");
             }
             Expr::Var(name) if self.fns.contains_key(name) => self.call(name, &ty),

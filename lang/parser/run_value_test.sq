@@ -1,0 +1,72 @@
+// Tests of run_value.sq.
+
+pub fn listed(own items: List<Value>) -> Value { .List(Listed.new(items)) }
+
+pub fn object(name: Str, fields: List<(Str, Value)>) -> Object { Object.new(Shape { name, names: fields.iter().map(fn(field) { field.0 }).to_list(), is_resource: false }, fields.iter().map(fn(field) { field.1 }).to_list()) }
+
+/// A Map of the prelude's with these entries: the hash of each, its key and its value.
+pub fn map(entries: List<(Int, Str, Int)>) -> Object {
+    object("Map", [
+        ("hashes", listed(entries.iter().map(fn(one) { int_value(one.0) }).to_list())),
+        ("keys", listed(entries.iter().map(fn(one) { Value.Str(one.1) }).to_list())),
+        ("values", listed(entries.iter().map(fn(one) { int_value(one.2) }).to_list())),
+    ])
+}
+
+test "values show as source text" {
+    let point = Fields.new(Shape { name: "geometry/Point", names: ["x", "y"], is_resource: false }, [int_value(1), .Float(2.5)])
+    let two = map([(5, "a", 1), (-1, "gone", 2), (7, "b", 3)])
+    let shown: List<(Value, Str)> = [
+        (.Nil, "nil"),
+        (.Bool(true), "true"),
+        (int_value(-3), "-3"),
+        (.Integer { width: .U64, n: -1 }, "18446744073709551615"),
+        (.Float(2.0), "2.0"),
+        (.Char('\n'), r"'\n'"),
+        (.Str("a\"b"), r#""a\"b""#),
+        (bytes_value(bytes([1, 255])), "bytes([0x01, 0xff])"),
+        (.Secret(int_value(1)), "secret"),
+        (.Range { start: 1, end: 4 }, "1..4"),
+        (.Fn(Closure { code: Code.new(None, shown: "fn(x)", [], .Value, is_whole: false), captured: [] }), "fn(x)"),
+        (listed([int_value(1), .Str("a")]), "[1, \"a\"]"),
+        (tuple_value([int_value(1), .Nil]), "(1, nil)"),
+        (.Record(point), "Point {{ x: 1, y: 2.5 }}"),
+        (.Object(object("Counter", [("n", int_value(1))])), "Counter {{ n: 1 }}"),
+        (.Object(two), "Map {{ \"a\": 1, \"b\": 3 }}"),
+        (.Object(object("Set", [("map", .Object(two))])), "Set {{ \"a\", \"b\" }}"),
+        (.Object(map([])), "Map {{}}"),
+        (none(), "None"),
+        (some(.Str("a")), "Some(\"a\")"),
+        (.Case { kind: Kind { name: "Shape.Dot", place: 0 }, holds: .Fields(point) }, "Dot {{ x: 1, y: 2.5 }}"),
+    ]
+    for (value, text) in shown {
+        assert_eq(value.repr(), text)
+    }
+    assert_eq((Value.Str("a\"").display(), Value.Char('b').display(), int_value(5).display()), ("a\"", "b", "5"))
+}
+
+test "a value that holds itself, or is long, is cut" {
+    let ring = Listed.new([])
+    ring.to_change().all.push(.List(ring))
+    assert_eq(Value.List(ring).repr(), "[".repeat(17) + "[...]" + "]".repeat(17))
+    // The interpreter that runs this has a limit of its own, so it starts near the end.
+    let shown = Shown { out: StrBuilder(), depth: MAX_DEPTH - 1, nest: 0 }
+    shown.write(tuple_value([tuple_value([tuple_value([.Nil])])]))
+    assert_eq(shown.out.to_str(), "(((...)))")
+    let long = Value.List(Listed.new([Value.Str("é".repeat(1000))].repeat(50))).repr()
+    assert(long.ends_with("...") && long.byte_len() <= MAX_TEXT + 3, "it is cut, on a character's edge")
+}
+
+test "two names of a list share its items until one changes them" {
+    let first = Listed.new([int_value(1)])
+    let second = Value.List(first).second_name()
+    first.to_change().all.push(int_value(2))
+    assert_eq((second.repr(), Value.List(first).repr(), first.len(), first.at(1).repr()), ("[1]", "[1, 2]", 2, "2"))
+    let buffer = Buffer { of: Octets { all: bytes([1]), is_shared: false } }
+    let other = Value.Bytes(buffer).second_name()
+    buffer.to_change().all.push(2)
+    assert_eq((other.repr(), Value.Bytes(buffer).repr()), ("bytes([0x01])", "bytes([0x01, 0x02])"))
+    assert(Value.Secret(other).second_name() is .Secret(.Bytes(_)), "another secret")
+    let set = map([(1, "a", 1)])
+    assert_eq((Value.Object(set).second_name().repr(), int_value(1).second_name().repr()), ("Map {{ \"a\": 1 }}", "1"))
+}

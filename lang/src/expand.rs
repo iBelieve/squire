@@ -12,7 +12,8 @@ use crate::ast::{
 };
 use crate::check::Checker;
 use crate::package::own_name;
-use crate::value::Value;
+use crate::types::Width;
+use crate::value::{Held, Value, float_text, quote_char};
 use std::fmt::Write;
 
 /// One thing comptime made: where its source is, and its code.
@@ -88,12 +89,28 @@ fn value_code(value: &Value, out: &mut String) -> bool {
             out.push_str("nil");
             true
         }
-        Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Char(_) | Value::Range(..) => {
-            out.push_str(&value.repr());
+        Value::Bool(yes) => {
+            let _ = write!(out, "{yes}");
             true
         }
-        Value::Sized(width, bits) => {
-            let _ = write!(out, "{}({})", width.name().to_lowercase(), width.value(*bits));
+        Value::Int(Width::S64, n) => {
+            let _ = write!(out, "{n}");
+            true
+        }
+        Value::Int(width, n) => {
+            let _ = write!(out, "{}({n})", width.name().to_lowercase());
+            true
+        }
+        Value::Float(x) => {
+            out.push_str(&float_text(*x));
+            true
+        }
+        Value::Char(c) => {
+            out.push_str(&quote_char(*c));
+            true
+        }
+        Value::Range(start, end) => {
+            let _ = write!(out, "{start}..{end}");
             true
         }
         Value::Str(text) => {
@@ -102,7 +119,7 @@ fn value_code(value: &Value, out: &mut String) -> bool {
         }
         Value::Bytes(bytes) => {
             out.push_str("bytes([");
-            for (i, byte) in bytes.borrow().iter().enumerate() {
+            for (i, byte) in bytes.iter().enumerate() {
                 let _ = write!(out, "{}u8({byte})", if i > 0 { ", " } else { "" });
                 if out.len() > LONGEST {
                     return false;
@@ -113,19 +130,19 @@ fn value_code(value: &Value, out: &mut String) -> bool {
         }
         Value::List(items) => {
             out.push('[');
-            let shown = values_code(items.borrow().iter(), out);
+            let shown = values_code(items.iter(), out);
             out.push(']');
             shown
         }
-        Value::Tuple(tuple) => {
+        Value::Tuple(parts) => {
             out.push('(');
-            let shown = values_code(tuple.parts.iter(), out);
+            let shown = values_code(parts.iter(), out);
             out.push(')');
             shown
         }
-        Value::Record(record) => {
-            out.push_str(&own(&record.name));
-            fields_code(&record.fields, out)
+        Value::Record(name, fields) => {
+            out.push_str(&own(name));
+            fields_code(fields, out)
         }
         Value::Case(name, held) => {
             let (of, case) = name.rsplit_once('.').unwrap_or(("", name));
@@ -136,17 +153,16 @@ fn value_code(value: &Value, out: &mut String) -> bool {
                 }
             }
             match held {
-                None => true,
-                Some(held) if let Some(record) = held.fields() => fields_code(&record.fields, out),
-                Some(held) => {
+                Held::Nothing => true,
+                Held::Fields(fields) => fields_code(fields, out),
+                Held::One(held) => {
                     out.push('(');
-                    let shown = value_code(held.value(), out);
+                    let shown = value_code(held, out);
                     out.push(')');
                     shown
                 }
             }
         }
-        _ => false,
     };
     shown && out.len() <= LONGEST
 }
@@ -439,7 +455,7 @@ pub fn expr(e: &Expr, depth: usize) -> String {
         Expr::Float(x) => x.to_string(),
         Expr::Char(c, _) => format!("{c:?}"),
         Expr::Str(s) => format!("\"{}\"", in_quotes(s)),
-        Expr::List(items, _) => format!("[{}]", list(items, depth)),
+        Expr::List(items) => format!("[{}]", list(items, depth)),
         Expr::Var(name) => own(name).to_string(),
         Expr::Case(case) => case.to_string(),
         Expr::Unary(UnOp::Neg, x) => format!("-{}", on(&x.node)),

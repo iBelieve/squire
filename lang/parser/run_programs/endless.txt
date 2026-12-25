@@ -1,0 +1,7 @@
+while true { }
+> stops: stopped after 5000 steps: is there an endless loop?
+---
+fn spin() -> Int { 1 }
+var n = 0
+while n >= 0 { n = spin() }
+> stops: stopped after 5000 steps: is there an endless loop?

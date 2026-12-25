@@ -125,6 +125,35 @@ const FILES: &[(&str, &str)] = &[
     ("records.sq", include_str!("../../parser/records.sq")),
     ("refined.sq", include_str!("../../parser/refined.sq")),
     ("rules.sq", include_str!("../../parser/rules.sq")),
+    ("run_builtins.sq", include_str!("../../parser/run_builtins.sq")),
+    ("run_code.sq", include_str!("../../parser/run_code.sq")),
+    ("run_compare.sq", include_str!("../../parser/run_compare.sq")),
+    ("run_data.sq", include_str!("../../parser/run_data.sq")),
+    ("run_hoist.sq", include_str!("../../parser/run_hoist.sq")),
+    ("run_ints.sq", include_str!("../../parser/run_ints.sq")),
+    ("run_limits.sq", include_str!("../../parser/run_limits.sq")),
+    ("run_machine.sq", include_str!("../../parser/run_machine.sq")),
+    ("run_owners.sq", include_str!("../../parser/run_owners.sq")),
+    ("run_plan.sq", include_str!("../../parser/run_plan.sq")),
+    (
+        "run_plan_calls.sq",
+        include_str!("../../parser/run_plan_calls.sq"),
+    ),
+    ("run_plan_flow.sq", include_str!("../../parser/run_plan_flow.sq")),
+    (
+        "run_plan_patterns.sq",
+        include_str!("../../parser/run_plan_patterns.sq"),
+    ),
+    (
+        "run_plan_values.sq",
+        include_str!("../../parser/run_plan_values.sq"),
+    ),
+    ("run_session.sq", include_str!("../../parser/run_session.sq")),
+    ("run_state.sq", include_str!("../../parser/run_state.sq")),
+    ("run_stops.sq", include_str!("../../parser/run_stops.sq")),
+    ("run_tasks.sq", include_str!("../../parser/run_tasks.sq")),
+    ("run_text.sq", include_str!("../../parser/run_text.sq")),
+    ("run_value.sq", include_str!("../../parser/run_value.sq")),
     ("scope.sq", include_str!("../../parser/scope.sq")),
     ("secret_code.sq", include_str!("../../parser/secret_code.sq")),
     ("secrets.sq", include_str!("../../parser/secrets.sq")),
@@ -151,6 +180,7 @@ const FILES: &[(&str, &str)] = &[
     ("world_code.sq", include_str!("../../parser/world_code.sq")),
     ("written.sq", include_str!("../../parser/written.sq")),
 ];
+
 /// How large the heap of the parser and the checker starts, in bytes. One that starts small is
 /// collected many times as it grows, which took a fifth of the time to check a package. Memory
 /// that is never used costs nothing: half of it is in use at a time, and most programs need less.
@@ -458,6 +488,54 @@ impl Checker {
         self.run(|checker, store, this| checker.call_type_of(store, this, source))
             .map_err(problem)
     }
+
+    pub fn run_input(&self, is_long: bool) -> (Vec<String>, bool) {
+        self.run(|checker, store, this| checker.call_run(store, this, is_long))
+    }
+
+    pub fn reset(&self) -> Vec<String> {
+        self.run(|checker, store, this| checker.call_reset(store, this))
+    }
+
+    pub fn shown(&self, name: &str) -> Option<String> {
+        self.run(|checker, store, this| checker.call_shown(store, this, name))
+    }
+
+    pub fn build(&self, files: &[wire::Embedded], notes_ways: bool) -> Result<(), wire::Unbuilt> {
+        self.run(|checker, store, this| checker.call_build(store, this, files, notes_ways))
+    }
+
+    pub fn value(&self, name: &str) -> Option<wire::Values> {
+        self.run(|checker, store, this| checker.call_value(store, this, name))
+    }
+
+    pub fn whole(&self, most_steps: i64) -> wire::Ran {
+        self.run(|checker, store, this| checker.call_whole(store, this, most_steps))
+    }
+
+    pub fn test(&self, place: u32, imports: &[String]) -> wire::Ran {
+        self.run(|checker, store, this| checker.call_test(store, this, place, imports))
+    }
+
+    pub fn went(&self) -> wire::Went {
+        self.run(|checker, store, this| checker.call_went(store, this))
+    }
+
+    pub fn get_ready(&self, imports: &[String], most_steps: i64) -> Result<(), String> {
+        self.run(|checker, store, this| checker.call_get_ready(store, this, imports, most_steps))
+    }
+
+    pub fn call(&self, name: &str, args: &wire::Values) -> wire::Called {
+        self.run(|checker, store, this| checker.call_call(store, this, name, args))
+    }
+
+    pub fn last(&self, is_before: bool) -> String {
+        self.run(|checker, store, this| checker.call_last(store, this, is_before))
+    }
+
+    pub fn are_equal(&self) -> bool {
+        self.run(|checker, store, this| checker.call_are_equal(store, this))
+    }
 }
 
 impl Drop for Checker {
@@ -532,7 +610,10 @@ mod tests {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/parser");
         let mut found: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .map(|entry| entry.unwrap())
+            // The folders hold what the tests read.
+            .filter(|entry| entry.file_type().unwrap().is_file())
+            .map(|entry| entry.file_name().into_string().unwrap())
             .filter(|name| !name.starts_with("seed.") && !name.ends_with("_test.sq"))
             .collect();
         found.sort();

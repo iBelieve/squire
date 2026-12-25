@@ -9,6 +9,7 @@ use @/fakes/Import
 use @/lexer/Pos
 use @/package/{Placed, Problem, Program, Sources, code_only, forget_parsed, parsed}
 use @/program/{Checked, Shown}
+use @/run_session/{Embedded, Runner, Unbuilt}
 use @/purity/{Pure, Purity}
 use @/tree/Stmt
 use @/wire/Writer
@@ -55,12 +56,18 @@ pub class Session {
     /// seed reads, until a seed knows `const` (TODO.md).
     var keeps_data_lets: Bool,
     kept: Kept,
+    /// What runs the code: the inputs so far, or the program. And what calls its functions, for
+    /// property tests.
+    var runner: Option<Runner>,
+    var caller: Option<Runner>,
+    /// What each statement of the last input shows.
+    var shows: List<Shown>,
 }
 
-pub fn Session.new() -> Session { Session { checker: Checker.new(), input: None, purity: None, program: None, keeps_data_lets: false, kept: Kept.new() } }
+pub fn Session.new() -> Session { Session { checker: Checker.new(), input: None, purity: None, program: None, keeps_data_lets: false, kept: Kept.new(), runner: None, caller: None, shows: [] } }
 
 /// Another whose checker knows what this one's does.
-pub fn Session.fork(self) -> Session { Session { checker: self.checker.fork(), input: None, purity: None, program: None, keeps_data_lets: false, kept: self.kept.fork() } }
+pub fn Session.fork(self) -> Session { Session { checker: self.checker.fork(), input: None, purity: None, program: None, keeps_data_lets: false, kept: self.kept.fork(), runner: None, caller: None, shows: [] } }
 
 /// Parse and check code that is no file, whose first line is number `line`: all that is
 /// wrong with it is the first thing found. If it is the code made for a world's imports,
@@ -153,6 +160,7 @@ fn Session.check(self, program: List<Placed>, wants_all: Bool) -> Result<Writer,
     let (placed, shows) = with_copies(program, shown, input, checker)
     writer.placed(placed)
     writer.shown(shows)
+    self.shows = list(shows)
     writer.places(checker.todos)
     // The types in the tree's notes are solved now.
     // Copies in place of the functions with comptime type parameters, whose code is not checked.
@@ -232,7 +240,57 @@ pub fn Session.undo(self) {
 }
 
 /// The module that the program last checked compiles to, in pieces.
-pub fn Session.program_module(self, given: Given) -> Result<Bytes, Str> { self.kept.module(self.checker, given) }
+pub fn Session.program_module(self, given: Given) -> Result<Bytes, Str> { self.kept.module(self.checker, self.running().data()?, given) }
+
+// Running it.
+
+/// What runs the program.
+pub fn Session.running(self) -> Runner {
+    if let Some(known) = self.runner {
+        return known
+    }
+    let new = Runner.new(self.checker, self.kept.parts())
+    self.runner = Some(new)
+    new
+}
+
+/// Run the last input at a prompt: gives the lines to show, and whether it failed. Then it
+/// defines nothing.
+pub fn Session.run(self, is_long: Bool) -> (List<Str>, Bool) {
+    let runner = match self.runner { Some(known) => known, None => Runner.at_prompt(self.checker, self.kept.before) }
+    self.runner = Some(runner)
+    let result = runner.input(self.kept.last_part(), self.shows, self.purity(), is_long)
+    if result.1 {
+        self.undo()
+    } else {
+        // What it defined is in the runner.
+        self.kept.keep_last()
+    }
+    result
+}
+
+/// Work out the consts of the program, with the files that they embed. If `notes_ways`, it is
+/// for tests, and those are to say which ways its code goes.
+pub fn Session.build(self, files: List<Embedded>, notes_ways: Bool) -> Result<Nil, Unbuilt> {
+    self.runner = None
+    let runner = self.running()
+    if notes_ways {
+        runner.note_ways()
+    }
+    runner.build(files)
+}
+
+/// Get ready to call the program's functions, whose imports are errors to call, in up to so
+/// many steps each.
+pub fn Session.get_ready(self, imports: List<Str>, most_steps: Int) -> Result<Nil, Str> {
+    let new = Runner.new(self.checker, self.kept.parts())
+    new.consts = self.running().consts
+    self.caller = Some(new)
+    new.get_ready(imports, most_steps)
+}
+
+/// What calls them.
+pub fn Session.calling(self) -> Runner { self.caller.unwrap_or(self.running()) }
 
 /// The type of the expression that the code `source` is, without running it.
 pub fn Session.type_of(self, source: Str) -> Result<Str, Problem> {

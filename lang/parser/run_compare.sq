@@ -1,0 +1,369 @@
+// How the interpreter tells whether two values are equal, which comes first, and what the
+// hash of one is, each as compiled programs do (comparing.sq).
+use @/numbers/float_bits
+use @/run_value/{Entry, Holds, Listed, Object, Value}
+
+/// How many values one comparison may look at: records can share parts, so a small one can
+/// stand for a very big tree.
+let MAX_COMPARE = 1 << 20
+
+/// How deep records, tuples and cases may be in each other, and lists.
+let MAX_DEPTH = 100
+let MAX_NEST = 16
+
+/// How deep a value is in the one that is looked at: in all, and in lists.
+record Depth { all: Int, lists: Int }
+
+let TOP = Depth { all: 0, lists: 0 }
+
+fn Depth.within(self) -> Depth { Depth { all: self.all + 1, lists: self.lists } }
+
+fn Depth.within_list(self) -> Depth { Depth { all: self.all + 1, lists: self.lists + 1 } }
+
+/// The name of a case without its enum's.
+fn case_name(whole: Str) -> Str { whole.split(".").last().unwrap_or(whole) }
+
+/// What a case holds, in order.
+fn Holds.values(self) -> List<Value> { match self { .Nothing => [], .One(value) => [value], .Fields(fields) => fields.values } }
+
+/// How deep what a case holds is: its named fields are its own, no deeper than it.
+fn Holds.depth(self, of: Depth) -> Depth { if self is .Fields(_) { of } else { of.within() } }
+
+// Equal values.
+
+/// A comparison of values that are equal or not. Different objects of a class are as `by_eq`
+/// says, with its `impl Eq`, given how deep they are. If that fails, so does this.
+pub class Comparing {
+    /// How much it looked at.
+    var work: Int,
+    by_eq: sync fn(Object, Object, Int) -> Result<Bool, Str>,
+}
+
+pub fn Comparing.new(by_eq: sync fn(Object, Object, Int) -> Result<Bool, Str>) -> Comparing { Comparing { work: 0, by_eq } }
+
+/// Whether two values of one type are equal: lists, records, cases, Maps and Sets part by part.
+pub fn Comparing.equal(self, a: Value, b: Value) -> Result<Bool, Str> symmetric(a, b) { self.equal_at(a, b, TOP) }
+
+fn Comparing.equal_at(self, one: Value, other: Value, at: Depth) -> Result<Bool, Str> symmetric(one, other) {
+    self.work += 1
+    if self.work > MAX_COMPARE {
+        return Err("these values are too big to compare")
+    }
+    match (one, other) {
+        (.List(a), .List(b)) => self.equal_lists(a, b, at),
+        (.Object(a), .Object(b)) => self.equal_objects(a, b, at),
+        (.Record(a), .Record(b)) => self.all_equal(a.values, b.values, "records", at),
+        (.Tuple(a), .Tuple(b)) => self.all_equal(a.values, b.values, "tuples", at),
+        (.Case { kind: a, holds: x }, .Case { kind: b, holds: y }) => {
+            if a !== b {
+                return Ok(false)
+            }
+            if !(x is .Nothing) && at.all > MAX_DEPTH {
+                return Err("values nested too deeply to compare")
+            }
+            self.parts_equal(x.values(), y.values(), x.depth(at))
+        }
+        // Only for what a property says of a function: code cannot ask.
+        (.Secret(a), .Secret(b)) => self.equal_at(a, b, at),
+        (.Bytes(a), .Bytes(b)) => {
+            self.work += min(a.of.all.len(), b.of.all.len()) / 16
+            Ok(a.of.all == b.of.all)
+        }
+        _ => Ok(equal_plain(one, other)),
+    }
+}
+
+/// Whether two values with nothing in them are equal.
+fn equal_plain(one: Value, other: Value) -> Bool symmetric(one, other) {
+    match (one, other) {
+        (.Nil, .Nil) => true,
+        (.Bool(a), .Bool(b)) => a == b,
+        (.Integer { width: a, n: x }, .Integer { width: b, n: y }) => a == b && x == y,
+        (.Float(a), .Float(b)) => a == b,
+        (.Char(a), .Char(b)) => a == b,
+        (.Str(a), .Str(b)) => a == b,
+        (.U8x16(a), .U8x16(b)) => a == b,
+        (.Mask16(a), .Mask16(b)) => a == b,
+        (.Range { start: a, end: b }, .Range { start: c, end: d }) => a == c && b == d,
+        _ => false,
+    }
+}
+
+fn Comparing.equal_lists(self, a: Listed, b: Listed, at: Depth) -> Result<Bool, Str> symmetric(a, b) {
+    if a === b {
+        return Ok(true)
+    }
+    if at.lists > MAX_NEST {
+        return Err("lists nested too deeply to compare")
+    }
+    self.parts_equal(a.of.all, b.of.all, at.within_list())
+}
+
+/// Whether the parts of two records or tuples, the `kind`, are equal.
+fn Comparing.all_equal(self, a: List<Value>, b: List<Value>, kind: Str, at: Depth) -> Result<Bool, Str> symmetric(a, b) {
+    if at.all > MAX_DEPTH {
+        return Err("{kind} nested too deeply to compare")
+    }
+    self.parts_equal(a, b, at.within())
+}
+
+fn Comparing.parts_equal(self, a: List<Value>, b: List<Value>, at: Depth) -> Result<Bool, Str> symmetric(a, b) {
+    if a.len() != b.len() {
+        return Ok(false)
+    }
+    for (one, other) in a.iter().zip(b) {
+        if !self.equal_at(one, other, at)? {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+fn Comparing.equal_objects(self, a: Object, b: Object, at: Depth) -> Result<Bool, Str> symmetric(a, b) {
+    if a === b {
+        return Ok(true)
+    }
+    let (Some(ours), Some(theirs)) = (a.entries(), b.entries()) else {
+        let by_eq = self.by_eq
+        return by_eq(a, b, at.all)
+    }
+    if at.lists > MAX_NEST || at.all > MAX_DEPTH {
+        return Err("maps nested too deeply to compare")
+    }
+    self.same_entries(ours, theirs, at.within_list())
+}
+
+/// Whether two Maps have the same keys with the same values, in any order.
+fn Comparing.same_entries(self, a: List<Entry>, b: List<Entry>, at: Depth) -> Result<Bool, Str> symmetric(a, b) {
+    if a.len() != b.len() {
+        return Ok(false)
+    }
+    // Where the entries with each hash are in `b`.
+    var places: Map<Int, List<Int>> = Map()
+    for (i, entry) in b.iter().enumerate() {
+        let code = entry.hashed()?
+        if !places.contains_key(code) {
+            places[code] = []
+        }
+        places[code].push(i)
+    }
+    for entry in a {
+        var found: Option<Value> = None
+        for i in places.get(entry.hashed()?).unwrap_or([]) {
+            if found is None && self.equal_at(b[i].key, entry.key, at)? {
+                found = Some(b[i].value)
+            }
+        }
+        let Some(other) = found else { return Ok(false) }
+        if !self.equal_at(entry.value, other, at)? {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+/// Its key's hash, as a Map keeps it. The limit on work is for comparing: compiled code hashes the
+/// key too, and has no limit.
+fn Entry.hashed(self) -> Result<Int, Str> {
+    if self.hash_code > 0 {
+        return Ok(self.hash_code)
+    }
+    let code = Hashing { work: 0 }.hash(self.key).map_err(fn(_) { "a key is too big to hash" })?
+    Ok(code & 0x7fff_ffff_ffff_ffff)
+}
+
+// Hashes.
+
+/// A hash that is worked out, and how much that looked at.
+pub class Hashing { var work: Int }
+
+/// The hash of a value whose type has `Hash`: the same for equal values.
+pub fn Hashing.hash(self, value: Value) -> Result<Int, Str> { Ok(self.add(value, 0, TOP)?.signed()) }
+
+/// Mix `part` into the hash, so that each bit of it changes about half of the bits
+/// (MurmurHash3's finalizer), as `$hash_mix` in rt.wat does.
+fn U64.mix(self, part: Int) -> U64 {
+    let a = self ^ part.unsigned()
+    let b = (a ^ a >> 33).wrapping_mul(0xff51_afd7_ed55_8ccd)
+    let c = (b ^ b >> 33).wrapping_mul(0xc4ce_b9fe_1a85_ec53)
+    c ^ c >> 33
+}
+
+/// Mix bytes into the hash, and how many there are.
+fn U64.mix_bytes(self, of: Bytes) -> U64 {
+    var code = self
+    for byte in of {
+        code = (code ^ u64(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    }
+    code.mix(of.len())
+}
+
+/// The hash `code` with that of `value` mixed in.
+fn Hashing.add(self, value: Value, code: U64, at: Depth) -> Result<U64, Str> {
+    self.work += 1
+    if self.work > MAX_COMPARE {
+        return Err("this value is too big to hash")
+    }
+    if at.all > MAX_DEPTH {
+        return Err("this value is nested too deeply to hash")
+    }
+    match value {
+        .Nil => Ok(code.mix(0)),
+        .Bool(b) => Ok(code.mix(if b { 1 } else { 0 })),
+        .Integer { n, .. } => Ok(code.mix(n)),
+        .Char(ch) => Ok(code.mix(int(ch))),
+        .Range { start, end } => Ok(code.mix(start).mix(end)),
+        .Str(text) => {
+            self.work += text.byte_len() / 16
+            Ok(code.mix_bytes(bytes(text)))
+        }
+        .Bytes(buffer) => {
+            self.work += buffer.of.all.len() / 16
+            Ok(code.mix_bytes(buffer.of.all))
+        }
+        .List(listed) => {
+            if at.lists > MAX_NEST {
+                return Err("this value is nested too deeply to hash")
+            }
+            // How long it is, so that where one list ends and the next starts counts.
+            self.add_all(listed.of.all, code.mix(listed.len()), at.within_list())
+        }
+        .Tuple(parts) => self.add_all(parts.values, code, at.within()),
+        .Record(fields) => self.add_all(fields.values, code, at.within()),
+        // A case's own name stands for it.
+        .Case { kind, holds } => self.add_all(holds.values(), code.mix(u64(0).mix_bytes(bytes(case_name(kind.name))).signed()), at.within()),
+        _ => Err("this value cannot be hashed"),
+    }
+}
+
+fn Hashing.add_all(self, values: List<Value>, code: U64, at: Depth) -> Result<U64, Str> {
+    var all = code
+    for value in values {
+        all = self.add(value, all, at)?
+    }
+    Ok(all)
+}
+
+// Which comes first.
+
+/// How an order takes Floats.
+pub enum Floats {
+    /// As numbers, like `<`: NaN is not before, after or equal to anything.
+    Numbers,
+    /// Each at a place of its own, like `sort`: -0.0 before 0.0, and NaNs at the ends.
+    Placed,
+}
+
+/// An order of values of one type that has `Ord`, or is a Map's key: of records and tuples, by
+/// the first part that differs; of lists, by the first item, or the one that ends first; of
+/// enums, by the case, and then by what it holds.
+pub class Ordering {
+    floats: Floats,
+    /// Whether cases go by their names, as a Map's keys do, or by their places.
+    by_name: Bool,
+    /// How many values the comparison under way looked at.
+    var values: Int,
+    /// How much all of them looked at.
+    var work: Int,
+}
+
+pub fn Ordering.new(floats: Floats, by_name: Bool = false) -> Ordering { Ordering { floats, by_name, values: 0, work: 0 } }
+
+/// Less than 0 if `a` is before `b`, 0 if neither is, and more than 0 if `a` is after it;
+/// none if that is up to a NaN, as `Numbers`.
+pub fn Ordering.compare(self, a: Value, b: Value) -> Result<Option<Int>, Str> {
+    self.values = 0
+    self.order(one: a, other: b, TOP)
+}
+
+fn Ordering.order(self, one: Value, other: Value, at: Depth) -> Result<Option<Int>, Str> {
+    self.values += 1
+    self.work += 1
+    if self.values > MAX_COMPARE {
+        return Err("these values are too big to compare")
+    }
+    if at.all > MAX_DEPTH {
+        return Err("values nested too deeply to compare")
+    }
+    match (one, other) {
+        (.Case { kind: a, holds: x }, .Case { kind: b, holds: y }) => {
+            if a !== b {
+                return Ok(Some(if self.by_name { sign(before: a.name, after: b.name) } else { sign(before: a.place, after: b.place) }))
+            }
+            self.first(a: x.values(), b: y.values(), x.depth(at))
+        }
+        (.List(a), .List(b)) => {
+            if at.lists > MAX_NEST {
+                return Err("lists nested too deeply to compare")
+            }
+            self.first(a: a.of.all, b: b.of.all, at.within_list())
+        }
+        (.Tuple(a), .Tuple(b)) => self.first(a: a.values, b: b.values, at.within()),
+        (.Record(a), .Record(b)) => self.first(a: a.values, b: b.values, at.within()),
+        (.Str(a), .Str(b)) => {
+            self.work += min(a.byte_len(), b.byte_len())
+            Ok(Some(sign(before: a, after: b)))
+        }
+        (.Bytes(a), .Bytes(b)) => {
+            self.work += min(a.of.all.len(), b.of.all.len())
+            Ok(Some(sign(before: a.of.all, after: b.of.all)))
+        }
+        _ => Ok(self.order_plain(one, other)),
+    }
+}
+
+/// The order of two values with nothing in them.
+fn Ordering.order_plain(self, one: Value, other: Value) -> Option<Int> {
+    match (one, other) {
+        (.Nil, .Nil) => Some(0),
+        (.Float(a), .Float(b)) => if self.floats is .Placed { Some(sign(before: placed(a), after: placed(b))) } else if a != a || b != b { None } else { Some(sign(before: a, after: b)) },
+        (.Bool(a), .Bool(b)) => Some((if a { 1 } else { 0 }) - (if b { 1 } else { 0 })),
+        (.Char(a), .Char(b)) => Some(sign(before: a, after: b)),
+        (.Integer { width: .U64, n: a }, .Integer { n: b, .. }) => Some(sign(before: a.unsigned(), after: b.unsigned())),
+        (.Integer { n: a, .. }, .Integer { n: b, .. }) => Some(sign(before: a, after: b)),
+        (.Range { start: a, end: b }, .Range { start: c, end: d }) => Some(sign(before: (a, b), after: (c, d))),
+        _ => None,
+    }
+}
+
+/// A number that orders as `sort` does Floats.
+fn placed(x: Float) -> Int {
+    let bits = float_bits(x)
+    if bits < 0 { bits ^ 0x7fff_ffff_ffff_ffff } else { bits }
+}
+
+fn sign<T: Ord>(before: T, after: T) -> Int { if before < after { -1 } else if after < before { 1 } else { 0 } }
+
+/// How the first two parts that differ compare; or, if none do, which has fewer.
+fn Ordering.first(self, a: List<Value>, b: List<Value>, at: Depth) -> Result<Option<Int>, Str> {
+    for (one, other) in a.iter().zip(b) {
+        let found = self.order(one, other, at)?
+        if found != Some(0) {
+            return Ok(found)
+        }
+    }
+    Ok(Some(sign(before: a.len(), after: b.len())))
+}
+
+/// The items in order, equal ones as they were: a merge sort, as in compiled programs.
+pub fn Ordering.sorted(self, items: List<Value>) -> Result<List<Value>, Str> {
+    if items.len() < 2 {
+        return Ok(list(items))
+    }
+    let middle = items.len() / 2
+    let left = self.sorted(items.slice(start: 0, end: middle))?
+    let right = self.sorted(items.slice(start: middle, end: items.len()))?
+    var made: List<Value> = []
+    var i = 0
+    for item in right {
+        while i < left.len() && !self.follows(item: left[i], of: item)? {
+            made.push(left[i])
+            i += 1
+        }
+        made.push(item)
+    }
+    Ok(made + left.slice(start: i, end: left.len()))
+}
+
+/// Whether `item` goes after `of` in a sorted list.
+fn Ordering.follows(self, item: Value, of: Value) -> Result<Bool, Str> { Ok(self.compare(a: item, b: of)?.unwrap_or(0) > 0) }

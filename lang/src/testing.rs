@@ -83,22 +83,17 @@
 //! ([`Suite::compile`]) for the caller to run in a WebAssembly engine:
 //! both must do the same.
 
-use crate::ast::{At, Block, Expr, FnDef, Stmt, StmtKind};
+use crate::ast::{Block, FnDef, Stmt, StmtKind};
 use crate::check::Checker;
-use crate::compile::let_names;
 use crate::diag::{Diagnostic, Kind};
 use crate::front::wire::Making;
-use crate::interp::{self, Frame, Host, Interp};
 use crate::lexer::Pos;
 use crate::module::{Descriptor, FuncKind, IMPORTS_LINE, type_name};
 use crate::package::{Source, own_name};
 use crate::prove::{Proofs, Which};
 use crate::risk::{Risk, Taken};
-use crate::value::Value;
-use std::cell::Cell;
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
-use std::rc::Rc;
 
 /// The tests of a file or a package (not its libraries', which are run
 /// with the library), checked.
@@ -118,8 +113,6 @@ pub struct Suite {
     exports: Vec<String>,
     /// The lines of its fakes.
     faked: Vec<RangeInclusive<u32>>,
-    /// The ways its code went in the tests that ran.
-    taken: Rc<Taken>,
 }
 
 /// What a test did.
@@ -147,21 +140,20 @@ pub struct Failure {
     pub limit: bool,
 }
 
-/// The statements of `file` that set its globals.
-/// The consts come first: they have their values before any code runs.
-pub(crate) fn lets(file: &Block) -> Vec<&Stmt> {
-    let is_let = |s: &&Stmt| matches!(s.kind, StmtKind::Let(..) | StmtKind::Unpack(..));
-    let mut lets: Vec<&Stmt> = file.stmts.iter().filter(is_let).collect();
-    lets.sort_by_key(|s| !s.comptime);
-    lets
-}
-
-/// If `message` is the error of reading a global in `unset`, why that is
-/// unset.
-fn why_unset(unset: &[(Rc<str>, String)], message: &str) -> Option<String> {
-    let name = message.split_once(" has no value yet")?.0;
-    let (_, why) = unset.iter().find(|(n, _)| **n == *name)?;
-    Some(why.clone())
+/// Whether `message` is the error of running into one of the interpreter's
+/// limits (`lang/parser/run_limits.sq`), which compiled code does not have: on
+/// steps, output and nesting, and on comparing and hashing. A program's own
+/// error may read the same.
+pub fn is_limit(message: &str) -> bool {
+    [
+        "stopped after ",
+        "printed more than ",
+        "nested too deeply",
+        "too big to compare",
+        "too big to hash",
+    ]
+    .iter()
+    .any(|limit| message.contains(limit))
 }
 
 /// A program or a library, checked: the prelude and its code.
@@ -281,10 +273,8 @@ impl Suite {
             .collect();
         tests.sort_by_key(|&i| file.stmts[i].pos.line);
         // What the constants run counts as tested: it runs at each build.
-        let taken: Rc<Taken> = Rc::default();
-        let all: Vec<&Block> = blocks.iter().collect();
         // It worked as the file was checked.
-        let _ = crate::comptime::run(&all, Some(source.embed()), Some(taken.clone()));
+        let _ = crate::comptime::work_out(&checker, Some(source.embed()), true);
         Suite {
             source: source.clone(),
             checker,
@@ -294,7 +284,6 @@ impl Suite {
             tests,
             exports: Vec::new(),
             faked: Vec::new(),
-            taken,
         }
     }
 
@@ -309,14 +298,14 @@ impl Suite {
     /// Its tests, in order: each one's name, and its line in the source
     /// (see [`Source::place_line`]).
     pub fn tests(&self) -> impl Iterator<Item = (&str, u32)> {
-        self.bodies().map(|(stmt, name, _)| (name, stmt.pos.line))
+        self.bodies().map(|(stmt, name)| (name, stmt.pos.line))
     }
 
-    fn bodies(&self) -> impl Iterator<Item = (&Stmt, &str, &At<Expr>)> {
+    fn bodies(&self) -> impl Iterator<Item = (&Stmt, &str)> {
         self.tests.iter().map(|&i| {
             let stmt = &self.file().stmts[i];
             match &stmt.kind {
-                StmtKind::Test(name, body) => (stmt, &**name, body),
+                StmtKind::Test(name, _) => (stmt, &**name),
                 _ => unreachable!("only tests are listed"),
             }
         })
@@ -349,54 +338,32 @@ impl Suite {
         crate::compile::test_module(&self.checker, &self.blocks, making)
     }
 
-    /// Run test `i` in the interpreter. It recurses deeply: call this on a
-    /// thread with a large stack.
+    /// Run test `i` in the interpreter.
     pub fn interpret(&self, i: usize) -> Ran {
-        let (_, _, body) = self.bodies().nth(i).expect("a test");
-        let (mut interp, missing) = self.with_host();
-        interp.taken = Some(self.taken.clone());
-        let mut unset = Vec::new();
-        let result = self.run(&mut interp, body, &missing, &mut unset);
-        let failure = result.err().map(|e| Failure {
-            within: self.within(&e.frames),
-            note: why_unset(&unset, &e.message)
-                .map(|why| format!("the let that sets it could not run: {why}")),
-            line: e.line,
-            limit: interp::is_limit(&e.message),
+        let place = self.tests[i] as u32;
+        let ran = self.checker.part.test(place, &self.unavailable);
+        let failure = ran.failure.map(|e| Failure {
+            limit: is_limit(&e.message),
             message: e.message,
+            line: e.line,
+            within: e.within,
+            note: e.note,
         });
         Ran {
-            printed: interp.output.take(),
+            printed: ran.printed,
             failure,
         }
     }
 
-    /// An interpreter with no other components, and whether the code it ran
-    /// called one.
-    fn with_host(&self) -> (Interp, Rc<Cell<bool>>) {
-        let mut interp = Interp::default();
-        interp.set_constants(self.checker.built.clone());
-        let missing = Rc::new(Cell::new(false));
-        let errors = self.unavailable.clone();
-        let host: Rc<dyn Host> = {
-            let missing = missing.clone();
-            Rc::new(move |import: u32, _: Vec<Value>| {
-                missing.set(true);
-                Err(errors[import as usize].clone())
-            })
-        };
-        interp.host = Some(host);
-        interp.start();
-        (interp, missing)
+    /// Set the globals, but for those that call another component, to call
+    /// functions in up to so many steps each.
+    pub fn get_ready(&self, most_steps: i64) -> Result<(), String> {
+        self.checker.part.get_ready(&self.unavailable, most_steps)
     }
 
-    /// An interpreter with the globals set, but for those that call another
-    /// component.
-    pub fn interp(&self) -> Result<Interp, String> {
-        let (mut interp, missing) = self.with_host();
-        self.set_globals(&mut interp, &missing, &mut Vec::new())
-            .map_err(|e| e.message)?;
-        Ok(interp)
+    /// The ways its code went in the tests that ran.
+    fn taken(&self) -> Taken {
+        Taken::of(self.checker.part.went())
     }
 
     /// The functions of the file or package, in order: not its libraries',
@@ -433,9 +400,8 @@ impl Suite {
     pub fn risks(&self) -> Vec<Risk> {
         let name = |def: &FnDef| own_name(def.name.as_deref().expect("named")).to_string();
         let functions = self.functions().into_iter();
-        functions
-            .map(|def| Risk::of(def, &name(def), &self.taken))
-            .collect()
+        let taken = self.taken();
+        functions.map(|def| Risk::of(def, &name(def), &taken)).collect()
     }
 
     /// What the tests leave out, once they all ran: each function that is
@@ -448,9 +414,10 @@ impl Suite {
         };
         let risks = self.risks().into_iter().filter(Risk::is_over);
         let mut found: Vec<Diagnostic> = risks.map(|r| at(r.pos, r.message())).collect();
+        let taken = self.taken();
         for def in self.functions() {
             let name = def.name.as_deref().expect("named");
-            if self.exports.iter().any(|e| e == name) && !self.taken.called(def) {
+            if self.exports.iter().any(|e| e == name) && !taken.called(def) {
                 let message = format!(
                     "no test calls {}, which other components can call: write a test that does",
                     own_name(name)
@@ -460,74 +427,5 @@ impl Suite {
         }
         found.sort_by_key(|d| (d.line, d.col));
         found
-    }
-
-    /// The functions `frames` are in, but for those that say nothing of
-    /// where the error is: `assert_eq`, and an import's, which only calls
-    /// it.
-    pub fn within(&self, frames: &[Frame]) -> Vec<(String, Option<u32>)> {
-        // The block that defines a function, unless it is inside another.
-        let block_of = |frame: &Frame| {
-            let is_it = |s: &Stmt| matches!(&s.kind, StmtKind::Fn(def) if Rc::ptr_eq(def, &frame.def));
-            self.blocks.iter().position(|b| b.stmts.iter().any(is_it))
-        };
-        let file = self.blocks.len() - 1;
-        let place = |frame: &Frame| match block_of(frame) {
-            Some(0) if frame.name() == "assert_eq" => None,
-            Some(0) => Some((frame.name().to_string(), None)),
-            Some(block) if block != file || frame.def.pos.line >= IMPORTS_LINE => None,
-            _ => Some((own_name(frame.name()).to_string(), Some(frame.line))),
-        };
-        frames.iter().filter_map(place).collect()
-    }
-
-    /// Set the globals. Those whose `let` called an import go in `unset`,
-    /// with its error.
-    fn set_globals(
-        &self,
-        interp: &mut Interp,
-        missing: &Cell<bool>,
-        unset: &mut Vec<(Rc<str>, String)>,
-    ) -> Result<(), Box<interp::Error>> {
-        for block in &self.blocks {
-            interp.hoist_globals(block);
-            for stmt in lets(block) {
-                match interp.run_top(stmt) {
-                    Ok(_) => {}
-                    Err(e) => {
-                        let why = match missing.take() {
-                            true => e.message.clone(),
-                            false => match why_unset(unset, &e.message) {
-                                Some(why) => why,
-                                None => return Err(e),
-                            },
-                        };
-                        unset.extend(let_names(stmt).into_iter().map(|n| (n.clone(), why.clone())));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Set the globals, run the test's `body`, and drop what the globals
-    /// hold.
-    fn run(
-        &self,
-        interp: &mut Interp,
-        body: &At<Expr>,
-        missing: &Cell<bool>,
-        unset: &mut Vec<(Rc<str>, String)>,
-    ) -> Result<(), Box<interp::Error>> {
-        self.set_globals(interp, missing, unset)?;
-        interp.run_test(body)?;
-        interp.end_program().map_err(|message| {
-            Box::new(interp::Error {
-                message,
-                contract: false,
-                line: body.pos.line,
-                frames: Vec::new(),
-            })
-        })
     }
 }
