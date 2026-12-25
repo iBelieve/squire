@@ -19,6 +19,8 @@ pub struct Faults {
     pub forged: usize,
     /// No ICMP gets to the stack, as if a firewall dropped it.
     pub silent: bool,
+    /// How long each takes at least, as over a long way.
+    pub delay: Duration,
 }
 
 /// Frames on their way: when each arrives, and its number, which keeps those
@@ -41,7 +43,7 @@ impl Way {
             } else {
                 0
             };
-            let at = Instant::now() + Duration::from_micros(delay as u64);
+            let at = Instant::now() + faults.delay + Duration::from_micros(delay as u64);
             self.count += 1;
             self.frames.push(Reverse((at, self.count, frame.clone())));
         }

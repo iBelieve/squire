@@ -1,7 +1,7 @@
 // Tests of the whole stack: two of them on a network that is made up, whose
 // time passes only as they wait. How it does with Linux on the other end is
 // in crates/net-tests.
-use @/tcp/BUFFER
+use @/tcp/{BUFFER, SCALE}
 use @/time/{MILLISECOND, SECOND}
 use @/wire/{Datagram as Asked, FIN, MTU}
 use @/wire_test/too_large
@@ -26,6 +26,8 @@ class Net {
     /// it says so when it drops one.
     var limit: Int,
     var is_silent: Bool,
+    /// How long frames take.
+    var delay: Int,
     /// Where its random numbers are, the same in each run.
     var random: Int,
     /// The segments that arrived.
@@ -42,7 +44,7 @@ pub fn stack(address: U32, name: Int) -> Stack {
 }
 
 fn net() -> Net {
-    Net { a: stack(A, name: 1), b: stack(B, name: 2), now: SECOND, flying: [], trouble: 0, is_cut: false, limit: MTU, is_silent: false, random: 1, seen: [] }
+    Net { a: stack(A, name: 1), b: stack(B, name: 2), now: SECOND, flying: [], trouble: 0, is_cut: false, limit: MTU, is_silent: false, delay: 5 * MILLISECOND, random: 1, seen: [] }
 }
 
 /// Whether to do what happens to `percent` of all frames.
@@ -78,9 +80,9 @@ fn Net.launch(self, frame: Bytes, to_a: Bool) {
         return
     }
     let late = if self.happens(self.trouble) { 12 * MILLISECOND } else { 0 }
-    self.flying.push(Flying { at: self.now + 5 * MILLISECOND + late, to_a, frame })
+    self.flying.push(Flying { at: self.now + self.delay + late, to_a, frame })
     if self.happens(self.trouble) {
-        self.flying.push(Flying { at: self.now + 6 * MILLISECOND, to_a, frame })
+        self.flying.push(Flying { at: self.now + self.delay + MILLISECOND, to_a, frame })
     }
 }
 
@@ -229,10 +231,11 @@ test "what is acknowledged after all is not sent again" {
         seq: theirs.start.wrapping_add(u32(theirs.next)),
         ack: ours.start.wrapping_add(u32(ours.acked)),
         flags: ACK,
-        window: ours.window,
+        window: ours.window >> SCALE,
         data: bytes(0),
     }
-    for _ in 0..3 { ours.arrive(same, net.now) }
+    // The first says less of the window than SYN did, since that is halved.
+    for _ in 0..4 { ours.arrive(same, net.now) }
     assert(ours.resends, "the first segment seems lost")
     ours.arrive(Segment { ack: ours.start.wrapping_add(u32(ours.top)), ..same }, net.now)
     assert_eq(ours.segments(most: 10, now: net.now), [])
@@ -265,7 +268,9 @@ test "a reader that rests stops the sender, and starts it again" {
     net.pass(SECOND)
     give()
     net.pass(100 * SECOND)
-    assert_eq((sent, theirs.incoming.ready()), (2 * BUFFER, BUFFER))
+    assert_eq(theirs.incoming.ready(), BUFFER)
+    // The window is told in steps of 32 bytes.
+    assert(sent > 2 * BUFFER - 32, "{sent} bytes sent")
     // The news of the room gets lost, so the sender has to ask.
     assert_eq(theirs.receive(BUFFER)?.map(fn(come) { come == data[0..BUFFER] }), Some(true))
     net.is_cut = true
@@ -273,6 +278,7 @@ test "a reader that rests stops the sender, and starts it again" {
     net.is_cut = false
     var come = bytes(0)
     net.until(fn() {
+        give()
         if let Ok(Some(more)) = theirs.receive(BUFFER) { come.push_bytes(more) }
         come.len() == BUFFER
     })?
@@ -543,7 +549,7 @@ fn reply(connection: Connection, acked: Int, window: Int) -> Segment {
         seq: connection.their_start.wrapping_add(1),
         ack: connection.start.wrapping_add(u32(acked)),
         flags: ACK,
-        window,
+        window: window >> connection.scales.map(fn(scales) { scales.0 }).unwrap_or(0),
         data: bytes(0),
     }
 }
@@ -585,7 +591,7 @@ test "what goes again has nothing new in it" {
     assert_eq(ours.segments(most: 10, now: net.now).len(), 1)
     // These wait, since the others did not fill a segment.
     let _ = ours.send(text(1000))?
-    for _ in 0..3 { ours.arrive(reply(ours, acked: at, window: ours.window), net.now) }
+    for _ in 0..4 { ours.arrive(reply(ours, acked: at, window: ours.window), net.now) }
     let again = ours.segments(most: 1, now: net.now)
     assert_eq((again.len(), again[0].data.len(), ours.top), (1, 100, at + 100))
 }
@@ -950,4 +956,214 @@ test "large packets do no harm" {
     // Pieces for others take no memory.
     net.give_split(Packet { source: A, target: A, protocol: UDP, data: bytes(5000) })
     assert_eq(net.b.fragments.partial.len(), 0)
+}
+
+/// Take the frames out of those on their way whose places are in `lost`.
+fn Net.lose(self, lost: List<Int>) {
+    self.flying = self.flying.iter().enumerate().filter(fn(one) { !lost.contains(one.0) }).map(fn(one) { one.1 }).to_list()
+}
+
+test "over a long way, the buffers grow, and give the memory back" {
+    let net = net()
+    net.delay = 50 * MILLISECOND
+    let (ours, theirs) = net.connect()?
+    let (_, time) = net.push(from: ours, to: theirs, 700_000)?
+    // 64 KiB at a time would take eleven round trips after the first few.
+    assert(time < 1000, "it took {time} ms")
+    assert(ours.outgoing.size() > 2 * BUFFER && theirs.incoming.size() > 2 * BUFFER, "{ours.outgoing.size()} and {theirs.incoming.size()} bytes")
+    assert_eq((ours.incoming.size(), theirs.outgoing.size()), (BUFFER, BUFFER))
+    assert_eq(net.a.spare.left, SPARE - (ours.outgoing.size() - BUFFER))
+    // Nothing to send for a while.
+    net.pass(25 * SECOND)
+    assert_eq((ours.outgoing.size(), net.a.spare.left), (BUFFER, SPARE))
+    // The peer was told of the room to receive, so that stays until the end,
+    // or until the caller has read all.
+    assert(net.b.spare.left < SPARE, "it has some")
+    let _ = ours.send(text(100))?
+    net.pass(SECOND)
+    theirs.abort("a test")
+    assert_eq((net.b.spare.left, theirs.incoming.size()), (SPARE, 100))
+    net.b.leave(theirs, net.now)
+    assert_eq(theirs.incoming.size(), 0)
+}
+
+test "a connection nearby or with a slow reader needs no more memory" {
+    let net = net()
+    let (ours, theirs) = net.connect()?
+    let data = text(BUFFER)
+    for _ in 0..30 {
+        let _ = ours.send(data)?
+        net.pass(SECOND)
+        let _ = theirs.receive(20_000)?
+    }
+    assert_eq((net.b.spare.left, theirs.incoming.size()), (SPARE, BUFFER))
+}
+
+test "without spare memory, or a peer that knows larger windows, it works as before" {
+    for has_memory in [false, true] {
+        let net = net()
+        net.delay = 50 * MILLISECOND
+        let (ours, theirs) = net.connect()?
+        if has_memory {
+            ours.scales = None
+            theirs.scales = None
+            theirs.edge = theirs.incoming.end
+        } else {
+            net.a.spare.left = 0
+            net.b.spare.left = 1000
+        }
+        let _ = net.push(from: ours, to: theirs, 300_000)?
+        assert_eq(theirs.incoming.size(), BUFFER)
+        assert(ours.max_window <= BUFFER, "{ours.max_window}")
+    }
+}
+
+test "both say how they halve windows, or neither does" {
+    let ends = Ends { local: B, local_port: 7, remote: A, remote_port: 9 }
+    let answer = fn(scale: Option<Int>) {
+        let syn = Segment { source: 9, target: 7, seq: 1, flags: SYN, window: 1000, scale, data: bytes(0) }
+        let new = Connection.answer(ends, syn, path: net().a.paths.to(A), spare: net().a.spare, start: 5, 0)
+        let says = new.segments(most: 1, now: 0)[0]
+        new.arrive(Segment { seq: 2, ack: 6, flags: ACK, scale: None, data: bytes("x"), ..syn }, 1)
+        assert_eq((says.window, says.may_sack), (BUFFER, false))
+        (says.scale, new.window, new.segments(most: 1, now: 1)[0].window)
+    }
+    assert_eq(answer(None), (None, 1000, BUFFER - 1))
+    assert_eq(answer(Some(0)), (Some(SCALE), 1000, BUFFER >> SCALE))
+    assert_eq(answer(Some(7)), (Some(SCALE), 128_000, BUFFER >> SCALE))
+    // No more than 14 times, whatever it says.
+    assert_eq(answer(Some(255)), (Some(SCALE), 1000 << 14, BUFFER >> SCALE))
+    // If nobody answers a call, the options may be why.
+    let call = Connection.call(ends, path: net().a.paths.to(A), spare: net().a.spare, start: 5, 0)
+    var offers: List<Bool> = []
+    var now = 0
+    for _ in 0..4 {
+        let syn = call.segments(most: 1, now)[0]
+        now = call.next_due()
+        assert_eq(syn.may_sack, syn.scale == Some(SCALE))
+        offers.push(syn.may_sack)
+    }
+    assert_eq(offers, [true, true, true, false])
+}
+
+test "several losses at once cost no time-out, and only they go again" {
+    // The first, some in the middle, and the last.
+    for lost in [[0, 2, 4], [1, 5, 6], [0, 1, 2, 3, 4], [2, 9], [0, 9]] {
+        let net = net()
+        let (ours, theirs) = net.connect()?
+        let data = text(14_600)
+        let _ = ours.send(data)?
+        net.step(net.now + 1)
+        assert_eq(net.flying.len(), 10)
+        net.lose(lost)
+        net.seen = []
+        let start = net.now
+        net.until(fn() { theirs.incoming.ready() == data.len() })?
+        assert(net.now - start < 60 * MILLISECOND, "{lost}: it took {(net.now - start) / MILLISECOND} ms")
+        net.pass(MILLISECOND * 20)
+        let came = net.seen.iter().filter(fn(segment) { segment.data.len() > 0 }).count()
+        // At most one goes again to see whether the end got lost.
+        assert(came is 10 | 11, "{lost}: {came} segments came")
+        assert(theirs.receive(BUFFER)? == Some(data), "what came is not what was sent")
+        assert_eq(ours.flight.recover, None)
+    }
+}
+
+test "what gets lost is made up for with no news of gaps too" {
+    let net = net()
+    let (ours, theirs) = net.connect()?
+    for one in [ours, theirs] { one.may_sack = false }
+    net.trouble = 5
+    let data = text(100_000)
+    assert(net.carry(from: ours, to: theirs, data)? == data, "what came is not what was sent")
+    assert_eq(ours.gaps.had, [])
+}
+
+/// The number that `connection` gives the byte at `place`.
+fn number(connection: Connection, place: Int) -> U32 {
+    connection.start.wrapping_add(u32(place & 0xffff_ffff))
+}
+
+test "news of gaps that makes no sense does nothing" {
+    let net = net()
+    let (ours, _) = net.connect()?
+    let _ = ours.send(text(20_000))?
+    let _ = ours.segments(most: 20, now: net.now)
+    let (acked, top) = (ours.acked, ours.top)
+    let says = reply(ours, acked, window: ours.window)
+    for (from, to) in [
+        (acked, top), (acked - 9, acked), (acked - 9, acked + 9), (acked + 9, acked + 9), (acked + 9, acked + 5),
+        (acked + 9, top + 1), (top, top + 1000), (acked + 9, acked + (1 << 31)), (acked - (1 << 31), top)
+    ] {
+        for _ in 0..4 { ours.arrive(Segment { sacks: [(number(ours, from), number(ours, to))], ..says }, net.now) }
+        assert_eq((ours.gaps.had, ours.flight.recover, ours.segments(most: 9, now: net.now)), ([], None, []))
+    }
+    // Nor does it without having said that it would.
+    ours.may_sack = false
+    ours.arrive(Segment { sacks: [(number(ours, acked + 9), number(ours, top))], ..says }, net.now)
+    assert_eq(ours.gaps.had, [])
+}
+
+test "a peer that lies about what it has only holds itself up" {
+    let net = net()
+    let (ours, theirs) = net.connect()?
+    let data = text(50_000)
+    let _ = ours.send(data)?
+    net.is_cut = true
+    net.step(net.now + 1)
+    net.is_cut = false
+    // Nothing got there, and it says that nearly all did.
+    let says = reply(ours, acked: ours.acked, window: ours.window)
+    ours.arrive(Segment { sacks: [(number(ours, ours.acked + 1), number(ours, ours.top))], ..says }, net.now)
+    // That makes room for no more than it takes.
+    assert(ours.segments(most: 1000, now: net.now).len() < 50, "that is a flood")
+    var come = bytes(0)
+    net.until(fn() {
+        if let Ok(Some(more)) = theirs.receive(BUFFER) { come.push_bytes(more) }
+        come.len() == data.len()
+    })?
+    assert(come == data, "what came is not what was sent")
+}
+
+test "a window that shrinks does no harm" {
+    let net = net()
+    let (ours, theirs) = net.connect()?
+    let data = text(40_000)
+    let _ = ours.send(data)?
+    net.is_cut = true
+    net.step(net.now + 1)
+    // Less than is under way, with a loss in that, and then nothing.
+    for window in [5000, 64, 0] {
+        let says = reply(ours, acked: ours.acked, window)
+        ours.arrive(Segment { sacks: [(number(ours, 3000), number(ours, ours.top))], ..says }, net.now)
+        let sent = ours.segments(most: 100, now: net.now)
+        assert(sent.iter().all(fn(one) { one.data.len() <= 1460 }) && sent.len() <= 4, "{sent.len()} segments")
+    }
+    net.is_cut = false
+    var come = bytes(0)
+    net.until(fn() {
+        if let Ok(Some(more)) = theirs.receive(BUFFER) { come.push_bytes(more) }
+        come.len() == data.len()
+    })?
+    assert(come == data, "what came is not what was sent")
+}
+
+test "connections that send much take turns" {
+    let net = net()
+    let listener = net.b.listen(7)?
+    let ours = (0..3).iter().map(fn(_) { net.a.connect(B, 7, net.now) }).to_list()
+    net.pass(SECOND)
+    for one in ours {
+        let from = one?
+        from.flight.limit = 1 << 20
+        from.sent_at = net.now
+        let _ = from.send(text(BUFFER))?
+    }
+    // Only 64 frames fit, and each connection has 45.
+    net.a.work(net.now)
+    assert_eq(net.a.take_frames().len(), 64)
+    net.a.work(net.now)
+    let sent = ours.iter().map(fn(call) { call.map(fn(one) { one.next }) }).to_list()
+    assert(sent.iter().all(fn(place) { place.map(fn(next) { next > 20_000 }) == Ok(true) }), "{sent}")
+    net.b.close_port(listener)
 }

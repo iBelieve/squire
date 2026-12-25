@@ -7,6 +7,15 @@
 /// Bytes by place: it holds the last `bytes.len()` places written.
 class Ring { var bytes: Bytes }
 
+/// Make it hold `size` bytes, `len` of which it has from `place` on.
+fn Ring.resize(self, size: Int, place: Int, len: Int)
+    requires place >= 0 && len >= 0 && len <= self.bytes.len() && len <= size
+{
+    let kept = self.read(place, len)
+    self.bytes = bytes(size)
+    self.write(place, kept)
+}
+
 fn Ring.write(self, place: Int, data: Bytes)
     requires place >= 0 && data.len() <= self.bytes.len()
 {
@@ -38,6 +47,19 @@ fn Ring.read(self, place: Int, len: Int) -> Bytes
     data
 }
 
+/// Memory that the connections of a stack share, for larger buffers than each
+/// has by itself.
+pub class Spare {
+    var left: Int,
+    invariant left >= 0
+}
+
+pub fn Spare.new(size: Int) -> Spare
+    requires size >= 0
+{
+    Spare { left: size }
+}
+
 /// The bytes to send: from the first that the peer does not have yet, up to
 /// the last that the caller gave.
 pub class Outgoing {
@@ -55,6 +77,18 @@ pub fn Outgoing.new(size: Int) -> Outgoing
 
 pub fn Outgoing.room(self) -> Int {
     self.first + self.ring.bytes.len() - self.end
+}
+
+/// How many bytes it can hold.
+pub fn Outgoing.size(self) -> Int {
+    self.ring.bytes.len()
+}
+
+/// Hold `size` bytes at most from now on.
+pub fn Outgoing.resize(self, size: Int)
+    requires self.end - self.first <= size
+{
+    self.ring.resize(size, place: self.first, len: self.end - self.first)
 }
 
 /// Add as much of `data` as fits. Gives how much that is.
@@ -89,8 +123,9 @@ pub fn Outgoing.empty(self)
 /// Some of the bytes: from one place up to another.
 pub record Span { from: Int, to: Int } where from < to
 
-/// The most gaps it remembers. A peer that makes more sends the bytes again.
-const MAX_SPANS = 32
+/// The most spans to remember, either way. What there is no room for only
+/// goes twice.
+pub const MAX_SPANS = 128
 
 /// The bytes to read, and those that came after a gap.
 pub class Incoming {
@@ -109,13 +144,31 @@ pub fn Incoming.new(size: Int) -> Incoming
     Incoming { ring: Ring { bytes: bytes(size) }, first: 1, end: 1, spans: [] }
 }
 
+/// How many bytes it can hold.
+pub fn Incoming.size(self) -> Int {
+    self.ring.bytes.len()
+}
+
+/// Hold `size` bytes from now on, more than before: the peer was told of the
+/// room there is.
+pub fn Incoming.grow(self, size: Int)
+    requires size >= self.size()
+{
+    self.ring.resize(size, place: self.first, len: self.size())
+}
+
+/// Nobody reads what is there.
+pub fn Incoming.empty(self) {
+    self.first = self.end
+    self.shrink()
+}
+
 /// Nothing more comes: keep only the memory for what is there to read.
 pub fn Incoming.shrink(self)
     ensures self.limit() == self.end
 {
-    let left = self.ring.read(place: self.first, len: self.end - self.first)
-    self.ring.bytes = bytes(left.len())
-    self.ring.write(self.first, left)
+    let left = self.ready()
+    self.ring.resize(size: left, place: self.first, len: left)
     self.spans = []
 }
 
@@ -129,7 +182,7 @@ pub fn Incoming.limit(self) -> Int {
 pub fn Incoming.put(self, place: Int, data: Bytes) {
     let from = max(place, self.end)
     let to = min(place + data.len(), self.limit())
-    if from >= to || (from > self.end && !self.has_room_for_gap(from: from, to: to)) {
+    if from >= to || (from > self.end && !can_join(self.spans, Span { from, to })) {
         return
     }
     let is_all = from == place && to == place + data.len()
@@ -141,20 +194,29 @@ pub fn Incoming.put(self, place: Int, data: Bytes) {
     self.join(Span { from, to })
 }
 
-/// Whether a span from `from` to `to` can be remembered: there are few yet,
-/// or it joins another.
-fn Incoming.has_room_for_gap(self, from: Int, to: Int) -> Bool {
-    self.spans.len() < MAX_SPANS || self.spans.iter().any(fn(span) { span.from <= to && from <= span.to })
+/// Whether there is room for `new` in `spans`: there are few yet, or it joins
+/// another.
+pub fn can_join(spans: List<Span>, new: Span) -> Bool {
+    spans.len() < MAX_SPANS || spans.iter().any(fn(span) { span.from <= new.to && new.from <= span.to })
 }
 
-/// Add `new` to the spans, joining those it touches, and move the end past
-/// a gap that it filled.
+/// Add `new` to the spans, and move the end past a gap that it filled.
 fn Incoming.join(self, new: Span) {
+    self.spans = joined(self.spans, new)
+    if self.spans[0].from == self.end {
+        self.end = self.spans.pop_first().to
+    }
+}
+
+/// `spans`, which are in order, with `new`, joined to those it touches.
+pub fn joined(spans: List<Span>, new: Span) -> List<Span>
+    ensures result.len() > 0
+{
     var from = new.from
     var to = new.to
     var before: List<Span> = []
     var after: List<Span> = []
-    for span in self.spans {
+    for span in spans {
         if span.to < from {
             before.push(span)
         } else if span.from > to {
@@ -164,12 +226,8 @@ fn Incoming.join(self, new: Span) {
             to = max(to, span.to)
         }
     }
-    if from == self.end {
-        self.end = to
-    } else {
-        before.push(Span { from, to })
-    }
-    self.spans = before + after
+    before.push(Span { from, to })
+    before + after
 }
 
 /// How many bytes there are to read.
@@ -219,12 +277,32 @@ test "bytes can come in any order" {
 }
 
 test "a peer can make only so many gaps" {
-    let come = Incoming(200)
-    for i in 1..100 {
+    let come = Incoming(500)
+    for i in 1..200 {
         come.put(1 + 2 * i, bytes("x"))
     }
     assert_eq(come.spans.len(), MAX_SPANS)
     // One that joins two still counts.
     come.put(4, bytes("x"))
     assert_eq(come.spans.len(), MAX_SPANS - 1)
+}
+
+test "more room keeps what is there, also after a gap" {
+    let come = Incoming(10)
+    come.put(1, bytes("abcdefgh"))
+    assert_eq(come.take(6).utf8(), Some("abcdef"))
+    come.put(12, bytes("lmnop"))
+    come.grow(20)
+    assert_eq((come.size(), come.limit(), come.ready()), (20, 27, 2))
+    come.put(9, bytes("ijk"))
+    assert_eq(come.take(100).utf8(), Some("ghijklmnop"))
+    come.put(17, bytes("qr"))
+    come.empty()
+    assert_eq((come.size(), come.ready()), (0, 0))
+    let out = Outgoing(4)
+    let _ = out.add(bytes("abcd"))
+    out.free(3)
+    let _ = out.add(bytes("ef"))
+    out.resize(9)
+    assert_eq((out.size(), out.room(), out.read(place: 3, len: 4).utf8()), (9, 5, Some("cdef")))
 }

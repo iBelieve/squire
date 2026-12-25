@@ -24,6 +24,7 @@ const GOOD: Faults = Faults {
     late: 0,
     forged: 0,
     silent: false,
+    delay: Duration::ZERO,
 };
 const BAD: Faults = Faults {
     lost: 20,
@@ -31,6 +32,7 @@ const BAD: Faults = Faults {
     late: 100,
     forged: 0,
     silent: false,
+    delay: Duration::ZERO,
 };
 
 /// Do `work` on a machine with the stack and a cable with `faults`, in a run
@@ -509,5 +511,34 @@ fn a_router_splits_an_answer() {
         let far = Far::new(1500).unwrap();
         assert_eq!(far.socket.local_addr().unwrap().ip(), IpAddr::from(FAR));
         split_datagrams(guest, &far.socket, &[500, 1232, 1472, 4096]).await;
+    });
+}
+
+/// A round trip takes 100 ms.
+const FAR_AWAY: Faults = Faults {
+    delay: Duration::from_millis(50),
+    ..GOOD
+};
+
+#[test]
+fn much_is_under_way_over_a_long_way() {
+    on_a_cable("much_is_under_way_over_a_long_way", FAR_AWAY, async |guest| {
+        // At 64 KiB for each round trip this would take more than 9 seconds.
+        let took = time(calls_out(guest, 6_000_000)).await;
+        assert!(took < Duration::from_secs(6), "it took {took:?}");
+        // Several at once share the memory for that.
+        echoes(guest, 10, 500_000).await;
+    });
+}
+
+#[test]
+fn a_bad_cable_over_a_long_way() {
+    let faults = Faults {
+        delay: FAR_AWAY.delay,
+        ..BAD
+    };
+    on_a_cable("a_bad_cable_over_a_long_way", faults, async |guest| {
+        calls_out(guest, 300_000).await;
+        echoes(guest, 4, 50_000).await;
     });
 }

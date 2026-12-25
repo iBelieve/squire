@@ -1,0 +1,18 @@
+// Tests of what tcp.sq keeps to itself. The others are in stack_test.sq.
+use @/paths/Paths
+
+test "it tells of all gaps in turn" {
+    let ends = Ends { local: 1, local_port: 7, remote: 2, remote_port: 9 }
+    let syn = Segment { source: 9, target: 7, seq: 50, flags: SYN, data: bytes(0) }
+    let one = Connection.answer(ends, syn, path: Paths().to(2), spare: Spare(0), start: 5, 0)
+    assert_eq(one.sacks(), [])
+    for i in 0..10 { one.incoming.put(100 + 10 * i, bytes("abc")) }
+    one.last_gap = 150
+    let told = (0..3).iter().map(fn(_) { one.sacks() }).to_list()
+    assert(told.iter().all(fn(some) { some.len() == 4 && some[0] == (u32(200), u32(203)) }), "the last comes first")
+    var all: Set<U32> = Set()
+    for some in told {
+        for (from, _) in some { let _ = all.insert(from) }
+    }
+    assert_eq(all.len(), 10)
+}

@@ -1,11 +1,12 @@
 // The stack, apart from what is outside: frames that arrived go into `take`,
 // and `work` puts those to send in `to_send`. Nothing here waits or looks at
 // the clock.
+use @/buffers/Spare
 use @/dhcp/{CLIENT, Dhcp, SERVER, Settings}
 use @/fragments/Fragments
 use @/neighbors/Neighbors
 use @/paths/{LOWEST, Paths, smaller}
-use @/tcp/{Connection, Ends}
+use @/tcp/{Connection, Ends, SPARE}
 use @/time/NEVER
 use @/wire/{
     ACK, ANSWERS, ASKS, Arp, Datagram, EVERYONE, Ethernet, HEADERS, ICMP, IS_ARP, IS_IP, MAX_WHOLE, Packet,
@@ -68,6 +69,8 @@ pub class Stack {
     neighbors: Neighbors,
     fragments: Fragments,
     paths: Paths,
+    /// Memory for connections that need larger buffers.
+    spare: Spare,
     dhcp: Dhcp,
     var settings: Option<Settings>,
     /// What to log.
@@ -95,6 +98,7 @@ pub fn Stack.new(mac: Bytes, secret: Bytes, now: Int) -> Stack
         neighbors: Neighbors(),
         fragments: Fragments(),
         paths: Paths(),
+        spare: Spare(SPARE),
         dhcp: Dhcp(mac, id, now),
         settings: None,
         news: [],
@@ -279,7 +283,7 @@ fn Stack.call_in(self, listener: Listener, syn: Segment, source: U32, now: Int) 
         return
     }
     let ends = Ends { local: settings.address, local_port: syn.target, remote: source, remote_port: syn.source }
-    let connection = Connection.answer(ends, syn, path: self.paths.to(source), start: self.start(ends, now), now)
+    let connection = Connection.answer(ends, syn, path: self.paths.to(source), spare: self.spare, start: self.start(ends, now), now)
     listener.add(connection)
     self.connections.push(connection)
 }
@@ -399,9 +403,12 @@ pub fn Stack.work(self, now: Int) {
     }
     self.fragments.forget_old(now)
     var is_any_over = false
-    for connection in self.connections {
+    var turn = 0
+    for (i, connection) in self.connections.iter().enumerate() {
         let room = MAX_WAITING - self.to_send.len()
-        if room > 0 {
+        if room == 0 {
+            if turn == 0 { turn = i }
+        } else {
             for segment in connection.segments(most: room, now) {
                 let packet = segment.packet(source: connection.local, target: connection.remote)
                 // Nothing smaller would be tried than this, so routers may
@@ -413,6 +420,10 @@ pub fn Stack.work(self, now: Int) {
         if connection.next_due() == NEVER && connection.phase == .Over {
             is_any_over = true
         }
+    }
+    if turn > 0 {
+        // Those that found no room come first the next time.
+        self.connections = self.connections[turn..self.connections.len()] + self.connections[0..turn]
     }
     if is_any_over {
         self.connections = self.connections.iter().filter(fn(connection) {
@@ -502,7 +513,7 @@ pub fn Stack.connect(self, address: U32, port: U16, now: Int) -> Result<Connecti
     }
     self.check_room()?
     let ends = Ends { local: settings.address, local_port: self.free_port(), remote: address, remote_port: port }
-    let connection = Connection.call(ends, path: self.paths.to(address), start: self.start(ends, now), now)
+    let connection = Connection.call(ends, path: self.paths.to(address), spare: self.spare, start: self.start(ends, now), now)
     self.connections.push(connection)
     Ok(connection)
 }
