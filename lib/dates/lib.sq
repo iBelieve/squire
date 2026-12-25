@@ -5,11 +5,8 @@
 pub fn date_and_time(seconds: Int) -> Str {
     let minutes = seconds / 60
     let (year, month, day) = date(minutes / (24 * 60))
+    let two = fn(number: Int) { str(number).pad_start(2, fill: '0') }
     "{year}-{two(month)}-{two(day)} {two(minutes / 60 % 24)}:{two(minutes % 60)}"
-}
-
-fn two(number: Int) -> Str {
-    if number < 10 { "0{number}" } else { str(number) }
 }
 
 /// The year, month and day that is `days` after 1970-01-01.

@@ -287,6 +287,14 @@ impl FnGen {
             }
             // The checker lets it have no resource for good.
             self.expr(c, arg)?;
+            if *ty == Ty::Range {
+                let (start, end) = (self.local(ValType::I64), self.local(ValType::I64));
+                self.range_ends();
+                self.emit(I::LocalSet(end));
+                self.emit(I::LocalSet(start));
+                out.push(Binding::Range(start, end));
+                continue;
+            }
             let local = self.local(c.val(ty));
             self.emit(I::LocalSet(local));
             self.lent.insert(local);

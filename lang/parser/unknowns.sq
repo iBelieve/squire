@@ -84,10 +84,8 @@ fn Unknowns.set(self, n: Int, ty: Ty) { self.types[n] = Unknown { solved: Some(t
 /// `ty` with its outermost unknown solved, where a literal's type must be
 /// decided now (for its methods, say): it is `Int` or `Char`.
 pub fn Unknowns.concrete(self, ty: Ty) -> Ty {
-    if let .Var(n) = self.resolve(ty) {
-        if let Some(chosen) = self.types[n].can_be.default() {
-            self.set(n, chosen)
-        }
+    if let .Var(n) = self.resolve(ty) and let Some(chosen) = self.types[n].can_be.default() {
+        self.set(n, chosen)
     }
     self.resolve(ty)
 }

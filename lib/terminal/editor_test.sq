@@ -51,7 +51,7 @@ test "escape sequences and control bytes do nothing" {
 
 test "a line has a limit" {
     let editor = Editor()
-    let long = ["x"].repeat(MAX_LINE + 10).join("")
+    let long = "x".repeat(MAX_LINE + 10)
     assert_eq(feed_all(editor, bytes(long)).len(), MAX_LINE)
     assert_eq(feed_all(editor, bytes("\r")), [.Enter(long.byte_slice(start: 0, end: MAX_LINE))])
 }

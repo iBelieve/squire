@@ -6,10 +6,7 @@ use ext4/{Disk, Inode, Volume}
 /// Make the change `line`. One that starts with `!` has to fail, and what
 /// was changed before it cannot be committed then: its error is printed.
 pub fn change<D: Disk>(volume: Volume<D>, line: Str) -> Result<Nil, Str> {
-    if !line.starts_with("!") {
-        return make(volume, line)
-    }
-    let refused = line.byte_slice(start: 1, end: line.byte_len())
+    let Some(refused) = line.strip_prefix("!") else { return make(volume, line) }
     match make(volume, refused) {
         Ok(_) => { return Err("this did not fail: {refused}") }
         Err(why) => {
@@ -40,7 +37,7 @@ fn make<D: Disk>(volume: Volume<D>, line: Str) -> Result<Nil, Str> {
     }
 
     let path = parts[1]
-    let (folder, name) = parted(path)
+    let (folder, name) = path.rsplit_once("/").unwrap_or(("", path))
     match what {
         "file" => { let _ = volume.create(at(volume, folder)?, name)? }
         "folder" => { let _ = volume.create_folder(at(volume, folder)?, name)? }
@@ -85,11 +82,11 @@ fn make<D: Disk>(volume: Volume<D>, line: Str) -> Result<Nil, Str> {
         "truncate" => { let _ = volume.truncate(at(volume, path)?, parts[2].parse_int()?)? }
         "remove" => volume.remove(at(volume, folder)?, name)?,
         "link" => {
-            let (to, new_name) = parted(parts[2])
+            let (to, new_name) = parts[2].rsplit_once("/").unwrap_or(("", parts[2]))
             volume.link(file: at(volume, path)?, folder: at(volume, to)?, new_name)?
         }
         "rename" => {
-            let (to, new_name) = parted(parts[2])
+            let (to, new_name) = parts[2].rsplit_once("/").unwrap_or(("", parts[2]))
             volume.rename(at(volume, folder)?, name, at(volume, to)?, new_name, replace: parts.get(3) == Some("replace"))?
         }
         "set" => volume.set_attribute(at(volume, path)?, parts[2], bytes(parts[3]))?,
@@ -101,11 +98,4 @@ fn make<D: Disk>(volume: Volume<D>, line: Str) -> Result<Nil, Str> {
 
 fn at<D: Disk>(volume: Volume<D>, path: Str) -> Result<Inode, Str> {
     volume.find(path)?.ok_or("no {path}")
-}
-
-/// The folder `path` is in, and its name there.
-fn parted(path: Str) -> (Str, Str) {
-    let parts = path.split("/")
-    let last = parts.len() - 1
-    (parts.iter().take(last).to_list().join("/"), parts[last])
 }

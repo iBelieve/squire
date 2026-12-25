@@ -3,11 +3,7 @@ use @/parser/Moment
 
 /// `n` in at least `width` digits.
 fn digits(n: Int, width: Int) -> Str {
-    var text = "{n}"
-    while text.byte_len() < width {
-        text = "0{text}"
-    }
-    text
+    str(n).pad_start(width, fill: '0')
 }
 
 /// The moment `now`, in seconds since 1970.

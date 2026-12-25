@@ -201,10 +201,8 @@ pub fn Checker.instantiate(self, scheme: Scheme, name: Str) -> Ty {
     let Some(known) = self.unknowns.effects.function(name) else { return self.unknowns.with_fresh_effects(ty, scheme, name, self.at) }
     // What its code has worked out of its type so far: a result not known yet must not
     // turn out to hold a function, whose effect this call could not copy.
-    if let .Fn { ret, .. } = self.unknowns.resolve_deep(scheme.ty) {
-        if ret.has_vars() {
-            self.unknown_results.push(UnknownResult { ty: ret, function: name, at: self.at })
-        }
+    if let .Fn { ret, .. } = self.unknowns.resolve_deep(scheme.ty) and ret.has_vars() {
+        self.unknown_results.push(UnknownResult { ty: ret, function: name, at: self.at })
     }
     self.unknowns.copied(ty, known, name, self.at)
 }

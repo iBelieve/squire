@@ -92,12 +92,8 @@ pub fn Checker.consume_to(self, dest: Dest, expr: Expr, ty: Ty) -> Result<Nil, S
     self.may_have_moved(expr, ty)
     // An item of a list of lists, of a type not known yet, may turn out to be a list: it
     // is checked again once the statement is done.
-    if let (Some(name), .Var(_)) = (expr.variable(), self.resolve(ty)) {
-        if let Some((_, local)) = self.local(name) {
-            if local.lender != None {
-                self.lent_moves.push(LentMove { ty, name, at: self.at, lender: if dest == .Change { local.lender } else { None } })
-            }
-        }
+    if let (Some(name), .Var(_)) = (expr.variable(), self.resolve(ty)) and let Some((_, local)) = self.local(name) and local.lender != None {
+        self.lent_moves.push(LentMove { ty, name, at: self.at, lender: if dest == .Change { local.lender } else { None } })
     }
     self.hand_on(dest, expr, ty)
 }
@@ -127,10 +123,8 @@ fn Checker.consume_resource(self, expr: Expr, ty: Ty) -> Result<Nil, Str> {
     self.can_move(expr, ty)?
     // Out of a record (or a tuple) that the code owns: that is done with too, and what
     // else it holds drops when its scope ends.
-    if let (.Var(_) | .Argument(_) | .Field { .. }, Some(place)) = (expr.kind, expr.place()) {
-        if let Some((depth, _)) = self.local(place.root) {
-            self.move_local(depth, place.root)
-        }
+    if let (.Var(_) | .Argument(_) | .Field { .. }, Some(place)) = (expr.kind, expr.place()) and let Some((depth, _)) = self.local(place.root) {
+        self.move_local(depth, place.root)
     }
     Ok(nil)
 }
@@ -176,12 +170,10 @@ pub fn Checker.may_have_moved(self, expr: Expr, ty: Ty) {
         _ => false,
     }
     let Some(place) = expr.place() else { return }
-    if let Some((depth, local)) = self.local(place.root) {
-        if is_there && !local.is_lent {
-            match self.moved.all.get((depth, place.root)) {
-                Some(Move { is_gone: true, .. }) => {}
-                _ => self.moved.add(depth, place.root, Move { unsure: Some(known), ..Move.none(self.at) }),
-            }
+    if let Some((depth, local)) = self.local(place.root) and is_there && !local.is_lent {
+        match self.moved.all.get((depth, place.root)) {
+            Some(Move { is_gone: true, .. }) => {}
+            _ => self.moved.add(depth, place.root, Move { unsure: Some(known), ..Move.none(self.at) }),
         }
     }
 }
@@ -274,7 +266,7 @@ pub fn Checker.lend(self, arg: Expr, ty: Ty, to: Str = "this call") {
 /// many were being changed, for `changing_until`.
 pub fn Checker.changes_in(self, object: Expr, ty: Ty) -> Int {
     let before = self.changing.len()
-    if let (true, Some(place)) = (self.is_affine(ty), object.place()) {
+    if self.is_affine(ty) and let Some(place) = object.place() {
         self.changing.push(place)
     }
     before
@@ -420,10 +412,8 @@ pub fn never_changes(name: Str, place: Place, kind: Collection) -> Str {
 /// away.
 pub fn Checker.item_lender(self, expr: Expr) -> Result<Option<Lender>, Str> {
     let Some(place) = expr.place() else { return Ok(None) }
-    if let Some((_, local)) = self.local(place.root) {
-        if place.only_items() && local.lender != None {
-            return Ok(Some(.Loop))
-        }
+    if let Some((_, local)) = self.local(place.root) and place.only_items() && local.lender != None {
+        return Ok(Some(.Loop))
     }
     Ok(if self.list_frozen(expr)? == None { Some(.Loop) } else { None })
 }
@@ -445,10 +435,8 @@ pub fn Checker.list_may_change(self, expr: Expr) -> Result<Nil, Str> {
         base.note.item_changes = true
         at = base
     }
-    if let Some(place) = expr.place() {
-        if place.only_items() && self.kind_of(place.root) == Some(.Var) {
-            self.note_change(place.root)
-        }
+    if let Some(place) = expr.place() and place.only_items() && self.kind_of(place.root) == Some(.Var) {
+        self.note_change(place.root)
     }
     Ok(nil)
 }
@@ -489,7 +477,7 @@ pub fn Checker.list_frozen(self, expr: Expr) -> Result<Option<Str>, Str> {
     }
     let field = place.fields[last]
     let held = match collection(self.resolve(self.field_of(holder, field)?)) { Some(kind) => kind.noun(), None => "list" }
-    if let (Some(of), false) = (self.ruled(holder), self.checked_at_end(if last == 0 { Some(place.root) } else { None })) {
+    if let Some(of) = self.ruled(holder) and !self.checked_at_end(if last == 0 { Some(place.root) } else { None }) {
         return Ok(Some("{of} has an invariant, so only its own methods change what is in its {field}: add one that does this"))
     }
     Ok(match self.resolve(holder) {
@@ -523,10 +511,8 @@ pub fn Checker.kind_at(self, root: Str) -> Collection {
 
 /// Why the list in the variable `root` cannot change, if it cannot.
 fn Checker.root_frozen(self, root: Str) -> Option<Str> {
-    if let Some((_, local)) = self.local(root) {
-        if local.is_owned || local.changes {
-            return None
-        }
+    if let Some((_, local)) = self.local(root) and local.is_owned || local.changes {
+        return None
     }
     let kind = self.kind_of(root)?
     if kind == .Var {
@@ -582,7 +568,7 @@ pub fn Checker.not_walked(self, expr: Expr) -> Result<Nil, Str> {
 /// the types of all of them: check that it may change what it does.
 pub fn Checker.list_changes(self, name: Str, target: Expr, args: List<Expr>, types: List<Ty>, item: Option<Int>) -> Result<Nil, Str> {
     let gives_item = ["pop", "pop_first"].contains(name)
-    let is_changed = gives_item || ["push", "insert"].contains(name)
+    let is_changed = gives_item || ["push", "push_all", "insert"].contains(name)
     if is_changed || ["push_str", "push_bytes", "set_be", "set_le", "set_bytes"].contains(name) {
         self.list_may_change(target)?
         // The item is a use of its own.
@@ -636,7 +622,7 @@ pub fn Checker.not_moved_again(self, this: LoopMoves) -> Result<Nil, Str> {
             continue
         }
         let problem = "{name} is moved inside a loop, so it would be moved again the next time round: assign it again in the loop, or move it after"
-        if let (Some(ty), false) = (unsure, is_gone) {
+        if let Some(ty) = unsure and !is_gone {
             self.unsure_uses.push(UnsureUse { ty, at, problem })
             continue
         }

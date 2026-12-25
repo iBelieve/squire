@@ -11,11 +11,7 @@ pub record Url {
 
 /// `url` taken apart. Only `https` URLs: egress speaks nothing else.
 pub fn Url.parse(url: Str) -> Result<Url, Str> {
-    let scheme = "https://"
-    if !url.starts_with(scheme) {
-        return Err("{url}: only https:// URLs")
-    }
-    let rest = url.byte_slice(start: scheme.byte_len(), end: url.byte_len()).split("#")[0]
+    let rest = url.strip_prefix("https://").ok_or("{url}: only https:// URLs")?.split("#")[0]
     let end = path_start(rest)
     let authority = rest.byte_slice(start: 0, end: end)
     let path = rest.byte_slice(start: end, end: rest.byte_len())
@@ -33,7 +29,7 @@ pub fn Url.parse(url: Str) -> Result<Url, Str> {
         return Err("{url}: no host")
     }
     let parsed = Url {
-        host: lower(parts[0]),
+        host: parts[0].to_ascii_lowercase(),
         port: port,
         path: if path.starts_with("/") { path } else { "/{path}" },
     }
@@ -65,15 +61,6 @@ fn parse_port(text: Str) -> Option<U16> {
         Ok(n) if n >= 0 && n <= 65535 => Some(u16(n)),
         Ok(_) | Err(_) => None,
     }
-}
-
-/// `text` with its ASCII letters in lower case.
-pub fn lower(text: Str) -> Str {
-    let out = StrBuilder()
-    for c in text {
-        out.push_char(c.to_ascii_lowercase())
-    }
-    out.to_str()
 }
 
 test "a URL is taken apart" {
