@@ -1,15 +1,15 @@
 //! The kernel heap, carved out of physical frames.
 //!
 //! Wasmtime allocates everything from here, linear memories included, so the
-//! heap takes the largest free run of RAM, leaving some frames for page
-//! tables. Do not allocate from interrupt handlers: the heap lock is not
-//! interrupt safe.
+//! heap takes the largest free run of RAM, leaving some frames for
+//! drivers' DMA memory. Do not allocate from interrupt handlers: the heap
+//! lock is not interrupt safe.
 
 use crate::frame::{self, FRAME_SIZE};
 use linked_list_allocator::LockedHeap;
 
-/// Frames left out of the heap for other uses. (Translation tables come
-/// from a pool in the kernel image, see `mmu.rs`.)
+/// Frames left out of the heap for DMA memory (`devices.rs`). (Translation
+/// tables come from a pool in the kernel image, see `mmu.rs`.)
 const RESERVED_FRAMES: usize = (16 << 20) / FRAME_SIZE;
 
 #[global_allocator]
