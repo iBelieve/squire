@@ -38,10 +38,8 @@ fn Checker.converted(self, name: Str, args: List<Arg>) -> Option<Fixed> {
 
 /// `left op right`, of two consts' values.
 fn Op.of_fixed(self, left: Fixed, right: Fixed) -> Option<Fixed> {
-    if let (.Int(a), .Int(b)) = (left, right) {
-        if let Some(n) = self.of_small(a: a, b: b) {
-            return Some(.Int(n))
-        }
+    if let (.Int(a), .Int(b)) = (left, right) and let Some(n) = self.of_small(a: a, b: b) {
+        return Some(.Int(n))
     }
     self.of(left: left, right: right)
 }

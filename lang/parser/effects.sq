@@ -204,12 +204,12 @@ pub fn Effects.solve(self) -> Result<Nil, (Str, Pos)> {
         reached = self.reach()
     }
     for (i, node) in self.nodes.iter().enumerate() {
-        if let (true, Some(never), Some(why)) = (node.parent == i, node.never, reached[i].why) {
+        if node.parent == i and let Some(never) = node.never and let Some(why) = reached[i].why {
             return Err(("{never.why}, but it calls {why.what} (line {why.at.line}), which can suspend", why.at))
         }
     }
     for (i, node) in self.nodes.iter().enumerate() {
-        if let (true, Some(never), Some(label)) = (node.parent == i, node.never, self.labels_of(reached[i]).first()) {
+        if node.parent == i and let Some(never) = node.never and let Some(label) = self.labels_of(reached[i]).first() {
             return Err(("{never.why}, but {label.owner} can be passed one that suspends: write sync fn(...) for the type of its parameter", never.at))
         }
     }
@@ -262,11 +262,9 @@ fn Effects.follow_out(self, call: Pending, out: Copied, reached: List<Reach>, wh
     let of = reached[self.find(out.node)]
     var changed = of.why != None && self.suspend_at_call(out.copy, reached, why)
     for label in self.labels_of(of) {
-        if let (true, Some(param)) = (label.owner == call.callee, call.params.get(label.index)) {
-            if !self.known_edges.contains((param, out.copy)) {
-                self.edge(from: param, to: out.copy, why)
-                changed = true
-            }
+        if label.owner == call.callee and let Some(param) = call.params.get(label.index) and !self.known_edges.contains((param, out.copy)) {
+            self.edge(from: param, to: out.copy, why)
+            changed = true
         }
     }
     changed

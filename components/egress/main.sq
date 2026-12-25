@@ -176,8 +176,8 @@ fn network_settings(by: Int) -> Result<Settings, Str> {
 
 /// The addresses of `name`, 4 bytes each.
 fn look_up(name: Str, config: Config, settings: Settings, by: Int) -> Result<List<Bytes>, Str> {
-    if let Some(found) = known.get(name) {
-        if now() < found.until { return Ok(found.addresses) }
+    if let Some(found) = known.get(name) and now() < found.until {
+        return Ok(found.addresses)
     }
     let (server, port) = match config.dns {
         Some((address, port)) => (address_of(address), port),

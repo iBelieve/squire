@@ -1,5 +1,4 @@
 use terminal/{decode, printable}
-use @/url/lower
 
 /// What a response says before its body.
 pub record Head {
@@ -103,7 +102,7 @@ pub fn ResponseReader.leaves_open(self) -> Bool {
 /// For how many seconds the server keeps the connection open without a
 /// request, if it says so (`Keep-Alive: timeout=5`).
 pub fn ResponseReader.stays_open_for(self) -> Option<Int> {
-    let said = lower(find(self.headers, "keep-alive")?)
+    let said = find(self.headers, "keep-alive")?.to_ascii_lowercase()
     for part in said.split(",") {
         let words = part.split("=")
         if words.len() == 2 && words[0].trim() == "timeout" {
@@ -298,10 +297,8 @@ fn ResponseReader.read_header(self, line: Str) -> Result<Nil, Str>
     if line == "" {
         return self.end_headers()
     }
-    if let Some(colon) = line.byte_find(":") {
-        let name = lower(printable(line.byte_slice(start: 0, end: colon).trim()))
-        let value = printable(line.byte_slice(start: colon + 1, end: line.byte_len()).trim())
-        self.headers.push((name, value))
+    if let Some((name, value)) = line.split_once(":") {
+        self.headers.push((printable(name.trim()).to_ascii_lowercase(), printable(value.trim())))
     }
     Ok(nil)
 }
@@ -339,7 +336,7 @@ fn ResponseReader.end_headers(self) -> Result<Nil, Str>
 /// thing of where the body ends.
 fn ResponseReader.is_clear(self) -> Bool {
     let closes = self.headers.iter().any(fn(h) {
-        h.0 == "connection" && lower(h.1).split(",").iter().any(fn(word) { word.trim() == "close" })
+        h.0 == "connection" && h.1.to_ascii_lowercase().split(",").iter().any(fn(word) { word.trim() == "close" })
     })
     let ends = self.headers.iter().filter(fn(h) { h.0 == "content-length" || h.0 == "transfer-encoding" })
     !closes && ends.count() <= 1
@@ -347,7 +344,7 @@ fn ResponseReader.is_clear(self) -> Bool {
 
 /// How the body ends, as the headers say.
 fn ResponseReader.body_kind(self) -> Result<Next, Str> {
-    if lower(find(self.headers, "transfer-encoding").unwrap_or("")).contains("chunked") {
+    if find(self.headers, "transfer-encoding").unwrap_or("").to_ascii_lowercase().contains("chunked") {
         return Ok(.ChunkSize)
     }
     match find(self.headers, "content-length") {
@@ -374,25 +371,18 @@ fn ResponseReader.read_size(self, line: Str) -> Result<Nil, Str>
 /// The size `text` writes in hexadecimal digits.
 fn parse_hex(text: Str) -> Result<Int, Str>
     ensures Ok(size) => size >= 0
-
 {
-    if text == "" || !text.chars().all(Char.is_ascii_hexdigit) {
-        return Err("a bad chunk size: {printable(text)}")
+    if text == "" {
+        return Err("a bad chunk size: ")
     }
     var size = 0
-    for c in text.chars() {
+    for c in text {
+        let Some(digit) = c.to_digit(16) else { return Err("a bad chunk size: {printable(text)}") }
         // One more digit might not fit an Int.
         if size >= 1 << 56 {
-            return Err("a chunk too big: {text}")
+            return Err("a chunk too big: {printable(text)}")
         }
-        size = size * 16 + digit(c.to_ascii_lowercase())
+        size = size * 16 + digit
     }
     Ok(size)
-}
-
-fn digit(c: Char) -> Int
-    requires c.is_ascii_hexdigit() && !c.is_ascii_uppercase()
-
-{
-    if c <= '9' { int(c) - int('0') } else { int(c) - int('a') + 10 }
 }

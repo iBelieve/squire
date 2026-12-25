@@ -41,6 +41,7 @@ let BUILTINS = [
     Builtin { name: "byte_slice", is_method: true, usage: "s.byte_slice(start: a, end: b)", rule: .Fixed { takes: [("the string", .Str), ("the start", INT), ("the end", INT)], gives: .Str } },
     Builtin { name: "substring", is_method: true, usage: "s.substring(start: a, end: b)", rule: .Fixed { takes: [("the string", .Str), ("the start", INT), ("the end", INT)], gives: .Str } },
     Builtin { name: "push", is_method: true, usage: "xs.push(x)", rule: .By(pushes) },
+    Builtin { name: "push_all", is_method: true, usage: "xs.push_all(more)", rule: .By(pushes_all) },
     Builtin { name: "insert", is_method: true, usage: "xs.insert(i, x)", rule: .By(inserts) },
     Builtin { name: "push_str", is_method: true, usage: "b.push_str(s)", rule: .Fixed { takes: [("the Bytes", .Bytes), ("the string", .Str)], gives: .Nil } },
     Builtin { name: "push_bytes", is_method: true, usage: "b.push_bytes(more)", rule: .Fixed { takes: [("the Bytes", .Bytes), ("the Bytes to add", .Bytes)], gives: .Nil } },
@@ -158,7 +159,7 @@ pub enum Does {
 
 pub fn Builtin.does(self) -> Does {
     match self.name {
-        "push" | "insert" | "push_str" | "push_bytes" | "pop" | "pop_first" | "__graft" | "set_be" | "set_le" | "set_bytes" => .Changes,
+        "push" | "push_all" | "insert" | "push_str" | "push_bytes" | "pop" | "pop_first" | "__graft" | "set_be" | "set_le" | "set_bytes" => .Changes,
         "at_once" => .Runs,
         "print" | "yield_now" | "__look" | "__written" | "__stop" | "__end" | "__finish" => .More,
         _ => .Nothing,
@@ -257,6 +258,13 @@ fn pushes(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
     } else {
         checker.want(found: args[0], expected: .List(args[1]), "the list")?
     }
+    Ok(.Nil)
+}
+
+fn pushes_all(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
+    arity(args, 2)?
+    checker.want(found: args[0], expected: .List(checker.unknowns.fresh()), "the list")?
+    checker.want(found: args[1], expected: args[0], "the list to add")?
     Ok(.Nil)
 }
 

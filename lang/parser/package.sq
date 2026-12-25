@@ -88,10 +88,8 @@ var last: Option<Parsed> = None
 
 /// The files of `sources`, parsed.
 pub fn parsed(sources: Sources) -> Result<Parsed, Problem> {
-    if let Some(known) = last {
-        if known.sources == sources {
-            return Ok(known)
-        }
+    if let Some(known) = last and known.sources == sources {
+        return Ok(known)
     }
     last = None
     var files: List<File> = []
@@ -183,10 +181,8 @@ fn Parsed.fits(self, i: Int) -> Result<Nil, Problem> {
     if let Some(package) = header.package {
         return Err(wrong(package.at, "the package's name is in its manifest, package.sqd: take this line out"))
     }
-    if let Some(world) = header.world {
-        if in_library || !is_root {
-            return Err(wrong(world.at, "only a package's main.sq names a world: this file is a part of whatever uses it"))
-        }
+    if let Some(world) = header.world and in_library || !is_root {
+        return Err(wrong(world.at, "only a package's main.sq names a world: this file is a part of whatever uses it"))
     }
     if in_library && header.interfaces.len() > 0 {
         return Err(wrong(header.interfaces[0].at, "a library uses no interfaces of its own: it works with what its caller passes it (a function that reads, say), so using it gives a program no new way out"))
@@ -238,10 +234,8 @@ fn Parsed.uses(self) -> Result<List<InterfaceUse>, Problem> {
                 }
                 // Another name for it, in another file: one import has one
                 // name. (A file can import it twice, for two things.)
-                if let (None, Some((n, other))) = (one.id, same.iter().find(fn(u) { u.1.id == None })) {
-                    if from[n] != i {
-                        return Err(wrong(one.at, "line {other.at.line} uses {shown} by another name: a package calls an interface the same in every file"))
-                    }
+                if let (None, Some((n, other))) = (one.id, same.iter().find(fn(u) { u.1.id == None })) and from[n] != i {
+                    return Err(wrong(one.at, "line {other.at.line} uses {shown} by another name: a package calls an interface the same in every file"))
                 }
                 if self.sources.is_for_tests(i) {
                     if same.len() > 0 {

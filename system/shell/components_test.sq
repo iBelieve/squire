@@ -31,7 +31,7 @@ test "an instance's name is free and plain" {
     assert_eq(instance_name("hello.wasm", taken), "hello-3")
     assert_eq(instance_name("my app!.wasm", []), "my_app_")
     assert_eq(instance_name(".wasm", []), "component")
-    let long = ["é"].repeat(60).join("")
+    let long = "é".repeat(60)
     assert_eq(instance_name(long, []).byte_len(), MAX_NAME)
 }
 
@@ -82,10 +82,8 @@ fake Launcher {
     }
 
     fn Component.imports(self) -> List<ComponentImport> {
-        self.words.iter().filter(fn(word) { word.starts_with("wants:") }).map(fn(word) {
-            let name = word.byte_slice(start: 6, end: word.byte_len())
-            import(name: name, wants: name)
-        }).to_list()
+        let wanted = self.words.iter().map(fn(word) { word.strip_prefix("wants:") }).flatten()
+        wanted.map(fn(name) { import(name: name, wants: name) }).to_list()
     }
 
     fn Instance.start(name: Str, component: Component, _links: List<Str>, _captured: Bool) -> Result<Instance, Str> {
