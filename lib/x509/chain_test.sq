@@ -89,6 +89,18 @@ test "a server cannot make it look for ever" {
     assert_eq(outcome(sent), "too many ways to a root to try")
 }
 
+test "big keys count for more" {
+    // Seven with the name of the one that signed it, and other keys.
+    let wrong = fn(size: Int) {
+        let holder = "x".repeat(size)
+        let authorities = (0..7).iter().map(fn(i) {
+            changed(Draft.authority(subject: "ca", issuer: "root"), fn(d) { d.holder = "{holder}{i}" })
+        })
+        outcome([server("ca")] + authorities.to_list())
+    }
+    assert_eq((wrong(256), wrong(512), wrong(1024)), ("a bad signature", "a bad signature", "too many ways to a root to try"))
+}
+
 test "a server cannot make it compare names for ever" {
     let names = fn(count: Int) { bytes([0x82, 1, 0x61].repeat(count)) }
     let limits = [0x30, 3, 0x82, 1, 0x62].repeat(500)

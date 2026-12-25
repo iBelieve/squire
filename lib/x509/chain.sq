@@ -58,7 +58,8 @@ pub fn Problem.message(self) -> Str {
 const MAX_BETWEEN = 6
 
 /// The most signatures to check for one server: it chooses how many
-/// certificates it sends, and every signature takes a while.
+/// certificates it sends, and every signature takes a while. One with a big RSA
+/// key counts for more, as `effort` has it.
 const MAX_CHECKS = 100
 
 /// The most comparisons of a name with a constraint, for the same reason.
@@ -115,7 +116,7 @@ class Search {
     others: List<Certificate>,
     now: Int,
     trust: Trust,
-    /// How many signatures were checked.
+    /// How many signatures were checked, the slow ones counted for more.
     var checks: Int,
     /// How many names were compared with a constraint.
     var compared: Int,
@@ -178,15 +179,22 @@ fn Certificate.may_sign(self, path: List<Certificate>, now: Int) -> Result<Nil, 
     self.check_time(now)
 }
 
+/// How long a check with `key` takes, next to one with an RSA key of 2,048
+/// bits: 4 for twice as many bits, and 16 for four times.
+fn effort(key: Key) -> Int {
+    let size = max(key.bits.len() / 256, 1)
+    size * size
+}
+
 /// Whether the holder of `key`, who may only give the names that
 /// `constraints` allow, signed the last of `path`.
 fn Search.is_from(self, path: List<Certificate>, key: Key, constraints: Option<Constraints>) -> Result<Nil, Problem> {
     let last = path[path.len() - 1]
     let signing = signing_of(last.algorithm, key).ok_or(Problem.BadSignature)?
-    if self.checks >= MAX_CHECKS {
+    self.checks += effort(key)
+    if self.checks > MAX_CHECKS {
         return Err(.TooManyTries)
     }
-    self.checks += 1
     if !(self.trust.is_signed)(signing, key.bits, last.body, last.signature) {
         return Err(.BadSignature)
     }
