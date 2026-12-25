@@ -92,6 +92,38 @@ fn locks() {
     await desk.hold(fn(_) { print("the desk is free") })
 }
 
+// What one finishes first is not in the limit, though that of the others began.
+fn after_the_others() {
+    let both = fn() {
+        await at_once([
+            fn() { await cleans("quick", u32(1)) },
+            fn() {
+                defer { await cleans_after("late") }
+                await finish(fn() { await Waiter.rest(u32(60)) })
+                await Waiter.rest(u32(1))
+            }
+        ])
+    }
+    print(await within(5, both, cleanup: 10) is Some(_))
+}
+
+resource Part { name: Str }
+
+fn Part.drop(self) { print("drop {self.name}") }
+
+// What an earlier round gave away is not dropped again.
+fn rounds() {
+    print(await within(20, fn() {
+        for await part in [1, 2, 3].iter().map(fn(n) {
+            defer { await Waiter.rest(u32(if n == 2 { 500 } else { 1 })) }
+            if n == 2 { await Waiter.rest(u32(500)) }
+            Part { name: "part {n}" }
+        }) {
+            print("has {part.name}")
+        }
+    }, cleanup: 5))
+}
+
 fn cleans_after(name: Str) {
     await Waiter.rest(u32(3))
     print("{name} is clean too")

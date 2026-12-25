@@ -64,6 +64,8 @@ test "a defer uses only what the function still has" {
         ("{files}fn f() {{\n    let file = File {{ n: 1 }}\n    defer {{ print(file.n) }}\n    defer {{ send(file) }}\n    print(1)\n}}", "5:19: file was moved on line 6, so it cannot be used after that"),
         // A name after it is none of its own.
         ("fn f() {{\n    defer {{ print(m) }}\n    let m = 1\n    print(m)\n}}", "2:19: m is not defined"),
+        // A list that another changes from then on.
+        ("fn eat(own xs: List<Int>) {{ xs.push(1) }}\nfn f() {{\n    var xs = [1]\n    defer {{ print(xs.len()) }}\n    eat(xs)\n    xs = [2]\n}}", "4:19: xs was moved on line 5, so it cannot be used after that"),
         // A var it reads is one that changes.
         ("fn f() {{\n    var n = 1\n    defer {{ print(n) }}\n    n = 2\n}}", "f: fn()"),
     ])
@@ -73,7 +75,7 @@ test "a time limit takes a timer" {
     let timer = "fn __wait(ns: Int) {{ print(ns); await yield_now() }}\n"
     let shown = "__wait: fn(Int), suspends"
     all_answer([
-        ("let x = await within(5, fn() {{ 1 }})", "1:15: within waits for a time limit, which takes the clock's timer: add use squire:clock/Timer"),
+        ("let x = await within(5, fn() {{ 1 }})", "1:15: within waits for a time limit, which takes the clock's timer: add use squire:clock/Timer (for a library, in the main.sq of the program that uses it)"),
         ("{timer}let x = await within(5, fn() {{ 1 }})", "{shown}; x: Option<Int>"),
         ("fn within(n: Int) -> Int {{ n }}\nlet x = within(5)", "within: fn(Int) -> Int; x: Int"),
         ("let x = await first_of([fn() {{ await yield_now(); 1 }}])", "x: Int"),

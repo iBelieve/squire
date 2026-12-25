@@ -107,7 +107,7 @@
     (field $is_over (mut i32))))
   ;; Those of one task, in order: one that stops can be asked again.
   (type $stops (struct
-    (field $stop (ref null $stop))
+    (field $stop (mut (ref null $stop)))
     (field $next (mut (ref null $stops)))))
   (type $task_fn (func (param (ref null $task))))
   (type $main_fn (func))
@@ -2402,6 +2402,24 @@
       (then (struct.set $call $last_looking (local.get $c) (local.get $before))))
     (struct.set $task $looks (local.get $t) (i32.const 0)))
 
+  ;; `t` is done with what it finished first, which its cleanup's limit does
+  ;; not count: where the clock of one runs already, for others, it has one of
+  ;; its own.
+  (func $clean_from_now (param $t (ref null $task))
+    (local $at (ref null $stops)) (local $stop (ref null $stop))
+    (if (struct.get $task $cleaning (local.get $t)) (then (return)))
+    (local.set $at (call $stops_of (local.get $t)))
+    (block $done
+      (loop $each
+        (br_if $done (ref.is_null (local.get $at)))
+        (local.set $stop (struct.get $stops $stop (local.get $at)))
+        (if (i32.eqz (ref.is_null (struct.get $stop $limiter (local.get $stop))))
+          (then
+            (struct.set $stops $stop (local.get $at)
+              (call $new_stop (local.get $t) (struct.get $stop $cleanup (local.get $stop))))))
+        (local.set $at (struct.get $stops $next (local.get $at)))
+        (br $each))))
+
   ;; `__finish(starts)`: the running task (none, in a call that cannot wait)
   ;; does not stop until it ends what it starts here. Whether it is to stop
   ;; where it waits next.
@@ -2410,6 +2428,8 @@
     (struct.set $task $finishing (global.get $current)
       (i32.add (struct.get $task $finishing (global.get $current))
         (select (i32.const 1) (i32.const -1) (local.get $starts))))
+    (if (i32.eqz (struct.get $task $finishing (global.get $current)))
+      (then (call $clean_from_now (global.get $current))))
     (i32.and
       (i32.and (i32.eqz (struct.get $task $finishing (global.get $current)))
         (struct.get $task $asked (global.get $current)))

@@ -563,6 +563,14 @@ impl Source {
             .collect())
     }
 
+    /// Whether any code here, a library's or a test's too, may wait for a
+    /// time limit.
+    pub fn has_limits(&self) -> Result<bool, String> {
+        let files = &self.outline().map_err(Wrong::message)?.files;
+        let mut mentions = files.iter().flat_map(|file| &file.mentions);
+        Ok(mentions.any(|one| *one.name == *crate::wit::LIMITS))
+    }
+
     /// Whether the program's code (not its tests') calls `print`, which
     /// needs the console.
     pub fn prints(&self) -> Result<bool, String> {

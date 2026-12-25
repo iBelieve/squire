@@ -306,10 +306,9 @@ const OPTIONAL: &str = "@optional";
 
 /// The clock's timer, which the time limits of a file that uses it wait with.
 const TIMER: &str = "squire:clock/timer";
-/// What the parser says code that may wait for a time limit mentions: the
-/// type, and the name (`lang/parser/parser.sq`).
-const TIMER_TYPE: &str = "Timer";
-const LIMITS: &str = "limits";
+/// What the parser says code that may wait for a time limit mentions of it
+/// (`lang/parser/parser.sq`).
+pub(crate) const LIMITS: &str = "limits";
 
 /// Whether the import `item` says that its component can do without it.
 fn is_optional(item: &WorldItem) -> bool {
@@ -927,20 +926,21 @@ pub fn load_wits_for(paths: &[&Path], skip: Option<&str>) -> Result<(Resolve, Ve
 /// needs), and for a call of an interface the file does not use, saying
 /// which line to add.
 fn unused(source: &Source, resolve: &Resolve, desc: &Descriptor) -> Result<(), String> {
+    let limits = source.has_limits()?;
     source
         .calls()?
         .iter()
-        .try_for_each(|file| unused_in(file, resolve, desc))
+        .try_for_each(|file| unused_in(file, resolve, desc, limits))
 }
 
-fn unused_in(file: &Asks, resolve: &Resolve, desc: &Descriptor) -> Result<(), String> {
+fn unused_in(file: &Asks, resolve: &Resolve, desc: &Descriptor, has_limits: bool) -> Result<(), String> {
     // What only a test calls, the component does not need.
     let called = |ty: &str| file.mentions.iter().any(|m| !m.tested && *m.of == *ty);
     for one in &file.uses {
         for (name, alias) in &one.interfaces {
             let ty = alias.clone().unwrap_or_else(|| type_name(name));
             // Time limits wait with the clock's timer, by whatever name.
-            let limits = one.path(name) == "squire:clock/Timer" && called(TIMER_TYPE);
+            let limits = has_limits && one.path(name) == "squire:clock/Timer";
             if !called(&ty) && !limits {
                 return Err(format!(
                     "line {}: the file uses {} but never calls it ({ty}.name(...)): take the use line out, so the file asks only for what it needs",

@@ -109,7 +109,7 @@ test "a program is checked with what it imports" {
 
 test "a defer that waits as its work is stopped has a limit" {
     let waits = "fn f() {{ defer {{ await Clock.wait(1) }}; print(1) }}\n"
-    let why = "3:10: this defer waits, and work can be stopped here, whose cleanup has a time limit: add use squire:clock/Timer"
+    let why = "3:10: this defer waits, and work can be stopped here, whose cleanup has a time limit: add use squire:clock/Timer (for a library, in the main.sq of the program that uses it)"
     assert_eq(wrong_in(waits), "nothing")
     assert_eq(wrong_in("{waits}fn g() {{ await first_of([f]) }}"), why)
     assert_eq(wrong_in("{waits}fn g() {{ let _t = start f(); print(1) }}"), why)

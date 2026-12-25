@@ -44,6 +44,17 @@ cleanup-in-cleanup:
     inner is clean
     Some(None)
     4 calls cancelled
+after-the-others:
+    quick cleans up
+    quick is half done
+    quick is clean
+    late is clean too
+    false
+    1 calls cancelled
+rounds:
+    has part 1
+    drop part 1
+    None
 locks:
     cleans the desk
     cleaned

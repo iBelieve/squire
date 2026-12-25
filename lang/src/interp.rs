@@ -79,25 +79,37 @@ pub struct Scope {
     /// The type parameters (as bits) of the function this is in that stand
     /// for resources in this call of it.
     resources: u64,
+    /// Whether it is a call's, which holds its parameters.
+    is_call: bool,
     parent: Option<Env>,
 }
 
 impl Scope {
     fn new(parent: Option<Env>) -> Env {
         let resources = resources_in(&parent);
-        Scope::of_call(parent, resources)
+        Scope::with(parent, resources, false)
     }
 
     /// The scope of a call where the type parameters `resources` stand for
     /// resources.
     fn of_call(parent: Option<Env>, resources: u64) -> Env {
+        Scope::with(parent, resources, true)
+    }
+
+    fn with(parent: Option<Env>, resources: u64, is_call: bool) -> Env {
         Rc::new(Scope {
             vars: RefCell::new(Vec::new()),
             lent: RefCell::new(Vec::new()),
             loans: RefCell::new(Vec::new()),
             resources,
+            is_call,
             parent,
         })
+    }
+
+    /// Whether code there is a function's, not a program's or a test's own.
+    fn in_function(env: &Option<Env>) -> bool {
+        std::iter::successors(env.as_ref(), |scope| scope.parent.as_ref()).any(|scope| scope.is_call)
     }
 
     fn define(&self, name: &Rc<str>, value: Value) {

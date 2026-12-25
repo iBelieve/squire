@@ -15,11 +15,15 @@ let ASKED = 19
 let IS_STOPPING = 21
 
 /// Whether the code starts tasks anywhere, or stops some with the prelude's functions.
-pub fn starts_tasks(body: List<Stmt>) -> Bool {
-    any_node(body, into_functions: true, fn(node) {
+pub fn starts_tasks(code: List<Stmt>) -> Bool {
+    any_node(code, into_functions: true, fn(node) {
         match node {
             .Expr(Expr { kind: .Start(_), .. }) => true,
             .Expr(Expr { kind: .Var(name), .. }) => name.means == "within" || name.means == "first_of",
+            // Walking code leaves these out, as they are no part of what is around them.
+            .Stmt(Stmt { kind: .Test { body, .. }, .. }) => starts_tasks(body),
+            .Stmt(Stmt { kind: .Impl(def), .. }) => def.methods.iter().any(fn(method) { starts_tasks(method.body) }),
+            .Stmt(Stmt { kind: .Trait(def), .. }) => def.methods.iter().any(fn(method) { starts_tasks(method.def.body) }),
             _ => false,
         }
     })
@@ -30,14 +34,15 @@ pub fn Gen.defer(self, body: List<Stmt>, cleanup: List<Stmt>) -> Result<Nil, Str
     let ret = self.context.ret
     let can_stop = self.c.defs.starts && self.can_suspend()
     let stopped = self.local(.I32)
+    let val = self.val(ret)
+    let result = self.local(val)
     self.resumable(sites: false, None, fn() {
-        self.emit_all([.I32(0), .LocalSet(stopped)])
+        // In a loop, the result of the round before is not this one's to drop.
+        self.emit_all([.I32(0), .LocalSet(stopped), val.zero(), .LocalSet(result)])
         Ok(nil)
     })?
-    var result = 0
     self.resumable(sites: self.can_suspend() && self.block_has_sites(body), None, fn() {
-        result = self.body_in(body, stopped: if can_stop { Some(stopped) } else { None })?
-        Ok(nil)
+        self.body_in(body, result, stopped: if can_stop { Some(stopped) } else { None })
     })?
     let sites = self.can_suspend() && self.block_has_sites(cleanup)
     if can_stop && sites {

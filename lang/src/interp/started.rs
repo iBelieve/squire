@@ -8,7 +8,7 @@
 
 use super::{Error, Eval, Flow, Fut, Interp, STUCK, Saved, Tasks};
 use crate::ast::{At, Block, Expr};
-use crate::interp::Env;
+use crate::interp::{Env, Scope};
 use crate::value::{Object, Value};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -175,6 +175,20 @@ impl Tasks {
             stop.limiter.set(Some(id));
             self.limits.insert(id, stop);
             self.add_work(id, None, 0);
+        }
+    }
+
+    /// `task` is done with what it finished first, which its cleanup's limit
+    /// does not count: where the clock of one runs already, for others, it has
+    /// one of its own.
+    fn clean_from_now(&mut self, task: usize) {
+        if self.cleaning.contains_key(&task) {
+            return;
+        }
+        for stop in self.asked.get_mut(&task).into_iter().flatten() {
+            if stop.limiter.get().is_some() {
+                *stop = Stop::new(task, stop.cleanup);
+            }
         }
     }
 
@@ -346,6 +360,7 @@ impl Interp {
             return false;
         }
         tasks.finishing.remove(&task);
+        tasks.clean_from_now(task);
         tasks.asked.contains_key(&task) && !tasks.cleans(task)
     }
 
@@ -362,7 +377,10 @@ impl Interp {
     /// `defer { cleanup }`, and the code after it, `body`.
     pub(super) async fn deferring(&self, body: &Block, cleanup: &Block, env: &Option<Env>) -> Eval {
         let result = match self.block(body, env).await {
-            Ok(value) | Err(Flow::Return(value)) => Ok(value),
+            Ok(value) => Ok(value),
+            // A test is no function: a `?` that leaves it is its failure.
+            Err(flow @ Flow::Return(_)) if !Scope::in_function(env) => return Err(flow),
+            Err(Flow::Return(value)) => Ok(value),
             Err(Flow::Stop) => Err(Flow::Stop),
             Err(failed) => return Err(failed),
         };

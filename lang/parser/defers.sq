@@ -105,7 +105,7 @@ pub fn Checker.can_stop(self, name: Str) -> Result<Nil, Str> {
     let Some(global) = self.known.globals.get(name) else { return Ok(nil) }
     if !global.uses.contains(FIRST_DONE) { return Ok(nil) }
     if name == "within" && !self.has_timer {
-        return Err("within waits for a time limit, which takes the clock's timer: add use squire:clock/Timer")
+        return Err("within waits for a time limit, which takes the clock's timer: add use squire:clock/Timer (for a library, in the main.sq of the program that uses it)")
     }
     self.stops = true
     Ok(nil)
@@ -119,5 +119,5 @@ pub fn Checker.defers_have_limits(self) -> Result<Nil, Str> {
     }
     let Some(at) = self.waiting_defers.get(0) else { return Ok(nil) }
     self.at = at
-    Err("this defer waits, and work can be stopped here, whose cleanup has a time limit: add use squire:clock/Timer")
+    Err("this defer waits, and work can be stopped here, whose cleanup has a time limit: add use squire:clock/Timer (for a library, in the main.sq of the program that uses it)")
 }
