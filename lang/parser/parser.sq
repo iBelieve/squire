@@ -183,6 +183,9 @@ class Parser {
     /// The fields of the type whose `where` or `invariant` this is: their
     /// names are those of `self`.
     var own_fields: List<Str>,
+    /// Whether this is the code of a function with a comptime parameter, which can have a
+    /// comptime assert, and match on a type's kind.
+    var in_comptime: Bool,
     /// The functions of the type just parsed, to go after it.
     var made: List<Function>,
     var contracts: List<Contract>,
@@ -210,7 +213,7 @@ class Parser {
 fn Parser.new(source: Str, own tokens: List<Token>, shared: Bool) -> Parser {
     Parser {
         source, tokens, at: 0, nesting: 0, defers_in: -1, chained: 0, no_record: false, leaves_round: None, locals: [], tests: [], fakes: [],
-        in_ensures: false, not_old: (0, 0), wrongly_old: None, olds: [], own_fields: [], contracts: [], docs: [], documented: 0, interfaces: [],
+        in_ensures: false, not_old: (0, 0), wrongly_old: None, olds: [], own_fields: [], in_comptime: false, contracts: [], docs: [], documented: 0, interfaces: [],
         documents: false, contract_uses: [], tested: false, in_fake: false, mentions: [], prints: false, made: [], shared,
     }
 }
@@ -1320,8 +1323,8 @@ fn Parser.at_comptime(self) -> Bool { (self.peek() is .Name("comptime")) && (sel
 
 /// `comptime assert(condition, message)`, at the word `comptime`.
 fn Parser.comptime_assert(self) -> Result<StmtKind, SyntaxError> {
-    if self.nesting > 0 {
-        return Err(self.wrong("comptime assert goes at the top level: inside a block, use assert"))
+    if self.nesting > 0 && !self.in_comptime {
+        return Err(self.wrong("comptime assert goes at the top level, or in a function with a comptime parameter: inside a block, use assert"))
     }
     self.at += 1
     let call = self.expr()?
@@ -1877,8 +1880,11 @@ fn Parser.function(self) -> Result<Function, SyntaxError> { self.with_body(self.
 /// The function `def`, whose contracts and body are next.
 fn Parser.with_body(self, def: Function) -> Result<Function, SyntaxError> {
     let claims = self.claims(def.name.map(fn(name) { name.text }), def.params)?
-    let body = self.body(claims, def.params)?
-    Ok(Function { requires: claims.needs, body, end: self.end(), ..def })
+    let outside = self.in_comptime
+    self.in_comptime = outside || def.generics.iter().any(fn(g) { g.comptime }) || def.params.iter().any(fn(p) { p.comptime })
+    let body = self.body(claims, def.params)
+    self.in_comptime = outside
+    Ok(Function { requires: claims.needs, body: body?, end: self.end(), ..def })
 }
 
 /// A function up to its contracts and body, at `fn`.
@@ -3142,6 +3148,15 @@ fn Parser.case_pattern(self, case: CaseName) -> Result<Pattern, SyntaxError> {
         return Ok(.Case { case, inner: None })
     }
     let inner = self.pattern()?
+    // `.Map(K, V)` in a match on a type's kind, in a function with a comptime parameter.
+    if self.in_comptime && self.is(.Comma) {
+        var parts = [inner]
+        while self.eat(.Comma) {
+            parts.push(self.pattern()?)
+        }
+        self.expect(.RParen)?
+        return Ok(.Case { case, inner: Some(.Tuple(parts)) })
+    }
     self.expect(.RParen)?
     Ok(.Case { case, inner: Some(inner) })
 }

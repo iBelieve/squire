@@ -1,0 +1,13 @@
+Point { x: 1, y: -2 }
+Named { name: "a", at: Point { x: 0, y: 3 }, tags: ["b", "c"] }
+[Dot, Circle(2), Box(3, 4)]
+(1, "two", c)
+an integer from 0 to 255 / an integer from -32768 to 32767 / a list, of 0 here / something else
+a map with keys like Str / some of the values of U16
+Point { x: -9223372036854775808, y: -9223372036854775808 } Named { name: "", at: Point { x: -9223372036854775808, y: -9223372036854775808 }, tags: [] }
+[Dot, Circle(-9223372036854775808), Box(0, 0)]
+2 2
+Some(8) None
+name, size = 4, on = true
+[5, 105, 1005] [1, 101, 1001, 2, 102, 1002]
+1

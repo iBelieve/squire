@@ -117,6 +117,10 @@ mod tests {
     #[test]
     fn programs_read_what_the_tools_do() {
         let files = [
+            "ratio: 100000000000000000000.0",
+            "ports: []",
+            "from: .Area { width: 2, at: [] }",
+            "ports: []\nports [3]",
             "",
             "// Only a comment.",
             "folder: \"/a {{b}} \\n\\\"\\u{e9}\\\\\" // c\nlevel: .High\n\nsize: {\n  width: 3, height: 4\n}\n",
@@ -214,6 +218,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What a test prints that runs `body` with the data files `texts` as
+    /// `text`, each in turn.
+    fn run_on(texts: &[&str], body: &str) -> Vec<String> {
+        let quoted: Vec<String> = texts
+            .iter()
+            .map(|text| format!("{text:?}").replace('{', "{{").replace('}', "}}"))
+            .collect();
+        let source = format!(
+            "{TYPES}\ntest \"run\" {{ for text in [{}] {{ {body} }} }}",
+            quoted.join(", ")
+        );
+        let run = move || {
+            let suite = Suite::of_program(&Source::from(source)).unwrap();
+            let ran = suite.interpret(0);
+            assert_eq!(ran.failure, None);
+            ran.printed
+        };
+        let thread = std::thread::Builder::new().stack_size(256 << 20);
+        thread.spawn(run).unwrap().join().unwrap()
+    }
+
+    /// What `to_sqd` writes, `from_sqd` reads as the same record.
+    #[test]
+    fn what_to_sqd_writes_reads_back() {
+        let files = [
+            "",
+            "folder: \"/a {{b}} \\n\\t\\r\\0\\\"\\u{e9}\\u{1}\\\\\"\nlevel: .High\nsize: { width: 3, height: 4 }",
+            "ratio: 1.5\nletter: '\\''\nbyte: 'a'",
+            "ratio: 3.0\nletter: '\\n'\nwhole: -9223372036854775808\nsmall: -128\nbig: 18446744073709551615",
+            "note: None\nskip \"*.tmp\"\nhost example\nskip \"*.o\" { deep: true }\nrule { pattern: \"x\" }",
+            "ports [1, -2]\nports []\nnote: \"hi\"",
+            "from: .Kernel, area: .Device(\"x\")",
+            "from: .Area {\n width: 2\n at 1\n at 2\n}\narea: .Size({ width: 1 })",
+            "from: .Maybe(None)\narea: .Maybe(3)",
+            "tree a { tree b { tree c, tree d }, tree e }",
+            "ports: []\nfrom: .Area { width: 2, at: [] }",
+            "ratio: 100000000000000000000.0",
+            "ratio: 0.0000001",
+            "ratio: -0.00000012345",
+            "ratio: 1234567.5",
+        ];
+        let body = "let Ok(read) = Settings.from_sqd(text) else { print(Settings.from_sqd(text)); continue }; let written = to_sqd(read); print(Settings.from_sqd(written) == Ok(read)); print(written.replace(from: \"\\n\", to: \" / \"))";
+        let printed = run_on(&files, body);
+        assert_eq!(printed.len(), 2 * files.len(), "{printed:#?}");
+        for (file, both) in files.iter().zip(printed.chunks(2)) {
+            assert_eq!(both[0], "true", "{file}: {}", both[1]);
+        }
+        assert!(
+            printed[3].starts_with("folder: \"/a {{b}} \\n\\t\\r\\0\\\"é\\u{1}\\\\\" / level: .High / "),
+            "{}",
+            printed[3]
+        );
+        assert!(printed[7].contains(" / ratio: 3.0 / "), "{}", printed[7]);
+        assert!(printed[21].contains(" / ports: [] / "), "{}", printed[21]);
+        assert!(
+            printed[21].contains("from: .Area { width: 2, at: [] }"),
+            "{}",
+            printed[21]
+        );
+        assert!(
+            printed[23].contains("ratio: 100000000000000000000.0"),
+            "{}",
+            printed[23]
+        );
+        assert!(printed[25].contains("ratio: 0.0000001 /"), "{}", printed[25]);
+        assert!(printed[27].contains("ratio: -0.00000012345 /"), "{}", printed[27]);
+        assert!(
+            printed[9].contains(" / note: None / ")
+                && printed[9].contains(" / skip { deep: true, name: \"*.o\" }"),
+            "{}",
+            printed[9]
+        );
     }
 
     #[test]

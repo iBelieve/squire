@@ -756,4 +756,44 @@ test "it runs" {
         };
         assert_eq!(function(def, 0), one_word);
     }
+
+    /// What reflection makes of a copy, an `is` and the cases' own fields
+    /// among it, is code that parses too.
+    #[test]
+    fn copies_with_cases_print_as_code_that_parses() {
+        let source = r#"enum Shape { Dot, Circle(Int), Box { w: Int, h: Int } }
+fn sizes<comptime T>(x: T) -> List<Int> {
+    var out: List<Int> = []
+    match T.kind {
+        .Enum => {
+            comptime for c in T.cases {
+                if x.is(c) {
+                    comptime for f in c.fields { out.push(x.field(f)) }
+                } else if c.holds == "nothing" {
+                    out.push(0)
+                }
+                if !x.is(c) { out.push(-1) }
+                let made: T = c.make(f, 7)
+                if made.is(c) { out.push(1) }
+            }
+        }
+        _ => out.push(2),
+    }
+    out
+}
+print(sizes(Shape.Box { w: 1, h: 2 }))
+"#;
+        let all = expanded(source);
+        let code = &all
+            .iter()
+            .find(|(name, _)| name == "sizes for Shape")
+            .expect("the copy")
+            .1;
+        let one_word = code.replacen("sizes for Shape(", "sizes_for_shape(", 1);
+        let parsed = crate::parser::parse(&one_word).unwrap_or_else(|e| panic!("{e:?}\n{one_word}"));
+        let StmtKind::Fn(def) = &parsed.stmts[0].kind else {
+            panic!("a function")
+        };
+        assert_eq!(function(def, 0), one_word);
+    }
 }
