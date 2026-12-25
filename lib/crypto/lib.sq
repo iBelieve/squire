@@ -41,5 +41,6 @@ pub use @/gcm/AesGcm
 pub use @/hmac/Digest
 pub use @/sealed/{NONCE, TAG}
 pub use @/x25519/{x25519_public_key, x25519_shared}
+pub use @/mlkem768/{MLKEM768_ENCRYPTED, MLKEM768_PUBLIC, Mlkem768, mlkem768_shared}
 pub use @/ed25519/{ed25519_public_key, ed25519_sign, ed25519_verify}
 pub use @/p256/{p256_public_key, p256_shared}

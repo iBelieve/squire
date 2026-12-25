@@ -1,0 +1,141 @@
+// SHA-3 and SHAKE, from their standard (FIPS 202):
+//
+//     sha3_256(secret(bytes("hello"))).reveal().hex()
+//     Sponge.shake128(secret(seed)).next()       // the first 168 of any number of bytes
+//
+// They take the same time whatever is hashed: only its length shows.
+
+/// What the first number of the state is changed with in each round.
+const ROUNDS: List<U64> = [
+    0x0000_0000_0000_0001, 0x0000_0000_0000_8082, 0x8000_0000_0000_808a, 0x8000_0000_8000_8000,
+    0x0000_0000_0000_808b, 0x0000_0000_8000_0001, 0x8000_0000_8000_8081, 0x8000_0000_0000_8009,
+    0x0000_0000_0000_008a, 0x0000_0000_0000_0088, 0x0000_0000_8000_8009, 0x0000_0000_8000_000a,
+    0x0000_0000_8000_808b, 0x8000_0000_0000_008b, 0x8000_0000_0000_8089, 0x8000_0000_0000_8003,
+    0x8000_0000_0000_8002, 0x8000_0000_0000_0080, 0x0000_0000_0000_800a, 0x8000_0000_8000_000a,
+    0x8000_0000_8000_8081, 0x8000_0000_0000_8080, 0x0000_0000_8000_0001, 0x8000_0000_8000_8008,
+]
+
+// Where each number of the state comes from in a round, and how far its bits
+// turn left on the way.
+const FROM = [0, 6, 12, 18, 24, 3, 9, 10, 16, 22, 1, 7, 13, 19, 20, 4, 5, 11, 17, 23, 2, 8, 14, 15, 21]
+const TURNS = [0, 44, 43, 21, 14, 28, 20, 3, 45, 61, 1, 6, 25, 8, 18, 27, 36, 10, 15, 56, 62, 55, 39, 41, 2]
+
+/// The state of a hash: 25 numbers, in five rows. A hash works on the first
+/// `rate` bytes of it at a time.
+pub class Sponge {
+    var state: List<Secret<U64>>,
+    rate: Int,
+    /// Whether `next` gave the bytes that the state starts with.
+    var is_read: Bool,
+    invariant state.len() == 25 && rate >= 8 && rate <= 168 && rate % 8 == 0
+}
+
+/// One that has taken in `data`. `end` marks its end, and says which hash it is.
+fn Sponge.new(rate: Int, end: U8, data: Secret<Bytes>) -> Sponge
+    requires rate >= 8 && rate <= 168 && rate % 8 == 0
+{
+    let sponge = Sponge { state: [secret(u64(0))].repeat(25), rate, is_read: false }
+    var whole = data + bytes(rate - data.len() % rate)
+    whole[data.len()] = secret(end)
+    whole[whole.len() - 1] ^= 0x80
+    for block in 0..whole.len() / rate {
+        sponge.take(whole, block * rate)
+    }
+    sponge
+}
+
+/// Take in the block at `at` in `data`.
+fn Sponge.take(self, data: Secret<Bytes>, at: Int)
+    requires at >= 0 && at + self.rate <= data.len()
+{
+    for i in 0..self.rate / 8 {
+        self.state[i] ^= data.u64_le(at + 8 * i)
+    }
+    self.mix()
+}
+
+/// SHAKE128: any number of bytes that depend on all of `data`.
+pub fn Sponge.shake128(data: Secret<Bytes>) -> Sponge { Sponge(168, end: 0x1f, data) }
+
+/// SHAKE256, which is harder to turn back.
+pub fn Sponge.shake256(data: Secret<Bytes>) -> Sponge { Sponge(136, end: 0x1f, data) }
+
+/// The next `rate` bytes that it makes.
+pub fn Sponge.next(self) -> Secret<Bytes>
+    ensures result.len() == self.rate
+{
+    if self.is_read { self.mix() }
+    self.is_read = true
+    var made = secret(bytes(self.rate))
+    for i in 0..self.rate / 8 {
+        made.set_le(8 * i, self.state[i])
+    }
+    made
+}
+
+/// The hash of `data`: 32 bytes.
+pub fn sha3_256(data: Secret<Bytes>) -> Secret<Bytes>
+    ensures result.len() == 32
+{
+    Sponge(136, end: 0x06, data).next()[0..32]
+}
+
+/// The hash of `data`: 64 bytes.
+pub fn sha3_512(data: Secret<Bytes>) -> Secret<Bytes>
+    ensures result.len() == 64
+{
+    Sponge(72, end: 0x06, data).next()[0..64]
+}
+
+/// Mix the state, in 24 rounds: the standard's Keccak-f.
+fn Sponge.mix(self) {
+    var now = list(self.state)
+    for round in ROUNDS {
+        // Each number with the sums of two columns beside its own.
+        let sums = (0..5).iter().map(fn(x) { now[x] ^ now[x + 5] ^ now[x + 10] ^ now[x + 15] ^ now[x + 20] }).to_list()
+        let changes = (0..5).iter().map(fn(x) { sums[(x + 4) % 5] ^ left(sums[(x + 1) % 5], 1) }).to_list()
+        let moved = (0..25).iter().map(fn(i) { left(now[FROM[i]] ^ changes[FROM[i] % 5], TURNS[i]) }).to_list()
+        for i in 0..25 {
+            let row = i / 5 * 5
+            now[i] = moved[i] ^ (!moved[row + (i + 1) % 5] & moved[row + (i + 2) % 5])
+        }
+        now[0] ^= round
+    }
+    self.state = list(now)
+}
+
+/// `x` with its bits turned left by `n`.
+fn left(x: Secret<U64>, n: Int) -> Secret<U64>
+    requires n >= 0 && n < 64
+{
+    // Not by 64 bits for 0.
+    x << n | x >> (63 - n) >> 1
+}
+
+test "the hashes the standard gives" {
+    assert_eq(sha3_256(secret(bytes("abc"))).reveal().hex(), "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532")
+    assert_eq(sha3_512(secret(bytes("abc"))).reveal().hex(), "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e" +
+        "10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0")
+}
+
+test "data of any size" {
+    // What Python's hashlib gives for the hashes of these sizes, hashed.
+    var short = secret(bytes(0))
+    var long = secret(bytes(0))
+    for size in [0, 1, 71, 72, 73, 135, 136, 137, 300] {
+        let data = secret(bytes((0..size).iter().map(fn(i) { u8(i % 251) }).to_list()))
+        short.push_bytes(sha3_256(data))
+        long.push_bytes(sha3_512(data))
+    }
+    assert_eq(sha3_256(short).reveal().hex(), "d45a23ccd9bbc55abf2a4f6bacb4e04f95537a20f81523e203a1202eb66157e0")
+    assert_eq(sha3_256(long).reveal().hex(), "c8b685af92b16b167dc630695917d809a67fe92bd762d3f00e8e1ac612fc367c")
+}
+
+test "SHAKE makes any number of bytes" {
+    let short = Sponge.shake128(secret(bytes("abc")))
+    let _ = short.next()
+    assert_eq(short.next().reveal()[0..32].hex(), "6aa01b3f5af057805f973ff8ecb8b226ac32ada6f01c1fcd4818cb006aa5b4cd")
+    let long = Sponge.shake256(secret(bytes("abc")))
+    let _ = long.next()
+    assert_eq(long.next().reveal()[0..32].hex(), "cf0ea610eeff1a588290a53000faa79932becec0bd3cd0b33a7e5d397fed1ada")
+}

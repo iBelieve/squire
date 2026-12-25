@@ -1,0 +1,2 @@
+// The SHA-3 hashes: see lib.sq.
+package: "squire:sha3@0.1.0"
