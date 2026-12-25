@@ -36,8 +36,8 @@ fn has_a_code(line: &str) {
     };
     let code = crate::diag::classify(crate::diag::Kind::Type, message);
     assert!(
-        !std::ptr::eq(code, &crate::diag::OTHER),
-        "no code for this error: add one in diag.rs: {message}"
+        code != "type",
+        "no code for this error: add one in lang/parser/codes.sq: {message}"
     );
 }
 
@@ -316,7 +316,7 @@ fn a_field_s_default_is_a_constant_of_its_type() {
     ] {
         let found = one(input);
         assert!(found.contains(error), "{input}: {found}");
-        let code = crate::diag::classify(crate::diag::Kind::Type, &found).name;
+        let code = crate::diag::classify(crate::diag::Kind::Type, &found);
         assert_eq!(code, "default-value", "{found}");
     }
     assert_eq!(
@@ -439,7 +439,7 @@ fn calls_name_their_arguments() {
     ] {
         let found = eval(&[copy, call]).pop().unwrap();
         assert!(found.contains(error), "{call}: {found}");
-        let code = crate::diag::classify(crate::diag::Kind::Type, &found).name;
+        let code = crate::diag::classify(crate::diag::Kind::Type, &found);
         let want = match error {
             e if e.starts_with("the default of") => "default-value",
             e if e.contains("should be") => "type-mismatch",

@@ -628,6 +628,16 @@ impl Value {
         }
     }
 
+    /// It as code that makes it (`squire expand`), or why there is none.
+    pub fn as_code(&self) -> Result<String, &'static str> {
+        let mut code = String::new();
+        match value_code(self, &mut code) {
+            true => Ok(code),
+            false if code.len() > LONGEST => Err("is too long to show"),
+            false => Err("holds what code cannot write"),
+        }
+    }
+
     /// How the REPL shows the value: strings quoted, as source text.
     pub fn repr(&self) -> String {
         let mut out = String::new();
@@ -1419,6 +1429,114 @@ fn equal_at<E>(
         }
         _ => false,
     })
+}
+
+/// How long a const's value can be, as code, to be shown.
+const LONGEST: usize = 64 * 1024;
+
+/// A value as code that makes it, written into `out`: false if it is too
+/// long to show, or holds what code cannot write (a function, an object).
+fn value_code(value: &Value, out: &mut String) -> bool {
+    let shown = match value {
+        Value::Nil => {
+            out.push_str("nil");
+            true
+        }
+        Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Char(_) | Value::Range(..) => {
+            out.push_str(&value.repr());
+            true
+        }
+        Value::Sized(width, bits) => {
+            let _ = write!(out, "{}({})", width.name().to_lowercase(), width.value(*bits));
+            true
+        }
+        Value::Str(text) => {
+            let _ = write!(out, "\"{}\"", in_quotes(text));
+            true
+        }
+        Value::Bytes(bytes) => {
+            out.push_str("bytes([");
+            for (i, byte) in bytes.borrow().iter().enumerate() {
+                let _ = write!(out, "{}u8({byte})", if i > 0 { ", " } else { "" });
+                if out.len() > LONGEST {
+                    return false;
+                }
+            }
+            out.push_str("])");
+            true
+        }
+        Value::List(items) => {
+            out.push('[');
+            let shown = values_code(items.borrow().iter(), out);
+            out.push(']');
+            shown
+        }
+        Value::Tuple(tuple) => {
+            out.push('(');
+            let shown = values_code(tuple.parts.iter(), out);
+            out.push(')');
+            shown
+        }
+        Value::Record(record) => {
+            out.push_str(own_name(&record.name));
+            fields_code(&record.fields, out)
+        }
+        Value::Case(name, held) => {
+            let (of, case) = name.rsplit_once('.').unwrap_or(("", name));
+            match own_name(of) {
+                "" | "Option" | "Result" => out.push_str(case),
+                of => {
+                    let _ = write!(out, "{of}.{case}");
+                }
+            }
+            match held {
+                None => true,
+                Some(held) if let Some(record) = held.fields() => fields_code(&record.fields, out),
+                Some(held) => {
+                    out.push('(');
+                    let shown = value_code(held.value(), out);
+                    out.push(')');
+                    shown
+                }
+            }
+        }
+        _ => false,
+    };
+    shown && out.len() <= LONGEST
+}
+
+/// Values as code, with commas between.
+fn values_code<'a>(values: impl Iterator<Item = &'a Value>, out: &mut String) -> bool {
+    for (i, value) in values.enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        if !value_code(value, out) || out.len() > LONGEST {
+            return false;
+        }
+    }
+    true
+}
+
+/// A record's fields as code: ` { x: 1, y: 2 }`.
+fn fields_code(fields: &[(Rc<str>, Value)], out: &mut String) -> bool {
+    out.push_str(" {");
+    for (i, (name, value)) in fields.iter().enumerate() {
+        out.push_str(if i > 0 { ", " } else { " " });
+        let _ = write!(out, "{name}: ");
+        if !value_code(value, out) {
+            return false;
+        }
+    }
+    out.push_str(if fields.is_empty() { "}" } else { " }" });
+    true
+}
+
+/// The text of a string literal between its quotes: with `{` and `}` doubled, as they start
+/// and end code in it.
+fn in_quotes(text: &str) -> String {
+    let quoted = format!("{text:?}");
+    quoted[1..quoted.len() - 1].replace('{', "{{").replace('}', "}}")
 }
 
 #[cfg(test)]

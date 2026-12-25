@@ -80,7 +80,7 @@ use crate::ast::Block;
 use crate::check::Checker;
 use crate::data::Schema;
 use crate::diag::{DATA_FILE, Diagnostic, Kind};
-use crate::fix::{self, Fix};
+use crate::front::wire::{Api, Fix};
 use crate::front::{self, Encoded, Problem, Refusal};
 use crate::lexer::Pos;
 use crate::module::{Header, Package};
@@ -192,7 +192,7 @@ impl Manifest {
 }
 
 fn manifest_error(pos: Pos, why: String) -> Diagnostic {
-    Diagnostic::coded(Kind::Type, &DATA_FILE, pos, why)
+    Diagnostic::coded(Kind::Type, DATA_FILE, pos, why)
 }
 
 /// Whether `name` can name a module: a file or a folder.
@@ -623,15 +623,6 @@ impl Source {
         }
     }
 
-    /// `block`'s statements in line order, those of the program's own
-    /// package only: what the check for duplicate code reads. (A library's
-    /// are checked with the library.)
-    pub fn own_code(&self, mut block: Block) -> Block {
-        block.stmts.retain(|s| self.is_own(s.pos.line));
-        block.stmts.sort_by_key(|s| s.pos.line);
-        block
-    }
-
     /// Whether a line is in the program's own package, not a library's, nor
     /// in what [`crate::sqd`] adds.
     pub fn is_own(&self, line: u32) -> bool {
@@ -671,8 +662,21 @@ impl Source {
     pub fn fix(&self, d: &Diagnostic) -> Option<Fix> {
         let (file, _) = self
             .line(d.line)
-            .filter(|(file, _)| self.file(*file).package == 0)?;
-        fix::of(&self.place(d).1, &self.file(file).text)
+            .filter(|(file, _)| d.kind == Kind::Type && self.file(*file).package == 0)?;
+        let d = self.place(d).1;
+        front::fix(d.code, &d.message, Pos::new(d.line, d.col), &self.file(file).text)
+    }
+
+    /// What it offers other code (`lang/parser/api.sq`), or only its file `module`, by its
+    /// path. With the `checker` that checked it, functions say what they do.
+    pub fn api(&self, module: Option<&str>, checker: Option<&Checker>) -> Result<Api, Wrong> {
+        self.outline()?;
+        let package = self.manifest().map(|manifest| manifest.package.to_string());
+        let found = match checker {
+            Some(checker) => checker.api(module, package.as_deref()),
+            None => front::api_of(&self.sources(), module, package.as_deref()),
+        };
+        found.map_err(Wrong::from)
     }
 
     /// An error that came as text (`type error: line 120: ...`), with the
@@ -1196,7 +1200,7 @@ mod tests {
         let shown: Vec<String> = found
             .iter()
             .map(|d| {
-                assert_ne!(d.code, crate::diag::OTHER.name, "no code for {}", d.message);
+                assert_ne!(d.code, "type", "no code for {}", d.message);
                 let (path, d) = source.place(d);
                 let path = path.strip_prefix(&format!("{}/", dir.0.display())).unwrap();
                 format!("{path}:{}:{}: {}", d.line, d.col, d.message)

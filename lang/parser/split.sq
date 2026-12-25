@@ -16,7 +16,7 @@ use @/builtins/is_place_form
 use @/gen/Gen
 use @/notes/Note
 use @/tree/{Expr, Function, Stmt}
-use @/walk/{Node, stmts}
+use @/walk/{each_node, stmts}
 
 /// The most items of a list held in locals.
 let MOST = 256
@@ -105,14 +105,6 @@ fn note_item(all: Map<Str, Uses>, expr: Expr) {
             uses.items += 1
             uses.highest = max(uses.highest, at)
         }
-    }
-}
-
-/// Do `see` with each node, and with all that is in it, as it runs.
-fn each_node(nodes: List<Node>, into_functions: Bool, see: sync fn(Node)) {
-    for node in nodes {
-        see(node)
-        each_node(match node { .Expr(expr) => expr.runs().parts(into_functions), .Stmt(_) => node.parts(into_functions) }, into_functions, see)
     }
 }
 

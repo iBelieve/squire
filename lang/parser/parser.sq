@@ -797,7 +797,7 @@ fn Parser.note_doc(self, of: Str, at: Pos, start: U32) {
 }
 
 /// The text of the `///` comment above the line that byte `at` is on.
-fn doc_above(source: Str, at: Int) -> Option<Str> {
+pub fn doc_above(source: Str, at: Int) -> Option<Str> {
     var found: List<Str> = []
     var end = line_start(source, at)
     while end > 0 {

@@ -24,7 +24,7 @@ use host as part;
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{component, component_for_browsers};
 
-/// What [`module`] is given.
+/// The types of what it is given and gives, where this module has none of its own.
 pub use part::wire;
 
 use crate::check::Facts;
@@ -324,29 +324,6 @@ pub fn outline(sources: &Sources) -> Result<Encoded, Problem> {
     part::outline(sources)
 }
 
-/// Whether `text` is a file that parses: one on its own, or one that others
-/// can use. What it says may be wrong in other ways.
-pub fn parses(text: &str) -> bool {
-    [false, true].into_iter().any(|library| {
-        let package = SourcePackage {
-            name: "",
-            libraries: Vec::new(),
-        };
-        let found = outline(&Sources {
-            files: vec![SourceFile {
-                path: "",
-                package: 0,
-                module: "",
-                line: 1,
-                text,
-            }],
-            packages: library.then_some(package).into_iter().collect(),
-            library,
-        });
-        !found.is_err_and(|problem| problem.is_syntax)
-    })
-}
-
 /// The code of the program in `sources`, once there is an [`outline`] of it:
 /// for its `tests`, with its fakes, or without them. `world` names what its
 /// imports define.
@@ -354,7 +331,82 @@ pub fn program(sources: &Sources, world: &[&str], tests: bool) -> Result<Encoded
     part::program(sources, world, tests)
 }
 
+/// What a program that does not check offers other code, or only its file `module`, by
+/// its path. `package` is the name and version in its manifest, if it has one.
+pub fn api_of(
+    sources: &Sources,
+    module: Option<&str>,
+    package: Option<&str>,
+) -> Result<wire::Api, Vec<Problem>> {
+    part::api_of(sources, module, package)
+}
+
+/// It as Squire code without the functions' bodies.
+pub fn api_text(api: &wire::Api) -> String {
+    part::api_text(api)
+}
+
+/// It as one JSON object: `name` is what was asked about, and `errors` how many the code
+/// has.
+pub fn api_json(api: &wire::Api, name: &str, errors: usize) -> String {
+    part::api_json(api, name, i64::try_from(errors).expect("far fewer than that"))
+}
+
+/// The edits that do what the type error `code` at `at` asks, if it has some: `text` is
+/// its file's.
+pub fn fix(code: &str, message: &str, at: Pos, text: &str) -> Option<wire::Fix> {
+    part::fix_for(code, message, at, text)
+}
+
+/// `text` with the edits of `fixes` made, and which of the fixes those are. One that
+/// touches what an earlier one changes is left out: it may be wrong by then, so check the
+/// new text for what is still to fix.
+pub fn apply(text: &str, fixes: &[wire::Fix]) -> (String, Vec<usize>) {
+    let (text, made) = part::apply(text, fixes);
+    (text, made.into_iter().map(|i| i as usize).collect())
+}
+
+/// The code of the type error that says `message`: `unused-name`.
+pub fn classify(message: &str) -> String {
+    part::classify(message)
+}
+
+/// The name and the title of each code (`lang/parser/codes.sq`).
+pub fn codes() -> Vec<(String, String)> {
+    part::codes()
+}
+
+/// What each error with the code is, why, and how to fix it.
+pub fn explain(code: &str) -> Option<String> {
+    part::explain(code)
+}
+
 impl Checker {
+    /// The code found more than once in the program's own files, as last checked, that is
+    /// `lines` code lines or longer, the longest first.
+    pub fn repeats(&self, lines: u32) -> Vec<wire::Repeat> {
+        self.0.repeats(lines)
+    }
+
+    /// What is wrong with those files besides what the checker finds: what only tests use,
+    /// if `called` says what other components call, and repeats that are too long, if
+    /// `repeated`.
+    pub fn problems(&self, called: Option<&[String]>, repeated: bool) -> Vec<Problem> {
+        self.0.problems(called, repeated)
+    }
+
+    /// What comptime made of those files. `values` has the value of each const as code, or
+    /// why it has none.
+    pub fn expanded(&self, values: &[(String, Result<String, String>)]) -> Vec<wire::Expanded> {
+        self.0.expanded(values)
+    }
+
+    /// What the program last checked offers other code, as [`api_of`] has it, with what
+    /// its functions do.
+    pub fn api(&self, module: Option<&str>, package: Option<&str>) -> Result<wire::Api, Vec<Problem>> {
+        self.0.api(module, package)
+    }
+
     /// The WebAssembly module of the program last checked.
     pub fn module(&self, given: &wire::Given) -> Result<Vec<u8>, String> {
         self.0.module(given)
@@ -470,9 +522,13 @@ macro_rules! from_wire {
             }
         }
 
+        fn problems(all: Vec<$wire::Problem>) -> Vec<super::Problem> {
+            all.into_iter().map(problem).collect()
+        }
+
         fn refusal(e: $wire::Refusal) -> super::Refusal {
             super::Refusal {
-                problems: e.problems.into_iter().map(problem).collect(),
+                problems: problems(e.problems),
                 todos: (e.todos.iter())
                     .map(|at| crate::lexer::Pos::new(at.line, at.col))
                     .collect(),

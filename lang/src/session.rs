@@ -417,8 +417,9 @@ impl Session {
                 use crate::diag;
                 let code = match (arg, &self.last_error) {
                     ("all", _) => {
-                        return diag::all()
-                            .map(|code| format!("  {:<18} {}", code.name, code.title))
+                        let codes = diag::codes().iter();
+                        return codes
+                            .map(|(name, title)| format!("  {name:<18} {title}"))
                             .collect();
                     }
                     ("", Some((kind, message))) => diag::classify(*kind, message),
@@ -428,12 +429,12 @@ impl Session {
                                 .into(),
                         ];
                     }
-                    (name, _) => match diag::find(name) {
-                        Some(code) => code,
-                        None => return vec![format!("no code named {name}: :explain all lists them")],
-                    },
+                    (name, _) => name,
                 };
-                diag::explain(code).lines().map(String::from).collect()
+                match crate::front::explain(code) {
+                    Some(text) => text.lines().map(String::from).collect(),
+                    None => vec![format!("no code named {code}: :explain all lists them")],
+                }
             }
             "reset" => {
                 self.interp.start();

@@ -206,7 +206,7 @@ fn Lexer.push(self, start: Int, tok: Tok) {
     self.tokens.push(Token { tok, start: u32(start), end: u32(self.i), at: self.place() })
 }
 
-fn is_word_byte(b: U8) -> Bool { b.is_ascii_alphanumeric() || b == '_' }
+pub fn is_word_byte(b: U8) -> Bool { b.is_ascii_alphanumeric() || b == '_' }
 
 /// The first byte from `i` on that is not a word's: a letter, a digit or `_`.
 fn Lexer.word_end(self, i: Int) -> Int {

@@ -106,6 +106,14 @@ fn any_of(nodes: List<Node>, into_functions: Bool, fits: fn(Node) -> Bool) -> Bo
     false
 }
 
+/// Do `see` with each node of checked code, and with all that is in it, as it runs.
+pub fn each_node(nodes: List<Node>, into_functions: Bool, see: sync fn(Node)) {
+    for node in nodes {
+        see(node)
+        each_node(match node { .Expr(expr) => expr.runs().parts(into_functions), .Stmt(_) => node.parts(into_functions) }, into_functions, see)
+    }
+}
+
 /// Whether the variable `name` is used or assigned in `nodes`, or in what those hold.
 pub fn uses_name(nodes: List<Node>, name: Str) -> Bool {
     any_of(nodes, into_functions: true, fn(node) {

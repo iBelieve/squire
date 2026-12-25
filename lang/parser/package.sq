@@ -6,6 +6,8 @@ use @/lexer/{Pos, SyntaxError}
 use @/names/{Modules, Passed, Private}
 use @/parser/parse
 use @/tree/{Doc, File, Function, Header, InterfaceUse, Named, Stmt, StmtKind, Type, TypeDef, Used}
+use @/lexer/Token
+use @/lexer/lex
 
 /// A file, or the files of a package and of the libraries it uses.
 pub record Sources {
@@ -48,6 +50,37 @@ pub fn Sources.tested_by(self, file: Int) -> Option<Int> {
 /// and only there if it is read to run them.
 pub fn Sources.is_for_tests(self, file: Int) -> Bool {
     if self.packages.len() == 0 { file > 0 } else { self.files[file].package == 0 && is_test_module(self.files[file].module) }
+}
+
+/// The number of the file that has the line.
+pub fn Sources.file_at(self, line: U32) -> Int {
+    var file = self.files.len() - 1
+    while file > 0 && self.files[file].line > line {
+        file -= 1
+    }
+    file
+}
+
+/// The file for the tests of what is at the line: `url_test.sq`.
+pub fn Sources.tests_for(self, line: U32) -> Str {
+    let path = self.files[self.file_at(line)].path
+    let name = match path.replace(from: "\\", to: "/").rsplit_once("/") { Some((_, last)) => last, None => path }
+    match name.strip_suffix(".sq") {
+        Some(plain) => "{plain}{TEST}.sq",
+        None => "a file whose name ends with {TEST}.sq",
+    }
+}
+
+/// The tokens of the files of the program's own package.
+pub fn Sources.own_tokens(self) -> List<Token> {
+    var tokens: List<Token> = []
+    for file in self.files {
+        if file.package == 0 {
+            // The code was read already.
+            tokens.push_all(lex(file.text, file.line).ok().unwrap_or([]))
+        }
+    }
+    tokens
 }
 
 /// What the name of a file of tests ends with.

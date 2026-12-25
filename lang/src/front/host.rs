@@ -10,7 +10,7 @@
 
 use super::{Encoded, Problem, Purity, Refusal, Sources, World};
 use crate::compile::Profile;
-use crate::lexer::SyntaxError;
+use crate::lexer::{Pos, SyntaxError};
 use crate::package::Source;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -40,7 +40,9 @@ const MADE_FROM: &str = include_str!("../../parser/seed.txt");
 /// The files of `lang/parser`, by name, without its tests.
 const FILES: &[(&str, &str)] = &[
     ("abi.sq", include_str!("../../parser/abi.sq")),
+    ("api.sq", include_str!("../../parser/api.sq")),
     ("args.sq", include_str!("../../parser/args.sq")),
+    ("as_code.sq", include_str!("../../parser/as_code.sq")),
     ("auto_traits.sq", include_str!("../../parser/auto_traits.sq")),
     ("blocks.sq", include_str!("../../parser/blocks.sq")),
     ("boxes.sq", include_str!("../../parser/boxes.sq")),
@@ -53,6 +55,7 @@ const FILES: &[(&str, &str)] = &[
     ("checker.sq", include_str!("../../parser/checker.sq")),
     ("checking.sq", include_str!("../../parser/checking.sq")),
     ("claims.sq", include_str!("../../parser/claims.sq")),
+    ("codes.sq", include_str!("../../parser/codes.sq")),
     ("comparing.sq", include_str!("../../parser/comparing.sq")),
     ("compiler.sq", include_str!("../../parser/compiler.sq")),
     ("compiling.sq", include_str!("../../parser/compiling.sq")),
@@ -75,9 +78,12 @@ const FILES: &[(&str, &str)] = &[
     ("defs.sq", include_str!("../../parser/defs.sq")),
     ("does.sq", include_str!("../../parser/does.sq")),
     ("dropping.sq", include_str!("../../parser/dropping.sq")),
+    ("dupes.sq", include_str!("../../parser/dupes.sq")),
     ("effects.sq", include_str!("../../parser/effects.sq")),
+    ("expand.sq", include_str!("../../parser/expand.sq")),
     ("exprs.sq", include_str!("../../parser/exprs.sq")),
     ("fakes.sq", include_str!("../../parser/fakes.sq")),
+    ("fix.sq", include_str!("../../parser/fix.sq")),
     ("fixed.sq", include_str!("../../parser/fixed.sq")),
     ("flow.sq", include_str!("../../parser/flow.sq")),
     ("frames.sq", include_str!("../../parser/frames.sq")),
@@ -89,6 +95,7 @@ const FILES: &[(&str, &str)] = &[
     ("impls.sq", include_str!("../../parser/impls.sq")),
     ("in_place.sq", include_str!("../../parser/in_place.sq")),
     ("ints.sq", include_str!("../../parser/ints.sq")),
+    ("items.sq", include_str!("../../parser/items.sq")),
     ("iters.sq", include_str!("../../parser/iters.sq")),
     ("joining.sq", include_str!("../../parser/joining.sq")),
     ("known.sq", include_str!("../../parser/known.sq")),
@@ -109,8 +116,10 @@ const FILES: &[(&str, &str)] = &[
     ("names.sq", include_str!("../../parser/names.sq")),
     ("notes.sq", include_str!("../../parser/notes.sq")),
     ("numbers.sq", include_str!("../../parser/numbers.sq")),
+    ("only_tests.sq", include_str!("../../parser/only_tests.sq")),
     ("ops.sq", include_str!("../../parser/ops.sq")),
     ("own.sq", include_str!("../../parser/own.sq")),
+    ("own_code.sq", include_str!("../../parser/own_code.sq")),
     ("package.sq", include_str!("../../parser/package.sq")),
     ("package.sqd", include_str!("../../parser/package.sqd")),
     ("parser.sq", include_str!("../../parser/parser.sq")),
@@ -416,7 +425,7 @@ impl Checker {
         let world: Vec<String> = world.iter().map(|name| (*name).into()).collect();
         self.run(|checker, store, this| checker.call_read(store, this, &sources, &world, tests, reader))
             .map(encoded)
-            .map_err(|all| all.into_iter().map(problem).collect())
+            .map_err(problems)
     }
 
     pub fn files(&self, world: Option<&World>, all: bool) -> Result<Encoded, Refusal> {
@@ -453,6 +462,23 @@ impl Checker {
         self.run(|checker, store, this| checker.call_stays_inside(store, this, name))
     }
 
+    pub fn repeats(&self, lines: u32) -> Vec<wire::Repeat> {
+        self.run(|checker, store, this| checker.call_repeats(store, this, lines))
+    }
+
+    pub fn problems(&self, called: Option<&[String]>, repeated: bool) -> Vec<Problem> {
+        problems(self.run(|checker, store, this| checker.call_problems(store, this, called, repeated)))
+    }
+
+    pub fn expanded(&self, values: &[(String, Result<String, String>)]) -> Vec<wire::Expanded> {
+        self.run(|checker, store, this| checker.call_expanded(store, this, values))
+    }
+
+    pub fn api(&self, module: Option<&str>, package: Option<&str>) -> Result<wire::Api, Vec<Problem>> {
+        self.run(|checker, store, this| checker.call_api(store, this, module, package))
+            .map_err(problems)
+    }
+
     pub fn type_of(&self, source: &str) -> Result<String, Problem> {
         self.run(|checker, store, this| checker.call_type_of(store, this, source))
             .map_err(problem)
@@ -486,7 +512,48 @@ pub fn program(sources: &Sources, world: &[&str], tests: bool) -> Result<Encoded
     let world: Vec<String> = world.iter().map(|name| (*name).into()).collect();
     run(|syntax, store| syntax.call_program(store, &sources, &world, tests))
         .map(encoded)
-        .map_err(|all| all.into_iter().map(problem).collect())
+        .map_err(problems)
+}
+
+pub fn api_of(
+    sources: &Sources,
+    module: Option<&str>,
+    package: Option<&str>,
+) -> Result<wire::Api, Vec<Problem>> {
+    let sources = to_wire(sources);
+    run(|syntax, store| syntax.call_api_of(store, &sources, module, package)).map_err(problems)
+}
+
+pub fn api_text(api: &wire::Api) -> String {
+    run(|syntax, store| syntax.call_api_text(store, api))
+}
+
+pub fn api_json(api: &wire::Api, name: &str, errors: i64) -> String {
+    run(|syntax, store| syntax.call_api_json(store, api, name, errors))
+}
+
+pub fn fix_for(code: &str, message: &str, at: Pos, text: &str) -> Option<wire::Fix> {
+    let at = wire::Pos {
+        line: at.line,
+        col: at.col,
+    };
+    run(|syntax, store| syntax.call_fix_for(store, code, message, at, text))
+}
+
+pub fn apply(text: &str, fixes: &[wire::Fix]) -> (String, Vec<i64>) {
+    run(|syntax, store| syntax.call_apply(store, text, fixes))
+}
+
+pub fn classify(message: &str) -> String {
+    run(|syntax, store| syntax.call_classify(store, message))
+}
+
+pub fn codes() -> Vec<(String, String)> {
+    run(|syntax, store| syntax.call_codes(store))
+}
+
+pub fn explain(code: &str) -> Option<String> {
+    run(|syntax, store| syntax.call_explain(store, code))
 }
 
 #[cfg(test)]

@@ -212,9 +212,19 @@ pub fn Checker.copy_for(self, call: ComptimeCall) -> Result<(Str, Option<Copy>),
     Ok((name, Some(Copy { stmt, fieldless: copier.fieldless })))
 }
 
+/// What is between the name of a function with comptime parameters and what a copy of it is
+/// for, in the copy's name.
+let FOR = " for "
+
+/// The names of such a function and of what the copy is for, if `name` is a copy's.
+pub fn copy_of(name: Str) -> Option<(Str, Str)> { name.split_once(FOR) }
+
+/// Whether it is a copy of a function with comptime parameters, whose code it has.
+pub fn Function.is_copy(self) -> Bool { match self.name { Some(name) => copy_of(name.means) is Some(_), None => false } }
+
 /// The name of the copy of `of` for `types`, which no global has yet.
 fn Checker.copy_name(self, of: Str, types: List<Ty>, values: List<Str>) -> Str {
-    let name = "{of} for {(types.iter().map(fn(ty) { without_modules(self.shown(ty)) }).to_list() + values).join(", ")}"
+    let name = "{of}{FOR}{(types.iter().map(fn(ty) { without_modules(self.shown(ty)) }).to_list() + values).join(", ")}"
     var tried = name
     var n = 1
     while self.known.globals.contains_key(tried) {
