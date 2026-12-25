@@ -3,7 +3,7 @@
 // functions that can suspend does as they resume (sites.sq).
 use @/compiler/Compiler
 use @/gen/Gen
-use @/ops/{ANY, I32_AND, I32_EQ, I32_EQZ, Op, RETURN, Val}
+use @/ops/{ANY, DROP, FUNC, I32_AND, I32_EQ, I32_EQZ, Op, RETURN, Val}
 use @/sites/{STOPPING, UNWINDING}
 use @/tasks/F
 use @/tree/{Expr, Stmt}
@@ -14,8 +14,89 @@ use @/walk/any_node
 let ASKED = 19
 let IS_STOPPING = 21
 
-/// Whether the code starts tasks anywhere.
-pub fn starts_tasks(body: List<Stmt>) -> Bool { any_node(body, into_functions: true, fn(node) { node is .Expr(Expr { kind: .Start(_), .. }) }) }
+/// Whether the code starts tasks anywhere, or stops some with the prelude's functions.
+pub fn starts_tasks(body: List<Stmt>) -> Bool {
+    any_node(body, into_functions: true, fn(node) {
+        match node {
+            .Expr(Expr { kind: .Start(_), .. }) => true,
+            .Expr(Expr { kind: .Var(name), .. }) => name.means == "within" || name.means == "first_of",
+            _ => false,
+        }
+    })
+}
+
+/// `defer { cleanup }`, and the function's code after it, `body`.
+pub fn Gen.defer(self, body: List<Stmt>, cleanup: List<Stmt>) -> Result<Nil, Str> {
+    let ret = self.context.ret
+    let can_stop = self.c.defs.starts && self.can_suspend()
+    let stopped = self.local(.I32)
+    self.resumable(sites: false, None, fn() {
+        self.emit_all([.I32(0), .LocalSet(stopped)])
+        Ok(nil)
+    })?
+    var result = 0
+    self.resumable(sites: self.can_suspend() && self.block_has_sites(body), None, fn() {
+        result = self.body_in(body, stopped: if can_stop { Some(stopped) } else { None })?
+        Ok(nil)
+    })?
+    let sites = self.can_suspend() && self.block_has_sites(cleanup)
+    if can_stop && sites {
+        let limiter = self.c.limiter()?
+        self.resumable(sites: false, None, fn() {
+            self.emit_all([.I32(1), .RefFunc(limiter)])
+            self.run("clean")
+            Ok(nil)
+        })?
+    }
+    // The value is this code's meanwhile, if there is one.
+    self.frames.push(if self.c.checker.is_affine(ret) { [(result, ret)] } else { [] })
+    self.resumable(sites, None, fn() {
+        self.block(cleanup)?
+        self.emit(DROP)
+        Ok(nil)
+    })?
+    let _ = self.frames.pop()
+    self.resumable(sites: false, None, fn() {
+        if can_stop && sites {
+            self.emit_all([.I32(0), .Null(FUNC)])
+            self.run("clean")
+        }
+        if can_stop {
+            self.emit(.LocalGet(stopped))
+            self.when_so(fn() { self.stop() })?
+        }
+        Ok(nil)
+    })?
+    self.emit(.LocalGet(result))
+    Ok(nil)
+}
+
+/// How the run loop runs (or resumes) a task that ends the cleanup of others, once that took
+/// too long: with the prelude's function for it.
+fn Compiler.limiter(self) -> Result<Int, Str> {
+    let task = self.m.rt_type("task")
+    let run = self.helper_typed("limit cleanup", .Nil, func: self.m.rt_type("task_fn"), [.Ref(task)], fn(gen) {
+        gen.stopping_first(fn() { Ok(nil) })?
+        gen.emit_all([.Call(self.copy("__limit_cleanup", [], [])?), DROP, .GlobalGet(self.m.rt_global("mode")), .I32(UNWINDING), I32_EQ])
+        gen.when(fn() { gen.emit(RETURN) })
+        gen.done_without()
+        Ok(nil)
+    })?
+    self.m.declare(run)
+    Ok(run)
+}
+
+/// In the code that runs a task: if that is to stop before it starts, only do `drops`.
+fn Gen.stopping_first(self, drops: sync fn() -> Result<Nil, Str>) -> Result<Nil, Str> {
+    self.emit_all([.GlobalGet(self.c.m.rt_global("mode")), I32_EQZ])
+    self.get_field(local: 0, ty: self.c.m.rt_type("task"), field: IS_STOPPING)
+    self.emit(I32_AND)
+    self.when_so(fn() {
+        drops()?
+        self.done_without()
+        Ok(nil)
+    })
+}
 
 /// `start f(x)`, where `call` is the call of a function literal.
 pub fn Gen.start(self, call: Expr) -> Result<Nil, Str> {
@@ -52,15 +133,8 @@ fn Compiler.started_work(self, f: Ty) -> Result<(Int, Int), Str> {
             gen.emit(.LocalSet(local))
             local
         }).to_list()
-        // It is to stop before it starts: only what it was passed drops.
-        gen.emit_all([mode, I32_EQZ])
-        gen.get_field(local: 0, ty: task, field: IS_STOPPING)
-        gen.emit(I32_AND)
-        gen.when_so(fn() {
-            gen.drop_all(given.iter().skip(1).zip(params).filter(fn(one) { self.checker.is_affine(one.1) }).to_list())?
-            gen.done_without()
-            Ok(nil)
-        })?
+        // What it was passed drops.
+        gen.stopping_first(fn() { gen.drop_all(given.iter().skip(1).zip(params).filter(fn(one) { self.checker.is_affine(one.1) }).to_list()) })?
         // Resuming, what it was passed is the function's to restore: it goes in again, unused.
         for local in given {
             gen.emit(.LocalGet(local))
@@ -89,14 +163,6 @@ fn Compiler.started_work(self, f: Ty) -> Result<(Int, Int), Str> {
     })?
     self.m.declare(run)
     Ok((kept, run))
-}
-
-/// Do `then`, which may not compile, if the i32 on the stack is not 0.
-fn Gen.when_so(self, then: sync fn() -> Result<Nil, Str>) -> Result<Nil, Str> {
-    let _ = self.open(.If(None))
-    then()?
-    self.close()
-    Ok(nil)
 }
 
 /// The task is done, and gave nothing.

@@ -604,6 +604,15 @@ pub trait Host {
     /// until there is one, so wait for it (none: no call will ever be
     /// done).
     fn done(&self, wait: bool) -> Option<(u32, Result<Value, String>)>;
+
+    /// Whether a call of `import` that is under way can be cancelled, as
+    /// nothing is left of it then ([`crate::module::Func::can_cancel`]).
+    fn can_cancel(&self, _import: u32) -> bool {
+        false
+    }
+
+    /// Cancel the call of that number: its result is not wanted.
+    fn cancel(&self, _call: u32) {}
 }
 
 /// What calling an import gives.
@@ -2021,6 +2030,7 @@ impl Interp {
                 Err(Flow::Return(value)) if matches!(expr.node, Expr::Body(_)) => value,
                 result => result?,
             },
+            Expr::Defer(body, cleanup) => Box::pin(self.deferring(body, cleanup, env)).await?,
             Expr::If(cond, then, otherwise) => {
                 let holds = self.truth(cond, env).await?;
                 if self.chooses(expr, holds) {
@@ -2374,7 +2384,7 @@ impl Interp {
                     }
                     Callee::Builtin => {
                         let passed = self.args_for(&all, |i| builtins::owns(name, i), env).await?;
-                        let value = self.call_builtin(name, passed.values).await;
+                        let value = self.call_builtin(name, passed.values, 0).await;
                         self.after(passed.made, value)?
                     }
                     // A trait's method: the one of the type the receiver
@@ -2622,7 +2632,7 @@ impl Interp {
     async fn call_named(&self, name: &str, args: &[&At<Expr>], resources: u64, env: &Option<Env>) -> Eval {
         match self.lookup(name, env) {
             Some(f) => self.call_value(&f, args, resources, env).await,
-            None => self.call_unbound(name, args, env).await,
+            None => self.call_unbound(name, args, resources, env).await,
         }
     }
 
@@ -2701,6 +2711,7 @@ impl Interp {
         &'a self,
         name: &'a str,
         args: &'a [&'a At<Expr>],
+        resources: u64,
         env: &'a Option<Env>,
     ) -> Fut<'a, Eval> {
         Box::pin(async move {
@@ -2760,7 +2771,7 @@ impl Interp {
                     None => builtins::owns(name, i),
                 };
                 let passed = self.args_for(args, owns, env).await?;
-                let value = self.call_builtin(name, passed.values).await;
+                let value = self.call_builtin(name, passed.values, resources).await;
                 self.after(passed.made, value)
             }
         })
@@ -2937,7 +2948,8 @@ impl Interp {
         first
     }
 
-    async fn call_builtin(&self, name: &str, mut args: Vec<Value>) -> Eval {
+    /// `resources` says whether it is given functions that give back some.
+    async fn call_builtin(&self, name: &str, mut args: Vec<Value>, resources: u64) -> Eval {
         if name == crate::module::HOST
             && let Some(host) = self.host.clone()
             && let Some(Value::Int(import)) = args.first()
@@ -2953,7 +2965,12 @@ impl Interp {
             self.charge(args.iter().map(size).sum())?;
             return match host.call(import, args) {
                 Ok(Called::Done(value)) => Ok(value),
-                Ok(Called::UnderWay(call)) => self.wait_host(call, &lent).await,
+                Ok(Called::UnderWay(call)) => {
+                    if host.can_cancel(import) {
+                        self.tasks.borrow_mut().can_cancel.insert(call);
+                    }
+                    self.wait_host(call, &lent).await
+                }
                 Err(message) => self.fail(message),
             };
         }
@@ -2962,6 +2979,17 @@ impl Interp {
             "__finish" => {
                 let stops = self.finish_first(matches!(args[0], Value::Bool(true)));
                 return Ok(Value::Bool(stops));
+            }
+            "__stop_others" => {
+                if let Value::Int(cleanup) = args[0] {
+                    self.tasks.borrow_mut().stop_others(cleanup);
+                }
+                return Ok(Value::Nil);
+            }
+            "__cleanup_limit" => return Ok(Value::Int(self.tasks.borrow().cleanup_limit())),
+            "__cleanup_over" => {
+                self.tasks.borrow_mut().cleanup_over();
+                return Ok(Value::Nil);
             }
             "__done" | "__result" | "__end" => {
                 return match args.first() {
@@ -2975,7 +3003,7 @@ impl Interp {
                     Value::List(fs) => fs.borrow().to_vec(),
                     _ => return self.fail("at_once: expected a list of functions".into()),
                 };
-                return self.at_once(fs).await;
+                return self.at_once(fs, resources != 0).await;
             }
             "__written" | "__item" | "__outcome" | "__stop" => {
                 let Some(Value::Writer(writer)) = args.first().cloned() else {
@@ -3542,11 +3570,23 @@ struct Tasks {
     works: HashMap<usize, Rc<Work>>,
     /// The task that has its turn.
     turn: Option<usize>,
-    /// The tasks that are to stop, those of them that waited since and now
-    /// do, and how many things each task is to finish before it does.
-    asked: HashSet<usize>,
+    /// The tasks that are to stop, and what they stop with; those of them
+    /// that waited since and now do; and how many things each task is to
+    /// finish before it does.
+    asked: HashMap<usize, Vec<Rc<started::Stop>>>,
     stopping: HashSet<usize>,
     finishing: HashMap<usize, u32>,
+    /// How many `defer`s that can wait each task is in.
+    cleaning: HashMap<usize, u32>,
+    /// The tasks in the queue that have what they waited for: they go on,
+    /// to stop where they wait next.
+    ready: HashSet<usize>,
+    /// The tasks that wait to end the cleanup of others.
+    limits: HashMap<usize, Rc<started::Stop>>,
+    /// The calls of the host's under way that can be cancelled.
+    can_cancel: HashSet<u32>,
+    /// Those that are cancelled once their callers run, to stop.
+    cancelling: HashMap<u32, usize>,
     /// The calls of the host's under way whose callers stopped, with what
     /// they still use.
     orphans: HashMap<u32, lend::Lent>,
@@ -3601,7 +3641,9 @@ impl Tasks {
 
     /// Whether the host's call `number` is one of theirs.
     fn called(&self, number: u32) -> bool {
-        self.callers.contains_key(&number) || self.orphans.contains_key(&number)
+        self.callers.contains_key(&number)
+            || self.cancelling.contains_key(&number)
+            || self.orphans.contains_key(&number)
     }
 
     /// Whether `task` is `ancestor` or one it started, or one they started...
@@ -3681,7 +3723,7 @@ impl Interp {
             turn(&mut open, last, None)?;
         }
         let count = open.len();
-        let mut last = 0;
+        let mut last = count.saturating_sub(1);
         // What they started goes on in the next ones.
         while open.iter().flatten().any(|call| call.call.is_some()) {
             // The next that can run, after the last that did.
@@ -3726,12 +3768,19 @@ impl Interp {
         let mut start = !std::mem::replace(&mut open.started, true);
         if !start {
             if let Some((number, result)) = done {
-                let caller = self.tasks.borrow_mut().callers.remove(&number);
+                let (caller, cancels) = {
+                    let mut tasks = self.tasks.borrow_mut();
+                    (tasks.callers.remove(&number), tasks.cancelling.remove(&number))
+                };
                 match (caller, result) {
                     (Some(task), result) => {
                         let mut tasks = self.tasks.borrow_mut();
                         tasks.results.insert(task, result);
-                        tasks.queue.push_back(task);
+                        tasks.can_cancel.remove(&number);
+                        tasks.go_on(task);
+                    }
+                    (None, result) if let Some(task) = cancels => {
+                        self.tasks.borrow_mut().results.insert(task, result);
                     }
                     // Who made it stopped.
                     (None, Ok(value)) => {
@@ -3825,8 +3874,13 @@ impl Interp {
             }
             Some(Ok(value)) => Ok(value),
             None => {
-                if let Some(uses) = self.tasks.borrow_mut().orphans.get_mut(&call) {
+                let mut tasks = self.tasks.borrow_mut();
+                if let Some(uses) = tasks.orphans.get_mut(&call) {
                     lent.iter().for_each(|value| uses.join(self.lend(value)));
+                } else if tasks.cancelling.remove(&call).is_some()
+                    && let Some(host) = &self.host
+                {
+                    host.cancel(call);
                 }
                 Err(Flow::Stop)
             }
@@ -3896,7 +3950,8 @@ impl Interp {
     /// `at_once(fs)`: call each of `fs` as a task of its own, in order,
     /// each until it is done or first suspends; then wait for them all.
     /// One that fails ends the rest, and its error is `at_once`'s.
-    async fn at_once(&self, fs: Vec<Value>) -> Eval {
+    /// The list of what they gave holds resources if `owns`.
+    async fn at_once(&self, fs: Vec<Value>, owns: bool) -> Eval {
         let parent = self.tasks.borrow().current;
         // Each starts where its parent is.
         let (depth, line) = (self.depth.get(), self.line.get());
@@ -3936,7 +3991,8 @@ impl Interp {
             kids.push(kid);
         }
         self.switch(parent);
-        if left > 0 {
+        let waits = left > 0;
+        if waits {
             let mut failed = None;
             let mut waiting = false;
             std::future::poll_fn(|cx| {
@@ -3966,7 +4022,7 @@ impl Interp {
                         self.end_task(kid.id);
                         left -= 1;
                         if left == 0 {
-                            self.tasks.borrow_mut().queue.push_back(parent);
+                            self.tasks.borrow_mut().go_on(parent);
                         }
                         Poll::Pending
                     }
@@ -3980,11 +4036,19 @@ impl Interp {
             if let Some(flow) = failed {
                 return Err(self.abandon_tasks(parent, &kids, flow));
             }
-            self.waited()?;
         }
-        Ok(Value::list(
-            kids.into_iter().map(|kid| kid.value.expect("done")).collect(),
-        ))
+        // Those that first_of or within stopped gave nothing: a None there.
+        let none = || Value::Case("Option.None".into(), None);
+        let results = Value::list_of(
+            kids.into_iter()
+                .map(|kid| kid.value.unwrap_or_else(none))
+                .collect(),
+            owns,
+        );
+        match self.is_stopping() {
+            true if waits => Err(self.abandon(Flow::Stop, vec![results])),
+            _ => Ok(results),
+        }
     }
 
     /// A task `at_once` started has returned.
@@ -3992,8 +4056,11 @@ impl Interp {
         let mut tasks = self.tasks.borrow_mut();
         tasks.parents.remove(&task);
         tasks.saved.remove(&task);
-        tasks.asked.remove(&task);
         tasks.stopping.remove(&task);
+        tasks.limits.remove(&task);
+        if let Some(stops) = tasks.asked.remove(&task) {
+            tasks.cleaned_up(task, &stops);
+        }
     }
 
     /// One of `kids` failed with `flow`: end them all, and every task they

@@ -793,6 +793,97 @@ fn Lock<T>.hold<R>(self, use_it: fn(T) -> R) -> R {
     result
 }
 
+// Stopping work. Work that is stopped ends at the await where it waits: the
+// rest of its code does not run, and all it holds is dropped. finish(work)
+// does work that is not left half done like that: if it is to stop meanwhile,
+// that waits until the work is over. A Lock is held the same way.
+//
+//     await finish(fn() {
+//         await disk.write(entry)?
+//         await disk.write(commit)
+//     })
+
+fn finish<T>(work: fn() -> T) -> T {
+    let _ = __finish(true)
+    let result = await work()
+    let _ = __finish(false)
+    result
+}
+
+// Whether one of first_of's works, or within's one, is done.
+class FirstDone { var is_known: Bool }
+
+// Do all of works at once, and give what the first one that is done gives.
+// The others are stopped, and over once this returns: what their defers do
+// then can take a second, all together.
+//
+//     let answer = await first_of([fn() { await ask(a) }, fn() { await ask(b) }])
+fn first_of<T>(works: List<fn() -> T>) -> T {
+    assert(works.len() > 0, "first_of needs some work to do")
+    let first = FirstDone { is_known: false }
+    var runs: List<fn() -> Option<T>> = []
+    for work in works {
+        runs.push(fn() {
+            // One before it may be done already, if that did not wait.
+            if first.is_known { return None }
+            let value = await work()
+            if first.is_known { return None }
+            first.is_known = true
+            await __stop_others(1_000_000_000)
+            Some(value)
+        })
+    }
+    var results = await at_once(runs)
+    while true {
+        if let Some(value) = results.pop() { return value }
+    }
+}
+
+// What work gives, or None if that takes longer than limit, in nanoseconds:
+// then it is stopped, and over once this returns. What its defers do then can
+// take as long as cleanup, all together, and is stopped too after that.
+//
+//     let page = await within(5_000_000_000, fn() { await get(url) })
+//
+// It needs the clock's timer: use squire:clock/Timer.
+fn within<T>(limit: Int, work: fn() -> T, cleanup: Int = 1_000_000_000) -> Option<T> {
+    assert(limit >= 0 && cleanup >= 0, "a time limit is 0 or more")
+    let first = FirstDone { is_known: false }
+    var results = await at_once([
+        fn() {
+            let value = await work()
+            first.is_known = true
+            await __stop_others(0)
+            Some(value)
+        },
+        fn() {
+            // Work that did not wait is done already.
+            if first.is_known { return None }
+            await __wait(limit)
+            if first.is_known { return None }
+            await __stop_others(cleanup)
+            None
+        }
+    ])
+    take(results[0])
+}
+
+// Wait for ns nanoseconds: forever, where there is no timer. A file that uses
+// the clock's timer has one that waits for that instead.
+fn __wait(ns: Int) {
+    var is_first = true
+    while ns >= 0 {
+        await __look(is_first)
+        is_first = false
+    }
+}
+
+// The task that ends the cleanup of stopped work once its time is over.
+fn __limit_cleanup() {
+    await __wait(__cleanup_limit())
+    __cleanup_over()
+}
+
 // Tasks. start f(x) runs f(x) beside the code that starts it, which goes on
 // at once. The task first runs when that code waits, and can outlive it: a
 // Task is kept as any resource is. Dropping it stops the work, at the await

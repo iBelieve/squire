@@ -1,0 +1,205 @@
+// Time limits on work that waits for the host, whose calls stop with it. A
+// tick of the test's clock is a nanosecond.
+world test:abi/limits
+
+fn waits(name: Str, ticks: U32) -> U32 {
+    defer { print("{name} is over") }
+    let got = await Waiter.wait(ticks)
+    print("{name} waited {got}")
+    got
+}
+
+// Its defer waits twice.
+fn cleans(name: Str, ticks: U32) {
+    defer {
+        print("{name} cleans up")
+        await Waiter.rest(ticks)
+        print("{name} is half done")
+        await Waiter.rest(ticks)
+        print("{name} is clean")
+    }
+    await Waiter.rest(u32(50))
+    print("this never runs")
+}
+
+let desk = Lock.new("the desk")
+
+fn at_desk(name: Str) {
+    defer { print("{name} went home") }
+    await desk.hold(fn(what) {
+        print("{name} has {what}")
+        await Waiter.rest(u32(20))
+        print("{name} leaves {what}")
+    })
+    await Waiter.rest(u32(1))
+    print("this never runs")
+}
+
+fn in_time() {
+    print(await within(5, fn() { await waits("quick", u32(3)) }))
+    print(await within(5, fn() { await waits("slow", u32(9)) }))
+    print(await within(5, fn() { await waits("tied", u32(5)) }))
+    print(await within(0, fn() { await waits("hurried", u32(1)) }))
+    print(await within(5, fn() { "at once" }))
+    let names = await within(5, fn() { await Waiter.fetch(["a", "b"], after: u32(2)) })
+    print(names)
+    print(await within(5, fn() { await Waiter.fetch(["a", "b"], after: u32(7)) }))
+}
+
+fn cleanup() {
+    print(await within(5, fn() { await cleans("quick", u32(1)) }))
+    print(await within(5, fn() { await cleans("slow", u32(3)) }, cleanup: 5))
+    print(await within(5, fn() { await cleans("hurried", u32(1)) }, cleanup: 0))
+    // All of it has one limit.
+    let several = fn() {
+        defer { await cleans_after("outer") }
+        defer { await cleans_after("inner") }
+        await cleans("both", u32(1))
+    }
+    print(await within(5, several, cleanup: 6))
+    // What was done anyway has none.
+    print(await within(20, fn() {
+        defer { await cleans_after("done") }
+        await waits("work", u32(2))
+    }, cleanup: 0))
+}
+
+// A cleanup has the limit of all the work it is in too.
+fn cleanup_in_cleanup() {
+    let slow = fn() { await within(3, fn() { await cleans("inner", u32(20)) }, cleanup: 1000) }
+    print(await within(5, slow, cleanup: 0))
+    print(await within(5, slow, cleanup: 30))
+    print(await within(50, slow))
+}
+
+// It waits its turn for a Lock, and has it before its limit is over, or not.
+fn locks() {
+    for cleanup in [30, 3] {
+        let _ = await at_once([
+            fn() { await desk.hold(fn(_) { await Waiter.rest(u32(9)) }) },
+            fn() {
+                let got = await within(2, fn() {
+                    defer {
+                        await desk.hold(fn(what) { print("cleans {what}") })
+                        print("cleaned")
+                    }
+                    await Waiter.rest(u32(30))
+                }, cleanup)
+                print(got)
+            }
+        ])
+    }
+    await desk.hold(fn(_) { print("the desk is free") })
+}
+
+fn cleans_after(name: Str) {
+    await Waiter.rest(u32(3))
+    print("{name} is clean too")
+}
+
+fn nested() {
+    print(await within(5, fn() { await within(20, fn() { await waits("inner", u32(30)) }) }))
+    print(await within(20, fn() { await within(5, fn() { await waits("inner", u32(30)) }) }))
+    // A limit in a cleanup, and one that is over before it.
+    print(await within(5, fn() {
+        defer { print("its defer: {await within(3, fn() { await waits("in the defer", u32(9)) })}") }
+        await waits("work", u32(30))
+    }, cleanup: 10))
+    print(await within(5, fn() {
+        defer { print("its defer: {await within(9, fn() { await waits("in the defer", u32(20)) })}") }
+        await waits("work", u32(30))
+    }, cleanup: 3))
+}
+
+// Both take longer than they may, and are finished first.
+fn finished() {
+    print(await within(5, fn() {
+        let _ = await finish(fn() { await waits("important", u32(30)) })
+        print("goes on until it waits")
+        await waits("the rest", u32(1))
+    }, cleanup: 2))
+    print(await within(5, fn() { await at_desk("ada") }, cleanup: 2))
+    // This one leaves the line.
+    let _ = await at_once([
+        fn() { await at_desk_first() },
+        fn() { print(await within(3, fn() { await at_desk("bob") })) }
+    ])
+    // A defer finishes what it does so too.
+    print(await within(5, fn() {
+        defer {
+            let _ = await finish(fn() { await waits("saving", u32(9)) })
+            await Waiter.rest(u32(1))
+            print("this never runs")
+        }
+        await Waiter.rest(u32(30))
+    }, cleanup: 2))
+}
+
+fn at_desk_first() {
+    await desk.hold(fn(_) { await Waiter.rest(u32(9)) })
+    print("the desk is free")
+}
+
+fn first() {
+    print(await first_of([
+        fn() { await waits("a", u32(9)) },
+        fn() { await waits("b", u32(3)) },
+        fn() {
+            await cleans("c", u32(1))
+            u32(0)
+        }
+    ]))
+    // All at once.
+    print(await first_of([
+        fn() { await waits("a", u32(3)) },
+        fn() { await waits("b", u32(3)) },
+        fn() { await waits("c", u32(3)) }
+    ]))
+}
+
+// The host uses the ticket until its call is over, which nobody waits for.
+fn left() {
+    print(await within(5, fn() {
+        let ticket = Ticket(u32(7))
+        print("number {await ticket.number(after: u32(3))}")
+        defer { print("the work is over") }
+        await ticket.number(after: u32(9))
+    }))
+    await Waiter.rest(u32(10))
+    print("left ends")
+}
+
+// Tasks that go on after the call that starts them.
+resource Jobs { var all: List<Task<Nil>> }
+
+let jobs = Jobs { all: [] }
+
+fn Jobs.add(self, own job: Task<Nil>) { self.all.push(job) }
+
+fn Jobs.clear(self) { self.all = [] }
+
+fn begin(name: Str, ticks: U32) { jobs.add(start cleans(name, ticks)) }
+
+fn stop_all() {
+    jobs.clear()
+    print("stopping")
+}
+
+// The cleanup of a task that is dropped, or stopped, can take a second.
+fn stop_and_wait() {
+    let task = start cleans("job", u32(700_000_000))
+    await Waiter.rest(u32(1))
+    await task.stop()
+    print("stopped")
+}
+
+// It fails in a defer as it stops.
+fn fails() {
+    print(await within(5, fn() {
+        defer {
+            let none: List<U32> = []
+            print(none[0])
+        }
+        await waits("work", u32(30))
+    }))
+}

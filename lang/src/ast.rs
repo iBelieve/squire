@@ -209,6 +209,10 @@ pub enum Expr {
     /// The code of a function that has an `ensures`, after which the rest of
     /// its body runs: a `return` in it gives this its value.
     Body(Block),
+    /// `defer { .. }` (the second), and the function's code after it (the first), as a
+    /// [`Expr::Body`]: the second runs once that ends, also if its task is
+    /// stopped.
+    Defer(Rc<Block>, Rc<Block>),
     If(Box<At<Expr>>, Block, Option<Box<At<Expr>>>),
     /// An `if` that has an `else` and several conditions, of which some name
     /// things. The first is an if in an if for each condition, which has a
@@ -1484,6 +1488,10 @@ pub fn walk_expr<'a>(expr: &'a At<Expr>, into_fns: bool, visit: &mut impl FnMut(
             }
         }
         Expr::Block(block) | Expr::Body(block) => walk(block, into_fns, visit),
+        Expr::Defer(body, cleanup) => {
+            walk(body, into_fns, visit);
+            walk(cleanup, into_fns, visit);
+        }
         Expr::If(cond, then, otherwise) => {
             go(cond, visit);
             walk(then, into_fns, visit);

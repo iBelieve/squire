@@ -1,0 +1,99 @@
+a 0 a's
+b 0 b's
+c 0 c's
+a 1 a's
+b 1 b's
+c 1 c's
+a 2 a's
+drop b's
+drop c's
+drop a's
+b is done
+d 0 d's
+drop d's
+at once
+only 0 only's
+drop only's
+only is done
+---
+ends by return
+first defer
+Ok(1)
+ends by nothing
+second defer
+first defer
+Err("\"nothing\" is not an Int")
+ends by 42
+at the end
+third defer, after 42
+second defer
+first defer
+Ok(42)
+looked at 3
+4
+looked at 1
+-1
+hello ada
+bye ada
+---
+inner 0
+inner 1
+inner is over with inner
+drop inner
+outer is over with outer
+drop outer
+-1
+---
+inner 0
+inner 1
+inner is over with inner
+drop inner
+only once inner gave 2
+outer is over with outer
+drop outer
+-1
+---
+inner 0
+inner is over with inner
+drop inner
+only once inner gave 1
+outer is over with outer
+drop outer
+1
+---
+writes part 1
+writes part 2
+writes part 3
+wrote all
+over
+stopped it
+---
+x 0
+y 0
+x 1
+y 1
+x is over
+y is over
+both are over
+z 0
+w 0
+z 1
+w 1
+z 2
+w 2
+z is over
+w is over
+outer
+---
+cleaned up
+stopped
+---
+got quick
+got one and two
+drop done
+stopped
+drop one
+drop two
+drop quick
+---
+error: assert: first_of needs some work to do

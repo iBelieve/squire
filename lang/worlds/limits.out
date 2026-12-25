@@ -1,0 +1,159 @@
+in-time:
+    quick waited 3
+    quick is over
+    Some(3)
+    slow is over
+    None
+    tied waited 5
+    tied is over
+    Some(5)
+    hurried is over
+    None
+    Some("at once")
+    Some(["a", "b"])
+    None
+    2 calls cancelled
+cleanup:
+    quick cleans up
+    quick is half done
+    quick is clean
+    None
+    slow cleans up
+    slow is half done
+    None
+    hurried cleans up
+    None
+    both cleans up
+    both is half done
+    both is clean
+    inner is clean too
+    None
+    work waited 2
+    work is over
+    done is clean too
+    Some(2)
+    2 calls cancelled
+cleanup-in-cleanup:
+    inner cleans up
+    None
+    inner cleans up
+    inner is half done
+    None
+    inner cleans up
+    inner is half done
+    inner is clean
+    Some(None)
+    4 calls cancelled
+locks:
+    cleans the desk
+    cleaned
+    None
+    None
+    the desk is free
+    1 calls cancelled
+nested:
+    inner is over
+    None
+    inner is over
+    Some(None)
+    work is over
+    in the defer is over
+    its defer: None
+    None
+    work is over
+    in the defer is over
+    None
+    4 calls cancelled
+finished:
+    important waited 30
+    important is over
+    goes on until it waits
+    the rest is over
+    None
+    ada has the desk
+    ada leaves the desk
+    ada went home
+    None
+    bob went home
+    None
+    the desk is free
+    saving waited 9
+    saving is over
+    None
+first:
+    b waited 3
+    b is over
+    a is over
+    c cleans up
+    c is half done
+    c is clean
+    3
+    a waited 3
+    a is over
+    b is over
+    c is over
+    3
+    1 calls cancelled
+left:
+    number 7
+    the work is over
+    None
+    ticket 7 is out of use
+    left ends
+stop-and-wait:
+    job cleans up
+    job is half done
+    stopped
+fails:
+    work is over
+    fails: error: index 0 is out of range (the length is 0)
+    trap
+calls:
+    stopping
+    a cleans up
+    b cleans up
+    b waited 3
+    b is over
+    a is half done
+    a is over
+    c cleans up
+    c is half done
+    c is clean
+    3
+    a is clean
+    a waited 3
+    a is over
+    b is over
+    c is over
+    3
+    quick waited 3
+    quick is over
+    Some(3)
+    slow is over
+    None
+    tied waited 5
+    tied is over
+    Some(5)
+    hurried is over
+    None
+    Some("at once")
+    Some(["a", "b"])
+    None
+    stopping
+    c cleans up
+    c is half done
+    c is clean
+    quick waited 3
+    quick is over
+    Some(3)
+    slow is over
+    None
+    tied waited 5
+    tied is over
+    Some(5)
+    hurried is over
+    None
+    Some("at once")
+    Some(["a", "b"])
+    None
+    7 calls cancelled

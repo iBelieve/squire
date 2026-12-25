@@ -55,11 +55,15 @@ pub record Boundary {
 /// An import that the tests of a file cannot call, and the error that calling it is.
 pub record WorldAbsent { params: List<U32>, result: Option<U32>, message: Str }
 
+/// The clock's timer: a call of it is cancelled when the task that waits for it stops. Others
+/// go on, for nobody, as they may take a while to end.
+let TIMER = "squire:clock/timer@"
+
 /// What calls each kind of stream, and what the runtime waits for async imports with, and runs
 /// async exports.
 let WAITING = [
     ("[waitable-set-new]", "waitable_set_new"), ("[waitable-set-poll]", "waitable_set_poll"), ("[waitable-set-drop]", "waitable_set_drop"),
-    ("[waitable-join]", "waitable_join"), ("[subtask-drop]", "subtask_drop"), ("[context-get-0]", "context_get"), ("[context-set-0]", "context_set"),
+    ("[waitable-join]", "waitable_join"), ("[subtask-drop]", "subtask_drop"), ("[subtask-cancel]", "subtask_cancel"), ("[context-get-0]", "context_get"), ("[context-set-0]", "context_set"),
     ("[future-new-unit]bell", "future_new"), ("[async-lower][future-read-unit]bell", "future_read"), ("[async-lower][future-write-unit]bell", "future_write"),
     ("[future-drop-readable-unit]bell", "future_drop_read"), ("[future-drop-writable-unit]bell", "future_drop_write"),
 ]
@@ -75,7 +79,7 @@ pub fn WorldTypes.absent(self, imports: List<WorldAbsent>) -> List<Absent> {
 
 fn WorldTypes.crosses(self, func: WorldFunc) -> Crosses {
     let known = fn(n: U32) { abi(self.types, n) }
-    Crosses { name: func.name, params: func.params.iter().map(known).to_list(), result: func.result.map(known), is_async: func.is_async }
+    Crosses { name: func.name, params: func.params.iter().map(known).to_list(), result: func.result.map(known), is_async: func.is_async, can_cancel: false }
 }
 
 fn Crosses.passes_stream(self, abis: Abis) -> Bool { self.params.iter().any(fn(ty) { abis.has_stream(ty) }) || match self.result { Some(ty) => abis.has_stream(ty), None => false } }
@@ -143,7 +147,7 @@ fn Compiler.world_exports(self, glue: Glue, of: Boundary, start: Int) -> Result<
 /// for each kind of stream.
 fn Compiler.world_imports(self, glue: Glue, of: Boundary, models: List<Model>) -> Result<Nil, Str> {
     let imports = of.imports.iter().map(fn(one) {
-        let func = of.known.crosses(one.func)
+        let func = Crosses { can_cancel: one.module.starts_with(TIMER), ..of.known.crosses(one.func) }
         let (params, results) = glue.lowered(func)
         let import = self.model_function(module: one.module, name: if func.is_async { "[async-lower]{one.name}" } else { one.name }, params, results)
         let index = self.m.add_func(self.squire_type(glue, func))

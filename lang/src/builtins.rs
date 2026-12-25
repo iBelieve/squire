@@ -775,6 +775,33 @@ pub const BUILTINS: &[Builtin] = &[
         run: |_, _| Err("runs only in a Task".into()),
     },
     Builtin {
+        name: "__stop_others",
+        walks: false,
+        method: false,
+        effect: Does::Waits,
+        doc: "__stop_others(cleanup)  ask the tasks that one at_once started with the running one to stop, with so many nanoseconds for their defers",
+        // The interpreter's scheduler does it (`interp::Tasks::stop_others`).
+        run: |_, _| Err("runs only in first_of or within".into()),
+    },
+    Builtin {
+        name: "__cleanup_limit",
+        walks: false,
+        method: false,
+        effect: Does::Runs,
+        doc: "__cleanup_limit() -> Int  how long the defers of stopped work can take, which the running task waits for",
+        // The interpreter's scheduler knows (`interp::Tasks::cleanup_limit`).
+        run: |_, _| Err("runs only in __limit_cleanup".into()),
+    },
+    Builtin {
+        name: "__cleanup_over",
+        walks: false,
+        method: false,
+        effect: Does::Runs,
+        doc: "__cleanup_over()    end the defers of stopped work, which took too long",
+        // The interpreter's scheduler does it (`interp::Tasks::cleanup_over`).
+        run: |_, _| Err("runs only in __limit_cleanup".into()),
+    },
+    Builtin {
         name: "__finish",
         walks: false,
         method: false,
