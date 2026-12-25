@@ -106,9 +106,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Compile small functions whose contracts are not proved into their callers, as other small functions are. A call of one that still checks something stays a call.
 - Let a `where` or `invariant` say something of each item of a list, such as how long the rows of a matrix are, and the prover count on it. The index in `rows[i][k]` is checked each time now.
 - Let a mark on a function or a loop say that nothing in it is checked as it runs, and make it an error if the prover cannot show that.
-- Prove a contract at each call by itself. Now one call that may be wrong keeps a `requires` checked for all of them.
 - Let the prover follow more: Floats, what is in a list or a `Map` (that all blocks kept are of one size, that a file's pieces are in order), and conditions with a loop in them. Most contracts that ext4, FAT and the store still check are of these kinds.
-- Make the prover faster for large programs: it takes 1.3 of the 1.5 seconds that a release build of the store compiles in.
+- Make the prover faster still for large programs: the store takes 4.7 seconds to check, most of it in proofs that it gives up on.
 - Show in `squire api` which contracts are proved and which are checked as the program runs.
 - Use raw strings (`r"\d{4}"`) in the tests of `lang/parser`, once the seed is made from a parser that knows them. They hold code in ordinary strings now, with each `"`, `{` and `}` escaped.
 - Let a string go over several lines. An ordinary one and a raw one both have to end on their line.

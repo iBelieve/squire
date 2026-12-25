@@ -256,6 +256,9 @@ pub struct FnGen {
     pub(super) suspending: Suspending,
     /// In a function compiled into its caller, where `return` goes.
     inline: Option<iter::Inline>,
+    /// The function whose code this is, if all that it asks is known to be
+    /// true ([`crate::prove::Proofs::is_right`]).
+    pub(super) right: Option<Rc<FnDef>>,
     /// The Iters whose code is being compiled here, the innermost last.
     expansions: Vec<iter::Expansion>,
     /// The Iter that the code of an Iter that does not yield hands on.
@@ -297,6 +300,7 @@ impl FnGen {
             local_names: BTreeMap::new(),
             suspending: Suspending::default(),
             inline: None,
+            right: None,
             expansions: Vec::new(),
             handed_on: None,
             inlined: 0,
@@ -2036,7 +2040,9 @@ impl FnGen {
                 }
                 self.leave(c)?;
             }
-            StmtKind::Contract(contract) if c.proofs.proved(Check::Contract(&raw const **contract)) => {
+            StmtKind::Contract(contract)
+                if c.proofs.proved(Check::Contract(&raw const **contract)) || self.is_right(contract) =>
+            {
                 self.emit(I::I32Const(0));
             }
             StmtKind::Contract(contract) => {
@@ -2975,6 +2981,13 @@ impl FnGen {
         }
     }
 
+    /// Whether `contract` is one that the function whose code this is asks of
+    /// its caller, and the call was right.
+    fn is_right(&self, contract: &Contract) -> bool {
+        let mut asked = self.right.iter().flat_map(|def| crate::prove::asked(def));
+        asked.any(|of| std::ptr::eq(of, contract))
+    }
+
     /// A call `e` of the top-level function `name` (perhaps a method or a
     /// static function), with `receiver` as self if it is a method.
     fn call_global(
@@ -3002,12 +3015,13 @@ impl FnGen {
         c.lend_args(name, &all, &mut type_args);
         let effs = c.effect_args(name, &callee_ty);
         self.check_suspends(c, e, name, &type_args, &effs)?;
+        let right = c.proofs.is_right(&e.node, &c.fns[name]);
         if !all.iter().any(|arg| changes_late(arg, &all))
-            && let Some(small) = self.small(c, name, &type_args, &effs)
+            && let Some(small) = self.small(c, name, right, &type_args, &effs)
         {
             return self.call_small(c, name, &small, (type_args, effs), &all);
         }
-        let func = c.instance(name, type_args, effs)?;
+        let func = c.copy(name, type_args, effs, right)?;
         let own = owns(&c.fns[name]);
         let passed = self.args(c, &all, &own)?;
         self.emit(I::Call(func));
