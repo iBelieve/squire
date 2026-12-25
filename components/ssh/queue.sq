@@ -1,0 +1,71 @@
+// Bytes that wait for something, the first to come the first to go.
+
+/// Of `data`, the first `done` bytes are gone.
+pub class Queue {
+    var data: Bytes,
+    var done: Int,
+    invariant 0 <= done && done <= data.len()
+}
+
+pub fn Queue.new() -> Queue { Queue { data: bytes(0), done: 0 } }
+
+pub fn Queue.len(self) -> Int
+    ensures result >= 0
+{
+    self.data.len() - self.done
+}
+
+/// Add `part` at its end.
+pub fn Queue.add(self, part: Bytes) {
+    // Now and then, so that no byte moves more often than about once.
+    if self.done > self.data.len() / 2 {
+        let rest = self.data[self.done..self.data.len()]
+        self.done = 0
+        self.data = bytes(rest)
+    }
+    self.data.push_bytes(part)
+}
+
+/// The next `count` bytes, which stay.
+pub fn Queue.peek(self, count: Int) -> Bytes
+    requires count >= 0 && count <= self.len()
+    ensures result.len() == count
+{
+    self.data[self.done..self.done + count]
+}
+
+/// Take out the next `count` bytes, or as many as there are.
+pub fn Queue.take(self, count: Int) -> Bytes
+    requires count >= 0
+    ensures result.len() <= count
+{
+    let part = self.peek(min(count, self.len()))
+    self.done += part.len()
+    part
+}
+
+/// The next line without its end, out of it. None if none has ended yet.
+pub fn Queue.line(self) -> Option<Bytes> {
+    let end = (self.done..self.data.len()).iter().find(fn(i) { self.data[i] == '\n' })?
+    let line = self.take(end - self.done)
+    let _ = self.take(1)
+    if line.len() > 0 && line[line.len() - 1] == '\r' { Some(line[0..line.len() - 1]) } else { Some(line) }
+}
+
+test "what comes first goes first" {
+    let queue = Queue()
+    queue.add(bytes("abc"))
+    assert_eq(queue.take(2), bytes("ab"))
+    queue.add(bytes("def"))
+    assert_eq((queue.len(), queue.peek(2)), (4, bytes("cd")))
+    assert_eq(queue.take(9), bytes("cdef"))
+    assert_eq(queue.len(), 0)
+}
+
+test "lines" {
+    let queue = Queue()
+    queue.add(bytes("a\r\n\nb"))
+    assert_eq([queue.line(), queue.line(), queue.line()], [Some(bytes("a")), Some(bytes(0)), None])
+    queue.add(bytes("c\n"))
+    assert_eq(queue.line(), Some(bytes("bc")))
+}

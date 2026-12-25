@@ -1,0 +1,167 @@
+// Tests of channels.sq.
+
+/// Those with channel 0, which the client calls 7.
+fn opened() -> Result<Channels, Str> {
+    let channels = Channels()
+    open_one(channels, window: 1000)?
+    assert_eq(channels.next(), Some(message(OPEN_CONFIRMATION, number(7) + number(0) + number(MAX_INPUT) + number(MAX_DATA))))
+    Ok(channels)
+}
+
+fn open_one(channels: Channels, window: Int, most: Int = 10) -> Result<Nil, Str>
+    requires window >= 0 && window < 1 << 32 && most >= 0 && most < 1 << 32
+{
+    channels.take_in(message(OPEN, text("session") + number(7) + number(window) + number(most)))
+}
+
+/// Ask channel 0 for something: the answer.
+fn ask(channels: Channels, name: Str, more: Bytes) -> Result<Option<Bytes>, Str> {
+    channels.take_in(message(REQUEST, number(0) + text(name) + bool(true) + more))?
+    Ok(channels.next())
+}
+
+fn success() -> Option<Bytes> { Some(message(SUCCESS, number(7))) }
+fn failure() -> Option<Bytes> { Some(message(FAILURE, number(7))) }
+
+/// Data for channel 0.
+fn send(channels: Channels, part: Bytes) -> Result<Nil, Str> { channels.take_in(message(DATA, number(0) + data(part))) }
+
+test "what a channel can run" {
+    let script = opened()?
+    assert_eq(ask(script, name: "env", more: text("LANG") + text("C"))?, failure())
+    assert_eq(ask(script, name: "subsystem", more: text("other"))?, failure())
+    assert_eq(ask(script, name: "shell", more: bytes(0))?, success())
+    // It runs one thing.
+    assert_eq(ask(script, name: "exec", more: text("ls"))?, failure())
+    assert_eq(script.take_requests(), [(0, .Script)])
+    assert_eq(script.take_requests(), [])
+
+    let files = opened()?
+    // This wants no answer.
+    files.take_in(message(REQUEST, number(0) + text("subsystem") + bool(false) + text("sftp")))?
+    assert_eq((files.next(), files.take_requests()), (None, [(0, .Files)]))
+
+    let terminal = opened()?
+    assert_eq(ask(terminal, name: "pty-req", more: text("xterm"))?, success())
+    assert_eq(ask(terminal, name: "shell", more: bytes(0))?, success())
+    assert_eq(terminal.take_requests(), [(0, .Terminal)])
+}
+
+test "input counts against the room for it" {
+    let channels = opened()?
+    let _ = ask(channels, name: "shell", more: bytes(0))?
+    assert(!channels.has_input(0), "nothing came")
+    send(channels, bytes("ab"))?
+    send(channels, bytes("c"))?
+    channels.take_in(message(EXTENDED_DATA, number(0) + number(1) + text("errors")))?
+    assert(channels.has_input(0), "something came")
+    assert_eq(channels.take_input(0), bytes("abc"))
+    assert_eq(channels.next(), None)
+    // The client hears of the room once there is enough.
+    send(channels, bytes(WORTH - 1))?
+    assert_eq(channels.take_input(0).len(), WORTH - 1)
+    assert_eq(channels.next(), Some(message(WINDOW_ADJUST, number(7) + number(WORTH + 8))))
+    let half = bytes(MAX_INPUT / 2)
+    send(channels, half)?
+    send(channels, half)?
+    assert_eq(send(channels, bytes(1)), Err("more data than the server has room for"))
+}
+
+test "a command's input counts, but goes nowhere" {
+    let channels = opened()?
+    let _ = ask(channels, name: "exec", more: text("ls"))?
+    send(channels, bytes(WORTH))?
+    assert(!channels.has_input(0), "it has no input")
+    assert_eq(channels.next(), Some(message(WINDOW_ADJUST, number(7) + number(WORTH))))
+}
+
+test "a channel shows as much as the client takes, and then how it ended" {
+    let channels = Channels()
+    open_one(channels, window: 15)?
+    let _ = channels.next()
+    let _ = ask(channels, name: "exec", more: text("ls"))?
+    channels.show(0, bytes("0123456789abcdefgh"))
+    channels.finish(number: 0, status: 1)
+    assert_eq(channels.unshown(0), 18)
+    assert_eq(channels.next(), Some(message(DATA, number(7) + text("0123456789"))))
+    assert_eq(channels.next(), Some(message(DATA, number(7) + text("abcde"))))
+    assert_eq((channels.next(), channels.has_next()), (None, false))
+    channels.take_in(message(WINDOW_ADJUST, number(0) + number(0xffff_ffff)))?
+    assert(channels.has_next(), "it can go on")
+    assert_eq(channels.next(), Some(message(DATA, number(7) + text("fgh"))))
+    let status = message(REQUEST, number(7) + text("exit-status") + bool(false) + number(1))
+    assert_eq([channels.next(), channels.next(), channels.next(), channels.next()], [Some(status), Some(message(EOF, number(7))), Some(message(CLOSE, number(7))), None])
+    // What the client sent before it knew is nothing now.
+    send(channels, bytes("late"))?
+    channels.take_in(message(CLOSE, number(0)))?
+    assert_eq(send(channels, bytes("x")), Err("a message for channel 0, which is not open"))
+}
+
+test "a client that ends its input, and closes the channel" {
+    let channels = opened()?
+    let _ = ask(channels, name: "shell", more: bytes(0))?
+    send(channels, bytes("last"))?
+    channels.take_in(message(EOF, number(0)))?
+    assert(channels.has_input(0) && !channels.is_closed(0), "it takes answers")
+    assert_eq([channels.take_input(0), channels.take_input(0)], [bytes("last"), bytes(0)])
+    assert(channels.has_input(0), "it is over")
+    channels.show(0, bytes("x"))
+    channels.take_in(message(CLOSE, number(0)))?
+    channels.show(0, bytes("y"))
+    assert(channels.is_closed(0), "it is closed")
+    assert_eq((channels.unshown(0), channels.next()), (0, None))
+    channels.finish(number: 0, status: 0)
+    while channels.next() is Some(_) {}
+    // Now it is gone.
+    assert(channels.is_closed(0) && channels.has_input(0), "it is gone")
+    assert_eq((channels.unshown(0), channels.take_input(0)), (0, bytes(0)))
+    channels.show(0, bytes("z"))
+    channels.finish(number: 0, status: 0)
+    assert_eq(channels.all.len(), 0)
+}
+
+test "a channel that ran nothing is closed" {
+    let channels = opened()?
+    channels.take_in(message(CLOSE, number(0)))?
+    while channels.next() is Some(_) {}
+    assert_eq(channels.all.len(), 0)
+}
+
+test "what cannot be opened" {
+    let channels = Channels()
+    let forward = text("direct-tcpip") + number(7) + number(1000) + number(1000)
+    channels.take_in(message(OPEN, forward))?
+    assert_eq(channels.next(), Some(message(OPEN_FAILURE, number(7) + number(3) + text("there are only sessions") + text(""))))
+    open_one(channels, window: 0, most: 0)?
+    assert_eq(channels.next(), Some(message(OPEN_FAILURE, number(7) + number(2) + text("it takes no data") + text(""))))
+    for _ in 0..MAX_CHANNELS { open_one(channels, window: 0)? }
+    let _ = (0..MAX_CHANNELS).iter().map(fn(_i) { channels.next() }).to_list()
+    open_one(channels, window: 0)?
+    assert_eq(channels.next(), Some(message(OPEN_FAILURE, number(7) + number(4) + text("there are 10 already") + text(""))))
+}
+
+test "messages about no channel" {
+    let channels = opened()?
+    channels.take_in(message(GLOBAL_REQUEST, text("keepalive@openssh.com") + bool(true)))?
+    channels.take_in(message(GLOBAL_REQUEST, text("hostkeys-prove") + bool(false)))?
+    assert_eq([channels.next(), channels.next()], [Some(message(REQUEST_FAILURE, bytes(0))), None])
+    assert_eq(channels.take_in(message(SUCCESS, number(0))), Err("a message of kind 99, which has no place there"))
+}
+
+test "messages that end too soon" {
+    let all = [
+        message(GLOBAL_REQUEST, text("x") + bool(false)),
+        message(OPEN, text("session") + number(7) + number(1) + number(1)),
+        message(WINDOW_ADJUST, number(0) + number(1)),
+        message(DATA, number(0) + text("x")),
+        message(EXTENDED_DATA, number(0) + number(1) + text("x")),
+        message(REQUEST, number(0) + text("exec") + bool(false) + text("ls")),
+        message(REQUEST, number(0) + text("subsystem") + bool(false) + text("sftp")),
+    ]
+    for one in all {
+        for size in 1..one.len() {
+            assert_eq(opened()?.take_in(one[0..size]), Err("a message is too short"))
+        }
+        opened()?.take_in(one)?
+    }
+}

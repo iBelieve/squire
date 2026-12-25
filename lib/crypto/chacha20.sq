@@ -1,9 +1,10 @@
-// ChaCha20 and Poly1305, and the two together, from RFC 8439.
+// ChaCha20 and Poly1305, and the two together, from RFC 8439. OpenSSH has
+// another way to do that: openssh.sq.
 use @/poly1305/Poly1305
 use @/sealed/{NONCE, TAG, is_same, padded, parts}
 
 /// How many bytes a key has.
-const KEY = 32
+pub const KEY = 32
 
 /// How many bytes one block of the cipher's stream has.
 const BLOCK = 64
@@ -62,7 +63,7 @@ fn ChaCha20Poly1305.tag(self, nonce: Bytes, extra: Bytes, encrypted: Bytes) -> S
 
 /// `data`, mixed with the cipher's stream from block `first` on. The same again
 /// undoes it.
-fn mixed(key: Secret<Bytes>, nonce: Bytes, first: Int, data: Secret<Bytes>) -> Secret<Bytes>
+pub fn mixed(key: Secret<Bytes>, nonce: Bytes, first: Int, data: Secret<Bytes>) -> Secret<Bytes>
     requires key.len() == KEY && nonce.len() == NONCE && first >= 0
     ensures result.len() == data.len()
 {
