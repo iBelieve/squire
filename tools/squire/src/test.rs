@@ -652,7 +652,11 @@ mod tests {
         };
         let shown = |only: Option<&str>| {
             let mut lines = Vec::new();
-            let totals = test_files(std::slice::from_ref(&file), &options, only, |line| {
+            let which = Tests {
+                only: only.map(str::to_string),
+                ..Tests::default()
+            };
+            let totals = test_files(std::slice::from_ref(&file), &options, &which, |line| {
                 lines.push(line)
             })
             .unwrap();
