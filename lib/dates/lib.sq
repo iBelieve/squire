@@ -1,18 +1,18 @@
-// Dates and times, as people write them.
+// Dates and times, as people write them, from the days or seconds since 1970,
+// as the clock counts them.
 
-/// The date and time, in UTC, `seconds` after the start of 1970:
-/// `2027-01-15 08:00`.
-pub fn date_and_time(seconds: Int) -> Str {
-    let minutes = seconds / 60
-    let (year, month, day) = date(minutes / (24 * 60))
-    let two = fn(number: Int) { str(number).pad_start(2, fill: '0') }
-    "{year}-{two(month)}-{two(day)} {two(minutes / 60 % 24)}:{two(minutes % 60)}"
-}
+/// How many seconds a day has.
+pub const DAY = 24 * 60 * 60
+
+/// The calendar repeats after this many days: 400 years.
+const CYCLE = 400 * 365 + 97
 
 /// The year, month and day that is `days` after 1970-01-01.
-fn date(days: Int) -> (Int, Int, Int) {
-    var year = 1970
-    var left = days
+pub fn date(days: Int) -> (Int, Int, Int)
+    requires days >= 0
+{
+    var year = 1970 + days / CYCLE * 400
+    var left = days % CYCLE
     while left >= days_of(year) {
         left -= days_of(year)
         year += 1
@@ -53,6 +53,51 @@ fn months_of(year: Int) -> List<Int> {
 fn days_of(year: Int) -> Int {
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
     if leap { 366 } else { 365 }
+}
+
+/// The date and time, in UTC, `seconds` after the start of 1970:
+/// `2027-01-15 08:00`.
+pub fn date_and_time(seconds: Int) -> Str
+    requires seconds >= 0
+{
+    let (year, month, day) = date(seconds / DAY)
+    "{year}-{two(month)}-{two(day)} {time(seconds)}"
+}
+
+/// The time of day, `08:00`, `seconds` after the start of a day.
+pub fn time(seconds: Int) -> Str
+    requires seconds >= 0
+{
+    let minutes = seconds % DAY / 60
+    "{two(minutes / 60)}:{two(minutes % 60)}"
+}
+
+/// `number` with two digits.
+fn two(number: Int) -> Str {
+    str(number).pad_start(2, fill: '0')
+}
+
+test "days have dates" {
+    let dates = [
+        (0, (1970, 1, 1)),
+        (11_015, (2000, 2, 28)),
+        (11_016, (2000, 2, 29)),
+        (11_017, (2000, 3, 1)),
+        (20_818, (2026, 12, 31)),
+        (20_819, (2027, 1, 1)),
+        (47_540, (2100, 2, 28)),
+        (47_541, (2100, 3, 1)),
+        // 400 years later the calendar is the same.
+        (CYCLE - 1, (2369, 12, 31)),
+        (CYCLE, (2370, 1, 1)),
+    ]
+    for (days, day) in dates {
+        assert_eq(date(days), day)
+    }
+}
+
+test "times of day" {
+    assert_eq([time(0), time(DAY - 1), time(DAY + 8 * 3600 + 59)], ["00:00", "23:59", "08:00"])
 }
 
 test "dates and times" {

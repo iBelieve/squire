@@ -1,0 +1,33 @@
+// The memory that open files take, of all clients together.
+use @/messages/{Failure, failed}
+
+/// The most bytes of open files to keep. A component can have 32 MiB of live
+/// objects, and a Bytes that grows takes up to twice its length.
+const MAX_HELD = 12 * 1024 * 1024
+
+class Room { var held: Int, invariant 0 <= held && held <= MAX_HELD }
+
+let room = Room { held: 0 }
+
+/// The part of it that one file has, until this is dropped.
+pub resource Hold { var count: Int }
+
+pub fn Hold.new() -> Hold {
+    Hold { count: 0 }
+}
+
+/// Have `count` bytes from now on.
+pub fn Hold.set(self, count: Int) -> Result<Nil, Failure>
+    requires count >= 0
+{
+    if count - self.count > MAX_HELD - room.held {
+        return failed("too many files are being copied: try again later")
+    }
+    room.held += count - self.count
+    self.count = count
+    Ok(nil)
+}
+
+fn Hold.drop(self) {
+    room.held -= self.count
+}

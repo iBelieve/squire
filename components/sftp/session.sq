@@ -1,0 +1,332 @@
+// A client's session: what it has open, and what each request does.
+//
+// Clients see the store's files with what they did not save yet, and when
+// they last changed. A file with changes that are not saved has no date: it
+// gets one from the store.
+use squire:clock/WallClock
+use @/files/{contents, items, make_folder, remove, rename, stored}
+use @/item/Item
+use @/large_file/LargeFile
+use @/messages/{
+    Failure, Fields, Flags, INIT, Request, attributes, data, failed, handle, names, no_file,
+    no_handle, status, version, whole_path,
+}
+use @/open_file/{MAX_KEPT, OpenFile, no_part}
+use @/path/Path
+use @/room/Hold
+
+/// The most bytes of a file to answer with at a time: what OpenSSH's server
+/// gives. A client that gets fewer than it asked for asks for the rest,
+/// which is out of order if it has asked for more meanwhile.
+const MAX_READ = 255 * 1024
+
+/// The most files and folders a client can have open.
+const MAX_OPEN = 16
+
+/// The entries of a folder to answer with at a time.
+const MAX_ITEMS = 100
+
+/// A folder that is open to be listed.
+class Listing {
+    modified: Option<Int>,
+    items: List<Item>,
+    /// How many were answered with.
+    var given: Int,
+}
+
+/// What can be open.
+enum Handle {
+    File(OpenFile),
+    Large(LargeFile),
+    Folder(Listing),
+}
+
+pub resource Session {
+    /// By number. That of what was closed is free again.
+    var handles: List<Option<Handle>>,
+}
+
+pub fn Session.new() -> Session {
+    Session { handles: [] }
+}
+
+/// The answer to `message`. After an error the session is over.
+pub fn Session.answer(self, message: Bytes) -> Result<Bytes, Str>
+    requires message.len() > 0
+{
+    if message[0] == INIT {
+        return Ok(version())
+    }
+    let fields = Fields(message)
+    let id = fields.u32().map_err(fn(failure) { failure.why })?
+    Ok(match await self.serve(id, message[0], fields) {
+        Ok(answer) => answer,
+        Err(failure) => status(id, failure.status, failure.why),
+    })
+}
+
+fn Session.serve(self, id: U32, kind: U8, fields: Fields) -> Result<Bytes, Failure> {
+    match Request.read(kind, fields)? {
+        .Open { path, flags } => return Ok(handle(id, self.add(await self.open(path, flags)?))),
+        .OpenFolder(path) => return Ok(handle(id, self.add(self.open_folder(path)?))),
+        .Read { number, offset, length } => return Ok(data(id, await self.read(number, offset, length: min(length, MAX_READ))?)),
+        .ReadFolder(number) => return Ok(names(id, self.next_items(number)?, int(WallClock.now()))),
+        .Look(path) => {
+            let item = self.item(path)?
+            return Ok(attributes(id, size: item.size, modified: item.modified))
+        }
+        .LookAt(number) => {
+            let (size, modified) = self.at(number)?.look()
+            return Ok(attributes(id, size: size, modified: modified))
+        }
+        .WholePath(path) => return Ok(whole_path(id, path)),
+        .Close(number) => await self.close(number)?,
+        .Write { number, offset, data } => await self.file_at(number)?.write(offset, data)?,
+        .Change { path, size } => self.change(path, size)?,
+        .ChangeOpen { number, size } => self.resize(number, size)?,
+        .Remove(path) => self.remove(path, is_folder: false)?,
+        .RemoveFolder(path) => self.remove(path, is_folder: true)?,
+        .MakeFolder(path) => {
+            in_zone(path)?
+            make_folder(path)?
+        }
+        .Rename { from, to } => self.rename(from, to)?,
+    }
+    Ok(status(id, .Done, ""))
+}
+
+/// Fail unless `path` is in a zone, and so not one itself.
+fn in_zone(path: Path) -> Result<Nil, Failure> {
+    if path.is_in_zone() { Ok(nil) } else { failed("only what is in /user and /system can change") }
+}
+
+/// Fail unless what is at `path` is a folder if it should be one, and else
+/// a file.
+fn Session.check_kind(self, path: Path, is_folder: Bool) -> Result<Nil, Failure> {
+    if self.item(path)?.is_folder() == is_folder {
+        return Ok(nil)
+    }
+    failed(if is_folder { "this is a file" } else { "this is a folder" })
+}
+
+/// Fail if the client has as much open as it can.
+fn Session.check_count(self) -> Result<Nil, Failure> {
+    let count = self.handles.iter().filter(fn(handle) { !(handle is None) }).count()
+    if count >= MAX_OPEN { failed("too many open files") } else { Ok(nil) }
+}
+
+/// Hold `handle`: its number.
+fn Session.add(self, own handle: Handle) -> Int {
+    var number = 0
+    while number < self.handles.len() && !(self.handles[number] is None) {
+        number += 1
+    }
+    if number == self.handles.len() {
+        self.handles.push(Some(handle))
+    } else {
+        self.handles[number] = Some(handle)
+    }
+    number
+}
+
+/// What is open as `number`.
+fn Session.at(self, number: Int) -> lent Result<Handle, Failure> {
+    if number >= self.handles.len() { return no_handle() }
+    match self.handles[number] {
+        Some(handle) => Ok(handle),
+        None => no_handle(),
+    }
+}
+
+/// The file that is open as `number`, to be changed.
+fn Session.file_at(self, number: Int) -> lent Result<OpenFile, Failure> {
+    match self.at(number)? {
+        .File(file) => Ok(file),
+        _ => failed("it was not opened to be written"),
+    }
+}
+
+fn Session.open_folder(self, path: Path) -> Result<Handle, Failure> {
+    self.check_count()?
+    self.check_kind(path, is_folder: true)?
+    Ok(.Folder(Listing { modified: self.item(path)?.modified, items: items(path)?, given: 0 }))
+}
+
+fn Session.open(self, path: Path, flags: Flags) -> Result<Handle, Failure> {
+    self.check_count()?
+    if path.is_folder {
+        self.check_kind(path, is_folder: true)?
+    }
+    let there = self.to_open(path, flags)?
+    let modified = there.and_then(fn(item) { item.modified })
+    let size = match there {
+        Some(Item { size: Some(size), .. }) if !(flags.writes && flags.truncates) => size,
+        _ => return Ok(.File(OpenFile(path, flags, bytes(0), Hold(), 0, modified, is_new: true))),
+    }
+    let hold = Hold()
+    if let Some(file) = self.unsaved(path) {
+        if !file.is_all_here() { return failed("it is still being copied") }
+        hold.set(size)?
+        return Ok(.File(OpenFile(path, flags, bytes(file.data), hold, 0, modified, is_new: false)))
+    }
+    if size <= MAX_KEPT {
+        // Before the store sends it.
+        hold.set(size)?
+        return Ok(.File(OpenFile(path, flags, await whole(path, size)?, hold, 0, modified, is_new: false)))
+    }
+    if !flags.writes {
+        return Ok(.Large(LargeFile(size, modified, await contents(path)?)))
+    }
+    // `scp` replaces a file without saying so here.
+    if flags.reads || flags.appends { no_part() } else { Ok(.File(OpenFile(path, flags, bytes(0), hold, size, modified, is_new: false))) }
+}
+
+/// What is at `path` to be opened with `flags`: None for a new file.
+fn Session.to_open(self, path: Path, flags: Flags) -> Result<Option<Item>, Failure> {
+    match self.item(path) {
+        Ok(item) => {
+            if item.is_folder() { return failed("this is a folder") }
+            if flags.is_new { return failed("the file is there already") }
+            Ok(Some(item))
+        }
+        Err(Failure { status: .NoFile, .. }) if flags.writes && flags.creates => {
+            // Now, rather than when all of it came.
+            if !self.item(path.folder())?.is_folder() { return no_file() }
+            in_zone(path)?
+            Ok(None)
+        }
+        Err(failure) => Err(failure),
+    }
+}
+
+/// All of the file at `path`, which has `size` bytes.
+fn whole(path: Path, size: Int) -> Result<Bytes, Failure> {
+    let file = LargeFile(size, None, await contents(path)?)
+    let all = await file.read(offset: 0, length: size)?
+    // That nothing follows.
+    let _ = await file.read(offset: size, length: 0)?
+    Ok(all)
+}
+
+fn Session.read(self, number: Int, offset: Int, length: Int) -> Result<Bytes, Failure>
+    requires length >= 0
+{
+    let part = match self.at(number)? {
+        .File(file) => file.read(offset, length)?,
+        .Large(file) => await file.read(offset, length)?,
+        .Folder(_) => return failed("this is a folder"),
+    }
+    if part.len() == 0 { Err(Failure { status: .End, why: "End of file" }) } else { Ok(part) }
+}
+
+fn Session.resize(self, number: Int, size: Option<Int>) -> Result<Nil, Failure> {
+    let _ = self.at(number)?
+    if let Some(end) = size { self.file_at(number)?.resize(end) } else { Ok(nil) }
+}
+
+/// The size of what is open, None for a folder, and when it last changed.
+fn Handle.look(self) -> (Option<Int>, Option<Int>) {
+    match self {
+        .File(file) => (Some(file.size()), file.last_changed()),
+        .Large(file) => (Some(file.size), file.modified),
+        .Folder(listing) => (None, listing.modified),
+    }
+}
+
+/// The next entries of the folder that is open as `number`.
+fn Session.next_items(self, number: Int) -> Result<List<Item>, Failure> {
+    match self.at(number)? {
+        .Folder(listing) => {
+            let next = listing.items[listing.given..min(listing.given + MAX_ITEMS, listing.items.len())]
+            if next.len() == 0 {
+                return Err(Failure { status: .End, why: "End of folder" })
+            }
+            listing.given += next.len()
+            Ok(next)
+        }
+        _ => failed("this is a file"),
+    }
+}
+
+fn Session.close(self, number: Int) -> Result<Nil, Failure> {
+    let _ = self.at(number)?
+    match take(self.handles[number]) {
+        Some(.File(file)) => await file.save(),
+        _ => Ok(nil),
+    }
+}
+
+/// Change the attributes of what is at `path`. Squire's files have no owners,
+/// permissions or times to set.
+fn Session.change(self, path: Path, size: Option<Int>) -> Result<Nil, Failure> {
+    let _ = self.item(path)?
+    if size is None { Ok(nil) } else { failed("open the file to change its size") }
+}
+
+fn Session.remove(self, path: Path, is_folder: Bool) -> Result<Nil, Failure> {
+    self.check_kind(path, is_folder)?
+    in_zone(path)?
+    if stored(path) is Ok(_) {
+        remove(path)?
+    }
+    self.move_files(path, None)
+    Ok(nil)
+}
+
+/// Move `from` to `to`.
+fn Session.rename(self, from: Path, to: Path) -> Result<Nil, Failure> {
+    in_zone(from)?
+    in_zone(to)?
+    if to.is_folder && !self.item(from)?.is_folder() {
+        return no_file()
+    }
+    if !(self.unsaved(to) is None) {
+        return failed("the file is there already")
+    }
+    for handle in self.handles {
+        if let Some(.File(file)) = handle {
+            let is_moved = file.path.and_then(fn(path) { path.moved(from, to) }) is Some(_)
+            if is_moved && file.is_under_way() {
+                return failed("it is still being copied")
+            }
+        }
+    }
+    match stored(from) {
+        Ok(_) => rename(from, to)?,
+        // One that is not saved yet only has to be saved elsewhere.
+        Err(failure) => {
+            if self.unsaved(from) is None { return Err(failure) }
+            if stored(to) is Ok(_) { return failed("the file is there already") }
+            if !self.item(to.folder())?.is_folder() { return no_file() }
+        }
+    }
+    self.move_files(from, Some(to))
+    Ok(nil)
+}
+
+/// Save the open files at `from`, or in it, at `to` instead, or not at all.
+fn Session.move_files(self, from: Path, to: Option<Path>) {
+    for handle in self.handles {
+        // To itself, if it only has to be found.
+        if let Some(.File(file)) = handle and let Some(path) = file.path and
+            let Some(moved) = path.moved(from, to: to.unwrap_or(from)) {
+            file.path = to.map(fn(_) { moved })
+        }
+    }
+}
+
+/// The open file at `path`, if it has changes to save.
+fn Session.unsaved(self, path: Path) -> lent Option<OpenFile> {
+    for handle in self.handles {
+        if let Some(.File(file)) = handle and file.is_unsaved_at(path) { return Some(file) }
+    }
+    None
+}
+
+/// What is at `path`, as the client sees it: with what it did not save yet.
+fn Session.item(self, path: Path) -> Result<Item, Failure> {
+    match self.unsaved(path) {
+        Some(file) => Ok(Item { name: path.name(), size: Some(file.size()), modified: file.last_changed() }),
+        None => stored(path),
+    }
+}
