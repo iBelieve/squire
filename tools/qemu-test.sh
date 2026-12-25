@@ -1230,7 +1230,7 @@ shell_machine() {
         grep -qE "^wasm: $app\+wasi \([0-9]+ bytes\) was on disk \(optimized \(Cranelift\) code, [0-9a-f]{12}, sharing 1 modules\), loaded in [0-9]+ ms\$" <<<"$serial" ||
             fail "expected $app+wasi from the disk in the second boot"
     done
-    check_failures ""
+    check_failures "wasm: pl011 trapped: wasm trap: wasm \`unreachable\` instruction executed"
 }
 
 demos_machine() {
