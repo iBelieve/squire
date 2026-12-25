@@ -254,6 +254,7 @@ pub fn Checker.changeable_place(self, f: Str, place: Expr) -> Result<Ty, Str> {
             // take and replace give back what was there: a read too.
             Some(.Var) => {
                 self.note_read(name)
+                self.changes_own(name)?
                 self.note_change(name)
                 self.variable_place(name)?
             }

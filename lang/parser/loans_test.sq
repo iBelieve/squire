@@ -114,7 +114,7 @@ test "what is lent keeps its owner" {
         [SHELF, ("fn ad(s: S) {{ let xs = [s.at(0)] }}", "1:24: what .at(...) gives is lent, so it cannot be kept or given away: use it here, or name it with let")],
         [SHELF, ("fn ae(s: S) {{ let t = (s.at(0), 1) }}", "1:23: what .at(...) gives is lent, so it cannot be kept or given away: use it here, or name it with let")],
         [SHELF, ("fn af(s: S) -> Int {{ let h = s.at(0); let k = h; k.n }}", "1:39: h is lent from s, so it cannot be kept or given away")],
-        [SHELF, ("fn z(s: S) -> fn() -> Int {{ let h = s.at(0); fn() {{ h.n }} }}", "1:53: a function cannot capture the resource h: pass it in as a parameter")],
+        [SHELF, ("fn z(s: S) -> fn() -> Int {{ let h = s.at(0); fn() {{ h.n }} }}", "1:53: a function cannot capture the resource h, as it could run later: pass it in as a parameter, or write the function right in the call that runs it, if that is within, first_of, at_once, finish, until or a Lock's hold")],
     ])
 }
 

@@ -1,0 +1,115 @@
+// What a function uses of the resources around it.
+//
+// A function value can be kept, and run after the code that it was written in is done, and its
+// resources with it. So it cannot use those, but for one written right in a call that runs it
+// before it returns: that of a function in `RUNS_WORK`, or of `at_once`.
+//
+// ```text
+// fn first_line(connection: Connection) -> Option<Str> {
+//     await within(SECOND, fn() { await connection.read_line() })
+// }
+// ```
+//
+// To such a function they are lent, as to a call: it can use them, but not move them, or change
+// the variables that they are in. Until the call returns, so are they to the code around it.
+use @/checker/Checker
+use @/loans/LentPlace
+use @/own/UnsureUse
+use @/places/Place
+use @/scope/Local
+use @/tree/{Expr, Function}
+
+/// The prelude's functions that run what they are passed, and are done with it as they return. They
+/// also wait for what they stop.
+let RUNS_WORK = ["finish", "first_of", "until", "within", "Lock.hold"]
+
+/// Whether `f`, which is being defined, is one of those. (A program can have its own `within`.)
+pub fn Checker.runs_work(self, f: Str) -> Bool { self.in_prelude && RUNS_WORK.contains(f) }
+
+/// A function that can use the resources around it.
+pub class Borrower {
+    /// How many places were lent before the call that runs it.
+    before: Int,
+    /// The variables with those that it uses.
+    var names: List<Str>,
+}
+
+/// The functions written in the arguments of a call: `fn() { ... }`, or some in a list.
+fn functions_in(args: List<Expr>) -> List<Function> {
+    var found: List<Function> = []
+    for arg in args {
+        match arg.kind {
+            .Fn(def) => found.push(def),
+            .List(items) => { found = found + functions_in(items) }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// A call that runs what it is passed is being checked: note the functions written in its `args`.
+pub fn Checker.note_borrowers(self, args: List<Expr>) {
+    let before = self.lent_now()
+    for def in functions_in(args) {
+        self.borrowers[def.at] = Borrower { before, names: [] }
+    }
+}
+
+/// `note_borrowers` for a call of the function `f`, if it is such a call.
+pub fn Checker.note_work(self, f: Str, args: List<Expr>) {
+    if self.local(f) is None and let Some(global) = self.known.globals.get(f) and global.runs_work {
+        self.note_borrowers(args)
+    }
+}
+
+/// `borrower` is checked: what it uses stays where it is until the call that runs it returns.
+pub fn Checker.lend_to_work(self, borrower: Borrower) {
+    for name in borrower.names {
+        if let Some((_, local)) = self.local(name) {
+            self.lent_places.push(LentPlace { place: Place { root: name, fields: [] }, ty: local.ty, to: "a function in this call", hold: .Stay })
+        }
+    }
+}
+
+/// The function being checked uses `name`, a variable of the code around it (in the scope at
+/// `depth`) that is or holds a resource.
+pub fn Checker.borrows(self, name: Str, depth: Int, local: Local) -> Result<Nil, Str> {
+    for f in self.functions {
+        if depth < f.base {
+            let Some(borrower) = f.borrower else {
+                return Err("a function cannot capture the resource {name}, as it could run later: pass it in as a parameter, or write the function right in the call that runs it, if that is within, first_of, at_once, finish, until or a Lock's hold")
+            }
+            if !borrower.names.contains(name) {
+                borrower.names.push(name)
+            }
+        }
+    }
+    // Whether it goes in a box is up to its type, which is not known here.
+    if local.kind == .Var && !self.is_own_resource(self.unknowns.resolve_deep(local.ty)) {
+        return Err("{name} is a var of a type that can be any, so a function can only use it if that is no resource: name it with let")
+    }
+    Ok(nil)
+}
+
+/// Fail once it turns out that `name`, which the function being checked uses, is a resource of the
+/// code around it: its type is not known yet.
+pub fn Checker.may_borrow(self, name: Str, local: Local) {
+    if self.may_be_resource(local.ty) {
+        self.unsure_uses.push(UnsureUse { ty: local.ty, at: self.at, problem: "cannot tell yet whether {name} is a resource, which a function would use of the code around it: add a type" })
+    }
+}
+
+/// Whether the local `name` is a resource, or holds some, of the code around the function being checked.
+pub fn Checker.is_borrowed(self, name: Str) -> Bool {
+    match self.local(name) { Some((depth, local)) => depth < self.function_base() && self.is_affine(local.ty), None => false }
+}
+
+/// Fail if the function being checked cannot change the variable `name`, as it is only lent the
+/// resources in it.
+pub fn Checker.changes_own(self, name: Str) -> Result<Nil, Str> {
+    if self.is_borrowed(name) { Err(borrowed_change(name)) } else { Ok(nil) }
+}
+
+pub fn borrowed_change(name: Str) -> Str { "{name} belongs to the code around this function, which can use the resources in it, but not change what it holds" }
+
+pub fn borrowed_move(name: Str) -> Str { "{name} belongs to the code around this function, which can use it, but not keep it or give it away" }

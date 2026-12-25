@@ -78,8 +78,9 @@ fn Checker.not_moved(self, name: Str, depth: Int, local: Local) -> Result<Nil, S
 /// The function being checked uses `name`, a variable from around it.
 fn Checker.captures(self, name: Str, depth: Int, local: Local) -> Result<Nil, Str> {
     if self.is_affine(local.ty) {
-        return Err("a function cannot capture the resource {name}: pass it in as a parameter")
+        return self.borrows(name, depth, local)
     }
+    self.may_borrow(name, local)
     let ty = self.resolve(local.ty)
     if (ty is .Iter { .. }) {
         return Err("a function cannot capture the Iter {name}: use it where it is made")

@@ -6,9 +6,14 @@
 // closure and its maker see the same one. So does any name that a named local function
 // captures, and the function's own name: named functions are made when their block starts
 // (so they can call each other and themselves), before the block's names have their values.
+//
+// Resources stay out of boxes: a closure is only lent those (borrowing.sq), and nothing changes
+// them while it is.
+use @/checker/Checker
 use @/flow/LOOP_STREAM
 use @/notes/{FunctionNote, Note}
 use @/tree/{Expr, Function, Name, Pattern, Stmt}
+use @/types/Ty
 use @/walk/Node
 
 /// Where a name is defined.
@@ -37,15 +42,16 @@ record Local {
 }
 
 class Boxes {
+    checker: Checker,
     var scopes: List<List<Local>>,
     /// For each function around the code, whether it is a named local one.
     var named: List<Bool>,
 }
 
 /// Mark what lives in a box in `functions` (top-level ones) and in `code` (top-level
-/// statements).
-pub fn mark_boxes(functions: List<Function>, code: List<Stmt>) {
-    let boxes = Boxes { scopes: [], named: [] }
+/// statements), which `checker` checked.
+pub fn mark_boxes(checker: Checker, functions: List<Function>, code: List<Stmt>) {
+    let boxes = Boxes { checker, scopes: [], named: [] }
     for def in functions {
         boxes.function(def, is_named: false)
     }
@@ -67,12 +73,13 @@ fn Boxes.bind(self, name: Str, site: Site, changes: Bool) {
     }
 }
 
-/// A use of `name`: if it is a local of a function around this one, it is captured.
-fn Boxes.uses(self, name: Str) {
+/// A use of `name`, a `ty`: if it is a local of a function around this one, it is captured.
+fn Boxes.uses(self, name: Str, ty: Option<Ty>) {
     for scope in self.scopes.rev() {
         for local in scope.rev() {
             if local.name == name {
-                if local.level < self.named.len() && (local.changes || self.named.iter().skip(local.level).any(fn(is_named) { is_named })) {
+                let is_lent = match ty { Some(known) => self.checker.is_affine(known), None => false }
+                if !is_lent && local.level < self.named.len() && (local.changes || self.named.iter().skip(local.level).any(fn(is_named) { is_named })) {
                     local.site.box()
                 }
                 return nil
@@ -160,7 +167,7 @@ fn Boxes.nodes(self, nodes: List<Node>) {
 fn Boxes.expr(self, expr: Expr) {
     let kind = expr.runs()
     match kind {
-        .Var(name) | .Argument(name) => self.uses(name.means),
+        .Var(name) | .Argument(name) => self.uses(name.means, expr.note.ty),
         .Block(body) | .Body(body) => self.block(body),
         .Defer { body, cleanup } => {
             self.block(body)
