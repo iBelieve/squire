@@ -27,7 +27,8 @@
 //!   of its items, in order. If they are records, the value goes into the
 //!   field called `name`, which the record has to have, and braces hold the
 //!   others: `provide Files` is `provide { name: "Files" }`. A name after a
-//!   field needs no quotes.
+//!   field needs no quotes. `field: []` says that it has no items, as for a
+//!   list that has no default, or another one.
 //!
 //! A line ends the field, or a comma does: `{ restricted: true, per_app:
 //! true }`. A string holds no code, so `{` in one is written `{{`, as in
@@ -573,6 +574,11 @@ impl Reader<'_> {
                 (None, true) => {
                     let value = entry.value.as_ref().expect("a setting has a value");
                     values[i] = self.value(value, ty, field);
+                }
+                // `field: []`: no items.
+                (Some(_), true) if matches!(&entry.value, Some(At { node: Raw::List(none), .. }) if none.is_empty()) =>
+                {
+                    values[i].get_or_insert_with(|| At::new(entry.pos, Value::List(Vec::new())));
                 }
                 (Some(_), true) => {
                     self.error::<()>(

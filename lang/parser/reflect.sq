@@ -52,6 +52,7 @@ use @/known/Held
 use @/lexer/Pos
 use @/tree/{Arg, Arm, CaseName, Expr, ExprKind, FieldPattern, FieldValue, Name, Pattern, Stmt, StmtKind}
 use @/types/Ty
+use @/walk/{stmts, uses_name}
 
 /// What `match T.kind` tells apart.
 pub let KINDS = [
@@ -76,6 +77,8 @@ pub record CaseOf { name: CaseName, holds: Held }
 pub class Narrowed {
     case: Str,
     var bound: Map<Str, Str>,
+    /// The code inside the `if`: a name it uses is no name for a field.
+    body: List<Stmt>,
 }
 
 /// What a `comptime for` goes over.
@@ -390,7 +393,7 @@ fn Copier.field_of(self, at: Pos, base: Expr, f: Str, field: Reflected) -> ExprK
 /// `name`, or it with `_` after it until nothing is named that.
 fn Copier.unused_name(self, name: Str) -> Str {
     var tried = name
-    while self.is_local(tried) || self.narrowed.values().any(fn(n) { n.bound.values().any(fn(b) { b == tried }) }) {
+    while self.is_local(tried) || self.narrowed.values().any(fn(n) { n.bound.values().any(fn(b) { b == tried }) || uses_name(stmts(n.body), tried) }) {
         tried = "{tried}_"
     }
     tried
@@ -465,7 +468,7 @@ pub fn Copier.if_case(self, at: Pos, cond: Expr, then: List<Stmt>, otherwise: Op
     let .Method { base: Expr { kind: .Var(x), .. }, name: "is", args } = cond.kind else { return None }
     let (c, case) = self.case_asked(args)?
     let outside = self.narrowed.get(x.text)
-    let narrowed = Narrowed { case: c, bound: Map() }
+    let narrowed = Narrowed { case: c, bound: Map(), body: then }
     self.narrowed.insert(x.text, narrowed)
     let body = self.stmts(then)
     match outside {
@@ -488,7 +491,10 @@ pub fn Copier.if_case(self, at: Pos, cond: Expr, then: List<Stmt>, otherwise: Op
 /// in this copy.
 pub fn Copier.asserted(self, at: Pos, kind: StmtKind) -> StmtKind {
     let .Expr(Expr { kind: .Call { args, .. }, .. }) = kind else { return kind }
-    let (2, Some(Arg { value: condition, .. }), Some(Arg { value: message, .. })) = (args.len(), args.first(), args.get(1)) else { return kind }
+    let (2, Some(Arg { name: None, value: condition }), Some(Arg { name: None, value: message })) = (args.len(), args.first(), args.get(1)) else {
+        let _ = self.fail(at, "comptime assert takes a condition and a message: comptime assert(x > 0, \"x is positive\")")
+        return .Expr(Expr.of(at, .Nil))
+    }
     let copied = self.expr(condition)
     let holds = self.checker.fixed_of(copied, values: self.values, depth: 0, is_local: fn(n) { self.is_local(n) })
     match holds {
@@ -527,6 +533,26 @@ fn Copier.message(self, message: Expr) -> Str {
     }
 }
 
+/// The condition of an `if`: whether it holds, if that is known in this copy, or else
+/// its copy. Of `a && b` and `a || b`, `b` is copied only if `a` does not decide it,
+/// so in `f.has_default && f.default > 0`, `f.default` is asked only of a default.
+fn Copier.condition(self, cond: Expr) -> (Option<Bool>, Expr) {
+    if let .Binary { op: .And | .Or, left, right } = cond.kind and self.reflects(left) {
+        let and = cond.kind is .Binary { op: .And, .. }
+        let (decided, left_copy) = self.condition(left)
+        return match decided {
+            Some(holds) if holds != and => (Some(holds), left_copy),
+            Some(_) => self.condition(right),
+            None => (None, Expr.of(cond.at, .Binary { op: if and { .And } else { .Or }, left: left_copy, right: self.expr(right) })),
+        }
+    }
+    let copied = self.expr(cond)
+    if self.reflects(cond) and let Some(.Bool(holds)) = self.checker.fixed_of(copied, values: self.values, depth: 0, is_local: fn(n) { self.is_local(n) }) {
+        return (Some(holds), copied)
+    }
+    (None, copied)
+}
+
 /// Whether the code asks what a type, a field or a case that the copy is for gives.
 fn Copier.reflects(self, expr: Expr) -> Bool {
     match expr.kind {
@@ -540,8 +566,8 @@ fn Copier.reflects(self, expr: Expr) -> Bool {
 /// `if cond { then } else ...`: if `cond` asks what the type gives, as in `if f.has_default`,
 /// only the branch it takes, whose code may hold for this type only.
 pub fn Copier.if_known(self, cond: Expr, then: List<Stmt>, otherwise: Option<Expr>) -> ExprKind {
-    let copied = self.expr(cond)
-    if self.reflects(cond) and let Some(.Bool(holds)) = self.checker.fixed_of(copied, values: self.values, depth: 0, is_local: fn(n) { self.is_local(n) }) {
+    let (known, copied) = self.condition(cond)
+    if let Some(holds) = known {
         // What the code does with its names, the other branch may do.
         self.fieldless = true
         if holds {

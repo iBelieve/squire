@@ -263,6 +263,8 @@ fn SqdScanner.number(self) -> Result<SqdNode, Str> {
     self.at += prefix
     var size = u64(0)
     var any = false
+    // A Float's whole part can be bigger than any integer.
+    var too_big = false
     while self.peek().is_ascii_alphanumeric() || self.peek() == '_' {
         let b = self.peek()
         self.at += 1
@@ -270,13 +272,16 @@ fn SqdScanner.number(self) -> Result<SqdNode, Str> {
         let digit = sqd_digit(b)
         if digit >= radix { return Err(self.error("bad number {self.text.byte_slice(start, end: self.at)}")) }
         if size > (0xffff_ffff_ffff_ffff - u64(digit)) / u64(radix) {
-            return Err(self.error("this number is too big"))
+            too_big = true
+        } else {
+            size = size * u64(radix) + u64(digit)
         }
-        size = size * u64(radix) + u64(digit)
         any = true
     }
     if !any { return Err(self.expected("a number")) }
-    if radix != 10 || self.peek() != '.' { return Ok(.Int { size, negative }) }
+    let is_float = radix == 10 && self.peek() == '.'
+    if too_big && !is_float { return Err(self.error("this number is too big")) }
+    if !is_float { return Ok(.Int { size, negative }) }
     self.at += 1
     if !self.peek().is_ascii_digit() { return Err(self.expected("a digit")) }
     while self.peek().is_ascii_digit() || self.peek() == '_' { self.at += 1 }
@@ -575,6 +580,10 @@ fn SqdFields.items<T>(self, field: Str, read: sync fn(SqdValue) -> Result<T, Str
     var out = []
     for entry in self.entries {
         if entry.field == field {
+            // `field: []`: no items.
+            if entry.setting and let .List(none) = entry.value.node and none.len() == 0 {
+                continue
+            }
             if entry.setting {
                 return Err("line {entry.line}: {field} is a list, with a line for each of its items: `{field} ...`, without the colon")
             }

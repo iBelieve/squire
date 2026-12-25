@@ -574,6 +574,7 @@ static CODES: &[Code] = &[
             "cases are for a comptime for",
             ".kind is for a match",
             "a type gives",
+            "comptime assert takes a condition and a message",
         ],
     },
     Code {
@@ -1576,6 +1577,10 @@ mod tests {
             ),
             (
                 "a type gives T.name, T.kind, T.has_rules, T.min and T.max, not T.size",
+                "comptime-type",
+            ),
+            (
+                "comptime assert takes a condition and a message: comptime assert(x > 0, \"x is positive\")",
                 "comptime-type",
             ),
             (

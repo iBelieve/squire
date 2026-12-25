@@ -1516,9 +1516,33 @@ fn Str.parse_int(self) -> Result<Int, Str> {
 
 // Data files.
 
+// A Float as a data file writes it: digits, a point and digits, with no exponent.
+fn sqd_decimal(x: Float) -> Str {
+    assert(x == x && x - x == 0.0, "a data file holds only finite Floats, not {x}")
+    let text = "{x}"
+    let Some((mantissa, power)) = text.split_once("e") else {
+        return if text.contains(".") { text } else { "{text}.0" }
+    }
+    let sign = if mantissa.starts_with("-") { "-" } else { "" }
+    let size = mantissa.strip_prefix("-").unwrap_or(mantissa)
+    let (whole, fraction) = size.split_once(".").unwrap_or((size, ""))
+    let digits = whole + fraction
+    // Where the point goes among the digits.
+    let point = whole.byte_len() + power.parse_int().ok().unwrap_or(0)
+    if point <= 0 {
+        let zeros = "0".repeat(-point)
+        "{sign}0.{zeros}{digits}"
+    } else if point >= digits.byte_len() {
+        let zeros = "0".repeat(point - digits.byte_len())
+        "{sign}{digits}{zeros}.0"
+    } else {
+        "{sign}{digits.byte_slice(start: 0, end: point)}.{digits.byte_slice(start: point, end: digits.byte_len())}"
+    }
+}
+
 // The data file (.sqd) that `T.from_sqd` reads as `value`, a record: a line for
-// each field, and one for each item of a field that is a list. (A list field
-// with no items has no lines, so it needs a default to be read back.)
+// each field, and one for each item of a field that is a list (`field: []` if it
+// has none). A Float that is not finite fails: a data file has none.
 fn to_sqd<comptime T>(value: T) -> Str {
     match T.kind {
         .Record => sqd_entries(value).join("\n"),
@@ -1537,7 +1561,7 @@ fn sqd_entries<comptime T>(value: T) -> List<Str> {
 // What sets `field` to `value`: a list is a line for each item.
 fn sqd_entry<comptime F>(field: Str, value: F) -> List<Str> {
     match F.kind {
-        .List(_) => value.iter().map(fn(item) { "{field} {sqd_item(item)}" }).to_list(),
+        .List(_) => if value.len() == 0 { ["{field}: []"] } else { value.iter().map(fn(item) { "{field} {sqd_item(item)}" }).to_list() },
         _ => ["{field}: {sqd_written(value)}"],
     }
 }
@@ -1554,10 +1578,7 @@ fn sqd_item<comptime T>(value: T) -> Str {
 fn sqd_written<comptime T>(value: T) -> Str {
     match T.kind {
         .Bool | .Int => "{value}",
-        .Float => {
-            let text = "{value}"
-            if text.contains(".") || text.contains("e") { text } else { "{text}.0" }
-        }
+        .Float => sqd_decimal(value),
         .Char => "'{sqd_escaped(str(value), quote: '\'')}'",
         .Str => "\"{sqd_escaped(value, quote: '"')}\"",
         .Option(_) => match value {

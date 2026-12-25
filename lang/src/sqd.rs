@@ -117,6 +117,10 @@ mod tests {
     #[test]
     fn programs_read_what_the_tools_do() {
         let files = [
+            "ratio: 100000000000000000000.0",
+            "ports: []",
+            "from: .Area { width: 2, at: [] }",
+            "ports: []\nports [3]",
             "",
             "// Only a comment.",
             "folder: \"/a {{b}} \\n\\\"\\u{e9}\\\\\" // c\nlevel: .High\n\nsize: {\n  width: 3, height: 4\n}\n",
@@ -251,10 +255,15 @@ mod tests {
             "from: .Area {\n width: 2\n at 1\n at 2\n}\narea: .Size({ width: 1 })",
             "from: .Maybe(None)\narea: .Maybe(3)",
             "tree a { tree b { tree c, tree d }, tree e }",
+            "ports: []\nfrom: .Area { width: 2, at: [] }",
+            "ratio: 100000000000000000000.0",
+            "ratio: 0.0000001",
+            "ratio: -0.00000012345",
+            "ratio: 1234567.5",
         ];
-        let body = "let Ok(read) = Settings.from_sqd(text) else { continue }; let written = to_sqd(read); print(Settings.from_sqd(written) == Ok(read)); print(written.replace(from: \"\\n\", to: \" / \"))";
+        let body = "let Ok(read) = Settings.from_sqd(text) else { print(Settings.from_sqd(text)); continue }; let written = to_sqd(read); print(Settings.from_sqd(written) == Ok(read)); print(written.replace(from: \"\\n\", to: \" / \"))";
         let printed = run_on(&files, body);
-        assert_eq!(printed.len(), 2 * files.len());
+        assert_eq!(printed.len(), 2 * files.len(), "{printed:#?}");
         for (file, both) in files.iter().zip(printed.chunks(2)) {
             assert_eq!(both[0], "true", "{file}: {}", both[1]);
         }
@@ -264,6 +273,19 @@ mod tests {
             printed[3]
         );
         assert!(printed[7].contains(" / ratio: 3.0 / "), "{}", printed[7]);
+        assert!(printed[21].contains(" / ports: [] / "), "{}", printed[21]);
+        assert!(
+            printed[21].contains("from: .Area { width: 2, at: [] }"),
+            "{}",
+            printed[21]
+        );
+        assert!(
+            printed[23].contains("ratio: 100000000000000000000.0"),
+            "{}",
+            printed[23]
+        );
+        assert!(printed[25].contains("ratio: 0.0000001 /"), "{}", printed[25]);
+        assert!(printed[27].contains("ratio: -0.00000012345 /"), "{}", printed[27]);
         assert!(
             printed[9].contains(" / note: None / ")
                 && printed[9].contains(" / skip { deep: true, name: \"*.o\" }"),

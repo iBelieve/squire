@@ -119,3 +119,39 @@ let port: Option<Port> = port_of(8)
 let none: Option<Port> = port_of(0)
 print(port, none)
 print(defaults(Settings { name: "s" }))
+
+// A name in the code inside `if x.is(c)` is never the one that a case's field gets.
+enum Pair { One(Int), Two { a: Int, b: Int } }
+
+fn shadowed<comptime T>(x: T) -> List<Int> {
+    var out: List<Int> = []
+    comptime for c in T.cases {
+        if x.is(c) {
+            comptime for f in c.fields {
+                out.push(x.field(f))
+                for x_0 in [100] {
+                    out.push(x_0 + x.field(f))
+                }
+                let x_a = 1000
+                out.push(x_a + x.field(f))
+            }
+        }
+    }
+    out
+}
+
+// `&&` asks what is on its right only if what is on its left does not decide it.
+fn positive_defaults<comptime T>(_x: T) -> Int {
+    var n = 0
+    comptime for f in T.fields {
+        if f.has_default && f.default > 0 {
+            n += 1
+        }
+    }
+    n
+}
+
+record Size { w: Int, h: Int = 2, d: Int = 0 }
+
+print(shadowed(Pair.One(5)), shadowed(Pair.Two { a: 1, b: 2 }))
+print(positive_defaults(Size { w: 1 }))

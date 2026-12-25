@@ -104,6 +104,8 @@ test "what a copy knows of its type" {
         ("fn f<comptime T>(x: T) -> Int {{\n    comptime assert(x == x, \"same\")\n    1\n}}\nprint(f(1))", "2:5: a comptime assert's condition is known as the program is built: of comptime parameters and what a type gives, like T.has_rules"),
         ("type Port = U16 where self != 0\nrecord S {{ a: Int }} where a > 0\nfn f<comptime T>(_x: T) -> Bool {{ T.has_rules }}\nfn g<comptime T>(n: U16) -> Option<T> {{ T.from(n) }}\nlet p: Option<Port> = g(1)\nprint(f(Port(1)), f(S {{ a: 1 }}), f(1), p)", "type Port; record S; f: fn<T>(T) -> Bool; g: fn<T>(U16) -> Option<T>; p: Option<Port>"),
         ("fn g<comptime T>(n: U16) -> Option<T> {{ T.from(n) }}\nlet p: Option<(Int, Int)> = g(1)\nprint(p)", "1:41: (Int, Int) has no function from: only a named type's are known"),
+        ("record P {{ x: Int, y: Int = 2 }}\nfn f<comptime T>(_x: T) -> Int {{\n    var n = 0\n    comptime for g in T.fields {{ if g.has_default && g.default > 0 || false {{ n += 1 }} }}\n    n\n}}\nprint(f(P {{ x: 1 }}))", "record P; f: fn<T>(T) -> Int"),
+        ("fn f<comptime T>(_x: T) -> Int {{\n    comptime assert(T.has_rules)\n    1\n}}\nprint(f(1))", "2:5: comptime assert takes a condition and a message: comptime assert(x > 0, \"x is positive\")"),
         ("fn f<comptime T>(x: T) -> Bool {{ x.is(y) }}\nprint(f(1))", "1:36: Int has no method is: fn Int.is(self) defines one (in f for Int)"),
     ])
 }
