@@ -221,7 +221,7 @@ fn Readers.cases(self, name: Str, cases: List<CaseDef>) -> Result<Expr, Str> {
     var shapes: List<Str> = []
     var values: List<Expr> = []
     for CaseDef { name: case, holds } in cases {
-        let maker = CaseName { name: case, owner: Name { text: of, means: name }, bare: false }
+        let maker = CaseName { name: case, owner: Name.meaning(text: of, means: name), bare: false }
         let (shape, value) = match holds {
             .Nothing => (".{case}", ok(expr(.Case(maker)))),
             .One(ty) => (".{case}(...)", ok(made(maker, tried(call(self.reader(ty)?, [held()]))))),

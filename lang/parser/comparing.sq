@@ -1,0 +1,449 @@
+// Whether two values are equal, which comes first, and a value's hash: for each type that
+// has parts, a function of its own that goes through them, as the interpreter does.
+use @/compiler/Compiler
+use @/gen/Gen
+use @/ops/{F64_EQ, F64_GT, F64_LT, F64_NE, I32_ADD, I32_EQ, I32_EQZ, I32_GE_S, I32_GE_U, I32_GT_U, I32_LT_U, I32_NE, I32_OR, I32_SHL, I32_SUB, I64_EQ, I64_GT_S, I64_GT_U, I64_LT_S, I64_LT_U, I64_NE, Op, REF_EQ, RETURN, SELECT, UNREACHABLE, Val}
+use @/own/{collection, map_types}
+use @/lists/new_array
+use @/shapes/Case
+use @/structs/EXTEND_U
+use @/types/{INT, Ty}
+
+/// How Floats compare.
+pub enum Floats {
+    /// As numbers, like `<`: a NaN is not before, after or equal to anything.
+    Numbers,
+    /// Each at a place of its own, like `sort`: -0.0 before 0.0, and NaNs at the ends.
+    Placed,
+}
+
+let BYTES_EQUAL = Op.Vector(0x23)
+let ALL_TRUE = Op.Vector(0x63)
+
+/// Whether the two values of this type on the stack are equal.
+pub fn Gen.equal(self, ty: Ty) -> Result<Nil, Str> {
+    match ty {
+        .Integer(_) => self.emit(I64_EQ),
+        .Float => self.emit(F64_EQ),
+        .U8x16 | .Mask16 => self.emit_all([BYTES_EQUAL, ALL_TRUE]),
+        .Bytes => self.run("bytes_eq"),
+        .Str => self.run("str_eq"),
+        .Nil | .Bool | .Char | .Var(_) | .Param(_) => self.emit(I32_EQ),
+        .Fn { .. } => self.emit(REF_EQ),
+        _ => self.emit(.Call(self.c.equal(ty)?)),
+    }
+    Ok(nil)
+}
+
+/// Compare the two values of this type on the stack, which has `Ord` or is a Map's key: -1,
+/// 0 or 1 as the first comes before, with or after the second, or 2 if a NaN has no place.
+pub fn Gen.compare(self, ty: Ty, floats: Floats) -> Result<Nil, Str> {
+    let (val, less, more) = match ty {
+        .Str => {
+            self.run("str_cmp")
+            return Ok(nil)
+        }
+        .Bytes => {
+            self.run("buf_cmp")
+            return Ok(nil)
+        }
+        .Integer(.U64) => (Val.I64, I64_LT_U, I64_GT_U),
+        .Integer(_) => (Val.I64, I64_LT_S, I64_GT_S),
+        .Nil | .Bool | .Char | .Var(_) | .Param(_) => (Val.I32, I32_LT_U, I32_GT_U),
+        .Float if floats is .Numbers => (Val.F64, F64_LT, F64_GT),
+        .Float => (Val.I64, I64_LT_S, I64_GT_S),
+        _ => {
+            self.emit(.Call(self.c.compare(ty, floats)?))
+            return Ok(nil)
+        }
+    }
+    let a = self.local(val)
+    let b = self.local(val)
+    for side in [b, a] {
+        if ty is .Float && floats is .Placed {
+            self.run("total_key")
+        }
+        self.emit(.LocalSet(side))
+    }
+    self.emit_all([.LocalGet(a), .LocalGet(b), more, .LocalGet(a), .LocalGet(b), less, I32_SUB])
+    if ty is .Float && floats is .Numbers {
+        // Only a NaN is not equal to itself.
+        self.emit_all([.LocalGet(a), .LocalGet(a), F64_NE, .LocalGet(b), .LocalGet(b), F64_NE, I32_OR, .I32(1), I32_SHL, I32_ADD])
+    }
+    Ok(nil)
+}
+
+/// Mix the value of this type on the stack into the hash under it.
+pub fn Gen.hash(self, ty: Ty) -> Result<Nil, Str> {
+    match ty {
+        .Integer(_) => self.run("hash_mix"),
+        .Nil | .Bool | .Char | .Var(_) | .Param(_) => {
+            self.emit(EXTEND_U)
+            self.run("hash_mix")
+        }
+        .Str => self.run("hash_str"),
+        .Bytes => self.run("hash_buf"),
+        _ => self.emit(.Call(self.c.hash(ty)?)),
+    }
+    Ok(nil)
+}
+
+/// Return `n` if the i32 on the stack is not 0.
+fn Gen.gives_if(self, n: Int) { self.when(fn() { self.emit_all([.I32(n), RETURN]) }) }
+
+/// Push a field of the struct in local 0, and the same one of that in local 1.
+fn Gen.field_of_both(self, ty: Int, field: Int) {
+    for side in [0, 1] {
+        self.get_field(local: side, ty, field)
+    }
+}
+
+/// Push a field of what an enum's case holds: its struct is `ty`, and the local holds the
+/// enum's.
+pub fn Gen.held(self, local: Int, ty: Int, field: Int) { self.emit_all([.LocalGet(local), .Cast(ty), .Get { ty, field }]) }
+
+/// Do `body` if `tag`, which pushes the tag of an enum, gives that of case `k`.
+pub fn Gen.in_case(self, tag: List<Op>, k: Int, body: sync fn() -> Result<Nil, Str>) -> Result<Nil, Str> {
+    self.emit_all(tag + [.I32(k), I32_EQ])
+    let _ = self.open(.If(None))
+    body()?
+    self.close()
+    Ok(nil)
+}
+
+/// For each case of an enum that holds something, whose tag `tag` pushes: `each` with the
+/// fields of the values in locals 0 and 1 on the stack, and their type.
+fn Gen.held_by_both(self, tag: List<Op>, cases: List<Case>, each: sync fn(Ty) -> Result<Nil, Str>) -> Result<Nil, Str> {
+    for (k, one) in cases.iter().enumerate() {
+        let fields = one.fields()
+        if one.holds is .Nothing {
+            continue
+        }
+        self.in_case(tag, k, fn() {
+            for (field, held) in fields {
+                for side in [0, 1] {
+                    self.held(local: side, ty: one.ty, field)
+                }
+                each(held)?
+            }
+            Ok(nil)
+        })?
+    }
+    Ok(nil)
+}
+
+/// Return 0 unless the two values of this type on the stack are equal.
+fn Gen.must_equal(self, ty: Ty) -> Result<Nil, Str> {
+    self.equal(ty)?
+    self.emit(I32_EQZ)
+    self.gives_if(0)
+    Ok(nil)
+}
+
+/// The function that says whether two values of the type are equal: lists, records and cases
+/// part by part.
+fn Compiler.equal(self, ty: Ty) -> Result<Int, Str> {
+    let val = self.shapes.val(ty)
+    self.helper("equal", ty, [val, val], Some(.I32), fn(gen) {
+        // The same object is equal to itself.
+        gen.emit_all([.LocalGet(0), .LocalGet(1), REF_EQ])
+        gen.gives_if(1)
+        if ty is .Range {
+            let range = self.m.rt_type("range")
+            for field in [0, 1] {
+                gen.field_of_both(ty: range, field)
+                gen.emit(I64_NE)
+                gen.gives_if(0)
+            }
+            gen.emit(.I32(1))
+            return Ok(nil)
+        }
+        if let Some(func) = self.own_equal(ty)? {
+            gen.emit_all([.LocalGet(0), .LocalGet(1), .Call(func)])
+            return Ok(nil)
+        }
+        match self.shapes.shape_of(ty) {
+            Some(.List { ty: list_ty, array }) => gen.equal_items(ty: list_ty, array, ty.item())?,
+            Some(.Record { ty: struct_ty, fields }) => {
+                for (i, (_, field)) in fields.iter().enumerate() {
+                    gen.field_of_both(ty: struct_ty, field: i)
+                    gen.must_equal(field)?
+                }
+            }
+            Some(.Enum { base, cases }) => {
+                let tag = gen.local(.I32)
+                gen.emit_all([.LocalGet(0), .Get { ty: base, field: 0 }, .LocalTee(tag), .LocalGet(1), .Get { ty: base, field: 0 }, I32_NE])
+                gen.gives_if(0)
+                gen.held_by_both([.LocalGet(tag)], cases, fn(held) { gen.must_equal(held) })?
+            }
+            _ => return Err("cannot compare {ty.shown()}s"),
+        }
+        gen.emit(.I32(1))
+        Ok(nil)
+    })
+}
+
+/// The function that Squire code has to compare these: the prelude's for a Map, and what a
+/// class's `impl Eq` says. A Set is equal by its Map, as a record by its fields.
+fn Compiler.own_equal(self, ty: Ty) -> Result<Option<Int>, Str> {
+    match ty {
+        .Named { name: "Map", .. } => Ok(Some(self.map_method("Map.same", ty)?)),
+        .Named { name, args } if collection(ty) is None && self.checker.known.types[name].is_class => Ok(Some(self.copy("{name}.eq", args, [])?)),
+        _ => Ok(None),
+    }
+}
+
+/// The items of the lists in locals 0 and 1 must be equal.
+fn Gen.equal_items(self, ty: Int, array: Int, item: Ty) -> Result<Nil, Str> {
+    self.field_of_both(ty, field: 0)
+    self.emit(I32_NE)
+    self.gives_if(0)
+    self.each_of_both(ty, array, item, first: fn(_) {}, fn() { self.must_equal(item) })
+}
+
+/// For each index of the list in local 0: `first`, given the local with the index, then `each`
+/// with the items there of the lists in locals 0 and 1 on the stack.
+fn Gen.each_of_both(self, ty: Int, array: Int, item: Ty, first: sync fn(Int), each: sync fn() -> Result<Nil, Str>) -> Result<Nil, Str> {
+    let i = self.local(.I32)
+    self.count_to(i, fn() { self.length(ty, at: 0) }, fn() {
+        first(i)
+        for side in [0, 1] {
+            self.items(ty, at: side)
+            self.emit(.LocalGet(i))
+            self.array_get(array, item)
+        }
+        each()
+    })
+}
+
+/// The function that compares two values of the type (see `Gen.compare`): a record or tuple
+/// by the first field or part that differs, an enum by its case and then what that holds, and
+/// a list by the first item that differs, or the shorter one first.
+fn Compiler.compare(self, ty: Ty, floats: Floats) -> Result<Int, Str> {
+    let val = self.shapes.val(ty)
+    let kind = match floats { .Numbers => "compare", .Placed => "place" }
+    self.helper(kind, ty, [val, val], Some(.I32), fn(gen) {
+        let result = gen.local(.I32)
+        // Return how the two on the stack compare, unless they are equal.
+        let decide = fn(held: Ty) {
+            gen.compare(held, floats)?
+            gen.emit(.LocalTee(result))
+            gen.when(fn() { gen.emit_all([.LocalGet(result), RETURN]) })
+            Ok(nil)
+        }
+        match self.shapes.shape_of(ty) {
+            None if ty is .Range => {
+                for field in [0, 1] {
+                    gen.field_of_both(ty: self.m.rt_type("range"), field)
+                    decide(INT)?
+                }
+            }
+            Some(.List { ty: list_ty, array }) => {
+                gen.each_of_both(ty: list_ty, array, ty.item(), first: fn(i) {
+                    // The second ends first.
+                    gen.emit(.LocalGet(i))
+                    gen.length(ty: list_ty, at: 1)
+                    gen.emit(I32_GE_U)
+                    gen.gives_if(1)
+                }, fn() { decide(ty.item()) })?
+                // The lengths compare as code points do.
+                gen.field_of_both(ty: list_ty, field: 0)
+                decide(.Char)?
+            }
+            Some(.Record { ty: struct_ty, fields }) => {
+                for (i, (_, field)) in fields.iter().enumerate() {
+                    gen.field_of_both(ty: struct_ty, field: i)
+                    decide(field)?
+                }
+            }
+            Some(.Enum { base, cases }) => {
+                // The tags compare as code points do.
+                gen.field_of_both(ty: base, field: 0)
+                decide(.Char)?
+                gen.held_by_both([.LocalGet(0), .Get { ty: base, field: 0 }], cases, decide)?
+            }
+            _ => return Err("cannot order {ty.shown()}s"),
+        }
+        gen.emit(.I32(0))
+        Ok(nil)
+    })
+}
+
+/// The prelude's Map method `name`, for this type of Map.
+pub fn Compiler.map_method(self, name: Str, ty: Ty) -> Result<Int, Str> {
+    let Some((key, value)) = map_types(ty) else { return Err("{ty.shown()} is not a Map") }
+    self.copy(name, [key, value], [])
+}
+
+/// The function that mixes a value of the type into a hash: from the hash and the value to
+/// the new hash, the same as the interpreter's.
+fn Compiler.hash(self, ty: Ty) -> Result<Int, Str> {
+    self.helper("hash", ty, [.I64, self.shapes.val(ty)], Some(.I64), fn(gen) {
+        match self.shapes.shape_of(ty) {
+            None if ty is .Range => gen.hash_fields(self.m.rt_type("range"), [INT, INT]),
+            Some(.List { ty: list_ty, array }) => gen.hash_items(ty: list_ty, array, ty.item()),
+            Some(.Record { ty: struct_ty, fields }) => gen.hash_fields(struct_ty, fields.iter().map(fn(field) { field.1 }).to_list()),
+            Some(.Enum { base, cases }) => {
+                for (k, one) in cases.iter().enumerate() {
+                    gen.in_case([.LocalGet(1), .Get { ty: base, field: 0 }], k, fn() {
+                        // A case's name stands for it.
+                        gen.emit_all([.LocalGet(0), .I64(one.name.hash())])
+                        gen.run("hash_mix")
+                        for (field, held) in one.fields() {
+                            gen.held(local: 1, ty: one.ty, field)
+                            gen.hash(held)?
+                        }
+                        gen.emit(RETURN)
+                        Ok(nil)
+                    })?
+                }
+                gen.emit(UNREACHABLE)
+                Ok(nil)
+            }
+            _ => Err("cannot hash {ty.shown()}s"),
+        }
+    })
+}
+
+/// The hash of a list: of its length, and then of each item.
+fn Gen.hash_items(self, ty: Int, array: Int, item: Ty) -> Result<Nil, Str> {
+    self.emit(.LocalGet(0))
+    self.length(ty, at: 1)
+    self.emit(EXTEND_U)
+    self.run("hash_mix")
+    self.emit(.LocalSet(0))
+    let i = self.local(.I32)
+    self.count_to(i, fn() { self.length(ty, at: 1) }, fn() {
+        self.emit(.LocalGet(0))
+        self.items(ty, at: 1)
+        self.emit(.LocalGet(i))
+        self.array_get(array, item)
+        self.hash(item)?
+        self.emit(.LocalSet(0))
+        Ok(nil)
+    })?
+    self.emit(.LocalGet(0))
+    Ok(nil)
+}
+
+fn Gen.hash_fields(self, ty: Int, fields: List<Ty>) -> Result<Nil, Str> {
+    self.emit(.LocalGet(0))
+    for (i, field) in fields.iter().enumerate() {
+        self.get_field(local: 1, ty, field: i)
+        self.hash(field)?
+    }
+    Ok(nil)
+}
+
+/// `xs.sort()`: the function that gives a sorted copy, by a merge sort that goes from runs
+/// of one item up. Equal items keep their order.
+pub fn Compiler.list_sort(self, ty: Ty) -> Result<Int, Str> {
+    let (list_ty, array, _) = self.list_parts(ty)?
+    self.helper("sort", ty, [.Ref(list_ty)], Some(.Ref(list_ty)), fn(gen) {
+        let n = gen.local(.I32)
+        let width = gen.local(.I32)
+        let merge = Merge {
+            array,
+            item: ty.item(),
+            low: gen.local(.I32),
+            mid: gen.local(.I32),
+            high: gen.local(.I32),
+            left: gen.local(.I32),
+            right: gen.local(.I32),
+            at: gen.local(.I32),
+            from: gen.local(.Ref(array)),
+            to: gen.local(.Ref(array)),
+        }
+        let Merge { low, mid, high, from, to, .. } = merge
+        let other = gen.local(.Ref(array))
+        gen.length(ty: list_ty, at: 0)
+        gen.emit(.LocalSet(n))
+        for new in [from, to] {
+            gen.emit_all([.LocalGet(n), new_array(array), .LocalSet(new)])
+        }
+        gen.emit_all([.LocalGet(from), .I32(0)])
+        gen.items(ty: list_ty, at: 0)
+        gen.emit_all([.I32(0), .LocalGet(n), .ArrayCopy { to: array, from: array }])
+        gen.items_copied(n, array, new: from, ty.item())?
+        gen.emit_all([.I32(1), .LocalSet(width)])
+        // Each pass merges runs of this width in pairs.
+        gen.until([.LocalGet(width), .LocalGet(n), I32_GE_U], fn() {
+            gen.emit_all([.I32(0), .LocalSet(low)])
+            gen.until([.LocalGet(low), .LocalGet(n), I32_GE_U], fn() {
+                gen.run_end(start: low, end: mid, width, n)
+                gen.run_end(start: mid, end: high, width, n)
+                gen.merge(merge)?
+                gen.emit_all([.LocalGet(high), .LocalSet(low)])
+                Ok(nil)
+            })?
+            for (new, old) in [(other, from), (from, to), (to, other)] {
+                gen.emit_all([.LocalGet(old), .LocalSet(new)])
+            }
+            gen.emit_all([.LocalGet(width), .I32(1), I32_SHL, .LocalSet(width)])
+            Ok(nil)
+        })?
+        gen.emit_all([.LocalGet(n), .LocalGet(from), .I32(0), .New(list_ty)])
+        Ok(nil)
+    })
+}
+
+/// Do `body` again and again until `done` pushes an i32 that is not 0.
+pub fn Gen.until(self, done: List<Op>, body: sync fn() -> Result<Nil, Str>) -> Result<Nil, Str> {
+    let end = self.open(.Block(None))
+    let top = self.open(.Loop)
+    self.emit_all(done)
+    self.br_if(end)
+    body()?
+    self.br(top)
+    self.close()
+    self.close()
+    Ok(nil)
+}
+
+/// The locals of a merge of the runs `low..mid` and `mid..high` of the array `from` into the
+/// array `to`: the next of each run, and where it goes.
+record Merge { array: Int, item: Ty, low: Int, mid: Int, high: Int, left: Int, right: Int, at: Int, from: Int, to: Int }
+
+/// Set `end` to `start` and a run's width, or to the list's end.
+fn Gen.run_end(self, start: Int, end: Int, width: Int, n: Int) {
+    self.emit_all([.LocalGet(start), .LocalGet(width), I32_ADD, .LocalTee(end), .LocalGet(n), .LocalGet(end), .LocalGet(n), I32_LT_U, SELECT, .LocalSet(end)])
+}
+
+fn Gen.merge(self, merge: Merge) -> Result<Nil, Str> {
+    let Merge { array, item, low, mid, high, left, right, at, from, to } = merge
+    let item_at = fn(i: Int) {
+        self.emit_all([.LocalGet(from), .LocalGet(i)])
+        self.array_get(array, item)
+    }
+    let step = fn(i: Int) { self.emit_all([.LocalGet(i), .I32(1), I32_ADD, .LocalSet(i)]) }
+    for (i, start) in [(left, low), (right, mid), (at, low)] {
+        self.emit_all([.LocalGet(start), .LocalSet(i)])
+    }
+    self.until([.LocalGet(at), .LocalGet(high), I32_GE_U], fn() {
+        let taken = self.open(.Block(None))
+        let take_left = self.open(.Block(None))
+        let take_right = self.open(.Block(None))
+        self.emit_all([.LocalGet(left), .LocalGet(mid), I32_GE_U])
+        self.br_if(take_right)
+        self.emit_all([.LocalGet(right), .LocalGet(high), I32_GE_U])
+        self.br_if(take_left)
+        item_at(right)
+        item_at(left)
+        self.compare(item, .Placed)?
+        self.emit_all([.I32(0), I32_GE_S])
+        self.br_if(take_left)
+        self.close()
+        for i in [right, left] {
+            self.emit_all([.LocalGet(to), .LocalGet(at)])
+            item_at(i)
+            self.array_set(array, item)
+            step(i)
+            if i == right {
+                self.br(taken)
+            }
+            self.close()
+        }
+        step(at)
+        Ok(nil)
+    })
+}

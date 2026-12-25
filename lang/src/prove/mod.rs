@@ -14,7 +14,7 @@
 //!
 //! - `requires`: goes from each call that is known to be right. If other calls
 //!   are not, those that are run a copy of the function without the check
-//!   ([`Proofs::is_right`]).
+//!   ([`Proofs::right_calls`]).
 //! - `ensures`: goes if it is true wherever the function returns.
 //! - the `where` of a record, the `invariant`s of a class: the check goes
 //!   from each place that makes one that is right, and from the end of each
@@ -50,8 +50,8 @@ mod tests;
 mod walk;
 
 use crate::ast::{
-    At, BinOp, Block, Callee, Contract, Expr, FnDef, Node, Pos, Stmt, StmtKind, Target, UnOp, walk as visit,
-    walk_stmt,
+    self, At, BinOp, Block, Callee, Contract, Expr, FnDef, Node, Pos, Stmt, StmtKind, Target, UnOp,
+    walk as visit, walk_stmt,
 };
 use crate::check::Checker;
 use crate::diag::Diagnostic;
@@ -156,18 +156,17 @@ impl Proofs {
         self.proved.contains(&check)
     }
 
-    /// Whether the call `e` of `def` needs no check of what that asks, while
-    /// other calls of it do.
-    pub fn is_right(&self, e: &Expr, def: &Rc<FnDef>) -> bool {
-        self.right.contains(&(&raw const *e, Rc::as_ptr(def)))
-    }
-
     /// Whether `def` was looked at. If not, its calls may be wrong for what
     /// was proved, so it must not run.
     pub fn covers(&self, def: &FnDef) -> bool {
         self.seen
             .as_ref()
             .is_none_or(|seen| seen.contains(&(&raw const *def)))
+    }
+
+    /// Whether there was anything to prove.
+    pub fn looked(&self) -> bool {
+        self.seen.is_some()
     }
 
     /// Every check, in the order of the code.
@@ -187,12 +186,83 @@ impl Proofs {
         &self.never
     }
 
+    /// Those that cannot fail, by the numbers of the notes of the expressions
+    /// that [`Check`] says. `fns` are the program's functions, and `blocks` its code.
+    pub fn numbers<'a>(&self, fns: impl Iterator<Item = &'a Rc<FnDef>>, blocks: &[&'a Block]) -> Numbers {
+        let mut all = Numbers::default();
+        let mut see = |node: Node<'_>, seen: ast::Seen<'_>| match node {
+            Node::Stmt(StmtKind::Contract(contract))
+                if self.proved(Check::Contract(&raw const **contract)) =>
+            {
+                (all.proved).extend(contract.condition.note.as_ref().map(|note| note.number));
+            }
+            Node::Expr(e) => {
+                for (check, to) in [
+                    (Check::Made(e), &mut all.proved),
+                    (Check::Set(e), &mut all.fitting),
+                    (Check::Index(e), &mut all.indexes),
+                    (Check::SetIndex(e), &mut all.set_indexes),
+                    (Check::Math(e), &mut all.math),
+                    (Check::SetMath(e), &mut all.set_math),
+                ] {
+                    if self.proved(check) {
+                        to.extend(seen.number);
+                    }
+                }
+            }
+            Node::Stmt(_) => {}
+        };
+        fns.for_each(|def| visit(&def.body, true, &mut see));
+        blocks.iter().for_each(|block| visit(block, true, &mut see));
+        all
+    }
+
+    /// The calls that need no check of what the function they call asks, while others
+    /// of it do: by the numbers of their notes, and that function's names in `fns`.
+    pub fn right_calls(&self, fns: &HashMap<Rc<str>, Rc<FnDef>>, blocks: &[&Block]) -> Vec<(u32, String)> {
+        if self.right.is_empty() {
+            return Vec::new();
+        }
+        let mut names: HashMap<*const FnDef, Vec<&Rc<str>>> = HashMap::new();
+        for (name, def) in fns {
+            names.entry(Rc::as_ptr(def)).or_default().push(name);
+        }
+        let mut called: HashMap<*const Expr, Vec<*const FnDef>> = HashMap::new();
+        for (call, def) in &self.right {
+            called.entry(*call).or_default().push(*def);
+        }
+        let mut all = BTreeSet::new();
+        let mut see = |node: Node<'_>, seen: ast::Seen<'_>| {
+            let Node::Expr(e) = node else { return };
+            let defs = called.get(&(&raw const *e)).into_iter().flatten();
+            for name in defs.filter_map(|def| names.get(def)).flatten() {
+                all.extend(seen.number.map(|number| (number, name.to_string())));
+            }
+        };
+        fns.values().for_each(|def| visit(&def.body, true, &mut see));
+        blocks.iter().for_each(|block| visit(block, true, &mut see));
+        all.into_iter().collect()
+    }
+
     fn note(&mut self, check: Check, at: Pos, what: String, outcome: Outcome) {
         if matches!(outcome, Outcome::Proved | Outcome::NotCalled) {
             self.proved.insert(check);
         }
         self.all.push(Shown { at, what, outcome });
     }
+}
+
+/// The checks that cannot fail, each by the number of an expression's note.
+#[derive(Debug, Default)]
+pub struct Numbers {
+    /// Of contracts, by their conditions, and of records made.
+    pub proved: BTreeSet<u32>,
+    /// The values given to a field.
+    pub fitting: BTreeSet<u32>,
+    pub indexes: BTreeSet<u32>,
+    pub set_indexes: BTreeSet<u32>,
+    pub math: BTreeSet<u32>,
+    pub set_math: BTreeSet<u32>,
 }
 
 impl Outcome {
@@ -636,7 +706,7 @@ fn has_contracts(block: &Block) -> bool {
 
 /// What `def` asks of its caller: its `requires`, or, of a function that
 /// makes a Port of a U16, the rule of Port.
-pub fn asked(def: &FnDef) -> impl Iterator<Item = &Contract> {
+fn asked(def: &FnDef) -> impl Iterator<Item = &Contract> {
     let keeper = def.method_name() == crate::rules::KEEPER;
     before_code(def).iter().filter_map(move |stmt| match &stmt.kind {
         StmtKind::Contract(contract) if !contract.ensures && !keeper => Some(&**contract),

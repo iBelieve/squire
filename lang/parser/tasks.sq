@@ -1,0 +1,218 @@
+// `at_once(fs)`: functions that run at the same time. Those that never suspend are called in
+// turn; the others are tasks of their own.
+use @/compiler/Compiler
+use @/gen/Gen
+use @/lists/new_array
+use @/ops/{ELSE, I32_ADD, I32_EQ, I32_EQZ, I32_GE_U, Op, REF_IS_NULL, RETURN, UNREACHABLE}
+use @/sites/{REWINDING, STOPPING, UNWINDING}
+use @/types/Ty
+
+// The fields of rt.wat's `$task`.
+let PARENT = 3
+let INDEX = 4
+pub let F = 5
+let LEFT = 7
+let RESULTS = 8
+let FAILED = 9
+pub let MEMORY = 10
+let KIDS = 14
+
+/// `at_once(fs)`, the list on the stack.
+pub fn Gen.at_once(self, types: List<Ty>, ret: Ty) -> Result<Nil, Str> {
+    let Some(.List(f)) = types.first() else { return Err("at_once takes a list of functions") }
+    let parts = self.c.parts_at_once(f, ret)?
+    self.emit(.Call(if f.can_suspend() { self.c.at_once_tasks(f, parts)? } else { self.c.at_once_in_turn(f, parts)? }))
+    Ok(nil)
+}
+
+/// The parts of `at_once` for functions of one type: the structs and arrays of the list of
+/// them and of the results, the struct and code type of each, and a result's type.
+record AtOnce { fs: (Int, Int), closure: (Int, Int), out: (Int, Int), item: Ty }
+
+fn Compiler.parts_at_once(self, f: Ty, ret: Ty) -> Result<AtOnce, Str> {
+    let (fs, fs_array, _) = self.list_parts(.List(f))?
+    let closure = self.shapes.fn_types(f)
+    let (out, out_array, _) = self.list_parts(ret)?
+    Ok(AtOnce { fs: (fs, fs_array), closure, out: (out, out_array), item: ret.item() })
+}
+
+/// Call the closure `fs[i]` (local 0, and the local `i`).
+fn Gen.call_item(self, parts: AtOnce, i: Int) {
+    let closure = self.local(.Ref(parts.closure.0))
+    self.get_field(local: 0, ty: parts.fs.0, field: 1)
+    self.emit_all([.LocalGet(i), .Array { code: 0x0b, ty: parts.fs.1 }, .LocalTee(closure)])
+    self.get_field(local: closure, ty: parts.closure.0, field: 0)
+    self.emit(.CallRef(parts.closure.1))
+}
+
+/// Push the list of the `n` results in the local `results`.
+fn Gen.results_made(self, n: Int, results: Int, parts: AtOnce) {
+    // No loop is walking it yet.
+    self.emit_all([.LocalGet(n), .LocalGet(results), .I32(0), .New(parts.out.0)])
+}
+
+/// Set the item `i` of the array of results to the value in the local `value`.
+fn Gen.set_result(self, results: Int, i: Int, value: Int, parts: AtOnce) {
+    self.emit_all([.LocalGet(results), .LocalGet(i), .LocalGet(value)])
+    self.array_set(parts.out.1, parts.item)
+}
+
+/// For functions that never suspend: call each in turn.
+fn Compiler.at_once_in_turn(self, f: Ty, parts: AtOnce) -> Result<Int, Str> {
+    self.helper("at_once in turn", f, [.Ref(parts.fs.0)], Some(.Ref(parts.out.0)), fn(gen) {
+        let n = gen.local(.I32)
+        let i = gen.local(.I32)
+        let results = gen.local(.Ref(parts.out.1))
+        gen.get_field(local: 0, ty: parts.fs.0, field: 0)
+        gen.emit_all([.LocalTee(n), new_array(parts.out.1), .LocalSet(results)])
+        gen.each_function(i, n, body: fn() {
+            let value = gen.local(gen.val(parts.item))
+            gen.call_item(parts, i)
+            gen.emit(.LocalSet(value))
+            gen.set_result(results, i, value, parts)
+        }, after: fn() {})
+        gen.results_made(n, results, parts)
+        Ok(nil)
+    })
+}
+
+/// Run `body` for each of the `n` functions, with the local `i` its number, and `after` in the
+/// block around the loop, where `body` can leave to.
+fn Gen.each_function(self, i: Int, n: Int, body: sync fn(), after: sync fn()) {
+    let done = self.open(.Block(None))
+    let next = self.open(.Loop)
+    self.emit_all([.LocalGet(i), .LocalGet(n), I32_GE_U])
+    self.br_if(done)
+    body()
+    self.emit_all([.LocalGet(i), .I32(1), I32_ADD, .LocalSet(i)])
+    self.br(next)
+    after()
+    self.close()
+    self.close()
+}
+
+/// For functions that can suspend: each a task of its own, started in turn and run until it
+/// is done or first suspends; then, if any is not done, the caller's task waits (it unwinds)
+/// until the last is (rt.wat's `child_done` queues it), and it resumes here. One that fails
+/// ends the rest (`dead`), and the caller fails with its error.
+fn Compiler.at_once_tasks(self, f: Ty, parts: AtOnce) -> Result<Int, Str> {
+    let run = self.run_task(f, parts)?
+    let task = self.m.rt_type("task")
+    let bytes_ty = self.m.rt_type("bytes")
+    let mode = self.m.rt_global("mode")
+    self.helper("at_once tasks", f, [.Ref(parts.fs.0)], Some(.Ref(parts.out.0)), fn(gen) {
+        let parent = gen.local(.Ref(task))
+        let results = gen.local(.Ref(parts.out.1))
+        let n = gen.local(.I32)
+        let i = gen.local(.I32)
+        let child = gen.local(.Ref(task))
+        let value = gen.local(gen.val(parts.item))
+        gen.emit_all([.GlobalGet(self.m.rt_global("current")), .LocalSet(parent)])
+        // Resumed: all are done, or one failed.
+        gen.emit_all([.GlobalGet(mode), .I32(REWINDING), I32_EQ])
+        gen.when(fn() {
+            gen.run("resumed")
+            // The task is to stop, and so did they, or one failed first.
+            gen.emit(.GlobalGet(mode))
+            gen.when(fn() {
+                gen.emit_all([.I32(0), .GlobalSet(mode)])
+                gen.fail_with_child(parent)
+                gen.emit_all([.I32(STOPPING), .GlobalSet(mode), .Null(parts.out.0), RETURN])
+            })
+            gen.fail_with_child(parent)
+            gen.get_field(local: parent, ty: task, field: RESULTS)
+            gen.emit_all([.Cast(parts.out.1), .LocalTee(results), .ArrayLen, .LocalGet(results), .I32(0), .New(parts.out.0), RETURN])
+        })
+        // Start each.
+        gen.get_field(local: 0, ty: parts.fs.0, field: 0)
+        gen.emit_all([.LocalTee(n), new_array(parts.out.1), .LocalSet(results)])
+        for (field, value_of) in [(RESULTS, Op.LocalGet(results)), (LEFT, Op.I32(0)), (KIDS, Op.Null(task)), (FAILED, Op.Null(bytes_ty))] {
+            gen.emit_all([.LocalGet(parent), value_of, .Set { ty: task, field }])
+        }
+        gen.each_function(i, n, body: fn() {
+            gen.emit_all([.LocalGet(parent), .LocalGet(i)])
+            gen.get_field(local: 0, ty: parts.fs.0, field: 1)
+            gen.emit_all([.LocalGet(i), .Array { code: 0x0b, ty: parts.fs.1 }, .RefFunc(run)])
+            gen.run("task_new")
+            gen.emit(.LocalTee(child))
+            gen.run("switch_to")
+            // Its failure, as it starts, is the caller's: the ones started before it end, and
+            // the caller fails with it.
+            let _ = gen.open(.Block(Some(.Ref(bytes_ty))))
+            let _ = gen.open(.Try { tag: self.m.rt_tag("fail"), label: 0 })
+            gen.call_item(parts, i)
+            gen.emit(.LocalSet(value))
+            gen.close()
+            // It returned: done, or suspended.
+            gen.emit_all([.GlobalGet(mode), .I32(UNWINDING), I32_EQ])
+            gen.when(fn() {
+                gen.emit_all([.I32(0), .GlobalSet(mode), .LocalGet(parent)])
+                gen.get_field(local: parent, ty: task, field: LEFT)
+                gen.emit_all([.I32(1), I32_ADD, .Set { ty: task, field: LEFT }, ELSE])
+                gen.set_result(results, i, value, parts)
+            })
+            gen.emit(.LocalGet(parent))
+            gen.run("switch_to")
+        }, after: fn() {
+            // The loop goes on from inside the block: this is where a failure is caught, with
+            // its message on the stack.
+            gen.close()
+            let message = gen.stash(.Ref(bytes_ty))
+            gen.emit(.LocalGet(parent))
+            gen.run("switch_to")
+            gen.emit_all([.LocalGet(parent), .LocalGet(message), .Set { ty: task, field: FAILED }, .LocalGet(message)])
+            gen.run("fail")
+            gen.emit(UNREACHABLE)
+        })
+        // All started: wait for those not done, if any.
+        gen.get_field(local: parent, ty: task, field: LEFT)
+        gen.when(fn() { gen.emit_all([.I32(UNWINDING), .GlobalSet(mode), .Null(parts.out.0), RETURN]) })
+        gen.results_made(n, results, parts)
+        Ok(nil)
+    })
+}
+
+/// How the run loop runs (or resumes) a task that `at_once` started, for functions of type
+/// `f`: call it, and if it is done, put its result in place.
+fn Compiler.run_task(self, f: Ty, parts: AtOnce) -> Result<Int, Str> {
+    let task = self.m.rt_type("task")
+    let run = self.helper_typed("run task", f, func: self.m.rt_type("task_fn"), [.Ref(task)], fn(gen) {
+        let closure = gen.local(.Ref(parts.closure.0))
+        let value = gen.local(gen.val(parts.item))
+        let results = gen.local(.Ref(parts.out.1))
+        gen.get_field(local: 0, ty: task, field: F)
+        gen.emit_all([.Cast(parts.closure.0), .LocalTee(closure)])
+        gen.get_field(local: closure, ty: parts.closure.0, field: 0)
+        gen.emit_all([.CallRef(parts.closure.1), .LocalSet(value), .GlobalGet(self.m.rt_global("mode")), .I32(UNWINDING), I32_EQ])
+        gen.when(fn() { gen.emit(RETURN) })
+        // It stopped: so does the task that waits for it.
+        gen.emit(.GlobalGet(self.m.rt_global("mode")))
+        gen.when(fn() {
+            gen.emit_all([.I32(0), .GlobalSet(self.m.rt_global("mode")), .LocalGet(0)])
+            gen.run("child_done")
+            gen.emit(RETURN)
+        })
+        gen.get_field(local: 0, ty: task, field: PARENT)
+        gen.emit_all([.Get { ty: task, field: RESULTS }, .Cast(parts.out.1), .LocalTee(results)])
+        gen.get_field(local: 0, ty: task, field: INDEX)
+        gen.emit(.LocalGet(value))
+        gen.array_set(parts.out.1, parts.item)
+        gen.emit(.LocalGet(0))
+        gen.run("child_done")
+        Ok(nil)
+    })?
+    self.m.declare(run)
+    Ok(run)
+}
+
+/// Fail with the failure of one of the tasks that the task in the local `parent` waited for,
+/// if one failed.
+fn Gen.fail_with_child(self, parent: Int) {
+    let task = self.c.m.rt_type("task")
+    self.get_field(local: parent, ty: task, field: FAILED)
+    self.emit_all([REF_IS_NULL, I32_EQZ])
+    self.when(fn() {
+        self.get_field(local: parent, ty: task, field: FAILED)
+        self.run("fail")
+    })
+}

@@ -1,0 +1,435 @@
+// The code of a program as a whole: its top-level statements, which `main` runs, and its
+// functions, each made as code first asks for it.
+//
+// A program is compiled with the prelude into one module. Its top-level statements become
+// the body of `main`; its top-level `let`s and `var`s become WebAssembly globals; its
+// functions become WebAssembly functions, one copy for each set of type arguments that a
+// generic one is called with, so every value has its exact WebAssembly type (shapes.sq).
+//
+// What a program can get wrong as it runs (an index out of range, an Int overflowing) throws
+// the runtime's `fail` exception, which `run` returns as its error. Unlike the interpreter, a
+// compiled program has no step or depth limit.
+use @/compiler/{Compiler, Copy}
+use @/concrete/copy_name
+use @/gen/{For, Gen}
+use @/matching/inner_patterns
+use @/ops/{DROP, ELSE, END, I32_EQ, I32_EQZ, I32_LE_U, Op, RETURN, UNREACHABLE, function_code}
+use @/tree/{Expr, Name, Pattern, Stmt}
+use @/types/Ty
+
+/// How many locals one part of `main` gets before the next part starts.
+let PART_LOCALS = 1000
+
+/// A copy that depends on no types.
+let NO_TYPES = For { types: [], effs: [] }
+
+/// The functions that top-level statements are compiled to, to be called in turn, and
+/// whether one can suspend.
+pub record Parts { funcs: List<Int>, suspends: Bool }
+
+/// Make the code of every function that code asked for, and what that asks for.
+pub fn Compiler.finish_copies(self) -> Result<Nil, Str> {
+    while self.jobs.len() > 0 {
+        self.generate(self.jobs.pop())?
+    }
+    Ok(nil)
+}
+
+fn Compiler.generate(self, job: Copy) -> Result<Nil, Str> {
+    self.expects(job.name)?
+    let def = self.defs.fns[job.name]
+    let (params, ret) = self.signature(job.name, job.args)?
+    let name = copy_name(job.name, job.args)
+    let copy = For { types: self.body_types(job.name, job.args), effs: job.effs, right: self.asked(job.name, job.is_right) }
+    if def.writes_stream() is Some(_) {
+        return self.writer_function(name, job.index, params, ret, fn(index, vals, ends) {
+            let gen = Gen.new(self, "{name}.writer", copy, vals, ret: ends)
+            gen.writer = Some(vals.len() - 1)
+            gen.function_body(def, params, None)?
+            gen.define(index)
+        })
+    }
+    let gen = Gen.new(self, name, copy, params.iter().map(fn(ty) { self.shapes.val(ty) }).to_list(), ret)
+    gen.inlining.names.push(job.name)
+    gen.function_body(def, params, None)?
+    gen.define(job.index)
+}
+
+/// The code of the program: `main` runs its top-level statements, and the export `run` calls
+/// that.
+pub fn Compiler.program(self, stmts: List<Stmt>) -> Result<Nil, Str> {
+    let (main, suspends) = self.main(stmts, drops_globals: true)?
+    self.run_export("run", main, suspends || self.defs.starts)
+    self.finish_copies()
+}
+
+/// `main`, running the program's top-level statements (its tests are left out), and then, if
+/// the program ends there, dropping what its globals hold. Gives whether it can suspend too.
+pub fn Compiler.main(self, program: List<Stmt>, drops_globals: Bool) -> Result<(Int, Bool), Str> {
+    let stmts = consts_first(program.iter().filter(fn(stmt) { !(stmt.kind is .Test { .. }) }).to_list())
+    self.define_globals(stmts)
+    let parts = self.parts(stmts, "main")?
+    let last = if drops_globals { self.drop_part()? } else { [] }
+    Ok((self.join("main", Parts { funcs: parts.funcs + last, ..parts }), parts.suspends))
+}
+
+/// The consts first: they have their values before any code runs.
+fn consts_first(stmts: List<Stmt>) -> List<Stmt> {
+    stmts.iter().filter(fn(stmt) { stmt.comptime }).to_list() + stmts.iter().filter(fn(stmt) { !stmt.comptime }).to_list()
+}
+
+/// The names that a top-level `let` or `var` defines. `_` is none: no code can read it, and
+/// each may have a type of its own.
+pub fn Stmt.let_names(self) -> List<Str> {
+    match self.kind {
+        .Let { name, .. } if name.means != "_" => [name.means],
+        .Unpack { pattern, .. } => pattern.names().iter().map(fn(name) { name.means }).to_list(),
+        _ => [],
+    }
+}
+
+/// The globals that these top-level statements define.
+pub fn Compiler.define_globals(self, stmts: List<Stmt>) {
+    for stmt in stmts {
+        for name in stmt.let_names() {
+            let _ = self.define_global(name, self.type_of(name, [], []))
+            self.global_set[name] = self.variable(.I32, "{name}.set")
+            if self.missing is Some(_) {
+                self.unset[name] = self.variable(.I32, "{name}.unset")
+            }
+        }
+    }
+    var numbers = self.numbers_in(stmts)
+    // A const's number has its value before any code runs.
+    for (name, value) in self.built.iter() {
+        if let .Integer(n) = value {
+            numbers[name] = n
+        }
+    }
+    for (name, n) in numbers.iter() {
+        if let Some((_, .Integer(_))) = self.globals.get(name) {
+            self.consts[name] = n
+        }
+    }
+}
+
+/// The top-level `let`s that are integers whatever happens: an integer in the code, or what
+/// `case_number` knows, defined once, with only definitions before it, so that no code can
+/// read it before it has its value.
+fn Compiler.numbers_in(self, stmts: List<Stmt>) -> Map<Str, Int> {
+    var defined: Map<Str, Int> = Map()
+    for stmt in stmts {
+        for name in stmt.let_names() {
+            defined[name] = defined.get(name).unwrap_or(0) + 1
+        }
+    }
+    var numbers: Map<Str, Int> = Map()
+    for stmt in stmts {
+        match stmt.kind {
+            .Type(_) | .Trait(_) | .Impl(_) | .Fn(_) => {}
+            .Let { name, value, mutable: false, .. } if defined.get(name.means) == Some(1) => {
+                let Some(n) = self.number_of(value) else { return numbers }
+                numbers[name.means] = n
+            }
+            _ => return numbers,
+        }
+    }
+    numbers
+}
+
+fn Compiler.number_of(self, value: Expr) -> Option<Int> {
+    match value.runs() {
+        .Int(n) => Some(n.held()),
+        .Negative(inner) => match inner.runs() { .Int(n) => Some(n.negated().held()), _ => None },
+        _ => self.case_number(value),
+    }
+}
+
+/// Functions running these top-level statements, named after `name`. The statements share
+/// nothing but globals, so a long program's go in several functions, which `main` calls in
+/// turn: what each works out is in locals, and a function can have only so many.
+pub fn Compiler.parts(self, stmts: List<Stmt>, name: Str) -> Result<Parts, Str> {
+    let ty = self.m.func_type(params: [], results: [])
+    var funcs: List<Int> = []
+    var suspends = false
+    var next = 0
+    while next < stmts.len() {
+        let func = self.m.add_func(ty)
+        let gen = self.top_gen("{name}.{funcs.len() + 1}")
+        // A part that may hold code that suspends can.
+        if stmts.iter().skip(next).any(fn(stmt) { gen.stmt_has_sites(stmt.kind) }) {
+            gen.begin_suspending()
+        }
+        while next < stmts.len() && gen.locals.len() < PART_LOCALS {
+            gen.top_level(stmts[next])?
+            next += 1
+        }
+        if gen.can_suspend() {
+            gen.end_suspending(None)?
+            suspends = true
+        }
+        gen.define(func)?
+        funcs.push(func)
+    }
+    Ok(Parts { funcs, suspends })
+}
+
+/// A function that takes and gives nothing, for top-level code.
+fn Compiler.top_gen(self, name: Str) -> Gen {
+    let gen = Gen.new(self, name, NO_TYPES, [], ret: .Nil)
+    gen.is_top = true
+    gen
+}
+
+/// A function that drops what the globals hold, if they can hold a resource.
+pub fn Compiler.drop_part(self) -> Result<List<Int>, Str> {
+    if !self.defs.has_resources {
+        return Ok([])
+    }
+    let func = self.m.add_func(self.m.func_type(params: [], results: []))
+    let gen = self.top_gen("main.drop")
+    gen.drop_globals()?
+    gen.define(func)?
+    Ok([func])
+}
+
+/// Drop the resources that the program's globals hold, once it is done: those that globals
+/// held before they were defined again (in order), then those that globals still hold, by
+/// name. One that fails does not stop the rest: the first failure is thrown at the end.
+fn Gen.drop_globals(self) -> Result<Nil, Str> {
+    let first = self.local(.Ref(self.c.m.rt_type("bytes")))
+    let settle = self.c.settle(.Retired)
+    self.emit_all([.Call(settle), .LocalSet(first)])
+    let holding = self.c.globals.iter().filter(fn(one) { self.c.checker.is_affine(one.1.1) }).to_list()
+    for name in holding.iter().map(fn(one) { one.0 }).to_list().sort() {
+        let (global, ty) = self.c.globals[name]
+        let drop_it = self.c.drop(ty)?
+        self.guarded(first, fn() {
+            self.emit_all([.GlobalGet(global), .Call(drop_it)])
+            Ok(nil)
+        })?
+    }
+    self.throw_first(first)
+    Ok(nil)
+}
+
+/// A function that calls `parts` in turn.
+pub fn Compiler.join(self, name: Str, parts: Parts) -> Int {
+    // Of the runtime's type, which `run_program` calls.
+    let func = self.m.add_func(self.m.rt_type("main_fn"))
+    self.m.name_func(func, name)
+    let part_at = self.m.rt_global("main_part")
+    var code: List<Op> = []
+    for (k, part) in parts.funcs.iter().enumerate() {
+        if !parts.suspends {
+            code.push(.Call(part))
+            continue
+        }
+        // Resuming, the parts before the one that suspended are done.
+        for op in [Op.GlobalGet(part_at), .I32(k), I32_LE_U, .If(None), .I32(k), .GlobalSet(part_at), .Call(part), .GlobalGet(self.m.rt_global("mode")), .I32(1), I32_EQ, .If(None), RETURN, END, END] {
+            code.push(op)
+        }
+    }
+    self.m.define_func(func, function_code([], code))
+    if parts.suspends {
+        self.m.declare(func)
+    }
+    func
+}
+
+/// The export `name`, which runs `main`: `run(args: list<string>) -> result<_, string>`, as
+/// the canonical ABI lowers it, with the arguments' address and length in, and the result's
+/// address out.
+pub fn Compiler.run_export(self, name: Str, main: Int, suspends: Bool) {
+    let run = self.m.add_func(self.m.rt_type("run"))
+    self.m.name_func(run, name)
+    // A program that can suspend runs as tasks.
+    let start = if suspends { [Op.RefFunc(main), .Call(self.m.rt("run_program"))] } else { [Op.Call(main)] }
+    let caught = [Op.Block(Some(.Ref(self.m.rt_type("bytes")))), .Try { tag: self.m.rt_tag("fail"), label: 0 }]
+    self.m.define_func(run, function_code([], caught + start + [END, .Call(self.m.rt("ok_result")), RETURN, END, .Call(self.m.rt("err_result"))]))
+    self.m.export_func(name, run)
+}
+
+// Top-level statements.
+
+/// A top-level statement, in `main` or a part of it.
+fn Gen.top_level(self, stmt: Stmt) -> Result<Nil, Str> {
+    let sites = self.can_suspend() && self.stmt_has_sites(stmt.kind)
+    self.resumable(sites, None, fn() {
+        // A resource that the statement makes and does not keep.
+        var made: Option<(Int, Ty)> = None
+        match stmt.kind {
+            // The build checked it.
+            .Expr(_) if stmt.comptime => {}
+            .Fn(_) | .Type(_) => {}
+            .Let { name, value, .. } => if stmt.comptime { self.top_const(name)? } else { self.top_let(name, value)? },
+            .Unpack { pattern, value } => self.top_unpack(pattern, value)?,
+            .Expr(value) if self.ends_after(value) is Some(_) => {
+                self.stmt(stmt.kind)?
+                let ty = self.kept_type(value)
+                made = Some((self.stash(self.val(ty)), ty))
+            }
+            kind => {
+                self.stmt(kind)?
+                self.emit(DROP)
+            }
+        }
+        if let Some((local, ty)) = made {
+            self.emit(.LocalGet(local))
+            self.emit(.Call(self.c.drop(ty)?))
+        }
+        Ok(nil)
+    })
+}
+
+/// The build worked it out: its value goes in as it is.
+fn Gen.top_const(self, name: Name) -> Result<Nil, Str> {
+    let value = self.c.built.get(name.means).ok_or("{name.means} has no value from the build")?
+    self.constant_value(value, self.c.globals[name.means].1)?
+    self.set_global(name.means)
+    Ok(nil)
+}
+
+fn Gen.top_let(self, name: Name, value: Expr) -> Result<Nil, Str> {
+    self.take(value)?
+    let ty = self.ty(value)
+    if name.means != "_" {
+        self.fill_global(name.means, ty)?
+        return Ok(nil)
+    }
+    // A resource that it holds drops once the program is done: the next `_`, maybe of
+    // another type, retires it.
+    if let Some((_, held)) = self.c.globals.get("_") {
+        self.retire_global("_", held)?
+        let _ = self.c.globals.remove("_")
+    }
+    self.emit(if self.c.checker.is_affine(ty) { .GlobalSet(self.c.define_global("_", ty)) } else { DROP })
+    Ok(nil)
+}
+
+/// Give the global `name` the value on the stack. One defined again drops what it held once
+/// the program is done.
+fn Gen.fill_global(self, name: Str, ty: Ty) -> Result<Nil, Str> {
+    if self.c.checker.is_affine(ty) {
+        self.retire_global(name, ty)?
+    }
+    self.set_global(name)
+    Ok(nil)
+}
+
+/// `let (a, b) = value`: its names are globals.
+fn Gen.top_unpack(self, pattern: Pattern, value: Expr) -> Result<Nil, Str> {
+    self.take(value)?
+    let ty = self.ty(value)
+    let apart = Apart { named: [], unnamed: [] }
+    self.take_apart(pattern, self.stash(self.val(ty)), ty, apart)?
+    // What the pattern does not name drops; then the globals take the rest, as a `let` each.
+    self.drop_all(take(apart.unnamed))?
+    for (name, local, part) in apart.named {
+        if self.c.checker.is_affine(part) {
+            self.retire_global(name, part)?
+        }
+        self.emit(.LocalGet(local))
+        self.set_global(name)
+    }
+    Ok(nil)
+}
+
+/// The parts of a value that a top-level `let` names, in locals, and those holding resources
+/// that it does not.
+class Apart {
+    var named: List<(Str, Int, Ty)>,
+    var unnamed: List<(Int, Ty)>,
+}
+
+/// Take apart the tuple or record in the local `whole`, a `ty`.
+fn Gen.take_apart(self, pattern: Pattern, whole: Int, ty: Ty, to: Apart) -> Result<Nil, Str> {
+    match pattern {
+        .Bind(name) => to.named.push((name.means, whole, ty)),
+        .Any => if self.c.checker.is_affine(ty) { to.unnamed.push((whole, ty)) },
+        _ => {
+            let Some(.Record { ty: made, fields }) = self.c.shapes.shape_of(ty) else { return Err("a {ty.shown()} does not come apart") }
+            for (i, (part, part_ty)) in inner_patterns(pattern, fields).iter().enumerate() {
+                self.get_field(local: whole, ty: made, field: i)
+                self.take_apart(part, self.stash(self.val(part_ty)), part_ty, to)?
+            }
+        }
+    }
+    Ok(nil)
+}
+
+// A test's program: its top-level `let`s, then the test. Nothing stands in for what the file
+// imports, so calling that fails the test, but a top-level `let` that needs it (a driver's
+// device) only stays unset.
+
+/// An import of a file whose tests run: what it takes and gives, and the error that calling
+/// it is.
+pub record Absent { params: List<Ty>, ret: Ty, message: Str }
+
+/// The code of the file `stmts` for its tests: an export `test-0` and so on for each, which
+/// gives the file's variables their values and then runs that test, each in an instance of
+/// its own. `tests` are the places of the file's tests, in the order to export them.
+pub fn Compiler.tests(self, stmts: List<Stmt>, tests: List<U32>, imports: List<Absent>, marked: Bool) -> Result<Nil, Str> {
+    if marked {
+        self.import_marks()
+    }
+    self.absent_imports(imports)
+    let lets = consts_first(stmts.iter().filter(fn(stmt) { stmt.kind is .Let { .. } | .Unpack { .. } }).to_list())
+    self.define_globals(lets)
+    var setup: List<Int> = []
+    var suspends = false
+    for stmt in lets {
+        let one = self.parts([stmt], "let")?
+        suspends = suspends || one.suspends
+        for part in one.funcs {
+            setup.push(self.unless_missing(part, stmt)?)
+        }
+    }
+    let end = self.drop_part()?
+    for (i, test) in tests.iter().enumerate() {
+        let code = self.parts([stmts[int(test)]], "test.{i}")?
+        let all = Parts { funcs: setup + code.funcs + end, suspends: suspends || code.suspends }
+        self.run_export("test-{i}", self.join("test.{i}", all), all.suspends)
+    }
+    self.finish_copies()
+}
+
+/// A function for each import that fails with its error, having set the global `missing`.
+fn Compiler.absent_imports(self, imports: List<Absent>) {
+    if imports.len() == 0 {
+        return nil
+    }
+    let missing = self.variable(.I32, "test.missing")
+    self.missing = Some(missing)
+    for one in imports {
+        let vals = one.params.iter().map(fn(ty) { self.shapes.val(ty) }).to_list()
+        let func = self.m.add_func(self.m.func_type(params: vals, results: [self.shapes.val(one.ret)]))
+        let (number, at, text) = self.m.text(one.message)
+        self.m.define_func(func, function_code([], [.I32(1), .GlobalSet(missing), .I32(number), .I32(at), .I32(one.message.byte_len()), .Call(text), .Call(self.m.rt("fail")), UNREACHABLE]))
+        self.host_imports.push(func)
+    }
+}
+
+/// A function that calls `part`, the code of the `let` `stmt`, and fails if that does, unless
+/// that set `missing`: then the `let` stays unset.
+fn Compiler.unless_missing(self, part: Int, stmt: Stmt) -> Result<Int, Str> {
+    let Some(missing) = self.missing else { return Ok(part) }
+    let func = self.m.add_func(self.m.func_type(params: [], results: []))
+    let gen = self.top_gen("let.try")
+    let failed = gen.local(.Ref(self.m.rt_type("bytes")))
+    gen.guarded(failed, fn() {
+        gen.emit(.Call(part))
+        Ok(nil)
+    })?
+    gen.emit_all([.GlobalGet(missing), I32_EQZ])
+    gen.when(fn() {
+        gen.throw_first(failed)
+        gen.emit(ELSE)
+        for name in stmt.let_names() {
+            gen.emit_all([.I32(1), .GlobalSet(self.unset[name])])
+        }
+    })
+    gen.emit_all([.I32(0), .GlobalSet(missing)])
+    gen.define(func)?
+    Ok(func)
+}

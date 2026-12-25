@@ -3,6 +3,8 @@
 /// What is wrong with `result`, if anything.
 fn wrong(result: Result<Nil, Str>) -> Str { match result { Ok(_) => "", Err(e) => e } }
 
+let HERE = Pos { line: 3, col: 1 }
+
 test "locals are used, and changed if they can be" {
     let checker = Checker.new()
     checker.at = HERE

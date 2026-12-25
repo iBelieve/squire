@@ -176,7 +176,7 @@ struct Words(Vec<(u32, Rc<str>)>);
 impl Words {
     fn new(text: &str) -> Words {
         let mut words = Words(Vec::new());
-        for token in lex(text).unwrap_or_default() {
+        for token in lex(text).expect("the code was read already") {
             match token.tok {
                 Tok::Ident(name) => words.0.push((token.line, name)),
                 Tok::Interp(pieces) => {

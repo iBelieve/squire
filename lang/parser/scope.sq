@@ -372,5 +372,3 @@ pub fn hides_built_in(key: Str, method: Str) -> Result<Nil, Str> {
         _ => Ok(nil),
     }
 }
-
-let HERE = Pos { line: 3, col: 1 }

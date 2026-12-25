@@ -1,0 +1,52 @@
+// Tests of concrete.sq.
+use @/known/{Body, TypeInfo}
+use @/package/code_only
+use @/tree/Stmt
+use @/types/{INT, function, option}
+
+test "types become concrete" {
+    let eff = Eff.Params([1])
+    let ty = Ty.Fn { params: [.Param(0), .Var(7)], ret: .List(.Param(1)), eff }
+    assert_eq(ty.concrete([INT], effs: [false, true]), .Fn { params: [INT, .Nil], ret: .List(.Nil), eff: .Suspends })
+    assert_eq(ty.concrete([INT, .Str], effs: [true, false]).erased(), function([INT, .Nil], ret: .List(.Str)))
+    assert_eq((eff.suspends_with([]), NEVER.suspends_with([]), Eff.Node(1).suspends_with([])), (true, false, true))
+}
+
+test "a copy of a function has a name" {
+    assert_eq((copy_name("f", [INT, .Str]), copy_name("f", [])), ("f<Int, Str>", "f"))
+}
+
+test "a use of a function says what its parameters are" {
+    let pattern = Ty.Fn { params: [.List(.Param(1)), .Fn { params: [.Param(1)], ret: .Tuple([.Param(0)]), eff: .Params([0]) }], ret: .Iter { item: .Param(0), eff: .Params([1]) }, eff: NEVER }
+    let actual = Ty.Fn { params: [.List(INT), .Fn { params: [.Bool], ret: .Tuple([.Str]), eff: .Suspends }], ret: .Iter { item: .Str, eff: NEVER }, eff: NEVER }
+    assert_eq(pattern.arguments(actual, args: 3, effs: 2), ([.Str, INT, .Nil], [true, false]))
+    let named = Ty.Named { name: "Box", args: [.Param(0)] }
+    assert_eq(named.arguments(Ty.Named { name: "Box", args: [.Char] }, args: 1, effs: 0), ([.Char], []))
+}
+
+test "what holds lists" {
+    let of = fn(arg: Ty) { Ty.Named { name: "Box", args: [arg] } }
+    let plain = known_with("Box", [("a", .Param(0)), ("b", option(of(.Param(0))))], is_class: false)
+    assert_eq([plain.has_lists(of(INT)), plain.has_lists(of(.Bytes)), plain.has_lists(.Tuple([INT, .List(INT)])), plain.has_lists(.Param(0))], [false, true, true, true])
+    assert_eq((plain.holds(ty: of(.Str), part: .Str), plain.holds(ty: of(.List(.Str)), part: .Str), plain.holds(ty: of(INT), part: .Str)), (true, false, false))
+    let object = known_with("Box", [("a", .Param(0))], is_class: true)
+    assert_eq((object.has_lists(of(.Bytes)), object.has_lists(.Named { name: "Gone", args: [] })), (false, false))
+    // Each of these holds one of more parts.
+}
+
+test "an impl is for a type" {
+    let target = fn(source: Str) {
+        let stmts = match code_only(source, line: 1) { Ok(stmts) => stmts, Err(_) => [] }
+        match stmts.first() { Some(Stmt { kind: .Impl(def), .. }) => def.target_type(), _ => Ty.Nil }
+    }
+    let of = fn(name: Str) { target("impl Show for {name} {{ fn show(self) -> Str {{ \"\" }} }}") }
+    assert_eq(["Bool", "Float", "Char", "Str", "Bytes", "U8x16", "Mask16", "Range"].iter().map(of).to_list(), [.Bool, .Float, .Char, .Str, .Bytes, .U8x16, .Mask16, .Range])
+    assert_eq((of("Int"), of("Point")), (INT, .Named { name: "Point", args: [] }))
+}
+
+/// What is known of a record `Name` with these fields.
+pub fn known_with(name: Str, fields: List<(Str, Ty)>, is_class: Bool) -> Known {
+    let known = Known.new()
+    known.define_type(name, TypeInfo { generics: ["T"], bounds: [[]], body: Body.Record(fields), is_class, is_resource: false, vars: [], defaults: [], rules: [] })
+    known
+}

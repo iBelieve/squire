@@ -675,3 +675,12 @@ print([1, 2].repeat(n).len())
 print([1].repeat(268435457).len())
 ---
 print([1].repeat(1_048_576).len())
+---
+// A small list of numbers changes in place, also where code takes an item out.
+fn swapped(a: Int) -> Int {
+    var w = [a, a + 1]
+    let old = replace(w[0], 9)
+    w[1] += old
+    w[0] * 100 + w[1]
+}
+print(swapped(3))

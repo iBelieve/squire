@@ -304,12 +304,11 @@ fn Walk.fitting(self, things: Things, ty: Ty) -> Things {
     if holds.has_functions {
         return things
     }
-    let text = ty.unique()
     var other = NOTHING
     for n in things.numbers() {
         if let .Param(i) | .Within(i) = self.things[n].what {
             let given = self.pass.holds(self.params[i])
-            if !given.has_functions && !given.types.contains(text) {
+            if !given.has_functions && !given.types.contains(ty) {
                 other = other.and(only(n))
             }
         }
@@ -852,8 +851,7 @@ fn Walk.set_field(self, into: Things, base: Expr, field: Str, value: Things) {
 /// Walk `expr`, for what its value may be.
 fn Walk.expr(self, expr: Expr) -> Things {
     self.at = expr.at
-    let kind = match (expr.kind, expr.note.means) { (.For { .. }, _) | (_, None) => expr.kind, (_, Some(longer)) => longer.kind }
-    let value = self.value(expr, kind, self.node())
+    let value = self.value(expr, expr.runs(), self.node())
     match expr.note.ty { Some(ty) => self.fitting(value, ty), None => value }
 }
 
@@ -1028,12 +1026,7 @@ fn Walk.called(self, expr: Expr, node: Int, value: Things) -> Things {
 
 /// Every argument that the call `expr` of a function passes, those it leaves out too.
 fn Walk.args(self, expr: Expr, args: List<Arg>, receiver: Option<Expr> = None) -> List<Things> {
-    var all = args.iter().map(fn(arg) { arg.value }).to_list()
-    if let Some(filled) = expr.note.filled {
-        for (place, value) in filled.defaults {
-            all.insert(place, value)
-        }
-    }
+    var all = expr.all_args(args)
     if let Some(on) = receiver {
         all.insert(0, on)
     }

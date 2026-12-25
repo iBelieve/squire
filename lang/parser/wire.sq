@@ -13,16 +13,13 @@
 // wire_checked.sq has what a tree that is checked says besides.
 use @/checker/Checker
 use @/lexer/{Token, Piece, Pos}
+use @/notes/Note
 use @/package/{Faked, Kind, Parsed, Placed, Program}
 use @/tree/{Arg, Arm, CaseDef, CaseName, Contract, Doc, Expr, FieldDef, FieldValue, File, Function, Generic}
 use @/tree/{ImplDef, Integer, InterfaceUse, Maker, Mention, Name, Named, Needed, Op, Package, Param, Pattern}
 use @/tree/{Stmt, StmtKind, TraitDef, Type, TypeDef, Used}
 
-/// How many numbers a part of them has: fewer than the most a list holds.
-let PART = 1 << 19
-
 pub class Writer {
-    var parts: List<List<U32>>,
     var numbers: List<U32>,
     var texts: List<Str>,
     var floats: List<Float>,
@@ -31,24 +28,18 @@ pub class Writer {
     /// For a tree that is checked: what the types noted in it turned out to be. Then
     /// each expression has its note too (wire_checked.sq).
     checker: Option<Checker>,
+    /// The note of each of those expressions, which goes by its place here.
+    var notes: List<Note>,
 }
 
 pub fn Writer.new(checker: Option<Checker> = None) -> Writer {
-    Writer { parts: [], numbers: [], texts: [], floats: [], known: Map(), checker }
+    Writer { numbers: [], texts: [], floats: [], known: Map(), checker, notes: [] }
 }
 
-/// The parts of the numbers, the texts and the floats.
-pub fn Writer.finish(self) -> (List<List<U32>>, List<Str>, List<Float>) {
-    self.parts.push(take(self.numbers))
-    (self.parts, self.texts, self.floats)
-}
+/// The numbers, the texts and the floats.
+pub fn Writer.finish(self) -> (List<U32>, List<Str>, List<Float>) { (take(self.numbers), take(self.texts), take(self.floats)) }
 
-pub fn Writer.put(self, n: U32) {
-    if self.numbers.len() == PART {
-        self.parts.push(take(self.numbers))
-    }
-    self.numbers.push(n)
-}
+pub fn Writer.put(self, n: U32) { self.numbers.push(n) }
 
 pub fn Writer.flag(self, b: Bool) { self.put(if b { 1 } else { 0 }) }
 

@@ -1,0 +1,558 @@
+// The code of one function as it is made: its instructions, its locals, the labels of its
+// blocks, and what its names mean.
+//
+// Every expression leaves exactly one value of its type on the stack (a Nil is an i32 0), so
+// a block's value is its last statement's. Control flow is structured: `if`, loops and
+// `match` are blocks, and `break`, `continue` and `return` branch out of them.
+use @/compiler/Compiler
+use @/concrete/lent
+use @/notes/Note
+use @/ops/{END, I32_ADD, I32_GE_U, Op, UNREACHABLE, Val, function_code}
+use @/sites/Suspending
+use @/structs/{EXTEND, EXTEND_U, WRAP, packed}
+use @/tree/{Expr, Function, Name, Stmt}
+use @/types/{Ty, Width}
+
+/// The most locals that a function may have: what engines accept.
+let MAX_LOCALS = 50_000
+
+/// The runtime's functions that always fail.
+pub let NEVER_RETURN = [
+    "fail", "fail_assert", "fail_todo", "fail_overflow", "fail_div0", "fail_index", "fail_index_in", "fail_place",
+    "fail_walked", "fail_walked_in", "fail_pop", "fail_empty_in", "fail_too_long", "fail_too_long_in", "fail_slice",
+    "fail_slice_in", "fail_byte_at", "fail_added",
+]
+
+/// What a copy of a function is for: its type arguments, and whether each of its effect
+/// parameters suspends. If it is for calls that are right for all that the function asks of
+/// them, it does not check that: `right` has the notes of those conditions.
+pub record For { types: List<Ty>, effs: List<Bool>, right: List<Note> = [] }
+
+/// How code reaches a name.
+pub enum Binding {
+    Local(Int),
+    /// In a box, of this struct type, that a local holds.
+    Boxed { local: Int, ty: Int },
+    /// Captured by this closure: a field of its struct `env`, which the local holds.
+    Captured { local: Int, env: Int, field: Int },
+    /// A box that this closure captured.
+    CapturedBox { local: Int, env: Int, field: Int, ty: Int },
+    /// A Range: where it starts and ends, in two locals.
+    Range { start: Int, end: Int },
+    /// An Iter: no value, but the call that makes it.
+    Iter(IterCall),
+    /// A function literal passed to code compiled into its caller: a call of it is its code.
+    Closure(ClosureArg),
+    /// The function `name` passed to such code: a call of it is one of the function.
+    Function { name: Str, value: Int },
+    /// Always this number.
+    Constant(Op),
+    /// Code that makes the value, once it is needed.
+    Late(List<Op>),
+    /// The parts of a string that is made once it is needed, or never.
+    Text(List<TextPart>),
+    /// A list held in locals, an item in each (split.sq).
+    Split(List<Int>),
+}
+
+/// A part of a string. Its values are in locals that nothing sets again, or numbers.
+pub enum TextPart {
+    Text(Str),
+    /// A string, number, character or Bool.
+    Value { of: Binding, ty: Ty },
+    /// The bytes of a string from `start` to `end`, which are checked.
+    Slice { of: Binding, start: Binding, end: Binding },
+}
+
+/// The call that makes an Iter, with its arguments evaluated.
+pub record IterCall {
+    name: Str,
+    def: Function,
+    copy: For,
+    args: List<Binding>,
+    /// Whether something else owns its items, which it only lends.
+    lends: Bool,
+    /// What this call uses, and those of the Iters it is given: the loop or the call that uses
+    /// it gives that up when it is done.
+    passed: Passed,
+}
+
+/// What a call was lent, and was made for it, both to give up after it. Each is a local and
+/// its type.
+pub record Passed {
+    /// What is in use that stays where it is.
+    lent: List<(Int, Ty)>,
+    /// What was made just to be lent.
+    temps: List<(Int, Ty)>,
+}
+
+pub let NOTHING_PASSED = Passed { lent: [], temps: [] }
+
+/// A loop using an Iter: its body runs where the Iter's code yields.
+pub record Consumer {
+    name: Str,
+    is_boxed: Bool,
+    item: Ty,
+    body: List<Stmt>,
+    /// Whether the loop is only lent its items: it has a loan of each, if their type says so.
+    is_lent: Bool,
+    /// The label after the loop (`break`), and how many frames were open inside the loop's
+    /// own.
+    done: Int,
+    frames: Int,
+    /// How many Iters were being compiled where the loop is.
+    level: Int,
+    /// What the Iter's Bytes become a list of first (`Gen.chunks_at_once`).
+    list_of: Option<Width>,
+}
+
+/// An Iter's code being compiled for `consumer`, and what names mean around it.
+pub record Expansion { consumer: Consumer, outer: Context }
+
+/// A function literal passed to code compiled into its caller. It is a value as well, for
+/// any other use.
+pub record ClosureArg { def: Function, ty: Ty, value: Int, captured: List<(Str, Binding)>, copy: For }
+
+/// A loop whose body is being compiled: the labels that `break` and `continue` go to, and
+/// how many frames were open outside the loop, and outside this round of it.
+pub record Loop { done: Int, next: Int, outside: Int, round: Int }
+
+/// A list that a loop walks: its local and struct type, and the local that is 1 until the
+/// walk ends.
+pub record Walk {
+    list: Int,
+    ty: Int,
+    on: Int,
+    /// If the loop may wait, the local with the runtime's note of it (`$walk`), for tasks that
+    /// change the list meanwhile.
+    noted: Option<Int>,
+    /// Whether it is a list of resources, which may drop once the walk ends.
+    owns: Bool,
+}
+
+/// A list in the local `list` that only the `let` name in the local `name` reads, and the
+/// statement of its block that is the last to use the name.
+pub record Reading { list: Int, name: Int, ty: Ty, until: Int }
+
+/// Where `return` goes in a function compiled into its caller: the label after its code,
+/// the local for its value (none for an Iter's code, whose `return` ends it), and how many
+/// frames were open outside it.
+pub record Inline { label: Int, result: Option<Int>, frames: Int }
+
+/// What names mean in the code being compiled, and where `break`, `continue` and `return`
+/// go. Code compiled in place has its own.
+pub class Context {
+    var scopes: List<List<(Str, Binding)>>,
+    var loops: List<Loop>,
+    /// For each `IfAll` whose conditions are being compiled, the innermost last: the label
+    /// that its else is at, and how many frames were open outside it.
+    var elses: List<(Int, Int)>,
+    var copy: For,
+    /// The function's result type.
+    ret: Ty,
+    var inline: Option<Inline>,
+}
+
+/// The functions being compiled in place, and the locals that they use.
+pub class Inlining {
+    /// Each function whose code this is, the innermost last: none goes into itself.
+    var names: List<Str>,
+    /// How much more code may go in the innermost one.
+    var left: Option<Int>,
+    /// The locals that the innermost one has used.
+    var used: List<Int>,
+    /// The locals of those that are done, to use again: a function that can suspend saves
+    /// all its locals each time it does.
+    var free: List<(Val, Int)>,
+}
+
+/// A part of a value matched, holding a resource, that the pattern does not name.
+pub record LeftOut {
+    local: Int,
+    ty: Ty,
+    /// It is left out only if each of these locals holds the number beside it: the patterns
+    /// between `|`s it is in, and which of them fits.
+    when: List<(Int, Int)>,
+}
+
+/// The pattern being compiled.
+pub class Matching {
+    /// Whether the names that it binds are lent what they name.
+    var lending: Bool,
+    /// Whether what gets names is lent by a function: the names lend it on, and it ends with
+    /// their scope.
+    var is_loan: Bool,
+    /// Whether it is a `let`'s, whose boxed names have boxes from when the block started.
+    var unpacking: Bool,
+    /// If it matches, and does not lend, these drop.
+    var left_out: List<LeftOut>,
+    /// Between `|`s: what it names, each with the local that its value is in. They are bound
+    /// once one of the patterns fits.
+    var named: Option<List<(Name, Int, Ty)>>,
+}
+
+pub class Gen {
+    c: Compiler,
+    params: Int,
+    /// The types of its parameters, and then of its locals.
+    var locals: List<Val>,
+    var code: List<Op>,
+    var context: Context,
+    /// How many blocks are open: labels are numbered by this.
+    var depth: Int,
+    /// What leaving code has to drop, the innermost last: for each block, the locals that
+    /// own a resource, and for each call whose arguments run, what it has taken so far.
+    var frames: List<List<(Int, Ty)>>,
+    /// The lists that loops are walking, and those that names only read, each with its frame.
+    var walking: List<(Int, Walk)>,
+    /// The values in locals that code uses where they stay, innermost last, each with its
+    /// frame: leaving the frame ends that.
+    var lends: List<(Int, (Int, Ty))>,
+    var reading: List<(Int, Reading)>,
+    /// Locals that short pieces of code share.
+    var scratch: List<(Val, Int, Int)>,
+    /// Locals that are lent a resource: never moved or dropped here.
+    var lent: Set<Int>,
+    /// The function's name, for the name section and its closures' names.
+    var name: Str,
+    /// The first name of each local, for the name section.
+    var local_names: Map<Int, Str>,
+    /// If its code writes a Stream, the local with the writer.
+    var writer: Option<Int>,
+    /// Whether it is top-level code, or a test's.
+    var is_top: Bool,
+    /// The Iters whose code is being compiled, each within the one before.
+    var expansions: List<Expansion>,
+    /// How many calls are being compiled in place, one inside another, because they take or
+    /// make an Iter.
+    var inlined: Int,
+    /// The Iter that the code of a function making one without yielding ended with, and what
+    /// that uses.
+    var handed_on: Option<(IterCall, Passed)>,
+    matching: Matching,
+    suspending: Suspending,
+    inlining: Inlining,
+}
+
+/// The code of a function `name` with parameters of these types.
+pub fn Gen.new(c: Compiler, name: Str, copy: For, params: List<Val>, ret: Ty) -> Gen {
+    Gen {
+        c,
+        params: params.len(),
+        locals: list(params),
+        code: [],
+        context: Context { scopes: [], loops: [], elses: [], copy, ret, inline: None },
+        depth: 0,
+        frames: [],
+        walking: [],
+        lends: [],
+        reading: [],
+        scratch: [],
+        lent: Set(),
+        name,
+        local_names: Map(),
+        writer: None,
+        is_top: false,
+        expansions: [],
+        inlined: 0,
+        handed_on: None,
+        matching: Matching { lending: false, is_loan: false, unpacking: false, left_out: [], named: None },
+        suspending: Suspending.new(c),
+        inlining: Inlining { names: [], left: None, used: [], free: [] },
+    }
+}
+
+/// Finish it as the function `index` of the module.
+pub fn Gen.define(self, index: Int) -> Result<Nil, Str> {
+    let m = self.c.m
+    m.name_func(index, self.name)
+    m.name_locals(index, self.local_names.iter().to_list())
+    let (ops, locals) = packed(self.code, m.layouts, self.locals)
+    let needed = locals.len() - self.params
+    if needed > MAX_LOCALS {
+        return Err("a function needs {needed} WebAssembly locals, more than the {MAX_LOCALS} engines accept: split it into smaller functions")
+    }
+    m.define_func(index, function_code(locals.iter().skip(self.params).to_list(), ops))
+    Ok(nil)
+}
+
+/// The type of a value here: concrete, as this copy of the function has it.
+pub fn Gen.concrete(self, ty: Ty) -> Ty { ty.concrete(self.context.copy.types, effs: self.context.copy.effs) }
+
+/// The type of what an expression gives, for code that only uses that: a secret is as what it
+/// is a secret of.
+pub fn Gen.ty(self, expr: Expr) -> Ty { self.shown_ty(expr).open() }
+
+/// The type of what an expression gives as it shows, which a secret does not.
+pub fn Gen.shown_ty(self, expr: Expr) -> Ty { self.concrete(expr.note.ty.unwrap_or(Ty.Nil)).unlent() }
+
+/// The type of what an expression gives, for code that keeps or drops that: it says whether
+/// it is lent.
+pub fn Gen.kept_type(self, expr: Expr) -> Ty {
+    let ty = self.concrete(expr.note.ty.unwrap_or(Ty.Nil))
+    if expr.note.is_lent && self.c.checker.is_affine(ty) { lent(ty) } else { ty }
+}
+
+pub fn Gen.val(self, ty: Ty) -> Val { self.c.shapes.val(ty) }
+
+// Instructions.
+
+pub fn Gen.emit(self, op: Op) { self.code.push(op) }
+
+pub fn Gen.emit_all(self, ops: List<Op>) {
+    for op in ops {
+        self.code.push(op)
+    }
+}
+
+/// Call a function of the runtime. One that always fails does not come back: saying so keeps
+/// the values that the code around it uses out of the stack.
+pub fn Gen.run(self, name: Str) {
+    self.emit(.Call(self.c.m.rt(name)))
+    if NEVER_RETURN.contains(name) {
+        self.emit(UNREACHABLE)
+    }
+}
+
+/// Take back an integer constant, if the code so far ends with one (an integer's, or a
+/// character's made an integer).
+pub fn Gen.take_constant(self) -> Option<Int> {
+    let n = self.code.len()
+    match self.code.last()? {
+        .I64(value) => {
+            let _ = self.code.pop()
+            Some(value)
+        }
+        op if op == EXTEND_U && n > 1 => {
+            let .I32(value) = self.code[n - 2] else { return None }
+            let _ = self.code.pop()
+            let _ = self.code.pop()
+            Some(value & 0xffff_ffff)
+        }
+        _ => None,
+    }
+}
+
+/// Take back the constant that the code so far ends with, if it does: an integer, a
+/// character or a Bool.
+pub fn Gen.take_number(self) -> Option<Op> {
+    if self.code.last() is Some(.I32(_)) {
+        return Some(self.code.pop())
+    }
+    self.take_constant().map(fn(n) { Op.I64(n) })
+}
+
+/// Push the start and the end of the Range on the stack in its place. One that the code so far
+/// ends with making is not made.
+pub fn Gen.range_ends(self) {
+    let range = self.c.m.rt_type("range")
+    if self.code.last() == Some(.New(range)) {
+        let _ = self.code.pop()
+        return nil
+    }
+    let local = self.local(.Ref(range))
+    self.emit_all([.LocalTee(local), .Get { ty: range, field: 0 }])
+    self.get_field(local, ty: range, field: 1)
+}
+
+/// Cut the i64 on the stack to an i32. One that was just made of an i32 is that again: the
+/// parts of a calculation on 32-bit integers are i64s only where something else looks.
+pub fn Gen.wrap(self) {
+    if let Some(n) = self.take_constant() {
+        // The number with these lowest 32 bits.
+        self.emit(.I32((n << 32) >> 32))
+        return nil
+    }
+    let last = self.code.last()
+    if last == Some(EXTEND_U) || last == Some(EXTEND) {
+        let _ = self.code.pop()
+    } else {
+        self.emit(WRAP)
+    }
+}
+
+/// Push a string.
+pub fn Gen.text(self, text: Str) {
+    let (number, at, make) = self.c.m.text(text)
+    self.emit_all([.I32(number), .I32(at), .I32(text.byte_len()), .Call(make)])
+}
+
+/// Do `then` if the i32 on the stack is not 0.
+pub fn Gen.when(self, then: sync fn()) {
+    let _ = self.open(.If(None))
+    then()
+    self.close()
+}
+
+/// Do `body` with the i32 in the local `i` as each number from what it is to below what
+/// `end` pushes.
+pub fn Gen.count_to(self, i: Int, end: sync fn(), body: sync fn() -> Result<Nil, Str>) -> Result<Nil, Str> {
+    let done = self.open(.Block(None))
+    let top = self.open(.Loop)
+    self.emit(.LocalGet(i))
+    end()
+    self.emit(I32_GE_U)
+    self.br_if(done)
+    body()?
+    self.emit_all([.LocalGet(i), .I32(1), I32_ADD, .LocalSet(i)])
+    self.br(top)
+    self.close()
+    self.close()
+    Ok(nil)
+}
+
+/// Open a block, a loop or an if: its label.
+pub fn Gen.open(self, op: Op) -> Int {
+    self.emit(op)
+    self.depth += 1
+    self.depth
+}
+
+pub fn Gen.close(self) {
+    self.emit(END)
+    self.depth -= 1
+}
+
+pub fn Gen.br(self, label: Int) { self.emit(.Br(self.depth - label)) }
+
+pub fn Gen.br_if(self, label: Int) { self.emit(.BrIf(self.depth - label)) }
+
+/// Go to `labels[i]` for the i32 `i` on the stack, or to `default`.
+pub fn Gen.br_table(self, labels: List<Int>, default: Int) {
+    self.emit(.BrTable { labels: labels.iter().map(fn(label) { self.depth - label }).to_list(), default: self.depth - default })
+}
+
+// Locals.
+
+/// A local for a value of this type.
+pub fn Gen.local(self, val: Val) -> Int {
+    if self.inlining.left is None {
+        return self.new_local(val)
+    }
+    let local = self.free_local(val)
+    self.inlining.used.push(local)
+    local
+}
+
+/// A local that nothing used before.
+fn Gen.new_local(self, val: Val) -> Int {
+    self.locals.push(val)
+    self.locals.len() - 1
+}
+
+/// A local that code compiled in place used before, or a new one.
+pub fn Gen.free_local(self, val: Val) -> Int {
+    var at = self.inlining.free.len() - 1
+    while at >= 0 {
+        if self.inlining.free[at].0 == val {
+            let (_, local) = self.inlining.free[at]
+            // The last takes its place.
+            let last = self.inlining.free.pop()
+            if at < self.inlining.free.len() {
+                self.inlining.free[at] = last
+            }
+            return local
+        }
+        at -= 1
+    }
+    self.new_local(val)
+}
+
+/// The code compiled in place that used these locals is done.
+pub fn Gen.free_locals(self, locals: List<Int>) {
+    for local in locals {
+        self.inlining.free.push((self.locals[local], local))
+    }
+}
+
+/// Scratch local `n` of this type: every short piece of code that sets and reads it with no
+/// other code in between shares it, so a long function needs a few, not one for each `+`.
+pub fn Gen.scratch_local(self, val: Val, n: Int) -> Int {
+    for (ty, i, local) in self.scratch {
+        if i == n && ty == val {
+            return local
+        }
+    }
+    if n > 0 {
+        let _ = self.scratch_local(val, n - 1)
+    }
+    let local = self.new_local(val)
+    self.scratch.push((val, n, local))
+    local
+}
+
+/// Put the value on the stack in a local of its own.
+pub fn Gen.stash(self, val: Val) -> Int {
+    let local = self.local(val)
+    self.emit(.LocalSet(local))
+    local
+}
+
+// Names.
+
+/// What `name` means here, if it is a local.
+pub fn Gen.lookup(self, name: Str) -> Option<Binding> {
+    for scope in self.context.scopes.rev() {
+        for (known, binding) in scope.rev() {
+            if known == name {
+                return Some(binding)
+            }
+        }
+    }
+    None
+}
+
+pub fn Gen.bind(self, name: Str, binding: Binding) {
+    // The names that the compiler makes start with a space. Locals of code compiled in place
+    // are used again, so have no one name.
+    if let .Local(local) | .Boxed { local, .. } = binding {
+        if self.inlining.left is None && !name.starts_with(" ") && !self.local_names.contains_key(local) {
+            self.local_names[local] = name
+        }
+    }
+    let scope = self.context.scopes.len() - 1
+    self.context.scopes[scope].push((name, binding))
+}
+
+/// Push the value that `binding` reaches.
+pub fn Gen.get(self, binding: Binding) {
+    match binding {
+        // No value: the checker lets an Iter be used only where it is compiled away.
+        .Iter(_) => self.emit(.I32(0)),
+        .Closure(ClosureArg { value: local, .. }) | .Function { value: local, .. } | .Local(local) => self.emit(.LocalGet(local)),
+        .Constant(op) => self.emit(op),
+        .Late(code) => self.emit_all(code),
+        .Range { start, end } => self.emit_all([.LocalGet(start), .LocalGet(end), .New(self.c.m.rt_type("range"))]),
+        .Text(_) => assert(false, "only a name's value makes the string"),
+        .Split(_) => assert(false, "a list held in locals is only named to reach an item"),
+        .Boxed { local, ty } => self.get_field(local, ty, field: 0),
+        .Captured { local, env, field } => self.get_field(local, ty: env, field: field),
+        .CapturedBox { local, env, field, ty } => {
+            self.get_field(local, ty: env, field: field)
+            self.emit(.Get { ty, field: 0 })
+        }
+    }
+}
+
+/// Push a field of the struct in a local.
+pub fn Gen.get_field(self, local: Int, ty: Int, field: Int) { self.emit_all([.LocalGet(local), .Get { ty, field }]) }
+
+/// Take the value on the stack off it, to `get` again: a number as it is, anything else in a
+/// local.
+pub fn Gen.keep(self, val: Val) -> Binding {
+    match self.take_number() { Some(number) => .Constant(number), None => .Local(self.stash(val)) }
+}
+
+/// Store the value in the local `value` to what `binding` reaches.
+pub fn Gen.set(self, binding: Binding, value: Int) {
+    match binding {
+        .Local(local) => self.emit_all([.LocalGet(value), .LocalSet(local)]),
+        .Boxed { local, ty } => self.emit_all([.LocalGet(local), .LocalGet(value), .Set { ty, field: 0 }]),
+        .CapturedBox { local, env, field, ty } => {
+            self.get_field(local, ty: env, field: field)
+            self.emit_all([.LocalGet(value), .Set { ty, field: 0 }])
+        }
+        // The checker lets these never change.
+        _ => {}
+    }
+}
