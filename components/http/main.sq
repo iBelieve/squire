@@ -23,12 +23,17 @@ use http/{Request as Sent, ResponseReader, Url}
 // The most bytes of a body `send` reads (system/net.sq says so too).
 const MAX_BODY = 256 * 1024
 
-// The longest a request and its response may take, or with `stream` its
-// headers, in seconds. Egress limits each write and read, but a server that
-// takes or sends a byte now and then would never end.
-const MAX_SECONDS = 60
+const SECOND = 1_000_000_000
 
-// How much of a request it writes at a time, looking at the clock between.
+const TOO_LONG = "the server took too long to answer"
+
+// The longest a request and its response may take, or with `stream` its
+// headers. Egress limits each write and read, but a server that takes or
+// sends a byte now and then would never end.
+const MAX_TIME = 60 * SECOND
+
+// How much of a request it writes at a time: what a server answers before it
+// has all of it says why it takes no more.
 const PIECE = 16 * 1024
 
 // The most connections it keeps. The network stack has few for all apps
@@ -45,20 +50,22 @@ let pool = Pool { kept: [] }
 // network stack's few sockets, which all apps share.
 const MAX_OPEN = 8
 
-// The longest a streamed body may bring nothing, in seconds, even if other
-// bytes come, such as the sizes of chunks.
+// The longest a body may bring nothing, in seconds, even if other bytes come,
+// such as the sizes of chunks.
 const MAX_QUIET = 30
 
 let places = Places { taken: 0 }
 
 provide squire:net/Http {
     fn stream(request: Request) -> Result<Incoming, Str> {
-        let (head, exchange) = await begin(sent(request)?, after(MAX_SECONDS))?
+        let asked = sent(request)?
+        let (head, exchange) = await in_time(fn() { await begin(asked) })?
         Ok(Incoming { head: head, body: body_of(exchange) })
     }
 
     fn send(request: Request) -> Result<Response, Str> {
-        await whole(sent(request)?)
+        let asked = sent(request)?
+        await in_time(fn() { await whole(asked) })
     }
 
     fn get(url: Str, headers: List<(Str, Str)> = []) -> Result<Response, Str> {
@@ -98,7 +105,7 @@ resource Exchange {
 
 /// The body of the response that comes in, which ends the exchange.
 fn body_of(own exchange: Exchange) -> Stream<Bytes, Str> {
-    while let Some(part) = await exchange.next(after(MAX_QUIET))? {
+    while let Some(part) = await exchange.next()? {
         yield part
     }
 }
@@ -163,10 +170,7 @@ fn Places.take(self) -> Result<Place, Str> {
 /// Wait a moment for a place, if all are taken. A body that the app has just
 /// left gives up its place as this component runs next, not at once.
 fn Places.wait(self) {
-    for _ in 0..10 {
-        if self.taken < MAX_OPEN { return nil }
-        await Timer.wait_for(u64(10_000_000))
-    }
+    let _ = await within(SECOND / 10, fn() { await until(fn() { self.taken < MAX_OPEN }) })
 }
 
 fn Place.drop(self) {
@@ -175,11 +179,10 @@ fn Place.drop(self) {
 
 /// Send `request` and read the whole response, or as much as `MAX_BODY`.
 fn whole(request: Sent) -> Result<Response, Str> {
-    let end = after(MAX_SECONDS)
-    let (head, exchange) = await begin(request, end)?
+    let (head, exchange) = await begin(request)?
     var body = bytes(0)
     var truncated = false
-    while let Some(part) = await exchange.next(end)? {
+    while let Some(part) = await exchange.next()? {
         let kept = min(part.len(), MAX_BODY - body.len())
         // Added in place: a server picks how many parts the body comes in,
         // so a part must not cost a copy of all before it.
@@ -195,15 +198,15 @@ fn whole(request: Sent) -> Result<Response, Str> {
 }
 
 /// Send `request`, on a connection kept from before if there is one, and
-/// read the response's head, by `end`.
-fn begin(request: Sent, end: U64) -> Result<(Head, Exchange), Str> {
+/// read the response's head.
+fn begin(request: Sent) -> Result<(Head, Exchange), Str> {
     // First, so that a bad request goes nowhere.
     let asked = request.head()?
     let url = request.url
     await places.wait()
     if let Some(connection) = pool.take(url) {
         let exchange = Exchange(request.method, url, Line { connection: connection, place: places.take()? })
-        match await exchange.start(head: asked, body: request.body, end) {
+        match await exchange.start(head: asked, body: request.body) {
             Ok(head) => return Ok((head, exchange))
             // The server may have closed the connection just as the
             // request went out. It is sent again if no answer came, and
@@ -218,13 +221,23 @@ fn begin(request: Sent, end: U64) -> Result<(Head, Exchange), Str> {
     let place = places.take()?
     let line = Line { connection: await Egress.connect(url.host, url.port)?, place: place }
     let exchange = Exchange(request.method, url, line)
-    let head = await exchange.start(head: asked, body: request.body, end)?
+    let head = await exchange.start(head: asked, body: request.body)?
     Ok((head, exchange))
 }
 
 /// The time in `seconds`.
 fn after(seconds: Int) -> U64 {
-    Clock.now() + u64(seconds) * u64(1_000_000_000)
+    Clock.now() + u64(seconds * SECOND)
+}
+
+/// What `work` gives, unless it takes too long. Then its connection is closed,
+/// once egress is done with the call that `work` waited for: that has a limit
+/// of its own, but the request gives its place up before.
+fn in_time<T>(work: fn() -> Result<T, Str>) -> Result<T, Str> {
+    match await within(MAX_TIME, work) {
+        Some(result) => result,
+        None => Err(TOO_LONG),
+    }
 }
 
 /// The response to a `method` request, which is still to be sent, to
@@ -233,14 +246,13 @@ fn Exchange.new(method: Str, url: Url, own line: Line) -> Exchange {
     Exchange { url: url, reader: ResponseReader(method), line: [line], is_sent: false, is_slow: false }
 }
 
-/// Send the request's `head` and `body`, and read the response's head, all by
-/// the time `end`.
-fn Exchange.start(self, head: Bytes, body: Bytes, end: U64) -> Result<Head, Str> {
-    let sent = await write(self.line[0].connection, head, body, end)
+/// Send the request's `head` and `body`, and read the response's head.
+fn Exchange.start(self, head: Bytes, body: Bytes) -> Result<Head, Str> {
+    let sent = await write(self.line[0].connection, head, body)
     self.is_sent = sent == Ok(nil)
     // A server may refuse a request before it has all of it, and stop
     // reading: its answer says more than the write that failed.
-    match await self.read_head(end) {
+    match await self.read_head() {
         Ok(answer) => Ok(answer),
         Err(e) => {
             sent?
@@ -249,19 +261,19 @@ fn Exchange.start(self, head: Bytes, body: Bytes, end: U64) -> Result<Head, Str>
     }
 }
 
-fn Exchange.read_head(self, end: U64) -> Result<Head, Str> {
+fn Exchange.read_head(self) -> Result<Head, Str> {
     await self.receive()?
     while true {
         if let Some(head) = self.reader.head() {
             return Ok(Head { status: u16(head.status), reason: head.reason, headers: head.headers })
         }
-        in_time(end)?
         await self.receive()?
     }
 }
 
-/// The next part of the body, or None at its end, by the time `end`.
-fn Exchange.next(self, end: U64) -> Result<Option<Bytes>, Str> {
+/// The next part of the body, or None at its end.
+fn Exchange.next(self) -> Result<Option<Bytes>, Str> {
+    let end = after(MAX_QUIET)
     while true {
         let part = self.reader.take()
         if part.len() > 0 {
@@ -270,7 +282,7 @@ fn Exchange.next(self, end: U64) -> Result<Option<Bytes>, Str> {
         if self.reader.is_done() {
             return Ok(None)
         }
-        in_time(end)?
+        if Clock.now() > end { return Err(TOO_LONG) }
         await self.receive()?
     }
 }
@@ -354,20 +366,15 @@ fn reversed(own kept: List<Kept>) -> List<Kept>
     to
 }
 
-/// Write a request's `head` and `body`, by the time `end`.
-fn write(connection: Connection, head: Bytes, body: Bytes, end: U64) -> Result<Nil, Str> {
+/// Write a request's `head` and `body`.
+fn write(connection: Connection, head: Bytes, body: Bytes) -> Result<Nil, Str> {
     // The start of the body goes with the head: most requests are one write.
     var at = min(PIECE, body.len())
     await connection.write(head + body[0..at])?
     while at < body.len() {
-        in_time(end)?
         let next = min(at + PIECE, body.len())
         await connection.write(body[at..next])?
         at = next
     }
     Ok(nil)
-}
-
-fn in_time(end: U64) -> Result<Nil, Str> {
-    if Clock.now() > end { Err("the server took too long to answer") } else { Ok(nil) }
 }

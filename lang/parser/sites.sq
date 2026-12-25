@@ -58,9 +58,15 @@ pub class Suspending {
     /// innermost last): whether the loop's body holds a site, and the place around it. Each
     /// `yield` there runs that body, so it holds a site if the body does.
     var expansions: List<(Bool, Int)>,
+    /// The `defer` that runs next if the task stops here.
+    var cleanup: Option<Cleanup>,
 }
 
-pub fn Suspending.new(c: Compiler) -> Suspending { Suspending { how: None, place: c.new_place(), expansions: [] } }
+/// A `defer`: where the code before it ends, how many frames are open around it, and the
+/// local that says that the task stopped.
+pub record Cleanup { label: Int, frames: Int, stopped: Int }
+
+pub fn Suspending.new(c: Compiler) -> Suspending { Suspending { how: None, place: c.new_place(), expansions: [], cleanup: None } }
 
 fn Compiler.new_place(self) -> Int {
     self.places.count += 1
@@ -155,7 +161,7 @@ pub fn Gen.is_site(self, expr: Expr) -> Bool {
 
 fn Gen.builtin_suspends(self, name: Str, first: Option<Expr>) -> Bool {
     match name {
-        "yield_now" | "__look" | "__written" => true,
+        "yield_now" | "__look" | "__written" | "__stop_others" => true,
         "at_once" => match first.map(fn(given) { self.ty(given) }) { Some(.List(item)) => item.can_suspend(), _ => false },
         _ if name == HOST => match first { Some(Expr { kind: .Int(n), .. }) => self.c.checker.import_waits.get(int(n.size)) == Some(true), _ => false },
         _ => false,
@@ -349,14 +355,28 @@ pub fn Gen.suspended(self, passed: Passed) -> Result<Nil, Str> {
         let _ = self.open(.If(None))
         self.emit_all([.I32(0), .GlobalSet(mode)])
         self.give_up(passed)?
-        self.unwind(from: 0)?
-        self.emit_all([.I32(STOPPING), .GlobalSet(mode)])
-        self.br(how.unwind)
+        self.stop()?
         self.close()
     }
     self.emit_all([.I32(site), .LocalSet(how.resume)])
     self.br(how.unwind)
     self.close()
+    Ok(nil)
+}
+
+/// The running task stops here: what the code around this owns drops, up to the `defer` that
+/// runs next, or else to the function's start.
+pub fn Gen.stop(self) -> Result<Nil, Str> {
+    if let Some(at) = self.suspending.cleanup {
+        self.unwind(from: at.frames)?
+        self.emit_all([.I32(1), .LocalSet(at.stopped)])
+        self.br(at.label)
+        return Ok(nil)
+    }
+    let Some(how) = self.suspending.how else { return Err("internal error: a function that cannot suspend stops") }
+    self.unwind(from: 0)?
+    self.emit_all([.I32(STOPPING), .GlobalSet(self.c.m.rt_global("mode"))])
+    self.br(how.unwind)
     Ok(nil)
 }
 

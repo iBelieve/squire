@@ -1,0 +1,83 @@
+// Tests of `defer { ... }` (defers.sq).
+use @/checks_test/all_answer
+
+test "a function gives what its code after a defer gives" {
+    all_answer([
+        ("fn f(n: Int) -> Int {{\n    defer {{ print(\"over\") }}\n    n + 1\n}}", "f: fn(Int) -> Int"),
+        ("fn f(n: Int) {{\n    defer {{ print(n) }}\n    let m = n * 2\n    defer {{ print(m) }}\n    print(n)\n}}", "f: fn(Int)"),
+        ("fn f(n: Int) -> Result<Int, Str> {{\n    defer {{ print(n) }}\n    if n > 2 {{ return Err(\"no\") }}\n    let m = (if n > 1 {{ Err(\"no\") }} else {{ Ok(n) }})?\n    Ok(m)\n}}", "f: fn(Int) -> Result<Int, Str>"),
+        ("let f = fn(n: Int) {{\n    defer {{ print(n) }}\n    n + 1\n}}", "f: fn(Int) -> Int"),
+        ("fn f() -> Int {{\n    defer {{ print(1) }}\n    \"no\"\n}}", "3:5: f should return Int, but its last line is Str"),
+        ("test \"t\" {{\n    defer {{ print(1) }}\n    print(2)\n}}", "test t"),
+        // Its function waits if it does.
+        ("fn f() {{\n    defer {{ await yield_now() }}\n    print(1)\n}}", "f: fn(), suspends"),
+    ])
+}
+
+test "defer is a name too" {
+    all_answer([
+        ("let defer = 1\nprint(defer + 1)", "defer: Int"),
+        ("fn defer(n: Int) -> Int {{ n }}\nlet x = defer(1)", "defer: fn(Int) -> Int; x: Int"),
+    ])
+}
+
+test "a defer goes in a function's own block" {
+    all_answer([
+        ("defer {{ print(1) }}\nprint(2)", "1:1: a defer goes directly in a function's own block, as it runs when the function ends: put this code in a function of its own"),
+        ("fn f(on: Bool) {{\n    if on {{\n        defer {{ print(1) }}\n    }}\n    print(2)\n}}", "3:9: a defer goes directly in a function's own block, as it runs when the function ends: put this code in a function of its own"),
+        ("fn f() {{\n    defer {{\n        defer {{ print(1) }}\n        print(2)\n    }}\n    print(3)\n}}", "3:9: a defer goes directly in a function's own block, as it runs when the function ends: put this code in a function of its own"),
+        // In a function's in one.
+        ("fn f() {{\n    for g in [fn() {{\n        defer {{ print(1) }}\n        print(2)\n    }}] {{ g() }}\n}}", "f: fn()"),
+        ("fn f() {{\n    print(1)\n    defer {{ print(2) }}\n}}", "3:5: a defer goes before the code that it cleans up after: nothing runs between this one and the function's end"),
+    ])
+}
+
+test "a defer cannot leave its function" {
+    all_answer([
+        ("fn f() -> Int {{\n    defer {{ return 1 }}\n    2\n}}", "2:13: a defer runs as its function ends, so it cannot use return: handle the error here, with match or if let"),
+        ("fn f(r: Result<Int, Str>) -> Result<Int, Str> {{\n    defer {{ print(r?) }}\n    r\n}}", "2:20: a defer runs as its function ends, so it cannot use ?: handle the error here, with match or if let"),
+        ("fn f() -> Iter<Int> {{\n    defer {{ yield 1 }}\n    yield 2\n}}", "2:13: a defer runs as its function ends, so it cannot use yield: handle the error here, with match or if let"),
+        // Those of a function in it leave that.
+        ("fn f() {{\n    defer {{\n        let g = fn(n: Int) -> Int {{ return n }}\n        print(g(1))\n    }}\n    print(2)\n}}", "f: fn()"),
+        ("fn f() {{\n    defer {{ 1 }}\n    print(2)\n}}", "2:13: the Int this gives is not used: use it, or drop it on purpose with let _ = ..."),
+    ])
+}
+
+test "an Iter and a Stream have no defer" {
+    all_answer([
+        ("fn f() -> Iter<Int> {{\n    defer {{ print(1) }}\n    yield 2\n}}", "2:5: f cannot have a defer: it makes an Iter, whose items come after it returns"),
+        ("fn f() -> Stream<Int, Str> {{\n    defer {{ print(1) }}\n    yield 2\n}}", "2:5: f cannot have a defer: its Stream can be dropped where no code can wait. Give what needs cleaning up a drop function"),
+    ])
+}
+
+test "a defer uses only what the function still has" {
+    let files = "resource File {{ n: Int }}\nfn send(own file: File) {{ print(file.n) }}\n"
+    let shown = "resource File; send: fn(File)"
+    all_answer([
+        ("{files}fn f() {{\n    let file = File {{ n: 1 }}\n    defer {{ print(file.n) }}\n    print(file.n)\n}}", "{shown}; f: fn()"),
+        ("{files}fn f() {{\n    let file = File {{ n: 1 }}\n    defer {{ send(file) }}\n    print(file.n)\n}}", "{shown}; f: fn()"),
+        ("{files}fn f() {{\n    let file = File {{ n: 1 }}\n    defer {{ print(file.n) }}\n    send(file)\n}}", "5:19: file was moved on line 6, so it cannot be used after that"),
+        // On one way through, and before it holds another.
+        ("{files}fn f(on: Bool) {{\n    let file = File {{ n: 1 }}\n    defer {{ print(file.n) }}\n    if on {{\n        send(file)\n        return nil\n    }}\n    print(2)\n}}", "5:19: file was moved on line 7, so it cannot be used after that"),
+        ("{files}fn f() {{\n    var file = File {{ n: 1 }}\n    defer {{ print(file.n) }}\n    send(file)\n    file = File {{ n: 2 }}\n}}", "5:19: file was moved on line 6, so it cannot be used after that"),
+        // What it moves, one before it does not have.
+        ("{files}fn f() {{\n    let file = File {{ n: 1 }}\n    defer {{ print(file.n) }}\n    defer {{ send(file) }}\n    print(1)\n}}", "5:19: file was moved on line 6, so it cannot be used after that"),
+        // A name after it is none of its own.
+        ("fn f() {{\n    defer {{ print(m) }}\n    let m = 1\n    print(m)\n}}", "2:19: m is not defined"),
+        // A list that another changes from then on.
+        ("fn eat(own xs: List<Int>) {{ xs.push(1); print(xs.len()) }}\nfn f() {{\n    var xs = [1]\n    defer {{ print(xs.len()) }}\n    eat(xs)\n    xs = [2]\n}}", "4:19: xs was moved on line 5, so it cannot be used after that: to keep using it, move a copy there: list(xs)"),
+        // A var it reads is one that changes.
+        ("fn f() {{\n    var n = 1\n    defer {{ print(n) }}\n    n = 2\n}}", "f: fn()"),
+    ])
+}
+
+test "a time limit takes a timer" {
+    let timer = "fn __wait(ns: Int) {{ print(ns); await yield_now() }}\n"
+    let shown = "__wait: fn(Int), suspends"
+    all_answer([
+        ("let x = await within(5, fn() {{ 1 }})", "1:15: within waits for a time limit, which takes the clock's timer: add use squire:clock/Timer (for a library, in the main.sq of the program that uses it)"),
+        ("{timer}let x = await within(5, fn() {{ 1 }})", "{shown}; x: Option<Int>"),
+        ("fn within(n: Int) -> Int {{ n }}\nlet x = within(5)", "within: fn(Int) -> Int; x: Int"),
+        ("let x = await first_of([fn() {{ await yield_now(); 1 }}])", "x: Int"),
+    ])
+}

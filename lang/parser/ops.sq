@@ -132,6 +132,8 @@ pub let REF_EQ = Op.Plain(0xd3)
 
 /// The number of a null that can be of any type.
 pub let ANY = -18
+/// And of one that can be of any function.
+pub let FUNC = -16
 
 /// Code being written.
 pub class Sink { var bytes: Bytes, var funcs: List<U32>, var datas: List<U32> }

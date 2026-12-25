@@ -2458,6 +2458,7 @@ impl Walk<'_, '_> {
                 let ways = self.returns(s, |walk, s| walk.block(s, block))?;
                 self.go_on(s, before, ways)?
             }
+            Expr::Defer(body, cleanup) => self.defer(s, body, cleanup)?,
             Expr::If(cond, then, otherwise) => {
                 let cond = self.expr(s, cond)?;
                 let cond = self.truth(&cond);
@@ -3863,8 +3864,14 @@ impl Walk<'_, '_> {
             size += 1;
             plain &= !matches!(
                 node,
-                Node::Expr(Expr::WhileLet(..) | Expr::For(..) | Expr::Fn(_) | Expr::Body(_) | Expr::Await(_))
-                    | Node::Stmt(StmtKind::Yield(_) | StmtKind::Fn(_))
+                Node::Expr(
+                    Expr::WhileLet(..)
+                        | Expr::For(..)
+                        | Expr::Fn(_)
+                        | Expr::Body(_)
+                        | Expr::Defer(..)
+                        | Expr::Await(_)
+                ) | Node::Stmt(StmtKind::Yield(_) | StmtKind::Fn(_))
             );
             // One that goes on for good only stops the program.
             if let Node::Expr(Expr::While(cond, _)) = node {
@@ -4432,18 +4439,9 @@ impl Walk<'_, '_> {
         let (whole, numbers) = self.any_round(s, &does, &changes);
         let mut head = whole.clone();
         // A round may start with what the one before left broken.
-        let mut broken = |node: Node<'_>| match node {
-            Node::Stmt(StmtKind::Assign(Target::Field(base, field), ..)) if is_self(base) => {
-                self.breaks_own(&mut head, base, field);
-            }
-            node => {
-                let program = self.program;
-                program.changed_places(&node, &mut |place| self.breaks(&mut head, place));
-            }
-        };
-        visit(body, false, &mut |node, _| broken(node));
+        visit(body, false, &mut |node, _| self.may_break(&mut head, node));
         if let Over::While(cond) | Over::WhileLet(_, cond) = over {
-            walk_expr(cond, false, &mut |node, _| broken(node));
+            walk_expr(cond, false, &mut |node, _| self.may_break(&mut head, node));
         }
         let around = Around {
             over,
@@ -4514,6 +4512,40 @@ impl Walk<'_, '_> {
         self.go_on(s, before, ways)?;
         s.vars.retain(|name, _| outside.contains(name));
         Ok(())
+    }
+
+    /// What `node` may leave broken, if it runs.
+    fn may_break(&mut self, s: &mut State, node: Node<'_>) {
+        match node {
+            Node::Stmt(StmtKind::Assign(Target::Field(base, field), ..)) if is_self(base) => {
+                self.breaks_own(s, base, field);
+            }
+            node => {
+                let program = self.program;
+                program.changed_places(&node, &mut |place| self.breaks(s, place));
+            }
+        }
+    }
+
+    /// `defer { cleanup }`, and the function's code after it, `body`. That can
+    /// be stopped at any place, so the cleanup knows as little as a round of
+    /// a loop with that code.
+    fn defer(&mut self, s: &mut State, body: &Rc<Block>, cleanup: &Rc<Block>) -> Go<Val> {
+        let does = self.program.scan(body, self.inside);
+        let changes = self.program.of_code(&does);
+        self.shows(s, &changes)?;
+        let (mut stopped, _) = self.any_round(s, &does, &changes);
+        visit(body, false, &mut |node, _| self.may_break(&mut stopped, node));
+        let before = s.facts.len();
+        let ways = self.returns(s, |walk, s| walk.block(s, body))?;
+        let val = self.go_on(s, before, ways)?;
+        self.block(&mut stopped, cleanup)?;
+        let does = self.program.scan(cleanup, self.inside);
+        let changes = self.program.of_code(&does);
+        self.shows(s, &changes)?;
+        (*s, _) = self.any_round(s, &does, &changes);
+        visit(cleanup, false, &mut |node, _| self.may_break(s, node));
+        Ok(val)
     }
 
     /// What the code does that makes the items of `iter`.

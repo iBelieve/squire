@@ -563,6 +563,7 @@ impl<'a> Reader<'a> {
             30 => Expr::Body(self.block()),
             31 => Expr::IfAll(self.boxed(), self.boxed()),
             32 => Expr::Start(self.boxed()),
+            33 => Expr::Defer(self.block().into(), self.block().into()),
             kind => unknown("expression", kind),
         };
         At { pos, node, note }

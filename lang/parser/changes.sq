@@ -22,6 +22,7 @@ pub class Input {
     /// The consts, and the code of each, for comptime parameters.
     consts: Set<Str>,
     comptime_consts: Map<Str, Expr>,
+    has_timer: Bool,
     /// Where each global is first used by code that keeps it: the statement, and
     /// whose code that is.
     var used_at: Map<Str, (Int, Str)>,
@@ -42,6 +43,7 @@ pub fn Checker.fork(self) -> Checker {
     other.gives = self.gives.copy()
     other.consts = self.consts.copy()
     other.comptime.fns = self.comptime.fns.copy()
+    other.has_timer = self.has_timer
     other
 }
 
@@ -58,6 +60,7 @@ pub fn Input.new(program: List<Stmt>, checker: Checker) -> Input {
         comptime_fns: checker.comptime.fns.copy(),
         consts: checker.consts.copy(),
         comptime_consts: checker.comptime.consts.copy(),
+        has_timer: checker.has_timer,
         used_at: Map(),
         set_from: Map(),
         defined: Set(),
@@ -81,6 +84,7 @@ pub fn Input.undo(self, checker: Checker) {
     checker.comptime.fns = self.comptime_fns.copy()
     checker.consts = self.consts.copy()
     checker.comptime.consts = self.comptime_consts.copy()
+    checker.has_timer = self.has_timer
 }
 
 /// Note that the code of `user`, which the `i`th statement defines, uses `names`.

@@ -103,6 +103,10 @@ pub fn Session.files(self, world: Option<World>, wants_all: Bool) -> Result<Writ
     checker.comptime.in_files = true
     checker.private = Map.from(read.private.iter().map(fn(one) { (one.name, lines_for(sources, one.file)) }))
     checker.left_out = Set.from(read.left_out.iter())
+    if sources.library {
+        // The program that uses it has the timer that time limits wait with.
+        checker.has_timer = true
+    }
     let Some(of) = world else { return self.check(read.stmts, wants_all) }
     let program = read.fit_fakes(of.imports).map_err(refused)?
     let made = code_only(of.preamble, of.line).map_err(fn(e) { refused([Problem { at: e.at, message: e.message, is_syntax: true }]) })?

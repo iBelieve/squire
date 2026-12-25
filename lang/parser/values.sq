@@ -142,6 +142,7 @@ fn Gen.larger_value(self, expr: Expr, kind: ExprKind) -> Result<Nil, Str> {
         .Fn(def) => self.closure(def, ty, is_named: false),
         .Block(body) => self.block_value(body, ty),
         .Body(body) => self.body(body),
+        .Defer { body, cleanup } => self.defer(body, cleanup),
         .If { cond, then, otherwise } => self.if_value(cond, then, otherwise, ty),
         .IfAll { all, otherwise } => self.if_all(all, otherwise, ty),
         .Match { subject, arms, form } => self.match_arms(subject, arms, form, ty),

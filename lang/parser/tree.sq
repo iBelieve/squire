@@ -312,6 +312,9 @@ pub enum ExprKind {
     /// The code of a function with an `ensures`: a `return` in it gives this
     /// its value.
     Body(List<Stmt>),
+    /// `defer { cleanup }`, and all of the function's code after it, which is a `body` as
+    /// above: `cleanup` runs once that ends (defers.sq).
+    Defer { body: List<Stmt>, cleanup: List<Stmt> },
     If { cond: Expr, then: List<Stmt>, otherwise: Option<Expr> },
     /// An `if` that has an `else` and several conditions, of which some name things.
     /// `all` is an if in an if for each, which has a `ToElse` where its condition is false.

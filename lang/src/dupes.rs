@@ -359,6 +359,7 @@ fn walk_blocks<'a>(block: &'a Block, out: &mut Vec<&'a Block>, fns: &mut Vec<&'a
             defs.extend(t.methods.iter().filter(|m| m.default).map(|m| &*m.def))
         }
         Node::Expr(Expr::Block(inner) | Expr::Body(inner)) => out.push(inner),
+        Node::Expr(Expr::Defer(body, cleanup)) => out.extend([&**body, &**cleanup]),
         Node::Expr(Expr::If(_, then, _)) => out.push(then),
         Node::Expr(Expr::While(_, body) | Expr::WhileLet(_, _, body)) => out.push(body),
         Node::Expr(Expr::For(_, _, body, _)) => out.push(body),
@@ -705,6 +706,11 @@ impl Items<'_> {
                 self.args(args);
             }
             Expr::Block(block) | Expr::Body(block) => self.block(block),
+            Expr::Defer(body, cleanup) => {
+                self.label("defer");
+                self.block(cleanup);
+                self.block(body);
+            }
             Expr::If(cond, then, otherwise) => {
                 self.label(format!("if {}", otherwise.is_some()));
                 self.expr(cond);

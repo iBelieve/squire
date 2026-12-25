@@ -74,7 +74,10 @@ pub class LoopMoves {
 pub fn moved_error(name: Str, at: Pos) -> Str { "{name} was moved on line {at.line}, so it cannot be used after that" }
 
 /// Note that the local `name`, in the scope at `depth`, moves away here.
-pub fn Checker.move_local(self, depth: Int, name: Str) { self.moved.add(depth, name, Move.sure(self.at)) }
+pub fn Checker.move_local(self, depth: Int, name: Str) {
+    self.moved.add(depth, name, Move.sure(self.at))
+    self.moved_ever.add(depth, name, Move.sure(self.at))
+}
 
 /// `expr`, of type `ty`, is moved: into a variable, a field, an own parameter or a
 /// case, or out of its block. If it is a resource in a variable, that is done with.
@@ -173,7 +176,11 @@ pub fn Checker.may_have_moved(self, expr: Expr, ty: Ty) {
     if let Some((depth, local)) = self.local(place.root) and is_there && !local.is_lent {
         match self.moved.all.get((depth, place.root)) {
             Some(Move { is_gone: true, .. }) => {}
-            _ => self.moved.add(depth, place.root, Move { unsure: Some(known), ..Move.none(self.at) }),
+            _ => {
+                let moved = Move { unsure: Some(known), ..Move.none(self.at) }
+                self.moved.add(depth, place.root, moved)
+                self.moved_ever.add(depth, place.root, moved)
+            }
         }
     }
 }
