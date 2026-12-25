@@ -270,13 +270,22 @@ impl Checked {
     /// Every error in it: its `todo()`s, its [`mistakes`](Self::mistakes), what only its
     /// tests use, and its repeats, in line order.
     pub fn diagnostics(&self) -> Vec<Diagnostic> {
-        let checker = self.with_tests.as_ref().unwrap_or(&self.checker);
-        let problems = checker.problems(self.called.as_deref(), true);
-        let problems = problems.into_iter().map(Diagnostic::from);
         let mut found: Vec<Diagnostic> = self.todos.iter().chain(&self.mistakes).cloned().collect();
-        found.extend(problems);
+        found.extend(self.problems(true));
         found.sort_by_key(|d| (d.line, d.col));
         found
+    }
+
+    /// What only its tests use.
+    pub fn only_tested(&self) -> Vec<Diagnostic> {
+        self.problems(false)
+    }
+
+    /// That, and its repeats if asked for.
+    fn problems(&self, repeated: bool) -> Vec<Diagnostic> {
+        let checker = self.with_tests.as_ref().unwrap_or(&self.checker);
+        let found = checker.problems(self.called.as_deref(), repeated);
+        found.into_iter().map(Diagnostic::from).collect()
     }
 }
 

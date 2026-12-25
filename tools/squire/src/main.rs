@@ -39,7 +39,7 @@
 //! find as it runs.
 //!
 //! Some errors have a fix, the edits that do what the message asks: an unused
-//! name gets its `_`, an argument its name (see [`lang::fix`]). In `--json`
+//! name gets its `_`, an argument its name (see `lang/parser/fix.sq`). In `--json`
 //! it is the error's `fix`, and `fix` makes them in the files. It
 //! checks again after each round of them, as fixing one error can show
 //! another, prints what it changed, and then the errors left, as `check`
@@ -54,7 +54,7 @@
 //! 1 if a file has errors, is over a limit or has a test that fails.
 //!
 //! `api` prints what a file or a package offers other code, with doc
-//! comments and without the functions' code: see [`lang::api`] for what
+//! comments and without the functions' code: see `lang/parser/api.sq` for what
 //! that is. FILE can be a package's folder or, for what one module of it
 //! marks `pub`, that file. A comment after a function says whether it is
 //! pure and whether it suspends, which its code does not. Code with type

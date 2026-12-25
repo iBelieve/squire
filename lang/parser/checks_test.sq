@@ -196,6 +196,7 @@ pub let EVERY = [
     r"    if let Some(n) = nothing and n > 1 and let (d, e) = (n, n) and (d > 2 || e > 3) { print(d) } else if a > 1 { print(a) } else { print(0) }",
     r"    let p = P { x: 1, y: size }",
     r"    let q = P { x: 2, ..p }",
+    r"    defer { print(q) }",
     "    let running = start p_of(x: first + 1)",
     r"    fn inner(more: Int = 1) -> Int { var ys = [1]; ys[0] = more; ys.len() }",
     r#"    while let Some(-1 | 1) = nothing { print("{p.x}{named} is {c}") }"#,

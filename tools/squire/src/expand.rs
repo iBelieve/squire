@@ -1,4 +1,4 @@
-//! `squire expand`: what comptime made of Squire files ([`lang::expand`]):
+//! `squire expand`: what comptime made of Squire files (`lang/parser/expand.sq`):
 //! each `const` with the value it was built to, and each copy of a function
 //! with comptime parameters, as code, each after a line that says where it
 //! is made from. With `--json`, one JSON object a line for each. It exits

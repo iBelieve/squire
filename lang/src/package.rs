@@ -63,7 +63,7 @@
 //! is in one, and nothing in them is a part of what the package builds to: they
 //! are read to run or to check the tests. So the functions that tests share go
 //! there, and in a package or a component a function elsewhere that only tests
-//! call is an error ([`crate::only_tests`]). A file on its own has its tests
+//! call is an error (`lang/parser/only_tests.sq`). A file on its own has its tests
 //! beside it in the same way. A library's are left out of what uses it.
 //!
 //! [`Source`] is a file, or a package's files. [`Source::read`] makes one
