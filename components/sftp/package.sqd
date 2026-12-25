@@ -2,4 +2,3 @@
 package: "squire:sftp@0.1.0"
 
 library dates { path: "../../lib/dates" }
-library terminal { path: "../../lib/terminal" }

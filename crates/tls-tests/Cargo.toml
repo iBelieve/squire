@@ -1,0 +1,17 @@
+[package]
+name = "squire-tls-tests"
+version = "0.1.0"
+description = "Runs egress (components/egress, written in Squire) on the host, to test its TLS against OpenSSL's"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+egress-crypto = { path = "../../components/egress/crypto" }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await", "executor"] }
+lang = { path = "../../lang", default-features = false }
+squire-engine = { workspace = true, features = ["compiler"] }
+wasmtime = { workspace = true, features = ["cranelift", "runtime", "gc", "gc-copying", "std", "component-model", "component-model-async", "async"] }
+
+[dev-dependencies]
+serde_json = "1"

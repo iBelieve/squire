@@ -126,12 +126,8 @@ fn Checker.defaults_of(self, f: Str, slots: List<Slot>, from: Int, to: Int) -> R
 /// What to call argument `i` of `f` in an error: by its name if calls have to give it,
 /// or else by its place.
 pub fn argument(f: Str, i: Int, slots: Option<List<Slot>>) -> Str {
-    if let Some(known) = slots {
-        if let Some(slot) = known.get(i) {
-            if slot.named() {
-                return "the argument {slot.name} of {f}"
-            }
-        }
+    if let Some(known) = slots and let Some(slot) = known.get(i) and slot.named() {
+        return "the argument {slot.name} of {f}"
     }
     "argument {i + 1} of {f}"
 }

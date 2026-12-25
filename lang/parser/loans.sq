@@ -183,12 +183,10 @@ pub fn Checker.moves_loan(self, expr: Expr, ty: Ty, through: Bool) -> Result<Boo
         self.lends_out(expr, ty)?
         return Ok(true)
     }
-    if through {
-        if let Some(places) = self.named_loan(expr) {
-            let around = self.around_scope(places).map_err(fn(name) { "{own_name(name)} ends with this block, so what is lent from it cannot leave the block" })?
-            expr.note.lent_from = Some(around)
-            return Ok(true)
-        }
+    if through and let Some(places) = self.named_loan(expr) {
+        let around = self.around_scope(places).map_err(fn(name) { "{own_name(name)} ends with this block, so what is lent from it cannot leave the block" })?
+        expr.note.lent_from = Some(around)
+        return Ok(true)
     }
     if expr.note.lent_from is Some(_) { Err(cannot_keep(expr)) } else { Ok(false) }
 }

@@ -406,8 +406,8 @@ pub fn Single.of_table(table: Table, name: Str, filter: Option<Expr>, given: Giv
 fn Planned.item_like(self, by: Expr) -> Option<Int> {
     let items = self.items
     if let .Name { table: None, name, .. } = by {
-        let named = list(0..items.len()).iter().find(fn(i) {
-            match items[i].alias {
+        let named = items.iter().position(fn(item) {
+            match item.alias {
                 Some(alias) => same_name(alias, name),
                 None => false,
             }
@@ -417,7 +417,7 @@ fn Planned.item_like(self, by: Expr) -> Option<Int> {
         }
     }
     let Ok(bound) = self.binder.bind(by) else { return None }
-    list(0..items.len()).iter().find(fn(i) { items[i].bound.code == bound.code })
+    items.iter().position(fn(item) { item.bound.code == bound.code })
 }
 
 /// The number that something to sort or group by is, if it is just that.
@@ -546,9 +546,7 @@ fn items_of(outputs: List<Output>, binder: Binder) -> Result<List<Item>, Str> {
         match output {
             .All(of) => {
                 let count = items.len()
-                for item in binder.all_of(of)? {
-                    items.push(item)
-                }
+                items.push_all(binder.all_of(of)?)
                 if items.len() == count {
                     return Err(match of {
                         Some(table) => "no such table: {table}",
@@ -1006,9 +1004,7 @@ fn Joining.place_filters(self, filter: Option<Expr>, binder: Binder) -> Result<L
             all.push(Condition { code, last: i, rowids: if is_rowid { [(i, left.code)] } else { [] } })
         }
         if let Some(on) = self.from[i].on {
-            for one in conditions(on, self.binder)? {
-                all.push(one)
-            }
+            all.push_all(conditions(on, self.binder)?)
         }
         let is_outer = source.named.join.left || source.named.join.right
         for condition in all {
@@ -1061,9 +1057,7 @@ fn Source.look_up(self, condition: Condition, i: Int) -> Nil {
 fn conditions(expr: Expr, binder: Binder) -> Result<List<Condition>, Str> {
     if let .Binary { op: .And, left, right } = expr and binder.decided(expr) is None {
         var all = conditions(left, binder)?
-        for one in conditions(right, binder)? {
-            all.push(one)
-        }
+        all.push_all(conditions(right, binder)?)
         return Ok(all)
     }
     if let .Binary { op, left, right } = expr {

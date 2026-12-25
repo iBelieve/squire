@@ -56,6 +56,8 @@ pub(super) enum Binding {
         field: u32,
         boxed: u32,
     },
+    /// A Range: where it starts and ends, in two locals.
+    Range(u32, u32),
     /// An Iter: no value, but the call making it (see [`iter`]).
     Iter(Rc<iter::IterCall>),
     /// A function literal passed to code compiled into its caller: its
@@ -256,6 +258,9 @@ pub struct FnGen {
     pub(super) suspending: Suspending,
     /// In a function compiled into its caller, where `return` goes.
     inline: Option<iter::Inline>,
+    /// The function whose code this is, if all that it asks is known to be
+    /// true ([`crate::prove::Proofs::is_right`]).
+    pub(super) right: Option<Rc<FnDef>>,
     /// The Iters whose code is being compiled here, the innermost last.
     expansions: Vec<iter::Expansion>,
     /// The Iter that the code of an Iter that does not yield hands on.
@@ -297,6 +302,7 @@ impl FnGen {
             local_names: BTreeMap::new(),
             suspending: Suspending::default(),
             inline: None,
+            right: None,
             expansions: Vec::new(),
             handed_on: None,
             inlined: 0,
@@ -387,6 +393,26 @@ impl FnGen {
             return self.code.pop();
         }
         self.take_constant().map(I::I64Const)
+    }
+
+    /// Leave the start and the end of the Range on the stack there instead.
+    /// One that the code so far ends with making is not made.
+    pub(super) fn range_ends(&mut self) {
+        if let Some(I::StructNew(rt::ty::range)) = self.code.last() {
+            self.code.pop();
+            return;
+        }
+        let r = self.local(reference(rt::ty::range));
+        self.emit(I::LocalTee(r));
+        self.emit(I::StructGet {
+            struct_type_index: rt::ty::range,
+            field_index: 0,
+        });
+        self.emit(I::LocalGet(r));
+        self.emit(I::StructGet {
+            struct_type_index: rt::ty::range,
+            field_index: 1,
+        });
     }
 
     /// How many instructions so far.
@@ -604,6 +630,11 @@ impl FnGen {
             // No value: the checker lets an Iter be used only where it is
             // compiled away.
             Binding::Iter(_) => self.emit(I::I32Const(0)),
+            Binding::Range(start, end) => {
+                self.emit(I::LocalGet(start));
+                self.emit(I::LocalGet(end));
+                self.emit(I::StructNew(rt::ty::range));
+            }
             Binding::Closure(ref f) => self.emit(I::LocalGet(f.value)),
             Binding::Function(_, value) => self.emit(I::LocalGet(value)),
             Binding::Constant(ref i) => self.emit(i.clone()),
@@ -659,7 +690,7 @@ impl FnGen {
     /// Store the value in local `value` to `binding`.
     fn set(&mut self, binding: &Binding, value: u32) {
         match *binding {
-            Binding::Iter(_) | Binding::Closure(_) | Binding::Function(..) => {}
+            Binding::Range(..) | Binding::Iter(_) | Binding::Closure(_) | Binding::Function(..) => {}
             Binding::Local(local) => {
                 self.emit(I::LocalGet(value));
                 self.emit(I::LocalSet(local));
@@ -1035,6 +1066,7 @@ impl FnGen {
         for (_, binding) in &captured {
             vals.push(match binding {
                 Binding::Local(local) => self.local_type(*local),
+                Binding::Range(..) => reference(rt::ty::range),
                 Binding::Closure(f) => self.local_type(f.value),
                 Binding::Function(_, value) => self.local_type(*value),
                 Binding::Iter(_) => ValType::I32,
@@ -1069,6 +1101,7 @@ impl FnGen {
                 name.clone(),
                 match binding {
                     Binding::Local(_)
+                    | Binding::Range(..)
                     | Binding::Iter(_)
                     | Binding::Closure(_)
                     | Binding::Function(..)
@@ -1101,6 +1134,7 @@ impl FnGen {
         for (_, binding) in &captured {
             match *binding {
                 Binding::Local(local) => self.emit(I::LocalGet(local)),
+                Binding::Range(..) => self.get(binding),
                 Binding::Iter(_) => self.emit(I::I32Const(0)),
                 Binding::Constant(_) | Binding::Late(_) | Binding::Text(_) | Binding::Split(_) => {
                     unreachable!("code compiled in place makes no function")
@@ -2036,7 +2070,9 @@ impl FnGen {
                 }
                 self.leave(c)?;
             }
-            StmtKind::Contract(contract) if c.proofs.proved(Check::Contract(&raw const **contract)) => {
+            StmtKind::Contract(contract)
+                if c.proofs.proved(Check::Contract(&raw const **contract)) || self.is_right(contract) =>
+            {
                 self.emit(I::I32Const(0));
             }
             StmtKind::Contract(contract) => {
@@ -2355,6 +2391,15 @@ impl FnGen {
                 let ty = self.ty(base);
                 note(|| format!("index {}", kind(c.checker, &ty)));
                 self.expr(c, base)?;
+                let checked = !c.proofs.proved(Check::Index(&raw const e.node));
+                if ty == Ty::Range && !checked {
+                    // Within the range, so it is no larger than its end.
+                    self.range_ends();
+                    self.emit(I::Drop);
+                    self.expr(c, index)?;
+                    self.emit(I::I64Add);
+                    return Ok(());
+                }
                 let ends = self.ends_after(c, base).map(|held| {
                     let local = self.local(c.val(&held));
                     self.emit(I::LocalTee(local));
@@ -2370,7 +2415,6 @@ impl FnGen {
                     self.emit(I::Call(at));
                     return Ok(());
                 }
-                let checked = !c.proofs.proved(Check::Index(&raw const e.node));
                 match ty {
                     Ty::List(_) => {
                         let Lowered::List { list, .. } = c.lower(&ty) else {
@@ -2975,6 +3019,13 @@ impl FnGen {
         }
     }
 
+    /// Whether `contract` is one that the function whose code this is asks of
+    /// its caller, and the call was right.
+    fn is_right(&self, contract: &Contract) -> bool {
+        let mut asked = self.right.iter().flat_map(|def| crate::prove::asked(def));
+        asked.any(|of| std::ptr::eq(of, contract))
+    }
+
     /// A call `e` of the top-level function `name` (perhaps a method or a
     /// static function), with `receiver` as self if it is a method.
     fn call_global(
@@ -3002,12 +3053,13 @@ impl FnGen {
         c.lend_args(name, &all, &mut type_args);
         let effs = c.effect_args(name, &callee_ty);
         self.check_suspends(c, e, name, &type_args, &effs)?;
+        let right = c.proofs.is_right(&e.node, &c.fns[name]);
         if !all.iter().any(|arg| changes_late(arg, &all))
-            && let Some(small) = self.small(c, name, &type_args, &effs)
+            && let Some(small) = self.small(c, name, right, &type_args, &effs)
         {
             return self.call_small(c, name, &small, (type_args, effs), &all);
         }
-        let func = c.instance(name, type_args, effs)?;
+        let func = c.copy(name, type_args, effs, right)?;
         let own = owns(&c.fns[name]);
         let passed = self.args(c, &all, &own)?;
         self.emit(I::Call(func));
@@ -3852,33 +3904,14 @@ impl FnGen {
         let sites = self.can_suspend() && self.has_sites(c, iter);
         let waits = self.can_suspend() && self.block_has_sites(c, body);
         self.resumable(c, sites, None, |f, c| {
-            // `a..b` written here needs no Range.
-            if let Expr::Range(from, to) = &iter.node {
-                note(|| coverage::expr(iter).into());
-                f.expr(c, from)?;
-                f.emit(I::LocalSet(i));
-                f.expr(c, to)?;
-                f.emit(I::LocalSet(end));
-                return Ok(());
-            }
             f.expr(c, iter)?;
             if ty == Ty::Str {
                 f.emit(I::Call(rt::func::chars));
             }
             if list_ty == Ty::Range {
-                let r = f.local(reference(rt::ty::range));
-                f.emit(I::LocalTee(r));
-                f.emit(I::StructGet {
-                    struct_type_index: rt::ty::range,
-                    field_index: 0,
-                });
-                f.emit(I::LocalSet(i));
-                f.emit(I::LocalGet(r));
-                f.emit(I::StructGet {
-                    struct_type_index: rt::ty::range,
-                    field_index: 1,
-                });
+                f.range_ends();
                 f.emit(I::LocalSet(end));
+                f.emit(I::LocalSet(i));
             } else if list_ty == Ty::Bytes {
                 // The bytes as they are now, in an array of their own: the
                 // loop may change the Bytes.

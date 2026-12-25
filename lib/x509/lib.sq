@@ -1,0 +1,18 @@
+// The certificates that servers show (X.509, RFC 5280), and whether to believe
+// one:
+//
+//     match check_server(sent, host, now, trust) {
+//         Ok(key) => ..
+//         Err(problem) => print(problem.message())
+//     }
+//
+// It reads and compares, but does no cryptography: `trust` has the program's
+// function that checks a signature, and the one that knows the roots.
+//
+// What it does not do: ask whether a certificate was revoked, or look for
+// proof that it is in a public log.
+pub use @/certificate/{Certificate, Key}
+pub use @/chain/{Problem, Root, Trust, check_server}
+pub use @/maker/{Draft, toy_key, toy_name, toy_signature, toy_trust}
+pub use @/names/{Constraints, constraints_in}
+pub use @/signing/{Hash, Scheme, Signing}

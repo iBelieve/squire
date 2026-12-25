@@ -1,6 +1,5 @@
 // What clients see of a file or folder.
 use dates/{DAY, date, time}
-use terminal/{pad_end, pad_start}
 
 pub record Item {
     name: Str,
@@ -22,12 +21,12 @@ pub fn Item.is_folder(self) -> Bool {
 /// Its line for people, as `ls -l` shows it at the time `now`.
 pub fn Item.line(self, now: Int) -> Str {
     let kind = if self.is_folder() { "drwx------" } else { "-rw-------" }
-    let size = pad_start(str(self.size.unwrap_or(0)), 10)
+    let size = str(self.size.unwrap_or(0)).pad_start(10)
     let date = match self.modified {
         Some(seconds) => date_of(seconds, now),
         None => "",
     }
-    "{kind} 1 squire squire {size} {pad_end(date, 12)} {self.name}"
+    "{kind} 1 squire squire {size} {date.pad_end(12)} {self.name}"
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -40,7 +39,7 @@ fn date_of(seconds: Int, now: Int) -> Str
 {
     let (year, month, day) = date(seconds / DAY)
     let is_recent = seconds <= now && now - seconds < 365 * DAY / 2
-    "{MONTHS[month - 1]} {pad_start(str(day), 2)} {if is_recent { time(seconds) } else { " {year}" }}"
+    "{MONTHS[month - 1]} {str(day).pad_start(2)} {if is_recent { time(seconds) } else { " {year}" }}"
 }
 
 test "lines are as ls shows them" {

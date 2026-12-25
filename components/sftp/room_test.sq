@@ -8,6 +8,9 @@ pub fn all_room() -> Hold {
     hold
 }
 
+/// How much files have.
+pub fn held() -> Int { room.held }
+
 /// Whether no file has any.
 pub fn is_empty() -> Bool {
     room.held == 0

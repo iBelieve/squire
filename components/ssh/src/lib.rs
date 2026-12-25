@@ -349,7 +349,7 @@ async fn serve_channel(login: Rc<Login>, number: u32, request: Request) {
         Request::Terminal => serve_terminal(&login, number).await,
         Request::Script => serve_script(&login, number).await,
         Request::Command { line, has_terminal } => serve_command(&login, number, line, has_terminal).await,
-        Request::Files => serve_files(&login, number).await,
+        Request::Files => Ok(serve_files(&login, number).await),
     };
     let status = match result {
         Ok(has_failed) => u32::from(has_failed),
@@ -381,10 +381,17 @@ async fn until_shown(login: &Rc<Login>, number: u32) {
 }
 
 /// Copy files for the client. Gives whether that broke off.
-async fn serve_files(login: &Rc<Login>, number: u32) -> Result<bool, String> {
+async fn serve_files(login: &Rc<Login>, number: u32) -> bool {
     let (mut requests, all_requests) = wit_stream::new();
     let (end, ending) = wit_future::new(|| Ok(()));
-    let (mut answers, how) = sftp::serve((all_requests, ending)).await?;
+    let (mut answers, how) = match sftp::serve((all_requests, ending)).await {
+        Ok(streams) => streams,
+        // Not to the client: it would take that for an answer.
+        Err(e) => {
+            print(&format!("cannot copy files: {e}"));
+            return true;
+        }
+    };
     let pass_requests = async {
         loop {
             let input = login.changed.until(|| {
@@ -423,7 +430,7 @@ async fn serve_files(login: &Rc<Login>, number: u32) -> Result<bool, String> {
     if let Err(e) = &how {
         print(&format!("cannot copy files: {e}"));
     }
-    Ok(how.is_err())
+    how.is_err()
 }
 
 /// A shell without a terminal, for the lines that the client sends. Gives

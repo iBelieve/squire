@@ -1,8 +1,9 @@
 // The memory that open files take, of all clients together.
 use @/messages/{Failure, failed}
 
-/// The most bytes of open files to keep.
-const MAX_HELD = 16 * 1024 * 1024
+/// The most bytes of open files to keep. A component can have 32 MiB of live
+/// objects, and a Bytes that grows takes up to twice its length.
+const MAX_HELD = 12 * 1024 * 1024
 
 class Room { var held: Int, invariant 0 <= held && held <= MAX_HELD }
 

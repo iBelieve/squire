@@ -8,7 +8,7 @@ use @/plan/{Needs, Query, Scope}
 use @/schema/{Relation, Table}
 use @/scope/Named
 use @/select/{Common, Select}
-use @/value/{Affinity, Collation, Value, lower, same_name}
+use @/value/{Affinity, Collation, Value, same_name}
 
 pub enum Kind { Average, Count, Concat, Max, Min, Sum, Total }
 
@@ -400,7 +400,7 @@ fn Binder.truth_named(self, name: Str) -> Option<Bool> {
     if !(self.find(None, name) is Ok(None)) {
         return None
     }
-    match lower(name) {
+    match name.to_ascii_lowercase() {
         "true" => Some(true),
         "false" => Some(false),
         _ => None,
@@ -433,7 +433,7 @@ fn Binder.look(self, table: Option<Str>, name: Str) -> Result<Option<Bound>, Str
     if let Some(found) = self.find(table, name)? {
         return Ok(Some(found.bound))
     }
-    if self.with_excluded && lower(table.unwrap_or("")) == "excluded" {
+    if self.with_excluded && table.unwrap_or("").to_ascii_lowercase() == "excluded" {
         return Ok(Some(self.excluded(name)?))
     }
     if self.with_aliases && table is None and let Some(expr) = self.meant_by(name) {
@@ -623,7 +623,7 @@ fn Binder.aggregate(self, name: Str, kind: Kind, arguments: List<Expr>, distinct
         collation,
         filter: which,
     }
-    let known = list(0..self.aggregates.len()).iter().find(fn(i) { self.aggregates[i] == new })
+    let known = self.aggregates.iter().position(fn(one) { one == new })
     if known is None {
         self.aggregates.push(new)
     }

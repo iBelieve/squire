@@ -40,7 +40,11 @@ fn finds(source: &str, proved: &[&str], checked: &[&str]) {
         those.map(|(what, _)| what.as_str()).collect()
     };
     assert_eq!(of(Outcome::Proved), proved, "proved, of\n{source}");
-    assert_eq!(of(Outcome::Checked), checked, "checked, of\n{source}");
+    let some = found
+        .iter()
+        .filter(|(_, o)| matches!(o, Outcome::Checked | Outcome::InPart(..)));
+    let some: Vec<&str> = some.map(|(what, _)| what.as_str()).collect();
+    assert_eq!(some, checked, "checked, of\n{source}");
 }
 
 /// The mistakes in `source`, each with its line.
@@ -408,6 +412,228 @@ fn an_object_seen_while_it_is_broken() {
          print(C { n: 1 }.set(0))",
         "look ensures result > 0",
     );
+}
+
+/// While one rule of an object may be broken, the others are still true, and
+/// what is only about fields that never change always is.
+#[test]
+fn a_rule_that_is_not_broken() {
+    let class = "class K { size: Int, var n: Int, var m: Int, invariant size > 0 && n > 0, invariant m > 0 }\n\
+                 fn a(n: Int) -> Int requires n > 0 { n }\n\
+                 fn b(n: Int) -> Int requires n > 0 { n }\n\
+                 fn c(n: Int) -> Int requires n > 0 { n }\n\
+                 fn look(k: K) -> Int { print(a(k.size))\nprint(b(k.m))\nc(k.n) }\n\
+                 let k = K { size: 1, n: 1, m: 1 }\n";
+    let breaks = |n: i32| {
+        format!(
+            "{class}fn K.go(self) -> Int {{ self.n = {n}\nlet x = look(self)\nself.n = 1\nx }}\nprint(k.go())"
+        )
+    };
+    let found = try_checks(&breaks(0)).unwrap();
+    let outcome = |what: &str| found.iter().find(|(shown, _)| shown == what).unwrap().1;
+    assert_eq!(outcome("a requires n > 0"), Outcome::Proved);
+    assert_eq!(outcome("b requires n > 0"), Outcome::Proved);
+    fails(&breaks(0), "c requires n > 0");
+    // Another object of the type is as good as this one.
+    fails(
+        &format!(
+            "{class}fn other() -> Int {{ c(k.n) }}\nfn K.go(self) -> Int {{ self.n = 0\nlet x = other()\nself.n = 1\nx }}\nprint(k.go())"
+        ),
+        "c requires n > 0",
+    );
+    // One of these rules is about both.
+    fails(
+        "class K { size: Int, var n: Int, invariant n < size }\n\
+         fn a(n: Int) -> Int requires n > 0 { n }\n\
+         fn look(k: K) -> Int { a(k.size - k.n) }\n\
+         fn K.go(self) -> Int { self.n = 9\nlet x = look(self)\nself.n = 0\nx }\n\
+         print(K { size: 1, n: 0 }.go())",
+        "a requires n > 0",
+    );
+}
+
+/// A rule is not known of an object before it was checked, and what looks as
+/// it is checked cannot count on it.
+#[test]
+fn a_lasting_rule_as_it_is_checked() {
+    for rules in [
+        "invariant fine(self), invariant n > 0",
+        "invariant n > 0 && fine(self)",
+    ] {
+        let source = format!(
+            "class K {{ n: Int, {rules} }}\nfn a(n: Int) -> Int requires n > 0 {{ n }}\n\
+             fn fine(k: K) -> Bool {{ a(k.n) > 0 }}\nprint(K {{ n: 0 }}.n)"
+        );
+        let found = try_checks(&source).unwrap();
+        let what = found.iter().find(|(shown, _)| shown == "a requires n > 0");
+        assert!(matches!(what, Some((_, Outcome::Checked))), "{found:?}");
+    }
+}
+
+/// Every field that a method changes counts, not only the first, for code that
+/// a `drop` runs before it is done.
+#[test]
+fn a_second_field_that_breaks_a_rule() {
+    let source = "class K { var a: Int, var b: Int, invariant a > 0, invariant b > 0 }\n\
+                  let k = K { a: 1, b: 1 }\nresource R { n: Int }\n\
+                  fn need(n: Int) -> Int requires n > 0 { n }\n\
+                  fn R.drop(self) { print(need(k.b)) }\n\
+                  fn K.go(self) { self.a = 2\nself.b = 0\nif self.a > 0 { let r = R { n: 1 }\nprint(r.n) }\nself.b = 1 }\n\
+                  k.go()";
+    fails(source, "need requires n > 0");
+}
+
+/// The same of what the language checks: an index, an overflow, a division.
+#[test]
+fn a_check_in_what_a_rule_calls() {
+    for (rule, code, n, error) in [
+        (
+            "n >= 0 && n < 3",
+            "let xs = [1, 2, 3]\nxs[k.n] > 0",
+            "100",
+            "out of range",
+        ),
+        ("n < 3", "k.n + 9223372036854775800 > 0", "100", "overflow"),
+        ("n != 0", "5 / k.n > 0", "0", "division by zero"),
+    ] {
+        let source = format!(
+            "class K {{ n: Int, invariant ok(self), invariant {rule} }}\nfn ok(k: K) -> Bool {{ {code} }}\n\
+             fn go(n: Int) {{ let k = K {{ n: n }}\nprint(k.n) }}\ngo({n})"
+        );
+        let found = crate::compile::tests::agree(&source).1;
+        assert!(
+            found.as_ref().is_some_and(|e| e.contains(error)),
+            "{found:?}\n{source}"
+        );
+        let [(indexes, _), (numbers, _)] = built_in(&source);
+        assert_eq!((indexes, numbers), (0, 0), "{source}");
+    }
+}
+
+/// What a rule calls learns nothing of the object that is being checked, also
+/// where a `drop` may run anywhere.
+#[test]
+fn a_rule_that_calls_where_something_ends() {
+    let start =
+        "resource R { n: Int }\nvar count = 0\nfn R.drop(self) { count = 1 }\nfn id(n: Int) -> Int { n }\n";
+    let class = "class K { var v: Int, n: Int, invariant id(v) > 0, invariant n > 0 }\n";
+    fails(
+        &format!(
+            "{start}{class}fn K.dup(self, x: Int) -> K {{ let r = R {{ n: 1 }}\nself.v = r.n + 1\n\
+             let other = K {{ v: 1, n: x }}\nself.v = 1\nother }}\n\
+             fn go(x: Int) {{ print(K {{ v: 1, n: 1 }}.dup(x).n) }}\ngo(0)"
+        ),
+        "K needs n > 0",
+    );
+    // And it still finds what is right.
+    let source = format!(
+        "{start}class K {{ m: Int, n: Int, invariant id(m) > 0, invariant n > 0 }}\n\
+         fn at(xs: List<Int>, i: Int) -> Int requires i < xs.len() {{ xs[0] + i }}\n\
+         fn go(xs: List<Int>) {{ let r = R {{ n: 1 }}\nlet k = K {{ m: 1, n: 1 }}\nprint(k.n + r.n)\n\
+         if xs.len() > 3 {{ print(at(xs, i: 3))\nprint(xs[2]) }} }}\ngo([1, 2, 3, 4])"
+    );
+    finds(
+        &source,
+        &["at requires i < xs.len()", "the rules of the K made here"],
+        &[],
+    );
+}
+
+/// What an Iter asks of a list that others can still change is asked when it
+/// starts.
+#[test]
+fn an_iter_of_a_list_that_shrinks() {
+    for g in [
+        "{ yield xs[1] }",
+        "{ base(xs[1]) }\nfn base(n: Int) -> Iter<Int> { yield n }",
+    ] {
+        let source = format!(
+            "fn g(xs: List<Int>) -> Iter<Int> requires xs.len() > 1 {g}\n\
+             fn go(n: Int) {{ var xs = [1, 2]\nlet it = g(xs)\nif n > 0 {{ print(xs.pop()) }}\nfor x in it {{ print(x) }} }}\n"
+        );
+        fails(&format!("{source}go(1)"), "g requires xs.len() > 1");
+        let other = "fn other(ys: List<Int>) { for x in g(ys) { print(x) } }\nother([1, 2])\ngo(1)";
+        fails(&format!("{source}{other}"), "g requires xs.len() > 1");
+    }
+}
+
+/// What a function gave is not what it gives later, if a function that it is
+/// passed reads what changed.
+#[test]
+fn a_call_that_is_passed_a_closure() {
+    fails(
+        "fn val(f: sync fn() -> Int) -> Int { var t = 0\nfor _i in 0..1 { t += f() }\nt }\n\
+         fn need(n: Int) -> Int requires n > 0 { n }\n\
+         fn go(n: Int) -> Int { var c = 1\nlet f = fn() { c }\nif val(f) > 0 { c = n\nreturn need(val(f)) }\n0 }\nprint(go(0))",
+        "need requires n > 0",
+    );
+}
+
+/// What hands on the Iter of another function runs as the loop starts, too.
+#[test]
+fn an_iter_that_is_handed_on() {
+    let source = "class K { var n: Int }\nfn base(k: K) -> Iter<Int> { yield k.n }\n\
+                  fn g(k: K) -> Iter<Int> requires k.n > 0 { base(k) }\n\
+                  fn go(n: Int) { let k = K { n: 1 }\nlet it = g(k)\nk.n = n\nfor x in it { print(x) } }\n";
+    fails(&format!("{source}go(0)"), "g requires k.n > 0");
+    let other = "fn go2(k: K) { for x in g(k) { print(x) } }\ngo2(K { n: 2 })\ngo(0)";
+    fails(&format!("{source}{other}"), "g requires k.n > 0");
+    // It may never run.
+    fails(
+        "fn need(n: Int) -> Int requires n > 0 { n }\nfn base(n: Int) -> Iter<Int> { yield n }\n\
+         fn g(n: Int) -> Iter<Int> { base(need(n)) }\nfn one(n: Int) -> Int requires n > 0 requires n < 9 { n }\n\
+         fn go(n: Int) { let it = g(n)\nprint(one(n))\nfor x in it { print(x) } }\ngo(0)",
+        "one requires n > 0",
+    );
+}
+
+/// Only the calls that are not proved to be right are checked: in a call, in
+/// what is compiled in place, in an Iter's code, and in what may suspend.
+#[test]
+fn a_call_by_itself() {
+    let big = "print(\"a\")\nprint(\"b\")\nprint(\"c\")\nprint(\"d\")\nprint(\"e\")\n";
+    for f in [
+        "fn f(n: Int) -> Int requires n > 0 { n }".into(),
+        format!("fn f(n: Int) -> Int requires n > 0 {{ {big}n }}"),
+        "fn g(n: Int) -> Iter<Int> requires n > 0 { yield n }\nfn f(n: Int) -> Int { g(3).to_list()[0] + g(n).to_list()[0] }".into(),
+        "fn f(n: Int) -> Int requires n > 0 { await yield_now()\nn }".into(),
+        "fn g<T>(n: Int, t: T) -> T requires n > 0 { t }\nfn f(n: Int) -> Int { g(n, t: \"a\").byte_len() + g(4, t: n) }".into(),
+    ] {
+        let calls = "fn go(n: Int) -> Int { let a = f(3)\nprint(a)\nlet b = f(n)\nprint(b)\na + b + f(5) }\nprint(go(4))\nprint(go(0))";
+        let calls = match f.contains("await") {
+            true => calls.replace("f(", "await f(").replace("go(4)", "await go(4)").replace("go(0)", "await go(0)"),
+            false => calls.into(),
+        };
+        let source = format!("{f}\n{calls}");
+        let (lines, error) = crate::compile::tests::agree(&source);
+        assert!(!lines.is_empty() && error.is_some_and(|e| e.contains("requires")), "{source}");
+    }
+    let shown =
+        |source: &str| -> Vec<Outcome> { try_checks(source).unwrap().into_iter().map(|(_, o)| o).collect() };
+    let f = "fn f(n: Int) -> Int requires n > 0 { n }\nfn go(n: Int) -> Int { f(3) + f(n) + f(5) }\nprint(go(4) + go(2))\n";
+    assert_eq!(shown(f), [Outcome::InPart(2, 3)]);
+    // The value may be called with any number.
+    let value = format!("{f}print([1, 0].iter().map(f).to_list())");
+    assert_eq!(shown(&value), [Outcome::InPart(2, 4)]);
+    fails(&value, "f requires n > 0");
+    // Another function of the same name, and a call that is right for only
+    // one of two.
+    fails(
+        "fn f(n: Int, m: Int) -> Int requires n > 0 requires m > 0 { n }\n\
+         fn go(n: Int) -> Int { f(n: 3, m: n) + f(n: n, m: 3) }\nprint(go(0))",
+        "f requires m > 0",
+    );
+}
+
+/// A way through a method that is only there if the object was broken before.
+#[test]
+fn a_way_that_starts_broken() {
+    let source = "class K { size: Int, var xs: List<Int>, invariant size >= 4 && xs.len() == size }\n\
+                  fn K.go(self) -> Int { if self.xs.len() < 4 { return 0 }\n\
+                  let x = self.xs.pop()\nlook(self)\nself.xs.push(x)\nx }\n\
+                  fn some(n: Int) -> Int requires n > 0 { n }\nfn look(k: K) { print(some(k.size)) }\n\
+                  print(K { size: 4, xs: [1, 2, 3, 4] }.go())";
+    assert_eq!(mistakes(source), []);
 }
 
 #[test]
@@ -1090,6 +1316,28 @@ fn indexes_and_numbers() {
             (1, 1),
             (0, 0),
         ),
+        // An Iter of a range has numbers in the range.
+        (
+            "fn f(xs: List<Int>) -> Int { var all = 0\nfor i in (0..xs.len()).step_by(2) { all = all ^ xs[i] }\n\
+             for i in (0..xs.len()).rev() { all = all ^ xs[i] }\nfor i in (0..xs.len()).iter() { all = all ^ xs[i] }\nall }\n\
+             print(f([1, 2, 4]), f([]))",
+            (3, 3),
+            (0, 0),
+        ),
+        (
+            "fn f(xs: List<Int>) -> Int { var all = 0\nfor i in (0..xs.len() + 1).step_by(2) { all = all ^ xs[i] }\nall }\n\
+             print(f([1, 2, 4]), f([1, 2]))",
+            (0, 1),
+            (1, 1),
+        ),
+        // What a program has in their place gives anything.
+        (
+            "fn Range.step_by(self, n: Int) -> Iter<Int> { yield n }\n\
+             fn f(xs: List<Int>) -> Int { var all = 0\nfor i in (0..xs.len()).step_by(2) { all = all ^ xs[i] }\nall }\n\
+             print(f([1, 2, 4]), f([1]))",
+            (0, 1),
+            (0, 0),
+        ),
         (
             "fn f(s: Str) -> Str { s.split(\",\")[0] }\nprint(f(\"\"))",
             (1, 1),
@@ -1381,6 +1629,13 @@ impl Writer {
         let what = self.number(0);
         out.push_str(&format!("let {was} = {what}\n"));
         code(self, out);
+        // Some ask the same function, which only some of its calls are right
+        // for.
+        if self.dice.below(3) == 0 {
+            let same = self.dice.one(&["equal", "no_less", "no_more"]);
+            out.push_str(&format!("let _ = {same}(a: {what}, b: {was})\n"));
+            return;
+        }
         out.push_str(&format!("let _ = ask{i}(a{i}: {what}, b{i}: {was})\n"));
         let is = self.dice.one(&["==", "==", ">=", "<="]);
         self.asks.push_str(&format!(
@@ -1693,7 +1948,13 @@ impl Writer {
         };
         let small = on(&mut writer, &["self", "self"]);
         let span = on(&mut writer, &["from", "to"]);
-        let cell = on(&mut writer, &["n", "n", "items.len()"]);
+        let mut cell = on(&mut writer, &["n", "n", "items.len()"]);
+        if writer.dice.below(2) == 0 {
+            cell = format!(
+                "{cell}, invariant {}",
+                on(&mut writer, &["n", "items.len()", "1"])
+            );
+        }
         writer.numbers = vec!["self.n".into(), "k".into()];
         let (set, raised) = (writer.number(2), writer.condition(1));
         let raise = writer
@@ -1724,6 +1985,9 @@ impl Writer {
              class Held {{ var at: Map<Int, Int>, var n: Int, invariant n == at.len() }}\n\
              fn Held.fill(self, k: Int) {{ for i in 0..min(k, 3) {{ self.at.insert(i, k)\n{healed} }}\nself.n = self.at.len() }}\n\
              fn steps(cell: Cell, bag: Bag, k: Int) -> Iter<Int>\n             requires {steps}\n{{ yield 1\ncell.set(k)\nyield 2\nbag.n = k\nyield 3 }}\n\
+             fn equal(a: Int, b: Int) -> Int\nrequires a == b\n{{ a - b }}\n\
+             fn no_less(a: Int, b: Int) -> Int\nrequires a >= b\n{{ a - b }}\n\
+             fn no_more(a: Int, b: Int) -> Int\nrequires a <= b\n{{ a - b }}\n\
              fn twice(g: fn(Int) -> Int) -> Int {{ await g(1) + await g(2) }}\n\
              fn same(g: fn(Int) -> Int) -> fn(Int) -> Int {{ g }}\n\
              fn pick(k: Int) -> Option<Int>\n\
@@ -1868,7 +2132,11 @@ fn nothing_proved_fails() {
                 Failed::Contract(what) => {
                     let known = found.iter().find(|(shown, _)| shown == what);
                     let (_, outcome) = known.unwrap_or_else(|| panic!("no {what} for {error}\n{source}"));
-                    assert_eq!(*outcome, Outcome::Checked, "seed {seed}: {error}\n{source}");
+                    match outcome {
+                        // The compiled program checks this call too.
+                        Outcome::InPart(..) => drop(crate::compile::tests::agree(&source)),
+                        _ => assert_eq!(*outcome, Outcome::Checked, "seed {seed}: {error}\n{source}"),
+                    }
                 }
                 // Which of the places that check it failed, the error does
                 // not say, but the compiled program does the same.

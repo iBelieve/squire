@@ -147,21 +147,6 @@ pub fn todo(f: &mut FnGen, _: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     Ok(())
 }
 
-/// The start and end of the range on the stack.
-fn range_ends(f: &mut FnGen) {
-    let r = f.local(reference(rt::ty::range));
-    f.emit(I::LocalTee(r));
-    f.emit(I::StructGet {
-        struct_type_index: rt::ty::range,
-        field_index: 0,
-    });
-    f.emit(I::LocalGet(r));
-    f.emit(I::StructGet {
-        struct_type_index: rt::ty::range,
-        field_index: 1,
-    });
-}
-
 /// The length field of a list or Bytes struct, as an Int.
 fn len_field(f: &mut FnGen, st: u32) {
     f.emit(I::StructGet {
@@ -181,7 +166,7 @@ pub fn len(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
         }
         Ty::Bytes => len_field(f, rt::ty::buf),
         Ty::Range => {
-            range_ends(f);
+            f.range_ends();
             f.emit(I::Call(rt::func::range_len));
         }
         _ => return Err(bad("len", tys)),
@@ -257,6 +242,13 @@ pub fn push(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     Ok(())
 }
 
+pub fn push_all(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
+    let push_all = helpers::list_push_all(c, &tys[0]);
+    f.emit(I::Call(push_all));
+    f.emit(I::I32Const(0));
+    Ok(())
+}
+
 pub fn insert(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     let insert = helpers::list_insert(c, &tys[0]);
     f.emit(I::Call(insert));
@@ -310,7 +302,7 @@ pub fn pop_first(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
 pub fn list(f: &mut FnGen, c: &mut Compiler, tys: &[Ty], _: &Ty) -> Gen {
     match &tys[0] {
         Ty::Range => {
-            range_ends(f);
+            f.range_ends();
             f.emit(I::Call(rt::func::range_list));
         }
         Ty::Str => f.emit(I::Call(rt::func::chars)),

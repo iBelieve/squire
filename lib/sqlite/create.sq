@@ -7,7 +7,7 @@ use @/pages/{Header, Pages, SCHEMA_FORMAT}
 use @/record/{Record, row_of}
 use @/schema/{Index, Table, Thing, find_table, is_schema, things}
 use @/tree/{Order, Tree, Wanted, new_tree}
-use @/value/{lower, same_name, upper}
+use @/value/same_name
 use @/write/Target
 
 /// The most columns a table can have, as in SQLite.
@@ -49,7 +49,7 @@ fn count_change<F: File>(pages: Pages<F>) -> Result<Nil, Str> {
 /// unless `unless_exists` says that it is fine: for one of the same kind.
 /// And one if it is new, but `refused` is why it can't be made.
 fn is_new(all: List<Thing>, name: Str, kind: Str, unless_exists: Bool, refused: Option<Str>) -> Result<Bool, Str> {
-    if lower(name).starts_with("sqlite_") {
+    if name.to_ascii_lowercase().starts_with("sqlite_") {
         return Err("object name reserved for internal use: {name}")
     }
     let Some(found) = all.iter().find(fn(t) { t.kind != "trigger" && same_name(t.name, name) }) else {
@@ -102,7 +102,7 @@ fn check_table(table: Table, clock: Clock) -> Result<Nil, Str> {
     }
     if table.strict {
         for column in table.columns {
-            if !["int", "integer", "real", "text", "blob", "any"].contains(lower(column.kind)) {
+            if !["int", "integer", "real", "text", "blob", "any"].contains(column.kind.to_ascii_lowercase()) {
                 return Err("unknown datatype for {table.name}.{column.name}: \"{column.kind}\"")
             }
         }
@@ -129,7 +129,7 @@ pub fn create_index<F: File>(pages: Pages<F>, read: Index, name: Str, unless_exi
     let all = things(pages)?
     let format = int(pages.header()?.schema_format)
     let on = find_table(all, name, format)?
-    if is_schema(on.name) || lower(on.name).starts_with("sqlite_") {
+    if is_schema(on.name) || on.name.to_ascii_lowercase().starts_with("sqlite_") {
         return Err("table {on.name} may not be indexed")
     }
     if !is_new(all, name: read.name, kind: "index", unless_exists, refused)? {
@@ -146,7 +146,7 @@ pub fn create_index<F: File>(pages: Pages<F>, read: Index, name: Str, unless_exi
 /// Add an entry for each row of `table` to its index with the root `root`.
 fn fill_index<F: File>(pages: Pages<F>, table: Table, root: Int, given: Given) -> Result<Nil, Str> {
     let target = Target(pages, table, given)?
-    let Some(i) = list(0..table.indexes.len()).iter().find(fn(i) { table.indexes[i].root == root }) else {
+    let Some(i) = table.indexes.iter().position(fn(index) { index.root == root }) else {
         return Err("the index is not there")
     }
     let rows = Cursor.open(pages, table.root, table.has_rowid)?
@@ -193,7 +193,7 @@ fn remove_thing<F: File>(pages: Pages<F>, thing: Thing) -> Result<Nil, Str> {
 fn is_counted(all: List<Thing>, thing: Thing) -> Bool {
     match find_table(all, thing.name, format: SCHEMA_FORMAT) {
         Ok(table) => table.counted,
-        Err(_) => lower(thing.sql.unwrap_or("")).contains("autoincrement"),
+        Err(_) => thing.sql.unwrap_or("").to_ascii_lowercase().contains("autoincrement"),
     }
 }
 
@@ -204,7 +204,7 @@ fn to_drop(all: List<Thing>, kind: Str, name: Str, if_exists: Bool) -> Result<Op
     let Some(found) = all.iter().find(fn(t) { t.kind == kind && same_name(t.name, name) }) else {
         let other = if table { "view" } else { "table" }
         if kind != "index" && all.iter().any(fn(t) { t.kind == other && same_name(t.name, name) }) {
-            return Err("use DROP {upper(other)} to delete {other} {name}")
+            return Err("use DROP {other.to_ascii_uppercase()} to delete {other} {name}")
         }
         return if table && is_schema(name) {
             Err("table {name} may not be dropped")
@@ -214,10 +214,10 @@ fn to_drop(all: List<Thing>, kind: Str, name: Str, if_exists: Bool) -> Result<Op
             Err("no such {kind}: {name}")
         }
     }
-    if table && lower(name).starts_with("sqlite_") && !lower(name).starts_with("sqlite_stat") {
+    if table && name.to_ascii_lowercase().starts_with("sqlite_") && !name.to_ascii_lowercase().starts_with("sqlite_stat") {
         return Err("table {name} may not be dropped")
     }
-    if lower(found.sql.unwrap_or("")).starts_with("create virtual") {
+    if found.sql.unwrap_or("").to_ascii_lowercase().starts_with("create virtual") {
         return Err("{found.name} is a virtual table, which only SQLite can remove")
     }
     if kind == "index" && found.sql is None {
@@ -242,7 +242,7 @@ pub fn drop_thing<F: File>(pages: Pages<F>, kind: Str, name: Str, if_exists: Boo
     }
     // What ANALYZE found of it.
     for thing in all {
-        if thing.kind == "table" && lower(thing.name).starts_with("sqlite_stat") && thing.rowid != found.rowid {
+        if thing.kind == "table" && thing.name.to_ascii_lowercase().starts_with("sqlite_stat") && thing.rowid != found.rowid {
             forget_in(pages, all, thing.name, if kind == "index" { 1 } else { 0 }, found.name)?
         }
     }

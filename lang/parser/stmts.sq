@@ -43,14 +43,12 @@ fn Checker.statements(self, body: List<Stmt>) -> Result<Ty, Str> {
     var ended: Option<U32> = None
     for (i, stmt) in body.iter().enumerate() {
         self.at = stmt.at
-        if let Some(line) = ended {
-            if !(stmt.kind is .Fn(_) | .Type(_) | .Trait(_) | .Impl(_)) {
-                return Err("this never runs: the code on line {line} leaves the block first")
-            }
+        if let Some(line) = ended and !(stmt.kind is .Fn(_) | .Type(_) | .Trait(_) | .Impl(_)) {
+            return Err("this never runs: the code on line {line} leaves the block first")
         }
         self.diverges = false
         let is_last = i + 1 == body.len()
-        if let (true, .Expr(_)) = (is_last, stmt.kind) {
+        if is_last && stmt.kind is .Expr(_) {
             self.wanted = wanted
         }
         ty = self.stmt(stmt.kind)?
@@ -429,14 +427,14 @@ fn Checker.assign_item(self, items: Expr, index: Expr, op: Option<Op>, value: Ex
 fn Checker.assign_field(self, base: Expr, field: Str, op: Option<Op>, value: Expr) -> Result<Nil, Str> {
     let (holder, ty) = self.changeable_field(base, field)?
     // A method's own object is checked when it returns.
-    if let (Some(of), false) = (self.ruled(holder), self.checked_at_end(base.variable())) {
+    if let Some(of) = self.ruled(holder) and !self.checked_at_end(base.variable()) {
         if base.variable() == Some("self") {
             return Err(self.unchecked_change(of, base, field))
         }
         self.keeps_rules(of, holder)
     }
     // A function cannot tell whether code that called it is looking at what this replaces.
-    if let (true, Some(root)) = (self.functions.len() > 0 && self.is_affine(ty), self.global_resource(base)) {
+    if self.functions.len() > 0 && self.is_affine(ty) and let Some(root) = self.global_resource(base) {
         return Err("{root} is a global, which the session keeps: a function cannot swap the resources in it")
     }
     self.not_lent_place(match base.place() { Some(place) => Some(place.under(field)), None => None }, ty, "changed")?

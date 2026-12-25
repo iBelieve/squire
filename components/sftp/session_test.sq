@@ -1,7 +1,7 @@
 // The protocol with files in memory, as clients speak it. The
 // QEMU test (tools/ssh-test.sh) copies files with OpenSSH's `scp` and `sftp`.
 use squire:storage/Zones
-use @/room_test/{all_room, is_empty}
+use @/room_test/{all_room, held, is_empty}
 
 // The kinds of requests.
 const CLOSE = 4
@@ -54,6 +54,9 @@ fake Zones {
     var changed: Map<Str, Int> = Map()
     /// The files that the disk has no room for.
     var full = Set()
+    /// The files that the disk is slow to save: it takes one part, and no
+    /// more until they are not in here.
+    var slow = Set()
 
     resource Folder { path: Str }
     resource File { path: Str }
@@ -80,6 +83,10 @@ fake Zones {
 
     /// Let saving the file `path` fail after its first parts.
     fn fill_up(path: Str) { full.insert(path) }
+
+    /// Let saving the file `path` stop after its first part, or go on.
+    fn stall(path: Str) { slow.insert(path) }
+    fn go_on(path: Str) { let _ = slow.remove(path) }
 
     /// Let the file `path` have `more` parts than its size says.
     fn change(path: Str, more: Int) { changed.insert(path, more) }
@@ -140,6 +147,7 @@ fake Zones {
             parts.push(part)
             // The disk takes its time.
             for _ in 0..3 { await yield_now() }
+            while slow.contains(whole) { await yield_now() }
         }
         kept.insert(whole, Some(parts))
         Ok(1)
@@ -503,6 +511,30 @@ test "uploads go on side by side" {
         assert(Zones.has("user/{name}", parts(90, start: n * 1000))?, "{name} changed on the way")
     }
     assert(is_empty(), "their room was not given back")
+}
+
+test "what waits for the store takes room" {
+    let session = Zones.session()
+    Zones.stall("user/notes")
+    let file = await open(session, "notes", UPLOAD)?
+    let all = parts(49)
+    for i in 0..48 { assert_eq(await write(session, file, i * PART, all[i])?, DONE) }
+    // The store took only the first 256 KiB.
+    assert_eq(held(), 48 * PART - 256 * 1024)
+    // While the last part waits for the store, nobody gets the room it needs.
+    let taking = start take_room()
+    assert_eq(await write(session, file, 48 * PART, all[48])?, DONE)
+    let _others = await taking.result()
+    assert_eq(await close(session, file)?, DONE)
+    assert(Zones.has("user/notes", all)?, "it changed on the way")
+}
+
+/// Take all the room that is left, and then let the store go on.
+fn take_room() -> Hold {
+    for _ in 0..20 { await yield_now() }
+    let room = all_room()
+    Zones.go_on("user/notes")
+    room
 }
 
 test "a client is told when the store cannot save" {

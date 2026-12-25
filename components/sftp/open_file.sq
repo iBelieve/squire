@@ -27,7 +27,7 @@ pub resource OpenFile {
     var passed_on: Int,
     /// Where those went.
     var upload: Option<Upload>,
-    /// The room that `data` takes.
+    /// The room for `data` and for what waits for the store.
     hold: Hold,
     writes: Bool,
     /// Whether all that is written goes to its end.
@@ -155,7 +155,7 @@ fn OpenFile.or_broken(self, result: Result<Nil, Failure>) -> Result<Nil, Failure
 fn OpenFile.make_room(self, size: Int) -> Result<Nil, Failure> {
     self.is_changed = true
     let kept = self.place(size)?
-    if kept > MAX_KEPT { no_part() } else { self.hold.set(kept) }
+    if kept > MAX_KEPT { no_part() } else { self.keep(kept) }
 }
 
 /// End what is known of it at `size`: new bytes are zero.
@@ -190,8 +190,21 @@ fn OpenFile.pass_on(self, count: Int) -> Result<Nil, Failure>
     let part = self.data[0..count]
     self.data = self.data[count..self.data.len()]
     self.passed_on += count
-    self.hold.set(self.data.len())?
-    await self.send(part)
+    let sent = await self.send(part)
+    // Only now, so that nobody else gets the room while this waits.
+    self.keep(self.data.len())?
+    sent
+}
+
+/// Have room for `count` bytes of it, and for what waits for the store.
+fn OpenFile.keep(self, count: Int) -> Result<Nil, Failure>
+    requires count >= 0
+{
+    let waiting = match self.upload {
+        Some(upload) => upload.waiting,
+        None => 0,
+    }
+    self.hold.set(count + waiting)
 }
 
 /// Send `part` to the store. That of a file which was removed goes nowhere.

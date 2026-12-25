@@ -12,18 +12,24 @@ const PART = 256 * 1024
 pub resource Upload {
     /// What sends its contents, and what saves them. None once that is over.
     var saving: Option<(Sender<Bytes, Str>, Task<Result<Nil, Failure>>)>,
+    /// How many bytes were sent that the store may not have taken yet.
+    var waiting: Int,
 }
 
 /// Begin a new version of the file at `path`.
 pub fn Upload.new(path: Path) -> Upload {
     let (sender, parts) = pipe(broken: "the client did not close the file")
-    Upload { saving: Some((sender, start save(path, parts))) }
+    Upload { saving: Some((sender, start save(path, parts))), waiting: 0 }
 }
 
 /// Add `data` to its end, once the store took what came before.
 pub fn Upload.add(self, data: Bytes) -> Result<Nil, Failure> {
     for part in data.chunks(PART) {
-        if !await self.send(part) {
+        if await self.send(part) {
+            // It took what came before this.
+            self.waiting = part.len()
+        } else {
+            self.waiting = 0
             // It ended early, so it says why.
             await self.finish()?
             return failed("the store took only some of it")

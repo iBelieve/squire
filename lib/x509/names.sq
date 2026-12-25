@@ -1,0 +1,211 @@
+// The names in a certificate: which hosts it is for, and which names an
+// authority may give.
+use @/der/{Reader, SEQUENCE, all_of}
+use dns/{Host, is_name}
+
+// The tags of the kinds of names (GeneralName).
+pub const DNS = u8(0x82)
+pub const DIRECTORY = u8(0xa4)
+pub const ADDRESS = u8(0x87)
+
+pub const PERMITTED = u8(0xa0)
+pub const EXCLUDED = u8(0xa1)
+
+/// The values of a SEQUENCE are of one of these, by their tags.
+pub enum Name {
+    /// The name of a host, in lower case, or `*.` and a domain: any one label
+    /// before that.
+    Dns(Str)
+    /// 4 or 16 bytes.
+    Address(Bytes)
+    /// The name of a person or an organization, without its tag.
+    Directory(Bytes)
+    /// Any other, such as a mail address, of which only the tag is kept.
+    Other(U8)
+}
+
+/// Which names an authority may give to those it signs certificates for: none
+/// that is `excluded`, and of each kind that is in `permitted`, only those.
+/// Here, an address has a mask after it, and a DNS name is a domain with all
+/// that is under it.
+pub record Constraints { permitted: List<Name>, excluded: List<Name> }
+
+/// The names in the contents of GeneralNames.
+pub fn names_in(data: Bytes) -> Option<List<Name>> {
+    let reader = Reader(data)
+    var found: List<Name> = []
+    while !reader.is_done() {
+        found.push(name_in(reader)?)
+    }
+    if found.len() > 0 { Some(found) } else { None }
+}
+
+fn name_in(reader: Reader) -> Option<Name> {
+    let value = reader.value()?
+    match value.tag {
+        DNS => Some(.Dns(lower(value.contents)?)),
+        ADDRESS => Some(.Address(value.contents)),
+        DIRECTORY => {
+            let inner = Reader(value.contents)
+            let name = inner.take(SEQUENCE)?
+            if inner.is_done() { Some(.Directory(name)) } else { None }
+        }
+        _ => Some(.Other(value.tag)),
+    }
+}
+
+/// ASCII text, in lower case.
+fn lower(data: Bytes) -> Option<Str> {
+    let out = StrBuilder()
+    for c in data.utf8()? {
+        if !c.is_ascii() { return None }
+        out.push_char(c.to_ascii_lowercase())
+    }
+    Some(out.to_str())
+}
+
+/// The constraints in the contents of NameConstraints.
+pub fn constraints_in(data: Bytes) -> Option<Constraints> {
+    let reader = Reader(data)
+    let permitted = subtrees(reader.take_if(PERMITTED)?)?
+    let excluded = subtrees(reader.take_if(EXCLUDED)?)?
+    // One that says nothing is badly made.
+    if !reader.is_done() || permitted.len() + excluded.len() == 0 {
+        return None
+    }
+    Some(Constraints { permitted, excluded })
+}
+
+fn subtrees(data: Option<Bytes>) -> Option<List<Name>> {
+    let Some(some) = data else { return Some([]) }
+    var found: List<Name> = []
+    for one in all_of(some, SEQUENCE)? {
+        let reader = Reader(one)
+        let base = name_in(reader)?
+        let is_good = match base {
+            .Address(range) => is_range(range),
+            _ => true,
+        }
+        // What may follow is a minimum and a maximum, which nobody uses, and
+        // RFC 5280 rules out.
+        if !reader.is_done() || !is_good { return None }
+        found.push(base)
+    }
+    Some(found)
+}
+
+/// Whether this is an address and a mask of as many bytes, which is some bits
+/// that are 1 and then only zeros.
+fn is_range(data: Bytes) -> Bool {
+    if data.len() != 8 && data.len() != 32 {
+        return false
+    }
+    let half = data.len() / 2
+    var has_ended = false
+    for byte in data[half..data.len()] {
+        if has_ended && byte != 0 { return false }
+        if byte != 0xff {
+            has_ended = true
+            // The zeros at its end are all there are: the rest plus one more
+            // of the lowest bit is a whole byte.
+            let rest = 256 - int(byte)
+            if byte != 0 && rest & (rest - 1) != 0 { return false }
+        }
+    }
+    true
+}
+
+/// Whether the certificate of a server with these names is for `host`.
+pub fn is_for(names: List<Name>, host: Host) -> Bool {
+    names.iter().any(fn(name) {
+        match (name, host) {
+            (.Dns(pattern), .Name(wanted)) => pattern_matches(pattern, wanted),
+            (.Address(address), .Address(wanted)) => address == wanted,
+            _ => false,
+        }
+    })
+}
+
+/// Whether `pattern`, a name or `*.` and a domain, is for `wanted`.
+fn pattern_matches(pattern: Str, wanted: Str) -> Bool {
+    if !pattern.starts_with("*.") {
+        return is_name(pattern) && pattern == wanted
+    }
+    // A star is one whole label, and not of all names directly under `com`.
+    let domain = pattern.byte_slice(start: 2, end: pattern.byte_len())
+    let Some(dot) = wanted.byte_find(".") else { return false }
+    is_name(domain) && domain.contains(".") && wanted.byte_slice(start: dot + 1, end: wanted.byte_len()) == domain
+}
+
+/// How many comparisons `allow` takes at most for `count` names.
+pub fn Constraints.work(self, count: Int) -> Int
+    requires count >= 0
+{
+    count * (self.permitted.len() + self.excluded.len())
+}
+
+/// Whether an authority with these constraints may give all of `names`.
+pub fn Constraints.allow(self, names: List<Name>) -> Bool {
+    names.iter().all(fn(name) {
+        let is_excluded = self.excluded.iter().any(fn(range) { may_be_in(name, range) })
+        let of_kind = self.permitted.iter().filter(fn(range) { is_same_kind(range, name) }).to_list()
+        !is_excluded && (of_kind.len() == 0 || of_kind.iter().any(fn(range) { is_in(name, range) }))
+    })
+}
+
+fn is_same_kind(a: Name, b: Name) -> Bool
+symmetric(a, b) {
+    match (a, b) {
+        (.Dns(_), .Dns(_)) | (.Address(_), .Address(_)) | (.Directory(_), .Directory(_)) => true,
+        (.Other(one), .Other(other)) => one == other,
+        _ => false,
+    }
+}
+
+/// Whether all that `name` is for is in `range`. Of the kinds that are not
+/// read here, nothing is.
+fn is_in(name: Name, range: Name) -> Bool {
+    match (name, range) {
+        (.Dns(one), .Dns(domain)) => {
+            // All that `*.example.com` is for is under `.example.com` too.
+            is_under(name: without_star(one), domain: if one.starts_with("*.") { without_dot(domain) } else { domain })
+        }
+        (.Address(address), .Address(network)) => is_in_network(address, network),
+        (.Directory(one), .Directory(start)) => one.len() >= start.len() && one[0..start.len()] == start,
+        _ => false,
+    }
+}
+
+/// Whether something that `name` is for is in `range`, or could be. One and the
+/// same person's name can be written in several ways, so any could be.
+fn may_be_in(name: Name, range: Name) -> Bool {
+    match (name, range) {
+        // `*.example.com` can be `www.example.com`.
+        (.Dns(one), .Dns(domain)) => {
+            is_in(name, range) || (one.starts_with("*.") && is_under(name: without_dot(domain), domain: without_star(one)))
+        }
+        (.Directory(_), .Directory(_)) => true,
+        (.Other(one), .Other(other)) => one == other,
+        _ => is_in(name, range),
+    }
+}
+
+fn without_star(name: Str) -> Str {
+    if name.starts_with("*.") { name.byte_slice(start: 2, end: name.byte_len()) } else { name }
+}
+
+fn without_dot(domain: Str) -> Str {
+    if domain.starts_with(".") { domain.byte_slice(start: 1, end: domain.byte_len()) } else { domain }
+}
+
+/// Whether `name` is `domain` or under it. An empty domain has all names, and
+/// one that starts with a dot has those under it, not itself.
+fn is_under(name: Str, domain: Str) -> Bool {
+    domain == "" || name == domain || name.ends_with(if domain.starts_with(".") { domain } else { ".{domain}" })
+}
+
+/// Whether `address` is in `network`, an address and a mask.
+fn is_in_network(address: Bytes, network: Bytes) -> Bool {
+    let size = address.len()
+    network.len() == 2 * size && (0..size).iter().all(fn(i) { (address[i] ^ network[i]) & network[size + i] == 0 })
+}
