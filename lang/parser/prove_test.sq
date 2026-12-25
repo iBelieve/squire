@@ -1,0 +1,119 @@
+// Tests of the prover on small programs. More of them run too, to see that nothing proved
+// fails: lang/src/prove_tests.rs.
+use @/checking/Session
+use @/compiling/Consts
+use @/compiling_test/session
+
+/// `session` reads the program `lines`, which is right.
+fn read(session: Session, lines: List<Str>) {
+    if let Err(refused) = session.code(lines.join("\n"), line: u32(1), waits: None) {
+        assert(false, refused.problems[0].message)
+    }
+}
+
+/// What is found in the program `lines`.
+fn findings(from: Session, lines: List<Str>, consts: Consts = Consts { numbers: [0], texts: [], bytes: [] }, fuel: Option<Int> = None) -> Findings {
+    let session = from.fork()
+    read(session, lines)
+    session.prove(consts, Asked { roots: [], is_all: true }, fuel)
+}
+
+/// What comes of each contract in the program `lines`.
+pub fn outcomes(from: Session, lines: List<Str>) -> List<(Str, Outcome)> {
+    findings(from, lines).contracts.iter().map(fn(one) { (one.what, one.outcome) }).to_list()
+}
+
+/// How many checks of indexes and numbers of the program `lines` are proved, and how many
+/// there are.
+pub fn checks(from: Session, lines: List<Str>) -> (Int, Int) {
+    let found = findings(from, lines).built_in
+    (found.iter().filter(fn(one) { one.is_proved }).count(), found.len())
+}
+
+test "a function that is too long to follow keeps its checks" {
+    let from = session()
+    let program = [
+        r"class Tally { var n: Int, invariant n > 0 }",
+        r"fn half(n: Int) -> Int requires n > 0 { n / 2 }",
+        r"fn Tally.add(self, xs: List<Int>, i: Int) -> Int ensures result > 0 {",
+        "    var all = half(2) + xs[i]",
+        "    all += 1",
+        "    all = -all",
+        "    self.n = 1",
+        "    let _ = xs[0]",
+        "    max(all, 1)",
+        r"}",
+        r"print(Tally { n: 1 }.add([1], 0))",
+    ]
+    let known = findings(from, program)
+    let lost = findings(from, program, fuel: Some(12))
+    assert_eq(known.contracts.iter().map(fn(one) { one.outcome }).to_list(), [.Proved, .Proved, .Proved, .Proved])
+    // Nor is anything known of the objects that it makes.
+    assert_eq(lost.contracts.iter().map(fn(one) { (one.what, one.outcome) }).to_list(), [("half requires n > 0", .Checked), ("Tally.add ensures result > 0", .Checked)])
+    let shown = fn(found: Findings) { found.built_in.iter().map(fn(one) { (one.at.line, one.is_index, one.is_proved) }).to_list() }
+    assert_eq(shown(lost), [(2, false, true), (4, false, false), (4, true, false), (5, false, false), (6, false, false), (8, true, false)])
+    assert_eq(shown(known).len(), 6)
+}
+
+test "less is proved the sooner it gives up, and never more" {
+    let session = session()
+    let program = [
+        r"fn sure(is: Bool) requires is {}",
+        r"class Shelf { var xs: List<Int>, var by: Map<Int, Int>, var n: Int }",
+        r"record Pair { a: Int, shelf: Shelf }",
+        r"enum Way { Left, Right(Int) }",
+        r"fn small(n: U8) -> Int { int(n) + 1 }",
+        r"fn negative(n: Int) -> Int { -n }",
+        r"fn right(n: Int) -> Way { Way.Right(-n) }",
+        r"fn opposite(is: Bool, n: Int) -> Bool { !is || !(n > 3) && n + 1 > 0 }",
+        r"fn range(n: Int) -> Range { n + 1..n + 2 }",
+        r"fn named(n: Int) -> Int { let m = n + 1; m }",
+        r"fn unpacked(n: Int) -> Int { let (a, b) = (n + 1, n); a - b }",
+        r"fn found(n: Option<Int>) -> Int { let Some(m) = n else { return -1 }; m + 1 }",
+        r"fn inner(n: Int) -> Int { fn more(m: Int) -> Int { m + n }; more(2) }",
+        r"fn set(own xs: List<Int>, c: Shelf) -> List<Int> { xs[0] = 1; c.xs[1] = 2; c.by[3] = 4; c.n += 1; xs }",
+        r"fn pushed(p: Pair, own xs: List<List<Int>>) -> List<List<Int>> { p.shelf.xs.push(p.a); xs[0].push(1); xs }",
+        r"fn gives(n: Int) -> Iter<Int> { yield n + 1; yield n }",
+        r"fn waits(n: Int) -> Int { await yield_now(); n }",
+        "sure(opposite(true, 1))",
+        r"let c = Shelf { xs: [], by: Map(), n: 0 }",
+        r"print(small(1), negative(1), right(2), range(3), named(4), unpacked(5), found(None), inner(6), set([1], c), pushed(Pair { a: 1, shelf: c }, [[1]]), gives(7).to_list(), await waits(8))",
+    ]
+    read(session, program)
+    var before = 0
+    for fuel in [1, 2, 3, 5, 8] {
+        let found = session.prove(Consts { numbers: [0], texts: [], bytes: [] }, Asked { roots: [], is_all: true }, fuel: Some(fuel))
+        let count = found.built_in.iter().filter(fn(one) { one.is_proved }).count()
+        assert(count >= before, "{count} proved with {fuel}, and {before} with less")
+        before = count
+    }
+    assert(before > 0, "nothing proved")
+}
+
+test "the values of consts are known" {
+    let program = [
+        r"fn sure(is: Bool) requires is {}",
+        r"record Point { x: Int, y: Int }",
+        "const SIZE = 5",
+        "const LETTER = 'c'",
+        r#"const NAME = "ab""#,
+        r#"const RAW = bytes("abc")"#,
+        "const ALL = [1, 2]",
+        r"const AT = Point { x: 1, y: 2 }",
+        "const IS = true",
+        "const BIG = u64(7)",
+        r"fn all(n: Int) {",
+        "    sure(SIZE == 5 && LETTER == 'c' && IS && BIG == 7)",
+        "    sure(NAME.byte_len() == 2 && RAW.len() == 3 && ALL.len() == 2)",
+        "    sure(AT.x == 1 && AT.y == 2)",
+        r"    match n { SIZE => sure(n == 5), _ => sure(n != 5) }",
+        r"}",
+        "all(5)",
+    ]
+    let consts = Consts {
+        numbers: [8, 0, 2, 5, 0, 1, 4, 99, 2, 5, 10, 3, 6, 0, 4, 7, 2, 2, 1, 0, 2, 2, 0, 5, 9, 2, 8, 2, 1, 0, 9, 2, 2, 0, 6, 1, 1, 7, 2, 7, 0],
+        texts: "SIZE LETTER NAME RAW ALL AT IS BIG x y ab".split(" "),
+        bytes: [bytes("abc")],
+    }
+    assert_eq(findings(session(), program, consts).contracts.iter().map(fn(one) { one.outcome }).to_list(), [.Proved])
+}

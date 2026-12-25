@@ -1,47 +1,21 @@
 // Compiling as the rest of the compiler asks for it: the code of what a session checked, as a
 // WebAssembly module.
 //
-// Two parts of the compiler that are written in Rust look at the program between the check
-// and this: the interpreter, which works out the values of its `const`s, and the prover,
-// which finds the contracts that cannot fail. They have the tree as wire.sq writes it, and
-// each expression goes by its place in the order that those are written in.
+// The interpreter, which is written in Rust, works out the values of its `const`s between the
+// check and this. A release build then has the prover (prove.sq) find the checks that cannot
+// fail.
 use @/builder/{Builder, Runtime}
 use @/compiler/{Compiler, Places}
 use @/constants/Data
 use @/defs/Defs
 use @/checker/Checker
-use @/notes/Note
+use @/prove/{Asked, Findings, Proofs, prove}
 use @/tree/Stmt
 use @/world_code/{Boundary, WorldAbsent, WorldTypes}
 
 /// The values of the program's consts, each one's name first (lang/src/compile/given.rs
 /// writes them): the numbers count texts and Bytes from 0.
 pub record Consts { numbers: List<U32>, texts: List<Str>, bytes: List<Bytes> }
-
-/// What the prover found.
-pub record Proofs {
-    /// The contracts and the records made whose checks are not needed: a contract goes by its
-    /// condition.
-    proved: List<U32>,
-    /// The values given to a field that keep the rules of its object.
-    fitting: List<U32>,
-    /// The `list[i]`s whose index is in the list, and the values that `list[i] = value` gives
-    /// to an index that is.
-    indexes: List<U32>,
-    set_indexes: List<U32>,
-    /// The operators whose number fits its type and that do not divide by 0, and the values
-    /// of `x += value` where that is so.
-    math: List<U32>,
-    set_math: List<U32>,
-    /// The calls that are right for all that a function asks of them, and that function: of
-    /// those whose others are not.
-    right: List<(U32, Str)>,
-    /// The methods that keep the rules of their object.
-    kept: List<Str>,
-    /// The functions that it looked at, if it left out some that it takes for ones that
-    /// nothing calls.
-    covered: Option<List<Str>>,
-}
 
 /// What the last input is compiled as.
 pub enum Making {
@@ -57,7 +31,14 @@ pub enum Making {
 }
 
 /// What it is compiled with, besides its code.
-pub record Given { runtime: Runtime, consts: Consts, proofs: Proofs, making: Making }
+pub record Given {
+    runtime: Runtime,
+    consts: Consts,
+    making: Making,
+    /// Whether to leave out the checks that the prover, asked before this, found not to be
+    /// needed.
+    leaves_out_proved: Bool,
+}
 
 /// What a session keeps of its inputs, to compile the last one: what was checked before the
 /// session was forked, such as the prelude, the code made for a world's imports, and the last
@@ -66,106 +47,86 @@ pub class Kept {
     /// The inputs from before, in order.
     var before: List<Part>,
     var last: Option<Part>,
-    /// How many notes all of its inputs had, those that are kept no more too.
-    var notes: Int,
+    /// What the prover found in the last input, if it was asked.
+    var proofs: Option<Proofs>,
     places: Places,
 }
 
 /// An input that was right.
 record Part {
     code: List<Stmt>,
-    /// The number of its first note, and the notes of its expressions in the order that they
-    /// were written.
-    first: Int,
-    notes: List<Note>,
     /// The methods that check their object's rules as they return.
     keepers: List<Str>,
 }
 
-pub fn Kept.new() -> Kept { Kept { before: [], last: None, notes: 0, places: Places { count: 0 } } }
+pub fn Kept.new() -> Kept { Kept { before: [], last: None, proofs: None, places: Places { count: 0 } } }
 
 /// The same, for another session: the code is the same, not a copy.
-pub fn Kept.fork(self) -> Kept { Kept { before: self.parts(), last: None, notes: self.notes, places: self.places } }
+pub fn Kept.fork(self) -> Kept { Kept { before: self.parts(), last: None, proofs: None, places: self.places } }
 
-/// An input was right: its code, its notes, and the methods of it that check rules.
-pub fn Kept.add(self, code: List<Stmt>, notes: List<Note>, keepers: List<Str>) {
-    self.last = Some(Part { code, first: self.notes, notes, keepers })
-    self.notes += notes.len()
+/// An input was right: its code, and the methods of it that check rules.
+pub fn Kept.add(self, code: List<Stmt>, keepers: List<Str>) {
+    self.last = Some(Part { code, keepers })
+    self.proofs = None
 }
 
 /// The inputs after the last one use it.
 pub fn Kept.keep_last(self) {
     self.before = self.parts()
-    self.last = None
+    self.undo()
 }
 
-/// Forget the last input. The numbers of notes go on after its own.
-pub fn Kept.undo(self) { self.last = None }
+/// Forget the last input.
+pub fn Kept.undo(self) {
+    self.last = None
+    self.proofs = None
+}
 
 fn Kept.parts(self) -> List<Part> { match self.last { Some(last) => self.before + [last], None => list(self.before) } }
 
-/// The module that the last input compiles to with those from before.
-/// What is said of the code is of this program only: the next one with the same prelude
-/// starts afresh.
-pub fn Kept.module(self, checker: Checker, known: Given) -> Result<Bytes, Str> {
-    let proofs = known.proofs
+/// The functions of all of it, and which of them check rules as they return.
+fn Kept.defs(self) -> Defs {
     let parts = self.parts()
-    mark(parts, proofs, is_right: true)
-    let kept = Set.from(proofs.kept.iter())
     let defs = Defs.new(parts.iter().map(fn(part) { part.code }).to_list())
     for part in parts {
         for name in part.keepers {
-            if !kept.contains(name) {
-                defs.keepers.insert(name)
-            }
+            defs.keepers.insert(name)
         }
     }
-    let covered = match proofs.covered { Some(names) => Some(Set.from(names.iter())), None => None }
-    let c = Compiler.new(checker, Builder.new(known.runtime), defs, covered, self.places)
+    defs
+}
+
+/// Find the checks in the last input, with those from before, that are not needed.
+pub fn Kept.prove(self, checker: Checker, consts: Consts, asked: Asked, fuel: Option<Int> = None) -> Findings {
+    let proofs = prove(checker, self.defs(), self.parts().iter().map(fn(part) { part.code }).to_list(), consts.values(), asked, fuel)
+    self.proofs = Some(proofs)
+    proofs.findings()
+}
+
+/// The module that the last input compiles to with those from before.
+pub fn Kept.module(self, checker: Checker, known: Given) -> Result<Bytes, Str> {
+    let defs = self.defs()
+    let proofs = if known.leaves_out_proved { self.proofs } else { None }
+    if let Some(found) = proofs {
+        found.mark(defs.fns, is_right: true)
+        defs.keepers = Set.from(defs.keepers.iter().filter(fn(name) { !found.keeps_rules(defs.fns[name]) }))
+    }
+    let c = Compiler.new(checker, Builder.new(known.runtime), defs, covered: proofs.and_then(fn(found) { found.covered(defs.fns) }), self.places)
     c.built = known.consts.values()
+    let parts = self.parts()
     let stmts = parts[parts.len() - 1].code
     let made = match known.making {
         .Program => c.program(stmts),
         .Tests { places, known: types, imports, marked } => c.tests(stmts, places, types.absent(imports), marked),
         .World(boundary) => c.world(stmts, boundary),
     }
-    mark(parts, proofs, is_right: false)
+    // The next program with the same prelude starts afresh.
+    if let Some(found) = proofs {
+        found.mark(defs.fns, is_right: false)
+    }
     made?
     // Names would make a component 10 to 20% larger.
     c.m.finish(is_named: !(known.making is .World(_)))
-}
-
-/// Note what was proved of the code, or that nothing is.
-fn mark(parts: List<Part>, proofs: Proofs, is_right: Bool) {
-    for n in proofs.proved {
-        note(parts, n).is_proved = is_right
-    }
-    for (n, name) in proofs.right {
-        let of = note(parts, n)
-        if is_right { of.right_for.push(name) } else { of.right_for = [] }
-    }
-    for n in proofs.fitting {
-        note(parts, n).fits = is_right
-    }
-    for n in proofs.indexes {
-        note(parts, n).has_index = is_right
-    }
-    for n in proofs.set_indexes {
-        note(parts, n).sets_index = is_right
-    }
-    for n in proofs.math {
-        note(parts, n).has_number = is_right
-    }
-    for n in proofs.set_math {
-        note(parts, n).sets_number = is_right
-    }
-}
-
-/// The note with that number.
-fn note(parts: List<Part>, n: U32) -> Note {
-    var i = parts.len() - 1
-    while parts[i].first > int(n) { i -= 1 }
-    parts[i].notes[int(n) - parts[i].first]
 }
 
 /// Reads what `Consts` holds.

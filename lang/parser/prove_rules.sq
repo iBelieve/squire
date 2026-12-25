@@ -1,0 +1,207 @@
+// What contracts and the rules of types say, for the prover (prove.sq): what follows from them
+// where they were checked, and whether they are true where they are to be.
+use @/prove_found/{Check, Never, Seen}
+use @/prove_solver/{HARD_WORK, WORK}
+use @/prove_state/{Shelf, State, Var}
+use @/prove_value/Val
+use @/prove_walk/Walk
+use @/tree/{Claim, Expr}
+use @/types/Ty
+
+/// Learn the rules of `val`, a `ty`, wherever it came from.
+pub fn Walk.learn_rules(self, s: State, val: Val, ty: Ty) -> Option<Nil> {
+    let .Named { name, .. } = ty else { return Some(nil) }
+    let Some(rules) = self.program.rules.get(name) else { return Some(nil) }
+    if self.program.is_class(name) {
+        return self.learn_invariants(s, val)
+    }
+    if self.is_unreliable(name) {
+        return Some(nil)
+    }
+    match val {
+        // Known since it was made.
+        .Record { .. } => return Some(nil),
+        .Thing { n, .. } => {
+            if self.checking.contains(n) || s.ruled.has(n) {
+                return Some(nil)
+            }
+            s.ruled.set(n, true)
+        }
+        _ => {}
+    }
+    self.learn_claims(s, rules.claims, val, ty)
+}
+
+/// Learn the invariants of the object `val`, unless something may have broken them for now.
+pub fn Walk.learn_invariants(self, s: State, val: Val) -> Option<Nil> {
+    let .Thing { n, ty } = val else { return Some(nil) }
+    let .Named { name, .. } = ty else { return Some(nil) }
+    let Some(rules) = self.program.rules.get(name) else { return Some(nil) }
+    if !self.program.is_class(name) || s.ruled.has(n) || self.checking.contains(n) {
+        return Some(nil)
+    }
+    let is_all = self.of_contracts && !s.broken.iter().any(fn(one) { one.0 == name })
+    if !is_all && s.lasting.has(n) {
+        return Some(nil)
+    }
+    if is_all {
+        s.ruled.set(n, true)
+        self.found.counted_on.insert(name)
+    } else {
+        s.lasting.set(n, true)
+    }
+    let around = s.vars
+    self.binds_self(s, val, ty)
+    self.checking.push(n)
+    for (i, (_, part)) in rules.parts.iter().enumerate() {
+        if (is_all && !self.unreliable.contains((name, i))) || self.program.lasts(name, i) {
+            self.learn_condition(s, part)?
+        }
+    }
+    let _ = self.checking.pop()
+    s.vars = around
+    Some(nil)
+}
+
+/// Leave no variable but `self`, which is `val`.
+fn Walk.binds_self(self, s: State, val: Val, ty: Ty) {
+    s.vars = Shelf.new()
+    s.vars.set("self", Var { val, ty })
+}
+
+/// Whether a rule of the type `name` may be broken where others see it.
+pub fn Walk.is_unreliable(self, name: Str) -> Bool {
+    self.found.counted_on.insert(name)
+    self.unreliable.iter().any(fn(rule) { rule.0 == name })
+}
+
+/// Learn what `claims` say of `val`, a `ty`.
+pub fn Walk.learn_claims(self, s: State, claims: List<Claim>, val: Val, ty: Ty) -> Option<Nil> {
+    let around = s.vars
+    self.binds_self(s, val, ty)
+    for claim in claims {
+        self.learn_condition(s, claim.condition)?
+    }
+    s.vars = around
+    Some(nil)
+}
+
+/// Take `condition` to be true: it was worked out, and was.
+pub fn Walk.learn_condition(self, s: State, condition: Expr) -> Option<Nil> {
+    let counts = self.counts
+    self.counts = false
+    let learned = self.work_out(s, condition)
+    self.counts = counts
+    learned
+}
+
+/// The same where the code works `condition` out, so that what it calls is called from here.
+pub fn Walk.work_out(self, s: State, condition: Expr) -> Option<Nil> {
+    if let .Binary { op: .And, left, right } = condition.runs() {
+        self.work_out(s, left)?
+        return self.work_out(s, right)
+    }
+    let asks = self.asks
+    self.asks = .Nothing
+    let val = self.expr(s, condition)
+    self.asks = asks
+    s.assume(self.truth(val?))
+    Some(nil)
+}
+
+/// Whether `condition` is sure to be true here, and working it out sure not to fail.
+///
+/// Where that counts, `is_never` then says whether it is sure to be false.
+pub fn Walk.holds_here(self, s: State, condition: Expr) -> Option<Bool> {
+    self.is_never = false
+    if s.is_dead {
+        return Some(true)
+    }
+    let here = s.copy()
+    if let .Binary { op: .And, left, right } = condition.runs() {
+        let is_first = self.holds_here(s, left)?
+        if !is_first && (self.is_never || !self.counts) {
+            return Some(false)
+        }
+        self.learn_condition(here, left)?
+        return Some(self.holds_here(here, right)? && is_first)
+    }
+    let asks = self.asks
+    let counts = self.counts
+    self.asks = .Safe
+    self.counts = false
+    let val = self.expr(here, condition)
+    self.counts = counts
+    let is_safe = self.asks is .Safe
+    self.asks = asks
+    let fact = self.truth(val?)
+    self.work = HARD_WORK
+    let is_so = is_safe && self.follows(here, Some(fact))
+    self.work = WORK
+    // Anything follows where the program never comes.
+    self.is_never = !is_so && counts && self.follows(here, Some(fact.not())) && !self.follows(here, Some(.False))
+    Some(is_so)
+}
+
+/// Whether the rules of `val` are sure to be true here.
+pub fn Walk.rules_hold(self, s: State, val: Val, ty: Ty) -> Option<Bool> { Some(self.broken_rules(s, val, ty, all: false)?.len() == 0) }
+
+/// Which rules of `val` are not sure to be true here: each by itself if `all`, or else with
+/// those before it true, and maybe not all of them.
+pub fn Walk.broken_rules(self, s: State, val: Val, ty: Ty, all: Bool) -> Option<List<Int>> {
+    let .Named { name, .. } = ty else { return Some([]) }
+    let Some(rules) = self.program.rules.get(name) else { return Some([]) }
+    let here = s.copy()
+    if s.breaks(val) {
+        // Those that last are true.
+        self.learn_invariants(here, val)?
+    }
+    // Not known to be, so nothing says so.
+    let checking = self.checking.len()
+    if let .Thing { n, .. } = val {
+        self.checking.push(n)
+    }
+    self.binds_self(here, val, ty)
+    let broken = self.which_break(here, rules.parts, all)
+    self.checking = self.checking[0..checking]
+    broken
+}
+
+/// Which of the rules `parts`, of the `self` in `here`, are not sure to be true.
+fn Walk.which_break(self, here: State, parts: List<(Claim, Expr)>, all: Bool) -> Option<List<Int>> {
+    var broken: List<Int> = []
+    for (i, (claim, part)) in parts.iter().enumerate() {
+        self.asked = claim.title
+        let holds = self.holds_here(here, part)?
+        if !holds {
+            broken.push(i)
+            if !all && (self.is_never || !self.counts) {
+                break
+            }
+        }
+        // The next is only worked out if this is true.
+        if holds || !all {
+            self.learn_condition(here, part)?
+        }
+    }
+    Some(broken)
+}
+
+/// Note whether the check `check`, of the rules of `of`, is right here.
+pub fn Walk.note(self, check: Check, is_right: Bool, of: Str) {
+    if self.counts {
+        if !is_right && self.is_never {
+            self.found.never.push(Never { at: self.at, is_here: false, title: self.asked })
+        }
+        self.found.note(check, Seen { is_right, at: self.at, of })
+    }
+}
+
+/// The same of the check of the rules of a `of` that `expr` makes, or changes.
+pub fn Walk.note_made(self, check: Check, expr: Expr, is_right: Bool, of: Str) {
+    if self.counts && !is_right && self.is_never {
+        self.found.never.push(Never { at: expr.at, is_here: true, title: self.asked })
+        self.is_never = false
+    }
+    self.note(check, is_right, of)
+}

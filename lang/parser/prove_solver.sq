@@ -1,0 +1,434 @@
+// The arithmetic of the prover (prove.sq): whether something follows from what is known of some
+// unknown whole numbers.
+//
+// To prove a fact, `Unknowns.follows` takes its opposite along with what is known, and looks for a
+// contradiction: it eliminates one unknown after the other (Fourier and Motzkin's way), rounding to
+// whole numbers as it goes.
+//
+// Most is known as an `or`, and trying each side of each would take twice as long for each `or`
+// more. So it first looks for numbers that suit the sums. An `or` that they suit too has nothing to
+// say yet: only one that they do not suit is tried, one side after the other. Each contradiction
+// notes which sides it comes from, and if it does not need the side tried, the others need no try.
+//
+// It gives up past a fixed amount of work. So "yes" is certain, and "no" only means that it found no
+// proof.
+use @/prove_fact/{Bounds, Fact, Facts, Told, told}
+use @/prove_number/NOTHING
+use @/prove_rows/{ANY, DOES_NOT, Limits, NO_SIDES, Rows}
+use @/prove_sum/Sum
+use @/prove_table/Work
+
+/// How many sums a proof may look at, in all its cases together.
+pub let WORK = 2_000
+/// The same, for what a check is left out for.
+pub let HARD_WORK = 100_000
+/// How many choices it may be into at once, fewer than there are bits in what says which sides
+/// something is from.
+let DEEPEST = 40
+
+/// The unknowns made so far.
+pub class Unknowns {
+    bounds: Bounds,
+    /// What makes each what it is: that it is the smaller of two others, say. There always are
+    /// numbers this is true of, whatever the others are, so that nothing false follows from it.
+    var facts: List<List<Told>>,
+    /// Which of the facts and the unknowns the latest proof took, by the number of that proof.
+    var taken: List<Int>,
+    var met: List<Int>,
+    var proofs: Int,
+    /// The unknowns that the latest proof is about.
+    var about: List<Int>,
+    work: Work,
+}
+
+pub fn Unknowns.new() -> Unknowns {
+    Unknowns { bounds: Bounds { each: [] }, facts: [], taken: [], met: [], proofs: 0, about: [], work: Work.new() }
+}
+
+/// How many there are.
+pub fn Unknowns.count(self) -> Int { self.facts.len() }
+
+/// One more, that can be anything.
+pub fn Unknowns.new_one(self) -> Int { self.within(ANY) }
+
+/// One more, that is within `limits`.
+pub fn Unknowns.within(self, limits: Limits) -> Int {
+    self.bounds.each.push(limits)
+    self.facts.push([])
+    self.met.push(0)
+    self.facts.len() - 1
+}
+
+/// The least and the most that `sum` can be wherever it is met, if it is a number or an unknown.
+pub fn Unknowns.limits(self, sum: Sum) -> Limits {
+    if let Some(n) = sum.known() {
+        return Limits { least: Some(n), most: Some(n) }
+    }
+    if sum.constant == NOTHING && sum.terms.len() == 2 && sum.terms[1] == 1 { self.bounds.each[sum.terms[0]] } else { ANY }
+}
+
+/// Nothing known yet, but for what is true of these wherever they are met.
+pub fn Unknowns.nothing(self) -> Facts { Facts.new(self.bounds) }
+
+/// Say what makes `x` what it is.
+pub fn Unknowns.define(self, x: Int, fact: Fact) {
+    if !(fact is .True) {
+        self.facts[x].push(told(fact))
+    }
+}
+
+/// Whether `goal` is sure to be true if all of `facts` are, found with at most this much work.
+pub fn Unknowns.follows(self, facts: Facts, goal: Fact, work: Int) -> Bool {
+    match goal {
+        .True => return true,
+        // Each on its own is less to look at.
+        .All(goals) => return goals.iter().all(fn(one) { self.follows(facts, one, work) }),
+        _ => {}
+    }
+    let opposite = goal.not()
+    let known = Known { rows: Rows.new(), zeros: [], is: Map(), choices: [], contradiction: DOES_NOT }
+    known.say(opposite, NO_SIDES)
+    self.say_relevant(facts, opposite, known)
+    self.work.left = work
+    known.impossible(self.work, 0) >= 0
+}
+
+/// Say to `known` those of `facts`, and what is true of their unknowns, that can say something about
+/// `goal`: the ones that share an unknown with it, or with another of these.
+fn Unknowns.say_relevant(self, facts: Facts, goal: Fact, known: Known) {
+    self.proofs += 1
+    if self.taken.len() < facts.all.len() {
+        self.taken.push_all([0].repeat(facts.all.len()))
+    }
+    self.about = []
+    self.meet(told(goal).about)
+    // Only whether they can all be true.
+    if (goal is .True | .False) {
+        for one in facts.all {
+            self.meet(one.about)
+        }
+    }
+    var at = 0
+    while at < self.about.len() {
+        let x = self.about[at]
+        at += 1
+        let Limits { least, most } = self.bounds.each[x]
+        if let Some(n) = least {
+            known.not_negative(Sum { terms: [x, 1], constant: n.minus() }, NO_SIDES)
+        }
+        if let Some(n) = most {
+            known.not_negative(Sum { terms: [x, -1], constant: n }, NO_SIDES)
+        }
+        for one in self.facts[x] {
+            self.meet(one.about)
+            known.say(one.fact, NO_SIDES)
+        }
+        // The latest are the likeliest to help.
+        var link = facts.latest.get(x).unwrap_or(0)
+        while link > 0 {
+            let (i, before) = facts.links[link - 1]
+            link = before
+            if self.taken[i] != self.proofs {
+                self.taken[i] = self.proofs
+                self.meet(facts.all[i].about)
+                known.say(facts.all[i].fact, NO_SIDES)
+            }
+        }
+    }
+}
+
+/// The proof is about `unknowns` too.
+fn Unknowns.meet(self, unknowns: List<Int>) {
+    for x in unknowns {
+        if self.met[x] != self.proofs {
+            self.met[x] = self.proofs
+            self.about.push(x)
+        }
+    }
+}
+
+/// What an unknown is, and which sides that is from.
+record Is { sum: Sum, from: Int }
+
+/// Facts of which one is true, and which sides that is from.
+record Choice { sides: List<Fact>, from: Int }
+
+/// What one case of a proof takes to be true, and which sides each part of it is from.
+class Known {
+    rows: Rows,
+    /// The sums that are 0, not yet used.
+    var zeros: List<(Sum, Int)>,
+    /// What those that were used say some unknowns are. The rows are without these unknowns.
+    var is: Map<Int, Is>,
+    var choices: List<Choice>,
+    /// Which sides it follows from that this cannot be.
+    var contradiction: Int,
+}
+
+fn Known.copy(self) -> Known {
+    Known { rows: self.rows.copy(), zeros: list(self.zeros), is: self.is.copy(), choices: list(self.choices), contradiction: self.contradiction }
+}
+
+fn Known.say(self, fact: Fact, from: Int) {
+    match fact {
+        .True => {}
+        .False => self.contradict(from),
+        .NotNegative(sum) => self.not_negative(sum, from),
+        .Zero(sum) => self.zeros.push((sum, from)),
+        .All(facts) => for one in facts {
+            self.say(one, from)
+        },
+        .Any(sides) => self.choices.push(Choice { sides, from }),
+    }
+}
+
+fn Known.contradict(self, from: Int) {
+    if self.contradiction < 0 {
+        self.contradiction = from
+    }
+}
+
+/// `sum >= 0`.
+fn Known.not_negative(self, sum: Sum, from: Int) {
+    if sum.terms.len() > 0 {
+        self.rows.note(sum, from)
+    } else if sum.constant.is_negative() {
+        self.contradict(from)
+    }
+}
+
+/// What `x` is known to be.
+fn Known.what(self, x: Int) -> Option<Sum> { match self.is.get(x) { Some(is) => Some(is.sum), None => None } }
+
+/// Which sides what is known of the unknowns in `fact` is from.
+fn Known.sides_of(self, fact: Fact) -> Int {
+    if self.is.len() == 0 {
+        return NO_SIDES
+    }
+    var from = NO_SIDES
+    fact.each(fn(x) {
+        if let Some(is) = self.is.get(x) {
+            from = from | is.from
+        }
+    })
+    from
+}
+
+/// Put `with` for `x` in the sums, or leave out what gets too large.
+fn Known.put(self, x: Int, value: Sum, by: Int) {
+    let only = fn(y: Int) { if y == x { Some(value) } else { None } }
+    for row in self.rows.take(x) {
+        if let Some(sum) = row.sum().replace(only) {
+            self.not_negative(sum, row.from | by)
+        }
+    }
+    for (y, is) in self.is.iter().to_list() {
+        if is.sum.times_of(x) != 0 and let Some(sum) = is.sum.replace(only) {
+            self.is[y] = Is { sum, from: is.from | by }
+        }
+    }
+    self.is[x] = Is { sum: value, from: by }
+}
+
+/// Use up the sums that are 0: each says what one of its unknowns is.
+fn Known.use_zeros(self, work: Work) {
+    while self.zeros.len() > 0 {
+        let (zero, first) = self.zeros.pop()
+        if self.contradiction >= 0 || work.left == 0 {
+            return
+        }
+        work.left -= 1
+        let from = first | self.sides_of(.Zero(zero))
+        if let Some(sum) = zero.replace(fn(x) { self.what(x) }) {
+            self.use_zero(sum, from)
+        }
+        if self.contradiction >= 0 {
+            return
+        }
+    }
+}
+
+fn Known.use_zero(self, sum: Sum, from: Int) {
+    let by = sum.divisor()
+    if by == 0 && sum.constant == NOTHING {
+        return
+    }
+    if by == 0 || sum.constant.split(by).1 != 0 {
+        return self.contradict(from)
+    }
+    let least = sum.over(by)
+    var i = 1
+    while i < least.terms.len() && least.terms[i].abs() != 1 {
+        i += 2
+    }
+    if i > least.terms.len() {
+        self.not_negative(least.opposite(), from)
+        self.not_negative(least, from)
+    } else if let Some(is) = least.gives(least.terms[i - 1]) {
+        self.put(least.terms[i - 1], value: is, by: from)
+    }
+}
+
+/// Which sides it follows from that this cannot all be true, if it is found out.
+///
+/// It looks for numbers that suit the sums. Only the choices that they do not suit matter: what
+/// those say is added, until nothing suits, or the numbers suit all there is.
+fn Known.impossible(self, work: Work, depth: Int) -> Int {
+    while true {
+        self.use_zeros(work)
+        if self.contradiction >= 0 {
+            return self.contradiction
+        }
+        let solved = work.solve(self.rows)
+        if let .Impossible(from) = solved {
+            return from
+        }
+        if solved is .Suit {
+            for (x, is) in self.is.iter() {
+                work.numbers.put(x, work.numbers.value(is.sum))
+            }
+        }
+        if work.left == 0 {
+            return DOES_NOT
+        }
+        match self.look(work, is_suited: solved is .Suit) {
+            .Impossible(from) => return from,
+            .More => {}
+            .Nothing => return DOES_NOT,
+            .Try(choice) => return if depth < DEEPEST { self.each_side(choice, work, depth) } else { DOES_NOT },
+        }
+    }
+}
+
+/// What looking at the choices gave.
+enum Look {
+    Impossible(Int),
+    /// More is known.
+    More,
+    Nothing,
+    /// One to try the sides of.
+    Try(Choice),
+}
+
+/// Look at the choices that the numbers do not suit, if there are some: what is left of them, by
+/// what is known. Of those with more than one side left, gives the one with the fewest.
+fn Known.look(self, work: Work, is_suited: Bool) -> Look {
+    var best: Option<Choice> = None
+    var more = false
+    for choice in take(self.choices) {
+        if is_suited && choice.sides.iter().any(fn(side) { work.numbers.suit(side) }) {
+            self.choices.push(choice)
+            continue
+        }
+        work.left = max(work.left - choice.sides.len(), 0)
+        let Some(left) = self.left_of(choice) else { continue }
+        match left.sides.len() {
+            0 => return .Impossible(left.from),
+            1 => {
+                self.say(left.sides[0], left.from)
+                more = true
+            }
+            n => {
+                let is_better = match best { Some(other) => n < other.sides.len(), None => true }
+                let other = if is_better { best } else { Some(left) }
+                if is_better {
+                    best = Some(left)
+                }
+                if let Some(kept) = other {
+                    self.choices.push(kept)
+                }
+            }
+        }
+    }
+    match best {
+        Some(choice) if more => {
+            self.choices.push(choice)
+            .More
+        }
+        Some(choice) => .Try(choice),
+        None => if more { .More } else { .Nothing },
+    }
+}
+
+/// The sides of a choice that can be true. None if it says nothing.
+fn Known.left_of(self, choice: Choice) -> Option<Choice> {
+    var from = choice.from
+    var left: List<Fact> = []
+    var is_known = false
+    for side in choice.sides {
+        // A choice is of no use if it cannot be told in full.
+        let told = side.replace(fn(x) { self.what(x) })?
+        from = from | self.sides_of(side)
+        let by = self.denies(told)
+        if by >= 0 {
+            from = from | by
+        } else {
+            is_known = is_known || self.has(told)
+            left.push(told)
+        }
+    }
+    if is_known { None } else { Some(Choice { sides: left, from }) }
+}
+
+/// Try each side of the choice.
+fn Known.each_side(self, choice: Choice, work: Work, depth: Int) -> Int {
+    let here = 1 << depth
+    var all = choice.from
+    for side in choice.sides {
+        let case = self.copy()
+        case.say(side, all | here)
+        let from = case.impossible(work, depth + 1)
+        if from < 0 || from & here == 0 {
+            // It is impossible whichever side is true, or nobody knows.
+            return from
+        }
+        all = all | from & (here ^ -1)
+    }
+    all
+}
+
+/// Which sides it follows from, if the sums say at a glance that `fact` is false.
+fn Known.denies(self, fact: Fact) -> Int {
+    match fact {
+        .False => NO_SIDES,
+        .True => DOES_NOT,
+        .NotNegative(sum) => self.rows.deny(sum, []),
+        .Zero(sum) => {
+            let by = self.rows.deny(sum, [])
+            if by >= 0 { by } else { self.rows.deny(sum.opposite(), []) }
+        }
+        .All(facts) => {
+            for one in facts {
+                let by = self.denies(one)
+                if by >= 0 {
+                    return by
+                }
+            }
+            DOES_NOT
+        }
+        .Any(facts) => {
+            var all = NO_SIDES
+            for one in facts {
+                let by = self.denies(one)
+                if by < 0 {
+                    return DOES_NOT
+                }
+                all = all | by
+            }
+            all
+        }
+    }
+}
+
+/// Whether they say that `fact` is true.
+fn Known.has(self, fact: Fact) -> Bool {
+    let tells = fn(sum: Sum) { self.rows.tell(sum, []) >= 0 }
+    match fact {
+        .True => true,
+        .False => false,
+        .NotNegative(sum) => tells(sum),
+        .Zero(sum) => tells(sum) && tells(sum.opposite()),
+        .All(facts) => facts.iter().all(fn(one) { self.has(one) }),
+        .Any(facts) => facts.iter().any(fn(one) { self.has(one) }),
+    }
+}

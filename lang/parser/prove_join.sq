@@ -1,0 +1,313 @@
+// One of several ways that code can come to a place, for the prover (prove.sq): what is known
+// there whichever it was.
+use @/known/TypeInfo
+use @/prove_changes/{is_counted, is_generic}
+use @/prove_fact/{all_of, any_of, Fact}
+use @/prove_number/{NOTHING, Number, least_of, most_of, number}
+use @/prove_rows/{ANY, Limits}
+use @/prove_state/{State, Var}
+use @/prove_sum/{Sum, unknown}
+use @/prove_value/{LONGEST, Part, Val, field_in, held_by, with_field}
+use @/prove_walk/{Walk, Way}
+use @/types/Ty
+
+/// How far it looks into what enums hold: a tree can go on for good, as a loop goes down it.
+let NESTED = 4
+
+/// What each of the ways says that the others do not.
+class News { var each: List<List<Fact>> }
+
+/// Say `facts[i]` of the way `i`.
+fn News.say(self, facts: List<Option<Fact>>) {
+    for (i, fact) in facts.iter().enumerate() {
+        if let Some(told) = fact {
+            self.each[i].push(told)
+        }
+    }
+}
+
+fn Limits.narrowed(self, to: Limits) -> Limits {
+    let pick = fn(a: Option<Number>, b: Option<Number>, better: sync fn(Number, Number) -> Number) {
+        match (a, b) {
+            (Some(one), Some(other)) => Some(better(one, other)),
+            (Some(_), None) => a,
+            _ => b,
+        }
+    }
+    Limits { least: pick(self.least, to.least, most_of), most: pick(self.most, to.most, least_of) }
+}
+
+/// The least and the most of them all.
+fn widest(all: List<Limits>) -> Limits {
+    var least = all[0].least
+    var most = all[0].most
+    for one in all {
+        least = match (least, one.least) { (Some(a), Some(b)) => Some(least_of(a, b)), _ => None }
+        most = match (most, one.most) { (Some(a), Some(b)) => Some(most_of(a, b)), _ => None }
+    }
+    Limits { least, most }
+}
+
+/// From 0 to `most`.
+fn up_to(most: Int) -> Limits { Limits { least: Some(NOTHING), most: Some(number(most)) } }
+
+/// One state for wherever the code came from: `ways`, each from a state that goes on from one
+/// that had `before` facts.
+pub fn Walk.join(self, before: Int, ways: List<Way>) -> Option<Way> {
+    let left = ways.iter().filter(fn(way) { !way.state.is_dead }).to_list()
+    if left.len() == 0 {
+        let dead = self.start()
+        dead.is_dead = true
+        return Some(Way { state: dead, val: .Nil })
+    }
+    if left.len() == 1 {
+        return Some(left[0])
+    }
+    let states = left.iter().map(fn(way) { way.state }).to_list()
+    self.learn_unbroken(states)?
+    let news = News { each: states.iter().map(fn(s) { s.facts.all[before..s.count()].iter().map(fn(one) { one.fact }).to_list() }).to_list() }
+    let first = states[0]
+    let out = State.new(first.facts.copy())
+    out.facts.truncate(before)
+    self.join_changes(states, out)
+    self.join_places(states, out, news)
+    let vals = left.iter().map(fn(way) { way.val }).to_list()
+    let val = self.one(vals, vals[0].type_of(), news)
+    // Each of what differs is the one or the other.
+    out.assume(any_of(news.each.iter().map(all_of).to_list()))
+    Some(Way { state: out, val })
+}
+
+/// Go on from `ways` as one, with its value.
+pub fn Walk.go_on(self, s: State, before: Int, ways: List<Way>) -> Option<Val> {
+    let Way { state, val } = self.join(before, ways)?
+    s.become(state)
+    Some(val)
+}
+
+/// Where nothing broke an object's invariants, they say what is known of it for all ways.
+fn Walk.learn_unbroken(self, states: List<State>) -> Option<Nil> {
+    var broken: List<(Str, Val)> = []
+    for s in states {
+        broken.push_all(s.broken)
+    }
+    for (class_name, object) in broken {
+        for s in states {
+            if !s.broken.iter().any(fn(one) { one.0 == class_name }) {
+                self.learn_invariants(s, object)?
+            }
+        }
+    }
+    Some(nil)
+}
+
+/// What `states` say alike of what was changed and called goes into `out`.
+fn Walk.join_changes(self, states: List<State>, out: State) {
+    let first = states[0]
+    let others = states[1..states.len()]
+    out.epoch = first.epoch
+    if others.iter().all(fn(s) { s.epoch == first.epoch }) {
+        // What one names, the others do not know by another name.
+        for s in others {
+            first.fields.fill(s.fields)
+            first.globals.fill(s.globals)
+        }
+        for s in others {
+            s.fields.fill(first.fields)
+            s.globals.fill(first.globals)
+        }
+    } else {
+        self.epochs += 1
+        out.epoch = self.epochs
+    }
+    for s in states {
+        for one in s.broken {
+            if !out.broken.contains(one) {
+                out.broken.push(one)
+            }
+        }
+    }
+    out.ruled = first.ruled.copy()
+    out.ruled.retain(fn(n, _) { others.iter().all(fn(s) { s.ruled.has(n) }) })
+    out.lasting = first.lasting.copy()
+    out.lasting.retain(fn(n, _) { others.iter().all(fn(s) { s.lasting.has(n) }) })
+    for (name, calls) in first.calls.all() {
+        let alike = calls.iter().filter(fn(call) { others.iter().all(fn(s) { s.calls.get(name).unwrap_or([]).contains(call) }) }).to_list()
+        if alike.len() > 0 {
+            out.calls.set(name, alike)
+        }
+    }
+}
+
+/// The variables, fields and globals of `states` go into `out`, each as one value.
+fn Walk.join_places(self, states: List<State>, out: State, news: News) {
+    let first = states[0]
+    // The names in an order that does not change.
+    for name in first.vars.keys().sort() {
+        let Some(var_of) = first.vars.get(name) else { continue }
+        if let Some(each) = in_each(states, fn(s) { s.vars.get(name).map(fn(one) { one.val }) }) {
+            out.vars.set(name, Var { val: self.one(each, var_of.ty, news), ..var_of })
+        }
+    }
+    for key in first.fields.keys().sort() {
+        if let Some(each) = in_each(states, fn(s) { s.fields.get(key).map(fn(one) { one.1 }) }) and let Some((class_name, _)) = first.fields.get(key) {
+            out.fields.set(key, (class_name, self.one(each, each[0].type_of(), news)))
+        }
+    }
+    for name in first.globals.keys().sort() {
+        if let Some(each) = in_each(states, fn(s) { s.globals.get(name) }) {
+            out.globals.set(name, self.one(each, each[0].type_of(), news))
+        }
+    }
+}
+
+/// What `of` gives for each of `states`, if it does for all.
+fn in_each(states: List<State>, of: sync fn(State) -> Option<Val>) -> Option<List<Val>> {
+    var each: List<Val> = []
+    for s in states {
+        each.push(of(s)?)
+    }
+    Some(each)
+}
+
+/// The sum that is `each[i]` on the way `i`. It is within `limits`.
+fn Walk.one_sum(self, each: List<Sum>, news: News, limits: Limits) -> Sum {
+    if each.iter().all(fn(sum) { sum == each[0] }) {
+        return each[0]
+    }
+    let all = widest(each.iter().map(fn(sum) { self.unknowns.limits(sum) }).to_list())
+    let x = unknown(self.unknowns.within(all.narrowed(limits)))
+    news.say(each.iter().map(fn(sum) { x.equals(sum) }).to_list())
+    x
+}
+
+/// The value that is `each[i]` on the way `i`.
+fn Walk.one(self, each: List<Val>, ty: Ty, news: News) -> Val {
+    if each.iter().all(fn(val) { val == each[0] }) {
+        return each[0]
+    }
+    if each.iter().all(fn(val) { val is .Int(_) }) {
+        return .Int(self.one_sum(each.iter().map(fn(val) { self.number(val, ty) }).to_list(), news, ANY))
+    }
+    if each.iter().all(fn(val) { val is .Bool(_) }) {
+        let so = self.any_truth()
+        news.say(each.iter().map(fn(val) {
+            let is = self.truth(val)
+            Some(any_of([all_of([is, so]), all_of([is.not(), so.not()])]))
+        }).to_list())
+        return .Bool(so)
+    }
+    let count = each.iter().map(fn(val) { match val { .Tuple(parts) => Some(parts.len()), _ => None } }).flatten().first()
+    if let Some(parts) = count and each.iter().all(fn(val) { val is .Tuple(_) | .Thing { ty: .Tuple(_), .. } }) {
+        return self.one_tuple(each, parts, news)
+    }
+    // What has no type here is what the prover could not tell the type of, or it is a way of a
+    // `match` whose value nothing uses, and which gives anything.
+    let types = each.iter().map(Val.type_of).filter(fn(of) { !(of is .Nil | .Bool) }).to_list()
+    // What a generic function gave can have its `T` for a type still.
+    let plain = types.iter().find(fn(of) { !is_generic(of) })
+    let Some(known) = (if plain is Some(_) { plain } else { types.first() }) else { return self.any(ty) }
+    if !types.iter().all(fn(of) { is_generic(of) || is_same_kind(of, known) }) {
+        return self.any(ty)
+    }
+    if types.len() < each.len() {
+        return self.any(known)
+    }
+    self.one_of_type(each.iter().map(fn(val) { if (val is .Thing { ty: .Param(_), .. }) { self.any(known) } else { val } }).to_list(), known, news)
+}
+
+fn Walk.one_tuple(self, each: List<Val>, count: Int, news: News) -> Val {
+    let types = each.iter().map(fn(val) { match val { .Thing { ty: .Tuple(types), .. } => Some(types), _ => None } }).flatten().first()
+    var parts: List<Val> = []
+    for i in 0..count {
+        let ty = match types { Some(all) => all[i], None => Ty.Nil }
+        let vals = each.iter().map(fn(val) { self.tuple_part(val, i, ty) }).to_list()
+        parts.push(self.one(vals, vals[0].type_of(), news))
+    }
+    .Tuple(parts)
+}
+
+/// The same of values that are all of the type `ty`.
+fn Walk.one_of_type(self, each: List<Val>, ty: Ty, news: News) -> Val {
+    if is_counted(ty) {
+        let lens = each.iter().map(fn(val) { self.len(val) }).to_list()
+        return self.new_list(ty, Some(self.one_sum(lens, news, up_to(LONGEST))))
+    }
+    match ty {
+        .Named { name, .. } => match self.program.info(name) {
+            Some(TypeInfo { body: .Enum(cases), .. }) => self.one_case(each, ty, cases.len(), news),
+            Some(TypeInfo { body: .Record(fields), is_class: false, .. }) if each.iter().any(fn(val) { val is .Record { .. } }) => self.one_record(each, ty, fields, news),
+            _ => self.any(ty),
+        },
+        .Str => self.one_str(each, news),
+        _ => self.any(ty),
+    }
+}
+
+fn Walk.one_case(self, each: List<Val>, ty: Ty, count: Int, news: News) -> Val {
+    let sums = each.iter().map(fn(val) { self.case_of(val) }).to_list()
+    let which = self.one_sum(sums, news, up_to(count - 1))
+    var held: List<(Int, List<Val>)> = []
+    for i in 0..count {
+        // Where it is another case, whatever this holds is of no matter.
+        let can = each.iter().zip(sums).map(fn(one) { match one.1.known() { Some(n) if n != number(i) => None, _ => Some(one.0) } }).to_list()
+        let first = can.iter().flatten().find(fn(val) { self.knows_held(val, i) })
+        let types = self.program.known.held_types(ty, i)
+        if let Some(known) = first and self.nested < NESTED {
+            self.nested += 1
+            let vals = can.iter().map(fn(one) { self.held(one.unwrap_or(known), i) }).to_list()
+            held.push((i, types.iter().enumerate().map(fn(of) { self.one(vals.iter().map(fn(some) { some[of.0] }).to_list(), of.1, news) }).to_list()))
+            self.nested -= 1
+        } else if self.nested == 0 {
+            held.push((i, types.iter().map(fn(of) { self.any(of) }).to_list()))
+        }
+    }
+    .Case { which, held, ty }
+}
+
+/// Whether anything is known yet of what `val` holds if it is the case `i`. The types of most
+/// values hold so much that only this is worth looking at.
+fn Walk.knows_held(self, val: Val, i: Int) -> Bool {
+    match val {
+        .Case { held, .. } => held_by(held, i) is Some(_),
+        .Thing { n, .. } => self.things[n].parts.iter().any(fn(one) { match one.0 { .Holds { which, .. } => which == i, _ => false } }),
+        _ => false,
+    }
+}
+
+fn Walk.one_record(self, each: List<Val>, ty: Ty, fields: List<(Str, Ty)>, news: News) -> Val {
+    var all: List<(Str, Val)> = []
+    for (name, _) in fields {
+        let of = self.program.known.type_of_field(ty, name).unwrap_or(.Nil)
+        let vals = each.iter().map(fn(val) {
+            match val {
+                .Record { fields: known, .. } => match field_in(known, name) { Some(part) => part, None => self.any(of) },
+                .Thing { n, .. } => self.part(n, .Field(name), of),
+                _ => self.any(of),
+            }
+        }).to_list()
+        all = with_field(all, name, self.one(vals, of, news))
+    }
+    .Record { fields: all, ty }
+}
+
+fn Walk.one_str(self, each: List<Val>, news: News) -> Val {
+    let whole = self.thing(.Str)
+    let .Thing { n, .. } = whole else { return whole }
+    for part in [Part.ByteLen, Part.CharLen] {
+        if each.iter().any(fn(val) { match val { .Thing { n: one, .. } => self.things[one].get(part) is Some(_), _ => false } }) {
+            let lens = each.iter().map(fn(val) { self.str_len(val, part) }).to_list()
+            self.things[n].set(part, .Int(self.one_sum(lens, news, up_to(LONGEST))))
+        }
+    }
+    whole
+}
+
+/// Whether both are types of the same name, or both of none.
+fn is_same_kind(a: Ty, b: Ty) -> Bool symmetric(a, b) {
+    match (a, b) {
+        (.Named { name, .. }, .Named { name: other, .. }) => name == other,
+        (.Named { .. }, _) | (_, .Named { .. }) => false,
+        _ => is_counted(a) == is_counted(b) && (a is .Str) == (b is .Str),
+    }
+}

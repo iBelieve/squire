@@ -3,7 +3,8 @@
 // define.
 use @/changes/Input
 use @/checker/Checker
-use @/compiling/{Given, Kept}
+use @/compiling/{Consts, Given, Kept}
+use @/prove/{Asked, Findings}
 use @/data_files/with_readers
 use @/fakes/Import
 use @/lexer/Pos
@@ -160,7 +161,7 @@ fn Session.check(self, program: List<Placed>, wants_all: Bool) -> Result<Writer,
     match purity.keepers(placed.iter().map(fn(one) { one.stmt }).to_list()) {
         Ok(keepers) => {
             writer.names(keepers)
-            self.kept.add(placed.iter().map(fn(one) { one.stmt }).to_list(), writer.notes, keepers)
+            self.kept.add(placed.iter().map(fn(one) { one.stmt }).to_list(), keepers)
         }
         Err(problem) => {
             input.undo(checker)
@@ -230,6 +231,9 @@ pub fn Session.undo(self) {
         self.kept.undo()
     }
 }
+
+/// What the prover says of the program last checked.
+pub fn Session.prove(self, consts: Consts, asked: Asked, fuel: Option<Int> = None) -> Findings { self.kept.prove(self.checker, consts, asked, fuel) }
 
 /// The module that the program last checked compiles to, in pieces.
 pub fn Session.program_module(self, given: Given) -> Result<Bytes, Str> { self.kept.module(self.checker, given) }

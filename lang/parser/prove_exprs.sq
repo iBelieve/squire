@@ -1,0 +1,516 @@
+// Expressions, for the prover (prove.sq): what each gives, and what is known after it.
+use @/constants/Data
+use @/known/TypeInfo
+use @/prove_fact/{Fact, all_of, any_of, fact}
+use @/prove_number/number_of
+use @/prove_state/{State, Var}
+use @/prove_stmts/sum_for
+use @/prove_sum/{Sum, sum_of, whole}
+use @/prove_value/{Val, with_field}
+use @/prove_walk/{Walk, Way}
+use @/tree/{Arm, CaseName, Expr, FieldValue, Form, Function, Maker, Op}
+use @/types/Ty
+use @/own/map_types
+use @/prove_state/Called
+use @/prove_changes/is_generic
+use @/prove_value/item_of
+use @/prove_value/field_in
+use @/prove_changes/lends
+
+pub fn Walk.expr(self, s: State, expr: Expr) -> Option<Val> {
+    if s.is_dead {
+        return Some(.Nil)
+    }
+    if self.fuel == 0 {
+        return None
+    }
+    self.fuel -= 1
+    match expr.runs() {
+        .Nil => Some(.Nil),
+        .Bool(is_true) => Some(.Bool(fact(is_true))),
+        .Int(n) => Some(.Int(sum_for(n))),
+        .Char(ch) => Some(.Int(whole(int(ch)))),
+        .Float(_) => Some(self.thing(.Float)),
+        .Str(text) => Some(self.literal(text)),
+        .List(items) => {
+            let _ = self.each_expr(s, items)?
+            Some(self.new_list(self.ty(expr), Some(whole(items.len()))))
+        }
+        .Tuple(parts) => Some(.Tuple(self.each_expr(s, parts)?)),
+        .Interp(pieces) => {
+            for piece in pieces {
+                if let .Code(code) = piece {
+                    let _ = self.expr(s, code)?
+                }
+            }
+            self.may_fail()
+            Some(self.thing(.Str))
+        }
+        .Var(name) | .Argument(name) => self.name(s, name.means, self.ty(expr)),
+        .Case(case) => Some(match self.place_of(case) { Some(i) => .Case { which: whole(i), held: [(i, [])], ty: self.ty(expr) }, None => self.any(self.ty(expr)) }),
+        // What it calls says what may change meanwhile.
+        .Await(inner) => self.expr(s, inner),
+        .Not(_) | .Negative(_) | .Binary { .. } => self.operator(s, expr),
+        .Call { .. } | .Method { .. } | .Available(_) | .Start(_) => self.calling(s, expr),
+        .Index { base, index } => {
+            let xs = self.expr(s, base)?
+            self.item(s, expr, base, xs, index)
+        }
+        .Field { base, name } => {
+            let object = self.expr(s, base)?
+            self.field(s, object, name, self.ty(expr))
+        }
+        .Record { maker, fields, base } => self.make(s, expr, maker, fields, base),
+        .Fn(def) => self.closure(s, def, def.note.ty.unwrap_or(self.ty(expr))),
+        .Try(inner) => self.tries_for(s, expr, inner),
+        _ => self.branch(s, expr),
+    }
+}
+
+/// Code that goes one way or another, or around.
+fn Walk.branch(self, s: State, expr: Expr) -> Option<Val> {
+    match expr.runs() {
+        .Block(body) => self.block(s, body),
+        .Body(body) => {
+            let before = s.count()
+            let ways = self.returns(s, fn() { self.block(s, body) })?
+            self.go_on(s, before, ways)
+        }
+        .Defer { body, cleanup } => self.defers(s, body, cleanup),
+        .If { cond, then, otherwise } => {
+            let val = self.expr(s, cond)?
+            let so = self.truth(val)
+            let before = s.count()
+            let other = s.copy()
+            s.assume(so)
+            other.assume(so.not())
+            let yes = self.block(s, then)?
+            let no = match otherwise { Some(code) => self.expr(other, code)?, None => Val.Nil }
+            self.go_on(s, before, [Way { state: s.copy(), val: yes }, Way { state: other, val: no }])
+        }
+        .IfAll { all, otherwise } => self.if_all(s, all, otherwise),
+        .While { cond, body } => self.rounds(s, .While(cond), body),
+        .WhileLet { pattern, value, body, .. } => self.rounds(s, .WhileLet { pattern, value }, body),
+        .For { name, items, body, .. } => {
+            let val = self.expr(s, items)?
+            self.rounds(s, self.over(name, items, val), body)
+        }
+        .Match { subject, arms, form } => self.choose(s, subject, arms, form),
+        _ => Some(self.any(self.ty(expr))),
+    }
+}
+
+pub fn Walk.each_expr(self, s: State, all: List<Expr>) -> Option<List<Val>> {
+    var vals: List<Val> = []
+    for one in all {
+        vals.push(self.expr(s, one)?)
+    }
+    Some(vals)
+}
+
+fn Walk.operator(self, s: State, expr: Expr) -> Option<Val> {
+    match expr.runs() {
+        .Not(inner) => {
+            let val = self.expr(s, inner)?
+            let ty = self.ty(inner)
+            Some(if (ty is .Bool) { .Bool(self.truth(val).not()) } else { self.any(ty) })
+        }
+        .Negative(inner) => {
+            let val = self.expr(s, inner)?
+            let ty = self.ty(inner)
+            let .Integer(width) = ty else { return Some(self.any(ty)) }
+            let sum = self.number(val, ty).times(-1)
+            Some(self.checked(s, .Math(self.program.places.of(expr)), expr.at, fn() { self.fit(s, sum, width) }))
+        }
+        .Binary { op: .And, left, right } => {
+            let val = self.expr(s, left)?
+            let first = self.truth(val)
+            let second = self.only_if(s, cond: first, otherwise: .False, fn(there) { self.expr(there, right) })?
+            Some(.Bool(all_of([first, second])))
+        }
+        .Binary { op: .Or, left, right } => {
+            let val = self.expr(s, left)?
+            let first = self.truth(val)
+            let second = self.only_if(s, cond: first.not(), otherwise: .True, fn(there) { self.expr(there, right) })?
+            Some(.Bool(any_of([first, second])))
+        }
+        .Binary { op: .To, left, right } => {
+            let start = self.expr(s, left)?
+            let end = self.expr(s, right)?
+            Some(.Range { start: self.int(start), end: self.int(end) })
+        }
+        .Binary { op, left, right } => {
+            let first = self.expr(s, left)?
+            let ty = self.ty(left)
+            let held = self.hold(s, first, ty, [right])
+            let b = self.expr(s, right)?
+            let a = match held { Some(name) => self.let_go(s, name), None => first }
+            if (op is .Equal | .NotEqual) {
+                self.runs_eq(s, ty)?
+            }
+            if !(ty is .Integer(_)) || !op.can_fail() {
+                return Some(self.binary(s, op, a, b, ty))
+            }
+            Some(self.checked(s, .Math(self.program.places.of(expr)), expr.at, fn() { self.binary(s, op, a, b, ty) }))
+        }
+        _ => Some(self.any(self.ty(expr))),
+    }
+}
+
+/// Whether it fails for some integers: if what it gives does not fit, to divide by 0, or to
+/// shift by more bits than there are.
+pub fn Op.can_fail(self) -> Bool { self is .Add | .Sub | .Mul | .Div | .Rem | .ShiftLeft | .ShiftRight }
+
+/// `if a && let Some(x) = b { .. } else { .. }`, whose conditions are in `all`.
+fn Walk.if_all(self, s: State, all: Expr, otherwise: Expr) -> Option<Val> {
+    let before = s.count()
+    let outside = s.vars.copy()
+    self.elses.push([])
+    let yes = self.expr(s, all)
+    let ways = self.elses.pop()
+    let val = yes?
+    let Way { state: other, .. } = self.join(before, ways.iter().map(fn(state) { Way { state, val: .Nil } }).to_list())?
+    other.leave(outside)
+    let no = self.expr(other, otherwise)?
+    self.go_on(s, before, [Way { state: s.copy(), val }, Way { state: other, val: no }])
+}
+
+/// The Bool that `code` gives, which runs only if `cond` is true: it is `otherwise` if not.
+pub fn Walk.only_if(self, s: State, cond: Fact, otherwise: Fact, code: sync fn(State) -> Option<Val>) -> Option<Fact> {
+    let before = s.count()
+    let there = s.copy()
+    there.assume(cond)
+    let after = there.count()
+    let val = code(there)?
+    let so = self.truth(val)
+    if there.is_dead {
+        s.assume(cond.not())
+        return Some(otherwise)
+    }
+    if !s.is_as(there) {
+        // It changed something, so there are two ways from here.
+        let here = s.copy()
+        here.assume(cond.not())
+        let either_way = self.go_on(s, before, [Way { state: there, val: .Bool(so) }, Way { state: here, val: .Bool(otherwise) }])?
+        return Some(self.truth(either_way))
+    }
+    // What it learned is so if it ran; the names it gave to what was there are good either way.
+    let learned = all_of(there.facts.all[after..there.count()].iter().map(fn(one) { one.fact }).to_list())
+    if !(learned is .True) {
+        s.assume(any_of([cond.not(), learned]))
+    }
+    s.fields.fill(there.fields)
+    s.globals.fill(there.globals)
+    for (name, calls) in there.calls.all() {
+        for call in calls {
+            if s.called(name, call.args) is None {
+                s.note_call(name, Called { ran: all_of([cond, call.ran]), ..call })
+            }
+        }
+    }
+    Some(so)
+}
+
+/// `inner?`.
+fn Walk.tries_for(self, s: State, expr: Expr, inner: Expr) -> Option<Val> {
+    let val = self.expr(s, inner)?
+    let ty = val.real(self.ty(inner))
+    let which = self.case_of(val)
+    let (good, bad) = match ty.good_and_bad() { Ok(cases) => cases, Err(_) => return Some(self.any(self.ty(expr))) }
+    let is_good = which.equals(whole(good)).unwrap_or(.True)
+    let out = s.copy()
+    out.assume(is_good.not())
+    self.exits.push(Way { state: out, val: .Case { which: whole(bad), held: [(bad, self.held(val, bad))], ty: self.ret } })
+    s.assume(is_good)
+    match (self.held(val, good).first(), self.program.known.held_types(ty, good).first()) {
+        (Some(held), Some(of)) => {
+            self.learn_rules(s, held, of)?
+            Some(held)
+        }
+        _ => Some(self.any(self.ty(expr))),
+    }
+}
+
+// Names.
+
+/// What the name `name`, of a `ty`, is.
+pub fn Walk.name(self, s: State, name: Str, ty: Ty) -> Option<Val> {
+    if let Some(var_of) = s.vars.get(name) {
+        // What a pattern of several forms named is not known before.
+        if (var_of.ty is .Nil) && !(ty is .Nil) {
+            let val = self.any(ty)
+            s.vars.set(name, Var { val, ty, ..var_of })
+            return Some(val)
+        }
+        // Some function may have changed it since.
+        return Some(if self.shared.contains(name) || self.may_shrink(var_of) { self.any(ty) } else { var_of.val })
+    }
+    let Some(global) = self.program.known.globals.get(name) else { return Some(self.any(ty)) }
+    let own_type = if is_generic(global.scheme.ty) { ty } else { global.scheme.ty }
+    if (global.kind is .Fn) {
+        return Some(self.thing(ty))
+    }
+    // It may have no value yet.
+    if !self.program.has_value(name, self.during) {
+        self.may_fail()
+    }
+    let val = if (global.kind is .Var) { self.global(s, name, own_type) } else { self.let_value(name, own_type) }
+    self.learn_rules(s, val, own_type)?
+    Some(val)
+}
+
+/// The global variable `name`, as it is now.
+fn Walk.global(self, s: State, name: Str, ty: Ty) -> Val {
+    if let Some(known) = s.globals.get(name) {
+        return known
+    }
+    let val = self.any(ty)
+    if self.is_quiet_global(name) {
+        s.globals.set(name, val)
+    }
+    val
+}
+
+fn Walk.let_value(self, name: Str, ty: Ty) -> Val {
+    if let Some(known) = self.lets.get(name) {
+        return known
+    }
+    let val = match self.program.built.get(name) { Some(data) => self.constant(data, ty), None => self.any(ty) }
+    self.lets.insert(name, val)
+    val
+}
+
+/// The value of a `const`, a `ty`: what the build worked out.
+fn Walk.constant(self, data: Data, ty: Ty) -> Val {
+    match data {
+        .Integer(n) => .Int(if (ty is .Integer(.U64)) { sum_of(number_of(n.unsigned(), is_negative: false)) } else { whole(n) }),
+        .Char(ch) => .Int(whole(int(ch))),
+        .Bool(is_true) => .Bool(fact(is_true)),
+        .Str(text) => self.literal(text),
+        .Bytes(all) => self.new_list(ty, Some(whole(all.len()))),
+        .List(items) => self.new_list(ty, Some(whole(items.len()))),
+        .Record(fields) => {
+            var all: List<(Str, Val)> = []
+            for (name, held) in fields {
+                all = with_field(all, name, self.constant(held, self.program.known.type_of_field(ty, name).unwrap_or(.Nil)))
+            }
+            .Record { fields: all, ty }
+        }
+        _ => self.any(ty),
+    }
+}
+
+// Lists.
+
+/// `list[index]`, the expression `expr`, where `list` is what `base` is.
+pub fn Walk.item(self, s: State, expr: Expr, base: Expr, xs: Val, index: Expr) -> Option<Val> {
+    let ty = self.ty(base)
+    let held = self.hold(s, xs, ty, [index])
+    let i = self.expr(s, index)?
+    let now = match held { Some(name) => self.let_go(s, name), None => xs }
+    if let Some((_, item)) = map_types(ty) {
+        self.or_fails(s, Some(self.has_key(map: now, key: i)))
+        let val = self.any(item)
+        self.learn_rules(s, val, item)?
+        return Some(val)
+    }
+    if let .Range { start, end } = i {
+        return Some(self.slice(s, now, ty, start: start, end: end))
+    }
+    let at = self.int(i)
+    let length = self.len(now)
+    let _ = self.checked(s, .Index(self.program.places.of(expr)), expr.at, fn() {
+        self.in_range(s, i: at, length)
+        .Nil
+    })
+    if let .Range { start, .. } = now and let Some(sum) = start.plus(1, at) {
+        return Some(.Int(sum))
+    }
+    // The type it was declared with can have items with rules.
+    let item = item_of(now.real(ty))
+    let val = match now { .Thing { n, .. } => self.part(n, .At(at), item), _ => self.any(item) }
+    self.learn_rules(s, val, item)?
+    Some(val)
+}
+
+/// `list[start..end]`.
+pub fn Walk.slice(self, s: State, xs: Val, ty: Ty, start: Sum, end: Sum) -> Val {
+    let length = self.len(xs)
+    self.within_len(s, start: start, end: end, length)
+    self.new_list(ty, end.minus(start))
+}
+
+// Records and objects.
+
+/// `Name { field: value, .. }`.
+fn Walk.make(self, s: State, expr: Expr, maker: Maker, fields: List<FieldValue>, base: Option<Expr>) -> Option<Val> {
+    let ty = self.ty(expr)
+    var given: List<(Str, Val)> = []
+    for field in fields {
+        given = with_field(given, field.name, self.expr(s, field.value)?)
+    }
+    let made_of = match ty { .Named { name, .. } => self.program.info(name), _ => None }
+    if let Some(filled) = expr.note.filled {
+        for (at, value) in filled.defaults {
+            let val = self.expr(s, value)?
+            if let Some(TypeInfo { body: .Record(all), .. }) = made_of {
+                given = with_field(given, all[at].0, val)
+            }
+        }
+    }
+    if let .Case(case) = maker {
+        return Some(self.made_case(case, given, ty))
+    }
+    let from = match base { Some(code) => Some(self.expr(s, code)?), None => None }
+    let Some(TypeInfo { body: .Record(all), is_class, .. }) = made_of else { return Some(self.any(ty)) }
+    if let Some(other) = from {
+        for (name, _) in all {
+            if field_in(given, name) is None {
+                given = with_field(given, name, self.field(s, other, name, self.program.known.type_of_field(ty, name).unwrap_or(.Nil))?)
+            }
+        }
+    }
+    let made = if is_class { self.new_object(s, ty, given) } else { Val.Record { fields: given, ty } }
+    self.check_made(s, expr, made, ty)?
+    if is_class {
+        // From here on, any code may change these.
+        let any_time = self.any_time()
+        s.fields.retain(fn(key, field) { !any_time.sets(of: field.0, field: key.1) })
+    }
+    Some(made)
+}
+
+fn Walk.made_case(self, case: CaseName, given: List<(Str, Val)>, ty: Ty) -> Val {
+    let Some(i) = self.place_of(case) else { return self.any(ty) }
+    var held = self.program.known.held_types(ty, i).iter().map(fn(one) { self.any(one) }).to_list()
+    for (name, val) in given {
+        if let Some((_, j)) = self.case_field(case, name) {
+            held[j] = val
+        }
+    }
+    .Case { which: whole(i), held: [(i, held)], ty }
+}
+
+/// A new object, a `ty`, with these fields.
+fn Walk.new_object(self, s: State, ty: Ty, fields: List<(Str, Val)>) -> Val {
+    let object = self.thing(ty)
+    if let .Thing { n, ty: .Named { name: class_name, .. } } = object and let Some(info) = self.program.info(class_name) {
+        for (name, val) in fields {
+            if info.vars.contains(name) {
+                s.fields.set((n, name), (class_name, val))
+            } else {
+                self.things[n].set(.Field(name), val)
+            }
+        }
+    }
+    object
+}
+
+/// Note whether `made`, a `ty` that `expr` makes, has the rules of its type, which are true
+/// after.
+fn Walk.check_made(self, s: State, expr: Expr, made: Val, ty: Ty) -> Option<Nil> {
+    let .Named { name, .. } = ty else { return Some(nil) }
+    let Some(rules) = self.program.rules.get(name) else { return Some(nil) }
+    let is_right = self.rules_hold(s, made, ty)?
+    self.note_made(.Made(self.program.places.of(expr)), expr, is_right, name)
+    if !is_right {
+        self.may_fail()
+    }
+    if let .Thing { n, .. } = made {
+        s.ruled.set(n, true)
+    }
+    self.learn_claims(s, rules.claims, made, ty)
+}
+
+// Choices.
+
+fn Walk.choose(self, s: State, subject: Expr, arms: List<Arm>, form: Form) -> Option<Val> {
+    let val = self.expr(s, subject)?
+    let ty = self.ty(subject)
+    let first = arms[0]
+    match form {
+        .Is => return Some(.Bool(self.fits(first.pattern, val, ty))),
+        .Ensures => {
+            let fits = self.fits(first.pattern, val, ty)
+            let around = s.vars.copy()
+            let so = self.only_if(s, cond: fits, otherwise: .True, fn(there) {
+                self.bind_all(there, first.pattern, val, ty)?
+                self.expr(there, first.body)
+            })?
+            s.vars = around
+            return Some(.Bool(any_of([fits.not(), so])))
+        }
+        .Match | .IfLet | .IfLetElse => {}
+    }
+    let before = s.count()
+    let outside = s.vars.copy()
+    // What the arms that are left are tried in, and with.
+    let rest = s.copy()
+    var now = val
+    var ways: List<Way> = []
+    for arm in arms {
+        if rest.is_dead {
+            break
+        }
+        let fits = self.fits(arm.pattern, now, ty)
+        let here = rest.copy()
+        here.assume(fits)
+        if here.is_dead {
+            continue
+        }
+        let start = rest.count()
+        self.bind_all(here, arm.pattern, now, ty)?
+        self.lend(here, arm.pattern, subject)
+        if let Some(guard) = arm.guard {
+            let given = self.expr(here, guard)?
+            let so = self.truth(given)
+            if lends(ty) && !self.is_quiet(guard) {
+                // The next arms see what it did to a list.
+                now = self.any(ty)
+            }
+            if rest.is_as(here) {
+                rest.assume(any_of([fits.not(), so.not()]))
+            } else {
+                // The next arm is tried in what the guard left.
+                let left = here.copy()
+                left.leave(outside)
+                left.assume(so.not())
+                rest.assume(fits.not())
+                let joined = self.join(start, [Way { state: rest.copy(), val: .Nil }, Way { state: left, val: .Nil }])?
+                rest.become(joined.state)
+            }
+            here.assume(so)
+        } else {
+            rest.assume(fits.not())
+        }
+        let gives = self.expr(here, arm.body)?
+        here.leave(outside)
+        ways.push(Way { state: here, val: gives })
+    }
+    self.go_on(s, before, ways)
+}
+
+/// The function made by `def`, in code where `s` is known: it runs later, or never.
+pub fn Walk.closure(self, s: State, def: Function, ty: Ty) -> Option<Val> {
+    if self.counts {
+        let then = s.copy()
+        then.fields.clear()
+        then.globals.clear()
+        then.ruled.clear()
+        then.broken = []
+        self.changed(then)
+        // What is a variable now may be anything then.
+        for name in then.vars.keys().sort() {
+            if self.assigned.contains(name) and let Some(var_of) = then.vars.get(name) {
+                then.vars.set(name, Var { val: self.any(var_of.ty), ty: var_of.ty })
+            }
+        }
+        // As may what was lent.
+        self.touch(then, self.program.anything, .Param)
+        let shared = self.shared
+        self.shared = shared.copy()
+        self.whole_function(def, Some(ty), then, keeps: false)?
+        self.shared = shared.copy()
+    }
+    Some(self.thing(ty))
+}

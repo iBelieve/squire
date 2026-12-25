@@ -1,0 +1,181 @@
+// The code that the prover (prove.sq) looks at: each statement and expression of it as it
+// runs, where one is short for something else, and a number for each to know it by.
+use @/notes/{FunctionNote, Note}
+use @/tree/{Claim, Expr, Function, Pattern, Stmt}
+use @/walk/Node
+
+/// Call `see` with every statement and expression in `body`, each before what is in it, and
+/// (if `into_functions`) with those in the functions defined there. A test's code is not the
+/// program's: it is left out.
+pub fn each_node(body: List<Stmt>, into_functions: Bool, see: sync fn(Node)) {
+    for stmt in body {
+        stmt.each(into_functions, see)
+    }
+}
+
+/// The same of one statement, and what is in it.
+pub fn Stmt.each(self, into_functions: Bool, see: sync fn(Node)) {
+    see(.Stmt(self))
+    match self.kind {
+        .Yield(value) | .Let { value, .. } | .Unpack { value, .. } | .Expr(value) | .Return(Some(value)) => value.each(into_functions, see),
+        .LetElse { value, otherwise, .. } => {
+            value.each(into_functions, see)
+            each_node(otherwise, into_functions, see)
+        }
+        .Assign { target, value, .. } => {
+            // Of a target, code reads only what it is a part of.
+            match target.runs() {
+                .Index { base, index } => {
+                    base.each(into_functions, see)
+                    index.each(into_functions, see)
+                }
+                .Field { base, .. } => base.each(into_functions, see),
+                _ => {}
+            }
+            value.each(into_functions, see)
+        }
+        .Contract(claim) => claim.condition.each(into_functions, see),
+        .Fn(def) if into_functions => each_node(def.body, into_functions, see),
+        _ => {}
+    }
+}
+
+/// The same of an expression, and what is in it.
+pub fn Expr.each(self, into_functions: Bool, see: sync fn(Node)) {
+    see(.Expr(self))
+    match self.runs() {
+        .Fn(def) if into_functions => each_node(def.body, into_functions, see),
+        .List(items) | .Tuple(items) => each_of(items, into_functions, see),
+        .Not(e) | .Negative(e) | .Await(e) | .Start(e) | .Field { base: e, .. } | .Try(e) => e.each(into_functions, see),
+        .Binary { left: one, right: other, .. } | .Index { base: one, index: other } | .IfAll { all: one, otherwise: other } => {
+            one.each(into_functions, see)
+            other.each(into_functions, see)
+        }
+        .Call { callee: first, args } | .Method { base: first, args, .. } => {
+            first.each(into_functions, see)
+            for arg in args {
+                arg.value.each(into_functions, see)
+            }
+        }
+        .Block(body) | .Body(body) => each_node(body, into_functions, see),
+        .Defer { body, cleanup } => {
+            each_node(body, into_functions, see)
+            each_node(cleanup, into_functions, see)
+        }
+        .If { cond, then, otherwise } => {
+            cond.each(into_functions, see)
+            each_node(then, into_functions, see)
+            each_if_any(otherwise, into_functions, see)
+        }
+        .While { cond: head, body } | .WhileLet { value: head, body, .. } | .For { items: head, body, .. } => {
+            head.each(into_functions, see)
+            each_node(body, into_functions, see)
+        }
+        .Interp(pieces) => for piece in pieces {
+            if let .Code(e) = piece {
+                e.each(into_functions, see)
+            }
+        },
+        .Record { fields, base, .. } => {
+            for field in fields {
+                field.value.each(into_functions, see)
+            }
+            each_if_any(base, into_functions, see)
+        }
+        .Match { subject, arms, .. } => {
+            subject.each(into_functions, see)
+            for arm in arms {
+                each_if_any(arm.guard, into_functions, see)
+                arm.body.each(into_functions, see)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn each_of(all: List<Expr>, into_functions: Bool, see: sync fn(Node)) {
+    for one in all {
+        one.each(into_functions, see)
+    }
+}
+
+fn each_if_any(expr: Option<Expr>, into_functions: Bool, see: sync fn(Node)) {
+    if let Some(e) = expr {
+        e.each(into_functions, see)
+    }
+}
+
+/// The variable that it is, by its name in the whole program, once it is checked.
+pub fn Expr.names(self) -> Option<Str> {
+    match self.runs() { .Var(name) | .Argument(name) => Some(name.means), _ => None }
+}
+
+/// Whether it is the object that the method it is in is called on.
+pub fn Expr.is_self(self) -> Bool { self.names() == Some("self") }
+
+/// The names that the pattern gives things, in the whole program.
+pub fn Pattern.meanings(self) -> List<Str> { self.names().iter().map(fn(name) { name.means }).to_list() }
+
+/// The conditions that the rules `claims` of a type say, each side of an `&&` by itself, with
+/// the rule that it is of.
+pub fn parts_of(claims: List<Claim>) -> List<(Claim, Expr)> {
+    var parts: List<(Claim, Expr)> = []
+    for claim in claims {
+        var next = [claim.condition]
+        while next.len() > 0 {
+            let condition = next.pop()
+            if let .Binary { op: .And, left, right } = condition.runs() {
+                next.push(right)
+                next.push(left)
+            } else {
+                parts.push((claim, condition))
+            }
+        }
+    }
+    parts
+}
+
+/// Whether `condition` may say something of the field `field`, or of `self` as a whole.
+pub fn looks_at(condition: Expr, field: Option<Str>) -> Bool {
+    // Each `self` that is not in a `self.field` may be all of it.
+    var whole = 0
+    var is_ruled = false
+    condition.each(into_functions: true, fn(node) {
+        let .Expr(expr) = node else { return nil }
+        if let .Field { base, name } = expr.runs() and base.is_self() {
+            whole -= 1
+            is_ruled = is_ruled || Some(name) == field
+        } else if expr.is_self() {
+            whole += 1
+        }
+    })
+    is_ruled || whole > 0
+}
+
+/// Numbers for expressions and functions, to know each by: an expression goes by its note, so
+/// that the code of a trait's method has the same ones for each type.
+pub class Places {
+    var notes: List<Note>,
+    var functions: List<FunctionNote>,
+}
+
+pub fn Places.new() -> Places { Places { notes: [], functions: [] } }
+
+pub fn Places.of(self, expr: Expr) -> Int {
+    let note = expr.note
+    // It may have one from another program that has this code.
+    if note.place >= self.notes.len() || self.notes[note.place] !== note {
+        note.place = self.notes.len()
+        self.notes.push(note)
+    }
+    note.place
+}
+
+pub fn Places.of_function(self, def: Function) -> Int {
+    let note = def.note
+    if note.place >= self.functions.len() || self.functions[note.place] !== note {
+        note.place = self.functions.len()
+        self.functions.push(note)
+    }
+    note.place
+}

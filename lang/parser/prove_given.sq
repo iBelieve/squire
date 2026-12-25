@@ -1,0 +1,30 @@
+// What functions ask of their callers, for the prover.
+use @/rules/KEEPER
+use @/tree/{Claim, Function, Stmt}
+
+/// The statements of `def` that run before its own code: its `requires`, and what they need.
+pub fn before_code(def: Function) -> List<Stmt> {
+    var end = 0
+    for (i, stmt) in def.body.iter().enumerate() {
+        match stmt.kind {
+            .Contract(claim) if !claim.ensures => { end = i + 1 }
+            .Let { .. } => {}
+            _ => break,
+        }
+    }
+    if end == 0 { [] } else { def.body[0..end] }
+}
+
+/// What `def` asks of its caller: its `requires`, or, of a function that makes a Port of a
+/// U16, the rule of Port.
+pub fn asked_by(def: Function) -> List<Claim> {
+    var claims: List<Claim> = []
+    if def.method_name() != KEEPER {
+        for stmt in before_code(def) {
+            if let .Contract(claim) = stmt.kind {
+                claims.push(claim)
+            }
+        }
+    }
+    claims
+}

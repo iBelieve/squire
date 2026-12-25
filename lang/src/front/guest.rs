@@ -68,6 +68,10 @@ impl Checker {
         self.0.undo();
     }
 
+    pub fn prove(&self, consts: &wire::Consts, asked: &wire::Asked) -> wire::Findings {
+        self.0.prove(consts, asked)
+    }
+
     pub fn module(&self, given: &wire::Given) -> Result<Vec<u8>, String> {
         self.0.module(given)
     }

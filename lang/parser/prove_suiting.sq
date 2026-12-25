@@ -1,0 +1,102 @@
+// Numbers for the unknowns of the prover (prove_solver.sq) that make sums 0 or more.
+use @/prove_fact/Fact
+use @/prove_rows/Row
+use @/prove_sum/Sum
+
+/// An unknown that was taken out of sums, with those that say how large it is at least, and at most.
+pub record Taken { x: Int, up: List<Row>, down: List<Row> }
+
+pub class Numbers {
+    /// The number for each unknown, if `rounds` has the number of this round for it. Any other is 0.
+    var each: List<Float>,
+    var rounds: List<Int>,
+    var round: Int,
+}
+
+pub fn Numbers.new() -> Numbers { Numbers { each: [], rounds: [], round: 0 } }
+
+/// Larger than any there is.
+let ENDLESS = 1.0 / 0.0
+
+fn floor(n: Float) -> Float {
+    // Larger ones are whole.
+    if n.abs() >= 4503599627370496.0 {
+        return n
+    }
+    let near = float(int(n))
+    if near > n { near - 1.0 } else { near }
+}
+
+/// Find numbers for the unknowns of `out`, the last one taken out first: each as near to 0 as its bounds let
+/// it, and whole if there is a whole one.
+pub fn Numbers.fit(self, out: List<Taken>) {
+    self.round += 1
+    for taken in out.rev() {
+        var least = -ENDLESS
+        for row in taken.up {
+            least = max_of(least, self.bound(row, taken.x))
+        }
+        var most = ENDLESS
+        for row in taken.down {
+            most = -max_of(-most, -self.bound(row, taken.x))
+        }
+        let whole = if least > 0.0 { -floor(-least) } else { floor(if most < 0.0 { most } else { 0.0 }) }
+        self.put(taken.x, if whole > most { least } else { whole })
+    }
+}
+
+fn max_of(a: Float, b: Float) -> Float symmetric(a, b) { if a < b { b } else { a } }
+
+/// What `x`, which has no number yet, is where the row is 0.
+fn Numbers.bound(self, row: Row, x: Int) -> Float {
+    -self.value(row.sum()) / float(row.times_of(x))
+}
+
+pub fn Numbers.put(self, x: Int, n: Float) {
+    if x >= self.each.len() {
+        let more = x + 1 + self.each.len()
+        self.each.push_all([0.0].repeat(more))
+        self.rounds.push_all([0].repeat(more))
+    }
+    self.each[x] = n
+    self.rounds[x] = self.round
+}
+
+fn Numbers.of(self, x: Int) -> Float { if x < self.each.len() && self.rounds[x] == self.round { self.each[x] } else { 0.0 } }
+
+/// What the sum is with these numbers.
+pub fn Numbers.value(self, sum: Sum) -> Float {
+    var all = 0.0
+    var i = 0
+    while i < sum.terms.len() {
+        all += self.of(sum.terms[i]) * float(sum.terms[i + 1])
+        i += 2
+    }
+    all + sum.constant.float()
+}
+
+/// How far off `value` may be: not at all with small numbers, but the least and the most Int are too large
+/// for a Float to tell them from the next number.
+fn Numbers.rounded(self, sum: Sum) -> Float {
+    var size = 0.0
+    var i = 0
+    while i < sum.terms.len() {
+        size += (self.of(sum.terms[i]) * float(sum.terms[i + 1])).abs()
+        i += 2
+    }
+    size += sum.constant.float().abs()
+    // 2^50, and 8 times how far from 1 the next Float is.
+    if size < 1125899906842624.0 { 0.0 } else { size * 0.0000000000000017763568394002505 }
+}
+
+/// Whether `fact` is sure to be true with these numbers.
+pub fn Numbers.suit(self, fact: Fact) -> Bool {
+    match fact {
+        .True => true,
+        .False => false,
+        .NotNegative(sum) => self.value(sum) >= self.rounded(sum),
+        .Zero(sum) => self.value(sum) == 0.0 && self.rounded(sum) == 0.0,
+        .All(facts) => facts.iter().all(fn(one) { self.suit(one) }),
+        .Any(facts) => facts.iter().any(fn(one) { self.suit(one) }),
+    }
+}

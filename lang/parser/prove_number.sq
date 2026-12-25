@@ -1,0 +1,119 @@
+// The numbers of the prover (prove.sq): whole ones that can be larger than an Int. The least
+// Int and the greatest U64 are in what it proves, and sums of several of them.
+
+/// `high * 2^32 + low`, where `low` is at least 0 and less than 2^32.
+pub record Number { high: Int, low: Int }
+
+/// The low bits of one, which `Number.low` has.
+pub let LOW_BITS = 0xffff_ffff
+
+/// The most that `Number.high` can be: the prover works with no larger number than this times
+/// 2^32, so that none of its own sums overflows. What would be larger is unknown to it.
+pub let HIGHEST = 1 << 60
+
+/// Numbers below this can be multiplied by others below it, and the results added.
+pub let SMALL = 1 << 30
+
+pub let NOTHING = Number { high: 0, low: 0 }
+pub let ONE = Number { high: 0, low: 1 }
+pub let MINUS_ONE = Number { high: -1, low: LOW_BITS }
+
+pub fn number(n: Int) -> Number { Number { high: n >> 32, low: n & LOW_BITS } }
+
+/// The number of this size, or minus it.
+pub fn number_of(size: U64, is_negative: Bool) -> Number {
+    let whole = Number { high: int(size >> 32), low: int(size & 0xffff_ffff) }
+    if is_negative { whole.minus() } else { whole }
+}
+
+/// The one with these parts, of which `low` may be anything; None if it is too large.
+pub fn number_with(high: Int, low: Int) -> Option<Number> {
+    let top = high + (low >> 32)
+    if is_too_large(high: top, low: low & LOW_BITS) { None } else { Some(Number { high: top, low: low & LOW_BITS }) }
+}
+
+pub fn is_too_large(high: Int, low: Int) -> Bool { high < -HIGHEST || high > HIGHEST || (high == HIGHEST && low > 0) }
+
+/// It as an Int, if it is one.
+pub fn Number.small(self) -> Option<Int> {
+    let half = 1 << 31
+    if self.high >= -half && self.high < half { Some(self.high * (LOW_BITS + 1) + self.low) } else { None }
+}
+
+pub fn Number.is_negative(self) -> Bool { self.high < 0 }
+
+pub fn Number.minus(self) -> Number {
+    if self.low == 0 { Number { high: -self.high, low: 0 } } else { Number { high: -self.high - 1, low: LOW_BITS + 1 - self.low } }
+}
+
+pub fn Number.is_less(self, than: Number) -> Bool { self.high < than.high || (self.high == than.high && self.low < than.low) }
+
+pub fn least_of(a: Number, b: Number) -> Number symmetric(a, b) { if b.is_less(than: a) { b } else { a } }
+
+pub fn most_of(a: Number, b: Number) -> Number symmetric(a, b) { if a.is_less(than: b) { b } else { a } }
+
+pub fn Number.plus(self, other: Number) -> Option<Number> { number_with(high: self.high + other.high, low: self.low + other.low) }
+
+pub fn Number.less(self, other: Number) -> Option<Number> { number_with(high: self.high - other.high, low: self.low - other.low) }
+
+/// `self * by`.
+pub fn Number.times(self, by: Int) -> Option<Number> {
+    if by == 0 {
+        return Some(NOTHING)
+    }
+    if -SMALL < by && by < SMALL {
+        return if self.high.abs() > HIGHEST * 2 / by.abs() { None } else { number_with(high: self.high * by, low: self.low * by) }
+    }
+    // The low 29 bits of `by`, and the others.
+    let rest = self.times(by & (SMALL / 2 - 1))?
+    self.times(by >> 29)?.times(SMALL / 2)?.plus(rest)
+}
+
+/// `self * other`.
+pub fn Number.times_number(self, other: Number) -> Option<Number> {
+    match (self.small(), other.small()) {
+        (_, Some(n)) => self.times(n),
+        (Some(n), _) => other.times(n),
+        _ => None,
+    }
+}
+
+/// How many times `by`, which is more than 0, goes into it, rounded down, and what is left.
+pub fn Number.split(self, by: Int) -> (Number, Int) {
+    var high = self.high / by
+    var left = self.high % by
+    if left < 0 {
+        high -= 1
+        left += by
+    }
+    if left < SMALL * 2 {
+        let low = (left << 32) + self.low
+        return (Number { high, low: low / by }, low % by)
+    }
+    // One bit after the other.
+    var low = 0
+    for bit in (0..32).rev() {
+        left = left * 2 + (self.low >> bit & 1)
+        low = low * 2
+        if left >= by {
+            left -= by
+            low += 1
+        }
+    }
+    (Number { high, low }, left)
+}
+
+/// The nearest Float.
+pub fn Number.float(self) -> Float { float(self.high) * 4294967296.0 + float(self.low) }
+
+/// The greatest common divisor, not negative.
+pub fn divisor(a: Int, b: Int) -> Int symmetric(a, b) {
+    var x = a.abs()
+    var y = b.abs()
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    x
+}

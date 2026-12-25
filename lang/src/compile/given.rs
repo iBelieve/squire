@@ -1,17 +1,13 @@
 //! What the code generator (`lang/parser/compiling.sq`) is given besides the
-//! program that its checker has: the runtime, and what the parts of the
-//! compiler that are in Rust found, the values of the program's `const`s and
-//! the contracts that are proved.
+//! program that its checker has: the runtime, and the values of the
+//! program's `const`s, which the interpreter worked out.
 
 use super::rt;
 use crate::abi::{AbiType, TypeDef};
-use crate::ast::{Block, FnDef};
 use crate::comptime::Constants;
 use crate::front::wire;
 use crate::module::{CoreNames, Descriptor, Func};
-use crate::prove::{Check, Proofs};
 use crate::value::Value;
-use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 /// The runtime every program has (`lang/parser/builder.sq` says what is what).
@@ -73,28 +69,6 @@ pub fn runtime() -> wire::Runtime {
 /// The runtime's items of section `id`.
 fn items(id: u8) -> &'static [u8] {
     rt::SECTIONS.iter().find(|s| s.0 == id).map_or(&[], |s| s.2)
-}
-
-/// What is proved of the program with the functions `fns` and the code `blocks`.
-pub fn proofs(proofs: &Proofs, fns: &HashMap<Rc<str>, Rc<FnDef>>, blocks: &[&Block]) -> wire::Proofs {
-    let named = |keep: &dyn Fn(&FnDef) -> bool| -> Vec<String> {
-        (fns.iter().filter(|(_, def)| keep(def)))
-            .map(|(name, _)| name.to_string())
-            .collect()
-    };
-    let numbers = proofs.numbers(fns.values(), blocks);
-    let list = |numbers: BTreeSet<u32>| numbers.into_iter().collect();
-    wire::Proofs {
-        proved: list(numbers.proved),
-        fitting: list(numbers.fitting),
-        indexes: list(numbers.indexes),
-        set_indexes: list(numbers.set_indexes),
-        math: list(numbers.math),
-        set_math: list(numbers.set_math),
-        right: proofs.right_calls(fns, blocks),
-        kept: named(&|def| proofs.proved(Check::Kept(def))),
-        covered: proofs.looked().then(|| named(&|def| proofs.covers(def))),
-    }
 }
 
 /// The values of a program's `const`s.

@@ -26,32 +26,15 @@ pub struct Builtin {
     /// after the type they make (`u8(x)`, `str(x)`) are functions; a call in the other form is a type error, so each
     /// has one way to write it.
     pub method: bool,
-    /// What a call does besides giving a result, for the prover
-    /// ([`crate::prove`]; `Builtin.does` in `lang/parser/builtins.sq` says it for the checker).
-    pub effect: Does,
     /// Its signature and what it does, for `:help`.
     pub doc: &'static str,
     pub run: fn(&Interp, Vec<Value>) -> Result<Value, String>,
 }
 
-/// What a call of a built-in does, besides giving a result or failing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Does {
-    Nothing,
-    /// It changes its first argument, and puts the others in it.
-    Changes,
-    /// It calls the functions in its first argument.
-    Runs,
-    /// It prints.
-    Prints,
-    /// It lets other code run: other tasks, or what writes a Stream.
-    Waits,
-}
-
 /// Whether the built-in `name` takes its argument `i` for good, rather
 /// than being lent it: `push` and `insert` their item.
 pub fn owns(name: &str, i: usize) -> bool {
-    item_of(name) == Some(i)
+    matches!((name, i), ("push", 1) | ("insert", 2))
 }
 
 /// Whether the method `name` changes the list or Bytes it is called on.
@@ -69,16 +52,6 @@ pub fn changes(name: &str) -> bool {
             | "set_le"
             | "set_bytes"
     )
-}
-
-/// Which argument of the built-in `name` is the item it puts in the list
-/// that is its first, if it does.
-pub fn item_of(name: &str) -> Option<usize> {
-    match name {
-        "push" => Some(1),
-        "insert" => Some(2),
-        _ => None,
-    }
 }
 
 pub fn find(name: &str) -> Option<&'static Builtin> {
@@ -139,7 +112,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "print",
         walks: true,
         method: false,
-        effect: Does::Prints,
         doc: "print(a, b, ...)    print values, separated by spaces",
         run: |interp, args| {
             let text: Vec<String> = args.iter().map(Value::display).collect();
@@ -153,7 +125,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "drop",
         walks: false,
         method: false,
-        effect: Does::Nothing,
         doc: "drop(x)             end the resource x now (its drop method runs)",
         // The interpreter drops it before it gets here; anything else has
         // nothing to end.
@@ -163,7 +134,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "str",
         walks: true,
         method: false,
-        effect: Does::Nothing,
         doc: "str(x) -> Str       x as text",
         run: |interp, args| {
             let text = args[0].display();
@@ -175,7 +145,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "len",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "xs.len() -> Int     the length of a list, Bytes or range (a string has byte_len and char_len)",
         run: |_, args| {
             let len = match &args[0] {
@@ -191,7 +160,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "byte_len",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "s.byte_len() -> Int  how many bytes the string s's UTF-8 takes",
         run: |_, args| match &args[0] {
             Value::Str(s) => Ok(Value::Int(s.len() as i64)),
@@ -202,7 +170,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "char_len",
         walks: true,
         method: true,
-        effect: Does::Nothing,
         doc: "s.char_len() -> Int  how many characters the string s holds (walks it)",
         run: |_, args| match &args[0] {
             Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
@@ -213,7 +180,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "byte_at",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "s.byte_at(i) -> U8  byte i of the string s's UTF-8",
         run: |_, args| {
             let (Value::Str(s), Value::Int(i)) = (&args[0], &args[1]) else {
@@ -227,7 +193,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "char_at",
         walks: true,
         method: true,
-        effect: Does::Nothing,
         doc: "s.char_at(i) -> Char   character i of the string s (walks it)",
         run: |_, args| {
             let (Value::Str(s), Value::Int(i)) = (&args[0], &args[1]) else {
@@ -241,7 +206,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "char_at_byte",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "s.char_at_byte(i) -> Char   the character starting at byte i of the string s",
         run: |_, args| {
             let (Value::Str(s), Value::Int(i)) = (&args[0], &args[1]) else {
@@ -257,7 +221,6 @@ pub const BUILTINS: &[Builtin] = &[
         // It charges for the part it copies, not the whole string.
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "s.byte_slice(start: a, end: b) -> Str   bytes a to b (not included) of the string s",
         run: |interp, args| {
             let (Value::Str(s), Value::Int(start), Value::Int(end)) = (&args[0], &args[1], &args[2]) else {
@@ -274,7 +237,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "substring",
         walks: true,
         method: true,
-        effect: Does::Nothing,
         doc: "s.substring(start: a, end: b) -> Str   characters a to b (not included) of the string s",
         run: |_, args| {
             let (Value::Str(s), Value::Int(start), Value::Int(end)) = (&args[0], &args[1], &args[2]) else {
@@ -290,7 +252,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "push",
         walks: false,
         method: true,
-        effect: Does::Changes,
         doc: "xs.push(x)          add x to the end of the list (or Bytes) xs",
         run: |interp, mut args| {
             let item = args.pop().expect("two arguments");
@@ -319,7 +280,6 @@ pub const BUILTINS: &[Builtin] = &[
         // It charges for the items it copies.
         walks: false,
         method: true,
-        effect: Does::Changes,
         doc: "xs.push_all(more)   add a copy of each item of the list more to the end of the list xs",
         run: |interp, args| {
             let (Value::List(items), Value::List(more)) = (&args[0], &args[1]) else {
@@ -339,7 +299,6 @@ pub const BUILTINS: &[Builtin] = &[
         // It charges for the items it moves: few near the end.
         walks: false,
         method: true,
-        effect: Does::Changes,
         doc: "xs.insert(i, x)     put x in the list xs before item i (or at the end, if i is its length)",
         run: |interp, mut args| {
             let item = args.pop().expect("three arguments");
@@ -364,7 +323,6 @@ pub const BUILTINS: &[Builtin] = &[
         // long, so that building a string costs what is pushed.
         walks: false,
         method: true,
-        effect: Does::Changes,
         doc: "b.push_str(s)       add the UTF-8 bytes of the string s to the end of the Bytes b",
         run: |interp, args| {
             let (Value::Bytes(bytes), Value::Str(s)) = (&args[0], &args[1]) else {
@@ -383,7 +341,6 @@ pub const BUILTINS: &[Builtin] = &[
         // As push_str, it charges for what it copies.
         walks: false,
         method: true,
-        effect: Does::Changes,
         doc: "b.push_bytes(more)  add a copy of the Bytes more to the end of the Bytes b",
         run: |interp, args| {
             let (Value::Bytes(bytes), Value::Bytes(more)) = (&args[0], &args[1]) else {
@@ -403,7 +360,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "pop",
         walks: false,
         method: true,
-        effect: Does::Changes,
         doc: "xs.pop() -> T       take the last item off the list (or Bytes) xs",
         run: |interp, args| match &args[0] {
             Value::List(items) => {
@@ -422,7 +378,6 @@ pub const BUILTINS: &[Builtin] = &[
         // As insert, it charges for the items it moves.
         walks: false,
         method: true,
-        effect: Does::Changes,
         doc: "xs.pop_first() -> T take the first item off the list (or Bytes) xs, as from a queue",
         run: |interp, args| match &args[0] {
             Value::List(items) => {
@@ -448,7 +403,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "list",
         walks: true,
         method: false,
-        effect: Does::Nothing,
         doc: "list(x) -> List     a new list of a range's Ints, a string's characters, a list's items or Bytes' U8s",
         run: |interp, args| {
             Ok(Value::list(match &args[0] {
@@ -473,7 +427,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "int",
         walks: true,
         method: false,
-        effect: Does::Nothing,
         doc: "int(x) -> Int       an integer, a Float (rounded toward zero), a Char's code point or a Str as an Int",
         run: |_, args| match &args[0] {
             Value::Int(n) => Ok(Value::Int(*n)),
@@ -491,7 +444,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "float",
         walks: true,
         method: false,
-        effect: Does::Nothing,
         doc: "float(x) -> Float   an integer or a Str as a Float",
         run: |_, args| match &args[0] {
             Value::Int(n) => Ok(Value::Float(*n as f64)),
@@ -507,7 +459,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "join",
         walks: true,
         method: true,
-        effect: Does::Nothing,
         doc: "xs.join(sep) -> Str   the strings in xs with sep between",
         run: |interp, args| {
             let (Value::List(items), Value::Str(sep)) = (&args[0], &args[1]) else {
@@ -528,7 +479,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "split",
         walks: true,
         method: true,
-        effect: Does::Nothing,
         doc: "s.split(sep) -> List<Str>   s cut at each sep",
         run: |_, args| {
             let (Value::Str(s), Value::Str(sep)) = (&args[0], &args[1]) else {
@@ -544,7 +494,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "abs",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "x.abs()             the size of an integer or Float",
         run: |_, args| match &args[0] {
             value @ (Value::Int(_) | Value::Sized(..)) => {
@@ -559,7 +508,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "min",
         walks: false,
         method: false,
-        effect: Does::Nothing,
         doc: "min(a, b)           the smaller of two ordered values, like integers, Strs or tuples of them",
         run: |interp, args| pick(interp, args, true),
     },
@@ -567,7 +515,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "max",
         walks: false,
         method: false,
-        effect: Does::Nothing,
         doc: "max(a, b)           the larger of two ordered values, like integers, Strs or tuples of them",
         run: |interp, args| pick(interp, args, false),
     },
@@ -575,7 +522,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "sqrt",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "x.sqrt() -> Float   the square root of a Float",
         run: |_, args| match &args[0] {
             Value::Float(x) => Ok(Value::Float(x.sqrt())),
@@ -586,7 +532,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "sort",
         walks: true,
         method: true,
-        effect: Does::Nothing,
         doc: "xs.sort() -> List   a sorted copy of a list of ordered values, like integers, Strs or tuples of them",
         run: |interp, args| {
             let Value::List(items) = &args[0] else {
@@ -605,7 +550,6 @@ pub const BUILTINS: &[Builtin] = &[
         // It charges for the part it copies, not the whole list.
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "xs.slice(start: a, end: b)   items a to b (not included) of a list or Bytes, also written xs[a..b]",
         run: |interp, args| {
             let (Value::Int(start), Value::Int(end)) = (&args[1], &args[2]) else {
@@ -635,7 +579,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "assert",
         walks: false,
         method: false,
-        effect: Does::Nothing,
         doc: "assert(ok: Bool, why: Str)   stop with an error unless ok",
         run: |_, args| match (&args[0], &args[1]) {
             (Value::Bool(true), _) => Ok(Value::Nil),
@@ -646,7 +589,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "todo",
         walks: false,
         method: false,
-        effect: Does::Nothing,
         doc: "todo() or todo(note: Str)   code not written yet: fits any type and fails when it runs; squire check lists it, and CI refuses it",
         run: |_, args| match args.first() {
             Some(note) => Err(note.display()),
@@ -657,7 +599,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "embed_bytes",
         walks: false,
         method: false,
-        effect: Does::Nothing,
         doc: "embed_bytes(path: Str) -> Bytes   in a const: the bytes of a file beside this one, read as the program is built",
         run: |interp, args| {
             let bytes = interp.embedded(&args[0].display())?;
@@ -670,7 +611,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "embed_text",
         walks: false,
         method: false,
-        effect: Does::Nothing,
         doc: "embed_text(path: Str) -> Str   in a const: the text of a file beside this one (UTF-8), read as the program is built",
         run: |interp, args| {
             let path = args[0].display();
@@ -688,7 +628,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "yield_now",
         walks: false,
         method: false,
-        effect: Does::Waits,
         doc: "yield_now()         let the other tasks waiting to run run first (it suspends: await yield_now())",
         // The interpreter's scheduler runs it (`interp::Interp::yield_now`).
         run: |_, _| Err("runs only in a task".into()),
@@ -697,7 +636,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "at_once",
         walks: false,
         method: false,
-        effect: Does::Runs,
         doc: "at_once(fs) -> List<T>  run the functions fs at once, for their results in order: each runs until it first waits, in turn, then all wait for the slowest (await it if any can suspend)",
         // The interpreter's scheduler runs it (`interp::Interp::at_once`).
         run: |_, _| Err("runs only in a task".into()),
@@ -706,7 +644,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "__look",
         walks: false,
         method: false,
-        effect: Does::Waits,
         doc: "__look(is_first)    wait until another task ran, to look for something again; not is_first if this task only looked since the last time",
         // The interpreter's scheduler runs it (`interp::Interp::look`).
         run: |_, _| Err("runs only in a task".into()),
@@ -715,7 +652,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "__written",
         walks: false,
         method: false,
-        effect: Does::Waits,
         doc: "__written(w) -> Bool  run the Stream's writer w until it yields (true) or ends",
         // The interpreter runs it (`interp::Interp::call_builtin`).
         run: |_, _| Err("runs only in a Stream".into()),
@@ -724,7 +660,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "__item",
         walks: false,
         method: false,
-        effect: Does::Nothing,
         doc: "__item(w) -> T      what the writer w yielded",
         // The interpreter runs it (`interp::Interp::call_builtin`).
         run: |_, _| Err("runs only in a Stream".into()),
@@ -733,7 +668,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "__outcome",
         walks: false,
         method: false,
-        effect: Does::Nothing,
         doc: "__outcome(w) -> Result<Nil, E>  how the writer w, which ended, did",
         // The interpreter runs it (`interp::Interp::call_builtin`).
         run: |_, _| Err("runs only in a Stream".into()),
@@ -742,7 +676,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "__stop",
         walks: false,
         method: false,
-        effect: Does::Waits,
         doc: "__stop(w)           end the writer w at the yield where it waits",
         // The interpreter runs it (`interp::Interp::call_builtin`).
         run: |_, _| Err("runs only in a Stream".into()),
@@ -751,7 +684,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "__done",
         walks: false,
         method: false,
-        effect: Does::Nothing,
         doc: "__done(t) -> Bool   whether the work t that start started is done",
         // The interpreter's scheduler knows (`interp::Interp::of_work`).
         run: |_, _| Err("runs only in a Task".into()),
@@ -760,7 +692,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "__result",
         walks: false,
         method: false,
-        effect: Does::Nothing,
         doc: "__result(t) -> T    what the work t, which is done, gave",
         // The interpreter's scheduler has it (`interp::Interp::of_work`).
         run: |_, _| Err("runs only in a Task".into()),
@@ -769,7 +700,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "__end",
         walks: false,
         method: false,
-        effect: Does::Runs,
         doc: "__end(t)            ask the work t to stop where it waits",
         // The interpreter's scheduler does it (`interp::Interp::of_work`).
         run: |_, _| Err("runs only in a Task".into()),
@@ -778,7 +708,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "__stop_others",
         walks: false,
         method: false,
-        effect: Does::Waits,
         doc: "__stop_others(cleanup)  ask the tasks that one at_once started with the running one to stop, with so many nanoseconds for their defers",
         // The interpreter's scheduler does it (`interp::Tasks::stop_others`).
         run: |_, _| Err("runs only in first_of or within".into()),
@@ -787,7 +716,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "__cleanup_limit",
         walks: false,
         method: false,
-        effect: Does::Runs,
         doc: "__cleanup_limit() -> Int  how long the defers of stopped work can take, which the running task waits for",
         // The interpreter's scheduler knows (`interp::Tasks::cleanup_limit`).
         run: |_, _| Err("runs only in __limit_cleanup".into()),
@@ -796,7 +724,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "__cleanup_over",
         walks: false,
         method: false,
-        effect: Does::Runs,
         doc: "__cleanup_over()    end the defers of stopped work, which took too long",
         // The interpreter's scheduler does it (`interp::Tasks::cleanup_over`).
         run: |_, _| Err("runs only in __limit_cleanup".into()),
@@ -805,7 +732,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "__finish",
         walks: false,
         method: false,
-        effect: Does::Runs,
         doc: "__finish(starts)    the running task does not stop from __finish(true) until __finish(false), and whether it is to stop where it waits next",
         // The interpreter's scheduler does it (`interp::Interp::finish_first`).
         run: |_, _| Err("runs only in a Lock".into()),
@@ -814,7 +740,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "u8",
         walks: false,
         method: false,
-        effect: Does::Nothing,
         doc: "u8(x) -> U8         an integer as a U8 (0 to 255); an error if it does not fit",
         run: |_, args| convert(&args[0], Width::U8),
     },
@@ -822,7 +747,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "u16",
         walks: false,
         method: false,
-        effect: Does::Nothing,
         doc: "u16(x) -> U16       an integer as a U16; also u32, u64, s8, s16, s32 and int",
         run: |_, args| convert(&args[0], Width::U16),
     },
@@ -830,7 +754,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "u32",
         walks: false,
         method: false,
-        effect: Does::Nothing,
         doc: "u32(x) -> U32       an integer as a U32",
         run: |_, args| convert(&args[0], Width::U32),
     },
@@ -838,7 +761,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "u64",
         walks: false,
         method: false,
-        effect: Does::Nothing,
         doc: "u64(x) -> U64       an integer as a U64",
         run: |_, args| convert(&args[0], Width::U64),
     },
@@ -846,7 +768,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "s8",
         walks: false,
         method: false,
-        effect: Does::Nothing,
         doc: "s8(x) -> S8         an integer as an S8 (-128 to 127)",
         run: |_, args| convert(&args[0], Width::S8),
     },
@@ -854,7 +775,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "s16",
         walks: false,
         method: false,
-        effect: Does::Nothing,
         doc: "s16(x) -> S16       an integer as an S16",
         run: |_, args| convert(&args[0], Width::S16),
     },
@@ -862,7 +782,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "s32",
         walks: false,
         method: false,
-        effect: Does::Nothing,
         doc: "s32(x) -> S32       an integer as an S32",
         run: |_, args| convert(&args[0], Width::S32),
     },
@@ -870,7 +789,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "char",
         walks: false,
         method: false,
-        effect: Does::Nothing,
         doc: "char(n) -> Char     the character with code point n; an error if there is none",
         run: |_, args| {
             let Value::Int(n) = convert(&args[0], Width::S64)? else {
@@ -887,7 +805,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "signed",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "x.signed()          the same bits as a signed integer: S8 for a U8, Int for a U64",
         run: |_, args| match args[0].bits() {
             Some((width, bits)) => Ok(Value::of_bits(width.flip(), bits)),
@@ -898,7 +815,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "unsigned",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "x.unsigned()        the same bits as an unsigned integer: U8 for an S8, U64 for an Int",
         run: |_, args| match args[0].bits() {
             Some((width, bits)) => Ok(Value::of_bits(width.flip(), bits)),
@@ -909,7 +825,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "wrapping_add",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "a.wrapping_add(b)   a + b, wrapping around instead of overflowing",
         run: |_, args| wrap(&args, i128::wrapping_add),
     },
@@ -917,7 +832,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "wrapping_sub",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "a.wrapping_sub(b)   a - b, wrapping around instead of overflowing",
         run: |_, args| wrap(&args, i128::wrapping_sub),
     },
@@ -925,7 +839,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "wrapping_mul",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "a.wrapping_mul(b)   a * b, wrapping around instead of overflowing",
         run: |_, args| wrap(&args, i128::wrapping_mul),
     },
@@ -933,7 +846,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "hex",
         walks: true,
         method: true,
-        effect: Does::Nothing,
         doc: "x.hex() -> Str      an integer's bits or Bytes in hex; a sized integer has all its digits",
         run: |interp, args| match &args[0] {
             Value::Int(n) => Ok(Value::str(&format!("{n:x}"))),
@@ -958,7 +870,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "hash",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "x.hash() -> Int     a number that is the same for equal values: what a Map finds its keys by",
         run: |interp, args| {
             let mut work = 0;
@@ -971,7 +882,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "__key_order",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "x.__key_order(y) -> Int   below 0, 0 or above 0: an order for a Map's keys, whatever their type",
         run: |interp, args| {
             let mut work = 0;
@@ -984,7 +894,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "__graft",
         walks: false,
         method: false,
-        effect: Does::Changes,
         doc: "__graft(tree, path, number)    put an entry in a Map's tree",
         run: |interp, args| {
             let [Value::List(tree), Value::Int(path), Value::Int(number)] = &args[..] else {
@@ -999,7 +908,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "bytes",
         walks: true,
         method: false,
-        effect: Does::Nothing,
         doc: "bytes(x) -> Bytes   new Bytes: x zeros (an Int), a List<U8>'s, a Str's UTF-8, or a copy",
         run: |interp, args| {
             Ok(Value::bytes(match &args[0] {
@@ -1027,7 +935,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "utf8",
         walks: true,
         method: true,
-        effect: Does::Nothing,
         doc: "b.utf8() -> Option<Str>   Bytes as text, or None if they are not UTF-8",
         run: |_, args| {
             let Value::Bytes(bytes) = &args[0] else {
@@ -1043,7 +950,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "u16_be",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "b.u16_be(at) -> U16   the big-endian U16 at byte at of b; also u32_be, u64_be",
         run: |_, args| read(&args, Width::U16, true),
     },
@@ -1051,7 +957,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "u16_le",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "b.u16_le(at) -> U16   the little-endian U16 at byte at of b; also u32_le, u64_le",
         run: |_, args| read(&args, Width::U16, false),
     },
@@ -1059,7 +964,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "u32_be",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "b.u32_be(at) -> U32",
         run: |_, args| read(&args, Width::U32, true),
     },
@@ -1067,7 +971,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "u32_le",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "b.u32_le(at) -> U32",
         run: |_, args| read(&args, Width::U32, false),
     },
@@ -1075,7 +978,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "u64_be",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "b.u64_be(at) -> U64",
         run: |_, args| read(&args, Width::U64, true),
     },
@@ -1083,7 +985,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "u64_le",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "b.u64_le(at) -> U64",
         run: |_, args| read(&args, Width::U64, false),
     },
@@ -1091,7 +992,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "set_be",
         walks: false,
         method: true,
-        effect: Does::Changes,
         doc: "b.set_be(at, x)     write the integer x into b at byte at, big-endian, in as many bytes as its type has",
         run: |_, args| write(&args, true),
     },
@@ -1099,7 +999,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "set_le",
         walks: false,
         method: true,
-        effect: Does::Changes,
         doc: "b.set_le(at, x)     write x little-endian, like set_be",
         run: |_, args| write(&args, false),
     },
@@ -1108,7 +1007,6 @@ pub const BUILTINS: &[Builtin] = &[
         // It charges for what it copies.
         walks: false,
         method: true,
-        effect: Does::Changes,
         doc: "b.set_bytes(at, from)   write the Bytes from over those of b from byte at on",
         run: |interp, args| {
             let (Value::Bytes(bytes), Value::Bytes(from)) = (&args[0], &args[2]) else {
@@ -1128,7 +1026,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "u8x16_at",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "s.u8x16_at(i) -> U8x16   the 16 bytes from byte i on of s, a string or Bytes",
         run: |_, args| {
             let sixteen = |bytes: &[u8]| {
@@ -1146,7 +1043,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "secret",
         walks: false,
         method: false,
-        effect: Does::Nothing,
         doc: "secret(x)           an integer, a Bool or Bytes as a Secret, which code can calculate with but not show, not even by how long it takes",
         run: |_, mut args| Ok(Value::secret(args.remove(0))),
     },
@@ -1154,7 +1050,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "reveal",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "x.reveal()          what the Secret x is a secret of, once it is no secret any more",
         run: |_, args| Ok(args[0].open().clone()),
     },
@@ -1162,7 +1057,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "pick",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "cond.pick(yes: a, no: b)   a if the Secret<Bool> cond is true, or b, without showing which: numbers, Bools, or records and tuples of secret ones",
         run: |_, mut args| {
             let Value::Bool(yes) = *args[0].open() else {
@@ -1179,7 +1073,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "low_u8",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "x.low_u8() -> U8    the low 8 bits of an integer",
         run: |_, args| low_bits(&args[0], Width::U8),
     },
@@ -1187,7 +1080,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "low_u16",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "x.low_u16() -> U16  the low 16 bits of an integer",
         run: |_, args| low_bits(&args[0], Width::U16),
     },
@@ -1195,7 +1087,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "low_u32",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "x.low_u32() -> U32  the low 32 bits of an integer",
         run: |_, args| low_bits(&args[0], Width::U32),
     },
@@ -1203,7 +1094,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "equals",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "v.equals(b)         which of the 16 bytes v are the U8 b, as a Mask16; or whether two secrets are equal, as a Secret<Bool>",
         run: |_, args| match (&args[0], &args[1]) {
             (Value::U8x16(_), _) => mask(&args, |byte, than| byte == than),
@@ -1215,7 +1105,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "less_than",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "v.less_than(b)      which of the 16 bytes v are less than the U8 b, as a Mask16; or whether one secret is less than another, as a Secret<Bool>",
         run: |_, args| match (&args[0], &args[1]) {
             (Value::U8x16(_), _) => mask(&args, |byte, than| byte < than),
@@ -1229,7 +1118,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "any_set",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "m.any_set() -> Bool   whether the Mask16 m holds for any byte",
         run: |_, args| match &args[0] {
             Value::Mask16(bits) => Ok(Value::Bool(*bits != 0)),
@@ -1240,7 +1128,6 @@ pub const BUILTINS: &[Builtin] = &[
         name: "before_first",
         walks: false,
         method: true,
-        effect: Does::Nothing,
         doc: "m.before_first() -> Int   how many bytes come before the first that the Mask16 m holds for: 16 if there is none",
         run: |_, args| match &args[0] {
             Value::Mask16(bits) => Ok(Value::Int(bits.trailing_zeros().into())),

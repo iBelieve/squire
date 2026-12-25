@@ -106,9 +106,11 @@ pub class Note {
     var sites: Option<(Int, Bool)>,
     /// If it makes an Iter: the resources lent to that (lending.sq).
     var held: Held,
+    /// Its place among all those that the prover looks at (prove_nodes.sq).
+    var place: Int,
 }
 
-pub fn Note.new() -> Note { Note { ty: None, means: None, callee: None, callee_type: None, filled: None, is_endless: false, looks: None, share: .No, item_changes: false, only_read: false, nests: false, is_lent: false, borrows: false, is_result: false, lent_from: None, object_field: None, is_boxed: false, in_locals: None, is_proved: false, right_for: [], fits: false, has_index: false, sets_index: false, has_number: false, sets_number: false, sites: None, held: NOTHING_HELD } }
+pub fn Note.new() -> Note { Note { ty: None, means: None, callee: None, callee_type: None, filled: None, is_endless: false, looks: None, share: .No, item_changes: false, only_read: false, nests: false, is_lent: false, borrows: false, is_result: false, lent_from: None, object_field: None, is_boxed: false, in_locals: None, is_proved: false, right_for: [], fits: false, has_index: false, sets_index: false, has_number: false, sets_number: false, sites: None, held: NOTHING_HELD, place: 0 } }
 
 /// Say that the expression shares its list as `share` says, or more.
 pub fn Note.shares(self, share: Share) {
@@ -122,9 +124,11 @@ pub class FunctionNote {
     var ty: Option<Ty>,
     /// The places of the parameters that live in a box (boxes.sq).
     var boxed: Set<Int>,
+    /// Its place among all those that the prover looks at (prove_nodes.sq).
+    var place: Int,
 }
 
-pub fn FunctionNote.new() -> FunctionNote { FunctionNote { ty: None, boxed: Set() } }
+pub fn FunctionNote.new() -> FunctionNote { FunctionNote { ty: None, boxed: Set(), place: 0 } }
 
 test "a note starts empty" {
     assert_eq((Note.new().ty, FunctionNote.new().ty), (None, None))

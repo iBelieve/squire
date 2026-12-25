@@ -1,0 +1,202 @@
+// Sums that are each 0 or more, for the prover (prove.sq), to find by their terms.
+use @/prove_number/{NOTHING, Number}
+use @/prove_sum/{Sum, times_in}
+
+/// Which sides of choices something follows from: bit n is for the side taken at depth n. Below
+/// 0 if it does not follow.
+pub let NO_SIDES = 0
+pub let DOES_NOT = -1
+
+/// That `terms`, as a sum has them, and a constant are 0 or more, and which sides that is from.
+pub record Row {
+    terms: List<Int>,
+    /// Bit `x % 64` is set for each unknown `x` in it.
+    about: Int,
+    /// What to find it by.
+    code: Int,
+    constant: Number,
+    from: Int,
+}
+
+/// In place of one that was taken out.
+pub let GONE = Row { terms: [], about: 0, code: 0, constant: NOTHING, from: NO_SIDES }
+
+fn row_of(terms: List<Int>, code: Int, constant: Number, from: Int) -> Row {
+    var about = 0
+    var i = 0
+    while i < terms.len() {
+        about = about | 1 << (terms[i] & 63)
+        i += 2
+    }
+    Row { terms, about, code, constant, from }
+}
+
+/// How many times it has `x`.
+pub fn Row.times_of(self, x: Int) -> Int { if self.about >> (x & 63) & 1 == 0 { 0 } else { times_in(self.terms, x) } }
+
+pub fn Row.sum(self) -> Sum { Sum { terms: self.terms, constant: self.constant } }
+
+/// The least and the most that something can be, if there are.
+pub record Limits { least: Option<Number>, most: Option<Number> }
+
+pub let ANY = Limits { least: None, most: None }
+
+/// Rows, no two of which have the same terms: the one of them with the least constant says the
+/// most.
+pub class Rows {
+    /// In the order they came in, and `GONE` where one was taken out.
+    var rows: List<Row>,
+    /// Where each is, by the code of its terms: its place plus one, or 0. The first free place from
+    /// there on ends the search.
+    var places: List<Int>,
+}
+
+pub fn Rows.new() -> Rows { Rows { rows: [], places: [0].repeat(16) } }
+
+pub fn Rows.copy(self) -> Rows { Rows { rows: list(self.rows), places: list(self.places) } }
+
+/// The code of the first `len` numbers of `terms`, to find them by.
+pub fn code_of(terms: List<Int>, len: Int) -> Int {
+    var code = 0
+    for i in 0..len {
+        code = more_code(code, n: terms[i])
+    }
+    code
+}
+
+fn more_code(code: Int, n: Int) -> Int { ((code << 5 | code >> 59 & 31) ^ n).wrapping_mul(-7046029254386353131) }
+
+fn first_place(code: Int, len: Int) -> Int { (code ^ code >> 29) & (len - 1) }
+
+/// The place of the row whose terms are the first `len` numbers of `terms`, or -1.
+pub fn Rows.find(self, terms: List<Int>, len: Int, code: Int) -> Int {
+    let mask = self.places.len() - 1
+    var at = first_place(code, len: self.places.len())
+    while self.places[at] != 0 {
+        let place = self.places[at] - 1
+        let row = self.rows[place]
+        if row.code == code && row.terms.len() == len && starts_with(terms, with: row.terms) {
+            return place
+        }
+        at = (at + 1) & mask
+    }
+    -1
+}
+
+fn starts_with(terms: List<Int>, with: List<Int>) -> Bool {
+    var i = 0
+    while i < with.len() {
+        if terms[i] != with[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// The row that has `x` alone, as many times as `sign`, or -1.
+fn Rows.find_one(self, x: Int, sign: Int) -> Int {
+    let code = more_code(code: more_code(code: 0, n: x), n: sign)
+    let mask = self.places.len() - 1
+    var at = first_place(code, len: self.places.len())
+    while self.places[at] != 0 {
+        let row = self.rows[self.places[at] - 1]
+        if row.code == code && row.terms.len() == 2 && row.terms[0] == x && row.terms[1] == sign {
+            return self.places[at] - 1
+        }
+        at = (at + 1) & mask
+    }
+    -1
+}
+
+/// Add one whose terms no other has.
+pub fn Rows.add(self, terms: List<Int>, code: Int, constant: Number, from: Int) {
+    self.rows.push(row_of(terms, code: code, constant, from: from))
+    if self.rows.len() * 2 > self.places.len() {
+        self.places = [0].repeat(self.places.len() * 4)
+        for i in 0..self.rows.len() {
+            self.put(code: self.rows[i].code, place: i)
+        }
+    } else {
+        self.put(code: code, place: self.rows.len() - 1)
+    }
+}
+
+fn Rows.put(self, code: Int, place: Int) {
+    let mask = self.places.len() - 1
+    var at = first_place(code, len: self.places.len())
+    while self.places[at] != 0 {
+        at = (at + 1) & mask
+    }
+    self.places[at] = place + 1
+}
+
+/// Put in that `sum` is 0 or more.
+pub fn Rows.note(self, sum: Sum, from: Int) {
+    let Sum { terms, constant } = sum.tight()
+    let code = code_of(terms, len: terms.len())
+    let place = self.find(terms, len: terms.len(), code)
+    if place < 0 {
+        self.add(terms, code: code, constant, from: from)
+    } else if constant.is_less(than: self.rows[place].constant) {
+        self.rows[place] = Row { constant, from, ..self.rows[place] }
+    }
+}
+
+/// Take out the rows that have `x`.
+pub fn Rows.take(self, x: Int) -> List<Row> {
+    var taken: List<Row> = []
+    for i in 0..self.rows.len() {
+        let row = self.rows[i]
+        if row.times_of(x) != 0 {
+            taken.push(row)
+            self.rows[i] = GONE
+        }
+    }
+    taken
+}
+
+/// What it follows from, if these say at a glance that `sum` is 0 or more: one of them does, or what
+/// they, or `bounds`, say of each of its unknowns.
+pub fn Rows.tell(self, sum: Sum, bounds: List<Limits>) -> Int {
+    let Sum { terms, constant } = sum.tight()
+    let place = self.find(terms, len: terms.len(), code: code_of(terms, len: terms.len()))
+    if place >= 0 && !constant.is_less(than: self.rows[place].constant) {
+        return self.rows[place].from
+    }
+    var least = constant
+    var all = NO_SIDES
+    var i = 0
+    while i < terms.len() {
+        let n = terms[i + 1]
+        let (bound, from) = self.bound(x: terms[i], sign: if n > 0 { 1 } else { -1 }, bounds)
+        // x + bound >= 0, or -x + bound >= 0.
+        let Some(more) = bound.times(n.abs()) else { return DOES_NOT }
+        if from < 0 {
+            return DOES_NOT
+        }
+        let Some(rest) = least.less(more) else { return DOES_NOT }
+        least = rest
+        all = all | from
+        i += 2
+    }
+    if least.is_negative() { DOES_NOT } else { all }
+}
+
+/// The least constant that makes `sign * x` and it 0 or more, and what that follows from.
+fn Rows.bound(self, x: Int, sign: Int, bounds: List<Limits>) -> (Number, Int) {
+    let place = self.find_one(x, sign)
+    let told = if place < 0 { (NOTHING, DOES_NOT) } else { (self.rows[place].constant, self.rows[place].from) }
+    let always = match bounds.get(x) {
+        None => None,
+        Some(range) if sign > 0 => match range.least { Some(least) => Some(least.minus()), None => None },
+        Some(range) => range.most,
+    }
+    match always {
+        Some(bound) if told.1 < 0 || !told.0.is_less(than: bound) => (bound, NO_SIDES),
+        _ => told,
+    }
+}
+
+/// The same for that `sum` is less than 0.
+pub fn Rows.deny(self, sum: Sum, bounds: List<Limits>) -> Int { self.tell(sum.below(), bounds) }

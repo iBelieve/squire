@@ -269,9 +269,6 @@ fn Known.is_fixed(self, ty: Ty, name: Str) -> Bool {
     info.is_class && !info.vars.contains(name) && self.changing_in(held) is None
 }
 
-/// Whether it is the object that the method it is in is called on.
-fn Expr.is_self(self) -> Bool { match self.kind { .Var(name) => name.means == "self", _ => false } }
-
 /// A class with a field that can change that values of `ty` are, or hold. A Map is a value,
 /// for all that the prelude has a class for it.
 fn Known.changing_in(self, ty: Ty) -> Option<Str> {

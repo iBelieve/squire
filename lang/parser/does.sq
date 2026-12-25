@@ -1146,7 +1146,7 @@ fn Walk.place_form(self, expr: Expr, args: List<Arg>) -> Things {
 /// The call `expr` of the built-in `name`, with `args`, of which `first` is the first.
 fn Walk.call_builtin(self, expr: Expr, name: Str, first: Option<Expr>, args: List<Things>, node: Int) -> Things {
     let on = args.first().unwrap_or(NOTHING)
-    let does = match builtin(name) { Some(known) => known.does(), None => Does.More }
+    let does = match builtin(name) { Some(known) => known.does(), None => Does.Waits }
     match (does, first) {
         (.Nothing, _) => {}
         (.Changes, Some(place)) => {

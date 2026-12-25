@@ -355,6 +355,11 @@ pub fn program(sources: &Sources, world: &[&str], tests: bool) -> Result<Encoded
 }
 
 impl Checker {
+    /// What the prover says of the program last checked.
+    pub fn prove(&self, consts: &wire::Consts, asked: &wire::Asked) -> wire::Findings {
+        self.0.prove(consts, asked)
+    }
+
     /// The WebAssembly module of the program last checked.
     pub fn module(&self, given: &wire::Given) -> Result<Vec<u8>, String> {
         self.0.module(given)

@@ -129,7 +129,7 @@ pub fn suite(source: &Source, wit_dir: &Path) -> Result<crate::testing::Suite, S
 
 /// The contracts of a component's file `source`, and which of them compiled
 /// code does not check.
-pub fn proofs(source: &Source, wit_dir: &Path) -> Result<crate::prove::Proofs, String> {
+pub fn proofs(source: &Source, wit_dir: &Path) -> Result<crate::front::wire::Findings, String> {
     let desc = descriptor(source, wit_dir)?.map_err(|e| source.locate(e))?;
     crate::testing::world_proofs(&desc)
 }

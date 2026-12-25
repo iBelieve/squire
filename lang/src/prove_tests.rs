@@ -2,9 +2,8 @@
 //! proves of made-up programs, whose contracts are often wrong, never fails
 //! in the interpreter, which checks every contract.
 
-use super::{Outcome, Shown, Which};
-use crate::ast::Pos;
 use crate::check::{Body, Checker};
+use crate::front::wire::{Findings, Outcome, OutcomeInPart, Shown};
 use crate::types::Ty;
 
 /// The checks of `source`, each as `squire prove` shows it, or its error.
@@ -14,12 +13,11 @@ fn try_checks(source: &str) -> Result<Vec<(String, Outcome)>, String> {
 }
 
 fn try_shown(source: &str) -> Result<Vec<Shown>, String> {
-    Ok(proofs(source)?.0)
+    Ok(proofs(source)?.contracts)
 }
 
 /// Each contract in `source`, and each check of an index or a number.
-#[allow(clippy::type_complexity)]
-fn proofs(source: &str) -> Result<(Vec<Shown>, Vec<(Pos, bool, bool)>), String> {
+fn proofs(source: &str) -> Result<Findings, String> {
     let (mut checker, prelude) = Checker::new();
     let program = checker
         .code(source, 1, None)
@@ -27,8 +25,11 @@ fn proofs(source: &str) -> Result<(Vec<Shown>, Vec<(Pos, bool, bool)>), String> 
         .block;
     let blocks = [prelude.block, program];
     crate::comptime::build(&mut checker, &[&blocks[0], &blocks[1]], None).map_err(|e| e.to_string())?;
-    let proofs = crate::compile::proofs(&checker, &blocks, &[], Which::All);
-    Ok((proofs.all().to_vec(), proofs.built_in().to_vec()))
+    crate::compile::prove(&checker, &[], true)
+}
+
+fn in_part(right: i64, all: i64) -> Outcome {
+    Outcome::InPart(OutcomeInPart { right, all })
 }
 
 /// Fail unless the checks of `source` are `proved` and `checked`.
@@ -42,7 +43,7 @@ fn finds(source: &str, proved: &[&str], checked: &[&str]) {
     assert_eq!(of(Outcome::Proved), proved, "proved, of\n{source}");
     let some = found
         .iter()
-        .filter(|(_, o)| matches!(o, Outcome::Checked | Outcome::InPart(..)));
+        .filter(|(_, o)| matches!(o, Outcome::Checked | Outcome::InPart(_)));
     let some: Vec<&str> = some.map(|(what, _)| what.as_str()).collect();
     assert_eq!(some, checked, "checked, of\n{source}");
 }
@@ -86,7 +87,7 @@ span.size";
 /// down: all their contracts are true, and the prover finds them all.
 #[test]
 fn programs_it_proves_whole() {
-    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/prove/proved");
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/proved");
     let mut count = 0;
     for entry in std::fs::read_dir(folder).expect("the programs") {
         let source = std::fs::read_to_string(entry.expect("a program").path()).expect("its text");
@@ -611,10 +612,10 @@ fn a_call_by_itself() {
     let shown =
         |source: &str| -> Vec<Outcome> { try_checks(source).unwrap().into_iter().map(|(_, o)| o).collect() };
     let f = "fn f(n: Int) -> Int requires n > 0 { n }\nfn go(n: Int) -> Int { f(3) + f(n) + f(5) }\nprint(go(4) + go(2))\n";
-    assert_eq!(shown(f), [Outcome::InPart(2, 3)]);
+    assert_eq!(shown(f), [in_part(2, 3)]);
     // The value may be called with any number.
     let value = format!("{f}print([1, 0].iter().map(f).to_list())");
-    assert_eq!(shown(&value), [Outcome::InPart(2, 4)]);
+    assert_eq!(shown(&value), [in_part(2, 4)]);
     fails(&value, "f requires n > 0");
     // Another function of the same name, and a call that is right for only
     // one of two.
@@ -1237,10 +1238,12 @@ fn a_queue() {
 #[track_caller]
 fn built_in(source: &str) -> [(usize, usize); 2] {
     crate::compile::tests::agree(source);
-    let (_, all) = proofs(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+    let all = proofs(source)
+        .unwrap_or_else(|e| panic!("{e}\n{source}"))
+        .built_in;
     [true, false].map(|index| {
-        let of = all.iter().filter(|(_, is, _)| *is == index);
-        (of.clone().filter(|(.., right)| *right).count(), of.count())
+        let of = all.iter().filter(|one| one.is_index == index);
+        (of.clone().filter(|one| one.is_proved).count(), of.count())
     })
 }
 
@@ -1412,9 +1415,9 @@ fn a_list_that_is_lent_shrinks() {
         let source = format!("{before}{code}");
         let (_, error) = crate::compile::tests::agree(&source);
         let error = error.unwrap_or_else(|| panic!("it does not fail:\n{source}"));
-        let Ok((shown, _)) = proofs(&source) else { continue };
+        let Ok(found) = proofs(&source) else { continue };
         if error.contains("requires") {
-            assert_eq!(shown[0].outcome, Outcome::Checked, "{source}");
+            assert_eq!(found.contracts[0].outcome, Outcome::Checked, "{source}");
         }
     }
     // One of its own does not change.
@@ -2136,7 +2139,7 @@ fn nothing_proved_fails() {
                     let (_, outcome) = known.unwrap_or_else(|| panic!("no {what} for {error}\n{source}"));
                     match outcome {
                         // The compiled program checks this call too.
-                        Outcome::InPart(..) => drop(crate::compile::tests::agree(&source)),
+                        Outcome::InPart(_) => drop(crate::compile::tests::agree(&source)),
                         _ => assert_eq!(*outcome, Outcome::Checked, "seed {seed}: {error}\n{source}"),
                     }
                 }
