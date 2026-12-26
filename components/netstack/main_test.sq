@@ -1,5 +1,6 @@
 // Tests of main.sq.
-use @/dhcp/{DISCOVER, GIVEN, OFFER, said}
+use @/dhcp/{DISCOVER, GIVEN, OFFER}
+use @/dhcp_test/said
 use @/wire/{Datagram as Asked, Packet, framed}
 use @/stack_test/stack as stack_of
 

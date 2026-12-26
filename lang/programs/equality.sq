@@ -83,3 +83,28 @@ fn place(nodes: List<Name>, wanted: Name) -> Option<Int> {
 }
 print("place", place([a, b, c], b), place([a], b), [a, b].iter().filter(fn(x) { x !== b }).count())
 print("levels", (a === a) == true, a !== b && b === b, !(a === b))
+
+// A NaN is not equal to itself, nor is a value that it is a part of. A list is, as an object.
+record Reading { at: Int, value: Float }
+enum Found { Nothing, One(Reading), Sized { size: Float } }
+const nan = 0.0 / 0.0
+const reading = Reading { at: 1, value: nan }
+const readings = [reading]
+const sized = Found.Sized { size: nan }
+const both = (1, reading)
+print("nan", reading == reading, readings == readings, readings == [reading], Found.One(reading) == Found.One(reading), sized == sized, both == both, Found.Nothing == Found.Nothing)
+const good = Reading { at: 1, value: 2.0 }
+print("good", good == good, (1, good) == (1, good))
+
+// Every NaN sorts last, whatever its sign.
+print("sorted", [2.0, nan, -1.0, -nan, 0.0, -0.0].sort().iter().map(fn(x) { if x == x { "{x}" } else { "none" } }).to_list())
+
+// Objects in a long chain are compared one after another.
+class Link { value: Int, next: Option<Link> }
+impl Eq for Link { fn eq(self, other: Link) -> Bool { self.value == other.value && self.next == other.next } }
+fn linked(n: Int, last: Int) -> Link {
+    var at = Link { value: last, next: None }
+    for i in 0..n { at = Link { value: i, next: Some(at) } }
+    at
+}
+print("links", linked(n: 1000, last: 1) == linked(n: 1000, last: 1), linked(n: 1000, last: 1) != linked(n: 1000, last: 2))

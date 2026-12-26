@@ -84,7 +84,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Letters, digits, spaces and words of all of Unicode, `\p{..}`, and `(?i)` for letters that are not ASCII.
 - Classes in classes, with `&&`, `--` and `~~`, and the flags `x` and `U`.
 - Find all matches in time that grows with the text only. A pattern such as `.*[^A-Z]|[A-Z]` can look through the rest of the text again for each match, as in Rust's crate.
-- Allow more than 50 groups in each other, once the interpreter allows deeper calls.
+- Allow more than 50 groups in each other.
 
 ## Language
 
@@ -141,9 +141,11 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let `break` and `continue` inside a `comptime for` mean the code for one field (`continue` skips to the next field). Each field gets its own copy of the code, with no loop around it, so they are errors now unless a loop inside the `comptime for` holds them.
 - At the REPL's prompt, call a copy that can suspend of a function from an earlier input: its calls were checked as the function's, which had no code then, so it is an error now (define the function again in that input).
 - Let a comptime parameter be a list or a record, and take its value from what a `const` that calls a function was built to (the checker works out literals, consts of them, and operators on those, as it checks).
+- Do without more objects in compiled code (lang/parser/unboxing.sq): records that a function gives, what a function is given, and an Option in a tuple that is only read. Now it is those that a function only reads, and the Options, Results, other small enums and tuples that functions give.
 - Hold lists of records or tuples in locals, and lists in functions that can suspend (lang/parser/split.sq): only numbers and Bools in functions that cannot are now.
 - Say which copy an error is in by the call that made it, too: an error in one ends with `(in show for Point)`, at the line of the function's code.
 - Fold a call of a pure function whose arguments are all constant, such as `entry(5)` or `bytes("abc")`, into its value as the program is built, within a small step budget and only for a small result; one that fails stays a call. Measure what it saves first: for now a `const` is the way to have it.
+- Make a library's `pub` item an error (`unused-code`) if nothing uses it and `lib.sq` does not pass it on: no other package can name it. Each `pub` item of a library counts as used now, whatever file it is in.
 - Count the `unwrap_or` calls that fall back to 0, `""` or empty bytes again in a few weeks. If new ones hide mistakes, have `squire check` ask for a comment that says why the default is right.
 - Make the message of `ok_or` and `expect` late in more cases. The compiler does it when the message holds only names, fields and lengths, and the value is no resource. One with other calls in it, such as `{b.hex()}`, is made each time. A `lazy` parameter, like Swift's `@autoclosure`, would cover all.
 - Give Bytes `insert`. Only lists have it.
@@ -192,7 +194,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Check whether a generic function can take a resource only once one is given to it. Each is checked again for that now, which is a sixth of the time the checker takes.
 - Let a type keep fields to its own file. Every field is for all to use now, so `squire api` shows a class's inner state too.
 - Make reading and writing a list's items cheaper. Each time, Wasmtime works out how big the whole array is, with three checks for overflow. That needs a patch in our fork.
-- Let the interpreter pass Streams between components. Only compiled ones can.
 - Let a Stream between components hold any type, not only bytes, and end with any error, not only a Str or none. Records and resources need a patch to Wasmtime.
 - Drop what a global held as soon as it gets a new value. Now a resource waits for the call that replaced it to end, so a call that never ends keeps them all. A field's old value drops at once. The REPL has to keep it until its input is done, to put it back if that fails.
 - Wait with giving a resource away to another component until nothing uses it. When one task passes on a handle that another uses in a call, or that a call still uses which `within` or `first_of` stopped waiting for, the component model ends the program.

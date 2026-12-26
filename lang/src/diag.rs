@@ -246,7 +246,8 @@ pub struct Checked {
     pub todos: Vec<Diagnostic>,
     /// The contracts that are never true somewhere, if asked for.
     pub mistakes: Vec<Diagnostic>,
-    /// What other components call, unless nothing says what is only there for its tests.
+    /// What other components call, unless nothing says what it has to use: a program of one
+    /// file can have more, as code at the prompt does.
     pub called: Option<Vec<String>>,
     /// What checked it, which knows its types.
     pub checker: Checker,
@@ -267,8 +268,8 @@ impl Checked {
         self.with_tests = Some(tests.checker);
     }
 
-    /// Every error in it: its `todo()`s, its [`mistakes`](Self::mistakes), what only its
-    /// tests use, and its repeats, in line order.
+    /// Every error in it: its `todo()`s, its [`mistakes`](Self::mistakes), what it does
+    /// not use, and its repeats, in line order.
     pub fn diagnostics(&self) -> Vec<Diagnostic> {
         let mut found: Vec<Diagnostic> = self.todos.iter().chain(&self.mistakes).cloned().collect();
         found.extend(self.problems(true));
@@ -276,8 +277,8 @@ impl Checked {
         found
     }
 
-    /// What only its tests use.
-    pub fn only_tested(&self) -> Vec<Diagnostic> {
+    /// What it does not use, or only its tests do.
+    pub fn unused(&self) -> Vec<Diagnostic> {
         self.problems(false)
     }
 

@@ -26,18 +26,19 @@ fn session() -> Session {
     session.fork()
 }
 
-let NO_CONSTS = Consts { numbers: [u32(0)], texts: [], bytes: [] }
-
 /// What compiling `lines` gives after what `from` knows, with nothing that was proved.
-fn compiled(from: Session, lines: List<Str>, making: Making) -> Str { made(from, lines, making, NO_CONSTS, all_proved: false) }
+fn compiled(from: Session, lines: List<Str>, making: Making) -> Str { made(from, lines, making, is_built: true, all_proved: false) }
 
-/// Compiles `lines` as `making` says, with the values of their consts, and says what is wrong
-/// if anything is. If `all_proved`, no check in them can fail.
-fn made(from: Session, lines: List<Str>, making: Making, consts: Consts, all_proved: Bool) -> Str {
+/// Compiles `lines` as `making` says, with the values of their consts if it `is_built`, and says
+/// what is wrong if anything is. If `all_proved`, no check in them can fail.
+fn made(from: Session, lines: List<Str>, making: Making, is_built: Bool, all_proved: Bool) -> Str {
     let session = from.fork()
     let before = session.kept.notes
     if let Err(refused) = session.code(lines.join("\n"), line: u32(1), waits: None) {
         return refused.problems.iter().map(fn(one) { "{one.at.line}:{one.at.col}: {one.message}" }).to_list().join("; ")
+    }
+    if is_built && !(session.build([], false) is Ok(_)) {
+        return "its consts have no values"
     }
     let every = (before..session.kept.notes).iter().map(u32).to_list()
     let proofs = if all_proved {
@@ -45,7 +46,7 @@ fn made(from: Session, lines: List<Str>, making: Making, consts: Consts, all_pro
     } else {
         NOTHING_PROVED
     }
-    match session.program_module(Given { runtime: small_runtime(), consts, proofs, making }) {
+    match session.program_module(Given { runtime: small_runtime(), proofs, making }) {
         Ok(module) => if module.slice(start: 0, end: 4) == bytes("\0asm") { "compiled" } else { "no module" },
         Err(message) => message,
     }
@@ -774,9 +775,9 @@ test "what was proved needs no checks" {
         "t.add(2)",
         r#"print(t.n, sure([1], bytes("a"), 0, 1, 1))"#,
     ]
-    assert_eq(made(session(), lines, .Program, NO_CONSTS, all_proved: true), "compiled")
+    assert_eq(made(session(), lines, .Program, is_built: true, all_proved: true), "compiled")
     let more = [r"fn other() {}", "other()"]
-    assert_eq(made(session(), more, .Program, NO_CONSTS, all_proved: true), "the prover did not expect a call of other")
+    assert_eq(made(session(), more, .Program, is_built: true, all_proved: true), "the prover did not expect a call of other")
 }
 
 test "calls that are right need no check, though others of the function do" {
@@ -802,7 +803,7 @@ test "calls that are right need no check, though others of the function do" {
             for n in notes { right.push((n, name)) }
         }
         let proofs = Proofs { right: list(right), indexes: if is_inside { notes } else { [] }, ..NOTHING_PROVED }
-        session.program_module(Given { runtime: small_runtime(), consts: NO_CONSTS, proofs, making: .Program }).map(fn(module) { module.len() })
+        session.program_module(Given { runtime: small_runtime(), proofs, making: .Program }).map(fn(module) { module.len() })
     }
     let checked = size([], false)?
     for name in ["half", "longer", "up_to"] {
@@ -830,29 +831,8 @@ test "the values of consts go in the program's data" {
         r"const shapes = [Shape.Dot, .Circle(1.5), .Slab { wide: 1, tall: 2 }]",
         "print(nothing, yes, n, f, c, s, b, ints, none, names, pair, point, shapes)",
     ]
-    // How many there are, and for each its name, then its kind and what that holds.
-    let consts = Consts {
-        numbers: [
-            13,
-            9, 0,
-            10, 1, 1,
-            11, 2, 5, 0,
-            12, 3, 0, 1073217536,
-            13, 4, 99,
-            0, 5, 0,
-            14, 6, 0,
-            15, 7, 2, 2, 1, 0, 2, 2, 0,
-            16, 7, 0,
-            17, 7, 1, 5, 1,
-            18, 8, 2, 2, 1, 0, 5, 1,
-            19, 9, 2, 2, 2, 1, 0, 3, 5, 1,
-            20, 7, 3, 10, 4, 0, 10, 5, 1, 3, 0, 1073217536, 10, 6, 1, 9, 2, 7, 2, 1, 0, 8, 2, 2, 0,
-        ],
-        texts: "s a x name Dot Circle Slab wide tall nothing yes n f c b ints none names pair point shapes".split(" "),
-        bytes: [bytes("b")],
-    }
-    assert_eq(made(session(), lines, .Program, consts, all_proved: false), "compiled")
-    assert_eq(made(session(), lines, .Program, NO_CONSTS, all_proved: false), "nothing has no value from the build")
+    assert_eq(made(session(), lines, .Program, is_built: true, all_proved: false), "compiled")
+    assert_eq(made(session(), lines, .Program, is_built: false, all_proved: false), "nothing has no value from the build")
 }
 
 /// The code made for the imports of a world with each kind of type, function and stream.

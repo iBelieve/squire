@@ -69,6 +69,21 @@ fn fails(source: &str, what: &str) {
     assert!(!found.iter().any(proved), "{what} is proved, of\n{source}");
 }
 
+/// A name for nothing is of any type.
+#[test]
+fn nothing_is_kept_by_the_name_for_nothing() {
+    let source = "fn many(n: Int) -> List<Int> { [n] }
+fn maybe(n: Int) -> Option<Int> { if n > 3 { Some(n) } else { None } }
+fn both(n: Int) {
+    let _ = many(n)
+    if n > 2 {
+        let _ = maybe(n)
+    }
+}
+both(3)";
+    finds(source, &[], &[]);
+}
+
 #[test]
 fn where_a_check_is() {
     let source = "fn twice(n: Int) -> Int {
@@ -2117,7 +2132,7 @@ fn nothing_proved_fails() {
                 all += found.len();
             }
             round += 1;
-            let (_, error) = crate::compile::tests::interpret_deep(&source);
+            let (_, error) = crate::compile::tests::interpret(&source);
             let Some(error) = error else {
                 crate::compile::tests::agree(&source);
                 break;

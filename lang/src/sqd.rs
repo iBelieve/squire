@@ -70,15 +70,10 @@ mod tests {
             }}",
             quoted.join(", ")
         );
-        // Built without optimizing, the interpreter needs a big stack.
-        let read = move || {
-            let suite = Suite::of_program(&Source::from(source)).unwrap();
-            let ran = suite.interpret(0);
-            assert_eq!(ran.failure, None);
-            ran.printed
-        };
-        let thread = std::thread::Builder::new().stack_size(256 << 20);
-        thread.spawn(read).unwrap().join().unwrap()
+        let suite = Suite::of_program(&Source::from(source)).unwrap();
+        let ran = suite.interpret(0);
+        assert_eq!(ran.failure, None);
+        ran.printed
     }
 
     fn shown(value: &Value, ty: &str) -> String {

@@ -1,0 +1,31 @@
+while true { }
+> stops: stopped after 5000 steps: is there an endless loop?
+---
+fn spin() -> Int { 1 }
+var n = 0
+while n >= 0 { n = spin() }
+> stops: stopped after 5000 steps: is there an endless loop?
+---
+var n = 0
+while true { if n == 0 { continue }; n += 1 }
+> stops: stopped after 5000 steps: is there an endless loop?
+---
+let all = bytes(10_000)
+for _ in 0..50 { var some = bytes(all); some.push(u8(1)); assert(some.len() > 0, "") }
+> stops: stopped after 5000 steps: is there an endless loop?
+---
+let all = bytes(10_000)
+for _ in 0..50 { var some = bytes(all); some.set_be(0, u16(1)); assert(some.len() > 0, "") }
+> stops: stopped after 5000 steps: is there an endless loop?
+---
+let all = bytes(10_000)
+for _ in 0..50 { var some = bytes(all); some.set_bytes(0, bytes(1)); let _ = some.pop(); assert(some.len() > 0, "") }
+> stops: stopped after 5000 steps: is there an endless loop?
+---
+let xs = list(0..4000)
+print(list(xs).len(), list(0..4000).len())
+> stops: list: stopped after 5000 steps: is there an endless loop?
+---
+let text = ["a,"].repeat(1500).join("")
+print(list(bytes(text)).len(), text.split(",").len(), list(text).len())
+> stops: list: stopped after 5000 steps: is there an endless loop?

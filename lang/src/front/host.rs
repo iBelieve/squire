@@ -118,7 +118,6 @@ const FILES: &[(&str, &str)] = &[
     ("names.sq", include_str!("../../parser/names.sq")),
     ("notes.sq", include_str!("../../parser/notes.sq")),
     ("numbers.sq", include_str!("../../parser/numbers.sq")),
-    ("only_tests.sq", include_str!("../../parser/only_tests.sq")),
     ("ops.sq", include_str!("../../parser/ops.sq")),
     ("own.sq", include_str!("../../parser/own.sq")),
     ("own_code.sq", include_str!("../../parser/own_code.sq")),
@@ -135,6 +134,35 @@ const FILES: &[(&str, &str)] = &[
     ("records.sq", include_str!("../../parser/records.sq")),
     ("refined.sq", include_str!("../../parser/refined.sq")),
     ("rules.sq", include_str!("../../parser/rules.sq")),
+    ("run_builtins.sq", include_str!("../../parser/run_builtins.sq")),
+    ("run_code.sq", include_str!("../../parser/run_code.sq")),
+    ("run_compare.sq", include_str!("../../parser/run_compare.sq")),
+    ("run_data.sq", include_str!("../../parser/run_data.sq")),
+    ("run_hoist.sq", include_str!("../../parser/run_hoist.sq")),
+    ("run_ints.sq", include_str!("../../parser/run_ints.sq")),
+    ("run_limits.sq", include_str!("../../parser/run_limits.sq")),
+    ("run_machine.sq", include_str!("../../parser/run_machine.sq")),
+    ("run_owners.sq", include_str!("../../parser/run_owners.sq")),
+    ("run_plan.sq", include_str!("../../parser/run_plan.sq")),
+    (
+        "run_plan_calls.sq",
+        include_str!("../../parser/run_plan_calls.sq"),
+    ),
+    ("run_plan_flow.sq", include_str!("../../parser/run_plan_flow.sq")),
+    (
+        "run_plan_patterns.sq",
+        include_str!("../../parser/run_plan_patterns.sq"),
+    ),
+    (
+        "run_plan_values.sq",
+        include_str!("../../parser/run_plan_values.sq"),
+    ),
+    ("run_session.sq", include_str!("../../parser/run_session.sq")),
+    ("run_state.sq", include_str!("../../parser/run_state.sq")),
+    ("run_stops.sq", include_str!("../../parser/run_stops.sq")),
+    ("run_tasks.sq", include_str!("../../parser/run_tasks.sq")),
+    ("run_text.sq", include_str!("../../parser/run_text.sq")),
+    ("run_value.sq", include_str!("../../parser/run_value.sq")),
     ("scope.sq", include_str!("../../parser/scope.sq")),
     ("secret_code.sq", include_str!("../../parser/secret_code.sq")),
     ("secrets.sq", include_str!("../../parser/secrets.sq")),
@@ -145,6 +173,7 @@ const FILES: &[(&str, &str)] = &[
     ("stale.sq", include_str!("../../parser/stale.sq")),
     ("start.sq", include_str!("../../parser/start.sq")),
     ("started.sq", include_str!("../../parser/started.sq")),
+    ("stays.sq", include_str!("../../parser/stays.sq")),
     ("steps.sq", include_str!("../../parser/steps.sq")),
     ("stmts.sq", include_str!("../../parser/stmts.sq")),
     ("streams.sq", include_str!("../../parser/streams.sq")),
@@ -153,15 +182,19 @@ const FILES: &[(&str, &str)] = &[
     ("things.sq", include_str!("../../parser/things.sq")),
     ("tree.sq", include_str!("../../parser/tree.sq")),
     ("types.sq", include_str!("../../parser/types.sq")),
+    ("unboxing.sq", include_str!("../../parser/unboxing.sq")),
     ("unknowns.sq", include_str!("../../parser/unknowns.sq")),
+    ("unused.sq", include_str!("../../parser/unused.sq")),
     ("values.sq", include_str!("../../parser/values.sq")),
     ("vars_given.sq", include_str!("../../parser/vars_given.sq")),
     ("walk.sq", include_str!("../../parser/walk.sq")),
+    ("whole.sq", include_str!("../../parser/whole.sq")),
     ("wire.sq", include_str!("../../parser/wire.sq")),
     ("wire_checked.sq", include_str!("../../parser/wire_checked.sq")),
     ("world_code.sq", include_str!("../../parser/world_code.sq")),
     ("written.sq", include_str!("../../parser/written.sq")),
 ];
+
 /// How large the heap of the parser and the checker starts, in bytes. One that starts small is
 /// collected many times as it grows, which took a fifth of the time to check a package. Memory
 /// that is never used costs nothing: half of it is in use at a time, and most programs need less.
@@ -312,11 +345,10 @@ pub fn component_for_browsers() -> Result<Vec<u8>, String> {
     compiled_with(None, true)
 }
 
-/// `lang/parser` compiled, by this compiler with [`component`] as its parser:
-/// the same bytes, if the two read it the same.
+/// `lang/parser` compiled, by this compiler with `by` as its parser.
 #[cfg(test)]
-fn rebuilt() -> Result<Vec<u8>, String> {
-    compiled_with(Some(load(&component()?)), false)
+fn rebuilt(by: &[u8]) -> Result<Vec<u8>, String> {
+    compiled_with(Some(load(by)), false)
 }
 
 fn compiled_with(parser: Option<Component>, plain: bool) -> Result<Vec<u8>, String> {
@@ -486,6 +518,54 @@ impl Checker {
         self.run(|checker, store, this| checker.call_type_of(store, this, source))
             .map_err(problem)
     }
+
+    pub fn run_input(&self, is_long: bool) -> (Vec<String>, bool) {
+        self.run(|checker, store, this| checker.call_run(store, this, is_long))
+    }
+
+    pub fn reset(&self) -> Vec<String> {
+        self.run(|checker, store, this| checker.call_reset(store, this))
+    }
+
+    pub fn shown(&self, name: &str) -> Option<String> {
+        self.run(|checker, store, this| checker.call_shown(store, this, name))
+    }
+
+    pub fn build(&self, files: &[wire::Embedded], notes_ways: bool) -> Result<(), wire::Unbuilt> {
+        self.run(|checker, store, this| checker.call_build(store, this, files, notes_ways))
+    }
+
+    pub fn value(&self, name: &str) -> Option<wire::Values> {
+        self.run(|checker, store, this| checker.call_value(store, this, name))
+    }
+
+    pub fn whole(&self, most_steps: i64) -> wire::Ran {
+        self.run(|checker, store, this| checker.call_whole(store, this, most_steps))
+    }
+
+    pub fn test(&self, place: u32, imports: &[String]) -> wire::Ran {
+        self.run(|checker, store, this| checker.call_test(store, this, place, imports))
+    }
+
+    pub fn went(&self) -> wire::Went {
+        self.run(|checker, store, this| checker.call_went(store, this))
+    }
+
+    pub fn get_ready(&self, imports: &[String], most_steps: i64) -> Result<(), String> {
+        self.run(|checker, store, this| checker.call_get_ready(store, this, imports, most_steps))
+    }
+
+    pub fn call(&self, name: &str, args: &wire::Values) -> wire::Called {
+        self.run(|checker, store, this| checker.call_call(store, this, name, args))
+    }
+
+    pub fn last(&self, is_before: bool) -> String {
+        self.run(|checker, store, this| checker.call_last(store, this, is_before))
+    }
+
+    pub fn are_equal(&self) -> bool {
+        self.run(|checker, store, this| checker.call_are_equal(store, this))
+    }
 }
 
 impl Drop for Checker {
@@ -563,12 +643,13 @@ pub fn explain(code: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// The parser, compiled with the seed as the compiler's parser and then
-    /// with the parser that made, is the same: nothing in it is left from the
-    /// seed.
+    /// The parser compiles itself to what it is: nothing in it is left from
+    /// the seed. The first that is compiled with this source, which the seed
+    /// does, may have other code, if the source changes what code is made.
     #[test]
     fn the_parser_compiles_itself() {
-        assert!(component().expect("it compiles") == rebuilt().expect("it compiles"));
+        let own = rebuilt(&component().expect("it compiles")).expect("it compiles");
+        assert!(rebuilt(&own).expect("it compiles") == own);
     }
 
     /// Code too long for its heap is an error, not a crash.
@@ -601,7 +682,10 @@ mod tests {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/parser");
         let mut found: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .map(|entry| entry.unwrap())
+            // The folders hold what the tests read.
+            .filter(|entry| entry.file_type().unwrap().is_file())
+            .map(|entry| entry.file_name().into_string().unwrap())
             .filter(|name| !name.starts_with("seed.") && !name.ends_with("_test.sq"))
             .collect();
         found.sort();

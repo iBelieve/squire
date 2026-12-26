@@ -20,7 +20,7 @@ fn wrong(code: Str, called: List<Str> = []) -> List<Str> {
         "fn pause_for(n: Int) -> Option<Int> {{ await yield_now(); Some(n) }}",
     ]
     let program = begun().checked(sources([("", "{start.join("; ")}\n{code}")])).program()
-    program.problems(Some(called), repeated: false).iter().map(fn(one) { "{one.at.line}: {one.message}" }).to_list()
+    program.problems(Some(called), repeated: false).iter().filter(fn(one) { one.message.contains("may have changed") }).map(fn(one) { "{one.at.line}: {one.message}" }).to_list()
 }
 
 /// Whether each of these relies on an old look at the place beside it, if any.

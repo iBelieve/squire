@@ -1,0 +1,116 @@
+print(7 / 2, -7 / 2, 7 % 3, -7 % 3, -7 % -1, 2 * 3 - 1, 6 & 3, 6 | 3, 6 ^ 3, !6, 1 << 62, -8 >> 1)
+> 3 -3 1 -1 0 5 2 7 5 -7 4611686018427387904 -4
+---
+print(1 < 2, 1 <= 1, 2 > 3, 2 >= 3, 1 == 2, 1 != 2, !true, true == false, 'a' < 'b', "a" < "b", "a" + "b", [1] + [2])
+> true true false false false true false false true true ab [1, 2]
+---
+let n = 9223372036854775807; print(n); print(n + 1)
+> 9223372036854775807
+> stops: Int overflow in +
+---
+let n = -9223372036854775807 - 1; print(n % -1); print(n / -1)
+> 0
+> stops: Int overflow in /
+---
+let n = -9223372036854775807 - 1; print(n - 1)
+> stops: Int overflow in -
+---
+let n = -9223372036854775807 - 1; print(-n)
+> stops: Int overflow
+---
+let n = -9223372036854775807 - 1; print(n * -1)
+> stops: Int overflow in *
+---
+let n = 4294967296; print(n * 2147483647, n * -2147483648); print(n * n)
+> 9223372032559808512 -9223372036854775808
+> stops: Int overflow in *
+---
+let n = 0; print(1 / n)
+> stops: division by zero
+---
+let n = 0; print(1 % n)
+> stops: division by zero
+---
+let n = 64; print(1 << n)
+> stops: cannot shift an Int by 64: it has 64 bits
+---
+let n = -1; print(1 >> n)
+> stops: cannot shift an Int by -1: it has 64 bits
+---
+var n = 5; n += 2; n -= 1; n *= 3; n /= 2; print(n)
+> 9
+---
+let n = u8(200); print(n + 55, n - 200, n / 7, n % 7, n >> 3, n & 15, n | 7, n ^ 255, !n, n * 1); print(n + 56)
+> 255 0 28 4 25 8 207 55 55 200
+> stops: U8 overflow in +
+---
+let n = u8(16); print(n * 15, -s8(5), !s8(5), s8(100) - 100); print(n * 16)
+> 240 -5 -6 0
+> stops: U8 overflow in *
+---
+let n = s8(-128); print(n / 1, n % -1); print(n / -1)
+> -128 0
+> stops: S8 overflow in /
+---
+let n = s8(-128); print(-n)
+> stops: S8 overflow in -
+---
+let n = u8(3); print(n << 6); print(n << 8)
+> 192
+> stops: cannot shift a U8 by 8: it has 8 bits
+---
+let n = s32(65536); print(n * 32767); print(n * n)
+> 2147418112
+> stops: S32 overflow in *
+---
+let n = u32(65536); print(n * 65535, n < 5, n > 5); print(n * n)
+> 4294901760 false true
+> stops: U32 overflow in *
+---
+let n = u32(0); print(n - 1)
+> stops: U32 overflow in -
+---
+let n = u32(0); print(u32(1) / n)
+> stops: division by zero
+---
+let n = u32(0); print(u32(1) % n)
+> stops: division by zero
+---
+print(u16(300).signed(), u16(65535).signed(), s16(-1).unsigned(), (-1).unsigned(), u16(300).low_u8(), (-1).low_u32(), (65537).low_u16(), u8(5).hex(), (255).hex())
+> 300 -1 65535 18446744073709551615 44 4294967295 1 05 ff
+---
+print(u8(250).wrapping_add(10), u8(5).wrapping_sub(10), u8(100).wrapping_mul(3), (9223372036854775807).wrapping_add(1), u64(0).wrapping_sub(1), s8(127).wrapping_add(1))
+> 4 251 44 -9223372036854775808 18446744073709551615 -128
+---
+print((-4).abs(), min(3, 4), max(3, 4), min(2.5, 1.5), max("a", "b"), (-2.5).abs())
+> 4 3 4 1.5 b 2.5
+---
+let n = -9223372036854775807 - 1; print(n.abs())
+> stops: abs: Int overflow
+---
+let n = u64(18446744073709551615); print(n, n / 10, n % 10, n >> 60, n > 1, n < 1, n >= n, n <= 1, n == n, n != n, n - 1); print(n + 1)
+> 18446744073709551615 1844674407370955161 5 15 true false true false true false 18446744073709551614
+> stops: U64 overflow in +
+---
+let n = u64(4294967296); print(n * 4294967295, n * 0); print(n * n)
+> 18446744069414584320 0
+> stops: U64 overflow in *
+---
+let n = u64(0); print(n - 1)
+> stops: U64 overflow in -
+---
+let n = u64(0); print(u64(5) / n)
+> stops: division by zero
+---
+let n = u64(0); print(u64(5) % n)
+> stops: division by zero
+---
+let n = u64(1); print(n << 63, !n, n | 6, n & 1, n ^ 3); print(n << 64)
+> 9223372036854775808 18446744073709551614 7 1 2
+> stops: cannot shift a U64 by 64: it has 64 bits
+---
+print(1.5 + 2.0, 1.5 - 2.0, 1.5 * 2.0, 1.0 / 4.0, 7.5 % 2.0, -1.5, 1.0 / 0.0, (2.0).sqrt())
+> 3.5 -0.5 3.0 0.25 1.5 -1.5 inf 1.4142135623730951
+---
+print(1.5 < 2.0, 1.5 <= 1.5, 1.5 > 2.0, 1.5 >= 2.0, 1.5 == 1.5, 1.5 != 1.5, 0.0 / 0.0 == 0.0 / 0.0)
+> true true false false true false false
