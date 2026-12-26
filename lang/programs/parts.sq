@@ -42,6 +42,10 @@ print("{longest([])} {longest(["a", "abc", "de"])}")
 // A function as a value gives them whole.
 let halves = [half, fn(n) { Some(n + 1) }]
 print("{halves.iter().map(fn(f) { f(6) }).to_list()} {[1, 2].iter().map(half).to_list()}")
+// So do those that give a tuple whose parts are not kept in their order.
+fn mixed(n: Int) -> (Bool, Int, U8, U32) { (n > 1, n, u8(n), u32(n + 1)) }
+let mixes = [mixed, fn(n) { (false, n, u8(9), u32(8)) }]
+print(mixes.iter().map(fn(f) { f(2) }).to_list())
 record Step { at: Int, by: Float, name: Str, seen: Option<Int>, small: U8, on: Bool }
 fn steps(n: Int) -> Str {
     var step = Step { at: 0, by: 0.5, name: "start", seen: None, small: u8(250), on: false }
