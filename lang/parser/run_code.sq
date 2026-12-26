@@ -213,6 +213,8 @@ pub enum Flow {
     IsIn { of: Int, low: Int, high: Int, misfit: Place },
     /// A method of a trait: that of the type of the first argument.
     CallTrait { method: Str, first: Int, count: Int, to: Int },
+    /// Whether two values are equal, of a type that an `impl Eq` may be for.
+    Equal { a: Int, b: Int, to: Int },
     /// Start a task that calls the function.
     Start { f: Int, first: Int, count: Int, to: Int },
     /// What needs the tasks, or runs other code.

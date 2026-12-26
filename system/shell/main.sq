@@ -68,7 +68,7 @@ const HELP = [
     "  spawn FILE [ARGS] the same, without waiting",
     "  stop NAME         stop an instance that was started here",
     "What you start gets the console, the clock and entropy, if it wants them.",
-    "Over SSH, Ctrl-C stops what you run.",
+    "Ctrl-C stops what you run.",
     r"Ctrl-\ makes the serial driver trap, to see it restarted.",
 ]
 
@@ -185,7 +185,9 @@ fn Shell.has_program(self) -> Bool {
 }
 
 fn Shell.shown(self, out: StrBuilder) -> Shown {
-    Shown { text: out.to_str(), doing: self.doing(), has_failed: self.has_failed }
+    let doing = self.doing()
+    let unread = if doing == .Over { bytes(self.ahead) } else { bytes(0) }
+    Shown { text: out.to_str(), doing, has_failed: self.has_failed, unread }
 }
 
 // Go to the user's zone, and say hello.

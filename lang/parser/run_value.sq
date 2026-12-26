@@ -37,8 +37,9 @@ pub enum Value {
     Record(Fields),
     /// A class's object, or a resource.
     Object(Object),
-    /// An enum's case, and what it holds.
-    Case { kind: Kind, holds: Holds },
+    /// An enum's case, what it holds, and whether that has a resource or a loan in it: `case_with`
+    /// makes one.
+    Case { kind: Kind, holds: Holds, owns: Bool, has_loan: Bool },
     Fn(Closure),
     /// A resource, or a list of them, that something else owns: this is one use of it.
     Loan(Loan),
@@ -107,12 +108,25 @@ pub let SOME = Kind { name: "Option.Some", place: 1 }
 pub let OK = Kind { name: "Result.Ok", place: 0 }
 pub let ERR = Kind { name: "Result.Err", place: 1 }
 
-pub fn some(value: Value) -> Value { .Case { kind: SOME, holds: .One(value) } }
+/// A case that holds this. Whether it has resources and loans is found once: cases can be in
+/// each other as a chain, too long to go through each time.
+pub fn case_with(kind: Kind, holds: Holds) -> Value {
+    match holds {
+        .Nothing => .Case { kind, holds, owns: false, has_loan: false },
+        .One(value) => .Case { kind, holds, owns: value.owns() || value.may_get_resource(), has_loan: value.has_loan() },
+        .Fields(fields) => .Case { kind, holds, owns: fields.owns, has_loan: fields.has_loan() },
+    }
+}
 
-pub fn none() -> Value { .Case { kind: NONE, holds: .Nothing } }
+/// Whether it is a list that code which does not know its type may put a resource in.
+fn Value.may_get_resource(self) -> Bool { match self { .List(listed) => listed.is_open, _ => false } }
+
+pub fn some(value: Value) -> Value { case_with(SOME, .One(value)) }
+
+pub fn none() -> Value { case_with(NONE, .Nothing) }
 
 /// An Ok with nothing in it.
-pub fn ok_value() -> Value { .Case { kind: OK, holds: .One(.Nil) } }
+pub fn ok_value() -> Value { case_with(OK, .One(.Nil)) }
 
 /// An Int.
 pub fn int_value(n: Int) -> Value { .Integer { width: .S64, n } }
@@ -224,21 +238,18 @@ pub fn Value.owns(self) -> Bool {
         .Object(object) => object.shape.is_resource,
         .List(listed) => listed.has_resource(),
         .Record(fields) | .Tuple(fields) => fields.owns,
-        .Case { holds, .. } => holds.owns(),
+        .Case { owns, .. } => owns,
         .Loan(_) => true,
         _ => false,
     }
 }
-
-fn Holds.owns(self) -> Bool { match self { .Nothing => false, .One(value) => value.owns(), .Fields(fields) => fields.owns } }
 
 /// Whether it is or holds a loan.
 pub fn Value.has_loan(self) -> Bool {
     match self {
         .Loan(_) => true,
         .Record(fields) | .Tuple(fields) => fields.has_loan(),
-        .Case { holds: .One(value), .. } => value.has_loan(),
-        .Case { holds: .Fields(fields), .. } => fields.has_loan(),
+        .Case { has_loan, .. } => has_loan,
         _ => false,
     }
 }
@@ -299,32 +310,32 @@ pub fn Value.seen(self) -> Value {
 /// The value with `change` of each resource, or list of them, that it is or has in it.
 fn Value.with_resources(self, change: sync fn(Value) -> Value) -> Value {
     match self {
+        _ if !self.owns() => self,
         .Record(fields) => .Record(fields.with_resources(change)),
         .Tuple(fields) => .Tuple(fields.with_resources(change)),
-        .Case { kind, holds: .One(value) } => .Case { kind, holds: .One(value.with_resources(change)) },
-        .Case { kind, holds: .Fields(fields) } => .Case { kind, holds: .Fields(fields.with_resources(change)) },
-        _ => if self.owns() { change(self) } else { self },
+        .Case { kind, holds: .One(value), .. } => case_with(kind, .One(value.with_resources(change))),
+        .Case { kind, holds: .Fields(fields), .. } => case_with(kind, .Fields(fields.with_resources(change))),
+        _ => change(self),
     }
 }
 
-fn Fields.with_resources(self, change: sync fn(Value) -> Value) -> Fields { if self.owns { Fields.new(self.shape, self.values.iter().map(fn(value) { value.with_resources(change) }).to_list()) } else { self } }
+fn Fields.with_resources(self, change: sync fn(Value) -> Value) -> Fields { Fields.new(self.shape, self.values.iter().map(fn(value) { value.with_resources(change) }).to_list()) }
 
 /// The resources, and lists of them, that it is or has in it: not those in another's fields or
 /// a list's items.
 pub fn Value.add_resources(self, found: List<Value>) -> List<Value> {
     match self {
+        _ if !self.owns() => found,
         .Record(fields) | .Tuple(fields) | .Case { holds: .Fields(fields), .. } => {
             var all = list(found)
-            if fields.owns {
-                for value in fields.values {
-                    all = value.add_resources(all)
-                }
+            for value in fields.values {
+                all = value.add_resources(all)
             }
             all
         }
         .Case { holds: .One(value), .. } => value.add_resources(found),
         .Loan(loan) => found + [loan.of],
-        _ => if self.owns() { found + [self] } else { found },
+        _ => found + [self],
     }
 }
 
@@ -388,7 +399,7 @@ fn Shown.write(self, value: Value) {
         .Tuple(parts) => self.within("(...)", nests: false, fn() { self.write_items(parts.values, open: "(", close: ")") }),
         .Record(fields) => self.write_fields(own_name(fields.shape.name), fields, nests: false),
         .Object(object) => self.write_object(object),
-        .Case { kind, holds } => self.write_case(kind.name.split(".").last().unwrap_or(kind.name), holds),
+        .Case { kind, holds, .. } => self.write_case(kind.name.split(".").last().unwrap_or(kind.name), holds),
     }
 }
 

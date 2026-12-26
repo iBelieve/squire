@@ -10,13 +10,13 @@
 // A list goes in locals if it is a `var` of a top-level function, made by `repeat` with a
 // known size or by a list literal, and the function names it only to read or set an item at a
 // known index, never in a function inside it nor to take the item out (`replace(w[0], 1)`), and defines no other `var` with its name. The
-// function cannot suspend, and the items are numbers or Bools: `Gen.split_items` checks those
+// function cannot suspend, and the items are numbers or Bools: `Gen.split_list` checks those
 // as it compiles the `var`, as a copy of the function may differ from the others.
 use @/builtins/is_place_form
 use @/gen/Gen
 use @/notes/Note
 use @/tree/{Expr, Function, Stmt}
-use @/walk/{Node, stmts}
+use @/walk/{each_node, stmts}
 
 /// The most items of a list held in locals.
 let MOST = 256
@@ -105,14 +105,6 @@ fn note_item(all: Map<Str, Uses>, expr: Expr) {
             uses.items += 1
             uses.highest = max(uses.highest, at)
         }
-    }
-}
-
-/// Do `see` with each node, and with all that is in it, as it runs.
-fn each_node(nodes: List<Node>, into_functions: Bool, see: sync fn(Node)) {
-    for node in nodes {
-        see(node)
-        each_node(match node { .Expr(expr) => expr.runs().parts(into_functions), .Stmt(_) => node.parts(into_functions) }, into_functions, see)
     }
 }
 

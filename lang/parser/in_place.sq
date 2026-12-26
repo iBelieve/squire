@@ -170,22 +170,31 @@ fn Gen.small_argument(self, small: Small, i: Int, args: List<Expr>, arg: Expr, k
 
 /// Whether `expr` is text that can as well be made later, or never: its parts are names,
 /// fields and lengths, which cannot fail.
-pub fn Gen.can_wait(self, expr: Expr) -> Bool {
-    match expr.runs() {
+pub fn Gen.can_wait(self, expr: Expr) -> Bool { expr.is_text(fn(code) { self.is_quiet(code) }) }
+
+/// The same, where `is_known` says whether a name has a value for sure.
+pub fn Expr.is_late_text(self, is_known: sync fn(Str) -> Bool) -> Bool { self.is_text(fn(code) { code.reads_known(is_known) }) }
+
+/// Whether it is a string whose parts are all as `is_good` asks.
+fn Expr.is_text(self, is_good: sync fn(Expr) -> Bool) -> Bool {
+    match self.runs() {
         .Str(_) => true,
-        .Interp(pieces) => pieces.iter().all(fn(piece) { match piece { .Text(_) => true, .Code(code) => self.is_quiet(code) } }),
+        .Interp(pieces) => pieces.iter().all(fn(piece) { match piece { .Text(_) => true, .Code(code) => is_good(code) } }),
         _ => false,
     }
 }
 
 /// Whether `expr` only reads what is there for sure.
-pub fn Gen.only_reads(self, expr: Expr) -> Bool {
-    match expr.runs() {
+pub fn Gen.only_reads(self, expr: Expr) -> Bool { expr.reads_known(fn(name) { self.lookup(name) is Some(_) || self.c.consts.contains_key(name) }) }
+
+/// Whether it only reads that, where `is_known` says whether a name has a value.
+fn Expr.reads_known(self, is_known: sync fn(Str) -> Bool) -> Bool {
+    match self.runs() {
         .Str(_) | .Int(_) | .Bool(_) | .Char(_) | .Float(_) => true,
         // A global may have no value yet.
-        .Var(name) | .Argument(name) => self.lookup(name.means) is Some(_) || self.c.consts.contains_key(name.means),
-        .Field { base, .. } => self.only_reads(base),
-        .Method { base, name: "len" | "byte_len" | "char_len", args } => expr.note.callee is None | Some(.Builtin) && args.len() == 0 && self.only_reads(base),
+        .Var(name) | .Argument(name) => is_known(name.means),
+        .Field { base, .. } => base.reads_known(is_known),
+        .Method { base, name: "len" | "byte_len" | "char_len", args } => self.note.callee is None | Some(.Builtin) && args.len() == 0 && base.reads_known(is_known),
         _ => false,
     }
 }

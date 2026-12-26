@@ -37,7 +37,7 @@ test "values show as source text" {
         (.Object(map([])), "Map {{}}"),
         (none(), "None"),
         (some(.Str("a")), "Some(\"a\")"),
-        (.Case { kind: Kind { name: "Shape.Dot", place: 0 }, holds: .Fields(point) }, "Dot {{ x: 1, y: 2.5 }}"),
+        (case_with(Kind { name: "Shape.Dot", place: 0 }, .Fields(point)), "Dot {{ x: 1, y: 2.5 }}"),
     ]
     for (value, text) in shown {
         assert_eq(value.repr(), text)
@@ -70,3 +70,18 @@ test "two names of a list share its items until one changes them" {
     let set = map([(1, "a", 1)])
     assert_eq((Value.Object(set).second_name().repr(), int_value(1).second_name().repr()), ("Map {{ \"a\": 1 }}", "1"))
 }
+
+test "a long chain of cases says at once whether it has a resource or a loan" {
+    let log = Object.new(Shape { name: "Log", names: [], is_resource: true }, [])
+    var plain = none()
+    var owner = some(.Object(log))
+    for _ in 0..100_000 {
+        plain = some(plain)
+        owner = some(owner)
+    }
+    assert_eq((plain.owns(), owner.owns(), plain.has_loan(), owner.has_loan()), (false, true, false, false))
+    assert(some(some(.Loan(Loan { of: .Object(log), has_ended: false }))).has_loan(), "a loan is found")
+    assert_eq((plain.add_resources([]).len(), some(owner_of(log)).add_resources([]).len()), (0, 1))
+}
+
+fn owner_of(log: Object) -> Value { tuple_value([int_value(1), .Object(log)]) }

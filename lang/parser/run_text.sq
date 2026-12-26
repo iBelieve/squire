@@ -28,8 +28,8 @@ pub fn texts() -> List<Known> {
         quick("u32_le", fn(_m, args, at, _count) { read(args, at, .U32, big: false) }),
         quick("u64_be", fn(_m, args, at, _count) { read(args, at, .U64, big: true) }),
         quick("u64_le", fn(_m, args, at, _count) { read(args, at, .U64, big: false) }),
-        quick("set_be", fn(_m, args, at, _count) { write(args, at, big: true) }),
-        quick("set_le", fn(_m, args, at, _count) { write(args, at, big: false) }),
+        quick("set_be", fn(m, args, at, _count) { write(m, args, at, big: true) }),
+        quick("set_le", fn(m, args, at, _count) { write(m, args, at, big: false) }),
         quick("u8x16_at", sixteen_at),
         quick("embed_bytes", fn(m, args, at, _count) { Ok(bytes_value(m.embedded(args[at].display())?)) }),
         quick("embed_text", run_embed_text),
@@ -88,12 +88,14 @@ fn run_join(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value
     Ok(.Str(texts.join(between)))
 }
 
-fn run_split(_m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
+fn run_split(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
     let (.Str(text), .Str(between)) = (args[at], args[at + 1]) else { return bad() }
     if between == "" {
         return Err("the separator is empty")
     }
-    Ok(list_value(text.split(between).iter().map(fn(part) { Value.Str(part) }).to_list()))
+    let parts = text.split(between)
+    m.charge_new(parts.len())?
+    Ok(list_value(parts.iter().map(fn(part) { Value.Str(part) }).to_list()))
 }
 
 fn to_hex(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value, Str> {
@@ -136,6 +138,7 @@ fn run_push_str(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<V
     let (.Bytes(buffer), .Str(text)) = (args[at], args[at + 1]) else { return bad() }
     m.charge(text.byte_len())?
     m.check_len(buffer.of.all.len() + text.byte_len())?
+    m.changing_bytes(buffer)?
     buffer.to_change().all.push_str(text)
     Ok(.Nil)
 }
@@ -146,6 +149,7 @@ fn run_push_bytes(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result
     m.check_len(buffer.of.all.len() + more.of.all.len())?
     // A copy first: they can be the same Bytes.
     let copied = bytes(more.of.all)
+    m.changing_bytes(buffer)?
     buffer.to_change().all.push_bytes(copied)
     Ok(.Nil)
 }
@@ -158,6 +162,7 @@ fn run_set_bytes(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<
     m.charge(from.of.all.len())?
     placed(size: from.of.all.len(), at: to, len: buffer.of.all.len())?
     let copied = bytes(from.of.all)
+    m.changing_bytes(buffer)?
     buffer.to_change().all.set_bytes(to, copied)
     Ok(.Nil)
 }
@@ -175,10 +180,11 @@ fn read(args: List<Value>, at: Int, width: Width, big: Bool) -> Result<Value, St
 }
 
 /// Write an integer into Bytes, in as many bytes as its type has.
-fn write(args: List<Value>, at: Int, big: Bool) -> Result<Value, Str> {
+fn write(m: Machine, args: List<Value>, at: Int, big: Bool) -> Result<Value, Str> {
     let (.Bytes(buffer), .Integer { n: to, .. }, .Integer { width, n }) = (args[at], args[at + 1], args[at + 2]) else { return bad() }
     let size = width.bits() / 8
     placed(size, at: to, len: buffer.of.all.len())?
+    m.changing_bytes(buffer)?
     let octets = buffer.to_change()
     for i in 0..size {
         octets.all[if big { to + size - 1 - i } else { to + i }] = (n >> (8 * i)).low_u8()

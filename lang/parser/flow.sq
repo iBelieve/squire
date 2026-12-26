@@ -214,7 +214,7 @@ fn Expr.all_hold(self) -> List<(Str, Bool)> {
 
 fn inner_hold(then: List<Stmt>) -> List<(Str, Bool)> { match last_value(then) { Some(inner) => inner.all_hold(), None => [] } }
 
-fn Expr.goes_to_else(self) -> Bool {
+pub fn Expr.goes_to_else(self) -> Bool {
     match self.kind { .Block(body) => body.last().map(fn(s) { s.kind is .ToElse }).unwrap_or(false), _ => false }
 }
 

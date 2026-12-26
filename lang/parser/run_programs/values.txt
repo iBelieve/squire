@@ -118,3 +118,44 @@ let _ = replace(two[-1], [])
 var bs = bytes(1)
 let _ = replace(bs[-1], 1)
 > stops: index -1 is out of range (the length is 1)
+---
+record P { x: Float }
+enum E { None, One(P), Two { x: Float } }
+let nan = 0.0 / 0.0
+let p = P { x: nan }
+let all = [p]
+let e = E.One(p)
+let t = (1, E.Two { x: nan })
+print(p == p, all == all, e == e, t == t, all == [p], E.None == E.None)
+> false true false false false true
+---
+let nan = 0.0 / 0.0
+let xs = [2.0, nan, -1.0, -nan, 0.0, -0.0]
+print(xs.sort().iter().map(fn(x) { if x == x { "{x}" } else { "none" } }).to_list().join(" "))
+> -1.0 -0.0 0.0 2.0 none none
+---
+fn run() -> Int {
+    var f = fn(n: Int) { n + 1 }
+    f({ f = fn(n: Int) { n * 100 }; 5 })
+}
+print(run())
+> 6
+---
+fn told(text: Str) -> Str { print("told {text}"); text }
+fn name(n: Int) -> Str { "n is {n}" }
+let n = 3
+assert(n == 3, "never {n}")
+assert(n == 3, told("once"))
+assert(n == 4, name(n))
+> told once
+> stops: assert: n is 3
+---
+class N { v: Int, next: Option<N> }
+impl Eq for N { fn eq(self, other: N) -> Bool { self.v == other.v && self.next == other.next } }
+fn chain(n: Int, last: Int) -> N {
+    var at = N { v: last, next: None }
+    for i in 0..n { at = N { v: i, next: Some(at) } }
+    at
+}
+print(chain(n: 200, last: 1) == chain(n: 200, last: 1), chain(n: 200, last: 1) == chain(n: 200, last: 2), chain(n: 5, last: 1) != chain(n: 4, last: 1))
+> true false true

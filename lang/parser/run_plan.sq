@@ -447,8 +447,13 @@ fn Plan.statement(self, kind: StmtKind, to: Int) -> Result<Nil, Str> {
         })?,
         .Break | .Continue => {
             let Some(Around { done, next, outside, round }) = self.loops.last() else { return Err("a break or continue outside a loop") }
-            self.leave(from: if kind is .Break { outside } else { round })
-            self.go(if kind is .Break { done } else { next })
+            if kind is .Break {
+                self.leave(from: outside)
+                self.go(done)
+            } else {
+                self.leave(from: round)
+                self.emit(.Again(next))
+            }
             return Ok(nil)
         }
         .ToElse => {

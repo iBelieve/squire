@@ -7,6 +7,7 @@ use @/run_plan/{Plan, Program}
 use @/steps/shares_late
 use @/tree/{Arg, Expr}
 use @/types/Ty
+use @/run_value/case_with
 
 /// What a call is given: its arguments are `count` places from `first`, and `uses` is the
 /// place with what they use, if they may use something.
@@ -28,7 +29,7 @@ pub fn Plan.call(self, expr: Expr, callee: Expr, args: List<Expr>, to: Int) -> R
     if let .Var(name) | .Argument(name) = kind and self.lookup(name.means) is None {
         return if self.program.checker.known.globals.contains_key(name.means) { self.call_global(name.means, args, to) } else { self.call_built_in(name.means, args, to) }
     }
-    let f = self.value(callee)?
+    let f = self.value_before(expr: callee, next: args)?
     // A function value is lent what it is given.
     let given = self.given(args, [])?
     self.emit_call(.CallValue { f, first: given.first, count: given.count, to })
@@ -61,7 +62,7 @@ pub fn Plan.method(self, expr: Expr, base: Expr, name: Str, args: List<Arg>, to:
             let first = self.next
             let cases = self.program.cases_of(of)
             for case in cases {
-                self.set(.Case { kind: self.program.kind("{of}.{case}"), holds: .Nothing })
+                self.set(case_with(self.program.kind("{of}.{case}"), .Nothing))
             }
             self.emit(.Make(.List { first, count: cases.len(), owns: .Its, to }))
             Ok(nil)
@@ -150,12 +151,13 @@ fn Plan.call_built_in(self, name: Str, args: List<Expr>, to: Int) -> Result<Nil,
         self.emit(.Set { value: .Nil, to })
         return Ok(nil)
     }
-    // A message is made only for a check that fails.
     if name == "assert" {
         let holds = Place { at: 0 }
         self.into(args[0], to)?
+        // A message is made only for a check that fails, if nobody can tell.
+        let made = if args[1].is_late_text(fn(means) { self.lookup(means) is Some(_) }) { None } else { Some(self.value(args[1])?) }
         self.emit(.When { cond: to, to: holds })
-        let message = self.value(args[1])?
+        let message = match made { Some(at) => at, None => self.value(args[1])? }
         self.emit(.Flow(.Assert(message)))
         self.land(holds)
         self.emit(.Set { value: .Nil, to })

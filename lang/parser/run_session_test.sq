@@ -80,3 +80,41 @@ test "a Map that changes as its steps run out holds together" {
         assert_eq(eval("var same = m.copy(); for (k, _) in m.iter() {{ same[k] += 0 }}; same == m && same.len() == m.iter().to_list().len()"), Ok(["same : Map<Int, Int>", "true : Bool"]))
     }
 }
+
+/// What the prompt shows for each input, one after another.
+fn shown_at_prompt(inputs: List<Str>) -> List<List<Str>> {
+    let session = session([BASICS]).fork()
+    inputs.iter().map(fn(input) {
+        match session.code(input, line: u32(1), waits: None) { Ok(_) => session.run(is_long: false).0, Err(refused) => [refused.problems[0].message] }
+    }).to_list()
+}
+
+test "an input that fails closes its own resources, and no others" {
+    let shown = shown_at_prompt([
+        "resource File {{ name: Str }}\nfn File.drop(self) {{ print(\"closing {{self.name}}\") }}\nfn file(name: Str) -> File {{ File {{ name }} }}",
+        "var files = [file(\"a\")]; let some = Some(file(\"b\")); let two = (1, file(\"c\"))",
+        "let new = [file(\"d\")]; let more = Some(file(\"e\")); let _ = [1][5]",
+        "files.len()",
+        // One that it took out of an old list is not put back.
+        "let moved = [files.pop()]; let _ = [1][5]",
+    ])
+    assert_eq(shown[2], ["new : List<File>", "more : Option<File>", "error: index 5 is out of range (the length is 1)", "closing e", "closing d"])
+    assert_eq(shown[3], ["1 : Int"])
+    assert_eq(shown[4], ["moved : List<File>", "error: index 5 is out of range (the length is 1)", "closing a"])
+}
+
+test "an enum defined again is the one that functions know" {
+    let enum_side = "enum Side {{ Left, Right }}"
+    let shown = shown_at_prompt([
+        "{enum_side}\nfn is_left(side: Side) -> Bool {{ side is .Left }}",
+        "{enum_side}",
+        "is_left(.Left)",
+        "enum Size {{ Small, Big }}",
+        "enum Size {{ Big, Small }}; let _ = [1][5]",
+        "(Size.Small.index(), Size.Big.index())",
+        "enum Size {{ Big, Small }}",
+        "(Size.Small.index(), Size.Big.index())",
+    ])
+    assert_eq(shown[2], ["true : Bool"])
+    assert_eq((shown[5], shown[7]), (["(0, 1) : (Int, Int)"], ["(1, 0) : (Int, Int)"]))
+}

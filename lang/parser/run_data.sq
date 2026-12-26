@@ -3,7 +3,7 @@
 // for `squire expand`, and what a property test calls a function with.
 use @/constants/Data
 use @/run_machine/Machine
-use @/run_value/{Fields, Holds, Kind, Object, Shape, Value, bytes_value, list_value, tuple_value}
+use @/run_value/{Fields, Holds, Kind, Object, Shape, Value, bytes_value, case_with, list_value, tuple_value}
 use @/types/WIDTHS
 use @/numbers/float_bits
 
@@ -41,7 +41,7 @@ pub fn Value.data(self) -> Option<Data> {
         .List(listed) => .List(all_data(listed.of.all)?),
         .Tuple(parts) => .Tuple(all_data(parts.values)?),
         .Record(fields) => .Record(fields.data()?),
-        .Case { kind, holds } => .Case {
+        .Case { kind, holds, .. } => .Case {
             name: kind.own_name(),
             holds: match holds {
                 .Nothing => None,
@@ -145,7 +145,7 @@ fn Writer.value(self, value: Value) -> Option<Nil> {
         .List(listed) => self.all(LIST, listed.of.all)?,
         .Tuple(parts) => self.all(TUPLE, parts.values)?,
         .Record(fields) => self.fields(RECORD, fields)?,
-        .Case { kind, holds } => {
+        .Case { kind, holds, .. } => {
             self.put(CASE)
             self.text(kind.name)
             match holds {
@@ -257,6 +257,6 @@ fn Reader.holder(self, tag: Int) -> Result<Value, Str> {
             let _ = self.number()
             Holds.Fields(self.fields()?)
         }
-        .Case { kind, holds }
+        case_with(kind, holds)
     })
 }

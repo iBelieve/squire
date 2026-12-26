@@ -10,13 +10,13 @@ use @/run_builtins/{out_of_range, range_len}
 use @/run_builtins/Known
 use @/run_code/{Box, Change, Code, Flow, Global, Maker, Place}
 use @/run_compare/{Comparing, Ordering}
-use @/run_limits/{ITEMS_PER_STEP, MOST_FRAMES, MOST_NAMED, MOST_PRINTED, MOST_RUNS, MOST_SHOWN, MOST_STEPS, WORK_PER_STEP}
+use @/run_limits/{ITEMS_PER_STEP, MORE_FRAMES, MOST_FRAMES, MOST_NAMED, MOST_PRINTED, MOST_RUNS, MOST_SHOWN, MOST_STEPS, WORK_PER_STEP}
 use @/run_ints/{bitwise, bool_value, floats, flipped, ints, negated, sized}
 use @/run_owners/abandon
 use @/run_plan/Program
 use @/run_state/{Base, Failed, Frame, Making, Job, Walk}
 use @/run_tasks/stream_of
-use @/run_value/{ERR, Closure, Fields, Kind, Listed, Object, Value, byte_value, bytes_value, int_value, list_value, named_again, ok_value, tuple_value}
+use @/run_value/{ERR, Closure, Fields, Kind, Listed, Object, Value, byte_value, bytes_value, case_with, int_value, list_value, named_again, ok_value, tuple_value}
 use @/tree/{Function, Op as Sign}
 
 /// A program that runs.
@@ -101,6 +101,10 @@ fn Machine.charge_steps(self, steps: Int) -> Result<Nil, Str> {
 /// The same for a copy of so many items.
 pub fn Machine.charge_copy(self, items: Int) -> Result<Nil, Str> { self.charge(items * (WORK_PER_STEP / ITEMS_PER_STEP)) }
 
+/// The same for so many new values: a program that runs out of steps first cannot take more
+/// memory with them than there is.
+pub fn Machine.charge_new(self, values: Int) -> Result<Nil, Str> { self.charge_steps(values) }
+
 /// It took too many steps, unless what runs now may not stop halfway.
 fn Machine.too_long(self) -> Result<Nil, Str> { if self.at.is_whole { Ok(nil) } else { Err("stopped after {self.max_steps} steps: is there an endless loop?") } }
 
@@ -162,7 +166,15 @@ pub fn Machine.frame(self, closure: Closure, given: List<Value>, base: Base, und
         places[code.takes + i] = value
     }
     let frame = Frame.new(code, places, base, under)
-    if frame.depth > MOST_FRAMES { Err("nested too deeply: is there endless recursion?") } else { Ok(frame) }
+    under.unwrap_or(frame).check_depth()?
+    Ok(frame)
+}
+
+/// That it may call another. What may not stop halfway, a Map's `insert`, may go a little deeper
+/// than what called it.
+fn Frame.check_depth(self) -> Result<Nil, Str> {
+    let most = MOST_FRAMES + if self.is_whole { MORE_FRAMES } else { 0 }
+    if self.depth >= most { Err("nested too deeply: is there endless recursion?") } else { Ok(nil) }
 }
 
 /// Call the function with what is in the `count` places of the frame from `first`: gives the
@@ -179,9 +191,7 @@ fn Machine.enter(self, closure: Closure, from: Frame, first: Int, count: Int, to
     if count != code.takes {
         return Err("expected {code.takes} arguments, got {count}")
     }
-    if from.depth >= MOST_FRAMES {
-        return Err("nested too deeply: is there endless recursion?")
-    }
+    from.check_depth()?
     if self.steps > self.max_steps {
         self.too_long()?
     }
@@ -300,7 +310,8 @@ fn Machine.go(self, start: Frame) -> Result<Option<Value>, Str> {
             .IsCase { of, kind, misfit } => if !frame.places[of].is_kind(kind) { pc = misfit.at },
             .Go(to) => { pc = to.at }
             .Again(to) => {
-                self.charge_steps(pc - to.at)?
+                // A `continue` can go on after it, where the round of a loop ends.
+                self.charge_steps(max(pc - to.at, 0))?
                 pc = to.at
             }
             .Read { global, to } => { frame.places[to] = global.read()? }
@@ -555,13 +566,31 @@ fn is_same(a: Value, b: Value) -> Result<Bool, Str> symmetric(a, b) {
     match (a.seen(), b.seen()) { (.Object(x), .Object(y)) => Ok(x === y), _ => Err("bad operands for ===") }
 }
 
+/// The function that its class's `impl Eq` has.
+fn Machine.eq_of(self, object: Object) -> Result<Closure, Str> { self.program.global("{object.shape.name}.eq").closure() }
+
+/// Two objects of a class, one of which each value is or holds alone, if they are not the same.
+/// The frame can call their `eq` itself: such objects can be linked in a long chain.
+fn different_objects(a: Value, b: Value) -> Option<(Object, Object)> symmetric(a, b) {
+    match (a, b) {
+        (.Case { kind: one, holds: .One(x), .. }, .Case { kind: other, holds: .One(y), .. }) if one === other => different_objects(x, y),
+        (.Object(x), .Object(y)) if x !== y && x.entries() is None => Some((x, y)),
+        _ => None,
+    }
+}
+
+/// The frame that goes on, which works out whether the objects are equal.
+fn Machine.call_equal(self, from: Frame, a: Object, b: Object, to: Int) -> Result<Frame, Str> {
+    let frame = self.frame(self.eq_of(a)?, [.Object(a), .Object(b)], .Call, Some(from))?
+    frame.up = Some(from)
+    frame.to = to
+    self.steps += 1
+    Ok(frame)
+}
+
 /// Whether two values are equal: objects of a class as its `impl Eq` says.
 fn Machine.is_equal(self, a: Value, b: Value) -> Result<Bool, Str> symmetric(a, b) {
-    let comparing = Comparing.new(fn(x, y, _depth) {
-        let name = "{x.shape.name}.eq"
-        let Some(eq) = self.program.global(name).value else { return Err("{x.shape.name} has no eq") }
-        Ok(self.call(eq, [.Object(x), .Object(y)])? is .Bool(true))
-    })
+    let comparing = Comparing.new(fn(x, y, _depth) { Ok(self.call(.Fn(self.eq_of(x)?), [.Object(x), .Object(y)])? is .Bool(true)) })
     let equal = comparing.equal(a, b)
     self.charge(a.size() + comparing.work)?
     equal
@@ -585,8 +614,8 @@ fn Machine.joined(self, a: Value, b: Value) -> Result<Value, Str> {
 fn Machine.make(self, frame: Frame, maker: Maker) -> Result<Nil, Str> {
     let given = fn(first: Int, count: Int) { frame.places.slice(start: first, end: first + count) }
     match maker {
-        .Case { kind, from, to } => { frame.places[to] = .Case { kind, holds: .One(frame.places[from]) } }
-        .CaseFields { kind, shape, first, to } => { frame.places[to] = .Case { kind, holds: .Fields(Fields.new(shape, given(first, shape.names.len()))) } }
+        .Case { kind, from, to } => { frame.places[to] = case_with(kind, .One(frame.places[from])) }
+        .CaseFields { kind, shape, first, to } => { frame.places[to] = case_with(kind, .Fields(Fields.new(shape, given(first, shape.names.len())))) }
         .Record { shape, first, to } => { frame.places[to] = .Record(Fields.new(shape, given(first, shape.names.len()))) }
         .Object { shape, first, to } => { frame.places[to] = .Object(Object.new(shape, given(first, shape.names.len()))) }
         .List { first, count, owns, to } => {
@@ -736,6 +765,12 @@ fn Machine.flow(self, frame: Frame, flow: Flow) -> Result<Option<Frame>, Str> {
             let Some(.Fn(closure)) = self.program.global(name).value else { return Err("no method {name}") }
             return Ok(Some(self.enter(closure, frame, first, count, to)?))
         }
+        .Equal { a, b, to } => {
+            if let Some((one, other)) = different_objects(frame.places[a], frame.places[b]) {
+                return Ok(Some(self.call_equal(frame, a: one, b: other, to)?))
+            }
+            frame.places[to] = bool_value(self.is_equal(frame.places[a], frame.places[b])?)
+        }
         .Start { f, first, count, to } => { frame.places[to] = self.start(frame.places[f], frame.places.slice(start: first, end: first + count), frame.line())? }
         .Task { call, first, to } => return self.of_tasks(frame, call, first, to),
         .Clean(starts) => self.clean(starts),
@@ -745,7 +780,7 @@ fn Machine.flow(self, frame: Frame, flow: Flow) -> Result<Option<Frame>, Str> {
             return Err(frame.places[message].display())
         }
         .Left(at) => return Err(match frame.places[at] {
-            .Case { kind, holds: .One(why) } if kind === ERR => why.display(),
+            .Case { kind, holds: .One(why), .. } if kind === ERR => why.display(),
             _ => "return, break or continue outside where it belongs",
         }),
         .Assert(message) => return Err("assert: {frame.places[message].display()}"),

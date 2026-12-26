@@ -54,7 +54,7 @@ fn Comparing.equal_at(self, one: Value, other: Value, at: Depth) -> Result<Bool,
         (.Object(a), .Object(b)) => self.equal_objects(a, b, at),
         (.Record(a), .Record(b)) => self.all_equal(a.values, b.values, "records", at),
         (.Tuple(a), .Tuple(b)) => self.all_equal(a.values, b.values, "tuples", at),
-        (.Case { kind: a, holds: x }, .Case { kind: b, holds: y }) => {
+        (.Case { kind: a, holds: x, .. }, .Case { kind: b, holds: y, .. }) => {
             if a !== b {
                 return Ok(false)
             }
@@ -84,6 +84,7 @@ fn equal_plain(one: Value, other: Value) -> Bool symmetric(one, other) {
         (.Str(a), .Str(b)) => a == b,
         (.U8x16(a), .U8x16(b)) => a == b,
         (.Mask16(a), .Mask16(b)) => a == b,
+        (.Fn(a), .Fn(b)) => a === b,
         (.Range { start: a, end: b }, .Range { start: c, end: d }) => a == c && b == d,
         _ => false,
     }
@@ -231,7 +232,7 @@ fn Hashing.add(self, value: Value, code: U64, at: Depth) -> Result<U64, Str> {
         .Tuple(parts) => self.add_all(parts.values, code, at.within()),
         .Record(fields) => self.add_all(fields.values, code, at.within()),
         // A case's own name stands for it.
-        .Case { kind, holds } => self.add_all(holds.values(), code.mix(u64(0).mix_bytes(bytes(case_name(kind.name))).signed()), at.within()),
+        .Case { kind, holds, .. } => self.add_all(holds.values(), code.mix(u64(0).mix_bytes(bytes(case_name(kind.name))).signed()), at.within()),
         _ => Err("this value cannot be hashed"),
     }
 }
@@ -250,7 +251,7 @@ fn Hashing.add_all(self, values: List<Value>, code: U64, at: Depth) -> Result<U6
 pub enum Floats {
     /// As numbers, like `<`: NaN is not before, after or equal to anything.
     Numbers,
-    /// Each at a place of its own, like `sort`: -0.0 before 0.0, and NaNs at the ends.
+    /// Each at a place of its own, like `sort`: -0.0 before 0.0, and NaNs last.
     Placed,
 }
 
@@ -286,7 +287,7 @@ fn Ordering.order(self, one: Value, other: Value, at: Depth) -> Result<Option<In
         return Err("values nested too deeply to compare")
     }
     match (one, other) {
-        (.Case { kind: a, holds: x }, .Case { kind: b, holds: y }) => {
+        (.Case { kind: a, holds: x, .. }, .Case { kind: b, holds: y, .. }) => {
             if a !== b {
                 return Ok(Some(if self.by_name { sign(before: a.name, after: b.name) } else { sign(before: a.place, after: b.place) }))
             }
@@ -326,8 +327,11 @@ fn Ordering.order_plain(self, one: Value, other: Value) -> Option<Int> {
     }
 }
 
-/// A number that orders as `sort` does Floats.
+/// A number that orders as `sort` does Floats: the highest is a NaN's.
 fn placed(x: Float) -> Int {
+    if x != x {
+        return 0x7ff8_0000_0000_0000
+    }
     let bits = float_bits(x)
     if bits < 0 { bits ^ 0x7fff_ffff_ffff_ffff } else { bits }
 }

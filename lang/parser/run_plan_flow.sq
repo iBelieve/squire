@@ -192,12 +192,12 @@ pub fn Plan.lend(self, ty: Ty, at: Int) {
 }
 
 /// What a loop walks: with `for await`, what the `await` around it holds.
-fn Expr.head(self) -> Expr { match self.runs() { .Await(inner) => inner, _ => self } }
+fn Expr.walked(self) -> Expr { match self.runs() { .Await(inner) => inner, _ => self } }
 
 /// A loop over the Stream `items`: it takes the Stream, runs the `while let` that it is short
 /// for, and drops it.
 pub fn Plan.stream_loop(self, items: Expr, loop: Expr, is_boxed: Bool) -> Result<Nil, Str> {
-    let stream = items.head()
+    let stream = items.walked()
     let holds = self.held.len()
     self.for_now(fn() {
         let at = self.place()
@@ -264,7 +264,7 @@ fn Plan.walk(self, items: Expr, walk: Int, to: Int, backwards: Bool, done: Place
         // It is walked where it is: nothing can change it until the loop ends. One made just
         // for the loop ends after it.
         let of = self.value(items)?
-        if !items.head().stays() {
+        if !items.walked().stays() {
             self.hold(ty, of)
         }
         self.emit(.Change(.Keep(.Walk { of, backwards, to: walk })))

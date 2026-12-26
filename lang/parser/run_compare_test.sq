@@ -1,12 +1,14 @@
 // Tests of run_compare.sq.
+use @/run_code/Code
 use @/run_value_test/{listed, map, object}
-use @/run_value/{Fields, Kind, NONE, SOME, Shape, bytes_value, int_value, tuple_value}
+use @/run_value/{Closure, Fields, Kind, NONE, SOME, Shape, bytes_value, int_value, tuple_value}
+use @/run_value/case_with
 
 let AT = Kind { name: "Shape.At", place: 0 }
 let POINT = Shape { name: "Point", names: ["x", "y"], is_resource: false }
 
 fn case(kind: Kind, own holds: List<Value>) -> Value {
-    .Case { kind, holds: if let Some(value) = holds.first() { .One(value) } else { .Nothing } }
+    case_with(kind, if let Some(value) = holds.first() { .One(value) } else { .Nothing })
 }
 
 fn point(x: Int, y: Int) -> Fields { Fields.new(POINT, [int_value(x), int_value(y)]) }
@@ -36,7 +38,7 @@ fn ordered() -> List<List<Value>> {
         [tuple_value([int_value(1), .Str("b")]), tuple_value([int_value(2), .Str("a")])],
         [.Record(point(x: 1, y: 2)), .Record(point(x: 1, y: 3))],
         [case(NONE, []), case(SOME, [int_value(1)]), case(SOME, [int_value(2)])],
-        [.Case { kind: AT, holds: .Fields(point(x: 1, y: 2)) }, .Case { kind: AT, holds: .Fields(point(x: 2, y: 1)) }],
+        [case_with(AT, .Fields(point(x: 1, y: 2))), case_with(AT, .Fields(point(x: 2, y: 1)))],
     ]
 }
 
@@ -119,4 +121,10 @@ test "what is too deep or too big has no answer" {
     assert_eq(comparing.equal(.Nil, .Nil), Err("these values are too big to compare"))
     order.values = MAX_COMPARE
     assert_eq(order.order(one: .Nil, other: .Nil, TOP), Err("these values are too big to compare"))
+}
+
+test "a function is equal to itself only" {
+    let made = fn() { Value.Fn(Closure { code: Code.new(None, shown: "fn()", [], .Value, is_whole: false), captured: [] }) }
+    let one = made()
+    assert_eq((equal(one, one), equal(one, made())), (Ok(true), Ok(false)))
 }

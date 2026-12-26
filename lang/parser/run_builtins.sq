@@ -150,6 +150,7 @@ fn run_push(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value
             listed.holds(item)
         }
         (.Bytes(buffer), .Integer { n, .. }) => {
+            m.changing_bytes(buffer)?
             m.check_len(buffer.of.all.len() + 1)?
             buffer.to_change().all.push(u8(n))
         }
@@ -212,6 +213,7 @@ fn take_off(m: Machine, value: Value, first: Bool) -> Result<Value, Str> {
             if first {
                 m.charge(buffer.of.all.len())?
             }
+            m.changing_bytes(buffer)?
             let octets = buffer.to_change()
             Ok(byte_value(if first { octets.all.pop_first() } else { octets.all.pop() }))
         }
@@ -241,12 +243,18 @@ fn to_list(m: Machine, args: List<Value>, at: Int, _count: Int) -> Result<Value,
         .Range { start, end } => {
             let size = range_len(start, end)
             m.check_len(size)?
-            m.charge_copy(size)?
+            m.charge_new(size)?
             Ok(list_value((start..end).iter().map(int_value).to_list()))
         }
-        .Str(text) => Ok(list_value(text.chars().map(fn(ch) { Value.Char(ch) }).to_list())),
+        .Str(text) => {
+            m.charge_new(text.byte_len())?
+            Ok(list_value(text.chars().map(fn(ch) { Value.Char(ch) }).to_list()))
+        }
         .List(listed) => Ok(list_value(named_again(listed.of.all))),
-        .Bytes(buffer) => Ok(list_value(buffer.of.all.iter().map(byte_value).to_list())),
+        .Bytes(buffer) => {
+            m.charge_new(buffer.of.all.len())?
+            Ok(list_value(buffer.of.all.iter().map(byte_value).to_list()))
+        }
         _ => bad(),
     }
 }

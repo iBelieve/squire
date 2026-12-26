@@ -7,7 +7,7 @@ use @/run_value/{Closure, Kind, Shape, Value}
 use @/tree/{Function, ImplDef, Stmt, TraitDef, TypeDef}
 
 /// What a program has defined, to put back if what comes next fails.
-pub record Defined { globals: Map<Str, Global>, values: List<(Global, Option<Value>)>, fns: Map<Str, Function>, kinds: Map<Str, Kind>, shapes: Map<Str, Shape>, keepers: Set<Str>, traits: Map<Str, Gifts> }
+pub record Defined { globals: Map<Str, Global>, values: List<(Global, Option<Value>)>, fns: Map<Str, Function>, kinds: Map<Str, Kind>, places: List<(Kind, Int)>, shapes: Map<Str, Shape>, keepers: Set<Str>, traits: Map<Str, Gifts> }
 
 pub fn Program.defined(self) -> Defined {
     Defined {
@@ -15,6 +15,7 @@ pub fn Program.defined(self) -> Defined {
         values: self.globals.values().map(fn(global) { (global, global.value) }).to_list(),
         fns: self.fns.copy(),
         kinds: self.kinds.copy(),
+        places: self.kinds.values().map(fn(kind) { (kind, kind.place) }).to_list(),
         shapes: self.shapes.copy(),
         keepers: self.keepers.copy(),
         traits: self.traits.copy(),
@@ -37,6 +38,9 @@ pub fn Program.undo(self, to: Defined) {
     self.globals = to.globals.copy()
     self.fns = to.fns.copy()
     self.kinds = to.kinds.copy()
+    for (kind, place) in to.places {
+        kind.place = place
+    }
     self.shapes = to.shapes.copy()
     self.keepers = to.keepers.copy()
     self.traits = to.traits.copy()
@@ -109,7 +113,12 @@ fn Program.hoist_type(self, def: TypeDef) {
         let _ = self.shapes.remove(whole)
         // The interpreter makes some itself.
         if name != "Option" && name != "Result" {
-            self.kinds[whole] = Kind { name: whole, place: i }
+            // Functions that are there already know it.
+            if let Some(known) = self.kinds.get(whole) {
+                known.place = i
+            } else {
+                self.kinds[whole] = Kind { name: whole, place: i }
+            }
         }
     }
 }

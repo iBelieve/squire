@@ -39,7 +39,7 @@
 //! find as it runs.
 //!
 //! Some errors have a fix, the edits that do what the message asks: an unused
-//! name gets its `_`, an argument its name (see [`lang::fix`]). In `--json`
+//! name gets its `_`, an argument its name (see `lang/parser/fix.sq`). In `--json`
 //! it is the error's `fix`, and `fix` makes them in the files. It
 //! checks again after each round of them, as fixing one error can show
 //! another, prints what it changed, and then the errors left, as `check`
@@ -54,7 +54,7 @@
 //! 1 if a file has errors, is over a limit or has a test that fails.
 //!
 //! `api` prints what a file or a package offers other code, with doc
-//! comments and without the functions' code: see [`lang::api`] for what
+//! comments and without the functions' code: see `lang/parser/api.sq` for what
 //! that is. FILE can be a package's folder or, for what one module of it
 //! marks `pub`, that file. A comment after a function says whether it is
 //! pure and whether it suspends, which its code does not. Code with type
@@ -80,11 +80,10 @@
 //! `const`'s value, and each copy of a function with comptime parameters, as
 //! code: see [`expand`].
 
-use lang::api::{self, Api};
 use lang::data::{self, Schema};
 use lang::diag::{self, Diagnostic};
-use lang::dupes;
-use lang::fix::Fix;
+use lang::front;
+use lang::front::wire::{Api, Fix, Repeat};
 use lang::package::{MANIFEST, Manifest, Source};
 use lang::risk::{self, Risk};
 mod expand;
@@ -343,7 +342,7 @@ fn fix_files(source: &Source, found: &[Diagnostic]) -> Result<Vec<(String, Diagn
     for (path, found) in by_file {
         let text = std::fs::read_to_string(&path).map_err(|e| format!("reading {path}: {e}"))?;
         let (errors, fixes): (Vec<_>, Vec<_>) = found.into_iter().unzip();
-        let (text, made) = lang::fix::apply(&text, &fixes);
+        let (text, made) = front::apply(&text, &fixes);
         std::fs::write(&path, text).map_err(|e| format!("writing {path}: {e}"))?;
         changed.extend(
             made.into_iter()
@@ -356,12 +355,15 @@ fn fix_files(source: &Source, found: &[Diagnostic]) -> Result<Vec<(String, Diagn
 /// Repeats this long or longer are listed by `health`.
 const SHOWN: u32 = 3;
 
+/// How many code lines a repeat may have (`LIMIT` in lang/parser/dupes.sq is the first
+/// that is too many).
+const MOST: u32 = 4;
+
 /// Functions with this score or a higher one are listed by `health`.
 const SHOWN_RISK: f64 = risk::LIMIT / 2.0;
 
 fn health(options: &Options) -> ExitCode {
     let mut status = ExitCode::SUCCESS;
-    let most = dupes::LIMIT - 1;
     for file in &options.files {
         let (source, checked) = match read(file, &options.wit, false) {
             Ok(read) => read,
@@ -387,9 +389,9 @@ fn health(options: &Options) -> ExitCode {
             }
         };
         // Down to repeats of two lines, for the longest; of SHOWN, to list.
-        let repeats = dupes::repeats(&checked.source, &checked.program, 2);
+        let repeats = checked.checker.repeats(2);
         let longest = repeats.first().map_or(0, |r| r.lines);
-        let over = repeats.iter().filter(|r| r.lines > most).count();
+        let over = repeats.iter().filter(|r| r.lines > MOST).count();
         let risks = match test::risks(&source, &options.wit) {
             Ok(risks) => risks,
             Err(e) => {
@@ -412,7 +414,7 @@ fn health(options: &Options) -> ExitCode {
                 Err(test) => format!("\"failed_test\":{}", diag::json_str(test)),
             };
             println!(
-                "{{\"file\":{},\"errors\":0,\"repeat_limit\":{most},\"longest_repeat\":{longest},\"repeats\":[{}],\"crap_limit\":{},{functions}}}",
+                "{{\"file\":{},\"errors\":0,\"repeat_limit\":{MOST},\"longest_repeat\":{longest},\"repeats\":[{}],\"crap_limit\":{},{functions}}}",
                 diag::json_str(file),
                 list.join(","),
                 risk::LIMIT,
@@ -424,8 +426,8 @@ fn health(options: &Options) -> ExitCode {
             n => format!("{n} repeat(s) over the limit"),
         };
         match longest {
-            0 => println!("{file}: {verdict}, no repeats (a repeat may have at most {most} code lines)"),
-            _ => println!("{file}: {verdict}, longest repeat {longest} code lines (at most {most})"),
+            0 => println!("{file}: {verdict}, no repeats (a repeat may have at most {MOST} code lines)"),
+            _ => println!("{file}: {verdict}, longest repeat {longest} code lines (at most {MOST})"),
         }
         for repeat in shown {
             let copies: Vec<String> = repeat
@@ -495,7 +497,7 @@ fn risk_json(risk: &Risk, source: &Source) -> String {
 }
 
 /// `repeat`, in `source`: each copy with the file it is in.
-fn repeat_json(repeat: &dupes::Repeat, source: &Source) -> String {
+fn repeat_json(repeat: &Repeat, source: &Source) -> String {
     let copies: Vec<String> = repeat
         .copies
         .iter()
@@ -542,8 +544,8 @@ fn print_api(options: &Options) -> ExitCode {
         }
         if is_interface(file) {
             match lang::wit::api(file, &options.wit) {
-                Ok(api) if options.json => println!("{}", api.json(file, 0)),
-                Ok(api) => print!("{}", api.text()),
+                Ok(api) if options.json => println!("{}", front::api_json(&api, file, 0)),
+                Ok(api) => print!("{}", front::api_text(&api)),
                 Err(e) => {
                     eprintln!("{file}: {e}");
                     return ExitCode::from(2);
@@ -557,14 +559,14 @@ fn print_api(options: &Options) -> ExitCode {
         };
         let (found, errors) = api_of(file, &source, &checked);
         match found {
-            Ok(api) if options.json => println!("{}", api.json(file, errors)),
+            Ok(api) if options.json => println!("{}", front::api_json(&api, file, errors)),
             Ok(api) => {
                 if errors > 0 {
                     eprintln!(
                         "{file}: {errors} error(s), so it is not known which functions are pure or suspend: squire check lists them"
                     );
                 }
-                print!("{}", api.text());
+                print!("{}", front::api_text(&api));
             }
             Err(errors) => {
                 for d in &errors {
@@ -605,21 +607,21 @@ fn api_of(file: &str, source: &Source, checked: &Checked) -> (Result<Api, Vec<Di
         Ok(checked) => (Some(&checked.checker), 0),
         Err(errors) => (None, errors.len()),
     };
-    let found = api::of(source, module, checker).map_err(|wrong| wrong.diagnostics());
+    let found = source.api(module, checker).map_err(|wrong| wrong.diagnostics());
     (found, errors)
 }
 
 fn explain(name: Option<&str>) -> ExitCode {
     match name {
         None => {
-            for code in diag::all() {
-                println!("{:<18} {}", code.name, code.title);
+            for (name, title) in diag::codes() {
+                println!("{name:<18} {title}");
             }
             ExitCode::SUCCESS
         }
-        Some(name) => match diag::find(name) {
-            Some(code) => {
-                print!("{}", diag::explain(code));
+        Some(name) => match front::explain(name) {
+            Some(text) => {
+                print!("{text}");
                 ExitCode::SUCCESS
             }
             None => {
@@ -803,7 +805,7 @@ mod tests {
             let source = Source::from(text);
             let checked = checked_source(&source, &wit(), false).unwrap();
             let (found, errors) = api_of("a.sq", &source, &checked);
-            (found.map(|api| api.text()), errors)
+            (found.map(|api| front::api_text(&api)), errors)
         };
         let (found, errors) = api("fn f() -> Int { nope }\nfn g() -> Int { 1 }\n");
         assert_eq!(
@@ -924,7 +926,7 @@ mod tests {
         let Ok(Ok(checked)) = checked_source(&source, &wit(), false) else {
             panic!("it checks")
         };
-        let repeats = dupes::repeats(&checked.source, &checked.program, 2);
+        let repeats = checked.checker.repeats(2);
         assert_eq!(repeats.len(), 1, "{repeats:?}");
         assert_eq!(repeats[0].lines, 3);
         assert_eq!(

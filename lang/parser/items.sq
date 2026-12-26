@@ -1,0 +1,305 @@
+// A statement as a list of items, to find others like it (dupes.sq).
+use @/as_code/plainly
+use @/literals/{quoted, quoted_char}
+use @/notes/Callee
+use @/tree/{Arg, CaseName, Expr, ExprKind, FieldPattern, FieldValue, Form, Function, Maker, Pattern, Stmt, StmtKind, Type}
+
+/// An item of a statement.
+pub record Item {
+    /// The code's shape, a global name or a literal's type, as a hash; or a local name, as
+    /// its number.
+    what: Int,
+    is_local: Bool,
+    /// Whether it is a name being defined (by `let`, a parameter, a loop or a pattern).
+    binds: Bool,
+    /// The name or literal as written, to say what differs; empty for a shape.
+    raw: Str,
+}
+
+/// The items of what it was given.
+pub class Items {
+    /// The names that are local, each with its number.
+    locals: Map<Str, Int>,
+    var all: List<Item>,
+}
+
+pub fn Items.new(locals: Map<Str, Int>) -> Items { Items { locals, all: [] } }
+
+fn Items.label(self, label: Str) { self.literal(ty: label, raw: "") }
+
+/// A literal: its type, and its text to say what differs.
+fn Items.literal(self, ty: Str, raw: Str) { self.all.push(Item { what: ty.hash(), is_local: false, binds: false, raw }) }
+
+fn Items.name(self, name: Str, binds: Bool = false) {
+    let local = self.locals.get(name)
+    self.all.push(Item { what: local.unwrap_or("global {name}".hash()), is_local: local is Some(_), binds, raw: name })
+}
+
+fn Items.ty(self, ty: Option<Type>) { self.label("type {type_text(ty)}") }
+
+fn type_text(ty: Option<Type>) -> Str { match ty { Some(given) => given.code(plainly), None => "none" } }
+
+fn Items.block(self, body: List<Stmt>) {
+    self.label("block {body.len()}")
+    for stmt in body {
+        self.stmt(stmt.kind)
+    }
+}
+
+fn Items.function(self, def: Function) {
+    let generics = def.generics.iter().map(fn(one) { "{one.name}: {one.traits.iter().map(fn(name) { name.means }).to_list().join(" + ")}" }).to_list()
+    self.label("fn {type_text(def.receiver)} {generics.join(", ")} {def.params.len()}")
+    for param in def.params {
+        self.label("param own={param.owned}")
+        self.name(param.name, binds: true)
+        self.ty(param.ty)
+        if let Some(default) = param.default {
+            self.label("default")
+            self.expr(default)
+        }
+    }
+    self.ty(def.ret)
+    self.block(def.body)
+}
+
+/// Add those of a statement.
+pub fn Items.stmt(self, kind: StmtKind) {
+    match kind {
+        .Let { name, ty, value, mutable } => {
+            self.label("let var={mutable}")
+            self.name(name.means, binds: true)
+            self.ty(ty)
+            self.expr(value)
+        }
+        .Unpack { pattern, value } => {
+            self.label("unpack")
+            self.pattern(pattern)
+            self.expr(value)
+        }
+        .LetElse { pattern, value, otherwise, .. } => {
+            self.label("let else")
+            self.expr(value)
+            self.block(otherwise)
+            self.pattern(pattern)
+        }
+        .Type(def) => self.label("type {def.name.means}"),
+        .Trait(def) => self.label("trait {def.name.means}"),
+        .Impl(def) => self.label("impl {def.trait_name.means} for {def.target.means}<{def.args.join(", ")}>"),
+        .Fn(def) => {
+            self.label("fn statement")
+            if let Some(name) = def.name {
+                self.name(name.means, binds: true)
+            }
+            self.function(def)
+        }
+        .Assign { target, op, value } => {
+            self.label("assign {match op { Some(joined) => joined.shown(), None => "" }}")
+            self.expr(target)
+            self.expr(value)
+        }
+        .Return(value) => {
+            self.label("return {value is Some(_)}")
+            self.optional(value)
+        }
+        .Yield(value) => {
+            self.label("yield")
+            self.expr(value)
+        }
+        .Break => self.label("break"),
+        .Continue => self.label("continue"),
+        .ToElse => self.label("to else"),
+        .Contract(claim) => {
+            self.label("contract {claim.ensures}")
+            self.expr(claim.condition)
+        }
+        .Test { name, .. } => self.label("test {name}"),
+        .Expr(expr) => {
+            self.label("expr")
+            self.expr(expr)
+        }
+    }
+}
+
+fn Items.optional(self, expr: Option<Expr>) {
+    if let Some(given) = expr {
+        self.expr(given)
+    }
+}
+
+fn Items.exprs(self, what: Str, exprs: List<Expr>) {
+    self.label("{what} {exprs.len()}")
+    for expr in exprs {
+        self.expr(expr)
+    }
+}
+
+fn Items.args(self, args: List<Arg>) {
+    for arg in args {
+        if let Some(parameter) = arg.name {
+            self.label("name {parameter.name}")
+        }
+    }
+    self.exprs("args", args.iter().map(fn(arg) { arg.value }).to_list())
+}
+
+fn Items.expr(self, expr: Expr) {
+    let kind = expr.runs()
+    if let Some(name) = leaf_name(kind) {
+        return self.name(name)
+    }
+    match kind {
+        .Nil => self.label("nil"),
+        .Bool(b) => self.literal(ty: "Bool", raw: "{b}"),
+        .Int(n) => self.literal(ty: expr.literal_type(), raw: n.shown()),
+        .Float(x) => self.literal(ty: "Float", raw: "{x}"),
+        .Char(c) => self.literal(ty: expr.literal_type(), raw: quoted_char(c)),
+        .Str(s) => self.literal(ty: "Str", raw: quoted(s)),
+        .List(items) => self.exprs("list", items),
+        .Tuple(items) => self.exprs("tuple", items),
+        .Var(_) | .Argument(_) => {}
+        .Case(case) => self.label("case {case.meaning()}"),
+        .Not(value) => self.exprs("not", [value]),
+        .Negative(value) => self.exprs("negative", [value]),
+        .Await(value) => self.exprs("await", [value]),
+        .Start(call) => self.exprs("start", [call]),
+        .Try(value) => self.exprs("try", [value]),
+        .Field { base, name } => self.exprs("field {name}", [base]),
+        .Binary { op, left, right } => self.exprs("binary {op.shown()}", [left, right]),
+        .Index { base, index } => self.exprs("index", [base, index]),
+        .Available(asked) => self.label("available {asked.name.means}"),
+        .Call { callee, args } => {
+            match expr.note.callee {
+                // `Counter(args)`: its static function `new`.
+                Some(.Static(name)) => self.label("call {name}"),
+                _ => self.exprs("call", [callee]),
+            }
+            self.args(args)
+        }
+        .Method { base, name, args } => {
+            self.exprs("method {name} {called(expr.note.callee)}", [base])
+            self.args(args)
+        }
+        .Fn(def) => self.function(def),
+        _ => self.longer(kind),
+    }
+}
+
+/// The name that is all of an expression, if one is.
+fn leaf_name(kind: ExprKind) -> Option<Str> { match kind { .Var(name) | .Argument(name) => Some(name.means), _ => None } }
+
+/// The type of a literal that is a number or a character.
+fn Expr.literal_type(self) -> Str { match self.note.ty { Some(ty) => ty.shown(), None => "" } }
+
+/// What a method's call runs.
+fn called(callee: Option<Callee>) -> Str {
+    match callee {
+        Some(.Method(name)) => "method {name}",
+        Some(.Static(name)) => "static {name}",
+        Some(.Trait(name)) => "trait {name}",
+        Some(.Cases(name)) => "cases {name}",
+        Some(.CaseIndex) => "index",
+        Some(.Builtin) | None => "",
+    }
+}
+
+/// Those of an expression that has blocks or arms, or of a record or a string with code in it.
+fn Items.longer(self, kind: ExprKind) {
+    match kind {
+        .Block(body) | .Body(body) => self.block(body),
+        .Defer { body, cleanup } => {
+            self.label("defer")
+            self.block(cleanup)
+            self.block(body)
+        }
+        .If { cond, then, otherwise } => {
+            self.label("if {otherwise is Some(_)}")
+            self.expr(cond)
+            self.block(then)
+            self.optional(otherwise)
+        }
+        .IfAll { all, otherwise } => self.exprs("if all", [all, otherwise]),
+        .While { cond, body } => {
+            self.exprs("while", [cond])
+            self.block(body)
+        }
+        .WhileLet { pattern, value, body, .. } => {
+            self.exprs("while let", [value])
+            self.pattern(pattern)
+            self.block(body)
+        }
+        .For { name, items, body, .. } => {
+            self.label("for")
+            self.name(name, binds: true)
+            self.expr(items)
+            self.block(body)
+        }
+        .Interp(pieces) => {
+            self.label("interp {pieces.len()}")
+            for piece in pieces {
+                match piece {
+                    .Text(text) => self.literal(ty: "text", raw: quoted(text)),
+                    .Code(code) => self.expr(code),
+                }
+            }
+        }
+        .Record { maker, fields, base } => {
+            self.label("record {made(maker)} {fields.len()} {base is Some(_)}")
+            for FieldValue { name, value } in fields {
+                self.exprs("field {name}", [value])
+            }
+            self.optional(base)
+        }
+        .Match { subject, arms, form } => {
+            self.label("{form_name(form)} {arms.len()}")
+            self.expr(subject)
+            for arm in arms {
+                self.pattern(arm.pattern)
+                if let Some(guard) = arm.guard {
+                    self.exprs("guard", [guard])
+                }
+                self.expr(arm.body)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn form_name(form: Form) -> Str { match form { .Match => "match", .IfLet => "if let", .IfLetElse => "if let else", .Ensures => "ensures", .Is => "is" } }
+
+/// The case by its whole name: `Kind.Folder`.
+fn CaseName.meaning(self) -> Str { "{self.owner.means}.{self.name}" }
+
+/// The label of what a `Name { ... }` makes, or takes apart.
+fn made(maker: Maker) -> Str { match maker { .Record(name) => name.means, .Case(case) => "case {case.meaning()}" } }
+
+fn Items.patterns(self, what: Str, patterns: List<Pattern>) {
+    self.label("{what} pattern {patterns.len()}")
+    for pattern in patterns {
+        self.pattern(pattern)
+    }
+}
+
+fn Items.pattern(self, pattern: Pattern) {
+    match pattern {
+        .Any => self.label("_"),
+        .Bind(name) => {
+            self.label("bind")
+            self.name(name.means, binds: true)
+        }
+        .Case { case, inner } => self.patterns("case {case.meaning()}", match inner { Some(within) => [within], None => [] }),
+        .Fields { maker, fields, rest } => {
+            self.label("fields pattern {made(maker)} {fields.len()} {rest}")
+            for FieldPattern { name, pattern: of } in fields {
+                self.patterns("field {name}", [of])
+            }
+        }
+        .Tuple(parts) => self.patterns("tuple", parts),
+        .Or(either) => self.patterns("either", either),
+        .Int(_) => self.literal(ty: "pattern Int", raw: pattern.code()),
+        .Char(_) => self.literal(ty: "pattern Char", raw: pattern.code()),
+        .Range { .. } => self.literal(ty: "pattern range", raw: pattern.code()),
+        .Str(text) => self.literal(ty: "pattern Str", raw: quoted(text)),
+        .Bool(_) => self.literal(ty: "pattern Bool", raw: pattern.code()),
+        .Const(name) => self.literal(ty: "pattern const", raw: name.means),
+    }
+}

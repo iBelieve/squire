@@ -5,7 +5,7 @@ use @/compiling/Part
 use @/constants/Data
 use @/package/Problem
 use @/program/Shown
-use @/purity/{Pure, Purity}
+use @/purity/Purity
 use @/run_data/{Reader, Values}
 use @/run_hoist/Defined
 use @/run_machine/Machine
@@ -240,14 +240,6 @@ fn Purity.of_named(self, stmt: Stmt) -> Str {
 
 fn Checker.is_function(self, name: Str) -> Bool { match self.known.globals.get(name) { Some(global) => global.kind == .Fn, None => false } }
 
-fn Pure.brief(self) -> Str {
-    match self {
-        .Yes => "pure",
-        .IfPassed => "pure if its arguments are",
-        .No(_) => "not pure",
-    }
-}
-
 fn as_error(error: Str) -> Str { if error.starts_with("error: ") { error } else { "error: {error}" } }
 
 /// Go back to what there was before an input, which failed with `error`. Gives the lines to show.
@@ -255,8 +247,8 @@ fn Runner.forget(self, before: Defined, error: Str) -> List<Str> {
     let machine = self.machine
     machine.end_tasks()
     // Resources that it put in globals go with it.
-    let had = before.values.iter().map(fn(one) { one.1 }).flatten().filter(Value.owns).to_list()
-    let doomed = self.program.owned().iter().filter(fn(value) { !had.iter().any(fn(old) { is_same_resource(old, value) }) }).to_list()
+    let had = all_resources(before.values.iter().map(fn(one) { one.1 }).flatten().to_list())
+    let doomed = new_resources(values: self.program.owned(), had)
     self.program.undo(before)
     machine.begin()
     machine.retired = list(doomed)
@@ -265,8 +257,37 @@ fn Runner.forget(self, before: Defined, error: Str) -> List<Str> {
     match dropped { Err(why) => lines + [as_error(why)], Ok(_) => lines }
 }
 
+/// The resources that the values are or have in them, and those in lists of them.
+fn all_resources(values: List<Value>) -> List<Value> {
+    var all: List<Value> = []
+    for value in values {
+        for one in value.add_resources([]) {
+            all.push(one)
+            if let .List(listed) = one {
+                all.push_all(all_resources(listed.of.all))
+            }
+        }
+    }
+    all
+}
+
+/// The resources that the values are or have in them, without those of `had`: of a new list,
+/// its items, as an old one can be in it.
+fn new_resources(values: List<Value>, had: List<Value>) -> List<Value> {
+    var new: List<Value> = []
+    for value in values {
+        for one in value.add_resources([]) {
+            if had.iter().any(fn(old) { is_same_resource(old, one) }) {
+                continue
+            }
+            match one { .List(listed) => new.push_all(new_resources(values: listed.of.all, had)), _ => new.push(one) }
+        }
+    }
+    new
+}
+
 fn is_same_resource(a: Value, b: Value) -> Bool symmetric(a, b) {
-    match (a, b) { (.Object(x), .Object(y)) => x === y, _ => false }
+    match (a, b) { (.Object(x), .Object(y)) => x === y, (.List(x), .List(y)) => x === y, _ => false }
 }
 
 /// Drop all that the inputs defined. Gives the lines to show.

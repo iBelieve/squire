@@ -3,7 +3,7 @@
 use @/notes/Note
 use @/run_code/Place
 use @/run_plan/{Known, Plan, hidden}
-use @/run_value/{Shape, Value}
+use @/run_value/{Shape, Value, case_with}
 use @/tree/{CaseName, Expr, ExprKind, FieldValue, Function, Maker, Op as Sign, Part}
 use @/types/Ty
 use @/walk/any_in
@@ -59,7 +59,7 @@ fn Plan.constant(self, expr: Expr, kind: ExprKind) -> Option<Value> {
         .Float(x) => Some(.Float(x)),
         .Char(ch) => Some(if expr.ty().open() is .Integer(_) { Value.Integer { width: .U8, n: int(ch) } } else { .Char(ch) }),
         .Str(text) => Some(.Str(text)),
-        .Case(case) => Some(.Case { kind: self.program.kind(case.whole()), holds: .Nothing }),
+        .Case(case) => Some(case_with(self.program.kind(case.whole()), .Nothing)),
         _ => None,
     }
 }
@@ -144,11 +144,11 @@ pub fn Plan.value(self, expr: Expr) -> Result<Int, Str> {
     Ok(at)
 }
 
-/// The value of `expr`, kept while `next` is worked out.
-fn Plan.value_before(self, expr: Expr, next: Expr) -> Result<Int, Str> {
+/// The value of `expr`, kept while all of `next` are worked out.
+pub fn Plan.value_before(self, expr: Expr, next: List<Expr>) -> Result<Int, Str> {
     let at = self.value(expr)?
     let Some(name) = expr.variable() else { return Ok(at) }
-    match self.lookup(name) { Some(Known { is_var: true, .. }) if next.may_assign() => {}, _ => return Ok(at) }
+    match self.lookup(name) { Some(Known { is_var: true, .. }) if next.iter().any(Expr.may_assign) => {}, _ => return Ok(at) }
     let kept = self.place()
     self.emit(.Copy { from: at, to: kept })
     Ok(kept)
@@ -315,7 +315,7 @@ fn Plan.part_of(self, expr: Expr, base: Expr, of: Int, to: Int) {
 
 fn Plan.index(self, expr: Expr, base: Expr, index: Expr, to: Int) -> Result<Nil, Str> {
     let holds = self.held.len()
-    let from = self.value_before(expr: base, next: index)?
+    let from = self.value_before(expr: base, next: [index])?
     if !base.stays() {
         self.hold(base.ty(), from)
     }
@@ -346,7 +346,7 @@ fn Plan.binary(self, expr: Expr, op: Sign, left: Expr, right: Expr, to: Int) -> 
         return self.either(expr, op is .And, left, right, to)
     }
     let ty = left.ty()
-    let a = self.value_before(expr: left, next: right)?
+    let a = self.value_before(expr: left, next: [right])?
     // A number in the code needs no place.
     if ty == .Integer(.S64) and let .Int(n) = right.runs() and right.ty() == .Integer(.S64) && !(op is .To) {
         self.emit(.IntsBy { sign: op, a, by: n.held(), to })
@@ -355,6 +355,11 @@ fn Plan.binary(self, expr: Expr, op: Sign, left: Expr, right: Expr, to: Int) -> 
     let b = self.value(right)?
     if op is .To {
         self.emit(.Make(.Range { start: a, end: b, to }))
+    } else if op is .Equal | .NotEqual && (ty.open() is .Named { .. } | .Param(_)) {
+        self.emit(.Flow(.Equal { a, b, to }))
+        if op is .NotEqual {
+            self.emit(.Make(.Not(to)))
+        }
     } else {
         self.math(op, ty, a, b, to)
     }

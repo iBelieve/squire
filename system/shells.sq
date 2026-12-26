@@ -25,6 +25,9 @@ interface Shells {
         doing: Doing,
         /// Whether its last command failed.
         has_failed: Bool,
+        /// What was typed after the line that ended the shell, once it is
+        /// `Over`: for the next one on the same terminal.
+        unread: Bytes,
     }
 
     /// A shell, with a folder it is in and what it spawned.

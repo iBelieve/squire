@@ -13,7 +13,7 @@ use @/types/{INT, Ty}
 pub enum Floats {
     /// As numbers, like `<`: a NaN is not before, after or equal to anything.
     Numbers,
-    /// Each at a place of its own, like `sort`: -0.0 before 0.0, and NaNs at the ends.
+    /// Each at a place of its own, like `sort`: -0.0 before 0.0, and NaNs last.
     Placed,
 }
 
@@ -145,9 +145,11 @@ fn Gen.must_equal(self, ty: Ty) -> Result<Nil, Str> {
 fn Compiler.equal(self, ty: Ty) -> Result<Int, Str> {
     let val = self.shapes.val(ty)
     self.helper("equal", ty, [val, val], Some(.I32), fn(gen) {
-        // The same object is equal to itself.
-        gen.emit_all([.LocalGet(0), .LocalGet(1), REF_EQ])
-        gen.gives_if(1)
+        // The same object is equal to itself, unless a NaN can be in it.
+        if !self.holds_float(ty, []) {
+            gen.emit_all([.LocalGet(0), .LocalGet(1), REF_EQ])
+            gen.gives_if(1)
+        }
         if ty is .Range {
             let range = self.m.rt_type("range")
             for field in [0, 1] {
@@ -181,6 +183,31 @@ fn Compiler.equal(self, ty: Ty) -> Result<Int, Str> {
         gen.emit(.I32(1))
         Ok(nil)
     })
+}
+
+/// Whether a value of the type can have a Float in it: one of a list or a class is not, as those
+/// are equal to themselves whatever they hold. `within` are the types that this one is in.
+fn Compiler.holds_float(self, ty: Ty, within: List<Ty>) -> Bool {
+    if ty is .Float {
+        return true
+    }
+    if within.contains(ty) || ty is .Range || self.is_object(ty) {
+        return false
+    }
+    let inner = within + [ty]
+    match self.shapes.shape_of(ty) {
+        Some(.Record { fields, .. }) => fields.iter().any(fn(field) { self.holds_float(field.1, inner) }),
+        Some(.Enum { cases, .. }) => cases.iter().any(fn(one) { one.fields().iter().any(fn(field) { self.holds_float(field.1, inner) }) }),
+        _ => false,
+    }
+}
+
+/// Whether it is a Map, a Set or a class.
+fn Compiler.is_object(self, ty: Ty) -> Bool {
+    match ty {
+        .Named { name, .. } => collection(ty) is Some(_) || self.checker.known.types[name].is_class,
+        _ => false,
+    }
 }
 
 /// The function that Squire code has to compare these: the prelude's for a Map, and what a

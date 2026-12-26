@@ -74,7 +74,7 @@
 //! as the REPL does to show it with a function's type (`lang/parser/purity.sq`).
 //!
 //! What a package or a WIT interface offers other code, with its signatures,
-//! is what `squire api` prints: see [`api`].
+//! is what `squire api` prints: see `lang/parser/api.sq`.
 //!
 //! `test "name" { ... }` blocks beside the code are its unit tests, which
 //! `squire test` runs both ways and builds leave out: see [`testing`]. It
@@ -91,7 +91,6 @@
 //! see [`data`].
 
 pub mod abi;
-pub mod api;
 pub mod ast;
 pub mod builtins;
 pub mod check;
@@ -99,14 +98,10 @@ pub mod compile;
 pub mod comptime;
 pub mod data;
 pub mod diag;
-pub mod dupes;
-pub mod expand;
 pub mod export;
-pub mod fix;
 pub mod front;
 pub mod lexer;
 pub mod module;
-pub mod only_tests;
 pub mod package;
 pub mod parser;
 pub mod property;
