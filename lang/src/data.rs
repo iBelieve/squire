@@ -22,7 +22,8 @@
 //!   `-1.5`, `true`, `'a'`, `"text"`, `[1, 2]`, an enum's case, with what
 //!   it holds (`.Fast`, `.Device("uart")`, `.Size { width: 3 }`), or a
 //!   record, in braces and without its type's name: `size: { width: 3 }`.
-//!   An `Option`'s value is written without `Some`.
+//!   An `Option`'s value is written without `Some`, and a `Located<Int>`,
+//!   which tells a program the value's line too, as an `Int`.
 //! - `field value`, an item: a field that is a `List` has a line for each
 //!   of its items, in order. If they are records, the value goes into the
 //!   field called `name`, which the record has to have, and braces hold the
@@ -57,6 +58,9 @@ use std::rc::Rc;
 
 /// A data file's extension.
 pub const EXTENSION: &str = "sqd";
+
+/// The prelude's record of a value and its line.
+const LOCATED: &str = "Located";
 
 /// How deep a file's lists and braces may nest.
 const MAX_NESTING: usize = 64;
@@ -549,7 +553,7 @@ impl Reader<'_> {
             };
             set[i] = true;
             // A name here needs no quotes.
-            values[i] = match (&value.node, &fields[i].1) {
+            values[i] = match (&value.node, Self::written(&fields[i].1)) {
                 (Raw::Name(text), TypeExpr::Named(ty, _)) if &**ty == "Str" => {
                     Some(At::new(value.pos, Value::Str(text.clone())))
                 }
@@ -649,8 +653,18 @@ impl Reader<'_> {
         }
     }
 
+    /// The type a file has a value of for a `ty`: what the prelude's `Located`
+    /// holds, as each value here has its place anyway.
+    fn written(ty: &TypeExpr) -> &TypeExpr {
+        match ty {
+            TypeExpr::Named(name, args) if &**name == LOCATED && args.len() == 1 => Self::written(&args[0]),
+            _ => ty,
+        }
+    }
+
     /// The item an entry adds to a list of `ty`s.
     fn item(&mut self, entry: &Entry, ty: &TypeExpr) -> Option<At<Value>> {
+        let ty = Self::written(ty);
         let field = &entry.field;
         if let Some(name) = self.record_type(ty) {
             let more = entry.more.as_deref().unwrap_or(&[]);
@@ -708,6 +722,7 @@ impl Reader<'_> {
     /// `raw` as a `ty`, for `field`.
     fn value(&mut self, raw: &At<Raw>, ty: &TypeExpr, field: &str) -> Option<At<Value>> {
         let pos = raw.pos;
+        let ty = Self::written(ty);
         if let Some((name, base)) = self.refined(ty) {
             let value = self.value(raw, &base, field)?;
             return self.keeps_rules(name, value);
@@ -803,6 +818,12 @@ impl Reader<'_> {
     /// The default `expr` of a field of type `ty`, as if it were written
     /// at `pos`.
     fn default(&mut self, expr: &Expr, ty: &TypeExpr, pos: Pos) -> Option<At<Value>> {
+        if !std::ptr::eq(Self::written(ty), ty)
+            && let (Expr::Record(_, fields, ..), TypeExpr::Named(_, args)) = (expr, ty)
+            && let Some((_, value)) = fields.iter().find(|(f, _)| &**f == "value")
+        {
+            return self.default(value, &args[0], pos);
+        }
         if let Some((name, base)) = self.refined(ty) {
             let value = self.default(expr, &base, pos)?;
             return self.keeps_rules(name, value);

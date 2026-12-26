@@ -20,6 +20,8 @@ pub record Provided {
     per_app: Bool
     /// The component that exports it, by number.
     by: Int
+    /// Where a data file says so.
+    at: Str
 }
 
 /// Whether each service that uses the component gets an instance of it.
@@ -43,18 +45,18 @@ pub fn services_in(files: List<DataFile>, components: List<Component>) -> Result
     var services: List<Service> = []
     for file in files.sort_by(fn(f) { f.folder() }) {
         let manifest = Manifest.from_sqd(file.text).map_err(fn(e) { "{file.path}: {e}" })?
-        file.refuse(repeats(manifest.provide.iter().map(fn(p) { p.name }).to_list(), "provided"))?
-        let name = file.folder()
-        services.push(service(name, manifest, parts[name])?)
+        file.refuse(repeats(names(manifest.provide, fn(p) { p.name }), "provided"))?
+        services.push(service(file, manifest, parts[file.folder()])?)
     }
     Ok(services)
 }
 
-/// The service `name`, if each interface it provides is one that one of its
-/// components exports.
-fn service(name: Str, manifest: Manifest, components: List<Component>) -> Result<Service, Str> {
+/// The service whose `file` holds `manifest`, if each interface it provides is
+/// one that one of its components exports.
+fn service(file: DataFile, manifest: Manifest, components: List<Component>) -> Result<Service, Str> {
+    let name = file.folder()
     var provides: List<Provided> = []
-    for p in manifest.provide {
+    for Located { line, value: p } in manifest.provide {
         var exported: List<(Int, Str)> = []
         for (i, component) in components.iter().enumerate() {
             for export in component.exports {
@@ -62,46 +64,53 @@ fn service(name: Str, manifest: Manifest, components: List<Component>) -> Result
             }
         }
         if exported.len() == 0 {
-            return Err("the service {name} provides {p.name}, but none of its components exports it")
+            return Err(file.wrong(line, "none of the service's components exports {p.name}"))
         }
         let (by, full) = exported[0]
         if exported.len() > 1 {
             let (other, its) = exported[1]
-            return Err("the service {name} provides {p.name}, which could be {full} of {components[by].name()} or {its} of {components[other].name()}")
+            return Err(file.wrong(line, "{p.name} could be {full} of {components[by].name()} or {its} of {components[other].name()}"))
         }
-        provides.push(Provided { interface: full, restricted: p.restricted, per_app: p.per_app, by })
+        provides.push(Provided { interface: full, restricted: p.restricted, per_app: p.per_app, by, at: file.at(line) })
     }
-    for p in provides {
-        if let Some(q) = provides.iter().find(fn(q) { q.by == p.by && q.per_app != p.per_app }) {
-            return Err("the service {name} provides {squire_name(p.interface)} and {squire_name(q.interface)} from {components[p.by].name()}: both have to be per app, or neither")
+    for (i, q) in provides.iter().enumerate() {
+        if let Some(p) = provides[0..i].iter().find(fn(p) { q.by == p.by && q.per_app != p.per_app }) {
+            let both = "{squire_name(p.interface)} and {squire_name(q.interface)} are both from {components[p.by].name()}"
+            return Err(file.wrong(manifest.provide[i].line, "{both}: both have to be per app, or neither"))
         }
     }
     Ok(Service { name, provides, components })
 }
 
 /// What the init file starts.
-pub fn read_starts(file: DataFile) -> Result<List<Start>, Str> {
+pub fn read_starts(file: DataFile) -> Result<List<Located<Start>>, Str> {
     let starts = Init.from_sqd(file.text).map_err(fn(e) { "{file.path}: {e}" })?.start
-    var wrong = repeats(starts.iter().map(fn(s) { s.name }).to_list(), "started")
-    for start in starts {
-        for host in start.allow {
+    var wrong = repeats(names(starts, fn(s) { s.name }), "started")
+    for Located { value: start, .. } in starts {
+        for Located { line, value: host } in start.allow {
             if !is_host(host) {
-                wrong.push("{start.name} is allowed \"{host}\", which is not a host, like \"example.com\" or \"*.example.com\"")
+                let why = "{start.name} is allowed \"{host}\", which is not a host, like \"example.com\" or \"*.example.com\""
+                wrong.push(Located { line, value: why })
             }
         }
         wrong.push_all(repeats(start.give, "given to {start.name}"))
         wrong.push_all(repeats(start.allow, "allowed for {start.name}"))
     }
-    file.refuse(wrong)?
+    file.refuse(wrong.sort_by(fn(one) { one.line }))?
     Ok(starts)
 }
 
+/// What `name` calls each of `items`, on its line.
+fn names<T>(items: List<Located<T>>, name: sync fn(T) -> Str) -> List<Located<Str>> {
+    items.iter().map(fn(one) { Located { line: one.line, value: name(one.value) } }).to_list()
+}
+
 /// An error for each of `names` that was there before, which `done` words.
-fn repeats(names: List<Str>, done: Str) -> List<Str> {
+fn repeats(names: List<Located<Str>>, done: Str) -> List<Located<Str>> {
     var seen: Set<Str> = Set()
-    var wrong: List<Str> = []
-    for name in names {
-        if seen.contains(name) { wrong.push("{name} is {done} twice") }
+    var wrong: List<Located<Str>> = []
+    for Located { line, value: name } in names {
+        if seen.contains(name) { wrong.push(Located { line, value: "{name} is {done} twice" }) }
         seen.insert(name)
     }
     wrong

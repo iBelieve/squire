@@ -125,7 +125,7 @@ test "an import can have every provider" {
     assert_eq(links_of("shell", [shell], "start shell"), ["link files {{ from: .Every([]) }}", "link volumes {{ from: .Every([]) }}"])
     // One of them has to be given.
     let services = [volumes("fat"), volumes("ext4", provides: "provide Volumes {{ restricted: true }}"), shell]
-    assert_eq(error(services, "start shell"), "Volumes is restricted: it needs `give Volumes` under `start shell` in the init file")
+    assert_eq(error(services, "start shell"), "Volumes is restricted: it needs `give Volumes` under `start shell`, init.sqd: line 1")
     assert_eq(links_of("shell", services, "start shell {{ give Volumes }}"), both)
 }
 
@@ -149,7 +149,7 @@ test "types come from every provider" {
     let files = "{FILES} with every {VOLUMES}"
     // A restricted one needs a `give` of its own.
     let services = [volumes("fat", provides: "provide Volumes\nprovide Files {{ restricted: true }}"), app("shell", ["every {VOLUMES}", files])]
-    assert_eq(error(services, "start shell"), "Files is restricted: it needs `give Files` under `start shell` in the init file")
+    assert_eq(error(services, "start shell"), "Files is restricted: it needs `give Files` under `start shell`, init.sqd: line 1")
     assert_eq(links_of("shell", services, "start shell {{ give Files }}")[0], r#"link files { from: .Every(["fat"]) }"#)
     // Two that share it.
     let archives = "squire:storage/archives@0.1.0"
@@ -200,7 +200,7 @@ test "what works for a service gets what it is given" {
     let services = [storage(), network(), shell, app("terminal", [shells]), app("ssh", [shells])]
     let init = "start terminal {{ give Launcher, give Zones, give Shells, allow \"a.example\" }}\nstart ssh {{ give Launcher, give Zones, give Shells, config: \"system/keys\" }}"
     assert_eq(graph(services, init), Ok(NESTED_GRAPH))
-    assert_eq(error(services, "start terminal {{ give Shells, give Zones }}"), "Launcher is restricted: it needs `give Launcher` under `start terminal` in the init file")
+    assert_eq(error(services, "start terminal {{ give Shells, give Zones }}"), "Launcher is restricted: it needs `give Launcher` under `start terminal`, init.sqd: line 1")
 }
 
 // A service cannot get hosts that are not its own, nor an egress that nothing
@@ -260,7 +260,7 @@ test "a provider is there, and the only one" {
     let of = "linking {FILES} of services/shell/shell.wasm"
     assert_eq(graph([shell], "start shell"), Err("{of}: no service in the image provides {FILES}"))
     let other = system("other", [FILES], provides: "provide Files")
-    assert_eq(graph([storage(), other, shell], "start shell"), Err("{of}: the services other and storage both provide Files: only one may"))
+    assert_eq(graph([storage(), other, shell], "start shell"), Err("{of}: services/other/service.sqd: line 1 and services/storage/service.sqd: line 1 both provide Files: only one may"))
     let twins = service("twins", [
         component("twins/main", imports: [FILES], exports: ["run"]),
         component("twins/a", exports: [FILES]),
@@ -272,7 +272,7 @@ test "a provider is there, and the only one" {
 test "restricted interfaces are given" {
     let services = [storage(), app("shell", [ZONES, LAUNCHER])]
     for (gives, needs) in [("Launcher", "Zones"), ("Zones", "Launcher")] {
-        assert_eq(error(services, "start shell {{ give {gives} }}"), "{needs} is restricted: it needs `give {needs}` under `start shell` in the init file")
+        assert_eq(error(services, "start shell {{ give {gives} }}"), "{needs} is restricted: it needs `give {needs}` under `start shell`, init.sqd: line 1")
     }
     // To a service that is only used, not started.
     let indexer = service("indexer", [component("indexer/indexer", imports: [ZONES], exports: [SEARCH])], provides: "provide Search")
@@ -281,17 +281,17 @@ test "restricted interfaces are given" {
 }
 
 test "what the init file says is used" {
-    let unused = "the init file gives Files to shell, which does not use it, or could use it anyway"
-    assert_eq(error([storage(), app("shell", [FILES])], "start shell {{ give Files, give Launcher }}"), unused)
-    let no_egress = "the init file allows shell hosts, but neither it nor what it uses needs Egress for it"
-    assert_eq(error([app("shell", [])], "start shell {{ allow \"example.com\" }}"), no_egress)
+    let unused = "init.sqd: line 3: shell is given Files, which it does not use, or could use anyway"
+    assert_eq(error([storage(), app("shell", [FILES])], "start shell {{\n    // It needs no give.\n    give Files\n    give Launcher\n}}"), unused)
+    let no_egress = "init.sqd: line 2: shell is allowed hosts, but neither it nor what it uses needs Egress for it"
+    assert_eq(error([app("shell", [])], "start shell {{\n    allow \"example.com\"\n}}"), no_egress)
 }
 
 test "the init file starts what runs" {
-    assert_eq(error([], "start shell"), "the init file starts shell, but there is no such service")
-    assert_eq(error([storage()], "start storage"), "the init file starts storage, but none of its components exports run")
+    assert_eq(error([], "start shell"), "init.sqd: line 1: there is no service shell")
+    assert_eq(error([storage()], "start storage"), "init.sqd: line 1: none of the components of storage exports run")
     let two = service("two", [component("two/a", exports: ["run"]), component("two/b", exports: ["run"])])
-    assert_eq(error([two], "start two"), "the init file starts two, but a and b both export run")
+    assert_eq(error([two], "\nstart two"), "init.sqd: line 2: a and b of two both export run")
 }
 
 /// A service whose driver has this import.
@@ -309,7 +309,7 @@ test "devices are for drivers" {
     assert_eq(error([driver(other)], "start shell"), "the kernel has no device for pci:8086,100e")
     assert_eq(error([storage(), driver(DISK)], "start shell"), "the device for virtio:blk is linked to virtio-blk already")
     assert_eq(error([driver(LAUNCHER)], "start shell {{ give Launcher }}"), "Launcher is restricted, and a driver is given nothing restricted")
-    assert_eq(error([app("shell", [POWER])], "start shell"), "Power is restricted: it needs `give Power` under `start shell` in the init file")
+    assert_eq(error([app("shell", [POWER])], "start shell"), "Power is restricted: it needs `give Power` under `start shell`, init.sqd: line 1")
 }
 
 // A driver uses what services provide, not the insides of its own.

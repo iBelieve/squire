@@ -3,7 +3,7 @@
 pub record Service {
     /// What it does, in a line.
     description: Str = ""
-    provide: List<Provide> = []
+    provide: List<Located<Provide>> = []
 }
 
 /// An interface other services and apps can use.

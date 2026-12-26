@@ -13,11 +13,12 @@ fn provided(provides: Str) -> Result<List<Service>, Str> {
 }
 
 test "services provide what one component exports" {
+    let path = "services/s/service.sqd"
     let interfaces = provided("provide Files\nprovide Zones")?[0].provides.iter().map(fn(p) { p.interface }).to_list()
     assert_eq(interfaces, [FILES, ZONES])
-    assert_eq(provided("provide Egress"), Err("the service s provides Egress, but none of its components exports it"))
-    assert_eq(provided("provide BlockDevice"), Err("the service s provides BlockDevice, which could be {BLOCK} of a or {BLOCK} of b"))
-    assert_eq(provided("provide Files {{ per_app: true }}\nprovide Zones"), Err("the service s provides Files and Zones from a: both have to be per app, or neither"))
+    assert_eq(provided("provide Egress"), Err("{path}: line 1: none of the service's components exports Egress"))
+    assert_eq(provided("provide BlockDevice"), Err("{path}: line 1: BlockDevice could be {BLOCK} of a or {BLOCK} of b"))
+    assert_eq(provided("provide Files {{ per_app: true }}\nprovide Zones"), Err("{path}: line 2: Files and Zones are both from a: both have to be per app, or neither"))
 }
 
 test "a component is in a service's folder" {
@@ -36,9 +37,9 @@ test "a component is in a service's folder" {
 
 test "repeats are errors" {
     let path = "services/s/service.sqd"
-    assert_eq(provided("provide A\nprovide A {{ restricted: true }}"), Err("{path}: A is provided twice"))
+    assert_eq(provided("provide A\nprovide A {{ restricted: true }}"), Err("{path}: line 2: A is provided twice"))
     let text = "start shell {{ give A, give B, give A }}\nstart shell {{ allow \"a.b\", allow \"a.b\" }}"
-    assert_eq(read_starts(DataFile { path: "i.sqd", text }), Err("i.sqd: shell is started twice\ni.sqd: A is given to shell twice\ni.sqd: a.b is allowed for shell twice"))
+    assert_eq(read_starts(DataFile { path: "i.sqd", text }), Err("i.sqd: line 1: A is given to shell twice\ni.sqd: line 2: shell is started twice\ni.sqd: line 2: a.b is allowed for shell twice"))
 }
 
 test "a data file's errors say where they are" {
@@ -52,7 +53,7 @@ test "allowed hosts are hosts" {
         assert(allow(host) is Ok(_), host)
     }
     for host in ["", "*.", "a.com b.com", "a.com # x", "dns"] {
-        let why = "i.sqd: shell is allowed \"{host}\", which is not a host, like \"example.com\" or \"*.example.com\""
+        let why = "i.sqd: line 1: shell is allowed \"{host}\", which is not a host, like \"example.com\" or \"*.example.com\""
         assert_eq(allow(host), Err(why))
     }
     assert(allow("a.com\\nrun shell-egress dns 1.2.3.4") is Err(_), "a line end is in no host")

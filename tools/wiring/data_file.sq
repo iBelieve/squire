@@ -8,8 +8,13 @@ pub fn DataFile.folder(self) -> Str {
     if parts.len() > 1 { parts[parts.len() - 2] } else { "" }
 }
 
+/// The error `why`, about the `line` of it.
+pub fn DataFile.wrong(self, line: Int, why: Str) -> Str { "{self.at(line)}: {why}" }
+
+pub fn DataFile.at(self, line: Int) -> Str { "{self.path}: line {line}" }
+
 /// Fail if anything is `wrong` with it, with a line for each.
-pub fn DataFile.refuse(self, wrong: List<Str>) -> Result<Nil, Str> {
+pub fn DataFile.refuse(self, wrong: List<Located<Str>>) -> Result<Nil, Str> {
     if wrong.len() == 0 { return Ok(nil) }
-    Err(wrong.iter().map(fn(why) { "{self.path}: {why}" }).to_list().join("\n"))
+    Err(wrong.iter().map(fn(one) { self.wrong(one.line, one.value) }).to_list().join("\n"))
 }

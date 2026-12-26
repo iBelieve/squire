@@ -62,6 +62,6 @@ provide Wiring {
     /// The graph for the services that these components are in, by the init
     /// file and the `service.sqd` of each service.
     fn wire(init: DataFile, services: List<DataFile>, components: List<Component>) -> Result<Str, Str> {
-        link(services_in(services, components)?, read_starts(init)?)
+        link(services_in(services, components)?, init, read_starts(init)?)
     }
 }

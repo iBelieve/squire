@@ -1,6 +1,7 @@
 // How the services are linked: main.sq has the rules.
 use @/component/{Component, Import}
 use @/graph/{From, Link, Run, Setup, written}
+use @/data_file/DataFile
 use @/init/Start
 use @/names/{device_name, is_named, is_version_of, squire_name}
 use @/services/{Provided, Service}
@@ -60,7 +61,9 @@ fn same_client(user: List<Int>) -> List<Int> {
 
 class Linker {
     services: List<Service>
-    starts: List<Start>
+    /// The init file, and what it starts.
+    init: DataFile
+    starts: List<Located<Start>>
     /// The component each of `starts` runs.
     var started: List<Place> = []
     /// Those in the graph so far.
@@ -75,11 +78,11 @@ class Linker {
     var allowed: Set<Str>
 }
 
-/// The composition graph for `services`, starting `starts`.
-pub fn link(services: List<Service>, starts: List<Start>) -> Result<Str, Str> {
+/// The composition graph for `services`, starting `starts`, which `init` holds.
+pub fn link(services: List<Service>, init: DataFile, starts: List<Located<Start>>) -> Result<Str, Str> {
     check_names(services)?
-    let linker = Linker { services, starts, devices: Map(), used: Set(), allowed: Set() }
-    for start in starts { linker.started.push(linker.started_component(start.name)?) }
+    let linker = Linker { services, init, starts, devices: Map(), used: Set(), allowed: Set() }
+    for start in starts { linker.started.push(linker.started_component(start.value.name).map_err(fn(why) { init.wrong(start.line, why) })?) }
     linker.link_cache()?
     for place in linker.started {
         let _ = linker.instance(place, [], keep_compiled: false)?
@@ -118,14 +121,14 @@ fn Linker.link_cache(self) -> Result<Nil, Str> {
 /// is for when everything is linked: another service may be what starts a
 /// component that uses them.
 fn Linker.check_used(self) -> Result<Nil, Str> {
-    for start in self.starts {
-        for give in start.give {
+    for Located { value: start, .. } in self.starts {
+        for Located { line, value: give } in start.give {
             if !self.used.contains((start.name, give)) {
-                return Err("the init file gives {give} to {start.name}, which does not use it, or could use it anyway")
+                return Err(self.init.wrong(line, "{start.name} is given {give}, which it does not use, or could use anyway"))
             }
         }
-        if start.allow.len() > 0 && !self.allowed.contains(start.name) {
-            return Err("the init file allows {start.name} hosts, but neither it nor what it uses needs Egress for it")
+        if let Some(host) = start.allow.first() and !self.allowed.contains(start.name) {
+            return Err(self.init.wrong(host.line, "{start.name} is allowed hosts, but neither it nor what it uses needs Egress for it"))
         }
     }
     Ok(nil)
@@ -134,15 +137,15 @@ fn Linker.check_used(self) -> Result<Nil, Str> {
 /// The component that starting the service `name` runs.
 fn Linker.started_component(self, name: Str) -> Result<Place, Str> {
     let Some(number) = self.services.iter().position(fn(s) { s.name == name }) else {
-        return Err("the init file starts {name}, but there is no such service")
+        return Err("there is no service {name}")
     }
     let service = self.services[number]
     let components = service.components
     let runs = (0..components.len()).iter().filter(fn(c) { components[c].runs && !service.is_per_app(c) }).to_list()
     match runs.len() {
-        0 => Err("the init file starts {name}, but none of its components exports run"),
+        0 => Err("none of the components of {name} exports run"),
         1 => Ok(Place { service: number, component: runs[0] }),
-        _ => Err("the init file starts {name}, but {components[runs[0]].name()} and {components[runs[1]].name()} both export run"),
+        _ => Err("{components[runs[0]].name()} and {components[runs[1]].name()} of {name} both export run"),
     }
 }
 
@@ -164,8 +167,8 @@ fn Linker.providers(self, accepts: sync fn(Str) -> Bool) -> List<(Provided, Plac
 /// The only one of `providers`, if there is one.
 fn Linker.only(self, wanted: Str, providers: List<(Provided, Place)>) -> Result<Option<(Provided, Place)>, Str> {
     if providers.len() < 2 { return Ok(providers.first()) }
-    let ((_, a), (_, b)) = (providers[0], providers[1])
-    Err("the services {self.services[a.service].name} and {self.services[b.service].name} both provide {wanted}: only one may")
+    let ((a, _), (b, _)) = (providers[0], providers[1])
+    Err("{a.at} and {b.at} both provide {wanted}: only one may")
 }
 
 /// Put an instance of the component at `place` in the graph, for `client` if it
@@ -195,7 +198,7 @@ fn Linker.instance(self, place: Place, client: List<Int>, keep_compiled: Bool) -
     }
     let start = self.started.iter().position(fn(p) { p == place })
     let run = match start {
-        Some(i) => Some(Run { background: true, config: self.starts[i].config }),
+        Some(i) => Some(Run { background: true, config: self.starts[i].value.config }),
         None if allow.len() > 0 => Some(Run { args: ["allow"] + allow }),
         None => None,
     }
@@ -226,14 +229,14 @@ fn Linker.allow(self, component: Component, client: List<Int>) -> Result<List<St
         return Err("Egress has to be provided per app: each client has its own hosts")
     }
     let name = self.services[service].name
-    let Some(start) = self.starts.iter().find(fn(s) { s.name == name }) else {
+    let Some(Located { value: start, .. }) = self.start_of(name) else {
         return Err("{name} uses Egress, but the init file does not start it, so cannot allow it any hosts")
     }
     if start.allow.len() > 0 && !component.runs {
         return Err("{component.path} takes no hosts to allow: it does not export run")
     }
     self.allowed.insert(name)
-    Ok(start.allow)
+    Ok(start.allow.iter().map(fn(host) { host.value }).to_list())
 }
 
 /// Who the graph links `import` of the component at `place` to, started if it is
@@ -384,8 +387,13 @@ fn Linker.can_use(self, place: Place, import: Import, service: Int) -> Result<Bo
 /// The `give` of the restricted `wanted` to `service` in the init file, as
 /// written.
 fn Linker.given(self, service: Int, wanted: Str) -> Option<Str> {
-    let start = self.starts.iter().find(fn(s) { s.name == self.services[service].name })
-    start.and_then(fn(s) { s.give.iter().find(fn(give) { is_named(full: wanted, written: give) }) })
+    let start = self.start_of(self.services[service].name)?
+    start.value.give.iter().map(fn(give) { give.value }).find(fn(give) { is_named(full: wanted, written: give) })
+}
+
+/// What the init file says of the service `name`, if it starts it.
+fn Linker.start_of(self, name: Str) -> Option<Located<Start>> {
+    self.starts.iter().find(fn(s) { s.value.name == name })
 }
 
 /// Fail unless the init file gives the restricted `wanted` to the service
@@ -396,11 +404,11 @@ fn Linker.check_given(self, place: Place, service: Int, wanted: Str) -> Result<N
     if self.component(place).is_driver() {
         return Err("{short} is restricted, and a driver is given nothing restricted")
     }
-    if !self.starts.iter().any(fn(s) { s.name == name }) {
+    let Some(start) = self.start_of(name) else {
         return Err("{short} is restricted, and the init file does not start {name}, so gives it nothing")
     }
     let Some(give) = self.given(service, wanted) else {
-        return Err("{short} is restricted: it needs `give {short}` under `start {name}` in the init file")
+        return Err("{short} is restricted: it needs `give {short}` under `start {name}`, {self.init.at(start.line)}")
     }
     self.used.insert((name, give))
     Ok(nil)

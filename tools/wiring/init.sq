@@ -1,7 +1,7 @@
 // system/init.sqd: what the system decides, and nothing that follows from
 // the services themselves (main.sq).
 pub record Init {
-    start: List<Start> = []
+    start: List<Located<Start>> = []
 }
 
 /// A service started at boot, which keeps running.
@@ -9,9 +9,9 @@ pub record Start {
     /// The service.
     name: Str
     /// The restricted interfaces it can use.
-    give: List<Str> = []
+    give: List<Located<Str>> = []
     /// The hosts its egress lets it reach.
-    allow: List<Str> = []
+    allow: List<Located<Str>> = []
     /// A file in the boot image, by path, whose text it gets as its argument.
     /// If the image has no such file, the service does not run.
     config: Str = ""
