@@ -1,0 +1,100 @@
+// Tests of property tests (property.sq, making.sq): which functions are tried, and what comes of
+// it.
+use @/checking/Session
+use @/run_session_test/{BASICS, session}
+
+/// What came of trying each function of the program, by its name.
+fn Session.came(self, source: Str) -> List<(Str, Str)> {
+    let all = self.built(source).tried(only: None, imports: []).expect("its globals are set")
+    all.iter().map(fn(one) { (one.name, match one.result { .Held => "held", .NoCall => "no call", .Broken(broken) => "{broken.call}: {broken.message}" }) }).to_list()
+}
+
+/// Checks that the functions of each program come to this.
+fn all_come_to(cases: List<(Str, List<Str>)>) {
+    let session = session([BASICS])
+    for (code, results) in cases {
+        assert_eq((code, session.came(code).iter().map(fn(one) { one.1 }).to_list()), (code, results))
+    }
+}
+
+test "a call that breaks what a function says is made small" {
+    all_come_to([
+        (r"fn middle(low: Int, high: Int) -> Int requires low <= high ensures low <= result && result <= high { (low + high) / 2 + 1 }", ["middle(low: 0, high: 0): middle ensures low <= result && result <= high, but low is 0 and result is 1 and high is 0"]),
+        (r"fn at(xs: List<Int>, i: Int) -> Int requires i >= 0 && i <= xs.len() { xs[i] }", ["at([], 0): index 0 is out of range (the length is 0)"]),
+        // Whatever the words in it.
+        (r"fn todo_overflow(n: Int) -> Int ensures result > n { n }", ["todo_overflow(0): todo_overflow ensures result > n, but result is 0 and n is 0"]),
+        (r#"fn at_most(n: Int) requires n >= 0 { assert(n < 9, "overflow") }"#, ["at_most(9): assert: overflow"]),
+    ])
+}
+
+test "arguments that a function says can swap are swapped" {
+    all_come_to([
+        (r"fn less(a: Int, b: Int) -> Int symmetric(a, b) { if a > b { a - b } else { 0 } }", ["less(0, 1): less says symmetric(a, b): less(0, 1) is 0, and less(1, 0) is 1"]),
+        (r#"fn ends(a: Int, b: Int) -> Int symmetric(a, b) { assert(a <= b + 1, "no"); 0 }"#, ["ends(0, 2): ends says symmetric(a, b): ends(0, 2) is 0, and ends(2, 0) fails: assert: no"]),
+        (r"fn asks(a: Int, b: Int) -> Bool symmetric(a, b) requires a < 3 { a == b }", ["asks(0, 3): asks says symmetric(a, b): asks(0, 3) is false, and asks(3, 0) does not work"]),
+    ])
+}
+
+test "what a function calls can fail too" {
+    all_come_to([
+        ("fn half(n: Int) -> Int requires n % 2 == 0 {{ n / 2 }}\nfn part(n: Int) -> Int requires n > 6 {{ half(n) }}", ["held", "part(7): half requires n % 2 == 0, but n is 7"]),
+    ])
+}
+
+test "texts and enums are made up" {
+    all_come_to([
+        (r#"fn short(s: Str, c: Char) -> Int ensures result < 4 { "{s}{c}".char_len() }"#, ["short(\"aaa\", 'a'): short ensures result < 4, but result is 4"]),
+        ("enum Shape {{ Dot, Box {{ wide: Int, high: Int }}, Round(Float) }}\nfn area(shape: Shape) -> Int ensures result > 0 {{ match shape {{ .Dot => 1, .Box {{ wide, high }} => max(wide, 1) * max(high, 0), .Round(_) => 1 }} }}", ["area(Shape.Box {{ wide: 0, high: 0 }}): area ensures result > 0, but result is 0"]),
+    ])
+}
+
+test "values of types with rules keep them" {
+    all_come_to([
+        ("type Port = U16 where self > 0\nfn lower(p: Port) -> Port {{ Port(p - 1) }}", ["lower(1): Port needs self > 0, but self is 0"]),
+        ("record Span {{ start: Int, end: Int }} where start <= end\nfn Span.moved(self, by: Int) -> Span {{ Span {{ start: self.start + by, ..self }} }}", ["Span {{ start: 0, end: 0 }}.moved(1): Span needs start <= end, but start is 1 and end is 0"]),
+        ("class Stack {{ var items: List<Int>, limit: Int, invariant items.len() <= limit }}\nfn Stack.push(self, n: Int) {{ self.items.push(n) }}", ["Stack {{ items: [], limit: 0 }}.push(0): Stack needs items.len() <= limit, but items.len() is 1 and limit is 0"]),
+    ])
+}
+
+test "a class with no rules is made with its new" {
+    all_come_to([
+        ("class Count {{ var n: Int }}\nfn Count.new(from: Int) -> Count {{ Count {{ n: from }} }}\nfn Count.up(self) -> Int ensures result != 4 {{ self.n += 1; self.n }}", ["Count.new(from: 3).up(): Count.up ensures result != 4, but result is 4"]),
+    ])
+}
+
+test "what a call says nothing of is no failure" {
+    all_come_to([
+        (r"fn never(n: Int) -> Int requires n > 5 && n < 5 { n }", ["no call"]),
+        // A number may be too large.
+        (r"fn double(n: U8) -> U8 ensures result >= n { n * 2 }", ["held"]),
+        (r"fn same<T: Eq>(a: T, b: T) -> Bool symmetric(a, b) { a == b }", ["held"]),
+    ])
+}
+
+test "only what stays inside, with arguments that can be made up, is tried" {
+    all_come_to([
+        (r"fn plain(n: Int) -> Int { n }", []),
+        (r"fn says(n: Int) -> Int requires n > 0 { print(n); n }", []),
+        ("var total = 0\nfn adds(n: Int) -> Int requires n > 0 {{ total += n; total }}", []),
+        (r"fn calls(f: fn(Int) -> Int) -> Int ensures result > 0 { await f(1) }", []),
+        (r"fn none() -> Int ensures result > 0 { 1 }", []),
+        ("class C {{ var n: Int }}\nfn C.get(self) -> Int ensures result > 0 {{ self.n }}", []),
+        ("resource R {{ n: Int }}\nfn R.get(self) -> Int ensures result > 0 {{ self.n }}", []),
+        // Changing what it was given is inside.
+        ("class Bag {{ var n: Int, invariant n >= 0 }}\nfn Bag.fill(self, n: Int) requires n > 0 {{ self.n = 0 - n }}", ["Bag {{ n: 0 }}.fill(1): Bag needs n >= 0, but n is -1"]),
+    ])
+}
+
+test "one that fails comes with a test that keeps it" {
+    let session = session([BASICS]).built("fn half(n: Int) -> Int\n    ensures result * 2 != 6\n{{\n    n / 2\n}}\nfn other(n: Int) requires n > 5 {{ }}\nfn swap(a: Int, b: Int) -> Int symmetric(a, b) {{ a - b }}")
+    let all = session.tried(only: Some("ha"), imports: []).expect("it is ready")
+    let broken = BrokenCall { call: "half(6)", message: "half ensures result * 2 != 6, but result is 3", within: [("half", Some(2))], test: "test \"half\" {{ let _ = half(6) }}" }
+    assert_eq(all, [Tried { name: "half", line: 1, result: .Broken(broken) }])
+    let swapped = session.tried(only: Some("swap"), imports: []).expect("it is ready")
+    assert_eq(swapped.iter().map(fn(one) { match one.result { .Broken(why) => why.test, _ => "" } }).to_list(), ["test \"swap\" {{ assert_eq(swap(0, 1), swap(1, 0)) }}"])
+}
+
+test "globals that fail leave nothing to try" {
+    let source = "let first = [1][4]\nfn positive(n: Int) -> Int requires n > first {{ n }}"
+    assert_eq(session([BASICS]).built(source).tried(only: None, imports: []), Err("index 4 is out of range (the length is 1)"))
+}

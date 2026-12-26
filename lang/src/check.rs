@@ -480,11 +480,7 @@ impl Checker {
     /// What comptime made of it, once its consts are built: each with its value, and the
     /// copies of its functions with comptime parameters (`squire expand`).
     pub fn expanded(&self) -> Vec<front::wire::Expanded> {
-        let values = self.built.iter();
-        let values: Vec<_> = values
-            .map(|(name, value)| (name.to_string(), value.as_code().map_err(String::from)))
-            .collect();
-        self.part.expanded(&values)
+        self.part.expanded()
     }
 
     /// What it offers other code ([`crate::package::Source::api`]).
@@ -504,12 +500,6 @@ impl Checker {
     /// Whether the function `name` is pure.
     pub fn purity(&self, name: &str) -> Purity {
         self.part.purity(name)
-    }
-
-    /// Whether the function `name` does nothing outside its arguments, which it can
-    /// change, and calls no function they hold.
-    pub fn stays_inside(&self, name: &str) -> bool {
-        self.part.stays_inside(name)
     }
 }
 

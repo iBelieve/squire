@@ -11,6 +11,9 @@ pub fn Integer.is_less(self, than: Integer) -> Bool {
     }
 }
 
+/// Its bits, the lowest 64: a negative number's go on as ones.
+pub fn Integer.bits(self) -> U64 { if self.negative { !(self.size - 1) } else { self.size } }
+
 /// The greatest size of a number in code.
 let MOST: U64 = 0xffff_ffff_ffff_ffff
 

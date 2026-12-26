@@ -1,9 +1,7 @@
 // Values as numbers, texts and Bytes, for the parts of the compiler that are in Rust
-// (lang/src/front/values.rs reads and writes them): the consts of a program, for its prover and
-// for `squire expand`, and what a property test calls a function with.
+// (lang/src/front/values.rs reads them): the consts of a program, for its prover.
 use @/constants/Data
-use @/run_machine/Machine
-use @/run_value/{Fields, Holds, Kind, Object, Shape, Value, bytes_value, case_with, list_value, tuple_value}
+use @/run_value/{Fields, Kind, Value}
 use @/types/WIDTHS
 use @/numbers/float_bits
 
@@ -21,12 +19,6 @@ let LIST = 7
 let TUPLE = 8
 let RECORD = 9
 let CASE = 10
-let RANGE = 11
-/// Only in what comes from a property test: an object with these fields, one that `new` makes
-/// of these, and a secret.
-let OBJECT = 12
-let MADE = 13
-let SECRET = 14
 
 /// The value as the data that a program is built with, unless that cannot hold it.
 pub fn Value.data(self) -> Option<Data> {
@@ -137,11 +129,6 @@ fn Writer.value(self, value: Value) -> Option<Nil> {
             self.put(self.bytes.len())
             self.bytes.push(bytes(buffer.of.all))
         }
-        .Range { start, end } => {
-            self.put(RANGE)
-            self.bits(start)
-            self.bits(end)
-        }
         .List(listed) => self.all(LIST, listed.of.all)?,
         .Tuple(parts) => self.all(TUPLE, parts.values)?,
         .Record(fields) => self.fields(RECORD, fields)?,
@@ -163,100 +150,4 @@ fn Writer.value(self, value: Value) -> Option<Nil> {
         _ => return None,
     }
     Some(nil)
-}
-
-/// Makes the values that a property test calls a function with.
-pub class Reader { of: Values, machine: Machine, var at: Int }
-
-pub fn Reader.new(of: Values, machine: Machine) -> Reader { Reader { of, machine, at: 0 } }
-
-fn Reader.number(self) -> Int {
-    self.at += 1
-    int(self.of.numbers[self.at - 1])
-}
-
-fn Reader.text(self) -> Str { self.of.texts[self.number()] }
-
-fn Reader.bits(self) -> Int {
-    let low = self.number()
-    self.number() << 32 | low
-}
-
-/// The next values, as many as the next number says. An error is that of the `new` that failed.
-pub fn Reader.values(self) -> Result<List<Value>, Str> {
-    var all: List<Value> = []
-    for _ in 0..self.number() {
-        all.push(self.value()?)
-    }
-    Ok(all)
-}
-
-fn Reader.fields(self) -> Result<Fields, Str> {
-    let name = self.text()
-    var names: List<Str> = []
-    var values: List<Value> = []
-    for _ in 0..self.number() {
-        names.push(self.text())
-        values.push(self.value()?)
-    }
-    let shape = match self.machine.program.shapes.get(name) { Some(known) => known, None => Shape { name, names, is_resource: false } }
-    Ok(Fields.new(shape, values))
-}
-
-fn Reader.value(self) -> Result<Value, Str> {
-    let tag = self.number()
-    Ok(if tag == NIL {
-        .Nil
-    } else if tag == BOOL {
-        .Bool(self.number() == 1)
-    } else if tag == INTEGER {
-        let width = WIDTHS[self.number()]
-        .Integer { width, n: self.bits() }
-    } else if tag == FLOAT {
-        .Float(self.of.floats[self.number()])
-    } else if tag == CHAR {
-        .Char(char(self.number()))
-    } else if tag == TEXT {
-        .Str(self.text())
-    } else if tag == BYTES {
-        bytes_value(bytes(self.of.bytes[self.number()]))
-    } else if tag == RANGE {
-        let start = self.bits()
-        .Range { start, end: self.bits() }
-    } else {
-        self.holder(tag)?
-    })
-}
-
-/// A value that holds others.
-fn Reader.holder(self, tag: Int) -> Result<Value, Str> {
-    let program = self.machine.program
-    Ok(if tag == LIST {
-        list_value(self.values()?)
-    } else if tag == TUPLE {
-        tuple_value(self.values()?)
-    } else if tag == RECORD {
-        .Record(self.fields()?)
-    } else if tag == OBJECT {
-        let fields = self.fields()?
-        .Object(Object.new(fields.shape, list(fields.values)))
-    } else if tag == MADE {
-        let name = self.text()
-        let given = self.values()?
-        self.machine.called("{name}.new", given)?
-    } else if tag == SECRET {
-        .Secret(self.value()?)
-    } else {
-        let kind = program.kind(self.text())
-        let held = self.number()
-        let holds = if held == 0 {
-            Holds.Nothing
-        } else if held == 1 {
-            Holds.One(self.value()?)
-        } else {
-            let _ = self.number()
-            Holds.Fields(self.fields()?)
-        }
-        case_with(kind, holds)
-    })
 }

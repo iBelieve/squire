@@ -343,7 +343,7 @@ mod tests {
         assert_eq!(suite.interpret(0).failure, None, "{code}");
         // What is added is not the program's to test.
         let scored = suite.risks();
-        assert!(scored.iter().all(|risk| risk.pos.line < super::LINE), "{code}");
+        assert!(scored.iter().all(|risk| risk.at.line < super::LINE), "{code}");
     }
 
     #[test]

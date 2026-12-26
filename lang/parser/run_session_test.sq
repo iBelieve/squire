@@ -6,7 +6,7 @@ use @/checking/Session
 // Parts of lang/src/prelude.sq: to check all of it for each test takes too long.
 pub const BASICS = embed_text("run_prelude/basics.txt")
 const MAPS = embed_text("run_prelude/maps.txt")
-const TASKS = embed_text("run_prelude/tasks.txt")
+pub const TASKS = embed_text("run_prelude/tasks.txt")
 
 // Programs, and what they print.
 const NUMBERS_PROGRAMS = embed_text("run_programs/numbers.txt")

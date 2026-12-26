@@ -78,8 +78,7 @@ test "checked code is sent with what the checker found out" {
     assert_eq(checker.type_of("x").map_err(fn(e) { e.message }), Err("x is not defined"))
     assert_eq(other.type_of("x").map_err(fn(e) { e.message }), Ok("Option<U8>"))
     let _ = checker.code("fn noisy(n: Int) {{ print(n) }}", 1, None).map_err(why)?
-    assert_eq((checker.is_pure("noisy"), checker.stays_inside("noisy")), (Pure.No("prints"), false))
-    assert_eq((checker.is_pure("P.more"), checker.stays_inside("P.more")), (Pure.Yes, true))
+    assert_eq((checker.is_pure("noisy"), checker.is_pure("P.more")), (Pure.No("prints"), Pure.Yes))
 }
 
 /// A world with the import `C.f`, which gives an Int.
@@ -164,7 +163,7 @@ test "text that a program embeds is UTF-8" {
     }
 }
 
-test "a program's consts, tests and functions run" {
+test "a program's consts and tests run" {
     let checker = begun()?.fork()
     let source = "const TEXT = embed_text(\"a.txt\")\nvar n = 1\nfn same(p: P) -> P {{ if p.n > 1 {{ p }} else {{ P {{ n: n }} }} }}\ntest \"it adds\" {{ print(TEXT); n += same(P(2)).n; print(n) }}\nprint(\"{{TEXT}}{{n}}\")"
     let _ = checker.code(source, 1, None).map_err(why)?
@@ -173,17 +172,6 @@ test "a program's consts, tests and functions run" {
     assert_eq(checker.value("TEXT").map(fn(value) { value.texts }), Some(["hi"]))
     assert_eq(checker.whole(1000), Ran { printed: ["hi", "3", "hi3"], failure: None })
     assert_eq(checker.test(3, []), Ran { printed: ["hi", "3"], failure: None })
-    // It took one way of the `if`, and called these.
-    let went = checker.went()
-    assert_eq((went.ways.len(), went.called), (1, [("P.new", 4), ("same", 3)]))
-    assert_eq(checker.get_ready([], most_steps: 1000), Ok(nil))
-    // P(2) and P(1), each as one argument.
-    let p = fn(n: Int) { Values { numbers: [1, 9, 0, 1, 1, 2, 7, u32(n), 0], texts: ["P", "n"], floats: [], bytes: [] } }
-    let called = checker.call("same", p(3))
-    assert_eq((called.is_made, called.is_none, called.failure), (true, false, None))
-    assert_eq(checker.last(is_before: false), "P {{ n: 3 }}")
-    let _ = checker.call("same", p(1))
-    assert_eq((checker.last(is_before: false), checker.last(is_before: true), checker.are_equal()), ("P {{ n: 1 }}", "P {{ n: 3 }}", false))
 }
 
 test "the imports of a program are errors in its tests" {
@@ -212,7 +200,13 @@ test "the tools ask about a checked program" {
     let _ = checker.files(None, true).map_err(why)?
     assert_eq(checker.repeats(1).len(), 0)
     assert_eq(checker.problems(Some([]), true).iter().map(fn(one) { one.at.line }).to_list(), [1, 2])
-    assert_eq(checker.expanded([("N", Ok("1"))]).iter().map(fn(one) { one.code }).to_list(), ["const N = 1"])
+    assert_eq(checker.build([], notes_ways: true), Ok(nil))
+    assert_eq(checker.expanded().iter().map(fn(one) { one.code }).to_list(), ["const N = 1"])
+    // No test ran.
+    let risks = checker.risks()
+    assert_eq(risks.iter().map(fn(risk) { (risk.name, risk.taken, risk.missed) }).to_list(), [("f", 0, [(2, "a call")])])
+    assert_eq(checker.untested(["f"]).iter().map(fn(one) { one.at.line }).to_list(), [2])
+    assert_eq(checker.tried(only: None, imports: []), Ok([]))
     let api = checker.api(module: None, package: None).map_err(fn(all) { all[0].message })?
     assert_eq(Syntax.api_text(api), "const N = 1\n\nfn f() -> Int // pure\n")
     let unchecked = Syntax.api_of(sources, module: None, package: None).map_err(fn(all) { all[0].message })?

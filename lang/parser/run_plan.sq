@@ -11,7 +11,7 @@ use @/notes/Note
 use @/own/map_types
 use @/rules/KEEPER
 use @/run_builtins/{Known as Builtin, all_builtins}
-use @/run_code/{Code, Global, Held, Owning, Place, Gives, Step, Way}
+use @/run_code/{Code, FITS, FITS_NOT, Gives, Global, Held, Owning, Place, Step, Way}
 use @/run_value/{ERR, Kind, NONE, OK, SOME, Shape}
 use @/tree/{Claim, Expr, Function, Maker, Name, Op as Sign, Pattern, Stmt, StmtKind}
 use @/types/Ty
@@ -518,7 +518,7 @@ fn Plan.let_else(self, pattern: Pattern, value: Expr, otherwise: List<Stmt>) -> 
     if !is_lent {
         self.drop_made(value, at)
     }
-    self.goes(value.note, FITS + 1)
+    self.goes(value.note, FITS_NOT)
     self.for_now(fn() { self.block(otherwise, self.place()) })?
     self.land(fits)
     for (name, part, ty) in fit.named {
@@ -526,10 +526,6 @@ fn Plan.let_else(self, pattern: Pattern, value: Expr, otherwise: List<Stmt>) -> 
     }
     Ok(nil)
 }
-
-/// The way of a `let ... else` that goes on, by the note of its value, which can go others of
-/// its own. The next is the way of the else.
-pub let FITS = -2
 
 fn Plan.returns(self, value: Option<Expr>) -> Result<Nil, Str> {
     self.for_now(fn() {
