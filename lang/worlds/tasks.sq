@@ -80,7 +80,7 @@ fn hears() -> Bool {
                 calls_made += 1
             }
         },
-        fn() { await until(fn() { has_heard || calls_made == 1000 }) },
+        fn() { await until has_heard || calls_made == 1000 },
         fn() {
             await Waiter.next()
             has_heard = true
@@ -159,7 +159,7 @@ fn swap_held(name: Str) { holder.swap(name) }
 var raised = false
 
 fn until_raised() {
-    await until(fn() { raised })
+    await until raised
     print("it is raised")
 }
 

@@ -109,7 +109,9 @@ use @/tree/{Type, TypeBody, TypeDef, Used}
 use @/notes/FunctionNote
 use @/numbers/whole
 use @/start/started_call
+use @/timed/never_stops
 use @/defers/{leaves_cleanup, waits, with_defers}
+use @/walk/any_in
 
 let COMPTIME_IN_METHOD = "only a function that is no method takes a comptime type parameter"
 
@@ -2503,6 +2505,9 @@ fn Parser.unary(self) -> Result<Expr, SyntaxError> {
         _ => return self.postfix(),
     }
     self.at += 1
+    if operator is .Await && self.is_word("until") {
+        return self.until(at)
+    }
     self.nest()?
     let operand = self.unary()?
     self.nesting -= 1
@@ -2515,6 +2520,38 @@ fn Parser.unary(self) -> Result<Expr, SyntaxError> {
     }
     Ok(Expr.of(at, kind))
 }
+
+/// `await until condition`, whose `await` is at `at`: a loop that looks at the condition again each time
+/// something else ran.
+///
+/// ```text
+/// {
+///     var (first) = true
+///     while !condition {
+///         await __look((first))
+///         (first) = false
+///     }
+/// }
+/// ```
+fn Parser.until(self, at: Pos) -> Result<Expr, SyntaxError> {
+    self.at += 1
+    let start = self.pos()
+    self.nest()?
+    let condition = self.expr()?
+    self.nesting -= 1
+    if any_in(condition, into_functions: false, fn(node) { node is .Expr(Expr { kind: .Await(_), .. }) }) {
+        return Err(wrong_at(start, "the condition of an until only looks, so it cannot await: nothing else may run between that and the code after it"))
+    }
+    let first = Expr.of(at, .Var(Name.of(FIRST_LOOK)))
+    let look = Expr.of(at, .Call { callee: Expr.of(at, .Var(Name.of("__look"))), args: [Arg { name: None, value: first }] })
+    let round = [stmt_of(at, .Expr(Expr.of(at, .Await(look)))), stmt_of(at, .Assign { target: Expr.of(at, .Var(Name.of(FIRST_LOOK))), op: None, value: Expr.of(at, .Bool(false)) })]
+    let looks = Expr.of(at, .While { cond: Expr.of(start, .Not(condition)), body: round })
+    let is_first = stmt_of(at, .Let { name: Name.of(FIRST_LOOK), mutable: true, ty: None, value: Expr.of(at, .Bool(true)) })
+    Ok(Expr.of(at, .Block([is_first, stmt_of(at, .Expr(looks))])))
+}
+
+/// The var that says whether an `until` looks for the first time: a name that no program can write.
+let FIRST_LOOK = "(first)"
 
 /// Whether the word `start` here starts a call as a task: one is after it. It is a name
 /// anywhere else.
@@ -2598,9 +2635,6 @@ fn Parser.postfix(self) -> Result<Expr, SyntaxError> {
                     if called.text == "print" && !self.tested {
                         self.prints = true
                     }
-                    if called.text == "within" {
-                        self.waits_for_limit(expr.at)
-                    }
                 }
                 // A call is where what it calls is: `f` in `f(x)`.
                 Expr.of(expr.at, .Call { callee: expr, args: self.args()? })
@@ -2650,6 +2684,36 @@ fn Parser.mention(self, at: Pos, of: Str, name: Str) {
     self.mentions.push(Mention { at, of, name, tested: self.tested })
 }
 
+/// Whether the word `within` here starts a time limit: one is after it. It is a name anywhere
+/// else.
+fn Parser.starts_limit(self) -> Bool { match self.ahead(1) { .Name(name) => name != "is" && name != "and", .Int(_) | .Await => true, _ => false } }
+
+/// `within limit { ... } else { ... }`, at `within`.
+fn Parser.timed(self) -> Result<Expr, SyntaxError> {
+    let at = self.pos()
+    self.at += 1
+    self.waits_for_limit(at)
+    let limit = self.head()?
+    var cleanup: Option<Expr> = None
+    if self.eat(.Comma) {
+        if !self.is_word("cleanup") {
+            return Err(self.wrong("after its limit, a within can only have cleanup: how long its defers may take, in nanoseconds"))
+        }
+        self.at += 1
+        self.expect(.Colon)?
+        cleanup = Some(self.head()?)
+    }
+    let start = self.pos()
+    let body = self.block()?
+    if let Some(wrong) = never_stops(start, body) {
+        return Err(wrong)
+    }
+    let Some(otherwise) = self.otherwise()? else {
+        return Err(wrong_at(at, "a within needs an else, which runs if the time is up: within limit {{ ... }} else {{ ... }}"))
+    }
+    Ok(Expr.of(at, .IfAll { all: Expr.of(at, .Timed { limit, cleanup, body }), otherwise }))
+}
+
 /// Note that the code at `at` may wait for a time limit, which takes the clock's timer.
 fn Parser.waits_for_limit(self, at: Pos) { self.mention(at, of: TIMER, name: LIMITS) }
 
@@ -2678,6 +2742,7 @@ fn Parser.primary(self) -> Result<Expr, SyntaxError> {
             let .For { name, items, body, .. } = looped.kind else { return Ok(looped) }
             return Ok(Expr { kind: .For { name, items, body, comptime: true }, ..looped })
         }
+        .Name("within") if self.starts_limit() => return self.timed(),
         .Name(name) => {
             self.at += 1
             if !self.no_record && is_capital(name) && self.eat(.LBrace) {

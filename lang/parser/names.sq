@@ -530,10 +530,6 @@ fn Names.wrong(self, message: Str) { self.modules.wrong(self.at, message) }
 
 /// What `name`, which no local is, means.
 fn Names.meaning(self, name: Str) -> Str {
-    // Time limits wait with the clock's timer.
-    if name == "within" {
-        self.used.insert("Timer")
-    }
     if let Some(Meaning { global, imported }) = self.modules.scopes[self.file].get(name) {
         if imported {
             self.used.insert(name)
@@ -1011,6 +1007,13 @@ fn Names.expr(self, expr: Expr) {
             self.expr(cond)
             self.block(then)
             self.optional_expr(otherwise)
+        }
+        .Timed { limit, cleanup, body } => {
+            // It waits with the clock's timer.
+            self.used.insert("Timer")
+            self.expr(limit)
+            self.optional_expr(cleanup)
+            self.block(body)
         }
         .While { cond, body } => {
             self.expr(cond)

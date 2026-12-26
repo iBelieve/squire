@@ -7,7 +7,7 @@
 // that a jump leads to, so code that waits, or yields an item, only has to stay where it is.
 use @/notes/Note
 use @/run_builtins/Known
-use @/run_state/{Made, Making, Walk}
+use @/run_state/{Made, Making, Stop, Walk}
 use @/run_value/{Kind, Shape, Value}
 use @/tree/{Function, Op as Sign}
 
@@ -56,6 +56,8 @@ pub enum Held {
     Walk(Int),
     /// A `defer`, whose code starts there: it runs as the code is stopped.
     Defer(Place),
+    /// The time limit of a `within`, in the place `at`: code that it stopped goes on at `late`.
+    Limit { at: Int, late: Place },
 }
 
 /// Where a jump goes: the number of a step, known once the code before that is made.
@@ -68,7 +70,7 @@ pub class Global { name: Str, var value: Option<Value> }
 pub class Box { var value: Value }
 
 /// What only a frame holds.
-pub enum Hidden { Box(Box), Made(Made), Walk(Walk), Iter(Making) }
+pub enum Hidden { Box(Box), Made(Made), Walk(Walk), Iter(Making), Limit(Stop) }
 
 /// What an Iter shows as; no program can show the others.
 pub fn Hidden.shown(self) -> Str { if self is .Iter(_) { "Iter" } else { "nil" } }
@@ -219,6 +221,8 @@ pub enum Flow {
     Start { f: Int, first: Int, count: Int, to: Int },
     /// What needs the tasks, or runs other code.
     Task { call: TaskCall, first: Int, to: Int },
+    /// The code of a `within` starts. `at` has its limit, and then what the frame holds of it.
+    Within { at: Int, cleanup: Int },
     /// A `defer` that can wait starts, or is over.
     Clean(Bool),
     /// One is over: if the code was stopped, it ends what else it holds.

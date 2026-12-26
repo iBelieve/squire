@@ -4,7 +4,8 @@ use @/flow/LOOP_STREAM
 use @/notes/Note
 use @/run_code/{Place, Step}
 use @/run_plan/{Around, Holding, Plan}
-use @/run_value/{ERR, NONE}
+use @/run_value/{ERR, NONE, int_value}
+use @/timed/CLEANUP
 use @/tree/{Expr, Pattern, Stmt}
 use @/types/Ty
 
@@ -56,6 +57,40 @@ pub fn Plan.if_all(self, all: Expr, otherwise: Expr, to: Int) -> Result<Nil, Str
     self.into(otherwise, to)?
     self.land(end)
     Ok(nil)
+}
+
+/// `within limit {{ body }}`, all of an `if_all`: once its time is up, its code goes to the else.
+pub fn Plan.timed(self, note: Note, limit: Expr, cleanup: Option<Expr>, body: List<Stmt>, to: Int) -> Result<Nil, Str> {
+    let Some((otherwise, _)) = self.elses.last() else { return Err("a within with no else") }
+    let at = self.value_here(limit)?
+    let time = match cleanup {
+        Some(given) => self.value_here(given)?,
+        None => {
+            self.set(int_value(CLEANUP))
+            at + 1
+        }
+    }
+    self.emit(.Flow(.Within { at, cleanup: time }))
+    let late = Place { at: 0 }
+    let end = Place { at: 0 }
+    let holds = self.held.len()
+    self.held.push(.Limit { at, late })
+    self.block(body, to)?
+    self.end_held(from: holds)
+    self.goes(note, 0)
+    self.go(end)
+    self.land(late)
+    self.goes(note, 1)
+    self.go(otherwise)
+    self.land(end)
+    Ok(nil)
+}
+
+/// The value of `expr` in the next place.
+fn Plan.value_here(self, expr: Expr) -> Result<Int, Str> {
+    let at = self.place()
+    self.into(expr, at)?
+    Ok(at)
 }
 
 /// `x?`: the value in a Some or Ok, or return the None or Err.

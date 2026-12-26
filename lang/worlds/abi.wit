@@ -319,6 +319,8 @@ interface limiter {
   cleanup-in-cleanup: async func();
   /// Work that is finished before its cleanup, beside other work.
   after-the-others: async func();
+  in-place: async func();
+  limits-in-limits: async func();
   /// Work in the rounds of a loop.
   rounds: async func();
   /// A `defer` that waits its turn for a Lock.

@@ -2346,7 +2346,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Char.to_digit, Eq, FirstDone, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.first, Iter.flatten, Iter.map, Iter.position, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, Iter.zip_bytes, List.contains, List.first, List.get, List.iter, List.last, List.repeat, List.rev, List.reverse, List.sort_by, Located, Lock, Lock.hold, Lock.new, Map, Map.at, Map.clear, Map.code, Map.contains_key, Map.copy, Map.each_of, Map.entries, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.search, Map.values, Option, Option.and_then, Option.expect, Option.map, Option.ok_or, Option.unwrap_or, PipeReader, PipeReader.drop, PipeReader.items, PipeState, Range.iter, Range.rev, Range.step_by, Result, Result.and_then, Result.expect, Result.map, Result.map_err, Result.ok, Sender, Sender.drop, Sender.end, Sender.send, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.around_byte, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.pad_end, Str.pad_start, Str.parse_int, Str.repeat, Str.replace, Str.rsplit_once, Str.split_once, Str.starts_with, Str.strip_prefix, Str.strip_suffix, Str.to_ascii_lowercase, Str.to_ascii_uppercase, Str.trim, Str.trim_end, Str.trim_start, Str.with_other_case, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, Task, Task.done, Task.drop, Task.is_done, Task.result, Task.stop, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq, finish, first_of, pipe, sqd_decimal, sqd_escaped, sqd_hex, until, within",
+            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Char.to_digit, Eq, FirstDone, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.first, Iter.flatten, Iter.map, Iter.position, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, Iter.zip_bytes, List.contains, List.first, List.get, List.iter, List.last, List.repeat, List.rev, List.reverse, List.sort_by, Located, Lock, Lock.hold, Lock.new, Map, Map.at, Map.clear, Map.code, Map.contains_key, Map.copy, Map.each_of, Map.entries, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.search, Map.values, Option, Option.and_then, Option.expect, Option.map, Option.ok_or, Option.unwrap_or, PipeReader, PipeReader.drop, PipeReader.items, PipeState, Range.iter, Range.rev, Range.step_by, Result, Result.and_then, Result.expect, Result.map, Result.map_err, Result.ok, Sender, Sender.drop, Sender.end, Sender.send, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.around_byte, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.pad_end, Str.pad_start, Str.parse_int, Str.repeat, Str.replace, Str.rsplit_once, Str.split_once, Str.starts_with, Str.strip_prefix, Str.strip_suffix, Str.to_ascii_lowercase, Str.to_ascii_uppercase, Str.trim, Str.trim_end, Str.trim_start, Str.with_other_case, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, Task, Task.done, Task.drop, Task.is_done, Task.result, Task.stop, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq, finish, first_of, pipe, sqd_decimal, sqd_escaped, sqd_hex",
         ]
     );
 }
@@ -3853,7 +3853,7 @@ fn a_moved_resource_cannot_be_used() {
             "{ let f = File { name: \"x\" }; let g = fn() { f.name }; 1 }"
         ]),
         [
-            "type error: a function cannot capture the resource f, as it could run later: pass it in as a parameter, or write the function right in the call that runs it, if that is within, first_of, at_once, finish, until or a Lock's hold"
+            "type error: a function cannot capture the resource f, as it could run later: pass it in as a parameter, or write the function right in the call that runs it, if that is first_of, at_once, finish or a Lock's hold"
         ]
     );
 }
@@ -7544,7 +7544,7 @@ fn copies_for_many_types() {
 /// ones; an input that fails stops all of it.
 #[test]
 fn started_work_goes_on_from_input_to_input() {
-    let work = "var steps = 0\nfn work() -> Int { while steps < 3 { steps += 1; print(\"step {steps}\"); await until(fn() { is_on }); is_on = false }; steps }";
+    let work = "var steps = 0\nfn work() -> Int { while steps < 3 { steps += 1; print(\"step {steps}\"); await until is_on; is_on = false }; steps }";
     let mut session = Session::default();
     let mut said = |input: &str| match session.eval(input) {
         Outcome::Done(lines) => lines,
@@ -7560,9 +7560,7 @@ fn started_work_goes_on_from_input_to_input() {
     assert_eq!(said("task.is_done()"), ["true : Bool"]);
     // A new value for the global ends what the old one did, at once.
     said("resource Noisy { name: Str }\nfn Noisy.drop(self) { print(\"{self.name} is out\") }");
-    said(
-        "fn hold(own it: Noisy) { while it.name != \"\" { await yield_now(); await until(fn() { false }) } }",
-    );
+    said("fn hold(own it: Noisy) { while it.name != \"\" { await yield_now(); await until false } }");
     said("let held = start hold(Noisy { name: \"x\" })");
     assert_eq!(
         said("let held = start hold(Noisy { name: \"y\" })"),

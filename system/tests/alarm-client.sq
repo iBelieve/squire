@@ -38,7 +38,7 @@ fake Alarm {
     }
 
     fn wait_for_quiet() -> Result<U32, Str> {
-        await until(fn() { calls.len() == 2 })
+        await until calls.len() == 2
         Ok(0)
     }
 

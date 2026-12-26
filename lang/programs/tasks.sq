@@ -114,7 +114,7 @@ fn change(name: Str) {
 fn piece(name: Str) -> Int {
     let noisy = Noisy { name: name }
     await yield_now()
-    await until(fn() { false })
+    await until false
     1
 }
 
@@ -156,7 +156,7 @@ fn writes(shared: Shared, name: Str) {
         shared.lines.push("{name}{i}")
         await yield_now()
     }
-    await until(fn() { false })
+    await until false
     print("{noisy.name} never gets here")
 }
 
@@ -168,13 +168,13 @@ fn starts(shared: Shared) {
 
 let shared = Shared { lines: [] }
 let over = start starts(shared)
-await until(fn() { shared.lines.len() >= 6 })
+await until shared.lines.len() >= 6
 print(shared.lines.join(" "))
 var other = start writes(shared, "other")
 await yield_now()
 other = start writes(shared, "another")
 print("replaced")
-await until(fn() { shared.lines.len() >= 10 })
+await until shared.lines.len() >= 10
 print(shared.lines.join(" "))
 ---
 // A task reads a Stream, and stops as it waits in what writes it.
@@ -236,14 +236,14 @@ record Pair { a: Noisy, b: Noisy }
 
 fn wait_for(own noisy: Noisy) -> Noisy {
     print("wait with {noisy.name}")
-    await until(fn() { false })
+    await until false
     noisy
 }
 
 fn both(a: Noisy, b: Noisy, own c: Noisy) -> Int {
     print("{a.name} {b.name} {c.name}")
     await yield_now()
-    await until(fn() { false })
+    await until false
     1
 }
 
@@ -289,7 +289,7 @@ fn iterates() {
         let inside = Noisy { name: "inside {i}" }
         print("{inside.name} {around.name}")
         if i == 1 {
-            await until(fn() { false })
+            await until false
         }
     }
 }
@@ -396,7 +396,7 @@ fn Desk.top(self) -> lent File { self.file }
 fn read() {
     let file = desk.top()
     print("reads {file.name}")
-    await until(fn() { false })
+    await until false
     print("never")
 }
 fn go() {

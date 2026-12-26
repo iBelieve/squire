@@ -1,0 +1,83 @@
+// Time limits: `within limit { ... } else { ... }`. Here a nanosecond is a turn of the other tasks.
+// (lang/worlds/limits.sq has those of the clock.)
+
+fn __wait(ns: Int) {
+    for _ in 0..ns { await yield_now() }
+}
+
+fn turns(n: Int) -> Int {
+    for _ in 0..n { await yield_now() }
+    n
+}
+
+for n in [1, 9] {
+    print(within 5 { "took {await turns(n)}" } else { "{n} is too many" })
+}
+---
+// It can change what the code around it has, and leave that.
+fn __wait(ns: Int) {
+    for _ in 0..ns { await yield_now() }
+}
+
+resource Part { name: Str }
+
+fn Part.drop(self) { print("drop {self.name}") }
+
+fn counts(to: Int) -> Result<Int, Str> {
+    let whole = Part { name: "whole" }
+    var n = 0
+    let last = within 5 {
+        while n < to {
+            let round = Part { name: "round {n}" }
+            await yield_now()
+            if n == 2 && to == 3 { return Ok(-1) }
+            if n == 1 && to == 2 { Err("{round.name} fails")? }
+            n += 1
+        }
+        n
+    } else {
+        print("stopped {whole.name}")
+        if n > 4 { return Err("too long") }
+        n
+    }
+    Ok(last)
+}
+print([await counts(1), await counts(2), await counts(3)])
+print(await counts(1000).map(fn(n) { n > 0 }) is Ok(_))
+---
+// A limit below 0 is an error, also of code that would not wait.
+fn __wait(ns: Int) {
+    for _ in 0..ns { await yield_now() }
+}
+
+fn limited(ns: Int, work: fn() -> Int) -> Int { within ns { await work() } else { 0 } }
+print(limited(5, fn() { 1 }))
+print(limited(0, fn() { 1 }))
+print(limited(-1, fn() { 1 }))
+---
+fn __wait(ns: Int) {
+    for _ in 0..ns { await yield_now() }
+}
+within 5, cleanup: -1 { await yield_now() } else {}
+---
+// Its limit and the time that its cleanup may take are worked out first, and can wait themselves.
+fn __wait(ns: Int) {
+    for _ in 0..ns { await yield_now() }
+}
+
+fn soon(n: Int) -> Int {
+    await yield_now()
+    print("soon {n}")
+    n
+}
+
+fn cleans() {
+    defer {
+        await yield_now()
+        print("clean")
+    }
+    while true { await yield_now() }
+}
+for time in [9, 0] {
+    within await soon(3), cleanup: await soon(time) { await cleans() } else { print("over") }
+}

@@ -23,13 +23,14 @@ pub class Frame {
     var depth: Int,
     /// Whether nothing may stop it halfway.
     is_whole: Bool,
-    /// What it is still to end, before it goes on or, if it `is_stopped`, never does.
+    /// What it is still to end, and whether its code was stopped: what runs then is its `defer`s.
     var rest: Option<Rest>,
     var is_stopped: Bool,
 }
 
-/// The first `left` of what a frame holds are to end, the last first.
-pub class Rest { held: List<Held>, var left: Int }
+/// The first `left` of what a frame holds are to end, the last first. Then its code goes on, unless
+/// it `stops` there.
+pub class Rest { held: List<Held>, var left: Int, stops: Bool }
 
 /// What it means that a frame returns.
 pub enum Base {
@@ -95,7 +96,7 @@ pub class Job {
     /// is in.
     var finishing: Int,
     var cleaning: Int,
-    /// The cleanup that it ends, once that took too long.
+    /// The time limit that it waits for, of a `within` or of a cleanup.
     var limits: Option<Stop>,
     var is_done: Bool,
     /// Whether nobody wants its result.
@@ -112,6 +113,24 @@ pub class Stop {
     cleanup: Int,
     var limiter: Option<Job>,
     var is_over: Bool,
+    /// For the code of a `within`.
+    within: Option<Within>,
+}
+
+/// The code of a `within`, which its root runs.
+pub class Within {
+    /// How long it has, in nanoseconds.
+    limit: Int,
+    /// How many things the task was finishing as it started, and how many `defer`s it was in.
+    finishing: Int,
+    cleaning: Int,
+    /// Whether its frame was stopped already: it is in a `defer` of that.
+    was_stopped: Bool,
+    /// The task that waits until its time is up, once it waits itself; whether that is up; and
+    /// whether the code ended.
+    var timer: Option<Job>,
+    var is_up: Bool,
+    var has_ended: Bool,
 }
 
 pub fn Job.new(parent: Option<Job>, line: Int) -> Job {

@@ -5,8 +5,8 @@
 // before it returns: that of a function in `RUNS_WORK`, or of `at_once`.
 //
 // ```text
-// fn first_line(connection: Connection) -> Option<Str> {
-//     await within(SECOND, fn() { await connection.read_line() })
+// fn first_line(a: Connection, b: Connection) -> Str {
+//     await first_of([fn() { await a.read_line() }, fn() { await b.read_line() }])
 // }
 // ```
 //
@@ -21,9 +21,9 @@ use @/tree/{Expr, Function}
 
 /// The prelude's functions that run what they are passed, and are done with it as they return. They
 /// also wait for what they stop.
-let RUNS_WORK = ["finish", "first_of", "until", "within", "Lock.hold"]
+let RUNS_WORK = ["finish", "first_of", "Lock.hold"]
 
-/// Whether `f`, which is being defined, is one of those. (A program can have its own `within`.)
+/// Whether `f`, which is being defined, is one of those. (A program can have its own `finish`.)
 pub fn Checker.runs_work(self, f: Str) -> Bool { self.in_prelude && RUNS_WORK.contains(f) }
 
 /// A function that can use the resources around it.
@@ -77,7 +77,7 @@ pub fn Checker.borrows(self, name: Str, depth: Int, local: Local) -> Result<Nil,
     for f in self.functions {
         if depth < f.base {
             let Some(borrower) = f.borrower else {
-                return Err("a function cannot capture the resource {name}, as it could run later: pass it in as a parameter, or write the function right in the call that runs it, if that is within, first_of, at_once, finish, until or a Lock's hold")
+                return Err("a function cannot capture the resource {name}, as it could run later: pass it in as a parameter, or write the function right in the call that runs it, if that is first_of, at_once, finish or a Lock's hold")
             }
             if !borrower.names.contains(name) {
                 borrower.names.push(name)

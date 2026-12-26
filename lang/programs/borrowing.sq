@@ -25,7 +25,7 @@ let both = fn() {
     print(await at_once([fn() { await file.read() }, fn() { await reads(file, 2) }]))
     print(await first_of([fn() { await reads(file, 9) }, fn() { await file.read() }]))
     print(await finish(fn() { await file.read() }))
-    await until(fn() { file.reads > 3 })
+    await until file.reads > 3
     // It is this code's all along.
     eat(file)
     print("end")

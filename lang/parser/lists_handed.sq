@@ -392,6 +392,7 @@ pub fn Checker.names_differ(self, expr: Expr) -> Result<Nil, Str> {
         if so_far.stale is None {
             let why = "{shown} changed on line {self.at.line} after {name} was named for it on line {old.at.line}, so {name} has the old one: use {shown} for the new one"
             self.moved.all.insert((old.depth, name), Move { stale: Some(why), ..so_far })
+            self.moved_ever.add(old.depth, name, Move { stale: Some(why), ..Move.none(self.at) })
         }
     }
     Ok(nil)

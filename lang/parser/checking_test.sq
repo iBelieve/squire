@@ -155,7 +155,7 @@ test "a defer that waits as its work is stopped has a limit" {
     assert_eq(wrong_in("{waits}fn g() {{ await first_of([f]) }}"), why)
     assert_eq(wrong_in("{waits}fn g() {{ let _t = start f(); print(1) }}"), why)
     // A function of its own stops nothing.
-    assert_eq(wrong_in("{waits}fn within(n: Int) -> Bool {{ n < 9 }}\nfn g() -> Bool {{ within(3) }}"), "nothing")
+    assert_eq(wrong_in("{waits}fn first_of(n: Int) -> Bool {{ n < 9 }}\nfn g() -> Bool {{ first_of(3) }}"), "nothing")
     let timed = World { preamble: "{clock().preamble}\nfn __wait(ms: Int) {{ await Clock.wait(ms) }}", ..clock() }
     assert_eq(wrong_with([("", "use a:b/Clock\nuse optional a:b/Spare\n{waits}fn g() {{ await first_of([f]) }}")], world: Some(timed)), "nothing")
 }
