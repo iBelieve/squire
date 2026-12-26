@@ -1,0 +1,385 @@
+// Duplicate code: runs of statements that say the same thing twice.
+//
+// A program is looked at once it has no errors, so the checker has chosen what each call and
+// method means. Each run of statements in a block (a function's whole body, the body of an
+// `if`, the top-level code between definitions) becomes a list of items: the shape of the
+// code, what the checker chose for each call and method, each literal by its type (`1` is an
+// Int, not a one) and each local name by where it first appears in the run, so two copies
+// that rename their variables or change a literal look the same. Global names (functions,
+// types, fields, methods) stay as they are: two runs that call different functions are not
+// copies.
+//
+// Runs that look the same, do not overlap and are LIMIT code lines or longer are an error
+// (blank lines and comments do not count): every copy after the first, which is the
+// original. The fix is always a function that both places call, with what differs as
+// parameters, so the message lists what differs. There is no setting and no way to allow
+// one: Squire has no old code to grandfather.
+//
+// `squire health` lists the shorter repeats too, so a file's distance to the limit shows
+// before it is reached.
+use @/items/{Item, Items}
+use @/lexer/{Pos, Token}
+use @/package/Problem
+use @/rules/is_check
+use @/tree/{Expr, Function, Name, Stmt, StmtKind, TraitDef, TypeDef}
+use @/walk/{each_node, stmts}
+
+/// The fewest code lines a repeat may have to be an error.
+let LIMIT = u32(5)
+
+/// A piece of code found more than once.
+pub record Repeat {
+    /// The code lines in its shortest copy.
+    lines: U32,
+    /// Its copies: the original, then the others in line order. The original is the first
+    /// copy, or the first that is part of a longer repeat (which the others copy).
+    copies: List<Site>,
+}
+
+/// One copy of a repeat.
+pub record Site {
+    /// Its first and last line.
+    line: U32,
+    end: U32,
+    /// What differs from the original, as `this vs that`: the names and literals a function
+    /// shared by both would take as parameters (not the names defined in it, which it can
+    /// rename).
+    differs: List<Str>,
+    /// Whether it is new: not inside a copy of a longer repeat (and not the original). Only
+    /// new copies are errors.
+    is_new: Bool,
+}
+
+/// A statement, for comparing, and the hash of its items alone, each local name by where it
+/// first appears in it.
+record Unit { line: U32, end: U32, items: List<Item>, alone: Int }
+
+/// A run of statements: those from `first` to `last` of a segment.
+record Run { segment: Int, first: Int, last: Int, line: U32, end: U32, lines: U32 }
+
+/// The hash of a run so far, and the number of each local name in it.
+class Hashing {
+    var hash: Int,
+    var renamed: Map<Int, Int>,
+}
+
+fn Hashing.new() -> Hashing { Hashing { hash: 0, renamed: Map() } }
+
+fn Hashing.add(self, items: List<Item>) {
+    for item in items {
+        self.mix(if item.is_local {
+            let next = self.renamed.len()
+            let number = self.renamed.get(item.what).unwrap_or(next)
+            if number == next {
+                self.renamed.insert(item.what, next)
+            }
+            -1 - number
+        } else {
+            item.what
+        })
+    }
+    // Where the statement ends.
+    self.mix(1)
+}
+
+fn Hashing.mix(self, n: Int) {
+    let mixed = (self.hash ^ n).wrapping_mul(0x517c_c1b7_2722_0a95)
+    self.hash = mixed ^ (mixed >> 29)
+}
+
+/// The repeats in `program`, checked code whose tokens are `tokens`, of `min_lines` code
+/// lines or more, longest first.
+pub fn repeats(tokens: List<Token>, program: List<Stmt>, min_lines: U32) -> List<Repeat> {
+    let counted = code_lines(tokens)
+    let segments = segments_of(program)
+    var runs: List<Run> = []
+    // The places in `runs` of those with each hash, by when it was first met.
+    var alike: List<List<Int>> = []
+    var by_hash: Map<Int, Int> = Map()
+    let seen = times_found(segments)
+    for (segment, units) in segments.iter().enumerate() {
+        for first in 0..units.len() {
+            let hashing = Hashing.new()
+            for last in first..units.len() {
+                // One found once cannot be part of a copy.
+                if seen[units[last].alone] < 2 {
+                    break
+                }
+                hashing.add(units[last].items)
+                let (line, end) = (units[first].line, units[last].end)
+                let lines = lines_between(counted, first: line, last: end)
+                if lines < min_lines {
+                    continue
+                }
+                match by_hash.get(hashing.hash) {
+                    Some(group) => alike[group].push(runs.len()),
+                    None => {
+                        by_hash.insert(hashing.hash, alike.len())
+                        alike.push([runs.len()])
+                    }
+                }
+                runs.push(Run { segment, first, last, line, end, lines })
+            }
+        }
+    }
+    let groups = alike.iter().map(fn(places) { apart(places.iter().map(fn(i) { runs[i] }).to_list()) })
+        .filter(fn(group) { group.len() > 1 }).to_list()
+    found_in(groups.sort_by(fn(group) { (-int(shortest(group)), group[0].line) }), segments)
+}
+
+/// The error for each new copy of a repeat of LIMIT code lines or more in `program`, in line
+/// order.
+pub fn errors(tokens: List<Token>, program: List<Stmt>) -> List<Problem> {
+    var out: List<Problem> = []
+    for repeat in repeats(tokens, program, LIMIT) {
+        for copy in repeat.copies {
+            if copy.is_new {
+                out.push(Problem { at: Pos { line: copy.line, col: 1 }, message: message(repeat.lines, original: repeat.copies[0], copy), is_syntax: false })
+            }
+        }
+    }
+    out.sort_by(fn(problem) { problem.at.line })
+}
+
+/// What the error for `copy` of `original` says.
+fn message(lines: U32, original: Site, copy: Site) -> Str {
+    let what = "lines {copy.line}-{copy.end} repeat lines {original.line}-{original.end} ({lines} code lines; a repeat may have at most {LIMIT - 1})"
+    if copy.differs.len() == 0 {
+        "{what}: move them into a function and call it from both places"
+    } else {
+        "{what}, differing only in {copy.differs.join(", ")}: move them into a function that takes these as parameters"
+    }
+}
+
+/// Those of the runs that do not overlap one before them.
+fn apart(runs: List<Run>) -> List<Run> {
+    var kept: List<Run> = []
+    for run in runs.sort_by(fn(run) { (run.line, run.end) }) {
+        let is_apart = match kept.last() { Some(before) => before.end < run.line, None => true }
+        if is_apart {
+            kept.push(run)
+        }
+    }
+    kept
+}
+
+fn shortest(group: List<Run>) -> U32 { group.iter().reduce(group[0].lines, fn(least, run) { if run.lines < least { run.lines } else { least } }) }
+
+/// The groups of copies as repeats: a copy inside a copy of a longer one is part of that.
+fn found_in(groups: List<List<Run>>, segments: List<List<Unit>>) -> List<Repeat> {
+    var taken: List<(U32, U32)> = []
+    let inside = fn(run: Run) { taken.iter().any(fn(lines) { lines.0 <= run.line && run.end <= lines.1 }) }
+    var out: List<Repeat> = []
+    for group in groups {
+        if group.iter().all(inside) {
+            continue
+        }
+        let original = group.iter().position(inside).unwrap_or(0)
+        let items = group[original].items(segments)
+        var copies = [Site { line: group[original].line, end: group[original].end, differs: [], is_new: false }]
+        for (i, run) in group.iter().enumerate() {
+            if i != original {
+                copies.push(Site { line: run.line, end: run.end, differs: differences(a: items, b: run.items(segments)), is_new: !inside(run) })
+            }
+        }
+        for run in group {
+            taken.push((run.line, run.end))
+        }
+        out.push(Repeat { lines: shortest(group), copies })
+    }
+    out
+}
+
+fn Run.items(self, segments: List<List<Unit>>) -> List<Item> {
+    var items: List<Item> = []
+    for i in self.first..=self.last {
+        items.push_all(segments[self.segment][i].items)
+    }
+    items
+}
+
+/// How many of the names and literals that differ a message lists.
+let MOST = 4
+
+/// The names and literals that differ between two runs that look the same, as `a vs b`, each
+/// once, the first few: what a function both call would take as parameters. A name the run
+/// defines is left out: the function names it as it likes.
+fn differences(a: List<Item>, b: List<Item>) -> List<Str> {
+    var defined: Map<Int, Bool> = Map()
+    var out: List<Str> = []
+    for (x, y) in a.iter().zip(b) {
+        if x.is_local && !defined.contains_key(x.what) {
+            defined.insert(x.what, x.binds)
+        }
+        if x.raw == y.raw || x.is_local && defined[x.what] {
+            continue
+        }
+        let pair = "{x.raw} vs {y.raw}"
+        if out.contains(pair) {
+            continue
+        }
+        if out.len() == MOST {
+            out.push("more")
+            break
+        }
+        out.push(pair)
+    }
+    out
+}
+
+/// How many of the lines up to each have code, from line 0.
+fn code_lines(tokens: List<Token>) -> List<U32> {
+    var count = [u32(0)]
+    for token in tokens {
+        if token.tok is .Newline | .Eof {
+            continue
+        }
+        let line = int(token.at.line)
+        let before = count[count.len() - 1]
+        if line >= count.len() {
+            count.push_all([before].repeat(line - count.len()))
+            count.push(before + 1)
+        }
+    }
+    count
+}
+
+/// The code lines from `first` to `last`.
+fn lines_between(counted: List<U32>, first: U32, last: U32) -> U32 {
+    let up_to = fn(line: Int) { counted[if line < counted.len() { line } else { counted.len() - 1 }] }
+    up_to(int(last)) - up_to(int(first) - 1)
+}
+
+/// How many statements have each hash.
+fn times_found(segments: List<List<Unit>>) -> Map<Int, Int> {
+    var seen: Map<Int, Int> = Map()
+    for units in segments {
+        for unit in units {
+            seen.insert(unit.alone, seen.get(unit.alone).unwrap_or(0) + 1)
+        }
+    }
+    seen
+}
+
+/// The program's runs of statements in a row: the top level's, between its definitions
+/// (which are looked at by their bodies), and each block's.
+fn segments_of(program: List<Stmt>) -> List<List<Unit>> {
+    let blocks = Blocks { all: [], functions: [] }
+    var between: List<Stmt> = []
+    for stmt in program {
+        if (stmt.kind is .Fn(_) | .Type(_) | .Trait(_) | .Impl(_) | .Test { .. }) {
+            blocks.all.push(take(between))
+        } else {
+            between.push(stmt)
+        }
+    }
+    blocks.all.push(between)
+    blocks.look_in(program)
+    let locals = local_names(program, blocks.functions)
+    blocks.all.iter().filter(fn(block) { block.len() > 0 }).map(fn(block) {
+        block.iter().map(fn(stmt) {
+            let items = Items.new(locals)
+            items.stmt(stmt.kind)
+            let hashing = Hashing.new()
+            hashing.add(items.all)
+            Unit { line: stmt.at.line, end: stmt.end, items: list(items.all), alone: hashing.hash }
+        }).to_list()
+    }).to_list()
+}
+
+/// Every block of a program: the bodies of functions (methods and closures too), and the
+/// blocks in them.
+class Blocks {
+    var all: List<List<Stmt>>,
+    var functions: List<Function>,
+}
+
+fn Blocks.look_in(self, code: List<Stmt>) {
+    var inner: List<Function> = []
+    each_node(stmts(code), into_functions: false, fn(node) {
+        match node {
+            .Stmt(stmt) => inner.push_all(functions_of(stmt.kind)),
+            .Expr(expr) => match expr.runs() {
+                .Fn(def) => inner.push(def),
+                .Block(body) | .Body(body) | .If { then: body, .. } | .While { body, .. } | .WhileLet { body, .. } | .For { body, .. } => self.all.push(body),
+                .Defer { body, cleanup } => self.all.push_all([body, cleanup]),
+                _ => {}
+            },
+        }
+    })
+    for def in inner {
+        // One that checks a type's rules is not the program's own code, nor is a copy of a
+        // function with a comptime parameter: its code is that function's.
+        if !is_check(def) && !def.is_copy() {
+            self.functions.push(def)
+            self.all.push(def.body)
+            self.look_in(def.body)
+        }
+    }
+}
+
+fn functions_of(kind: StmtKind) -> List<Function> {
+    match kind {
+        .Fn(def) => [def],
+        .Impl(def) => def.methods,
+        .Trait(def) => def.methods.iter().filter(fn(method) { method.has_body }).map(fn(method) { method.def }).to_list(),
+        _ => [],
+    }
+}
+
+/// The names that are defined inside a function, and not at the top level, each with a
+/// number.
+fn local_names(program: List<Stmt>, functions: List<Function>) -> Map<Str, Int> {
+    var global: Set<Str> = Set()
+    for stmt in program {
+        for name in stmt.kind.names() {
+            global.insert(name.means)
+        }
+        if let .Type(TypeDef { name, .. }) | .Trait(TraitDef { name, .. }) = stmt.kind {
+            global.insert(name.means)
+        }
+    }
+    var locals: Map<Str, Int> = Map()
+    let add = fn(names: List<Name>) {
+        for name in names {
+            if !global.contains(name.means) && !locals.contains_key(name.means) {
+                locals.insert(name.means, locals.len())
+            }
+        }
+    }
+    for def in functions {
+        add(def.params.iter().map(fn(param) { Name.of(param.name) }).to_list())
+        each_node(stmts(def.body), into_functions: false, fn(node) {
+            match node {
+                .Stmt(stmt) => add(stmt.kind.names()),
+                .Expr(expr) => add(names_in(expr)),
+            }
+        })
+    }
+    locals
+}
+
+/// The names that a statement defines after it, but for those of types.
+fn StmtKind.names(self) -> List<Name> {
+    match self {
+        .Let { name, .. } | .Fn(Function { name: Some(name), .. }) => [name],
+        .Unpack { pattern, .. } | .LetElse { pattern, .. } => pattern.names(),
+        _ => [],
+    }
+}
+
+/// The names that an expression defines for the code in it, but for a function's.
+fn names_in(expr: Expr) -> List<Name> {
+    match expr.runs() {
+        .For { name, .. } => [Name.of(name)],
+        .WhileLet { pattern, .. } => pattern.names(),
+        .Match { arms, .. } => {
+            var names: List<Name> = []
+            for arm in arms {
+                names.push_all(arm.pattern.names())
+            }
+            names
+        }
+        _ => [],
+    }
+}
