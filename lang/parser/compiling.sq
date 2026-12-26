@@ -1,21 +1,17 @@
 // Compiling as the rest of the compiler asks for it: the code of what a session checked, as a
 // WebAssembly module.
 //
-// The interpreter, which is written in Rust, works out the values of its `const`s between the
-// check and this. A release build then has the prover (prove.sq) find the checks that cannot
-// fail.
+// The interpreter works out the values of its `const`s (run_session.sq) between the check and
+// this. A release build then has the prover (prove.sq) find the checks that cannot fail.
 use @/builder/{Builder, Runtime}
 use @/compiler/{Compiler, Places}
 use @/constants/Data
 use @/defs/Defs
+use @/notes/Note
 use @/checker/Checker
 use @/prove/{Asked, Findings, Proofs, prove}
 use @/tree/Stmt
 use @/world_code/{Boundary, WorldAbsent, WorldTypes}
-
-/// The values of the program's consts, each one's name first (lang/src/compile/given.rs
-/// writes them): the numbers count texts and Bytes from 0.
-pub record Consts { numbers: List<U32>, texts: List<Str>, bytes: List<Bytes> }
 
 /// What the last input is compiled as.
 pub enum Making {
@@ -33,7 +29,6 @@ pub enum Making {
 /// What it is compiled with, besides its code.
 pub record Given {
     runtime: Runtime,
-    consts: Consts,
     making: Making,
     /// Whether to leave out the checks that the prover, asked before this, found not to be
     /// needed.
@@ -49,23 +44,29 @@ pub class Kept {
     var last: Option<Part>,
     /// What the prover found in the last input, if it was asked.
     var proofs: Option<Proofs>,
+    /// How many notes all of its inputs had, those that are kept no more too.
+    var notes: Int,
     places: Places,
 }
 
 /// An input that was right.
-record Part {
+pub record Part {
     code: List<Stmt>,
     /// The methods that check their object's rules as they return.
     keepers: List<Str>,
 }
 
-pub fn Kept.new() -> Kept { Kept { before: [], last: None, proofs: None, places: Places { count: 0 } } }
+pub fn Kept.new() -> Kept { Kept { before: [], last: None, proofs: None, notes: 0, places: Places { count: 0 } } }
 
 /// The same, for another session: the code is the same, not a copy.
-pub fn Kept.fork(self) -> Kept { Kept { before: self.parts(), last: None, proofs: None, places: self.places } }
+pub fn Kept.fork(self) -> Kept { Kept { before: self.parts(), last: None, proofs: None, notes: self.notes, places: self.places } }
 
-/// An input was right: its code, and the methods of it that check rules.
-pub fn Kept.add(self, code: List<Stmt>, keepers: List<Str>) {
+/// An input was right: its code, its notes, and the methods of it that check rules.
+pub fn Kept.add(self, code: List<Stmt>, notes: List<Note>, keepers: List<Str>) {
+    for (i, one) in notes.iter().enumerate() {
+        one.number = self.notes + i
+    }
+    self.notes += notes.len()
     self.last = Some(Part { code, keepers })
     self.proofs = None
 }
@@ -82,7 +83,10 @@ pub fn Kept.undo(self) {
     self.proofs = None
 }
 
-fn Kept.parts(self) -> List<Part> { match self.last { Some(last) => self.before + [last], None => list(self.before) } }
+/// The last input.
+pub fn Kept.last_part(self) -> Part { self.last.unwrap_or(Part { code: [], keepers: [] }) }
+
+pub fn Kept.parts(self) -> List<Part> { match self.last { Some(last) => self.before + [last], None => list(self.before) } }
 
 /// The functions of all of it, and which of them check rules as they return.
 fn Kept.defs(self, checker: Checker) -> Defs {
@@ -97,14 +101,14 @@ fn Kept.defs(self, checker: Checker) -> Defs {
 }
 
 /// Find the checks in the last input, with those from before, that are not needed.
-pub fn Kept.prove(self, checker: Checker, consts: Consts, asked: Asked, fuel: Option<Int> = None) -> Findings {
-    let proofs = prove(checker, self.defs(checker), self.parts().iter().map(fn(part) { part.code }).to_list(), consts.values(), asked, fuel)
+pub fn Kept.prove(self, checker: Checker, consts: Map<Str, Data>, asked: Asked, fuel: Option<Int> = None) -> Findings {
+    let proofs = prove(checker, self.defs(checker), self.parts().iter().map(fn(part) { part.code }).to_list(), consts, asked, fuel)
     self.proofs = Some(proofs)
     proofs.findings()
 }
 
 /// The module that the last input compiles to with those from before.
-pub fn Kept.module(self, checker: Checker, known: Given) -> Result<Bytes, Str> {
+pub fn Kept.module(self, checker: Checker, consts: Map<Str, Data>, known: Given) -> Result<Bytes, Str> {
     let defs = self.defs(checker)
     let proofs = if known.leaves_out_proved { self.proofs } else { None }
     if let Some(found) = proofs {
@@ -112,7 +116,7 @@ pub fn Kept.module(self, checker: Checker, known: Given) -> Result<Bytes, Str> {
         defs.keepers = Set.from(defs.keepers.iter().filter(fn(name) { !found.keeps_rules(defs.fns[name]) }))
     }
     let c = Compiler.new(checker, Builder.new(known.runtime), defs, covered: proofs.and_then(fn(found) { found.covered(defs.fns) }), self.places)
-    c.built = known.consts.values()
+    c.built = consts.copy()
     let parts = self.parts()
     let stmts = parts[parts.len() - 1].code
     let made = match known.making {
@@ -127,64 +131,4 @@ pub fn Kept.module(self, checker: Checker, known: Given) -> Result<Bytes, Str> {
     made?
     // Names would make a component 10 to 20% larger.
     c.m.finish(is_named: !(known.making is .World(_)))
-}
-
-/// Reads what `Consts` holds.
-class Reader { of: Consts, var at: Int }
-
-fn Consts.values(self) -> Map<Str, Data> {
-    let reader = Reader { of: self, at: 0 }
-    var values: Map<Str, Data> = Map()
-    for _ in 0..reader.count() {
-        let name = reader.text()
-        values[name] = reader.value()
-    }
-    values
-}
-
-fn Reader.count(self) -> Int {
-    self.at += 1
-    int(self.of.numbers[self.at - 1])
-}
-
-fn Reader.text(self) -> Str { self.of.texts[self.count()] }
-
-/// A number of 64 bits: its low half, and then the other.
-fn Reader.bits(self) -> Int {
-    let low = self.count()
-    self.count() << 32 | low
-}
-
-fn Reader.list(self) -> List<Data> {
-    var items: List<Data> = []
-    for _ in 0..self.count() {
-        items.push(self.value())
-    }
-    items
-}
-
-fn Reader.value(self) -> Data {
-    match self.count() {
-        0 => .Nil,
-        1 => .Bool(self.count() == 1),
-        2 => .Integer(self.bits()),
-        3 => .Float(self.bits()),
-        4 => .Char(char(self.count())),
-        5 => .Str(self.text()),
-        6 => .Bytes(self.of.bytes[self.count()]),
-        7 => .List(self.list()),
-        8 => .Tuple(self.list()),
-        9 => {
-            var fields: List<(Str, Data)> = []
-            for _ in 0..self.count() {
-                let name = self.text()
-                fields.push((name, self.value()))
-            }
-            .Record(fields)
-        }
-        _ => {
-            let name = self.text()
-            .Case { name, holds: if self.count() == 1 { Some(self.value()) } else { None } }
-        }
-    }
 }

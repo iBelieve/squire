@@ -1,0 +1,14 @@
+// Tests of run_machine.sq that need no program.
+
+/// A frame at that depth.
+fn at_depth(depth: Int, is_whole: Bool) -> Frame {
+    let code = Code.new(None, shown: "", [], .Value, is_whole: false)
+    Frame { code, pc: 0, places: [], up: None, to: 0, base: .Alone, depth, is_whole, rest: None, is_stopped: false }
+}
+
+test "what may not stop halfway may nest deeper than what calls it" {
+    let is_room = fn(depth: Int, is_whole: Bool) { at_depth(depth, is_whole).check_depth() is Ok(_) }
+    assert_eq((is_room(MOST_FRAMES - 1, false), is_room(MOST_FRAMES, false)), (true, false))
+    // The deepest `insert` runs at MOST_FRAMES.
+    assert_eq((is_room(MOST_FRAMES, true), is_room(MOST_FRAMES + MORE_FRAMES, true)), (true, false))
+}

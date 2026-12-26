@@ -707,7 +707,7 @@ fn it_finishes_the_journal_of_linux() {
                 let options = ["", ",data=journal"][seed / kinds.len()];
                 let mut script = Script::new(5000 + seed as u64, kind);
                 let empty = judges.empty(&kind.args, 64);
-                let (copies, _) = judges.mounted(&empty, options, |at| {
+                let (copies, left) = judges.mounted(&empty, options, |at| {
                     let mut copies = Vec::new();
                     let mut open = Vec::new();
                     for _ in 0..4 {
@@ -725,6 +725,14 @@ fn it_finishes_the_journal_of_linux() {
                     copies
                 });
                 let last = copies.len() - 1;
+                // What Linux changed in the superblock, other than its copies,
+                // is still known if the damage is elsewhere.
+                let clean = judges.finds_superblock(&left, &format!("{}, seed {seed}", kind.name));
+                same(
+                    &walk(&clean, "after Linux"),
+                    &walk(&left, "after Linux"),
+                    "after Linux",
+                );
                 for (i, (disk, wanted)) in copies.into_iter().enumerate() {
                     let what = format!("{}, seed {seed}, copy {i}", kind.name);
                     assert!(
@@ -739,6 +747,8 @@ fn it_finishes_the_journal_of_linux() {
                         same(&walk(&machine.data, what), &wanted, what);
                         machine
                     };
+                    let mended = judges.finds_superblock(&disk, &what);
+                    same(&walk(&mended, &what), &wanted, &what);
                     let machine = finish(&disk, &what);
                     assert!(!machine.log.is_empty(), "{what}");
 

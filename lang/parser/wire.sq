@@ -13,6 +13,7 @@
 // wire_checked.sq has what a tree that is checked says besides.
 use @/checker/Checker
 use @/lexer/{Token, Piece, Pos}
+use @/notes/Note
 use @/package/{Faked, Kind, Parsed, Placed, Program}
 use @/tree/{Arg, Arm, CaseDef, CaseName, Contract, Doc, Expr, FieldDef, FieldValue, File, Function, Generic}
 use @/tree/{ImplDef, Integer, InterfaceUse, Maker, Mention, Name, Named, Needed, Op, Package, Param, Pattern}
@@ -27,10 +28,12 @@ pub class Writer {
     /// For a tree that is checked: what the types noted in it turned out to be. Then
     /// each expression has its note too (wire_checked.sq).
     checker: Option<Checker>,
+    /// Those notes, in the order that they were written.
+    var notes: List<Note>,
 }
 
 pub fn Writer.new(checker: Option<Checker> = None) -> Writer {
-    Writer { numbers: [], texts: [], floats: [], known: Map(), checker }
+    Writer { numbers: [], texts: [], floats: [], known: Map(), checker, notes: [] }
 }
 
 /// The numbers, the texts and the floats.

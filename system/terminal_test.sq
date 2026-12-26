@@ -8,6 +8,8 @@ record Typed {
 }
 
 fake Port {
+    // What else a key can come after.
+    let happened = StrBuilder()
     var coming: List<Typed> = []
     let screen = StrBuilder()
 
@@ -23,7 +25,7 @@ fake Port {
             return Err("no port")
         }
         let next = coming.pop_first()
-        await until(fn() { screen.to_str().contains(next.after) })
+        await until(fn() { screen.to_str().contains(next.after) || happened.to_str().contains(next.after) })
         Ok(bytes(next.keys?))
     }
 
@@ -39,13 +41,17 @@ fake Port {
 }
 
 // A shell that shows what is typed after its number, ends at `exit`, and traps
-// at `trap`. `run` runs a program until Ctrl-C.
+// at `trap`. `run` runs a program until Ctrl-C. `late` does too, but the answer
+// that it stopped comes only after the one to what is typed next.
 fake Shells {
     var opened = 0
 
     class Program {
         var is_running: Bool,
         var has_trapped: Bool,
+        /// Whether the end is told late, and whether something was typed since.
+        var is_late: Bool,
+        var is_overtaken: Bool,
     }
 
     resource Shell {
@@ -54,13 +60,20 @@ fake Shells {
         var is_greeted: Bool,
         var is_started: Bool,
         var ahead: Str,
+        var answers: U64,
+    }
+
+    fn Shell.answer(self, text: Str, doing: Doing, unread: Str = "") -> Result<Shown, Str> {
+        let number = self.answers
+        self.answers += 1
+        Ok(Shown { text, doing, has_failed: false, unread: bytes(unread), number })
     }
 
     fn open(is_terminal: Bool) -> Result<Shell, Str> {
         await yield_now()
         assert(is_terminal, "the port is a terminal")
         opened += 1
-        Ok(Shell { number: opened, program: Program { is_running: false, has_trapped: false }, is_greeted: false, is_started: false, ahead: "" })
+        Ok(Shell { number: opened, program: Program { is_running: false, has_trapped: false, is_late: false, is_overtaken: false }, is_greeted: false, is_started: false, ahead: "", answers: 0 })
     }
 
     fn Shell.typed(self, typed: Bytes) -> Result<Shown, Str> {
@@ -68,33 +81,44 @@ fake Shells {
         let text = typed.utf8().unwrap_or("").replace(from: "\u{3}", to: "^C")
         if text == "trap" {
             self.program.has_trapped = true
+            self.program.is_overtaken = true
             return Err("trapped")
         }
         if self.program.is_running {
             if text == "^C" { self.program.is_running = false } else { self.ahead = self.ahead + text }
-            return Ok(Shown { text: "", doing: .Running, has_failed: false, unread: bytes(0) })
+            return self.answer("", .Running)
         }
-        self.program.is_running = text == "run"
+        self.program.is_running = text == "run" || text == "late"
+        self.program.is_overtaken = true
+        if text == "late" { self.program.is_late = true }
         self.is_started = false
         let doing: Doing = match text {
-            "run" => .Running,
+            "run" | "late" => .Running,
             "exit" => .Over,
             _ => .Waiting,
         }
         let shown = if replace(self.is_greeted, true) && text == "" { "" } else { "{self.number}{text} " }
-        let unread = if text == "exit" { bytes("left") } else { bytes(0) }
-        Ok(Shown { text: shown, doing: doing, has_failed: false, unread })
+        let unread = if text == "exit" { "left" } else { "" }
+        self.answer(shown, doing, unread)
     }
 
     fn Shell.more(self) -> Result<Shown, Str> {
         await yield_now()
         if !replace(self.is_started, true) {
-            return Ok(Shown { text: "started ", doing: .Running, has_failed: false, unread: bytes(0) })
+            return self.answer("started ", .Running)
         }
         let program = self.program
         await until(fn() { !program.is_running || program.has_trapped })
         if program.has_trapped { return Err("trapped") }
-        Ok(Shown { text: "stopped, then {self.ahead} ", doing: .Waiting, has_failed: false, unread: bytes(0) })
+        let answer = self.answer("stopped, then {self.ahead} ", .Waiting)
+        if replace(program.is_late, false) {
+            program.is_overtaken = false
+            happened.push("answered")
+            await until(fn() { program.is_overtaken })
+            // The other answer is through by then.
+            for _ in 0..20 { await yield_now() }
+        }
+        answer
     }
 }
 
@@ -120,6 +144,17 @@ test "another shell takes the place of one that is over or trapped" {
 test "Ctrl-C stops what runs, and the rest waits for its end" {
     assert_eq(await screen_for([("1 ", Ok("run")), ("started", Ok("a")), ("started", Ok("b")), ("started", Ok(CTRL_C_KEY)), ("stopped", Ok("c"))]),
         "1 1run started stopped, then ab 1c 1^C 1^C 1^C ")
+}
+
+test "answers show in the order the shell gave them" {
+    assert_eq(await screen_for([("1 ", Ok("late")), ("started", Ok("a")), ("started", Ok(CTRL_C_KEY)), ("answered", Ok("b")), ("1b", Ok("c"))]),
+        "1 1late started stopped, then a 1b 1c 1^C 1^C 1^C ")
+}
+
+test "a late answer does not bring back a shell that trapped" {
+    assert_eq(await screen_for([("1 ", Ok("late")), ("started", Ok(CTRL_C_KEY)), ("answered", Ok("trap")), ("2 ", Ok("a"))]),
+        "1 1late started stopped, then  2 2a 2^C 2^C 2^C ")
+    assert_eq(opened, 2)
 }
 
 test "a command runs on when the port fails" {

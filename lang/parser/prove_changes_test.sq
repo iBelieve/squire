@@ -66,6 +66,10 @@ test "which rules a method breaks" {
         ("c requires n > 0", .Checked),
         ("the rules of the K made here", .Proved),
     ])
+}
+
+test "which rules a method breaks while something is dropped, or in a loop" {
+    let from = session()
     assert_eq(outcomes(from, [
         r"class K { var a: Int, var b: Int, invariant a > 0, invariant b > 0 }",
         r"let k = K { a: 1, b: 1 }",

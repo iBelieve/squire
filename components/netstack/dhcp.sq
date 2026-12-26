@@ -286,20 +286,3 @@ fn lease_in(address: U32, options: Map<Int, Bytes>, now: Int) -> Result<Lease, S
         end: now + time * SECOND,
     })
 }
-
-/// For tests: what a server says to `client`: this network has 24 bits, and the lease
-/// takes `time` seconds.
-pub fn said(client: Dhcp, kind: Int, time: Int) -> Bytes {
-    var raw = Header { kind: TO_CLIENT, id: client.id, yours: 0x0a00_020f, mac: client.mac }.to_bytes()
-    raw.push_bytes(bytes([u8(0), u8(KIND), 1, u8(kind)]))
-    for (number, value) in [
-        (MASK, u32(0xffff_ff00)),
-        (ROUTER, u32(0x0a00_0202)),
-        (DNS, u32(0x0a00_0203)),
-        (SERVER_IS, u32(0x0a00_0202)),
-        (LEASE, u32(time)),
-    ] {
-        raw.push_bytes(number_option(number, value))
-    }
-    raw
-}

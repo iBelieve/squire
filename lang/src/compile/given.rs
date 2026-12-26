@@ -1,14 +1,10 @@
 //! What the code generator (`lang/parser/compiling.sq`) is given besides the
-//! program that its checker has: the runtime, and the values of the
-//! program's `const`s, which the interpreter worked out.
+//! program that its checker has: the runtime, and the world around it.
 
 use super::rt;
 use crate::abi::{AbiType, TypeDef};
-use crate::comptime::Constants;
 use crate::front::wire;
 use crate::module::{CoreNames, Descriptor, Func};
-use crate::value::Value;
-use std::rc::Rc;
 
 /// The runtime every program has (`lang/parser/builder.sq` says what is what).
 pub fn runtime() -> wire::Runtime {
@@ -69,92 +65,6 @@ pub fn runtime() -> wire::Runtime {
 /// The runtime's items of section `id`.
 fn items(id: u8) -> &'static [u8] {
     rt::SECTIONS.iter().find(|s| s.0 == id).map_or(&[], |s| s.2)
-}
-
-/// The values of a program's `const`s.
-pub fn consts(values: &Constants) -> Result<wire::Consts, String> {
-    let mut out = Writer::default();
-    out.numbers.push(values.len() as u32);
-    // In order, so that a program is given the same each time.
-    let mut values: Vec<_> = values.iter().collect();
-    values.sort_by_key(|(name, _)| *name);
-    for (name, value) in values {
-        out.text(name);
-        out.value(value)
-            .map_err(|()| format!("the const {name} is not data a program can be built with"))?;
-    }
-    Ok(wire::Consts {
-        numbers: out.numbers,
-        texts: out.texts,
-        bytes: out.bytes,
-    })
-}
-
-/// Writes values as `Reader` in `lang/parser/compiling.sq` reads them.
-#[derive(Default)]
-struct Writer {
-    numbers: Vec<u32>,
-    texts: Vec<String>,
-    bytes: Vec<Vec<u8>>,
-}
-
-impl Writer {
-    fn text(&mut self, text: &str) {
-        self.numbers.push(self.texts.len() as u32);
-        self.texts.push(text.into());
-    }
-
-    fn bits(&mut self, tag: u32, bits: u64) {
-        self.numbers.extend([tag, bits as u32, (bits >> 32) as u32]);
-    }
-
-    fn list(&mut self, tag: u32, items: &[Value]) -> Result<(), ()> {
-        self.numbers.extend([tag, items.len() as u32]);
-        items.iter().try_for_each(|item| self.value(item))
-    }
-
-    fn fields(&mut self, fields: &[(Rc<str>, Value)]) -> Result<(), ()> {
-        self.numbers.extend([9, fields.len() as u32]);
-        fields.iter().try_for_each(|(name, value)| {
-            self.text(name);
-            self.value(value)
-        })
-    }
-
-    /// Fails for a value that a const cannot have.
-    fn value(&mut self, value: &Value) -> Result<(), ()> {
-        match value {
-            Value::Nil => self.numbers.push(0),
-            Value::Bool(b) => self.numbers.extend([1, u32::from(*b)]),
-            Value::Int(n) => self.bits(2, *n as u64),
-            Value::Sized(width, bits) => self.bits(2, width.value(*bits) as i64 as u64),
-            Value::Float(x) => self.bits(3, x.to_bits()),
-            Value::Char(ch) => self.numbers.extend([4, u32::from(*ch)]),
-            Value::Str(text) => {
-                self.numbers.push(5);
-                self.text(text);
-            }
-            Value::Bytes(bytes) => {
-                self.numbers.extend([6, self.bytes.len() as u32]);
-                self.bytes.push(bytes.borrow().to_vec());
-            }
-            Value::List(list) => self.list(7, &list.items.borrow())?,
-            Value::Tuple(tuple) => self.list(8, &tuple.parts)?,
-            Value::Record(record) => self.fields(&record.fields)?,
-            Value::Case(name, held) => {
-                self.numbers.push(10);
-                self.text(name.rsplit('.').next().unwrap_or(name));
-                self.numbers.push(u32::from(held.is_some()));
-                match held.as_ref().map(|held| (held.fields(), held)) {
-                    Some((Some(record), _)) => self.fields(&record.fields)?,
-                    Some((None, held)) => self.value(held.value())?,
-                    None => {}
-                }
-            }
-            _ => return Err(()),
-        }
-        Ok(())
-    }
 }
 
 /// The world of a file, for the code around it, with the core names in `names`.

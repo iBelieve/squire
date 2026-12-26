@@ -366,6 +366,9 @@ fn Checker.assign_variable(self, target: Expr, op: Option<Op>, value: Expr) -> R
         self.moved.all.insert(key, moved)
     }
     self.note_change(name)
+    if let .Var(of) = target.kind {
+        self.note_local(of)
+    }
     self.not_lent_place(target.place(), ty, "changed")?
     self.note_type(target, ty)
     self.assign(ty, op, value, name)?

@@ -159,8 +159,14 @@ pub fn Checker.kind_type(self, expr: Expr, wanted: Option<Ty>) -> Result<Ty, Str
         .List(items) => self.list_type(items, wanted),
         .Tuple(parts) => self.tuple_type(parts, wanted),
         .Interp(pieces) => self.interpolated(pieces),
-        .Var(name) => Ok(self.passed(self.named(name)?, wanted)),
-        .Argument(name) => Ok(self.passed(self.argument_type(expr, name)?, wanted)),
+        .Var(name) => {
+            self.note_local(name)
+            Ok(self.passed(self.named(name)?, wanted))
+        }
+        .Argument(name) => {
+            self.note_local(name)
+            Ok(self.passed(self.argument_type(expr, name)?, wanted))
+        }
         .Case(case) => self.case_made(case, None, wanted),
         .Record { maker: .Record(name), fields, base } => self.record(name.means, fields, base, expr.note, wanted),
         .Record { maker: .Case(case), fields, base } => self.case_with_fields(case, fields, base, wanted),

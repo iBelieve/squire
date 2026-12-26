@@ -16,7 +16,6 @@ pub let SMALL = 1 << 30
 
 pub let NOTHING = Number { high: 0, low: 0 }
 pub let ONE = Number { high: 0, low: 1 }
-pub let MINUS_ONE = Number { high: -1, low: LOW_BITS }
 
 pub fn number(n: Int) -> Number { Number { high: n >> 32, low: n & LOW_BITS } }
 

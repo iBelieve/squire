@@ -1,0 +1,54 @@
+// Tests of run_builtins.sq that go into how a Map's tree looks.
+
+/// The tree of a Map, whose entry `n` has the key `keys[n - 1]`.
+class Tree { all: Items, var keys: List<Int>, var root: Int }
+
+/// What a node says: the entries on top of the parts before it and after it, and its level.
+fn Tree.node(self, number: Int) -> (Int, Int, Int) {
+    let node = self.all.node(number)
+    (node & 0xfffff, node >> 20 & 0xfffff, node >> 40)
+}
+
+/// Add an entry where the prelude's `Map.search` would.
+fn Tree.add(self, key: Int) {
+    var path = 1
+    var way: List<Int> = []
+    var at = self.root
+    while at != 0 {
+        let (before, after, _) = self.node(at)
+        let goes_after = key > self.keys[at - 1]
+        way.push(if goes_after { 1 } else { 0 })
+        at = if goes_after { after } else { before }
+    }
+    for turn in way.rev() {
+        path = path << 1 | turn
+    }
+    self.keys.push(key)
+    self.all.all.push(int_value(0))
+    self.root = self.all.graft(root: self.root, path, number: self.keys.len())
+}
+
+/// The keys under a node in order. A node's level is one above that of the one before it, and
+/// at least that of the one after it, but above the next after that.
+fn Tree.keys_of(self, number: Int) -> List<Int> {
+    if number == 0 {
+        return []
+    }
+    let (before, after, level) = self.node(number)
+    let (_, past, after_level) = self.node(after)
+    assert_eq(self.node(before).2, level - 1)
+    assert(after_level == level || after_level == level - 1, "entry {number} is level with the one after it, or above")
+    assert(self.node(past).2 < level, "entry {number} is above the next after")
+    self.keys_of(before) + [self.keys[number - 1]] + self.keys_of(after)
+}
+
+test "a Map's tree stays balanced" {
+    for order in [fn(i: Int) { i }, fn(i: Int) { -i }, fn(i: Int) { i * 37 % 200 }] {
+        let tree = Tree { all: Items { all: [int_value(0)], is_shared: false }, keys: [], root: 0 }
+        for i in 0..200 {
+            tree.add(order(i))
+        }
+        assert_eq(tree.keys_of(tree.root), tree.keys.sort())
+        assert(tree.node(tree.root).2 <= 8, "it is shallow")
+    }
+}

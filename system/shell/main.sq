@@ -97,6 +97,8 @@ provide squire:shells/Shells {
         var is_ended: Bool,
         var has_exited: Bool,
         var has_failed: Bool,
+        /// How many times it answered.
+        var answers: U64,
     }
 
     fn open(is_terminal: Bool) -> Result<Shell, Str> {
@@ -160,6 +162,7 @@ fn new_shell(is_terminal: Bool) -> Shell {
         is_ended: false,
         has_exited: false,
         has_failed: false,
+        answers: 0,
     }
 }
 
@@ -187,7 +190,9 @@ fn Shell.has_program(self) -> Bool {
 fn Shell.shown(self, out: StrBuilder) -> Shown {
     let doing = self.doing()
     let unread = if doing == .Over { bytes(self.ahead) } else { bytes(0) }
-    Shown { text: out.to_str(), doing, has_failed: self.has_failed, unread }
+    let number = self.answers
+    self.answers += 1
+    Shown { text: out.to_str(), doing, has_failed: self.has_failed, unread, number }
 }
 
 // Go to the user's zone, and say hello.

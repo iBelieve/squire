@@ -37,14 +37,15 @@
 //! pass until the code changes. They are mostly small, and lean towards the
 //! numbers and texts that the function's own code and contracts have.
 
-use crate::ast::{CaseName, Expr, FnDef, Holds, Node, StmtKind, walk};
+use crate::ast::{Expr, FnDef, Holds, Node, StmtKind, walk};
 use crate::check::{Body, Checker, STREAM, TypeInfo, replace_params};
-use crate::interp::{Error, Interp, is_limit};
+use crate::front::values::{Tag, Writer};
+use crate::front::wire::{Called, Failure};
 use crate::package::own_name;
 use crate::rules::{self, Fixed, KEEPER};
-use crate::testing::Suite;
+use crate::testing::{Suite, is_limit};
 use crate::types::{Ty, Width};
-use crate::value::{Held, Object, Value, equal, float_text, quote, quote_char};
+use crate::value::{Value, float_text, quote, quote_char};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -53,12 +54,12 @@ use std::rc::Rc;
 /// may do in all, in the interpreter's steps.
 const CALLS: usize = 200;
 const TRIES: usize = 2_000;
-const STEPS: u64 = 1_000_000;
+const STEPS: u64 = 2_000_000;
 /// How much one call may do.
-const CALL_STEPS: u64 = 50_000;
+const CALL_STEPS: u64 = 100_000;
 /// How many smaller versions of a call that fails to try.
 const SMALLER: usize = 5_000;
-const SMALLER_STEPS: u64 = 5_000_000;
+const SMALLER_STEPS: u64 = 10_000_000;
 /// How often to make up a value of a type with rules until one keeps them,
 /// before taking one from the type's stock.
 const RULED: usize = 5;
@@ -66,7 +67,7 @@ const RULED: usize = 5;
 /// tries and steps at most.
 const STOCK: usize = 30;
 const STOCK_TRIES: usize = 20_000;
-const STOCK_STEPS: u64 = 2_000_000;
+const STOCK_STEPS: u64 = 4_000_000;
 /// What a call costs, however little it does, and what a made-up value does.
 const CALL_COSTS: u64 = 50;
 const MADE_COSTS: u64 = 10;
@@ -85,7 +86,7 @@ const NO_FAULT: [&str; 6] = [
 
 /// Whether `error` is no fault of the function's that was tried. One that the
 /// program words itself, or a text in one, says nothing of that.
-fn no_fault(error: &Error) -> bool {
+fn no_fault(error: &Failure) -> bool {
     let own = error.message.split('"').next().unwrap_or_default();
     let known = NO_FAULT.iter().any(|text| own.contains(text)) || is_limit(own);
     // `List.repeat` asserts it.
@@ -155,11 +156,11 @@ enum Made {
 
 /// What a call did.
 enum Did {
-    Gave(Value),
+    Gave,
     /// It broke what the function requires, or failed in a way that is no
     /// fault of its.
     Nothing,
-    Broke(Box<Error>),
+    Broke(Failure),
 }
 
 /// Numbers that look random, and are the same each time.
@@ -206,13 +207,15 @@ impl Hints {
                 Expr::Int(n, _) => self.ints.push(*n),
                 Expr::Char(c, _) => self.chars.push(*c),
                 Expr::Str(s) if s.len() <= 64 => self.texts.push(s.to_string()),
-                Expr::Var(name) => match runner.interp.global(name) {
+                Expr::Var(name) => match runner.checker.part.value(name) {
                     Some(Value::Str(s)) if s.len() <= 64 => self.texts.push(s.to_string()),
-                    Some(value) => match (value.int(), runner.checker.defs.get(name, None)) {
-                        (Some((_, n)), _) => self.ints.push(n),
-                        (None, Some(def)) if deep > 0 => self.read(def, runner, deep - 1),
-                        _ => {}
-                    },
+                    Some(Value::Int(_, n)) => self.ints.push(n),
+                    Some(_) => {}
+                    None if deep > 0 => {
+                        if let Some(def) = runner.checker.defs.get(name, None) {
+                            self.read(def, runner, deep - 1);
+                        }
+                    }
                     None => {}
                 },
                 _ => {}
@@ -224,7 +227,6 @@ impl Hints {
 /// Runs the code that is tried.
 struct Runner<'a> {
     checker: &'a Checker,
-    interp: Interp,
     /// The steps it took so far.
     spent: Cell<u64>,
     /// Values of types with rules, by the type.
@@ -232,10 +234,12 @@ struct Runner<'a> {
 }
 
 impl Runner<'_> {
-    fn call(&self, name: &str, args: Vec<Value>) -> Result<Value, Box<Error>> {
-        let result = self.interp.call(name, args);
-        self.pay(self.interp.steps_taken() + CALL_COSTS);
-        result
+    fn call(&self, name: &str, args: &[&Made]) -> Called {
+        let mut writer = Writer::new(args.len());
+        args.iter().for_each(|made| made.write(&mut writer));
+        let called = self.checker.part.call(name, &writer.0);
+        self.pay(called.steps as u64 + CALL_COSTS);
+        called
     }
 
     fn pay(&self, steps: u64) {
@@ -415,57 +419,76 @@ impl Property {
 }
 
 impl Made {
-    /// The value, new each time: a list can change.
-    fn value(&self, runner: &Runner) -> Option<Value> {
-        let all = |made: &[Made]| made.iter().map(|m| m.value(runner)).collect::<Option<Vec<_>>>();
-        let named = |made: &[(Rc<str>, Made)]| {
-            let fields = made
-                .iter()
-                .map(|(name, m)| Some((name.clone(), m.value(runner)?)));
-            fields.collect::<Option<Vec<_>>>()
+    /// Write the value, to call a function with it.
+    fn write(&self, to: &mut Writer) {
+        let fields = |to: &mut Writer, fields: &[(Rc<str>, Made)]| {
+            to.number(fields.len());
+            for (name, made) in fields {
+                to.text(name);
+                made.write(to);
+            }
         };
-        Some(match self {
-            Made::Nil => Value::Nil,
-            Made::Bool(b) => Value::Bool(*b),
-            Made::Int(width, n) => Value::of_int(*width, *n)?,
-            Made::Float(x) => Value::Float(*x),
-            Made::Char(c) => Value::Char(*c),
-            Made::Str(s) => Value::str(s),
-            Made::Bytes(bytes) => Value::bytes(bytes.clone()),
-            Made::Range(start, end) => Value::Range(*start, *end),
-            Made::List(items) => Value::list(all(items)?),
-            Made::Tuple(parts) => Value::tuple(all(parts)?),
-            Made::Secret(of) => Value::secret(of.value(runner)?),
-            Made::Fields { name, class, fields } => {
-                let fields = named(fields)?.into();
-                match class {
-                    false => Value::record(name.clone(), fields),
-                    true => Value::Object(Rc::new(Object {
-                        name: name.clone(),
-                        fields: RefCell::new(fields),
-                        resource: false,
-                        resources: 0,
-                        lent: Default::default(),
-                    })),
-                }
+        match self {
+            Made::Nil => to.nil(),
+            Made::Bool(b) => to.tag(Tag::Bool, usize::from(*b)),
+            Made::Int(width, n) => {
+                let place = Width::ALL.iter().position(|w| w == width);
+                to.tag(Tag::Int, place.expect("it is one of them"));
+                to.bits(*n as i64);
+            }
+            Made::Float(x) => to.float(*x),
+            Made::Char(c) => to.tag(Tag::Char, *c as usize),
+            Made::Str(s) => {
+                to.holds(Tag::Str);
+                to.text(s);
+            }
+            Made::Bytes(bytes) => to.bytes(bytes),
+            Made::Range(start, end) => {
+                to.holds(Tag::Range);
+                to.bits(*start);
+                to.bits(*end);
+            }
+            Made::List(items) | Made::Tuple(items) => {
+                let is_list = matches!(self, Made::List(_));
+                to.tag(if is_list { Tag::List } else { Tag::Tuple }, items.len());
+                items.iter().for_each(|made| made.write(to));
+            }
+            Made::Secret(of) => {
+                to.holds(Tag::Secret);
+                of.write(to);
+            }
+            Made::Fields {
+                name,
+                class,
+                fields: held,
+            } => {
+                to.holds(if *class { Tag::Object } else { Tag::Record });
+                to.text(name);
+                fields(to, held);
             }
             Made::New(name, args) => {
-                let args = args.iter().map(|(_, m)| m.value(runner)).collect::<Option<_>>()?;
-                runner.call(&format!("{name}.new"), args).ok()?
+                to.holds(Tag::Made);
+                to.text(name);
+                to.number(args.len());
+                args.iter().for_each(|(_, made)| made.write(to));
             }
             Made::Case(owner, case, held) => {
-                let held = held
-                    .first()
-                    .map(|m| m.value(runner))
-                    .map_or(Some(None), |v| v.map(Some))?;
-                Value::Case(format!("{owner}.{case}").into(), held.map(Held::new))
+                to.holds(Tag::Case);
+                to.text(&format!("{owner}.{case}"));
+                to.number(held.len());
+                held.iter().for_each(|made| made.write(to));
             }
-            Made::CaseFields(owner, case, fields) => {
-                let name = CaseName::of(owner.clone(), case.clone(), case.clone());
-                Value::Case(name.full(), Some(Held::with_fields(&name, named(fields)?.into())))
+            Made::CaseFields(owner, case, held) => {
+                to.holds(Tag::Case);
+                let name = format!("{owner}.{case}");
+                to.text(&name);
+                to.number(2);
+                to.holds(Tag::Record);
+                to.text(&name);
+                fields(to, held);
             }
-            Made::Refined(_, base) => base.value(runner)?,
-        })
+            Made::Refined(_, base) => base.write(to),
+        }
     }
 
     /// Whether it, and all in it, keep the rules of their types.
@@ -482,17 +505,19 @@ impl Made {
                 .get(name)
                 .is_some_and(|info| info.rules.is_some())
         };
-        let call = |name: String| {
-            let value = self.value(runner)?;
-            runner.call(&name, vec![value]).ok()
-        };
+        let works = |called: Called| called.is_made && called.failure.is_none();
         match self {
             Made::Refined(name, _) => {
-                let known = call(format!("{name}.from"));
-                matches!(known, Some(Value::Case(case, _)) if &*case == "Option.Some")
+                let known = runner.call(&format!("{name}.from"), &[self]);
+                !known.is_none && works(known)
             }
-            Made::Fields { name, .. } if ruled(name) => call(format!("{name}.{KEEPER}")).is_some(),
-            Made::New(..) => self.value(runner).is_some(),
+            Made::Fields { name, .. } if ruled(name) => {
+                works(runner.call(&format!("{name}.{KEEPER}"), &[self]))
+            }
+            Made::New(name, args) => {
+                let args: Vec<&Made> = args.iter().map(|(_, made)| made).collect();
+                works(runner.call(&format!("{name}.new"), &args))
+            }
             _ => true,
         }
     }
@@ -649,7 +674,10 @@ impl Made {
             Made::Bytes(bytes) if bytes.iter().all(|b| *b == 0) => format!("bytes({})", bytes.len()),
             Made::Bytes(bytes) => match std::str::from_utf8(bytes) {
                 Ok(text) if !text.contains(char::is_control) => format!("bytes({})", quote(text)),
-                _ => Value::bytes(bytes.clone()).repr(),
+                _ => {
+                    let bytes: Vec<_> = bytes.iter().map(|byte| format!("0x{byte:02x}")).collect();
+                    format!("bytes([{}])", bytes.join(", "))
+                }
             },
             Made::Range(start, end) => format!("{start}..{end}"),
             Made::List(items) => format!("[{}]", all(items)),
@@ -968,14 +996,11 @@ impl<'a> Maker<'a> {
 }
 
 impl<'a> Trier<'a> {
-    /// One for the functions of `suite`; an error if its globals fail. It
-    /// recurses deeply: use it on a thread with a large stack.
+    /// One for the functions of `suite`; an error if its globals fail.
     pub fn new(suite: &'a Suite) -> Result<Trier<'a>, String> {
-        let mut interp = suite.interp()?;
-        interp.max_steps = CALL_STEPS;
+        suite.get_ready(CALL_STEPS as i64)?;
         let runner = Runner {
             checker: suite.checker(),
-            interp,
             spent: Cell::new(0),
             stock: RefCell::default(),
         };
@@ -1016,30 +1041,39 @@ impl<'a> Trier<'a> {
     /// Whether the function does what it says with `args`: None if it does
     /// not say what it does with those.
     fn broken(&self, property: &Property, args: &[Made]) -> Option<Result<(), Broken>> {
-        let first = match self.call(property, args) {
-            Did::Gave(value) => value,
+        match self.call(property, args) {
+            Did::Gave => {}
             Did::Nothing => return None,
-            Did::Broke(error) => return Some(Err(self.shown(property, args, *error))),
-        };
+            Did::Broke(error) => return Some(Err(self.shown(property, args, error))),
+        }
         // `symmetric` says that any two of them can swap.
         let position = |name: &Rc<str>| property.def.params.iter().position(|p| p.name == *name);
         let alike: Vec<usize> = property.def.symmetric.iter().filter_map(position).collect();
+        let given = &self.suite.checker().part;
         for pair in alike.windows(2) {
+            // The first time, that call was the last.
+            if pair[0] != alike[0] {
+                self.call(property, args);
+            }
             let mut swapped = args.to_vec();
             swapped.swap(pair[0], pair[1]);
             let (call, other) = (self.code(property, args), self.code(property, &swapped));
             let message = match self.call(property, &swapped) {
-                Did::Gave(second) => {
+                Did::Gave => {
                     // Results that hold objects are not compared at all.
-                    let no_objects = &mut |_: &_, _: &_, _| Ok::<_, ()>(true);
-                    if !property.compares || equal(&first, &second, &mut 0, no_objects).unwrap_or(true) {
+                    if !property.compares || given.are_equal() {
                         continue;
                     }
-                    format!("{call} is {}, and {other} is {}", first.repr(), second.repr())
+                    let (first, second) = (given.last(true), given.last(false));
+                    format!("{call} is {first}, and {other} is {second}")
                 }
-                Did::Nothing => format!("{call} is {}, and {other} does not work", first.repr()),
+                Did::Nothing => format!("{call} is {}, and {other} does not work", given.last(false)),
                 Did::Broke(error) => {
-                    format!("{call} is {}, and {other} fails: {}", first.repr(), error.message)
+                    format!(
+                        "{call} is {}, and {other} fails: {}",
+                        given.last(false),
+                        error.message
+                    )
                 }
             };
             let names: Vec<&str> = property.def.symmetric.iter().map(|n| &**n).collect();
@@ -1055,28 +1089,23 @@ impl<'a> Trier<'a> {
     }
 
     fn call(&self, property: &Property, args: &[Made]) -> Did {
-        let Some(values) = args
-            .iter()
-            .map(|m| m.value(&self.runner))
-            .collect::<Option<Vec<_>>>()
-        else {
+        let called = self.runner.call(&property.name, &args.iter().collect::<Vec<_>>());
+        if !called.is_made {
             return Did::Nothing;
+        }
+        let Some(error) = called.failure else {
+            return Did::Gave;
         };
-        match self.runner.call(&property.name, values) {
-            Ok(value) => Did::Gave(value),
-            Err(error) => {
-                // What it requires itself is broken by the call, not by it.
-                let requires = format!("{} requires ", own_name(&property.name));
-                let ours = error.contract && error.frames.len() == 1 && error.message.starts_with(&requires);
-                match ours || no_fault(&error) {
-                    true => Did::Nothing,
-                    false => Did::Broke(error),
-                }
-            }
+        // What it requires itself is broken by the call, not by it.
+        let requires = format!("{} requires ", own_name(&property.name));
+        let ours = error.contract && error.within.len() == 1 && error.message.starts_with(&requires);
+        match ours || no_fault(&error) {
+            true => Did::Nothing,
+            false => Did::Broke(error),
         }
     }
 
-    fn shown(&self, property: &Property, args: &[Made], error: Error) -> Broken {
+    fn shown(&self, property: &Property, args: &[Made], error: Failure) -> Broken {
         let call = self.code(property, args);
         let own = own_name(&property.name);
         let test = match property.def.ret.is_none() {
@@ -1086,7 +1115,7 @@ impl<'a> Trier<'a> {
         Broken {
             call,
             message: error.message,
-            within: self.suite.within(&error.frames),
+            within: error.within,
             test,
         }
     }

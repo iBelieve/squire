@@ -17,6 +17,7 @@ mod linux;
 #[path = "../common/machine.rs"]
 mod machine;
 mod read;
+mod superblock;
 mod write;
 
 use common::{DISK_MIB, Judges};
