@@ -1,0 +1,50 @@
+// Generated from tools/wiring by squire-mkimage (squire-mkimage wit). Do not edit:
+// change tools/wiring and run it again.
+package squire:wiring@0.1.0;
+
+interface wiring {
+  record component {
+    /// Where it is in the image: `services/SERVICE/NAME.wasm`, or
+    /// `services/SERVICE/drivers/NAME.wasm`.
+    path: string,
+    imports: list<%import>,
+    /// The interfaces it exports, by full name.
+    exports: list<string>,
+    /// Whether it exports `run`: it is started, or configured, by calling it.
+    runs: bool,
+  }
+
+  /// An import of a component.
+  record %import {
+    /// The interface's full name, or the name the component gave it.
+    name: string,
+    /// The interface's full name: `squire:storage/files@0.1.0`.
+    %interface: string,
+    /// Whether it takes every provider of it (`use every`).
+    every: bool,
+    /// The other imports that have types from this one.
+    types-of: list<types-of>,
+    /// The device it is for, by ID.
+    device: option<string>,
+    /// Whether its component can do without it.
+    optional: bool,
+  }
+
+  /// An import that has types from another.
+  record types-of {
+    /// The interface's full name.
+    %interface: string,
+    /// Whether it takes every provider of it.
+    every: bool,
+  }
+
+  /// A data file, and its path for errors.
+  record data-file {
+    path: string,
+    text: string,
+  }
+
+  /// The graph for the services that these components are in, by the init
+  /// file and the `service.sqd` of each service.
+  wire: func(init: data-file, services: list<data-file>, components: list<component>) -> result<string, string>;
+}

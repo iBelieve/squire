@@ -9,6 +9,11 @@
 enum Option<T> { None, Some(T) }
 enum Result<T, E> { Ok(T), Err(E) }
 
+// A value from a data file, and the line of the file it is on, for an error to
+// name: a record that `from_sqd` reads can have a field `port: Located<Int>`,
+// or `host: List<Located<Str>>`. The file is written as without it.
+record Located<T> { line: Int, value: T }
+
 // a == b, for objects of a class: a class has Eq when an impl says when two
 // are equal. An object always equals itself, so eq only gets two different
 // ones, and it only looks at them. Every other type has Eq when all that it

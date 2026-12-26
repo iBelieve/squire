@@ -1,0 +1,26 @@
+// Tests of graph.sq.
+test "text is quoted where a data file needs it" {
+    assert_eq(["a_1", "a-b", "1a", "", "true"].iter().map(item).to_list(), ["a_1", "\"a-b\"", "\"1a\"", "\"\"", "\"true\""])
+    assert_eq(quoted("a\"b\\c{{d}}\n"), r#""a\"b\\c{{d}}\n""#)
+}
+
+test "a graph says how an instance runs" {
+    let run = Run { args: ["allow", "a.b"], background: true, config: "x/y" }
+    let setup = Setup { name: "a", component: "c", restart: true, keep_compiled: true, links: [Link { name: "x", from: .Device("uart") }], run: Some(run) }
+    assert_eq(written([setup]), HEADER + setup.lines().join("\n") + "\n")
+    assert_eq(setup.lines(), [
+        "",
+        "instance a {{",
+        "    component: \"c\"",
+        "    restart: true",
+        "    keep_compiled: true",
+        r#"    link x { from: .Device("uart") }"#,
+        "    run {{",
+        "        arg allow",
+        "        arg \"a.b\"",
+        "        background: true",
+        "        config: \"x/y\"",
+        "    }}",
+        "}}",
+    ])
+}
