@@ -251,4 +251,3 @@ pub enum Flow {
 pub enum TaskCall { YieldNow, AtOnce, Look, Written, Stop, Item, Outcome, Done, Result, End, Finish, StopOthers, CleanupLimit, CleanupOver }
 
 pub fn Code.new(def: Option<Function>, shown: Str, captured: List<(Str, Bool)>, gives: Gives, is_whole: Bool) -> Code { Code { def, shown, captured, gives, takes: match def { Some(of) => of.params.len(), None => 0 }, steps: [], lines: [], stops: Map(), size: 0, is_made: false, is_whole } }
-
