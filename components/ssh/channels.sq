@@ -244,12 +244,6 @@ pub fn Channels.has_input(self, number: Int) -> Bool {
     }
 }
 
-/// Whether the client sends nothing more on a channel, after what `take_input`
-/// has.
-pub fn Channels.is_input_over(self, number: Int) -> Bool {
-    match self.find(number) { Some(channel) => channel.has_ended, None => true }
-}
-
 /// Whether nobody listens to a channel any more.
 pub fn Channels.is_closed(self, number: Int) -> Bool {
     match self.find(number) { Some(channel) => channel.is_closed, None => true }
