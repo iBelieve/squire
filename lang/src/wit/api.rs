@@ -5,10 +5,10 @@
 
 use super::{Base, describe_types, file_world, interface, load_wits, needs_id, package};
 use crate::abi::{AbiType, TypeDef, case_fields};
-use crate::api::{Api, Facts, Item, commented, use_lines};
 use crate::check::{Checker, Purity};
 use crate::diag::json_str;
 use crate::export::GENERATED;
+use crate::front::wire::{Api, Facts, Offer, OfferItem as Item};
 use crate::module::{Descriptor, Func, FuncKind, Notes, Part, Use, heading, type_name};
 use crate::package::Source;
 use std::collections::{BTreeSet, HashMap};
@@ -46,6 +46,18 @@ pub fn api(name: &str, wit_dir: &Path) -> Result<Api, String> {
     of_interface(resolve, iface, &line).map_err(|e| format!("Squire code cannot use it: {e}"))
 }
 
+/// They, none of which is a block with others in it.
+fn offers(items: Vec<Item>) -> Vec<Offer> {
+    let inside = Vec::new;
+    items
+        .into_iter()
+        .map(|item| Offer {
+            item,
+            inside: inside(),
+        })
+        .collect()
+}
+
 /// The `use` line of each interface that the package `id` has, for the
 /// `version` that was asked for.
 fn of_package(resolve: &Resolve, id: PackageId, version: Option<&str>) -> Api {
@@ -70,12 +82,12 @@ fn of_package(resolve: &Resolve, id: PackageId, version: Option<&str>) -> Api {
     let about = text(&package.docs);
     let generated = GENERATED.trim_start_matches("// ");
     Api {
-        kind: "package",
+        kind: "package".into(),
         package: Some(package.name.to_string()),
         about: if about.starts_with(generated) { "" } else { about }.into(),
         world: None,
         uses: Vec::new(),
-        items,
+        items: offers(items),
     }
 }
 
@@ -115,13 +127,20 @@ fn of_interface(mut resolve: Resolve, id: InterfaceId, line: &Use) -> Result<Api
     }
     let iface = &resolve.interfaces[id];
     let package = iface.package.ok_or("an interface with no package")?;
+    let version = line.version.as_ref().map_or(String::new(), |v| format!("@{v}"));
+    let device = line
+        .external_id
+        .as_ref()
+        .map(|id| format!(" for {}", json_str(id)));
+    let path = line.path(&line.interfaces[0].0);
+    let used = format!("use {path}{version}{}", device.unwrap_or_default());
     Ok(Api {
-        kind: "interface",
+        kind: "interface".into(),
         package: Some(resolve.packages[package].name.to_string()),
         about: text(&iface.docs).into(),
         world: None,
-        uses: use_lines(line).collect(),
-        items,
+        uses: vec![used],
+        items: offers(items),
     })
 }
 
@@ -301,7 +320,7 @@ impl Writer<'_> {
             doc: Notes::removed(text(&wit.docs)),
             signature: self.desc.signature(func),
             facts: Some(Facts {
-                purity: Some(Purity::NOT),
+                purity: Some(Purity::NOT.into()),
                 suspends: func.is_async,
                 makes_iter: false,
             }),
@@ -317,19 +336,27 @@ fn item(resolve: &Resolve, kind: &'static str, span: Span) -> Item {
     let mut parts = place.rsplitn(3, ':').skip(1);
     let line = parts.next().and_then(|line| line.parse().ok());
     Item {
-        kind,
+        kind: kind.into(),
         name: String::new(),
         doc: String::new(),
         signature: String::new(),
         file: parts.next().unwrap_or_default().into(),
         line: line.unwrap_or_default(),
         facts: None,
-        items: Vec::new(),
     }
 }
 
 fn text(docs: &Docs) -> &str {
     docs.contents.as_deref().unwrap_or_default().trim_end()
+}
+
+/// `text` as the lines of a doc comment.
+fn commented(text: &str, indent: &str) -> String {
+    let line = |line: &str| match line.is_empty() {
+        true => format!("{indent}///\n"),
+        false => format!("{indent}/// {line}\n"),
+    };
+    text.split('\n').map(line).collect()
 }
 
 /// The longest definition that is on one line.
@@ -366,7 +393,7 @@ fn definition(head: &str, parts: &[Part], docs: &[(&str, Vec<&str>)]) -> String 
 
 fn comment(out: &mut String, doc: &str, indent: &str) {
     if !doc.is_empty() {
-        out.push_str(&commented("///", doc, indent));
+        out.push_str(&commented(doc, indent));
     }
 }
 
@@ -417,11 +444,14 @@ mod tests {
         let interface = type_name(desc_name(header.uses()));
         let mut code = String::new();
         let resource = format!("resource {interface}");
-        if !api.items.iter().any(|item| item.signature == resource) {
+        if !api.items.iter().any(|one| one.item.signature == resource) {
             code.push_str(&format!("record {interface} {{}}\n"));
         }
-        for item in &api.items {
-            let rest = match (item.kind, item.facts.is_some_and(|f| f.suspends)) {
+        for Offer { item, .. } in &api.items {
+            let rest = match (
+                item.kind.as_str(),
+                item.facts.as_ref().is_some_and(|f| f.suspends),
+            ) {
                 ("fn", true) => " { await yield_now(); todo() }",
                 ("fn", false) => " { todo() }",
                 ("resource", _) => " { handle: U32 }",
@@ -434,7 +464,7 @@ mod tests {
             panic!("{line}: {}\n{code}", e.message());
         }
 
-        for item in &api.items {
+        for Offer { item, .. } in &api.items {
             let name = &item.name;
             if item.kind == "fn" {
                 assert_eq!(called(&shown, name), called(&real, name), "{line}: {name}");
@@ -460,7 +490,7 @@ mod tests {
         for func in wanted {
             let name = desc.import_name(func);
             assert!(
-                api.items.iter().any(|item| item.name == name),
+                api.items.iter().any(|one| one.item.name == name),
                 "{line}: no {name}"
             );
         }
@@ -476,7 +506,7 @@ mod tests {
         let (resolve, packages) = load_wits(&[&wit]).unwrap();
         let mut refused = Vec::new();
         for id in packages {
-            for item in of_package(&resolve, id, None).items {
+            for Offer { item, .. } in of_package(&resolve, id, None).items {
                 match api(&item.name, &wit) {
                     Ok(api) => {
                         assert_eq!(api.uses, [item.signature]);
@@ -602,15 +632,15 @@ fn ShapeStore.join(own one: Canvas, other: Canvas, in_: (Bool, Char)) -> Canvas
 record Paint { red: U8, in: U8 }
 "#;
         let api = made("text", &files, "acme:shapes/ShapeStore@0.2").unwrap();
-        assert_eq!(api.text(), want);
-        let canvas = &api.items[1];
+        assert_eq!(crate::front::api_text(&api), want);
+        let canvas = &api.items[1].item;
         assert!(canvas.file.ends_with("shapes.wit"), "{}", canvas.file);
         let line = SHAPES
             .lines()
             .position(|l| l.contains("resource canvas"))
             .unwrap();
         assert_eq!(canvas.line as usize, line + 1);
-        let json = api.json("acme:shapes/ShapeStore@0.2", 0);
+        let json = crate::front::api_json(&api, "acme:shapes/ShapeStore@0.2", 0);
         assert!(json.contains(r#""kind":"interface","package":"acme:shapes@0.2.0""#));
         assert!(json.contains(r#""purity":"not pure","suspends":true"#));
     }
@@ -620,12 +650,12 @@ record Paint { red: U8, in: U8 }
         let files = [("shapes.wit", SHAPES)];
         let api = made("list", &files, "acme:shapes").unwrap();
         assert_eq!(
-            api.text(),
+            crate::front::api_text(&api),
             "// package acme:shapes@0.2.0\n\n/// Colors.\nuse acme:shapes/Colors\n\n/// Things to draw.\nuse acme:shapes/ShapeStore\n"
         );
         let devices = super::api("squire:hw", &wit()).unwrap();
         assert_eq!(
-            devices.items[0].signature,
+            devices.items[0].item.signature,
             "use squire:hw/Device for \"dt:arm,pl011\""
         );
         let versions = [
@@ -636,7 +666,7 @@ record Paint { red: U8, in: U8 }
             files[0],
         ];
         let old = made("versions", &versions, "acme:shapes@0.1").unwrap();
-        assert_eq!(old.items[0].signature, "use acme:shapes/Old@0.1");
+        assert_eq!(old.items[0].item.signature, "use acme:shapes/Old@0.1");
         // That a file is generated says nothing of the package in it.
         assert_eq!(super::api("squire:net", &wit()).unwrap().about, "");
     }

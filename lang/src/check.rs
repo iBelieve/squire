@@ -494,6 +494,36 @@ impl Checker {
         Ok(checked)
     }
 
+    /// The code found more than once in the program last checked
+    /// ([`front::Checker::repeats`]).
+    pub fn repeats(&self, lines: u32) -> Vec<front::wire::Repeat> {
+        self.part.repeats(lines)
+    }
+
+    /// What is wrong with it besides what checking finds ([`front::Checker::problems`]).
+    pub(crate) fn problems(&self, called: Option<&[String]>, repeated: bool) -> Vec<Problem> {
+        self.part.problems(called, repeated)
+    }
+
+    /// What comptime made of it, once its consts are built: each with its value, and the
+    /// copies of its functions with comptime parameters (`squire expand`).
+    pub fn expanded(&self) -> Vec<front::wire::Expanded> {
+        let values = self.built.iter();
+        let values: Vec<_> = values
+            .map(|(name, value)| (name.to_string(), value.as_code().map_err(String::from)))
+            .collect();
+        self.part.expanded(&values)
+    }
+
+    /// What it offers other code ([`crate::package::Source::api`]).
+    pub(crate) fn api(
+        &self,
+        module: Option<&str>,
+        package: Option<&str>,
+    ) -> Result<front::wire::Api, Vec<Problem>> {
+        self.part.api(module, package)
+    }
+
     /// The WebAssembly module of the program last checked.
     pub(crate) fn module(&self, given: &front::wire::Given) -> Result<Vec<u8>, String> {
         self.part.module(given)
