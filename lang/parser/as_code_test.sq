@@ -1,0 +1,65 @@
+// Tests of the syntax tree as code (as_code.sq), of checked programs.
+use @/checks_test/{EVERY, EVERY_NEEDS, begun}
+
+test "code prints as code that means the same" {
+    let session = begun()
+    // As a copy that comptime makes, whose code `squire expand` shows.
+    let printed = fn(source: Str) {
+        let program = "{EVERY_NEEDS}\n{source}\nlet _ = await every(k: 1, value: P {{ x: 1, y: 2.0 }}, shape: .Dot, items: [1])"
+        session.checked_file(program).program().expanded([("MARK", Ok("\"}}}}\""))])[1].code
+    }
+    let code = printed(EVERY.replace(from: "fn every(", to: "fn every(comptime k: Int, "))
+    assert_eq(printed(code.replace(from: "fn every for 1(_k", to: "fn every(comptime k")), code)
+    for line in [
+        "    let Some(first) = items.first() else {{",
+        "        .Circle(r) if (r > 1.0) && !(r > 9.0) => r * 2.0,",
+        "        .Box {{ w: w, .. }} => float(w),",
+        "    if let Some(n) = nothing and n > 1 and let (d, e) = (n, n) and ((d > 2) || (e > 3)) {{",
+        "    let running = start p_of(x: first + 1)",
+        "    while let Some(-1 | 1) = nothing {{",
+        "        print(\"{{p.x}}{{named}} is {{c}}\")",
+        "        \"{{{{\" => \"{{{{x}}}}\",",
+        "        MARK => \"m\",",
+        "        'a'..='z' => 1,",
+        "    let q = P {{ x: 2, ..p }}",
+    ] {
+        assert_eq((line, code.lines().contains(line)), (line, true))
+    }
+    assert_eq(code.contains("(-3).abs(), (-y).abs(), value.x"), true)
+}
+
+test "each kind of statement prints as code" {
+    let source = [
+        r"fn f(comptime k: Int, xs: List<Int>) -> Iter<Int>",
+        r"    requires xs.len() > k",
+        r"{",
+        r"    if xs[0] > k { return }",
+        r"    yield k",
+        r"}",
+        r"fn g(comptime k: Int, n: Int) -> Int",
+        r"    ensures result > k",
+        r"{",
+        r"    fn h(own_n: Int, go: sync fn(Int) -> (Int, Str)) -> Int { return go(own_n).0 }",
+        r#"    h(n, fn(m) { (m + k, "") })"#,
+        r"}",
+        r"for _ in f(k: 1, xs: [1]) {}",
+        r"print(g(k: 1, n: 2))",
+    ].join("\n")
+    let code = begun().checked_file(source).program().expanded([]).iter().map(fn(one) { one.code }).to_list().join("\n").lines().iter().map(Str.trim).to_list()
+    for line in [
+        "requires xs.len() > int(1)",
+        "return",
+        "yield int(1)",
+        "ensures result > int(1)",
+        "fn h(own_n: Int, go: sync fn(Int) -> (Int, Str)) -> Int {{",
+        "return go(own_n).0",
+    ] {
+        assert_eq((line, code.contains(line)), (line, true))
+    }
+}
+
+test "a record in what a statement looks at is in parentheses" {
+    let source = "record P {{ x: Int }}\nfn f(comptime k: Int) -> Int {{ if (P {{ x: 1 }}).x > k {{ 1 }} else if P is P {{ .. }} {{ 2 }} else {{ 0 }} }}\nprint(f(k: 1))"
+    let code = begun().checked_file(source.replace(from: "P is P {{ .. }}", to: "k < 0")).program().expanded([])[0].code
+    assert_eq(code.lines()[1], "    if (P {{ x: 1 }}.x > int(1)) {{")
+}
