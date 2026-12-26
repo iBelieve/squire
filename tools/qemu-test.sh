@@ -548,11 +548,12 @@ second_typist() {
     wait_for_match "^\\[spinner\\] " $((seconds_shown + 2)) || return 0
     printf '\x03'
     wait_for_line "stopped spinner" || return 0
-    # What is typed while a program runs is run after it.
+    # What is typed while a program runs is run after it, by the next shell
+    # if this one ends first.
     printf 'run spinner.wasm 3\r'
     wait_for_match "^\\[spinner\\] 1 s: " 2 || return 0
-    printf 'echo typed ahead\r'
-    wait_for_line "typed ahead" || return 0
+    printf 'echo typed ahead\rexit\recho in the next shell\r'
+    wait_for_line "in the next shell" || return 0
     touch "$typing/done"
     press_power_button
 }
@@ -1200,6 +1201,8 @@ shell_machine() {
         "[spinner] 1 s: " \
         "spinner finished" \
         "typed ahead" \
+        "Squire shell. Type help for the commands." \
+        "in the next shell" \
         "power button: powering off once compiled code is saved" \
         "test run complete"
     serial=$(tr -d '\r' <"$log")

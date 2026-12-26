@@ -23,6 +23,8 @@ var shell: Option<Shell> = None
 var doing: Doing = .Over
 // Whether it is taking what was typed. It takes one thing at a time.
 var is_busy = false
+// What was typed after the line that ended the last shell, for the next.
+var unread = bytes(0)
 
 fn run(_args: List<Str>) -> Result<Nil, Str> {
     await first_of([read_keys, run_commands])
@@ -53,8 +55,8 @@ fn run_commands() -> Result<Nil, Str> {
         await until(fn() { doing != .Waiting && !is_busy })
         if doing == .Over {
             shell = Some(await Shells.open(true)?)
-            // With no keys, for its greeting.
-            await pass_on(bytes(0))
+            // It greets, also without keys.
+            await pass_on(replace(unread, bytes(0)))
         } else {
             await run_more()
         }
@@ -103,6 +105,7 @@ fn pass_on(keys: Bytes) {
     match result {
         Ok(shown) => {
             doing = shown.doing
+            unread = bytes(shown.unread)
             write(shown.text)
         }
         Err(e) => lose_shell(e),

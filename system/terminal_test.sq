@@ -63,16 +63,16 @@ fake Shells {
         Ok(Shell { number: opened, program: Program { is_running: false, has_trapped: false }, is_greeted: false, is_started: false, ahead: "" })
     }
 
-    fn Shell.typed(self, bytes: Bytes) -> Result<Shown, Str> {
+    fn Shell.typed(self, typed: Bytes) -> Result<Shown, Str> {
         await yield_now()
-        let text = bytes.utf8().unwrap_or("").replace(from: "\u{3}", to: "^C")
+        let text = typed.utf8().unwrap_or("").replace(from: "\u{3}", to: "^C")
         if text == "trap" {
             self.program.has_trapped = true
             return Err("trapped")
         }
         if self.program.is_running {
             if text == "^C" { self.program.is_running = false } else { self.ahead = self.ahead + text }
-            return Ok(Shown { text: "", doing: .Running, has_failed: false })
+            return Ok(Shown { text: "", doing: .Running, has_failed: false, unread: bytes(0) })
         }
         self.program.is_running = text == "run"
         self.is_started = false
@@ -82,18 +82,19 @@ fake Shells {
             _ => .Waiting,
         }
         let shown = if replace(self.is_greeted, true) && text == "" { "" } else { "{self.number}{text} " }
-        Ok(Shown { text: shown, doing: doing, has_failed: false })
+        let unread = if text == "exit" { bytes("left") } else { bytes(0) }
+        Ok(Shown { text: shown, doing: doing, has_failed: false, unread })
     }
 
     fn Shell.more(self) -> Result<Shown, Str> {
         await yield_now()
         if !replace(self.is_started, true) {
-            return Ok(Shown { text: "started ", doing: .Running, has_failed: false })
+            return Ok(Shown { text: "started ", doing: .Running, has_failed: false, unread: bytes(0) })
         }
         let program = self.program
         await until(fn() { !program.is_running || program.has_trapped })
         if program.has_trapped { return Err("trapped") }
-        Ok(Shown { text: "stopped, then {self.ahead} ", doing: .Waiting, has_failed: false })
+        Ok(Shown { text: "stopped, then {self.ahead} ", doing: .Waiting, has_failed: false, unread: bytes(0) })
     }
 }
 
@@ -113,7 +114,7 @@ test "what is typed goes to the shell, and what it shows to the port" {
 }
 
 test "another shell takes the place of one that is over or trapped" {
-    assert_eq(await screen_for([("1 ", Ok("exit")), ("2 ", Ok("trap")), ("3 ", Ok("a"))]), "1 1exit 2 3 3a 3^C 3^C 3^C ")
+    assert_eq(await screen_for([("1 ", Ok("exit")), ("2left ", Ok("trap")), ("3 ", Ok("a"))]), "1 1exit 2left 3 3a 3^C 3^C 3^C ")
 }
 
 test "Ctrl-C stops what runs, and the rest waits for its end" {
