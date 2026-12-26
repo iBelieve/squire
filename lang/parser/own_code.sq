@@ -1,10 +1,11 @@
 // What the tools that look at a program's code as it is written ask of it, once it is
-// checked: code that is there twice (dupes.sq), what it does not use (unused.sq) and
-// what comptime made of it (expand.sq).
+// checked: code that is there twice (dupes.sq), what it does not use (unused.sq),
+// checks that are too old after a wait (stale.sq) and what comptime made of it (expand.sq).
 use @/dupes/{Repeat, errors, repeats}
 use @/expand/{Expanded, expanded}
 use @/lexer/Token
 use @/package/{Placed, Problem, Sources}
+use @/stale/stale_checks
 use @/unused/unused
 
 /// The code of a program's own package, not of the libraries that it uses.
@@ -12,6 +13,8 @@ pub class OwnCode {
     sources: Sources,
     /// In the order of its lines.
     code: List<Placed>,
+    /// With the libraries that it uses, and without its tests.
+    without_tests: List<Placed>,
     /// The functions with comptime parameters, as they are written: only their copies are
     /// checked, which are in `code`.
     originals: List<Placed>,
@@ -24,8 +27,10 @@ pub class OwnCode {
 /// That of a program that was checked, whose files are `sources`.
 pub fn OwnCode.new(sources: Sources, program: List<Placed>, originals: List<Placed>, holding: List<Str>) -> OwnCode {
     let is_own = fn(one: Placed) { !one.in_library && one.file < sources.files.len() }
+    let is_for_tests = fn(one: Placed) { one.in_fake || (one.file < sources.files.len() && sources.is_for_tests(one.file)) }
+    let without_tests = program.iter().filter(fn(one) { !is_for_tests(one) }).to_list()
     let code = program.iter().filter(is_own).to_list()
-    OwnCode { sources, originals: originals.iter().filter(is_own).to_list(), holding, code: code.sort_by(fn(one) { one.stmt.at.line }), tokens: None }
+    OwnCode { sources, without_tests, originals: originals.iter().filter(is_own).to_list(), holding, code: code.sort_by(fn(one) { one.stmt.at.line }), tokens: None }
 }
 
 fn OwnCode.tokens(self) -> List<Token> {
@@ -39,11 +44,12 @@ fn OwnCode.tokens(self) -> List<Token> {
 pub fn OwnCode.repeats(self, lines: U32) -> List<Repeat> { repeats(self.tokens(), self.code.iter().map(fn(one) { one.stmt }).to_list(), lines) }
 
 /// What is wrong with it besides what the checker finds: what it does not use, if `called`
-/// says what other components call, and repeats that are too long, if `repeated`.
+/// says what other components call, repeats that are too long, if `repeated`, and code that
+/// relies on what it saw before it waited.
 pub fn OwnCode.problems(self, called: Option<List<Str>>, repeated: Bool) -> List<Problem> {
     let left = match called { Some(names) => unused(self.sources, self.code + self.originals, called: names, holding: self.holding), None => [] }
     let repeats = if repeated { errors(self.tokens(), self.code.iter().map(fn(one) { one.stmt }).to_list()) } else { [] }
-    left + repeats
+    left + repeats + stale_checks(self.without_tests, called.unwrap_or([]))
 }
 
 /// What comptime made of it. `values` has the value of each of its consts as code, or why it

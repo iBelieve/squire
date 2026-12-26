@@ -171,6 +171,7 @@ const FILES: &[(&str, &str)] = &[
     ("sharing.sq", include_str!("../../parser/sharing.sq")),
     ("sites.sq", include_str!("../../parser/sites.sq")),
     ("split.sq", include_str!("../../parser/split.sq")),
+    ("stale.sq", include_str!("../../parser/stale.sq")),
     ("start.sq", include_str!("../../parser/start.sq")),
     ("started.sq", include_str!("../../parser/started.sq")),
     ("stays.sq", include_str!("../../parser/stays.sq")),

@@ -56,9 +56,11 @@ fn run_commands() -> Result<Nil, Str> {
     while true {
         await until(fn() { doing != .Waiting && !is_busy })
         if doing == .Over {
-            shell = Some(await Shells.open(true)?)
-            answers = 0
+            // It takes no keys before it is there.
+            is_busy = true
             doing = .Waiting
+            answers = 0
+            shell = Some(await Shells.open(true)?)
             // It greets, also without keys.
             await pass_on(replace(unread, bytes(0)))
         } else {
