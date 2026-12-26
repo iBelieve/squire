@@ -99,7 +99,7 @@ pub fn Checker.start_type(self, call: Expr) -> Result<Ty, Str> {
     if let Some(name) = called_variable(def) and self.kind_of(name) is Some(.Var) {
         return Err("{name} is a var, which can change before the task runs: start a let of what it holds, like let now = {name}")
     }
-    self.use_global(START)
+    if self.functions.len() > 0 { self.use_global(START) } else { self.reads.insert(START) }
     self.stops = true
     self.starts.insert(self.at)
     var params: List<Ty> = []
@@ -140,7 +140,8 @@ fn called_variable(def: Function) -> Option<Str> {
     }
 }
 
-/// Note which functions can start tasks, themselves or through others.
+/// Note which functions can start tasks, themselves or through others, and whether the code
+/// outside them does.
 pub fn Checker.note_starts(self, input: Input) -> Result<Nil, Str> {
     let reached = self.reach_starts()
     for name in reached.iter() {
@@ -156,6 +157,7 @@ pub fn Checker.note_starts(self, input: Input) -> Result<Nil, Str> {
             }
         }
     }
+    self.launches = self.launches || self.used_at_launch.iter().any(fn(name) { name == START || reached.contains(name) })
     Ok(nil)
 }
 

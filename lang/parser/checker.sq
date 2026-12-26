@@ -112,6 +112,9 @@ pub class Checker {
     var waiting_defers: List<Pos>,
     var stops: Bool,
     var has_timer: Bool,
+    /// What code outside functions uses, and whether it starts tasks, itself or through functions.
+    var used_at_launch: Set<Str>,
+    var launches: Bool,
     /// Errors found as scopes close (a local never used, a `var` never changed),
     /// which count only if nothing else is wrong.
     var strict: List<(Pos, Str)>,
@@ -299,6 +302,8 @@ pub fn Checker.new() -> Checker {
         moved_ever: Moves.new(),
         waiting_defers: [],
         stops: false,
+        used_at_launch: Set(),
+        launches: false,
         has_timer: false,
         strict: [],
         needs: [],

@@ -266,7 +266,7 @@ fn interface<'a>(
 }
 
 /// The lifecycle's WIT, for a WIT folder without it.
-const LIFECYCLE_WIT: &str = include_str!("../../wit/lifecycle.wit");
+pub(crate) const LIFECYCLE_WIT: &str = include_str!("../../wit/lifecycle.wit");
 
 /// [`LINK`]'s WIT, likewise.
 const LINK_WIT: &str = include_str!("../../wit/link.wit");

@@ -592,5 +592,5 @@ pub fn Compiler.export_start(self, glue: Glue, name: Str, first: Int) -> Result<
     gen.when(fn() { gen.emit_all([.GlobalGet(self.constant_case(base, ty: done.ty, tag: ok, holds: .Small(0))), RETURN]) })
     gen.emit_all([.I32(err), .LocalGet(message), .New(failed.ty)])
     gen.define(target)?
-    if self.defs.starts { self.export_tasks(glue, func, name, target, start: None) } else { self.export(glue, func, name, target, start: None) }
+    if self.checker.launches { self.export_tasks(glue, func, name, target, start: None) } else { self.export(glue, func, name, target, start: None) }
 }

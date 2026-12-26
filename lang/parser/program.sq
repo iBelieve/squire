@@ -247,6 +247,10 @@ fn StmtKind.user(self) -> User {
     }
 }
 
+fn Checker.note_used_at_launch(self, names: Set<Str>) {
+    for name in names.iter() { self.used_at_launch.insert(name) }
+}
+
 /// Check the statement, the `i`th of the program.
 fn Checker.top_stmt(self, input: Input, i: Int, stmt: Stmt, found: Option<Wrong>) -> Result<Gave, Str> {
     self.at = stmt.at
@@ -261,6 +265,10 @@ fn Checker.top_stmt(self, input: Input, i: Int, stmt: Stmt, found: Option<Wrong>
     self.note_const_value(stmt)
     let result = self.top_kind(input, i, stmt)
     self.in_const = false
+    if !(stmt.kind is .Fn(_) | .Trait(_) | .Impl(_) | .Test { .. }) {
+        self.note_used_at_launch(self.reads)
+        self.note_used_at_launch(self.uses)
+    }
     let gave = result?
     for name in stmt.kind.defined() {
         let _ = self.redefined.remove(name)

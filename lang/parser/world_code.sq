@@ -101,7 +101,7 @@ pub fn Compiler.world(self, stmts: List<Stmt>, of: Boundary) -> Result<Nil, Str>
         kinds.push(kind)
     }
     // Its top-level code can start tasks, whatever it exports.
-    let has_waits = self.defs.starts || of.exports.iter().any(fn(one) { one.func.is_async })
+    let has_waits = self.checker.launches || of.exports.iter().any(fn(one) { one.func.is_async })
     let glue = Glue { abis, intrinsics, streams: kinds, has_waits }
     self.world_imports(glue, of, models)?
     let (main, suspends) = self.main(stmts, drops_globals: false)?

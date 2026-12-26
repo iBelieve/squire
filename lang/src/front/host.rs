@@ -363,6 +363,13 @@ fn compiled_with(parser: Option<Component>, plain: bool) -> Result<Vec<u8>, Stri
         let mut wit = wit_parser::Resolve::default();
         wit.push_str("console.wit", CONSOLE)
             .map_err(|e| format!("{e:#}"))?;
+        if plain {
+            // For anything async, jco needs what not every browser has (JSPI).
+            // The parser starts no tasks, so its launch need not be.
+            let lifecycle = crate::wit::LIFECYCLE_WIT.replace("async func", "func");
+            wit.push_str("lifecycle.wit", &lifecycle)
+                .map_err(|e| format!("{e:#}"))?;
+        }
         let source = Source::of_files("lang/parser", FILES)?;
         let (wit, world, desc, names) = crate::wit::world_in(source, wit, &[])?;
         let mut core = crate::compile::world_module(&desc, &names, Profile::Release)
