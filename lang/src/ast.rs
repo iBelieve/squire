@@ -120,6 +120,11 @@ pub enum Expr {
     /// [`StmtKind::ToElse`] where its condition is false: that goes on with
     /// the second.
     IfAll(Box<At<Expr>>, Box<At<Expr>>),
+    /// `within limit { ... }`, the first of an [`Expr::IfAll`]: how many
+    /// nanoseconds its code has, and how many the `defer`s of that if it is
+    /// stopped, if it says so. It goes on with the second once its time is
+    /// up, from any `await`.
+    Timed(Box<At<Expr>>, Option<Box<At<Expr>>>, Rc<Block>),
     While(Box<At<Expr>>, Rc<Block>),
     /// `while let pattern = value { ... }`: works out the value each time
     /// round, and ends the first time it does not fit the pattern.
@@ -969,26 +974,6 @@ impl FnDef {
                 })
     }
 
-    /// The parameter beside parameter `i` that a call could swap with it
-    /// and nothing would tell: another required one of the same type,
-    /// unless `symmetric` says that swapping them changes nothing. A call
-    /// names both.
-    pub fn twin(&self, i: usize) -> Option<&Rc<str>> {
-        let required = |p: &Param| p.default.is_none() && &*p.name != "self";
-        let param = self.params.get(i).filter(|p| required(p))?;
-        let before = i.checked_sub(1).and_then(|before| self.params.get(before));
-        [self.params.get(i + 1), before]
-            .into_iter()
-            .flatten()
-            .find(|other| {
-                required(other)
-                    && other.ty.is_some()
-                    && other.ty == param.ty
-                    && !(self.symmetric.contains(&other.name) && self.symmetric.contains(&param.name))
-            })
-            .map(|other| &other.name)
-    }
-
     /// Whether it `requires` something of its arguments: whether some calls
     /// of it are wrong.
     pub fn checks_caller(&self) -> bool {
@@ -1015,18 +1000,6 @@ impl FnDef {
             .as_deref()
             .and_then(|name| name.split_once('.'))
             .is_some_and(|(of, name)| of == ty && matches!(name, crate::rules::KEEPER | crate::rules::MAKER))
-    }
-
-    /// Whether the checker made it: a copy of a function with a comptime type
-    /// parameter, for one type (`show for Point`), whose code is the function's.
-    pub fn is_comptime_copy(&self) -> bool {
-        self.name.as_deref().is_some_and(|name| name.contains(" for "))
-    }
-
-    /// Whether it comes with a type, to check its rules: no one wrote it.
-    pub fn is_check(&self) -> bool {
-        let unwritten = |p: &Param| p.name.contains(' ');
-        self.method_name() == crate::rules::KEEPER || self.params.first().is_some_and(unwritten)
     }
 }
 
@@ -1285,6 +1258,13 @@ pub fn walk_expr<'a>(expr: &'a At<Expr>, into_fns: bool, visit: &mut impl FnMut(
         Expr::Defer(body, cleanup) => {
             walk(body, into_fns, visit);
             walk(cleanup, into_fns, visit);
+        }
+        Expr::Timed(limit, cleanup, body) => {
+            go(limit, visit);
+            if let Some(time) = cleanup {
+                go(time, visit);
+            }
+            walk(body, into_fns, visit);
         }
         Expr::If(cond, then, otherwise) => {
             go(cond, visit);

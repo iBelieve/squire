@@ -7,7 +7,7 @@
 //! fails there, and does not run compiled, where it might never end.
 //!
 //! Functions with contracts are tried with made-up arguments too, in the
-//! interpreter ([`lang::property`]): only one that fails gets a line.
+//! interpreter (`lang/parser/property.sq`): only one that fails gets a line.
 //!
 //! It prints a line for each test, and for one that failed the error, the
 //! line it is on and what the test printed; with `--json`, one JSON object
@@ -16,7 +16,7 @@
 //!
 //! Once all of a file's tests pass, it shows what they leave out, as errors
 //! too: a function that is complex and too little tested (`risky-code`:
-//! [`lang::risk`]), and one that other components can call but no test does
+//! `lang/parser/risk.sq`), and one that other components can call but no test does
 //! (`untested-export`); and what only they use, but the program has
 //! (`test-only`), or nothing does (`unused-code`). Not with `--only`, which leaves tests out.
 //!
@@ -30,9 +30,8 @@
 use crate::{Options, checked_source, is_data, timing};
 use lang::compile::{MARKS, test_export};
 use lang::diag::{Diagnostic, json_str};
+use lang::front::wire::{Risk, TriedResult};
 use lang::package::{MANIFEST, Source, sources};
-use lang::property::{Property, Tried, Trier, properties};
-use lang::risk::Risk;
 use lang::testing::{Failure, Ran, Suite};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -154,7 +153,7 @@ pub fn risks(source: &Source, wit: &Path) -> Result<Result<Vec<Risk>, String>, S
             }
         }
         let mut risks = suite.risks();
-        risks.sort_by(|a, b| b.score().total_cmp(&a.score()));
+        risks.sort_by(|a, b| b.score.total_cmp(&a.score));
         Ok(Ok(risks))
     };
     on_large_stack(tests)
@@ -310,22 +309,12 @@ struct Found {
 /// names.
 fn tried(suite: &Suite, which: &Tests) -> Result<Found, String> {
     let mut found = Found::default();
-    let all: Vec<Property> = properties(suite)
-        .into_iter()
-        .filter(|property| which.has(property.name()))
-        .collect();
-    if all.is_empty() {
-        return Ok(found);
-    }
-    let trier = Trier::new(suite)?;
-    for property in &all {
-        let (file, line) = suite.source().place_line(property.def.pos.line);
-        match trier.run(property) {
-            Tried::Held(_) => found.held += 1,
-            Tried::NoCall => found
-                .unsuited
-                .push(format!("{} ({file}:{line})", property.name())),
-            Tried::Broken(broken) => {
+    for one in suite.tried(which.only.as_deref())? {
+        let (file, line) = suite.source().place_line(one.line);
+        match one.result {
+            TriedResult::Held => found.held += 1,
+            TriedResult::NoCall => found.unsuited.push(format!("{} ({file}:{line})", one.name)),
+            TriedResult::Broken(broken) => {
                 let mut why = vec![broken.message];
                 why.extend(places(suite, &broken.within));
                 why.push(format!("to keep it as a test: {}", broken.test));
@@ -745,7 +734,7 @@ mod tests {
         write("soon/package.sqd", "package: \"test:soon@0.1.0\"\n");
         write(
             "soon/lib.sq",
-            "pub fn soon(work: fn() -> Int) -> Option<Int> { await within(5, work) }\ntest \"in time\" { assert_eq(await soon(fn() { 1 }), Some(1)) }\n",
+            "pub fn soon(work: fn() -> Int) -> Option<Int> { within 5 { Some(await work()) } else { None } }\ntest \"in time\" { assert_eq(await soon(fn() { await yield_now(); 1 }), Some(1)) }\n",
         );
         write(
             "p/package.sqd",
@@ -753,7 +742,7 @@ mod tests {
         );
         write(
             "p/main.sq",
-            "use squire:clock/Timer\nuse soon/soon\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(await soon(fn() { 1 }))\n    Ok(nil)\n}\nfake Timer { fn wait_for(_ns: U64) { await yield_now() } }\ntest \"t\" { await run([])? }\n",
+            "use squire:clock/Timer\nuse soon/soon\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(await soon(fn() { await yield_now(); 1 }))\n    Ok(nil)\n}\nfake Timer { fn wait_for(_ns: U64) { await yield_now() } }\ntest \"t\" { await run([])? }\n",
         );
         let shown = ["soon", "p"].map(|name| Source::load(&dir.join(name)).map(run).unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1271,122 +1260,6 @@ mod tests {
         // The code of a test is no function.
         let test = "test \"t\" { for n in 0..3 { if n == 1 || n == 2 { print(n) } else { if n == 0 && n < 1 { print(0) } } } }\n";
         assert_eq!(untested(test), []);
-    }
-
-    /// Each way that code can go counts once a test takes it, and only then.
-    #[test]
-    fn each_way_is_noted() {
-        let missed = |code: &str, calls: &str| -> Vec<(u32, &'static str)> {
-            let source = Source::from(format!("{code}\ntest \"t\" {{\n{calls}\n}}\n").as_str());
-            let risks = risks(&source, Path::new("wit")).unwrap().unwrap();
-            let f = risks.into_iter().find(|r| r.name == "f").expect("f");
-            assert_eq!(f.ways, f.taken + f.missed.len());
-            f.missed
-        };
-        let one = "a value that fits";
-        let none = "a value that does not fit";
-        for (code, calls, want) in [
-            ("fn f() { }", "", vec![(1, "a call")]),
-            ("fn f() { }", "f()", vec![]),
-            (
-                "fn f(n: Int) -> Int requires n > 0 && n < 9 { n }",
-                "assert_eq(f(1), 1)",
-                vec![],
-            ),
-            (
-                "fn f(x: Bool) { if x { print(1) } }",
-                "f(true)",
-                vec![(1, "the if being false")],
-            ),
-            (
-                "fn f(x: Bool) { if x { print(1) } }",
-                "f(false)",
-                vec![(1, "the if being true")],
-            ),
-            (
-                "fn f(x: Bool) -> Bool { x && x }",
-                "print(f(false))",
-                vec![(1, "the && being true on its left")],
-            ),
-            (
-                "fn f(x: Bool) -> Bool { x || x }",
-                "print(f(false))",
-                vec![(1, "the || being true on its left")],
-            ),
-            (
-                "fn f(n: Int) { for _i in 0..n { print(1) } }",
-                "f(0)",
-                vec![(1, "a round")],
-            ),
-            (
-                "fn f(n: Int) { for _i in 0..n { return } }",
-                "f(1)",
-                vec![(1, "the loop's end")],
-            ),
-            (
-                "fn f(n: Int) { for _i in (0..n).iter() { break } }",
-                "f(1)",
-                vec![(1, "the loop's end")],
-            ),
-            (
-                "fn f(n: Int) { for _i in (0..n).iter() { print(1) } }",
-                "f(1)",
-                vec![],
-            ),
-            (
-                "fn f(n: Int) {\n    var i = n\n    while i > 0 { i -= 1 }\n}",
-                "f(0)",
-                vec![(3, "a round")],
-            ),
-            ("fn f() {\n    while true { break }\n}", "f()", vec![]),
-            (
-                "fn f(x: Option<Int>) -> Option<Int> { Some(x? + 1) }",
-                "print(f(None))",
-                vec![(1, "the ? going on")],
-            ),
-            (
-                "fn f(x: Option<Int>) -> Option<Int> { Some(x? + 1) }",
-                "print(f(Some(1)))",
-                vec![(1, "the ? returning")],
-            ),
-            (
-                "fn f(x: Option<Int>) { if let Some(n) = x { print(n) } }",
-                "f(None)",
-                vec![(1, one)],
-            ),
-            (
-                "fn f(x: Option<Int>) { if let Some(n) = x { print(n) } }",
-                "f(Some(1))",
-                vec![(1, none)],
-            ),
-            (
-                "fn f(x: Option<Int>) {\n    let Some(n) = x else { return }\n    print(n)\n}",
-                "f(None)",
-                vec![(2, one)],
-            ),
-            (
-                "fn f(x: Option<Int>) {\n    let Some(n) = x else { return }\n    print(n)\n}",
-                "f(Some(1))",
-                vec![(2, "the else")],
-            ),
-            (
-                "fn f(n: Int) -> Int {\n    match n {\n        0 => 1,\n        1 if n > 5 => 2,\n        _ => 3,\n    }\n}",
-                "print(f(1))",
-                vec![(3, "the arm"), (4, "the arm")],
-            ),
-            (
-                "fn f(xs: List<Int>) -> List<Bool> { xs.iter().map(fn(x) { x > 1 && x < 3 }).to_list() }",
-                "print(f([1]))",
-                vec![(1, "the && being true on its left")],
-            ),
-            (
-                "fn f(n: Int) {\n    var i = Some(n)\n    while let Some(k) = i { i = if k > 0 { Some(k - 1) } else { None } }\n}",
-                "f(1)",
-                vec![],
-            ),
-        ] {
-            assert_eq!(missed(code, calls), want, "{code}\n{calls}");
-        }
     }
 
     /// The code of fakes, and what the compiler adds to pass streams on, is

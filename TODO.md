@@ -105,7 +105,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a `where` or `invariant` say something of each item of a list, such as how long the rows of a matrix are, and the prover count on it. The index in `rows[i][k]` is checked each time now.
 - Let a mark on a function or a loop say that nothing in it is checked as it runs, and make it an error if the prover cannot show that.
 - Let the prover follow more: Floats, what is in a list or a `Map` (that all blocks kept are of one size, that a file's pieces are in order), and conditions with a loop in them. Most contracts that ext4, FAT and the store still check are of these kinds.
-- Fix a crash of the prover (`walk.rs`, "index out of bounds"): a function that has `let _ = await within(5, fn() { await yield_now() })` and then `if n < 9 { let _ = turn() }`, where `turn` gives a `Result<Nil, Str>`, cannot be compiled. `rest` in `components/netstack/main.sq` is a function of its own to avoid that.
 - Make the prover faster still for large programs: the store takes 4.7 seconds to check, most of it in proofs that it gives up on.
 - Show in `squire api` which contracts are proved and which are checked as the program runs.
 - Use raw strings (`r"\d{4}"`) in the tests of `lang/parser`, once the seed is made from a parser that knows them. They hold code in ordinary strings now, with each `"`, `{` and `}` escaped.
@@ -197,8 +196,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Drop what a global held as soon as it gets a new value. Now a resource waits for the call that replaced it to end, so a call that never ends keeps them all. A field's old value drops at once. The REPL has to keep it until its input is done, to put it back if that fails.
 - Wait with giving a resource away to another component until nothing uses it. When one task passes on a handle that another uses in a call, or that a call still uses which `within` or `first_of` stopped waiting for, the component model ends the program.
 - Notice code that takes a second lock in a function it was passed as a value or gets from a field. The checker follows only calls it knows by name. Two tasks that do this can wait for each other forever.
-- Refuse a condition of `until` that changes something. Other tasks that wait do not hear of the change.
-- Wake only the tasks whose condition may have changed. Now each task in `until` or waiting for a `Lock` looks again after each turn of another task.
+- Refuse a condition of `await until` that changes something. Other tasks that wait do not hear of the change.
+- Wake only the tasks whose condition may have changed. Now each task in an `await until` or waiting for a `Lock` looks again after each turn of another task.
 - Fix more errors with `squire fix`: a `let` that has to be a `var`, a match that misses cases, a function that nothing calls, and a dropped value of one of the program's own functions, once it knows which of them are pure. It leaves those with a choice in them (copy a list or take it with `own`, pass on a dropped `Result` with `?`) to whoever wrote the code.
 - Say why a variable of a `fake` cannot use a top-level `let` of the file: it is set before them, since they can call the fake. The error only says that the `let` is not defined, or has no value yet.
 - Give `U8x16` more to do, each once some code needs it: writing 16 bytes into Bytes, arithmetic, picking bytes by a table, comparing with another `U8x16`, and wider parts such as four U32s. Checksums, ciphers and drawing need those. It only searches now.
@@ -228,8 +227,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 ## The network stack (`components/netstack`)
 
 - Run between calls in the kernel too. The stack has tasks of its own for that, but the kernel runs a component only while a call to it is open (`crates/link/src/serve.rs`), such as the SSH server's, which waits for connections. Without one, what got lost is sent again, and a ping answered, only at the next call.
-- Have more than 64 KiB under way on a connection (window scaling). Over a long way that limits its speed: about 0.6 MB/s at 100 ms.
-- Use what the peer says it has after a gap (SACK). The stack tells peers, but only counts their repeated acknowledgements itself, so several losses at once take it longer.
 - Speak IPv6.
 
 ## The shell and SSH

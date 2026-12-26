@@ -483,14 +483,14 @@ const CODES: List<Code> = [
             "this defer waits, and work can be stopped here",
         ],
         explain: [
-            "within(limit, work) stops the work once its time is over, so it needs something that waits that",
-            "long: the clock's timer, which a file asks for with a use line. When work is stopped, what its",
-            "defers do has a limit too, so a defer that waits needs the timer if anything stops work: first_of,",
-            "or a task that start gave.",
+            r"within limit { ... } else { ... } stops its code once the time is up, so it needs something that",
+            "waits that long: the clock's timer, which a file asks for with a use line. When work is stopped,",
+            "what its defers do has a limit too, so a defer that waits needs the timer if anything stops work:",
+            "first_of, or a task that start gave.",
             "",
             "use squire:clock/Timer",
             "",
-            r"let page = await within(5_000_000_000, fn() { await get(url) })",
+            r"let page = within 5_000_000_000 { await get(url) } else { return Err(TOO_LONG) }",
         ],
     },
     Code {
@@ -849,7 +849,7 @@ const CODES: List<Code> = [
             "A function can be passed one that suspends, and calls it with await: it then suspends",
             "if that one does. If it should not, say so in the type, and call it without await:",
             "",
-            r"fn until(is_ready: sync fn() -> Bool) { while !is_ready() { await yield_now() } }",
+            r"fn wait_for(is_ready: sync fn() -> Bool) { while !is_ready() { await yield_now() } }",
         ],
     },
     Code {

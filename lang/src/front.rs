@@ -289,12 +289,6 @@ impl Checker {
         self.0.purity(name)
     }
 
-    /// Whether the global function `name` does nothing outside its arguments, which
-    /// it can change, and calls no function they hold.
-    pub fn stays_inside(&self, name: &str) -> bool {
-        self.0.stays_inside(name)
-    }
-
     /// The type of the expression `source`, without running it.
     pub fn type_of(&mut self, source: &str) -> Result<String, Problem> {
         fits(source, 1)?;
@@ -320,14 +314,13 @@ impl Checker {
 
     /// Work out the consts of the program last checked, with the files that
     /// they embed: if one is missing, call this again with it. If
-    /// `notes_ways`, it is for tests, and `went` is to say which ways the
-    /// code goes.
+    /// `notes_ways`, it is for tests, and `risks` and `untested` are to say
+    /// what those leave out.
     pub fn build(&self, files: &[wire::Embedded], notes_ways: bool) -> Result<(), wire::Unbuilt> {
         self.0.build(files, notes_ways)
     }
 
-    /// The value of a global, if it is data: a const, or any once
-    /// `get_ready` ran.
+    /// The value of a const, if it is data.
     pub fn value(&self, name: &str) -> Option<Value> {
         self.0.value(name).map(|given| values::read(&given))
     }
@@ -343,30 +336,24 @@ impl Checker {
         self.0.test(place, imports)
     }
 
-    /// Which ways the code went in the tests that ran.
-    pub fn went(&self) -> wire::Went {
-        self.0.went()
+    /// Try the program's functions that say what is true of them with
+    /// made-up arguments, those with `only` in their names if it is given
+    /// (`lang/parser/property.sq`). An error is that of what sets the
+    /// globals.
+    pub fn tried(&self, only: Option<&str>, imports: &[String]) -> Result<Vec<wire::Tried>, String> {
+        self.0.tried(only, imports)
     }
 
-    /// Set the program's globals, to call its functions in up to so many
-    /// steps each.
-    pub fn get_ready(&self, imports: &[String], most_steps: i64) -> Result<(), String> {
-        self.0.get_ready(imports, most_steps)
+    /// How risky each function of its own files is, in order, after the
+    /// tests that ran (`lang/parser/risk.sq`).
+    pub fn risks(&self) -> Vec<wire::Risk> {
+        self.0.risks()
     }
 
-    /// Call the function `name`.
-    pub fn call(&self, name: &str, args: &wire::Values) -> wire::Called {
-        self.0.call(name, args)
-    }
-
-    /// How what the last call gave shows, or the one before it.
-    pub fn last(&self, is_before: bool) -> String {
-        self.0.last(is_before)
-    }
-
-    /// Whether the last two calls gave the same.
-    pub fn are_equal(&self) -> bool {
-        self.0.are_equal()
+    /// What those tests leave out, if they are all: `exports` are the
+    /// functions that other components can call.
+    pub fn untested(&self, exports: &[String]) -> Vec<Problem> {
+        self.0.untested(exports)
     }
 }
 
@@ -466,10 +453,9 @@ impl Checker {
         self.0.problems(called, repeated)
     }
 
-    /// What comptime made of those files. `values` has the value of each const as code, or
-    /// why it has none.
-    pub fn expanded(&self, values: &[(String, Result<String, String>)]) -> Vec<wire::Expanded> {
-        self.0.expanded(values)
+    /// What comptime made of those files, once their consts are worked out.
+    pub fn expanded(&self) -> Vec<wire::Expanded> {
+        self.0.expanded()
     }
 
     /// What the program last checked offers other code, as [`api_of`] has it, with what

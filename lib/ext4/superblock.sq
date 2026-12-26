@@ -93,7 +93,11 @@ pub record OnDisk le {
     first_block: U32 at 0x14
     /// The block size is 1 KiB shifted by this.
     block_shift: U32 at 0x18
+    /// The same for clusters: they are blocks, but for a feature that this does
+    /// not have.
+    cluster_shift: U32 at 0x1c
     blocks_per_group: U32 at 0x20
+    clusters_per_group: U32 at 0x24
     inodes_per_group: U32 at 0x28
     magic: U16 at 0x38
     /// What was last known of the file system: whether it had errors.
@@ -353,7 +357,7 @@ fn OnDisk.orphan_list(self) -> Option<Int> {
     if self.read_only & PRESENT != 0 { Some(int(self.orphan_file)) } else { None }
 }
 
-fn OnDisk.copies(self) -> Copies {
+pub fn OnDisk.copies(self) -> Copies {
     if self.compat & TWO_COPIES != 0 {
         .InTwo { a: int(self.copy_a), b: int(self.copy_b) }
     } else if self.read_only & FEW_COPIES != 0 {

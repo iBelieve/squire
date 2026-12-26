@@ -965,6 +965,13 @@ fn Walk.flow(self, expr: Expr, kind: ExprKind, node: Int) -> Things {
             let value = self.expr(all)
             value.and(self.expr(otherwise))
         }
+        .Timed { limit, cleanup, body } => {
+            let _ = self.expr(limit)
+            if let Some(time) = cleanup {
+                let _ = self.expr(time)
+            }
+            self.block(body)
+        }
         .While { cond, body } => {
             let _ = self.expr(cond)
             let _ = self.block(body)

@@ -1,10 +1,3 @@
-fn until(ready: sync fn() -> Bool) {
-    var is_first = true
-    while !ready() {
-        await __look(is_first)
-        is_first = false
-    }
-}
 resource Lock<T> {
     value: T
     var line: List<Int>
@@ -56,26 +49,6 @@ fn first_of<T>(works: List<fn() -> T>) -> T {
     while true {
         if let Some(value) = results.pop() { return value }
     }
-}
-fn within<T>(limit: Int, work: fn() -> T, cleanup: Int = 1_000_000_000) -> Option<T> {
-    assert(limit >= 0 && cleanup >= 0, "a time limit is 0 or more")
-    let first = FirstDone { is_known: false }
-    var results = await at_once([
-        fn() {
-            let value = await work()
-            first.is_known = true
-            await __stop_others(0)
-            Some(value)
-        },
-        fn() {
-            if first.is_known { return None }
-            await __wait(limit)
-            if first.is_known { return None }
-            await __stop_others(cleanup)
-            None
-        }
-    ])
-    take(results[0])
 }
 fn __wait(ns: Int) {
     var is_first = true

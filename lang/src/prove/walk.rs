@@ -1880,7 +1880,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                 let mut after = Vec::new();
                 for (mut s, val) in self.few(before, ways)? {
                     let ty = self.ty(value);
-                    s.vars.insert(name.clone(), Var::new(val, ty));
+                    self.bind(&mut s, name, val, ty);
                     let val = self.stmts(&mut s, &stmts[i + 1..])?;
                     after.push((s, val));
                 }
@@ -2478,6 +2478,7 @@ impl Walk<'_, '_> {
                 let ways = vec![(std::mem::take(s), yes), (other, no)];
                 self.go_on(s, before, ways)?
             }
+            Expr::Timed(limit, cleanup, body) => self.timed(s, limit, cleanup.as_deref(), body)?,
             Expr::IfAll(all, otherwise) => {
                 let before = s.facts.len();
                 let outside: HashSet<Rc<str>> = s.vars.keys().cloned().collect();
@@ -3866,6 +3867,7 @@ impl Walk<'_, '_> {
                         | Expr::Fn(_)
                         | Expr::Body(_)
                         | Expr::Defer(..)
+                        | Expr::Timed(..)
                         | Expr::Await(_)
                 ) | Node::Stmt(StmtKind::Yield(_) | StmtKind::Fn(_))
             );
@@ -4542,6 +4544,32 @@ impl Walk<'_, '_> {
         (*s, _) = self.any_round(s, &does, &changes);
         visit(cleanup, false, &mut |node, _| self.may_break(s, node));
         Ok(val)
+    }
+
+    /// `within limit { body }`. That can go to the else at any place, which
+    /// knows as little of it as a `defer` does.
+    fn timed(
+        &mut self,
+        s: &mut State,
+        limit: &At<Expr>,
+        cleanup: Option<&At<Expr>>,
+        body: &Rc<Block>,
+    ) -> Go<Val> {
+        self.expr(s, limit)?;
+        if let Some(time) = cleanup {
+            self.expr(s, time)?;
+        }
+        // One below 0 fails.
+        self.may_fail();
+        let does = self.program.scan(body, self.inside);
+        let changes = self.program.of_code(&does);
+        self.shows(s, &changes)?;
+        let (mut stopped, _) = self.any_round(s, &does, &changes);
+        visit(body, false, &mut |node, _| self.may_break(&mut stopped, node));
+        if let Some(ways) = self.elses.last_mut() {
+            ways.push(stopped);
+        }
+        self.block(s, body)
     }
 
     /// What the code does that makes the items of `iter`.

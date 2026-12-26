@@ -144,6 +144,7 @@ fn Gen.larger_value(self, expr: Expr, kind: ExprKind) -> Result<Nil, Str> {
         .Body(body) => self.body(body),
         .Defer { body, cleanup } => self.defer(body, cleanup),
         .If { cond, then, otherwise } => self.if_value(cond, then, otherwise, ty),
+        .Timed { limit, cleanup, body } => self.timed(limit, cleanup, body, ty),
         .IfAll { all, otherwise } => self.if_all(all, otherwise, ty),
         .Match { subject, arms, form } => self.match_arms(subject, arms, form, ty),
         .While { cond, body } => self.while_loop(cond, body, is_endless: expr.note.is_endless),

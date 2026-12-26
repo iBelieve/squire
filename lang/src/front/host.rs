@@ -112,7 +112,9 @@ const FILES: &[(&str, &str)] = &[
     ("lookup.sq", include_str!("../../parser/lookup.sq")),
     ("loops.sq", include_str!("../../parser/loops.sq")),
     ("lowering.sq", include_str!("../../parser/lowering.sq")),
+    ("made.sq", include_str!("../../parser/made.sq")),
     ("main.sq", include_str!("../../parser/main.sq")),
+    ("making.sq", include_str!("../../parser/making.sq")),
     ("matching.sq", include_str!("../../parser/matching.sq")),
     ("module.sq", include_str!("../../parser/module.sq")),
     ("names.sq", include_str!("../../parser/names.sq")),
@@ -130,10 +132,12 @@ const FILES: &[(&str, &str)] = &[
     ("program.sq", include_str!("../../parser/program.sq")),
     ("program_code.sq", include_str!("../../parser/program_code.sq")),
     ("promises.sq", include_str!("../../parser/promises.sq")),
+    ("property.sq", include_str!("../../parser/property.sq")),
     ("purity.sq", include_str!("../../parser/purity.sq")),
     ("records.sq", include_str!("../../parser/records.sq")),
     ("refined.sq", include_str!("../../parser/refined.sq")),
     ("reflect.sq", include_str!("../../parser/reflect.sq")),
+    ("risk.sq", include_str!("../../parser/risk.sq")),
     ("rules.sq", include_str!("../../parser/rules.sq")),
     ("run_builtins.sq", include_str!("../../parser/run_builtins.sq")),
     ("run_code.sq", include_str!("../../parser/run_code.sq")),
@@ -180,11 +184,13 @@ const FILES: &[(&str, &str)] = &[
     ("structs.sq", include_str!("../../parser/structs.sq")),
     ("tasks.sq", include_str!("../../parser/tasks.sq")),
     ("things.sq", include_str!("../../parser/things.sq")),
+    ("timed.sq", include_str!("../../parser/timed.sq")),
     ("tree.sq", include_str!("../../parser/tree.sq")),
     ("types.sq", include_str!("../../parser/types.sq")),
     ("unboxing.sq", include_str!("../../parser/unboxing.sq")),
     ("unknowns.sq", include_str!("../../parser/unknowns.sq")),
     ("unused.sq", include_str!("../../parser/unused.sq")),
+    ("value_code.sq", include_str!("../../parser/value_code.sq")),
     ("values.sq", include_str!("../../parser/values.sq")),
     ("vars_given.sq", include_str!("../../parser/vars_given.sq")),
     ("walk.sq", include_str!("../../parser/walk.sq")),
@@ -493,10 +499,6 @@ impl Checker {
         purity(self.run(|checker, store, this| checker.call_is_pure(store, this, name)))
     }
 
-    pub fn stays_inside(&self, name: &str) -> bool {
-        self.run(|checker, store, this| checker.call_stays_inside(store, this, name))
-    }
-
     pub fn repeats(&self, lines: u32) -> Vec<wire::Repeat> {
         self.run(|checker, store, this| checker.call_repeats(store, this, lines))
     }
@@ -505,8 +507,8 @@ impl Checker {
         problems(self.run(|checker, store, this| checker.call_problems(store, this, called, repeated)))
     }
 
-    pub fn expanded(&self, values: &[(String, Result<String, String>)]) -> Vec<wire::Expanded> {
-        self.run(|checker, store, this| checker.call_expanded(store, this, values))
+    pub fn expanded(&self) -> Vec<wire::Expanded> {
+        self.run(|checker, store, this| checker.call_expanded(store, this))
     }
 
     pub fn api(&self, module: Option<&str>, package: Option<&str>) -> Result<wire::Api, Vec<Problem>> {
@@ -547,24 +549,16 @@ impl Checker {
         self.run(|checker, store, this| checker.call_test(store, this, place, imports))
     }
 
-    pub fn went(&self) -> wire::Went {
-        self.run(|checker, store, this| checker.call_went(store, this))
+    pub fn tried(&self, only: Option<&str>, imports: &[String]) -> Result<Vec<wire::Tried>, String> {
+        self.run(|checker, store, this| checker.call_tried(store, this, only, imports))
     }
 
-    pub fn get_ready(&self, imports: &[String], most_steps: i64) -> Result<(), String> {
-        self.run(|checker, store, this| checker.call_get_ready(store, this, imports, most_steps))
+    pub fn risks(&self) -> Vec<wire::Risk> {
+        self.run(|checker, store, this| checker.call_risks(store, this))
     }
 
-    pub fn call(&self, name: &str, args: &wire::Values) -> wire::Called {
-        self.run(|checker, store, this| checker.call_call(store, this, name, args))
-    }
-
-    pub fn last(&self, is_before: bool) -> String {
-        self.run(|checker, store, this| checker.call_last(store, this, is_before))
-    }
-
-    pub fn are_equal(&self) -> bool {
-        self.run(|checker, store, this| checker.call_are_equal(store, this))
+    pub fn untested(&self, exports: &[String]) -> Vec<Problem> {
+        problems(self.run(|checker, store, this| checker.call_untested(store, this, exports)))
     }
 }
 

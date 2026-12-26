@@ -5,17 +5,17 @@ use @/compiling/Part
 use @/constants/Data
 use @/consts/Worked
 use @/comptime/copy_of
+use @/made/{Made, all_values}
 use @/package/Problem
 use @/program/Shown
 use @/purity/Purity
-use @/run_data/{Reader, Values}
+use @/run_data/Values
 use @/run_hoist/Defined
 use @/run_machine/Machine
 use @/run_plan/Program
 use @/run_state/{Failed, Frame}
-use @/run_compare/Comparing
 use @/run_owners/earlier
-use @/run_value/{NONE, Value}
+use @/run_value/Value
 use @/scope/own_name
 use @/tree/{Function, Stmt}
 
@@ -56,9 +56,9 @@ pub enum Unbuilt {
     Wrong(Problem),
 }
 
-/// Which way the code went at an expression, by the number of its note, and which functions it
+/// Which ways the code went at an expression, by the number of its note, and which functions it
 /// called, by name and line.
-pub record Went { ways: List<(U32, Int)>, called: List<(Str, U32)> }
+pub class Went { ways: Set<(Int, Int)>, called: Set<(Str, U32)> }
 
 /// The interpreter, with what one program or the inputs so far defined.
 pub class Runner {
@@ -75,20 +75,18 @@ pub class Runner {
     var start: Option<Defined>,
     /// Why some globals have no value: what would set them calls another component.
     var unset: List<(Str, Str)>,
-    /// What the last calls gave, the last one first.
-    var gave: List<Value>,
 }
 
 pub fn Runner.new(checker: Checker, parts: List<Part>) -> Runner {
     let program = Program.new(checker)
-    Runner { program, machine: Machine.new(program, MOST_ITEMS), parts: list(parts), is_hoisted: false, consts: None, worked: [], start: None, unset: [], gave: [] }
+    Runner { program, machine: Machine.new(program, MOST_ITEMS), parts: list(parts), is_hoisted: false, consts: None, worked: [], start: None, unset: [] }
 }
 
 /// One for the inputs at a prompt, after what the prelude defines.
 pub fn Runner.at_prompt(checker: Checker, parts: List<Part>) -> Runner {
     let program = Program.new(checker)
     let machine = Machine.new(program, MOST_AT_PROMPT)
-    let runner = Runner { program, machine, parts: list(parts), is_hoisted: true, consts: None, worked: [], start: None, unset: [], gave: [] }
+    let runner = Runner { program, machine, parts: list(parts), is_hoisted: true, consts: None, worked: [], start: None, unset: [] }
     for part in parts {
         machine.retired = program.hoist(part.code, part.keepers)
         for stmt in part.code {
@@ -320,12 +318,10 @@ pub fn Runner.reset(self) -> List<Str> {
 /// The value of a global, as code shows it.
 pub fn Runner.shown(self, name: Str) -> Option<Str> { Some(self.program.globals.get(name)?.value?.repr()) }
 
-/// The value of a global, if it is data.
+/// The value of a const, if it is data.
 pub fn Runner.value(self, name: Str) -> Option<Values> {
-    if let Some(all) = self.consts and let Some((_, value)) = all.iter().find(fn(one) { one.0 == name }) {
-        return value.written()
-    }
-    self.program.globals.get(name)?.value?.written()
+    let (_, value) = self.consts?.iter().find(fn(one) { one.0 == name })?
+    value.written()
 }
 
 // Consts.
@@ -543,7 +539,7 @@ pub fn Runner.note_ways(self) { self.program.ways = Some([]) }
 /// The ways that it went.
 pub fn Runner.went(self) -> Went {
     let ways = self.program.ways.unwrap_or([]).iter().filter(fn(way) { way.is_taken })
-    Went { ways: ways.map(fn(way) { (u32(way.note.number), way.way) }).to_list(), called: self.program.called.iter().map(fn(def) { (def.title(), def.at.line) }).to_list() }
+    Went { ways: Set.from(ways.map(fn(way) { (way.note.number, way.way) })), called: Set.from(self.program.called.iter().map(fn(def) { (def.title(), def.at.line) })) }
 }
 
 // Calls.
@@ -560,41 +556,23 @@ pub fn Runner.get_ready(self, imports: List<Str>, most_steps: Int) -> Result<Nil
     Ok(nil)
 }
 
-/// What came of a call: how many steps it took, and why it failed.
-pub record Called {
-    steps: Int,
-    /// None too if one of its arguments could not be made.
-    failure: Option<Failure>,
-    is_made: Bool,
-    /// Whether it gave a None.
-    is_none: Bool,
+/// What came of a call.
+pub enum Came {
+    Gave(Value),
+    Failed(Failure),
+    /// One of its arguments could not be made.
+    NotMade,
 }
 
-/// Call a function with `args`, some of which call functions themselves.
-pub fn Runner.call(self, name: Str, args: Values) -> Called {
+/// Call a function with made-up values, some of which a `new` makes. Gives how many steps that
+/// took, and what came of it.
+pub fn Runner.call(self, name: Str, args: List<Made>) -> (Int, Came) {
     let machine = self.machine
     machine.begin()
-    let given = match Reader.new(args, machine).values() {
-        Ok(all) => all,
-        Err(_) => {
-            machine.failure = None
-            return Called { steps: machine.steps, failure: None, is_made: false, is_none: false }
-        }
+    let Ok(given) = all_values(args, machine) else {
+        machine.failure = None
+        return (machine.steps, .NotMade)
     }
-    match machine.call_global(name, given) {
-        Ok(value) => {
-            self.gave = [value] + self.gave.iter().take(1).to_list()
-            Called { steps: machine.steps, failure: None, is_made: true, is_none: match value { .Case { kind, .. } => kind === NONE, _ => false } }
-        }
-        Err(failed) => Called { steps: machine.steps, failure: Some(self.failure(failed)), is_made: true, is_none: false },
-    }
-}
-
-/// What the last call gave, or the one before it.
-pub fn Runner.last(self, is_before: Bool) -> Str { self.gave[if is_before { 1 } else { 0 }].repr() }
-
-/// Whether the last two calls gave the same. Objects always are.
-pub fn Runner.are_equal(self) -> Bool {
-    let comparing = Comparing.new(fn(_x, _y, _depth) { Ok(true) })
-    match comparing.equal(self.gave[0], self.gave[1]) { Ok(equal) => equal, Err(_) => true }
+    let came = match machine.call_global(name, given) { Ok(value) => Came.Gave(value), Err(failed) => Came.Failed(self.failure(failed)) }
+    (machine.steps, came)
 }

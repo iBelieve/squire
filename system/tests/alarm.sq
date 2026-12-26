@@ -22,7 +22,7 @@ provide Alarm {
 
     /// Wait until no call of `ring_in` is waiting: another call ends that.
     fn wait_for_quiet() -> Result<U32, Str> {
-        await until(fn() { waiting == 0 })
+        await until waiting == 0
         Ok(waiting)
     }
 
