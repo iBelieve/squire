@@ -160,6 +160,8 @@ class Terminal {
     place: Int,
     /// What the shell does, as it answered last.
     var doing: Doing,
+    /// How many of its answers are shown.
+    var answers: U64,
     /// Whether the shell is taking what was typed. It takes one thing at a time.
     var is_busy: Bool,
 }
@@ -167,7 +169,7 @@ class Terminal {
 /// A shell on a terminal. Gives whether its last command failed.
 fn serve_terminal(session: Session, channel: Int) -> Result<Bool, Str> {
     let place = shells.add(await Shells.open(true)?)
-    let terminal = Terminal { session, channel, place, doing: .Waiting, is_busy: false }
+    let terminal = Terminal { session, channel, place, doing: .Waiting, answers: 0, is_busy: false }
     // One passes on what is typed, also while the other runs a command, so that
     // Ctrl-C can stop it. If one fails, so does the other.
     let results = await at_once([
@@ -195,10 +197,19 @@ fn Terminal.press(self, keys: Bytes) -> Result<Nil, Str> {
 
 fn Terminal.typed(self, keys: Bytes) -> Result<Nil, Str> {
     let shell = shells.at(self.place).ok_or("it is gone")?
-    let shown = await shell.typed(keys)?
+    await self.show(await shell.typed(keys)?)
+    Ok(nil)
+}
+
+/// Show an answer of the shell, after those that it gave before: one to `more` can
+/// come later than the next to `typed`.
+fn Terminal.show(self, shown: Shown) {
+    await until(fn() { self.answers == shown.number || self.doing == .Over })
+    // The one before never comes, as the shell failed.
+    if self.answers != shown.number { return nil }
+    self.answers += 1
     self.doing = shown.doing
     self.session.channels.show(self.channel, bytes(shown.text))
-    Ok(nil)
 }
 
 /// Pass on what is typed, until the shell does nothing any more.
@@ -227,7 +238,7 @@ fn Terminal.pass_on(self) -> Result<Bool, Str> {
 }
 
 fn Terminal.end_input(self) -> Result<Nil, Str> {
-    let _ = await shells.at(self.place).ok_or("it is gone")?.end_input()?
+    await self.show(await shells.at(self.place).ok_or("it is gone")?.end_input()?)
     Ok(nil)
 }
 
@@ -242,10 +253,8 @@ fn Terminal.run_commands(self) -> Result<Bool, Str> {
         // Nobody else can stop it, and it takes that only once it has started.
         if session.is_closed(channel) { await self.press(bytes([CTRL_C]))? }
         let shown = await shells.at(self.place).ok_or("it is gone")?.more()?
-        session.channels.show(channel, bytes(shown.text))
+        await self.show(shown)
         has_failed = shown.has_failed
-        // More may have been typed since the shell answered.
-        await self.press(bytes(0))?
         await until_shown(session, channel)
     }
 }

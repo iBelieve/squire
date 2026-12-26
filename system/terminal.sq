@@ -21,6 +21,8 @@ const CTRL_C = u8(0x03)
 var shell: Option<Shell> = None
 // What it does, as it answered last. Over without a shell, or once it failed.
 var doing: Doing = .Over
+// How many of its answers are shown.
+var answers: U64 = 0
 // Whether it is taking what was typed. It takes one thing at a time.
 var is_busy = false
 // What was typed after the line that ended the last shell, for the next.
@@ -55,6 +57,7 @@ fn run_commands() -> Result<Nil, Str> {
         await until(fn() { doing != .Waiting && !is_busy })
         if doing == .Over {
             shell = Some(await Shells.open(true)?)
+            answers = 0
             // It greets, also without keys.
             await pass_on(replace(unread, bytes(0)))
         } else {
@@ -70,13 +73,9 @@ fn run_more() {
         None => Err("there is none"),
     }
     match result {
-        Ok(shown) => write(shown.text),
+        Ok(shown) => await show(shown),
         Err(e) => lose_shell(e),
     }
-    // More may have been typed since the shell answered, so ask what it does
-    // now.
-    await until(fn() { !is_busy })
-    if doing != .Over { await pass_on(bytes(0)) }
 }
 
 // Pass `keys` on to the shell, once there is one and it has taken what came
@@ -101,15 +100,23 @@ fn pass_on(keys: Bytes) {
         Some(open) => await open.typed(keys),
         None => Err("there is none"),
     }
-    is_busy = false
     match result {
-        Ok(shown) => {
-            doing = shown.doing
-            unread = bytes(shown.unread)
-            write(shown.text)
-        }
+        Ok(shown) => await show(shown),
         Err(e) => lose_shell(e),
     }
+    is_busy = false
+}
+
+// Show the shell's answer, after those that it gave before: one to
+// `run_more` can come later than the next to `pass_on`.
+fn show(shown: Shown) {
+    await until(fn() { answers == shown.number || doing == .Over })
+    // The one before never comes, as the shell failed.
+    if answers != shown.number { return nil }
+    answers += 1
+    doing = shown.doing
+    unread = bytes(shown.unread)
+    write(shown.text)
 }
 
 // The shell failed. `run_commands` opens another.

@@ -6,9 +6,11 @@ use @/wire/{Fields, bool, number, text}
 
 /// Shells whose commands are `run` and `forever`, which take a while, `slow`, which
 /// is `forever` but cannot be stopped before it has started, `bad`, which fails,
-/// `trap`, which ends the shell, and `exit`. All others show themselves.
+/// `trap`, which ends the shell, `late`, whose answer takes long to come, and `exit`. All others show themselves.
 fake Shells {
     var opened = 0
+    /// Whether `late` has answered.
+    var is_late = false
 
     resource Shell {
         is_terminal: Bool,
@@ -21,19 +23,22 @@ fake Shells {
         var is_over: Bool,
         var is_ended: Bool,
         var has_failed: Bool,
+        var answers: U64,
     }
 
     fn open(is_terminal: Bool) -> Result<Shell, Str> {
         await yield_now()
         opened += 1
-        Ok(Shell { is_terminal, entered: None, left: 0, is_starting: false, is_stopping: false, is_over: false, is_ended: false, has_failed: false })
+        Ok(Shell { is_terminal, entered: None, left: 0, is_starting: false, is_stopping: false, is_over: false, is_ended: false, has_failed: false, answers: 0 })
     }
 
     fn Shell.answer(self, text: Str) -> Result<Shown, Str> {
         await yield_now()
         let is_busy = self.entered is Some(_) || self.left > 0 || self.is_starting
         let doing = if self.is_over || self.is_ended && !is_busy { Doing.Over } else if is_busy { Doing.Running } else { Doing.Waiting }
-        Ok(Shown { text, doing, has_failed: self.has_failed, unread: bytes(0) })
+        let number = self.answers
+        self.answers += 1
+        Ok(Shown { text, doing, has_failed: self.has_failed, unread: bytes(0), number })
     }
 
     fn Shell.typed(self, bytes: Bytes) -> Result<Shown, Str> {
@@ -73,7 +78,12 @@ fake Shells {
             "slow" => { self.is_starting = true }
             _ => {}
         }
-        await self.answer("<{line}>\n")
+        let answer = await self.answer("<{line}>\n")
+        if line == "late" {
+            is_late = true
+            for _ in 0..50 { await yield_now() }
+        }
+        answer
     }
 }
 
@@ -219,6 +229,17 @@ test "a terminal" {
     let _ = await seen(client, last: "^C")?
     type_in(client, "exit\r")?
     assert(await seen(client, last: "status")?.ends_with("status 1"), "the last command was stopped")
+    await task.result()
+}
+
+test "a terminal shows answers in the order the shell gave them" {
+    let client = asked(name: "shell", more: bytes(0), on_terminal: true)?
+    let task = begin(client)
+    type_in(client, "late\r")?
+    while !is_late { await yield_now() }
+    type_in(client, "ab")?
+    assert_eq(await seen(client, last: "ab")?, "late\r<late>\nab")
+    client.say(CLOSE, number(0))?
     await task.result()
 }
 
