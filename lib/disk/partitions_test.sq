@@ -139,7 +139,7 @@ test "the tables in an extended partition have a limit" {
 }
 
 test "other first sectors are no table" {
-    let none = Err("the disk has no partition table")
+    let none = Err(NO_TABLE)
     assert_eq(listed(bytes(0)), Err("the disk is empty"))
     assert_eq(listed(bytes(SECTOR)), none)
     var active = mbr([(0x0c, 1, 40)])

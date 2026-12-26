@@ -50,9 +50,9 @@
 //!
 //! `use every` is for an interface that several components may provide, such
 //! as a disk. The interface's name is then a type whose values are its
-//! providers: `BlockDevice.providers()` gives those that run now (none is no error),
-//! the interface's functions are methods, and `provider_name()` is what the system
-//! calls the provider. Types that the interface hands out are the same type
+//! providers: `BlockDevice.providers()` gives each there is (none is no error),
+//! also one that stopped, whose calls fail and say why. The interface's functions
+//! are methods, and `provider_name()` is what the system calls the provider. Types that the interface hands out are the same type
 //! whichever provider they come from, and a call of a resource's method goes to
 //! the provider that has the resource.
 //!

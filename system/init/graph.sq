@@ -30,6 +30,10 @@ pub record Setup {
     /// Whether a fresh instance, linked the same way, takes its place when it
     /// traps. Without this, one that traps stays stopped.
     restart: Bool = false
+    /// Whether there is an instance for each device of the kind that its links
+    /// name: `virtio-blk` with the device of that name, `virtio-blk-2` with the
+    /// next one, and so on for as many as the machine has.
+    each_device: Bool = false
     /// Whether the kernel keeps what it compiles from then on in the
     /// instance's compile cache (a store's), and looks there first, so that
     /// the next boot need not compile it.
@@ -58,8 +62,9 @@ pub enum From {
     Device(Str),
     /// The instance of this name.
     Instance(Str),
-    /// All the instances of these names, for `use every` in Squire. It can be
-    /// none, and one that was left out is not there for it.
+    /// All the instances of these names, for `use every` in Squire, and those
+    /// for further devices of the same. It can be none, and one that was left
+    /// out is not there for it.
     Every(List<Str>),
     /// Nobody, for an import it can do without: `use optional` in Squire,
     /// `squire_optional::imports!` in Rust. One from an instance that was left
@@ -79,6 +84,17 @@ pub record Run {
     /// Whether it runs in a task of its own, alongside what comes after and
     /// for as long as it likes. Otherwise init waits for it to return.
     background: Bool = false
+}
+
+/// The instance for the device `number` of its kind, from 2.
+pub fn Setup.for_device(self, number: Int) -> Setup {
+    let link = self.link.iter().map(fn(wire) {
+        match wire.from {
+            .Device(device) => Wire { from: .Device("{device}-{number}"), ..wire },
+            _ => wire,
+        }
+    }).to_list()
+    Setup { name: "{self.name}-{number}", link, ..self }
 }
 
 /// The link, for init's log.

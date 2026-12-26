@@ -22,13 +22,20 @@ interface wiring {
     %interface: string,
     /// Whether it takes every provider of it (`use every`).
     every: bool,
-    /// The interfaces, by full name, that the component takes every provider of
-    /// and that have types from this one.
-    types-of: list<string>,
+    /// The other imports that have types from this one.
+    types-of: list<types-of>,
     /// The device it is for, by ID.
     device: option<string>,
     /// Whether its component can do without it.
     optional: bool,
+  }
+
+  /// An import that has types from another.
+  record types-of {
+    /// The interface's full name.
+    %interface: string,
+    /// Whether it takes every provider of it.
+    every: bool,
   }
 
   /// A data file, and its path for errors.

@@ -1959,12 +1959,12 @@ async fn link_every(
 fn every_provider_is_a_value() -> Result<()> {
     run(|scheduler| async move {
         let (mut store, instance, ids) = link_every(&scheduler, &Cleanups::default()).await?;
-        // The one that is not there is left out.
+        // Also the one that is not there, so that each keeps its number.
         assert_eq!(
             call::<(), (u32,)>(&mut store, &instance, "count", ()).await?,
-            (2,)
+            (3,)
         );
-        for (i, name) in ["red", "blue"].into_iter().enumerate() {
+        for (i, name) in ["red", "blue", "gone"].into_iter().enumerate() {
             let (named,): (String,) = call(&mut store, &instance, "name", (i as u32,)).await?;
             assert_eq!(named, name);
         }
@@ -2022,13 +2022,13 @@ fn a_trap_in_one_provider_leaves_the_others() -> Result<()> {
         );
         assert_eq!(
             call::<(), (u32,)>(&mut store, &instance, "count", ()).await?,
-            (1,)
+            (3,)
         );
-        // Number 0 is the other one now.
-        let (named,): (String,) = call(&mut store, &instance, "name", (0u32,)).await?;
+        // The other one is still number 1.
+        let (named,): (String,) = call(&mut store, &instance, "name", (1u32,)).await?;
         assert_eq!(named, "blue");
         assert_eq!(
-            call::<(u32, u32), (u32,)>(&mut store, &instance, "get", (0, 1)).await?,
+            call::<(u32, u32), (u32,)>(&mut store, &instance, "get", (1, 1)).await?,
             (201,)
         );
         Ok(())

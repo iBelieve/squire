@@ -51,18 +51,26 @@ pub fn example(count: Int) -> Bytes {
 }
 
 test "Squire's partition is found by its kind" {
-    assert_eq(squire_part(Small { first: example(1) })?.sectors()?, 100)
+    match squire_part(Small { first: example(1) })? {
+        Some(part) => assert_eq(part.sectors()?, 100),
+        None => assert(false, "it has one"),
+    }
 }
 
 test "without exactly one, the disk is left alone" {
+    assert(squire_part(Small { first: example(0) })? is None, "it has only other files")
     for (first, why) in [
-        (example(0), "the disk has no partition for Squire's files"),
         (example(2), "the disk has 2 partitions for Squire's files, and only one can be used"),
-        (bytes(3 * SECTOR), "the disk has no partition table"),
+        (bytes(3 * SECTOR), NO_TABLE),
     ] {
-        match squire_part(Small { first: first }) {
+        match squire_part(Small { first }) {
             Ok(_) => assert(false, why),
             Err(e) => assert_eq(e, why),
         }
     }
+}
+
+test "a disk without a table is one for others" {
+    let all = other_partitions(Small { first: bytes(3 * SECTOR) })?
+    assert_eq(all.iter().map(fn(one) { (one.number, one.start, one.sectors) }).to_list(), [(0, 0, 1000)])
 }

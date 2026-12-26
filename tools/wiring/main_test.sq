@@ -35,14 +35,16 @@ fn component(path: Str, imports: List<Str> = [], exports: List<Str> = []) -> Com
 }
 
 /// `INTERFACE`, `INTERFACE for ID`, `optional INTERFACE`, `every INTERFACE`, or
-/// `INTERFACE with every INTERFACE` for one it has types from. More can follow,
-/// after `with`.
+/// `INTERFACE with INTERFACE` or `INTERFACE with every INTERFACE` for one that
+/// has types from it. More can follow, after `with`.
 fn import_of(text: Str) -> Import {
-    let parts = text.split(" with every ")
+    let parts = text.split(" with ")
     let optional = parts[0].starts_with("optional ")
     let every = parts[0].starts_with("every ")
     let named = parts[0].strip_prefix("optional ").unwrap_or(parts[0].strip_prefix("every ").unwrap_or(parts[0]))
-    let types_of = parts[1..parts.len()]
+    let types_of = parts.iter().skip(1).map(fn(user) {
+        TypesOf { interface: user.strip_prefix("every ").unwrap_or(user), every: user.starts_with("every ") }
+    }).to_list()
     match named.split_once(" for ") {
         Some((full, id)) => Import { name: full, interface: full, every, types_of, optional, device: Some(id) },
         None => Import { name: named, interface: named, every, types_of, optional },
@@ -136,11 +138,15 @@ test "every provider is of the same service first" {
         component("shell/shell", imports: ["every {BLOCK}"], exports: ["run"]),
         component("shell/disks", imports: ["every {BLOCK}"], exports: [BLOCK]),
         component("shell/drivers/card", exports: [BLOCK]),
-        component("shell/drivers/stick", exports: [BLOCK]),
+        component("shell/drivers/stick", imports: [DISK], exports: [BLOCK]),
     ])
     let services = [drivers, system("other", [BLOCK], provides: "provide BlockDevice")]
     assert_eq(links_of("disks", services, "start shell"), [r#"link "block-device" { from: .Every(["card", "stick"]) }"#])
     assert_eq(links_of("shell", services, "start shell"), [r#"link "block-device" { from: .Every(["disks"]) }"#])
+    // The machine can have more than one of the device.
+    let graph = graph(services, "start shell")?
+    assert_eq(graph.split("each_device: true").len(), 2)
+    assert(graph.contains("drivers/stick.wasm\"\n    restart: true\n    each_device: true\n"), graph)
 }
 
 // The interfaces that come with the types of `use every`: they have to be given
@@ -159,9 +165,36 @@ test "types come from every provider" {
         app("shell", ["every {VOLUMES}", "every {archives}", "{files} with every {archives}"]),
     ]
     assert_eq(links_of("shell", two, "start shell")[1], r#"link files { from: .Every(["fat", "tar"]) }"#)
+    // One that all of another's come from as well.
+    let four = [
+        volumes("fat"),
+        system("store", [ZONES, FILES], provides: "provide Zones"),
+        app("shell", ["every {VOLUMES}", ZONES, "{files} with {ZONES}"]),
+        app("clock", [ZONES, "{FILES} with {ZONES}"]),
+    ]
+    let init = "start clock\nstart shell"
+    assert_eq(links_of("shell", four, init)[0], r#"link files { from: .Every(["fat", "store"]) }"#)
+    assert_eq(links_of("clock", four, init)[0], r#"link files { from: .Instance("store") }"#)
     // With no volumes, there can still be files.
     let only_files = [system("store", [FILES], provides: "provide Files"), app("shell", ["every {VOLUMES}", files])]
     assert_eq(links_of("shell", only_files, "start shell")[0], r#"link files { from: .Instance("store") }"#)
+}
+
+// Who gets files from a component that opens those of others is linked to the
+// others for what is done with them.
+test "types come from whoever makes them" {
+    let places = "squire:storage/places@0.1.0"
+    let shell = app("shell", [places, "{FILES} with {places}"])
+    let from_both = "{FILES} with {ZONES} with every {VOLUMES}"
+    for (imports, makers) in [([ZONES, "every {VOLUMES}", from_both], r#""store", "fat""#), ([ZONES, "{FILES} with {ZONES}"], r#""store""#)] {
+        let storage = service("storage", [
+            component("storage/store", exports: [ZONES, FILES]),
+            component("storage/fat", exports: [VOLUMES, FILES]),
+            component("storage/files", imports: imports, exports: [places]),
+        ], provides: "provide Places")
+        let links = ["link files {{ from: .Every([{makers}]) }}", r#"link places { from: .Instance("files") }"#]
+        assert_eq(links_of("shell", [storage, shell], "start shell"), links)
+    }
 }
 
 test "one that stands for all the others is not one of them" {

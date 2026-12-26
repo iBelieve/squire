@@ -27,7 +27,7 @@
 //! and the instance with it.
 
 use crate::stream::{self, Passing, Side, Streams};
-use crate::{Cleanup, Cleanups, Given, Live, Returned, Running, for_each_resource, size};
+use crate::{Cleanup, Cleanups, Given, Live, Made, Returned, Running, size};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
@@ -185,7 +185,7 @@ struct Dropping {
 /// What a call returned, until its caller has it: if it is gone, the
 /// resources drop.
 struct Unclaimed<U: Send + 'static> {
-    returned: Option<Returned>,
+    returned: Option<Returned<U>>,
     queue: Arc<Queue<U>>,
     scheduler: Handle,
     _counted: Option<Counted>,
@@ -193,20 +193,17 @@ struct Unclaimed<U: Send + 'static> {
 
 impl<U: Send + 'static> Drop for Unclaimed<U> {
     fn drop(&mut self) {
-        let Some(mut returned) = self.returned.take() else {
+        let Some(returned) = self.returned.take() else {
             return;
         };
-        let mut resources = Vec::new();
-        // (It fails for no resource.)
-        let _ = for_each_resource(&mut returned.values, &mut |resource| {
-            resources.push(*resource);
-            Ok(())
-        });
-        for resource in resources {
-            drop(
-                self.queue
-                    .drop_resource(&self.scheduler, resource, returned.generation),
-            );
+        for made in returned.made {
+            // (What was handed on drops by itself.)
+            if let Made::Own(resource, _) = made {
+                drop(
+                    self.queue
+                        .drop_resource(&self.scheduler, resource, returned.generation),
+                );
+            }
         }
     }
 }
@@ -254,7 +251,7 @@ impl<U: Send + 'static> Queue<U> {
         arguments: Arguments,
         results: usize,
         counted: Option<Counted>,
-    ) -> impl Future<Output = Result<Returned, String>> + Send + use<U> {
+    ) -> impl Future<Output = Result<Returned<U>, String>> + Send + use<U> {
         let (reply, answer) = oneshot::channel();
         let call = Call {
             func,
@@ -422,6 +419,7 @@ async fn run<U: Send + 'static>(
         streams,
     } = running;
     let (instance, funcs) = (*instance, &live.funcs);
+    let (links, foreign) = (live.links, &live.foreign);
     store
         .run_concurrent(async |accessor| {
             let mut work = FuturesUnordered::<Work<'_>>::new();
@@ -523,8 +521,11 @@ async fn run<U: Send + 'static>(
                 let Some(reply) = open.remove(&number) else {
                     continue;
                 };
-                let passing = accessor.with(|mut access| {
-                    stream::take_out(access.as_context_mut(), &mut values, streams, Side::Callee)
+                let (made, passing) = accessor.with(|mut access| {
+                    (
+                        Made::take_all(access.as_context_mut(), links, foreign, types, &mut values),
+                        stream::take_out(access.as_context_mut(), &mut values, streams, Side::Callee),
+                    )
                 });
                 lent.remove(&number);
                 for dropping in take(&mut later) {
@@ -537,15 +538,20 @@ async fn run<U: Send + 'static>(
                     }
                 }
                 let mut counted = counts.remove(&number);
-                let (passing, refused) = match passing {
-                    Ok(passing) => (passing, counted.as_mut().and_then(|c| c.returned(&values).err())),
-                    Err(e) => (Vec::new(), Some(format!("{}", e.root_cause()))),
+                let mut refused = None;
+                let mut or_refuse = |e: wasmtime::Error| {
+                    refused = Some(format!("{}", e.root_cause()));
                 };
+                let made = made.map_err(&mut or_refuse).unwrap_or_default();
+                let passing = passing.map_err(&mut or_refuse).unwrap_or_default();
+                if refused.is_none() {
+                    refused = counted.as_mut().and_then(|c| c.returned(&values).err());
+                }
                 let unclaimed = Unclaimed {
                     returned: Some(Returned {
                         values,
                         generation,
-                        types: types.clone(),
+                        made,
                         passing,
                     }),
                     queue: queue.clone(),

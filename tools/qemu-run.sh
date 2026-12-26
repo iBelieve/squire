@@ -13,7 +13,9 @@
 # legacy version 1, which the kernel does not drive). The disk is
 # target/squire/disk.img, next to the boot image, which keeps what is
 # written to it from one boot to the next; the first boot gets a copy of
-# the fresh disk tools/build-image.sh makes.
+# the fresh disk tools/build-image.sh makes. More disks are extra arguments:
+#
+#   -drive file=stick.img,if=none,format=raw,id=stick -device virtio-blk-device,drive=stick
 #
 # The kernel boots as a Linux arm64 Image, made from the ELF with llvm-objcopy
 # (rustup component llvm-tools), so QEMU loads the boot image as its initrd.

@@ -5,7 +5,7 @@
 //! exports.
 
 use crate::{load, parse_file, squire};
-use bindings::exports::squire::wiring::wiring::{Component, DataFile, Import};
+use bindings::exports::squire::wiring::wiring::{Component, DataFile, Import, TypesOf};
 use lang::compile::Profile;
 use squire_optional::EVERY;
 use std::collections::{BTreeMap, BTreeSet};
@@ -125,20 +125,23 @@ fn component(path: &str, wasm: &[u8]) -> Result<Component> {
         exports: Vec::new(),
         runs: false,
     };
-    // The interfaces that each import with every provider has types from.
-    let mut types_of: BTreeMap<_, BTreeSet<String>> = BTreeMap::new();
+    // The imports that have types from each interface: their own interface, and
+    // whether they take every provider of it.
+    let mut types_of: BTreeMap<_, BTreeSet<(bool, String)>> = BTreeMap::new();
     for item in world.imports.values() {
-        if let WorldItem::Interface {
-            id,
-            external_id: Some(every),
-            ..
-        } = item
-            && let Some(every) = every.strip_prefix(EVERY)
-        {
+        if let WorldItem::Interface { id, external_id, .. } = item {
+            let every = external_id.as_deref().and_then(|id| id.strip_prefix(EVERY));
+            let user = match every {
+                Some(every) => every.into(),
+                None => resolve.id_of(*id).unwrap_or_default(),
+            };
             let mut todo = vec![*id];
             while let Some(id) = todo.pop() {
                 for from in resolve.interface_direct_deps(id) {
-                    types_of.entry(from).or_default().insert(every.to_string());
+                    types_of
+                        .entry(from)
+                        .or_default()
+                        .insert((every.is_some(), user.clone()));
                     todo.push(from);
                 }
             }
@@ -156,7 +159,15 @@ fn component(path: &str, wasm: &[u8]) -> Result<Component> {
                         None => interface(key, *id)?,
                     },
                     every: every.is_some(),
-                    types_of: types_of.get(id).into_iter().flatten().cloned().collect(),
+                    types_of: types_of
+                        .get(id)
+                        .into_iter()
+                        .flatten()
+                        .map(|(every, interface)| TypesOf {
+                            interface: interface.clone(),
+                            every: *every,
+                        })
+                        .collect(),
                     device: external_id.clone().filter(|_| every.is_none()),
                     optional: optional.contains(&name),
                     name,

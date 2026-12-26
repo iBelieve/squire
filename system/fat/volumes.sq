@@ -1,0 +1,179 @@
+// The partitions with FAT on them, and places on those.
+use squire:block/Partitions
+use fat/{Entry, Volume}
+use disk/{Disk, SECTOR}
+
+/// Which partition of which disk, as the disks component numbers them, with 0
+/// for all of a disk that has no table. It is a disk too.
+pub record Slice { disk: U32, number: U32 }
+
+/// What the volume on it is called: `fat1.2` for the second partition of the
+/// first disk, and `fat2` for all of the second disk.
+pub fn Slice.id(self) -> Str {
+    if self.number == 0 { "fat{self.disk}" } else { "fat{self.disk}.{self.number}" }
+}
+
+impl Disk for Slice {
+    fn sectors(self) -> Result<Int, Str> {
+        for one in Partitions.list()? {
+            if one.disk == self.disk && one.number == self.number {
+                return Ok(int(one.sectors))
+            }
+        }
+        Err("the partition is gone")
+    }
+
+    fn read(self, sector: Int, count: Int) -> Result<Bytes, Str> {
+        Partitions.read(disk: self.disk, number: self.number, u64(sector), u32(count))
+    }
+
+    fn write(self, sector: Int, data: Bytes) -> Result<Nil, Str> {
+        Partitions.write(disk: self.disk, number: self.number, u64(sector), data)
+    }
+
+    fn flush(self) -> Result<Nil, Str> { Partitions.flush(self.disk) }
+}
+
+/// What a partition table calls the partitions that FAT can be on: FAT12, FAT16
+/// and FAT32, and the files a computer starts from. In a GPT, those for
+/// files that Windows and macOS read are of one kind, so there can also be
+/// another file system on them, and there can be any on a whole disk.
+const FAT_KINDS = [
+    "", "0x01", "0x04", "0x06", "0x0b", "0x0c", "0x0e", "0xef",
+    "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7", "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+]
+
+pub fn is_for_fat(kind: Str) -> Bool { FAT_KINDS.contains(kind) }
+
+/// A volume that can be read.
+pub class Mounted {
+    volume: Volume<Slice>,
+    name: Str,
+    /// Why it cannot be written to, if so.
+    read_only: Option<Str>,
+}
+
+/// The volume on `part`, or why it cannot be read.
+pub fn mount(part: Slice) -> Result<Mounted, Str> {
+    let (volume, read_only) = if Partitions.read_only(part.disk)? {
+        (Volume.open(part)?, Some("the disk refuses writes"))
+    } else {
+        match Volume.open_to_write(part) {
+            Ok(volume) => (volume, None),
+            Err(why) => (Volume.open(part)?, Some(why)),
+        }
+    }
+    Ok(Mounted { volume, name: volume.label()?, read_only })
+}
+
+/// A file or a folder on a volume, which may not exist.
+pub record Place {
+    /// Where the volume is.
+    on: Slice,
+    /// Names with `/` between, from the volume's own folder, which is "".
+    path: Str,
+}
+
+/// The place `path` inside it: names with `/` between, none of which can
+/// lead out of it.
+pub fn Place.join(self, path: Str) -> Result<Place, Str> {
+    for name in path.split("/") {
+        if name == "" || name == "." || name == ".." {
+            return Err("'{path}' is no path: it takes names with / between, and none can be '{name}'")
+        }
+    }
+    Ok(Place { on: self.on, path: if self.path == "" { path } else { "{self.path}/{path}" } })
+}
+
+/// The folder that is there.
+pub fn Place.folder(self, volume: Volume<Slice>) -> Result<Entry, Str> {
+    match volume.find(self.path)? {
+        Some(entry) if entry.kind == .Folder => Ok(entry),
+        Some(_) => Err("{self.path} is a file"),
+        None => Err("there is no folder {self.path}"),
+    }
+}
+
+/// The file that is there.
+pub fn Place.file(self, volume: Volume<Slice>) -> Result<Entry, Str> {
+    match volume.find(self.path)? {
+        Some(entry) if entry.kind == .File => Ok(entry),
+        Some(_) => Err("{self.path} is a folder"),
+        None => Err("there is no file {self.path}"),
+    }
+}
+
+test "a place stays on its volume" {
+    let top = Place { on: Slice { disk: 1, number: 2 }, path: "" }
+    let note = top.join("docs/note.txt")?
+    assert_eq((note.path, note.on), ("docs/note.txt", top.on))
+    assert_eq(top.join("docs")?.join("note.txt")?, note)
+    for path in ["", "..", "docs/..", "./a", "/a", "a//b"] {
+        assert(top.join(path) is Err(_), path)
+    }
+}
+
+/// A disk with a FAT12 volume called STICK on partition 2, nothing on 3, and
+/// Linux's files on 5, another that is all one such volume, and an empty one.
+/// All partitions have as many sectors.
+fake Partitions {
+    const COUNT = 2 + 2 * 2 + 1 + 400
+
+    var refuses = false
+    var fails = false
+    var written: Map<(U32, U32, Int), Bytes> = Map()
+
+    fn list() -> Result<List<Partition>, Str> {
+        let files = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
+        Ok([(1, 2, "0x0c"), (1, 3, files), (1, 5, "0x83"), (2, 0, ""), (3, 0, "")].iter().map(fn(one) {
+            Partition { disk: u32(one.0), number: u32(one.1), sectors: u64(COUNT), kind: one.2, name: "" }
+        }).to_list())
+    }
+
+    fn read_only(_disk: U32) -> Result<Bool, Str> { Ok(refuses) }
+
+    fn refuse() { refuses = true }
+
+    // Whether reads fail from now on.
+    fn fail(now: Bool) { fails = now }
+
+    fn read(disk: U32, number: U32, sector: U64, count: U32) -> Result<Bytes, Str> {
+        if fails { return Err("it is broken") }
+        var data = bytes(0)
+        for at in int(sector)..int(sector) + int(count) {
+            data.push_bytes(match written.get((disk, number, at)) {
+                Some(kept) => kept,
+                None => if (disk, number) == (1, 2) || disk == 2 { Partitions.formatted(at) } else { bytes(SECTOR) },
+            })
+        }
+        Ok(data)
+    }
+
+    fn write(disk: U32, number: U32, sector: U64, data: Bytes) -> Result<Nil, Str> {
+        for i in 0..data.len() / SECTOR {
+            written.insert((disk, number, int(sector) + i), data[i * SECTOR..(i + 1) * SECTOR])
+        }
+        Ok(nil)
+    }
+
+    fn flush(_disk: U32) -> Result<Nil, Str> { Ok(nil) }
+
+    // Sector `at` of an empty volume.
+    fn formatted(at: Int) -> Bytes {
+        var sector = bytes(SECTOR)
+        if at == 0 {
+            sector.set_le(11, u16(SECTOR))
+            sector[13] = 1
+            sector.set_le(14, u16(1))
+            sector[16] = 2
+            sector.set_le(17, u16(16))
+            sector.set_le(22, u16(2))
+            sector.set_le(32, u32(COUNT))
+            sector.set_bytes(43, bytes("STICK      "))
+            sector.set_le(510, u16(0xaa55))
+        } else if at == 1 || at == 3 {
+            sector.set_bytes(0, bytes([u8(0xf8), 0xff, 0xff]))
+        }
+        sector
+    }
+}

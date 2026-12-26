@@ -1,10 +1,7 @@
 // Where a client says something is.
 
-/// The zones there are.
-pub const ZONES = ["system", "user"]
-
 pub record Path {
-    /// The names in it, from the top: the first is a zone.
+    /// The names in it, from the top: the first is a place, such as "user".
     names: List<Str>,
     /// Whether it can only be a folder's, as `apps/` is.
     is_folder: Bool,
@@ -29,9 +26,9 @@ pub fn Path.text(self) -> Str {
     "/{self.names.join("/")}"
 }
 
-/// Whether it is in a zone, and so not one itself.
-pub fn Path.is_in_zone(self) -> Bool {
-    self.names.len() > 1 && ZONES.contains(self.names[0])
+/// Whether it is in a place, if there is that place, and so not one itself.
+pub fn Path.is_in_place(self) -> Bool {
+    self.names.len() > 1
 }
 
 /// The folder it is in.
@@ -74,9 +71,9 @@ test "paths start at the top or in the user's zone" {
     }
 }
 
-test "only what is in a zone can change" {
-    let inside = ["a", "/system/a", "/app/a", "/user", "/", "/user/a/b"].iter().map(fn(text) { Path.of(text).is_in_zone() })
-    assert_eq(inside.to_list(), [true, true, false, false, false, true])
+test "only what is in a place can change" {
+    let inside = ["a", "/system/a", "/fat1.2/a", "/user", "/", "/user/a/b"].iter().map(fn(text) { Path.of(text).is_in_place() })
+    assert_eq(inside.to_list(), [true, true, true, false, false, true])
 }
 
 test "what is in a folder moves with it" {

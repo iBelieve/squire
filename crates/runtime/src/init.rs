@@ -295,11 +295,17 @@ impl kernel::HostInstance for Init {
                 }
                 Provider::ExportOf(instance) => take(instance)?.provided(),
                 Provider::Every(instances) => {
-                    let each = instances.into_iter().map(|instance| {
-                        let provider = take(instance)?;
-                        Ok((provider.name, provider.callee))
-                    });
-                    Provided::Every(each.collect::<Result<_>>()?)
+                    let mut each = Vec::new();
+                    for instance in instances {
+                        let instance = take(instance)?;
+                        let name = instance.name.clone();
+                        // One that the machine has nothing for is none of
+                        // them. One that failed is, and its calls say why.
+                        if let Provided::Instance(callee) = instance.provided() {
+                            each.push((name, callee));
+                        }
+                    }
+                    Provided::Every(each)
                 }
                 Provider::Nothing => Provided::Nothing,
             };

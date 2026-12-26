@@ -72,6 +72,8 @@ class Linker {
     var starting: List<Place> = []
     /// The devices linked so far, and to which component.
     var devices: Map<Str, Str>
+    /// The instances that are there for each device of their kind.
+    var for_each_device: Set<Str>
     /// The `give`s used so far: the service, and the interface as written.
     var used: Set<(Str, Str)>
     /// The services whose `allow` has configured their egress.
@@ -81,14 +83,16 @@ class Linker {
 /// The composition graph for `services`, starting `starts`, which `init` holds.
 pub fn link(services: List<Service>, init: DataFile, starts: List<Located<Start>>) -> Result<Str, Str> {
     check_names(services)?
-    let linker = Linker { services, init, starts, devices: Map(), used: Set(), allowed: Set() }
+    let linker = Linker { services, init, starts, devices: Map(), for_each_device: Set(), used: Set(), allowed: Set() }
     for start in starts { linker.started.push(linker.started_component(start.value.name).map_err(fn(why) { init.wrong(start.line, why) })?) }
     linker.link_cache()?
     for place in linker.started {
         let _ = linker.instance(place, [], keep_compiled: false)?
     }
     linker.check_used()?
-    Ok(written(linker.instances.iter().map(fn(i) { i.setup }).to_list()))
+    Ok(written(linker.instances.iter().map(fn(i) {
+        Setup { each_device: linker.for_each_device.contains(i.setup.name), ..i.setup }
+    }).to_list()))
 }
 
 /// Fail if two components have the same name, or one has init's.
@@ -246,7 +250,12 @@ fn Linker.provider(self, place: Place, import: Import, user: List<Int>) -> Resul
     let component = self.component(place)
     let wanted = import.interface
     if import.every {
-        return Ok(Some(self.every(place, wanted, self.each(place, wanted), user)?))
+        let each = self.each(place, wanted)
+        let names = self.all_provided(place, wanted, each, user)?
+        for (provider, name) in each.iter().zip(names) {
+            if self.has_device(provider) { self.for_each_device.insert(name) }
+        }
+        return Ok(Some(.Every(names)))
     }
     for (device, types) in DEVICES {
         if types.contains(wanted) && component.imports.iter().any(fn(i) { i.interface == device }) {
@@ -259,9 +268,7 @@ fn Linker.provider(self, place: Place, import: Import, user: List<Int>) -> Resul
     if KERNEL_RESTRICTED.contains(wanted) {
         return Ok(Some(if self.can_use(place, import, user[0])? { .Kernel } else { .Nothing }))
     }
-    if let Some(each) = self.each_with_types(place, import) {
-        return Ok(Some(self.every(place, wanted, each, user)?))
-    }
+    if let Some(from) = self.with_types(place, import, user)? { return Ok(Some(from)) }
     Ok(Some(self.one(place, import, user)?))
 }
 
@@ -320,26 +327,65 @@ fn Linker.each(self, place: Place, wanted: Str) -> List<Place> {
     }).filter(fn(p) { p != place }).to_list()
 }
 
-/// The providers of what `import` has types for, if it takes every provider of
-/// that and each exports this one too.
-fn Linker.each_with_types(self, place: Place, import: Import) -> Option<List<Place>> {
-    if import.types_of.len() == 0 { return None }
-    var each: List<Place> = []
-    for every in import.types_of {
-        for provider in self.each(place, every) {
-            if !each.contains(provider) { each.push(provider) }
-        }
-    }
-    // With none, it can still have the types from the one that another import
-    // has them from.
-    let is_alone = each.len() == 0 && self.each(place, import.interface).len() == 1
-    let all = each.iter().all(fn(p) { self.component(p).exports.contains(import.interface) })
-    if all && !is_alone { Some(each) } else { None }
+/// Whether the component at `place` is the driver of a device.
+fn Linker.has_device(self, place: Place) -> Bool {
+    self.component(place).imports.iter().any(fn(i) { DEVICES.iter().any(fn(d) { d.0 == i.interface }) })
 }
 
-/// A link to `wanted` of `each` of these providers, started, for the
+/// Who `import` is linked to if it comes with others that have types from it:
+/// whoever makes what those give out. None if it is linked like any other.
+fn Linker.with_types(self, place: Place, import: Import, user: List<Int>) -> Result<Option<From>, Str> {
+    let wanted = import.interface
+    let providers = self.providers_of_users(place, import)
+    let makers = self.makers(providers, wanted)
+    if !makers.iter().all(fn(p) { self.component(p).exports.contains(wanted) }) { return Ok(None) }
+    if makers != providers || import.types_of.iter().any(fn(other) { other.every }) {
+        // With none, it can still have the types from the one that another
+        // import has them from.
+        if makers.len() == 0 && self.each(place, wanted).len() == 1 { return Ok(None) }
+        return Ok(Some(.Every(self.all_provided(place, wanted, makers, user)?)))
+    }
+    if makers.len() != 1 || import.optional { return Ok(None) }
+    Ok(Some(.Instance(self.all_provided(place, wanted, makers, user)?[0])))
+}
+
+/// The providers, for the component at `place`, of the imports that have types
+/// from `import`.
+fn Linker.providers_of_users(self, place: Place, import: Import) -> List<Place> {
+    var found: List<Place> = []
+    for other in import.types_of {
+        for provider in self.each(place, other.interface) {
+            if !found.contains(provider) { found.push(provider) }
+        }
+    }
+    found
+}
+
+/// The components that make the resources of `wanted` that `each` of these
+/// gives out: themselves, or if they only have them from others, those.
+fn Linker.makers(self, each: List<Place>, wanted: Str) -> List<Place> {
+    var found = list(each)
+    var makers: List<Place> = []
+    var next = 0
+    while next < found.len() {
+        let place = found[next]
+        next += 1
+        let component = self.component(place)
+        let handed_on = component.imports.iter().find(fn(i) { i.interface == wanted })
+        if let Some(import) = handed_on and !component.exports.contains(wanted) {
+            for provider in self.providers_of_users(place, import) {
+                if !found.contains(provider) { found.push(provider) }
+            }
+        } else {
+            makers.push(place)
+        }
+    }
+    makers
+}
+
+/// The instances of `each` of these providers of `wanted`, by name, for the
 /// component at `place`.
-fn Linker.every(self, place: Place, wanted: Str, each: List<Place>, user: List<Int>) -> Result<From, Str> {
+fn Linker.all_provided(self, place: Place, wanted: Str, each: List<Place>, user: List<Int>) -> Result<List<Str>, Str> {
     var names: List<Str> = []
     for provider in each {
         let is_inside = provider.service == place.service
@@ -349,7 +395,7 @@ fn Linker.every(self, place: Place, wanted: Str, each: List<Place>, user: List<I
         }
         names.push(self.provided(provider, if is_inside { same_client(user) } else { user })?)
     }
-    Ok(.Every(names))
+    Ok(names)
 }
 
 /// The instance at `provider`, for `user` if it is per app.

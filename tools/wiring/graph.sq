@@ -10,6 +10,8 @@ pub record Setup {
     /// Its component's path.
     component: Str
     restart: Bool
+    /// Whether it is there for each device of its kind.
+    each_device: Bool = false
     keep_compiled: Bool
     links: List<Link>
     run: Option<Run>
@@ -36,6 +38,7 @@ pub fn written(instances: List<Setup>) -> Str {
 fn Setup.lines(self) -> List<Str> {
     var lines = ["", "instance {item(self.name)} {{", "    component: {quoted(self.component)}"]
     if self.restart { lines.push("    restart: true") }
+    if self.each_device { lines.push("    each_device: true") }
     if self.keep_compiled { lines.push("    keep_compiled: true") }
     for link in self.links { lines.push("    link {item(link.name)} {{ from: {link.from.text()} }}") }
     if let Some(run) = self.run {

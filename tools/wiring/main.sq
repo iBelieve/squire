@@ -39,7 +39,12 @@
 //
 // An import that takes every provider (`use every`) is linked to all that step
 // 2, or else step 3, finds, which can be none. So are the interfaces that it
-// has types from, if its providers export them.
+// has types from, if its providers export them. A driver among them gets an
+// instance for each device of its kind that the machine has.
+//
+// An import that another has types from (`Files` for a `Places` that opens them)
+// is linked to who makes them: whoever provides the other or, if that one only
+// hands them on, those that it has them from.
 //
 // What a service is given, or allowed, is also for the instances of per-app
 // components that work for it: they serve nobody else.
@@ -56,7 +61,7 @@ use @/linker/link
 use @/services/{read_starts, services_in}
 
 provide Wiring {
-    use @/component/{Component, Import}
+    use @/component/{Component, Import, TypesOf}
     use @/data_file/DataFile
 
     /// The graph for the services that these components are in, by the init

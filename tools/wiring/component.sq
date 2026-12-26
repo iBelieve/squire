@@ -8,13 +8,20 @@ pub record Import {
     interface: Str
     /// Whether it takes every provider of it (`use every`).
     every: Bool = false
-    /// The interfaces, by full name, that the component takes every provider of
-    /// and that have types from this one.
-    types_of: List<Str> = []
+    /// The other imports that have types from this one.
+    types_of: List<TypesOf> = []
     /// The device it is for, by ID.
     device: Option<Str> = None
     /// Whether its component can do without it.
     optional: Bool = false
+}
+
+/// An import that has types from another.
+pub record TypesOf {
+    /// The interface's full name.
+    interface: Str
+    /// Whether it takes every provider of it.
+    every: Bool
 }
 
 pub record Component {

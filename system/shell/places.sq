@@ -1,0 +1,37 @@
+// The command that lists the places files are: the zones, and the volumes,
+// file systems of other kinds than Squire's own, such as FAT, on the disks.
+use @/files/size
+use squire:storage/Places
+use terminal/cut
+
+/// `places`: a line for each.
+pub fn places(args: List<Str>) -> Result<List<Str>, Str> {
+    if args.len() > 0 {
+        return Err("takes nothing: it lists the places files are, and `cd NAME:` goes to one")
+    }
+    Ok(Places.list()?.iter().map(place_line).to_list())
+}
+
+/// The longest name a partition table has for a partition.
+const MAX_NAME = 36
+
+fn place_line(one: PlaceInfo) -> Str {
+    let state = match one.state {
+        .Ready => "",
+        .ReadOnly { why } => "read-only: {why}",
+        .Unreadable { why } => "unreadable: {why}",
+    }
+    let size = match one.size { Some(count) => size(count), None => "" }
+    "{"{one.id}:".pad_end(8)} {cut(one.name, width: MAX_NAME).pad_end(12)} {size.pad_end(15)}  {state}".trim_end()
+}
+
+test "places are listed" {
+    assert_eq(places([])?, [
+        "user:",
+        "system:",
+        "ext4:                                  unreadable: it stopped",
+        "fat2:    STICK             1024 bytes",
+        "fat3:                       512 bytes  read-only: locked",
+    ])
+    assert(places(["a"]) is Err(_), "it takes nothing")
+}

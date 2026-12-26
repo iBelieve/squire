@@ -1,21 +1,32 @@
 // Where in storage the shell is: a stack of folder handles, starting at a
 // zone. A folder handle cannot name its parent, so `cd ..` goes back to the
 // handle below on the stack.
-use squire:storage/Zones
+//
+// A path can also start at the top of a volume or a zone, with its name and a
+// colon: `fat1.2:docs/note.txt`, `user:note.txt`. So a file here with a colon
+// in its name is `user:9:30.txt`.
+use squire:storage/Places
 
 record Step {
     folder: Folder,
     // Its name, kept so that the prompt needs no call to the store, which
     // may have restarted.
     name: Str,
+    // Its path from the first step, "" for that.
+    path: Str,
 }
 
 /// The folder the shell is in, on top of the folders it came through. In
 /// none, it has no storage.
-pub resource Place { var steps: List<Step> }
+pub resource Place {
+    var steps: List<Step>,
+    // What a path to its zone or volume starts with, before the colon. The
+    // zones of apps have none, so there it is "app" and the name.
+    var zone: Str,
+}
 
 pub fn Place.new() -> Place {
-    Place { steps: [] }
+    Place { steps: [], zone: "" }
 }
 
 /// The folders' names, for the prompt: `Files/apps`.
@@ -31,17 +42,44 @@ pub fn Place.path(self) -> Option<Str> {
 pub fn Place.go_to_zone(self, args: List<Str>) -> Result<Nil, Str> {
     let app = args.len() == 2 && args[0] == "app"
     let folder = if app {
-        Zones.app(args[1])?
-    } else if args == ["user"] {
-        Zones.user()?
-    } else if args == ["system"] {
-        Zones.system()?
+        Places.app(args[1])?
+    } else if args == ["user"] || args == ["system"] {
+        Places.open(args[0])?
     } else {
         return Err("the zones are user, system, and app NAME")
     }
     let name = folder.name()?
-    self.steps = [Step { folder: folder, name: name }]
+    self.steps = [Step { folder, name, path: "" }]
+    self.zone = args.join(" ")
     Ok(nil)
+}
+
+/// The top folder that `path` starts at, and the rest of it ("" for the top
+/// itself), if it starts with the name of a volume or a zone.
+fn elsewhere(path: Str) -> Result<Option<(Folder, Str)>, Str> {
+    let parts = path.split(":")
+    if parts.len() == 1 || parts[0].contains("/") {
+        return Ok(None)
+    }
+    // (If there is none, this is an error, not a file with a colon in its name:
+    // a stick that is not there would leave that here.)
+    Ok(Some((Places.open(parts[0])?, parts[1..parts.len()].join(":"))))
+}
+
+/// What `path` has before its first colon.
+fn zone_of(path: Str) -> Str { path.split(":")[0] }
+
+/// `path`, which starts in this folder, from the top of its zone or volume.
+fn Place.from_top(self, path: Str) -> Str {
+    let last = self.steps.len() - 1
+    if last < 0 { path } else { within(path: self.steps[last].path, inside: path) }
+}
+
+/// The path of what is at `inside` in the folder `path`. For either, "" is the
+/// folder that the other one starts at.
+pub fn within(path: Str, inside: Str) -> Str {
+    let is_whole = path == "" || inside == "" || path.ends_with(":") || path.ends_with("/")
+    if is_whole { path + inside } else { "{path}/{inside}" }
 }
 
 /// `cd`: into a folder, back out of one, or to the zone's top.
@@ -53,10 +91,19 @@ pub fn Place.cd(self, args: List<Str>) -> Result<Nil, Str> {
         while self.steps.len() > 1 {
             drop(self.steps.pop())
         }
+    } else if let Some((top, rest)) = elsewhere(args[0])? {
+        let inside = if rest == "" { None } else { Some(top.open_folder(rest)?) }
+        let top_name = top.name()?
+        self.steps = [Step { folder: top, name: top_name, path: "" }]
+        self.zone = zone_of(args[0])
+        if let Some(folder) = inside {
+            let name = folder.name()?
+            self.steps.push(Step { folder, name, path: rest })
+        }
     } else if args[0] != ".." {
         let folder = self.open_folder(args[0])?
         let name = folder.name()?
-        self.steps.push(Step { folder: folder, name: name })
+        self.steps.push(Step { folder, name, path: self.from_top(args[0]) })
     } else if self.steps.len() > 1 {
         drop(self.steps.pop())
     } else {
@@ -94,28 +141,65 @@ pub fn Place.entries(self) -> Result<List<Entry>, Str> {
 // These do what the handle's own methods do, in this folder.
 
 pub fn Place.open_folder(self, path: Str) -> Result<Folder, Str> {
+    if let Some((top, rest)) = elsewhere(path)? {
+        return if rest == "" { Ok(top) } else { top.open_folder(rest) }
+    }
     let top = self.top()?
     self.steps[top].folder.open_folder(path)
 }
 
 pub fn Place.create_folder(self, path: Str) -> Result<Folder, Str> {
+    if let Some((top, rest)) = elsewhere(path)? {
+        return top.create_folder(rest)
+    }
     let top = self.top()?
     self.steps[top].folder.create_folder(path)
 }
 
 pub fn Place.open_file(self, path: Str, create: Bool) -> Result<File, Str> {
+    if let Some((top, rest)) = elsewhere(path)? {
+        return top.open_file(rest, create)
+    }
     let top = self.top()?
     self.steps[top].folder.open_file(path, create)
 }
 
 pub fn Place.remove(self, path: Str) -> Result<Nil, Str> {
+    if let Some((top, rest)) = elsewhere(path)? {
+        return top.remove(rest)
+    }
     let top = self.top()?
     self.steps[top].folder.remove(path)
 }
 
-pub fn Place.rename(self, from: Str, to: Str, replace: Bool) -> Result<Nil, Str> {
-    let top = self.top()?
-    self.steps[top].folder.rename(old_path: from, new_path: to, replace)
+/// The top folder of the zone or volume that both paths are in, and the paths
+/// from there. None if they are in different ones, or both start in this
+/// folder.
+fn Place.shared_top(self, from: Str, to: Str) -> Result<Option<(Folder, Str, Str)>, Str> {
+    match (elsewhere(from)?, elsewhere(to)?) {
+        (Some((top, path)), Some((_, new_path))) if zone_of(from) == zone_of(to) => Ok(Some((top, path, new_path))),
+        (Some((top, path)), None) if zone_of(from) == self.zone => Ok(Some((top, path, self.from_top(to)))),
+        (None, Some((top, new_path))) if zone_of(to) == self.zone => Ok(Some((top, self.from_top(from), new_path))),
+        _ => Ok(None),
+    }
+}
+
+/// Whether both paths start in this folder.
+fn are_here(from: Str, to: Str) -> Result<Bool, Str> {
+    Ok(elsewhere(from)? is None && elsewhere(to)? is None)
+}
+
+/// Move `from` to `to`. False if they are in different zones or volumes, where
+/// only a copy can go.
+pub fn Place.rename(self, from: Str, to: Str, replace: Bool) -> Result<Bool, Str> {
+    if are_here(from, to)? {
+        let top = self.top()?
+        self.steps[top].folder.rename(old_path: from, new_path: to, replace)?
+        return Ok(true)
+    }
+    let Some((folder, path, new_path)) = self.shared_top(from, to)? else { return Ok(false) }
+    folder.rename(old_path: path, new_path, replace)?
+    Ok(true)
 }
 
 pub fn Place.deleted(self) -> Result<List<Deleted>, Str> {
@@ -128,9 +212,70 @@ pub fn Place.restore(self, path: Str) -> Result<File, Str> {
     self.steps[top].folder.restore(path)
 }
 
+/// Copy the file `from` to `to`, and return the copy's version, 0 if it has
+/// none.
 pub fn Place.copy(self, from: Str, to: Str) -> Result<U32, Str> {
+    if are_here(from, to)? {
+        let top = self.top()?
+        return await self.steps[top].folder.copy(path: from, copy_path: to)
+    }
+    if let Some((folder, path, new_path)) = self.shared_top(from, to)? {
+        return await folder.copy(path, copy_path: new_path)
+    }
+    if self.copy_unversioned(from, to)? {
+        return Ok(0)
+    }
+    let data = (await self.open_file(from, false)?.read())?
+    if let Some((folder, path)) = elsewhere(to)? {
+        return await folder.save(path, data)
+    }
     let top = self.top()?
-    await self.steps[top].folder.copy(path: from, copy_path: to)
+    await self.steps[top].folder.save(to, data)
+}
+
+/// Copy the file `from` to `to` in another zone as an unversioned one, if it
+/// is one, and there can be one.
+fn Place.copy_unversioned(self, from: Str, to: Str) -> Result<Bool, Str> {
+    let Ok(file) = self.open_unversioned(from, false) else { return Ok(false) }
+    if self.open_file(to, false) is Ok(_) && self.open_unversioned(to, false) is Err(_) {
+        return Ok(false)
+    }
+    // Beside it, so that what is there now stays whole until this is.
+    let new = "{to}.new"
+    if self.open_file(new, false) is Ok(_) {
+        return Err("{new} is there already, where the copy is made")
+    }
+    let Ok(copy) = self.open_unversioned(new, true) else { return Ok(false) }
+    if let Err(why) = copy_parts(file, copy) {
+        let _ = self.remove(new)
+        return Err("cannot copy {from}: {why}")
+    }
+    let _ = self.rename(from: new, to, replace: true)?
+    Ok(true)
+}
+
+/// Make `copy` have what `file` does.
+fn copy_parts(file: UnversionedFile, copy: UnversionedFile) -> Result<Nil, Str> {
+    let size = file.size()?
+    copy.set_size(size)?
+    var at = u64(0)
+    while at < size {
+        let part = file.read(at, u32(1 << 20))?
+        if part.len() == 0 {
+            return Err("it got shorter meanwhile")
+        }
+        copy.write(at, part)?
+        at += u64(part.len())
+    }
+    copy.flush()
+}
+
+fn Place.open_unversioned(self, path: Str, create: Bool) -> Result<UnversionedFile, Str> {
+    if let Some((top, rest)) = elsewhere(path)? {
+        return top.open_unversioned(rest, create)
+    }
+    let top = self.top()?
+    self.steps[top].folder.open_unversioned(path, create)
 }
 
 // Which step is the folder the shell is in.
@@ -146,6 +291,11 @@ test "without storage there is no path, and no way to go" {
     assert_eq(place.cd(["a", "b"]), Err("takes at most one path"))
 }
 
+test "paths are put together" {
+    let paths = [("", "a"), ("a", ""), ("a", "b/c"), ("a/", "b"), ("fat2:", "a")]
+    assert_eq(paths.iter().map(fn(two) { within(path: two.0, inside: two.1) }).to_list(), ["a", "a", "a/b/c", "a/b", "fat2:a"])
+}
+
 test "only the three kinds of zone are zones" {
     for args in [[], ["app"], ["home"], ["user", "a"], ["app", "a", "b"]] {
         assert_eq(Place().go_to_zone(args), Err("the zones are user, system, and app NAME"))
@@ -154,7 +304,7 @@ test "only the three kinds of zone are zones" {
 
 // Storage in memory: what is in each file, version by version, and the
 // folders, by path from the zone's name on.
-fake Zones {
+fake Places {
     var saved: Map<Str, List<Bytes>> = Map()
     var folders = ["Files", "System"]
     // Handles from before a restart are gone.
@@ -164,14 +314,32 @@ fake Zones {
     resource Folder { path: Str, since: Int }
     resource File { path: Str, since: Int }
     resource History { file: File }
+    resource UnversionedFile { path: Str }
 
     fn zone(path: Str) -> Result<Folder, Str> {
         if is_lost { Err("no disk") } else { Ok(Folder { path: path, since: restarts }) }
     }
 
-    fn system() -> Result<Folder, Str> { Zones.zone("System") }
-    fn user() -> Result<Folder, Str> { Zones.zone("Files") }
-    fn app(name: Str) -> Result<Folder, Str> { Zones.zone(name) }
+    fn list() -> Result<List<PlaceInfo>, Str> {
+        let user = PlaceInfo { id: "user", name: "", size: None, state: .Ready }
+        Ok([
+            user,
+            PlaceInfo { id: "system", ..user },
+            PlaceInfo { id: "ext4", state: .Unreadable { why: "it stopped" }, ..user },
+            PlaceInfo { id: "fat2", name: "STICK", size: Some(1024), ..user },
+            PlaceInfo { id: "fat3", size: Some(512), state: .ReadOnly { why: "locked" }, ..user },
+        ])
+    }
+
+    fn open(id: Str) -> Result<Folder, Str> {
+        match id {
+            "user" => Places.zone("Files"),
+            "system" => Places.zone("System"),
+            "fat2" | "fat3" => Places.zone(id),
+            _ => Err("there is no place {id}"),
+        }
+    }
+    fn app(name: Str) -> Result<Folder, Str> { Places.zone(name) }
 
     fn check(since: Int) -> Result<Nil, Str> {
         if since == restarts { Ok(nil) } else { Err("the store restarted") }
@@ -183,37 +351,38 @@ fake Zones {
     }
 
     fn Folder.name(self) -> Result<Str, Str> {
-        Zones.check(self.since)?
-        Ok(Zones.last(self.path))
+        Places.check(self.since)?
+        Ok(Places.last(self.path))
     }
 
     fn Folder.entries(self) -> Result<List<Entry>, Str> {
-        Zones.check(self.since)?
+        Places.check(self.since)?
         let start = "{self.path}/"
-        let inside = folders.iter().filter(fn(path) { path.starts_with(start) })
-        let files = saved.iter().filter(fn(kept) { kept.0.starts_with(start) })
-        Ok(inside.map(fn(path) { Entry { name: Zones.last(path), modified: None, file: None } }).to_list() + files.map(fn(kept) {
+        let inside = folders.iter().filter(fn(path) { path == start + Places.last(path) })
+        let files = saved.iter().filter(fn(kept) { kept.0 == start + Places.last(kept.0) })
+        Ok(inside.map(fn(path) { Entry { name: Places.last(path), modified: None, file: None } }).to_list() + files.map(fn(kept) {
             let (path, versions) = kept
             let info = FileInfo { size: u64(versions[versions.len() - 1].len()), version: u32(versions.len()), unversioned: false }
-            Entry { name: Zones.last(path), modified: None, file: Some(info) }
+            Entry { name: Places.last(path), modified: None, file: Some(info) }
         }).to_list())
     }
 
     fn Folder.open_folder(self, path: Str) -> Result<Folder, Str> {
-        Zones.check(self.since)?
+        Places.check(self.since)?
         let whole = "{self.path}/{path}"
         if folders.contains(whole) { Ok(Folder { path: whole, since: self.since }) } else { Err("no folder {path}") }
     }
 
     fn Folder.create_folder(self, path: Str) -> Result<Folder, Str> {
-        Zones.check(self.since)?
+        Places.check(self.since)?
         folders.push("{self.path}/{path}")
         self.open_folder(path)
     }
 
     fn Folder.open_file(self, path: Str, create: Bool) -> Result<File, Str> {
-        Zones.check(self.since)?
-        let whole = "{self.path}/{path}"
+        Places.check(self.since)?
+        // On FAT, `a` and `A` are one file.
+        let whole = "{self.path}/{if self.path.starts_with("fat2") { path.to_ascii_lowercase() } else { path }}"
         if !saved.contains_key(whole) {
             if !create { return Err("no file {path}") }
             saved.insert(whole, [])
@@ -222,10 +391,48 @@ fake Zones {
     }
 
     fn Folder.remove(self, path: Str) -> Result<Nil, Str> {
-        match saved.remove("{self.path}/{path}") {
-            Some(_) => Ok(nil),
-            None => Err("no file {path}"),
+        let whole = "{self.path}/{path}"
+        if saved.remove(whole) is None && !folders.contains(whole) {
+            return Err("no file {path}")
         }
+        folders = folders.iter().filter(fn(folder) { folder != whole }).to_list()
+        Ok(nil)
+    }
+
+    // Those of databases are.
+    fn Folder.open_unversioned(self, path: Str, create: Bool) -> Result<UnversionedFile, Str> {
+        if !path.contains(".db") {
+            return Err("{path} has versions")
+        }
+        Ok(UnversionedFile { path: self.open_file(path, create)?.path })
+    }
+
+    fn UnversionedFile.size(self) -> Result<U64, Str> { Ok(u64(saved[self.path].last().unwrap_or(bytes(0)).len())) }
+
+    // In small parts, as those of a large file are.
+    fn UnversionedFile.read(self, offset: U64, count: U32) -> Result<Bytes, Str> {
+        let data = saved[self.path][0]
+        Ok(data[int(offset)..min(int(offset) + min(int(count), 3), data.len())])
+    }
+
+    fn UnversionedFile.write(self, offset: U64, data: Bytes) -> Result<Nil, Str> {
+        var whole = bytes(saved[self.path][0])
+        whole.set_bytes(int(offset), data)
+        saved.insert(self.path, [whole])
+        Ok(nil)
+    }
+
+    fn UnversionedFile.set_size(self, size: U64) -> Result<Nil, Str> {
+        saved.insert(self.path, [bytes(int(size))])
+        Ok(nil)
+    }
+
+    fn UnversionedFile.flush(self) -> Result<Nil, Str> { Ok(nil) }
+
+    fn Folder.save(self, path: Str, own data: Stream<Bytes, Str>) -> Result<U32, Str> {
+        var all = bytes(0)
+        for await part? in data { all.push_bytes(part) }
+        self.open_file(path, true)?.write_all(all)
     }
 
     fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str> {
@@ -245,11 +452,11 @@ fake Zones {
         }
     }
 
-    fn File.name(self) -> Result<Str, Str> { Ok(Zones.last(self.path)) }
+    fn File.name(self) -> Result<Str, Str> { Ok(Places.last(self.path)) }
 
     fn File.kept(self) -> List<Bytes> { list(saved[self.path]) }
 
-    fn File.read(self) -> Result<Stream<Bytes, Str>, Str> { Ok(Zones.stream(self.read_all()?)) }
+    fn File.read(self) -> Result<Stream<Bytes, Str>, Str> { Ok(Places.stream(self.read_all()?)) }
 
     // Comes in two parts.
     fn stream(own data: Bytes) -> Stream<Bytes, Str> {
@@ -270,7 +477,7 @@ fake Zones {
     }
 
     fn File.write_all(self, data: Bytes) -> Result<U32, Str> {
-        var versions = self.kept()
+        var versions = if self.path.contains(".db") { [] } else { self.kept() }
         versions.push(bytes(data))
         let number = u32(versions.len())
         saved.insert(self.path, versions)
@@ -310,6 +517,48 @@ test "it goes to a zone, into folders and back out" {
     place.cd(["b"])?
     place.cd([])?
     assert_eq(place.path(), Some("Files"))
+}
+
+test "a path can start at a volume or a zone" {
+    let place = Place()
+    place.go_to_zone(["user"])?
+    let _ = place.open_file("a", true)?.write_all(bytes("text"))?
+    drop(place.create_folder("fat2:docs")?)
+    assert_eq((await place.copy(from: "a", to: "fat2:docs/a"))?, 1)
+    place.cd(["fat2:docs"])?
+    assert_eq(place.path(), Some("fat2/docs"))
+    assert_eq(place.entries()?.iter().map(fn(entry) { entry.name }).to_list(), ["a"])
+    assert_eq((await place.copy(from: "user:a", to: "b"))?, 1)
+    assert_eq(place.open_file("b", false)?.read_all()?, bytes("text"))
+    place.remove("user:a")?
+    assert(place.open_file("user:a", false) is Err(_), "it was removed")
+    place.cd(["fat2:"])?
+    assert_eq(place.path(), Some("fat2"))
+    assert(place.cd(["system:none"]) is Err(_), "there is no such folder")
+    assert_eq((place.path(), place.open_folder("fat2:")?.name()?), (Some("fat2"), "fat2"))
+    assert_eq(place.rename(from: "docs/a", to: "user:a", replace: false), Ok(false))
+    place.cd(["docs"])?
+    // The same volume, by its name and from here.
+    assert_eq(place.rename(from: "a", to: "fat2:c", replace: false), Ok(true))
+    assert_eq(place.rename(from: "fat2:c", to: "a", replace: false), Ok(true))
+    assert_eq(place.rename(from: "fat2:docs/a", to: "fat2:c", replace: false), Ok(true))
+    assert_eq((await place.copy(from: "fat2:c", to: "d"))?, 1)
+    assert_eq(place.open_file("fat2:docs/d", false)?.read_all()?, bytes("text"))
+    // A database stays one.
+    let _ = place.open_file("a.db", true)?.write_all(bytes("rows and rows"))?
+    assert_eq((await place.copy(from: "a.db", to: "user:b.db"))?, 0)
+    assert_eq(place.open_file("user:b.db", false)?.read_all()?, bytes("rows and rows"))
+    // One that is there is replaced once the copy is whole.
+    let _ = place.open_file("a.db", true)?.write_all(bytes("other rows"))?
+    assert_eq((await place.copy(from: "a.db", to: "user:b.db"))?, 0)
+    assert_eq(place.open_file("user:b.db", false)?.read_all()?, bytes("other rows"))
+    assert(place.open_file("user:b.db.new", false) is Err(_), "it was not moved")
+    drop(place.open_file("user:b.db.new", true)?)
+    assert(await place.copy(from: "a.db", to: "user:b.db") is Err(_), "it wrote over another file")
+    // A stick that is not there, and a name with a colon in it.
+    assert(place.open_file("fat9:a", true) is Err(_), "there is no such volume")
+    let _ = place.open_file("user:9:a", true)?
+    let _ = place.open_file("docs/9:a", true)?
 }
 
 test "after the store restarted it is back in the user's zone" {

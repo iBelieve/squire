@@ -74,6 +74,11 @@
 //! of a method goes to the callee that its `self` is in. To choose a callee
 //! for a function that has no `self`, the caller imports the interface with
 //! each callee as a value ([`Links::link_every`]).
+//!
+//! A callee can hand on a resource that it got through its own links, if the
+//! interface it exports uses that of the resource. The caller, which is linked
+//! to whoever made the resource too, gets that very resource: what it does with
+//! it goes straight there, and no longer through the callee.
 
 #![no_std]
 
@@ -123,6 +128,8 @@ pub struct Callee<U: Send + 'static> {
     /// Its resource types, by number, as its component's types name them (in
     /// its functions' types).
     resource_types: Vec<ResourceType>,
+    /// Which of those it only hands on: it imports them.
+    foreign: Arc<[bool]>,
     /// Where its instance counts while it ends, if it has links.
     cleanups: Option<Cleanups>,
 }
@@ -169,6 +176,8 @@ pub struct Live<U: Send + 'static> {
     /// Its exported functions, by number (see [`Export::Func`]): where the
     /// running instance's component exports them.
     funcs: Vec<ComponentExportIndex>,
+    /// Which of its resource types it only hands on (see [`Callee`]).
+    foreign: Arc<[bool]>,
     /// Where each of its resource types is exported, by number, to find
     /// them in a fresh instance.
     resource_exports: Vec<ComponentExportIndex>,
@@ -257,6 +266,22 @@ impl<U: Send + 'static> Callee<U> {
         let mut resource_types: Vec<ResourceType> = Vec::new();
         let mut funcs = Vec::new();
         let mut paths = Vec::new();
+        let imported: Vec<ResourceType> = component
+            .component_type()
+            .imports(engine)
+            .filter_map(|(_, item)| match item.ty {
+                ComponentItem::ComponentInstance(ty) => Some(ty),
+                _ => None,
+            })
+            .flat_map(|ty| {
+                let items = ty.exports(engine);
+                items.map(|(_, item)| item.ty).collect::<Vec<_>>()
+            })
+            .filter_map(|item| match item {
+                ComponentItem::Resource(ty) => Some(ty),
+                _ => None,
+            })
+            .collect();
         for (interface, item) in component.component_type().exports(engine) {
             let ComponentItem::ComponentInstance(ty) = item.ty else {
                 continue;
@@ -300,9 +325,12 @@ impl<U: Send + 'static> Callee<U> {
             .flat_map(|(_, items)| items)
             .any(|(_, export)| matches!(export, Export::Func(_, ty) if ty.async_()));
         let serves = has_async || passes_streams(component);
+        let foreign: Arc<[bool]> = resource_types.iter().map(|ty| imported.contains(ty)).collect();
+        let hands_on = foreign.clone();
         let live = |queue| {
             let live = Live {
                 name: name.into(),
+                foreign: hands_on,
                 running: None,
                 stopped,
                 generation: 0,
@@ -325,6 +353,7 @@ impl<U: Send + 'static> Callee<U> {
             queue,
             live,
             exports,
+            foreign,
             resource_types,
             cleanups,
         })
@@ -826,7 +855,8 @@ impl<U: Send + 'static> Links<U> {
     /// each of `providers` as a value. The import is a WIT interface made
     /// from `interface`, with a resource for its providers, say `disk`:
     ///
-    /// - `disk.providers`, static, gives a `disk` for each that runs now;
+    /// - `disk.providers`, static, gives a `disk` for each, in the same order each
+    ///   time: also for one that is stopped, whose calls fail and say why;
     /// - `disk.provider-name` is the name that `providers` gives it;
     /// - each function of `interface` is a method of `disk`, which calls it
     ///   in that provider.
@@ -878,13 +908,11 @@ impl<U: Send + 'static> Links<U> {
                     let links = get(store.data_mut());
                     let mut handles = Vec::new();
                     for &provider in &ids {
-                        if links.providers[provider.0].callee.stopped().is_none() {
-                            handles.push(links.handles.insert(Held {
-                                provider,
-                                resource: None,
-                                stand_in,
-                            })?);
-                        }
+                        handles.push(links.handles.insert(Held {
+                            provider,
+                            resource: None,
+                            stand_in,
+                        })?);
                     }
                     let values = handles.into_iter().map(|handle| {
                         let value = ResourceDynamic::new_own(handle, stand_in);
@@ -954,9 +982,17 @@ impl<U: Send + 'static> Links<U> {
         providers: &[ProviderId],
     ) -> Result<u32> {
         let mut exported = Vec::with_capacity(providers.len());
+        // Those that make the resources, not those that hand them on.
+        let mut makers = Vec::with_capacity(providers.len());
         for &id in providers {
-            match self.providers[id.0].callee.export(interface, name)? {
-                Export::Resource(number) => exported.push((id, *number)),
+            let callee = &self.providers[id.0].callee;
+            match callee.export(interface, name)? {
+                &Export::Resource(number) => {
+                    exported.push((id, number));
+                    if !callee.foreign[number] {
+                        makers.push(id);
+                    }
+                }
                 Export::Func(..) => bail!("{name} in {interface} is not a resource in the provider"),
             }
         }
@@ -985,7 +1021,7 @@ impl<U: Send + 'static> Links<U> {
         // get resources that it never made.
         let apart = known.is_some_and(|known| {
             let others = &self.stand_ins[known].providers;
-            !others.iter().all(|id| providers.contains(id)) && !providers.iter().all(|id| others.contains(id))
+            !others.iter().all(|id| makers.contains(id)) && !makers.iter().all(|id| others.contains(id))
         });
         if mixed || apart {
             bail!("{name} in {interface} comes from other providers in another import");
@@ -1005,13 +1041,8 @@ impl<U: Send + 'static> Links<U> {
             self.stand_ins.len() - 1
         });
         let known = &mut self.stand_ins[known].providers;
-        known.extend(
-            providers
-                .iter()
-                .filter(|id| !known.contains(id))
-                .copied()
-                .collect::<Vec<_>>(),
-        );
+        makers.retain(|id| !known.contains(id));
+        known.append(&mut makers);
         Ok(stand_in)
     }
 
@@ -1325,15 +1356,28 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
         let mut values = vec![Val::Bool(false); results.len()];
         let generation = live.generation;
         live.call(index, &params, &mut values, error).await?;
-        let types = match &live.running {
-            Some(running) if live.generation == generation => running.resources.clone(),
+        let made = match (live.generation == generation, live.links, &mut live.running) {
+            (true, links, Some(running)) => {
+                let Running { store, resources, .. } = running;
+                Made::take_all(
+                    store.as_context_mut(),
+                    links,
+                    &callee.foreign,
+                    resources,
+                    &mut values,
+                )
+            }
             // It failed, and so returned no resources.
-            _ => Vec::new(),
+            _ => Ok(Vec::new()),
+        };
+        let made = match made {
+            Ok(made) => made,
+            Err(e) => return fail(error, results, format!("{}", e.root_cause())),
         };
         Returned {
             values,
             generation,
-            types,
+            made,
             // (It has no function that passes any.)
             passing: Vec::new(),
         }
@@ -1344,37 +1388,54 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
     let Returned {
         mut values,
         generation,
-        types,
+        made,
         passing,
     } = returned;
-    if let Err(e) = caller.with(|store| stream::give(store, &mut values, passing, &streams, Side::Caller)) {
-        let mut resources = Vec::new();
-        for_each_resource(&mut values, &mut |resource| {
-            resources.push(*resource);
-            Ok(())
-        })?;
-        for resource in resources {
-            discard(&callee, &scheduler, resource, generation).await;
+    let refused = caller.with(|mut store| {
+        let links = get(store.data_mut());
+        let lacks = |made: &Made<U>| matches!(made, Made::Handed(handed) if links.linked(handed).is_none());
+        if made.iter().any(lacks) {
+            bail!("it was given a resource of a provider that it is not linked to");
+        }
+        stream::give(store, &mut values, passing, &streams, Side::Caller)
+    });
+    if let Err(e) = refused {
+        for made in made {
+            // (What was handed on drops by itself.)
+            if let Made::Own(resource, _) = made {
+                discard(&callee, &scheduler, resource, generation).await;
+            }
         }
         return fail(error, results, format!("{}", e.root_cause()));
     }
     caller.with(|mut store| {
-        let mut stand_ins = Vec::new();
+        let mut stand_ins = Vec::with_capacity(made.len());
         let links = get(store.data_mut());
-        let provider = &links.providers[provider_id.0];
-        for_each_resource(&mut values, &mut |resource| {
-            let number = types.iter().position(|&ty| ty == resource.ty());
-            let Some(&(_, ty)) = provider.types.iter().find(|&&(n, _)| Some(n) == number) else {
-                bail!("the provider returned a resource of a type the caller does not import");
+        for made in made {
+            let held = match made {
+                Made::Own(resource, number) => {
+                    let types = &links.providers[provider_id.0].types;
+                    let Some(&(_, stand_in)) = types.iter().find(|&&(n, _)| Some(n) == number) else {
+                        bail!("the provider returned a resource of a type the caller does not import");
+                    };
+                    Held {
+                        provider: provider_id,
+                        resource: Some((resource, generation)),
+                        stand_in,
+                    }
+                }
+                Made::Handed(mut handed) => {
+                    let (provider, stand_in) = links.linked(&handed).expect("it was just now");
+                    Held {
+                        provider,
+                        resource: handed.resource.take(),
+                        stand_in,
+                    }
+                }
             };
-            let slot = links.handles.insert(Held {
-                provider: provider_id,
-                resource: Some((*resource, generation)),
-                stand_in: ty,
-            })?;
-            stand_ins.push(ResourceDynamic::new_own(slot, ty));
-            Ok(())
-        })?;
+            let stand_in = held.stand_in;
+            stand_ins.push(ResourceDynamic::new_own(links.handles.insert(held)?, stand_in));
+        }
         let mut stand_ins = stand_ins.into_iter();
         for_each_resource(&mut values, &mut |resource| {
             let stand_in = stand_ins.next().expect("one handle per resource");
@@ -1398,13 +1459,76 @@ struct Given {
 }
 
 /// What a call gave back.
-struct Returned {
+struct Returned<U: Send + 'static> {
     values: Vec<Val>,
-    /// The instance that ran it, and its resource types, by number.
+    /// The instance that ran it.
     generation: u64,
-    types: Vec<ResourceType>,
+    /// The resources in `values`, in order.
+    made: Vec<Made<U>>,
     /// The streams in `values`.
     passing: Vec<Passing>,
+}
+
+/// A resource that a call returned.
+enum Made<U: Send + 'static> {
+    /// The callee's own, and the number of its type there, if it has one.
+    Own(ResourceAny, Option<usize>),
+    /// One that the callee had from another.
+    Handed(Handed<U>),
+}
+
+/// A resource that its holder gave up, for its next one to take. It drops
+/// where it is if nobody does.
+struct Handed<U: Send + 'static> {
+    /// Where it is.
+    callee: Arc<Callee<U>>,
+    /// The resource, and the instance that made it.
+    resource: Option<(ResourceAny, u64)>,
+    /// The number of its type there.
+    number: usize,
+    scheduler: Handle,
+    cleanups: Cleanups,
+}
+
+impl<U: Send + 'static> Drop for Handed<U> {
+    fn drop(&mut self) {
+        if let Some((resource, generation)) = self.resource.take() {
+            let (callee, scheduler) = (self.callee.clone(), self.scheduler.clone());
+            let cleanup = Cleanup::new(&self.cleanups);
+            self.scheduler.spawn(async move {
+                discard(&callee, &scheduler, resource, generation).await;
+                drop(callee);
+                drop(cleanup);
+            });
+        }
+    }
+}
+
+impl<U: Send + 'static> Made<U> {
+    /// The resources in `values`, which an instance in `store` returned, whose
+    /// links `links` finds. Its types are `types`, by number, and it only
+    /// hands on those that are `foreign`.
+    fn take_all(
+        mut store: StoreContextMut<'_, U>,
+        links: Option<GetLinks<U>>,
+        foreign: &[bool],
+        types: &[ResourceType],
+        values: &mut [Val],
+    ) -> Result<Vec<Made<U>>> {
+        let mut made = Vec::new();
+        for_each_resource(values, &mut |resource| {
+            let number = types.iter().position(|&ty| ty == resource.ty());
+            made.push(match (number, links) {
+                (Some(number), Some(links)) if foreign[number] => {
+                    let stand_in = ResourceDynamic::try_from_resource_any(*resource, &mut store)?;
+                    Made::Handed(links(store.data_mut()).hand_on(&stand_in)?)
+                }
+                _ => Made::Own(*resource, number),
+            });
+            Ok(())
+        })?;
+        Ok(made)
+    }
 }
 
 impl<U: Send + 'static> Links<U> {
@@ -1438,6 +1562,39 @@ impl<U: Send + 'static> Links<U> {
         let held = self.handles.get(stand_in.rep());
         held.filter(|held| held.stand_in == stand_in.ty())
             .ok_or_else(|| format_err!("an unknown handle"))
+    }
+
+    /// Take what the caller's handle `stand_in` stands in for from it, for
+    /// another to hold.
+    fn hand_on(&mut self, stand_in: &ResourceDynamic) -> Result<Handed<U>> {
+        let held = self.held(stand_in)?;
+        let provider = &self.providers[held.provider.0];
+        let number = provider.types.iter().find(|&&(_, ty)| ty == held.stand_in);
+        let (Some(&(number, _)), Some(_)) = (number, held.resource) else {
+            bail!("a handle for a provider, where one of its resources belongs");
+        };
+        let handed = Handed {
+            callee: provider.callee.clone(),
+            resource: held.resource,
+            number,
+            scheduler: self.scheduler.clone(),
+            cleanups: self.cleanups.clone(),
+        };
+        self.handles.take(stand_in.rep());
+        Ok(handed)
+    }
+
+    /// Which of the caller's providers `handed` is in, and the number of the
+    /// host resource type that stands in for its type; None if the caller is
+    /// linked to no such provider.
+    fn linked(&self, handed: &Handed<U>) -> Option<(ProviderId, u32)> {
+        let id = self
+            .providers
+            .iter()
+            .position(|p| Arc::ptr_eq(&p.callee, &handed.callee))?;
+        let types = &self.providers[id].types;
+        let &(_, stand_in) = types.iter().find(|&&(number, _)| number == handed.number)?;
+        Some((ProviderId(id), stand_in))
     }
 
     /// Whether any of `stand_ins` is for a resource of another callee than

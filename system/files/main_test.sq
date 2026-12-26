@@ -1,0 +1,75 @@
+// Tests of main.sq.
+
+/// A folder here is only its name.
+fake Zones {
+    var is_lost = false
+
+    resource Folder { name: Str }
+
+    fn lose() { is_lost = true }
+
+    fn zone(name: Str) -> Result<Folder, Str> { if is_lost { Err("no disk") } else { Ok(Folder { name }) } }
+
+    fn system() -> Result<Folder, Str> { Zones.zone("System") }
+    fn user() -> Result<Folder, Str> { Zones.zone("Files") }
+    fn app(name: Str) -> Result<Folder, Str> { Zones.zone(name) }
+
+    fn Folder.name(self) -> Result<Str, Str> { Ok(self.name) }
+}
+
+/// Two components with volumes, the first of which fails.
+fake Volumes {
+    var is_repaired = false
+
+    resource Volumes { name: Str }
+
+    fn repair() { is_repaired = true }
+
+    fn Volumes.providers() -> List<Volumes> { [Volumes { name: "ext4" }, Volumes { name: "fat" }] }
+
+    fn Volumes.provider_name(self) -> Str { self.name }
+
+    fn Volumes.list(self) -> Result<List<VolumeInfo>, Str> {
+        if self.name == "ext4" { return if is_repaired { Ok([]) } else { Err("it stopped") } }
+        Ok([
+            VolumeInfo { id: "fat2", name: "STICK", size: 1024, state: .Ready },
+            VolumeInfo { id: "fat3", name: "", size: 512, state: .Unreadable { why: "no FAT" } },
+        ])
+    }
+
+    fn Volumes.open(self, id: Str) -> Result<Option<Folder>, Str> {
+        if self.name == "ext4" { return if is_repaired { Ok(None) } else { Err("it stopped") } }
+        match id {
+            "fat2" => Ok(Some(Folder { name: "the stick" })),
+            "fat3" => Err("no FAT"),
+            _ => Ok(None),
+        }
+    }
+}
+
+fn opened(id: Str) -> Result<Str, Str> { Places.open(id)?.name() }
+
+test "all places are listed" {
+    let ready = PlaceInfo { id: "user", name: "", size: None, state: .Ready }
+    let volumes = [
+        PlaceInfo { id: "ext4", name: "", size: None, state: .Unreadable { why: "it stopped" } },
+        PlaceInfo { id: "fat2", name: "STICK", size: Some(1024), state: .Ready },
+        PlaceInfo { id: "fat3", name: "", size: Some(512), state: .Unreadable { why: "no FAT" } },
+    ]
+    assert_eq(Places.list()?, [ready, PlaceInfo { id: "system", ..ready }] + volumes)
+    // The volumes are there without the store.
+    Zones.lose()
+    let lost = PlaceInfo { state: .Unreadable { why: "no disk" }, ..ready }
+    assert_eq(Places.list()?, [lost, PlaceInfo { id: "system", ..lost }] + volumes)
+    assert_eq(opened("fat2"), Ok("the stick"))
+}
+
+test "each place opens where it is" {
+    assert_eq([opened("user"), opened("system"), opened("fat2")], [Ok("Files"), Ok("System"), Ok("the stick")])
+    assert_eq(opened("fat3"), Err("cannot open fat3: ext4: it stopped; fat: no FAT"))
+    assert_eq(opened("fat4"), Err("cannot open fat4: ext4: it stopped"))
+    Volumes.repair()
+    assert_eq(opened("fat3"), Err("cannot open fat3: fat: no FAT"))
+    for id in ["fat4", "app", "Files", "ext4", ""] { assert_eq(opened(id), Err("there is no place {id}")) }
+    assert_eq(Places.app("notes")?.name()?, "notes")
+}

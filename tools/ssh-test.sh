@@ -140,6 +140,21 @@ if scp -q "${options[@]}" -i "$key" "$work/tree/empty" "$host:/system-file" 2>"$
     fail "a file was saved outside the zones"
 fi
 
+# A FAT volume, if the machine has one, is a folder beside the zones.
+squire "$host" places </dev/null
+volume=$(sed -n 's/^\(fat[0-9.]*\): .* bytes$/\1/p' <<<"$output" | head -n 1)
+if [[ -n "$volume" ]]; then
+    copy -r "$work/tree" "$host:/$volume/ssh-tree"
+    copy "$work/large" "$host:/$volume/ssh-tree/large"
+    copy -r "$host:/$volume/ssh-tree" "$work/fat-back"
+    cp "$work/large" "$work/tree/large"
+    diff -r "$work/tree" "$work/fat-back" || fail "the files changed on the way to $volume"
+    printf 'ls -1 /\ncd /%s/ssh-tree\nrename large moved\nrm moved\nrm big\nrm empty\nrm inside/small\nrmdir inside\nrmdir /%s/ssh-tree\n' \
+        "$volume" "$volume" |
+        sftp -q "${options[@]}" -i "$key" -b - "$host" >"$work/output" 2>"$work/errors" || fail "sftp failed on $volume"
+    grep -q "$volume" "$work/output" || fail "sftp does not list $volume"
+fi
+
 # Take all of it away again, with sftp's own commands.
 sftp -q "${options[@]}" -i "$key" -b - "$host" >"$work/output" 2>"$work/errors" <<'END' || fail "sftp failed"
 rename ssh-tree/inside/small ssh-tree/moved

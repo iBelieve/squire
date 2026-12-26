@@ -77,24 +77,46 @@ fn follow(graph: Graph, components: Components) -> Int {
     let system = System { places: [] }
     var failed = 0
     for setup in graph.instance {
-        match system.start(setup, components) {
-            // The machine has nothing for it to run for.
-            Ok(false) => {}
-            Ok(true) => {
-                if setup.keep_compiled {
-                    failed += count(system.keep_compiled())
-                }
-                for call in setup.run {
-                    failed += count(system.run(call))
-                }
+        var started = system.start(setup, components, None)
+        failed += system.finish(setup, started)
+        // The kernel numbers the devices of a kind without gaps, so the first
+        // that is not there is the end.
+        var number = 2
+        while setup.each_device && started is Ok(.Running | .Failed(_)) {
+            started = system.start(setup, components, Some(number))
+            if !(started is Ok(.Absent(_))) {
+                failed += system.finish(setup.for_device(number), started)
             }
-            Err(e) => {
-                print(e)
-                failed += 1
-            }
+            number += 1
         }
     }
     failed
+}
+
+// Say how the instance started, and do what `setup` has for it then: how many
+// steps failed.
+fn System.finish(self, setup: Setup, started: Result<Started, Str>) -> Int {
+    let why = "cannot start {setup.name}"
+    match started {
+        Ok(.Running) => {
+            print(started_line(setup))
+            var failed = 0
+            if setup.keep_compiled {
+                failed += count(self.keep_compiled())
+            }
+            for call in setup.run {
+                failed += count(self.run(call))
+            }
+            failed
+        }
+        // The machine has nothing for it to run for.
+        Ok(.Absent(reason)) => {
+            print("left out {setup.name}: {reason}")
+            0
+        }
+        Ok(.Failed(reason)) => count(Err("{why}: {reason}")),
+        Err(e) => count(Err("{why}: {e}")),
+    }
 }
 
 // Report a step that failed: 1 if it did.
@@ -161,43 +183,32 @@ resource System {
 // An instance the graph started, or its empty place.
 resource Place {
     name: Str,
+    // What the graph calls it. Those for further devices of a kind are called
+    // as the first one there.
+    in_graph: Str,
     instance: Instance,
 }
 
-// Start the instance that `setup` describes: whether it is there, and not
-// left out.
-fn System.start(self, setup: Setup, components: Components) -> Result<Bool, Str> {
-    let name = setup.name
-    let why = "cannot start {name}"
-    let index = components.get(setup.component, setup.plug).map_err(fn(e) { "{why}: {e}" })?
-    let imports = components.all[index].imports().map_err(fn(e) { "{why}: {e}" })?
+// Start the instance that `setup` describes, or if there is a `number`, the
+// one for the device of that number, which can be missing.
+fn System.start(self, setup: Setup, components: Components, number: Option<Int>) -> Result<Started, Str> {
+    let its = match number {
+        Some(n) => setup.for_device(n),
+        None => setup,
+    }
+    let index = components.get(its.component, its.plug)?
+    let imports = components.all[index].imports()?
     var linked = []
-    for link in setup.link {
-        let import_name = link.find_import(imports).map_err(fn(e) { "{why}: {e}" })?
-        let provider = match self.provider(link) {
-            Ok(provider) => provider,
-            Err(e) => return Err("{why}: {e}"),
-        }
-        linked.push(Link { name: import_name, provider })
+    for link in its.link {
+        linked.push(Link { name: link.find_import(imports)?, provider: self.provider(link)? })
     }
-    let on_trap = if setup.restart { OnTrap.Restart } else { OnTrap.Stop }
-    let (instance, started) = match Instance.start(name, components.all[index], linked, on_trap) {
-        Ok(made) => made,
-        Err(e) => return Err("{why}: {e}"),
+    let on_trap = if its.restart { OnTrap.Restart } else { OnTrap.Stop }
+    let (instance, started) = Instance.start(its.name, components.all[index], linked, on_trap)?
+    if number is None || !(started is .Absent(_)) {
+        // What uses it is linked to it even if it is not there.
+        self.places.push(Place { name: its.name, in_graph: setup.name, instance })
     }
-    // What uses it is linked to it even if it is not there.
-    self.places.push(Place { name, instance })
-    match started {
-        .Running => {
-            print(started_line(setup))
-            Ok(true)
-        }
-        .Absent(reason) => {
-            print("left out {name}: {reason}")
-            Ok(false)
-        }
-        .Failed(reason) => Err("{why}: {reason}"),
-    }
+    Ok(started)
 }
 
 // Have the kernel keep compiled code in the instance started last.
@@ -242,10 +253,12 @@ fn System.provider(self, link: Wire) -> Result<Provider, Str> {
         .Every(names) => {
             var each = []
             for name in names {
-                match self.place(name) {
-                    Ok(at) => each.push(self.places[at].instance.share()?),
+                if let Err(why) = self.place(name) {
                     // The others do, or none, as if it was left out.
-                    Err(why) => print("{link.name} does without one: {why}"),
+                    print("{link.name} does without one: {why}")
+                }
+                for place in self.places {
+                    if place.in_graph == name { each.push(place.instance.share()?) }
                 }
             }
             Ok(.Every(each))
@@ -344,7 +357,7 @@ fake Kernel {
         }
         asked.push(if on_trap == .Restart { "{line}, restart" } else { line })
         let started: Started = match name {
-            "gone" => .Absent("no device"),
+            "gone" | "disk-3" | "bad-3" => .Absent("no device"),
             "bad" => .Failed("it trapped"),
             _ => .Running,
         }
@@ -425,6 +438,36 @@ test "an import can have every provider there is" {
     assert_eq(result, Err("1 step failed"))
     assert_eq(asked[asked.len() - 1], "start user = a.wasm, test:a/device <- each of x gone, squire:console/console@0.1.0 <- each of ")
     assert_eq(handles, 0)
+}
+
+test "there can be an instance for each device" {
+    Kernel.follow([
+        r#"instance disk { component: "a.wasm", each_device: true, link device { from: .Device("blk") }, run }"#,
+        r#"instance all { component: "a.wasm", link device { from: .Every(["disk"]) } }"#,
+        r#"instance first { component: "a.wasm", link device { from: .Instance("disk") } }"#,
+        // Without the first device there are no others.
+        r#"instance gone { component: "a.wasm", each_device: true }"#,
+    ])?
+    assert_eq(asked.iter().filter(fn(line) { !line.starts_with("imports") }).to_list(), [
+        "load a.wasm",
+        "start disk = a.wasm, test:a/device <- device blk",
+        "run disk",
+        "start disk-2 = a.wasm, test:a/device <- device blk-2",
+        "run disk-2",
+        "start disk-3 = a.wasm, test:a/device <- device blk-3",
+        "start all = a.wasm, test:a/device <- each of disk disk-2",
+        "start first = a.wasm, test:a/device <- disk",
+        "start gone = a.wasm",
+    ])
+    assert_eq(handles, 0)
+}
+
+test "a device whose driver fails does not hide the next one" {
+    assert_eq(Kernel.follow([
+        r#"instance bad { component: "a.wasm", each_device: true }"#,
+        r#"instance none { component: "missing", each_device: true }"#,
+    ]), Err("2 steps failed"))
+    assert(asked.contains("start bad-2 = a.wasm"), "it stopped at the first one")
 }
 
 test "what the machine has nothing for is left out, which is no failure" {

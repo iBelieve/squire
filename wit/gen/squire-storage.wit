@@ -68,6 +68,25 @@ interface files {
     file: file-info,
   }
 
+  /// What can be done with a zone or a volume.
+  variant place-state {
+    ready,
+    /// It can only be read.
+    read-only(place-state-read-only),
+    /// It should be there, and it cannot be read.
+    unreadable(place-state-unreadable),
+  }
+
+  /// The fields of `place-state`'s `read-only`.
+  record place-state-read-only {
+    why: string,
+  }
+
+  /// The fields of `place-state`'s `unreadable`.
+  record place-state-unreadable {
+    why: string,
+  }
+
   resource folder {
     /// Its name, for people: "Files", "Documents".
     name: func() -> result<string, string>;
@@ -176,8 +195,8 @@ interface files {
 }
 
 /// The zones: the system's storage, the user's content, and one private
-/// folder per app. Whoever holds this holds all of them, so the graph gives
-/// it only to trusted components (the shell, for now).
+/// folder per app. Whoever holds this holds all of them, so only the component
+/// that provides `Places` has it.
 interface zones {
   use files.{folder};
 
@@ -186,6 +205,68 @@ interface zones {
 
   /// The user's content.
   user: func() -> result<folder, string>;
+
+  /// The app `name`'s private storage, made if it has none yet.
+  app: func(name: string) -> result<folder, string>;
+}
+
+/// The volumes: file systems of other kinds than the store's own, on the
+/// partitions of a disk that are not Squire's, such as one with FAT that other
+/// computers read. Each component that knows a kind of file system provides
+/// those of that kind. Their files have no versions, no labels but "private",
+/// and are gone once they are removed.
+///
+/// Whoever holds this holds all that is on them, so only the component that
+/// provides `Places` has it.
+interface volumes {
+  use files.{folder, place-state};
+
+  record volume-info {
+    /// What it is called, the same for as long as the disk's partitions
+    /// are: "fat1.2", for the second partition of the first disk.
+    id: string,
+    /// The name that its users gave it; "" if none did.
+    name: string,
+    /// Its size in bytes.
+    size: u64,
+    state: place-state,
+  }
+
+  /// Those that are there now.
+  %list: func() -> result<list<volume-info>, string>;
+
+  /// The folder everything on the volume `id` is in; None if there is no such
+  /// volume of this kind.
+  open: func(id: string) -> result<option<folder>, string>;
+}
+
+/// All the places that files are: the zones, and the volumes of every kind.
+/// Whoever holds this holds all of them, so the graph gives it only to trusted
+/// components (the shell and the SFTP server, for now).
+///
+/// Its folders are the store's and the volumes' own (`Files`): using one goes
+/// to the component that has it, not through the one that provides this.
+interface places {
+  use files.{folder, place-state};
+
+  record place-info {
+    /// What `open` takes: "user", "system", or the `id` of a volume, such
+    /// as "fat1.2".
+    id: string,
+    /// The name that its users gave it; "" if none did.
+    name: string,
+    /// Its size in bytes; None if it has none of its own, like a zone.
+    size: option<u64>,
+    state: place-state,
+  }
+
+  /// Those that are there now, the zones first, but for the private storage
+  /// of apps. A component of volumes that cannot list them is there as one
+  /// place, `Unreadable`.
+  %list: func() -> result<list<place-info>, string>;
+
+  /// The folder everything in the place `id` is in.
+  open: func(id: string) -> result<folder, string>;
 
   /// The app `name`'s private storage, made if it has none yet.
   app: func(name: string) -> result<folder, string>;
