@@ -31,8 +31,8 @@
 //! (`let`, `own` arguments, a block's value, a field) nulls the local it
 //! was in. A resource made just to be lent to a call, read or shown drops
 //! right after. What a field held drops as it is replaced, unless
-//! something still uses it: then once nothing does ([`crate::interp`]'s
-//! `lend`). A global's old value drops when the program ends. Each is kept
+//! something still uses it: then once nothing does (`run_owners.sq`
+//! for the interpreter). A global's old value drops when the program ends. Each is kept
 //! in a list of what is owed until then (`Owed` in `dropping.sq`). A failing drop does
 //! not stop the others: each runs in a `try_table`, and the first failure
 //! is thrown once all ran.
@@ -41,7 +41,7 @@
 //! the reference: the test programs in `lang/programs` run both ways and
 //! must print the same, as their `.out` files say, and together they must
 //! use every form of syntax and every operator and built-in with every
-//! kind of value the checker lets it take (`coverage`). [`crate::builtins::BUILTINS`]
+//! kind of value the checker lets it take (`coverage`). `run_builtins.sq`
 //! has how the interpreter runs each built-in, and `builtin_code.sq` how it
 //! compiles.
 //!
@@ -62,7 +62,7 @@ mod stream_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use crate::ast::{Block, FnDef, Stmt, StmtKind};
+use crate::ast::{Block, FnDef, StmtKind};
 use crate::check::Checker;
 use crate::front::wire::{Given, Making};
 use crate::prove::{Proofs, Which};
@@ -251,7 +251,6 @@ impl Proved {
     fn compile(&self, checker: &Checker, blocks: &[&Block], making: Making) -> Result<Vec<u8>, String> {
         checker.module(&Given {
             runtime: given::runtime(),
-            consts: given::consts(&checker.built)?,
             proofs: given::proofs(&self.proofs, &self.fns, blocks),
             making,
         })
@@ -260,16 +259,6 @@ impl Proved {
 
 /// The module of the imports of a marked [`test_module`].
 pub const MARKS: &str = "squire:secrets/marks";
-
-/// The names a top-level `let` or `var` defines. `_` is none: no code can
-/// read it, and each may have a type of its own.
-pub(crate) fn let_names(stmt: &Stmt) -> Vec<&Rc<str>> {
-    match &stmt.kind {
-        StmtKind::Let(name, ..) if &**name != "_" => vec![name],
-        StmtKind::Unpack(pattern, _) => pattern.names(),
-        _ => Vec::new(),
-    }
-}
 
 /// The export of a [`test_module`] that runs test `i`, of `run`'s type.
 pub fn test_export(i: usize) -> String {

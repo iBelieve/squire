@@ -13,13 +13,6 @@ use @/wire/Writer
 /// The parts of a note, each of which is there if its bit is.
 let HAS_TYPE = u32(1)
 let HAS_CALLEE_TYPE = u32(2)
-let IS_ENDLESS = u32(4)
-let ITEM_CHANGES = u32(8)
-let IF_HELD = u32(16)
-let SHARES = u32(32)
-let ONLY_READ = u32(64)
-let IS_LENT = u32(128)
-let BORROWS = u32(256)
 
 fn bit(is_set: Bool, of: U32) -> U32 { if is_set { of } else { 0 } }
 
@@ -32,16 +25,9 @@ pub fn Writer.noted(self, expr: Expr) -> ExprKind {
         return expr.kind
     }
     self.notes.push(note)
-    let share = match note.share { .No => u32(0), .IfHeld => IF_HELD, .Yes => SHARES }
     self.put(
         bit(note.ty is Some(_), HAS_TYPE)
             | bit(note.callee_type is Some(_), HAS_CALLEE_TYPE)
-            | bit(note.is_endless, IS_ENDLESS)
-            | bit(note.item_changes, ITEM_CHANGES)
-            | bit(note.only_read, ONLY_READ)
-            | bit(note.is_lent, IS_LENT)
-            | bit(note.borrows, BORROWS)
-            | share,
     )
     if let Some(ty) = note.ty {
         note.ty = Some(self.solved_type(ty))
@@ -99,23 +85,18 @@ pub fn Writer.called(self, note: Note) {
 }
 
 /// The defaults of what a call or a record in a checked tree leaves out, each with its
-/// place, and the type arguments.
+/// place.
 pub fn Writer.filled(self, note: Note) {
     if self.checker is None {
         return nil
     }
     let Some(filled) = note.filled else {
-        self.put(0)
         return self.put(0)
     }
     self.count(filled.defaults.len())
     for (place, value) in filled.defaults {
         self.count(place)
         self.expr(value)
-    }
-    self.count(filled.type_args.len())
-    for ty in filled.type_args {
-        let _ = self.solved_type(ty)
     }
 }
 

@@ -1287,9 +1287,11 @@
       (then (return (i64.const 0x7fffffffffffffff))))
     (local.get $len))
 
-  ;; A Float's place in Rust's `total_cmp` order, as an Int to compare.
+  ;; A Float's place in Rust's `total_cmp` order, as an Int to compare, but
+  ;; that each NaN is the last: which sign one has depends on the processor.
   (func $total_key (param $x f64) (result i64)
     (local $bits i64)
+    (if (f64.ne (local.get $x) (local.get $x)) (then (return (i64.const 0x7ff8000000000000))))
     (local.set $bits (i64.reinterpret_f64 (local.get $x)))
     (i64.xor (local.get $bits)
       (i64.shr_u (i64.shr_s (local.get $bits) (i64.const 63)) (i64.const 1))))

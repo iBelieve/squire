@@ -1,0 +1,487 @@
+// Who owns a resource as code runs, and what still uses it: what drops, and when.
+//
+// What code uses stays as it was, whatever other code does meanwhile. A resource that is lent
+// to a call, a match or a loop, from a global, a field or an item, may be replaced or taken out
+// there: it then drops once nothing uses it. A list that a loop walks cannot change by the
+// loop's own task; if another one changes it, the loop goes on with the items as they were.
+use @/run_code/{Held, Owner, Passing, Place}
+use @/run_machine/Machine
+use @/run_state/{Rest, Frame, Made, Walk, Walked}
+use @/run_tasks/{LOCK, STREAM}
+use @/run_value/{Buffer, Items, Listed, Object, Value, byte_value, list_value}
+use @/run_value/named_again
+
+/// What a list that a loop walks says when code changes it.
+let WALKED = "the list cannot change while a loop walks it"
+
+pub fn Machine.keep(self, frame: Frame, owner: Owner) -> Result<Nil, Str> {
+    match owner {
+        .See(at) => { frame.places[at] = frame.places[at].seen() }
+        .Uses(at) => { frame.places[at] = .Hidden(.Made(Made { temps: [], lent: [], taken: [] })) }
+        .Pass { of, how, uses } => self.pass(frame, of, how, uses),
+        .Passed(uses) => if let .Hidden(.Made(made)) = frame.places[uses] { made.taken = [] },
+        .Done { uses, to } => if let .Hidden(.Made(made)) = frame.places[uses] {
+            frame.places[uses] = .Nil
+            if let .Hidden(.Iter(making)) = frame.places[to] {
+                making.made = Some(made)
+            } else {
+                return self.done_with(made)
+            }
+        },
+        .Take { from, lends, to } => {
+            let value = frame.places[from]
+            if !value.owns() {
+                frame.places[to] = value
+            } else if lends && value.has_loan() {
+                frame.places[to] = value.seen().lent()
+            } else {
+                frame.places[to] = value
+                frame.places[from] = .Nil
+            }
+        }
+        .Lend(at) => { frame.places[at] = frame.places[at].seen().lent() }
+        .Drop(places) => {
+            var first: Result<Nil, Str> = Ok(nil)
+            for at in places.rev() {
+                let value = replace(frame.places[at], .Nil)
+                first = earlier(first, then: self.drop_value(value))
+            }
+            return first
+        }
+        .Walk { of, backwards, to } => {
+            let walk = self.walk(frame.places[of], backwards)?
+            frame.places[to] = .Hidden(.Walk(walk))
+        }
+        .Iter(at) => {
+            let .Hidden(.Iter(making)) = frame.places[at] else { return Err("a loop over what is no Iter") }
+            if making.has_started {
+                return Err("this Iter was used already")
+            }
+            making.has_started = true
+        }
+    }
+    Ok(nil)
+}
+
+/// The first of two errors.
+pub fn earlier(first: Result<Nil, Str>, then: Result<Nil, Str>) -> Result<Nil, Str> { if first is Err(_) { first } else { then } }
+
+// What drops.
+
+/// End the value, if it is or holds a resource: run its `drop`, if it has one, and then drop its
+/// fields, the last first. One that fails does not stop the rest: the first error comes back.
+pub fn Machine.drop_value(self, value: Value) -> Result<Nil, Str> {
+    if !value.owns() {
+        return Ok(nil)
+    }
+    self.drop_all([value])
+}
+
+/// Drop each of the values, the last first.
+pub fn Machine.drop_all(self, values: List<Value>) -> Result<Nil, Str> {
+    var first: Result<Nil, Str> = Ok(nil)
+    // What is left to drop, the next last: a chain can be too long for calls in calls.
+    var left = list(values)
+    while left.len() > 0 {
+        let value = left.pop()
+        if !value.owns() {
+            continue
+        }
+        if value.is_used() {
+            // It drops once nothing uses it.
+            self.unowned.push(value)
+            continue
+        }
+        match value {
+            .Object(object) => {
+                if let Some(f) = self.program.global("{object.shape.name}.drop").value and let Err(e) = self.call(f, [value]) {
+                    first = earlier(first, then: Err(e))
+                }
+                left.push_all(take(object.values))
+            }
+            // Its owner may have waited for this.
+            .Loan(loan) => if loan.end() { first = earlier(first, then: self.drop_unused()) },
+            .Record(fields) | .Tuple(fields) | .Case { holds: .Fields(fields), .. } => left.push_all(fields.values),
+            .Case { holds: .One(inner), .. } => left.push(inner),
+            // Its items, the first first.
+            .List(listed) => {
+                let items = listed.to_change()
+                left.push_all(take(items.all).reverse())
+            }
+            _ => {}
+        }
+    }
+    first
+}
+
+/// Drop what waited until nothing uses it, where that is so now.
+pub fn Machine.drop_unused(self) -> Result<Nil, Str> {
+    if self.unowned.len() == 0 {
+        return Ok(nil)
+    }
+    // One still in use waits again.
+    self.drop_all(take(self.unowned).reverse())
+}
+
+// What calls use.
+
+/// A call is given the value at the place `of`: note what that uses.
+fn Machine.pass(self, frame: Frame, of: Int, how: Passing, uses: Int) {
+    let .Hidden(.Made(made)) = frame.places[uses] else { return nil }
+    let value = frame.places[of]
+    // What was made for an Iter lasts as long as this call uses it.
+    if let .Hidden(.Iter(making)) = value {
+        if let Some(its) = take(making.made) {
+            made.taken.push_all(its.temps)
+            made.temps.push_all(its.temps)
+            made.lent.push_all(its.lent)
+        }
+        return nil
+    }
+    if !value.owns() {
+        return nil
+    }
+    match how {
+        .Lent => made.lend(value),
+        .Own => made.taken.push(value),
+        .Made => {
+            made.taken.push(value)
+            made.temps.push(value)
+            frame.places[of] = value.seen()
+        }
+    }
+}
+
+/// Lend the resources in the value until this is done.
+fn Made.lend(self, value: Value) {
+    for one in value.add_resources([]) {
+        one.use_more(1)
+        self.lent.push(one)
+    }
+}
+
+/// It uses nothing any longer.
+fn Made.release(self) {
+    for one in take(self.lent) {
+        one.use_more(-1)
+    }
+}
+
+/// What used all this is done: what waited for that drops, and then what was made just for it.
+fn Machine.done_with(self, made: Made) -> Result<Nil, Str> {
+    if made.lent.len() > 0 {
+        made.release()
+    }
+    let first = self.drop_unused()
+    if made.temps.len() == 0 { first } else { earlier(first, then: self.drop_all(take(made.temps))) }
+}
+
+// The end of code that holds something.
+
+/// Which code runs next as a frame ends what it holds.
+enum Next {
+    /// That frame's: a `defer`, or what comes after all has ended.
+    Code(Frame),
+    /// That frame is to end what it holds first.
+    Inner(Frame),
+    /// The frame holds nothing more.
+    Ended,
+}
+
+/// End what the frame's code holds as it leaves, the last first, and then go on: gives the frame
+/// whose code runs now, or None if the task has stopped.
+pub fn Machine.end(self, frame: Frame, held: List<Held>) -> Result<Option<Frame>, Str> {
+    frame.rest = Some(Rest { held, left: held.len() })
+    self.end_rest(frame)
+}
+
+/// The frame's code stops where it waits, or yielded an item, and so does what called it.
+pub fn Machine.stop_frame(self, frame: Frame) -> Result<Option<Frame>, Str> {
+    self.stop_here(frame)?
+    self.end_rest(frame)
+}
+
+fn Machine.stop_here(self, frame: Frame) -> Result<Nil, Str> {
+    frame.is_stopped = true
+    let held = frame.code.stops.get(frame.pc - 1).unwrap_or([])
+    frame.rest = Some(Rest { held, left: held.len() })
+    if frame.pc > 0 {
+        return Ok(nil)
+    }
+    // It never ran, and keeps all that it was given.
+    let given = frame.places.slice(start: 0, end: frame.code.takes)
+    frame.places = []
+    self.drop_all(given)
+}
+
+fn Machine.end_rest(self, first: Frame) -> Result<Option<Frame>, Str> {
+    var frame = first
+    while true {
+        self.at = frame
+        match self.end_held(frame)? {
+            .Code(next) => return Ok(Some(next)),
+            .Inner(next) => {
+                self.stop_here(next)?
+                frame = next
+            }
+            .Ended => {
+                let Some(up) = self.stopped(frame) else { return Ok(None) }
+                if up.rest is None {
+                    self.stop_here(up)?
+                }
+                frame = up
+            }
+        }
+    }
+}
+
+/// The frame's code will not go on: gives the one to go on with, or to stop.
+fn Machine.stopped(self, frame: Frame) -> Option<Frame> {
+    match frame.base {
+        .Iter(making) => { making.is_done = true }
+        .Stream(writer) => {
+            writer.is_over = true
+            writer.is_read = false
+        }
+        .Task(task) => {
+            self.has_stopped(task)
+            return None
+        }
+        .Call | .Alone => {}
+    }
+    frame.up
+}
+
+fn Machine.end_held(self, frame: Frame) -> Result<Next, Str> {
+    var first: Result<Nil, Str> = Ok(nil)
+    let Some(rest) = frame.rest else { return Ok(.Code(frame)) }
+    while rest.left > 0 {
+        let one = rest.held[rest.left - 1]
+        let at = match one {
+            .Drop(place) | .Uses(place) | .Walk(place) => place,
+            .Defer(code) => {
+                rest.left -= 1
+                if frame.is_stopped {
+                    first?
+                    frame.rest = None
+                    frame.pc = code.at
+                    return Ok(.Code(frame))
+                }
+                continue
+            }
+        }
+        if let .Hidden(.Iter(making)) = frame.places[at] and !making.is_done {
+            first?
+            making.frame.up = Some(frame)
+            return Ok(.Inner(making.frame))
+        }
+        rest.left -= 1
+        first = earlier(first, then: self.end_value(replace(frame.places[at], .Nil)))
+    }
+    first?
+    frame.rest = None
+    Ok(if frame.is_stopped { .Ended } else { .Code(frame) })
+}
+
+fn Machine.end_value(self, value: Value) -> Result<Nil, Str> {
+    match value {
+        .Hidden(.Made(made)) => {
+            // While its arguments are worked out, all that it has so far.
+            if made.taken.len() > 0 {
+                made.temps = take(made.taken)
+            }
+            self.done_with(made)
+        }
+        .Hidden(.Walk(walk)) => {
+            self.end_walk(walk)
+            self.drop_unused()
+        }
+        .Hidden(.Iter(making)) => match take(making.made) { Some(made) => self.done_with(made), None => Ok(nil) },
+        _ => self.drop_value(value),
+    }
+}
+
+// Loops over lists.
+
+fn Machine.walk(self, value: Value, backwards: Bool) -> Result<Walk, Str> {
+    let (of, count) = match value {
+        .List(listed) => {
+            listed.walkers += 1
+            (Walked.List(listed), listed.len())
+        }
+        .Str(text) => (Walked.Text(text), text.byte_len()),
+        .Bytes(buffer) => (Walked.Bytes { all: buffer.second_name(), is_secret: false }, buffer.of.all.len()),
+        .Secret(.Bytes(buffer)) => (Walked.Bytes { all: buffer.second_name(), is_secret: true }, buffer.of.all.len()),
+        .Loan(loan) => return self.walk(loan.of, backwards),
+        _ => return Err("cannot loop over that"),
+    }
+    let walk = Walk { of, count, backwards, task: self.task, at: 0, was: None, lent: [], has_ended: false }
+    if of is .List(_) {
+        self.walks.push(walk)
+    }
+    Ok(walk)
+}
+
+/// The next item for a loop goes to the place, or the loop goes to `done`: gives the frame that
+/// goes on.
+pub fn Machine.next(self, frame: Frame, over: Value, to: Int, done: Place) -> Result<Frame, Str> {
+    let walk = match over {
+        .Hidden(.Walk(walk)) => walk,
+        .Hidden(.Iter(making)) => {
+            if making.is_done {
+                frame.pc = done.at
+                return Ok(frame)
+            }
+            making.done = Some(done)
+            return self.go_to(code: making.frame, from: frame, to)
+        }
+        _ => return Err("a loop over nothing"),
+    }
+    let at = walk.at
+    if at >= walk.count {
+        frame.pc = done.at
+        return Ok(frame)
+    }
+    walk.at += 1
+    frame.places[to] = match walk.of {
+        .List(listed) => walk.was.unwrap_or(listed).at(if walk.backwards { walk.count - 1 - at } else { at }),
+        .Text(text) => {
+            let ch = text.char_at_byte(at)
+            walk.at = at + utf8_size(ch)
+            .Char(ch)
+        }
+        .Bytes { all, is_secret } => {
+            let byte = byte_value(all.of.all[at])
+            if is_secret { .Secret(byte) } else { byte }
+        }
+    }
+    Ok(frame)
+}
+
+/// How many bytes a character has in a text.
+fn utf8_size(ch: Char) -> Int {
+    let code = int(ch)
+    if code < 0x80 { 1 } else if code < 0x800 { 2 } else if code < 0x10000 { 3 } else { 4 }
+}
+
+/// Go on in the code of an Iter, or of a Stream's writer, which `from` asks for an item.
+pub fn Machine.go_to(self, code: Frame, from: Frame, to: Int) -> Result<Frame, Str> {
+    code.up = Some(from)
+    code.to = to
+    code.depth = from.depth + 1
+    self.at = code
+    Ok(code)
+}
+
+fn Machine.end_walk(self, walk: Walk) {
+    if walk.has_ended {
+        return nil
+    }
+    walk.has_ended = true
+    let .List(listed) = walk.of else { return nil }
+    listed.walkers -= 1
+    // Mostly the last one started.
+    if self.walks.last().map(fn(last) { last === walk }) == Some(true) {
+        let _ = self.walks.pop()
+    } else {
+        self.walks = self.walks.iter().filter(fn(other) { other !== walk }).to_list()
+    }
+    walk.was = None
+    for one in take(walk.lent) {
+        one.use_more(-1)
+    }
+}
+
+/// Before the list changes: fail if a loop of the running task walks it, or one of a task that
+/// waits for this one. The copy that the change makes of shared items counts as work.
+pub fn Machine.changing(self, listed: Listed) -> Result<Nil, Str> {
+    if self.leave_walks(listed) {
+        return Err(WALKED)
+    }
+    if listed.of.is_shared { self.charge_copy(listed.len()) } else { Ok(nil) }
+}
+
+/// The same for Bytes, which a loop sees change.
+pub fn Machine.changing_bytes(self, buffer: Buffer) -> Result<Nil, Str> { if buffer.of.is_shared { self.charge(buffer.of.all.len()) } else { Ok(nil) } }
+
+/// Leave the loops of other tasks that walk the list its items as they are. Gives whether one
+/// of this task walks it.
+pub fn Machine.leave_walks(self, listed: Listed) -> Bool {
+    if listed.walkers == 0 {
+        return false
+    }
+    var is_ours = false
+    for walk in self.walks {
+        match walk.of { .List(of) if of === listed => {}, _ => continue }
+        if self.task.is_within(walk.task) {
+            is_ours = true
+        } else if walk.was is None {
+            walk.was = Some(Listed { of: Items { all: if listed.owns { list(listed.of.all) } else { named_again(listed.of.all) }, is_shared: false }, owns: listed.owns, is_open: false, uses: 0, walkers: 0 })
+            if listed.owns {
+                for item in listed.of.all {
+                    for one in item.add_resources([]) {
+                        one.use_more(1)
+                        walk.lent.push(one)
+                    }
+                }
+            }
+        }
+    }
+    is_ours
+}
+
+// An error, or the end of all that runs.
+
+/// The frame's code never goes on: what it uses of others is theirs again. Nothing drops.
+pub fn abandon(machine: Machine, frame: Frame) {
+    if let .Stream(writer) = frame.base {
+        writer.is_over = true
+        writer.is_read = false
+    }
+    for value in take(frame.places) {
+        machine.let_go(value)
+    }
+}
+
+fn Machine.let_go(self, value: Value) {
+    match value {
+        .Hidden(.Made(made)) => made.release(),
+        .Hidden(.Walk(walk)) => self.end_walk(walk),
+        .Hidden(.Iter(making)) => {
+            if !making.is_done {
+                making.is_done = true
+                abandon(self, making.frame)
+            }
+            if let Some(made) = take(making.made) {
+                made.release()
+            }
+        }
+        .Loan(loan) => {
+            let _ = loan.end()
+            self.let_go(loan.of)
+        }
+        .Object(object) => object.let_go(self),
+        .Record(fields) | .Tuple(fields) | .Case { holds: .Fields(fields), .. } => if fields.owns {
+            for part in fields.values {
+                self.let_go(part)
+            }
+        },
+        .Case { holds: .One(inner), .. } => if inner.owns() { self.let_go(inner) },
+        _ => {}
+    }
+}
+
+/// No task has the Lock, or waits for it, and the Stream has no writer.
+fn Object.let_go(self, machine: Machine) {
+    if self.shape.name == LOCK {
+        for (i, name) in self.shape.names.iter().enumerate() {
+            if name == "line" {
+                self.values[i] = list_value([])
+            }
+        }
+    }
+    if self.shape.name == STREAM and let Some(.Writer(writer)) = self.get("writer") and !writer.is_over {
+        writer.is_over = true
+        abandon(machine, writer.frame)
+    }
+}

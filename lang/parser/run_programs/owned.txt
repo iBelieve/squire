@@ -1,0 +1,146 @@
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn file(name: Str) -> File { File { name } }
+enum Doc { One(File), Two(File), Both { a: File, b: File }, Blank }
+fn name(own doc: Doc) -> Str {
+    match doc {
+        .One(f) | .Two(f) => "one {f.name}"
+        .Both { a, b: _ } => "both {a.name}"
+        .Blank => "blank"
+    }
+}
+fn is_full(own doc: Doc) -> Bool { match doc { .One(_) | .Two(_) | .Both { .. } => true, .Blank => false } }
+fn pair(own doc: Doc) -> Str { match doc { .Both { a, b: _ } | .Both { b: _, a } => "a {a.name}", _ => "none" } }
+print(name(.One(file("1"))), name(.Two(file("2"))), name(.Both { a: file("a"), b: file("b") }), name(.Blank))
+print(is_full(.Two(file("3"))), is_full(.Blank), pair(.Both { a: file("c"), b: file("d") }), pair(.One(file("4"))))
+fn either(own two: (Doc, Doc)) -> Str { match two { (.One(f), _) | (_, .One(f)) => f.name, _ => "neither" } }
+print(either((.One(file("5")), .Two(file("6")))), either((.Two(file("7")), .One(file("8")))), either((.Blank, .Two(file("9")))))
+> closing 1
+> closing 2
+> closing b
+> closing a
+> one 1 one 2 both a blank
+> closing 3
+> closing d
+> closing c
+> closing 4
+> true false a c none
+> closing 6
+> closing 5
+> closing 7
+> closing 8
+> closing 9
+> 5 8 neither
+---
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+record Set2 { a: File, inner: Inner }
+record Inner { b: File, c: Option<File> }
+fn keep(own f: File) -> Str { "kept {f.name}" }
+fn parts() {
+    let all = Set2 { a: File { name: "a" }, inner: Inner { b: File { name: "b" }, c: Some(File { name: "c" }) } }
+    print(all.a.name)
+    print(keep(all.inner.b))
+    let two = (File { name: "d" }, File { name: "e" })
+    print(keep(two.1))
+    print("end")
+}
+parts()
+> a
+> closing b
+> kept b
+> closing e
+> kept e
+> end
+> closing d
+> closing c
+> closing a
+---
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn waits(name: Str) -> Int { let f = File { name }; await yield_now(); print(f.name); let _ = [1][4]; 1 }
+fn sleeps(name: Str) { let f = File { name }; await until(fn() { false }); print(f.name) }
+fn files() -> Stream<File, Str> { yield File { name: "s1" }; await yield_now(); yield File { name: "s2" } }
+fn names() -> Iter<File> { yield File { name: "i1" }; yield File { name: "i2" } }
+fn main() {
+    let asleep = start sleeps("z")
+    for f in names() {
+        print(f.name)
+        let stream = files()
+        let _ = await stream.next()
+        for g in [File { name: "l" }] { print(await waits("w"), g.name) }
+    }
+}
+await main()
+> i1
+> w
+> stops: index 4 is out of range (the length is 1)
+---
+class Shelf { var items: List<Int> }
+let shelf = Shelf { items: [1, 2, 3] }
+fn walk(name: Str) { for x in shelf.items { print("{name} {x}"); await yield_now() } }
+fn change() { await yield_now(); shelf.items.push(4); shelf.items[2] = 9; print("changed") }
+let _ = await at_once([fn() { await walk("a") }, fn() { await change() }, fn() { await walk("b") }])
+print(shelf.items)
+for x in shelf.items { if x == 1 { shelf.items = [7] }; print(x) }
+print(shelf.items)
+> a 1
+> b 1
+> a 2
+> changed
+> b 2
+> a 3
+> b 3
+> [1, 2, 9, 4]
+> 1
+> 2
+> 9
+> 4
+> [7]
+---
+class Row { var n: Int }
+let lock = Lock(Row { n: 1 })
+fn hold(name: Str) { await lock.hold(fn(row) { row.n += 1; print("{name} {row.n}"); await yield_now(); let _ = [1][row.n] }) }
+fn main() { let a = start hold("a"); let b = start hold("b"); await yield_now(); print("stopping"); print(await b.result()) }
+await main()
+> a 2
+> stopping
+> stops: index 2 is out of range (the length is 1)
+---
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+record Two { a: File, b: Option<File>, n: Int }
+enum Slot { Empty, Held { file: File, at: Int }, Files((File, Int)) }
+fn show(two: Two, slot: Slot) { print(two); print(slot, [slot is .Empty], two.b) }
+fn main() {
+    let two = Two { a: File { name: "a" }, b: Some(File { name: "b" }), n: 1 }
+    let slots = [Slot.Held { file: File { name: "c" }, at: 2 }, .Files((File { name: "d" }, 3)), .Empty]
+    for slot in slots { show(two, slot) }
+    print(slots.get(5) is None)
+    let first = slots.get(0)
+    print(first)
+}
+main()
+> Two { a: File { name: "a" }, b: Some(File { name: "b" }), n: 1 }
+> Held { file: File { name: "c" }, at: 2 } [false] Some(File { name: "b" })
+> Two { a: File { name: "a" }, b: Some(File { name: "b" }), n: 1 }
+> Files((File { name: "d" }, 3)) [false] Some(File { name: "b" })
+> Two { a: File { name: "a" }, b: Some(File { name: "b" }), n: 1 }
+> Empty [true] Some(File { name: "b" })
+> true
+> Some(Held { file: File { name: "c" }, at: 2 })
+> closing c
+> closing d
+> closing b
+> closing a
+---
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+resource Desk { var files: List<File> }
+fn Desk.swap(self) { print("was {replace(self.files[0], File { name: "b" }).name}") }
+fn main() { let desk = Desk { files: [File { name: "a" }] }; desk.swap(); print(desk) }
+main()
+> closing a
+> was a
+> Desk { files: [File { name: "b" }] }
+> closing b

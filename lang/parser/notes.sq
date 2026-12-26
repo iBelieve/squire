@@ -46,6 +46,8 @@ pub enum Share {
 /// About an expression. The types in it can hold unknowns, which are solved once
 /// all of the input is checked.
 pub class Note {
+    /// Its place among those of all that its checker checked, in the order that wire.sq writes them.
+    var number: Int,
     var ty: Option<Ty>,
     /// The code that it is short for, if it is.
     var means: Option<Expr>,
@@ -108,7 +110,7 @@ pub class Note {
     var held: Held,
 }
 
-pub fn Note.new() -> Note { Note { ty: None, means: None, callee: None, callee_type: None, filled: None, is_endless: false, looks: None, share: .No, item_changes: false, only_read: false, nests: false, is_lent: false, borrows: false, is_result: false, lent_from: None, object_field: None, is_boxed: false, in_locals: None, is_proved: false, right_for: [], fits: false, has_index: false, sets_index: false, has_number: false, sets_number: false, sites: None, held: NOTHING_HELD } }
+pub fn Note.new() -> Note { Note { number: 0, ty: None, means: None, callee: None, callee_type: None, filled: None, is_endless: false, looks: None, share: .No, item_changes: false, only_read: false, nests: false, is_lent: false, borrows: false, is_result: false, lent_from: None, object_field: None, is_boxed: false, in_locals: None, is_proved: false, right_for: [], fits: false, has_index: false, sets_index: false, has_number: false, sets_number: false, sites: None, held: NOTHING_HELD } }
 
 /// Say that the expression shares its list as `share` says, or more.
 pub fn Note.shares(self, share: Share) {

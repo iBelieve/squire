@@ -491,7 +491,7 @@ impl<'a> Reader<'a> {
             3 => Expr::Float(self.float()),
             4 => Expr::Char(self.char(), width(note.as_deref()) == Width::U8),
             5 => Expr::Str(self.text()),
-            6 => Expr::List(self.list(Self::expr), self.owns_items(note.as_deref())),
+            6 => Expr::List(self.list(Self::expr)),
             // A name that is an argument may be short for a function, but then a tree
             // that is checked has that.
             7 | 8 => Expr::Var(self.text()),
