@@ -164,7 +164,7 @@ const CODES: List<Code> = [
     },
     Code {
         name: "comptime",
-        title: "a const or a comptime assert that cannot be worked out as the program is built",
+        title: "a const, a comptime assert or a call that cannot be worked out as the program is built",
         patterns: [
             "is worked out as the program is built",
             "cannot be worked out as the program is built",
@@ -182,7 +182,9 @@ const CODES: List<Code> = [
             "numbers, text, Bytes, lists, records, enums and tuples of those; not a function, an",
             "Iter, a range or a class's object. embed_bytes and embed_text read a file beside the",
             "const's own file, and only a const can call them. A comptime assert is checked as",
-            "the program is built: if it fails, so does the build.",
+            "the program is built: if it fails, so does the build. So is each call of a function",
+            "whose parameters are all comptime, if it is pure and gives data, as all it is given",
+            "is known then: sql(\"SELECT ...\") reads its statement as the program is built.",
             "",
             r"fn entry(n: U32) -> U32 { ... }",
             r"const TABLE: List<U32> = (0..256).iter().map(fn(n) { entry(u32(n)) }).to_list()",

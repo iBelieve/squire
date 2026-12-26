@@ -1,8 +1,7 @@
-// A statement of SQL, read once from its text. In a const, that is as the program is
-// built, so a mistake in it stops the build, with the line it is on:
+// A statement of SQL, read once from its text, as the program is built: `sql` takes only
+// text known then, so a mistake in it stops the build, at the line it is on.
 //
-//     const FIND = sql("SELECT name FROM people WHERE id = ?")
-//     let rows = db.query(FIND, [.Integer(7)])?
+//     let rows = db.query(sql("SELECT name FROM people WHERE id = ?"), [.Integer(7)])?
 use @/parser/Parser
 use @/select/{Common, Select}
 use @/statements/{Delete, Insert, Statement, Update}
@@ -27,10 +26,9 @@ pub enum Read {
     Again,
 }
 
-/// The statement in `text`, which must be one that this library reads: else the
-/// program stops, or in a const, the build. Use `Sql.read` for text that comes from
-/// outside the program.
-pub fn sql(text: Str) -> Sql {
+/// The statement in `text`, which must be one that this library reads: else the build
+/// stops. Use `Sql.read` for text that comes from outside the program.
+pub fn sql(comptime text: Str) -> Sql {
     match Sql.read(text) {
         Ok(read) => read,
         Err(why) => while true {

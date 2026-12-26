@@ -10,14 +10,12 @@
 // name.
 //
 // A library cannot reach a file, so the program hands it one, as a type of
-// its own with a `File` impl. A statement is read once, by `sql`:
-//
-//     // Read as the program is built: a mistake in it stops the build.
-//     const FIND = sql("SELECT name FROM people WHERE id = ?")
+// its own with a `File` impl. `sql` reads a statement as the program is built, so a
+// mistake in one stops the build:
 //
 //     let db = Database.open(MyFile { .. }, journal: MyFile { .. })?
 //     db.execute(sql("INSERT INTO people(name) VALUES (?)"), [.Text(name)])?
-//     let rows = db.query(FIND, [.Integer(7)])?
+//     let rows = db.query(sql("SELECT name FROM people WHERE id = ?"), [.Integer(7)])?
 //     while let Some(row) = rows.next()? {
 //         print(row[0].text())
 //     }

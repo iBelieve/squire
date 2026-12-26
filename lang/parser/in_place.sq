@@ -80,7 +80,8 @@ fn Compiler.small_function(self, name: Str, copy: For) -> Option<Small> {
 }
 
 fn Compiler.sized(self, name: Str, def: Function, copy: For) -> Option<Small> {
-    if self.defs.keepers.contains(name) {
+    // What the build worked out is its code: not the code it has.
+    if self.defs.keepers.contains(name) || self.built.contains_key(name) {
         return None
     }
     let size = Size { c: self, copy, size: 0, leaves: false, types: [] }

@@ -3,6 +3,8 @@
 use @/checker/Checker
 use @/compiling/Part
 use @/constants/Data
+use @/consts/Worked
+use @/comptime/copy_of
 use @/package/Problem
 use @/program/Shown
 use @/purity/Purity
@@ -67,6 +69,8 @@ pub class Runner {
     var is_hoisted: Bool,
     /// The values of the consts, once they are worked out.
     var consts: Option<List<(Str, Value)>>,
+    /// What the calls worked out as the program is built gave, by the copy each calls.
+    var worked: List<(Str, Value)>,
     /// What there is before any statement runs.
     var start: Option<Defined>,
     /// Why some globals have no value: what would set them calls another component.
@@ -77,14 +81,14 @@ pub class Runner {
 
 pub fn Runner.new(checker: Checker, parts: List<Part>) -> Runner {
     let program = Program.new(checker)
-    Runner { program, machine: Machine.new(program, MOST_ITEMS), parts: list(parts), is_hoisted: false, consts: None, start: None, unset: [], gave: [] }
+    Runner { program, machine: Machine.new(program, MOST_ITEMS), parts: list(parts), is_hoisted: false, consts: None, worked: [], start: None, unset: [], gave: [] }
 }
 
 /// One for the inputs at a prompt, after what the prelude defines.
 pub fn Runner.at_prompt(checker: Checker, parts: List<Part>) -> Runner {
     let program = Program.new(checker)
     let machine = Machine.new(program, MOST_AT_PROMPT)
-    let runner = Runner { program, machine, parts: list(parts), is_hoisted: true, consts: None, start: None, unset: [], gave: [] }
+    let runner = Runner { program, machine, parts: list(parts), is_hoisted: true, consts: None, worked: [], start: None, unset: [], gave: [] }
     for part in parts {
         machine.retired = program.hoist(part.code, part.keepers)
         for stmt in part.code {
@@ -137,6 +141,13 @@ fn Result<Nil, Failed>.failed(self) -> Option<Failed> { match self { Ok(_) => No
 fn Machine.shown_outcome(self, result: Result<Nil, Str>, is_long: Bool) -> Result<Nil, Str> { self.outcome(result, line: 1).map_err(fn(failed) { failed.shown(is_long) }) }
 
 /// The error as the prompt shows it, with the line if the input `is_long`.
+/// What failed as the program was built, with the lines of the program it was on, which
+/// `squire` shows as lines of their files.
+fn Failed.built(self) -> Str {
+    let frames = self.frames.iter().map(fn(frame) { "{frame.0.title()} line {frame.1}" }).to_list().join(", called from ")
+    if frames == "" { self.message } else { "{self.message} (in {frames})" }
+}
+
 fn Failed.shown(self, is_long: Bool) -> Str {
     if self.frames.len() == 0 {
         return if is_long { "error: {self.message} (line {self.line})" } else { "error: {self.message}" }
@@ -320,10 +331,12 @@ pub fn Runner.value(self, name: Str) -> Option<Values> {
 // Consts.
 
 /// Work out the values of the consts, and run each `comptime assert`, with the files that they
-/// embed. If one is not there yet, this starts anew once it is.
-pub fn Runner.build(self, files: List<Embedded>) -> Result<Nil, Unbuilt> {
+/// embed, and then the calls in `worked`. If a file is not there yet, this starts anew once it
+/// is.
+pub fn Runner.build(self, files: List<Embedded>, worked: List<Worked>) -> Result<Nil, Unbuilt> {
     self.consts = Some([])
-    if !self.parts.iter().any(fn(part) { part.code.iter().any(fn(stmt) { stmt.comptime }) }) {
+    self.worked = []
+    if worked.len() == 0 && !self.parts.iter().any(fn(part) { part.code.iter().any(fn(stmt) { stmt.comptime }) }) {
         return Ok(nil)
     }
     let machine = Machine.new(self.program, MOST_IN_CONST)
@@ -361,12 +374,24 @@ pub fn Runner.build(self, files: List<Embedded>) -> Result<Nil, Unbuilt> {
         }
     }
     self.consts = Some(known)
+    for call in worked {
+        machine.begin()
+        // What the copy reads of a comptime parameter is its value, in its code.
+        match machine.call_global(call.name, [Value.Nil].repeat(call.params)) {
+            Ok(value) => self.worked.push((call.name, value)),
+            Err(failed) => return Err(.Wrong(Problem { at: call.at, message: worked_error(call.name, failed), is_syntax: false })),
+        }
+    }
     Ok(nil)
 }
 
+fn worked_error(copy: Str, failed: Failed) -> Str {
+    let of = match copy_of(copy) { Some((function, _)) => own_name(function), None => copy }
+    "this call of {of} is worked out as the program is built, as all it is given is known then, and it fails: {failed.built().strip_prefix("assert: ").unwrap_or(failed.built())}"
+}
+
 fn const_error(name: Option<Str>, failed: Failed) -> Str {
-    let shown = failed.shown(is_long: false)
-    let why = shown.strip_prefix("error: ").unwrap_or(shown)
+    let why = failed.built()
     match name {
         Some(of) => "const {own_name(of)} cannot be worked out as the program is built: {why}",
         None => "comptime assert failed: {why.strip_prefix("assert: ").unwrap_or(why)}",
@@ -376,7 +401,7 @@ fn const_error(name: Option<Str>, failed: Failed) -> Str {
 /// The values of the consts, as a program is built with them.
 pub fn Runner.data(self) -> Result<Map<Str, Data>, Str> {
     var all: Map<Str, Data> = Map()
-    for (name, value) in self.consts.unwrap_or([]) {
+    for (name, value) in self.consts.unwrap_or([]) + self.worked {
         all[name] = value.data().ok_or("the const {name} is not data a program can be built with")?
     }
     Ok(all)

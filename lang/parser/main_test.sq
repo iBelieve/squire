@@ -164,6 +164,21 @@ test "text that a program embeds is UTF-8" {
     }
 }
 
+test "a call that is given only what is known as the program is built is worked out then" {
+    let failed = fn(source: Str) {
+        let checker = begun()?.fork()
+        let _ = checker.code(source, 1, None).map_err(why)?
+        Ok(match checker.build([], notes_ways: false) { Err(.Wrong(problem)) => "{problem.at.line}:{problem.at.col}: {problem.message}", Err(_) => "it reads a file", Ok(_) => "built" })
+    }
+    let small = "fn small(comptime n: Int) -> Int {{ assert(n < 10, \"{{n}} is not small\"); n }}\n"
+    assert_eq(failed(small + "fn f() -> Int {{ small(3) + small(12) }}")?, "2:28: this call of small is worked out as the program is built, as all it is given is known then, and it fails: 12 is not small (in small for 12 line 1)")
+    // One that prints, or reads a let, runs as the program does.
+    assert_eq(failed("fn loud(comptime n: Int) -> Int {{ print(n); assert(n < 10, \"big\"); n }}\nfn f() -> Int {{ loud(12) }}")?, "built")
+    assert_eq(failed("let MOST = 10\nfn under(comptime n: Int) -> Int {{ assert(n < MOST, \"big\"); n }}\nfn f() -> Int {{ under(12) }}")?, "built")
+    // So does one that is given something as it runs.
+    assert_eq(failed("fn part(comptime n: Int, of: Int) -> Int {{ assert(n < 10, \"big\"); of / n }}\nfn f() -> Int {{ part(n: 12, of: 24) }}")?, "built")
+}
+
 test "a program's consts, tests and functions run" {
     let checker = begun()?.fork()
     let source = "const TEXT = embed_text(\"a.txt\")\nvar n = 1\nfn same(p: P) -> P {{ if p.n > 1 {{ p }} else {{ P {{ n: n }} }} }}\ntest \"it adds\" {{ print(TEXT); n += same(P(2)).n; print(n) }}\nprint(\"{{TEXT}}{{n}}\")"
