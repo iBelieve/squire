@@ -263,6 +263,7 @@ fn Stack.take_segment(self, segment: Segment, source: U32, now: Int) {
             return
         }
         // The peer has forgotten the old one, and wants another.
+        connection.end()
         self.forget(connection)
     }
     if segment.has(RST) {
@@ -403,11 +404,11 @@ pub fn Stack.work(self, now: Int) {
     }
     self.fragments.forget_old(now)
     var is_any_over = false
-    var turn = 0
+    var turn: Option<Int> = None
     for (i, connection) in self.connections.iter().enumerate() {
         let room = MAX_WAITING - self.to_send.len()
         if room == 0 {
-            if turn == 0 { turn = i }
+            if turn is None { turn = Some(i) }
         } else {
             for segment in connection.segments(most: room, now) {
                 let packet = segment.packet(source: connection.local, target: connection.remote)
@@ -421,9 +422,9 @@ pub fn Stack.work(self, now: Int) {
             is_any_over = true
         }
     }
-    if turn > 0 {
+    if let Some(first) = turn and first > 0 {
         // Those that found no room come first the next time.
-        self.connections = self.connections[turn..self.connections.len()] + self.connections[0..turn]
+        self.connections = self.connections[first..self.connections.len()] + self.connections[0..first]
     }
     if is_any_over {
         self.connections = self.connections.iter().filter(fn(connection) {

@@ -1048,7 +1048,7 @@ test "both say how they halve windows, or neither does" {
 
 test "several losses at once cost no time-out, and only they go again" {
     // The first, some in the middle, and the last.
-    for lost in [[0, 2, 4], [1, 5, 6], [0, 1, 2, 3, 4], [2, 9], [0, 9]] {
+    for lost in [[0, 2, 4], [1, 5, 6], [0, 1, 2, 3, 4], [2, 9], [0, 9], [0, 8, 9], [1, 7, 8, 9]] {
         let net = net()
         let (ours, theirs) = net.connect()?
         let data = text(14_600)
@@ -1165,5 +1165,30 @@ test "connections that send much take turns" {
     net.a.work(net.now)
     let sent = ours.iter().map(fn(call) { call.map(fn(one) { one.next }) }).to_list()
     assert(sent.iter().all(fn(place) { place.map(fn(next) { next > 20_000 }) == Ok(true) }), "{sent}")
+    // While the link takes none, whose turn it is stays.
+    let first = net.a.connections[0]
+    net.a.put_back((0..64).iter().map(fn(_) { bytes(60) }).to_list())
+    net.a.work(net.now)
+    assert(net.a.connections[0] === first, "another one is first now")
     net.b.close_port(listener)
+}
+
+test "a connection that the peer forgot gives its memory back" {
+    let net = net()
+    net.delay = 50 * MILLISECOND
+    let (ours, theirs) = net.connect()?
+    let _ = net.push(from: theirs, to: ours, 400_000)?
+    let _ = theirs.send(bytes("last"))?
+    net.pass(SECOND)
+    assert(net.a.spare.left < SPARE, "it has a larger buffer")
+    ours.close()
+    net.pass(SECOND)
+    theirs.close()
+    net.pass(SECOND)
+    assert_eq(ours.phase, .Resting)
+    let syn = Segment { source: 7, target: ours.local_port, seq: 9, flags: SYN, data: bytes(0) }
+    net.a.take(framed(IS_IP, source: net.b.mac, target: net.a.mac, data: syn.packet(source: B, target: A).to_bytes(1)), net.now)?
+    assert_eq((net.a.connections.len(), net.a.spare.left), (0, SPARE))
+    // Its caller can still read the last of it.
+    assert_eq((ours.receive(9), ours.receive(9)), (Ok(Some(bytes("last"))), Ok(None)))
 }

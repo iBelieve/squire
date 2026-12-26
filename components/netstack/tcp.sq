@@ -574,7 +574,7 @@ fn Connection.fail(self, why: Str) {
 
 /// It is over. Its caller may keep it for long, so only what is left to read
 /// stays in memory.
-fn Connection.end(self) {
+pub fn Connection.end(self) {
     self.phase = .Over
     self.outgoing.empty()
     if self.is_left { self.incoming.empty() } else { self.incoming.shrink() }
@@ -923,7 +923,10 @@ fn Connection.next_segment(self, now: Int) -> Option<Segment> {
     if maybe is Some(_) {
         return maybe
     }
+    let resent = self.gaps.resent
     let end = self.fill(self.gaps.end_to_resend(acked: self.acked, top: self.top, mss), now)?
+    // What is before the end did not go again, and may be lost too.
+    self.gaps.resent = resent
     self.gaps.is_end_resent = true
     Some(end)
 }
