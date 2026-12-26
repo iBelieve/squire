@@ -3420,14 +3420,17 @@ fn resources_in(env: &Option<Env>) -> u64 {
 }
 
 /// Whether `name` is a local variable in `env` that owns its value: not
-/// a global, and not lent to the function or by one.
+/// a global, not lent to the function or by one, and not of the code around
+/// the function.
 fn is_owned(name: &str, env: &Option<Env>) -> bool {
     let mut scope = env.as_deref();
+    let mut is_around = false;
     while let Some(s) = scope {
         if s.vars.borrow().iter().any(|(n, _)| &**n == name) {
             let is_noted = |names: &RefCell<Vec<Rc<str>>>| names.borrow().iter().any(|n| &**n == name);
-            return !is_noted(&s.lent) && !is_noted(&s.loans);
+            return !is_around && !is_noted(&s.lent) && !is_noted(&s.loans);
         }
+        is_around |= s.is_call;
         scope = s.parent.as_deref();
     }
     false
@@ -3447,13 +3450,16 @@ fn field_path(expr: &Expr) -> Option<(&str, Vec<&str>)> {
     }
 }
 
-/// Whether the local variable `name` in `env` only borrows what it holds.
+/// Whether the code in `env` is only lent what its local variable `name` holds, if that is a
+/// resource: what a function uses of the code around it, it always is.
 fn is_lent(name: &str, env: &Option<Env>) -> bool {
     let mut scope = env.as_deref();
+    let mut is_around = false;
     while let Some(s) = scope {
         if s.vars.borrow().iter().any(|(n, _)| &**n == name) {
-            return s.lent.borrow().iter().any(|n| &**n == name);
+            return is_around || s.lent.borrow().iter().any(|n| &**n == name);
         }
+        is_around |= s.is_call;
         scope = s.parent.as_deref();
     }
     false

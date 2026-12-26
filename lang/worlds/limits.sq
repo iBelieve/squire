@@ -198,6 +198,13 @@ fn left() {
         await ticket.number(after: u32(9))
     }))
     await Waiter.rest(u32(10))
+    // As much if that is of the code around the work, which goes on.
+    let ticket = Ticket(u32(8))
+    print(await within(5, fn() { await ticket.number(after: u32(9)) }))
+    print("number {await ticket.number(after: u32(1))}")
+    drop(ticket)
+    print("nobody has it")
+    await Waiter.rest(u32(10))
     print("left ends")
 }
 
