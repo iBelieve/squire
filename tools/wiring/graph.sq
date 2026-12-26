@@ -1,0 +1,95 @@
+// The composition graph, and how it is written as a data file.
+// system/init/graph.sq says what each part means.
+
+/// The first lines of the file.
+const HEADER = embed_text("header.txt")
+
+/// An instance the graph starts.
+pub record Setup {
+    name: Str
+    /// Its component's path.
+    component: Str
+    restart: Bool
+    keep_compiled: Bool
+    links: List<Link>
+    run: Option<Run>
+}
+
+/// What an import is linked to.
+pub record Link { name: Str, from: From }
+
+pub enum From { Kernel, Device(Str), Instance(Str), Every(List<Str>), Nothing }
+
+/// A call of its `run`.
+pub record Run {
+    args: List<Str> = []
+    background: Bool = false
+    /// A file in the image, or "" for none.
+    config: Str = ""
+}
+
+/// The graph as a data file.
+pub fn written(instances: List<Setup>) -> Str {
+    HEADER + instances.iter().map(fn(i) { i.lines().join("\n") + "\n" }).to_list().join("")
+}
+
+fn Setup.lines(self) -> List<Str> {
+    var lines = ["", "instance {item(self.name)} {{", "    component: {quoted(self.component)}"]
+    if self.restart { lines.push("    restart: true") }
+    if self.keep_compiled { lines.push("    keep_compiled: true") }
+    for link in self.links { lines.push("    link {item(link.name)} {{ from: {link.from.text()} }}") }
+    if let Some(run) = self.run {
+        let how = run.lines()
+        if how.len() == 1 {
+            lines.push("    run {{ {how[0]} }}")
+        } else {
+            lines.push("    run {{")
+            for line in how { lines.push("        {line}") }
+            lines.push("    }}")
+        }
+    }
+    lines.push("}}")
+    lines
+}
+
+fn From.text(self) -> Str {
+    match self {
+        .Kernel => ".Kernel",
+        .Device(name) => ".Device({quoted(name)})",
+        .Instance(name) => ".Instance({quoted(name)})",
+        .Every(names) => ".Every([{names.iter().map(quoted).to_list().join(", ")}])",
+        .Nothing => ".Nothing",
+    }
+}
+
+fn Run.lines(self) -> List<Str> {
+    var lines = self.args.iter().map(fn(arg) { "arg {item(arg)}" }).to_list()
+    if self.background { lines.push("background: true") }
+    if self.config != "" { lines.push("config: {quoted(self.config)}") }
+    lines
+}
+
+/// `text` as a value in a data file.
+fn quoted(text: Str) -> Str {
+    let out = StrBuilder.new()
+    out.push("\"")
+    for c in text.chars() {
+        match c {
+            '"' | '\\' => out.push("\\{c}"),
+            '{' | '}' => out.push("{c}{c}"),
+            '\n' => out.push("\\n"),
+            _ => out.push_char(c),
+        }
+    }
+    out.push("\"")
+    out.to_str()
+}
+
+/// `name` as what follows an item's word, which needs quotes only if it is not
+/// one word of letters, digits and `_`.
+fn item(name: Str) -> Str {
+    let starts = name.chars().first().unwrap_or('_').is_ascii_alphabetic()
+    // The words for a Bool are none.
+    let is_word = starts && name != "true" && name != "false"
+    if is_word && name.chars().all(fn(c) { c.is_ascii_alphanumeric() || c == '_' }) { name } else { quoted(name) }
+}

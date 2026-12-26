@@ -1,0 +1,21 @@
+// Tests of names.sq.
+test "interfaces go by their Squire names" {
+    let cache = "squire:storage/compile-cache@0.1.0"
+    for name in ["CompileCache", "squire:storage/CompileCache", "squire:storage/CompileCache@0.1.0"] {
+        assert(is_named(full: cache, written: name), name)
+    }
+    for name in ["compile-cache", "CompileCache@0.2.0", "squire:net/CompileCache", cache, ""] {
+        assert(!is_named(full: cache, written: name), name)
+    }
+}
+
+test "an interface has versions" {
+    assert(is_version_of(full: "squire:net/egress@0.2.0", unversioned: "squire:net/egress"), "one version")
+    assert(!is_version_of(full: "squire:net/egress-log@0.2.0", unversioned: "squire:net/egress"), "another name")
+}
+
+test "devices have the kernel's names" {
+    assert_eq(device_name("dt:arm,pl011"), Some("uart"))
+    assert_eq(device_name("virtio:net"), Some("virtio-net"))
+    assert_eq(device_name("pci:8086,100e"), None)
+}

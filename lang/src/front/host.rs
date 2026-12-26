@@ -1,12 +1,12 @@
-//! The lexer and the parser in this process, run by Wasmtime.
+//! The part of the compiler written in Squire in this process, run by
+//! Wasmtime.
 //!
-//! The seed (`lang/parser/seed.wasm`) is them as an earlier compiler compiled
-//! them. If their source has changed since, the seed's only use is to read
-//! it: the compiler, with it, compiles the lexer and the parser that
-//! everything else then goes through. So a change to them needs no new seed,
-//! unless their own source uses something the seed cannot read, or how they
-//! write what they give (`lang/parser/wire.sq`) changes. `tools/seed.sh`
-//! makes one.
+//! The seed (`lang/parser/seed.wasm`) is that part as an earlier compiler
+//! compiled it. If its source has changed since, the seed's only use is to
+//! compile it: everything else then goes through what that gives. So a change
+//! to that part needs no new seed, unless its own source uses something the
+//! seed cannot read, or how it writes what it gives (`lang/parser/wire.sq`)
+//! changes. `tools/seed.sh` makes one.
 
 use super::{Encoded, Problem, Purity, Refusal, Sources, World};
 use crate::compile::Profile;
@@ -45,6 +45,7 @@ const FILES: &[(&str, &str)] = &[
     ("as_code.sq", include_str!("../../parser/as_code.sq")),
     ("auto_traits.sq", include_str!("../../parser/auto_traits.sq")),
     ("blocks.sq", include_str!("../../parser/blocks.sq")),
+    ("borrowing.sq", include_str!("../../parser/borrowing.sq")),
     ("boxes.sq", include_str!("../../parser/boxes.sq")),
     ("builder.sq", include_str!("../../parser/builder.sq")),
     ("builtin_code.sq", include_str!("../../parser/builtin_code.sq")),
@@ -276,7 +277,7 @@ fn seed() -> &'static Component {
     LOADED.get_or_init(|| load(SEED))
 }
 
-/// The lexer and the parser to use: the seed if it was made from their source
+/// The part written in Squire to use: the seed if it was made from the source
 /// as it is, or else that compiled now.
 fn current() -> &'static Component {
     static LOADED: OnceLock<Component> = OnceLock::new();

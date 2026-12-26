@@ -112,7 +112,7 @@ pub fn Kept.module(self, checker: Checker, known: Given) -> Result<Bytes, Str> {
     let parts = self.parts()
     mark(parts, proofs, is_right: true)
     let kept = Set.from(proofs.kept.iter())
-    let defs = Defs.new(parts.iter().map(fn(part) { part.code }).to_list())
+    let defs = Defs.new(checker, parts.iter().map(fn(part) { part.code }).to_list())
     for part in parts {
         for name in part.keepers {
             if !kept.contains(name) {

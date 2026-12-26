@@ -15,7 +15,6 @@ members = [
     "crates/ssh-tests",
     "crates/store",
     "components/compiler",
-    "components/wasi-adapter",
     "lang",
     "lang/packages/rust/crate",
     "web/printer",

@@ -40,7 +40,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 ## The store (`system/store`)
 
 - Read and write a part of a file. It is all or nothing now, so changing one byte of a large file saves all of it again. `sftp` needs it too, to read a file over 1 MiB out of order or change a part of it.
-- Save the contents of large files without the journal. They go to the disk twice now, but nothing uses them before the last step, so only that has to be in it.
 - Run components larger than 4 MiB from the disk. The kernel's compiler has memory for about that much code, and the shell reads them whole, because the launcher takes a component as Bytes.
 - Erase files in the trash early when the disk is full. Until their 30 days are over, deleting files does not free any space, unless not even a block is left.
 - Keep files in the trash when the clock is wrong for a while. If it was behind when a file was deleted, or is ahead later, the file looks older than 30 days and is erased.
@@ -183,6 +182,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Hold the prelude and the reader of data files (`lang/src/sqd.sq`) to the limits on CRAP scores and repeats, as `squire test` and `squire check` hold other code. Rust's tests cover them, and they do not measure which ways they go.
 - Give a program's code outside functions a CRAP score. Tests do not run it, so nothing says that it is risky.
 - Add `example` lines, and count one as the test that an export needs.
+- Let a test say that it should fail, and with which message. An export that only ends the program, like `exit` in `components/wasi.sq`, cannot be tested now, so it needs no test.
 - See that a function is pure when a closure of its changes only what the function made and passes to it, as in `xs.iter().reduce(StrBuilder(), fn(b, x) { b.push(x); b })`. It counts as not pure now.
 - See what a function in a global `let` does. A call of one counts as not pure now, whatever it does.
 - Let `drop` count only where it can run. A function that makes a resource and gives it back counts as running its `drop`. `fn wrap<T>(own x: T) -> Option<T> { Some(x) }` counts as pure only if its arguments are, for the same reason.
@@ -196,7 +196,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let the interpreter pass Streams between components. Only compiled ones can.
 - Let a Stream between components hold any type, not only bytes, and end with any error, not only a Str or none. Records and resources need a patch to Wasmtime.
 - Drop what a global held as soon as it gets a new value. Now a resource waits for the call that replaced it to end, so a call that never ends keeps them all. A field's old value drops at once. The REPL has to keep it until its input is done, to put it back if that fails.
-- Wait with giving a resource away to another component until nothing uses it. When one task passes on a handle that another uses in a call, the component model ends the program.
+- Wait with giving a resource away to another component until nothing uses it. When one task passes on a handle that another uses in a call, or that a call still uses which `within` or `first_of` stopped waiting for, the component model ends the program.
 - Notice code that takes a second lock in a function it was passed as a value or gets from a field. The checker follows only calls it knows by name. Two tasks that do this can wait for each other forever.
 - Refuse a condition of `until` that changes something. Other tasks that wait do not hear of the change.
 - Wake only the tasks whose condition may have changed. Now each task in `until` or waiting for a `Lock` looks again after each turn of another task.
@@ -243,5 +243,4 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## CI
 
-- Record in `lang/parser/seed.txt` which Rust made the seed, and make it with that one again. The check of the seed (`tools/seed.sh --verify`) fails after each new Rust until there is a new seed.
 - Make the boot tests in QEMU faster: they are the slowest jobs, with the unit tests.

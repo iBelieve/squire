@@ -13,10 +13,6 @@ use @/types/{Scheme, Ty}
 use @/written/{Sort, generics_of, names_iter}
 use @/auto_traits/Generics
 
-/// The prelude's classes that are values, like a list: one that can change has one
-/// name at a time, and one held by `let` never changes.
-pub let COLLECTIONS = ["Map", "Set"]
-
 /// The prelude's resource that a function which yields can make, and a `for await`
 /// loop reads.
 pub let STREAM = "Stream"
@@ -160,7 +156,10 @@ fn Checker.define_with(self, def: Function, sort: Sort) -> Result<Nil, Str> {
     self.define(name, ty, .Fn)?
     match self.local(name) {
         Some((_, local)) => { local.slots = Some(slots) }
-        None => if let Some(global) = self.known.globals.get(name) { global.slots = Some(slots) },
+        None => if let Some(global) = self.known.globals.get(name) {
+            global.slots = Some(slots)
+            global.runs_work = self.runs_work(name)
+        },
     }
     Ok(nil)
 }
