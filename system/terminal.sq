@@ -58,6 +58,7 @@ fn run_commands() -> Result<Nil, Str> {
         if doing == .Over {
             shell = Some(await Shells.open(true)?)
             answers = 0
+            doing = .Waiting
             // It greets, also without keys.
             await pass_on(replace(unread, bytes(0)))
         } else {
@@ -114,7 +115,8 @@ fn show(shown: Shown) {
     // The one before never comes, as the shell failed.
     if answers != shown.number { return nil }
     answers += 1
-    doing = shown.doing
+    // One that failed since stays over.
+    if doing != .Over { doing = shown.doing }
     unread = bytes(shown.unread)
     write(shown.text)
 }

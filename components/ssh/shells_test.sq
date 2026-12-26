@@ -6,7 +6,8 @@ use @/wire/{Fields, bool, number, text}
 
 /// Shells whose commands are `run` and `forever`, which take a while, `slow`, which
 /// is `forever` but cannot be stopped before it has started, `bad`, which fails,
-/// `trap`, which ends the shell, `late`, whose answer takes long to come, and `exit`. All others show themselves.
+/// `trap`, which ends the shell, `late`, whose answer takes long to come, and
+/// `exit`. All others show themselves. The key `!` is a trap too.
 fake Shells {
     var opened = 0
     /// Whether `late` has answered.
@@ -43,6 +44,7 @@ fake Shells {
 
     fn Shell.typed(self, bytes: Bytes) -> Result<Shown, Str> {
         let keys = bytes.utf8().ok_or("not text")?
+        if keys == "!" { return Err("it trapped") }
         if keys == "\u{3}" {
             self.entered = None
             self.is_stopping = self.left > 0
@@ -240,6 +242,16 @@ test "a terminal shows answers in the order the shell gave them" {
     type_in(client, "ab")?
     assert_eq(await seen(client, last: "ab")?, "late\r<late>\nab")
     client.say(CLOSE, number(0))?
+    await task.result()
+}
+
+test "a late answer does not bring back a shell that trapped" {
+    let client = asked(name: "shell", more: bytes(0), on_terminal: true)?
+    let task = begin(client)
+    type_in(client, "late\r")?
+    while !is_late { await yield_now() }
+    type_in(client, "!")?
+    assert_eq(await seen(client, last: "status 1")?, "late\r<late>\nthe shell failed: it trapped\r\nstatus 1")
     await task.result()
 }
 
