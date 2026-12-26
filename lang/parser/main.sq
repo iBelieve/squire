@@ -1,4 +1,4 @@
-// The front of the Squire compiler, written in Squire: the lexer (lexer.sq),
+// The part of the compiler that is written in Squire: the lexer (lexer.sq),
 // the parser (parser.sq), packages (package.sq) and the checker (checking.sq); the
 // code generator (compiling.sq); and what the tools show of a program and of what is
 // wrong with it (own_code.sq, api.sq, codes.sq, fix.sq).

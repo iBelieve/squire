@@ -13,8 +13,8 @@ wit-bindgen = { workspace = true, features = ["macros", "realloc"], optional = t
 wasm-encoder = { workspace = true }
 
 # On a computer: WIT worlds (`src/wit.rs`), modules for browsers
-# (`src/compile/plain.rs`), and the lexer and the parser, which are a
-# component (`src/front/host.rs`).
+# (`src/compile/plain.rs`), and the part of the compiler written in Squire,
+# which is a component (`src/front/host.rs`).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 wasm-encoder = { workspace = true, features = ["wasmparser"] }
 wasmparser = { workspace = true }
