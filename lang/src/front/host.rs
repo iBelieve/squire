@@ -234,10 +234,12 @@ fn load(wasm: &[u8]) -> Component {
     Component::new(engine(), wasm).expect("the parser is a component")
 }
 
-/// [`current`]'s native code, kept from an earlier run of this program in a
-/// file next to it: compiling the parser takes a good part of a second, which
-/// each command and each test would take. The file starts with which build of
-/// the program wrote it, and counts only if it is the program's owner's, who alone can write it.
+/// [`current`]'s native code, kept from an earlier run in a file next to this
+/// program, or in the folder that `SQUIRE_KEPT` names, which programs share
+/// (cargo sets it: .cargo/config.toml). Compiling the parser takes most of a
+/// minute in a debug build, which each command and each test would take. The
+/// file starts with what the compiler that wrote it was built from, and counts
+/// only if it is the program's owner's, who alone can write it.
 mod kept {
     use super::*;
     use std::fs::{self, File};
@@ -245,30 +247,47 @@ mod kept {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::PathBuf;
 
+    /// What the file starts with if a compiler like this one wrote it.
+    const BUILT_FROM: &str = concat!(env!("LANG_BUILT_FROM"), "\n");
+
+    /// What follows that if the parser does not compile, before the error.
+    const FAILED: &[u8] = b"error: ";
+
     struct Place {
         file: PathBuf,
-        /// What the file starts with if this build wrote it.
-        build: String,
         owner: u32,
     }
 
     fn place() -> Option<Place> {
         let program = std::env::current_exe().ok()?;
-        let built = fs::metadata(&program).ok()?;
-        Some(Place {
-            file: program.with_extension("parser"),
-            build: format!(
-                "{}.{:09} {} {}\n",
-                built.mtime(),
-                built.mtime_nsec(),
-                built.len(),
-                fingerprint()
-            ),
-            owner: built.uid(),
-        })
+        let owner = fs::metadata(&program).ok()?.uid();
+        let file = match std::env::var_os("SQUIRE_KEPT") {
+            Some(folder) => {
+                fs::create_dir_all(&folder).ok()?;
+                PathBuf::from(folder).join("compiler.parser")
+            }
+            None => program.with_extension("parser"),
+        };
+        Some(Place { file, owner })
     }
 
-    pub fn load() -> Option<Component> {
+    /// Wait until no other program makes the file, and have them wait until
+    /// what this gives is dropped.
+    pub fn alone() -> Option<File> {
+        let lock = place()?.file.with_extension("parser-lock");
+        let file = File::options()
+            .append(true)
+            .create(true)
+            .open(&lock)
+            // Another user's can still be locked.
+            .or_else(|_| File::open(&lock))
+            .ok()?;
+        file.lock().ok()?;
+        Some(file)
+    }
+
+    /// What is kept, if anything: the parser, or why it does not compile.
+    pub fn load() -> Option<Result<Component, String>> {
         let place = place()?;
         let mut file = File::open(place.file).ok()?;
         let found = file.metadata().ok()?;
@@ -277,15 +296,23 @@ mod kept {
         }
         let mut kept = Vec::new();
         file.read_to_end(&mut kept).ok()?;
-        let code = kept.strip_prefix(place.build.as_bytes())?;
-        // SAFETY: this build of the program wrote it, and only who can write
-        // the program can have changed it since.
-        unsafe { Component::deserialize(engine(), code) }.ok()
+        let code = kept.strip_prefix(BUILT_FROM.as_bytes())?;
+        if let Some(error) = code.strip_prefix(FAILED) {
+            return Some(Err(String::from_utf8_lossy(error).into_owned()));
+        }
+        // SAFETY: a compiler built from the same source wrote it, and only who
+        // can write the program can have changed it since.
+        unsafe { Component::deserialize(engine(), code) }.ok().map(Ok)
     }
 
-    /// Keep `parser`, if there is somewhere to.
-    pub fn save(parser: &Component) {
-        let (Some(Place { file, build, .. }), Ok(code)) = (place(), parser.serialize()) else {
+    /// Keep the parser `made`, or why it does not compile, if there is
+    /// somewhere to.
+    pub fn save(made: &Result<Component, String>) {
+        let code = match made {
+            Ok(parser) => parser.serialize().ok(),
+            Err(error) => Some([FAILED, error.as_bytes()].concat()),
+        };
+        let (Some(Place { file, owner }), Some(code)) = (place(), code) else {
             return;
         };
         // Whole or not at all, whoever else writes it now.
@@ -295,7 +322,11 @@ mod kept {
             .create_new(true)
             .mode(0o644)
             .open(&new)
-            .and_then(|mut out| out.write_all(&[build.as_bytes(), &code].concat()))
+            .and_then(|mut out| {
+                out.write_all(&[BUILT_FROM.as_bytes(), &code].concat())?;
+                // Some tests run as root, and keep it for the others.
+                std::os::unix::fs::fchown(&out, Some(owner), None)
+            })
             .and_then(|()| fs::rename(&new, file));
         if written.is_err() {
             let _ = fs::remove_file(new);
@@ -313,25 +344,24 @@ fn seed() -> &'static Component {
 fn current() -> &'static Component {
     static LOADED: OnceLock<Component> = OnceLock::new();
     LOADED.get_or_init(|| {
-        if let Some(kept) = kept::load() {
-            return kept;
-        }
-        let made = match MADE_FROM.contains(&fingerprint()) {
-            true => Ok(seed().clone()),
-            false => component().map(|wasm| load(&wasm)),
-        };
-        match made {
-            Ok(parser) => {
-                kept::save(&parser);
-                parser
-            }
-            // Whoever changed them finds out from `squire check` or the tests,
-            // which this lets run.
-            Err(e) => {
-                eprintln!("lang/parser does not compile, so its seed is used: {e}");
-                seed().clone()
-            }
-        }
+        let made = kept::load().unwrap_or_else(|| {
+            // Tests start many programs at once: one makes it, the rest wait.
+            let _alone = kept::alone();
+            kept::load().unwrap_or_else(|| {
+                let made = match MADE_FROM.contains(&fingerprint()) {
+                    true => Ok(seed().clone()),
+                    false => component().map(|wasm| load(&wasm)),
+                };
+                kept::save(&made);
+                made
+            })
+        });
+        // Whoever changed them finds out from `squire check` or the tests,
+        // which this lets run.
+        made.unwrap_or_else(|e| {
+            eprintln!("lang/parser does not compile, so its seed is used: {e}");
+            seed().clone()
+        })
     })
 }
 

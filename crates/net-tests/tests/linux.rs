@@ -65,6 +65,10 @@ fn on_a_cable_of(mtu: i32, name: &str, faults: Faults, work: impl AsyncFnOnce(&G
         if let Ok(seed) = std::env::var("SQUIRE_TEST_SEED") {
             command.arg(format!("SQUIRE_TEST_SEED={seed}"));
         }
+        // Where the compiler keeps what it compiled of itself.
+        if let Ok(kept) = std::env::var("SQUIRE_KEPT") {
+            command.arg(format!("SQUIRE_KEPT={kept}"));
+        }
         command.args([&format!("{IS_ROOT}=1"), "unshare", "--net"]);
         command
     };

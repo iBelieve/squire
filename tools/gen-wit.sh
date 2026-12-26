@@ -8,8 +8,9 @@
 # (squire-mkimage's generated_wit_is_up_to_date), and this script writes
 # it again.
 #
-#   tools/gen-wit.sh
+#   tools/gen-wit.sh            Write it.
+#   tools/gen-wit.sh --check    Fail if it is out of date instead.
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
-cargo run --quiet --release -p squire-mkimage -- wit wit components apps drivers lang/parser system tools/wiring
+cargo run --quiet --release -p squire-mkimage -- wit "$@" wit components apps drivers lang/parser system tools/wiring

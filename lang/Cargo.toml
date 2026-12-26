@@ -26,6 +26,7 @@ sha2 = { version = "0.11.3", default-features = false }
 wasmtime = { workspace = true, features = ["cranelift", "parallel-compilation", "runtime", "gc", "gc-copying", "std", "component-model"] }
 
 [build-dependencies]
+sha2 = { version = "0.11.3", default-features = false }
 wasm-encoder = { workspace = true, features = ["wasmparser"] }
 wasmparser = { workspace = true }
 wat = { workspace = true }
