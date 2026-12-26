@@ -1056,11 +1056,13 @@ let SECRETS = [
     r"print(words(secret(1), secret(2)), ints(secret(1), secret(2)), secret(300).low_u16().reveal(), secret(300).low_u32().reveal(), some.less_than(3).reveal())",
 ]
 
-test "secrets have code, marked or not" {
-    assert_eq(compiled(session(), SECRETS, .Program), "compiled")
-    let known = known_types()
+/// What compiling a test of secrets says, with the uses of secrets `marked` or not.
+fn secrets_tested(marked: Bool) -> Str {
     let file = SECRETS + [r#"test "only" { assert(secret(key.reveal()).len() == 3, "the same") }"#]
-    for marked in [false, true] {
-        assert_eq(compiled(session(), file, .Tests { places: [u32(file.len() - 1)], known, imports: [], marked }), "compiled")
-    }
+    compiled(session(), file, .Tests { places: [u32(file.len() - 1)], known: known_types(), imports: [], marked })
 }
+
+// Each is a test of its own, as a test may take only so many steps.
+test "secrets have code" { assert_eq(compiled(session(), SECRETS, .Program), "compiled") }
+test "tests of secrets have code" { assert_eq(secrets_tested(marked: false), "compiled") }
+test "tests of secrets have code that is marked" { assert_eq(secrets_tested(marked: true), "compiled") }
