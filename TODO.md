@@ -5,7 +5,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 ## ext4 in Squire (`lib/ext4`)
 
 - Write to disks whose block groups have checksums, but nothing else (`uninit_bg`), which older versions of `mke2fs` made. They can only be read.
-- Use a copy of the superblock when the first one is damaged, as `e2fsck` does. Such a disk cannot be opened now.
 - Finish the fast commits that Linux left in the journal. Such a disk needs `e2fsck` before Squire can write to it.
 - Change files that ext2 or ext3 made, which have no extents. If Linux was removing one when the power failed, the disk needs `e2fsck` before Squire can write to it.
 - Give the journal that Squire writes checksums, so that damage to it is noticed after a crash. They would be of all that is written, file contents too, and CRC-32C takes about 25 ms for 1 MiB.
@@ -106,6 +105,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a `where` or `invariant` say something of each item of a list, such as how long the rows of a matrix are, and the prover count on it. The index in `rows[i][k]` is checked each time now.
 - Let a mark on a function or a loop say that nothing in it is checked as it runs, and make it an error if the prover cannot show that.
 - Let the prover follow more: Floats, what is in a list or a `Map` (that all blocks kept are of one size, that a file's pieces are in order), and conditions with a loop in them. Most contracts that ext4, FAT and the store still check are of these kinds.
+- Fix a crash of the prover (`walk.rs`, "index out of bounds"): a function that has `let _ = await within(5, fn() { await yield_now() })` and then `if n < 9 { let _ = turn() }`, where `turn` gives a `Result<Nil, Str>`, cannot be compiled. `rest` in `components/netstack/main.sq` is a function of its own to avoid that.
 - Make the prover faster still for large programs: the store takes 4.7 seconds to check, most of it in proofs that it gives up on.
 - Show in `squire api` which contracts are proved and which are checked as the program runs.
 - Use raw strings (`r"\d{4}"`) in the tests of `lang/parser`, once the seed is made from a parser that knows them. They hold code in ordinary strings now, with each `"`, `{` and `}` escaped.
@@ -181,6 +181,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Hold the prelude and the reader of data files (`lang/src/sqd.sq`) to the limits on CRAP scores and repeats, as `squire test` and `squire check` hold other code. Rust's tests cover them, and they do not measure which ways they go.
 - Give a program's code outside functions a CRAP score. Tests do not run it, so nothing says that it is risky.
 - Add `example` lines, and count one as the test that an export needs.
+- Let a test say that it should fail, and with which message. An export that only ends the program, like `exit` in `components/wasi.sq`, cannot be tested now, so it needs no test.
 - See that a function is pure when a closure of its changes only what the function made and passes to it, as in `xs.iter().reduce(StrBuilder(), fn(b, x) { b.push(x); b })`. It counts as not pure now.
 - See what a function in a global `let` does. A call of one counts as not pure now, whatever it does.
 - Let `drop` count only where it can run. A function that makes a resource and gives it back counts as running its `drop`. `fn wrap<T>(own x: T) -> Option<T> { Some(x) }` counts as pure only if its arguments are, for the same reason.
@@ -226,8 +227,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## The network stack (`components/netstack`)
 
-- Run between calls. The stack only works while a call waits, so what got lost is sent again, and a peer or a ping answered, only then. A program that leaves a connection with bytes still under way depends on someone else's call.
-- Wake a waiting call when what it waits for is there, once the language has `until`. Now each one looks again after every frame, and at least every 100 ms (`until` in main.sq).
+- Run between calls in the kernel too. The stack has tasks of its own for that, but the kernel runs a component only while a call to it is open (`crates/link/src/serve.rs`), such as the SSH server's, which waits for connections. Without one, what got lost is sent again, and a ping answered, only at the next call.
 - Speak IPv6.
 
 ## The shell and SSH

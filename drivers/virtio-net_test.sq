@@ -116,13 +116,13 @@ test "frames are received in order, but for those that are none" {
 
 test "arrival waits, unless frames were received that the caller has not seen" {
     give_buffers(2)?
-    // Two can wait at once, and neither for as long as it was asked to.
-    let _ = await at_once([fn() { await Link.arrival(seen: 0, timeout_ns: 1_000_000_000) }, fn() { await Link.arrival(seen: 0, timeout_ns: 6) }])
-    assert_eq(waits, [MAX_WAIT_NS, 6])
+    // Two can wait at once.
+    let _ = await at_once([fn() { await Link.arrival(seen: 0) }, fn() { await Link.arrival(seen: 0) }])
+    assert_eq(waits, [FOREVER, FOREVER])
     incoming = [with_header(byte: 1, size: 60)]
     let seen = Link.receive()?.so_far
-    await Link.arrival(seen: 0, timeout_ns: 7)?
+    await Link.arrival(seen: 0)?
     assert_eq(waits.len(), 2)
-    await Link.arrival(seen, timeout_ns: 7)?
+    await Link.arrival(seen)?
     assert_eq(waits.len(), 3)
 }

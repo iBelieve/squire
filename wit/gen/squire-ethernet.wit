@@ -29,10 +29,9 @@ interface link {
   /// if there are many, the next call returns the rest.
   receive: func() -> result<received, string>;
 
-  /// Wait until `receive` has a frame, up to `timeout_ns` nanoseconds (at
-  /// most 100 ms). `seen` is the `so_far` of the last call of `receive` that
+  /// Wait until `receive` has a frame, however long that takes. `seen` is the `so_far` of the last call of `receive` that
   /// the caller knows of: if there was one after it, this returns at once.
   /// The driver takes other calls meanwhile, more of these too, and a frame
   /// ends them all.
-  arrival: async func(seen: u64, timeout-ns: u64) -> result<_, string>;
+  arrival: async func(seen: u64) -> result<_, string>;
 }
