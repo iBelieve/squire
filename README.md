@@ -22,7 +22,7 @@ Components run as native code. What boot needs is compiled when the image is bui
 
 - **Kernel:** boots on aarch64, on QEMU's `virt` machine and the Raspberry Pi 4 (so far tested in emulation, and showing only its log), runs components on [Wasmtime](https://wasmtime.dev), preempts the ones that never wait, and restarts those that crash if the graph says so.
 - **Drivers:** the serial port, disk, network card and entropy device each have a driver written in Squire. Drivers are untrusted: the kernel owns the DMA memory and queues, and a driver never sees a physical address.
-- **Storage:** an ext4 disk with versioned files, a journal, and separate zones for the system, the user and each app.
+- **Storage:** an ext4 disk with versioned files, a journal, and separate zones for the system, the user and each app. FAT volumes, on any disk, are listed beside those, in the shell and over SFTP.
 - **Network:** TCP/IP, and a single way out that speaks only TLS, to hosts the configuration allows. Apps use an HTTP service on top of it.
 - **Shell:** a text console for browsing files, fetching web pages, starting and stopping programs, and powering the machine off.
 - **The Squire language:** statically typed, with familiar syntax, compiled to WebAssembly GC. It has a REPL, packages, unit tests and a strict checker, and most new components are written in it.

@@ -19,7 +19,7 @@ use @/place/Place
 use @/power/{reboot, shutdown}
 use @/repl/Conversation
 use @/services/{fetch, random, todo_list}
-use @/volumes/volumes
+use @/places/places
 use terminal/{Editor, words}
 
 // The most bytes typed ahead that it keeps while a command runs.
@@ -33,7 +33,7 @@ const CR = u8(0x0d)
 // have restarted.
 const STORAGE_COMMANDS = [
     "ls", "cd", "cat", "write", "cp", "mkdir", "rm", "mv", "deleted", "restore", "versions", "revert", "run", "spawn",
-    "zone", "volumes", "squire",
+    "zone", "places", "squire",
 ]
 
 const HELP = [
@@ -53,8 +53,8 @@ const HELP = [
     "  ls [PATH]         what is in a folder, and when it changed (UTC)",
     "  cd [PATH | ..]    go into a folder, back out of one, or to the zone's top",
     "  zone user|system|app NAME   go to a zone",
-    "  volumes           other file systems on the disks; cd fat1.2: goes to one, and",
-    "                    cp note.txt fat1.2:docs/ copies to it (user: is your zone)",
+    "  places            the zones, and other file systems on the disks: cd fat1.2: goes to one,",
+    "                    and cp note.txt fat1.2:docs/ copies to it",
     "  cat FILE          print a file",
     "  write FILE TEXT   save TEXT as FILE's newest version",
     "  cp FILE COPY      save FILE's newest version as COPY's, or copy a folder",
@@ -423,7 +423,7 @@ fn Shell.storage_lines(self, verb: Str, args: List<Str>) -> Result<List<Str>, St
         "ls" => ls(self.place, args),
         "cd" => nothing(self.place.cd(args)),
         "zone" => nothing(self.place.go_to_zone(args)),
-        "volumes" => volumes(args),
+        "places" => places(args),
         "cat" => await cat(self.place, args),
         "write" => write_file(self.place, args),
         "cp" => await cp(self.place, args),

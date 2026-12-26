@@ -1,21 +1,20 @@
-// The files in the store, through its zones.
-use squire:storage/Zones
+// The files, wherever they are: each place there is, a zone or a volume, is a
+// folder at the top.
+use squire:storage/Places
 use @/item/Item
 use @/messages/{Failure, failure, no_file}
-use @/path/{Path, ZONES}
+use @/path/Path
 
-/// The folder at `path`, which has to be in a zone or one.
-fn folder(path: Path) -> Result<Folder, Str> {
-    let zone = match path.names.first() {
-        Some("system") => Zones.system()?,
-        Some("user") => Zones.user()?,
-        _ => return Err("this is in no zone"),
-    }
-    if path.names.len() == 1 { Ok(zone) } else { zone.open_folder(in_zone(path)) }
+/// The folder at `path`, which has to be a place or in one.
+fn folder(path: Path) -> Result<Folder, Str>
+    requires path.names.len() > 0
+{
+    let place = Places.open(path.names[0])?
+    if path.names.len() == 1 { Ok(place) } else { place.open_folder(in_place(path)) }
 }
 
-/// The path from its zone on.
-fn in_zone(path: Path) -> Str
+/// The path from its place on.
+fn in_place(path: Path) -> Str
     requires path.names.len() > 0
 {
     path.names[1..path.names.len()].join("/")
@@ -28,7 +27,9 @@ pub fn stored(path: Path) -> Result<Item, Failure> {
     }
     let parent = path.folder()
     if parent.names.len() == 0 {
-        return if ZONES.contains(path.name()) { Ok(Item.top(path.name())) } else { no_file() }
+        let Err(why) = Places.open(path.name()) else { return Ok(Item.top(path.name())) }
+        let is_listed = Places.list().map_err(failure)?.iter().any(fn(place) { place.id == path.name() })
+        return if is_listed { Err(failure(why)) } else { no_file() }
     }
     // The parents first: the store's errors do not say what is missing.
     if !stored(parent)?.is_folder() {
@@ -45,7 +46,7 @@ pub fn stored(path: Path) -> Result<Item, Failure> {
 /// What is in the folder at `path`.
 pub fn items(path: Path) -> Result<List<Item>, Failure> {
     if path.names.len() == 0 {
-        return Ok(ZONES.iter().map(fn(zone) { Item.top(zone) }).to_list())
+        return Ok(Places.list().map_err(failure)?.iter().map(fn(place) { Item.top(place.id) }).to_list())
     }
     let entries = folder(path).map_err(failure)?.entries().map_err(failure)?
     Ok(entries.iter().map(fn(entry) {
@@ -77,8 +78,8 @@ pub fn remove(path: Path) -> Result<Nil, Failure> {
 
 pub fn rename(from: Path, to: Path) -> Result<Nil, Failure> {
     if from.names[0] != to.names[0] {
-        return Err(failure("a file cannot move to another zone"))
+        return Err(failure("a file cannot move to another place, only be copied there"))
     }
-    let zone = Path { names: from.names[0..1], is_folder: true }
-    folder(zone).map_err(failure)?.rename(old_path: in_zone(from), new_path: in_zone(to)).map_err(failure)
+    let place = Path { names: from.names[0..1], is_folder: true }
+    folder(place).map_err(failure)?.rename(old_path: in_place(from), new_path: in_place(to)).map_err(failure)
 }

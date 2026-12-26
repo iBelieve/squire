@@ -9,7 +9,7 @@ pub record Item {
     modified: Option<Int>,
 }
 
-/// `/` or a zone: the store has no dates for them.
+/// `/` or a place there: nothing has dates for them.
 pub fn Item.top(name: Str) -> Item {
     Item { name: name, size: None, modified: None }
 }

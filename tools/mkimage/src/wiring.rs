@@ -921,6 +921,10 @@ impl<'a> Linker<'a> {
                 }
             }
         }
+        // One that only hands on what it has from others brings those along.
+        let makers = self.makers(&with, interface);
+        takes_every |= makers != with;
+        with = makers;
         let export = |p: &Place| self.component(*p).exports.iter().any(|e| e == interface);
         if with.iter().all(export) {
             if takes_every && (!with.is_empty() || self.each(place, interface).len() != 1) {
@@ -1012,6 +1016,33 @@ impl<'a> Linker<'a> {
         let providers = self.providers(|i| i == interface);
         let providers = providers.into_iter().map(|(_, provider)| provider);
         providers.filter(|&provider| provider != place).collect()
+    }
+
+    /// The components that make the resources of `interface` that `each` of
+    /// these gives out: themselves, or if they only have them from others, those.
+    fn makers(&self, each: &[Place], interface: &str) -> Vec<Place> {
+        let mut found = each.to_vec();
+        let mut makers = Vec::new();
+        let mut next = 0;
+        while let Some(&place) = found.get(next) {
+            next += 1;
+            let component = self.component(place);
+            let exports = component.exports.iter().any(|e| e == interface);
+            match component.imports.iter().find(|i| i.interface == interface) {
+                Some(import) if !exports => {
+                    for other in &import.types_of {
+                        let other = other.strip_prefix(EVERY).unwrap_or(other);
+                        for provider in self.each(place, other) {
+                            if !found.contains(&provider) {
+                                found.push(provider);
+                            }
+                        }
+                    }
+                }
+                _ => makers.push(place),
+            }
+        }
+        makers
     }
 
     /// The instances of `each` of these providers of `interface`, by name, for
@@ -1461,6 +1492,47 @@ instance shell {
         assert_eq!(
             files_link(&services, "start shell"),
             "link files { from: .Instance(\"store\") }"
+        );
+    }
+
+    /// Who gets files from a component that opens those of others is linked to
+    /// the others for what is done with them.
+    #[test]
+    fn types_come_from_whoever_makes_them() {
+        const VOLUMES: &str = "squire:storage/volumes@0.1.0";
+        const PLACES: &str = "squire:storage/places@0.1.0";
+        let volumes = format!("every {VOLUMES}");
+        let from_both = format!("{FILES} with {ZONES} with {volumes}");
+        let storage = |places: &[&str]| {
+            service(
+                "storage",
+                "provide Places",
+                vec![
+                    component("storage/store", &[], &[ZONES, FILES]),
+                    component("storage/fat", &[], &[VOLUMES, FILES]),
+                    component("storage/files", places, &[PLACES]),
+                ],
+            )
+        };
+        let shell = || app("shell", &[PLACES, &format!("{FILES} with {PLACES}")]);
+        let links = |places: &[&str]| {
+            let graph = graph(&[storage(places), shell()], "start shell").unwrap();
+            let (_, shell) = graph.split_once("instance shell {\n").unwrap();
+            shell
+                .lines()
+                .skip(1)
+                .take(2)
+                .map(|line| line.trim().to_string())
+                .collect::<Vec<_>>()
+        };
+        let places = r#"link places { from: .Instance("files") }"#;
+        assert_eq!(
+            links(&[ZONES, &volumes, &from_both]),
+            [r#"link files { from: .Every(["store", "fat"]) }"#, places]
+        );
+        assert_eq!(
+            links(&[ZONES, &format!("{FILES} with {ZONES}")]),
+            [r#"link files { from: .Every(["store"]) }"#, places]
         );
     }
 

@@ -4,7 +4,9 @@ fake WallClock {
     fn now() -> U64 { 1_800_000_000 }
 }
 
-fn stick() -> Result<Folder, Str> { Volumes.open("fat1.2") }
+fn stick() -> Result<Folder, Str> { opened("fat1.2") }
+
+fn opened(id: Str) -> Result<Folder, Str> { Volumes.open(id)?.ok_or("there is no {id}") }
 
 fn sent(own parts: List<Str>) -> Stream<Bytes, Str> {
     for part in parts {
@@ -31,13 +33,13 @@ test "the partitions that could have FAT are listed" {
     assert(volumes[1].state is .Unreadable { .. }, "there is nothing on it")
     assert_eq(volumes[0].size, 407 * 512)
     for id in ["fat1.5", "fat1.3", "fat1", "fat3", "fat1.02", "store", ""] {
-        assert(Volumes.open(id) is Err(_), id)
+        assert(!(Volumes.open(id) is Ok(Some(_))), id)
     }
 }
 
 test "each volume has its own files" {
     drop(stick()?.create_folder("docs")?)
-    assert_eq(names(Volumes.open("fat2")?)?, [])
+    assert_eq(names(opened("fat2")?)?, [])
     assert_eq(names(stick()?)?, ["docs"])
 }
 

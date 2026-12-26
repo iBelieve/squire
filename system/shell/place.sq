@@ -5,8 +5,7 @@
 // A path can also start at the top of a volume or a zone, with its name and a
 // colon: `fat1.2:docs/note.txt`, `user:note.txt`. So a file here with a colon
 // in its name is `user:9:30.txt`.
-use @/volumes/open_top
-use squire:storage/Zones
+use squire:storage/Places
 
 record Step {
     folder: Folder,
@@ -43,11 +42,9 @@ pub fn Place.path(self) -> Option<Str> {
 pub fn Place.go_to_zone(self, args: List<Str>) -> Result<Nil, Str> {
     let app = args.len() == 2 && args[0] == "app"
     let folder = if app {
-        Zones.app(args[1])?
-    } else if args == ["user"] {
-        Zones.user()?
-    } else if args == ["system"] {
-        Zones.system()?
+        Places.app(args[1])?
+    } else if args == ["user"] || args == ["system"] {
+        Places.open(args[0])?
     } else {
         return Err("the zones are user, system, and app NAME")
     }
@@ -64,12 +61,9 @@ fn elsewhere(path: Str) -> Result<Option<(Folder, Str)>, Str> {
     if parts.len() == 1 || parts[0].contains("/") {
         return Ok(None)
     }
-    match open_top(parts[0])? {
-        Some(folder) => Ok(Some((folder, parts[1..parts.len()].join(":")))),
-        // Not a file with a colon in its name, which a stick that is not there
-        // would leave here.
-        None => Err("there is no volume {parts[0]}"),
-    }
+    // (If there is none, this is an error, not a file with a colon in its name:
+    // a stick that is not there would leave that here.)
+    Ok(Some((Places.open(parts[0])?, parts[1..parts.len()].join(":"))))
 }
 
 /// What `path` has before its first colon.
@@ -293,7 +287,7 @@ test "only the three kinds of zone are zones" {
 
 // Storage in memory: what is in each file, version by version, and the
 // folders, by path from the zone's name on.
-fake Zones {
+fake Places {
     var saved: Map<Str, List<Bytes>> = Map()
     var folders = ["Files", "System"]
     // Handles from before a restart are gone.
@@ -309,9 +303,26 @@ fake Zones {
         if is_lost { Err("no disk") } else { Ok(Folder { path: path, since: restarts }) }
     }
 
-    fn system() -> Result<Folder, Str> { Zones.zone("System") }
-    fn user() -> Result<Folder, Str> { Zones.zone("Files") }
-    fn app(name: Str) -> Result<Folder, Str> { Zones.zone(name) }
+    fn list() -> Result<List<PlaceInfo>, Str> {
+        let user = PlaceInfo { id: "user", name: "", size: None, state: .Ready }
+        Ok([
+            user,
+            PlaceInfo { id: "system", ..user },
+            PlaceInfo { id: "ext4", state: .Unreadable { why: "it stopped" }, ..user },
+            PlaceInfo { id: "fat2", name: "STICK", size: Some(1024), ..user },
+            PlaceInfo { id: "fat3", size: Some(512), state: .ReadOnly { why: "locked" }, ..user },
+        ])
+    }
+
+    fn open(id: Str) -> Result<Folder, Str> {
+        match id {
+            "user" => Places.zone("Files"),
+            "system" => Places.zone("System"),
+            "fat2" | "fat3" => Places.zone(id),
+            _ => Err("there is no place {id}"),
+        }
+    }
+    fn app(name: Str) -> Result<Folder, Str> { Places.zone(name) }
 
     fn check(since: Int) -> Result<Nil, Str> {
         if since == restarts { Ok(nil) } else { Err("the store restarted") }
@@ -323,36 +334,36 @@ fake Zones {
     }
 
     fn Folder.name(self) -> Result<Str, Str> {
-        Zones.check(self.since)?
-        Ok(Zones.last(self.path))
+        Places.check(self.since)?
+        Ok(Places.last(self.path))
     }
 
     fn Folder.entries(self) -> Result<List<Entry>, Str> {
-        Zones.check(self.since)?
+        Places.check(self.since)?
         let start = "{self.path}/"
-        let inside = folders.iter().filter(fn(path) { path == start + Zones.last(path) })
-        let files = saved.iter().filter(fn(kept) { kept.0 == start + Zones.last(kept.0) })
-        Ok(inside.map(fn(path) { Entry { name: Zones.last(path), modified: None, file: None } }).to_list() + files.map(fn(kept) {
+        let inside = folders.iter().filter(fn(path) { path == start + Places.last(path) })
+        let files = saved.iter().filter(fn(kept) { kept.0 == start + Places.last(kept.0) })
+        Ok(inside.map(fn(path) { Entry { name: Places.last(path), modified: None, file: None } }).to_list() + files.map(fn(kept) {
             let (path, versions) = kept
             let info = FileInfo { size: u64(versions[versions.len() - 1].len()), version: u32(versions.len()), unversioned: false }
-            Entry { name: Zones.last(path), modified: None, file: Some(info) }
+            Entry { name: Places.last(path), modified: None, file: Some(info) }
         }).to_list())
     }
 
     fn Folder.open_folder(self, path: Str) -> Result<Folder, Str> {
-        Zones.check(self.since)?
+        Places.check(self.since)?
         let whole = "{self.path}/{path}"
         if folders.contains(whole) { Ok(Folder { path: whole, since: self.since }) } else { Err("no folder {path}") }
     }
 
     fn Folder.create_folder(self, path: Str) -> Result<Folder, Str> {
-        Zones.check(self.since)?
+        Places.check(self.since)?
         folders.push("{self.path}/{path}")
         self.open_folder(path)
     }
 
     fn Folder.open_file(self, path: Str, create: Bool) -> Result<File, Str> {
-        Zones.check(self.since)?
+        Places.check(self.since)?
         let whole = "{self.path}/{path}"
         if !saved.contains_key(whole) {
             if !create { return Err("no file {path}") }
@@ -423,11 +434,11 @@ fake Zones {
         }
     }
 
-    fn File.name(self) -> Result<Str, Str> { Ok(Zones.last(self.path)) }
+    fn File.name(self) -> Result<Str, Str> { Ok(Places.last(self.path)) }
 
     fn File.kept(self) -> List<Bytes> { list(saved[self.path]) }
 
-    fn File.read(self) -> Result<Stream<Bytes, Str>, Str> { Ok(Zones.stream(self.read_all()?)) }
+    fn File.read(self) -> Result<Stream<Bytes, Str>, Str> { Ok(Places.stream(self.read_all()?)) }
 
     // Comes in two parts.
     fn stream(own data: Bytes) -> Stream<Bytes, Str> {

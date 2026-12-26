@@ -87,7 +87,7 @@ fn Session.serve(self, id: U32, kind: U8, fields: Fields) -> Result<Bytes, Failu
         .Remove(path) => self.remove(path, is_folder: false)?,
         .RemoveFolder(path) => self.remove(path, is_folder: true)?,
         .MakeFolder(path) => {
-            in_zone(path)?
+            in_place(path)?
             make_folder(path)?
         }
         .Rename { from, to } => self.rename(from, to)?,
@@ -95,9 +95,9 @@ fn Session.serve(self, id: U32, kind: U8, fields: Fields) -> Result<Bytes, Failu
     Ok(status(id, .Done, ""))
 }
 
-/// Fail unless `path` is in a zone, and so not one itself.
-fn in_zone(path: Path) -> Result<Nil, Failure> {
-    if path.is_in_zone() { Ok(nil) } else { failed("only what is in /user and /system can change") }
+/// Fail unless `path` is in a place, and so not one itself.
+fn in_place(path: Path) -> Result<Nil, Failure> {
+    if path.is_in_place() { Ok(nil) } else { failed("only what is in a folder of / can change, as in /user") }
 }
 
 /// Fail unless what is at `path` is a folder if it should be one, and else
@@ -192,7 +192,7 @@ fn Session.to_open(self, path: Path, flags: Flags) -> Result<Option<Item>, Failu
         Err(Failure { status: .NoFile, .. }) if flags.writes && flags.creates => {
             // Now, rather than when all of it came.
             if !self.item(path.folder())?.is_folder() { return no_file() }
-            in_zone(path)?
+            in_place(path)?
             Ok(None)
         }
         Err(failure) => Err(failure),
@@ -265,7 +265,7 @@ fn Session.change(self, path: Path, size: Option<Int>) -> Result<Nil, Failure> {
 
 fn Session.remove(self, path: Path, is_folder: Bool) -> Result<Nil, Failure> {
     self.check_kind(path, is_folder)?
-    in_zone(path)?
+    in_place(path)?
     if stored(path) is Ok(_) {
         remove(path)?
     }
@@ -275,8 +275,8 @@ fn Session.remove(self, path: Path, is_folder: Bool) -> Result<Nil, Failure> {
 
 /// Move `from` to `to`.
 fn Session.rename(self, from: Path, to: Path) -> Result<Nil, Failure> {
-    in_zone(from)?
-    in_zone(to)?
+    in_place(from)?
+    in_place(to)?
     if to.is_folder && !self.item(from)?.is_folder() {
         return no_file()
     }

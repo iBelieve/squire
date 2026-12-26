@@ -48,27 +48,31 @@ provide squire:storage/Volumes {
             let part = Slice { disk: one.disk, number: one.number }
             let (name, state) = match volume(part) {
                 Ok(found) => (found.name, match found.read_only {
-                    None => VolumeState.Ready,
-                    Some(why) => VolumeState.ReadOnly { why },
+                    None => PlaceState.Ready,
+                    Some(why) => PlaceState.ReadOnly { why },
                 }),
                 // Nothing says that a whole disk is for FAT.
                 Err(_) if one.number == 0 => { continue }
-                Err(why) => (one.name, VolumeState.Unreadable { why }),
+                Err(why) => (one.name, PlaceState.Unreadable { why }),
             }
             all.push(VolumeInfo { id: part.id(), name, size: one.sectors * 512, state })
         }
         Ok(all)
     }
 
-    fn open(id: Str) -> Result<Folder, Str> {
+    fn open(id: Str) -> Result<Option<Folder>, Str> {
+        // Most are open already, and then no disk is asked.
+        if let Some(on) = mounted.keys().find(fn(on) { on.id() == id }) {
+            return Ok(Some(Folder { place: Place { on, path: "" } }))
+        }
         for one in Partitions.list()? {
             let on = Slice { disk: one.disk, number: one.number }
             if is_for_fat(one.kind) && id == on.id() {
                 let _ = volume(on)?
-                return Ok(Folder { place: Place { on, path: "" } })
+                return Ok(Some(Folder { place: Place { on, path: "" } }))
             }
         }
-        Err("there is no volume {id}")
+        Ok(None)
     }
 }
 

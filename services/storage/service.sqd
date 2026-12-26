@@ -2,15 +2,14 @@ description: "Files, versions, labels and zones, in an ext4 file system on a dis
 
 // The store is the only component that reads and writes files on Squire's
 // partition. It gets that from disks (system/disks), which gets the whole
-// disks from the block drivers, one for each. (The interface Files needs no
-// line here: it has only the types of what Zones and Volumes give out.)
-
-// The folders everything is in: with them, a component reaches every file.
-provide Zones { restricted: true }
-
-// The file systems of other kinds on the rest of the disks: fat (system/fat)
+// disks from the block drivers, one for each. The file systems of other kinds
+// on the rest of the disks have a component for each kind: fat (system/fat)
 // serves the FAT ones.
-provide Volumes { restricted: true }
+
+// The folders everything is in, whichever component has them (system/files):
+// with them, a component reaches every file. (The interface Files needs no line
+// here: it has only the types of what this gives out.)
+provide Places { restricted: true }
 
 // The kernel keeps the code it compiles here, sealed with a key the store
 // never sees, so a reboot skips compiling what was compiled before.

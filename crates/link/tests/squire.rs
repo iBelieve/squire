@@ -5,6 +5,7 @@
 use squire_link::{Callee, Cleanups, Links};
 use squire_sched::{Clock, Handle, Scheduler};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use wasmtime::component::{Component, Instance, Linker};
@@ -157,6 +158,14 @@ interface Volumes {
     fn largest() -> Option<Entry>
     async fn wait(turns: U32) -> U32
 }
+
+interface Places {
+    fn open(id: Str, path: Str) -> Result<Folder, Str>
+    /// A folder of each file system.
+    fn open_all(path: Str) -> Result<List<Folder>, Str>
+    /// `open`, once `turns` others had a turn.
+    async fn open_later(id: Str, path: Str, turns: U32) -> Result<Folder, Str>
+}
 "#;
 
 /// A file system whose files hold its name.
@@ -236,6 +245,62 @@ provide Reader {
 }
 "#;
 
+/// Opens the folders of others.
+const OPENER: &str = r#"package test:opener@0.1.0
+
+use every test:files/Volumes as Volume
+
+fn open_in(id: Str, path: Str) -> Result<Folder, Str> {
+    for volume in Volume.providers() {
+        if volume.provider_name() == id { return volume.open(path) }
+    }
+    Err("no {id}")
+}
+
+provide test:files/Places {
+    fn open(id: Str, path: Str) -> Result<Folder, Str> { open_in(id, path) }
+    fn open_all(path: Str) -> Result<List<Folder>, Str> {
+        var all = []
+        for volume in Volume.providers() { all.push(volume.open(path)?) }
+        Ok(all)
+    }
+    fn open_later(id: Str, path: Str, turns: U32) -> Result<Folder, Str> {
+        for _ in 0..int(turns) { await yield_now() }
+        open_in(id, path)
+    }
+}
+"#;
+
+const VISITOR: &str = r#"package test:reader@0.1.0
+
+use test:files/Places
+
+fn all(own parts: Stream<Bytes, Str>) -> Result<Str, Str> {
+    var text = ""
+    for await part? in parts { text += part.utf8().ok_or("not text")? }
+    Ok(text)
+}
+
+provide Reader {
+    fn read(id: Str, path: Str) -> Result<Str, Str> {
+        let folder = Places.open(id, path)?
+        Ok("{(await all(await folder.read(path)))?} {folder.entries()[0].size}")
+    }
+    fn read_all(path: Str) -> Result<Str, Str> {
+        var texts = []
+        for folder in Places.open_all(path)? { texts.push((await all(await folder.read(path)))?) }
+        Ok(texts.join(" "))
+    }
+    fn read_later(id: Str, path: Str) -> Result<Str, Str> {
+        await all(await (await Places.open_later(id, path, u32(5)))?.read(path))
+    }
+    fn give(from: Str, to: Str) -> Result<U32, Str> {
+        let given = Places.open(id: from, path: "a")?
+        Places.open(id: to, path: "b")?.take(given)
+    }
+}
+"#;
+
 struct HostClock(Instant);
 
 impl Clock for HostClock {
@@ -278,7 +343,10 @@ impl Build {
         let (resolve, packages) = load();
         let wasm =
             lang::wit::component_in(source, resolve, &packages).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{}-{name}.wit", std::process::id()));
+        static FILES: AtomicUsize = AtomicUsize::new(0);
+        let number = FILES.fetch_add(1, Ordering::Relaxed);
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("{}-{number}-{name}.wit", std::process::id()));
         if let Some(wit) = file.wit {
             std::fs::write(&path, wit).unwrap();
             self.wit.push(path);
@@ -462,6 +530,106 @@ fn a_squire_component_uses_every_provider() {
             let given: Number = user.call("give", (0u32, 1u32)).await?;
             assert_eq!(given, Err("it was given a resource of another provider".into()));
         }
+        Ok(())
+    };
+    run(test).unwrap();
+}
+
+/// A component that opens the folders of others is out of the way once a folder
+/// is open: whoever asked has the file system's own.
+#[test]
+fn a_component_hands_on_the_resources_of_others() {
+    const FOLDERS: &str = "test:files/folders@0.1.0";
+    const VOLUMES: &str = "test:files/volumes@0.1.0";
+    let mut build = Build::new();
+    let engine = build.engine.clone();
+    build.component("files", FILES);
+    let systems = ["fat", "store"].map(|name| (name, build.component(name, &file_system(name))));
+    let opener = build.component("opener", OPENER);
+    let visitor = build.component("visitor", VISITOR);
+    let test = async move |scheduler: Handle| -> Result<()> {
+        let get: squire_link::GetLinks<Data> = |data| &mut data.links;
+        let mut each = Vec::new();
+        for (name, component) in &systems {
+            each.push((name, callee(&scheduler, &engine, name, component, &[]).await?));
+        }
+        let cleanups = Cleanups::default();
+        let mut links = Links::new(scheduler.clone(), cleanups.clone());
+        let mut linker = Linker::new(&engine);
+        let providers: Vec<_> = each
+            .iter()
+            .map(|(name, callee)| (name.to_string(), links.add(callee.clone())))
+            .collect();
+        let ids: Vec<_> = providers.iter().map(|&(_, id)| id).collect();
+        links.link_shared(&mut linker, &opener, FOLDERS, &ids, get)?;
+        links.link_shared(&mut linker, &opener, VOLUMES, &ids, get)?;
+        links.link_every(&mut linker, &opener, "volume", VOLUMES, &providers, get)?;
+        let _cleanups = cleanups;
+        let mut store = Store::new(&engine, Data { links, _cleanups });
+        store.set_epoch_deadline(u64::MAX);
+        let instance = linker.instantiate_async(&mut store, &opener).await?;
+        let opener = Callee::new("opener", store, instance, &opener, None, Some(get));
+
+        // Whichever is linked first, and with `store` alone as well.
+        type Text = std::result::Result<String, String>;
+        type Number = std::result::Result<u32, String>;
+        for (places_first, count) in [(true, 2), (false, 2), (true, 1)] {
+            let cleanups = Cleanups::default();
+            let mut links = Links::new(scheduler.clone(), cleanups.clone());
+            let mut linker = Linker::new(&engine);
+            let ids: Vec<_> = each[2 - count..]
+                .iter()
+                .map(|(_, callee)| links.add(callee.clone()))
+                .collect();
+            let places = links.add(opener.clone());
+            if !places_first {
+                links.link_shared(&mut linker, &visitor, FOLDERS, &ids, get)?;
+            }
+            links.link(&mut linker, &visitor, "test:files/places@0.1.0", places, get)?;
+            if places_first {
+                links.link_shared(&mut linker, &visitor, FOLDERS, &ids, get)?;
+            }
+            let _cleanups = cleanups.clone();
+            let mut store = Store::new(&engine, Data { links, _cleanups });
+            store.set_epoch_deadline(u64::MAX);
+            let instance = linker.instantiate_async(&mut store, &visitor).await?;
+            let mut visitor = Reader { store, instance };
+            let read: Text = visitor.call("read", ("store", "x")).await?;
+            assert_eq!(read, Ok("store 5".into()));
+            let read: Text = visitor.call("read-later", ("store", "x")).await?;
+            assert_eq!(read, Ok("store".into()));
+            let read: Text = visitor.call("read", ("none", "x")).await?;
+            assert_eq!(read, Err("no none".into()));
+            let given: Number = visitor.call("give", ("store", "store")).await?;
+            assert_eq!(given, Ok(2));
+            let read: Text = visitor.call("read", ("fat", "x")).await?;
+            let all: Text = visitor.call("read-all", ("x",)).await?;
+            let given: Number = visitor.call("give", ("fat", "store")).await?;
+            if count == 2 {
+                assert_eq!(read, Ok("fat 3".into()));
+                assert_eq!(all, Ok("fat store".into()));
+                assert_eq!(given, Err("it was given a resource of another provider".into()));
+            } else {
+                let stranger = "it was given a resource of a provider that it is not linked to";
+                assert_eq!(read, Err(stranger.into()));
+                assert_eq!(all, Err(stranger.into()));
+                assert_eq!(given, Err(stranger.into()));
+            }
+            assert_eq!(
+                ids.iter()
+                    .map(|&id| visitor.store.data().links.handles(id))
+                    .sum::<usize>(),
+                0
+            );
+        }
+        // Nor does the opener hold any.
+        let mut live = opener.lock().await;
+        let (store, _) = live.running().expect("it runs");
+        assert!(
+            providers
+                .iter()
+                .all(|&(_, id)| store.data().links.handles(id) == 0)
+        );
         Ok(())
     };
     run(test).unwrap();

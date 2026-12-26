@@ -452,7 +452,8 @@ shell_typist() {
     printf 'zone user\r'
     # The FAT volume on the disk: a file from mtools, and the large file,
     # copied there and back, which still has its hash.
-    printf 'volumes\r'
+    printf 'places\r'
+    wait_for_line "user:" || return 0
     wait_for_match "^fat2\.2: +STICK +[0-9]+ bytes\$" || return 0
     wait_for_match "^fat1: +WHOLE +[0-9]+ bytes\$" || return 0
     printf 'cat fat2.2:from-host.txt\r'
@@ -739,6 +740,9 @@ expected_boot=(
     # The FAT volumes on the partitions that are not Squire's.
     "wasm: fat ("
     "[init] started fat (restarts if it traps): partitions <- disks, wall-clock <- kernel"
+    # What opens the folders of both.
+    "wasm: files ("
+    "[init] started files (restarts if it traps): files <- each of fat store, squire:storage/volumes@0.1.0 <- each of fat, volumes <- each of fat, zones <- store"
     # The entropy driver, written in Squire, does the same.
     "[virtio-rng] virtio-rng driver ready (a queue of 4)"
     "[init] started virtio-rng (restarts if it traps): console <- kernel, device <- kernel virtio-rng"
@@ -757,18 +761,18 @@ expected_boot=(
     "wasm: todo ("
     "[init] started todo (restarts if it traps): console <- kernel"
     "wasm: shell ("
-    "[init] started terminal-shell (restarts if it traps): clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- each of fat store, http <- terminal-shell-http, launcher <- kernel, power <- kernel, repl <- lang, squire:storage/volumes@0.1.0 <- each of fat, todos <- todo, volumes <- each of fat, zones <- store"
+    "[init] started terminal-shell (restarts if it traps): clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- each of fat store, http <- terminal-shell-http, launcher <- kernel, places <- files, power <- kernel, repl <- lang, todos <- todo"
     "wasm: terminal ("
     "[init] started terminal: console <- kernel, port <- pl011, shells <- terminal-shell"
     "[init] spawned terminal"
     # Copying files over SSH.
     "wasm: sftp ("
-    "[init] started sftp (restarts if it traps): files <- store, wall-clock <- kernel, zones <- store"
+    "[init] started sftp (restarts if it traps): files <- each of fat store, places <- files, wall-clock <- kernel"
     # Logins over SSH get shells of another instance, with an egress of its
     # own.
     "[init] started ssh-shell-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng, sockets <- netstack, wall-clock <- kernel"
     "[init] started ssh-shell-http (restarts if it traps): clock <- kernel, egress <- ssh-shell-egress, timer <- kernel"
-    "[init] started ssh-shell (restarts if it traps): clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- each of fat store, http <- ssh-shell-http, launcher <- kernel, power <- kernel, repl <- lang, squire:storage/volumes@0.1.0 <- each of fat, todos <- todo, volumes <- each of fat, zones <- store"
+    "[init] started ssh-shell (restarts if it traps): clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- each of fat store, http <- ssh-shell-http, launcher <- kernel, places <- files, power <- kernel, repl <- lang, todos <- todo"
     "wasm: ssh ("
     "[init] started ssh: clock <- kernel, console <- kernel, entropy <- virtio-rng, listen <- netstack, sftp <- sftp, shells <- ssh-shell, timer <- kernel"
     "[init] spawned ssh"

@@ -51,6 +51,15 @@ instance fat {
     link "wall-clock" { from: .Kernel }
 }
 
+instance files {
+    component: "services/storage/files.wasm"
+    restart: true
+    link files { from: .Every(["fat", "store"]) }
+    link "squire:storage/volumes@0.1.0" { from: .Every(["fat"]) }
+    link volumes { from: .Every(["fat"]) }
+    link zones { from: .Instance("store") }
+}
+
 instance "virtio-rng" {
     component: "services/random/drivers/virtio-rng.wasm"
     restart: true
@@ -114,12 +123,10 @@ instance "terminal-shell" {
     link files { from: .Every(["fat", "store"]) }
     link http { from: .Instance("terminal-shell-http") }
     link launcher { from: .Kernel }
+    link places { from: .Instance("files") }
     link power { from: .Kernel }
     link repl { from: .Instance("lang") }
-    link "squire:storage/volumes@0.1.0" { from: .Every(["fat"]) }
     link todos { from: .Instance("todo") }
-    link volumes { from: .Every(["fat"]) }
-    link zones { from: .Instance("store") }
 }
 
 instance terminal {
@@ -133,9 +140,9 @@ instance terminal {
 instance sftp {
     component: "services/ssh/sftp.wasm"
     restart: true
-    link files { from: .Instance("store") }
+    link files { from: .Every(["fat", "store"]) }
+    link places { from: .Instance("files") }
     link "wall-clock" { from: .Kernel }
-    link zones { from: .Instance("store") }
 }
 
 instance "ssh-shell-egress" {
@@ -172,12 +179,10 @@ instance "ssh-shell" {
     link files { from: .Every(["fat", "store"]) }
     link http { from: .Instance("ssh-shell-http") }
     link launcher { from: .Kernel }
+    link places { from: .Instance("files") }
     link power { from: .Kernel }
     link repl { from: .Instance("lang") }
-    link "squire:storage/volumes@0.1.0" { from: .Every(["fat"]) }
     link todos { from: .Instance("todo") }
-    link volumes { from: .Every(["fat"]) }
-    link zones { from: .Instance("store") }
 }
 
 instance ssh {

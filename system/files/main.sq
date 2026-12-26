@@ -1,0 +1,52 @@
+// All the places that files are, in one list: the store's zones, and the
+// volumes of each component that knows a kind of file system. Others need not
+// know which component has what, and only this one has all of it to give.
+//
+// It opens places, and is out of the way after that: the folder it gives is the
+// store's or the volume's own, so using it costs no more than without this
+// component, whatever goes through it.
+use squire:storage/Zones
+use every squire:storage/Volumes
+
+provide squire:storage/Places {
+    fn list() -> Result<List<PlaceInfo>, Str> {
+        var all = [zone("user"), zone("system")]
+        for provider in Volumes.providers() {
+            match provider.list() {
+                Ok(volumes) => for one in volumes {
+                    all.push(PlaceInfo { id: one.id, name: one.name, size: Some(one.size), state: one.state })
+                },
+                Err(why) => all.push(PlaceInfo {
+                    id: provider.provider_name(), name: "", size: None, state: .Unreadable { why },
+                }),
+            }
+        }
+        Ok(all)
+    }
+
+    fn open(id: Str) -> Result<Folder, Str> {
+        if id == "user" { return Zones.user() }
+        if id == "system" { return Zones.system() }
+        var failed = []
+        for provider in Volumes.providers() {
+            match provider.open(id) {
+                Ok(Some(folder)) => return Ok(folder),
+                Ok(None) => {}
+                // Another one may have it.
+                Err(why) => failed.push("{provider.provider_name()}: {why}"),
+            }
+        }
+        Err(if failed.len() == 0 { "there is no place {id}" } else { "cannot open {id}: {failed.join("; ")}" })
+    }
+
+    fn app(name: Str) -> Result<Folder, Str> { Zones.app(name) }
+}
+
+/// The zone `id`, as the list has it.
+fn zone(id: Str) -> PlaceInfo {
+    let state = match Places.open(id) {
+        Ok(_) => PlaceState.Ready,
+        Err(why) => PlaceState.Unreadable { why },
+    }
+    PlaceInfo { id, name: "", size: None, state }
+}

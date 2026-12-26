@@ -10,8 +10,7 @@ start terminal {
     give Shells
     give Launcher
     give Power
-    give Zones
-    give Volumes
+    give Places
 
     allow "example.com"
     allow "*.example.com"
@@ -28,8 +27,7 @@ start ssh {
     give Shells
     give Launcher
     give Power
-    give Zones
-    give Volumes
+    give Places
 
     allow "example.com"
     allow "*.example.com"
