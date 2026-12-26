@@ -92,6 +92,7 @@ impl Shell {
             text,
             doing,
             has_failed,
+            unread: Vec::new(),
         }
     }
 
