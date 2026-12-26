@@ -252,7 +252,3 @@ fn instance_name(file: Str, taken: List<Str>) -> Str
 fn plain_char(c: Char) -> Char {
     if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' }
 }
-
-fn import(name: Str, wants: Str) -> ComponentImport {
-    ComponentImport { name: name, interface: wants, optional: false }
-}

@@ -6,6 +6,17 @@ fn record_of(at: Int, kind: U16, data: Bytes, keep: Int = 60) -> Bytes {
     bytes([0xc0, u8(at)]) + start.to_bytes() + data
 }
 
+// A reply to the query with ID 7 for `name`, with these flags besides those
+// of every reply, and these records.
+fn reply(name: Str, flags: Int, records: List<Bytes>) -> Bytes {
+    var out = Header { id: 7, flags: u16(0x8180 | flags), questions: 1, answers: u16(records.len()), others: 0 }.to_bytes()
+    out.push_bytes(question(name.split(".")))
+    for one in records {
+        out.push_bytes(one)
+    }
+    out
+}
+
 test "a query asks for a name's addresses" {
     assert_eq(query(0x1234, "a.test")?.hex(), "123401000001000000000000" + "0161047465737400" + "00010001")
     for name in ["", "a..b", "a.", "{bytes(64).hex()}.test"] {

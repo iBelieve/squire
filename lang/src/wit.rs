@@ -862,6 +862,11 @@ fn package_file_in(
         desc.defined = exports.types().map(|(ty, _)| ty.to_string()).collect();
         let contracts = exports.interfaces.iter().filter(|b| b.generated());
         desc.contracts = contracts.map(|b| b.name.clone()).collect();
+        for block in exports.interfaces.iter().filter(|b| !b.served()) {
+            let functions = block.fns.iter().map(|(f, _)| format!("{}.{f}", block.name));
+            let methods = block.methods.iter().map(|(ty, f, _)| format!("{ty}.{f}"));
+            desc.described.extend(functions.chain(methods));
+        }
         // A provide block for another package's interface has its functions
         // and resources, no more.
         for block in exports.interfaces.iter().filter(|b| served.contains_key(&b.name)) {

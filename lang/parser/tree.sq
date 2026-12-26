@@ -12,12 +12,15 @@ pub class Name {
     var means: Str,
     /// Whether it defines a variable that lives in a box (boxes.sq).
     var is_boxed: Bool,
+    /// Whether the checker found that it stands for a local's value, so that `means` is
+    /// nothing in the whole program.
+    var is_local: Bool,
 }
 
 pub fn Name.of(text: Str) -> Name { Name.meaning(text, means: text) }
 
 /// The name `text`, which is `means` in the whole program.
-pub fn Name.meaning(text: Str, means: Str) -> Name { Name { text, means, is_boxed: false } }
+pub fn Name.meaning(text: Str, means: Str) -> Name { Name { text, means, is_boxed: false, is_local: false } }
 
 /// Two names are equal if they are written the same.
 impl Eq for Name { fn eq(self, other: Name) -> Bool { self.text == other.text } }

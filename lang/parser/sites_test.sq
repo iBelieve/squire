@@ -7,6 +7,7 @@ use @/known/Global
 use @/lexer/Pos
 use @/ops/Op
 use @/types/{function, mono}
+use @/ops/DROP
 
 test "code that holds a call that can suspend" {
     let checker = with_prelude()
@@ -64,15 +65,20 @@ test "an arm that was chosen is not matched again" {
 
 test "the locals are saved and taken back" {
     let gen = suspending_gen()
-    gen.emit(.I64(1))
+    // One that nothing uses is not saved.
+    let _ = gen.local(.F64)
+    gen.emit_all([.I32(3), .LocalSet(1), .I64(1)])
     gen.end_suspending(Some(.I64))?
     let frame = match gen.code.iter().find(fn(op) { op is .Cast(_) }) { Some(.Cast(ty)) => ty, _ => 0 }
     let before = [Op.GlobalGet(0), .I32(2), I32_EQ, .If(None), .Call(1), .LocalSet(2)]
     let back = [Op.LocalGet(2), .Cast(frame), .Get { ty: frame, field: 0 }, .LocalSet(0), .LocalGet(2), .Cast(frame), .Get { ty: frame, field: 1 }, .LocalSet(1), END]
-    let after = [Op.I64(1), RETURN, END, .LocalGet(0), .LocalGet(1), .New(frame), .Call(1), .I64(0)]
+    let after = [Op.I32(3), .LocalSet(1), .I64(1), RETURN, END, .LocalGet(0), .LocalGet(1), .New(frame), .Call(1), .I64(0)]
     assert_eq(gen.code, before + back + after)
     let big = suspending_gen()
     big.locals = [Val.I64].repeat(MAX_FRAME + 1)
+    for local in 0..MAX_FRAME + 1 {
+        big.emit_all([.LocalGet(local), DROP])
+    }
     assert(big.end_suspending(None) is Err(_), "it has one local too many")
 }
 
