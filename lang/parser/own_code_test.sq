@@ -1,0 +1,13 @@
+// Tests of what the tools ask of a checked program's own code (own_code.sq).
+use @/checks_test/{begun, sources}
+use @/package/{Library, Package, Source}
+
+test "a library's code is its own business" {
+    let shown = fn(name: Str) { "pub fn {name}(xs: List<Int>) {{\n    var n = 0\n    for x in xs {{\n        n += x\n    }}\n    print(n)\n}}\nconst {name}_max = 1" }
+    let of = sources([("", "use other/f\nf([1])\n{shown("g").replace(from: "pub ", to: "")}")])
+    let library = Source { path: "lib.sq", package: 1, module: "", line: 101, text: "{shown("f")}\n{shown("h")}" }
+    let packages = [Package { name: "a:p", libraries: [Library { name: "other", package: 1 }] }, Package { name: "a:other", libraries: [] }]
+    let program = begun().checked(Sources { files: of.files + [library], packages, ..of }).program()
+    assert_eq(program.repeats(2), [])
+    assert_eq(program.expanded([("g_max", Ok("1")), ("other:f_max", Ok("1"))]).iter().map(fn(one) { one.code }).to_list(), ["const g_max = 1"])
+}

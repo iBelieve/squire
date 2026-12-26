@@ -209,7 +209,7 @@ pub fn schema_line(text: &str) -> Result<Option<(String, String, Pos)>, Diagnost
         }
         _ => Err(Diagnostic::coded(
             Kind::Syntax,
-            &DATA_FILE,
+            DATA_FILE,
             pos,
             "a schema line names a record of a package, like `schema acme:backup/Settings`".into(),
         )),
@@ -318,7 +318,7 @@ fn parse(text: &str) -> Result<Vec<Entry>, Diagnostic> {
 }
 
 fn syntax(pos: Pos, message: String) -> Diagnostic {
-    Diagnostic::coded(Kind::Syntax, &DATA_FILE, pos, message)
+    Diagnostic::coded(Kind::Syntax, DATA_FILE, pos, message)
 }
 
 struct Parser<'a> {
@@ -500,7 +500,7 @@ struct Reader<'a> {
 impl Reader<'_> {
     fn error<T>(&mut self, pos: Pos, message: String) -> Option<T> {
         self.errors
-            .push(Diagnostic::coded(Kind::Type, &DATA_FILE, pos, message));
+            .push(Diagnostic::coded(Kind::Type, DATA_FILE, pos, message));
         None
     }
 
@@ -946,7 +946,7 @@ mod load {
                 return Ok(known);
             };
             let name = format!("{package}/{record}");
-            let error = |why: String| Diagnostic::coded(Kind::Type, &DATA_FILE, pos, why);
+            let error = |why: String| Diagnostic::coded(Kind::Type, DATA_FILE, pos, why);
             let path = std::path::absolute(path).map_err(|e| error(e.to_string()))?;
             let folder = path.parent().unwrap_or(&path);
             let packages = folder

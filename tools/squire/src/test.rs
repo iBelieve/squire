@@ -289,7 +289,7 @@ fn test_file(
     totals.unsuited.extend(found.unsuited);
     // What the tests leave out says nothing if some did not run to the end.
     if which.only.is_none() && totals.failed == 0 {
-        let mut errors = checked.mistakes;
+        let mut errors = checked.only_tested();
         errors.extend(suite.untested());
         errors.sort_by_key(|d| (d.line, d.col));
         totals.broken += usize::from(!errors.is_empty());
