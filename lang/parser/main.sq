@@ -1,20 +1,28 @@
 // The front of the Squire compiler, written in Squire: the lexer (lexer.sq),
-// the parser (parser.sq), packages (package.sq) and the checker (checking.sq). And
-// the code generator (compiling.sq).
+// the parser (parser.sq), packages (package.sq) and the checker (checking.sq); the
+// code generator (compiling.sq); and what the tools show of a program and of what is
+// wrong with it (own_code.sq, api.sq, codes.sq, fix.sq).
 // The rest (lang/src) calls it as a component: see lang/src/front.rs, and
 // tools/seed.sh for how it is compiled when there is no compiler yet.
+use @/api/api as offered
 use @/checking/Session
+use @/codes/{classify as code_of, codes as all_codes, explain as explained}
+use @/fix/{apply as with_fixes, fix as fix_of}
 use @/lexer/lex as lex_source
-use @/package/{code_only, parsed}
+use @/package/{code_only, forget_parsed, parsed}
 use @/wire/Writer
 
 provide Syntax {
     use @/abi/{WorldDef, WorldType}
+    use @/api/{Api, Facts, Offer, OfferItem}
     use @/builder/Runtime
     use @/checking/{Refusal, World}
     use @/compiling/{Consts, Given, Making, Proofs}
     use @/crossing_streams/StreamNames
+    use @/dupes/{Repeat, Site}
+    use @/expand/Expanded
     use @/fakes/{Import, ImportParam}
+    use @/fix/{Edit, Fix}
     use @/lexer/{Pos, SyntaxError}
     use @/module/{Code, Func, Global, HostFunc, Names, Print, Section, Segment}
     use @/package/{Library, Package, Problem, Source, Sources}
@@ -109,6 +117,54 @@ provide Syntax {
 
     /// The type of the expression `source`, without running it.
     fn Checker.type_of(self, source: Str) -> Result<Str, Problem> { self.session.type_of(source) }
+
+    /// The code found more than once in the program's own files, as last checked, that is
+    /// `lines` code lines or longer, the longest first.
+    fn Checker.repeats(self, lines: U32) -> List<Repeat> { self.session.program().repeats(lines) }
+
+    /// What is wrong with those files besides what the checker finds: what only tests use, if
+    /// `called` says what other components call, and repeats that are too long, if `repeated`.
+    fn Checker.problems(self, called: Option<List<Str>>, repeated: Bool) -> List<Problem> { self.session.program().problems(called, repeated) }
+
+    /// What comptime made of those files. `values` has the value of each const as code, or
+    /// why it has none.
+    fn Checker.expanded(self, values: List<(Str, Result<Str, Str>)>) -> List<Expanded> { self.session.program().expanded(values) }
+
+    /// What the program last checked offers other code, or only its file `module`, by its
+    /// path. `package` is the name and version in its manifest, if it has one.
+    fn Checker.api(self, module: Option<Str>, package: Option<Str>) -> Result<Api, List<Problem>> { self.session.api(module, package) }
+
+    /// The same of a program that may not check: no function says whether it is pure or
+    /// suspends.
+    fn api_of(sources: Sources, module: Option<Str>, package: Option<Str>) -> Result<Api, List<Problem>> {
+        let found = offered(parsed(sources).map_err(fn(e) { [e] })?, module, package, None)
+        forget_parsed()
+        found
+    }
+
+    /// It as Squire code without the functions' bodies.
+    fn api_text(api: Api) -> Str { api.text() }
+
+    /// It as one JSON object: `name` is what was asked about, and `errors` how many the code
+    /// has.
+    fn api_json(api: Api, name: Str, errors: Int) -> Str { api.json(name, errors) }
+
+    /// The edits that do what the type error `code` at the place `at` asks, if it has some:
+    /// `text` is its file's.
+    fn fix_for(code: Str, message: Str, at: Pos, text: Str) -> Option<Fix> { fix_of(code, message, at, text) }
+
+    /// `text` with the edits of `fixes` made, and which of the fixes those are: one that
+    /// touches what an earlier one changes waits.
+    fn apply(text: Str, fixes: List<Fix>) -> (Str, List<Int>) { with_fixes(text, fixes) }
+
+    /// The code of the type error that says `message`: `unused-name`.
+    fn classify(message: Str) -> Str { code_of(message) }
+
+    /// The name and the title of each code.
+    fn codes() -> List<(Str, Str)> { all_codes() }
+
+    /// What each error with the code is, why, and how to fix it.
+    fn explain(code: Str) -> Option<Str> { explained(code) }
 }
 
 fn finished(writer: Writer) -> Encoded {
