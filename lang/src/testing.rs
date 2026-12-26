@@ -76,14 +76,16 @@
 //! ways they make it go, and a function that is both complex and little
 //! tested is an error ([`crate::risk`]). So is one that no test calls,
 //! itself or through another, if other components can call it: one of a
-//! world's exports, or of a `provide` block.
+//! world's exports, or of a `provide` block. One that is only an
+//! `assert(false, ...)` needs none: it ends the program, so a test that called
+//! it would fail.
 //!
 //! A [`Suite`] is a file's or package's tests. It runs each in the
 //! interpreter ([`Suite::interpret`]) and compiles them
 //! ([`Suite::compile`]) for the caller to run in a WebAssembly engine:
 //! both must do the same.
 
-use crate::ast::{Block, FnDef, Stmt, StmtKind};
+use crate::ast::{Block, Expr, FnDef, Stmt, StmtKind};
 use crate::check::Checker;
 use crate::diag::{Diagnostic, Kind};
 use crate::front::wire::Making;
@@ -154,6 +156,21 @@ pub fn is_limit(message: &str) -> bool {
     ]
     .iter()
     .any(|limit| message.contains(limit))
+}
+
+/// Whether all that `def` does is fail: it is `assert(false, ...)`.
+fn only_fails(def: &FnDef) -> bool {
+    let [stmt] = def.body.stmts.as_slice() else {
+        return false;
+    };
+    let StmtKind::Expr(e) = &stmt.kind else {
+        return false;
+    };
+    let Expr::Call(callee, args, _) = &e.node else {
+        return false;
+    };
+    matches!(&callee.node, Expr::Var(name) if &**name == "assert")
+        && matches!(args.given.first(), Some(ok) if matches!(ok.node, Expr::Bool(false)))
 }
 
 /// A program or a library, checked: the prelude and its code.
@@ -408,7 +425,7 @@ impl Suite {
         let taken = self.taken();
         for def in self.functions() {
             let name = def.name.as_deref().expect("named");
-            if self.exports.iter().any(|e| e == name) && !taken.called(def) {
+            if !only_fails(def) && self.exports.iter().any(|e| e == name) && !taken.called(def) {
                 let message = format!(
                     "no test calls {}, which other components can call: write a test that does",
                     own_name(name)

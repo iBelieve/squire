@@ -77,7 +77,7 @@ pub fn Program.hoist(self, stmts: List<Stmt>, keepers: List<Str>) -> List<Value>
     for stmt in stmts {
         functions.push_all(stmt.functions())
     }
-    mark_boxes(functions, stmts)
+    mark_boxes(self.checker, functions, stmts)
     for name in keepers {
         self.keepers.insert(name)
     }

@@ -212,6 +212,10 @@ fn Checker.call_undefined(self, note: Note, name: Str, args: List<Arg>) -> Resul
     if found.is_method {
         return Err("{name} is a method: write {found.usage}")
     }
+    let before = self.lent_now()
+    if name == "at_once" {
+        self.note_borrowers(all)
+    }
     // A literal converted is of the type it is converted to: `u64(0xffff_ffff_ffff_ffff)`.
     let converts_to = match found.rule { .Converts(width) => Some(Ty.Integer(width)), _ => None }
     var types: List<Ty> = []
@@ -224,6 +228,7 @@ fn Checker.call_undefined(self, note: Note, name: Str, args: List<Arg>) -> Resul
             _ => self.base(self.expr(arg)?),
         })
     }
+    self.stop_lending(before)
     self.built_in_takes(name, types)?
     let ty = found.gives(types, self).map_err(fn(e) { "{name}: {e}" })?
     // A secret of Bytes is another name for them.
@@ -327,6 +332,7 @@ fn Checker.call(self, note: Note, called: Called, args: List<Expr>) -> Result<Ty
     if params.len() != args.len() {
         return Err("{name} takes {params.len()} argument{if params.len() == 1 { "" } else { "s" }}, not {args.len()}")
     }
+    self.note_work(name, args)
     let call = self.lending(called, args, params)
     let before = self.lent_now()
     var lent: List<Int> = []
@@ -487,6 +493,7 @@ fn Checker.apply_method(self, note: Note, called: Called, base: Expr, base_type:
     if !self.unify(base_type, params[0]) {
         return Err("{method} works on {self.shown(params[0])}, not {self.shown(base_type)}")
     }
+    self.note_work(method, args)
     let all = [base] + args
     let call = self.lending(called, all, params)
     let before = self.lent_now()

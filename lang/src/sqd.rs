@@ -2,8 +2,8 @@
 //! a program.
 //!
 //! Every record that is data has the function: one whose fields are numbers,
-//! strings, characters, Bools, Options, lists, enums and other such records.
-//! It gives a `Result<Settings, Str>`, whose error says what is wrong with
+//! strings, characters, Bools, Options, lists, enums and other such records,
+//! or any of these with its line, `Located<Str>`. It gives a `Result<Settings, Str>`, whose error says what is wrong with
 //! the file, and on which line.
 //!
 //! Nothing is there for it at run time but Squire code. For each record a
@@ -244,6 +244,7 @@ mod tests {
                 "U has a where, which",
             ),
             ("record T { a: Int } where a > 0", "T has a where, which"),
+            ("record T { a: Located<fn() -> Int> }", "a function is not data"),
             (
                 "record U<A> { a: A }\nrecord T { a: U<Int> }",
                 "U has type parameters",
@@ -281,6 +282,44 @@ mod tests {
                 assert(Empty.from_sqd(\"\") is Ok(_), \"it is empty\")
             }",
         );
+    }
+
+    #[test]
+    fn a_value_can_come_with_its_line() {
+        let types = "record Host { name: Str, port: Option<Located<Int>> = None }
+            record T {
+                host: List<Located<Host>>
+                tag: List<Located<Str>>
+                sizes: Located<List<Int>>
+                level: Located<Int> = Located { line: 0, value: 4 }
+            }";
+        let file = "tag a\nhost b {\n  port: 3\n}\n\ntag \"c\"\nhost d\nsizes: [\n1]";
+        let quoted = format!("{file:?}").replace('{', "{{").replace('}', "}}");
+        passes(&format!(
+            "{types}
+            test \"t\" {{
+                let read = T.from_sqd({quoted})?
+                assert_eq(read.host, [
+                    Located {{ line: 2, value: Host {{ name: \"b\", port: Some(Located {{ line: 3, value: 3 }}) }} }},
+                    Located {{ line: 7, value: Host {{ name: \"d\" }} }},
+                ])
+                assert_eq(read.tag, [Located {{ line: 1, value: \"a\" }}, Located {{ line: 6, value: \"c\" }}])
+                assert_eq(read.sizes, Located {{ line: 8, value: [1] }})
+                assert_eq(read.level, Located {{ line: 0, value: 4 }})
+                assert_eq(T.from_sqd(\"tag 1\").map(fn(_) {{ 0 }}), Err(\"line 1: this T needs the field host\"))
+            }}"
+        ));
+        // The tools read the same, without a record for the line.
+        let block = crate::parser::parse(types).unwrap();
+        let schema = Schema::new("", "T", &block).unwrap();
+        let read = crate::data::read(file, &schema).unwrap();
+        assert_eq!(
+            shown(&read.node, "T"),
+            "T { host: [Host { name: \"b\", port: Some(3) }, Host { name: \"d\", port: None }], \
+             tag: [\"a\", \"c\"], sizes: [1], level: 4 }"
+        );
+        let errors = crate::data::read("host a { port: \"x\" }\nsizes: []", &schema).unwrap_err();
+        assert_eq!(errors[0].message, "port should be an Int, like 12, not a string");
     }
 
     #[test]
