@@ -299,21 +299,22 @@ fn damaged<T>() -> Result<T, Str> {
 /// The blocks that are set aside for contents that no file has yet
 /// (contents.sq). They are free, but nothing else can take them.
 pub class Reserved {
-    /// By the number of each group that has some, a map of its blocks.
-    var maps: Map<Int, Bytes>,
-    /// How many there are.
+    /// By the number of each group that has some, a map of its blocks, and
+    /// how many of them are set aside.
+    var groups: Map<Int, (Bytes, Int)>,
+    /// How many there are in all.
     var count: Int,
 }
 
 pub fn Reserved.new() -> Reserved {
-    Reserved { maps: Map(), count: 0 }
+    Reserved { groups: Map(), count: 0 }
 }
 
 /// `map`, of the blocks of group `number`, with those set aside in use too.
 fn Reserved.with(self, number: Int, own map: Bytes) -> Bytes
     ensures result.len() == old(map.len())
 {
-    if let Some(reserved) = self.maps.get(number) {
+    if let Some((reserved, _)) = self.groups.get(number) {
         for i in 0..min(map.len(), reserved.len()) / 8 {
             map.set_le(i * 8, map.u64_le(i * 8) | reserved.u64_le(i * 8))
         }
@@ -340,16 +341,14 @@ pub fn Volume<D>.reserve_blocks(self, goal: Int, most: Int) -> Result<(Int, Int)
     ensures Ok((first, count)) => first >= 0 && count >= 1 && count <= most
 {
     let (first, count) = self.free_blocks(goal, most)?
-    self.flip_reserved(start: first, count: count)
-    self.reserved.count += count
+    self.set_aside(start: first, count: count, more: true)
     Ok((first, count))
 }
 
 /// Let others take the `count` blocks from block `start`, which were set
 /// aside.
 pub fn Volume<D>.release_blocks(self, start: Int, count: Int) -> Nil {
-    self.flip_reserved(start, count)
-    self.reserved.count -= count
+    self.set_aside(start, count, more: false)
 }
 
 /// Such blocks, which are neither in use nor set aside.
@@ -373,15 +372,20 @@ fn Volume<D>.free_blocks(self, goal: Int, most: Int) -> Result<(Int, Int), Str>
         let end = min(layout.blocks_per_group, layout.blocks - first)
         let map = self.reserved.with(number, self.block_map(number, group)?)
         if let Some((at, count)) = find_free(map, from, end, most) {
+            // Contents are written there before the descriptor would change.
+            let aside = self.reserved.groups.get(number).map(fn(its) { its.1 }).unwrap_or(0)
+            if aside + count > group.free_blocks {
+                return damaged()
+            }
             return Ok((first + at, count))
         }
     }
     Err(FULL)
 }
 
-/// Set the `count` blocks from block `start` aside, or let others take them if
-/// they are.
-fn Volume<D>.flip_reserved(self, start: Int, count: Int) -> Nil {
+/// Set the `count` blocks from block `start` aside if `more`, or else let
+/// others take them.
+fn Volume<D>.set_aside(self, start: Int, count: Int, more: Bool) -> Nil {
     let layout = self.superblock
     var next = start - layout.first_block
     let end = next + count
@@ -389,13 +393,16 @@ fn Volume<D>.flip_reserved(self, start: Int, count: Int) -> Nil {
         let number = next / layout.blocks_per_group
         let at = next % layout.blocks_per_group
         let here = min(end - next, layout.blocks_per_group - at)
-        var map = self.reserved.maps.remove(number).unwrap_or(bytes(layout.block_size))
+        let (old, before) = self.reserved.groups.remove(number).unwrap_or((bytes(layout.block_size), 0))
+        var map = bytes(old)
         for bit in at..at + here {
             map[bit / 8] ^= bit_of(bit)
         }
-        if map.iter().any(fn(byte) { byte != 0 }) {
-            self.reserved.maps.insert(number, map)
+        let change = if more { here } else { -here }
+        if before + change > 0 {
+            self.reserved.groups.insert(number, (map, before + change))
         }
+        self.reserved.count += change
         next += here
     }
 }

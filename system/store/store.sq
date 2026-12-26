@@ -75,9 +75,11 @@ pub fn Store<D>.change<T>(self, f: sync fn() -> Result<T, Str>) -> Result<T, Str
     self.volume.set_time(self.now())
     match f() {
         Ok(value) => {
-            self.unsure = true
-            self.volume.commit()?
-            self.unsure = false
+            let result = self.volume.commit()
+            // Opening it again ends the saves under way (blobs.sq), so only
+            // where that is needed.
+            self.unsure = self.volume.is_broken()
+            result?
             Ok(value)
         }
         Err(why) => {
@@ -171,6 +173,25 @@ test "after the disk failed, the store says what the disk has" {
     assert_eq(store.find("/squire/a")?, None)
     make("b")?
     assert(store.find("/squire/b")? != None, "nothing was made")
+}
+
+test "only a failure of the disk ends the saves under way" {
+    let disk = formatted(.Plain)?
+    let store = Store.open(disk)?
+    let contents = store.volume.new_contents()
+    store.volume.append(contents, bytes("a"))?
+    let too_much = store.change(fn() {
+        let _ = store.make_file("/squire/large", bytes(100 * 1024))?
+        Ok(nil)
+    })
+    assert(too_much is Err(_), "it fits in the journal")
+    store.recover()?
+    store.volume.append(contents, bytes("b"))?
+    disk.left = 0
+    assert(store.change(fn() { store.make_folders("/squire/x") }) is Err(_), "the disk did not fail")
+    disk.left = -1
+    store.recover()?
+    assert(store.volume.append(contents, bytes("c")) is Err(_), "what was written may be lost")
 }
 
 fake WallClock {

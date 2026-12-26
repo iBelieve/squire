@@ -29,6 +29,8 @@ pub class Contents {
     var size: Int,
     /// What its last block has, if that is not full.
     var rest: Bytes,
+    /// The groups that its blocks are in.
+    var groups: Set<Int>,
     invariant size >= rest.len()
 }
 
@@ -49,9 +51,14 @@ fn Contents.grow(self, data: Bytes, size: Int) -> Bytes
     whole
 }
 
+/// Note that some of its blocks are in group `number`.
+fn Contents.note_group(self, number: Int) -> Nil {
+    self.groups.insert(number)
+}
+
 /// Contents with nothing in them yet, for this volume alone.
 pub fn Volume<D>.new_contents(self) -> Contents {
-    Contents { held: Some(self.reserved), tree: Tree { seed: 0, pieces: [], nodes: [] }, size: 0, rest: bytes(0) }
+    Contents { held: Some(self.reserved), tree: Tree { seed: 0, pieces: [], nodes: [] }, size: 0, rest: bytes(0), groups: Set() }
 }
 
 /// Whether the blocks of `contents` are still set aside, and what was written
@@ -59,6 +66,8 @@ pub fn Volume<D>.new_contents(self) -> Contents {
 fn Volume<D>.holds(self, contents: Contents) -> Bool {
     if let Some(reserved) = contents.held { reserved === self.reserved } else { false }
 }
+
+const OTHERS = 30
 
 fn lost<T>() -> Result<T, Str> {
     Err("what was written of the file is gone: the disk failed, or it was used or discarded")
@@ -98,6 +107,12 @@ fn Volume<D>.append_to(self, contents: Contents, data: Bytes) -> Result<Nil, Str
             let (start, count) = self.reserve_blocks(goal, most: piece.count)?
             piece = Piece { block: block, start: start, count: count, written: true }
             contents.tree.put(piece)
+            // A run is in one group.
+            contents.note_group((start - self.superblock.first_block) / self.superblock.blocks_per_group)
+            // Better now than once all of it is written.
+            if self.blocks_to_make(contents) > self.room() {
+                return Err("the file would be in too many parts of the disk to be made in one change")
+            }
         }
         let next = done + piece.count * size
         self.blocks.overwrite(start: piece.start, at: 0, whole[done..next])?
@@ -105,6 +120,16 @@ fn Volume<D>.append_to(self, contents: Contents, data: Bytes) -> Result<Nil, Str
         block += piece.count
     }
     Ok(nil)
+}
+
+/// About how many blocks a transaction changes to make a file of `contents`:
+/// the map of each group, the descriptors, the nodes of its extents, and some
+/// for its name and inode, and what a program changes with it.
+fn Volume<D>.blocks_to_make(self, contents: Contents) -> Int {
+    let layout = self.superblock
+    let groups = contents.groups.len()
+    let descriptors = layout.groups() * layout.descriptor_size / layout.block_size + 1
+    groups + min(groups, descriptors) + contents.tree.nodes_needed(layout.block_size) + OTHERS
 }
 
 /// Give back the blocks of `contents`, which cannot be used after this. It can

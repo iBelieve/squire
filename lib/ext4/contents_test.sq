@@ -153,3 +153,35 @@ test "contents do not outlive a failure of the disk" {
     disk.left = -1
     assert_eq(volume.append(last, bytes("x")), Err(LOST))
 }
+
+test "contents that would not fit in one change are refused early" {
+    let volume = Volume.open_to_write(formatted(.Plain)?)?
+    // As if they were in many groups already.
+    var groups = Set()
+    for i in 0..100 {
+        groups.insert(i)
+    }
+    let many = Contents {
+        held: Some(volume.reserved),
+        tree: Tree { seed: 0, pieces: [], nodes: [] },
+        size: 0,
+        rest: bytes(0),
+        groups: groups,
+    }
+    assert_eq(volume.append(many, bytes("x")), Err("the file would be in too many parts of the disk to be made in one change"))
+    assert_eq(volume.reserved.count, 0)
+}
+
+test "nothing is written where a damaged disk may have something" {
+    let disk = formatted(.Plain)?
+    // The first group says that it has one free block, and its map more.
+    disk.data.set_le(2 * BLOCK + 0xc, u16(1))
+    let volume = Volume.open_to_write(disk)?
+    let before = bytes(disk.data)
+    let why = Err("the file system is damaged: what it says is free is not")
+    assert_eq(volume.append(volume.new_contents(), data_of(3 * BLOCK)), why)
+    assert(disk.data == before, "it was written to")
+    let contents = volume.new_contents()
+    volume.append(contents, data_of(BLOCK))?
+    assert_eq(volume.append(contents, data_of(BLOCK)), why)
+}
