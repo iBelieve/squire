@@ -1,2 +1,2 @@
-// The front of the compiler: source text to tokens, and to a syntax tree.
+// The compiler, from source text to a WebAssembly module (main.sq).
 package: "squire:parser@0.1.0"

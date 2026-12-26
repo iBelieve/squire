@@ -54,7 +54,7 @@ step "unit tests ($host)"
 cargo test --workspace --exclude squire-kernel
 
 step "unit tests of the Squire code"
-cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/parser lang/packages/geometry lang/packages/text
+cargo run -p squire-cli -- test apps components drivers lib system tools/wiring lang/examples lang/parser lang/packages/geometry lang/packages/text
 
 if command -v valgrind >/dev/null; then
     step "timing of secrets in the Squire code"

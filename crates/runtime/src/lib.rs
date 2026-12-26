@@ -21,7 +21,7 @@
 //!   (`system/boot.sqd`) and the components it names, such as
 //!   `apps/hello.wasm`.
 //!
-//! The runtime compiles init and starts it with two imports: the console,
+//! The runtime starts init with two imports: the console,
 //! and `squire:init/kernel` (`wit/init.wit`), which only init gets. Through
 //! it, init compiles components, composes them, starts instances of them
 //! with each import linked to the kernel or to another instance (see
@@ -107,7 +107,7 @@ mod capabilities {
         },
         imports: {
             "squire:clock/timer.wait-for": trappable,
-            "squire:hw/irq.[method]line.wait": async | trappable,
+            "squire:hw/irq.[method]line.wait": trappable,
             "squire:virtio/virtqueue.[method]queue.wait": async | trappable,
             "squire:virtio/virtqueue.[method]queue.wait-up-to": trappable,
             "squire:launch/launcher.[method]instance.output": trappable,
@@ -324,8 +324,8 @@ impl Drop for SaveTask {
     }
 }
 
-/// Load the boot image `files`, for a task that has its compiler compile
-/// init and runs it with `args` after its name, on `scheduler`. Init
+/// Load the boot image `files`, for a task that runs init with `args`
+/// after its name, on `scheduler`. Init
 /// failing or trapping is reported, and the instances it spawned keep
 /// running; only a broken boot image, or a compiler or init that will not
 /// start, is an error. Components run in `engines`.

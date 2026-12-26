@@ -23,6 +23,7 @@ mod bindings {
             world exports {
                 import squire:console/console@0.1.0;
                 import squire:clock/clock@0.1.0;
+                import squire:clock/timer@0.1.0;
                 import squire:random/entropy@0.1.0;
                 import squire:ethernet/link@0.1.0;
                 import squire:link/optional@0.1.0;
@@ -44,10 +45,9 @@ mod bindings {
 }
 
 use bindings::exports::squire::net::{listen, sockets};
-use bindings::squire::{clock::clock, console::console, ethernet::link, link::optional, random::entropy};
-
-/// The longest a driver waits for a frame.
-const MAX_WAIT: Duration = Duration::from_millis(100);
+use bindings::squire::{
+    clock::clock, clock::timer, console::console, ethernet::link, link::optional, random::entropy,
+};
 
 /// What waits for time to pass, or for a frame.
 type Waiting = Arc<Mutex<Vec<Waker>>>;
@@ -67,6 +67,17 @@ impl console::Host for Host {
 impl clock::Host for Host {
     fn now(&mut self) -> u64 {
         self.start.elapsed().as_nanos() as u64
+    }
+}
+
+impl timer::Host for Host {}
+
+impl timer::HostWithStore<Host> for HasSelf<Host> {
+    async fn wait_for(host: &Accessor<Host, Self>, ns: u64) {
+        let waiting = host.with(|mut access| access.get().waiting.clone());
+        // None is later than there is a time for.
+        let end = Instant::now().checked_add(Duration::from_nanos(ns));
+        until(&waiting, || end.is_some_and(|end| Instant::now() >= end)).await;
     }
 }
 
@@ -108,15 +119,14 @@ impl link::Host for Host {
 }
 
 impl link::HostWithStore<Host> for HasSelf<Host> {
-    async fn arrival(host: &Accessor<Host, Self>, seen: u64, timeout_ns: u64) -> Result<(), String> {
+    async fn arrival(host: &Accessor<Host, Self>, seen: u64) -> Result<(), String> {
         let (cable, waiting) = host.with(|mut access| {
             let host = access.get();
             (host.cable.clone(), host.waiting.clone())
         });
-        let end = Instant::now() + Duration::from_nanos(timeout_ns).min(MAX_WAIT);
         until(&waiting, || {
             let cable = cable.lock().unwrap();
-            cable.given != seen || cable.has_arrived() || Instant::now() >= end
+            cable.given != seen || cable.has_arrived()
         })
         .await;
         Ok(())
@@ -265,18 +275,9 @@ impl Guest<'_> {
         self.cable.lock().unwrap().faults = faults;
     }
 
-    /// Wait until `is_done`, while the stack runs.
+    /// Wait until `is_done`. The stack runs meanwhile, also without a call.
     pub async fn until(&self, is_done: impl FnMut() -> bool) {
         until(&self.waiting, is_done).await;
-    }
-
-    /// `until`, while a call waits for the network. The stack runs only
-    /// during calls: without one, nobody would send again what got lost.
-    pub async fn listen_until(&self, is_done: impl FnMut() -> bool) {
-        let socket = self.bind().await.expect("a socket");
-        let mut done = pin!(self.until(is_done));
-        let mut listen = pin!(self.receive_from(socket));
-        futures::future::select(&mut done, &mut listen).await;
     }
 
     pub async fn sleep(&self, time: Duration) {

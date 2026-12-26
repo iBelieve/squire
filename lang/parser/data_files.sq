@@ -2,9 +2,9 @@
 // program.
 //
 // Every record that is data has the function: one whose fields are numbers,
-// strings, characters, Bools, Options, lists, enums and other such records. It
-// gives a `Result<Settings, Str>`, whose error says what is wrong with the file,
-// and on which line.
+// strings, characters, Bools, Options, lists, enums and other such records, or
+// any of these with its line, `Located<Str>`. It gives a `Result<Settings, Str>`,
+// whose error says what is wrong with the file, and on which line.
 //
 // Nothing is there for it at run time but Squire code. For each record a program
 // calls `from_sqd` on, `with_readers` adds that function to the program, and one
@@ -133,7 +133,7 @@ fn Readers.check(self, ty: Type) -> Result<Nil, Str> {
         return Ok(nil)
     }
     self.checked.insert(ty.text())
-    if (name == "Option" || name == "List") && given.len() == 1 {
+    if ["Option", "List", "Located"].contains(name) && given.len() == 1 {
         return self.check(given[0])
     }
     self.of_type(name)

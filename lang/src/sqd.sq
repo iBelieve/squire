@@ -489,6 +489,11 @@ fn sqd_option<T>(value: SqdValue, read: sync fn(SqdValue) -> Result<T, Str>) -> 
     }
 }
 
+// Any value, and its line.
+fn sqd_located<T>(value: SqdValue, read: sync fn(SqdValue) -> Result<T, Str>) -> Result<Located<T>, Str> {
+    Ok(Located { line: value.line, value: read(value)? })
+}
+
 // A list written as one value, in brackets.
 fn sqd_list<T>(value: SqdValue, read: sync fn(SqdValue) -> Result<T, Str>) -> Result<List<T>, Str> {
     match value.plain()?.node {
@@ -603,6 +608,7 @@ fn sqd_value<comptime T>(value: SqdValue) -> Result<T, Str> {
         .Int => sqd_integer(value),
         .Option(_) => sqd_option(value, fn(held) { sqd_value(held) }),
         .List(_) => sqd_list(value, fn(item) { sqd_value(item) }),
+        .Located(_) => sqd_located(value, fn(held) { sqd_value(held) }),
         .Record => sqd_record(value),
         .Enum => sqd_case(value),
     }

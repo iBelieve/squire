@@ -28,7 +28,7 @@ test "the names that a closure may capture" {
 fn boxed(source: Str) -> Result<List<Str>, Str> {
     let code = code_only("fn f(p: Int) {{ {source} }}", line: 1).map_err(fn(e) { e.message })?
     let .Fn(def) = code[0].kind else { return Err("no function") }
-    mark_boxes([def], code)
+    mark_boxes(Checker.new(), [def], code)
     var found: List<Str> = []
     let look = fn(node: Node) {
         match node {

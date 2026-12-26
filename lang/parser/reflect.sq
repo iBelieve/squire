@@ -27,7 +27,8 @@
 //   `.List(A)`, the key and value types of a Map in `.Map(K, V)`, the type that a
 //   `where` type is some of the values of in `.Refined(B)`. An Option or a Result is
 //   `.Option(A)` or `.Result(A, E)`, and also an `.Enum`, so code for enums takes them
-//   too. An arm has no guard.
+//   too; the prelude's `Located<A>` is `.Located(A)`, and also a `.Record`. An arm has
+//   no guard.
 // - `comptime for f in T.fields` goes over the fields of a record, an object or a
 //   tuple (named 0, 1 ...), and `comptime for c in T.cases` over an enum's cases.
 //   `f.name` and `c.name` are their names; `comptime for f in c.fields` goes over what a
@@ -57,7 +58,7 @@ use @/walk/{stmts, uses_name}
 /// What `match T.kind` tells apart.
 pub let KINDS = [
     "Nil", "Bool", "Int", "Float", "Char", "Str", "Bytes", "Range", "U8x16", "Mask16", "List", "Secret", "Map", "Set",
-    "Iter", "Tuple", "Fn", "Record", "Class", "Resource", "Enum", "Option", "Result", "Refined",
+    "Iter", "Tuple", "Fn", "Record", "Class", "Resource", "Enum", "Option", "Result", "Refined", "Located",
 ]
 
 /// A field that a `comptime for` gives: a record's, an object's, a tuple's, or a case's.
@@ -161,7 +162,7 @@ pub fn Copier.kind(self, ty: Ty) -> (Str, List<Ty>) {
 }
 
 fn Copier.named_kind(self, name: Str, args: List<Ty>) -> (Str, List<Ty>) {
-    if (name == "Map" && args.len() == 2) || (name == "Set" && args.len() == 1) || (name == "Option" && args.len() == 1) || (name == "Result" && args.len() == 2) {
+    if (name == "Map" && args.len() == 2) || (name == "Set" && args.len() == 1) || (name == "Option" && args.len() == 1) || (name == "Result" && args.len() == 2) || (name == "Located" && args.len() == 1) {
         return (name, args)
     }
     let Some(info) = self.checker.known.types.get(name) else { return ("", []) }
@@ -247,8 +248,8 @@ fn kind_binds(pattern: Pattern, kind: Str, parts: List<Ty>) -> Result<Option<Lis
             if !KINDS.contains(case.name) || !case.is_implied() {
                 return Err("a match on a type's kind takes its kinds, like .Int, .List(A) or .Record: {case.shown()} is none of {KINDS.iter().map(fn(k) { ".{k}" }).to_list().join(", ")}")
             }
-            // An Option and a Result are enums too.
-            if case.name != kind && !(case.name == "Enum" && (kind == "Option" || kind == "Result")) {
+            // An Option and a Result are enums too, and a Located a record.
+            if case.name != kind && !(case.name == "Enum" && (kind == "Option" || kind == "Result")) && !(case.name == "Record" && kind == "Located") {
                 return Ok(None)
             }
             if case.name != kind {
