@@ -144,6 +144,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Hold lists of records or tuples in locals, and lists in functions that can suspend (lang/parser/split.sq): only numbers and Bools in functions that cannot are now.
 - Say which copy an error is in by the call that made it, too: an error in one ends with `(in show for Point)`, at the line of the function's code.
 - Fold a call of a pure function whose arguments are all constant, such as `entry(5)` or `bytes("abc")`, into its value as the program is built, within a small step budget and only for a small result; one that fails stays a call. Measure what it saves first: for now a `const` is the way to have it.
+- Make a library's `pub` item an error (`unused-code`) if nothing uses it and `lib.sq` does not pass it on: no other package can name it. Each `pub` item of a library counts as used now, whatever file it is in.
 - Count the `unwrap_or` calls that fall back to 0, `""` or empty bytes again in a few weeks. If new ones hide mistakes, have `squire check` ask for a comment that says why the default is right.
 - Make the message of `ok_or` and `expect` late in more cases. The compiler does it when the message holds only names, fields and lengths, and the value is no resource. One with other calls in it, such as `{b.hex()}`, is made each time. A `lazy` parameter, like Swift's `@autoclosure`, would cover all.
 - Give Bytes `insert`. Only lists have it.

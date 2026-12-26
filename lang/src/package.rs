@@ -63,8 +63,9 @@
 //! is in one, and nothing in them is a part of what the package builds to: they
 //! are read to run or to check the tests. So the functions that tests share go
 //! there, and in a package or a component a function elsewhere that only tests
-//! call is an error (`lang/parser/only_tests.sq`). A file on its own has its tests
-//! beside it in the same way. A library's are left out of what uses it.
+//! call is an error, as one that nothing calls is (`lang/parser/unused.sq`). A
+//! file on its own has its tests beside it in the same way. A library's are left
+//! out of what uses it.
 //!
 //! [`Source`] is a file, or a package's files. [`Source::read`] makes one
 //! program of them, which `lang/parser/package.sq` does: each file is parsed
@@ -1386,7 +1387,7 @@ mod tests {
                  pub fn Count.add(self) { self.n += 1 }\n\
                  type Mine = Int where self > 0\n\
                  pub fn mine(n: Int) -> Bool { Mine.from(n) == None }\n";
-        let main = "use @/a/{Count, Port, Span}\nconst p: Port = 80\nprint(p.is_low(), Port(1), Port.from(0), Span { lo: 1, hi: 2 })\nlet c = Count { n: 1 }\nc.add()\n";
+        let main = "use @/a/{Count, Port, Span, mine}\nconst p: Port = 80\nprint(mine(1), p.is_low(), Port(1), Port.from(0), Span { lo: 1, hi: 2 })\nlet c = Count { n: 1 }\nc.add()\n";
         let found = errors(&[("p/main.sq", &format!("{main}{RUN}")), ("p/a.sq", a)]);
         assert!(found.is_empty(), "{found:#?}");
         assert_eq!(
@@ -1672,7 +1673,7 @@ mod tests {
             errors(&[
                 ("p/main.sq", &main),
                 ("p/a.sq", "pub enum E { On { x: Int }, Off }"),
-                ("p/b.sq", on),
+                ("p/b.sq", "pub record On { x: Int }"),
             ]),
             Vec::<String>::new()
         );
@@ -1716,14 +1717,15 @@ mod tests {
             ),
             "p/a.sq:3:1: a/x is set before a/base (line 5), which a/f reads: define a/base first"
         );
-        let main = format!("use @/a/x\nprint(x)\n{RUN}");
-        let circle = |b: &str| {
+        let main = "use @/a/x\nprint(x)\n";
+        let circle_in = |main: &str, b: &str| {
             errors(&[
-                ("p/main.sq", &main),
+                ("p/main.sq", &format!("{main}{RUN}")),
                 ("p/a.sq", "use @/b/y\npub let x = y + 1\npub fn f() -> Int { x }"),
                 ("p/b.sq", b),
             ])
         };
+        let circle = |b: &str| circle_in(main, b);
         let direct = circle("use @/a/x\nlet z = x\npub let y = z");
         assert_eq!(
             direct,
@@ -1737,7 +1739,8 @@ mod tests {
             ["p/b.sq:2:1: b/y is set before a/x (line 2 of p/a.sq), which a/f reads: define a/x first"]
         );
         assert_eq!(
-            circle(
+            circle_in(
+                "use @/a/x\nuse @/b/g\nprint(x, g())\n",
                 "use @/a/f\npub let y = one()\npub fn g() -> Int { f() + z }\nlet z = one()\nfn one() -> Int { 1 }"
             ),
             Vec::<String>::new()
@@ -1891,7 +1894,11 @@ mod tests {
         let with = |code: &str| check(&format!("use geo/R\n{code}"), "R { x: 1 }", "pub use @/a/R\n");
         assert!(with("fn R.twice(self) -> Int { self.x * 2 }")[0].contains("is not this package's"));
         assert_eq!(
-            with("trait T { fn t(self) -> Int }\nimpl T for R { fn t(self) -> Int { self.x } }"),
+            check(
+                "use geo/R\ntrait T { fn t(self) -> Int }\nimpl T for R { fn t(self) -> Int { self.x } }",
+                "R { x: 1 }.t()",
+                "pub use @/a/R\n"
+            ),
             Vec::<String>::new()
         );
         let lib = check(
@@ -1929,7 +1936,10 @@ mod tests {
             found[0].clone()
         };
         assert_eq!(
-            of("provide P {\n    use @/a/R; fn g(r: R) -> R { r }\n}\n", a),
+            of(
+                "provide P {\n    use @/a/R; fn g(r: R) -> R { r }\n}\n",
+                "pub record R { x: Int }"
+            ),
             Vec::<String>::new()
         );
         for (uses, error) in [
@@ -2000,8 +2010,11 @@ mod tests {
         );
         // Another file can have one of the same name.
         let same = errors(&[
-            ("p/main.sq", main),
-            ("p/a.sq", a),
+            (
+                "p/main.sq",
+                "use @/b/h\nprovide P {\n    use @/a/R\n    fn g(r: R) -> Int { r.x + h().byte_len() }\n}\n",
+            ),
+            ("p/a.sq", "pub record R { x: Int }"),
             (
                 "p/b.sq",
                 "record R { y: Str }\npub fn h() -> Str { R { y: \"a\" }.y }",
@@ -2135,16 +2148,16 @@ mod tests {
                 "p/a.sq:3:1: only tests call R.is_one: move it to a_test.sq, with the tests that call it",
             ]
         );
-        // What the program also uses is its own, as is what nothing uses.
-        let used = "pub fn help() -> Int { ONE }\nconst ONE = 1\nfn nobody() -> Int { ONE }\n";
+        // What the program also uses is its own.
+        let used = "pub fn help() -> Int { ONE }\nconst ONE = 1\n";
         assert_eq!(
-            only("use @/a/help\nlet x = help()\nfn y() -> Int { x }", used, test),
+            only("use @/a/help\nlet x = help()\nprint(x)", used, test),
             Vec::<String>::new()
         );
-        // So is what an unused function of its own calls.
+        // What nothing uses goes first, before what it calls.
         assert_eq!(
             only("", "fn help() -> Int { 1 }\nfn nobody() -> Int { help() }", test),
-            Vec::<String>::new()
+            ["p/a.sq:2:1: nothing calls nobody: call it, or delete it"]
         );
         // A library offers its pub items to others.
         let library = |a: &str| errors(&[("p/lib.sq", a), ("p/lib_test.sq", test)]);

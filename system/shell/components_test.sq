@@ -3,6 +3,10 @@
 const CONSOLE = "squire:console/console@0.1.0"
 const ZONES = "squire:storage/zones@0.1.0"
 
+fn import(name: Str, wants: Str) -> ComponentImport {
+    ComponentImport { name: name, interface: wants, optional: false }
+}
+
 test "a component gets the console, the clock and entropy" {
     assert_eq(links_for([]), Ok([]))
     assert_eq(links_for([import(name: CONSOLE, wants: CONSOLE)]), Ok([CONSOLE]))
