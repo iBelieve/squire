@@ -253,6 +253,9 @@ pub fn Checker.changeable_place(self, f: Str, place: Expr) -> Result<Ty, Str> {
         (Some(name), _) => match self.kind_of(name) {
             // take and replace give back what was there: a read too.
             Some(.Var) => {
+                if let .Var(of) | .Argument(of) = place.kind {
+                    self.note_local(of)
+                }
                 self.note_read(name)
                 self.note_change(name)
                 self.variable_place(name)?

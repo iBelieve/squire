@@ -132,7 +132,7 @@ test "the tools ask about a checked program" {
     let _ = checker.read(sources, [], true, "").map_err(fn(all) { all[0].message })?
     let _ = checker.files(None, true).map_err(why)?
     assert_eq(checker.repeats(1).len(), 0)
-    assert_eq(checker.problems(Some([]), true).iter().map(fn(one) { one.at.line }).to_list(), [2, 1])
+    assert_eq(checker.problems(Some([]), true).iter().map(fn(one) { one.at.line }).to_list(), [1, 2])
     assert_eq(checker.expanded([("N", Ok("1"))]).iter().map(fn(one) { one.code }).to_list(), ["const N = 1"])
     let api = checker.api(module: None, package: None).map_err(fn(all) { all[0].message })?
     assert_eq(Syntax.api_text(api), "const N = 1\n\nfn f() -> Int // pure\n")

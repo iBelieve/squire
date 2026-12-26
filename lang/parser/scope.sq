@@ -7,6 +7,7 @@ use @/lexer/Pos
 use @/notes/Note
 use @/own/collection
 use @/places/Place
+use @/tree/Name
 use @/vars_given/Stays
 use @/types/{Scheme, Ty, mono}
 
@@ -253,6 +254,9 @@ pub fn Checker.note_read(self, name: Str) {
         local.is_used = true
     }
 }
+
+/// Note whether `name`, which stands for a value here, is a local.
+pub fn Checker.note_local(self, name: Name) { name.is_local = self.local(name.means) is Some(_) }
 
 /// It changes the local `name`, if it is one.
 pub fn Checker.note_change(self, name: Str) {

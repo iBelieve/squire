@@ -271,20 +271,3 @@ provide squire:storage/CompileCache {
         put_done(store()?, key, int(size))
     }
 }
-
-/// The error of `result`, or "" if it is none.
-fn why<T>(result: Result<T, Str>) -> Str {
-    match result {
-        Ok(_) => "",
-        Err(why) => why,
-    }
-}
-
-/// All of `data`.
-fn whole(own data: Stream<Bytes, Str>) -> Result<Bytes, Str> {
-    var all = bytes(0)
-    for await part? in data {
-        all.push_bytes(part)
-    }
-    Ok(all)
-}

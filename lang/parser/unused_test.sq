@@ -1,0 +1,127 @@
+// Tests of the search for what a program does not use (unused.sq), of checked packages.
+use @/checks_test/{begun, sources}
+use @/checking/Session
+
+/// What is wrong with a package: its root, a module `m`, and that one's tests.
+fn found(session: Session, root: Str, module: Str, tests: Str, library: Bool = false) -> List<Str> {
+    let program = session.checked(sources([("", root), ("m", module), ("m_test", tests)], library)).program()
+    program.problems(Some(["served"]), repeated: false).iter().map(fn(one) { "{one.at.line}: {one.message.split_once(":").expect("it has a reason").0}" }).to_list()
+}
+
+test "what only a test uses goes to its file" {
+    let session = begun()
+    let cases: List<(Str, List<Str>)> = [
+        // A function, and what only that calls.
+        ("pub fn f() -> Int {{ 1 }}\nfn helper() -> Int {{ deeper() }}\nfn deeper() -> Int {{ f() }}", ["102: only tests call helper", "103: only tests call deeper"]),
+        // A method, a type and a variable, one of which names the other.
+        ("pub fn f() -> Int {{ 1 }}\nrecord Made {{ n: Int }}\nfn helper() -> Made {{ MADE }}\nconst OTHER = 2\nconst MADE = Made {{ n: OTHER }}", ["102: only tests use Made", "103: only tests call helper", "104: only tests use OTHER", "105: only tests use MADE"]),
+        // What the program uses too, by itself, in a string or in an impl.
+        ("pub fn f() -> Int {{ helper() }}\nfn helper() -> Int {{ N }}\nconst N = 1", []),
+        ("pub fn f() -> Int {{ print(\"{{helper()}}{{\"{{N}}\"}}\"); 1 }}\nfn helper() -> Int {{ 1 }}\nconst N = 1", []),
+        ("pub fn f() -> Int {{ 1.shown() }}\ntrait Show {{ fn shown(self) -> Int {{ helper() }} }}\nimpl Show for Int {{ fn shown(self) -> Int {{ helper() + N }} }}\nfn helper() -> Int {{ 1 }}\nconst N = 1", []),
+        // What a function that nothing uses calls cannot go to the tests either.
+        ("pub fn f() -> Int {{ 1 }}\nfn unused() -> Int {{ helper() }}\nfn helper() -> Int {{ 1 }}", ["102: nothing calls unused"]),
+        // A trait, with an impl of it for a type that only tests use.
+        ("pub fn f() -> Int {{ 1 }}\ntrait Show {{ fn shown(self) -> Int }}\nrecord Made {{ n: Int }}\nimpl Show for Made {{ fn shown(self) -> Int {{ self.n }} }}\nfn helper() -> Made {{ Made {{ n: 1 }} }}", ["102: only tests use Show", "103: only tests use Made", "105: only tests call helper"]),
+    ]
+    for (module, wrong) in cases {
+        let names = if module.contains("Show for Made") { "helper().shown()" } else { "helper()" }
+        assert_eq((module, found(session, root: "use @/m/f\nprint(f())\nfn served() {{}}", module, tests: "test \"t\" {{ let _ = {names} }}")), (module, wrong))
+    }
+}
+
+test "what others call is no helper of a test" {
+    let session = begun()
+    assert_eq(found(session, root: "use @/m/f\nprint(f())\nfn served() {{}}", module: "pub fn f() -> Int {{ let _held = Held {{ n: 2 }}; 1 }}\nresource Held {{ n: Int }}\nfn Held.drop(self) {{ helper() }}\nfn helper() {{}}", tests: "test \"t\" {{ helper(); let _ = Held {{ n: 1 }} }}"), [])
+    // A library's users call what it marks pub.
+    assert_eq(found(session, root: "pub use @/m/{{f, N}}\nfn served() {{}}", module: "pub fn f() -> Int {{ 1 }}\npub const N = 1\nconst M = 1\npub fn helper() -> Int {{ 1 }}", tests: "test \"t\" {{ let _ = helper() + N + M }}", library: true), ["103: only tests use M"])
+}
+
+test "the message names the file to move it to" {
+    let program = begun().checked(sources([("", "fn f() -> Int {{ 1 }}"), ("main_test", "test \"t\" {{ let _ = f() }}")])).program()
+    assert_eq(program.problems(Some([]), repeated: false)[0].message, "only tests call f: move it to main_test.sq, with the tests that call it")
+}
+
+/// `found` for a module with no tests, which the root calls `f` of.
+fn alone(session: Session, module: Str, library: Bool = false) -> List<Str> {
+    let root = if library { "pub use @/m/f" } else { "use @/m/f\nprint(f())\nfn served() {{}}" }
+    found(session, root, module, tests: "", library)
+}
+
+test "what nothing uses is left over" {
+    let session = begun()
+    let cases: List<(Str, List<Str>)> = [
+        // A function, a method, a type and a variable, and what only those use.
+        ("fn half() -> Int {{ deep() }}\nfn deep() -> Int {{ 1 }}", ["102: nothing calls half", "103: only unused code calls deep"]),
+        ("record P {{ n: Int }}\nfn P.half(self) -> Int {{ self.n }}\nfn P.twice(self) -> Int {{ self.n }}\nconst ONE = P {{ n: 1 }}.twice()\nconst TWO = ONE", ["102: only unused code uses P", "105: only unused code uses ONE", "106: nothing uses TWO"]),
+        // Two that only call each other, and one that calls itself.
+        ("fn a() -> Int {{ b() }}\nfn b() -> Int {{ a() }}\nfn c() -> Int {{ c() }}", ["102: only unused code calls a", "103: only unused code calls b", "104: nothing calls c"]),
+        // A trait of which no method is called.
+        ("trait Show {{ fn shown(self) -> Int }}\nimpl Show for Int {{ fn shown(self) -> Int {{ self }} }}", ["102: nothing uses Show"]),
+        // A pub one of a program is not for others, and an enum has a use of its own.
+        ("pub enum Side {{ Left, Right }}\npub fn other(side: Side) -> Bool {{ side == .Left }}", ["102: only unused code uses Side", "103: nothing calls other"]),
+        // One named with a _ is unused on purpose, with what it calls.
+        ("fn _later() -> Int {{ deep() }}\nfn deep() -> Int {{ 1 }}\nconst _N = 1", []),
+    ]
+    for (module, wrong) in cases {
+        assert_eq((module, alone(session, "pub fn f() -> Int {{ 1 }}\n{module}")), (module, wrong))
+    }
+}
+
+test "each way to use something counts" {
+    let session = begun()
+    let cases = [
+        "pub fn f() -> Int {{ let p = P {{ n: N }}; let g = twice; p.half() + P.zero().n + g(2) }}\nrecord P {{ n: Int }}\nfn P.half(self) -> Int {{ self.n }}\nfn P.zero() -> P {{ P {{ n: 0 }} }}\nfn twice(n: Int) -> Int {{ n + n }}\nconst N = 1",
+        "pub fn f() -> Int {{ match g() {{ .Left => 1, _ => 2 }} }}\nfn g() -> Side {{ .Left }}\nenum Side {{ Left, Right(Held) }}\nrecord Held {{ n: Int }}",
+        "pub fn f() -> Int {{ g() }}\nfn g(side: Option<Side> = Some(Side.Left)) -> Int {{ match side {{ None => 1, _ => 2 }} }}\nenum Side {{ Left, Right }}",
+        "pub fn f() -> Int {{ match 3 {{ N => 1, _ => 2 }} }}\nconst N = 1",
+        "pub fn f() -> Int {{ let xs: List<Alone> = []; xs.len() }}\nrecord Alone {{ n: Int }}",
+        "pub fn f() -> Int {{ g(1) }}\nfn g<T: Show>(x: T) -> Int {{ x.shown() }}\ntrait Show {{ fn shown(self) -> Int }}\nimpl Show for Int {{ fn shown(self) -> Int {{ helper() }} }}\nfn helper() -> Int {{ 1 }}",
+        // What runs as something ends, and rules that a type has.
+        "pub fn f() -> Int {{ let _held = Held {{ n: 1 }}; 1 }}\nresource Held {{ n: Int }}\nfn Held.drop(self) {{ helper() }}\nfn helper() {{}}",
+        "pub fn f() -> Int {{ g(Small(1)) }}\nfn g(n: Small) -> Int {{ n }}\ntype Small = Int where self < MOST\nconst MOST = 5",
+        "pub fn f() -> Int {{ g(1) }}\nfn g(n: Int) -> Int requires n < MOST {{ n }}\nconst MOST = 5",
+        "pub fn f() -> Int {{ show(1) }}\nfn show<comptime T>(_x: T) -> Int {{ helper() }}\nfn helper() -> Int {{ 1 }}",
+    ]
+    for module in cases {
+        assert_eq((module, alone(session, module)), (module, []))
+    }
+}
+
+test "a local with the name of a function is no use of it" {
+    let session = begun()
+    let root = fn(code: Str) { "fn served() {{ {code} }}\nfn setter() -> Int {{ 1 }}" }
+    let tests = "test \"t\" {{ assert_eq(setter(), 1) }}"
+    let of = fn(code: Str, its_tests: Str) { session.checked(sources([("", root(code)), ("main_test", its_tests)])).program().problems(Some(["served"]), repeated: false).iter().map(fn(one) { one.message.split_once(":").expect("it has a reason").0 }).to_list() }
+    for code in ["let setter = 1; print(setter)", "let setter = fn() {{ 1 }}; print(setter())", "var setter = 1; setter = 2; print([setter])", "for setter in [1] {{ print(setter) }}", "var setter = [1]; setter[0] = 2; setter.push(1); let old = replace(setter, [2]); print([old, setter])"] {
+        assert_eq((code, of(code, tests)), (code, ["only tests call setter"]))
+        assert_eq((code, of(code, "")), (code, ["nothing calls setter"]))
+    }
+    assert_eq(of("print(setter())", tests), [])
+    assert_eq(of("let x = {{ let setter = 1; setter }}; print(x + setter())", ""), [])
+}
+
+test "a type parameter with the name of a type is no use of it" {
+    let root = "use @/m/f\nprint(f(1))\nfn served() {{}}\nrecord Kind {{ n: Int }}"
+    assert_eq(found(begun(), root, module: "pub fn f<Kind>(x: Kind) -> Kind {{ let y: Kind = x; y }}", tests: ""), ["4: nothing uses Kind"])
+}
+
+test "a variable that code only sets is not used" {
+    let session = begun()
+    let of = fn(code: Str) { alone(session, "pub fn f() -> Int {{ {code} }}\nvar count = 0") }
+    assert_eq(of("count = 1; count += 1; 1"), ["102: nothing uses count, though code sets it"])
+    assert_eq(of("count += 1; count"), [])
+    // That a resource is there does something.
+    assert_eq(alone(session, "pub fn f() -> Int {{ 1 }}\nresource Held {{ n: Int }}\nlet held = Held {{ n: 1 }}"), [])
+}
+
+test "a library has more than it uses, in what is pub" {
+    let session = begun()
+    let module = "pub fn f() -> Int {{ 1 }}\npub fn g() -> Int {{ N }}\npub record P {{ n: Int }}\npub fn P.half(self) -> Int {{ self.n }}\nfn P.twice(self) -> Int {{ self.n }}\nconst N = 1\npub fn show<comptime T>(_x: T) -> Int {{ helper() }}\nfn helper() -> Int {{ 1 }}"
+    assert_eq(alone(session, module, library: true), ["105: nothing calls P.twice"])
+}
+
+test "what is there for the tests has a use too" {
+    let session = begun()
+    assert_eq(found(session, root: "use @/m/f\nprint(f())\nfn served() {{}}", module: "pub fn f() -> Int {{ 1 }}", tests: "fn made() -> Int {{ N }}\nfn left() -> Int {{ N }}\nconst N = 1\nconst M = 1\ntest \"t\" {{ let _ = made() }}"), ["202: nothing calls left", "204: nothing uses M"])
+}

@@ -562,6 +562,21 @@ const CODES: List<Code> = [
         ],
     },
     Code {
+        name: "unused-code",
+        title: "a function, type or variable nothing uses",
+        patterns: ["nothing calls", "nothing uses", "only unused code"],
+        explain: [
+            "What a package or a component defines at the top level, and no code that can run comes to,",
+            "is an error: the code meant to use it is missing, or it is left over. Use it, or delete",
+            "it. Code can run if other components call it, if it runs by itself (a drop, a trait's",
+            "methods), or if code that can run names it: two functions that only call each other are",
+            "both unused, and so is a variable that code only sets. A library's pub items are for who",
+            "uses it. A program of one file can have more than it uses, as code at the prompt does.",
+            "",
+            r"fn half(n: Int) -> Int { n / 2 }   // delete it, if no code calls half",
+        ],
+    },
+    Code {
         name: "unused-name",
         title: "a local name (or type parameter) nothing uses",
         patterns: ["never uses its type parameter", "is never used", "is never called"],

@@ -18,7 +18,7 @@
 //! too: a function that is complex and too little tested (`risky-code`:
 //! [`lang::risk`]), and one that other components can call but no test does
 //! (`untested-export`); and what only they use, but the program has
-//! (`test-only`). Not with `--only`, which leaves tests out.
+//! (`test-only`), or nothing does (`unused-code`). Not with `--only`, which leaves tests out.
 //!
 //! With `--timing`, it runs the tests that make a secret (`secret(x)`)
 //! compiled, under Valgrind, and one fails if the time it takes shows a
@@ -289,7 +289,7 @@ fn test_file(
     totals.unsuited.extend(found.unsuited);
     // What the tests leave out says nothing if some did not run to the end.
     if which.only.is_none() && totals.failed == 0 {
-        let mut errors = checked.only_tested();
+        let mut errors = checked.unused();
         errors.extend(suite.untested());
         errors.sort_by_key(|d| (d.line, d.col));
         totals.broken += usize::from(!errors.is_empty());
@@ -578,7 +578,7 @@ mod tests {
         let tests = move || {
             let mut found = crate::check_source(&source, &wit).unwrap();
             // The tests here are short: what they call is beside them.
-            found.retain(|d| d.code != "test-only");
+            found.retain(|d| d.code != "test-only" && d.code != "unused-code");
             assert_eq!(found, []);
             let suite = suite(&source, &wit).unwrap();
             let compiled = Compiled::new(&suite).unwrap();

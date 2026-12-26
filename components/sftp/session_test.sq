@@ -15,7 +15,6 @@ const READDIR = 12
 const REMOVE = 13
 const MKDIR = 14
 const RMDIR = 15
-const REALPATH = 16
 const STAT = 17
 
 // How to open a file.

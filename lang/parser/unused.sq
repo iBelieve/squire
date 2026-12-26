@@ -1,0 +1,420 @@
+// Functions, types and variables that the program does not use.
+//
+// It uses what others call, what runs by itself, and all that those name. What it never comes
+// to is an error: to delete, if nothing uses it, or if only tests do, to move to a file of
+// tests (package.sq). What is there for the tests is one too if they never come to it.
+//
+// This goes by what each name means, as the checker found it: a local variable with the name
+// of a function is no use of that. A variable that code only sets is not used either, unless
+// it holds a resource.
+//
+// Not everything says who calls it. A trait's methods, a `drop`, what reads a data file
+// (`from_sqd`) and the functions that the compiler writes are used if their type is. A
+// library's `pub` items are for who uses it. And a name that starts with _ says that it is
+// unused on purpose.
+use @/comptime/copy_of
+use @/lexer/Pos
+use @/package/{Placed, Problem, Sources}
+use @/rules/{kept_by, made_by}
+use @/scope/{is_ignored, method_parts, own_name}
+use @/tree/{CaseName, Expr, FieldDef, Function, Generic, Maker, Pattern, Stmt, StmtKind, Type, TypeDef}
+use @/walk/{Node, each_node, stmts}
+
+/// A statement of the top level.
+class Item {
+    stmt: Stmt,
+    /// What it defines.
+    names: List<Str>,
+    /// Whether it is only there for the tests: one of them, in a file of them or in a fake.
+    is_for_tests: Bool,
+    /// Whether it is used whether or not something names it.
+    var is_root: Bool,
+    /// The types whose use is one of it too: of a `drop`, its resource. An `impl` needs its
+    /// type and its trait, if they are the program's.
+    needs: List<Str>,
+    uses: Uses,
+}
+
+/// What code names. A method that is not known, in code that was not checked, is `.name`: it
+/// may be any of that name.
+class Uses {
+    var names: Set<Str>,
+    /// The variables that it sets, and does no more with there.
+    var set: Set<Str>,
+    /// Its type parameters, which are no types of the program.
+    var params: Set<Str>,
+}
+
+/// A program, and what it comes to.
+class Search {
+    items: List<Item>,
+    /// The items that each name uses, by their places: the one that defines it, and those that
+    /// need it.
+    var by_name: Map<Str, List<Int>>,
+    /// The trait of each method in an `impl`: calling one uses that.
+    var traits: Map<Str, Str>,
+}
+
+/// What some code comes to: names, and the items that have them.
+class Reached {
+    var names: Set<Str>,
+    var items: Set<Int>,
+}
+
+/// What is wrong with `program`, a program's own checked code with its tests: what it does not
+/// use. `called` names what other components call, with the types that they know, and `holding`
+/// the variables that hold a resource.
+pub fn unused(sources: Sources, program: List<Placed>, called: List<Str>, holding: List<Str>) -> List<Problem> {
+    let is_given = Set.from((called + holding).iter())
+    let items = program.iter().map(fn(one) { Item.new(one, sources, is_given) }).to_list()
+    let search = Search.new(items)
+    let roots = items.iter().enumerate().filter(fn(one) { one.1.is_root }).map(fn(one) { one.0 }).to_list()
+    let used = search.reached(roots, with_tests: false)
+    let all = search.reached(roots, with_tests: true)
+    let dead = search.reached(items.iter().enumerate().filter(fn(one) { !all.items.contains(one.0) && !(one.1.stmt.kind is .Impl(_)) }).map(fn(one) { one.0 }).to_list(), with_tests: true)
+    // Of a function with a copy for each type, one use is enough.
+    let live = Set.from(all.items.iter().map(fn(i) { items[i].stmt.at }))
+    let read = search.read(all)
+    var problems: List<Problem> = []
+    var seen: Set<Pos> = Set()
+    for (i, item) in items.iter().enumerate() {
+        let at = item.stmt.at
+        if item.is_root || item.names.len() == 0 || seen.contains(at) {
+            continue
+        }
+        let verb = if (item.stmt.kind is .Fn(_)) { "call" } else { "use" }
+        for name in item.names {
+            let shown = shown(name)
+            let message = if !live.contains(at) {
+                // Its type says it for all of them.
+                if item.needs.iter().any(fn(of) { search.defines(of) && !all.names.contains(of) }) {
+                    continue
+                }
+                if search.is_named_in(name, items: dead.items, but: i) {
+                    "only unused code {verb}s {shown}: delete it too"
+                } else {
+                    "nothing {verb}s {shown}: {verb} it, or delete it"
+                }
+            } else if (item.stmt.kind is .Let { .. } | .Unpack { .. }) && !read.contains(name) {
+                if !all.names.contains(name) { "nothing uses {shown}: use it, or delete it" } else { "nothing uses {shown}, though code sets it: use it, or delete it and what sets it" }
+            } else if !item.is_for_tests && !used.items.contains(i) && !dead.names.contains(name) {
+                // What unused code uses cannot go to the tests either.
+                "only tests {verb} {shown}: move it to {sources.tests_for(at.line)}, with the tests that {verb} it"
+            } else {
+                continue
+            }
+            seen.insert(at)
+            problems.push(Problem { at, message, is_syntax: false })
+        }
+    }
+    problems
+}
+
+/// A name as the code has it: a copy's of a function with comptime parameters is that one's.
+fn shown(name: Str) -> Str { own_name(match copy_of(name) { Some((of, _)) => of, None => name }) }
+
+fn Item.new(one: Placed, sources: Sources, called: Set<Str>) -> Item {
+    let stmt = one.stmt
+    let names = names_of(stmt.kind)
+    let is_for_tests = (stmt.kind is .Test { .. }) || one.in_fake || sources.is_for_tests(one.file)
+    let owner = match stmt.kind { .Fn(def) => owner_of(def), _ => None }
+    let runs = match stmt.kind { .Fn(def) => runs_by_itself(def, names[0]), .Impl(_) => true, _ => false }
+    let is_root = !runs && (names.len() == 0 || one.in_fake || (sources.library && stmt.public) || names.iter().any(fn(name) { called.contains(name) || is_ignored(shown(name)) }))
+    let uses = Uses { names: Set(), set: Set(), params: Set() }
+    uses.add(stmt.kind)
+    Item {
+        stmt, names: if runs { [] } else { names }, is_for_tests, uses,
+        is_root: is_root || (runs && owner is None && !(stmt.kind is .Impl(_))),
+        needs: match stmt.kind { .Impl(def) => [def.trait_name.means, def.target.means], _ => match owner { Some(of) => [of], None => [] } },
+    }
+}
+
+fn names_of(kind: StmtKind) -> List<Str> {
+    match kind {
+        .Let { name, .. } if name.text != "_" => [name.means],
+        .Unpack { pattern, .. } => pattern.names().iter().map(fn(name) { name.means }).to_list(),
+        .Type(def) => [def.name.means],
+        .Trait(def) => [def.name.means],
+        .Fn(def) => [def.title()],
+        _ => [],
+    }
+}
+
+/// The type that a function is of: that of a method, or of the rules that it checks.
+fn owner_of(def: Function) -> Option<Str> {
+    match (kept_by(def), made_by(def), method_parts(def.title())) {
+        (Some(of), _, _) | (_, Some(of), _) => Some(of),
+        (_, _, Some((of, _))) => Some(of),
+        _ => None,
+    }
+}
+
+/// Whether code calls it without a name for it.
+fn runs_by_itself(def: Function, name: Str) -> Bool {
+    def.of_layout || kept_by(def) is Some(_) || made_by(def) is Some(_) || name.ends_with(".drop") || name.ends_with(".from_sqd")
+}
+
+fn Search.new(items: List<Item>) -> Search {
+    let search = Search { items, by_name: Map(), traits: Map() }
+    var methods: Map<Str, List<Str>> = Map()
+    for (i, item) in items.iter().enumerate() {
+        for name in item.names {
+            search.names(name, i)
+            if (item.stmt.kind is .Fn(_)) and let Some((_, method)) = method_parts(name) {
+                search.names(".{method}", i)
+            }
+        }
+        if item.names.len() == 0 {
+            for name in item.needs {
+                search.names(name, i)
+            }
+        }
+        if let .Trait(def) = item.stmt.kind {
+            let _ = methods.insert(def.name.means, def.methods.iter().map(fn(method) { method.def.title() }).to_list())
+        }
+    }
+    for item in items {
+        if let .Impl(def) = item.stmt.kind {
+            // One of what others define.
+            item.is_root = !item.needs.iter().any(fn(name) { search.defines(name) })
+            for method in methods.get(def.trait_name.means).unwrap_or([]) {
+                let name = match method_parts(method) { Some((_, last)) => last, None => method }
+                let _ = search.traits.insert("{def.target.means}.{name}", def.trait_name.means)
+                let _ = search.traits.insert(".{name}", def.trait_name.means)
+            }
+        }
+    }
+    search
+}
+
+fn Search.names(self, name: Str, item: Int) {
+    if self.by_name.contains_key(name) {
+        self.by_name[name].push(item)
+    } else {
+        let _ = self.by_name.insert(name, [item])
+    }
+}
+
+/// Whether `name` is the program's own.
+fn Search.defines(self, name: Str) -> Bool { self.by_name.get(name).unwrap_or([]).iter().any(fn(i) { self.items[i].names.contains(name) }) }
+
+/// What the items at `starts` come to, with those that are there for the tests or not.
+fn Search.reached(self, starts: List<Int>, with_tests: Bool) -> Reached {
+    let found = Reached { names: Set(), items: Set() }
+    var next = list(starts)
+    while next.len() > 0 {
+        let i = next.pop()
+        let item = self.items[i]
+        // An `impl` for a type that nothing uses, or of such a trait, waits.
+        if found.items.contains(i) || (item.is_for_tests && !with_tests) || (item.names.len() == 0 && item.needs.iter().any(fn(name) { self.defines(name) && !found.names.contains(name) })) {
+            continue
+        }
+        found.items.insert(i)
+        var names = item.names + item.uses.names.iter().to_list() + item.uses.set.iter().to_list()
+        if item.names.len() > 0 {
+            names.push_all(item.needs)
+        }
+        while names.len() > 0 {
+            let name = names.pop()
+            if found.names.contains(name) {
+                continue
+            }
+            found.names.insert(name)
+            next.push_all(self.by_name.get(name).unwrap_or([]))
+            if let Some(of) = self.traits.get(name) {
+                names.push(of)
+            }
+        }
+    }
+    found
+}
+
+/// What the code in `reached` names, but for what it only sets.
+fn Search.read(self, reached: Reached) -> Set<Str> {
+    var names: Set<Str> = Set()
+    for i in reached.items.iter() {
+        let item = self.items[i]
+        names = names.union(item.uses.names)
+        if item.is_root {
+            names = names.union(Set.from(item.names.iter()))
+        }
+    }
+    names
+}
+
+/// Whether one of `items` names it, besides the one at `but`.
+fn Search.is_named_in(self, name: Str, items: Set<Int>, but: Int) -> Bool {
+    items.iter().any(fn(i) { i != but && self.items[i].uses.names.contains(name) && !self.items[i].needs.contains(name) })
+}
+
+/// Add what a statement of the top level names.
+fn Uses.add(self, kind: StmtKind) {
+    match kind {
+        .Type(def) => self.type_def(def),
+        .Trait(def) => for method in def.methods { self.function(method.def) },
+        .Impl(def) => {
+            self.bounds(def.generics)
+            for method in def.methods {
+                self.function(method)
+            }
+        }
+        .Fn(def) => self.function(def),
+        .Test { body, .. } => self.code(stmts(body)),
+        _ => {
+            self.statement(kind)
+            self.code(Node.Stmt(Stmt { at: Pos { line: 1, col: 1 }, end: 1, public: false, kind }).parts(into_functions: true))
+        }
+    }
+}
+
+fn Uses.type_def(self, def: TypeDef) {
+    self.bounds(def.generics)
+    match def.body {
+        .Record(fields) | .Class(fields) | .Resource(fields) => self.fields(fields),
+        .Refined(base) => self.ty(base),
+        .Enum(cases) => for case in cases {
+            match case.holds {
+                .Nothing => {}
+                .One(ty) => self.ty(ty),
+                .Fields(fields) => self.fields(fields),
+            }
+        },
+    }
+    self.code(def.defaults.iter().map(fn(field) { Node.Expr(field.value) }).to_list())
+}
+
+fn Uses.fields(self, fields: List<FieldDef>) {
+    for field in fields {
+        self.ty(field.ty)
+    }
+}
+
+fn Uses.bounds(self, generics: List<Generic>) {
+    for generic in generics {
+        self.params.insert(generic.name)
+        for bound in generic.traits {
+            self.names.insert(bound.means)
+        }
+    }
+}
+
+fn Uses.function(self, def: Function) {
+    self.signature(def)
+    self.code(stmts(def.body))
+}
+
+/// What a function names besides its code.
+fn Uses.signature(self, def: Function) {
+    self.bounds(def.generics)
+    if let Some(of) = def.receiver {
+        self.ty(of)
+    }
+    for param in def.params {
+        if let Some(ty) = param.ty {
+            self.ty(ty)
+        }
+        if let Some(value) = param.default {
+            self.code([.Expr(value)])
+        }
+    }
+    if let Some(ty) = def.ret {
+        self.ty(ty)
+    }
+}
+
+fn Uses.ty(self, ty: Type) {
+    match ty {
+        .Named { name, args } => {
+            if !self.params.contains(name.means) {
+                self.names.insert(name.means)
+            }
+            self.types(args)
+        }
+        .Fn { params, ret, .. } => {
+            self.types(params)
+            if let Some(given) = ret {
+                self.ty(given)
+            }
+        }
+        .Tuple(parts) => self.types(parts),
+        .Lent(one) => self.ty(one),
+    }
+}
+
+fn Uses.types(self, types: List<Type>) {
+    for ty in types {
+        self.ty(ty)
+    }
+}
+
+fn Uses.code(self, code: List<Node>) {
+    each_node(code, into_functions: true, fn(node) {
+        match node {
+            .Stmt(stmt) => self.statement(stmt.kind),
+            .Expr(expr) => self.expr(expr),
+        }
+    })
+}
+
+/// What a statement names besides the expressions in it.
+fn Uses.statement(self, kind: StmtKind) {
+    match kind {
+        .Let { ty: Some(ty), .. } => self.ty(ty),
+        .Unpack { pattern, .. } | .LetElse { pattern, .. } => self.pattern(pattern),
+        .Fn(def) => self.signature(def),
+        .Assign { target: Expr { kind: .Var(name), .. }, .. } if !name.is_local => self.set.insert(name.means),
+        _ => {}
+    }
+}
+
+fn Uses.expr(self, expr: Expr) {
+    match expr.note.callee {
+        Some(.Method(name) | .Static(name)) => self.names.insert(name),
+        Some(_) => {}
+        // It may be of any type, if nothing checked it.
+        None if expr.note.ty is None => match expr.kind {
+            .Method { name, .. } | .Field { name, .. } => self.names.insert(".{name}"),
+            .Call { callee: Expr { kind: .Var(name), .. }, .. } => self.names.insert("{name.means}.new"),
+            _ => {}
+        },
+        None => {}
+    }
+    match expr.runs() {
+        .Var(name) | .Argument(name) if !name.is_local => self.names.insert(name.means),
+        .Case(case) => self.case(case),
+        .Record { maker, .. } => self.maker(maker),
+        .Fn(def) => self.signature(def),
+        .Match { arms, .. } => for arm in arms { self.pattern(arm.pattern) },
+        .WhileLet { pattern, .. } => self.pattern(pattern),
+        _ => {}
+    }
+}
+
+fn Uses.case(self, case: CaseName) { self.names.insert(case.owner.means) }
+
+fn Uses.maker(self, maker: Maker) {
+    match maker {
+        .Record(name) => self.names.insert(name.means),
+        .Case(case) => self.case(case),
+    }
+}
+
+fn Uses.pattern(self, pattern: Pattern) {
+    match pattern {
+        .Const(name) => self.names.insert(name.means),
+        .Case { case, inner } => {
+            self.case(case)
+            if let Some(within) = inner {
+                self.pattern(within)
+            }
+        }
+        .Fields { maker, fields, .. } => {
+            self.maker(maker)
+            for field in fields {
+                self.pattern(field.pattern)
+            }
+        }
+        .Tuple(parts) | .Or(parts) => for part in parts { self.pattern(part) },
+        _ => {}
+    }
+}

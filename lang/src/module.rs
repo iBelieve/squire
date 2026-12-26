@@ -181,6 +181,9 @@ pub struct Descriptor {
     /// In a package file, the interfaces it defines: those whose WIT is
     /// generated from it.
     pub contracts: Vec<String>,
+    /// In a package file, what its `interface` blocks have, which others serve and
+    /// call: their functions (`Todos.add`).
+    pub described: Vec<String>,
     /// The streams its imports and exports pass ([`AbiType::Stream`]), by
     /// the type of error each can end with.
     pub streams: Vec<Option<AbiType>>,
@@ -1603,6 +1606,9 @@ pub fn checked_file(desc: &Descriptor, prove: bool) -> Result<crate::diag::Check
             called.extend(desc.types.iter().map(|ty| ty.name().into()));
             let served = desc.exports.iter().filter_map(|f| f.interface.as_deref());
             called.extend(served.map(type_name));
+            // A contract is for who serves it or calls it.
+            let blocks = [&desc.defined, &desc.contracts, &desc.described];
+            called.extend(blocks.into_iter().flatten().cloned());
             let mut checked = crate::diag::Checked {
                 todos: todos(),
                 called: Some(called),
