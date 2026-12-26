@@ -4,17 +4,22 @@
 // has a Lock, or is in the prelude's `finish`, it is done with that first; the tasks of its
 // `at_once` stop before it. Its `defer`s run then, and can wait themselves, for as long as the
 // one that stopped it says: a task of their own, the limiter, ends them after that.
+//
+// The end of a `within`'s time is such a request too, but only for the code in it: the task then
+// goes on with the else (`end_held` in run_owners.sq). So it does not wait for what the `within`
+// is itself in, a Lock or a `defer`.
 use @/run_machine/Machine
-use @/run_state/{Job, Stop}
+use @/run_state/{Frame, Job, Stop, Within}
+use @/run_value/Value
+use @/timed/CLEANUP
 
-/// The prelude's function that waits until the cleanup of stopped work has taken too long, and
-/// ends it.
+/// The prelude's function that waits until a time limit is over, and ends what has it.
 let LIMIT_CLEANUP = "__limit_cleanup"
 
-/// How long that can take, in nanoseconds, unless `within` says so.
-let CLEANUP = 1_000_000_000
+fn Stop.new(root: Job, cleanup: Int) -> Stop { Stop { root, cleanup, limiter: None, is_over: false, within: None } }
 
-fn Stop.new(root: Job, cleanup: Int) -> Stop { Stop { root, cleanup, limiter: None, is_over: false } }
+/// The `within` whose end it is for the task, if it runs that itself.
+fn Stop.within_of(self, task: Job) -> Option<Within> { if self.root === task { self.within } else { None } }
 
 /// `task` and `other` are the same, if there is such a one.
 fn is_one(task: Option<Job>, other: Job) -> Bool { match task { Some(one) => one === other, None => false } }
@@ -35,13 +40,13 @@ fn Machine.ask(self, task: Job, stop: Stop) {
     if !task.has_stop(stop) {
         task.stops.push(stop)
     }
-    if task.cleaning > 0 {
-        self.limit_cleanup(task)
-    }
+    self.limit_cleanup(task)
     if task.is_stopping {
         // What it waits for ends as the earliest of these says.
-        for kid in task.waits_for() {
-            self.ask(kid, stop)
+        if task.finished_for(stop) {
+            for kid in task.waits_for() {
+                self.ask(kid, stop)
+            }
         }
     } else if !is_one(self.turn, task) {
         self.stop_waiting(task)
@@ -53,20 +58,28 @@ fn Job.has_stop(self, stop: Stop) -> Bool { self.stops.iter().any(fn(one) { one 
 /// The tasks that it started with `at_once` and waits for.
 fn Job.waits_for(self) -> List<Job> { self.kids.iter().filter(fn(kid) { !kid.is_done }).to_list() }
 
-/// Whether it is in a `defer` that can wait, and may go on with that.
-fn Job.cleans(self) -> Bool { self.cleaning > 0 && !self.stops.iter().any(fn(stop) { stop.is_over }) }
+/// Whether it is done with all that it finishes before `stop` stops it.
+fn Job.finished_for(self, stop: Stop) -> Bool { self.finishing <= match stop.within_of(self) { Some(within) => within.finishing, None => 0 } }
+
+/// Whether it is in a `defer` that can wait, which `stop` gives time.
+fn Job.cleans_for(self, stop: Stop) -> Bool { self.cleaning > match stop.within_of(self) { Some(within) => within.cleaning, None => 0 } }
+
+/// Whether it is to stop where it waits, rather than finish something or clean up first.
+fn Job.can_stop(self) -> Bool { self.stops.iter().any(fn(stop) { self.finished_for(stop) && (stop.is_over || !self.cleans_for(stop)) }) }
 
 /// If the task waits, is to stop, and can: the tasks that it waits for stop first, or else it
 /// runs next, to stop.
 pub fn Machine.stop_waiting(self, task: Job) {
-    if task.stops.len() == 0 || task.cleans() || task.finishing > 0 || task.is_ready || task.is_stopping || task.is_done {
+    if task.stops.len() == 0 || task.is_ready || task.is_stopping || task.is_done || !task.can_stop() {
         return nil
     }
     task.is_stopping = true
     let kids = task.waits_for()
     for kid in kids {
         for stop in list(task.stops) {
-            self.ask(kid, stop)
+            if task.finished_for(stop) {
+                self.ask(kid, stop)
+            }
         }
     }
     if kids.len() == 0 && self.looking.iter().any(fn(other) { other === task }) {
@@ -90,15 +103,14 @@ pub fn Machine.stop_others(self, cleanup: Int) {
 pub fn Machine.finish(self, starts: Bool) -> Bool {
     let task = self.task
     task.finishing += if starts { 1 } else { -1 }
-    if task.finishing > 0 {
-        return false
-    }
     // The limit of its cleanup does not count that: where the clock of one runs already, for
-    // others, it has one of its own.
-    if task.cleaning == 0 {
-        task.stops = task.stops.iter().map(fn(stop) { if stop.limiter is Some(_) { Stop.new(task, stop.cleanup) } else { stop } }).to_list()
+    // others, it has one of its own. (That of a `within` of its own is that already.)
+    if task.finishing == 0 && task.cleaning == 0 {
+        task.stops = task.stops.iter().map(fn(stop) { if stop.limiter is Some(_) && stop.within_of(task) is None { Stop.new(task, stop.cleanup) } else { stop } }).to_list()
     }
-    task.stops.len() > 0 && !task.cleans()
+    // What it finished may have been part of its cleanup.
+    self.limit_cleanup(task)
+    task.can_stop()
 }
 
 // Cleanup: what a `defer` does as its task stops.
@@ -106,51 +118,69 @@ pub fn Machine.finish(self, starts: Bool) -> Bool {
 /// The running task starts a `defer` that can wait, or ends it.
 pub fn Machine.clean(self, starts: Bool) {
     let task = self.task
-    // One in work that is finished first is part of that.
-    if task.finishing > 0 {
-        return nil
-    }
     if !starts {
         task.cleaning -= 1
         return nil
     }
     task.cleaning += 1
     task.is_stopping = false
-    if task.stops.len() > 0 {
-        self.limit_cleanup(task)
-    }
+    self.limit_cleanup(task)
 }
 
-/// The task is to stop, and is in a `defer` that can wait: it can go on for as long as its
+/// If the task is to stop, and is in a `defer` that can wait, it can go on for as long as its
 /// cleanup may take.
 fn Machine.limit_cleanup(self, task: Job) {
     for stop in task.stops {
-        if stop.limiter is None {
-            let limiter = Job.new(None, 0)
-            limiter.limits = Some(stop)
-            stop.limiter = Some(limiter)
-            self.works.push(limiter)
-            self.queue.push(limiter)
+        if stop.limiter is None && task.finished_for(stop) && task.cleans_for(stop) {
+            stop.limiter = Some(self.wait_for(stop))
         }
     }
 }
 
-/// The code of a task that ends the cleanup of others, as it starts.
+/// A task that waits for one of the limits of `stop`.
+fn Machine.wait_for(self, stop: Stop) -> Job {
+    let limiter = Job.new(None, 0)
+    limiter.limits = Some(stop)
+    self.works.push(limiter)
+    self.queue.push(limiter)
+    limiter
+}
+
+/// The task, if any, need not wait for the end of a limit any more.
+fn Machine.not_needed(self, limiter: Option<Job>) {
+    if let Some(task) = limiter and !task.is_done {
+        self.ask(task, Stop.new(task, CLEANUP))
+    }
+}
+
+/// The code of a task that waits for a limit, as it starts.
 pub fn Machine.start_limiter(self, limiter: Job) -> Result<Nil, Str> {
     let Some(.Fn(closure)) = self.program.global(LIMIT_CLEANUP).value else { return Err("no function {LIMIT_CLEANUP}") }
     limiter.at = Some(self.frame(closure, [], .Task(limiter), None)?)
     Ok(nil)
 }
 
-/// `__cleanup_limit()`, in the task that ends it.
-pub fn Machine.cleanup_limit(self) -> Int { match self.task.limits { Some(stop) => stop.cleanup, None => CLEANUP } }
+/// `__cleanup_limit()`, in the task that waits for one.
+pub fn Machine.cleanup_limit(self) -> Int {
+    let Some(stop) = self.task.limits else { return CLEANUP }
+    match stop.within { Some(within) if is_one(within.timer, self.task) => within.limit, _ => stop.cleanup }
+}
 
 /// `__cleanup_over()`: the time that the running task waited for is over.
 pub fn Machine.cleanup_over(self) {
-    if let Some(stop) = take(self.task.limits) {
-        stop.is_over = true
-        self.end_cleanup(stop.root, stop)
+    let Some(stop) = take(self.task.limits) else { return nil }
+    if let Some(within) = stop.within {
+        // As it heard of that, the code may have come to its end.
+        if within.has_ended {
+            return nil
+        }
+        if is_one(within.timer, self.task) {
+            within.is_up = true
+            return self.ask(stop.root, stop)
+        }
     }
+    stop.is_over = true
+    self.end_cleanup(stop.root, stop)
 }
 
 /// The task, or those that it waits for as it stops, clean up no more.
@@ -169,8 +199,51 @@ fn Machine.end_cleanup(self, task: Job, stop: Stop) {
 /// The task ended: nothing waits for the end of its cleanup any more.
 pub fn Machine.cleaned_up(self, task: Job) {
     for stop in take(task.stops) {
-        if stop.root === task and let Some(limiter) = stop.limiter and !limiter.is_done {
-            self.ask(limiter, Stop.new(limiter, CLEANUP))
+        if stop.root === task {
+            self.not_needed(stop.limiter)
         }
     }
+}
+
+// Time limits: code of a task that has so many nanoseconds.
+
+/// The code of a `within` starts in the frame: gives what that holds until it ends.
+pub fn Machine.within_starts(self, frame: Frame, limit: Value, cleanup: Value) -> Result<Value, Str> {
+    let (.Integer { n: time, .. }, .Integer { n: for_cleanup, .. }) = (limit, cleanup) else { return Err("a time limit is an Int") }
+    if time < 0 || for_cleanup < 0 {
+        return Err("a time limit is 0 or more")
+    }
+    let task = self.task
+    let within = Within { limit: time, finishing: task.finishing, cleaning: task.cleaning, was_stopped: frame.is_stopped, timer: None, is_up: false, has_ended: false }
+    let stop = Stop { within: Some(within), ..Stop.new(task, for_cleanup) }
+    self.untimed.push(stop)
+    Ok(.Hidden(.Limit(stop)))
+}
+
+/// A task had its turn: the time runs for the code that waits now.
+pub fn Machine.start_timers(self) {
+    for stop in take(self.untimed).rev() {
+        if let Some(within) = stop.within {
+            within.timer = Some(self.wait_for(stop))
+        }
+    }
+}
+
+/// The code of a `within`, which has that `stop`, ended in the running task, or is left. Gives
+/// whether its time was up, and the task goes on if it stopped there.
+pub fn Machine.within_ends(self, stop: Stop, within: Within) -> Bool {
+    let task = self.task
+    within.has_ended = true
+    // What stopped in it did not end what it was finishing and cleaning.
+    task.finishing = within.finishing
+    task.cleaning = within.cleaning
+    self.untimed = self.untimed.iter().filter(fn(one) { one !== stop }).to_list()
+    self.not_needed(within.timer)
+    self.not_needed(stop.limiter)
+    if !within.is_up {
+        return false
+    }
+    task.stops = task.stops.iter().filter(fn(one) { one !== stop }).to_list()
+    task.is_stopping = false
+    !task.can_stop()
 }

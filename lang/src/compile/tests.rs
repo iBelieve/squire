@@ -4551,6 +4551,8 @@ fn time_limits_stop_work() {
         "cleanup",
         "cleanup-in-cleanup",
         "after-the-others",
+        "in-place",
+        "limits-in-limits",
         "rounds",
         "locks",
         "nested",

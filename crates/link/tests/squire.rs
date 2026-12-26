@@ -290,7 +290,7 @@ fn work() {
 
 fn answer() {
     while true {
-        await until(fn() { asked > answered })
+        await until asked > answered
         answered += u32(1)
     }
 }

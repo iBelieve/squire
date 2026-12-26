@@ -205,6 +205,8 @@ pub class Gen {
     var frames: List<List<(Int, Ty)>>,
     /// The lists that loops are walking, and those that names only read, each with its frame.
     var walking: List<(Int, Walk)>,
+    /// The time limits that the code is in, as locals with rt.wat's `$stop`, each with its frame.
+    var limits: List<(Int, Int)>,
     /// The values in locals that code uses where they stay, innermost last, each with its
     /// frame: leaving the frame ends that.
     var lends: List<(Int, (Int, Ty))>,
@@ -245,6 +247,7 @@ pub fn Gen.new(c: Compiler, name: Str, copy: For, params: List<Val>, ret: Ty) ->
         depth: 0,
         frames: [],
         walking: [],
+        limits: [],
         lends: [],
         reading: [],
         scratch: [],

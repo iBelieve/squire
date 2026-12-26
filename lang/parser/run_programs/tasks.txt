@@ -46,7 +46,7 @@ print("stopped")
 class Flag { var up: Bool }
 let flag = Flag { up: false }
 fn raise() { await yield_now(); flag.up = true; print("raised") }
-let _ = await at_once([fn() { await until(fn() { flag.up }); print("saw it") }, fn() { await raise() }])
+let _ = await at_once([fn() { await until flag.up; print("saw it") }, fn() { await raise() }])
 let lock = Lock([1])
 fn use_it(name: Str) { await lock.hold(fn(xs) { print("{name} has {xs}"); await yield_now(); print("{name} done") }) }
 let _ = await at_once([fn() { await use_it("a") }, fn() { await use_it("b") }])
@@ -102,7 +102,21 @@ await main()
 > going on
 > stops: index 3 is out of range (the length is 1)
 ---
-fn waits() { await until(fn() { false }) }
+resource Tool { name: Str }
+fn Tool.drop(self) { print("drop {self.name}") }
+fn works() {
+    let whole = Tool { name: "whole" }
+    defer { print("last of {whole.name}") }
+    defer { let mop = Tool { name: "mop" }; await yield_now(); print("cleans with the {mop.name}") }
+    while true { await yield_now() }
+}
+let _ = await first_of([fn() { await works() }, fn() { await yield_now() }])
+> cleans with the mop
+> drop mop
+> last of whole
+> drop whole
+---
+fn waits() { await until false }
 await waits()
 > stops: every task is waiting, and nothing will wake them
 ---

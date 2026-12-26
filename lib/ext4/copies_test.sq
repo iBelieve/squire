@@ -128,6 +128,38 @@ test "a file system that something took the place of does not come back" {
     }
 }
 
+test "a copy need not say which group it is in" {
+    for format in [Format.Plain, .Checked] {
+        let disk = with_file(format)?
+        disk.data.set_le(COPY_AT + 0x5a, u16(0))
+        disk.data = recovering(take(disk.data), COPY_AT, false)
+        assert_eq(names(Volume.open(damaged(disk, MAGIC_AT))?)?, ["a"])
+    }
+}
+
+test "a copy is only looked for where the first superblock has them" {
+    let disk = damaged(with_file(.Plain)?, MAGIC_AT)
+    // Copies in two groups: here, none or the second one.
+    disk.data.set_le(START + 0x5c, u32(0x204))
+    disk.data.set_le(COPY_AT + 0x5c, u32(0x204))
+    assert_eq(why(Volume.open(disk)), NONE)
+    disk.data.set_le(START + 0x24c, u32(1))
+    disk.data.set_le(COPY_AT + 0x24c, u32(1))
+    assert_eq(names(Volume.open(disk)?)?, ["a"])
+    // Sizes that there are not, or that it does not say twice, and no sign of
+    // the feature for two copies.
+    for (at, value) in [(0x18, 6), (0x20, 0), (0x20, 8193), (0x1c, 1), (0x24, 512), (0x5c, 0x4)] {
+        let odd = Memory { data: bytes(disk.data), left: -1 }
+        odd.data.set_le(START + at, u32(value))
+        assert_eq((at, why(Volume.open(odd))), (at, NONE))
+    }
+    // The largest numbers there can be.
+    for (at, value) in [(0x18, 5), (0x1c, 5), (0x20, 32768 * 8), (0x24, 32768 * 8), (0x24c, 0xffff_ffff), (0x250, 0xffff_ffff)] {
+        disk.data.set_le(START + at, u32(value))
+    }
+    assert_eq(why(Volume.open(disk)), NONE)
+}
+
 test "a copy has to be sound, and where it belongs" {
     for format in [Format.Plain, .Checked] {
         // Its magic number, its group, how many blocks the disk has, and its

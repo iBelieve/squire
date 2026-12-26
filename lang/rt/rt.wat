@@ -100,11 +100,25 @@
   ;; How a task, and those it waits for, are to stop: the first that was
   ;; asked; how many nanoseconds their `defer`s can take; the task that ends
   ;; them then, once one of them runs; and whether it did.
+  ;;
+  ;; Or how only the code of a `within` in the task is to stop, which may
+  ;; never happen ($within): how many nanoseconds that has (-1 for a whole
+  ;; task), how much the task was finishing and cleaning as it started, the
+  ;; task that waits until its time is up, once this one waits, whether it
+  ;; is up, and whether the code ended. Until something waits, the `within`
+  ;; that started before it.
   (type $stop (struct
     (field $root (ref null $task))
     (field $cleanup i64)
     (field $limiter (mut (ref null $task)))
-    (field $is_over (mut i32))))
+    (field $is_over (mut i32))
+    (field $limit i64)
+    (field $finishing i32)
+    (field $cleaning i32)
+    (field $timer (mut (ref null $task)))
+    (field $is_up (mut i32))
+    (field $ended (mut i32))
+    (field $before (mut (ref null $stop)))))
   ;; Those of one task, in order: one that stops can be asked again.
   (type $stops (struct
     (field $stop (mut (ref null $stop)))
@@ -234,6 +248,7 @@
   (data $d_writer_failed "this Stream's writer failed")
   (data $d_waiting "every task is waiting, and nothing will wake them")
   (data $d_no_start "a task cannot start here: only a call of an async export can start one")
+  (data $d_limit "a time limit is 0 or more")
   (data $d_in " in ")
   (data $d_div0 "division by zero")
   (data $d_index "index ")
@@ -2157,8 +2172,10 @@
     (struct.set $task $ended (local.get $t) (i32.const 1))
     (struct.set $task $given (local.get $t) (local.get $given))
     (struct.set $task $f (local.get $t) (ref.null any))
-    (struct.set $call $works (global.get $call)
-      (i32.sub (struct.get $call $works (global.get $call)) (i32.const 1)))
+    (if (ref.is_null (struct.get $task $limits (local.get $t)))
+      (then
+        (struct.set $call $works (global.get $call)
+          (i32.sub (struct.get $call $works (global.get $call)) (i32.const 1)))))
     (call $spawned_done)
     (call $cleaned_up (local.get $t)))
 
@@ -2174,14 +2191,25 @@
 
   ;; `__end(work)`: ask it to stop. Another call hears of it as of any change.
   (func $end_work (param $t (ref null $task))
-    (if (struct.get $task $asked (local.get $t)) (then (return)))
+    (local $at (ref null $stops))
+    (local.set $at (call $stops_of (local.get $t)))
+    (block $none
+      (loop $each
+        (br_if $none (ref.is_null (local.get $at)))
+        ;; All of it is to stop already, not only the code of a `within`.
+        (if (i64.lt_s (struct.get $stop $limit (struct.get $stops $stop (local.get $at))) (i64.const 0))
+          (then (return)))
+        (local.set $at (struct.get $stops $next (local.get $at)))
+        (br $each)))
     (if (i32.or (ref.is_null (global.get $current))
           (i32.eqz (ref.eq (struct.get $task $call (local.get $t)) (global.get $call))))
       (then (global.set $news (i32.const 1))))
     (call $ask (local.get $t) (call $new_stop (local.get $t) (i64.const 1_000_000_000))))
 
   (func $new_stop (param $root (ref null $task)) (param $cleanup i64) (result (ref null $stop))
-    (struct.new $stop (local.get $root) (local.get $cleanup) (ref.null $task) (i32.const 0)))
+    (struct.new $stop (local.get $root) (local.get $cleanup) (ref.null $task) (i32.const 0)
+      (i64.const -1) (i32.const 0) (i32.const 0) (ref.null $task) (i32.const 0) (i32.const 0)
+      (ref.null $stop)))
 
   ;; Ask `t` to stop: at once if it waits, or else where it waits next.
   (func $ask (param $t (ref null $task)) (param $stop (ref null $stop))
@@ -2190,11 +2218,12 @@
       (then
         (struct.set $task $asked (local.get $t) (i32.const 1))
         (call $add_stop (local.get $t) (struct.new $stops (local.get $stop) (ref.null $stops)))))
-    (if (struct.get $task $cleaning (local.get $t)) (then (call $limit_cleanup (local.get $t))))
+    (call $limit_cleanup (local.get $t))
     ;; What it waits for ends as the earliest of its stops says.
     (if (struct.get $task $stopping (local.get $t))
       (then
-        (if (struct.get $task $left (local.get $t))
+        (if (i32.and (i32.ne (struct.get $task $left (local.get $t)) (i32.const 0))
+              (call $finished_for (local.get $t) (local.get $stop)))
           (then (call $ask_kids (local.get $t) (local.get $stop))))
         (return)))
     (if (i32.eqz (ref.eq (local.get $t) (global.get $turn)))
@@ -2235,19 +2264,38 @@
         (br $each)))
     (struct.set $stops $next (local.get $at) (local.get $one)))
 
-  ;; Whether `t` is in a `defer` that can wait, and may go on with it.
-  (func $cleans (param $t (ref null $task)) (result i32)
-    (local $at (ref null $stops))
-    (if (i32.eqz (struct.get $task $cleaning (local.get $t))) (then (return (i32.const 0))))
+  ;; Whether `t` is done with all that it finishes before `stop` stops it: not
+  ;; what the `within` of that is in.
+  (func $finished_for (param $t (ref null $task)) (param $stop (ref null $stop)) (result i32)
+    (i32.le_u (struct.get $task $finishing (local.get $t))
+      (if (result i32) (ref.eq (struct.get $stop $root (local.get $stop)) (local.get $t))
+        (then (struct.get $stop $finishing (local.get $stop)))
+        (else (i32.const 0)))))
+
+  ;; Whether `t` is in a `defer` that can wait, which `stop` gives time: not
+  ;; one that the `within` of that is in.
+  (func $cleans_for (param $t (ref null $task)) (param $stop (ref null $stop)) (result i32)
+    (i32.gt_u (struct.get $task $cleaning (local.get $t))
+      (if (result i32) (ref.eq (struct.get $stop $root (local.get $stop)) (local.get $t))
+        (then (struct.get $stop $cleaning (local.get $stop)))
+        (else (i32.const 0)))))
+
+  ;; Whether `t` is to stop where it waits, rather than finish something or
+  ;; clean up first.
+  (func $can_stop (param $t (ref null $task)) (result i32)
+    (local $at (ref null $stops)) (local $stop (ref null $stop))
     (local.set $at (call $stops_of (local.get $t)))
     (block $none
       (loop $each
         (br_if $none (ref.is_null (local.get $at)))
-        (if (struct.get $stop $is_over (struct.get $stops $stop (local.get $at)))
-          (then (return (i32.const 0))))
+        (local.set $stop (struct.get $stops $stop (local.get $at)))
+        (if (i32.and (call $finished_for (local.get $t) (local.get $stop))
+              (i32.or (struct.get $stop $is_over (local.get $stop))
+                (i32.eqz (call $cleans_for (local.get $t) (local.get $stop)))))
+          (then (return (i32.const 1))))
         (local.set $at (struct.get $stops $next (local.get $at)))
         (br $each)))
-    (i32.const 1))
+    (i32.const 0))
 
   ;; `__stop_others(cleanup)`: the running task and others were started by one
   ;; `at_once`. Stop those.
@@ -2266,9 +2314,8 @@
   (func $stop_waiting (param $t (ref null $task))
     (local $kid (ref null $task)) (local $stops (ref null $stops))
     (if (i32.eqz (struct.get $task $asked (local.get $t))) (then (return)))
-    (if (i32.or (struct.get $task $finishing (local.get $t)) (struct.get $task $stopping (local.get $t)))
-      (then (return)))
-    (if (call $cleans (local.get $t)) (then (return)))
+    (if (struct.get $task $stopping (local.get $t)) (then (return)))
+    (if (i32.eqz (call $can_stop (local.get $t))) (then (return)))
     (if (struct.get $task $left (local.get $t))
       (then
         (struct.set $task $stopping (local.get $t) (i32.const 1))
@@ -2276,7 +2323,8 @@
         (loop $each
           (local.set $stops (call $stops_of (local.get $t)))
           (loop $stop
-            (call $ask (local.get $kid) (struct.get $stops $stop (local.get $stops)))
+            (if (call $finished_for (local.get $t) (struct.get $stops $stop (local.get $stops)))
+              (then (call $ask (local.get $kid) (struct.get $stops $stop (local.get $stops)))))
             (local.set $stops (struct.get $stops $next (local.get $stops)))
             (br_if $stop (i32.eqz (ref.is_null (local.get $stops)))))
           (local.set $kid (struct.get $task $sibling (local.get $kid)))
@@ -2308,51 +2356,68 @@
 
   ;; Cleanup: what a `defer` does as its task stops, which can wait.
 
-  ;; What runs a task that ends the cleanup of others (a $task_fn): it calls
-  ;; the prelude's `__limit_cleanup`.
+  ;; What runs a task that ends the cleanup of others, or the time of a
+  ;; `within` (a $task_fn): it calls the prelude's `__limit_cleanup`.
   (global $limiter (mut funcref) (ref.null func))
 
-  ;; The running task `starts` a `defer` that can wait, or ends it. One in work
-  ;; that is finished first is part of that.
+  ;; The running task `starts` a `defer` that can wait, or ends it.
   (func $clean (param $starts i32) (param $limiter funcref)
     (local $t (ref null $task))
     (local.set $t (global.get $current))
     (if (ref.is_null (local.get $t)) (then (return)))
-    (if (struct.get $task $finishing (local.get $t)) (then (return)))
     (struct.set $task $cleaning (local.get $t)
       (i32.add (struct.get $task $cleaning (local.get $t))
         (select (i32.const 1) (i32.const -1) (local.get $starts))))
     (if (i32.eqz (local.get $starts)) (then (return)))
     (global.set $limiter (local.get $limiter))
     (struct.set $task $stopping (local.get $t) (i32.const 0))
-    (if (struct.get $task $asked (local.get $t)) (then (call $limit_cleanup (local.get $t)))))
+    (call $limit_cleanup (local.get $t)))
 
-  ;; `t` is to stop, and is in a `defer` that can wait: it can go on for as
+  ;; If `t` is to stop, and is in a `defer` that can wait, it can go on for as
   ;; long as its cleanup may take.
   (func $limit_cleanup (param $t (ref null $task))
-    (local $at (ref null $stops)) (local $stop (ref null $stop)) (local $limiter (ref null $task))
+    (local $at (ref null $stops)) (local $stop (ref null $stop))
+    (if (i32.eqz (struct.get $task $cleaning (local.get $t))) (then (return)))
     (local.set $at (call $stops_of (local.get $t)))
-    (loop $each
-      (local.set $stop (struct.get $stops $stop (local.get $at)))
-      (if (ref.is_null (struct.get $stop $limiter (local.get $stop)))
-        (then
-          (local.set $limiter
-            (call $start_in (ref.cast (ref null $call) (struct.get $task $call (local.get $t)))
-              (ref.null any) (global.get $limiter)))
-          (struct.set $task $limits (local.get $limiter) (local.get $stop))
-          (struct.set $stop $limiter (local.get $stop) (local.get $limiter))))
-      (local.set $at (struct.get $stops $next (local.get $at)))
-      (br_if $each (i32.eqz (ref.is_null (local.get $at))))))
+    (block $done
+      (loop $each
+        (br_if $done (ref.is_null (local.get $at)))
+        (local.set $stop (struct.get $stops $stop (local.get $at)))
+        (if (i32.and (ref.is_null (struct.get $stop $limiter (local.get $stop)))
+              (i32.and (call $finished_for (local.get $t) (local.get $stop))
+                (call $cleans_for (local.get $t) (local.get $stop))))
+          (then (struct.set $stop $limiter (local.get $stop) (call $wait_for (local.get $t) (local.get $stop)))))
+        (local.set $at (struct.get $stops $next (local.get $at)))
+        (br $each))))
 
-  ;; `__cleanup_limit()`, in the task that ends it.
+  ;; A task that waits for one of the limits of `stop`, which is about `t`.
+  (func $wait_for (param $t (ref null $task)) (param $stop (ref null $stop)) (result (ref null $task))
+    (local $waits (ref null $task))
+    (local.set $waits
+      (call $spawn_in (ref.cast (ref null $call) (struct.get $task $call (local.get $t)))
+        (ref.null any) (global.get $limiter)))
+    (struct.set $task $limits (local.get $waits) (local.get $stop))
+    (local.get $waits))
+
+  ;; `__cleanup_limit()`, in the task that $wait_for made: how long that waits.
   (func $cleanup_limit (result i64)
-    (struct.get $stop $cleanup
-      (ref.cast (ref null $stop) (struct.get $task $limits (global.get $current)))))
+    (local $stop (ref null $stop))
+    (local.set $stop (ref.cast (ref null $stop) (struct.get $task $limits (global.get $current))))
+    (if (ref.eq (struct.get $stop $timer (local.get $stop)) (global.get $current))
+      (then (return (struct.get $stop $limit (local.get $stop)))))
+    (struct.get $stop $cleanup (local.get $stop)))
 
   ;; `__cleanup_over()`: the time that the running task waited for is over.
   (func $cleanup_over
     (local $stop (ref null $stop))
     (local.set $stop (ref.cast (ref null $stop) (struct.get $task $limits (global.get $current))))
+    ;; As it heard of that, the code may have come to its end.
+    (if (struct.get $stop $ended (local.get $stop)) (then (return)))
+    (if (ref.eq (struct.get $stop $timer (local.get $stop)) (global.get $current))
+      (then
+        (struct.set $stop $is_up (local.get $stop) (i32.const 1))
+        (call $ask (struct.get $stop $root (local.get $stop)) (local.get $stop))
+        (return)))
     (struct.set $stop $is_over (local.get $stop) (i32.const 1))
     (call $end_cleanup (struct.get $stop $root (local.get $stop)) (local.get $stop)))
 
@@ -2371,18 +2436,94 @@
       (local.set $kid (struct.get $task $sibling (local.get $kid)))
       (br_if $each (i32.eqz (ref.is_null (local.get $kid))))))
 
+  ;; Time limits: code of a task that has so many nanoseconds.
+
+  ;; Those that started since a task last waited, each with the one before
+  ;; it: no time is measured yet.
+  (global $untimed (mut (ref null $stop)) (ref.null $stop))
+
+  (func $check_limits (param $limit i64) (param $cleanup i64)
+    (if (i32.or (i64.lt_s (local.get $limit) (i64.const 0)) (i64.lt_s (local.get $cleanup) (i64.const 0)))
+      (then (throw $fail (array.new_data $bytes $d_limit (i32.const 0) (i32.const 25))))))
+
+  ;; `within limit { ... }`, in the running task: its code starts. `limiter` is
+  ;; as for $clean.
+  (func $within (param $limit i64) (param $cleanup i64) (param $limiter funcref) (result (ref null $stop))
+    (local $t (ref null $task))
+    (call $check_limits (local.get $limit) (local.get $cleanup))
+    (local.set $t (global.get $current))
+    (global.set $limiter (local.get $limiter))
+    (global.set $untimed
+      (struct.new $stop (local.get $t) (local.get $cleanup) (ref.null $task) (i32.const 0)
+        (local.get $limit) (struct.get $task $finishing (local.get $t)) (struct.get $task $cleaning (local.get $t))
+        (ref.null $task) (i32.const 0) (i32.const 0) (global.get $untimed)))
+    (global.get $untimed))
+
+  ;; A task had its turn: the time runs for the code that waits now.
+  (func $start_timers
+    (local $stop (ref null $stop))
+    (block $done
+      (loop $each
+        (br_if $done (ref.is_null (global.get $untimed)))
+        (local.set $stop (global.get $untimed))
+        (global.set $untimed (struct.get $stop $before (local.get $stop)))
+        (struct.set $stop $before (local.get $stop) (ref.null $stop))
+        (struct.set $stop $timer (local.get $stop) (call $wait_for (struct.get $stop $root (local.get $stop)) (local.get $stop)))
+        (br $each))))
+
+  ;; The code of that `within` ended, or is left, in the running task.
+  (func $within_ends (param $stop (ref null $stop))
+    (local $t (ref null $task))
+    (local.set $t (global.get $current))
+    (struct.set $stop $ended (local.get $stop) (i32.const 1))
+    ;; What stopped in it did not end what it was finishing and cleaning.
+    (struct.set $task $finishing (local.get $t) (struct.get $stop $finishing (local.get $stop)))
+    (struct.set $task $cleaning (local.get $t) (struct.get $stop $cleaning (local.get $stop)))
+    (if (ref.is_null (struct.get $stop $timer (local.get $stop)))
+      ;; It never waited, so it is the last of those.
+      (then (global.set $untimed (struct.get $stop $before (local.get $stop))))
+      (else (call $not_needed (struct.get $stop $timer (local.get $stop)))))
+    (call $not_needed (struct.get $stop $limiter (local.get $stop)))
+    (if (struct.get $stop $is_up (local.get $stop))
+      (then
+        (call $remove_stop (local.get $t) (local.get $stop))
+        (struct.set $task $stopping (local.get $t) (i32.const 0)))))
+
+  ;; That code stopped: whether more does than that, which it is in.
+  (func $goes_on_stopping (param $stop (ref null $stop)) (result i32)
+    (i32.or (i32.eqz (struct.get $stop $is_up (local.get $stop)))
+      (call $can_stop (global.get $current))))
+
+  ;; The task `waits`, if any, need not wait for the end of a limit any more.
+  (func $not_needed (param $waits (ref null $task))
+    (if (i32.eqz (ref.is_null (local.get $waits)))
+      (then (call $ask (local.get $waits) (call $new_stop (local.get $waits) (i64.const 0))))))
+
+  (func $remove_stop (param $t (ref null $task)) (param $stop (ref null $stop))
+    (local $at (ref null $stops)) (local $before (ref null $stops))
+    (local.set $at (call $stops_of (local.get $t)))
+    (block $found
+      (loop $each
+        (br_if $found (ref.eq (struct.get $stops $stop (local.get $at)) (local.get $stop)))
+        (local.set $before (local.get $at))
+        (local.set $at (struct.get $stops $next (local.get $at)))
+        (br $each)))
+    (if (ref.is_null (local.get $before))
+      (then
+        (struct.set $task $stops (local.get $t) (struct.get $stops $next (local.get $at)))
+        (struct.set $task $asked (local.get $t) (i32.eqz (ref.is_null (struct.get $stops $next (local.get $at))))))
+      (else (struct.set $stops $next (local.get $before) (struct.get $stops $next (local.get $at))))))
+
   ;; `t` ended: nothing waits for the end of its cleanup any more.
   (func $cleaned_up (param $t (ref null $task))
-    (local $at (ref null $stops)) (local $stop (ref null $stop)) (local $limiter (ref null $task))
+    (local $at (ref null $stops)) (local $stop (ref null $stop))
     (local.set $at (call $stops_of (local.get $t)))
     (block $done
       (loop $each
         (br_if $done (ref.is_null (local.get $at)))
         (local.set $stop (struct.get $stops $stop (local.get $at)))
-        (local.set $limiter (struct.get $stop $limiter (local.get $stop)))
-        (if (i32.and (ref.eq (struct.get $stop $root (local.get $stop)) (local.get $t))
-              (i32.eqz (ref.is_null (local.get $limiter))))
-          (then (call $ask (local.get $limiter) (call $new_stop (local.get $limiter) (i64.const 0)))))
+        (if (ref.eq (struct.get $stop $root (local.get $stop)) (local.get $t))
+          (then (call $not_needed (struct.get $stop $limiter (local.get $stop)))))
         (local.set $at (struct.get $stops $next (local.get $at)))
         (br $each))))
 
@@ -2415,7 +2556,11 @@
       (loop $each
         (br_if $done (ref.is_null (local.get $at)))
         (local.set $stop (struct.get $stops $stop (local.get $at)))
-        (if (i32.eqz (ref.is_null (struct.get $stop $limiter (local.get $stop))))
+        ;; (That of a `within` of its own is its own clock already.)
+        (if (i32.and
+              (i32.or (i64.lt_s (struct.get $stop $limit (local.get $stop)) (i64.const 0))
+                (i32.eqz (ref.eq (struct.get $stop $root (local.get $stop)) (local.get $t))))
+              (i32.eqz (ref.is_null (struct.get $stop $limiter (local.get $stop)))))
           (then
             (struct.set $stops $stop (local.get $at)
               (call $new_stop (local.get $t) (struct.get $stop $cleanup (local.get $stop))))))
@@ -2432,10 +2577,9 @@
         (select (i32.const 1) (i32.const -1) (local.get $starts))))
     (if (i32.eqz (struct.get $task $finishing (global.get $current)))
       (then (call $clean_from_now (global.get $current))))
-    (i32.and
-      (i32.and (i32.eqz (struct.get $task $finishing (global.get $current)))
-        (struct.get $task $asked (global.get $current)))
-      (i32.eqz (call $cleans (global.get $current)))))
+    ;; What it finished may have been part of its cleanup.
+    (call $limit_cleanup (global.get $current))
+    (call $can_stop (global.get $current)))
 
   ;; The running task stopped as it waited for a call of the host's: that
   ;; goes on, and `run` then runs with `f`, in a task that has what the call
@@ -2596,6 +2740,7 @@
         (then
           (local.set $t (global.get $turn))
           (global.set $turn (ref.null $task))
+          (call $start_timers)
           (call $stop_waiting (local.get $t))))
       (call $turn_done)
       (global.set $mode (i32.const 0))

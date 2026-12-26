@@ -112,6 +112,7 @@ fn Plan.larger_value(self, expr: Expr, kind: ExprKind, to: Int) -> Result<Nil, S
         .Body(body) => return self.body(body, to),
         .Defer { body, cleanup } => return self.deferred(body, cleanup, expr.ty(), to),
         .IfAll { all, otherwise } => return self.if_all(all, otherwise, to),
+        .Timed { limit, cleanup, body } => return self.for_now(fn() { self.timed(expr.note, limit, cleanup, body, to) }),
         .While { cond, body } => self.while_loop(expr.note, cond, body)?,
         .WhileLet { pattern, value, body, .. } => self.while_let(expr.note, pattern, value, body)?,
         .For { name, items, body, .. } => match expr.note.means {
