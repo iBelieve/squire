@@ -25,7 +25,7 @@ fake Port {
             return Err("no port")
         }
         let next = coming.pop_first()
-        await until(fn() { screen.to_str().contains(next.after) || happened.to_str().contains(next.after) })
+        await until screen.to_str().contains(next.after) || happened.to_str().contains(next.after)
         Ok(bytes(next.keys?))
     }
 
@@ -108,13 +108,13 @@ fake Shells {
             return self.answer("started ", .Running)
         }
         let program = self.program
-        await until(fn() { !program.is_running || program.has_trapped })
+        await until !program.is_running || program.has_trapped
         if program.has_trapped { return Err("trapped") }
         let answer = self.answer("stopped, then {self.ahead} ", .Waiting)
         if replace(program.is_late, false) {
             program.is_overtaken = false
             happened.push("answered")
-            await until(fn() { program.is_overtaken })
+            await until program.is_overtaken
             // The other answer is through by then.
             for _ in 0..20 { await yield_now() }
         }

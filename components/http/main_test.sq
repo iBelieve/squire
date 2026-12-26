@@ -213,9 +213,9 @@ test "a server that never finishes is cut off" {
     answers = ["HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n"] + ["x"].repeat(100)
     turn = u64(1_000_000_000)
     assert_eq(await text_at("/"), TOO_LONG)
-    // It took the head and a piece every two turns: one for it, and one for
-    // the limit of that piece.
-    assert_eq(101 - answers.len(), 30)
+    // It took the head or a piece every turn: each came before the limit of
+    // that piece took one.
+    assert_eq(101 - answers.len(), 60)
     // Its connection is closed.
     assert_eq((open, places.taken), (0, 0))
 }

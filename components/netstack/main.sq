@@ -160,7 +160,7 @@ fn take_frames(stack: Stack) {
             await Timer.wait_for(u64(ROOM))
         }
         let _ = turn(stack)
-        await until(fn() { failure is None })
+        await until failure is None
         // More may keep coming, so the calls get a turn.
         await yield_now()
     }
@@ -171,15 +171,12 @@ fn next_turn() -> Int {
     if ends.len() > 0 { min(due_at, ends[0]) } else { due_at }
 }
 
-/// Wait until the time `next`, or until a call makes something due sooner.
-fn rest(next: Int) {
-    let _ = await within(max(next - now(), 0), fn() { await until(fn() { next_turn() < next }) })
-}
-
 /// Do what is due when it is, forever.
 fn keep_time(stack: Stack) {
     while true {
-        await rest(next_turn())
+        // Until its time comes, or a call makes something due sooner.
+        let next = next_turn()
+        within max(next - now(), 0) { await until next_turn() < next } else {}
         if next_turn() <= now() { let _ = turn(stack) }
     }
 }
@@ -194,7 +191,7 @@ fn wait(stack: Stack, is_ready: sync fn() -> Bool) -> Result<Nil, Str> {
     if is_ready() { return Ok(nil) }
     let end = turned_at - turned_at % STEP + WAIT
     if ends.len() == 0 || ends[ends.len() - 1] < end { ends.push(end) }
-    await until(fn() { is_ready() || failure is Some(_) || turned_at >= end })
+    await until is_ready() || failure is Some(_) || turned_at >= end
     match failure {
         Some(why) if !is_ready() => Err(why),
         _ => Ok(nil),

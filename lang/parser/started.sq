@@ -18,8 +18,8 @@ let IS_STOPPING = 21
 pub fn starts_tasks(code: List<Stmt>) -> Bool {
     any_node(code, into_functions: true, fn(node) {
         match node {
-            .Expr(Expr { kind: .Start(_), .. }) => true,
-            .Expr(Expr { kind: .Var(name), .. }) => name.means == "within" || name.means == "first_of",
+            .Expr(Expr { kind: .Start(_) | .Timed { .. }, .. }) => true,
+            .Expr(Expr { kind: .Var(name), .. }) => name.means == "first_of",
             // Walking code leaves these out, as they are no part of what is around them.
             .Stmt(Stmt { kind: .Test { body, .. }, .. }) => starts_tasks(body),
             .Stmt(Stmt { kind: .Impl(def), .. }) => def.methods.iter().any(fn(method) { starts_tasks(method.body) }),
@@ -76,9 +76,9 @@ pub fn Gen.defer(self, body: List<Stmt>, cleanup: List<Stmt>) -> Result<Nil, Str
     Ok(nil)
 }
 
-/// How the run loop runs (or resumes) a task that ends the cleanup of others, once that took
+/// How the run loop runs (or resumes) a task that ends a time limit, or the cleanup of others once that took
 /// too long: with the prelude's function for it.
-fn Compiler.limiter(self) -> Result<Int, Str> {
+pub fn Compiler.limiter(self) -> Result<Int, Str> {
     let task = self.m.rt_type("task")
     let run = self.helper_typed("limit cleanup", .Nil, func: self.m.rt_type("task_fn"), [.Ref(task)], fn(gen) {
         gen.stopping_first(fn() { Ok(nil) })?

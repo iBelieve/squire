@@ -234,6 +234,7 @@ fn choices_in(block: &Block, out: &mut Vec<Choice>) {
             Expr::And(..) => ("the && being true on its left", "the && being false on its left"),
             Expr::Or(..) => ("the || being false on its left", "the || being true on its left"),
             Expr::Try(..) => ("the ? going on", "the ? returning"),
+            Expr::Timed(..) => ("a within that has the time", "a within whose time is up"),
             Expr::Match(_, _, Form::IfLet | Form::IfLetElse) => {
                 let ways = [
                     (arm(0), "a value that fits"),
