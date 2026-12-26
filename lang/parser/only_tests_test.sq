@@ -1,0 +1,43 @@
+// Tests of the search for what only tests use (only_tests.sq), of checked packages.
+use @/checks_test/{begun, sources}
+use @/checking/Session
+
+/// What is wrong with a package: its root, a module `m`, and that one's tests.
+fn found(session: Session, root: Str, module: Str, tests: Str, library: Bool = false) -> List<Str> {
+    let program = session.checked(sources([("", root), ("m", module), ("m_test", tests)], library)).program()
+    program.problems(Some(["served"]), repeated: false).iter().map(fn(one) { "{one.at.line}: {one.message.split_once(":").expect("it has a reason").0}" }).to_list()
+}
+
+test "what only a test uses goes to its file" {
+    let session = begun()
+    let cases: List<(Str, List<Str>)> = [
+        // A function, and what only that calls.
+        ("pub fn f() -> Int {{ 1 }}\nfn helper() -> Int {{ deeper() }}\nfn deeper() -> Int {{ f() }}", ["102: only tests call helper", "103: only tests call deeper"]),
+        // A method, a type and a variable, one of which names the other.
+        ("pub fn f() -> Int {{ 1 }}\nrecord Made {{ n: Int }}\nfn helper() -> Made {{ MADE }}\nconst OTHER = 2\nconst MADE = Made {{ n: OTHER }}", ["103: only tests call helper", "102: only tests use Made", "104: only tests use OTHER", "105: only tests use MADE"]),
+        // What the program uses too, by itself, in a string or in an impl.
+        ("pub fn f() -> Int {{ helper() }}\nfn helper() -> Int {{ N }}\nconst N = 1", []),
+        ("pub fn f() -> Int {{ print(\"{{helper()}}{{\"{{N}}\"}}\"); 1 }}\nfn helper() -> Int {{ 1 }}\nconst N = 1", []),
+        ("pub fn f() -> Int {{ 1.shown() }}\ntrait Show {{ fn shown(self) -> Int {{ helper() }} }}\nimpl Show for Int {{ fn shown(self) -> Int {{ helper() + N }} }}\nfn helper() -> Int {{ 1 }}\nconst N = 1", []),
+        // What a function that nothing uses calls cannot go to the tests either.
+        ("pub fn f() -> Int {{ 1 }}\nfn unused() -> Int {{ helper() }}\nfn helper() -> Int {{ 1 }}", []),
+        // A trait, with an impl of it for a type that only tests use.
+        ("pub fn f() -> Int {{ 1 }}\ntrait Show {{ fn shown(self) -> Int }}\nrecord Made {{ n: Int }}\nimpl Show for Made {{ fn shown(self) -> Int {{ self.n }} }}\nfn helper() -> Made {{ Made {{ n: 1 }} }}", ["105: only tests call helper", "102: only tests use Show", "103: only tests use Made"]),
+    ]
+    for (module, wrong) in cases {
+        let names = if module.contains("Show for Made") { "helper().shown()" } else { "helper()" }
+        assert_eq((module, found(session, root: "use @/m/f\nprint(f())\nfn served() {{}}", module, tests: "test \"t\" {{ let _ = {names} }}")), (module, wrong))
+    }
+}
+
+test "what others call is no helper of a test" {
+    let session = begun()
+    assert_eq(found(session, root: "use @/m/f\nprint(f())\nfn served() {{}}", module: "pub fn f() -> Int {{ 1 }}\nresource Held {{ n: Int }}\nfn Held.drop(self) {{ helper() }}\nfn helper() {{}}", tests: "test \"t\" {{ helper(); let _ = Held {{ n: 1 }} }}"), [])
+    // A library's users call what it marks pub.
+    assert_eq(found(session, root: "pub use @/m/{{f, N}}\nfn served() {{}}", module: "pub fn f() -> Int {{ 1 }}\npub const N = 1\nconst M = 1\npub fn helper() -> Int {{ 1 }}", tests: "test \"t\" {{ let _ = helper() + N + M }}", library: true), ["103: only tests use M"])
+}
+
+test "the message names the file to move it to" {
+    let program = begun().checked(sources([("", "fn f() -> Int {{ 1 }}"), ("main_test", "test \"t\" {{ let _ = f() }}")])).program()
+    assert_eq(program.problems(Some([]), repeated: false)[0].message, "only tests call f: move it to main_test.sq, with the tests that call it")
+}

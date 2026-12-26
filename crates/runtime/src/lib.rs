@@ -107,7 +107,7 @@ mod capabilities {
         },
         imports: {
             "squire:clock/timer.wait-for": trappable,
-            "squire:hw/irq.[method]line.wait": async | trappable,
+            "squire:hw/irq.[method]line.wait": trappable,
             "squire:virtio/virtqueue.[method]queue.wait": async | trappable,
             "squire:virtio/virtqueue.[method]queue.wait-up-to": trappable,
             "squire:launch/launcher.[method]instance.output": trappable,

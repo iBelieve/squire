@@ -1,0 +1,283 @@
+// The syntax tree as code. An expression that the checker found to be short for another is
+// printed as that one: a comptime parameter's uses hold its value.
+use @/comptime/copy_of
+use @/covers/Numbers
+use @/literals/{quoted, quoted_char}
+use @/scope/own_name
+use @/tree/{Arg, Arm, Claim, Expr, ExprKind, Function, Maker, Param, Part, Pattern, Stmt, Type}
+use @/walk/any_in
+
+/// The whole name, with its module.
+pub fn plainly(name: Str) -> Str { name }
+
+/// A name without its module: `geometry/Point` is `Point`. The name of a copy of a function
+/// with comptime parameters, `geometry/show for Point`, loses only its function's module: the
+/// values after ` for ` can hold a `/`.
+pub fn short(name: Str) -> Str {
+    match copy_of(name) {
+        Some((of, made_for)) => "{own_name(of)} for {made_for}",
+        None => own_name(name),
+    }
+}
+
+/// A text in quotes, as an interpolated string has it: `{` and `}` doubled.
+pub fn in_quotes(text: Str) -> Str { quoted(text).replace(from: "{{", to: "{{{{").replace(from: "}}", to: "}}}}") }
+
+/// `in_quotes` without the quotes.
+fn between_quotes(text: Str) -> Str {
+    let code = in_quotes(text)
+    code.byte_slice(start: 1, end: code.byte_len() - 1)
+}
+
+/// A line's start, `depth` blocks in.
+fn pad(depth: Int) -> Str { "    ".repeat(depth) }
+
+/// ` -> T`, or nothing without a type.
+fn result_code(ty: Option<Type>, called: sync fn(Str) -> Str) -> Str { match ty { Some(given) => " -> {given.code(called)}", None => "" } }
+
+/// `: T`, or nothing without a type.
+pub fn type_code(ty: Option<Type>) -> Str { match ty { Some(given) => ": {given.code(short)}", None => "" } }
+
+/// A type as code writes it, with each name as `called` gives it.
+pub fn Type.code(self, called: sync fn(Str) -> Str) -> Str {
+    let all = fn(types: List<Type>) { types.iter().map(fn(ty) { ty.code(called) }).to_list().join(", ") }
+    match self {
+        .Named { name, args } => if args.len() == 0 { called(name.means) } else { "{called(name.means)}<{all(args)}>" },
+        .Fn { params, ret, is_sync } => "{if is_sync { "sync " } else { "" }}fn({all(params)}){result_code(ret, called)}",
+        .Tuple(parts) => "({all(parts)})",
+        .Lent(ty) => "lent {ty.code(called)}",
+    }
+}
+
+/// A function as code, `depth` blocks in: its signature and its body.
+pub fn Function.code(self, depth: Int) -> Str {
+    let name = match self.name { Some(name) => " {short(name.means)}", None => "" }
+    let generics = self.generics.iter().map(fn(one) {
+        let traits = one.traits.iter().map(fn(bound) { bound.means }).to_list()
+        if traits.len() == 0 { one.name } else { "{one.name}: {traits.join(" + ")}" }
+    }).to_list()
+    let of = if generics.len() == 0 { "" } else { "<{generics.join(", ")}>" }
+    let params = self.params.iter().map(fn(param) { param.code(depth) }).to_list().join(", ")
+    "fn{name}{of}({params}){result_code(self.ret, short)} {block(self.body, depth)}"
+}
+
+fn Param.code(self, depth: Int) -> Str {
+    let default = match self.default { Some(value) => " = {value.code(depth)}", None => "" }
+    "{if self.owned { "own " } else { "" }}{self.name}{type_code(self.ty)}{default}"
+}
+
+/// Statements in braces, a line each.
+fn block(body: List<Stmt>, depth: Int) -> Str {
+    if body.len() == 0 {
+        return "{{}}"
+    }
+    "{{\n{lines(body, depth + 1)}\n{pad(depth)}}}"
+}
+
+fn lines(body: List<Stmt>, depth: Int) -> Str { body.iter().map(fn(stmt) { "{pad(depth)}{stmt.code(depth)}" }).to_list().join("\n") }
+
+fn Stmt.code(self, depth: Int) -> Str {
+    match self.kind {
+        .Let { name, ty, value, mutable } => {
+            let word = if self.comptime { "const" } else if mutable { "var" } else { "let" }
+            "{word} {name.means}{type_code(ty)} = {value.code(depth)}"
+        }
+        .Unpack { pattern, value } => "let {pattern.code()} = {value.code(depth)}",
+        .LetElse { pattern, value, otherwise, .. } => "let {pattern.code()} = {value.code(depth)} else {block(otherwise, depth)}",
+        .Fn(def) => def.code(depth),
+        .Assign { target, op, value } => "{target.code(depth)} {match op { Some(joined) => joined.shown(), None => "" }}= {value.code(depth)}",
+        .Return(None) => "return",
+        .Return(Some(value)) => "return {value.code(depth)}",
+        .Yield(value) => "yield {value.code(depth)}",
+        .Break => "break",
+        .Continue => "continue",
+        .Expr(value) => value.code(depth),
+        .Contract(Claim { ensures, condition, .. }) => "{if ensures { "ensures" } else { "requires" }} {condition.code(depth)}",
+        // `conditions` has these, and the others are in no function.
+        .ToElse | .Test { .. } | .Type(_) | .Trait(_) | .Impl(_) => "",
+    }
+}
+
+/// An operand of an operator between two values: in parentheses if it is an operator's
+/// itself, so that it reads as it is grouped.
+fn Expr.operand(self, depth: Int) -> Str { if (self.runs() is .Binary { .. }) { "({self.code(depth)})" } else { self.code(depth) } }
+
+/// What a call, a method, a field, an index, `await` or `-` and `!` is applied to: in
+/// parentheses if it is an operator's, or a number with a `-`, which the parser keeps as one.
+fn Expr.base(self, depth: Int) -> Str {
+    let is_loose = match self.runs() {
+        .Not(_) | .Negative(_) | .Await(_) | .Start(_) => true,
+        .Int(n) => n.negative,
+        .Float(x) => !(x >= 0.0),
+        _ => false,
+    }
+    if is_loose { "({self.code(depth)})" } else { self.operand(depth) }
+}
+
+/// The value that an `if`, `while`, `for` or `match` looks at: in parentheses if it has a
+/// record in it, which the parser would take for the block.
+fn Expr.head(self, depth: Int) -> Str {
+    let has_record = any_in(self, into_functions: false, fn(node) {
+        match node { .Expr(expr) => expr.runs() is .Record { .. }, .Stmt(_) => false }
+    })
+    if has_record { "({self.code(depth)})" } else { self.code(depth) }
+}
+
+/// What makes a `Name { ... }`, without its module.
+fn Maker.code(self) -> Str { match self { .Record(name) => short(name.means), .Case(case) => case.shown() } }
+
+fn all_code(items: List<Expr>, depth: Int) -> Str { items.iter().map(fn(item) { item.code(depth) }).to_list().join(", ") }
+
+/// A call's arguments. `kept` has the values for the names of what a task keeps for a call.
+fn args_code(args: List<Arg>, depth: Int, kept: Map<Str, Expr>) -> Str {
+    args.iter().map(fn(arg) {
+        let value = arg.value.given(kept).code(depth)
+        match arg.name { Some(name) => "{name.name}: {value}", None => value }
+    }).to_list().join(", ")
+}
+
+/// It, or the value that `kept` has for it, if it is a name there.
+fn Expr.given(self, kept: Map<Str, Expr>) -> Expr {
+    match self.kind {
+        .Var(name) | .Argument(name) => kept.get(name.text).unwrap_or(self),
+        _ => self,
+    }
+}
+
+/// `start f(x)`, whose call the parser made one of a function that makes it, with what that
+/// keeps for it (start.sq).
+fn started(call: Expr, depth: Int) -> Option<Str> {
+    let .Call { callee: Expr { kind: .Fn(def), .. }, args: passed } = call.runs() else { return None }
+    let Some(Stmt { kind: .Expr(Expr { kind: .Await(made), .. }), .. }) = def.body.last() else { return None }
+    let kept = Map.from(def.params.iter().zip(passed).map(fn(one) { (one.0.name, one.1.value) }))
+    match made.runs() {
+        .Call { callee, args } => Some("start {callee.given(kept).base(depth)}({args_code(args, depth, kept)})"),
+        .Method { base, name, args } => Some("start {base.given(kept).base(depth)}.{name}({args_code(args, depth, kept)})"),
+        _ => None,
+    }
+}
+
+/// An expression as code, `depth` blocks in.
+pub fn Expr.code(self, depth: Int) -> Str {
+    let kind = self.runs()
+    match kind {
+        .Nil => "nil",
+        .Bool(b) => "{b}",
+        .Int(n) => n.shown(),
+        .Float(x) => "{x}",
+        .Char(c) => quoted_char(c),
+        .Str(s) => in_quotes(s),
+        .List(items) => "[{all_code(items, depth)}]",
+        .Var(name) | .Argument(name) => short(name.means),
+        .Case(case) => case.shown(),
+        .Negative(value) => "-{value.base(depth)}",
+        .Not(value) => "!{value.base(depth)}",
+        .Await(value) => "await {value.base(depth)}",
+        .Start(call) => started(call, depth).unwrap_or(call.code(depth)),
+        .Available(asked) => "available {short(asked.name.means)}",
+        .Binary { op: .To, left, right } => "{left.operand(depth)}..{right.operand(depth)}",
+        .Binary { op, left, right } => "{left.operand(depth)} {op.shown()} {right.operand(depth)}",
+        .Call { callee, args } => "{callee.base(depth)}({args_code(args, depth, Map())})",
+        .Method { base, name, args } => "{base.base(depth)}.{name}({args_code(args, depth, Map())})",
+        .Index { base, index } => "{base.base(depth)}[{index.code(depth)}]",
+        .Field { base, name } => "{base.base(depth)}.{name}",
+        .Try(value) => "{value.base(depth)}?",
+        .Tuple(items) => "({all_code(items, depth)})",
+        .Fn(def) => def.code(depth),
+        _ => long_code(kind, depth),
+    }
+}
+
+/// `Expr.code` for one that has blocks or arms, and for a record or a string with code in it.
+fn long_code(kind: ExprKind, depth: Int) -> Str {
+    match kind {
+        .Block(body) | .Body(body) => block(body, depth),
+        // The code after it goes in the block around it.
+        .Defer { body, cleanup } => "defer {block(cleanup, depth)}\n{lines(body, depth)}",
+        .If { cond, then, otherwise } => "if {cond.head(depth)} {block(then, depth)}{match otherwise { Some(value) => " else {value.code(depth)}", None => "" }}",
+        .IfAll { all, otherwise } => {
+            let (asked, then) = conditions(all, depth).unwrap_or(([], [Stmt { at: all.at, end: all.at.line, public: false, kind: .Expr(all) }]))
+            "if {asked.join(" and ")} {block(then, depth)} else {otherwise.code(depth)}"
+        }
+        .While { cond, body } => "while {cond.head(depth)} {block(body, depth)}",
+        .WhileLet { pattern, value, body, .. } => "while let {pattern.code()} = {value.head(depth)} {block(body, depth)}",
+        .For { name, items, body, .. } => "for {name} in {items.head(depth)} {block(body, depth)}",
+        .Interp(pieces) => "\"{pieces.iter().map(fn(piece) { piece.code(depth) }).to_list().join("")}\"",
+        .Record { maker, fields, base } => {
+            var parts = fields.iter().map(fn(field) { "{field.name}: {field.value.code(depth)}" }).to_list()
+            if let Some(rest) = base {
+                parts.push("..{rest.code(depth)}")
+            }
+            "{maker.code()} {if parts.len() == 0 { "{{}}" } else { "{{ {parts.join(", ")} }}" }}"
+        }
+        .Match { subject, arms, .. } => {
+            let lines = arms.iter().map(fn(arm) { "{pad(depth + 1)}{arm.code(depth + 1)},\n" }).to_list().join("")
+            "match {subject.head(depth)} {{\n{lines}{pad(depth)}}}"
+        }
+        _ => "",
+    }
+}
+
+fn Part.code(self, depth: Int) -> Str {
+    match self {
+        .Text(text) => between_quotes(text),
+        // A comptime value that is a string, as `{f.name}` is in a copy.
+        .Code(code) => match code.runs() { .Str(text) => between_quotes(text), _ => "{{{code.code(depth)}}}" },
+    }
+}
+
+/// The conditions of the ifs in each other that an IfAll starts with, as they were written,
+/// and the block after them. None if `expr` is no such if.
+fn conditions(expr: Expr, depth: Int) -> Option<(List<Str>, List<Stmt>)> {
+    match expr.runs() {
+        .If { cond, then, otherwise: Some(otherwise) } if otherwise.goes_to_else() => {
+            let asked = if (cond.runs() is .Binary { op: .Or, .. }) { "({cond.code(depth)})" } else { cond.head(depth) }
+            Some(with_next(asked, then, depth))
+        }
+        .Match { subject, arms, .. } if arms.len() == 2 && arms[1].body.goes_to_else() => {
+            let .Block(then) = arms[0].body.runs() else { return None }
+            Some(with_next("let {arms[0].pattern.code()} = {subject.head(depth)}", then, depth))
+        }
+        // A name that always fits, for the conditions after it.
+        .Block(body) if body.len() == 2 && body[0].kind is .Let { .. } | .Unpack { .. } => {
+            let .Expr(next) = body[1].kind else { return None }
+            let (asked, then) = conditions(next, depth)?
+            Some(([body[0].code(depth)] + asked, then))
+        }
+        _ => None,
+    }
+}
+
+/// `asked`, and the conditions of the if that is all of `then`, if it is one of theirs; and
+/// the block after them.
+fn with_next(asked: Str, then: List<Stmt>, depth: Int) -> (List<Str>, List<Stmt>) {
+    let more = if then.len() == 1 { match then[0].kind { .Expr(next) => conditions(next, depth), _ => None } } else { None }
+    match more { Some((others, last)) => ([asked] + others, last), None => ([asked], then) }
+}
+
+fn Arm.code(self, depth: Int) -> Str {
+    let guard = match self.guard { Some(guard) => " if {guard.code(depth)}", None => "" }
+    "{self.pattern.code()}{guard} => {self.body.code(depth)}"
+}
+
+pub fn Pattern.code(self) -> Str {
+    let all = fn(patterns: List<Pattern>) { patterns.iter().map(fn(one) { one.code() }).to_list() }
+    match self {
+        .Any => "_",
+        .Bind(name) => name.means,
+        .Int(n) => n.shown(),
+        .Char(c) => quoted_char(c),
+        .Range { chars, start, end, included } => Numbers { chars, start, end, included }.shown(),
+        .Str(text) => in_quotes(text),
+        .Bool(b) => "{b}",
+        .Const(name) => short(name.means),
+        .Case { case, inner: None } => case.shown(),
+        .Case { case, inner: Some(inner) } => "{case.shown()}({inner.code()})",
+        .Fields { maker, fields, rest } => {
+            let parts = fields.iter().map(fn(field) { "{field.name}: {field.pattern.code()}" }).to_list() + (if rest { [".."] } else { [] })
+            "{maker.code()} {{ {parts.join(", ")} }}"
+        }
+        .Tuple(parts) => "({all(parts).join(", ")})",
+        .Or(either) => all(either).join(" | "),
+    }
+}
