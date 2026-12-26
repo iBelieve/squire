@@ -1,8 +1,8 @@
 // Blobs: the contents of files, each in a file named by its hash. A blob has
 // a count of the versions that use it, of any file, and goes with the last.
-use @/store/{PART, Store, TMP}
+use @/store/{PART, Store}
 use @/versions/{Hash, Saved}
-use ext4/{Disk, Inode, MAX_READ, formatted, inode_at}
+use ext4/{Contents, Disk, Inode, MAX_READ, formatted, inode_at}
 use sha256/Hasher
 
 /// The folder of the blobs, which are in folders by the first two digits of
@@ -131,86 +131,50 @@ pub fn load_all<D: Disk>(store: Store<D>, saved: Saved) -> Result<Bytes, Str> {
     if Saved.of(data) != saved { corrupt() } else { Ok(data) }
 }
 
-/// A blob that is written in parts, each a change of its own: a file in
-/// `TMP`, from its first part on. It ends with `keep` or `discard`; after a
-/// crash, opening the store removes it.
+/// A blob, or an unversioned file, that is written in parts, straight to free
+/// blocks of the disk. It ends with `keep`, `place` or `discard`. Until then
+/// nothing on the disk leads to it, so a crash leaves nothing of it.
 pub class Draft {
-    name: Str,
     hasher: Hasher,
-    var size: Int,
-    /// Whether its file may be there: a change that failed can turn out to
-    /// have happened.
-    var begun: Bool,
-    invariant size >= 0
+    contents: Contents,
 }
 
-pub fn Draft.new<D: Disk>(store: Store<D>) -> Draft {
-    // The disk may work again since these were discarded.
-    for name in take(store.leftovers) {
-        remove_draft(store, name)
-    }
-    store.drafts += 1
-    Draft { name: "draft-{store.drafts}", hasher: Hasher(), size: 0, begun: false }
+pub fn Draft.new<D: Disk>(store: Store<D>) -> Result<Draft, Str> {
+    store.recover()?
+    Ok(Draft { hasher: Hasher(), contents: store.volume.new_contents() })
 }
 
 /// Add `data` to its end.
 pub fn Draft.add<D: Disk>(self, store: Store<D>, data: Bytes) -> Result<Nil, Str> {
-    let path = "{TMP}/{self.name}"
-    self.begun = true
-    store.change(fn() {
-        let _ = if self.size == 0 {
-            store.make_file(path, data)?
-        } else {
-            store.volume.write(store.inode(path)?, self.size, data)?
-        }
-        Ok(nil)
-    })?
+    store.recover()?
+    store.volume.append(self.contents, data)?
     self.hasher.add(secret(data))
-    self.size += data.len()
     Ok(nil)
 }
 
 /// Make it, of which there is some, a blob, unless that is there already, and
 /// count one more use of that: a change.
 pub fn Draft.keep<D: Disk>(self, store: Store<D>) -> Result<Saved, Str> {
-    let saved = Saved { hash: Hash(self.hasher.finish().reveal().hex()), size: self.size }
+    let saved = Saved { hash: Hash(self.hasher.finish().reveal().hex()), size: self.contents.size }
     if store.find(path_of(saved))? is Some(_) {
-        store.volume.remove(store.inode(TMP)?, self.name)?
+        self.discard(store)
         keep_again(store, saved)?
     } else {
         store.make_folders(folder_of(saved))?
-        store.volume.rename(store.inode(TMP)?, self.name, store.inode(folder_of(saved))?, saved.hash)?
-        set_uses(store, store.inode(path_of(saved))?, 1)?
+        set_uses(store, self.place(store, store.inode(folder_of(saved))?, saved.hash)?, 1)?
     }
     Ok(saved)
 }
 
-/// Move its file to `entry` in `folder`, in place of what is there, instead of
-/// making it a blob: a change. Gives the file.
+/// Make it the file `entry` in `folder`, which has none of that name: a
+/// change. Gives the file.
 pub fn Draft.place<D: Disk>(self, store: Store<D>, folder: Inode, entry: Str) -> Result<Inode, Str> {
-    let path = "{TMP}/{self.name}"
-    self.begun = true
-    let file = if self.size == 0 { store.make_file(path, bytes(0))? } else { store.inode(path)? }
-    store.volume.rename(store.inode(TMP)?, self.name, folder, entry, replace: true)?
-    Ok(file)
+    store.volume.create_with(folder, entry, self.contents)
 }
 
-/// Remove what there is of it.
+/// Let others use its place on the disk.
 pub fn Draft.discard<D: Disk>(self, store: Store<D>) -> Nil {
-    if self.begun {
-        remove_draft(store, self.name)
-    }
-}
-
-/// Remove the draft `name`, if it is there, or note that it is left over if
-/// the disk fails.
-fn remove_draft<D: Disk>(store: Store<D>, name: Str) -> Nil {
-    let removed = store.change(fn() {
-        if store.find("{TMP}/{name}")? is None { Ok(nil) } else { store.volume.remove(store.inode(TMP)?, name) }
-    })
-    if removed is Err(_) {
-        store.leftovers.push(name)
-    }
+    store.volume.discard(self.contents)
 }
 
 test "a blob goes with its last use" {

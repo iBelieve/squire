@@ -2,6 +2,7 @@ use @/attributes/{Attribute, in_block, in_inode}
 use @/blocks/Blocks
 use @/directory/{Entry, TAIL, entries, without_tail}
 use @/extents/{Run, find_run}
+use @/groups/Reserved
 use @/inode/{Inode, sealed}
 use @/journal/Journal
 use @/superblock/Superblock
@@ -30,6 +31,9 @@ pub class Volume<D: Disk> {
     /// How many blocks the transaction under way changed to give folders an
     /// index.
     var indexed: Int,
+    /// The free blocks that contents were written to which no file has yet:
+    /// another one once the disk may have lost what was written.
+    var reserved: Reserved,
     invariant blocks.size == superblock.block_size && blocks.count == superblock.blocks
 }
 
@@ -40,7 +44,7 @@ pub fn Volume<D>.open(disk: D) -> Result<Volume<D>, Str> {
 
 pub fn volume<D: Disk>(disk: D, superblock: Superblock, journal: Option<Journal>) -> Volume<D> {
     let blocks = Blocks(disk, size: superblock.block_size, count: superblock.blocks, seed: superblock.seed)
-    Volume { superblock: superblock, blocks: blocks, journal: journal, failed: None, now: 0, indexed: 0 }
+    Volume { superblock: superblock, blocks: blocks, journal: journal, failed: None, now: 0, indexed: 0, reserved: Reserved() }
 }
 
 /// Its name; often it has none ("").

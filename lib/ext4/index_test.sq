@@ -146,6 +146,18 @@ test "a disk with no room for an index still takes names" {
     assert_eq(names_on(disk)?, (0..19).iter().map(long_name).to_list().sort())
 }
 
+test "contents that no file has yet leave no room for an index" {
+    let volume = Volume.open_to_write(without_index(18)?)?
+    let contents = volume.new_contents()
+    volume.append(contents, bytes((volume.counted_free()?.0 - 2) * BLOCK))?
+    add_names(volume, [long_name(18)])?
+    assert(!folder_of(volume)?.has_index, "it got an index")
+    // They do not count once they are discarded.
+    volume.discard(contents)
+    add_names(volume, (19..24).iter().map(long_name).to_list())?
+    assert(folder_of(volume)?.has_index, "it got no index")
+}
+
 /// The disk `data` with `features` in place of those that can be ignored.
 fn with_features(own data: Bytes, features: U32) -> Bytes {
     data.set_le(START + 0x5c, features)

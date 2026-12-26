@@ -19,6 +19,17 @@
 //     let _ = volume.write(file, 0, bytes("hello"))?
 //     volume.commit()?
 //
+// The contents of a large file need not go through the journal. They can be
+// written first, a part at a time and with other commits between, and the
+// commit that makes the file has only what is needed to find them
+// (contents.sq):
+//
+//     let contents = volume.new_contents()
+//     volume.append(contents, bytes("the first part"))?
+//     volume.append(contents, bytes("the second"))?
+//     let _ = volume.create_with(volume.root()?, "large.bin", contents)?
+//     volume.commit()?
+//
 // It reads disks with the features `mke2fs -t ext4` gives them, and those
 // Squire's own disks have (crates/store/src/lib.rs), and refuses others
 // (superblock.sq). On disks with checksums, it checks those of all it reads,
@@ -28,6 +39,7 @@
 // A program's own tests can have a small disk in memory: `formatted(.Plain)`.
 pub use disk/Disk
 pub use @/volume/{Volume, MAX_READ}
+pub use @/contents/Contents
 pub use @/groups/FULL
 pub use @/inode/{Inode, Kind}
 pub use @/directory/Entry
