@@ -1,0 +1,126 @@
+// Tests of the search for checks that are too old after a wait (stale.sq).
+use @/checks_test/{begun, sources}
+
+/// What a program with a global `balance`, an object `shared` and the function `pause`,
+/// which waits, does wrong: each with its line.
+fn wrong(code: Str, called: List<Str> = []) -> List<Str> {
+    let start = [
+        "class Account {{ var held: Int, var parts: List<Int>, limit: Int }}",
+        "var balance = 100",
+        "var shared = Account {{ held: 5, parts: [], limit: 3 }}",
+        "let other = Account {{ held: 5, parts: [], limit: 3 }}",
+        "record Pair {{ a: Int, b: Int }}",
+        "var pair = Pair {{ a: 1, b: 2 }}",
+        "let gate = Lock.new(0)",
+        "fn refill() {{ if balance < 5 {{ balance = 10 }} }}",
+        "fn learn(n: Int) {{ balance = n }}",
+        "fn is_some(n: Int) -> Bool {{ n > 0 }}",
+        "fn is_any(n: Int) -> Bool {{ is_some(n) }}",
+        "fn pause() {{ await yield_now() }}",
+        "fn pause_for(n: Int) -> Option<Int> {{ await yield_now(); Some(n) }}",
+    ]
+    let program = begun().checked(sources([("", "{start.join("; ")}\n{code}")])).program()
+    program.problems(Some(called), repeated: false).iter().map(fn(one) { "{one.at.line}: {one.message}" }).to_list()
+}
+
+/// Whether each of these relies on an old look at the place beside it, if any.
+fn all_are(cases: List<(Str, Str)>) {
+    let functions = cases.iter().enumerate().map(fn(one) { "fn f{one.0}() {{ {one.1.0} }}" })
+    let calls = (0..cases.len()).iter().map(fn(i) { "await f{i}()" })
+    let found = wrong("{functions.to_list().join("\n")}\n{calls.to_list().join("; ")}")
+    let places = found.iter().map(fn(one) { one.split_once(" may have changed").expect("it is that").0 }).to_list()
+    let wanted = cases.iter().enumerate().filter(fn(one) { one.1.1 != "" }).map(fn(one) { "{one.0 + 2}: {one.1.1}" })
+    assert_eq(places, wanted.to_list())
+}
+
+test "a change relies on a look from before a wait" {
+    let withdraw = "fn withdraw(amount: Int) {{\n    if balance < amount {{ return }}\n    await pause()\n    balance -= amount\n}}\nawait withdraw(1)"
+    assert_eq(wrong(withdraw), ["5: balance may have changed during the await on line 4, after the look at it on line 3: look at it again before changing it, or keep it in a Lock"])
+    // One that it calls looks again, with one of its own.
+    let again = "fn enough() -> Bool {{ balance > 0 }}\nfn subtract() {{ if enough() {{ balance -= 1 }} }}\nfn f() {{\n    if balance > 0 {{\n        await pause()\n        subtract()\n    }}\n}}\nawait f()"
+    assert_eq(wrong(again), [])
+    // In functions that it calls.
+    let helpers = "fn enough(amount: Int) -> Bool {{ balance >= amount }}\nfn subtract(amount: Int) {{ balance -= amount }}\nfn f() {{\n    if enough(1) {{\n        await pause()\n        subtract(1)\n    }}\n}}\nawait f()"
+    assert_eq(wrong(helpers), ["7: balance may have changed during the await on line 6, after the look at it on line 5: look at it again before changing it (subtract does), or keep it in a Lock"])
+}
+
+test "every way to look and to change counts" {
+    all_are([
+        ("let before = balance; await pause(); balance = before + 1", "balance"),
+        ("let before = balance; await pause(); balance = balance - before", "balance"),
+        ("match balance {{ 0 => {{}}, _ => {{ await pause(); balance = 0 }} }}", "balance"),
+        ("while balance > 0 {{ await pause(); balance -= 1 }}", "balance"),
+        ("if shared.held > 0 {{ await pause(); shared.held = 0 }}", "shared.held"),
+        ("let mine = shared; if mine.held > 0 {{ await pause(); shared.held = 0 }}", "shared.held"),
+        ("if shared.parts.len() < 3 {{ await pause(); shared.parts.push(1) }}", "shared.parts"),
+        ("if shared.parts[0] < 3 {{ await pause(); shared.parts[0] = 1 }}", "shared.parts"),
+        ("if balance > 0 && shared.held > 0 {{ await pause() }}; balance += 1", "balance"),
+        ("if balance > 0 and let Some(n) = Some(1) {{ await pause(); print(n) }} else {{ await pause(); balance = 0 }}", "balance"),
+        ("let Some(n) = Some(balance) else {{ return }}; await pause(); balance = n", "balance"),
+        ("var some = Some(balance); while let Some(n) = some {{ await pause(); balance = n; some = None }}", "balance"),
+        ("let (a, b) = (balance, 1); await pause(); balance = a + b", "balance"),
+        // A record changes with all of it.
+        ("if pair.a > 0 {{ await pause(); pair = Pair {{ a: 0, b: 1 }} }}", "pair"),
+        ("if balance > 0 {{ while true {{ await pause(); break }}; balance = 0 }}", "balance"),
+        
+        ("if balance > 0 {{ let _ = await at_once([fn() {{ await pause() }}, fn() {{}}]); balance = 0 }}", "balance"),
+        ("if balance > 0 {{ await gate.hold(fn(_) {{ balance = 0 }}) }}", "balance"),
+        ("if balance > 0 {{ await finish(fn() {{ await pause(); balance = 0 }}) }}", "balance"),
+        ("if balance > 0 {{ let _ = await at_once([fn() {{ await pause(); balance = 0 }}, fn() {{}}]) }}", "balance"),
+    ])
+}
+
+test "a new look, or none, is right" {
+    all_are([
+        ("if balance > 0 {{ await pause(); if balance > 0 {{ balance -= 1 }} }}", ""),
+        ("if balance > 0 {{ balance -= 1; await pause() }}", ""),
+        ("balance += 1; await pause(); balance -= 1", ""),
+        // It made the flag its own.
+        ("if balance == 0 {{ balance = 1; await pause(); balance = 0 }}", ""),
+        ("if balance == 0 {{ return }}; balance = 1; await pause(); balance = 0", ""),
+        ("await pause(); balance -= 1", ""),
+        ("print(balance); await pause(); print(balance)", ""),
+        ("if shared.held > 0 {{ await pause(); balance = 0 }}", ""),
+        // It is passed on, not checked.
+        ("let _ = await pause_for(balance); balance = 0", ""),
+        ("let _ = await pause_for(balance).map(fn(n) {{ n + 1 }}); balance = 0", ""),
+        // It looks as the wait ends.
+        ("if balance > 0 {{ await until(fn() {{ balance == 5 }}); balance = 0 }}", ""),
+        ("if balance > 0 {{ await pause(); let was = replace(balance, 0); print(was) }}", ""),
+        // One branch waits, and the other changes it.
+        ("if balance > 0 {{ if shared.held > 0 {{ await pause() }} else {{ balance = 0 }} }}", ""),
+        ("if balance > 0 {{ while true {{ if shared.held > 0 {{ break }}; balance = 0 }}; await pause() }}", ""),
+        // Another object each round.
+        ("for one in [shared] {{ if one.held > 0 {{ await pause() }} }}; for one in [shared] {{ one.held = 0 }}", ""),
+        // It says what is so now.
+        ("while balance > 0 {{ await pause(); learn(3) }}", ""),
+        // The way that waits goes no further.
+        ("while true {{ balance += 1; if balance > 103 {{ await pause(); break }} }}", ""),
+        ("if balance < 5 {{ await pause(); assert(false, \"no\") }}; balance -= 5", ""),
+        ("if balance < 5 {{ await pause(); todo() }}; balance -= 5", ""),
+        // The name is for another object by then.
+        ("var a = shared; if a.held > 0 {{ await pause() }}; a = other; a.held = 0", ""),
+        ("if shared.held > 0 {{ await pause(); shared = Account {{ held: 1, parts: [], limit: 1 }}; shared.held = 2 }}", ""),
+        ("let a = Account {{ held: 1, parts: [], limit: 1 }}; if a.held > 0 {{ await pause(); a.held = 0 }}", ""),
+        ("let task = start pause_for(balance); await pause(); balance = 0; print(await task.result())", ""),
+        // One of those that run at once made it its own.
+        ("if balance > 0 {{ let _ = await at_once([fn() {{ balance = 0; await pause() }}, fn() {{ await pause() }}]); balance = 1 }}", ""),
+        // A function that looks for itself, and what is passed to one that looks.
+        ("if balance > 0 {{ await pause(); refill(); balance -= 1 }}", ""),
+        ("if balance > 0 {{ await pause(); if is_any(balance) {{ balance -= 1 }} }}", ""),
+        ("if balance > 0 {{ await pause() }}; match shared.held {{ _ if balance > 5 => {{}}, _ => {{ balance = 3 }} }}", ""),
+        // Others that change it wait for the lock.
+        ("await gate.hold(fn(_) {{ if balance > 0 {{ await pause(); balance -= 1 }} }})", ""),
+        // Local, and an object that only this task has.
+        ("var n = 1; if n > 0 {{ await pause(); n = 0 }}; print(n)", ""),
+    ])
+}
+
+test "an object that others cannot have is no matter" {
+    let counter = "resource Counter {{ var n: Int }}\nfn Counter.next(self) -> Int {{\n    if self.n > 3 {{ await pause(); self.n = 0 }}\n    self.n\n}}\nlet counter = Counter {{ n: 1 }}\nprint(await counter.next())"
+    assert_eq(wrong(counter).len(), 1)
+    let local = counter.replace(from: "let counter = Counter {{ n: 1 }}\nprint(await counter.next())", to: "fn f() -> Int {{ let counter = Counter {{ n: 1 }}; await counter.next() }}\nprint(await f())")
+    assert_eq(wrong(local), [])
+    // Another component has it.
+    assert_eq(wrong(local, called: ["Counter.next"]).len(), 1)
+}

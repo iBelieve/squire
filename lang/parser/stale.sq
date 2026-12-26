@@ -1,0 +1,718 @@
+// Code that looks at shared data, waits, and then changes that data as if it was still as it
+// saw it:
+//
+//     if balance < amount { return Err("not enough") }
+//     await log_it(amount)
+//     balance -= amount
+//
+// Other tasks run while it waits, and can change the data too, so it has to look again
+// first (or keep the data in a Lock).
+//
+// This goes through each function in the order that it runs, with the places that it looked
+// at since it last waited (`fresh`), and before that (`stale`). Changing a stale one is the
+// error. A change also uses up the look before it: code that sets a flag, waits and sets it
+// back has made the flag its own.
+//
+// Shared is what a global holds, and the resources that others have handles of. An object
+// that only this task can have is not, nor is what is in a Lock. Of what a function calls,
+// only what that one does itself counts, not what it does through others: code knows what
+// the functions that it calls check and change, not how those work inside.
+use @/builtins/{builtin, is_place_form}
+use @/calls/COLLECTION_CHANGES
+use @/lexer/Pos
+use @/package/{Placed, Problem}
+use @/places/Place
+use @/scope/own_name
+use @/tree/{Arm, Expr, FieldDef, Function, Pattern, Stmt, Type, TypeBody}
+use @/types/Ty
+
+/// A look at a place, and the wait after it.
+record Old { seen: Pos, waited: Pos }
+
+/// What is known at some point of a function's code.
+class State {
+    /// The places that it looked at and did not change since, and where: those since it last
+    /// waited, and those before.
+    var fresh: Map<Place, Pos>,
+    var stale: Map<Place, Old>,
+    /// Whether it may have waited.
+    var waited: Bool,
+    /// Whether no code gets here.
+    var ended: Bool,
+}
+
+/// What a function does itself with places in its parameters and in globals.
+record Does {
+    /// Those that it looks at last, so that what it gives says how they are.
+    looks: Set<Place>,
+    /// Those that it changes without a look, before it waits, but not those that it gives a
+    /// new value: that relies on no look, and may well say what it just found out.
+    changes: Set<Place>,
+    /// The others that it changes: that is its own matter.
+    settles: Set<Place>,
+}
+
+/// The functions of the prelude that wait for those that they are passed.
+let RUNS = ["until", "Lock.hold", "finish", "within", "first_of", "at_once"]
+
+/// What one does that is not the program's.
+let NOTHING = Does { looks: Set(), changes: Set(), settles: Set() }
+
+class Scan {
+    var types: Map<Str, TypeBody>,
+    var globals: Set<Str>,
+    /// The types of the objects that several tasks can have.
+    var shared: Set<Str>,
+    var functions: Map<Str, Function>,
+    var does: Map<Str, Does>,
+    var found: Map<Pos, Str>,
+    // Of the function that it is in:
+    var state: State,
+    /// What each local name is a name for, if others can have that.
+    var names: Map<Str, Option<Place>>,
+    /// Whether the code has a lock, so that others wait for all that it does.
+    var is_locked: Bool,
+    var looks: Set<Place>,
+    var changes: Set<Place>,
+    /// Those of `changes` with no look before, and no wait, that are not given a new value.
+    var blind: Set<Place>,
+    /// Where code leaves the innermost loop, starts its next round, leaves the function, and
+    /// leaves the conditions of an `if`.
+    var breaks: State,
+    var rounds: State,
+    var returns: State,
+    var elses: State,
+}
+
+fn State.new(ended: Bool = false) -> State { State { fresh: Map(), stale: Map(), waited: false, ended } }
+
+fn State.copy(self) -> State { State { fresh: self.fresh.copy(), stale: self.stale.copy(), waited: self.waited, ended: self.ended } }
+
+/// Code gets here from `other` too.
+fn State.join(self, other: State) {
+    if other.ended {
+        return
+    }
+    if self.ended {
+        self.fresh = Map()
+        self.stale = Map()
+        self.waited = false
+        self.ended = false
+    }
+    for (place, at) in other.fresh.iter() {
+        self.fresh.insert(place, at)
+    }
+    for (place, old) in other.stale.iter() {
+        self.stale.insert(place, old)
+    }
+    for place in self.stale.keys().to_list() {
+        let _ = self.fresh.remove(place)
+    }
+    self.waited = self.waited || other.waited
+}
+
+/// The places that code looked at and did not change since.
+fn State.known(self) -> List<Place> { self.fresh.keys().to_list() + self.stale.keys().to_list() }
+
+fn State.knows(self, place: Place) -> Bool { self.fresh.contains_key(place) || self.stale.contains_key(place) }
+
+/// Nothing is known of the place, nor of what is in it.
+fn State.forget(self, place: Place) {
+    let stays = fn(other: Place) { !(place.overlaps(other) && other.fields.len() >= place.fields.len()) }
+    self.fresh = Map.from(self.fresh.iter().filter(fn(one) { stays(one.0) }))
+    self.stale = Map.from(self.stale.iter().filter(fn(one) { stays(one.0) }))
+}
+
+/// Where the code of `program`, which is all of a program's but its tests, changes what it
+/// looked at only before a wait. `called` names what other components call.
+pub fn stale_checks(program: List<Placed>, called: List<Str>) -> List<Problem> {
+    let scan = Scan {
+        types: Map(), globals: Set(), shared: Set(), functions: Map(), does: Map(), found: Map(),
+        state: State.new(), names: Map(), is_locked: false, looks: Set(), changes: Set(), blind: Set(),
+        breaks: State.new(ended: true), rounds: State.new(ended: true), returns: State.new(ended: true), elses: State.new(ended: true),
+    }
+    scan.define(program, called)
+    // What one looks at itself takes only its own code, and what it changes with no look, also
+    // what those that it calls look at.
+    for _ in 0..2 {
+        let does = scan.functions.iter().map(fn(one) { (one.0, scan.function(one.1)) }).to_list()
+        scan.does = Map.from(does.iter())
+    }
+    scan.found = Map()
+    for one in program {
+        if one.in_library {
+            continue
+        }
+        for def in functions_of(one.stmt) {
+            let _ = scan.function(def)
+        }
+    }
+    scan.found.iter().map(fn(one) { Problem { at: one.0, message: one.1, is_syntax: false } }).to_list()
+}
+
+fn functions_of(stmt: Stmt) -> List<Function> {
+    match stmt.kind {
+        .Fn(def) => [def],
+        .Impl(def) => def.methods,
+        _ => [],
+    }
+}
+
+fn Scan.define(self, program: List<Placed>, called: List<Str>) {
+    var held: List<Ty> = []
+    for one in program {
+        match one.stmt.kind {
+            .Type(def) => self.types.insert(def.name.means, def.body),
+            .Let { name, value, .. } => {
+                self.globals.insert(name.means)
+                if let Some(ty) = value.note.ty {
+                    held.push(ty)
+                }
+            }
+            _ => {}
+        }
+        for def in functions_of(one.stmt) {
+            if let Some(name) = def.name {
+                self.functions.insert(name.means, def)
+            }
+        }
+    }
+    for ty in held {
+        self.share(ty)
+    }
+    for name in called {
+        if let Some((of, _)) = name.rsplit_once(".") {
+            self.share_named(of)
+        }
+    }
+}
+
+// Which objects several tasks can have.
+
+/// Several can have what a value of this type holds.
+fn Scan.share(self, ty: Ty) {
+    match ty {
+        .List(of) | .Lent(of) => self.share(of),
+        .Tuple(all) => for one in all {
+            self.share(one)
+        },
+        .Named { name, args } if name != "Lock" => {
+            for one in args {
+                self.share(one)
+            }
+            self.share_named(name)
+        }
+        _ => {}
+    }
+}
+
+fn Scan.share_named(self, name: Str) {
+    if self.shared.contains(name) {
+        return
+    }
+    let Some(body) = self.types.get(name) else { return nil }
+    self.shared.insert(name)
+    match body {
+        .Record(fields) | .Class(fields) | .Resource(fields) => self.share_fields(fields),
+        .Enum(cases) => for case in cases {
+            match case.holds {
+                .One(ty) => self.share_written(ty),
+                .Fields(fields) => self.share_fields(fields),
+                .Nothing => {}
+            }
+        },
+        .Refined(_) => {}
+    }
+}
+
+fn Scan.share_fields(self, fields: List<FieldDef>) {
+    for field in fields {
+        self.share_written(field.ty)
+    }
+}
+
+/// `share` for a type as code writes it.
+fn Scan.share_written(self, ty: Type) {
+    match ty {
+        .Named { name, args } if name.means != "Lock" => {
+            for one in args {
+                self.share_written(one)
+            }
+            self.share_named(name.means)
+        }
+        .Tuple(all) => for one in all {
+            self.share_written(one)
+        },
+        _ => {}
+    }
+}
+
+/// Whether the value is an object, and if so, whether several can have it.
+fn Scan.object(self, expr: Expr) -> Option<Bool> {
+    let name = match expr.note.ty { Some(.Named { name, .. } | .Lent(.Named { name, .. })) => name, _ => return None }
+    match self.types.get(name)? {
+        .Class(_) | .Resource(_) => Some(self.shared.contains(name)),
+        _ => None,
+    }
+}
+
+// Places.
+
+/// The place that it names, if others can change that: a field of an object, or a global. What
+/// is in a value there, like a list's item or a record's field, changes with all of it.
+fn Scan.place(self, expr: Expr) -> Option<Place> {
+    match expr.kind {
+        .Var(name) | .Argument(name) => match self.names.get(name.means) {
+            Some(place) => place,
+            None => if self.globals.contains(name.means) { Some(Place { root: name.means, fields: [] }) } else { None },
+        },
+        .Field { base, name } => match self.object(base) {
+            Some(true) => Some(self.place(base)?.under(name)),
+            Some(false) => None,
+            None => self.place(base),
+        },
+        .Index { base, .. } => self.place(base),
+        _ => None,
+    }
+}
+
+/// `name` is a local name from here on, for `place`, or for something that code found.
+fn Scan.names_place(self, name: Str, place: Option<Place>) {
+    // It may have been another object's, in the round of a loop before.
+    self.state.forget(Place { root: name, fields: [] })
+    self.names.insert(name, place)
+}
+
+/// The same, for the value of `value`.
+fn Scan.names_value(self, name: Str, value: Expr) {
+    let place = self.named(value)
+    // One that is made here is this task's own.
+    let is_new = (value.kind is .Record { .. }) || (value.note.callee is Some(.Static(_)))
+    self.names_place(name, if self.object(value) != Some(true) || is_new { None } else { Some(place.unwrap_or(Place { root: name, fields: [] })) })
+}
+
+fn Scan.binds(self, pattern: Pattern) {
+    for name in pattern.names() {
+        self.names_place(name.means, Some(Place { root: name.means, fields: [] }))
+    }
+}
+
+/// Code looks at `place`; `through` a function that it calls, if so.
+fn Scan.look(self, place: Place, at: Pos, through: Option<Str> = None) {
+    let _ = self.state.stale.remove(place)
+    self.state.fresh.insert(place, at)
+    if through is None {
+        self.looks.insert(place)
+    }
+}
+
+/// Code changes `place`, or gives it a value that `is_new`.
+fn Scan.change(self, place: Place, at: Pos, through: Option<Str> = None, is_new: Bool = false) {
+    let state = self.state
+    if state.ended {
+        return
+    }
+    let is_checked = state.fresh.contains_key(place)
+    let old = state.stale.get(place)
+    state.forget(place)
+    if through is None {
+        self.changes.insert(place)
+        if !is_new && !is_checked && old is None && !state.waited {
+            self.blind.insert(place)
+        }
+    }
+    if let Some(Old { seen, waited }) = old {
+        let by = match through { Some(name) => " ({own_name(name)} does)", None => "" }
+        self.found.insert(at, "{place.shown()} may have changed during the await on line {waited.line}, after the look at it on line {seen.line}: look at it again before changing it{by}, or keep it in a Lock")
+    }
+}
+
+fn Scan.wait(self, at: Pos) {
+    let state = self.state
+    state.waited = true
+    if self.is_locked {
+        return
+    }
+    for (place, seen) in state.fresh.iter() {
+        state.stale.insert(place, Old { seen, waited: at })
+    }
+    state.fresh = Map()
+}
+
+// The code.
+
+fn Scan.function(self, def: Function) -> Does {
+    self.state = State.new()
+    self.names = Map()
+    self.looks = Set()
+    self.changes = Set()
+    self.blind = Set()
+    let params = def.params.iter().map(fn(param) { param.name }).to_list()
+    for name in params {
+        self.names_place(name, Some(Place { root: name, fields: [] }))
+    }
+    self.runs(def.body)
+    let state = self.state
+    let names = self.names
+    let others_know = fn(place: Place) { params.contains(place.root) || !names.contains_key(place.root) }
+    let looks = self.looks.difference(self.changes).iter().filter(fn(place) { def.ret is Some(_) && state.fresh.contains_key(place) && others_know(place) })
+    Does {
+        looks: Set.from(looks),
+        changes: Set.from(self.blind.iter().filter(others_know)),
+        settles: Set.from(self.changes.difference(self.blind).iter().filter(others_know)),
+    }
+}
+
+/// The body of a function, which can return from anywhere in it.
+fn Scan.runs(self, body: List<Stmt>) {
+    let around = replace(self.returns, State.new(ended: true))
+    self.block(body)
+    self.state.join(self.returns)
+    self.returns = around
+}
+
+fn Scan.block(self, body: List<Stmt>) {
+    for stmt in body {
+        self.stmt(stmt)
+    }
+}
+
+fn Scan.stmt(self, stmt: Stmt) {
+    match stmt.kind {
+        .Let { name, value, .. } => self.names_value(name.means, value),
+        .Unpack { pattern, value } => {
+            self.expr(value)
+            self.binds(pattern)
+        }
+        .LetElse { pattern, value, otherwise, .. } => {
+            self.expr(value)
+            let before = self.state.copy()
+            self.block(otherwise)
+            self.state = before
+            self.binds(pattern)
+        }
+        .Assign { target, op, value } => self.assign(target, value, is_new: op is None, stmt.at),
+        .Return(value) => {
+            if let Some(result) = value {
+                self.expr(result)
+            }
+            self.leave(self.returns)
+        }
+        .Break => self.leave(self.breaks),
+        .Continue => self.leave(self.rounds),
+        .ToElse => self.leave(self.elses),
+        .Yield(value) | .Expr(value) => self.expr(value),
+        _ => {}
+    }
+}
+
+/// The code goes on where `to` is from.
+fn Scan.leave(self, to: State) {
+    to.join(self.state)
+    self.state.ended = true
+}
+
+fn Scan.assign(self, target: Expr, value: Expr, is_new: Bool, at: Pos) {
+    if let Some(name) = target.variable() and self.names.contains_key(name) {
+        return self.names_value(name, value)
+    }
+    let place = self.place(target)
+    let old = match place { Some(one) => self.state.stale.get(one), None => None }
+    self.expr(value)
+    for part in target.kind.parts(into_functions: false) {
+        if let .Expr(expr) = part {
+            let _ = self.named(expr)
+        }
+    }
+    if let Some(one) = place {
+        // `balance = balance - amount` is no better than `balance -= amount`: that look
+        // is no check.
+        if let Some(before) = old {
+            let _ = self.state.fresh.remove(one)
+            self.state.stale.insert(one, before)
+        }
+        self.change(one, at, is_new: is_new && target.kind is .Var(_) | .Field { .. })
+    }
+}
+
+/// An expression whose value is only named, or passed on: naming an object is no look at
+/// what it holds. Gives its place.
+fn Scan.named(self, expr: Expr) -> Option<Place> {
+    let place = self.place(expr)
+    if place is Some(_) && self.object(expr) is Some(_) { self.indexes(expr) } else { self.expr(expr) }
+    place
+}
+
+/// An expression whose value goes to code that runs later, or while this waits, which is no
+/// look at it.
+fn Scan.passes_on(self, expr: Expr) { if self.place(expr) is Some(_) { self.indexes(expr) } else { self.expr(expr) } }
+
+/// What runs to get to a place: the indexes in it.
+fn Scan.indexes(self, expr: Expr) {
+    match expr.kind {
+        .Index { base, index } => {
+            self.indexes(base)
+            self.expr(index)
+        }
+        .Field { base, .. } => self.indexes(base),
+        _ => {}
+    }
+}
+
+/// Code that runs again and again, or never, but for a loop that ends only by a `break`.
+fn Scan.loop(self, is_endless: Bool, round: sync fn()) {
+    let (breaks, rounds) = (replace(self.breaks, State.new(ended: true)), replace(self.rounds, State.new(ended: true)))
+    // What a round looks at is old in the next.
+    for _ in 0..2 {
+        let before = self.state.copy()
+        round()
+        self.state.join(self.rounds)
+        self.state.join(before)
+    }
+    if is_endless {
+        self.state.ended = true
+    }
+    self.state.join(self.breaks)
+    self.breaks = breaks
+    self.rounds = rounds
+}
+
+fn Scan.expr(self, expr: Expr) {
+    if let Some(place) = self.place(expr) {
+        self.indexes(expr)
+        self.look(place, expr.at)
+        return
+    }
+    match expr.runs() {
+        .Await(inner) => self.awaits(inner, expr.at),
+        .Call { .. } | .Method { .. } => self.call(expr, waits: None),
+        // It runs later, if at all.
+        .Fn(_) => {}
+        .Start(inner) => for value in inner.passed() {
+            self.passes_on(value)
+        },
+        .Block(body) | .Body(body) => self.block(body),
+        .If { cond, then, otherwise } => {
+            self.expr(cond)
+            let before = self.state.copy()
+            self.block(then)
+            let after = replace(self.state, before)
+            if let Some(other) = otherwise {
+                self.expr(other)
+            }
+            self.state.join(after)
+        }
+        .IfAll { all, otherwise } => {
+            let around = replace(self.elses, State.new(ended: true))
+            self.expr(all)
+            let after = replace(self.state, replace(self.elses, around))
+            self.expr(otherwise)
+            self.state.join(after)
+        }
+        .While { cond, body } => self.loop(is_endless: cond.kind is .Bool(true), fn() {
+            self.expr(cond)
+            self.block(body)
+        }),
+        .WhileLet { pattern, value, body, .. } => self.loop(is_endless: false, fn() {
+            self.expr(value)
+            self.binds(pattern)
+            self.block(body)
+        }),
+        .For { name, items, body, .. } => {
+            self.expr(items)
+            self.loop(is_endless: false, fn() {
+                // It is a loop over a Stream, which waits for each item.
+                if expr.note.means is Some(_) {
+                    self.wait(expr.at)
+                }
+                self.names_place(name, Some(Place { root: name, fields: [] }))
+                self.block(body)
+            })
+        }
+        .Match { subject, arms, .. } => {
+            self.expr(subject)
+            self.arms(arms)
+        }
+        kind => for part in kind.parts(into_functions: false) {
+            match part {
+                .Expr(one) => self.expr(one),
+                .Stmt(one) => self.stmt(one),
+            }
+        },
+    }
+}
+
+fn Scan.arms(self, arms: List<Arm>) {
+    let after = State.new(ended: true)
+    for arm in arms {
+        let before = self.state.copy()
+        self.binds(arm.pattern)
+        if let Some(guard) = arm.guard {
+            self.expr(guard)
+            // The next arms come after it, if it ran.
+            let is_sure = arm.pattern is .Any | .Bind(_)
+            let failed = self.state.copy()
+            if !is_sure {
+                failed.join(before)
+            }
+            self.expr(arm.body)
+            after.join(replace(self.state, failed))
+        } else {
+            self.expr(arm.body)
+            after.join(replace(self.state, before))
+        }
+    }
+    self.state = after
+}
+
+// Calls.
+
+/// The values that a call gives to what it calls, a method's object first.
+fn Expr.passed(self) -> List<Expr> {
+    match (self.runs(), self.note.callee) {
+        (.Method { args, .. }, Some(.Static(_))) | (.Call { args, .. }, _) => args.iter().map(fn(arg) { arg.value }).to_list(),
+        (.Method { base, args, .. }, _) => [base] + args.iter().map(fn(arg) { arg.value }).to_list(),
+        _ => [],
+    }
+}
+
+/// The name of what a call calls: a method's whole name, if it is not built in.
+fn Expr.calls(self) -> Str {
+    match (self.runs(), self.note.callee) {
+        (_, Some(.Method(name) | .Static(name))) | (.Method { name, .. }, _) => name,
+        (.Call { callee, .. }, _) => callee.variable().unwrap_or(""),
+        _ => "",
+    }
+}
+
+fn Scan.awaits(self, expr: Expr, at: Pos) {
+    match expr.runs() {
+        // `await f()?` waits for `f()`.
+        .Try(inner) => self.awaits(inner, at),
+        .Call { .. } | .Method { .. } => self.call(expr, waits: Some(at)),
+        _ => {
+            self.expr(expr)
+            self.wait(at)
+        }
+    }
+}
+
+fn Scan.call(self, expr: Expr, waits: Option<Pos>) {
+    let (name, given) = (expr.calls(), expr.passed())
+    let is_own = self.functions.contains_key(name)
+    if !is_own && self.changes_first(name, given, expr.at) {
+        return
+    }
+    if name == "todo" || (name == "assert" && given[0].kind is .Bool(false)) {
+        self.state.ended = true
+        return
+    }
+    // `await f().map_err(g)` waits for `f()`.
+    if !is_own && !RUNS.contains(name) and let Some(at) = waits and let Some(base) = given.first() and (base.runs() is .Call { .. } | .Method { .. }) {
+        self.awaits(base, at)
+        for value in given.iter().skip(1) {
+            self.expr(value)
+        }
+        return self.literals(given)
+    }
+    for value in given {
+        if waits is Some(_) {
+            self.passes_on(value)
+        } else {
+            let _ = self.named(value)
+        }
+    }
+    // Its condition, or the code that has the lock, runs once it waited.
+    let waits_first = !is_own && (name == "until" || name == "Lock.hold")
+    if !waits_first {
+        self.literals(given)
+    }
+    let does = self.does.get(name).unwrap_or(NOTHING)
+    for place in self.places_here(does.changes, name, given) {
+        self.change(place, expr.at, through: Some(name))
+    }
+    if let Some(at) = waits and is_own || name != "finish" {
+        self.wait(at)
+    }
+    for place in self.places_here(does.settles, name, given) {
+        self.state.forget(place)
+    }
+    for place in self.places_here(does.looks, name, given) {
+        self.look(place, expr.at, through: Some(name))
+    }
+    // One that waits can also run what it was passed after that.
+    if waits_first || (is_own && waits is Some(_)) {
+        self.literals(given, is_locked: name == "Lock.hold")
+    }
+}
+
+/// Whether it is a built-in function that changes its first argument, which has a place, and
+/// what such a call does.
+fn Scan.changes_first(self, name: Str, given: List<Expr>, at: Pos) -> Bool {
+    let swaps = is_place_form(name, given.len())
+    let changes = match builtin(name) { Some(one) => one.does() == .Changes, None => COLLECTION_CHANGES.contains(name) }
+    if !swaps && !changes || given.len() == 0 {
+        return false
+    }
+    let Some(place) = self.place(given[0]) else { return false }
+    self.indexes(given[0])
+    for value in given.iter().skip(1) {
+        self.expr(value)
+    }
+    if swaps {
+        // It gives what was there.
+        self.look(place, at)
+    }
+    self.change(place, at)
+    true
+}
+
+/// `places`, which the function `name` has, as the code that calls it with `given` has them.
+fn Scan.places_here(self, places: Set<Place>, name: Str, given: List<Expr>) -> List<Place> {
+    let params = match self.functions.get(name) { Some(def) => def.params, None => [] }
+    var here: List<Place> = []
+    for place in places.iter() {
+        match params.iter().position(fn(param) { param.name == place.root }) {
+            None => here.push(place),
+            Some(i) => if let Some(value) = given.get(i) and self.object(value) != Some(false) and let Some(base) = self.place(value) {
+                here.push(Place { root: base.root, fields: base.fields + place.fields })
+            },
+        }
+    }
+    list(here)
+}
+
+/// The function literals among `given` run, or in a list there: those each by itself. With
+/// `is_locked`, only they have what they are passed.
+fn Scan.literals(self, given: List<Expr>, is_locked: Bool = false) {
+    for value in given {
+        match value.kind {
+            .Fn(def) => self.literal(def, is_locked),
+            .List(items) => {
+                let before = self.state.copy()
+                for item in items {
+                    if let .Fn(def) = item.kind {
+                        let after = replace(self.state, before.copy())
+                        self.literal(def, is_locked)
+                        // All of them start, so what one settled is.
+                        let settled = before.known().iter().filter(fn(place) { !self.state.knows(place) || !after.knows(place) }).to_list()
+                        self.state.join(after)
+                        for place in settled {
+                            self.state.forget(place)
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn Scan.literal(self, def: Function, is_locked: Bool) {
+    for param in def.params {
+        self.names_place(param.name, if is_locked { None } else { Some(Place { root: param.name, fields: [] }) })
+    }
+    let around = replace(self.is_locked, self.is_locked || is_locked)
+    self.runs(def.body)
+    self.is_locked = around
+}

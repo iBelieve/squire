@@ -13,7 +13,7 @@ use @/types/{INT, Ty, option}
 use @/own/collection
 
 /// The methods of Map and Set that change them, so that need one that may change.
-let COLLECTION_CHANGES = ["Map.insert", "Map.remove", "Map.clear", "Set.insert", "Set.remove", "Set.clear"]
+pub let COLLECTION_CHANGES = ["Map.insert", "Map.remove", "Map.clear", "Set.insert", "Set.remove", "Set.clear"]
 
 /// Their methods that only their other methods call: they could break what the class keeps true.
 let COLLECTION_OWN = ["Map.at", "Map.code", "Map.entry_of", "Map.place", "Map.rebuild", "Map.search"]
