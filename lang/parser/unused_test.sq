@@ -125,3 +125,26 @@ test "what is there for the tests has a use too" {
     let session = begun()
     assert_eq(found(session, root: "use @/m/f\nprint(f())\nfn served() {{}}", module: "pub fn f() -> Int {{ 1 }}", tests: "fn made() -> Int {{ N }}\nfn left() -> Int {{ N }}\nconst N = 1\nconst M = 1\ntest \"t\" {{ let _ = made() }}"), ["202: nothing calls left", "204: nothing uses M"])
 }
+
+test "code that is copied or unrolled uses all that it names" {
+    let session = begun()
+    let cases = [
+        "pub fn f() -> Int {{ var t = 0; comptime for i in 0..N {{ t += i }}; t }}\nconst N = 3",
+        "pub fn f() -> Int {{ sum(N) }}\nfn sum(comptime n: Int) -> Int {{ var t = 0; comptime for i in 0..n + M {{ t += i }}; t }}\nconst N = 3\nconst M = 1",
+        // A type parameter is one only in its own function.
+        "pub fn f() -> Int {{ 1.a(2) + 1.b() }}\nrecord Kind {{ n: Int }}\ntrait Show {{ fn a<T>(self, x: T) -> Int\nfn b(self) -> Int }}\nimpl Show for Int {{ fn a<Other>(self, _x: Other) -> Int {{ 1 }}\nfn b(self) -> Int {{ let k: List<Kind> = []; k.len() }} }}",
+    ]
+    for module in cases {
+        assert_eq((module, alone(session, module)), (module, []))
+    }
+}
+
+test "a library's pub function with comptime parameters is for others" {
+    let session = begun()
+    let show = "pub fn f() -> Int {{ 1 }}\npub fn show<comptime T>(_x: T) -> Str {{ T.name }}"
+    let of = fn(module: Str, its_tests: Str) { found(session, root: "pub use @/m/{{f, show}}", module, tests: its_tests, library: true) }
+    assert_eq(of(show, "test \"t\" {{ assert_eq(show(1), \"Int\") }}"), [])
+    assert_eq(of("{show}\nfn left() -> Str {{ show(1) }}", ""), ["103: nothing calls left"])
+    // Nothing says which trait's method code that is not checked calls.
+    assert_eq(of("{show}\npub fn other<comptime T>(_x: T) -> Int {{ 1.shown() }}\ntrait A {{ fn shown(self) -> Int }}\ntrait B {{ fn shown(self) -> Int }}\nimpl A for Int {{ fn shown(self) -> Int {{ self }} }}\nimpl B for Str {{ fn shown(self) -> Int {{ 1 }} }}", ""), [])
+}

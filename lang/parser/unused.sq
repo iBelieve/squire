@@ -29,6 +29,8 @@ class Item {
     is_for_tests: Bool,
     /// Whether it is used whether or not something names it.
     var is_root: Bool,
+    /// Whether it is a copy of a function with comptime parameters, which is an item too.
+    is_copy: Bool,
     /// The types whose use is one of it too: of a `drop`, its resource. An `impl` needs its
     /// type and its trait, if they are the program's.
     needs: List<Str>,
@@ -51,8 +53,8 @@ class Search {
     /// The items that each name uses, by their places: the one that defines it, and those that
     /// need it.
     var by_name: Map<Str, List<Int>>,
-    /// The trait of each method in an `impl`: calling one uses that.
-    var traits: Map<Str, Str>,
+    /// The traits of each method in an `impl`: calling one uses those.
+    var traits: Map<Str, List<Str>>,
 }
 
 /// What some code comes to: names, and the items that have them.
@@ -72,20 +74,17 @@ pub fn unused(sources: Sources, program: List<Placed>, called: List<Str>, holdin
     let used = search.reached(roots, with_tests: false)
     let all = search.reached(roots, with_tests: true)
     let dead = search.reached(items.iter().enumerate().filter(fn(one) { !all.items.contains(one.0) && !(one.1.stmt.kind is .Impl(_)) }).map(fn(one) { one.0 }).to_list(), with_tests: true)
-    // Of a function with a copy for each type, one use is enough.
-    let live = Set.from(all.items.iter().map(fn(i) { items[i].stmt.at }))
     let read = search.read(all)
     var problems: List<Problem> = []
-    var seen: Set<Pos> = Set()
     for (i, item) in items.iter().enumerate() {
         let at = item.stmt.at
-        if item.is_root || item.names.len() == 0 || seen.contains(at) {
+        if item.is_root || item.is_copy {
             continue
         }
         let verb = if (item.stmt.kind is .Fn(_)) { "call" } else { "use" }
         for name in item.names {
-            let shown = shown(name)
-            let message = if !live.contains(at) {
+            let shown = own_name(name)
+            let message = if !all.items.contains(i) {
                 // Its type says it for all of them.
                 if item.needs.iter().any(fn(of) { search.defines(of) && !all.names.contains(of) }) {
                     continue
@@ -103,15 +102,11 @@ pub fn unused(sources: Sources, program: List<Placed>, called: List<Str>, holdin
             } else {
                 continue
             }
-            seen.insert(at)
             problems.push(Problem { at, message, is_syntax: false })
         }
     }
     problems
 }
-
-/// A name as the code has it: a copy's of a function with comptime parameters is that one's.
-fn shown(name: Str) -> Str { own_name(match copy_of(name) { Some((of, _)) => of, None => name }) }
 
 fn Item.new(one: Placed, sources: Sources, called: Set<Str>) -> Item {
     let stmt = one.stmt
@@ -119,11 +114,15 @@ fn Item.new(one: Placed, sources: Sources, called: Set<Str>) -> Item {
     let is_for_tests = (stmt.kind is .Test { .. }) || one.in_fake || sources.is_for_tests(one.file)
     let owner = match stmt.kind { .Fn(def) => owner_of(def), _ => None }
     let runs = match stmt.kind { .Fn(def) => runs_by_itself(def, names[0]), .Impl(_) => true, _ => false }
-    let is_root = !runs && (names.len() == 0 || one.in_fake || (sources.library && stmt.public) || names.iter().any(fn(name) { called.contains(name) || is_ignored(shown(name)) }))
+    let is_root = !runs && (names.len() == 0 || one.in_fake || (sources.library && stmt.public) || names.iter().any(fn(name) { called.contains(name) || is_ignored(own_name(name)) }))
     let uses = Uses { names: Set(), set: Set(), params: Set() }
+    let copied = names.first().and_then(copy_of)
+    if let Some((original, _)) = copied {
+        uses.names.insert(original)
+    }
     uses.add(stmt.kind)
     Item {
-        stmt, names: if runs { [] } else { names }, is_for_tests, uses,
+        stmt, names: if runs { [] } else { names }, is_for_tests, uses, is_copy: copied is Some(_),
         is_root: is_root || (runs && owner is None && !(stmt.kind is .Impl(_))),
         needs: match stmt.kind { .Impl(def) => [def.trait_name.means, def.target.means], _ => match owner { Some(of) => [of], None => [] } },
     }
@@ -179,8 +178,9 @@ fn Search.new(items: List<Item>) -> Search {
             item.is_root = !item.needs.iter().any(fn(name) { search.defines(name) })
             for method in methods.get(def.trait_name.means).unwrap_or([]) {
                 let name = match method_parts(method) { Some((_, last)) => last, None => method }
-                let _ = search.traits.insert("{def.target.means}.{name}", def.trait_name.means)
-                let _ = search.traits.insert(".{name}", def.trait_name.means)
+                for called in ["{def.target.means}.{name}", ".{name}"] {
+                    let _ = search.traits.insert(called, search.traits.get(called).unwrap_or([]) + [def.trait_name.means])
+                }
             }
         }
     }
@@ -221,9 +221,7 @@ fn Search.reached(self, starts: List<Int>, with_tests: Bool) -> Reached {
             }
             found.names.insert(name)
             next.push_all(self.by_name.get(name).unwrap_or([]))
-            if let Some(of) = self.traits.get(name) {
-                names.push(of)
-            }
+            names.push_all(self.traits.get(name).unwrap_or([]))
         }
     }
     found
@@ -253,6 +251,7 @@ fn Uses.add(self, kind: StmtKind) {
         .Type(def) => self.type_def(def),
         .Trait(def) => for method in def.methods { self.function(method.def) },
         .Impl(def) => {
+            self.enter(def.generics)
             self.bounds(def.generics)
             for method in def.methods {
                 self.function(method)
@@ -268,6 +267,7 @@ fn Uses.add(self, kind: StmtKind) {
 }
 
 fn Uses.type_def(self, def: TypeDef) {
+    self.enter(def.generics)
     self.bounds(def.generics)
     match def.body {
         .Record(fields) | .Class(fields) | .Resource(fields) => self.fields(fields),
@@ -291,7 +291,6 @@ fn Uses.fields(self, fields: List<FieldDef>) {
 
 fn Uses.bounds(self, generics: List<Generic>) {
     for generic in generics {
-        self.params.insert(generic.name)
         for bound in generic.traits {
             self.names.insert(bound.means)
         }
@@ -299,8 +298,19 @@ fn Uses.bounds(self, generics: List<Generic>) {
 }
 
 fn Uses.function(self, def: Function) {
+    let around = self.params.copy()
+    self.enter(def.generics)
     self.signature(def)
     self.code(stmts(def.body))
+    self.params = around.copy()
+}
+
+/// Go into what has these type parameters. (Those of a function in another's code can only
+/// make a type look used.)
+fn Uses.enter(self, generics: List<Generic>) {
+    for generic in generics {
+        self.params.insert(generic.name)
+    }
 }
 
 /// What a function names besides its code.
@@ -378,6 +388,10 @@ fn Uses.expr(self, expr: Expr) {
             _ => {}
         },
         None => {}
+    }
+    // Its body is there once for each number, and no more.
+    if let .For { comptime: true, items, .. } = expr.kind {
+        self.code([.Expr(items)])
     }
     match expr.runs() {
         .Var(name) | .Argument(name) if !name.is_local => self.names.insert(name.means),

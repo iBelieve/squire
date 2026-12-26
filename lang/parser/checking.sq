@@ -174,15 +174,16 @@ fn Session.check(self, program: List<Placed>, sources: Option<Sources>, wants_al
     }
     self.input = Some(input)
     self.purity = Some(purity)
-    self.own_code = sources.map(fn(files) { OwnCode.new(files, program: placed, uncopied: uncopied(program, checker), holding(program, checker)) })
+    self.own_code = sources.map(fn(files) { OwnCode.new(files, program: placed, originals: originals(program, checker), holding(program, checker)) })
     Ok(writer)
 }
 
-/// The program's functions with comptime parameters that have no copies, as they are written.
-fn uncopied(program: List<Placed>, checker: Checker) -> List<Placed> {
+/// The program's functions with comptime parameters, as they are written: a copy has not all
+/// that its function names.
+fn originals(program: List<Placed>, checker: Checker) -> List<Placed> {
     var found: List<Placed> = []
-    for (i, one) in program.iter().enumerate() {
-        if let .Fn(def) = one.stmt.kind and def.is_comptime() && !checker.comptime.origins.contains(Some(i)) and let Some((_, stmt)) = checker.comptime.fns.get(def.title()) {
+    for one in program {
+        if let .Fn(def) = one.stmt.kind and def.is_comptime() and let Some((_, stmt)) = checker.comptime.fns.get(def.title()) {
             found.push(Placed { stmt, ..one })
         }
     }
