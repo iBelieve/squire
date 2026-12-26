@@ -202,10 +202,11 @@ pub fn Superblock.read<D: Disk>(disk: D, written: Bool) -> Result<Superblock, St
     if !is_damaged(all, size)? {
         return found
     }
-    match find_copy(disk, size, first: all)? {
-        Some(copy) => read_copied(copy, all, size, written),
-        None => found,
-    }
+    let Some(copy) = find_copy(disk, size, first: all)? else { return found }
+    let copied = read_copied(copy, all, size, written)
+    // What a crash cut short can do where the copy, which is older, does not:
+    // the journal may have the rest.
+    if copied is Err(_) && found is Ok(_) { found } else { copied }
 }
 
 /// The same from `copy`, as the first superblock, `all`, is damaged.
