@@ -100,7 +100,9 @@ pub fn Compiler.world(self, stmts: List<Stmt>, of: Boundary) -> Result<Nil, Str>
         models.push(model)
         kinds.push(kind)
     }
-    let glue = Glue { abis, intrinsics, streams: kinds, has_waits: of.exports.iter().any(fn(one) { one.func.is_async }) }
+    // Its top-level code can start tasks, whatever it exports.
+    let has_waits = self.defs.starts || of.exports.iter().any(fn(one) { one.func.is_async })
+    let glue = Glue { abis, intrinsics, streams: kinds, has_waits }
     self.world_imports(glue, of, models)?
     let (main, suspends) = self.main(stmts, drops_globals: false)?
     if suspends {
@@ -118,7 +120,7 @@ pub fn Compiler.world(self, stmts: List<Stmt>, of: Boundary) -> Result<Nil, Str>
         self.define_stream(glue, k, model)?
     }
     self.finish_copies()?
-    if of.imports.iter().any(fn(one) { one.func.is_async }) || of.exports.iter().any(fn(one) { one.func.is_async }) {
+    if has_waits || of.imports.iter().any(fn(one) { one.func.is_async }) {
         for (name, func) in WAITING {
             self.m.import(self.m.rt(func), module: "$root", name)
         }
@@ -135,9 +137,9 @@ fn Compiler.world_exports(self, glue: Glue, of: Boundary, start: Int) -> Result<
         // passes a stream: that is written after it returned.
         let global = self.checker.known.globals[one.target]
         if global.scheme.ty.can_suspend() || global.starts || func.passes_stream(glue.abis) {
-            self.export_tasks(glue, func, one.name, target, start)?
+            self.export_tasks(glue, func, one.name, target, start: Some(start))?
         } else {
-            self.export(glue, func, one.name, target, start)?
+            self.export(glue, func, one.name, target, start: Some(start))?
         }
     }
     Ok(nil)

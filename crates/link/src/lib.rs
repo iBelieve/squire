@@ -23,7 +23,8 @@
 //! was preempted halfway, waits its turn instead of failing; other tasks run
 //! meanwhile. A callee that exports an async function serves many calls at
 //! once (see `serve.rs`): each starts right away, and goes on as the others
-//! wait. Callers can only link to instances started before them, so calls
+//! wait. The tasks that an instance started, as it launched or in a call that
+//! is over, go on between calls. Callers can only link to instances started before them, so calls
 //! cannot go round in a cycle and wait for each other forever.
 //!
 //! While a call of a function that is not async runs, its caller waits as a
@@ -108,15 +109,21 @@ use wasmtime::{AsContextMut, Error, Result, Store, StoreContextMut, bail, format
 /// loop would otherwise grow it without bound.
 pub const MAX_HANDLES: usize = 1 << 16;
 
+/// The interface of the function that launches an instance
+/// (`wit/lifecycle.wit`), without its version.
+const LIFECYCLE: &str = "squire:lifecycle/lifecycle@";
+
 /// An instance that serves calls through kernel links, in a store of its
 /// own, or the instances that take its place when it traps. Shared (through
 /// [`Arc`]) by every caller linked to it, and by whoever started it.
 pub struct Callee<U: Send + 'static> {
     live: Arc<squire_sched::Mutex<Live<U>>>,
-    /// What it is asked to do, if it exports async functions, or if streams
-    /// can go through its links: then it serves many calls at once.
-    /// Otherwise, each call locks `live`.
-    queue: Option<Arc<serve::Queue<U>>>,
+    /// What it is asked to do, and what runs its tasks between calls.
+    queue: Arc<serve::Queue<U>>,
+    /// Whether it exports async functions, or streams can go through its
+    /// links: then it serves many calls at once, from `queue`. Otherwise,
+    /// each call locks `live`.
+    serves: bool,
     /// What it exports, by interface: functions and resources by name.
     /// The same for every instance of the component.
     exports: Vec<(String, Vec<(String, Export)>)>,
@@ -178,7 +185,7 @@ pub struct Live<U: Send + 'static> {
     paths: Vec<(String, String)>,
     /// Finds its own links, in which it is the caller (see [`Callee::new`]).
     links: Option<GetLinks<U>>,
-    /// What it is asked to do (see [`Callee`]), if anything.
+    /// What it is asked to do (see [`Callee`]).
     queue: Weak<serve::Queue<U>>,
 }
 
@@ -199,9 +206,7 @@ impl<U: Send + 'static> Drop for Callee<U> {
     /// It ends, with the calls it is serving: their callers are gone, for
     /// they held it.
     fn drop(&mut self) {
-        if let Some(queue) = &self.queue {
-            queue.close(self.cleanups.as_ref());
-        }
+        self.queue.close(self.cleanups.as_ref());
     }
 }
 
@@ -221,7 +226,7 @@ impl<U: Send + 'static> Callee<U> {
         let cleanups = links.map(|links| links(store.data_mut()).cleanups.clone());
         let stopped = format!("{name} lacks its component's exports");
         let callee = Callee::with(name, component, supervisor, links, cleanups, stopped);
-        // (Not before there is a queue: streams that are open already need a
+        // (Not before there is a queue: what it started already needs a
         // session.)
         callee
             .live
@@ -251,7 +256,7 @@ impl<U: Send + 'static> Callee<U> {
         stopped: String,
     ) -> Arc<Self> {
         let engine = component.engine();
-        let mut exports = Vec::new();
+        let mut exports: Vec<(String, Vec<(String, Export)>)> = Vec::new();
         let mut resource_exports = Vec::new();
         let mut resource_paths = Vec::new();
         let mut resource_types: Vec<ResourceType> = Vec::new();
@@ -295,8 +300,10 @@ impl<U: Send + 'static> Callee<U> {
             exports.push((interface.into(), items));
         }
         paths.extend(resource_paths);
+        // (What the kernel launches it with is over before anyone calls it.)
         let has_async = exports
             .iter()
+            .filter(|(interface, _)| !interface.starts_with(LIFECYCLE))
             .flat_map(|(_, items)| items)
             .any(|(_, export)| matches!(export, Export::Func(_, ty) if ty.async_()));
         let serves = has_async || passes_streams(component);
@@ -315,15 +322,11 @@ impl<U: Send + 'static> Callee<U> {
             };
             Arc::new(squire_sched::Mutex::new(live))
         };
-        let (live, queue) = if serves {
-            let queue = serve::Queue::new(live);
-            (queue.live(), Some(queue))
-        } else {
-            (live(Weak::new()), None)
-        };
+        let queue = serve::Queue::new(live);
         Arc::new(Callee {
+            live: queue.live(),
             queue,
-            live,
+            serves,
             exports,
             resource_types,
             cleanups,
@@ -362,10 +365,10 @@ impl<U: Send + 'static> Callee<U> {
     /// The callee, to call it directly, once its current call (and any
     /// others waiting before this one) is done. If it serves many calls at
     /// once, that is once none is left: it takes new ones meanwhile, as
-    /// those it is serving may wait for them. (Streams that are open do not
-    /// hold it up.)
+    /// those it is serving may wait for them. (Streams that are open and
+    /// tasks that go on between calls do not hold it up.)
     pub async fn lock(&self) -> MutexGuard<'_, Live<U>> {
-        let _waiting = self.queue.as_ref().map(serve::Queue::wait_for_lock);
+        let _waiting = self.queue.wait_for_lock();
         self.live.lock().await
     }
 
@@ -375,7 +378,7 @@ impl<U: Send + 'static> Callee<U> {
         let queue = self.queue.clone();
         let lock = self.live.lock_owned();
         async move {
-            let _waiting = queue.as_ref().map(serve::Queue::wait_for_lock);
+            let _waiting = queue.wait_for_lock();
             lock.await
         }
     }
@@ -413,11 +416,14 @@ impl<U: Send + 'static> Live<U> {
             Some(links) => {
                 let links = links(store.data_mut());
                 let (queue, scheduler) = (self.queue.clone(), links.scheduler.clone());
-                links.streams.on_open(Arc::new(move || {
+                let start_session = move || {
                     if let Some(queue) = queue.upgrade() {
                         queue.start_session(&scheduler);
                     }
-                }));
+                };
+                // It may have started tasks as it launched.
+                start_session();
+                links.streams.on_open(Arc::new(start_session));
                 links.streams.clone()
             }
             // Only calls to it open any, which a session serves.
@@ -700,9 +706,10 @@ async fn discard<U: Send + 'static>(
     resource: ResourceAny,
     generation: u64,
 ) {
-    match &callee.queue {
-        Some(queue) => queue.drop_resource(scheduler, resource, generation).await,
-        None => callee.lock().await.drop_resource(resource, generation).await,
+    if callee.serves {
+        callee.queue.drop_resource(scheduler, resource, generation).await;
+    } else {
+        callee.lock().await.drop_resource(resource, generation).await;
     }
 }
 
@@ -1082,7 +1089,7 @@ impl<U: Send + 'static> Links<U> {
             ty.params().any(|(_, ty)| has_resources(&ty)) || ty.results().any(|ty| has_resources(&ty));
         if let Route::One(provider, index) = route
             && !resources
-            && self.providers[provider.0].callee.queue.is_none()
+            && !self.providers[provider.0].callee.serves
         {
             // Nothing in these values belongs to a store, so they go
             // straight through (without the copy of them that a queue
@@ -1296,14 +1303,16 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
     };
 
     // Swap the stand-ins for the provider's resources, and call it.
-    let returned = if let Some(queue) = &callee.queue {
+    let returned = if callee.serves {
         let given = caller.with(|mut store| get(store.data_mut()).give(&stand_ins, &mut params))?;
         let arguments = serve::Arguments {
             values: params,
             given,
             passing,
         };
-        let call = queue.call(&scheduler, index, arguments, results.len(), counted);
+        let call = callee
+            .queue
+            .call(&scheduler, index, arguments, results.len(), counted);
         match call.await {
             Ok(returned) => returned,
             Err(message) => return fail(error, results, message),

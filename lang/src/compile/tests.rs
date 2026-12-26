@@ -4631,8 +4631,48 @@ fn started_work_stops_at_any_time() {
     assert_eq!(
         printed,
         [
-            "run_hooks: error: a task cannot start here: tasks run only while a call of an async export does",
+            "run_hooks: error: a task cannot start here: only a call of an async export can start one",
             "trap"
+        ]
+    );
+}
+
+/// What the top-level code starts goes on once the start has given its
+/// result. An error is the start's all the same.
+#[test]
+fn top_level_code_starts_tasks() {
+    use Arg::{Str, Strs, U32};
+    let tasks = std::fs::read_to_string(world_dir().join("tasks.sq")).unwrap();
+    let boots = "jobs.add(start job(Lamp { name: \"boot\" }, ticks: u32(2)))\n";
+    let source = format!("{tasks}\n{boots}print(\"launched\")\n");
+    let printed = world_prints(
+        &source,
+        &[
+            ("start", vec![]),
+            ("later", vec![Strs(vec!["a"]), U32(5)]),
+            ("first-result", vec![]),
+            // A call that cannot wait finds what it needs too.
+            ("swap", vec![Str("blue")]),
+        ],
+    );
+    assert_eq!(
+        printed,
+        [
+            "launched",
+            "boot starts",
+            "boot is done",
+            "boot is out",
+            "later: [\"a\"]",
+            "red is out"
+        ]
+    );
+    let source = format!("{tasks}\n{boots}let boom = [1][3]\n");
+    let printed = world_prints(&source, &[("start", vec![])]);
+    assert_eq!(
+        printed,
+        [
+            "boot starts",
+            "start failed: index 3 is out of range (the length is 1)"
         ]
     );
 }
@@ -4654,7 +4694,7 @@ fn a_world_s_resources_are_checked() {
         (
             "fn peek(t: Tally) -> U32 {",
             "fn work() -> Int { await yield_now(); 1 }\nfn peek(t: Tally) -> U32 {\n    let _work = start work()",
-            "peek starts tasks, but the world exports it as a func, not an async func: tasks run only while an async func does",
+            "peek starts tasks, but the world exports it as a func, not an async func: only an async func can start them",
         ),
         (
             "class Counter { var total: U64 }",

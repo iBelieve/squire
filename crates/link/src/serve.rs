@@ -1,4 +1,5 @@
-//! Serving many calls at once, for a callee that exports async functions.
+//! Serving many calls at once, for a callee that exports async functions, and
+//! running what goes on in any callee between calls.
 //!
 //! What callers ask of it goes in its [`Queue`]. While anything is there, a
 //! task of the kernel's scheduler (a session) has the instance locked, and
@@ -20,7 +21,10 @@
 //!
 //! A session also lasts while a stream has an end in the instance's store
 //! (see `stream.rs`), since what is at that end may be a task that goes on
-//! after its call returned. With nothing else to do, it lets those have the
+//! after its call returned; and while any task of the instance is left, such
+//! as one that it started as it launched, for as long as that goes on. So does
+//! the session of a callee that has no async functions, whose calls are all
+//! direct. With nothing else to do, it lets those have the
 //! instance who wait to call it directly: they run its event loop too.
 //!
 //! Once nobody holds the callee, the session ends, whatever it is serving,
@@ -232,7 +236,7 @@ impl<U: Send + 'static> Queue<U> {
     }
 
     /// Someone waits to call the callee directly, until this is dropped: a
-    /// session that only has streams to run gives way.
+    /// session that only has streams or tasks to run gives way.
     pub(crate) fn wait_for_lock(self: &Arc<Self>) -> WaitsForLock<'_, U> {
         let mut state = self.state.lock();
         state.waiting += 1;
@@ -354,32 +358,40 @@ impl<U: Send + 'static> Queue<U> {
         request
     }
 
-    /// End the session, unless there are requests, or any of `streams` is
-    /// open. (One that opens later starts another.)
-    fn end(&self, streams: Option<Streams>) -> bool {
+    /// End the session, unless there are requests, or tasks (`has_tasks`), or
+    /// any of `streams` is open. (One that opens later starts another.)
+    fn end(&self, has_tasks: bool, streams: Option<&Streams>) -> bool {
         let mut state = self.state.lock();
-        let open = streams.is_some_and(|streams| streams.any_open());
-        state.session = !state.closed && (open || !state.requests.is_empty());
+        let goes_on = has_tasks || streams.is_some_and(Streams::any_open);
+        state.session = !state.closed && (goes_on || !state.requests.is_empty());
         state.waker = None;
         !state.session
     }
 }
 
-/// Do what is in `queue`, until it is empty.
+/// Do what is in `queue`, until it is empty, and the instance has nothing
+/// left to do.
 async fn session<U: Send + 'static>(queue: Arc<Queue<U>>, scheduler: Handle) {
     loop {
         // Unlocked between, for those who wait to call it directly.
         let mut live = queue.live.lock().await;
         let mut open = BTreeMap::new();
-        if let Err(trap) = run(&queue, &scheduler, &mut live, &mut open).await {
-            let message = live.trapped(trap).await;
-            for reply in open.into_values() {
-                let _ = reply.send(Err(message.clone()));
+        let has_tasks = match run(&queue, &scheduler, &mut live, &mut open).await {
+            Ok(has_tasks) => has_tasks,
+            Err(trap) => {
+                let message = live.trapped(trap).await;
+                for reply in open.into_values() {
+                    let _ = reply.send(Err(message.clone()));
+                }
+                // The one that takes its place may have started some.
+                live.running.is_some()
             }
-        }
-        let streams = live.running.as_ref().map(|running| running.streams.clone());
+        };
+        // (Still locked, so that an instance that another call starts later
+        // gets a session of its own.)
+        let ended = queue.end(has_tasks, live.running.as_ref().map(|running| &running.streams));
         drop(live);
-        if queue.end(streams) {
+        if ended {
             return;
         }
         // Whoever waits for the lock may be in a task that does not ask for
@@ -398,13 +410,15 @@ type Reply<U> = oneshot::Sender<Result<Unclaimed<U>, String>>;
 type Work<'a> = Pin<Box<dyn Future<Output = Result<(u64, Vec<Val>)>> + Send + 'a>>;
 
 /// Do what is in `queue` with the instance running now, until nothing is
-/// left to do, nobody holds the callee, or it traps. The calls that were `open` then stay there.
+/// left to do, someone waits to call it directly, nobody holds the callee, or
+/// it traps. The calls that were `open` then stay there. Gives whether the
+/// instance has tasks left.
 async fn run<U: Send + 'static>(
     queue: &Arc<Queue<U>>,
     scheduler: &Handle,
     live: &mut Live<U>,
     open: &mut Open<U>,
-) -> Result<()> {
+) -> Result<bool> {
     let gone = live.gone();
     let generation = live.generation;
     let Some(running) = &mut live.running else {
@@ -413,7 +427,7 @@ async fn run<U: Send + 'static>(
                 let _ = call.reply.send(Err(gone.clone()));
             }
         }
-        return Ok(());
+        return Ok(false);
     };
     let Running {
         store,
@@ -507,16 +521,20 @@ async fn run<U: Send + 'static>(
                 }
                 // (Asked once there is a waker for it.)
                 if queue.closed() {
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(Ok(false));
                 }
                 let (number, mut values) = match work.poll_next_unpin(cx) {
                     Poll::Ready(Some(Ok(done))) => done,
                     Poll::Ready(Some(Err(trap))) => return Poll::Ready(Err(trap)),
-                    // (Asked once there are wakers for both.)
-                    Poll::Ready(None) if streams.wait(cx.waker()) && !queue.is_waited_for() => {
-                        return Poll::Pending;
+                    Poll::Ready(None) => {
+                        let has_open = streams.wait(cx.waker());
+                        let has_tasks = accessor.poll_no_interesting_tasks(cx).is_pending();
+                        // (Asked once there are wakers for all three.)
+                        return match (has_open || has_tasks) && !queue.is_waited_for() {
+                            true => Poll::Pending,
+                            false => Poll::Ready(Ok(has_tasks)),
+                        };
                     }
-                    Poll::Ready(None) => return Poll::Ready(Ok(())),
                     Poll::Pending => return Poll::Pending,
                 };
                 // Of a resource, dropped: nobody waits for more.

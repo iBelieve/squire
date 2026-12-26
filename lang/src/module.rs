@@ -97,10 +97,11 @@
 //! type-check never makes it into an image. Then the WebAssembly GC
 //! compiler compiles it, with glue for each import and export
 //! (`crate::compile::world_module`). Its top-level code is the [`LIFECYCLE`]
-//! export, which the kernel calls as the instance starts and whose error
-//! fails the instance. An error in an export is printed on the console, if
-//! the world imports it, before the component traps. The interpreter runs
-//! only the file's consts, and its tests, where imports are errors to call.
+//! export, which the kernel calls as the instance starts, whose error fails
+//! the instance, and which leaves the tasks it started running. An error in
+//! an export is printed on the console, if the world imports it, before the
+//! component traps. The interpreter runs only the file's consts, and its
+//! tests, where imports are errors to call.
 //!
 //! WIT names become Squire's: `wall-clock` is `wall_clock` as a value or
 //! function and `WallClock` as a type, and a WIT record `item` or variant
@@ -1582,7 +1583,7 @@ fn check_exports(desc: &Descriptor, checker: &Checker) -> Result<(), Found> {
                 "type error: {name} suspends, but the world exports it as a func, not an async func: only an async func can wait"
             ),
             Misfit::Starts => format!(
-                "type error: {name} starts tasks, but the world exports it as a func, not an async func: tasks run only while an async func does"
+                "type error: {name} starts tasks, but the world exports it as a func, not an async func: only an async func can start them"
             ),
         }));
     }
@@ -1754,7 +1755,7 @@ fn fake_misfits(desc: &Descriptor, checker: &Checker, fakes: &[Faked]) -> Vec<(P
                     unreachable!("the checker made them alike")
                 }
                 Misfit::Suspends => cannot_wait(name),
-                Misfit::Starts => format!("{name} starts tasks, but the interface has it as a func, not an async func: tasks run only while an async func does"),
+                Misfit::Starts => format!("{name} starts tasks, but the interface has it as a func, not an async func: only an async func can start them"),
             },
         ));
     }

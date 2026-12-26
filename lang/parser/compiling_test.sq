@@ -982,6 +982,11 @@ test "a file of a world that starts tasks has code to stop them where they wait"
     assert_eq(compiled(world_session(), file, .World(Boundary { exports: known.exports + [begins], ..known })), "compiled")
 }
 
+test "a file whose top-level code starts tasks runs them, whatever it exports" {
+    let alone = Boundary { imports: [], exports: [], resources: [], streams: [], console: None, ..known_boundary() }
+    assert_eq(compiled(session(), ["fn slow() {{ await yield_now() }}", "let task = start slow()"], .World(alone)), "compiled")
+}
+
 test "a call of the clock's timer is cancelled as its task stops" {
     let known = known_boundary()
     let imports = known.imports.iter().map(fn(one) { if one.func.name == "Host.wait" { WorldImport { module: "squire:clock/timer@0.1.0", ..one } } else { one } }).to_list()

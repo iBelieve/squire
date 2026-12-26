@@ -27,6 +27,7 @@ mod bindings {
                 import squire:random/entropy@0.1.0;
                 import squire:ethernet/link@0.1.0;
                 import squire:link/optional@0.1.0;
+                export squire:lifecycle/lifecycle@0.1.0;
                 export squire:net/sockets@0.1.0;
                 export squire:net/listen@0.1.0;
             }
@@ -34,6 +35,7 @@ mod bindings {
         path: [
             "../../wit/clock.wit",
             "../../wit/console.wit",
+            "../../wit/lifecycle.wit",
             "../../wit/link.wit",
             "../../wit/gen/squire-ethernet.wit",
             "../../wit/gen/squire-net.wit",
@@ -186,6 +188,10 @@ impl Machine {
         let instance = finish(&cable, &Waiting::default(), start).unwrap();
         let mut machine = Machine { store, instance };
         machine.run(async |guest| {
+            let lifecycle = guest.exports.squire_lifecycle_lifecycle();
+            assert_eq!(lifecycle.call_start(guest.store).await.unwrap(), Ok(()));
+            // It has an address before anyone asks for that.
+            guest.sleep(Duration::from_millis(100)).await;
             let sockets = guest.exports.squire_net_sockets();
             let settings = loop {
                 if let Some(settings) = sockets.call_current_settings(guest.store).await.unwrap().unwrap() {

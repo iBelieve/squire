@@ -2,13 +2,14 @@
 //! writes, one changes on the way, and one reads; and several components that
 //! provide one interface to another.
 
-use squire_link::{Callee, Cleanups, Links};
+use squire_link::{Callee, Cleanups, Links, Restarted, Supervisor};
 use squire_sched::{Clock, Handle, Scheduler};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use wasmtime::component::{Component, Instance, Linker};
-use wasmtime::{Engine, Result, Store};
+use wasmtime::{Engine, Error, Result, Store};
 
 const SOURCE: &str = r#"package test:source@0.1.0
 
@@ -236,6 +237,90 @@ provide Reader {
 }
 "#;
 
+/// It works between calls.
+const WORKER: &str = r#"package test:worker@0.1.0
+
+var tasks: List<Task<Nil>> = []
+var done = u32(0)
+
+fn work(rounds: U32) {
+    for _ in 0..int(rounds) {
+        await yield_now()
+        done += u32(1)
+    }
+}
+
+provide Worker {
+    fn begin(rounds: U32) -> U32 {
+        tasks = [start work(rounds)]
+        done
+    }
+
+    fn done_so_far() -> U32 { done }
+}
+"#;
+
+const ASKER: &str = r#"package test:reader@0.1.0
+
+use test:worker/Worker
+
+provide Reader {
+    fn begin(rounds: U32) -> U32 { await Worker.begin(rounds) }
+
+    fn done() -> U32 { Worker.done_so_far() }
+}
+"#;
+
+/// It works from when it launches, and has no async functions.
+const LAUNCHED: &str = r#"package test:launched@0.1.0
+
+var rounds = u32(0)
+var asked = u32(0)
+var answered = u32(0)
+var fails = false
+let works = [start work(), start answer()]
+
+fn work() {
+    while true {
+        await yield_now()
+        rounds += u32(1)
+        assert(!fails, "the work failed")
+    }
+}
+
+fn answer() {
+    while true {
+        await until(fn() { asked > answered })
+        answered += u32(1)
+    }
+}
+
+provide Launched {
+    fn rounds_so_far() -> U32 { rounds }
+
+    fn ask() -> U32 {
+        asked += u32(1)
+        answered
+    }
+
+    fn fail() -> U32 {
+        fails = true
+        rounds
+    }
+}
+"#;
+
+const ASKER_OF_LAUNCHED: &str = r#"package test:reader@0.1.0
+
+use test:launched/Launched
+
+provide Reader {
+    fn rounds() -> U32 { Launched.rounds_so_far() }
+    fn ask() -> U32 { Launched.ask() }
+    fn fail() -> U32 { Launched.fail() }
+}
+"#;
+
 struct HostClock(Instant);
 
 impl Clock for HostClock {
@@ -321,6 +406,41 @@ async fn instance(
     store.set_epoch_deadline(u64::MAX);
     let instance = linker.instantiate_async(&mut store, component).await?;
     Ok((store, instance))
+}
+
+/// Run the component's top-level code, as the kernel does when it starts one.
+async fn launch(store: &mut Store<Data>, instance: &Instance) -> Result<()> {
+    let lifecycle = "squire:lifecycle/lifecycle@0.1.0";
+    let interface = instance.get_export_index(&mut *store, None, lifecycle);
+    let start = instance.get_export_index(&mut *store, interface.as_ref(), "start");
+    let start = instance.get_typed_func::<(), (std::result::Result<(), String>,)>(
+        &mut *store,
+        start.expect("it has a start"),
+    )?;
+    let (started,) = start.call_async(store, ()).await?;
+    assert_eq!(started, Ok(()));
+    Ok(())
+}
+
+/// Starts a component without links again when it traps.
+struct Restarter {
+    scheduler: Handle,
+    component: Component,
+    restarts: Arc<AtomicUsize>,
+}
+
+impl Supervisor<Data> for Restarter {
+    fn restart<'a>(&'a mut self, _: &'a Error) -> Restarted<'a, Data> {
+        self.restarts.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async move {
+            let engine = self.component.engine();
+            let (mut store, instance) = instance(&self.scheduler, engine, &self.component, &[])
+                .await
+                .ok()?;
+            launch(&mut store, &instance).await.ok()?;
+            Some((store, instance, self.component.clone()))
+        })
+    }
 }
 
 async fn callee(
@@ -462,6 +582,79 @@ fn a_squire_component_uses_every_provider() {
             let given: Number = user.call("give", (0u32, 1u32)).await?;
             assert_eq!(given, Err("it was given a resource of another provider".into()));
         }
+        Ok(())
+    };
+    run(test).unwrap();
+}
+
+async fn a_while() {
+    for _ in 0..10_000 {
+        squire_sched::yield_now().await;
+    }
+}
+
+#[test]
+fn started_tasks_go_on_between_calls() {
+    let mut build = Build::new();
+    let engine = build.engine.clone();
+    let worker = build.component("worker", WORKER);
+    let reader = build.component("asker", ASKER);
+    let test = async move |scheduler: Handle| -> Result<()> {
+        let worker = callee(&scheduler, &engine, "worker", &worker, &[]).await?;
+        let providers = [("test:worker/worker@0.1.0", &worker)];
+        let (store, instance) = instance(&scheduler, &engine, &reader, &providers).await?;
+        let mut asker = Reader { store, instance };
+        let begun: u32 = asker.call("begin", (100u32,)).await?;
+        assert_eq!(begun, 0);
+        a_while().await;
+        let done: u32 = asker.call("done", ()).await?;
+        assert_eq!(done, 100);
+        Ok(())
+    };
+    run(test).unwrap();
+}
+
+#[test]
+fn tasks_started_at_launch_go_on_and_start_again_after_a_trap() {
+    let mut build = Build::new();
+    let engine = build.engine.clone();
+    let launched = build.component("launched", LAUNCHED);
+    let asker = build.component("asker of launched", ASKER_OF_LAUNCHED);
+    let test = async move |scheduler: Handle| -> Result<()> {
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let supervisor = Restarter {
+            scheduler: scheduler.clone(),
+            component: launched.clone(),
+            restarts: restarts.clone(),
+        };
+        let (mut store, first) = instance(&scheduler, &engine, &launched, &[]).await?;
+        launch(&mut store, &first).await?;
+        let links = Some((|data| &mut data.links) as squire_link::GetLinks<Data>);
+        let supervisor = Some(Box::new(supervisor) as Box<_>);
+        let launched = Callee::new("launched", store, first, &launched, supervisor, links);
+        let providers = [("test:launched/launched@0.1.0", &launched)];
+        let (store, instance) = instance(&scheduler, &engine, &asker, &providers).await?;
+        let mut asker = Reader { store, instance };
+        // Before anyone calls it, and between calls.
+        a_while().await;
+        let first: u32 = asker.call("rounds", ()).await?;
+        assert!(first > 100, "{first}");
+        a_while().await;
+        let second: u32 = asker.call("rounds", ()).await?;
+        assert!(second > first + 100, "{second}");
+        // A task hears of what a call changed.
+        let answered: u32 = asker.call("ask", ()).await?;
+        assert_eq!(answered, 0);
+        a_while().await;
+        let answered: u32 = asker.call("ask", ()).await?;
+        assert_eq!(answered, 1);
+        // One that traps while nobody calls takes the instance with it. The
+        // tasks of the next one go on too.
+        let last: u32 = asker.call("fail", ()).await?;
+        a_while().await;
+        assert_eq!(restarts.load(Ordering::Relaxed), 1);
+        let again: u32 = asker.call("rounds", ()).await?;
+        assert!((1..last).contains(&again), "{again} after {last}");
         Ok(())
     };
     run(test).unwrap();

@@ -220,6 +220,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Ciphers (`lib/crypto`): use the processor's own AES instructions. AES-GCM takes 20 to 40 ms for 1 MiB on a PC, four times as long as ChaCha20-Poly1305, and WebAssembly has no way to reach them.
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
+- Let a component that is composed with the one that uses it (`crates/compose`) start tasks as it launches. Only the outer one is launched, so the inner one's top-level code runs at its first call, where starting a task is an error.
 - Tell programs that the machine is about to stop, and give them a short, fixed time to save. `shutdown` and `reboot` cut them off now.
 - Linear memories: put them at addresses of their own too, as garbage-collected heaps are (`kernel/src/gc_heap.rs`), so that programs from Rust and other languages need no check on each access.
 - Garbage-collected heaps: there is room for 127 at once, and a program that would need one more does not start.
@@ -228,7 +229,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## The network stack (`components/netstack`)
 
-- Run between calls in the kernel too. The stack has tasks of its own for that, but the kernel runs a component only while a call to it is open (`crates/link/src/serve.rs`), such as the SSH server's, which waits for connections. Without one, what got lost is sent again, and a ping answered, only at the next call.
 - Have more than 64 KiB under way on a connection (window scaling). Over a long way that limits its speed: about 0.6 MB/s at 100 ms.
 - Use what the peer says it has after a gap (SACK). The stack tells peers, but only counts their repeated acknowledgements itself, so several losses at once take it longer.
 - Speak IPv6.

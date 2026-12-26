@@ -233,7 +233,7 @@
   (data $d_reading "this Stream is being read")
   (data $d_writer_failed "this Stream's writer failed")
   (data $d_waiting "every task is waiting, and nothing will wake them")
-  (data $d_no_start "a task cannot start here: tasks run only while a call of an async export does")
+  (data $d_no_start "a task cannot start here: only a call of an async export can start one")
   (data $d_in " in ")
   (data $d_div0 "division by zero")
   (data $d_index "index ")
@@ -2140,7 +2140,7 @@
   ;; running one waits.
   (func $start (param $f anyref) (param $run funcref) (result (ref null $task))
     (if (ref.is_null (global.get $current))
-      (then (throw $fail (array.new_data $bytes $d_no_start (i32.const 0) (i32.const 77)))))
+      (then (throw $fail (array.new_data $bytes $d_no_start (i32.const 0) (i32.const 70)))))
     (call $start_in (global.get $call) (local.get $f) (local.get $run)))
 
   ;; `$start`, as a task of the call `c`.

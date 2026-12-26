@@ -795,7 +795,8 @@ async fn instantiate(
 }
 
 /// Run the [`LIFECYCLE`] `start` of `instance`, if it exports it: what
-/// it failed with, or how it trapped.
+/// it failed with, or how it trapped. The tasks that it started wait in the
+/// store for whoever runs that next: a [`Callee`]'s session.
 async fn lifecycle_start<T: Send + 'static>(
     store: &mut Store<T>,
     instance: &Instance,
@@ -1260,7 +1261,7 @@ mod tests {
                         (data (i32.const 32) "no go")
                         (func (export "start") (result i32) {body}))
                     (core instance $i (instantiate $m))
-                    (func $start (result (result (error string)))
+                    (func $start async (result (result (error string)))
                         (canon lift (core func $i "start") (memory (core memory $i "memory"))))
                     (instance $lifecycle (export "start" (func $start)))
                     (export "{LIFECYCLE}" (instance $lifecycle)))"#

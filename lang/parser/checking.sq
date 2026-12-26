@@ -40,7 +40,7 @@ pub record World {
 }
 
 /// Why a component's code outside functions cannot suspend.
-let TOP_NEVER = "a module's top-level code runs as its instance starts, so it cannot suspend (not yet): move this into a function an export calls"
+let TOP_NEVER = "a module's top-level code runs as its instance starts, so it cannot suspend (not yet): move this into a function that it starts as a task, or that an export calls"
 
 /// The number of a line past all others.
 let NO_LINE = u32(0xffff_ffff)

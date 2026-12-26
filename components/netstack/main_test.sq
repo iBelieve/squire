@@ -33,7 +33,7 @@ fake Link {
     // How many frames the link took.
     var taken = 0
 
-    fn mac() -> Result<Bytes, Str> { Ok(bytes("nearby")) }
+    fn mac() -> Result<Bytes, Str> { if is_broken { Err("it is broken") } else { Ok(bytes("nearby")) } }
 
     fn send(frame: Bytes) -> Result<Bool, Str> {
         if is_broken { return Err("it is broken") }
@@ -125,7 +125,26 @@ fake Timer {
     }
 }
 
-test "it gets an address when it is first used" {
+test "it gets an address as it launches, and answers before anyone calls" {
+    await Timer.wait_for(100_000_000)
+    let stack = started.ok_or("there is none")?
+    assert(stack.settings is Some(_), "it has no address")
+    let caller = far.connect(0x0a00_020f, 22, now())?
+    await Timer.wait_for(100_000_000)
+    assert_eq(caller.established(), Err("the connection was refused"))
+}
+
+test "a driver that fails as the stack launches is tried again" {
+    is_broken = true
+    await Timer.wait_for(3_000_000_000)
+    assert(started is None, "the driver is broken")
+    assert_eq(await Sockets.current_settings(), Err("it is broken"))
+    is_broken = false
+    await Timer.wait_for(1_100_000_000)
+    assert(started.and_then(fn(stack) { stack.settings }) is Some(_), "it has no address")
+}
+
+test "it tells its address" {
     let settings = await Sockets.current_settings()?.ok_or("it has none")?
     assert_eq((settings.address, settings.prefix_len), (Ipv4Address { a: 10, b: 0, c: 2, d: 15 }, u8(24)))
     assert_eq((settings.gateway, settings.dns_servers), (Some(to_address(FAR)), [to_address(FAR + 1)]))

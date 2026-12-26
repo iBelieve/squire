@@ -225,6 +225,8 @@ fn engine() -> &'static Engine {
         config.wasm_function_references(true);
         config.wasm_exceptions(true);
         config.wasm_multibyte_array_access(true);
+        // Every package's component exports the lifecycle's `start`, which is async.
+        config.wasm_component_model_async(true);
         config.gc_heap_initial_size(HEAP);
         Engine::new(&config).expect("Wasmtime runs what Squire compiles to")
     })

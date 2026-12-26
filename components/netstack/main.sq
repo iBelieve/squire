@@ -5,7 +5,7 @@
 // sequence numbers and ports that strangers cannot guess. It serves
 // `squire:net/Sockets` (system/net.sq), connections and datagrams out, and
 // `squire:net/Listen`, connections from outside. It gets its address from DHCP
-// the first time it is used. The driver and entropy are optional: on a machine
+// as it launches. The driver and entropy are optional: on a machine
 // without their devices the stack is there, and its calls return errors that
 // say what is missing.
 //
@@ -14,13 +14,10 @@
 // send (wire.sq). This file has the rest: it moves frames between them and the
 // driver, and waits.
 //
-// Two tasks run the stack from the first call that waits on, whether or not
-// anyone calls: one takes in frames as they come, the other does what is due by
+// Two tasks run the stack from when it launches, whether or not anyone
+// calls: one takes in frames as they come, the other does what is due by
 // the clock. A call that waits only looks at what they did. When nothing comes
 // and nothing is due, both sleep.
-//
-// The kernel runs them only while some call to the stack is open (see "The
-// network stack" in TODO.md).
 //
 // The stack has no notion of who may reach what: that is egress's job
 // (components/egress), and egress is all that init links `Sockets` to. What
@@ -46,9 +43,6 @@ const ROOM = MILLISECOND
 /// does that sooner.
 const RETRY = SECOND
 
-/// The tasks that run the stack, once a call has started them.
-var tasks: List<Task<Nil>> = []
-
 /// How many frames the driver had given when the stack last took some in.
 var seen = u64(0)
 
@@ -65,7 +59,7 @@ var failure: Option<Str> = None
 /// The most sockets that callers may hold, with those that are over.
 const MAX_HANDLES = 256
 
-/// The stack, which the first call starts.
+/// The stack, once the driver has told its address.
 var started: Option<Stack> = None
 
 /// How many handles callers have.
@@ -184,11 +178,27 @@ fn keep_time(stack: Stack) {
     }
 }
 
+/// The stack, once there is one. A driver that fails may work again; without
+/// a device there is never any.
+fn first_stack() -> Option<Stack> {
+    while available Link && available Entropy {
+        if let Ok(stack) = stack() { return Some(stack) }
+        let _ = await within(RETRY, fn() { await until(fn() { started is Some(_) }) })
+    }
+    None
+}
+
+/// Run the stack, forever.
+fn run_stack() {
+    if let Some(stack) = await first_stack() {
+        let _ = await at_once([fn() { await take_frames(stack) }, fn() { await keep_time(stack) }])
+    }
+}
+
+let _running = start run_stack()
+
 /// Wait until `is_ready` says so, for `WAIT` at most, while the stack runs.
-/// Only calls that wait can start its tasks. The first is the one that waits
-/// for an address, without which there is nothing to do.
 fn wait(stack: Stack, is_ready: sync fn() -> Bool) -> Result<Nil, Str> {
-    if tasks.len() == 0 { tasks = [start take_frames(stack), start keep_time(stack)] }
     // Something may be there already, and a driver that failed may work again.
     turn(stack)?
     if is_ready() { return Ok(nil) }

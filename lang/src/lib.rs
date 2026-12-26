@@ -46,8 +46,11 @@
 //! which goes on beside the code that starts it and can outlive it, and
 //! gives a `Task`, a resource: dropping it stops the work at the `await`
 //! where it waits, with all that it holds dropped
-//! (`lang/parser/run_stops.sq`, and `sites.sq` for the compiler). A task that a call of an export started goes on
-//! once that has given its result. `pipe()` gives a `Sender` and the
+//! (`lang/parser/run_stops.sq`, and `sites.sq` for the compiler). A task
+//! that a call of an export started goes on once that has given its result,
+//! and one that a world's top-level code started runs from when the component
+//! launches (the kernel keeps the instance running for them, `crates/link`).
+//! `pipe()` gives a `Sender` and the
 //! `Stream` of what it sends, for a task that reads what another makes.
 //!
 //! What code is using stays as it was meanwhile. A loop that waits goes on
