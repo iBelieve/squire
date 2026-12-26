@@ -1,0 +1,232 @@
+// Functions, types and variables that only tests use.
+//
+// They are no part of the program, so they go in a file of tests (package.sq), and one in
+// the program's own code is an error. It is a function that the program never comes to, from
+// what others call and what runs by itself, but some test does; or a type or variable that
+// only such code names. (One that nothing uses at all is not reported here.)
+//
+// Not everything says who calls it: a trait's methods, a `drop`, what reads a data file
+// (`from_sqd`) and the functions that the compiler writes always count as called. So do a
+// library's `pub` items.
+use @/lexer/{Pos, Token, lex_code}
+use @/package/{Placed, Problem, Sources}
+use @/rules/is_check
+use @/scope/own_name
+use @/tree/{Function, Stmt}
+use @/walk/{each_node, stmts}
+
+/// The program that is looked at, with its tests.
+class Search {
+    sources: Sources,
+    program: List<Placed>,
+    /// What other components call, and the names of the types that they know.
+    called: Set<Str>,
+    /// Its functions, by name.
+    var functions: Map<Str, Function>,
+}
+
+/// What in `program`, a program's own checked code with its tests, only those use.
+/// `tokens` are those of its files, and `called` names what other components call.
+pub fn only_tested(sources: Sources, tokens: List<Token>, program: List<Placed>, called: List<Str>) -> List<Problem> {
+    let search = Search { sources, program, called: Set.from(called.iter()), functions: Map() }
+    let functions = search.functions_found()
+    let names = Set.from(functions.iter().map(name_of))
+    functions.iter().map(fn(def) { search.wrong(def.at, name: name_of(def), verb: "call") }).to_list() + search.others(Words.new(sources, tokens), names)
+}
+
+fn name_of(def: Function) -> Str { match def.name { Some(name) => name.means, None => "" } }
+
+fn Search.wrong(self, at: Pos, name: Str, verb: Str) -> Problem {
+    Problem { at, message: "only tests {verb} {own_name(name)}: move it to {self.sources.tests_for(at.line)}, with the tests that {verb} it", is_syntax: false }
+}
+
+/// Whether it is only there for the tests: one of them, in a file of them or in a fake.
+fn Search.is_for_tests(self, one: Placed) -> Bool {
+    (one.stmt.kind is .Test { .. }) || one.in_fake || self.sources.is_for_tests(one.file)
+}
+
+/// Whether others can use it from a library.
+fn Search.is_given(self, stmt: Stmt) -> Bool { self.sources.library && stmt.public }
+
+/// The functions that only tests call.
+fn Search.functions_found(self) -> List<Function> {
+    var written: List<Function> = []
+    var roots = self.called.copy()
+    var tests: Set<Str> = Set()
+    for one in self.program {
+        let is_test = self.is_for_tests(one)
+        if let .Fn(def) = one.stmt.kind {
+            let name = name_of(def)
+            self.functions.insert(name, def)
+            if is_test {
+                tests.insert(name)
+            } else if runs_by_itself(def, name) || self.is_given(one.stmt) {
+                roots.insert(name)
+            } else {
+                written.push(def)
+            }
+            continue
+        }
+        for name in functions_named(code_of(one.stmt)) {
+            if is_test { tests.insert(name) } else { roots.insert(name) }
+        }
+    }
+    let tested = self.reached(tests)
+    // What a function that nothing uses calls cannot go to the tests either.
+    for def in written {
+        if !tested.contains(name_of(def)) {
+            roots.insert(name_of(def))
+        }
+    }
+    let used = self.reached(roots)
+    written.iter().filter(fn(def) { tested.contains(name_of(def)) && !used.contains(name_of(def)) }).to_list()
+}
+
+/// Whether code calls it without a name for it.
+fn runs_by_itself(def: Function, name: Str) -> Bool { def.of_layout || is_check(def) || name.ends_with(".drop") || name.ends_with(".from_sqd") }
+
+/// The code in a statement that is no function.
+fn code_of(stmt: Stmt) -> List<Stmt> {
+    match stmt.kind {
+        .Test { body, .. } => body,
+        .Impl(def) => bodies(def.methods),
+        .Trait(def) => bodies(def.methods.iter().map(fn(method) { method.def }).to_list()),
+        _ => [stmt],
+    }
+}
+
+fn bodies(functions: List<Function>) -> List<Stmt> {
+    var all: List<Stmt> = []
+    for def in functions {
+        all.push_all(def.body)
+    }
+    all
+}
+
+/// The functions that the code comes to from `from`, and those.
+fn Search.reached(self, from: Set<Str>) -> Set<Str> {
+    var seen = from.copy()
+    var next = from.iter().to_list()
+    while next.len() > 0 {
+        let Some(def) = self.functions.get(next.pop()) else { continue }
+        for name in functions_named(def.body) {
+            if !seen.contains(name) {
+                seen.insert(name)
+                next.push(name)
+            }
+        }
+    }
+    seen
+}
+
+/// What the code names that can be a function.
+fn functions_named(code: List<Stmt>) -> List<Str> {
+    var names: List<Str> = []
+    each_node(stmts(code), into_functions: true, fn(node) {
+        if let .Expr(expr) = node {
+            match (expr.note.callee, expr.runs()) {
+                (Some(.Method(name) | .Static(name)), _) => names.push(name),
+                (_, .Var(name) | .Argument(name)) => names.push(name.means),
+                _ => {}
+            }
+        }
+    })
+    list(names)
+}
+
+/// A type, a trait or a variable that the program may not use, or an `impl` for such a type.
+record Unsure { name: Str, stmt: Stmt }
+
+/// The types, traits and variables that only tests use, and `tested`, the functions that only
+/// they call.
+///
+/// This goes by what the code says, and not by what it means: another thing of the same name
+/// counts as a use, so it can only miss one.
+fn Search.others(self, words: Words, tested: Set<Str>) -> List<Problem> {
+    var unsure: List<Unsure> = []
+    var live: List<Stmt> = []
+    var in_tests: Set<Str> = Set()
+    for one in self.program {
+        let is_tested = match one.stmt.kind { .Fn(def) => tested.contains(name_of(def)), _ => false }
+        if self.is_for_tests(one) || is_tested {
+            in_tests = in_tests.union(words.of(one.stmt))
+            continue
+        }
+        match self.defined(one.stmt) {
+            Some(name) if !self.called.contains(name) && !self.is_given(one.stmt) => unsure.push(Unsure { name: own_name(name), stmt: one.stmt }),
+            _ => live.push(one.stmt),
+        }
+    }
+    while live.len() > 0 {
+        let used = words.of(live.pop())
+        for one in unsure {
+            if used.contains(one.name) {
+                live.push(one.stmt)
+            }
+        }
+        unsure = unsure.iter().filter(fn(one) { !used.contains(one.name) }).to_list()
+    }
+    // What is left can use each other.
+    var before = -1
+    while in_tests.len() != before {
+        before = in_tests.len()
+        for one in unsure {
+            if in_tests.contains(one.name) {
+                in_tests = in_tests.union(words.of(one.stmt))
+            }
+        }
+    }
+    unsure.iter()
+        .filter(fn(one) { !(one.stmt.kind is .Impl(_)) && in_tests.contains(one.name) })
+        .map(fn(one) { self.wrong(one.stmt.at, name: one.name, verb: "use") })
+        .to_list()
+}
+
+/// The type, trait or variable that a statement defines, or the type that it is an `impl` for:
+/// code can use that for another's type without naming it.
+fn Search.defined(self, stmt: Stmt) -> Option<Str> {
+    match stmt.kind {
+        .Let { name, .. } if name.text != "_" => Some(name.means),
+        .Type(def) => Some(def.name.means),
+        .Trait(def) => Some(def.name.means),
+        .Impl(def) if self.program.iter().any(fn(one) { match one.stmt.kind { .Type(of) => of.name.means == def.target.means, _ => false } }) => Some(def.target.means),
+        _ => None,
+    }
+}
+
+/// The names in the program's text, by line.
+class Words { var by_line: Map<U32, List<Str>> }
+
+fn Words.new(sources: Sources, tokens: List<Token>) -> Words {
+    let words = Words { by_line: Map() }
+    words.add(sources, tokens)
+    words
+}
+
+fn Words.add(self, sources: Sources, tokens: List<Token>) {
+    for token in tokens {
+        match token.tok {
+            .Name(name) => match self.by_line.get(token.at.line) {
+                Some(_) => self.by_line[token.at.line].push(name),
+                None => { let _ = self.by_line.insert(token.at.line, [name]) }
+            },
+            .Interp(pieces) => for piece in pieces {
+                if let .Code { start, end, at } = piece and let Ok(inner) = lex_code(sources.files[sources.file_at(at.line)].text, start, end, at) {
+                    self.add(sources, inner)
+                }
+            },
+            _ => {}
+        }
+    }
+}
+
+/// Those in `stmt`.
+fn Words.of(self, stmt: Stmt) -> Set<Str> {
+    var all: Set<Str> = Set()
+    for line in int(stmt.at.line)..=int(stmt.end) {
+        for name in self.by_line.get(u32(line)).unwrap_or([]) {
+            all.insert(name)
+        }
+    }
+    all
+}
