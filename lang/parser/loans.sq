@@ -478,7 +478,7 @@ fn Ty.shows_params(self) -> Bool {
 pub fn Ty.shows_param(self, i: Int) -> Bool { self.has_param(i) && self.shows_params() }
 
 /// Whether `ty`, a generic function's, is or holds a resource whatever its type parameters are.
-fn Checker.is_own_resource(self, ty: Ty) -> Bool { self.is_affine(ty.without_params()) }
+pub fn Checker.is_own_resource(self, ty: Ty) -> Bool { self.is_affine(ty.without_params()) }
 
 fn Ty.without_params(self) -> Ty {
     match self { .Param(_) => .Nil, _ => self.with(fn(part) { part.without_params() }, effect: fn(eff) { eff }) }
@@ -487,7 +487,7 @@ fn Ty.without_params(self) -> Ty {
 /// Whether code can give `expr` away: a new value, or a variable's or a record's that it owns.
 fn Checker.is_movable(self, expr: Expr) -> Bool {
     if let Some(name) = expr.variable() {
-        return match self.local(name) { Some((_, local)) => !local.is_lent, None => false }
+        return match self.local(name) { Some((_, local)) => !local.is_lent && !self.is_borrowed(name), None => false }
     }
     match expr.kind {
         .Field { base, .. } => self.owned_record(base) is Some(_),

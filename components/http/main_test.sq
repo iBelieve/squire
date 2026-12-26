@@ -81,15 +81,11 @@ fake Egress {
     }
 }
 
-// A clock that moves on `tick` each time it is read.
+// A clock that moves on as the timer waits.
 fake Clock {
     var time = u64(5)
-    var tick = u64(0)
 
-    fn now() -> U64 {
-        time += tick
-        time
-    }
+    fn now() -> U64 { time }
 }
 
 fake Timer {
@@ -217,17 +213,19 @@ test "a server that never finishes is cut off" {
     answers = ["HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n"] + ["x"].repeat(100)
     turn = u64(1_000_000_000)
     assert_eq(await text_at("/"), TOO_LONG)
-    // It connected, and then took the head and a piece a second.
-    assert_eq(101 - answers.len(), 59)
+    // It took the head and a piece every two turns: one for it, and one for
+    // the limit of that piece.
+    assert_eq(101 - answers.len(), 30)
     // Its connection is closed.
     assert_eq((open, places.taken), (0, 0))
 }
 
 test "a server that sends anything but the body is cut off too" {
     answers = ["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"] + ["0"].repeat(100)
-    tick = u64(1_000_000_000)
+    turn = u64(1_000_000_000)
     assert_eq(await text_at("/"), TOO_LONG)
-    assert(answers.len() > 70, "it stopped after half a minute")
+    assert(answers.len() > 68, "it stopped after half a minute")
+    assert_eq((open, places.taken), (0, 0))
 }
 
 /// A GET, for `Http.stream`.

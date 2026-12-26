@@ -10,7 +10,7 @@
 // A list goes in locals if it is a `var` of a top-level function, made by `repeat` with a
 // known size or by a list literal, and the function names it only to read or set an item at a
 // known index, never in a function inside it nor to take the item out (`replace(w[0], 1)`), and defines no other `var` with its name. The
-// function cannot suspend, and the items are numbers or Bools: `Gen.split_items` checks those
+// function cannot suspend, and the items are numbers or Bools: `Gen.split_list` checks those
 // as it compiles the `var`, as a copy of the function may differ from the others.
 use @/builtins/is_place_form
 use @/gen/Gen

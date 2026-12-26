@@ -9,7 +9,7 @@ use @/types/INT
 
 /// Code being made for a function of one Int.
 pub fn small_gen() -> Gen {
-    let c = Compiler.new(Checker.new(), Builder.new(small_runtime()), Defs.new([]), covered: None, Places { count: 0 })
+    let c = Compiler.new(Checker.new(), Builder.new(small_runtime()), Defs.new(Checker.new(), []), covered: None, Places { count: 0 })
     let gen = Gen.new(c, "f", For { types: [INT], effs: [] }, [.I64], ret: INT)
     gen.context.scopes.push([])
     gen
@@ -19,7 +19,7 @@ pub fn small_gen() -> Gen {
 pub fn gen_with(source: Str) -> Result<Gen, Str> {
     let checker = with_prelude()
     let block = checker.settled(source)?
-    let c = Compiler.new(checker, Builder.new(small_runtime()), Defs.new([[], block]), covered: None, Places { count: 0 })
+    let c = Compiler.new(checker, Builder.new(small_runtime()), Defs.new(checker, [[], block]), covered: None, Places { count: 0 })
     Ok(Gen.new(c, "f", For { types: [INT], effs: [] }, [.I64], ret: INT))
 }
 

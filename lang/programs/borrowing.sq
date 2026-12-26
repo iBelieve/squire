@@ -1,0 +1,194 @@
+// Functions in a call that runs them use the resources of the code around it.
+resource File { name: Str, var reads: Int }
+
+fn File.read(self) -> Str {
+    self.reads += 1
+    let which = self.reads
+    await yield_now()
+    "{self.name} {which}"
+}
+
+fn File.drop(self) { print("drop {self.name} after {self.reads}") }
+
+fn open(name: Str) -> File { File { name: name, reads: 0 } }
+
+fn eat(own file: File) { print("ate {file.name}") }
+
+fn reads(file: File, times: Int) -> Str {
+    var last = ""
+    for _ in 0..times { last = await file.read() }
+    last
+}
+
+let both = fn() {
+    let file = open("a")
+    print(await at_once([fn() { await file.read() }, fn() { await reads(file, 2) }]))
+    print(await first_of([fn() { await reads(file, 9) }, fn() { await file.read() }]))
+    print(await finish(fn() { await file.read() }))
+    await until(fn() { file.reads > 3 })
+    // It is this code's all along.
+    eat(file)
+    print("end")
+}
+await both()
+---
+// A resource's own methods.
+resource Line { var sent: List<Str>, var file: Option<File>, lock: Lock<Int> }
+
+resource File { name: Str }
+
+fn File.drop(self) { print("drop {self.name}") }
+
+fn File.look(self) -> Str {
+    await yield_now()
+    self.name
+}
+
+fn Line.add(self, text: Str) {
+    await yield_now()
+    self.sent.push(text)
+}
+
+fn Line.send(self, text: Str) {
+    // What holds the lock can use all of the resource, also through its methods.
+    await self.lock.hold(fn(n) {
+        await self.add("{text} 1")
+        await self.add("{text} {n}")
+    })
+}
+
+fn Line.swaps(self) {
+    let seen = await at_once([
+        fn() { match self.file { Some(file) => await file.look(), None => "none" } },
+        fn() {
+            // The other goes on with the one it has.
+            self.file = Some(File { name: "new" })
+            "swapped"
+        },
+        fn() { if let Some(file) = self.file { file.name } else { "" } }
+    ])
+    print(seen)
+}
+
+fn run() {
+    let line = Line { sent: [], file: Some(File { name: "old" }), lock: Lock.new(2) }
+    await at_once([fn() { await line.send("a") }, fn() { await line.send("b") }])
+    print(line.sent)
+    await line.swaps()
+    print("end")
+}
+await run()
+---
+// Variables that change, lists, names for parts, and functions in functions.
+resource File { name: Str, var size: Int }
+
+fn File.drop(self) { print("drop {self.name}") }
+
+fn File.grow(self) -> Int {
+    await yield_now()
+    self.size += 1
+    self.size
+}
+
+fn List<File>.at(self, i: Int) -> lent File { self[i] }
+
+record Pair { left: File, right: Option<File>, n: Int }
+
+fn run() {
+    var file = File { name: "first", size: 0 }
+    print(await finish(fn() { await file.grow() }))
+    file = File { name: "second", size: 10 }
+    print(await finish(fn() { await file.grow() }))
+    var files = [file]
+    for i in 0..2 {
+        files.push(File { name: "more {i}", size: i })
+        print(await at_once([
+            fn() { await files[i].grow() },
+            fn() {
+                var sum = 0
+                for one in files { sum += await one.grow() }
+                sum
+            },
+            fn() { files.len() }
+        ]))
+    }
+    let last = files.at(2)
+    print(await finish(fn() { await last.grow() + last.size }))
+    let pair = Pair { left: File { name: "left", size: 1 }, right: Some(File { name: "right", size: 2 }), n: 3 }
+    print(await finish(fn() {
+        let Pair { left, n, .. } = pair
+        let more = match pair.right { Some(right) => await right.grow(), None => 0 }
+        match pair { Pair { right: Some(one), .. } => await one.grow() + left.size + n + more, _ => 0 }
+    }))
+    match pair.right {
+        Some(right) => {
+            // One function in another, in a call that runs each.
+            print(await first_of([fn() { await finish(fn() { await right.grow() }) }, fn() { await pair.left.grow() }]))
+        }
+        None => {}
+    }
+    print("end")
+}
+await run()
+---
+// Of any type.
+resource File { name: Str }
+
+fn File.drop(self) { print("drop {self.name}") }
+
+fn twice<T>(value: T, look: fn(T) -> Str) -> List<Str> {
+    await at_once([fn() { await look(value) }, fn() { "again {await look(value)}" }])
+}
+
+fn kept<T>(own value: T, look: fn(T) -> Str) -> (Str, T) {
+    let seen = await finish(fn() { await look(value) })
+    (seen, value)
+}
+
+fn run() {
+    let (seen, file) = kept(File { name: "f" }, fn(one) { one.name })
+    print(seen)
+    print(await twice(file, fn(one) {
+        await yield_now()
+        one.name
+    }))
+    print(twice(3, str))
+    print("end")
+}
+await run()
+---
+// Stopped with the code around it, which drops the resource last.
+resource File { name: Str }
+
+fn File.drop(self) { print("drop {self.name}") }
+
+fn File.waits(self, who: Str) {
+    defer {
+        await yield_now()
+        print("{who} is over with {self.name}")
+    }
+    while true { await yield_now() }
+}
+
+fn works() -> Int {
+    let file = File { name: "f" }
+    let lock = Lock.new(1)
+    await at_once([
+        fn() { await file.waits("one") },
+        fn() {
+            let _ = await at_once([fn() { await file.waits("two") }, fn() { await file.waits("three") }])
+        },
+        fn() {
+            await lock.hold(fn(_) {
+                for _ in 0..9 { await yield_now() }
+                print("the lock's work ends with {file.name}")
+            })
+        }
+    ])
+    1
+}
+
+print(await first_of([fn() { await works() }, fn() {
+    for _ in 0..3 { await yield_now() }
+    2
+}]))

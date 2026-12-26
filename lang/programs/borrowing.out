@@ -1,0 +1,40 @@
+["a 1", "a 3"]
+a 5
+a 7
+ate a
+drop a after 7
+end
+---
+["a 1", "a 2", "b 1", "b 2"]
+drop old
+["old", "swapped", "new"]
+end
+drop new
+---
+1
+drop first
+11
+[12, 14, 2]
+[2, 19, 3]
+6
+11
+5
+end
+drop right
+drop left
+drop second
+drop more 0
+drop more 1
+---
+f
+["f", "again f"]
+["3", "again 3"]
+end
+drop f
+---
+one is over with f
+two is over with f
+three is over with f
+the lock's work ends with f
+drop f
+2

@@ -257,6 +257,7 @@ pub fn Checker.changeable_place(self, f: Str, place: Expr) -> Result<Ty, Str> {
                     self.note_local(of)
                 }
                 self.note_read(name)
+                self.changes_own(name)?
                 self.note_change(name)
                 self.variable_place(name)?
             }
