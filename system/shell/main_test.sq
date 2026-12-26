@@ -125,6 +125,16 @@ test "a terminal's shell greets, echoes and prompts" {
     assert_eq(shell.doing(), .Over)
 }
 
+test "a shell that is over gives back what was typed after exit" {
+    let shell = Shells.open(true)?
+    let first = shell.typed(bytes("exit\rls\r"))?
+    assert_eq((first.doing, first.unread), (.Running, bytes(0)))
+    let last = await shell.more()?
+    assert_eq((last.doing, last.unread), (.Over, bytes("ls\r")))
+    // Also what came before the terminal knew.
+    assert_eq(shell.typed(bytes("ps\r"))?.unread, bytes("ls\rps\r"))
+}
+
 test "one without a terminal runs the lines it is given" {
     let shell = Shells.open(false)?
     let first = shell.enter("echo hi")?

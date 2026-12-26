@@ -1425,6 +1425,16 @@ mod tests {
         assert_eq!(names(package(one)), all[1..]);
         let rest = "test \"thing\" { assert_eq(Thing().get(), 2) }\n";
         assert_eq!(names(package(&format!("{one}{rest}"))), []);
+        // No test that calls this one could pass.
+        let ends = |body: &str| {
+            untested(&format!(
+                "package test:box@0.1.0\nprovide Box {{\n    fn end(why: Str) {{ {body} }}\n}}\n"
+            ))
+        };
+        assert_eq!(names(ends("assert(false, why)")), []);
+        for body in ["assert(why == \"\", why)", "print(why)\n assert(false, why)"] {
+            assert_eq!(names(ends(body)), [(3, "Box.end".to_string())], "{body}");
+        }
         // A world's own.
         let app = "world squire:console/app\nfn run(_args: List<Str>) -> Result<Nil, Str> { Ok(nil) }\n";
         assert_eq!(names(untested(app)), [(2, "run".to_string())]);

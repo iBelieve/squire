@@ -1,5 +1,6 @@
 // Who owns what: a resource has one owner at a time. What happens to lists is in
 // lists_handed.sq.
+use @/borrowing/{borrowed_change, borrowed_move}
 use @/checker/Checker
 use @/lexer/Pos
 use @/lists_handed/{Dest, Snapshots}
@@ -108,6 +109,9 @@ pub fn lent_error(name: Str) -> Str { "{name} is lent to this function, which ca
 
 /// `lent_error` for the variable `name`.
 pub fn Checker.lent_error_of(self, name: Str) -> Str {
+    if self.is_borrowed(name) {
+        return borrowed_move(name)
+    }
     match self.lender_of(name, self.scopes.len()) {
         Some(of) => "{name} is lent from {of.shown()}, so it cannot be kept or given away",
         None => lent_error(name),
@@ -138,7 +142,7 @@ fn Checker.can_move(self, expr: Expr, ty: Ty) -> Result<Nil, Str> {
         let Some((_, local)) = self.local(name) else {
             return Err("{name} is a global, which the session keeps: lend it to functions, or define it again to drop it")
         }
-        if local.is_lent {
+        if local.is_lent || self.is_borrowed(name) {
             return Err(self.lent_error_of(name))
         }
         return self.not_lent_place(expr.place(), ty, "moved")
@@ -173,7 +177,7 @@ pub fn Checker.may_have_moved(self, expr: Expr, ty: Ty) {
         _ => false,
     }
     let Some(place) = expr.place() else { return }
-    if let Some((depth, local)) = self.local(place.root) and is_there && !local.is_lent {
+    if let Some((depth, local)) = self.local(place.root) and is_there && !local.is_lent && depth >= self.function_base() {
         match self.moved.all.get((depth, place.root)) {
             Some(Move { is_gone: true, .. }) => {}
             _ => {
@@ -192,7 +196,7 @@ pub fn Checker.owned_record(self, expr: Expr) -> Option<Ty> {
     let ty = match (expr.variable(), expr.kind) {
         (Some(name), _) => {
             let (_, local) = self.local(name)?
-            if local.is_lent {
+            if local.is_lent || self.is_borrowed(name) {
                 return None
             }
             local.ty
@@ -518,6 +522,9 @@ pub fn Checker.kind_at(self, root: Str) -> Collection {
 
 /// Why the list in the variable `root` cannot change, if it cannot.
 fn Checker.root_frozen(self, root: Str) -> Option<Str> {
+    if self.is_borrowed(root) {
+        return Some(borrowed_change(root))
+    }
     if let Some((_, local)) = self.local(root) and local.is_owned || local.changes {
         return None
     }

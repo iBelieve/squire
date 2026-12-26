@@ -1,6 +1,7 @@
 // The functions that a program has, for the code generator: by name, a method's as
 // `Type.name`, those of the prelude, the file and what it uses together.
 use @/boxes/mark_boxes
+use @/checker/Checker
 use @/define/STREAM
 use @/tree/{Function, Stmt, TraitDef, Type}
 use @/types/Ty
@@ -28,7 +29,7 @@ pub class Defs {
 }
 
 /// Those that `blocks` define, whose last is the program, and whose first is the prelude.
-pub fn Defs.new(blocks: List<List<Stmt>>) -> Defs {
+pub fn Defs.new(checker: Checker, blocks: List<List<Stmt>>) -> Defs {
     let defs = Defs { fns: Map(), prelude: Set(), defaults: Map(), keepers: Set(), has_resources: blocks.iter().any(fn(block) { block.iter().any(makes_resources) }), starts: blocks.iter().any(starts_tasks) }
     var traits: Map<Str, TraitDef> = Map()
     for (i, block) in blocks.iter().enumerate() {
@@ -65,9 +66,9 @@ pub fn Defs.new(blocks: List<List<Stmt>>) -> Defs {
         }
     }
     for block in blocks {
-        mark_boxes([], block)
+        mark_boxes(checker, [], block)
     }
-    mark_boxes(defs.fns.values().to_list(), [])
+    mark_boxes(checker, defs.fns.values().to_list(), [])
     for def in defs.fns.values() {
         def.mark_split()
     }
@@ -100,7 +101,7 @@ fn Type.has_stream(self) -> Bool {
 
 test "what blocks define, by name" {
     let block = fn(source: Str) { code_only(source, line: 1).map_err(fn(e) { e.message }) }
-    let defs = Defs.new([
+    let defs = Defs.new(Checker.new(), [
         block("fn one() {{ }}\nfn two() {{ }}\ntrait Show {{ fn show(self) -> Str {{ \"\" }}\nfn size(self) -> Int {{ 0 }} }}")?,
         block("fn two() {{ }}\nrecord Pair<T> {{ x: T }}\nimpl<T> Show for Pair<T> {{ fn size(self) -> Int {{ 1 }} }}")?,
     ])
@@ -108,6 +109,6 @@ test "what blocks define, by name" {
     assert_eq((defs.prelude.contains("one"), defs.prelude.contains("two")), (true, false))
     assert_eq(defs.defaults.get("Pair.show"), Some((.Named { name: "Pair", args: [.Param(0)] }, 1)))
     for (source, has) in [("resource File {{ n: Int }}", true), ("resource Stream<T, E> {{ writer: Writer }}\nfn Stream<T, E>.f(self, _s: Stream<T, E>) {{ }}", false), ("fn f(x: Option<Stream<Int, Str>>) {{ }}", true), ("fn f() -> (Int, fn() -> Stream<Int, Str>) {{ }}", true), ("fn f(x: Int) {{ }}", false)] {
-        assert_eq((source, Defs.new([block(source)?]).has_resources), (source, has))
+        assert_eq((source, Defs.new(Checker.new(), [block(source)?]).has_resources), (source, has))
     }
 }

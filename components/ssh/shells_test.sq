@@ -33,7 +33,7 @@ fake Shells {
         await yield_now()
         let is_busy = self.entered is Some(_) || self.left > 0 || self.is_starting
         let doing = if self.is_over || self.is_ended && !is_busy { Doing.Over } else if is_busy { Doing.Running } else { Doing.Waiting }
-        Ok(Shown { text, doing, has_failed: self.has_failed })
+        Ok(Shown { text, doing, has_failed: self.has_failed, unread: bytes(0) })
     }
 
     fn Shell.typed(self, bytes: Bytes) -> Result<Shown, Str> {

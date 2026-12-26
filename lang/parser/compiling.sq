@@ -85,9 +85,9 @@ pub fn Kept.undo(self) {
 fn Kept.parts(self) -> List<Part> { match self.last { Some(last) => self.before + [last], None => list(self.before) } }
 
 /// The functions of all of it, and which of them check rules as they return.
-fn Kept.defs(self) -> Defs {
+fn Kept.defs(self, checker: Checker) -> Defs {
     let parts = self.parts()
-    let defs = Defs.new(parts.iter().map(fn(part) { part.code }).to_list())
+    let defs = Defs.new(checker, parts.iter().map(fn(part) { part.code }).to_list())
     for part in parts {
         for name in part.keepers {
             defs.keepers.insert(name)
@@ -98,14 +98,14 @@ fn Kept.defs(self) -> Defs {
 
 /// Find the checks in the last input, with those from before, that are not needed.
 pub fn Kept.prove(self, checker: Checker, consts: Consts, asked: Asked, fuel: Option<Int> = None) -> Findings {
-    let proofs = prove(checker, self.defs(), self.parts().iter().map(fn(part) { part.code }).to_list(), consts.values(), asked, fuel)
+    let proofs = prove(checker, self.defs(checker), self.parts().iter().map(fn(part) { part.code }).to_list(), consts.values(), asked, fuel)
     self.proofs = Some(proofs)
     proofs.findings()
 }
 
 /// The module that the last input compiles to with those from before.
 pub fn Kept.module(self, checker: Checker, known: Given) -> Result<Bytes, Str> {
-    let defs = self.defs()
+    let defs = self.defs(checker)
     let proofs = if known.leaves_out_proved { self.proofs } else { None }
     if let Some(found) = proofs {
         found.mark(defs.fns, is_right: true)

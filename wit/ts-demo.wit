@@ -5,7 +5,7 @@ package squire:ts-demo@0.1.0;
 /// resource of the pong service with `using` and awaits the timer, an
 /// async function. StarlingMonkey also imports some of WASI 0.3, which the
 /// graph serves by composing it with the WASI adapter
-/// (`wit/wasi-adapter.wit`).
+/// (`components/wasi.sq`).
 world hello {
   include squire:console/app@0.1.0;
   import squire:ping/pong@0.1.0;

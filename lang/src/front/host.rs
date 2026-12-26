@@ -1,12 +1,12 @@
-//! The lexer and the parser in this process, run by Wasmtime.
+//! The part of the compiler written in Squire in this process, run by
+//! Wasmtime.
 //!
-//! The seed (`lang/parser/seed.wasm`) is them as an earlier compiler compiled
-//! them. If their source has changed since, the seed's only use is to read
-//! it: the compiler, with it, compiles the lexer and the parser that
-//! everything else then goes through. So a change to them needs no new seed,
-//! unless their own source uses something the seed cannot read, or how they
-//! write what they give (`lang/parser/wire.sq`) changes. `tools/seed.sh`
-//! makes one.
+//! The seed (`lang/parser/seed.wasm`) is that part as an earlier compiler
+//! compiled it. If its source has changed since, the seed's only use is to
+//! compile it: everything else then goes through what that gives. So a change
+//! to that part needs no new seed, unless its own source uses something the
+//! seed cannot read, or how it writes what it gives (`lang/parser/wire.sq`)
+//! changes. `tools/seed.sh` makes one.
 
 use super::{Encoded, Problem, Purity, Refusal, Sources, World};
 use crate::compile::Profile;
@@ -46,6 +46,7 @@ const FILES: &[(&str, &str)] = &[
     ("as_code.sq", include_str!("../../parser/as_code.sq")),
     ("auto_traits.sq", include_str!("../../parser/auto_traits.sq")),
     ("blocks.sq", include_str!("../../parser/blocks.sq")),
+    ("borrowing.sq", include_str!("../../parser/borrowing.sq")),
     ("boxes.sq", include_str!("../../parser/boxes.sq")),
     ("builder.sq", include_str!("../../parser/builder.sq")),
     ("builtin_code.sq", include_str!("../../parser/builtin_code.sq")),
@@ -174,6 +175,7 @@ const FILES: &[(&str, &str)] = &[
     ("split.sq", include_str!("../../parser/split.sq")),
     ("start.sq", include_str!("../../parser/start.sq")),
     ("started.sq", include_str!("../../parser/started.sq")),
+    ("stays.sq", include_str!("../../parser/stays.sq")),
     ("steps.sq", include_str!("../../parser/steps.sq")),
     ("stmts.sq", include_str!("../../parser/stmts.sq")),
     ("streams.sq", include_str!("../../parser/streams.sq")),
@@ -182,10 +184,12 @@ const FILES: &[(&str, &str)] = &[
     ("things.sq", include_str!("../../parser/things.sq")),
     ("tree.sq", include_str!("../../parser/tree.sq")),
     ("types.sq", include_str!("../../parser/types.sq")),
+    ("unboxing.sq", include_str!("../../parser/unboxing.sq")),
     ("unknowns.sq", include_str!("../../parser/unknowns.sq")),
     ("values.sq", include_str!("../../parser/values.sq")),
     ("vars_given.sq", include_str!("../../parser/vars_given.sq")),
     ("walk.sq", include_str!("../../parser/walk.sq")),
+    ("whole.sq", include_str!("../../parser/whole.sq")),
     ("wire.sq", include_str!("../../parser/wire.sq")),
     ("wire_checked.sq", include_str!("../../parser/wire_checked.sq")),
     ("world_code.sq", include_str!("../../parser/world_code.sq")),
@@ -304,7 +308,7 @@ fn seed() -> &'static Component {
     LOADED.get_or_init(|| load(SEED))
 }
 
-/// The lexer and the parser to use: the seed if it was made from their source
+/// The part written in Squire to use: the seed if it was made from the source
 /// as it is, or else that compiled now.
 fn current() -> &'static Component {
     static LOADED: OnceLock<Component> = OnceLock::new();
@@ -341,11 +345,10 @@ pub fn component_for_browsers() -> Result<Vec<u8>, String> {
     compiled_with(None, true)
 }
 
-/// `lang/parser` compiled, by this compiler with [`component`] as its parser:
-/// the same bytes, if the two read it the same.
+/// `lang/parser` compiled, by this compiler with `by` as its parser.
 #[cfg(test)]
-fn rebuilt() -> Result<Vec<u8>, String> {
-    compiled_with(Some(load(&component()?)), false)
+fn rebuilt(by: &[u8]) -> Result<Vec<u8>, String> {
+    compiled_with(Some(load(by)), false)
 }
 
 fn compiled_with(parser: Option<Component>, plain: bool) -> Result<Vec<u8>, String> {
@@ -596,12 +599,13 @@ pub fn explain(code: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// The parser, compiled with the seed as the compiler's parser and then
-    /// with the parser that made, is the same: nothing in it is left from the
-    /// seed.
+    /// The parser compiles itself to what it is: nothing in it is left from
+    /// the seed. The first that is compiled with this source, which the seed
+    /// does, may have other code, if the source changes what code is made.
     #[test]
     fn the_parser_compiles_itself() {
-        assert!(component().expect("it compiles") == rebuilt().expect("it compiles"));
+        let own = rebuilt(&component().expect("it compiles")).expect("it compiles");
+        assert!(rebuilt(&own).expect("it compiles") == own);
     }
 
     /// Code too long for its heap is an error, not a crash.

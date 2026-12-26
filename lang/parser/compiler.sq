@@ -172,7 +172,11 @@ pub fn Compiler.copy(self, name: Str, args: List<Ty>, effs: List<Bool>, is_right
     }
     let (params, ret) = self.signature(name, args)?
     let vals = params.iter().map(fn(param) { self.shapes.val(param) }).to_list()
-    let index = self.m.add_func(self.m.func_type(params: vals, results: [self.shapes.val(ret)]))
+    let whole = if self.type_of(name, args, effs).can_suspend() { None } else { self.shapes.in_parts(ret) }
+    let index = self.m.add_func(self.m.func_type(params: vals, results: match whole { Some(of) => of.parts, None => [self.shapes.val(ret)] }))
+    if let Some(of) = whole {
+        self.m.in_parts[index] = of.base
+    }
     self.copies[key] = index
     self.jobs.push(Copy { name, args, effs, is_right, index })
     Ok(index)
@@ -211,7 +215,7 @@ pub fn Compiler.value_function(self, name: Str, args: List<Ty>, ty: Ty) -> Resul
     self.value_code[key] = index
     // The closure itself is the first argument.
     let given = params.iter().enumerate().map(fn(param) { Op.LocalGet(param.0 + 1) }).to_list()
-    self.m.define_func(index, function_code([], given + [.Call(target)]))
+    self.m.define_func(index, function_code([], given + self.whole_call(target)))
     self.m.declare(index)
     Ok(index)
 }
@@ -302,6 +306,7 @@ pub fn Compiler.constant_case(self, base: Int, ty: Int, tag: Int, holds: Constan
     self.m.name_global(global, name)
     self.cases[name] = global
     self.case_globals.insert(global)
+    self.m.constants[global] = (ty, [Op.I32(tag)] + held)
     global
 }
 

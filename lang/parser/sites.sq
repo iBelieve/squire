@@ -28,7 +28,7 @@ use @/walk/Node
 
 /// The most fields that a struct may have, so the most locals that a function that can
 /// suspend may save.
-let MAX_FRAME = 10_000
+pub let MAX_FRAME = 10_000
 
 pub let UNWINDING = 1
 pub let REWINDING = 2
@@ -256,6 +256,8 @@ pub fn Gen.end_suspending(self, result: Option<Val>) -> Result<Nil, Str> {
             self.emit(RETURN)
         })
     }
+    self.unbox(None)
+    self.drop_unused_locals()
     // All the locals but the one with the frame as it is taken back.
     let vals = list(self.locals)
     let frame_local = self.local(.Any)

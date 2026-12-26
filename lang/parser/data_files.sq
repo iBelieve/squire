@@ -2,8 +2,8 @@
 // program.
 //
 // Every record that is data has the function: one whose fields are numbers,
-// strings, characters, Bools, Options, lists, enums and other such records. It
-// gives a `Result<Settings, Str>`, whose error says what is wrong with the file,
+// strings, characters, Bools, Options, lists, enums and other such records, or
+// any of these with its line, `Located<Str>`. It gives a `Result<Settings, Str>`, whose error says what is wrong with the file,
 // and on which line.
 //
 // Nothing is there for it at run time but Squire code. For each record a program
@@ -163,7 +163,7 @@ fn Readers.reader(self, ty: Type) -> Result<Str, Str> {
     let reader = "sqd {written}"
     // First, as a type can hold itself.
     self.made.insert(written, reader)
-    let body = if (name == "Option" || name == "List") && given.len() == 1 {
+    let body = if ["Option", "List", "Located"].contains(name) && given.len() == 1 {
         call(in_reader("sqd_{lower(name)}"), [variable("value"), variable(self.reader(given[0])?)])
     } else {
         self.of_type(name)?

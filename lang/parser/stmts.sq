@@ -361,6 +361,7 @@ fn Checker.assign_variable(self, target: Expr, op: Option<Op>, value: Expr) -> R
     let before = self.moved.all.get(key)
     self.filled_again(name, op)
     let ty = self.variable_place(name)?
+    self.changes_own(name)?
     if let Some(moved) = before {
         self.moved.all.insert(key, moved)
     }
