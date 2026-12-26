@@ -4,7 +4,7 @@
 // it names in a place. What it leaves out that holds a resource drops, unless the match only
 // looks.
 use @/numbers/whole
-use @/run_code/{Place, Step}
+use @/run_code/{Place, Step, arm_taken, guard_fails}
 use @/run_plan/{Holding, Known, Plan}
 use @/run_value/{Value, int_value}
 use @/known/Held
@@ -234,7 +234,7 @@ pub fn Plan.match_arms(self, expr: Expr, subject: Expr, arms: List<Arm>, form: F
             if let Some(guard) = arm.guard {
                 self.guard(expr, i, guard, fit, next, if is_lent { None } else { Some((at, ty)) })?
             }
-            self.goes(expr.note, 2 * i)
+            self.goes(expr.note, arm_taken(i))
             self.name_parts(fit, holding)
             self.drop_left_out(fit)
             self.line = int(arm.at.line)
@@ -281,7 +281,7 @@ fn Plan.guard(self, expr: Expr, i: Int, guard: Expr, fit: Fit, next: Place, take
     let _ = self.scopes.pop()
     self.forget_held(holds)
     self.emit(.When { cond, to: passes })
-    self.goes(expr.note, 2 * i + 1)
+    self.goes(expr.note, guard_fails(i))
     self.go(next)
     self.land(passes)
     Ok(nil)

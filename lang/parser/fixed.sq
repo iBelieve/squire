@@ -97,9 +97,6 @@ fn Op.of_numbers(self, a: Integer, b: Integer) -> Option<Integer> {
     }
 }
 
-/// Its bits, the lowest 64: a negative number's go on as ones.
-fn Integer.bits(self) -> U64 { if self.negative { !(self.size - 1) } else { self.size } }
-
 /// Whether the pattern, the one of an `is`, takes `value`.
 fn Pattern.takes(self, value: Fixed) -> Option<Bool> {
     match (self, value) {

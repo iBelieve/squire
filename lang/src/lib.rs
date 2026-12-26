@@ -78,8 +78,9 @@
 //!
 //! `test "name" { ... }` blocks beside the code are its unit tests, which
 //! `squire test` runs both ways and builds leave out: see [`testing`]. It
-//! also tries functions that have contracts with made-up arguments (see
-//! [`property`]), and says which code the tests leave too risky: see [`risk`].
+//! also tries functions that have contracts with made-up arguments
+//! (`lang/parser/property.sq`), and says which code the tests leave too risky
+//! (`lang/parser/risk.sq`).
 //!
 //! A check that is sure to pass, of a contract, an index or a number, is made
 //! only by the interpreter:
@@ -104,9 +105,7 @@ pub mod lexer;
 pub mod module;
 pub mod package;
 pub mod parser;
-pub mod property;
 pub mod prove;
-pub mod risk;
 pub mod rules;
 pub mod session;
 pub mod sqd;

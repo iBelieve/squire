@@ -969,26 +969,6 @@ impl FnDef {
                 })
     }
 
-    /// The parameter beside parameter `i` that a call could swap with it
-    /// and nothing would tell: another required one of the same type,
-    /// unless `symmetric` says that swapping them changes nothing. A call
-    /// names both.
-    pub fn twin(&self, i: usize) -> Option<&Rc<str>> {
-        let required = |p: &Param| p.default.is_none() && &*p.name != "self";
-        let param = self.params.get(i).filter(|p| required(p))?;
-        let before = i.checked_sub(1).and_then(|before| self.params.get(before));
-        [self.params.get(i + 1), before]
-            .into_iter()
-            .flatten()
-            .find(|other| {
-                required(other)
-                    && other.ty.is_some()
-                    && other.ty == param.ty
-                    && !(self.symmetric.contains(&other.name) && self.symmetric.contains(&param.name))
-            })
-            .map(|other| &other.name)
-    }
-
     /// Whether it `requires` something of its arguments: whether some calls
     /// of it are wrong.
     pub fn checks_caller(&self) -> bool {
@@ -1015,18 +995,6 @@ impl FnDef {
             .as_deref()
             .and_then(|name| name.split_once('.'))
             .is_some_and(|(of, name)| of == ty && matches!(name, crate::rules::KEEPER | crate::rules::MAKER))
-    }
-
-    /// Whether the checker made it: a copy of a function with a comptime type
-    /// parameter, for one type (`show for Point`), whose code is the function's.
-    pub fn is_comptime_copy(&self) -> bool {
-        self.name.as_deref().is_some_and(|name| name.contains(" for "))
-    }
-
-    /// Whether it comes with a type, to check its rules: no one wrote it.
-    pub fn is_check(&self) -> bool {
-        let unwritten = |p: &Param| p.name.contains(' ');
-        self.method_name() == crate::rules::KEEPER || self.params.first().is_some_and(unwritten)
     }
 }
 

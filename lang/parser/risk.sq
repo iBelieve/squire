@@ -1,0 +1,221 @@
+// Which ways the tests make code go, and how risky that leaves each function: its CRAP
+// score (Change Risk Anti-Patterns).
+//
+// ```text
+// score = complexity² × (1 − coverage)³ + branches
+// ```
+//
+// A function's complexity is 1, and 1 more for each `if`, `while`, `for`, `if let` and
+// `let ... else`, each arm of a `match` and each guard, and each `&&`, `||` and `?`. Its
+// coverage is how many of the ways these can go some test took: an `if` can go two, and so
+// can a loop (a round of it, and its end), an `&&` (its right side asked, or not needed) and
+// a `?` (on, or out). One with no such choice is covered if a test calls it. Functions inside
+// a function count as its code. A `while true` is no choice, and what a `requires` or an
+// `ensures` asks is none either: no test takes the way where one is false.
+//
+// Its branches are its complexity, but with each `match` as 1, whatever its arms. (CRAP
+// proper adds the complexity there too.) A match on an enum names each of its cases, so a
+// flat one over a large enum can have 40 arms and be as simple as code gets: nothing would be
+// better for splitting it. Each arm still needs a test, as it counts in the complexity.
+//
+// So code that is both complex and untested scores high. A score of LIMIT or more is an error
+// of `squire test` (`risky-code`): with no tests, that is a complexity of 5, and with every
+// way tested, 30 branches.
+use @/lexer/Pos
+use @/package/{Placed, Problem}
+use @/rules/is_check
+use @/run_code/{FITS, FITS_NOT, IN, PAST, arm_taken, guard_fails}
+use @/run_session/Went
+use @/scope/own_name
+use @/tree/{Expr, ExprKind, Function, Stmt}
+use @/walk/{Node, stmts}
+
+/// The lowest score that is an error.
+let LIMIT = 30.0
+
+/// How many of the ways that no test took an error names.
+let NAMED = 6
+
+/// How risky a function is.
+pub record Risk {
+    /// As its file calls it: `Todos.add`.
+    name: Str,
+    at: Pos,
+    score: Float,
+    /// Whether the score is an error.
+    is_over: Bool,
+    complexity: Int,
+    /// The complexity, but with each `match` as 1.
+    branches: Int,
+    /// Both, to show.
+    shown_complexity: Str,
+    /// How many ways its code can go, and how many of them tests took.
+    ways: Int,
+    taken: Int,
+    /// The ways that no test took, in order: the line, and what did not happen.
+    missed: List<(U32, Str)>,
+}
+
+fn Went.has_called(self, def: Function) -> Bool { self.called.contains((def.title(), def.at.line)) }
+
+/// A place where code can go more than one way.
+record Choice {
+    /// That of the note of the expression that chooses.
+    number: Int,
+    line: U32,
+    /// Whether it is one of the function's branches: not a match's arm after its first.
+    is_branch: Bool,
+    /// Each way, and what is missing if it was not taken.
+    ways: List<(Int, Str)>,
+}
+
+/// How risky each function of `program` is, a program's own checked code, after tests that
+/// made it go these ways. Not those that the compiler writes.
+pub fn risks(program: List<Placed>, went: Went) -> List<Risk> {
+    functions(program).iter().map(fn(def) { risk_of(def, went) }).to_list()
+}
+
+/// What the tests of `program` leave out, once they all ran: each function that is too risky,
+/// and each that other components can call (`exports`) but no test does. In line order.
+pub fn untested(program: List<Placed>, went: Went, exports: List<Str>) -> List<Problem> {
+    let all = functions(program)
+    let risky = all.iter().map(fn(def) { risk_of(def, went) }).filter(fn(risk) { risk.is_over })
+    var found = risky.map(fn(risk) { Problem { at: risk.at, message: risk.message(), is_syntax: false } }).to_list()
+    for def in all {
+        if exports.contains(def.title()) && !def.only_fails() && !went.has_called(def) {
+            let message = "no test calls {own_name(def.title())}, which other components can call: write a test that does"
+            found.push(Problem { at: def.at, message, is_syntax: false })
+        }
+    }
+    found.sort_by(fn(problem) { problem.at })
+}
+
+/// The functions that someone wrote, in order: a copy that comptime made is not.
+fn functions(program: List<Placed>) -> List<Function> {
+    var written: List<Function> = []
+    for one in program {
+        match one.stmt.kind {
+            .Fn(def) => written.push(def),
+            .Impl(def) => written.push_all(def.methods),
+            .Trait(def) => written.push_all(def.methods.iter().filter(fn(method) { method.has_body }).map(fn(method) { method.def }).to_list()),
+            _ => {}
+        }
+    }
+    written.iter().filter(fn(def) { !def.of_layout && !is_check(def) && !def.is_copy() }).to_list().sort_by(fn(def) { def.at })
+}
+
+/// Whether all that it does is fail: it is `assert(false, ...)`, which ends the program, so a
+/// test that called it would fail.
+fn Function.only_fails(self) -> Bool {
+    if self.body.len() == 1 and let .Expr(expr) = self.body[0].kind and let .Call { callee, args } = expr.runs() {
+        return callee.variable() == Some("assert") && args.len() > 0 && args[0].value.kind is .Bool(false)
+    }
+    false
+}
+
+fn risk_of(def: Function, went: Went) -> Risk {
+    let choices = choices_in(stmts(def.body))
+    let complexity = choices.len() + 1
+    let branches = choices.iter().filter(fn(choice) { choice.is_branch }).count() + 1
+    var ways: List<(U32, Str, Bool)> = []
+    for choice in choices {
+        for (way, what) in choice.ways {
+            ways.push((choice.line, what, went.ways.contains((choice.number, way))))
+        }
+    }
+    if choices.len() == 0 {
+        // Code with no choice goes one way.
+        ways.push((def.at.line, "a call", went.has_called(def)))
+    }
+    let missed = ways.iter().filter(fn(way) { !way.2 }).map(fn(way) { (way.0, way.1) }).to_list()
+    let left_out = 1.0 - float(ways.len() - missed.len()) / float(ways.len())
+    let score = float(complexity * complexity) * left_out * left_out * left_out + float(branches)
+    Risk {
+        name: own_name(def.title()),
+        at: def.at,
+        score,
+        is_over: score >= LIMIT,
+        complexity,
+        branches,
+        shown_complexity: if branches == complexity { "{complexity}" } else { "{complexity} ({branches} with each match as 1)" },
+        ways: ways.len(),
+        taken: ways.len() - missed.len(),
+        missed: missed.sort_by(fn(way) { way.0 }),
+    }
+}
+
+/// The error it is, if its score is over the limit.
+fn Risk.message(self) -> Str {
+    let named = self.missed.iter().take(NAMED).map(fn(way) { "{way.1} on line {way.0}" }).to_list().join(", ")
+    let more = if self.missed.len() > NAMED { " and {self.missed.len() - NAMED} more" } else { "" }
+    let fix = if self.missed.len() == 0 { "split it into smaller functions" } else { "test more of it, or split it into smaller functions. No test has {named}{more}" }
+    "{self.name} has a CRAP score of {tenths(self.score)}, and it must be below {int(LIMIT)}: its complexity is {self.shown_complexity}, and tests take {self.taken} of the {self.ways} ways it can go: {fix}"
+}
+
+/// `x`, which is not negative, with one digit after the point.
+fn tenths(x: Float) -> Str {
+    let n = int(x * 10.0 + 0.5)
+    "{n / 10}.{n % 10}"
+}
+
+/// The choices in the code, and in the functions inside it.
+fn choices_in(nodes: List<Node>) -> List<Choice> {
+    var found: List<Choice> = []
+    for node in nodes {
+        match node {
+            // What a contract asks is no choice.
+            .Stmt(Stmt { kind: .Contract(_), .. }) => continue,
+            .Stmt(stmt) => {
+                if let .LetElse { value, .. } = stmt.kind {
+                    found.push(value.choice(stmt.at, [(FITS, "a value that fits"), (FITS_NOT, "the else")]))
+                }
+                found.push_all(choices_in(node.parts(into_functions: true)))
+            }
+            .Expr(expr) => {
+                found.push_all(expr.choices())
+                found.push_all(choices_in(expr.runs().parts(into_functions: true)))
+            }
+        }
+    }
+    found
+}
+
+fn Expr.choice(self, at: Pos, ways: List<(Int, Str)>) -> Choice { Choice { number: self.note.number, line: at.line, is_branch: true, ways } }
+
+/// Those of the expression itself.
+fn Expr.choices(self) -> List<Choice> {
+    let kind = self.runs()
+    if let .Match { arms, form: .Match, .. } = kind {
+        var found: List<Choice> = []
+        for (i, arm) in arms.iter().enumerate() {
+            found.push(Choice { is_branch: i == 0, ..self.choice(arm.at, [(arm_taken(i), "the arm")]) })
+            if let Some(guard) = arm.guard {
+                found.push(self.choice(guard.at, [(guard_fails(i), "the arm's guard being false")]))
+            }
+        }
+        return found
+    }
+    match kind.two_ways() {
+        Some((into, past)) => {
+            // An `if let` is a match, whose second arm is for the rest.
+            let other = if (kind is .Match { .. }) { arm_taken(1) } else { PAST }
+            [self.choice(self.at, [(IN, into), (other, past)])]
+        }
+        None => [],
+    }
+}
+
+/// What the two ways are that the expression can go, if it can.
+fn ExprKind.two_ways(self) -> Option<(Str, Str)> {
+    Some(match self {
+        .If { .. } => ("the if being true", "the if being false"),
+        .While { cond, .. } if cond.kind is .Bool(_) => return None,
+        .While { .. } | .WhileLet { .. } | .For { .. } => ("a round", "the loop's end"),
+        .Binary { op: .And, .. } => ("the && being true on its left", "the && being false on its left"),
+        .Binary { op: .Or, .. } => ("the || being false on its left", "the || being true on its left"),
+        .Try(_) => ("the ? going on", "the ? returning"),
+        .Match { form: .IfLet | .IfLetElse, .. } => ("a value that fits", "a value that does not fit"),
+        // `is` is no choice, as `==` is none: what asks it is one.
+        _ => return None,
+    })
+}
