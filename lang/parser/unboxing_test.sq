@@ -12,7 +12,7 @@ use @/ops/ELSE
 /// types `locals`, and its locals after them.
 fn unboxed(ops: List<Op>, locals: List<Val>, gives: Bool = false) -> (List<Op>, List<Val>) {
     let m = with_wholes()
-    let c = Compiler.new(Checker.new(), m, Defs.new([]), covered: None, Places { count: 0 })
+    let c = Compiler.new(Checker.new(), m, Defs.new(Checker.new(), []), covered: None, Places { count: 0 })
     let gen = Gen.new(c, "f", For { types: [INT], effs: [] }, [.I64], ret: INT)
     gen.code = list(ops)
     gen.locals = [Val.I64] + locals
@@ -79,7 +79,7 @@ test "a block's result comes out in locals" {
 test "a constant case is taken apart as code is made" {
     let m = with_wholes()
     m.constants[90] = (OPTION, [Op.I32(0)])
-    let c = Compiler.new(Checker.new(), m, Defs.new([]), covered: None, Places { count: 0 })
+    let c = Compiler.new(Checker.new(), m, Defs.new(Checker.new(), []), covered: None, Places { count: 0 })
     let gen = Gen.new(c, "f", For { types: [INT], effs: [] }, [.I64], ret: INT)
     gen.code = [.GlobalGet(90)]
     gen.unbox(m.wholes.get(OPTION))
@@ -88,7 +88,7 @@ test "a constant case is taken apart as code is made" {
 }
 
 test "locals that no code uses are left out" {
-    let c = Compiler.new(Checker.new(), with_wholes(), Defs.new([]), covered: None, Places { count: 0 })
+    let c = Compiler.new(Checker.new(), with_wholes(), Defs.new(Checker.new(), []), covered: None, Places { count: 0 })
     let gen = Gen.new(c, "f", For { types: [INT], effs: [] }, [.I64], ret: INT)
     gen.locals = [.I64, .I32, .F64, .V128]
     gen.local_names = Map.from([(0, "a"), (1, "b"), (3, "c")].iter())
