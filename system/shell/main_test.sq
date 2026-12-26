@@ -135,6 +135,15 @@ test "a shell that is over gives back what was typed after exit" {
     assert_eq(shell.typed(bytes("ps\r"))?.unread, bytes("ls\rps\r"))
 }
 
+test "answers have numbers, in order" {
+    let shell = Shells.open(true)?
+    assert_eq(shell.typed(bytes("uptime\rec"))?.number, 0)
+    // The shell takes what was typed ahead before the next keys.
+    let more = await shell.more()?
+    let typed = shell.typed(bytes("ho"))?
+    assert_eq((more.text.ends_with("> ec"), more.number, typed.text, typed.number), (true, 1, "ho", 2))
+}
+
 test "one without a terminal runs the lines it is given" {
     let shell = Shells.open(false)?
     let first = shell.enter("echo hi")?
