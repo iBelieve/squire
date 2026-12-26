@@ -1,0 +1,66 @@
+// Tests of how arguments are made up (making.sq).
+use @/checking/Session
+use @/run_session_test/{BASICS, session}
+
+/// What calls the functions of the program.
+fn Session.caller(self, source: Str) -> Caller {
+    let one = self.built(source)
+    assert_eq(one.running().get_ready([], most_steps: 100_000), Ok(nil))
+    Caller.new(one.checker, one.running())
+}
+
+let KINDS = [
+    r"type Port = U16 where self > 0",
+    r"record Pair<A, B> { a: A, b: B }",
+    r"enum Shape { Dot, Box { wide: Int }, Many(List<Shape>) }",
+    r"class Count { var n: Int }",
+    r#"fn Count.new(from: Int) -> Count { assert(from != 3, "3"); Count { n: from } }"#,
+    r#"const WORD = "word""#,
+    r"fn near(n: Int) -> Bool { n < 7_000 }",
+    r#"fn f(n: Int) -> Bool { let _ = Count(n); WORD == "other" || near(n) || 'k' == 'l' }"#,
+].join("\n")
+
+test "values of every type are made, the same each time" {
+    let caller = session([BASICS]).caller(KINDS)
+    let named = fn(name: Str, args: List<Ty>) { Ty.Named { name, args } }
+    let types = [Ty.Nil, .Bool, .Integer(.U8), .Integer(.S64), .Float, .Char, .Str, .Bytes, .Range, .List(.Str), .Secret(.Integer(.U32)), .Tuple([.Bool, .Char]), named("Port", []), named("Pair", [.Bool, .Str]), named("Shape", []), named("Count", [])]
+    let def = caller.runner.program.fns["f"]
+    let (one, other) = (Maker.of(caller, def), Maker.of(caller, def))
+    // From the code, the const that it names and what it calls.
+    assert_eq((one.hints.texts, one.hints.chars, one.hints.ints.iter().map(fn(n) { n.shown() }).to_list()), (["word", "other"], ['k', 'l'], ["7000"]))
+    var all: List<List<Made>> = []
+    for _ in 0..12 {
+        let made = one.args(types)
+        assert_eq(made, other.args(types))
+        // One round in some has no Count, as its `new` fails.
+        if let Some(args) = made {
+            assert_eq(args.len(), types.len())
+            all.push(args)
+            for arg in args {
+                assert(caller.keeps(arg), arg.code(caller.checker.known.types))
+            }
+        }
+    }
+    assert(all.len() > 6 && all[0] != all[1], "{all.len()}")
+    assert_eq(one.args([.Writer]), None)
+}
+
+test "what cannot be made has no values" {
+    let caller = session([BASICS]).caller(KINDS)
+    let maker = Maker.new(caller, "f")
+    let port = Ty.Named { name: "Port", args: [] }
+    // As if nothing kept its rules, or its values were being made.
+    caller.stock[port] = []
+    assert_eq(maker.args([port]), None)
+    // One that holds itself, too deep.
+    assert_eq(maker.make(.Named { name: "Shape", args: [] }, depth: 21), None)
+}
+
+test "numbers are brought to where they fit" {
+    assert_eq((whole(-7).times(3), whole(-7).times(0)), (whole(-21), whole(0)))
+    let most = Integer { negative: false, size: 0xffff_ffff_ffff_ffff }
+    assert_eq((most.times(8), Width.U8.wrapped(whole(200)), Width.U8.wrapped(whole(-1)), Width.U8.wrapped(whole(256))), (most, whole(200), whole(254), whole(1)))
+    let random = Random.new("name")
+    let all = (0..200).iter().map(fn(_) { random.below(5) }).to_list()
+    assert_eq((0..5).iter().map(fn(n) { all.contains(n) }).to_list(), [true].repeat(5))
+}

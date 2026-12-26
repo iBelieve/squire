@@ -280,7 +280,8 @@ interface syntax {
   /// that give a global its first value, without their end.
   record code {
     bytes: list<u8>,
-    /// Where in `bytes` a function's stand-in is.
+    /// Where in `bytes` a function's stand-in is. After an `i32.const`, it stands for the
+    /// function's place in the table.
     funcs: list<u32>,
     /// The data segments it reads.
     datas: list<u32>,
@@ -383,6 +384,31 @@ interface syntax {
     library: bool,
   }
 
+  /// A call that breaks what a function says.
+  record broken-call {
+    /// The call, as code: `middle(low: 0, high: 0)`.
+    call: string,
+    message: string,
+    within: list<tuple<string, option<u32>>>,
+    /// A test that fails as the call does.
+    test: string,
+  }
+
+  /// What came of trying a function.
+  record tried {
+    name: string,
+    line: u32,
+    %result: tried-result,
+  }
+
+  variant tried-result {
+    /// It held for all calls.
+    held,
+    /// No made-up arguments were what it requires.
+    no-call,
+    broken(broken-call),
+  }
+
   /// What to prove.
   record asked {
     /// The functions that something else calls: those that nothing uses are left out, such as
@@ -462,14 +488,24 @@ interface syntax {
     bytes: list<list<u8>>,
   }
 
-  /// What came of a call: how many steps it took, and why it failed.
-  record called {
-    steps: s64,
-    /// None too if one of its arguments could not be made.
-    failure: option<failure>,
-    is-made: bool,
-    /// Whether it gave a None.
-    is-none: bool,
+  /// How risky a function is.
+  record risk {
+    /// As its file calls it: `Todos.add`.
+    name: string,
+    at: pos,
+    score: f64,
+    /// Whether the score is an error.
+    is-over: bool,
+    complexity: s64,
+    /// The complexity, but with each `match` as 1.
+    branches: s64,
+    /// Both, to show.
+    shown-complexity: string,
+    /// How many ways its code can go, and how many of them tests took.
+    ways: s64,
+    taken: s64,
+    /// The ways that no test took, in order: the line, and what did not happen.
+    missed: list<tuple<u32, string>>,
   }
 
   /// A file that a const embeds: the line and the path that name it, and what is in it or why it
@@ -511,13 +547,6 @@ interface syntax {
   record unbuilt-reads {
     line: u32,
     path: string,
-  }
-
-  /// Which way the code went at an expression, by the number of its note, and which functions it
-  /// called, by name and line.
-  record went {
-    ways: list<tuple<u32, s64>>,
-    called: list<tuple<string, u32>>,
   }
 
   /// The world of a file, as code that crosses to and from it needs it.
@@ -617,9 +646,6 @@ interface syntax {
     module: func(given: given) -> result<list<u8>, string>;
     /// Whether the global function `name` is pure.
     is-pure: func(name: string) -> pure;
-    /// Whether the global function `name` does nothing outside its arguments, which it can
-    /// change, and calls no function they hold.
-    stays-inside: func(name: string) -> bool;
     /// The type of the expression `source`, without running it.
     type-of: func(source: string) -> result<string, problem>;
     /// Run the last input at a prompt: gives the lines to show, and whether it failed, which
@@ -630,35 +656,32 @@ interface syntax {
     /// How the value of a global shows.
     shown: func(name: string) -> option<string>;
     /// Work out the program's consts, with the files that they embed: if one is missing, call
-    /// this again with it. If `notes_ways`, it is for tests, and `went` is to say which ways
-    /// the code goes.
+    /// this again with it. If `notes_ways`, it is for tests, and `risks` and `untested` are to say
+    /// what those leave out.
     build: func(files: list<embedded>, notes-ways: bool) -> result<_, unbuilt>;
-    /// The value of a global, if it is data: a const, or any once `get_ready` ran.
+    /// The value of a const, if it is data.
     value: func(name: string) -> option<values>;
     /// Run the program that was checked, in up to so many steps.
     whole: func(most-steps: s64) -> ran;
     /// Run the test at that place among the program's statements. Each import of its world is
     /// the error in `imports` to call.
     test: func(place: u32, imports: list<string>) -> ran;
-    /// Which ways the code of the program went in the tests that ran.
-    went: func() -> went;
-    /// Set the program's globals, to call its functions in up to so many steps each.
-    get-ready: func(imports: list<string>, most-steps: s64) -> result<_, string>;
-    /// Call a function with these arguments (lang/parser/run_data.sq).
-    call: func(name: string, args: values) -> called;
-    /// How what the last call gave shows, or the one before it.
-    last: func(is-before: bool) -> string;
-    /// Whether the last two calls gave the same.
-    are-equal: func() -> bool;
+    /// Try the program's functions that say what is true of them with made-up arguments, those
+    /// with `only` in their names if it is given. An error is that of what sets the globals.
+    tried: func(only: option<string>, imports: list<string>) -> result<list<tried>, string>;
+    /// How risky each function of the program's own files is, in order, after the tests that ran.
+    risks: func() -> list<risk>;
+    /// What those tests leave out, if they are all: functions that are too risky, and those of
+    /// `exports`, which other components can call, that no test does.
+    untested: func(exports: list<string>) -> list<problem>;
     /// The code found more than once in the program's own files, as last checked, that is
     /// `lines` code lines or longer, the longest first.
     repeats: func(lines: u32) -> list<repeat>;
     /// What is wrong with those files besides what the checker finds: what only tests use, if
     /// `called` says what other components call, and repeats that are too long, if `repeated`.
     problems: func(called: option<list<string>>, repeated: bool) -> list<problem>;
-    /// What comptime made of those files. `values` has the value of each const as code, or
-    /// why it has none.
-    expanded: func(values: list<tuple<string, result<string, string>>>) -> list<expanded>;
+    /// What comptime made of those files, once their consts are worked out.
+    expanded: func() -> list<expanded>;
     /// What the program last checked offers other code, or only its file `module`, by its
     /// path. `package` is the name and version in its manifest, if it has one.
     api: func(module: option<string>, %package: option<string>) -> result<api, list<problem>>;

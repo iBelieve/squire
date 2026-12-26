@@ -1,0 +1,430 @@
+// Making up the arguments of a function that is tried (property.sq).
+//
+// They are the same each time, so a test that passed goes on to pass until the code changes.
+// They are mostly small, and lean towards the numbers and texts that the function's own code and
+// contracts have.
+use @/checker/Checker
+use @/known/{Held, TypeInfo}
+use @/made/{Holder, Made}
+use @/numbers/whole
+use @/purity/Purity
+use @/rules/KEEPER
+use @/run_session/{Came, Runner}
+use @/tree/{Function, Integer}
+use @/types/{Ty, Width}
+use @/walk/{Node, each_node, exprs, stmts}
+
+/// How often to make up a value of a type with rules until one keeps them, before taking one
+/// from the type's stock.
+let RULED = 5
+/// How many values of a type with rules to have in stock, after how many tries and steps at
+/// most.
+let STOCK = 30
+let STOCK_TRIES = 20_000
+let STOCK_STEPS = 4_000_000
+/// What a call costs, however little it does, and what a made-up value does.
+let CALL_COSTS = 50
+let MADE_COSTS = 10
+/// How deep a made-up value can be.
+let DEEPEST = 5
+/// How long a text of the program's can be, to try a function with, and a list.
+let LONGEST_HINT = 64
+let LONGEST = 1024
+let MOST_ITEMS = 200
+
+/// Numbers that look random, and are the same each time.
+class Random { var state: U64 }
+
+fn Random.new(name: Str) -> Random {
+    var state = u64(0xcbf2_9ce4_8422_2325)
+    for byte in bytes(name).iter() {
+        state = (state ^ u64(byte)).wrapping_mul(0x100_0000_01b3)
+    }
+    Random { state: state | 1 }
+}
+
+/// One below `end`.
+fn Random.below(self, end: Int) -> Int {
+    self.state = self.state ^ self.state << 13
+    self.state = self.state ^ self.state >> 7
+    self.state = self.state ^ self.state << 17
+    int((self.state >> 11) % u64(max(end, 1)))
+}
+
+fn Random.one_in(self, n: Int) -> Bool { self.below(n) == 0 }
+
+fn Random.pick<T>(self, from: List<T>) -> Option<T> { from.get(self.below(from.len())) }
+
+/// Values that a function's code and contracts have, to try it with.
+class Hints { var ints: List<Integer>, var chars: List<Char>, var texts: List<Str> }
+
+/// Add those in the code, in the globals it names, and in the functions it calls, `deep` calls
+/// down.
+fn Hints.read(self, code: List<Node>, runner: Runner, deep: Int) {
+    each_node(code, into_functions: true, fn(node) {
+        if let .Expr(expr) = node {
+            match expr.runs() {
+                .Int(n) => self.ints.push(n),
+                .Char(c) => self.chars.push(c),
+                .Str(text) => self.text(text),
+                .Var(name) | .Argument(name) => self.global(name.means, runner, deep),
+                _ => {}
+            }
+        }
+    })
+}
+
+fn Hints.text(self, text: Str) {
+    if text.byte_len() <= LONGEST_HINT {
+        self.texts.push(text)
+    }
+}
+
+fn Hints.global(self, name: Str, runner: Runner, deep: Int) {
+    match runner.program.globals.get(name).and_then(fn(global) { global.value }) {
+        Some(.Str(text)) => self.text(text),
+        Some(.Integer { width, n }) => self.ints.push(if width is .U64 { Integer { negative: false, size: n.unsigned() } } else { whole(n) }),
+        _ => if deep > 0 and let Some(def) = runner.program.fns.get(name) {
+            self.read(stmts(def.body), runner, deep - 1)
+        },
+    }
+}
+
+/// Calls the functions that are tried, and what makes and checks their arguments.
+pub class Caller {
+    checker: Checker,
+    runner: Runner,
+    /// The steps that it took so far.
+    var spent: Int,
+    /// Values of types with rules, by the type.
+    var stock: Map<Ty, List<Made>>,
+}
+
+/// One for a program that is ready to be called.
+pub fn Caller.new(checker: Checker, runner: Runner) -> Caller { Caller { checker, runner, spent: 0, stock: Map() } }
+
+pub fn Caller.call(self, name: Str, args: List<Made>) -> Came {
+    let (steps, came) = self.runner.call(name, args)
+    self.spent += steps + CALL_COSTS
+    came
+}
+
+fn Caller.info(self, name: Str) -> Option<TypeInfo> { self.checker.known.types.get(name) }
+
+/// Some values of the type `ty`, which has rules. They are the same whichever function they are
+/// for.
+fn Caller.stock(self, ty: Ty, name: Str, info: TypeInfo, args: List<Ty>) -> List<Made> {
+    if let Some(known) = self.stock.get(ty) {
+        return known
+    }
+    // One that holds itself has none to put in it yet.
+    self.stock[ty] = []
+    let maker = Maker.new(self, name)
+    maker.hints.read(exprs(info.rules.iter().map(fn(rule) { rule.condition }).to_list()), self.runner, deep: 2)
+    let end = self.spent + STOCK_STEPS
+    var all: List<Made> = []
+    for _ in 0..STOCK_TRIES {
+        maker.used = []
+        if let Some(made) = maker.ruled(name, info, args, depth: 0) and !all.contains(made) {
+            all.push(made)
+        }
+        if all.len() == STOCK || self.spent > end {
+            break
+        }
+    }
+    self.stock[ty] = list(all)
+    all
+}
+
+/// Whether the value, and all in it, keep the rules of their types.
+pub fn Caller.keeps(self, made: Made) -> Bool { made.parts().iter().all(fn(part) { self.keeps(part) }) && self.keeps_own(made) }
+
+/// The same, if all in it do.
+fn Caller.keeps_own(self, made: Made) -> Bool {
+    let .Holder { kind, parts } = made else { return true }
+    match kind {
+        .Refined(name) => match self.call("{name}.from", [made]) { .Gave(value) => !value.is_none(), _ => false },
+        .Record { name, .. } | .Object { name, .. } => match self.info(name) {
+            Some(info) if info.rules.len() > 0 => self.call("{name}.{KEEPER}", [made]) is .Gave(_),
+            _ => true,
+        },
+        .New { class_name, .. } => self.call("{class_name}.new", parts) is .Gave(_),
+        _ => true,
+    }
+}
+
+/// What makes up the values of a call.
+pub class Maker {
+    caller: Caller,
+    random: Random,
+    hints: Hints,
+    /// The numbers and lengths in the call so far: often another is to be the same.
+    var used: List<Integer>,
+}
+
+fn Maker.new(caller: Caller, name: Str) -> Maker { Maker { caller, random: Random.new(name), hints: Hints { ints: [], chars: [], texts: [] }, used: [] } }
+
+/// One for the arguments of `def`.
+pub fn Maker.of(caller: Caller, def: Function) -> Maker {
+    let maker = Maker.new(caller, def.title())
+    maker.hints.read(stmts(def.body), caller.runner, deep: 1)
+    maker
+}
+
+/// Arguments of these types, if there are some that keep the rules of those.
+pub fn Maker.args(self, types: List<Ty>) -> Option<List<Made>> {
+    self.used = []
+    self.all(types, depth: 0)
+}
+
+/// How many times as far from 0 as it is, or as far as code can write.
+fn Integer.times(self, n: Int) -> Integer {
+    let by = u64(n)
+    let most = u64(0xffff_ffff_ffff_ffff)
+    let size = if by > 0 && self.size > most / by { most } else { self.size * by }
+    Integer { negative: self.negative && size > 0, size }
+}
+
+/// The number, or if it does not fit, what is left after so many times the greatest that does.
+fn Width.wrapped(self, n: Integer) -> Integer {
+    if self.fits(n) {
+        return n
+    }
+    let most = self.max().size
+    let left = n.size % most
+    Integer { negative: false, size: if n.negative && left > 0 { most - left } else { left } }
+}
+
+fn Maker.hint(self) -> Integer { self.random.pick(self.hints.ints).unwrap_or(whole(1)) }
+
+fn Maker.int(self, width: Width) -> Integer {
+    let random = self.random
+    let n = match random.below(12) {
+        0..=4 => whole(random.below(12)),
+        5 => whole(-random.below(6)),
+        6 => self.hint().times(random.below(8)),
+        7 => {
+            let hint = self.hint()
+            match random.below(5) { 3 => hint.next(), 4 => hint.previous(), _ => hint }
+        }
+        8 | 9 => random.pick(self.used).unwrap_or(whole(0)),
+        10 => whole(random.below(2_000) - 500),
+        // Sums of these do not overflow, nor most products.
+        _ if width is .S64 => whole(random.below(1 << 20)),
+        _ => [width.min(), width.max(), Integer { negative: false, size: width.max().size / 2 }][random.below(3)],
+    }
+    let fits = width.wrapped(n)
+    self.used.push(fits)
+    fits
+}
+
+let CHARS = ['a', 'b', 'z', 'A', 'Z', '0', '9', ' ', '-', '_', '.', '/', '\n', '"', 'é', '😀']
+
+fn Maker.char(self) -> Char {
+    if self.random.one_in(3) and let Some(hint) = self.random.pick(self.hints.chars) {
+        return hint
+    }
+    CHARS[self.random.below(CHARS.len())]
+}
+
+fn Maker.len(self) -> Int {
+    let wanted = match self.random.below(6) {
+        0 => self.random.pick(self.hints.ints),
+        1 => self.random.pick(self.used),
+        2 => self.random.pick(self.hints.ints).map(fn(hint) { hint.times(self.random.below(16)) }),
+        _ => None,
+    }
+    match wanted {
+        Some(n) if !n.negative && n.size <= u64(LONGEST) => int(n.size),
+        _ => self.random.below(7),
+    }
+}
+
+fn Maker.text(self) -> Str {
+    let out = StrBuilder()
+    for _ in 0..self.random.below(3) {
+        if let Some(hint) = self.random.pick(self.hints.texts) {
+            out.push(hint)
+        }
+    }
+    let count = self.len()
+    self.caller.spent += count
+    if self.random.one_in(3) {
+        out.push("{self.char()}".repeat(count))
+    } else {
+        for _ in 0..count {
+            out.push("{self.char()}")
+        }
+    }
+    out.to_str()
+}
+
+fn Maker.bytes(self) -> List<U8> {
+    if self.random.below(3) == 0 {
+        return bytes(self.text()).iter().to_list()
+    }
+    (0..self.len()).iter().map(fn(_) { u8(self.random.below(256)) }).to_list()
+}
+
+/// A value of `ty`, if there is one that keeps its type's rules.
+fn Maker.make(self, ty: Ty, depth: Int) -> Option<Made> {
+    self.caller.spent += MADE_COSTS
+    let random = self.random
+    Some(match ty {
+        .Nil => .Nil,
+        .Bool => .Bool(random.one_in(2)),
+        .Integer(width) => .Int { width, n: self.int(width) },
+        .Float => {
+            let n = float(self.int(.S64).bits().signed())
+            .Float(n + [0.0, 0.0, 0.5, 0.25][random.below(4)])
+        }
+        .Char => .Char(self.char()),
+        .Str => {
+            let text = self.text()
+            self.used.push(whole(text.byte_len()))
+            .Str(text)
+        }
+        .Bytes => {
+            let all = self.bytes()
+            self.used.push(whole(all.len()))
+            .Bytes(all)
+        }
+        .Range => {
+            let start = random.below(12) - 2
+            .Range { start, end: start + random.below(8) - 1 }
+        }
+        .List(item) => .Holder { kind: .List, parts: self.items(item, depth)? },
+        .Secret(of) => .Holder { kind: .Secret, parts: [self.make(of, depth)?] },
+        .Tuple(types) => .Holder { kind: .Tuple, parts: self.all(types, depth + 1)? },
+        .Named { name, args } => return self.named(ty, name, args, depth),
+        _ => return None,
+    })
+}
+
+fn Maker.all(self, types: List<Ty>, depth: Int) -> Option<List<Made>> {
+    var all: List<Made> = []
+    for ty in types {
+        all.push(self.make(ty, depth)?)
+    }
+    Some(all)
+}
+
+fn Maker.items(self, item: Ty, depth: Int) -> Option<List<Made>> {
+    let count = if depth >= DEEPEST { 0 } else { min(self.len(), if depth < 3 { MOST_ITEMS } else { 4 }) }
+    self.used.push(whole(count))
+    // Some are of one item, many times.
+    if count > 0 && self.random.one_in(4) {
+        return Some([self.make(item, depth + 1)?].repeat(count))
+    }
+    self.all([item].repeat(count), depth + 1)
+}
+
+fn Maker.named(self, ty: Ty, name: Str, args: List<Ty>, depth: Int) -> Option<Made> {
+    let info = self.caller.info(name)?
+    if info.rules.len() == 0 {
+        return self.any_named(name, info, args, depth)
+    }
+    let stock = self.caller.stock(ty, name, info, args)
+    if stock.len() == 0 {
+        return None
+    }
+    for _ in 0..RULED {
+        if let Some(made) = self.ruled(name, info, args, depth) {
+            return Some(made)
+        }
+    }
+    self.random.pick(stock)
+}
+
+/// Try once to make a value that keeps the rules of its type.
+fn Maker.ruled(self, name: Str, info: TypeInfo, args: List<Ty>, depth: Int) -> Option<Made> {
+    let used = list(self.used)
+    let made = self.any_named(name, info, args, depth)?
+    if self.caller.keeps_own(made) {
+        return Some(made)
+    }
+    self.used = list(used)
+    None
+}
+
+/// A value of a type, whether or not it keeps the type's rules.
+fn Maker.any_named(self, name: Str, info: TypeInfo, args: List<Ty>, depth: Int) -> Option<Made> {
+    // A type that holds itself goes on for ever.
+    if depth > 4 * DEEPEST {
+        return None
+    }
+    if info.is_made_by_new() {
+        let def = self.caller.runner.program.fns.get("{name}.new")?
+        let parts = self.all(self.caller.checker.new_takes(name, args)?, depth + 1)?
+        let made = Made.Holder { kind: .New { class_name: name, params: def.params.iter().map(fn(param) { param.name }).to_list() }, parts }
+        return if self.caller.keeps_own(made) { Some(made) } else { None }
+    }
+    let all = fn(types: List<Ty>) { self.all(types.iter().map(fn(ty) { ty.with_params(args) }).to_list(), depth + 1) }
+    let (kind, types) = match info.body {
+        .Refined(base) => (Holder.Refined(name), [base]),
+        .Record(fields) => {
+            let names = fields.iter().map(fn(field) { field.0 }).to_list()
+            (if info.is_class { Holder.Object { name, fields: names } } else { Holder.Record { name, fields: names } }, info.body.types())
+        }
+        .Enum(cases) => self.case(name, cases, depth)?,
+    }
+    Some(.Holder { kind, parts: all(types)? })
+}
+
+/// One of the cases, and the types that it holds.
+fn Maker.case(self, name: Str, cases: List<(Str, Held)>, depth: Int) -> Option<(Holder, List<Ty>)> {
+    // Deep down, one that holds little.
+    let plain = if depth >= DEEPEST { cases.iter().filter(fn(case) { case.1 is .Nothing }).to_list() } else { [] }
+    let (case, held) = self.random.pick(if plain.len() > 0 { plain } else { cases })?
+    let whole_name = "{name}.{case}"
+    Some((match held {
+        .Fields(fields) => .CaseFields { name: whole_name, fields: fields.iter().map(fn(field) { field.0 }).to_list() },
+        _ => .Case(whole_name),
+    }, held.types()))
+}
+
+// What can be made up.
+
+/// Whether its objects are made by its `new`: a class with no rules says nothing of which there
+/// are.
+fn TypeInfo.is_made_by_new(self) -> Bool { self.is_class && self.rules.len() == 0 }
+
+/// What the `new` of the class `name` takes for an object with these type arguments.
+fn Checker.new_takes(self, name: Str, args: List<Ty>) -> Option<List<Ty>> {
+    let scheme = self.known.globals.get("{name}.new")?.scheme
+    // Its type parameters are the class's, in the same order.
+    match scheme.ty {
+        .Fn { params, ret: .Named { name: made, args: held }, .. } if made == name && scheme.params.len() == args.len() && held.iter().enumerate().all(fn(one) { one.1 == .Param(one.0) }) =>
+            Some(params.iter().map(fn(ty) { ty.with_params(args) }).to_list()),
+        _ => None,
+    }
+}
+
+/// Whether values of `ty` can be made up. `inside` are the types it is in: one that holds itself
+/// can be if another of its cases does not.
+pub fn Purity.can_make(self, ty: Ty, inside: List<Str> = []) -> Bool {
+    match ty {
+        .Iter { .. } | .Writer | .Started | .Fn { .. } | .Lent(_) | .Var(_) | .Param(_) => false,
+        .List(item) => self.can_make(item, inside),
+        .Tuple(parts) => parts.iter().all(fn(part) { self.can_make(part, inside) }),
+        .Named { name, .. } if inside.contains(name) => true,
+        .Named { name, args } => match self.checker.known.types.get(name) {
+            Some(info) if !info.is_resource && name != "Stream" => self.can_make_named(name, info, args, inside),
+            _ => false,
+        },
+        _ => true,
+    }
+}
+
+fn Purity.can_make_named(self, name: Str, info: TypeInfo, args: List<Ty>, inside: List<Str>) -> Bool {
+    let holds = if info.is_made_by_new() {
+        if !self.checker.known.globals.contains_key("{name}.new") || !self.stays_inside("{name}.new") {
+            return false
+        }
+        let Some(params) = self.checker.new_takes(name, args) else { return false }
+        params
+    } else {
+        info.body.types().iter().map(fn(part) { part.with_params(args) }).to_list()
+    }
+    holds.iter().all(fn(part) { self.can_make(part, inside: inside + [name]) })
+}

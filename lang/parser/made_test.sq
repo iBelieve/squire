@@ -1,0 +1,67 @@
+// Tests of made-up values (made.sq): how each gets smaller, and how it is written.
+
+use @/numbers/whole
+
+fn number(n: Int) -> Made { .Int { width: .S64, n: whole(n) } }
+
+fn codes(all: List<Made>) -> List<Str> { all.iter().map(fn(made) { made.code(Map()) }).to_list() }
+
+fn listed(numbers: List<Int>) -> Made { .Holder { kind: .List, parts: numbers.iter().map(number).to_list() } }
+
+test "smaller values, the simplest first" {
+    for (made, smaller) in [
+        (number(10), ["0", "5", "9", "8"]),
+        (number(-3), ["0", "-1", "-2", "3"]),
+        (number(-1), ["0", "1"]),
+        (number(0), []),
+        (.Int { width: .S8, n: whole(-128) }, ["0", "-64", "-127", "-126"]),
+        (.Float(2.5), ["0.0", "2.0", "1.0"]),
+        (.Float(-1.0), ["0.0", "0.0", "1.0"]),
+        (.Bool(true), ["false"]),
+        (.Bool(false), []),
+        (.Char('x'), ["'a'"]),
+        (.Char('a'), []),
+        (.Str("abc"), ["\"\"", "\"a\"", "\"bc\"", "\"bc\"", "\"ac\"", "\"ab\"", "\"aac\"", "\"aba\""]),
+        (.Bytes([1, 0]), ["bytes(0)", "bytes([0x01])", "bytes(1)", "bytes(2)", "bytes(2)"]),
+        (.Range { start: 2, end: 5 }, ["0..0", "0..5", "2..2", "1..2"]),
+        (listed([1, 7]), ["[]", "[1]", "[7]", "[0, 7]", "[1, 0]", "[1, 3]", "[1, 6]", "[1, 5]"]),
+        (.Holder { kind: .Case("Option.Some"), parts: [number(1)] }, ["None", "Some(0)"]),
+    ] {
+        assert_eq((made, codes(made.smaller())), (made, smaller))
+    }
+    // Of a long list, only the first items get smaller.
+    assert_eq(listed([1].repeat(20)).smaller().len(), 3 + 16 + 8)
+}
+
+test "smaller in two places at once" {
+    let pair = Made.Holder { kind: .Tuple, parts: [listed([1]), number(2)] }
+    assert_eq(codes(pair.smaller_in_two()), ["([], 0)", "([], 1)", "([0], 0)", "([0], 1)"])
+    let inner = Made.Holder { kind: .Tuple, parts: [pair] }
+    assert_eq(codes(inner.smaller_in_two()).len(), 4)
+}
+
+test "values as code" {
+    let holder = fn(kind: Holder, parts: List<Made>) { Made.Holder { kind, parts } }
+    let fields_of = fn(fields: List<Str>, parts: List<Made>) { Made.Holder { kind: .Record { name: "a/P", fields }, parts } }
+    for (made, code) in [
+        (Made.Nil, "nil"),
+        (.Str("a{{}}\n"), "\"a{{{{}}}}\\n\""),
+        (.Bytes([104, 105]), "bytes(\"hi\")"),
+        (.Bytes([104, 10]), "bytes([0x68, 0x0a])"),
+        (.Bytes([0xff]), "bytes([0xff])"),
+        (holder(.Secret, [number(3)]), "secret((3))"),
+        (holder(.Secret, [.Int { width: .U32, n: whole(3) }]), "secret(u32(3))"),
+        (fields_of([], []), "P {{}}"),
+        (fields_of(["x", "y"], [number(1), .Bool(true)]), "P {{ x: 1, y: true }}"),
+        (holder(.Object { name: "C", fields: ["x"] }, [number(1)]), "C {{ x: 1 }}"),
+        (holder(.New { class_name: "C", params: ["n"] }, [number(1)]), "C.new(n: 1)"),
+        (holder(.Case("a/Shape.Dot"), []), "Shape.Dot"),
+        (holder(.CaseFields { name: "Shape.Box", fields: ["w"] }, [number(1)]), "Shape.Box {{ w: 1 }}"),
+        (holder(.Refined("Port"), [number(1)]), "Port(1)"),
+    ] {
+        assert_eq(made.code(Map()), code)
+    }
+    assert_eq((Made.Bool(true).receiver(Map()), holder(.Refined("Port"), [number(1)]).receiver(Map())), ("true", "Port(1)"))
+    // As far from 0 as code can write.
+    assert_eq(Made.Int { width: .U64, n: Integer { negative: false, size: 0xffff_ffff_ffff_ffff } }.smaller().len(), 4)
+}

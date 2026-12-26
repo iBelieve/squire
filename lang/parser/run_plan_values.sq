@@ -1,7 +1,7 @@
 // The steps of values: names, literals, operators, and what makes a list, a record or a
 // function.
 use @/notes/Note
-use @/run_code/Place
+use @/run_code/{IN, PAST, Place}
 use @/run_plan/{Known, Plan, hidden}
 use @/run_value/{Shape, Value, case_with}
 use @/tree/{CaseName, Expr, ExprKind, FieldValue, Function, Maker, Op as Sign, Part}
@@ -375,13 +375,13 @@ fn Plan.either(self, expr: Expr, is_and: Bool, left: Expr, right: Expr, to: Int)
     let past = Place { at: 0 }
     self.into(left, to)?
     self.emit(if is_and { .Unless { cond: to, to: past } } else { .When { cond: to, to: past } })
-    self.goes(expr.note, 0)
+    self.goes(expr.note, IN)
     self.into(right, to)?
     if self.notes_ways() {
         let end = Place { at: 0 }
         self.go(end)
         self.land(past)
-        self.goes(expr.note, 1)
+        self.goes(expr.note, PAST)
         self.land(end)
     } else {
         self.land(past)

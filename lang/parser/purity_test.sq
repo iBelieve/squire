@@ -213,14 +213,14 @@ test "what a function does to its arguments" {
     let session = begun()?
     let source = COUNTER + "fn Counter.get(self) -> Int {{ self.n }}\nfn run(g: fn() -> Int) -> Int {{ await g() }}\nfn noisy() -> Nil {{ print(1) }}"
     let _ = session.code(source, 1, None).map_err(why)?
-    let inside = ["Counter.bump", "Counter.get", "run", "noisy"].iter().map(fn(name) { session.stays_inside(name) }).to_list()
-    assert_eq(inside, [true, true, false, false])
     let purity = Purity.new(session.checker)
+    let inside = ["Counter.bump", "Counter.get", "run", "noisy"].iter().map(fn(name) { purity.stays_inside(name) }).to_list()
+    assert_eq(inside, [true, true, false, false])
     assert_eq((purity.changes_self("Counter.bump"), purity.changes_self("Counter.get")), (true, false))
     assert_eq(text(purity.function("Counter.get")), "is pure")
     // The checks add up which methods check invariants.
     let _ = session.code("class C {{ var n: Int, invariant n > 0 }}\nfn C.set(self) {{ self.n = 2 }}\nfn C.get(self) -> Int {{ self.n }}", 1, None).map_err(why)?
-    assert_eq((session.stays_inside("C.set"), purity.changes_self("C.set")), (true, true))
+    assert_eq((purity.stays_inside("C.set"), purity.changes_self("C.set")), (true, true))
 }
 
 test "what runs as the program is built is pure" {

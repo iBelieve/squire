@@ -2,7 +2,7 @@
 use @/defers/waits
 use @/flow/LOOP_STREAM
 use @/notes/Note
-use @/run_code/{Place, Step}
+use @/run_code/{IN, PAST, Place, Step}
 use @/run_plan/{Around, Holding, Plan}
 use @/run_value/{ERR, NONE, int_value}
 use @/timed/CLEANUP
@@ -26,7 +26,7 @@ pub fn Plan.if_value(self, note: Note, cond: Expr, then: List<Stmt>, otherwise: 
     let past = Place { at: 0 }
     let end = Place { at: 0 }
     self.unless(cond, past)?
-    self.goes(note, 0)
+    self.goes(note, IN)
     match otherwise {
         Some(_) => self.block(then, to)?,
         None => {
@@ -36,7 +36,7 @@ pub fn Plan.if_value(self, note: Note, cond: Expr, then: List<Stmt>, otherwise: 
     }
     self.go(end)
     self.land(past)
-    self.goes(note, 1)
+    self.goes(note, PAST)
     match otherwise {
         Some(other) => self.into(other, to)?,
         None => self.emit(.Set { value: .Nil, to }),
@@ -77,10 +77,10 @@ pub fn Plan.timed(self, note: Note, limit: Expr, cleanup: Option<Expr>, body: Li
     self.held.push(.Limit { at, late })
     self.block(body, to)?
     self.end_held(from: holds)
-    self.goes(note, 0)
+    self.goes(note, IN)
     self.go(end)
     self.land(late)
-    self.goes(note, 1)
+    self.goes(note, PAST)
     self.go(otherwise)
     self.land(end)
     Ok(nil)
@@ -100,10 +100,10 @@ pub fn Plan.leave_or_open(self, note: Note, inner: Expr, to: Int) -> Result<Nil,
     self.take(inner, value)?
     let bad = if (inner.ty() is .Named { name: "Option", .. }) { NONE } else { ERR }
     self.emit(.IsCase { of: value, kind: bad, misfit: goes_on })
-    self.goes(note, 1)
+    self.goes(note, PAST)
     self.give(value)
     self.land(goes_on)
-    self.goes(note, 0)
+    self.goes(note, IN)
     self.emit(.Field { of: value, at: 0, to })
     Ok(nil)
 }
@@ -150,7 +150,7 @@ pub fn Plan.while_loop(self, note: Note, cond: Expr, body: List<Stmt>) -> Result
     if !(cond.runs() is .Bool(true)) {
         self.unless(cond, past)?
     }
-    self.goes(note, 0)
+    self.goes(note, IN)
     self.round(body, done, next: top)?
     self.line = line
     self.end_loop(note, top, past, done)
@@ -162,7 +162,7 @@ pub fn Plan.while_loop(self, note: Note, cond: Expr, body: List<Stmt>) -> Result
 fn Plan.end_loop(self, note: Note, top: Place, past: Place, done: Place) {
     self.emit(.Again(top))
     self.land(past)
-    self.goes(note, 1)
+    self.goes(note, PAST)
     self.land(done)
 }
 
@@ -188,7 +188,7 @@ pub fn Plan.while_let(self, note: Note, pattern: Pattern, value: Expr, body: Lis
         let at = self.subject(value, is_lent)?
         self.scopes.push([])
         let fit = self.fits(pattern, at, value.ty(), is_lent, Some(misfit))?
-        self.goes(note, 0)
+        self.goes(note, IN)
         if is_lent {
             self.lend(value.ty(), at)
         }
@@ -203,7 +203,7 @@ pub fn Plan.while_let(self, note: Note, pattern: Pattern, value: Expr, body: Lis
         self.line = line
         self.emit(.Again(top))
         self.land(misfit)
-        self.goes(note, 1)
+        self.goes(note, PAST)
         // What does not fit ends here, and so does the loop.
         if !is_lent {
             self.drop_made(value, at)
@@ -260,7 +260,7 @@ pub fn Plan.for_loop(self, note: Note, name: Str, items: Expr, body: List<Stmt>)
         let inside = self.held.len()
         let top = Place { at: self.code.steps.len() }
         if (ty is .Iter { .. }) { self.emit_call(step) } else { self.emit(step) }
-        self.goes(note, 0)
+        self.goes(note, IN)
         self.scopes.push([])
         let (holding, item_ty) = match ty { .Iter { item: of, .. } => (Holding.Unsure, of), _ => (Holding.Lent, Ty.Nil) }
         self.define(name, at: if note.is_boxed { self.in_box(item) } else { item }, is_boxed: note.is_boxed, is_var: false, holding, item_ty)

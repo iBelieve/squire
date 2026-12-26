@@ -26,10 +26,12 @@ provide Syntax {
     use @/lexer/{Pos, SyntaxError}
     use @/module/{Code, Func, Global, HostFunc, Names, Print, Section, Segment}
     use @/package/{Library, Package, Problem, Source, Sources}
+    use @/property/{BrokenCall, Tried, TriedResult}
     use @/prove/{Asked, BuiltIn, Findings, Mistake, Outcome, Shown}
     use @/purity/Pure
     use @/run_data/Values
-    use @/run_session/{Called, Embedded, Failure, Ran, Unbuilt, Went}
+    use @/risk/Risk
+    use @/run_session/{Embedded, Failure, Ran, Unbuilt}
     use @/world_code/{Boundary, WorldAbsent, WorldExport, WorldFunc, WorldImport, WorldResource, WorldTypes}
 
     /// Tokens or a syntax tree, as numbers: lang/parser/wire.sq says how.
@@ -118,10 +120,6 @@ provide Syntax {
     /// Whether the global function `name` is pure.
     fn Checker.is_pure(self, name: Str) -> Pure { self.session.is_pure(name) }
 
-    /// Whether the global function `name` does nothing outside its arguments, which it can
-    /// change, and calls no function they hold.
-    fn Checker.stays_inside(self, name: Str) -> Bool { self.session.stays_inside(name) }
-
     /// The type of the expression `source`, without running it.
     fn Checker.type_of(self, source: Str) -> Result<Str, Problem> { self.session.type_of(source) }
 
@@ -136,12 +134,12 @@ provide Syntax {
     fn Checker.shown(self, name: Str) -> Option<Str> { self.session.running().shown(name) }
 
     /// Work out the program's consts, with the files that they embed: if one is missing, call
-    /// this again with it. If `notes_ways`, it is for tests, and `went` is to say which ways
-    /// the code goes.
+    /// this again with it. If `notes_ways`, it is for tests, and `risks` and `untested` are to say
+    /// what those leave out.
     fn Checker.build(self, files: List<Embedded>, notes_ways: Bool) -> Result<Nil, Unbuilt> { self.session.build(files, notes_ways) }
 
-    /// The value of a global, if it is data: a const, or any once `get_ready` ran.
-    fn Checker.value(self, name: Str) -> Option<Values> { self.session.calling().value(name) }
+    /// The value of a const, if it is data.
+    fn Checker.value(self, name: Str) -> Option<Values> { self.session.running().value(name) }
 
     /// Run the program that was checked, in up to so many steps.
     fn Checker.whole(self, most_steps: Int) -> Ran { self.session.running().whole(most_steps) }
@@ -150,20 +148,16 @@ provide Syntax {
     /// the error in `imports` to call.
     fn Checker.test(self, place: U32, imports: List<Str>) -> Ran { self.session.running().test(int(place), imports) }
 
-    /// Which ways the code of the program went in the tests that ran.
-    fn Checker.went(self) -> Went { self.session.running().went() }
+    /// Try the program's functions that say what is true of them with made-up arguments, those
+    /// with `only` in their names if it is given. An error is that of what sets the globals.
+    fn Checker.tried(self, only: Option<Str>, imports: List<Str>) -> Result<List<Tried>, Str> { self.session.tried(only, imports) }
 
-    /// Set the program's globals, to call its functions in up to so many steps each.
-    fn Checker.get_ready(self, imports: List<Str>, most_steps: Int) -> Result<Nil, Str> { self.session.get_ready(imports, most_steps) }
+    /// How risky each function of the program's own files is, in order, after the tests that ran.
+    fn Checker.risks(self) -> List<Risk> { self.session.risks() }
 
-    /// Call a function with these arguments (lang/parser/run_data.sq).
-    fn Checker.call(self, name: Str, args: Values) -> Called { self.session.calling().call(name, args) }
-
-    /// How what the last call gave shows, or the one before it.
-    fn Checker.last(self, is_before: Bool) -> Str { self.session.calling().last(is_before) }
-
-    /// Whether the last two calls gave the same.
-    fn Checker.are_equal(self) -> Bool { self.session.calling().are_equal() }
+    /// What those tests leave out, if they are all: functions that are too risky, and those of
+    /// `exports`, which other components can call, that no test does.
+    fn Checker.untested(self, exports: List<Str>) -> List<Problem> { self.session.untested(exports) }
 
     /// The code found more than once in the program's own files, as last checked, that is
     /// `lines` code lines or longer, the longest first.
@@ -173,9 +167,8 @@ provide Syntax {
     /// `called` says what other components call, and repeats that are too long, if `repeated`.
     fn Checker.problems(self, called: Option<List<Str>>, repeated: Bool) -> List<Problem> { self.session.program().problems(called, repeated) }
 
-    /// What comptime made of those files. `values` has the value of each const as code, or
-    /// why it has none.
-    fn Checker.expanded(self, values: List<(Str, Result<Str, Str>)>) -> List<Expanded> { self.session.program().expanded(values) }
+    /// What comptime made of those files, once their consts are worked out.
+    fn Checker.expanded(self) -> List<Expanded> { self.session.expanded() }
 
     /// What the program last checked offers other code, or only its file `module`, by its
     /// path. `package` is the name and version in its manifest, if it has one.

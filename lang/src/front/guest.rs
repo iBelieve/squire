@@ -98,10 +98,6 @@ impl Checker {
         purity(self.0.is_pure(name))
     }
 
-    pub fn stays_inside(&self, name: &str) -> bool {
-        self.0.stays_inside(name)
-    }
-
     pub fn repeats(&self, lines: u32) -> Vec<wire::Repeat> {
         self.0.repeats(lines)
     }
@@ -110,8 +106,8 @@ impl Checker {
         problems(self.0.problems(called, repeated))
     }
 
-    pub fn expanded(&self, values: &[(String, Result<String, String>)]) -> Vec<wire::Expanded> {
-        self.0.expanded(values)
+    pub fn expanded(&self) -> Vec<wire::Expanded> {
+        self.0.expanded()
     }
 
     pub fn api(&self, module: Option<&str>, package: Option<&str>) -> Result<wire::Api, Vec<Problem>> {
@@ -150,23 +146,15 @@ impl Checker {
         self.0.test(place, imports)
     }
 
-    pub fn went(&self) -> wire::Went {
-        self.0.went()
+    pub fn tried(&self, only: Option<&str>, imports: &[String]) -> Result<Vec<wire::Tried>, String> {
+        self.0.tried(only, imports)
     }
 
-    pub fn get_ready(&self, imports: &[String], most_steps: i64) -> Result<(), String> {
-        self.0.get_ready(imports, most_steps)
+    pub fn risks(&self) -> Vec<wire::Risk> {
+        self.0.risks()
     }
 
-    pub fn call(&self, name: &str, args: &wire::Values) -> wire::Called {
-        self.0.call(name, args)
-    }
-
-    pub fn last(&self, is_before: bool) -> String {
-        self.0.last(is_before)
-    }
-
-    pub fn are_equal(&self) -> bool {
-        self.0.are_equal()
+    pub fn untested(&self, exports: &[String]) -> Vec<Problem> {
+        problems(self.0.untested(exports))
     }
 }

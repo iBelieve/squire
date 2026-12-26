@@ -70,11 +70,11 @@
 //! can, and a fake can be in one.
 //!
 //! Functions with contracts are tried without tests of theirs
-//! ([`crate::property`]).
+//! (`lang/parser/property.sq`).
 //!
 //! Tests also have to reach enough of the code. `squire test` notes which
 //! ways they make it go, and a function that is both complex and little
-//! tested is an error ([`crate::risk`]). So is one that no test calls,
+//! tested is an error (`lang/parser/risk.sq`). So is one that no test calls,
 //! itself or through another, if other components can call it: one of a
 //! world's exports, or of a `provide` block. One that is only an
 //! `assert(false, ...)` needs none: it ends the program, so a test that called
@@ -85,17 +85,13 @@
 //! ([`Suite::compile`]) for the caller to run in a WebAssembly engine:
 //! both must do the same.
 
-use crate::ast::{Block, Expr, FnDef, Stmt, StmtKind};
+use crate::ast::{Block, Stmt, StmtKind};
 use crate::check::Checker;
-use crate::diag::{Diagnostic, Kind};
-use crate::front::wire::Findings;
-use crate::front::wire::Making;
-use crate::lexer::Pos;
-use crate::module::{Descriptor, FuncKind, IMPORTS_LINE, type_name};
-use crate::package::{Source, own_name};
-use crate::risk::{Risk, Taken};
+use crate::diag::Diagnostic;
+use crate::front::wire::{Findings, Making, Risk, Tried};
+use crate::module::{Descriptor, FuncKind, type_name};
+use crate::package::Source;
 use std::collections::HashSet;
-use std::ops::RangeInclusive;
 
 /// The tests of a file or a package (not its libraries', which are run
 /// with the library), checked.
@@ -113,8 +109,6 @@ pub struct Suite {
     tests: Vec<usize>,
     /// The functions its world exports, by global name.
     exports: Vec<String>,
-    /// The lines of its fakes.
-    faked: Vec<RangeInclusive<u32>>,
 }
 
 /// What a test did.
@@ -146,7 +140,7 @@ pub struct Failure {
 /// limits (`lang/parser/run_limits.sq`), which compiled code does not have: on
 /// steps, output and nesting, and on comparing and hashing. A program's own
 /// error may read the same.
-pub fn is_limit(message: &str) -> bool {
+fn is_limit(message: &str) -> bool {
     [
         "stopped after ",
         "printed more than ",
@@ -156,21 +150,6 @@ pub fn is_limit(message: &str) -> bool {
     ]
     .iter()
     .any(|limit| message.contains(limit))
-}
-
-/// Whether all that `def` does is fail: it is `assert(false, ...)`.
-fn only_fails(def: &FnDef) -> bool {
-    let [stmt] = def.body.stmts.as_slice() else {
-        return false;
-    };
-    let StmtKind::Expr(e) = &stmt.kind else {
-        return false;
-    };
-    let Expr::Call(callee, args, _) = &e.node else {
-        return false;
-    };
-    matches!(&callee.node, Expr::Var(name) if &**name == "assert")
-        && matches!(args.given.first(), Some(ok) if matches!(ok.node, Expr::Bool(false)))
 }
 
 /// A program or a library, checked: the prelude and its code.
@@ -256,7 +235,6 @@ impl Suite {
             making: crate::compile::given::tests(&suite.tests, Some(&desc), &errors),
             unavailable: errors,
             exports: exports.map(|f| desc.export_name(f)).collect(),
-            faked: fakes.iter().map(|f| f.lines.clone()).collect(),
             ..suite
         })
     }
@@ -281,7 +259,6 @@ impl Suite {
             making: crate::compile::given::tests(&tests, None, &[]),
             tests,
             exports: Vec::new(),
-            faked: Vec::new(),
         }
     }
 
@@ -353,77 +330,24 @@ impl Suite {
         }
     }
 
-    /// Set the globals, but for those that call another component, to call
-    /// functions in up to so many steps each.
-    pub fn get_ready(&self, most_steps: i64) -> Result<(), String> {
-        self.checker.part.get_ready(&self.unavailable, most_steps)
-    }
-
-    /// The ways its code went in the tests that ran.
-    fn taken(&self) -> Taken {
-        Taken::of(self.checker.part.went())
-    }
-
-    /// The functions of the file or package, in order: not its libraries',
-    /// its fakes', those in files of tests, nor those that the compiler writes: a record's layout's, and
-    /// what passes a world's streams on.
-    fn functions(&self) -> Vec<&FnDef> {
-        let mut out: Vec<&FnDef> = Vec::new();
-        for stmt in &self.file().stmts {
-            let line = stmt.pos.line;
-            if line >= IMPORTS_LINE
-                || self.source.is_in_tests(line)
-                || self.faked.iter().any(|lines| lines.contains(&line))
-            {
-                continue;
-            }
-            match &stmt.kind {
-                StmtKind::Fn(def) => out.push(def),
-                StmtKind::Impl(imp) => out.extend(imp.methods.iter().map(|m| &**m)),
-                StmtKind::Trait(def) => {
-                    out.extend(def.methods.iter().filter(|m| m.default).map(|m| &*m.def));
-                }
-                _ => {}
-            }
-        }
-        out.retain(|def| {
-            !def.layout && !def.is_check() && !def.is_comptime_copy() && self.source.is_own(def.pos.line)
-        });
-        out.sort_by_key(|def| def.pos);
-        out
+    /// Try its functions that say what is true of them with made-up
+    /// arguments, those with `only` in their names if it is given. An error
+    /// is that of what sets the globals.
+    pub fn tried(&self, only: Option<&str>) -> Result<Vec<Tried>, String> {
+        self.checker.part.tried(only, &self.unavailable)
     }
 
     /// How risky each function is, in order, after the tests that ran
     /// ([`Suite::interpret`]).
     pub fn risks(&self) -> Vec<Risk> {
-        let name = |def: &FnDef| own_name(def.name.as_deref().expect("named")).to_string();
-        let functions = self.functions().into_iter();
-        let taken = self.taken();
-        functions.map(|def| Risk::of(def, &name(def), &taken)).collect()
+        self.checker.part.risks()
     }
 
     /// What the tests leave out, once they all ran: each function that is
-    /// too risky ([`crate::risk`]), and each that other components can call
-    /// but no test does. In line order.
+    /// too risky, and each that other components can call but no test does.
+    /// In line order.
     pub fn untested(&self) -> Vec<Diagnostic> {
-        let at = |pos: Pos, message: String| {
-            let col = pos.col;
-            Diagnostic::new(Kind::Type, Pos { col, ..pos }, message)
-        };
-        let risks = self.risks().into_iter().filter(Risk::is_over);
-        let mut found: Vec<Diagnostic> = risks.map(|r| at(r.pos, r.message())).collect();
-        let taken = self.taken();
-        for def in self.functions() {
-            let name = def.name.as_deref().expect("named");
-            if !only_fails(def) && self.exports.iter().any(|e| e == name) && !taken.called(def) {
-                let message = format!(
-                    "no test calls {}, which other components can call: write a test that does",
-                    own_name(name)
-                );
-                found.push(at(def.pos, message));
-            }
-        }
-        found.sort_by_key(|d| (d.line, d.col));
-        found
+        let found = self.checker.part.untested(&self.exports).into_iter();
+        found.map(Diagnostic::from).collect()
     }
 }
