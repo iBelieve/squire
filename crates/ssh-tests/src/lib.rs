@@ -77,10 +77,11 @@ pub struct Shell {
     waits: bool,
     is_over: bool,
     has_failed: bool,
+    answers: u64,
 }
 
 impl Shell {
-    fn shown(&self, text: String) -> Shown {
+    fn shown(&mut self, text: String) -> Shown {
         let is_busy = self.entered.is_some() || !self.counts.is_empty() || self.waits;
         let doing = match (is_busy, self.is_over) {
             (true, _) => Doing::Running,
@@ -88,11 +89,14 @@ impl Shell {
             _ => Doing::Waiting,
         };
         let has_failed = self.has_failed;
+        let number = self.answers;
+        self.answers += 1;
         Shown {
             text,
             doing,
             has_failed,
             unread: Vec::new(),
+            number,
         }
     }
 
