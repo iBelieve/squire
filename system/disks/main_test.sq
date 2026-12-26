@@ -1,6 +1,6 @@
 // Tests of main.sq.
 use @/part_test/example
-use disk/{NO_TABLE, SECTOR}
+use disk/SECTOR
 
 /// Three disks of 1000 sectors: one without a table, one with Squire's
 /// partition from sector 200 to 299 after another, and one that fails if
@@ -72,7 +72,15 @@ test "Squire's partition can come later" {
     Driver.swap(2, bytes(disk))
     // The one that cannot be read could have other files of Squire's.
     Driver.breaks(1)
-    assert_eq(BlockDevice.sectors(), Err("it is broken"))
+    assert_eq(BlockDevice.sectors(), Err("disk 1: it is broken"))
+    Driver.breaks(0)
+    // Nor can one whose table is damaged be passed over.
+    var first = Driver.at(disk: 1, sector: 0, count: 1000)
+    var damaged = example(1) + bytes(997 * SECTOR)
+    damaged[SECTOR + 90] = 1
+    Driver.swap(1, damaged)
+    assert(BlockDevice.sectors() is Err(_), "it took the second disk")
+    Driver.swap(1, first)
     Driver.breaks(3)
     assert_eq(BlockDevice.sectors(), Ok(100))
 }
@@ -103,8 +111,12 @@ test "the others can be had, but not Squire's" {
 }
 
 test "a disk that fails does not hide the others" {
+    let _ = Partitions.list()?
     Driver.breaks(2)
     assert_eq(Partitions.list()?.iter().map(fn(one) { one.disk }).to_list(), [1, 3])
+    // Its partitions are there once it works again.
+    Driver.breaks(0)
+    assert(Partitions.read(disk: u32(2), number: u32(1), u64(0), u32(1)) is Ok(_), "it is gone")
 }
 
 test "a partition is found without a list" {

@@ -39,6 +39,10 @@ pub fn volume<D: Disk>(disk: D, writable: Bool) -> Result<Volume<D>, Str> {
     Ok(Volume { disk: sectors, layout: layout, table: table, writable: writable, now: 0, spot: (0, 0, 0) })
 }
 
+/// Whether the disk failed, after which the volume cannot change any more: it
+/// has to be opened again.
+pub fn Volume<D>.has_failed(self) -> Bool { self.disk.check() is Err(_) }
+
 /// Its name; often it has none ("").
 pub fn Volume<D>.label(self) -> Result<Str, Str> {
     // The first sector has it too, but not all programs change it there.

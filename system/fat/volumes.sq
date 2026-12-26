@@ -74,11 +74,6 @@ pub record Place {
     path: Str,
 }
 
-/// Its name, for people.
-pub fn Place.name(self) -> Str {
-    if self.path == "" { self.on.id() } else { self.path.split("/").last().unwrap_or("") }
-}
-
 /// The place `path` inside it: names with `/` between, none of which can
 /// lead out of it.
 pub fn Place.join(self, path: Str) -> Result<Place, Str> {
@@ -110,9 +105,8 @@ pub fn Place.file(self, volume: Volume<Slice>) -> Result<Entry, Str> {
 
 test "a place stays on its volume" {
     let top = Place { on: Slice { disk: 1, number: 2 }, path: "" }
-    assert_eq(top.name(), "fat1.2")
     let note = top.join("docs/note.txt")?
-    assert_eq((note.name(), note.path, note.on), ("note.txt", "docs/note.txt", top.on))
+    assert_eq((note.path, note.on), ("docs/note.txt", top.on))
     assert_eq(top.join("docs")?.join("note.txt")?, note)
     for path in ["", "..", "docs/..", "./a", "/a", "a//b"] {
         assert(top.join(path) is Err(_), path)
@@ -126,6 +120,7 @@ fake Partitions {
     const COUNT = 2 + 2 * 2 + 1 + 400
 
     var refuses = false
+    var fails = false
     var written: Map<(U32, U32, Int), Bytes> = Map()
 
     fn list() -> Result<List<Partition>, Str> {
@@ -139,7 +134,11 @@ fake Partitions {
 
     fn refuse() { refuses = true }
 
+    // Whether reads fail from now on.
+    fn fail(now: Bool) { fails = now }
+
     fn read(disk: U32, number: U32, sector: U64, count: U32) -> Result<Bytes, Str> {
+        if fails { return Err("it is broken") }
         var data = bytes(0)
         for at in int(sector)..int(sector) + int(count) {
             data.push_bytes(match written.get((disk, number, at)) {

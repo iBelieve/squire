@@ -32,7 +32,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## Disks (`system/disks`)
 
-- Choose between two partitions for Squire's files. With two on one disk, neither is used; with one on each of two disks, that on the first disk is.
+- Choose between two partitions for Squire's files. With two on one disk, neither is used, nor any on a later disk; with one on each of two disks, that on the first disk is.
 - Notice a disk that is swapped while Squire runs. The partition is found once, and then kept.
 
 ## The store (`system/store`)

@@ -237,20 +237,37 @@ pub fn Place.copy(self, from: Str, to: Str) -> Result<U32, Str> {
 /// is one, and there can be one.
 fn Place.copy_unversioned(self, from: Str, to: Str) -> Result<Bool, Str> {
     let Ok(file) = self.open_unversioned(from, false) else { return Ok(false) }
-    let Ok(copy) = self.open_unversioned(to, true) else { return Ok(false) }
+    if self.open_file(to, false) is Ok(_) && self.open_unversioned(to, false) is Err(_) {
+        return Ok(false)
+    }
+    // Beside it, so that what is there now stays whole until this is.
+    let new = "{to}.new"
+    if self.open_file(new, false) is Ok(_) {
+        return Err("{new} is there already, where the copy is made")
+    }
+    let Ok(copy) = self.open_unversioned(new, true) else { return Ok(false) }
+    if let Err(why) = copy_parts(file, copy) {
+        let _ = self.remove(new)
+        return Err("cannot copy {from}: {why}")
+    }
+    let _ = self.rename(from: new, to, replace: true)?
+    Ok(true)
+}
+
+/// Make `copy` have what `file` does.
+fn copy_parts(file: UnversionedFile, copy: UnversionedFile) -> Result<Nil, Str> {
     let size = file.size()?
     copy.set_size(size)?
     var at = u64(0)
     while at < size {
         let part = file.read(at, u32(1 << 20))?
         if part.len() == 0 {
-            return Err("{from} got shorter while it was copied")
+            return Err("it got shorter meanwhile")
         }
         copy.write(at, part)?
         at += u64(part.len())
     }
-    copy.flush()?
-    Ok(true)
+    copy.flush()
 }
 
 fn Place.open_unversioned(self, path: Str, create: Bool) -> Result<UnversionedFile, Str> {
@@ -364,7 +381,8 @@ fake Places {
 
     fn Folder.open_file(self, path: Str, create: Bool) -> Result<File, Str> {
         Places.check(self.since)?
-        let whole = "{self.path}/{path}"
+        // On FAT, `a` and `A` are one file.
+        let whole = "{self.path}/{if self.path.starts_with("fat2") { path.to_ascii_lowercase() } else { path }}"
         if !saved.contains_key(whole) {
             if !create { return Err("no file {path}") }
             saved.insert(whole, [])
@@ -383,7 +401,7 @@ fake Places {
 
     // Those of databases are.
     fn Folder.open_unversioned(self, path: Str, create: Bool) -> Result<UnversionedFile, Str> {
-        if !path.ends_with(".db") {
+        if !path.contains(".db") {
             return Err("{path} has versions")
         }
         Ok(UnversionedFile { path: self.open_file(path, create)?.path })
@@ -459,7 +477,7 @@ fake Places {
     }
 
     fn File.write_all(self, data: Bytes) -> Result<U32, Str> {
-        var versions = self.kept()
+        var versions = if self.path.contains(".db") { [] } else { self.kept() }
         versions.push(bytes(data))
         let number = u32(versions.len())
         saved.insert(self.path, versions)
@@ -530,6 +548,13 @@ test "a path can start at a volume or a zone" {
     let _ = place.open_file("a.db", true)?.write_all(bytes("rows and rows"))?
     assert_eq((await place.copy(from: "a.db", to: "user:b.db"))?, 0)
     assert_eq(place.open_file("user:b.db", false)?.read_all()?, bytes("rows and rows"))
+    // One that is there is replaced once the copy is whole.
+    let _ = place.open_file("a.db", true)?.write_all(bytes("other rows"))?
+    assert_eq((await place.copy(from: "a.db", to: "user:b.db"))?, 0)
+    assert_eq(place.open_file("user:b.db", false)?.read_all()?, bytes("other rows"))
+    assert(place.open_file("user:b.db.new", false) is Err(_), "it was not moved")
+    drop(place.open_file("user:b.db.new", true)?)
+    assert(await place.copy(from: "a.db", to: "user:b.db") is Err(_), "it wrote over another file")
     // A stick that is not there, and a name with a colon in it.
     assert(place.open_file("fat9:a", true) is Err(_), "there is no such volume")
     let _ = place.open_file("user:9:a", true)?

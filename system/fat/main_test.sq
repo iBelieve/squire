@@ -52,6 +52,21 @@ test "a disk that refuses writes can be read" {
     assert(top.open_file("a", create: true) is Err(_), "it made a file")
 }
 
+test "a volume works again once its disk does" {
+    let top = stick()?
+    let note = top.open_file("Note", create: true)?
+    let _ = note.write_all(bytes("one"))?
+    Partitions.fail(true)
+    assert(note.read_all() is Err(_), "the disk failed")
+    assert(Volumes.list()?[0].state is .Unreadable { .. }, "it cannot be read now")
+    Partitions.fail(false)
+    let _ = note.write_all(bytes("two"))?
+    assert_eq(note.read_all()?, bytes("two"))
+    assert_eq(Volumes.list()?[0].state, .Ready)
+    // Its name is the volume's, however it was asked for.
+    assert_eq(top.open_file("NOTE", create: false)?.name()?, "Note")
+}
+
 test "a volume that was not closed can be read" {
     var first = Partitions.formatted(0)
     first[37] = 1

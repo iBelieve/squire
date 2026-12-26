@@ -10,7 +10,10 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
         use_both(red: drives.pop(), blue)?
     }
     var left = []
-    for drive in Drive.providers() { left.push(drive.provider_name()) }
+    for drive in Drive.providers() {
+        // One that stopped is there too, and says so.
+        if drive.names() is Ok(_) { left.push(drive.provider_name()) }
+    }
     print("left: {if left.len() == 0 { "nothing" } else { left.join(" ") }}")
     Ok(nil)
 }
@@ -52,9 +55,7 @@ fake Drive {
 
     fn Drive.providers() -> List<Drive> {
         var drives = []
-        for name in there {
-            if !smashed.contains(name) { drives.push(Drive { name }) }
-        }
+        for name in there { drives.push(Drive { name }) }
         drives
     }
 
@@ -66,6 +67,7 @@ fake Drive {
     }
 
     fn Drive.names(self) -> Result<List<Str>, Str> {
+        if smashed.contains(self.name) { return Err("smashed") }
         let start = "{self.name}/"
         Ok(made.iter().filter(fn(path) { path.starts_with(start) }).to_list())
     }

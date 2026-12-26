@@ -102,6 +102,18 @@ fake Places {
         if ["user", "system", "fat2"].contains(id) { Ok(Folder { path: id }) } else { Err("cannot open {id}") }
     }
 
+    /// The path that `path` is kept as: on the stick, small letters are no
+    /// different from others.
+    fn kept_as(path: Str) -> Str {
+        if !path.starts_with("fat2/") { return path }
+        Places.paths().iter().find(fn(one) { one.to_ascii_lowercase() == path.to_ascii_lowercase() }).unwrap_or(path)
+    }
+
+    fn last(path: Str) -> Str { path.split("/").last().unwrap_or("") }
+
+    fn Folder.name(self) -> Result<Str, Str> { Ok(Places.last(self.path)) }
+    fn File.name(self) -> Result<Str, Str> { Ok(Places.last(self.path)) }
+
     fn size(parts: List<Bytes>) -> U64 { u64(parts.iter().map(fn(part) { part.len() }).sum()) }
 
     fn Folder.entries(self) -> Result<List<Entry>, Str> {
@@ -116,7 +128,7 @@ fake Places {
     }
 
     fn Folder.open_folder(self, path: Str) -> Result<Folder, Str> {
-        let whole = "{self.path}/{path}"
+        let whole = Places.kept_as("{self.path}/{path}")
         if kept.get(whole) == Some(None) { Ok(Folder { path: whole }) } else { Err("no folder {path}") }
     }
 
@@ -127,7 +139,8 @@ fake Places {
 
     fn Folder.open_file(self, path: Str, create: Bool) -> Result<File, Str> {
         assert(!create, "files are only made when they are saved")
-        Ok(File { path: "{self.path}/{path}" })
+        let whole = Places.kept_as("{self.path}/{path}")
+        if kept.get(whole) is Some(Some(_)) { Ok(File { path: whole }) } else { Err("no file {path}") }
     }
 
     fn Folder.remove(self, path: Str) -> Result<Nil, Str> {
@@ -358,6 +371,16 @@ test "it says which version it speaks" {
     assert_eq((await Session().answer(bytes([1, 0, 0, 0, 3])))?, bytes([0, 0, 0, 5, 2, 0, 0, 0, 3]))
     // One without an ID.
     assert_eq(await Session().answer(bytes([3, 0])), Err("the message is too short"))
+}
+
+test "a name with other letters small is the same file on a stick" {
+    let session = Places.session()
+    Places.put("fat2/Docs", None, None)
+    Places.put("fat2/Docs/README", Some([bytes("text")]), None)
+    assert_eq(stored(Path.of("/fat2/docs/readme")), Ok(Item { name: "README", size: Some(4), modified: None }))
+    assert_eq(stored(Path.of("/fat2/docs")), Ok(Item { name: "Docs", size: None, modified: None }))
+    assert_eq(await open(session, "/fat2/docs/readme", UPLOAD | IF_NEW), Err(FAILED))
+    assert_eq(await open(session, "/user/NOTES", TO_READ), Err(NO_FILE))
 }
 
 test "a file is saved when it is closed" {

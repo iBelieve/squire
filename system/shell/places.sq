@@ -2,6 +2,7 @@
 // file systems of other kinds than Squire's own, such as FAT, on the disks.
 use @/files/size
 use squire:storage/Places
+use terminal/cut
 
 /// `places`: a line for each.
 pub fn places(args: List<Str>) -> Result<List<Str>, Str> {
@@ -11,6 +12,9 @@ pub fn places(args: List<Str>) -> Result<List<Str>, Str> {
     Ok(Places.list()?.iter().map(place_line).to_list())
 }
 
+/// The longest name a partition table has for a partition.
+const MAX_NAME = 36
+
 fn place_line(one: PlaceInfo) -> Str {
     let state = match one.state {
         .Ready => "",
@@ -18,7 +22,7 @@ fn place_line(one: PlaceInfo) -> Str {
         .Unreadable { why } => "unreadable: {why}",
     }
     let size = match one.size { Some(count) => size(count), None => "" }
-    "{"{one.id}:".pad_end(8)} {one.name.pad_end(12)} {size.pad_end(15)}  {state}".trim_end()
+    "{"{one.id}:".pad_end(8)} {cut(one.name, width: MAX_NAME).pad_end(12)} {size.pad_end(15)}  {state}".trim_end()
 }
 
 test "places are listed" {

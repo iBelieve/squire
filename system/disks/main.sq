@@ -5,14 +5,15 @@
 // of other file systems get the others (`Partitions`), and cannot reach
 // Squire's.
 //
-// The disks are numbered from 1, as the machine lists them. Squire's files are
+// The disks are numbered from 1, as the machine lists them. One whose driver
+// stopped keeps its number. Squire's files are
 // on the first one with a partition for them.
 //
 // The tables are read when the store first asks for something, and again
 // each time until Squire's partition was found: a disk without one is not
 // a reason to stop.
 use every squire:block/BlockDevice as Driver
-use disk/{Disk, Part}
+use disk/{Disk, NO_TABLE, Part}
 use @/part/{other_partitions, squire_part}
 
 let drivers = Driver.providers()
@@ -48,24 +49,25 @@ fn squire() -> Result<(Int, Part<Whole>), Str> {
     }
     var reasons = []
     for disk in 1..drivers.len() + 1 {
-        let whole = Whole { disk }
-        // One that cannot be read could be the one, and then the files on
-        // another are not those that were there before.
-        let _ = whole.read(sector: 0, count: 1)?
-        match squire_part(whole) {
+        match squire_part(Whole { disk }) {
             Ok(Some(part)) => {
                 found = Some((disk, part))
                 return Ok((disk, part))
             }
             Ok(None) => reasons.push((disk, "the disk has no partition for Squire's files")),
-            Err(why) => reasons.push((disk, why)),
+            Err(why) if why == NO_TABLE => reasons.push((disk, why)),
+            // This could be the one, and then the files on another are not
+            // those that were there before.
+            Err(why) => {
+                reasons = [(disk, why)]
+                break
+            }
         }
     }
-    match reasons.len() {
-        0 => Err("the machine has no disk"),
-        1 => Err(reasons[0].1),
-        _ => Err(reasons.iter().map(fn(one) { "disk {one.0}: {one.1}" }).to_list().join("; ")),
+    if drivers.len() == 0 {
+        return Err("the machine has no disk")
     }
+    Err(reasons.iter().map(fn(one) { "disk {one.0}: {one.1}" }).to_list().join("; "))
 }
 
 provide squire:block/BlockDevice {
@@ -84,8 +86,8 @@ provide squire:block/BlockDevice {
     fn flush() -> Result<Nil, Str> { squire()?.1.flush() }
 }
 
-/// The other partitions, by disk and number, as they were when they were last
-/// listed.
+/// The other partitions, by disk and number, as they were when the disk could
+/// last be read.
 var others: Map<(Int, Int), Part<Whole>> = Map()
 
 /// What was printed last of each disk that cannot be read.
@@ -93,27 +95,31 @@ var said: Map<Int, Str> = Map()
 
 /// The partition `number` of `disk`, which is not Squire's.
 fn other(disk: U32, number: U32) -> Result<Part<Whole>, Str> {
-    if others.len() == 0 {
+    let key = (int(disk), int(number))
+    if !others.contains_key(key) {
         let _ = Partitions.list()?
     }
-    others.get((int(disk), int(number))).ok_or("disk {disk} has no partition {number} for other files")
+    others.get(key).ok_or("disk {disk} has no partition {number} for other files")
 }
 
 provide squire:block/Partitions {
     fn list() -> Result<List<Partition>, Str> {
-        others = Map()
         var all = []
         for disk in 1..drivers.len() + 1 {
             match other_partitions(Whole { disk }) {
-                Ok(those) => for one in those {
-                    others.insert((disk, one.number), Part(Whole { disk }, one))
-                    let kind = match one.kind {
-                        _ if one.number == 0 => "",
-                        .Gpt(kind) => kind,
-                        .Mbr(kind) => "0x{bytes([u8(kind)]).hex()}",
+                Ok(those) => {
+                    for key in others.keys().filter(fn(key) { key.0 == disk }).to_list() { let _ = others.remove(key) }
+                    let _ = said.remove(disk)
+                    for one in those {
+                        others.insert((disk, one.number), Part(Whole { disk }, one))
+                        let kind = match one.kind {
+                            _ if one.number == 0 => "",
+                            .Gpt(kind) => kind,
+                            .Mbr(kind) => "0x{bytes([u8(kind)]).hex()}",
+                        }
+                        all.push(Partition { disk: u32(disk), number: u32(one.number), sectors: u64(one.sectors), kind, name: one.name })
                     }
-                    all.push(Partition { disk: u32(disk), number: u32(one.number), sectors: u64(one.sectors), kind, name: one.name })
-                },
+                }
                 Err(why) => if said.get(disk) != Some(why) {
                     print("cannot use disk {disk}: {why}")
                     said.insert(disk, why)

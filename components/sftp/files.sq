@@ -35,12 +35,17 @@ pub fn stored(path: Path) -> Result<Item, Failure> {
     if !stored(parent)?.is_folder() {
         return no_file()
     }
-    for item in items(parent)? {
-        if item.name == path.name() {
-            return Ok(item)
-        }
+    let inside = items(parent)?
+    if let Some(item) = inside.iter().find(fn(item) { item.name == path.name() }) {
+        return Ok(item)
     }
-    no_file()
+    // A volume can take another name for it, such as one with other letters
+    // small.
+    let its_name = match folder(parent).map_err(failure)?.open_file(path.name(), create: false) {
+        Ok(file) => file.name(),
+        Err(_) => match folder(path) { Ok(folder) => folder.name(), Err(_) => return no_file() },
+    }.map_err(failure)?
+    match inside.iter().find(fn(item) { item.name == its_name }) { Some(item) => Ok(item), None => no_file() }
 }
 
 /// What is in the folder at `path`.

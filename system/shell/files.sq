@@ -99,7 +99,12 @@ fn copy_folder(place: Place, from: Str, to: Str) -> Result<Int, Str> {
         if is_folder {
             drop(place.create_folder(within(path: to, inside: path))?)
         } else {
-            let _ = (await place.copy(from: within(path: from, inside: path), to: within(path: to, inside: path)))?
+            let copy = within(path: to, inside: path)
+            // On FAT, `a` and `A` are one file.
+            if place.open_file(copy, false) is Ok(_) {
+                return Err("{copy} is there already: the names of two files are one there")
+            }
+            let _ = (await place.copy(from: within(path: from, inside: path), to: copy))?
             files += 1
         }
     }
@@ -313,4 +318,14 @@ test "folders go to other volumes with all that is in them" {
     assert_eq((await cat(place, ["fat2:a/b/y"]))?, ["two"])
     assert_eq((await cat(place, ["fat2:a/b/copy/x"]))?, ["one"])
     assert(ls(place, ["a"]) is Err(_), "it moved")
+}
+
+test "no file is lost where two names are one" {
+    let place = Place()
+    place.go_to_zone(["user"])?
+    let _ = mkdir(place, ["a"])?
+    let _ = write(place, ["a/make", "one"])?
+    let _ = write(place, ["a/Make", "two"])?
+    assert(await mv(place, ["a", "fat2:"]) is Err(_), "one took the place of the other")
+    assert_eq((await cat(place, ["a/make"]))? + (await cat(place, ["a/Make"]))?, ["one", "two"])
 }

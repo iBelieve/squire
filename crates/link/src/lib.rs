@@ -855,7 +855,8 @@ impl<U: Send + 'static> Links<U> {
     /// each of `providers` as a value. The import is a WIT interface made
     /// from `interface`, with a resource for its providers, say `disk`:
     ///
-    /// - `disk.providers`, static, gives a `disk` for each that runs now;
+    /// - `disk.providers`, static, gives a `disk` for each, in the same order each
+    ///   time: also for one that is stopped, whose calls fail and say why;
     /// - `disk.provider-name` is the name that `providers` gives it;
     /// - each function of `interface` is a method of `disk`, which calls it
     ///   in that provider.
@@ -907,13 +908,11 @@ impl<U: Send + 'static> Links<U> {
                     let links = get(store.data_mut());
                     let mut handles = Vec::new();
                     for &provider in &ids {
-                        if links.providers[provider.0].callee.stopped().is_none() {
-                            handles.push(links.handles.insert(Held {
-                                provider,
-                                resource: None,
-                                stand_in,
-                            })?);
-                        }
+                        handles.push(links.handles.insert(Held {
+                            provider,
+                            resource: None,
+                            stand_in,
+                        })?);
                     }
                     let values = handles.into_iter().map(|handle| {
                         let value = ResourceDynamic::new_own(handle, stand_in);
