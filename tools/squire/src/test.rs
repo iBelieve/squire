@@ -734,7 +734,7 @@ mod tests {
         write("soon/package.sqd", "package: \"test:soon@0.1.0\"\n");
         write(
             "soon/lib.sq",
-            "pub fn soon(work: fn() -> Int) -> Option<Int> { await within(5, work) }\ntest \"in time\" { assert_eq(await soon(fn() { 1 }), Some(1)) }\n",
+            "pub fn soon(work: fn() -> Int) -> Option<Int> { within 5 { Some(await work()) } else { None } }\ntest \"in time\" { assert_eq(await soon(fn() { await yield_now(); 1 }), Some(1)) }\n",
         );
         write(
             "p/package.sqd",
@@ -742,7 +742,7 @@ mod tests {
         );
         write(
             "p/main.sq",
-            "use squire:clock/Timer\nuse soon/soon\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(await soon(fn() { 1 }))\n    Ok(nil)\n}\nfake Timer { fn wait_for(_ns: U64) { await yield_now() } }\ntest \"t\" { await run([])? }\n",
+            "use squire:clock/Timer\nuse soon/soon\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(await soon(fn() { await yield_now(); 1 }))\n    Ok(nil)\n}\nfake Timer { fn wait_for(_ns: U64) { await yield_now() } }\ntest \"t\" { await run([])? }\n",
         );
         let shown = ["soon", "p"].map(|name| Source::load(&dir.join(name)).map(run).unwrap());
         std::fs::remove_dir_all(&dir).unwrap();

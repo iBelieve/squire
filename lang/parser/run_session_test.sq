@@ -6,7 +6,7 @@ use @/checking/Session
 // Parts of lang/src/prelude.sq: to check all of it for each test takes too long.
 pub const BASICS = embed_text("run_prelude/basics.txt")
 const MAPS = embed_text("run_prelude/maps.txt")
-const TASKS = embed_text("run_prelude/tasks.txt")
+pub const TASKS = embed_text("run_prelude/tasks.txt")
 
 // Programs, and what they print.
 const NUMBERS_PROGRAMS = embed_text("run_programs/numbers.txt")
@@ -21,6 +21,7 @@ const ENDLESS_PROGRAMS = embed_text("run_programs/endless.txt")
 const THINGS_PROGRAMS = embed_text("run_programs/things.txt")
 const MAPS_PROGRAMS = embed_text("run_programs/maps.txt")
 const TASKS_PROGRAMS = embed_text("run_programs/tasks.txt")
+const LIMITS_PROGRAMS = embed_text("run_programs/limits.txt")
 
 /// A session that knows these parts of the prelude, for one program after another.
 pub fn session(prelude: List<Str>) -> Session {
@@ -64,6 +65,7 @@ test "programs without an end" { check([BASICS], ENDLESS_PROGRAMS, steps: 5_000)
 test "records, classes and resources" { check([BASICS], THINGS_PROGRAMS) }
 test "Maps and Sets" { check([BASICS, MAPS], MAPS_PROGRAMS) }
 test "tasks that wait for each other" { check([BASICS, TASKS], TASKS_PROGRAMS) }
+test "code with a time limit" { check([BASICS, TASKS], LIMITS_PROGRAMS) }
 test "values of each type, and places that change" { check([BASICS], VALUES_PROGRAMS) }
 test "resources in values, and what an error leaves" { check([BASICS, TASKS], OWNED_PROGRAMS) }
 

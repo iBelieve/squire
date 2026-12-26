@@ -14,7 +14,7 @@ use @/run_limits/{ITEMS_PER_STEP, MORE_FRAMES, MOST_FRAMES, MOST_NAMED, MOST_PRI
 use @/run_ints/{bitwise, bool_value, floats, flipped, ints, negated, sized}
 use @/run_owners/abandon
 use @/run_plan/Program
-use @/run_state/{Base, Failed, Frame, Making, Job, Walk}
+use @/run_state/{Base, Failed, Frame, Making, Job, Stop, Walk}
 use @/run_tasks/stream_of
 use @/run_value/{ERR, Closure, Fields, Kind, Listed, Object, Value, byte_value, bytes_value, case_with, int_value, list_value, named_again, ok_value, tuple_value}
 use @/tree/{Function, Op as Sign}
@@ -53,6 +53,8 @@ pub class Machine {
     var queue: List<Job>,
     var looking: List<Job>,
     var works: List<Job>,
+    /// The time limits of code that has not waited yet since it started: no time is measured.
+    var untimed: List<Stop>,
     /// The one that has its turn, whether one had since those that look did, and whether it only
     /// looked itself.
     var turn: Option<Job>,
@@ -82,6 +84,7 @@ pub fn Machine.new(program: Program, max_len: Int) -> Machine {
         queue: [],
         looking: [],
         works: [],
+        untimed: [],
         turn: None,
         has_run: false,
         has_looked: false,
@@ -773,6 +776,7 @@ fn Machine.flow(self, frame: Frame, flow: Flow) -> Result<Option<Frame>, Str> {
         }
         .Start { f, first, count, to } => { frame.places[to] = self.start(frame.places[f], frame.places.slice(start: first, end: first + count), frame.line())? }
         .Task { call, first, to } => return self.of_tasks(frame, call, first, to),
+        .Within { at, cleanup } => { frame.places[at] = self.within_starts(frame, limit: frame.places[at], cleanup: frame.places[cleanup])? }
         .Clean(starts) => self.clean(starts),
         .Cleaned => if frame.is_stopped { return self.stop_frame(frame) },
         .Broken(message) => {

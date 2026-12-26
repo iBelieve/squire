@@ -1,7 +1,7 @@
 // Tests of what tests leave out (risk.sq), of programs whose tests ran.
 use @/checking/Session
 use @/checks_test/shown_problems
-use @/run_session_test/{BASICS, session}
+use @/run_session_test/{BASICS, TASKS, session}
 
 /// A session that built this program.
 pub fn Session.built(self, source: Str) -> Session {
@@ -60,6 +60,13 @@ test "each way that code can go counts once a test takes it" {
     ] {
         assert_eq((code, calls, session.missed(code, calls)), (code, calls, missed))
     }
+}
+
+test "a within goes one of two ways" {
+    let session = session([BASICS, TASKS])
+    let code = "fn f(n: Int) {{ within 5 {{ await turns(n) }} else {{ print(n) }} }}\nfn turns(n: Int) {{ for _ in 0..n {{ await yield_now() }} }}\nfn __wait(ns: Int) {{ await turns(ns) }}"
+    assert_eq(session.missed(code, calls: "await f(1)"), [(1, "a within whose time is up")])
+    assert_eq(session.missed(code, calls: "await f(9)"), [(1, "a within that has the time")])
 }
 
 test "complex code needs tests" {

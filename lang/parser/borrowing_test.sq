@@ -15,10 +15,8 @@ fn all_give(cases: List<(Str, Str)>) {
 test "a call that runs a function lends it the resources around" {
     all_give([
         ("fn f(file: File) -> Int {{ finish(fn() {{ file.read() }}) }}", "f: fn(File) -> Int"),
-        ("fn f(file: File) -> Option<Int> {{ await within(1, fn() {{ file.read() }}) }}", "f: fn(File) -> Option<Int>, suspends"),
         ("fn f(file: File) -> Int {{ await first_of([fn() {{ await yield_now(); file.read() }}, fn() {{ 2 }}]) }}", "f: fn(File) -> Int, suspends"),
         ("fn f(file: File) -> List<Int> {{ at_once([fn() {{ file.read() }}, fn() {{ file.read() }}]) }}", "f: fn(File) -> List<Int>"),
-        ("fn f(file: File) {{ await until(fn() {{ file.n > 1 }}) }}", "f: fn(File), suspends"),
         ("fn f(file: File, lock: Lock<Int>) -> Int {{ await lock.hold(fn(n) {{ n + file.n }}) }}", "f: fn(File, Lock<Int>) -> Int, suspends"),
         // It is the code's again after the call.
         ("fn f() -> Int {{ let file = make(); let n = finish(fn() {{ file.read() }}); n + eat(file) }}", "f: fn() -> Int"),
@@ -31,7 +29,7 @@ test "a call that runs a function lends it the resources around" {
     ])
 }
 
-let LATER = "as it could run later: pass it in as a parameter, or write the function right in the call that runs it, if that is within, first_of, at_once, finish, until or a Lock's hold"
+let LATER = "as it could run later: pass it in as a parameter, or write the function right in the call that runs it, if that is first_of, at_once, finish or a Lock's hold"
 
 test "one that could run later has none of them" {
     all_give([
@@ -66,7 +64,6 @@ test "it is only lent them" {
 
 test "they stay put until the call returns" {
     all_give([
-        ("fn f() -> Option<Int> {{ let file = make(); await within(1, fn() {{ file.n }}, cleanup: eat(file)) }}", "2:86: file is lent to a function in this call, so it cannot be moved in it"),
         ("fn f() -> List<Int> {{ let file = make(); at_once([fn() {{ file.n }}, {{ let _ = eat(file); fn() {{ 2 }} }}]) }}", "2:78: file is lent to a function in this call, so it cannot be moved in it"),
         ("fn f() -> List<Int> {{ var file = make(); file = make(); at_once([fn() {{ file.n }}, {{ file = make(); fn() {{ 2 }} }}]) }}", "2:85: file is lent to a function in this call, so it cannot be changed in it"),
         ("fn f() -> Int {{ let file = make(); first_of([fn() {{ file.n }}, {{ let _ = eat(file); fn() {{ 2 }} }}]) }}", "2:73: file is lent to a function in this call, so it cannot be moved in it"),

@@ -6,7 +6,7 @@
 // ```
 //
 // A function's complexity is 1, and 1 more for each `if`, `while`, `for`, `if let` and
-// `let ... else`, each arm of a `match` and each guard, and each `&&`, `||` and `?`. Its
+// `let ... else`, each `within`, each arm of a `match` and each guard, and each `&&`, `||` and `?`. Its
 // coverage is how many of the ways these can go some test took: an `if` can go two, and so
 // can a loop (a round of it, and its end), an `&&` (its right side asked, or not needed) and
 // a `?` (on, or out). One with no such choice is covered if a test calls it. Functions inside
@@ -214,6 +214,7 @@ fn ExprKind.two_ways(self) -> Option<(Str, Str)> {
         .Binary { op: .And, .. } => ("the && being true on its left", "the && being false on its left"),
         .Binary { op: .Or, .. } => ("the || being false on its left", "the || being true on its left"),
         .Try(_) => ("the ? going on", "the ? returning"),
+        .Timed { .. } => ("a within that has the time", "a within whose time is up"),
         .Match { form: .IfLet | .IfLetElse, .. } => ("a value that fits", "a value that does not fit"),
         // `is` is no choice, as `==` is none: what asks it is one.
         _ => return None,

@@ -1,0 +1,74 @@
+// Tests of `within limit { ... } else { ... }` (timed.sq), and of `await until condition`.
+use @/checks_test/all_answer
+
+let TIMER = "fn __wait(ns: Int) {{ print(ns); await yield_now() }}\nresource File {{ n: Int }}\nfn send(own file: File) {{ await yield_now(); print(file.n) }}\nfn get(n: Int) -> Result<Int, Str> {{ await yield_now(); if n > 9 {{ Err(\"no\") }} else {{ Ok(n) }} }}\n"
+let SHOWN = "__wait: fn(Int), suspends; resource File; send: fn(File), suspends; get: fn(Int) -> Result<Int, Str>, suspends"
+
+/// Checks that each of these programs, after `TIMER` (four lines), gives what goes with it.
+fn all_give(cases: List<(Str, Str)>) {
+    all_answer(cases.iter().map(fn(one) { ("{TIMER}{one.0}", if one.1.starts_with("5:") { one.1 } else { "{SHOWN}; {one.1}" }) }).to_list())
+}
+
+test "both of a within's branches give its value" {
+    all_give([
+        ("fn f() -> Int {{ within 5 {{ await yield_now(); 1 }} else {{ 2 }} }}", "f: fn() -> Int, suspends"),
+        ("fn f() {{ within 5 {{ await yield_now() }} else {{}} }}", "f: fn(), suspends"),
+        ("fn f(n: Int) {{ within n * 2, cleanup: n {{ await yield_now() }} else {{}} }}", "f: fn(Int), suspends"),
+        ("fn f() -> Result<Int, Str> {{ within 5 {{ await get(1) }} else {{ Err(\"late\") }} }}", "f: fn() -> Result<Int, Str>, suspends"),
+        ("fn f() {{ let x = within 5 {{ await yield_now(); 1 }} else {{ \"no\" }}; print(x) }}", "5:18: the branches of this within give different types, Int and Str: end both with the same type"),
+        ("fn f() {{ within 5 {{ await yield_now(); 1 }} else {{ 2 }}; print(1) }}", "5:10: the Int this gives is not used: use it, or drop it on purpose with let _ = ..."),
+        ("fn f(s: Str) {{ within s {{ await yield_now() }} else {{}} }}", "5:23: a time limit, in nanoseconds, should be Int, not Str"),
+        ("fn f() {{ within 5, cleanup: 1.5 {{ await yield_now() }} else {{}} }}", "5:29: a time limit, in nanoseconds, should be Int, not Float"),
+        // Only what it does makes its function wait.
+        ("fn f(work: fn() -> Int) -> Int {{ within 5 {{ await work() }} else {{ 2 }} }}\nlet x = f(fn() {{ 1 }})", "f: fn(fn() -> Int) -> Int; x: Int"),
+    ])
+}
+
+test "a within is code of its function" {
+    all_give([
+        ("fn f() -> Result<Int, Str> {{ let n = within 5 {{ await get(1)? }} else {{ return Err(\"late\") }}; Ok(n) }}", "f: fn() -> Result<Int, Str>, suspends"),
+        ("fn f() {{ for i in 0..9 {{ within 5 {{ await yield_now(); if i > 2 {{ break }} }} else {{ continue }}; print(i) }} }}", "f: fn(), suspends"),
+        ("fn f() -> Int {{ var n = 0; within 5 {{ n = 1; await yield_now(); n = 2 }} else {{}}; n }}", "f: fn() -> Int, suspends"),
+    ])
+}
+
+test "the else has only what the code cannot have moved" {
+    all_give([
+        ("fn f(own file: File) {{ within 5 {{ await send(file) }} else {{ print(1) }} }}", "f: fn(File), suspends"),
+        ("fn f(own file: File) {{ within 5 {{ await yield_now() }} else {{ await send(file) }} }}", "f: fn(File), suspends"),
+        ("fn f(own file: File) {{ within 5 {{ await send(file) }} else {{ print(file.n) }} }}", "5:67: file was moved on line 5, so it cannot be used after that"),
+        ("fn f(own file: File) {{ within 5 {{ await yield_now() }} else {{ await send(file) }}; print(file.n) }}", "5:88: file was moved on line 5, so it cannot be used after that"),
+        // Also what it has again at its end, or gave away on one way through.
+        ("fn f() {{ var file = File {{ n: 1 }}; within 5 {{ await send(file); file = File {{ n: 2 }} }} else {{ print(file.n) }}; print(file.n) }}", "5:101: file was moved on line 5, so it cannot be used after that"),
+        ("fn f(own file: File, on: Bool) {{ within 5 {{ await yield_now(); if on {{ await send(file); return nil }} }} else {{ print(file.n) }} }}", "5:118: file was moved on line 5, so it cannot be used after that"),
+        // A name for a list that the code may have changed since.
+        ("fn f() {{ var items = [1]; let first = items; within 5 {{ items.push(2); await yield_now() }} else {{ print(first) }} }}", "5:105: items changed on line 5 after first was named for it on line 5, so first has the old one: use items for the new one"),
+        // One around it knows too.
+        ("fn f(own file: File) {{ within 9 {{ within 5 {{ await send(file) }} else {{}} }} else {{ print(file.n) }} }}", "5:88: file was moved on line 5, so it cannot be used after that"),
+    ])
+}
+
+test "how a within is written" {
+    all_give([
+        ("fn f() {{ within 5 {{ print(1) }} else {{}} }}", "5:19: nothing here waits, so no time limit can stop it: a within stops its code at an await"),
+        ("fn f() {{ within 5 {{ let g = fn() {{ await yield_now() }}; let _t = g }} else {{}} }}", "5:19: nothing here waits, so no time limit can stop it: a within stops its code at an await"),
+        ("fn f() {{ within 5 {{ await yield_now() }} }}", "5:10: a within needs an else, which runs if the time is up: within limit {{ ... }} else {{ ... }}"),
+        ("fn f() {{ within 5, 6 {{ await yield_now() }} else {{}} }}", "5:20: after its limit, a within can only have cleanup: how long its defers may take, in nanoseconds"),
+        ("fn f() -> Stream<Int, Str> {{ within 5 {{ await yield_now(); yield 1 }} else {{}} }}", "5:60: a within cannot yield: who takes the item would run on its time"),
+        // It is a name too.
+        ("fn within(n: Int) -> Int {{ n }}\nlet x = within(5)", "within: fn(Int) -> Int; x: Int"),
+        ("let within = 1\nprint(within is 1 && within < 5)", "within: Int"),
+    ])
+}
+
+test "an until waits for a condition" {
+    all_give([
+        ("fn f(xs: List<Int>) {{ await until xs.len() > 3 && xs[0] == 1 }}", "f: fn(List<Int>), suspends"),
+        ("fn f(file: File) {{ await until (file.n > 3) }}", "f: fn(File), suspends"),
+        ("fn f(n: Option<Int>) -> Option<Int> {{ await until n? > 3; n }}", "f: fn(Option<Int>) -> Option<Int>, suspends"),
+        ("fn f(n: Int) {{ await until n }}", "5:28: the condition should be Bool, not Int"),
+        ("fn f() {{ await until await get(1) == Ok(1) }}", "5:22: the condition of an until only looks, so it cannot await: nothing else may run between that and the code after it"),
+        ("fn f() {{ await until get(1) == Ok(1) }}", "5:22: get can suspend, so its call needs `await` before it: other tasks may run while it waits"),
+        ("let until = 1\nprint(until + 1)", "until: Int"),
+    ])
+}

@@ -32,7 +32,7 @@ cleanup:
     work is over
     done is clean too
     Some(2)
-    2 calls cancelled
+    1 calls cancelled
 cleanup-in-cleanup:
     inner cleans up
     None
@@ -43,7 +43,7 @@ cleanup-in-cleanup:
     inner is half done
     inner is clean
     Some(None)
-    4 calls cancelled
+    2 calls cancelled
 after-the-others:
     quick cleans up
     quick is half done
@@ -51,6 +51,68 @@ after-the-others:
     late is clean too
     false
     1 calls cancelled
+in-place:
+    all of it
+    6
+    only 3
+    3
+    drop inner 1
+    drop outer 1
+    Ok(1)
+    drop inner 2
+    drop outer 2
+    Err("no luck")
+    drop inner 3
+    drop outer 3
+    Err("outer 3 took too long")
+    drop inner 4
+    drop outer 4
+    Ok(7)
+    4 is too long
+    5 is too long
+    2 rounds
+    had part 1
+    drop part 1
+    drop part 9
+    no part
+    ["waited 1", "gave up on 9", "waited 2"]
+    7 calls cancelled
+limits-in-limits:
+    the inner is over
+    the outer is late
+    the inner is over
+    the inner is late
+    its else waited 5
+    its else is over
+    on time
+    the inner is over
+    the inner is late
+    its else is over
+    the outer is late
+    the inner is over
+    the inner is late
+    its else is over
+    the outer is late
+    b waited 1
+    b is over
+    a is over
+    no a
+    beside it waited 6
+    beside it is over
+    the desk is over
+    still has the desk
+    the defer is over
+    the defer goes on
+    and ends
+    slow cleans up
+    slow is half done
+    slow is clean
+    cleaned up
+    out of the line
+    one is finished
+    finished some of it
+    left the line
+    4 calls cancelled
 rounds:
     has part 1
     drop part 1
@@ -74,7 +136,7 @@ nested:
     work is over
     in the defer is over
     None
-    4 calls cancelled
+    3 calls cancelled
 finished:
     important waited 30
     important is over
@@ -110,7 +172,7 @@ left:
     the work is over
     None
     ticket 7 is out of use
-    None
+    number 0
     number 8
     nobody has it
     ticket 8 is out of use

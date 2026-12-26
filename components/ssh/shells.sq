@@ -35,12 +35,12 @@ pub fn serve(session: Session, channel: Int, request: Request) {
 
 /// Wait until the client has most of what `channel` shows.
 fn until_shown(session: Session, channel: Int) {
-    await until(fn() { session.is_closed(channel) || session.channels.unshown(channel) < MAX_UNSHOWN })
+    await until session.is_closed(channel) || session.channels.unshown(channel) < MAX_UNSHOWN
 }
 
 /// Wait until something came on `channel`, or nothing more will.
 fn until_input(session: Session, channel: Int) {
-    await until(fn() { session.is_closed(channel) || session.channels.has_input(channel) })
+    await until session.is_closed(channel) || session.channels.has_input(channel)
 }
 
 /// What comes on `channel`.
@@ -188,7 +188,7 @@ fn Terminal.give_up_after(self, result: Result<Bool, Str>) -> Result<Bool, Str> 
 
 /// Pass `keys` on to the shell, and show what it answers.
 fn Terminal.press(self, keys: Bytes) -> Result<Nil, Str> {
-    await until(fn() { !self.is_busy })
+    await until !self.is_busy
     self.is_busy = true
     let result = await self.typed(keys)
     self.is_busy = false
@@ -204,7 +204,7 @@ fn Terminal.typed(self, keys: Bytes) -> Result<Nil, Str> {
 /// Show an answer of the shell, after those that it gave before: one to `more` can
 /// come later than the next to `typed`.
 fn Terminal.show(self, shown: Shown) {
-    await until(fn() { self.answers == shown.number || self.doing == .Over })
+    await until self.answers == shown.number || self.doing == .Over
     // The one before never comes, as the shell failed.
     if self.answers != shown.number { return nil }
     self.answers += 1
@@ -219,9 +219,7 @@ fn Terminal.pass_on(self) -> Result<Bool, Str> {
     await self.press(bytes(0))?
     var has_ended = false
     while true {
-        await until(fn() {
-            self.doing == .Over || session.is_closed(channel) || session.channels.has_input(channel) && !has_ended
-        })
+        await until self.doing == .Over || session.is_closed(channel) || session.channels.has_input(channel) && !has_ended
         if self.doing == .Over { return Ok(false) }
         if session.is_closed(channel) {
             // `run_commands` may be waiting for what runs.
@@ -250,7 +248,7 @@ fn Terminal.run_commands(self) -> Result<Bool, Str> {
     var has_failed = false
     while true {
         // Keys that it is taking may stop what it was to run.
-        await until(fn() { self.doing != .Waiting && !self.is_busy || session.is_closed(channel) })
+        await until self.doing != .Waiting && !self.is_busy || session.is_closed(channel)
         if self.doing != .Running { return Ok(has_failed) }
         // Nobody else can stop it, and it takes that only once it has started.
         if session.is_closed(channel) { await self.press(bytes([CTRL_C]))? }

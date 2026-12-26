@@ -120,6 +120,11 @@ pub enum Expr {
     /// [`StmtKind::ToElse`] where its condition is false: that goes on with
     /// the second.
     IfAll(Box<At<Expr>>, Box<At<Expr>>),
+    /// `within limit { ... }`, the first of an [`Expr::IfAll`]: how many
+    /// nanoseconds its code has, and how many the `defer`s of that if it is
+    /// stopped, if it says so. It goes on with the second once its time is
+    /// up, from any `await`.
+    Timed(Box<At<Expr>>, Option<Box<At<Expr>>>, Rc<Block>),
     While(Box<At<Expr>>, Rc<Block>),
     /// `while let pattern = value { ... }`: works out the value each time
     /// round, and ends the first time it does not fit the pattern.
@@ -1253,6 +1258,13 @@ pub fn walk_expr<'a>(expr: &'a At<Expr>, into_fns: bool, visit: &mut impl FnMut(
         Expr::Defer(body, cleanup) => {
             walk(body, into_fns, visit);
             walk(cleanup, into_fns, visit);
+        }
+        Expr::Timed(limit, cleanup, body) => {
+            go(limit, visit);
+            if let Some(time) = cleanup {
+                go(time, visit);
+            }
+            walk(body, into_fns, visit);
         }
         Expr::If(cond, then, otherwise) => {
             go(cond, visit);

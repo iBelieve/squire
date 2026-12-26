@@ -89,7 +89,7 @@ fake Link {
     }
 
     fn arrival(seen: U64) -> Result<Nil, Str> {
-        await until(fn() { is_broken || is_noisy || given.len() > 0 || seen != so_far })
+        await until is_broken || is_noisy || given.len() > 0 || seen != so_far
         if is_broken { Err("it is broken") } else { Ok(nil) }
     }
 
