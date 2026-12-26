@@ -195,7 +195,7 @@ fn once<'a>(
         if found.iter().any(|f| f == text) {
             errors.push(Diagnostic::coded(
                 Kind::Type,
-                &DATA_FILE,
+                DATA_FILE,
                 item.pos,
                 format!("{text} is {twice} twice"),
             ));
@@ -228,7 +228,7 @@ fn parse_init(text: &str) -> Result<Vec<Start>, Vec<Diagnostic>> {
         if !is_host(host.str()) {
             errors.push(Diagnostic::coded(
                 Kind::Type,
-                &DATA_FILE,
+                DATA_FILE,
                 host.pos,
                 format!(
                     "{:?} is not a host, like \"example.com\" or \"*.example.com\"",
