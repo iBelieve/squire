@@ -1552,7 +1552,7 @@ fn check_file(desc: &Descriptor) -> Result<Checked, String> {
 /// or every type error, in line order. An error about the world's exports
 /// is on line 1, where the file names the world.
 /// Then, once it has no other errors, every repeat of
-/// [`crate::dupes::LIMIT`] code lines or more.
+/// 5 code lines or more (`lang/parser/dupes.sq`).
 pub fn diagnostics(desc: &Descriptor) -> Vec<Diagnostic> {
     match checked_file(desc, true) {
         Ok(checked) => checked.diagnostics(),
@@ -1590,17 +1590,22 @@ pub fn checked_file(desc: &Descriptor, prove: bool) -> Result<crate::diag::Check
     };
     let todos = || crate::diag::with_todos(Vec::new(), &checker);
     let mut found = match checked {
-        Ok((mut blocks, read)) => {
+        Ok((blocks, read)) => {
             let mistakes = match prove {
                 true => crate::prove::errors(&desc.source, &checker, &blocks, desc.called_by_glue()),
                 false => Vec::new(),
             };
-            let program = blocks.pop().expect("the file's own code");
-            let program = desc.source.own_code(program);
+            let mut called: Vec<String> = desc
+                .called_by_glue()
+                .iter()
+                .map(|name| name.to_string())
+                .collect();
+            called.extend(desc.types.iter().map(|ty| ty.name().into()));
+            let served = desc.exports.iter().filter_map(|f| f.interface.as_deref());
+            called.extend(served.map(type_name));
             let mut checked = crate::diag::Checked {
                 todos: todos(),
-                source: read.text,
-                program,
+                called: Some(called),
                 with_tests: None,
                 mistakes,
                 checker,
@@ -1614,20 +1619,6 @@ pub fn checked_file(desc: &Descriptor, prove: bool) -> Result<crate::diag::Check
                     ..desc.clone()
                 };
                 checked.add_tests(checked_file(&tests, prove)?);
-            } else {
-                let fakes: Vec<_> = read.faked.fakes.iter().map(|f| f.lines.clone()).collect();
-                let mut called = desc.called_by_glue();
-                called.extend(desc.types.iter().map(|ty| ty.name().into()));
-                let served = desc.exports.iter().filter_map(|f| f.interface.as_deref());
-                called.extend(served.map(|interface| type_name(interface).into()));
-                let found = crate::only_tests::found(
-                    &desc.source,
-                    &checked.source,
-                    &checked.program,
-                    &called,
-                    &fakes,
-                );
-                checked.mistakes.extend(found);
             }
             return Ok(checked);
         }
