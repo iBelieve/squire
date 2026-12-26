@@ -2,7 +2,7 @@
 //! build joins to it (`squire-mkimage lang`).
 
 use super::{Encoded, Problem, Purity, Refusal, Sources, World};
-use crate::lexer::SyntaxError;
+use crate::lexer::{Pos, SyntaxError};
 pub use crate::squire::parser::syntax as wire;
 
 super::from_wire!(wire);
@@ -23,8 +23,26 @@ pub fn program(sources: &Sources, world: &[&str], tests: bool) -> Result<Encoded
     let world: Vec<String> = world.iter().map(|name| (*name).into()).collect();
     wire::program(&to_wire(sources), &world, tests)
         .map(encoded)
-        .map_err(|all| all.into_iter().map(problem).collect())
+        .map_err(problems)
 }
+
+pub fn api_of(
+    sources: &Sources,
+    module: Option<&str>,
+    package: Option<&str>,
+) -> Result<wire::Api, Vec<Problem>> {
+    wire::api_of(&to_wire(sources), module, package).map_err(problems)
+}
+
+pub fn fix_for(code: &str, message: &str, at: Pos, text: &str) -> Option<wire::Fix> {
+    let at = wire::Pos {
+        line: at.line,
+        col: at.col,
+    };
+    wire::fix_for(code, message, at, text)
+}
+
+pub use wire::{api_json, api_text, apply, classify, codes, explain};
 
 pub struct Checker(wire::Checker);
 
@@ -47,7 +65,7 @@ impl Checker {
         let world: Vec<String> = world.iter().map(|name| (*name).into()).collect();
         (self.0.read(&to_wire(sources), &world, tests, reader))
             .map(encoded)
-            .map_err(|all| all.into_iter().map(problem).collect())
+            .map_err(problems)
     }
 
     pub fn files(&self, world: Option<&World>, all: bool) -> Result<Encoded, Refusal> {
@@ -78,6 +96,22 @@ impl Checker {
 
     pub fn stays_inside(&self, name: &str) -> bool {
         self.0.stays_inside(name)
+    }
+
+    pub fn repeats(&self, lines: u32) -> Vec<wire::Repeat> {
+        self.0.repeats(lines)
+    }
+
+    pub fn problems(&self, called: Option<&[String]>, repeated: bool) -> Vec<Problem> {
+        problems(self.0.problems(called, repeated))
+    }
+
+    pub fn expanded(&self, values: &[(String, Result<String, String>)]) -> Vec<wire::Expanded> {
+        self.0.expanded(values)
+    }
+
+    pub fn api(&self, module: Option<&str>, package: Option<&str>) -> Result<wire::Api, Vec<Problem>> {
+        self.0.api(module, package).map_err(problems)
     }
 
     pub fn type_of(&self, source: &str) -> Result<String, Problem> {
