@@ -3,7 +3,6 @@
 use @/files/size
 use squire:storage/Zones
 use every squire:storage/Volumes
-use terminal/pad_end
 
 /// `volumes`: a line for each.
 pub fn volumes(args: List<Str>) -> Result<List<Str>, Str> {
@@ -26,7 +25,7 @@ fn volume_line(one: VolumeInfo) -> Str {
         .ReadOnly { why } => "  read-only: {why}",
         .Unreadable { why } => "  unreadable: {why}",
     }
-    "{pad_end("{one.id}:", 8)} {pad_end(one.name, 12)} {size(one.size)}{state}"
+    "{"{one.id}:".pad_end(8)} {one.name.pad_end(12)} {size(one.size)}{state}"
 }
 
 /// The top folder of the volume `id`, or of the zone "user" or "system"; None

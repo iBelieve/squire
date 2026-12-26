@@ -5,11 +5,10 @@
 //! Here one set for each function does, by the names of fields and the types
 //! of lists: a call that sets a `Reader`'s `at` may have set any Reader's.
 
-use super::generic;
 use super::linear::{HashMap, HashSet};
 use crate::ast::{
-    Args, At, BinOp, Block, Callee, Contract, Expr, FnDef, Maker, Node, Stmt, StmtKind, Target, walk,
-    walk_expr, walk_stmt, yields,
+    Args, At, BinOp, Block, Callee, Expr, FnDef, Maker, Node, Stmt, StmtKind, Target, walk, walk_expr,
+    walk_stmt, yields,
 };
 use crate::builtins::{self, Builtin, Does};
 use crate::check::{Body, Checker, EQ, Kind, collection, is_self};
@@ -41,7 +40,8 @@ impl Lists {
     /// Those of the type `ty`, if it is one of these, change: also in length,
     /// if `sized`.
     pub fn note(&mut self, ty: Option<&Ty>, sized: bool) {
-        let ty = ty.unwrap_or(&Ty::Param(0));
+        // A secret of Bytes is the same Bytes.
+        let ty = ty.unwrap_or(&Ty::Param(0)).open();
         if is_counted(ty) || matches!(ty, Ty::Param(_) | Ty::Var(_)) {
             match sized {
                 true => self.sized.insert(ty.clone()),
@@ -69,7 +69,7 @@ impl Lists {
             return Touched::All;
         }
         let within = |ty: &Ty| self.touch(ty) != Touched::No;
-        let inside = match ty {
+        let inside = match ty.open() {
             // Which type it is, nothing here says.
             Ty::Nil => return Touched::All,
             Ty::List(item) => within(item),
@@ -96,13 +96,13 @@ pub fn lends(ty: &Ty) -> bool {
 /// Whether the types may be the same, for some type parameters.
 fn may_be(a: &Ty, b: &Ty) -> bool {
     let all = |a: &[Ty], b: &[Ty]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| may_be(a, b));
-    match (a, b) {
+    match (a.open(), b.open()) {
         (Ty::Param(_) | Ty::Var(_), _) | (_, Ty::Param(_) | Ty::Var(_)) => true,
         (Ty::List(a), Ty::List(b)) => may_be(a, b),
         (Ty::Tuple(a), Ty::Tuple(b)) => all(a, b),
         (Ty::Named(of, a), Ty::Named(as_, b)) => of == as_ && all(a, b),
         (Ty::Fn(..), Ty::Fn(..)) | (Ty::Iter(..), Ty::Iter(..)) => true,
-        _ => a == b,
+        (a, b) => a == b,
     }
 }
 
@@ -207,6 +207,10 @@ fn note_given(expr: &Expr, given: &mut HashSet<*const Expr>) {
                 note_given(&otherwise.node, given);
             }
         }
+        Expr::IfAll(all, otherwise) => {
+            note_given(&all.node, given);
+            note_given(&otherwise.node, given);
+        }
         Expr::Call(callee, args, _) if matches!(callee.node, Expr::Case(_)) => {
             // Nothing after it can fail.
             if let [one] = &args.given[..] {
@@ -229,6 +233,12 @@ pub const COLLECTION_CHANGES: &[&str] = &[
     "Set.remove",
     "Set.clear",
 ];
+
+/// The `drop`s that change nothing the program can see. A Stream's ends its
+/// writer, where it waits, and a Task's its work: what those had drops, as
+/// others do. The ends of a pipe change what is between them, which only the
+/// prelude's code uses.
+const UNSEEN: &[&str] = &["Stream.drop", "Task.drop", "Sender.drop", "PipeReader.drop"];
 
 /// The name that stands for every function that is a value.
 const VALUES: &str = "(values)";
@@ -263,6 +273,9 @@ pub struct Program<'a> {
     runs: HashMap<Rc<str>, usize>,
     /// What code that is not known can change.
     anything: Changes,
+    /// Which rules of each type with any are only about what never changes,
+    /// and so are true of each there is.
+    lasting: HashMap<Rc<str>, Vec<bool>>,
 }
 
 impl<'a> Program<'a> {
@@ -284,6 +297,7 @@ impl<'a> Program<'a> {
             any_time: Changes::default(),
             nothing: Changes::default(),
             unsteady: BTreeSet::new(),
+            lasting: HashMap::default(),
             defined: HashMap::default(),
             runs: HashMap::default(),
             anything: Changes {
@@ -611,7 +625,9 @@ impl<'a> Program<'a> {
                 self.counting.insert(Rc::as_ptr(def));
             }
             // Its code runs as its items are asked for.
-            if yields(&def.body) {
+            let ty = self.checker.globals().get(name).map(|global| &global.scheme.ty);
+            let makes_iter = matches!(ty, Some(Ty::Fn(_, ret, _)) if matches!(**ret, Ty::Iter(..)));
+            if yields(&def.body) || makes_iter {
                 values.calls.insert(name.clone());
             }
             each.insert(name.clone(), does);
@@ -656,9 +672,7 @@ impl<'a> Program<'a> {
             grew = next;
         }
         for (name, changes) in &now {
-            // A Stream's drop ends its writer, where it waits: what that
-            // had drops, as these do.
-            if name.ends_with(".drop") && &**name != "Stream.drop" {
+            if name.ends_with(".drop") && !UNSEEN.contains(&&**name) {
                 self.any_time.add(changes);
             }
         }
@@ -674,12 +688,49 @@ impl<'a> Program<'a> {
                     let does = self.of_code(&self.scan(&rules.body, false));
                     // What proves something of its parameter takes the rules
                     // to be true, that are not known to be yet.
-                    does.reads || does.proves && crate::rules::rules(rules).any(|rule| looks_at(rule, None))
+                    does.reads
+                        || does.proves
+                            && crate::rules::rules(rules).any(|rule| looks_at(&rule.condition, None))
                 })
             })
             .map(|(name, _)| name.clone())
             .collect();
+        for (name, info) in self.checker.types() {
+            let Some(rules) = &info.rules else { continue };
+            // What looks at all of the object as one of them is checked cannot
+            // count on the others.
+            let looks = crate::rules::rules(rules).any(|rule| looks_at(&rule.condition, None));
+            let steady = !looks && !self.unsteady.contains(name);
+            let parts = crate::rules::parts(rules).into_iter();
+            let lasting = parts.map(|(_, part)| steady && self.is_steady(part, false));
+            let lasting = lasting.collect();
+            self.lasting.insert(name.clone(), lasting);
+        }
         self.order(blocks, &each, &made);
+    }
+
+    /// Whether the rule at the place `i` of the type `name` is only about what
+    /// never changes.
+    pub fn lasts(&self, name: &str, i: usize) -> bool {
+        self.lasting.get(name).is_some_and(|rules| rules[i])
+    }
+
+    /// The rules of the type `name`: of those that say something of its field
+    /// `field`, if that is given.
+    pub fn rules_of(&self, name: &str, field: Option<&str>) -> Vec<(Rc<str>, usize)> {
+        let Some((name, info)) = self.checker.types().get_key_value(name) else {
+            return Vec::new();
+        };
+        let rules = info.rules.iter().flat_map(|rules| crate::rules::parts(rules));
+        let about = rules
+            .enumerate()
+            .filter(|(_, (_, part))| field.is_none() || looks_at(part, field));
+        about.map(|(i, _)| (name.clone(), i)).collect()
+    }
+
+    /// Those that can stop being true with nothing to check them.
+    pub fn unsteady_rules(&self) -> impl Iterator<Item = (Rc<str>, usize)> {
+        self.unsteady.iter().flat_map(|name| self.rules_of(name, None))
     }
 
     /// Find where each global gets its value, and which functions can run
@@ -805,7 +856,7 @@ impl<'a> Program<'a> {
     /// Whether a `ty` is dropped when its owner is done with it. A type
     /// parameter may be.
     pub fn is_ended(&self, ty: &Ty) -> bool {
-        generic(ty) || self.checker.affine(ty)
+        ty.is_generic() || self.checker.affine(ty)
     }
 
     /// Whether functions of the type `ty` take something that is.
@@ -817,7 +868,7 @@ impl<'a> Program<'a> {
     /// not counting what it calls: `ty` is its type. If `any`, a value of a
     /// type parameter may be one.
     pub fn ends_in(&self, def: &FnDef, ty: Option<&Ty>, any: bool) -> bool {
-        let ended = |ty: &Ty| self.checker.affine(ty) || any && generic(ty);
+        let ended = |ty: &Ty| self.checker.affine(ty) || any && ty.is_generic();
         let mut ends = matches!(ty, Some(Ty::Fn(params, ..)) if params.iter().any(ended));
         // What it makes only to give it to its caller does not end here.
         let mut given: HashSet<*const Expr> = HashSet::default();
@@ -991,6 +1042,13 @@ impl<'a> Program<'a> {
                 };
                 global.kind == Kind::Var || self.has(&global.scheme.ty, &mut any, &mut seen)
             })
+    }
+
+    /// Whether a `ty` may have a function or an Iter in it, which can read what
+    /// changes.
+    pub fn has_code(&self, ty: &Ty) -> bool {
+        let mut any = |ty: &Ty| matches!(ty, Ty::Fn(..) | Ty::Iter(..));
+        self.has(ty, &mut any, &mut HashSet::default())
     }
 
     /// Whether the field `field` of `base` is one of an object, and can
@@ -1253,7 +1311,7 @@ impl<'a> Program<'a> {
         else {
             return false;
         };
-        crate::rules::rules(rules).any(|rule| looks_at(rule, Some(field)))
+        crate::rules::rules(rules).any(|rule| looks_at(&rule.condition, Some(field)))
     }
 
     fn has_rules(&self, name: &str) -> bool {
@@ -1266,10 +1324,10 @@ impl<'a> Program<'a> {
 
 /// Whether `rule` may say something of the field `field`, or of `self` as a
 /// whole.
-fn looks_at(rule: &Contract, field: Option<&str>) -> bool {
+fn looks_at(condition: &At<Expr>, field: Option<&str>) -> bool {
     // Each `self` that is not in a `self.field` may be all of it.
     let (mut whole, mut ruled) = (0, false);
-    walk_expr(&rule.condition, true, &mut |node, _| match node {
+    walk_expr(condition, true, &mut |node, _| match node {
         Node::Expr(Expr::Field(base, name)) if is_self(base) => {
             whole -= 1;
             ruled |= Some(&**name) == field;
@@ -1282,13 +1340,13 @@ fn looks_at(rule: &Contract, field: Option<&str>) -> bool {
 
 /// Whether it is a list, or Bytes.
 pub fn is_list(ty: &Ty) -> bool {
-    matches!(ty, Ty::List(_) | Ty::Bytes)
+    matches!(ty.open(), Ty::List(_) | Ty::Bytes)
 }
 
 /// Whether it is one of the values that have a length: a list, Bytes, a Map
 /// or a Set.
 pub fn is_counted(ty: &Ty) -> bool {
-    collection(ty).is_some()
+    collection(ty.open()).is_some()
 }
 
 /// Whether a function of type `ty` gives a function or an Iter.

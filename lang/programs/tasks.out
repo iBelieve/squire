@@ -1,0 +1,126 @@
+started false
+a 0
+b 0
+a 1
+a 2
+3 true 1
+42
+p 0
+q 0
+q 1
+2
+1
+x+y
+---
+x 0 mine
+x 1 mine
+end
+after
+drop mine
+drop first
+drop second
+drop x
+drop y
+later
+z 0 mine
+drop mine
+drop first
+drop second
+drop z
+stopped
+true
+drop unused
+got used
+drop used
+---
+first holds
+stop first
+first lets go of 1
+first goes on
+drop first
+second holds
+first is stopped
+second lets go of 2
+second goes on
+stop both
+not this
+drop second
+drop one
+drop two
+drop outer
+both are stopped
+2
+---
+over0 under0 over1 under1 over2 under2
+replaced
+over0 under0 over1 under1 over2 under2 other0 other1 another0 other2 another1
+drop another
+drop over
+drop other
+drop under
+---
+0
+1
+3
+6
+whole wrote all
+drop whole
+6
+0
+1
+enough
+drop half
+---
+error: division by zero
+---
+l1
+l1 temp own
+stop walks
+drop own
+drop temp
+drop l1
+drop l2
+---
+wait with b
+stop makes
+drop b
+drop a
+---
+wait with second
+stop lists
+drop second
+drop first
+---
+some more arm
+stop matches
+drop arm
+drop more
+drop some
+---
+inside 0 around
+drop inside 0
+inside 1 around
+stop iterates
+drop inside 1
+drop iter
+drop around
+---
+---
+goes on to its next await, own
+drop own
+next
+quick
+[10, 20]
+---
+a has the desk
+a leaves it
+e has the desk
+e leaves it
+f has the desk
+f leaves it
+---
+reads old
+replaced
+drop old
+stopped
+drop new

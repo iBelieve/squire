@@ -13,6 +13,7 @@ pub fn one(c: Char) -> Span { Span { low: int(c), high: int(c) } }
 
 pub fn from_to(low: Char, high: Char) -> Span
     requires low <= high
+
 {
     Span { low: int(low), high: int(high) }
 }
@@ -20,6 +21,7 @@ pub fn from_to(low: Char, high: Char) -> Span
 /// The same characters, in order, with as few spans as it takes.
 pub fn tidy(spans: List<Span>) -> List<Span>
     ensures result.len() <= spans.len()
+
 {
     var out: List<Span> = []
     for span in spans.sort_by(fn(s) { s.low }) {
@@ -132,36 +134,3 @@ fn cut(span: Span) -> Option<Int> {
 }
 
 fn encoded(number: Int) -> Bytes { bytes(str(char(number))) }
-
-test "sets are tidy" {
-    let abc = from_to(low: 'a', high: 'c')
-    let de = from_to(low: 'd', high: 'e')
-    assert_eq(tidy([one('x'), de, abc, one('b')]), [from_to(low: 'a', high: 'e'), one('x')])
-    assert_eq(all_but(all_but([abc, one('x')])), [abc, one('x')])
-    assert_eq(all_but([]), [Span { low: 0, high: LAST }])
-    assert_eq(all_but(all_but([])), [])
-    assert_eq(any_case([abc]), [from_to(low: 'A', high: 'C'), abc])
-    assert_eq(any_case([from_to(low: 'Y', high: 'b')]), [from_to(low: 'A', high: 'B'), from_to(low: 'Y', high: 'b'), from_to(low: 'y', high: 'z')])
-}
-
-/// Whether `data` is in one of `sequences`.
-fn holds(sequences: List<List<ByteSpan>>, data: Bytes) -> Bool {
-    sequences.iter().any(fn(spans) {
-        spans.len() == data.len() && data.iter().enumerate().all(fn(b) { spans[b.0].low <= b.1 && b.1 <= spans[b.0].high })
-    })
-}
-
-test "spans in UTF-8 have exactly their characters" {
-    let edges = [0, 0x41, 0x7f, 0x80, 0x7ff, 0x800, 0xfff, 0x1000, 0x20ac, 0xd7ff, 0xe000, 0xffff, 0x1_0000, 0x1_f600, 0x4_0000, LAST]
-    for low in edges {
-        for high in edges {
-            if low <= high {
-                let sequences = in_utf8(Span { low, high })
-                for n in edges {
-                    assert(holds(sequences, encoded(n)) == (low <= n && n <= high), "{n} in {low} to {high}")
-                }
-            }
-        }
-    }
-    assert_eq(in_utf8(Span { low: 0xd800, high: 0xdfff }), [])
-}

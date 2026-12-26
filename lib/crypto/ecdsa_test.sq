@@ -1,0 +1,48 @@
+// Tests of ecdsa.sq, with a key and a signature that OpenSSL made.
+// crates/crypto-tests has the examples of Wycheproof, and P-384.
+
+const PUBLIC = unhex(
+    "04d2276f41e9f697d9a8e7de8b37bbf4237074528388363c9e76293a0a56657827b789f03aa9ac28abc740798e9bbd6c5d00" +
+    "7748d5c984d497972c547428bf6c79",
+)
+const SIGNATURE = unhex(
+    "304502210095336ec76a7d2618b403fbc737b2f2bdf70e52e84826c550a96129d9d86d079d02207928fb26d1db0e5b63dc94" +
+    "f930bf13022b1ddd7bd315d70517e855d07928f3d9",
+)
+
+test "a signature, and what is none" {
+    let is_signed = fn(message: Str, signature: Bytes) {
+        ecdsa_verify(.P256, .Sha256, public: PUBLIC, message: bytes(message), signature)
+    }
+    assert(is_signed("a message", SIGNATURE), "it is right")
+    assert(!is_signed("another message", SIGNATURE), "it is of another message")
+    assert(!is_signed("a message", bytes(0)), "there is none")
+}
+
+test "another key" {
+    assert(!ecdsa_verify(.P256, .Sha256, public: PUBLIC[1..PUBLIC.len()], message: bytes("a message"), signature: SIGNATURE), "too short a key")
+    assert(!ecdsa_verify(.P384, .Sha256, public: PUBLIC, message: bytes("a message"), signature: SIGNATURE), "another curve")
+}
+
+test "the numbers of a signature" {
+    let is_read = fn(text: Str) { numbers_in(unhex(text), P256_COUNT) is Some(_) }
+    let count = "00ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+    assert(is_read("3006020101020101"), "both are 1")
+    assert(is_read("30070201010202" + "00ff"), "255")
+    for (bad, why) in [
+        ("", "nothing"),
+        ("30030201", "cut"),
+        ("3003020101", "only one"),
+        ("300602010102010100", "more after it"),
+        ("3009020101020101020101", "three"),
+        ("3006020100020101", "r is 0"),
+        ("3006020101020100", "s is 0"),
+        ("3006020101020181", "it is negative"),
+        ("300702010102020001", "a byte too many"),
+        ("3026020101" + "0221" + count, "as many as there are points"),
+        ("3027020101" + "0222" + "01" + count, "longer than that"),
+        ("3006020101030101", "another kind"),
+    ] {
+        assert(!is_read(bad), why)
+    }
+}

@@ -4,7 +4,7 @@
 //! ([`component`]).
 
 use crate::abi::{AbiType, TypeDef, note_case_fields};
-use crate::ast::{AVAILABLE, StmtKind, TypeBody, WHY_MISSING};
+use crate::ast::{AVAILABLE, Block, StmtKind, TypeBody, TypeExpr, WHY_MISSING};
 use crate::compile::Profile;
 use crate::module::{
     CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, LINK, Notes, StreamNames, Use,
@@ -132,6 +132,12 @@ pub fn suite(source: &Source, wit_dir: &Path) -> Result<crate::testing::Suite, S
 pub fn proofs(source: &Source, wit_dir: &Path) -> Result<crate::prove::Proofs, String> {
     let desc = descriptor(source, wit_dir)?.map_err(|e| source.locate(e))?;
     crate::testing::world_proofs(&desc)
+}
+
+/// What comptime made of a component's file (`squire expand`).
+pub fn expanded(source: &Source, wit_dir: &Path) -> Result<Vec<crate::front::wire::Expanded>, String> {
+    let desc = descriptor(source, wit_dir)?.map_err(|e| source.locate(e))?;
+    crate::testing::world_expanded(&desc)
 }
 
 /// Every error in a component's file `source` (one with a `world`, `use`
@@ -298,6 +304,9 @@ fn built_in(resolve: &mut Resolve, path: &str, wit: &str) -> Result<String, Stri
 /// ([`squire_optional`]).
 const OPTIONAL: &str = "@optional";
 
+/// The clock's timer, which the time limits of a file that uses it wait with.
+const TIMER: &str = "squire:clock/timer";
+
 /// Whether the import `item` says that its component can do without it.
 fn is_optional(item: &WorldItem) -> bool {
     let WorldItem::Interface { docs, .. } = item else {
@@ -362,8 +371,24 @@ fn needs_id(resolve: &Resolve, iface: InterfaceId) -> Option<&str> {
 enum Base {
     /// [`APP_WORLD`]: the file is an app.
     App,
-    /// A package file: the console, if it prints, and these exports.
-    Package { console: bool, exports: Vec<String> },
+    /// A package file: these exports, and the console, if it prints. If it
+    /// `runs`, it is an app too.
+    Package {
+        console: bool,
+        runs: bool,
+        exports: Vec<String>,
+    },
+}
+
+/// Whether a package file is an app too: it has a `fn run(args: List<Str>)`
+/// of its own, which init calls to configure a service.
+fn runs(program: &Block) -> bool {
+    let words = TypeExpr::Named("List".into(), vec![TypeExpr::Named("Str".into(), vec![])]);
+    program.stmts.iter().any(|stmt| {
+        matches!(&stmt.kind, StmtKind::Fn(def)
+            if def.name.as_deref() == Some("run")
+                && matches!(&def.params[..], [args] if args.ty.as_ref() == Some(&words)))
+    })
 }
 
 /// Make the world of a file with `use` lines in `resolve`: `base` and
@@ -397,7 +422,9 @@ fn file_world(
     let console = package(resolve, APP_WORLD.0, None)?;
     let mut text = "package squire-build:uses;\n\nworld file {\n".to_string();
     match &base {
-        Base::App => text.push_str(&format!("  include {};\n", path(resolve, console, APP_WORLD.1))),
+        Base::App | Base::Package { runs: true, .. } => {
+            text.push_str(&format!("  include {};\n", path(resolve, console, APP_WORLD.1)));
+        }
         Base::Package { console: true, .. } => {
             text.push_str(&format!("  import {};\n", path(resolve, console, "console")));
         }
@@ -791,6 +818,7 @@ fn package_file_in(
             uses,
             Base::Package {
                 console,
+                runs: runs(&program),
                 exports: exported,
             },
         )?;
@@ -895,19 +923,22 @@ pub fn load_wits_for(paths: &[&Path], skip: Option<&str>) -> Result<(Resolve, Ve
 /// needs), and for a call of an interface the file does not use, saying
 /// which line to add.
 fn unused(source: &Source, resolve: &Resolve, desc: &Descriptor) -> Result<(), String> {
+    let limits = source.has_limits()?;
     source
         .calls()?
         .iter()
-        .try_for_each(|file| unused_in(file, resolve, desc))
+        .try_for_each(|file| unused_in(file, resolve, desc, limits))
 }
 
-fn unused_in(file: &Asks, resolve: &Resolve, desc: &Descriptor) -> Result<(), String> {
+fn unused_in(file: &Asks, resolve: &Resolve, desc: &Descriptor, has_limits: bool) -> Result<(), String> {
     // What only a test calls, the component does not need.
     let called = |ty: &str| file.mentions.iter().any(|m| !m.tested && *m.of == *ty);
     for one in &file.uses {
         for (name, alias) in &one.interfaces {
             let ty = alias.clone().unwrap_or_else(|| type_name(name));
-            if !called(&ty) {
+            // Time limits wait with the clock's timer, by whatever name.
+            let limits = has_limits && one.path(name) == "squire:clock/Timer";
+            if !called(&ty) && !limits {
                 return Err(format!(
                     "line {}: the file uses {} but never calls it ({ty}.name(...)): take the use line out, so the file asks only for what it needs",
                     one.line,
@@ -925,7 +956,14 @@ fn unused_in(file: &Asks, resolve: &Resolve, desc: &Descriptor) -> Result<(), St
         .chain(desc.types.iter().map(|t| t.name().to_string()))
         .chain(file.taken.iter().map(|(_, name)| name.clone()))
         .collect();
-    for Mention { of: ty, line, .. } in &file.mentions {
+    for Mention {
+        of: ty, line, name, ..
+    } in &file.mentions
+    {
+        // The checker says when a limit lacks its timer.
+        if **name == *crate::package::LIMITS {
+            continue;
+        }
         if imported.iter().any(|i| **i == **ty) || file.defined.iter().any(|d| d.is_type && d.name == *ty) {
             continue;
         }
@@ -1241,6 +1279,9 @@ fn describe_types(
                 continue;
             }
             let interface = interface.as_deref().map(value_name).transpose()?;
+            if imports && !is_optional(item) && !of_every && module.split('@').next() == Some(TIMER) {
+                desc.timer.clone_from(&interface);
+            }
             if imports
                 && is_optional(item)
                 && let Some(name) = &interface

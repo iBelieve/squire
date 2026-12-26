@@ -1,0 +1,69 @@
+// Tests of ints.sq.
+use @/gen_test/small_gen
+
+test "numbers as they are held" {
+    assert_eq((Width.S8.min().held(), Width.U64.max().held(), Width.S64.min().held(), Width.U8.max().held()), (-128, -1, MIN, 255))
+    assert_eq([1, 4096, MIN, 0, 6].iter().map(power_of_two).to_list(), [Some(0), Some(12), Some(63), None, None])
+    assert_eq([exact(true, a: MAX, k: 1), exact(true, a: 1, k: -2), exact(false, a: MIN, k: 1), exact(false, a: 1, k: -2)], [None, Some(-1), None, Some(3)])
+}
+
+test "what is known is not checked" {
+    assert_eq(code_of([.I64(3), .I64(4)], fn(gen) { assert(gen.inline_int(.Add, Some(4)), "short") }), [.I64(7)])
+    assert_eq(code_of([.LocalGet(0), .I64(0)], fn(gen) { assert(gen.inline_int(.Sub, Some(0)), "short") }), [.LocalGet(0)])
+    assert_eq(code_of([], fn(gen) { assert(gen.inline_int(.Rem, Some(4)), "short") }), [I64_REM_S])
+    assert_eq(code_of([], fn(gen) { assert(gen.inline_int(.Div, Some(4)), "short") }), [I64_DIV_S])
+    assert_eq(code_of([], fn(gen) { assert(!gen.inline_int(.Div, None), "a call") }), [])
+    assert_eq(code_of([.I64(3)], fn(gen) { gen.integers(.ShiftLeft, width: .U8, by: .S64).expect("known") }), [.I64(3), I64_SHL, .I64(255), I64_AND])
+    assert_eq(code_of([.I64(3)], fn(gen) { gen.integers(.ShiftRight, width: .S32, by: .S64).expect("known") }).len(), 4)
+    assert_eq(code_of([], fn(gen) { gen.inline_sized(.Rem, .U16, Some(8)) }), [.LocalSet(2), .LocalSet(1), .LocalGet(1), .I64(7), I64_AND])
+    assert_eq(code_of([.I64(200)], fn(gen) { gen.convert(from: .S64, to: .U8, who: "u8").expect("fits") }), [.I64(200)])
+    assert_eq(code_of([], fn(gen) { gen.convert(from: .U8, to: .S16, who: "s16").expect("fits") }), [])
+}
+
+test "what does not fit fails" {
+    for op in [Sign.Add, .Sub, .Mul, .Div, .Rem] {
+        for width in [Width.U8, .S8, .U64] {
+            let code = code_of([], fn(gen) { gen.inline_sized(op, width, None) })
+            // A remainder always fits, as does a quotient of what has no sign.
+            let fits = op is .Rem || op is .Div && !width.signed()
+            assert_eq(code.contains(UNREACHABLE), !fits || op is .Div | .Rem)
+        }
+    }
+    let known = code_of([.LocalGet(0), .I64(3)], fn(gen) { let _ = gen.inline_int(.Add, Some(3)) })
+    assert_eq((known.contains(I64_LT_S), known.contains(I64_XOR)), (true, false))
+    assert(code_of([.LocalGet(0), .I64(3)], fn(gen) { let _ = gen.inline_int(.Mul, Some(3)) }).contains(I64_GT_U), "in range")
+    assert_eq(code_of([], fn(gen) { let _ = gen.inline_int(.Sub, None) }).len(), 20)
+    let to_s8 = code_of([], fn(gen) { gen.convert(from: .U64, to: .S8, who: "s8").expect("checked") })
+    assert(to_s8.contains(.I64(127)), "its greatest number")
+    assert(code_of([], fn(gen) { gen.convert(from: .S64, to: .U64, who: "u64").expect("checked") }).contains(I64_LT_S), "no negative one")
+}
+
+test "operators on integers" {
+    let ops = [Sign.Equal, .NotEqual, .Less, .LessOrEqual, .Greater, .GreaterOrEqual, .BitAnd, .BitOr, .BitXor]
+    let of = fn(width: Width) { ops.iter().map(fn(op) { code_of([], fn(gen) { gen.integers(op, width, by: width).expect("simple") }) }).to_list() }
+    let bits = [I64_AND, I64_OR, I64_XOR]
+    assert_eq(of(.S8).iter().map(fn(code) { code[0] }).to_list(), [I64_EQ, I64_NE, I64_LT_S, I64_LE_S, I64_GT_S, I64_GE_S] + bits)
+    assert_eq(of(.U64).iter().map(fn(code) { code[0] }).to_list(), [I64_EQ, I64_NE, I64_LT_U, I64_LE_U, I64_GT_U, I64_GE_U] + bits)
+    let gen = small_gen()
+    assert_eq(gen.integers(.Same, width: .S64, by: .S64), Err("=== is for objects, not integers"))
+    for width in [Width.S64, .S8, .U32] {
+        gen.integers(.Add, width, by: width)?
+        gen.integers(.ShiftLeft, width, by: .U8)?
+        gen.absolute(width)?
+        gen.wrapping(.Mul, width)
+        gen.flip_bits(width)
+        gen.hex(width)
+    }
+    gen.negate(.S64)?
+    gen.negate(.S16)?
+    gen.bits_32(.BitOr, .U32)
+    assert_eq(gen.c.helpers.keys().to_list().len(), 10)
+}
+
+/// What `make` adds to code that starts with `ops`.
+fn code_of(ops: List<Op>, make: sync fn(Gen)) -> List<Op> {
+    let gen = small_gen()
+    gen.emit_all(ops)
+    make(gen)
+    list(gen.code)
+}

@@ -10,7 +10,7 @@
 
 use super::{Encoded, Problem, Purity, Refusal, Sources, World};
 use crate::compile::Profile;
-use crate::lexer::SyntaxError;
+use crate::lexer::{Pos, SyntaxError};
 use crate::package::Source;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -29,7 +29,7 @@ wasmtime::component::bindgen!({
     path: ["../wit/gen/squire-parser.wit"],
 });
 
-use exports::squire::parser::syntax as wire;
+pub use exports::squire::parser::syntax as wire;
 
 super::from_wire!(wire);
 
@@ -37,109 +37,133 @@ super::from_wire!(wire);
 const SEED: &[u8] = include_bytes!("../../parser/seed.wasm");
 /// What the seed was made from (`tools/seed.sh`).
 const MADE_FROM: &str = include_str!("../../parser/seed.txt");
-/// The files of `lang/parser`, by name.
+/// The files of `lang/parser`, by name, without its tests.
 const FILES: &[(&str, &str)] = &[
+    ("abi.sq", include_str!("../../parser/abi.sq")),
+    ("api.sq", include_str!("../../parser/api.sq")),
     ("args.sq", include_str!("../../parser/args.sq")),
+    ("as_code.sq", include_str!("../../parser/as_code.sq")),
     ("auto_traits.sq", include_str!("../../parser/auto_traits.sq")),
+    ("blocks.sq", include_str!("../../parser/blocks.sq")),
+    ("boxes.sq", include_str!("../../parser/boxes.sq")),
+    ("builder.sq", include_str!("../../parser/builder.sq")),
+    ("builtin_code.sq", include_str!("../../parser/builtin_code.sq")),
     ("builtins.sq", include_str!("../../parser/builtins.sq")),
+    ("calling.sq", include_str!("../../parser/calling.sq")),
     ("calls.sq", include_str!("../../parser/calls.sq")),
-    ("calls_tests.sq", include_str!("../../parser/calls_tests.sq")),
     ("changes.sq", include_str!("../../parser/changes.sq")),
     ("checker.sq", include_str!("../../parser/checker.sq")),
     ("checking.sq", include_str!("../../parser/checking.sq")),
-    (
-        "checking_tests.sq",
-        include_str!("../../parser/checking_tests.sq"),
-    ),
-    ("checks.sq", include_str!("../../parser/checks.sq")),
     ("claims.sq", include_str!("../../parser/claims.sq")),
+    ("codes.sq", include_str!("../../parser/codes.sq")),
+    ("comparing.sq", include_str!("../../parser/comparing.sq")),
+    ("compiler.sq", include_str!("../../parser/compiler.sq")),
+    ("compiling.sq", include_str!("../../parser/compiling.sq")),
     ("comptime.sq", include_str!("../../parser/comptime.sq")),
-    (
-        "comptime_tests.sq",
-        include_str!("../../parser/comptime_tests.sq"),
-    ),
+    ("concrete.sq", include_str!("../../parser/concrete.sq")),
     (
         "const_patterns.sq",
         include_str!("../../parser/const_patterns.sq"),
     ),
+    ("constants.sq", include_str!("../../parser/constants.sq")),
     ("consts.sq", include_str!("../../parser/consts.sq")),
     ("covers.sq", include_str!("../../parser/covers.sq")),
-    ("data_files.sq", include_str!("../../parser/data_files.sq")),
-    ("define.sq", include_str!("../../parser/define.sq")),
-    ("define_tests.sq", include_str!("../../parser/define_tests.sq")),
-    ("does.sq", include_str!("../../parser/does.sq")),
-    ("effects.sq", include_str!("../../parser/effects.sq")),
+    ("crossing.sq", include_str!("../../parser/crossing.sq")),
     (
-        "expressions_tests.sq",
-        include_str!("../../parser/expressions_tests.sq"),
+        "crossing_streams.sq",
+        include_str!("../../parser/crossing_streams.sq"),
     ),
+    ("data_files.sq", include_str!("../../parser/data_files.sq")),
+    ("defers.sq", include_str!("../../parser/defers.sq")),
+    ("define.sq", include_str!("../../parser/define.sq")),
+    ("defs.sq", include_str!("../../parser/defs.sq")),
+    ("does.sq", include_str!("../../parser/does.sq")),
+    ("dropping.sq", include_str!("../../parser/dropping.sq")),
+    ("dupes.sq", include_str!("../../parser/dupes.sq")),
+    ("effects.sq", include_str!("../../parser/effects.sq")),
+    ("expand.sq", include_str!("../../parser/expand.sq")),
     ("exprs.sq", include_str!("../../parser/exprs.sq")),
     ("fakes.sq", include_str!("../../parser/fakes.sq")),
+    ("fix.sq", include_str!("../../parser/fix.sq")),
     ("fixed.sq", include_str!("../../parser/fixed.sq")),
     ("flow.sq", include_str!("../../parser/flow.sq")),
-    ("flow_tests.sq", include_str!("../../parser/flow_tests.sq")),
+    ("frames.sq", include_str!("../../parser/frames.sq")),
     ("functions.sq", include_str!("../../parser/functions.sq")),
-    (
-        "functions_tests.sq",
-        include_str!("../../parser/functions_tests.sq"),
-    ),
+    ("gen.sq", include_str!("../../parser/gen.sq")),
     ("generic.sq", include_str!("../../parser/generic.sq")),
+    ("handles.sq", include_str!("../../parser/handles.sq")),
     ("header.sq", include_str!("../../parser/header.sq")),
     ("impls.sq", include_str!("../../parser/impls.sq")),
-    ("inputs_tests.sq", include_str!("../../parser/inputs_tests.sq")),
+    ("in_place.sq", include_str!("../../parser/in_place.sq")),
+    ("ints.sq", include_str!("../../parser/ints.sq")),
+    ("items.sq", include_str!("../../parser/items.sq")),
+    ("iters.sq", include_str!("../../parser/iters.sq")),
+    ("joining.sq", include_str!("../../parser/joining.sq")),
     ("known.sq", include_str!("../../parser/known.sq")),
     ("layout.sq", include_str!("../../parser/layout.sq")),
     ("lending.sq", include_str!("../../parser/lending.sq")),
-    ("lending_tests.sq", include_str!("../../parser/lending_tests.sq")),
     ("lexer.sq", include_str!("../../parser/lexer.sq")),
+    ("lifting.sq", include_str!("../../parser/lifting.sq")),
+    ("lists.sq", include_str!("../../parser/lists.sq")),
     ("lists_handed.sq", include_str!("../../parser/lists_handed.sq")),
     ("literals.sq", include_str!("../../parser/literals.sq")),
+    ("loans.sq", include_str!("../../parser/loans.sq")),
     ("lookup.sq", include_str!("../../parser/lookup.sq")),
+    ("loops.sq", include_str!("../../parser/loops.sq")),
+    ("lowering.sq", include_str!("../../parser/lowering.sq")),
     ("main.sq", include_str!("../../parser/main.sq")),
+    ("matching.sq", include_str!("../../parser/matching.sq")),
+    ("module.sq", include_str!("../../parser/module.sq")),
     ("names.sq", include_str!("../../parser/names.sq")),
     ("notes.sq", include_str!("../../parser/notes.sq")),
     ("numbers.sq", include_str!("../../parser/numbers.sq")),
+    ("only_tests.sq", include_str!("../../parser/only_tests.sq")),
+    ("ops.sq", include_str!("../../parser/ops.sq")),
     ("own.sq", include_str!("../../parser/own.sq")),
-    (
-        "ownership_tests.sq",
-        include_str!("../../parser/ownership_tests.sq"),
-    ),
+    ("own_code.sq", include_str!("../../parser/own_code.sq")),
     ("package.sq", include_str!("../../parser/package.sq")),
     ("package.sqd", include_str!("../../parser/package.sqd")),
-    ("package_tests.sq", include_str!("../../parser/package_tests.sq")),
     ("parser.sq", include_str!("../../parser/parser.sq")),
     ("patterns.sq", include_str!("../../parser/patterns.sq")),
     ("places.sq", include_str!("../../parser/places.sq")),
+    ("printing.sq", include_str!("../../parser/printing.sq")),
     ("program.sq", include_str!("../../parser/program.sq")),
+    ("program_code.sq", include_str!("../../parser/program_code.sq")),
     ("promises.sq", include_str!("../../parser/promises.sq")),
     ("purity.sq", include_str!("../../parser/purity.sq")),
-    ("purity_tests.sq", include_str!("../../parser/purity_tests.sq")),
     ("records.sq", include_str!("../../parser/records.sq")),
     ("refined.sq", include_str!("../../parser/refined.sq")),
     ("rules.sq", include_str!("../../parser/rules.sq")),
-    ("rules_tests.sq", include_str!("../../parser/rules_tests.sq")),
     ("scope.sq", include_str!("../../parser/scope.sq")),
-    (
-        "statements_tests.sq",
-        include_str!("../../parser/statements_tests.sq"),
-    ),
+    ("secret_code.sq", include_str!("../../parser/secret_code.sq")),
+    ("secrets.sq", include_str!("../../parser/secrets.sq")),
+    ("shapes.sq", include_str!("../../parser/shapes.sq")),
+    ("sharing.sq", include_str!("../../parser/sharing.sq")),
+    ("sites.sq", include_str!("../../parser/sites.sq")),
+    ("split.sq", include_str!("../../parser/split.sq")),
+    ("start.sq", include_str!("../../parser/start.sq")),
+    ("started.sq", include_str!("../../parser/started.sq")),
+    ("steps.sq", include_str!("../../parser/steps.sq")),
     ("stmts.sq", include_str!("../../parser/stmts.sq")),
-    ("tests.sq", include_str!("../../parser/tests.sq")),
+    ("streams.sq", include_str!("../../parser/streams.sq")),
+    ("structs.sq", include_str!("../../parser/structs.sq")),
+    ("tasks.sq", include_str!("../../parser/tasks.sq")),
     ("things.sq", include_str!("../../parser/things.sq")),
     ("tree.sq", include_str!("../../parser/tree.sq")),
     ("types.sq", include_str!("../../parser/types.sq")),
-    ("types_tests.sq", include_str!("../../parser/types_tests.sq")),
     ("unknowns.sq", include_str!("../../parser/unknowns.sq")),
+    ("values.sq", include_str!("../../parser/values.sq")),
     ("vars_given.sq", include_str!("../../parser/vars_given.sq")),
     ("walk.sq", include_str!("../../parser/walk.sq")),
     ("wire.sq", include_str!("../../parser/wire.sq")),
     ("wire_checked.sq", include_str!("../../parser/wire_checked.sq")),
+    ("world_code.sq", include_str!("../../parser/world_code.sq")),
     ("written.sq", include_str!("../../parser/written.sq")),
 ];
 /// How large the heap of the parser and the checker starts, in bytes. One that starts small is
 /// collected many times as it grows, which took a fifth of the time to check a package. Memory
 /// that is never used costs nothing: half of it is in use at a time, and most programs need less.
-const HEAP: u64 = 384 << 20;
+const HEAP: u64 = 768 << 20;
 /// The world every package's own is made from.
 const CONSOLE: &str = include_str!("../../../wit/console.wit");
 
@@ -332,6 +356,9 @@ fn fingerprint() -> String {
 
 fn start(parser: &Component) -> Running {
     let mut store = Store::new(engine(), ());
+    // What it gives for a long source takes more than Wasmtime lets a component
+    // that nobody trusts give.
+    store.set_hostcall_fuel(usize::MAX);
     let front = Front::instantiate(&mut store, parser, &Linker::new(engine())).expect(
         "the parser has the interface wit/gen/squire-parser.wit (if that changed, run tools/seed.sh)",
     );
@@ -399,7 +426,7 @@ impl Checker {
         let world: Vec<String> = world.iter().map(|name| (*name).into()).collect();
         self.run(|checker, store, this| checker.call_read(store, this, &sources, &world, tests, reader))
             .map(encoded)
-            .map_err(|all| all.into_iter().map(problem).collect())
+            .map_err(problems)
     }
 
     pub fn files(&self, world: Option<&World>, all: bool) -> Result<Encoded, Refusal> {
@@ -424,12 +451,33 @@ impl Checker {
         self.run(|checker, store, this| checker.call_undo(store, this));
     }
 
+    pub fn module(&self, given: &wire::Given) -> Result<Vec<u8>, String> {
+        self.run(|checker, store, this| checker.call_module(store, this, given))
+    }
+
     pub fn purity(&self, name: &str) -> Purity {
         purity(self.run(|checker, store, this| checker.call_is_pure(store, this, name)))
     }
 
     pub fn stays_inside(&self, name: &str) -> bool {
         self.run(|checker, store, this| checker.call_stays_inside(store, this, name))
+    }
+
+    pub fn repeats(&self, lines: u32) -> Vec<wire::Repeat> {
+        self.run(|checker, store, this| checker.call_repeats(store, this, lines))
+    }
+
+    pub fn problems(&self, called: Option<&[String]>, repeated: bool) -> Vec<Problem> {
+        problems(self.run(|checker, store, this| checker.call_problems(store, this, called, repeated)))
+    }
+
+    pub fn expanded(&self, values: &[(String, Result<String, String>)]) -> Vec<wire::Expanded> {
+        self.run(|checker, store, this| checker.call_expanded(store, this, values))
+    }
+
+    pub fn api(&self, module: Option<&str>, package: Option<&str>) -> Result<wire::Api, Vec<Problem>> {
+        self.run(|checker, store, this| checker.call_api(store, this, module, package))
+            .map_err(problems)
     }
 
     pub fn type_of(&self, source: &str) -> Result<String, Problem> {
@@ -465,7 +513,48 @@ pub fn program(sources: &Sources, world: &[&str], tests: bool) -> Result<Encoded
     let world: Vec<String> = world.iter().map(|name| (*name).into()).collect();
     run(|syntax, store| syntax.call_program(store, &sources, &world, tests))
         .map(encoded)
-        .map_err(|all| all.into_iter().map(problem).collect())
+        .map_err(problems)
+}
+
+pub fn api_of(
+    sources: &Sources,
+    module: Option<&str>,
+    package: Option<&str>,
+) -> Result<wire::Api, Vec<Problem>> {
+    let sources = to_wire(sources);
+    run(|syntax, store| syntax.call_api_of(store, &sources, module, package)).map_err(problems)
+}
+
+pub fn api_text(api: &wire::Api) -> String {
+    run(|syntax, store| syntax.call_api_text(store, api))
+}
+
+pub fn api_json(api: &wire::Api, name: &str, errors: i64) -> String {
+    run(|syntax, store| syntax.call_api_json(store, api, name, errors))
+}
+
+pub fn fix_for(code: &str, message: &str, at: Pos, text: &str) -> Option<wire::Fix> {
+    let at = wire::Pos {
+        line: at.line,
+        col: at.col,
+    };
+    run(|syntax, store| syntax.call_fix_for(store, code, message, at, text))
+}
+
+pub fn apply(text: &str, fixes: &[wire::Fix]) -> (String, Vec<i64>) {
+    run(|syntax, store| syntax.call_apply(store, text, fixes))
+}
+
+pub fn classify(message: &str) -> String {
+    run(|syntax, store| syntax.call_classify(store, message))
+}
+
+pub fn codes() -> Vec<(String, String)> {
+    run(|syntax, store| syntax.call_codes(store))
+}
+
+pub fn explain(code: &str) -> Option<String> {
+    run(|syntax, store| syntax.call_explain(store, code))
 }
 
 #[cfg(test)]
@@ -480,13 +569,38 @@ mod tests {
         assert!(component().expect("it compiles") == rebuilt().expect("it compiles"));
     }
 
+    /// Code too long for its heap is an error, not a crash.
+    #[test]
+    fn too_much_source_text_is_an_error() {
+        use crate::front::{LONGEST, SourceFile, Sources, lex, outline, parse};
+        let long = "1\n".repeat(LONGEST / 2);
+        let message = "a program's source text can be at most 4 MiB";
+        assert!(lex(&long[..LONGEST / 8], 1).is_ok());
+        let refused = parse(&(long.clone() + "1"), 1).expect_err("it is too long");
+        assert_eq!((refused.line, refused.message.as_str()), (1, message));
+        let file = |line, text| SourceFile {
+            path: "a.sq",
+            package: 0,
+            module: "",
+            line,
+            text,
+        };
+        let sources = Sources {
+            files: vec![file(1, "1"), file(2, &long)],
+            packages: Vec::new(),
+            library: false,
+        };
+        let refused = outline(&sources).expect_err("they are too long");
+        assert_eq!((refused.pos.line, refused.message.as_str()), (2, message));
+    }
+
     #[test]
     fn no_file_is_left_out() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/parser");
         let mut found: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .filter(|name| !name.starts_with("seed."))
+            .filter(|name| !name.starts_with("seed.") && !name.ends_with("_test.sq"))
             .collect();
         found.sort();
         let known: Vec<&str> = FILES.iter().map(|(name, _)| *name).collect();

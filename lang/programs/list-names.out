@@ -131,3 +131,5 @@ error: assert: lists can hold at most 268435456 items
 error: assert: lists can hold at most 268435456 items
 ---
 1048576
+---
+907

@@ -1,0 +1,242 @@
+// An open file. The store saves a file whole, as a new version. What a
+// client writes is kept here until it closes the file, or, once that is more
+// than `MAX_KEPT`, passed on to the store as it comes. The store keeps none
+// of it unless the client closes the file: if the connection ends before, the
+// file stays as it was.
+//
+// So clients can go back and forth in small files, but have to write large
+// ones in order, as `scp` and `sftp` do.
+use @/messages/{Failure, Flags, failed}
+use @/path/Path
+use @/room/Hold
+use @/upload/Upload
+
+/// The most bytes of an open file to keep.
+pub const MAX_KEPT = 1024 * 1024
+
+pub fn no_part<T>() -> Result<T, Failure> {
+    failed("too big: over 1 MiB, only a whole file can be written, in order")
+}
+
+pub resource OpenFile {
+    /// Where to save it: it moves with the file, and is None once that is
+    /// removed.
+    var path: Option<Path>,
+    /// Its contents, after the first `passed_on` bytes.
+    var data: Bytes,
+    var passed_on: Int,
+    /// Where those went.
+    var upload: Option<Upload>,
+    /// The room for `data` and for what waits for the store.
+    hold: Hold,
+    writes: Bool,
+    /// Whether all that is written goes to its end.
+    appends: Bool,
+    /// The size of what was there, if that was too large to keep. The new
+    /// contents have to take the place of all of it.
+    var old_size: Int,
+    /// When what was there last changed.
+    modified: Option<Int>,
+    /// Whether it has to be saved.
+    var is_changed: Bool,
+    /// Whether some of what was written is missing: then the file stays as it
+    /// was.
+    var is_broken: Bool,
+}
+
+/// The file at `path`, opened with `flags`, with `data` in it, which `hold`
+/// has room for. If it `is_new`, all of that is still to be saved.
+pub fn OpenFile.new(path: Path, flags: Flags, own data: Bytes, own hold: Hold, old_size: Int, modified: Option<Int>, is_new: Bool) -> OpenFile {
+    OpenFile {
+        path: Some(path),
+        data: data,
+        passed_on: 0,
+        upload: None,
+        hold: hold,
+        writes: flags.writes,
+        appends: flags.appends,
+        old_size: old_size,
+        modified: modified,
+        is_changed: is_new,
+        is_broken: false,
+    }
+}
+
+/// Where what is known of its contents ends.
+fn OpenFile.end(self) -> Int {
+    self.passed_on + self.data.len()
+}
+
+pub fn OpenFile.size(self) -> Int {
+    max(self.end(), self.old_size)
+}
+
+/// When it last changed: nobody knows before it is saved.
+pub fn OpenFile.last_changed(self) -> Option<Int> {
+    if self.is_changed { None } else { self.modified }
+}
+
+/// Whether some of what was there, and was not kept, is still in it.
+fn OpenFile.has_old_rest(self) -> Bool {
+    self.old_size > self.end()
+}
+
+/// Whether `data` is all of it.
+pub fn OpenFile.is_all_here(self) -> Bool {
+    self.passed_on == 0 && !self.has_old_rest()
+}
+
+/// Whether some of it went to the store, which has been told where to save
+/// it.
+pub fn OpenFile.is_under_way(self) -> Bool {
+    !(self.upload is None)
+}
+
+/// Whether it has changes to save at `path`.
+pub fn OpenFile.is_unsaved_at(self, path: Path) -> Bool {
+    match self.path {
+        Some(there) => self.is_changed && there.names == path.names,
+        None => false,
+    }
+}
+
+/// Where byte `offset` of the file is in `data`, or would be.
+fn OpenFile.place(self, offset: Int) -> Result<Int, Failure> {
+    if offset < self.passed_on { failed("a large file can only be written in order") } else { Ok(offset - self.passed_on) }
+}
+
+/// The `length` bytes from `offset` on, or fewer at the end.
+pub fn OpenFile.read(self, offset: Int, length: Int) -> Result<Bytes, Failure> {
+    let start = min(self.place(offset)?, self.data.len())
+    Ok(self.data[start..min(start + length, self.data.len())])
+}
+
+fn OpenFile.check_writes(self) -> Result<Nil, Failure> {
+    if self.writes { Ok(nil) } else { failed("it was not opened to be written") }
+}
+
+/// Write `part` at `offset`.
+pub fn OpenFile.write(self, offset: Int, part: Bytes) -> Result<Nil, Failure> {
+    self.check_writes()?
+    self.or_broken(await self.put(if self.appends { self.size() } else { offset }, part))
+}
+
+fn OpenFile.put(self, offset: Int, part: Bytes) -> Result<Nil, Failure> {
+    let end = offset + part.len()
+    let place = self.place(offset)?
+    if self.has_old_rest() && offset > self.end() {
+        return no_part()
+    }
+    if end - self.passed_on > MAX_KEPT {
+        // Half of what is there, so that parts can still come somewhat out
+        // of order.
+        await self.pass_on(min(min(place, MAX_KEPT / 2), self.data.len()))?
+    }
+    if offset == self.end() {
+        // As nearly all parts come.
+        self.make_room(end)?
+        self.data.push_bytes(part)
+    } else {
+        self.end_at(max(end, self.end()))?
+        self.data.set_bytes(self.place(offset)?, part)
+    }
+    Ok(nil)
+}
+
+/// `result`, after noting an error: some of the file is missing then.
+fn OpenFile.or_broken(self, result: Result<Nil, Failure>) -> Result<Nil, Failure> {
+    if result is Err(_) {
+        self.is_broken = true
+    }
+    result
+}
+
+/// Have room for it to end at `size`, or fail if that is too much.
+fn OpenFile.make_room(self, size: Int) -> Result<Nil, Failure> {
+    self.is_changed = true
+    let kept = self.place(size)?
+    if kept > MAX_KEPT { no_part() } else { self.keep(kept) }
+}
+
+/// End what is known of it at `size`: new bytes are zero.
+fn OpenFile.end_at(self, size: Int) -> Result<Nil, Failure> {
+    self.make_room(size)?
+    let kept = self.place(size)?
+    if kept < self.data.len() {
+        self.data = self.data[0..kept]
+    } else {
+        self.data.push_bytes(bytes(kept - self.data.len()))
+    }
+    Ok(nil)
+}
+
+/// Change its size, as a client asked to.
+pub fn OpenFile.resize(self, size: Int) -> Result<Nil, Failure> {
+    self.check_writes()?
+    if self.has_old_rest() && size > self.end() {
+        return no_part()
+    }
+    self.old_size = 0
+    self.or_broken(self.end_at(size))
+}
+
+/// Pass the first `count` bytes that it still has on to the store.
+fn OpenFile.pass_on(self, count: Int) -> Result<Nil, Failure>
+    requires 0 <= count && count <= self.data.len()
+{
+    if self.is_broken {
+        return failed("some of it is missing")
+    }
+    let part = self.data[0..count]
+    self.data = self.data[count..self.data.len()]
+    self.passed_on += count
+    let sent = await self.send(part)
+    // Only now, so that nobody else gets the room while this waits.
+    self.keep(self.data.len())?
+    sent
+}
+
+/// Have room for `count` bytes of it, and for what waits for the store.
+fn OpenFile.keep(self, count: Int) -> Result<Nil, Failure>
+    requires count >= 0
+{
+    let waiting = match self.upload {
+        Some(upload) => upload.waiting,
+        None => 0,
+    }
+    self.hold.set(count + waiting)
+}
+
+/// Send `part` to the store. That of a file which was removed goes nowhere.
+fn OpenFile.send(self, part: Bytes) -> Result<Nil, Failure> {
+    let Some(path) = self.path else { return Ok(nil) }
+    if self.upload is None {
+        self.upload = Some(Upload(path))
+    }
+    match self.upload {
+        Some(upload) => await upload.add(part),
+        None => Ok(nil),
+    }
+}
+
+/// Save it, if it changed. It is closed then.
+pub fn OpenFile.save(self) -> Result<Nil, Failure> {
+    if self.path is None {
+        return Ok(nil)
+    }
+    if self.is_broken {
+        return failed("not saved: some of it is missing")
+    }
+    if !self.is_changed {
+        return Ok(nil)
+    }
+    if self.has_old_rest() {
+        return no_part()
+    }
+    let rest = take(self.data)
+    await self.send(rest)?
+    match self.upload {
+        Some(upload) => await upload.finish(),
+        None => Ok(nil),
+    }
+}

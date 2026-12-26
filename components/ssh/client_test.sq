@@ -1,0 +1,165 @@
+// A client for the tests, with a crypto that protects nothing but is quick.
+use @/crypto/{Crypto, KEY, SIGNATURE, hash_of}
+use @/exchange/{ED25519, Source, STRICT_CLIENT, Way, as_number, from_blob, key_blob, signature_blob}
+use @/keys/{Config, UserKey}
+use @/kinds/{KEY_IS_KNOWN, LOG_IN, NEW_KEYS, OFFER, SERVICE_ACCEPT, SERVICE_REQUEST, SHARE, WELCOME}
+use @/packets/{Cipher, NONCE, Packets}
+use @/queue/Queue
+use @/session/{Session, VERSION}
+use @/wire/{Fields, bool, data, message, names, number, text}
+use crypto/{MLKEM768_ENCRYPTED, MLKEM768_PUBLIC, Mlkem768}
+
+const CLIENT_VERSION = "SSH-2.0-Test_1.0 of a client"
+
+/// The private keys of the server, and of who may log in.
+pub const HOST = 1
+pub const USER = 2
+
+/// Whatever is asked for, the next number as often.
+var given = 0
+
+pub fn toy_crypto() -> Crypto {
+    Crypto {
+        random: fn(count) {
+            given = given % 255 + 1
+            Ok(bytes([u8(given)].repeat(count)))
+        },
+        public_key: fn(private) { mixed(a: private.reveal(), b: bytes([0x5a].repeat(KEY))) },
+        shared: fn(private, public) {
+            if public == bytes(KEY) { None } else { Some(secret(mixed(a: private.reveal(), b: public))) }
+        },
+        sent: fn(random, public) {
+            if public.len() == MLKEM768_PUBLIC { Some(Mlkem768 { shared: random, encrypted: random.reveal() + bytes(MLKEM768_ENCRYPTED - KEY) }) } else { None }
+        },
+        sign: fn(private, message) { toy_signature(public: toy_public(private), message) },
+        is_signed: fn(public, message, signature) { signature == toy_signature(public, message) },
+    }
+}
+
+fn mixed(a: Bytes, b: Bytes) -> Bytes
+    requires a.len() == b.len()
+{
+    bytes((0..a.len()).iter().map(fn(i) { a[i] ^ b[i] }).to_list())
+}
+
+fn toy_public(private: Secret<Bytes>) -> Bytes { (toy_crypto().public_key)(private) }
+
+fn toy_signature(public: Bytes, message: Bytes) -> Bytes { hash_of(secret(public + message)).reveal() + public }
+
+fn key_of(number: Int) -> Secret<Bytes> { secret(bytes([u8(number)].repeat(KEY))) }
+
+pub fn toy_config() -> Config {
+    let users = [UserKey { key: toy_public(key_of(USER)), name: "me@laptop" }]
+    Config { host: key_of(HOST), host_public: toy_public(key_of(HOST)), users, skipped: [] }
+}
+
+pub class Client {
+    session: Session,
+    incoming: Queue,
+    receiver: Packets,
+    sender: Packets,
+    var id: Option<Bytes>,
+}
+
+/// One that said its version, and heard the server's.
+pub fn Client.new() -> Client {
+    let session = Session(toy_config(), toy_crypto())
+    let client = Client { session, incoming: Queue(), receiver: Packets(), sender: Packets(), id: None }
+    client.incoming.add(session.take_outgoing())
+    assert_eq(client.incoming.line(), Some(bytes(VERSION)))
+    assert_eq(session.take_in(bytes("{CLIENT_VERSION}\r\n")), Ok(nil))
+    client
+}
+
+/// One that did all it does before it uses channels.
+pub fn Client.logged_in(way: Way = .Curve, cipher: Cipher = .ChaCha20Poly1305) -> Result<Client, Str> {
+    let client = Client()
+    client.exchange(way, cipher)?
+    client.say(SERVICE_REQUEST, text("ssh-userauth"))?
+    assert_eq(client.heard()?, message(SERVICE_ACCEPT, text("ssh-userauth")))
+    client.log_in(key: USER, is_signed: false)?
+    assert_eq(client.heard()?, message(KEY_IS_KNOWN, text(ED25519) + data(key_blob(toy_public(key_of(USER))))))
+    client.log_in(key: USER, is_signed: true)?
+    assert_eq(client.heard()?, message(WELCOME, bytes(0)))
+    Ok(client)
+}
+
+/// Send a message.
+pub fn Client.say(self, kind: Int, fields: Bytes) -> Result<Nil, Str>
+    requires kind >= 0 && kind < 256 && fields.len() < 100_000
+{
+    self.session.take_in(self.sender.seal(message(kind, fields)))
+}
+
+/// The next message, if there is one.
+pub fn Client.next(self) -> Result<Option<Bytes>, Str> {
+    let old = self.receiver.next(self.incoming)?
+    if old is Some(_) { return Ok(old) }
+    self.incoming.add(self.session.take_outgoing())
+    self.receiver.next(self.incoming)
+}
+
+/// The next message, which there is.
+pub fn Client.heard(self) -> Result<Bytes, Str> { self.next()?.ok_or("the server says nothing") }
+
+/// This client's offer.
+fn offer_of(way: Way, cipher: Cipher, guesses: Bool) -> Bytes {
+    let name = match way { .Both => "mlkem768x25519-sha256", .Curve => "curve25519-sha256" }
+    let ciphers = text(cipher.name())
+    let what = names([if guesses { "a-guess" } else { name }, name, STRICT_CLIENT]) + text(ED25519) + ciphers + ciphers + bytes(8) + text("none") + text("none")
+    message(OFFER, bytes(16) + what + bytes(8) + bool(guesses) + bytes(4))
+}
+
+/// Exchange keys, now or again.
+pub fn Client.exchange(self, way: Way, cipher: Cipher) -> Result<Nil, Str> {
+    let ours = self.begin_exchange(way, cipher)?
+    self.finish_exchange(way, cipher, ours, theirs: self.heard()?)
+}
+
+/// Send this client's offer: that.
+pub fn Client.begin_exchange(self, way: Way, cipher: Cipher, guesses: Bool = false) -> Result<Bytes, Str> {
+    let ours = offer_of(way, cipher, guesses)
+    self.say(OFFER, ours[1..ours.len()])?
+    Ok(ours)
+}
+
+/// Do the rest, after the offers of both.
+pub fn Client.finish_exchange(self, way: Way, cipher: Cipher, ours: Bytes, theirs: Bytes) -> Result<Nil, Str> {
+    assert_eq(theirs[0], u8(OFFER))
+    let private = key_of(9)
+    let start = match way { .Both => bytes(MLKEM768_PUBLIC), .Curve => bytes(0) }
+    let half = start + toy_public(private)
+    self.say(SHARE, data(half))?
+    let answer = Fields(self.heard()?)
+    let (host, share, signature) = (answer.data()?, answer.data()?, answer.data()?)
+    let shared = match way {
+        .Curve => as_number(secret(mixed(a: private.reveal(), b: share))),
+        .Both => {
+            let curve = mixed(a: private.reveal(), b: share[MLKEM768_ENCRYPTED..share.len()])
+            number(KEY) + hash_of(secret(share[0..KEY] + curve))
+        }
+    }
+    let said = text(CLIENT_VERSION) + text(VERSION) + data(ours) + data(theirs) + data(host) + data(half) + data(share)
+    let exchange = hash_of(said + shared).reveal()
+    assert_eq(host, key_blob(toy_public(key_of(HOST))))
+    assert_eq(from_blob(signature, SIGNATURE), Some(toy_signature(public: toy_public(key_of(HOST)), message: exchange)))
+    assert_eq(self.heard()?, message(NEW_KEYS, bytes(0)))
+    let session = self.id.unwrap_or(exchange)
+    self.id = Some(session)
+    let source = Source { shared, exchange, session }
+    self.say(NEW_KEYS, bytes(0))?
+    self.sender.protect(cipher, key: source.key("C", cipher.key_size()), nonce: source.key("A", NONCE).reveal())
+    self.receiver.protect(cipher, key: source.key("D", cipher.key_size()), nonce: source.key("B", NONCE).reveal())
+    self.sender.restart()
+    self.receiver.restart()
+    Ok(nil)
+}
+
+/// Ask to log in with a key: whether that would do, or with its signature.
+pub fn Client.log_in(self, key: Int, is_signed: Bool) -> Result<Nil, Str> {
+    let public = toy_public(key_of(key))
+    let start = text("anybody") + text("ssh-connection") + text("publickey") + bool(is_signed) + text(ED25519) + data(key_blob(public))
+    let said = data(self.id.unwrap_or(bytes(0))) + message(LOG_IN, start)
+    let end = if is_signed { data(signature_blob(toy_signature(public, message: said))) } else { bytes(0) }
+    self.say(LOG_IN, start + end)
+}

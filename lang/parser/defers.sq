@@ -1,0 +1,123 @@
+// `defer { ... }`: code that runs when its function ends, however that happens: at its end, by a
+// `return` or a `?`, or because its task was stopped at an `await`. Only a failure, which ends the
+// program, leaves it out.
+//
+// The parser makes the function's code after it the `body` of a `Defer`, whose `cleanup` can use what the
+// function had by then, and no more:
+//
+// ```text
+// fn save(own draft: Draft) {
+//     defer { await draft.delete() }        // Defer {
+//     await draft.write(data)               //     body: { await draft.write(data) },
+// }                                         //     cleanup: { await draft.delete() } }
+// ```
+use @/checker/Checker
+use @/lexer/{Pos, SyntaxError}
+use @/scope/Moves
+use @/tree/{Expr, Stmt}
+use @/types/Ty
+use @/walk/any_node
+
+// What the parser makes.
+
+/// The code `stmts` of a function, where a `Defer` that the parser just read has what is after it
+/// as its body.
+pub fn with_defers(stmts: List<Stmt>) -> Result<List<Stmt>, SyntaxError> {
+    var made = list(stmts)
+    for i in (0..stmts.len()).rev() {
+        let stmt = stmts[i]
+        let .Expr(Expr { kind: .Defer { cleanup, .. }, at, .. }) = stmt.kind else { continue }
+        let body = made.slice(start: i + 1, end: made.len())
+        let Some(last) = body.last() else {
+            return Err(SyntaxError { at, message: "a defer goes before the code that it cleans up after: nothing runs between this one and the function's end", incomplete: false })
+        }
+        let whole = Stmt { kind: .Expr(Expr.of(at, .Defer { body, cleanup })), end: last.end, ..stmt }
+        made = made.slice(start: 0, end: i)
+        made.push(whole)
+    }
+    Ok(made)
+}
+
+/// Why `cleanup` cannot be a defer's, if it leaves the function.
+pub fn leaves_cleanup(cleanup: List<Stmt>) -> Option<SyntaxError> {
+    var found: Option<(Pos, Str)> = None
+    let _ = any_node(cleanup, into_functions: false, fn(node) {
+        found = match node {
+            .Stmt(Stmt { at, kind: .Return(_), .. }) => Some((at, "return")),
+            .Stmt(Stmt { at, kind: .Yield(_), .. }) => Some((at, "yield")),
+            .Expr(Expr { at, kind: .Try(_), .. }) => Some((at, "?")),
+            _ => None,
+        }
+        found is Some(_)
+    })
+    let (at, word) = found?
+    Some(SyntaxError { at, message: "a defer runs as its function ends, so it cannot use {word}: handle the error here, with match or if let", incomplete: false })
+}
+
+/// Whether a defer that does `cleanup` can wait.
+pub fn waits(cleanup: List<Stmt>) -> Bool {
+    any_node(cleanup, into_functions: false, fn(node) { node is .Expr(Expr { kind: .Await(_), .. }) })
+}
+
+// What the checker makes of it.
+
+/// The type of what a function gives, whose code from a `defer` on this is.
+pub fn Checker.defer_type(self, body: List<Stmt>, cleanup: List<Stmt>) -> Result<Ty, Str> {
+    let at = self.at
+    if let Some(f) = self.functions.last() {
+        if f.yields is Some(_) && !(self.resolve(f.ret) is .Iter { .. }) {
+            return Err("{f.name} cannot have a defer: its Stream can be dropped where no code can wait. Give what needs cleaning up a drop function")
+        }
+    }
+    let before = replace(self.moved_ever, Moves.new())
+    let available = self.available
+    // (A test is no function.)
+    let gives = if self.functions.len() == 0 { self.block(body)? } else { self.body(body, "a defer")? }
+    // It can be stopped anywhere, also before it gives a var a new value.
+    for ((depth, name), moved) in self.moved_ever.all.iter() {
+        before.add(depth, name, moved)
+        if depth < self.scopes.len() {
+            self.moved.add(depth, name, moved)
+        }
+    }
+    self.moved_ever = before
+    self.available = available
+    let diverges = replace(self.diverges, false)
+    let ty = self.block(cleanup)?
+    self.value_unused(cleanup, ty)?
+    if waits(cleanup) {
+        self.waiting_defers.push(at)
+    }
+    self.diverges = diverges
+    Ok(gives)
+}
+
+/// The function that the prelude's code calls to wait until a time limit is over. A module that uses the
+/// `Timer` has its own, which waits for that (`preamble` in lang/src/module.rs).
+pub let WAIT = "__wait"
+
+/// The prelude's type that its functions which stop work use, and no others.
+let FIRST_DONE = "FirstDone"
+
+/// The code being checked uses the global `name`, which stops work if it is the prelude's. Fail if that takes
+/// time to wait for, and there is none.
+pub fn Checker.can_stop(self, name: Str) -> Result<Nil, Str> {
+    let Some(global) = self.known.globals.get(name) else { return Ok(nil) }
+    if !global.uses.contains(FIRST_DONE) { return Ok(nil) }
+    if name == "within" && !self.has_timer {
+        return Err("within waits for a time limit, which takes the clock's timer: add use squire:clock/Timer (for a library, in the main.sq of the program that uses it)")
+    }
+    self.stops = true
+    Ok(nil)
+}
+
+/// Fail if a `defer` waits in a module where work can be stopped, and nothing there tells the time: cleanup
+/// of stopped work has a limit.
+pub fn Checker.defers_have_limits(self) -> Result<Nil, Str> {
+    if self.top_never is None || self.has_timer || !self.stops {
+        return Ok(nil)
+    }
+    let Some(at) = self.waiting_defers.get(0) else { return Ok(nil) }
+    self.at = at
+    Err("this defer waits, and work can be stopped here, whose cleanup has a time limit: add use squire:clock/Timer (for a library, in the main.sq of the program that uses it)")
+}

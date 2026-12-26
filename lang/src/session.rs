@@ -3,10 +3,10 @@
 use crate::ast::{Block, Expr, StmtKind};
 use crate::builtins::{BUILTINS, is_internal};
 use crate::check::{Body, Checked, Checker, Kind, Purity, Shown};
-use crate::interp::{Interp, MAX_SESSION_LEN, is_place};
+use crate::interp::{Interp, MAX_SESSION_LEN, Types, stays};
 use crate::parser::parse;
 use crate::value::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 /// The standard library, in Squire.
@@ -20,6 +20,9 @@ pub enum Outcome {
     /// It ran, or failed to: the lines to show.
     Done(Vec<String>),
 }
+
+/// The globals' values and types before an input.
+type Saved = (HashMap<Rc<str>, Value>, Rc<Types>);
 
 pub struct Session {
     checker: Checker,
@@ -80,6 +83,7 @@ const HELP: &[&str] = &[
     "  fn wrap<T>(own x: T) -> Option<T> { Some(x) }    a generic function takes one too, if",
     "                                  its code moves it once or only looks at it",
     "  take(x.f)   replace(x.f, v)     x.f's value, leaving None or an empty list there (or putting v)",
+    "                                  x.f is a var, a field or an item, as in take(xs[i])",
     "  var ys = list(xs); ys.push(1)   any name can read a list (or Bytes, Map, Set), and one that",
     "                                  changes it needs a list of its own: a copy, or take(x.f)",
     "  enum Shape { Circle(Float), Empty }    a value that is one of its cases",
@@ -95,7 +99,11 @@ const HELP: &[&str] = &[
     "  let b: U8 = 0xff                sized integers: U8 U16 U32 U64 S8 S16 S32 (Int is 64 bits);",
     "                                  u8(x), int(x) and the like convert, overflow is an error",
     "  a & b  a | b  a ^ b  !a  a << n  a >> n    bits; a.wrapping_add(b) wraps around",
+    "  let k = secret(x)               a number, Bool or Bytes that the time compiled code takes does not show:",
+    "                                  a.wrapping_add(b)  a ^ b  a.equals(b)  a.less_than(b)  c.pick(yes: a, no: b),",
+    "                                  and k.reveal() is the only way out. No if, index or + takes one",
     "  [0].repeat(n)   [a, b].repeat(n)    a list's items n times over: here, a list of n zeros",
+    "  xs.push(x)  xs.push_all(ys)                     add one item, or a copy of each of another list's",
     "  var p = bytes(8)  p[0]  p.u16_be(2)  p.set_le(4, u32(x))    Bytes, for binary data",
     "  p.set_bytes(2, q)  p.push_bytes(q)              write Bytes over, or after, others",
     "  record Head le { kind: U16 at 0, id: Bytes at 2..8 }    where its fields are in Bytes (le or be):",
@@ -106,14 +114,29 @@ const HELP: &[&str] = &[
     "  s.byte_len()  s.byte_at(i)  s.byte_slice(start: i, end: j)  s.byte_find(t)    a Str's UTF-8 bytes (fast)",
     "  s.char_len()  s.char_at(i)  s.substring(start: i, end: j)  s.find(t)    its characters (walk it)",
     "  s.trim()  s.lines()  s.replace(from: a, to: b)  s.parse_int()  s.starts_with(t)  s.contains(t)",
+    "  s.split_once(\"=\")  s.rsplit_once(\"/\")          Some((before, after)) of the first or last one, or None",
+    "  s.strip_prefix(t)  s.strip_suffix(t)            Some(the rest), or None if s has no t there",
+    "  s.repeat(n)  s.pad_start(n)  s.pad_end(n, fill: '.')  s.to_ascii_lowercase()  s.to_ascii_uppercase()",
     "  let b = StrBuilder(); b.push(s); b.push_char(c); b.to_str()    build a string in a loop",
     "  xs.iter().map(f).filter(g).sum()    an Iter: items one at a time, as a loop asks",
-    "                                  (iter or rev on lists and ranges, s.chars(); map filter take skip",
-    "                                  enumerate zip, then sum count find any all reduce to_list)",
+    "                                  (iter or rev on lists and ranges, (0..n).step_by(4), s.chars();",
+    "                                  map filter take skip enumerate zip zip_bytes, then sum count",
+    "                                  first find position any all reduce to_list)",
     "  fn evens(n: Int) -> Iter<Int> { for i in 0..n { if i % 2 == 0 { yield i } } }",
     "                                  a function making an Iter yields its items; a loop owns",
     "                                  each one, so a resource drops as its round ends",
     "  for await row in rows() { ... }    a loop over an Iter whose code can suspend",
+    "  let t = start f(x)              a Task: f(x) runs beside this code, each time it waits, until t",
+    "                                  drops: await t.result(), t.is_done(), await t.stop()",
+    "  let (sender, items) = pipe(broken: e)    a Stream of what other code sends: await sender.send(x),",
+    "                                  then sender.end(); dropped without that, it ends with Err(e)",
+    "  await until(fn() { c })         waits until other code makes c true",
+    "  await within(ns, fn() { ... })    Some(what that gives), or None if it takes longer: then it stops",
+    "                                  where it waits (a file needs use squire:clock/Timer for this)",
+    "  await first_of([f, g])          what the first one that is done gives; the others stop",
+    "  defer { ... }                   runs as its function ends: by itself, by return or ?, or stopped",
+    "  await finish(fn() { ... })      work that does not stop halfway: what stops it waits until it is done",
+    "  let l = Lock.new(x); await l.hold(fn(x) { ... })    x is for one task at a time, also as it waits",
     "  var m = Map(); m[key] = 1; m[key] += 1; m.get(key); m.remove(key)    a Map, in the order keys went in",
     "                                  (m.len() m.contains_key(k) m.keys() m.values() m.copy();",
     "                                  Map.from(pairs); for (key, value) in m.iter() { ... })",
@@ -128,7 +151,7 @@ const HELP: &[&str] = &[
     "  test \"sums\" { assert_eq([1, 2].iter().sum(), 3) }    a unit test: runs here at once, and in a",
     "                                  file with squire test (builds leave it out)",
     "  types: Nil Bool Int U8..S32 Float Char Str Bytes U8x16 Mask16 Range List<T> Map<K, V> Set<T> Iter<T>",
-    "         Option<T> Result<T, E> fn(T) -> U",
+    "         Option<T> Result<T, E> Secret<T> fn(T) -> U",
     "Redefine a function and every caller uses the new one; a global may change",
     "its type only while nothing else uses it.",
     "Built in:",
@@ -204,7 +227,7 @@ impl Session {
                 _ => self.interp.run_top(stmt),
             };
             // A resource made and not kept ends after it is shown.
-            let made = matches!(&stmt.kind, StmtKind::Expr(expr) if !is_place(expr));
+            let made = matches!(&stmt.kind, StmtKind::Expr(expr) if !stays(expr));
             // What a statement shows counts against the output limit too.
             let shown = match (result, shown) {
                 (Err(e), _) => Err(e.report(multiline)),
@@ -226,32 +249,15 @@ impl Session {
             };
             out.append(&mut self.interp.output.borrow_mut());
             if let Err(e) = shown {
-                out.push(as_error(e));
-                // Resources the failed input put in globals go with it.
-                let doomed: Vec<Value> = self
-                    .interp
-                    .globals
-                    .borrow()
-                    .iter()
-                    .filter(|(name, value)| {
-                        value.resource_ptr().is_some()
-                            && saved_values.0.get(*name).and_then(Value::resource_ptr) != value.resource_ptr()
-                    })
-                    .map(|(_, value)| value.clone())
-                    .collect();
-                self.checker.undo();
-                let (globals, types) = saved_values;
-                self.interp.globals.replace(globals);
-                self.interp.types.replace(types);
-                self.interp.start();
-                doomed.into_iter().for_each(|old| self.interp.retire(old));
-                let dropped = self.interp.finish();
-                out.append(&mut self.interp.output.borrow_mut());
-                if let Err(e) = dropped {
-                    out.push(as_error(e));
-                }
+                self.forget_input(saved_values, e, &mut out);
                 return out;
             }
+        }
+        // What the input started runs until all of it waits or is done.
+        if let Err(e) = self.interp.run_started() {
+            out.append(&mut self.interp.output.borrow_mut());
+            self.forget_input(saved_values, e.report(multiline), &mut out);
+            return out;
         }
         // Globals defined again drop what they held, once all is done.
         let dropped = self.interp.finish();
@@ -259,7 +265,45 @@ impl Session {
         if let Err(e) = dropped {
             out.push(as_error(e));
         }
+        // Tasks among that stop.
+        if let Err(e) = self.interp.run_started() {
+            out.append(&mut self.interp.output.borrow_mut());
+            out.push(as_error(e.report(multiline)));
+            self.interp.end_tasks();
+            self.interp.free_locks();
+        }
+        out.append(&mut self.interp.output.borrow_mut());
         out
+    }
+
+    /// Put back the globals' values and types, as `saved`, after an input that
+    /// failed with `error`. Work that goes on beside the code stops with it.
+    fn forget_input(&mut self, (globals, types): Saved, error: String, out: &mut Vec<String>) {
+        out.push(as_error(error));
+        self.interp.end_tasks();
+        self.interp.free_locks();
+        // Resources the failed input put in globals go with it.
+        let doomed: Vec<Value> = self
+            .interp
+            .globals
+            .borrow()
+            .iter()
+            .filter(|(name, value)| {
+                value.resource_ptr().is_some()
+                    && globals.get(*name).and_then(Value::resource_ptr) != value.resource_ptr()
+            })
+            .map(|(_, value)| value.clone())
+            .collect();
+        self.checker.undo();
+        self.interp.globals.replace(globals);
+        self.interp.types.replace(types);
+        self.interp.start();
+        doomed.into_iter().for_each(|old| self.interp.retire(old));
+        let dropped = self.interp.finish();
+        out.append(&mut self.interp.output.borrow_mut());
+        if let Err(e) = dropped {
+            out.push(as_error(e));
+        }
     }
 
     /// A global's value, for tests.
@@ -323,7 +367,9 @@ impl Session {
                 if lines.is_empty() {
                     lines.push("nothing defined yet".into());
                 }
-                let prelude: Vec<&str> = self.prelude.iter().map(|n| &**n).collect();
+                // Not what only its own code calls.
+                let names = self.prelude.iter().map(|name| &**name);
+                let prelude: Vec<&str> = names.filter(|name| !name.starts_with("__")).collect();
                 lines.push(format!("and the prelude's: {}", prelude.join(", ")));
                 lines
             }
@@ -378,8 +424,9 @@ impl Session {
                 use crate::diag;
                 let code = match (arg, &self.last_error) {
                     ("all", _) => {
-                        return diag::all()
-                            .map(|code| format!("  {:<18} {}", code.name, code.title))
+                        let codes = diag::codes().iter();
+                        return codes
+                            .map(|(name, title)| format!("  {name:<18} {title}"))
                             .collect();
                     }
                     ("", Some((kind, message))) => diag::classify(*kind, message),
@@ -389,20 +436,19 @@ impl Session {
                                 .into(),
                         ];
                     }
-                    (name, _) => match diag::find(name) {
-                        Some(code) => code,
-                        None => return vec![format!("no code named {name}: :explain all lists them")],
-                    },
+                    (name, _) => name,
                 };
-                diag::explain(code).lines().map(String::from).collect()
+                match crate::front::explain(code) {
+                    Some(text) => text.lines().map(String::from).collect(),
+                    None => vec![format!("no code named {code}: :explain all lists them")],
+                }
             }
             "reset" => {
                 self.interp.start();
                 let dropped = self.interp.drop_globals();
+                let stopped = self.interp.run_started().map_err(|e| e.report(false));
                 let mut out = self.interp.output.take();
-                if let Err(e) = dropped {
-                    out.push(e);
-                }
+                out.extend([dropped, stopped].into_iter().filter_map(Result::err));
                 *self = Session::default();
                 out.push("forgot your definitions".into());
                 out

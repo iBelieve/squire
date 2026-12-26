@@ -1,7 +1,7 @@
 //! Values, and how they print.
 
 use crate::ast::{CaseName, FnDef};
-use crate::interp::{Env, Made, Writer};
+use crate::interp::{Env, Made, Work, Writer};
 use crate::package::{case_name, own_name};
 use crate::text;
 use crate::types::Width;
@@ -51,6 +51,9 @@ pub enum Value {
     Mask16(u16),
     /// Lists are shared and can change: `let b = a` makes `b` the same list.
     List(Rc<List>),
+    /// An integer, a Bool or Bytes that nothing but `reveal` takes out: it does
+    /// not show.
+    Secret(Rc<Value>),
     /// `start..end`, end excluded.
     Range(i64, i64),
     Fn(Rc<Closure>),
@@ -70,6 +73,35 @@ pub enum Value {
     Iter(Rc<IterCall>),
     /// What writes a Stream: in the prelude's `Stream`, its only owner.
     Writer(Rc<Writer>),
+    /// What the prelude's `Task` holds.
+    Started(Rc<Work>),
+    /// A resource, or a list of them, that a function lent: only where
+    /// something holds it, as what reads that gets the resource.
+    Loan(Rc<Loan>),
+}
+
+/// One use of a resource, or of a list of them, which its owner so keeps
+/// until this ends.
+pub struct Loan {
+    of: Value,
+    ended: Cell<bool>,
+}
+
+impl Loan {
+    /// End it, if it has not: gives whether it did.
+    pub fn end(&self) -> bool {
+        let ends = !self.ended.replace(true);
+        if ends && let Some(uses) = self.of.uses() {
+            uses.set(uses.get() - 1);
+        }
+        ends
+    }
+}
+
+impl Drop for Loan {
+    fn drop(&mut self) {
+        self.end();
+    }
 }
 
 /// The call an `Iter` is: the function whose result is the `Iter`, and
@@ -79,6 +111,9 @@ pub struct IterCall {
     pub resources: u64,
     /// Whether something else owns its items, which it only lends.
     pub lends: bool,
+    /// Whether what uses it holds each of those as a [`Loan`], so that it
+    /// can lend it on.
+    pub loans: Cell<bool>,
     pub f: Value,
     pub args: RefCell<Option<Vec<Value>>>,
     /// The resources that the calls that made it use, until the loop or the
@@ -220,15 +255,21 @@ pub struct Held {
     /// case holds never changes, and neither does whether a record, list
     /// or object holds resources, so it stays right.
     resource: Option<*const ()>,
+    /// Whether the value is or holds a [`Loan`].
+    has_loan: bool,
 }
 
 impl Held {
     pub fn new(value: Value) -> Rc<Held> {
-        let resource = value.resource_ptr();
+        Held::of(value, false)
+    }
+
+    fn of(value: Value, named: bool) -> Rc<Held> {
         Rc::new(Held {
+            resource: value.resource_ptr(),
+            has_loan: value.has_loan(),
             value,
-            named: false,
-            resource,
+            named,
         })
     }
 
@@ -241,12 +282,7 @@ impl Held {
 
     /// The fields of a case, already a record.
     pub fn named(value: Value) -> Rc<Held> {
-        let resource = value.resource_ptr();
-        Rc::new(Held {
-            value,
-            named: true,
-            resource,
-        })
+        Held::of(value, true)
     }
 
     /// The case's named fields, if it has them.
@@ -348,7 +384,80 @@ impl Value {
             Value::Tuple(tuple) if tuple.owns => Some(Rc::as_ptr(tuple).cast()),
             Value::List(list) if list.owns => Some(Rc::as_ptr(list).cast()),
             Value::Case(_, Some(held)) => held.resource,
+            Value::Loan(loan) => loan.of.resource_ptr(),
             _ => None,
+        }
+    }
+
+    /// How many times this resource, or list of them, is lent now.
+    pub fn uses(&self) -> Option<&Cell<u32>> {
+        match self {
+            Value::Object(object) if object.resource => Some(&object.lent),
+            Value::List(list) if list.owns => Some(&list.lent),
+            _ => None,
+        }
+    }
+
+    /// Whether it is or holds a [`Loan`].
+    pub fn has_loan(&self) -> bool {
+        match self {
+            Value::Loan(_) => true,
+            Value::Record(record) if record.owns => record.fields.iter().any(|(_, value)| value.has_loan()),
+            Value::Tuple(tuple) if tuple.owns => tuple.parts.iter().any(Value::has_loan),
+            Value::Case(_, Some(held)) => held.has_loan,
+            _ => false,
+        }
+    }
+
+    /// The value with each resource in it (but for those in another's
+    /// fields, or in a list) lent once more.
+    pub fn loaned(&self) -> Value {
+        self.with_resources(&|resource| {
+            let of = resource.seen();
+            let uses = of.uses().expect("a resource, or a list of them");
+            uses.set(uses.get() + 1);
+            let ended = Cell::new(false);
+            Value::Loan(Rc::new(Loan { of, ended }))
+        })
+    }
+
+    /// The value as code that does not hold it sees it: with the resources
+    /// themselves in it, where it has loans of them.
+    pub fn seen(&self) -> Value {
+        match self {
+            Value::Loan(loan) => loan.of.clone(),
+            value if value.has_loan() => value.with_resources(&Value::seen),
+            value => value.clone(),
+        }
+    }
+
+    /// The value with `change` of each resource, or list of them, that it
+    /// is or has in it.
+    fn with_resources(&self, change: &impl Fn(&Value) -> Value) -> Value {
+        if !self.holds_resource() {
+            return self.clone();
+        }
+        let fields = |record: &Record| {
+            let changed = |(name, value): &(Rc<str>, Value)| (name.clone(), value.with_resources(change));
+            Value::record(record.name.clone(), record.fields.iter().map(changed).collect())
+        };
+        match self {
+            Value::Record(record) => fields(record),
+            Value::Tuple(tuple) => Value::tuple(
+                tuple
+                    .parts
+                    .iter()
+                    .map(|part| part.with_resources(change))
+                    .collect(),
+            ),
+            Value::Case(case, Some(held)) => Value::Case(
+                case.clone(),
+                Some(match held.fields() {
+                    Some(record) => Held::named(fields(record)),
+                    None => Held::new(held.value().with_resources(change)),
+                }),
+            ),
+            resource => change(resource),
         }
     }
 
@@ -390,6 +499,19 @@ impl Value {
         Value::Bytes(Rc::new(RefCell::new(Rc::new(bytes))))
     }
 
+    /// `value`, as a secret.
+    pub fn secret(value: Value) -> Value {
+        Value::Secret(Rc::new(value))
+    }
+
+    /// What the value is a secret of, or itself.
+    pub fn open(&self) -> &Value {
+        match self {
+            Value::Secret(of) => of,
+            value => value,
+        }
+    }
+
     /// Another name for the value. For a list (or Bytes, a Map or a Set)
     /// that is a list with the same items, and the first of the two to
     /// change copies them.
@@ -402,6 +524,7 @@ impl Value {
                 lent: Default::default(),
             })),
             Value::Bytes(bytes) => Value::Bytes(Rc::new(RefCell::new(bytes.borrow().clone()))),
+            Value::Secret(of) => Value::secret(of.second_name()),
             Value::Object(object) if matches!(&*object.name, "Map" | "Set") => {
                 let fields = object.fields.borrow();
                 Value::Object(Rc::new(Object {
@@ -422,6 +545,7 @@ impl Value {
         match self {
             Value::List(list) => Value::list_of(Vec::new(), list.owns),
             Value::Bytes(_) => Value::bytes(Vec::new()),
+            Value::Secret(of) => Value::secret(of.emptied()),
             // A Map's lists and how many keys it has, or a Set's Map.
             Value::Object(object) => Value::Object(Rc::new(Object {
                 name: object.name.clone(),
@@ -455,7 +579,7 @@ impl Value {
     /// The length of a list or Bytes that shares its items, so that the
     /// next change copies them.
     pub fn shared_len(&self) -> Option<usize> {
-        match self {
+        match self.open() {
             Value::List(list) => {
                 let items = list.borrow();
                 (Rc::strong_count(&items) > 1).then(|| items.len())
@@ -504,6 +628,16 @@ impl Value {
         }
     }
 
+    /// It as code that makes it (`squire expand`), or why there is none.
+    pub fn as_code(&self) -> Result<String, &'static str> {
+        let mut code = String::new();
+        match value_code(self, &mut code) {
+            true => Ok(code),
+            false if code.len() > LONGEST => Err("is too long to show"),
+            false => Err("holds what code cannot write"),
+        }
+    }
+
     /// How the REPL shows the value: strings quoted, as source text.
     pub fn repr(&self) -> String {
         let mut out = String::new();
@@ -518,6 +652,7 @@ impl Value {
             return;
         }
         match self {
+            Value::Secret(_) => out.push_str("secret"),
             Value::Nil => out.push_str("nil"),
             Value::Bool(b) => _ = write!(out, "{b}"),
             Value::Int(n) => _ = write!(out, "{n}"),
@@ -640,6 +775,8 @@ impl Value {
             }
             Value::Iter(_) => out.push_str("Iter"),
             Value::Writer(_) => out.push_str("Writer"),
+            Value::Started(_) => out.push_str("Task"),
+            Value::Loan(loan) => loan.of.write_repr(out, depth, lists),
             Value::Fn(f) => out.push_str(&f.def.shown()),
         }
     }
@@ -897,7 +1034,7 @@ fn graft_at(tree: &mut [Value], mut top: i64, path: i64, number: i64) -> i64 {
 /// Mix `part` into the hash `hash`, so that each bit of it changes about
 /// half of the bits (MurmurHash3's finalizer): a Map uses the low bits.
 /// Compiled programs hash the same way
-/// (`$hash_mix` and `$hash_str` in rt.wat, `compile::helpers::hash`).
+/// (`$hash_mix` and `$hash_str` in rt.wat, `lang/parser/comparing.sq`).
 fn hash_mix(hash: u64, part: u64) -> u64 {
     let mut hash = hash ^ part;
     hash = (hash ^ (hash >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
@@ -979,8 +1116,11 @@ fn hash_at(value: &Value, hash: u64, depth: u32, lists: u32, work: &mut usize) -
         | Value::Object(_)
         | Value::Iter(_)
         | Value::Writer(_)
+        | Value::Started(_)
+        | Value::Loan(_)
         | Value::U8x16(_)
-        | Value::Mask16(_) => {
+        | Value::Mask16(_)
+        | Value::Secret(_) => {
             return Err("this value cannot be hashed".into());
         }
     })
@@ -1203,6 +1343,8 @@ fn equal_at<E>(
             *comparing.work += a.len().min(b.len()) / 16;
             *a == *b
         }
+        // Only for what a property says of a function: code cannot ask.
+        (Value::Secret(a), Value::Secret(b)) => equal_at(a, b, depth, lists, comparing)?,
         (Value::U8x16(a), Value::U8x16(b)) => a == b,
         (Value::Mask16(a), Value::Mask16(b)) => a == b,
         (Value::Float(a), Value::Float(b)) => a == b,
@@ -1289,6 +1431,114 @@ fn equal_at<E>(
     })
 }
 
+/// How long a const's value can be, as code, to be shown.
+const LONGEST: usize = 64 * 1024;
+
+/// A value as code that makes it, written into `out`: false if it is too
+/// long to show, or holds what code cannot write (a function, an object).
+fn value_code(value: &Value, out: &mut String) -> bool {
+    let shown = match value {
+        Value::Nil => {
+            out.push_str("nil");
+            true
+        }
+        Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Char(_) | Value::Range(..) => {
+            out.push_str(&value.repr());
+            true
+        }
+        Value::Sized(width, bits) => {
+            let _ = write!(out, "{}({})", width.name().to_lowercase(), width.value(*bits));
+            true
+        }
+        Value::Str(text) => {
+            let _ = write!(out, "\"{}\"", in_quotes(text));
+            true
+        }
+        Value::Bytes(bytes) => {
+            out.push_str("bytes([");
+            for (i, byte) in bytes.borrow().iter().enumerate() {
+                let _ = write!(out, "{}u8({byte})", if i > 0 { ", " } else { "" });
+                if out.len() > LONGEST {
+                    return false;
+                }
+            }
+            out.push_str("])");
+            true
+        }
+        Value::List(items) => {
+            out.push('[');
+            let shown = values_code(items.borrow().iter(), out);
+            out.push(']');
+            shown
+        }
+        Value::Tuple(tuple) => {
+            out.push('(');
+            let shown = values_code(tuple.parts.iter(), out);
+            out.push(')');
+            shown
+        }
+        Value::Record(record) => {
+            out.push_str(own_name(&record.name));
+            fields_code(&record.fields, out)
+        }
+        Value::Case(name, held) => {
+            let (of, case) = name.rsplit_once('.').unwrap_or(("", name));
+            match own_name(of) {
+                "" | "Option" | "Result" => out.push_str(case),
+                of => {
+                    let _ = write!(out, "{of}.{case}");
+                }
+            }
+            match held {
+                None => true,
+                Some(held) if let Some(record) = held.fields() => fields_code(&record.fields, out),
+                Some(held) => {
+                    out.push('(');
+                    let shown = value_code(held.value(), out);
+                    out.push(')');
+                    shown
+                }
+            }
+        }
+        _ => false,
+    };
+    shown && out.len() <= LONGEST
+}
+
+/// Values as code, with commas between.
+fn values_code<'a>(values: impl Iterator<Item = &'a Value>, out: &mut String) -> bool {
+    for (i, value) in values.enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        if !value_code(value, out) || out.len() > LONGEST {
+            return false;
+        }
+    }
+    true
+}
+
+/// A record's fields as code: ` { x: 1, y: 2 }`.
+fn fields_code(fields: &[(Rc<str>, Value)], out: &mut String) -> bool {
+    out.push_str(" {");
+    for (i, (name, value)) in fields.iter().enumerate() {
+        out.push_str(if i > 0 { ", " } else { " " });
+        let _ = write!(out, "{name}: ");
+        if !value_code(value, out) {
+            return false;
+        }
+    }
+    out.push_str(if fields.is_empty() { "}" } else { " }" });
+    true
+}
+
+/// The text of a string literal between its quotes: with `{` and `}` doubled, as they start
+/// and end code in it.
+fn in_quotes(text: &str) -> String {
+    let quoted = format!("{text:?}");
+    quoted[1..quoted.len() - 1].replace('{', "{{").replace('}', "}}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1296,6 +1546,24 @@ mod tests {
     /// Whether two values without objects are equal.
     fn same(a: &Value, b: &Value) -> Result<bool, Stopped<()>> {
         equal(a, b, &mut 0, &mut |_, _, _| Err(()))
+    }
+
+    #[test]
+    fn consts_show_values_as_code() {
+        let source = "record P { x: Int, y: Str }\nenum Kind { File, Folder { size: Int } }\nconst A = \"{{x}}\\n\"\nconst B: List<U32> = [u32(1), u32(2)]\nconst C = P { x: -1, y: \"\" }\nconst D = (Kind.Folder { size: 2 }, Kind.File, Some('a'), 1.5)\nconst E = bytes([u8(1), u8(255)])\nconst F = bytes(100000)\nprint(A, B, C, D, E, F)\n";
+        let all = crate::testing::expanded(&source.into()).unwrap();
+        let codes: Vec<String> = all.into_iter().map(|one| one.code).collect();
+        assert_eq!(
+            codes,
+            [
+                "const A = \"{{x}}\\n\"",
+                "const B: List<U32> = [u32(1), u32(2)]",
+                "const C = P { x: -1, y: \"\" }",
+                "const D = (Kind.Folder { size: 2 }, Kind.File, Some('a'), 1.5)",
+                "const E = bytes([u8(1), u8(255)])",
+                "// F is too long to show",
+            ]
+        );
     }
 
     #[test]

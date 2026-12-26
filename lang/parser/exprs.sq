@@ -3,6 +3,7 @@ use @/builtins/builtin
 use @/checker/Checker
 use @/lookup/Part
 use @/own/{collection, map_types}
+use @/secrets/no_secret_compares
 use @/tree/{Arg, Expr, ExprKind, Function, Name, Op, Param, Part as Piece, Stmt}
 use @/types/{INT, Ty}
 use @/generic/Instance
@@ -18,7 +19,7 @@ let MAX_TYPE_SIZE = 200
 pub fn Checker.expect(self, expr: Expr, expected: Ty, what: Str) -> Result<Nil, Str> {
     if let Some(def) = self.function_for(expr, expected) {
         let outer = replace(self.at, expr.at)
-        let ty = self.signature(def, .Local)?
+        let ty = self.lent_as(self.signature(def, .Local)?, def, expected)
         self.want(found: ty, expected, what)?
         self.note_type(expr, ty)
         self.note_function(def, ty)
@@ -32,6 +33,15 @@ pub fn Checker.expect(self, expr: Expr, expected: Ty, what: Str) -> Result<Nil, 
     self.want(found: ty, expected, what)?
     self.at = outer
     Ok(nil)
+}
+
+/// The type `ty` of the function `def`, written where an `expected` goes: it lends what it gives
+/// if that does, unless it says what it gives.
+fn Checker.lent_as(self, ty: Ty, def: Function, expected: Ty) -> Ty {
+    match (ty, self.resolve(expected)) {
+        (.Fn { params, ret, eff }, .Fn { ret: wanted, .. }) if def.ret is None && self.resolve(wanted) is .Lent(_) => .Fn { params, ret: .Lent(ret), eff },
+        _ => ty,
+    }
 }
 
 /// The function that `expr` is, where an `expected` goes. Only where a function is wanted is a
@@ -69,9 +79,11 @@ pub fn Checker.expr_for(self, expr: Expr, wanted: Option<Ty>) -> Result<Ty, Str>
 /// place stays there.
 pub fn Checker.expr(self, expr: Expr) -> Result<Ty, Str> {
     let outer = replace(self.at, expr.at)
+    self.keep_loan_note(expr.note)
     let ty = self.kind_type(expr, replace(self.wanted, None))?
     self.iter_where_made(expr, ty)?
     self.note_type(expr, ty)
+    self.note_loan(expr)
     // A name lent a part of a value (by a match on it, say) can still be there as the
     // value is taken from its place: its lists have to know. (A list itself changes for
     // the name too, wherever it is.)
@@ -134,10 +146,8 @@ fn Checker.iter_where_made(self, expr: Expr, ty: Ty) -> Result<Nil, Str> {
 
 /// The type of `expr`, by its kind.
 pub fn Checker.kind_type(self, expr: Expr, wanted: Option<Ty>) -> Result<Ty, Str> {
-    if let Some(ty) = wanted {
-        if let Some(found) = self.refined_literal(expr, ty)? {
-            return Ok(found)
-        }
+    if let Some(ty) = wanted and let Some(found) = self.refined_literal(expr, ty)? {
+        return Ok(found)
     }
     match expr.kind {
         .Nil => Ok(.Nil),
@@ -149,12 +159,12 @@ pub fn Checker.kind_type(self, expr: Expr, wanted: Option<Ty>) -> Result<Ty, Str
         .List(items) => self.list_type(items, wanted),
         .Tuple(parts) => self.tuple_type(parts, wanted),
         .Interp(pieces) => self.interpolated(pieces),
-        .Var(name) => self.named(name),
-        .Argument(name) => self.argument_type(expr, name),
+        .Var(name) => Ok(self.passed(self.named(name)?, wanted)),
+        .Argument(name) => Ok(self.passed(self.argument_type(expr, name)?, wanted)),
         .Case(case) => self.case_made(case, None, wanted),
         .Record { maker: .Record(name), fields, base } => self.record(name.means, fields, base, expr.note, wanted),
         .Record { maker: .Case(case), fields, base } => self.case_with_fields(case, fields, base, wanted),
-        .Field { base, name } => self.field(expr, base, name),
+        .Field { base, name } => Ok(self.passed(self.field(expr, base, name)?, wanted)),
         .Fn(def) => self.closure(def),
         _ => self.running_type(expr, wanted),
     }
@@ -178,14 +188,17 @@ fn Checker.running_type(self, expr: Expr, wanted: Option<Ty>) -> Result<Ty, Str>
             let _ = self.under.pop()
             Ok(ty)
         }
+        .Start(call) => self.start_type(call),
         .Try(inner) => self.try_type(inner, note),
         .Block(body) => self.block_for(body, wanted),
-        .Body(body) => self.body(body),
+        .Body(body) => self.body(body, "ensures"),
+        .Defer { body, cleanup } => self.defer_type(body, cleanup),
         .If { cond, then, otherwise } => self.if_type(cond, then, otherwise, wanted),
+        .IfAll { all, otherwise } => self.if_all_type(all, otherwise, wanted),
         .Match { subject, arms, form } => self.match_type(subject, arms, form, wanted),
         .While { cond, body } => self.while_type(cond, body, note),
         .WhileLet { at, pattern, value, body } => self.while_let_type(pattern, at, value, body),
-        .For { comptime: true, .. } => Err(COMPTIME_FOR),
+        .For { name, items, body, comptime: true } => self.comptime_loop(name, items, body, note),
         .For { name, items, body, .. } => self.for_type(name, items, body, note),
         _ => Err("this is no expression"),
     }
@@ -232,7 +245,11 @@ fn Checker.tuple_type(self, parts: List<Expr>, wanted: Option<Ty>) -> Result<Ty,
 fn Checker.interpolated(self, pieces: List<Piece>) -> Result<Ty, Str> {
     for piece in pieces {
         if let .Code(expr) = piece {
-            if holds_iter(self.unknowns.resolve_deep(self.expr(expr)?)) {
+            let ty = self.expr(expr)?
+            if self.is_secret(ty) {
+                return Err("a string cannot show a secret. x.reveal() is for what is no secret any more")
+            }
+            if holds_iter(self.unknowns.resolve_deep(ty)) {
                 return Err("a string cannot show an Iter: use its items, like it.to_list()")
             }
         }
@@ -317,6 +334,17 @@ fn Checker.keep_lent(self, def: Function) {
 
 fn Checker.index_type(self, base: Expr, index: Expr) -> Result<Ty, Str> {
     let of = self.expr(base)?
+    let before = self.lent_now()
+    if base.note.lent_from is Some(_) {
+        self.lend(base, of, to: "what has this index")
+    }
+    let item = self.indexed(base, of, index)
+    self.stop_lending(before)
+    item
+}
+
+/// The type of what is at `index` in `base`, which is an `of`.
+fn Checker.indexed(self, base: Expr, of: Ty, index: Expr) -> Result<Ty, Str> {
     // `m[key]`: the key's value, which must be there.
     if let Some((key, value)) = map_types(self.resolve(of)) {
         self.expect(index, key, "the key")?
@@ -326,10 +354,11 @@ fn Checker.index_type(self, base: Expr, index: Expr) -> Result<Ty, Str> {
     self.expect(index, INT, "the index")?
     match self.unknowns.concrete(of) {
         // A list made just for this would end, with its resources, as soon as one is read.
-        .List(item) if !base.is_place() && self.is_affine(item) =>
+        .List(item) if !base.is_place() && base.note.lent_from is None && self.is_affine(item) =>
             Err("the resources in this list would end with it: put the list in a variable first"),
         .List(item) => Ok(item),
         .Bytes => Ok(.Integer(.U8)),
+        .Secret(.Bytes) => Ok(.Secret(.Integer(.U8))),
         .Str => Err("a string counts in bytes or in characters: say which, with s.byte_at(i) or s.char_at(i) (or for c in s)"),
         .Range => Ok(INT),
         .Var(_) => Err("cannot tell what is being indexed: add a type"),
@@ -374,6 +403,7 @@ fn Checker.not_type(self, operand: Ty) -> Result<Ty, Str> {
         .Bool => Ok(.Bool),
         // On an integer, ! flips every bit.
         .Integer(width) => Ok(.Integer(width)),
+        .Secret(of) if self.unknowns.is_integer(of) || of == .Bool => Ok(operand),
         // On a Mask16, it is each of the others.
         .Mask16 => Ok(.Mask16),
         .Var(_) => Err("cannot tell the type of this operand: add a type"),
@@ -392,6 +422,7 @@ fn Checker.negative_type(self, operand: Ty) -> Result<Ty, Str> {
         .Integer(width) if width.signed() => Ok(.Integer(width)),
         .Integer(width) => Err("cannot negate a {width.name()}: it has no sign"),
         .Var(_) => Err("cannot tell the type of this operand: add a type"),
+        .Secret(_) => Err("- stops when a number does not fit, which would show something of a secret: write x.wrapping_mul(-1)"),
         ty => Err("cannot negate a {self.shown(ty)}"),
     }
 }
@@ -408,7 +439,9 @@ fn Checker.binary(self, _expr: Expr, op: Op, left: Expr, right: Expr) -> Result<
     }
     let l = self.base(self.expr(left)?)
     let r = self.base(self.expr_for(right, Some(l))?)
+    let is_secret = self.is_secret(l) || self.is_secret(r)
     match op {
+        .Equal | .NotEqual | .Same | .NotSame | .Less | .LessOrEqual | .Greater | .GreaterOrEqual if is_secret => Err(no_secret_compares(op)),
         .Equal | .NotEqual => {
             self.same(op, l, r)?
             if self.is_affine(l) {
@@ -437,10 +470,8 @@ fn Checker.has_identity(self, op: Op, ty: Ty) -> Result<Nil, Str> {
     if self.is_affine(known) {
         return Err("resources cannot be compared ({shown})")
     }
-    if let .Named { name, .. } = known {
-        if collection(known) is None && self.is_class(name) {
-            return Ok(nil)
-        }
+    if let .Named { name, .. } = known and collection(known) is None && self.is_class(name) {
+        return Ok(nil)
     }
     let instead = if op == .Same { "==" } else { "!=" }
     Err("{op.shown()} asks whether two values are the same object of a class, and {shown} is not a class: write {instead}")
@@ -468,6 +499,9 @@ fn Checker.same(self, op: Op, l: Ty, r: Ty) -> Result<Nil, Str> {
 }
 
 pub fn Checker.arithmetic(self, op: Op, l: Ty, r: Ty) -> Result<Ty, Str> {
+    if self.is_secret(l) || self.is_secret(r) {
+        return self.secret_arithmetic(op, l, r)
+    }
     if op is .ShiftLeft | .ShiftRight {
         // How far to shift can be any integer.
         if !self.unify(r, self.unknowns.fresh(can_be: .Integer)) {
@@ -495,7 +529,10 @@ pub fn Checker.arithmetic(self, op: Op, l: Ty, r: Ty) -> Result<Ty, Str> {
 
 fn Checker.try_type(self, inner: Expr, note: Note) -> Result<Ty, Str> {
     let ty = self.expr(inner)?
-    self.consume(inner, ty)?
+    let is_loan = inner.note.lent_from is Some(_) && self.is_affine(ty)
+    if !is_loan {
+        self.consume(inner, ty)?
+    }
     let part = match self.resolve(ty) { .Named { args, .. } if args.len() > 0 => args[0], other => other }
     if self.has_part(whole: ty, part) == .Some {
         note.nests = true
@@ -504,6 +541,9 @@ fn Checker.try_type(self, inner: Expr, note: Note) -> Result<Ty, Str> {
     let known = self.unknowns.concrete(ty)
     let Some(f) = self.functions.last() else {
         return self.try_at_top(known)
+    }
+    if let .Named { name: "Result", args } = known and (is_loan || f.lends) && self.is_affine(args[1]) {
+        return Err("? would give back the resource in an Err here, and what is lent and what is given do not mix: match on this")
     }
     match known {
         .Named { name: "Option", args } => {
@@ -540,6 +580,3 @@ fn Checker.try_at_top(self, ty: Ty) -> Result<Ty, Str> {
         }
     }
 }
-
-/// Why a `comptime for` is not where it can be.
-let COMPTIME_FOR = "a comptime for goes over the fields of a comptime type parameter, in its function: fn show<comptime T>(x: T) {{ comptime for f in T.fields {{ ... }} }}"

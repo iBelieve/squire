@@ -39,6 +39,8 @@ pub struct Global {
     /// Whether it is a static function, `fn Counter.new(...)`, called on
     /// the type rather than on a value.
     pub static_fn: bool,
+    /// For a function, whether it can start tasks, itself or through others.
+    pub starts: bool,
 }
 
 /// What a top-level statement gave, for the REPL to show.
@@ -123,7 +125,7 @@ pub enum Collection {
 
 /// The kind of [`Collection`] the type `ty` is.
 pub fn collection(ty: &Ty) -> Option<Collection> {
-    match ty {
+    match ty.open() {
         Ty::List(_) => Some(Collection::List),
         Ty::Bytes => Some(Collection::Bytes),
         Ty::Named(name, _) if &**name == "Map" => Some(Collection::Map),
@@ -231,6 +233,7 @@ impl Facts {
                 self.plain(ret),
                 eff.clone(),
             ),
+            Ty::Lent(ty) => Ty::Lent(self.plain(ty).into()),
             Ty::Named(name, args) => match self.refined(ty) {
                 Some(base) => base.clone(),
                 None => Ty::Named(name.clone(), args.iter().map(|a| self.plain(a)).collect()),
@@ -255,7 +258,7 @@ impl Facts {
     fn affine_in(&self, ty: &Ty, resource: Option<u32>, seen: &mut Vec<Rc<str>>) -> bool {
         let (name, args) = match ty {
             // A list of resources owns them.
-            Ty::List(item) => return self.affine_in(item, resource, seen),
+            Ty::List(item) | Ty::Lent(item) => return self.affine_in(item, resource, seen),
             // So does a tuple, as a record.
             Ty::Tuple(parts) => return parts.iter().any(|p| self.affine_in(p, resource, seen)),
             Ty::Named(name, args) => (name, args),
@@ -350,6 +353,8 @@ pub struct Checker {
     todos: Vec<Pos>,
     /// Whether each import of the world waits.
     pub(crate) host_async: Vec<bool>,
+    /// How many expressions the inputs so far have.
+    notes: u32,
     /// The values of the program's `const`s, once [`crate::comptime::build`]
     /// worked them out.
     pub built: Rc<crate::comptime::Constants>,
@@ -403,6 +408,7 @@ impl Checker {
             before: Rc::default(),
             todos: Vec::new(),
             host_async: Vec::new(),
+            notes: 0,
             built: Rc::default(),
         };
         let prelude = checker.keep(Ok(prelude), &[PRELUDE]);
@@ -462,6 +468,7 @@ impl Checker {
     fn keep(&mut self, result: Result<Encoded, Refusal>, texts: &[&str]) -> Result<Checked, Refusal> {
         let given = result.inspect_err(|refusal| self.todos.clone_from(&refusal.todos))?;
         let mut reader = given.checked(self.facts.clone());
+        reader.notes = self.notes;
         let defined = reader.defined();
         let mut facts = Facts::clone(&self.facts);
         facts.add(defined);
@@ -473,6 +480,7 @@ impl Checker {
         };
         self.todos = reader.places();
         let keepers = reader.list(|reader| reader.text());
+        self.notes = reader.notes;
         drop(reader);
         self.before = std::mem::replace(&mut self.facts, facts);
         Rc::get_mut(&mut self.facts)
@@ -484,6 +492,41 @@ impl Checker {
             def.keeps.set(true);
         }
         Ok(checked)
+    }
+
+    /// The code found more than once in the program last checked
+    /// ([`front::Checker::repeats`]).
+    pub fn repeats(&self, lines: u32) -> Vec<front::wire::Repeat> {
+        self.part.repeats(lines)
+    }
+
+    /// What is wrong with it besides what checking finds ([`front::Checker::problems`]).
+    pub(crate) fn problems(&self, called: Option<&[String]>, repeated: bool) -> Vec<Problem> {
+        self.part.problems(called, repeated)
+    }
+
+    /// What comptime made of it, once its consts are built: each with its value, and the
+    /// copies of its functions with comptime parameters (`squire expand`).
+    pub fn expanded(&self) -> Vec<front::wire::Expanded> {
+        let values = self.built.iter();
+        let values: Vec<_> = values
+            .map(|(name, value)| (name.to_string(), value.as_code().map_err(String::from)))
+            .collect();
+        self.part.expanded(&values)
+    }
+
+    /// What it offers other code ([`crate::package::Source::api`]).
+    pub(crate) fn api(
+        &self,
+        module: Option<&str>,
+        package: Option<&str>,
+    ) -> Result<front::wire::Api, Vec<Problem>> {
+        self.part.api(module, package)
+    }
+
+    /// The WebAssembly module of the program last checked.
+    pub(crate) fn module(&self, given: &front::wire::Given) -> Result<Vec<u8>, String> {
+        self.part.module(given)
     }
 
     /// Whether the function `name` is pure.
@@ -523,6 +566,7 @@ pub fn replace_params(ty: &Ty, with: &[Ty]) -> Ty {
             replace_params(ret, with),
             eff.clone(),
         ),
+        Ty::Lent(ty) => Ty::Lent(replace_params(ty, with).into()),
         Ty::Named(name, args) => Ty::Named(
             name.clone(),
             args.iter().map(|a| replace_params(a, with)).collect(),
@@ -547,9 +591,11 @@ pub fn type_key(ty: &Ty) -> Option<&str> {
         Ty::Str => "Str",
         Ty::Range => "Range",
         Ty::List(_) => "List",
+        Ty::Secret(_) => "Secret",
         Ty::Iter(..) => "Iter",
         Ty::Named(name, _) => name,
-        Ty::Tuple(_) | Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) | Ty::Writer => return None,
+        Ty::Lent(ty) => return type_key(ty),
+        Ty::Tuple(_) | Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) | Ty::Writer | Ty::Started => return None,
     })
 }
 
@@ -561,6 +607,7 @@ fn names_iter(te: &TypeExpr) -> bool {
             params.iter().any(names_iter) || ret.as_deref().is_some_and(names_iter)
         }
         TypeExpr::Tuple(parts) => parts.iter().any(names_iter),
+        TypeExpr::Lent(ty) => names_iter(ty),
     }
 }
 
@@ -576,7 +623,7 @@ pub fn mentions_iter(def: &FnDef) -> bool {
 pub(crate) fn params_in(ty: &Ty, out: &mut Vec<u32>) {
     match ty {
         Ty::Param(i) => out.push(*i),
-        Ty::List(item) | Ty::Iter(item, _) => params_in(item, out),
+        Ty::List(item) | Ty::Iter(item, _) | Ty::Lent(item) => params_in(item, out),
         Ty::Tuple(parts) | Ty::Named(_, parts) => parts.iter().for_each(|p| params_in(p, out)),
         _ => {}
     }

@@ -1,0 +1,295 @@
+// The component model's canonical ABI (`CanonicalABI.md`): how a value of a WIT type is laid
+// out in linear memory, and in core WebAssembly parameters and results.
+//
+// A function's parameters are passed as flat core values, up to 16 of them, and through
+// memory past that; a result is one flat value, or a pointer to memory if it flattens to
+// more. A variant's cases share flat values, joined to a wider type where they differ.
+use @/define/STREAM
+use @/ops/Val
+use @/types/{Ty, Width, option, result}
+
+/// A WIT type, as what a world imports and exports uses it. The types that it holds are
+/// numbers of others in the same list.
+pub enum WorldType {
+    Bool,
+    /// An integer of so many bits.
+    Signed(U8),
+    Unsigned(U8),
+    Float32,
+    Float64,
+    Char,
+    Text,
+    List(U32),
+    Option(U32),
+    /// A type that is missing is Squire's Nil.
+    Result { ok: Option<U32>, err: Option<U32> },
+    Tuple(List<U32>),
+    /// A record or variant, by its number among the world's definitions.
+    Named(U32),
+    /// A handle that owns a resource, and one that is lent it for the call, by the same.
+    Own(U32),
+    Borrow(U32),
+    /// `tuple<stream<u8>, future<result<_, E>>>`, Squire's `Stream<Bytes, E>`, by its number
+    /// among the world's streams.
+    Stream(U32),
+}
+
+/// A record, variant (or WIT `enum`) or resource of a world, with its Squire names.
+pub enum WorldDef {
+    Record { name: Str, fields: List<(Str, U32)> },
+    /// A case with named fields holds a record of them.
+    Enum { name: Str, cases: List<(Str, Option<U32>)> },
+    /// One that the world exports is a class or a resource of the file's.
+    Resource { name: Str, imported: Bool },
+}
+
+/// The same, holding what it is made of.
+pub enum Abi {
+    Bool,
+    Integer(Width),
+    Float32,
+    Float64,
+    Char,
+    Text,
+    List(Abi),
+    Option(Abi),
+    Result { ok: Option<Abi>, err: Option<Abi> },
+    Tuple(List<Abi>),
+    Named(Int),
+    Own(Int),
+    Borrow(Int),
+    Stream(Int),
+}
+
+pub enum Def {
+    Record { name: Str, fields: List<(Str, Abi)> },
+    Enum { name: Str, cases: List<(Str, Option<Abi>)> },
+    Resource { name: Str, imported: Bool },
+}
+
+/// The definitions that types go by, and what each kind of stream can end with.
+pub record Abis { defs: List<Def>, streams: List<Option<Abi>> }
+
+/// The type with this number of `all`.
+pub fn abi(all: List<WorldType>, at: U32) -> Abi {
+    let maybe = fn(held: Option<U32>) { held.map(fn(n) { abi(all, n) }) }
+    match all[int(at)] {
+        .Bool => .Bool,
+        .Signed(bits) => .Integer(match bits { 8 => .S8, 16 => .S16, 32 => .S32, _ => .S64 }),
+        .Unsigned(bits) => .Integer(match bits { 8 => .U8, 16 => .U16, 32 => .U32, _ => .U64 }),
+        .Float32 => .Float32,
+        .Float64 => .Float64,
+        .Char => .Char,
+        .Text => .Text,
+        .List(item) => .List(abi(all, item)),
+        .Option(held) => .Option(abi(all, held)),
+        .Result { ok, err } => .Result { ok: maybe(ok), err: maybe(err) },
+        .Tuple(parts) => .Tuple(parts.iter().map(fn(part) { abi(all, part) }).to_list()),
+        .Named(n) => .Named(int(n)),
+        .Own(n) => .Own(int(n)),
+        .Borrow(n) => .Borrow(int(n)),
+        .Stream(n) => .Stream(int(n)),
+    }
+}
+
+pub fn Abis.new(types: List<WorldType>, defs: List<WorldDef>, streams: List<Option<U32>>) -> Abis {
+    let maybe = fn(held: Option<U32>) { held.map(fn(n) { abi(types, n) }) }
+    let known = defs.iter().map(fn(def) {
+        match def {
+            .Record { name, fields } => Def.Record { name, fields: fields.iter().map(fn(field) { (field.0, abi(types, field.1)) }).to_list() },
+            .Enum { name, cases } => Def.Enum { name, cases: cases.iter().map(fn(case) { (case.0, maybe(case.1)) }).to_list() },
+            .Resource { name, imported } => Def.Resource { name, imported },
+        }
+    })
+    Abis { defs: known.to_list(), streams: streams.iter().map(maybe).to_list() }
+}
+
+pub fn Def.name(self) -> Str { match self { .Record { name, .. } | .Enum { name, .. } | .Resource { name, .. } => name } }
+
+/// A core WebAssembly type that a flat value has.
+pub enum Core { I32, I64, F32, F64 }
+
+pub fn Core.val(self) -> Val { match self { .I32 => .I32, .I64 => .I64, .F32 => .F32, .F64 => .F64 } }
+
+pub fn core_vals(cores: List<Core>) -> List<Val> { cores.iter().map(Core.val).to_list() }
+
+/// The most flat values that a function's parameters take before they go through memory, and
+/// those of an async import.
+pub let MOST_PARAMS = 16
+pub let MOST_ASYNC_PARAMS = 4
+
+/// `n`, or the next multiple of `align` after it.
+pub fn align_to(n: Int, align: Int) -> Int { (n + align - 1) / align * align }
+
+/// How many bytes hold which of so many cases a value is.
+pub fn discriminant_size(cases: Int) -> Int { if cases <= 256 { 1 } else if cases <= 65536 { 2 } else { 4 } }
+
+/// The type that a flat value shared by two cases has.
+fn Core.joined(self, with: Core) -> Core {
+    match (self, with) {
+        _ if self == with => self,
+        (.I32, .F32) | (.F32, .I32) => .I32,
+        _ => .I64,
+    }
+}
+
+/// What is laid out as a record is: the types of its parts.
+pub fn Abis.parts(self, ty: Abi) -> Option<List<Abi>> {
+    match ty {
+        .Tuple(parts) => Some(parts),
+        .Named(n) => match self.defs[n] { .Record { fields, .. } => Some(fields.iter().map(fn(field) { field.1 }).to_list()), _ => None },
+        _ => None,
+    }
+}
+
+/// The cases of an Option, a Result or an enum, in the ABI's order.
+pub fn Abis.cases(self, ty: Abi) -> List<(Str, Option<Abi>)> {
+    match ty {
+        .Option(held) => [("None", None), ("Some", Some(held))],
+        .Result { ok, err } => [("Ok", ok), ("Err", err)],
+        .Named(n) => match self.defs[n] { .Enum { cases, .. } => cases, _ => [] },
+        _ => [],
+    }
+}
+
+/// The core types that a value flattens to.
+pub fn Abis.flat(self, ty: Abi) -> List<Core> {
+    match ty {
+        .Integer(.S64 | .U64) => [.I64],
+        .Bool | .Integer(_) | .Char | .Own(_) | .Borrow(_) => [.I32],
+        .Float32 => [.F32],
+        .Float64 => [.F64],
+        // A stream is two handles.
+        .Text | .List(_) | .Stream(_) => [.I32, .I32],
+        _ => match self.parts(ty) { Some(parts) => self.flat_all(parts), None => self.flat_cases(self.cases(ty)) },
+    }
+}
+
+/// Those that values one after another flatten to.
+pub fn Abis.flat_all(self, types: List<Abi>) -> List<Core> {
+    var flat: List<Core> = []
+    for ty in types {
+        flat = flat + self.flat(ty)
+    }
+    flat
+}
+
+fn Abis.flat_cases(self, cases: List<(Str, Option<Abi>)>) -> List<Core> {
+    var flat = [Core.I32]
+    for (_, held) in cases {
+        let its = match held { Some(ty) => self.flat(ty), None => [] }
+        for (i, core) in its.iter().enumerate() {
+            if i + 1 < flat.len() {
+                flat[i + 1] = flat[i + 1].joined(core)
+            } else {
+                flat.push(core)
+            }
+        }
+    }
+    flat
+}
+
+/// The flat parameters of a function that takes these, or None if they go through memory: then
+/// the one parameter is where they are, laid out as a record.
+pub fn Abis.flat_params(self, params: List<Abi>, most: Int) -> Option<List<Core>> {
+    let flat = self.flat_all(params)
+    if flat.len() > most { None } else { Some(flat) }
+}
+
+/// A function's flat result, if it is not in memory.
+pub fn Abis.flat_result(self, result: Option<Abi>) -> Option<List<Core>> { match result { Some(ty) => self.flat_params([ty], 1), None => Some([]) } }
+
+/// A value's size and alignment in memory.
+pub fn Abis.layout(self, ty: Abi) -> (Int, Int) {
+    match ty {
+        .Bool => (1, 1),
+        .Integer(width) => (width.bits() / 8, width.bits() / 8),
+        .Float32 | .Char | .Own(_) | .Borrow(_) => (4, 4),
+        .Float64 => (8, 8),
+        .Text | .List(_) | .Stream(_) => (8, 4),
+        _ => match self.parts(ty) {
+            Some(parts) => self.layout_all(parts),
+            None => {
+                let align = self.cases_align(ty)
+                var most = 0
+                for (_, held) in self.cases(ty) {
+                    if let Some(held_ty) = held {
+                        most = max(most, self.layout(held_ty).0)
+                    }
+                }
+                (align_to(n: self.payload_at(ty) + most, align), align)
+            }
+        },
+    }
+}
+
+/// The size and alignment of values one after another.
+pub fn Abis.layout_all(self, types: List<Abi>) -> (Int, Int) {
+    var size = 0
+    var most = 1
+    for (ty, at) in self.places(types) {
+        let (needed, align) = self.layout(ty)
+        size = at + needed
+        most = max(most, align)
+    }
+    (align_to(n: size, align: most), most)
+}
+
+/// Values one after another, each with where it is.
+pub fn Abis.places(self, types: List<Abi>) -> List<(Abi, Int)> {
+    var at = 0
+    types.iter().map(fn(ty) {
+        let (size, align) = self.layout(ty)
+        let start = align_to(n: at, align)
+        at = start + size
+        (ty, start)
+    }).to_list()
+}
+
+fn Abis.cases_align(self, ty: Abi) -> Int {
+    let cases = self.cases(ty)
+    var most = discriminant_size(cases.len())
+    for (_, held) in cases {
+        if let Some(held_ty) = held {
+            most = max(most, self.layout(held_ty).1)
+        }
+    }
+    most
+}
+
+/// Where what a case holds is, from the start of the value.
+pub fn Abis.payload_at(self, ty: Abi) -> Int { self.cases_align(ty) }
+
+/// The Squire type that a WIT type is.
+pub fn Abis.squire(self, ty: Abi) -> Ty {
+    let or_nil = fn(held: Option<Abi>) { match held { Some(known) => self.squire(known), None => Ty.Nil } }
+    match ty {
+        .Bool => .Bool,
+        .Integer(width) => .Integer(width),
+        .Float32 | .Float64 => .Float,
+        .Char => .Char,
+        .Text => .Str,
+        .List(.Integer(.U8)) => .Bytes,
+        .List(item) => .List(self.squire(item)),
+        .Option(held) => option(self.squire(held)),
+        .Result { ok, err } => result(ok: or_nil(ok), err: or_nil(err)),
+        .Tuple(parts) => .Tuple(parts.iter().map(fn(part) { self.squire(part) }).to_list()),
+        .Named(n) | .Own(n) | .Borrow(n) => .Named { name: self.defs[n].name(), args: [] },
+        .Stream(n) => .Named { name: STREAM, args: [.Bytes, or_nil(self.streams[n])] },
+    }
+}
+
+/// What a stream of this kind ends with.
+pub fn Abis.ending(self, stream: Int) -> Abi { .Result { ok: None, err: self.streams[stream] } }
+
+/// Whether a value of the type can hold a stream.
+pub fn Abis.has_stream(self, ty: Abi) -> Bool {
+    match ty {
+        .Stream(_) => true,
+        .List(held) | .Option(held) => self.has_stream(held),
+        _ => match self.parts(ty) {
+            Some(parts) => parts.iter().any(fn(part) { self.has_stream(part) }),
+            None => self.cases(ty).iter().any(fn(case) { match case.1 { Some(held) => self.has_stream(held), None => false } }),
+        },
+    }
+}

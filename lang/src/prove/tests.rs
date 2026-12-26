@@ -40,7 +40,11 @@ fn finds(source: &str, proved: &[&str], checked: &[&str]) {
         those.map(|(what, _)| what.as_str()).collect()
     };
     assert_eq!(of(Outcome::Proved), proved, "proved, of\n{source}");
-    assert_eq!(of(Outcome::Checked), checked, "checked, of\n{source}");
+    let some = found
+        .iter()
+        .filter(|(_, o)| matches!(o, Outcome::Checked | Outcome::InPart(..)));
+    let some: Vec<&str> = some.map(|(what, _)| what.as_str()).collect();
+    assert_eq!(some, checked, "checked, of\n{source}");
 }
 
 /// The mistakes in `source`, each with its line.
@@ -96,6 +100,41 @@ fn programs_it_proves_whole() {
         count += 1;
     }
     assert!(count > 5, "{count} programs");
+}
+
+#[test]
+fn taking_an_item() {
+    let holds = "fn within(i: Int, n: Int) -> Int requires i < n { i }\n";
+    // The index was right, but only once the new value is there.
+    finds(
+        &format!(
+            "{holds}fn f(own xs: List<Int>, i: Int) -> Int {{ replace(xs[i], within(i, n: xs.len())) }}\nprint(f([1], 0))"
+        ),
+        &[],
+        &["within requires i < n"],
+    );
+    finds(
+        &format!(
+            "{holds}fn f(own xs: List<Int>, i: Int) -> Int {{ let _ = replace(xs[i], 5)\nwithin(i, n: xs.len()) }}\nprint(f([1], 0))"
+        ),
+        &["within requires i < n"],
+        &[],
+    );
+    // The list that lost its item is gone: this one is empty.
+    for change in [
+        "let _ = replace(xs[0], { xs = []; 1 })",
+        "xs[0] = { xs = []; 1 }",
+        "let _ = replace(xs[{ xs = []; 0 }], 1)",
+        "xs.push({ xs = []; 1 })",
+    ] {
+        finds(
+            &format!(
+                "{holds}fn f() -> Int {{ var xs = [1]\n{change}\nwithin(i: 0, n: xs.len()) }}\nprint(f())"
+            ),
+            &[],
+            &["within requires i < n"],
+        );
+    }
 }
 
 #[test]
@@ -375,6 +414,228 @@ fn an_object_seen_while_it_is_broken() {
     );
 }
 
+/// While one rule of an object may be broken, the others are still true, and
+/// what is only about fields that never change always is.
+#[test]
+fn a_rule_that_is_not_broken() {
+    let class = "class K { size: Int, var n: Int, var m: Int, invariant size > 0 && n > 0, invariant m > 0 }\n\
+                 fn a(n: Int) -> Int requires n > 0 { n }\n\
+                 fn b(n: Int) -> Int requires n > 0 { n }\n\
+                 fn c(n: Int) -> Int requires n > 0 { n }\n\
+                 fn look(k: K) -> Int { print(a(k.size))\nprint(b(k.m))\nc(k.n) }\n\
+                 let k = K { size: 1, n: 1, m: 1 }\n";
+    let breaks = |n: i32| {
+        format!(
+            "{class}fn K.go(self) -> Int {{ self.n = {n}\nlet x = look(self)\nself.n = 1\nx }}\nprint(k.go())"
+        )
+    };
+    let found = try_checks(&breaks(0)).unwrap();
+    let outcome = |what: &str| found.iter().find(|(shown, _)| shown == what).unwrap().1;
+    assert_eq!(outcome("a requires n > 0"), Outcome::Proved);
+    assert_eq!(outcome("b requires n > 0"), Outcome::Proved);
+    fails(&breaks(0), "c requires n > 0");
+    // Another object of the type is as good as this one.
+    fails(
+        &format!(
+            "{class}fn other() -> Int {{ c(k.n) }}\nfn K.go(self) -> Int {{ self.n = 0\nlet x = other()\nself.n = 1\nx }}\nprint(k.go())"
+        ),
+        "c requires n > 0",
+    );
+    // One of these rules is about both.
+    fails(
+        "class K { size: Int, var n: Int, invariant n < size }\n\
+         fn a(n: Int) -> Int requires n > 0 { n }\n\
+         fn look(k: K) -> Int { a(k.size - k.n) }\n\
+         fn K.go(self) -> Int { self.n = 9\nlet x = look(self)\nself.n = 0\nx }\n\
+         print(K { size: 1, n: 0 }.go())",
+        "a requires n > 0",
+    );
+}
+
+/// A rule is not known of an object before it was checked, and what looks as
+/// it is checked cannot count on it.
+#[test]
+fn a_lasting_rule_as_it_is_checked() {
+    for rules in [
+        "invariant fine(self), invariant n > 0",
+        "invariant n > 0 && fine(self)",
+    ] {
+        let source = format!(
+            "class K {{ n: Int, {rules} }}\nfn a(n: Int) -> Int requires n > 0 {{ n }}\n\
+             fn fine(k: K) -> Bool {{ a(k.n) > 0 }}\nprint(K {{ n: 0 }}.n)"
+        );
+        let found = try_checks(&source).unwrap();
+        let what = found.iter().find(|(shown, _)| shown == "a requires n > 0");
+        assert!(matches!(what, Some((_, Outcome::Checked))), "{found:?}");
+    }
+}
+
+/// Every field that a method changes counts, not only the first, for code that
+/// a `drop` runs before it is done.
+#[test]
+fn a_second_field_that_breaks_a_rule() {
+    let source = "class K { var a: Int, var b: Int, invariant a > 0, invariant b > 0 }\n\
+                  let k = K { a: 1, b: 1 }\nresource R { n: Int }\n\
+                  fn need(n: Int) -> Int requires n > 0 { n }\n\
+                  fn R.drop(self) { print(need(k.b)) }\n\
+                  fn K.go(self) { self.a = 2\nself.b = 0\nif self.a > 0 { let r = R { n: 1 }\nprint(r.n) }\nself.b = 1 }\n\
+                  k.go()";
+    fails(source, "need requires n > 0");
+}
+
+/// The same of what the language checks: an index, an overflow, a division.
+#[test]
+fn a_check_in_what_a_rule_calls() {
+    for (rule, code, n, error) in [
+        (
+            "n >= 0 && n < 3",
+            "let xs = [1, 2, 3]\nxs[k.n] > 0",
+            "100",
+            "out of range",
+        ),
+        ("n < 3", "k.n + 9223372036854775800 > 0", "100", "overflow"),
+        ("n != 0", "5 / k.n > 0", "0", "division by zero"),
+    ] {
+        let source = format!(
+            "class K {{ n: Int, invariant ok(self), invariant {rule} }}\nfn ok(k: K) -> Bool {{ {code} }}\n\
+             fn go(n: Int) {{ let k = K {{ n: n }}\nprint(k.n) }}\ngo({n})"
+        );
+        let found = crate::compile::tests::agree(&source).1;
+        assert!(
+            found.as_ref().is_some_and(|e| e.contains(error)),
+            "{found:?}\n{source}"
+        );
+        let [(indexes, _), (numbers, _)] = built_in(&source);
+        assert_eq!((indexes, numbers), (0, 0), "{source}");
+    }
+}
+
+/// What a rule calls learns nothing of the object that is being checked, also
+/// where a `drop` may run anywhere.
+#[test]
+fn a_rule_that_calls_where_something_ends() {
+    let start =
+        "resource R { n: Int }\nvar count = 0\nfn R.drop(self) { count = 1 }\nfn id(n: Int) -> Int { n }\n";
+    let class = "class K { var v: Int, n: Int, invariant id(v) > 0, invariant n > 0 }\n";
+    fails(
+        &format!(
+            "{start}{class}fn K.dup(self, x: Int) -> K {{ let r = R {{ n: 1 }}\nself.v = r.n + 1\n\
+             let other = K {{ v: 1, n: x }}\nself.v = 1\nother }}\n\
+             fn go(x: Int) {{ print(K {{ v: 1, n: 1 }}.dup(x).n) }}\ngo(0)"
+        ),
+        "K needs n > 0",
+    );
+    // And it still finds what is right.
+    let source = format!(
+        "{start}class K {{ m: Int, n: Int, invariant id(m) > 0, invariant n > 0 }}\n\
+         fn at(xs: List<Int>, i: Int) -> Int requires i < xs.len() {{ xs[0] + i }}\n\
+         fn go(xs: List<Int>) {{ let r = R {{ n: 1 }}\nlet k = K {{ m: 1, n: 1 }}\nprint(k.n + r.n)\n\
+         if xs.len() > 3 {{ print(at(xs, i: 3))\nprint(xs[2]) }} }}\ngo([1, 2, 3, 4])"
+    );
+    finds(
+        &source,
+        &["at requires i < xs.len()", "the rules of the K made here"],
+        &[],
+    );
+}
+
+/// What an Iter asks of a list that others can still change is asked when it
+/// starts.
+#[test]
+fn an_iter_of_a_list_that_shrinks() {
+    for g in [
+        "{ yield xs[1] }",
+        "{ base(xs[1]) }\nfn base(n: Int) -> Iter<Int> { yield n }",
+    ] {
+        let source = format!(
+            "fn g(xs: List<Int>) -> Iter<Int> requires xs.len() > 1 {g}\n\
+             fn go(n: Int) {{ var xs = [1, 2]\nlet it = g(xs)\nif n > 0 {{ print(xs.pop()) }}\nfor x in it {{ print(x) }} }}\n"
+        );
+        fails(&format!("{source}go(1)"), "g requires xs.len() > 1");
+        let other = "fn other(ys: List<Int>) { for x in g(ys) { print(x) } }\nother([1, 2])\ngo(1)";
+        fails(&format!("{source}{other}"), "g requires xs.len() > 1");
+    }
+}
+
+/// What a function gave is not what it gives later, if a function that it is
+/// passed reads what changed.
+#[test]
+fn a_call_that_is_passed_a_closure() {
+    fails(
+        "fn val(f: sync fn() -> Int) -> Int { var t = 0\nfor _i in 0..1 { t += f() }\nt }\n\
+         fn need(n: Int) -> Int requires n > 0 { n }\n\
+         fn go(n: Int) -> Int { var c = 1\nlet f = fn() { c }\nif val(f) > 0 { c = n\nreturn need(val(f)) }\n0 }\nprint(go(0))",
+        "need requires n > 0",
+    );
+}
+
+/// What hands on the Iter of another function runs as the loop starts, too.
+#[test]
+fn an_iter_that_is_handed_on() {
+    let source = "class K { var n: Int }\nfn base(k: K) -> Iter<Int> { yield k.n }\n\
+                  fn g(k: K) -> Iter<Int> requires k.n > 0 { base(k) }\n\
+                  fn go(n: Int) { let k = K { n: 1 }\nlet it = g(k)\nk.n = n\nfor x in it { print(x) } }\n";
+    fails(&format!("{source}go(0)"), "g requires k.n > 0");
+    let other = "fn go2(k: K) { for x in g(k) { print(x) } }\ngo2(K { n: 2 })\ngo(0)";
+    fails(&format!("{source}{other}"), "g requires k.n > 0");
+    // It may never run.
+    fails(
+        "fn need(n: Int) -> Int requires n > 0 { n }\nfn base(n: Int) -> Iter<Int> { yield n }\n\
+         fn g(n: Int) -> Iter<Int> { base(need(n)) }\nfn one(n: Int) -> Int requires n > 0 requires n < 9 { n }\n\
+         fn go(n: Int) { let it = g(n)\nprint(one(n))\nfor x in it { print(x) } }\ngo(0)",
+        "one requires n > 0",
+    );
+}
+
+/// Only the calls that are not proved to be right are checked: in a call, in
+/// what is compiled in place, in an Iter's code, and in what may suspend.
+#[test]
+fn a_call_by_itself() {
+    let big = "print(\"a\")\nprint(\"b\")\nprint(\"c\")\nprint(\"d\")\nprint(\"e\")\n";
+    for f in [
+        "fn f(n: Int) -> Int requires n > 0 { n }".into(),
+        format!("fn f(n: Int) -> Int requires n > 0 {{ {big}n }}"),
+        "fn g(n: Int) -> Iter<Int> requires n > 0 { yield n }\nfn f(n: Int) -> Int { g(3).to_list()[0] + g(n).to_list()[0] }".into(),
+        "fn f(n: Int) -> Int requires n > 0 { await yield_now()\nn }".into(),
+        "fn g<T>(n: Int, t: T) -> T requires n > 0 { t }\nfn f(n: Int) -> Int { g(n, t: \"a\").byte_len() + g(4, t: n) }".into(),
+    ] {
+        let calls = "fn go(n: Int) -> Int { let a = f(3)\nprint(a)\nlet b = f(n)\nprint(b)\na + b + f(5) }\nprint(go(4))\nprint(go(0))";
+        let calls = match f.contains("await") {
+            true => calls.replace("f(", "await f(").replace("go(4)", "await go(4)").replace("go(0)", "await go(0)"),
+            false => calls.into(),
+        };
+        let source = format!("{f}\n{calls}");
+        let (lines, error) = crate::compile::tests::agree(&source);
+        assert!(!lines.is_empty() && error.is_some_and(|e| e.contains("requires")), "{source}");
+    }
+    let shown =
+        |source: &str| -> Vec<Outcome> { try_checks(source).unwrap().into_iter().map(|(_, o)| o).collect() };
+    let f = "fn f(n: Int) -> Int requires n > 0 { n }\nfn go(n: Int) -> Int { f(3) + f(n) + f(5) }\nprint(go(4) + go(2))\n";
+    assert_eq!(shown(f), [Outcome::InPart(2, 3)]);
+    // The value may be called with any number.
+    let value = format!("{f}print([1, 0].iter().map(f).to_list())");
+    assert_eq!(shown(&value), [Outcome::InPart(2, 4)]);
+    fails(&value, "f requires n > 0");
+    // Another function of the same name, and a call that is right for only
+    // one of two.
+    fails(
+        "fn f(n: Int, m: Int) -> Int requires n > 0 requires m > 0 { n }\n\
+         fn go(n: Int) -> Int { f(n: 3, m: n) + f(n: n, m: 3) }\nprint(go(0))",
+        "f requires m > 0",
+    );
+}
+
+/// A way through a method that is only there if the object was broken before.
+#[test]
+fn a_way_that_starts_broken() {
+    let source = "class K { size: Int, var xs: List<Int>, invariant size >= 4 && xs.len() == size }\n\
+                  fn K.go(self) -> Int { if self.xs.len() < 4 { return 0 }\n\
+                  let x = self.xs.pop()\nlook(self)\nself.xs.push(x)\nx }\n\
+                  fn some(n: Int) -> Int requires n > 0 { n }\nfn look(k: K) { print(some(k.size)) }\n\
+                  print(K { size: 4, xs: [1, 2, 3, 4] }.go())";
+    assert_eq!(mistakes(source), []);
+}
+
 #[test]
 fn a_rule_that_reads_a_variable() {
     fails(
@@ -512,6 +773,26 @@ fn keeps(code: &str) -> String {
          fn f() -> Int ensures result == n {{ let old_n = n\n{code}\nold_n }}\nprint(f())\n\
          print(twice(keep) + through(keep) + twice(same(make())) + maker(make) + both(None) + held(Holds {{ code: add }}))"
     )
+}
+
+/// Its result has the type of its own `T` where it is followed, and meets one
+/// that has the caller's.
+#[test]
+fn what_a_generic_function_gives() {
+    let source = "resource File { var n: Int }\n\
+        enum Handle { File(File), Folder(Int) }\n\
+        resource Desk { var all: List<Option<Handle>> }\n\
+        fn failed<T>(why: Str) -> Result<T, Str> { Err(why) }\n\
+        fn closed<T>() -> Result<T, Str> { failed(\"closed\") }\n\
+        fn Desk.at(self, i: Int) -> lent Result<Handle, Str> {\n\
+        if i >= self.all.len() { return closed() }\n\
+        match self.all[i] { Some(handle) => Ok(handle), None => closed() }\n}\n\
+        fn Desk.file_at(self, i: Int) -> lent Result<File, Str> {\n\
+        match self.at(i)? { .File(file) => Ok(file), _ => failed(\"a folder\") }\n}\n\
+        fn far(n: Int) -> Int requires n >= 0 { n }\n\
+        fn Desk.far(self, i: Int) -> Result<Int, Str> { Ok(far(self.file_at(i)?.n)) }\n\
+        print(Desk { all: [Some(.File(File { n: 1 })), None] }.far(0))";
+    finds(source, &[], &["far requires n >= 0"]);
 }
 
 #[test]
@@ -1035,6 +1316,28 @@ fn indexes_and_numbers() {
             (1, 1),
             (0, 0),
         ),
+        // An Iter of a range has numbers in the range.
+        (
+            "fn f(xs: List<Int>) -> Int { var all = 0\nfor i in (0..xs.len()).step_by(2) { all = all ^ xs[i] }\n\
+             for i in (0..xs.len()).rev() { all = all ^ xs[i] }\nfor i in (0..xs.len()).iter() { all = all ^ xs[i] }\nall }\n\
+             print(f([1, 2, 4]), f([]))",
+            (3, 3),
+            (0, 0),
+        ),
+        (
+            "fn f(xs: List<Int>) -> Int { var all = 0\nfor i in (0..xs.len() + 1).step_by(2) { all = all ^ xs[i] }\nall }\n\
+             print(f([1, 2, 4]), f([1, 2]))",
+            (0, 1),
+            (1, 1),
+        ),
+        // What a program has in their place gives anything.
+        (
+            "fn Range.step_by(self, n: Int) -> Iter<Int> { yield n }\n\
+             fn f(xs: List<Int>) -> Int { var all = 0\nfor i in (0..xs.len()).step_by(2) { all = all ^ xs[i] }\nall }\n\
+             print(f([1, 2, 4]), f([1]))",
+            (0, 1),
+            (0, 0),
+        ),
         (
             "fn f(s: Str) -> Str { s.split(\",\")[0] }\nprint(f(\"\"))",
             (1, 1),
@@ -1064,6 +1367,8 @@ fn a_list_that_is_lent_shrinks() {
         "fn h(xs: List<Int>) -> Int { if xs.len() == 2 { for _ in 0..2 { let _ = cut() }\nxs[0] } else { 7 } }\nprint(h(g))",
         "fn C.h(self, xs: List<Int>) -> Int { if xs.len() == 2 { for _ in 0..2 { let _ = self.xs.pop() }\nxs[0] } else { 7 } }\nprint(c.h(c.xs))",
         "fn h<T>(xs: List<T>) -> T { let n = xs.len()\nlet i = both()\nif n == 2 { xs[i] } else { todo(\"no\") } }\nprint(h(g))",
+        // Bytes that are secret in one place, and are the same ones in another.
+        "class K { var key: Secret<Bytes> }\nlet k = K { key: secret(bytes([1])) }\nfn h(key: Secret<Bytes>) -> Int { if key.len() == 1 { let _ = k.key.pop()\nint(key[0].reveal()) } else { 7 } }\nprint(h(k.key))",
         // By a function that it was passed.
         "fn h(xs: List<Int>, k: fn() -> Int) -> Int { if xs.len() == 2 { let i = await k()\nxs[i] } else { 7 } }\nprint(h(xs: g, k: both))",
         // An item of a loop, and what a `match` names.
@@ -1326,6 +1631,13 @@ impl Writer {
         let what = self.number(0);
         out.push_str(&format!("let {was} = {what}\n"));
         code(self, out);
+        // Some ask the same function, which only some of its calls are right
+        // for.
+        if self.dice.below(3) == 0 {
+            let same = self.dice.one(&["equal", "no_less", "no_more"]);
+            out.push_str(&format!("let _ = {same}(a: {what}, b: {was})\n"));
+            return;
+        }
         out.push_str(&format!("let _ = ask{i}(a{i}: {what}, b{i}: {was})\n"));
         let is = self.dice.one(&["==", "==", ">=", "<="]);
         self.asks.push_str(&format!(
@@ -1638,7 +1950,13 @@ impl Writer {
         };
         let small = on(&mut writer, &["self", "self"]);
         let span = on(&mut writer, &["from", "to"]);
-        let cell = on(&mut writer, &["n", "n", "items.len()"]);
+        let mut cell = on(&mut writer, &["n", "n", "items.len()"]);
+        if writer.dice.below(2) == 0 {
+            cell = format!(
+                "{cell}, invariant {}",
+                on(&mut writer, &["n", "items.len()", "1"])
+            );
+        }
         writer.numbers = vec!["self.n".into(), "k".into()];
         let (set, raised) = (writer.number(2), writer.condition(1));
         let raise = writer
@@ -1669,6 +1987,9 @@ impl Writer {
              class Held {{ var at: Map<Int, Int>, var n: Int, invariant n == at.len() }}\n\
              fn Held.fill(self, k: Int) {{ for i in 0..min(k, 3) {{ self.at.insert(i, k)\n{healed} }}\nself.n = self.at.len() }}\n\
              fn steps(cell: Cell, bag: Bag, k: Int) -> Iter<Int>\n             requires {steps}\n{{ yield 1\ncell.set(k)\nyield 2\nbag.n = k\nyield 3 }}\n\
+             fn equal(a: Int, b: Int) -> Int\nrequires a == b\n{{ a - b }}\n\
+             fn no_less(a: Int, b: Int) -> Int\nrequires a >= b\n{{ a - b }}\n\
+             fn no_more(a: Int, b: Int) -> Int\nrequires a <= b\n{{ a - b }}\n\
              fn twice(g: fn(Int) -> Int) -> Int {{ await g(1) + await g(2) }}\n\
              fn same(g: fn(Int) -> Int) -> fn(Int) -> Int {{ g }}\n\
              fn pick(k: Int) -> Option<Int>\n\
@@ -1813,7 +2134,11 @@ fn nothing_proved_fails() {
                 Failed::Contract(what) => {
                     let known = found.iter().find(|(shown, _)| shown == what);
                     let (_, outcome) = known.unwrap_or_else(|| panic!("no {what} for {error}\n{source}"));
-                    assert_eq!(*outcome, Outcome::Checked, "seed {seed}: {error}\n{source}");
+                    match outcome {
+                        // The compiled program checks this call too.
+                        Outcome::InPart(..) => drop(crate::compile::tests::agree(&source)),
+                        _ => assert_eq!(*outcome, Outcome::Checked, "seed {seed}: {error}\n{source}"),
+                    }
                 }
                 // Which of the places that check it failed, the error does
                 // not say, but the compiled program does the same.
@@ -1830,4 +2155,43 @@ fn nothing_proved_fails() {
     );
     assert!(proved * 10 > all, "{proved} of {all} proved");
     assert!(failures > programs * 2, "{failures} failures in {programs}");
+}
+
+/// What each condition of an if says is known in those after it and in the
+/// block, and nothing of it in the else.
+#[test]
+fn conditions_that_name_parts() {
+    let small = "fn small(n: Int) -> Int requires n >= 0 && n < 10 { n }\n";
+    let known = |code: &str| {
+        finds(
+            &format!("{small}{code}"),
+            &["small requires n >= 0 && n < 10"],
+            &[],
+        )
+    };
+    let open = |code: &str| {
+        finds(
+            &format!("{small}{code}"),
+            &[],
+            &["small requires n >= 0 && n < 10"],
+        )
+    };
+    known(
+        "fn f(x: Option<Int>, y: Int) -> Int { if y < 10 and let Some(n) = x and n < y && n >= 0 { small(n) } else { 0 } }",
+    );
+    known(
+        "fn f(x: Option<Int>, y: Int) -> Int { if let m = y - 1 and m > 0 && m < 5 and let Some(_) = x { small(y) } else { 0 } }",
+    );
+    known(
+        "fn f(x: Option<Int>, y: Int) -> Int { if y >= 0 && y < 10 { if let Some(n) = x and n > y { n } else { small(y) } } else { 0 } }",
+    );
+    open(
+        "fn f(x: Option<Int>, y: Int) -> Int { if let Some(n) = x and y >= 0 && y < 10 { n } else { small(y) } }",
+    );
+    open(
+        "fn f(x: Option<Int>, y: Int) -> Int { if let Some(n) = x and n >= 0 && y < 10 { small(n) } else { 0 } }",
+    );
+    known(
+        "fn f(xs: List<Int>) -> Int { var i = 0\nwhile let Some(x) = xs.get(i) and i < 9 { i += 1\nif x == 0 { return small(i) } }\n0 }",
+    );
 }

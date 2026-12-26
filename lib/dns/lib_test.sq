@@ -1,0 +1,85 @@
+// Tests of lib.sq.
+
+// A record of the name at `at` in the message.
+fn record_of(at: Int, kind: U16, data: Bytes, keep: Int = 60) -> Bytes {
+    let start = Start { kind, class_: INTERNET, keep: u32(keep), size: u16(data.len()) }
+    bytes([0xc0, u8(at)]) + start.to_bytes() + data
+}
+
+test "a query asks for a name's addresses" {
+    assert_eq(query(0x1234, "a.test")?.hex(), "123401000001000000000000" + "0161047465737400" + "00010001")
+    for name in ["", "a..b", "a.", "{bytes(64).hex()}.test"] {
+        assert_eq(query(1, name), Err("{name} is not a name that DNS can have"))
+    }
+}
+
+test "addresses are those of the name, or of what it is an alias of" {
+    let one = bytes([10, 0, 0, 1])
+    let two = bytes([10, 0, 0, 2])
+    let plain = reply("A.test", 0, [record_of(12, ADDRESS, one), record_of(12, ADDRESS, two)])
+    assert_eq(answer(plain, 7, "a.Test"), Ok(Some(Answer { addresses: [one, two], keep: 60 })))
+    // `a.test` is an alias of `b.test`, whose name is at 36 and ends in a
+    // pointer to `test`. What is said of `test` itself, at 14, does not count.
+    let alias = record_of(12, ALIAS, bytes([1, 98, 0xc0, 14]), keep: 30)
+    let through = reply("a.test", 0, [alias, record_of(14, ADDRESS, one), record_of(36, ADDRESS, two)])
+    assert_eq(answer(through, 7, "a.test"), Ok(Some(Answer { addresses: [two], keep: 30 })))
+}
+
+test "a reply to something else does not count" {
+    let good = reply("a.test", 0, [record_of(12, ADDRESS, bytes(4))])
+    assert_eq(answer(good, 8, "a.test"), Ok(None))
+    assert_eq(answer(good, 7, "b.test"), Ok(None))
+    assert_eq(answer(query(7, "a.test")?, 7, "a.test"), Ok(None))
+    // Nor does one that is cut anywhere, or whose names go around in circles.
+    for size in 0..good.len() {
+        assert_eq(answer(good[0..size], 7, "a.test"), Ok(None))
+    }
+    let circle = reply("a.test", 0, [bytes([0xc0, 24]) + bytes(20)])
+    assert_eq(answer(circle, 7, "a.test"), Ok(None))
+}
+
+test "a lookup can fail" {
+    for (flags, why) in [
+        (3, "a.test does not exist (DNS)"),
+        (2, "the DNS server failed to look up a.test (error 2)"),
+        (0x200, "the DNS server failed to look up a.test (error 0)"),
+        (0, "a.test has no IPv4 address (DNS)"),
+    ] {
+        assert_eq(answer(reply("a.test", flags, []), 7, "a.test"), Err(why))
+    }
+}
+
+test "a reply cannot take much memory with long names or many aliases" {
+    let address = record_of(12, ADDRESS, bytes([1, 2, 3, 4]))
+    // An alias to a name of some labels of 63 letters.
+    let long = fn(labels: Int) {
+        var name = bytes(0)
+        for _ in 0..labels { name.push_bytes(bytes([u8(63)]) + bytes(63)) }
+        record_of(12, ALIAS, name + bytes(1))
+    }
+    let read = fn(records: List<Bytes>) { answer(reply("squire.test", 0, records), 7, "squire.test") }
+    let found = Ok(Some(Answer { addresses: [bytes([1, 2, 3, 4])], keep: 60 }))
+    assert_eq(read([long(3), address]), found)
+    assert_eq(read([long(4), address]), Ok(None))
+    let alias = record_of(12, ALIAS, bytes([0xc0, 12]))
+    let aliases = fn(count: Int) { (0..count).iter().map(fn(_) { alias }).to_list() }
+    assert_eq(read(aliases(MAX_ALIASES) + [address]), found)
+    assert_eq(read(aliases(MAX_ALIASES + 1) + [address]), Ok(None))
+}
+
+test "a reply cannot take much time with many pointers or addresses" {
+    let address = record_of(12, ADDRESS, bytes([1, 2, 3, 4]))
+    let found = answer(reply("a.test", 0, [address].repeat(MAX_ADDRESSES + 1)), 7, "a.test")?.ok_or("no answer")?
+    assert_eq(found.addresses.len(), MAX_ADDRESSES)
+    // The first record has pointers, each to the one before it and the first
+    // to the name. The second's own name is the last of them.
+    let read = fn(count: Int) {
+        // The question ends at 24, and the record's data starts 12 after that.
+        var chain = bytes([0xc0, 12])
+        for i in 1..count { chain.push_bytes(bytes([0xc0, u8(36 + 2 * (i - 1))])) }
+        let last = record_of(36 + 2 * (count - 1), ADDRESS, bytes([1, 2, 3, 4]))
+        answer(reply("a.test", 0, [record_of(12, 99, chain), last]), 7, "a.test").map(fn(some) { some is Some(_) })
+    }
+    // The record's own pointer to the chain is one too.
+    assert_eq((read(MAX_POINTERS - 1), read(MAX_POINTERS)), (Ok(true), Ok(false)))
+}

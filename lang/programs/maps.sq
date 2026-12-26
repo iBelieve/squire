@@ -492,16 +492,16 @@ print(orders(Level.Low, .High), orders(Level.High, .High), orders(Level.Custom, 
 print(orders(Some(1), None), orders(None, Some("")), orders(Some(Some(1)), Some(None)), orders(Some(Level.Custom), Some(.Low)))
 print(orders(Some(2), Some(10)), Level.cases().sort() == Level.cases())
 // In records and tuples, and as a key.
-record Task { level: Level, due: Option<Int>, name: Str }
-const tasks = [
-    Task { level: .High, due: Some(3), name: "a" },
-    Task { level: .Custom, due: None, name: "b" },
-    Task { level: .Low, due: Some(1), name: "c" },
-    Task { level: .High, due: None, name: "d" },
-    Task { level: .Low, due: Some(1), name: "b" },
+record Job { level: Level, due: Option<Int>, name: Str }
+const jobs = [
+    Job { level: .High, due: Some(3), name: "a" },
+    Job { level: .Custom, due: None, name: "b" },
+    Job { level: .Low, due: Some(1), name: "c" },
+    Job { level: .High, due: None, name: "d" },
+    Job { level: .Low, due: Some(1), name: "b" },
 ]
-let names = fn(tasks: List<Task>) { tasks.iter().map(fn(t) { t.name }).to_list() }
-print(names(tasks.sort()), names(tasks.sort_by(fn(t) { t.level })), names(tasks.sort_by(fn(t) { (t.due, t.name) })))
+let names = fn(jobs: List<Job>) { jobs.iter().map(fn(t) { t.name }).to_list() }
+print(names(jobs.sort()), names(jobs.sort_by(fn(t) { t.level })), names(jobs.sort_by(fn(t) { (t.due, t.name) })))
 print((Level.High, 1) < (.Custom, 0), (1, Some('a')) > (1, None))
 // Any other enum by a key.
 enum Shape { Circle(Int), Dot }

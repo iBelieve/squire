@@ -168,10 +168,8 @@ fn Purity.eqs_are_pure(self, program: List<Stmt>) -> Result<Nil, Problem> {
         // The code of one from before is not this input's.
         var at = end_of(program, Pos { line: 1, col: 1 })
         for stmt in program {
-            if let .Impl(def) = stmt.kind {
-                if def.trait_name.means == "Eq" && def.target.means == name {
-                    at = def.methods[0].at
-                }
+            if let .Impl(def) = stmt.kind and def.trait_name.means == "Eq" && def.target.means == name {
+                at = def.methods[0].at
             }
         }
         return Err(wrong(at, "{name}.eq says whether two values are equal, so it can only look at them, but it {does}"))
@@ -277,14 +275,14 @@ fn Expr.is_self(self) -> Bool { match self.kind { .Var(name) => name.means == "s
 /// A class with a field that can change that values of `ty` are, or hold. A Map is a value,
 /// for all that the prelude has a class for it.
 fn Known.changing_in(self, ty: Ty) -> Option<Str> {
-    var seen: Set<Str> = Set()
+    var seen: Set<Ty> = Set()
     var next = [ty]
     while next.len() > 0 {
         let parts = match next.pop() {
             .List(item) => [item],
             .Tuple(parts) => parts,
-            .Named { name, args } if !seen.contains(Ty.Named { name, args }.unique()) => {
-                seen.insert(Ty.Named { name, args }.unique())
+            .Named { name, args } if !seen.contains(Ty.Named { name, args }) => {
+                seen.insert(Ty.Named { name, args })
                 match self.types.get(name) {
                     Some(_) if collection(Ty.Named { name, args }) is Some(_) => args,
                     Some(info) if info.is_class && info.vars.len() > 0 => {

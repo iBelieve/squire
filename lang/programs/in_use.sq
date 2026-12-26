@@ -354,27 +354,6 @@ await at_once([
     fn() { birthday() }
 ])
 ---
-// A local variable given a new value, or taken, by a later argument.
-resource File { name: Str }
-fn File.drop(self) { print("closing {self.name}") }
-fn both(a: File, b: Str) { print("using {a.name} with {b}") }
-fn eat(own file: File) -> Str { "eaten {file.name}" }
-fn renew() {
-    var file = File { name: "a" }
-    both(file, if file.name == "a" {
-        file = File { name: "b" }
-        "new"
-    } else { "old" })
-    print("now {file.name}")
-}
-renew()
-fn give() {
-    let file = File { name: "d" }
-    both(file, eat(file))
-}
-give()
-print("end")
----
 // The loop's own task cannot change its list, also once another did.
 var xs = [1, 2, 3]
 fn add(x: Int) { xs.push(x) }
@@ -444,4 +423,36 @@ fn walk() {
     }
 }
 await at_once([fn() { await walk() }, fn() { close_all() }])
+print("end")
+---
+// An item of a list taken, or replaced, by a later argument or another task.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn File.read(self) -> Str {
+    await yield_now()
+    self.name
+}
+resource Desk { var files: List<Option<File>>, var trays: List<File> }
+let desk = Desk { files: [Some(File { name: "a" }), None], trays: [File { name: "b" }] }
+fn both(a: File, b: Str) { print("using {a.name} with {b}") }
+fn Desk.renew(self, name: Str) -> Str {
+    let old = replace(self.trays[0], File { name: name })
+    "{name} for {old.name}"
+}
+fn renew(name: Str) -> Str { desk.renew(name) }
+both(desk.trays[0], renew("c"))
+print("now {desk.trays[0].name}")
+fn read() -> Str {
+    match desk.files[0] {
+        Some(file) => await file.read(),
+        None => "nothing"
+    }
+}
+fn Desk.remove(self) -> Option<File> { take(self.files[0]) }
+fn remove() -> Str {
+    let file = desk.remove()
+    "took {file}"
+}
+print(await at_once([fn() { await read() }, fn() { remove() }]))
+print(await read())
 print("end")

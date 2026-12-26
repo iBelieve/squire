@@ -87,20 +87,6 @@ pub fn words(line: Str) -> Result<List<Str>, Str> {
     Ok(words)
 }
 
-/// `text`, with spaces after it if it is shorter than `width` characters.
-pub fn pad_end(text: Str, width: Int) -> Str {
-    "{text}{spaces(width - text.char_len())}"
-}
-
-/// `text`, with spaces before it if it is shorter than `width` characters.
-pub fn pad_start(text: Str, width: Int) -> Str {
-    "{spaces(width - text.char_len())}{text}"
-}
-
-fn spaces(n: Int) -> Str {
-    [" "].repeat(max(n, 0)).join("")
-}
-
 test "lines are cut, and safe for a terminal" {
     let body = bytes("a\tb{char(27)}[31m\r\nline 2\n") + bytes([u8(255)]) + bytes("\nlast")
     assert_eq(text_lines(body, 6), ["a b?[3", "line 2", "?", "last"])
@@ -128,9 +114,4 @@ test "words are what is between spaces" {
     assert_eq(words(r#"cat "a b" fat2:"c  d"/e "" f"#), Ok(["cat", "a b", "fat2:c  d/e", "", "f"]))
     assert_eq(words(r#"echo \"a b\" "\"" c\d"#), Ok(["echo", "\"a", "b\"", "\"", r"c\d"]))
     assert_eq(words(r#"cat "a b"#), Err("a \" has no other one after it"))
-}
-
-test "padding fills up to a width, and never cuts" {
-    assert_eq([pad_end("ab", 4), pad_end("abcde", 4)], ["ab  ", "abcde"])
-    assert_eq([pad_start("12", 4), pad_start("12345", 4)], ["  12", "12345"])
 }

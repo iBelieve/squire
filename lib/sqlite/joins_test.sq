@@ -1,0 +1,566 @@
+// Tests of queries on more than one table. The answers are SQLite's: the tests
+// in crates/store ask it the same.
+use @/database/Database
+use @/file/Memory
+use @/lib_test/outcome
+use @/value/Value
+
+fn tables() -> Result<Database<Memory>, Str> {
+    let db = Database.open(file: Memory(bytes(0)), journal: Memory(bytes(0)))?
+    for sql in [
+        "CREATE TABLE t(a, b)",
+        "INSERT INTO t VALUES (1, 'x'), (2, 'Y'), (3, NULL), (NULL, 'z'), (2, 'y'), (2.5, 'x'), ('2', 'q')",
+        "CREATE TABLE u(a INT, c TEXT COLLATE NOCASE)",
+        "INSERT INTO u VALUES (1, 'X'), (2, 'Q'), (5, 'y'), (NULL, NULL), (2, 'q')",
+        "CREATE TABLE v(id INTEGER PRIMARY KEY, a REAL, d)",
+        "INSERT INTO v VALUES (1, 1, 'one'), (2, 2.5, 'X'), (5, 5, NULL), (7, 2, 2)",
+        "CREATE TABLE w(k TEXT, n INT, PRIMARY KEY(k, n)) WITHOUT ROWID",
+        "INSERT INTO w VALUES ('a', 1), ('b', 1), ('b', 2), ('x', 5)",
+        "CREATE TABLE empty(e, a)",
+        "CREATE VIEW va AS SELECT a, b || '!' AS bang, a + 1 FROM t WHERE a IS NOT NULL",
+        "CREATE VIEW vb(p, a) AS SELECT count(*), u.a FROM u CROSS JOIN t ON u.a = t.a GROUP BY u.a",
+        "CREATE VIEW vc AS SELECT * FROM va LEFT JOIN vb ON p = va.a",
+    ] {
+        let _ = db.execute(sql)?
+    }
+    Ok(db)
+}
+
+fn check(queries: List<(Str, Str)>) -> Result<Nil, Str> {
+    let db = tables()?
+    for (sql, want) in queries {
+        assert_eq((sql, outcome(db, sql)), (sql, want))
+    }
+    Ok(nil)
+}
+
+test "joins, and the names in them" {
+    check([
+        (
+            "SELECT * FROM t JOIN u USING (a)",
+            "1, 'x', 'X'; 2, 'Y', 'Q'; 2, 'Y', 'q'; 2, 'y', 'Q'; 2, 'y', 'q'; '2', 'q', 'Q'; '2', 'q', 'q'",
+        ),
+        (
+            "SELECT * FROM t LEFT JOIN u USING (a)",
+            "1, 'x', 'X'; 2, 'Y', 'Q'; 2, 'Y', 'q'; 3, NULL, NULL; NULL, 'z', NULL; 2, 'y', 'Q'; 2, 'y', 'q'; 2.5, 'x', NULL; '2', 'q', 'Q'; '2', 'q', 'q'",
+        ),
+        (
+            "SELECT * FROM t NATURAL JOIN u",
+            "1, 'x', 'X'; 2, 'Y', 'Q'; 2, 'Y', 'q'; 2, 'y', 'Q'; 2, 'y', 'q'; '2', 'q', 'Q'; '2', 'q', 'q'",
+        ),
+        (
+            "SELECT * FROM u FULL JOIN v USING (a) ORDER BY 1, 2, 3",
+            "NULL, NULL, NULL, NULL; 1, 'X', 1, 'one'; 2, 'Q', 7, 2; 2, 'q', 7, 2; 2.5, NULL, 2, 'X'; 5, 'y', 5, NULL",
+        ),
+        (
+            "SELECT * FROM v FULL JOIN u USING (a) ORDER BY 1, 2, 3",
+            "NULL, NULL, NULL, NULL; 1, 1.0, 'one', 'X'; 2, 2.5, 'X', NULL; 5, 5.0, NULL, 'y'; 7, 2.0, 2, 'Q'; 7, 2.0, 2, 'q'",
+        ),
+        ("SELECT a = '1' FROM u FULL JOIN v USING (a) ORDER BY a", "NULL; 1; 0; 0; 0; 0"),
+        (
+            "SELECT u.a, v.a, a FROM u RIGHT JOIN v USING (a) ORDER BY v.id",
+            "1, 1.0, 1.0; NULL, 2.5, 2.5; 5, 5.0, 5.0; 2, 2.0, 2.0; 2, 2.0, 2.0",
+        ),
+        ("SELECT a FROM t JOIN u", "error: ambiguous column name: a"),
+        (
+            "SELECT * FROM t CROSS JOIN (u CROSS JOIN v USING (a)) USING (a)",
+            "1, 'x', 'X', 1, 'one'; 2, 'Y', 'Q', 7, 2; 2, 'Y', 'q', 7, 2; 2, 'y', 'Q', 7, 2; 2, 'y', 'q', 7, 2; '2', 'q', 'Q', 7, 2; '2', 'q', 'q', 7, 2",
+        ),
+        ("SELECT 1 FROM t AS x CROSS JOIN v AS y ON NULL FULL JOIN t AS z", "1; 1; 1; 1; 1; 1; 1"),
+        (
+            "SELECT * FROM t AS x JOIN v AS y ON 0 RIGHT JOIN u ON 1 LEFT JOIN v AS z ON 0",
+            "NULL, NULL, NULL, NULL, NULL, 1, 'X', NULL, NULL, NULL; NULL, NULL, NULL, NULL, NULL, 2, 'Q', NULL, NULL, NULL; NULL, NULL, NULL, NULL, NULL, 5, 'y', NULL, NULL, NULL; NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL; NULL, NULL, NULL, NULL, NULL, 2, 'q', NULL, NULL, NULL",
+        ),
+        (
+            "SELECT * FROM t LEFT JOIN empty LEFT JOIN u ON t.a = u.a",
+            "1, 'x', NULL, NULL, 1, 'X'; 2, 'Y', NULL, NULL, 2, 'Q'; 2, 'Y', NULL, NULL, 2, 'q'; 3, NULL, NULL, NULL, NULL, NULL; NULL, 'z', NULL, NULL, NULL, NULL; 2, 'y', NULL, NULL, 2, 'Q'; 2, 'y', NULL, NULL, 2, 'q'; 2.5, 'x', NULL, NULL, NULL, NULL; '2', 'q', NULL, NULL, 2, 'Q'; '2', 'q', NULL, NULL, 2, 'q'",
+        ),
+    ])?
+}
+
+test "joins in parentheses, with a name and without, part 1" {
+    check([
+        ("SELECT * FROM (t CROSS JOIN u) AS x", "error: ambiguous column name: a"),
+        (
+            "SELECT a FROM (t CROSS JOIN w) AS x",
+            "1; 1; 1; 1; 2; 2; 2; 2; 3; 3; 3; 3; NULL; NULL; NULL; NULL; 2; 2; 2; 2; 2.5; 2.5; 2.5; 2.5; '2'; '2'; '2'; '2'",
+        ),
+        (
+            "SELECT x.a FROM (t CROSS JOIN w) AS x",
+            "1; 1; 1; 1; 2; 2; 2; 2; 3; 3; 3; 3; NULL; NULL; NULL; NULL; 2; 2; 2; 2; 2.5; 2.5; 2.5; 2.5; '2'; '2'; '2'; '2'",
+        ),
+        (
+            "SELECT x.a, t.a FROM (t CROSS JOIN u) AS x",
+            "1, 1; 1, 1; 1, 1; 1, 1; 1, 1; 2, 2; 2, 2; 2, 2; 2, 2; 2, 2; 3, 3; 3, 3; 3, 3; 3, 3; 3, 3; NULL, NULL; NULL, NULL; NULL, NULL; NULL, NULL; NULL, NULL; 2, 2; 2, 2; 2, 2; 2, 2; 2, 2; 2.5, 2.5; 2.5, 2.5; 2.5, 2.5; 2.5, 2.5; 2.5, 2.5; '2', '2'; '2', '2'; '2', '2'; '2', '2'; '2', '2'",
+        ),
+        ("SELECT x.* FROM (t CROSS JOIN w) AS x", "error: no such table: x"),
+        (
+            "SELECT t.* FROM (t CROSS JOIN w) AS x",
+            "1, 'x'; 1, 'x'; 1, 'x'; 1, 'x'; 2, 'Y'; 2, 'Y'; 2, 'Y'; 2, 'Y'; 3, NULL; 3, NULL; 3, NULL; 3, NULL; NULL, 'z'; NULL, 'z'; NULL, 'z'; NULL, 'z'; 2, 'y'; 2, 'y'; 2, 'y'; 2, 'y'; 2.5, 'x'; 2.5, 'x'; 2.5, 'x'; 2.5, 'x'; '2', 'q'; '2', 'q'; '2', 'q'; '2', 'q'",
+        ),
+        ("SELECT x.*, 1 FROM (t CROSS JOIN w) AS x CROSS JOIN v", "error: no such table: x"),
+        (
+            "SELECT * FROM (t JOIN u USING (a)) AS x",
+            "1, 'x', 'X'; 2, 'Y', 'Q'; 2, 'Y', 'q'; 2, 'y', 'Q'; 2, 'y', 'q'; '2', 'q', 'Q'; '2', 'q', 'q'",
+        ),
+        ("SELECT a FROM (t JOIN u USING (a)) AS x", "1; 2; 2; 2; 2; '2'; '2'"),
+        ("SELECT u.a FROM (t JOIN u USING (a)) AS x", "1; 2; 2; 2; 2; 2; 2"),
+        ("SELECT x.a FROM (t JOIN u USING (a)) AS x", "1; 2; 2; 2; 2; '2'; '2'"),
+        (
+            "SELECT * FROM (t JOIN u USING (a)) AS x JOIN v USING (a)",
+            "1, 'x', 'X', 1, 'one'; 2, 'Y', 'Q', 7, 2; 2, 'Y', 'q', 7, 2; 2, 'y', 'Q', 7, 2; 2, 'y', 'q', 7, 2; '2', 'q', 'Q', 7, 2; '2', 'q', 'q', 7, 2",
+        ),
+        ("SELECT * FROM ((t CROSS JOIN w) AS x CROSS JOIN u) AS y", "error: ambiguous column name: a"),
+        ("SELECT a, (WITH x AS (SELECT t.a AS n) SELECT (SELECT n FROM x)) FROM t WHERE a < 3", "1, 1; 2, 2; 2, 2; 2.5, 2.5"),
+        ("SELECT (SELECT count(*) FROM u WHERE u.a = max(t.a)) FROM t WHERE a < 3 GROUP BY a", "1; 2; 0"),
+        ("SELECT count(*) FROM t UNION SELECT 1 ORDER BY count(*)", "1; 7"),
+        ("SELECT * FROM (VALUES (1), (abs(-2)), ('x')) WHERE column1 <> 1", "2; 'x'"),
+        ("SELECT * FROM (VALUES (1), (count(*)))", "error: misuse of aggregate: count()"),
+        ("SELECT * FROM (VALUES (count(*)), (1))", "error: misuse of aggregate in VALUES"),
+        ("SELECT x.a FROM ((t CROSS JOIN w) AS x CROSS JOIN u) AS y", "error: no such column: x.a"),
+        ("SELECT x.b FROM ((t CROSS JOIN w) AS x CROSS JOIN u) AS y", "error: no such column: x.b"),
+    ])?
+}
+
+test "joins in parentheses, with a name and without, part 2" {
+    check([
+        (
+            "SELECT b, _rowid_ FROM (t CROSS JOIN w) AS x",
+            "'x', 1; 'x', 1; 'x', 1; 'x', 1; 'Y', 2; 'Y', 2; 'Y', 2; 'Y', 2; NULL, 3; NULL, 3; NULL, 3; NULL, 3; 'z', 4; 'z', 4; 'z', 4; 'z', 4; 'y', 5; 'y', 5; 'y', 5; 'y', 5; 'x', 6; 'x', 6; 'x', 6; 'x', 6; 'q', 7; 'q', 7; 'q', 7; 'q', 7",
+        ),
+        (
+            "SELECT rowid FROM (t CROSS JOIN w) AS x",
+            "1; 1; 1; 1; 2; 2; 2; 2; 3; 3; 3; 3; 4; 4; 4; 4; 5; 5; 5; 5; 6; 6; 6; 6; 7; 7; 7; 7",
+        ),
+        (
+            "SELECT rowid FROM (t CROSS JOIN w)",
+            "1; 1; 1; 1; 2; 2; 2; 2; 3; 3; 3; 3; 4; 4; 4; 4; 5; 5; 5; 5; 6; 6; 6; 6; 7; 7; 7; 7",
+        ),
+        (
+            "SELECT oid FROM (t CROSS JOIN w)",
+            "1; 1; 1; 1; 2; 2; 2; 2; 3; 3; 3; 3; 4; 4; 4; 4; 5; 5; 5; 5; 6; 6; 6; 6; 7; 7; 7; 7",
+        ),
+        ("SELECT x.oid FROM (t CROSS JOIN w) AS x", "error: no such column: x.oid"),
+        ("SELECT x.nope FROM (t CROSS JOIN w) AS x", "error: no such column: x.nope"),
+        ("SELECT * FROM (t)", "1, 'x'; 2, 'Y'; 3, NULL; NULL, 'z'; 2, 'y'; 2.5, 'x'; '2', 'q'"),
+        ("SELECT * FROM (t) AS x", "1, 'x'; 2, 'Y'; 3, NULL; NULL, 'z'; 2, 'y'; 2.5, 'x'; '2', 'q'"),
+        ("SELECT * FROM (t AS y) AS x", "1, 'x'; 2, 'Y'; 3, NULL; NULL, 'z'; 2, 'y'; 2.5, 'x'; '2', 'q'"),
+        ("SELECT x.a, rowid FROM (t AS y) AS x", "1, 1; 2, 2; 3, 3; NULL, 4; 2, 5; 2.5, 6; '2', 7"),
+        ("SELECT y.a FROM (t AS y) AS x", "error: no such column: y.a"),
+        ("SELECT y.a FROM u CROSS JOIN (t AS y)", "error: no such column: y.a"),
+        (
+            "SELECT t.a FROM u CROSS JOIN (t AS y)",
+            "1; 2; 3; NULL; 2; 2.5; '2'; 1; 2; 3; NULL; 2; 2.5; '2'; 1; 2; 3; NULL; 2; 2.5; '2'; 1; 2; 3; NULL; 2; 2.5; '2'; 1; 2; 3; NULL; 2; 2.5; '2'",
+        ),
+        (
+            "SELECT * FROM u CROSS JOIN (SELECT 1 AS n) CROSS JOIN ((SELECT 2 AS m) AS y)",
+            "1, 'X', 1, 2; 2, 'Q', 1, 2; 5, 'y', 1, 2; NULL, NULL, 1, 2; 2, 'q', 1, 2",
+        ),
+        (
+            "SELECT x.\"a:1\", X.b FROM (t CROSS JOIN u) AS x",
+            "1, 'x'; 2, 'x'; 5, 'x'; NULL, 'x'; 2, 'x'; 1, 'Y'; 2, 'Y'; 5, 'Y'; NULL, 'Y'; 2, 'Y'; 1, NULL; 2, NULL; 5, NULL; NULL, NULL; 2, NULL; 1, 'z'; 2, 'z'; 5, 'z'; NULL, 'z'; 2, 'z'; 1, 'y'; 2, 'y'; 5, 'y'; NULL, 'y'; 2, 'y'; 1, 'x'; 2, 'x'; 5, 'x'; NULL, 'x'; 2, 'x'; 1, 'q'; 2, 'q'; 5, 'q'; NULL, 'q'; 2, 'q'",
+        ),
+        ("SELECT x.* FROM (t CROSS JOIN u) AS x CROSS JOIN v", "error: no such table: x"),
+    ])?
+}
+
+test "groups, and the row that other columns are of" {
+    check([
+        ("SELECT a, count(*) FROM t GROUP BY a", "NULL, 1; 1, 1; 2, 2; 2.5, 1; 3, 1; '2', 1"),
+        ("SELECT a, b, count(*) FROM t GROUP BY 1 HAVING count(*) > 1", "2, 'Y', 2"),
+        (
+            "SELECT a, max(b), min(b) FROM (SELECT column1 AS a, column2 AS b FROM (VALUES ('p', 1), ('q', 2), ('r', 2)))",
+            "'p', 2, 1",
+        ),
+        (
+            "SELECT a, min(b), max(b) FROM (SELECT column1 AS a, column2 AS b FROM (VALUES ('p', 1), ('q', 2), ('r', 2)))",
+            "'q', 1, 2",
+        ),
+        (
+            "SELECT a, max(DISTINCT b) FROM (SELECT column1 AS a, column2 AS b FROM (VALUES ('p', 1), ('q', 2), ('r', 2)))",
+            "'r', 2",
+        ),
+        (
+            "SELECT a, max(b), min(b) FILTER (WHERE a = 'q') FROM (SELECT column1 AS a, column2 AS b FROM (VALUES ('p', 1), ('q', 2), ('r', 2)))",
+            "'q', 2, 2",
+        ),
+        (
+            "SELECT a, max(b), min(b) FILTER (WHERE a = 'q') FROM (SELECT column1 AS a, column2 AS b FROM (VALUES ('p', 1), ('q', 2), ('r', 2))) GROUP BY 'x'",
+            "'q', 2, 2",
+        ),
+        ("SELECT id, max(b) FROM (SELECT id, NULL AS b FROM v) GROUP BY id > 2", "2, NULL; 7, NULL"),
+        (
+            "SELECT x.column1, min(y.b), y.id FROM (VALUES (1)) AS x LEFT JOIN (SELECT id, NULL AS b FROM v) AS y ON y.id > x.column1",
+            "1, NULL, 7",
+        ),
+        ("SELECT 1 FROM t HAVING 1", "error: HAVING clause on a non-aggregate query"),
+        ("SELECT a FROM t GROUP BY 2", "error: GROUP BY term 1 is not from 1 to 1, the columns there are"),
+    ])?
+}
+
+test "what is known before a name is looked up" {
+    check([
+        ("SELECT nope IN (), nope NOT IN (), 1 AND nope AND 0, (0 AND nope) OR 1", "0, 1, 0, 1"),
+        ("SELECT abs(nope) IN ()", "error: no such column: nope"),
+        ("SELECT 0 AND abs(nope)", "error: no such column: nope"),
+        ("SELECT count(*) IN () FROM t", "0"),
+        ("SELECT a FROM t ORDER BY nope IN ()", "1; 2; 3; NULL; 2; 2.5; '2'"),
+        ("SELECT a FROM t GROUP BY nope AND 0", "1"),
+        ("SELECT nope OR 1", "error: no such column: nope"),
+        ("SELECT nope AND 5 IS NULL IS NULL", "0"),
+        ("SELECT * FROM t WHERE -1 IS NULL AND nope", ""),
+        ("SELECT * FROM t WHERE NULL IS NULL AND nope", "error: no such column: nope"),
+    ])?
+}
+
+test "queries in expressions" {
+    check([
+        (
+            "SELECT 1 IN ((SELECT 1 UNION SELECT 2)), 2 IN ((SELECT 1 UNION SELECT 2)), 2 IN (((SELECT a FROM t)))",
+            "1, 1, 1",
+        ),
+        ("SELECT 1 IN ((SELECT 1, 2))", "error: sub-select returns 2 columns - expected 1"),
+        ("SELECT (SELECT 1, 2)", "error: sub-select returns 2 columns - expected 1"),
+        (
+            "SELECT a, (SELECT c FROM u WHERE u.a = t.a) FROM t",
+            "1, 'X'; 2, 'Q'; 3, NULL; NULL, NULL; 2, 'Q'; 2.5, NULL; '2', 'Q'",
+        ),
+        (
+            "SELECT a, EXISTS (SELECT 1 FROM u WHERE u.a = t.a), a IN (SELECT a FROM u), a NOT IN u FROM t",
+            "error: sub-select returns 2 columns - expected 1",
+        ),
+        ("SELECT EXISTS (SELECT nope)", "error: no such column: nope"),
+        ("SELECT (SELECT count(t.a) FROM u) FROM t", "6"),
+        ("SELECT (SELECT sum(t.a + u.a) FROM u) FROM t", "14; 18; 22; NULL; 18; 20.0; 18"),
+        ("SELECT 1 IN (SELECT 1 EXCEPT SELECT c FROM u), '1' IN (SELECT 1 UNION SELECT c FROM u)", "1, 1"),
+        ("SELECT 1 IN (SELECT '1' EXCEPT SELECT a FROM u) FROM t", "1; 1; 1; 1; 1; 1; 1"),
+        ("SELECT CASE 1 WHEN CAST(1.0 AS TEXT) THEN 'y' WHEN CAST(1 AS TEXT) THEN 'z' ELSE 'n' END", "'z'"),
+    ])?
+}
+
+test "compounds, and what their columns are" {
+    check([
+        ("SELECT 1 UNION SELECT 1.0", "1.0"),
+        ("SELECT 1 INTERSECT SELECT 1.0", "1"),
+        ("SELECT a FROM t UNION SELECT a FROM v", "NULL; 1.0; 2.0; 2.5; 3; 5.0; '2'"),
+        (
+            "SELECT a, b FROM t EXCEPT SELECT a, c FROM u",
+            "NULL, 'z'; 1, 'x'; 2, 'Y'; 2, 'y'; 2.5, 'x'; 3, NULL; '2', 'q'",
+        ),
+        (
+            "SELECT 1 UNION SELECT 1, 2",
+            "error: SELECTs to the left and right of UNION do not have the same number of result columns",
+        ),
+        ("SELECT 1 UNION ALL SELECT 2 ORDER BY 3", "error: ORDER BY term 1 is not from 1 to 1, the columns there are"),
+        ("SELECT a FROM t UNION SELECT c FROM u ORDER BY c", "NULL; 1; 2; 2.5; 3; '2'; 'Q'; 'X'; 'q'; 'y'"),
+        ("SELECT * FROM (SELECT 1 FROM t INTERSECT SELECT a FROM v)", "1.0"),
+        ("SELECT * FROM (SELECT (SELECT 1) FROM t INTERSECT SELECT a FROM v)", "1"),
+        ("SELECT * FROM (SELECT 1 UNION SELECT a FROM v UNION SELECT 'x')", "1.0; 2.0; 2.5; 5.0; 'x'"),
+        ("SELECT * FROM (SELECT 1 UNION SELECT a FROM v UNION SELECT NULL)", "NULL; 1.0; 2.0; 2.5; 5.0"),
+        (
+            "SELECT * FROM (SELECT 3 UNION SELECT a FROM v UNION SELECT CASE WHEN 1 THEN 4 ELSE a END FROM u)",
+            "1.0; 2.0; 2.5; 3.0; 4.0; 5.0",
+        ),
+        ("SELECT * FROM (SELECT CAST(3 AS REAL) UNION SELECT 4)", "3.0; 4"),
+        ("SELECT 'Y', 1, 1 EXCEPT SELECT 1, a, 'Y' FROM v ORDER BY 2 COLLATE NOCASE", "'Y', 1.0, 1"),
+        (
+            "SELECT a AS n, b AS n FROM t UNION SELECT 1, 2 ORDER BY 1 COLLATE BINARY",
+            "NULL, 'z'; 1, 2; 1, 'x'; 2, 'Y'; 2, 'y'; 2.5, 'x'; 3, NULL; '2', 'q'",
+        ),
+        ("SELECT 'a' UNION SELECT 'A' ORDER BY 1 COLLATE NOCASE", "'A'; 'a'"),
+        ("WITH x(f) AS (VALUES ('x'), ('x')) SELECT * FROM x CROSS JOIN u ON x.f = u.c", ""),
+    ])?
+}
+
+test "the limit of a query in FROM" {
+    check([
+        ("SELECT * FROM (SELECT b FROM t LIMIT 2) ORDER BY b", "NULL; 'Y'"),
+        ("SELECT * FROM (SELECT b FROM t LIMIT 2) WHERE 1 ORDER BY b", "'Y'; 'x'"),
+        ("SELECT * FROM (SELECT b FROM t LIMIT 2 OFFSET 1) ORDER BY b", "NULL; 'Y'"),
+        ("SELECT * FROM (SELECT DISTINCT b FROM t LIMIT 2) ORDER BY b", "'Y'; 'x'"),
+        ("SELECT (SELECT b FROM (SELECT b FROM t LIMIT 2) ORDER BY 1)", "'Y'"),
+        (
+            "SELECT * FROM (SELECT 2.5, x FROM (SELECT 1 AS x FROM v) UNION ALL SELECT 1, 1 FROM v LIMIT 4) ORDER BY 1",
+            "2.5, 1; 2.5, 1; 2.5, 1; 2.5, 1",
+        ),
+        (
+            "SELECT * FROM (SELECT 2.5, 1 FROM v UNION ALL SELECT 1, 1 FROM v LIMIT 4) ORDER BY 1",
+            "1, 1; 1, 1; 1, 1; 1, 1",
+        ),
+    ])?
+}
+
+test "WITH and views" {
+    check([
+        ("WITH x AS (SELECT 1 AS n), y AS (SELECT n + 1 AS n FROM x) SELECT * FROM x CROSS JOIN y", "1, 2"),
+        ("WITH x(n, m) AS (SELECT 1) SELECT * FROM x", "error: table x has 1 values for 2 columns"),
+        ("WITH x AS (SELECT 1), x AS (SELECT 2) SELECT * FROM x", "error: duplicate WITH table name: x"),
+        (
+            "WITH t AS (SELECT 5 AS a) SELECT * FROM t CROSS JOIN main.t AS other",
+            "5, 1, 'x'; 5, 2, 'Y'; 5, 3, NULL; 5, NULL, 'z'; 5, 2, 'y'; 5, 2.5, 'x'; 5, '2', 'q'",
+        ),
+        ("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT 5) SELECT i FROM n", "1; 2; 3; 4; 5"),
+        ("WITH RECURSIVE n(i) AS (SELECT 1 UNION SELECT i % 3 + 1 FROM n) SELECT i FROM n", "1; 2; 3"),
+        (
+            "WITH RECURSIVE n(i, d) AS (SELECT 1, 0 UNION ALL SELECT i * 2 + x.column1, d + 1 FROM n CROSS JOIN (VALUES (0), (1)) AS x WHERE d < 2 ORDER BY 2 DESC) SELECT * FROM n",
+            "1, 0; 2, 1; 4, 2; 5, 2; 3, 1; 6, 2; 7, 2",
+        ),
+        (
+            "WITH n(i) AS (SELECT 1 UNION ALL SELECT count(*) FROM n) SELECT * FROM n",
+            "error: recursive aggregate queries not supported",
+        ),
+        (
+            "WITH n(i) AS (SELECT 1 UNION ALL SELECT 1 FROM n, n) SELECT * FROM n",
+            "error: multiple references to recursive table: n",
+        ),
+        ("SELECT * FROM va", "1, 'x!', 2; 2, 'Y!', 3; 3, NULL, 4; 2, 'y!', 3; 2.5, 'x!', 3.5; '2', 'q!', 3"),
+        ("SELECT * FROM vb", "1, 1; 6, 2"),
+        (
+            "SELECT * FROM vc",
+            "1, 'x!', 2, 1, 1; 2, 'Y!', 3, NULL, NULL; 3, NULL, 4, NULL, NULL; 2, 'y!', 3, NULL, NULL; 2.5, 'x!', 3.5, NULL, NULL; '2', 'q!', 3, NULL, NULL",
+        ),
+        ("SELECT * FROM main.va CROSS JOIN temp.va", "error: no such database: temp"),
+    ])?
+}
+
+test "what * finds if two tables have the same name, part 1" {
+    check([
+        ("SELECT * FROM t JOIN u USING (a) JOIN (v NATURAL JOIN u) USING (a)", "error: ambiguous column name: u.c"),
+        (
+            "SELECT * FROM t JOIN u USING (a) JOIN (v NATURAL JOIN u AS q) USING (a)",
+            "1, 'x', 'X', 1, 'one', 'X'; 2, 'Y', 'Q', 7, 2, 'Q'; 2, 'Y', 'Q', 7, 2, 'q'; 2, 'Y', 'q', 7, 2, 'Q'; 2, 'Y', 'q', 7, 2, 'q'; 2, 'y', 'Q', 7, 2, 'Q'; 2, 'y', 'Q', 7, 2, 'q'; 2, 'y', 'q', 7, 2, 'Q'; 2, 'y', 'q', 7, 2, 'q'; '2', 'q', 'Q', 7, 2, 'Q'; '2', 'q', 'Q', 7, 2, 'q'; '2', 'q', 'q', 7, 2, 'Q'; '2', 'q', 'q', 7, 2, 'q'",
+        ),
+        (
+            "SELECT * FROM t JOIN u AS q USING (a) JOIN (v NATURAL JOIN u AS q) USING (a)",
+            "error: ambiguous column name: q.c",
+        ),
+        (
+            "SELECT * FROM t JOIN u AS q USING (a) JOIN (v NATURAL JOIN u AS q) AS z USING (a)",
+            "error: ambiguous column name: q.c",
+        ),
+        (
+            "SELECT * FROM t JOIN u USING (a) JOIN (v NATURAL JOIN u) AS z USING (a)",
+            "error: ambiguous column name: u.c",
+        ),
+        ("SELECT * FROM t CROSS JOIN u CROSS JOIN u", "error: ambiguous column name: u.a"),
+        ("SELECT * FROM t CROSS JOIN u CROSS JOIN (v CROSS JOIN u)", "error: ambiguous column name: u.a"),
+        (
+            "SELECT * FROM t CROSS JOIN u CROSS JOIN (v CROSS JOIN u) WHERE v.id = 1",
+            "error: ambiguous column name: u.a",
+        ),
+        (
+            "SELECT * FROM t CROSS JOIN (SELECT 1 AS n) AS u CROSS JOIN (v CROSS JOIN (SELECT 1 AS n) AS u)",
+            "error: ambiguous column name: u.n",
+        ),
+        (
+            "SELECT * FROM t CROSS JOIN (v CROSS JOIN (u CROSS JOIN u)) WHERE v.id = 1",
+            "error: ambiguous column name: u.a",
+        ),
+        (
+            "SELECT * FROM t CROSS JOIN (v CROSS JOIN u CROSS JOIN u) WHERE v.id = 1",
+            "error: ambiguous column name: u.a",
+        ),
+        (
+            "SELECT u.* FROM t CROSS JOIN u CROSS JOIN (v CROSS JOIN u) WHERE v.id = 1",
+            "error: ambiguous column name: u.a",
+        ),
+        ("SELECT * FROM u CROSS JOIN (va CROSS JOIN va)", "error: ambiguous column name: va.a"),
+        ("SELECT * FROM va CROSS JOIN (va CROSS JOIN u)", "error: ambiguous column name: va.a"),
+        ("WITH x AS (SELECT 1 AS n) SELECT * FROM x CROSS JOIN (x CROSS JOIN u)", "error: ambiguous column name: x.n"),
+        ("SELECT * FROM u CROSS JOIN u", "error: ambiguous column name: u.a"),
+        ("SELECT 1 FROM u CROSS JOIN u", "1; 1; 1; 1; 1; 1; 1; 1; 1; 1; 1; 1; 1; 1; 1; 1; 1; 1; 1; 1; 1; 1; 1; 1; 1"),
+        ("SELECT * FROM u JOIN u USING (a)", "error: ambiguous column name: u.c"),
+        ("SELECT * FROM u JOIN u USING (a, c)", "1, 'X'; 2, 'Q'; 2, 'Q'; 5, 'y'; 2, 'q'; 2, 'q'"),
+        ("SELECT * FROM u NATURAL JOIN u", "1, 'X'; 2, 'Q'; 2, 'Q'; 5, 'y'; 2, 'q'; 2, 'q'"),
+        (
+            "SELECT u.* FROM u NATURAL JOIN u",
+            "1, 'X', 1, 'X'; 2, 'Q', 2, 'Q'; 2, 'Q', 2, 'Q'; 5, 'y', 5, 'y'; 2, 'q', 2, 'q'; 2, 'q', 2, 'q'",
+        ),
+        ("SELECT * FROM u AS x CROSS JOIN u AS x", "error: ambiguous column name: x.a"),
+    ])?
+}
+
+test "what * finds if two tables have the same name, part 2" {
+    check([
+        ("SELECT * FROM u AS t CROSS JOIN t", "error: ambiguous column name: t.a"),
+        ("SELECT * FROM u AS b CROSS JOIN t AS b", "error: ambiguous column name: b.a"),
+        ("SELECT * FROM (SELECT 1 AS n) CROSS JOIN (SELECT 1 AS n)", "1, 1"),
+        (
+            "SELECT * FROM u NATURAL FULL JOIN u",
+            "1, 'X'; 2, 'Q'; 2, 'Q'; 5, 'y'; NULL, NULL; 2, 'q'; 2, 'q'; NULL, NULL",
+        ),
+    ])?
+}
+
+test "the rest of the ways, part 1" {
+    check([
+        ("WITH x SELECT 1", "error: syntax error near SELECT"),
+        ("WITH x AS SELECT 1", "error: syntax error near SELECT"),
+        ("WITH x AS (SELECT", "error: the statement is not complete"),
+        ("WITH x AS MATERIALIZED (SELECT a FROM t) SELECT count(*) FROM x", "7"),
+        ("WITH x AS NOT MATERIALIZED (SELECT a FROM t) SELECT count(*) FROM x", "7"),
+        ("WITH x AS NOT (SELECT a FROM t) SELECT count(*) FROM x", "error: syntax error near ("),
+        ("WITH x(a, AS (SELECT 1) SELECT 1", "error: syntax error near AS"),
+        ("SELECT * FROM t LEFT u", "error: syntax error near u"),
+        ("SELECT * FROM t LEFT INNER JOIN u", "error: unknown join type: LEFT INNER"),
+        ("SELECT * FROM t OUTER JOIN u", "error: unknown join type: OUTER"),
+        (
+            "SELECT * FROM t NATURAL LEFT OUTER JOIN u",
+            "1, 'x', 'X'; 2, 'Y', 'Q'; 2, 'Y', 'q'; 3, NULL, NULL; NULL, 'z', NULL; 2, 'y', 'Q'; 2, 'y', 'q'; 2.5, 'x', NULL; '2', 'q', 'Q'; '2', 'q', 'q'",
+        ),
+        ("SELECT * FROM t NATURAL JOIN u USING (a)", "error: a NATURAL join may not have an ON or USING clause"),
+        ("SELECT * FROM t JOIN u USING a", "error: syntax error near a"),
+        ("SELECT * FROM t JOIN u USING (a", "error: the statement is not complete"),
+        ("SELECT * FROM t JOIN u USING (b)", "error: cannot join using column b - column not present in both tables"),
+        ("SELECT * FROM t JOIN u ON", "error: the statement is not complete"),
+        ("SELECT * FROM t ON 1", "error: a JOIN clause is required before ON or USING"),
+        (
+            "SELECT * FROM t INNER JOIN u ON t.a = u.a",
+            "1, 'x', 1, 'X'; 2, 'Y', 2, 'Q'; 2, 'Y', 2, 'q'; 2, 'y', 2, 'Q'; 2, 'y', 2, 'q'; '2', 'q', 2, 'Q'; '2', 'q', 2, 'q'",
+        ),
+        ("SELECT * FROM t AS", "error: the statement is not complete"),
+        ("SELECT * FROM generate_series(1, 2)", "error: generate_series(..) as a table is not supported yet"),
+        ("SELECT * FROM (SELECT 1", "error: the statement is not complete"),
+        ("SELECT count(*) FROM t WHERE a = 1 GROUP BY b LIMIT 1 OFFSET 0", "1"),
+        ("SELECT sum(DISTINCT a), sum(ALL a) FROM t", "10.5, 12.5"),
+        ("SELECT sum(a) FILTER (WHERE a > 1), count(*) FILTER (WHERE 0) FROM t", "11.5, 0"),
+        ("SELECT sum(a) FILTER (a > 1) FROM t", "error: syntax error near a"),
+    ])?
+}
+
+test "the rest of the ways, part 2" {
+    check([
+        ("SELECT sum(a) FILTER (WHERE a FROM t", "error: syntax error near FROM"),
+        ("SELECT abs(a) FILTER (WHERE a) FROM t", "error: FILTER may not be used with non-aggregate abs()"),
+        ("SELECT sum(a FROM t", "error: syntax error near FROM"),
+        ("SELECT count(* FROM t", "error: syntax error near FROM"),
+        ("SELECT count(*) FILTER (WHERE nope) FROM t", "error: no such column: nope"),
+        ("SELECT count(*) FILTER (WHERE abs(-9223372036854775808)) FROM t", "error: integer overflow"),
+        ("SELECT group_concat(a, abs(-9223372036854775808)) FROM t", "error: integer overflow"),
+        ("SELECT max(abs(-9223372036854775808)) FROM t", "error: integer overflow"),
+        (
+            "SELECT total(a), avg(a), group_concat(a, b), min(a), max(b) FROM t",
+            "12.5, 2.0833333333333335, '1Y23y2x2.5q2', 1, 'z'",
+        ),
+        ("SELECT a + 1 AS n FROM t UNION SELECT 1 ORDER BY a + 1", "NULL; 1; 2; 3; 3.5; 4"),
+        (
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY nope",
+            "error: ORDER BY term 1 does not match any column in the result set",
+        ),
+        (
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a + 5",
+            "error: ORDER BY term 1 does not match any column in the result set",
+        ),
+        ("SELECT a FROM t UNION SELECT a FROM u ORDER BY 1 COLLATE nope", "error: no such collation sequence: nope"),
+        ("SELECT a FROM t UNION ALL SELECT a FROM u ORDER BY 1 LIMIT 3", "NULL; NULL; 1"),
+        ("SELECT a FROM t UNION ALL SELECT a FROM u LIMIT 2 OFFSET 6", "'2'; 1"),
+        ("SELECT (SELECT a FROM u UNION SELECT a FROM t), (SELECT a FROM u UNION ALL SELECT a FROM t)", "1, 1"),
+        ("SELECT (SELECT a FROM u EXCEPT SELECT a FROM t)", "5"),
+        ("SELECT (SELECT 5 UNION ALL SELECT a FROM u UNION SELECT a FROM t)", "5"),
+        ("SELECT a AS n FROM t ORDER BY n + 1, a, 1 LIMIT 3", "NULL; 1; 2"),
+        ("SELECT a, count(*) FROM t GROUP BY nope", "error: no such column: nope"),
+        ("SELECT a, count(*) FROM t GROUP BY a ORDER BY a DESC", "'2', 1; 3, 1; 2.5, 1; 2, 2; 1, 1; NULL, 1"),
+        ("SELECT a FROM t GROUP BY a HAVING nope", "error: no such column: nope"),
+        ("SELECT a FROM t WHERE nope", "error: no such column: nope"),
+        ("SELECT * FROM t AS x JOIN t AS y ON x.a = y.a AND x.b < y.b", "2, 'Y', 2, 'y'"),
+        ("SELECT * FROM t JOIN u ON nope", "error: no such column: nope"),
+    ])?
+}
+
+test "the rest of the ways, part 3" {
+    check([
+        ("SELECT * FROM t JOIN u ON t.rowid = u.a", "1, 'x', 1, 'X'; 2, 'Y', 2, 'Q'; 2, 'Y', 2, 'q'; 2, 'y', 5, 'y'"),
+        ("SELECT * FROM t JOIN nope", "error: no such table: nope"),
+        ("SELECT rowid FROM t JOIN u", "error: ambiguous column name: rowid"),
+        (
+            "SELECT t.*, u.* FROM t JOIN u ON t.a = u.a",
+            "1, 'x', 1, 'X'; 2, 'Y', 2, 'Q'; 2, 'Y', 2, 'q'; 2, 'y', 2, 'Q'; 2, 'y', 2, 'q'; '2', 'q', 2, 'Q'; '2', 'q', 2, 'q'",
+        ),
+        ("SELECT nope.* FROM t JOIN u", "error: no such table: nope"),
+        ("SELECT * FROM t LEFT JOIN u ON v.a = 1 JOIN v", "error: ON clause references tables to its right"),
+        ("SELECT x'31' IN (SELECT c FROM u), 0.5 IN (SELECT a FROM v)", "NULL, 0"),
+        (
+            "SELECT * FROM (SELECT 'a' UNION ALL SELECT b FROM t UNION ALL SELECT c FROM u) ORDER BY 1",
+            "NULL; NULL; 'Q'; 'X'; 'Y'; 'a'; 'q'; 'q'; 'x'; 'x'; 'y'; 'y'; 'z'",
+        ),
+        ("SELECT * FROM (SELECT b FROM t UNION SELECT 5)", "NULL; 5; 'Y'; 'q'; 'x'; 'y'; 'z'"),
+        ("SELECT * FROM (SELECT b FROM t UNION SELECT x'35')", "NULL; 'Y'; 'q'; 'x'; 'y'; 'z'; x'35'"),
+        ("SELECT * FROM (SELECT c FROM u UNION SELECT 5 WHERE 0)", "NULL; 'Q'; 'X'; 'y'"),
+        (
+            "SELECT * FROM (SELECT a FROM v UNION SELECT c || c FROM u)",
+            "NULL; 1.0; 2.0; 2.5; 5.0; 'QQ'; 'XX'; 'qq'; 'yy'",
+        ),
+        ("SELECT * FROM (SELECT a FROM v UNION SELECT +5 COLLATE NOCASE)", "1.0; 2.0; 2.5; 5.0"),
+        ("SELECT * FROM (SELECT a FROM v UNION SELECT CASE WHEN 1 THEN 5 END)", "1.0; 2.0; 2.5; 5.0"),
+        ("SELECT * FROM (SELECT a FROM v UNION SELECT CASE WHEN 1 THEN 'x' END)", "1.0; 2.0; 2.5; 5.0; 'x'"),
+        ("SELECT * FROM (SELECT a FROM v UNION SELECT x'01')", "1.0; 2.0; 2.5; 5.0; x'01'"),
+        ("SELECT * FROM (SELECT a FROM v UNION SELECT 1 = 1)", "1.0; 2.0; 2.5; 5.0"),
+        ("SELECT * FROM (SELECT * FROM (SELECT b FROM t LIMIT 2)) ORDER BY b", "NULL; 'Y'"),
+        ("SELECT * FROM (SELECT * FROM (SELECT DISTINCT b FROM t) LIMIT 2) ORDER BY b", "NULL; 'Y'"),
+        ("SELECT * FROM (SELECT b FROM t ORDER BY a LIMIT 2) ORDER BY b", "'x'; 'z'"),
+        ("SELECT * FROM (SELECT b FROM t WHERE a ORDER BY a) AS x JOIN u ON x.b = u.c", "'y', 5, 'y'; 'q', 2, 'q'"),
+        ("SELECT group_concat(b) FROM (SELECT b FROM t ORDER BY b)", "'Y,q,x,x,y,z'"),
+        (
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT 3 OFFSET 2) SELECT i FROM n",
+            "3; 4; 5",
+        ),
+        (
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + nope FROM n) SELECT i FROM n",
+            "error: no such column: nope",
+        ),
+        (
+            "WITH RECURSIVE n(i) AS (SELECT abs(-9223372036854775808) UNION ALL SELECT i FROM n) SELECT i FROM n",
+            "error: integer overflow",
+        ),
+    ])?
+}
+
+test "the rest of the ways, part 4" {
+    check([
+        (
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT abs(-9223372036854775808 + i - 1) FROM n) SELECT i FROM n",
+            "error: integer overflow",
+        ),
+        (
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT 1, 2 FROM n) SELECT i FROM n",
+            "error: SELECTs to the left and right of UNION ALL do not have the same number of result columns",
+        ),
+        (
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT 2 FROM (SELECT * FROM n)) SELECT i FROM n",
+            "error: circular reference: n",
+        ),
+        ("SELECT * FROM (t JOIN u USING (a)) JOIN (v NATURAL JOIN u) USING (a)", "error: ambiguous column name: u.c"),
+        (
+            "SELECT u.a, t.a, a FROM t FULL JOIN u USING (a) FULL JOIN v USING (a) ORDER BY v.id, 1, 2",
+            "NULL, NULL, NULL; NULL, NULL, NULL; NULL, 3, 3; 1, 1, 1; NULL, 2.5, 2.5; 5, NULL, 5; 2, 2, 2; 2, 2, 2; 2, 2, 2; 2, 2, 2; 2, '2', '2'; 2, '2', '2'",
+        ),
+        (
+            "SELECT * FROM t RIGHT JOIN v ON t.a = v.a WHERE v.id > 1 ORDER BY v.id",
+            "2.5, 'x', 2, 2.5, 'X'; NULL, NULL, 5, 5.0, NULL; 2, 'Y', 7, 2.0, 2; 2, 'y', 7, 2.0, 2; '2', 'q', 7, 2.0, 2",
+        ),
+        (
+            "SELECT * FROM w FULL JOIN w AS x ON w.n = x.n AND w.k = 'b'",
+            "'a', 1, NULL, NULL; 'b', 1, 'a', 1; 'b', 1, 'b', 1; 'b', 2, 'b', 2; 'x', 5, NULL, NULL; NULL, NULL, 'x', 5",
+        ),
+        (
+            "SELECT a IN (1, abs(1)) IN (), CASE a WHEN abs(a) THEN 1 END IN (), (a BETWEEN abs(1) AND 2) IN (), (a = 1 AND abs(1)) IN () FROM t LIMIT 1",
+            "0, 0, 0, 0",
+        ),
+        (
+            "SELECT nope IN (1, 2) IN (), CASE nope WHEN 1 THEN 2 ELSE 3 END IN (), (nope BETWEEN 1 AND 2) IN (), CAST(nope AS INT) IN (), nope IN (SELECT 1) IN (), current_date IN ()",
+            "0, 0, 0, 0, 0, 0",
+        ),
+        ("SELECT 1 AND CASE nope WHEN 1 THEN abs(2) END AND 0", "error: no such column: nope"),
+        ("SELECT 5 IS NOT", "error: the statement is not complete"),
+        ("SELECT 1 LIKE", "error: the statement is not complete"),
+        ("SELECT 1 LIKE 2 ESCAPE", "error: the statement is not complete"),
+        ("SELECT 1 IS NOT DISTINCT 2", "error: syntax error near 2"),
+        ("SELECT 5 IS DISTINCT FROM 6, 5 IS NOT DISTINCT FROM 6, NULL IS NOT 5", "1, 0, 1"),
+    ])?
+}
+
+test "parameters in queries of more than one table" {
+    let db = tables()?
+    let rows = db.query("SELECT * FROM (SELECT ?1 UNION SELECT a FROM v WHERE 0)", parameters: [.Integer(3)])?
+    assert_eq(rows.next()?, Some([Value.Integer(3)]))
+}

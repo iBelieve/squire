@@ -1,0 +1,178 @@
+// How TLS writes numbers, and data with its length before it; and what goes
+// wrong when a server does not.
+
+/// Why a session ends, and the alert that tells the server so.
+pub record Fault { alert: Int, why: Str }
+
+// The alerts sent here (RFC 8446, section 6).
+pub const CLOSE_NOTIFY = 0
+pub const UNEXPECTED_MESSAGE = 10
+pub const BAD_RECORD = 20
+pub const RECORD_OVERFLOW = 22
+pub const HANDSHAKE_FAILURE = 40
+pub const BAD_CERTIFICATE = 42
+pub const EXPIRED = 45
+pub const ILLEGAL_PARAMETER = 47
+pub const UNKNOWN_AUTHORITY = 48
+pub const DECODE_ERROR = 50
+pub const DECRYPT_ERROR = 51
+pub const PROTOCOL_VERSION = 70
+pub const USER_CANCELED = 90
+pub const UNSUPPORTED_EXTENSION = 110
+
+/// The fault of a server whose `what` cannot be read.
+pub fn malformed(what: Str) -> Fault {
+    Fault { alert: DECODE_ERROR, why: "the server sent a badly encoded {what}" }
+}
+
+pub fn illegal(why: Str) -> Fault {
+    Fault { alert: ILLEGAL_PARAMETER, why }
+}
+
+/// Reads what follows each other. Each function gives None if there is less
+/// than that left.
+pub class Reader {
+    data: Bytes,
+    var at: Int,
+    invariant at >= 0
+}
+
+pub fn Reader.new(data: Bytes) -> Reader { Reader { data, at: 0 } }
+
+pub fn Reader.is_done(self) -> Bool { self.at >= self.data.len() }
+
+pub fn Reader.take(self, count: Int) -> Option<Bytes>
+    requires count >= 0
+{
+    let end = self.at + count
+    if end > self.data.len() { return None }
+    let taken = self.data[self.at..end]
+    self.at = end
+    Some(taken)
+}
+
+/// A number of `size` bytes.
+pub fn Reader.number(self, size: Int) -> Option<Int>
+    requires size >= 1 && size <= 3
+{
+    Some(self.take(size)?.iter().reduce(0, fn(sum, byte) { sum * 256 + int(byte) }))
+}
+
+/// Data after its length, which has `size` bytes.
+pub fn Reader.vector(self, size: Int) -> Option<Bytes>
+    requires size >= 1 && size <= 3
+{
+    self.take(self.number(size)?)
+}
+
+/// `value` in `size` bytes.
+pub fn number(size: Int, value: Int) -> Bytes
+    requires size >= 1 && size <= 3 && value >= 0 && value < 1 << (8 * size)
+    ensures result.len() == size
+{
+    bytes((0..size).iter().map(fn(i) { u8((value >> (8 * (size - 1 - i))) & 255) }).to_list())
+}
+
+/// `data` after its length, in `size` bytes.
+pub fn vector(size: Int, data: Bytes) -> Bytes
+    requires size >= 1 && size <= 3 && data.len() < 1 << (8 * size)
+{
+    number(size, value: data.len()) + data
+}
+
+/// The most extensions in one message. Servers send a few, and each is compared
+/// with all before it.
+const MAX_EXTENSIONS = 64
+
+/// The extensions in `data`: the number and contents of each.
+pub fn extensions_in(data: Bytes, what: Str) -> Result<List<(Int, Bytes)>, Fault> {
+    let reader = Reader(data)
+    var found: List<(Int, Bytes)> = []
+    while !reader.is_done() {
+        let kind = reader.number(2).ok_or(malformed(what))?
+        let contents = reader.vector(2).ok_or(malformed(what))?
+        if extension(found, kind) is Some(_) {
+            return Err(illegal("the server sent an extension twice in its {what}"))
+        }
+        if found.len() == MAX_EXTENSIONS {
+            return Err(illegal("the server sent too many extensions in its {what}"))
+        }
+        found.push((kind, contents))
+    }
+    Ok(found)
+}
+
+/// The contents of extension `kind`.
+pub fn extension(all: List<(Int, Bytes)>, kind: Int) -> Option<Bytes> {
+    all.iter().find(fn(one) { one.0 == kind }).map(fn(one) { one.1 })
+}
+
+/// An error if there are extensions of other kinds than `known`: a server may
+/// only answer those it was sent.
+pub fn only_kinds(all: List<(Int, Bytes)>, known: List<Int>, what: Str) -> Result<Nil, Fault> {
+    match all.iter().find(fn(one) { !known.contains(one.0) }) {
+        None => Ok(nil),
+        Some(one) => Err(Fault {
+            alert: UNSUPPORTED_EXTENSION,
+            why: "the server sent extension {one.0} in its {what}, which has no place there",
+        }),
+    }
+}
+
+/// What alerts are called.
+const NAMES: List<(Int, Str)> = [
+    (UNEXPECTED_MESSAGE, "unexpected message"),
+    (BAD_RECORD, "bad record"),
+    (RECORD_OVERFLOW, "record overflow"),
+    (HANDSHAKE_FAILURE, "handshake failure"),
+    (BAD_CERTIFICATE, "bad certificate"),
+    (EXPIRED, "certificate expired"),
+    (ILLEGAL_PARAMETER, "illegal parameter"),
+    (UNKNOWN_AUTHORITY, "unknown authority"),
+    (49, "access denied"),
+    (DECODE_ERROR, "decode error"),
+    (DECRYPT_ERROR, "decrypt error"),
+    (PROTOCOL_VERSION, "protocol version"),
+    (71, "insufficient security"),
+    (80, "internal error"),
+    (UNSUPPORTED_EXTENSION, "unsupported extension"),
+    (112, "unrecognized name"),
+    (116, "certificate required"),
+]
+
+pub fn alert_name(code: Int) -> Str {
+    NAMES.iter().find(fn(one) { one.0 == code }).map(fn(one) { one.1 }).unwrap_or("alert {code}")
+}
+
+test "what is written is read again" {
+    let reader = Reader(number(size: 1, value: 7) + number(size: 3, value: 0x01_0203) + vector(2, bytes("abc")) + vector(1, bytes(0)))
+    assert_eq(reader.number(1), Some(7))
+    assert_eq(reader.number(3), Some(0x01_0203))
+    assert_eq(reader.vector(2), Some(bytes("abc")))
+    assert_eq(reader.vector(1), Some(bytes(0)))
+    assert_eq(reader.is_done(), true)
+    assert_eq(reader.number(1), None)
+    assert_eq(Reader(bytes([0, 3, 1, 2])).vector(2), None)
+}
+
+test "extensions" {
+    let two = number(size: 2, value: 43) + vector(2, bytes([3, 4])) + number(size: 2, value: 0) + vector(2, bytes(0))
+    let found = extensions_in(two, "ServerHello").ok().ok_or("no extensions")?
+    assert_eq(extension(found, 43), Some(bytes([3, 4])))
+    assert_eq(extension(found, 51), None)
+    assert_eq(only_kinds(found, known: [0, 43], what: "ServerHello"), Ok(nil))
+    assert_eq(
+        only_kinds(found, known: [43], what: "ServerHello"),
+        Err(Fault { alert: 110, why: "the server sent extension 0 in its ServerHello, which has no place there" }),
+    )
+    assert_eq(
+        extensions_in(two + two, "ServerHello"),
+        Err(illegal("the server sent an extension twice in its ServerHello")),
+    )
+    assert_eq(extensions_in(two[0..two.len() - 1], "ServerHello"), Err(malformed("ServerHello")))
+}
+
+test "alerts have names" {
+    assert_eq(alert_name(HANDSHAKE_FAILURE), "handshake failure")
+    assert_eq(alert_name(200), "alert 200")
+}

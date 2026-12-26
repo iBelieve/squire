@@ -1,0 +1,82 @@
+// Tests of journal.sq.
+use @/file/Memory
+
+/// `size` bytes `b`.
+fn full(size: Int, b: U8) -> Bytes {
+    var all = bytes(size)
+    for i in 0..size {
+        all[i] = b
+    }
+    all
+}
+
+/// The journal of a change to a database that had three pages of 512 bytes, in
+/// two parts: pages 1 and 2 were full of 1 and 2.
+fn left_behind() -> Result<Memory, Str> {
+    let file = Memory(bytes(0))
+    let journal = Journal(file, page_size: 512)
+    for n in [1, 2] {
+        journal.begin(pages: 3, seed: n)?
+        journal.make_room(1)?
+        journal.add(n, full(512, u8(n)))?
+        journal.seal()?
+    }
+    Ok(file)
+}
+
+/// The first byte of each page once a database of four pages full of 9 was
+/// taken back by `journal`.
+fn firsts(journal: Memory) -> Result<List<Int>, Str> {
+    let file = Memory(full(2048, 9))
+    recover(file: file, journal: journal)?
+    assert_eq(journal.size(), Ok(0))
+    Ok(list(0..file.data.len() / 512).iter().map(fn(i) { int(file.data[i * 512]) }).to_list())
+}
+
+test "a transaction that was cut off is taken back" {
+    assert_eq(firsts(left_behind()?), Ok([1, 2, 9]))
+    let whole = left_behind()?.data
+    let second = SECTOR * 2
+
+    // A part that is not all there does not count, nor what is after it.
+    assert_eq(firsts(Memory(whole[0..whole.len() - 1])), Ok([1, 9, 9]))
+    assert_eq(firsts(Memory(whole[0..second + 20])), Ok([1, 9, 9]))
+    for (at, wrong, want) in [
+        (second + SECTOR + 4 + 112, 7, [1, 9, 9]),
+        (SECTOR + 4 + 312, 7, [9, 9, 9]),
+        (second, 0, [1, 9, 9]),
+        // A page after the end the database had needs nothing.
+        (SECTOR + 2, 7, [9, 2, 9]),
+        // It says that more pages follow than there are.
+        (second + 8, 255, [1, 2, 9]),
+    ] {
+        var data = bytes(whole)
+        data[at] = u8(wrong)
+        assert_eq((at, firsts(Memory(data))), (at, Ok(want)))
+    }
+    // All pages to the end count.
+    var open = bytes(whole)
+    open.set_be(second + 8, u32(ALL))
+    assert_eq(firsts(Memory(open)), Ok([1, 2, 9]))
+
+    // None at all: it is empty, SQLite ended it with zeros, or it is no
+    // journal.
+    for none in [bytes(0), bytes("no journal"), full(100, 1)] {
+        assert_eq(firsts(Memory(none)), Ok([9, 9, 9, 9]))
+    }
+    let ended = Memory(bytes(100))
+    recover(file: Memory(full(512, 9)), journal: ended)?
+    assert_eq(ended.size(), Ok(100))
+
+    // It was of another database, or of more than one.
+    let empty = Memory(bytes(0))
+    let journal = left_behind()?
+    recover(file: empty, journal: journal)?
+    assert_eq((empty.size(), journal.size()), (Ok(0), Ok(0)))
+    var several = bytes(whole)
+    several.push_bytes(MAGIC)
+    assert(firsts(Memory(several)) is Err(_), "SQLite has to finish it")
+    var old = bytes(whole)
+    old.set_be(24, u32(0))
+    assert(firsts(Memory(old)) is Err(_), "an old SQLite made it")
+}

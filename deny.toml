@@ -30,9 +30,6 @@ allow = [
 confidence-threshold = 0.9
 unused-allowed-license = "allow"
 exceptions = [
-    # SSH: 0BSD is public-domain-like.
-    { allow = ["0BSD"], crate = "sunset" },
-    { allow = ["0BSD"], crate = "sunset-sshwire-derive" },
     # Mozilla's root certificates as data: a permissive data license.
     { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
 ]
@@ -45,5 +42,5 @@ allow-wildcard-paths = true
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# Squire's Wasmtime fork, and the SSH library (see the root Cargo.toml).
-allow-git = ["https://github.com/iBelieve/wasmtime", "https://github.com/mkj/sunset"]
+# Squire's Wasmtime fork (see the root Cargo.toml).
+allow-git = ["https://github.com/iBelieve/wasmtime"]

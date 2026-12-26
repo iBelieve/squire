@@ -35,6 +35,20 @@
 //! takes other calls, each with tasks of its own: another call may run,
 //! and change the program's globals, at any `await` and nowhere else.
 //!
+//! `until(ready)` waits for other tasks and calls to make something true,
+//! and a `Lock` holds what one task at a time may use, also as it waits.
+//! Both look again each time code ran that may have changed something
+//! (`$look` in rt.wat). Code that has a lock cannot take another, which the
+//! checker makes sure of, so tasks cannot wait for each other's.
+//!
+//! `start f(x)` makes the call a task of its own (`lang/parser/start.sq`),
+//! which goes on beside the code that starts it and can outlive it, and
+//! gives a `Task`, a resource: dropping it stops the work at the `await`
+//! where it waits, with all that it holds dropped (`interp::started`,
+//! `compile::started`). A task that a call of an export started goes on
+//! once that has given its result. `pipe()` gives a `Sender` and the
+//! `Stream` of what it sends, for a task that reads what another makes.
+//!
 //! What code is using stays as it was meanwhile. A loop that waits goes on
 //! with its list as it was, though other tasks change it (its own task
 //! cannot), and a resource that is replaced or taken out while a call, a
@@ -59,7 +73,7 @@
 //! as the REPL does to show it with a function's type (`lang/parser/purity.sq`).
 //!
 //! What a package or a WIT interface offers other code, with its signatures,
-//! is what `squire api` prints: see [`api`].
+//! is what `squire api` prints: see `lang/parser/api.sq`.
 //!
 //! `test "name" { ... }` blocks beside the code are its unit tests, which
 //! `squire test` runs both ways and builds leave out: see [`testing`]. It
@@ -76,7 +90,6 @@
 //! see [`data`].
 
 pub mod abi;
-pub mod api;
 pub mod ast;
 pub mod builtins;
 pub mod check;
@@ -84,9 +97,7 @@ pub mod compile;
 pub mod comptime;
 pub mod data;
 pub mod diag;
-pub mod dupes;
 pub mod export;
-pub mod fix;
 pub mod front;
 pub mod interp;
 pub mod lexer;

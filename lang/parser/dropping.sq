@@ -1,0 +1,349 @@
+// The functions that drop values that hold resources, and what a program owes a drop to
+// later.
+use @/builder/Builder
+use @/compiler/Compiler
+use @/gen/Gen
+use @/ops/{ELSE, I32_ADD, I32_EQZ, I32_GE_S, I32_GE_U, I32_LE_S, I32_MUL, I32_SUB, Op, REF_IS_NULL, RETURN, Val}
+use @/lists/new_array
+use @/shapes/Case
+use @/types/{Ty, function}
+use @/ops/DROP
+
+/// The two lists of what a program owes a drop to later. Each is an array and a length, in
+/// the runtime's globals.
+pub enum Owed {
+    /// Resources whose owner is done with them, but which something still uses: dropped once
+    /// nothing does.
+    Unowned,
+    /// What globals held before they were given new values: dropped when the program ends, or
+    /// the call of a component's export.
+    Retired,
+}
+
+/// The globals of such a list.
+record OwedList { items: Int, size: Int }
+
+fn Builder.owed_list(self, name: Str) -> OwedList { OwedList { items: self.rt_global(name), size: self.rt_global("{name}_len") } }
+
+fn Owed.list(self, m: Builder) -> OwedList { m.owed_list(match self { .Unowned => "owed_unowned", .Retired => "owed_retired" }) }
+
+// Failures.
+
+/// Run `code`, catching what it throws: the first message caught goes in the local `first`.
+/// What it was using then, it uses no more.
+pub fn Gen.guarded(self, first: Int, code: sync fn() -> Result<Nil, Str>) -> Result<Nil, Str> {
+    let string = Val.Ref(self.c.m.rt_type("bytes"))
+    let saved = if self.c.defs.has_resources { Some(self.local(.I32)) } else { None }
+    let size = self.c.m.rt_global("lent_len")
+    if let Some(local) = saved {
+        self.emit_all([.GlobalGet(size), .LocalSet(local)])
+    }
+    self.caught(code, fn() {
+        // Keep it if it is the first.
+        let message = self.stash(string)
+        if let Some(local) = saved {
+            self.emit(.LocalGet(local))
+            self.run("caught")
+        }
+        self.emit_all([.LocalGet(first), REF_IS_NULL])
+        self.when(fn() { self.emit_all([.LocalGet(message), .LocalSet(first)]) })
+    })
+}
+
+/// Throw the message in the local `first`, if there is one.
+pub fn Gen.throw_first(self, first: Int) {
+    self.emit_all([.LocalGet(first), REF_IS_NULL, I32_EQZ])
+    self.when(fn() {
+        self.emit_all([.LocalGet(first)])
+        self.run("fail")
+    })
+}
+
+// Dropping a value.
+
+/// The function that drops a value of the type, which holds a resource (or is null, moved
+/// out): it runs each resource's `drop` method, if it has one, then drops its fields, the
+/// last first. One that fails does not stop the rest; the first failure is thrown at the
+/// end.
+///
+/// It walks a list of what is left to drop rather than recursing, so a long chain of
+/// resources does not run out of stack: each type's `drop_step` drops one value and adds
+/// what it holds to the list. The list is shared, so a drop method that drops something runs
+/// a walk of its own above this one's part.
+pub fn Compiler.drop(self, ty: Ty) -> Result<Int, Str> {
+    let val = self.shapes.val(ty)
+    let step = self.drop_step(ty)?
+    let OwedList { items, size } = self.m.owed_list("owed_work")
+    let error = self.m.rt_global("drop_error")
+    let string = self.m.rt_type("bytes")
+    let owed_ty = self.m.rt_type("owed")
+    let list_ty = self.m.rt_type("owed_list")
+    let pushes = self.push_work()
+    self.helper("drop", ty, [val], None, fn(gen) {
+        gen.stop_if([.LocalGet(0), REF_IS_NULL])
+        // The failure of a walk that this one runs inside waits until it ends.
+        let saved = gen.local(.Ref(string))
+        gen.emit_all([.GlobalGet(error), .LocalSet(saved), .Null(string), .GlobalSet(error)])
+        let base = gen.local(.I32)
+        gen.emit_all([.GlobalGet(size), .LocalSet(base), .LocalGet(0), .RefFunc(step), .Call(pushes)])
+        // Until the list is back where it was: take the last, and drop it.
+        let owed = gen.local(.Ref(owed_ty))
+        gen.until([.GlobalGet(size), .LocalGet(base), I32_LE_S], fn() {
+            gen.take_last(items, size, owed)
+            gen.emit_all([.GlobalGet(items), .GlobalGet(size), .Null(owed_ty), .Array { code: 0x0e, ty: list_ty }])
+            gen.drop_owed(owed)
+            Ok(nil)
+        })?
+        let first = gen.local(.Ref(string))
+        gen.emit_all([.GlobalGet(error), .LocalSet(first), .LocalGet(saved), .GlobalSet(error)])
+        gen.throw_first(first)
+        Ok(nil)
+    })
+}
+
+/// Make the list one shorter: what was its last goes in the local `owed`.
+fn Gen.take_last(self, items: Int, size: Int, owed: Int) {
+    self.emit_all([.GlobalGet(size), .I32(1), I32_SUB, .GlobalSet(size), .GlobalGet(items), .GlobalGet(size), .Array { code: 0x0b, ty: self.c.m.rt_type("owed_list") }, .LocalSet(owed)])
+}
+
+/// Push the value in the local `owed`, and the function that drops it.
+fn Gen.owed_parts(self, owed: Int) {
+    for field in [0, 1] {
+        self.get_field(local: owed, ty: self.c.m.rt_type("owed"), field)
+    }
+}
+
+fn Gen.drop_owed(self, owed: Int) {
+    self.owed_parts(owed)
+    self.emit(.CallRef(self.c.m.rt_type("drop_fn")))
+}
+
+/// The function that adds a value and the function that drops it to the list of a walk.
+fn Compiler.push_work(self) -> Int { self.push_owed("drop push", self.m.owed_list("owed_work")) }
+
+/// One step of `drop` for a value of the type, passed as a value of any: run its `drop`
+/// method, if it is a resource with one, then add what it holds to the list of what is left
+/// to drop, in order, so that the last is dropped first. It throws nothing: a failure is
+/// kept for the walk.
+fn Compiler.drop_step(self, ty: Ty) -> Result<Int, Str> {
+    let .Ref(struct_ty) = self.shapes.val(ty) else { return Err("a {ty.shown()} is not a reference") }
+    let pushes = self.push_work()
+    let index = self.helper_typed("drop step", ty, func: self.m.rt_type("drop_fn"), [.Any], fn(gen) {
+        let value = gen.local(.Ref(struct_ty))
+        gen.stop_if([.LocalGet(0), .Cast(struct_ty), .LocalTee(value), REF_IS_NULL])
+        if let .Lent(of) = ty {
+            if of is .List(_) || self.checker.is_resource(of) {
+                gen.end_loan(value)
+                return Ok(nil)
+            }
+        }
+        gen.wait_if_used(ty, value)?
+        match self.shapes.shape_of(ty) {
+            // A tuple's parts drop as a record's fields.
+            Some(.Record { ty: made, fields }) => {
+                gen.run_drop(ty, value)?
+                for (i, (_, field)) in fields.iter().enumerate() {
+                    if self.checker.is_affine(field) {
+                        let step = self.drop_step(field)?
+                        gen.get_field(local: value, ty: made, field: i)
+                        gen.emit_all([.RefFunc(step), .Call(pushes)])
+                    }
+                }
+                Ok(nil)
+            }
+            Some(.Enum { base, cases }) => gen.each_owned(value, base, cases, fn(held) { Ok([.RefFunc(self.drop_step(held)?), .Call(pushes)]) }),
+            Some(.List { ty: list_ty, array }) => {
+                // Its items, the first first: pushed the last first.
+                let step = self.drop_step(ty.item())?
+                let i = gen.local(.I32)
+                gen.length(ty: list_ty, at: value)
+                gen.emit(.LocalSet(i))
+                // It is empty from here on, for code that found it before:
+                // `take(xs[{ drop(take(xs)); 0 }])`.
+                gen.emit_all([.LocalGet(value), .I32(0), .Set { ty: list_ty, field: 0 }])
+                gen.until([.LocalGet(i), I32_EQZ], fn() {
+                    gen.emit_all([.LocalGet(i), .I32(1), I32_SUB, .LocalSet(i)])
+                    gen.items(ty: list_ty, at: value)
+                    gen.emit_all([.LocalGet(i), .Array { code: 0x0b, ty: array }, .RefFunc(step), .Call(pushes)])
+                    Ok(nil)
+                })
+            }
+            _ => Err("a {ty.shown()} holds no resource"),
+        }
+    })?
+    self.m.declare(index)
+    Ok(index)
+}
+
+/// What the local `value` is lent is in use no more, and drops if that is what it, or
+/// something else, waited for. A failure is kept if it is the walk's first.
+fn Gen.end_loan(self, value: Int) {
+    self.emit(.LocalGet(value))
+    self.run("unlend")
+    let first = self.settle_unowned()
+    self.keep_failure(first)
+}
+
+/// Keep the message in the local `first`, or null, for the walk, unless it has one.
+fn Gen.keep_failure(self, first: Int) {
+    let error = self.c.m.rt_global("drop_error")
+    self.emit_all([.GlobalGet(error), REF_IS_NULL])
+    self.when(fn() { self.emit_all([.LocalGet(first), .GlobalSet(error)]) })
+}
+
+/// If the resource or the list in the local `value` is still in use, it waits until it is not:
+/// return.
+fn Gen.wait_if_used(self, ty: Ty, value: Int) -> Result<Nil, Str> {
+    let is_list = ty is .List(_)
+    if !is_list && !self.c.checker.is_resource(ty) {
+        return Ok(nil)
+    }
+    if is_list {
+        let (list_ty, _, _) = self.c.list_parts(ty)?
+        self.walkers(ty: list_ty, at: value)
+        let _ = self.open(.If(Some(.I32)))
+        self.emit_all([.I32(1), ELSE])
+    }
+    let later = self.c.drop_any(ty)?
+    let owe = self.c.owe(.Unowned)
+    self.emit(.LocalGet(value))
+    self.run("is_used")
+    if is_list {
+        self.close()
+    }
+    self.when(fn() { self.emit_all([.LocalGet(value), .RefFunc(later), .Call(owe), RETURN]) })
+    Ok(nil)
+}
+
+/// The function that notes that the resources in a value of the type are in use, or are no
+/// more if it `ends` that. Not those in a resource's fields or a list's items: what uses one
+/// of those lends it itself.
+pub fn Compiler.in_use(self, of: Ty, ends: Bool) -> Result<Int, Str> {
+    let ty = of.given()
+    let note = if ends { "unlend" } else { "lend" }
+    self.helper(if ends { "end use" } else { "use" }, ty, [self.shapes.val(ty)], None, fn(gen) {
+        gen.stop_if([.LocalGet(0), REF_IS_NULL])
+        let shape = self.shapes.shape_of(ty)
+        if shape is Some(.List { .. }) || self.checker.is_resource(ty) {
+            gen.emit(.LocalGet(0))
+            gen.run(note)
+            return Ok(nil)
+        }
+        match shape {
+            Some(.Record { ty: made, fields }) => {
+                for (i, (_, field)) in fields.iter().enumerate() {
+                    if self.checker.is_affine(field) {
+                        let part = self.in_use(field, ends)?
+                        gen.get_field(local: 0, ty: made, field: i)
+                        gen.emit(.Call(part))
+                    }
+                }
+                Ok(nil)
+            }
+            Some(.Enum { base, cases }) => gen.each_owned(value: 0, base, cases, fn(held) { Ok([.Call(self.in_use(held, ends)?)]) }),
+            _ => Err("a {ty.shown()} holds no resource"),
+        }
+    })
+}
+
+/// Run the `drop` method of the resource in the local `value`, if it has one. A failure is
+/// kept if it is the walk's first.
+fn Gen.run_drop(self, ty: Ty, value: Int) -> Result<Nil, Str> {
+    let .Named { name, .. } = ty else { return Ok(nil) }
+    let method = "{name}.drop"
+    if !self.c.checker.is_resource(ty) || !self.c.defs.fns.contains_key(method) {
+        return Ok(nil)
+    }
+    let (args, _) = self.c.arguments(method, function([ty], ret: .Nil))
+    let func = self.c.copy(method, args, [])?
+    let first = self.local(.Ref(self.c.m.rt_type("bytes")))
+    self.guarded(first, fn() {
+        self.emit_all([.LocalGet(value), .Call(func), DROP])
+        Ok(nil)
+    })?
+    self.keep_failure(first)
+    Ok(nil)
+}
+
+/// Push each part that holds a resource of the enum's case in the local `value`, and do what
+/// `each` says for its type.
+fn Gen.each_owned(self, value: Int, base: Int, cases: List<Case>, each: sync fn(Ty) -> Result<List<Op>, Str>) -> Result<Nil, Str> {
+    for (k, one) in cases.iter().enumerate() {
+        let owned = one.fields().iter().filter(fn(field) { self.c.checker.is_affine(field.1) }).to_list()
+        if owned.len() == 0 {
+            continue
+        }
+        self.in_case([.LocalGet(value), .Get { ty: base, field: 0 }], k, fn() {
+            for (field, held) in owned {
+                let code = each(held)?
+                self.held(local: value, ty: one.ty, field)
+                self.emit_all(code)
+            }
+            Ok(nil)
+        })?
+    }
+    Ok(nil)
+}
+
+/// The same as `drop` for a value passed as one of any type, to keep in a list of what is
+/// owed.
+pub fn Compiler.drop_any(self, ty: Ty) -> Result<Int, Str> {
+    let func = self.drop(ty)?
+    let .Ref(struct_ty) = self.shapes.val(ty) else { return Err("a {ty.shown()} is not a reference") }
+    let index = self.helper_typed("drop_any", ty, func: self.m.rt_type("drop_fn"), [.Any], fn(gen) {
+        gen.emit_all([.LocalGet(0), .Cast(struct_ty), .Call(func)])
+        Ok(nil)
+    })?
+    self.m.declare(index)
+    Ok(index)
+}
+
+// What is owed.
+
+/// The function that adds a value and the function that drops it to a list of what is owed.
+pub fn Compiler.owe(self, which: Owed) -> Int { self.push_owed(match which { .Unowned => "owe unowned", .Retired => "owe retired" }, which.list(self.m)) }
+
+fn Compiler.push_owed(self, kind: Str, to: OwedList) -> Int {
+    let OwedList { items, size } = to
+    let list_ty = self.m.rt_type("owed_list")
+    self.small_helper(kind, [.Any, .Exact(self.m.rt_type("drop_fn"))], None, fn(gen) {
+        let grown = gen.local(.Ref(list_ty))
+        // Full (or not made yet): twice as big, and room for a few more.
+        gen.emit_all([.GlobalGet(items), REF_IS_NULL])
+        let _ = gen.open(.If(Some(.I32)))
+        gen.emit_all([.I32(1), ELSE, .GlobalGet(size), .GlobalGet(items), .ArrayLen, I32_GE_U])
+        gen.close()
+        gen.when(fn() {
+            gen.emit_all([.GlobalGet(size), .I32(2), I32_MUL, .I32(4), I32_ADD, new_array(list_ty), .LocalSet(grown), .GlobalGet(items), REF_IS_NULL, I32_EQZ])
+            gen.when(fn() { gen.emit_all([.LocalGet(grown), .I32(0), .GlobalGet(items), .I32(0), .GlobalGet(size), .ArrayCopy { to: list_ty, from: list_ty }]) })
+            gen.emit_all([.LocalGet(grown), .GlobalSet(items)])
+        })
+        gen.emit_all([.GlobalGet(items), .GlobalGet(size), .LocalGet(0), .LocalGet(1), .New(self.m.rt_type("owed")), .Array { code: 0x0e, ty: list_ty }])
+        gen.emit_all([.GlobalGet(size), .I32(1), I32_ADD, .GlobalSet(size)])
+    })
+}
+
+/// The function that drops what a list of what is owed holds, in order. It gives the first
+/// failure's message (or null), for the caller to throw.
+pub fn Compiler.settle(self, which: Owed) -> Int {
+    let OwedList { items, size } = which.list(self.m)
+    let string = Val.Ref(self.m.rt_type("bytes"))
+    let list_ty = self.m.rt_type("owed_list")
+    self.small_helper(match which { .Unowned => "settle unowned", .Retired => "settle retired" }, [], Some(string), fn(gen) {
+        let first = gen.local(string)
+        let i = gen.local(.I32)
+        let end = gen.local(.I32)
+        let owed = gen.local(.Ref(self.m.rt_type("owed")))
+        let old = gen.local(.Ref(list_ty))
+        // Taken off the list first: a drop may owe more.
+        gen.emit_all([.GlobalGet(size), .LocalSet(end), .GlobalGet(items), .LocalSet(old), .I32(0), .GlobalSet(size), .Null(list_ty), .GlobalSet(items)])
+        gen.until([.LocalGet(i), .LocalGet(end), I32_GE_S], fn() {
+            gen.emit_all([.LocalGet(old), .LocalGet(i), .Array { code: 0x0b, ty: list_ty }, .LocalSet(owed), .LocalGet(i), .I32(1), I32_ADD, .LocalSet(i)])
+            gen.guarded(first, fn() {
+                gen.drop_owed(owed)
+                Ok(nil)
+            })
+        }).expect("it always compiles")
+        gen.emit(.LocalGet(first))
+    })
+}

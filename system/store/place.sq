@@ -48,6 +48,7 @@ pub fn Place.path(self) -> Str {
 /// lead out of it.
 pub fn Place.join(self, path: Str) -> Result<Place, Str>
     ensures Ok(place) => place.path().starts_with("{self.path()}/")
+
 {
     if path.byte_len() > MAX_PATH {
         return too_long()
@@ -103,26 +104,4 @@ fn check_app_name(name: Str) -> Result<Nil, Str> {
 fn is_control(c: Char) -> Bool {
     let code = int(c)
     code < 0x20 || (code >= 0x7f && code < 0xa0)
-}
-
-fn fails(place: Result<Place, Str>) -> Bool { place is Err(_) }
-
-test "places are inside their zone" {
-    let user = Place.of(.User)?
-    let note = user.join("Documents/note.txt")?
-    assert_eq(note.path(), "/squire/zones/user/Documents/note.txt")
-    assert_eq(note.name, "note.txt")
-    for path in ["", ".", "..", "a/../b", "/a", "a/", "a//b", "a\0"] {
-        assert(fails(user.join(path)), "'{path}' leads out")
-    }
-    assert(fails(user.join(bytes(256).hex())), "a name that is too long")
-    assert_eq(user.join("a/a/a/a/" + bytes(500_000).hex()), Err("that path is too long"))
-    assert_eq(user.join(".../naïve (draft).md")?.name, "naïve (draft).md")
-}
-
-test "apps have names that fit in a label" {
-    assert_eq(Place.of(.App("notes"))?.join("a")?.path(), "/squire/zones/apps/notes/a")
-    for name in ["", "../user", "a:b", "notes\nsystem", "tab\there"] {
-        assert(fails(Place.of(.App(name))), "'{name}' is no app's name")
-    }
 }

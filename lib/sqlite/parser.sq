@@ -3,7 +3,7 @@
 use @/number/{LEAST, TOO_BIG, whole_number}
 use @/select/Select
 use @/tokens/{Tok, Token, tokens}
-use @/value/{Collation, Value, lower, same_name}
+use @/value/{Collation, Value, same_name}
 
 pub enum Binary {
     Or, And,
@@ -520,10 +520,8 @@ pub fn Parser.prefixed(self) -> Result<Expr, Str> {
     }
     self.depth -= 1
     self.grow(0)?
-    if let (.Negate, .Constant(number)) = (op, of) {
-        if let Some(least) = self.least(first, number)? {
-            return Ok(.Constant(least))
-        }
+    if let (.Negate, .Constant(number)) = (op, of) and let Some(least) = self.least(first, number)? {
+        return Ok(.Constant(least))
     }
     Ok(.Unary { op, of })
 }
@@ -611,10 +609,8 @@ fn Parser.column(self) -> Result<Expr, Str> {
     // The name of the database, which is main, can be before the table's.
     var parts = 1
     while parts < 3 && self.sign(".") {
-        if let Some(database) = table {
-            if !same_name(database, "main") {
-                return Err("no such database: {database}")
-            }
+        if let Some(database) = table and !same_name(database, "main") {
+            return Err("no such database: {database}")
         }
         table = Some(name)
         quotes = self.quotes()
@@ -638,7 +634,7 @@ pub fn Parser.quotes(self) -> Quotes {
 }
 
 fn Parser.call(self) -> Result<Expr, Str> {
-    let name = lower(self.name()?)
+    let name = self.name()?.to_ascii_lowercase()
     self.expect_sign("(")?
     let all = self.sign("*")
     let distinct = !all && self.word("DISTINCT")

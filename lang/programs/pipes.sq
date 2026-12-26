@@ -1,0 +1,118 @@
+// Pipes: what one task sends, another reads as a Stream.
+
+fn show_all(own parts: Stream<Str, Str>) -> Int {
+    var count = 0
+    while let Some(part) = await parts.next() {
+        match part {
+            Ok(text) => print("got {text}")
+            Err(why) => print("failed: {why}")
+        }
+        count += 1
+        await yield_now()
+        await yield_now()
+    }
+    print("the end")
+    count
+}
+
+// Each item waits for the one before.
+fn send_all() {
+    let (sender, parts) = pipe(broken: "stopped")
+    let showing = start show_all(parts)
+    for text in ["a", "b", "c"] {
+        let is_read = await sender.send(text)
+        print("sent {text}: {is_read}")
+    }
+    sender.end()
+    print(await showing.result())
+}
+await send_all()
+---
+// One dropped without end() breaks the Stream, after what it sent.
+fn show_all(own parts: Stream<Int, Str>) -> Str {
+    var all = ""
+    while let Some(part) = await parts.next() { all = "{all} {part}" }
+    all
+}
+fn send_some(count: Int) {
+    let (sender, parts) = pipe(broken: "stopped after {count}")
+    let showing = start show_all(parts)
+    for i in 0..count { let _ = await sender.send(i) }
+    drop(sender)
+    print(await showing.result())
+}
+await send_some(0)
+await send_some(2)
+
+// So does a task that is stopped as it sends.
+fn send_ever(own sender: Sender<Int, Str>) {
+    var n = 0
+    while await sender.send(n) { n += 1 }
+}
+fn stop_sending() {
+    let (sender, parts) = pipe(broken: "stopped")
+    let sending = start send_ever(sender)
+    let showing = start show_all(parts)
+    for _ in 0..6 { await yield_now() }
+    drop(sending)
+    print(await showing.result())
+}
+await stop_sending()
+---
+// Nobody reads any more: send says so, also to one that waits.
+fn send_two(own sender: Sender<Str, Nil>) {
+    print(await sender.send("one"))
+    print(await sender.send("two"))
+    print(await sender.send("three"))
+    sender.end()
+}
+fn never_read() {
+    let (sender, parts) = pipe(broken: nil)
+    let sending = start send_two(sender)
+    await yield_now()
+    await yield_now()
+    print("nobody reads")
+    drop(parts)
+    await sending.result()
+}
+await never_read()
+fn read_one() {
+    let (sender, parts) = pipe(broken: nil)
+    let sending = start send_two(sender)
+    print(await parts.next())
+    drop(parts)
+    await sending.result()
+}
+await read_one()
+---
+// In a class or a resource, with the work that reads.
+resource Upload {
+    sender: Sender<Bytes, Str>
+    var saving: Option<Task<Result<Int, Str>>>
+}
+fn save(name: Str, own parts: Stream<Bytes, Str>) -> Result<Int, Str> {
+    var size = 0
+    for await part in parts {
+        size += part?.len()
+        if size > 10 { return Err("{name} is too long") }
+    }
+    Ok(size)
+}
+fn Upload.new(name: Str) -> Upload {
+    let (sender, parts) = pipe(broken: "the upload stopped")
+    Upload { sender: sender, saving: Some(start save(name, parts)) }
+}
+fn Upload.write(self, size: Int) -> Result<Nil, Str> {
+    if await self.sender.send(bytes(size)) { return Ok(nil) }
+    match take(self.saving) {
+        Some(saving) => match await saving.result() { Ok(_) => Err("it ended early"), Err(why) => Err(why) }
+        None => Err("it failed before")
+    }
+}
+var uploads = [Upload.new("a"), Upload.new("b")]
+fn write_all() {
+    for size in [3, 4, 5, 6, 7] {
+        print("a: {await uploads[0].write(size)}, b: {await uploads[1].write(size - 2)}")
+    }
+}
+await write_all()

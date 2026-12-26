@@ -899,7 +899,7 @@ fn unreached(wasm: &[u8]) -> Vec<u32> {
 #[test]
 fn programs_carry_only_the_runtime_they_use() {
     let hello = super::component("print(\"hello\")").expect("it compiles");
-    assert!(hello.len() < 4608, "hello is {} bytes", hello.len());
+    assert!(hello.len() < 5760, "hello is {} bytes", hello.len());
     let floats = super::component("print(float(\"1.5\") * 2.0)").expect("it compiles");
     assert!(
         floats.len() > hello.len() + 4096,
@@ -1164,15 +1164,17 @@ const NOT_YET: &[&str] = &[];
 fn programs_cover_the_language() {
     use super::coverage;
     use crate::types::{Ty, Width};
-    coverage::watch();
+    let mut uses = coverage::Uses::default();
     for (path, cases) in programs() {
         for (i, case) in cases.iter().enumerate() {
-            if let Err(e) = super::build(case, false, false) {
-                panic!("{}, case {}: {e}\n{case}", path.display(), i + 1);
+            let (mut checker, prelude) = Checker::new();
+            match checker.code(case, 1, None) {
+                Ok(checked) => uses.program(&checker, &[&prelude.block, &checked.block]),
+                Err(e) => panic!("{}, case {}: {}\n{case}", path.display(), i + 1, e.message()),
             }
         }
     }
-    let seen = coverage::seen();
+    let seen = uses.seen;
 
     // What there is to cover: syntax and literals...
     let mut wanted: std::collections::BTreeSet<String> =
@@ -1183,6 +1185,7 @@ fn programs_cover_the_language() {
     for (name, _) in crate::builtins::PLACE_FORMS {
         wanted.insert(format!("call {name} var"));
         wanted.insert(format!("call {name} field"));
+        wanted.insert(format!("call {name} item"));
     }
     // ...and each operator, indexing, loop and integer pattern on each
     // kind of type the checker takes, trying one of each.
@@ -1225,6 +1228,16 @@ fn programs_cover_the_language() {
     samples.push(Ty::result(Ty::Int, Ty::Str));
     samples.push(Ty::func(vec![Ty::Int], Ty::Int));
     samples.push(Ty::tuple(vec![Ty::Int, Ty::Str]));
+    for of in [
+        Ty::Bool,
+        Ty::Bytes,
+        Ty::Int,
+        Ty::Sized(Width::U8),
+        Ty::Sized(Width::U32),
+        Ty::Sized(Width::U64),
+    ] {
+        samples.push(Ty::Secret(of.into()));
+    }
     let kind = |c: &Checker, ty: &Ty| coverage::kind(c, ty);
     let probe = |checker: &mut Checker, source: String| match checker.code(&source, 1, None) {
         Ok(_) => true,
@@ -1558,8 +1571,8 @@ pub(super) fn world_dir() -> std::path::PathBuf {
 /// component exports.
 pub(super) fn world_wit() -> (wit_parser::Resolve, Vec<wit_parser::PackageId>) {
     let wit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../wit");
-    let (console, lifecycle) = (wit.join("console.wit"), wit.join("lifecycle.wit"));
-    crate::wit::load_wits(&[&world_dir(), &console, &lifecycle]).expect("the WIT")
+    let [console, lifecycle, clock] = ["console.wit", "lifecycle.wit", "clock.wit"].map(|f| wit.join(f));
+    crate::wit::load_wits(&[&world_dir(), &console, &lifecycle, &clock]).expect("the WIT")
 }
 
 /// The clock of the tests' `waiter`, and the calls waiting for it: when
@@ -1600,6 +1613,8 @@ struct WaitingHost<F> {
     call: F,
     desc: std::rc::Rc<crate::module::Descriptor>,
     waits: std::cell::RefCell<Waits<crate::value::Value>>,
+    /// How many calls were cancelled.
+    cancelled: std::cell::Cell<u32>,
 }
 
 /// How often the host looks before `soon` is done.
@@ -1614,12 +1629,18 @@ where
         let func = &self.desc.imports[import as usize];
         // What it gives back, and the parameter saying when.
         let (back, after) = match func.name.as_str() {
+            "number" => {
+                let ticket = crate::abi::imported_handle("Ticket", &args[0])?;
+                let due = self.waits.borrow().now + args[1].int().expect("ticks").1 as u32;
+                let value = crate::value::Value::of_int(crate::types::Width::U32, ticket.into()).unwrap();
+                return Ok(Called::UnderWay(self.waits.borrow_mut().add(due, value)));
+            }
             _ if !func.is_async => return (self.call)(import, args).map(Called::Done),
             "wait" => (Some(0), Some(0)),
             "fetch" => (Some(0), Some(1)),
             "reshape" => (Some(1), Some(0)),
-            "rest" => (None, Some(0)),
-            "soon" => (None, None),
+            "rest" | "wait_for" => (None, Some(0)),
+            "soon" | "next" => (None, None),
             other => panic!("no async import {other}"),
         };
         let args: Vec<_> = func
@@ -1636,15 +1657,31 @@ where
                 0 => return Ok(Called::Done(value)),
                 ticks => waits.now + ticks,
             },
+            None if func.name == "next" => u32::MAX - 1,
             None => u32::MAX - SOON,
         };
         Ok(Called::UnderWay(waits.add(due, value)))
     }
 
+    fn can_cancel(&self, import: u32) -> bool {
+        self.desc.can_cancel(&self.desc.imports[import as usize])
+    }
+
+    fn cancel(&self, call: u32) {
+        let mut waits = self.waits.borrow_mut();
+        let now = waits.now;
+        // One that is due now is done.
+        let is_due = |c: &(u32, u32, _)| c.1 == call && c.0 <= now;
+        if !waits.calls.iter().any(is_due) {
+            self.cancelled.set(self.cancelled.get() + 1);
+        }
+        waits.calls.retain(|c| c.1 != call);
+    }
+
     fn done(&self, wait: bool) -> Option<(u32, Result<crate::value::Value, String>)> {
         let mut waits = self.waits.borrow_mut();
         for call in waits.calls.iter_mut().filter(|c| c.0 >= u32::MAX - SOON) {
-            call.0 += 1;
+            call.0 = call.0.saturating_add(1);
         }
         if let Some(i) = waits.calls.iter().position(|c| c.0 == u32::MAX) {
             let (_, call, value) = waits.calls.remove(i);
@@ -1661,6 +1698,16 @@ where
         Some((call, Ok(value)))
     }
 }
+
+/// The resource of the tests' `tickets`.
+struct Ticket;
+
+/// What both harnesses print as it drops.
+fn dropped(ticket: u32) -> String {
+    format!("ticket {ticket} is out of use")
+}
+
+const WAITER: &str = "test:abi/waiter@0.1.0";
 
 /// The component's side of the `waiter`.
 pub(super) type Wakers = std::sync::Arc<std::sync::Mutex<Waits<std::task::Waker>>>;
@@ -1704,6 +1751,18 @@ fn world_interpreted(source: &Source, steps: &[Step]) -> Vec<String> {
         let say = say.clone();
         move |import: u32, args: Vec<Value>| {
             let func = &desc.imports[import as usize];
+            // The tickets: the handle of one is its number.
+            match func.kind {
+                crate::module::FuncKind::Constructor(_) => {
+                    let n = args[0].int().expect("a number").1 as u32;
+                    return Ok(crate::abi::imported_resource("Ticket", n));
+                }
+                crate::module::FuncKind::Drop(_) => {
+                    say(&dropped(crate::abi::imported_handle("Ticket", &args[0])?));
+                    return Ok(Value::Nil);
+                }
+                _ => {}
+            }
             let args: Vec<Value> = func
                 .params
                 .iter()
@@ -1736,6 +1795,7 @@ fn world_interpreted(source: &Source, steps: &[Step]) -> Vec<String> {
         call,
         desc: desc.clone(),
         waits: RefCell::default(),
+        cancelled: Default::default(),
     });
     let print: Rc<dyn Fn(&str)> = {
         let say = say.clone();
@@ -1804,7 +1864,35 @@ fn world_interpreted(source: &Source, steps: &[Step]) -> Vec<String> {
             }
         }
     }
-    lines.borrow().clone()
+    let mut lines = lines.take();
+    lines.extend(cancelled(host.cancelled.get()));
+    lines
+}
+
+/// What both harnesses say of the calls that were cancelled, if any.
+fn cancelled(calls: u32) -> Option<String> {
+    (calls > 0).then(|| format!("{calls} calls cancelled"))
+}
+
+/// A call of the `waiter` or the timer that is under way: dropped before it
+/// is done, it is cancelled.
+struct UnderWay {
+    done: bool,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl UnderWay {
+    fn end(mut self) {
+        self.done = true;
+    }
+}
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        if !self.done {
+            self.cancelled.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 /// What a compiled file printed; and its memory's limit, which one that
@@ -1917,23 +2005,33 @@ fn world_compiled(source: &Source, steps: &[Step]) -> Vec<String> {
         })
         .unwrap();
     let wakers = Wakers::default();
-    let mut waiter = linker.instance("test:abi/waiter@0.1.0").unwrap();
+    let stopped = std::sync::Arc::<std::sync::atomic::AtomicU32>::default();
     // What each gives back, and the parameter saying when.
-    for (name, back, after) in [
-        ("wait", Some(0), 0),
-        ("fetch", Some(0), 1),
-        ("reshape", Some(1), 0),
-        ("rest", None, 0),
+    for (interface, name, back, after) in [
+        (WAITER, "wait", Some(0), 0),
+        (WAITER, "fetch", Some(0), 1),
+        (WAITER, "reshape", Some(1), 0),
+        (WAITER, "rest", None, 0),
+        ("squire:clock/timer@0.1.0", "wait-for", None, 0),
     ] {
-        let wakers = wakers.clone();
-        waiter
+        let (wakers, stopped) = (wakers.clone(), stopped.clone());
+        linker
+            .instance(interface)
+            .unwrap()
             .func_new_concurrent(name, move |_, _, params, results| {
                 let wakers = wakers.clone();
+                let call = UnderWay {
+                    done: false,
+                    cancelled: stopped.clone(),
+                };
                 Box::pin(async move {
-                    let Val::U32(ticks) = params[after] else {
-                        panic!("ticks")
+                    let ticks = match params[after] {
+                        Val::U32(ticks) => ticks,
+                        Val::U64(ns) => ns as u32,
+                        _ => panic!("ticks"),
                     };
                     tick(wakers, ticks).await;
+                    call.end();
                     if let Some(i) = back {
                         let i: usize = i;
                         results[0] = params[i].clone();
@@ -1943,23 +2041,52 @@ fn world_compiled(source: &Source, steps: &[Step]) -> Vec<String> {
             })
             .unwrap();
     }
-    waiter
-        .func_new_concurrent("soon", |_, _, _, _| {
-            Box::pin(async move {
-                let mut polls = 0;
-                std::future::poll_fn(|cx| {
-                    polls += 1;
-                    cx.waker().wake_by_ref();
-                    match polls > SOON {
-                        true => std::task::Poll::Ready(()),
-                        false => std::task::Poll::Pending,
-                    }
-                })
-                .await;
-                Ok(())
-            })
+    let mut tickets = linker.instance("test:abi/tickets@0.1.0").unwrap();
+    let ticket = wasmtime::component::ResourceType::host::<Ticket>();
+    tickets
+        .resource("ticket", ticket, |mut store, n| {
+            store.data_mut().0.push(dropped(n));
+            Ok(())
         })
         .unwrap();
+    tickets
+        .func_wrap("[constructor]ticket", |_, (n,): (u32,)| {
+            Ok((wasmtime::component::Resource::<Ticket>::new_own(n),))
+        })
+        .unwrap();
+    let clock = wakers.clone();
+    tickets
+        .func_wrap_concurrent(
+            "[method]ticket.number",
+            move |_, (ticket, after): (wasmtime::component::Resource<Ticket>, u32)| {
+                let wakers = clock.clone();
+                Box::pin(async move {
+                    tick(wakers, after).await;
+                    Ok((ticket.rep(),))
+                })
+            },
+        )
+        .unwrap();
+    let mut waiter = linker.instance(WAITER).unwrap();
+    for (name, looks) in [("soon", SOON), ("next", 1)] {
+        waiter
+            .func_new_concurrent(name, move |_, _, _, _| {
+                Box::pin(async move {
+                    let mut polls = 0;
+                    std::future::poll_fn(|cx| {
+                        polls += 1;
+                        cx.waker().wake_by_ref();
+                        match polls > looks {
+                            true => std::task::Poll::Ready(()),
+                            false => std::task::Poll::Pending,
+                        }
+                    })
+                    .await;
+                    Ok(())
+                })
+            })
+            .unwrap();
+    }
     let mut store = wasmtime::Store::new(&engine, Printed::default());
     store.limiter(|printed| printed);
     // With an async import, the store runs async, as the kernel's do.
@@ -1972,10 +2099,12 @@ fn world_compiled(source: &Source, steps: &[Step]) -> Vec<String> {
             "test:abi/quiet" | "test:abi/tester" => "test:abi/api@0.1.0",
             "test:abi/drops" => "test:abi/swapper@0.1.0",
             "test:abi/tasks" => "test:abi/tasker@0.1.0",
+            "test:abi/limits" => "test:abi/limiter@0.1.0",
             other => panic!("no harness for {other}"),
         }),
         crate::module::Header::Package(package, _) => Some(match package.name.as_str() {
             "test:between" => "test:abi/relay@0.1.0",
+            "test:both" => "test:abi/swapper@0.1.0",
             _ => "test:pkg/points@0.1.0",
         }),
         _ => None,
@@ -2009,8 +2138,10 @@ fn world_compiled(source: &Source, steps: &[Step]) -> Vec<String> {
         let calls: Vec<_> = calls(name, args)
             .into_iter()
             .map(|(name, args)| {
+                // The `run` of a file that is an app is not in its interface.
                 let index = instance
                     .get_export_index(&mut store, api.as_ref(), name)
+                    .or_else(|| instance.get_export_index(&mut store, None, name))
                     .expect("an export");
                 let func = instance.get_func(&mut store, index).expect("a function");
                 let args: Vec<Val> = args.iter().map(|a| a.val(&results)).collect();
@@ -2035,7 +2166,9 @@ fn world_compiled(source: &Source, steps: &[Step]) -> Vec<String> {
             }
         }
     }
-    store.data().0.clone()
+    let mut lines = store.data().0.clone();
+    lines.extend(cancelled(stopped.load(std::sync::atomic::Ordering::Relaxed)));
+    lines
 }
 
 /// Make `calls`, each a function, its arguments and room for its results,
@@ -2921,7 +3054,9 @@ interface P {
 provide Q {
     enum Event { Conn, Other(U32) }
     fn next() -> Event { .Conn }
+    fn begin() -> Bool { let task = start work(); task.is_done() }
 }
+fn work() { await yield_now() }
 ";
     let file = crate::wit::package_file(source, "p.sq", resolve).unwrap();
     let wit = file.wit.unwrap();
@@ -2931,6 +3066,8 @@ provide Q {
         "  give: func(p: pair);\n",
         "    wait: async func() -> bool;\n",
         "  later: async func(n: u32);\n",
+        // Tasks run only while an async func does.
+        "  begin: async func() -> bool;\n",
     ] {
         assert!(wit.contains(line), "{wit}");
     }
@@ -2986,6 +3123,14 @@ fn a_package_file_is_checked() {
         (
             "provide Points {\n    fn f(g: fn(Int) -> Int) -> Int { 1 }\n}\n",
             "a function value cannot cross a component boundary",
+        ),
+        (
+            "provide Points {\n    fn f(key: Secret<Bytes>) -> Int { key.len() }\n}\n",
+            "a Secret cannot cross a component boundary",
+        ),
+        (
+            "provide Points {\n    resource Row { n: Int }\n    fn same(r: Row) -> lent Row { r }\n}\n",
+            "only this component can be lent what a function gives",
         ),
         (
             "provide Points {\n    fn f() -> Int { \"no\" }\n}\n",
@@ -3407,14 +3552,15 @@ fn a_world_s_top_level_code_runs_as_it_starts() {
         .expect("an error")
         .message();
     assert!(err.contains("works only inside a function"), "{err}");
-    // A WIT folder without the lifecycle (lang/worlds has none) gets
-    // Squire's own.
-    let (_, _, _, names) = crate::wit::world(&source, &world_dir()).unwrap();
+    // Without the WIT of the lifecycle it gets Squire's own.
+    let clock = world_dir().join("../../wit/clock.wit");
+    let (wit, packages) = crate::wit::load_wits(&[&world_dir(), &clock]).unwrap();
+    let (_, _, _, names) = crate::wit::world_in(&source, wit.clone(), &packages).unwrap();
     assert_eq!(
         names.lifecycle.as_deref(),
         Some("squire:lifecycle/lifecycle@0.1.0#start")
     );
-    crate::wit::component(&source, &world_dir()).unwrap();
+    crate::wit::component_in(&source, wit, &packages).unwrap();
     // Every file's component exports it: a named world's, an app's and
     // a package file's.
     for file in ["uses.sq", "twice.sq", "package.sq", "respkg.sq"] {
@@ -3428,6 +3574,38 @@ fn a_world_s_top_level_code_runs_as_it_starts() {
             );
         }
     }
+}
+
+/// A service whose graph configures it: it serves an interface, and init runs
+/// it with its words.
+#[test]
+fn a_package_file_can_be_an_app_too() {
+    let source = r#"package test:both@0.1.0
+var greeting = "none"
+provide test:abi/Swapper {
+    fn swap() { print(greeting) }
+}
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    greeting = args[1]
+    Ok(nil)
+}
+"#;
+    let steps = [
+        ("swap", vec![]),
+        ("run", vec![Arg::Strs(vec!["both", "hello"])]),
+        ("swap", vec![]),
+    ];
+    let printed = worlds_agree(source, &steps);
+    assert_eq!(printed.first().unwrap(), "none");
+    assert_eq!(printed.last().unwrap(), "hello");
+    let exports = |source: &str| {
+        let (resolve, packages) = world_wit();
+        crate::wit::world_in(source, resolve, &packages).map(|(_, _, _, names)| names.exports)
+    };
+    assert_eq!(exports(source).unwrap(), ["run", "test:abi/swapper@0.1.0#swap"]);
+    // Another function of that name is the file's own.
+    let own = source.replace("args: List<Str>", "args: List<Str>, _n: Int");
+    assert_eq!(exports(&own).unwrap(), ["test:abi/swapper@0.1.0#swap"]);
 }
 
 #[test]
@@ -4626,6 +4804,7 @@ fn an_async_export_runs_its_tasks_to_the_end() {
             ("both", vec![Arg::U32(7)]),
             ("overlaps", vec![]),
             ("spins", vec![]),
+            ("hears", vec![]),
             ("churns", vec![Arg::U32(200)]),
             ("fails", vec![]),
         ],
@@ -4658,6 +4837,7 @@ fn an_async_export_runs_its_tasks_to_the_end() {
             "second of two: 20",
             "slow: 30",
             "soon came while the other ran",
+            "heard in time: true",
             "churned [13107400, 13107400]",
             "ok starts",
             "fails: error: index 0 is out of range (the length is 0)",
@@ -4711,7 +4891,21 @@ fn calls_of_async_exports_overlap() {
             ),
             (
                 TOGETHER,
-                vec![Call("until-raised", vec![]), Call("raise", vec![])],
+                vec![
+                    Call("until-raised", vec![]),
+                    Call("until-raised", vec![]),
+                    Call("raise", vec![]),
+                ],
+            ),
+            (
+                TOGETHER,
+                vec![
+                    Call("at-desk", vec![Arg::Str("ada"), U32(20)]),
+                    Call("at-desk", vec![Arg::Str("bob"), U32(5)]),
+                    // Something else happens while they wait for the desk.
+                    Call("both", vec![U32(3)]),
+                    Call("at-desk", vec![Arg::Str("cy"), U32(0)]),
+                ],
             ),
             (
                 TOGETHER,
@@ -4741,8 +4935,8 @@ fn calls_of_async_exports_overlap() {
             ("swap-held", vec![Arg::Str("newest")]),
             (TOGETHER, many),
             // Each call got its own result.
-            ("later", vec![Prev(16), U32(1)]),
-            ("later", vec![Prev(17), U32(1)]),
+            ("later", vec![Prev(21), U32(1)]),
+            ("later", vec![Prev(22), U32(1)]),
             (
                 TOGETHER,
                 vec![
@@ -4778,7 +4972,22 @@ fn calls_of_async_exports_overlap() {
             "b ends",
             "call 3: 10 and 11",
             "raising",
+            // Both hear of it from a call that does not wait.
             "it is raised",
+            "it is raised",
+            "ada has the desk",
+            "a starts",
+            "b starts",
+            "a got 3",
+            "a ends",
+            "b got 4",
+            "b ends",
+            "call 4: 3 and 4",
+            "ada leaves the desk",
+            "bob has the desk",
+            "bob leaves the desk",
+            "cy has the desk",
+            "cy leaves the desk",
             "red glows",
             "blue glows",
             "blue glowed",
@@ -4815,6 +5024,189 @@ fn calls_of_async_exports_overlap() {
     );
 }
 
+/// Work that a call starts goes on after it: later calls can wait for it, and
+/// stop it.
+#[test]
+fn what_a_call_starts_outlives_it() {
+    use Arg::{Call, Str, U32};
+    let source = std::fs::read_to_string(world_dir().join("tasks.sq")).unwrap();
+    let begin = |name, ticks| Call("begin", vec![Str(name), U32(ticks)]);
+    let printed = worlds_agree(
+        &source,
+        &[
+            ("begin", vec![Str("a"), U32(5)]),
+            ("begin", vec![Str("b"), U32(2)]),
+            ("first-result", vec![]),
+            ("first-result", vec![]),
+            // Stopped as it waits for the host, whose answer is for nobody.
+            (
+                TOGETHER,
+                vec![
+                    begin("c", 5),
+                    Call("both", vec![U32(1)]),
+                    Call("stop-jobs", vec![]),
+                ],
+            ),
+            ("begin", vec![Str("d"), U32(1)]),
+            ("stop-jobs", vec![]),
+            // One has the desk, and is done with it first; one waits for it.
+            (
+                TOGETHER,
+                vec![
+                    Call("begin-at-desk", vec![Str("e"), U32(6)]),
+                    Call("begin-at-desk", vec![Str("f"), U32(1)]),
+                    Call("until-raised", vec![]),
+                    Call("raise", vec![]),
+                    Call("stop-jobs", vec![]),
+                    Call("at-desk", vec![Str("g"), U32(1)]),
+                ],
+            ),
+            ("stops-own", vec![]),
+            ("begin-to-fail", vec![]),
+        ],
+    );
+    assert_eq!(
+        printed,
+        [
+            "began a",
+            "a starts",
+            "began b",
+            "b starts",
+            "b is done",
+            "b is out",
+            "a is done",
+            "a is out",
+            "began c",
+            "c starts",
+            "a starts",
+            "b starts",
+            "stopping",
+            "c is out",
+            "a got 1",
+            "a ends",
+            "b got 2",
+            "b ends",
+            "call 1: 1 and 2",
+            "began d",
+            "d starts",
+            "stopping",
+            "d is out",
+            "e has the desk",
+            "raising",
+            "stopping",
+            "it is raised",
+            "e leaves the desk",
+            "g has the desk",
+            "g leaves the desk",
+            "a starts",
+            "b starts",
+            "dropped",
+            "it will fail",
+            "begin_to_fail: error: index 0 is out of range (the length is 0)",
+            "trap",
+        ]
+    );
+}
+
+/// Work that takes longer than its limit stops, with the calls it waits for,
+/// and its cleanup has a limit too.
+#[test]
+fn time_limits_stop_work() {
+    use Arg::{Call, Str, U32};
+    let source = std::fs::read_to_string(world_dir().join("limits.sq")).unwrap();
+    let one = |name| (name, vec![(name, vec![])]);
+    let mut cases: Vec<(&str, Vec<Step>)> = [
+        "in-time",
+        "cleanup",
+        "cleanup-in-cleanup",
+        "after-the-others",
+        "rounds",
+        "locks",
+        "nested",
+        "finished",
+        "first",
+        "left",
+        "stop-and-wait",
+        "fails",
+    ]
+    .map(one)
+    .into();
+    // Work that other calls started, and stop.
+    let calls = vec![
+        (
+            TOGETHER,
+            vec![
+                Call("begin", vec![Str("a"), U32(3)]),
+                Call("first", vec![]),
+                Call("begin", vec![Str("b"), U32(600_000_000)]),
+                Call("stop-all", vec![]),
+            ],
+        ),
+        ("in-time", vec![]),
+        ("begin", vec![Str("c"), U32(1)]),
+        ("stop-all", vec![]),
+        ("in-time", vec![]),
+    ];
+    cases.push(("calls", calls));
+    let mut shown = String::new();
+    for (name, steps) in cases {
+        shown += &format!("{name}:\n    {}\n", worlds_agree(&source, &steps).join("\n    "));
+    }
+    let out = world_dir().join("limits.out");
+    if std::env::var_os("SQUIRE_BLESS").is_some() {
+        std::fs::write(&out, &shown).unwrap();
+    }
+    assert_eq!(shown, std::fs::read_to_string(out).unwrap());
+}
+
+/// The same, of work that stops as something else happens.
+#[test]
+fn started_work_stops_at_any_time() {
+    use Arg::{Str, U32};
+    let source = std::fs::read_to_string(world_dir().join("tasks.sq")).unwrap();
+    let agree = |steps: &[Step]| worlds_agree(&source, steps);
+    let printed = agree(&[
+        ("replace", vec![Str("a"), U32(20)]),
+        ("replace", vec![Str("b"), U32(20)]),
+        ("begin", vec![Str("c"), U32(1)]),
+        ("first-result", vec![]),
+    ]);
+    assert_eq!(
+        printed,
+        [
+            "a starts",
+            "b starts",
+            "a is out",
+            "began c",
+            "c starts",
+            "c is done",
+            "c is out"
+        ]
+    );
+    let printed = agree(&[("stops-after", vec![U32(0)]), ("stops-after", vec![U32(1)])]);
+    assert_eq!(printed, ["t0 is out", "t1 starts", "t1 is done", "t1 is out"]);
+    // The answer may come at any of these.
+    for turns in 2..8 {
+        agree(&[("stops-after", vec![U32(turns)])]);
+    }
+    let printed = agree(&[("fails-as-it-stops", vec![])]);
+    assert_eq!(
+        printed,
+        [
+            "fails_as_it_stops: error: index 0 is out of range (the length is 0)",
+            "trap"
+        ]
+    );
+    let printed = agree(&[("add-hook", vec![]), ("run-hooks", vec![])]);
+    assert_eq!(
+        printed,
+        [
+            "run_hooks: error: a task cannot start here: tasks run only while a call of an async export does",
+            "trap"
+        ]
+    );
+}
+
 #[test]
 fn a_world_s_resources_are_checked() {
     let source = res_source();
@@ -4828,6 +5220,11 @@ fn a_world_s_resources_are_checked() {
             "fn peek(t: Tally)",
             "fn peek(own t: Tally)",
             "the world lends peek its parameter 1: it cannot be own",
+        ),
+        (
+            "fn peek(t: Tally) -> U32 {",
+            "fn work() -> Int { await yield_now(); 1 }\nfn peek(t: Tally) -> U32 {\n    let _work = start work()",
+            "peek starts tasks, but the world exports it as a func, not an async func: tasks run only while an async func does",
         ),
         (
             "class Counter { var total: U64 }",

@@ -67,6 +67,28 @@ provide Flow {
         print("leaving")
         u32(7)
     }
+
+    /// Sends the host `n` parts as it reads them, and leaves off without the end if it
+    /// `stops`: what the host says of them.
+    fn send(n: U32, stops: Bool) -> Str {
+        let (sender, parts) = pipe(broken: "it stopped")
+        let taking = start Source.take(parts)
+        for i in 0..int(n) {
+            let is_read = await sender.send(bytes("part {i};"))
+            assert(is_read, "the host reads all")
+        }
+        if stops { drop(sender) } else { sender.end() }
+        str(await taking.result())
+    }
+
+    /// Stops work that reads what the host sends, `turns` turns after it began.
+    fn stop_reading(turns: U32) -> Str {
+        let reading = start guarded_total(await Source.open(u32(100_000), false))
+        for _ in 0..int(turns) { await yield_now() }
+        let was_done = reading.is_done()
+        drop(reading)
+        "{was_done}, {await total_of(await Source.open(u32(5000), false))}"
+    }
 }
 
 provide test:flow/Answers {
@@ -102,6 +124,11 @@ fn parts_of(n: Int) -> Stream<Bytes, Str> {
         yield bytes("part {i};")
         await yield_now()
     }
+}
+
+fn guarded_total(own s: Stream<Bytes, Str>) -> Str {
+    let guard = Guard { name: "total" }
+    await total_of(s)
 }
 
 fn total_of(own s: Stream<Bytes, Str>) -> Str {

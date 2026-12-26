@@ -4,7 +4,7 @@ A Squire file that names a WIT world on its first line, starts with
 `use` lines, or is a package file (a `package` line and `interface` and
 `provide` blocks) is a component of that world (`lang/src/module.rs`). The tests in `lang/src/compile/tests.rs`
 run the files here interpreted (`Module`, the reference) and compiled
-(`lang/src/compile/wit.rs`), call their exports, give their imports'
+(`lang/parser/world_code.sq`), call their exports, give their imports'
 arguments back, and check that both print the same.
 
 - `abi.wit`: the worlds, with every WIT type a Squire file can use.
@@ -20,6 +20,9 @@ arguments back, and check that both print the same.
 - `tasks.sq`: an async export that runs tasks, which wait on async imports:
   while one waits, the others run. The tests also make several calls of it
   at once, which overlap.
+- `limits.sq`: time limits on work that waits for the host, and what its
+  `defer`s do once it is stopped; `limits.out` is what it prints
+  (`SQUIRE_BLESS=1` writes it).
 - `streams.wit` + `streams.sq`: streams of bytes both ways, alone and in
   records. Compiled only: the interpreter's host has no streams. The tests
   (`lang/src/compile/stream_tests.rs`) are its host.

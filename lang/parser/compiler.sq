@@ -1,0 +1,315 @@
+// What the code generator keeps while it makes a program's module: which copies of which
+// functions there are, and the globals that hold functions and enum cases as values.
+//
+// A program's top-level statements become the body of `run`, its top-level variables
+// globals, and its functions functions, one copy for each set of type arguments that a
+// generic one is called with: so every value has its exact type (shapes.sq).
+use @/builder/Builder
+use @/checker/Checker
+use @/concrete/{Key, copy_name}
+use @/defs/Defs
+use @/printing/Out
+use @/in_place/Small
+use @/constants/Data
+use @/gen/{For, Gen}
+use @/notes/Note
+use @/ops/{Op, Val, function_code}
+use @/scope/own_name
+use @/secret_code/Marks
+use @/shapes/Shapes
+use @/tree/Function
+use @/types/{Scheme, Ty}
+
+/// A copy of a function whose code is still to be made: for these type arguments, and
+/// whether each of its effect parameters suspends. If it `is_right`, it is for calls that are
+/// right for all that it asks of them, so that it does not check that.
+pub record Copy { name: Str, args: List<Ty>, effs: List<Bool>, is_right: Bool, index: Int }
+
+/// What a constant case holds.
+pub enum Constant {
+    Nothing,
+    /// A Nil, a Bool or a Char, as code has it.
+    Small(Int),
+    /// The constant case in this global.
+    Case(Int),
+}
+
+/// How many places have had code looked at for calls that can suspend (sites.sq), in all the
+/// programs compiled: an expression that they share notes the last of them.
+pub class Places { var count: Int }
+
+pub class Compiler {
+    checker: Checker,
+    m: Builder,
+    shapes: Shapes,
+    defs: Defs,
+    /// The functions that the prover looked at, if it left out some that it takes for ones
+    /// that nothing calls.
+    covered: Option<Set<Str>>,
+    /// Top-level variables: their global and type.
+    var globals: Map<Str, (Int, Ty)>,
+    /// For each, a global: whether it has its value yet.
+    var global_set: Map<Str, Int>,
+    /// The value of each `const`, which the build worked out.
+    var built: Map<Str, Data>,
+    /// Those that are a number, whatever happens: code has the number itself.
+    var consts: Map<Str, Int>,
+    /// In a test, a global: whether the error under way is one that a `let` may stay unset
+    /// for, as it calls an import that is not there, or reads a global unset for that.
+    var missing: Option<Int>,
+    /// In tests that a tool watches the time of, what a secret goes through.
+    var marks: Option<Marks>,
+    /// There, for each top-level variable, a global: whether it is unset for that.
+    var unset: Map<Str, Int>,
+    /// The function that calls each import of the world, by its number in the preamble.
+    var host_imports: List<Int>,
+    /// For each of the file's resources that its world exports, the first function of its
+    /// table (handles.sq).
+    var tables: Map<Int, Int>,
+    var copies: Map<Key, Int>,
+    /// The functions that are small enough to compile in place, of those looked at: without
+    /// the checks of what they ask of their caller, or with them.
+    var small: Map<(Str, Bool), Option<Small>>,
+    /// The functions made for each type that needs them, by what they do and the type.
+    var helpers: Map<(Str, Ty), Int>,
+    /// The code of each copy that is used as a value, and the global with its closure: made
+    /// once, so that it equals itself.
+    var value_code: Map<Key, Int>,
+    var values: Map<Key, Int>,
+    /// The globals of enum cases that never differ, by struct, tag and what they hold.
+    var cases: Map<Str, Int>,
+    var case_globals: Set<Int>,
+    /// The globals that printing writes text with, once something prints.
+    var out: Option<Out>,
+    places: Places,
+    /// How many function values have code.
+    var closures: Int,
+    /// Those whose code is not made yet. The last goes first.
+    var jobs: List<Copy>,
+}
+
+pub fn Compiler.new(checker: Checker, m: Builder, defs: Defs, covered: Option<Set<Str>>, places: Places) -> Compiler {
+    Compiler {
+        checker,
+        m,
+        shapes: Shapes.new(checker, m),
+        defs,
+        covered,
+        globals: Map(),
+        global_set: Map(),
+        built: Map(),
+        consts: Map(),
+        missing: None,
+        marks: None,
+        unset: Map(),
+        host_imports: [],
+        tables: Map(),
+        copies: Map(),
+        small: Map(),
+        helpers: Map(),
+        value_code: Map(),
+        values: Map(),
+        cases: Map(),
+        case_globals: Set(),
+        out: None,
+        places,
+        closures: 0,
+        jobs: [],
+    }
+}
+
+/// How the function prints as a value.
+pub fn Function.shown(self) -> Str {
+    if let Some(name) = self.builtin {
+        return name
+    }
+    let params = self.params.iter().map(fn(param) { param.name }).to_list().join(", ")
+    match self.name { Some(name) => "fn {own_name(name.means)}({params})", None => "fn({params})" }
+}
+
+// Copies of functions.
+
+fn Compiler.scheme(self, name: Str) -> Scheme { self.checker.known.globals[name].scheme }
+
+/// The type of the function `name` in this copy.
+pub fn Compiler.type_of(self, name: Str, args: List<Ty>, effs: List<Bool>) -> Ty { self.checker.known.plain(self.scheme(name).ty).concrete(args, effs) }
+
+/// What the type parameters of the code of the function `name` stand for, in the copy for
+/// `args`. For a trait's default, its body's first is `Self`.
+pub fn Compiler.body_types(self, name: Str, args: List<Ty>) -> List<Ty> {
+    match self.defs.defaults.get(name) {
+        Some((target, n)) => [target.concrete(args.slice(start: 0, end: n))] + args.slice(start: n, end: args.len()),
+        None => args,
+    }
+}
+
+/// The types of the parameters and the result of the function `name` with these type
+/// arguments.
+pub fn Compiler.signature(self, name: Str, args: List<Ty>) -> Result<(List<Ty>, Ty), Str> {
+    match self.type_of(name, args, []) {
+        .Fn { params, ret, .. } => Ok((params, ret)),
+        ty => Err("{name} is a {ty.shown()}, not a function"),
+    }
+}
+
+/// The type arguments of the function `name` where its type is `ty`, which is concrete, and
+/// whether each of its effect parameters suspends there.
+pub fn Compiler.arguments(self, name: Str, ty: Ty) -> (List<Ty>, List<Bool>) {
+    let Scheme { params, ty: general, effects, .. } = self.scheme(name)
+    self.checker.known.plain(general).in_and_out().arguments(ty.in_and_out(), args: params.len(), effs: effects)
+}
+
+/// What a function takes and gives, as a tuple: its own effect says nothing about any one
+/// of the functions that it is given.
+fn Ty.in_and_out(self) -> Ty { match self { .Fn { params, ret, .. } => .Tuple(params + [ret]), _ => self } }
+
+/// The function that is the copy of `name` for these arguments, which is made if this is
+/// the first use of it. (See `Copy` for `is_right`.)
+pub fn Compiler.copy(self, name: Str, args: List<Ty>, effs: List<Bool>, is_right: Bool = false) -> Result<Int, Str> {
+    let key = Key { name, args, effs, is_right }
+    if let Some(index) = self.copies.get(key) {
+        return Ok(index)
+    }
+    let (params, ret) = self.signature(name, args)?
+    let vals = params.iter().map(fn(param) { self.shapes.val(param) }).to_list()
+    let index = self.m.add_func(self.m.func_type(params: vals, results: [self.shapes.val(ret)]))
+    self.copies[key] = index
+    self.jobs.push(Copy { name, args, effs, is_right, index })
+    Ok(index)
+}
+
+/// The notes of the conditions that the function `name` asks of its caller, if calls of it
+/// here are right for all of those (`is_right`).
+pub fn Compiler.asked(self, name: Str, is_right: Bool) -> List<Note> {
+    if !is_right {
+        return []
+    }
+    self.defs.fns[name].body.iter().map(fn(stmt) { match stmt.kind { .Contract(claim) if !claim.ensures => Some(claim.condition.note), _ => None } }).flatten().to_list()
+}
+
+/// Fail if the prover left the function out, as one that nothing calls.
+pub fn Compiler.expects(self, name: Str) -> Result<Nil, Str> {
+    match self.covered {
+        Some(names) if !names.contains(name) => Err("the prover did not expect a call of {name}"),
+        _ => Ok(nil),
+    }
+}
+
+/// The code of a closure that captures nothing and calls the function `name`, where its
+/// type is `ty`.
+pub fn Compiler.value_function(self, name: Str, args: List<Ty>, ty: Ty) -> Result<Int, Str> {
+    let (_, effs) = self.arguments(name, ty)
+    let key = Key { name, args, effs }
+    if let Some(index) = self.value_code.get(key) {
+        return Ok(index)
+    }
+    let .Fn { params, .. } = ty else { return Err("{name} is not a function here") }
+    let (_, code) = self.shapes.fn_types(ty)
+    let target = self.copy(name, args, effs)?
+    let index = self.m.add_func(code)
+    self.m.name_func(index, "{copy_name(name, args)}.value")
+    self.value_code[key] = index
+    // The closure itself is the first argument.
+    let given = params.iter().enumerate().map(fn(param) { Op.LocalGet(param.0 + 1) }).to_list()
+    self.m.define_func(index, function_code([], given + [.Call(target)]))
+    self.m.declare(index)
+    Ok(index)
+}
+
+/// The global with the function `name` as a value of the type `ty`, which prints as
+/// `shown`.
+pub fn Compiler.function_value(self, name: Str, args: List<Ty>, ty: Ty, shown: Str) -> Result<Int, Str> {
+    let (_, effs) = self.arguments(name, ty)
+    let key = Key { name, args, effs }
+    if let Some(global) = self.values.get(key) {
+        return Ok(global)
+    }
+    let func = self.value_function(name, args, ty)?
+    let (closure, _) = self.shapes.fn_types(ty)
+    let text = bytes(shown)
+    let init = [Op.RefFunc(func)] + text.iter().map(fn(byte) { Op.I32(int(byte)) }).to_list()
+    let global = self.m.add_global(.Ref(closure), false, init + [.ArrayOf { ty: self.m.rt_type("bytes"), count: text.len() }, .New(closure)])
+    self.m.name_global(global, "{copy_name(name, args)}.value")
+    self.values[key] = global
+    Ok(global)
+}
+
+/// Code of a function that depends on no types.
+pub fn Compiler.plain_gen(self, name: Str, params: List<Val>) -> Gen { Gen.new(self, name, For { types: [], effs: [] }, params, ret: .Nil) }
+
+/// The function that does `kind` to a `ty`, made the first time that code asks for it: its
+/// number is noted first, so that a type that holds itself gets one that calls itself.
+pub fn Compiler.helper(self, kind: Str, ty: Ty, params: List<Val>, ret: Option<Val>, make: sync fn(Gen) -> Result<Nil, Str>) -> Result<Int, Str> {
+    if let Some(index) = self.helpers.get((kind, ty)) {
+        return Ok(index)
+    }
+    self.helper_typed(kind, ty, func: self.m.func_type(params: params, results: match ret { Some(val) => [val], None => [] }), params, make)
+}
+
+/// The same, of the function type `func`.
+pub fn Compiler.helper_typed(self, kind: Str, ty: Ty, func: Int, params: List<Val>, make: sync fn(Gen) -> Result<Nil, Str>) -> Result<Int, Str> {
+    let key = (kind, ty)
+    if let Some(index) = self.helpers.get(key) {
+        return Ok(index)
+    }
+    let index = self.m.add_func(func)
+    self.helpers[key] = index
+    let gen = Gen.new(self, if ty is .Nil { kind } else { "{kind}<{ty.shown()}>" }, For { types: [], effs: [] }, params, ret: .Nil)
+    make(gen)?
+    gen.define(index)?
+    Ok(index)
+}
+
+/// A function that is the same for every type, and always compiles.
+pub fn Compiler.small_helper(self, kind: Str, params: List<Val>, ret: Option<Val>, make: sync fn(Gen)) -> Int {
+    let made = self.helper(kind, .Nil, params, ret, fn(gen) {
+        make(gen)
+        Ok(nil)
+    })
+    made.expect("a small helper compiles")
+}
+
+// Globals.
+
+/// A global that code changes, which starts as its type's zero.
+pub fn Compiler.variable(self, val: Val, name: Str) -> Int {
+    let index = self.m.add_global(val, true, [val.zero()])
+    self.m.name_global(index, name)
+    index
+}
+
+/// The global that holds the top-level variable `name`, a `ty`.
+pub fn Compiler.define_global(self, name: Str, ty: Ty) -> Int {
+    let index = self.variable(self.shapes.val(ty), name)
+    self.globals[name] = (index, ty)
+    index
+}
+
+/// The global with the case `tag` of an enum, which holds a constant. All such values are
+/// the same, so the program makes one, as it starts. `base` is the enum's struct, and `ty`
+/// the case's.
+pub fn Compiler.constant_case(self, base: Int, ty: Int, tag: Int, holds: Constant) -> Int {
+    let (part, held) = match holds {
+        .Nothing => ("", []),
+        .Small(n) => (".{n}", [Op.I32(n)]),
+        .Case(global) => (".case.{global}", [Op.GlobalGet(global)]),
+    }
+    let name = "case.{ty}.{tag}{part}"
+    if let Some(global) = self.cases.get(name) {
+        return global
+    }
+    let global = self.m.add_global(.Ref(base), false, [Op.I32(tag)] + held + [.New(ty)])
+    self.m.name_global(global, name)
+    self.cases[name] = global
+    self.case_globals.insert(global)
+    global
+}
+
+/// The constant that `op` alone gives, if a constant case can hold it.
+pub fn Compiler.constant(self, op: Op) -> Option<Constant> {
+    match op {
+        .I32(n) => Some(.Small(n)),
+        .GlobalGet(global) if self.case_globals.contains(global) => Some(.Case(global)),
+        _ => None,
+    }
+}

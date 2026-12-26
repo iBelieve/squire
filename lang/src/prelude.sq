@@ -61,7 +61,7 @@ fn List<T>.repeat(self, n: Int) -> List<T> {
     if n % 2 == 1 { twice + self } else { twice }
 }
 
-fn List<T>.get(self, i: Int) -> Option<T> {
+fn List<T>.get(self, i: Int) -> lent Option<T> {
     if i >= 0 && i < self.len() { Some(self[i]) } else { None }
 }
 
@@ -93,12 +93,12 @@ fn Bool.sort_false_first(self) -> Int {
 }
 
 // The first item, or None if there are none.
-fn List<T>.first(self) -> Option<T> {
+fn List<T>.first(self) -> lent Option<T> {
     self.get(0)
 }
 
 // The last item, or None if there are none.
-fn List<T>.last(self) -> Option<T> {
+fn List<T>.last(self) -> lent Option<T> {
     self.get(self.len() - 1)
 }
 
@@ -158,6 +158,22 @@ fn Range.rev(self) -> Iter<Int> {
     }
 }
 
+// Every nth Int: (0..10).step_by(4) is 0, 4 and 8.
+fn Range.step_by(self, n: Int) -> Iter<Int> {
+    assert(n > 0, "steps of {n}: ask for at least 1")
+    let size = self.len()
+    // A longer one is said to be this long.
+    assert(size < 9223372036854775807, "step_by: the range holds too many Ints")
+    var i = 0
+    while i < size {
+        yield self[i]
+        if n >= size - i {
+            return
+        }
+        i += n
+    }
+}
+
 fn Iter<T>.map<U>(self, f: fn(T) -> U) -> Iter<U> {
     for await x in self {
         yield await f(x)
@@ -168,6 +184,15 @@ fn Iter<T>.filter(self, keep: fn(T) -> Bool) -> Iter<T> {
     for await x in self {
         if await keep(x) {
             yield x
+        }
+    }
+}
+
+// The values of the items that have one, without the Nones.
+fn Iter<Option<T>>.flatten(self) -> Iter<T> {
+    for await x in self {
+        if let Some(value) = x {
+            yield value
         }
     }
 }
@@ -238,6 +263,16 @@ fn Iter<T>.zip<U>(self, other: List<U>) -> Iter<(T, U)> {
     }
 }
 
+// The same with Bytes: (a0, b0), (a1, b1), ...
+fn Iter<T>.zip_bytes(self, other: Bytes) -> Iter<(T, U8)> {
+    for await (i, x) in self.enumerate() {
+        if i >= other.len() {
+            return
+        }
+        yield (x, other[i])
+    }
+}
+
 fn Iter<T>.reduce<A>(self, start: A, f: fn(A, T) -> A) -> A {
     var acc = start
     for await x in self {
@@ -267,6 +302,26 @@ fn Iter<T>.find(self, test: fn(T) -> Bool) -> Option<T> {
         if await test(x) {
             return Some(x)
         }
+    }
+    None
+}
+
+// The place of the first item that passes the test: 0 for the first of all.
+fn Iter<T>.position(self, test: fn(T) -> Bool) -> Option<Int> {
+    var i = 0
+    for await x in self {
+        if await test(x) {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+// The first item, or None if there are none.
+fn Iter<T>.first(self) -> Option<T> {
+    for await x in self {
+        return Some(x)
     }
     None
 }
@@ -683,6 +738,203 @@ fn Set<T>.is_subset(self, other: Set<T>) -> Bool {
     self.iter().all(fn(x) { other.contains(x) })
 }
 
+// Waiting. until(ready) waits for other tasks and calls to make ready()
+// true. Nothing else runs between that and the code after it. ready only
+// looks: what it changes, others may not hear of.
+//
+//     await until(fn() { letters.len() > 0 })
+//     let letter = letters.pop()
+
+fn until(ready: sync fn() -> Bool) {
+    var is_first = true
+    while !ready() {
+        await __look(is_first)
+        is_first = false
+    }
+}
+
+// A Lock lets one task at a time use what it holds, also while that task
+// waits. The rest get it in the order they came.
+//
+//     let account = Lock.new(Account { balance: 100 })
+//     await account.hold(fn(a) { a.balance -= await fee() })
+
+resource Lock<T> {
+    value: T
+    // The numbers of the task that has it and of those that wait, in order,
+    // and the last one given.
+    var line: List<Int>
+    var last: Int
+}
+
+fn Lock<T>.new(value: T) -> Lock<T> { Lock { value: value, line: [], last: 0 } }
+
+// What use makes of the value, once no other task holds it.
+fn Lock<T>.hold<R>(self, use_it: fn(T) -> R) -> R {
+    self.last += 1
+    let number = self.last
+    self.line.push(number)
+    let _ = __finish(true)
+    var is_first = true
+    while self.line[0] != number {
+        await __look(is_first)
+        is_first = false
+        // A task that is to stop leaves the line first.
+        if __finish(false) {
+            self.line = self.line.iter().filter(fn(n) { n != number }).to_list()
+            await yield_now()
+        }
+        let _ = __finish(true)
+    }
+    // One that has the value is done with it first.
+    let result = await use_it(self.value)
+    let _ = self.line.pop_first()
+    let _ = __finish(false)
+    result
+}
+
+// Stopping work. Work that is stopped ends at the await where it waits: the
+// rest of its code does not run, and all it holds is dropped. finish(work)
+// does work that is not left half done like that: if it is to stop meanwhile,
+// that waits until the work is over. A Lock is held the same way.
+//
+//     await finish(fn() {
+//         await disk.write(entry)?
+//         await disk.write(commit)
+//     })
+
+fn finish<T>(work: fn() -> T) -> T {
+    let _ = __finish(true)
+    let result = await work()
+    let _ = __finish(false)
+    result
+}
+
+// Whether one of first_of's works, or within's one, is done.
+class FirstDone { var is_known: Bool }
+
+// Do all of works at once, and give what the first one that is done gives.
+// The others are stopped, and over once this returns: what their defers do
+// then can take a second, all together.
+//
+//     let answer = await first_of([fn() { await ask(a) }, fn() { await ask(b) }])
+fn first_of<T>(works: List<fn() -> T>) -> T {
+    assert(works.len() > 0, "first_of needs some work to do")
+    let first = FirstDone { is_known: false }
+    var runs: List<fn() -> Option<T>> = []
+    for work in works {
+        runs.push(fn() {
+            // One before it may be done already, if that did not wait.
+            if first.is_known { return None }
+            let value = await work()
+            if first.is_known { return None }
+            first.is_known = true
+            await __stop_others(1_000_000_000)
+            Some(value)
+        })
+    }
+    var results = await at_once(runs)
+    while true {
+        if let Some(value) = results.pop() { return value }
+    }
+}
+
+// What work gives, or None if that takes longer than limit, in nanoseconds:
+// then it is stopped, and over once this returns. What its defers do then can
+// take as long as cleanup, all together, and is stopped too after that.
+//
+//     let page = await within(5_000_000_000, fn() { await get(url) })
+//
+// It needs the clock's timer: use squire:clock/Timer.
+fn within<T>(limit: Int, work: fn() -> T, cleanup: Int = 1_000_000_000) -> Option<T> {
+    assert(limit >= 0 && cleanup >= 0, "a time limit is 0 or more")
+    let first = FirstDone { is_known: false }
+    var results = await at_once([
+        fn() {
+            let value = await work()
+            first.is_known = true
+            await __stop_others(0)
+            Some(value)
+        },
+        fn() {
+            // Work that did not wait is done already.
+            if first.is_known { return None }
+            await __wait(limit)
+            if first.is_known { return None }
+            await __stop_others(cleanup)
+            None
+        }
+    ])
+    take(results[0])
+}
+
+// Wait for ns nanoseconds: forever, where there is no timer. A file that uses
+// the clock's timer has one that waits for that instead.
+fn __wait(ns: Int) {
+    var is_first = true
+    while ns >= 0 {
+        await __look(is_first)
+        is_first = false
+    }
+}
+
+// The task that ends the cleanup of stopped work once its time is over.
+fn __limit_cleanup() {
+    await __wait(__cleanup_limit())
+    __cleanup_over()
+}
+
+// Tasks. start f(x) runs f(x) beside the code that starts it, which goes on
+// at once. The task first runs when that code waits, and can outlive it: a
+// Task is kept as any resource is. Dropping it stops the work, at the await
+// where it waits, with all it holds dropped. What it does with a Lock it
+// finishes first.
+//
+//     let saving = start folder.save(name, letter)
+//     show("Saving...")
+//     let saved = await saving.result()
+
+resource Task<T> {
+    handle: Started
+    var is_over: Bool
+}
+
+fn Task<T>.is_done(self) -> Bool { __done(self.handle) }
+
+// What the call gave, once it is done.
+fn Task<T>.result(own self) -> T {
+    await self.done()
+    self.is_over = true
+    __result(self.handle)
+}
+
+// Stop the work, and wait until all it held is dropped.
+fn Task<T>.stop(own self) -> Nil {
+    self.is_over = true
+    __end(self.handle)
+    await self.done()
+}
+
+fn Task<T>.done(self) -> Nil {
+    var is_first = true
+    while !__done(self.handle) {
+        await __look(is_first)
+        is_first = false
+    }
+}
+
+fn Task<T>.drop(self) -> Nil {
+    if self.is_over {
+        return
+    }
+    self.is_over = true
+    if __done(self.handle) {
+        let _unused: T = __result(self.handle)
+    } else {
+        __end(self.handle)
+    }
+}
+
 // Streams: values that arrive over time, from another task or another
 // component. A function whose result is a Stream writes it with yield,
 // and runs as the Stream is read: each yield waits until the reader asks
@@ -722,10 +974,82 @@ fn Stream<T, E>.drop(self) -> Nil {
     }
 }
 
+// Pipes. What one task sends, another reads as a Stream. send waits while
+// the reader has not taken the item before, and is false once nobody reads.
+// The Stream ends with end(). A Sender dropped without that, as by a task
+// that is stopped, ends it with the error broken.
+//
+//     let (sender, parts) = pipe(broken: "the upload stopped")
+//     let saving = start save(name, parts)
+//     let is_read = await sender.send(part)
+//     sender.end()
+//     await saving.result()?
+//
+// If is_read is false, the reader's own result says why. end() and result()
+// take what they are called on, so a type that keeps a Sender and a Task has
+// them in an Option: var upload: Option<(Sender<Bytes, Str>, Task<Nil>)>,
+// and take(self.upload) to end it.
+
+class PipeState<T, E> {
+    var item: Option<T>
+    var end: Option<Result<Nil, E>>
+    var is_read: Bool
+}
+
+resource Sender<T, E> {
+    state: PipeState<T, E>
+    broken: E
+}
+
+resource PipeReader<T, E> { state: PipeState<T, E> }
+
+fn pipe<T, E>(broken: E) -> (Sender<T, E>, Stream<T, E>) {
+    let state = PipeState { item: None, end: None, is_read: true }
+    (Sender { state: state, broken: broken }, PipeReader { state: state }.items())
+}
+
+fn PipeReader<T, E>.items(own self) -> Stream<T, E> {
+    let state = self.state
+    while true {
+        var is_first = true
+        while state.item is None && state.end is None {
+            await __look(is_first)
+            is_first = false
+        }
+        match take(state.item) {
+            Some(item) => { yield item }
+            None => break
+        }
+    }
+    match state.end { Some(Err(error)) => Err(error)?, _ => nil }
+}
+
+fn PipeReader<T, E>.drop(self) -> Nil {
+    self.state.is_read = false
+    self.state.item = None
+}
+
+fn Sender<T, E>.send(self, item: T) -> Bool {
+    let state = self.state
+    var is_first = true
+    while state.item is Some(_) && state.is_read {
+        await __look(is_first)
+        is_first = false
+    }
+    if state.is_read { state.item = Some(item) }
+    state.is_read
+}
+
+fn Sender<T, E>.end(own self) -> Nil { self.state.end = Some(Ok(nil)) }
+
+fn Sender<T, E>.drop(self) -> Nil {
+    if self.state.end is None { self.state.end = Some(Err(self.broken)) }
+}
+
 // Option. Without a value, ok_or gives an error to return with ?, and
 // unwrap_or another value, for where that one is right and hides nothing.
 
-fn Option<T>.unwrap_or(self, default: T) -> T {
+fn Option<T>.unwrap_or(self, default: T) -> lent T {
     match self {
         Some(value) => value
         None => default
@@ -862,6 +1186,21 @@ fn Char.to_ascii_lowercase(self) -> Char {
     if self.is_ascii_uppercase() { char(u32(self) + 32) } else { self }
 }
 
+// The number that a digit is, up to radix (at most 36): 'f'.to_digit(16) is
+// Some(15). None if it is no such digit.
+fn Char.to_digit(self, radix: Int) -> Option<Int> {
+    assert(radix >= 2 && radix <= 36, "digits up to {radix}: ask for 2 to 36")
+    let c = self.to_ascii_lowercase()
+    let digit = if c.is_ascii_digit() {
+        int(c) - int('0')
+    } else if c.is_ascii_lowercase() {
+        int(c) - int('a') + 10
+    } else {
+        radix
+    }
+    if digit < radix { Some(digit) } else { None }
+}
+
 // Bytes, as ASCII: for code that reads text a byte at a time.
 
 fn U8.is_ascii_digit(self) -> Bool {
@@ -974,6 +1313,94 @@ fn Str.find(self, part: Str) -> Option<Int> {
 
 fn Str.contains(self, part: Str) -> Bool {
     self.byte_find(part) is Some(_)
+}
+
+// What is after part at the string's start, or None if it does not start
+// with it.
+fn Str.strip_prefix(self, part: Str) -> Option<Str> {
+    if self.starts_with(part) { Some(self.byte_slice(start: part.byte_len(), end: self.byte_len())) } else { None }
+}
+
+// What is before part at the string's end, or None if it does not end
+// with it.
+fn Str.strip_suffix(self, part: Str) -> Option<Str> {
+    if self.ends_with(part) { Some(self.byte_slice(start: 0, end: self.byte_len() - part.byte_len())) } else { None }
+}
+
+// What is before and after the first sep: "a=b=c".split_once("=") is
+// Some(("a", "b=c")). None if there is no sep.
+fn Str.split_once(self, sep: Str) -> Option<(Str, Str)> {
+    self.byte_find(sep).map(fn(at) { self.around_byte(at, sep) })
+}
+
+// What is before and after the last sep: ("a=b", "c").
+fn Str.rsplit_once(self, sep: Str) -> Option<(Str, Str)> {
+    var at = self.byte_len() - sep.byte_len()
+    while at >= 0 {
+        if self.holds_at_byte(at, sep) {
+            return Some(self.around_byte(at, sep))
+        }
+        at -= 1
+    }
+    None
+}
+
+// The string before and after sep, which is at byte at.
+fn Str.around_byte(self, at: Int, sep: Str) -> (Str, Str) {
+    (self.byte_slice(start: 0, end: at), self.byte_slice(start: at + sep.byte_len(), end: self.byte_len()))
+}
+
+// The string n times over: "ab".repeat(3) is "ababab".
+fn Str.repeat(self, n: Int) -> Str {
+    assert(n >= 0, "cannot repeat a string {n} times")
+    if n == 0 {
+        return ""
+    }
+    let half = self.repeat(n / 2)
+    if n % 2 == 0 { half + half } else { half + half + self }
+}
+
+// The string with as many fill before it as make it width characters long,
+// if it is shorter: "7".pad_start(2, fill: '0') is "07".
+fn Str.pad_start(self, width: Int, fill: Char = ' ') -> Str {
+    str(fill).repeat(max(width - self.char_len(), 0)) + self
+}
+
+// The string with as many fill after it as make it width characters long,
+// if it is shorter.
+fn Str.pad_end(self, width: Int, fill: Char = ' ') -> Str {
+    self + str(fill).repeat(max(width - self.char_len(), 0))
+}
+
+// The string with its ASCII letters in lower case.
+fn Str.to_ascii_lowercase(self) -> Str {
+    self.with_other_case('A')
+}
+
+// The string with its ASCII letters in upper case.
+fn Str.to_ascii_uppercase(self) -> Str {
+    self.with_other_case('a')
+}
+
+// The string with the ASCII letters of one case in the other: those from
+// first, 'A' or 'a', on.
+fn Str.with_other_case(self, first: U8) -> Str {
+    let last = first + 25
+    // Most have none, and need no copy.
+    var i = 0
+    while i < self.byte_len() && (self.byte_at(i) < first || self.byte_at(i) > last) {
+        i += 1
+    }
+    if i == self.byte_len() {
+        return self
+    }
+    var all = bytes(self)
+    for at in i..all.len() {
+        if all[at] >= first && all[at] <= last {
+            all[at] = all[at] ^ 0x20
+        }
+    }
+    all.utf8().expect("only ASCII letters changed")
 }
 
 // The string with each `from` (which must not be empty) replaced by `to`.

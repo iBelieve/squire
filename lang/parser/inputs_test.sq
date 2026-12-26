@@ -1,0 +1,193 @@
+// Tests of the checker: what later inputs change.
+use @/checks_test/{all_answer, all_follow}
+
+test "what later inputs change" {
+    all_answer([
+        ("fn a(it: Iter<Int>) -> Int {{ b(it) }}\nfn b(it: Iter<Int>) -> Int {{ a(it) }}", "1:1: a takes or makes an Iter and calls itself (through b), which its code cannot do (not yet): have it take a function to call for each item"),
+        ("trait T {{ fn t(self) -> Int {{ n() }} }}", "1:31: no function named n"),
+        ("test \"a\" {{ let x = 1 }}", "1:12: x is never used: use it, delete it, or name it _x"),
+        ("let xs = []", "1:1: cannot tell the type of xs (List<_>): add a type, like let xs: List<Int> = []"),
+        ("resource R {{ n: Int }}\nfn R.drop(self) {{ await yield_now() }}", "2:25: R.drop runs by itself once its R is done with, so it cannot suspend, but it calls yield_now (line 2), which can suspend"),
+        ("fn down(n: Int) -> Iter<Int> {{ yield n; for x in down(n - 1) {{ yield x }} }}", "1:1: down takes or makes an Iter and calls itself, which its code cannot do (not yet): have it take a function to call for each item"),
+        ("fn f() -> Bool {{ let g = fn(x, y) {{ (x, 1) < (y, 1) }}; g(0..1, 0..2) }}", "1:44: (Range, Int) does not implement Ord: it holds a Range, and only integers, Floats, Chars, Strs, Bytes, enums whose cases hold nothing, and lists, tuples, records and Options of them have an order"),
+        ("trait Each {{ fn each(self, _f: fn(Int)) -> Nil {{}} }}\nimpl Each for Int {{ fn each(self, f: fn(Int)) -> Nil {{ await f(self) }} }}\nfn go<T: Each>(x: T) -> Nil {{ x.each(fn(i) {{ print(i) }}) }}", "trait Each; impl Each for Int; go: fn<T: Each>(T)"),
+        ("resource File {{ n: Int }}\nfn File.drop(self) {{ print(self.n) }}\ntrait Named {{ fn name(self) -> Str }}\nrecord Box<T> {{ held: T }}\nimpl<T> Named for Box<T> {{ fn name(self) -> Str {{ \"box\" }} }}\nfn show<T: Named>(x: T) -> Str {{ x.name() }}\nlet b = Box {{ held: File {{ n: 1 }} }}\nprint(show(b))", "8:7: impl Named for Box cannot take a resource (Box<File>) (not yet)"),
+    ])
+}
+
+test "what later inputs change, one input after another" {
+    all_follow([
+        [
+            ("type Port = U16 where self != 0", "type Port"),
+            ("let p: Port = 80", "p: Port"),
+            ("type Port = U16 where self < 80", "1:1: Port would change, but p uses it: redefine it too, in the same input"),
+        ],
+        [
+            ("resource File {{ n: Int }}", "resource File"),
+            ("resource Guard<T> {{ held: List<T> }}", "resource Guard<T>"),
+            ("fn go() {{ let _g = Guard {{ held: [File {{ n: 1 }}] }} }}", "go: fn()"),
+            ("fn Guard<T>.drop(self) -> Nil {{ let _xs = self.held }}", "1:1: Guard.drop would not take a resource, but code of an earlier input gives it one"),
+        ],
+        [
+            ("record P {{ x: Int }}\ntrait T {{ fn a(self) -> Int }}\nimpl T for P {{ fn a(self) -> Int {{ 2 }} }}\nfn f(p: P) -> Int {{ p.a() }}", "record P; trait T; impl T for P; f: fn(P) -> Int"),
+            ("impl T for P {{ }}\ntrait T {{ fn a(self) -> Int {{ print(1); 1 }} }}", "impl T for P; trait T"),
+        ],
+        [
+            ("resource File {{ n: Int }}", "resource File"),
+            ("fn same<T>(own x: T) -> T {{ x }}", "same: fn<T>(T) -> T"),
+            ("fn go() {{ print(same(File {{ n: 1 }}).n) }}", "go: fn()"),
+            ("fn same<T>(own x: T) -> T {{ let y = (x, x); y.0 }}\nfn go() {{ print(same(2)) }}", "same: fn<T>(T) -> T; go: fn()"),
+            ("go()", ""),
+        ],
+        [
+            ("record Extent le {{ block: U32 at 0, length: U16 at 4 }}", "record Extent; Extent.size: fn() -> Int; Extent.from_bytes: fn(Bytes, Int) -> Result<Extent, Str>; Extent.write_to: fn(Extent, Bytes, Int); Extent.to_bytes: fn(Extent) -> Bytes"),
+            ("record Extent {{ start: U32 }}", "record Extent"),
+            ("Extent.size()", "1:8: Extent has no static function size: fn Extent.size(...) defines one"),
+        ],
+        [
+            ("fn f(a: Int, b: Int = 1) -> Int {{ a + b }}", "f: fn(Int, Int) -> Int"),
+            ("fn g() -> Int {{ f(1) }}", "g: fn() -> Int"),
+            ("fn f(a: Int, b: Int) -> Int {{ a + b }}", "1:1: f would change the names or defaults its calls rely on, but g uses it: redefine it too, in the same input"),
+        ],
+        [
+            ("let y = 1", "y: Int"),
+            ("fn f() -> Int {{ y + 1 }}\nlet y = \"s\"", "2:1: y would change type from Int to Str, but f uses it: redefine it too, in the same input, after it"),
+        ],
+        [
+            ("fn f() {{ await yield_now() }}", "f: fn(), suspends"),
+            ("await at_once([fn() {{ f() }}])", "1:23: f can suspend, so its call needs `await` before it: other tasks may run while it waits"),
+        ],
+        [
+            ("resource File {{ n: Int }}", "resource File"),
+            ("fn same<T>(own x: T) -> T {{ x }}", "same: fn<T>(T) -> T"),
+            ("fn pass<T>(own x: T) -> T {{ same(x) }}", "pass: fn<T>(T) -> T"),
+            ("fn go() {{ print(pass(File {{ n: 1 }}).n) }}", "go: fn()"),
+            ("fn same<T>(own x: T) -> T {{ let y = (x, x); y.0 }}", "1:1: pass would not take a resource, but go gives it one: redefine go too, in the same input"),
+        ],
+        [
+            ("fn n() -> Int {{ 1 }}", "n: fn() -> Int"),
+            ("trait T {{ fn t(self) -> Int {{ n() }} }}", "trait T"),
+            ("fn n() -> Str {{ \"\" }}", "1:1: n would change type from fn() -> Int to fn() -> Str, but trait T uses it: redefine it too, in the same input"),
+        ],
+        [
+            ("record Id {{ n: Int }}", "record Id"),
+            ("record Idx {{ m: Map<Id, Int> }}", "record Idx"),
+            ("record Id {{ n: Float }}", "1:1: Id does not implement Hash: it holds a Float, and Floats cannot be keys: NaN is not even equal to itself (Idx needs it)"),
+        ],
+        [
+            ("trait Show {{ fn show(self) -> Str }}", "trait Show"),
+            ("fn f<T: Show>(x: T) -> Str {{ x.show() }}", "f: fn<T: Show>(T) -> Str"),
+            ("trait Show {{ fn show(self) -> Int }}", "1:1: Show would change, but f uses it: redefine it too, in the same input"),
+        ],
+        [
+            ("type Port = U16 where self != 0", "type Port"),
+            ("let p: Port = 80", "p: Port"),
+            ("type Port = U16 where self != 0", "type Port"),
+        ],
+        [
+            ("trait Show {{\n  fn show(self) -> Str\n  fn loud(self) -> Str {{ self.show() + \"!\" }}\n}}\nrecord Point {{ x: Int, y: Int }}\nimpl Show for Point {{\n  fn show(self) -> Str {{ \"({{self.x}}, {{self.y}})\" }}\n}}\nimpl Show for Int {{ fn show(self) -> Str {{ str(self) }} }}\nimpl<T: Show> Show for List<T> {{\n  fn show(self) -> Str {{ \"[\" + self.iter().map(fn(x) {{ x.show() }}).to_list().join(\", \") + \"]\" }}\n}}", "trait Show; record Point; impl Show for Point; impl Show for Int; impl Show for List<T>"),
+            ("fn h(p: Point) -> Str {{ p.loud() }}", "h: fn(Point) -> Str"),
+            ("trait Show {{ fn show(self) -> Str }}\nimpl Show for Point {{ fn show(self) -> Str {{ \"p\" }} }}\nimpl Show for Int {{ fn show(self) -> Str {{ \"i\" }} }}\nimpl<T: Show> Show for List<T> {{ fn show(self) -> Str {{ \"l\" }} }}", "2:1: Point.loud would go, its trait no longer having it, but h uses it: redefine it too, in the same input"),
+        ],
+        [
+            ("trait Show {{\n  fn show(self) -> Str\n  fn loud(self) -> Str {{ self.show() + \"!\" }}\n}}\nrecord Point {{ x: Int, y: Int }}\nimpl Show for Point {{\n  fn show(self) -> Str {{ \"({{self.x}}, {{self.y}})\" }}\n}}\nimpl Show for Int {{ fn show(self) -> Str {{ str(self) }} }}\nimpl<T: Show> Show for List<T> {{\n  fn show(self) -> Str {{ \"[\" + self.iter().map(fn(x) {{ x.show() }}).to_list().join(\", \") + \"]\" }}\n}}", "trait Show; record Point; impl Show for Point; impl Show for Int; impl Show for List<T>"),
+            ("record Point {{ x: Int }}", "1:1: Point would change, but impl Show for Point uses it: redefine it too, in the same input"),
+        ],
+        [
+            ("trait Small {{}}\ntrait Big {{}}", "trait Small; trait Big"),
+            ("impl<T> Small for List<T> {{}}", "impl Small for List<T>"),
+            ("fn f<T: Small>(_x: T) -> Int {{ 1 }}", "f: fn<T: Small>(T) -> Int"),
+            ("fn g() -> Int {{ f([1]) }}", "g: fn() -> Int"),
+            ("let k = fn() {{ f([2]) }}", "k: fn() -> Int"),
+            ("var fs = [fn() {{ f([3]) }}]", "fs: List<fn() -> Int>"),
+            ("fs.push(fn() {{ f([4]) }})", ""),
+            ("impl<T: Big> Small for List<T> {{}}", "1:1: impl Small for List<T> would change, but fs, g, k, code stored by an earlier input use it: redefine them too, in the same input"),
+        ],
+        [
+            ("record E {{ a: U32 }}", "record E"),
+            ("fn E.write_to(self, raw: Bytes, at: Int) -> Nil {{ print(self.a, raw, at) }}", "E.write_to: fn(E, Bytes, Int)"),
+            ("let b = bytes(4)", "b: Bytes"),
+            ("fn f() {{ E {{ a: 1 }}.write_to(b, 0) }}", "f: fn()"),
+            ("record E le {{ a: U32 at 0 }}", "1:1: E.write_to would change the Bytes it is given, but f uses it: redefine it too, in the same input"),
+        ],
+        [
+            ("resource File {{ name: Str }}", "resource File"),
+            ("fn File.drop(self) {{ print(\"closing {{self.name}}\") }}", "File.drop: fn(File)"),
+            ("let f = File {{ name: \"g\" }}", "f: File"),
+            ("let f = File {{ name: \"h\" }}", "f: File"),
+        ],
+        [
+            ("enum Side {{ A, B }}", "enum Side"),
+            ("fn n() -> Int {{ Side.cases().len() }}", "n: fn() -> Int"),
+            ("enum Side {{ A(Int), B }}", "1:1: Side would change, but n uses it: redefine it too, in the same input"),
+        ],
+        [
+            ("enum Side {{ A, B }}\nfn g() -> Side {{ .B }}", "enum Side; g: fn() -> Side"),
+            ("fn k() -> Int {{ g().index() }}", "k: fn() -> Int"),
+            ("enum Side {{ A(Int), B }}\nfn g() -> Side {{ .B }}", "1:1: Side would change, but k uses it: redefine it too, in the same input"),
+        ],
+        [
+            ("enum E {{ A, B }}", "enum E"),
+            ("enum F {{ G(E) }}", "enum F"),
+            ("record R {{ f: Option<F> }}", "record R"),
+            ("let r = R {{ f: None }}", "r: R"),
+            ("enum E {{ A }}", "1:1: E would change, but r uses it: redefine it too, in the same input"),
+        ],
+        [
+            ("resource File {{ name: Str }}", "resource File"),
+            ("fn take(f: File) {{ }}", "take: fn(File)"),
+            ("fn user(f: File) {{ take(f) }}", "user: fn(File)"),
+            ("fn take(own f: File) {{ }}", "1:1: take would take its own parameters differently, but user uses it: redefine it too, in the same input"),
+        ],
+        [
+            ("trait Show {{\n  fn show(self) -> Str\n  fn loud(self) -> Str {{ self.show() + \"!\" }}\n}}\nrecord Point {{ x: Int, y: Int }}\nimpl Show for Point {{\n  fn show(self) -> Str {{ \"({{self.x}}, {{self.y}})\" }}\n}}\nimpl Show for Int {{ fn show(self) -> Str {{ str(self) }} }}\nimpl<T: Show> Show for List<T> {{\n  fn show(self) -> Str {{ \"[\" + self.iter().map(fn(x) {{ x.show() }}).to_list().join(\", \") + \"]\" }}\n}}", "trait Show; record Point; impl Show for Point; impl Show for Int; impl Show for List<T>"),
+            ("trait Show {{ fn show(self) -> Int }}", "1:1: Show would change, but impl Show for Int, impl Show for List<T>, impl Show for Point use it: redefine them too, in the same input"),
+        ],
+        [
+            ("trait Key {{ fn key(self) -> Int }}\nimpl Key for Int {{ fn key(self) -> Int {{ self }} }}\nimpl Key for Str {{ fn key(self) -> Int {{ self.byte_len() }} }}", "trait Key; impl Key for Int; impl Key for Str"),
+            ("record Table<K: Key, V> {{ keys: List<K>, values: List<V> }}", "record Table<K, V>"),
+            ("record Index<K: Key, V> {{ map: Table<K, V> }}", "record Index<K, V>"),
+        ],
+        [
+            ("trait Show {{\n  fn show(self) -> Str\n  fn loud(self) -> Str {{ self.show() + \"!\" }}\n}}\nrecord Point {{ x: Int, y: Int }}\nimpl Show for Point {{\n  fn show(self) -> Str {{ \"({{self.x}}, {{self.y}})\" }}\n}}\nimpl Show for Int {{ fn show(self) -> Str {{ str(self) }} }}\nimpl<T: Show> Show for List<T> {{\n  fn show(self) -> Str {{ \"[\" + self.iter().map(fn(x) {{ x.show() }}).to_list().join(\", \") + \"]\" }}\n}}", "trait Show; record Point; impl Show for Point; impl Show for Int; impl Show for List<T>"),
+            ("trait Show {{\n  fn show(self) -> Str\n  fn loud(self) -> Str {{ self.show() + \"!!\" }}\n}}", "trait Show"),
+            ("3.loud()", "Str"),
+        ],
+    ])
+}
+
+test "code that has a lock takes no other" {
+    let two = "let a = Lock.new(1)\nlet b = Lock.new(2)\n"
+    let why = "so two tasks could wait for each other forever: take the second one after the first is free, or keep what both hold in one Lock"
+    let f = "f: fn() -> Int, suspends"
+    all_answer([
+        ("fn f() -> Int {{ await a.hold(fn(x) {{ x }}) + await b.hold(fn(x) {{ x }}) }}", "a: Lock<Int>; b: Lock<Int>; {f}"),
+        ("fn f() -> Int {{ await a.hold(fn(x) {{ x + await b.hold(fn(y) {{ y }}) }}) }}", "3:25: this has a lock and takes another, {why}"),
+        ("fn f() -> Int {{ await a.hold(fn(x) {{ x + await g() }}) }}\nfn g() -> Int {{ await h() }}\nfn h() -> Int {{ await b.hold(fn(y) {{ y }}) }}", "3:25: this has a lock and takes another (in g), {why}"),
+        // Not while it has the lock.
+        ("fn f() -> Int {{ await g(); await a.hold(fn(x) {{ x }}) }}\nfn g() {{ let _ = await b.hold(fn(y) {{ y }}) }}", "a: Lock<Int>; b: Lock<Int>; {f}; g: fn(), suspends"),
+        // Code that takes a lock and is called with one, through a method and an impl.
+        ("trait T {{ fn t(self) -> Int }}\nimpl T for Int {{ fn t(self) -> Int {{ self }} }}\nfn Int.g(self) -> Int {{ await b.hold(fn(y) {{ y }}) }}\nfn f() -> Int {{ await a.hold(fn(x) {{ await x.t().g() }}) }}", "6:25: this has a lock and takes another (in Int.g), {why}"),
+        // What gives the function runs before.
+        ("fn pick(n: Int) -> sync fn(Int) -> Int {{ fn(x) {{ x + n }} }}\nfn f() -> Int {{ await a.hold(pick(await b.hold(fn(n) {{ n }}))) }}", "a: Lock<Int>; b: Lock<Int>; pick: fn(Int) -> fn(Int) -> Int; {f}"),
+        // Functions by their names, also outside functions.
+        ("fn g(n: Int) -> Int {{ n + await b.hold(fn(m) {{ m }}) }}\nfn f() -> Int {{ await a.hold(g) }}", "4:25: this has a lock and takes another (in g), {why}"),
+        ("fn g(n: Int) -> Int {{ n + await b.hold(fn(m) {{ m }}) }}\nprint(await a.hold(g))", "4:15: this has a lock and takes another (in g), {why}"),
+    ].iter().map(fn(one) { ("{two}{one.0}", one.1) }).to_list())
+    // A function called with a lock is defined again.
+    all_follow([[
+        (two, "a: Lock<Int>; b: Lock<Int>"),
+        ("fn g() -> Int {{ await yield_now(); 1 }}", "g: fn() -> Int, suspends"),
+        ("fn f() -> Int {{ await a.hold(fn(x) {{ x + await g() }}) }}", f),
+        ("fn g() -> Int {{ await b.hold(fn(x) {{ x }}) }}", "1:17: f has a lock and takes another (in g), {why}"),
+        ("fn g() -> Int {{ await yield_now(); 2 }}", "g: fn() -> Int, suspends"),
+    ]])
+}
+
+test "what a lock has is behind it" {
+    all_answer([
+        ("let a = Lock.new(1)\nprint(a.value)", "2:9: Lock's fields are its own: use its methods"),
+        ("let a = Lock {{ value: 1 }}", "1:9: Lock's fields are its own: make one with Lock(...), or call what gives one"),
+        ("class Lock {{ n: Int }}", "1:1: Lock is built in: pick another name"),
+    ])
+}

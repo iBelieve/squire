@@ -1,0 +1,55 @@
+// Tests of boxes.sq.
+use @/package/code_only
+use @/walk/any_node
+
+test "what changes and is captured lives in a box" {
+    assert_eq(boxed("var a = 1\nlet b = 2\nvar c = 3\nlet g = fn() {{ a = a + b }}\nc = 4")?, ["a"])
+    assert_eq(boxed("var a = 1\nlet g = fn(a: Int) {{ a }}")?, [])
+}
+
+test "so does what a named function captures" {
+    assert_eq(boxed("let a = p\nfn g() {{ a + h() + p }}\nfn h() {{ 1 }}")?, ["a", "h", "p"])
+    assert_eq(boxed("for i in 0..3 {{ fn g() {{ i }} }}\nmatch p {{ x if x > 1 => {{ fn h() {{ x }} }}, _ => {{}} }}\nwhile p > 1 {{ if p > 2 {{ let (y, z) = (1, 2)\nlet k = fn() {{ y }} }} else {{ 3 }} }}")?, ["i", "x"])
+    assert_eq(boxed("while let Some(x) = g() {{ var n = 1\nassert(true, \"{{fn() {{ n }}}}\") }}\nlet Some(q) = g() else {{ return nil }}\nn.f = q")?, ["n"])
+}
+
+test "how often a statement uses a name" {
+    let code = code_only("x = x + fn() {{ x }}() + y", line: 1).map_err(fn(e) { e.message })?
+    assert_eq((code[0].uses("x", into_functions: true), code[0].uses("x", into_functions: false)), (2, 1))
+}
+
+test "the names that a closure may capture" {
+    let code = code_only("fn f(p: Int) {{ a = b + p\nc[d] = a\nlet g = fn(e: Int) {{ e + h }}\nfor i in xs {{ i }} }}", line: 1).map_err(fn(e) { e.message })?
+    let names = match code[0].kind { .Fn(def) => def.free_names(), _ => [] }
+    assert_eq(names, ["a", "b", "c", "d", "e", "h", "xs", "i"])
+}
+
+/// The names that live in a box in the code `source`, which is a function's.
+fn boxed(source: Str) -> Result<List<Str>, Str> {
+    let code = code_only("fn f(p: Int) {{ {source} }}", line: 1).map_err(fn(e) { e.message })?
+    let .Fn(def) = code[0].kind else { return Err("no function") }
+    mark_boxes([def], code)
+    var found: List<Str> = []
+    let look = fn(node: Node) {
+        match node {
+            .Stmt(Stmt { kind: .Let { name, .. } | .Fn(Function { name: Some(name), .. }), .. }) => if name.is_boxed { found.push(name.text) },
+            .Expr(Expr { kind: .For { name, .. }, note, .. }) => if note.is_boxed { found.push(name) },
+            _ => {}
+        }
+        if let .Expr(Expr { kind: .Match { arms, .. }, .. }) = node {
+            for arm in arms {
+                for name in arm.pattern.names() {
+                    if name.is_boxed {
+                        found.push(name.text)
+                    }
+                }
+            }
+        }
+        false
+    }
+    let _ = any_node(code, into_functions: true, look)
+    if def.note.boxed.len() > 0 {
+        found.push("p")
+    }
+    Ok(list(found))
+}

@@ -1,0 +1,64 @@
+// Tests of tree.sq.
+use @/file/Memory
+use @/record/row_of
+
+test "cells are shared by pages" {
+    // A page has at least one cell, also when a cell takes a whole page.
+    assert_eq(ends_of([100, 100, 100], 100, between: false), [1, 2, 3])
+    assert_eq(ends_of([100, 1, 1], 100, between: false), [1, 3])
+    assert_eq(ends_of([10, 10, 10, 10, 10, 10, 10], 50, between: false), [4, 7])
+    // The cell between two pages is on neither.
+    assert_eq(ends_of([10, 10, 10, 10, 10, 10], 50, between: true), [3, 6])
+    assert_eq(ends_of([10, 10, 10, 10, 10, 10, 10], 50, between: true), [3, 7])
+    assert_eq(ends_of([10], 50, between: true), [1])
+}
+
+/// All entries of `tree`, in the order they are in it, each by its number.
+fn numbers_in(tree: Tree<Memory>) -> Result<List<Int>, Str> {
+    let cursor = Cursor.open(tree.pages, tree.root, tree.order is None)?
+    var all = []
+    while let Some(cell) = cursor.next()? {
+        all.push(match Record.parse(cell, most: 1)?.value(0)? {
+            .Integer(n) => n,
+            _ => -1,
+        })
+    }
+    Ok(all)
+}
+
+test "trees grow and shrink" {
+    let pages = Pages.open(file: Memory(bytes(0)), journal: Memory(bytes(0)))?
+    pages.make_first()?
+    let by_number = Order { collations: [.Binary], descending: [false] }
+    for order in [None, Some(by_number)] {
+        let tree = Tree { pages, root: new_tree(pages, order is None)?, order }
+        let wanted = fn(n: Int) { if order is None { Wanted.Rowid(n) } else { Wanted.Key([.Integer(n)]) } }
+        let count = 160
+        var left = Set()
+        // In an order that jumps around, and rows of up to three pages.
+        for i in 0..count {
+            let n = i * 271 % count
+            let found = tree.find(wanted(n))?
+            assert(!found.exact, "{n} is there already")
+            let size = if n % 50 == 0 { 9000 } else { n % 16 * 60 }
+            tree.insert(found, rowid: n, row_of([.Integer(n), .Blob(bytes(size))], 4)?)?
+            left.insert(n)
+        }
+        assert_eq(numbers_in(tree)?, list(0..count))
+        for i in 0..count {
+            let n = i * 433 % count
+            let found = tree.find(wanted(n))?
+            assert(found.exact, "{n} is there")
+            tree.remove(found, wanted(n))?
+            let _ = left.remove(n)
+            if i % 40 == 20 {
+                assert_eq(numbers_in(tree)?, left.iter().to_list().sort())
+            }
+        }
+        assert_eq(numbers_in(tree)?, [])
+        tree.remove_all()?
+        // All but the first page are free again.
+        assert_eq(int(pages.header()?.free_count), pages.count - 1)
+    }
+    pages.commit()?
+}

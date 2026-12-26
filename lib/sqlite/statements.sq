@@ -260,9 +260,7 @@ fn Parser.change(self) -> Result<Change, Str> {
     var sets = []
     while true {
         if self.peek() == .Sign("(") {
-            for set in self.several()? {
-                sets.push(set)
-            }
+            sets.push_all(self.several()?)
         } else {
             let name = self.name()?
             self.expect_sign("=")?

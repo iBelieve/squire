@@ -1,0 +1,175 @@
+// The key exchange: both sides say what they can do, make a secret, and the
+// server signs that it is who it is (RFC 4253, sections 7 and 8; RFC 8731 for
+// X25519, and draft-ietf-sshm-mlkem-hybrid-kex for ML-KEM beside it).
+use @/crypto/{Crypto, HASH, KEY, SIGNATURE, hash_of}
+use @/kinds/OFFER
+use @/packets/Cipher
+use @/wire/{Fields, bool, data, message, names, number, text}
+use crypto/MLKEM768_PUBLIC
+
+/// The only kind of key that the server has, and that can log in.
+pub const ED25519 = "ssh-ed25519"
+
+// In its first offer, each side says so that it is strict, as OpenSSH's PROTOCOL
+// has it (section 1.10): nothing but the exchange may come before the first keys,
+// and packets count from 0 with each new key. Otherwise somebody between the two
+// could take out the first messages after it unseen ("Terrapin").
+pub const STRICT_CLIENT = "kex-strict-c-v00@openssh.com"
+const STRICT_SERVER = "kex-strict-s-v00@openssh.com"
+
+/// How to make a secret.
+pub enum Way {
+    /// With X25519 and with ML-KEM-768. It stays one as long as either holds, the
+    /// second also against a quantum computer.
+    Both,
+    Curve,
+}
+
+/// The ways by name, the best first.
+const WAYS = [
+    ("mlkem768x25519-sha256", Way.Both),
+    ("curve25519-sha256", Way.Curve),
+    ("curve25519-sha256@libssh.org", Way.Curve),
+]
+
+/// The server's offer. `cookie` is 16 random bytes.
+pub fn offer(cookie: Bytes) -> Bytes {
+    let ciphers = names(Cipher.cases().iter().map(Cipher.name).to_list())
+    // The ciphers need no codes, but some clients want to find one here.
+    let codes = names(["hmac-sha2-256"])
+    let none = names(["none"])
+    let no_names = data(bytes(0))
+    let ways = names(WAYS.iter().map(fn(way) { way.0 }).to_list() + [STRICT_SERVER])
+    let what = names([ED25519]) + ciphers + ciphers + codes + codes + none + none + no_names + no_names
+    message(OFFER, cookie + ways + what + bool(false) + number(0))
+}
+
+/// What the two offers come to.
+pub record Choice {
+    way: Way
+    /// The ciphers for what the server gets, and what it sends.
+    receives: Cipher
+    sends: Cipher
+    is_strict: Bool
+    /// Whether the client's next message is a guess that turned out wrong.
+    skips_next: Bool
+}
+
+/// What to do with the client's offer, the message `theirs`: the first of each
+/// that it names and the server has.
+pub fn Choice.from(theirs: Bytes) -> Result<Choice, Str>
+    requires theirs.len() > 0
+{
+    let fields = Fields(theirs)
+    let _cookie = fields.take(16)?
+    let ways = fields.names()?
+    let keys = fields.names()?
+    let (receives, sends) = (cipher(fields.names()?)?, cipher(fields.names()?)?)
+    let _codes = (fields.names()?, fields.names()?)
+    for one in [fields.names()?, fields.names()?] {
+        if !one.contains("none") { return Err("the client wants compression, which is not there") }
+    }
+    let _languages = (fields.names()?, fields.names()?)
+    let guesses = fields.bool()?
+    let way = ways.iter().map(way_of).flatten().find(fn(_way) { true }).ok_or("the client knows no way to exchange keys that the server does")?
+    if !keys.contains(ED25519) { return Err("the client does not take {ED25519} keys") }
+    let is_right = ways.first() == Some(WAYS[0].0) && keys.first() == Some(ED25519)
+    Ok(Choice { way, receives, sends, is_strict: ways.contains(STRICT_CLIENT), skips_next: guesses && !is_right })
+}
+
+fn way_of(name: Str) -> Option<Way> {
+    WAYS.iter().find(fn(way) { way.0 == name }).map(fn(way) { way.1 })
+}
+
+fn cipher(all: List<Str>) -> Result<Cipher, Str> {
+    let known = fn(name: Str) { Cipher.cases().iter().find(fn(one) { one.name() == name }) }
+    all.iter().map(known).flatten().find(fn(_one) { true }).ok_or("the client knows none of the server's ciphers")
+}
+
+/// A secret with the client, and the public half that the client makes it from.
+pub record Shared {
+    answer: Bytes
+    /// As it goes into hashes.
+    secret: Secret<Bytes>
+}
+
+/// Make a secret with a client that sent `theirs`.
+pub fn Way.share(self, theirs: Bytes, crypto: Crypto) -> Result<Shared, Str> {
+    let bad = "the client sent a bad key"
+    let private = crypto.random_secret()?
+    let ours = (crypto.public_key)(private)
+    let start = theirs.len() - KEY
+    if start < 0 { return Err(bad) }
+    let curve = (crypto.shared)(private, theirs[start..theirs.len()]).ok_or(bad)?
+    match self {
+        .Curve if start == 0 => Ok(Shared { answer: ours, secret: as_number(curve) }),
+        .Both if start == MLKEM768_PUBLIC => {
+            let made = (crypto.sent)(crypto.random_secret()?, theirs[0..start]).ok_or(bad)?
+            Ok(Shared { answer: made.encrypted + ours, secret: number(HASH) + hash_of(made.shared + curve) })
+        }
+        _ => Err(bad),
+    }
+}
+
+/// `value` as SSH writes numbers of any size: without the zeros it starts with,
+/// but with one if the first bit would be 1, as that is for negative ones. So the
+/// time it takes to hash it says how many zeros it starts with, in SSH for all.
+pub fn as_number(value: Secret<Bytes>) -> Secret<Bytes> {
+    var zeros = 0
+    while zeros < value.len() && value[zeros].equals(0).reveal() { zeros += 1 }
+    let short = value[zeros..value.len()]
+    let is_high = short.len() > 0 && !(short[0] >> 7).equals(0).reveal()
+    let whole = if is_high { bytes(1) + short } else { short }
+    number(whole.len()) + whole
+}
+
+/// A public key as SSH writes it.
+pub fn key_blob(public: Bytes) -> Bytes { text(ED25519) + data(public) }
+
+/// A signature as SSH writes it.
+pub fn signature_blob(signature: Bytes) -> Bytes { text(ED25519) + data(signature) }
+
+/// The key or signature of `size` bytes in what the two above give. None if it is
+/// of another kind.
+pub fn from_blob(blob: Bytes, size: Int) -> Option<Bytes>
+    requires size >= 0
+{
+    let start = text(ED25519) + number(size)
+    if blob.len() != start.len() + size || blob[0..start.len()] != start { return None }
+    Some(blob[start.len()..blob.len()])
+}
+
+/// What the keys of one exchange are made of.
+pub record Source {
+    /// The secret, as `Shared` has it.
+    shared: Secret<Bytes>
+    /// The hash of all that was said, which the server signs.
+    exchange: Bytes
+    /// That of the connection's first exchange.
+    session: Bytes
+}
+
+/// The key for the use that `letter` stands for.
+pub fn Source.key(self, letter: Str, size: Int) -> Secret<Bytes>
+    requires size >= 0 && size <= 2 * HASH
+    ensures result.len() == size
+{
+    let start = self.shared + self.exchange
+    let first = hash_of(start + bytes(letter) + self.session)
+    (first + hash_of(start + first))[0..size]
+}
+
+test "a number has no zeros before it, and is not negative" {
+    let shown = fn(value: Bytes) { as_number(secret(value)).reveal() }
+    assert_eq(shown(bytes([0, 0, 0x7f, 0])), bytes([0, 0, 0, 2, 0x7f, 0]))
+    assert_eq(shown(bytes([0, 0x80])), bytes([0, 0, 0, 2, 0, 0x80]))
+    assert_eq(shown(bytes(3)), bytes(4))
+}
+
+test "keys and signatures" {
+    let key = bytes([7].repeat(KEY))
+    assert_eq(from_blob(key_blob(key), KEY), Some(key))
+    assert_eq(from_blob(key_blob(key), SIGNATURE), None)
+    assert_eq(from_blob(text("ssh-rsa") + data(key), KEY), None)
+    assert_eq(from_blob(key_blob(key) + bytes(1), KEY), None)
+}

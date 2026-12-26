@@ -761,13 +761,16 @@ expected_boot=(
     "wasm: terminal ("
     "[init] started terminal: console <- kernel, port <- pl011, shells <- terminal-shell"
     "[init] spawned terminal"
+    # Copying files over SSH.
+    "wasm: sftp ("
+    "[init] started sftp (restarts if it traps): files <- store, wall-clock <- kernel, zones <- store"
     # Logins over SSH get shells of another instance, with an egress of its
     # own.
     "[init] started ssh-shell-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng, sockets <- netstack, wall-clock <- kernel"
     "[init] started ssh-shell-http (restarts if it traps): clock <- kernel, egress <- ssh-shell-egress, timer <- kernel"
     "[init] started ssh-shell (restarts if it traps): clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- each of fat store, http <- ssh-shell-http, launcher <- kernel, power <- kernel, repl <- lang, squire:storage/volumes@0.1.0 <- each of fat, todos <- todo, volumes <- each of fat, zones <- store"
     "wasm: ssh ("
-    "[init] started ssh: clock <- kernel, console <- kernel, entropy <- virtio-rng, files <- store, listen <- netstack, shells <- ssh-shell, timer <- kernel, wall-clock <- kernel, zones <- store"
+    "[init] started ssh: clock <- kernel, console <- kernel, entropy <- virtio-rng, listen <- netstack, sftp <- sftp, shells <- ssh-shell, timer <- kernel"
     "[init] spawned ssh"
     # What sets the clock of a machine that has none.
     "wasm: time ("
@@ -1040,12 +1043,13 @@ expected_tests=(
     "[alarm-client] quick: 1 waiting"
     "[alarm] slow rings"
     "[alarm-client] slow: 0 waiting"
+    "[alarm-client] quiet: 0 waiting"
     "[alarm] later waits"
     "[alarm] smash: error: assert: smashed"
     "wasm: alarm trapped: "
     "[alarm-client] smash failed: alarm trapped: "
-    "[alarm-client] late failed: alarm trapped: "
     "[alarm-client] later failed: alarm trapped: "
+    "[alarm-client] late failed: alarm trapped: "
     "[alarm-client] asleep now failed: alarm trapped: "
     "[init] alarm-client finished"
     # Traps in Winch's code: each fault reaches Wasmtime as its trap.
@@ -1198,8 +1202,9 @@ shell_machine() {
     waited=$(sed -nE 's/^\[ts-hello\] hello, TypeScript, from TypeScript: waited ([0-9]+) ms.*/\1/p' <<<"$serial")
     [[ -n "$waited" && "$waited" -ge 50 ]] || fail "expected the TypeScript app to wait at least 50 ms, not ${waited:-?}"
     # The shell printed 40 random bytes, 32 to a line. Other tasks may
-    # log between the two lines.
-    sed -En '/^[0-9a-f]{64}$/,$p' <<<"$serial" | grep -qxE "[0-9a-f]{16}" ||
+    # log between the two lines. Without -q, which stops reading at the first
+    # match: `sed` would sometimes fail then, as nobody takes the rest.
+    sed -En '/^[0-9a-f]{64}$/,$p' <<<"$serial" | grep -xE "[0-9a-f]{16}" >/dev/null ||
         fail "expected 40 random bytes from the shell's random command"
     # The store opened the disk (with nothing to compile, init may start
     # everything before it says so).

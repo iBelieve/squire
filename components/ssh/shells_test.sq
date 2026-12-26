@@ -1,0 +1,254 @@
+// Tests of shells.sq: each runs what a client asked for, with shells and an SFTP
+// server that only look like them.
+use @/client_test/Client
+use @/kinds/{CLOSE, DATA, EOF, OPEN, REQUEST}
+use @/wire/{Fields, bool, number, text}
+
+/// Shells whose commands are `run` and `forever`, which take a while, `slow`, which
+/// is `forever` but cannot be stopped before it has started, `bad`, which fails,
+/// `trap`, which ends the shell, and `exit`. All others show themselves.
+fake Shells {
+    var opened = 0
+
+    resource Shell {
+        is_terminal: Bool,
+        /// The line to run, and how often `more` has something after that.
+        var entered: Option<Str>,
+        var left: Int,
+        /// Whether `slow` is about to start, and whether `more` is to stop what runs.
+        var is_starting: Bool,
+        var is_stopping: Bool,
+        var is_over: Bool,
+        var is_ended: Bool,
+        var has_failed: Bool,
+    }
+
+    fn open(is_terminal: Bool) -> Result<Shell, Str> {
+        await yield_now()
+        opened += 1
+        Ok(Shell { is_terminal, entered: None, left: 0, is_starting: false, is_stopping: false, is_over: false, is_ended: false, has_failed: false })
+    }
+
+    fn Shell.answer(self, text: Str) -> Result<Shown, Str> {
+        await yield_now()
+        let is_busy = self.entered is Some(_) || self.left > 0 || self.is_starting
+        let doing = if self.is_over || self.is_ended && !is_busy { Doing.Over } else if is_busy { Doing.Running } else { Doing.Waiting }
+        Ok(Shown { text, doing, has_failed: self.has_failed })
+    }
+
+    fn Shell.typed(self, bytes: Bytes) -> Result<Shown, Str> {
+        let keys = bytes.utf8().ok_or("not text")?
+        if keys == "\u{3}" {
+            self.entered = None
+            self.is_stopping = self.left > 0
+            self.has_failed = true
+            return await self.answer("^C\n")
+        }
+        if keys.ends_with("\r") { self.entered = Some(keys.trim()) }
+        await self.answer(keys)
+    }
+
+    fn Shell.enter(self, line: Str) -> Result<Shown, Str> {
+        self.entered = Some(line)
+        await self.answer("")
+    }
+
+    fn Shell.end_input(self) -> Result<Shown, Str> {
+        self.is_ended = true
+        await self.answer("")
+    }
+
+    fn Shell.more(self) -> Result<Shown, Str> {
+        let Some(line) = take(self.entered) else {
+            if replace(self.is_starting, false) { self.left = 1_000_000 }
+            self.left = if replace(self.is_stopping, false) { 0 } else { max(self.left - 1, 0) }
+            return await self.answer("more\n")
+        }
+        if line != "exit" { self.has_failed = line == "bad" }
+        match line {
+            "trap" => return Err("it trapped"),
+            "exit" => { self.is_over = true }
+            "run" => { self.left = 2 }
+            "forever" => { self.left = 1_000_000 }
+            "slow" => { self.is_starting = true }
+            _ => {}
+        }
+        await self.answer("<{line}>\n")
+    }
+}
+
+/// A server that answers with what it gets, and breaks at `bad`.
+fake Sftp {
+    fn serve(own requests: Stream<Bytes, Str>) -> Result<Stream<Bytes, Str>, Str> { Ok(Sftp.answers(requests)) }
+
+    fn answers(own requests: Stream<Bytes, Str>) -> Stream<Bytes, Str> {
+        for await part in requests {
+            let request = part?
+            if request == bytes("bad") { Err("that is no request")? }
+            yield request
+        }
+    }
+}
+
+/// Have a new client open a channel, 0, and ask it for something. It can take
+/// `window` bytes.
+fn asked(name: Str, more: Bytes, on_terminal: Bool, window: Int = 1_000_000) -> Result<Client, Str>
+    requires window >= 0 && window < 1 << 32
+{
+    let client = Client.logged_in()?
+    client.say(OPEN, text("session") + number(7) + number(window) + number(1 << 15))?
+    if on_terminal { client.say(REQUEST, number(0) + text("pty-req") + bool(false))? }
+    client.say(REQUEST, number(0) + text(name) + bool(false) + more)?
+    // That the channel is open.
+    let _ = client.heard()?
+    Ok(client)
+}
+
+/// Serve what `client` asked for.
+fn begin(client: Client) -> Task<Nil> {
+    let request = client.session.channels.take_requests()[0]
+    start serve(client.session, channel: request.0, request: request.1)
+}
+
+fn type_in(client: Client, keys: Str) -> Result<Nil, Str> { client.say(DATA, number(0) + text(keys)) }
+
+/// What the client is shown until that has `last` in it.
+fn seen(client: Client, last: Str) -> Result<Str, Str> {
+    let shown = StrBuilder()
+    while !shown.to_str().contains(last) {
+        await yield_now()
+        while let Some(one) = client.next()? {
+            let fields = Fields(one)
+            let _channel = fields.number()?
+            if one[0] == u8(DATA) { shown.push(fields.text()?) }
+            // The status comes at the end of this one.
+            if one[0] == u8(REQUEST) { shown.push("status {one[one.len() - 1]}") }
+        }
+    }
+    Ok(shown.to_str())
+}
+
+/// All that a client is shown that asks for something, sends `input`, and then no
+/// more.
+fn whole(name: Str, more: Bytes, input: Str, on_terminal: Bool = false) -> Result<Str, Str> {
+    let client = asked(name, more, on_terminal)?
+    if input != "" { type_in(client, input)? }
+    client.say(EOF, number(0))?
+    let task = begin(client)
+    let shown = await seen(client, last: "status ")?
+    await task.result()
+    Ok(shown)
+}
+
+test "a command shows what it does, and how it ended" {
+    let exec = fn(line: Str, on_terminal: Bool) { await whole(name: "exec", more: text(line), input: "", on_terminal) }
+    assert_eq(await exec("ls", false)?, "<ls>\nstatus 0")
+    assert_eq(await exec("run", false)?, "<run>\nmore\nmore\nstatus 0")
+    assert_eq(await exec("run", true)?, "<run>\r\nmore\r\nmore\r\nstatus 0")
+    assert_eq(await exec("bad", false)?, "<bad>\nstatus 1")
+    assert_eq(await exec("trap", false)?, "the shell failed: it trapped\r\nstatus 1")
+}
+
+test "a script runs line by line, and ends with its input" {
+    let shell = fn(input: Str) { await whole(name: "shell", more: bytes(0), input, on_terminal: false) }
+    assert_eq(await shell("a\r\nrun\nbad")?, "<a>\n<run>\nmore\nmore\n<bad>\nstatus 1")
+    assert_eq(await shell("bad\nb\n")?, "<bad>\n<b>\nstatus 0")
+    assert_eq(await shell("")?, "status 0")
+    assert_eq(await shell("a\nexit\nb\n")?, "<a>\n<exit>\nstatus 0")
+}
+
+test "a script that comes slowly" {
+    let client = asked(name: "shell", more: bytes(0), on_terminal: false)?
+    let task = begin(client)
+    type_in(client, "a")?
+    for _ in 0..5 { await yield_now() }
+    type_in(client, "b\nc")?
+    assert_eq(await seen(client, last: "\n")?, "<ab>\n")
+    // The client leaves.
+    client.say(CLOSE, number(0))?
+    await task.result()
+}
+
+test "a line that is no text" {
+    assert_eq(text_of(bytes([0x61, 0xe9, 0x62])), "a\u{fffd}b")
+    assert_eq(text_of(bytes("é")), "é")
+}
+
+test "a line that is too long" {
+    let client = asked(name: "shell", more: bytes(0), on_terminal: false)?
+    type_in(client, "x")?
+    let before = Queue()
+    before.add(bytes(MAX_INPUT))
+    assert_eq(await next_line(client.session, 0, before), Err("a line is too long"))
+}
+
+test "Ctrl-C stops a command, on a terminal or without a client" {
+    let client = asked(name: "exec", more: text("forever"), on_terminal: true)?
+    let task = begin(client)
+    let _ = await seen(client, last: "more")?
+    type_in(client, "\u{3}")?
+    assert(await seen(client, last: "status")?.ends_with("^C\r\nmore\r\nstatus 1"), "it was stopped")
+    await task.result()
+
+    let other = asked(name: "exec", more: text("forever"), on_terminal: false)?
+    let other_task = begin(other)
+    let _ = await seen(other, last: "more")?
+    other.say(CLOSE, number(0))?
+    await other_task.result()
+}
+
+test "a command waits for a client that does not look" {
+    let client = asked(name: "exec", more: text("forever"), on_terminal: false, window: 0)?
+    let task = begin(client)
+    while client.session.channels.unshown(0) < MAX_UNSHOWN { await yield_now() }
+    let shown = client.session.channels.unshown(0)
+    for _ in 0..10 { await yield_now() }
+    assert_eq(client.session.channels.unshown(0), shown)
+    client.session.end()
+    await task.result()
+}
+
+test "a terminal" {
+    let client = asked(name: "shell", more: bytes(0), on_terminal: true)?
+    let task = begin(client)
+    type_in(client, "ab")?
+    assert_eq(await seen(client, last: "ab")?, "ab")
+    type_in(client, "forever\r")?
+    let _ = await seen(client, last: "more")?
+    type_in(client, "\u{3}")?
+    let _ = await seen(client, last: "^C")?
+    type_in(client, "exit\r")?
+    assert(await seen(client, last: "status")?.ends_with("status 1"), "the last command was stopped")
+    await task.result()
+}
+
+test "a terminal whose client leaves, or ends its input" {
+    let client = asked(name: "shell", more: bytes(0), on_terminal: true)?
+    let task = begin(client)
+    type_in(client, "forever\r")?
+    let _ = await seen(client, last: "more")?
+    client.say(CLOSE, number(0))?
+    await task.result()
+    let other = asked(name: "shell", more: bytes(0), on_terminal: true)?
+    let other_task = begin(other)
+    type_in(other, "slow\r")?
+    let _ = await seen(other, last: "<slow>")?
+    other.say(CLOSE, number(0))?
+    await other_task.result()
+    assert_eq(await whole(name: "shell", more: bytes(0), input: "ab", on_terminal: true)?, "abstatus 0")
+}
+
+test "a terminal whose shell traps" {
+    let client = asked(name: "shell", more: bytes(0), on_terminal: true)?
+    let task = begin(client)
+    type_in(client, "trap\r")?
+    assert_eq(await seen(client, last: "status 1")?, "trap\rthe shell failed: it trapped\r\nstatus 1")
+    await task.result()
+}
+
+test "files" {
+    let sftp = fn(input: Str) { await whole(name: "subsystem", more: text("sftp"), input, on_terminal: false) }
+    assert_eq(await sftp("hello")?, "hellostatus 0")
+    // The client would take a text for a part of the protocol.
+    assert_eq(await sftp("bad")?, "status 1")
+}

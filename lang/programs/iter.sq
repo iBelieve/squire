@@ -162,6 +162,64 @@ print([Some(1), None, Some(3)].iter().filter(fn(o) { o != None }).count())
 print([(1, "a"), (2, "b")].iter().map(fn(p) { p.1 }).reduce("", fn(a, s) { a + s }))
 print(["x", "yy", "zzz"].iter().map(fn(s) { s.byte_len() }).sum())
 ---
+// flatten keeps the values of Options, and more can go before and after it.
+let some = [Some(1), None, Some(3), None]
+print(some.iter().flatten().to_list(), some.iter().flatten().sum(), some.iter().flatten().count())
+let ages = Map.from([("ann", 31), ("bo", 4)].iter())
+print(["ann", "cy", "bo"].iter().map(fn(name) { ages.get(name) }).flatten().take(5).enumerate().to_list())
+for x in some.rev().flatten() {
+    print(x)
+    if x == 3 {
+        break
+    }
+}
+let none: List<Option<Str>> = [None, None]
+print(none.iter().flatten().to_list().len())
+// It takes one layer off.
+let deep = [Some(Some(1)), Some(None), None]
+print(deep.iter().flatten().to_list(), deep.iter().flatten().flatten().to_list())
+fn slow(n: Int) -> Option<Int> {
+    await yield_now()
+    if n % 2 == 0 { Some(n) } else { None }
+}
+print(await (0..7).iter().map(slow).flatten().to_list())
+---
+// It moves resources out of their Options.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn files() -> Iter<Option<File>> {
+    yield Some(File { name: "a" })
+    yield None
+    yield Some(File { name: "b" })
+    yield Some(File { name: "c" })
+}
+for file in files().flatten() {
+    print(file.name)
+    if file.name == "b" {
+        break
+    }
+}
+---
+// Methods for one kind of list or Iter, however deep.
+fn List<(K, List<V>)>.pairs(self) -> List<(K, V)> {
+    var out = []
+    for (key, values) in self {
+        for value in values {
+            out.push((key, value))
+        }
+    }
+    out
+}
+fn Iter<Option<Int>>.total(self) -> Int {
+    await self.flatten().sum()
+}
+fn List<Option<T: Eq>>.holds(self, item: T) -> Bool {
+    self.iter().flatten().any(fn(x) { x == item })
+}
+print([("a", [1, 2]), ("b", []), ("c", [3])].pairs())
+print([Some(1), None, Some(3)].iter().total())
+print([Some("x"), None].holds("x"), [Some("x"), None].holds("y"))
+---
 // A generator's resources end when it ends, also when the loop stops early.
 resource File { name: Str }
 fn File.drop(self) { print("closing {self.name}") }
@@ -677,3 +735,58 @@ print([4].iter().map(late).to_list())
 late = fn(n: Int) { n * 2 }
 print([4].iter().map(late).to_list())
 print([1, 2].iter().map(fails).to_list())
+---
+// Steps, the first item and its place, and Bytes at the same places.
+for i in (0..10).step_by(4) { print(i) }
+print((2..8).step_by(3).to_list(), (3..3).step_by(2).to_list(), (0..3).step_by(100).to_list())
+print((9223372036854775800..9223372036854775807).step_by(5).to_list())
+fn is_even(n: Int) -> Bool { n % 2 == 0 }
+print([5, 7, 8, 10].iter().position(is_even), [5].iter().position(is_even), (4..9).iter().position(fn(n) { n > 6 }))
+print([5, 7].iter().first(), (0..0).iter().first(), "héy".chars().skip(1).first())
+print([1, 2, 3].iter().zip_bytes(bytes("ab")).to_list(), bytes("abc").iter().zip_bytes(bytes("abd")).all(fn(b) { b.0 == b.1 }))
+fn slowly(n: Int) -> Bool {
+    await yield_now()
+    n == 7
+}
+print(await [5, 7].iter().position(slowly))
+---
+for i in (0..3).step_by(0) { print(i) }
+---
+for i in (-9223372036854775807..9223372036854775807).step_by(9223372036854775807) { print(i) }
+---
+// Like zip, it ends where the other has nothing left.
+fn shrinks() {
+    var left = bytes("abc")
+    for pair in [1, 2, 3].iter().zip_bytes(left) {
+        print(pair)
+        let _ = left.pop()
+        let _ = left.pop()
+    }
+}
+shrinks()
+---
+// A range that an Iter is made from, used whole, in a function and in a wait.
+fn places(r: Range, own_place: Int) -> Iter<Int> {
+    print(r, r.len(), list(r), r == 2..6)
+    let at = fn(i: Int) { r[i] }
+    yield at(own_place)
+    for i in r { yield i * 10 }
+    let same = r
+    for i in same.rev() { yield i }
+    yield r[1]
+}
+print(places(2..6, own_place: 3).to_list())
+let kept = 1..4
+print(places(kept, own_place: 0).to_list(), kept)
+fn slowly(r: Range) -> Iter<Int> {
+    for i in r.step_by(2) {
+        await yield_now()
+        yield r[i - 3]
+    }
+}
+fn from() -> Int {
+    await yield_now()
+    3
+}
+for await i in slowly((await from())..8) { print(i) }
+for i in (await from())..(await from()) + 2 { print(i) }

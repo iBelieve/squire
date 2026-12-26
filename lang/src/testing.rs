@@ -64,6 +64,11 @@
 //! tests, and then with them. A package has one fake of an interface, in any
 //! of its files that use it, for the tests of them all.
 //!
+//! What tests share, and any tests that use it, go in a file of their own
+//! beside the one they are of: `clock_test.sq` for `clock.sq`
+//! ([`crate::package`]). Its functions can call a fake's helpers, as a test
+//! can, and a fake can be in one.
+//!
 //! Functions with contracts are tried without tests of theirs
 //! ([`crate::property`]).
 //!
@@ -80,15 +85,15 @@
 
 use crate::ast::{At, Block, Expr, FnDef, Stmt, StmtKind};
 use crate::check::Checker;
-use crate::compile::{TestImport, let_names};
+use crate::compile::let_names;
 use crate::diag::{Diagnostic, Kind};
+use crate::front::wire::Making;
 use crate::interp::{self, Frame, Host, Interp};
 use crate::lexer::Pos;
 use crate::module::{Descriptor, FuncKind, IMPORTS_LINE, type_name};
 use crate::package::{Source, own_name};
 use crate::prove::{Proofs, Which};
 use crate::risk::{Risk, Taken};
-use crate::types::Ty;
 use crate::value::Value;
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -103,8 +108,10 @@ pub struct Suite {
     /// The prelude, the code for a world's imports if it has one, and the
     /// file.
     blocks: Vec<Block>,
-    /// The imports of its world.
-    imports: Vec<TestImport>,
+    /// For each import of its world, the error that calling it is.
+    unavailable: Vec<String>,
+    /// What the code generator is told of its tests and its world.
+    making: Making,
     /// Which statements of the file are its tests, by line.
     tests: Vec<usize>,
     /// The functions its world exports, by global name.
@@ -188,6 +195,18 @@ pub fn proofs(source: &Source) -> Result<Proofs, String> {
     ))
 }
 
+/// What comptime made of a program or a library: its consts' values and
+/// the copies of its functions with comptime parameters (`squire expand`).
+pub fn expanded(source: &Source) -> Result<Vec<crate::front::wire::Expanded>, String> {
+    Ok(program(source)?.0.expanded())
+}
+
+/// The same of a world's file.
+pub fn world_expanded(desc: &Descriptor) -> Result<Vec<crate::front::wire::Expanded>, String> {
+    let checked = crate::module::check_world(desc).map_err(|e| desc.source.locate(e))?;
+    Ok(checked.checker.expanded())
+}
+
 /// The same of a world's file.
 pub fn world_proofs(desc: &Descriptor) -> Result<Proofs, String> {
     let checked = crate::module::check_world(desc).map_err(|e| desc.source.locate(e))?;
@@ -202,8 +221,9 @@ pub fn world_proofs(desc: &Descriptor) -> Result<Proofs, String> {
 impl Suite {
     /// The tests of a program or a library.
     pub fn of_program(source: &Source) -> Result<Suite, String> {
-        let (checker, blocks) = program(source)?;
-        Ok(Suite::new(source, checker, blocks))
+        let source = source.for_tests();
+        let (checker, blocks) = program(&source)?;
+        Ok(Suite::new(&source, checker, blocks))
     }
 
     /// The tests of a world's file.
@@ -211,7 +231,7 @@ impl Suite {
         desc.source = desc.source.for_tests();
         let checked = crate::module::check_world(&desc).map_err(|e| desc.source.locate(e))?;
         let fakes = &checked.read.faked.fakes;
-        let imports = desc
+        let errors: Vec<String> = desc
             .imports
             .iter()
             .map(|func| {
@@ -224,11 +244,7 @@ impl Suite {
                     }
                     None => "it is another component's".to_string(),
                 };
-                TestImport {
-                    params: func.params.iter().map(|t| desc.squire_type(t)).collect(),
-                    result: func.result.as_ref().map_or(Ty::Nil, |t| desc.squire_type(t)),
-                    error: format!("a test cannot call {name}: {why}"),
-                }
+                format!("a test cannot call {name}: {why}")
             })
             .collect();
         // A resource's `drop` runs when a value ends, not when called.
@@ -236,11 +252,13 @@ impl Suite {
             .exports
             .iter()
             .filter(|f| !matches!(f.kind, FuncKind::Drop(_)));
+        let suite = Suite::new(&desc.source, checked.checker, checked.blocks);
         Ok(Suite {
-            imports,
+            making: crate::compile::given::tests(&suite.tests, Some(&desc), &errors),
+            unavailable: errors,
             exports: exports.map(|f| desc.export_name(f)).collect(),
             faked: fakes.iter().map(|f| f.lines.clone()).collect(),
-            ..Suite::new(&desc.source, checked.checker, checked.blocks)
+            ..suite
         })
     }
 
@@ -262,7 +280,8 @@ impl Suite {
             source: source.clone(),
             checker,
             blocks,
-            imports: Vec::new(),
+            unavailable: Vec::new(),
+            making: crate::compile::given::tests(&tests, None, &[]),
             tests,
             exports: Vec::new(),
             faked: Vec::new(),
@@ -303,8 +322,22 @@ impl Suite {
     /// ([`crate::compile::test_export`]), to call in an instance of its
     /// own.
     pub fn compile(&self) -> Result<Vec<u8>, String> {
-        let tests: Vec<&Stmt> = self.bodies().map(|(stmt, ..)| stmt).collect();
-        crate::compile::test_module(&self.checker, &self.blocks, &tests, &self.imports)
+        self.module(false)
+    }
+
+    /// [`Suite::compile`], with every secret passed through an import as it
+    /// is made and as it is revealed ([`crate::compile::MARKS`]), for a
+    /// caller who watches what the code does with them.
+    pub fn compile_marked(&self) -> Result<Vec<u8>, String> {
+        self.module(true)
+    }
+
+    fn module(&self, marked: bool) -> Result<Vec<u8>, String> {
+        let mut making = self.making.clone();
+        if let Making::Tests(tests) = &mut making {
+            tests.marked = marked;
+        }
+        crate::compile::test_module(&self.checker, &self.blocks, making)
     }
 
     /// Run test `i` in the interpreter. It recurses deeply: call this on a
@@ -335,7 +368,7 @@ impl Suite {
         let mut interp = Interp::default();
         interp.set_constants(self.checker.built.clone());
         let missing = Rc::new(Cell::new(false));
-        let errors: Vec<String> = self.imports.iter().map(|i| i.error.clone()).collect();
+        let errors = self.unavailable.clone();
         let host: Rc<dyn Host> = {
             let missing = missing.clone();
             Rc::new(move |import: u32, _: Vec<Value>| {
@@ -358,13 +391,16 @@ impl Suite {
     }
 
     /// The functions of the file or package, in order: not its libraries',
-    /// its fakes', nor those that the compiler writes: a record's layout's, and
+    /// its fakes', those in files of tests, nor those that the compiler writes: a record's layout's, and
     /// what passes a world's streams on.
     fn functions(&self) -> Vec<&FnDef> {
         let mut out: Vec<&FnDef> = Vec::new();
         for stmt in &self.file().stmts {
             let line = stmt.pos.line;
-            if line >= IMPORTS_LINE || self.faked.iter().any(|lines| lines.contains(&line)) {
+            if line >= IMPORTS_LINE
+                || self.source.is_in_tests(line)
+                || self.faked.iter().any(|lines| lines.contains(&line))
+            {
                 continue;
             }
             match &stmt.kind {

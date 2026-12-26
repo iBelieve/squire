@@ -1,0 +1,85 @@
+// Points of the curves y^2 = x^3 - 3 x + b of NIST's SP 800-186.
+
+/// The numbers of such a curve, modulo its prime.
+pub trait Field {
+    fn one(self) -> Self
+    /// The curve's b.
+    fn b(self) -> Self
+    fn plus(self, other: Self) -> Self
+    fn less(self, other: Self) -> Self
+    fn times(self, by: Self) -> Self
+}
+
+/// What y^2 is for this x.
+pub fn of_curve<F: Field>(x: F) -> F {
+    x.times(x).times(x).less(tripled(x)).plus(x.b())
+}
+
+fn tripled<F: Field>(number: F) -> F { number.plus(number).plus(number) }
+
+/// A point: x/z and y/z. With 0 for z, it is the point at infinity, the 0 of
+/// points.
+pub record Point<F: Field> {
+    x: F
+    y: F
+    z: F
+}
+
+/// The point at infinity.
+pub fn Point<F: Field>.nothing(self) -> Point<F> {
+    let zero = self.x.less(self.x)
+    Point { x: zero, y: self.x.one(), z: zero }
+}
+
+/// The sum of two points, whichever they are, the same one also: algorithm 4 of
+/// Renes, Costello and Batina, "Complete addition formulas for prime order
+/// elliptic curves" (2016).
+pub fn Point<F: Field>.plus(self, other: Point<F>) -> Point<F> {
+    let b = self.x.b()
+    let xx = self.x.times(other.x)
+    let yy = self.y.times(other.y)
+    let zz = self.z.times(other.z)
+    let xy = self.x.plus(self.y).times(other.x.plus(other.y)).less(xx.plus(yy))
+    let yz = self.y.plus(self.z).times(other.y.plus(other.z)).less(yy.plus(zz))
+    let xz = self.x.plus(self.z).times(other.x.plus(other.z)).less(xx.plus(zz))
+    let zz_3 = tripled(zz)
+    let part = tripled(xz.less(b.times(zz)))
+    let low = yy.less(part)
+    let high = yy.plus(part)
+    let left = tripled(b.times(xz).less(zz_3).less(xx))
+    let right = tripled(xx).less(zz_3)
+    Point {
+        x: xy.times(high).less(yz.times(left)),
+        y: high.times(low).plus(right.times(left)),
+        z: yz.times(low).plus(xy.times(right)),
+    }
+}
+
+/// The first 16 multiples of the point, from 0 times it.
+pub fn Point<F: Field>.multiples(self) -> List<Point<F>>
+    ensures result.len() == 16
+{
+    var multiples = [self.nothing()]
+    for i in 0..15 {
+        multiples.push(multiples[i].plus(self))
+    }
+    multiples
+}
+
+/// The point as often as `times` says, and `other` as often as `other_times`
+/// does, together. Only for numbers that are no secret: they decide what is
+/// read.
+pub fn Point<F: Field>.combined(self, times: Bytes, other: Point<F>, other_times: Bytes) -> Point<F>
+    requires times.len() == other_times.len()
+{
+    let mine = self.multiples()
+    let theirs = other.multiples()
+    var sum = self.nothing()
+    for i in 0..times.len() {
+        for shift in [4, 0] {
+            for _ in 0..4 { sum = sum.plus(sum) }
+            sum = sum.plus(mine[int(times[i] >> shift & 15)]).plus(theirs[int(other_times[i] >> shift & 15)])
+        }
+    }
+    sum
+}

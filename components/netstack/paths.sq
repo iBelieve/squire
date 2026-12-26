@@ -73,6 +73,7 @@ pub fn Path.guess(self, size: Int, now: Int) {
 /// The size of the next packet to try, if a larger one may get there.
 pub fn Path.next_probe(self, now: Int) -> Option<Int>
     ensures match result { Some(size) => size > self.size && size <= MTU, None => true }
+
 {
     if self.size < MTU && now >= self.again_at {
         self.high = MTU
@@ -91,6 +92,7 @@ pub fn Path.next_probe(self, now: Int) -> Option<Int>
 /// A packet of `size` bytes got there.
 pub fn Path.passed(self, size: Int)
     requires size <= MTU
+
 {
     if size > self.size {
         self.size = size
@@ -139,61 +141,4 @@ pub fn Paths.to(self, address: U32) -> Path {
 /// Forget all, as on another network.
 pub fn Paths.clear(self) {
     self.known = []
-}
-
-/// Try packets until there is nothing left to find out, on a path that takes
-/// `limit`. Gives how many tries that took.
-fn Path.search(self, limit: Int, now: Int) -> Int {
-    var tries = 0
-    while let Some(size) = self.next_probe(now) {
-        if size <= limit { self.passed(size) } else { self.failed(size) }
-        tries += 1
-    }
-    tries
-}
-
-test "a path goes by what routers say, until it is time to try again" {
-    let path = Path(5)
-    assert_eq((path.size, path.next_probe(0)), (MTU, None))
-    path.hear(size: 1400, now: 0)
-    // No news.
-    path.hear(size: 1400, now: SECOND)
-    path.hear(size: 1450, now: SECOND)
-    assert_eq((path.size, path.is_told), (1400, true))
-    assert_eq((path.next_probe(STAY - 1), path.next_probe(STAY)), (None, Some(MTU)))
-    // The router says what it takes now, so that is next.
-    path.hear(size: 1450, now: STAY)
-    assert_eq((path.size, path.next_probe(STAY)), (1400, Some(1450)))
-    path.passed(1450)
-    assert_eq((path.size, path.next_probe(STAY)), (1450, None))
-    path.hear(size: 0, now: STAY)
-    assert_eq(path.size, LOWEST)
-    assert_eq((smaller(1500), smaller(1280), smaller(100)), (1280, 552, 552))
-}
-
-test "after a guess, probes find the size" {
-    // The guess was wrong: one probe undoes it, also the second one.
-    let path = Path(5)
-    path.guess(size: 1280, now: 0)
-    path.guess(size: 552, now: 0)
-    assert_eq((path.search(limit: MTU, now: 0), path.size), (1, MTU))
-    for limit in [552, 1000, 1280, 1400, 1492] {
-        path.guess(size: 552, now: 0)
-        let tries = path.search(limit: limit, now: 0)
-        assert(tries <= 9 && path.size <= limit && path.size > limit - 32, "{limit}: {path.size} after {tries}")
-        assert_eq(path.search(limit: MTU, now: STAY - 1), 0)
-        let _ = path.search(limit: MTU, now: STAY)
-        assert_eq(path.size, MTU)
-    }
-}
-
-test "connections to one machine share its path, and only so many are kept" {
-    let paths = Paths()
-    let path = paths.to(5)
-    assert(paths.to(5) === path && !(paths.to(6) === path), "each machine has one")
-    for i in 0..100 { let _ = paths.to(u32(100 + i)) }
-    assert_eq(paths.known.len(), MAX_PATHS)
-    assert(!(paths.to(5) === path), "it was the oldest")
-    paths.clear()
-    assert_eq(paths.known.len(), 0)
 }

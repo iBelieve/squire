@@ -1,0 +1,32 @@
+// Tests of exchange.sq.
+
+/// An offer with these names, and a guess.
+fn offer_of(way: Str, key: Str, cipher: Str, compression: Str) -> Bytes {
+    let ciphers = text(cipher)
+    let compressions = text(compression)
+    message(OFFER, bytes(16) + text(way) + text(key) + ciphers + ciphers + bytes(8) + compressions + compressions + bytes(8) + bool(true) + bytes(4))
+}
+
+test "the client's first choice that the server has" {
+    let ours = Choice.from(offer(bytes(16)))?
+    assert_eq((ours.way, ours.receives, ours.is_strict, ours.skips_next), (.Both, .ChaCha20Poly1305, false, false))
+    let other = Choice.from(offer_of(way: "x,curve25519-sha256,mlkem768x25519-sha256,{STRICT_CLIENT}", key: ED25519, cipher: "y,aes256-gcm@openssh.com", compression: "zlib,none"))?
+    assert_eq((other.way, other.sends, other.is_strict, other.skips_next), (.Curve, .Aes256Gcm, true, true))
+}
+
+test "a client that has nothing in common with the server" {
+    let way = "curve25519-sha256"
+    let cipher = "aes128-gcm@openssh.com"
+    let why = fn(message: Bytes) { match Choice.from(message) { Ok(_) => "", Err(why) => why } }
+    assert_eq(why(offer_of(way, key: ED25519, cipher, compression: "none")), "")
+    assert_eq(why(offer_of(way: "x", key: ED25519, cipher, compression: "none")), "the client knows no way to exchange keys that the server does")
+    assert_eq(why(offer_of(way, key: "ssh-rsa", cipher, compression: "none")), "the client does not take ssh-ed25519 keys")
+    assert_eq(why(offer_of(way, key: ED25519, cipher: "aes128-ctr", compression: "none")), "the client knows none of the server's ciphers")
+    assert_eq(why(offer_of(way, key: ED25519, cipher, compression: "zlib")), "the client wants compression, which is not there")
+}
+
+test "an offer that ends too soon" {
+    let whole = offer_of(way: "curve25519-sha256", key: ED25519, cipher: "aes128-gcm@openssh.com", compression: "none")
+    // The last 4 bytes are for later versions of the protocol.
+    for size in 1..whole.len() - 4 { assert(Choice.from(whole[0..size]) is Err(_), "{size} bytes") }
+}

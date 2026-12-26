@@ -135,11 +135,10 @@ use crate::ast::{Block, Constant, StmtKind, WHY_MISSING};
 use crate::check::{Checker, Kind, same_param};
 use crate::diag::{Diagnostic, Kind as DiagKind};
 use crate::front::{self, Refusal};
-use crate::interp::{Flow, Host, Interp, PrintFn, is_place};
+use crate::interp::{Flow, Host, Interp, PrintFn, stays};
 use crate::lexer::Pos;
 use crate::package::{Faked, Read, Source};
 use crate::parser::parse;
-use crate::prove::Which;
 use crate::types::{Scheme, Ty, Width};
 use crate::value::Value;
 use std::cell::RefCell;
@@ -176,6 +175,9 @@ pub struct Descriptor {
     /// The full name of each optional import, by its Squire name
     /// (`entropy`).
     pub optional: Vec<(String, String)>,
+    /// The Squire name of the clock's timer, if it is an import that is not
+    /// optional: time limits wait with it.
+    pub timer: Option<String>,
     /// In a package file, the interfaces it defines: those whose WIT is
     /// generated from it.
     pub contracts: Vec<String>,
@@ -537,7 +539,7 @@ pub fn type_name(wit: &str) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Header {
     /// No `world` or `use` lines: a program, its top-level code being
-    /// what it runs (`crate::compile::module`).
+    /// what it runs (`crate::compile`).
     Program,
     /// `world squire:console/app`: a component of that WIT world.
     World(String),
@@ -1009,6 +1011,13 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
         Ty::func(params, ret)
     }
 
+    /// Whether a call of the async import `func` is cancelled when the task
+    /// that waits for it stops: only the clock's timer is known to end at
+    /// once. The rest go on, for nobody.
+    pub fn can_cancel(&self, func: &Func) -> bool {
+        self.timer.is_some() && func.interface == self.timer
+    }
+
     /// The global name of the import `func` in the file: `wait_for`,
     /// `Counter.add`, or `Clock.now`, a function of an interface.
     pub fn import_name(&self, func: &Func) -> String {
@@ -1194,6 +1203,11 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
             }
             _ = writeln!(out, "{} {{ {call} }}", self.signature(func));
         }
+        // What the prelude waits with for its time limits.
+        if let Some(timer) = &self.timer {
+            let timer = type_name(timer);
+            _ = writeln!(out, "fn __wait(ns: Int) {{ await {timer}.wait_for(u64(ns)) }}");
+        }
         self.stream_code(&mut out);
         Ok(out)
     }
@@ -1307,7 +1321,7 @@ pub struct Module {
     /// Each export's function name, and which of its arguments are
     /// imported resources lent to it, which it drops (the borrow's
     /// handle) once it returns.
-    exports: Vec<(Rc<str>, Vec<bool>)>,
+    exports: Vec<Export>,
     /// The resources the world exports that the file handed out.
     pub tables: Tables,
 }
@@ -1538,7 +1552,7 @@ fn check_file(desc: &Descriptor) -> Result<Checked, String> {
 /// or every type error, in line order. An error about the world's exports
 /// is on line 1, where the file names the world.
 /// Then, once it has no other errors, every repeat of
-/// [`crate::dupes::LIMIT`] code lines or more.
+/// 5 code lines or more (`lang/parser/dupes.sq`).
 pub fn diagnostics(desc: &Descriptor) -> Vec<Diagnostic> {
     match checked_file(desc, true) {
         Ok(checked) => checked.diagnostics(),
@@ -1550,7 +1564,7 @@ pub fn diagnostics(desc: &Descriptor) -> Vec<Diagnostic> {
 /// is, with a package file's contracts written out) and checked; or its
 /// errors (and `todo()`s), as [`diagnostics`] gives them.
 ///
-/// A file with fakes is checked twice: as it builds, and if that has no
+/// A file with fakes, or with a file of tests, is checked twice: as it builds, and if that has no
 /// errors, as its tests run. `prove` is as for
 /// [`crate::diag::checked_program`].
 pub fn checked_file(desc: &Descriptor, prove: bool) -> Result<crate::diag::Checked, Vec<Diagnostic>> {
@@ -1576,34 +1590,37 @@ pub fn checked_file(desc: &Descriptor, prove: bool) -> Result<crate::diag::Check
     };
     let todos = || crate::diag::with_todos(Vec::new(), &checker);
     let mut found = match checked {
-        Ok((mut blocks, read)) => {
+        Ok((blocks, read)) => {
             let mistakes = match prove {
-                true => {
-                    let proofs =
-                        crate::compile::proofs(&checker, &blocks, &desc.called_by_glue(), Which::Contracts);
-                    crate::diag::mistakes(&proofs)
-                }
+                true => crate::prove::errors(&desc.source, &checker, &blocks, desc.called_by_glue()),
                 false => Vec::new(),
             };
-            let program = blocks.pop().expect("the file's own code");
-            let program = desc.source.own_code(program);
-            let mut todos = todos();
-            // Without its fakes and the tests that use them, the code is
-            // what a build takes. With them, it has to check too.
-            if read.faked.has_fakes && read.faked.fakes.is_empty() {
+            let mut called: Vec<String> = desc
+                .called_by_glue()
+                .iter()
+                .map(|name| name.to_string())
+                .collect();
+            called.extend(desc.types.iter().map(|ty| ty.name().into()));
+            let served = desc.exports.iter().filter_map(|f| f.interface.as_deref());
+            called.extend(served.map(type_name));
+            let mut checked = crate::diag::Checked {
+                todos: todos(),
+                called: Some(called),
+                with_tests: None,
+                mistakes,
+                checker,
+            };
+            // Without its fakes and its files of tests, the code is what a
+            // build takes. With them, it has to check too.
+            let left_out = read.faked.has_fakes || desc.source.leaves_out_tests();
+            if left_out && !desc.source.is_for_tests() {
                 let tests = Descriptor {
                     source: desc.source.for_tests(),
                     ..desc.clone()
                 };
-                todos = checked_file(&tests, false)?.todos;
+                checked.add_tests(checked_file(&tests, prove)?);
             }
-            return Ok(crate::diag::Checked {
-                source: read.text,
-                program,
-                todos,
-                mistakes,
-                checker,
-            });
+            return Ok(checked);
         }
         Err(Found::All(diagnostics)) => diagnostics,
         Err(Found::Unread(diagnostics)) => return Err(diagnostics),
@@ -1717,6 +1734,9 @@ fn check_exports(desc: &Descriptor, checker: &Checker) -> Result<(), Found> {
             Misfit::Suspends => format!(
                 "type error: {name} suspends, but the world exports it as a func, not an async func: only an async func can wait"
             ),
+            Misfit::Starts => format!(
+                "type error: {name} starts tasks, but the world exports it as a func, not an async func: tasks run only while an async func does"
+            ),
         }));
     }
     Ok(())
@@ -1737,6 +1757,8 @@ enum Misfit {
     Default { param: String, value: String },
     /// It can suspend, and the world's is no async func.
     Suspends,
+    /// It can start tasks, and the world's is no async func.
+    Starts,
 }
 
 /// How the file's global `name` is not the world's function `func`, if it
@@ -1787,7 +1809,11 @@ fn misfit(desc: &Descriptor, checker: &Checker, func: &Func, name: &str, is_stat
             }
         }
     }
-    (!func.is_async && global.scheme.suspends()).then_some(Misfit::Suspends)
+    match func.is_async {
+        true => None,
+        false if global.scheme.suspends() => Some(Misfit::Suspends),
+        false => global.starts.then_some(Misfit::Starts),
+    }
 }
 
 /// Why `fakes` do not stand in for interfaces of `desc`'s world, before
@@ -1881,6 +1907,7 @@ fn fake_misfits(desc: &Descriptor, checker: &Checker, fakes: &[Faked]) -> Vec<(P
                     unreachable!("the checker made them alike")
                 }
                 Misfit::Suspends => cannot_wait(name),
+                Misfit::Starts => format!("{name} starts tasks, but the interface has it as a func, not an async func: tasks run only while an async func does"),
             },
         ));
     }
@@ -1895,12 +1922,16 @@ fn cannot_wait(name: &str) -> String {
 }
 
 /// Which of the functions of these global names (`Todos.add`) can
-/// suspend, once `desc`'s file is checked (its exports are not). `desc`
+/// suspend or start tasks, once `desc`'s file is checked (its exports are not). `desc`
 /// has it as [`Known`] then.
 pub fn suspends(desc: &Descriptor, names: &[String]) -> Result<Vec<bool>, String> {
     let checked = check_file(desc)?;
     let globals = checked.checker.globals();
-    let suspending = |name: &String| globals.get(name.as_str()).is_some_and(|g| g.scheme.suspends());
+    let suspending = |name: &String| {
+        globals
+            .get(name.as_str())
+            .is_some_and(|g| g.scheme.suspends() || g.starts)
+    };
     let found = names.iter().map(suspending).collect();
     desc.known.0.replace(Some((desc.source.clone(), checked)));
     Ok(found)
@@ -1977,11 +2008,21 @@ impl Module {
         let exports = desc
             .exports
             .iter()
-            .map(|f| (Rc::from(desc.export_name(f).as_str()), lent_imported(desc, f)))
+            .map(|f| {
+                let name: Rc<str> = desc.export_name(f).into();
+                let global = &checked.checker.globals()[&name];
+                let can_start = global.scheme.suspends() || global.starts || desc.passes_stream(f);
+                Export {
+                    name,
+                    lent: lent_imported(desc, f),
+                    can_start,
+                }
+            })
             .collect();
         let mut interp = Interp::default();
         interp.max_steps = u64::MAX;
         interp.set_constants(built);
+        interp.in_module.set(true);
         Ok(Module {
             interp,
             programs,
@@ -2001,7 +2042,7 @@ impl Module {
             for stmt in &program.stmts {
                 let value = self.interp.run_top(stmt).map_err(|e| e.report(true))?;
                 // A resource made and not kept ends here, as in the REPL.
-                let made = matches!(&stmt.kind, StmtKind::Expr(expr) if !is_place(expr));
+                let made = matches!(&stmt.kind, StmtKind::Expr(expr) if !stays(expr));
                 self.interp.finish_value(made.then_some(value))?;
             }
             // Globals given new values drop what they held.
@@ -2024,7 +2065,11 @@ impl Module {
         let mut temps: Vec<Vec<Value>> = Vec::new();
         let mut fns = Vec::new();
         for (index, args) in calls {
-            let (name, lent) = self.exports.get(index).ok_or("no such export")?.clone();
+            let Export {
+                name,
+                lent,
+                can_start,
+            } = self.exports.get(index).ok_or("no such export")?.clone();
             let f = self
                 .interp
                 .globals
@@ -2040,7 +2085,7 @@ impl Module {
                     .collect(),
             );
             names.push(name);
-            fns.push((f, args));
+            fns.push((f, args, can_start));
         }
         self.interp.start();
         let mut values = vec![Value::Nil; fns.len()];
@@ -2073,6 +2118,16 @@ impl Module {
         }
         self.interp.finish().map_err(|e| format!("{name}.drop: {e}"))
     }
+}
+
+/// A function that the world exports, as the file defines it.
+#[derive(Clone)]
+struct Export {
+    name: Rc<str>,
+    /// Which parameters are imported resources lent to it.
+    lent: Vec<bool>,
+    /// Whether a call can start tasks: only one that can wait.
+    can_start: bool,
 }
 
 /// Which parameters of `func` are imported resources lent to it.

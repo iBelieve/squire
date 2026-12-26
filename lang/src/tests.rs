@@ -36,8 +36,8 @@ fn has_a_code(line: &str) {
     };
     let code = crate::diag::classify(crate::diag::Kind::Type, message);
     assert!(
-        !std::ptr::eq(code, &crate::diag::OTHER),
-        "no code for this error: add one in diag.rs: {message}"
+        code != "type",
+        "no code for this error: add one in lang/parser/codes.sq: {message}"
     );
 }
 
@@ -316,7 +316,7 @@ fn a_field_s_default_is_a_constant_of_its_type() {
     ] {
         let found = one(input);
         assert!(found.contains(error), "{input}: {found}");
-        let code = crate::diag::classify(crate::diag::Kind::Type, &found).name;
+        let code = crate::diag::classify(crate::diag::Kind::Type, &found);
         assert_eq!(code, "default-value", "{found}");
     }
     assert_eq!(
@@ -439,7 +439,7 @@ fn calls_name_their_arguments() {
     ] {
         let found = eval(&[copy, call]).pop().unwrap();
         assert!(found.contains(error), "{call}: {found}");
-        let code = crate::diag::classify(crate::diag::Kind::Type, &found).name;
+        let code = crate::diag::classify(crate::diag::Kind::Type, &found);
         let want = match error {
             e if e.starts_with("the default of") => "default-value",
             e if e.contains("should be") => "type-mismatch",
@@ -603,7 +603,7 @@ fn run_time_errors_say_where() {
 fn runaway_programs_are_stopped() {
     assert_eq!(
         one("while true {}"),
-        "error: stopped after 10000000 steps: is there an endless loop?"
+        "error: stopped after 20000000 steps: is there an endless loop?"
     );
     assert_eq!(
         eval(&["var s = \"x\"; while true { s = s + s }"]),
@@ -817,7 +817,7 @@ fn big_copies_count_as_many_steps() {
     let lines = eval(&["let xs = list(0..1000000)", "while true { let _ = xs + [] }"]);
     assert_eq!(
         lines,
-        ["error: stopped after 10000000 steps: is there an endless loop?"]
+        ["error: stopped after 20000000 steps: is there an endless loop?"]
     );
     // So does the copy a change makes of a list with two names.
     let lines = eval(&[
@@ -828,7 +828,7 @@ fn big_copies_count_as_many_steps() {
     ]);
     assert_eq!(
         lines[lines.len() - 1],
-        "error: stopped after 10000000 steps: is there an endless loop?"
+        "error: stopped after 20000000 steps: is there an endless loop?"
     );
     // Constant-time built-ins stay cheap on long lists: map pushes 100000
     // times without paying for the list's length each time.
@@ -841,7 +841,7 @@ fn big_copies_count_as_many_steps() {
     ]);
     assert_eq!(
         lines,
-        ["error: stopped after 10000000 steps: is there an endless loop?"]
+        ["error: stopped after 20000000 steps: is there an endless loop?"]
     );
 }
 
@@ -1611,7 +1611,7 @@ fn methods_belong_to_their_type() {
     );
     assert_eq!(
         one("fn Nope.x(self) {}"),
-        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, U8x16, Mask16, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
+        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, U8x16, Mask16, Range, List<T>, Secret<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
     );
 }
 
@@ -2373,7 +2373,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Eq, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.map, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, List.contains, List.first, List.get, List.iter, List.last, List.repeat, List.rev, List.reverse, List.sort_by, Map, Map.at, Map.clear, Map.code, Map.contains_key, Map.copy, Map.each_of, Map.entries, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.search, Map.values, Option, Option.and_then, Option.expect, Option.map, Option.ok_or, Option.unwrap_or, Range.iter, Range.rev, Result, Result.and_then, Result.expect, Result.map, Result.map_err, Result.ok, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.parse_int, Str.replace, Str.starts_with, Str.trim, Str.trim_end, Str.trim_start, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq"
+            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Char.to_digit, Eq, FirstDone, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.first, Iter.flatten, Iter.map, Iter.position, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, Iter.zip_bytes, List.contains, List.first, List.get, List.iter, List.last, List.repeat, List.rev, List.reverse, List.sort_by, Lock, Lock.hold, Lock.new, Map, Map.at, Map.clear, Map.code, Map.contains_key, Map.copy, Map.each_of, Map.entries, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.search, Map.values, Option, Option.and_then, Option.expect, Option.map, Option.ok_or, Option.unwrap_or, PipeReader, PipeReader.drop, PipeReader.items, PipeState, Range.iter, Range.rev, Range.step_by, Result, Result.and_then, Result.expect, Result.map, Result.map_err, Result.ok, Sender, Sender.drop, Sender.end, Sender.send, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.around_byte, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.pad_end, Str.pad_start, Str.parse_int, Str.repeat, Str.replace, Str.rsplit_once, Str.split_once, Str.starts_with, Str.strip_prefix, Str.strip_suffix, Str.to_ascii_lowercase, Str.to_ascii_uppercase, Str.trim, Str.trim_end, Str.trim_start, Str.with_other_case, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, Task, Task.done, Task.drop, Task.is_done, Task.result, Task.stop, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq, finish, first_of, pipe, until, within",
         ]
     );
 }
@@ -2599,7 +2599,7 @@ fn class_errors() {
     // A static function is for a type that exists.
     assert_eq!(
         one("fn Nope.make() -> Int { 1 }"),
-        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, U8x16, Mask16, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
+        "type error: unknown type Nope (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, U8x16, Mask16, Range, List<T>, Secret<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)"
     );
     // A static function does not hide a built-in method of its name.
     assert_eq!(
@@ -2711,7 +2711,7 @@ fn is_asks_whether_a_value_fits() {
         ),
         (
             "fn f(c: Color) -> Bool { c is .Blue(n) }",
-            "syntax error: is only asks whether a value fits, so it cannot name n: write _ for a part that can be anything, == to compare with a value, or if let to use the parts",
+            "syntax error: is only asks whether a value fits, so it cannot name n: write _ for a part that can be anything, == to compare with a value, or let pattern = value as the condition to use the parts",
         ),
         (
             "fn f(a: Int, b: Int) -> Bool { a is b }",
@@ -3865,8 +3865,7 @@ fn a_moved_resource_cannot_be_used() {
         [again]
     );
     // One resource cannot be given away and lent in the same call.
-    let twice =
-        "type error: f is given away to h and passed to it again: a resource is in one place at a time";
+    let twice = "type error: f is lent to this call, so it cannot be moved in it";
     assert_eq!(
         eval(&[
             FILE,
@@ -4251,6 +4250,139 @@ fn take_and_replace_change_a_place() {
 }
 
 #[test]
+fn take_and_replace_change_an_item() {
+    const FILES: &str =
+        "fn files() -> List<Option<File>> { [Some(File { name: \"x\" }), Some(File { name: \"y\" })] }";
+    let check = |input: &str| {
+        with_file(&[
+            FILES,
+            "fn eat(own xs: List<Option<File>>) -> Int { xs.len() }",
+            input,
+        ])
+    };
+    // Who takes one owns it, and the list goes on with a None.
+    assert_eq!(
+        check(
+            "{ var xs = files(); let f = take(xs[0]); print(xs[0] is None, xs.len()); drop(f); print(\"dropped\"); 1 }"
+        ),
+        ["true 2", "closing x", "dropped", "closing y", "1 : Int"]
+    );
+    assert_eq!(
+        check("{ var xs = files(); let f = replace(xs[1], Some(File { name: \"z\" })); 1 }"),
+        ["closing y", "closing x", "closing z", "1 : Int"]
+    );
+    // An index that is not there takes nothing.
+    // Nor does one in a list that ended while the new value was worked out.
+    assert_eq!(
+        check("{ var xs = files(); let f = replace(xs[0], { drop(take(xs)); None }); 1 }"),
+        [
+            "closing x",
+            "closing y",
+            "error: index 0 is out of range (the length is 0)"
+        ]
+    );
+    assert_eq!(
+        check("{ var xs = files(); let f = take(xs[2]); 1 }"),
+        ["error: index 2 is out of range (the length is 2)"]
+    );
+    assert_eq!(
+        check("{ var xs = [File { name: \"x\" }]; let f = take(xs[0]) }"),
+        [
+            "type error: take leaves None or an empty list, so it works on an Option, a list, Bytes, a Map or a Set, not on a File: replace(x, new) works on anything"
+        ]
+    );
+    for (input, error) in [
+        (
+            "{ let xs = files(); let f = take(xs[0]) }",
+            "xs is not a var, so the list in it cannot change: ",
+        ),
+        (
+            "fn f(xs: List<Option<File>>) { let f = take(xs[0]) }",
+            "xs is not a var, so the list in it cannot change: ",
+        ),
+        (
+            "{ var xs = files(); for x in xs { let f = take(xs[0]) } }",
+            "xs[_] is lent to this loop, so it cannot be changed in it",
+        ),
+        (
+            "{ var xs = files(); match xs[0] { Some(f) => { let g = take(xs[1]) }, None => {} } }",
+            "xs[_] is lent to this match's arm, so it cannot be changed in it",
+        ),
+        (
+            "{ let f = take(files()[0]) }",
+            "the resources in this list would end with it: put the list in a variable first",
+        ),
+        // Neither the index nor the new value can move the list away.
+        (
+            "{ var xs = files(); let f = take(xs[eat(xs)]) }",
+            "xs was moved on line 1, so it cannot be used after that",
+        ),
+        (
+            "{ var xs = files(); let f = replace(xs[0], { let _ = eat(xs); None }) }",
+            "xs was moved on line 1, so it cannot be used after that",
+        ),
+        (
+            "{ var m = Map(); m.insert(1, Some(2)); let x = take(m[1]) }",
+            "take changes no value of a Map: m.remove(key) takes one out, and m[key] = new puts one in",
+        ),
+        (
+            "{ let x = take(\"abc\"[0]) }",
+            "strings cannot change: build a new one",
+        ),
+        (
+            "{ let x = take(1 + 1) }",
+            "take changes a variable, a field or an item of a list, like take(x.file) or take(xs[i])",
+        ),
+    ] {
+        let given = check(input);
+        assert!(
+            given[0].starts_with(&format!("type error: {error}")),
+            "{input}: {given:?}"
+        );
+    }
+    // What a call is lent stays while its other arguments are worked out.
+    const LEND: &str = "fn see(a: Option<File>, own b: Option<File>) -> Bool { a is None }";
+    const HOLDER: &str = "resource Holder { var file: Option<File>, var n: Int }\nfn Holder.end(self) -> Int { drop(take(self.file)); 1 }\nresource Two { var h: Holder }\nfn Two.end(self) -> Int { drop(replace(self.h, Holder { file: None, n: 0 })); 1 }";
+    for (input, error) in [
+        (
+            "{ var xs = files(); let _ = see(a: xs[0], b: take(xs[0])) }",
+            "xs[_] is lent to this call, so it cannot be changed in it",
+        ),
+        (
+            "{ let h = Holder { file: None, n: 1 }; let _ = see(a: h.file, b: { let _ = h.end(); None }) }",
+            "h.file is lent to this call, so h cannot be passed to Holder.end in it",
+        ),
+        (
+            "{ var h = Holder { file: None, n: 1 }; let _ = replace(h.n, { drop(replace(h, Holder { file: None, n: 2 })); 3 }) }",
+            "a field of h is being given a value, so h cannot be changed in it: name the value first (let x = ...)",
+        ),
+        (
+            "{ let t = Two { h: Holder { file: None, n: 1 } }; t.h.n = t.end() }",
+            "a field of t.h is being given a value, so t cannot be passed to Two.end in it: name the value first (let x = ...)",
+        ),
+    ] {
+        assert_eq!(
+            with_file(&[FILES, LEND, HOLDER, input]),
+            [format!("type error: {error}")]
+        );
+    }
+    // That a call has another item, or the same one before it is taken, is fine.
+    assert_eq!(
+        with_file(&[
+            FILES,
+            LEND,
+            HOLDER,
+            "{ var xs = files(); let h = Holder { file: None, n: 1 }; h.n = h.end() + h.n; let gone = take(xs[0]); see(a: xs[0], b: gone) }"
+        ]),
+        ["closing x", "closing y", "true : Bool"]
+    );
+    assert_eq!(
+        eval(&[FILE, FILES, "var g = files()", "take(g[0])"]),
+        ["type error: g is a global, which the session keeps: define it again to change what it holds"]
+    );
+}
+
+#[test]
 fn lists_and_records_hold_resources() {
     const FILES: &str = "fn files() -> List<File> { [File { name: \"x\" }, File { name: \"y\" }] }";
     let check = |input: &str| with_file(&[FILES, input]);
@@ -4274,7 +4406,9 @@ fn lists_and_records_hold_resources() {
     // Items stay in their list: lend them.
     assert_eq!(
         check("{ let xs = files(); let y = xs[0] }"),
-        ["type error: a resource cannot be moved out of a list"]
+        [
+            "type error: a resource cannot be moved out of a list, which would miss one: put another there, with replace(xs[i], new), or None if they are Options, with take(xs[i])"
+        ]
     );
     assert_eq!(
         check("files()[0].name"),
@@ -4811,7 +4945,7 @@ fn patterns_look_into_records_and_cases() {
         ),
         (
             "match Map.new() { Map { .. } => 1 }",
-            "a pattern looks into records and cases, and Map is a class: name it, and use its methods, like x.len()",
+            "a pattern looks into records and cases, and Map is a class: name it, and use its methods",
         ),
         (
             "match 1 { Point { .. } => 1, _ => 2 }",
@@ -5080,7 +5214,7 @@ fn tuples_holding_resources_are_moved() {
     );
     assert_eq!(
         check("fn f(t: (File, Int)) -> File { let (g, n) = t; g }"),
-        ["type error: g is lent to this function, which cannot keep it or give it away: take it with own g"]
+        ["type error: g is lent from t, so it cannot be kept or given away"]
     );
     // A global's resources stay in it.
     assert_eq!(
@@ -6302,11 +6436,11 @@ fn maps_and_sets_are_values_like_lists() {
     // How they are kept is their own business.
     assert_eq!(
         one("{ var m = Map(); m[1] = 1; m.table.len() }"),
-        "type error: Map's fields are its own: use its methods, like x.len()"
+        "type error: Map's fields are its own: use its methods"
     );
     assert_eq!(
         one("Set { map: Map() }.len()"),
-        "type error: Set's fields are its own: make one with Set() or Set.from(...)"
+        "type error: Set's fields are its own: make one with Set(...), or call what gives one"
     );
     assert_eq!(
         one("record Map { x: Int }"),
@@ -6607,7 +6741,7 @@ fn nothing_else_changes_how_a_map_works() {
     );
     assert_eq!(
         one("fn Map<K, V>.lose(self) -> Nil { self.count = 0 }"),
-        "type error: Map's fields are its own: use its methods, like x.len()"
+        "type error: Map's fields are its own: use its methods"
     );
     // New methods can be added, out of the others.
     assert_eq!(
@@ -7336,4 +7470,147 @@ fn comptime_functions_at_the_prompt() {
             .unwrap(),
         "1 : Int"
     );
+}
+
+/// An input that fails gives back the Locks it had, and its place among those
+/// that wait for one.
+#[test]
+fn a_failed_input_has_no_lock() {
+    let inputs = [
+        "let a = Lock.new(1)",
+        "await at_once([fn() { await a.hold(fn(n) { await yield_now(); assert(n == 2, \"no\") }) }, fn() { await a.hold(fn(_n) { nil }) }])",
+        "await a.hold(fn(n) { n })",
+    ];
+    let failed = eval(&inputs[..2]);
+    assert!(failed[0].contains("assert: no"), "{failed:?}");
+    assert_eq!(eval(&inputs), ["1 : Int"]);
+}
+
+/// At the prompt, a comptime parameter takes a const's value as it is now, and a const
+/// that a copy was made for keeps its value.
+#[test]
+fn comptime_values_at_the_prompt() {
+    let f = "fn f(comptime n: Int) -> Int { n }";
+    assert_eq!(
+        eval(&[f, "const N = 3", "var N = 10", "f(n: N)"]).last().unwrap(),
+        "type error: n is comptime, so each call of f gives it a value known as the program is built: a literal, a const, or a sum of those"
+    );
+    assert_eq!(eval(&[f, "const N = 3", "const N = 4", "f(n: N)"]), ["4 : Int"]);
+    // A failed input leaves the const as it was.
+    assert_eq!(
+        eval(&[f, "const N = 3", "var N = 10; let bad: Int = \"a\"", "f(n: N)"]),
+        ["3 : Int"]
+    );
+    assert_eq!(
+        eval(&[f, "const N = 3", "fn g() -> Int { f(n: N) }", "const N = 5"])
+            .last()
+            .unwrap(),
+        "type error: N would have another value, but g uses it: redefine it too, in the same input"
+    );
+    assert_eq!(
+        eval(&[
+            f,
+            "const N = 3",
+            "fn g() -> Int { f(n: N) }",
+            "const N = 5; fn g() -> Int { f(n: N) }",
+            "g() + N"
+        ]),
+        ["10 : Int"]
+    );
+}
+
+/// A const that a copy has the value of cannot change without its users, however it is
+/// worked out; a const that only a plain parameter is given can.
+#[test]
+fn consts_in_copies_at_the_prompt() {
+    let f = "fn f(comptime n: Int) -> Int { n }";
+    assert_eq!(
+        eval(&[
+            f,
+            "const N = 1 << 2",
+            "fn g() -> Int { f(n: N) }",
+            "const N = 1 << 3"
+        ])
+        .last()
+        .unwrap(),
+        "type error: N would have another value, but g uses it: redefine it too, in the same input"
+    );
+    let h = "fn h(comptime k: Int, m: Int) -> Int { k + m }";
+    assert_eq!(
+        eval(&[
+            h,
+            "const N = 3",
+            "fn g() -> Int { h(k: 1, m: N) }",
+            "const N = 5",
+            "g()"
+        ]),
+        ["6 : Int"]
+    );
+}
+
+/// A function that calls itself with new types has a limit on its copies too.
+#[test]
+fn copies_for_new_types_end() {
+    let source = "fn f<comptime T>(x: T) -> Int { f(x: (x, 1)) + f(x: (1, x)) + f(x: (x, true)) }\nf(1)";
+    let found = eval(&[source]);
+    assert!(
+        found.last().unwrap().contains("would have more than 512 copies"),
+        "{found:?}"
+    );
+}
+
+/// A function with a comptime type parameter has a copy for each type, however many there are.
+#[test]
+fn copies_for_many_types() {
+    let mut source = String::from("fn name_of<comptime T>(_x: T) -> Str { T.name }\nvar all = \"\"\n");
+    for i in 0..70 {
+        source.push_str(&format!(
+            "record R{i} {{ x: Int }}\nall = all + name_of(R{i} {{ x: 1 }})\n"
+        ));
+    }
+    source.push_str("all.byte_len()");
+    assert_eq!(eval(&[&source]).last().unwrap(), "200 : Int");
+}
+
+/// Work that an input starts goes on in it until it waits, and in the later
+/// ones; an input that fails stops all of it.
+#[test]
+fn started_work_goes_on_from_input_to_input() {
+    let work = "var steps = 0\nfn work() -> Int { while steps < 3 { steps += 1; print(\"step {steps}\"); await until(fn() { is_on }); is_on = false }; steps }";
+    let mut session = Session::default();
+    let mut said = |input: &str| match session.eval(input) {
+        Outcome::Done(lines) => lines,
+        Outcome::Incomplete => panic!("{input:?} is incomplete"),
+    };
+    said("var is_on = false");
+    said(work);
+    assert_eq!(said("let task = start work()"), ["task : Task<Int>", "step 1"]);
+    assert_eq!(said("is_on = true"), ["step 2"]);
+    assert_eq!(said("task.is_done()"), ["false : Bool"]);
+    assert_eq!(said("is_on = true"), ["step 3"]);
+    assert_eq!(said("is_on = true"), [""; 0]);
+    assert_eq!(said("task.is_done()"), ["true : Bool"]);
+    // A new value for the global ends what the old one did, at once.
+    said("resource Noisy { name: Str }\nfn Noisy.drop(self) { print(\"{self.name} is out\") }");
+    said(
+        "fn hold(own it: Noisy) { while it.name != \"\" { await yield_now(); await until(fn() { false }) } }",
+    );
+    said("let held = start hold(Noisy { name: \"x\" })");
+    assert_eq!(
+        said("let held = start hold(Noisy { name: \"y\" })"),
+        ["held : Task<Nil>", "x is out"]
+    );
+    // One that fails takes the input that started it along, and all that goes on.
+    said("fn fails() -> Int { await yield_now(); [1][2] }");
+    said("is_on = false\nsteps = 0\nlet other = start work()");
+    let failed = said("let bad = start fails()");
+    assert!(
+        failed.last().unwrap().contains("index 2 is out of range"),
+        "{failed:?}"
+    );
+    assert_eq!(said("bad"), ["type error: bad is not defined"]);
+    assert_eq!(said("is_on = true"), [""; 0]);
+    assert_eq!(said("steps"), ["1 : Int"]);
+    said("let held = start hold(Noisy { name: \"z\" })");
+    assert_eq!(said(":reset"), ["z is out", "forgot your definitions"]);
 }

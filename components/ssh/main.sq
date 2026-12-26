@@ -1,0 +1,202 @@
+// The SSH server: a shell for whoever has one of the keys it was given.
+//
+// It uses the network stack's incoming connections and the shell
+// (`system/shell`), and serves port 22. Its `run` gets the keys: its own, and
+// those that may log in (keys.sq). Init reads them from the boot image, where
+// tools/build-image.sh puts them, and does not start the server if there are none.
+//
+// A login can do all that the shell can. There are no passwords, only ed25519
+// keys, and any user name will do: Squire has no users. Each session of a
+// connection gets a shell of its own: on a terminal (`ssh squire`), for one command
+// (`ssh squire ls`), or for the lines of a script (`ssh squire < script`). A session
+// can also copy files, as `scp` and `sftp` do: components/sftp answers those.
+// Nothing else SSH can do is there, such as port forwarding.
+//
+// The protocol is in session.sq and what that uses, which neither waits nor knows
+// the network. Here are the tasks around it, for each connection: one receives, one
+// sends, and one runs each shell (shells.sq). They share a `Session`.
+use squire:random/Entropy
+use squire:clock/{Clock, Timer}
+use squire:net/Listen
+use @/crypto/Crypto
+use @/keys/{Config, fingerprint}
+use @/places/Places
+use @/session/Session
+use @/shells/serve
+
+const PORT = u16(22)
+const SECOND = 1_000_000_000
+
+/// The most connections at a time: others wait in the network stack.
+const MAX_CONNECTIONS = 8
+
+/// How long a client may take to log in.
+const LOGIN_TIME = 60 * SECOND
+
+/// How long a client may take to read the last of what it is sent, once its
+/// session is over.
+const LAST_TIME = 5 * SECOND
+
+/// How long to wait before listening again after a failure.
+const RETRY_TIME = u64(SECOND)
+
+/// The most bytes to take from the network at a time.
+const MAX_RECEIVE = u32(16 * 1024)
+
+/// The connections. Two tasks use each at once.
+let connections: Places<Accepted> = Places.new()
+
+/// The task of the connection in each place. It goes on if the port does not.
+let clients: Places<Task<Nil>> = Places.new()
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    let config = Config.parse(args.get(1).ok_or("it needs its keys")?)?
+    for line in config.skipped { print("skipped a key: {line}") }
+    let count = config.users.len()
+    if count == 0 { return Err("no key may log in") }
+    let plural = if count == 1 { "" } else { "s" }
+    print("serving port {PORT} for {count} key{plural}: the host key is {fingerprint(config.host_public)}")
+    await listen(config)
+}
+
+/// Take connections, forever.
+fn listen(config: Config) -> Result<Nil, Str> {
+    var has_failed = false
+    while true {
+        // The network stack restarts if it traps, and the port is gone then.
+        let why = match Listen.tcp_listen(PORT) {
+            Ok(port) => {
+                has_failed = false
+                await take_connections(port, config)
+            }
+            Err(e) => e,
+        }
+        if !has_failed { print("cannot take connections, trying again: {why}") }
+        has_failed = true
+        await Timer.wait_for(RETRY_TIME)
+    }
+}
+
+/// Take connections from `port` until that fails: why.
+fn take_connections(port: Listener, config: Config) -> Str {
+    while true {
+        await until(fn() { connections.free() < MAX_CONNECTIONS })
+        match await port.accept() {
+            Ok(Some(connection)) => {
+                let place = connections.add(connection)
+                clients.put(place, start serve_client(place, config))
+            }
+            Ok(None) => {}
+            Err(why) => return why,
+        }
+    }
+}
+
+fn now() -> Int { int(Clock.now()) }
+
+/// So many random bytes. If their driver traps, it restarts.
+fn random(count: Int) -> Result<Bytes, Str> {
+    let found = match Entropy.read(u32(count)) { Ok(found) => found, Err(_) => Entropy.read(u32(count))? }
+    if found.len() == count { Ok(found) } else { Err("there are no random bytes") }
+}
+
+/// Serve the client in `place`, until either side is done.
+fn serve_client(place: Int, config: Config) {
+    let peer = match connections.at(place) {
+        Some(connection) => connection.peer().ok().unwrap_or("a client"),
+        None => return nil,
+    }
+    await serve_session(place, peer, Session(config, Crypto(random)))
+}
+
+/// Serve `peer`, the client in `place`, which `session` is with.
+fn serve_session(place: Int, peer: Str, session: Session) {
+    let login_by = now() + LOGIN_TIME
+    let results = await at_once([
+        fn() { await receive(place, session, peer, login_by) },
+        fn() { await send(place, session, login_by) },
+    ])
+    connections.clear(place)
+    let why = match results.iter().find(fn(result) { result is Err(_) }) { Some(Err(why)) => ": {why}", _ => "" }
+    match session.user {
+        Some(user) => print("{user} left {peer}{why}"),
+        None => print("{peer} did not log in{why}"),
+    }
+}
+
+/// End a session if its client did not log in by the time `login_by`.
+fn check_login(session: Session, login_by: Int) -> Result<Nil, Str> {
+    if session.is_over || session.user is Some(_) || now() <= login_by { return Ok(nil) }
+    session.end()
+    Err("it took too long")
+}
+
+/// Pass what comes from the client to its session, and start what that asks for.
+fn receive(place: Int, session: Session, peer: Str, login_by: Int) -> Result<Nil, Str> {
+    let Some(connection) = connections.at(place) else { return Ok(nil) }
+    var is_in = false
+    var tasks: List<Task<Nil>> = []
+    var result = Ok(nil)
+    while !session.is_over {
+        await until(fn() { !session.is_full() })
+        // This waits a second at most.
+        match await connection.receive(MAX_RECEIVE) {
+            Ok(Some(part)) => { result = session.take_in(part) }
+            Ok(None) => session.end(),
+            Err(why) => {
+                result = Err(why)
+                session.end()
+            }
+        }
+        for (channel, request) in session.channels.take_requests() {
+            tasks.push(start serve(session, channel, request))
+        }
+        while tasks.len() > 0 && tasks[0].is_done() { let _ = tasks.pop_first() }
+        match session.user {
+            Some(user) if !is_in => {
+                is_in = true
+                print("{user} logged in from {peer}")
+            }
+            _ => {}
+        }
+        if let Err(why) = check_login(session, login_by) { result = Err(why) }
+    }
+    // Each sees that the session is over, and stops what it runs.
+    while tasks.len() > 0 { await tasks.pop().result() }
+    result
+}
+
+/// Send what the session has for the client, until it is over and everything was
+/// sent, or the client does not take it.
+fn send(place: Int, session: Session, login_by: Int) -> Result<Nil, Str> {
+    let Some(connection) = connections.at(place) else { return Ok(nil) }
+    var last: Option<Int> = None
+    while true {
+        await until(fn() { session.is_over || session.has_outgoing() })
+        let part = session.take_outgoing()
+        if part.len() == 0 && session.is_over { break }
+        var at = 0
+        while at < part.len() {
+            if session.is_over {
+                let by = last.unwrap_or(now() + LAST_TIME)
+                last = Some(by)
+                if now() > by { return Ok(nil) }
+            }
+            let sent = connection.send(part[at..part.len()])
+            if let Err(why) = sent {
+                session.end()
+                return Err(why)
+            }
+            at += int(sent?)
+            if at < part.len() and let Err(why) = await connection.has_room() {
+                session.end()
+                return Err(why)
+            }
+            // It may take nothing, while the other side waits for that.
+            check_login(session, login_by)?
+        }
+    }
+    // The client is gone already, or need not be told why.
+    let _ = connection.close()
+    Ok(nil)
+}

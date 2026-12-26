@@ -137,6 +137,7 @@ enum Made {
     Range(i64, i64),
     List(Vec<Made>),
     Tuple(Vec<Made>),
+    Secret(Box<Made>),
     /// A record, or a class's object, by its fields.
     Fields {
         name: Rc<str>,
@@ -304,7 +305,7 @@ impl Kinds<'_> {
     /// in: one that holds itself can be if another of its cases does not.
     fn can_make(&self, ty: &Ty, inside: &mut Vec<Rc<str>>) -> bool {
         let (name, args) = match ty {
-            Ty::Iter(..) | Ty::Writer | Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) => return false,
+            Ty::Iter(..) | Ty::Writer | Ty::Started | Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) => return false,
             Ty::List(item) => return self.can_make(item, inside),
             Ty::Tuple(parts) => return parts.iter().all(|ty| self.can_make(ty, inside)),
             Ty::Named(name, args) => (name, args),
@@ -434,6 +435,7 @@ impl Made {
             Made::Range(start, end) => Value::Range(*start, *end),
             Made::List(items) => Value::list(all(items)?),
             Made::Tuple(parts) => Value::tuple(all(parts)?),
+            Made::Secret(of) => Value::secret(of.value(runner)?),
             Made::Fields { name, class, fields } => {
                 let fields = named(fields)?.into();
                 match class {
@@ -501,7 +503,7 @@ impl Made {
             Made::Fields { fields, .. } | Made::New(_, fields) | Made::CaseFields(_, _, fields) => {
                 fields.iter().map(|(_, m)| m).collect()
             }
-            Made::Refined(_, base) => vec![base],
+            Made::Refined(_, base) | Made::Secret(base) => vec![base],
             _ => Vec::new(),
         }
     }
@@ -512,7 +514,7 @@ impl Made {
             Made::Fields { fields, .. } | Made::New(_, fields) | Made::CaseFields(_, _, fields) => {
                 &mut fields[i].1
             }
-            Made::Refined(_, base) => base,
+            Made::Refined(_, base) | Made::Secret(base) => base,
             _ => unreachable!("it has parts"),
         }
     }
@@ -652,6 +654,7 @@ impl Made {
             Made::Range(start, end) => format!("{start}..{end}"),
             Made::List(items) => format!("[{}]", all(items)),
             Made::Tuple(parts) => format!("({})", all(parts)),
+            Made::Secret(of) => format!("secret({})", of.receiver(checker)),
             Made::Fields { name, fields, .. } => match fields.is_empty() {
                 true => format!("{} {{}}", own_name(name)),
                 false => format!("{} {{ {} }}", own_name(name), named(fields)),
@@ -875,6 +878,7 @@ impl<'a> Maker<'a> {
                 let items = (0..len).map(|_| self.make(item, depth + 1));
                 Made::List(items.collect::<Option<_>>()?)
             }
+            Ty::Secret(of) => Made::Secret(self.make(of, depth)?.into()),
             Ty::Tuple(parts) => {
                 let parts = parts.iter().map(|ty| self.make(ty, depth + 1));
                 Made::Tuple(parts.collect::<Option<_>>()?)

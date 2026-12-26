@@ -12,8 +12,8 @@
 // each time until Squire's partition was found: a disk without one is not
 // a reason to stop.
 use every squire:block/BlockDevice as Driver
-use disk/{Disk, NO_TABLE, Part, SECTOR}
-use @/part/{example, other_partitions, squire_part}
+use disk/{Disk, Part}
+use @/part/{other_partitions, squire_part}
 
 let drivers = Driver.providers()
 
@@ -134,113 +134,4 @@ provide squire:block/Partitions {
     }
 
     fn flush(disk: U32) -> Result<Nil, Str> { Whole { disk: int(disk) }.flush() }
-}
-
-/// Three disks of 1000 sectors: one without a table, one with Squire's
-/// partition from sector 200 to 299 after another, and one that fails if
-/// `broken` says so.
-fake Driver {
-    var stored = [bytes(1000 * SECTOR), example(1) + bytes(997 * SECTOR), bytes(1000 * SECTOR)]
-    var flushes = [0, 0, 0]
-    var broken = 0
-
-    resource Driver { index: Int }
-
-    fn Driver.providers() -> List<Driver> { [Driver { index: 0 }, Driver { index: 1 }, Driver { index: 2 }] }
-
-    fn breaks(disk: Int) { broken = disk }
-
-    fn at(disk: Int, sector: Int, count: Int) -> Bytes { stored[disk - 1][sector * SECTOR..(sector + count) * SECTOR] }
-
-    fn swap(disk: Int, own data: Bytes) { stored[disk - 1] = data }
-
-    fn Driver.sectors(self) -> Result<U64, Str> { Ok(u64(stored[self.index].len() / SECTOR)) }
-
-    fn Driver.read_only(self) -> Result<Bool, Str> { Ok(self.index == 2) }
-
-    fn Driver.read(self, sector: U64, count: U32) -> Result<Bytes, Str> {
-        if broken == self.index + 1 { Err("it is broken") } else { Ok(Driver.at(disk: self.index + 1, sector: int(sector), count: int(count))) }
-    }
-
-    fn Driver.write(self, sector: U64, data: Bytes) -> Result<Nil, Str> {
-        stored[self.index].set_bytes(int(sector) * SECTOR, data)
-        Ok(nil)
-    }
-
-    fn Driver.flush(self) -> Result<Nil, Str> {
-        flushes[self.index] += 1
-        Ok(nil)
-    }
-
-    fn flushed(disk: Int) -> Int { flushes[disk - 1] }
-}
-
-/// A sector that starts with `text`.
-fn sector_of(text: Str) -> Bytes { bytes(text) + bytes(SECTOR - text.byte_len()) }
-
-test "the store gets Squire's partition as a disk" {
-    assert_eq(BlockDevice.sectors()?, 100)
-    assert(!BlockDevice.read_only()?, "it can be written")
-    let data = sector_of("Squire")
-    BlockDevice.write(u64(99), data)?
-    BlockDevice.flush()?
-    assert_eq((Driver.flushed(2), Driver.flushed(1)), (1, 0))
-    assert_eq(BlockDevice.read(u64(99), u32(1))?, data)
-    assert_eq(Driver.at(disk: 2, sector: 299, count: 1), data)
-}
-
-test "the rest of the disk is out of reach" {
-    let before = Driver.at(disk: 2, sector: 0, count: 1000)
-    assert(BlockDevice.read(u64(99), u32(2)) is Err(_), "it read past the partition")
-    assert(BlockDevice.write(u64(100), bytes(SECTOR)) is Err(_), "it wrote past the partition")
-    assert_eq(Driver.at(disk: 2, sector: 0, count: 1000), before)
-}
-
-test "Squire's partition can come later" {
-    let disk = Driver.at(disk: 2, sector: 0, count: 1000)
-    Driver.swap(2, example(0) + bytes(997 * SECTOR))
-    assert_eq(
-        BlockDevice.sectors(),
-        Err("disk 1: {NO_TABLE}; disk 2: the disk has no partition for Squire's files; disk 3: {NO_TABLE}"),
-    )
-    Driver.swap(2, bytes(disk))
-    // The one that cannot be read could have other files of Squire's.
-    Driver.breaks(1)
-    assert_eq(BlockDevice.sectors(), Err("it is broken"))
-    Driver.breaks(3)
-    assert_eq(BlockDevice.sectors(), Ok(100))
-}
-
-test "the others can be had, but not Squire's" {
-    assert_eq(Partitions.list()?, [
-        Partition { disk: 1, number: 0, sectors: 1000, kind: "", name: "" },
-        Partition { disk: 2, number: 1, sectors: 100, kind: "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7", name: "" },
-        Partition { disk: 3, number: 0, sectors: 1000, kind: "", name: "" },
-    ])
-    assert_eq((Partitions.read_only(u32(1))?, Partitions.read_only(u32(3))?), (false, true))
-    let data = sector_of("FAT")
-    Partitions.write(disk: u32(2), number: u32(1), u64(99), data)?
-    Partitions.flush(u32(2))?
-    assert_eq(Driver.flushed(2), 1)
-    assert_eq(Partitions.read(disk: u32(2), number: u32(1), u64(99), u32(1))?, data)
-    assert_eq(Driver.at(disk: 2, sector: 199, count: 1), data)
-
-    let before = Driver.at(disk: 2, sector: 0, count: 1000)
-    assert(Partitions.write(disk: u32(2), number: u32(1), u64(100), bytes(SECTOR)) is Err(_), "it wrote past the partition")
-    assert_eq(
-        Partitions.write(disk: u32(2), number: u32(2), u64(0), bytes(SECTOR)),
-        Err("disk 2 has no partition 2 for other files"),
-    )
-    assert(Partitions.read(disk: u32(2), number: u32(2), u64(0), u32(1)) is Err(_), "it read Squire's")
-    assert_eq(Partitions.flush(u32(4)), Err("there is no disk 4"))
-    assert_eq(Driver.at(disk: 2, sector: 0, count: 1000), before)
-}
-
-test "a disk that fails does not hide the others" {
-    Driver.breaks(2)
-    assert_eq(Partitions.list()?.iter().map(fn(one) { one.disk }).to_list(), [1, 3])
-}
-
-test "a partition is found without a list" {
-    assert_eq(Partitions.read(disk: u32(1), number: u32(0), u64(0), u32(1))?, bytes(SECTOR))
 }

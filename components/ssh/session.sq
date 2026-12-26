@@ -1,0 +1,316 @@
+// One client's connection, between bytes: the protocol, without the network or the
+// shells (main.sq has those).
+//
+// Nothing here waits. Whoever has the connection gives `take_in` what came, sends
+// what `outgoing` gives, and serves each of the channels' requests.
+use @/channels/{Channels, is_for_channels}
+use @/crypto/{Crypto, KEY, SIGNATURE, hash_of}
+use @/exchange/{Choice, ED25519, Source, from_blob, key_blob, offer, signature_blob}
+use @/keys/{Config, UserKey}
+use @/kinds/{DEBUG, DISCONNECT, EXTENSIONS, IGNORE, KEY_IS_KNOWN, LOG_IN, NEW_KEYS, REFUSED, SERVICE_ACCEPT, SERVICE_REQUEST, SHARE, SHARED, UNIMPLEMENTED, WELCOME, OFFER}
+use @/packets/{NONCE, Packets}
+use @/queue/Queue
+use @/wire/{Fields, bool, data, message, names, number, text}
+
+/// What the server calls itself.
+pub const VERSION = "SSH-2.0-Squire"
+
+/// The longest first line of a client, which says its version.
+const MAX_VERSION = 255
+
+/// How many keys a client may offer. Agents offer all they have.
+const MAX_REFUSED = 10
+
+/// The most bytes that wait to be sent, before what the channels show has to wait.
+const MAX_UNSENT = 1 << 16
+
+/// The most answers that wait while the keys change. A client sends little until
+/// then.
+const MAX_ANSWERS = 1000
+
+// Why the server ends it.
+const PROTOCOL_ERROR = 2
+const NO_MORE_KEYS = 14
+
+pub class Session {
+    config: Config,
+    crypto: Crypto,
+    /// What came, and is not a whole packet yet; and what is to be sent.
+    incoming: Queue,
+    outgoing: Queue,
+    receiver: Packets,
+    sender: Packets,
+    /// The client's first line.
+    var version: Option<Str>,
+    /// The two offers of the exchange that is under way. The server's is gone once
+    /// it sends with the new keys, and the client's once that does.
+    var offered: Option<Bytes>,
+    var theirs: Option<(Bytes, Choice)>,
+    /// What the new keys for what comes are made of.
+    var next_keys: Option<Source>,
+    /// The hash of the first exchange.
+    var id: Option<Bytes>,
+    /// Whether the client is strict (exchange.sq), and uses its first keys.
+    var is_strict: Bool,
+    var has_keys: Bool,
+    /// Whether the next message is a wrong guess.
+    var skips_next: Bool,
+    /// The name of the key that the client logged in with.
+    var user: Option<Str>,
+    var refused: Int,
+    /// Whether the client is gone, or no longer welcome.
+    var is_over: Bool,
+    channels: Channels,
+}
+
+pub fn Session.new(config: Config, crypto: Crypto) -> Session {
+    let session = Session {
+        config, crypto, incoming: Queue(), outgoing: Queue(), receiver: Packets(), sender: Packets(), version: None,
+        offered: None, theirs: None, next_keys: None, id: None, is_strict: false, has_keys: false, skips_next: false,
+        user: None, refused: 0, is_over: false, channels: Channels(),
+    }
+    session.outgoing.add(bytes("{VERSION}\r\n"))
+    session
+}
+
+/// End it: nothing more will come from the client, or be taken from it.
+pub fn Session.end(self) { self.is_over = true }
+
+/// Whether nobody listens to a channel any more.
+pub fn Session.is_closed(self, channel: Int) -> Bool { self.is_over || self.channels.is_closed(channel) }
+
+/// Whether the client's next bytes should wait, as it does not take the answers to
+/// what it sent.
+pub fn Session.is_full(self) -> Bool {
+    !self.is_over && (self.outgoing.len() >= MAX_UNSENT || self.offered is None && self.channels.waiting() > 0)
+}
+
+/// Do what the client says in `part`, the bytes that came next. After an error the
+/// session is over, and `outgoing` tells the client why.
+pub fn Session.take_in(self, part: Bytes) -> Result<Nil, Str> {
+    if self.is_over { return Ok(nil) }
+    self.incoming.add(part)
+    let result = self.take_messages()
+    if let Err(why) = result {
+        self.disconnect(if self.refused > MAX_REFUSED { NO_MORE_KEYS } else { PROTOCOL_ERROR }, why)
+    }
+    result
+}
+
+fn Session.take_messages(self) -> Result<Nil, Str> {
+    if self.version is None {
+        self.take_version()?
+        if self.version is None { return Ok(nil) }
+        self.begin_exchange()?
+    }
+    while let Some(message) = self.receiver.next(self.incoming)? {
+        self.handle(message)?
+        if self.is_over { break }
+    }
+    Ok(nil)
+}
+
+fn Session.take_version(self) -> Result<Nil, Str> {
+    let start = self.incoming.peek(min(self.incoming.len(), MAX_VERSION))
+    let Some(line) = self.incoming.line() else {
+        return if start.len() == MAX_VERSION { Err("it does not speak SSH") } else { Ok(nil) }
+    }
+    let version = line.utf8().ok_or("it does not speak SSH")?
+    if !version.starts_with("SSH-2.0-") || line.len() > MAX_VERSION { return Err("it does not speak SSH 2") }
+    self.version = Some(version)
+    Ok(nil)
+}
+
+/// Tell the client why this is its end.
+fn Session.disconnect(self, code: Int, why: Str)
+    requires code >= 0 && code < 100
+{
+    if self.version is Some(_) { self.send(DISCONNECT, number(code) + text(why) + text("")) }
+    self.end()
+}
+
+fn Session.send(self, kind: Int, fields: Bytes)
+    requires kind >= 0 && kind < 256
+{
+    self.outgoing.add(self.sender.seal(message(kind, fields)))
+}
+
+/// Whether there is something to send.
+pub fn Session.has_outgoing(self) -> Bool {
+    self.outgoing.len() > 0 || self.can_change_keys() || !self.is_over && self.offered is None && self.channels.has_next()
+}
+
+/// The next bytes to send, and forget them.
+pub fn Session.take_outgoing(self) -> Bytes {
+    if self.can_change_keys() and let Err(why) = self.begin_exchange() { self.disconnect(PROTOCOL_ERROR, why) }
+    // Between its offer and its new keys, the server may send nothing else.
+    while !self.is_over && self.offered is None && self.outgoing.len() < MAX_UNSENT {
+        let Some(message) = self.channels.next() else { break }
+        self.outgoing.add(self.sender.seal(message))
+    }
+    self.outgoing.take(self.outgoing.len())
+}
+
+/// Do what a message says.
+fn Session.handle(self, message: Bytes) -> Result<Nil, Str>
+    requires message.len() > 0
+{
+    let kind = int(message[0])
+    let fields = Fields(message)
+    if self.skips_next {
+        self.skips_next = false
+        return Ok(nil)
+    }
+    match kind {
+        DISCONNECT => {
+            self.end()
+            return Ok(nil)
+        }
+        IGNORE | UNIMPLEMENTED | DEBUG if self.has_keys || !self.is_strict => return Ok(nil),
+        OFFER => return self.take_offer(message),
+        SHARE => return self.share(fields.data()?),
+        NEW_KEYS => return self.take_new_keys(),
+        _ => {}
+    }
+    if !self.has_keys || self.theirs is Some(_) {
+        return Err("a message of kind {kind} before the keys were exchanged")
+    }
+    match kind {
+        EXTENSIONS => Ok(nil),
+        SERVICE_REQUEST => {
+            let service = fields.text()?
+            if service != "ssh-userauth" { return Err("it wants the service {service}, which is not there") }
+            self.send(SERVICE_ACCEPT, text(service))
+            Ok(nil)
+        }
+        LOG_IN => self.log_in(message),
+        _ if self.user is None => Err("a message of kind {kind} before it logged in"),
+        _ if is_for_channels(kind) => {
+            if self.channels.waiting() > MAX_ANSWERS { return Err("too many requests at once") }
+            self.channels.take_in(message)
+        }
+        _ => {
+            self.send(UNIMPLEMENTED, number((self.receiver.number - 1) & 0xffff_ffff))
+            Ok(nil)
+        }
+    }
+}
+
+/// Whether it is time for new keys, and there is no exchange yet.
+fn Session.can_change_keys(self) -> Bool {
+    !self.is_over && self.user is Some(_) && self.offered is None && self.theirs is None && (self.sender.is_worn() || self.receiver.is_worn())
+}
+
+/// Send the server's offer.
+fn Session.begin_exchange(self) -> Result<Nil, Str> {
+    let ours = offer(cookie: (self.crypto.random)(16)?)
+    self.offered = Some(ours)
+    self.outgoing.add(self.sender.seal(ours))
+    Ok(nil)
+}
+
+/// The client's offer. The first comes by itself, and later either side starts.
+fn Session.take_offer(self, message: Bytes) -> Result<Nil, Str>
+    requires message.len() > 0
+{
+    if self.theirs is Some(_) { return Err("an offer of keys in an exchange of keys") }
+    let choice = Choice.from(message)?
+    if !self.has_keys {
+        self.is_strict = choice.is_strict
+        if self.is_strict && self.receiver.count > 1 { return Err("a message before the exchange of keys") }
+    }
+    self.theirs = Some((message, choice))
+    self.skips_next = choice.skips_next
+    if self.offered is None { self.begin_exchange()? }
+    Ok(nil)
+}
+
+/// Make a secret with the client, whose half is `half`, sign for it, and send with
+/// new keys from now on.
+fn Session.share(self, half: Bytes) -> Result<Nil, Str> {
+    let early = "keys without an offer"
+    let (their_offer, choice) = self.theirs.ok_or(early)?
+    let own_offer = self.offered.ok_or(early)?
+    let version = self.version.ok_or(early)?
+    let shared = choice.way.share(half, self.crypto)?
+    let host = data(key_blob(self.config.host_public))
+    let said = text(version) + text(VERSION) + data(their_offer) + data(own_offer) + host + data(half) + data(shared.answer)
+    let exchange = hash_of(said + shared.secret).reveal()
+    let signature = (self.crypto.sign)(self.config.host, exchange)
+    self.send(SHARED, host + data(shared.answer) + data(signature_blob(signature)))
+    self.send(NEW_KEYS, bytes(0))
+    let session = self.id.unwrap_or(exchange)
+    self.id = Some(session)
+    let source = Source { shared: shared.secret, exchange, session }
+    self.sender.protect(choice.sends, key: source.key("D", choice.sends.key_size()), nonce: source.key("B", NONCE).reveal())
+    if self.is_strict { self.sender.restart() }
+    self.offered = None
+    self.next_keys = Some(source)
+    Ok(nil)
+}
+
+/// The client sends with the new keys from now on.
+fn Session.take_new_keys(self) -> Result<Nil, Str> {
+    let early = "new keys without an exchange"
+    let source = self.next_keys.ok_or(early)?
+    let (_, choice) = self.theirs.ok_or(early)?
+    self.receiver.protect(choice.receives, key: source.key("C", choice.receives.key_size()), nonce: source.key("A", NONCE).reveal())
+    if self.is_strict { self.receiver.restart() }
+    self.next_keys = None
+    self.theirs = None
+    self.has_keys = true
+    Ok(nil)
+}
+
+/// Let the client in if it has one of the keys that may (RFC 4252). There are no
+/// other ways, and any user name will do.
+fn Session.log_in(self, message: Bytes) -> Result<Nil, Str>
+    requires message.len() > 0
+{
+    // As the standard says of one that is in already.
+    if self.user is Some(_) { return Ok(nil) }
+    let fields = Fields(message)
+    let _name = fields.data()?
+    let service = fields.text()?
+    if service != "ssh-connection" { return Err("it wants the service {service}, which is not there") }
+    match fields.text()? {
+        "publickey" => {}
+        "none" => {
+            self.refuse()
+            return Ok(nil)
+        }
+        _ => return self.refuse_key(),
+    }
+    let is_signed = fields.bool()?
+    let _kind = fields.data()?
+    let blob = fields.data()?
+    let Some(user) = self.user_with(blob) else { return self.refuse_key() }
+    if !is_signed {
+        // A client asks about a key first, and then signs with it.
+        self.send(KEY_IS_KNOWN, text(ED25519) + data(blob))
+        return Ok(nil)
+    }
+    let said = data(self.id.unwrap_or(bytes(0))) + message[0..fields.at]
+    let signature = from_blob(fields.data()?, SIGNATURE)
+    if signature.map(fn(one) { (self.crypto.is_signed)(user.key, said, one) }) != Some(true) { return self.refuse_key() }
+    self.user = Some(user.name)
+    self.send(WELCOME, bytes(0))
+    Ok(nil)
+}
+
+/// Who has the key in `blob`, if that may log in.
+fn Session.user_with(self, blob: Bytes) -> Option<UserKey> {
+    let key = from_blob(blob, KEY)?
+    self.config.users.iter().find(fn(user) { user.key == key })
+}
+
+/// Say that keys are the way to log in.
+fn Session.refuse(self) { self.send(REFUSED, names(["publickey"]) + bool(false)) }
+
+/// Refuse a key or a password.
+fn Session.refuse_key(self) -> Result<Nil, Str> {
+    self.refused += 1
+    if self.refused > MAX_REFUSED { return Err("it offered too many keys") }
+    self.refuse()
+    Ok(nil)
+}

@@ -1,0 +1,272 @@
+// The messages: what a client can ask, and how the answers look.
+use @/item/Item
+use @/path/Path
+
+/// How a request went, by the protocol's numbers.
+pub enum Status {
+    Done,
+    /// There is no more to read.
+    End,
+    NoFile,
+    Failed,
+    BadMessage,
+    Unsupported,
+}
+
+pub fn Status.code(self) -> U32 {
+    match self {
+        .Done => 0,
+        .End => 1,
+        .NoFile => 2,
+        .Failed => 4,
+        .BadMessage => 5,
+        .Unsupported => 8,
+    }
+}
+
+/// Why a request failed, with a message for people.
+pub record Failure { status: Status, why: Str }
+
+pub fn failure(why: Str) -> Failure {
+    Failure { status: .Failed, why: why }
+}
+
+pub fn failed<T>(why: Str) -> Result<T, Failure> {
+    Err(failure(why))
+}
+
+pub fn no_file<T>() -> Result<T, Failure> {
+    Err(Failure { status: .NoFile, why: "No such file or folder" })
+}
+
+/// How to open a file.
+pub record Flags { reads: Bool, writes: Bool, appends: Bool, creates: Bool, truncates: Bool, is_new: Bool }
+
+fn Flags.of(bits: U32) -> Flags {
+    let has = fn(bit: U32) { bits & bit != 0 }
+    Flags { reads: has(1), writes: has(2), appends: has(4), creates: has(8), truncates: has(0x10), is_new: has(0x20) }
+}
+
+/// What a client asks. Open files and folders have numbers, from `Open` and
+/// `OpenFolder` on until `Close`.
+pub enum Request {
+    Open { path: Path, flags: Flags },
+    Close(Int),
+    Read { number: Int, offset: Int, length: Int },
+    Write { number: Int, offset: Int, data: Bytes },
+    Look(Path),
+    LookAt(Int),
+    /// Change a file's attributes: its size, if there is one.
+    Change { path: Path, size: Option<Int> },
+    ChangeOpen { number: Int, size: Option<Int> },
+    OpenFolder(Path),
+    ReadFolder(Int),
+    Remove(Path),
+    MakeFolder(Path),
+    RemoveFolder(Path),
+    /// Ask for the whole path from the top.
+    WholePath(Path),
+    Rename { from: Path, to: Path },
+}
+
+/// The client's first message, and its answer. They have no ID.
+pub const INIT = u8(1)
+const VERSION = u8(2)
+
+/// The request of the kind `kind` with `fields`.
+pub fn Request.read(kind: U8, fields: Fields) -> Result<Request, Failure> {
+    Ok(match kind {
+        3 => .Open { path: fields.path()?, flags: Flags.of(fields.u32()?) },
+        4 => .Close(fields.number()?),
+        5 => .Read { number: fields.number()?, offset: fields.size()?, length: int(fields.u32()?) },
+        6 => .Write { number: fields.number()?, offset: fields.size()?, data: fields.data()? },
+        7 | 17 => .Look(fields.path()?),
+        8 => .LookAt(fields.number()?),
+        9 => .Change { path: fields.path()?, size: fields.new_size()? },
+        10 => .ChangeOpen { number: fields.number()?, size: fields.new_size()? },
+        11 => .OpenFolder(fields.path()?),
+        12 => .ReadFolder(fields.number()?),
+        13 => .Remove(fields.path()?),
+        14 => .MakeFolder(fields.path()?),
+        15 => .RemoveFolder(fields.path()?),
+        16 => .WholePath(fields.path()?),
+        18 => .Rename { from: fields.path()?, to: fields.path()? },
+        _ => return Err(Failure { status: .Unsupported, why: "Squire has no such thing" }),
+    })
+}
+
+/// A message's fields, in order.
+pub class Fields {
+    message: Bytes,
+    /// Where the next one starts.
+    var at: Int,
+    invariant 0 <= at && at <= message.len()
+}
+
+/// Those after the first byte of `message`, which says its kind.
+pub fn Fields.new(message: Bytes) -> Fields
+    requires message.len() > 0
+{
+    Fields { message: message, at: 1 }
+}
+
+/// Where the next `count` bytes are, which are passed over.
+fn Fields.pass(self, count: Int) -> Result<Int, Failure>
+    requires count >= 0
+{
+    let at = self.at
+    if count > self.message.len() - at {
+        return Err(Failure { status: .BadMessage, why: "the message is too short" })
+    }
+    self.at = at + count
+    Ok(at)
+}
+
+pub fn Fields.u32(self) -> Result<U32, Failure> {
+    let at = self.pass(4)?
+    Ok(self.message.u32_be(at))
+}
+
+/// A size, or a place in a file. The largest ones become a smaller one that
+/// is still larger than any file, so that nobody has to look out for
+/// overflow.
+fn Fields.size(self) -> Result<Int, Failure> {
+    let at = self.pass(8)?
+    Ok(int(min(self.message.u64_be(at), u64(1 << 62))))
+}
+
+/// Bytes, which come after their length.
+fn Fields.data(self) -> Result<Bytes, Failure> {
+    let length = int(self.u32()?)
+    let at = self.pass(length)?
+    Ok(self.message[at..at + length])
+}
+
+/// The number of an open file or folder.
+fn Fields.number(self) -> Result<Int, Failure> {
+    let handle = self.data()?
+    if handle.len() == 4 { Ok(int(handle.u32_be(0))) } else { no_handle() }
+}
+
+pub fn no_handle<T>() -> Result<T, Failure> {
+    failed("no such handle")
+}
+
+fn Fields.path(self) -> Result<Path, Failure> {
+    match self.data()?.utf8() {
+        Some(text) => Ok(Path.of(text)),
+        None => failed("the path is not UTF-8"),
+    }
+}
+
+// Which attributes there are.
+const SIZE = u32(1)
+const PERMISSIONS = u32(4)
+const TIMES = u32(8)
+
+/// The size among a file's attributes, if there is one: it is the first.
+fn Fields.new_size(self) -> Result<Option<Int>, Failure> {
+    if self.u32()? & SIZE == 0 { Ok(None) } else { Ok(Some(self.size()?)) }
+}
+
+/// An answer, built a field at a time.
+class Answer { var message: Bytes }
+
+/// One of the kind `kind`, to the request `id`.
+fn Answer.new(kind: U8, id: U32) -> Answer {
+    let answer = Answer { message: bytes([0, 0, 0, 0, kind]) }
+    answer.u32(id)
+    answer
+}
+
+fn Answer.u32(self, value: U32) {
+    let at = self.message.len()
+    self.message.push_bytes(bytes(4))
+    self.message.set_be(at, value)
+}
+
+fn Answer.data(self, data: Bytes) {
+    self.u32(u32(data.len()))
+    self.message.push_bytes(data)
+}
+
+/// Those of a file of `size` bytes, or of a folder, that last changed at
+/// `modified`. Dates past 2106 do not fit, and are left out.
+fn Answer.attributes(self, size: Option<Int>, modified: Option<Int>) {
+    let date = modified.and_then(fn(seconds) { if seconds > 0xffff_ffff { None } else { Some(u32(seconds)) } })
+    let times = if date is None { u32(0) } else { TIMES }
+    if let Some(count) = size {
+        self.u32(SIZE | PERMISSIONS | times)
+        self.u32(u32(count >> 32))
+        self.u32(u32(count & 0xffff_ffff))
+        self.u32(0x8180)
+    } else {
+        self.u32(PERMISSIONS | times)
+        self.u32(0x41c0)
+    }
+    if let Some(seconds) = date {
+        // When it was last read, which the store does not keep, comes first.
+        self.u32(seconds)
+        self.u32(seconds)
+    }
+}
+
+/// The whole message, with its length in front.
+fn Answer.done(self) -> Bytes {
+    self.message.set_be(0, u32(self.message.len() - 4))
+    take(self.message)
+}
+
+/// The answer to the client's first message: the protocol's version.
+pub fn version() -> Bytes {
+    bytes([0, 0, 0, 5, VERSION, 0, 0, 0, 3])
+}
+
+pub fn status(id: U32, status: Status, why: Str) -> Bytes {
+    let answer = Answer(101, id)
+    answer.u32(status.code())
+    answer.data(bytes(why))
+    answer.data(bytes("en"))
+    answer.done()
+}
+
+pub fn handle(id: U32, number: Int) -> Bytes {
+    let answer = Answer(102, id)
+    answer.u32(4)
+    answer.u32(u32(number))
+    answer.done()
+}
+
+pub fn data(id: U32, part: Bytes) -> Bytes {
+    let answer = Answer(103, id)
+    answer.data(part)
+    answer.done()
+}
+
+/// The path of something, instead of a list of what is in a folder.
+pub fn whole_path(id: U32, path: Path) -> Bytes {
+    let answer = Answer(104, id)
+    answer.u32(1)
+    answer.data(bytes(path.text()))
+    answer.data(bytes(path.text()))
+    answer.u32(0)
+    answer.done()
+}
+
+/// What is in a folder, at the time `now`.
+pub fn names(id: U32, items: List<Item>, now: Int) -> Bytes {
+    let answer = Answer(104, id)
+    answer.u32(u32(items.len()))
+    for item in items {
+        answer.data(bytes(item.name))
+        answer.data(bytes(item.line(now)))
+        answer.attributes(size: item.size, modified: item.modified)
+    }
+    answer.done()
+}
+
+pub fn attributes(id: U32, size: Option<Int>, modified: Option<Int>) -> Bytes {
+    let answer = Answer(105, id)
+    answer.attributes(size: size, modified: modified)
+    answer.done()
+}

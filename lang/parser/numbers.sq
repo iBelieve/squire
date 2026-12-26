@@ -53,3 +53,45 @@ test "numbers of any size" {
         }
     }
 }
+
+/// The bits of a Float, as an IEEE 754 double has them. (A NaN is the one that arithmetic
+/// gives.)
+pub fn float_bits(x: Float) -> Int {
+    if x != x {
+        return 0x7ff8 << 48
+    }
+    let sign = if x < 0.0 || (x == 0.0 && 1.0 / x < 0.0) { 1 << 63 } else { 0 }
+    var size = x.abs()
+    if size == 0.0 {
+        return sign
+    }
+    // Only an infinite one is as big as its half.
+    if size == size / 2.0 {
+        return sign | 0x7ff << 52
+    }
+    // The exponent that brings it between 1 and 2, or the least there is.
+    var exponent = 0
+    while size >= 2.0 {
+        size /= 2.0
+        exponent += 1
+    }
+    while size < 1.0 && exponent > -1022 {
+        size *= 2.0
+        exponent -= 1
+    }
+    let digits = int(size * 4503599627370496.0)
+    // A number too small for that has the exponent 0.
+    let held = if size < 1.0 { 0 } else { exponent + 1023 }
+    sign | held << 52 | digits & (1 << 52) - 1
+}
+
+test "the bits of Floats" {
+    // The least number of all, the least with all its digits, and the greatest.
+    var least = 1.0
+    for _ in 0..1022 {
+        least /= 2.0
+    }
+    assert_eq([0.0, 1.0, -2.5, 0.1, least / 4503599627370496.0, least].iter().map(float_bits).to_list(), [0, 0x3ff0 << 48, 0xc004 << 48, 0x3fb999999999999a, 1, 1 << 52])
+    assert_eq([-0.0, 1.0 / 0.0, (2.0 - 1.0 / 4503599627370496.0) * 2.0 / least].iter().map(float_bits).to_list(), [1 << 63, 0x7ff << 52, 0x7fefffffffffffff])
+    assert_eq(float_bits(0.0 / 0.0), 0x7ff8 << 48)
+}

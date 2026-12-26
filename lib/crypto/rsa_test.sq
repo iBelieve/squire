@@ -1,0 +1,136 @@
+// Tests of rsa.sq, with keys and signatures of "a message" that OpenSSL made.
+// crates/crypto-tests has the examples of Wycheproof.
+use @/hex/unhex
+use der/SET
+
+const PUBLIC = unhex(
+    "3082010a0282010100a10ee1105bf8fa2ee62db2230d09ed116a12f6632550912bb44d7e416cf8d5f3cdc7c7e47120fd61a8" +
+    "65b4d5056e67aad573ba966429cbe915955a3ff18f4b952dd25c4be32ac5be2f500e2765a9452a170aa02bb41bf5c0d63e2b" +
+    "5f57e22b32d8b11c57add268099ec425d4fdc8179e663c2d6d8687fb4a5b1e3080015b23ffc46f3fa6dd8f5d2be85d32c5cb" +
+    "481c6ded916e7414d0bedf09822b885dfd7206bea0512e2cde851f5e909b0eb5b78b8df3dc3fb06ed55a57597a618a572653" +
+    "2bc68b33d61c132fd246082ece08241f59aec9b279b2d5f62a5b4a7926691e616403fca685e779e3bc77fe9ef20237dbbab1" +
+    "2120a578f8024853ce250f347b31a10203010001",
+)
+const PKCS1 = unhex(
+    "14a134ce80035d3000bae8ecd4619a5b1aee8cc6d1bffe21444ef98a3038c4c42f53a008db52d98a194ea838824815727693" +
+    "8c59670690bd3b9520c802a4589773fdce9ed45324960dc8a83626bcdeb3d27166c6db54b20b570968182843c2d24a77910e" +
+    "75b256cb91e647e78689ee16d94a017ed28f1e4b788d71bbe640ef95242f7d4aeda151b84eb268b7ab2975b3e568d2185336" +
+    "a902c5554b6ffbf0402ee1c77df6b735153bc8eaa6b57e6b024e8911cc9b29620935fc67351b4edd5b2a6d3c2d9923be9dc7" +
+    "bce699c343cfbcbb404970f19ebdad442067e8bb06671f31b832b328499e6e661ff60caf37a9ced11560041b670e98c65472" +
+    "febdb52a44b9",
+)
+const PSS = unhex(
+    "3897c9f06a0039de873817ab08598f12818d07ab17c14c4825b2109537c033ab1a9b97c5665770227971a12b43ccea64fd87" +
+    "c95ba5a6793040a412ac4465064180b68e53f3e33c0037585cba3e69d044579b685773afc19002acaa163ec361ce87542035" +
+    "5de1f3269236281d08152c2d90cb5edf14be35e4a2b8c17bd5e36a306f2c8e5d7f631c3805ff9f9246c4ecfc89cf1f212419" +
+    "46da5dfd07ada1263398d35f04bb91910b458380e2ffe1f13bf65bf68d9a8fa4bd92ea0a8d0fc54808ce4b9369abd7513103" +
+    "bd3f21f6b9e93c31ba58c96eabcdbdb63d72c335f8300621489cfd15a832ddee5ea1b0ceff7ffad9381de41eee0d037ffdc2" +
+    "51a24eb7503d",
+)
+
+// A key of 2,049 bits, for which PSS has a whole number of bytes.
+const ODD_PUBLIC = unhex(
+    "3082010a0282010101e824052f9f730c417fc67f9537c0644e6b3d0c55c41fa3db0808ee2549b862c16b54c9df3db0d0b802" +
+    "39ee9e1a304400187e1fd4e4d3f2867c839a5aca826e6d472553e00d9db124c7eaa7b9b7f6d5a4171bf959ac166362ff5354" +
+    "aeef00c663a7ed485a7ff25ec05a4ec1fc86b825098c1762bb27e6de7e8b957e818c9bd397ddbaef1f367e3650f5c50156f4" +
+    "38885058096061ff6d46a3fe8e56badaf97e944779ea74de02ab409796722ec185fd2abcade49ec2705844aa4cb68afed52e" +
+    "b35a5183512046f970b99e9033fda7af8ff985c7f8974fe37f3e9a046d4415533e91fb70f38810b19e36beca93e011b80219" +
+    "45266426444f88ec05270a243107570203010001",
+)
+const ODD_PSS = unhex(
+    "0000d4ea29a224683f1dd5e77c4b732d3957adbb0b36a2b3c8f6a6f6c844fa342b33be15b8ec8e2651bd22c9283e549b50e4" +
+    "e1d0f8446a55ada091c91ecb956966d94bff989d8fc4d536512828c9ce4b212119b823ab926af38a30c8e9bab23768f0b247" +
+    "fd51702a649883b412bfae0080f58ae68ddf373f8d53be5c910e85d3cb2321d1e1789f876380da3ee74bcffbb9a0d3c1e2ef" +
+    "fe7cc19f02444b4267c4342d5a22ca201fb189a638d242763b9330082ad56d3d922ebb6152ff137ba8587fad0886e6007488" +
+    "c6d6142667a580b803f50bda570c4183efc703582ab7a5ebda4858643f69baacff622c73fafbeb81ffa106b1460f1ed788df" +
+    "7d8f226454b548",
+)
+
+test "PKCS #1 v1.5" {
+    let is_signed = fn(digest: Digest, message: Str, signature: Bytes) {
+        rsa_verify(.Pkcs1, digest, public: PUBLIC, message: bytes(message), signature)
+    }
+    assert(is_signed(.Sha256, "a message", PKCS1), "it is right")
+    assert(!is_signed(.Sha256, "another", PKCS1), "it is of another message")
+    assert(!is_signed(.Sha384, "a message", PKCS1), "it is of another hash")
+    assert(!is_signed(.Sha512, "a message", PSS), "it is padded in another way")
+    assert(!is_signed(.Sha256, "a message", PKCS1[1..PKCS1.len()]), "it is too short")
+    assert(!is_signed(.Sha256, "a message", bytes([0xff].repeat(256))), "it is more than the key")
+}
+
+test "PSS" {
+    let is_signed = fn(digest: Digest, message: Str, signature: Bytes) {
+        rsa_verify(.Pss, digest, public: PUBLIC, message: bytes(message), signature)
+    }
+    assert(is_signed(.Sha384, "a message", PSS), "it is right")
+    assert(!is_signed(.Sha384, "another", PSS), "it is of another message")
+    assert(!is_signed(.Sha256, "a message", PSS), "it is of another hash")
+    assert(!is_signed(.Sha256, "a message", PKCS1), "it is padded in another way")
+}
+
+test "PSS with a key of another size" {
+    let is_signed = fn(message: Str) { rsa_verify(.Pss, .Sha256, public: ODD_PUBLIC, message: bytes(message), signature: ODD_PSS) }
+    assert(is_signed("a message"), "it is right")
+    assert(!is_signed("another"), "it is of another message")
+}
+
+test "what is not padded as PSS has it" {
+    let digest = Digest.Sha256
+    let hashed = digest.of(bytes("a message"))
+    let salt = bytes(32)
+    // As the standard makes it, for a number of `bits` bits.
+    let padded = fn(bits: Int, zeros: Bytes) {
+        let made = digest.of(bytes(8) + hashed + salt)
+        let data = unmasked(digest, data: zeros + bytes([1]) + salt, seed: made)
+        var whole = data + made + bytes([0xbc])
+        whole[0] &= u8(0xff >> (-bits & 7))
+        if bits % 8 == 0 { bytes(1) + whole } else { whole }
+    }
+    let is_right = fn(data: Bytes, bits: Int) { is_pss(digest, hashed, padded: data, bits) }
+    let good = padded(799, bytes(34))
+    assert(is_right(good, 799) && is_right(padded(792, bytes(33)), 792), "they are right")
+    assert(!is_right(padded(799, bytes(33) + bytes([1])), 799), "not only zeros")
+    for (at, value, why) in [(0, 0x80, "a bit too many"), (99, 0xbd, "another end"), (50, 0, "another mask"), (70, 0, "another hash")] {
+        var bad = bytes(good)
+        bad[at] = if at == 0 { bad[at] | u8(value) } else { u8(value) }
+        assert(!is_right(bad, 799), why)
+    }
+    var over = padded(792, bytes(33))
+    over[0] = 1
+    assert(!is_right(over, 792), "a byte too many")
+    assert(!is_right(bytes(60), 479), "there is no room")
+}
+
+test "keys that are not taken" {
+    // One with these numbers.
+    let is_key = fn(modulus: Bytes, power: Bytes) {
+        Key.parse(encoded(SEQUENCE, encoded(INTEGER, modulus) + encoded(INTEGER, power))) is Some(_)
+    }
+    // An odd number with this many bytes, the first of which is `top`.
+    let odd = fn(size: Int, top: U8) {
+        let number = bytes([top]) + bytes(size - 2) + bytes([1])
+        if top >= 0x80 { bytes(1) + number } else { number }
+    }
+    let usual = bytes([1, 0, 1])
+    assert(is_key(odd(256, 0x80), usual) && is_key(odd(1024, 0xff), bytes([3])), "the smallest and the biggest")
+    for (modulus, power, why) in [
+        (odd(256, 0x7f), usual, "2,047 bits"),
+        (odd(255, 0xff), usual, "2,040 bits"),
+        (odd(1025, 1), usual, "8,193 bits"),
+        (odd(256, 0x80)[0..256] + bytes([2]), usual, "an even key"),
+        (odd(256, 0x80)[1..257], usual, "a negative key"),
+        (bytes(1) + odd(256, 0x7f), usual, "a byte too many"),
+        (odd(256, 0x80), bytes([1]), "the power 1"),
+        (odd(256, 0x80), bytes([2]), "an even power"),
+        (odd(256, 0x80), bytes([1, 0, 0, 0, 1]), "a big power"),
+        (odd(256, 0x80), bytes(0), "no power"),
+    ] {
+        assert(!is_key(modulus, power), why)
+    }
+    assert(Key.parse(PUBLIC + bytes(1)) is None, "more after it")
+    assert(Key.parse(bytes(0)) is None, "nothing")
+    let numbers = Reader(PUBLIC).take(SEQUENCE).expect("the numbers")
+    assert(Key.parse(encoded(SEQUENCE, numbers + bytes([5, 0]))) is None, "more in it")
+    assert(Key.parse(encoded(SET, numbers)) is None, "another kind")
+    assert(!rsa_verify(.Pss, .Sha256, public: bytes(0), message: bytes(0), signature: bytes(0)), "no key")
+}

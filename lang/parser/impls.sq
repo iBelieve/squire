@@ -30,6 +30,8 @@ pub fn Checker.impl_target(self, def: ImplDef) -> Result<Ty, Str> {
     let Some(info) = self.known.types.get(name) else {
         return Err(if self.is_trait(name) {
             "{name} is a trait: an impl is for a type, like impl Show for Point"
+        } else if name == "Secret" {
+            "a Secret has only the traits it is built with: write the impl for a record that holds one"
         } else {
             "unknown type {name}"
         })
@@ -177,10 +179,8 @@ fn Checker.method_is_free(self, this: Impl, method: TraitMethod, names: Set<Str>
     let Impl { trait_name, key, title, .. } = this
     let global = "{key}.{method.name}"
     let owner = self.known.owners.get(global)
-    if let Some(other) = owner {
-        if other != trait_name {
-            return Err("{key} already has a method {method.name} from impl {other} for {key}: two traits cannot give a type the same method")
-        }
+    if let Some(other) = owner and other != trait_name {
+        return Err("{key} already has a method {method.name} from impl {other} for {key}: two traits cannot give a type the same method")
     }
     if this.provided.contains(method.name) {
         return Ok(nil)

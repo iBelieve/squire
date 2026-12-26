@@ -1,0 +1,178 @@
+// `start f(x)`: a task (rt.wat's `$start`) with the function literal that the parser made of
+// the call, and what that is passed. Dropping its `Task` asks it to stop, which the code of
+// functions that can suspend does as they resume (sites.sq).
+use @/compiler/Compiler
+use @/gen/Gen
+use @/ops/{ANY, DROP, FUNC, I32_AND, I32_EQ, I32_EQZ, Op, RETURN, Val}
+use @/sites/{STOPPING, UNWINDING}
+use @/tasks/F
+use @/tree/{Expr, Stmt}
+use @/types/Ty
+use @/walk/any_node
+
+// The fields of rt.wat's `$task`.
+let ASKED = 19
+let IS_STOPPING = 21
+
+/// Whether the code starts tasks anywhere, or stops some with the prelude's functions.
+pub fn starts_tasks(code: List<Stmt>) -> Bool {
+    any_node(code, into_functions: true, fn(node) {
+        match node {
+            .Expr(Expr { kind: .Start(_), .. }) => true,
+            .Expr(Expr { kind: .Var(name), .. }) => name.means == "within" || name.means == "first_of",
+            // Walking code leaves these out, as they are no part of what is around them.
+            .Stmt(Stmt { kind: .Test { body, .. }, .. }) => starts_tasks(body),
+            .Stmt(Stmt { kind: .Impl(def), .. }) => def.methods.iter().any(fn(method) { starts_tasks(method.body) }),
+            .Stmt(Stmt { kind: .Trait(def), .. }) => def.methods.iter().any(fn(method) { starts_tasks(method.def.body) }),
+            _ => false,
+        }
+    })
+}
+
+/// `defer { cleanup }`, and the function's code after it, `body`.
+pub fn Gen.defer(self, body: List<Stmt>, cleanup: List<Stmt>) -> Result<Nil, Str> {
+    let ret = self.context.ret
+    let can_stop = self.c.defs.starts && self.can_suspend()
+    let stopped = self.local(.I32)
+    let val = self.val(ret)
+    let result = self.local(val)
+    self.resumable(sites: false, None, fn() {
+        // In a loop, the result of the round before is not this one's to drop.
+        self.emit_all([.I32(0), .LocalSet(stopped), val.zero(), .LocalSet(result)])
+        Ok(nil)
+    })?
+    self.resumable(sites: self.can_suspend() && self.block_has_sites(body), None, fn() {
+        self.body_in(body, result, stopped: if can_stop { Some(stopped) } else { None })
+    })?
+    let sites = self.can_suspend() && self.block_has_sites(cleanup)
+    if can_stop && sites {
+        let limiter = self.c.limiter()?
+        self.resumable(sites: false, None, fn() {
+            self.emit_all([.I32(1), .RefFunc(limiter)])
+            self.run("clean")
+            Ok(nil)
+        })?
+    }
+    // The value is this code's meanwhile, if there is one.
+    self.frames.push(if self.c.checker.is_affine(ret) { [(result, ret)] } else { [] })
+    self.resumable(sites, None, fn() {
+        self.block(cleanup)?
+        self.emit(DROP)
+        Ok(nil)
+    })?
+    let _ = self.frames.pop()
+    self.resumable(sites: false, None, fn() {
+        if can_stop && sites {
+            self.emit_all([.I32(0), .Null(FUNC)])
+            self.run("clean")
+        }
+        if can_stop {
+            self.emit(.LocalGet(stopped))
+            self.when_so(fn() { self.stop() })?
+        }
+        Ok(nil)
+    })?
+    self.emit(.LocalGet(result))
+    Ok(nil)
+}
+
+/// How the run loop runs (or resumes) a task that ends the cleanup of others, once that took
+/// too long: with the prelude's function for it.
+fn Compiler.limiter(self) -> Result<Int, Str> {
+    let task = self.m.rt_type("task")
+    let run = self.helper_typed("limit cleanup", .Nil, func: self.m.rt_type("task_fn"), [.Ref(task)], fn(gen) {
+        gen.stopping_first(fn() { Ok(nil) })?
+        gen.emit_all([.Call(self.copy("__limit_cleanup", [], [])?), DROP, .GlobalGet(self.m.rt_global("mode")), .I32(UNWINDING), I32_EQ])
+        gen.when(fn() { gen.emit(RETURN) })
+        gen.done_without()
+        Ok(nil)
+    })?
+    self.m.declare(run)
+    Ok(run)
+}
+
+/// In the code that runs a task: if that is to stop before it starts, only do `drops`.
+fn Gen.stopping_first(self, drops: sync fn() -> Result<Nil, Str>) -> Result<Nil, Str> {
+    self.emit_all([.GlobalGet(self.c.m.rt_global("mode")), I32_EQZ])
+    self.get_field(local: 0, ty: self.c.m.rt_type("task"), field: IS_STOPPING)
+    self.emit(I32_AND)
+    self.when_so(fn() {
+        drops()?
+        self.done_without()
+        Ok(nil)
+    })
+}
+
+/// `start f(x)`, where `call` is the call of a function literal.
+pub fn Gen.start(self, call: Expr) -> Result<Nil, Str> {
+    let .Call { callee, args } = call.runs() else { return Err("start takes a call") }
+    let (kept, run) = self.c.started_work(self.ty(callee))?
+    self.expr(callee)?
+    // The function owns all that it is given.
+    let _ = self.args(args.iter().map(fn(arg) { arg.value }).to_list(), [true].repeat(args.len()))?
+    self.emit_all([.New(kept), .RefFunc(run)])
+    self.run("start")
+    let .Record { ty: task, .. } = self.c.shapes.shape(.Named { name: "Task", args: [self.ty(call)] }) else { return Err("a Task is a record") }
+    // It is not over.
+    self.emit_all([.I32(0), .New(task)])
+    Ok(nil)
+}
+
+/// How the run loop runs (or resumes) a task that calls a function of type `f`, and the struct
+/// that it keeps: that function, then what it is passed.
+fn Compiler.started_work(self, f: Ty) -> Result<(Int, Int), Str> {
+    let .Fn { params, ret, .. } = f else { return Err("only a function can start") }
+    let (closure, code) = self.shapes.fn_types(f)
+    let vals = [Val.Ref(closure)] + params.iter().map(fn(ty) { self.shapes.val(ty) }).to_list()
+    let kept = self.shapes.frame_type(vals)
+    let task = self.m.rt_type("task")
+    let mode = Op.GlobalGet(self.m.rt_global("mode"))
+    let run = self.helper_typed("run work", f, func: self.m.rt_type("task_fn"), [.Ref(task)], fn(gen) {
+        let work = gen.local(.Ref(kept))
+        gen.get_field(local: 0, ty: task, field: F)
+        gen.emit_all([.Cast(kept), .LocalSet(work)])
+        let given = vals.iter().enumerate().map(fn(one) {
+            let (field, val) = one
+            let local = gen.local(val)
+            gen.get_field(local: work, ty: kept, field)
+            gen.emit(.LocalSet(local))
+            local
+        }).to_list()
+        // What it was passed drops.
+        gen.stopping_first(fn() { gen.drop_all(given.iter().skip(1).zip(params).filter(fn(one) { self.checker.is_affine(one.1) }).to_list()) })?
+        // Resuming, what it was passed is the function's to restore: it goes in again, unused.
+        for local in given {
+            gen.emit(.LocalGet(local))
+        }
+        gen.get_field(local: given[0], ty: closure, field: 0)
+        let val = self.shapes.val(ret)
+        gen.emit(.CallRef(code))
+        let result = gen.stash(val)
+        gen.emit_all([mode, .I32(UNWINDING), I32_EQ])
+        gen.when(fn() { gen.emit(RETURN) })
+        gen.emit_all([mode, .I32(STOPPING), I32_EQ])
+        gen.when(fn() { gen.done_without() })
+        // Nobody wants its result.
+        if self.checker.is_affine(ret) {
+            gen.get_field(local: 0, ty: task, field: ASKED)
+            gen.when_so(fn() {
+                gen.drop_all([(result, ret)])?
+                gen.done_without()
+                Ok(nil)
+            })?
+        }
+        gen.emit(.LocalGet(result))
+        gen.as_any(val)
+        gen.run("work_done")
+        Ok(nil)
+    })?
+    self.m.declare(run)
+    Ok((kept, run))
+}
+
+/// The task is done, and gave nothing.
+fn Gen.done_without(self) {
+    self.emit(.Null(ANY))
+    self.run("work_done")
+    self.emit(RETURN)
+}

@@ -1,0 +1,74 @@
+// Tests of attributes.sq.
+
+/// For the tests: an entry for the value of `size` bytes at byte `value_at`.
+fn entry(prefix: Int, name: Str, value_at: Int, size: Int) -> Bytes {
+    let head = Head {
+        name_length: u8(name.byte_len()),
+        prefix: u8(prefix),
+        value_at: u16(value_at),
+        value_inode: 0,
+        value_length: u32(size),
+        hash: 0,
+    }
+    let made = head.to_bytes() + bytes(name)
+    made + bytes((4 - made.len() % 4) % 4)
+}
+
+/// For the tests: the part of an inode that holds `area`.
+fn inode_part(area: Bytes) -> Bytes {
+    var header = bytes(INODE_HEADER)
+    header.set_le(0, MAGIC)
+    header + area
+}
+
+test "attributes have the name their prefix gives, and their value" {
+    // Entries of 20 and 24 bytes, four zeros, and the values.
+    let area = entry(1, "tag", value_at: 48, size: 4) + entry(6, "capable", value_at: 52, size: 2) + bytes(4) + bytes("blue") + bytes("ok")
+    assert_eq(area.len(), 54)
+    assert_eq(in_inode(inode_part(area))?, [
+        Attribute { name: "user.tag", value: bytes("blue") },
+        Attribute { name: "security.capable", value: bytes("ok") },
+    ])
+}
+
+test "an inode need not have attributes, but a block of them does" {
+    assert_eq(in_inode(bytes(0))?, [])
+    assert_eq(in_inode(bytes(32))?, [])
+    assert_eq(in_block(bytes(1024)), damaged())
+}
+
+test "an attribute that is not where it says is damage" {
+    for wrong in [entry(1, "tag", value_at: 48, size: 100), entry(1, "tag", value_at: 200, size: 1), entry(9, "tag", value_at: 0, size: 1)] {
+        assert_eq(in_inode(inode_part(wrong + bytes(40))), damaged())
+    }
+}
+
+test "attributes go in the inode, and in a block if they do not fit" {
+    let small = Attribute { name: "user.tag", value: bytes("blue") }
+    let empty = Attribute { name: "trusted.x", value: bytes(0) }
+    let large = Attribute { name: "user.a", value: bytes(100) }
+    let access = Attribute { name: "system.posix_acl_access", value: bytes("abc") }
+    let (inode, none) = laid_out([small, empty], room: 96, size: 1024)?
+    assert_eq(in_inode(inode)?, [small, empty])
+    assert_eq(none, None)
+    let (rest, block) = laid_out([small, large, access, empty], room: 64, size: 1024)?
+    assert_eq(in_inode(rest)?, [small, access])
+    assert_eq(in_block(block.ok_or("they take no block")?)?, [large, empty])
+    assert_eq(laid_out([large], room: 0, size: 128), Err("the file has more attributes than fit in a block"))
+    assert_eq(laid_out([], room: 96, size: 1024)?, (bytes(96), None))
+}
+
+test "what cannot be an attribute's name" {
+    for name in ["", "tag", "user.", "system.posix_acl_accessed.x\0", "other.tag"] {
+        assert(check_attribute(name) != Ok(nil), name)
+    }
+    assert_eq(parted("system.posix_acl_access"), (2, ""))
+    assert_eq(parted("system.posix"), (7, "posix"))
+}
+
+test "an entry's hash is the one that debugfs gives it" {
+    assert_eq(hash_of("a", bytes(0)), 0x61)
+    assert_eq(hash_of("zzzzzzzzzz", bytes(0)), 0x7393_def4)
+    assert_eq(hash_of("aé", bytes(0)), 0x0001_9cc9)
+    assert_eq(hash_of("a", bytes("abcdefghijk")), 0x020c_606f)
+}

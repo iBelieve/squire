@@ -21,7 +21,7 @@ dir="$root/target/pi/firmware"
 while read -r sum file; do
     [[ -n "$file" && ! -f "$dir/$file" ]] || continue
     mkdir -p "$(dirname "$dir/$file")"
-    curl -fsSL "$URL/$file" -o "$dir/$file.new"
+    curl -fsSL --retry 5 "$URL/$file" -o "$dir/$file.new"
     python3 - "$dir/$file.new" "$sum" <<'PY'
 import hashlib, sys
 

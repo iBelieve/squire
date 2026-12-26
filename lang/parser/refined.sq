@@ -41,10 +41,8 @@ pub fn Checker.fits(self, found: Ty, expected: Ty) -> Bool {
     if self.unify(found, expected) {
         return true
     }
-    if let Some(base) = self.known.refined(self.resolve(found)) {
-        if self.unify(base, expected) {
-            return true
-        }
+    if let Some(base) = self.known.refined(self.resolve(found)) and self.unify(base, expected) {
+        return true
     }
     // What makes a Port has checked that this is one.
     let wanted = self.resolve(expected)
@@ -96,10 +94,8 @@ pub fn Checker.refined_literal(self, expr: Expr, wanted: Ty) -> Result<Option<Ty
 /// Code here checks the rules of the type `name`, of the `ty` it makes or changes.
 pub fn Checker.keeps_rules(self, name: Str, ty: Ty) {
     let keeper = "{name}.{KEEPER}"
-    if let Some(scheme) = self.scheme_of(keeper) {
-        if let .Fn { params, .. } = self.instantiate(scheme, keeper) {
-            let _ = self.unify(params[0], ty)
-        }
+    if let Some(scheme) = self.scheme_of(keeper) and let .Fn { params, .. } = self.instantiate(scheme, keeper) {
+        let _ = self.unify(params[0], ty)
     }
 }
 

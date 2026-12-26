@@ -1,0 +1,162 @@
+// The code of values that are known as the program is built: a list of numbers in the code,
+// and the value of a `const`, made as it is with no call. Lists of numbers and Bytes are
+// copied from the program's data in one go.
+use @/gen/Gen
+use @/lists/new_array
+use @/numbers/float_bits
+use @/matching/case_named
+use @/tree/{Expr, ExprKind}
+use @/types/Ty
+
+/// The value of a const.
+pub enum Data {
+    Nil,
+    Bool(Bool),
+    /// An integer of any type, as an Int with its bits.
+    Integer(Int),
+    /// A Float, by its bits.
+    Float(Int),
+    Char(Char),
+    Str(Str),
+    Bytes(Bytes),
+    List(List<Data>),
+    Tuple(List<Data>),
+    /// A record's fields, by name.
+    Record(List<(Str, Data)>),
+    /// A case, and what it holds: a value, or a Record of its named fields.
+    Case { name: Str, holds: Option<Data> },
+}
+
+/// The most items that one instruction makes a list of: a longer one is made empty, and then
+/// set item by item.
+let AT_ONCE = 1000
+
+/// The bits of a number or a character.
+fn Data.bits(self) -> Option<Int> { match self { .Integer(n) | .Float(n) => Some(n), .Char(ch) => Some(int(ch)), _ => None } }
+
+/// The numbers in a list of `item`s, as its array holds them, the lowest byte first; none
+/// for a list of anything else.
+fn packed_items(items: List<Data>, item: Ty) -> Option<Bytes> {
+    let size = match item.open() { .Integer(width) => width.bits() / 8, .Float => 8, .Char => 4, _ => return None }
+    var packed = bytes(items.len() * size)
+    for (i, one) in items.iter().enumerate() {
+        let bits = one.bits()?
+        for k in 0..size {
+            packed[i * size + k] = u8(bits >> k * 8 & 255)
+        }
+    }
+    Some(packed)
+}
+
+/// A number or a character in code.
+fn ExprKind.number(self) -> Option<Data> {
+    match self {
+        .Int(n) => Some(.Integer(n.held())),
+        .Float(x) => Some(.Float(float_bits(x))),
+        .Char(ch) => Some(.Char(ch)),
+        .Negative(inner) => match inner.runs() {
+            .Int(n) => Some(.Integer(n.negated().held())),
+            .Float(x) => Some(.Float(float_bits(-x))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The items of a list in code, `[1, 2, 3]`, as its array holds them, if each is a number.
+pub fn literal_numbers(items: List<Expr>, item: Ty) -> Option<Bytes> {
+    var known: List<Data> = []
+    for one in items {
+        known.push(one.runs().number()?)
+    }
+    packed_items(known, item)
+}
+
+/// Push an array of type `array`, of `count` items, copied from `content` in the program's
+/// data.
+pub fn Gen.data(self, content: Bytes, array: Int, count: Int) {
+    let at = self.c.m.data(content)
+    self.emit_all([.I32(at), .I32(count), .ArrayData { ty: array, data: self.c.m.runtime.segments.len() }])
+}
+
+/// Push the value of a const, a `ty`.
+pub fn Gen.constant_value(self, value: Data, ty: Ty) -> Result<Nil, Str> {
+    match (value, ty) {
+        (.Nil, _) => self.emit(.I32(0)),
+        (.Bool(b), _) => self.emit(.I32(if b { 1 } else { 0 })),
+        (.Integer(n), _) => self.emit(.I64(n)),
+        (.Float(bits), _) => self.emit(.F64(bits)),
+        (.Char(ch), _) => self.emit(.I32(int(ch))),
+        (.Str(text), _) => self.text(text),
+        (.Bytes(content), _) => {
+            self.emit(.I32(content.len()))
+            self.data(content, array: self.c.m.rt_type("bytes"), count: content.len())
+            // Shared with the program's data: the first change copies it.
+            self.emit_all([.I32(1), .New(self.c.m.rt_type("buf"))])
+        }
+        (.List(items), .List(item)) => return self.constant_list(items, item, ty),
+        (.Tuple(_) | .Record(_), _) => {
+            let Some(.Record { ty: made, fields }) = self.c.shapes.shape_of(ty) else { return Err("a const of type {ty.shown()} holds a record") }
+            self.constant_fields(value, fields)?
+            self.emit(.New(made))
+        }
+        (.Case { name, holds }, _) => {
+            let (base, cases) = self.enum_parts(ty)?
+            let (tag, case) = case_named(ty, cases, name)?
+            if case.holds is .Nothing {
+                self.emit(.GlobalGet(self.c.constant_case(base, ty: base, tag, .Nothing)))
+                return Ok(nil)
+            }
+            let held = holds.ok_or("{name} holds nothing")?
+            self.emit(.I32(tag))
+            match case.holds {
+                .Fields(fields) => self.constant_fields(held, fields)?,
+                _ => self.constant_value(held, case.one()?)?,
+            }
+            self.emit(.New(case.ty))
+        }
+        _ => return Err("a const of type {ty.shown()} is not data a program can be built with"),
+    }
+    Ok(nil)
+}
+
+/// Push the values of a record's fields, or a tuple's parts, in the order of the type's.
+fn Gen.constant_fields(self, value: Data, fields: List<(Str, Ty)>) -> Result<Nil, Str> {
+    for (i, (name, ty)) in fields.iter().enumerate() {
+        let part = match value {
+            .Tuple(parts) => parts.get(i),
+            .Record(given) => given.iter().find(fn(one) { one.0 == name }).map(fn(one) { one.1 }),
+            _ => None,
+        }
+        self.constant_value(part.ok_or("the const has no value for {name}")?, ty)?
+    }
+    Ok(nil)
+}
+
+fn Gen.constant_list(self, items: List<Data>, item: Ty, ty: Ty) -> Result<Nil, Str> {
+    let (list_ty, array, _) = self.c.list_parts(ty)?
+    let count = items.len()
+    self.emit(.I32(count))
+    if count == 0 {
+        self.emit_all([.I32(4), new_array(array)])
+    } else if let Some(numbers) = packed_items(items, item) {
+        self.data(numbers, array, count)
+    } else if count <= AT_ONCE {
+        for one in items {
+            self.constant_value(one, item)?
+            self.stored(item)
+        }
+        self.emit(.ArrayOf { ty: array, count })
+    } else {
+        let made = self.local(.Ref(array))
+        self.emit_all([.I32(count), new_array(array), .LocalSet(made)])
+        for (i, one) in items.iter().enumerate() {
+            self.emit_all([.LocalGet(made), .I32(i)])
+            self.constant_value(one, item)?
+            self.array_set(array, item)
+        }
+        self.emit(.LocalGet(made))
+    }
+    self.new_list(list_ty)
+    Ok(nil)
+}

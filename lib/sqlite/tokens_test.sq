@@ -1,0 +1,23 @@
+// Tests of tokens.sq.
+
+fn toks(sql: Str) -> Result<List<Tok>, Str> {
+    Ok(tokens(sql)?.iter().map(fn(t) { t.tok }).to_list())
+}
+
+test "tokens" {
+    assert_eq(toks(r#"select "a ""b" , [c d]`e`"#)?, [
+        .Word("SELECT"), .Quoted(r#"a "b"#), .Sign(","), .Quoted("c d"), .Quoted("e"), .End,
+    ])
+    assert_eq(toks("'it''s' x'0aFF' 12 0x1F .5 1.e2 9223372036854775808")?, [
+        .Constant(.Text("it's")), .Constant(.Blob(bytes([u8(10), 255]))), .Constant(.Integer(12)),
+        .Constant(.Integer(31)), .Constant(.Real(0.5)), .Constant(.Real(100.0)),
+        .Constant(.Real(9223372036854775808.0)), .End,
+    ])
+    assert_eq(toks("a<=b--c\n||/* d */?? 12 ?3 /* e")?, [
+        .Word("A"), .Sign("<="), .Word("B"), .Sign("||"), .Parameter(None), .Parameter(None),
+        .Constant(.Integer(12)), .Parameter(Some(3)), .End,
+    ])
+    for wrong in ["'a", "x'0'", "x'0g'", "1a", "1e", "0x", "0x12345678123456789", "a # b", "!"] {
+        assert(tokens(wrong) is Err(_), wrong)
+    }
+}
