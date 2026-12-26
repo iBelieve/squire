@@ -181,6 +181,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Hold the prelude and the reader of data files (`lang/src/sqd.sq`) to the limits on CRAP scores and repeats, as `squire test` and `squire check` hold other code. Rust's tests cover them, and they do not measure which ways they go.
 - Give a program's code outside functions a CRAP score. Tests do not run it, so nothing says that it is risky.
 - Add `example` lines, and count one as the test that an export needs.
+- Let a test say that it should fail, and with which message. An export that only ends the program, like `exit` in `components/wasi.sq`, cannot be tested now, so it needs no test.
 - See that a function is pure when a closure of its changes only what the function made and passes to it, as in `xs.iter().reduce(StrBuilder(), fn(b, x) { b.push(x); b })`. It counts as not pure now.
 - See what a function in a global `let` does. A call of one counts as not pure now, whatever it does.
 - Let `drop` count only where it can run. A function that makes a resource and gives it back counts as running its `drop`. `fn wrap<T>(own x: T) -> Option<T> { Some(x) }` counts as pure only if its arguments are, for the same reason.
