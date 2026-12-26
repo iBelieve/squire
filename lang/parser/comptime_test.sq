@@ -40,6 +40,7 @@ test "functions with comptime type parameters" {
 test "names without their modules" {
     assert_eq(without_modules("geometry/Point<a/b/Line, Int>"), "Point<Line, Int>")
     assert_eq(without_modules("(Int, fn(geometry/Point) -> Str)"), "(Int, fn(Point) -> Str)")
+    assert_eq(without_modules("Map<Str, a:my-shapes/geometry/Point>"), "Map<Str, Point>")
 }
 
 test "how deep a type is" {
