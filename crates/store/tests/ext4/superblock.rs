@@ -176,6 +176,12 @@ fn a_copy_is_found() {
             (lost(&good), format!("{what}, lost what is free")),
             (half, format!("{what}, lost its second half")),
         ] {
+            if args.iter().any(|arg| arg.contains("sparse_super2")) && what.ends_with("half") {
+                // That says which two groups have copies.
+                let (_, result) = read(&disk, &["walk", "0"], &what);
+                assert_eq!(result, Err(NONE.into()), "{what}");
+                continue;
+            }
             same(&walk(&disk, &what), &whole, &what);
             let mut machine = Machine::on(&disk);
             assert_eq!(run(&mut machine, &["change"], &what), Err(LOST.into()), "{what}");
@@ -322,5 +328,65 @@ fn what_was_replaced_does_not_come_back() {
         fs::write(&path, &old[..]).unwrap();
         tool(Command::new(&mkfs).args(["-F", bits]).arg(&path), &[0]);
         none(fs::read(&path).unwrap(), "a FAT file system");
+    }
+}
+
+/// A file can have anything in it, such as a copy that says what its writer
+/// wants. None is looked for where a disk keeps files.
+#[test]
+fn a_file_is_not_taken_for_a_copy() {
+    let Some(judges) = judges("ext4-forged") else {
+        return;
+    };
+    let with = |rest: &[&'static str]| [&["-q", "-F", "-t", "ext4"], rest].concat();
+    // Disks with no copy where others have one: these have one block group, and
+    // the last has copies in two others.
+    for (args, megabytes) in [
+        (MKE2FS_ARGS.to_vec(), 64),
+        (with(&["-b", "2048", "-O", "^metadata_csum"]), 30),
+        (with(&["-b", "1024", "-O", "sparse_super2,^resize_inode"]), 64),
+    ] {
+        let what = format!("{args:?}");
+        let mut disk = judges.empty(&args, megabytes).to_vec();
+        let real = copies(&disk);
+        // With its own copies damaged, all blocks that any other disk has
+        // copies in get what looks like one.
+        for at in &real {
+            disk[at + 0x38] ^= 1;
+        }
+        let first = disk[START..2 * START].to_vec();
+        let mut forged = 0;
+        for shift in 0..6 {
+            let (block, groups) = (START << shift, [1, 3, 5, 7, 9, 25, 27, 49]);
+            for group in groups {
+                let start = (usize::from(shift == 0) + group * (block * 8).min(65528)) * block;
+                if start + START > disk.len() || real.contains(&start) {
+                    continue;
+                }
+                let copy = &mut disk[start..start + START];
+                copy.copy_from_slice(&first);
+                copy[0x18] = shift as u8;
+                copy[0x14] = u8::from(shift == 0);
+                copy[0x20..0x24].copy_from_slice(&((block * 8).min(65528) as u32).to_le_bytes());
+                copy[0x5a] = group as u8;
+                // Copies in all groups, and no checksums.
+                copy[0x5d] &= !2;
+                copy[0x64] &= !1;
+                copy[0x65] &= !4;
+                let inodes = u32::from_le_bytes(copy[0x28..0x2c].try_into().unwrap());
+                let blocks = megabytes * 1024 * 1024 / block;
+                let count = (blocks - usize::from(shift == 0)).div_ceil((block * 8).min(65528)) as u32;
+                copy[0x4..0x8].copy_from_slice(&(blocks as u32).to_le_bytes());
+                copy[..4].copy_from_slice(&(inodes * count).to_le_bytes());
+                forged += 1;
+            }
+        }
+        assert!(forged > 0, "{what}");
+        for command in [&["walk", "0"][..], &["change"]] {
+            let mut machine = Machine::on(&lost(&Arc::new(disk.clone())));
+            let result = run(&mut machine, command, &what);
+            assert_eq!(result, Err(NONE.into()), "{what}: {command:?}");
+            assert!(machine.log.is_empty(), "{what}");
+        }
     }
 }

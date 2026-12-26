@@ -98,6 +98,7 @@ pub fn formatted(format: Format) -> Result<Memory, Str> {
         (0x10, 2 * INODES - 10),
         (0x14, 1),
         (0x20, PER_GROUP),
+        (0x24, PER_GROUP),
         (0x28, INODES),
         (0x4c, 1),
         // It has a journal, extents and types in folders, and files of 2 GiB.
