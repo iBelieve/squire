@@ -7,7 +7,7 @@ use @/fakes/ImportParam
 let READER = [
     "record SqdValue {{ text: Str }}",
     "record SqdFields {{ text: Str }}",
-    "fn read_sqd<T>(text: Str, read: fn(SqdValue) -> Result<T, Str>, _schema: Str) -> Result<T, Str> {{ await read(SqdValue {{ text }}) }}",
+    "fn parse_sqd<T>(text: Str, read: fn(SqdValue) -> Result<T, Str>, _schema: Str) -> Result<T, Str> {{ await read(SqdValue {{ text }}) }}",
     "fn SqdValue.fields(self, _of: Str, _names: List<Str>) -> Result<SqdFields, Str> {{ Ok(SqdFields {{ text: self.text }}) }}",
     "fn SqdValue.one_of(self, _names: List<Str>) -> Result<Str, Str> {{ Ok(self.text) }}",
     "fn SqdValue.held(self) -> Result<SqdValue, Str> {{ Ok(self) }}",
@@ -21,12 +21,12 @@ let READER = [
     "fn sqd_str(value: SqdValue) -> Result<Str, Str> {{ Ok(value.text) }}",
     "fn SqdValue.wrong(self, _wanted: Str) -> Str {{ self.text }}",
     // As lang/src/sqd.sq reads each type.
-    "fn sqd_value<comptime T>(value: SqdValue) -> Result<T, Str> {{",
+    "fn sqd_as<comptime T>(value: SqdValue) -> Result<T, Str> {{",
     "    match T.kind {{",
     "        .Str => sqd_str(value),",
     "        .Int => sqd_integer(value),",
-    "        .Option(_) => sqd_option(value, fn(held) {{ sqd_value(held) }}),",
-    "        .List(_) => sqd_list(value, fn(item) {{ sqd_value(item) }}),",
+    "        .Option(_) => sqd_option(value, fn(held) {{ sqd_as(held) }}),",
+    "        .List(_) => sqd_list(value, fn(item) {{ sqd_as(item) }}),",
     "        .Record => sqd_record(value),",
     "        .Enum => sqd_case(value),",
     "    }}",
@@ -34,8 +34,8 @@ let READER = [
     "fn sqd_integer<comptime T>(value: SqdValue) -> Result<T, Str> {{ if T.name == \"Int\" {{ sqd_int(value) }} else {{ sqd_u8(value) }} }}",
     "fn sqd_field<comptime F>(fields: SqdFields, field: Str) -> Result<F, Str> {{",
     "    match F.kind {{",
-    "        .List(_) => fields.items(field, fn(item) {{ sqd_value(item) }}),",
-    "        _ => fields.one(field, fn(one) {{ sqd_value(one) }}),",
+    "        .List(_) => fields.items(field, fn(item) {{ sqd_as(item) }}),",
+    "        _ => fields.one(field, fn(one) {{ sqd_as(one) }}),",
     "    }}",
     "}}",
     "fn sqd_record<comptime T>(value: SqdValue) -> Result<T, Str> {{",
@@ -59,7 +59,7 @@ let READER = [
     "            }}",
     "        }} else if c.holds == \"one\" {{",
     "            if case == \".{{c.name}}(...)\" {{",
-    "                return Ok(c.make(f, sqd_value(value.held()?)?))",
+    "                return Ok(c.make(f, sqd_as(value.held()?)?))",
     "            }}",
     "        }} else if case == \".{{c.name}} {{{{ ... }}}}\" {{",
     "            var names: List<Str> = []",
@@ -213,7 +213,7 @@ fn reads(types: Str) -> List<(Str, Str)> { [("", "{types}\nfn f(s: Str) {{ let _
 test "a record of data has a function that reads it" {
     let types = "enum Level {{ Low, High }}\nenum From {{ Kernel, Device(Str), Area {{ width: U8, at: List<Int> }} }}\nrecord T {{ level: Level = .Low, from: From, note: Option<Str>, sizes: List<List<Int>>, more: List<T> = [] }}"
     let texts = texts_of(reads(types), None)?
-    for name in ["T.from_sqd", "sqd reader/sqd_value for T", "sqd reader/sqd_record for T", "sqd reader/sqd_case for Level", "sqd reader/sqd_case for From", "sqd reader/sqd_value for List<Int>", "a:p/T", "sqd reader/sqd_u8"] {
+    for name in ["T.from_sqd", "sqd reader/sqd_as for T", "sqd reader/sqd_record for T", "sqd reader/sqd_case for Level", "sqd reader/sqd_case for From", "sqd reader/sqd_as for List<Int>", "a:p/T", "sqd reader/sqd_u8"] {
         assert(texts.contains(name), "{name} is not in {texts}")
     }
     // The calls can be in tests and methods too.

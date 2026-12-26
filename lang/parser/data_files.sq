@@ -117,7 +117,7 @@ fn Readers.function(self, name: Str, receiver: Option<Type>, param: (Str, Str), 
     self.functions.push(stmt(.Fn(def)))
 }
 
-/// Fail if no data file can hold a `ty`, saying why. sqd.sq's `sqd_value` reads one that can.
+/// Fail if no data file can hold a `ty`, saying why. sqd.sq's `sqd_as` reads one that can.
 fn Readers.check(self, ty: Type) -> Result<Nil, Str> {
     let (name, given) = match ty {
         .Named { name, args: given } => (name.means, given),
@@ -253,7 +253,7 @@ fn Readers.function_of(self, def: TypeDef, full: Str, package: Option<Str>) -> R
         ret: None,
         symmetric: [],
         requires: [],
-        body: value(call(in_reader("sqd_value"), [variable("value")])),
+        body: value(call(in_reader("sqd_as"), [variable("value")])),
         of_layout: false,
         builtin: None,
         note: FunctionNote.new(),
@@ -262,6 +262,6 @@ fn Readers.function_of(self, def: TypeDef, full: Str, package: Option<Str>) -> R
         end: 0,
     }
     let given = [variable("text"), expr(.Fn(read)), text(schema)]
-    self.function(full, Some(ty), ("text", "Str"), ty, call(in_reader("read_sqd"), given))
+    self.function(full, Some(ty), ("text", "Str"), ty, call(in_reader("parse_sqd"), given))
     Ok(nil)
 }

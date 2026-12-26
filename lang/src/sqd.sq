@@ -48,7 +48,7 @@ class SqdScanner {
 
 // The data file `text`, as `read` reads the record it holds. `schema` is what
 // a file's first line can call that record.
-fn read_sqd<T>(text: Str, read: sync fn(SqdValue) -> Result<T, Str>, schema: Str) -> Result<T, Str> {
+fn parse_sqd<T>(text: Str, read: sync fn(SqdValue) -> Result<T, Str>, schema: Str) -> Result<T, Str> {
     let scanner = SqdScanner { text, end: text.byte_len(), at: 0, line: 1, nesting: 0 }
     scanner.schema_line(schema)?
     let entries = scanner.entries(false)?
@@ -594,15 +594,15 @@ fn SqdFields.items<T>(self, field: Str, read: sync fn(SqdValue) -> Result<T, Str
 }
 
 // What a data file says a `T` is, for each kind of type it can hold.
-fn sqd_value<comptime T>(value: SqdValue) -> Result<T, Str> {
+fn sqd_as<comptime T>(value: SqdValue) -> Result<T, Str> {
     match T.kind {
         .Bool => sqd_bool(value),
         .Float => sqd_float(value),
         .Char => sqd_char(value),
         .Str => sqd_str(value),
         .Int => sqd_integer(value),
-        .Option(_) => sqd_option(value, fn(held) { sqd_value(held) }),
-        .List(_) => sqd_list(value, fn(item) { sqd_value(item) }),
+        .Option(_) => sqd_option(value, fn(held) { sqd_as(held) }),
+        .List(_) => sqd_list(value, fn(item) { sqd_as(item) }),
         .Record => sqd_record(value),
         .Enum => sqd_case(value),
     }
@@ -631,8 +631,8 @@ fn sqd_integer<comptime T>(value: SqdValue) -> Result<T, Str> {
 // The field `field` of a record or a case: a list has a line for each of its items.
 fn sqd_field<comptime F>(fields: SqdFields, field: Str) -> Result<F, Str> {
     match F.kind {
-        .List(_) => fields.items(field, fn(item) { sqd_value(item) }),
-        _ => fields.one(field, fn(one) { sqd_value(one) }),
+        .List(_) => fields.items(field, fn(item) { sqd_as(item) }),
+        _ => fields.one(field, fn(one) { sqd_as(one) }),
     }
 }
 
@@ -659,7 +659,7 @@ fn sqd_case<comptime T>(value: SqdValue) -> Result<T, Str> {
             }
         } else if c.holds == "one" {
             if case == ".{c.name}(...)" {
-                return Ok(c.make(f, sqd_value(value.held()?)?))
+                return Ok(c.make(f, sqd_as(value.held()?)?))
             }
         } else if case == ".{c.name} {{ ... }}" {
             var names: List<Str> = []

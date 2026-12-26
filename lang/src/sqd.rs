@@ -372,10 +372,10 @@ mod tests {
             "record SqdValue { a: Int }
             enum SqdNode { Bool, Name }
             const MAX = 1
-            fn read_sqd(x: Int) -> Int { x }
+            fn parse_sqd(x: Int) -> Int { x }
             fn sqd_int(x: Int) -> Int { x + MAX }
             test \"t\" {
-                assert_eq(SqdValue.from_sqd(\"a: 2\"), Ok(SqdValue { a: read_sqd(sqd_int(1)) }))
+                assert_eq(SqdValue.from_sqd(\"a: 2\"), Ok(SqdValue { a: parse_sqd(sqd_int(1)) }))
                 assert_eq(SqdNode.Bool == .Name, false)
             }",
         );
