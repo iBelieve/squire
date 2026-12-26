@@ -1,5 +1,6 @@
 // Tests of what comptime made of a program, as code (expand.sq), of checked programs.
 use @/checks_test/{begun, sources}
+use @/parser/parse
 use @/run_value/{int_value, list_value}
 
 let MADE = [
@@ -49,4 +50,35 @@ test "names lose only their module" {
     assert_eq(found.iter().map(fn(one) { one.name }).to_list(), ["route for \"/api/users\"", "A"])
     assert_eq(found[0].code, "fn route for \"/api/users\"(_path: Str) -> Url {{\n    Url {{ host: \"/api/users\" }}\n}}")
     assert_eq(found[1].code, "const A: List<Url> = []")
+}
+
+let CASES = [
+    r"enum Shape { Dot, Circle(Int), Box { w: Int, h: Int } }",
+    r"fn sizes<comptime T>(x: T) -> List<Int> {",
+    r"    var out: List<Int> = []",
+    r"    match T.kind {",
+    r"        .Enum => {",
+    r"            comptime for c in T.cases {",
+    r"                if x.is(c) {",
+    r"                    comptime for f in c.fields { out.push(x.field(f)) }",
+    r#"                } else if c.holds == "nothing" {"#,
+    r"                    out.push(0)",
+    r"                }",
+    r"                if !x.is(c) { out.push(-1) }",
+    r"                let made: T = c.make(f, 7)",
+    r"                if made.is(c) { out.push(1) }",
+    r"            }",
+    r"        }",
+    r"        _ => out.push(2),",
+    r"    }",
+    r"    out",
+    r"}",
+    r"print(sizes(Shape.Box { w: 1, h: 2 }))",
+].join("\n")
+
+test "what reflection makes of a copy is code that parses" {
+    let found = begun().checked_file(CASES).program().expanded([])
+    assert_eq(found[0].name, "sizes for Shape")
+    let one_word = found[0].code.replace(from: "sizes for Shape(", to: "sizes_for_shape(")
+    assert(parse(one_word, line: 1, shared: false) is Ok(_), one_word)
 }
