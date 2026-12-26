@@ -1,12 +1,14 @@
 // Checking as the rest of the compiler asks for it: code by itself, or a program's
 // files with what they import, one after another, each with what those before it
 // define.
+use @/api/{Api, Known, api}
 use @/changes/Input
 use @/checker/Checker
 use @/compiling/{Given, Kept}
 use @/data_files/with_readers
 use @/fakes/Import
 use @/lexer/Pos
+use @/own_code/OwnCode
 use @/package/{Placed, Problem, Program, Sources, code_only, forget_parsed, parsed}
 use @/program/{Checked, Shown}
 use @/purity/{Pure, Purity}
@@ -55,12 +57,14 @@ pub class Session {
     /// seed reads, until a seed knows `const` (TODO.md).
     var keeps_data_lets: Bool,
     kept: Kept,
+    /// The code of the program that was checked last, if it was one of files.
+    var own_code: Option<OwnCode>,
 }
 
-pub fn Session.new() -> Session { Session { checker: Checker.new(), input: None, purity: None, program: None, keeps_data_lets: false, kept: Kept.new() } }
+pub fn Session.new() -> Session { Session { checker: Checker.new(), input: None, purity: None, program: None, keeps_data_lets: false, kept: Kept.new(), own_code: None } }
 
 /// Another whose checker knows what this one's does.
-pub fn Session.fork(self) -> Session { Session { checker: self.checker.fork(), input: None, purity: None, program: None, keeps_data_lets: false, kept: self.kept.fork() } }
+pub fn Session.fork(self) -> Session { Session { checker: self.checker.fork(), input: None, purity: None, program: None, keeps_data_lets: false, kept: self.kept.fork(), own_code: None } }
 
 /// Parse and check code that is no file, whose first line is number `line`: all that is
 /// wrong with it is the first thing found. If it is the code made for a world's imports,
@@ -72,7 +76,7 @@ pub fn Session.code(self, source: Str, line: U32, waits: Option<List<Bool>>) -> 
     self.checker.made_lines = if waits is Some(_) { (0, NO_LINE) } else { (0, 0) }
     self.checker.import_waits = list(waits.unwrap_or([]))
     self.checker.data_lets = true
-    let checked = self.check(stmts.iter().map(fn(stmt) { Placed { file: 0, stmt, in_library: false, in_fake: false } }).to_list(), wants_all: false)?
+    let checked = self.check(stmts.iter().map(fn(stmt) { Placed { file: 0, stmt, in_library: false, in_fake: false } }).to_list(), None, wants_all: false)?
     if waits is Some(_) {
         self.kept.keep_last()
     }
@@ -107,7 +111,7 @@ pub fn Session.files(self, world: Option<World>, wants_all: Bool) -> Result<Writ
         // The program that uses it has the timer that time limits wait with.
         checker.has_timer = true
     }
-    let Some(of) = world else { return self.check(read.stmts, wants_all) }
+    let Some(of) = world else { return self.check(read.stmts, Some(sources), wants_all) }
     let program = read.fit_fakes(of.imports).map_err(refused)?
     let made = code_only(of.preamble, of.line).map_err(fn(e) { refused([Problem { at: e.at, message: e.message, is_syntax: true }]) })?
     var stmts = made.iter().map(fn(stmt) { Placed { file: sources.files.len() + 1, stmt, in_library: false, in_fake: false } }).to_list()
@@ -125,7 +129,7 @@ pub fn Session.files(self, world: Option<World>, wants_all: Bool) -> Result<Writ
     checker.import_waits = list(of.waits)
     checker.top_never = Some(TOP_NEVER)
     checker.top_fails = true
-    let result = self.check(stmts, wants_all)
+    let result = self.check(stmts, Some(sources), wants_all)
     checker.top_never = None
     checker.top_fails = false
     result
@@ -144,7 +148,8 @@ fn lines_of(sources: Sources, file: Int) -> (U32, U32) {
     (sources.files[file].line, match sources.files.get(file + 1) { Some(next) => next.line, None => NO_LINE })
 }
 
-fn Session.check(self, program: List<Placed>, wants_all: Bool) -> Result<Writer, Refusal> {
+/// Check `program`, whose files are `sources`, if it is one of files.
+fn Session.check(self, program: List<Placed>, sources: Option<Sources>, wants_all: Bool) -> Result<Writer, Refusal> {
     let checker = self.checker
     let stmts = program.iter().map(fn(one) { one.stmt }).to_list()
     let Checked { input, shown } = checker.check(stmts, wants_all).map_err(fn(problems) { Refusal { problems, todos: checker.todos, incomplete: false } })?
@@ -169,6 +174,7 @@ fn Session.check(self, program: List<Placed>, wants_all: Bool) -> Result<Writer,
     }
     self.input = Some(input)
     self.purity = Some(purity)
+    self.own_code = sources.map(fn(files) { OwnCode.new(files, placed) })
     Ok(writer)
 }
 
@@ -224,11 +230,23 @@ pub fn Session.stays_inside(self, name: Str) -> Bool { self.purity().stays_insid
 
 /// Forget what the last input defined.
 pub fn Session.undo(self) {
+    self.own_code = None
     self.purity = None
     if let Some(input) = take(self.input) {
         input.undo(self.checker)
         self.kept.undo()
     }
+}
+
+/// The own code of the program last checked.
+pub fn Session.program(self) -> OwnCode { self.own_code.expect("a program of files was checked") }
+
+/// What the program last checked offers, or only its file `module` (api.sq).
+pub fn Session.api(self, module: Option<Str>, package: Option<Str>) -> Result<Api, List<Problem>> {
+    let program = parsed(self.program().sources).map_err(fn(e) { [e] })?
+    let found = api(program, module, package, Some(Known { checker: self.checker, purity: self.purity() }))
+    forget_parsed()
+    found
 }
 
 /// The module that the program last checked compiles to, in pieces.

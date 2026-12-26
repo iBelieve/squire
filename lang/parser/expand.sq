@@ -1,0 +1,43 @@
+// What comptime made of a program, as code: `squire expand` prints it.
+//
+// Each `const` with the value it was built to, and each copy of a function with comptime
+// parameters (`show for Point`, `rotate for 7`), whose code has a `comptime for`'s body once
+// for each round. A copy is printed as the checker made it: a comptime parameter's uses hold
+// its value, and its own name has a `_` before it.
+use @/as_code/{short, type_code}
+use @/package/Placed
+use @/tree/{Name, Type}
+
+/// One thing comptime made.
+pub record Expanded {
+    /// The line of what it is made from.
+    line: U32,
+    /// The const's or the copy's name.
+    name: Str,
+    code: Str,
+}
+
+/// What comptime made of `program`, checked code, in its order. `values` has the value of
+/// each const as code, or why it has none.
+pub fn expanded(program: List<Placed>, values: Map<Str, Result<Str, Str>>) -> List<Expanded> {
+    var all: List<Expanded> = []
+    for one in program {
+        match one.stmt.kind {
+            .Let { name, ty, .. } if one.stmt.comptime =>
+                all.push(Expanded { line: one.stmt.at.line, name: short(name.means), code: const_code(name, ty, values.get(name.means).unwrap_or(Err("is not built"))) }),
+            .Fn(def) if def.is_copy() => {
+                let name = match def.name { Some(given) => short(given.means), None => "" }
+                all.push(Expanded { line: def.at.line, name, code: def.code(0) })
+            }
+            _ => {}
+        }
+    }
+    all
+}
+
+fn const_code(name: Name, ty: Option<Type>, value: Result<Str, Str>) -> Str {
+    match value {
+        Ok(code) => "const {short(name.means)}{type_code(ty)} = {code}",
+        Err(why) => "// {short(name.means)}{type_code(ty)} {why}",
+    }
+}
