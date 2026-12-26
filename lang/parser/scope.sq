@@ -1,5 +1,6 @@
 // Names inside functions: what each is, whether code uses it, and what was moved
 // out of it.
+use @/borrowing/Borrower
 use @/builtins/builtin
 use @/checker/Checker
 use @/known/{Global, Kind, Slot}
@@ -173,6 +174,8 @@ pub class FnContext {
     /// How many scopes were open around it: variables in those are captured, not
     /// its own.
     base: Int,
+    /// If it can use the resources around it (borrowing.sq): what it does of them.
+    borrower: Option<Borrower>,
     /// If it yields, the type of what it yields.
     yields: Option<Ty>,
     /// Whether that goes in the Stream it makes.
