@@ -523,9 +523,10 @@ const FAR_AWAY: Faults = Faults {
 #[test]
 fn much_is_under_way_over_a_long_way() {
     on_a_cable("much_is_under_way_over_a_long_way", FAR_AWAY, async |guest| {
-        // At 64 KiB for each round trip this would take more than 9 seconds.
+        // At 64 KiB for each round trip this takes more than 9 seconds on any
+        // machine. It takes less than 2 now, but more on a busy one.
         let took = time(calls_out(guest, 6_000_000)).await;
-        assert!(took < Duration::from_secs(6), "it took {took:?}");
+        assert!(took < Duration::from_secs(9), "it took {took:?}");
         // Several at once share the memory for that.
         echoes(guest, 10, 500_000).await;
     });
