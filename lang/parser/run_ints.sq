@@ -1,0 +1,224 @@
+// Operators on the interpreter's values, but for those that compare what is no number.
+//
+// An integer is kept as an Int with the same number, and a U64 as one with the same bits.
+use @/run_value/Value
+use @/tree/Op as Sign
+use @/types/Width
+
+let TRUE = Value.Bool(true)
+let FALSE = Value.Bool(false)
+
+pub fn bool_value(b: Bool) -> Value { if b { TRUE } else { FALSE } }
+
+/// `a op b`, of two Ints.
+pub fn ints(sign: Sign, a: Int, b: Int) -> Result<Value, Str> {
+    let n = match sign {
+        .Add => {
+            let sum = a.wrapping_add(b)
+            if (a ^ sum) & (b ^ sum) < 0 {
+                return overflow(sign, .S64)
+            }
+            sum
+        }
+        .Sub => {
+            let left = a.wrapping_sub(b)
+            if (a ^ b) & (a ^ left) < 0 {
+                return overflow(sign, .S64)
+            }
+            left
+        }
+        .Less => return Ok(bool_value(a < b)),
+        .Equal => return Ok(bool_value(a == b)),
+        .NotEqual => return Ok(bool_value(a != b)),
+        .Greater => return Ok(bool_value(a > b)),
+        .LessOrEqual => return Ok(bool_value(a <= b)),
+        .GreaterOrEqual => return Ok(bool_value(a >= b)),
+        .BitAnd => a & b,
+        .BitOr => a | b,
+        .BitXor => a ^ b,
+        .Mul => match product(a, b) { Some(n) => n, None => return overflow(sign, .S64) },
+        .Div | .Rem => {
+            if b == 0 {
+                return Err("division by zero")
+            }
+            if b == -1 {
+                // Only the least Int has nothing opposite.
+                if sign is .Div && a == a.wrapping_mul(-1) && a != 0 {
+                    return overflow(sign, .S64)
+                }
+                if sign is .Div { -a } else { 0 }
+            } else if sign is .Div { a / b } else { a % b }
+        }
+        .ShiftLeft => a << shift(b, .S64)?,
+        .ShiftRight => a >> shift(b, .S64)?,
+        _ => return Err(bad(sign)),
+    }
+    Ok(.Integer { width: .S64, n })
+}
+
+fn overflow(sign: Sign, width: Width) -> Result<Value, Str> { Err("{width.name()} overflow in {sign.shown()}") }
+
+fn bad(sign: Sign) -> Str { "bad operands for {sign.shown()}" }
+
+/// How far a shift goes, if that is less than the integer has bits.
+fn shift(by: Int, width: Width) -> Result<Int, Str> { if by >= 0 && by < width.bits() { Ok(by) } else { Err("cannot shift {width.a_name()} by {by}: it has {width.bits()} bits") } }
+
+/// `a * b`, if that is an Int.
+fn product(a: Int, b: Int) -> Option<Int> symmetric(a, b) {
+    let n = a.wrapping_mul(b)
+    if is_small(a) && is_small(b) || b == 0 {
+        return Some(n)
+    }
+    // The least Int is its own opposite.
+    if b == -1 {
+        return if n == a && a != 0 { None } else { Some(n) }
+    }
+    if n / b == a && n % b == 0 { Some(n) } else { None }
+}
+
+/// Whether the product of two such is an Int.
+fn is_small(n: Int) -> Bool { n >= -0x7fff_ffff && n <= 0x7fff_ffff }
+
+/// The integer `n` of this width, if it has that. (Of a U64, that is one below 2^63.)
+pub fn fitting(width: Width, n: Int) -> Option<Value> {
+    let fits = match width {
+        .S64 => true,
+        .U64 => n >= 0,
+        _ => n >= least(width) && n <= most(width),
+    }
+    if fits { Some(.Integer { width, n }) } else { None }
+}
+
+/// The least and the greatest number of one of less than 64 bits.
+fn least(width: Width) -> Int { if width.signed() { -1 << (width.bits() - 1) } else { 0 } }
+
+fn most(width: Width) -> Int { (1 << (if width.signed() { width.bits() - 1 } else { width.bits() })) - 1 }
+
+/// The integer of this width with the low bits of `n`.
+pub fn low_bits(width: Width, n: Int) -> Value {
+    let kept = match width {
+        .S64 | .U64 => n,
+        _ => {
+            let low = n & ((1 << width.bits()) - 1)
+            if width.signed() && low > most(width) { low - (1 << width.bits()) } else { low }
+        }
+    }
+    .Integer { width, n: kept }
+}
+
+/// How an integer of this width shows.
+pub fn shown_integer(width: Width, n: Int) -> Str { if width is .U64 { "{n.unsigned()}" } else { "{n}" } }
+
+/// `a op b`, where `a` is of this width, and so is `b`, but for how far a shift goes.
+pub fn sized(sign: Sign, width: Width, a: Int, b: Int) -> Result<Value, Str> {
+    match sign {
+        .Equal => return Ok(bool_value(a == b)),
+        .NotEqual => return Ok(bool_value(a != b)),
+        .BitAnd => return Ok(.Integer { width, n: a & b }),
+        .BitOr => return Ok(.Integer { width, n: a | b }),
+        .BitXor => return Ok(.Integer { width, n: a ^ b }),
+        .ShiftLeft => return Ok(low_bits(width, a << shift(b, width)?)),
+        .ShiftRight if width is .U64 => return Ok(.Integer { width, n: (a.unsigned() >> shift(b, width)?).signed() }),
+        .ShiftRight => return Ok(.Integer { width, n: a >> shift(b, width)? }),
+        _ => {}
+    }
+    if width is .U64 {
+        return of_u64s(sign, a: a.unsigned(), b: b.unsigned())
+    }
+    if sign is .Mul && width.bits() < 64 && product(a, b) is None {
+        return overflow(sign, width)
+    }
+    match ints(sign, a, b)? {
+        .Integer { n, .. } => match fitting(width, n) { Some(value) => Ok(value), None => overflow(sign, width) },
+        value => Ok(value),
+    }
+}
+
+/// `a op b`, of two U64s.
+fn of_u64s(sign: Sign, a: U64, b: U64) -> Result<Value, Str> {
+    let n = match sign {
+        .Less => return Ok(bool_value(a < b)),
+        .LessOrEqual => return Ok(bool_value(a <= b)),
+        .Greater => return Ok(bool_value(a > b)),
+        .GreaterOrEqual => return Ok(bool_value(a >= b)),
+        .Add => {
+            let sum = a.wrapping_add(b)
+            if sum < a {
+                return overflow(sign, .U64)
+            }
+            sum
+        }
+        .Sub => {
+            if a < b {
+                return overflow(sign, .U64)
+            }
+            a - b
+        }
+        .Mul => {
+            let n = a.wrapping_mul(b)
+            if b != 0 && (n / b != a || n % b != 0) {
+                return overflow(sign, .U64)
+            }
+            n
+        }
+        .Div | .Rem if b == 0 => return Err("division by zero"),
+        .Div => a / b,
+        .Rem => a % b,
+        _ => return Err(bad(sign)),
+    }
+    Ok(.Integer { width: .U64, n: n.signed() })
+}
+
+/// `a op b`, of two Floats.
+pub fn floats(sign: Sign, a: Float, b: Float) -> Result<Value, Str> {
+    Ok(match sign {
+        .Add => .Float(a + b),
+        .Sub => .Float(a - b),
+        .Mul => .Float(a * b),
+        .Div => .Float(a / b),
+        .Rem => .Float(a % b),
+        .Less => bool_value(a < b),
+        .LessOrEqual => bool_value(a <= b),
+        .Greater => bool_value(a > b),
+        .GreaterOrEqual => bool_value(a >= b),
+        .Equal => bool_value(a == b),
+        .NotEqual => bool_value(a != b),
+        _ => return Err(bad(sign)),
+    })
+}
+
+/// `&`, `|` or `^`, of two masks, or of what two secret Bools are.
+pub fn bitwise(sign: Sign, a: Value, b: Value) -> Result<Value, Str> {
+    match (sign, a, b) {
+        (.BitAnd, .Mask16(x), .Mask16(y)) => Ok(.Mask16(x & y)),
+        (.BitOr, .Mask16(x), .Mask16(y)) => Ok(.Mask16(x | y)),
+        (.BitXor, .Mask16(x), .Mask16(y)) => Ok(.Mask16(x ^ y)),
+        (.BitAnd, .Bool(x), .Bool(y)) => Ok(bool_value(x && y)),
+        (.BitOr, .Bool(x), .Bool(y)) => Ok(bool_value(x || y)),
+        (.BitXor, .Bool(x), .Bool(y)) => Ok(bool_value(x != y)),
+        _ => Err(bad(sign)),
+    }
+}
+
+/// `-value`.
+pub fn negated(value: Value) -> Result<Value, Str> {
+    match value {
+        .Integer { width: .S64, n } => if n == n.wrapping_mul(-1) && n != 0 { Err("Int overflow") } else { Ok(.Integer { width: .S64, n: -n }) },
+        // Of an unsigned one, only 0 has an opposite.
+        .Integer { width: .U64, n } => if n == 0 { Ok(value) } else { Err("U64 overflow in -") },
+        .Integer { width, n } => fitting(width, -n).ok_or("{width.name()} overflow in -"),
+        .Float(x) => Ok(.Float(-x)),
+        _ => Err("bad operand"),
+    }
+}
+
+/// `!value`.
+pub fn flipped(value: Value) -> Result<Value, Str> {
+    match value {
+        .Bool(b) => Ok(bool_value(!b)),
+        .Integer { width, n } => Ok(low_bits(width, !n)),
+        .Mask16(m) => Ok(.Mask16(!m)),
+        .Secret(of) => Ok(.Secret(flipped(of)?)),
+        _ => Err("bad operand"),
+    }
+}

@@ -1,0 +1,30 @@
+var m: Map<Str, Int> = Map()
+m.insert("a", 1)
+m.insert("b", 2)
+m["c"] = 3
+m["a"] += 10
+print(m, m["a"], m.get("z"), m.remove("b"), m.len(), m == m.copy())
+for (k, v) in m.iter() { print(k, v) }
+let s = Set.from([3, 1, 3].iter())
+print(s, s.contains(1), s.contains(2), [m.copy()])
+print(m["zz"])
+> Map { "a": 11, "c": 3 } 11 None Some(2) 2 true
+> a 11
+> c 3
+> Set { 3, 1 } true false [Map { "a": 11, "c": 3 }]
+> stops: assert: the map has no key zz
+---
+var m: Map<Int, Int> = Map()
+for i in 0..40 { m.insert(i * 7, i) }
+var sum = 0
+for i in 0..40 { sum += m[i * 7] }
+for i in 0..20 { let _ = m.remove(i * 14) }
+print(sum, m.len(), m.get(7), m.get(14))
+let same = Map.from([((1, "a"), 'x'), ((2, "b"), 'y')].iter())
+print(same[(2, "b")], same)
+var deep: Map<List<Int>, Set<Str>> = Map()
+deep.insert([1, 2], Set.from(["q"].iter()))
+print(deep, deep[[1, 2]].contains("q"))
+> 780 20 Some(1) None
+> y Map { (1, "a"): 'x', (2, "b"): 'y' }
+> Map { [1, 2]: Set { "q" } } true
