@@ -40,7 +40,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 ## The store (`system/store`)
 
 - Read and write a part of a file. It is all or nothing now, so changing one byte of a large file saves all of it again. `sftp` needs it too, to read a file over 1 MiB out of order or change a part of it.
-- Save the contents of large files without the journal. They go to the disk twice now, but nothing uses them before the last step, so only that has to be in it.
 - Run components larger than 4 MiB from the disk. The kernel's compiler has memory for about that much code, and the shell reads them whole, because the launcher takes a component as Bytes.
 - Erase files in the trash early when the disk is full. Until their 30 days are over, deleting files does not free any space, unless not even a block is left.
 - Keep files in the trash when the clock is wrong for a while. If it was behind when a file was deleted, or is ahead later, the file looks older than 30 days and is erased.
@@ -195,7 +194,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let the interpreter pass Streams between components. Only compiled ones can.
 - Let a Stream between components hold any type, not only bytes, and end with any error, not only a Str or none. Records and resources need a patch to Wasmtime.
 - Drop what a global held as soon as it gets a new value. Now a resource waits for the call that replaced it to end, so a call that never ends keeps them all. A field's old value drops at once. The REPL has to keep it until its input is done, to put it back if that fails.
-- Wait with giving a resource away to another component until nothing uses it. When one task passes on a handle that another uses in a call, the component model ends the program.
+- Wait with giving a resource away to another component until nothing uses it. When one task passes on a handle that another uses in a call, or that a call still uses which `within` or `first_of` stopped waiting for, the component model ends the program.
 - Notice code that takes a second lock in a function it was passed as a value or gets from a field. The checker follows only calls it knows by name. Two tasks that do this can wait for each other forever.
 - Refuse a condition of `until` that changes something. Other tasks that wait do not hear of the change.
 - Wake only the tasks whose condition may have changed. Now each task in `until` or waiting for a `Lock` looks again after each turn of another task.
@@ -233,7 +232,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## The shell and SSH
 
-- Stop a program with Ctrl-C on the serial port, as over SSH. Reading the port blocks the terminal while a command runs.
 - Restart the SSH server if it traps. It stays stopped now.
 - Copy files from and to the apps' zones with `scp` and `sftp`. They reach only the user's and the system's.
 - Keep the times and permissions of copied files (`scp -p`). The store cannot be told a time, and has no permissions.
@@ -241,5 +239,4 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## CI
 
-- Record in `lang/parser/seed.txt` which Rust made the seed, and make it with that one again. The check of the seed (`tools/seed.sh --verify`) fails after each new Rust until there is a new seed.
 - Make the boot tests in QEMU faster: they are the slowest jobs, with the unit tests.

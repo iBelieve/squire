@@ -113,6 +113,7 @@ fn Checker.function_body(self, def: Function, ty: Ty) -> Result<Nil, Str> {
         own_node: if error is Some(_) { self.unknowns.effects.fresh() } else { own_node },
         loops: 0,
         base: self.scopes.len(),
+        borrower: if def.name is None { self.borrowers.get(def.at) } else { None },
         yields: yielded,
         writes: error is Some(_),
         uses_lent: None,
@@ -120,6 +121,8 @@ fn Checker.function_body(self, def: Function, ty: Ty) -> Result<Nil, Str> {
         left: Moves.new(),
     }
     self.functions.push(context)
+    // The function could do to those what any that the call runs could: the run time keeps what is in use.
+    let of_call = match context.borrower { Some(borrower) => replace(self.lent_places, self.lent_places.slice(start: 0, end: borrower.before)), None => self.lent_places }
     // An `await` around a function does not reach into its body.
     let under = replace(self.under, [])
     self.open_params(name, def, params, at)?
@@ -135,10 +138,14 @@ fn Checker.function_body(self, def: Function, ty: Ty) -> Result<Nil, Str> {
     self.gives_no_loan(def.body, found)?
     self.result_given(def.body, found)?
     self.in_map_at = false
+    self.lent_places = list(of_call)
     self.walked = list(walked)
     let is_endless = replace(self.diverges, diverges)
     self.close_scope(is_checked: true)
     let _ = self.functions.pop()
+    if let Some(borrower) = context.borrower {
+        self.lend_to_work(borrower)
+    }
     self.last_lent = context.uses_lent
     self.under = list(under)
     if yielded is Some(_) {

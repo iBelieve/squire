@@ -13,7 +13,7 @@
 //!   through a null function reference, without a check of its own.
 //!
 //! - Memory made executable on purpose, page by page, for native code that
-//!   Wasmtime loads: the compiler component. It is read-only while
+//!   Wasmtime loads. It is read-only while
 //!   executable ([`make_executable`]), and only data again once Wasmtime is
 //!   done with it ([`make_data`]).
 //!

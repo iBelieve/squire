@@ -110,6 +110,10 @@ left:
     the work is over
     None
     ticket 7 is out of use
+    None
+    number 8
+    nobody has it
+    ticket 8 is out of use
     left ends
 stop-and-wait:
     job cleans up
