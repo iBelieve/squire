@@ -85,6 +85,10 @@ fake SetClock {
 // 2027-01-15 08:00.
 const THEN = u64(1_800_000_000) * SECOND
 
+fn setter(server: List<Str>, dns: Option<Str> = None) -> Setter {
+    Setter { config: Config { server, dns }, is_set: false, failed_last: None, pause: AFTER_FAILURE }
+}
+
 test "a machine with a clock asks nobody" {
     assert_eq(await run(["time", "schema squire:time/config/Config\nserver \"time.test\"\n"]), Ok(nil))
     assert_eq((asked, set_to), ([], None))

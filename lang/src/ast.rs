@@ -953,26 +953,6 @@ impl<T> Holds<T> {
         };
         one.into_iter().chain(fields.iter().map(|(_, ty)| ty))
     }
-
-    /// The same, each type changed by `f`, which can fail.
-    pub fn try_map<U, E>(&self, mut f: impl FnMut(&T) -> Result<U, E>) -> Result<Holds<U>, E> {
-        Ok(match self {
-            Holds::Nothing => Holds::Nothing,
-            Holds::One(ty) => Holds::One(f(ty)?),
-            Holds::Fields(fields) => Holds::Fields(
-                fields
-                    .iter()
-                    .map(|(name, ty)| Ok((name.clone(), f(ty)?)))
-                    .collect::<Result<_, E>>()?,
-            ),
-        })
-    }
-
-    /// The same, each type changed by `f`.
-    pub fn map<U>(&self, mut f: impl FnMut(&T) -> U) -> Holds<U> {
-        let Ok(holds) = self.try_map(|ty| Ok::<U, std::convert::Infallible>(f(ty)));
-        holds
-    }
 }
 
 /// A trait: `trait Show { fn show(self) -> Str }`. Its methods are

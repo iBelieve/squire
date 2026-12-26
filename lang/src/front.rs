@@ -1,8 +1,8 @@
 //! The part of the compiler that is written in Squire (`lang/parser`): its
-//! lexer, its parser, packages, its type checker, and what writes the module that a
-//! program compiles to. This is how the rest, in
-//! Rust, calls it, and reads what it gives: `lexer.rs` its tokens, `parser.rs`
-//! its syntax tree, `check.rs` what a checked program defines.
+//! lexer, its parser, packages, its type checker and its code generator. This
+//! is how the rest, in Rust, calls it, and reads what it gives: `lexer.rs` its
+//! tokens, `parser.rs` its syntax tree, `check.rs` what a checked program
+//! defines.
 //!
 //! It is a component. On a computer Wasmtime runs it in this process
 //! (`front/host.rs`); in the language's own component
@@ -24,7 +24,7 @@ use host as part;
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{component, component_for_browsers};
 
-/// What [`module`] is given.
+/// The types of its interface.
 pub use part::wire;
 
 use crate::check::Facts;

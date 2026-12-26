@@ -3,14 +3,13 @@
 //! Boots on aarch64, in QEMU's `virt` machine and on the Raspberry Pi 4 (what
 //! differs is in the device tree), prints to the PL011 UART, sets up a frame
 //! allocator, the MMU and a heap, takes a periodic interrupt from the ARM
-//! generic timer through the GIC, then has the on-device compiler component
-//! compile init, the root component, and starts it on Wasmtime. Init follows
-//! the composition graph in the boot image to compile, link and run
-//! everything else. Everything runs as tasks on the scheduler
+//! generic timer through the GIC, then starts init, the root component, on
+//! Wasmtime. Init follows the composition graph in the boot image to link and
+//! run everything else, and has the on-device compiler component compile what
+//! the boot image does not have as native code: with Winch first, and with
+//! Cranelift once it is worth it. Everything runs as tasks on the scheduler
 //! (`squire-sched`), and the timer preempts guests that run for longer than a
-//! tick. The compiler runs as native code, and compiles each component once
-//! per boot, to native code: Winch's first, Cranelift's once it is worth it.
-//! Drivers are components too: init can give one a device's registers and
+//! tick. Drivers are components too: init can give one a device's registers and
 //! interrupt, such as the UART's input, or a virtio device, whose queues and
 //! DMA memory the kernel keeps.
 //!
@@ -21,6 +20,8 @@
 //!   panic. Used by the end-to-end test in `tools/qemu-test.sh`, which
 //!   presses the power button sooner, once its typing is through. Before
 //!   powering off, the kernel prints what the timer did meanwhile.
+//! - `test-no-rtc`: do without the real-time clock, as on a machine that has
+//!   none.
 //!
 //! The power button (QEMU's `system_powerdown`) powers the machine off once
 //! what the kernel has compiled is on disk, so that the next boot finds it

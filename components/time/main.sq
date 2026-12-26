@@ -193,7 +193,3 @@ fn address_of(numbers: Bytes) -> Ipv4Address
 {
     Ipv4Address { a: numbers[0], b: numbers[1], c: numbers[2], d: numbers[3] }
 }
-
-fn setter(server: List<Str>, dns: Option<Str> = None) -> Setter {
-    Setter { config: Config { server, dns }, is_set: false, failed_last: None, pause: AFTER_FAILURE }
-}

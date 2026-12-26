@@ -1,8 +1,8 @@
-// The front of the Squire compiler, written in Squire: the lexer (lexer.sq),
-// the parser (parser.sq), packages (package.sq) and the checker (checking.sq). And
-// the code generator (compiling.sq).
-// The rest (lang/src) calls it as a component: see lang/src/front.rs, and
-// tools/seed.sh for how it is compiled when there is no compiler yet.
+// The part of the Squire compiler that is written in Squire: the lexer (lexer.sq),
+// the parser (parser.sq), packages (package.sq), the checker (checking.sq) and
+// the code generator (compiling.sq). The rest (lang/src) calls it as a component: see
+// lang/src/front.rs, and tools/seed.sh for how it is compiled when there is no compiler
+// yet.
 use @/checking/Session
 use @/lexer/lex as lex_source
 use @/package/{code_only, parsed}

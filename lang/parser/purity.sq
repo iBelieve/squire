@@ -5,7 +5,7 @@
 // anything (a class's `var` field, a global `var`), may fail, and may change what it
 // made itself: a function that builds a string with a `StrBuilder`, or fills a `Map`,
 // is pure. Nobody writes any of this down; what needs a pure expression asks
-// (`Purity.must_be_pure`), and the REPL shows it after a function's type.
+// (`Purity.why_not`), and the REPL shows it after a function's type.
 //
 // One bit for each function would not do. `StrBuilder.push` changes the builder it is
 // given, so whether its caller is pure depends on where that builder came from. So

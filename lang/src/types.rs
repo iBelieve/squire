@@ -1,4 +1,4 @@
-//! Types, as the checker works with them.
+//! Types, as the checker (`lang/parser`) gives them.
 
 use std::fmt;
 use std::rc::Rc;
@@ -286,11 +286,6 @@ impl Ty {
         Ty::Fn(params.into(), Rc::new(ret), eff)
     }
 
-    /// `ty`, lent. What is in it is too, so that says it no more.
-    pub fn lent(ty: &Ty) -> Ty {
-        Ty::Lent(Rc::new(ty.given()))
-    }
-
     /// The type, if it is lent as a whole, without saying so.
     pub fn unlent(self) -> Ty {
         match self {
@@ -313,17 +308,6 @@ impl Ty {
             ),
             Ty::Named(name, args) => Ty::Named(name.clone(), args.iter().map(Ty::given).collect()),
             ty => ty.clone(),
-        }
-    }
-
-    /// Whether something in the type is lent.
-    pub fn has_lent(&self) -> bool {
-        match self {
-            Ty::Lent(_) => true,
-            Ty::List(item) | Ty::Iter(item, _) => item.has_lent(),
-            Ty::Tuple(parts) | Ty::Named(_, parts) => parts.iter().any(Ty::has_lent),
-            Ty::Fn(params, ret, _) => ret.has_lent() || params.iter().any(Ty::has_lent),
-            _ => false,
         }
     }
 
@@ -361,17 +345,6 @@ impl Ty {
 
     pub fn result(ok: Ty, err: Ty) -> Ty {
         Ty::named("Result", vec![ok, err])
-    }
-
-    /// Whether the type holds the type parameter `i`.
-    pub fn has_param(&self, i: u32) -> bool {
-        match self {
-            Ty::Param(p) => *p == i,
-            Ty::List(item) | Ty::Iter(item, _) | Ty::Lent(item) => item.has_param(i),
-            Ty::Tuple(parts) | Ty::Named(_, parts) => parts.iter().any(|p| p.has_param(i)),
-            Ty::Fn(params, ret, _) => ret.has_param(i) || params.iter().any(|p| p.has_param(i)),
-            _ => false,
-        }
     }
 
     /// Whether type parameters are only where a value of the type shows what

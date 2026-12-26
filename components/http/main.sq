@@ -186,9 +186,7 @@ fn whole(request: Sent) -> Result<Response, Str> {
         let kept = min(part.len(), MAX_BODY - body.len())
         // Added in place: a server picks how many parts the body comes in,
         // so a part must not cost a copy of all before it.
-        for i in 0..kept {
-            body.push(part[i])
-        }
+        body.push_bytes(part[0..kept])
         if kept < part.len() {
             truncated = true
             break
