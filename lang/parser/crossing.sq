@@ -391,7 +391,7 @@ fn Compiler.as_task(self, glue: Glue, func: Crosses, target: Int) -> AsTask {
     let run = self.m.add_func(self.m.rt_type("main_fn"))
     self.m.name_func(run, "{func.name}.task")
     // Resuming, the arguments are the function's to restore: these go in again, unused.
-    self.m.define_func(run, function_code([], args.iter().map(fn(arg) { Op.GlobalGet(arg) }).to_list() + [.Call(target), .GlobalSet(result)]))
+    self.m.define_func(run, function_code([], args.iter().map(fn(arg) { Op.GlobalGet(arg) }).to_list() + self.whole_call(target) + [.GlobalSet(result)]))
     self.m.declare(run)
     AsTask { run, args, result }
 }
