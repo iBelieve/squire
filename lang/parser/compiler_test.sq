@@ -54,5 +54,5 @@ fn compiler_with(ty: Ty) -> Compiler {
     let checker = Checker.new()
     checker.known.globals["f"] = Global.new(Scheme { params: ["T"], bounds: [[]], ty, effects: 2 }, .Fn)
     checker.known.globals["n"] = Global.new(mono(INT), .Let)
-    Compiler.new(checker, Builder.new(small_runtime()), Defs.new([]), covered: Some(Set.from(["f"].iter())), Places { count: 0 })
+    Compiler.new(checker, Builder.new(small_runtime()), Defs.new(checker, []), covered: Some(Set.from(["f"].iter())), Places { count: 0 })
 }

@@ -851,6 +851,7 @@ const CODES: List<Code> = [
         title: "a lent resource kept, given away or lent twice",
         patterns: [
             "is lent to",
+            "belongs to the code around",
             "is being given a value, so",
             "a resource is lent to one parameter at a time",
             "which cannot keep it or give it away",
@@ -881,6 +882,9 @@ const CODES: List<Code> = [
             "lent gives a part of what it was lent, which stays where it is. What its caller passed",
             "it cannot change, or go to another function, until the statement that uses the result",
             "ends, or the block of a let that names it.",
+            "A function written right in a call of within, first_of, at_once, finish, until or a",
+            "Lock's hold is lent the resources of the code around it. No other function can use",
+            "those: it could run after they end.",
             "",
             r"for f in files.iter().filter(fn(f) { f.is_open() }) { print(f.name) }",
             r"fn Folder.find(self, name: Str) -> lent Option<File> {",
@@ -901,7 +905,8 @@ const CODES: List<Code> = [
         ],
         explain: [
             "Resources are dropped by their owner, so they cannot be copied, compared, captured by a",
-            "closure, held by a class, kept in a global by a function, or left without an owner.",
+            "function that could run later, held by a class, kept in a global by a function, or",
+            "left without an owner.",
         ],
     },
     Code {
