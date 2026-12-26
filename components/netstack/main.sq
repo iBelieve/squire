@@ -19,6 +19,9 @@
 // the clock. A call that waits only looks at what they did. When nothing comes
 // and nothing is due, both sleep.
 //
+// The kernel runs them only while some call to the stack is open (see "The
+// network stack" in TODO.md).
+//
 // The stack has no notion of who may reach what: that is egress's job
 // (components/egress), and egress is all that init links `Sockets` to. What
 // gets `Listen`, system/init.sqd says.
@@ -99,20 +102,29 @@ fn driver_failed(why: Str) -> Str {
 fn turn(stack: Stack) -> Result<Nil, Str> {
     turned_at = now()
     while ends.len() > 0 && ends[0] <= turned_at { let _ = ends.pop_first() }
-    let result = exchange(stack)
-    failure = match result { Err(why) => Some(why), Ok(_) => None }
-    due_at = if failure is Some(_) {
-        turned_at + RETRY
-    } else if stack.to_send.len() > 0 {
-        turned_at + ROOM
-    } else {
-        stack.next_due()
+    match exchange(stack) {
+        Err(why) => {
+            failure = Some(why)
+            due_at = turned_at + RETRY
+            Err(why)
+        }
+        Ok(was_full) => {
+            failure = None
+            due_at = if stack.to_send.len() > 0 {
+                turned_at + ROOM
+            } else if was_full {
+                turned_at
+            } else {
+                stack.next_due()
+            }
+            Ok(nil)
+        }
     }
-    result
 }
 
-/// The part of a turn that needs the driver.
-fn exchange(stack: Stack) -> Result<Nil, Str> {
+/// The part of a turn that needs the driver. Gives whether the stack had as many
+/// frames to send as it may: some connections may have had to wait then.
+fn exchange(stack: Stack) -> Result<Bool, Str> {
     if !available Link {
         return Err(Link.why_missing().message())
     }
@@ -126,15 +138,18 @@ fn exchange(stack: Stack) -> Result<Nil, Str> {
     for line in stack.take_news() {
         print(line)
     }
+    let was_full = !stack.has_room_for(0)
     var waiting = stack.take_frames()
     while waiting.len() > 0 {
-        if !Link.send(waiting[0]).map_err(driver_failed)? {
+        let sent = Link.send(waiting[0])
+        if sent != Ok(true) {
             stack.put_back(waiting)
+            let _ = sent.map_err(driver_failed)?
             break
         }
         let _ = waiting.pop_first()
     }
-    Ok(nil)
+    Ok(was_full)
 }
 
 /// Take in frames as they come, forever.

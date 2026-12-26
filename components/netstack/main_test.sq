@@ -19,6 +19,8 @@ fake Link {
     var room = 100000
     // Whether it has room for 16 more each time that time passes.
     var is_slow = false
+    // Whether it fails once it has no room.
+    var fails_when_full = false
     // Whether it loses all that is sent.
     var is_lossy = false
     // Whether frames for nobody keep coming.
@@ -27,13 +29,16 @@ fake Link {
     // asked for frames.
     var repeated = 0
     var asked = 0
+    // How many frames the link took.
+    var taken = 0
 
     fn mac() -> Result<Bytes, Str> { Ok(bytes("nearby")) }
 
     fn send(frame: Bytes) -> Result<Bool, Str> {
         if is_broken { return Err("it is broken") }
-        if room == 0 { return Ok(false) }
+        if room == 0 { return if fails_when_full { Err("it is full") } else { Ok(false) } }
         room -= 1
+        taken += 1
         if is_lossy { return Ok(true) }
         let _ = far.take(frame, now())
         if has_dhcp { Link.give(frame) }
@@ -206,6 +211,35 @@ test "a large datagram goes whole, though the card takes a little at a time" {
     // The last frames are with the other machine already.
     let sizes = [theirs.next(), theirs.next()].iter().map(fn(got) { got.map(fn(one) { one.data.len() }) }).to_list()
     assert_eq(sizes, [Some(60_000), Some(50_000)])
+}
+
+test "a datagram that the card takes a part of was not sent" {
+    let _ = await Sockets.current_settings()?
+    let socket = Sockets.udp_bind()?
+    let theirs = far.bind()?
+    await socket.send_to(to_address(FAR), theirs.port, bytes("a"))?
+    let _ = theirs.next()
+    room = 16
+    fails_when_full = true
+    assert_eq(await socket.send_to(to_address(FAR), theirs.port, bytes(60_000)), Err("the network driver failed: it is full"))
+    // The rest goes once the driver works again.
+    room = 1000
+    await Timer.wait_for(2_000_000_000)
+    assert_eq(theirs.next().map(fn(got) { got.data.len() }), Some(60_000))
+}
+
+test "a connection that others left no room has its turn soon" {
+    var connections: List<TcpConnection> = []
+    for _ in 0..9 { connections.push(await Link.connected(7)?) }
+    // They have 10 segments each to send, more than the stack keeps, and
+    // nothing that comes in has it look again.
+    is_lossy = true
+    taken = 0
+    for connection in connections { let _ = connection.tcp.send(bytes(14_600))? }
+    turn(stack()?)?
+    assert_eq(taken, 64)
+    await Timer.wait_for(50_000_000)
+    assert_eq(taken, 90)
 }
 
 test "a call that waits holds up no other" {
