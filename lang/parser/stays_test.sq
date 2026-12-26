@@ -93,3 +93,11 @@ test "a struct within one that nothing reads is not needed" {
     // The one that is read is a struct, but not the one that it was in.
     assert_eq(within([.Get { ty: outer, field: 0 }]), [false, false, true])
 }
+
+test "there is room for only so many locals" {
+    let find = fn(locals: Int) {
+        let code = MAKES + [.LocalGet(1), .Get { ty: PAIR, field: 1 }, DROP]
+        with_wholes().find(code, [Val.I64, .Ref(PAIR)] + [Val.I64].repeat(locals), params: 1, gives_parts: false).kept[1] is Some(_)
+    }
+    assert_eq((find(10), find(MAX_FRAME)), (true, false))
+}

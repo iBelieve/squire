@@ -225,7 +225,10 @@ fn Shapes.record_shape(self, ty: Ty, fields: List<(Str, Ty)>, vars: List<Str>, n
     // A class's `var` fields change.
     let kept = fields.iter().map(fn(field) { self.field(field.1, vars.contains(field.0)) }).to_list()
     self.m.define_struct(index, Layout.new(kept, fixed: 0), is_final: true, of: None)
-    self.whole(index, Whole.plain(index, None, kept.iter().map(fn(field) { field.val }).to_list()))
+    // Parts of an object that changes would stay as they were.
+    if vars.len() == 0 {
+        self.whole(index, Whole.plain(index, None, kept.iter().map(fn(field) { field.val }).to_list()))
+    }
     made
 }
 

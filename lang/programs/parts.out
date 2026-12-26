@@ -9,5 +9,9 @@ None Some(("abc", 3))
 ---
 ["1 n1 n2 Some(4) None", "2 n2 n3 Some(7) Some(2)"]
 ---
+15
+9
+10 0
+---
 3
 error: assert: it has one

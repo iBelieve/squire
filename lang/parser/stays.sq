@@ -10,6 +10,7 @@
 use @/builder/Builder
 use @/ops/{DROP, ELSE, END, Op, RETURN, UNREACHABLE, Val}
 use @/whole/Whole
+use @/sites/MAX_FRAME
 
 /// `drop`: the instructions after it calculate, and leave a value.
 let LAST_THAT_MOVES = 0x1a
@@ -467,8 +468,42 @@ fn Finder.keeps(self, place: Place) -> Bool {
     !place.is_opened || self.m.wholes[place.ty].is_small()
 }
 
+/// The most locals to add to a function that has `count`: the engine and the frame of one that
+/// can suspend take only so many, and more code may need some.
+fn most_added(count: Int) -> Int { (MAX_FRAME - count) / 2 }
+
+/// Keep the structs of the groups that would need more locals than there is room for.
+fn Finder.fit(self) {
+    var left = most_added(self.local_is.len())
+    for i in 0..self.places.len() {
+        let place = self.of(i)
+        if self.keeps(place) {
+            for part in 0..self.m.wholes[place.ty].parts.len() {
+                left -= place.read >> part & 1
+            }
+            if left < 0 {
+                place.is_used = true
+            }
+        }
+    }
+}
+
 fn Finder.found(self) -> Found {
-    // A value within one that stays a struct, or that is read from it, is used as a whole.
+    self.settle()
+    self.fit()
+    self.settle()
+    let kept = self.places.iter().map(fn(place) {
+        if place.next is Some(_) || !self.keeps(place) {
+            return None
+        }
+        let whole = self.m.wholes[place.ty]
+        Some(Kept { whole, parts: whole.all().iter().filter(fn(part) { place.read >> part & 1 == 1 }).to_list() })
+    }).to_list()
+    Found { at: self.at, opens: self.opens, fields: self.fields, kept: (0..kept.len()).iter().map(fn(i) { kept[self.group(i)] }).to_list() }
+}
+
+/// A value within one that stays a struct, or that is read from it, is used as a whole.
+fn Finder.settle(self) {
     var changes = true
     while changes {
         changes = false
@@ -480,12 +515,4 @@ fn Finder.found(self) -> Found {
             }
         }
     }
-    let kept = self.places.iter().map(fn(place) {
-        if place.next is Some(_) || !self.keeps(place) {
-            return None
-        }
-        let whole = self.m.wholes[place.ty]
-        Some(Kept { whole, parts: whole.all().iter().filter(fn(part) { place.read >> part & 1 == 1 }).to_list() })
-    }).to_list()
-    Found { at: self.at, opens: self.opens, fields: self.fields, kept: (0..kept.len()).iter().map(fn(i) { kept[self.group(i)] }).to_list() }
 }

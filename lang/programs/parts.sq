@@ -74,6 +74,30 @@ fn work(n: Int) -> Str {
 }
 print("{await at_once([fn() { await work(1) }, fn() { await work(2) }])}")
 ---
+// An object that changes is read as it is now, wherever it came from.
+class Counter { var n: Int }
+let all = [Counter { n: 1 }, Counter { n: 5 }]
+fn last_of(all: List<Counter>) -> Int {
+    var last = Counter { n: 0 }
+    for c in all { last = c }
+    for c in all { c.n += 10 }
+    last.n
+}
+print(last_of(all))
+fn first_of_all(all: List<Counter>) -> Int {
+    let c = all.get(0).unwrap_or(Counter { n: 0 })
+    all[0].n = 9
+    c.n
+}
+print(first_of_all(all))
+fn waits(all: List<Counter>, i: Int) -> Int {
+    let c = match all.get(i) { Some(one) => one, None => Counter { n: 0 } }
+    await yield_now()
+    all[0].n += 1
+    c.n
+}
+print("{await waits(all, 0)} {await waits(all, 7)}")
+---
 // What is matched fails as it did.
 fn first(xs: List<Int>) -> Option<Int> { if xs.len() > 0 { Some(xs[0]) } else { None } }
 print(first([3]).unwrap_or(0))

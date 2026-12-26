@@ -28,7 +28,7 @@ use @/walk/Node
 
 /// The most fields that a struct may have, so the most locals that a function that can
 /// suspend may save.
-let MAX_FRAME = 10_000
+pub let MAX_FRAME = 10_000
 
 pub let UNWINDING = 1
 pub let REWINDING = 2
