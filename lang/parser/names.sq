@@ -495,10 +495,9 @@ fn Modules.owner(self, name: Str) -> Option<Int> {
 /// Which file defines the global name `name`.
 fn Modules.file_of(self, name: Str) -> Option<Int> {
     let short = own_name(name)
-    let found = self.items.iter().enumerate().find(fn(file) {
-        match file.1.get(short) { Some(item) => item.global == name, None => false }
+    (0..self.items.len()).iter().find(fn(file) {
+        match self.items[file].get(short) { Some(item) => item.global == name, None => false }
     })
-    found.map(fn(file) { file.0 })
 }
 
 /// Where a function is defined, for whose its name is.
@@ -571,9 +570,12 @@ fn Names.global(self, name: Name) { name.means = self.meaning(name.text) }
 /// Set what the name of a value means: a local, a function or variable, or a
 /// type (`Type(args)`, `Type.f(args)`).
 fn Names.value(self, name: Name) {
-    if !self.scopes.iter().any(fn(s) { s.contains(name.text) }) {
-        self.global(name)
+    for scope in self.scopes {
+        if scope.contains(name.text) {
+            return
+        }
     }
+    self.global(name)
 }
 
 /// The enum's name in `case`, if it says one.

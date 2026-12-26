@@ -188,10 +188,19 @@ fn Sink.with(self, code: Int, numbers: List<Int>) {
     }
 }
 
-/// One of the instructions for structs and arrays.
-fn Sink.gc(self, code: Int, numbers: List<Int>) { self.with(0xfb, [code] + numbers) }
+/// An instruction's code and the one number after it.
+fn Sink.numbered(self, code: Int, n: Int) {
+    self.byte(code)
+    self.number(n)
+}
 
-fn Sink.vector(self, code: Int) { self.with(0xfd, [code]) }
+/// One of the instructions for structs and arrays.
+fn Sink.gc(self, code: Int, numbers: List<Int>) {
+    self.byte(0xfb)
+    self.with(code, numbers)
+}
+
+fn Sink.vector(self, code: Int) { self.numbered(code: 0xfd, n: code) }
 
 /// An instruction that names a function.
 fn Sink.names(self, code: Int, func: Int) {
@@ -212,14 +221,14 @@ fn Sink.op(self, op: Op) {
             self.byte(0x42)
             self.integer(n)
         }
-        .LocalGet(local) => self.with(0x20, [local]),
-        .LocalSet(local) => self.with(0x21, [local]),
-        .LocalTee(local) => self.with(0x22, [local]),
-        .GlobalGet(global) => self.with(0x23, [global]),
-        .GlobalSet(global) => self.with(0x24, [global]),
+        .LocalGet(local) => self.numbered(code: 0x20, n: local),
+        .LocalSet(local) => self.numbered(code: 0x21, n: local),
+        .LocalTee(local) => self.numbered(code: 0x22, n: local),
+        .GlobalGet(global) => self.numbered(code: 0x23, n: global),
+        .GlobalSet(global) => self.numbered(code: 0x24, n: global),
         .Call(func) => self.names(code: 0x10, func),
         .RefFunc(func) => self.names(code: 0xd2, func),
-        .CallRef(ty) => self.with(0x14, [ty]),
+        .CallRef(ty) => self.numbered(code: 0x14, n: ty),
         .Block(_) | .Loop | .If(_) | .Try { .. } | .Br(_) | .BrIf(_) | .BrTable { .. } => self.control(op),
         .ZeroVector | .F64(_) | .ByteOf(_) | .Select(_) | .Memory { .. } | .LoadVector(_) | .LoadItems { .. } => self.other(op),
         _ => self.object(op),
@@ -233,15 +242,15 @@ fn Sink.control(self, op: Op) {
             self.byte(0x02)
             self.result(val)
         }
-        .Loop => self.with(0x03, [0x40]),
+        .Loop => self.numbered(code: 0x03, n: 0x40),
         .If(val) => {
             self.byte(0x04)
             self.result(val)
         }
         // It gives nothing, and has one place to go to.
         .Try { tag, label } => self.with(0x1f, [0x40, 1, 0, tag, label]),
-        .Br(label) => self.with(0x0c, [label]),
-        .BrIf(label) => self.with(0x0d, [label]),
+        .Br(label) => self.numbered(code: 0x0c, n: label),
+        .BrIf(label) => self.numbered(code: 0x0d, n: label),
         .BrTable { labels, default } => self.with(0x0e, [labels.len()] + labels + [default]),
         _ => {}
     }
@@ -264,7 +273,7 @@ fn Sink.other(self, op: Op) {
             self.byte(int(lane))
         }
         .Select(val) => {
-            self.with(0x1c, [1])
+            self.numbered(code: 0x1c, n: 1)
             self.val(val)
         }
         .Memory { code, align, offset } => self.with(code, [align, offset]),
