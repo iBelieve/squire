@@ -415,8 +415,10 @@ fn of_prelude(checker: Checker, args: List<Ty>, user: Str, expected: Ty, what: S
 /// The prelude's Stream is made of these: they take its writer.
 fn of_writer(checker: Checker, args: List<Ty>) -> Result<Nil, Str> { of_prelude(checker, args, user: "Stream uses", expected: .Writer, what: "the writer") }
 
+/// The parser makes an `await until` a loop with this one.
 fn looks(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
-    of_prelude(checker, args, user: "until and Lock use", expected: .Bool, what: "whether it looks for the first time")?
+    arity(args, 1)?
+    checker.want(found: args[0], expected: .Bool, "whether it looks for the first time")?
     checker.reaches(Eff.Suspends, "until")
     Ok(.Nil)
 }

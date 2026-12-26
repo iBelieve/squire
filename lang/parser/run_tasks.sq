@@ -3,7 +3,7 @@
 //
 // The program is a task, each function of an `at_once` is one, and so is what `start` started.
 // One runs until it waits: for all the tasks of its `at_once`, for its next turn (`yield_now`)
-// or for another task to have run (`__look`, which the prelude's `until` and the like use). How
+// or for another task to have run (`__look`, which `await until` and the like use). How
 // one stops is in run_stops.sq.
 use @/run_code/TaskCall
 use @/run_ints/bool_value
@@ -67,6 +67,7 @@ fn Machine.resume(self) -> Result<Nil, Str> {
     task.is_ready = false
     self.go_on(task, frame)?
     self.turn = None
+    self.start_timers()
     self.stop_waiting(task)
     // Those that look for something look again, unless this one only did that itself, in vain.
     let has_looked = replace(self.has_looked, false)
@@ -141,7 +142,7 @@ pub fn Machine.has_stopped(self, task: Job) {
     }
 }
 
-/// What the tasks of an `at_once` gave. One that `first_of` or `within` stopped gave nothing: a
+/// What the tasks of an `at_once` gave. One that `first_of` stopped gave nothing: a
 /// None there.
 fn Job.kids_gave(self) -> Value { list_value(take(self.kids).iter().map(fn(kid) { kid.result.unwrap_or(none()) }).to_list()) }
 
@@ -249,6 +250,7 @@ pub fn Machine.of_tasks(self, frame: Frame, call: TaskCall, first: Int, to: Int)
 
 /// Something failed: no task goes on.
 pub fn Machine.end_tasks(self) {
+    self.untimed = []
     var tasks = take(self.works) + take(self.queue) + take(self.looking)
     var at: Option<Job> = Some(self.task)
     while let Some(task) = at {

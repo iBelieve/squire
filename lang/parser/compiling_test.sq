@@ -407,6 +407,37 @@ test "defers have code, and work that stops ends in them" {
     ])
 }
 
+test "time limits have code" {
+    all_compile([
+        [
+            r"fn __wait(ns: Int) { for _ in 0..ns { await yield_now() } }",
+            r"resource File { name: Str }",
+            r"fn File.drop(self) -> Nil { print(self.name) }",
+            r"fn soon(n: Int) -> Int { await yield_now(); n }",
+            r"fn plain(work: fn(Int) -> Int) -> Int { within await work(5), cleanup: 6 { await work(7) } else { 8 } }",
+            r"fn many(to: Int) -> Result<Int, Str> {",
+            r"    var n = 0",
+            r"    for i in 0..to {",
+            r"        let file = within await soon(i), cleanup: await soon(9) {",
+            r#"            let part = File { name: "part" }"#,
+            r"            await until i > n - 2",
+            r"            if await soon(i) == 3 { continue }",
+            r#"            if i == 4 { Err("no")? }"#,
+            r"            if i > 5 { break }",
+            r"            within 2 { n += await soon(1) } else { return Ok(n) }",
+            r"            part",
+            r"        } else {",
+            r#"            File { name: "none" }"#,
+            r"        }",
+            r"        print(file.name)",
+            r"    }",
+            r"    Ok(n)",
+            r"}",
+            r"print(plain(fn(n) { n }), await plain(soon), await many(9))",
+        ],
+    ])
+}
+
 test "every kind of loop has code" {
     all_compile([
         [

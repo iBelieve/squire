@@ -62,6 +62,11 @@ pub fn Expr.each(self, into_functions: Bool, see: sync fn(Node)) {
             each_node(body, into_functions, see)
             each_node(cleanup, into_functions, see)
         }
+        .Timed { limit, cleanup, body } => {
+            limit.each(into_functions, see)
+            each_if_any(cleanup, into_functions, see)
+            each_node(body, into_functions, see)
+        }
         .If { cond, then, otherwise } => {
             cond.each(into_functions, see)
             each_node(then, into_functions, see)

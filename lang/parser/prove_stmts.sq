@@ -153,7 +153,7 @@ pub fn Walk.stmts(self, s: State, stmts: List<Stmt>) -> Option<Val> {
             let ways = self.returns(s, fn() { self.block(s, code) })?
             var after: List<Way> = []
             for Way { state, val } in self.few(before, ways)? {
-                state.vars.set(name.means, Var { val, ty: self.ty(value) })
+                self.bind(state, name.means, val, self.ty(value))
                 after.push(Way { state, val: self.stmts(state, stmts[i + 1..stmts.len()])? })
             }
             return self.go_on(s, before, after)

@@ -295,6 +295,18 @@ fn loops_and_lists() {
 }
 
 #[test]
+fn results_that_nothing_uses() {
+    finds(
+        "fn save(n: Int) -> Result<Int, Str> { if n > 3 { Err(\"full\") } else { Ok(n) } }\n\
+         fn half(n: Int) -> Option<Int> { if n % 2 == 0 { Some(n / 2) } else { None } }\n\
+         fn both(n: Int) -> Int ensures result == n { let _ = half(n)\nif n < 9 { let _ = save(n) }\nn }\n\
+         print(both(4))",
+        &["both ensures result == n"],
+        &[],
+    );
+}
+
+#[test]
 fn records_objects_and_types() {
     finds(
         "record Span { from: Int, to: Int } where from <= to\n\

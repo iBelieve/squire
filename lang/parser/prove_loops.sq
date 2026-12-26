@@ -166,6 +166,22 @@ pub fn Walk.defers(self, s: State, body: List<Stmt>, cleanup: List<Stmt>) -> Opt
     Some(val)
 }
 
+/// `within limit { body }`. That can go to the else at any place, which knows as little of it as a
+/// `defer` does.
+pub fn Walk.timed_code(self, s: State, limit: Expr, cleanup: Option<Expr>, body: List<Stmt>) -> Option<Val> {
+    let _ = self.expr(s, limit)?
+    if let Some(time) = cleanup {
+        let _ = self.expr(s, time)?
+    }
+    // One below 0 fails.
+    self.may_fail()
+    let stopped = self.after_any(s, body)?
+    if self.elses.len() > 0 {
+        self.elses[self.elses.len() - 1].push(stopped)
+    }
+    self.block(s, body)
+}
+
 /// What is known once some of `code` ran.
 fn Walk.after_any(self, s: State, code: List<Stmt>) -> Option<State> {
     let does = self.program.scan(code, self.in_prelude)

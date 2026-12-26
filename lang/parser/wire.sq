@@ -854,6 +854,12 @@ pub fn Writer.expr(self, expr: Expr) {
             self.stmts(body)
             self.stmts(cleanup)
         }
+        .Timed { limit, cleanup, body } => {
+            self.put(34)
+            self.expr(limit)
+            self.optional_expr(cleanup)
+            self.stmts(body)
+        }
         .IfAll { all, otherwise } => {
             self.put(31)
             self.expr(all)

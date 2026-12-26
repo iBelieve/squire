@@ -509,3 +509,30 @@ test "what ways that meet have in common" {
     ]
     assert_eq(found_in(session(), program), ([("sure requires is", .InPart { right: 10, all: 12 })], (4, 7)))
 }
+
+test "code that has a time limit" {
+    let program = [
+        r"fn sure(is: Bool) requires is { }",
+        r"fn __wait(ns: Int) { for _ in 0..ns { await yield_now() } }",
+        r"fn waits(to: Int) -> Int {",
+        "    var n = 0",
+        "    var steps = 1",
+        "    let m = 7",
+        r"    let given = within to, cleanup: 3 {",
+        "        n = 1",
+        "        await yield_now()",
+        "        sure(n == 1)",
+        "        steps += 1",
+        "        n + 1",
+        r"    } else {",
+        "        sure(m == 7)",
+        "        sure(n == 0)",
+        "        2",
+        r"    }",
+        "    sure(given == 2)",
+        "    n + steps",
+        r"}",
+        "print(await waits(5))",
+    ]
+    assert_eq(found_in(session(), program), ([("sure requires is", .InPart { right: 3, all: 4 })], (3, 3)))
+}

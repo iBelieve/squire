@@ -743,24 +743,22 @@ fn Set<T>.is_subset(self, other: Set<T>) -> Bool {
     self.iter().all(fn(x) { other.contains(x) })
 }
 
-// Waiting. until(ready) waits for other tasks and calls to make ready()
+// Waiting. await until ready waits for other tasks and calls to make ready
 // true. Nothing else runs between that and the code after it. ready only
 // looks: what it changes, others may not hear of.
 //
-//     await until(fn() { letters.len() > 0 })
+//     await until letters.len() > 0
 //     let letter = letters.pop()
 //
-// A function written right in a call of until, hold, finish, first_of, within
-// or at_once can use the resources of the code around it, as the call is done
-// with it before it returns. They are lent to it.
-
-fn until(ready: sync fn() -> Bool) {
-    var is_first = true
-    while !ready() {
-        await __look(is_first)
-        is_first = false
-    }
-}
+// within gives code so many nanoseconds. If it still waits once they are over,
+// it is stopped there, and the else runs instead. It needs the clock's timer:
+// use squire:clock/Timer.
+//
+//     let page = within 5_000_000_000 { await get(url)? } else { return Err(LATE) }
+//
+// A function written right in a call of hold, finish, first_of or at_once can
+// use the resources of the code around it, as the call is done with it before
+// it returns. They are lent to it.
 
 // A Lock lets one task at a time use what it holds, also while that task
 // waits. The rest get it in the order they came.
@@ -819,7 +817,7 @@ fn finish<T>(work: fn() -> T) -> T {
     result
 }
 
-// Whether one of first_of's works, or within's one, is done.
+// Whether one of first_of's works is done.
 class FirstDone { var is_known: Bool }
 
 // Do all of works at once, and give what the first one that is done gives.
@@ -848,35 +846,6 @@ fn first_of<T>(works: List<fn() -> T>) -> T {
     }
 }
 
-// What work gives, or None if that takes longer than limit, in nanoseconds:
-// then it is stopped, and over once this returns. What its defers do then can
-// take as long as cleanup, all together, and is stopped too after that.
-//
-//     let page = await within(5_000_000_000, fn() { await get(url) })
-//
-// It needs the clock's timer: use squire:clock/Timer.
-fn within<T>(limit: Int, work: fn() -> T, cleanup: Int = 1_000_000_000) -> Option<T> {
-    assert(limit >= 0 && cleanup >= 0, "a time limit is 0 or more")
-    let first = FirstDone { is_known: false }
-    var results = await at_once([
-        fn() {
-            let value = await work()
-            first.is_known = true
-            await __stop_others(0)
-            Some(value)
-        },
-        fn() {
-            // Work that did not wait is done already.
-            if first.is_known { return None }
-            await __wait(limit)
-            if first.is_known { return None }
-            await __stop_others(cleanup)
-            None
-        }
-    ])
-    take(results[0])
-}
-
 // Wait for ns nanoseconds: forever, where there is no timer. A file that uses
 // the clock's timer has one that waits for that instead.
 fn __wait(ns: Int) {
@@ -887,7 +856,8 @@ fn __wait(ns: Int) {
     }
 }
 
-// The task that ends the cleanup of stopped work once its time is over.
+// The task that waits for the end of a time limit: that of a within's code, or
+// of the cleanup of stopped work.
 fn __limit_cleanup() {
     await __wait(__cleanup_limit())
     __cleanup_over()

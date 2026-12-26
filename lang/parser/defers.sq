@@ -96,19 +96,14 @@ pub fn Checker.defer_type(self, body: List<Stmt>, cleanup: List<Stmt>) -> Result
 /// `Timer` has its own, which waits for that (`preamble` in lang/src/module.rs).
 pub let WAIT = "__wait"
 
-/// The prelude's type that its functions which stop work use, and no others.
+/// The prelude's type that its function which stops work uses, and no others.
 let FIRST_DONE = "FirstDone"
 
-/// The code being checked uses the global `name`, which stops work if it is the prelude's. Fail if that takes
-/// time to wait for, and there is none.
-pub fn Checker.can_stop(self, name: Str) -> Result<Nil, Str> {
-    let Some(global) = self.known.globals.get(name) else { return Ok(nil) }
-    if !global.uses.contains(FIRST_DONE) { return Ok(nil) }
-    if name == "within" && !self.has_timer {
-        return Err("within waits for a time limit, which takes the clock's timer: add use squire:clock/Timer (for a library, in the main.sq of the program that uses it)")
+/// The code being checked uses the global `name`, which stops work if it is the prelude's.
+pub fn Checker.note_stops(self, name: Str) {
+    if let Some(global) = self.known.globals.get(name) and global.uses.contains(FIRST_DONE) {
+        self.stops = true
     }
-    self.stops = true
-    Ok(nil)
 }
 
 /// Fail if a `defer` waits in a module where work can be stopped, and nothing there tells the time: cleanup

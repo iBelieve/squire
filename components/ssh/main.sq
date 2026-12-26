@@ -80,7 +80,7 @@ fn listen(config: Config) -> Result<Nil, Str> {
 /// Take connections from `port` until that fails: why.
 fn take_connections(port: Listener, config: Config) -> Str {
     while true {
-        await until(fn() { connections.free() < MAX_CONNECTIONS })
+        await until connections.free() < MAX_CONNECTIONS
         match await port.accept() {
             Ok(Some(connection)) => {
                 let place = connections.add(connection)
@@ -138,7 +138,7 @@ fn receive(place: Int, session: Session, peer: Str, login_by: Int) -> Result<Nil
     var tasks: List<Task<Nil>> = []
     var result = Ok(nil)
     while !session.is_over {
-        await until(fn() { !session.is_full() })
+        await until !session.is_full()
         // This waits a second at most.
         match await connection.receive(MAX_RECEIVE) {
             Ok(Some(part)) => { result = session.take_in(part) }
@@ -172,7 +172,7 @@ fn send(place: Int, session: Session, login_by: Int) -> Result<Nil, Str> {
     let Some(connection) = connections.at(place) else { return Ok(nil) }
     var last: Option<Int> = None
     while true {
-        await until(fn() { session.is_over || session.has_outgoing() })
+        await until session.is_over || session.has_outgoing()
         let part = session.take_outgoing()
         if part.len() == 0 && session.is_over { break }
         var at = 0

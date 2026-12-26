@@ -89,6 +89,7 @@ fn Walk.branch(self, s: State, expr: Expr) -> Option<Val> {
             self.go_on(s, before, [Way { state: s.copy(), val: yes }, Way { state: other, val: no }])
         }
         .IfAll { all, otherwise } => self.if_all(s, all, otherwise),
+        .Timed { limit, cleanup, body } => self.timed_code(s, limit, cleanup, body),
         .While { cond, body } => self.rounds(s, .While(cond), body),
         .WhileLet { pattern, value, body, .. } => self.rounds(s, .WhileLet { pattern, value }, body),
         .For { name, items, body, .. } => {

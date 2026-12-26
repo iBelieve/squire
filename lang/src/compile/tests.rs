@@ -191,8 +191,8 @@ fn overflow_and_division_fail() {
         "const m = -9223372036854775807 - 1\nprint(-1 * m)",
         "const m = -9223372036854775807 - 1\nprint(m * -1)",
         "const m = -9223372036854775807 - 1\nprint(m.abs())",
-        "fn times(a: Int, b: Int) -> Int { a * b }\nprint(times(4294967296, 2147483648))",
-        "fn times(a: Int, b: Int) -> Int { a * b }\nprint(times(-2147483649, 4294967296))",
+        "fn times(a: Int, b: Int) -> Int { a * b }\nprint(times(a: 4294967296, b: 2147483648))",
+        "fn times(a: Int, b: Int) -> Int { a * b }\nprint(times(a: -2147483649, b: 4294967296))",
         "print(int(100000000000000000000.0))",
         "print(int(\"x1\"))",
         "print(float(\"pi\"))",
@@ -207,7 +207,7 @@ fn products_near_the_limits() {
     // Those of two numbers that fit in 32 bits are not checked.
     agree(
         "let near = [0, 1, -1, 3, 2147483647, 2147483648, -2147483648, -2147483649, 4294967295, 4294967296]
-fn times(a: Int, b: Int) -> Int { a * b }
+fn times(a: Int, b: Int) -> Int symmetric(a, b) { a * b }
 for a in near {
     print(times(a, 2147483647), times(-2147483648, a), times(a, -1), -a, a.abs())
 }
@@ -843,9 +843,10 @@ fn texts_share_one_function_and_one_segment() {
     assert_eq!(made_from.iter().filter(|&&data| data >= mine).count(), 1);
 }
 
-/// The functions `wasm` defines that nothing it exports can reach.
+/// The functions `wasm` defines that nothing it exports can reach. Those in its
+/// table count as reached: code names them only by their places in it.
 fn unreached(wasm: &[u8]) -> Vec<u32> {
-    use wasmparser::{ExternalKind, Operator, Parser, Payload, TypeRef};
+    use wasmparser::{ElementItems, ExternalKind, Operator, Parser, Payload, TypeRef};
     let mut imported = 0;
     let mut work = Vec::new();
     let mut uses = Vec::new();
@@ -868,6 +869,13 @@ fn unreached(wasm: &[u8]) -> Vec<u32> {
                 for global in globals {
                     let init = global.unwrap().init_expr.get_operators_reader();
                     work.extend(init.into_iter().filter_map(|op| named(op.unwrap())));
+                }
+            }
+            Payload::ElementSection(elements) => {
+                for element in elements {
+                    if let ElementItems::Functions(funcs) = element.unwrap().items {
+                        work.extend(funcs.into_iter().map(|func| func.unwrap()));
+                    }
                 }
             }
             Payload::ExportSection(exports) => {
@@ -4566,6 +4574,8 @@ fn time_limits_stop_work() {
         "cleanup",
         "cleanup-in-cleanup",
         "after-the-others",
+        "in-place",
+        "limits-in-limits",
         "rounds",
         "locks",
         "nested",

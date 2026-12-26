@@ -1,0 +1,110 @@
+fn __wait(ns: Int) { for _ in 0..ns { await yield_now() } }
+fn turns(n: Int) -> Int { for _ in 0..n { await yield_now() }; n }
+for n in [1, 9] { print(within 5 { "took {await turns(n)}" } else { "{n} is too many" }) }
+print(within 0 { 1 + await turns(0) } else { 2 })
+fn finds(n: Int) -> Result<Int, Str> {
+    within 5 { if await turns(n) == 1 { return Ok(1) }; Err("not one")? } else { print("too long") }
+    Ok(n)
+}
+print(await finds(1), await finds(2), await finds(9))
+> took 1
+> 9 is too many
+> 1
+> too long
+> Ok(1) Err("not one") Ok(9)
+---
+fn __wait(ns: Int) { for _ in 0..ns { await yield_now() } }
+resource Tool { name: Str }
+fn Tool.drop(self) { print("drop {self.name}") }
+fn work(name: Str, n: Int) {
+    let _tool = Tool { name }
+    defer { await yield_now(); print("{name} is clean") }
+    for _ in 0..n { await yield_now() }
+}
+fn main() {
+    let whole = Tool { name: "whole" }
+    for i in 0..2 {
+        let kept = within 4 { let part = Tool { name: "part {i}" }; await work("a", i * 9); part } else { print("up"); continue }
+        print(kept.name)
+    }
+    print("still has {whole.name}")
+    let both = within 5 { await at_once([fn() { await work("x", 9); 1 }, fn() { await yield_now(); 2 }]) } else { [] }
+    print(both)
+}
+await main()
+> a is clean
+> drop a
+> part 0
+> drop part 0
+> a is clean
+> drop a
+> drop part 1
+> up
+> still has whole
+> x is clean
+> drop x
+> []
+> drop whole
+---
+fn __wait(ns: Int) { for _ in 0..ns { await yield_now() } }
+fn long() { while true { await yield_now() } }
+fn cleans(n: Int) { defer { for _ in 0..n { await yield_now() }; print("clean") }; await long() }
+within 3, cleanup: 5 { await cleans(2) } else { print("in time") }
+within 3, cleanup: 5 { await cleans(50) } else { print("cut off") }
+within 9 { within 3, cleanup: 50 { await cleans(20) } else { print("not here") } } else { print("the one around it") }
+within 3 { within 9 { await long() } else { print("not here") } } else { print("the first") }
+fn in_defer() {
+    defer { within 3 { await long() } else { print("the defer goes on") }; await yield_now(); print("and ends") }
+    await long()
+}
+within 3 { await in_defer() } else { print("done") }
+> clean
+> in time
+> cut off
+> clean
+> the one around it
+> the first
+> the defer goes on
+> and ends
+> done
+---
+fn __wait(ns: Int) { for _ in 0..ns { await yield_now() } }
+let desk = Lock("desk")
+fn holds(n: Int) { await desk.hold(fn(_) { for _ in 0..n { await yield_now() } }) }
+fn locked_out() { defer { await desk.hold(fn(_) { print("not its turn") }) }; await yield_now() }
+let _ = await at_once([fn() { await holds(40) }, fn() { within 3, cleanup: 5 { await locked_out() } else { print("out of the line") } }])
+fn finishes() { defer { await finish(fn() { await holds(4) }); print("one is finished"); for _ in 0..90 { await yield_now() }; print("too late") }; await yield_now() }
+within 3, cleanup: 5 { await finishes() } else { print("finished some of it") }
+let _ = await at_once([fn() { await holds(40) }, fn() {
+    await finish(fn() { within 3 { await holds(1) } else { print("left the line") } })
+}])
+await desk.hold(fn(what) { within 3 { while true { await yield_now() } } else { print("still has the {what}") } })
+within 3 { await finish(fn() { await holds(8); print("done with that first") }); await yield_now(); print("not this") } else { print("then it stops") }
+> out of the line
+> one is finished
+> finished some of it
+> left the line
+> still has the desk
+> done with that first
+> then it stops
+---
+fn __wait(ns: Int) { for _ in 0..ns { await yield_now() } }
+fn soon(n: Int) -> Int { await yield_now(); n }
+fn numbers() -> Iter<Int> {
+    for i in 0..3 {
+        let n = within 5 { await soon(i * i) } else { 0 }
+        yield within n { let _ = await soon(3); await soon(i) } else { -1 }
+    }
+}
+for await x in numbers() { print(x) }
+within await soon(3), cleanup: await soon(9) { while true { await yield_now() } } else { print("over") }
+fn stops(own task: Task<Int>) { await yield_now(); await task.stop(); print("stopped") }
+fn waits() -> Int { within 9 { let _ = await soon(1); while true { await yield_now() } } else { 1 } }
+await stops(start waits())
+within 1 - 2 { await yield_now() } else {}
+> -1
+> 1
+> 2
+> over
+> stopped
+> stops: a time limit is 0 or more

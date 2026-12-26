@@ -18,7 +18,7 @@ use std::process::Command;
 use wasm_encoder::reencode::{Error, Reencode};
 use wasm_encoder::{
     CodeSection, DataCountSection, DataSection, ElementSection, EntityType, ExportKind, ExportSection,
-    FunctionSection, GlobalSection, ImportSection, MemorySection, Module, TagSection,
+    FunctionSection, GlobalSection, ImportSection, MemorySection, Module, TableSection, TagSection,
     TypeSection,
 };
 use wasmparser::{KnownCustom, Name, Parser, Payload};
@@ -412,6 +412,8 @@ fn link(wat: &[u8], fmt: &[u8]) -> Result<Linked> {
     module.section(&types);
     module.section(&imports);
     module.section(&functions);
+    // Empty, for the compiler to add to, as it does to the other sections.
+    module.section(&TableSection::new());
     module.section(&memories);
     module.section(&tags);
     module.section(&globals);

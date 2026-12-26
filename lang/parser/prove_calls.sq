@@ -385,7 +385,7 @@ fn runs_once(node: Node) -> Bool {
     match node {
         .Stmt(stmt) => !(stmt.kind is .Yield(_) | .Fn(_)),
         .Expr(expr) => match expr.runs() {
-            .WhileLet { .. } | .For { .. } | .Fn(_) | .Body(_) | .Defer { .. } | .Await(_) => false,
+            .WhileLet { .. } | .For { .. } | .Fn(_) | .Body(_) | .Defer { .. } | .Timed { .. } | .Await(_) => false,
             // One that goes on for good only stops the program.
             .While { cond, .. } => cond.runs() is .Bool(true),
             _ => true,

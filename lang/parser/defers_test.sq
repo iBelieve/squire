@@ -75,9 +75,8 @@ test "a time limit takes a timer" {
     let timer = "fn __wait(ns: Int) {{ print(ns); await yield_now() }}\n"
     let shown = "__wait: fn(Int), suspends"
     all_answer([
-        ("let x = await within(5, fn() {{ 1 }})", "1:15: within waits for a time limit, which takes the clock's timer: add use squire:clock/Timer (for a library, in the main.sq of the program that uses it)"),
-        ("{timer}let x = await within(5, fn() {{ 1 }})", "{shown}; x: Option<Int>"),
-        ("fn within(n: Int) -> Int {{ n }}\nlet x = within(5)", "within: fn(Int) -> Int; x: Int"),
+        ("fn f() -> Int {{ within 5 {{ await yield_now(); 1 }} else {{ 2 }} }}", "1:17: within waits for a time limit, which takes the clock's timer: add use squire:clock/Timer (for a library, in the main.sq of the program that uses it)"),
+        ("{timer}fn f() -> Int {{ within 5 {{ await yield_now(); 1 }} else {{ 2 }} }}", "{shown}; f: fn() -> Int, suspends"),
         ("let x = await first_of([fn() {{ await yield_now(); 1 }}])", "x: Int"),
     ])
 }

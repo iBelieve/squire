@@ -191,7 +191,7 @@ enum Next {
 /// End what the frame's code holds as it leaves, the last first, and then go on: gives the frame
 /// whose code runs now, or None if the task has stopped.
 pub fn Machine.end(self, frame: Frame, held: List<Held>) -> Result<Option<Frame>, Str> {
-    frame.rest = Some(Rest { held, left: held.len() })
+    frame.rest = Some(Rest { held, left: held.len(), stops: false })
     self.end_rest(frame)
 }
 
@@ -204,7 +204,7 @@ pub fn Machine.stop_frame(self, frame: Frame) -> Result<Option<Frame>, Str> {
 fn Machine.stop_here(self, frame: Frame) -> Result<Nil, Str> {
     frame.is_stopped = true
     let held = frame.code.stops.get(frame.pc - 1).unwrap_or([])
-    frame.rest = Some(Rest { held, left: held.len() })
+    frame.rest = Some(Rest { held, left: held.len(), stops: true })
     if frame.pc > 0 {
         return Ok(nil)
     }
@@ -261,10 +261,21 @@ fn Machine.end_held(self, frame: Frame) -> Result<Next, Str> {
             .Drop(place) | .Uses(place) | .Walk(place) => place,
             .Defer(code) => {
                 rest.left -= 1
-                if frame.is_stopped {
+                if rest.stops {
                     first?
                     frame.rest = None
                     frame.pc = code.at
+                    return Ok(.Code(frame))
+                }
+                continue
+            }
+            .Limit { at, late } => {
+                rest.left -= 1
+                if let .Hidden(.Limit(stop)) = replace(frame.places[at], .Nil) and let Some(within) = stop.within and self.within_ends(stop, within) && rest.stops {
+                    first?
+                    frame.rest = None
+                    frame.is_stopped = within.was_stopped
+                    frame.pc = late.at
                     return Ok(.Code(frame))
                 }
                 continue
@@ -280,7 +291,7 @@ fn Machine.end_held(self, frame: Frame) -> Result<Next, Str> {
     }
     first?
     frame.rest = None
-    Ok(if frame.is_stopped { .Ended } else { .Code(frame) })
+    Ok(if rest.stops { .Ended } else { .Code(frame) })
 }
 
 fn Machine.end_value(self, value: Value) -> Result<Nil, Str> {
