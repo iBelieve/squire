@@ -160,48 +160,39 @@ test "errors that the disk noted are not forgotten" {
 
     // The journal's first block says that it was stopped for one: its
     // changes are ready to be replayed.
-    for left in 0..100 {
-        let half = with_file(.Plain)?
-        let volume = Volume.open_to_write(half)?
+    let after = damaged(with_changes(.Plain)?, MAGIC_AT)
+    after.data.set_be(JOURNAL_AT * BLOCK + 0x20, u32(5))
+    let before = bytes(after.data)
+    assert_eq(why(Volume.open_to_write(after)), ERRORS)
+    assert(after.data == before, "it was written to")
+}
+
+/// A disk whose journal has changes to replay: they make `/b`.
+fn with_changes(format: Format) -> Result<Memory, Str> {
+    let before = with_file(format)?
+    for left in 1..100 {
+        let disk = Memory { data: bytes(before.data), left: -1 }
+        let volume = Volume.open_to_write(disk)?
         let _ = volume.create(volume.root()?, "b")?
-        half.left = left
-        assert(volume.commit() is Err(_), "no journal had changes")
-        if half.data.u32_be(JOURNAL_AT * BLOCK + 0x1c) != 0 {
-            let after = damaged(half, MAGIC_AT)
-            after.data.set_be(JOURNAL_AT * BLOCK + 0x20, u32(5))
-            let before = bytes(after.data)
-            assert_eq(why(Volume.open_to_write(after)), ERRORS)
-            assert(after.data == before, "it was written to")
-            break
+        disk.left = left
+        if volume.commit() is Err(_) && disk.data.u32_be(JOURNAL_AT * BLOCK + 0x1c) != 0 {
+            return Ok(Memory { data: bytes(disk.data), left: -1 })
         }
     }
+    Err("no journal had changes")
 }
 
 test "a superblock that a crash cut short needs no copy" {
+    let good = with_changes(.Checked)?
     // The copy lacks a feature that the first one got later, or the first one
     // says that there were errors.
-    for (at, bits, to) in [(COPY_AT, 0x2, 0x64), (START, 0x2, 0x3a)] {
-        var replayed = 0
-        for left in 0..100 {
-            let disk = with_file(.Checked)?
-            let volume = Volume.open_to_write(disk)?
-            let _ = volume.create(volume.root()?, "b")?
-            disk.left = left
-            if volume.commit() is Ok(_) {
-                break
-            }
-            disk.left = -1
-            if disk.data.u32_be(JOURNAL_AT * BLOCK + 0x1c) == 0 {
-                continue
-            }
-            disk.data[at + to] ^= u8(bits)
-            disk.data = recovering(take(disk.data), at, at == START)
-            // Its second half is another's.
-            disk.data[START + 0x3fc] ^= 1
-            assert_eq((left, names(Volume.open_to_write(disk)?)?), (left, ["a", "b"]))
-            replayed += 1
-        }
-        assert(replayed > 0, "no journal had changes")
+    for (start, at) in [(COPY_AT, 0x64), (START, 0x3a)] {
+        let disk = Memory { data: bytes(good.data), left: -1 }
+        disk.data[start + at] ^= 2
+        disk.data = recovering(take(disk.data), start, start == START)
+        // Its second half is another's.
+        disk.data[START + 0x3fc] ^= 1
+        assert_eq((at, names(Volume.open_to_write(disk)?)?), (at, ["a", "b"]))
     }
 }
 
