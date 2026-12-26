@@ -64,7 +64,7 @@ pub fn code_of(terms: List<Int>, len: Int) -> Int {
     code
 }
 
-fn more_code(code: Int, n: Int) -> Int { ((code << 5 | code >> 59 & 31) ^ n).wrapping_mul(-7046029254386353131) }
+pub fn more_code(code: Int, n: Int) -> Int { ((code << 5 | code >> 59 & 31) ^ n).wrapping_mul(-7046029254386353131) }
 
 fn first_place(code: Int, len: Int) -> Int { (code ^ code >> 29) & (len - 1) }
 

@@ -115,7 +115,7 @@ pub class Builder {
     var data_at: Map<Str, (Int, Int)>,
     /// The function that gives a text's string, and the global with the strings so far.
     var text_func: Option<(Int, Int)>,
-    /// The functions that `ref.func` names: they must be declared.
+    /// The functions that code names other than to call them (module.sq).
     var declared: Set<Int>,
     var exports: List<(Str, U32)>,
     /// Function types that are each in a group of their own, after the program's group:
@@ -296,7 +296,7 @@ pub fn Builder.add_global(self, val: Val, is_mutable: Bool, init: List<Op>) -> I
     int(self.runtime.globals) + self.globals.len() - 1
 }
 
-/// Note that `ref.func` names `func`.
+/// Note that code names `func`, other than to call it.
 pub fn Builder.declare(self, func: Int) { self.declared.insert(func) }
 
 pub fn Builder.export_func(self, name: Str, func: Int) { self.exports.push((name, u32(func))) }

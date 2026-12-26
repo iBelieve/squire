@@ -97,12 +97,12 @@ pub fn Sum.times(self, by: Int) -> Option<Sum> { NO_SUM.plus(by, self) }
 pub fn Sum.and(self, n: Int) -> Option<Sum> { Some(Sum { terms: self.terms, constant: self.constant.plus(number(n))? }) }
 
 /// `by * terms`, where no number gets larger.
-fn scaled(terms: List<Int>, by: fn(Int) -> Int) -> List<Int> {
+fn scaled(terms: List<Int>, by: sync fn(Int) -> Int) -> List<Int> {
     var out: List<Int> = []
     var i = 0
     while i < terms.len() {
         out.push(terms[i])
-        out.push(await by(terms[i + 1]))
+        out.push(by(terms[i + 1]))
         i += 2
     }
     out

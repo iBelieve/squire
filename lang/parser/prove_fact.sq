@@ -1,7 +1,7 @@
 // What the prover (prove.sq) knows, or is to prove, about unknown whole numbers. A Bool is one
 // that is 0 or 1.
 use @/prove_number/NOTHING
-use @/prove_rows/{Limits, Rows}
+use @/prove_rows/{Limits, Rows, code_of, more_code}
 use @/prove_sum/{Sum}
 
 pub enum Fact {
@@ -117,6 +117,30 @@ pub fn Fact.each(self, f: sync fn(Int)) {
     }
 }
 
+/// What to find it by: the same for equal facts, and quicker to get than its hash.
+fn Fact.code(self) -> Int {
+    match self {
+        .True => 1,
+        .False => 2,
+        .NotNegative(sum) => sum_code(sum, 3),
+        .Zero(sum) => sum_code(sum, 4),
+        .All(facts) => codes_of(facts, 5),
+        .Any(facts) => codes_of(facts, 6),
+    }
+}
+
+fn sum_code(sum: Sum, kind: Int) -> Int {
+    more_code(code: more_code(code: code_of(sum.terms, len: sum.terms.len()), n: sum.constant.low), n: kind)
+}
+
+fn codes_of(facts: List<Fact>, kind: Int) -> Int {
+    var code = kind
+    for one in facts {
+        code = more_code(code, n: one.code())
+    }
+    code
+}
+
 /// A fact, and the unknowns in it, each once.
 pub record Told { fact: Fact, about: List<Int> }
 
@@ -223,14 +247,14 @@ fn Seen.note(self, fact: Fact) {
         }
         .Any(_) => {
             self.choices.push(fact)
-            self.codes.push(fact.hash())
+            self.codes.push(fact.code())
         }
         .True | .False | .All(_) => {}
     }
 }
 
 fn Seen.has_choice(self, fact: Fact) -> Bool {
-    let code = fact.hash()
+    let code = fact.code()
     self.codes.iter().enumerate().any(fn(one) { one.1 == code && self.choices[one.0] == fact })
 }
 

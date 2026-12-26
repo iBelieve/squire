@@ -27,8 +27,8 @@ test "functions, and what their closures hold" {
     assert_eq((s.fn_types(ty), s.val(ty)), ((3, 4), .Ref(3)))
     assert_eq((s.box_type(.I32), s.box_type(.I64), s.box_type(.I32)), (5, 6, 5))
     assert_eq((s.frame_type([.I32, .I64]), s.frame_type([.I32, .I64])), (7, 7))
-    let env = s.env_type(closure: 3, func: 4, [.I64, .F64])
-    assert_eq((env, s.env_type(closure: 3, func: 4, [.I64, .F64]), s.env_field(env: env, field: 3)), (8, 8, .F64))
+    let env = s.env_type(closure: 3, [.I64, .F64])
+    assert_eq((env, s.env_type(closure: 3, [.I64, .F64]), s.env_field(env: env, field: 3)), (8, 8, .F64))
 }
 
 test "an enum's cases are structs of their own" {

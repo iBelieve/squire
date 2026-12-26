@@ -188,7 +188,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let `drop` count only where it can run. A function that makes a resource and gives it back counts as running its `drop`. `fn wrap<T>(own x: T) -> Option<T> { Some(x) }` counts as pure only if its arguments are, for the same reason.
 - Show in `squire api` what `use every` makes of an interface: its functions as methods of a provider, `providers()` and `provider_name()`. `squire api squire:block/BlockDevice` shows it only as a plain `use` line has it.
 - Make the tests of the checker in `lang/parser` quicker. Each one checks a small prelude first, which the interpreter takes most of a second for. Tests could share what a `lazy let` makes.
-- Make closures cheaper in compiled code. Wasmtime looks a function up in a table of its own each time a closure is made or called, which takes about 7% of `squire check`. A closure could hold the function's number in a table of the module instead, for `call_indirect`.
 - Name the functions of components, so that profiles and backtraces show more than numbers. Programs have a name section, but a world's component leaves it out: it would make its WebAssembly 10 to 20% larger. It could be an option of `squire-mkimage`.
 - Check whether a generic function can take a resource only once one is given to it. Each is checked again for that now, which is a sixth of the time the checker takes.
 - Let a type keep fields to its own file. Every field is for all to use now, so `squire api` shows a class's inner state too.

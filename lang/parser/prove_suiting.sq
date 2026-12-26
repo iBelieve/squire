@@ -94,7 +94,10 @@ pub fn Numbers.suit(self, fact: Fact) -> Bool {
     match fact {
         .True => true,
         .False => false,
-        .NotNegative(sum) => self.value(sum) >= self.rounded(sum),
+        .NotNegative(sum) => {
+            let value = self.value(sum)
+            value >= 0.0 && value >= self.rounded(sum)
+        }
         .Zero(sum) => self.value(sum) == 0.0 && self.rounded(sum) == 0.0,
         .All(facts) => facts.iter().all(fn(one) { self.suit(one) }),
         .Any(facts) => facts.iter().any(fn(one) { self.suit(one) }),

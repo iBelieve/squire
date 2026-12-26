@@ -95,7 +95,7 @@ pub fn Gen.call(self, expr: Expr, callee: Expr, args: List<Expr>) -> Result<Nil,
     // A function value is lent what it is given.
     let passed = self.args(args, [])?
     self.get_field(local: value, ty: closure, field: 0)
-    self.emit(.CallRef(func))
+    self.emit(.CallTabled(func))
     self.after_call(expr, passed)
 }
 

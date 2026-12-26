@@ -146,7 +146,7 @@ fn Compiler.started_work(self, f: Ty) -> Result<(Int, Int), Str> {
         }
         gen.get_field(local: given[0], ty: closure, field: 0)
         let val = self.shapes.val(ret)
-        gen.emit(.CallRef(code))
+        gen.emit(.CallTabled(code))
         let result = gen.stash(val)
         gen.emit_all([mode, .I32(UNWINDING), I32_EQ])
         gen.when(fn() { gen.emit(RETURN) })

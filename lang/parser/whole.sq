@@ -69,7 +69,7 @@ pub fn Op.effect(self) -> (Int, Int) {
     match self {
         .Plain(code) => (plain_takes(code), if code == 0x1a { 0 } else { 1 }),
         .Vector(code) => (if [15, 77, 83, 99, 100].contains(code) { 1 } else { 2 }, 1),
-        .I32(_) | .I64(_) | .F64(_) | .ZeroVector | .RefFunc(_) | .LocalGet(_) | .GlobalGet(_) | .Null(_) => (0, 1),
+        .I32(_) | .I64(_) | .F64(_) | .ZeroVector | .RefFunc(_) | .Tabled(_) | .LocalGet(_) | .GlobalGet(_) | .Null(_) => (0, 1),
         .LocalSet(_) | .GlobalSet(_) => (1, 0),
         .ByteOf(_) | .LocalTee(_) | .Cast(_) | .Get { .. } | .GetSmall { .. } | .ArrayLen => (1, 1),
         .Select(_) => (3, 1),

@@ -42,7 +42,7 @@ fn Gen.call_item(self, parts: AtOnce, i: Int) {
     self.get_field(local: 0, ty: parts.fs.0, field: 1)
     self.emit_all([.LocalGet(i), .Array { code: 0x0b, ty: parts.fs.1 }, .LocalTee(closure)])
     self.get_field(local: closure, ty: parts.closure.0, field: 0)
-    self.emit(.CallRef(parts.closure.1))
+    self.emit(.CallTabled(parts.closure.1))
 }
 
 /// Push the list of the results that the task in the local `parent` has.
@@ -203,7 +203,7 @@ fn Compiler.run_task(self, f: Ty, parts: AtOnce) -> Result<Int, Str> {
         gen.get_field(local: 0, ty: task, field: F)
         gen.emit_all([.Cast(parts.closure.0), .LocalTee(closure)])
         gen.get_field(local: closure, ty: parts.closure.0, field: 0)
-        gen.emit_all([.CallRef(parts.closure.1), .LocalSet(value), .GlobalGet(self.m.rt_global("mode")), .I32(UNWINDING), I32_EQ])
+        gen.emit_all([.CallTabled(parts.closure.1), .LocalSet(value), .GlobalGet(self.m.rt_global("mode")), .I32(UNWINDING), I32_EQ])
         gen.when(fn() { gen.emit(RETURN) })
         // It stopped: so does the task that waits for it.
         gen.emit(.GlobalGet(self.m.rt_global("mode")))

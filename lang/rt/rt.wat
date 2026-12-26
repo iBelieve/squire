@@ -249,7 +249,6 @@
   (data $d_float "float: ")
   (data $d_no_fit " does not fit in an Int")
   (data $d_split "split: the separator is empty")
-  (data $d_abs "abs: Int overflow")
   (data $d_slice "slice: ")
   (data $d_dots "..")
   (data $d_within " is not within 0..")
@@ -636,19 +635,6 @@
     (if (i64.eqz (local.get $b)) (then (call $fail_div0)))
     ;; MIN % -1 is 0 (and i64.rem_s gives it).
     (i64.rem_s (local.get $a) (local.get $b)))
-
-  (func $neg (param $a i64) (result i64)
-    (if (i64.eq (local.get $a) (i64.const 0x8000000000000000))
-      (then (call $fail_overflow (i32.const -1))))
-    (i64.sub (i64.const 0) (local.get $a)))
-
-  (func $abs (param $a i64) (result i64)
-    (if (i64.eq (local.get $a) (i64.const 0x8000000000000000))
-      (then (throw $fail (array.new_data $bytes $d_abs (i32.const 0) (i32.const 17)))))
-    (select
-      (i64.sub (i64.const 0) (local.get $a))
-      (local.get $a)
-      (i64.lt_s (local.get $a) (i64.const 0))))
 
   ;; Strings.
 

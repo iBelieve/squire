@@ -247,7 +247,7 @@ fn Finder.op(self, i: Int, op: Op) {
         .Get { ty, field } => self.reads(i, ty, field),
         .Cast(ty) => self.casts(i, ty),
         .Call(func) => self.calls(i, func),
-        .CallRef(ty) => {
+        .CallRef(ty) | .CallTabled(ty) => {
             let (params, results) = self.m.sizes[ty]
             self.take(params + 1)
             self.gives(results)

@@ -206,8 +206,8 @@ fn Joined.join(self, x: Int, a: Row, b: Row) -> Bool {
     let up = a.times_of(x)
     let down = -b.times_of(x)
     let by = divisor(up, down)
-    let n = down / by
-    let m = up / by
+    let n = if by == 1 { down } else { down / by }
+    let m = if by == 1 { up } else { up / by }
     let common = self.terms_of(n, a.terms, m, b.terms)
     if common < 0 {
         return false

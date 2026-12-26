@@ -134,7 +134,7 @@ pub fn Gen.closure(self, def: Function, ty: Ty, is_named: Bool) -> Result<Nil, S
         }
     }
     let vals = captured.iter().map(fn(one) { self.kept_as(one.1) }).to_list()
-    let env = self.c.shapes.env_type(closure, func: func_ty, vals)
+    let env = self.c.shapes.env_type(closure, vals)
     let func = self.c.m.add_func(func_ty)
     self.c.m.declare(func)
 
@@ -161,7 +161,7 @@ pub fn Gen.closure(self, def: Function, ty: Ty, is_named: Bool) -> Result<Nil, S
     inner.define(func)?
 
     // The closure itself.
-    self.emit(.RefFunc(func))
+    self.emit(.Tabled(func))
     self.text(def.shown())
     for (_, binding) in captured {
         match binding {

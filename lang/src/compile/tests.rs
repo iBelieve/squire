@@ -191,6 +191,8 @@ fn overflow_and_division_fail() {
         "const m = -9223372036854775807 - 1\nprint(-1 * m)",
         "const m = -9223372036854775807 - 1\nprint(m * -1)",
         "const m = -9223372036854775807 - 1\nprint(m.abs())",
+        "fn times(a: Int, b: Int) -> Int { a * b }\nprint(times(4294967296, 2147483648))",
+        "fn times(a: Int, b: Int) -> Int { a * b }\nprint(times(-2147483649, 4294967296))",
         "print(int(100000000000000000000.0))",
         "print(int(\"x1\"))",
         "print(float(\"pi\"))",
@@ -198,6 +200,19 @@ fn overflow_and_division_fail() {
         let (_, error) = agree(program);
         assert!(error.is_some(), "{program} should fail");
     }
+}
+
+#[test]
+fn products_near_the_limits() {
+    // Those of two numbers that fit in 32 bits are not checked.
+    agree(
+        "let near = [0, 1, -1, 3, 2147483647, 2147483648, -2147483648, -2147483649, 4294967295, 4294967296]
+fn times(a: Int, b: Int) -> Int { a * b }
+for a in near {
+    print(times(a, 2147483647), times(-2147483648, a), times(a, -1), -a, a.abs())
+}
+print(times(4294967296, -2147483648), times(9223372036854775807, -1), (-9223372036854775807).abs())",
+    );
 }
 
 #[test]
