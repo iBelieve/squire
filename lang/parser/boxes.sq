@@ -180,6 +180,13 @@ fn Boxes.expr(self, expr: Expr) {
                 self.expr(last)
             }
         }
+        .Timed { limit, cleanup, body } => {
+            self.expr(limit)
+            if let Some(time) = cleanup {
+                self.expr(time)
+            }
+            self.block(body)
+        }
         .While { cond, body } => {
             self.expr(cond)
             self.block(body)

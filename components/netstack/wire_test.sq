@@ -76,7 +76,7 @@ test "what a router says of a segment reads as it was written" {
     assert_eq(TooLarge.from_packet(too_large(datagram, router: 9, limit: 900)), Err("not the start of a segment"))
 }
 
-test "a segment reads as it was written, but for what only others say" {
+test "a segment reads as it was written" {
     let segment = Segment {
         source: 80,
         target: 50000,
@@ -85,6 +85,7 @@ test "a segment reads as it was written, but for what only others say" {
         flags: SYN | ACK,
         window: 65535,
         mss: Some(1460),
+        scale: Some(5),
         may_sack: true,
         data: bytes("abc"),
     }
@@ -92,8 +93,9 @@ test "a segment reads as it was written, but for what only others say" {
     assert_eq(Segment.from_packet(packet), Ok(segment))
     assert_eq(segment.len(), 4)
     // The ranges take 8 bytes each, after 4 more.
-    let sacks = Segment { sacks: [(u32(1), u32(2)), (u32(3), u32(4))], mss: None, may_sack: false, ..segment }
+    let sacks = Segment { sacks: [(u32(1), u32(2)), (u32(3), u32(4))], mss: None, scale: None, may_sack: false, ..segment }
     let raw = sacks.packet(source: 1, target: 2).data
+    assert_eq(Segment.from_packet(sacks.packet(source: 1, target: 2)), Ok(sacks))
     assert_eq((raw.len(), raw[20..40].hex()), (43, "0101051200000001000000020000000300000004"))
     var short = bytes(packet.data)
     short[12] = 0xf0
@@ -106,7 +108,11 @@ test "options end where they make no sense" {
     // One nobody knows, and then one of no size, or cut off.
     assert_eq(read_options(bytes([u8(2), 4, 1, 2, 4, 2, 99, 3, 0, 8, 0])), known)
     assert_eq(read_options(bytes([u8(2), 4, 1, 2, 4, 2, 8, 10])), known)
-    assert_eq(read_options(bytes([u8(8)])), Options { mss: None, may_sack: false })
+    assert_eq(read_options(bytes([u8(8)])), Options {})
+    // Of ranges, only whole ones count.
+    assert_eq(read_options(bytes([u8(3), 3, 200, 5, 14, 0, 0, 0, 1, 0, 0, 0, 2, 9, 9, 9, 9])), Options { scale: Some(200), sacks: [(1, 2)] })
+    assert_eq(read_options(bytes([u8(3), 2, 5, 2])), Options {})
+    assert_eq(read_options(bytes([u8(5), 10, 0, 0, 0, 1])), Options {})
 }
 
 test "a datagram to a port that nobody has is quoted" {

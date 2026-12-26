@@ -166,8 +166,8 @@ pub fn Checker.visible(self, f: Str) -> Result<Nil, Str> {
 /// Fail if the function `name` calls an interface that may be missing here: it is one
 /// of its functions, or it `requires` it. Note if it is one of the prelude's that stop work.
 pub fn Checker.can_be_called(self, name: Str) -> Result<Nil, Str> {
-    if !self.in_prelude && (name == "within" || name == "first_of") {
-        self.can_stop(name)?
+    if !self.in_prelude && name == "first_of" {
+        self.note_stops(name)
     }
     let optional = self.optional.get(name)
     if let Some((of, false)) = optional {

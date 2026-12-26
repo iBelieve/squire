@@ -39,7 +39,7 @@ pub fn Gen.close_frame(self) -> Result<Nil, Str> {
     self.drop_all(owned)
 }
 
-/// End the walks, the reads and the lends of the frame `at`, as code leaves it.
+/// End the walks, the reads, the lends and the time limit of the frame `at`, as code leaves it.
 fn Gen.end_uses(self, at: Int) -> Result<Nil, Str> {
     let walks = self.walking.iter().filter(fn(one) { one.0 == at }).map(fn(one) { one.1 }).to_list()
     for walk in walks.rev() {
@@ -52,6 +52,12 @@ fn Gen.end_uses(self, at: Int) -> Result<Nil, Str> {
     }
     let lent = self.lends.iter().filter(fn(one) { one.0 == at }).map(fn(one) { one.1 }).to_list()
     self.end_lends(lent)?
+    for (frame, scope) in self.limits {
+        if frame == at {
+            self.emit(.LocalGet(scope))
+            self.run("within_ends")
+        }
+    }
     if lent.len() == 0 && walks.iter().any(fn(walk) { walk.owns }) {
         self.drop_unused()
     }

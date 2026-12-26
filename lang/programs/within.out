@@ -1,0 +1,37 @@
+took 1
+9 is too many
+---
+drop round 0
+drop whole
+drop round 0
+drop round 1
+drop whole
+drop round 0
+drop round 1
+drop round 2
+drop whole
+[Ok(1), Err("round 1 fails"), Ok(-1)]
+drop round 0
+drop round 1
+drop round 2
+drop round 3
+drop round 4
+drop round 5
+drop round 6
+stopped whole
+drop whole
+false
+---
+1
+1
+error: a time limit is 0 or more
+---
+error: a time limit is 0 or more
+---
+soon 3
+soon 9
+clean
+over
+soon 3
+soon 0
+over
