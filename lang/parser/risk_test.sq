@@ -34,16 +34,20 @@ test "each way that code can go counts once a test takes it" {
     for (code, calls, missed) in [
         (r"fn f() { }", "", [(u32(1), "a call")]),
         (r"fn f() { }", "f()", []),
-        // What a contract asks is no choice, nor is what the function's own code is not.
+        // What a contract asks is no choice.
         (r"fn f(n: Int) -> Int requires n > 0 && n < 9 { n }", "assert_eq(f(1), 1)", []),
         (r"fn f(x: Bool) { if x { print(1) } }", "f(true)", [(1, "the if being false")]),
         (r"fn f(x: Bool) { if x { print(1) } }", "f(false)", [(1, "the if being true")]),
         (r"fn f(x: Bool) -> Bool { x && x }", "print(f(false))", [(1, "the && being true on its left")]),
         (r"fn f(x: Bool) -> Bool { x || x }", "print(f(false))", [(1, "the || being true on its left")]),
         (r"fn f(n: Int) { for _i in 0..n { return } }", "f(1)", [(1, "the loop's end")]),
+        (r"fn f(n: Int) { for _i in 0..n { print(1) } }", "f(0)", [(1, "a round")]),
+        (r"fn f(n: Int) { for _i in (0..n).iter() { break } }", "f(1)", [(1, "the loop's end")]),
+        (r"fn f(n: Int) { for _i in (0..n).iter() { print(1) } }", "f(1)", []),
         ("fn f(n: Int) {{\n    var i = n\n    while i > 0 {{ i -= 1 }}\n}}", "f(0)", [(3, "a round")]),
         ("fn f() {{\n    while true {{ break }}\n}}", "f()", []),
         (r"fn f(x: Option<Int>) -> Option<Int> { Some(x? + 1) }", "print(f(None))", [(1, "the ? going on")]),
+        (r"fn f(x: Option<Int>) -> Option<Int> { Some(x? + 1) }", "print(f(Some(1)))", [(1, "the ? returning")]),
         (r"fn f(x: Option<Int>) { if let Some(n) = x { print(n) } }", "f(None)", [(1, "a value that fits")]),
         (r"fn f(x: Option<Int>) { if let Some(n) = x { print(n) } else { print(0) } }", "f(Some(1))", [(1, "a value that does not fit")]),
         ("fn f(x: Option<Int>) {{\n    let Some(n) = x else {{ return }}\n    print(n)\n}}", "f(None)", [(2, "a value that fits")]),
