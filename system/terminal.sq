@@ -54,7 +54,7 @@ fn read_keys() -> Result<Nil, Str> {
 // Run what is entered, in one shell after another.
 fn run_commands() -> Result<Nil, Str> {
     while true {
-        await until(fn() { doing != .Waiting && !is_busy })
+        await until doing != .Waiting && !is_busy
         if doing == .Over {
             shell = Some(await Shells.open(true)?)
             answers = 0
@@ -82,7 +82,7 @@ fn run_more() {
 // Pass `keys` on to the shell, once there is one and it has taken what came
 // before.
 fn press(keys: Bytes) {
-    await until(fn() { !is_busy && doing != .Over })
+    await until !is_busy && doing != .Over
     await pass_on(keys)
 }
 
@@ -90,7 +90,7 @@ fn press(keys: Bytes) {
 // printed put the cursor on a line of its own. A Ctrl-C does it, which would
 // stop a command.
 fn renew_prompt() {
-    await until(fn() { !is_busy && doing != .Over })
+    await until !is_busy && doing != .Over
     if doing == .Waiting { await pass_on(bytes([CTRL_C])) }
 }
 
@@ -111,7 +111,7 @@ fn pass_on(keys: Bytes) {
 // Show the shell's answer, after those that it gave before: one to
 // `run_more` can come later than the next to `pass_on`.
 fn show(shown: Shown) {
-    await until(fn() { answers == shown.number || doing == .Over })
+    await until answers == shown.number || doing == .Over
     // The one before never comes, as the shell failed.
     if answers != shown.number { return nil }
     answers += 1

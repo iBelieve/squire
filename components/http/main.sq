@@ -29,7 +29,9 @@ const TOO_LONG = "the server took too long to answer"
 
 // The longest a request and its response may take, or with `stream` its
 // headers. Egress limits each write and read, but a server that takes or
-// sends a byte now and then would never end.
+// sends a byte now and then would never end. After that, its connection is
+// closed once egress is done with the call that it waited for: that has a limit
+// of its own, but the request gives its place up before.
 const MAX_TIME = 60 * SECOND
 
 // How much of a request it writes at a time: what a server answers before it
@@ -59,13 +61,13 @@ let places = Places { taken: 0 }
 provide squire:net/Http {
     fn stream(request: Request) -> Result<Incoming, Str> {
         let asked = sent(request)?
-        let (head, exchange) = await in_time(fn() { await begin(asked) })?
+        let (head, exchange) = within MAX_TIME { await begin(asked)? } else { return Err(TOO_LONG) }
         Ok(Incoming { head: head, body: body_of(exchange) })
     }
 
     fn send(request: Request) -> Result<Response, Str> {
         let asked = sent(request)?
-        await in_time(fn() { await whole(asked) })
+        within MAX_TIME { await whole(asked) } else { Err(TOO_LONG) }
     }
 
     fn get(url: Str, headers: List<(Str, Str)> = []) -> Result<Response, Str> {
@@ -170,7 +172,7 @@ fn Places.take(self) -> Result<Place, Str> {
 /// Wait a moment for a place, if all are taken. A body that the app has just
 /// left gives up its place as this component runs next, not at once.
 fn Places.wait(self) {
-    let _ = await within(SECOND / 10, fn() { await until(fn() { self.taken < MAX_OPEN }) })
+    within SECOND / 10 { await until self.taken < MAX_OPEN } else {}
 }
 
 fn Place.drop(self) {
@@ -228,16 +230,6 @@ fn after(seconds: Int) -> U64 {
     Clock.now() + u64(seconds * SECOND)
 }
 
-/// What `work` gives, unless it takes too long. Then its connection is closed,
-/// once egress is done with the call that `work` waited for: that has a limit
-/// of its own, but the request gives its place up before.
-fn in_time<T>(work: fn() -> Result<T, Str>) -> Result<T, Str> {
-    match await within(MAX_TIME, work) {
-        Some(result) => result,
-        None => Err(TOO_LONG),
-    }
-}
-
 /// The response to a `method` request, which is still to be sent, to
 /// `url`'s host on `line`.
 fn Exchange.new(method: Str, url: Url, own line: Line) -> Exchange {
@@ -271,10 +263,7 @@ fn Exchange.read_head(self) -> Result<Head, Str> {
 
 /// The next part of the body, or None at its end.
 fn Exchange.next(self) -> Result<Option<Bytes>, Str> {
-    match await within(MAX_QUIET, fn() { await self.next_part() }) {
-        Some(part) => part,
-        None => Err(TOO_LONG),
-    }
+    within MAX_QUIET { await self.next_part() } else { Err(TOO_LONG) }
 }
 
 fn Exchange.next_part(self) -> Result<Option<Bytes>, Str> {

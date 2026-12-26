@@ -59,7 +59,7 @@ parts()
 resource File { name: Str }
 fn File.drop(self) { print("closing {self.name}") }
 fn waits(name: Str) -> Int { let f = File { name }; await yield_now(); print(f.name); let _ = [1][4]; 1 }
-fn sleeps(name: Str) { let f = File { name }; await until(fn() { false }); print(f.name) }
+fn sleeps(name: Str) { let f = File { name }; await until false; print(f.name) }
 fn files() -> Stream<File, Str> { yield File { name: "s1" }; await yield_now(); yield File { name: "s2" } }
 fn names() -> Iter<File> { yield File { name: "i1" }; yield File { name: "i2" } }
 fn main() {

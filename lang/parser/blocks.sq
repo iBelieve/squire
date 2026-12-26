@@ -404,8 +404,8 @@ fn Gen.return_value(self, value: Option<Expr>) -> Result<Nil, Str> {
     self.give_result()
 }
 
-/// A condition of an `IfAll` is false.
-fn Gen.leave_to_else(self) -> Result<Nil, Str> {
+/// A condition of an `IfAll` is false, or its time is up.
+pub fn Gen.leave_to_else(self) -> Result<Nil, Str> {
     let (label, outside) = self.context.elses.last().ok_or("no else to go to")?
     self.unwind(from: outside)?
     self.br(label)

@@ -218,6 +218,11 @@ fn Items.longer(self, kind: ExprKind) {
             self.optional(otherwise)
         }
         .IfAll { all, otherwise } => self.exprs("if all", [all, otherwise]),
+        .Timed { limit, cleanup, body } => {
+            self.exprs("within", [limit])
+            self.optional(cleanup)
+            self.block(body)
+        }
         .While { cond, body } => {
             self.exprs("while", [cond])
             self.block(body)
