@@ -109,6 +109,7 @@ test "a let that code changes becomes a var: not always" {
         // The parameter or the item, not the file's.
         ("let n = [1].len()\nfn f(n: Int) -> Int {{ n = 2; n }}\nfn g() -> Int {{ n }}", "cannot-change"),
         ("let n = [1].len()\nfn f(n: Int) -> Int\n    requires n > 0\n{{\n    n = 2\n    n\n}}\nfn g() -> Int {{ n }}", "cannot-change"),
+        ("let n = [1].len()\nfn f(p: (Int, Int)) {{\n    let (\n        a,\n        n\n    ) = p\n    n = a\n}}\nfn g() -> Int {{ n }}", "cannot-change"),
         ("let n = [1].len()\nfn f(o: Option<Int>) {{ if let Some(n) = o {{ n += 1 }} }}\nfn g() -> Int {{ n }}", "cannot-change"),
         // Which list changes is a choice.
         ("fn f(ys: List<Int>) -> Int {{ let xs = ys; xs.push(2); xs.len() }}", "frozen-list"),
@@ -136,37 +137,36 @@ test "a match gets arms for what it misses: not always" {
     all_left([
         // The range may be what is wrong: `0..=9`.
         ("fn f(n: Int) -> Int {{ match n {{ ..9 => 0, 10.. => 1 }} }}", "not-exhaustive"),
+        ("fn f(n: Int) -> Int {{ match n {{ ..-5 => 0, -4.. => 1 }} }}", "not-exhaustive"),
+        ("fn f(n: U8) -> Int {{ match n {{ 0..255 => 0 }} }}", "not-exhaustive"),
     ])
 }
 
-test "functions that nothing calls go" {
+test "a module's own names" {
+    let main = "print(1)"
     let session = begun()
-    let end = "fn run() {{}}\n"
     for (before, after) in [
-        ("/// Doc,\n/// and more.\nfn a(n: Int) -> Int\n    requires n > 0\n{{\n    // Why.\n    b(n)\n}}\n\n/// B.\nfn b(n: Int) -> Int {{ n }} // One.\n\n{end}", end),
-        ("{end}\n/// Doc.\nfn a() {{\n}}", end),
-        ("fn run() {{}}\nfn a() {{}}\nfn P.b(self) -> Int {{ self.x }}\nrecord P {{ x: Int }}\nfn c() -> P {{ P {{ x: 1 }} }}\nlet _p = c()\n", "fn run() {{}}\nrecord P {{ x: Int }}\nfn c() -> P {{ P {{ x: 1 }} }}\nlet _p = c()\n"),
+        ("let xs = [1]\npub fn f() {{ xs.push(2) }}", "var xs = [1]\npub fn f() {{ xs.push(2) }}"),
+        ("pub record P {{ x: Int }}\npub fn f(p: P) -> Int {{ match p {{ P {{ x: 1 }} => 1 }} }}", "pub record P {{ x: Int }}\npub fn f(p: P) -> Int {{ match p {{ P {{ x: 1 }} => 1, P {{ .. }} => todo() }} }}"),
     ] {
-        assert_eq((before, fixed(session, [("", before)], called: Some(["run"]))), (before, (after, [])))
+        let of = sources([("", main), ("m", before)])
+        let checking = session.fork()
+        let _ = checking.read(of, Set(), tests: false, "")
+        let error = match checking.files(None, wants_all: true) { Ok(_) => None, Err(e) => e.problems.first() }.expect("it has an error")
+        // The module's lines start after those of the others.
+        let at = Pos { line: error.at.line - of.files[1].line + 1, ..error.at }
+        let found = fix(code: classify(error.message), message: error.message, at, before)
+        assert_eq(found.map(fn(one) { apply(before, [one]).0 }), Some(after))
     }
+    // Another module's, which has another name here.
+    let text = "use @/m/xs as ys\nlet xs = [1]\nys.push(2)\nprint(xs)"
+    assert_eq(fix(code: "frozen-list", message: "m/xs is not a var, so the list in it cannot change", Pos { line: 3, col: 4 }, text), None)
 }
 
-test "functions that nothing calls go: not always" {
+test "what nothing uses stays" {
+    let code = "/// Doc.\nfn a() {{}}\nfn run() {{}}"
     let session = begun()
-    for (code, errors) in [
-        // The comment may be of both.
-        ("// Two.\nfn a() {{}}\nfn run() {{}}", ["unused-code"]),
-        ("fn a() {{}}; fn run() {{}}", ["unused-code"]),
-        ("fn run() {{}}; fn a() {{}}", ["unused-code"]),
-        // They name each other.
-        ("fn a() -> Int {{ b() }}\nfn b() -> Int {{ a() }}\nfn run() {{}}", ["unused-code", "unused-code"]),
-        // What is not written yet may call it.
-        ("fn a() {{}}\nfn run() {{ todo() }}", ["unused-code"]),
-        ("const N = 1\nfn run() {{}}", ["unused-code"]),
-        ("fn a() {{}}\nfn run() {{}}\ntest \"a\" {{ a() }}", ["test-only"]),
-    ] {
-        assert_eq((code, fixed(session, [("", code)], called: Some(["run"]))), (code, (code, errors)))
-    }
+    assert_eq(fixed(session, [("", code)], called: Some(["run"])), (code, ["unused-code"]))
 }
 
 test "a dropped value says so, unless it holds an error" {

@@ -592,7 +592,6 @@ const CODES: List<Code> = [
             "methods), or if code that can run names it: two functions that only call each other are",
             "both unused, and so is a variable that code only sets. A library's pub items are for who",
             "uses it. A program of one file can have more than it uses, as code at the prompt does.",
-            "squire fix deletes a function that nothing calls, unless there is a todo() left.",
             "",
             r"fn half(n: Int) -> Int { n / 2 }   // delete it, if no code calls half",
         ],

@@ -185,7 +185,7 @@ fn Session.check(self, program: List<Placed>, sources: Option<Sources>, wants_al
     }
     self.input = Some(input)
     self.purity = Some(purity)
-    self.own_code = sources.map(fn(files) { OwnCode.new(files, program: placed, originals: originals(program, checker), holding(program, checker), has_todo: checker.todos.len() > 0) })
+    self.own_code = sources.map(fn(files) { OwnCode.new(files, program: placed, originals: originals(program, checker), holding(program, checker)) })
     Ok(writer)
 }
 
