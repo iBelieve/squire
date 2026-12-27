@@ -420,16 +420,6 @@ impl Source {
             .is_some_and(|(i, _)| i >= self.files.len() || is_test(self.file(i)))
     }
 
-    /// The file for the tests of what is at `line`: `url_test.sq`.
-    pub fn tests_for(&self, line: u32) -> String {
-        let path = self.place_line(line).0;
-        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-        match name.strip_suffix(".sq") {
-            Some(name) => format!("{name}{TEST}.sq"),
-            None => format!("a file whose name ends with {TEST}.sq"),
-        }
-    }
-
     pub fn is_for_tests(&self) -> bool {
         self.testing
     }

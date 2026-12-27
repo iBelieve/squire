@@ -104,11 +104,11 @@ fn functions(program: List<Placed>) -> List<Function> {
     written.iter().filter(fn(def) { !def.of_layout && !is_check(def) && !def.is_copy() }).to_list().sort_by(fn(def) { def.at })
 }
 
-/// Whether all that it does is fail: it is `assert(false, ...)`, which ends the program, so a
-/// test that called it would fail.
+/// Whether all that it does is fail: it is `assert(false, ...)` or `panic(...)`, which end the
+/// program, so a test that called it would fail.
 fn Function.only_fails(self) -> Bool {
     if self.body.len() == 1 and let .Expr(expr) = self.body[0].kind and let .Call { callee, args } = expr.runs() {
-        return callee.variable() == Some("assert") && args.len() > 0 && args[0].value.kind is .Bool(false)
+        return callee.variable() == Some("panic") || callee.variable() == Some("assert") && args.len() > 0 && args[0].value.kind is .Bool(false)
     }
     false
 }

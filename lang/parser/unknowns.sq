@@ -136,9 +136,26 @@ fn Unknowns.or_default(self, ty: Ty) -> Ty {
     match self.can_be(known) { Some(can_be) => can_be.default().unwrap_or(known), None => known }
 }
 
+/// Whether each unknown in `ty`, and each effect not known yet, is one of these, as
+/// those that `unify` is given are.
+pub fn Unknowns.knows(self, ty: Ty) -> Bool {
+    match ty {
+        .Var(n) => n >= 0 && n < self.types.len(),
+        .Iter { item, eff } => self.knows_effect(eff) && self.knows(item),
+        .Fn { params, ret, eff } => self.knows_effect(eff) && self.knows(ret) && self.know_all(params),
+        _ => self.know_all(ty.parts()),
+    }
+}
+
+fn Unknowns.know_all(self, all: List<Ty>) -> Bool { all.iter().all(fn(one) { self.knows(one) }) }
+
+fn Unknowns.knows_effect(self, eff: Eff) -> Bool { if let .Node(n) = eff { self.effects.has(n) } else { true } }
+
 /// Make `a` and `b` the same type, if they can be. `at` is where the code that
 /// asks is.
-pub fn Unknowns.unify(self, a: Ty, b: Ty, at: Pos) -> Bool symmetric(a, b) {
+pub fn Unknowns.unify(self, a: Ty, b: Ty, at: Pos) -> Bool symmetric(a, b)
+    requires self.knows(a) && self.knows(b)
+{
     match (self.resolve(a), self.resolve(b)) {
         (.Var(n), .Var(m)) if n == m => true,
         // What is lent must not look like what is given: it is only ever a function's result.
@@ -156,7 +173,9 @@ pub fn Unknowns.unify(self, a: Ty, b: Ty, at: Pos) -> Bool symmetric(a, b) {
     }
 }
 
-fn Unknowns.unify_all(self, some: List<Ty>, others: List<Ty>, at: Pos) -> Bool symmetric(some, others) {
+fn Unknowns.unify_all(self, some: List<Ty>, others: List<Ty>, at: Pos) -> Bool symmetric(some, others)
+    requires self.know_all(some) && self.know_all(others)
+{
     some.len() == others.len() && some.iter().zip(others).all(fn(pair) { self.unify(pair.0, pair.1, at) })
 }
 
