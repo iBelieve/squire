@@ -67,13 +67,14 @@ class Reached {
 
 /// What is wrong with `program`, a program's own checked code with its tests: what it does not
 /// use. `called` names what other components call, with the types that they know, `passed_on`
-/// what a library's root passes on, and `holding` the variables that hold a resource.
-pub fn unused(sources: Sources, program: List<Placed>, called: List<Str>, passed_on: List<Str>, holding: List<Str>) -> List<Problem> {
+/// what a library's root passes on, `types` the types of its functions and variables, and
+/// `holding` the variables that hold a resource.
+pub fn unused(sources: Sources, program: List<Placed>, called: List<Str>, passed_on: List<Str>, types: Map<Str, Ty>, holding: List<Str>) -> List<Problem> {
     let is_given = Set.from((called + holding).iter())
     let items = program.iter().map(fn(one) { Item.new(one, sources, is_given) }).to_list()
     let search = Search.new(items)
     if sources.library {
-        let offers = offered(items, passed_on)
+        let offers = offered(items, passed_on, known: types)
         for item in items {
             item.is_root = item.is_root || item.names.iter().any(fn(name) { offers.contains(name) })
         }
@@ -166,8 +167,8 @@ fn runs_by_itself(def: Function, name: Str) -> Bool {
 /// What other packages can come to of the library that `items` are of, by name: what lib.sq
 /// marks `pub` or passes on, and from there each type that they can get a value of, with its
 /// `pub` methods and traits. A type does not have to be passed on for that: a function can
-/// give one, or a field hold one.
-fn offered(items: List<Item>, passed_on: List<Str>) -> Set<Str> {
+/// give one, or a field hold one. `known` has the types of its functions and variables.
+fn offered(items: List<Item>, passed_on: List<Str>, known: Map<Str, Ty>) -> Set<Str> {
     let traits = Set.from(items.iter().filter(fn(item) { item.stmt.public && item.stmt.kind is .Trait(_) }).map(fn(item) { item.names[0] }))
     let types = Set.from(items.iter().filter(fn(item) { item.stmt.kind is .Type(_) }).map(fn(item) { item.names[0] }))
     var next = list(passed_on)
@@ -203,21 +204,21 @@ fn offered(items: List<Item>, passed_on: List<Str>) -> Set<Str> {
         if !found.contains(name) {
             found.insert(name)
             for item in with.get(name).unwrap_or([]) {
-                next.push_all(item.names + item.shown())
+                next.push_all(item.names + item.shown(known))
             }
         }
     }
     found
 }
 
-/// The types and traits that others see of it.
-fn Item.shown(self) -> List<Str> {
+/// The types and traits that others see of it: those it is written with, and in `known`,
+/// those that the checker found. (A note's say what a type with a `where` is made of.)
+fn Item.shown(self, known: Map<Str, Ty>) -> List<Str> {
     let seen = Uses.new()
     match self.stmt.kind {
         .Fn(def) => {
             seen.enter(def.generics)
             seen.signature(def)
-            seen.found(def.note.ty)
         }
         .Type(def) => seen.type_def(def),
         .Trait(def) => for method in def.methods {
@@ -225,8 +226,12 @@ fn Item.shown(self) -> List<Str> {
             seen.signature(method.def)
         },
         .Impl(def) => seen.names.insert(def.trait_name.means),
-        .Let { value, .. } => seen.found(value.note.ty),
         _ => {}
+    }
+    for name in self.names {
+        if let Some(ty) = known.get(name) {
+            seen.found(ty)
+        }
     }
     seen.names.iter().to_list()
 }
@@ -432,14 +437,12 @@ fn Uses.ty(self, ty: Type) {
 }
 
 /// Add the types in one that the checker found.
-fn Uses.found(self, ty: Option<Ty>) {
-    if let Some(known) = ty {
-        if let .Named { name, .. } = known {
-            self.names.insert(name)
-        }
-        for part in known.parts() {
-            self.found(Some(part))
-        }
+fn Uses.found(self, ty: Ty) {
+    if let .Named { name, .. } = ty {
+        self.names.insert(name)
+    }
+    for part in ty.parts() {
+        self.found(part)
     }
 }
 

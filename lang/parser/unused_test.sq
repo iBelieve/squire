@@ -155,6 +155,12 @@ test "lib.sq offers what it marks pub, by any name, and what the checker found i
     let module = "pub record P {{ n: Int }}\npub fn P.half(self) -> Int {{ self.n }}"
     assert_eq(of("pub use @/m/ONE", "{module}\npub const ONE = [P {{ n: 1 }}]"), [])
     assert_eq(of("pub use @/m/one", "{module}\npub fn one() {{ Some(P {{ n: 1 }}) }}"), [])
+    // One with a where is not only what it is made of.
+    let port = "pub type Port = U16 where self > 0\npub fn Port.next(self) -> Int {{ int(self) }}"
+    assert_eq(of("pub use @/m/N", "{port}\npub const N: Port = Port(80)"), [])
+    assert_eq(of("pub use @/m/N", "{port}\npub const N = [Port(80)]"), [])
+    assert_eq(of("pub use @/m/one", "{port}\npub fn one() {{ Port(80) }}"), [])
+    assert_eq(of("pub use @/m/one", "{port}\npub fn one() -> U16 {{ Port(80) }}"), ["102: nothing calls Port.next"])
 }
 
 test "what is there for the tests has a use too" {
