@@ -83,15 +83,15 @@ pub class Kept { whole: Whole, parts: List<Int> }
 
 /// Whether the code makes a struct that it may not need, or is given one as parts.
 pub fn Builder.has_parts(self, ops: List<Op>) -> Bool {
-    ops.iter().any(fn(op) { match op { .New(ty) => self.wholes.contains_key(ty), _ => self.gives_parts(op) } })
+    ops.iter().any(fn(op) { match op { .New(ty) => self.wholes.contains_key(ty), _ => self.passes_parts(op) } })
 }
 
-/// Whether the instruction is a call that gives a struct as parts.
-pub fn Builder.gives_parts(self, op: Op) -> Bool { match op { .Call(func) => self.in_parts.contains_key(func), _ => false } }
+/// Whether the instruction is a call that takes or gives a struct as parts.
+pub fn Builder.passes_parts(self, op: Op) -> Bool { match op { .Call(func) => self.in_parts.contains_key(func) || self.takes.contains_key(func), _ => false } }
 
 /// Look at the code of a function with these locals, the first `params` of them its
-/// parameters.
-pub fn Builder.find(self, ops: List<Op>, locals: List<Val>, params: Int, gives_parts: Bool) -> Found {
+/// parameters, of which it is given those that `apart` says as their parts.
+pub fn Builder.find(self, ops: List<Op>, locals: List<Val>, params: Int, apart: List<Option<Int>>, gives_parts: Bool) -> Found {
     let finder = Finder {
         m: self,
         ops,
@@ -107,7 +107,12 @@ pub fn Builder.find(self, ops: List<Op>, locals: List<Val>, params: Int, gives_p
         fields: Map(),
     }
     for (i, val) in locals.iter().enumerate() {
-        let made = if i < params { OTHER } else { finder.place_for(val) }
+        let is_apart = apart.get(i).unwrap_or(None) is Some(_)
+        let made = if i < params && !is_apart { OTHER } else { finder.place_for(val) }
+        if is_apart {
+            finder.places[made].is_made = true
+            finder.reads_all(made)
+        }
         finder.local_is.push(made != OTHER)
         if made == OTHER {
             let _ = finder.place(0)
@@ -223,12 +228,13 @@ fn Finder.result(self, i: Int) {
     if value == OTHER {
         return
     }
+    if self.gives_parts { self.reads_all(value) } else { self.uses(value) }
+}
+
+/// All parts of the value are read.
+fn Finder.reads_all(self, value: Int) {
     let of = self.of(value)
-    if self.gives_parts {
-        of.read = of.read | (1 << self.m.wholes[of.ty].parts.len()) - 1
-    } else {
-        of.is_used = true
-    }
+    of.read = of.read | (1 << self.m.wholes[of.ty].parts.len()) - 1
 }
 
 // Instructions.
@@ -247,7 +253,7 @@ fn Finder.op(self, i: Int, op: Op) {
         .Get { ty, field } => self.reads(i, ty, field),
         .Cast(ty) => self.casts(i, ty),
         .Call(func) => self.calls(i, func),
-        .CallRef(ty) => {
+        .CallRef(ty) | .CallTabled(ty) => {
             let (params, results) = self.m.sizes[ty]
             self.take(params + 1)
             self.gives(results)
@@ -349,9 +355,26 @@ fn Finder.casts(self, i: Int, ty: Int) {
     self.push(i, place: value)
 }
 
+/// The call `i` takes the arguments on the stack, some as their parts.
+fn Finder.gives_apart(self, i: Int, apart: List<Option<Int>>) {
+    let below = self.stack.len() - apart.len()
+    let values = self.stack[below..self.stack.len()]
+    self.fields[i] = values
+    for (value, ty) in values.iter().zip(apart) {
+        match ty {
+            Some(known) if value != OTHER => {
+                self.typed(place: value, ty: known)
+                self.reads_all(value)
+            }
+            _ => self.uses(value),
+        }
+        let _ = self.pop()
+    }
+}
+
 fn Finder.calls(self, i: Int, func: Int) {
     let (params, results) = self.m.func_size(func)
-    self.take(params)
+    match self.m.takes.get(func) { Some(takes) => self.gives_apart(i, takes.apart), None => self.take(params) }
     if let Some(ty) = self.m.in_parts.get(func) {
         let made = self.place(ty)
         self.places[made].is_made = true

@@ -20,6 +20,8 @@ use @/shapes/Shapes
 use @/tree/Function
 use @/types/{Scheme, Ty}
 use @/lists/new_array
+use @/whole/Takes
+use @/apart/Apart
 
 /// A copy of a function whose code is still to be made: for these type arguments, and
 /// whether each of its effect parameters suspends. If it `is_right`, it is for calls that are
@@ -89,6 +91,8 @@ pub class Compiler {
     var closures: Int,
     /// Those whose code is not made yet. The last goes first.
     var jobs: List<Copy>,
+    /// What is known of the parameters and results of functions (apart.sq).
+    var apart: Map<(Str, Int), Apart>,
 }
 
 pub fn Compiler.new(checker: Checker, m: Builder, defs: Defs, covered: Option<Set<Str>>, places: Places) -> Compiler {
@@ -119,6 +123,7 @@ pub fn Compiler.new(checker: Checker, m: Builder, defs: Defs, covered: Option<Se
         places,
         closures: 0,
         jobs: [],
+        apart: Map(),
     }
 }
 
@@ -176,10 +181,15 @@ pub fn Compiler.copy(self, name: Str, args: List<Ty>, effs: List<Bool>, is_right
     }
     let (params, ret) = self.signature(name, args)?
     let vals = params.iter().map(fn(param) { self.shapes.val(param) }).to_list()
-    let whole = if self.type_of(name, args, effs).can_suspend() { None } else { self.shapes.in_parts(ret) }
-    let index = self.m.add_func(self.m.func_type(params: vals, results: match whole { Some(of) => of.parts, None => [self.shapes.val(ret)] }))
+    let is_whole = self.type_of(name, args, effs).can_suspend()
+    let whole = if is_whole { None } else { self.gives_apart(name, ret) }
+    let takes = Takes { vals, apart: if is_whole { [] } else { self.takes_apart(name, params) } }
+    let index = self.m.add_func(self.m.func_type(params: takes.params(self.m), results: match whole { Some(of) => of.parts, None => [self.shapes.val(ret)] }))
     if let Some(of) = whole {
         self.m.in_parts[index] = of.base
+    }
+    if takes.apart.iter().any(fn(one) { one is Some(_) }) {
+        self.m.takes[index] = takes
     }
     self.copies[key] = index
     self.jobs.push(Copy { name, args, effs, is_right, index })
@@ -219,7 +229,7 @@ pub fn Compiler.value_function(self, name: Str, args: List<Ty>, ty: Ty) -> Resul
     self.value_code[key] = index
     // The closure itself is the first argument.
     let given = params.iter().enumerate().map(fn(param) { Op.LocalGet(param.0 + 1) }).to_list()
-    self.m.define_func(index, function_code([], given + self.whole_call(target)))
+    self.m.define_func(index, function_code([], self.whole_call(target, given)))
     self.m.declare(index)
     Ok(index)
 }
@@ -235,7 +245,7 @@ pub fn Compiler.function_value(self, name: Str, args: List<Ty>, ty: Ty, shown: S
     let func = self.value_function(name, args, ty)?
     let (closure, _) = self.shapes.fn_types(ty)
     let text = bytes(shown)
-    let init = [Op.RefFunc(func)] + text.iter().map(fn(byte) { Op.I32(int(byte)) }).to_list()
+    let init = [Op.Tabled(func)] + text.iter().map(fn(byte) { Op.I32(int(byte)) }).to_list()
     let global = self.m.add_global(.Ref(closure), false, init + [.ArrayOf { ty: self.m.rt_type("bytes"), count: text.len() }, .New(closure)])
     self.m.name_global(global, "{copy_name(name, args)}.value")
     self.values[key] = global

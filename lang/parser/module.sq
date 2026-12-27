@@ -18,7 +18,8 @@
 /// that give a global its first value, without their end.
 pub record Code {
     bytes: Bytes,
-    /// Where in `bytes` a function's stand-in is.
+    /// Where in `bytes` a function's stand-in is. After an `i32.const`, it stands for the
+    /// function's place in the table.
     funcs: List<U32>,
     /// The data segments it reads.
     datas: List<U32>,
@@ -79,7 +80,8 @@ pub record Parts {
     imports: List<HostFunc>,
     globals: List<Global>,
     exports: List<(Str, U32)>,
-    /// The functions that `ref.func` names, which have to be declared.
+    /// The functions that code names other than to call them. They are in the module's table,
+    /// which declares those that `ref.func` names too.
     declared: List<U32>,
     segments: List<Segment>,
     /// The program's one data segment.
@@ -98,9 +100,16 @@ fn Out.add(self, more: Bytes) { self.bytes.push_bytes(more) }
 
 /// Add `n` as WebAssembly writes an unsigned number: seven bits in a byte, the lowest
 /// first, with the top bit set in all but the last.
-fn Out.number(self, n: Int) {
+fn Out.number(self, n: Int) { self.leb(n, below: 128) }
+
+/// The same for a signed number, of 0 or more: the highest bit in the last byte says that it is
+/// negative.
+fn Out.integer(self, n: Int) { self.leb(n, below: 64) }
+
+/// Add `n`, whose last byte has to be `below` this.
+fn Out.leb(self, n: Int, below: Int) {
     var rest = n
-    while rest >= 128 {
+    while rest >= below {
         self.bytes.push(u8(rest & 127 | 128))
         rest = rest >> 7
     }
@@ -148,6 +157,9 @@ record Kept {
     numbers: List<Option<Int>>,
     /// The stand-ins of the functions that the module defines, in their order.
     defined: List<Int>,
+    /// Those of the functions in its table, in their order, and the place of each.
+    tabled: List<Int>,
+    places: Map<Int, Int>,
     segments: List<Bool>,
 }
 
@@ -159,7 +171,11 @@ fn Kept.write(self, code: Code, to: Out) -> Result<Nil, Str> {
     for start in code.funcs {
         let (func, end) = code.bytes.leb_at(int(start))
         to.add(code.bytes[done..int(start)])
-        to.number(self.number(func)?)
+        if start > 0 && int(code.bytes[int(start) - 1]) == AS_NUMBER {
+            to.integer(self.places.get(func).ok_or("function {func} is not in the table")?)
+        } else {
+            to.number(self.number(func)?)
+        }
         done = end
     }
     to.add(code.bytes[done..code.bytes.len()])
@@ -229,7 +245,8 @@ fn Parts.kept(self) -> Result<Kept, Str> {
             defined.push(func)
         }
     }
-    Ok(Kept { numbers, defined, segments })
+    let tabled = self.declared.iter().map(int).filter(fn(func) { numbers[func] is Some(_) }).to_list()
+    Ok(Kept { numbers, defined, tabled, places: Map.from(tabled.iter().enumerate().map(fn(one) { (one.1, one.0) })), segments })
 }
 
 /// Write the items that the program adds to the section `id`, and give how many.
@@ -253,6 +270,17 @@ fn Parts.write(self, id: Int, kept: Kept, out: Out) -> Result<Int, Str> {
             }
             Ok(kept.defined.len())
         }
+        // The table: of functions, as long as it has to be.
+        4 => {
+            let count = kept.tabled.len()
+            if count == 0 {
+                return Ok(0)
+            }
+            out.add(bytes([0x70, 1]))
+            out.number(count)
+            out.number(count)
+            Ok(1)
+        }
         // Globals.
         6 => {
             for Global { ty, init } in self.globals {
@@ -274,15 +302,14 @@ fn Parts.write(self, id: Int, kept: Kept, out: Out) -> Result<Int, Str> {
         }
         // Elements.
         9 => {
-            let declared = self.declared.iter().map(fn(func) { kept.numbers[int(func)] }).flatten().to_list()
-            if declared.len() == 0 {
+            if kept.tabled.len() == 0 {
                 return Ok(0)
             }
-            // A segment that only declares, of functions.
-            out.add(bytes([3, 0]))
-            out.number(declared.len())
-            for func in declared {
-                out.number(func)
+            // All of the table, from its place 0 on.
+            out.add(bytes([0, 0x41, 0, END]))
+            out.number(kept.tabled.len())
+            for func in kept.tabled {
+                out.number(kept.number(func)?)
             }
             Ok(1)
         }
@@ -320,6 +347,9 @@ fn Parts.write(self, id: Int, kept: Kept, out: Out) -> Result<Int, Str> {
 
 /// `end`, which a function's code and a global's first value end with.
 let END: U8 = 0x0b
+
+/// `i32.const`.
+pub let AS_NUMBER = 0x41
 
 /// The module.
 pub fn Parts.module(self) -> Result<Bytes, Str> {

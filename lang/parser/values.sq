@@ -616,7 +616,7 @@ fn Gen.if_all(self, all: Expr, otherwise: Expr, ty: Ty) -> Result<Nil, Str> {
 
 /// Which of the cases of an Option or a Result, as the prelude orders them, `?` goes on with
 /// (Some or Ok), and which it returns.
-fn Ty.good_and_bad(self) -> Result<(Int, Int), Str> {
+pub fn Ty.good_and_bad(self) -> Result<(Int, Int), Str> {
     match self {
         .Lent(inner) => inner.good_and_bad(),
         .Named { name: "Option", .. } => Ok((1, 0)),

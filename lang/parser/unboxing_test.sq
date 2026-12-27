@@ -3,7 +3,7 @@ use @/compiler/Places
 use @/defs/Defs
 use @/checker/Checker
 use @/gen/For
-use @/ops/{I32_ADD, REF_EQ}
+use @/ops/{I32_ADD, I64_ADD, REF_EQ}
 use @/stays_test/{GIVES, OPTION, PAIR, SOME, TAKES, with_wholes}
 use @/types/INT
 use @/ops/ELSE
@@ -16,7 +16,7 @@ fn unboxed(ops: List<Op>, locals: List<Val>, gives: Bool = false) -> (List<Op>, 
     let gen = Gen.new(c, "f", For { types: [INT], effs: [] }, [.I64], ret: INT)
     gen.code = list(ops)
     gen.locals = [Val.I64] + locals
-    gen.unbox(if gives { m.wholes.get(OPTION) } else { None })
+    gen.unbox(gives: if gives { m.wholes.get(OPTION) } else { None }, takes: None)
     (gen.code, gen.locals.iter().skip(1 + locals.len()).to_list())
 }
 
@@ -82,9 +82,9 @@ test "a constant case is taken apart as code is made" {
     let c = Compiler.new(Checker.new(), m, Defs.new(Checker.new(), []), covered: None, Places { count: 0 })
     let gen = Gen.new(c, "f", For { types: [INT], effs: [] }, [.I64], ret: INT)
     gen.code = [.GlobalGet(90)]
-    gen.unbox(m.wholes.get(OPTION))
+    gen.unbox(gives: m.wholes.get(OPTION), takes: None)
     assert_eq(gen.code, [.I32(0), .I64(0)])
-    assert_eq((c.whole_call(TAKES), c.whole_call(GIVES)), ([.Call(TAKES)], [.Call(GIVES), .Call(4)]))
+    assert_eq((c.whole_call(TAKES, [.LocalGet(0)]), c.whole_call(GIVES, [.I64(1)])), ([.LocalGet(0), .Call(TAKES)], [.I64(1), .Call(GIVES), .Call(4)]))
 }
 
 test "locals that no code uses are left out" {
@@ -96,4 +96,39 @@ test "locals that no code uses are left out" {
     gen.drop_unused_locals()
     assert_eq((gen.code, gen.locals), ([.LocalGet(1), .LocalTee(1), .LocalSet(2), .I32(1), .I32(2), I32_ADD], [.I64, .V128, .F64]))
     assert_eq(gen.local_names.iter().to_list(), [(0, "a"), (1, "c")])
+}
+
+/// The code of a function that is given an Int, a pair as its parts and an Int, that is written as
+/// `ops` with the pair in the local 1; and its locals. `ops` gets a function that takes the same.
+fn given(ops: sync fn(Int) -> List<Op>) -> (List<Op>, List<Val>) {
+    let m = with_wholes()
+    let takes = Takes { vals: [.I64, .Ref(PAIR), .I64], apart: [None, Some(PAIR), None] }
+    let func = m.add_func(m.func_type(params: takes.params(m), results: []))
+    m.takes[func] = takes
+    let c = Compiler.new(Checker.new(), m, Defs.new(Checker.new(), []), covered: None, Places { count: 0 })
+    let gen = Gen.new(c, "f", For { types: [INT], effs: [] }, takes.vals, ret: INT)
+    gen.code = ops(func)
+    gen.locals = list(takes.vals)
+    gen.local_names = Map.from([(0, "a"), (1, "p"), (2, "b")].iter())
+    gen.unbox(gives: None, takes: Some(takes))
+    // The pair has a name too where it is made whole.
+    let names = gen.local_names.iter().filter(fn(one) { one.1 != "p" }).to_list().sort_by(fn(one) { one.0 })
+    assert_eq((gen.params, names), (4, [(0, "a"), (1, "p.0"), (2, "p.1"), (3, "b")]))
+    (gen.code, gen.locals)
+}
+
+test "a function takes a pair as its parts" {
+    let read = given(fn(_) { [.LocalGet(1), .Get { ty: PAIR, field: 1 }, .LocalGet(2)] })
+    assert_eq(read, ([.LocalGet(2), .LocalGet(3)], [.I64, .I64, .I64, .I64, .Ref(PAIR)]))
+    // One that needs it whole makes it first.
+    assert_eq(given(fn(_) { [.LocalGet(1), .Call(TAKES)] }).0, [.LocalGet(1), .LocalGet(2), .New(PAIR), .LocalSet(4), .LocalGet(4), .Call(TAKES)])
+}
+
+test "a call passes a pair as its parts" {
+    assert_eq(given(fn(func) { [.LocalGet(2), .LocalGet(1), .LocalGet(0), .Call(func)] }).0.slice(start: 0, end: 4), [.LocalGet(3), .LocalGet(1), .LocalGet(2), .LocalGet(0)])
+    // One that is there whole is opened, and what comes after it on the stack waits.
+    let whole = fn(after: List<Op>) { given(fn(func) { [Op.I64(1), .GlobalGet(90)] + after + [.Call(func)] }).0 }
+    let parts = fn(local: Int) -> List<Op> { [.LocalSet(local), .LocalGet(local), .Get { ty: PAIR, field: 0 }, .LocalGet(local), .Get { ty: PAIR, field: 1 }] }
+    assert_eq(whole([.I64(2)]), [Op.I64(1), .GlobalGet(90)] + parts(5) + [.I64(2), .Call(4)])
+    assert_eq(whole([.I64(2), .I64(3), I64_ADD]), [Op.I64(1), .GlobalGet(90), .I64(2), .I64(3), I64_ADD, .LocalSet(5)] + parts(6) + [.LocalGet(5), .Call(4)])
 }

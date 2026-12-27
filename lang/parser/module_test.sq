@@ -17,7 +17,7 @@ fn calls(funcs: List<Int>, datas: List<U32> = []) -> Option<Code> {
 /// and reads the segment 1; 2 is unused), an import (3) and two of its own (4 calls 3 and
 /// 1; 5 is unused).
 fn example() -> Parts {
-    let ids = [(1, bytes([7])), (2, bytes("import")), (3, bytes(0)), (6, bytes("g")), (7, bytes("e")), (9, bytes(0)), (12, bytes(0)), (10, bytes(0)), (11, bytes(0))]
+    let ids = [(1, bytes([7])), (2, bytes("import")), (3, bytes(0)), (4, bytes(0)), (6, bytes("g")), (7, bytes("e")), (9, bytes(0)), (12, bytes(0)), (10, bytes(0)), (11, bytes(0))]
     let func = fn(ty: U32, code: Option<Code>) { Func { ty, code } }
     Parts {
         sections: ids.iter().map(fn(one) { Section { id: u8(one.0), count: if one.1.len() > 0 { 1 } else { 0 }, items: one.1 } }).to_list(),
@@ -73,8 +73,8 @@ test "globals and declared functions are numbered, and texts are a segment" {
     }.module()?)
     // The global starts with the function 5, which is now the fourth of its own.
     assert_eq(found[6], after(2, "g") + [0x70, 0, 0xd2, 4, END])
-    // Nothing reaches 2.
-    assert_eq(found[9], [1, 3, 0, 1, 4])
+    // Nothing reaches 2, so the table has one function.
+    assert_eq((found[4], found[9]), ([1, 0x70, 1, 1, 1], [1, 0, 0x41, 0, END, 1, 4]))
     assert_eq((found[12], found[11]), ([4], [4, 0x61, 0x62, 1, 0, 1, 3, 0x61, 0x62, 0x63]))
 }
 
@@ -117,7 +117,7 @@ test "a function that is missing is an error" {
     let parts = example()
     assert_eq(Parts { imports: [], ..parts }.module(), Err("function 3 was never generated"))
     assert_eq(Parts { exports: [("run", 9)], ..parts }.module(), Err("there is no function 9"))
-    assert_eq(Kept { numbers: [None], defined: [], segments: [] }.number(0), Err("the module has no function 0"))
+    assert_eq(Kept { numbers: [None], tabled: [], places: Map(), defined: [], segments: [] }.number(0), Err("the module has no function 0"))
 }
 
 test "a section starts with how long it is" {

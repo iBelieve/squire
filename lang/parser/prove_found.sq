@@ -1,0 +1,89 @@
+// What the prover (prove.sq) found out by following some code.
+use @/lexer/Pos
+
+/// A place that checks something, by its number (`Places`).
+pub enum Check {
+    /// A `requires` or `ensures`, or the `where` of a `type`: by its condition.
+    Claim(Int),
+    /// The rules of the record or object made here.
+    Made(Int),
+    /// The rules of the object one of whose fields gets this value.
+    Set(Int),
+    /// The rules of the object whose method this is, as it returns.
+    Kept(Int),
+    /// That the index of this `list[i]` is in the list.
+    Index(Int),
+    /// The same of `list[i] = value`, by its value.
+    SetIndex(Int),
+    /// That this `a + b` does not overflow, nor divide by 0, nor shift by more bits than there
+    /// are.
+    Math(Int),
+    /// The same of `x += value`, by its value.
+    SetMath(Int),
+}
+
+/// A check that the walk came by.
+pub record Seen {
+    /// Whether it was right each time.
+    is_right: Bool,
+    at: Pos,
+    /// What it says, or whose rules it checks.
+    of: Str,
+}
+
+/// A contract that is sure to be false if the program comes to a place in some way.
+pub record Never {
+    at: Pos,
+    /// Whether that place is an expression that needs it, and not the way there.
+    is_here: Bool,
+    title: Str,
+}
+
+pub class Found {
+    var checks: Map<Check, Seen>,
+    /// Each call, for each `requires` of what it calls, by its condition: whether it is right.
+    var calls: Map<(Int, Int), Bool>,
+    var never: List<Never>,
+    /// The invariants that may be broken while an object is seen.
+    var seen_broken: Set<(Str, Int)>,
+    /// Whether it breaks the rules of an object for a while.
+    var breaks: Bool,
+    /// The types whose rules it took to be true, if they are not known to be broken.
+    var counted_on: Set<Str>,
+    /// The functions it gave up on.
+    var lost: List<Int>,
+}
+
+pub fn Found.new() -> Found {
+    Found { checks: Map(), calls: Map(), never: [], seen_broken: Set(), breaks: false, counted_on: Set(), lost: [] }
+}
+
+/// Note whether the check is right here.
+pub fn Found.note(self, check: Check, seen: Seen) {
+    let first = self.checks.get(check).unwrap_or(seen)
+    self.checks.insert(check, Seen { is_right: first.is_right && seen.is_right, ..first })
+}
+
+/// Note whether the call is right for the `requires`.
+pub fn Found.note_call(self, call: (Int, Int), is_right: Bool) {
+    self.calls.insert(call, is_right && self.calls.get(call).unwrap_or(true))
+}
+
+pub fn Found.note_broken(self, rules: List<(Str, Int)>) {
+    for rule in rules {
+        self.seen_broken.insert(rule)
+    }
+}
+
+/// Add what following other code found.
+pub fn Found.add(self, other: Found) {
+    for (check, seen) in other.checks.iter() {
+        self.note(check, seen)
+    }
+    for (call, is_right) in other.calls.iter() {
+        self.note_call(call, is_right)
+    }
+    self.never.push_all(other.never)
+    self.note_broken(other.seen_broken.iter().to_list())
+    self.lost.push_all(other.lost)
+}

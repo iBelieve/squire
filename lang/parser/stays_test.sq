@@ -1,6 +1,7 @@
 // Tests of stays.sq.
 use @/builder_test/small_runtime
 use @/structs/Field
+use @/whole/Takes
 
 /// The numbers of a struct of two Ints, of an Option's struct and its `Some` of an Int, and of
 /// a list's array; and of a function that gives such an Option as its parts, and one that
@@ -31,7 +32,7 @@ pub fn with_wholes() -> Builder {
 
 /// The parts kept of what the local 1, a `val`, has in a function of an Int.
 fn kept(ops: List<Op>, val: Val) -> Option<List<Int>> {
-    let found = with_wholes().find(ops, [.I64, val], params: 1, gives_parts: false)
+    let found = with_wholes().find(ops, [.I64, val], params: 1, apart: [], gives_parts: false)
     found.kept[1].map(fn(kept) { kept.parts })
 }
 
@@ -76,7 +77,7 @@ test "a call's result, and what an enum's case holds" {
     assert_eq((kept(code, .Ref(OPTION)), kept(code[0..5], .Ref(OPTION))), (Some([0, 1]), Some([0])))
     let m = with_wholes()
     assert_eq((m.has_parts(code), m.has_parts([.New(PAIR)]), m.has_parts([.Call(TAKES), .New(9)])), (true, true, false))
-    assert_eq((m.gives_parts(.Call(GIVES)), m.gives_parts(.Call(TAKES)), m.gives_parts(RETURN)), (true, false, false))
+    assert_eq((m.passes_parts(.Call(GIVES)), m.passes_parts(.Call(TAKES)), m.passes_parts(RETURN)), (true, false, false))
 }
 
 test "a struct within one that nothing reads is not needed" {
@@ -86,7 +87,7 @@ test "a struct within one that nothing reads is not needed" {
         m.wholes[outer] = whole
     }
     let within = fn(after: List<Op>) {
-        let found = m.find([Op.LocalGet(0), .LocalGet(0), .New(PAIR), .New(outer)] + after + [DROP], [.I64], params: 1, gives_parts: false)
+        let found = m.find([Op.LocalGet(0), .LocalGet(0), .New(PAIR), .New(outer)] + after + [DROP], [.I64], params: 1, apart: [], gives_parts: false)
         found.kept.iter().map(fn(kept) { kept is Some(_) }).to_list()
     }
     assert_eq(within([]), [false, true, true])
@@ -101,9 +102,23 @@ test "there is room for only so many locals" {
             code.push_all(MAKES)
         }
         code.push_all([.LocalGet(1), .Get { ty: PAIR, field: 1 }, DROP])
-        with_wholes().find(code, [Val.I64, .Ref(PAIR)] + [Val.I64].repeat(locals), params: 1, gives_parts: false).kept[1] is Some(_)
+        with_wholes().find(code, [Val.I64, .Ref(PAIR)] + [Val.I64].repeat(locals), params: 1, apart: [], gives_parts: false).kept[1] is Some(_)
     }
     assert_eq((find(10, 1), find(MAX_FRAME, 1)), (true, false))
     // However many go into one local, their parts need the same few.
     assert_eq(find(MAX_FRAME - 20, 20), true)
+}
+
+test "a function is given parts, and gives them on" {
+    let m = with_wholes()
+    let takes = m.add_func(m.func_type(params: [.I64, .I64, .I64], results: []))
+    m.takes[takes] = Takes { vals: [.Ref(PAIR), .I64], apart: [Some(PAIR), None] }
+    assert_eq(m.func_size(takes).0, 3)
+    let kept = fn(ops: List<Op>) {
+        let found = m.find(ops, [.Ref(PAIR), .I64], params: 2, apart: [Some(PAIR), None], gives_parts: false)
+        found.kept[0].map(fn(kept) { kept.parts })
+    }
+    // All parts are parameters, so none goes.
+    assert_eq((kept([]), kept([.LocalGet(0), .Get { ty: PAIR, field: 0 }, DROP])), (Some([0, 1]), Some([0, 1])))
+    assert_eq((kept([.LocalGet(0), .LocalGet(1), .Call(takes)]), kept([.LocalGet(0), .Call(TAKES)])), (Some([0, 1]), None))
 }

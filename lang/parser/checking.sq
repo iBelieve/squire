@@ -6,6 +6,7 @@ use @/changes/Input
 use @/checker/Checker
 use @/compiling/{Given, Kept}
 use @/consts/Worked
+use @/prove/{Asked, Findings}
 use @/data_files/with_readers
 use @/expand/Expanded
 use @/fakes/Import
@@ -273,6 +274,9 @@ pub fn Session.undo(self) {
         self.kept.undo()
     }
 }
+
+/// What the prover says of the program last checked.
+pub fn Session.prove(self, asked: Asked, fuel: Option<Int> = None) -> Result<Findings, Str> { Ok(self.kept.prove(self.checker, self.running().data()?, asked, fuel)) }
 
 /// The own code of the program last checked.
 pub fn Session.program(self) -> OwnCode { self.own_code.expect("a program of files was checked") }

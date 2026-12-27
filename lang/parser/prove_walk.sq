@@ -1,0 +1,462 @@
+// What the prover (prove.sq) knows at each place in a function's code.
+//
+// `Walk` follows the code as it would run, with values that stand for any the program could
+// have there (`Val`): an Int is a sum of unknowns, a record its fields, an object only which
+// one it is. A `State` is what is known at one place: facts about the unknowns, what each
+// variable is, and what the fields of objects are now. After an `if`, both ways it can go are
+// joined into one, whose values are new unknowns, with a fact that says what they are either
+// way (prove_join.sq).
+//
+// A list is a value, as its names never see each other change it: code that changes one puts
+// another in its place (`Place`). But what is only lent does see it (`Lent`): a parameter's
+// list is the caller's own, and may be a global's too. What is known of it is gone once a list
+// of its type changes, wherever that is (`Lists`).
+//
+// A loop's code is followed as one of its rounds, any of them: what it can change is unknown
+// as the round starts, but for what is found to be true at the start of every one
+// (prove_loops.sq).
+//
+// A call of a small function is followed into its code. Any other changes what it can
+// (prove_program.sq) and gives what its type and its `ensures` say (prove_calls.sq).
+//
+// What can give up on the code, as there is too much of it, gives None then.
+use @/known/TypeInfo
+use @/lexer/Pos
+use @/prove_changes/Changes
+use @/prove_fact/{all_told, any_told, Fact}
+use @/prove_found/{Check, Found}
+use @/prove_number/{Number, number}
+use @/prove_program/Program
+use @/prove_rows/Limits
+use @/prove_solver/{Unknowns, WORK}
+use @/prove_state/State
+use @/prove_sum/{NO_SUM, Sum, unknown}
+use @/prove_value/{LONGEST, Part, Thing, Val, held_by, is_one}
+use @/tree/{CaseName, Expr}
+use @/types/{INT, Ty, Width}
+
+/// How much of a function's code the prover follows, by how many expressions it meets: past
+/// that it gives up on the function.
+pub let FUEL = 150_000
+/// How many proofs it tries for one function.
+let TRIES = 6_000
+/// The same of those that only indexes and numbers ask for.
+let MORE_TRIES = 3_000
+
+/// The loop being followed: the states at each `break`, and at each place its next round
+/// starts.
+pub class Ends {
+    var breaks: List<State>,
+    var nexts: List<State>,
+}
+
+/// A state, and the value there.
+pub record Way { state: State, val: Val }
+
+/// What is known of a function whose calls may be followed.
+pub record Small {
+    /// Whether there is little of it, that runs once.
+    is_small: Bool,
+    /// Whether a resource may end in it: then it is not followed in code where none does.
+    ends: Bool,
+    /// Or may, if it gets one for a type parameter.
+    asks: Bool,
+}
+
+/// What asks whether some code could fail.
+pub enum Asks {
+    Nothing,
+    /// It does, and so far it cannot.
+    Safe,
+    /// It could.
+    Fails,
+}
+
+/// That the unknown `is` is `x * y`.
+pub record Product { x: Int, y: Int, is: Int }
+
+pub class Walk {
+    program: Program,
+    /// The rules that cannot be assumed.
+    unreliable: Set<(Str, Int)>,
+    /// Whether this is code of the prelude.
+    in_prelude: Bool,
+    /// The first statement at the top level that this can run in.
+    during: Int,
+    unknowns: Unknowns,
+    var things: List<Thing>,
+    var epochs: Int,
+    /// The thing that each number is a part of.
+    var part_of: Map<Int, Int>,
+    /// The strings in the code, and which things they are.
+    var strings: Map<Str, Int>,
+    var literals: Set<Int>,
+    /// Whether two strings are the same.
+    var equal: Map<(Int, Int), Int>,
+    /// Whether a Map or Set has a key.
+    var has: Map<Int, List<(Val, Fact)>>,
+    /// Top-level `let`s, each always the same.
+    var lets: Map<Str, Val>,
+    found: Found,
+    /// Where the statement being followed is.
+    var at: Pos,
+    /// Whether the last condition asked about is sure to be false.
+    var is_never: Bool,
+    /// What the last contract asked about says.
+    var asked: Str,
+    /// Whether what is found counts. It does not in a round of a loop that is only to see what
+    /// it changes, nor in a call that is followed.
+    var counts: Bool,
+    /// In such a round.
+    var is_trial: Bool,
+    /// While working out a condition to prove: whether that could fail.
+    var asks: Asks,
+    var loops: List<Ends>,
+    /// For each IfAll whose conditions are being followed: the states where one is false.
+    var elses: List<List<State>>,
+    /// Where the function being followed returns, and with what.
+    var exits: List<Way>,
+    /// The functions whose calls are being followed.
+    var into: List<Str>,
+    /// Variables that functions made in this one change.
+    var shared: Set<Str>,
+    /// What the function being followed gives.
+    var ret: Ty,
+    /// Every variable of the function that is assigned again.
+    var assigned: Set<Str>,
+    /// What is known of the functions called, by their places.
+    var small: Map<Int, Small>,
+    /// Whether a resource may end anywhere in the code being followed.
+    var ends: Bool,
+    /// The products of two unknowns, and in the order they were made.
+    var products: Map<(Int, Int), Int>,
+    var each_product: List<Product>,
+    var quotients: Map<(Sum, Sum), (Sum, Sum)>,
+    var fuel: Int,
+    var tries: Int,
+    /// Whether to prove the checks of indexes and numbers too, and how many more proofs it
+    /// tries of those.
+    proves_all: Bool,
+    var more_tries: Int,
+    /// Whether working out an expression changes nothing, by its place.
+    var quiet: Map<Int, Bool>,
+    /// How many values were kept while others were worked out.
+    var kept: Int,
+    /// How hard to look for the next proof.
+    var work: Int,
+    /// The objects whose rules are being worked out, so that nothing can count on them yet.
+    var checking: List<Int>,
+    /// Whether the code has a contract to prove. If not, nothing keeps others from calling it
+    /// with an object whose invariants are broken for now, so it cannot count on them.
+    var of_contracts: Bool,
+    /// How far into what enums hold it is, where two ways meet.
+    var nested: Int,
+}
+
+/// To follow code that is or is not `in_prelude`, and first runs in the statement `during`.
+pub fn Walk.new(program: Program, unreliable: Set<(Str, Int)>, proves_all: Bool, in_prelude: Bool, during: Int) -> Walk {
+    Walk {
+        program,
+        unreliable,
+        in_prelude,
+        during,
+        nested: 0,
+        unknowns: Unknowns.new(),
+        things: [],
+        epochs: 0,
+        part_of: Map(),
+        strings: Map(),
+        literals: Set(),
+        equal: Map(),
+        has: Map(),
+        lets: Map(),
+        found: Found.new(),
+        at: Pos { line: 0, col: 0 },
+        is_never: false,
+        asked: "",
+        counts: true,
+        is_trial: false,
+        asks: .Nothing,
+        loops: [],
+        elses: [],
+        exits: [],
+        into: [],
+        shared: Set(),
+        ret: .Nil,
+        assigned: Set(),
+        small: Map(),
+        ends: true,
+        products: Map(),
+        each_product: [],
+        quotients: Map(),
+        fuel: FUEL,
+        tries: TRIES,
+        proves_all,
+        more_tries: MORE_TRIES,
+        quiet: Map(),
+        kept: 0,
+        work: WORK,
+        checking: [],
+        of_contracts: true,
+    }
+}
+
+/// What is known where code starts.
+pub fn Walk.start(self) -> State { State.new(self.unknowns.nothing()) }
+
+/// What can change at any time in the code being followed.
+pub fn Walk.any_time(self) -> Changes { if self.ends { self.program.any_time } else { self.program.nothing } }
+
+/// The type of `expr`. What is known of a number does not tell who asks: a secret's is that of
+/// what it holds.
+pub fn Walk.ty(self, expr: Expr) -> Ty { match expr.note.ty { Some(ty) => ty.open(), None => .Nil } }
+
+// Values.
+
+pub fn Walk.between(self, least: Number, most: Number) -> Sum { unknown(self.unknowns.within(Limits { least: Some(least), most: Some(most) })) }
+
+/// A number from 0 to `most`.
+pub fn Walk.up_to(self, most: Int) -> Sum { self.between(least: number(0), most: number(most)) }
+
+/// Any number.
+pub fn Walk.any_number(self) -> Sum { unknown(self.unknowns.new_one()) }
+
+/// Any number that is not negative.
+pub fn Walk.any_size(self) -> Sum { unknown(self.unknowns.within(Limits { least: Some(number(0)), most: None })) }
+
+pub fn Walk.thing(self, ty: Ty) -> Val {
+    self.things.push(Thing { ty, parts: [] })
+    .Thing { n: self.things.len() - 1, ty }
+}
+
+/// `ty`, or what it is some of the values of.
+fn Walk.base(self, ty: Ty) -> Ty {
+    let open = ty.open()
+    let .Named { name, .. } = open else { return open }
+    match self.program.info(name) { Some(TypeInfo { body: .Refined(base), .. }) => base, _ => open }
+}
+
+pub fn Walk.any_truth(self) -> Fact { is_one(self.unknowns.within(Limits { least: Some(number(0)), most: Some(number(1)) })) }
+
+/// Any value of the type `ty`.
+pub fn Walk.any(self, ty: Ty) -> Val {
+    let base = self.base(ty)
+    match base {
+        .Nil => .Nil,
+        .Bool => .Bool(self.any_truth()),
+        .Char => .Int(self.up_to(0x10_ffff)),
+        .Integer(width) => .Int(self.between(least: width.least(), most: width.most())),
+        _ => self.thing(base),
+    }
+}
+
+/// The part `part` of the thing `n`, a `ty`: always the same value.
+pub fn Walk.part(self, n: Int, part: Part, ty: Ty) -> Val {
+    if let Some(known) = self.things[n].get(part) {
+        return known
+    }
+    let val = if (part is .Len | .ByteLen | .CharLen) { Val.Int(self.up_to(LONGEST)) } else { self.any(ty) }
+    if let .Int(sum) = val and let Some(x) = sum.only() {
+        self.part_of.insert(x, n)
+    }
+    self.things[n].set(part, val)
+    val
+}
+
+/// The numbers that all the Ints of the Iter `items` are between, if they are known: from the
+/// first to before the second.
+pub fn Walk.items_in(self, items: Val) -> Option<(Sum, Sum)> {
+    let .Thing { n, .. } = items else { return None }
+    match self.things[n].get(.Within) { Some(.Range { start, end }) => Some((start, end)), _ => None }
+}
+
+/// The number that `val` is, a `ty`.
+pub fn Walk.number(self, val: Val, ty: Ty) -> Sum {
+    match val {
+        .Int(sum) => sum,
+        .Thing { n, .. } => match self.part(n, .Number, ty) { .Int(sum) => sum, _ => self.any_number() },
+        _ => self.any_number(),
+    }
+}
+
+/// The Int that `val` is.
+pub fn Walk.int(self, val: Val) -> Sum { self.number(val, INT) }
+
+/// What says that `val`, a Bool, is true.
+pub fn Walk.truth(self, val: Val) -> Fact {
+    match val {
+        .Bool(fact) => fact,
+        .Thing { n, .. } => match self.part(n, .Number, .Bool) { .Bool(fact) => fact, _ => .True },
+        _ => self.any_truth(),
+    }
+}
+
+/// Which case `val`, an enum's, is.
+pub fn Walk.case_of(self, val: Val) -> Sum {
+    match val {
+        .Case { which, .. } => which,
+        .Thing { n, ty } => {
+            if let Some(.Int(which)) = self.things[n].get(.Case) {
+                return which
+            }
+            let count = match ty { .Named { name, .. } => self.program.known.cases_of(name).len(), _ => 0 }
+            let which = if count == 0 { self.any_number() } else { self.up_to(count - 1) }
+            self.things[n].set(.Case, .Int(which))
+            which
+        }
+        _ => self.any_number(),
+    }
+}
+
+/// What `val`, an enum's, holds if it is the case `i`.
+pub fn Walk.held(self, val: Val, i: Int) -> List<Val> {
+    match val {
+        .Case { held, ty, .. } => match held_by(held, i) {
+            Some(vals) => vals,
+            None => self.program.known.held_types(ty, i).iter().map(fn(one) { self.any(one) }).to_list(),
+        },
+        .Thing { n, ty } => self.program.known.held_types(ty, i).iter().enumerate().map(fn(one) { self.part(n, .Holds { which: i, at: one.0 }, one.1) }).to_list(),
+        _ => [],
+    }
+}
+
+/// The place of the case that `name` is among those of its enum.
+pub fn Walk.place_of(self, name: CaseName) -> Option<Int> {
+    self.program.known.cases_of(name.owner.means).iter().position(fn(case) { case.0 == name.name })
+}
+
+pub fn Walk.tuple_part(self, val: Val, i: Int, ty: Ty) -> Val {
+    match val {
+        .Tuple(parts) if i < parts.len() => parts[i],
+        .Thing { n, .. } => self.part(n, .Item(i), ty),
+        _ => self.any(ty),
+    }
+}
+
+/// How many items `val` has, or numbers.
+pub fn Walk.len(self, val: Val) -> Sum {
+    match val {
+        .Thing { n, ty } => {
+            // A Range is as long as its numbers are apart.
+            if (ty is .Range) && self.things[n].get(.Len) is None {
+                self.things[n].set(.Len, .Int(self.between(least: number(0), most: Width.S64.most())))
+            }
+            self.int(self.part(n, .Len, INT))
+        }
+        .Range { start, end } => {
+            let length = self.any_size()
+            let none = all_told([start.at_least(end), length.equals(NO_SUM)])
+            let some = all_told([end.more_than(start), end.minus(start).and_then(fn(by) { length.equals(by) })])
+            self.defines(length.terms[0], any_told([none, some]))
+            length
+        }
+        _ => self.between(least: number(0), most: Width.S64.most()),
+    }
+}
+
+/// Say what makes the unknown `x` what it is, if it can be told.
+pub fn Walk.defines(self, x: Int, fact: Option<Fact>) {
+    if let Some(told) = fact {
+        self.unknowns.define(x, told)
+    }
+}
+
+/// A new list with the length `len`, if that is known.
+pub fn Walk.new_list(self, ty: Ty, length: Option<Sum>) -> Val {
+    let xs = self.thing(ty)
+    if let .Thing { n, .. } = xs and let Some(size) = length {
+        self.things[n].set(.Len, .Int(size))
+    }
+    xs
+}
+
+// What is known.
+
+pub fn Walk.follows(self, s: State, fact: Option<Fact>) -> Bool {
+    let Some(goal) = fact else { return false }
+    if s.is_dead || (goal is .True) {
+        return true
+    }
+    if self.tries == 0 {
+        return false
+    }
+    self.tries -= 1
+    self.unknowns.follows(s.facts, goal, self.work)
+}
+
+/// The code may fail here, for reasons the prover does not follow.
+pub fn Walk.may_fail(self) {
+    if !(self.asks is .Nothing) {
+        self.asks = .Fails
+    }
+}
+
+/// The same, but only if `fact` is not sure to be true.
+pub fn Walk.may_fail_unless(self, s: State, fact: Option<Fact>) {
+    if (self.asks is .Safe) && !self.follows(s, fact) {
+        self.asks = .Fails
+    }
+}
+
+/// The code fails here unless `fact` is true (or cannot be told), so it is after.
+pub fn Walk.or_fails(self, s: State, fact: Option<Fact>) {
+    if !s.is_dead {
+        self.may_fail_unless(s, fact)
+        s.learn(fact)
+    }
+}
+
+/// What `code` gives, and note whether it is sure not to fail: it is what `check`, at `at`,
+/// checks.
+pub fn Walk.checked(self, _s: State, check: Check, at: Pos, code: sync fn() -> Val) -> Val {
+    if !self.counts || !self.proves_all || !(self.asks is .Nothing) {
+        return code()
+    }
+    self.asks = .Safe
+    let others = self.tries
+    self.tries = self.more_tries
+    let val = code()
+    self.more_tries = self.tries
+    self.tries = others
+    let is_right = self.asks is .Safe
+    self.asks = .Nothing
+    self.is_never = false
+    let around = self.at
+    self.at = at
+    // The prelude's are not the program's to show.
+    self.note(check, is_right, if self.in_prelude { "the prelude" } else { "" })
+    self.at = around
+    val
+}
+
+pub fn Walk.is_within(self, sum: Sum, least: Number, most: Number) -> Option<Fact> {
+    all_told([sum.at_least(Sum { terms: [], constant: least }), (Sum { terms: [], constant: most }).at_least(sum)])
+}
+
+/// It fails unless `sum` is in these.
+pub fn Walk.within(self, s: State, sum: Sum, least: Number, most: Number) {
+    let is_in = match sum.known() { Some(n) => !n.is_less(than: least) && !most.is_less(than: n), None => false }
+    if !is_in {
+        self.or_fails(s, self.is_within(sum, least: least, most: most))
+    }
+}
+
+/// `sum` as a `width`, which it has to fit in; anything if it is too big to tell.
+pub fn Walk.fit(self, s: State, sum: Option<Sum>, width: Width) -> Val {
+    let Some(known) = sum else {
+        self.may_fail()
+        return self.any(.Integer(width))
+    }
+    self.within(s, known, least: width.least(), most: width.most())
+    .Int(known)
+}
+
+/// It fails unless `i` is the place of one of `len`.
+pub fn Walk.in_range(self, s: State, i: Sum, length: Sum) { self.or_fails(s, all_told([i.at_least(NO_SUM), length.more_than(i)])) }
+
+/// It fails unless 0 <= start <= end <= len.
+pub fn Walk.within_len(self, s: State, start: Sum, end: Sum, length: Sum) {
+    self.or_fails(s, start.at_least(NO_SUM))
+    self.or_fails(s, end.at_least(start))
+    self.or_fails(s, length.at_least(end))
+}
