@@ -23,7 +23,7 @@ let F64_SQRT = Op.Plain(0x9f)
 /// The built-in `name`, for arguments of these types and a result of type `ret`.
 pub fn Gen.run_builtin(self, name: Str, types: List<Ty>, ret: Ty) -> Result<Nil, Str> {
     match name {
-        "print" | "str" | "assert" | "todo" | "embed_bytes" | "embed_text" | "hash" | "__key_order" | "min" | "max" => self.general(name, types),
+        "print" | "str" | "assert" | "todo" | "panic" | "embed_bytes" | "embed_text" | "hash" | "__key_order" | "min" | "max" => self.general(name, types),
         "len" | "push" | "push_all" | "insert" | "pop" | "pop_first" | "list" | "slice" | "sort" | "bytes" => self.collections(name, types),
         "int" | "float" | "char" | "u8" | "u16" | "u32" | "u64" | "s8" | "s16" | "s32" | "abs" | "signed" | "unsigned" | "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "hex" => self.numbers(name, types, ret),
         "u16_be" | "u16_le" | "u32_be" | "u32_le" | "u64_be" | "u64_le" => {
@@ -177,6 +177,14 @@ fn Gen.general(self, name: Str, types: List<Ty>) -> Result<Nil, Str> {
                 self.emit(.Null(self.c.m.rt_type("bytes")))
             }
             self.run("fail_todo")
+        }
+        // "panic: " and the message, as the interpreter has it.
+        "panic" => {
+            let why = self.stash(.Ref(self.c.m.rt_type("bytes")))
+            self.text("panic: ")
+            self.emit(.LocalGet(why))
+            self.run("concat")
+            self.run("fail")
         }
         "hash" => {
             let value = self.store(types)[0]

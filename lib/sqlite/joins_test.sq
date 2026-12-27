@@ -2,12 +2,13 @@
 // in crates/store ask it the same.
 use @/database/Database
 use @/file_test/Memory
+use @/sql/{Sql, sql}
 use @/lib_test/outcome
 use @/value/Value
 
 fn tables() -> Result<Database<Memory>, Str> {
     let db = Database.open(file: Memory(bytes(0)), journal: Memory(bytes(0)))?
-    for sql in [
+    for text in [
         "CREATE TABLE t(a, b)",
         "INSERT INTO t VALUES (1, 'x'), (2, 'Y'), (3, NULL), (NULL, 'z'), (2, 'y'), (2.5, 'x'), ('2', 'q')",
         "CREATE TABLE u(a INT, c TEXT COLLATE NOCASE)",
@@ -21,7 +22,7 @@ fn tables() -> Result<Database<Memory>, Str> {
         "CREATE VIEW vb(p, a) AS SELECT count(*), u.a FROM u CROSS JOIN t ON u.a = t.a GROUP BY u.a",
         "CREATE VIEW vc AS SELECT * FROM va LEFT JOIN vb ON p = va.a",
     ] {
-        let _ = db.execute(sql)?
+        let _ = db.execute(Sql.read(text)?)?
     }
     Ok(db)
 }
@@ -561,6 +562,6 @@ test "the rest of the ways, part 4" {
 
 test "parameters in queries of more than one table" {
     let db = tables()?
-    let rows = db.query("SELECT * FROM (SELECT ?1 UNION SELECT a FROM v WHERE 0)", parameters: [.Integer(3)])?
+    let rows = db.query(sql("SELECT * FROM (SELECT ?1 UNION SELECT a FROM v WHERE 0)"), parameters: [.Integer(3)])?
     assert_eq(rows.next()?, Some([Value.Integer(3)]))
 }

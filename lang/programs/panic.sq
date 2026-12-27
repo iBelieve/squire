@@ -1,0 +1,35 @@
+// panic stops the program. Nothing after it runs, so it fits any type: a value, an arm,
+// the else of a let.
+fn half(n: Int) -> Int {
+    if n % 2 == 1 {
+        panic("{n} is odd")
+    }
+    n / 2
+}
+
+fn first(xs: List<Int>) -> Int {
+    match xs.first() {
+        Some(x) => x,
+        None => panic("no items"),
+    }
+}
+
+fn named(x: Option<Str>) -> Str {
+    let Some(name) = x else { panic("no name") }
+    name
+}
+
+let n: Int = if half(8) > 3 { first([3, 4]) } else { panic("too small") }
+print(n, named(Some("a")))
+print(half(7))
+print("not printed")
+---
+// A resource that it held is not closed: the program is over.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn opened() -> File {
+    let f = File { name: "a" }
+    panic("gave up on {f.name}")
+}
+let f = opened()
+print(f.name)
