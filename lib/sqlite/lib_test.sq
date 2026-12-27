@@ -236,7 +236,7 @@ fn shown(value: Value) -> Str {
 /// What `sql` gives, as text: a row after a semicolon, and a value after a
 /// comma.
 pub fn answer(db: Database<Memory>, sql: Str) -> Result<Str, Str> {
-    let rows = db.query(sql)?
+    let rows = db.query(Sql.read(sql)?)?
     var all = []
     while let Some(row) = rows.next()? {
         all.push(row.iter().map(shown).to_list().join(", "))
@@ -254,7 +254,7 @@ pub fn outcome(db: Database<Memory>, sql: Str) -> Str {
 }
 
 fn count(db: Database<Memory>, sql: Str) -> Result<Str, Str> {
-    Ok("{db.execute(sql)?}")
+    Ok("{db.execute(Sql.read(sql)?)?}")
 }
 
 fn check(queries: List<(Str, Str)>) -> Result<Nil, Str> {

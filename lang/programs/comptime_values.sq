@@ -83,3 +83,25 @@ fn main() {
     print(same(int(u8(0xff) << 4)), same(int(s8(-128) >> 7)), same(int(u16(0xff00) | 0x00ff)), same(int(BYTE << 4)))
 }
 main()
+---
+// All that is given to these is known as the program is built, so each call is worked out
+// then, once for each value: compiled code holds what it gave.
+record Parsed { words: List<Str>, longest: Int, kind: Kind }
+enum Kind { Short, Long(Int) }
+
+fn parsed(comptime text: Str) -> Parsed {
+    let words = text.split(" ")
+    let longest = words.iter().map(fn(word) { word.byte_len() }).reduce(0, fn(a, b) { max(a, b) })
+    Parsed { words, longest, kind: if longest > 4 { .Long(longest) } else { .Short } }
+}
+
+// One that prints is not pure, so it runs as the program does.
+fn told(comptime n: Int) -> Int {
+    print("told {n}")
+    n
+}
+
+fn both() -> List<Parsed> { [parsed("a bb ccc"), parsed("comptime calls")] }
+
+print(both(), parsed("a bb ccc").words[1], told(3))
+print(parsed("one") == parsed("one"))

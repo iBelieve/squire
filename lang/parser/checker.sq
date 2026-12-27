@@ -376,7 +376,11 @@ pub fn Checker.resolve(self, ty: Ty) -> Ty { self.unknowns.resolve(ty) }
 pub fn Checker.shown(self, ty: Ty) -> Str { self.unknowns.settled(ty).shown(names: self.generics.names) }
 
 /// Make `a` and `b` one type, if they can be.
-pub fn Checker.unify(self, a: Ty, b: Ty) -> Bool symmetric(a, b) { self.unknowns.unify(a, b, self.at) }
+pub fn Checker.unify(self, a: Ty, b: Ty) -> Bool symmetric(a, b)
+    requires self.unknowns.knows(a) && self.unknowns.knows(b)
+{
+    self.unknowns.unify(a, b, self.at)
+}
 
 /// Make them one, or say what was expected of `what`.
 pub fn Checker.want(self, found: Ty, expected: Ty, what: Str) -> Result<Nil, Str> {

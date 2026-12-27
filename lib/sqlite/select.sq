@@ -159,7 +159,7 @@ pub fn Parser.select_after(self, with: List<Common>) -> Result<Select, Str> {
     while true {
         is_values = self.word("VALUES")
         if is_values {
-            let rows: List<(Compound, Core)> = self.values()?.iter().map(fn(row) { (Compound.All, core_of(row)) }).to_list()
+            let rows = self.values()?.iter().map(values_part).to_list()
             if parts.len() == 0 {
                 parts = list(rows)
             } else {
@@ -206,6 +206,9 @@ pub fn Parser.select_after(self, with: List<Common>) -> Result<Select, Str> {
     self.depth -= 1
     Ok(Select { with, parts, order, limit, offset })
 }
+
+/// A row of VALUES, as a part of a compound SELECT.
+fn values_part(row: List<Expr>) -> (Compound, Core) { (.All, core_of(row)) }
 
 /// A row of VALUES.
 fn core_of(row: List<Expr>) -> Core {

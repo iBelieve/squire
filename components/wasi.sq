@@ -34,11 +34,11 @@ provide wasi:cli/Environment {
 /// console shows its message: this file has one, as `entropy` prints.
 provide wasi:cli/Exit {
     fn exit(status: Result<Nil, Nil>) {
-        assert(false, "exited with status {if status is Ok(_) { 0 } else { 1 }}")
+        panic("exited with status {if status is Ok(_) { 0 } else { 1 }}")
     }
 
     fn exit_with_code(status_code: U8) {
-        assert(false, "exited with status {status_code}")
+        panic("exited with status {status_code}")
     }
 }
 
@@ -105,8 +105,7 @@ fn entropy(len: Int) -> Bytes
         Ok(random) => random,
         Err(why) => {
             print("no entropy for WASI's random functions: {why}")
-            assert(false, "a program cannot go on without them")
-            bytes(0)
+            panic("a program cannot go on without them")
         }
     }
 }

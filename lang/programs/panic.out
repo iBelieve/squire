@@ -1,0 +1,4 @@
+3 a
+error: panic: 7 is odd
+---
+error: panic: gave up on a
