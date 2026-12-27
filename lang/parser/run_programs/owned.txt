@@ -144,3 +144,26 @@ main()
 > was a
 > Desk { files: [File { name: "b" }] }
 > closing b
+---
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+resource Desk { var rows: List<List<List<File>>> }
+fn desk(name: Str) -> Desk { Desk { rows: [[[File { name: name }]]] } }
+var desks = [desk("a")]
+fn next(name: Str) -> Int {
+    desks = [desk(name)]
+    0
+}
+desks[next("b")].rows[0][next("c")].push(File { name: "d{next("e")}" })
+desks[0].rows[next("f")][0][0] = File { name: "g{next("h")}" }
+print(desks[next("i")].rows[0][0][0].name)
+> closing b
+> closing c
+> closing a
+> closing d0
+> closing f
+> closing e
+> closing g0
+> closing h
+> h
+> closing i

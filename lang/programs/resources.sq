@@ -185,8 +185,8 @@ impl Named for File { fn label(self) -> Str { "file {self.name}" } }
 }
 print(File { name: "temp" }.label())
 ---
-// A global defined again drops what it held once the program is done;
-// then what globals hold drops, by name.
+// A global drops what it held as it gets a new value, and what it holds once
+// the program is done: then what all globals hold drops, by name.
 resource File { name: Str }
 fn File.drop(self) { print("closing {self.name}") }
 var g = File { name: "g1" }
