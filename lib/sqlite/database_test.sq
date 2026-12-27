@@ -1,5 +1,5 @@
 // Tests of database.sq.
-use @/file/Memory
+use @/file_test/Memory
 use @/sql/sql
 
 fn empty() -> Result<Database<Memory>, Str> {

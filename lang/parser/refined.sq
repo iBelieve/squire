@@ -88,6 +88,9 @@ pub fn Checker.refined_literal(self, expr: Expr, wanted: Ty) -> Result<Option<Ty
             None => return Err("whether {shown} is a value of {of} is known only when the program runs: write {of}({shown}), which fails if it is not"),
         }
     }
+    if !self.is_trial {
+        expr.note.one_of = Some(name)
+    }
     Ok(Some(known))
 }
 

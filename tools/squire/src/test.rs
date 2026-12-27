@@ -722,6 +722,15 @@ mod tests {
         assert_eq!(one(code, body), "ok    : t");
     }
 
+    /// A copy of a function with a comptime parameter, and what that calls, are only lent
+    /// what is lent to them.
+    #[test]
+    fn copies_of_functions_hold_resources() {
+        let code = "var log: List<Str> = []\nresource File { n: Int }\nfn File.drop(self) { log.push(\"file {self.n}\") }\nresource Box<T> { v: T }\nfn Box<T>.drop(self) -> Nil { log.push(\"box\") }\nfn Box<T>.inside(self) -> lent T { self.v }\nfn look<T>(_x: T) -> Nil { log.push(\"looks\") }\nfn put<T>(own v: T) -> Nil { let b = Box { v }; look(b.inside()) }\nfn copied<T>(own v: T, comptime n: Int) -> Nil { log.push(\"{n}\"); let b = Box { v }; look(b.inside()) }\nfn passed<T>(own v: T, comptime n: Int) -> Nil { log.push(\"{n}\"); put(v) }";
+        let body = "copied(File { n: 1 }, n: 2)\npassed(File { n: 3 }, n: 4)\nassert_eq(log, [\"2\", \"looks\", \"box\", \"file 1\", \"4\", \"looks\", \"box\", \"file 3\"])";
+        assert_eq!(one(code, body), "ok    : t");
+    }
+
     /// A library's time limits wait with the timer of the program that uses it.
     #[test]
     fn a_library_can_have_time_limits() {

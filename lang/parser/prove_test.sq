@@ -111,3 +111,25 @@ test "the values of consts are known" {
     ]
     assert_eq(findings(session(), program).contracts.iter().map(fn(one) { one.outcome }).to_list(), [.Proved])
 }
+
+test "code that it gave up on may break the rules of what is in it" {
+    let program = [
+        r"record Span { from: Int, to: Int } where from <= to",
+        r"class Tally { var n: Int, invariant n > 0 }",
+        r"fn Tally.add(self) { self.n += 1 }",
+        r"fn span(n: Int) -> Span { let s = Span { from: n, to: n }; s }",
+        r"Tally { n: 1 }.add()",
+        r"print(span(1))",
+    ]
+    let session = session().fork()
+    read(session, program)
+    let rules = fn(fuel: Option<Int>) {
+        let _ = session.prove(Asked { roots: [], is_all: false }, fuel)?
+        Ok(session.kept.proofs.ok_or("no proofs")?.rules)
+    }
+    let known = rules(None)?
+    assert_eq((known.get("Span"), known.get("Tally")), (Some((1, 1)), Some((2, 2))))
+    let lost = rules(Some(1))?
+    // Each place that makes or changes one, and none that only has one.
+    assert_eq((lost.get("Span"), lost.get("Tally")), (Some((0, 1)), Some((0, 2))))
+}
