@@ -15,8 +15,8 @@
 // It has no loop of its own: everything happens in calls from apps. While
 // an app waits in `next_events`, the compositor reads the devices for every
 // window, for a short slice at most. Calls overlap while they wait, but
-// only one reads the devices at a time: the others wait for it, in steps,
-// and take what it found for their windows.
+// only one reads the devices at a time: the others wait until it is done
+// or has found something for their windows.
 use @/layout/{Box, Tree, Spec, Given, Field, lay_out, TITLE_HEIGHT, MAX_TEXT, MAX_SENT}
 use @/keys/{Keys, Action}
 use @/screen/{Screen, Drawn, Size, Spot, screen_size, keys, spots, window_shapes, SLICE_NS}
@@ -68,10 +68,8 @@ var next_id = 1
 var buttons = 0
 var dragging: Option<Drag> = None
 let keyboard = Keys.new()
-// Whether a call is reading the devices, and how long the others wait
-// between looks at whether it is done.
+// Whether a call is reading the devices.
 var pumping = false
-const STEP_NS = u64(5_000_000)
 
 print("showing windows on a {size.width}x{size.height} screen")
 screen.flush([])?
@@ -93,19 +91,16 @@ provide squire:ui/Windows {
     }
 
     fn Window.next_events(self, timeout_ns: U64) -> Result<List<Event>, Str> {
-        let i = index(self.id)?
-        let wait = if windows[i].events.len() == 0 { min(timeout_ns, SLICE_NS) } else { u64(0) }
-        if pumping {
-            var waited = u64(0)
-            while pumping && windows[index(self.id)?].events.len() == 0 && waited < wait {
-                await Timer.wait_for(STEP_NS)
-                waited += STEP_NS
+        if waits_for_events(self.id) {
+            let wait = min(timeout_ns, SLICE_NS)
+            if pumping {
+                within int(wait) { await until !pumping || !waits_for_events(self.id) } else {}
+            } else {
+                pumping = true
+                let pumped = await pump(wait)
+                pumping = false
+                pumped?
             }
-        } else {
-            pumping = true
-            let pumped = await pump(wait)
-            pumping = false
-            pumped?
         }
         flush()?
         // Pumping may have moved it.
@@ -127,6 +122,14 @@ provide squire:ui/Windows {
 
 fn flush() -> Result<Nil, Str> {
     screen.flush(windows.iter().map(fn(w) { w.drawn }).to_list())
+}
+
+// Whether the window is open and has no events for its app yet.
+fn waits_for_events(id: Int) -> Bool {
+    match index(id) {
+        Ok(i) => windows[i].events.len() == 0,
+        Err(_) => false,
+    }
 }
 
 fn index(id: Int) -> Result<Int, Str> {

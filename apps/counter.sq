@@ -29,6 +29,22 @@ fn tree(count: Int, name: Str) -> List<Node> {
     ]
 }
 
+// What a click or a change in the window does to the count and the name.
+fn apply(count: Int, name: Str, event: Event) -> (Int, Str) {
+    match event {
+        .Clicked(id) if int(id) == ADD => {
+            print("clicked {count + 1} times")
+            (count + 1, name)
+        }
+        .Clicked(id) if int(id) == RESET => {
+            print("reset")
+            (0, name)
+        }
+        .Changed { id, text } if int(id) == NAME => (count, text),
+        _ => (count, name),
+    }
+}
+
 fn run(_args: List<Str>) -> Result<Nil, Str> {
     let window = Windows.open("Counter")?
     var count = 0
@@ -37,30 +53,14 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
     print("ready")
     while true {
         let events = await window.next_events(u64(1_000_000_000))?
+        for event in events {
+            let next = apply(count, name, event)
+            count = next.0
+            name = next.1
+        }
         if events.len() > 0 {
-            for event in events {
-                match event {
-                    .Clicked(id) => {
-                        if int(id) == ADD {
-                            count += 1
-                            print("clicked {count} times")
-                        } else if int(id) == RESET {
-                            count = 0
-                            print("reset")
-                        }
-                    }
-                    .Changed { id, text } => {
-                        if int(id) == NAME {
-                            name = text
-                        }
-                    }
-                    _ => {}
-                }
-            }
             window.show(tree(count, name))?
-            if name.byte_len() > 0 {
-                print("hello, {name}")
-            }
+            if name.byte_len() > 0 { print("hello, {name}") }
         }
     }
 }
