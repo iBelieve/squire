@@ -1436,7 +1436,10 @@ pub fn checked_file(desc: &Descriptor, prove: bool) -> Result<crate::diag::Check
     let mut found = match checked {
         Ok((blocks, read)) => {
             let mistakes = match prove {
-                true => crate::prove::errors(&desc.source, &checker, &blocks, desc.called_by_glue()),
+                true => {
+                    let program = blocks.last().expect("the file's own code");
+                    crate::diag::errors_of_contracts(&desc.source, &checker, program, desc.called_by_glue())
+                }
                 false => Vec::new(),
             };
             let mut called: Vec<String> = desc

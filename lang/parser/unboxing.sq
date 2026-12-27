@@ -255,7 +255,7 @@ fn Unboxer.temp(self, val: Val, n: Int) -> Int {
 }
 
 /// Whether the instruction only pushes a value.
-fn Op.only_pushes(self) -> Bool { match self { .LocalGet(_) | .I32(_) | .I64(_) | .F64(_) | .ZeroVector | .GlobalGet(_) | .RefFunc(_) | .Null(_) => true, _ => false } }
+fn Op.only_pushes(self) -> Bool { match self { .LocalGet(_) | .I32(_) | .I64(_) | .F64(_) | .ZeroVector | .GlobalGet(_) | .RefFunc(_) | .Tabled(_) | .Null(_) => true, _ => false } }
 
 /// Take `count` values off the stack. What the code so far ends with only to make them is not
 /// made.

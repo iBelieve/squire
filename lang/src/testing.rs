@@ -88,10 +88,9 @@
 use crate::ast::{Block, Stmt, StmtKind};
 use crate::check::Checker;
 use crate::diag::Diagnostic;
-use crate::front::wire::{Making, Risk, Tried};
+use crate::front::wire::{Findings, Making, Risk, Tried};
 use crate::module::{Descriptor, FuncKind, type_name};
 use crate::package::Source;
-use crate::prove::{Proofs, Which};
 use std::collections::HashSet;
 
 /// The tests of a file or a package (not its libraries', which are run
@@ -174,14 +173,9 @@ fn program(source: &Source) -> Result<(Checker, Vec<Block>), String> {
 /// The contracts of a program or a library, and which of them compiled code
 /// does not check. A program that uses a library calls what it has marked
 /// `pub`; tests are left out.
-pub fn proofs(source: &Source) -> Result<Proofs, String> {
+pub fn proofs(source: &Source) -> Result<Findings, String> {
     let (checker, blocks) = program(source)?;
-    Ok(crate::compile::proofs(
-        &checker,
-        &blocks,
-        &crate::diag::public(&blocks[1]),
-        Which::All,
-    ))
+    crate::compile::prove(&checker, &crate::diag::public(&blocks[1]), true)
 }
 
 /// What comptime made of a program or a library: its consts' values and
@@ -197,14 +191,9 @@ pub fn world_expanded(desc: &Descriptor) -> Result<Vec<crate::front::wire::Expan
 }
 
 /// The same of a world's file.
-pub fn world_proofs(desc: &Descriptor) -> Result<Proofs, String> {
+pub fn world_proofs(desc: &Descriptor) -> Result<Findings, String> {
     let checked = crate::module::check_world(desc).map_err(|e| desc.source.locate(e))?;
-    Ok(crate::compile::proofs(
-        &checked.checker,
-        &checked.blocks,
-        &desc.called_by_glue(),
-        Which::All,
-    ))
+    crate::compile::prove(&checked.checker, &desc.called_by_glue(), true)
 }
 
 impl Suite {
@@ -321,7 +310,7 @@ impl Suite {
         if let Making::Tests(tests) = &mut making {
             tests.marked = marked;
         }
-        crate::compile::test_module(&self.checker, &self.blocks, making)
+        crate::compile::test_module(&self.checker, making)
     }
 
     /// Run test `i` in the interpreter.

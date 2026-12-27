@@ -17,7 +17,7 @@ provide Syntax {
     use @/api/{Api, Facts, Offer, OfferItem}
     use @/builder/Runtime
     use @/checking/{Refusal, World}
-    use @/compiling/{Given, Making, Proofs}
+    use @/compiling/{Given, Making}
     use @/crossing_streams/StreamNames
     use @/dupes/{Repeat, Site}
     use @/expand/Expanded
@@ -27,6 +27,7 @@ provide Syntax {
     use @/module/{Code, Func, Global, HostFunc, Names, Print, Section, Segment}
     use @/package/{Library, Package, Problem, Source, Sources}
     use @/property/{BrokenCall, Tried, TriedResult}
+    use @/prove/{Asked, BuiltIn, Findings, Mistake, Outcome, Shown}
     use @/purity/Pure
     use @/run_data/Values
     use @/risk/Risk
@@ -108,6 +109,10 @@ provide Syntax {
 
     /// Forget what the last input defined.
     fn Checker.undo(self) { self.session.undo() }
+
+    /// Find the checks in the program last checked that cannot fail, which `module` can
+    /// leave out then, and the contracts that are never true.
+    fn Checker.prove(self, asked: Asked) -> Result<Findings, Str> { self.session.prove(asked) }
 
     /// The WebAssembly module of the program last checked.
     fn Checker.module(self, given: Given) -> Result<Bytes, Str> { self.session.program_module(given) }

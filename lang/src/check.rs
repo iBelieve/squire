@@ -134,14 +134,6 @@ pub fn collection(ty: &Ty) -> Option<Collection> {
     }
 }
 
-/// The key and value types of the type `ty`, if it is a Map.
-pub fn map_types(ty: &Ty) -> Option<(Ty, Ty)> {
-    match (collection(ty), ty) {
-        (Some(Collection::Map), Ty::Named(_, args)) => Some((args[0].clone(), args[1].clone())),
-        _ => None,
-    }
-}
-
 /// How many types within types [`Facts::holds`] looks into, before it takes
 /// a type to hold everything.
 const MAX_HELD: usize = 500;
@@ -167,12 +159,6 @@ impl Facts {
     /// The trait that gives the global `name`, a method, if one does.
     pub fn owner(&self, name: &str) -> Option<&Rc<str>> {
         self.owners.get(name)
-    }
-
-    /// Every type's method `method` that a trait gives it, by global name.
-    pub fn trait_methods_named(&self, method: &str) -> Vec<Rc<str>> {
-        let named = |name: &&Rc<str>| name.split_once('.').is_some_and(|(_, m)| m == method);
-        self.owners.keys().filter(named).cloned().collect()
     }
 
     pub fn globals(&self) -> &BTreeMap<Rc<str>, Global> {
@@ -464,6 +450,12 @@ impl Checker {
             def.keeps.set(true);
         }
         Ok(checked)
+    }
+
+    /// What the prover (`lang/parser/prove.sq`) says of the program last checked: which of
+    /// its checks cannot fail, which `module` can leave out then.
+    pub(crate) fn prove(&self, asked: &front::wire::Asked) -> Result<front::wire::Findings, String> {
+        self.part.prove(asked)
     }
 
     /// The code found more than once in the program last checked
