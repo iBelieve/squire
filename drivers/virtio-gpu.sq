@@ -30,20 +30,51 @@ const FORMAT_R8G8B8X8 = 134
 // Bytes a pixel.
 const BPP = 4
 
-// Request and reply types (virtio 1.2, 5.7.6.7).
-const GET_DISPLAY_INFO = 0x0100
-const RESOURCE_CREATE_2D = 0x0101
-const SET_SCANOUT = 0x0103
-const RESOURCE_FLUSH = 0x0104
-const TRANSFER_TO_HOST_2D = 0x0105
+// Reply types (virtio 1.2, 5.7.6.7). Each request's type is the default
+// of its record's `kind`.
 const OK_NODATA = 0x1100
 const OK_DISPLAY_INFO = 0x1101
 
-// A request's and a reply's header.
+// A request's and a reply's header: its type, flags, fence, context and
+// ring, none of which the driver uses but the type.
 const HEADER = 24
 
-// The display information reply: a header and 16 screens of a rectangle,
-// `enabled` and flags.
+// The requests, each after a header (virtio 1.2, 5.7.6.8).
+record DisplayInfoRequest le { kind: U32 at 0 = 0x0100, ring: U32 at 20 }
+
+record CreateRequest le {
+    kind: U32 at 0 = 0x0101
+    resource: U32 at 24, format: U32 at 28, width: U32 at 32, height: U32 at 36
+}
+
+record ScanoutRequest le {
+    kind: U32 at 0 = 0x0103
+    x: U32 at 24, y: U32 at 28, width: U32 at 32, height: U32 at 36
+    scanout: U32 at 40, resource: U32 at 44
+}
+
+// From the backing at `offset` to the resource's rectangle.
+record TransferRequest le {
+    kind: U32 at 0 = 0x0105
+    x: U32 at 24, y: U32 at 28, width: U32 at 32, height: U32 at 36
+    offset: U64 at 40, resource: U32 at 48, padding: U32 at 52
+}
+
+record FlushRequest le {
+    kind: U32 at 0 = 0x0104
+    x: U32 at 24, y: U32 at 28, width: U32 at 32, height: U32 at 36
+    resource: U32 at 40, padding: U32 at 44
+}
+
+// The first of the 16 screens of the display information reply: its
+// rectangle, whether it is on, and its flags.
+record DisplayInfo le {
+    kind: U32 at 0
+    x: U32 at 24, y: U32 at 28, width: U32 at 32, height: U32 at 36
+    enabled: U32 at 40, flags: U32 at 44
+}
+
+// The whole reply.
 const DISPLAY_INFO = HEADER + 16 * 24
 
 // The control queue, with a request and a reply buffer.
@@ -68,9 +99,7 @@ provide squire:gfx/Display {
         Ok(Dimensions { width: u32(screen.width), height: u32(screen.height) })
     }
 
-    fn draw(x: U32, y: U32, width: U32, height: U32, pixels: Bytes) -> Result<Nil, Str> {
-        screen.draw(x: int(x), y: int(y), width: int(width), height: int(height), pixels)
-    }
+    fn draw(area: Area, pixels: Bytes) -> Result<Nil, Str> { screen.draw(area, pixels) }
 }
 
 // Start the GPU with its control queue, find the first screen, and show a
@@ -84,33 +113,21 @@ fn open() -> Result<Screen, Str> {
         queue: queues.pop(),
         buffers: [Dma.allocate(u32(256))?, Dma.allocate(u32(DISPLAY_INFO))?],
     }
-    let info = control.send(request(GET_DISPLAY_INFO, []), reply_len: DISPLAY_INFO, expected: OK_DISPLAY_INFO)?
-    // The first screen: x, y, width, height, enabled.
-    let width = int(info.u32_le(32))
-    let height = int(info.u32_le(36))
-    if info.u32_le(40) == u32(0) || width == 0 || height == 0 {
+    let reply = control.send(DisplayInfoRequest { ring: 0 }.to_bytes(), reply_len: DISPLAY_INFO, expected: OK_DISPLAY_INFO)?
+    let info = DisplayInfo.from_bytes(reply, 0)?
+    let width = int(info.width)
+    let height = int(info.height)
+    if info.enabled == 0 || width == 0 || height == 0 {
         return Err("the GPU's first screen is off")
     }
-    control.ok(RESOURCE_CREATE_2D, [RESOURCE, FORMAT_R8G8B8X8, width, height])?
+    control.ok(CreateRequest { resource: RESOURCE, format: FORMAT_R8G8B8X8, width: info.width, height: info.height }.to_bytes())?
     let backing = Gpu.allocate_backing(u32(width * height * BPP))?
     Gpu.attach_backing(u32(RESOURCE), backing)?
-    control.ok(SET_SCANOUT, [0, 0, width, height, 0, RESOURCE])?
+    control.ok(ScanoutRequest { x: 0, y: 0, width: info.width, height: info.height, scanout: 0, resource: RESOURCE }.to_bytes())?
     let screen = Screen { control: control, backing: backing, width: width, height: height }
-    screen.show(x: 0, y: 0, width, height)?
+    screen.show(Area { x: 0, y: 0, width: info.width, height: info.height })?
     print("virtio-gpu driver ready: {width}x{height}")
     Ok(screen)
-}
-
-// A request of type `kind` with `fields` after its header, each 32 bits.
-fn request(kind: Int, fields: List<Int>) -> Bytes {
-    var sent = bytes(HEADER + 4 * fields.len())
-    sent.set_le(0, u32(kind))
-    var at = HEADER
-    for field in fields {
-        sent.set_le(at, u32(field))
-        at += 4
-    }
-    sent
 }
 
 // Send the request `sent`, and return the reply of `reply_len` bytes,
@@ -137,22 +154,22 @@ fn Control.send(self, sent: Bytes, reply_len: Int, expected: Int) -> Result<Byte
     Ok(reply_bytes)
 }
 
-// Send `fields` as a request of type `kind` whose reply is just OK.
-fn Control.ok(self, kind: Int, fields: List<Int>) -> Result<Nil, Str> {
-    let _ = self.send(request(kind, fields), reply_len: HEADER, expected: OK_NODATA)?
+// Send the request `sent`, whose reply is just OK.
+fn Control.ok(self, sent: Bytes) -> Result<Nil, Str> {
+    let _ = self.send(sent, reply_len: HEADER, expected: OK_NODATA)?
     Ok(nil)
 }
 
-// Copy the rectangle at (`x`, `y`) from the backing to the resource, and
-// to the screen.
-fn Screen.show(self, x: Int, y: Int, width: Int, height: Int) -> Result<Nil, Str> {
-    let offset = (y * self.width + x) * BPP
-    // The transfer's offset is 64 bits: low, high.
-    self.control.ok(TRANSFER_TO_HOST_2D, [x, y, width, height, offset, 0, RESOURCE, 0])?
-    self.control.ok(RESOURCE_FLUSH, [x, y, width, height, RESOURCE, 0])
+// Copy `area` from the backing to the resource, and to the screen.
+fn Screen.show(self, area: Area) -> Result<Nil, Str> {
+    let Area { x, y, width, height } = area
+    let offset = u64((int(y) * self.width + int(x)) * BPP)
+    self.control.ok(TransferRequest { x, y, width, height, offset, resource: RESOURCE, padding: 0 }.to_bytes())?
+    self.control.ok(FlushRequest { x, y, width, height, resource: RESOURCE, padding: 0 }.to_bytes())
 }
 
-fn Screen.draw(self, x: Int, y: Int, width: Int, height: Int, pixels: Bytes) -> Result<Nil, Str> {
+fn Screen.draw(self, area: Area, pixels: Bytes) -> Result<Nil, Str> {
+    let (x, y, width, height) = (int(area.x), int(area.y), int(area.width), int(area.height))
     if width < 1 || height < 1 || x + width > self.width || y + height > self.height {
         return Err("a {width}x{height} rectangle at ({x}, {y}) is not on a {self.width}x{self.height} screen")
     }
@@ -161,5 +178,5 @@ fn Screen.draw(self, x: Int, y: Int, width: Int, height: Int, pixels: Bytes) -> 
     }
     let stride = self.width * BPP
     self.backing.write_rows(offset: u32((y * self.width + x) * BPP), stride: u32(stride), row_len: u32(width * BPP), pixels)
-    self.show(x, y, width, height)
+    self.show(area)
 }

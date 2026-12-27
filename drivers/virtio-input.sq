@@ -26,8 +26,8 @@ use squire:virtio/Dma
 // driver's DMA budget.
 const EVENTS = 64
 
-// An event's size: type (16 bits), code (16) and value (32).
-const EVENT = 8
+// An event, as the device writes it.
+record Event le { kind: U16 at 0, code: U16 at 2, value: S32 at 4 }
 
 // The configuration space (virtio 1.2, 5.8.4): what to show (`select`,
 // `subsel`), how big it is, and what it is from byte 8.
@@ -58,9 +58,6 @@ const SCALE = 65535
 // The longest a call waits, whatever it is asked.
 const MAX_WAIT_NS = u64(50_000_000)
 
-// An event, as the device writes it.
-record Event { kind: Int, code: Int, value: Int }
-
 // The tablet's absolute axes: where its positions lie.
 record Axis { min: Int, max: Int }
 
@@ -87,8 +84,8 @@ provide squire:input/Keyboard {
     fn read(timeout_ns: U64) -> Result<List<KeyEvent>, Str> {
         var keys = []
         for e in await keyboard.read(timeout_ns) {
-            if e.kind == EV_KEY {
-                keys.push(KeyEvent { code: u16(e.code), value: u8(min(e.value, 2)) })
+            if int(e.kind) == EV_KEY {
+                keys.push(KeyEvent { code: e.code, value: u8(min(int(e.value), 2)) })
             }
         }
         Ok(keys)
@@ -166,7 +163,7 @@ fn open(first: Bool) -> Result<Events, Str> {
     var queues = start(first)?
     let events = Events { queue: queues.pop() }
     for _ in 0..EVENTS {
-        events.give(Dma.allocate(u32(EVENT))?)
+        events.give(Dma.allocate(u32(Event.size()))?)
     }
     print("virtio-input driver ready: {name(first)}")
     Ok(events)
@@ -194,7 +191,7 @@ fn axis(first: Bool, code: Int) -> Result<Axis, Str> {
 
 // Hand `buffer` to the device for an event.
 fn Events.give(self, own buffer: Buffer) {
-    let _ = self.queue.submit([Part { buffer: buffer, len: u32(EVENT), device_writes: true }])
+    let _ = self.queue.submit([Part { buffer: buffer, len: u32(Event.size()), device_writes: true }])
 }
 
 // The events that came, or if none has, those that come within
@@ -226,12 +223,8 @@ fn Events.take(self, own used: Used) -> List<Event> {
     let written = used.written
     var buffers = used.buffers
     let buffer = buffers.pop()
-    let events = if written >= u32(EVENT) {
-        let b = buffer.read(offset: u32(0), len: u32(EVENT))
-        [Event { kind: int(b.u16_le(0)), code: int(b.u16_le(2)), value: signed32(int(b.u32_le(4))) }]
-    } else {
-        []
-    }
+    let size = Event.size()
+    let events = if int(written) >= size { [Event.from_bytes(buffer.read(offset: u32(0), len: u32(size)), 0).expect("it fits")] } else { [] }
     self.give(buffer)
     events
 }
@@ -239,15 +232,16 @@ fn Events.take(self, own used: Used) -> List<Event> {
 // The tablet's state after each group of events that came.
 fn Tablet.read(self, timeout_ns: U64) -> List<PointerEvent> {
     var states = []
-    for e in await self.events.read(timeout_ns) {
-        if e.kind == EV_ABS && e.code == ABS_X {
-            self.x = scale(e.value, self.x_axis)
-        } else if e.kind == EV_ABS && e.code == ABS_Y {
-            self.y = scale(e.value, self.y_axis)
-        } else if e.kind == EV_KEY {
-            let bit = button_bit(e.code)
-            self.buttons = if e.value == 0 { self.buttons - (self.buttons & bit) } else { self.buttons | bit }
-        } else if e.kind == EV_SYN && e.code == 0 {
+    for event in await self.events.read(timeout_ns) {
+        let (kind, code, value) = (int(event.kind), int(event.code), int(event.value))
+        if kind == EV_ABS && code == ABS_X {
+            self.x = scale(value, self.x_axis)
+        } else if kind == EV_ABS && code == ABS_Y {
+            self.y = scale(value, self.y_axis)
+        } else if kind == EV_KEY {
+            let bit = button_bit(code)
+            self.buttons = if value == 0 { self.buttons - (self.buttons & bit) } else { self.buttons | bit }
+        } else if kind == EV_SYN && code == 0 {
             states.push(PointerEvent { x: u16(self.x), y: u16(self.y), buttons: u8(self.buttons) })
         }
     }

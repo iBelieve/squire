@@ -135,7 +135,7 @@ fn Sketch.pointer(self, at: Spot, down: Bool) {
 
 fn Sketch.handle(self, event: Event) {
     match event {
-        .CanvasPointer { id, x, y, buttons } => {
+        .Pointer { id, x, y, buttons } => {
             if int(id) == CANVAS {
                 self.pointer(Spot { x: int(x), y: int(y) }, buttons & u32(1) != u32(0))
             }

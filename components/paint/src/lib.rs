@@ -222,7 +222,7 @@ impl Guest for Paint {
                             ctx.fill_path(&rounded.to_path(0.1));
                         }
                     }
-                    Shape::TextRun(text) => {
+                    Shape::Text(text) => {
                         check_text(&text.text)?;
                         check_font(text.font)?;
                         let at = (f64::from(text.x), f64::from(text.y));
@@ -340,7 +340,7 @@ mod tests {
         assert!(Paint::measure(String::new(), FONT).unwrap().height == size.height);
         let pixels = Paint::draw(
             rect(0, 0, size.width, size.height),
-            vec![Shape::TextRun(exports::squire::paint::paint::ShapeTextRun {
+            vec![Shape::Text(exports::squire::paint::paint::ShapeText {
                 text: "Clicked 0 times".into(),
                 x: 0,
                 y: 0,

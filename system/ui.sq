@@ -35,7 +35,7 @@ interface Windows {
         /// next field.
         TextField(Str),
         /// A rectangle of pixels the app paints with `paint`. It is white
-        /// until then. The pointer over it sends `CanvasPointer` events.
+        /// until then. The pointer over it sends `Pointer` events.
         Canvas(CanvasSize),
     }
 
@@ -62,7 +62,7 @@ interface Windows {
         /// from its top left corner (outside it while a button pressed
         /// over it is held), and which buttons are down: 1 the left, 2 the
         /// right, 4 the middle.
-        CanvasPointer { id: U32, x: S32, y: S32, buttons: U32 },
+        Pointer { id: U32, x: S32, y: S32, buttons: U32 },
     }
 
     /// A window. Dropping it closes it.

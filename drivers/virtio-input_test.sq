@@ -34,13 +34,7 @@ fn set(config: Config, offset: Int, value: Int) {
 
 /// Events as a device writes them, from their type, code and value.
 fn events(all: List<(Int, Int, Int)>) -> List<Bytes> {
-    all.iter().map(fn(e) {
-        var b = bytes(EVENT)
-        b.set_le(0, u16(e.0))
-        b.set_le(2, u16(e.1))
-        b.set_le(4, u32(if e.2 < 0 { e.2 + 0x1_0000_0000 } else { e.2 }))
-        b
-    }).to_list()
+    all.iter().map(fn(e) { Event { kind: u16(e.0), code: u16(e.1), value: s32(e.2) }.to_bytes() }).to_list()
 }
 
 fn queue_of(device: Int, queue_sizes: List<U16>) -> Result<List<Queue>, Str> {

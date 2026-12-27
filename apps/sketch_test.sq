@@ -36,7 +36,7 @@ fn new_sketch() -> Sketch {
 fn red_at(page: Bytes, at: Spot) -> Int { int(page[(at.y * WIDTH + at.x) * 4]) }
 
 fn on_canvas(at: Spot, buttons: Int) -> Event {
-    .CanvasPointer { id: u32(CANVAS), x: s32(at.x), y: s32(at.y), buttons: u32(buttons) }
+    .Pointer { id: u32(CANVAS), x: s32(at.x), y: s32(at.y), buttons: u32(buttons) }
 }
 
 test "a blank page is all paper" {
@@ -96,7 +96,7 @@ test "inks, clearing and a stroke on the canvas" {
     coming = [
         [on_canvas(Spot { x: 10, y: 10 }, buttons: 1), on_canvas(Spot { x: 60, y: 10 }, buttons: 1), on_canvas(Spot { x: 60, y: 10 }, buttons: 0)],
         [],
-        [.Clicked(u32(3)), .CanvasPointer { id: u32(9), x: s32(1), y: s32(1), buttons: u32(1) }],
+        [.Clicked(u32(3)), .Pointer { id: u32(9), x: s32(1), y: s32(1), buttons: u32(1) }],
         [on_canvas(Spot { x: 10, y: 30 }, buttons: 1), on_canvas(Spot { x: 60, y: 30 }, buttons: 0), .Clicked(u32(99)), .Changed { id: u32(1), text: "x" }],
         [.Clicked(u32(CLEAR))],
     ]

@@ -40,7 +40,7 @@ interface windows {
     /// next field.
     text-field(string),
     /// A rectangle of pixels the app paints with `paint`. It is white
-    /// until then. The pointer over it sends `CanvasPointer` events.
+    /// until then. The pointer over it sends `Pointer` events.
     canvas(canvas-size),
   }
 
@@ -67,7 +67,7 @@ interface windows {
     /// from its top left corner (outside it while a button pressed
     /// over it is held), and which buttons are down: 1 the left, 2 the
     /// right, 4 the middle.
-    canvas-pointer(event-canvas-pointer),
+    pointer(event-pointer),
   }
 
   /// The fields of `event`'s `changed`.
@@ -76,8 +76,8 @@ interface windows {
     text: string,
   }
 
-  /// The fields of `event`'s `canvas-pointer`.
-  record event-canvas-pointer {
+  /// The fields of `event`'s `pointer`.
+  record event-pointer {
     id: u32,
     x: s32,
     y: s32,

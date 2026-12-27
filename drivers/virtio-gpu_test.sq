@@ -1,5 +1,12 @@
 // Tests of virtio-gpu.sq.
 
+// Request types, as the requests' records have them.
+const GET_DISPLAY_INFO = 0x0100
+const RESOURCE_CREATE_2D = 0x0101
+const SET_SCANOUT = 0x0103
+const RESOURCE_FLUSH = 0x0104
+const TRANSFER_TO_HOST_2D = 0x0105
+
 // A GPU with one screen, which answers each request as the driver waits for
 // it. It keeps the requests it got, and fails the one of type `fails`.
 fake Device {
@@ -33,10 +40,7 @@ fake Device {
         if kind == fails {
             answer.set_le(0, u32(0x1200))
         } else if kind == GET_DISPLAY_INFO {
-            answer.set_le(0, u32(OK_DISPLAY_INFO))
-            answer.set_le(32, u32(width))
-            answer.set_le(36, u32(height))
-            answer.set_le(40, u32(enabled))
+            DisplayInfo { kind: u32(OK_DISPLAY_INFO), x: 0, y: 0, width: u32(width), height: u32(height), enabled: u32(enabled), flags: 0 }.write_to(answer, 0)
         } else {
             answer.set_le(0, u32(OK_NODATA))
         }
@@ -89,15 +93,13 @@ fn kinds(skip: Int) -> List<Int> {
     requests[skip..requests.len()].iter().map(fn(r) { int(r.u32_le(0)) }).to_list()
 }
 
-/// The 32-bit field `n` after the header of request `r`.
-fn field(r: Bytes, n: Int) -> Int { int(r.u32_le(HEADER + 4 * n)) }
-
 test "it shows a resource the size of the first screen" {
     assert_eq(Display.size()?, Dimensions { width: u32(64), height: u32(48) })
     assert_eq(kinds(0), [GET_DISPLAY_INFO, RESOURCE_CREATE_2D, SET_SCANOUT, TRANSFER_TO_HOST_2D, RESOURCE_FLUSH])
-    assert_eq(attached, [RESOURCE])
-    let create = requests[1]
-    assert_eq([field(create, 0), field(create, 1), field(create, 2), field(create, 3)], [RESOURCE, FORMAT_R8G8B8X8, 64, 48])
+    assert_eq(attached, [int(RESOURCE)])
+    assert_eq(CreateRequest.from_bytes(requests[1], 0)?, CreateRequest { resource: RESOURCE, format: FORMAT_R8G8B8X8, width: 64, height: 48 })
+    assert_eq(requests[1].len(), CreateRequest.size())
+    assert_eq(ScanoutRequest.from_bytes(requests[2], 0)?, ScanoutRequest { x: 0, y: 0, width: 64, height: 48, scanout: 0, resource: RESOURCE })
 }
 
 test "a drawn rectangle lands in its rows and is copied and shown" {
@@ -105,12 +107,11 @@ test "a drawn rectangle lands in its rows and is copied and shown" {
     let before = requests.len()
     var pixels = bytes(2 * 3 * BPP)
     for i in 0..pixels.len() { pixels[i] = u8(i + 1) }
-    Display.draw(x: u32(5), y: u32(7), width: u32(2), height: u32(3), pixels)?
+    Display.draw(Area { x: 5, y: 7, width: 2, height: 3 }, pixels)?
     assert_eq(kinds(before), [TRANSFER_TO_HOST_2D, RESOURCE_FLUSH])
-    let transfer = requests[before]
-    // The rectangle, then its offset in the backing.
-    assert_eq([field(transfer, 0), field(transfer, 1), field(transfer, 2), field(transfer, 3)], [5, 7, 2, 3])
-    assert_eq(field(transfer, 4), (7 * 64 + 5) * BPP)
+    let offset = u64((7 * 64 + 5) * BPP)
+    assert_eq(TransferRequest.from_bytes(requests[before], 0)?, TransferRequest { x: 5, y: 7, width: 2, height: 3, offset, resource: RESOURCE, padding: 0 })
+    assert_eq(FlushRequest.from_bytes(requests[before + 1], 0)?, FlushRequest { x: 5, y: 7, width: 2, height: 3, resource: RESOURCE, padding: 0 })
     let row = 64 * BPP
     let page = screen.backing.pixels
     assert_eq(page[(7 * 64 + 5) * BPP..(7 * 64 + 7) * BPP], pixels[0..8])
@@ -122,12 +123,12 @@ test "a rectangle off the screen, empty or of the wrong size never reaches the G
     let _ = Display.size()?
     let before = requests.len()
     for (x, y, w, h) in [(60, 0, 8, 1), (0, 47, 1, 2), (0, 0, 0, 1), (0, 0, 1, 0)] {
-        match Display.draw(x: u32(x), y: u32(y), width: u32(w), height: u32(h), bytes(w * h * BPP)) {
+        match Display.draw(Area { x: u32(x), y: u32(y), width: u32(w), height: u32(h) }, bytes(w * h * BPP)) {
             Ok(_) => assert(false, "{w}x{h} at ({x}, {y})"),
             Err(e) => assert(e.contains("is not on a 64x48 screen"), e),
         }
     }
-    assert_eq(Display.draw(x: u32(0), y: u32(0), width: u32(2), height: u32(2), bytes(15)), Err("15 bytes for a 2x2 rectangle (4 bytes a pixel)"))
+    assert_eq(Display.draw(Area { x: 0, y: 0, width: 2, height: 2 }, bytes(15)), Err("15 bytes for a 2x2 rectangle (4 bytes a pixel)"))
     assert_eq(requests.len(), before)
 }
 

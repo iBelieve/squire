@@ -5,9 +5,9 @@ fn spec(id: Int, parent: Option<Int>, given: Given) -> Spec { Spec { id, parent,
 /// A tree of a column with the field 5, which shows `text` and was
 /// sent `sent`, given `given` by the app.
 fn typed(given: Str, text: Str, sent: List<Str>) -> Result<Tree, Str> {
-    let tree = lay_out([spec(0, None, .GivenColumn), spec(5, Some(0), .GivenField(given))], None)?
+    let tree = lay_out([spec(0, None, .Column), spec(5, Some(0), .Field(given))], None)?
     match tree.nodes[1].look {
-        .FieldLook(field) => {
+        .Field(field) => {
             field.text = text
             field.sent = list(sent)
         }
@@ -18,13 +18,13 @@ fn typed(given: Str, text: Str, sent: List<Str>) -> Result<Tree, Str> {
 
 fn field_text(tree: Tree) -> (Str, List<Str>) {
     match tree.nodes[1].look {
-        .FieldLook(field) => (field.text, list(field.sent)),
+        .Field(field) => (field.text, list(field.sent)),
         _ => ("not a field", []),
     }
 }
 
 fn shown(given: Str, old: Tree) -> Result<(Str, List<Str>), Str> {
-    Ok(field_text(lay_out([spec(0, None, .GivenColumn), spec(5, Some(0), .GivenField(given))], Some(old))?))
+    Ok(field_text(lay_out([spec(0, None, .Column), spec(5, Some(0), .Field(given))], Some(old))?))
 }
 
 test "what was typed stays while the app gives the field the same text, or echoes it" {
@@ -37,24 +37,24 @@ test "what was typed stays while the app gives the field the same text, or echoe
 }
 
 test "a field takes nothing from a node of another kind or id" {
-    let other = lay_out([spec(0, None, .GivenColumn), spec(5, Some(0), .GivenText("x"))], None)?
+    let other = lay_out([spec(0, None, .Column), spec(5, Some(0), .Text("x"))], None)?
     assert_eq(shown("hi", other)?, ("hi", []))
-    let elsewhere = lay_out([spec(0, None, .GivenColumn), spec(6, Some(0), .GivenField("x"))], None)?
+    let elsewhere = lay_out([spec(0, None, .Column), spec(6, Some(0), .Field("x"))], None)?
     assert_eq(shown("hi", elsewhere)?, ("hi", []))
 }
 
 test "trees that are not trees, or too big, are errors" {
-    let column = spec(0, None, .GivenColumn)
+    let column = spec(0, None, .Column)
     let cases = [
         ([], "a tree has 1 to 512 nodes, not 0"),
-        ([spec(0, Some(0), .GivenColumn)], "the first node is the root: it has no parent"),
-        ([column, spec(1, None, .GivenRow)], "node 1 has no parent, and only the root has none"),
-        ([column, spec(1, Some(1), .GivenRow)], "node 1 comes before its parent"),
-        ([column, spec(1, Some(0), .GivenText("a")), spec(2, Some(1), .GivenText("b"))], "node 2's parent is not a column or a row"),
-        ([column, spec(1, Some(0), .GivenButton("a".repeat(MAX_TEXT + 1)))], "node 1 has more than 1024 bytes of text"),
-        ([column, spec(1, Some(0), .GivenCanvas { width: 0, height: 5 })], "canvas 1 is 0x5: a canvas is 1 to 4096 pixels each way"),
-        ([column, spec(1, Some(0), .GivenCanvas { width: 5, height: MAX_SIZE + 1 })], "canvas 1 is 5x4097: a canvas is 1 to 4096 pixels each way"),
-        ([spec(0, None, .GivenRow), spec(1, Some(0), .GivenCanvas { width: 4000, height: 5 }), spec(2, Some(0), .GivenCanvas { width: 100, height: 5 })], "the tree is bigger than 4096 pixels each way"),
+        ([spec(0, Some(0), .Column)], "the first node is the root: it has no parent"),
+        ([column, spec(1, None, .Row)], "node 1 has no parent, and only the root has none"),
+        ([column, spec(1, Some(1), .Row)], "node 1 comes before its parent"),
+        ([column, spec(1, Some(0), .Text("a")), spec(2, Some(1), .Text("b"))], "node 2's parent is not a column or a row"),
+        ([column, spec(1, Some(0), .Button("a".repeat(MAX_TEXT + 1)))], "node 1 has more than 1024 bytes of text"),
+        ([column, spec(1, Some(0), .Canvas { width: 0, height: 5 })], "canvas 1 is 0x5: a canvas is 1 to 4096 pixels each way"),
+        ([column, spec(1, Some(0), .Canvas { width: 5, height: MAX_SIZE + 1 })], "canvas 1 is 5x4097: a canvas is 1 to 4096 pixels each way"),
+        ([spec(0, None, .Row), spec(1, Some(0), .Canvas { width: 4000, height: 5 }), spec(2, Some(0), .Canvas { width: 100, height: 5 })], "the tree is bigger than 4096 pixels each way"),
     ]
     for (specs, error) in cases {
         assert_eq(lay_out(specs, None).map(fn(_) { nil }), Err(error))
@@ -63,11 +63,11 @@ test "trees that are not trees, or too big, are errors" {
 
 test "a row puts its children side by side, centred, and a column one under another" {
     let tree = lay_out([
-        spec(0, None, .GivenColumn),
-        spec(1, Some(0), .GivenRow),
-        spec(2, Some(1), .GivenText("ab")),
-        spec(3, Some(1), .GivenButton("c")),
-        spec(4, Some(0), .GivenCanvas { width: 30, height: 40 }),
+        spec(0, None, .Column),
+        spec(1, Some(0), .Row),
+        spec(2, Some(1), .Text("ab")),
+        spec(3, Some(1), .Button("c")),
+        spec(4, Some(0), .Canvas { width: 30, height: 40 }),
     ], None)?
     let places = tree.nodes.iter().map(fn(n) { n.place }).to_list()
     let x = BORDER + PADDING

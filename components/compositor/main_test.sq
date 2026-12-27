@@ -15,10 +15,11 @@ fake Display {
 
     fn size() -> Result<Dimensions, Str> { Ok(Dimensions { width: u32(WIDE), height: u32(HIGH) }) }
 
-    fn draw(x: U32, y: U32, width: U32, height: U32, pixels: Bytes) -> Result<Nil, Str> {
+    fn draw(area: Area, pixels: Bytes) -> Result<Nil, Str> {
         if !display_works { return Err("it went") }
-        assert_eq(pixels.len(), int(width) * int(height) * 4)
-        drawn.push(Box { x: int(x), y: int(y), w: int(width), h: int(height) })
+        let b = Box { x: int(area.x), y: int(area.y), w: int(area.width), h: int(area.height) }
+        assert_eq(pixels.len(), b.w * b.h * 4)
+        drawn.push(b)
         Ok(nil)
     }
 }
@@ -65,19 +66,19 @@ fake Timer {
 
 /// The pointer at `spot`, as the tablet says it.
 fn pointer_at(spot: Spot) -> PointerEvent {
-    PointerEvent { x: u16(spot.x * 51), y: u16(spot.y * 85), buttons: u8(spot.buttons) }
+    PointerEvent { x: u16(spot.at.x * 51), y: u16(spot.at.y * 85), buttons: u8(spot.buttons) }
 }
 
 /// The middle of the node at `place` in the bottom window, on the screen.
 fn middle(place: Int) -> Spot {
     let win = windows[0]
     let r = win.tree.nodes[place].place
-    Spot { x: win.x + r.x + r.w / 2, y: win.y + r.y + r.h / 2, buttons: 0 }
+    Spot { at: Point { x: win.corner.x + r.x + r.w / 2, y: win.corner.y + r.y + r.h / 2 }, buttons: 0 }
 }
 
 fn pressed(s: Spot) -> Spot { Spot { buttons: 1, ..s } }
 
-fn moved_by(s: Spot, dx: Int) -> Spot { Spot { x: s.x + dx, ..s } }
+fn moved_by(s: Spot, dx: Int) -> Spot { Spot { at: Point { x: s.at.x + dx, y: s.at.y }, ..s } }
 
 fn node(id: Int, parent: Option<Int>, kind: Kind) -> Node {
     Node { id: u32(id), parent: parent.map(fn(p) { u32(p) }), kind }
@@ -118,7 +119,7 @@ test "windows open in the free quarters of the screen, then step from the top on
     for n in 0..MAX_WINDOWS {
         opened.push(Windows.open("Window {n}")?)
     }
-    let corners = windows.iter().map(fn(w) { (w.x, w.y) }).to_list()
+    let corners = windows.iter().map(fn(w) { (w.corner.x, w.corner.y) }).to_list()
     assert_eq(corners[0..4], [(24, 24), (WIDE / 2 + 24, 24), (24, HIGH / 2 + 24), (WIDE / 2 + 24, HIGH / 2 + 24)])
     assert_eq(corners[4], ((WIDE / 2 + 24 + 32) % (WIDE / 2), (HIGH / 2 + 24 + 32) % (HIGH / 2)))
     assert_eq(Windows.open("one more").map(fn(_) { nil }), Err("there are 16 windows already"))
@@ -154,7 +155,7 @@ test "the pointer over a canvas, and held after a press on it" {
         pointer_at(moved_by(canvas, dx: 400)),
         pointer_at(moved_by(canvas, dx: 500)),
     ]]
-    let at = fn(x: Int, buttons: Int) -> Event { .CanvasPointer { id: u32(3), x: s32(x), y: s32(25), buttons: u32(buttons) } }
+    let at = fn(x: Int, buttons: Int) -> Event { .Pointer { id: u32(3), x: s32(x), y: s32(25), buttons: u32(buttons) } }
     // A move with the same buttons as the two before it takes the last one's place.
     assert_eq(await window.next_events(u64(1000))?, [at(50, 0), at(50, 1), at(450, 1), at(450, 0)])
 }
@@ -168,7 +169,7 @@ test "a painted canvas must be the canvas's size" {
     // The pixels stay while the app shows a tree with the same canvas.
     window.show([node(0, None, .Column), node(3, Some(0), .Canvas(CanvasSize { width: u32(100), height: u32(50) }))])?
     match windows[0].tree.nodes[1].look {
-        .CanvasLook(canvas) => assert_eq(canvas.pixels, Some(bytes(100 * 50 * 4))),
+        .Canvas(canvas) => assert_eq(canvas.pixels, Some(bytes(100 * 50 * 4))),
         _ => assert(false, "a canvas"),
     }
 }
@@ -207,12 +208,12 @@ test "keys with no field to type into do nothing" {
 test "a window dragged by its title bar moves, and a click raises a window" {
     let first = controls()?
     let second = Windows.open("Second")?
-    let title = Spot { x: windows[0].x + 50, y: windows[0].y + 10, buttons: 0 }
+    let title = Spot { at: Point { x: windows[0].corner.x + 50, y: windows[0].corner.y + 10 }, buttons: 0 }
     moves = [[pointer_at(pressed(title)), pointer_at(pressed(moved_by(title, dx: 100))), pointer_at(moved_by(title, dx: 100))]]
     let _ = await second.next_events(u64(1000))?
     // The first window is on top now, 100 pixels to the right.
     assert_eq(windows.iter().map(fn(w) { w.title }).to_list(), ["Second", "Controls"])
-    assert_eq(windows[1].x, 124)
+    assert_eq(windows[1].corner, Point { x: 124, y: 24 })
     let _ = await first.next_events(u64(1000))?
 }
 
@@ -220,7 +221,7 @@ test "a closed window's place is drawn again, and its calls are errors" {
     let first = controls()?
     let second = Windows.open("Second")?
     let id = windows[1].id
-    dragging = Some(Drag { id, dx: 0, dy: 0 })
+    dragging = Some(Drag { id, grip: Point { x: 0, y: 0 } })
     close(id)
     assert_eq(windows.len(), 1)
     assert_eq(dragging, None)

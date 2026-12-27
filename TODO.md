@@ -206,7 +206,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 ## Graphics (`components/compositor`, `components/paint`, `drivers/virtio-gpu.sq`, `drivers/virtio-input.sq`)
 
 - Pass pixels between components without copying them. Paint's result, the compositor's bands and the GPU driver's backing are three copies of each frame.
-- Wait for the keyboard, the pointer and the timer at once. The compositor reads the devices in 50 ms slices while an app waits, and overlapping calls take turns in 5 ms steps.
+- Give the compositor a task of its own that reads the devices, once a component can start tasks at launch (PR 268). Now it reads them in 50 ms slices while an app waits in `next_events`, and other waiting calls wait for that one.
 - Tell input devices apart by their device ID (`virtio:input/tablet`), not by asking each device for its axes in the driver.
 - Keyboard layouts other than US, and keys such as arrows, Home and End in text fields.
 - More kinds of nodes: scrolling, lists, images, checkboxes, and text that wraps.

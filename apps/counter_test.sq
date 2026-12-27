@@ -46,5 +46,5 @@ test "clicks count, Reset starts again, and the name is greeted" {
 }
 
 test "a pointer in the window changes nothing" {
-    assert_eq(apply(3, "x", .CanvasPointer { id: u32(1), x: s32(0), y: s32(0), buttons: u32(0) }), (3, "x"))
+    assert_eq(apply(3, "x", .Pointer { id: u32(1), x: s32(0), y: s32(0), buttons: u32(0) }), (3, "x"))
 }

@@ -38,11 +38,21 @@ pub const MAX_SENT = 64
 pub const TEXT_SIZE = 15
 pub const TITLE_SIZE = 14
 
+// A point, in pixels from a corner.
+pub record Point { x: Int, y: Int }
+
+// Where this is from `origin`.
+pub fn Point.from(self, origin: Point) -> Point {
+    Point { x: self.x - origin.x, y: self.y - origin.y }
+}
+
 // A rectangle, in pixels.
 pub record Box { x: Int, y: Int, w: Int, h: Int }
 
-pub fn Box.contains(self, x: Int, y: Int) -> Bool {
-    x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+pub fn Box.corner(self) -> Point { Point { x: self.x, y: self.y } }
+
+pub fn Box.contains(self, p: Point) -> Bool {
+    p.x >= self.x && p.x < self.x + self.w && p.y >= self.y && p.y < self.y + self.h
 }
 
 // Where both are, if they overlap.
@@ -63,8 +73,9 @@ pub fn Box.union(self, other: Box) -> Box {
     Box { x: x, y: y, w: right - x, h: bottom - y }
 }
 
-pub fn Box.moved(self, dx: Int, dy: Int) -> Box {
-    Box { x: self.x + dx, y: self.y + dy, ..self }
+// The box, with its corner taken as `origin` was.
+pub fn Box.moved(self, origin: Point) -> Box {
+    Box { x: self.x + origin.x, y: self.y + origin.y, ..self }
 }
 
 // A text field, as the person typed it.
@@ -86,23 +97,23 @@ pub class CanvasState {
 
 // What a node is, as the compositor keeps it.
 pub enum Look {
-    ColumnLook,
-    RowLook,
-    TextLook(Str),
-    ButtonLook(Str),
-    FieldLook(Field),
-    CanvasLook(CanvasState),
+    Column,
+    Row,
+    Text(Str),
+    Button(Str),
+    Field(Field),
+    Canvas(CanvasState),
 }
 
 // A node as the app gave it: `kind` is how `Look` is, but for a text field
 // the app's text and for a canvas its size.
 pub enum Given {
-    GivenColumn,
-    GivenRow,
-    GivenText(Str),
-    GivenButton(Str),
-    GivenField(Str),
-    GivenCanvas { width: Int, height: Int },
+    Column,
+    Row,
+    Text(Str),
+    Button(Str),
+    Field(Str),
+    Canvas { width: Int, height: Int },
 }
 
 pub record Spec { id: Int, parent: Option<Int>, given: Given }
@@ -118,22 +129,22 @@ pub class Item {
 
 pub fn Item.is_canvas(self) -> Bool {
     match self.look {
-        .CanvasLook(_) => true,
+        .Canvas(_) => true,
         _ => false,
     }
 }
 
 pub fn Item.is_field(self) -> Bool {
     match self.look {
-        .FieldLook(_) => true,
+        .Field(_) => true,
         _ => false,
     }
 }
 
 pub fn Item.is_container(self) -> Bool {
     match self.look {
-        .ColumnLook => true,
-        .RowLook => true,
+        .Column => true,
+        .Row => true,
         _ => false,
     }
 }
@@ -145,12 +156,12 @@ pub fn Item.same_kind(self, other: Item) -> Bool {
 
 fn kind_number(look: Look) -> Int {
     match look {
-        .ColumnLook => 0,
-        .RowLook => 1,
-        .TextLook(_) => 2,
-        .ButtonLook(_) => 3,
-        .FieldLook(_) => 4,
-        .CanvasLook(_) => 5,
+        .Column => 0,
+        .Row => 1,
+        .Text(_) => 2,
+        .Button(_) => 3,
+        .Field(_) => 4,
+        .Canvas(_) => 5,
     }
 }
 
@@ -164,12 +175,12 @@ pub class Tree {
     content: Box,
 }
 
-// The node at (`x`, `y`) in the window that is not a column or a row, by
-// place, if any.
-pub fn Tree.node_at(self, x: Int, y: Int) -> Option<Int> {
+// The node at `p` in the window that is not a column or a row, by place,
+// if any.
+pub fn Tree.node_at(self, p: Point) -> Option<Int> {
     for i in 0..self.nodes.len() {
         let item = self.nodes[i]
-        if !item.is_container() && item.place.contains(x, y) {
+        if !item.is_container() && item.place.contains(p) {
             return Some(i)
         }
     }
@@ -285,29 +296,29 @@ pub fn lay_out(specs: List<Spec>, old: Option<Tree>) -> Result<Tree, Str> {
 fn make(spec: Spec, old: Option<Tree>) -> Result<Item, Str> {
     let id = spec.id
     match spec.given {
-        .GivenColumn => Ok(item(id, .ColumnLook, width: 0, height: 0)),
-        .GivenRow => Ok(item(id, .RowLook, width: 0, height: 0)),
-        .GivenText(text) => {
+        .Column => Ok(item(id, .Column, width: 0, height: 0)),
+        .Row => Ok(item(id, .Row, width: 0, height: 0)),
+        .Text(text) => {
             check_text(id, text)?
             let size = measure(text, false)?
-            Ok(item(id, .TextLook(text), width: int(size.width), height: int(size.height)))
+            Ok(item(id, .Text(text), width: int(size.width), height: int(size.height)))
         }
-        .GivenButton(label) => {
+        .Button(label) => {
             check_text(id, label)?
             let size = measure(label, false)?
-            Ok(item(id, .ButtonLook(label), width: int(size.width) + 2 * BUTTON_MARGIN_X, height: int(size.height) + 2 * BUTTON_MARGIN_Y))
+            Ok(item(id, .Button(label), width: int(size.width) + 2 * BUTTON_MARGIN_X, height: int(size.height) + 2 * BUTTON_MARGIN_Y))
         }
-        .GivenField(given) => {
+        .Field(given) => {
             check_text(id, given)?
             let line = measure("", false)?
             let field = field_like(id, given, old)
-            Ok(item(id, .FieldLook(field), width: FIELD_WIDTH, height: int(line.height) + 2 * FIELD_MARGIN_Y))
+            Ok(item(id, .Field(field), width: FIELD_WIDTH, height: int(line.height) + 2 * FIELD_MARGIN_Y))
         }
-        .GivenCanvas { width, height } => {
+        .Canvas { width, height } => {
             if width < 1 || height < 1 || width > MAX_SIZE || height > MAX_SIZE {
                 return Err("canvas {id} is {width}x{height}: a canvas is 1 to {MAX_SIZE} pixels each way")
             }
-            Ok(item(id, .CanvasLook(CanvasState { pixels: canvas_like(id, width, height, old) }), width, height))
+            Ok(item(id, .Canvas(CanvasState { pixels: canvas_like(id, width, height, old) }), width, height))
         }
     }
 }
@@ -331,7 +342,7 @@ fn field_like(id: Int, given: Str, old: Option<Tree>) -> Field {
     let was = match old {
         Some(tree) => match tree.place_of(id) {
             Some(place) => match tree.nodes[place].look {
-                .FieldLook(field) => field,
+                .Field(field) => field,
                 _ => { return fresh }
             },
             None => { return fresh }
@@ -358,7 +369,7 @@ fn canvas_like(id: Int, width: Int, height: Int, old: Option<Tree>) -> Option<By
             Some(place) => {
                 let item = tree.nodes[place]
                 match item.look {
-                    .CanvasLook(canvas) => if item.place.w == width && item.place.h == height { canvas.pixels } else { None },
+                    .Canvas(canvas) => if item.place.w == width && item.place.h == height { canvas.pixels } else { None },
                     _ => None,
                 }
             }

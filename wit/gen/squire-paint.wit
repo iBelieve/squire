@@ -40,7 +40,7 @@ interface paint {
     /// A rectangle in one colour, its corners rounded by `radius`.
     fill(shape-fill),
     /// A line of text, the top left corner of its line at (`x`, `y`).
-    text-run(shape-text-run),
+    text(shape-text),
     /// Pixels: `place.width` by `place.height`, rows from the top, 4
     /// bytes a pixel, red, green, blue and one that is ignored.
     image(shape-image),
@@ -57,8 +57,8 @@ interface paint {
     colour: colour,
   }
 
-  /// The fields of `shape`'s `text-run`.
-  record shape-text-run {
+  /// The fields of `shape`'s `text`.
+  record shape-text {
     text: string,
     x: s32,
     y: s32,

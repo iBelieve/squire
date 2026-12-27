@@ -15,13 +15,20 @@ interface display {
     height: u32,
   }
 
+  /// A rectangle of the screen: its top left corner, and its size.
+  record area {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+  }
+
   /// The screen's size. The screen is black until something is drawn.
   size: func() -> result<dimensions, string>;
 
-  /// Show `pixels` in the rectangle `width` by `height` whose top left
-  /// corner is at (`x`, `y`): rows from the top, each from the left, 4
+  /// Show `pixels` in `area`: rows from the top, each from the left, 4
   /// bytes a pixel: red, green, blue, and one that is ignored. An error
-  /// if the rectangle is empty, goes off the screen, or `pixels` is not
-  /// `width` * `height` * 4 bytes.
-  draw: func(x: u32, y: u32, width: u32, height: u32, pixels: list<u8>) -> result<_, string>;
+  /// if the area is empty, goes off the screen, or `pixels` is not its
+  /// width * height * 4 bytes.
+  draw: func(area: area, pixels: list<u8>) -> result<_, string>;
 }

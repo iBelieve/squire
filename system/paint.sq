@@ -23,7 +23,7 @@ interface Paint {
         /// A rectangle in one colour, its corners rounded by `radius`.
         Fill { place: Rect, radius: U32, colour: Colour },
         /// A line of text, the top left corner of its line at (`x`, `y`).
-        TextRun { text: Str, x: S32, y: S32, font: Font, colour: Colour },
+        Text { text: Str, x: S32, y: S32, font: Font, colour: Colour },
         /// Pixels: `place.width` by `place.height`, rows from the top, 4
         /// bytes a pixel, red, green, blue and one that is ignored.
         Image { place: Rect, pixels: Bytes },
