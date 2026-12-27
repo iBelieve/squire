@@ -160,20 +160,6 @@ impl Width {
         matches!(self, Width::S8 | Width::S16 | Width::S32 | Width::S64)
     }
 
-    /// The same size, signed the other way: `S16` for `U16`.
-    pub fn flip(self) -> Width {
-        match self {
-            Width::U8 => Width::S8,
-            Width::U16 => Width::S16,
-            Width::U32 => Width::S32,
-            Width::U64 => Width::S64,
-            Width::S8 => Width::U8,
-            Width::S16 => Width::U16,
-            Width::S32 => Width::U32,
-            Width::S64 => Width::U64,
-        }
-    }
-
     pub fn min(self) -> i128 {
         if self.signed() {
             -(1 << (self.bits() - 1))
@@ -272,23 +258,6 @@ impl Ty {
         Ty::Fn(params.into(), Rc::new(ret), eff)
     }
 
-    /// The type without what it says is lent.
-    pub fn given(&self) -> Ty {
-        match self {
-            Ty::Lent(ty) => ty.given(),
-            Ty::List(item) => Ty::list(item.given()),
-            Ty::Iter(item, eff) => Ty::iter_eff(item.given(), eff.clone()),
-            Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(Ty::given).collect()),
-            Ty::Fn(params, ret, eff) => Ty::Fn(
-                params.iter().map(Ty::given).collect(),
-                Rc::new(ret.given()),
-                eff.clone(),
-            ),
-            Ty::Named(name, args) => Ty::Named(name.clone(), args.iter().map(Ty::given).collect()),
-            ty => ty.clone(),
-        }
-    }
-
     /// The type with every function's effect taken out (as never), and
     /// whatever says that it is lent: what it is as data, since a function
     /// value is the same whether it suspends or not, and a value whether it
@@ -323,17 +292,6 @@ impl Ty {
 
     pub fn result(ok: Ty, err: Ty) -> Ty {
         Ty::named("Result", vec![ok, err])
-    }
-
-    /// Whether it is not the same in each copy of a generic function.
-    pub fn is_generic(&self) -> bool {
-        match self {
-            Ty::Param(_) | Ty::Var(_) => true,
-            Ty::List(item) | Ty::Iter(item, _) | Ty::Lent(item) => item.is_generic(),
-            Ty::Tuple(parts) | Ty::Named(_, parts) => parts.iter().any(Ty::is_generic),
-            Ty::Fn(params, ret, _) => ret.is_generic() || params.iter().any(Ty::is_generic),
-            _ => false,
-        }
     }
 
     /// Which of the cases of an Option or a Result, as the prelude orders
@@ -555,7 +513,6 @@ mod tests {
         assert!(Width::U16.fits(65535) && !Width::U16.fits(65536) && !Width::U16.fits(-1));
         for w in Width::ALL {
             assert_eq!(Width::named(w.name()), Some(w));
-            assert_eq!(w.flip().flip(), w);
             assert_eq!(w.value(w.min() as u64 & w.mask()), w.min());
             assert_eq!(w.value(w.max() as u64), w.max());
         }
