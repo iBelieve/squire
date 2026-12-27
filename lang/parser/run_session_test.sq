@@ -83,9 +83,9 @@ test "a Map that changes as its steps run out holds together" {
     }
 }
 
-/// What the prompt shows for each input, one after another.
-fn shown_at_prompt(inputs: List<Str>) -> List<List<Str>> {
-    let session = session([BASICS]).fork()
+/// What the prompt shows for each input, one after another, if the prelude has `more` in it too.
+fn shown_at_prompt(inputs: List<Str>, more: List<Str> = []) -> List<List<Str>> {
+    let session = session([BASICS] + more).fork()
     inputs.iter().map(fn(input) {
         match session.code(input, line: u32(1), waits: None) { Ok(_) => session.run(is_long: false).0, Err(refused) => [refused.problems[0].message] }
     }).to_list()
@@ -119,4 +119,16 @@ test "an enum defined again is the one that functions know" {
     ])
     assert_eq(shown[2], ["true : Bool"])
     assert_eq((shown[5], shown[7]), (["(0, 1) : (Int, Int)"], ["(1, 0) : (Int, Int)"]))
+}
+
+test "generic functions hold resources that a later input gives them" {
+    let boxes = "resource Box<T> {{ v: T }}\nfn Box<T>.drop(self) -> Nil {{ print(\"box\") }}\nfn seen<T>(_x: T) -> Int {{ 1 }}\nfn Box<T>.inside(self) -> lent T {{ self.v }}"
+    let inputs = [
+        "{{ let b = Box {{ v: 3 }}; seen(b.inside()) }}",
+        "resource File {{ n: Int }}\nfn File.drop(self) {{ print(\"drop {{self.n}}\") }}",
+        "{{ let b = Box {{ v: File {{ n: 2 }} }}; seen(b.inside()) }}",
+    ]
+    let shown = Some(["box", "drop 2", "1 : Int"])
+    assert_eq(shown_at_prompt([boxes] + inputs).last(), shown)
+    assert_eq(shown_at_prompt(inputs, more: [boxes]).last(), shown)
 }

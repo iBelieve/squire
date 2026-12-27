@@ -1,8 +1,9 @@
 // Generic functions, and which of their type parameters can stand for a resource.
 //
 // Nothing in a function's signature says so, as nothing says whether it suspends: its code does. A type parameter can if the
-// code is right with that type a resource: it moves each value once, say. So each function is checked again for each of its type
-// parameters.
+// code is right with that type a resource: it moves each value once, say. So a function is checked again for a type parameter once
+// something gives it a resource there. At a prompt each is checked at once: its code is made ready to run before a later input gives
+// it one.
 use @/checker/{Checker, User}
 use @/exprs/holds_iter
 use @/known/{Ask, TypeParam}
@@ -35,6 +36,24 @@ pub record Instance {
 
 /// Only so many type parameters of a function can stand for resources.
 let MAX_RESOURCE_PARAMS = 64
+
+/// What a type parameter asks of others to stand for a resource, or why it cannot.
+enum Answer {
+    Asks(List<Ask>),
+    Cannot(Str),
+}
+
+/// A generic function, and what is known so far of which of its type parameters can stand for a resource.
+pub class Generic {
+    def: Function,
+    ty: Ty,
+    /// What checks it again: it knows what was known where the function is defined.
+    trial: Checker,
+    /// For each type parameter, once something needs it.
+    var moves: List<Option<Answer>>,
+    /// The same if it is only lent that resource: for a function that takes or makes an Iter.
+    var lends: List<Option<Answer>>,
+}
 
 /// Note that the generic function `name` is used, as `how`, with the type arguments `args`.
 pub fn Checker.note_instances(self, name: Str, args: List<Ty>, how: Use) {
@@ -106,17 +125,24 @@ fn not_called(f: Str, how: Use) -> Str {
     }
 }
 
-/// Work out which type parameters of the generic functions of `program` can stand for a resource, and fail if one that cannot was
-/// given one.
+/// Keep what it takes to find out which type parameters of the generic functions of `program` can stand for a resource, and fail if
+/// one that cannot was given one.
 pub fn Checker.check_given(self, program: List<Stmt>) -> Result<Nil, Str> {
     let trial = self.trial()
+    // The prelude is a whole too: `try_all` checks the rest of it for a prompt.
+    let is_whole = self.in_prelude || self.comptime.in_files
     for stmt in program {
         let .Fn(def) = stmt.kind else { continue }
         let Some(global) = self.known.globals.get(def.title()) else { continue }
-        let ty = global.scheme.ty
-        let params = 0..global.scheme.params.len()
-        global.moves = params.iter().map(fn(param) { trial.moves(def, ty, param, is_lent: false) }).to_list()
-        global.lends = if ty.uses_iter() { params.iter().map(fn(param) { trial.moves(def, ty, param, is_lent: true) }).to_list() } else { [] }
+        let count = global.scheme.params.len()
+        if count == 0 {
+            continue
+        }
+        let generic = Generic { def, ty: global.scheme.ty, trial, moves: [None].repeat(count), lends: [None].repeat(count) }
+        global.generic = Some(generic)
+        if !is_whole {
+            generic.try_all()
+        }
     }
     for one in self.given {
         let refused = if one.how == .Call { self.refusal(one.of) } else { Some(not_called(one.of.function, one.how)) }
@@ -150,7 +176,7 @@ fn Checker.trial(self) -> Checker {
 
 /// What the type parameter `param` of the generic function `def`, of type `ty`, asks of others to stand for a resource, or why it cannot:
 /// its code is checked again with that a resource, which it is only lent if `is_lent`.
-fn Checker.moves(self, def: Function, ty: Ty, param: Int, is_lent: Bool) -> Result<List<Ask>, Str> {
+fn Checker.moves(self, def: Function, ty: Ty, param: Int, is_lent: Bool) -> Answer {
     self.forget_input()
     self.resource_param = Some(param)
     self.is_param_lent = is_lent
@@ -158,18 +184,53 @@ fn Checker.moves(self, def: Function, ty: Ty, param: Int, is_lent: Bool) -> Resu
     let taken = self.takes_resource(def, ty)
     self.restore_loan_notes()
     if let Err(why) = taken {
-        return Err(self.why_at(self.at, why))
+        return .Cannot(self.why_at(self.at, why))
     }
     var asks: List<Ask> = []
     for one in replace(self.given, []) {
         let f = one.of.function
         let why = self.why_at(one.at, "it passes one to {f}, which cannot{if one.how == .Call { "" } else { ": {not_called(f, one.how)}" }}")
         if one.how != .Call {
-            return Err(why)
+            return .Cannot(why)
         }
         asks.push(Ask { given: one.of, why })
     }
-    Ok(list(asks))
+    .Asks(list(asks))
+}
+
+/// What `param` needs to stand for a resource, or for one that it is only lent, or why it cannot. It is worked out once. None if
+/// there is no such parameter, or it is of a function that no Iter can lend a resource.
+fn Generic.answer(self, param: Int, is_lent: Bool) -> Option<Answer> {
+    if param >= self.moves.len() || (is_lent && !self.ty.uses_iter()) {
+        return None
+    }
+    if self.moves[param] is None {
+        self.moves[param] = Some(self.trial.moves(self.def, self.ty, param, is_lent: false))
+    }
+    if !is_lent {
+        return self.moves[param]
+    }
+    // After the other: that also notes in the code what is lent, which this one takes back.
+    if self.lends[param] is None {
+        self.lends[param] = Some(self.trial.moves(self.def, self.ty, param, is_lent: true))
+    }
+    self.lends[param]
+}
+
+fn Generic.try_all(self) {
+    for param in 0..self.moves.len() {
+        let _ = self.answer(param, is_lent: false)
+        let _ = self.answer(param, is_lent: true)
+    }
+}
+
+/// Find it out for all generic functions so far, before their code is made ready to run for inputs that can give them a resource later.
+pub fn Checker.try_all(self) {
+    for global in self.known.globals.values() {
+        if let Some(generic) = global.generic {
+            generic.try_all()
+        }
+    }
 }
 
 fn Checker.takes_resource(self, def: Function, ty: Ty) -> Result<Nil, Str> {
@@ -204,8 +265,9 @@ pub fn Checker.refusal_from(self, given: TypeParam, seen: Seen) -> Option<Str> {
     }
     // A resource's drop that is not defined takes anything.
     let global = self.known.globals.get(given.function)?
-    match (if given.is_lent { global.lends } else { global.moves }).get(given.param) {
-        Some(Ok(asks)) => {
+    let answer = match global.generic { Some(generic) => generic.answer(given.param, given.is_lent), None => None }
+    match answer {
+        Some(.Asks(asks)) => {
             for ask in asks {
                 if self.refusal_from(ask.given, seen) is Some(_) {
                     return Some(ask.why)
@@ -213,7 +275,7 @@ pub fn Checker.refusal_from(self, given: TypeParam, seen: Seen) -> Option<Str> {
             }
             None
         }
-        Some(Err(why)) => Some(why),
+        Some(.Cannot(why)) => Some(why),
         // Not checked: an impl's.
         None => Some(not_called(given.function, .Trait)),
     }
