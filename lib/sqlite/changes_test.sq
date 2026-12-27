@@ -2,7 +2,7 @@
 // the same answers, and an error where this does: the tests in crates/store
 // ask it.
 use @/database/Database
-use @/file/Memory
+use @/file_test/Memory
 use @/sql/{Sql, sql}
 use @/lib_test/outcome
 
