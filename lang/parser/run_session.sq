@@ -378,6 +378,9 @@ pub fn Runner.build(self, files: List<Embedded>, worked: List<Worked>) -> Result
         // What the copy reads of a comptime parameter is its value, in its code.
         match machine.call_global(call.name, [Value.Nil].repeat(call.params)) {
             Ok(value) => self.worked.push((call.name, value)),
+            // Work that takes too long to do as the program is built is left for it to do as it
+            // runs, as it was asked for no more than a call.
+            Err(_) if machine.steps > machine.max_steps => {}
             Err(failed) => return Err(.Wrong(Problem { at: call.at, message: worked_error(copy: call.name, why: self.built(failed)), is_syntax: false })),
         }
     }
@@ -386,13 +389,21 @@ pub fn Runner.build(self, files: List<Embedded>, worked: List<Worked>) -> Result
 
 fn worked_error(copy: Str, why: Str) -> Str {
     let of = match copy_of(copy) { Some((function, _)) => own_name(function), None => copy }
-    "this call of {of} is worked out as the program is built, as all it is given is known then, and it fails: {why.strip_prefix("assert: ").unwrap_or(why)}"
+    "this call of {of} is worked out as the program is built, as all it is given is known then, and it fails: {own_failure(why)}"
+}
+
+/// `why`, without the "assert: " or "panic: " that it may start with: it is the code's own.
+fn own_failure(why: Str) -> Str {
+    for word in ["assert: ", "panic: "] {
+        if let Some(rest) = why.strip_prefix(word) { return rest }
+    }
+    why
 }
 
 fn const_error(name: Option<Str>, why: Str) -> Str {
     match name {
         Some(of) => "const {own_name(of)} cannot be worked out as the program is built: {why}",
-        None => "comptime assert failed: {why.strip_prefix("assert: ").unwrap_or(why)}",
+        None => "comptime assert failed: {own_failure(why)}",
     }
 }
 

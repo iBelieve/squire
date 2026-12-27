@@ -196,12 +196,16 @@ pub fn Checker.copy_for(self, call: ComptimeCall) -> Result<(Str, Option<Copy>),
     }
     // Copies for new types end, as types are only so deep; copies for new values need not.
     let counted = "{call.of} for {comptime.iter().map(fn(ty) { ty.shown() }).to_list().join(", ")}"
-    if self.comptime.counts.get(call.of).unwrap_or(0) >= MOST_ALL_COPIES {
-        return Err("{call.of} would have more than {MOST_ALL_COPIES} copies, one for each set of comptime types and values it is called with: does it call itself with a new type each time? Every branch of a copy is checked")
-    }
     // Each value of a function whose parameters are all comptime is worked out as the
     // program is built, and a program can have many: as many SQL statements as it runs.
-    let most = if def.params.iter().all(fn(p) { p.comptime }) { MOST_ALL_COPIES } else { MOST_COPIES }
+    let is_worked_out = def.params.iter().all(fn(p) { p.comptime })
+    if is_worked_out && self.comptime.counts.get(call.of).unwrap_or(0) >= MOST_WORKED_OUT {
+        return Err("{call.of} is called with more than {MOST_WORKED_OUT} values, and each has a copy, worked out as the program is built: does it call itself with a new value each time? Values known only as the program runs can go to a function whose parameters are not comptime")
+    }
+    if !is_worked_out && self.comptime.counts.get(call.of).unwrap_or(0) >= MOST_ALL_COPIES {
+        return Err("{call.of} would have more than {MOST_ALL_COPIES} copies, one for each set of comptime types and values it is called with: does it call itself with a new type each time? Every branch of a copy is checked")
+    }
+    let most = if is_worked_out { MOST_WORKED_OUT } else { MOST_COPIES }
     if self.comptime.counts.get(counted).unwrap_or(0) >= most {
         return Err("{call.of} has a copy for each set of comptime values it is called with, and it would have more than {most}: does it call itself with a new value each time? Every branch of a copy is checked, so use a comptime for instead")
     }
@@ -942,6 +946,10 @@ let MOST_COPIES = 64
 
 /// The most copies of one function, for all its types.
 let MOST_ALL_COPIES = 512
+
+/// The most copies of a function whose parameters are all comptime, as many as the SQL
+/// statements of a program, say. Each is only a value in the compiled code.
+let MOST_WORKED_OUT = 4096
 
 /// `comptime for name in start..end { body }`: the body once for each number, in a block of
 /// its own.

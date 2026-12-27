@@ -289,6 +289,7 @@ fn Size.call(self, expr: Expr, callee: Expr, args: List<Arg>) -> Bool {
         // Its message is code for when it fails: next to nothing where the function is called,
         // but it has to go somewhere.
         .Var(name) | .Argument(name) if name.means == "assert" && args.len() > 1 && (args[1].value.runs() is .Interp(_)) => self.add(CALL) && self.expr(args[0].value) && self.message(args[1].value.runs()),
+        .Var(name) | .Argument(name) if name.means == "panic" && args.len() == 1 && (args[0].value.runs() is .Interp(_)) => self.add(CALL) && self.message(args[0].value.runs()),
         _ => self.add(CALL) && self.expr(callee) && self.all(expr.all_args(args)),
     }
 }
@@ -341,8 +342,10 @@ fn only_fails(body: List<Stmt>) -> Bool {
 
 fn Expr.is_assert(self) -> Bool { match self.runs() { .Var(name) | .Argument(name) => name.means == "assert", _ => false } }
 
+fn Expr.is_panic(self) -> Bool { match self.runs() { .Var(name) | .Argument(name) => name.means == "panic", _ => false } }
+
 /// Looks for the uses of the parameter `name` in code that changes nothing and calls nothing,
-/// but for an `assert`.
+/// but for an `assert` or a `panic`.
 class Quiet { name: Str, var uses: Int }
 
 fn Quiet.block(self, body: List<Stmt>) -> Bool {
@@ -361,7 +364,7 @@ fn Quiet.expr(self, expr: Expr) -> Bool {
         .Field { base: inner, .. } | .Not(inner) | .Negative(inner) => self.expr(inner),
         .Binary { op, left, right } => !(op is .To) && self.expr(left) && self.expr(right),
         .Interp(pieces) => pieces.iter().all(fn(piece) { match piece { .Text(_) => true, .Code(code) => self.expr(code) } }),
-        .Call { callee, args } => (callee.runs() is .Case(_) || callee.is_assert()) && expr.all_args(args).iter().all(fn(arg) { self.expr(arg) }),
+        .Call { callee, args } => (callee.runs() is .Case(_) || callee.is_assert() || callee.is_panic()) && expr.all_args(args).iter().all(fn(arg) { self.expr(arg) }),
         .Block(body) => self.block(body),
         .If { cond, then, otherwise } => self.expr(cond) && self.block(then) && match otherwise { Some(other) => self.expr(other), None => true },
         .Match { subject, arms, .. } => self.expr(subject) && arms.iter().all(fn(arm) { match arm.guard { Some(guard) => self.expr(guard), None => true } && self.expr(arm.body) }),

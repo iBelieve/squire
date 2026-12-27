@@ -27,7 +27,8 @@ pub enum Read {
 }
 
 /// The statement in `text`, which must be one that this library reads: else the build
-/// stops. Use `Sql.read` for text that comes from outside the program.
+/// stops. Use `Sql.read` for text that comes from outside the program. A program can have
+/// up to 4096 different statements read this way.
 pub fn sql(comptime text: Str) -> Sql {
     Sql.read(text).expect("cannot read {text}")
 }

@@ -4115,7 +4115,7 @@ impl Walk<'_, '_> {
                 self.or_fails(s, Some(so));
                 return Ok(Val::Nil);
             }
-            "todo" => {
+            "todo" | "panic" => {
                 self.may_fail();
                 s.dead = true;
                 return Ok(Val::Nil);
