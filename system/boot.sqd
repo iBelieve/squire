@@ -215,12 +215,12 @@ instance "virtio-input" {
 
 instance compositor {
     component: "services/graphics/compositor.wasm"
-    restart: true
     link console { from: .Kernel }
     link display { from: .Instance("virtio-gpu") }
     link keyboard { from: .Instance("virtio-input") }
     link pointer { from: .Instance("virtio-input") }
     link timer { from: .Kernel }
+    run { background: true }
 }
 
 instance sketch {

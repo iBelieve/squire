@@ -12,14 +12,14 @@
 // text typed into its fields, the pointer over its canvases. Text fields
 // are edited here (keys.sq), not in the app.
 //
-// It has no loop of its own: everything happens in calls from apps. While
-// an app waits in `next_events`, the compositor reads the devices for every
-// window, for a short slice at most. Calls overlap while they wait, but
-// only one reads the devices at a time: the others wait until it is done
-// or has found something for their windows.
+// Its `run`, which init starts in the background, reads the keyboard and
+// the pointer, each in a task of its own, and acts on what comes: it moves
+// the pointer, raises and drags windows, edits text fields and queues
+// events for the apps, then shows what changed. An app's `next_events`
+// only waits for its window's events.
 use @/layout/{Box, Point, Tree, Spec, Given, Field, lay_out, TITLE_HEIGHT, MAX_TEXT, MAX_SENT}
 use @/keys/{Keys, Action}
-use @/screen/{Screen, Drawn, Size, Spot, screen_size, keys, spots, window_shapes, SLICE_NS}
+use @/screen/{Screen, Drawn, Spot, screen_size, keys, spots, window_shapes}
 use squire:clock/Timer
 
 // The most windows on the screen at once.
@@ -67,8 +67,13 @@ var next_id = 1
 var buttons = 0
 var dragging: Option<Drag> = None
 let keyboard = Keys.new()
-// Whether a call is reading the devices.
-var pumping = false
+// How long a read of a device waits before it reads again.
+const READ_NS = u64(50_000_000)
+// How long to wait before reading a device that failed again: its driver
+// restarts.
+const RETRY_NS = u64(1_000_000_000)
+// Why the last read of a device failed, until one works again.
+var failure: Option<Str> = None
 
 print("showing windows on a {size.width}x{size.height} screen")
 screen.flush([])?
@@ -90,20 +95,13 @@ provide squire:ui/Windows {
     }
 
     fn Window.next_events(self, timeout_ns: U64) -> Result<List<Event>, Str> {
-        if waits_for_events(self.id) {
-            let wait = min(timeout_ns, SLICE_NS)
-            if pumping {
-                within int(wait) { await until !pumping || !waits_for_events(self.id) } else {}
-            } else {
-                pumping = true
-                let pumped = await pump(wait)
-                pumping = false
-                pumped?
-            }
-        }
-        flush()?
-        // Pumping may have moved it.
+        let _ = index(self.id)?
+        within int(timeout_ns) { await until !waits_for_events(self.id) || failure is Some(_) }
+        // The window may have moved in the list, or closed.
         let win = windows[index(self.id)?]
+        if let Some(why) = failure and win.events.len() == 0 {
+            return Err(why)
+        }
         Ok(replace(win.events, []))
     }
 
@@ -326,16 +324,44 @@ fn same_pointer(a: Event, b: Event) -> Bool {
     }
 }
 
-// Read the pointer for up to `timeout_ns`, then the keyboard, and act on
-// what came.
-fn pump(timeout_ns: U64) -> Result<Nil, Str> {
-    for spot in await spots(timeout_ns, Size { width: size.width, height: size.height })? {
-        pointer(spot)?
-    }
-    for key in await keys()? {
-        key_event(code: key.code, value: key.value)?
-    }
+// Read the keyboard and the pointer, and act on what comes, for as long as
+// the compositor runs.
+fn run(_args: List<Str>) -> Result<Nil, Str> {
+    let _ = await at_once([fn() { await read_pointer() }, fn() { await read_keys() }])
     Ok(nil)
+}
+
+fn read_pointer() -> Result<Nil, Str> {
+    while true {
+        match await spots(READ_NS, size) {
+            Ok(spots) => {
+                failure = None
+                for spot in spots { pointer(spot)? }
+                flush()?
+            }
+            Err(why) => await failed(why),
+        }
+    }
+}
+
+fn read_keys() -> Result<Nil, Str> {
+    while true {
+        match await keys(READ_NS) {
+            Ok(keys) => {
+                failure = None
+                for key in keys { key_event(code: key.code, value: key.value)? }
+                flush()?
+            }
+            Err(why) => await failed(why),
+        }
+    }
+}
+
+// A device failed: say so to the apps waiting, and to the console once.
+fn failed(why: Str) {
+    if failure != Some(why) { print(why) }
+    failure = Some(why)
+    await Timer.wait_for(RETRY_NS)
 }
 
 fn pointer(spot: Spot) -> Result<Nil, Str> {

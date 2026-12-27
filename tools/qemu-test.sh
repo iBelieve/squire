@@ -775,10 +775,10 @@ expected_boot=(
     "[compositor] showing windows on a 1280x800 screen"
     "[init] started compositor (restarts if it traps): console <- kernel, display <- virtio-gpu, keyboard <- virtio-input, pointer <- virtio-input, timer <- kernel"
     "wasm: sketch ("
-    "[init] started sketch: console <- kernel, windows <- compositor"
+    "[init] started sketch (restarts if it traps): console <- kernel, windows <- compositor"
     "[init] spawned sketch"
     "wasm: counter ("
-    "[init] started counter: console <- kernel, windows <- compositor"
+    "[init] started counter (restarts if it traps): console <- kernel, windows <- compositor"
     "[init] spawned counter"
 )
 
@@ -964,7 +964,7 @@ expected_tests=(
     "[rogue-gpu] attaching the kernel's code to a resource, by address"
     "wasm: reset virtio-gpu-2 as its driver went (requests in flight: 0)"
     "wasm: rogue-gpu trapped: rogue-gpu submitted a bad chain: request 0x0106 on queue 0 is not one a GPU's driver may make"
-    "wasm: restarted rogue-gpu (1 of at most 5 restarts a minute)"
+    "wasm: restarted rogue-gpu"
     # The network, end to end, on the second card: a page over TLS from
     # the test's HTTPS server, found through its DNS server.
     "[init] following system/tests/net.sqd"

@@ -2,6 +2,7 @@
 use squire:gfx/Display
 use squire:input/{Keyboard, Pointer}
 use squire:paint/Paint
+use @/screen/Size
 
 // A screen whose sides are a whole number of the pointer's steps, so each
 // pixel has a pointer position: 65535 = 51 × 1285 = 85 × 771.
@@ -45,6 +46,7 @@ fake Keyboard {
     var keys_coming: List<List<KeyEvent>> = []
 
     fn read(_timeout_ns: U64) -> Result<List<KeyEvent>, Str> {
+        await yield_now()
         if keys_coming.len() == 0 { Ok([]) } else { Ok(keys_coming.pop_first()) }
     }
 }
@@ -60,8 +62,12 @@ fake Pointer {
     }
 }
 
+// Time goes by in turns of the other tasks: long enough for the devices
+// to be read a few times.
 fake Timer {
-    fn wait_for(_ns: U64) { await yield_now() }
+    fn wait_for(_ns: U64) {
+        for _ in 0..50 { await yield_now() }
+    }
 }
 
 /// The pointer at `spot`, as the tablet says it.
@@ -127,16 +133,17 @@ test "windows open in the free quarters of the screen, then step from the top on
 }
 
 test "a click on a button is an event for its app" {
+    let _reading = start run([])
     let window = controls()?
     let go = middle(2)
     moves = [[pointer_at(go), pointer_at(pressed(go))], [pointer_at(go)]]
-    assert_eq(await window.next_events(u64(1000))?, [])
-    assert_eq(windows[0].pressed, Some(2))
+    // It waits for the button to go up.
     assert_eq(await window.next_events(u64(1000))?, [.Clicked(u32(7))])
     assert_eq(windows[0].pressed, None)
 }
 
 test "a press that leaves the button before it goes up is no click" {
+    let _reading = start run([])
     let window = controls()?
     let go = middle(2)
     moves = [[pointer_at(pressed(go)), pointer_at(pressed(moved_by(go, dx: 200))), pointer_at(moved_by(go, dx: 200))]]
@@ -144,6 +151,7 @@ test "a press that leaves the button before it goes up is no click" {
 }
 
 test "the pointer over a canvas, and held after a press on it" {
+    let _reading = start run([])
     let window = controls()?
     let canvas = middle(5)
     moves = [[
@@ -175,6 +183,7 @@ test "a painted canvas must be the canvas's size" {
 }
 
 test "typing goes into the field clicked, and tab goes to the next" {
+    let _reading = start run([])
     let window = controls()?
     let field = middle(4)
     moves = [[pointer_at(pressed(field)), pointer_at(field)]]
@@ -194,6 +203,7 @@ test "typing goes into the field clicked, and tab goes to the next" {
 }
 
 test "keys with no field to type into do nothing" {
+    let _reading = start run([])
     keys_coming = [tap(30)]
     let window = Windows.open("Empty")?
     let _ = await window.next_events(u64(1000))?
@@ -206,6 +216,7 @@ test "keys with no field to type into do nothing" {
 }
 
 test "a window dragged by its title bar moves, and a click raises a window" {
+    let _reading = start run([])
     let first = controls()?
     let second = Windows.open("Second")?
     let title = Spot { at: Point { x: windows[0].corner.x + 50, y: windows[0].corner.y + 10 }, buttons: 0 }
@@ -218,6 +229,7 @@ test "a window dragged by its title bar moves, and a click raises a window" {
 }
 
 test "a closed window's place is drawn again, and its calls are errors" {
+    let _reading = start run([])
     let first = controls()?
     let second = Windows.open("Second")?
     let id = windows[1].id
@@ -238,6 +250,7 @@ test "a tree the layout refuses is an error, and the window keeps its tree" {
 }
 
 test "a device that fails is an error for the call that read it" {
+    let _reading = start run([])
     let window = controls()?
     pointer_works = false
     assert_eq(await window.next_events(u64(1000)), Err("the pointer: it went"))
@@ -249,12 +262,13 @@ test "a device that fails is an error for the call that read it" {
     assert_eq(window.show([node(0, None, .Column)]), Err("the display: it went"))
 }
 
-test "calls that wait together share what one of them reads" {
+test "calls that wait together each get their own window's events" {
+    let _reading = start run([])
     let first = controls()?
     let second = Windows.open("Second")?
     let go = middle(2)
     moves = [[], [pointer_at(pressed(go)), pointer_at(go)]]
     let waiting = start second.next_events(u64(1000))
-    assert_eq(await first.next_events(u64(1000))?, [])
+    assert_eq(await first.next_events(u64(1000))?, [.Clicked(u32(7))])
     assert_eq(await waiting.result(), Ok([]))
 }
