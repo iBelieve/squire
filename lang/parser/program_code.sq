@@ -208,7 +208,9 @@ fn Gen.drop_globals(self) -> Result<Nil, Str> {
     for ((global, ty), set) in self.c.unnamed.iter().map(fn(one) { (one, None) }).to_list() + named {
         let drop_it = self.c.drop(ty)?
         if let Some(flag) = set {
-            self.emit_all([.I32(ENDED), .GlobalSet(flag)])
+            // One that never got a value still has none.
+            self.emit(.GlobalGet(flag))
+            self.when(fn() { self.emit_all([.I32(ENDED), .GlobalSet(flag)]) })
         }
         self.guarded(first, fn() {
             self.emit_all([.GlobalGet(global), .Call(drop_it)])

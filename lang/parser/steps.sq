@@ -76,14 +76,13 @@ pub fn Gen.steps_to(self, expr: Expr, next: List<Expr>) -> Result<List<Step>, St
 /// may have given a list on the way a second name, which is to keep its items as they are.
 pub fn Gen.again(self, steps: List<Step>) -> Result<Nil, Str> {
     for (n, step) in steps.iter().enumerate() {
-        if n > 0 {
-            self.emit(.LocalSet(step.list))
-        }
+        // Code uses the list that was there before until it is done.
+        let found = if n > 0 { self.stash(self.val(step.ty)) } else { step.list }
         if let Some(copy) = self.c.own_items(step.ty)? {
-            self.emit_all([.LocalGet(step.list), .Call(copy)])
+            self.emit_all([.LocalGet(found), .Call(copy)])
         }
         // The list may be shorter than when it was found.
-        self.item_at(step, is_sure: false)?
+        self.item_at(Step { list: found, ..step }, is_sure: false)?
     }
     Ok(nil)
 }

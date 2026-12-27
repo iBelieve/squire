@@ -389,6 +389,31 @@ desks[next("b")].rows[0][next("c")].push(File { name: "d{next("e")}" })
 desks[0].rows[next("f")][0][0] = File { name: "g{next("h")}" }
 print(desks[next("i")].rows[0][0][0].name)
 ---
+// A list on the way to an item may be replaced while its index is worked out.
+resource Key { name: Str }
+fn Key.drop(self) { print("losing {self.name}") }
+resource House { var rows: List<List<List<Key>>> }
+var turns = 0
+let house = House { rows: [[[Key { name: "a" }]], [[Key { name: "z" }]]] }
+fn House.turn(self) {
+    turns += 1
+    self.rows[0] = [[Key { name: "b{turns}" }]]
+}
+fn next() -> Int {
+    house.turn()
+    0
+}
+house.rows[0][0][next()] = Key { name: "c" }
+house.rows[0][0].push(Key { name: "k{next()}" })
+house.rows[next()][next()][next()] = Key { name: "d{next()}" }
+print(house.rows[0][0])
+fn House.cut(self) -> Int {
+    let _ = self.rows.pop()
+    let _ = self.rows.pop()
+    0
+}
+house.rows[1][0][house.cut()] = Key { name: "e" }
+---
 // Lists in lists, whose indexes wait.
 resource Key { name: Str, var n: Int }
 fn Key.drop(self) { print("losing {self.name}") }

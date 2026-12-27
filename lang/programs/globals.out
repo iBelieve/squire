@@ -209,6 +209,19 @@ closing h
 h
 closing i
 ---
+losing b1
+losing a
+losing c
+losing b2
+losing k0
+losing b4
+losing b5
+losing b6
+losing b3
+[Key { name: "d0" }]
+losing d0
+error: index 1 is out of range (the length is 0)
+---
 now b0, at 1
 losing a0
 now b0, at 1
