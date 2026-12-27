@@ -1,6 +1,6 @@
 // Tests of what tests leave out (risk.sq), of programs whose tests ran.
 use @/checking/Session
-use @/checks_test/shown_problems
+use @/checks_test/{shown_problems, sources}
 use @/run_session_test/{BASICS, TASKS, session}
 
 /// A session that built this program.
@@ -107,7 +107,37 @@ test "only the functions that someone wrote count, each by its name" {
         "test \"t\" {{ print(Box {{ n: 1 }}.size() + shift(n: 1, by: 2)) }}",
     ].join("\n")
     let session = session([BASICS]).tested(source)
-    assert_eq(session.risks().iter().map(fn(risk) { (risk.name, risk.taken) }).to_list(), [("Box.eq", 0), ("Sized.is_big", 0), ("Box.size", 1), ("stop", 0), ("fails", 0)])
+    assert_eq(session.risks().iter().map(fn(risk) { (risk.name, risk.taken) }).to_list(), [("Box.eq", 0), ("Sized.is_big", 0), ("Box.size", 1), ("shift", 1), ("stop", 0), ("fails", 0)])
     // No test that calls stop could pass.
     assert_eq(shown_problems(session.untested(["Box.eq", "Box.size", "stop", "fails"])), "2:19: no test calls Box.eq, which other components can call: write a test that does; 7:1: no test calls fails, which other components can call: write a test that does")
+}
+
+test "the copies of a function with comptime parameters count together" {
+    let session = session([BASICS])
+    let code = r"fn f<comptime T>(value: T, n: Int) -> Nil { let _ = value; if n > 1 && n < 5 { print(n) } }"
+    // One copy takes one way, and the other the other.
+    assert_eq(session.missed(code, calls: "f(1, 2)"), [(1, "the if being false"), (1, "the && being false on its left")])
+    assert_eq(session.missed(code, calls: "f(1, 2); f(true, 0)"), [])
+    // Its complexity is that of the code as it is written, however many copies it has.
+    let risk = session.tested("{code}\ntest \"t\" {{ f(1, 2); f(true, 2); f('c', 2) }}").risks()[0]
+    assert_eq((risk.complexity, risk.ways, risk.taken), (3, 4, 2))
+    // One with no choice is covered if any copy is called.
+    assert_eq(session.missed(code: r"fn f(n: Int, comptime by: Int) -> Int { n + by }", calls: "assert_eq(f(n: 1, by: 2), 3)"), [])
+    // What each field gets is there once, and the comptime for is no loop.
+    let fields = "fn f<comptime T>(value: T) -> Nil {{ comptime for f in T.fields {{ if value.field(f) == 1 {{ print(f.name) }} }} }}\nrecord P {{ x: Int, y: Int }}"
+    assert_eq(session.missed(code: fields, calls: r"f(P { x: 1, y: 2 })"), [])
+    assert_eq(session.missed(code: fields, calls: r"f(P { x: 1, y: 1 })"), [(1, "the if being false")])
+}
+
+test "a function with comptime parameters that nothing calls is as it is written" {
+    let session = session([BASICS])
+    let code = r"pub fn f<comptime T>(value: T, n: Int) -> Nil { let _ = value; if n > 1 && n < 5 || n == 7 { print(n) }; if n > 9 { print(1) } }"
+    let one = session.checked(sources([("", code)], library: true))
+    assert_eq(one.build([], notes_ways: true), Ok(nil))
+    assert_eq(one.risks().iter().map(fn(risk) { (risk.name, risk.complexity, risk.taken, risk.is_over) }).to_list(), [("f", 5, 0, true)])
+    assert_eq(shown_problems(one.untested(["f"])).contains("no test calls f"), true)
+    // Nor is what a comptime for would give each field a loop.
+    let fields = session.checked(sources([("", r"pub fn f<comptime T>(value: T) -> Nil { comptime for f in T.fields { print(value.field(f)) } }")], library: true))
+    assert_eq(fields.build([], notes_ways: true), Ok(nil))
+    assert_eq(fields.risks()[0].complexity, 1)
 }

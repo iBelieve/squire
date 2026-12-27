@@ -106,7 +106,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a mark on a function or a loop say that nothing in it is checked as it runs, and make it an error if the prover cannot show that.
 - Let the prover follow more: Floats, what is in a list or a `Map` (that all blocks kept are of one size, that a file's pieces are in order), and conditions with a loop in them. Most contracts that ext4, FAT and the store still check are of these kinds.
 - Make the prover faster still for large programs: the store takes 7 seconds to check, most of it in proofs that it gives up on. It took 5 before the prover was written in Squire. No one part stands out any more: what is left is reading lists, copying what is known where the code branches, and marking lists that got a second name.
-- Show in `squire api` which contracts are proved and which are checked as the program runs.
 - Use raw strings (`r"\d{4}"`) in the tests of `lang/parser`, once the seed is made from a parser that knows them. They hold code in ordinary strings now, with each `"`, `{` and `}` escaped.
 - Let a string go over several lines. An ordinary one and a raw one both have to end on their line.
 - Say so when all a string's `{ }` holds is a number, as in `"a{2}"`. It means `a2`, but was likely a pattern that should be a raw string.
@@ -133,9 +132,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a function with a comptime type parameter be a method, or be written in an impl, a trait or a block. Only a function at the top level can have one now.
 - Let a comptime type parameter have traits (`<comptime T: Show>`), and say a field's type (`f.type`). Each copy is checked with its own type, so neither is needed to be safe, but they would give a clearer error at the call.
 - Call a function with a comptime type parameter whose type is not in its arguments, like `field_names<Point>()`: calls give no type arguments yet, so T has to be the type of an argument.
-- Show the functions with comptime type parameters in `squire api`, and give them CRAP scores and the test that exports need. The rest of the compiler sees only their copies (`show for Point`), which have none of these, so neither do they now.
 - Show a function with a comptime type parameter as the REPL's prompt defines it, when the same input does not call it: only its copies go to the interpreter, so an input with none shows nothing.
 - Let a comptime type parameter be a function type, or a type that holds one (`named(fn(x: Int) { x })`). A copy's calls are checked as the function's, whose effects then do not line up with the copy's, so it is an error now.
+- Check what a call gives a function with a comptime parameter for its other type parameters, if that is a resource. Only the function's signature is looked at, not its copy, so `fn two<T>(own x: T, comptime n: Int) -> Nil { print(n); let p = (x, x); drop(p) }` can copy a File, and one that returns something else is refused for the wrong reason.
 - Let `break` and `continue` inside a `comptime for` mean the code for one field (`continue` skips to the next field). Each field gets its own copy of the code, with no loop around it, so they are errors now unless a loop inside the `comptime for` holds them.
 - At the REPL's prompt, call a copy that can suspend of a function from an earlier input: its calls were checked as the function's, which had no code then, so it is an error now (define the function again in that input).
 - Let a comptime parameter be a list or a record, and take its value from what a `const` that calls a function was built to (the checker works out literals, consts of them, and operators on those, as it checks).
@@ -143,7 +142,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Hold lists of records or tuples in locals, and lists in functions that can suspend (lang/parser/split.sq): only numbers and Bools in functions that cannot are now.
 - Say which copy an error is in by the call that made it, too: an error in one ends with `(in show for Point)`, at the line of the function's code.
 - Fold a call of a pure function whose arguments are all constant, such as `entry(5)` or `bytes("abc")`, into its value as the program is built, within a small step budget and only for a small result; one that fails stays a call. Measure what it saves first: for now a `const` is the way to have it.
-- Make a library's `pub` item an error (`unused-code`) if nothing uses it and `lib.sq` does not pass it on: no other package can name it. Each `pub` item of a library counts as used now, whatever file it is in.
 - Count the `unwrap_or` calls that fall back to 0, `""` or empty bytes again in a few weeks. If new ones hide mistakes, have `squire check` ask for a comment that says why the default is right.
 - Make the message of `ok_or` and `expect` late in more cases. The compiler does it when the message holds only names, fields and lengths, and the value is no resource. One with other calls in it, such as `{b.hex()}`, is made each time. A `lazy` parameter, like Swift's `@autoclosure`, would cover all.
 - Give Bytes `insert`. Only lists have it.
@@ -185,10 +183,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - See that a function is pure when a closure of its changes only what the function made and passes to it, as in `xs.iter().reduce(StrBuilder(), fn(b, x) { b.push(x); b })`. It counts as not pure now.
 - See what a function in a global `let` does. A call of one counts as not pure now, whatever it does.
 - Let `drop` count only where it can run. A function that makes a resource and gives it back counts as running its `drop`. `fn wrap<T>(own x: T) -> Option<T> { Some(x) }` counts as pure only if its arguments are, for the same reason.
-- Show in `squire api` what `use every` makes of an interface: its functions as methods of a provider, `providers()` and `provider_name()`. `squire api squire:block/BlockDevice` shows it only as a plain `use` line has it.
 - Make the tests of the checker in `lang/parser` quicker. Each one checks a small prelude first, which the interpreter takes most of a second for. Tests could share what a `lazy let` makes.
 - Name the functions of components, so that profiles and backtraces show more than numbers. Programs have a name section, but a world's component leaves it out: it would make its WebAssembly 10 to 20% larger. It could be an option of `squire-mkimage`.
-- Check whether a generic function can take a resource only once one is given to it. Each is checked again for that now, which is a sixth of the time the checker takes.
 - Let a type keep fields to its own file. Every field is for all to use now, so `squire api` shows a class's inner state too.
 - Make reading and writing a list's items cheaper. Each time, Wasmtime works out how big the whole array is, with three checks for overflow. That needs a patch in our fork.
 - Let a Stream between components hold any type, not only bytes, and end with any error, not only a Str or none. Records and resources need a patch to Wasmtime.
@@ -197,7 +193,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Notice code that takes a second lock in a function it was passed as a value or gets from a field. The checker follows only calls it knows by name. Two tasks that do this can wait for each other forever.
 - Refuse a condition of `await until` that changes something. Other tasks that wait do not hear of the change.
 - Wake only the tasks whose condition may have changed. Now each task in an `await until` or waiting for a `Lock` looks again after each turn of another task.
-- Fix more errors with `squire fix`: a `let` that has to be a `var`, a match that misses cases, a function that nothing calls, and a dropped value of one of the program's own functions, once it knows which of them are pure. It leaves those with a choice in them (copy a list or take it with `own`, pass on a dropped `Result` with `?`) to whoever wrote the code.
+- `squire fix` leaves a dropped value of one of the program's own functions as it is, even if the function changes something: the value may say how that went, and nothing in the code tells which do. A way for a function to say that its value may be dropped would.
 - Say why a variable of a `fake` cannot use a top-level `let` of the file: it is set before them, since they can call the fake. The error only says that the `let` is not defined, or has no value yet.
 - Give `U8x16` more to do, each once some code needs it: writing 16 bytes into Bytes, arithmetic, picking bytes by a table, comparing with another `U8x16`, and wider parts such as four U32s. Checksums, ciphers and drawing need those. It only searches now.
 - Use `U8x16` where the prelude and the compiler's lexer search text one byte at a time (`byte_find`, comments, names), once the seed knows the type. Measure it on a Raspberry Pi too: the numbers so far are from x86.

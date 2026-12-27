@@ -1,0 +1,75 @@
+// Tests of file.sq, and the file in memory that the other tests keep a database in.
+
+/// A file in memory.
+pub class Memory {
+    var data: Bytes,
+    /// How often it was flushed.
+    var flushes: Int,
+    /// How many more writes it takes, if not all, and reads.
+    var writes: Option<Int>,
+    var reads: Option<Int>,
+    /// Whether it has a clock.
+    var timed: Bool,
+}
+
+pub fn Memory.new(data: Bytes) -> Memory {
+    Memory { data: bytes(data), flushes: 0, writes: None, reads: None, timed: true }
+}
+
+impl File for Memory {
+    fn size(self) -> Result<Int, Str> { Ok(self.data.len()) }
+
+    fn read(self, at: Int, count: Int) -> Result<Bytes, Str> {
+        if let Some(left) = self.reads {
+            if left == 0 {
+                return Err("the disk failed")
+            }
+            self.reads = Some(left - 1)
+        }
+        Ok(self.data[at..at + count])
+    }
+
+    fn write(self, at: Int, data: Bytes) -> Result<Nil, Str> {
+        if let Some(left) = self.writes {
+            if left == 0 {
+                return Err("the disk failed")
+            }
+            self.writes = Some(left - 1)
+        }
+        self.data.set_bytes(at, data)
+        Ok(nil)
+    }
+
+    fn set_size(self, size: Int) -> Result<Nil, Str> {
+        if size <= self.data.len() {
+            self.data = self.data[0..size]
+        } else {
+            self.data.push_bytes(bytes(size - self.data.len()))
+        }
+        Ok(nil)
+    }
+
+    fn flush(self) -> Result<Nil, Str> {
+        self.flushes += 1
+        Ok(nil)
+    }
+
+    fn has_log(self) -> Result<Bool, Str> { Ok(false) }
+
+    fn now(self) -> Result<Int, Str> { if self.timed { Ok(951827696) } else { Err("there is no clock") } }
+}
+
+test "writes next to each other are one" {
+    let file = Memory(bytes(200000))
+    file.writes = Some(4)
+    let queue = Queue(file)
+    queue.write(10, bytes("ab"))?
+    queue.write(12, bytes("cd"))?
+    queue.write(20, bytes(100000))?
+    queue.write(100020, bytes("ef"))?
+    queue.send()?
+    queue.send()?
+    assert_eq(file.writes, Some(1))
+    assert_eq(file.data[8..22].utf8(), Some("\0\0abcd\0\0\0\0\0\0\0\0"))
+    assert_eq(file.data[100018..100023].utf8(), Some("\0\0ef\0"))
+}

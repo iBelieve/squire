@@ -43,7 +43,7 @@ use @/prove_given/asked_by
 use @/prove_nodes/{Places, each_node}
 use @/prove_program/Program
 use @/prove_walk/{FUEL, Walk}
-use @/rules/KEEPER
+use @/rules/{KEEPER, made_by}
 use @/scope/{method_parts, own_name}
 use @/tree/{Function, Stmt}
 use @/walk/Node
@@ -95,6 +95,9 @@ pub class Proofs {
     var never: List<Mistake>,
     var contracts: List<Shown>,
     var built_in: List<BuiltIn>,
+    /// Of each type with rules, by its name in the whole program: in how many places that make
+    /// or change one they hold, and how many of those there are.
+    var rules: Map<Str, (Int, Int)>,
     /// The calls that are right for all that a function asks, of those whose others are not.
     var right: List<(Int, Int)>,
     /// The functions looked at, if any were: the others are those that nothing calls.
@@ -130,7 +133,7 @@ fn Proofs.note(self, check: Check, shown: Shown) {
 /// its consts. It gives up on a function past `fuel` expressions, or `FUEL` of them.
 pub fn prove(checker: Checker, defs: Defs, blocks: List<List<Stmt>>, built: Map<Str, Data>, asked: Asked, fuel: Option<Int> = None) -> Proofs {
     let places = Places.new()
-    let proofs = Proofs { proved: Set(), never: [], contracts: [], built_in: [], right: [], seen: None, places }
+    let proofs = Proofs { proved: Set(), never: [], contracts: [], built_in: [], rules: Map(), right: [], seen: None, places }
     let has_rules = checker.known.types.values().any(fn(info) { info.rules.len() > 0 })
     if !asked.is_all && !has_rules && !defs.fns.values().any(fn(def) { has_claims(def.body) }) {
         return proofs
@@ -168,6 +171,7 @@ pub fn prove(checker: Checker, defs: Defs, blocks: List<List<Stmt>>, built: Map<
         }
     }
     proofs.note_rest(found)
+    proofs.note_fixed(program, blocks)
     proofs.built_in = proofs.built_in.sort_by(fn(one) { (one.at.line, one.at.col, if one.is_index { 1 } else { 0 }) })
     proofs.contracts = proofs.contracts.sort_by(fn(one) { (one.at.line, one.at.col, one.what) })
     proofs
@@ -257,7 +261,10 @@ fn Following.follow(self, code: Code) -> Found {
                 return walk.found
             }
             // What it does to its object is not known.
-            let found = lost(walk.found)
+            let found = lost(program, walk.found, def.body)
+            if program.keepers.contains(name) and let Some((class_name, _)) = method_parts(name) {
+                found.unsure.insert((class_name, .Kept(program.places.of_function(def))))
+            }
             found.lost.push(program.places.of_function(def))
             if of_contracts and let Some((class_name, _)) = method_parts(name) and program.is_class(class_name) {
                 found.note_broken(program.rules_of(class_name, None))
@@ -268,16 +275,33 @@ fn Following.follow(self, code: Code) -> Found {
             let walk = Walk.new(program, self.broken.copy(), proves_all: self.is_all, in_prelude: false, at)
             walk.fuel = self.fuel
             walk.note_assigned([stmt])
-            if walk.stmt(walk.start(), stmt) is Some(_) { walk.found } else { lost(walk.found) }
+            if walk.stmt(walk.start(), stmt) is Some(_) { walk.found } else { lost(program, walk.found, [stmt]) }
         }
     }
 }
 
-/// What is left of what was found where the prover gave up.
-fn lost(found: Found) -> Found {
+/// What is left of what was found where the prover gave up on `code`.
+fn lost(program: Program, found: Found, code: List<Stmt>) -> Found {
     found.checks = Map()
     found.calls = Map()
+    each_node(code, into_functions: true, fn(node) {
+        if let Some(ruled) = rules_checked_at(program, node) {
+            found.unsure.insert(ruled)
+        }
+    })
     found
+}
+
+/// The type whose rules `node` checks, if it makes or changes a value of one, and that check.
+fn rules_checked_at(program: Program, node: Node) -> Option<(Str, Check)> {
+    let places = program.places
+    let (of, check) = match node {
+        .Expr(expr) if expr.runs() is .Record { .. } => (expr, Check.Made(places.of(expr))),
+        // What a method does to its own object is checked at its end.
+        .Stmt(Stmt { kind: .Assign { target: Expr { kind: .Field { base, .. }, .. }, value, .. }, .. }) if !base.is_self() => (base, Check.Set(places.of(value))),
+        _ => return None,
+    }
+    match of.note.ty { Some(.Named { name, .. }) if program.has_rules(name) => Some((name, check)), _ => None }
 }
 
 /// Follow all of it, until no code counts on a rule that some of it may show broken.
@@ -406,6 +430,43 @@ fn mistakes(found: List<Never>) -> List<Mistake> {
     said.iter().to_list().sort().iter().map(fn(one) { Mistake { at: Pos { line: one.0, col: one.1 }, what: one.2 } }).to_list()
 }
 
+/// Count the values with rules that are made as the program is built: those of its consts,
+/// and each literal that is one of a `type`, such as the `80` of a Port. A broken rule there
+/// is an error of the build.
+fn Proofs.note_fixed(self, program: Program, blocks: List<List<Stmt>>) {
+    let literals = fn(node: Node) {
+        if let .Expr(expr) = node and let Some(name) = expr.note.one_of {
+            self.count_rules(name, right: 1, all: 1)
+        }
+    }
+    var noted: Set<Int> = Set()
+    for def in program.fns.values() {
+        let place = program.places.of_function(def)
+        if !noted.contains(place) {
+            noted.insert(place)
+            each_node(def.body, into_functions: true, literals)
+        }
+    }
+    let calls = Calls { of: Map(), others: Set() }
+    for (i, block) in blocks.iter().enumerate() {
+        let code = block.iter().filter(fn(stmt) { !(stmt.kind is .Fn(_)) }).to_list()
+        each_node(code, into_functions: true, literals)
+        let consts = code.iter().filter(fn(stmt) { stmt.comptime }).to_list()
+        calls.look(program, consts, in_prelude: i == 0)
+        each_node(consts, into_functions: true, fn(node) {
+            if let Some((name, _)) = rules_checked_at(program, node) {
+                self.count_rules(name, right: 1, all: 1)
+            }
+        })
+    }
+    for def in program.fns.values() {
+        if let Some(name) = made_by(def) {
+            let made = calls.of.get(program.places.of_function(def)).unwrap_or([]).len()
+            self.count_rules(name, right: made, all: made)
+        }
+    }
+}
+
 /// Note what came of the contracts of the function `def`.
 fn Proofs.note_function(self, program: Program, def: Function, found: Found, calls: Calls) {
     let places = program.places
@@ -418,6 +479,13 @@ fn Proofs.note_function(self, program: Program, def: Function, found: Found, cal
         let all = each.len() + (if calls.others.contains(place) { 1 } else { 0 })
         let outcome = if all == 0 { Outcome.NotCalled } else if right == 0 { Outcome.Checked } else if right == all { Outcome.Proved } else { Outcome.InPart { right, all } }
         self.note(.Claim(places.of(claim.condition)), Shown { at: claim.condition.at, what: claim.title, outcome })
+        if let Some(name) = made_by(def) {
+            self.count_rules(name, right, all)
+        }
+    }
+    // `Port.from` asks nothing: it looks.
+    if asked.len() == 0 and let Some(name) = made_by(def) {
+        self.count_rules(name, right: 0, all: each.len() + (if calls.others.contains(place) { 1 } else { 0 }))
     }
     // Some calls need none of what is left to check.
     let left = asked.iter().filter(fn(claim) { !self.proved.contains(.Claim(places.of(claim.condition))) }).to_list()
@@ -439,6 +507,9 @@ fn Proofs.note_function(self, program: Program, def: Function, found: Found, cal
 
 /// Note what came of the other checks.
 fn Proofs.note_rest(self, found: Found) {
+    for (name, _) in found.unsure.iter() {
+        self.count_rules(name, right: 0, all: 1)
+    }
     for (check, seen) in found.checks.iter() {
         let name = own_name(seen.of)
         let what = match check {
@@ -456,8 +527,16 @@ fn Proofs.note_rest(self, found: Found) {
                 continue
             }
         }
+        self.count_rules(match check { .Kept(_) => method_parts(seen.of).map(fn(parts) { parts.0 }).unwrap_or(seen.of), _ => seen.of }, right: if seen.is_right { 1 } else { 0 }, all: 1)
         self.note(check, Shown { at: seen.at, what, outcome: if seen.is_right { .Proved } else { .Checked } })
     }
+}
+
+/// Count `all` places more that make or change a value of the type `name`: its rules are known
+/// to hold in `right` of them.
+fn Proofs.count_rules(self, name: Str, right: Int, all: Int) {
+    let known = self.rules.get(name).unwrap_or((0, 0))
+    self.rules.insert(name, (known.0 + right, known.1 + all))
 }
 
 // Which code is used, and by what.
