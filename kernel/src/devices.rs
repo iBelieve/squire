@@ -9,9 +9,11 @@
 //! volatile reads and writes, and routes the interrupt.
 //!
 //! And the virtio devices in the device tree, named by type: `virtio-rng`,
-//! then `virtio-rng-2` and so on. Their drivers get no registers: the kernel
-//! drives the transport and owns their queues (`squire-virtio`), with DMA
-//! memory from the frame allocator ([`FrameDma`]).
+//! then `virtio-rng-2` and so on. Input devices are named by what they are
+//! too: `virtio-input-keyboard`, `virtio-input-tablet`. Their drivers get no
+//! registers: the kernel drives the transport and owns their queues
+//! (`squire-virtio`), with DMA memory from the frame allocator
+//! ([`FrameDma`]).
 
 use crate::{frame, gic, output};
 use alloc::boxed::Box;
@@ -163,6 +165,11 @@ impl Mmio for VirtioMmio {
         unsafe { write_volatile(self.at(offset, 4) as *mut u32, value) }
     }
 
+    fn write8(&self, offset: usize, value: u8) {
+        // SAFETY: as in `write32`.
+        unsafe { write_volatile(self.at(offset, 1) as *mut u8, value) }
+    }
+
     fn read16(&self, offset: usize) -> u16 {
         // SAFETY: as in `read32`.
         unsafe { read_volatile(self.at(offset, 2) as *const u16) }
@@ -244,7 +251,14 @@ pub fn init(machine: &Machine) {
             continue;
         }
         let kind = kind.expect("drivers only get known types");
-        let name = format!("virtio-{kind}");
+        // The most specific ID first, which is also what names the device.
+        let mut ids = Vec::new();
+        let mut name = format!("virtio-{kind}");
+        if let Some(subtype) = squire_virtio::subtype_name(device_type, io) {
+            ids.push(&*format!("virtio:{kind}/{subtype}").leak());
+            name = format!("{name}-{subtype}");
+        }
+        ids.push(format!("virtio:{kind}").leak());
         let same = devices.iter().filter(|d| is_numbered(d.name, &name)).count();
         let name = match same {
             0 => name,
@@ -255,7 +269,7 @@ pub fn init(machine: &Machine) {
             name.leak(),
             // Not its device tree entry's, which is the transport's: the
             // kernel drives that itself.
-            Box::leak(Box::new([&*format!("virtio:{kind}").leak()])),
+            ids.leak(),
             Kind::Virtio { io, dma: &FrameDma },
             Box::leak(Box::new(GicLine(slot.intid))),
             signal,

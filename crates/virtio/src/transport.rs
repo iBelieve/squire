@@ -15,6 +15,9 @@ pub trait Mmio: Sync {
     /// Write the 32-bit register at byte `offset`.
     fn write32(&self, offset: usize, value: u32);
 
+    /// Write the byte at `offset` (of the configuration space).
+    fn write8(&self, offset: usize, value: u8);
+
     /// The 16-bit field at byte `offset` (of the configuration space).
     fn read16(&self, offset: usize) -> u16;
 

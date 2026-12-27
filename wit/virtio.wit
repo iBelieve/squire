@@ -90,9 +90,11 @@ interface virtqueue {
 /// The import says which device it is for, by the device's ID, and the
 /// kernel links it to no other: `@external-id("virtio:rng")` in WIT, `use
 /// squire:virtio/Device for "virtio:rng"` in Squire. The IDs are
-/// `virtio:net`, `virtio:blk`, `virtio:console`, `virtio:rng` and
-/// `virtio:input`. A driver for two devices imports this twice, under
-/// names of its own (`import tablet: device`; `as Tablet` in Squire).
+/// `virtio:net`, `virtio:blk`, `virtio:console` and `virtio:rng`, and for
+/// input devices `virtio:input/keyboard`, `virtio:input/tablet` and
+/// `virtio:input/mouse`: the kernel tells them apart by the events they
+/// report. A driver for two devices imports this twice, under names of its
+/// own (`import tablet: device`; `as Tablet` in Squire).
 /// The next line has the Squire compiler refuse an import without an ID:
 ///
 /// needs-id: virtio:rng
