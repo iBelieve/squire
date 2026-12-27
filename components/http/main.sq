@@ -172,7 +172,7 @@ fn Places.take(self) -> Result<Place, Str> {
 /// Wait a moment for a place, if all are taken. A body that the app has just
 /// left gives up its place as this component runs next, not at once.
 fn Places.wait(self) {
-    within SECOND / 10 { await until self.taken < MAX_OPEN } else {}
+    within SECOND / 10 { await until self.taken < MAX_OPEN }
 }
 
 fn Place.drop(self) {

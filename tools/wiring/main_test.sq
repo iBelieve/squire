@@ -249,10 +249,17 @@ test "gives may be used by a component started later" {
     }
 }
 
-test "a component that could run, but serves calls instead, is restarted" {
-    let graph = graph([system("search", ["run", SEARCH], provides: "provide Search"), app("shell", [SEARCH])], "start shell")?
-    assert(graph.contains("search.wasm\"\n    restart: true\n"), graph)
-    assert(graph.contains("shell.wasm\"\n    link"), graph)
+// The kernel restarts what runs in the background, so the graph does not say it.
+test "a component that serves calls runs in the background too, if it can" {
+    let services = [system("search", ["run", SEARCH], provides: "provide Search"), app("shell", [SEARCH])]
+    let in_background = "search.wasm\"\n    run {{ background: true }}\n"
+    let started_by_use = graph(services, "start shell")?
+    assert(started_by_use.contains(in_background), started_by_use)
+    // Started itself, it can have a configuration.
+    let configured = graph(services, "start shell\nstart search {{ config: \"search.sqd\" }}")?
+    assert(configured.contains("background: true\n        config: \"search.sqd\""), configured)
+    let one_that_serves = graph([system("search", [SEARCH], provides: "provide Search"), app("shell", [SEARCH])], "start shell")?
+    assert(one_that_serves.contains("search.wasm\"\n    restart: true\n"), one_that_serves)
 }
 
 test "a provider is there, and the only one" {
@@ -292,6 +299,11 @@ test "the init file starts what runs" {
     assert_eq(error([storage()], "start storage"), "init.sqd: line 1: none of the components of storage exports run")
     let two = service("two", [component("two/a", exports: ["run"]), component("two/b", exports: ["run"])])
     assert_eq(error([two], "\nstart two"), "init.sqd: line 2: a and b of two both export run")
+    // Not one that others use.
+    let lifecycle = "squire:lifecycle/lifecycle@0.1.0"
+    let clock = service("clock", [component("clock/net", exports: ["run", NET, lifecycle]), component("clock/clock", exports: ["run", lifecycle])])
+    let graph = graph([clock], "start clock")?
+    assert(graph.contains("instance clock {{") && !graph.contains("net.wasm"), graph)
 }
 
 /// A service whose driver has this import.
@@ -331,12 +343,6 @@ test "components do not use each other in a circle" {
         app("shell", [x]),
     ]
     assert_eq(error(services, "start shell"), "components use each other in a circle, so none can start first: a uses b uses a")
-}
-
-// A component the graph runs in the background serves no calls (wit/init.wit).
-test "nothing links to what runs from boot on" {
-    let services = [system("server", ["run", SEARCH], provides: "provide Search"), app("shell", [SEARCH])]
-    assert_eq(error(services, "start shell\nstart server"), "server runs from boot on, so it cannot serve calls")
 }
 
 test "names are clear" {

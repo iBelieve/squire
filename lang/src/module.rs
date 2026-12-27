@@ -1643,7 +1643,7 @@ fn check_exports(desc: &Descriptor, checker: &Checker) -> Result<(), Found> {
                 "type error: {name} suspends, but the world exports it as a func, not an async func: only an async func can wait"
             ),
             Misfit::Starts => format!(
-                "type error: {name} starts tasks, but the world exports it as a func, not an async func: tasks run only while an async func does"
+                "type error: {name} starts tasks, but the world exports it as a func, not an async func: only an async func can start them"
             ),
         }));
     }
@@ -1815,7 +1815,7 @@ fn fake_misfits(desc: &Descriptor, checker: &Checker, fakes: &[Faked]) -> Vec<(P
                     unreachable!("the checker made them alike")
                 }
                 Misfit::Suspends => cannot_wait(name),
-                Misfit::Starts => format!("{name} starts tasks, but the interface has it as a func, not an async func: tasks run only while an async func does"),
+                Misfit::Starts => format!("{name} starts tasks, but the interface has it as a func, not an async func: only an async func can start them"),
             },
         ));
     }

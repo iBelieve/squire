@@ -205,6 +205,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Keep the last known time on the disk, and start from it on a machine without a real-time clock, as Linux does. Until a time server answers, files have no dates and certificates cannot be checked.
 - Correct a clock that is a little off by running it slower or faster for a while, as Linux does. It jumps now, maybe back.
 - Show times in the user's time zone. `ls` shows UTC.
+- Egress: start it again if it traps. It would come back without the hosts it was allowed, which init tells it once, in a `run` before anything uses it, so it stays stopped now.
 - Egress: check the labels of the data a program sends, once there are any. It only checks the host now.
 - TLS (`lib/tls`): take up earlier sessions again (tickets). Every connection does a whole handshake now.
 - TLS (`lib/x509`): ask whether a certificate was revoked. Nothing does now, so one that its owner reported as stolen counts until it expires.
@@ -220,12 +221,10 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## The network stack (`components/netstack`)
 
-- Run between calls in the kernel too. The stack has tasks of its own for that, but the kernel runs a component only while a call to it is open (`crates/link/src/serve.rs`), such as the SSH server's, which waits for connections. Without one, what got lost is sent again, and a ping answered, only at the next call.
 - Speak IPv6.
 
 ## The shell and SSH
 
-- Restart the SSH server if it traps. It stays stopped now.
 - Copy files from and to the apps' zones with `scp` and `sftp`. They reach only the user's and the system's.
 - Keep the times and permissions of copied files (`scp -p`). The store cannot be told a time, and has no permissions.
 - Compile a program that one login runs without holding up the shells of the others.

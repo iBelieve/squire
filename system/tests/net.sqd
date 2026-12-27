@@ -27,12 +27,12 @@ instance "nic-2" {
 
 instance "net-2" {
     component: "services/network/netstack.wasm"
-    restart: true
     link console { from: .Kernel }
     link clock { from: .Kernel }
     link entropy { from: .Instance("rng-3") }
     link link { from: .Instance("nic-2") }
     link timer { from: .Kernel }
+    run { background: true }
 }
 
 instance "test-egress" {

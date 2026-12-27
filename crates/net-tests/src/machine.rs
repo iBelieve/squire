@@ -29,6 +29,7 @@ mod bindings {
                 import squire:link/optional@0.1.0;
                 export squire:net/sockets@0.1.0;
                 export squire:net/listen@0.1.0;
+                export run: async func(args: list<string>) -> result<_, string>;
             }
         ",
         path: [
@@ -161,7 +162,7 @@ fn program() -> &'static (Engine, Component) {
 /// A machine that runs the stack, with a cable to this one.
 pub struct Machine {
     store: Store<Host>,
-    instance: bindings::Exports,
+    instance: Arc<bindings::Exports>,
 }
 
 impl Machine {
@@ -183,7 +184,14 @@ impl Machine {
         // Nothing moves the engine's epoch on.
         store.set_epoch_deadline(1);
         let start = bindings::Exports::instantiate_async(&mut store, component, &linker);
-        let instance = finish(&cable, &Waiting::default(), start).unwrap();
+        let instance = Arc::new(finish(&cable, &Waiting::default(), start).unwrap());
+        // It runs in the background, as in the kernel.
+        let runs = instance.clone();
+        let run = async move |store: &Accessor<Host>| {
+            let end = runs.call_run(store, vec!["netstack".into()]).await?;
+            panic!("the stack stopped: {end:?}")
+        };
+        store.spawn(run).unwrap();
         let mut machine = Machine { store, instance };
         machine.run(async |guest| {
             let sockets = guest.exports.squire_net_sockets();
@@ -203,7 +211,7 @@ impl Machine {
     /// Run `work`, which uses the stack, until it is done.
     pub fn run<T>(&mut self, work: impl AsyncFnOnce(&Guest) -> T) -> T {
         let (cable, waiting) = (self.store.data().cable.clone(), self.store.data().waiting.clone());
-        let exports = &self.instance;
+        let exports = &*self.instance;
         let work = self.store.run_concurrent(async |store| {
             let guest = Guest {
                 store,

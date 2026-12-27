@@ -32,8 +32,20 @@ pub fn is_host(text: Str) -> Bool {
     !is_word && name.chars().all(fn(c) { c.is_ascii_alphanumeric() || ".-_:".contains(str(c)) })
 }
 
-/// The kernel's name for the first device with the ID `id`. Until init matches
-/// drivers to the devices the machine has, the graph names them.
-pub fn device_name(id: Str) -> Option<Str> {
-    if id == "dt:arm,pl011" { Some("uart") } else { id.strip_prefix("virtio:").map(fn(kind) { "virtio-{kind}" }) }
+/// The kinds of input devices the kernel tells apart (`crates/virtio/src/input.rs`).
+const INPUTS = ["keyboard", "tablet", "mouse"]
+
+/// The kernel's name for the first device with the ID `id`, such as
+/// `virtio-input-tablet` for `virtio:input/tablet`. Until init matches drivers
+/// to the devices the machine has, the graph names them.
+pub fn device_name(id: Str) -> Result<Str, Str> {
+    if id == "dt:arm,pl011" { return Ok("uart") }
+    let device = id.strip_prefix("virtio:").ok_or("the kernel has no device for {id}")?
+    let (kind, subtype) = device.split_once("/").unwrap_or((device, ""))
+    if kind == "input" && !INPUTS.contains(subtype) {
+        let known = INPUTS.iter().map(fn(input) { "virtio:input/{input}" }).to_list().join(", ")
+        return Err("{id} does not say which input device: it is one of {known}")
+    }
+    if kind != "input" && device != kind { return Err("the kernel has no device for {id}") }
+    Ok("virtio-{device.replace(from: "/", to: "-")}")
 }
