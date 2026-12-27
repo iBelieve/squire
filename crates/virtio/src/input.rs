@@ -26,19 +26,25 @@ pub(crate) const EV_ABS: u8 = 3;
 pub(crate) const X: u32 = 0;
 pub(crate) const Y: u32 = 1;
 pub(crate) const KEY_A: u32 = 30;
+pub(crate) const BTN_LEFT: u32 = 0x110;
+pub(crate) const BTN_TOUCH: u32 = 0x14a;
 
-/// What kind of input device `io` is: `tablet` if it reports positions,
-/// `mouse` if it reports movements, `keyboard` if it has letters. None if
-/// it is something else, such as a power button. Resets the device.
+/// What kind of input device `io` is: `keyboard` if it has letters, also
+/// if there is a pointer on it; `tablet` if it reports positions and has
+/// a left button or feels touch; `mouse` if it reports movements and has a
+/// left button. None if it is something else, such as a power button or a
+/// gamepad, whose stick has axes too but which has buttons of its own.
+/// Resets the device.
 pub(crate) fn subtype(io: &dyn Mmio) -> Option<&'static str> {
     transport::reset(io);
     transport::add_status(io, transport::ACKNOWLEDGE | transport::DRIVER);
-    let subtype = if has(io, EV_ABS, X) && has(io, EV_ABS, Y) {
-        Some("tablet")
-    } else if has(io, EV_REL, X) && has(io, EV_REL, Y) {
-        Some("mouse")
-    } else if has(io, EV_KEY, KEY_A) {
+    let clicks = has(io, EV_KEY, BTN_LEFT);
+    let subtype = if has(io, EV_KEY, KEY_A) {
         Some("keyboard")
+    } else if (clicks || has(io, EV_KEY, BTN_TOUCH)) && has(io, EV_ABS, X) && has(io, EV_ABS, Y) {
+        Some("tablet")
+    } else if clicks && has(io, EV_REL, X) && has(io, EV_REL, Y) {
+        Some("mouse")
     } else {
         None
     };

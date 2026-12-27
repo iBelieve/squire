@@ -10,9 +10,10 @@
 //!
 //! And the virtio devices in the device tree, named by type: `virtio-rng`,
 //! then `virtio-rng-2` and so on. Input devices are named by what they are
-//! too: `virtio-input-keyboard`, `virtio-input-tablet`. Their drivers get no registers: the kernel
-//! drives the transport and owns their queues (`squire-virtio`), with DMA
-//! memory from the frame allocator ([`FrameDma`]).
+//! too: `virtio-input-keyboard`, `virtio-input-tablet`. Their drivers get no
+//! registers: the kernel drives the transport and owns their queues
+//! (`squire-virtio`), with DMA memory from the frame allocator
+//! ([`FrameDma`]).
 
 use crate::{frame, gic, output};
 use alloc::boxed::Box;

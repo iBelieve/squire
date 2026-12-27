@@ -677,8 +677,8 @@ impl Mmio for FakeInput {
 
 #[test]
 fn input_devices_are_told_apart_by_their_events() {
-    use crate::input::{EV_ABS, EV_KEY, EV_REL, KEY_A, X, Y};
-    const BTN_LEFT: u32 = 0x110;
+    use crate::input::{BTN_LEFT, BTN_TOUCH, EV_ABS, EV_KEY, EV_REL, KEY_A, X, Y};
+    const BTN_GAMEPAD: u32 = 0x130;
     const KEY_POWER: u32 = 116;
     let subtype = |events| {
         let device = FakeInput::new(events);
@@ -691,6 +691,14 @@ fn input_devices_are_told_apart_by_their_events() {
     assert_eq!(subtype(tablet), Some("tablet"));
     let mouse = &[(EV_KEY, BTN_LEFT), (EV_REL, X), (EV_REL, Y)];
     assert_eq!(subtype(mouse), Some("mouse"));
+    let touchscreen = &[(EV_KEY, BTN_TOUCH), (EV_ABS, X), (EV_ABS, Y)];
+    assert_eq!(subtype(touchscreen), Some("tablet"));
+    // A keyboard with a pointer on it is for the keyboard's driver.
+    let both = &[(EV_KEY, KEY_A), (EV_KEY, BTN_LEFT), (EV_REL, X), (EV_REL, Y)];
+    assert_eq!(subtype(both), Some("keyboard"));
+    // A gamepad's stick has the axes of a tablet.
+    let gamepad = &[(EV_KEY, BTN_GAMEPAD), (EV_ABS, X), (EV_ABS, Y)];
+    assert_eq!(subtype(gamepad), None);
     // A power button, a volume knob, and a device with no events at all.
     assert_eq!(subtype(&[(EV_KEY, KEY_POWER)]), None);
     assert_eq!(subtype(&[(EV_ABS, X)]), None);

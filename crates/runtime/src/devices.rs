@@ -86,8 +86,9 @@ pub struct Device {
     /// `virtio-rng`).
     pub name: &'static str,
     /// Its IDs, the most specific first: `virtio:rng`,
-    /// `virtio:input/keyboard` then `virtio:input`, or `dt:arm,pl011` for what the device tree says. A driver gets the device only through
-    /// an import that says it is for one of them ([`Device::is_for`]).
+    /// `virtio:input/keyboard` then `virtio:input`, or `dt:arm,pl011` for
+    /// what the device tree says. A driver gets the device only through an
+    /// import that says it is for one of them ([`Device::is_for`]).
     pub ids: &'static [&'static str],
     pub kind: Kind,
     pub interrupt: &'static dyn Interrupt,
