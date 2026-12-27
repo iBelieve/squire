@@ -22,7 +22,17 @@ interface timer {
 /// The date and time: a capability apart from `clock`, which only counts.
 /// Checking a certificate needs it.
 interface wall-clock {
-  /// Seconds since 1970-01-01 00:00 UTC, as the machine's real-time clock
-  /// says. It can be wrong, and go backwards when it is set.
+  /// Seconds since 1970-01-01 00:00 UTC, as set with `set-clock`, or before
+  /// that as the machine's real-time clock says; 0 if it has none. It can be
+  /// wrong, and go backwards when it is set.
   now: func() -> u64;
+}
+
+/// Setting the date and time that `wall-clock` gives everyone. Whoever can do
+/// that decides which certificates are out of date, so init's graph gives it
+/// only to the service that asks time servers.
+interface set-clock {
+  /// It is now `ns` nanoseconds after 1970-01-01 00:00 UTC. The kernel counts
+  /// on from there until the machine is off: a real-time clock is not set.
+  set: func(ns: u64);
 }

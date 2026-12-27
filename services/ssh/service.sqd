@@ -1,0 +1,2 @@
+// It provides nothing: it serves the network, with a shell for each login.
+description: "The SSH server"

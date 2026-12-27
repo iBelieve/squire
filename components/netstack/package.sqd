@@ -1,0 +1,4 @@
+// The network stack: TCP and UDP over IPv4 (main.sq).
+package: "squire:netstack@0.1.0"
+
+library sha256 { path: "../../lib/sha256" }

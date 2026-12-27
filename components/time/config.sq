@@ -1,0 +1,11 @@
+// Whom to ask: `system/time.sqd` in the boot image.
+
+/// A file whose first line is `schema squire:time/config/Config`.
+pub record Config {
+    /// The time servers, each a name or an IPv4 address, with `:PORT` after it
+    /// if that is not NTP's. The first that answers is believed.
+    server: List<Str>
+    /// The DNS server to look their names up with, instead of the network's:
+    /// an IPv4 address, and maybe a port.
+    dns: Option<Str> = None
+}

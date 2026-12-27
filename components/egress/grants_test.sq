@@ -1,0 +1,42 @@
+// Tests of grants.sq.
+
+// Whether a grant of `pattern` lets a client reach `host`.
+fn lets(pattern: Str, host: Str) -> Result<Bool, Str> {
+    Ok(check([Pattern.parse(pattern)?], Host.parse(host)?) == Ok(nil))
+}
+
+test "a name is granted exactly, whatever its case" {
+    for (host, is_granted) in [
+        ("example.com", true),
+        ("EXAMPLE.com.", true),
+        ("www.example.com", false),
+        ("example.com.evil.net", false),
+        ("notexample.com", false),
+    ] {
+        assert_eq((host, lets(pattern: "example.com", host)?), (host, is_granted))
+    }
+}
+
+test "a wildcard grants subdomains only" {
+    for (host, is_granted) in [
+        ("www.example.com", true),
+        ("a.b.example.com", true),
+        ("example.com", false),
+        ("badexample.com", false),
+        ("example.com.evil.net", false),
+        ("10.0.2.2", false),
+    ] {
+        assert_eq((host, lets(pattern: "*.example.com", host)?), (host, is_granted))
+    }
+}
+
+test "an address grants that address only" {
+    assert(lets(pattern: "10.0.2.2", host: "10.0.2.2")?, "it is the same")
+    assert(!lets(pattern: "10.0.2.2", host: "10.0.2.3")?, "it is another")
+    assert_eq(Pattern.parse("*.10.0.2.2"), Err("*.10.0.2.2: an address has no subdomains"))
+}
+
+test "without grants nothing is reached" {
+    assert_eq(check([], Host.parse("example.com")?), Err("example.com is not granted"))
+    assert_eq(check([], Host.parse("10.0.2.2")?), Err("10.0.2.2 is not granted"))
+}

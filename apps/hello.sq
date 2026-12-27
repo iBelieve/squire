@@ -2,8 +2,8 @@
 // world (wit/console.wit).
 //
 // It greets whoever its arguments name, through the console's `print`
-// import. Its arguments come from the composition graph (`run hello
-// Squire` in system/demos.graph) or the shell's `run`. squire-mkimage
+// import. Its arguments come from the composition graph (its `run` in
+// system/demos.sqd) or the shell's `run`. squire-mkimage
 // compiles this file to a WebAssembly GC component, and the kernel
 // compiles that to native code on the device.
 world squire:console/app
@@ -44,4 +44,8 @@ test "greets its arguments after the program's name, or the world" {
 test "Fibonacci numbers, up to one that needs 64 bits" {
     assert_eq((0..8).iter().map(fib).to_list(), [0, 1, 1, 2, 3, 5, 8, 13])
     assert_eq(fib(90), 2880067194370816120)
+}
+
+test "it runs" {
+    run(["hello"])?
 }

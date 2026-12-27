@@ -1,0 +1,2 @@
+// Looking names up in DNS: see lib.sq.
+package: "squire:dns@0.1.0"

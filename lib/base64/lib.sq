@@ -1,0 +1,56 @@
+// Bytes as text, 6 bits for each character (RFC 4648).
+
+/// The digits.
+const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/// The bytes that `text` is in base64, whose padding may be left out.
+pub fn from_base64(text: Str) -> Option<Bytes> {
+    var end = text.byte_len()
+    while end > 0 && text.byte_at(end - 1) == '=' {
+        end -= 1
+    }
+    var found = bytes(0)
+    // The bits that are not in `found` yet, and how many.
+    var bits = 0
+    var count = 0
+    for c in text.byte_slice(start: 0, end) {
+        bits = (bits << 6) | LETTERS.byte_find("{c}")?
+        count += 6
+        if count >= 8 {
+            count -= 8
+            found.push(u8(bits >> count))
+            bits &= (1 << count) - 1
+        }
+    }
+    Some(found)
+}
+
+/// `data` in base64, without the `=` at the end that some want.
+pub fn to_base64(data: Bytes) -> Str {
+    let text = StrBuilder()
+    for three in data.chunks(3) {
+        let at = fn(i: Int) { if i < three.len() { int(three[i]) } else { 0 } }
+        let bits = at(0) << 16 | at(1) << 8 | at(2)
+        for i in 0..three.len() + 1 {
+            let digit = bits >> (18 - 6 * i) & 63
+            text.push(LETTERS.byte_slice(start: digit, end: digit + 1))
+        }
+    }
+    text.to_str()
+}
+
+test "base64" {
+    for (text, want) in [("", ""), ("Zg==", "f"), ("Zm8=", "fo"), ("Zm8", "fo"), ("Zm9v", "foo"), ("Zm9vYmFy", "foobar")] {
+        assert_eq(from_base64(text), Some(bytes(want)))
+    }
+    assert_eq(from_base64("+/+/"), Some(bytes([0xfb, 0xff, 0xbf])))
+    assert_eq(from_base64("Zg=v"), None)
+    assert_eq(from_base64("!!"), None)
+}
+
+test "to base64" {
+    for (data, want) in [("", ""), ("f", "Zg"), ("fo", "Zm8"), ("foo", "Zm9v"), ("foobar", "Zm9vYmFy")] {
+        assert_eq(to_base64(bytes(data)), want)
+    }
+    assert_eq(to_base64(bytes([0xfb, 0xff, 0xbf])), "+/+/")
+}

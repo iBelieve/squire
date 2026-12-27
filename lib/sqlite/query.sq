@@ -1,0 +1,38 @@
+// The rows of a query, for a program.
+use @/file/File
+use @/pages/Pages
+use @/plan/Query
+use @/run/{Feed, Run}
+use @/value/Value
+
+/// Whose turn it is to use a database: tasks can't do it at the same time.
+pub class Turn { var taken: Bool }
+
+pub fn Turn.take(self) -> Result<Nil, Str> {
+    if self.taken {
+        return Err("another task is using the database")
+    }
+    self.taken = true
+    Ok(nil)
+}
+
+/// The rows a query gives. `next` works each out when it is asked for it,
+/// unless they have to be sorted.
+pub class Rows<F: File> {
+    /// The names of the columns.
+    columns: List<Str>,
+    feed: Feed<F>,
+    turn: Turn,
+}
+
+pub fn Rows<F>.new(query: Query, pages: Pages<F>, turn: Turn) -> Result<Rows<F>, Str> {
+    Ok(Rows { columns: query.names, feed: Feed(query, Run(pages), None)?, turn: turn })
+}
+
+/// The next row, or None after the last. After an error there are no more.
+pub fn Rows<F>.next(self) -> Result<Option<List<Value>>, Str> {
+    self.turn.take()?
+    let row = self.feed.next()
+    self.turn.taken = false
+    row
+}

@@ -1,0 +1,1120 @@
+// A TCP connection (RFC 9293), apart from the network: segments that arrived
+// go into `arrive`, and `segments` gives those to send. Nothing here waits
+// or looks at the clock; whoever has the connection says what time it is.
+//
+// It counts bytes by their place (buffers.sq) and has no wrap-around to
+// think of: only `seq` and `place` know that sequence numbers have one.
+//
+// Of what is optional in TCP, it has: sending again after three repeated
+// acknowledgements (RFC 6582), telling the peer which data came after a gap
+// (RFC 2018), sending again just what is missing if the peer tells that
+// (RFC 6675, gaps.sq), windows of more than 64 KiB (RFC 7323), not trusting a
+// reset or SYN that a stranger could have made up (RFC 5961), and segments of
+// the size that the way to the peer takes (paths.sq).
+//
+// Its buffers start small, and grow while they are what holds the connection
+// up: over a long way, much has to be under way at once.
+use @/buffers/{Incoming, Outgoing, Spare, Span}
+use @/gaps/Gaps
+use @/pace/{Flight, MAX_FLIGHT, Patience}
+use @/paths/{Path, smaller}
+use @/time/{MILLISECOND, NEVER, SECOND}
+use @/wire/{ACK, FIN, HEADERS, MAX_SEGMENT, PSH, RST, SYN, Segment, TooLarge, dotted}
+
+/// How many bytes wait in a connection each way, at first and at most: the
+/// largest window that TCP can say without scaling, and as much as there ever
+/// is under way.
+pub const BUFFER = 65535
+pub const MAX_BUFFER = MAX_FLIGHT
+
+/// All that the buffers of a stack's connections can have beyond `BUFFER`:
+/// enough for four at full speed one way. The component's memory holds about
+/// 32 MiB, of which all the small buffers can take a good part. Without more
+/// to spare, buffers stay as they are.
+pub const SPARE = 4 * MAX_BUFFER
+
+/// How often windows are halved to fit in a segment: often enough for
+/// `MAX_BUFFER`. And the most that a peer may do so (RFC 7323).
+pub const SCALE = 5
+const MAX_SCALE = 14
+
+/// The least that is worth telling the peer: that much more room.
+const MORE_ROOM = BUFFER / 4
+
+/// How long a round trip takes at most when it is told how fast the caller
+/// reads, and how long if that is not known.
+const LONG_TRIP = SECOND
+const USUAL_TRIP = 100 * MILLISECOND
+
+/// How often to call with options that a peer may not know. If it does not
+/// answer, they may be why.
+const OPTION_TRIES = 3
+
+/// The smallest segments to send, however small ones the peer asks for, and
+/// those for a peer that does not say.
+const MIN_MSS = 64
+const DEFAULT_MSS = 536
+
+/// How long the connection may leave a peer that is quiet alone, before it
+/// asks whether that is still there, and how long that may take to answer
+/// this or anything else.
+const QUIET = 10 * SECOND
+const SILENCE = 30 * SECOND
+
+/// The same for a connection from outside that nobody accepted yet. Short,
+/// because one whose peer does not answer keeps others out.
+const CALL_QUIET = SECOND
+const CALL_SILENCE = 3 * SECOND
+
+/// How long a connection that its caller left may take to close.
+const LINGER = 10 * SECOND
+
+/// How long a closed one still answers a peer that did not hear the last
+/// acknowledgement.
+const REST = 10 * SECOND
+
+pub enum Phase {
+    /// It asked for a connection.
+    Calling,
+    /// It was asked, and said yes.
+    Called,
+    /// The peer has answered. Either side may have closed its half since.
+    Open,
+    /// Both sides have closed theirs.
+    Resting,
+    /// It does nothing any more.
+    Over,
+}
+
+pub class Connection {
+    /// The address and port on either side.
+    local: U32,
+    remote: U32,
+    local_port: U16,
+    remote_port: U16,
+    var phase: Phase,
+    /// Why it is over, unless both sides closed it.
+    var failure: Option<Str>,
+
+    // Sending. `acked` is the first place that the peer has not acknowledged,
+    // `next` the one to send next, and `top` that after the last ever sent.
+    outgoing: Outgoing,
+    /// Where larger buffers come from, and how much of it this one has.
+    spare: Spare,
+    var held: Int,
+    start: U32,
+    var acked: Int,
+    var next: Int,
+    var top: Int,
+    /// How much more the peer takes after `acked`, the most it ever took, and
+    /// the segment that said so: its place and the one it acknowledged.
+    var window: Int,
+    var max_window: Int,
+    var window_said: (Int, Int),
+    /// How often the windows were halved that the peer tells, and those it is
+    /// told. `None` if the peer does not do that.
+    var scales: Option<(Int, Int)>,
+    /// The most data that the peer takes in a segment, and how large packets
+    /// on the way there can be.
+    var peer_mss: Int,
+    path: Path,
+    /// A segment under way that is larger than the others, to see whether
+    /// such ones get there.
+    var probe: Option<Probe>,
+    flight: Flight,
+    patience: Patience,
+    /// What the peer has of that after a gap.
+    gaps: Gaps,
+    /// All before this place that is not acknowledged goes again. What the
+    /// peer says of it tells no more losses: that may be about the first time.
+    var again_to: Int,
+    /// Whether `segments` had more to give than it was asked for.
+    var has_more: Bool,
+    /// When to send again what is not acknowledged.
+    var resend_at: Int,
+    /// Whether to send the first segment again now.
+    var resends: Bool,
+    /// Whether to send although the window or a rule says to wait.
+    var is_probing: Bool,
+    /// The place after a byte whose answer is timed, and when it went out.
+    var timed: Option<(Int, Int)>,
+    /// The end of the last segment that was not full.
+    var small_end: Int,
+    var sent_at: Int,
+    /// Whether nothing more will be sent, so that FIN comes after the last
+    /// byte.
+    var is_closing: Bool,
+
+    // Receiving.
+    incoming: Incoming,
+    var their_start: U32,
+    /// Where the peer's FIN is, once that came, and whether all before it did.
+    var fin_at: Option<Int>,
+    var has_ended: Bool,
+    /// Whether our FIN went out before that.
+    var closed_first: Bool,
+    /// The end of the window that the peer knows of.
+    var edge: Int,
+    var may_sack: Bool,
+    /// Whether to acknowledge what came, and how often besides, one for each
+    /// segment that came after a gap.
+    var owes_ack: Bool,
+    var repeats: Int,
+    /// Where the last of those started, and how many others the peer was told
+    /// of.
+    var last_gap: Int,
+    var told: Int,
+    /// Where the caller was reading when that was last looked at, and when.
+    var read_to: Int,
+    var read_at: Int,
+
+    /// When `segments` was last asked for some.
+    var ran_at: Int,
+
+    // Whether the peer is there: when it was last heard, since when a
+    // question is open, how often it was asked, and when last.
+    var heard_at: Int,
+    var asked_at: Int,
+    var asks: Int,
+    var last_asked_at: Int,
+    var is_accepted: Bool,
+
+    /// When to end it, once its caller left it or while it rests.
+    var ends_at: Int,
+    var is_left: Bool,
+    /// A segment that goes out before any other: a reset, or a question.
+    var urgent: Option<Segment>,
+
+    invariant acked <= next && next <= top
+}
+
+/// A segment from one place up to another, in a packet of `size` bytes.
+record Probe { from: Int, end: Int, size: Int }
+
+/// The two ends of a connection.
+pub record Ends { local: U32, local_port: U16, remote: U32, remote_port: U16 }
+
+fn connection(ends: Ends, phase: Phase, path: Path, spare: Spare, start: U32, now: Int) -> Connection {
+    Connection {
+        local: ends.local,
+        remote: ends.remote,
+        local_port: ends.local_port,
+        remote_port: ends.remote_port,
+        phase,
+        failure: None,
+        outgoing: Outgoing(BUFFER),
+        spare,
+        held: 0,
+        start,
+        acked: 0,
+        next: 0,
+        top: 0,
+        window: 1,
+        max_window: 1,
+        window_said: (-1, 0),
+        scales: None,
+        peer_mss: DEFAULT_MSS,
+        path,
+        probe: None,
+        flight: Flight(DEFAULT_MSS),
+        patience: Patience(),
+        gaps: Gaps(),
+        again_to: 0,
+        has_more: false,
+        resend_at: NEVER,
+        resends: false,
+        is_probing: false,
+        timed: None,
+        small_end: 0,
+        sent_at: now,
+        is_closing: false,
+        incoming: Incoming(BUFFER),
+        their_start: 0,
+        fin_at: None,
+        has_ended: false,
+        closed_first: false,
+        edge: 1 + BUFFER,
+        may_sack: false,
+        owes_ack: false,
+        repeats: 0,
+        last_gap: 0,
+        told: 0,
+        read_to: 1,
+        read_at: now,
+        ran_at: now,
+        heard_at: now,
+        asked_at: NEVER,
+        asks: 0,
+        last_asked_at: now,
+        is_accepted: phase == .Calling,
+        ends_at: NEVER,
+        is_left: false,
+        urgent: None,
+    }
+}
+
+/// A connection to make. `start` is its first sequence number, which nobody
+/// outside should be able to guess.
+pub fn Connection.call(ends: Ends, path: Path, spare: Spare, start: U32, now: Int) -> Connection {
+    connection(ends, .Calling, path, spare, start, now)
+}
+
+/// The connection that `syn` asks for.
+pub fn Connection.answer(ends: Ends, syn: Segment, path: Path, spare: Spare, start: U32, now: Int) -> Connection {
+    let new = connection(ends, .Called, path, spare, start, now)
+    new.greet(syn)
+    new
+}
+
+/// Note what the peer's SYN says.
+fn Connection.greet(self, syn: Segment) {
+    self.their_start = syn.seq
+    self.peer_mss = max(syn.mss.unwrap_or(DEFAULT_MSS), MIN_MSS)
+    self.flight.set_mss(self.mss())
+    self.may_sack = syn.may_sack
+    self.scales = syn.scale.map(fn(scale) { (min(scale, MAX_SCALE), SCALE) })
+    self.window = syn.window
+    self.max_window = syn.window
+}
+
+/// The most data that a segment can have now.
+fn Connection.mss(self) -> Int {
+    min(self.peer_mss, self.path.size - HEADERS)
+}
+
+// Sequence numbers and places.
+
+fn seq(start: U32, place: Int) -> U32 {
+    start.wrapping_add(u32(place & 0xffff_ffff))
+}
+
+/// The place of `number`: of those that have it, the one closest to `near`.
+fn place(start: U32, number: U32, near: Int) -> Int {
+    near + int(number.wrapping_sub(seq(start, near)).signed())
+}
+
+/// The place that the peer sends next.
+fn Connection.expected(self) -> Int {
+    self.incoming.end + (if self.has_ended { 1 } else { 0 })
+}
+
+// What arrives.
+
+/// Whether this is the connection that `segment`, from `remote`, is for.
+pub fn Connection.is_for(self, segment: Segment, remote: U32) -> Bool {
+    segment.target == self.local_port && segment.source == self.remote_port && remote == self.remote
+}
+
+/// Whether `news` is of a segment that is under way here. A stranger who makes
+/// up such news would have to guess where that is.
+pub fn Connection.has_sent(self, news: TooLarge) -> Bool {
+    let at = place(start: self.start, number: news.seq, near: self.acked)
+    self.phase == .Open && news.source == self.local && news.source_port == self.local_port &&
+        news.target == self.remote && news.target_port == self.remote_port &&
+        self.acked <= at && at < self.top && at + news.size - HEADERS <= self.top
+}
+
+/// Who the peer is: `192.0.2.1:50000`.
+pub fn Connection.peer(self) -> Str {
+    "{dotted(self.remote)}:{self.remote_port}"
+}
+
+/// Take in `segment`.
+pub fn Connection.arrive(self, segment: Segment, now: Int) {
+    match self.phase {
+        .Over => {}
+        .Calling => self.arrive_first(segment, now),
+        .Called | .Open | .Resting => self.arrive_next(segment, now),
+    }
+}
+
+fn Connection.hear(self, now: Int) {
+    self.heard_at = now
+    self.asked_at = NEVER
+    self.asks = 0
+}
+
+/// Take in the answer to our SYN.
+fn Connection.arrive_first(self, segment: Segment, now: Int) {
+    let acked = place(start: self.start, number: segment.ack, near: self.acked)
+    if segment.has(ACK) && (acked != 1 || self.top == 0) {
+        // It answers an older connection.
+        if !segment.has(RST) {
+            self.urgent = Some(self.reset_at(segment.ack))
+        }
+        return
+    }
+    if segment.has(RST) {
+        if segment.has(ACK) {
+            self.fail("the connection was refused")
+        }
+        return
+    }
+    if !segment.has(SYN) {
+        return
+    }
+    self.hear(now)
+    self.greet(segment)
+    self.owes_ack = true
+    if segment.has(ACK) {
+        self.advance(acked: 1, now)
+        self.phase = .Open
+    } else {
+        // Both called at the same time.
+        self.next = 0
+        self.phase = .Called
+    }
+}
+
+/// A reset for a peer that expects `number`.
+fn Connection.reset_at(self, number: U32) -> Segment {
+    Segment { source: self.local_port, target: self.remote_port, seq: number, flags: RST, data: bytes(0) }
+}
+
+fn Connection.arrive_next(self, segment: Segment, now: Int) {
+    let expected = self.expected()
+    let at = place(start: self.their_start, number: segment.seq, near: expected)
+    let is_wanted = at == expected || if segment.len() == 0 {
+        expected < at && at <= self.edge
+    } else {
+        at < self.edge && at + segment.len() > expected
+    }
+    if segment.has(RST) {
+        // A stranger who guesses may get into the window, but not to the
+        // very place. The peer, asked again, does.
+        if at == expected {
+            self.fail(if self.phase == .Called { "the connection was refused" } else { "the connection was reset" })
+        } else if is_wanted {
+            self.owes_ack = true
+        }
+        return
+    }
+    self.hear(now)
+    if !is_wanted || segment.has(SYN) {
+        self.owes_ack = true
+        if self.phase == .Resting {
+            self.ends_at = now + REST
+        }
+        return
+    }
+    if segment.has(ACK) && self.arrive_ack(segment, at, now) {
+        self.arrive_data(segment, at)
+        self.settle(now)
+    }
+}
+
+/// Take in what `segment` acknowledges, and its window. Gives whether the
+/// rest of it counts too.
+fn Connection.arrive_ack(self, segment: Segment, at: Int, now: Int) -> Bool {
+    let acked = place(start: self.start, number: segment.ack, near: self.acked)
+    if self.phase == .Called {
+        if acked != 1 || self.top == 0 {
+            self.urgent = Some(self.reset_at(segment.ack))
+            return false
+        }
+        self.phase = .Open
+    }
+    if acked > self.top {
+        // It was never sent.
+        self.owes_ack = true
+        return false
+    }
+    let window = segment.window << self.scales.map(fn(scales) { scales.0 }).unwrap_or(0)
+    let is_repeat = acked == self.acked
+    if acked > self.acked {
+        self.advance(acked, now)
+    }
+    // Those of a peer that tells what it has count only if they tell more:
+    // others may be for what went twice.
+    let says_more = self.hear_sacks(segment.sacks)
+    let says_nothing = segment.len() == 0 && window == self.window && segment.sacks.len() == 0
+    if self.window > 0 && self.top > self.acked {
+        self.look_for_loss(is_repeat: is_repeat && (says_more || says_nothing))
+    }
+    let (said_at, said_ack) = self.window_said
+    if acked >= self.acked && (at > said_at || (at == said_at && acked >= said_ack)) {
+        if self.window == 0 && window > 0 {
+            // What went out to ask for room was not taken.
+            self.probe = None
+            self.go_again()
+            self.resend_at = NEVER
+        }
+        self.window = window
+        self.max_window = max(self.max_window, window)
+        self.window_said = (at, acked)
+    }
+    true
+}
+
+/// Note what the peer has after a gap. Gives whether any of that is news.
+/// What makes no sense is no news: it was never sent, or is acknowledged.
+fn Connection.hear_sacks(self, sacks: List<(U32, U32)>) -> Bool {
+    var is_news = false
+    if !self.may_sack {
+        return false
+    }
+    for (first, end) in sacks {
+        let from = place(start: self.start, number: first, near: self.acked)
+        let to = place(start: self.start, number: end, near: self.acked)
+        if self.acked < from && from < to && to <= self.top && self.gaps.add(Span { from, to }) {
+            is_news = true
+        }
+    }
+    is_news
+}
+
+/// Begin to make up for a loss if there is one, by what the peer says.
+/// `is_repeat` says that it acknowledged the same again.
+fn Connection.look_for_loss(self, is_repeat: Bool) {
+    let is_third = is_repeat && self.flight.repeat()
+    let is_lost = is_third || self.gaps.lost_end(self.flight.mss) > self.acked
+    if !is_lost || self.flight.recover is Some(_) || self.acked < self.again_to {
+        return
+    }
+    let is_probe = match self.probe {
+        Some(probe) => probe.from == self.acked && self.gaps.is_first_lost(end: probe.end, mss: self.flight.mss),
+        None => false,
+    }
+    let knows_gaps = self.gaps.had.len() > 0
+    self.flight.lose(under_way: self.top - self.acked, end: self.top, is_probe, knows_gaps)
+    self.gaps.begin()
+    self.resends = true
+}
+
+/// Everything that is not acknowledged goes again, but for what the peer
+/// says it has.
+fn Connection.go_again(self) {
+    self.flight.recovered()
+    self.resends = false
+    self.next = self.acked
+    self.small_end = self.acked
+    self.again_to = self.top
+}
+
+/// The peer has all before `acked`.
+fn Connection.advance(self, acked: Int, now: Int) {
+    let count = acked - self.acked
+    let under_way = self.top - self.acked
+    self.acked = acked
+    self.gaps.advance(acked)
+    // It can have more than was sent again since.
+    self.next = max(self.next, acked)
+    self.outgoing.free(min(acked, self.outgoing.end))
+    if let Some((end, sent_at)) = self.timed and acked >= end {
+        // If nobody ran the stack for a while, the answer may have
+        // waited here for most of the time.
+        if now - self.ran_at <= SECOND {
+            self.patience.learn(now - sent_at)
+        }
+        self.timed = None
+    }
+    self.patience.tries = 0
+    if let Some(probe) = self.probe and acked >= probe.end {
+        self.path.passed(probe.size)
+        self.probe = None
+    }
+    if acked == 1 {
+        // That was only our SYN.
+        self.resend_at = NEVER
+        return
+    }
+    // After a time-out, much of it may have got there long ago, which says
+    // little of what the network takes now. One answer may be for many
+    // segments otherwise too, but then all of them just got there (RFC 3465).
+    let fresh = if acked <= self.again_to { min(count, 2 * self.flight.mss) } else { count }
+    self.resends = self.flight.advance(count: fresh, place: acked, under_way)
+    self.resend_at = if self.top > acked { now + self.patience.wait() } else { NEVER }
+}
+
+/// Take in the data of `segment`, which starts at `at`, and its FIN.
+fn Connection.arrive_data(self, segment: Segment, at: Int) {
+    let end = at + segment.data.len()
+    if segment.data.len() > 0 && !self.has_ended {
+        let before = self.incoming.end
+        self.incoming.put(at, segment.data)
+        if at > before {
+            self.repeats += 1
+            self.last_gap = at
+        } else {
+            self.owes_ack = true
+        }
+    }
+    if segment.has(FIN) && end <= self.edge {
+        self.fin_at = Some(end)
+        self.owes_ack = true
+    }
+    if !self.has_ended && self.fin_at == Some(self.incoming.end) {
+        self.has_ended = true
+        self.closed_first = self.top > self.outgoing.end
+    }
+}
+
+/// Whether the peer has our FIN.
+fn Connection.is_closed(self) -> Bool {
+    self.is_closing && self.acked > self.outgoing.end
+}
+
+/// Once both sides have closed, it is over. The side that closed first rests
+/// before that, because the other may ask again whether it knows.
+fn Connection.settle(self, now: Int) {
+    if self.phase == .Open && self.has_ended && self.is_closed() {
+        if self.closed_first {
+            self.phase = .Resting
+            self.ends_at = now + REST
+        } else {
+            self.end()
+        }
+    }
+}
+
+fn Connection.fail(self, why: Str) {
+    self.failure = Some(why)
+    self.end()
+}
+
+/// It is over. Its caller may keep it for long, so only what is left to read
+/// stays in memory.
+pub fn Connection.end(self) {
+    self.phase = .Over
+    self.outgoing.empty()
+    if self.is_left { self.incoming.empty() } else { self.incoming.shrink() }
+    self.settle_memory()
+}
+
+/// Take what the buffers have beyond `BUFFER` from the spare memory, or give
+/// it back.
+fn Connection.settle_memory(self) {
+    let now_held = max(self.outgoing.size() - BUFFER, 0) + max(self.incoming.size() - BUFFER, 0)
+    self.spare.left += self.held - now_held
+    self.held = now_held
+}
+
+/// The next size of a buffer that has `size`, or `size` if it cannot grow.
+fn Connection.larger(self, size: Int) -> Int
+    ensures result >= size
+{
+    let more = min(2 * size, MAX_BUFFER)
+    if more > size && more - size <= self.spare.left { more } else { size }
+}
+
+/// Have more room for what comes if the peer may be waiting for that: if the
+/// caller reads more than half of the buffer in the time of a round trip.
+fn Connection.fit_incoming(self, now: Int) {
+    let usual = self.patience.usual
+    let trip = min(if usual == 0 { USUAL_TRIP } else { usual }, LONG_TRIP)
+    let time = now - self.read_at
+    if time < trip {
+        return
+    }
+    let count = min(self.incoming.first - self.read_to, 2 * MAX_BUFFER)
+    self.read_to = self.incoming.first
+    self.read_at = now
+    let size = self.incoming.size()
+    let larger = self.larger(size)
+    if self.scales is Some(_) && larger > size && count * trip / time > size / 2 {
+        self.incoming.grow(larger)
+        self.settle_memory()
+        self.owes_ack = true
+    }
+}
+
+/// Have more room for what the caller sends if that is full, and most of it
+/// is under way. Give it back once nothing was for a while.
+fn Connection.fit_outgoing(self, now: Int) {
+    let size = self.outgoing.size()
+    let larger = self.larger(size)
+    let is_full = self.outgoing.room() < self.flight.mss && self.next - self.acked > size / 2
+    if is_full && larger > size {
+        self.outgoing.resize(larger)
+        self.settle_memory()
+    } else if size > BUFFER && self.outgoing.room() == size && now - self.sent_at > QUIET {
+        self.outgoing.resize(BUFFER)
+        self.settle_memory()
+    }
+}
+
+// What to send.
+
+/// When `segments` has something next, unless something arrives before or
+/// the caller does something.
+pub fn Connection.next_due(self) -> Int {
+    if self.phase == .Over {
+        return if self.urgent is Some(_) { 0 } else { NEVER }
+    }
+    if self.owes_ack || self.repeats > 0 || self.resends || self.has_more || self.urgent is Some(_) {
+        return 0
+    }
+    min(min(self.resend_at, self.ends_at), min(self.next_ask(), self.silent_at()))
+}
+
+/// When the peer has not answered for too long. After a time when nobody
+/// asked, one question is not enough, and the last one needs time too.
+fn Connection.silent_at(self) -> Int {
+    if self.asks < 2 {
+        return NEVER
+    }
+    max(self.asked_at + (if self.is_accepted { SILENCE } else { CALL_SILENCE }), self.last_asked_at + SECOND)
+}
+
+/// When to ask whether the peer is there. Not while data is under way:
+/// sending that again asks too.
+fn Connection.next_ask(self) -> Int {
+    if self.phase != .Open || self.top > self.acked {
+        return NEVER
+    }
+    let since = if self.asks == 0 { self.heard_at } else { self.last_asked_at }
+    since + (if self.is_accepted { QUIET } else { CALL_QUIET })
+}
+
+/// The segments to send now, at most about `most`.
+pub fn Connection.segments(self, most: Int, now: Int) -> List<Segment> {
+    self.look_at_clock(now)
+    self.ran_at = now
+    var out: List<Segment> = []
+    if let Some(segment) = self.urgent {
+        self.urgent = None
+        out.push(segment)
+    }
+    match self.phase {
+        .Over => return out,
+        .Calling | .Called => if self.next == 0 {
+            out.push(self.syn(now))
+        }
+        .Open | .Resting => {
+            self.follow_path(now)
+            self.fit_incoming(now)
+            if self.resends {
+                self.resends = false
+                self.lose_probe()
+                out.push(self.first_again(now))
+            }
+            while out.len() < most {
+                match self.next_segment(now) {
+                    Some(segment) => out.push(segment),
+                    None => break,
+                }
+            }
+            self.has_more = out.len() >= most
+            self.fit_outgoing(now)
+        }
+    }
+    // Every segment acknowledges what came. Those for a gap are extra: the
+    // peer counts them.
+    if out.len() == 0 && self.owes_ack && self.phase != .Calling {
+        self.repeats += 1
+    }
+    for _ in 0..min(self.repeats, max(most - out.len(), 1)) {
+        out.push(self.segment(self.next, flags: ACK, data: bytes(0)))
+    }
+    self.repeats = 0
+    self.owes_ack = false
+    out
+}
+
+fn Connection.look_at_clock(self, now: Int) {
+    if self.phase == .Over {
+        return
+    }
+    if now >= self.ends_at {
+        if self.phase == .Resting {
+            self.end()
+        } else {
+            self.abort("the peer did not close the connection")
+        }
+        return
+    }
+    if now >= self.silent_at() {
+        self.abort("the connection timed out")
+        return
+    }
+    if now >= self.resend_at {
+        self.time_out(now)
+    }
+    if now >= self.next_ask() {
+        self.ask(now)
+        // Something from before what it expects makes a peer answer.
+        self.urgent = Some(self.segment(self.acked - 1, flags: ACK, data: bytes(0)))
+    }
+}
+
+/// The first segment under way is lost. If that was the probe, its size is
+/// too much.
+fn Connection.lose_probe(self) {
+    if let Some(probe) = self.probe {
+        if probe.from == self.acked {
+            self.path.failed(probe.size)
+        }
+        // If it goes again, it does in segments of the usual size.
+        self.probe = None
+    }
+}
+
+/// Send segments of the size that the path takes now.
+fn Connection.follow_path(self, now: Int) {
+    let mss = self.mss()
+    let is_less = mss < self.flight.mss
+    if mss != self.flight.mss {
+        self.flight.resize(mss)
+    }
+    // If nobody said so, those of this connection may get there after all.
+    if is_less && self.path.is_told && self.top > self.acked {
+        // Those under way were too large.
+        self.probe = None
+        self.go_again()
+        self.timed = None
+        self.resend_at = now + self.patience.wait()
+    }
+}
+
+/// Something goes out that the peer has to answer.
+fn Connection.ask(self, now: Int) {
+    self.asked_at = min(self.asked_at, now)
+    self.asks += 1
+    self.last_asked_at = now
+}
+
+/// No answer came in time.
+fn Connection.time_out(self, now: Int) {
+    self.ask(now)
+    self.patience.tries += 1
+    self.resend_at = now + self.patience.wait()
+    self.timed = None
+    self.lose_probe()
+    if self.top > self.acked && self.window > 0 {
+        self.flight.time_out(self.top - self.acked)
+        // Once may be bad luck. If it is not the size, a probe finds that out
+        // as soon as anything gets there again.
+        let size = min(self.top - self.acked, self.flight.mss) + HEADERS
+        if self.patience.tries is 2 | 4 && smaller(size) < size {
+            self.path.guess(size: smaller(size), now)
+        }
+    }
+    if self.patience.tries > 1 {
+        // The peer may not have what it said any more.
+        self.gaps.forget()
+    }
+    // Everything since goes again, a little at a time at first. If the peer
+    // has some of it, its answer says so.
+    self.go_again()
+    self.is_probing = self.phase == .Open
+}
+
+/// The segment with `data` for `at`, which is what goes out for the first
+/// time or again.
+fn Connection.segment(self, at: Int, flags: U8, data: Bytes) -> Segment {
+    let expected = self.expected()
+    // A little more room is not worth telling: the peer would send as little.
+    if self.incoming.limit() - self.edge >= MORE_ROOM {
+        self.edge = self.incoming.limit()
+    }
+    Segment {
+        source: self.local_port,
+        target: self.remote_port,
+        seq: seq(self.start, at),
+        ack: seq(self.their_start, expected),
+        flags,
+        window: min(max(self.edge - expected, 0) >> self.scales.map(fn(scales) { scales.1 }).unwrap_or(0), BUFFER),
+        sacks: if self.may_sack && data.len() == 0 { self.sacks() } else { [] },
+        data,
+    }
+}
+
+/// What came after a gap, as many as fit in the options: the last first, and
+/// then others in turn, so that the peer hears of all.
+fn Connection.sacks(self) -> List<(U32, U32)> {
+    let last = self.last_gap
+    let is_last = fn(span: Span) { span.from <= last && last < span.to }
+    let spans = self.incoming.spans
+    let others = spans.iter().filter(fn(span) { !is_last(span) }).to_list()
+    let count = min(others.len(), 3)
+    let first = if others.len() > 0 { self.told % others.len() } else { 0 }
+    self.told = first + count
+    let next = (0..count).iter().map(fn(i) { others[(first + i) % others.len()] }).to_list()
+    (spans.iter().filter(is_last).to_list() + next).iter().map(fn(span) {
+        (seq(self.their_start, span.from), seq(self.their_start, span.to))
+    }).to_list()
+}
+
+/// Our SYN, which acknowledges the peer's if that called.
+fn Connection.syn(self, now: Int) -> Segment {
+    self.note_sent(end: 1, now)
+    let is_called = self.phase == .Called
+    let flags = if is_called { SYN | ACK } else { SYN }
+    let offers = !is_called && self.patience.tries < OPTION_TRIES
+    let plain = self.segment(0, flags, data: bytes(0))
+    Segment {
+        ack: if is_called { plain.ack } else { u32(0) },
+        // Nobody knows yet how to read one that was halved.
+        window: BUFFER,
+        mss: Some(MAX_SEGMENT),
+        scale: if offers || self.scales is Some(_) { Some(SCALE) } else { None },
+        may_sack: offers || self.may_sack,
+        ..plain
+    }
+}
+
+/// Everything before `end` went out.
+fn Connection.note_sent(self, end: Int, now: Int) {
+    // While it makes up for a loss, answers wait for that.
+    if self.timed == None && end > self.top && self.flight.recover is None {
+        self.timed = Some((end, now))
+    }
+    if self.resend_at == NEVER {
+        self.resend_at = now + self.patience.wait()
+    }
+    self.next = max(self.next, end)
+    self.top = max(self.top, end)
+    self.sent_at = now
+}
+
+/// The first segment that is not acknowledged, again.
+fn Connection.first_again(self, now: Int) -> Segment {
+    // What was not sent yet waits for its turn, but for FIN.
+    let left = self.gaps.end_of(at: self.acked, end: min(self.outgoing.end, self.top)) - self.acked
+    let size = min(max(left, 0), self.flight.mss)
+    // How long the answer takes says nothing now: to which of the two is it?
+    self.timed = None
+    self.resend_at = now + self.patience.wait()
+    let segment = self.data_segment(at: self.acked, size)
+    self.gaps.resent = self.acked + segment.len()
+    self.note_sent(end: self.gaps.resent, now)
+    segment
+}
+
+/// The segment with `size` bytes from `at`, and FIN if nothing comes after
+/// them.
+fn Connection.data_segment(self, at: Int, size: Int) -> Segment {
+    let is_last = at + size == self.outgoing.end
+    let fin = if is_last && self.is_closing { FIN } else { u8(0) }
+    let hurry = if is_last && size > 0 { PSH } else { u8(0) }
+    self.segment(at, flags: ACK | hurry | fin, data: self.outgoing.read(place: at, len: size))
+}
+
+/// How many bytes are on their way, as far as that is known.
+fn Connection.under_way(self) -> Int {
+    if self.flight.recover is None {
+        self.gaps.missing(from: self.acked, to: self.next)
+    } else if self.flight.knows_gaps {
+        self.gaps.under_way(acked: self.acked, top: self.top, mss: self.flight.mss)
+    } else {
+        self.next - self.acked
+    }
+}
+
+/// How many bytes may go after `next` now.
+fn Connection.room(self) -> Int {
+    min(self.acked + self.window - self.next, self.flight.limit - self.under_way())
+}
+
+/// The next segment, if one may go now. While making up for a loss, what is
+/// lost goes before what is new, and that before what may be lost too.
+fn Connection.next_segment(self, now: Int) -> Option<Segment> {
+    let mss = self.flight.mss
+    let fills = self.flight.recover is Some(_) && self.flight.knows_gaps
+    let gap = if fills { self.gaps.next(acked: self.acked, mss, is_eager: false) } else { None }
+    if gap is Some(_) {
+        return self.fill(gap, now)
+    }
+    let new = self.new_segment(now)
+    if new is Some(_) || !fills {
+        return new
+    }
+    let maybe = self.fill(self.gaps.next(acked: self.acked, mss, is_eager: true), now)
+    if maybe is Some(_) {
+        return maybe
+    }
+    let resent = self.gaps.resent
+    let end = self.fill(self.gaps.end_to_resend(acked: self.acked, top: self.top, mss), now)?
+    // What is before the end did not go again, and may be lost too.
+    self.gaps.resent = resent
+    self.gaps.is_end_resent = true
+    Some(end)
+}
+
+/// The start of `gap` again, if there is one and that may go now.
+fn Connection.fill(self, gap: Option<Span>, now: Int) -> Option<Segment> {
+    let at = gap?.from
+    let mss = self.flight.mss
+    // FIN has a place too, but no byte.
+    let size = min(max(min(gap?.to, self.outgoing.end) - at, 0), mss)
+    if self.flight.limit - self.under_way() < mss || at + size > self.acked + self.window {
+        return None
+    }
+    if let Some(probe) = self.probe and probe.from < at + size && at < probe.end {
+        self.path.failed(probe.size)
+        self.probe = None
+    }
+    let segment = self.data_segment(at, size)
+    self.gaps.resent = at + segment.len()
+    self.note_sent(end: self.gaps.resent, now)
+    Some(segment)
+}
+
+/// The next segment with something new, or that goes again after a time-out,
+/// if one may go now.
+fn Connection.new_segment(self, now: Int) -> Option<Segment> {
+    self.next = self.gaps.skip(self.next)
+    let at = self.next
+    let left = self.outgoing.end - at
+    if left < 0 || (left == 0 && !self.is_closing) {
+        self.is_probing = false
+        return None
+    }
+    if self.top == self.acked && now - self.sent_at > self.patience.wait() {
+        self.flight.rest()
+    }
+    let probe = self.probe_to_send(left, now)
+    let size = probe.unwrap_or(self.size_to_send(min(left, self.gaps.end_of(at, end: at + left) - at)))
+    if size < 0 {
+        if self.resend_at == NEVER {
+            // The peer may have told of its room, and that got lost.
+            self.resend_at = now + self.patience.wait()
+        }
+        return None
+    }
+    self.is_probing = false
+    let end = at + size
+    if probe is Some(_) {
+        self.probe = Some(Probe { from: at, end, size: size + HEADERS })
+    }
+    if size < self.flight.mss {
+        self.small_end = end
+    }
+    let has_fin = size == left && self.is_closing
+    let segment = self.data_segment(at, size)
+    self.note_sent(end: if has_fin { end + 1 } else { end }, now)
+    Some(segment)
+}
+
+/// How many of the `left` bytes to send as a probe, if it is time for one.
+/// Three more segments should follow it: if it gets lost, the peer's answers
+/// to them say so, and nothing has to wait. Where a caller never sends that
+/// much, the first try goes without them.
+fn Connection.probe_to_send(self, left: Int, now: Int) -> Option<Int> {
+    if self.probe is Some(_) || self.next < self.top || self.flight.recover is Some(_) || self.is_probing {
+        return None
+    }
+    let full = min(self.path.next_probe(now)? - HEADERS, self.peer_mss)
+    let followed = full + 3 * self.flight.mss
+    let (size, needed) = if left < followed && self.path.is_high_next {
+        (min(full, left), min(full, left))
+    } else {
+        (full, followed)
+    }
+    let room = self.room()
+    if size > self.flight.mss && needed <= left && needed <= room { Some(size) } else { None }
+}
+
+/// How many of the `left` bytes to send in the next segment. -1 to send none
+/// yet, not even FIN.
+fn Connection.size_to_send(self, left: Int) -> Int {
+    let full = min(left, self.flight.mss)
+    let room = self.room()
+    if self.is_probing {
+        return min(full, max(room, 1))
+    }
+    if full <= room {
+        // Bytes that do not fill a segment wait while others like them are
+        // under way: a caller that writes a few at a time would send
+        // mostly headers.
+        let is_new = self.next >= self.top
+        let waits = is_new && full < self.flight.mss && !self.is_closing && self.small_end > self.acked
+        if waits { -1 } else { full }
+    } else if room > 0 && room >= self.max_window / 2 {
+        room
+    } else {
+        -1
+    }
+}
+
+// What its caller does.
+
+/// Whether it is set up, or why it never will be.
+pub fn Connection.established(self) -> Result<Bool, Str> {
+    match self.phase {
+        .Calling | .Called => Ok(false),
+        .Open | .Resting => Ok(true),
+        .Over => self.failure.map(fn(why) { Err(why) }).unwrap_or(Ok(true)),
+    }
+}
+
+/// Whether nothing can be sent any more.
+fn Connection.is_mute(self) -> Bool {
+    self.is_closing || self.phase == .Over
+}
+
+/// Queue as much of `data` as fits. Gives how much that is.
+pub fn Connection.send(self, data: Bytes) -> Result<Int, Str> {
+    if self.is_mute() {
+        return Err(self.failure.unwrap_or("the connection is closed"))
+    }
+    Ok(self.outgoing.add(data))
+}
+
+/// Whether `send` takes some bytes, or fails.
+pub fn Connection.has_room(self) -> Bool {
+    self.outgoing.room() > 0 || self.is_mute()
+}
+
+/// Whether `receive` has some bytes, or the end.
+pub fn Connection.is_ready(self) -> Bool {
+    self.incoming.ready() > 0 || self.has_ended || self.phase == .Over
+}
+
+/// The next bytes that came, `max_len` at most, and none if there are none
+/// yet. None at the end: the peer closed its side.
+pub fn Connection.receive(self, max_len: Int) -> Result<Option<Bytes>, Str> {
+    if self.incoming.ready() == 0 {
+        if self.has_ended {
+            return Ok(None)
+        }
+        if let Some(why) = self.failure {
+            return Err(why)
+        }
+        return Ok(if self.phase == .Over { None } else { Some(bytes(0)) })
+    }
+    let data = self.incoming.take(max_len)
+    if self.phase == .Over && self.incoming.ready() == 0 {
+        self.incoming.shrink()
+        self.settle_memory()
+    }
+    if self.incoming.limit() - self.edge >= MORE_ROOM {
+        self.owes_ack = true
+    }
+    Ok(Some(data))
+}
+
+/// Send nothing after what was queued. If that is nothing, there is no need
+/// for a connection that is not set up yet.
+pub fn Connection.close(self) {
+    self.is_closing = true
+    if self.phase == .Calling && self.outgoing.end == 1 {
+        self.end()
+    }
+}
+
+/// Its caller is done with it: it closes, and is reset if the peer takes too
+/// long to close it too. Nobody reads what still comes, so a peer that has much
+/// to send soon has to stop.
+pub fn Connection.leave(self, now: Int) {
+    self.close()
+    self.is_left = true
+    if self.phase == .Over {
+        self.incoming.empty()
+        self.settle_memory()
+    }
+    self.ends_at = min(self.ends_at, now + LINGER)
+}
+
+/// Its caller took it: the peer may be quiet for longer now.
+pub fn Connection.accept(self) {
+    self.is_accepted = true
+}
+
+/// End it at once.
+pub fn Connection.abort(self, why: Str) {
+    if self.phase is .Called | .Open {
+        self.urgent = Some(self.segment(self.next, flags: RST | ACK, data: bytes(0)))
+    }
+    self.fail(why)
+}

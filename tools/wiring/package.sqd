@@ -1,0 +1,3 @@
+// Works out how the services in the boot image are linked (main.sq).
+// squire-mkimage runs it on the host as it builds the image.
+package: "squire:wiring@0.1.0"

@@ -67,6 +67,16 @@ _start:
     msr     cpacr_el1, x1
     isb
 
+    // If the core can (ID_AA64PFR0_EL1.DIT), have it take the same time for
+    // arithmetic whatever the numbers are, which code on `Secret`s needs. It
+    // stays so: exceptions keep PSTATE.DIT, and returning puts it back. Older
+    // cores, such as the Cortex-A72, have no such choice.
+    mrs     x1, id_aa64pfr0_el1
+    ubfx    x1, x1, #48, #4
+    cbz     x1, 1f
+    .inst   0xd503415f              // msr dit, #1
+1:
+
     // Two stacks: the kernel runs on SP_EL0, and exceptions are taken on
     // SP_EL1. Each has an unmapped guard page below it once the MMU is on,
     // so a kernel stack overflow faults onto a healthy stack and panics

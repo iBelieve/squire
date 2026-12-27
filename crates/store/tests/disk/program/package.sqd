@@ -1,0 +1,4 @@
+// What the tests in ../main.rs use lib/disk with.
+package: "squire:disk-program@0.1.0"
+
+library disk { path: "../../../../../lib/disk" }

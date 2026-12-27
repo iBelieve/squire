@@ -148,6 +148,44 @@ interface swapper {
   swap: func();
 }
 
+/// One that a file both uses and serves.
+interface relay {
+  echo-char: func(c: char) -> char;
+}
+
+/// One that cannot have several providers (`use every`), as each has a `provider-name`.
+interface named {
+  provider-name: func() -> string;
+}
+
+/// Another, unless they go by another name than its type.
+interface typed {
+  record typed {
+    size: u32,
+  }
+
+  get: func() -> typed;
+}
+
+/// One whose types `shelf` has, with a function of its own.
+interface books {
+  record book {
+    pages: u32,
+  }
+
+  count: func() -> u32;
+}
+
+/// One that can have several, with every kind of result.
+interface shelf {
+  use books.{book};
+
+  first: func() -> book;
+  check: func() -> result;
+  size: func() -> result<u32>;
+  clear: func() -> result<_, string>;
+}
+
 /// Resources a file makes and drops (`drops.sq`).
 world drops {
   import console;
@@ -202,6 +240,17 @@ interface waiter {
   rest: async func(n: u32);
   /// Done soon, whatever the clock says.
   soon: async func();
+  /// Done the next time the host looks.
+  next: async func();
+}
+
+interface tickets {
+  /// Something of the host's, which says when it drops.
+  resource ticket {
+    constructor(n: u32);
+    /// Gives its number, `after` ticks later.
+    number: async func(after: u32) -> u32;
+  }
 }
 
 interface tasker {
@@ -211,6 +260,7 @@ interface tasker {
   overlaps: async func() -> u32;
   /// Keeps yielding until another task's call is done.
   spins: async func() -> bool;
+  hears: async func() -> bool;
   /// Fetches `rounds` times in each of two tasks, a call of one always
   /// under way as the other's ends.
   churns: async func(rounds: u32) -> u32;
@@ -227,7 +277,30 @@ interface tasker {
   swap-held: func(name: string);
   /// Done once `raise` is called.
   until-raised: async func();
+  at-desk: async func(name: string, ticks: u32) -> u32;
   raise: func();
+  /// The next item of a list, which a Stream kept from one call to the next
+  /// goes through.
+  next-kept: async func() -> option<u32>;
+  /// Puts `n` at the end of that list.
+  add-kept: func(n: u32);
+  /// Starts work with a lamp for `ticks` ticks, and does not wait for it.
+  begin: async func(name: string, ticks: u32);
+  /// The same, with the desk.
+  begin-at-desk: async func(name: string, ticks: u32);
+  /// Waits for the first of what was begun.
+  first-result: async func() -> u32;
+  /// Stops all of it.
+  stop-jobs: func();
+  /// Waits for work that fails.
+  begin-to-fail: async func();
+  replace: async func(name: string, ticks: u32);
+  stops-after: async func(turns: u32);
+  fails-as-it-stops: async func();
+  add-hook: async func();
+  run-hooks: func();
+  /// Stops work that waits for the host.
+  stops-own: async func() -> u32;
 }
 
 /// Async functions: tasks in an export call (`tasks.sq`).
@@ -235,4 +308,44 @@ world tasks {
   import console;
   import waiter;
   export tasker;
+}
+
+interface limiter {
+  /// Work that is done in time, and work that is not.
+  in-time: async func();
+  /// What the `defer`s of stopped work do, which can take so long.
+  cleanup: async func();
+  /// The same, in work that has a limit too.
+  cleanup-in-cleanup: async func();
+  /// Work that is finished before its cleanup, beside other work.
+  after-the-others: async func();
+  in-place: async func();
+  limits-in-limits: async func();
+  /// Work in the rounds of a loop.
+  rounds: async func();
+  /// A `defer` that waits its turn for a Lock.
+  locks: async func();
+  /// A limit in work that has one.
+  nested: async func();
+  /// Work that is finished even so.
+  finished: async func();
+  /// The first of several.
+  first: async func();
+  /// Stops work whose call to the host cannot be cancelled.
+  left: async func();
+  /// Starts work whose `defer` waits for `ticks` ticks twice.
+  begin: async func(name: string, ticks: u32);
+  /// Stops all of that.
+  stop-all: func();
+  stop-and-wait: async func();
+  fails: async func();
+}
+
+/// Time limits (`limits.sq`).
+world limits {
+  import console;
+  import waiter;
+  import tickets;
+  import squire:clock/timer@0.1.0;
+  export limiter;
 }

@@ -6,18 +6,37 @@
 //! that runs into a limit of the interpreter's (steps, nesting, output)
 //! fails there, and does not run compiled, where it might never end.
 //!
+//! Functions with contracts are tried with made-up arguments too, in the
+//! interpreter (`lang/parser/property.sq`): only one that fails gets a line.
+//!
 //! It prints a line for each test, and for one that failed the error, the
 //! line it is on and what the test printed; with `--json`, one JSON object
 //! a line for each test. A file with errors shows them, as `check` does,
-//! and none of its tests run. It exits with 1 if a test failed, a file has
-//! errors or there was no test to run.
+//! and none of its tests run.
+//!
+//! Once all of a file's tests pass, it shows what they leave out, as errors
+//! too: a function that is complex and too little tested (`risky-code`:
+//! `lang/parser/risk.sq`), and one that other components can call but no test does
+//! (`untested-export`); and what only they use, but the program has
+//! (`test-only`), or nothing does (`unused-code`). Not with `--only`, which leaves tests out.
+//!
+//! With `--timing`, it runs the tests that make a secret (`secret(x)`)
+//! compiled, under Valgrind, and one fails if the time it takes shows a
+//! secret: see [`timing`]. It checks nothing else.
+//!
+//! It exits with 1 if a test failed, a file has errors or there was no test
+//! to run.
 
-use crate::{Options, checked_source, is_data};
-use lang::diag::json_str;
+use crate::{Options, checked_source, is_data, timing};
+use lang::compile::{MARKS, test_export};
+use lang::diag::{Diagnostic, json_str};
+use lang::front::wire::{Risk, TriedResult};
 use lang::package::{MANIFEST, Source, sources};
 use lang::testing::{Failure, Ran, Suite};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Mutex;
+use std::sync::mpsc::channel;
 use wasmtime::{Caller, Config, Engine, Instance, Linker, Module, Store};
 
 /// How much a compiled test may do, in WebAssembly instructions, and
@@ -27,22 +46,117 @@ const FUEL: u64 = 50_000_000_000;
 const MAX_PRINTED: usize = 16 << 20;
 
 /// The stack tests run on: the interpreter recurses deeply.
-const STACK: usize = 256 << 20;
+pub(crate) const STACK: usize = 256 << 20;
 
-pub fn run(options: Options, only: Option<String>) -> ExitCode {
-    let tests = move || {
-        let mut totals = Totals::default();
-        for file in programs(&options.files)? {
-            test_file(&file, &options, only.as_deref(), &mut totals)?;
+/// Which tests to run, and how.
+#[derive(Default)]
+pub struct Tests {
+    /// Those with this in their names.
+    pub only: Option<String>,
+    /// Watch the time they take ([`timing`]).
+    pub timing: bool,
+}
+
+impl Tests {
+    fn has(&self, name: &str) -> bool {
+        self.only.as_ref().is_none_or(|text| name.contains(text))
+    }
+}
+
+pub fn run(options: Options, tests: Tests) -> ExitCode {
+    let timing = tests.timing;
+    let tests = programs(&options.files)
+        .and_then(|files| test_files(&files, &options, &tests, |line| println!("{line}")));
+    match tests {
+        Ok(totals) => totals.finish(options.json, timing),
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(2)
         }
-        Ok(totals.finish(options.json))
-    };
-    let thread = std::thread::Builder::new().stack_size(STACK).spawn(tests);
-    let result: Result<ExitCode, String> = thread.expect("a thread").join().expect("no panic");
-    result.unwrap_or_else(|e| {
-        eprintln!("{e}");
-        ExitCode::from(2)
+    }
+}
+
+/// Test `files`, as many at once as there are processors. `show` gets the
+/// lines to print in the files' order, each as soon as those before it are
+/// there. Stops at the first file whose tests cannot run.
+fn test_files(
+    files: &[PathBuf],
+    options: &Options,
+    which: &Tests,
+    mut show: impl FnMut(String),
+) -> Result<Totals, String> {
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let (lines, shown): (Vec<_>, Vec<_>) = files.iter().map(|_| channel()).unzip();
+    let work = Mutex::new(files.iter().zip(lines));
+    let next = || work.lock().expect("no panic").next();
+    std::thread::scope(|scope| {
+        let mut threads = Vec::new();
+        for _ in 0..workers.min(files.len()) {
+            let thread = std::thread::Builder::new().stack_size(STACK);
+            let tests = || {
+                while let Some((file, lines)) = next() {
+                    let mut totals = Totals::default();
+                    let result = test_file(file, options, which, &mut totals, &|line| {
+                        // Nobody listens once a file before it could not run.
+                        let _ = lines.send(Shown::Line(line));
+                    });
+                    let _ = lines.send(Shown::End(result.map(|()| totals)));
+                }
+            };
+            threads.push(thread.spawn_scoped(scope, tests).expect("a thread"));
+        }
+        let mut totals = Totals::default();
+        for file in shown {
+            for part in file {
+                match part {
+                    Shown::Line(line) => show(line),
+                    Shown::End(Ok(more)) => totals.add(more),
+                    Shown::End(Err(e)) => {
+                        // Start no more files.
+                        work.lock().expect("no panic").by_ref().for_each(drop);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        for thread in threads {
+            thread.join().expect("no panic");
+        }
+        Ok(totals)
     })
+}
+
+/// What a file's tests give while they run.
+enum Shown {
+    /// A line to print.
+    Line(String),
+    /// They are done, or could not run.
+    End(Result<Totals, String>),
+}
+
+/// Run `f` where the interpreter can.
+fn on_large_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let thread = std::thread::Builder::new().stack_size(STACK).spawn(f);
+    thread.expect("a thread").join().expect("no panic")
+}
+
+/// How risky each function of `source`, which has no errors, is after its
+/// tests: the riskiest first. Or if a test fails, its name: what the others
+/// leave out then says little.
+pub fn risks(source: &Source, wit: &Path) -> Result<Result<Vec<Risk>, String>, String> {
+    let (source, wit) = (source.clone(), wit.to_path_buf());
+    let tests = move || {
+        let suite = suite(&source, &wit)?;
+        for (i, (name, _)) in suite.tests().enumerate() {
+            if suite.interpret(i).failure.is_some() {
+                return Ok(Err(name.to_string()));
+            }
+        }
+        let mut risks = suite.risks();
+        risks.sort_by(|a, b| b.score.total_cmp(&a.score));
+        Ok(Ok(risks))
+    };
+    on_large_stack(tests)
 }
 
 /// The programs `files` name: a folder that is no package stands for those
@@ -66,66 +180,178 @@ fn programs(files: &[String]) -> Result<Vec<PathBuf>, String> {
 struct Totals {
     passed: usize,
     failed: usize,
-    /// Files whose tests could not run.
+    /// Functions whose contracts held for made-up arguments, and those that
+    /// no made-up arguments suit.
+    held: usize,
+    unsuited: Vec<String>,
+    /// Files with errors: their tests could not run, or leave too much out.
     broken: usize,
 }
 
 impl Totals {
-    fn finish(&self, json: bool) -> ExitCode {
+    fn add(&mut self, more: Totals) {
+        self.passed += more.passed;
+        self.failed += more.failed;
+        self.held += more.held;
+        self.unsuited.extend(more.unsuited);
+        self.broken += more.broken;
+    }
+
+    fn finish(&self, json: bool, timing: bool) -> ExitCode {
         if !json {
             let broken = match self.broken {
                 0 => String::new(),
                 n => format!(", {n} file(s) with errors"),
             };
             println!("{} passed, {} failed{broken}", self.passed, self.failed);
+            if self.held > 0 {
+                println!(
+                    "{} function(s) with contracts held for made-up arguments",
+                    self.held
+                );
+            }
+            for name in &self.unsuited {
+                println!("no made-up arguments suit {name}: only its tests try it");
+            }
         }
-        if self.passed + self.failed + self.broken == 0 {
-            eprintln!("there was no test to run");
+        if self.passed + self.held + self.failed + self.broken == 0 {
+            eprintln!(
+                "there was no test to run{}",
+                if timing { " that makes a secret" } else { "" }
+            );
         }
-        match self.passed > 0 && self.failed + self.broken == 0 {
+        match self.passed + self.held > 0 && self.failed + self.broken == 0 {
             true => ExitCode::SUCCESS,
             false => ExitCode::from(1),
         }
     }
 }
 
-fn test_file(path: &Path, options: &Options, only: Option<&str>, totals: &mut Totals) -> Result<(), String> {
+/// Test one file, with `show` for each line to print.
+fn test_file(
+    path: &Path,
+    options: &Options,
+    which: &Tests,
+    totals: &mut Totals,
+    show: &dyn Fn(String),
+) -> Result<(), String> {
     let source = Source::load(path)?;
     let in_file = |e: String| format!("{}: {e}", path.display());
-    if let Err(errors) = checked_source(&source, &options.wit).map_err(in_file)? {
-        totals.broken += 1;
-        for error in &errors {
-            let (path, error) = source.place(error);
-            match options.json {
-                true => println!("{}", error.json(path)),
-                false => println!("{}", error.show(path)),
-            }
+    let checked = match checked_source(&source, &options.wit, false).map_err(in_file)? {
+        Ok(checked) => checked,
+        Err(errors) => {
+            totals.broken += 1;
+            shown(&source, &errors, options.json).for_each(show);
+            return Ok(());
         }
-        return Ok(());
-    }
+    };
     let suite = suite(&source, &options.wit).map_err(in_file)?;
     let chosen: Vec<usize> = suite
         .tests()
         .enumerate()
-        .filter(|(_, (name, _))| only.is_none_or(|text| name.contains(text)))
+        .filter(|(_, (name, _))| which.has(name))
         .map(|(i, _)| i)
         .collect();
-    if chosen.is_empty() {
-        return Ok(());
-    }
-    let compiled = Compiled::new(&suite).map_err(in_file)?;
-    for i in chosen {
-        let result = run_test(&suite, &compiled, i);
+    let mut report = |result: Outcome| {
         match result.why.is_empty() {
             true => totals.passed += 1,
             false => totals.failed += 1,
         }
         match options.json {
-            true => println!("{}", result.json()),
-            false => println!("{}", result.text()),
+            true => show(result.json()),
+            false => show(result.text()),
+        }
+    };
+    if which.timing {
+        for watched in timing::watch(&suite, &chosen).map_err(in_file)? {
+            let (name, line) = suite.tests().nth(watched.test).expect("a test");
+            let (file, line) = suite.source().place_line(line);
+            report(Outcome {
+                name: name.into(),
+                file: file.into(),
+                line,
+                why: watched.why,
+                printed: Vec::new(),
+            });
+        }
+        return Ok(());
+    }
+    if !chosen.is_empty() {
+        let compiled = Compiled::new(&suite).map_err(in_file)?;
+        for i in chosen {
+            report(run_test(&suite, &compiled, i));
         }
     }
+    let found = tried(&suite, which).map_err(in_file)?;
+    found.broken.into_iter().for_each(report);
+    totals.held += found.held;
+    totals.unsuited.extend(found.unsuited);
+    // What the tests leave out says nothing if some did not run to the end.
+    if which.only.is_none() && totals.failed == 0 {
+        let mut errors = checked.unused();
+        errors.extend(suite.untested());
+        errors.sort_by_key(|d| (d.line, d.col));
+        totals.broken += usize::from(!errors.is_empty());
+        shown(&source, &errors, options.json).for_each(show);
+    }
     Ok(())
+}
+
+/// What came of trying functions with made-up arguments.
+#[derive(Default)]
+struct Found {
+    broken: Vec<Outcome>,
+    held: usize,
+    unsuited: Vec<String>,
+}
+
+/// Try the functions of `suite` that have contracts, those that `which`
+/// names.
+fn tried(suite: &Suite, which: &Tests) -> Result<Found, String> {
+    let mut found = Found::default();
+    for one in suite.tried(which.only.as_deref())? {
+        let (file, line) = suite.source().place_line(one.line);
+        match one.result {
+            TriedResult::Held => found.held += 1,
+            TriedResult::NoCall => found.unsuited.push(format!("{} ({file}:{line})", one.name)),
+            TriedResult::Broken(broken) => {
+                let mut why = vec![broken.message];
+                why.extend(places(suite, &broken.within));
+                why.push(format!("to keep it as a test: {}", broken.test));
+                found.broken.push(Outcome {
+                    name: broken.call,
+                    file: file.into(),
+                    line,
+                    why,
+                    printed: Vec::new(),
+                });
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The functions an error happened in, a line each.
+fn places(suite: &Suite, within: &[(String, Option<u32>)]) -> Vec<String> {
+    let place = |(name, line): &(String, Option<u32>)| match line {
+        Some(line) => {
+            let (file, line) = suite.source().place_line(*line);
+            format!("in {name}, {file}:{line}")
+        }
+        None => format!("in {name}"),
+    };
+    within.iter().map(place).collect()
+}
+
+/// `errors`, in `source`, a line each to print (in JSON, with their fixes).
+pub fn shown(source: &Source, errors: &[Diagnostic], json: bool) -> impl Iterator<Item = String> {
+    errors.iter().map(move |error| {
+        let (path, placed) = source.place(error);
+        match json {
+            true => placed.json(path, source.fix(error).as_ref()),
+            false => placed.show(path),
+        }
+    })
 }
 
 fn suite(source: &Source, wit: &Path) -> Result<Suite, String> {
@@ -187,13 +413,7 @@ fn run_test(suite: &Suite, compiled: &Compiled, i: usize) -> Outcome {
     if let Some(failure) = &interpreted.failure {
         at = failure.line;
         why.push(failure.message.clone());
-        why.extend(failure.within.iter().map(|(name, line)| match line {
-            Some(line) => {
-                let (file, line) = suite.source().place_line(*line);
-                format!("in {name}, {file}:{line}")
-            }
-            None => format!("in {name}"),
-        }));
+        why.extend(places(suite, &failure.within));
         why.extend(failure.note.clone());
     }
     if !interpreted.failure.as_ref().is_some_and(|f| f.limit) {
@@ -242,13 +462,7 @@ struct Compiled {
 impl Compiled {
     fn new(suite: &Suite) -> Result<Compiled, String> {
         let wasm = suite.compile()?;
-        let mut config = Config::new();
-        config.wasm_gc(true);
-        config.wasm_function_references(true);
-        config.wasm_exceptions(true);
-        config.wasm_multibyte_array_access(true);
-        config.consume_fuel(true);
-        let engine = Engine::new(&config).map_err(|e| format!("{e:?}"))?;
+        let engine = Engine::new(&config()).map_err(|e| format!("{e:?}"))?;
         let module = Module::new(&engine, &wasm).map_err(|e| format!("compiling the tests: {e:?}"))?;
         Ok(Compiled { engine, module })
     }
@@ -257,28 +471,52 @@ impl Compiled {
     /// error.
     fn run(&self, i: usize) -> (Vec<String>, Option<String>) {
         let mut store = Store::new(&self.engine, Printed::default());
-        let result = self.call(i, &mut store);
+        let result = call(&self.module, i, &mut store);
         let error = result.unwrap_or_else(|trap| Some(format!("trap: {trap:?}")));
         (store.into_data().lines, error)
     }
+}
 
-    fn call(&self, i: usize, store: &mut Store<Printed>) -> wasmtime::Result<Option<String>> {
-        let mut linker = Linker::new(&self.engine);
-        linker.func_wrap("squire:console/console@0.1.0", "print", print)?;
-        store.set_fuel(FUEL)?;
-        let instance = linker.instantiate(&mut *store, &self.module)?;
-        let name = lang::compile::test_export(i);
-        let test = instance.get_typed_func::<(u32, u32), u32>(&mut *store, &name)?;
-        let result = test.call(&mut *store, (0, 0))?;
-        read_result(store, &instance, result)
-    }
+/// How compiled tests run.
+pub(crate) fn config() -> Config {
+    let mut config = Config::new();
+    config.wasm_gc(true);
+    config.wasm_function_references(true);
+    config.wasm_exceptions(true);
+    config.wasm_multibyte_array_access(true);
+    config.consume_fuel(true);
+    config
+}
+
+/// Run test `i` of the compiled tests `module` in an instance of its own:
+/// its error, if it fails.
+pub(crate) fn call(
+    module: &Module,
+    i: usize,
+    store: &mut Store<Printed>,
+) -> wasmtime::Result<Option<String>> {
+    let mut linker = Linker::new(module.engine());
+    linker.func_wrap("squire:console/console@0.1.0", "print", print)?;
+    linker.func_wrap(MARKS, "hide", |mut caller: Caller<'_, Printed>, value: i64| {
+        caller.data_mut().secrets += 1;
+        timing::hide(value)
+    })?;
+    linker.func_wrap(MARKS, "show", timing::show)?;
+    store.set_fuel(FUEL)?;
+    let instance = linker.instantiate(&mut *store, module)?;
+    let test = instance.get_typed_func::<(u32, u32), u32>(&mut *store, &test_export(i))?;
+    let result = test.call(&mut *store, (0, 0))?;
+    read_result(store, &instance, result)
 }
 
 /// What a compiled test printed.
 #[derive(Default)]
-struct Printed {
+pub(crate) struct Printed {
     lines: Vec<String>,
     bytes: usize,
+    /// How many numbers, Bools and bytes it made secrets, if it was compiled
+    /// to say so.
+    pub secrets: usize,
 }
 
 /// The console's `print`.
@@ -327,7 +565,10 @@ mod tests {
     /// [`run`], with the WIT files in `wit`.
     fn run_in(source: Source, wit: PathBuf) -> Vec<String> {
         let tests = move || {
-            assert_eq!(crate::check_source(&source, &wit), Ok(vec![]));
+            let mut found = crate::check_source(&source, &wit).unwrap();
+            // The tests here are short: what they call is beside them.
+            found.retain(|d| d.code != "test-only" && d.code != "unused-code");
+            assert_eq!(found, []);
             let suite = suite(&source, &wit).unwrap();
             let compiled = Compiled::new(&suite).unwrap();
             (0..suite.tests().count())
@@ -348,6 +589,107 @@ mod tests {
         shown[0].clone()
     }
 
+    /// Files run at once, but what they print comes in their order.
+    #[test]
+    fn files_are_shown_in_order() {
+        let dir = std::env::temp_dir().join(format!("squire-test-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, code: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, code).unwrap();
+            path
+        };
+        // The first takes the longest.
+        let slow = "var n = 0\nwhile n < 100000 { n += 1 }\nassert_eq(n, 1)";
+        let mut files = vec![file("slow.sq", &format!("test \"slow\" {{\n{slow}\n}}\n"))];
+        files.extend((0..9).map(|i| file(&format!("{i}.sq"), "test \"a\" { }\ntest \"b\" { }\n")));
+        let options = Options {
+            files: Vec::new(),
+            json: false,
+            wit: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit"),
+        };
+        let run = |files: &[PathBuf]| {
+            let mut lines = Vec::new();
+            let totals = test_files(files, &options, &Tests::default(), |line| lines.push(line));
+            (lines, totals.map(|t| (t.passed, t.failed, t.broken)))
+        };
+        let (lines, totals) = run(&files);
+        let missing = run(&[files[1].clone(), dir.join("missing.sq"), files[2].clone()]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(totals, Ok((18, 1, 0)));
+        assert!(lines[0].starts_with("FAIL"), "{lines:#?}");
+        let ok = |i: usize, name| format!("ok    {}: {name}", files[i].display());
+        let rest: Vec<String> = (1..10).flat_map(|i| [ok(i, "a"), ok(i, "b")]).collect();
+        assert_eq!(lines[1..], rest);
+        // What comes before a file that cannot be read is shown.
+        assert_eq!(missing.0, [ok(1, "a"), ok(1, "b")]);
+        assert!(missing.1.is_err());
+    }
+
+    /// What only tests use is an error once they pass.
+    #[test]
+    fn what_only_tests_use_is_shown() {
+        let dir = std::env::temp_dir().join(format!("squire-only-tests-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.sq");
+        let code = "use squire:clock/Clock\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(Clock.now())\n    Ok(nil)\n}\nfake Clock { fn now() -> U64 { u64(1) } }\ntest \"runs\" { help()? }\nfn help() -> Result<Nil, Str> { run([]) }\n";
+        std::fs::write(&file, code).unwrap();
+        let options = Options {
+            files: Vec::new(),
+            json: false,
+            wit: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit"),
+        };
+        let shown = |only: Option<&str>| {
+            let mut lines = Vec::new();
+            let which = Tests {
+                only: only.map(str::to_string),
+                ..Tests::default()
+            };
+            let totals = test_files(std::slice::from_ref(&file), &options, &which, |line| {
+                lines.push(line)
+            })
+            .unwrap();
+            assert_eq!((totals.passed, totals.failed), (1, 0), "{lines:?}");
+            (lines, totals.broken)
+        };
+        let (all, only) = (shown(None), shown(Some("runs")));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((all.0.len(), all.1), (2, 1), "{all:?}");
+        assert!(
+            all.0[1].contains("a.sq:8:1: type error[test-only]: only tests call help: move it to a_test.sq"),
+            "{all:?}"
+        );
+        assert_eq!((only.0.len(), only.1), (1, 0), "{only:?}");
+    }
+
+    #[test]
+    fn functions_with_contracts_are_tried() {
+        let code = "fn next(n: Int) -> Int ensures result > n { n + 1 }\nfn half(n: Int) -> Int\n    requires n % 2 == 0\n    ensures result * 2 != 6\n{\n    n / 2\n}\nfn never(n: Int) -> Int requires n > 5 && n < 5 { n }\n";
+        let found = |only: Option<&str>| {
+            let which = Tests {
+                only: only.map(String::from),
+                timing: false,
+            };
+            let run = move || {
+                let suite = suite(&Source::from(code), Path::new("wit")).unwrap();
+                let found = tried(&suite, &which).unwrap();
+                let broken: Vec<String> = found.broken.iter().map(Outcome::text).collect();
+                (broken, found.held, found.unsuited)
+            };
+            let thread = std::thread::Builder::new().stack_size(STACK).spawn(run);
+            thread.unwrap().join().unwrap()
+        };
+        let (broken, held, unsuited) = found(None);
+        assert_eq!(
+            broken,
+            [
+                "FAIL  :2: half(6)\n      half ensures result * 2 != 6, but result is 3\n      in half, :4\n      to keep it as a test: test \"half\" { let _ = half(6) }"
+            ]
+        );
+        assert_eq!((held, unsuited), (1, vec!["never (:8)".to_string()]));
+        assert_eq!(found(Some("nex")), (vec![], 1, vec![]));
+    }
+
     #[test]
     fn a_test_passes_if_its_body_ends() {
         let code = "record P { x: Int, name: Str }\nfn half(x: Int) -> Result<Int, Str> {\n    if x % 2 == 0 { Ok(x / 2) } else { Err(\"odd: {x}\") }\n}";
@@ -366,6 +708,46 @@ mod tests {
             "FAIL  :7: t\n      assert: got [\"1\"], want [\"2\"]\n      it printed:\n        a\n        b"
         );
         assert_eq!(one(code, "\nprint(half(3)?)"), "FAIL  :7: t\n      odd: 3");
+        assert_eq!(
+            one(code, "defer { print(\"cleanup\") }\nprint(half(3)?)"),
+            "FAIL  :7: t\n      odd: 3"
+        );
+    }
+
+    /// Work stops with its defers, though only a test ever stops any.
+    #[test]
+    fn a_test_can_stop_work() {
+        let code = "var is_over = false\nfn slow() -> Int {\n    defer { is_over = true }\n    for _ in 0..9 { await yield_now() }\n    1\n}";
+        let body = "let got = await first_of([fn() { await slow() }, fn() { await yield_now(); 2 }])\nassert_eq((got, is_over), (2, true))";
+        assert_eq!(one(code, body), "ok    : t");
+    }
+
+    /// A library's time limits wait with the timer of the program that uses it.
+    #[test]
+    fn a_library_can_have_time_limits() {
+        let dir = std::env::temp_dir().join(format!("squire-library-limits-{}", std::process::id()));
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("soon/package.sqd", "package: \"test:soon@0.1.0\"\n");
+        write(
+            "soon/lib.sq",
+            "pub fn soon(work: fn() -> Int) -> Option<Int> { within 5 { Some(await work()) } else { None } }\ntest \"in time\" { assert_eq(await soon(fn() { await yield_now(); 1 }), Some(1)) }\n",
+        );
+        write(
+            "p/package.sqd",
+            "package: \"test:p@0.1.0\"\nlibrary soon { path: \"../soon\" }\n",
+        );
+        write(
+            "p/main.sq",
+            "use squire:clock/Timer\nuse soon/soon\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(await soon(fn() { await yield_now(); 1 }))\n    Ok(nil)\n}\nfake Timer { fn wait_for(_ns: U64) { await yield_now() } }\ntest \"t\" { await run([])? }\n",
+        );
+        let shown = ["soon", "p"].map(|name| Source::load(&dir.join(name)).map(run).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+        let ok = |file: &str, test: &str| [format!("ok    {}: {test}", dir.join(file).display())];
+        assert_eq!(shown, [ok("soon/lib.sq", "in time"), ok("p/main.sq", "t")]);
     }
 
     #[test]
@@ -381,7 +763,7 @@ mod tests {
 
     #[test]
     fn each_test_starts_anew() {
-        let source = "let start = 1\nvar n = start\nfn bump() { n += 1 }\nprint(\"the program\")\nbump()\ntest \"a\" { bump(); assert_eq(n, 2) }\ntest \"b\" { bump(); assert_eq(n, 2) }\ntest \"c\" { print(n); assert(false, \"no\") }\n";
+        let source = "const start = 1\nvar n = start\nfn bump() { n += 1 }\nprint(\"the program\")\nbump()\ntest \"a\" { bump(); assert_eq(n, 2) }\ntest \"b\" { bump(); assert_eq(n, 2) }\ntest \"c\" { print(n); assert(false, \"no\") }\n";
         assert_eq!(
             run(Source::from(source)),
             [
@@ -406,7 +788,7 @@ mod tests {
 
     #[test]
     fn a_limit_on_comparing_is_no_difference() {
-        let code = "enum L { End, More(List<L>) }\nfn deep(n: Int) -> L { if n == 0 { End } else { More([deep(n - 1)]) } }";
+        let code = "enum L { End, More(List<L>) }\nfn deep(n: Int) -> L { if n == 0 { .End } else { .More([deep(n - 1)]) } }";
         let shown = one(code, "assert(deep(150) == deep(150), \"not equal\")");
         assert!(shown.contains("nested too deeply to compare"), "{shown}");
         assert!(!shown.contains("differ"), "{shown}");
@@ -414,8 +796,8 @@ mod tests {
 
     #[test]
     fn a_test_has_no_other_components() {
-        let source = "use squire:clock/Clock\nlet start = Clock.now()\nfn since() -> U64 { Clock.now() - start }\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(since())\n    Ok(nil)\n}\ntest \"beside it\" { assert_eq(run([]).is_ok(), true) }\ntest \"uses it\" { print(start) }\ntest \"needs none\" { assert_eq(1 + 1, 2) }\n";
-        let source = source.replace("assert_eq(run([]).is_ok(), true)", "run([])?");
+        let source = "use squire:clock/Clock\nlet start = Clock.now()\nfn since() -> U64 { Clock.now() - start }\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(since())\n    Ok(nil)\n}\ntest \"beside it\" { assert(run([]) is Ok(_), \"it runs\") }\ntest \"uses it\" { print(start) }\ntest \"needs none\" { assert_eq(1 + 1, 2) }\n";
+        let source = source.replace("assert(run([]) is Ok(_), \"it runs\")", "run([])?");
         let refused = "a test cannot call Clock.now: it is another component's (fake Clock { ... } can stand in for it)";
         assert_eq!(
             run(Source::from(source.as_str())),
@@ -458,6 +840,16 @@ mod tests {
         }
     }
 
+    /// A fake's vars can use the file's consts, wherever they are, and its own.
+    #[test]
+    fn fakes_use_consts() {
+        let fakes = "fn twice(n: U64) -> U64 { n * 2 }\nfake Clock {\n    var time = twice(FIRST) + STEP\n    var names = list(NAMES)\n    const STEP = u64(5)\n    fn now() -> U64 { time += STEP; time }\n}\nconst FIRST = u64(100)\nconst NAMES = [\"a\"]\n";
+        let test = "test \"t\" {\n    names.push(\"b\")\n    assert_eq((start, NAMES.len(), names.len()), (FIRST * 2 + STEP * 2, 1, 2))\n}\ntest \"anew\" { assert_eq(names, NAMES) }\n";
+        for source in [format!("{EGRESS}{fakes}{test}"), format!("{test}{fakes}{EGRESS}")] {
+            assert_eq!(run(with_egress(&source)), ["ok    : t", "ok    : anew"]);
+        }
+    }
+
     /// What is wrong with a fake, each at its place.
     #[test]
     fn a_fake_is_held_to_its_interface() {
@@ -471,6 +863,14 @@ mod tests {
         };
         assert_eq!(errors(EGRESS), Vec::<String>::new());
         for (fake, want) in [
+            (
+                "fake Clock {\n    let step: U64 = 500\n    fn now() -> U64 { step }\n}",
+                "2:5[use-const]: step is data fixed before the program runs, so it is a const: const step = ...",
+            ),
+            (
+                "fake Clock {\n    const STEP: U64 = 500\n    fn now() -> U64 { STEP }\n}\nfn f() { print(STEP) }",
+                "5:16[undefined]: STEP is not defined",
+            ),
             (
                 "fake Clock {\n    fn now() -> Int { 1 }\n}",
                 "2:5[fake]: the interface has Clock.now : fn() -> U64, not fn() -> Int",
@@ -497,7 +897,7 @@ mod tests {
             ),
             (
                 "fake Clock {\n    print(1)\n}",
-                "2:5[syntax]: a fake holds what stands in for the interface: functions, types, and the lets and vars they use",
+                "2:5[syntax]: a fake holds what stands in for the interface: functions, types, and the consts, lets and vars they use",
             ),
             (
                 "fn f() { fake Clock { } }",
@@ -506,7 +906,7 @@ mod tests {
             // The program has nothing of a fake's.
             (
                 "fake Clock {\n    fn set(_to: Int) { }\n}\nfn f() { Clock.set(1) }",
-                "4:16[undefined]: Clock has no static function set",
+                "4:16[test-only]: Clock.set is a fake's, so only tests can call it",
             ),
             (
                 "fake Clock {\n    var time = 1\n}\nfn f() { print(time) }",
@@ -583,7 +983,7 @@ mod tests {
         );
         write(
             "p/shelf.sq",
-            "use test:box/Boxes\nlet count = 5\npub fn look(name: Str) -> Str {\n    let found = await Boxes.find(name)\n    let size = match found.size { Small => \"small\", Big => \"big\" }\n    print(count)\n    \"{found.item.name()} {size}\"\n}\nfake Boxes {\n    var kept: List<Str> = []\n    record Note { text: Str }\n    var notes: List<Note> = []\n    resource Thing { name: Str }\n    fn Thing.new(name: Str) -> Thing { Thing { name: name } }\n    fn Thing.name(self) -> Str { self.name }\n    fn find(name: Str) -> Found {\n        notes.push(Note { text: name })\n        Found { item: Thing(name), size: Big }\n    }\n    fn keep(own item: Thing) { kept.push(item.name) }\n}\ntest \"module\" {\n    assert_eq(await look(\"a\"), \"a big\")\n    Boxes.keep(Thing(\"c\"))\n    assert_eq(kept, [\"c\"])\n    assert_eq(notes, [Note { text: \"a\" }])\n}\n",
+            "use test:box/Boxes\nconst count = 5\npub fn look(name: Str) -> Str {\n    let found = await Boxes.find(name)\n    let size = match found.size { .Small => \"small\", .Big => \"big\" }\n    print(count)\n    \"{found.item.name()} {size}\"\n}\nfake Boxes {\n    var kept: List<Str> = []\n    record Note { text: Str }\n    var notes: List<Note> = []\n    resource Thing { name: Str }\n    fn Thing.new(name: Str) -> Thing { Thing { name: name } }\n    fn Thing.name(self) -> Str { self.name }\n    fn find(name: Str) -> Found {\n        notes.push(Note { text: name })\n        Found { item: Thing(name), size: .Big }\n    }\n    fn keep(own item: Thing) { kept.push(item.name) }\n}\ntest \"module\" {\n    assert_eq(await look(\"a\"), \"a big\")\n    Boxes.keep(Thing(\"c\"))\n    assert_eq(kept, [\"c\"])\n    assert_eq(notes, [Note { text: \"a\" }])\n}\n",
         );
         let shown = Source::load(&dir.join("p")).map(|source| run_in(source, dir.join("wit")));
         let twice = {
@@ -603,6 +1003,64 @@ mod tests {
             twice[0].message.starts_with("the package has two fakes of Boxes"),
             "{twice:?}"
         );
+    }
+
+    /// Files of tests share what sets a fake up, as they can call its own
+    /// functions, and none of it is in what the package builds to.
+    #[test]
+    fn files_of_tests_share_what_sets_them_up() {
+        let dir = std::env::temp_dir().join(format!("squire-files-of-tests-{}", std::process::id()));
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let wit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit");
+        write("p/package.sqd", "package: \"test:p@0.1.0\"\n");
+        write(
+            "p/main.sq",
+            "use squire:clock/Clock\nuse @/hours/is_late\nprovide Hours {\n    fn late() -> Bool { is_late(Clock.now()) }\n}\n",
+        );
+        write(
+            "p/hours.sq",
+            "use squire:clock/Clock\npub fn is_late(at: U64) -> Bool { is_evening(at) && at <= Clock.now() }\nfn is_evening(at: U64) -> Bool { at > u64(18) }\n",
+        );
+        // The same on its own.
+        write(
+            "alone.sq",
+            "use squire:clock/Clock\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(Clock.now())\n    Ok(nil)\n}\n",
+        );
+        let load = |path: &str| Source::load(&dir.join(path)).unwrap();
+        let built = |path: &str| lang::wit::component(load(path), &wit).unwrap();
+        let without = (built("p"), built("alone.sq"));
+        write(
+            "p/setup_test.sq",
+            "use squire:clock/Clock\nfake Clock {\n    var time = u64(0)\n    fn now() -> U64 { time }\n    fn set(to: Int) { time = u64(to) }\n}\npub fn evening() { Clock.set(20) }\n",
+        );
+        write(
+            "p/main_test.sq",
+            "use @/setup_test/evening\ntest \"root\" {\n    assert(!Hours.late(), \"early\")\n    evening()\n    assert(Hours.late(), \"late\")\n}\n",
+        );
+        write(
+            "p/hours_test.sq",
+            "use @/setup_test/evening\ntest \"module\" {\n    evening()\n    assert(is_late(night) && is_evening(night), \"late\")\n}\nlet night = hour(20)\nfn hour(n: Int) -> U64 { u64(n) }\n",
+        );
+        write(
+            "alone_test.sq",
+            "fake Clock {\n    var time = u64(0)\n    fn now() -> U64 { time }\n    fn set(to: Int) { time = u64(to) }\n}\nfn at(time: Int) { Clock.set(time) }\ntest \"alone\" {\n    at(5)\n    run([])?\n    assert_eq(Clock.now(), u64(5))\n}\n",
+        );
+        let mut shown = Vec::new();
+        let mut checked = Vec::new();
+        for path in ["p", "alone.sq"] {
+            shown.extend(run_in(load(path), wit.clone()));
+            checked.extend(lang::wit::diagnostics(&load(path), &wit).unwrap());
+        }
+        let with = (built("p"), built("alone.sq"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(shown.len(), 3, "{shown:?}");
+        assert!(shown.iter().all(|s| s.starts_with("ok ")), "{shown:?}");
+        assert_eq!(checked, []);
+        assert!(with == without, "the tests are in what it builds to");
     }
 
     /// A file can name an optional interface only to say that its functions
@@ -635,9 +1093,9 @@ mod tests {
         );
         write(
             "p/once.sq",
-            "use optional test:dice/{Dice, Coin}\npub fn once() -> U32 requires Dice, Coin { Dice.roll() + Coin.flip() }\n",
+            "use optional test:dice/{Dice, Coin}\npub fn once() -> U32 requires available Dice && available Coin { Dice.roll() + Coin.flip() }\n",
         );
-        let twice = "use optional test:dice/{Dice, Coin}\nuse @/once/once\npub fn twice() -> U32\n    requires Coin,\n        Dice { once() + once() }\n";
+        let twice = "use optional test:dice/{Dice, Coin}\nuse @/once/once\npub fn twice() -> U32\n    requires available Coin &&\n        available Dice { once() + once() }\n";
         let fakes = "fake Coin { fn flip() -> U32 { u32(0) } }\nfake Dice {\n    fn roll() -> U32 { u32(3) }\n    fn both() -> U32 { Dice.roll() + Dice.roll() }\n}\ntest \"t\" { assert_eq(twice(), Dice.both()) }\n";
         write("p/twice.sq", &format!("{twice}{fakes}"));
         let shown = Source::load(&dir.join("p")).map(|source| run_in(source, dir.join("wit")));
@@ -698,6 +1156,37 @@ mod tests {
         );
     }
 
+    /// What a fake holds can be made with a library, whose own lets are set
+    /// before it, and the program's after it.
+    #[test]
+    fn a_fake_can_use_a_library() {
+        let dir = std::env::temp_dir().join(format!("squire-fake-library-{}", std::process::id()));
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("dice/package.sqd", "package: \"test:dice@0.1.0\"\n");
+        write(
+            "dice/lib.sq",
+            "const sides = 6\npub fn highest() -> Int { sides }\n",
+        );
+        write(
+            "p/package.sqd",
+            "package: \"test:p@0.1.0\"\nlibrary dice { path: \"../dice\" }\n",
+        );
+        write(
+            "p/main.sq",
+            "use squire:clock/Clock\nuse dice/highest\nlet start = Clock.now()\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(start)\n    Ok(nil)\n}\nfake Clock {\n    let time = highest()\n    fn now() -> U64 { u64(time) }\n}\ntest \"t\" { assert_eq(start, 6) }\n",
+        );
+        let shown = Source::load(&dir.join("p")).map(run);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            shown.unwrap(),
+            [format!("ok    {}: t", dir.join("p/main.sq").display())]
+        );
+    }
+
     /// A `let` that needs one that is unset for want of an import is
     /// unset too, and fails no test beside it; one that fails for another
     /// reason does.
@@ -723,11 +1212,109 @@ mod tests {
             assert!(!shown[0].contains("differ"), "{shown:?}");
             assert_eq!(shown[1], "ok    : needs none");
         }
-        let shown = file("let xs = [1]\nlet later = xs[3]");
+        let shown = file("const xs = [1]\nlet later = xs[3]");
         for shown in shown {
             assert!(shown.contains("index 3 is out of range"), "{shown}");
             assert!(!shown.contains("differ"), "{shown}");
         }
+    }
+
+    /// What the tests of `source` leave out, once they passed.
+    fn untested(source: &str) -> Vec<(u32, &'static str, String)> {
+        let source = Source::from(source);
+        let wit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit");
+        on_large_stack(move || {
+            let suite = suite(&source, &wit).unwrap();
+            for i in 0..suite.tests().count() {
+                assert_eq!(suite.interpret(i).failure, None);
+            }
+            let found = suite.untested().into_iter();
+            found.map(|d| (d.line, d.code, d.message)).collect()
+        })
+    }
+
+    #[test]
+    fn complex_code_needs_tests() {
+        let code = "fn sort_of(n: Int, big: Bool) -> Str {\n    if n < 0 { return \"less\" }\n    if n == 0 || n == 1 { return \"few\" }\n    if big && n > 9 { \"many\" } else { \"some\" }\n}\n";
+        let (complexity, ways) = (6, 10);
+        let found = untested(code);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let (line, code_name, message) = &found[0];
+        assert_eq!((*line, *code_name), (1, "risky-code"));
+        assert!(
+            message.starts_with("sort_of has a CRAP score of 42.0"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("its complexity is {complexity}")),
+            "{message}"
+        );
+        assert!(message.contains(&format!("0 of the {ways} ways")), "{message}");
+        assert!(
+            message.ends_with("the || being true on its left on line 3 and 4 more"),
+            "{message}"
+        );
+        // 36 * 0.6^3 + 6: under the limit.
+        let test = "test \"t\" {\n    assert_eq(sort_of(-1, big: false), \"less\")\n    assert_eq(sort_of(0, big: false), \"few\")\n}\n";
+        assert_eq!(untested(&format!("{code}{test}")), []);
+        // The code of a test is no function.
+        let test = "test \"t\" { for n in 0..3 { if n == 1 || n == 2 { print(n) } else { if n == 0 && n < 1 { print(0) } } } }\n";
+        assert_eq!(untested(test), []);
+    }
+
+    /// The code of fakes, and what the compiler adds to pass streams on, is
+    /// not the program's to test.
+    #[test]
+    fn only_the_program_s_own_code_counts() {
+        let branches = "if n > 0 { return 1 }\n if n > 1 { return 2 }\n if n > 2 { return 3 }\n if n > 3 { return 4 }\n if n > 4 { return 5 }\n 6";
+        let found = untested(&format!(
+            "package test:box@0.1.0\nuse squire:clock/Clock\ntrait Shape {{ fn area(self, n: Int) -> Int }}\nprovide Box {{\n    fn all() -> Stream<Bytes, Str> {{\n        print(Clock.now())\n        yield bytes(1)\n    }}\n}}\nfake Clock {{\n    record R {{ a: Int }}\n    impl Shape for R {{ fn area(self, n: Int) -> Int {{ {branches} }} }}\n    fn now() -> U64 {{ u64(0) }}\n}}\ntest \"t\" {{ for await part? in Box.all() {{ assert_eq(part.len(), 1) }} }}\n"
+        ));
+        assert_eq!(found, []);
+    }
+
+    #[test]
+    fn health_takes_tests_that_pass() {
+        let source = Source::from("test \"good\" {}\ntest \"bad\" { assert(false, \"no\") }\n");
+        let risks = risks(&source, Path::new("wit")).unwrap();
+        assert_eq!(risks.err().as_deref(), Some("bad"));
+    }
+
+    #[test]
+    fn exports_need_tests() {
+        let package = |tests: &str| {
+            untested(&format!(
+                "package test:box@0.1.0\nuse squire:clock/Clock\nprovide Box {{\n    fn one() -> Int {{ 1 }}\n    resource Thing {{ n: Int }}\n    fn Thing.new() -> Thing {{ Thing {{ n: helper() }} }}\n    fn Thing.drop(self) {{ print(self.n) }}\n    fn Thing.get(self) -> Int {{ self.n + int(Clock.now()) }}\n}}\nfn helper() -> Int {{ 2 }}\nfake Clock {{ fn now() -> U64 {{ u64(0) }} }}\n{tests}"
+            ))
+        };
+        let names = |found: Vec<(u32, &'static str, String)>| -> Vec<(u32, String)> {
+            assert!(found.iter().all(|f| f.1 == "untested-export"), "{found:?}");
+            let name = |m: String| m.split([' ', ',']).nth(3).unwrap().to_string();
+            found.into_iter().map(|(line, _, m)| (line, name(m))).collect()
+        };
+        let all = [(4, "Box.one"), (6, "Thing.new"), (8, "Thing.get")].map(|(l, n)| (l, n.to_string()));
+        assert_eq!(names(package("")), all);
+        let one = "fn through() -> Int { Box.one() }\ntest \"one\" { assert_eq(through(), 1) }\n";
+        assert_eq!(names(package(one)), all[1..]);
+        let rest = "test \"thing\" { assert_eq(Thing().get(), 2) }\n";
+        assert_eq!(names(package(&format!("{one}{rest}"))), []);
+        // No test that calls this one could pass.
+        let ends = |body: &str| {
+            untested(&format!(
+                "package test:box@0.1.0\nprovide Box {{\n    fn end(why: Str) {{ {body} }}\n}}\n"
+            ))
+        };
+        assert_eq!(names(ends("assert(false, why)")), []);
+        for body in ["assert(why == \"\", why)", "print(why)\n assert(false, why)"] {
+            assert_eq!(names(ends(body)), [(3, "Box.end".to_string())], "{body}");
+        }
+        // A world's own.
+        let app = "world squire:console/app\nfn run(_args: List<Str>) -> Result<Nil, Str> { Ok(nil) }\n";
+        assert_eq!(names(untested(app)), [(2, "run".to_string())]);
+        assert_eq!(
+            names(untested(&format!("{app}test \"it runs\" {{ run([])? }}\n"))),
+            []
+        );
     }
 
     #[test]
@@ -764,7 +1351,7 @@ mod tests {
         );
         write(
             "p/far.sq",
-            "use geometry/Point\nlet limit = 5\npub fn far(p: Point) -> Bool { p.norm() > limit }\ntest \"module\" {\n    assert_eq(limit, 5)\n    assert_eq(far(Point { x: 1, y: 2 }), true)\n}\n",
+            "use geometry/Point\nconst limit = 5\npub fn far(p: Point) -> Bool { p.norm() > limit }\ntest \"module\" {\n    assert_eq(limit, 5)\n    assert_eq(far(Point { x: 1, y: 2 }), true)\n}\n",
         );
         let shown = |package: &str| -> Vec<String> {
             run(Source::load(&dir.join(package)).unwrap())
@@ -854,8 +1441,32 @@ mod tests {
         let lang = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lang");
         let found = |path: &str| programs(&[lang.join(path).display().to_string()]).unwrap().len();
         assert_eq!(found("packages/text"), 1);
-        assert_eq!(found("examples"), 1);
+        assert_eq!(found("examples"), 2);
         assert!(found("packages") >= 4);
         assert!(programs(&["a/service.sqd".into()]).is_err());
+    }
+
+    /// What `provide` makes of an interface where a case has a resource's
+    /// name, and another a record's.
+    #[test]
+    fn a_service_s_cases_can_share_names_with_its_types() {
+        let dir = std::env::temp_dir().join(format!("squire-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        std::fs::copy(repo.join("wit/console.wit"), dir.join("console.wit")).unwrap();
+        std::fs::write(
+            dir.join("shapes.wit"),
+            "package test:shapes@0.1.0;\ninterface shapes {\n  resource thing { name: func() -> string; }\n  record box { n: u32 }\n  variant kind { thing(string), box(box) }\n  open: func(k: kind) -> thing;\n}\n",
+        )
+        .unwrap();
+        let shown = run_in(
+            Source::from(
+                "package test:impl@0.1.0\nprovide test:shapes/Shapes {\n    resource Thing { n: Str }\n    fn Thing.name(self) -> Str { self.n }\n    fn open(k: Kind) -> Thing {\n        match k { .Thing(s) => Thing { n: s }, .Box(b) => Thing { n: \"{b.n}\" } }\n    }\n}\ntest \"both\" {\n    assert_eq(Shapes.open(.Thing(\"a\")).name(), \"a\")\n    assert_eq(Shapes.open(.Box(Box { n: u32(2) })).name(), \"2\")\n}\n",
+            ),
+            dir.clone(),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(shown[0].starts_with("ok "), "{shown:?}");
     }
 }

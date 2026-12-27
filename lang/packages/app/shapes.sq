@@ -16,9 +16,9 @@ pub trait Named {
 impl Named for Shape {
     fn name(self) -> Str {
         match self {
-            Square(_) => "square",
-            Round(c) => c.name(),
-            Oblong { .. } => "oblong",
+            .Square(_) => "square",
+            .Round(c) => c.name(),
+            .Oblong { .. } => "oblong",
         }
     }
 }
@@ -30,8 +30,8 @@ pub fn describe(shape: Shape) -> Str {
 
 pub fn area(shape: Shape) -> Int {
     match shape {
-        Square(side) => side * side,
-        Round(c) => round_area(c),
-        Oblong { width, height } => width * height,
+        .Square(side) => side * side,
+        .Round(c) => round_area(c),
+        .Oblong { width, height } => width * height,
     }
 }

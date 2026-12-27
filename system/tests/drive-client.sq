@@ -1,0 +1,100 @@
+// Uses every drive there is, each a value: tools/qemu-test.sh runs it from
+// system/tests/squire.sqd, with two drives and with none, and checks what it
+// prints.
+use every squire:drive/Drives as Drive
+
+fn run(_args: List<Str>) -> Result<Nil, Str> {
+    var drives = Drive.providers()
+    if drives.len() == 2 {
+        let blue = drives.pop()
+        use_both(red: drives.pop(), blue)?
+    }
+    var left = []
+    for drive in Drive.providers() { left.push(drive.provider_name()) }
+    print("left: {if left.len() == 0 { "nothing" } else { left.join(" ") }}")
+    Ok(nil)
+}
+
+fn use_both(red: Drive, blue: Drive) -> Result<Nil, Str> {
+    let photos = red.create("photos")?
+    let _ = blue.create("photos")?
+    let music = blue.create("music")?
+    show(red)?
+    show(blue)?
+    // The folders are of one type, and each is in its own drive.
+    photos.save("a")?
+    music.save("b")?
+    print("photos holds {photos.files()?} from {red.provider_name()}")
+    print("music holds {music.files()?} from {blue.provider_name()}")
+    report("mixed", blue.has(photos).map(fn(_) { nil }))
+    report("smash failed", red.smash())
+    Ok(nil)
+}
+
+/// Why `result`, which should be an error, is one.
+fn report(what: Str, result: Result<Nil, Str>) {
+    print(match result { Ok(_) => "{what}: it worked", Err(why) => "{what}: {why}" })
+}
+
+fn show(drive: Drive) -> Result<Nil, Str> {
+    let names = drive.names()?
+    print("{drive.provider_name()} has {names.len()} folder{if names.len() == 1 { "" } else { "s" }}: {names.join(" ")}")
+    Ok(nil)
+}
+
+fake Drive {
+    var there: List<Str> = []
+    var smashed: List<Str> = []
+    var made: List<Str> = []
+
+    resource Drive { name: Str }
+    resource Folder { name: Str, drive: Str, var files: List<Str> }
+
+    fn Drive.providers() -> List<Drive> {
+        var drives = []
+        for name in there {
+            if !smashed.contains(name) { drives.push(Drive { name }) }
+        }
+        drives
+    }
+
+    fn Drive.provider_name(self) -> Str { self.name }
+
+    fn Drive.create(self, name: Str) -> Result<Folder, Str> {
+        made.push("{self.name}/{name}")
+        Ok(Folder { name, drive: self.name, files: [] })
+    }
+
+    fn Drive.names(self) -> Result<List<Str>, Str> {
+        let start = "{self.name}/"
+        Ok(made.iter().filter(fn(path) { path.starts_with(start) }).to_list())
+    }
+
+    fn Drive.has(self, folder: Folder) -> Result<Bool, Str> {
+        if folder.drive == self.name { Ok(true) } else { Err("not mine") }
+    }
+
+    fn Drive.smash(self) -> Result<Nil, Str> {
+        smashed.push(self.name)
+        Err("smashed")
+    }
+
+    fn Folder.files(self) -> Result<Str, Str> { Ok(self.files.join(" ")) }
+
+    fn Folder.save(self, name: Str) -> Result<Nil, Str> {
+        self.files.push(name)
+        Ok(nil)
+    }
+}
+
+test "it uses both drives" {
+    there = ["red", "blue"]
+    run([])?
+    assert_eq(made, ["red/photos", "blue/photos", "blue/music"])
+    assert_eq(smashed, ["red"])
+}
+
+test "it runs without any drive" {
+    run([])?
+    assert_eq(made, [])
+}

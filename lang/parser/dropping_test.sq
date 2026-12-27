@@ -1,0 +1,30 @@
+// Tests of dropping.sq.
+use @/gen_test/{gen_with, small_gen}
+
+test "a resource and what holds one drop" {
+    let gen = gen_with("resource File {{ n: Int }}\nfn File.drop(self) {{ print(self.n) }}\nresource Disk {{ file: File, more: Option<File>, all: List<File> }}")?
+    let c = gen.c
+    let disk = Ty.Named { name: "Disk", args: [] }
+    let func = c.drop(disk)?
+    assert_eq((c.drop(disk)?, c.drop_any(disk)?), (func, func + 1))
+    // Each of the types in it has a step.
+    let steps = c.helpers.keys().filter(fn(key) { key.0.starts_with("drop step") }).count()
+    assert_eq((steps, c.jobs.iter().map(fn(job) { job.name }).to_list()), (4, ["File.drop"]))
+    assert_eq((c.drop(.Bool), c.drop(function([], ret: .Nil))), (Err("a Bool is not a reference"), Err("a fn() holds no resource")))
+}
+
+test "what is owed is kept in lists" {
+    let c = small_gen().c
+    let both = [c.owe(.Unowned), c.owe(.Retired), c.settle(.Unowned), c.settle(.Retired)]
+    assert_eq([c.owe(.Unowned), c.owe(.Retired), c.settle(.Unowned), c.settle(.Retired)], both)
+}
+
+test "a failure waits until the rest is done" {
+    let gen = small_gen()
+    let first = gen.local(.Ref(1))
+    gen.guarded(first, fn() { gen.emit(.Call(9)); Ok(nil) })?
+    gen.throw_first(first)
+    let caught = [Op.LocalSet(2), .LocalGet(1), REF_IS_NULL, .If(None), .LocalGet(2), .LocalSet(1), .Plain(0x0b), .Plain(0x0b)]
+    let start = [Op.Block(None), .Block(Some(.Ref(1))), .Try { tag: 0, label: 0 }, .Call(9), .Plain(0x0b), .Br(1), .Plain(0x0b)]
+    assert_eq(gen.code, start + caught + [.LocalGet(1), REF_IS_NULL, I32_EQZ, .If(None), .LocalGet(1), .Call(1), .Plain(0), .Plain(0x0b)])
+}

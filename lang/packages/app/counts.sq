@@ -34,3 +34,5 @@ pub fn times(points: List<Point>) -> Map<Point, Int> {
     }
     seen
 }
+
+pub enum Lap { First, Middle, Last }

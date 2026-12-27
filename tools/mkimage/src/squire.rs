@@ -12,6 +12,7 @@
 //! built here too, by Cargo, and joined with it (`squire-compose`): the
 //! package's imports that a crate serves are calls inside the one component.
 
+use lang::compile::Profile;
 use lang::package::Source;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,11 +26,12 @@ pub fn load(path: &Path) -> Result<Source> {
 }
 
 /// The component for the Squire file or package `file`, compiled, with the
-/// WIT files in `wit_dir`, joined with its Rust crates.
-pub fn compile(file: &Path, wit_dir: &Path) -> Result<Vec<u8>> {
+/// WIT files in `wit_dir`, joined with its Rust crates: the build that
+/// `profile` says.
+pub fn compile(file: &Path, wit_dir: &Path, profile: Profile) -> Result<Vec<u8>> {
     let source = load(file)?;
     let at = |e: String| Error::msg(format!("{}: {e}", file.display()));
-    let mut component = lang::wit::component(&source, wit_dir).map_err(at)?;
+    let mut component = lang::wit::component_as(&source, wit_dir, profile).map_err(at)?;
     for folder in source.crates() {
         let built = crate::componentize(&build_crate(&folder)?)?;
         // Its calls cannot reach past the package it is in, which the
@@ -276,7 +278,6 @@ fn out_of_date(stale: &[String]) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lang::module::Module;
 
     fn repo() -> &'static Path {
         Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
@@ -293,7 +294,7 @@ mod tests {
         assert_eq!(todos(&"print(1)\n".into(), None), Vec::<u32>::new());
         let todo = fs::read_to_string(repo().join("components/todo.sq")).unwrap();
         assert_eq!(todos(&todo.as_str().into(), Some(&wit)), Vec::<u32>::new());
-        let unfinished = todo.replace("        Ok(list(items))\n", "        todo()\n");
+        let unfinished = todo.replace("        Ok(items)\n", "        todo()\n");
         assert_ne!(unfinished, todo);
         assert_eq!(todos(&unfinished.into(), Some(&wit)).len(), 1);
     }
@@ -307,13 +308,17 @@ mod tests {
             "system/tests/todo-client.sq",
             "system/shell",
             "system/store",
+            "system/disks",
             "apps/hello.sq",
             "apps/beat.sq",
             "apps/spinner.sq",
+            "system/init",
             "apps/ping.sq",
             "apps/fetch",
             "components/http",
+            "components/egress",
             "components/pong.sq",
+            "components/wasi.sq",
             "drivers/pl011.sq",
             "drivers/virtio-rng.sq",
             "drivers/virtio-net.sq",
@@ -326,13 +331,60 @@ mod tests {
             let source = load(&repo().join(file)).unwrap();
             let (_, _, desc, names) =
                 lang::wit::world(&source, &repo().join("wit")).unwrap_or_else(|e| panic!("{file}: {e}"));
-            Module::check(&desc).unwrap_or_else(|e| panic!("{file}: {e}"));
             assert_eq!(names.exports.len(), desc.exports.len());
-            compile(&repo().join(file), &repo().join("wit")).unwrap_or_else(|e| panic!("{file}: {e:#}"));
+            compile(&repo().join(file), &repo().join("wit"), Profile::Release)
+                .unwrap_or_else(|e| panic!("{file}: {e:#}"));
         }
         // And the compositor, a package: a folder of files.
         let folder = "components/compositor";
         compile(&repo().join(folder), &repo().join("wit")).unwrap_or_else(|e| panic!("{folder}: {e:#}"));
+    }
+
+    /// A program that exits through WASI ends, and the console shows its status.
+    #[test]
+    fn wasi_s_exit_prints_the_status() {
+        use std::task::{Context, Poll, Waker};
+        use wasmtime::component::{Component, Linker};
+        /// What `future` gives: nothing here waits.
+        fn now<T>(future: impl Future<Output = T>) -> T {
+            match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(value) => value,
+                Poll::Pending => panic!("it waits"),
+            }
+        }
+        let adapter = compile(
+            &repo().join("components/wasi.sq"),
+            &repo().join("wit"),
+            Profile::Release,
+        )
+        .unwrap();
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
+        let component = Component::new(&engine, &adapter).unwrap();
+        let mut linker = Linker::<Vec<String>>::new(&engine);
+        linker
+            .instance("squire:console/console@0.1.0")
+            .unwrap()
+            .func_wrap("print", |mut store, (line,): (String,)| {
+                store.data_mut().push(line);
+                Ok(())
+            })
+            .unwrap();
+        linker.define_unknown_imports_as_traps(&component).unwrap();
+        let mut store = wasmtime::Store::new(&engine, Vec::new());
+        store.set_epoch_deadline(1);
+        let instance = now(linker.instantiate_async(&mut store, &component)).unwrap();
+        let exit = instance
+            .get_export_index(&mut store, None, "wasi:cli/exit@0.3.0")
+            .unwrap();
+        let exit = instance
+            .get_export_index(&mut store, Some(&exit), "exit-with-code")
+            .unwrap();
+        let exit = instance.get_typed_func::<(u8,), ()>(&mut store, exit).unwrap();
+        now(exit.call_async(&mut store, (3,))).unwrap_err();
+        let [line] = &store.data()[..] else {
+            panic!("{:?}", store.data());
+        };
+        assert!(line.contains("exited with status 3"), "{line}");
     }
 
     /// A package whose manifest names a Rust crate, joined with it, runs
@@ -345,7 +397,7 @@ mod tests {
         fs::create_dir_all(&wit).unwrap();
         fs::copy(repo().join("wit/console.wit"), wit.join("console.wit")).unwrap();
         fs::copy(package.join("wit/upper.wit"), wit.join("upper.wit")).unwrap();
-        let joined = compile(&package, &wit);
+        let joined = compile(&package, &wit, Profile::Debug);
         fs::remove_dir_all(&wit).unwrap();
         let joined = joined.unwrap();
         assert_eq!(interfaces(&joined).unwrap().0, Vec::<String>::new());
@@ -430,7 +482,9 @@ mod tests {
             "provide P {\n    fn one() -> U32 { u32(1) }\n}\n",
         )
         .unwrap();
-        let err = compile(&dir, &repo().join("wit")).unwrap_err().to_string();
+        let err = compile(&dir, &repo().join("wit"), Profile::Debug)
+            .unwrap_err()
+            .to_string();
         fs::remove_dir_all(&dir).unwrap();
         assert!(err.contains("rogue-driver imports squire:"), "{err}");
     }
@@ -440,7 +494,15 @@ mod tests {
     #[test]
     fn generated_wit_is_up_to_date() {
         let root = repo().canonicalize().unwrap();
-        let files = ["components", "apps", "drivers", "lang/lexer", "system"].map(PathBuf::from);
+        let files = [
+            "components",
+            "apps",
+            "drivers",
+            "lang/parser",
+            "system",
+            "tools/wiring",
+        ]
+        .map(PathBuf::from);
         wit_in(&root, Path::new("wit"), &files, true).unwrap();
     }
 

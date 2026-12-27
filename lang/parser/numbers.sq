@@ -1,0 +1,100 @@
+// Whole numbers in code, which can be outside what any one type holds.
+use @/tree/Integer
+
+pub fn Integer.negated(self) -> Integer { Integer { negative: !self.negative && self.size > 0, size: self.size } }
+
+pub fn Integer.is_less(self, than: Integer) -> Bool {
+    match (self.negative, than.negative) {
+        (true, true) => self.size > than.size,
+        (false, false) => self.size < than.size,
+        (negative, _) => negative,
+    }
+}
+
+/// Its bits, the lowest 64: a negative number's go on as ones.
+pub fn Integer.bits(self) -> U64 { if self.negative { !(self.size - 1) } else { self.size } }
+
+/// The greatest size of a number in code.
+let MOST: U64 = 0xffff_ffff_ffff_ffff
+
+/// The number after it; itself for the greatest that code can write.
+pub fn Integer.next(self) -> Integer {
+    if self.negative {
+        Integer { negative: self.size > 1, size: self.size - 1 }
+    } else {
+        Integer { negative: false, size: if self.size == MOST { MOST } else { self.size + 1 } }
+    }
+}
+
+/// The number before it; itself for the least that code can write.
+pub fn Integer.previous(self) -> Integer {
+    if self.negative || self.size == 0 {
+        Integer { negative: true, size: if self.size == MOST { MOST } else { self.size + 1 } }
+    } else {
+        Integer { negative: false, size: self.size - 1 }
+    }
+}
+
+/// As it is written: a number, or a character if it is one's.
+pub fn Integer.shown(self, is_char: Bool = false) -> Str {
+    if is_char { "'{char(self.size)}'" } else if self.negative { "-{self.size}" } else { "{self.size}" }
+}
+
+/// `n` as code writes it.
+pub fn whole(n: Int) -> Integer { Integer { negative: n < 0, size: if n < 0 { u64(-(n + 1)) + 1 } else { u64(n) } } }
+
+test "numbers of any size" {
+    let shown = [whole(-2), whole(-1), whole(0), whole(1)].iter().map(fn(n) { "{n.previous().shown()} {n.shown()} {n.next().shown()}" })
+    assert_eq(shown.to_list(), ["-3 -2 -1", "-2 -1 0", "-1 0 1", "0 1 2"])
+    let most = Integer { negative: false, size: MOST }
+    assert_eq((most.next(), most.negated().previous(), most.previous().next()), (most, most.negated(), most))
+    assert_eq(whole(97).shown(is_char: true), "'a'")
+    let ordered = [whole(-2), whole(-1), whole(0), whole(1)]
+    for (i, n) in ordered.iter().enumerate() {
+        for (j, m) in ordered.iter().enumerate() {
+            assert_eq(n.is_less(m), i < j)
+        }
+    }
+}
+
+/// The bits of a Float, as an IEEE 754 double has them. (A NaN is the one that arithmetic
+/// gives.)
+pub fn float_bits(x: Float) -> Int {
+    if x != x {
+        return 0x7ff8 << 48
+    }
+    let sign = if x < 0.0 || (x == 0.0 && 1.0 / x < 0.0) { 1 << 63 } else { 0 }
+    var size = x.abs()
+    if size == 0.0 {
+        return sign
+    }
+    // Only an infinite one is as big as its half.
+    if size == size / 2.0 {
+        return sign | 0x7ff << 52
+    }
+    // The exponent that brings it between 1 and 2, or the least there is.
+    var exponent = 0
+    while size >= 2.0 {
+        size /= 2.0
+        exponent += 1
+    }
+    while size < 1.0 && exponent > -1022 {
+        size *= 2.0
+        exponent -= 1
+    }
+    let digits = int(size * 4503599627370496.0)
+    // A number too small for that has the exponent 0.
+    let held = if size < 1.0 { 0 } else { exponent + 1023 }
+    sign | held << 52 | digits & (1 << 52) - 1
+}
+
+test "the bits of Floats" {
+    // The least number of all, the least with all its digits, and the greatest.
+    var least = 1.0
+    for _ in 0..1022 {
+        least /= 2.0
+    }
+    assert_eq([0.0, 1.0, -2.5, 0.1, least / 4503599627370496.0, least].iter().map(float_bits).to_list(), [0, 0x3ff0 << 48, 0xc004 << 48, 0x3fb999999999999a, 1, 1 << 52])
+    assert_eq([-0.0, 1.0 / 0.0, (2.0 - 1.0 / 4503599627370496.0) * 2.0 / least].iter().map(float_bits).to_list(), [1 << 63, 0x7ff << 52, 0x7fefffffffffffff])
+    assert_eq(float_bits(0.0 / 0.0), 0x7ff8 << 48)
+}

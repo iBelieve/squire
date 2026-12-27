@@ -1,0 +1,398 @@
+// The code of strings made of parts: `"{name}: {n}"`, a part of another string, a number as
+// text.
+//
+// What a string is made of is worked out first, in order, into locals: its `TextPart`s, which
+// nothing can change any more. Then either the string is made of them, copying each once, or
+// `b.push_str(...)` adds each to the Bytes as it is, and no string is made at all. As
+// `StrBuilder.push` is small, it is compiled in place and gets the parts (in_place.sq), so
+// building text costs what is added to it, however it is written: `out.push("{n}, ")` need
+// not be `out.push(str(n))` and `out.push(", ")`.
+//
+// What a program can see is the same as if the string was made first: it fails with the same
+// message if that would be too long ($fail_added in rt.wat), and before anything else runs
+// that could be seen (`Gen.check_length`).
+use @/gen/{Binding, Gen, TextPart}
+use @/lists/MAX_LEN
+use @/ops/{I32_GT_U, I32_SUB, I64_ADD, I64_GT_U, SELECT, DROP, Op, Val}
+use @/tree/{Expr, Part}
+use @/types/Ty
+use @/structs/EXTEND_U
+
+/// The longest text put in the code itself, 8 bytes at a time, where it is added to others. A
+/// longer one is a string, made once.
+let SHORT = 16
+
+/// A string's parts so far, and the locals that hold them.
+pub class Joined {
+    var parts: List<TextPart>,
+    var locals: List<Int>,
+}
+
+pub fn Joined.new() -> Joined { Joined { parts: [], locals: [] } }
+
+/// Add text: to the last part, if that is text too.
+fn Joined.add_text(self, text: Str) {
+    if text == "" {
+        return nil
+    }
+    let last = self.parts.len() - 1
+    if let Some(.Text(before)) = self.parts.last() {
+        self.parts[last] = .Text(before + text)
+    } else {
+        self.parts.push(.Text(text))
+    }
+}
+
+fn Joined.add(self, part: TextPart) { match part { .Text(text) => self.add_text(text), _ => self.parts.push(part) } }
+
+/// Whether it is a whole string.
+fn TextPart.is_string(self) -> Bool { self is .Text(_) | .Value { ty: .Str, .. } }
+
+/// Whether a value of the type shows as text that is worked out only where it goes.
+fn Ty.shows_late(self) -> Bool { self is .Integer(_) | .Str | .Bool | .Char | .Float }
+
+/// Whether the string `expr` is made of parts, rather than there already.
+fn Gen.has_parts(self, expr: Expr) -> Bool {
+    match expr.runs() {
+        .Str(_) | .Interp(_) => true,
+        .Var(name) | .Argument(name) => self.lookup(name.means) is Some(.Text(_)),
+        .Call { callee, args } => match callee.runs() {
+            .Var(name) | .Argument(name) => name.means == "str" && args.len() == 1 && self.lookup("str") is None && !self.c.globals.contains_key("str") && !self.c.defs.fns.contains_key("str"),
+            _ => false,
+        },
+        .Method { name, .. } => name == "byte_slice" && expr.note.callee is None | Some(.Builtin),
+        _ => false,
+    }
+}
+
+/// Work out the parts of the string `expr`, if it is made of some, and add the locals that
+/// hold them to `kept`.
+pub fn Gen.text_parts(self, expr: Expr, kept: Joined) -> Result<Option<List<TextPart>>, Str> {
+    if !self.has_parts(expr) {
+        return Ok(None)
+    }
+    let joined = Joined.new()
+    self.add_parts(expr, joined)?
+    kept.keep(joined)
+    Ok(Some(take(joined.parts)))
+}
+
+/// Take over the locals of another's parts.
+fn Joined.keep(self, other: Joined) {
+    for local in other.locals {
+        self.locals.push(local)
+    }
+}
+
+/// Work out what `expr`, which `has_parts`, is made of, and add it to `to`.
+fn Gen.add_parts(self, expr: Expr, to: Joined) -> Result<Nil, Str> {
+    match expr.runs() {
+        .Str(text) => to.add_text(text),
+        .Interp(pieces) => return self.add_pieces(pieces, to),
+        .Var(name) | .Argument(name) => if let Some(.Text(parts)) = self.lookup(name.means) {
+            for part in parts {
+                to.add(part)
+            }
+        },
+        .Call { args, .. } => return self.add_shown(args[0].value, to),
+        .Method { base, args, .. } => {
+            let of = self.operand(base, to)?
+            let start = self.operand(args[0].value, to)?
+            let end = self.operand(args[1].value, to)?
+            for value in [of, start, end] {
+                self.get(value)
+            }
+            self.run("check_byte_slice")
+            to.parts.push(.Slice { of, start, end })
+        }
+        _ => return Err("internal error: text that is not made of parts"),
+    }
+    Ok(nil)
+}
+
+fn Gen.add_pieces(self, pieces: List<Part>, to: Joined) -> Result<Nil, Str> {
+    // This string's own: if it is itself a piece of a longer one, that one's length counts
+    // only once this is whole.
+    let whole = Joined.new()
+    for piece in pieces {
+        match piece {
+            .Text(text) => whole.add_text(text),
+            .Code(expr) => {
+                if !self.is_quiet(expr) {
+                    self.check_length(whole.parts)?
+                }
+                self.add_shown(expr, whole)?
+            }
+        }
+    }
+    to.keep(whole)
+    for part in whole.parts {
+        to.add(part)
+    }
+    Ok(nil)
+}
+
+/// Whether nobody can tell when `expr` is worked out and shown.
+pub fn Gen.is_quiet(self, expr: Expr) -> Bool { self.shown_ty(expr).shows_late() && self.only_reads(expr) }
+
+/// Fail if a string of `parts` would be too long: before something else runs that a program
+/// can see, as making the string first would. Most strings need no check, or only the sum of a
+/// few lengths.
+pub fn Gen.check_length(self, parts: List<TextPart>) -> Result<Nil, Str> {
+    // What the parts that are no strings add at most.
+    var others = 0
+    var is_exact = true
+    var strings = 0
+    for part in parts {
+        match part {
+            .Text(text) => { others += text.byte_len() }
+            .Value { ty: .Str, .. } | .Slice { .. } => { strings += 1 }
+            .Value { .. } => {
+                others += 32
+                is_exact = false
+            }
+        }
+    }
+    // One string is never too long by itself.
+    if others + strings * MAX_LEN <= MAX_LEN {
+        return Ok(nil)
+    }
+    self.lengths(others, parts)
+    self.emit_all([.I64(MAX_LEN), I64_GT_U])
+    let _ = self.open(.If(None))
+    if is_exact {
+        self.emit(.I32(2))
+        self.run("fail_too_long")
+    } else {
+        // Making it tells.
+        self.make_text(parts)?
+        self.emit(DROP)
+    }
+    self.close()
+    Ok(nil)
+}
+
+/// Push the lengths of the strings in `parts`, and `others`, together: in 64 bits, as those of
+/// 16 strings can be too much for 32.
+fn Gen.lengths(self, others: Int, parts: List<TextPart>) {
+    self.emit(.I64(others))
+    for part in parts {
+        match part {
+            .Value { of, ty: .Str } => {
+                self.get(of)
+                self.emit(.ArrayLen)
+            }
+            .Slice { start, end, .. } => self.slice_length(start, end),
+            _ => continue,
+        }
+        self.emit_all([EXTEND_U, I64_ADD])
+    }
+}
+
+/// Fail if the strings in `parts` are too long together, whatever the others add, before all
+/// are copied: Bytes that hold more than two of the longest strings take more memory than
+/// there may be. What makes the text finds out about the rest at its end.
+fn Gen.refuse_long(self, parts: List<TextPart>) {
+    if parts.iter().filter(fn(part) { part is .Value { ty: .Str, .. } | .Slice { .. } }).count() <= 2 {
+        return nil
+    }
+    self.lengths(others: 0, parts)
+    self.emit_all([.I64(MAX_LEN), I64_GT_U])
+    self.when(fn() {
+        self.emit(.I32(2))
+        self.run("fail_too_long")
+    })
+}
+
+/// Push how many bytes are between two places.
+fn Gen.slice_length(self, start: Binding, end: Binding) {
+    self.place(end)
+    self.place(start)
+    self.emit(I32_SUB)
+}
+
+/// Push a place in a string, an Int, as an i32.
+fn Gen.place(self, at: Binding) {
+    self.get(at)
+    self.wrap()
+}
+
+/// Work out `expr` and add its text, as `str(expr)` gives it, to `to`.
+fn Gen.add_shown(self, expr: Expr, to: Joined) -> Result<Nil, Str> {
+    let ty = self.shown_ty(expr)
+    if ty is .Str && self.has_parts(expr) {
+        return self.add_parts(expr, to)
+    }
+    if ty.shows_late() {
+        to.parts.push(.Value { of: self.operand(expr, to)?, ty })
+        return Ok(nil)
+    }
+    // What it shows can change, so its text is made now, once.
+    let text = Val.Ref(self.c.m.rt_type("bytes"))
+    let sites = self.can_suspend() && self.has_sites(expr)
+    self.resumable(sites, Some(text), fn() {
+        self.expr(expr)?
+        // A resource made just to show ends once shown.
+        if let Some(kept) = self.ends_after(expr) {
+            let value = self.local(self.val(ty))
+            self.emit(.LocalTee(value))
+            self.display(ty)?
+            self.emit(.LocalGet(value))
+            self.emit(.Call(self.c.drop(kept)?))
+            return Ok(nil)
+        }
+        self.display(ty)
+    })?
+    to.parts.push(.Value { of: self.hold(text, to), ty: .Str })
+    Ok(nil)
+}
+
+/// Work out `expr` and keep its value.
+fn Gen.operand(self, expr: Expr, to: Joined) -> Result<Binding, Str> {
+    self.expr(expr)?
+    Ok(self.hold(self.val(self.ty(expr)), to))
+}
+
+/// Take the value on the stack off it, into a local of `to` unless it is a number.
+pub fn Gen.hold(self, val: Val, to: Joined) -> Binding {
+    if let Some(number) = self.take_number() {
+        return .Constant(number)
+    }
+    let local = self.free_local(val)
+    self.emit(.LocalSet(local))
+    to.locals.push(local)
+    .Local(local)
+}
+
+/// The string `"{a}, {b}"` of these pieces.
+pub fn Gen.interpolated(self, pieces: List<Part>) -> Result<Nil, Str> {
+    let joined = Joined.new()
+    self.add_pieces(pieces, joined)?
+    self.make_text(joined.parts)?
+    self.free_locals(joined.locals)
+    Ok(nil)
+}
+
+/// Make a string of `parts`.
+pub fn Gen.make_text(self, parts: List<TextPart>) -> Result<Nil, Str> {
+    if parts.len() == 0 {
+        self.text("")
+        return Ok(nil)
+    }
+    if parts.len() == 1 {
+        return self.whole_part(parts[0])
+    }
+    if parts.len() == 2 && parts.iter().all(fn(part) { part.is_string() }) {
+        self.whole_part(parts[0])?
+        self.whole_part(parts[1])?
+        self.run("concat")
+        return Ok(nil)
+    }
+    self.refuse_long(parts)
+    self.run("text_start")
+    let text = self.free_local(.Ref(self.c.m.rt_type("buf")))
+    self.emit(.LocalSet(text))
+    self.add_all(text, parts)
+    self.run("text_made")
+    self.free_locals([text])
+    Ok(nil)
+}
+
+/// The string that is just this part.
+fn Gen.whole_part(self, part: TextPart) -> Result<Nil, Str> {
+    match part {
+        .Text(text) => self.text(text),
+        .Value { of, ty } => {
+            self.get(of)
+            return self.display(ty)
+        }
+        .Slice { of, start, end } => {
+            self.get(of)
+            self.place(start)
+            self.place(end)
+            self.run("substr")
+        }
+    }
+    Ok(nil)
+}
+
+/// `bytes.push_str(text)`, adding each part of `text` if it is made of some. If it is not,
+/// this makes no code and gives false.
+pub fn Gen.push_text(self, content: Expr, text: Expr) -> Result<Bool, Str> {
+    if content.changes_late([content, text]) || !self.has_parts(text) {
+        return Ok(false)
+    }
+    let joined = Joined.new()
+    let .Local(at) = self.operand(content, joined)? else { return Err("internal error: Bytes are not a number") }
+    self.add_parts(text, joined)?
+    self.refuse_long(joined.parts)
+    let buf = self.c.m.rt_type("buf")
+    let before = self.free_local(.I32)
+    joined.locals.push(before)
+    self.length(ty: buf, at)
+    self.emit(.LocalSet(before))
+    self.add_all(at, joined.parts)
+    self.length(ty: buf, at)
+    self.emit_all([.I32(MAX_LEN), I32_GT_U])
+    self.when(fn() {
+        self.emit_all([.LocalGet(at), .LocalGet(before)])
+        self.run("fail_added")
+    })
+    self.free_locals(joined.locals)
+    Ok(true)
+}
+
+/// Add each of `parts` to the Bytes in the local `to`.
+fn Gen.add_all(self, to: Int, parts: List<TextPart>) {
+    for part in parts {
+        if let .Text(text) = part {
+            if text.byte_len() <= SHORT {
+                for piece in bytes(text).chunks(8) {
+                    self.emit_all([.LocalGet(to), .I64(eight(piece)), .I32(piece.len())])
+                    self.run("add_short")
+                }
+                continue
+            }
+        }
+        self.emit(.LocalGet(to))
+        match part {
+            .Text(text) => {
+                self.text(text)
+                self.run("add_str")
+            }
+            .Value { of, ty: .Bool } => {
+                for (yes, no) in [(Op.I64(eight(bytes("true"))), Op.I64(eight(bytes("false")))), (Op.I32(4), Op.I32(5))] {
+                    self.emit_all([yes, no])
+                    self.get(of)
+                    self.emit(SELECT)
+                }
+                self.run("add_short")
+            }
+            .Value { of, ty } => {
+                self.get(of)
+                self.run(match ty { .Str => "add_str", .Float => "add_float", .Char => "add_char", .Integer(.U64) => "add_u64", _ => "add_int" })
+            }
+            .Slice { of, start, end } => {
+                self.get(of)
+                self.place(start)
+                self.slice_length(start, end)
+                self.run("add_part")
+            }
+        }
+    }
+}
+
+/// At most 8 bytes as a number, the first the lowest.
+fn eight(content: Bytes) -> Int { content.iter().enumerate().reduce(0, fn(all, one) { all | int(one.1) << one.0 * 8 }) }
+
+test "text joins the text before it" {
+    let joined = Joined.new()
+    for text in ["a", "", "bc"] {
+        joined.add(.Text(text))
+    }
+    joined.add(.Value { of: .Local(1), ty: .Str })
+    joined.add_text("d")
+    let shown = joined.parts.iter().map(fn(part) { match part { .Text(text) => text, _ => "?" } }).to_list()
+    assert_eq((shown, joined.parts[1].is_string()), (["abc", "?", "d"], true))
+    assert_eq(eight(bytes("ab")), 0x6261)
+}

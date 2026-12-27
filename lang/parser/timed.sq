@@ -1,0 +1,129 @@
+// `within limit { ... } else { ... }`: code that has so many nanoseconds. If they are over while it
+// waits, it is stopped there, what it holds is dropped, and the else runs instead.
+//
+// ```text
+// let line = within SECOND { await connection.read_line()? } else { return Err(TOO_SLOW) }
+// ```
+//
+// It is no function: `return`, `?`, `break` and `continue` in it are the code's around it, and it can move
+// and change what that has. So the else knows as little as a `defer` does of how far it came.
+//
+// The parser makes it an `IfAll`, as an `if` with several conditions is, whose `all` is a `Timed`: the end
+// of the time takes it to the else at any `await`, as a condition that is false does. In compiled code the
+// task that runs it goes on to do so (rt.wat's `$within`): only waiting for the end takes a task of its
+// own, which starts if the code waits.
+use @/checker/Checker
+use @/gen/Gen
+use @/lexer/{Pos, SyntaxError}
+use @/scope/Moves
+use @/sites/Cleanup
+use @/tree/{Expr, Stmt}
+use @/types/{INT, Ty}
+use @/walk/any_node
+
+/// How long the `defer`s of code that is stopped may take, in nanoseconds, unless it says so.
+pub let CLEANUP = 1_000_000_000
+
+/// Why the code `body` of a `within`, at `at`, cannot be one's.
+pub fn never_stops(at: Pos, body: List<Stmt>) -> Option<SyntaxError> {
+    var yields: Option<Pos> = None
+    var waits = false
+    let _ = any_node(body, into_functions: false, fn(node) {
+        match node {
+            .Stmt(Stmt { at: place, kind: .Yield(_), .. }) => { yields = Some(place) }
+            .Expr(Expr { kind: .Await(_), .. }) => { waits = true }
+            _ => {}
+        }
+        yields is Some(_)
+    })
+    if let Some(place) = yields {
+        return Some(SyntaxError { at: place, message: "a within cannot yield: who takes the item would run on its time", incomplete: false })
+    }
+    if waits { None } else { Some(SyntaxError { at, message: "nothing here waits, so no time limit can stop it: a within stops its code at an await", incomplete: false }) }
+}
+
+/// The type of what `within limit { body }` gives, where a `wanted` goes.
+pub fn Checker.timed_type(self, limit: Expr, cleanup: Option<Expr>, body: List<Stmt>, wanted: Option<Ty>) -> Result<Ty, Str> {
+    if !self.has_timer {
+        return Err("within waits for a time limit, which takes the clock's timer: add use squire:clock/Timer (for a library, in the main.sq of the program that uses it)")
+    }
+    self.stops = true
+    self.expect(limit, INT, "a time limit, in nanoseconds,")?
+    if let Some(time) = cleanup {
+        self.expect(time, INT, "a time limit, in nanoseconds,")?
+    }
+    // It can be stopped anywhere, also before it gives a var a new value.
+    self.may_go_to_else(self.moved)
+    let before = replace(self.moved_ever, Moves.new())
+    let gives = self.block_for(body, wanted)?
+    let moved = replace(self.moved_ever, before)
+    self.may_go_to_else(moved)
+    for ((depth, name), move) in moved.all.iter() {
+        self.moved_ever.add(depth, name, move)
+    }
+    Ok(gives)
+}
+
+/// `within limit { body }`, whose value is a `ty`, in what goes to the else once the time is up.
+pub fn Gen.timed(self, limit: Expr, cleanup: Option<Expr>, body: List<Stmt>, ty: Ty) -> Result<Nil, Str> {
+    let sites = self.can_suspend() && self.block_has_sites(body)
+    let (time, for_cleanup) = (self.local(.I64), self.local(.I64))
+    self.kept_in(time, limit)?
+    match cleanup {
+        Some(given) => self.kept_in(for_cleanup, given)?,
+        None => self.emit_all([.I64(CLEANUP), .LocalSet(for_cleanup)]),
+    }
+    if !sites {
+        // It does not wait here, so no time can be up.
+        self.emit_all([.LocalGet(time), .LocalGet(for_cleanup)])
+        self.run("check_limits")
+        return self.block(body)
+    }
+    let val = self.val(ty)
+    let (scope, stopped, result) = (self.local(.Ref(self.c.m.rt_type("stop"))), self.local(.I32), self.local(val))
+    let limiter = self.c.limiter()?
+    self.resumable(sites: false, None, fn() {
+        self.emit_all([.LocalGet(time), .LocalGet(for_cleanup), .RefFunc(limiter)])
+        self.run("within")
+        // In a loop, the result of the round before is not this one's to drop.
+        self.emit_all([.LocalSet(scope), .I32(0), .LocalSet(stopped), val.zero(), .LocalSet(result)])
+        Ok(nil)
+    })?
+    // Code that leaves ends the time limit as it passes this frame.
+    self.limits.push((self.frames.len(), scope))
+    self.frames.push([])
+    self.resumable(sites, None, fn() {
+        let label = self.open(.Block(None))
+        let around = replace(self.suspending.cleanup, Some(Cleanup { label, frames: self.frames.len(), stopped }))
+        self.block(body)?
+        self.suspending.cleanup = around
+        self.emit(.LocalSet(result))
+        self.close()
+        Ok(nil)
+    })?
+    let _ = self.frames.pop()
+    let _ = self.limits.pop()
+    self.resumable(sites: false, None, fn() {
+        self.emit(.LocalGet(scope))
+        self.run("within_ends")
+        self.emit(.LocalGet(stopped))
+        self.when_so(fn() {
+            // More than this may be to stop.
+            self.emit(.LocalGet(scope))
+            self.run("goes_on_stopping")
+            self.when_so(fn() { self.stop() })?
+            self.leave_to_else()
+        })
+    })?
+    self.emit(.LocalGet(result))
+    Ok(nil)
+}
+
+/// Work out `value`, a number, once: as a function that suspended resumes, the `local` has it.
+fn Gen.kept_in(self, local: Int, value: Expr) -> Result<Nil, Str> {
+    self.resumable(self.can_suspend() && self.has_sites(value), None, fn() {
+        self.expr(value)?
+        self.emit(.LocalSet(local))
+        Ok(nil)
+    })
+}

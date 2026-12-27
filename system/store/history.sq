@@ -1,0 +1,32 @@
+// Which versions of a file stay: the newest ones, and the last one of each
+// day before those.
+use @/versions/Version
+
+/// How many of the newest versions stay, whenever they were saved.
+pub const NEWEST = 20
+
+/// A day, in seconds. Days start at midnight UTC.
+const DAY = 24 * 60 * 60
+
+/// The most versions one change drops, so that it fits in the disk's
+/// journal. The next change drops more.
+pub const MOST_DROPPED = 500
+
+/// `versions`, oldest first, as those that stay and those to drop.
+pub fn sorted_out(versions: List<Version>) -> (List<Version>, List<Version>) {
+    var kept = []
+    var dropped = []
+    for (i, version) in versions.iter().enumerate() {
+        let stays = i >= versions.len() - NEWEST || day(version) != day(versions[i + 1])
+        if stays || dropped.len() == MOST_DROPPED {
+            kept.push(version)
+        } else {
+            dropped.push(version)
+        }
+    }
+    (kept, dropped)
+}
+
+fn day(version: Version) -> Int {
+    version.time / DAY
+}

@@ -23,26 +23,26 @@ use squire:virtio/Device for "virtio:net"
 use squire:virtio/Dma
 
 // Feature bit: the card has a MAC address in its configuration.
-let F_MAC = u64(1) << 5
+const F_MAC = u64(1) << 5
 
 // Each queue's size, and how many buffers the driver gives each.
-let QUEUE_SIZE = 16
+const QUEUE_SIZE = 16
 
 // The virtio-net header in front of every frame (virtio 1.2, 5.1.6): 12
 // bytes, since virtio 1.0 always has `num_buffers`.
-let HEADER = 12
+const HEADER = 12
 
 // The largest frame: 1500 bytes of payload and a 14-byte Ethernet header.
-let MAX_FRAME = 1514
+const MAX_FRAME = 1514
 
 // The smallest: an Ethernet header.
-let MIN_FRAME = 14
+const MIN_FRAME = 14
 
 // A buffer holds a header and the largest frame.
-let BUFFER = u32(HEADER + MAX_FRAME)
+const BUFFER = u32(HEADER + MAX_FRAME)
 
-// The longest `arrival` waits, whatever it is asked.
-let MAX_WAIT_NS = u64(100_000_000)
+// How long `arrival` waits: longer than any machine runs.
+const FOREVER = u64(9223372036854775807)
 
 // The card's queues: queue 0 receives, queue 1 transmits.
 var queues = start()?
@@ -51,19 +51,22 @@ let receiving = queues.pop()
 
 let mac_address = read_mac()
 
-// Transmit buffers allocated so far, at most `QUEUE_SIZE`: the card has
-// them, or is done with them and they wait in its queue for `free_buffer`.
-var allocated = 0
+// Transmit buffers allocated so far: the card has them, or is done with them
+// and they wait in its queue for `free_buffer`.
+class Allocated {
+    var count: Int,
+    invariant 0 <= count && count <= QUEUE_SIZE
+}
 
-// Frames that `arrival` took from the card, for the next `receive`.
-var held: List<Bytes> = []
+let allocated = Allocated { count: 0 }
 
-// Whether an `arrival` is waiting.
-var is_waiting = false
+// How many frames `receive` has given.
+var given = 0
 
 for _ in 0..QUEUE_SIZE {
     give_for_receiving(Dma.allocate(BUFFER)?)
 }
+
 print("virtio-net driver ready: MAC {mac_text()}, queues of {QUEUE_SIZE}")
 
 provide squire:ethernet/Link {
@@ -88,21 +91,15 @@ provide squire:ethernet/Link {
         }
     }
 
-    fn receive() -> Result<List<Bytes>, Str> {
-        Ok(replace(held, []) + arrived())
+    fn receive() -> Result<Received, Str> {
+        let frames = arrived()
+        given += frames.len()
+        Ok(Received { frames, so_far: u64(given) })
     }
 
-    fn arrival(timeout_ns: U64) -> Result<Nil, Str> {
-        // The kernel takes one wait at a time. There is another only if a
-        // caller went while it waited, and then not for long.
-        if !is_waiting && held.len() == 0 {
-            is_waiting = true
-            let first = await receiving.wait_up_to(min(timeout_ns, MAX_WAIT_NS))
-            is_waiting = false
-            match first {
-                Some(used) => { held = held + frame_in(used) }
-                None => {}
-            }
+    fn arrival(seen: U64) -> Result<Nil, Str> {
+        if seen == u64(given) {
+            await receiving.wait_up_to(FOREVER)
         }
         Ok(nil)
     }
@@ -117,7 +114,10 @@ fn start() -> Result<List<Queue>, Str> {
 }
 
 // The card's MAC address: the first 6 bytes of its configuration.
-fn read_mac() -> Bytes {
+fn read_mac() -> Bytes
+    ensures result.len() == 6
+
+{
     var address = bytes(0)
     for i in 0..6 {
         address.push(u8(Device.read_config(u32(i), u8(1))))
@@ -135,17 +135,18 @@ fn free_buffer() -> Result<Option<Buffer>, Str> {
     if let Some(used) = transmitting.poll() {
         return Ok(Some(buffer_of(used)))
     }
-    if allocated == QUEUE_SIZE {
+    if allocated.count >= QUEUE_SIZE {
         return Ok(None)
     }
     let buffer = Dma.allocate(BUFFER)?
-    allocated += 1
+    allocated.count += 1
     Ok(Some(buffer))
 }
 
 // The buffer of a chain: the driver submits them one buffer long.
 fn buffer_of(own used: Used) -> Buffer {
     var buffers = used.buffers
+    assert(buffers.len() == 1, "the card gave back a chain it was not given")
     buffers.pop()
 }
 

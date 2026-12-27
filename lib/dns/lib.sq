@@ -1,0 +1,207 @@
+// DNS lookups of IPv4 addresses (RFC 1035): the query to send to a server,
+// and what its reply says. The program does the sending and receiving, over
+// UDP.
+//
+// Anyone can send a datagram, so a reply counts only if it answers the query:
+// it has the same ID, which has to be random, and the same question. Of its
+// addresses, only those of the name asked count, or of one it is an alias of.
+
+pub use @/address/{host_and_port, ipv4}
+pub use @/host/{Host, is_name}
+
+/// What a message starts with.
+record Header be {
+    id: U16 at 0
+    flags: U16 at 2
+    questions: U16 at 4
+    answers: U16 at 6
+    /// Records that say who else to ask. None are read.
+    others: U32 at 8
+}
+
+/// What follows a record's name. Its data is after that.
+record Start be {
+    kind: U16 at 0
+    class_: U16 at 2
+    /// For how many seconds it may be kept.
+    keep: U32 at 4
+    size: U16 at 8
+}
+
+const HEADER = 12
+const START = 10
+
+const IS_REPLY = u16(0x8000)
+const IS_CUT = u16(0x0200)
+
+/// The client wants the server to ask others.
+const ASK_OTHERS = u16(0x0100)
+const ERROR = u16(0x000f)
+const NO_SUCH_NAME = u16(3)
+
+const ADDRESS = u16(1)
+const ALIAS = u16(5)
+const INTERNET = u16(1)
+
+/// A length with both of these bits is a pointer to the rest of the name.
+const POINTER = u8(0xc0)
+
+/// The most bytes in a name's labels, with their lengths, and the most
+/// aliases on the way to an address. A reply can have 64 KiB, and its names
+/// can share their bytes: without limits a small reply would take far more
+/// memory than it has bytes.
+const MAX_NAME = 254
+const MAX_ALIASES = 16
+
+/// The most addresses to take from a reply, which can have thousands, and the
+/// most pointers to follow in one name: each record can send its reader on the
+/// same long way again.
+const MAX_ADDRESSES = 16
+const MAX_POINTERS = 16
+
+/// The query for `name`'s addresses, with the random `id`.
+pub fn query(id: U16, name: Str) -> Result<Bytes, Str> {
+    let labels = name.split(".")
+    if name.byte_len() > 253 || labels.iter().any(fn(l) { l.byte_len() == 0 || l.byte_len() > 63 }) {
+        return Err("{name} is not a name that DNS can have")
+    }
+    let message = Header { id, flags: ASK_OTHERS, questions: 1, answers: 0, others: 0 }.to_bytes()
+    Ok(message + question(labels))
+}
+
+fn question(labels: List<Str>) -> Bytes {
+    var out = bytes(0)
+    for label in labels {
+        out.push(u8(label.byte_len()))
+        out.push_bytes(bytes(label))
+    }
+    out + bytes([0, 0, 1, 0, 1])
+}
+
+/// What a name's addresses are.
+pub record Answer {
+    /// 4 bytes each.
+    addresses: List<Bytes>
+    /// For how many seconds they may be kept.
+    keep: Int
+}
+
+/// The answer that `reply` gives to the query for `name` with this `id`. None
+/// if it is no reply to that, or damaged: the real one may still come. An error if the server says that the lookup failed.
+pub fn answer(reply: Bytes, id: U16, name: Str) -> Result<Option<Answer>, Str> {
+    let Some(header) = header_of(reply, id) else { return Ok(None) }
+    let reader = Reader { message: reply, at: HEADER }
+    if !reader.is_past(name) {
+        return Ok(None)
+    }
+    if header.flags & ERROR == NO_SUCH_NAME {
+        return Err("{name} does not exist (DNS)")
+    }
+    if header.flags & (ERROR | IS_CUT) != 0 {
+        return Err("the DNS server failed to look up {name} (error {header.flags & ERROR})")
+    }
+    match reader.answer(name, int(header.answers)) {
+        Some(found) if found.addresses.len() == 0 => Err("{name} has no IPv4 address (DNS)"),
+        found => Ok(found),
+    }
+}
+
+/// The header of `reply`, if it is a reply to one query, with this `id`.
+fn header_of(reply: Bytes, id: U16) -> Option<Header> {
+    let header = Header.from_bytes(reply, 0).ok()?
+    if header.id == id && header.flags & IS_REPLY != 0 && header.questions == 1 { Some(header) } else { None }
+}
+
+/// Reads a message from `at` on. Each of its functions gives None if the
+/// message ends too soon.
+class Reader {
+    message: Bytes,
+    var at: Int,
+    invariant at >= 0
+}
+
+/// Take the question, and say whether it is the one for `name`'s addresses.
+fn Reader.is_past(self, name: Str) -> Bool {
+    let asked = self.name()
+    asked == Some(name.to_ascii_lowercase()) && self.take(4) == Some(bytes([0, 1, 0, 1]))
+}
+
+fn Reader.take(self, count: Int) -> Option<Bytes>
+    requires count >= 0
+
+{
+    let end = self.at + count
+    if end > self.message.len() {
+        return None
+    }
+    let taken = self.message[self.at..end]
+    self.at = end
+    Some(taken)
+}
+
+/// A name, in lower case.
+fn Reader.name(self) -> Option<Str> {
+    var labels: List<Str> = []
+    var length = 0
+    var pointers = 0
+    // Where to go on after the name, once a pointer has led elsewhere.
+    var after: Option<Int> = None
+    while true {
+        let start = self.at
+        let size = self.take(1)?[0]
+        if size == 0 {
+            self.at = after.unwrap_or(self.at)
+            return Some(labels.join("."))
+        }
+        if size & POINTER == POINTER {
+            let target = int(size & 0x3f) * 256 + int(self.take(1)?[0])
+            // One that did not point back could go around for ever.
+            pointers += 1
+            if target >= start || pointers > MAX_POINTERS {
+                return None
+            }
+            after = Some(after.unwrap_or(self.at))
+            self.at = target
+        } else {
+            length += 1 + int(size)
+            if length > MAX_NAME {
+                return None
+            }
+            labels.push(self.take(int(size))?.utf8()?.to_ascii_lowercase())
+        }
+    }
+}
+
+/// The addresses of `name` in the next `count` records. They may be kept as
+/// long as every record they are from.
+fn Reader.answer(self, name: Str, count: Int) -> Option<Answer> {
+    var names = [name.to_ascii_lowercase()]
+    var addresses: List<Bytes> = []
+    var keep = 0xffff_ffff
+    for _ in 0..count {
+        let owner = self.name()?
+        let start = Start.from_bytes(self.take(START)?, 0).ok()?
+        let end = self.at + int(start.size)
+        if start.class_ == INTERNET && names.contains(owner) {
+            match start.kind {
+                ADDRESS if start.size == 4 && addresses.len() < MAX_ADDRESSES => {
+                    addresses.push(self.take(4)?)
+                    keep = min(keep, int(start.keep))
+                }
+                ALIAS => {
+                    if names.len() > MAX_ALIASES {
+                        return None
+                    }
+                    names.push(self.name()?)
+                    keep = min(keep, int(start.keep))
+                }
+                _ => {}
+            }
+        }
+        if end > self.message.len() {
+            return None
+        }
+        self.at = end
+    }
+    Some(Answer { addresses, keep })
+}

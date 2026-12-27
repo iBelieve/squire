@@ -1,6 +1,6 @@
 // Strings: each method says whether it counts UTF-8 bytes or characters.
 // Characters, building, searching, trimming, lines and parsing.
-let s = "héllo, wörld"
+const s = "héllo, wörld"
 print(s.byte_len(), s.char_len(), s.byte_at(1), s.char_at(1), s.char_at(2), s.byte_slice(start: 0, end: 3), s.substring(start: 0, end: 3))
 print(s.find("wö"), s.byte_find("wö"), s.find("x"), s.byte_find("x"), s.contains("llo"), s.char_at_byte(1), s.char_at_byte(3))
 var at = 0
@@ -13,6 +13,8 @@ print(s.starts_with("hé"), s.starts_with(""), s.ends_with("rld"), s.ends_with("
 print("[" + "  a b \n".trim() + "]", "[" + " x ".trim_start() + "]", "[" + " x ".trim_end() + "]", "[" + " \t\r\n".trim() + "]")
 print("a\r\nb\n\nc\n".lines(), "".lines(), "x".lines(), "\n".lines(), "a\r".lines())
 print("a-b-c".replace(from: "-", to: "--"), "aaa".replace(from: "aa", to: "b"), "héllo".replace(from: "é", to: "e"), "x".replace(from: "y", to: "z"))
+// Raw strings: everything in one stands for itself.
+print(r"\d{4}\", r#"say "hi" {{1}}"#, r##"a"#b"##, "{r"}\".byte_len()} {r#""}"#}", r"".byte_len(), match "\\n" { r"\n" => "same", _ => "not" })
 print("42".parse_int(), "-9223372036854775808".parse_int(), "9223372036854775807".parse_int(), "+7".parse_int(), "007".parse_int())
 print("9223372036854775808".parse_int(), "-9223372036854775809".parse_int(), "".parse_int(), "-".parse_int(), " 1".parse_int(), "12a".parse_int(), "1_000".parse_int())
 let b = StrBuilder()
@@ -90,12 +92,9 @@ print(char(u64(18446744073709551615)))
 ---
 print(u8('€'))
 ---
-var b = bytes(1048575)
-b.push_str("ab")
----
 // Texts of each length, equal and not in each place: long ones compare
 // 8 bytes at a time.
-let base = "abcdefghijklmnopqrstuvwxyz"
+const base = "abcdefghijklmnopqrstuvwxyz"
 for n in 0..27 {
     let text = base.byte_slice(start: 0, end: n)
     assert(text == "{text}", "{n} bytes are the same")
@@ -119,3 +118,17 @@ for i in 0..3 {
     b[0] = u8(65 + i)
     print(b.utf8(), "same", bytes("same") == b)
 }
+---
+// Prefixes, parts, padding, copies and case.
+print("ab".repeat(3), "é".repeat(2), "ab".repeat(0) == "", "".repeat(5) == "")
+print("7".pad_start(2, fill: '0'), "é".pad_end(3) + "|", "é".pad_start(3), "long".pad_start(2), "long".pad_end(-1))
+print("wants:x".strip_prefix("wants:"), "x".strip_prefix("wants:"), "a".strip_prefix("a"), "a".strip_prefix(""))
+print("ab.sq".strip_suffix(".sq"), "ab".strip_suffix(".sq"), "aé".strip_suffix("é"))
+print("a=b=c".split_once("="), "a=b=c".rsplit_once("="), "abc".split_once("="), "abc".rsplit_once("="))
+print("é::ü".split_once("::"), "::".rsplit_once("::"), ":::".split_once("::"), ":::".rsplit_once("::"), "a".rsplit_once("long"))
+print("ÀBz[@".to_ascii_lowercase(), "àbZ[`".to_ascii_uppercase())
+print(['0', '9', 'a', 'F', 'g', '-', 'é'].iter().map(fn(c) { c.to_digit(16) }).to_list(), 'Z'.to_digit(36), '8'.to_digit(8))
+---
+print("ab".repeat(-1))
+---
+print('1'.to_digit(1))

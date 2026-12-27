@@ -1,0 +1,5 @@
+// The network service's clock setter: it asks a time server (main.sq).
+package: "squire:time@0.1.0"
+
+library dates { path: "../../lib/dates" }
+library dns { path: "../../lib/dns" }

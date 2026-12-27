@@ -32,20 +32,20 @@ enum Token { Num(Int), Op { sign: Char, tight: Bool }, End }
 record Read { token: Token, at: Int }
 fn read(at: Int) -> Result<Read, Str> {
     match at {
-        0 => Ok(Read { token: Num(7), at })
-        1 => Ok(Read { token: Num(8), at })
-        2 => Ok(Read { token: Op { sign: '+', tight: true }, at })
-        3 => Ok(Read { token: End, at })
+        0 => Ok(Read { token: .Num(7), at })
+        1 => Ok(Read { token: .Num(8), at })
+        2 => Ok(Read { token: .Op { sign: '+', tight: true }, at })
+        3 => Ok(Read { token: .End, at })
         _ => Err("past the end")
     }
 }
 fn scan() -> Result<Int, Str> {
     var at = 0
-    while let Read { token: Num(n), at: here } = read(at)? {
+    while let Read { token: .Num(n), at: here } = read(at)? {
         print("number", n, here)
         at += 1
     }
-    while let (Ok(Read { token: Op { sign, .. }, .. }), true) = (read(at), at < 5) {
+    while let (Ok(Read { token: .Op { sign, .. }, .. }), true) = (read(at), at < 5) {
         print("sign", sign)
         at += 1
     }

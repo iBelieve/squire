@@ -16,8 +16,8 @@
 //!   code is under `compiler/precompiled/` too, by the same hash.
 //! - `system/init.wasm`: init, the root component (`system/init`), which
 //!   the kernel starts (precompiled, or compiled on the device).
-//! - Whatever init reads: the composition graphs (`system/boot.graph`,
-//!   `system/demos.graph`), and the components they name, such as
+//! - Whatever init reads: the composition graphs (`system/boot.sqd`,
+//!   `system/demos.sqd`), and the components they name, such as
 //!   `services/shell/shell.wasm` and `apps/hello.wasm`.
 //!
 //! - `compiler/cache.key`: 32 random bytes, new with every image, which the
@@ -26,10 +26,11 @@
 //!   read anything under `compiler/`.
 //!
 //! ```text
-//! squire-mkimage build [--precompile PATH]... [--share PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
-//! squire-mkimage disk [--size MIB] <wit-dir> <store-package> <disk.img> [PLACE=FILE...]
+//! squire-mkimage build [--debug] [--precompile PATH]... [--share PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
+//! squire-mkimage disk [--debug] [--size MIB] <wit-dir> <store-package> <disk.img> [PLACE=FILE...]
+//! squire-mkimage lang [--browser] <lang.wasm> <out.wasm>
 //! squire-mkimage wit [--check] <wit-dir> <file.sq or folder>...
-//! squire-mkimage wire [--check] <wit-dir> <init.sqd> <services-dir> <boot.graph> [PATH=FILE...]
+//! squire-mkimage wire [--check] <wit-dir> <wiring-package> <init.sqd> <services-dir> <boot.sqd> [PATH=FILE...]
 //! ```
 //!
 //! `wit` writes the WIT package of each Squire package file among the files
@@ -39,12 +40,16 @@
 //! nothing and fails if a file there is not what it would write, or is
 //! left over from a package file that is gone (`squire.rs`).
 //!
-//! `wire` works out how the services in the image are linked, from what
+//! `lang` joins the Squire language's component with the part of its
+//! compiler written in Squire, for a browser with `--browser`.
+//!
+//! `wire` works out how the services in the image are linked, with the Squire
+//! package `<wiring-package>` (`tools/wiring`), from what
 //! their components (the `FILE`s at `services/...`, made into components
 //! as `build` does) import and export, the `service.sqd` files in
 //! `<services-dir>` and the init file, and writes the graph init follows
-//! at boot to `<boot.graph>`. An import that nothing may provide is an
-//! error. With `--check` it changes nothing and fails if `<boot.graph>` is
+//! at boot to `<boot.sqd>`. An import that nothing may provide is an
+//! error. With `--check` it changes nothing and fails if `<boot.sqd>` is
 //! not what it would write (`wiring.rs`).
 //!
 //! `build` puts each `FILE` in the image at `PATH`, and precompiles each
@@ -63,11 +68,13 @@
 //! component of the WIT world it names, or of the app world its `use`
 //! lines make (see `squire.rs`; `--squire` is the directory of WIT files
 //! the world and interfaces are in), compiled to WebAssembly GC
-//! code; it must type-check. Other files go in as they are. It
+//! code; it must type-check. With `--debug` it checks each contract as it
+//! runs, and otherwise only those that the compiler cannot prove
+//! (`lang::compile::Profile`), here as for `disk`. Other files go in as they are. It
 //! does nothing if `boot.img` was built from the same arguments (kept in
 //! `boot.img.inputs`) and is newer than all of the files and this tool.
-//! `disk` makes a fresh disk image (256 MiB unless `--size` says, sparse)
-//! for the virtio-blk driver: ext4, made by `mke2fs` from e2fsprogs, on
+//! `disk` makes a fresh disk image (sparse), with a partition of Squire's
+//! own (256 MiB unless `--size` says): ext4, made by `mke2fs` from e2fsprogs, on
 //! which the store (`<store-package>`, `system/store`), run here, saves each
 //! `FILE` at `PLACE`: `user/PATH`, `system/PATH` or `apps/NAME/PATH`. It
 //! turns `.wasm` files into components as `build` does, and compiles a
@@ -83,24 +90,27 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
 mod disk;
+mod gpt;
 mod share;
 mod squire;
 mod wiring;
+use lang::compile::Profile;
 use wasmtime::Engine;
 use wasmtime::error::Context;
 use wasmtime::{Error, Result, bail};
 
-const USAGE: &str = "usage: squire-mkimage build [--precompile PATH]... [--share PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
-       squire-mkimage disk [--size MIB] <wit-dir> <store-package> <disk.img> [PLACE=FILE...]
+const USAGE: &str = "usage: squire-mkimage build [--debug] [--precompile PATH]... [--share PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
+       squire-mkimage disk [--debug] [--size MIB] <wit-dir> <store-package> <disk.img> [PLACE=FILE...]
        squire-mkimage lang [--browser] <lang.wasm> <out.wasm>
        squire-mkimage wit [--check] <wit-dir> <file.sq or folder>...
-       squire-mkimage wire [--check] <wit-dir> <init.sqd> <services-dir> <boot.graph> [PATH=FILE...]";
+       squire-mkimage wire [--check] <wit-dir> <wiring-package> <init.sqd> <services-dir> <boot.sqd> [PATH=FILE...]";
 
 fn main() -> Result<()> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     match args.split_first() {
         Some((cmd, mut args)) if cmd == "build" => {
             let (mut precompile, mut share) = (Vec::new(), Vec::new());
+            let profile = profile(&mut args);
             while let [flag, path, rest @ ..] = args
                 && (flag == "--precompile" || flag == "--share")
             {
@@ -119,7 +129,7 @@ fn main() -> Result<()> {
                 bail!("{USAGE}");
             };
             let files = files.iter().map(|f| parse_file(f)).collect::<Result<Vec<_>>>()?;
-            build(compiler, out, &files, &precompile, &share, squire)
+            build(compiler, out, &files, &precompile, &share, squire, profile)
         }
         Some((cmd, args)) if cmd == "wit" => {
             let (check, args) = match args {
@@ -136,13 +146,14 @@ fn main() -> Result<()> {
                 [flag, rest @ ..] if flag == "--check" => (true, rest),
                 args => (false, args),
             };
-            let [wit, init, services, graph, files @ ..] = args else {
+            let [wit, wiring, init, services, graph, files @ ..] = args else {
                 bail!("{USAGE}");
             };
-            wiring::wire(init, services, graph, files, wit, check)
+            wiring::wire(wiring, init, services, graph, files, wit, check)
         }
         Some((cmd, mut args)) if cmd == "disk" => {
             let mut mib = disk::DEFAULT_MIB;
+            let profile = profile(&mut args);
             if let [flag, value, rest @ ..] = args
                 && flag == "--size"
             {
@@ -153,7 +164,7 @@ fn main() -> Result<()> {
                 bail!("{USAGE}");
             };
             let files = files.iter().map(|f| parse_file(f)).collect::<Result<Vec<_>>>()?;
-            make_disk(out, mib, &files, wit, store)
+            make_disk(out, mib, &files, wit, store, profile)
         }
         Some((cmd, args)) if cmd == "lang" => match args {
             [flag, core, out] if flag == "--browser" => join_lang(core, out, true),
@@ -161,6 +172,18 @@ fn main() -> Result<()> {
             _ => bail!("{USAGE}"),
         },
         _ => bail!("{USAGE}"),
+    }
+}
+
+/// The build that `args` ask for: if they start with `--debug`, that is
+/// taken off.
+fn profile(args: &mut &[PathBuf]) -> Profile {
+    match args {
+        [flag, rest @ ..] if flag == "--debug" => {
+            *args = rest;
+            Profile::Debug
+        }
+        _ => Profile::Release,
     }
 }
 
@@ -246,8 +269,9 @@ fn build(
     precompile: &[String],
     share: &[String],
     squire: Option<&Path>,
+    profile: Profile,
 ) -> Result<()> {
-    let mut first = compiler.display().to_string();
+    let mut first = format!("{profile:?} {}", compiler.display());
     for path in precompile {
         first += &format!("\nprecompile {path}");
     }
@@ -270,7 +294,7 @@ fn build(
         if files.iter().any(|(p, _)| p == path) {
             bail!("{path} is in the image twice");
         }
-        files.push((path.clone(), load(file, squire)?));
+        files.push((path.clone(), load(file, squire, profile)?));
     }
 
     // The engines the components in `share` carry, taken out of them:
@@ -317,7 +341,7 @@ fn build(
     }
     let cache_dir = out.parent().unwrap_or(Path::new("."));
     let modules: Vec<&[u8]> = modules.iter().map(Vec::as_slice).collect();
-    let mut precompiled = precompile_all(compiler, &components, &modules, cache_dir)?;
+    let mut precompiled = precompile_all(compiler, &components, &modules, cache_dir, profile)?;
     precompiled.push((squire_runtime::CACHE_KEY.to_string(), cache_key()?));
     files.splice(0..0, precompiled);
 
@@ -351,10 +375,17 @@ fn cache_key() -> Result<Vec<u8>> {
 
 /// `disk`: make the disk image `out`, `mib` MiB, with `inputs` in its
 /// zones, by the store whose source is in `store`.
-fn make_disk(out: &Path, mib: u64, inputs: &[(String, PathBuf)], wit: &Path, store: &Path) -> Result<()> {
-    let store = squire::compile(store, wit)?;
+fn make_disk(
+    out: &Path,
+    mib: u64,
+    inputs: &[(String, PathBuf)],
+    wit: &Path,
+    store: &Path,
+    profile: Profile,
+) -> Result<()> {
+    let store = squire::compile(store, wit, profile)?;
     let first = format!(
-        "disk {mib} MiB\nsquire {}\nstore {}",
+        "disk {mib} MiB {profile:?}\nsquire {}\nstore {}",
         wit.display(),
         sha256_hex(&store)
     );
@@ -375,7 +406,7 @@ fn make_disk(out: &Path, mib: u64, inputs: &[(String, PathBuf)], wit: &Path, sto
             // A Squire file placed as a component is compiled, as a package
             // is; placed as a `.sq` file, it is source for the shell's
             // `squire build`.
-            squire::compile(file, wit)?
+            squire::compile(file, wit, profile)?
         } else {
             if extension(file, "sq") {
                 squire::refuse_todos(file, Some(wit))?;
@@ -409,7 +440,13 @@ fn precompile_all(
     components: &[(&str, &[u8])],
     modules: &[&[u8]],
     cache_dir: &Path,
+    profile: Profile,
 ) -> Result<Vec<(String, Vec<u8>)>> {
+    // A debug build's do not take the place of a release build's.
+    let kept = match profile {
+        Profile::Debug => cache_dir.join("precompiled/debug"),
+        Profile::Release => cache_dir.join("precompiled"),
+    };
     let device = || squire_engine::Tier::Optimized.config(Some(squire_engine::DEVICE_TARGET));
     let compiler_wasm = fs::read(compiler).with_context(|| format!("reading {}", compiler.display()))?;
     let mut jobs = vec![Precompile {
@@ -428,7 +465,7 @@ fn precompile_all(
             what: format!("{path} for {}", squire_engine::DEVICE_TARGET),
             config: device()?,
             source_hash: sha256_hex(&component),
-            cached: cache_dir.join("precompiled").join(cache_name(path)),
+            cached: kept.join(cache_name(path)),
             component: Box::new(move || Ok(component)),
             module: false,
         });
@@ -555,12 +592,12 @@ fn sha256_hex(data: &[u8]) -> String {
 /// What goes in the image for `file`: a component for a `.wasm`, `.wat` or
 /// `.sq` file or a Squire package's folder (with the WIT files in `wit`),
 /// anything else as it is.
-fn load(file: &Path, wit: Option<&Path>) -> Result<Vec<u8>> {
+fn load(file: &Path, wit: Option<&Path>, profile: Profile) -> Result<Vec<u8>> {
     match file.extension().and_then(|e| e.to_str()) {
         Some("wasm") => componentize(file),
         Some("wat") => wat::parse_file(file).map_err(|e| Error::msg(format!("{e:#}"))),
         _ if is_squire(file) => match wit {
-            Some(wit) => squire::compile(file, wit),
+            Some(wit) => squire::compile(file, wit, profile),
             None => bail!("{}: a Squire file needs --squire\n{USAGE}", file.display()),
         },
         _ => fs::read(file).with_context(|| format!("reading {}", file.display())),
@@ -586,15 +623,16 @@ fn componentize(path: &Path) -> Result<Vec<u8>> {
 }
 
 /// Make the language component at `out`: the part of it written in Rust (the
-/// core module at `core`) joined with the part written in Squire, the lexer.
-/// `browser` keeps the Squire part to what browsers can run.
+/// core module at `core`) joined with the part written in Squire
+/// (`lang/parser`). `browser` keeps the Squire part to what
+/// browsers can run.
 fn join_lang(core: &Path, out: &Path, browser: bool) -> Result<()> {
-    let lexer = match browser {
-        true => lang::lexer::component_for_browsers(),
-        false => lang::lexer::component(),
+    let parser = match browser {
+        true => lang::front::component_for_browsers(),
+        false => lang::front::component(),
     };
-    let joined = squire_compose::compose(componentize(core)?, vec![lexer.map_err(Error::msg)?])
-        .map_err(|e| Error::msg(format!("joining {} with the lexer: {e}", core.display())))?;
+    let joined = squire_compose::compose(componentize(core)?, vec![parser.map_err(Error::msg)?])
+        .map_err(|e| Error::msg(format!("joining {} with the parser: {e}", core.display())))?;
     // Written only if it changed: the boot image is made again when a file
     // that goes into it is newer.
     if fs::read(out).is_ok_and(|old| old == joined) {

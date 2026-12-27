@@ -1,0 +1,132 @@
+// Which of the bytes under way the peer has after a gap, as its selective
+// acknowledgements say (RFC 2018), and what that tells of the others: which
+// are lost, and how many are still on their way (RFC 6675).
+//
+// What the peer says is a hint. Until it acknowledges a byte the usual way,
+// the byte stays here to be sent again.
+use @/buffers/{MAX_SPANS, Span, can_join, joined}
+
+/// So many segments that got there after a gap say that the gap is a loss,
+/// and no segment that is late.
+const ENOUGH = 3
+
+pub class Gaps {
+    /// What the peer has after a gap, in order.
+    var had: List<Span>,
+    /// While making up for a loss: all before this that was lost has gone
+    /// again.
+    var resent: Int,
+    /// Whether the end of what is under way went again too.
+    var is_end_resent: Bool,
+    invariant had.len() <= MAX_SPANS
+}
+
+pub fn Gaps.new() -> Gaps {
+    Gaps { had: [], resent: 0, is_end_resent: false }
+}
+
+/// The peer says that it has `span`. Gives whether that is news.
+pub fn Gaps.add(self, span: Span) -> Bool {
+    if self.had.iter().any(fn(old) { old.from <= span.from && span.to <= old.to }) {
+        return false
+    }
+    if !can_join(self.had, span) {
+        return false
+    }
+    self.had = joined(self.had, span)
+    true
+}
+
+/// The peer has all before `acked`.
+pub fn Gaps.advance(self, acked: Int) {
+    if let Some(first) = self.had.first() and first.from <= acked {
+        // If it had the byte at `acked` it would have acknowledged it. So it
+        // does not have what it said, or not any more.
+        let is_wrong = self.had.iter().any(fn(span) { span.from <= acked && acked < span.to })
+        self.had = if is_wrong { [] } else { self.had.iter().filter(fn(span) { span.from > acked }).to_list() }
+    }
+}
+
+/// Forget what the peer said.
+pub fn Gaps.forget(self) {
+    self.had = []
+}
+
+/// Begin to make up for a loss, with nothing sent again yet.
+pub fn Gaps.begin(self) {
+    self.resent = 0
+    self.is_end_resent = false
+}
+
+/// All that the peer does not have before this place is lost, since enough
+/// after it got there. 0 if nothing is.
+pub fn Gaps.lost_end(self, mss: Int) -> Int {
+    var size = 0
+    var count = 0
+    for i in 0..self.had.len() {
+        let span = self.had[self.had.len() - 1 - i]
+        count += 1
+        size += span.to - span.from
+        if count >= ENOUGH || size > (ENOUGH - 1) * mss {
+            return span.from
+        }
+    }
+    0
+}
+
+/// Whether what was lost is just that before `end`.
+pub fn Gaps.is_first_lost(self, end: Int, mss: Int) -> Bool {
+    match self.had.first() {
+        Some(first) => first.from == end && self.lost_end(mss) <= end,
+        None => true,
+    }
+}
+
+/// How many of the bytes between `from` and `to` the peer does not have.
+pub fn Gaps.missing(self, from: Int, to: Int) -> Int {
+    let had = self.had.iter().map(fn(span) { max(min(span.to, to) - max(span.from, from), 0) }).sum()
+    max(to - from, 0) - had
+}
+
+/// How many bytes are still on their way, of those from `acked` to `top`:
+/// those neither lost nor there, and those that went again.
+pub fn Gaps.under_way(self, acked: Int, top: Int, mss: Int) -> Int {
+    self.missing(from: max(self.lost_end(mss), acked), to: top) + self.missing(from: acked, to: self.resent)
+}
+
+/// The first place from `at` on that the peer does not have.
+pub fn Gaps.skip(self, at: Int) -> Int
+    ensures result >= at
+{
+    match self.had.iter().find(fn(span) { span.from <= at && at < span.to }) {
+        Some(span) => span.to,
+        None => at,
+    }
+}
+
+/// Where the gap ends that `at` is in, or `end` if nothing after `at` got
+/// there.
+pub fn Gaps.end_of(self, at: Int, end: Int) -> Int {
+    match self.had.iter().find(fn(span) { span.from > at }) {
+        Some(span) => min(span.from, end),
+        None => end,
+    }
+}
+
+/// The next gap to fill, for a peer that has all before `acked`: what is
+/// lost and did not go again yet. With `is_eager`, what may be lost too:
+/// something after it got there.
+pub fn Gaps.next(self, acked: Int, mss: Int, is_eager: Bool) -> Option<Span> {
+    let last = self.had.last()?
+    let limit = if is_eager { last.from } else { self.lost_end(mss) }
+    let from = self.skip(max(acked, self.resent))
+    if from < limit { Some(Span { from, to: self.end_of(at: from, end: limit) }) } else { None }
+}
+
+/// The last `mss` bytes before `top` that the peer does not have, if it said
+/// nothing of the end: once in a recovery. If that got lost, nothing else
+/// would tell.
+pub fn Gaps.end_to_resend(self, acked: Int, top: Int, mss: Int) -> Option<Span> {
+    let from = max(self.had.last().map(fn(last) { last.to }).unwrap_or(acked), max(top - mss, max(acked, self.resent)))
+    if self.is_end_resent || from >= top { None } else { Some(Span { from, to: top }) }
+}

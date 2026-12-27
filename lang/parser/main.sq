@@ -1,0 +1,213 @@
+// The part of the compiler that is written in Squire: the lexer (lexer.sq),
+// the parser (parser.sq), packages (package.sq) and the checker (checking.sq); the
+// code generator (compiling.sq); and what the tools show of a program and of what is
+// wrong with it (own_code.sq, api.sq, codes.sq, fix.sq).
+// The rest (lang/src) calls it as a component: see lang/src/front.rs, and
+// tools/seed.sh for how it is compiled when there is no compiler yet.
+use @/api/api as offered
+use @/checking/Session
+use @/codes/{classify as code_of, codes as all_codes, explain as explained}
+use @/fix/{apply as with_fixes, fix as fix_of}
+use @/lexer/lex as lex_source
+use @/package/{code_only, forget_parsed, parsed}
+use @/wire/Writer
+
+provide Syntax {
+    use @/abi/{WorldDef, WorldType}
+    use @/api/{Api, Facts, Offer, OfferItem}
+    use @/builder/Runtime
+    use @/checking/{Refusal, World}
+    use @/compiling/{Given, Making}
+    use @/crossing_streams/StreamNames
+    use @/dupes/{Repeat, Site}
+    use @/expand/Expanded
+    use @/fakes/{Import, ImportParam}
+    use @/fix/{Edit, Fix}
+    use @/lexer/{Pos, SyntaxError}
+    use @/module/{Code, Func, Global, HostFunc, Names, Print, Section, Segment}
+    use @/package/{Library, Package, Problem, Source, Sources}
+    use @/property/{BrokenCall, Tried, TriedResult}
+    use @/prove/{Asked, BuiltIn, Findings, Mistake, Outcome, Shown}
+    use @/purity/Pure
+    use @/run_data/Values
+    use @/risk/Risk
+    use @/run_session/{Embedded, Failure, Ran, Unbuilt}
+    use @/world_code/{Boundary, WorldAbsent, WorldExport, WorldFunc, WorldImport, WorldResource, WorldTypes}
+
+    /// Tokens or a syntax tree, as numbers: lang/parser/wire.sq says how.
+    ///
+    /// It is not types of its own because a compiler reads the parser's
+    /// source with the parser from before a change to it (the seed): new
+    /// syntax must not change what the two agree on.
+    record Encoded {
+        numbers: List<U32>,
+        /// Names and strings, which the numbers count from 0.
+        texts: List<Str>,
+        floats: List<Float>,
+    }
+
+    /// The tokens of `source`, whose first line is number `line`.
+    fn lex(source: Str, line: U32) -> Result<Encoded, SyntaxError> {
+        let writer = Writer.new()
+        writer.tokens(lex_source(source, line)?)
+        Ok(finished(writer))
+    }
+
+    /// The code of a program that is no component, like what a REPL is given,
+    /// whose first line is number `line`.
+    fn parse(source: Str, line: U32) -> Result<Encoded, SyntaxError> {
+        let writer = Writer.new()
+        writer.stmts(code_only(source, line)?)
+        Ok(finished(writer))
+    }
+
+    /// What a program is, apart from its code.
+    fn outline(sources: Sources) -> Result<Encoded, Problem> {
+        let program = parsed(sources)?
+        let (kind, uses) = program.kind()?
+        let writer = Writer.new()
+        writer.outline(program, kind, uses)
+        Ok(finished(writer))
+    }
+
+    /// A program's code, with each name replaced by what it means: for its
+    /// tests, with its fakes, or without them. `world` names what its imports
+    /// define, once that is known.
+    fn program(sources: Sources, world: List<Str>, tests: Bool) -> Result<Encoded, List<Problem>> {
+        let files = parsed(sources).map_err(fn(e) { [e] })?
+        let writer = Writer.new()
+        writer.program(files.program(Set.from(world.iter()), tests)?)
+        Ok(finished(writer))
+    }
+
+    /// Checks one input after another, each with what those before it define: the
+    /// prelude first. A checked input is written as lang/parser/wire_checked.sq says.
+    class Checker { session: Session }
+
+    fn Checker.new() -> Checker { Checker { session: Session.new() } }
+
+    /// Parse and check code that is no file, whose first line is number `line`. If it is
+    /// the code made for a world's imports, `waits` says whether each of them waits.
+    fn Checker.code(self, source: Str, line: U32, waits: Option<List<Bool>>) -> Result<Encoded, Refusal> {
+        Ok(finished(self.session.code(source, line, waits)?))
+    }
+
+    /// Read a program's files, to check them next. Gives what `program` does after its
+    /// code. `reader` is lang/src/sqd.sq.
+    fn Checker.read(self, sources: Sources, world: List<Str>, tests: Bool, reader: Str) -> Result<Encoded, List<Problem>> {
+        Ok(finished(self.session.read(sources, Set.from(world.iter()), tests, reader)?))
+    }
+
+    /// Check them, for all that is wrong with them or only the first thing found.
+    fn Checker.files(self, world: Option<World>, wants_all: Bool) -> Result<Encoded, Refusal> {
+        Ok(finished(self.session.files(world, wants_all)?))
+    }
+
+    /// Another that knows what this one does: what each is given from then on, only that
+    /// one knows.
+    fn Checker.fork(self) -> Checker { Checker { session: self.session.fork() } }
+
+    /// Forget what the last input defined.
+    fn Checker.undo(self) { self.session.undo() }
+
+    /// Find the checks in the program last checked that cannot fail, which `module` can
+    /// leave out then, and the contracts that are never true.
+    fn Checker.prove(self, asked: Asked) -> Result<Findings, Str> { self.session.prove(asked) }
+
+    /// The WebAssembly module of the program last checked.
+    fn Checker.module(self, given: Given) -> Result<Bytes, Str> { self.session.program_module(given) }
+
+    /// Whether the global function `name` is pure.
+    fn Checker.is_pure(self, name: Str) -> Pure { self.session.is_pure(name) }
+
+    /// The type of the expression `source`, without running it.
+    fn Checker.type_of(self, source: Str) -> Result<Str, Problem> { self.session.type_of(source) }
+
+    /// Run the last input at a prompt: gives the lines to show, and whether it failed, which
+    /// forgets what it defined. If it `is_long`, errors say on which line.
+    fn Checker.run(self, is_long: Bool) -> (List<Str>, Bool) { self.session.run(is_long) }
+
+    /// Drop all that the inputs defined: gives the lines to show.
+    fn Checker.reset(self) -> List<Str> { self.session.running().reset() }
+
+    /// How the value of a global shows.
+    fn Checker.shown(self, name: Str) -> Option<Str> { self.session.running().shown(name) }
+
+    /// Work out the program's consts, with the files that they embed: if one is missing, call
+    /// this again with it. If `notes_ways`, it is for tests, and `risks` and `untested` are to say
+    /// what those leave out.
+    fn Checker.build(self, files: List<Embedded>, notes_ways: Bool) -> Result<Nil, Unbuilt> { self.session.build(files, notes_ways) }
+
+    /// The value of a const, if it is data.
+    fn Checker.value(self, name: Str) -> Option<Values> { self.session.running().value(name) }
+
+    /// Run the program that was checked, in up to so many steps.
+    fn Checker.whole(self, most_steps: Int) -> Ran { self.session.running().whole(most_steps) }
+
+    /// Run the test at that place among the program's statements. Each import of its world is
+    /// the error in `imports` to call.
+    fn Checker.test(self, place: U32, imports: List<Str>) -> Ran { self.session.running().test(int(place), imports) }
+
+    /// Try the program's functions that say what is true of them with made-up arguments, those
+    /// with `only` in their names if it is given. An error is that of what sets the globals.
+    fn Checker.tried(self, only: Option<Str>, imports: List<Str>) -> Result<List<Tried>, Str> { self.session.tried(only, imports) }
+
+    /// How risky each function of the program's own files is, in order, after the tests that ran.
+    fn Checker.risks(self) -> List<Risk> { self.session.risks() }
+
+    /// What those tests leave out, if they are all: functions that are too risky, and those of
+    /// `exports`, which other components can call, that no test does.
+    fn Checker.untested(self, exports: List<Str>) -> List<Problem> { self.session.untested(exports) }
+
+    /// The code found more than once in the program's own files, as last checked, that is
+    /// `lines` code lines or longer, the longest first.
+    fn Checker.repeats(self, lines: U32) -> List<Repeat> { self.session.program().repeats(lines) }
+
+    /// What is wrong with those files besides what the checker finds: what only tests use, if
+    /// `called` says what other components call, and repeats that are too long, if `repeated`.
+    fn Checker.problems(self, called: Option<List<Str>>, repeated: Bool) -> List<Problem> { self.session.program().problems(called, repeated) }
+
+    /// What comptime made of those files, once their consts are worked out.
+    fn Checker.expanded(self) -> List<Expanded> { self.session.expanded() }
+
+    /// What the program last checked offers other code, or only its file `module`, by its
+    /// path. `package` is the name and version in its manifest, if it has one.
+    fn Checker.api(self, module: Option<Str>, package: Option<Str>) -> Result<Api, List<Problem>> { self.session.api(module, package) }
+
+    /// The same of a program that may not check: no function says whether it is pure or
+    /// suspends.
+    fn api_of(sources: Sources, module: Option<Str>, package: Option<Str>) -> Result<Api, List<Problem>> {
+        let found = offered(parsed(sources).map_err(fn(e) { [e] })?, module, package, None)
+        forget_parsed()
+        found
+    }
+
+    /// It as Squire code without the functions' bodies.
+    fn api_text(api: Api) -> Str { api.text() }
+
+    /// It as one JSON object: `name` is what was asked about, and `errors` how many the code
+    /// has.
+    fn api_json(api: Api, name: Str, errors: Int) -> Str { api.json(name, errors) }
+
+    /// The edits that do what the type error `code` at the place `at` asks, if it has some:
+    /// `text` is its file's.
+    fn fix_for(code: Str, message: Str, at: Pos, text: Str) -> Option<Fix> { fix_of(code, message, at, text) }
+
+    /// `text` with the edits of `fixes` made, and which of the fixes those are: one that
+    /// touches what an earlier one changes waits.
+    fn apply(text: Str, fixes: List<Fix>) -> (Str, List<Int>) { with_fixes(text, fixes) }
+
+    /// The code of the type error that says `message`: `unused-name`.
+    fn classify(message: Str) -> Str { code_of(message) }
+
+    /// The name and the title of each code.
+    fn codes() -> List<(Str, Str)> { all_codes() }
+
+    /// What each error with the code is, why, and how to fix it.
+    fn explain(code: Str) -> Option<Str> { explained(code) }
+}
+
+fn finished(writer: Writer) -> Encoded {
+    let (numbers, texts, floats) = writer.finish()
+    Encoded { numbers, texts, floats }
+}

@@ -1,0 +1,4 @@
+// The disk's partitions, and who gets which (main.sq).
+package: "squire:disks@0.1.0"
+
+library disk { path: "../../lib/disk" }

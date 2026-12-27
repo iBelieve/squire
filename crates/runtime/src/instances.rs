@@ -1,7 +1,7 @@
 //! Starting, running and supervising instances: what init's kernel
 //! interface and the launcher capability have in common.
 //!
-//! Every instance alive is in one [`Registry`], whoever started it, so
+//! Every instance alive is in one registry, whoever started it, so
 //! that names stay unique and the number of instances bounded, and so that
 //! the launcher can list them all.
 
@@ -9,6 +9,7 @@ use crate::compiler::{Compiled, Compiler, Optimizer};
 use crate::devices::resource_interfaces;
 use crate::devices::{Claim, Device, Slot};
 use crate::launch::Grant;
+use crate::output::Output;
 use crate::{
     Budget, Guest, LINK, MAX_RESTARTS, Missing, Platform, RESTART_WINDOW_NS, console, link_device_types,
     link_optional, link_to_device, link_to_kernel,
@@ -20,6 +21,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use squire_link::{Callee, Cleanups, Links, Live, Restarted, Supervisor};
+use squire_optional::EVERY;
 use squire_sched::{Handle, OwnedMutexGuard};
 use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{Component, Instance, Linker};
@@ -66,6 +68,8 @@ struct Registered {
     spawned: Arc<AtomicBool>,
     /// Set when its spawned `run` is over.
     done: Arc<AtomicBool>,
+    /// Set to stop it.
+    stop: Arc<AtomicBool>,
     /// Who started it: 0 for init, a launcher's number otherwise.
     owner: usize,
 }
@@ -87,6 +91,7 @@ pub(crate) struct Listed {
 }
 
 /// A component, which init or a launcher holds a handle to.
+#[derive(Clone)]
 pub struct Loaded {
     /// A short name for the log, such as `hello` for `apps/hello.wasm`.
     pub(crate) name: String,
@@ -139,7 +144,8 @@ pub(crate) struct Import {
     /// (`squire:console/console@0.1.0`), or the name the component gave it
     /// (`tablet`).
     pub name: String,
-    /// Its interface's full name.
+    /// Its interface's full name; after [`EVERY`], if the import has every
+    /// provider of it.
     pub interface: String,
     /// What the component says it is for, if anything: a device's ID.
     pub external_id: Option<String>,
@@ -158,7 +164,10 @@ fn linkable_imports(component: &Component, optional: &[String]) -> Vec<Import> {
         .filter(|(name, item)| !matches!(item.ty, ComponentItem::Module(_)) && *name != LINK)
         .map(|(name, item)| Import {
             name: name.into(),
-            interface: item.implements.unwrap_or(name).into(),
+            interface: match item.external_id {
+                Some(id) if id.starts_with(EVERY) => id.into(),
+                _ => item.implements.unwrap_or(name).into(),
+            },
             external_id: item.external_id.map(Into::into),
             optional: optional.iter().any(|o| o == name),
         })
@@ -166,6 +175,7 @@ fn linkable_imports(component: &Component, optional: &[String]) -> Vec<Import> {
 }
 
 /// A running instance, which init or a launcher holds a handle to.
+#[derive(Clone)]
 pub struct Running {
     pub(crate) callee: Arc<Callee<Guest>>,
     pub(crate) name: String,
@@ -179,6 +189,10 @@ pub struct Running {
     absent: bool,
     /// Set to make it trap at the next timer tick while it runs.
     pub(crate) stop: Arc<AtomicBool>,
+    /// How its spawned `run` ended, and what it printed, if that is
+    /// captured.
+    pub(crate) output: Arc<Output>,
+    captured: bool,
 }
 
 impl Running {
@@ -201,6 +215,9 @@ pub(crate) enum Provided {
     Instance(Arc<Callee<Guest>>),
     /// The place of an instance that is [`Outcome::Absent`].
     Absent(Arc<Callee<Guest>>),
+    /// All of these instances, by name, which an import after [`EVERY`] has,
+    /// and one that such an import has its types from.
+    Every(Vec<(String, Arc<Callee<Guest>>)>),
     /// Nothing, which only an import that is optional can have.
     Nothing,
 }
@@ -222,7 +239,8 @@ impl Provided {
     /// what that goes by for as long as it runs.
     fn missing(&self) -> Option<Missing> {
         match self {
-            Provided::Kernel | Provided::Device(_) => None,
+            // (It can ask which are there.)
+            Provided::Kernel | Provided::Device(_) | Provided::Every(_) => None,
             Provided::Nothing => Some(Missing::NoProvider),
             Provided::NoDevice(device) => Some(Missing::Unsupported(no_device(device))),
             Provided::Absent(callee) => callee.stopped().map(Missing::Unsupported),
@@ -269,6 +287,18 @@ impl Context {
             .collect()
     }
 
+    /// Stop the instance `name` that `owner` started: whether there is one.
+    pub(crate) fn stop(&self, name: &str, owner: usize) -> bool {
+        let registry = self.registry.lock();
+        let found = registry
+            .iter()
+            .find(|r| r.alive() && r.name == name && r.owner == owner);
+        if let Some(found) = found {
+            found.stop.store(true, Ordering::Relaxed);
+        }
+        found.is_some()
+    }
+
     /// Start an instance of `loaded` called `name`, with each import in
     /// `links` linked to its provider, which stops or restarts when it
     /// traps as `restart` says, for `owner`. One that is absent or failed
@@ -281,6 +311,7 @@ impl Context {
         loaded: &mut Loaded,
         links: Vec<(String, Provided)>,
         restart: bool,
+        captured: bool,
         owner: usize,
     ) -> wasmtime::Result<Result<(Running, Outcome), String>> {
         let compiled = match loaded.compiled(self).await? {
@@ -288,11 +319,12 @@ impl Context {
             Err(e) => return Ok(Err(e)),
         };
         Ok(self
-            .start_compiled(name, loaded, compiled, links, restart, owner)
+            .start_compiled(name, loaded, compiled, links, restart, captured, owner)
             .await)
     }
 
     /// [`Context::start`], once `loaded` is compiled to `compiled`.
+    #[allow(clippy::too_many_arguments)]
     async fn start_compiled(
         self: &Arc<Self>,
         name: String,
@@ -300,6 +332,7 @@ impl Context {
         compiled: Compiled,
         links: Vec<(String, Provided)>,
         restart: bool,
+        captured: bool,
         owner: usize,
     ) -> Result<(Running, Outcome), String> {
         // Let instances that are gone go first, with their memory.
@@ -309,6 +342,7 @@ impl Context {
         }
         self.check_name(&name)?;
         let stop = Arc::new(AtomicBool::new(false));
+        let output = Arc::new(Output::default());
         let recipe = Recipe {
             context: self.clone(),
             name: name.clone(),
@@ -316,6 +350,7 @@ impl Context {
             optional: squire_optional::read(&loaded.wasm)?,
             links,
             stop: stop.clone(),
+            output: captured.then(|| output.clone()),
         };
         let (callee, outcome) = start(recipe, restart).await?;
         let spawned = Arc::new(AtomicBool::new(false));
@@ -335,6 +370,7 @@ impl Context {
                 callee: Arc::downgrade(&callee),
                 spawned: spawned.clone(),
                 done: done.clone(),
+                stop: stop.clone(),
                 owner,
             });
         }
@@ -345,6 +381,8 @@ impl Context {
             done,
             absent: matches!(outcome, Outcome::Absent(_)),
             stop,
+            output,
+            captured,
         };
         Ok((running, outcome))
     }
@@ -389,15 +427,21 @@ impl Context {
         let callee = running.callee.clone();
         let stop = running.stop.clone();
         let done = running.done.clone();
+        let output = running.output.clone();
+        let captured = running.captured;
         let platform = self.platform;
         self.scheduler.spawn(async move {
             let name: String = app.live.name().into();
-            match app.run(args).await {
+            let end = app.run(args).await;
+            match &end {
+                // Whoever has its output says how it ended.
+                _ if captured => {}
                 Ok(()) => crate::log!(platform, "wasm: {name} finished"),
                 // Its supervisor said it stopped.
                 Err(_) if stop.load(Ordering::Relaxed) => {}
-                Err(e) => platform.report(&format!("wasm: {name} failed: "), &e),
+                Err(e) => platform.report(&format!("wasm: {name} failed: "), e),
             }
+            output.end(end);
             // Alive (and counted) until its `run` is done: then only the
             // handle its starter holds keeps it, until dropped.
             done.store(true, Ordering::Relaxed);
@@ -469,6 +513,8 @@ struct Recipe {
     links: Vec<(String, Provided)>,
     /// Set when someone stops it: it is not restarted then.
     stop: Arc<AtomicBool>,
+    /// Where what it prints goes, if not to the console.
+    output: Option<Arc<Output>>,
 }
 
 /// Fail unless `links` link each of `imports`, those of the instance `name`,
@@ -483,6 +529,11 @@ fn check_links(name: &str, imports: &[Import], links: &[(String, Provided)]) -> 
         };
         if links[..i].iter().any(|(other, _)| other == link) {
             return Err(format!("{link} is linked twice"));
+        }
+        if let Some(interface) = import.interface.strip_prefix(EVERY)
+            && !matches!(provider, Provided::Every(_))
+        {
+            return Err(format!("{link} takes every provider of {interface}, not one"));
         }
         match provider {
             Provided::Device(device) => {
@@ -638,6 +689,7 @@ async fn instantiate(
         &context.budget,
     );
     guest.stop = recipe.stop.clone();
+    guest.output = recipe.output.clone();
     let mut linker = Linker::new(&engine);
     let mut kernel_links = Links::new(context.scheduler.clone(), context.cleanups.clone());
     let imports = linkable_imports(&component, &recipe.optional);
@@ -681,6 +733,22 @@ async fn instantiate(
                 kernel_links.link_nothing(&mut linker, &component, name, &why, |guest: &mut Guest| {
                     &mut guest.links
                 })
+            }
+            Provided::Every(callees) => {
+                let each: Vec<_> = callees
+                    .iter()
+                    .map(|(name, callee)| (name.clone(), kernel_links.add(callee.clone())))
+                    .collect();
+                let get: squire_link::GetLinks<Guest> = |guest| &mut guest.links;
+                match interface.strip_prefix(EVERY) {
+                    Some(interface) => {
+                        kernel_links.link_every(&mut linker, &component, name, interface, &each, get)
+                    }
+                    None => {
+                        let each: Vec<_> = each.iter().map(|&(_, id)| id).collect();
+                        kernel_links.link_shared(&mut linker, &component, name, &each, get)
+                    }
+                }
             }
             Provided::Instance(callee) | Provided::Absent(callee) => {
                 let id = kernel_links.add(callee.clone());
@@ -863,6 +931,7 @@ mod tests {
         fn unix_time(&self) -> u64 {
             0
         }
+        fn set_unix_time(&self, _: u64) {}
     }
 
     impl Interrupt for Nothing {
@@ -1234,7 +1303,7 @@ mod tests {
         assert_eq!(short_name("apps/hello.wasm"), "hello");
         assert_eq!(short_name("a/b/c.wasm"), "c");
         assert_eq!(short_name("pong.wasm"), "pong");
-        assert_eq!(short_name("system/boot.graph"), "boot.graph");
+        assert_eq!(short_name("system/boot.sqd"), "boot.sqd");
     }
 
     #[test]

@@ -25,7 +25,8 @@
 //! whether it is there, which stays as it is while the component runs. The
 //! checker sees that the file asks before it calls the interface: in an `if
 //! available Clock { ... }`, after an `if !available Clock { return ... }`,
-//! or in a function that `requires Clock`, which only such code can call.
+//! or in a function with `requires available Clock`, which only such code can
+//! call.
 //! Where it is known to be missing, `Clock.why_missing()` says why, as a
 //! `Missing` (`wit/link.wit`), whose `message` is a line for people.
 //! Without `optional`, the component needs a provider to start.
@@ -33,7 +34,7 @@
 //! ```text
 //! use optional squire:clock/Clock
 //!
-//! fn stamp() -> Str requires Clock {
+//! fn stamp() -> Str requires available Clock {
 //!     "at {Clock.now()}"
 //! }
 //!
@@ -46,6 +47,28 @@
 //!     Ok(nil)
 //! }
 //! ```
+//!
+//! `use every` is for an interface that several components may provide, such
+//! as a disk. The interface's name is then a type whose values are its
+//! providers: `BlockDevice.providers()` gives those that run now (none is no error),
+//! the interface's functions are methods, and `provider_name()` is what the system
+//! calls the provider. Types that the interface hands out are the same type
+//! whichever provider they come from, and a call of a resource's method goes to
+//! the provider that has the resource.
+//!
+//! ```text
+//! use every squire:block/BlockDevice as Disk
+//!
+//! fn run(_args: List<Str>) -> Result<Nil, Str> {
+//!     for disk in Disk.providers() {
+//!         print("{disk.provider_name()}: {disk.sectors()?} sectors")
+//!     }
+//!     Ok(nil)
+//! }
+//! ```
+//!
+//! In WIT, that is a resource of an interface of the component's own, made
+//! from the one it uses (`every` in `crate::wit`).
 //!
 //! ```text
 //! use squire:todo/Todos
@@ -73,12 +96,11 @@
 //! `crate::wit`) and checks the file against it, so a file that does not
 //! type-check never makes it into an image. Then the WebAssembly GC
 //! compiler compiles it, with glue for each import and export
-//! (`crate::compile::world_module`). [`Module`] runs the same file in the
-//! interpreter, in the same way, as the reference the compiler is tested
-//! against: its top-level code as it starts ([`Module::start`]; compiled,
-//! the [`LIFECYCLE`] export the kernel calls as the instance starts, whose
-//! error fails the instance), and an error in an export printed on the
-//! console, if the world imports it, before the component traps.
+//! (`crate::compile::world_module`). Its top-level code is the [`LIFECYCLE`]
+//! export, which the kernel calls as the instance starts and whose error
+//! fails the instance. An error in an export is printed on the console, if
+//! the world imports it, before the component traps. The interpreter runs
+//! only the file's consts, and its tests, where imports are errors to call.
 //!
 //! WIT names become Squire's: `wall-clock` is `wall_clock` as a value or
 //! function and `WallClock` as a type, and a WIT record `item` or variant
@@ -86,6 +108,11 @@
 //! capitalized too. WIT's integers are Squire's sized integers, checked as
 //! they cross (see [`crate::abi`]), and a WIT `tuple<string, u32>` is a
 //! `(Str, U32)`; flags are not supported yet.
+//!
+//! `tuple<stream<u8>, future<result<_, e>>>`, which is how WASI 0.3 passes
+//! bytes that come as they are read, is Squire's `Stream<Bytes, E>`: what
+//! the future says is how it ended. Generated code turns each into the
+//! other ([`Descriptor::preamble`]).
 //!
 //! Resources cross both ways. One the world imports is a Squire resource
 //! (`Tally`) holding its handle, which only generated code sees: its
@@ -102,17 +129,16 @@
 //! returns.
 
 use crate::abi::{AbiType, IMPORTED_HANDLE, TypeDef, case_fields};
-use crate::ast::{Block, Constant, Expr, FnDef, Node, StmtKind, WHY_MISSING};
+use crate::ast::{Block, Constant, StmtKind, WHY_MISSING};
 use crate::check::{Checker, Kind, same_param};
 use crate::diag::{Diagnostic, Kind as DiagKind};
-use crate::interp::{Flow, Host, Interp, PrintFn, is_place};
+use crate::front::{self, Refusal};
 use crate::lexer::Pos;
-use crate::package::{Faked, Read, Source, Wrong};
+use crate::package::{Faked, Read, Source};
 use crate::parser::parse;
-use crate::session::PRELUDE;
 use crate::types::{Scheme, Ty, Width};
-use crate::value::Value;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
@@ -145,9 +171,104 @@ pub struct Descriptor {
     /// The full name of each optional import, by its Squire name
     /// (`entropy`).
     pub optional: Vec<(String, String)>,
+    /// The Squire name of the clock's timer, if it is an import that is not
+    /// optional: time limits wait with it.
+    pub timer: Option<String>,
     /// In a package file, the interfaces it defines: those whose WIT is
     /// generated from it.
     pub contracts: Vec<String>,
+    /// In a package file, what its `interface` blocks have, which others serve and
+    /// call: their functions (`Todos.add`).
+    pub described: Vec<String>,
+    /// The streams its imports and exports pass ([`AbiType::Stream`]), by
+    /// the type of error each can end with.
+    pub streams: Vec<Option<AbiType>>,
+    /// Its file, if it is checked already.
+    pub(crate) known: Known,
+}
+
+/// A file that [`suspends`] checked, for the [`check_world`] that follows:
+/// checking is most of what a build takes.
+#[derive(Clone, Default)]
+pub(crate) struct Known(Rc<RefCell<Option<(Source, Checked)>>>);
+
+impl Known {
+    /// The file, if it is `source`. Only once, as its checker can change.
+    fn take(&self, source: &Source) -> Option<Checked> {
+        let known = self.0.borrow_mut().take_if(|known| known.0 == *source)?;
+        Some(known.1)
+    }
+}
+
+impl std::fmt::Debug for Known {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Known")
+    }
+}
+
+/// It says nothing about a world that its source does not.
+impl PartialEq for Known {
+    fn eq(&self, _: &Known) -> bool {
+        true
+    }
+}
+
+/// What the code generated for a kind of stream ([`Descriptor::preamble`])
+/// calls the component model for, each a number after those of the world's
+/// imports ([`Descriptor::stream_call`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamCall {
+    /// `(stream) -> Bytes`: read a part. Waits.
+    Read,
+    /// `(stream, Bytes) -> U32`: write some of a part. Waits; gives what
+    /// `Copied` does.
+    Write,
+    /// `() -> U32`: how the last read or write went: how many bytes it
+    /// copied, above 4 bits that are not 0 if the other end is gone.
+    Copied,
+    /// `(future) -> Result<Nil, E>`: how the stream ended. Waits.
+    ReadEnd,
+    /// `(future, Result<Nil, E>)`: say how it ended. Waits.
+    WriteEnd,
+    /// `(stream, future)`: drop the ends that were read.
+    DropRead,
+    /// `(stream)`: drop the end that was written.
+    DropWrite,
+    /// `(future)`: drop the end that was written.
+    DropWriteEnd,
+}
+
+impl StreamCall {
+    pub const ALL: [StreamCall; 8] = [
+        StreamCall::Read,
+        StreamCall::Write,
+        StreamCall::Copied,
+        StreamCall::ReadEnd,
+        StreamCall::WriteEnd,
+        StreamCall::DropRead,
+        StreamCall::DropWrite,
+        StreamCall::DropWriteEnd,
+    ];
+
+    /// Whether it can suspend the task that calls it.
+    pub fn waits(self) -> bool {
+        matches!(
+            self,
+            StreamCall::Read | StreamCall::Write | StreamCall::ReadEnd | StreamCall::WriteEnd
+        )
+    }
+}
+
+/// The function of the preamble that makes a Stream of kind `k` of the
+/// handles of one that comes in: `(stream, future) -> Stream<Bytes, E>`.
+pub fn stream_in(k: usize) -> Rc<str> {
+    format!("__stream_in{k}").into()
+}
+
+/// The one that writes a Stream of kind `k` to the handles of one that goes
+/// out: `(own Stream<Bytes, E>, stream, future) -> Nil`. It suspends.
+pub fn stream_out(k: usize) -> Rc<str> {
+    format!("__stream_out{k}").into()
 }
 
 /// A function the world imports or exports.
@@ -205,10 +326,6 @@ impl Notes {
     /// The notes in `docs`, a function's whose parameters are `names`, of
     /// types `types`.
     pub fn read(docs: &str, names: &[String], types: &[AbiType]) -> Result<Notes, String> {
-        let is_name = |s: &str| {
-            let s = s.strip_prefix('%').unwrap_or(s);
-            !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        };
         let param = |wit: &str| {
             let name = param_name(wit.trim_start_matches('%'));
             match names.iter().position(|n| *n == name) {
@@ -220,21 +337,15 @@ impl Notes {
         };
         let mut notes = Notes::default();
         let mut optional = BTreeSet::new();
-        for line in docs.lines().map(str::trim) {
-            if let Some(note) = line.strip_prefix("@default ")
-                && let Some((name, value)) = note.split_once('=')
-                && is_name(name.trim())
-            {
-                let at = param(name.trim())?;
+        for note in docs.lines().filter_map(Note::read) {
+            if let Note::Default(name, value) = note {
+                let at = param(name)?;
                 let value = constant(value).ok_or_else(|| {
                     format!("the default its documentation gives {} is no constant", names[at])
                 })?;
                 optional.insert(at);
                 notes.defaults.push((names[at].clone(), value));
-            } else if let Some(note) = line.strip_prefix("@symmetric ")
-                && note.contains(',')
-                && note.split(',').all(|name| is_name(name.trim()))
-            {
+            } else if let Note::Symmetric(note) = note {
                 let alike: Vec<usize> = note
                     .split(',')
                     .map(|n| param(n.trim()))
@@ -264,10 +375,42 @@ impl Notes {
         Ok(notes)
     }
 
+    /// `docs` without its notes, and the blank line before them.
+    pub fn removed(docs: &str) -> String {
+        let lines: Vec<&str> = docs.lines().filter(|line| Note::read(line).is_none()).collect();
+        lines.join("\n").trim_end().to_string()
+    }
+
     /// The default of the parameter `name`, if it has one.
     pub fn default_of(&self, name: &str) -> Option<&str> {
         let found = self.defaults.iter().find(|(n, _)| n == name);
         found.map(|(_, value)| value.as_str())
+    }
+}
+
+/// A line of a function's documentation that is one of its [`Notes`].
+enum Note<'a> {
+    /// A parameter's WIT name, and what it is when left out.
+    Default(&'a str, &'a str),
+    /// The WIT names of parameters, with commas between them.
+    Symmetric(&'a str),
+}
+
+impl Note<'_> {
+    fn read(line: &str) -> Option<Note<'_>> {
+        let is_name = |s: &str| {
+            let s = s.trim();
+            let s = s.strip_prefix('%').unwrap_or(s);
+            !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        };
+        let line = line.trim();
+        if let Some(note) = line.strip_prefix("@default ") {
+            let (name, value) = note.split_once('=')?;
+            return is_name(name).then_some(Note::Default(name.trim(), value));
+        }
+        let names = line.strip_prefix("@symmetric ")?;
+        let all = names.contains(',') && names.split(',').all(is_name);
+        all.then_some(Note::Symmetric(names))
     }
 }
 
@@ -278,8 +421,7 @@ fn constant(text: &str) -> Option<String> {
     let StmtKind::Expr(value) = &stmt.kind else {
         return None;
     };
-    let is_case = |name: &Rc<str>| name.starts_with(|c: char| c.is_ascii_uppercase());
-    Some(Constant(&value.constant(&is_case)?).to_string())
+    Some(Constant(&value.constant()?).to_string())
 }
 
 /// What a function is to a resource of the world, if anything: by the
@@ -315,9 +457,9 @@ impl FuncKind {
 }
 
 impl Func {
-    /// Whether a call has to name the parameter `at`, as
-    /// [`crate::check::Slot::named`]: it is optional, or beside another of
-    /// its type.
+    /// Whether a call has to name the parameter `at`, as the
+    /// checker's `Slot.named` (`lang/parser/known.sq`): it is optional, or
+    /// beside another of its type.
     fn is_named(&self, at: usize) -> bool {
         let required = |at: usize| {
             let name = self.names.get(at)?;
@@ -396,7 +538,7 @@ pub fn type_name(wit: &str) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Header {
     /// No `world` or `use` lines: a program, its top-level code being
-    /// what it runs (`crate::compile::module`).
+    /// what it runs (`crate::compile`).
     Program,
     /// `world squire:console/app`: a component of that WIT world.
     World(String),
@@ -436,15 +578,6 @@ impl std::fmt::Display for Package {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}@{}", self.name, self.version)
     }
-}
-
-/// A `package` line's text after `package `.
-fn package_line(text: &str, line: usize) -> Result<Package, String> {
-    parse_package(text, line).map_err(|why| {
-        format!(
-            "syntax error: line {line}: {why}: a package line names the file's WIT package and its version, like `package squire:todo@0.1.0`"
-        )
-    })
 }
 
 /// A package's name and version, `squire:todo@0.1.0`, on line `line`; or
@@ -497,6 +630,8 @@ pub struct Use {
     /// Whether the file can do without them (`use optional`): it runs where
     /// nothing provides them, and asks before it calls them.
     pub optional: bool,
+    /// Whether it uses every provider there is, each a value (`use every`).
+    pub every: bool,
     /// Its line, from 1.
     pub line: usize,
 }
@@ -523,377 +658,10 @@ fn wit_word(s: &str) -> bool {
 }
 
 /// The WIT name of the interface Squire calls `name` (`WallClock`:
-/// `wall-clock`), if `name` is one Squire could call an interface.
-fn interface_wit_name(name: &str) -> Option<String> {
-    if !name.starts_with(|c: char| c.is_ascii_uppercase()) || !name.chars().all(|c| c.is_ascii_alphanumeric())
-    {
-        return None;
-    }
-    let wit = crate::export::wit_name(name).ok()?;
-    let wit = wit.trim_start_matches('%').to_string();
-    (type_name(&wit) == name).then_some(wit)
-}
-
-/// A colon path's text, `squire:todo/Todos@0.1` or `squire:clock/{Timer,
-/// WallClock}`, with any `as Name` and `for "id"` after it: what `use`
-/// lines and `provide squire:hw/Rng { ... }` blocks name. `bad` makes the
-/// error for what is wrong.
-pub(crate) fn parse_path(text: &str, line: usize, bad: &dyn Fn(&str) -> String) -> Result<Use, String> {
-    let text = text.trim();
-    let Some((package, rest)) = text.split_once('/') else {
-        return Err(bad("no interface after the package"));
-    };
-    let package = package.trim();
-    match package.split_once(':') {
-        Some((ns, name)) if wit_word(ns) && wit_word(name) => {}
-        _ => return Err(bad(&format!("`{package}` is not a package name"))),
-    }
-    // The interfaces, then a version, an alias and an ID, in that order.
-    let (names, rest) = match rest.strip_prefix('{') {
-        Some(list) => {
-            let Some((names, rest)) = list.split_once('}') else {
-                return Err(bad("no } after the interfaces"));
-            };
-            let names: Vec<&str> = names.split(',').map(str::trim).collect();
-            (names, rest)
-        }
-        None => {
-            let end = rest.find(['@', ' ']).unwrap_or(rest.len());
-            (vec![&rest[..end]], &rest[end..])
-        }
-    };
-    let mut rest = rest.trim_start();
-    let mut version = None;
-    if let Some(v) = rest.strip_prefix('@') {
-        let end = v.find(' ').unwrap_or(v.len());
-        let ver = &v[..end];
-        if ver.is_empty()
-            || !ver
-                .split('.')
-                .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-            || ver.split('.').count() > 3
-        {
-            return Err(bad(&format!("`{ver}` is not a version")));
-        }
-        version = Some(ver.to_string());
-        rest = v[end..].trim_start();
-    }
-    let mut alias = None;
-    if let Some(a) = rest.strip_prefix("as ") {
-        let a = a.trim_start();
-        let (a, after) = a.split_once(' ').unwrap_or((a, ""));
-        if !a.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-            || !a.chars().all(|c| c.is_ascii_alphanumeric())
-        {
-            return Err(bad(&format!(
-                "`{a}` cannot name the interface: it is a type, so Capitalized"
-            )));
-        }
-        if names.len() != 1 {
-            return Err(bad("`as` names one interface, not a list"));
-        }
-        alias = Some(a.to_string());
-        rest = after.trim_start();
-    }
-    let mut external_id = None;
-    if let Some(id) = rest.strip_prefix("for ") {
-        let id = id.trim();
-        let Some(id) = id
-            .strip_prefix('"')
-            .and_then(|id| id.strip_suffix('"'))
-            .filter(|id| {
-                !id.is_empty()
-                    && id
-                        .chars()
-                        .all(|c| (c.is_ascii_graphic() || c == ' ') && !matches!(c, '"' | '\\'))
-            })
-        else {
-            return Err(bad(&format!(
-                "`for` takes an ID in quotes, like `for \"virtio:rng\"`, not `{id}`"
-            )));
-        };
-        if names.len() != 1 {
-            return Err(bad(
-                "`for` says what one interface is for, not a list: give that interface a use line of its own",
-            ));
-        }
-        external_id = Some(id.to_string());
-        rest = "";
-    }
-    if !rest.is_empty() {
-        return Err(bad(&format!("`{rest}` is not part of it")));
-    }
-    let mut interfaces = Vec::new();
-    for name in names {
-        let Some(wit) = interface_wit_name(name) else {
-            let hint = match wit_word(name) {
-                true => format!(
-                    "`{name}` is how WIT writes it: name the interface as Squire code calls it, {}",
-                    type_name(name)
-                ),
-                false => format!("`{name}` is not an interface's name"),
-            };
-            return Err(bad(&hint));
-        };
-        interfaces.push((wit, alias.clone()));
-    }
-    Ok(Use {
-        package: package.to_string(),
-        version,
-        interfaces,
-        external_id,
-        optional: false,
-        line,
-    })
-}
-
-/// One `use` line's text after `use `.
-fn parse_use(text: &str, line: usize) -> Result<Use, String> {
-    let bad = |why: &str| {
-        format!(
-            "syntax error: line {line}: {why}: a use line names an interface as Squire code calls it, like `use squire:todo/Todos`, `use squire:todo/Todos@0.1`, `use squire:todo/Todos as Tasks`, `use squire:clock/{{Timer, WallClock}}`, `use squire:virtio/Device for \"virtio:rng\"` or `use optional squire:random/Entropy`"
-        )
-    };
-    let Some(path) = text.trim_start().strip_prefix("optional ") else {
-        return parse_path(text, line, &bad);
-    };
-    Ok(Use {
-        optional: true,
-        ..parse_path(path, line, &bad)?
-    })
-}
-
-/// A `use` line that names items of a module or library (see
-/// [`crate::package`]): `use @/commands/ls/run as ls`, `use http/{Url, get}`,
-/// or in a library's root, `pub use @/url/Url`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ModuleUse {
-    /// Whether it is a module of the same package (`@/url/Url`), and not a
-    /// library (`http/Url`).
-    pub own: bool,
-    /// The module's path from the package's folder, or a library's name.
-    pub path: Vec<String>,
-    /// Each item, and the name it goes by here if not its own.
-    pub items: Vec<(String, Option<String>)>,
-    /// Whether it passes them on (`pub use`).
-    pub public: bool,
-    /// Its line, from 1.
-    pub line: usize,
-}
-
-impl ModuleUse {
-    /// The module or library, as the line writes it.
-    pub fn from(&self) -> String {
-        format!("{}{}", if self.own { "@/" } else { "" }, self.path.join("/"))
-    }
-}
-
-/// Whether `s` can be an item's name: a word, capitalized or not.
-fn item_name(s: &str) -> bool {
-    s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !is_keyword(s)
-}
-
-/// The text after `use `, for a line that names items of a module.
-fn parse_module_use(text: &str, public: bool, line: usize) -> Result<ModuleUse, String> {
-    let bad = |why: String| {
-        Err(format!(
-            "syntax error: line {line}: {why}: a use line names items of a module by its path, where @ is the package's folder, like `use @/url/Url` or `use @/commands/ls/run as ls`, or of a library, like `use http/{{Url, get}}`"
-        ))
-    };
-    if text.starts_with("optional ") {
-        return bad("only an interface of another component can be optional".into());
-    }
-    let (path, items) = match text.split_once('{') {
-        Some((path, list)) => {
-            let Some((items, rest)) = list.split_once('}') else {
-                return bad("no } after the items".into());
-            };
-            if !rest.trim().is_empty() {
-                return bad(format!("`{}` is not part of it", rest.trim()));
-            }
-            let Some(path) = path.strip_suffix('/') else {
-                return bad("no / before {".into());
-            };
-            (path, items)
-        }
-        None => {
-            let whole = text.split(' ').next().unwrap_or_default();
-            let Some((path, _)) = whole.rsplit_once('/') else {
-                return bad(format!("`{whole}` has no item, only a module"));
-            };
-            (path, &text[path.len() + 1..])
-        }
-    };
-    let (own, path) = match path.split_once('/') {
-        Some(("@", path)) => (true, path),
-        None if path == "@" => {
-            return bad(format!("`{text}` names no module"));
-        }
-        _ => (false, path),
-    };
-    let path: Vec<String> = path.split('/').map(String::from).collect();
-    if let Some(part) = path.iter().find(|p| !crate::package::module_name(p)) {
-        return bad(format!("`{part}` is not a module's name"));
-    }
-    let capital = |s: &str| s.starts_with(|c: char| c.is_ascii_uppercase());
-    let mut named = Vec::new();
-    for item in items.split(',').map(str::trim) {
-        let (name, alias) = match item.split_once(" as ") {
-            Some((name, alias)) => (name.trim(), Some(alias.trim())),
-            None => (item, None),
-        };
-        if let Some(wrong) = [Some(name), alias].into_iter().flatten().find(|n| !item_name(n)) {
-            return bad(format!("`{wrong}` is not an item's name"));
-        }
-        if let Some(alias) = alias
-            && capital(alias) != capital(name)
-        {
-            return bad(format!(
-                "{alias} cannot stand for {name}: a type is Capitalized, and nothing else is"
-            ));
-        }
-        if let Some(alias) = alias
-            && crate::builtins::find(alias).is_some()
-        {
-            return bad(format!("{alias} is built in: pick another name"));
-        }
-        named.push((name.to_string(), alias.map(String::from)));
-    }
-    Ok(ModuleUse {
-        own,
-        path,
-        items: named,
-        public,
-        line,
-    })
-}
-
-/// A file's header lines, read, and its code.
-pub struct FileHeader {
-    pub header: Header,
-    /// Its `use` lines that name items of modules.
-    pub modules: Vec<ModuleUse>,
-    /// The file with the header lines blanked, so that line numbers stay
-    /// the same.
-    pub code: String,
-}
-
-/// What a Squire file's first lines say it is ([`Header`]), and the file
-/// with those lines blanked, so that line numbers stay the same. Comments
-/// and blank lines may come before and between them.
-pub fn header(source: &str) -> Result<(Header, String), String> {
-    let source = Source::from(source);
-    let header = source.header()?;
-    Ok((header, source.root_code()?))
-}
-
-/// [`header`], for a file whose first line is number `base` + 1 in its
-/// package.
-pub fn file_header(source: &str, base: usize) -> Result<FileHeader, String> {
-    let mut modules = Vec::new();
-    let mut out = String::with_capacity(source.len());
-    let mut header = Header::Program;
-    let mut rest_at = source.len();
-    let mut offset = 0;
-    for (index, line) in source.split_inclusive('\n').enumerate() {
-        let index = base + index;
-        let trimmed = line.trim();
-        let blank = |out: &mut String| out.push_str(&line[line.trim_end_matches('\n').len()..]);
-        if trimmed.is_empty() || trimmed.starts_with("//") {
-            out.push_str(line);
-        } else if let Some(world) = trimmed
-            .strip_prefix("world ")
-            .map(str::trim)
-            .filter(|w| w.contains(':'))
-        {
-            match header {
-                Header::Program => header = Header::World(world.to_string()),
-                Header::World(_) => {
-                    return Err(format!(
-                        "syntax error: line {}: a file names one world",
-                        index + 1
-                    ));
-                }
-                Header::Uses(_) | Header::Package(..) => {
-                    return Err(format!(
-                        "syntax error: line {}: a file names a world or uses interfaces, not both: the world says what it imports",
-                        index + 1
-                    ));
-                }
-            }
-            blank(&mut out);
-        } else if let Some(text) = trimmed.strip_prefix("package ") {
-            let package = package_line(text, index + 1)?;
-            header = match header {
-                Header::Program => Header::Package(package, Vec::new()),
-                Header::Uses(uses) => Header::Package(package, uses),
-                Header::Package(..) => {
-                    return Err(format!(
-                        "syntax error: line {}: a file is in one package",
-                        index + 1
-                    ));
-                }
-                Header::World(_) => {
-                    return Err(format!(
-                        "syntax error: line {}: a file names a world or a package, not both",
-                        index + 1
-                    ));
-                }
-            };
-            blank(&mut out);
-        } else if let Some((public, text)) = module_use(trimmed) {
-            modules.push(parse_module_use(text, public, index + 1)?);
-            blank(&mut out);
-        } else if let Some(text) = trimmed.strip_prefix("use ") {
-            let one = parse_use(text, index + 1)?;
-            match &mut header {
-                Header::Program => header = Header::Uses(vec![one]),
-                Header::Uses(uses) | Header::Package(_, uses) => uses.push(one),
-                Header::World(_) => {
-                    return Err(format!(
-                        "syntax error: line {}: a file names a world or uses interfaces, not both: the world says what it imports",
-                        index + 1
-                    ));
-                }
-            }
-            blank(&mut out);
-        } else {
-            rest_at = offset;
-            break;
-        }
-        offset += line.len();
-    }
-    out.push_str(&source[rest_at.min(source.len())..]);
-    Ok(FileHeader {
-        header,
-        modules,
-        code: out,
-    })
-}
-
-/// The path of a `use` line that names items of a module, and whether it
-/// is a `pub use`. (A WIT interface's path has a colon.)
-fn module_use(line: &str) -> Option<(bool, &str)> {
-    let (public, text) = match line.strip_prefix("pub ") {
-        Some(rest) => (true, rest.trim_start().strip_prefix("use ")?),
-        None => (false, line.strip_prefix("use ")?),
-    };
-    let text = text.split("//").next().unwrap_or_default().trim();
-    (!text.contains(':')).then_some((public, text))
-}
-
-/// The world a Squire file names on its first line (`world
-/// squire:console/app`), and the file with that line blanked, so that line
-/// numbers stay the same. Comments and blank lines may come first.
-pub fn world_of(source: &str) -> Result<(String, String), String> {
-    match header(source)? {
-        (Header::World(world), rest) => Ok((world, rest)),
-        _ => {
-            Err("a Squire module starts with the world it implements, like `world squire:console/app`".into())
-        }
-    }
+/// `wall-clock`).
+pub fn interface_name(name: &str) -> String {
+    let wit = crate::export::wit_name(name).expect("the parser refuses names WIT cannot have");
+    wit.trim_start_matches('%').to_string()
 }
 
 impl Descriptor {
@@ -914,6 +682,14 @@ impl Descriptor {
             (FuncKind::Free, Some(interface), true) => format!("{}.{}", type_name(interface), func.name),
             _ => func.squire_name(self),
         }
+    }
+
+    /// The names of the functions that the glue around the file's code
+    /// calls: its exports, and what passes streams in and out.
+    pub fn called_by_glue(&self) -> Vec<Rc<str>> {
+        let exports = self.exports.iter().map(|f| self.export_name(f).into());
+        let streams = (0..self.streams.len()).flat_map(|k| [stream_in(k), stream_out(k)]);
+        exports.chain(streams).collect()
     }
 
     /// Whether the file's function for the export `func` is a static
@@ -953,19 +729,143 @@ impl Descriptor {
             }
             Tuple(parts) => Ty::tuple(parts.iter().map(|t| self.squire_type(t)).collect()),
             Named(i) | Own(i) | Borrow(i) => Ty::named(self.types[*i as usize].name(), vec![]),
+            Stream(k) => Ty::named(crate::check::STREAM, vec![Ty::Bytes, self.stream_error(*k)]),
         }
     }
 
     /// Whether a value of `ty` moves across rather than being lent: it is
-    /// or holds an owned resource that the world imports (or a
-    /// `resource` the file defines, which [`check_world`] asks the
+    /// or holds a stream, or an owned resource that the world imports (or
+    /// a `resource` the file defines, which [`check_world`] asks the
     /// checker about).
     pub fn moves(&self, ty: &AbiType) -> bool {
-        self.holds(ty, &mut |t| matches!(t, AbiType::Own(_)))
+        self.holds(ty, &mut |t| matches!(t, AbiType::Own(_) | AbiType::Stream(_)))
+    }
+
+    /// The Squire type of the error that streams of kind `k` can end with.
+    fn stream_error(&self, k: u32) -> Ty {
+        let error = self.streams[k as usize].as_ref();
+        error.map_or(Ty::Nil, |t| self.squire_type(t))
+    }
+
+    /// The number that the preamble calls `call` by, for streams of kind `k`.
+    pub fn stream_call(&self, k: usize, call: StreamCall) -> usize {
+        self.imports.len() + k * StreamCall::ALL.len() + call as usize
+    }
+
+    /// Whether each function the preamble calls the host for can suspend, by
+    /// number.
+    pub(crate) fn host_waits(&self) -> Vec<bool> {
+        let streams = self.streams.iter().flat_map(|_| StreamCall::ALL);
+        let imports = self.imports.iter().map(|f| f.is_async);
+        imports.chain(streams.map(StreamCall::waits)).collect()
+    }
+
+    /// Whether `func` passes a stream.
+    pub fn passes_stream(&self, func: &Func) -> bool {
+        let mut types = func.params.iter().chain(&func.result);
+        types.any(|t| self.holds(t, &mut |t| matches!(t, AbiType::Stream(_))))
+    }
+
+    /// Fail if a function passes a stream and is not async, or a stream can
+    /// end with a resource.
+    fn check_streams(&self) -> Result<(), String> {
+        for func in self.imports.iter().chain(&self.exports) {
+            if !func.is_async && self.passes_stream(func) {
+                return Err(format!(
+                    "{} passes a stream, which goes on after it returned: it has to be an async func",
+                    func.name
+                ));
+            }
+        }
+        for error in self.streams.iter().flatten() {
+            let tied = |t: &AbiType| matches!(t, AbiType::Own(_) | AbiType::Borrow(_) | AbiType::Stream(_));
+            if self.holds(error, &mut |t| tied(t)) {
+                return Err("a stream cannot end with a resource or another stream yet".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The code that reads and writes the streams that cross. One that
+    /// comes in is a Stream like any other, which a function writes: it
+    /// reads the component model's stream. One that goes out is read by a
+    /// function that writes it there, which runs as a task of its own.
+    /// Before each item, that writes no bytes, which waits until the reader
+    /// wants more or left: so the item's own writer waits for that too.
+    fn stream_code(&self, out: &mut String) {
+        for k in 0..self.streams.len() {
+            let error = self.stream_error(k as u32);
+            let call = |call| format!("{HOST}({}", self.stream_call(k, call));
+            use StreamCall::*;
+            _ = write!(
+                out,
+                "resource Ends__{k} {{ stream: U32, end: U32 }}
+fn Ends__{k}.drop(self) -> Nil {{ {drop_read}, 0, self.stream, self.end) }}
+fn __stream_code{k}() -> U32 {{ {copied}, 0) }}
+fn __stream_read{k}(stream: U32) -> Bytes {{ await {read}, 0, stream) }}
+fn __stream_read_end{k}(end: U32) -> Result<Nil, {error}> {{ await {read_end}, 0, end) }}
+fn __stream_write{k}(stream: U32, part: Bytes) -> U32 {{ await {write}, 0, stream, part) }}
+fn __stream_write_end{k}(end: U32, how: Result<Nil, {error}>) -> Nil {{ await {write_end}, 0, end, how) }}
+fn __stream_drop{k}(stream: U32) -> Nil {{ {drop_write}, 0, stream) }}
+fn __stream_drop_end{k}(end: U32) -> Nil {{ {drop_end}, 0, end) }}
+fn {stream_in}(stream: U32, end: U32) -> Stream<Bytes, {error}> {{
+    __stream_parts{k}(Ends__{k} {{ stream: stream, end: end }})
+}}
+fn __stream_parts{k}(own from: Ends__{k}) -> Stream<Bytes, {error}> {{
+    var open = true
+    while open {{
+        let part = await __stream_read{k}(from.stream)
+        open = int(__stream_code{k}()) % 16 == 0
+        if part.len() > 0 {{
+            yield part
+        }}
+    }}
+    (await __stream_read_end{k}(from.end))?
+}}
+fn {stream_out}(own from: Stream<Bytes, {error}>, stream: U32, end: U32) -> Nil {{
+    let how = await __stream_send{k}(from, stream)
+    __stream_drop{k}(stream)
+    await __stream_write_end{k}(end, how)
+    __stream_drop_end{k}(end)
+}}
+fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil, {error}> {{
+    if int(await __stream_write{k}(stream, bytes(0))) % 16 != 0 {{
+        return Ok(nil)
+    }}
+    for await item in from {{
+        let part = item?
+        var start = 0
+        while start < part.len() {{
+            let end = if part.len() - start > {MAX_PART} {{ start + {MAX_PART} }} else {{ part.len() }}
+            let code = int(await __stream_write{k}(stream, part.slice(start, end)))
+            start += code / 16
+            if code % 16 != 0 {{
+                return Ok(nil)
+            }}
+        }}
+        if int(await __stream_write{k}(stream, bytes(0))) % 16 != 0 {{
+            return Ok(nil)
+        }}
+    }}
+    Ok(nil)
+}}
+",
+                drop_read = call(DropRead),
+                copied = call(Copied),
+                read = call(Read),
+                read_end = call(ReadEnd),
+                write = call(Write),
+                write_end = call(WriteEnd),
+                drop_write = call(DropWrite),
+                drop_end = call(DropWriteEnd),
+                stream_in = stream_in(k),
+                stream_out = stream_out(k),
+            );
+        }
     }
 
     /// Whether `ty` is or holds a type `is` says yes to.
-    fn holds(&self, ty: &AbiType, is: &mut dyn FnMut(&AbiType) -> bool) -> bool {
+    pub(crate) fn holds(&self, ty: &AbiType, is: &mut dyn FnMut(&AbiType) -> bool) -> bool {
         if is(ty) {
             return true;
         }
@@ -987,7 +887,7 @@ impl Descriptor {
 
     /// Whether the type `index` is only the named fields of an enum's case
     /// ([`case_fields`]), and nothing else uses it.
-    fn only_fields(&self, index: u32) -> bool {
+    pub(crate) fn only_fields(&self, index: u32) -> bool {
         fn names(ty: &AbiType, index: u32) -> bool {
             match ty {
                 AbiType::List(t) | AbiType::Option(t) => names(t, index),
@@ -1020,7 +920,10 @@ impl Descriptor {
             }
         }
         let mut funcs = self.imports.iter().chain(&self.exports);
-        fields && !funcs.any(|f| f.params.iter().chain(&f.result).any(|t| names(t, index)))
+        let mut errors = self.streams.iter().flatten();
+        fields
+            && !errors.any(|t| names(t, index))
+            && !funcs.any(|f| f.params.iter().chain(&f.result).any(|t| names(t, index)))
     }
 
     /// The resources the world exports, by index in [`Self::types`].
@@ -1138,12 +1041,9 @@ impl Descriptor {
         (!taken).then_some(says)
     }
 
-    /// The functions of interfaces the file can do without, each with its
-    /// interface, and whether that has to be there to call it (or missing,
-    /// for `why_missing`). A resource's methods need no provider: whoever has
-    /// the resource got it from one.
-    fn optional_functions(&self) -> BTreeMap<Rc<str>, (Rc<str>, bool)> {
-        let functions = self.imports.iter().filter_map(|f| {
+    /// What the checker has to know of the world, but for the code made for it.
+    fn checked_world(&self) -> front::World {
+        let optional = self.imports.iter().filter_map(|f| {
             let there = match f.kind {
                 FuncKind::Free | FuncKind::Constructor(_) | FuncKind::Static(_) => true,
                 FuncKind::Link if f.name == WHY_MISSING => false,
@@ -1151,9 +1051,26 @@ impl Descriptor {
             };
             let interface = f.interface.as_ref()?;
             let optional = self.optional.iter().any(|(name, _)| name == interface);
-            optional.then(|| (self.import_name(f).into(), (type_name(interface).into(), there)))
+            optional.then(|| (self.import_name(f), type_name(interface), there))
         });
-        functions.collect()
+        let param = |f: &Func, at: usize| front::ImportParam {
+            name: f.names[at].clone(),
+            is_named: f.is_named(at),
+            default: f.notes.default_of(&f.names[at]).map(String::from),
+            is_symmetric: f.notes.symmetric.contains(&f.names[at]),
+        };
+        let imports = self.imports.iter().map(|f| front::Import {
+            name: self.import_name(f),
+            params: (0..f.names.len()).map(|at| param(f, at)).collect(),
+            is_async: f.is_async,
+        });
+        front::World {
+            preamble: String::new(),
+            line: IMPORTS_LINE,
+            waits: self.host_waits(),
+            optional: optional.collect(),
+            imports: imports.collect(),
+        }
     }
 
     /// Whether one of `fakes` stands in for the import `func`. With a
@@ -1175,6 +1092,7 @@ impl Descriptor {
     /// What `fakes` define is left out: it is in the file.
     pub fn preamble(&self, fakes: &[Faked]) -> Result<String, String> {
         self.check_resources()?;
+        self.check_streams()?;
         let mut out = String::new();
         let mut names = BTreeSet::new();
         let mut taken = |name: &str| -> Result<(), String> {
@@ -1198,32 +1116,9 @@ impl Descriptor {
                 continue;
             }
             match def {
-                TypeDef::Record { name, fields } => {
-                    _ = write!(out, "record {name} {{");
-                    for (i, (field, ty)) in fields.iter().enumerate() {
-                        let sep = if i == 0 { " " } else { ", " };
-                        _ = write!(out, "{sep}{field}: {}", self.squire_type(ty));
-                    }
-                    out.push_str(" }\n");
-                }
-                TypeDef::Enum { name, cases, .. } => {
-                    _ = write!(out, "enum {name} {{");
-                    for (i, (case, ty)) in cases.iter().enumerate() {
-                        let sep = if i == 0 { " " } else { ", " };
-                        if let Some(fields) = case_fields(&self.types, def, i) {
-                            let fields: Vec<String> = fields
-                                .iter()
-                                .map(|(field, ty)| format!("{field}: {}", self.squire_type(ty)))
-                                .collect();
-                            _ = write!(out, "{sep}{case} {{ {} }}", fields.join(", "));
-                            continue;
-                        }
-                        match ty {
-                            Some(ty) => _ = write!(out, "{sep}{case}({})", self.squire_type(ty)),
-                            None => _ = write!(out, "{sep}{case}"),
-                        }
-                    }
-                    out.push_str(" }\n");
+                TypeDef::Record { .. } | TypeDef::Enum { .. } => {
+                    let parts: Vec<String> = self.parts(def).iter().map(Part::text).collect();
+                    _ = writeln!(out, "{} {{ {} }}", heading(def), parts.join(", "));
                 }
                 TypeDef::Resource { name, imported: true } => {
                     _ = writeln!(out, "resource {name} {{ {IMPORTED_HANDLE}: U32 }}");
@@ -1264,7 +1159,7 @@ impl Descriptor {
                     (false, None, Some(_)) => "true".into(),
                     // Nothing is there in a test but what it has fakes of.
                     (false, None, None) if self.source.is_for_tests() => "false".into(),
-                    (true, ..) if self.source.is_for_tests() => "NoProvider".into(),
+                    (true, ..) if self.source.is_for_tests() => ".NoProvider".into(),
                     _ => format!("{HOST}({index}, 0, {import:?})"),
                 };
                 _ = writeln!(
@@ -1276,33 +1171,11 @@ impl Descriptor {
                 if func.name == WHY_MISSING && !std::mem::replace(&mut explained, true) {
                     _ = writeln!(
                         out,
-                        "fn {result}.message(self) -> Str {{ match self {{ NoProvider => \"nothing provides it\", Unsupported(why) | Failed(why) => why }} }}"
+                        "fn {result}.message(self) -> Str {{ match self {{ .NoProvider => \"nothing provides it\", .Unsupported(why) | .Failed(why) => why }} }}"
                     );
                 }
                 continue;
             }
-            let ret = func.result.as_ref().map_or(Ty::Nil, |t| self.squire_type(t));
-            // A method's first parameter is `self`.
-            let method = matches!(func.kind, FuncKind::Method(_) | FuncKind::Drop(_));
-            let params = &func.names;
-            let typed: Vec<String> = func
-                .params
-                .iter()
-                .zip(params)
-                .skip(usize::from(method))
-                .map(|(t, p)| {
-                    let own = if self.moves(t) { "own " } else { "" };
-                    let default = func.notes.default_of(p);
-                    let default = default.map_or(String::new(), |value| format!(" = {value}"));
-                    format!("{own}{p}: {}{default}", self.squire_type(t))
-                })
-                .collect();
-            let typed = match method {
-                true => std::iter::once("self".to_string())
-                    .chain(typed)
-                    .collect::<Vec<_>>(),
-                false => typed,
-            };
             // Which arguments `__host` takes for good, rather than borrows.
             let mut owns = 0u64;
             for (i, t) in func.params.iter().enumerate() {
@@ -1313,196 +1186,122 @@ impl Descriptor {
             if func.params.len() > 63 {
                 return Err(format!("{} takes too many parameters", func.name));
             }
-            let args: String = params.iter().map(|p| format!(", {p}")).collect();
+            let args: String = func.names.iter().map(|p| format!(", {p}")).collect();
             // An async import's call can suspend.
             let wait = if func.is_async { "await " } else { "" };
             let call = format!("{wait}{HOST}({index}, {owns}{args})");
-            let ret = match &func.notes.symmetric[..] {
-                [] => format!(" -> {ret}"),
-                names => format!(" -> {ret} symmetric({})", names.join(", ")),
-            };
-            match (&func.interface, func.kind.resource()) {
-                (_, Some(t)) => {
-                    let ty = self.types[t as usize].name();
-                    _ = writeln!(
-                        out,
-                        "fn {ty}.{}({}){ret} {{ {call} }}",
-                        func.name,
-                        typed.join(", ")
-                    );
-                }
-                (Some(interface), None) => {
-                    let ty = type_name(interface);
-                    _ = writeln!(
-                        out,
-                        "fn {ty}.{}({}){ret} {{ {call} }}",
-                        func.name,
-                        typed.join(", ")
-                    );
-                }
-                (None, None) => {
-                    taken(&func.name)?;
-                    _ = writeln!(out, "fn {}({}){ret} {{ {call} }}", func.name, typed.join(", "));
-                }
+            if func.interface.is_none() && func.kind.resource().is_none() {
+                taken(&func.name)?;
             }
+            _ = writeln!(out, "{} {{ {call} }}", self.signature(func));
         }
+        // What the prelude waits with for its time limits.
+        if let Some(timer) = &self.timer {
+            let timer = type_name(timer);
+            _ = writeln!(out, "fn __wait(ns: Int) {{ await {timer}.wait_for(u64(ns)) }}");
+        }
+        self.stream_code(&mut out);
         Ok(out)
     }
+
+    /// The import `func` as a Squire function, without its body: `fn
+    /// Counter.add(self, n: U32) -> Nil`.
+    pub fn signature(&self, func: &Func) -> String {
+        // A method's first parameter is `self`.
+        let method = matches!(func.kind, FuncKind::Method(_) | FuncKind::Drop(_));
+        let typed = func
+            .params
+            .iter()
+            .zip(&func.names)
+            .enumerate()
+            .map(|(i, (t, p))| {
+                if method && i == 0 {
+                    return "self".to_string();
+                }
+                let own = if self.moves(t) { "own " } else { "" };
+                let default = func.notes.default_of(p);
+                let default = default.map_or(String::new(), |value| format!(" = {value}"));
+                format!("{own}{p}: {}{default}", self.squire_type(t))
+            });
+        let typed: Vec<String> = typed.collect();
+        let ret = func.result.as_ref().map_or(Ty::Nil, |t| self.squire_type(t));
+        let symmetric = match &func.notes.symmetric[..] {
+            [] => String::new(),
+            names => format!(" symmetric({})", names.join(", ")),
+        };
+        format!(
+            "fn {}({}) -> {ret}{symmetric}",
+            self.import_name(func),
+            typed.join(", ")
+        )
+    }
+
+    /// What is in the braces of the record or enum `def` in Squire: its fields
+    /// or its cases. None of a resource.
+    pub fn parts(&self, def: &TypeDef) -> Vec<Part> {
+        let field = |(name, ty): &(String, AbiType)| format!("{name}: {}", self.squire_type(ty));
+        let plain = |text| Part {
+            text,
+            fields: Vec::new(),
+        };
+        match def {
+            TypeDef::Record { fields, .. } => fields.iter().map(|f| plain(field(f))).collect(),
+            TypeDef::Enum { cases, .. } => {
+                let part = |(i, (case, ty)): (usize, &(String, Option<AbiType>))| {
+                    if let Some(fields) = case_fields(&self.types, def, i) {
+                        return Part {
+                            text: case.clone(),
+                            fields: fields.iter().map(field).collect(),
+                        };
+                    }
+                    plain(match ty {
+                        Some(ty) => format!("{case}({})", self.squire_type(ty)),
+                        None => case.clone(),
+                    })
+                };
+                cases.iter().enumerate().map(part).collect()
+            }
+            TypeDef::Resource { .. } => Vec::new(),
+        }
+    }
 }
+
+/// A field of a record or a case of an enum, as Squire code.
+pub struct Part {
+    /// `x: Int`, `Circle(Float)`, or `Rect`, whose fields follow.
+    pub text: String,
+    /// The fields of a case that has named ones.
+    pub fields: Vec<String>,
+}
+
+impl Part {
+    /// It on one line.
+    pub fn text(&self) -> String {
+        match &self.fields[..] {
+            [] => self.text.clone(),
+            fields => format!("{} {{ {} }}", self.text, fields.join(", ")),
+        }
+    }
+}
+
+/// What a definition of `def` in Squire starts with: `record Item`.
+pub fn heading(def: &TypeDef) -> String {
+    let kind = match def {
+        TypeDef::Record { .. } => "record",
+        TypeDef::Enum { .. } => "enum",
+        TypeDef::Resource { .. } => "resource",
+    };
+    format!("{kind} {}", def.name())
+}
+
+/// The most bytes a Stream that crosses reads or writes at a time.
+pub const MAX_PART: u32 = 64 << 10;
 
 /// Whether one of `fakes` defines the world's type `name`: its interface's,
 /// or one that comes along with it from another (`Buffer` with a `Device`
 /// whose queues take buffers).
 fn faked_type(fakes: &[Faked], name: &str) -> bool {
     fakes.iter().any(|f| f.types.iter().any(|t| *t.name == *name))
-}
-
-/// A Squire file, checked against its world, ready to run.
-pub struct Module {
-    interp: Interp,
-    /// The prelude, the code [`Descriptor::preamble`] made, and the file:
-    /// checked, to run in this order.
-    programs: Vec<Block>,
-    /// Each export's function name, and which of its arguments are
-    /// imported resources lent to it, which it drops (the borrow's
-    /// handle) once it returns.
-    exports: Vec<(Rc<str>, Vec<bool>)>,
-    /// The resources the world exports that the file handed out.
-    pub tables: Tables,
-}
-
-/// The resources of the types the world exports that the file handed
-/// out, by type: a handle's representation is the index of its slot.
-#[derive(Default)]
-pub struct Tables {
-    tables: std::collections::BTreeMap<u32, Table>,
-}
-
-#[derive(Default)]
-struct Table {
-    slots: Vec<Option<Value>>,
-    free: Vec<u32>,
-}
-
-impl Tables {
-    /// Keep `value`, of type `t`: its representation.
-    pub fn put(&mut self, t: u32, value: Value) -> u32 {
-        let table = self.tables.entry(t).or_default();
-        match table.free.pop() {
-            Some(rep) => {
-                table.slots[rep as usize] = Some(value);
-                rep
-            }
-            None => {
-                table.slots.push(Some(value));
-                table.slots.len() as u32 - 1
-            }
-        }
-    }
-
-    /// The value represented by `rep`, lent.
-    pub fn get(&self, t: u32, rep: u32) -> Result<Value, String> {
-        self.tables
-            .get(&t)
-            .and_then(|table| table.slots.get(rep as usize).cloned().flatten())
-            .ok_or_else(|| format!("no resource {rep}"))
-    }
-
-    /// The value represented by `rep`, taken out: none if it was already.
-    pub fn take(&mut self, t: u32, rep: u32) -> Option<Value> {
-        let table = self.tables.get_mut(&t)?;
-        let value = table.slots.get_mut(rep as usize)?.take()?;
-        table.free.push(rep);
-        Some(value)
-    }
-}
-
-/// What the component model gives a component for each resource it
-/// exports: its `[resource-new]`, `[resource-rep]` and `[resource-drop]`.
-pub trait Intrinsics {
-    /// A new handle owning the resource of type `t` represented by `rep`.
-    fn resource_new(&mut self, t: u32, rep: u32) -> Result<u32, String>;
-    /// The representation of the resource `handle` owns.
-    fn resource_rep(&mut self, t: u32, handle: u32) -> Result<u32, String>;
-    /// Drop `handle`, which the component owns. Its destructor then runs
-    /// for the representation (and finds it taken: see
-    /// `Boundary`'s `lift_resource`).
-    fn resource_drop(&mut self, t: u32, handle: u32) -> Result<(), String>;
-}
-
-/// A component's memory, with its resources: what lifting and lowering
-/// a module's values needs ([`crate::abi::Abi`]).
-pub struct Boundary<'a> {
-    pub mem: &'a mut dyn crate::abi::Memory,
-    pub tables: &'a mut Tables,
-    pub intrinsics: &'a mut dyn Intrinsics,
-}
-
-impl crate::abi::Memory for Boundary<'_> {
-    fn read(&self, ptr: u32, out: &mut [u8]) -> Result<(), String> {
-        self.mem.read(ptr, out)
-    }
-    fn write(&mut self, ptr: u32, data: &[u8]) -> Result<(), String> {
-        self.mem.write(ptr, data)
-    }
-    fn alloc(&mut self, size: u32, align: u32) -> Result<u32, String> {
-        self.mem.alloc(size, align)
-    }
-    fn free(&mut self, ptr: u32, size: u32, align: u32) {
-        self.mem.free(ptr, size, align)
-    }
-
-    /// An exported resource: lent, the one its representation names; owned,
-    /// the one its handle owns, taken out of the table, the handle then
-    /// dropped (its destructor finds nothing to drop).
-    fn lift_resource(
-        &mut self,
-        t: u32,
-        name: &str,
-        imported: bool,
-        own: bool,
-        bits: u32,
-    ) -> Result<Value, String> {
-        match (imported, own) {
-            (true, _) => Ok(crate::abi::imported_resource(name, bits)),
-            (false, false) => self.tables.get(t, bits),
-            (false, true) => {
-                let rep = self.intrinsics.resource_rep(t, bits)?;
-                let value = self
-                    .tables
-                    .take(t, rep)
-                    .ok_or_else(|| format!("no resource {rep}"))?;
-                self.intrinsics.resource_drop(t, bits)?;
-                Ok(value)
-            }
-        }
-    }
-
-    /// An exported resource, owned: kept in the table, and a new handle
-    /// owning it.
-    fn lower_resource(
-        &mut self,
-        t: u32,
-        name: &str,
-        imported: bool,
-        own: bool,
-        value: &Value,
-    ) -> Result<u32, String> {
-        match (imported, own) {
-            (true, _) => crate::abi::imported_handle(name, value),
-            (false, true) => {
-                let ok = matches!(value, Value::Object(o) if *o.name == *name);
-                if !ok {
-                    return Err(format!("expected a {name}, not {}", value.repr()));
-                }
-                let rep = self.tables.put(t, value.clone());
-                self.intrinsics.resource_new(t, rep)
-            }
-            (false, false) => Err(format!(
-                "Squire cannot lend its own {name} to another component yet"
-            )),
-        }
-    }
 }
 
 /// The core names of a world's functions, as `wit-component` expects
@@ -1523,6 +1322,19 @@ pub struct CoreNames {
     /// (`squire:lifecycle/lifecycle@0.1.0#start`): the file's top-level code,
     /// which the kernel runs as the instance starts.
     pub lifecycle: Option<String>,
+    /// For each of the descriptor's streams, where its intrinsics are.
+    pub streams: Vec<StreamNames>,
+}
+
+/// Where the intrinsics of a kind of stream come from: the core module and
+/// the function they are named after (`[stream-new-0]open`), and the
+/// places of the stream and the future among those the function passes.
+#[derive(Debug, Clone)]
+pub struct StreamNames {
+    pub module: String,
+    pub func: String,
+    pub stream: usize,
+    pub future: usize,
 }
 
 /// The interface every compiled file's component exports, whose `start`
@@ -1552,22 +1364,41 @@ pub fn console(desc: &Descriptor) -> Option<usize> {
 /// A world's file, checked: the prelude, the code for the world's
 /// imports ([`Descriptor::preamble`]) and the file, to run in this order.
 pub struct Checked {
+    pub checker: Checker,
     pub blocks: Vec<Block>,
+    pub read: Read,
 }
 
-/// Parse and check `desc`'s file with `checker`, and check that it
-/// defines every export with the type the world gives it.
-pub fn check_world(desc: &Descriptor, checker: &mut Checker) -> Result<Checked, String> {
-    check_world_in(desc, checker, false).map_err(Found::text)
+/// Parse and check `desc`'s file, and check that it defines every export with the
+/// type the world gives it.
+pub fn check_world(desc: &Descriptor) -> Result<Checked, String> {
+    let checked = match desc.known.take(&desc.source) {
+        Some(checked) => checked,
+        None => check_file(desc)?,
+    };
+    check_exports(desc, &checked.checker).map_err(Found::text)?;
+    Ok(checked)
+}
+
+/// Parse and check `desc`'s file, whatever the world exports.
+fn check_file(desc: &Descriptor) -> Result<Checked, String> {
+    let (mut checker, prelude) = Checker::new();
+    let (blocks, read) = check_file_in(desc, &mut checker, false).map_err(Found::text)?;
+    build(desc, &mut checker, &prelude.block, &blocks, false).map_err(Found::text)?;
+    Ok(Checked {
+        checker,
+        blocks: std::iter::once(prelude.block).chain(blocks).collect(),
+        read,
+    })
 }
 
 /// Every error in `desc`'s file, for `squire check`: a syntax error alone,
 /// or every type error, in line order. An error about the world's exports
 /// is on line 1, where the file names the world.
 /// Then, once it has no other errors, every repeat of
-/// [`crate::dupes::LIMIT`] code lines or more.
+/// 5 code lines or more (`lang/parser/dupes.sq`).
 pub fn diagnostics(desc: &Descriptor) -> Vec<Diagnostic> {
-    match checked_file(desc) {
+    match checked_file(desc, true) {
         Ok(checked) => checked.diagnostics(),
         Err(errors) => errors,
     }
@@ -1577,47 +1408,72 @@ pub fn diagnostics(desc: &Descriptor) -> Vec<Diagnostic> {
 /// is, with a package file's contracts written out) and checked; or its
 /// errors (and `todo()`s), as [`diagnostics`] gives them.
 ///
-/// A file with fakes is checked twice: as it builds, and if that has no
-/// errors, as its tests run.
-pub fn checked_file(desc: &Descriptor) -> Result<crate::diag::Checked, Vec<Diagnostic>> {
-    // The `todo()`s, placed in the file as the person sees it.
-    let read = desc
-        .source
-        .read(&desc.world_names())
-        .map_err(Wrong::diagnostics)?;
-    let shifts = read.shifts;
-    let mut checker = Checker::default();
-    let checked = check_world_in(desc, &mut checker, true);
-    let todos = || -> Vec<Diagnostic> {
-        crate::diag::with_todos(Vec::new(), &checker)
-            .into_iter()
-            .map(|mut d| {
-                d.col = crate::export::unshift(&shifts, d.line, d.col);
-                d
-            })
-            .collect()
+/// A file with fakes, or with a file of tests, is checked twice: as it builds, and if that has no
+/// errors, as its tests run. `prove` is as for
+/// [`crate::diag::checked_program`].
+pub fn checked_file(desc: &Descriptor, prove: bool) -> Result<crate::diag::Checked, Vec<Diagnostic>> {
+    // What is known has no errors, whether or not all of them were asked for.
+    let (checker, checked) = match desc.known.take(&desc.source) {
+        Some(Checked {
+            checker,
+            blocks,
+            read,
+        }) => {
+            let exports = check_exports(desc, &checker);
+            (checker, exports.map(|()| (blocks, read)))
+        }
+        None => {
+            let (mut checker, prelude) = Checker::new();
+            let checked = check_world_in(desc, &mut checker, true).and_then(|(mut blocks, read)| {
+                build(desc, &mut checker, &prelude.block, &blocks, true)?;
+                blocks.insert(0, prelude.block);
+                Ok((blocks, read))
+            });
+            (checker, checked)
+        }
     };
+    let todos = || crate::diag::with_todos(Vec::new(), &checker);
     let mut found = match checked {
-        Ok(mut checked) => {
-            let program = checked.blocks.pop().expect("the file's own code");
-            let program = desc.source.own_code(program);
-            let mut todos = todos();
-            // Without its fakes and the tests that use them, the code is
-            // what a build takes. With them, it has to check too.
-            if read.has_fakes && read.fakes.is_empty() {
+        Ok((blocks, read)) => {
+            let mistakes = match prove {
+                true => {
+                    let program = blocks.last().expect("the file's own code");
+                    crate::diag::errors_of_contracts(&desc.source, &checker, program, desc.called_by_glue())
+                }
+                false => Vec::new(),
+            };
+            let mut called: Vec<String> = desc
+                .called_by_glue()
+                .iter()
+                .map(|name| name.to_string())
+                .collect();
+            called.extend(desc.types.iter().map(|ty| ty.name().into()));
+            let served = desc.exports.iter().filter_map(|f| f.interface.as_deref());
+            called.extend(served.map(type_name));
+            // A contract is for who serves it or calls it.
+            let blocks = [&desc.defined, &desc.contracts, &desc.described];
+            called.extend(blocks.into_iter().flatten().cloned());
+            let mut checked = crate::diag::Checked {
+                todos: todos(),
+                called: Some(called),
+                with_tests: None,
+                mistakes,
+                checker,
+            };
+            // Without its fakes and its files of tests, the code is what a
+            // build takes. With them, it has to check too.
+            let left_out = read.faked.has_fakes || desc.source.leaves_out_tests();
+            if left_out && !desc.source.is_for_tests() {
                 let tests = Descriptor {
                     source: desc.source.for_tests(),
                     ..desc.clone()
                 };
-                todos = checked_file(&tests)?.todos;
+                checked.add_tests(checked_file(&tests, prove)?);
             }
-            return Ok(crate::diag::Checked {
-                source: read.text,
-                program,
-                todos,
-            });
+            return Ok(checked);
         }
         Err(Found::All(diagnostics)) => diagnostics,
+        Err(Found::Unread(diagnostics)) => return Err(diagnostics),
         Err(Found::Message(message)) => {
             let message = message.strip_prefix("type error: ").unwrap_or(&message);
             vec![Diagnostic::new(
@@ -1638,6 +1494,9 @@ enum Found {
     Message(String),
     /// When checking for every error: the file's own errors.
     All(Vec<Diagnostic>),
+    /// The same, if there is nothing to check yet: a syntax error, or how its files
+    /// fit together.
+    Unread(Vec<Diagnostic>),
 }
 
 impl Found {
@@ -1645,13 +1504,36 @@ impl Found {
     fn text(self) -> String {
         match self {
             Found::Message(message) => message,
-            Found::All(diagnostics) => diagnostics[0].message.clone(),
+            Found::All(diagnostics) | Found::Unread(diagnostics) => diagnostics[0].message.clone(),
         }
     }
 }
 
-fn check_world_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<Checked, Found> {
-    let blocks = check_file_in(desc, checker, all)?;
+/// Work out the constants of `desc`'s file, whose code `checker` checked after the
+/// `prelude` ([`crate::comptime`]).
+fn build(
+    desc: &Descriptor,
+    checker: &mut Checker,
+    prelude: &Block,
+    blocks: &[Block],
+    all: bool,
+) -> Result<(), Found> {
+    let all_blocks: Vec<&Block> = std::iter::once(prelude).chain(blocks).collect();
+    crate::comptime::build(checker, &all_blocks, Some(desc.source.embed())).map_err(|e| match all {
+        true => Found::All(vec![Diagnostic::from(e)]),
+        false => Found::Message(format!("type error: {e}")),
+    })
+}
+
+fn check_world_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<(Vec<Block>, Read), Found> {
+    let checked = check_file_in(desc, checker, all)?;
+    check_exports(desc, checker)?;
+    Ok(checked)
+}
+
+/// Fail unless `desc`'s file, which `checker` checked, defines every export with the
+/// type the world gives it.
+fn check_exports(desc: &Descriptor, checker: &Checker) -> Result<(), Found> {
     for (_, name) in desc.exported_resources() {
         let ok = checker.type_info(name).is_some_and(|info| info.class);
         if !ok {
@@ -1663,10 +1545,20 @@ fn check_world_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result
     for func in &desc.exports {
         let name = desc.export_name(func);
         let is_static = desc.export_is_static(func);
-        let requires = checker.globals().get(&*name).and_then(|g| g.requires.first());
+        let requires = checker.defs.function(&name).and_then(|def| def.requires.first());
         if let Some(interface) = requires {
             return Err(Found::Message(format!(
-                "type error: the world exports {name}, which any component can call, so it cannot have requires: ask inside it, with if available {interface} {{ ... }}"
+                "type error: the world exports {name}, which any component can call, so it cannot have requires: ask inside it, with if available {} {{ ... }}",
+                interface.node
+            )));
+        }
+        if checker
+            .defs
+            .function(&name)
+            .is_some_and(|def| def.checks_caller())
+        {
+            return Err(Found::Message(format!(
+                "type error: the world exports {name}, which any component can call, so it cannot have requires: check inside it, and give an Err or a None"
             )));
         }
         let Some(misfit) = misfit(desc, checker, func, &name, is_static) else {
@@ -1692,9 +1584,12 @@ fn check_world_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result
             Misfit::Suspends => format!(
                 "type error: {name} suspends, but the world exports it as a func, not an async func: only an async func can wait"
             ),
+            Misfit::Starts => format!(
+                "type error: {name} starts tasks, but the world exports it as a func, not an async func: tasks run only while an async func does"
+            ),
         }));
     }
-    Ok(Checked { blocks })
+    Ok(())
 }
 
 /// How a function is not what the world says it is.
@@ -1712,6 +1607,8 @@ enum Misfit {
     Default { param: String, value: String },
     /// It can suspend, and the world's is no async func.
     Suspends,
+    /// It can start tasks, and the world's is no async func.
+    Starts,
 }
 
 /// How the file's global `name` is not the world's function `func`, if it
@@ -1721,7 +1618,7 @@ fn misfit(desc: &Descriptor, checker: &Checker, func: &Func, name: &str, is_stat
     let defined = checker.globals().get(name);
     let fits = defined.filter(|g| {
         g.kind == Kind::Fn
-            && checker.zonk(&g.scheme.ty).erased() == want.ty.erased()
+            && g.scheme.ty.erased() == want.ty.erased()
             && g.scheme.params.is_empty()
             && g.static_fn == is_static
     });
@@ -1729,13 +1626,18 @@ fn misfit(desc: &Descriptor, checker: &Checker, func: &Func, name: &str, is_stat
         let found = defined.map_or(String::new(), |g| format!(", not {}", g.scheme));
         return Some(Misfit::Type { want, found });
     };
+    let owner = checker.owner(name);
+    let code = checker.defs.get(name, owner).expect("a function has code");
     // What the world moves in, the function takes (`own`); what it lends, it
-    // borrows.
+    // borrows. What gives a Stream may keep plain values to write it from:
+    // the world passes copies.
+    let gives_stream = matches!(want.ty.erased(), Ty::Fn(_, ret, _) if matches!(&*ret, Ty::Named(n, _) if &**n == crate::check::STREAM));
     for (i, param) in func.params.iter().enumerate() {
-        let moves = !matches!(param, AbiType::Borrow(_)) && checker.affine(&desc.squire_type(param));
-        match (moves, global.owns.get(i).copied().unwrap_or(false)) {
+        let is_borrow = matches!(param, AbiType::Borrow(_));
+        let moves = !is_borrow && checker.affine(&desc.squire_type(param));
+        match (moves, code.params.get(i).is_some_and(|p| p.own)) {
             (true, false) => return Some(Misfit::Lends(i + 1)),
-            (false, true) => return Some(Misfit::Owns(i + 1)),
+            (false, true) if is_borrow || !gives_stream => return Some(Misfit::Owns(i + 1)),
             _ => {}
         }
     }
@@ -1744,7 +1646,7 @@ fn misfit(desc: &Descriptor, checker: &Checker, func: &Func, name: &str, is_stat
     let own = func.interface.as_deref().map(type_name);
     if !own.is_some_and(|own| desc.contracts.contains(&own)) {
         let names = func.names.iter().enumerate().filter(|(_, n)| *n != "self");
-        for (slot, (at, wanted)) in global.slots.iter().flat_map(|s| s.iter()).zip(names) {
+        for (slot, (at, wanted)) in code.params.iter().filter(|p| &*p.name != "self").zip(names) {
             if func.is_named(at) && !same_param(wanted, &slot.name) {
                 let (wanted, found) = (wanted.clone(), slot.name.to_string());
                 return Some(Misfit::Named { wanted, found });
@@ -1757,7 +1659,11 @@ fn misfit(desc: &Descriptor, checker: &Checker, func: &Func, name: &str, is_stat
             }
         }
     }
-    (!func.is_async && global.scheme.suspends()).then_some(Misfit::Suspends)
+    match func.is_async {
+        true => None,
+        false if global.scheme.suspends() => Some(Misfit::Suspends),
+        false => global.starts.then_some(Misfit::Starts),
+    }
 }
 
 /// Why `fakes` do not stand in for interfaces of `desc`'s world, before
@@ -1848,87 +1754,12 @@ fn fake_misfits(desc: &Descriptor, checker: &Checker, fakes: &[Faked]) -> Vec<(P
                 }
                 Misfit::Owns(n) => format!("the interface lends {name} its parameter {n}: it cannot be own"),
                 Misfit::Named { .. } | Misfit::Default { .. } => {
-                    unreachable!("named_as_faked made them alike")
+                    unreachable!("the checker made them alike")
                 }
                 Misfit::Suspends => cannot_wait(name),
+                Misfit::Starts => format!("{name} starts tasks, but the interface has it as a func, not an async func: tasks run only while an async func does"),
             },
         ));
-    }
-    wrong
-}
-
-/// Give `def`, which stands in for the world's function `func`, what calls
-/// of that go by: its defaults, and which parameters it treats alike. Fail
-/// if it has others of its own, or other names.
-fn named_as_faked(def: &mut FnDef, func: &Func) -> Result<(), String> {
-    let name = def.name.as_deref().unwrap_or_default();
-    if def.params.len() != func.names.len() {
-        // Its type is not the world's either, which is what to say.
-        return Ok(());
-    }
-    let own = def.params.iter().find(|p| p.default.is_some()).map(|p| &p.name);
-    if let Some(own) = own.or(def.symmetric.first()) {
-        return Err(format!(
-            "{name} takes its arguments as the interface says: leave out what it says of {own}"
-        ));
-    }
-    for (at, (param, wanted)) in def.params.iter().zip(&func.names).enumerate() {
-        if func.is_named(at) && !same_param(wanted, &param.name) {
-            return Err(format!(
-                "the interface has {name} with {wanted} where its fake has {}: calls go by the interface's names, so use them here too",
-                param.name
-            ));
-        }
-    }
-    for (param, wanted) in def.params.iter_mut().zip(&func.names) {
-        if let Some(value) = func.notes.default_of(wanted) {
-            let mut block = parse(value).expect("notes hold constants");
-            if let Some(StmtKind::Expr(value)) = block.stmts.pop().map(|s| s.kind) {
-                param.default = Some(value);
-            }
-        }
-        if func.notes.symmetric.contains(wanted) {
-            def.symmetric.push(param.name.clone());
-        }
-    }
-    Ok(())
-}
-
-/// Have the functions of `fakes` in `file` take their arguments as those
-/// they stand in for ([`named_as_faked`]), and those for async ones let other
-/// tasks run first, as a call to another component does. The others
-/// cannot wait: also every place where one does, which would otherwise show
-/// as an error of the code that calls it.
-fn fit_fakes(desc: &Descriptor, file: &mut Block, fakes: &[Faked]) -> Vec<(Pos, String)> {
-    let mut wrong = Vec::new();
-    for stmt in &mut file.stmts {
-        let StmtKind::Fn(def) = &mut stmt.kind else {
-            continue;
-        };
-        let name = def.name.clone().expect("a statement's function has a name");
-        let faked = fakes.iter().any(|f| f.fns.iter().any(|(n, _)| *n == name));
-        let Some(func) = desc.imports.iter().find(|f| *desc.import_name(f) == *name) else {
-            continue;
-        };
-        if faked {
-            let def = Rc::get_mut(def).expect("just parsed");
-            if let Err(why) = named_as_faked(def, func) {
-                wrong.push((stmt.pos, why));
-            }
-        }
-        if faked && func.is_async {
-            let wait = parse("await yield_now()").expect("it parses").stmts;
-            let def = Rc::get_mut(def).expect("just parsed");
-            def.body.stmts.splice(0..0, wait);
-        } else if faked {
-            let mut waits = false;
-            crate::ast::walk(&def.body, false, &mut |node| {
-                waits |= matches!(node, Node::Expr(Expr::Await(_)));
-            });
-            if waits {
-                wrong.push((stmt.pos, cannot_wait(&name)));
-            }
-        }
     }
     wrong
 }
@@ -1941,249 +1772,85 @@ fn cannot_wait(name: &str) -> String {
 }
 
 /// Which of the functions of these global names (`Todos.add`) can
-/// suspend, once `desc`'s file is checked (its exports are not).
+/// suspend or start tasks, once `desc`'s file is checked (its exports are not). `desc`
+/// has it as [`Known`] then.
 pub fn suspends(desc: &Descriptor, names: &[String]) -> Result<Vec<bool>, String> {
-    let mut checker = Checker::default();
-    check_file(desc, &mut checker)?;
-    Ok(names
-        .iter()
-        .map(|name| {
-            checker
-                .globals()
-                .get(name.as_str())
-                .is_some_and(|g| g.scheme.suspends())
-        })
-        .collect())
+    let checked = check_file(desc)?;
+    let globals = checked.checker.globals();
+    let suspending = |name: &String| {
+        globals
+            .get(name.as_str())
+            .is_some_and(|g| g.scheme.suspends() || g.starts)
+    };
+    let found = names.iter().map(suspending).collect();
+    desc.known.0.replace(Some((desc.source.clone(), checked)));
+    Ok(found)
 }
 
-/// Parse and check the prelude, the code for `desc`'s imports and its
-/// file, with `checker`.
-fn check_file(desc: &Descriptor, checker: &mut Checker) -> Result<Vec<Block>, String> {
-    check_file_in(desc, checker, false).map_err(Found::text)
-}
-
-/// [`check_file`], and with `all`, every error in the file itself.
-fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<Vec<Block>, Found> {
-    let Read {
-        header,
-        block: mut file,
-        shifts,
-        mut private,
-        fakes,
-        ..
-    } = desc.source.read(&desc.world_names()).map_err(|wrong| match all {
-        true => Found::All(wrong.diagnostics()),
+/// Parse and check the code for `desc`'s imports and its file, with `checker`,
+/// which knows the prelude: with `all`, for every error in the file itself.
+fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<(Vec<Block>, Read), Found> {
+    let read = (desc.source.read_for(checker, &desc.world_names())).map_err(|wrong| match all {
+        true => Found::Unread(wrong.diagnostics()),
         false => Found::Message(wrong.message()),
     })?;
-    // An error's place in the file, as the person sees it.
-    let placed = |mut d: Diagnostic| {
-        d.col = crate::export::unshift(&shifts, d.line, d.col);
-        d
-    };
-    if header == Header::Program {
+    if read.header == Header::Program {
         return Err(Found::Message("a Squire module starts with the world it implements, like `world squire:console/app`, or with use lines naming the interfaces it uses, like `use squire:todo/Todos`".into()));
     }
     // Errors with places of their own, every one or the first.
-    let errors = |mut wrong: Vec<(Pos, String)>| {
-        wrong.sort_by_key(|(pos, _)| *pos);
-        let found = wrong
-            .into_iter()
-            .map(|(pos, message)| placed(Diagnostic::new(DiagKind::Type, pos, message)));
-        let found: Vec<Diagnostic> = found.collect();
+    let errors = |mut found: Vec<Diagnostic>| {
+        found.sort_by_key(|d| (d.line, d.col));
         match all {
             _ if found.is_empty() => Ok(()),
             true => Err(Found::All(found)),
             false => Err(Found::Message(found[0].text())),
         }
     };
-    errors(wrong_fakes(desc, &fakes))?;
-    let mut preamble = desc.preamble(&fakes).map_err(Found::Message)?;
-    let mut blocks = Vec::new();
-    let generated = |text: &str, what: &'static str| match parse(text) {
-        Ok(block) => Ok((block, text.to_string(), what)),
-        Err(e) => Err(Found::Message(format!("syntax error in {what}: {e}\n{text}"))),
+    let typed = |wrong: Vec<(Pos, String)>| {
+        let found = wrong.into_iter();
+        errors(
+            found
+                .map(|(pos, message)| Diagnostic::new(DiagKind::Type, pos, message))
+                .collect(),
+        )
     };
-    if !fakes.is_empty() {
+    let fakes = &read.faked.fakes;
+    typed(wrong_fakes(desc, fakes))?;
+    let preamble = desc.preamble(fakes).map_err(Found::Message)?;
+    let mut world = desc.checked_world();
+    let in_preamble = |e: Refusal, text: &str| {
+        Found::Message(format!(
+            "{} in the code for the world's imports\n{text}",
+            e.message()
+        ))
+    };
+    let first = if fakes.is_empty() && desc.streams.is_empty() {
+        let imports = checker.code(&preamble, 1, Some(&world.waits));
+        imports.map_err(|e| in_preamble(e, &preamble))?.block
+    } else {
         // The imports' code uses types the fakes define, and the fakes'
-        // types those of the imports, so they are checked together.
-        let (imports, _) = crate::parser::parse_file(&preamble, IMPORTS_LINE, false).map_err(|e| {
-            Found::Message(format!(
-                "syntax error in the code for the world's imports: {e}\n{preamble}"
-            ))
-        })?;
-        file.stmts.splice(0..0, imports.stmts);
-        errors(fit_fakes(desc, &mut file, &fakes))?;
-        preamble.clear();
-    }
-    let parts = [
-        generated(PRELUDE, "the prelude")?,
-        generated(&preamble, "the code for the world's imports")?,
-        (file, String::new(), ""),
-    ];
-    for (block, text, what) in parts {
-        if what.is_empty() {
-            checker.private = std::mem::take(&mut private);
-            checker.optional = desc.optional_functions();
-            checker.faked = fakes
-                .iter()
-                .flat_map(|f| &f.fns)
-                .map(|(name, _)| name.clone())
-                .collect();
+        // types those of the imports, so they are checked together. And a
+        // stream can end with an error of a type the file defines.
+        world.preamble = preamble;
+        Block { stmts: Vec::new() }
+    };
+    checker.host_async.clone_from(&world.waits);
+    let checked = desc.source.check(checker, Some(&world), all);
+    let file = checked.map_err(|refusal| {
+        // The file has parsed.
+        if refusal.problems.iter().any(|e| e.is_syntax) {
+            return in_preamble(refusal, &world.preamble);
         }
-        checker.host_lines = match what {
-            "" => IMPORTS_LINE..u32::MAX,
-            _ => 0..u32::MAX,
-        };
-        checker.host_async = desc.imports.iter().map(|f| f.is_async).collect();
-        // The file's top-level code runs as the instance starts.
-        checker.top_never = what.is_empty().then(|| {
-            "a module's top-level code runs as its instance starts, so it cannot suspend (not yet): move this into a function an export calls".to_string()
-        });
-        // Its `?` on an Err fails the start.
-        checker.top_fails = what.is_empty();
-        let checked = match what {
-            "" if all => checker.check_program_all(&block).map_err(|errors| {
-                Found::All(errors.iter().map(|e| placed(Diagnostic::type_error(e))).collect())
-            }),
-            "" => checker
-                .check_program(&block)
-                .map_err(|e| Found::Message(format!("type error: {e}"))),
-            what => checker
-                .check_program(&block)
-                .map_err(|e| Found::Message(format!("type error in {what}: {e}\n{text}"))),
-        };
-        checker.host_lines = 0..0;
-        checker.top_never = None;
-        checker.top_fails = false;
-        checked?;
-        blocks.push(block);
-    }
-    errors(fake_misfits(desc, checker, &fakes))?;
-    Ok(blocks)
-}
-
-impl Module {
-    /// Parse and check `desc`'s file, and check that it defines every
-    /// export with the type the world gives it. Nothing runs yet.
-    pub fn check(desc: &Descriptor) -> Result<Module, String> {
-        let mut checker = Checker::default();
-        let checked = check_world(desc, &mut checker).map_err(|e| desc.source.locate(e))?;
-        let programs = checked.blocks;
-        let exports = desc
-            .exports
-            .iter()
-            .map(|f| (Rc::from(desc.export_name(f).as_str()), lent_imported(desc, f)))
-            .collect();
-        let mut interp = Interp::default();
-        interp.max_steps = u64::MAX;
-        Ok(Module {
-            interp,
-            programs,
-            exports,
-            tables: Tables::default(),
-        })
-    }
-
-    /// Run the file's top-level code (and the prelude's), with `host` to
-    /// call imports and `print` for what it prints.
-    pub fn start(&mut self, host: Rc<dyn Host>, print: Rc<PrintFn>) -> Result<(), String> {
-        self.interp.host = Some(host);
-        self.interp.print_to = Some(print);
-        for program in std::mem::take(&mut self.programs) {
-            self.interp.start();
-            self.interp.hoist_globals(&program);
-            for stmt in &program.stmts {
-                let value = self.interp.run_top(stmt).map_err(|e| e.report(true))?;
-                // A resource made and not kept ends here, as in the REPL.
-                let made = matches!(&stmt.kind, StmtKind::Expr(expr) if !is_place(expr));
-                self.interp.finish_value(made.then_some(value))?;
-            }
-            // Globals given new values drop what they held.
-            self.interp.finish()?;
-        }
-        Ok(())
-    }
-
-    /// Call export `index` with `args`, of the types the world says.
-    pub fn call(&mut self, index: usize, args: Vec<Value>) -> Result<Value, String> {
-        let mut values = self.call_all(vec![(index, args)])?;
-        Ok(values.pop().expect("one call"))
-    }
-
-    /// [`call`](Self::call), for calls that overlap ([`Interp::calls`]):
-    /// their results, or the first error, which ends them all.
-    pub fn call_all(&mut self, calls: Vec<(usize, Vec<Value>)>) -> Result<Vec<Value>, String> {
-        let mut names = Vec::new();
-        // Imported resources lent to each call: their handles drop after.
-        let mut temps: Vec<Vec<Value>> = Vec::new();
-        let mut fns = Vec::new();
-        for (index, args) in calls {
-            let (name, lent) = self.exports.get(index).ok_or("no such export")?.clone();
-            let f = self
-                .interp
-                .globals
-                .get_mut()
-                .get(&name)
-                .cloned()
-                .ok_or_else(|| format!("{name} has no value"))?;
-            temps.push(
-                args.iter()
-                    .zip(&lent)
-                    .filter(|(_, lent)| **lent)
-                    .map(|(arg, _)| arg.clone())
-                    .collect(),
-            );
-            names.push(name);
-            fns.push((f, args));
-        }
-        self.interp.start();
-        let mut values = vec![Value::Nil; fns.len()];
-        self.interp.calls(fns, |i, result| {
-            let name = &names[i];
-            let temps = std::mem::take(&mut temps[i]);
-            match result.and_then(|value| self.interp.drop_all(temps).map(|()| value)) {
-                Ok(value) => values[i] = value,
-                Err(Flow::Error(e)) => return Err(format!("{name}: {}", e.report(true))),
-                Err(_) => return Err(format!("{name}: break or continue outside a loop")),
-            }
-            // Globals the calls gave new values drop what they held.
-            self.interp.finish().map_err(|e| format!("{name}: {e}"))
-        })?;
-        Ok(values)
-    }
-
-    /// The destructor of the exported resource type `t` (named `name`):
-    /// the last handle to the one `rep` represents is gone, so it drops,
-    /// unless the file took it back already.
-    pub fn dtor(&mut self, t: u32, name: &str, rep: u32) -> Result<(), String> {
-        let Some(value) = self.tables.take(t, rep) else {
-            return Ok(());
-        };
-        self.interp.start();
-        match self.interp.drop_value(value) {
-            Ok(()) => {}
-            Err(Flow::Error(e)) => return Err(format!("{name}.drop: {}", e.report(true))),
-            Err(_) => return Err(format!("{name}.drop: break or continue outside a loop")),
-        }
-        self.interp.finish().map_err(|e| format!("{name}.drop: {e}"))
-    }
-}
-
-/// Which parameters of `func` are imported resources lent to it.
-pub fn lent_imported(desc: &Descriptor, func: &Func) -> Vec<bool> {
-    func.params
-        .iter()
-        .map(|t| match t {
-            AbiType::Borrow(i) => matches!(desc.types[*i as usize], TypeDef::Resource { imported: true, .. }),
-            _ => false,
-        })
-        .collect()
+        let found = refusal.problems.into_iter().map(Diagnostic::from).collect();
+        errors(found).expect_err("something is wrong with it")
+    })?;
+    typed(fake_misfits(desc, checker, fakes))?;
+    Ok((vec![first, file.block], read))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
 
     fn todo_world(source: &str) -> Descriptor {
         let item = AbiType::Named(0);
@@ -2233,6 +1900,12 @@ mod tests {
         }
     }
 
+    /// Why the world's file does not fit it.
+    fn wrong_with(desc: Descriptor) -> String {
+        let error = check_world(&desc).err().expect("it does not check");
+        desc.source.locate(error)
+    }
+
     const TODO: &str = "// A test.
 world test:todo/list
 
@@ -2266,7 +1939,7 @@ fn all() -> List<Item> { list(items) }
                 with_fields: Vec::new(),
             },
         ];
-        crate::abi::note_case_fields(&mut desc.types, |_| false);
+        crate::abi::note_case_fields(&mut desc.types);
         desc.exports[0].result = Some(AbiType::Named(1));
         desc.exports[1].result = None;
         let shape = "enum Shape { Dot, Rect { wide: U32, tall: U8 } }\n";
@@ -2279,45 +1952,17 @@ fn all() -> List<Item> { list(items) }
     }
 
     #[test]
-    fn a_module_runs_its_exports_and_calls_its_imports() {
-        let desc = todo_world(TODO);
-        let mut module = Module::check(&desc).unwrap();
-        let printed = Rc::new(RefCell::new(Vec::<String>::new()));
-        let host: Rc<dyn Host> = {
-            let printed = printed.clone();
-            Rc::new(move |import: u32, args: Vec<Value>| {
-                assert_eq!(import, 0);
-                printed
-                    .borrow_mut()
-                    .push(format!("console: {}", args[0].display()));
-                Ok(Value::Nil)
-            })
-        };
-        let print: Rc<dyn Fn(&str)> = {
-            let printed = printed.clone();
-            Rc::new(move |line| printed.borrow_mut().push(line.to_string()))
-        };
-        module.start(host, print).unwrap();
-        let item = module.call(0, vec![Value::str("milk")]).unwrap();
-        assert_eq!(item.repr(), "Item { id: 1, text: \"milk\", done: false }");
-        module.call(0, vec![Value::str("eggs")]).unwrap();
-        let all = module.call(1, vec![]).unwrap();
-        assert!(all.repr().contains("\"eggs\""));
-        assert_eq!(*printed.borrow(), ["console: starting", "added 1", "added 2"]);
-    }
-
-    #[test]
     fn a_module_must_define_its_exports_with_their_types() {
         let source = TODO.replace("fn all() -> List<Item> { list(items) }", "fn all() -> Int { 1 }");
-        let err = Module::check(&todo_world(&source)).err().unwrap();
+        let err = wrong_with(todo_world(&source));
         assert_eq!(
             err,
             "the world exports all, so the file needs a function all : fn() -> List<Item>, not fn() -> Int"
         );
         let source = TODO.replace("fn all()", "fn every()");
-        let err = Module::check(&todo_world(&source)).err().unwrap();
+        let err = wrong_with(todo_world(&source));
         assert!(err.starts_with("the world exports all"), "{err}");
-        let err = Module::check(&todo_world("fn add(text: Str) {}")).err().unwrap();
+        let err = wrong_with(todo_world("fn add(text: Str) {}"));
         assert!(err.contains("starts with the world"), "{err}");
     }
 
@@ -2327,7 +1972,7 @@ fn all() -> List<Item> { list(items) }
             "fn all() -> List<Item> { list(items) }",
             "fn all() -> List<Item> { __host(0, \"hi\") }",
         );
-        let err = Module::check(&todo_world(&source)).err().unwrap();
+        let err = wrong_with(todo_world(&source));
         assert!(err.contains("no function named __host"), "{err}");
     }
 
@@ -2340,57 +1985,29 @@ fn all() -> List<Item> { list(items) }
     }
 
     #[test]
-    fn a_module_drops_the_resources_it_does_not_keep() {
-        let source = TODO.replace(
-            "fn all() -> List<Item> { list(items) }",
-            "resource File { name: Str }
-fn File.drop(self) { print(\"closing {self.name}\") }
-File { name: \"made\" }
-var kept = File { name: \"first\" }
-kept = File { name: \"second\" }
-fn swap() { kept = File { name: \"third\" } }
-fn all() -> List<Item> { swap(); list(items) }",
-        );
-        let mut module = Module::check(&todo_world(&source)).unwrap();
-        let printed = Rc::new(RefCell::new(Vec::<String>::new()));
-        let host: Rc<dyn Host> = Rc::new(|_: u32, _: Vec<Value>| Ok(Value::Nil));
-        let print: Rc<dyn Fn(&str)> = {
-            let printed = printed.clone();
-            Rc::new(move |line| printed.borrow_mut().push(line.to_string()))
-        };
-        module.start(host, print).unwrap();
-        assert_eq!(*printed.borrow(), ["closing made", "closing first"]);
-        module.call(1, vec![]).unwrap();
-        assert_eq!(
-            *printed.borrow(),
-            ["closing made", "closing first", "closing second"]
-        );
-    }
-
-    #[test]
     fn an_imported_interface_is_not_a_value() {
         let source = TODO.replace(
             "fn all() -> List<Item> { list(items) }",
             "let c = console\nfn all() -> List<Item> { list(items) }",
         );
-        let err = Module::check(&todo_world(&source)).err().unwrap();
+        let err = wrong_with(todo_world(&source));
         assert!(err.contains("console"), "{err}");
     }
 
     #[test]
     fn errors_keep_the_file_s_line_numbers() {
         let source = TODO.replace("    items.push(item)", "    items.push(1)");
-        let err = Module::check(&todo_world(&source)).err().unwrap();
+        let err = wrong_with(todo_world(&source));
         assert!(err.starts_with("type error: line 9:"), "{err}");
     }
 
     #[test]
     fn use_lines_are_a_file_s_header() {
-        let (head, rest) = header(
+        let header = |source: &str| Source::from(source).header();
+        let head = header(
             "// An app.\nuse squire:todo/Todos\n\nuse squire:clock/{Timer, WallClock}@0.1\nuse a:b/C@1.2.3 as Thing\nfn run() {}\n",
         )
         .unwrap();
-        assert_eq!(rest, "// An app.\n\n\n\n\nfn run() {}\n");
         let Header::Uses(uses) = head else {
             panic!("{head:?}")
         };
@@ -2414,7 +2031,7 @@ fn all() -> List<Item> { swap(); list(items) }",
                 (s("a:b"), Some(s("1.2.3")), s("c"), Some(s("Thing")), 5),
             ]
         );
-        assert_eq!(header("let x = 1\n").unwrap().0, Header::Program);
+        assert_eq!(header("let x = 1\n").unwrap(), Header::Program);
         for bad in [
             "use squire:todo\n",
             "use squire:todo/Todos@x\n",
@@ -2441,7 +2058,7 @@ fn all() -> List<Item> { swap(); list(items) }",
             ("use a:b/C for \"virtio:rng\"\n", None),
             ("use a:b/C@0.1 as  D  for \"virtio:rng\"\n", Some("D")),
         ] {
-            let Header::Uses(uses) = header(line).unwrap().0 else {
+            let Header::Uses(uses) = header(line).unwrap() else {
                 panic!("{line:?}")
             };
             assert_eq!(uses[0].external_id.as_deref(), Some("virtio:rng"), "{line:?}");
@@ -2453,12 +2070,61 @@ fn all() -> List<Item> { swap(); list(items) }",
     }
 
     #[test]
+    fn a_use_line_s_list_can_go_on_over_more_lines() {
+        let source = "use a:b/{ // two\n    Timer, // {one}\n\n    // and\n    WallClock,\n}@0.1\nuse a:b/C\nfn f() {}\n";
+        let header = Source::from(source).header().unwrap();
+        let shown: Vec<String> = header
+            .uses()
+            .iter()
+            .map(|u| {
+                let names: Vec<&str> = u.interfaces.iter().map(|(name, _)| &**name).collect();
+                format!("{} {:?} {}", names.join(" "), u.version, u.line)
+            })
+            .collect();
+        assert_eq!(shown, ["timer wall-clock Some(\"0.1\") 1", "c None 7"]);
+        for bad in [
+            "use a:b/{\n    C,\nlet x = 1\n",
+            "use a:b/{\n    C,,\n}\n",
+            "use a:b/{\n}\n",
+        ] {
+            assert!(Source::from(bad).header().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_block_s_docs_and_resources_are_only_its_own() {
+        let exports = |code: &str| {
+            let source = Source::from(format!("package a:b@0.1.0\n{code}"));
+            let (mut checker, _) = Checker::new();
+            let read = source.read_for(&mut checker, &HashSet::new());
+            read.map(|read| (checker, source, read)).map_err(|e| e.message())
+        };
+        // What a class holds is its own, so what is said of it is too, also
+        // where a method has the name.
+        let (_, _, read) = exports(
+            "provide Now {\n    /// Shared.\n    fn Tally.count(self) -> Int { self.count }\n    class Tally {\n        /// Private.\n        var count: Int\n    }\n}\n",
+        )
+        .unwrap();
+        assert_eq!(read.exports.unwrap().docs["Tally.count"], "Shared.");
+        // A byte layout's functions are the file's, wherever the record is.
+        let (mut checker, source, _) = exports(
+            "provide Disk {\n    record Extent le { block: U32 at 0 }\n    fn size() -> Int { Extent.size() }\n}\n",
+        )
+        .unwrap();
+        assert!(source.check(&mut checker, None, false).is_ok());
+        // A use line is no code that uses a contract's resource.
+        exports("use c:d/Wall as Clock\ninterface Box {\n    resource Wall\n    fn make() -> Wall\n}\nfn f() { Clock.now() }\n")
+            .unwrap();
+    }
+
+    #[test]
     fn wit_names_become_squire_names() {
         assert_eq!(type_name("wall-clock"), "WallClock");
         assert_eq!(value_name("wait-for").unwrap(), "wait_for");
         assert!(value_name("match").is_err());
-        let (world, rest) = world_of("// hi\n\nworld a:b/c\nfn x() {}\n").unwrap();
-        assert_eq!(world, "a:b/c");
-        assert_eq!(rest, "// hi\n\n\nfn x() {}\n");
+        let world = Source::from("// hi\n\nworld a:b/c\nfn x() {}\n")
+            .header()
+            .unwrap();
+        assert_eq!(world, Header::World("a:b/c".into()));
     }
 }

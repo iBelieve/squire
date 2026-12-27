@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Boot a Squire kernel in QEMU's aarch64 `virt` machine, with the serial
-# console on this terminal. Press Ctrl-A X to quit QEMU.
+# console on this terminal. The shell's `shutdown` quits QEMU, and so does Ctrl-A X.
 #
 #   tools/qemu-run.sh <kernel-elf> [extra QEMU args...]
 #
@@ -19,13 +19,16 @@
 # The kernel boots as a Linux arm64 Image, made from the ELF with llvm-objcopy
 # (rustup component llvm-tools), so QEMU loads the boot image as its initrd.
 # The boot image is built with tools/build-image.sh unless SQUIRE_IMAGE names
-# one.
+# one: a debug image for a debug kernel (one in a folder named debug).
 #
 # Environment:
 #   SQUIRE_CMDLINE  kernel command line (QEMU -append)
 #   SQUIRE_IMAGE    boot image to use instead of building one
 #   SQUIRE_DISK     disk image to use instead of disk.img next to the boot
 #                   image (made from the fresh disk if it does not exist)
+#   SQUIRE_SSH_PORT port on this machine's loopback that reaches Squire's SSH,
+#                   if the boot image has keys for it (SQUIRE_SSH_KEYS, see
+#                   tools/build-image.sh): ssh -p PORT localhost
 #   SQUIRE_WITHOUT  devices to leave out of the machine: any of rng, net and
 #                   disk, separated by spaces
 #   SQUIRE_GDB=1    wait for a debugger on localhost:1234 before booting
@@ -63,13 +66,21 @@ for device in $without; do
     }
 done
 
-boot_image="${SQUIRE_IMAGE:-$("$root/tools/build-image.sh")}"
+# A debug kernel gets a debug image, whose Squire code checks every contract.
+build_image=("$root/tools/build-image.sh")
+[[ "$kernel" != */debug/* ]] || build_image+=(--debug)
+boot_image="${SQUIRE_IMAGE:-$("${build_image[@]}")}"
 disk="${SQUIRE_DISK:-$(dirname "$boot_image")/disk.img}"
 if [[ "$without" != *" disk "* && ! -e "$disk" ]]; then
     fresh="${boot_image%.img}-fresh-disk.img"
-    [[ -e "$fresh" ]] || fresh="$(dirname "$("$root/tools/build-image.sh")")/boot-fresh-disk.img"
+    [[ -e "$fresh" ]] || fresh="$(dirname "$("${build_image[@]}")")/boot-fresh-disk.img"
     cp "$fresh" "$disk"
     echo "made $disk, a copy of $fresh" >&2
+fi
+
+netdev="user,id=net0"
+if [[ -n "${SQUIRE_SSH_PORT:-}" ]]; then
+    netdev+=",hostfwd=tcp:127.0.0.1:$SQUIRE_SSH_PORT-:22"
 fi
 
 args=(
@@ -85,7 +96,7 @@ args=(
     -initrd "$boot_image"
 )
 [[ "$without" == *" rng "* ]] || args+=(-device virtio-rng-device)
-[[ "$without" == *" net "* ]] || args+=(-netdev "user,id=net0" -device "virtio-net-device,netdev=net0")
+[[ "$without" == *" net "* ]] || args+=(-netdev "$netdev" -device "virtio-net-device,netdev=net0")
 [[ "$without" == *" disk "* ]] ||
     args+=(-drive "file=$disk,if=none,format=raw,id=disk" -device "virtio-blk-device,drive=disk")
 if [[ -n "${SQUIRE_SERIAL:-}" ]]; then

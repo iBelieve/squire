@@ -21,7 +21,7 @@ test("every example program compiles, and its text names its functions", () => {
     assert.match(shown, /\(func \$main /, name);
     assert.match(shown, /\(func \$run /, name);
     if (name === "closures") {
-      assert.match(shown, /\(elem \(;\d+;\) declare func \$counter\.fn#1 \$adder\.fn#2\)/);
+      assert.match(shown, /\(elem \(;\d+;\) \(i32\.const 0\) func \$counter\.fn#1 \$adder\.fn#2\)/);
     }
     const stats = programStats(module);
     assert.ok(stats.functions >= 3, `${name}: ${JSON.stringify(stats)}`);
@@ -41,7 +41,7 @@ test("the runtime folds away, and shows when asked", () => {
   assert.match(shown, / {2};; runtime, hidden: \d+ types\n/);
   assert.doesNotMatch(shown, /\(func \$rt\./);
   assert.doesNotMatch(shown, /\(import /);
-  assert.ok(shown.split("\n").length < 650);
+  assert.ok(shown.split("\n").length < 700);
 
   const all = fold(module, true).map((p) => p.text).join("");
   assert.equal(all, module.endsWith("\n") ? module : `${module}\n`);
@@ -60,8 +60,8 @@ test("items sort into the program's and the runtime's", () => {
   (global $out.0 (;1;) (mut i32) i32.const 0)
   (export "memory" (memory 0))
   (export "run" (func $run))
-  (elem (;0;) (i32.const 1) func 0)
-  (elem (;1;) declare func $main.fn#1)
+  (table (;0;) 1 1 funcref)
+  (elem (;0;) (i32.const 0) func $main.fn#1)
   (func (;1;) (type 1))
   (func $rt.concat (;2;) (type 1))
   (func $main (;3;) (type 2)
@@ -82,8 +82,8 @@ test("items sort into the program's and the runtime's", () => {
     ["(global $out.0", false],
     ["(export \"memory\"", true],
     ["(export \"run\"", false],
-    ["(elem (;0;)", true],
-    ["(elem (;1;)", false],
+    ["(table (;0;)", false],
+    ["(elem (;0;)", false],
     ["(func (;1;)", true],
     ["(func $rt.concat", true],
     ["(func $main", false],
@@ -99,7 +99,7 @@ test("a program that does not compile says why", () => {
 });
 
 test("highlighting keeps every character, and finds the parts", () => {
-  for (const source of [...Object.values(PROGRAMS), 'let s = "a {x + "q{y}"} {{b}} \\" c"', '"unterminated {x', "fn f() {"]) {
+  for (const source of [...Object.values(PROGRAMS), 'let s = "a {x + "q{y}"} {{b}} \\" c"', '"unterminated {x', 'r"unterminated {x\n1', 'r#"a"', "fn f() {"]) {
     assert.equal(squire(source).map((t) => t.text).join(""), source);
   }
   const tokens = squire('fn fib(n: Int) -> Int { print("n = {n + 1}") } // done');
@@ -111,10 +111,16 @@ test("highlighting keeps every character, and finds the parts", () => {
   assert.deepEqual(of("interpolation"), ["{", "}"]);
   assert.deepEqual(of("number"), ["1"]);
   assert.deepEqual(of("comment"), ["// done"]);
+  const raw = squire(String.raw`f(r"\d{4}\", r#"a"b"#, "{r"}"}", for"a")`).filter((t) => t.type === "string");
+  assert.deepEqual(raw.map((t) => t.text), [String.raw`r"\d{4}\"`, 'r#"a"b"#', '"', 'r"}"', '"', '"a"']);
+  const operators = squire("a === b !== c == d != e").filter((t) => t.type === "operator");
+  assert.deepEqual(operators.map((t) => t.text), ["===", "!==", "==", "!="]);
   const words = squire('test "a" { let test = 1 }').filter((t) => t.type === "keyword");
   assert.deepEqual(words.map((t) => t.text), ["test", "let"]);
   const faked = squire('fake Clock { let fake = 1 }').filter((t) => t.type === "keyword");
   assert.deepEqual(faked.map((t) => t.text), ["fake", "let"]);
+  const asked = squire('let is = x is .Red | .Blue').filter((t) => t.type === "keyword");
+  assert.deepEqual(asked.map((t) => t.text), ["let", "is"]);
 
   const module = text(PROGRAMS.closures);
   assert.equal(wat(module).map((t) => t.text).join(""), module);

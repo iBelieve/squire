@@ -1,0 +1,256 @@
+// The rows of one table of a join.
+use @/btree/{Cell, Cursor, find_row}
+use @/code/{Around, Row}
+use @/file/File
+use @/pages/Pages
+use @/plan/Source
+use @/record/Record
+use @/room/EACH
+use @/run/{Feed, Run}
+use @/schema/Table
+use @/tree/{Order, Tree, Wanted}
+use @/value/Value
+use @/value/key_of
+use @/value/Collation
+
+/// Goes through a table, also if that changes meanwhile.
+class Scan<F: File> {
+    pages: Pages<F>,
+    table: Table,
+    cursor: Cursor<F>,
+    /// What `pages` had for these when the last row was read, and that row.
+    var version: Int,
+    shape: Int,
+    var last: Option<Cell>,
+}
+
+fn Scan<F>.open(pages: Pages<F>, table: Table) -> Result<Scan<F>, Str> {
+    Ok(Scan {
+        pages: pages,
+        table: table,
+        cursor: Cursor.open(pages, table.root, table.has_rowid)?,
+        version: pages.version,
+        shape: pages.shape,
+        last: None,
+    })
+}
+
+fn Scan<F>.next(self) -> Result<Option<Cell>, Str> {
+    if self.version != self.pages.version || self.shape != self.pages.shape {
+        self.find_again()?
+    }
+    self.last = self.cursor.next()?
+    Ok(self.last)
+}
+
+/// The table changed since the last row: find where the cursor was in it.
+fn Scan<F>.find_again(self) -> Result<Nil, Str> {
+    check_shape(self.pages, self.shape)?
+    self.version = self.pages.version
+    let table = self.table
+    let order = match table.key() {
+        Some(key) => Some(Order { collations: list(key.collations), descending: list(key.descending) }),
+        None => None,
+    }
+    let Some(cell) = self.last else { return self.cursor.restart(table.root) }
+    let wanted = match table.key() {
+        None => Wanted.Rowid(cell.rowid),
+        Some(key) => Wanted.Key(key_in(cell, key.columns.len())?),
+    }
+    Tree { pages: self.pages, root: table.root, order: order }.go_after(self.cursor, wanted)
+}
+
+/// The key of a row of a table without rowids, which has `count` columns.
+fn key_in(cell: Cell, count: Int) -> Result<List<Value>, Str> {
+    let row = Record.parse(cell, most: count)?
+    var values = []
+    for i in 0..count {
+        values.push(row.value(i)?)
+    }
+    Ok(values)
+}
+
+/// Fail if a table may be gone, which `pages` had when it was at `shape`.
+fn check_shape<F: File>(pages: Pages<F>, shape: Int) -> Result<Nil, Str> {
+    if shape == pages.shape {
+        Ok(nil)
+    } else {
+        Err("the tables changed, or a transaction was taken back, before all rows were read")
+    }
+}
+
+/// What a level is going through.
+enum Way<F: File> {
+    /// Nothing more.
+    End,
+    Scan(Scan<F>),
+    Rowid(Int),
+    /// A query's rows, as they come.
+    Feed(Feed<F>),
+    /// The kept rows of a query, from this one on.
+    Kept(Int),
+    One(List<Value>),
+}
+
+/// One table of a join, with where it is in that.
+pub class Level<F: File> {
+    source: Source,
+    run: Run<F>,
+    around: Around,
+    var way: Way<F>,
+    /// The rows of a query, if they are gone through more than once.
+    var kept: Option<List<List<Value>>>,
+    /// Whether the rows are only gone through once.
+    once: Bool,
+    /// Whether a row fitted those before it since `begin`.
+    var fitted: Bool,
+    /// Which rows fitted any, by their numbers or keys, if the others are
+    /// wanted too.
+    var matched: Set<Str>,
+    /// Which one is at hand now.
+    var id: Str,
+}
+
+pub fn Level<F>.new(source: Source, run: Run<F>, around: Around, once: Bool) -> Level<F> {
+    Level {
+        source: source,
+        run: run,
+        around: around,
+        way: .End,
+        kept: None,
+        once: once,
+        fitted: false,
+        matched: Set(),
+        id: "",
+    }
+}
+
+/// Go to before the first row that can join `row`.
+pub fn Level<F>.begin(self, row: Row) -> Result<Nil, Str> {
+    self.fitted = false
+    if let Some(code) = self.source.rowid {
+        self.way = match code.of(row)?.with_affinity(.Numeric) {
+            .Integer(n) if self.run.pages.count > 0 => .Rowid(n),
+            _ => .End,
+        }
+        return Ok(nil)
+    }
+    self.restart()
+}
+
+/// Go to before the first row.
+pub fn Level<F>.restart(self) -> Result<Nil, Str> {
+    let pages = self.run.pages
+    self.way = match self.source.rows {
+        // An empty file has a list of tables, with none in it.
+        .Table if pages.count == 0 => .End,
+        .Table => {
+            check_shape(pages, self.run.shape)?
+            .Scan(Scan.open(pages, self.source.named.table)?)
+        }
+        .Current(recursion) => .One(recursion.row),
+        .Query(query) if self.once => .Feed(Feed(query, self.run, self.outer())?),
+        .Query(query) => {
+            if self.kept is None {
+                self.kept = Some(Feed(query, self.run, self.outer())?.rest()?)
+            }
+            .Kept(0)
+        }
+    }
+    Ok(nil)
+}
+
+/// The row around its query, if that is about one.
+fn Level<F>.outer(self) -> Option<Row> {
+    var row = self.around.outer
+    for _ in 0..self.source.up {
+        row = row.and_then(fn(r) { r.around }).and_then(fn(a) { a.outer })
+    }
+    row
+}
+
+/// About how much memory `values` take.
+pub fn size_of(values: List<Value>) -> Int {
+    var size = EACH
+    for value in values {
+        size += EACH
+        match value {
+            .Text(s) => { size += s.byte_len() }
+            .Blob(b) => { size += b.len() }
+            _ => {}
+        }
+    }
+    size
+}
+
+/// The next row, whether it fits or not.
+pub fn Level<F>.next(self) -> Result<Option<Row>, Str> {
+    match self.way {
+        .End => Ok(None),
+        .Scan(scan) => match scan.next()? {
+            Some(cell) => Ok(Some(self.row_of(cell)?)),
+            None => Ok(None),
+        },
+        .Rowid(n) => {
+            check_shape(self.run.pages, self.run.shape)?
+            self.way = .End
+            match find_row(self.run.pages, root: self.source.named.table.root, rowid: n)? {
+                Some(cell) => Ok(Some(self.row_of(cell)?)),
+                None => Ok(None),
+            }
+        }
+        .Feed(feed) => match feed.next()? {
+            Some(values) => Ok(Some(self.row_with(values))),
+            None => Ok(None),
+        },
+        .Kept(i) => {
+            let all = self.kept.unwrap_or([])
+            if i == all.len() {
+                return Ok(None)
+            }
+            self.way = .Kept(i + 1)
+            self.id = "{i}"
+            Ok(Some(self.row_with(all[i])))
+        }
+        .One(values) => {
+            self.way = .End
+            Ok(Some(self.row_with(values)))
+        }
+    }
+}
+
+fn Level<F>.row_of(self, cell: Cell) -> Result<Row, Str> {
+    let named = self.source.named
+    if named.join.right {
+        self.id = match named.table.key() {
+            None => "{cell.rowid}",
+            Some(key) => {
+                let values = key_in(cell, key.columns.len())?
+                key_of(values, values.iter().map(fn(_) { Collation.Binary }).to_list())?
+            }
+        }
+    }
+    Ok(Row(named.table, Record.parse(cell, most: named.most)?, around: Some(self.around)))
+}
+
+fn Level<F>.row_with(self, values: List<Value>) -> Row {
+    Row { values: Some(values), exists: true, around: Some(self.around), ..Row.missing(self.source.named.table) }
+}
+
+/// Note that the row at hand fitted.
+pub fn Level<F>.note(self) -> Result<Nil, Str> {
+    self.fitted = true
+    if self.source.named.join.right && !self.matched.contains(self.id) {
+        self.run.room.take(self.id.byte_len() + EACH * 2)?
+        self.matched.insert(self.id)
+    }
+    Ok(nil)
+}
+
+/// Whether the row at hand never fitted.
+pub fn Level<F>.is_alone(self) -> Bool { !self.matched.contains(self.id) }
+
+/// No row of its table.
+pub fn Level<F>.nothing(self) -> Row {
+    Row { around: Some(self.around), ..Row.missing(self.source.named.table) }
+}

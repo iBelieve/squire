@@ -1,0 +1,34 @@
+// Tests of the checker: what types say is true of their values.
+use @/checks_test/{all_answer, all_follow}
+
+test "what types say is true of their values" {
+    all_answer([
+        ("type A = Int where self / 2 == 1 || self & 4 == 4 || self == 100 - 1\nlet a: List<A> = [1, 2, 3, 4, 5, 8, 9]", "2:19: whether 1 is a value of A is known only when the program runs: write A(1), which fails if it is not"),
+        ("type Name = Str where self.char_len() > 0 && !self.contains(\" \")\nlet a: Name = \"\"\nlet b: Name = \"a b\"\nlet c: Name = \"ab\"\nfn f(n: Name) -> Int {{ n.char_len() + n.len() }}\nfn Name.first(self) -> Char {{ self.char_at(0) }}\nfn g(n: Name) -> Char {{ for c in n {{ print(c) }}; n.first() }}", "2:15: \"\" is not a value of Name: Name needs self.char_len() > 0 && !self.contains(\" \"); 3:15: \"a b\" is not a value of Name: Name needs self.char_len() > 0 && !self.contains(\" \"); 5:41: len: a string counts in bytes or in characters: say which, with s.byte_len() or s.char_len(), s.byte_slice(start: a, end: b) or s.substring(start: a, end: b)"),
+        ("fn h() -> U8 {{ let a = 1; -a }}", "1:27: cannot negate a U8: it has no sign"),
+        ("type A = Float where self > 0.5\nlet a: A = 0.25\nlet b: A = 0.75\nlet c: A = -0.75\nlet d: Option<A> = Some(0.1)", "2:12: 0.25 is not a value of A: A needs self > 0.5; 4:12: -0.75 is not a value of A: A needs self > 0.5; 5:25: 0.1 is not a value of A: A needs self > 0.5"),
+        ("resource R {{ var n: Int, invariant n > 0 }}\nfn R.drop(self) {{}}\nfn R.eat(own self) {{ self.n = 3 }}", "3:22: R has an invariant, which its methods check as they return, but this one takes its object for good: take self without own"),
+        ("fn f() -> Int {{ var t = ([1], 2); t.0.push(3); t.0.len() }}", "1:39: a tuple's parts do not change, so neither does the list in .0: build a new tuple with a new list"),
+        ("type Even = Int where self % 2 == 0\nlet a: Even = 3\nlet b: Even = 4\nlet c: Even = -4\nlet d: List<Even> = [2, 4, 5]", "2:15: 3 is not a value of Even: Even needs self % 2 == 0; 5:28: 5 is not a value of Even: Even needs self % 2 == 0"),
+        ("class C {{ var n: Int, invariant n > 0 }}; fn C.later(self) -> fn() -> Nil {{ fn() {{ self.n = -5 }} }}", "1:83: C has an invariant, which its methods check as they return, but the function in this one can run after that: change it in the method itself, in a for loop, say"),
+        ("type A = Int where (self > 1 && self < 10) || !(self != 20)\nlet a: List<A> = [1, 5, 20]", "2:19: 1 is not a value of A: A needs (self > 1 && self < 10) || !(self != 20)"),
+        ("type A = Bool where true && self\nlet a: List<A> = [true, false]", "1:1: a type with a where is made of numbers, Chars or Strs, not Bool: a record can have a where too"),
+        ("type A = Int where self / 0 > 1\nlet a: A = 5", "2:12: whether 5 is a value of A is known only when the program runs: write A(5), which fails if it is not"),
+        ("type A = Int where {{ let n = 1; self > n }}\nlet a: A = 5", "2:12: whether 5 is a value of A is known only when the program runs: write A(5), which fails if it is not"),
+        ("type A = Str where !(self is \"a\" | \"b\") && self != \"c\"\nlet a: List<A> = [\"a\", \"c\", \"d\"]", "2:19: \"a\" is not a value of A: A needs !(self is \"a\" | \"b\") && self != \"c\""),
+        ("type A = Str where self.len() > 0\nlet a: A = \"\"", "1:25: len: a string counts in bytes or in characters: say which, with s.byte_len() or s.char_len(), s.byte_slice(start: a, end: b) or s.substring(start: a, end: b); 2:12: whether \"\" is a value of A is known only when the program runs: write A(\"\"), which fails if it is not"),
+        ("type A = Float where !(self < 0.0 || self > 1.0)\nlet a: List<A> = [0.5, -0.5, 1.5]", "2:24: -0.5 is not a value of A: A needs !(self < 0.0 || self > 1.0)"),
+        ("type A = Str where self.contains(\"x\") || self.is_empty()\nlet a: List<A> = [\"axb\", \"\"]", "1:47: Str has no method is_empty: fn Str.is_empty(self) defines one; 2:26: whether \"\" is a value of A is known only when the program runs: write A(\"\"), which fails if it is not"),
+        ("type A = Str where self.byte_len() <= 3 && self.char_len() >= 2 && self < \"m\"\nlet a: List<A> = [\"ab\", \"a\", \"abcd\", \"zz\"]", "2:25: \"a\" is not a value of A: A needs self.byte_len() <= 3 && self.char_len() >= 2 && self < \"m\""),
+        ("type A = Char where self >= 'a' && self is ..='m'\nlet a: List<A> = ['b', 'A', 'z']", "2:24: 'A' is not a value of A: A needs self >= 'a' && self is ..='m'"),
+    ])
+}
+
+test "what types say is true of their values, one input after another" {
+    all_follow([
+        [
+            ("type Port = U16 where self != 0", "type Port"),
+            ("let p: Port = \"a\"", "1:15: p should be Port, not Str"),
+        ],
+    ])
+}

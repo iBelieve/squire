@@ -1,0 +1,242 @@
+// Resources that cross a component's boundary.
+//
+// One that the world imports is a struct with its handle. One that it exports goes in a table
+// when a handle to it is handed out: a growing array, with a list of the free slots. The
+// handle's representation is its slot. The export that is its destructor takes it out and
+// drops it.
+use @/abi/{Abi, Abis}
+use @/compiler/Compiler
+use @/gen/Gen
+use @/lists/new_array
+use @/ops/{ELSE, I32_ADD, I32_EQ, I32_MUL, I32_SUB, Op, REF_IS_NULL, RETURN, UNREACHABLE, Val}
+use @/structs/{EXTEND_U, WRAP}
+use @/types/Ty
+
+/// The imports `[resource-new]`, `[resource-rep]` and `[resource-drop]` of a resource that
+/// the world exports.
+pub record Intrinsics { make: Int, rep: Int, drop: Int }
+
+/// What makes and takes the streams of one kind (crossing_streams.sq).
+pub record StreamKind {
+    /// Makes the file's Stream of the handles of one that comes in: `(i64, i64) -> Stream`.
+    lift: Int,
+    /// Starts to write the file's Stream to the component model's, and gives what the other
+    /// side reads: the stream's handle, and above its 32 bits the future's.
+    lower: Int,
+}
+
+/// What code that crosses a component's boundary knows of its world.
+pub record Glue {
+    abis: Abis,
+    /// For each resource that the world exports, by its number among the definitions.
+    intrinsics: Map<Int, Intrinsics>,
+    streams: List<StreamKind>,
+    /// Whether an export can be waiting for something as others run: it has an async one.
+    has_waits: Bool,
+}
+
+/// The functions of an exported resource's table: `(value) -> slot`, `(slot) -> value`, lent,
+/// and `(slot) -> value`, the slot then free, or null if it was free already.
+record Table { put: Int, get: Int, take: Int }
+
+/// The resource with this number: its Squire type and struct, and whether the world imports
+/// it.
+fn Gen.resource(self, abis: Abis, n: Int) -> Result<(Ty, Int, Bool), Str> { Ok((abis.squire(.Own(n)), self.struct_of(abis, .Own(n))?, abis.defs[n] is .Resource { imported: true, .. })) }
+
+/// Whether the function has it lent, as one that the world imports.
+pub fn Abis.is_lent_import(self, ty: Abi) -> Bool { match ty { .Borrow(n) => self.defs[n] is .Resource { imported: true, .. }, _ => false } }
+
+/// With a handle on the stack (or its slot, for one of the file's that is lent), push the
+/// resource: a new struct for an imported one. One of the file's is in its table, and is
+/// taken out if it moves here: then the handle drops.
+pub fn Gen.lift_handle(self, glue: Glue, ty: Abi) -> Result<Nil, Str> {
+    let .Own(n) | .Borrow(n) = ty else { return Err("not a handle") }
+    let (_, made, is_import) = self.resource(glue.abis, n)?
+    if is_import {
+        self.emit_all([EXTEND_U, .New(made)])
+        return Ok(nil)
+    }
+    let table = self.table(glue.abis, n)?
+    if ty is .Borrow(_) {
+        self.emit(.Call(table.get))
+        return Ok(nil)
+    }
+    let known = glue.intrinsics[n]
+    self.emit(.Call(self.c.small_helper("lift own {n}", [.I32], Some(.Ref(made)), fn(gen) {
+        let value = gen.local(.Ref(made))
+        // Its destructor runs now, and finds it taken.
+        gen.emit_all([.LocalGet(0), .Call(known.rep), .Call(table.take), .LocalSet(value), .LocalGet(0), .Call(known.drop), .LocalGet(value)])
+    })))
+    Ok(nil)
+}
+
+/// With a resource on the stack, push its handle: an imported one's own, or a new one that
+/// owns the file's, which goes in its table.
+pub fn Gen.lower_handle(self, glue: Glue, ty: Abi) -> Result<Nil, Str> {
+    let .Own(n) | .Borrow(n) = ty else { return Err("not a handle") }
+    let (_, made, is_import) = self.resource(glue.abis, n)?
+    if is_import {
+        self.emit_all([.Get { ty: made, field: 0 }, WRAP])
+        return Ok(nil)
+    }
+    if ty is .Borrow(_) {
+        return Err("Squire cannot lend its own {glue.abis.defs[n].name()} to another component yet")
+    }
+    let table = self.table(glue.abis, n)?
+    self.emit_all([.Call(table.put), .Call(glue.intrinsics[n].make)])
+    Ok(nil)
+}
+
+/// If `used` fills the array in the global `items`, make it twice as long. There is none
+/// before the first.
+fn Gen.grow(self, items: Int, used: Int, array: Int) {
+    self.emit_all([.GlobalGet(items), REF_IS_NULL])
+    self.when(fn() { self.emit_all([.I32(8), new_array(array), .GlobalSet(items)]) })
+    self.emit_all([.GlobalGet(used), .GlobalGet(items), .ArrayLen, I32_EQ])
+    self.when(fn() {
+        let bigger = self.local(.Ref(array))
+        self.emit_all([
+            .GlobalGet(used), .I32(2), I32_MUL, new_array(array), .LocalTee(bigger), .I32(0), .GlobalGet(items), .I32(0), .GlobalGet(used),
+            .ArrayCopy { to: array, from: array }, .LocalGet(bigger), .GlobalSet(items),
+        ])
+    })
+}
+
+/// Add one to a global.
+fn Gen.one_more(self, global: Int) { self.emit_all([.GlobalGet(global), .I32(1), I32_ADD, .GlobalSet(global)]) }
+
+/// The table of the file's resource with this number.
+fn Gen.table(self, abis: Abis, n: Int) -> Result<Table, Str> {
+    let c = self.c
+    if let Some(put) = c.tables.get(n) {
+        return Ok(Table { put, get: put + 1, take: put + 2 })
+    }
+    let (ty, made, _) = self.resource(abis, n)?
+    let (_, array, _) = c.list_parts(.List(ty))?
+    let ints = c.m.rt_type("arr_int")
+    let items = c.variable(.Ref(array), "table.{n}")
+    let used = c.variable(.I32, "table.{n}.used")
+    let free = c.variable(.Ref(ints), "table.{n}.free")
+    let free_used = c.variable(.I32, "table.{n}.free.used")
+    let value = Val.Ref(made)
+    let puts = c.m.func_type(params: [value], results: [.I32])
+    let gets = c.m.func_type(params: [.I32], results: [value])
+    let table = Table { put: c.m.add_func(puts), get: c.m.add_func(gets), take: c.m.add_func(gets) }
+    c.tables[n] = table.put
+    let get = Op.Array { code: 0x0b, ty: array }
+    let set = Op.Array { code: 0x0e, ty: array }
+
+    // A free slot if there is one, or else a new one at the end.
+    let put = c.plain_gen("table.{n}.put", [value])
+    let slot = put.local(.I32)
+    put.emit(.GlobalGet(free_used))
+    put.when(fn() {
+        put.emit_all([.GlobalGet(free_used), .I32(1), I32_SUB, .GlobalSet(free_used), .GlobalGet(free), .GlobalGet(free_used), .Array { code: 0x0b, ty: ints }, WRAP, .LocalSet(slot), ELSE])
+        put.grow(items, used, array)
+        put.emit_all([.GlobalGet(used), .LocalSet(slot)])
+        put.one_more(used)
+    })
+    put.emit_all([.GlobalGet(items), .LocalGet(slot), .LocalGet(0), set, .LocalGet(slot)])
+    put.define(table.put)?
+
+    // A slot is always one that was handed out, and not free while a handle has it.
+    let lend = c.plain_gen("table.{n}.get", [.I32])
+    lend.emit_all([.GlobalGet(items), .LocalGet(0), get])
+    lend.define(table.get)?
+
+    let take = c.plain_gen("table.{n}.take", [.I32])
+    let taken = take.local(value)
+    take.emit_all([.GlobalGet(items), .LocalGet(0), get, .LocalTee(taken), REF_IS_NULL])
+    take.when(fn() { take.emit_all([.Null(made), RETURN]) })
+    take.emit_all([.GlobalGet(items), .LocalGet(0), .Null(made), set])
+    take.grow(items: free, used: free_used, array: ints)
+    take.emit_all([.GlobalGet(free), .GlobalGet(free_used), .LocalGet(0), EXTEND_U, .Array { code: 0x0e, ty: ints }])
+    take.one_more(free_used)
+    take.emit(.LocalGet(taken))
+    take.define(table.take)?
+    Ok(table)
+}
+
+/// The destructor of the file's resource with this number: the last handle to one is gone, so
+/// it drops, unless the file took it back already. A failure prints and traps.
+pub fn Compiler.destructor(self, glue: Glue, n: Int) -> Result<Int, Str> {
+    let abis = glue.abis
+    let gen = self.plain_gen("drop.{n}", [.I32])
+    let (ty, made, _) = gen.resource(abis, n)?
+    let table = gen.table(abis, n)?
+    let index = self.m.add_func(self.m.plain_func_type(params: [.I32], results: []))
+    let value = gen.local(.Ref(made))
+    gen.emit_all([.LocalGet(0), .Call(table.take), .LocalSet(value)])
+    if self.checker.is_affine(ty) {
+        let drops = self.drop(ty)?
+        gen.reported("{abis.defs[n].name()}.drop: error: ", fn() {
+            gen.emit_all([.LocalGet(value), .Call(drops)])
+            gen.settle_retired()
+            Ok(nil)
+        })?
+    }
+    gen.tell(glue)
+    gen.define(index)?
+    Ok(index)
+}
+
+/// Code that cannot wait ran: calls of async exports that look for something look again.
+pub fn Gen.tell(self, glue: Glue) {
+    if glue.has_waits {
+        self.emit(.I32(0))
+        self.run("tell")
+    }
+}
+
+// Failures.
+
+/// Run `code`. If it fails, print that after `prefix`, on the console, and trap: a Squire
+/// error is a bug, and the kernel starts the component again if its graph says so.
+pub fn Gen.reported(self, prefix: Str, code: sync fn() -> Result<Nil, Str>) -> Result<Nil, Str> {
+    self.caught(code, fn() { self.report(prefix) })
+}
+
+/// Run `code`, and `failed` with the message on the stack if it fails.
+pub fn Gen.caught(self, code: sync fn() -> Result<Nil, Str>, failed: sync fn()) -> Result<Nil, Str> {
+    let ok = self.open(.Block(None))
+    let _ = self.open(.Block(Some(.Ref(self.c.m.rt_type("bytes")))))
+    let _ = self.open(.Try { tag: self.c.m.rt_tag("fail"), label: 0 })
+    code()?
+    self.close()
+    self.br(ok)
+    self.close()
+    failed()
+    self.close()
+    Ok(nil)
+}
+
+/// With a message on the stack, print `prefix` and it, and trap.
+pub fn Gen.report(self, prefix: Str) {
+    self.after_text(prefix)
+    self.run("print")
+    self.emit(UNREACHABLE)
+}
+
+/// Put `prefix` before the message on the stack.
+pub fn Gen.after_text(self, prefix: Str) {
+    let message = self.stash(.Ref(self.c.m.rt_type("bytes")))
+    self.text(prefix)
+    self.emit(.LocalGet(message))
+    self.run("concat")
+}
+
+/// If the file has resources, drop what its globals held before they were given new values,
+/// throwing the first failure. A world's file never ends, so what its globals hold now never
+/// drops.
+pub fn Gen.settle_retired(self) {
+    let c = self.c
+    if !c.defs.has_resources {
+        return nil
+    }
+    let settle = c.settle(.Retired)
+    self.emit(.Call(c.small_helper("settle globals", [], None, fn(gen) {
+        let first = gen.local(.Ref(c.m.rt_type("bytes")))
+        gen.emit_all([.Call(settle), .LocalSet(first)])
+        gen.throw_first(first)
+    })))
+}

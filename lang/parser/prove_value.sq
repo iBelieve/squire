@@ -1,0 +1,181 @@
+// What the prover (prove.sq) knows of a value the program could have, at one place.
+use @/known/{Held, Known}
+use @/prove_fact/Fact
+use @/prove_number/{Number, number, number_of}
+use @/prove_sum/{NO_SUM, Sum}
+use @/types/{Ty, Width}
+
+/// The cases of an Option, as the prelude has them.
+pub let NONE = 0
+pub let SOME = 1
+
+/// The most bytes or items one thing can have: a WebAssembly array has fewer than 2^32.
+pub let LONGEST = 0xffff_ffff
+
+/// A value, as far as it is known.
+pub enum Val {
+    /// Of an integer, a Char or a byte.
+    Int(Sum),
+    /// Of a Bool: true if this is.
+    Bool(Fact),
+    /// One of an enum's: which case (by its place), and what each case it can be holds, in the
+    /// order of the cases. One that is not here holds the unknown.
+    Case { which: Sum, held: List<(Int, List<Val>)>, ty: Ty },
+    /// A record: its fields, in the order of their names.
+    Record { fields: List<(Str, Val)>, ty: Ty },
+    Tuple(List<Val>),
+    Range { start: Sum, end: Sum },
+    /// Anything else: only which one it is.
+    Thing { n: Int, ty: Ty },
+    Nil,
+}
+
+/// Something about a thing that never changes.
+pub enum Part {
+    Field(Str),
+    /// Which case it is, and what it holds if it is this one: the case, and the place in it.
+    Case,
+    Holds { which: Int, at: Int },
+    Item(Int),
+    /// The item at a place in a list.
+    At(Sum),
+    /// How many items a list, Bytes, a Map or a Set has.
+    Len,
+    ByteLen,
+    CharLen,
+    /// Itself, as a number.
+    Number,
+    /// The Range that all the Ints an Iter gives are in.
+    Within,
+}
+
+pub class Thing {
+    ty: Ty,
+    /// What is known of it.
+    var parts: List<(Part, Val)>,
+}
+
+pub fn Thing.get(self, part: Part) -> Option<Val> {
+    for (known, val) in self.parts {
+        if known == part {
+            return Some(val)
+        }
+    }
+    None
+}
+
+pub fn Thing.set(self, part: Part, val: Val) {
+    match self.parts.iter().position(fn(one) { one.0 == part }) {
+        Some(i) => { self.parts[i] = (part, val) }
+        None => self.parts.push((part, val)),
+    }
+}
+
+/// Where code changes a list.
+pub enum Place {
+    /// A variable, and whether the function made its list (`Program.is_fresh`).
+    Var { name: Str, is_fresh: Bool },
+    /// The field of an object.
+    Field { object: Val, name: Str },
+    /// The field of a record, or part of a tuple, that is in a place.
+    Part { of: Place, whole: Val },
+    /// An item of a list that is.
+    Item { of: Place, items: Val },
+    /// None that anything else sees.
+    Nowhere,
+}
+
+/// The place that it is all in.
+pub fn Place.root(self) -> Place { match self { .Part { of, .. } => of.root(), .Item { of, .. } => of.root(), _ => self } }
+
+/// A fact that is true if the unknown `x`, which is 0 or 1, is 1.
+pub fn is_one(x: Int) -> Fact { .NotNegative(Sum { terms: [x, 1], constant: number(-1) }) }
+
+/// `sum < n`.
+pub fn is_below(sum: Sum, n: Int) -> Option<Fact> { (NO_SUM.and(n)?).more_than(sum) }
+
+/// Its unknown, if it is no more than one.
+pub fn Sum.only(self) -> Option<Int> { if self.terms.len() == 2 && self.terms[1] == 1 { Some(self.terms[0]) } else { None } }
+
+pub fn Width.least(self) -> Number {
+    let n = self.min()
+    number_of(n.size, is_negative: n.negative)
+}
+
+pub fn Width.most(self) -> Number { number_of(self.max().size, is_negative: false) }
+
+/// The type of `val`, as far as it matters to tell values of it apart.
+pub fn Val.type_of(self) -> Ty { self.real(if (self is .Bool(_)) { .Bool } else { .Nil }) }
+
+/// The type that it has with it, if any.
+fn Val.own_type(self) -> Option<Ty> {
+    match self {
+        .Thing { ty, .. } => Some(ty),
+        .Case { ty, .. } => Some(ty),
+        .Record { ty, .. } => Some(ty),
+        _ => None,
+    }
+}
+
+/// Its type, which is a `ty`, but may say more.
+pub fn Val.real(self, ty: Ty) -> Ty { self.own_type().unwrap_or(ty) }
+
+/// What an enum's `held` has for the case `i`.
+pub fn held_by(held: List<(Int, List<Val>)>, i: Int) -> Option<List<Val>> { paired(held, i) }
+
+pub fn field_in(fields: List<(Str, Val)>, name: Str) -> Option<Val> { paired(fields, name) }
+
+fn paired<K: Eq, V>(pairs: List<(K, V)>, key: K) -> Option<V> {
+    for (known, value) in pairs {
+        if known == key {
+            return Some(value)
+        }
+    }
+    None
+}
+
+/// `fields` with `val` for the one called `name`.
+pub fn with_field(fields: List<(Str, Val)>, name: Str, val: Val) -> List<(Str, Val)> {
+    var all = list(fields)
+    for (i, (known, _)) in fields.iter().enumerate() {
+        if known == name {
+            all[i] = (name, val)
+            return all
+        }
+        if name < known {
+            all.insert(i, (name, val))
+            return all
+        }
+    }
+    all.push((name, val))
+    all
+}
+
+/// The type of the items of a `ty`, a list or Bytes or a range.
+pub fn item_of(ty: Ty) -> Ty { match ty { .List(item) => item, .Bytes => .Integer(.U8), _ => .Integer(.S64) } }
+
+/// Whether `==` and `hash` of keys of the type `ty` are not the program's.
+pub fn is_plain(ty: Ty) -> Bool { ty is .Integer(_) | .Char | .Str | .Bool }
+
+/// The cases of the enum `name`: none, if it is none.
+pub fn Known.cases_of(self, name: Str) -> List<(Str, Held)> {
+    match self.types.get(name) { Some(info) => match info.body { .Enum(cases) => cases, _ => [] }, None => [] }
+}
+
+/// The types that the case `i` of the enum `ty` holds.
+pub fn Known.held_types(self, ty: Ty, i: Int) -> List<Ty> {
+    let .Named { name, args } = ty else { return [] }
+    match self.cases_of(name).get(i) {
+        Some((_, held)) => held.types().iter().map(fn(one) { one.with_params(args) }).to_list(),
+        None => [],
+    }
+}
+
+/// The type of the field `name` of a `ty`, a record or an object.
+pub fn Known.type_of_field(self, ty: Ty, name: Str) -> Option<Ty> {
+    let .Named { name: of, args } = ty else { return None }
+    match self.types.get(of)?.body {
+        .Record(fields) => Some(fields.iter().find(fn(field) { field.0 == name })?.1.with_params(args)),
+        _ => None,
+    }
+}

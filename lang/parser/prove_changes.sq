@@ -1,0 +1,231 @@
+// What some code can change, and what it can look at: what the prover (prove.sq) knew of
+// those is gone after it.
+//
+// purity.sq asks a finer question, of a few functions at a time. Here one set for each
+// function does, by the names of fields and the types of lists: a call that sets a
+// `Reader`'s `at` may have set any Reader's. prove_program.sq works these out.
+use @/own/collection
+use @/types/Ty
+
+/// The lists, Bytes, Maps and Sets that some code changes where they are, by their types:
+/// whoever was lent one sees it.
+pub class Lists {
+    /// Those that may be longer or shorter after it.
+    var sized: Set<Ty>,
+    /// Those with other items in them.
+    var written: Set<Ty>,
+}
+
+/// What of a value may be something else, as its list was changed.
+pub enum Touched {
+    No,
+    /// What is in it, but not how much.
+    Items,
+    All,
+}
+
+pub fn Lists.new() -> Lists { Lists { sized: Set(), written: Set() } }
+
+/// Those of the type `ty`, if it is one of these, change: also in length, if `is_sized`.
+pub fn Lists.note(self, ty: Ty, is_sized: Bool) {
+    // A secret of Bytes is the same Bytes.
+    let open = ty.open()
+    if is_counted(open) || (open is .Param(_) | .Var(_)) {
+        if is_sized { self.sized.insert(open) } else { self.written.insert(open) }
+    }
+}
+
+/// Any list may change.
+pub fn Lists.note_all(self) { self.sized.insert(.Param(0)) }
+
+fn Lists.size(self) -> Int { self.sized.len() + self.written.len() }
+
+/// Add what `other` has.
+fn Lists.add(self, other: Lists) {
+    for one in other.sized.iter() {
+        self.sized.insert(one)
+    }
+    for one in other.written.iter() {
+        self.written.insert(one)
+    }
+}
+
+pub fn Lists.none(self) -> Bool { self.sized.len() == 0 && self.written.len() == 0 }
+
+/// What of a `ty` that was lent these change. A list that is in a record or an enum's case does
+/// not change there.
+pub fn Lists.touch(self, ty: Ty) -> Touched {
+    if self.none() {
+        return .No
+    }
+    if self.sized.iter().any(fn(one) { may_be(one, ty) }) {
+        return .All
+    }
+    let is_within = fn(part: Ty) { self.touch(part) != .No }
+    let is_inside = match ty.open() {
+        // Which type it is, nothing here says.
+        .Nil => return .All,
+        .List(item) => is_within(item),
+        .Named { args, .. } if is_counted(ty) => args.iter().any(is_within),
+        .Tuple(parts) if parts.iter().any(is_within) => return .All,
+        _ => false,
+    }
+    if is_inside || self.written.iter().any(fn(one) { may_be(one, ty) }) { .Items } else { .No }
+}
+
+/// Whether a `ty` holds a list that can change where it is.
+pub fn lends(ty: Ty) -> Bool {
+    match ty {
+        .Nil | .Param(_) | .Var(_) => true,
+        .Tuple(parts) => parts.iter().any(lends),
+        _ => is_counted(ty),
+    }
+}
+
+/// Whether the types may be the same, for some type parameters.
+fn may_be(a: Ty, b: Ty) -> Bool symmetric(a, b) {
+    let all = fn(some: List<Ty>, others: List<Ty>) {
+        some.len() == others.len() && some.iter().zip(others).all(fn(two) { may_be(two.0, two.1) })
+    }
+    match (a.open(), b.open()) {
+        (.Param(_) | .Var(_), _) | (_, .Param(_) | .Var(_)) => true,
+        (.List(item), .List(other)) => may_be(item, other),
+        (.Tuple(parts), .Tuple(others)) => all(parts, others),
+        (.Named { name, args }, .Named { name: other, args: others }) => name == other && all(args, others),
+        (.Fn { .. }, .Fn { .. }) | (.Iter { .. }, .Iter { .. }) => true,
+        (one, other) => one == other,
+    }
+}
+
+/// Whether it is a list, or Bytes.
+pub fn is_list(ty: Ty) -> Bool { ty.open() is .List(_) | .Bytes }
+
+/// Whether it is one of the values that have a length: a list, Bytes, a Map or a Set.
+pub fn is_counted(ty: Ty) -> Bool { collection(ty.open()) is Some(_) }
+
+/// Whether the type holds a type parameter, or an unknown.
+pub fn is_generic(ty: Ty) -> Bool { ty.any(fn(part) { part is .Param(_) | .Var(_) }) }
+
+/// What some code can change, and what it can look at.
+pub class Changes {
+    /// Anything: it waits, and other code runs meanwhile.
+    var all: Bool,
+    /// Fields, each by its class and name.
+    var fields: Set<(Str, Str)>,
+    /// Global variables.
+    var globals: Set<Str>,
+    /// The lists that others may have too.
+    var lists: Lists,
+    /// Whether what it gives may come from outside the program, so that it is not the same
+    /// each time.
+    var outside: Bool,
+    /// Whether it reads something that may change of what is global: a variable, or an object.
+    var reads: Bool,
+    /// Whether it reads something of any object that may change.
+    var looks: Bool,
+    /// Whether it has a contract to prove, or needs one to be true.
+    var proves: Bool,
+    /// The classes with `invariant`s whose objects it uses.
+    var uses: Set<Str>,
+    /// Whether a resource may end in it, whose `drop` changes what it can. A value of a type
+    /// parameter does not count: the code that knows it is one has it too.
+    var ends: Bool,
+}
+
+pub fn Changes.new() -> Changes {
+    Changes { all: false, fields: Set(), globals: Set(), lists: Lists.new(), outside: false, reads: false, looks: false, proves: false, uses: Set(), ends: false }
+}
+
+/// What code that is not known can change.
+pub fn anything() -> Changes {
+    let changes = Changes.new()
+    changes.all = true
+    changes
+}
+
+/// How much it says.
+fn Changes.size(self) -> Int {
+    let flags = [self.all, self.outside, self.ends, self.reads, self.looks, self.proves].iter().filter(fn(one) { one }).count()
+    flags + self.fields.len() + self.globals.len() + self.uses.len() + self.lists.size()
+}
+
+/// Add what `other` can, and tell whether that is more.
+pub fn Changes.add(self, other: Changes) -> Bool {
+    if self === other {
+        return false
+    }
+    let before = self.size()
+    self.all = self.all || other.all
+    self.outside = self.outside || other.outside
+    self.ends = self.ends || other.ends
+    self.reads = self.reads || other.reads
+    self.looks = self.looks || other.looks
+    self.proves = self.proves || other.proves
+    for one in other.fields.iter() {
+        self.fields.insert(one)
+    }
+    for one in other.globals.iter() {
+        self.globals.insert(one)
+    }
+    for one in other.uses.iter() {
+        self.uses.insert(one)
+    }
+    self.lists.add(other.lists)
+    self.size() > before
+}
+
+/// Whether it changes nothing.
+pub fn Changes.none(self) -> Bool { !self.all && self.fields.len() == 0 && self.globals.len() == 0 && self.lists.none() }
+
+/// Whether it may set the field `field` of an object of the class `of`.
+pub fn Changes.sets(self, of: Str, field: Str) -> Bool { self.all || self.fields.contains((of, field)) }
+
+/// What some code does itself, and what it calls.
+pub class Doing {
+    own_changes: Changes,
+    /// The functions it calls, by global name.
+    var calls: Set<Str>,
+    /// Whether it calls a function that is a value, or runs the code of an Iter: which one,
+    /// nothing here says.
+    var values: Bool,
+    /// Whether it calls what it was passed. What that changes is counted where it is passed
+    /// (`Program.passes`).
+    var passed: Bool,
+    /// The variables it assigns, or whose list it changes: a function's own, or a global.
+    var assigned: Set<Str>,
+    /// The lists it changes that it made itself (`Program.is_fresh`).
+    lists: Lists,
+    /// The `drop`s of the resources it has: whoever has one of them, some code that ran made
+    /// it.
+    var drops: Set<Str>,
+    /// The functions that check the rules of what it makes or changes.
+    var keepers: Set<Str>,
+}
+
+pub fn Doing.new() -> Doing {
+    Doing { own_changes: Changes.new(), calls: Set(), values: false, passed: false, assigned: Set(), lists: Lists.new(), drops: Set(), keepers: Set() }
+}
+
+/// Add what `other` does, but for what it assigns.
+pub fn Doing.add(self, other: Doing) {
+    let _ = self.own_changes.add(other.own_changes)
+    self.values = self.values || other.values
+    self.passed = self.passed || other.passed
+    for name in other.calls.iter() {
+        self.calls.insert(name)
+    }
+    for name in other.drops.iter() {
+        self.drops.insert(name)
+    }
+    for name in other.keepers.iter() {
+        self.keepers.insert(name)
+    }
+}
+
+/// All that it can run: what it calls, and what runs as a value ends, or is made.
+pub fn Doing.runs(self) -> List<Str> {
+    var all = self.calls.iter().to_list()
+    all.push_all(self.drops.iter().to_list())
+    all.push_all(self.keepers.iter().to_list())
+    all
+}

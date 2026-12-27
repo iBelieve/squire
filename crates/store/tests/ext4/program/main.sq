@@ -6,9 +6,9 @@
 //     program change CHANGE...   makes changes (changes.sq), such as
 //                                "write|/a.txt|0|100|7"
 use squire:block/BlockDevice
-use @/changes/change
+use @/changes/{Ahead, change}
 use @/data/{SUM, sum}
-use ext4/{Disk, Inode, Kind, MAX_READ, Volume}
+use ext4/{Disk, Inode, MAX_READ, Volume}
 
 record Device {}
 
@@ -31,13 +31,14 @@ impl Disk for Device {
 }
 
 // Folders deeper than this are a damaged disk's circles.
-let MAX_DEPTH = 8
+const MAX_DEPTH = 8
 
 fn run(args: List<Str>) -> Result<Nil, Str> {
     if args.get(1) == Some("change") {
         let changed = Volume.open_to_write(Device {})?
+        let ahead = Ahead { contents: None }
         for line in args.iter().skip(2) {
-            change(changed, line)?
+            change(changed, ahead, line)?
         }
         return Ok(nil)
     }
@@ -68,7 +69,7 @@ fn walk(volume: Volume<Device>, folder: Inode, path: Str, most: Int, depth: Int)
             Ok(inode) => {
                 if inode.kind != entry.kind {
                     print("{name} error: its folder says it is a {entry.kind}")
-                } else if inode.kind == Folder && depth < MAX_DEPTH {
+                } else if inode.kind == .Folder && depth < MAX_DEPTH {
                     match walk(volume, inode, name, most, depth: depth + 1) {
                         Ok(_) => {}
                         Err(e) => print("{name} error: {e}"),
@@ -85,8 +86,8 @@ fn show(volume: Volume<Device>, number: Int, name: Str, most: Int) -> Result<Ino
     let inode = volume.inode(number)?
     let attributes = volume.attributes(inode)?.iter().map(fn(a) { " {a.name}={a.value.hex()}" }).to_list().sort().join("")
     let about = match inode.kind {
-        File => "{inode.size} {sum_of(volume, inode, most)?}",
-        Link => "-> {volume.link_target(inode)?}",
+        .File => "{inode.size} {sum_of(volume, inode, most)?}",
+        .Link => "-> {volume.link_target(inode)?}",
         _ => "",
     }
     let who = "{inode.owner}:{inode.group}"

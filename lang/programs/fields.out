@@ -111,3 +111,7 @@ a Map { (1, -1, true): "a", (1, -1, false): "b" }
 ---
 None Some(None) Some(Some(Red)) Some(Some(Green)) true false
 Ok(true) Err('n') true Some(false) Some(nil) Some('é')
+a: 3
+b: 4
+a: 7
+b: 10

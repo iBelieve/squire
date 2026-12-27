@@ -1,0 +1,157 @@
+// What a function says is true when it is called, and when it returns.
+fn half(n: Int) -> Int
+    requires n % 2 == 0
+    ensures result * 2 == n
+{
+    n / 2
+}
+print(half(8), half(-6), half(0))
+
+// `old` is a value from before the call, and a return is checked too.
+class Account { var balance: Int, var log: List<Str> }
+fn Account.take(self, n: Int) -> Result<Int, Str>
+    requires n > 0
+    ensures match result { Ok(left) => left == old(self.balance) - n, Err(_) => self.balance == old(self.balance) }
+    ensures self.log.len() == old(self.log.len()) + 1
+{
+    self.log.push("take {n}")
+    if n > self.balance {
+        return Err("only {self.balance}")
+    }
+    let _ = check(n)?
+    self.balance -= n
+    Ok(self.balance)
+}
+fn check(n: Int) -> Result<Int, Str> { if n == 13 { Err("unlucky") } else { Ok(n) } }
+let account = Account { balance: 20, log: [] }
+print(account.take(5), account.take(50), account.take(13), account.take(15))
+print(account.log)
+
+// A list, nothing, a generic function, and one that calls itself.
+fn sorted<T: Ord>(xs: List<T>) -> List<T>
+    ensures result.len() == xs.len()
+    ensures (0..result.len()).iter().all(fn(i) { i == 0 || result[i - 1] <= result[i] })
+{
+    var out: List<T> = []
+    for x in xs {
+        var at = 0
+        while at < out.len() && out[at] <= x { at += 1 }
+        var next = out[0..at]
+        next.push(x)
+        for y in out[at..out.len()] { next.push(y) }
+        out = next
+    }
+    out
+}
+var words = sorted(["ccc", "a", "bb", ""])
+words.push("last")
+print(words)
+fn count_down(n: Int) ensures n >= 0 {
+    if n == 0 { return }
+    count_down(n - 1)
+}
+count_down(3)
+fn power(base: Int, to: Int) -> Int requires to >= 0 ensures to > 0 || result == 1 {
+    if to == 0 { 1 } else { base * power(base: base, to: to - 1) }
+}
+print(power(base: 3, to: 4))
+
+// In a function's own functions, and in an impl.
+fn outer(n: Int) -> Int {
+    let add = 10
+    fn inner(m: Int) -> Int requires m > 0 ensures result == old(m + add) { m + add }
+    inner(n)
+}
+print(outer(1))
+trait Area { fn area(self) -> Int, fn twice(self) -> Int ensures result % 2 == 0 { self.area() * 2 } }
+record Box { side: Int }
+impl Area for Box { fn area(self) -> Int ensures result >= 0 { self.side * self.side } }
+print(Box { side: 3 }.area(), Box { side: 3 }.twice())
+
+// Of what fits a pattern, and of parts of it.
+fn halves(n: Int) -> Result<(Int, Int), Str>
+    ensures Ok((a, b)) =>
+        a + b == n && b - a <= 1
+    ensures Err(why) => why.contains("{n}")
+{
+    if n < 0 { Err("not {n}") } else { Ok((n / 2, n - n / 2)) }
+}
+print(halves(7), halves(-1))
+fn sides(n: Int) -> (Int, Int) ensures (low, high) => low < high { (n - 1, n + 1) }
+print(sides(4))
+
+// It is a name anywhere else.
+fn old(requires: Int, ensures: Str) -> Str { "{requires}{ensures}" }
+print(old(1, "a"))
+// Words of a contract, over lines.
+fn within(n: Int, low: Int, high: Int) -> Bool
+    requires low <= high &&
+        // The most there is.
+        high < 100   // Why?
+{
+    low <= n && n <= high
+}
+print(within(n: 5, low: 0, high: 10))
+---
+// Resources: lent ones, one taken, and one given back.
+resource File { name: Str, var size: Int }
+fn File.drop(self) { print("close {self.name}") }
+fn File.write(self, n: Int) requires n >= 0 ensures self.size == old(self.size) + n { self.size += n }
+fn grown(own file: File, by: Int) -> File ensures result.size >= by { file.write(by); file }
+fn use_it() ensures true {
+    let file = grown(File { name: "a", size: 1 }, 4)
+    print(file.size)
+    let other = File { name: "b", size: 0 }
+    if other.size == 0 { return }
+    print("no")
+}
+use_it()
+---
+// Waiting in the code between them.
+fn slow(n: Int) -> Int requires n > 0 ensures result == old(n) * 3 {
+    var sum = 0
+    for _i in 0..3 {
+        await yield_now()
+        if n == 100 { return 300 }
+        sum += n
+    }
+    await yield_now()
+    sum
+}
+print(await at_once([fn() { await slow(2) }, fn() { await slow(100) }, fn() { await slow(5) }]))
+---
+fn first(xs: List<Int>) -> Int requires xs.len() > 0 { xs[0] }
+print(first([4]))
+print(first([]))
+---
+fn find(word: Str, words: List<Str>, limit: Int) -> Int
+    requires words.contains(word) && limit > 0
+{
+    limit
+}
+print(find("a\"é", ["b", "c"], 3))
+---
+fn named(id: Option<Int>, name: Str) -> Str requires id is Some(1..9) && !(name is "") { name }
+print(named(Some(3), "a"))
+print(named(Some(3), ""))
+---
+fn worse(n: Int) -> Int ensures result > n && !(result == 7) { if n == 6 { return 7 }; n }
+print(worse(6))
+---
+fn at(x: Int, xs: List<Int>) -> Option<Int> ensures Some(i) => i < xs.len() && xs[i] == x { Some(x) }
+print(at(9, [1, 2]))
+---
+class Counter { var n: Int }
+fn Counter.bump(self) ensures self.n == old(self.n) + 1 { self.n += 2 }
+Counter { n: 5 }.bump()
+---
+fn never() requires 1 > 2 {}
+never()
+---
+fn long(text: Str) requires text == "" { print(text) }
+var text = "x"
+for _i in 0..8 { text = "{text}é{text}" }
+long(text)
+---
+fn far(xs: List<Int>, i: Int) -> Int requires xs[i] > 0 { xs[i] }
+print(far([1], 3))

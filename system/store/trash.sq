@@ -1,0 +1,197 @@
+// The trash: deleted files. They stay for 30 days, so that they can be brought
+// back: each moves to one folder, where its name says when it was deleted, and
+// a number which was deleted after which. An attribute says where it was.
+use @/history/MOST_DROPPED
+use @/lists/erase
+use @/place/Place
+use @/store/{Store, TRASH}
+use ext4/{Disk, Entry, Inode}
+
+/// How long they stay, in seconds.
+const STAYS = 30 * 24 * 60 * 60
+
+/// How long after a clean-up the next one is, in seconds.
+const CLEAN_EVERY = 60 * 60
+
+/// The most files one clean-up erases or renames: it holds up whoever saves
+/// or deletes a file. The next one, which comes at once then, does more.
+const AT_ONCE = 20
+
+/// The extended attribute with the path a deleted file had on the disk.
+const WAS_AT = "user.squire.was-at"
+
+/// Move `file`, which is at `place`, to the trash: a change.
+pub fn set_aside<D: Disk>(store: Store<D>, place: Place, file: Inode) -> Result<Nil, Str> {
+    store.volume.set_attribute(file, WAS_AT, bytes(place.path()))?
+    let number = next_number(store)?
+    store.volume.rename(store.inode(place.folder)?, place.entry, store.inode(TRASH)?, name_for(time: store.now(), number))
+}
+
+/// A number higher than that of any file in the trash.
+fn next_number<D: Disk>(store: Store<D>) -> Result<Int, Str> {
+    var highest = store.deletions.unwrap_or(0)
+    if store.deletions is None {
+        for entry in store.volume.list(store.inode(TRASH)?)? {
+            highest = max(highest, number_of(entry.name))
+        }
+    }
+    store.deletions = Some(highest + 1)
+    Ok(highest + 1)
+}
+
+/// The name of a file deleted at `time`. Of two files, the one deleted last
+/// has the higher `number`, whatever the clock said.
+fn name_for(time: Int, number: Int) -> Str {
+    "{time}-{number}"
+}
+
+/// The time and the number in the name `name`, if it has them.
+fn parted(name: Str) -> Option<(Int, Int)> {
+    let (time, number) = name.split_once("-")?
+    Some((time.parse_int().ok()?, number.parse_int().ok()?))
+}
+
+/// When the file that has the name `name` now was deleted.
+fn deleted_at(name: Str) -> Option<Int> { parted(name).map(fn(parts) { parts.0 }) }
+
+fn number_of(name: Str) -> Int { parted(name).map(fn(parts) { parts.1 }).unwrap_or(0) }
+
+/// What to do with a file deleted at `time`.
+enum Fate {
+    Stays,
+    Goes,
+    /// The clock was wrong, or there was none: its days start now.
+    StartsNow,
+}
+
+fn fate(time: Int, now: Int) -> Fate {
+    if time == 0 || time > now {
+        .StartsNow
+    } else if now - time > STAYS {
+        .Goes
+    } else {
+        .Stays
+    }
+}
+
+/// A deleted file.
+pub record Gone {
+    /// What it is named in the trash.
+    name: Str,
+    /// The path it had on the disk.
+    path: Str,
+    /// When it was deleted, in seconds since 1970, or 0.
+    time: Int,
+    file: Inode,
+}
+
+/// The deleted files, the last one first. A damaged one does not hide the
+/// others.
+fn deleted<D: Disk>(store: Store<D>) -> Result<List<Gone>, Str> {
+    var all = []
+    for entry in store.volume.list(store.inode(TRASH)?)?.sort_by(fn(entry) { -number_of(entry.name) }) {
+        match gone(store, entry) {
+            Ok(Some(file)) => all.push(file),
+            Ok(None) => {}
+            Err(why) => print("cannot read {entry.name} in the trash: {why}"),
+        }
+    }
+    Ok(all)
+}
+
+/// The deleted file `entry`. None if its name or the disk does not say when
+/// and where it was deleted.
+fn gone<D: Disk>(store: Store<D>, entry: Entry) -> Result<Option<Gone>, Str> {
+    let Some(time) = deleted_at(entry.name) else { return Ok(None) }
+    let file = store.volume.inode(entry.inode)?
+    Ok(was_at(store, file)?.map(fn(path) { Gone { name: entry.name, path, time, file } }))
+}
+
+/// The files deleted from inside the folder `place`, the last one first,
+/// with their paths from there.
+pub fn deleted_from<D: Disk>(store: Store<D>, place: Place) -> Result<List<Gone>, Str> {
+    let inside = "{place.path()}/"
+    var all = []
+    for gone in deleted(store)? {
+        if let Some(path) = gone.path.strip_prefix(inside) {
+            all.push(Gone { path, ..gone })
+        }
+    }
+    Ok(all)
+}
+
+/// The path `file` had. None if the disk does not say.
+fn was_at<D: Disk>(store: Store<D>, file: Inode) -> Result<Option<Str>, Str> {
+    Ok(store.attribute(file, WAS_AT)?.and_then(fn(value) { value.utf8() }))
+}
+
+/// Bring back the file that was deleted from `place` last.
+pub fn restore<D: Disk>(store: Store<D>, place: Place) -> Result<Nil, Str> {
+    if store.find(place.path())? is Some(_) {
+        return Err("there is something named '{place.name}' already: move it away first")
+    }
+    let path = place.path()
+    let Some(gone) = deleted(store)?.iter().find(fn(gone) { gone.path == path }) else {
+        return Err("no file was deleted there in the last 30 days")
+    }
+    store.change(fn() {
+        store.make_folders(place.folder)?
+        store.volume.remove_attribute(gone.file, WAS_AT)?
+        store.volume.rename(store.inode(TRASH)?, gone.name, store.inode(place.folder)?, place.entry)
+    })
+}
+
+/// Erase the files that were deleted too long ago, now and then. This comes
+/// before what was asked of the store, which may need the space. An error does
+/// not make that fail.
+pub fn clean_up<D: Disk>(store: Store<D>) -> Nil {
+    let now = store.now()
+    let since = now - store.cleaned
+    if now == 0 || (since >= 0 && since < CLEAN_EVERY) {
+        return nil
+    }
+    match erase_old(store, now) {
+        Ok(true) => { store.cleaned = now }
+        Ok(false) => {}
+        Err(why) => {
+            store.cleaned = now
+            print("cannot erase old files in the trash: {why}")
+        }
+    }
+}
+
+/// Gives whether it is done with all of them.
+fn erase_old<D: Disk>(store: Store<D>, now: Int) -> Result<Bool, Str> {
+    var left = AT_ONCE
+    for entry in store.volume.list(store.inode(TRASH)?)? {
+        let Some(time) = deleted_at(entry.name) else { continue }
+        let what = fate(time: time, now: now)
+        if what == .Stays {
+            continue
+        }
+        if left == 0 {
+            return Ok(false)
+        }
+        left -= 1
+        if let Err(why) = settle(store, entry, what, now) {
+            if store.unsure {
+                return Err(why)
+            }
+            // It is damaged. The others can still go.
+            left += 1
+            print("cannot erase {entry.name} in the trash: {why}")
+        }
+    }
+    Ok(true)
+}
+
+/// Do `what`, which is not `.Stays`, with a file in the trash.
+fn settle<D: Disk>(store: Store<D>, entry: Entry, what: Fate, now: Int) -> Result<Nil, Str> {
+    if what == .Goes {
+        return erase(store, folder: TRASH, name: entry.name, at_once: MOST_DROPPED)
+    }
+    store.change(fn() {
+        let folder = store.inode(TRASH)?
+        store.volume.rename(folder, entry.name, folder, name_for(time: now, number: number_of(entry.name)))
+    })
+}

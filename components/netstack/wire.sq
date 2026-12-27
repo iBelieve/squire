@@ -1,0 +1,494 @@
+// What goes over the wire: the headers of Ethernet (as RFC 894 uses it), ARP
+// (RFC 826), IPv4 (RFC 791), ICMP (RFC 792), UDP (RFC 768) and TCP
+// (RFC 9293), and the checksum that all but the first two have (RFC 1071).
+//
+// An IPv4 address is a U32 here, and a hardware address 6 Bytes.
+
+/// What an Ethernet frame holds.
+pub const IS_IP = u16(0x800)
+pub const IS_ARP = u16(0x806)
+
+/// The hardware address of everyone on the network.
+pub const EVERYONE = bytes([u8(255), 255, 255, 255, 255, 255])
+
+pub record Ethernet be {
+    target: Bytes at 0..6,
+    source: Bytes at 6..12,
+    kind: U16 at 12,
+}
+
+/// The most an Ethernet frame holds after its header.
+pub const MTU = 1500
+
+/// A question for the hardware address of an IPv4 address, or its answer.
+pub record Arp be {
+    hardware: U16 at 0 = 1,
+    protocol: U16 at 2 = 0x800,
+    /// 6 bytes for a hardware address, 4 for the other.
+    sizes: U16 at 4 = 0x604,
+    operation: U16 at 6,
+    source_mac: Bytes at 8..14,
+    source: U32 at 14,
+    target_mac: Bytes at 18..24,
+    target: U32 at 24,
+}
+
+pub const ASKS = u16(1)
+pub const ANSWERS = u16(2)
+
+record Ip be {
+    /// The version, 4, and the header's size in words.
+    version: U8 at 0 = 0x45,
+    length: U16 at 2,
+    id: U16 at 4,
+    /// Where in a datagram this is, if that came in fragments.
+    fragment: U16 at 6 = 0,
+    hops: U8 at 8 = 64,
+    protocol: U8 at 9,
+    checksum: U16 at 10 = 0,
+    source: U32 at 12,
+    target: U32 at 16,
+}
+
+const IP = 20
+
+/// The most data in a packet, however many frames that takes, and in one
+/// frame.
+const MAX_DATA = 0xffff - IP
+pub const MAX_WHOLE = MTU - IP
+
+/// What the bits of `fragment` say: not to split the packet, that more of it
+/// comes after this, and where this starts, in 8 bytes.
+const STAYS_WHOLE = u16(0x4000)
+const HAS_MORE = u16(0x2000)
+const STARTS_AT = u16(0x1fff)
+
+pub const ICMP = u8(1)
+pub const TCP = u8(6)
+pub const UDP = u8(17)
+
+record Icmp be { kind: U8 at 0, code: U8 at 1, checksum: U16 at 2 = 0, rest: U32 at 4 }
+
+record Udp be { source: U16 at 0, target: U16 at 2, length: U16 at 4, checksum: U16 at 6 = 0 }
+
+record Tcp be {
+    source: U16 at 0,
+    target: U16 at 2,
+    seq: U32 at 4,
+    ack: U32 at 8,
+    /// The header's size in words, in the upper four bits.
+    size: U8 at 12,
+    flags: U8 at 13,
+    window: U16 at 14,
+    checksum: U16 at 16 = 0,
+}
+
+/// What a TCP segment's flags say.
+pub const FIN = u8(1)
+pub const SYN = u8(2)
+pub const RST = u8(4)
+pub const PSH = u8(8)
+pub const ACK = u8(16)
+
+const TCP_SIZE = 20
+
+/// The headers of a packet with a TCP segment that needs no options, and the
+/// most data in one.
+pub const HEADERS = IP + TCP_SIZE
+pub const MAX_SEGMENT = MTU - HEADERS
+
+/// A packet from or to the network, without its headers.
+pub record Packet {
+    source: U32,
+    target: U32,
+    protocol: U8,
+    data: Bytes,
+    /// Whether routers must drop it rather than split it.
+    stays_whole: Bool = false,
+    /// Which part of a packet it is, if not a whole one.
+    fragment: Option<Fragment> = None,
+}
+
+/// A part of the packet that its sender gave the number `id`: where in that
+/// packet's data it starts, and whether more comes after it.
+pub record Fragment { id: U16, at: Int, has_more: Bool }
+
+/// A UDP datagram, without its header.
+pub record Datagram { source: U16, target: U16, data: Bytes }
+
+/// A TCP segment, without its header.
+pub record Segment {
+    source: U16,
+    target: U16,
+    seq: U32,
+    ack: U32 = 0,
+    flags: U8,
+    window: Int = 0,
+    /// The options that this stack knows: the most data the sender takes in
+    /// a segment, how often its windows were halved to fit in here (RFC 7323),
+    /// whether it reads `sacks`, and which data after a gap it has (RFC 2018):
+    /// from and up to which sequence number.
+    mss: Option<Int> = None,
+    scale: Option<Int> = None,
+    may_sack: Bool = false,
+    sacks: List<(U32, U32)> = [],
+    data: Bytes,
+}
+
+pub fn Segment.has(self, flag: U8) -> Bool {
+    self.flags & flag != 0
+}
+
+/// How many sequence numbers it takes: one for each byte, for SYN and for FIN.
+pub fn Segment.len(self) -> Int {
+    self.data.len() + int((self.flags >> 1) & 1) + int(self.flags & FIN)
+}
+
+/// `address` as people write it.
+pub fn dotted(address: U32) -> Str {
+    "{address >> 24}.{(address >> 16) & 255}.{(address >> 8) & 255}.{address & 255}"
+}
+
+/// The sum that the checksum of `raw` is made of, on top of `sum`. The size
+/// of `raw` must be even unless nothing comes after it.
+fn add_up(sum: Int, raw: Bytes) -> Int {
+    var total = sum
+    let size = raw.len()
+    // Two words at a time: 2^16 and 1 are the same to a checksum, which is
+    // a remainder after dividing by 2^16 - 1.
+    for i in 0..size / 4 {
+        total += int(raw.u32_be(i * 4))
+    }
+    for at in size / 4 * 4..size {
+        total += if at % 2 == 0 { int(raw[at]) << 8 } else { int(raw[at]) }
+    }
+    total
+}
+
+/// The checksum that `sum` gives. That of data with its own checksum is 0.
+fn checksum(sum: Int) -> U16
+    requires sum >= 0
+
+{
+    var left = sum
+    while left > 0xffff {
+        left = (left & 0xffff) + (left >> 16)
+    }
+    u16(0xffff - left)
+}
+
+/// What the checksums of UDP and TCP go on from: that of who sends the
+/// packet to whom.
+fn sum_of_ends(source: U32, target: U32, protocol: U8, size: Int) -> Int {
+    int(source) + int(target) + int(protocol) + size
+}
+
+/// An Ethernet frame around `data`.
+pub fn framed(kind: U16, source: Bytes, target: Bytes, data: Bytes) -> Bytes {
+    var frame = Ethernet { target, source, kind }.to_bytes()
+    frame.push_bytes(data)
+    frame
+}
+
+/// The header of an IPv4 packet, number `id` of its sender, but that of a
+/// fragment has the number of the whole one.
+fn Packet.header(self, id: U16) -> Bytes
+    requires self.data.len() <= MAX_DATA
+
+{
+    let part = self.fragment.unwrap_or(Fragment { id, at: 0, has_more: false })
+    let more = if part.has_more { HAS_MORE } else { u16(0) }
+    let ip = Ip {
+        length: u16(IP + self.data.len()),
+        id: part.id,
+        fragment: u16(part.at / 8) | more | (if self.stays_whole { STAYS_WHOLE } else { 0 }),
+        protocol: self.protocol,
+        source: self.source,
+        target: self.target,
+    }
+    var raw = ip.to_bytes()
+    raw.set_be(10, checksum(add_up(0, raw)))
+    raw
+}
+
+/// An IPv4 packet with a header, number `id` of its sender.
+pub fn Packet.to_bytes(self, id: U16) -> Bytes
+    requires self.data.len() <= MAX_WHOLE
+
+{
+    var raw = self.header(id)
+    raw.push_bytes(self.data)
+    raw
+}
+
+/// The packets to send for this one, number `id` of its sender: its fragments
+/// if it has more than `most` bytes of data.
+pub fn Packet.split(self, id: U16, most: Int) -> List<Packet>
+    requires most >= 8
+
+{
+    let size = self.data.len()
+    if size <= most {
+        return [self]
+    }
+    let step = most / 8 * 8
+    (0..(size + step - 1) / step).iter().map(fn(i) {
+        let at = i * step
+        let end = min(at + step, size)
+        Packet { data: self.data[at..end], fragment: Some(Fragment { id, at, has_more: end < size }), ..self }
+    }).to_list()
+}
+
+/// The packet, or fragment of one, that starts at `at` in `raw`, if all of it
+/// is there and not damaged.
+pub fn Packet.from_bytes(raw: Bytes, at: Int) -> Result<Packet, Str> {
+    let ip = Ip.from_bytes(raw, at)?
+    let size = int(ip.version & 15) * 4
+    let length = int(ip.length)
+    if ip.version >> 4 != 4 || size < IP || length < size || at + length > raw.len() {
+        return Err("not an IPv4 packet")
+    }
+    if checksum(add_up(0, raw[at..at + size])) != 0 {
+        return Err("a damaged header")
+    }
+    let fragment = ip.part(size: length - size)?
+    Ok(Packet {
+        source: ip.source,
+        target: ip.target,
+        protocol: ip.protocol,
+        data: raw[at + size..at + length],
+        stays_whole: ip.fragment & STAYS_WHOLE != 0,
+        fragment,
+    })
+}
+
+/// Which part of a packet comes after this header, with `size` bytes. None if
+/// that is a whole one.
+fn Ip.part(self, size: Int) -> Result<Option<Fragment>, Str> {
+    let at = int(self.fragment & STARTS_AT) * 8
+    let has_more = self.fragment & HAS_MORE != 0
+    if at == 0 && !has_more {
+        return Ok(None)
+    }
+    if size == 0 || at + size > MAX_DATA || (has_more && size % 8 != 0) {
+        return Err("a fragment that makes no sense")
+    }
+    Ok(Some(Fragment { id: self.id, at, has_more }))
+}
+
+/// The packet with this datagram from `source` to `target`.
+pub fn Datagram.packet(self, source: U32, target: U32) -> Packet {
+    let length = Udp.size() + self.data.len()
+    var raw = Udp { source: self.source, target: self.target, length: u16(length) }.to_bytes()
+    raw.push_bytes(self.data)
+    let sum = checksum(add_up(sum_of_ends(source, target, protocol: UDP, size: length), raw))
+    // 0 would say that there is no checksum. To a checksum it equals 0xffff.
+    raw.set_be(6, if sum == 0 { u16(0xffff) } else { sum })
+    Packet { source, target, protocol: UDP, data: raw }
+}
+
+/// The datagram in `packet`.
+pub fn Datagram.from_packet(packet: Packet) -> Result<Datagram, Str> {
+    let raw = packet.data
+    let udp = Udp.from_bytes(raw, 0)?
+    let length = int(udp.length)
+    if length < Udp.size() || length > raw.len() {
+        return Err("a datagram that was cut off")
+    }
+    let sum = sum_of_ends(source: packet.source, target: packet.target, protocol: UDP, size: length)
+    if udp.checksum != 0 && checksum(add_up(sum, raw[0..length])) != 0 {
+        return Err("a damaged datagram")
+    }
+    Ok(Datagram { source: udp.source, target: udp.target, data: raw[Udp.size()..length] })
+}
+
+/// The kinds of TCP options.
+const END = u8(0)
+const NOTHING = u8(1)
+const MSS = u8(2)
+const SCALE = u8(3)
+const MAY_SACK = u8(4)
+const SACK = u8(5)
+
+fn Segment.options(self) -> Bytes {
+    var options = bytes(0)
+    if let Some(mss) = self.mss {
+        options.push_bytes(bytes([MSS, 4, u8(mss >> 8), u8(mss & 255)]))
+    }
+    if let Some(scale) = self.scale {
+        options.push_bytes(bytes([NOTHING, SCALE, 3, u8(scale)]))
+    }
+    if self.may_sack {
+        options.push_bytes(bytes([NOTHING, NOTHING, MAY_SACK, 2]))
+    }
+    if self.sacks.len() > 0 {
+        options.push_bytes(bytes([NOTHING, NOTHING, SACK, u8(2 + 8 * self.sacks.len())]))
+        for (from, to) in self.sacks {
+            var range = bytes(8)
+            range.set_be(0, from)
+            range.set_be(4, to)
+            options.push_bytes(range)
+        }
+    }
+    options
+}
+
+/// The packet with this segment from `source` to `target`.
+pub fn Segment.packet(self, source: U32, target: U32) -> Packet {
+    let options = self.options()
+    var raw = Tcp {
+        source: self.source,
+        target: self.target,
+        seq: self.seq,
+        ack: self.ack,
+        size: u8((TCP_SIZE + options.len()) / 4 << 4),
+        flags: self.flags,
+        window: u16(self.window),
+    }.to_bytes()
+    // Its last field, which says what is urgent, is left out of `Tcp`.
+    raw.push_bytes(bytes(TCP_SIZE - raw.len()))
+    raw.push_bytes(options)
+    raw.push_bytes(self.data)
+    raw.set_be(16, checksum(add_up(sum_of_ends(source, target, protocol: TCP, size: raw.len()), raw)))
+    Packet { source, target, protocol: TCP, data: raw }
+}
+
+/// The segment in `packet`.
+pub fn Segment.from_packet(packet: Packet) -> Result<Segment, Str> {
+    let raw = packet.data
+    let tcp = Tcp.from_bytes(raw, 0)?
+    let size = int(tcp.size >> 4) * 4
+    if size < TCP_SIZE || size > raw.len() {
+        return Err("a segment that was cut off")
+    }
+    let sum = sum_of_ends(source: packet.source, target: packet.target, protocol: TCP, size: raw.len())
+    if checksum(add_up(sum, raw)) != 0 {
+        return Err("a damaged segment")
+    }
+    let options = read_options(raw[TCP_SIZE..size])
+    Ok(Segment {
+        source: tcp.source,
+        target: tcp.target,
+        seq: tcp.seq,
+        ack: tcp.ack,
+        flags: tcp.flags,
+        window: int(tcp.window),
+        mss: options.mss,
+        scale: options.scale,
+        may_sack: options.may_sack,
+        sacks: options.sacks,
+        data: raw[size..raw.len()],
+    })
+}
+
+record Options {
+    mss: Option<Int> = None,
+    scale: Option<Int> = None,
+    may_sack: Bool = false,
+    sacks: List<(U32, U32)> = [],
+}
+
+/// The options in `raw` that this stack uses. What is no option ends them.
+fn read_options(raw: Bytes) -> Options {
+    var mss: Option<Int> = None
+    var scale: Option<Int> = None
+    var may_sack = false
+    var sacks: List<(U32, U32)> = []
+    var at = 0
+    while at < raw.len() && raw[at] != END {
+        if raw[at] == NOTHING {
+            at += 1
+            continue
+        }
+        let size = if at + 1 < raw.len() { int(raw[at + 1]) } else { 0 }
+        if size < 2 || at + size > raw.len() {
+            break
+        }
+        match raw[at] {
+            MSS => if size == 4 { mss = Some(int(raw.u16_be(at + 2))) }
+            SCALE => if size == 3 { scale = Some(int(raw[at + 2])) }
+            MAY_SACK => { may_sack = true }
+            SACK => {
+                sacks = (0..(size - 2) / 8).iter().map(fn(i) {
+                    (raw.u32_be(at + 2 + i * 8), raw.u32_be(at + 6 + i * 8))
+                }).to_list()
+            }
+            _ => {}
+        }
+        at += size
+    }
+    Options { mss, scale, may_sack, sacks }
+}
+
+const ECHO = u8(8)
+const ECHO_ANSWER = u8(0)
+const UNREACHABLE = u8(3)
+const NO_PORT = u8(3)
+const TOO_LARGE = u8(4)
+
+fn icmp(kind: U8, code: U8, rest: U32, data: Bytes) -> Bytes {
+    var raw = Icmp { kind, code, rest }.to_bytes()
+    raw.push_bytes(data)
+    raw.set_be(2, checksum(add_up(0, raw)))
+    raw
+}
+
+/// The answer to `packet` if it is a ping: a packet with the same data.
+pub fn pong(packet: Packet) -> Result<Packet, Str> {
+    let asked = Icmp.from_bytes(packet.data, 0)?
+    if asked.kind != ECHO || checksum(add_up(0, packet.data)) != 0 {
+        return Err("no ping")
+    }
+    let data = icmp(kind: ECHO_ANSWER, code: 0, asked.rest, packet.data[Icmp.size()..packet.data.len()])
+    Ok(Packet { source: packet.target, target: packet.source, protocol: ICMP, data })
+}
+
+/// The answer to `packet`, a datagram to a port that nobody has. It quotes
+/// the start of the packet.
+pub fn no_port(packet: Packet) -> Packet {
+    var quote = packet.header(0)
+    quote.push_bytes(packet.data[0..min(packet.data.len(), 8)])
+    let data = icmp(kind: UNREACHABLE, code: NO_PORT, 0, quote)
+    Packet { source: packet.target, target: packet.source, protocol: ICMP, data }
+}
+
+/// What a router says that dropped a packet with a TCP segment, since that was
+/// too large for the next network and must not be split (RFC 1191).
+pub record TooLarge {
+    /// The two ends and the place of the segment, and the size of its packet.
+    source: U32,
+    target: U32,
+    source_port: U16,
+    target_port: U16,
+    seq: U32,
+    size: Int,
+    /// The largest packet that the network takes, or 0 if the router does not
+    /// say, as very old ones do not.
+    limit: Int,
+}
+
+/// The start of a segment, which is all that a router has to quote.
+record Quote be { source: U16 at 0, target: U16 at 2, seq: U32 at 4 }
+
+/// What `packet` says of a segment that was too large, if that is what it is.
+pub fn TooLarge.from_packet(packet: Packet) -> Result<TooLarge, Str> {
+    let news = Icmp.from_bytes(packet.data, 0)?
+    if news.kind != UNREACHABLE || news.code != TOO_LARGE || checksum(add_up(0, packet.data)) != 0 {
+        return Err("no news of a packet that was too large")
+    }
+    let ip = Ip.from_bytes(packet.data, Icmp.size())?
+    let size = int(ip.version & 15) * 4
+    if ip.version >> 4 != 4 || size < IP || ip.protocol != TCP || ip.fragment & STARTS_AT != 0 {
+        return Err("not the start of a segment")
+    }
+    let quote = Quote.from_bytes(packet.data, Icmp.size() + size)?
+    Ok(TooLarge {
+        source: ip.source,
+        target: ip.target,
+        source_port: quote.source,
+        target_port: quote.target,
+        seq: quote.seq,
+        size: int(ip.length),
+        limit: int(news.rest & 0xffff),
+    })
+}

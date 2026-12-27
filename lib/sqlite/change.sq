@@ -1,0 +1,289 @@
+// Running INSERT, UPDATE and DELETE.
+use @/bind/{Binder, Given, Reads}
+use @/btree/Cursor
+use @/code/{Code, Row}
+use @/file/File
+use @/parser/Expr
+use @/plan/{Query, Scope, Single}
+use @/record/Record
+use @/run/{Feed, Run, Walk}
+use @/scan/size_of
+use @/schema/Table
+use @/select/Select
+use @/statements/{Change, Delete, Insert, Update}
+use @/tree/Wanted
+use @/value/Value
+use @/write/{Rescue, Setter, Target, rowid_of}
+
+/// How many bytes what says which row it is takes in memory, about.
+const ID = 24
+
+/// An INSERT, to add its rows one by one.
+class Adder<F: File> {
+    target: Target<F>,
+    what: Insert,
+    var rescues: List<Rescue>,
+    /// Which value of a row to add each column is, and which its rowid.
+    places: List<Option<Int>>,
+    rowid: Option<Int>,
+    /// How many values a row has.
+    count: Int,
+    run: Run<F>,
+}
+
+/// Run `what`.
+pub fn run_insert<F: File>(target: Target<F>, what: Insert, given: Given) -> Result<Nil, Str> {
+    let run = Run(target.tree.pages)
+    target.around = Some(run.around(None))
+    let adder = Adder(target, what, run)?
+    adder.rescues = rescues_of(target, what, given, with_rowid: adder.rowid != None)?
+    match what.rows {
+        .Default => {
+            if what.columns is Some(_) {
+                adder.check_count(0)?
+            }
+            adder.add([])
+        }
+        .Values(rows) => {
+            adder.check_count(rows[0].len())?
+            let from = given.apart()
+            let binder = Binder.empty(from)
+            let nowhere = run.nowhere()
+            var codes: List<List<Code>> = []
+            for exprs in rows {
+                codes.push(binder.all(exprs)?.iter().map(fn(bound) { bound.code }).to_list())
+            }
+            // Queries in later rows do not see the ones before.
+            let keeps = rows.len() > 1 && from.reads.roots.contains(target.table.root)
+            var all = []
+            for row in codes {
+                var values = []
+                for (i, code) in row.iter().enumerate() {
+                    // A second value for a column is not even worked out if
+                    // there is just one row.
+                    let used = rows.len() > 1 || adder.rowid == Some(i) || adder.places.contains(Some(i))
+                    values.push(if used { code.of(nowhere)? } else { Value.Null })
+                }
+                if keeps {
+                    run.room.take(size_of(values))?
+                    all.push(values)
+                } else {
+                    adder.add(values)?
+                }
+            }
+            adder.add_all(all)
+        }
+        .Select(select) => adder.add_from(select, given),
+    }
+}
+
+/// The same, but `reads` only gets what a query with this one reads.
+fn Given.apart(self) -> Given {
+    Given { reads: Reads(), ..self }
+}
+
+/// Which value of a row goes where.
+fn Adder<F>.new(target: Target<F>, what: Insert, run: Run<F>) -> Result<Adder<F>, Str> {
+    let table = target.table
+    var places: List<Option<Int>> = [None].repeat(table.columns.len())
+    var rowid = None
+    var count = 0
+    if what.rows != .Default || what.columns is Some(_) {
+        let names = what.columns.unwrap_or(table.columns.iter().map(fn(c) { c.name }).to_list())
+        for (i, name) in names.iter().enumerate() {
+            let column = table.setting(name)?
+            if column == places.len() || table.rowid_column == Some(column) {
+                // The last one counts here, and else the first.
+                rowid = Some(i)
+            } else if places[column] is None {
+                places[column] = Some(i)
+            }
+        }
+        count = names.len()
+    }
+    Ok(Adder { target: target, what: what, rescues: [], places: places, rowid: rowid, count: count, run: run })
+}
+
+/// The number of the column `name`, for a statement that sets it. The number
+/// after the last is the rowid's.
+fn Table.setting(self, name: Str) -> Result<Int, Str> {
+    match self.column(name) {
+        Some(i) => Ok(i),
+        None if self.is_rowid(name) => Ok(self.columns.len()),
+        None => Err("table {self.name} has no column named {name}"),
+    }
+}
+
+fn Adder<F>.check_count(self, count: Int) -> Result<Nil, Str> {
+    if count == self.count {
+        Ok(nil)
+    } else if self.what.columns is Some(_) {
+        Err("{count} values for {self.count} columns")
+    } else {
+        Err("table {self.target.table.name} has {self.count} columns but {count} values were supplied")
+    }
+}
+
+/// Add a row with the values `row`.
+fn Adder<F>.add(self, row: List<Value>) -> Result<Nil, Str> {
+    let table = self.target.table
+    let nowhere = self.run.nowhere()
+    var values = []
+    for (i, place) in self.places.iter().enumerate() {
+        values.push(match (place, self.target.initials[i]) {
+            (Some(p), _) => row[p],
+            (None, Some(code)) if self.what.rows != .Default || table.rowid_column != Some(i) => code?.of(nowhere)?,
+            _ => Value.Null,
+        })
+    }
+    let rowid = match self.rowid {
+        Some(p) if !row[p].is_null() => Some(rowid_of(row[p])?),
+        _ => None,
+    }
+    self.target.insert(values, rowid, self.what.conflict, self.rescues)?
+    self.target.tree.pages.settle()
+}
+
+fn Adder<F>.add_all(self, rows: List<List<Value>>) -> Result<Nil, Str> {
+    for row in rows {
+        self.add(row)?
+    }
+    Ok(nil)
+}
+
+/// Add the rows that `select` gives.
+fn Adder<F>.add_from(self, select: Select, given: Given) -> Result<Nil, Str> {
+    let from = given.apart()
+    let query = Query(select, from, None, Scope.of(given.with, None, None), .All)?
+    self.check_count(query.names.len())?
+    if self.what.columns is None && given.with.len() == 0 and let Some(name) = select.whole_table() and let .Table(table) = (given.find)(name)? {
+        // What this can't change, it can still read.
+        if let Ok(source) = Target(self.target.tree.pages, table, given) and self.target.takes_rowids_of(source)? {
+            return self.copy(source)
+        }
+    }
+    let rows = Feed(query, self.run, None)?
+    if !from.reads.roots.contains(self.target.table.root) {
+        while let Some(row) = rows.next()? {
+            self.add(row)?
+        }
+        return Ok(nil)
+    }
+    // From the same table, it would give the new rows too.
+    self.add_all(rows.rest()?)
+}
+
+/// Add the rows of `from`, with their rowids.
+fn Adder<F>.copy(self, from: Target<F>) -> Result<Nil, Str> {
+    let cells = Cursor.open(from.tree.pages, from.table.root, true)?
+    while let Some(cell) = cells.next()? {
+        let row = Row(from.table, Record.parse(cell, most: from.table.columns.len())?)
+        var values = []
+        for i in 0..from.table.columns.len() {
+            values.push(row.column(i)?)
+        }
+        self.target.insert(values, Some(cell.rowid), self.what.conflict, [])?
+        self.target.tree.pages.settle()?
+    }
+    Ok(nil)
+}
+
+/// What the ON CONFLICT clauses of `what` do, and for which keys. Each key
+/// is of the first that is about it. `with_rowid` is whether the new rows say
+/// their rowid.
+fn rescues_of<F: File>(target: Target<F>, what: Insert, given: Given, with_rowid: Bool) -> Result<List<Rescue>, Str> {
+    let table = target.table
+    let keys = Binder { as_written: true, ..Binder(table, what.alias, Given { with_queries: false, ..given }) }
+    var all = []
+    var taken: List<Int> = []
+    for upsert in what.upserts {
+        let parts = match upsert.target {
+            Some(wanted) => {
+                var codes = []
+                for part in wanted {
+                    let bound = keys.bind(part.of)?
+                    codes.push((bound.code, part.collation))
+                }
+                Some(codes)
+            }
+            None => None,
+        }
+        let filter = match upsert.filter {
+            Some(expr) => Some(keys.bind(expr)?.code),
+            None => None,
+        }
+        // SQLite does not look at what a clause does if it never comes to it.
+        let before = list(taken)
+        let found = target.keys_for(parts, filter)?.iter().filter(fn(key) {
+            (key >= 0 || with_rowid || !table.has_rowid) && !before.contains(key)
+        }).to_list()
+        if found.len() == 0 {
+            continue
+        }
+        taken.push_all(found)
+        let setter = match upsert.update {
+            Some(change) => Some(setter_of(table, what.alias, change, given, with_excluded: true)?),
+            None => None,
+        }
+        all.push(Rescue { keys: found, setter })
+    }
+    Ok(all)
+}
+
+fn setter_of(table: Table, name: Str, change: Change, given: Given, with_excluded: Bool) -> Result<Setter, Str> {
+    let binder = Binder { with_excluded, ..Binder(table, name, given) }
+    var sets: List<(Int, Code)> = []
+    for (target, expr) in change.sets {
+        let code = binder.bind(expr)?.code
+        let named = table.setting(target)?
+        let column = if table.rowid_column == Some(named) { table.columns.len() } else { named }
+        // The last one for a column counts.
+        sets = sets.iter().filter(fn(set) { set.0 != column }).to_list()
+        sets.push((column, code))
+    }
+    let filter = match change.filter {
+        Some(expr) => Some(binder.bind(expr)?.code),
+        None => None,
+    }
+    Ok(Setter { sets, filter })
+}
+
+/// What says which rows of the table, which the statement calls `name`,
+/// `filter` is true for. All are found before one changes: a change can move
+/// a row to where it would be found again.
+fn matching<F: File>(target: Target<F>, name: Str, filter: Option<Expr>, given: Given) -> Result<List<Wanted>, Str> {
+    let run = Run(target.tree.pages)
+    target.around = Some(run.around(None))
+    let rows = Walk(Single.of_table(target.table, name, filter, given)?, run, None)
+    var found = []
+    while let Some(row) = rows.next()? {
+        let id = target.id_in(row)?
+        run.room.take(match id {
+            .Rowid(_) => ID,
+            .Key(values) => size_of(values),
+        })?
+        found.push(id)
+    }
+    Ok(found)
+}
+
+pub fn run_update<F: File>(target: Target<F>, what: Update, given: Given) -> Result<Nil, Str> {
+    let sets = Change { filter: None, ..what.change }
+    let setter = setter_of(target.table, what.alias, sets, given, with_excluded: false)?
+    for id in matching(target, what.alias, what.change.filter, given)? {
+        target.update(id, setter, what.conflict, [])?
+        target.tree.pages.settle()?
+    }
+    Ok(nil)
+}
+
+pub fn run_delete<F: File>(target: Target<F>, what: Delete, given: Given) -> Result<Nil, Str> {
+    if what.filter is None {
+        return target.delete_all()
+    }
+    for id in matching(target, what.alias, what.filter, given)? {
+        target.delete(id)?
+        target.tree.pages.settle()?
+    }
+    Ok(nil)
+}

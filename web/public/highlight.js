@@ -4,7 +4,7 @@
 // recognises and leaves the rest plain, so unfinished code is fine.
 
 const SQUIRE_KEYWORDS = new Set([
-  "let", "var", "fn", "if", "else", "while", "for", "in", "return", "break", "continue", "match", "await",
+  "let", "var", "const", "comptime", "fn", "if", "else", "while", "for", "in", "return", "break", "continue", "match", "await",
   "record", "class", "resource", "own", "enum", "trait", "impl", "self", "use", "pub", "provide", "interface", "yield",
 ]);
 const SQUIRE_CONSTANTS = new Set(["true", "false", "nil"]);
@@ -45,17 +45,21 @@ function lexSquire(source, at, tokens, nested) {
     } else if (source[i] === '"') {
       i = lexString(source, i, tokens);
       continue;
+    } else if ((m = /^r(#*)"(?:[^\n]*?"\1|[^\n]*)/.exec(rest))) {
+      push("string", m[0]);
     } else if ((m = /^\d[\d_]*(\.\d[\d_]*)?/.exec(rest))) {
       push("number", m[0]);
     } else if ((m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(rest))) {
       const word = m[0];
       const after = source.slice(i + word.length);
       // `test` is a word of the language only before a name in quotes, and
-      // `fake` before a type's name and a block.
+      // `fake` before a type's name and a block, and `is` between a value and
+      // a pattern.
       if (
         SQUIRE_KEYWORDS.has(word) ||
         (word === "test" && /^\s*"/.test(after)) ||
-        (word === "fake" && /^\s+[A-Za-z_]\w*\s*\{/.test(after))
+        (word === "fake" && /^\s+[A-Za-z_]\w*\s*\{/.test(after)) ||
+        (word === "is" && /[\w)\]"'?] +$/.test(source.slice(0, i)) && /^\s+[-.\w"'(]/.test(after))
       ) {
         push("keyword", word);
       } else if (SQUIRE_CONSTANTS.has(word)) {
@@ -74,7 +78,7 @@ function lexSquire(source, at, tokens, nested) {
       } else if (nested && c === "}") {
         depth -= 1;
       }
-      m = /^(->|=>|\.\.|==|!=|<=|>=|&&|\|\||[-+*\/%=<>!?])/.exec(rest);
+      m = /^(->|=>|\.\.|===?|!==?|<=|>=|&&|\|\||[-+*\/%=<>!?])/.exec(rest);
       if (m) {
         push("operator", m[0]);
       } else {

@@ -16,6 +16,7 @@
 
 use crate::capabilities::named_imports::squire::hw::device;
 use crate::capabilities::squire::hw::{irq, mmio};
+use crate::virtio::Listening;
 use crate::{Guest, Platform};
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -23,7 +24,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use squire_sched::Signal;
 use squire_virtio::{Dma, Mmio, Session};
-use wasmtime::component::Resource;
+use wasmtime::component::{Accessor, HasSelf, Resource};
 use wasmtime::{Result, bail, format_err};
 
 /// Access to a device's registers, which only the platform can do.
@@ -183,8 +184,8 @@ pub struct Claim {
     /// The virtio device, once its driver started it. Dropped first, which
     /// resets the device before its memory goes back.
     pub(crate) session: Option<Session>,
-    /// Whether a `wait-up-to` for it is under way.
-    pub(crate) waiting: Arc<AtomicBool>,
+    /// What the waits for it share.
+    pub(crate) heard: Arc<crate::virtio::Heard>,
 }
 
 impl Claim {
@@ -204,7 +205,7 @@ impl Claim {
             device,
             platform,
             session: None,
-            waiting: Arc::default(),
+            heard: Arc::default(),
         })
     }
 }
@@ -337,25 +338,31 @@ impl mmio::HostRegisters for Guest {
 impl irq::Host for Guest {}
 
 impl irq::HostLine for Guest {
-    /// Unmask the line and wait for the platform's interrupt handler to
-    /// raise its signal. If the driver is gone meanwhile, the claim masks
-    /// the line again.
-    async fn wait(&mut self, line: Resource<Line>) -> Result<()> {
-        let device = self.device(Slot(line.rep()))?;
-        let wait = self.scheduler.wait(device.irq);
-        device.interrupt.unmask();
-        wait.await;
+    fn drop(&mut self, _: Resource<Line>) -> Result<()> {
         Ok(())
     }
+}
 
-    fn drop(&mut self, _: Resource<Line>) -> Result<()> {
+impl<T> irq::HostLineWithStore<T> for HasSelf<Guest> {
+    /// Unmask the line and wait for the platform's interrupt handler to
+    /// raise its signal. The driver runs meanwhile, so this holds none of the
+    /// driver's state while it waits.
+    async fn wait(accessor: &Accessor<T, Self>, line: Resource<Line>) -> Result<()> {
+        let (device, scheduler, listening) = accessor.with(|mut access| -> Result<_> {
+            let guest = access.get();
+            let slot = Slot(line.rep());
+            let device = guest.device(slot)?;
+            let listening = Listening::start(device, guest.devices[slot.0 as usize].heard.clone());
+            Ok((device, guest.scheduler.clone(), listening))
+        })?;
+        listening.interrupt(scheduler.wait(device.irq)).await;
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Claim, Device, DeviceIo, Interrupt, Kind, Register};
+    use super::{Claim, Device, DeviceIo, Interrupt, Kind, Listening, Register};
     use core::sync::atomic::{AtomicU32, Ordering};
     use squire_sched::Signal;
 
@@ -375,6 +382,7 @@ mod tests {
         fn unix_time(&self) -> u64 {
             0
         }
+        fn set_unix_time(&self, _: u64) {}
     }
 
     struct FakeIo {
@@ -417,6 +425,21 @@ mod tests {
         &IRQ,
     );
 
+    static LISTENED_IO: FakeIo = FakeIo {
+        masked: AtomicU32::new(1),
+    };
+    static LISTENED_IRQ: Signal = Signal::new();
+    static LISTENED: Device = Device::new(
+        "listened",
+        &[],
+        Kind::Registers {
+            registers: &[],
+            io: &LISTENED_IO,
+        },
+        &LISTENED_IO,
+        &LISTENED_IRQ,
+    );
+
     #[test]
     fn a_device_has_one_driver_at_a_time() {
         let claim = Claim::new(&DEVICE, &NoPlatform).unwrap();
@@ -432,6 +455,45 @@ mod tests {
         assert_eq!(IO.masked.load(Ordering::Relaxed), 1);
         assert!(!IRQ.is_raised());
         drop(Claim::new(&DEVICE, &NoPlatform).unwrap());
+    }
+
+    #[test]
+    fn an_interrupt_ends_every_wait_for_the_device() {
+        use core::future::Future;
+        use core::task::{Context, Waker};
+        let mut cx = Context::from_waker(Waker::noop());
+        let is_masked = || LISTENED_IO.masked.load(Ordering::Relaxed) == 1;
+        let raised = || {
+            core::future::poll_fn(|_| match LISTENED_IRQ.take() {
+                true => core::task::Poll::Ready(()),
+                false => core::task::Poll::Pending,
+            })
+        };
+        let heard = alloc::sync::Arc::default();
+        let (one, two) = (
+            Listening::start(&LISTENED, alloc::sync::Arc::clone(&heard)),
+            Listening::start(&LISTENED, heard),
+        );
+        {
+            let mut first = core::pin::pin!(one.interrupt(raised()));
+            let mut second = core::pin::pin!(two.interrupt(raised()));
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            assert!(second.as_mut().poll(&mut cx).is_pending());
+            assert!(!is_masked());
+            LISTENED_IRQ.raise();
+            // The first lowers the signal, and the second has heard it as well.
+            assert!(first.as_mut().poll(&mut cx).is_ready());
+            assert!(!LISTENED_IRQ.is_raised());
+            assert!(second.as_mut().poll(&mut cx).is_ready());
+            // The next wait is for the next interrupt.
+            let mut next = core::pin::pin!(two.interrupt(raised()));
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+        }
+        // The line stays unmasked until nobody listens.
+        drop(one);
+        assert!(!is_masked());
+        drop(two);
+        assert!(is_masked());
     }
 
     #[test]

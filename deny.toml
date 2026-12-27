@@ -30,9 +30,6 @@ allow = [
 confidence-threshold = 0.9
 unused-allowed-license = "allow"
 exceptions = [
-    # smoltcp and its storage crate: 0BSD is public-domain-like.
-    { allow = ["0BSD"], crate = "smoltcp" },
-    { allow = ["0BSD"], crate = "managed" },
     # Mozilla's root certificates as data: a permissive data license.
     { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
 ]

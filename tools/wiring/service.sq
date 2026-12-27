@@ -1,0 +1,17 @@
+// services/NAME/service.sqd: what a service provides. Its folder names it,
+// and whatever else is in the folder is private to it (main.sq).
+pub record Service {
+    /// What it does, in a line.
+    description: Str = ""
+    provide: List<Located<Provide>> = []
+}
+
+/// An interface other services and apps can use.
+pub record Provide {
+    /// `Files`, or "squire:storage/Files" if two interfaces have that name.
+    name: Str
+    /// Whether only a service the init file gives it to can use it.
+    restricted: Bool = false
+    /// Whether each service that uses it gets an instance of its own.
+    per_app: Bool = false
+}

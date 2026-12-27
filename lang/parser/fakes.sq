@@ -1,0 +1,120 @@
+// The functions of a file's fakes, as those they stand in for: how calls give their
+// arguments, and whether they let other tasks run.
+use @/lexer/Pos
+use @/package/{Placed, Problem, Program, code_only}
+use @/tree/{Expr, Function, Name, Param, Stmt}
+use @/walk/any_node
+
+/// A function that the world of a file imports, as calls of it go.
+pub record Import {
+    /// `Clock.now`.
+    name: Str,
+    params: List<ImportParam>,
+    /// Whether it can wait.
+    is_async: Bool,
+}
+
+pub record ImportParam {
+    name: Str,
+    /// Whether a call has to name it.
+    is_named: Bool,
+    /// What it is if a call leaves it out, if one can: a constant, as code.
+    default: Option<Str>,
+    /// Whether a call can swap it with those beside it.
+    is_symmetric: Bool,
+}
+
+/// Why the fake's function `name` cannot wait.
+fn cannot_wait(name: Str) -> Str {
+    "{name} suspends, but the interface has it as a func, not an async func: only an async func can wait"
+}
+
+/// Have the functions of the program's fakes take their arguments as those of `imports`
+/// that they stand in for, and those for async ones let other tasks run first, as a call
+/// of another component does. The others cannot wait: the errors have every place where
+/// one does, which would otherwise show as an error of the code that calls it.
+pub fn Program.fit_fakes(self, imports: List<Import>) -> Result<Program, List<Problem>> {
+    var faked: Set<Str> = Set()
+    for fake in self.fakes {
+        for one in fake.fns {
+            faked.insert(one.name)
+        }
+    }
+    var problems: List<Problem> = []
+    var stmts: List<Placed> = []
+    for one in self.stmts {
+        let .Fn(def) = one.stmt.kind else {
+            stmts.push(one)
+            continue
+        }
+        let name = def.title()
+        let import = if faked.contains(name) { imports.iter().find(fn(i) { i.name == name }) } else { None }
+        let Some(of) = import else {
+            stmts.push(one)
+            continue
+        }
+        let wrong = fn(message: Str) { problems.push(Problem { at: one.stmt.at, message, is_syntax: false }) }
+        let fitted = match def.as_faked(of) {
+            Ok(fitted) => fitted,
+            Err(message) => {
+                wrong(message)
+                def
+            }
+        }
+        if !of.is_async && waits(def.body) {
+            wrong(cannot_wait(name))
+        }
+        let body = if of.is_async { with_wait(fitted.body) } else { fitted.body }
+        stmts.push(Placed { stmt: Stmt { kind: .Fn(Function { body, ..fitted }), ..one.stmt }, ..one })
+    }
+    if problems.len() > 0 { Err(problems) } else { Ok(Program { stmts, ..self }) }
+}
+
+fn waits(body: List<Stmt>) -> Bool {
+    any_node(body, into_functions: false, fn(node) { node is .Expr(Expr { kind: .Await(_), .. }) })
+}
+
+/// `body` after an `await yield_now()`.
+fn with_wait(body: List<Stmt>) -> List<Stmt> {
+    let at = Pos { line: 1, col: 1 }
+    let call = Expr.of(at, .Call { callee: Expr.of(at, .Var(Name.of("yield_now"))), args: [] })
+    var all = list(body)
+    all.insert(0, Stmt { at, end: 1, public: false, kind: .Expr(Expr.of(at, .Await(call))) })
+    all
+}
+
+/// The function with what calls of the import go by: its defaults, and which parameters
+/// it treats alike. Fails if it has others of its own, or other names.
+fn Function.as_faked(self, import: Import) -> Result<Function, Str> {
+    // Its type is not the import's either then, which is what to say.
+    if self.params.len() != import.params.len() {
+        return Ok(self)
+    }
+    let given = match self.params.iter().find(fn(p) { p.default is Some(_) }) {
+        Some(param) => Some(param.name),
+        None => self.symmetric.first(),
+    }
+    if let Some(name) = given {
+        return Err("{import.name} takes its arguments as the interface says: leave out what it says of {name}")
+    }
+    var params: List<Param> = []
+    var symmetric: List<Str> = []
+    for (param, wanted) in self.params.iter().zip(import.params) {
+        if wanted.is_named && param.name != wanted.name && param.name != "_{wanted.name}" {
+            return Err("the interface has {import.name} with {wanted.name} where its fake has {param.name}: calls go by the interface's names, so use them here too")
+        }
+        params.push(Param { default: constant(wanted.default), ..param })
+        if wanted.is_symmetric {
+            symmetric.push(param.name)
+        }
+    }
+    Ok(Function { params, symmetric, ..self })
+}
+
+/// The constant that the code `source` is.
+fn constant(source: Option<Str>) -> Option<Expr> {
+    match code_only(source?, 1) {
+        Err(_) => None,
+        Ok(stmts) => match stmts[0].kind { .Expr(value) => Some(value), _ => None },
+    }
+}

@@ -246,7 +246,7 @@ fn a_waiter_that_never_comes_for_the_lock_loses_it() {
     let guard = mutex.try_lock().unwrap();
     // A waiter that is polled once and then left pending, never dropped
     // (like a host call parked in a store nobody drives any more).
-    let mut parked = Box::pin(mutex.lock());
+    let mut parked = pin!(mutex.lock());
     assert!(poll_once(parked.as_mut()).is_pending());
     let waiter = mutex.clone();
     scheduler.handle().spawn(async move {

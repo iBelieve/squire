@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run the same checks as CI: formatting, lints, unit tests (also under Miri
-# if a nightly toolchain with Miri is installed), cargo-deny and ShellCheck
-# when installed, the web REPL's tests when npm is installed, the QEMU
+# if a nightly toolchain with Miri is installed), cargo-deny, ShellCheck
+# and Valgrind when installed, the web REPL's tests when npm is installed, the QEMU
 # end-to-end test, and a boot on an emulated Raspberry Pi 4.
 #
 #   tools/check.sh [--fix]    --fix applies rustfmt instead of checking it,
@@ -43,13 +43,25 @@ step "clippy (host tools, $host)"
 cargo clippy --all-targets --workspace --exclude squire-kernel -- -D warnings
 
 step "unit tests ($host)"
-# The store's tests check its disks with e2fsprogs; they skip without it
-# unless SQUIRE_REQUIRE_JUDGES=1.
+# The tests of disks and file systems check them with e2fsprogs, fdisk,
+# mtools and dosfstools, and those of lib/sqlite with the SQLite in Python's
+# package apsw, version 3.55.0.0; they skip without them unless
+# SQUIRE_REQUIRE_JUDGES=1. Those of lib/ext4 also mount disks with Linux, and
+# those of the network stack talk to Linux's over a TAP device: as root, or
+# through sudo with SQUIRE_REQUIRE_JUDGES=1. Those of TLS need OpenSSL's
+# command line tool.
 (cd kernel && cargo test --lib --target "$host")
 cargo test --workspace --exclude squire-kernel
 
 step "unit tests of the Squire code"
-cargo run -p squire-cli -- test apps components drivers lib system lang/examples lang/lexer lang/packages/geometry lang/packages/text
+cargo run -p squire-cli -- test apps components drivers lib system tools/wiring lang/examples lang/parser lang/packages/geometry lang/packages/text
+
+if command -v valgrind >/dev/null; then
+    step "timing of secrets in the Squire code"
+    cargo run -p squire-cli -- test --timing apps components drivers lib system lang/examples
+else
+    step "skipping the timing of secrets (Valgrind not installed)"
+fi
 
 if cargo +nightly miri --version >/dev/null 2>&1; then
     step "kernel, scheduler and virtio unit tests under Miri"

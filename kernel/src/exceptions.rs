@@ -56,9 +56,9 @@ extern "C" fn handle_exception(kind: u64, frame: &mut TrapFrame) {
             if crate::mmu::is_stack_guard(far as usize) && matches!(ec, 0x24 | 0x25) {
                 panic!("kernel stack overflow at {:#x} (FAR {far:#x})", frame.elr);
             }
-            // Winch's code raises WebAssembly traps with undefined
-            // instructions; Wasmtime takes those (and data aborts) in its
-            // native code as traps.
+            // Native code raises WebAssembly traps with undefined
+            // instructions and reads through null; Wasmtime takes those in
+            // the code it loaded as traps.
             let fault_address = (ec == 0x25).then_some(far);
             if kind == 0 && matches!(ec, 0x00 | 0x25) && crate::wasm::redirect_fault(frame, fault_address) {
                 return;

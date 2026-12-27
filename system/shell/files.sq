@@ -2,11 +2,12 @@
 // returns the lines to print.
 use @/args/{number, one}
 use @/place/Place
-use terminal/{pad_end, pad_start, text_lines}
+use dates/date_and_time
+use terminal/text_lines
 
 // The most bytes `cat` prints. The serial port is for ASCII, so any other
 // character shows as `?`.
-let MAX_CAT = 4096
+const MAX_CAT = 4096
 
 pub fn ls(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     let entries = if args.len() == 0 {
@@ -19,22 +20,51 @@ pub fn ls(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
 
 fn entry_line(entry: Entry) -> Str {
     match entry.file {
-        None => "{entry.name}/",
-        Some(info) => "{pad_end(entry.name, 24)} {size(info.size)}  v{info.versions}",
+        None => "{when(entry.modified)}  {entry.name}/",
+        Some(info) => file_line(entry.modified, entry.name, info),
     }
+}
+
+fn file_line(time: Option<U64>, name: Str, info: FileInfo) -> Str {
+    let version = if info.unversioned { "unversioned" } else { "v{info.version}" }
+    "{when(time)}  {name.pad_end(24)} {size(info.size)}  {version}"
+}
+
+/// The date and time `time`, in seconds since 1970, or "-", as wide.
+fn when(time: Option<U64>) -> Str {
+    let text = match time { Some(seconds) => date_and_time(int(seconds)), None => "-" }
+    text.pad_end(16)
 }
 
 fn size(bytes: U64) -> Str {
-    "{pad_start(str(bytes), 9)} bytes"
+    "{str(bytes).pad_start(9)} bytes"
 }
 
 pub fn cat(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
-    let data = place.open_file(one(args, "takes a file")?, false)?.read()?
+    let file = place.open_file(one(args, "takes a file")?, false)?
+    var data = bytes(0)
+    for await part? in (await file.read())? {
+        data.push_bytes(part)
+        if data.len() > MAX_CAT {
+            break
+        }
+    }
     let lines = text_lines(data[0..min(data.len(), MAX_CAT)], MAX_CAT)
     if data.len() > MAX_CAT {
-        return Ok(lines + ["({data.len() - MAX_CAT} more bytes)"])
+        return Ok(lines + ["(the first {MAX_CAT} bytes; the rest was not read, so none were checked against the hash)"])
     }
     Ok(lines)
+}
+
+/// `cp`: save a file's newest version as another's, or copy an unversioned
+/// file.
+pub fn cp(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
+    if args.len() != 2 {
+        return Err("takes a file and the path of the copy")
+    }
+    let version = (await place.copy(from: args[0], to: args[1]))?
+    let name = last_name(args[1])
+    Ok([if version == 0 { "copied to {name}" } else { "saved {name} version {version}" }])
 }
 
 pub fn write(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
@@ -42,7 +72,7 @@ pub fn write(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
         return Err("takes a file and its text")
     }
     let file = place.open_file(args[0], true)?
-    let version = file.write(bytes(args[1..args.len()].join(" ")))?
+    let version = file.write_all(bytes(args[1..args.len()].join(" ")))?
     Ok(["saved {name_of(file, args[0])} version {version}"])
 }
 
@@ -57,20 +87,45 @@ pub fn rm(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
 }
 
 pub fn mv(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
-    if args.len() != 2 {
-        return Err("takes a file and its new path")
+    let replace = args.len() == 3 && args[0] == "--replace"
+    if args.len() != 2 && !replace {
+        return Err("takes a path and its new one, and --replace before them to replace a file")
     }
-    place.rename(from: args[0], to: args[1])?
-    Ok([])
+    let from = args[args.len() - 2]
+    let to = args[args.len() - 1]
+    match place.rename(from, to, replace) {
+        Ok(_) => Ok([]),
+        Err(why) => {
+            let files = place.open_file(from, false) is Ok(_) && place.open_file(to, false) is Ok(_)
+            Err(if files && !replace { "{why}: mv --replace {from} {to} replaces it" } else { why })
+        }
+    }
+}
+
+pub fn deleted(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
+    if args.len() > 0 {
+        return Err("takes nothing: it lists what was deleted from this folder")
+    }
+    Ok(place.deleted()?.iter().map(fn(file) { file_line(file.time, file.path, file.file) }).to_list())
+}
+
+pub fn restore(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
+    let path = one(args, "takes the path of a deleted file")?
+    let file = place.restore(path)?
+    Ok(["restored {name_of(file, path)}"])
 }
 
 pub fn versions(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     let file = place.open_file(one(args, "takes a file")?, false)?
     var lines = ["labels: {file.labels()?.join(", ")}"]
-    for v in file.versions()? {
-        lines.push("v{pad_end(str(v.number), 4)} {size(v.size)}  {v.hash.byte_slice(start: 0, end: 16)}")
+    for v in history(file)?.versions()? {
+        lines.push("v{str(v.number).pad_end(4)} {when(if v.time == 0 { None } else { Some(v.time) })} {size(v.size)}  {v.hash.byte_slice(start: 0, end: 16)}")
     }
     Ok(lines)
+}
+
+fn history(file: File) -> Result<History, Str> {
+    file.history()?.ok_or("it keeps no old versions")
 }
 
 pub fn revert(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
@@ -80,7 +135,7 @@ pub fn revert(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     match number(args[1]) {
         Some(n) => {
             let file = place.open_file(args[0], false)?
-            let version = file.revert(n)?
+            let version = history(file)?.revert(n)?
             Ok(["{name_of(file, args[0])} version {version} is version {n} again"])
         }
         None => Err("not a version number: {args[1]}"),
@@ -102,9 +157,10 @@ pub fn last_name(path: Str) -> Str {
 }
 
 test "a folder's entries line up" {
-    assert_eq(entry_line(Entry { name: "apps", file: None }), "apps/")
-    let file = Entry { name: "readme.txt", file: Some(FileInfo { size: u64(562), versions: u32(3) }) }
-    assert_eq(entry_line(file), "readme.txt                     562 bytes  v3")
+    let folder = Entry { name: "apps", modified: None, file: None }
+    assert_eq(entry_line(folder), "-                 apps/")
+    let file = Entry { name: "readme.txt", modified: Some(1_800_000_000), file: Some(FileInfo { size: u64(562), version: u32(3), unversioned: false }) }
+    assert_eq(entry_line(file), "2027-01-15 08:00  readme.txt                     562 bytes  v3")
 }
 
 test "the last name in a path" {
@@ -114,10 +170,48 @@ test "the last name in a path" {
 test "commands on files say how they are used" {
     let place = Place()
     assert_eq(ls(place, ["a", "b"]), Err("takes at most one path"))
-    assert_eq(cat(place, []), Err("takes a file"))
+    assert_eq(await cat(place, []), Err("takes a file"))
+    assert_eq(await cp(place, ["a"]), Err("takes a file and the path of the copy"))
     assert_eq(write(place, []), Err("takes a file and its text"))
-    assert_eq(mv(place, ["a"]), Err("takes a file and its new path"))
+    let mv_usage = "takes a path and its new one, and --replace before them to replace a file"
+    assert_eq(mv(place, ["a"]), Err(mv_usage))
+    assert_eq(mv(place, ["--force", "a", "b"]), Err(mv_usage))
     assert_eq(revert(place, ["a"]), Err("takes a file and a version number"))
     assert_eq(revert(place, ["a", "x"]), Err("not a version number: x"))
-    assert_eq(cat(place, ["a"]), Err("there is no storage"))
+    assert_eq(deleted(place, ["a"]), Err("takes nothing: it lists what was deleted from this folder"))
+    assert_eq(restore(place, []), Err("takes the path of a deleted file"))
+    assert_eq(await cat(place, ["a"]), Err("there is no storage"))
+}
+
+test "files keep their versions" {
+    let place = Place()
+    place.go_to_zone(["user"])?
+    assert_eq(write(place, ["note", "one"])?, ["saved note version 1"])
+    assert_eq(write(place, ["note", "number", "two"])?, ["saved note version 2"])
+    assert_eq((await cat(place, ["note"]))?, ["number two"])
+    assert_eq(versions(place, ["note"])?, [
+        "labels: private, yours",
+        "v1    -                        3 bytes  0123456789abcdef",
+        "v2    -                       10 bytes  0123456789abcdef",
+    ])
+    assert_eq(revert(place, ["note", "1"])?, ["note version 3 is version 1 again"])
+    assert_eq((await cat(place, ["note"]))?, ["one"])
+    // A database keeps none.
+    let _ = write(place, ["notes.db", "one"])?
+    assert_eq(versions(place, ["notes.db"]), Err("it keeps no old versions"))
+    assert_eq(revert(place, ["notes.db", "1"]), Err("it keeps no old versions"))
+}
+
+test "files and folders are made, moved and removed" {
+    let place = Place()
+    place.go_to_zone(["user"])?
+    assert_eq(mkdir(place, ["a"])?, [])
+    assert_eq(write(place, ["a/x", "hi"])?, ["saved x version 1"])
+    assert_eq(ls(place, ["a"])?, ["-                 x                                2 bytes  v1"])
+    assert_eq((await cp(place, ["a/x", "a/y"]))?, ["saved y version 1"])
+    assert_eq(mv(place, ["a/x", "a/y"]), Err("a/y is there: mv --replace a/x a/y replaces it"))
+    assert_eq(mv(place, ["--replace", "a/x", "a/y"])?, [])
+    assert_eq(mv(place, ["a/x", "a/z"]), Err("no file a/x"))
+    assert_eq(rm(place, ["a/y"])?, [])
+    assert_eq(ls(place, [])?, ["-                 a/"])
 }

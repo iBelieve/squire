@@ -14,7 +14,7 @@ This is a hobby project, built for fun and curiosity. It runs in QEMU today. Not
 
 Everything above the kernel is a WebAssembly component: drivers, services, the shell and apps. Each has typed imports and exports, described in [WIT](https://component-model.bytecodealliance.org/design/wit.html).
 
-At boot the kernel starts one component, **init**, which follows a graph ([`system/boot.graph`](system/boot.graph)) that lists every component to start and what each import is linked to. That graph is the boot configuration and the security policy in one. The build generates it from what each service says it provides and what the components import, and it is checked in, so a review shows every link that changes.
+At boot the kernel starts one component, **init**, which follows a graph ([`system/boot.sqd`](system/boot.sqd)) that lists every component to start and what each import is linked to. That graph is the boot configuration and the security policy in one. The build generates it from what each service says it provides and what the components import, and it is checked in, so a review shows every link that changes.
 
 Components run as native code. What boot needs is compiled when the image is built. Everything else is compiled on the device by a compiler that is itself a component: quickly at first (with Winch), then again in the background for speed (with Cranelift).
 
@@ -24,8 +24,8 @@ Components run as native code. What boot needs is compiled when the image is bui
 - **Drivers:** the serial port, disk, network card, entropy device, GPU, keyboard and tablet each have a driver written in Squire. Drivers are untrusted: the kernel owns the DMA memory and queues, and a driver never sees a physical address.
 - **Storage:** an ext4 disk with versioned files, a journal, and separate zones for the system, the user and each app.
 - **Network:** TCP/IP, and a single way out that speaks only TLS, to hosts the configuration allows. Apps use an HTTP service on top of it.
+- **Shell:** a text console for browsing files, fetching web pages, starting and stopping programs, and powering the machine off.
 - **Graphics:** windows on the screen, from a compositor written in Squire. Apps describe a window as a tree of text, buttons, text fields and canvases, and the compositor lays it out, edits the fields and draws it, with a Rust crate (vello_cpu and parley) for the pixels. A sketch pad and a counter are the first two apps with windows.
-- **Shell:** a text console for browsing files, fetching web pages, and starting and stopping programs.
 - **The Squire language:** statically typed, with familiar syntax, compiled to WebAssembly GC. It has a REPL, packages, unit tests and a strict checker, and most new components are written in it.
 - **TypeScript:** apps can be written in TypeScript, and share one JavaScript engine.
 
@@ -33,7 +33,7 @@ Components run as native code. What boot needs is compiled when the image is bui
 sq> fn fib(n: Int) -> Int {
 ..>   if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
 ..> }
-fib : fn(Int) -> Int
+fib : fn(Int) -> Int, pure
 sq> [1, 2, 3].iter().map(fn(x) { fib(x + 10) }).to_list()
 [89, 144, 233] : List<Int>
 ```
@@ -44,7 +44,7 @@ sq> [1, 2, 3].iter().map(fn(x) { fib(x + 10) }).to_list()
 - **A graphical system:** more kinds of widgets, apps that use them, and graphics on the Raspberry Pi.
 - **Live change:** services you can open, edit and update while the system runs.
 - **Agents as users:** an agent that works through the same links and grants as everything else, and can reshape the system with your approval.
-- **More of Squire in Squire:** the remaining Rust components, and in time the language's own compiler.
+- **More of Squire in Squire:** the parts of the language's tools and of the image build that are still in Rust.
 - **Real hardware:** a Raspberry Pi 4 you can use, with a keyboard and a display.
 
 ## Getting started
@@ -60,15 +60,28 @@ The first build also builds the JavaScript engine from source, which takes sever
 
 ```sh
 cd kernel
-cargo run --release       # build everything and boot to the shell; quit with Ctrl-A X
+cargo run --release       # build everything and boot to the shell; quit with shutdown, or Ctrl-A X
 ```
 
 Type `help` at the shell to see its commands, or `squire` for the language's REPL. The disk (`target/squire/disk.img`) keeps what you write from one boot to the next. [kernel/README.md](kernel/README.md) has more ways to run the kernel, including on a Raspberry Pi 4.
+
+To log in over SSH, name your ed25519 public key when you build:
+
+```sh
+cd kernel
+SQUIRE_SSH_KEYS=~/.ssh/id_ed25519.pub SQUIRE_SSH_PORT=2222 cargo run --release
+ssh -p 2222 localhost             # the shell, from another terminal
+ssh -p 2222 localhost ls          # or one command
+scp -P 2222 app.wasm localhost:apps/    # copy a file to it, or from it
+```
+
+Whoever has that key can do all that the shell can. There are no passwords, any user name will do, and an image built without a key serves no SSH. The image holds the server's own secret key, so do not share it. `tools/make-pi-card.sh` takes `SQUIRE_SSH_KEYS` too.
 
 To work on Squire code from the host:
 
 ```sh
 cargo run -p squire-cli -- check app.sq            # type-check a file or package
+cargo run -p squire-cli -- api lib/http            # what a file or package offers, as signatures
 cargo run -p squire-cli -- test apps components    # run the `test` blocks in files, packages or folders
 ```
 
@@ -79,7 +92,7 @@ To check a change:
 ```sh
 tools/check.sh                # everything CI runs
 tools/qemu-test.sh            # just the end-to-end test in QEMU
-tools/build-image.sh --wire   # build the boot image, updating system/boot.graph after a change to a service
+tools/build-image.sh --wire   # build the boot image, updating system/boot.sqd after a change to a service
 ```
 
 ## Repository layout

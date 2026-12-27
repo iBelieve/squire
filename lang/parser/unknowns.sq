@@ -1,0 +1,356 @@
+// What the checker does not know yet: types and effects to be solved for, and
+// what each turned out to be.
+use @/effects/{Copied, Effects, Provisional, Why}
+use @/lexer/Pos
+use @/types/{Eff, INT, NEVER, Scheme, Ty}
+
+/// What an unsolved type can be.
+pub enum CanBe {
+    Anything,
+    /// An integer type: an integer literal's. Left unsolved, it is `Int`.
+    Integer,
+    /// A `Char` or a `U8`: a character literal's. Left unsolved, it is `Char`.
+    Character,
+}
+
+/// What an unknown is if nothing says.
+pub fn CanBe.default(self) -> Option<Ty> {
+    match self {
+        .Anything => None,
+        .Integer => Some(INT),
+        .Character => Some(.Char),
+    }
+}
+
+/// Whether it can be `ty`, which is no unknown.
+fn CanBe.takes(self, ty: Ty) -> Bool {
+    match self {
+        .Anything => true,
+        .Integer => ty is .Integer(_),
+        .Character => ty is .Char | .Integer(.U8),
+    }
+}
+
+/// An unknown type.
+record Unknown { can_be: CanBe, solved: Option<Ty> }
+
+pub class Unknowns {
+    /// Each `Var`, by its number.
+    var types: List<Unknown>,
+    /// Which functions can suspend, for this input.
+    effects: Effects,
+    /// Why the last unification failed, if an effect made it.
+    var effect_error: Option<Str>,
+}
+
+pub fn Unknowns.new() -> Unknowns { Unknowns { types: [], effects: Effects.new(), effect_error: None } }
+
+/// A copy to check functions with whose own types are known.
+pub fn Unknowns.for_trial(self) -> Unknowns { Unknowns { types: list(self.types), effects: self.effects.for_trial(), effect_error: None } }
+
+pub fn Unknowns.fresh(self, can_be: CanBe = .Anything) -> Ty {
+    self.types.push(Unknown { can_be, solved: None })
+    .Var(self.types.len() - 1)
+}
+
+/// A function type of unknown effect.
+pub fn Unknowns.fresh_fn(self, params: List<Ty>, ret: Ty) -> Ty {
+    .Fn { params: list(params), ret, eff: .Node(self.effects.fresh()) }
+}
+
+/// `ty` with its outermost unknown solved, if it is.
+pub fn Unknowns.resolve(self, ty: Ty) -> Ty {
+    var known = ty
+    while let .Var(n) = known {
+        let Some(solved) = self.types[n].solved else { return known }
+        known = solved
+    }
+    known
+}
+
+/// What `ty` can be, if it is an unknown.
+pub fn Unknowns.can_be(self, ty: Ty) -> Option<CanBe> {
+    match self.resolve(ty) { .Var(n) => Some(self.types[n].can_be), _ => None }
+}
+
+/// Whether `ty` is an integer type, or an unknown that must be one.
+pub fn Unknowns.is_integer(self, ty: Ty) -> Bool { self.can_be(ty) == Some(.Integer) || self.resolve(ty) is .Integer(_) }
+
+/// Whether `ty` is `Char`, or a character literal's type.
+pub fn Unknowns.is_char(self, ty: Ty) -> Bool { self.can_be(ty) == Some(.Character) || self.resolve(ty) == .Char }
+
+fn Unknowns.set(self, n: Int, ty: Ty) { self.types[n] = Unknown { solved: Some(ty), ..self.types[n] } }
+
+/// `ty` with its outermost unknown solved, where a literal's type must be
+/// decided now (for its methods, say): it is `Int` or `Char`.
+pub fn Unknowns.concrete(self, ty: Ty) -> Ty {
+    if let .Var(n) = self.resolve(ty) and let Some(chosen) = self.types[n].can_be.default() {
+        self.set(n, chosen)
+    }
+    self.resolve(ty)
+}
+
+/// Once everything is checked: literals' types left unsolved are `Int` or
+/// `Char`.
+pub fn Unknowns.settle(self) {
+    for n in 0..self.types.len() {
+        let _ = self.concrete(.Var(n))
+    }
+}
+
+/// `ty` is `chosen`, if nothing says what it is.
+pub fn Unknowns.settle_as(self, ty: Ty, chosen: Ty) {
+    if let .Var(n) = self.resolve(ty) {
+        self.set(n, chosen)
+    }
+}
+
+/// Whether `ty`, as solved now, is one that `fits`, or holds one.
+pub fn Unknowns.holds(self, ty: Ty, fits: fn(Ty) -> Bool) -> Bool {
+    let known = self.resolve(ty)
+    await fits(known) || await known.parts().iter().any(fn(part) { await self.holds(part, fits) })
+}
+
+/// `ty` with every solved unknown replaced, its effects as they are.
+pub fn Unknowns.resolve_deep(self, ty: Ty) -> Ty {
+    let known = self.resolve(ty)
+    if known.is_simple() { known } else { known.with(fn(part) { self.resolve_deep(part) }, effect: fn(eff) { eff }) }
+}
+
+/// `ty` with every solved unknown replaced, and integer unknowns shown as the
+/// `Int` they will be if nothing says otherwise.
+pub fn Unknowns.settled(self, ty: Ty) -> Ty {
+    let known = self.or_default(ty)
+    if known.is_simple() {
+        return known
+    }
+    known.with(
+        fn(part) { self.settled(part) },
+        effect: fn(eff) { match eff { .Node(n) => self.effects.settled(n, labels: true), _ => eff } },
+    )
+}
+
+/// `ty` resolved, or what it is if nothing says.
+fn Unknowns.or_default(self, ty: Ty) -> Ty {
+    let known = self.resolve(ty)
+    match self.can_be(known) { Some(can_be) => can_be.default().unwrap_or(known), None => known }
+}
+
+/// Whether each unknown in `ty`, and each effect not known yet, is one of these, as
+/// those that `unify` is given are.
+pub fn Unknowns.knows(self, ty: Ty) -> Bool {
+    match ty {
+        .Var(n) => n >= 0 && n < self.types.len(),
+        .Iter { item, eff } => self.knows_effect(eff) && self.knows(item),
+        .Fn { params, ret, eff } => self.knows_effect(eff) && self.knows(ret) && self.know_all(params),
+        _ => self.know_all(ty.parts()),
+    }
+}
+
+fn Unknowns.know_all(self, all: List<Ty>) -> Bool { all.iter().all(fn(one) { self.knows(one) }) }
+
+fn Unknowns.knows_effect(self, eff: Eff) -> Bool { if let .Node(n) = eff { self.effects.has(n) } else { true } }
+
+/// Make `a` and `b` the same type, if they can be. `at` is where the code that
+/// asks is.
+pub fn Unknowns.unify(self, a: Ty, b: Ty, at: Pos) -> Bool symmetric(a, b)
+    requires self.knows(a) && self.knows(b)
+{
+    match (self.resolve(a), self.resolve(b)) {
+        (.Var(n), .Var(m)) if n == m => true,
+        // What is lent must not look like what is given: it is only ever a function's result.
+        (.Lent(one), .Lent(other)) => self.unify(one, other, at),
+        (.Lent(_), _) | (_, .Lent(_)) => false,
+        (.Var(n), ty) | (ty, .Var(n)) => self.solve(n, ty),
+        (.List(one), .List(other)) | (.Secret(one), .Secret(other)) => self.unify(one, other, at),
+        (.Iter { item: one, eff }, .Iter { item: other, eff: other_eff }) =>
+            self.unify(one, other, at) && self.unify_effects(a: eff, with: other_eff, at),
+        (.Tuple(some), .Tuple(others)) => self.unify_all(some, others, at),
+        (.Fn { params, ret, eff }, .Fn { params: others, ret: other_ret, eff: other_eff }) =>
+            self.unify_all(params, others, at) && self.unify(ret, other_ret, at) && self.unify_effects(a: eff, with: other_eff, at),
+        (.Named { name, args }, .Named { name: other, args: others }) => name == other && self.unify_all(args, others, at),
+        (one, other) => one == other,
+    }
+}
+
+fn Unknowns.unify_all(self, some: List<Ty>, others: List<Ty>, at: Pos) -> Bool symmetric(some, others)
+    requires self.know_all(some) && self.know_all(others)
+{
+    some.len() == others.len() && some.iter().zip(others).all(fn(pair) { self.unify(pair.0, pair.1, at) })
+}
+
+/// The unknown `n` is `ty`, which is not the same unknown, if it can be.
+fn Unknowns.solve(self, n: Int, ty: Ty) -> Bool {
+    if self.holds(ty, fn(part) { part == .Var(n) }) {
+        return false
+    }
+    let can_be = self.types[n].can_be
+    match self.can_be(ty) {
+        // The other unknown can be only what both can.
+        Some(.Anything) => {
+            if let .Var(other) = ty {
+                self.types[other] = Unknown { can_be, solved: None }
+            }
+        }
+        Some(other) if can_be != .Anything && can_be != other => return false,
+        None if !can_be.takes(ty) => return false,
+        _ => {}
+    }
+    self.set(n, ty)
+    true
+}
+
+/// Make the effects `a` and `with` one.
+fn Unknowns.unify_effects(self, a: Eff, with: Eff, at: Pos) -> Bool {
+    match (a, with) {
+        (.Node(n), .Node(m)) => self.effects.union(a: n, with: m),
+        (.Node(n), .Suspends) | (.Suspends, .Node(n)) => self.effects.flag(n, Why { at, what: "a function that can suspend" }),
+        (.Node(n), other) | (other, .Node(n)) if other == NEVER =>
+            self.effects.pin_never(n, "it goes where a function that cannot suspend goes", at),
+        (.Suspends, other) | (other, .Suspends) if other == NEVER => {
+            self.effect_error = Some("a function that can suspend cannot go where one that cannot goes")
+            return false
+        }
+        _ => {}
+    }
+    true
+}
+
+/// What `generalize` works with: a top-level function of this input, once
+/// solved.
+class Generalizing {
+    name: Str,
+    known: Provisional,
+    /// Its own effect.
+    own_effect: Eff,
+    /// For each effect parameter, the first in its class.
+    first: List<Int>,
+}
+
+/// The type `ty` of the top-level function `name` of this input, once solved:
+/// its function types are in terms of its effect parameters.
+pub fn Unknowns.generalize(self, name: Str, ty: Ty) -> Ty {
+    let Some(known) = self.effects.function(name) else { return self.settled(ty) }
+    let own_effect = match self.effects.solved_function(name) {
+        Some(solved) if solved.always == None => Eff.Params(solved.deps),
+        _ => Eff.Suspends,
+    }
+    // Effect parameters in one class (one is passed to the other) become one:
+    // each call's are then one too.
+    let roots = known.params.iter().map(fn(p) { self.effects.find(p) }).to_list()
+    let first = roots.iter().map(fn(root) { place_of(roots, root).unwrap_or(0) }).to_list()
+    self.generalized(ty, Generalizing { name, known, own_effect, first })
+}
+
+fn Unknowns.generalized(self, ty: Ty, of: Generalizing) -> Ty {
+    self.or_default(ty).with(
+        fn(part) { self.generalized(part, of) },
+        effect: fn(eff) { match eff { .Node(n) => self.generalized_node(n, of), _ => eff } },
+    )
+}
+
+fn Unknowns.generalized_node(self, n: Int, of: Generalizing) -> Eff {
+    if n == of.known.own_node {
+        return of.canonical(of.own_effect)
+    }
+    match place_of(of.known.params, n) {
+        // A parameter's: itself, unless the function makes it suspend (passing
+        // it one that does), or it is one with another parameter (one is passed
+        // to the other).
+        Some(i) => if self.effects.why(n) != None { .Suspends } else { .Params([of.first[i]]) },
+        None => of.canonical(self.effects.settled_for(n, of.name)),
+    }
+}
+
+/// `eff` with each effect parameter replaced by the first of its class.
+fn Generalizing.canonical(self, eff: Eff) -> Eff {
+    let .Params(params) = eff else { return eff }
+    var firsts: List<Int> = []
+    for param in params {
+        if !firsts.contains(self.first[param]) {
+            firsts.push(self.first[param])
+        }
+    }
+    .Params(firsts.sort())
+}
+
+fn place_of(numbers: List<Int>, wanted: Int) -> Option<Int> { (0..numbers.len()).iter().find(fn(i) { numbers[i] == wanted }) }
+
+/// A copy, for a call at `at`, of the type `ty` of the function `name` of this
+/// input, whose effect is known only at the end. Its parameters' nodes are the
+/// call's. Every other node of its type (its own effect, and those of functions
+/// it gives back) gets a copy, which the call's arguments reach as the
+/// function's own parameters reach it.
+pub fn Unknowns.copied(self, ty: Ty, known: Provisional, name: Str, at: Pos) -> Ty {
+    let params = known.params.iter().map(fn(_) { self.effects.fresh() }).to_list()
+    var copies: Map<Int, Int> = Map()
+    for (node, copy) in known.params.iter().zip(params) {
+        copies.insert(node, copy)
+    }
+    let whole = self.resolve_deep(ty)
+    var outs: List<Copied> = []
+    for node in effect_nodes(whole) {
+        if !copies.contains_key(node) {
+            let copy = self.effects.fresh()
+            copies.insert(node, copy)
+            outs.push(Copied { node, copy })
+        }
+    }
+    if !copies.contains_key(known.own_node) {
+        outs.push(Copied { node: known.own_node, copy: self.effects.fresh() })
+    }
+    self.effects.pend(name, params, outs, at)
+    map_effects(whole, fn(eff) { match eff { .Node(n) => .Node(copies[n]), _ => eff } })
+}
+
+/// The nodes of the effects in `ty`, in order.
+fn effect_nodes(ty: Ty) -> List<Int> {
+    var nodes: List<Int> = []
+    for part in ty.parts() {
+        for node in effect_nodes(part) {
+            nodes.push(node)
+        }
+    }
+    if let .Fn { eff: .Node(n), .. } | .Iter { eff: .Node(n), .. } = ty {
+        nodes.push(n)
+    }
+    nodes
+}
+
+/// `ty` with each effect in it replaced by what `change` gives for it.
+fn map_effects(ty: Ty, change: fn(Eff) -> Eff) -> Ty { await ty.with(fn(part) { await map_effects(part, change) }, effect: change) }
+
+/// A copy, for a call at `at`, of the type `ty` of the function `name`, whose
+/// type `scheme` is known: with fresh nodes for its effect parameters, which
+/// reach one for its own effect.
+pub fn Unknowns.with_fresh_effects(self, ty: Ty, scheme: Scheme, name: Str, at: Pos) -> Ty {
+    let .Fn { params, ret, eff } = ty else { return ty }
+    let nodes = (0..scheme.effects).iter().map(fn(_) { self.effects.fresh() }).to_list()
+    let why = Why { at, what: name }
+    let reached = fn(from: List<Int>) {
+        let n = self.effects.fresh()
+        for param in from {
+            self.effects.edge(from: nodes[param], to: n, why)
+        }
+        Eff.Node(n)
+    }
+    let inner = fn(part: Ty) {
+        map_effects(part, fn(given) {
+            match given {
+                .Params(from) if from.len() == 1 => .Node(nodes[from[0]]),
+                .Params(from) if from.len() > 0 => reached(from),
+                _ => given,
+            }
+        })
+    }
+    let own_effect = match eff {
+        .Suspends => {
+            let n = self.effects.fresh()
+            self.effects.flag(n, why)
+            Eff.Node(n)
+        }
+        .Params(from) => reached(from),
+        .Node(_) => eff,
+    }
+    .Fn { params: params.iter().map(inner).to_list(), ret: inner(ret), eff: own_effect }
+}

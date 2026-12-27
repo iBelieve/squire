@@ -1,0 +1,77 @@
+// The interpreter's values as code that makes them: `squire expand` shows the value of each
+// const so.
+use @/as_code/in_quotes
+use @/literals/quoted_char
+use @/run_ints/shown_integer
+use @/run_value/{Fields, Value}
+use @/scope/own_name
+
+/// How long a value's code can be, to be shown.
+let LONGEST = 64 * 1024
+
+let TOO_LONG = "is too long to show"
+
+/// The value as code that makes it, or why there is none.
+pub fn Value.code(self) -> Result<Str, Str> {
+    let out = StrBuilder()
+    self.write_code(out)?
+    Ok(out.to_str())
+}
+
+fn Value.write_code(self, out: StrBuilder) -> Result<Nil, Str> {
+    match self {
+        .Nil => out.push("nil"),
+        .Bool(b) => out.push("{b}"),
+        .Integer { width: .S64, n } => out.push("{n}"),
+        .Integer { width, n } => out.push("{width.conversion()}({shown_integer(width, n)})"),
+        .Float(x) => out.push("{x}"),
+        .Char(c) => out.push(quoted_char(c)),
+        .Str(text) => out.push(in_quotes(text)),
+        .Range { start, end } => out.push("{start}..{end}"),
+        .Bytes(buffer) => {
+            if buffer.of.all.len() > LONGEST {
+                return Err(TOO_LONG)
+            }
+            out.push("bytes([{buffer.of.all.iter().map(fn(byte) { "u8({byte})" }).to_list().join(", ")}])")
+        }
+        .List(listed) => write_all(listed.of.all, open: "[", close: "]", out)?,
+        .Tuple(parts) => write_all(parts.values, open: "(", close: ")", out)?,
+        .Record(fields) => fields.write_code(own_name(fields.shape.name), out)?,
+        .Case { kind, holds, .. } => match holds {
+            .Nothing => out.push(case_code(kind.name)),
+            .One(held) => write_all([held], open: "{case_code(kind.name)}(", close: ")", out)?,
+            .Fields(fields) => fields.write_code(case_code(kind.name), out)?,
+        },
+        _ => return Err("holds what code cannot write"),
+    }
+    if out.byte_len() > LONGEST { Err(TOO_LONG) } else { Ok(nil) }
+}
+
+/// The name of an enum's case, as code calls it.
+pub fn case_code(name: Str) -> Str {
+    let Some((of, case)) = name.rsplit_once(".") else { return name }
+    if of == "Option" || of == "Result" { case } else { "{own_name(of)}.{case}" }
+}
+
+fn write_all(values: List<Value>, open: Str, close: Str, out: StrBuilder) -> Result<Nil, Str> {
+    out.push(open)
+    for (i, value) in values.iter().enumerate() {
+        if i > 0 {
+            out.push(", ")
+        }
+        value.write_code(out)?
+    }
+    out.push(close)
+    Ok(nil)
+}
+
+/// `Point {{ x: 1, y: 2 }}`.
+fn Fields.write_code(self, shown: Str, out: StrBuilder) -> Result<Nil, Str> {
+    out.push("{shown} {{")
+    for (i, (name, value)) in self.shape.names.iter().zip(self.values).enumerate() {
+        out.push("{if i > 0 { "," } else { "" }} {name}: ")
+        value.write_code(out)?
+    }
+    out.push(if self.values.len() == 0 { "}}" } else { " }}" })
+    Ok(nil)
+}

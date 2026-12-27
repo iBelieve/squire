@@ -8,3 +8,4 @@ You are in the user's zone. Try:
   squire build fib.sq      compile it to a component; then run fib.wasm
   write note.txt hello     save a file; write it again for a new version
   versions note.txt        its versions; revert note.txt 1
+  rm note.txt              deleted lists it; restore note.txt

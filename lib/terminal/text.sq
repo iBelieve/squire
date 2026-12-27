@@ -3,13 +3,17 @@
 pub fn printable(text: Str) -> Str {
     let out = StrBuilder()
     for c in text {
-        out.push_char(match c {
-            '\t' => ' ',
-            ' '..='~' => c,
-            _ => '?',
-        })
+        out.push_char(shown(c))
     }
     out.to_str()
+}
+
+fn shown(c: Char) -> Char {
+    match c {
+        '\t' => ' ',
+        ' '..='~' => c,
+        _ => '?',
+    }
 }
 
 /// `data` as text: UTF-8, or if it is not, its ASCII, with a `?` for each
@@ -28,39 +32,31 @@ pub fn decode(data: Bytes) -> Str {
 }
 
 /// `body` as lines of text for a terminal, each cut to `width` characters.
-pub fn text_lines(body: Bytes, width: Int) -> List<Str> {
+pub fn text_lines(body: Bytes, width: Int) -> List<Str>
+    requires width >= 0
+{
     let lines = decode(body).lines()
     lines.iter().map(fn(line) { cut(line, width) }).to_list()
 }
 
 /// The first `width` characters of `text`, made `printable`: for text from
 /// someone else, which can be long.
-pub fn cut(text: Str, width: Int) -> Str {
-    printable(text.byte_slice(start: 0, end: bytes_of(text, width)))
-}
-
-// How many bytes the first `n` characters of `text` take.
-fn bytes_of(text: Str, n: Int) -> Int {
-    text.chars().take(n).map(fn(c) { c.len_utf8() }).sum()
+pub fn cut(text: Str, width: Int) -> Str
+    requires width >= 0
+    ensures result.char_len() <= width
+{
+    let out = StrBuilder()
+    for c in text {
+        // Each is one byte now.
+        if out.byte_len() >= width { break }
+        out.push_char(shown(c))
+    }
+    out.to_str()
 }
 
 /// The words of `line`: what is between its spaces.
 pub fn words(line: Str) -> List<Str> {
     line.split(" ").iter().filter(fn(word) { word != "" }).to_list()
-}
-
-/// `text`, with spaces after it if it is shorter than `width` characters.
-pub fn pad_end(text: Str, width: Int) -> Str {
-    "{text}{spaces(width - text.char_len())}"
-}
-
-/// `text`, with spaces before it if it is shorter than `width` characters.
-pub fn pad_start(text: Str, width: Int) -> Str {
-    "{spaces(width - text.char_len())}{text}"
-}
-
-fn spaces(n: Int) -> Str {
-    (0..max(n, 0)).iter().map(fn(_) { " " }).to_list().join("")
 }
 
 test "lines are cut, and safe for a terminal" {
@@ -87,9 +83,4 @@ test "cut counts characters, not bytes" {
 test "words are what is between spaces" {
     assert_eq(words("  todo add  milk "), ["todo", "add", "milk"])
     assert_eq(words(" "), [])
-}
-
-test "padding fills up to a width, and never cuts" {
-    assert_eq([pad_end("ab", 4), pad_end("abcde", 4)], ["ab  ", "abcde"])
-    assert_eq([pad_start("12", 4), pad_start("12345", 4)], ["  12", "12345"])
 }

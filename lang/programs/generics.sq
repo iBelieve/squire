@@ -1,7 +1,7 @@
 // A generic record: its type arguments come from its fields.
 record Box<T> { value: T }
-let a = Box { value: 1 }
-let b = Box { value: "two" }
+const a = Box { value: 1 }
+const b = Box { value: "two" }
 print(a)
 print(b)
 print(a.value + 1)
@@ -11,7 +11,7 @@ print(b.value.byte_len())
 record Pair<A, B> { first: A, second: B }
 fn Pair<A, B>.swap(self) -> Pair<B, A> { Pair { first: self.second, second: self.first } }
 fn Pair<A, B>.first_or<C>(self, _other: C) -> A { self.first }
-let p = Pair { first: 1, second: "one" }
+const p = Pair { first: 1, second: "one" }
 let q = p.swap()
 print(q)
 print(q.first)
@@ -22,8 +22,8 @@ enum Chain<T> { Link(Node<T>), End }
 record Node<T> { head: T, tail: Chain<T> }
 fn Chain<T>.len(self) -> Int {
     match self {
-        Link(n) => 1 + n.tail.len(),
-        End => 0,
+        .Link(n) => 1 + n.tail.len(),
+        .End => 0,
     }
 }
 fn Chain<T>.to_list(self) -> List<T> {
@@ -32,19 +32,19 @@ fn Chain<T>.to_list(self) -> List<T> {
     var going = true
     while going {
         match at {
-            Link(n) => {
+            .Link(n) => {
                 out.push(n.head)
                 at = n.tail
             }
-            End => { going = false }
+            .End => { going = false }
         }
     }
     out
 }
-let c = Link(Node { head: 1, tail: Link(Node { head: 2, tail: End }) })
+const c = Chain.Link(Node { head: 1, tail: .Link(Node { head: 2, tail: .End }) })
 print(c.len())
 print(c.to_list())
-let s: Chain<Str> = End
+const s: Chain<Str> = .End
 print(s.len())
 ---
 // A generic class: a cell that can change.
@@ -78,12 +78,12 @@ print(twice(Box { value: Box { value: 8 } }))
 ---
 // Equality and matching look inside.
 enum Maybe<T> { Just(T), Nothing }
-let x = Just([1, 2])
-print(x == Just([1, 2]))
-print(x == Nothing)
+const x = Maybe.Just([1, 2])
+print(x == Maybe.Just([1, 2]))
+print(x == Maybe.Nothing)
 match x {
-    Just(xs) => print(xs.len()),
-    Nothing => print("none"),
+    Maybe.Just(xs) => print(xs.len()),
+    .Nothing => print("none"),
 }
 ---
 // A generic resource holds what it is given, and drops it.
@@ -122,22 +122,22 @@ let m = Table { keys: [1, 2], values: ["one", "two"] }.with(3, "three")
 print(m.get(2))
 print(m.get(5))
 print(total(m))
-let n: Table<Str, Bool> = Table { keys: [], values: [] }
+const n: Table<Str, Bool> = Table { keys: [], values: [] }
 print(n.with("abc", true).get("xyz"))
 ---
 // Types holding each other with fixed type arguments.
 record Person { name: Str, groups: List<Group<Person>> }
 record Group<T> { members: List<T>, owner: Option<Person> }
 enum Tree<T> { Leaf(T), Sizes(Tree<Int>) }
-let ada = Person { name: "Ada", groups: [] }
-let g = Group { members: [ada], owner: Some(ada) }
-let alan = Person { name: "Alan", groups: [g] }
+const ada = Person { name: "Ada", groups: [] }
+const g = Group { members: [ada], owner: Some(ada) }
+const alan = Person { name: "Alan", groups: [g] }
 print(alan.groups[0].members[0].name)
-let t: Tree<Str> = Sizes(Leaf(3))
+const t: Tree<Str> = .Sizes(.Leaf(3))
 match t {
-    Leaf(s) => print(s),
-    Sizes(inner) => match inner {
-        Leaf(n) => print(n + 1),
-        Sizes(_) => print("deeper"),
+    .Leaf(s) => print(s),
+    .Sizes(inner) => match inner {
+        .Leaf(n) => print(n + 1),
+        .Sizes(_) => print("deeper"),
     },
 }

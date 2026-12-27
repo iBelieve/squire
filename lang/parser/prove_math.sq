@@ -1,0 +1,493 @@
+// Numbers and strings, for the prover (prove.sq): what the operators give.
+use @/prove_changes/is_list
+use @/prove_fact/{all_of, all_told, any_of, any_told, Fact}
+use @/prove_number/{NOTHING, Number, ONE, most_of, number}
+use @/prove_rows/Limits
+use @/prove_state/State
+use @/prove_sum/{NO_SUM, Sum, sum_of, unknown, whole}
+use @/prove_value/{LONGEST, Part, Val, is_below, is_one}
+use @/prove_walk/{Product, Walk}
+use @/tree/Op
+use @/types/{INT, Ty, Width}
+use @/prove_fact/each_told
+
+/// How many other products one is compared with as it is first met.
+let MOST_PRODUCTS = 12
+
+/// What `a op b` gives, of two of the type `ty`.
+pub fn Walk.binary(self, s: State, op: Op, a: Val, b: Val, ty: Ty) -> Val {
+    if (op is .Equal | .NotEqual | .Less | .LessOrEqual | .Greater | .GreaterOrEqual) {
+        let fact = if (ty is .Integer(_) | .Char) { compared(op, a: self.number(a, ty), b: self.number(b, ty)) } else {
+            match op {
+                .Equal => self.same_values(a, b, ty),
+                .NotEqual => self.same_values(a, b, ty).map(Fact.not),
+                _ => None,
+            }
+        }
+        return .Bool(self.told(fact))
+    }
+    match ty {
+        .Integer(width) => self.math(s, op, a: self.number(a, ty), b: self.number(b, ty), width),
+        .Str => {
+            let all = self.thing(ty)
+            for part in [Part.ByteLen, Part.CharLen] {
+                let length = self.str_len(all, part)
+                let of_both = self.str_len(a, part).plus(1, self.str_len(b, part))
+                s.learn(of_both.and_then(fn(sum) { length.equals(sum) }))
+            }
+            all
+        }
+        _ if is_list(ty) => {
+            let length = self.len(a).plus(1, self.len(b))
+            self.new_list(ty, length)
+        }
+        _ => self.any(if (op is .Same | .NotSame) { .Bool } else { ty }),
+    }
+}
+
+fn compared(op: Op, a: Sum, b: Sum) -> Option<Fact> {
+    match op {
+        .Equal => a.equals(b),
+        .NotEqual => a.equals(b).map(Fact.not),
+        .Less => b.more_than(a),
+        .LessOrEqual => b.at_least(a),
+        .Greater => a.more_than(b),
+        _ => a.at_least(b),
+    }
+}
+
+fn Walk.math(self, s: State, op: Op, a: Sum, b: Sum, width: Width) -> Val {
+    match op {
+        .Add => self.fit(s, a.plus(1, b), width),
+        .Sub => self.fit(s, a.minus(b), width),
+        .Mul => {
+            let product = self.product(a, b)
+            if let Some(sum) = product and a.known() is None && b.known() is None {
+                learn_product(s, a, b, product: sum)
+            }
+            self.fit(s, product, width)
+        }
+        .Div | .Rem => {
+            self.can_divide(s, a, by: b, width, is_rest: op is .Rem)
+            self.learn_multiples(s, a, b)
+            let Some((quotient, rest)) = self.divide(a, by: b) else { return self.any(.Integer(width)) }
+            // What is known of these says something about a.
+            let all = self.product(quotient, b).and_then(fn(sum) { sum.plus(1, rest) })
+            if a.known() is None {
+                s.learn(all.and_then(fn(sum) { a.equals(sum) }))
+            }
+            .Int(if (op is .Div) { quotient } else { rest })
+        }
+        _ => self.bits(s, op, a, b, width),
+    }
+}
+
+/// It fails unless `a / by` can be told.
+fn Walk.can_divide(self, s: State, a: Sum, by: Sum, width: Width, is_rest: Bool) {
+    self.or_fails(s, by.equals(NO_SUM).map(Fact.not))
+    if width.signed() {
+        // The least number has no opposite.
+        let is_other = by.equals(whole(-1)).map(Fact.not)
+        if is_rest {
+            self.may_fail_unless(s, is_other)
+        } else {
+            self.or_fails(s, any_told([is_other, a.more_than(sum_of(width.least()))]))
+        }
+    }
+}
+
+/// What is known of `product`, which is `a * b`.
+fn learn_product(s: State, a: Sum, b: Sum, product: Sum) {
+    let two = [(a, b), (b, a)]
+    // Of two that are not negative, it is not either, and with the other 1 or more, at least as
+    // much as each.
+    for (x, y) in two {
+        s.learn(any_told([is_below(x, 0), is_below(y, 1), product.at_least(x)]))
+    }
+    s.learn(any_told([is_below(a, 0), is_below(b, 0), product.at_least(NO_SUM)]))
+    // One that is one of a few numbers: this is so many times the other.
+    for (x, y) in two {
+        for n in few_of(s, y) {
+            s.learn(any_told([y.equals(whole(n)).map(Fact.not), x.times(n).and_then(fn(times) { product.equals(times) })]))
+        }
+    }
+}
+
+/// The numbers that `sum`, an unknown, is known to be one of, if there are few.
+fn few_of(s: State, sum: Sum) -> List<Int> {
+    for one in s.facts.all {
+        if let .Any(sides) = one.fact and sides.len() <= 4 {
+            let each = sides.iter().map(fn(side) { is_then(side, sum) }).flatten().to_list()
+            if each.len() == sides.len() {
+                return each
+            }
+        }
+    }
+    []
+}
+
+/// The number that `sum` is, if all that `side` says is that.
+fn is_then(side: Fact, sum: Sum) -> Option<Int> {
+    let .Zero(zero) = side else { return None }
+    let less = sum.minus(zero)?.known()
+    let known = if less is Some(_) { less } else { zero.plus(1, sum)?.known() }
+    known?.small()
+}
+
+fn Walk.bits(self, s: State, op: Op, a: Sum, b: Sum, width: Width) -> Val {
+    let val = self.any(.Integer(width))
+    let .Int(out) = val else { return val }
+    match op {
+        .BitAnd => for (x, y) in [(a, b), (b, a)] {
+            // What has no sign takes the sign away.
+            s.learn(any_told([is_below(x, 0), all_told([out.at_least(NO_SUM), x.at_least(out)])]))
+            self.learn_mask(s, x, mask: y, out)
+        },
+        .BitOr | .BitXor => {
+            // `then` if both are not negative.
+            let is_so = fn(then: Option<Fact>) { s.learn(any_told([is_below(a, 0), is_below(b, 0), then])) }
+            is_so(a.plus(1, b).and_then(fn(sum) { sum.at_least(out) }))
+            is_so(out.at_least(NO_SUM))
+            self.learn_bits(s, a, b, out)
+            if (op is .BitOr) {
+                is_so(out.at_least(a))
+                is_so(out.at_least(b))
+            }
+        }
+        .ShiftLeft => {
+            self.shifts(s, b, width)
+            self.learn_power(s, a, by: b, out, width)
+            if let Some(by) = shift_of(b, width) and let Some(times) = a.times(1 << by) {
+                let fits = self.is_within(times, least: width.least(), most: width.most())
+                s.learn(any_told([fits.map(Fact.not), out.equals(times)]))
+            }
+        }
+        .ShiftRight => {
+            self.shifts(s, b, width)
+            if let Some(by) = shift_of(b, width) {
+                let rest = self.up_to((1 << by) - 1)
+                s.learn(out.times(1 << by).and_then(fn(sum) { a.equals(sum.plus(1, rest)?) }))
+            }
+        }
+        _ => {}
+    }
+    val
+}
+
+/// By how much, in a shift: more than the bits there are fails, or gives nothing, which is not
+/// looked into.
+fn Walk.shifts(self, s: State, by: Sum, width: Width) { self.within(s, by, least: NOTHING, most: number(width.bits() - 1)) }
+
+/// The number that it is, if that can be said to be so many times another.
+fn shift_of(by: Sum, width: Width) -> Option<Int> {
+    let n = by.known()?.small()?
+    if n >= 0 && n < width.bits() && n < 61 { Some(n) } else { None }
+}
+
+/// `x & 511` is what is left of `x / 512`.
+fn Walk.learn_mask(self, s: State, x: Sum, mask: Sum, out: Sum) {
+    if let Some(known) = mask.known() and let Some(n) = known.small() and n > 0 && n < 1 << 61 && (n + 1) & n == 0 {
+        let times = self.any_number().times(n + 1)
+        s.learn(times.and_then(fn(sum) { x.equals(sum.plus(1, out)?) }))
+    }
+}
+
+/// `out`, which is `a | b` or `a ^ b`, has no more bits than the longer of them.
+fn Walk.learn_bits(self, s: State, a: Sum, b: Sum, out: Sum) {
+    let largest = Width.U64.most()
+    let most_in = fn(sum: Sum) {
+        match self.unknowns.limits(sum) {
+            Limits { least: Some(least), most: Some(most) } if !least.is_negative() && !most.is_negative() && !largest.is_less(than: most) => Some(most),
+            _ => None,
+        }
+    }
+    if let Some(one) = most_in(a) and let Some(other) = most_in(b) {
+        let top = most_of(one, other)
+        var power = ONE
+        while !top.is_less(than: power) {
+            power = power.times(2).unwrap_or(power)
+        }
+        s.learn(whole(-1).plus(1, sum_of(power)).unwrap_or(NO_SUM).at_least(out))
+    }
+}
+
+/// `1024 << n`, with n of 0 to 5, is one of six numbers.
+fn Walk.learn_power(self, s: State, a: Sum, by: Sum, out: Sum, width: Width) {
+    let Some(known) = a.known() else { return nil }
+    let Some(one) = known.small() else { return nil }
+    if one <= 0 || by.known() is Some(_) || !self.follows(s, by.at_least(NO_SUM)) {
+        return nil
+    }
+    let is_most = fn(n: Int) { self.follows(s, whole(n).at_least(by)) }
+    var most = 31
+    if !is_most(most) {
+        return nil
+    }
+    var least = 0
+    while least < most {
+        let middle = (least + most) / 2
+        if is_most(middle) {
+            most = middle
+        } else {
+            least = middle + 1
+        }
+    }
+    if let Some(highest) = known.times(1 << most) and !width.most().is_less(than: highest) {
+        let times = self.between(least: ONE, most: number(1 << most)).times(one)
+        s.learn(times.and_then(fn(sum) { out.equals(sum) }))
+    }
+}
+
+// Products and quotients.
+
+/// `a * b`: the product of two unknowns is another, always the same.
+pub fn Walk.product(self, a: Sum, b: Sum) -> Option<Sum> symmetric(a, b) {
+    if a.terms.len() * b.terms.len() > 36 {
+        return None
+    }
+    var out = a.times(b.constant.small()?)?.plus(a.constant.small()?, b)?
+    // Both have a.constant * b.constant.
+    out = out.minus(sum_of(a.constant.times_number(b.constant)?))?
+    for i in 0..a.terms.len() / 2 {
+        for j in 0..b.terms.len() / 2 {
+            let times = number(a.terms[i * 2 + 1]).times(b.terms[j * 2 + 1])?.small()?
+            out = out.plus(times, unknown(self.product_of(a.terms[i * 2], b.terms[j * 2])))?
+        }
+    }
+    Some(out)
+}
+
+fn Walk.product_of(self, a: Int, b: Int) -> Int symmetric(a, b) {
+    let key = (min(a, b), max(a, b))
+    if let Some(known) = self.products.get(key) {
+        return known
+    }
+    let product = Product { x: key.0, y: key.1, is: self.unknowns.new_one() }
+    self.products.insert(key, product.is)
+    self.define_product(product)
+    self.each_product.push(product)
+    product.is
+}
+
+/// Say what is always true of the product.
+fn Walk.define_product(self, product: Product) {
+    let say = fn(facts: List<Option<Fact>>) { self.defines(product.is, any_told(facts)) }
+    let is = unknown(product.is)
+    let x = unknown(product.x)
+    let y = unknown(product.y)
+    say([is_below(x, 0), is_below(y, 0), is.at_least(NO_SUM)])
+    say([x.more_than(NO_SUM), is_below(y, 0), NO_SUM.at_least(is)])
+    say([y.more_than(NO_SUM), is_below(x, 0), NO_SUM.at_least(is)])
+    say([is_below(x, 0), is_below(y, 1), is.at_least(x)])
+    say([is_below(y, 0), is_below(x, 1), is.at_least(y)])
+    // As much as with the least y there is, and the most.
+    for (one, other) in [(x, y), (y, x)] {
+        let Limits { least, most } = self.unknowns.limits(other)
+        let times = fn(n: Option<Number>) { one.times(n?.small()?) }
+        say([is_below(one, 0), times(least).and_then(fn(sum) { is.at_least(sum) })])
+        say([is_below(one, 0), times(most).and_then(fn(sum) { sum.at_least(is) })])
+    }
+    self.compare_products(product)
+}
+
+/// Of x * z and y * z, with z more than 0, the one with the larger factor is larger, by z or
+/// more.
+fn Walk.compare_products(self, product: Product) {
+    var left = MOST_PRODUCTS
+    for other in self.each_product.rev() {
+        for (x, z) in [(product.x, product.y), (product.y, product.x)] {
+            let y = if other.x == z { other.y } else if other.y == z { other.x } else { continue }
+            if y == x || left == 0 {
+                continue
+            }
+            left -= 1
+            let one = Product { x, y: z, is: product.is }
+            let two = Product { x: y, y: z, is: other.is }
+            self.larger_product(product.is, one: one, than: two)
+            self.larger_product(product.is, one: two, than: one)
+        }
+    }
+}
+
+/// Say about `x` that the product `one` is more than `than`, if its first factor is. They have
+/// the second in common.
+fn Walk.larger_product(self, x: Int, one: Product, than: Product) {
+    let first = unknown(one.is)
+    let second = unknown(than.is)
+    let z = unknown(one.y)
+    let is_not = is_below(z, 1)
+    let by_more = first.minus(second).and_then(fn(by) { by.at_least(z) })
+    self.defines(x, any_told([is_not, unknown(than.x).at_least(unknown(one.x)), by_more]))
+    self.defines(x, any_told([is_not, unknown(than.x).more_than(unknown(one.x)), first.at_least(second)]))
+}
+
+/// Of the products in `a`, which is divided by the number `b`: one of a multiple of `b` is a
+/// multiple too.
+fn Walk.learn_multiples(self, s: State, a: Sum, b: Sum) {
+    let Some(known) = b.known() else { return nil }
+    let Some(by) = known.small() else { return nil }
+    if by <= 1 {
+        return nil
+    }
+    for i in 0..a.terms.len() / 2 {
+        let xy = a.terms[i * 2]
+        if a.terms[i * 2 + 1] % by == 0 {
+            continue
+        }
+        let Some(product) = self.each_product.iter().find(fn(one) { one.is == xy }) else { continue }
+        for factor in [product.x, product.y] {
+            if self.is_multiple(s, unknown(factor), by) {
+                s.learn(self.multiple(x: xy, by))
+                break
+            }
+        }
+    }
+}
+
+/// That `x` is a multiple of `by`.
+pub fn Walk.multiple(self, x: Int, by: Int) -> Option<Fact> {
+    let times = self.any_number()
+    unknown(x).equals(times.times(by)?)
+}
+
+/// Whether `sum` is sure to be a multiple of `by`.
+pub fn Walk.is_multiple(self, s: State, sum: Sum, by: Int) -> Bool {
+    let Some((_, rest)) = self.divide(a: sum, by: whole(by)) else { return false }
+    self.follows(s, rest.equals(NO_SUM))
+}
+
+/// What is so of `quotient`, which is `a / by`, and of `rest`, which is `a % by`.
+fn Walk.divided(self, a: Sum, by: Sum, quotient: Sum, rest: Sum) -> Option<List<Fact>> {
+    let all = self.product(quotient, by).and_then(fn(whole) { whole.plus(1, rest) })?
+    let is_down = a.at_least(NO_SUM).map(Fact.not)
+    let is_not_positive = by.more_than(NO_SUM).map(Fact.not)
+    each_told([
+        a.equals(all),
+        any_told([is_not_positive, all_told([by.more_than(rest), by.times(-1).and_then(fn(least) { rest.more_than(least) })])]),
+        // What is left has the sign of a.
+        any_told([is_down, rest.at_least(NO_SUM)]),
+        any_told([a.at_least(NO_SUM), NO_SUM.at_least(rest)]),
+        any_told([is_not_positive, is_down, all_told([quotient.at_least(NO_SUM), a.at_least(quotient)])]),
+    ])
+}
+
+/// `a / by` and `a % by`, which round toward zero.
+fn Walk.divide(self, a: Sum, by: Sum) -> Option<(Sum, Sum)> {
+    if let Some(n) = a.known() and let Some(m) = by.known() {
+        let (quotient, rest) = divide_numbers(a: n, by: m)?
+        return Some((sum_of(quotient), sum_of(rest)))
+    }
+    let key = (a, by)
+    if let Some(known) = self.quotients.get(key) {
+        return Some(known)
+    }
+    let q = self.unknowns.new_one()
+    let r = self.unknowns.new_one()
+    let quotient = unknown(q)
+    let rest = unknown(r)
+    let facts = self.divided(a, by, quotient, rest)?
+    // If it is divided by 0 there is no such number, but then the code fails.
+    let is_none = by.equals(NO_SUM)?
+    for fact in facts {
+        self.unknowns.define(q, any_of([is_none, fact]))
+        self.unknowns.define(r, any_of([is_none, fact]))
+    }
+    self.quotients.insert(key, (quotient, rest))
+    Some((quotient, rest))
+}
+
+fn divide_numbers(a: Number, by: Number) -> Option<(Number, Number)> {
+    let n = by.small()?
+    if n == 0 || n < -(1 << 62) {
+        return None
+    }
+    let size = if a.is_negative() { a.minus() } else { a }
+    let (quotient, rest) = size.split(n.abs())
+    Some((
+        if a.is_negative() != (n < 0) { quotient.minus() } else { quotient },
+        if a.is_negative() { number(rest).minus() } else { number(rest) },
+    ))
+}
+
+// Strings.
+
+/// The string that `text` in the code is.
+pub fn Walk.literal(self, text: Str) -> Val {
+    if let Some(n) = self.strings.get(text) {
+        return .Thing { n, ty: .Str }
+    }
+    let val = self.thing(.Str)
+    if let .Thing { n, .. } = val {
+        self.strings.insert(text, n)
+        self.literals.insert(n)
+        self.things[n].set(.ByteLen, .Int(whole(text.byte_len())))
+        self.things[n].set(.CharLen, .Int(whole(text.char_len())))
+    }
+    val
+}
+
+/// The length of the string `val`, in bytes or characters.
+pub fn Walk.str_len(self, val: Val, part: Part) -> Sum {
+    let .Thing { n, .. } = val else { return self.up_to(LONGEST) }
+    if let Some(.Int(known)) = self.things[n].get(part) {
+        return known
+    }
+    let length = self.int(self.part(n, part, INT))
+    // A character is 1 to 4 bytes.
+    let in_bytes = part is .ByteLen
+    let other = self.str_len(val, if in_bytes { .CharLen } else { .ByteLen })
+    let (data, chars) = if in_bytes { (length, other) } else { (other, length) }
+    if let Some(x) = length.only() {
+        self.defines(x, all_told([data.at_least(chars), chars.times(4).and_then(fn(most) { most.at_least(data) })]))
+    }
+    length
+}
+
+/// What says that two strings are the same.
+pub fn Walk.same_str(self, a: Val, b: Val) -> Fact symmetric(a, b) {
+    let .Thing { n: first, .. } = a else { return self.any_truth() }
+    let .Thing { n: second, .. } = b else { return self.any_truth() }
+    if first == second {
+        return .True
+    }
+    if self.literals.contains(first) && self.literals.contains(second) {
+        return .False
+    }
+    let length = self.str_len(a, .ByteLen)
+    let other = self.str_len(b, .ByteLen)
+    // Only one string has no bytes.
+    if length == NO_SUM || other == NO_SUM {
+        return length.equals(other).unwrap_or(.False)
+    }
+    let key = (min(first, second), max(first, second))
+    if let Some(known) = self.equal.get(key) {
+        return is_one(known)
+    }
+    let x = self.unknowns.within(Limits { least: Some(NOTHING), most: Some(ONE) })
+    self.equal.insert(key, x)
+    self.defines(x, any_told([NO_SUM.at_least(unknown(x)), length.equals(other)]))
+    is_one(x)
+}
+
+/// What says that `a == b`, of a type other than numbers, if it can be told.
+fn Walk.same_values(self, a: Val, b: Val, ty: Ty) -> Option<Fact> symmetric(a, b) {
+    match ty {
+        .Bool => {
+            let first = self.truth(a)
+            let second = self.truth(b)
+            Some(any_of([all_of([first, second]), all_of([first.not(), second.not()])]))
+        }
+        .Str => Some(self.same_str(a, b)),
+        .Named { name, .. } if self.program.known.cases_of(name).len() > 0 => {
+            // With a case that holds nothing, which one it is says all.
+            if let Some(which) = self.empty_case(a) { self.case_of(b).equals(which) } else { self.case_of(a).equals(self.empty_case(b)?) }
+        }
+        _ => None,
+    }
+}
+
+/// The case that `val` is, if it is known, and holds nothing.
+fn Walk.empty_case(self, val: Val) -> Option<Sum> {
+    let .Case { which, ty, .. } = val else { return None }
+    if self.program.known.held_types(ty, which.known()?.small()?).len() == 0 { Some(which) } else { None }
+}

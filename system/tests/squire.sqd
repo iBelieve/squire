@@ -1,0 +1,61 @@
+schema squire:init-service/graph/Graph
+
+// Components written in Squire, compiled by squire-mkimage. A client app adds to
+// and reads the to-do service of system/boot.sqd, through an instance of its
+// own (init loads services/todo/todo.wasm once, so it is not compiled again).
+// tools/qemu-test.sh checks what it prints.
+instance "todo-list" {
+    component: "services/todo/todo.wasm"
+    link console { from: .Kernel }
+}
+
+instance "todo-client" {
+    component: "system/tests/todo-client.wasm"
+    link console { from: .Kernel }
+    link entropy { from: .Nothing }
+    link todos { from: .Instance("todo-list") }
+    run { arg milk, arg eggs }
+}
+
+// Two services that provide the same interface, each with folders of its own,
+// and a client that uses every provider there is. It has one of them trap,
+// which is not restarted.
+instance "red-drive" {
+    component: "system/tests/drive.wasm"
+}
+
+instance "blue-drive" {
+    component: "system/tests/drive.wasm"
+}
+
+instance "drive-client" {
+    component: "system/tests/drive-client.wasm"
+    link console { from: .Kernel }
+    link drive { from: .Every(["red-drive", "blue-drive"]) }
+    link drives { from: .Every(["red-drive", "blue-drive"]) }
+    run
+}
+
+// The same client, where nothing provides any.
+instance "no-drive-client" {
+    component: "system/tests/drive-client.wasm"
+    link console { from: .Kernel }
+    link drive { from: .Every([]) }
+    link drives { from: .Every([]) }
+    run
+}
+
+// A service whose calls overlap, and a client that makes several at once.
+// The service traps while two wait, and is not restarted.
+instance alarm {
+    component: "system/tests/alarm.wasm"
+    link console { from: .Kernel }
+    link timer { from: .Kernel }
+}
+
+instance "alarm-client" {
+    component: "system/tests/alarm-client.wasm"
+    link console { from: .Kernel }
+    link alarm { from: .Instance("alarm") }
+    run
+}

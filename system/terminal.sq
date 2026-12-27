@@ -1,0 +1,141 @@
+// The terminal on the serial port: it passes what is typed there on to a
+// shell (system/shell), and shows what the shell does.
+//
+// It reads the port also while the shell runs a command, so that Ctrl-C can
+// stop it. What else is typed meanwhile the shell keeps for after it.
+//
+// When the port's driver traps (Ctrl-\ makes it), the read in progress fails
+// with an error rather than a trap: the terminal says so on the console and
+// carries on, and its next calls reach the driver the kernel restarted. If
+// the port keeps failing, the terminal gives up. When the shell traps, it
+// opens another.
+use squire:serial/Port
+use squire:shells/Shells
+
+// How many reads in a row may fail before the terminal gives up.
+const MAX_FAILURES = 3
+
+const CTRL_C = u8(0x03)
+
+// The shell, which both tasks use at once. None before the first.
+var shell: Option<Shell> = None
+// What it does, as it answered last. Over without a shell, or once it failed.
+var doing: Doing = .Over
+// How many of its answers are shown.
+var answers: U64 = 0
+// Whether it is taking what was typed. It takes one thing at a time.
+var is_busy = false
+// What was typed after the line that ended the last shell, for the next.
+var unread = bytes(0)
+
+fn run(_args: List<Str>) -> Result<Nil, Str> {
+    await first_of([read_keys, run_commands])
+}
+
+// Pass on what is typed, until the port fails too often.
+fn read_keys() -> Result<Nil, Str> {
+    var failures = 0
+    while failures < MAX_FAILURES {
+        match await Port.read() {
+            Ok(typed) => {
+                failures = 0
+                await press(typed)
+            }
+            Err(e) => {
+                failures += 1
+                print("lost the serial port, trying again: {e}")
+                await renew_prompt()
+            }
+        }
+    }
+    Err("the serial port failed {failures} times in a row")
+}
+
+// Run what is entered, in one shell after another.
+fn run_commands() -> Result<Nil, Str> {
+    while true {
+        await until doing != .Waiting && !is_busy
+        if doing == .Over {
+            shell = Some(await Shells.open(true)?)
+            answers = 0
+            doing = .Waiting
+            // It greets, also without keys.
+            await pass_on(replace(unread, bytes(0)))
+        } else {
+            await run_more()
+        }
+    }
+}
+
+// Run the command, or wait for more of what it shows.
+fn run_more() {
+    let result = match shell {
+        Some(open) => await open.more(),
+        None => Err("there is none"),
+    }
+    match result {
+        Ok(shown) => await show(shown),
+        Err(e) => lose_shell(e),
+    }
+}
+
+// Pass `keys` on to the shell, once there is one and it has taken what came
+// before.
+fn press(keys: Bytes) {
+    await until !is_busy && doing != .Over
+    await pass_on(keys)
+}
+
+// Have the shell show a new prompt, if it waits for a line: what the console
+// printed put the cursor on a line of its own. A Ctrl-C does it, which would
+// stop a command.
+fn renew_prompt() {
+    await until !is_busy && doing != .Over
+    if doing == .Waiting { await pass_on(bytes([CTRL_C])) }
+}
+
+// The shell takes `keys`: show its answer.
+fn pass_on(keys: Bytes) {
+    is_busy = true
+    let result = match shell {
+        Some(open) => await open.typed(keys),
+        None => Err("there is none"),
+    }
+    match result {
+        Ok(shown) => await show(shown),
+        Err(e) => lose_shell(e),
+    }
+    is_busy = false
+}
+
+// Show the shell's answer, after those that it gave before: one to
+// `run_more` can come later than the next to `pass_on`.
+fn show(shown: Shown) {
+    await until answers == shown.number || doing == .Over
+    // The one before never comes, as the shell failed.
+    if answers != shown.number { return nil }
+    answers += 1
+    // One that failed since stays over.
+    if doing != .Over { doing = shown.doing }
+    unread = bytes(shown.unread)
+    write(shown.text)
+}
+
+// The shell failed. `run_commands` opens another.
+fn lose_shell(why: Str) {
+    // It fails both calls that are under way, but once is enough to say.
+    if doing != .Over { print("lost the shell, starting another: {why}") }
+    doing = .Over
+}
+
+// Send `text` to the terminal. If the port fails, say so on the console:
+// the next read finds out whether it is back.
+fn write(text: Str) {
+    if text.byte_len() == 0 {
+        return nil
+    }
+    match Port.write(bytes(text)) {
+        Ok(_) => {}
+        Err(e) => print("cannot write to the serial port: {e}"),
+    }
+}

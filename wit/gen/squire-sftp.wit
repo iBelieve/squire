@@ -1,0 +1,15 @@
+// Generated from components/sftp by squire-mkimage (squire-mkimage wit). Do not edit:
+// change components/sftp and run it again.
+package squire:sftp@0.1.0;
+
+/// SFTP, for whoever has the connection to the client.
+interface sftp {
+  /// Serve a client: `requests` is what it sends, and the answers come out.
+  /// Both are cut into parts anywhere. It ends when `requests` does, or
+  /// with an error if the client breaks the protocol. What the client did
+  /// not close by then is not saved.
+  ///
+  /// The result is an error only if this component fails: the caller goes
+  /// on then.
+  serve: async func(requests: tuple<stream<u8>, future<result<_, string>>>) -> result<tuple<stream<u8>, future<result<_, string>>>, string>;
+}

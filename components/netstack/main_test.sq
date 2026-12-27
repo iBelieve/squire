@@ -1,0 +1,350 @@
+// Tests of main.sq.
+use @/dhcp/{DISCOVER, GIVEN, OFFER}
+use @/dhcp_test/said
+use @/wire/{Datagram as Asked, Packet, framed}
+use @/stack_test/stack as stack_of
+
+// A card on a network with a DHCP server, and a machine that repeats what
+// comes to its port 7. That is a stack of its own.
+fake Link {
+    const FAR = u32(0x0a00_0202)
+    var far = stack_of(FAR, name: 9)
+    var far_port = far.listen(7).ok()
+    var echoing: List<Tcp> = []
+    // What the DHCP server says next, if there is one.
+    var has_dhcp = true
+    var given: List<Bytes> = []
+    var is_broken = false
+    var so_far = u64(0)
+    // How many more frames the link has room for.
+    var room = 100000
+    // Whether it has room for 16 more each time that time passes.
+    var is_slow = false
+    // Whether it fails once it has no room.
+    var fails_when_full = false
+    // Whether it loses all that is sent.
+    var is_lossy = false
+    // Whether frames for nobody keep coming.
+    var is_noisy = false
+    // How many bytes the other machine has repeated, and how often the stack
+    // asked for frames.
+    var repeated = 0
+    var asked = 0
+    // How many frames the link took.
+    var taken = 0
+
+    fn mac() -> Result<Bytes, Str> { Ok(bytes("nearby")) }
+
+    fn send(frame: Bytes) -> Result<Bool, Str> {
+        if is_broken { return Err("it is broken") }
+        if room == 0 { return if fails_when_full { Err("it is full") } else { Ok(false) } }
+        room -= 1
+        taken += 1
+        if is_lossy { return Ok(true) }
+        let _ = far.take(frame, now())
+        if has_dhcp { Link.give(frame) }
+        Link.run_far()
+        Ok(true)
+    }
+
+    // Answer as a DHCP server, if that is asked.
+    fn give(frame: Bytes) {
+        let asked = Packet.from_bytes(frame, 14).and_then(Asked.from_packet)
+        if let (Ok(datagram), Some(near)) = (asked, started) and datagram.target == 67 {
+            let kind = if int(datagram.data[242]) == DISCOVER { OFFER } else { GIVEN }
+            let answer = Asked { source: 67, target: 68, data: said(near.dhcp, kind: kind, time: 1000) }
+            let packet = answer.packet(source: FAR, target: 0xffff_ffff)
+            given.push(framed(0x800, source: far.mac, target: near.mac, data: packet.to_bytes(1)))
+        }
+    }
+
+    // Let the other machine do what it has to now.
+    fn run_far() {
+        if let Some(port) = far_port and let Some(called) = far.accept(port) {
+            echoing.push(called)
+        }
+        for tcp in echoing {
+            match tcp.receive(1000) {
+                Ok(Some(data)) => {
+                    repeated += data.len()
+                    let _ = tcp.send(data)
+                }
+                _ => tcp.close(),
+            }
+        }
+        far.work(now())
+        given = given + far.take_frames()
+    }
+
+    fn receive() -> Result<Received, Str> {
+        if is_broken { return Err("it is broken") }
+        asked += 1
+        if is_noisy {
+            time += 1_000_000
+            given.push(bytes(60))
+        }
+        let frames = take(given)
+        so_far += u64(frames.len())
+        Ok(Received { frames, so_far })
+    }
+
+    fn arrival(seen: U64) -> Result<Nil, Str> {
+        await until is_broken || is_noisy || given.len() > 0 || seen != so_far
+        if is_broken { Err("it is broken") } else { Ok(nil) }
+    }
+
+    // A connection to `port` of the machine that repeats.
+    fn connected(port: Int) -> Result<TcpConnection, Str> {
+        let _ = await Sockets.current_settings()?
+        let connection = Sockets.tcp_connect(to_address(FAR), u16(port))?
+        while !await connection.established()? {}
+        Ok(connection)
+    }
+}
+
+fake Entropy {
+    fn read(len: U32) -> Result<Bytes, Str> { Ok(bytes(int(len))) }
+}
+
+fake Clock {
+    var time = u64(1_000_000_000)
+
+    fn now() -> U64 { time }
+}
+
+// Time passes only while someone waits for it.
+fake Timer {
+    fn wait_for(ns: U64) {
+        let end = time + ns
+        while time < end {
+            time += min(end - time, 1_000_000)
+            if is_slow { room = 16 }
+            Link.run_far()
+            await yield_now()
+        }
+    }
+}
+
+test "it gets an address when it is first used" {
+    let settings = await Sockets.current_settings()?.ok_or("it has none")?
+    assert_eq((settings.address, settings.prefix_len), (Ipv4Address { a: 10, b: 0, c: 2, d: 15 }, u8(24)))
+    assert_eq((settings.gateway, settings.dns_servers), (Some(to_address(FAR)), [to_address(FAR + 1)]))
+}
+
+test "without a DHCP server, calls end empty-handed after a second" {
+    has_dhcp = false
+    let start = time
+    assert_eq(await Sockets.current_settings()?, None)
+    assert(time - start is 900_000_000..=1_010_000_000, "after {time - start} ns")
+    assert_eq(Sockets.tcp_connect(to_address(FAR), 7).map(fn(_) { nil }), Err("the network stack has no address yet"))
+}
+
+test "a connection carries bytes there and back" {
+    let connection = await Link.connected(7)?
+    assert(await connection.has_room()?, "it is empty")
+    assert_eq(connection.send(bytes("hello"))?, u32(5))
+    var come = bytes(0)
+    while come.len() < 5 {
+        if let Some(more) = await connection.receive(3)? { come.push_bytes(more) }
+    }
+    assert_eq(come.utf8(), Some("hello"))
+    assert_eq(connection.take(9)?, Some(bytes(0)))
+    let start = time
+    assert_eq(await connection.receive(9)?, Some(bytes(0)))
+    assert(time - start is 900_000_000..=1_010_000_000, "after {time - start} ns")
+    connection.close()?
+    while let Some(more) = await connection.receive(9)? { assert_eq(more, bytes(0)) }
+    assert_eq(connection.take(9)?, None)
+    drop(connection)
+    assert_eq(handles, 0)
+}
+
+test "a port that nobody has refuses" {
+    let _ = await Sockets.current_settings()?
+    assert_eq((await Link.connected(8)).map(fn(_) { nil }), Err("the connection was refused"))
+}
+
+test "a connection from outside is accepted, and answers" {
+    let _ = await Sockets.current_settings()?
+    let listener = Listen.tcp_listen(22)?
+    assert(await listener.accept()? is None, "nobody called")
+    let caller = far.connect(0x0a00_020f, 22, now())?
+    let accepted = await listener.accept()?.ok_or("nobody called")?
+    assert_eq(accepted.peer()?, "10.0.2.2:{caller.local_port}")
+    assert(await accepted.has_room()?, "it is empty")
+    assert_eq(accepted.send(bytes("hi"))?, u32(2))
+    assert_eq(caller.send(bytes("ho"))?, 2)
+    assert_eq(await accepted.receive(9)?, Some(bytes("ho")))
+    accepted.close()?
+    let _ = await listener.accept()?
+    assert_eq((caller.receive(9)?, caller.receive(9)?), (Some(bytes("hi")), None))
+    assert_eq(handles, 2)
+    drop(accepted)
+    drop(listener)
+    assert_eq(handles, 0)
+    // The port is free again.
+    let _again = Listen.tcp_listen(22)?
+}
+
+test "datagrams arrive one at a time" {
+    let _ = await Sockets.current_settings()?
+    let socket = Sockets.udp_bind()?
+    let theirs = far.bind()?
+    await socket.send_to(to_address(FAR), theirs.port, bytes("a"))?
+    let _ = await socket.receive_from()?
+    let got = theirs.next().ok_or("nothing came")?
+    for text in ["b", "c"] { far.send_to(theirs, got.address, got.port, bytes(text), now())? }
+    for text in ["b", "c"] {
+        assert_eq(await socket.receive_from()?.map(fn(one) { (one.address, one.port, one.data) }), Some((to_address(FAR), theirs.port, bytes(text))))
+    }
+    drop(socket)
+    assert_eq(handles, 0)
+}
+
+test "a large datagram goes whole, though the card takes a little at a time" {
+    let _ = await Sockets.current_settings()?
+    let socket = Sockets.udp_bind()?
+    let theirs = far.bind()?
+    is_slow = true
+    room = 16
+    await socket.send_to(to_address(FAR), theirs.port, bytes(60_000))?
+    await socket.send_to(to_address(FAR), theirs.port, bytes(50_000))?
+    // The last frames are with the other machine already.
+    let sizes = [theirs.next(), theirs.next()].iter().map(fn(got) { got.map(fn(one) { one.data.len() }) }).to_list()
+    assert_eq(sizes, [Some(60_000), Some(50_000)])
+}
+
+test "a datagram that the card takes a part of was not sent" {
+    let _ = await Sockets.current_settings()?
+    let socket = Sockets.udp_bind()?
+    let theirs = far.bind()?
+    await socket.send_to(to_address(FAR), theirs.port, bytes("a"))?
+    let _ = theirs.next()
+    room = 16
+    fails_when_full = true
+    assert_eq(await socket.send_to(to_address(FAR), theirs.port, bytes(60_000)), Err("the network driver failed: it is full"))
+    // The rest goes once the driver works again.
+    room = 1000
+    await Timer.wait_for(2_000_000_000)
+    assert_eq(theirs.next().map(fn(got) { got.data.len() }), Some(60_000))
+}
+
+test "a connection that others left no room has its turn soon" {
+    var connections: List<TcpConnection> = []
+    for _ in 0..9 { connections.push(await Link.connected(7)?) }
+    // They have 10 segments each to send, more than the stack keeps, and
+    // nothing that comes in has it look again.
+    is_lossy = true
+    taken = 0
+    for connection in connections { let _ = connection.tcp.send(bytes(14_600))? }
+    turn(stack()?)?
+    assert_eq(taken, 64)
+    await Timer.wait_for(50_000_000)
+    assert_eq(taken, 90)
+}
+
+test "a call that waits holds up no other" {
+    let connection = await Link.connected(7)?
+    let ends = await at_once([
+        fn() {
+            let _ = await Sockets.current_settings()
+            time
+        },
+        fn() {
+            let quiet = Sockets.udp_bind()
+            if let Ok(socket) = quiet { let _ = await socket.receive_from() }
+            time
+        }
+    ])
+    assert(ends[0] < ends[1] - 800_000_000, "{ends}")
+    is_noisy = true
+    let start = time
+    let socket = Sockets.udp_bind()?
+    assert(await socket.receive_from()? is None, "that was for nobody")
+    assert(time - start < 1_100_000_000, "it took {time - start} ns")
+    drop(connection)
+}
+
+test "it sends again what got lost though nobody calls" {
+    let connection = await Link.connected(7)?
+    is_lossy = true
+    let _ = connection.send(bytes("hello"))?
+    is_lossy = false
+    assert_eq(repeated, 0)
+    await Timer.wait_for(3_000_000_000)
+    assert_eq(repeated, 5)
+    // Nor does it take a call to end a connection.
+    is_lossy = true
+    drop(connection)
+    is_lossy = false
+    await Timer.wait_for(3_000_000_000)
+    assert(echoing[0].phase is .Resting | .Over, "it is open")
+}
+
+test "it answers though nobody calls" {
+    let _ = await Sockets.current_settings()?
+    let _listener = Listen.tcp_listen(22)?
+    let caller = far.connect(0x0a00_020f, 22, now())?
+    await Timer.wait_for(100_000_000)
+    assert_eq(caller.established(), Ok(true))
+}
+
+test "it sleeps when there is nothing to do" {
+    let _ = await Sockets.current_settings()?
+    await Timer.wait_for(2_000_000_000)
+    asked = 0
+    await Timer.wait_for(5_000_000_000)
+    assert_eq(asked, 0)
+    // A call that waits takes its first turn, and the one that ends it.
+    let _ = await Sockets.udp_bind()?.receive_from()?
+    assert(asked <= 3, "it asked {asked} times")
+}
+
+fn break_soon() {
+    await Timer.wait_for(100_000_000)
+    is_broken = true
+}
+
+test "it goes on once the driver works again" {
+    let connection = await Link.connected(7)?
+    let breaking = start break_soon()
+    assert_eq(await connection.receive(9), Err("the network driver failed: it is broken"))
+    await breaking.result()
+    assert_eq(connection.send(bytes("x")), Ok(u32(1)))
+    await Timer.wait_for(5_000_000_000)
+    assert_eq(repeated, 0)
+    is_broken = false
+    // Nobody has to call for that.
+    await Timer.wait_for(5_000_000_000)
+    assert_eq(repeated, 1)
+    assert_eq(await connection.receive(9)?, Some(bytes("x")))
+}
+
+test "a call has what it waits for, though the driver fails with that" {
+    let _ = await Sockets.current_settings()?
+    let breaking = start break_soon()
+    await wait(stack()?, fn() { failure is Some(_) })?
+    await breaking.result()
+}
+
+test "a driver that fails fails the call" {
+    let connection = await Link.connected(7)?
+    is_broken = true
+    assert_eq(connection.close(), Err("the network driver failed: it is broken"))
+    assert_eq(await connection.established(), Err("the network driver failed: it is broken"))
+}
+
+test "frames wait until the link has room" {
+    let connection = await Link.connected(7)?
+    room = 0
+    let _ = connection.send(bytes("x"))?
+    assert_eq(await connection.receive(9)?, Some(bytes(0)))
+    room = 1000
+    assert_eq(await connection.receive(9)?, Some(bytes("x")))
+}
+
+test "a caller can hold only so many handles" {
+    handles = MAX_HANDLES
+    let _ = await Sockets.current_settings()?
+    assert_eq(Sockets.udp_bind().map(fn(_) { nil }), Err("256 connections and sockets are held already"))
+}

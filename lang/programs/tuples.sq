@@ -1,15 +1,15 @@
 // A tuple holds two or more values of any types. It prints as it is
 // written, its parts are .0, .1 and so on, and it compares part by part.
-let pair = (1, "one")
+const pair = (1, "one")
 print(pair)
 print(pair.0, pair.1)
-let nested: ((Int, Bool), (Str, Float)) = ((2, true), ("x", 1.5))
+const nested: ((Int, Bool), (Str, Float)) = ((2, true), ("x", 1.5))
 print(nested.0.1, nested.1.0, nested.1.1)
 print(pair == (1, "one"), pair != (1, "two"), nested == ((2, true), ("x", 1.5)))
 print("pair is {pair}", str(nested))
-let pairs = [(1, "a"), (2, "b")]
+const pairs = [(1, "a"), (2, "b")]
 print(pairs, pairs[1].1, pairs.len())
-let maybe: Option<(Int, Int)> = Some((3, 4))
+const maybe: Option<(Int, Int)> = Some((3, 4))
 print(maybe)
 ---
 // Functions take and give tuples: several results at once, without a
@@ -22,7 +22,7 @@ let f = fn(t: (Int, Int)) -> Int { t.0 * t.1 }
 print(f(divmod(a: 17, b: 5)))
 ---
 // The prelude's list and Iter functions work on lists of tuples.
-let pairs = [(1, "one"), (2, "two"), (3, "three")]
+const pairs = [(1, "one"), (2, "two"), (3, "three")]
 print(pairs.iter().map(fn(p) { p.1 }).to_list())
 print(pairs.iter().filter(fn(p) { p.0 % 2 == 1 }).to_list())
 print(pairs.contains((2, "two")), pairs.contains((2, "dos")))
@@ -62,7 +62,7 @@ v = (v.1, v.0)
 print(v)
 ---
 // for takes each tuple apart too.
-let scores = [("ann", 3), ("bob", 5)]
+const scores = [("ann", 3), ("bob", 5)]
 var total = 0
 for (name, score) in scores {
     print("{name}: {score}")
@@ -99,7 +99,7 @@ fn describe(t: (Int, Str)) -> Str {
     }
 }
 print(describe((0, "x")), describe((1, "one")), describe((2, "two")))
-let deep = ((1, 2), 3)
+const deep = ((1, 2), 3)
 match deep {
     ((1, b), c) => print("one", b, c),
     _ => print("other"),
@@ -207,6 +207,6 @@ print(made(make(1)))
 print(made(make(0)))
 ---
 // A failing part stops the program.
-let zero = 0
-let t = (1, 2 / zero)
+fn zero() -> Int { 0 }
+let t = (1, 2 / zero())
 print("not reached")

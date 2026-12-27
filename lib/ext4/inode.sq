@@ -1,3 +1,6 @@
+use @/checksum/{crc32c, file_seed}
+use @/extents/ROOT_SIZE
+
 /// What a file is.
 pub enum Kind {
     File,
@@ -28,14 +31,25 @@ pub record Inode {
     map: Bytes,
     /// Whether `map` is that root.
     has_extents: Bool,
+    /// Whether it is a folder with an index of its names (index.sq).
+    has_index: Bool,
     /// Its extended attributes: those that fit in the inode, and the block
     /// with the others, or 0.
     attributes: Bytes,
     attribute_block: Int,
-}
+    /// What the checksums of its blocks go on from, on a disk that has them
+    /// (checksum.sq).
+    seed: U32,
+} where number > 0 && size >= 0 && size <= MAX_SIZE && attribute_block >= 0
 
 pub fn Inode.is_folder(self) -> Bool {
-    self.kind == Folder
+    self.kind == .Folder
+}
+
+/// Whether it has contents that are found in another way than by extents, as
+/// files of ext2 and ext3 have.
+pub fn Inode.is_old(self) -> Bool {
+    !self.has_extents && (self.kind == .File || self.kind == .Folder || self.size >= self.map.len())
 }
 
 /// The part of an inode on the disk that all of them have: the fields this
@@ -63,7 +77,7 @@ pub record Base le {
 }
 
 /// The size of that part.
-pub let BASE = 128
+pub const BASE = 128
 
 /// Fields that follow it in an inode that says it has them: the times' bits
 /// that do not fit in Base, and when it was made.
@@ -77,33 +91,73 @@ pub record Times le {
 
 /// How many bytes of fields a new inode has after its base: those above and
 /// the few after them that the disk layout has.
-let EXTRA = 32
+const EXTRA = 32
 
 /// The most blocks a file can have: extents count them in 32 bits.
-let MAX_BLOCKS = 1 << 32
+const MAX_BLOCKS = 1 << 32
 
-let HAS_EXTENTS = u32(0x80000)
+/// The largest a file can be: with blocks of 32 KiB.
+const MAX_SIZE = MAX_BLOCKS * 32768
+
+const HAS_EXTENTS = u32(0x80000)
 
 /// Flags of a file nobody may change, or only add to; of a folder with an
 /// index; and of one whose sectors are counted in blocks.
-let FIXED = u32(0x10 | 0x20)
-pub let INDEXED = u32(0x1000)
-let IN_BLOCKS = u32(0x40000)
+const FIXED = u32(0x10 | 0x20)
+pub const INDEXED = u32(0x1000)
+pub const IN_BLOCKS = u32(0x40000)
 
 /// What `mode` starts with, for each kind.
-let FILE = 0x8000
-let FOLDER = 0x4000
+const FILE = 0x8000
+const FOLDER = 0x4000
 
-/// Inode `number`, which `raw` holds, on a disk with blocks of `block_size`.
-pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int) -> Result<Inode, Str> {
+/// Where the low and the high half of an inode's checksum are, and what
+/// tells it from others that had its number.
+const SUM_LOW = 0x7c
+const SUM_HIGH = 0x82
+const GENERATION = 0x64
+
+/// What the checksums of the inode that `raw` holds, and of its blocks, go
+/// on from.
+fn seed_of(seed: U32, number: Int, raw: Bytes) -> U32 {
+    file_seed(seed, number, generation: raw.u32_le(GENERATION))
+}
+
+/// `raw`, inode `number`, with its checksum, on a file system whose checksums
+/// go on from `seed`.
+pub fn sealed(own raw: Bytes, number: Int, seed: U32) -> Bytes
+    requires raw.len() >= BASE
+    ensures result.len() == old(raw.len())
+{
+    // An inode has the high half only if its fields go that far.
+    let has_high = raw.len() >= SUM_HIGH + 2 && BASE + int(raw.u16_le(BASE)) >= SUM_HIGH + 2
+    raw.set_le(SUM_LOW, u16(0))
+    if has_high {
+        raw.set_le(SUM_HIGH, u16(0))
+    }
+    let sum = crc32c(seed_of(seed, number, raw), raw)
+    raw.set_le(SUM_LOW, u16(sum & 0xffff))
+    if has_high {
+        raw.set_le(SUM_HIGH, u16(sum >> 16))
+    }
+    raw
+}
+
+/// Inode `number`, which `raw` holds, on a disk with blocks of `block_size`
+/// and, if it has them, checksums that go on from `seed`. Only one that is
+/// `nameless` can have no links.
+pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int, seed: Option<U32> = None, nameless: Bool = false) -> Result<Inode, Str>
+    requires number > 0 && block_size > 0 && block_size <= 32768 && raw.len() >= BASE
+    ensures Ok(inode) => inode.number == number
+{
     let base = Base.from_bytes(raw, 0)?
     let mode = int(base.mode)
-    if base.links == 0 || mode == 0 {
+    if base.links == 0 && !nameless || mode == 0 {
         return Err("the file system is damaged: inode {number} is used, but is free")
     }
     let size = u64(base.size_low) | u64(base.size_high) << 32
     // Inodes larger than the base say how much of the rest is fields.
-    let fields = if raw.len() > BASE { BASE + int(raw.u16_le(BASE)) } else { BASE }
+    let fields = if raw.len() >= BASE + 2 { BASE + int(raw.u16_le(BASE)) } else { BASE }
     if size > u64(MAX_BLOCKS * block_size) || fields > raw.len() || fields % 4 != 0 {
         return Err("the file system is damaged: inode {number} makes no sense")
     }
@@ -115,10 +169,10 @@ pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int) -> Result<Inode, St
     Ok(Inode {
         number: number,
         kind: match mode >> 12 {
-            0x8 => File,
-            0x4 => Folder,
-            0xa => Link,
-            _ => Special,
+            0x8 => .File,
+            0x4 => .Folder,
+            0xa => .Link,
+            _ => .Special,
         },
         mode: mode & 0xfff,
         owner: int(base.owner_low) | int(base.owner_high) << 16,
@@ -128,14 +182,22 @@ pub fn Inode.parse(number: Int, raw: Bytes, block_size: Int) -> Result<Inode, St
         modified: int(base.modified) + later,
         map: base.map,
         has_extents: base.flags & HAS_EXTENTS != 0,
+        has_index: mode >> 12 == 0x4 && base.flags & INDEXED != 0,
         attributes: raw[attributes..raw.len()],
         attribute_block: int(base.attribute_block_low) | int(base.attribute_block_high) << 32,
+        seed: match seed {
+            Some(start) => seed_of(start, number, raw),
+            None => 0,
+        },
     })
 }
 
 /// The bytes of a new, empty file or folder, `size` of them, made at `now`,
 /// with the extents `map`.
-pub fn new_inode(folder: Bool, mode: Int, now: Int, size: Int, map: Bytes) -> Result<Bytes, Str> {
+pub fn new_inode(folder: Bool, mode: Int, now: Int, size: Int, map: Bytes) -> Result<Bytes, Str>
+    requires size >= BASE && map.len() == ROOT_SIZE
+    ensures Ok(raw) => raw.len() == size
+{
     var raw = bytes(size)
     Base {
         mode: u16((if folder { FOLDER } else { FILE }) | mode & 0xfff),
@@ -143,7 +205,7 @@ pub fn new_inode(folder: Bool, mode: Int, now: Int, size: Int, map: Bytes) -> Re
         links: if folder { 2 } else { 1 },
         accessed: low_time(clamped(seconds: now, size)),
         flags: HAS_EXTENTS,
-        map: bytes(map),
+        map: map,
         ..Base.from_bytes(raw, 0)?
     }.write_to(raw, 0)
     if size >= BASE + EXTRA {
@@ -158,7 +220,10 @@ pub fn new_inode(folder: Bool, mode: Int, now: Int, size: Int, map: Bytes) -> Re
 
 /// `raw`, an inode, changed at `now`: its contents too, or only what else is
 /// known of it.
-pub fn stamp(own raw: Bytes, now: Int, contents: Bool) -> Result<Bytes, Str> {
+pub fn stamp(own raw: Bytes, now: Int, contents: Bool) -> Result<Bytes, Str>
+    requires raw.len() >= BASE
+    ensures Ok(new) => new.len() == old(raw.len())
+{
     if raw.len() >= BASE + EXTRA && raw.u16_le(BASE) == 0 {
         raw.set_bytes(BASE, bytes(EXTRA))
         raw.set_le(BASE, u16(EXTRA))
@@ -209,7 +274,7 @@ test "times go on after 2038, and before 1970" {
     let raw = new_inode(false, mode: 0x1a4, now: 5_000_000_000, size: 256, bytes(60))?
     let file = Inode.parse(12, raw, 4096)?
     assert_eq(file.modified, 5_000_000_000)
-    assert_eq(file.kind, File)
+    assert_eq(file.kind, .File)
     assert_eq(file.mode, 0x1a4)
     let older = Inode.parse(12, stamp(bytes(raw), -5, true)?, 4096)?
     assert_eq(older.modified, -5)

@@ -1,14 +1,15 @@
 //! Building the runtime of compiled programs, for `build.rs`: compile
 //! `fmt.rs` with `rustc`, assemble `rt.wat`, link the two into one core
 //! module, and write it out in pieces the compiler can add its own code to
-//! without parsing anything (`src/compile/module.rs`).
+//! without parsing anything (`lang/parser/module.sq`).
 //!
 //! The linked module's index spaces: the console's `print` is the only
 //! import (function 0); then `rt.wat`'s functions, then `fmt.rs`'s. Types
 //! and data segments likewise: `rt.wat`'s, then `fmt.rs`'s; globals too
-//! (`fmt.rs`'s is its stack pointer). The memory and the table are
-//! `fmt.rs`'s: `rt.wat` defines none. It exports the memory and
-//! `cabi_realloc`, which the component model needs.
+//! (`fmt.rs`'s is its stack pointer). The memory is `fmt.rs`'s: `rt.wat`
+//! defines none, and exports it, which the component model needs. There is no
+//! table: the compiler adds the program's. It also exports `cabi_realloc`, as
+//! it numbers the functions.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -31,35 +32,13 @@ type Result<T> = std::result::Result<T, String>;
 pub fn build(rt_dir: &Path, out_dir: &Path) -> Result<()> {
     let fmt = compile_fmt(&rt_dir.join("fmt.rs"), out_dir)?;
     let wat = std::fs::read_to_string(rt_dir.join("rt.wat")).map_err(|e| e.to_string())?;
-    let sort = std::fs::read_to_string(rt_dir.join("rt_sort.wat")).map_err(|e| e.to_string())?;
-    let sorts: String = [
-        ("int", "i64", "(i64.lt_s (local.get $x) (local.get $y))"),
-        (
-            "float",
-            "f64",
-            "(i64.lt_s (call $total_key (local.get $x)) (call $total_key (local.get $y)))",
-        ),
-        (
-            "str",
-            "(ref null $bytes)",
-            "(i32.lt_s (call $str_cmp (local.get $x) (local.get $y)) (i32.const 0))",
-        ),
-        ("32", "i32", "(i32.lt_u (local.get $x) (local.get $y))"),
-    ]
-    .iter()
-    .map(|(name, val, less)| {
-        sort.replace("{NAME}", name)
-            .replace("{VAL}", val)
-            .replace("{LESS}", less)
-    })
-    .collect();
-    let marker = "  ;; @sorts";
+    let marker = "  ;; @numbers";
     if !wat.contains(marker) {
-        return Err("rt.wat has no @sorts marker".into());
+        return Err("rt.wat has no @numbers marker".into());
     }
     let numbers = std::fs::read_to_string(rt_dir.join("rt_numbers.wat")).map_err(|e| e.to_string())?;
     let numbers = numbers_wat(&numbers)?;
-    let wat = wat.replace(marker, &format!("{sorts}\n{numbers}\n{marker}"));
+    let wat = wat.replace(marker, &format!("{numbers}\n{marker}"));
     let rt = wat::parse_str(&wat).map_err(|e| format!("rt.wat: {e}"))?;
     let linked = link(&rt, &fmt)?;
     wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())
@@ -178,6 +157,12 @@ fn compile_fmt(source: &Path, out_dir: &Path) -> Result<Vec<u8>> {
             "-o",
         ])
         .arg(&out)
+        // A panic says where in the source it is: the same wherever that is,
+        // so that a program compiles to the same bytes everywhere.
+        .arg(format!(
+            "--remap-path-prefix={}=lang/rt",
+            source.parent().unwrap_or(Path::new("")).display()
+        ))
         .arg(source)
         // Cargo's flags for this crate's own target are not for this one.
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
@@ -307,7 +292,6 @@ fn link(wat: &[u8], fmt: &[u8]) -> Result<Linked> {
     let mut types = TypeSection::new();
     let mut imports = ImportSection::new();
     let mut functions = FunctionSection::new();
-    let mut tables = TableSection::new();
     let mut memories = MemorySection::new();
     let mut tags = TagSection::new();
     let mut globals = GlobalSection::new();
@@ -404,7 +388,9 @@ fn link(wat: &[u8], fmt: &[u8]) -> Result<Linked> {
         match payload.map_err(err)? {
             Payload::TypeSection(s) => f.parse_type_section(&mut types, s).map_err(err)?,
             Payload::FunctionSection(s) => f.parse_function_section(&mut functions, s).map_err(err)?,
-            Payload::TableSection(s) => f.parse_table_section(&mut tables, s).map_err(err)?,
+            // It is empty: no function is a value there ([`write_out`] checks it). The table of
+            // a module is the program's.
+            Payload::TableSection(_) => {}
             Payload::MemorySection(s) => f.parse_memory_section(&mut memories, s).map_err(err)?,
             Payload::GlobalSection(s) => f.parse_global_section(&mut globals, s).map_err(err)?,
             Payload::ElementSection(s) => f.parse_element_section(&mut elements, s).map_err(err)?,
@@ -413,18 +399,8 @@ fn link(wat: &[u8], fmt: &[u8]) -> Result<Linked> {
             Payload::ExportSection(s) => {
                 for export in s {
                     let export = export.map_err(err)?;
-                    match (export.name, export.kind) {
-                        ("memory", wasmparser::ExternalKind::Memory) => {
-                            exports.export("memory", ExportKind::Memory, export.index);
-                        }
-                        ("cabi_realloc", wasmparser::ExternalKind::Func) => {
-                            exports.export(
-                                "cabi_realloc",
-                                ExportKind::Func,
-                                f.function_index(export.index).map_err(err)?,
-                            );
-                        }
-                        _ => {}
+                    if export.name == "memory" {
+                        exports.export("memory", ExportKind::Memory, export.index);
                     }
                 }
             }
@@ -436,7 +412,8 @@ fn link(wat: &[u8], fmt: &[u8]) -> Result<Linked> {
     module.section(&types);
     module.section(&imports);
     module.section(&functions);
-    module.section(&tables);
+    // Empty, for the compiler to add to, as it does to the other sections.
+    module.section(&TableSection::new());
     module.section(&memories);
     module.section(&tags);
     module.section(&globals);
@@ -495,17 +472,30 @@ fn write_pieces(linked: &Linked, out_dir: &Path) -> Result<()> {
     }
     rs.push_str("];\n");
     write_uses(&linked.module, &mut rs)?;
-    for (kind, names) in &linked.names {
-        let _ = writeln!(
-            rs,
-            "\n#[allow(non_upper_case_globals, dead_code)]\npub mod {kind} {{"
-        );
-        for (name, index) in names {
-            let name = name.trim_start_matches('$').replace(['.', '-'], "_");
-            let _ = writeln!(rs, "    pub const {name}: u32 = {index};");
-        }
-        rs.push_str("}\n");
+    rs.push_str(
+        "\n/// How many of each it has.\n#[allow(non_upper_case_globals, dead_code)]\npub mod count {\n",
+    );
+    for (name, count) in linked.names.get("count").into_iter().flatten() {
+        let _ = writeln!(rs, "    pub const {name}: u32 = {count};");
     }
+    rs.push_str("}\n");
+    rs.push_str(
+        "\n/// Its numbers by name, for the code generator (`lang/parser/builder.sq`).\npub mod by_name {\n",
+    );
+    for (kind, konst) in [
+        ("func", "FUNCS"),
+        ("ty", "TYPES"),
+        ("global", "GLOBALS"),
+        ("tag", "TAGS"),
+    ] {
+        let _ = writeln!(rs, "    pub const {konst}: &[(&str, u32)] = &[");
+        for (name, index) in linked.names.get(kind).into_iter().flatten() {
+            let name = name.trim_start_matches('$').replace(['.', '-'], "_");
+            let _ = writeln!(rs, "        ({name:?}, {index}),");
+        }
+        rs.push_str("    ];\n");
+    }
+    rs.push_str("}\n");
     // The runtime's names, for the name section of every program: rt.wat's
     // functions, types and tags (fmt.rs's go unnamed).
     rs.push_str("\n/// The runtime's names, by index, for the name section.\npub mod names {\n");
@@ -540,77 +530,64 @@ fn write_pieces(linked: &Linked, out_dir: &Path) -> Result<()> {
     std::fs::write(out_dir.join("rt.rs"), rs).map_err(err)
 }
 
-/// For leaving out what a program never uses (`ModuleBuilder::finish`):
-/// where each function's code and each data segment is in the section's
-/// items, what each function uses, and what the runtime itself must keep
-/// (its exports and tables).
+/// What the compiler needs to leave out what a program never uses, and to
+/// number what it keeps (`lang/parser/module.sq`): each function's type,
+/// where its code is and where that names functions, the data segments it
+/// uses, and where each data segment is.
 fn write_uses(module: &[u8], rs: &mut String) -> Result<()> {
-    use wasmparser::{DataKind, ElementItems, ElementKind, ExternalKind, Operator as O};
-    let mut roots = Vec::new();
+    use wasmparser::{DataKind, ExternalKind, Operator as O};
+    let mut types = Vec::new();
     let mut code = Vec::new();
-    let mut uses = Vec::new();
     let mut datas = Vec::new();
     let mut code_start = 0;
     let mut data_start = 0;
-    let imported = 1;
-    let refs = |e: wasmparser::ConstExpr, roots: &mut Vec<u32>| -> Result<()> {
-        let mut ops = e.get_operators_reader();
-        while !ops.eof() {
-            if let O::RefFunc { function_index } = ops.read().map_err(err)? {
-                roots.push(function_index);
-            }
-        }
-        Ok(())
-    };
     for payload in Parser::new(0).parse_all(module) {
         match payload.map_err(err)? {
             Payload::ImportSection(s) => {
-                if s.into_imports().count() != imported {
+                let mut imports = s.into_imports();
+                let print = imports.next().ok_or("the runtime does not import print")?;
+                let wasmparser::TypeRef::Func(ty) = print.map_err(err)?.ty else {
+                    return Err("the runtime's import is not a function".into());
+                };
+                if imports.next().is_some() {
                     return Err("the runtime imports more than print".into());
                 }
+                let _ = writeln!(
+                    rs,
+                    "\n/// The type of `print`.\npub const PRINT_TYPE: u32 = {ty};"
+                );
             }
+            Payload::FunctionSection(s) => {
+                for ty in s {
+                    types.push(ty.map_err(err)?);
+                }
+            }
+            // The compiler numbers the functions that code names, and no
+            // others.
             Payload::ExportSection(s) => {
                 for export in s {
-                    let export = export.map_err(err)?;
-                    if export.kind == ExternalKind::Func {
-                        roots.push(export.index);
+                    if export.map_err(err)?.kind == ExternalKind::Func {
+                        return Err("the runtime exports a function".into());
                     }
                 }
             }
-            Payload::StartSection { func, .. } => roots.push(func),
+            Payload::StartSection { .. } => return Err("the runtime has a start function".into()),
             Payload::GlobalSection(s) => {
                 for global in s {
-                    refs(global.map_err(err)?.init_expr, &mut roots)?;
+                    names_no_function(global.map_err(err)?.init_expr)?;
                 }
             }
             Payload::TableSection(s) => {
                 for table in s {
                     if let wasmparser::TableInit::Expr(e) = table.map_err(err)?.init {
-                        refs(e, &mut roots)?;
+                        names_no_function(e)?;
                     }
                 }
             }
-            Payload::ElementSection(s) => {
-                for element in s {
-                    let element = element.map_err(err)?;
-                    // A declared segment's functions are named where
-                    // `ref.func` is.
-                    if matches!(element.kind, ElementKind::Declared) {
-                        continue;
-                    }
-                    match element.items {
-                        ElementItems::Functions(f) => {
-                            for func in f {
-                                roots.push(func.map_err(err)?);
-                            }
-                        }
-                        ElementItems::Expressions(_, e) => {
-                            for expr in e {
-                                refs(expr.map_err(err)?, &mut roots)?;
-                            }
-                        }
-                    }
-                }
+            Payload::ElementSection(s) if s.count() > 0 => {
+                return Err(
+                    "the runtime has functions in a table (fmt.rs uses a function as a value)".into(),
+                );
             }
             Payload::CodeSectionStart { unchecked_range, .. } => {
                 let range = unchecked_range.start as usize..unchecked_range.end as usize;
@@ -619,17 +596,14 @@ fn write_uses(module: &[u8], rs: &mut String) -> Result<()> {
                 code_start = reader.original_position() as usize;
             }
             Payload::CodeSectionEntry(body) => {
-                let end = body.range().end as usize;
-                code.push((code.last().map_or(code_start, |&(_, e)| e), end));
+                let range = body.range().start as usize..body.range().end as usize;
                 let (mut funcs, mut data) = (Vec::new(), Vec::new());
                 let mut ops = body.get_operators_reader().map_err(err)?;
                 while !ops.eof() {
+                    let at = ops.original_position() as usize - range.start;
                     match ops.read().map_err(err)? {
-                        O::Call { function_index }
-                        | O::ReturnCall { function_index }
-                        | O::RefFunc { function_index } => {
-                            funcs.push(function_index);
-                        }
+                        // The index comes after the instruction's one byte.
+                        O::Call { .. } | O::ReturnCall { .. } | O::RefFunc { .. } => funcs.push(at + 1),
                         O::MemoryInit { data_index, .. }
                         | O::DataDrop { data_index }
                         | O::ArrayNewData {
@@ -643,11 +617,9 @@ fn write_uses(module: &[u8], rs: &mut String) -> Result<()> {
                         _ => {}
                     }
                 }
-                funcs.sort_unstable();
-                funcs.dedup();
                 data.sort_unstable();
                 data.dedup();
-                uses.push((funcs, data));
+                code.push((range, funcs, data));
             }
             Payload::DataSection(s) => {
                 let range = s.range().start as usize..s.range().end as usize;
@@ -666,21 +638,13 @@ fn write_uses(module: &[u8], rs: &mut String) -> Result<()> {
             _ => {}
         }
     }
-    roots.sort_unstable();
-    roots.dedup();
-    let _ = writeln!(rs, "\n/// Functions the runtime itself uses (exports, tables).");
-    let _ = writeln!(rs, "pub const ROOTS: &[u32] = &{roots:?};");
-    let _ = writeln!(
-        rs,
-        "\n/// Each defined function's code: where it is in the code section's items\n/// (its size first), and the functions and data segments it uses."
-    );
-    rs.push_str("pub const CODE: &[(usize, usize, &[u32], &[u32])] = &[\n");
-    for ((start, end), (funcs, data)) in code.iter().zip(&uses) {
+    rs.push_str("\n/// Each function the runtime defines.\npub const FUNCS: &[Func] = &[\n");
+    for (ty, (range, funcs, datas)) in types.iter().zip(&code) {
         let _ = writeln!(
             rs,
-            "    ({}, {}, &{funcs:?}, &{data:?}),",
-            start - code_start,
-            end - code_start
+            "    Func {{ ty: {ty}, start: {}, end: {}, funcs: &{funcs:?}, datas: &{datas:?} }},",
+            range.start - code_start,
+            range.end - code_start
         );
     }
     rs.push_str("];\n");
@@ -698,5 +662,15 @@ fn write_uses(module: &[u8], rs: &mut String) -> Result<()> {
         );
     }
     rs.push_str("];\n");
+    Ok(())
+}
+
+fn names_no_function(e: wasmparser::ConstExpr) -> Result<()> {
+    let mut ops = e.get_operators_reader();
+    while !ops.eof() {
+        if let wasmparser::Operator::RefFunc { .. } = ops.read().map_err(err)? {
+            return Err("the runtime names a function outside its code".into());
+        }
+    }
     Ok(())
 }

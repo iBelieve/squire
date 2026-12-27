@@ -1,0 +1,2 @@
+// The compiler, from source text to a WebAssembly module (main.sq).
+package: "squire:parser@0.1.0"

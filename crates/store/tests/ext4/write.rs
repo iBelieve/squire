@@ -2,37 +2,54 @@
 //! reader has to find all of it, and a crash at any moment has to leave all
 //! changes of a commit, or none.
 
-use crate::common::{Judges, bytes, judges, sum};
+use crate::common::{Judges, bytes, judges, sum, write_sparse};
+use crate::machine::crashes;
 use crate::{Machine, Op, Rng, damage, run, tool, walk};
 use squire_store::{MKE2FS_ARGS, SECTOR_SIZE};
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
 /// What a disk should have on it.
 #[derive(Clone)]
-struct Model {
+pub struct Model {
     /// What each path is: `files`' key of it, or none if it is a folder.
-    names: BTreeMap<String, Option<usize>>,
-    files: BTreeMap<usize, Node>,
+    pub names: BTreeMap<String, Option<usize>>,
+    pub files: BTreeMap<usize, Node>,
     /// The folders, by path; the root's is "".
-    folders: BTreeMap<String, Node>,
+    pub folders: BTreeMap<String, Node>,
+    /// What was written ahead for a file to come.
+    ahead: Vec<u8>,
     next: usize,
     now: u64,
 }
 
 /// A file's contents, or none of a folder, and what else is known of it.
 #[derive(Clone, Default)]
-struct Node {
+pub struct Node {
     data: Arc<Vec<u8>>,
-    modified: u64,
+    pub modified: u64,
     attributes: BTreeMap<String, String>,
 }
 
 /// The folder `path` is in.
 fn parent(path: &str) -> &str {
     path.rsplit_once('/').unwrap().0
+}
+
+/// How deep names can be for `program/main.sq` to print them.
+const DEEPEST: usize = 9;
+
+fn level(path: &str) -> usize {
+    path.matches('/').count()
+}
+
+/// Whether `path` is `folder`, or in it.
+fn is_in(path: &str, folder: &str) -> bool {
+    path.strip_prefix(folder)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 impl Model {
@@ -42,6 +59,7 @@ impl Model {
             names: BTreeMap::from([("/lost+found".to_string(), None)]),
             files: BTreeMap::new(),
             folders: BTreeMap::from(folders),
+            ahead: Vec::new(),
             next: 0,
             now: 0,
         }
@@ -65,6 +83,12 @@ impl Model {
                 );
                 self.enter(path, Some(self.next));
                 self.next += 1;
+            }
+            "contents" => self.ahead.extend(bytes(number(1), number(2) as u8)),
+            "place" => {
+                self.change(&format!("file|{path}"));
+                let data = std::mem::take(&mut self.ahead);
+                self.put(&path, 0, &data);
             }
             "folder" => {
                 let node = Node {
@@ -105,13 +129,19 @@ impl Model {
             }
             "rename" => {
                 let to = parts[2].to_string();
+                if let Some(old) = self.names.get(&to) {
+                    // Two names of the same file stay; another file goes.
+                    if to == path || old.is_some() && *old == self.names[&path] {
+                        return;
+                    }
+                    self.change(&format!("remove|{to}"));
+                }
                 let id = self.leave(&path);
                 self.enter(to.clone(), id);
                 if id.is_none() {
                     // All that is in the folder moves along.
-                    let inside = format!("{path}/");
                     let moved = |p: &String| format!("{to}{}", &p[path.len()..]);
-                    let of = |p: &String| *p == path || p.starts_with(&inside);
+                    let of = |p: &String| is_in(p, &path);
                     self.names = std::mem::take(&mut self.names)
                         .into_iter()
                         .map(|(p, id)| (if of(&p) { moved(&p) } else { p }, id))
@@ -162,7 +192,7 @@ impl Model {
     }
 
     /// What `walk` should give.
-    fn lines(&self) -> Vec<String> {
+    pub fn lines(&self) -> Vec<String> {
         let mut sums = BTreeMap::new();
         for (id, node) in &self.files {
             sums.insert(id, sum(&node.data));
@@ -212,21 +242,23 @@ impl Model {
 }
 
 /// Changes picked at random, and what they should make of a disk.
-struct Script {
-    rng: Rng,
-    model: Model,
+pub struct Script {
+    pub rng: Rng,
+    pub model: Model,
     /// The changes, a commit after each batch of them.
-    lines: Vec<String>,
+    pub lines: Vec<String>,
     /// What is on the disk at the start, and after each commit.
-    states: Vec<Model>,
+    pub states: Vec<Model>,
     /// The most bytes that one file's attributes take.
     attributes: usize,
     /// The first time that changes have.
     start: u64,
+    /// Whether contents were written ahead that no file has yet.
+    ahead: bool,
 }
 
 impl Script {
-    fn new(seed: u64, disk: &DiskKind) -> Script {
+    pub fn new(seed: u64, disk: &DiskKind) -> Script {
         Script {
             rng: Rng(0x9e37_79b9_7f4a_7c15u64.wrapping_mul(seed + 1)),
             model: Model::new(),
@@ -234,12 +266,22 @@ impl Script {
             states: vec![Model::new()],
             attributes: disk.attributes,
             start: disk.start,
+            ahead: false,
         }
+    }
+
+    /// Start with no lines, for a volume that is opened again.
+    pub fn clear(&mut self) {
+        self.lines.clear();
+        self.model.ahead.clear();
+        self.ahead = false;
     }
 
     fn some_folder(&mut self) -> String {
         let folders = self.model.folders.keys();
-        let near: Vec<&String> = folders.filter(|p| p.len() < 300 && *p != "/lost+found").collect();
+        let near: Vec<&String> = folders
+            .filter(|p| p.len() < 300 && level(p) < DEEPEST && *p != "/lost+found")
+            .collect();
         near[self.rng.below(near.len())].clone()
     }
 
@@ -247,6 +289,22 @@ impl Script {
         let names = self.model.names.iter().filter(|(_, id)| id.is_some());
         let files: Vec<&String> = names.map(|(path, _)| path).collect();
         (!files.is_empty()).then(|| files[self.rng.below(files.len())].clone())
+    }
+
+    /// Whether `folder` can move into `to`, or take its place, with nothing in
+    /// it then too deep.
+    fn fits(&self, folder: &str, to: &str) -> bool {
+        let inside = self.model.names.keys().filter(|p| is_in(p, folder));
+        let height = inside.map(|p| level(p)).max().unwrap() - level(folder);
+        level(to) + 1 + height <= DEEPEST
+    }
+
+    fn empty_folder(&mut self) -> Option<String> {
+        let names = &self.model.names;
+        let empty = |p: &&String| *p != "/lost+found" && !names.keys().any(|n| parent(n) == *p);
+        let folders = self.model.folders.keys().filter(|p| !p.is_empty());
+        let empty: Vec<&String> = folders.filter(empty).collect();
+        (!empty.is_empty()).then(|| empty[self.rng.below(empty.len())].clone())
     }
 
     /// A path in a folder that nothing has.
@@ -272,7 +330,11 @@ impl Script {
 
     /// A change that can be made, if there is something for it.
     fn some_change(&mut self) -> Option<String> {
-        Some(match self.rng.below(25) {
+        if self.ahead && self.rng.below(12) == 0 {
+            self.ahead = false;
+            return Some(format!("place|{}", self.new_path()));
+        }
+        Some(match self.rng.below(28) {
             0..=4 => format!("file|{}", self.new_path()),
             5..=6 => format!("folder|{}", self.new_path()),
             7..=12 => {
@@ -300,14 +362,7 @@ impl Script {
             }
             16..=17 => format!("remove|{}", self.some_file()?),
             18 => {
-                let names = &self.model.names;
-                let empty = |p: &&String| *p != "/lost+found" && !names.keys().any(|n| parent(n) == *p);
-                let folders = self.model.folders.keys().filter(|p| !p.is_empty());
-                let empty: Vec<&String> = folders.filter(empty).collect();
-                if empty.is_empty() {
-                    return None;
-                }
-                format!("remove|{}", empty[self.rng.below(empty.len())])
+                format!("remove|{}", self.empty_folder()?)
             }
             19 => format!("link|{}|{}", self.some_file()?, self.new_path()),
             20 => format!("rename|{}|{}", self.some_file()?, self.new_path()),
@@ -329,6 +384,22 @@ impl Script {
                 format!("set|{path}|{name}|{}", letter.repeat(len))
             }
             23 => format!("magic|{}", self.some_file()?),
+            24 => {
+                // To another folder, with all that is in it.
+                let (folder, to) = (self.some_folder(), self.some_folder());
+                if folder.is_empty() || is_in(&to, &folder) || !self.fits(&folder, &to) {
+                    return None;
+                }
+                format!("rename|{folder}|{}", self.new_path_in(&to))
+            }
+            25 => format!("rename|{}|{}|replace", self.some_file()?, self.some_file()?),
+            26 => {
+                let (folder, to) = (self.some_folder(), self.empty_folder()?);
+                if folder.is_empty() || is_in(&to, &folder) || !self.fits(&folder, &to) {
+                    return None;
+                }
+                format!("rename|{folder}|{to}|replace")
+            }
             _ => {
                 let path = self.some_file()?;
                 let name = ["user.a", "user.colour"][self.rng.below(2)];
@@ -341,24 +412,88 @@ impl Script {
     fn bad_change(&mut self) -> Option<String> {
         let names: Vec<&String> = self.model.names.keys().collect();
         let taken = names[self.rng.below(names.len())].clone();
-        Some(match self.rng.below(8) {
+        Some(match self.rng.below(12) {
             0 => format!("file|{taken}"),
             1 => format!("folder|{taken}"),
             2 => format!("remove|{}", self.new_path()),
             3 => format!("remove|{}", parent(&self.some_file()?)),
             4 => format!("link|/lost+found|{}", self.new_path()),
-            5 => format!("rename|{}|{taken}", self.some_file()?),
+            // Over what is there, without being told to replace it.
+            10 => format!("rename|/lost+found|{}", self.empty_folder()?),
+            11 => {
+                let (file, other) = (self.some_file()?, self.some_file()?);
+                if self.model.names[&file] == self.model.names[&other] {
+                    return None;
+                }
+                format!("rename|{file}|{other}")
+            }
+            // A file over a folder, and a folder over a file, over one that is
+            // not empty, and into itself.
+            5 => format!("rename|{}|/lost+found|replace", self.some_file()?),
+            7 => format!("rename|/lost+found|{}|replace", self.some_file()?),
+            8 => {
+                let file = self.some_file()?;
+                if parent(&file).is_empty() {
+                    return None;
+                }
+                format!("rename|/lost+found|{}|replace", parent(&file))
+            }
+            9 => {
+                let folder = self.some_folder();
+                if folder.is_empty() {
+                    return None;
+                }
+                let inside: Vec<&String> = self.model.folders.keys().filter(|p| is_in(p, &folder)).collect();
+                let to = inside[self.rng.below(inside.len())].clone();
+                format!("rename|{folder}|{to}/inside")
+            }
             6 => format!("file|{}/..", self.some_folder()),
             _ => format!("set|{}|user.large|{}", self.some_file()?, "z".repeat(17_000)),
         })
     }
 
     /// Up to `most` changes, and a commit; or changes that come to nothing.
-    fn batch(&mut self, most: usize) {
+    pub fn batch(&mut self, most: usize) {
+        // Between commits, contents go to the disk.
+        if self.rng.below(2) == 0 {
+            let most = [3000, 40_000, 600_000][self.rng.below(3)];
+            let len = self.rng.below(most);
+            let part = [700, 4096, 100_000][self.rng.below(3)];
+            let line = format!("contents|{len}|{}|{part}", self.rng.below(256));
+            self.model.change(&line);
+            self.lines.push(line);
+            self.ahead = true;
+        }
+        let mut before = self.model.clone();
+        self.changes(most);
+        if !self.ahead {
+            // They are used up, even if the file is taken back.
+            before.ahead.clear();
+        }
+        let ends = self.rng.below(8);
+        if ends == 0 {
+            self.lines.push("abort".into());
+            self.model = before;
+        } else if ends == 1
+            && let Some(line) = self.bad_change()
+        {
+            self.lines.push(format!("!{line}"));
+            self.model = before;
+        } else {
+            self.commit();
+        }
+    }
+
+    pub fn commit(&mut self) {
+        self.lines.push("commit".into());
+        self.states.push(self.model.clone());
+    }
+
+    /// Up to `most` changes, which all work.
+    pub fn changes(&mut self, most: usize) {
         let time = self.start + self.states.len() as u64 * 100;
         self.lines.push(format!("time|{time}"));
         self.model.now = time;
-        let before = self.model.clone();
         // So that all fits in the journal, whatever is picked.
         let mut left = 400_000;
         for _ in 0..1 + self.rng.below(most) {
@@ -373,38 +508,25 @@ impl Script {
             self.model.change(&line);
             self.lines.push(line);
         }
-        let ends = self.rng.below(8);
-        if ends == 0 {
-            self.lines.push("abort".into());
-            self.model = before;
-        } else if ends == 1
-            && let Some(line) = self.bad_change()
-        {
-            self.lines.push(format!("!{line}"));
-            self.model = before;
-        } else {
-            self.lines.push("commit".into());
-            self.states.push(self.model.clone());
-        }
     }
 
-    fn args(&self) -> Vec<&str> {
+    pub fn args(&self) -> Vec<&str> {
         let lines = self.lines.iter().map(String::as_str);
         std::iter::once("change").chain(lines).collect()
     }
 }
 
 /// Options for `mke2fs`, and what a disk made with them can hold.
-struct DiskKind {
-    name: &'static str,
-    args: Vec<&'static str>,
+pub struct DiskKind {
+    pub name: &'static str,
+    pub args: Vec<&'static str>,
     attributes: usize,
     start: u64,
     /// The least megabytes that have room for its journal and some files.
-    least: usize,
+    pub least: usize,
 }
 
-fn kinds() -> Vec<DiskKind> {
+pub fn kinds() -> Vec<DiskKind> {
     let with = |rest: &[&'static str]| [&["-q", "-F", "-t", "ext4"], rest].concat();
     vec![
         DiskKind {
@@ -436,25 +558,81 @@ fn kinds() -> Vec<DiskKind> {
             start: 1_800_000_000,
             least: 16,
         },
+        // What `mke2fs` does unless it is told otherwise: checksums, and most
+        // block groups without maps.
+        DiskKind {
+            name: "checksums and many block groups",
+            args: with(&["-b", "1024"]),
+            attributes: 800,
+            start: 1_800_000_000,
+            least: 32,
+        },
+        DiskKind {
+            name: "checksums from a seed, half of them in small descriptors",
+            args: with(&[
+                "-b",
+                "1024",
+                "-O",
+                "^64bit,^flex_bg,metadata_csum_seed,orphan_file",
+            ]),
+            attributes: 800,
+            start: 1_800_000_000,
+            least: 32,
+        },
+        DiskKind {
+            name: "checksums in small inodes, and two copies of the superblock",
+            args: with(&[
+                "-b",
+                "2048",
+                "-I",
+                "128",
+                "-g",
+                "8192",
+                "-O",
+                "sparse_super2,^resize_inode",
+            ]),
+            attributes: 1500,
+            start: 1_800_000_000,
+            least: 64,
+        },
     ]
 }
 
 impl Judges {
     /// An empty disk of `megabytes`.
-    fn empty(&self, args: &[&str], megabytes: usize) -> Arc<Vec<u8>> {
+    pub fn empty(&self, args: &[&str], megabytes: usize) -> Arc<Vec<u8>> {
         let path = self.dir.join("empty.img");
-        fs::write(&path, vec![0u8; megabytes << 20]).unwrap();
-        tool(Command::new(&self.mke2fs).args(args).arg(&path), &[0]);
+        self.format(&path, args, vec![0; megabytes << 20])
+    }
+
+    /// `disk`, with a new file system over what it had.
+    pub fn format(&self, path: &Path, args: &[&str], disk: Vec<u8>) -> Arc<Vec<u8>> {
+        fs::write(path, disk).unwrap();
+        tool(
+            Command::new(&self.mke2fs)
+                .args(args)
+                .args(["-E", "nodiscard"])
+                .arg(path),
+            &[0],
+        );
+        Arc::new(fs::read(path).unwrap())
+    }
+
+    /// `disk` as `e2fsck` repairs it.
+    pub fn repaired(&self, disk: &[u8]) -> Arc<Vec<u8>> {
+        let path = self.dir.join("repaired.img");
+        write_sparse(&path, disk);
+        tool(Command::new(&self.e2fsck).arg("-fy").arg(&path), &[0, 1]);
         Arc::new(fs::read(&path).unwrap())
     }
 
     /// What `check` checked, after its recovery.
-    fn checked(&self) -> Arc<Vec<u8>> {
+    pub fn checked(&self) -> Arc<Vec<u8>> {
         Arc::new(fs::read(self.dir.join("check.img")).unwrap())
     }
 }
 
-fn same(found: &[String], expected: &[String], what: &str) {
+pub fn same(found: &[String], expected: &[String], what: &str) {
     for (a, b) in found.iter().zip(expected) {
         assert_eq!(a, b, "{what}");
     }
@@ -463,7 +641,7 @@ fn same(found: &[String], expected: &[String], what: &str) {
 
 /// Do `work` for each of 0 to `count`, on every core, each thread with
 /// judges of its own.
-fn in_threads(test: &str, count: usize, work: impl Fn(usize, &Judges) + Sync) {
+pub fn in_threads(test: &str, count: usize, work: impl Fn(usize, &Judges) + Sync) {
     if judges(test).is_none() {
         return;
     }
@@ -490,7 +668,7 @@ fn in_threads(test: &str, count: usize, work: impl Fn(usize, &Judges) + Sync) {
 #[test]
 fn it_writes_what_it_is_told() {
     let kinds = kinds();
-    in_threads("ext4-write", 24, |seed, judges| {
+    in_threads("ext4-write", 32, |seed, judges| {
         let kind = &kinds[seed % kinds.len()];
         let what = format!("{}, seed {seed}", kind.name);
         let mut machine = Machine::on(&judges.empty(&kind.args, 64));
@@ -498,7 +676,7 @@ fn it_writes_what_it_is_told() {
         // The volume is opened anew a few times.
         for round in 0..4 {
             let what = format!("{what}, round {round}");
-            script.lines.clear();
+            script.clear();
             for _ in 0..12 {
                 script.batch(12);
             }
@@ -516,7 +694,7 @@ fn it_writes_what_it_is_told() {
 #[test]
 fn a_crash_leaves_all_of_a_commit_or_none() {
     let kinds = kinds();
-    in_threads("ext4-crash", 12, |seed, judges| {
+    in_threads("ext4-crash", 16, |seed, judges| {
         let kind = &kinds[seed % kinds.len()];
         let what = format!("{}, seed {seed}", kind.name);
         let empty = judges.empty(&kind.args, kind.least);
@@ -572,6 +750,83 @@ fn a_crash_leaves_all_of_a_commit_or_none() {
             }
         }
     });
+}
+
+/// A disk can also tear the superblock, which has two sectors: only one of
+/// them may be new, with a checksum that is not of both. (`e2fsck` uses a copy
+/// of it then, so the library alone has to recover these.)
+#[test]
+fn a_crash_can_tear_the_superblock() {
+    let mut kinds = kinds();
+    // Without checksums, nothing in its second sector changes.
+    kinds.retain(|kind| !kind.args.iter().any(|arg| arg.contains("^metadata_csum")));
+    assert_eq!(kinds.len(), 4);
+    in_threads("ext4-torn", 2 * kinds.len(), |seed, judges| {
+        let kind = &kinds[seed % kinds.len()];
+        let what = format!("{}, seed {seed}", kind.name);
+        let empty = judges.empty(&kind.args, kind.least);
+        let mut machine = Machine::on(&empty);
+        let mut script = Script::new(3000 + seed as u64, kind);
+        while script.states.len() < 4 || script.model.files.is_empty() {
+            script.batch(8);
+        }
+        assert_eq!(run(&mut machine, &script.args(), &what), Ok(()), "{what}");
+        let committed = machine.lines.iter().filter(|(line, _)| line == "committed");
+        let commits: Vec<usize> = committed.map(|l| l.1).collect();
+        let states: Vec<Vec<String>> = script.states.iter().map(Model::lines).collect();
+
+        let recover = |disk: &Arc<Vec<u8>>, what: &str| {
+            let mut machine = Machine::on(disk);
+            assert_eq!(run(&mut machine, &["change"], what), Ok(()), "{what}");
+            judges.check(&machine.data, false, what);
+            let found = walk(&machine.data, what);
+            not_read_half_done(disk, &found, what);
+            (found, machine.log)
+        };
+        let all = torn(&empty, &machine.log);
+        // A commit of nothing writes nothing.
+        let changed = states.windows(2).filter(|two| two[0] != two[1]).count();
+        assert!(changed > 0, "{what}: nothing changed");
+        assert!(all.len() >= 2 * changed, "{what}: {} torn", all.len());
+        for (disk, at) in all {
+            let what = format!("{what}: torn by write {at}");
+            let done = commits.iter().filter(|&&end| end <= at).count();
+            let (found, log) = recover(&disk, &what);
+            assert!(
+                states[done..states.len().min(done + 2)].contains(&found),
+                "{what}: {found:#?}"
+            );
+            // The recovery can tear it, too.
+            for (disk, at) in torn(&disk, &log) {
+                let what = format!("{what}, and again by {at}");
+                same(&recover(&disk, &what).0, &found, &what);
+            }
+        }
+    });
+}
+
+/// The disks that `log` leaves of `disk` if it stops at a write that changes
+/// both sectors of the superblock, with only one of them written; and the
+/// number of that write.
+fn torn(disk: &Arc<Vec<u8>>, log: &[Op]) -> Vec<(Arc<Vec<u8>>, usize)> {
+    let mut all = Vec::new();
+    let mut now = disk.to_vec();
+    for (i, op) in log.iter().enumerate() {
+        let Op::Write(sector, data) = op else { continue };
+        let start = *sector as usize * SECTOR_SIZE;
+        let mut after = now.clone();
+        after[start..start + data.len()].copy_from_slice(data);
+        let halves = [2, 3].map(|s| s * SECTOR_SIZE..(s + 1) * SECTOR_SIZE);
+        if halves.iter().all(|half| now[half.clone()] != after[half.clone()]) {
+            for half in halves {
+                let mut one = now.clone();
+                one[half.clone()].copy_from_slice(&after[half]);
+                all.push((Arc::new(one), i));
+            }
+        }
+        now = after;
+    }
+    all
 }
 
 /// A disk whose journal has changes to finish cannot be opened to read only.
@@ -636,46 +891,12 @@ fn a_crash_after_a_crash_brings_nothing_back() {
     });
 }
 
-/// The disks that a crash could leave of `disk` while `log` is done to it:
-/// for each flush, with none, all and some of the writes before it, and
-/// how much of the log was surely done.
-fn crashes(disk: &Arc<Vec<u8>>, log: &[Op], rng: &mut Rng) -> Vec<(Arc<Vec<u8>>, usize)> {
-    let mut all = Vec::new();
-    let mut now = disk.clone();
-    let mut start = 0;
-    while start < log.len() {
-        let len = log[start..]
-            .iter()
-            .take_while(|op| matches!(op, Op::Write(..)))
-            .count();
-        all.push((now.clone(), start));
-        // A disk may tear a write between its blocks.
-        let mut some = now.clone();
-        for op in &log[start..start + len] {
-            let Op::Write(sector, data) = op else { continue };
-            for (i, part) in data.chunks(4096).enumerate() {
-                let at = *sector as usize * SECTOR_SIZE + i * 4096;
-                Arc::make_mut(&mut now)[at..at + part.len()].copy_from_slice(part);
-                if rng.below(2) == 0 {
-                    Arc::make_mut(&mut some)[at..at + part.len()].copy_from_slice(part);
-                }
-            }
-        }
-        if len > 0 {
-            all.push((some, start));
-        }
-        start += len + 1;
-    }
-    all.push((now, log.len()));
-    all
-}
-
 /// When the disk fails in the middle, nothing more is written, and opening
 /// it again finds all of a commit, or none.
 #[test]
 fn a_failing_disk_stops_it() {
     let kinds = kinds();
-    in_threads("ext4-failing", 24, |seed, judges| {
+    in_threads("ext4-failing", 32, |seed, judges| {
         let kind = &kinds[seed % kinds.len()];
         let what = format!("{}, seed {seed}", kind.name);
         let empty = judges.empty(&kind.args, kind.least);
@@ -719,7 +940,9 @@ fn it_fills_a_disk_and_frees_it() {
     let kinds = kinds();
     in_threads("ext4-full", kinds.len(), |i, judges| {
         let what = kinds[i].name;
-        let mut machine = Machine::on(&judges.empty(&kinds[i].args, 40));
+        // What was there before must not matter.
+        let path = judges.dir.join("full.img");
+        let mut machine = Machine::on(&judges.format(&path, &kinds[i].args, vec![0xa5; 40 << 20]));
         let mut sizes = Vec::new();
         for _ in 0..2 {
             let args = [
@@ -745,6 +968,80 @@ fn it_fills_a_disk_and_frees_it() {
             assert_eq!(walk(&machine.data, what), Vec::<String>::new(), "{what}");
         }
         assert_eq!(sizes[0], sizes[1], "{what}: some blocks were lost");
+    });
+}
+
+/// Files that were being cut when the power failed get no longer than they
+/// should be. (Linux does that too quickly to catch it, so `debugfs` makes
+/// these.)
+#[test]
+fn it_goes_on_to_cut_files() {
+    let kinds = kinds();
+    in_threads("ext4-cut", kinds.len(), |i, judges| {
+        let what = kinds[i].name;
+        let mut machine = Machine::on(&judges.empty(&kinds[i].args, 64));
+        let changes = [
+            "change",
+            "time|1800000000",
+            "file|/a",
+            "write|/a|0|300000|1",
+            "file|/b",
+            "scatter|/b|600|8192",
+            "file|/c",
+            "write|/c|0|10|2",
+            "commit",
+        ];
+        assert_eq!(run(&mut machine, &changes, what), Ok(()), "{what}");
+        let path = judges.dir.join("cut.img");
+        fs::write(&path, &*machine.data).unwrap();
+        let number = |name: &str| {
+            let said = judges.debugfs(&path, &format!("stat {name}"));
+            let words: Vec<&str> = said.split_whitespace().collect();
+            assert_eq!(words[0], "Inode:", "{said}");
+            words[1].to_string()
+        };
+        // Each has the next one where it would have the time of its removal.
+        let (a, b, c) = (number("/a"), number("/b"), number("/c"));
+        for command in [
+            "set_inode_field /a size 5000".to_string(),
+            format!("set_inode_field /a dtime @{b}"),
+            "set_inode_field /b size 2000000".into(),
+            format!("set_inode_field /b dtime @{c}"),
+            format!("set_super_value last_orphan {a}"),
+        ] {
+            judges.debugfs(&path, &command);
+        }
+        let disk = Arc::new(fs::read(&path).unwrap());
+        let mut machine = Machine::on(&disk);
+        assert_eq!(run(&mut machine, &["change"], what), Ok(()), "{what}");
+        judges.check(&machine.data, false, what);
+        let mut b = vec![0; 2_000_000];
+        for at in (0..600).map(|i| i * 8192).filter(|&at| at < 2_000_000) {
+            b[at] = b'!';
+        }
+        let line = |name: &str, data: &[u8]| {
+            format!(
+                "/{name} File 420 0:0 1 1800000000 {} {:016x}",
+                data.len(),
+                sum(data)
+            )
+        };
+        let wanted = [
+            line("a", &bytes(300_000, 1)[..5000]),
+            line("b", &b),
+            line("c", &bytes(10, 2)),
+        ];
+        same(&walk(&machine.data, what), &wanted, what);
+        same(&walk(&judges.repaired(&disk), what), &wanted, what);
+        // What was past the end does not come back.
+        let grow = ["change", "truncate|/a|300000", "commit"];
+        assert_eq!(run(&mut machine, &grow, what), Ok(()), "{what}");
+        let mut a = bytes(300_000, 1);
+        a[5000..].fill(0);
+        assert!(
+            walk(&machine.data, what)[0].ends_with(&format!(" 300000 {:016x}", sum(&a))),
+            "{what}"
+        );
     });
 }
 
@@ -799,7 +1096,7 @@ fn it_writes_large_maps_and_folders() {
 }
 
 /// Files that e2fsprogs wrote can change too, in a folder with an index of
-/// its names, which the library does not keep.
+/// its names, which stays right.
 #[test]
 fn it_changes_what_e2fsprogs_wrote() {
     let Some(judges) = judges("ext4-changed") else {
@@ -823,10 +1120,20 @@ fn it_changes_what_e2fsprogs_wrote() {
         // This makes the index.
         tool(Command::new(&judges.e2fsck).arg("-fyD").arg(&path), &[0, 1]);
         let mut machine = Machine::on(&Arc::new(fs::read(&path).unwrap()));
-        let mut expected = walk(&machine.data, what);
         let folder = "/folder/a file with number";
+        // A folder that moves keeps its index.
+        let there = ["change", "folder|/to", "rename|/folder|/to/folder", "commit"];
+        let back = ["change", "rename|/to/folder|/folder", "remove|/to", "commit"];
+        for moves in [there, back] {
+            assert_eq!(run(&mut machine, &moves, what), Ok(()));
+            judges.check(&machine.data, false, what);
+        }
+        let last = format!("remove|{folder} 499");
+        assert_eq!(run(&mut machine, &["change", &last, "commit"], what), Ok(()));
+        judges.check(&machine.data, false, what);
+        let mut expected = walk(&machine.data, what);
         let mut changes = vec!["change".to_string(), "time|1800000000".into()];
-        for i in (0..500).step_by(3) {
+        for i in (0..499).step_by(3) {
             changes.push(format!("remove|{folder} {i}"));
             expected.retain(|line| !line.starts_with(&format!("{folder} {i} ")));
         }
@@ -856,6 +1163,7 @@ fn it_changes_what_e2fsprogs_wrote() {
         }
         expected.sort();
         same(&walk(&machine.data, what), &expected, what);
+        assert!(judges.has_index(&machine.data, "/folder"), "{what}");
     }
 }
 
@@ -872,8 +1180,8 @@ fn it_refuses_what_it_cannot_write() {
             "the file system has no journal, so a crash could damage it: it cannot be written to",
         ),
         (
-            vec!["-O", "metadata_csum"],
-            "the file system has features that cannot be written yet (00000400)",
+            vec!["-O", "^metadata_csum,uninit_bg"],
+            "the file system has features that cannot be written yet (00000010)",
         ),
     ];
     for (args, why) in refused {
@@ -885,7 +1193,8 @@ fn it_refuses_what_it_cannot_write() {
     }
 
     // One that has errors, as its superblock says.
-    let mut disk = judges.empty(&MKE2FS_ARGS, 64);
+    let plain = [&MKE2FS_ARGS[..], &["-O", "^metadata_csum"]].concat();
+    let mut disk = judges.empty(&plain, 64);
     let state = 1024 + 0x3a;
     Arc::make_mut(&mut disk)[state] |= 2;
     let why = "the file system has errors to repair, with e2fsck, before it can be written to";
@@ -899,7 +1208,7 @@ fn it_refuses_what_it_cannot_write() {
 #[test]
 fn damaged_disks_do_not_stop_its_changes() {
     let kinds = kinds();
-    in_threads("ext4-damaged-write", 60, |seed, judges| {
+    in_threads("ext4-damaged-write", 80, |seed, judges| {
         let kind = &kinds[seed % kinds.len()];
         let mut script = Script::new(3000 + (seed % 8) as u64, kind);
         while script.states.len() < 4 || script.model.files.is_empty() {
@@ -908,7 +1217,7 @@ fn damaged_disks_do_not_stop_its_changes() {
         let mut machine = Machine::on(&judges.empty(&kind.args, kind.least));
         assert_eq!(run(&mut machine, &script.args(), kind.name), Ok(()));
         // More of the same, noting what it reads.
-        script.lines.clear();
+        script.clear();
         while script.lines.len() < 30 {
             script.batch(12);
         }
@@ -962,6 +1271,25 @@ fn impossible_numbers_do_not_stop_its_changes() {
     }
     let why = "the file system is damaged: what it says is free is not";
     assert_eq!(change(disk, "remove|/a"), Err(why.into()));
+
+    // The map of a group has to be made, of others that are not on the disk:
+    // the last numbers there are, or below 0.
+    for high in [0x7fff_ffffu32, 0xffff_ffff] {
+        let free = "the file system is damaged: what it says is free is not";
+        let inodes = "the file system is damaged: a block group's inodes are not on the disk";
+        for (at, why) in [(0x20, free), (0x24, free), (0x28, inodes)] {
+            let mut disk = good.to_vec();
+            disk[2048 + 0x12] |= 2;
+            let low = at - 0x20;
+            disk[2048 + 64 + low..2048 + 64 + low + 4].fill(0xff);
+            disk[2048 + 64 + at..2048 + 64 + at + 4].copy_from_slice(&high.to_le_bytes());
+            assert_eq!(
+                change(disk, "write|/a|5000|9000|1"),
+                Err(why.into()),
+                "{high:x} at {at:x}"
+            );
+        }
+    }
 
     // A folder ends where no file can.
     let path = judges.dir.join("folder.img");

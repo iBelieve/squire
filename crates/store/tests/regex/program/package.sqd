@@ -1,0 +1,4 @@
+// What the tests in ../main.rs use lib/regex with.
+package: "squire:regex-program@0.1.0"
+
+library regex { path: "../../../../../lib/regex" }

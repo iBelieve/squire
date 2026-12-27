@@ -33,10 +33,10 @@ b counted 4
 ---
 [Some(3), None]
 ---
+close b1
 close a
 swapped in b1
 swapped in b2
-close b1
 ["kept a", "x", "y"]
 close b2
 done
@@ -68,3 +68,19 @@ closing y2
 ---
 7 big 1.5 0.5
 done small
+---
+Some(2) Ok(2)
+Some(2) Err("2")
+---
+b 0 0
+b 1 5
+b 2 15
+a 0 2
+a 1 105
+a 2 309
+[324, 63]
+c 0 -10
+c 1 -18
+c 2 -24
+11 -63
+206 300

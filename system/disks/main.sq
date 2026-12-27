@@ -1,0 +1,58 @@
+// The disk's partitions, between the block driver and the store. The driver
+// serves the whole disk; the store gets a disk too, of only the partition
+// that is Squire's own (part.sq). So the store cannot reach what else is on
+// the disk, and neither it nor the driver knows of partitions.
+//
+// The table is read when the store first asks for something, and again
+// each time until Squire's partition was found: a disk without one is not
+// a reason to stop.
+use squire:block/BlockDevice as Driver
+use disk/{Disk, Part}
+use @/part/squire_part
+
+/// The whole disk.
+record Whole {}
+
+impl Disk for Whole {
+    fn sectors(self) -> Result<Int, Str> { Ok(int(Driver.sectors()?)) }
+
+    fn read(self, sector: Int, count: Int) -> Result<Bytes, Str> {
+        Driver.read(u64(sector), u32(count))
+    }
+
+    fn write(self, sector: Int, data: Bytes) -> Result<Nil, Str> {
+        Driver.write(u64(sector), data)
+    }
+
+    fn flush(self) -> Result<Nil, Str> { Driver.flush() }
+}
+
+/// Squire's partition, once it was found.
+var found: Option<Part<Whole>> = None
+
+fn part() -> Result<Part<Whole>, Str> {
+    match found {
+        Some(part) => Ok(part),
+        None => {
+            let part = squire_part(Whole {})?
+            found = Some(part)
+            Ok(part)
+        }
+    }
+}
+
+provide squire:block/BlockDevice {
+    fn sectors() -> Result<U64, Str> { Ok(u64(part()?.sectors()?)) }
+
+    fn read_only() -> Result<Bool, Str> { Driver.read_only() }
+
+    fn read(sector: U64, count: U32) -> Result<Bytes, Str> {
+        part()?.read(sector: int(sector), count: int(count))
+    }
+
+    fn write(sector: U64, data: Bytes) -> Result<Nil, Str> {
+        part()?.write(int(sector), data)
+    }
+
+    fn flush() -> Result<Nil, Str> { part()?.flush() }
+}

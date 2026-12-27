@@ -1,0 +1,97 @@
+enum Shape { Dot, Circle(Int), Box { wide: Int, tall: Int } }
+record Point { x: Int, y: Int }
+const ORIGIN = 0
+fn name(shape: Shape) -> Str {
+    match shape {
+        .Dot => "dot"
+        .Circle(0) => "no circle"
+        .Circle(n) if n > 9 => "big {n}"
+        .Circle(1 | 2) => "small"
+        .Circle(_) => "circle"
+        .Box { wide: 1, .. } => "thin"
+        .Box { wide, tall } => "box {wide * tall}"
+    }
+}
+print(name(.Dot), name(.Circle(0)), name(.Circle(10)), name(.Circle(2)), name(.Circle(5)))
+print(name(.Box { wide: 1, tall: 2 }), name(.Box { wide: 3, tall: 2 }))
+let p = Point { x: 0, y: 5 }
+match p {
+    Point { x: ORIGIN, y } => print("on the axis at {y}")
+    _ => print("elsewhere")
+}
+let Point { x, y: up } = p
+let (a, (b, _)) = (1, (2, 3))
+print(x, up, a, b)
+> dot no circle big 10 small circle
+> thin box 6
+> on the axis at 5
+> 0 5 1 2
+---
+fn size(n: Int) -> Str { match n { 0 => "none", 1..=9 => "few", 10..100 => "some", _ => "many" } }
+print(size(0), size(9), size(10), size(100), size(-1))
+fn kind(c: Char) -> Str { match c { 'a'..='z' => "small", 'A' | 'B' => "big", _ => "other" } }
+print(kind('q'), kind('B'), kind('?'))
+fn word(s: Str) -> Int { match s { "one" => 1, "two" => 2, _ => 0 } }
+print(word("two"), word("ten"))
+fn yes(b: Bool, x: Int) -> Str { match (b, x) { (true, 1) => "both", (true, _) => "first", (false, _) => "no" } }
+print(yes(true, 1), yes(true, 2), yes(false, 1))
+fn byte(b: U8) -> Str { match b { 'x' => "x", 200 => "200", _ => "?" } }
+print(byte(120), byte(200), byte(0))
+fn unit(r: Result<Nil, Str>) -> Str { match r { Ok(_) => "ok", Err("") => "empty", Err(e) => e } }
+print(unit(Ok(nil)), unit(Err("")), unit(Err("why")))
+> none few some many many
+> small big other
+> 2 0
+> both first no
+> x 200 ?
+> ok empty why
+---
+fn half(n: Int) -> Option<Int> { if n % 2 == 0 { Some(n / 2) } else { None } }
+fn quarter(n: Int) -> Option<Int> { Some(half(half(n)?)?) }
+print(quarter(8), quarter(6), quarter(3))
+fn all(n: Int) -> Str {
+    let Some(h) = half(n) else { return "odd" }
+    if let Some(q) = half(h) and q > 1 { "quarter {q}" } else { "half {h}" }
+}
+print(all(3), all(6), all(4), all(8))
+var n = 40
+while let Some(next) = half(n) and next > 0 { n = next }
+print(n)
+print(Some(3) is Some(1..5), Some(9) is Some(1..5), half(4) is None, !(half(4) is None))
+let x = Some(5)
+if let Some(n) = x and n == 5 && true { print("five {n}") }
+> Some(2) None None
+> odd half 3 half 2 quarter 2
+> 5
+> true false false true
+> five 5
+---
+let point: Option<(Int, Str)> = Some((3, "c"))
+let word = match point { Some((n, _)) if n > 5 => "big", Some((3, s)) => s + "!", Some(_) => "other", None => "none" }
+print(word)
+fn check(r: Result<Int, Str>) -> Result<Int, Str> { let n = r?; if n > 3 { Err("too big: {n}") } else { Ok(n + 1) } }
+print(check(Ok(3)), check(Ok(4)), check(Err("gone")))
+let f = fn(o: Option<Option<Int>>) { match o { Some(Some(n)) => n, Some(None) => -1, None => -2 } }
+print(f(Some(Some(1))), f(Some(None)), f(None))
+> c!
+> Ok(4) Err("too big: 4") Err("gone")
+> 1 -1 -2
+---
+enum Side { Left, Right }
+print(Side.Left.index(), Side.Right.index(), Side.cases(), Side.Left < Side.Right, Side.Left == Side.Left)
+print([Side.Right, .Left].sort(), Some(1) < Some(2), None < Some(0), (1, "b") < (1, "c"), Ok(1) == Err("x"))
+> 0 1 [Left, Right] true true
+> [Left, Right] true true true false
+---
+let r: Result<Int, Str> = Err("no")
+print(r.expect("a number"))
+> stops: assert: a number: no
+---
+let o: Option<Int> = None
+let v = o.expect("a number")
+print(v)
+> stops: assert: a number
+---
+fn down(n: Int) -> Int { down(n + 1) + 1 }
+print(down(0))
+> stops: nested too deeply: is there endless recursion?

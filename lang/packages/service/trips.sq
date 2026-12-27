@@ -1,0 +1,30 @@
+use geometry/Stored
+
+/// A trip that someone planned.
+pub record Trip {
+    name: Str,
+    /// Where it starts.
+    from: Stored,
+    end: End,
+}
+
+/// How a trip ends.
+pub enum End {
+    /// Nobody knows yet.
+    Open,
+    /// It is over after some days.
+    Closed { days: U32 },
+}
+
+var trips: List<Trip> = []
+
+pub fn add(trip: Trip) { trips.push(trip) }
+
+pub fn last() -> Option<Trip> { trips.get(trips.len() - 1) }
+
+pub fn Trip.shown(self) -> Str {
+    match self.end {
+        .Open => "{self.name}, open",
+        .Closed { days } => "{self.name}, {days} days",
+    }
+}

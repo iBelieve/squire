@@ -1,0 +1,4 @@
+// What the tests in ../main.rs use lib/fat with.
+package: "squire:fat-program@0.1.0"
+
+library fat { path: "../../../../../lib/fat" }

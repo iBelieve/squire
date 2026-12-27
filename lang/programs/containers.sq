@@ -204,3 +204,132 @@ fn hand_over() {
     print(kept, built)
 }
 hand_over()
+---
+// Putting an item in a list, anywhere up to its end; the array grows.
+var xs: List<Int> = []
+for i in 0..6 {
+    xs.insert(0, i)
+    xs.insert(xs.len(), i * 10)
+    xs.insert(xs.len() / 2, -i)
+}
+print(xs, xs.len())
+fn nested() {
+    var rows = [[1], [2]]
+    rows.insert(1, [3])
+    rows[1].insert(0, 4)
+    var small: List<U8> = []
+    small.insert(0, 200)
+    print(rows, small)
+}
+nested()
+print(xs.first(), xs.last())
+const none: List<Str> = []
+print(none.first())
+xs.insert(19, 1)
+---
+// Taking items off the front, as from a queue.
+class Frame { name: Str }
+fn queue() {
+    var frames = [Frame { name: "a" }]
+    for name in ["b", "c", "d"] {
+        frames.push(Frame { name })
+        let first = frames.pop_first()
+        frames.push(Frame { name: first.name + first.name })
+        print(first.name, frames.len(), frames.iter().map(fn(f) { f.name }).to_list())
+    }
+    while frames.len() > 0 {
+        print(frames.pop_first().name)
+    }
+    frames.push(Frame { name: "again" })
+    print(frames.pop_first().name, frames.len())
+}
+queue()
+// Another name for the list keeps what it had.
+fn shared() {
+    let all = [[1], [2, 3], [4]]
+    var left = list(all)
+    print(left.pop_first())
+    var middle = left.pop_first()
+    middle.push(5)
+    print(all, left, middle)
+}
+shared()
+// So does one that only reads a field.
+class Line { var items: List<Int>, var data: Bytes }
+fn Line.take_first(self) -> Int { self.items.pop_first() + int(self.data.pop_first()) }
+fn Line.next(self) -> Int {
+    let items = self.items
+    let data = self.data
+    let first = self.take_first()
+    print(items, self.items, data, self.data)
+    first
+}
+let line = Line { items: [1, 2, 3], data: bytes("abc") }
+print(line.next(), line.next(), line.items)
+var small: List<U8> = [200, 7]
+print(small.pop_first(), small, small.pop_first(), small)
+print(small.pop_first())
+---
+var xs = [1, 2]
+fn shrink() { let _ = xs.pop_first() }
+for _ in xs {
+    shrink()
+}
+---
+var xs = [1, 2]
+xs.insert(-1, 0)
+---
+var xs = [1, 2]
+fn grow() { xs.insert(0, 3) }
+for _ in xs {
+    grow()
+}
+---
+// A list's items after another's.
+var xs = [1]
+xs.push_all([2, 3])
+xs.push_all([])
+xs.push_all(xs)
+print(xs)
+for i in 0..20 { xs.push_all([i, i * i]) }
+print(xs.len(), xs[xs.len() - 1])
+// The items are copies: lists in them change on their own.
+var rows = [[1], [2]]
+let more = [[3], [4]]
+rows.push_all(more)
+rows.push_all(rows)
+rows[0].push(10)
+rows[2].push(30)
+rows[6].push(70)
+print(rows, more)
+class Page { var lines: List<Str> }
+let page = Page { lines: [] }
+fn lines() -> List<Str> { ["a", "b"] }
+page.lines.push_all(lines())
+page.lines.push_all(page.lines)
+print(page.lines)
+var shared = [1, 2]
+let kept = Page { lines: ["x"] }
+let copy = list(kept.lines)
+kept.lines.push_all(["y"])
+shared.push_all(list(shared))
+print(copy, kept.lines, shared)
+var small: List<U8> = [200]
+small.push_all([7, 8])
+print(small)
+record Pair { a: Int, b: Str }
+var letters = ['a']
+var floats = [1.5]
+var longs = [u64(1)]
+var pairs = [Pair { a: 1, b: "x" }]
+letters.push_all(['b'])
+floats.push_all([2.5])
+longs.push_all([u64(2)])
+pairs.push_all([Pair { a: 2, b: "y" }])
+print(letters, floats, longs, pairs)
+---
+var xs = [1, 2]
+fn grow() { xs.push_all([3]) }
+for _ in xs {
+    grow()
+}

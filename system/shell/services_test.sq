@@ -1,0 +1,76 @@
+// Tests of services.sq.
+
+test "random takes 1 to 256 bytes, and 16 if not told" {
+    assert_eq(random_count([]), Ok(u32(16)))
+    assert_eq(random_count(["256"]), Ok(MAX_RANDOM))
+    for bad in ["0", "257", "x"] {
+        assert_eq(random_count([bad]), Err("takes a count of 1 to 256"))
+    }
+}
+
+test "random bytes print in hex, 32 to a line" {
+    let lines = hex_lines(bytes((0..40).iter().map(fn(i) { u8(i) }).to_list()))
+    assert_eq(lines.len(), 2)
+    assert_eq(lines[0].byte_len(), 64)
+    assert_eq(lines[1], "2021222324252627")
+}
+
+fn response(body: Str, truncated: Bool) -> Response {
+    Response { status: u16(200), reason: "OK", headers: [], body: bytes(body), truncated: truncated }
+}
+
+test "fetch prints the status and the start of the page" {
+    let body = (1..26).iter().map(fn(i) { "line {i}\n" }).to_list().join("")
+    let lines = page(response(body, false))
+    assert_eq(lines.len(), 22)
+    assert_eq([lines[0], lines[1], lines[21]], ["200 OK (191 bytes)", "line 1", "(5 more lines)"])
+    assert_eq(page(response("a\tb", true)), ["200 OK (3 bytes, cut short)", "a b"])
+}
+
+test "todo shows what is done, and how it is used" {
+    let item = Item { id: u32(1), text: "buy milk", done: false }
+    assert_eq(item_line(item), "[ ] 1 buy milk")
+    assert_eq(item_line(Item { done: true, ..item }), "[x] 1 buy milk")
+    for args in [["frob"], ["done"], ["done", "x"], ["done", "1", "2"]] {
+        assert_eq(ask_todos(args), usage())
+    }
+}
+
+test "a command says why its service is missing" {
+    // They have no fakes, so a test has none of them.
+    for (made, why) in [
+        (random([]), "no random numbers: nothing provides it"),
+        (await fetch("https://example.com/"), "no HTTP service: nothing provides it"),
+    ] {
+        assert_eq(made, Err(why))
+    }
+}
+
+fake Todos {
+    var items: List<Item> = []
+
+    fn add(text: Str) -> Result<Item, Str> {
+        let item = Item { id: u32(items.len() + 1), text: text, done: false }
+        items.push(item)
+        Ok(item)
+    }
+
+    fn finish(id: U32) -> Result<Item, Str> {
+        if int(id) > items.len() {
+            return Err("no item {id}")
+        }
+        let item = Item { done: true, ..items[int(id) - 1] }
+        items[int(id) - 1] = item
+        Ok(item)
+    }
+
+    fn all() -> Result<List<Item>, Str> { Ok(list(items)) }
+}
+
+test "todo lists, adds and finishes" {
+    assert_eq(todo_list([])?, ["nothing to do"])
+    assert_eq(todo_list(["add", "buy", "milk"])?, ["[ ] 1 buy milk"])
+    assert_eq(todo_list(["done", "1"])?, ["[x] 1 buy milk"])
+    assert_eq(todo_list(["done", "2"]), Err("no item 2"))
+    assert_eq(todo_list([])?, ["[x] 1 buy milk"])
+}

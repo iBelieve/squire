@@ -1,0 +1,4 @@
+// The FAT file system, read from and written to any disk: see lib.sq.
+package: "squire:fat@0.1.0"
+
+library disk { path: "../disk" }

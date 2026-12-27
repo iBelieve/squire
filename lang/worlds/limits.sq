@@ -1,0 +1,401 @@
+// Time limits on work that waits for the host, whose calls stop with it. A
+// tick of the test's clock is a nanosecond.
+world test:abi/limits
+
+// What work gives, if it gives that in time.
+fn limited<T>(limit: Int, work: fn() -> T, cleanup: Int = 1_000_000_000) -> Option<T> {
+    within limit, cleanup: cleanup { Some(await work()) } else { None }
+}
+
+fn waits(name: Str, ticks: U32) -> U32 {
+    defer { print("{name} is over") }
+    let got = await Waiter.wait(ticks)
+    print("{name} waited {got}")
+    got
+}
+
+// Its defer waits twice.
+fn cleans(name: Str, ticks: U32) {
+    defer {
+        print("{name} cleans up")
+        await Waiter.rest(ticks)
+        print("{name} is half done")
+        await Waiter.rest(ticks)
+        print("{name} is clean")
+    }
+    await Waiter.rest(u32(50))
+    print("this never runs")
+}
+
+let desk = Lock.new("the desk")
+
+fn at_desk(name: Str) {
+    defer { print("{name} went home") }
+    await desk.hold(fn(what) {
+        print("{name} has {what}")
+        await Waiter.rest(u32(20))
+        print("{name} leaves {what}")
+    })
+    await Waiter.rest(u32(1))
+    print("this never runs")
+}
+
+fn in_time() {
+    print(await limited(5, fn() { await waits("quick", u32(3)) }))
+    print(await limited(5, fn() { await waits("slow", u32(9)) }))
+    print(await limited(5, fn() { await waits("tied", u32(5)) }))
+    print(await limited(0, fn() { await waits("hurried", u32(1)) }))
+    print(limited(5, fn() { "at once" }))
+    let names = await limited(5, fn() { await Waiter.fetch(["a", "b"], after: u32(2)) })
+    print(names)
+    print(await limited(5, fn() { await Waiter.fetch(["a", "b"], after: u32(7)) }))
+}
+
+fn cleanup() {
+    print(await limited(5, fn() { await cleans("quick", u32(1)) }))
+    print(await limited(5, fn() { await cleans("slow", u32(3)) }, cleanup: 5))
+    print(await limited(5, fn() { await cleans("hurried", u32(1)) }, cleanup: 0))
+    // All of it has one limit.
+    let several = fn() {
+        defer { await cleans_after("outer") }
+        defer { await cleans_after("inner") }
+        await cleans("both", u32(1))
+    }
+    print(await limited(5, several, cleanup: 6))
+    // What was done anyway has none.
+    print(await limited(20, fn() {
+        defer { await cleans_after("done") }
+        await waits("work", u32(2))
+    }, cleanup: 0))
+}
+
+// A cleanup has the limit of all the work it is in too.
+fn cleanup_in_cleanup() {
+    let slow = fn() { await limited(3, fn() { await cleans("inner", u32(20)) }, cleanup: 1000) }
+    print(await limited(5, slow, cleanup: 0))
+    print(await limited(5, slow, cleanup: 30))
+    print(await limited(50, slow))
+}
+
+// It waits its turn for a Lock, and has it before its limit is over, or not.
+fn locks() {
+    for cleanup in [30, 3] {
+        let _ = await at_once([
+            fn() { await desk.hold(fn(_) { await Waiter.rest(u32(9)) }) },
+            fn() {
+                let got = await limited(2, fn() {
+                    defer {
+                        await desk.hold(fn(what) { print("cleans {what}") })
+                        print("cleaned")
+                    }
+                    await Waiter.rest(u32(30))
+                }, cleanup)
+                print(got)
+            }
+        ])
+    }
+    await desk.hold(fn(_) { print("the desk is free") })
+}
+
+// What one finishes first is not in the limit, though that of the others began.
+fn after_the_others() {
+    let both = fn() {
+        await at_once([
+            fn() { await cleans("quick", u32(1)) },
+            fn() {
+                defer { await cleans_after("late") }
+                await finish(fn() { await Waiter.rest(u32(60)) })
+                await Waiter.rest(u32(1))
+            }
+        ])
+    }
+    print(await limited(5, both, cleanup: 10) is Some(_))
+    // The clocks stop as others run.
+    await yield_now()
+}
+
+resource Part { name: Str }
+
+fn Part.drop(self) { print("drop {self.name}") }
+
+// What an earlier round gave away is not dropped again.
+fn rounds() {
+    print(await limited(20, fn() {
+        for await part in [1, 2, 3].iter().map(fn(n) {
+            defer { await Waiter.rest(u32(if n == 2 { 500 } else { 1 })) }
+            if n == 2 { await Waiter.rest(u32(500)) }
+            Part { name: "part {n}" }
+        }) {
+            print("has {part.name}")
+        }
+    }, cleanup: 5))
+}
+
+fn cleans_after(name: Str) {
+    await Waiter.rest(u32(3))
+    print("{name} is clean too")
+}
+
+fn nested() {
+    print(await limited(5, fn() { await limited(20, fn() { await waits("inner", u32(30)) }) }))
+    print(await limited(20, fn() { await limited(5, fn() { await waits("inner", u32(30)) }) }))
+    // A limit in a cleanup, and one that is over before it.
+    print(await limited(5, fn() {
+        defer { print("its defer: {await limited(3, fn() { await waits("in the defer", u32(9)) })}") }
+        await waits("work", u32(30))
+    }, cleanup: 10))
+    print(await limited(5, fn() {
+        defer { print("its defer: {await limited(9, fn() { await waits("in the defer", u32(20)) })}") }
+        await waits("work", u32(30))
+    }, cleanup: 3))
+}
+
+// Both take longer than they may, and are finished first.
+fn finished() {
+    print(await limited(5, fn() {
+        let _ = await finish(fn() { await waits("important", u32(30)) })
+        print("goes on until it waits")
+        await waits("the rest", u32(1))
+    }, cleanup: 2))
+    print(await limited(5, fn() { await at_desk("ada") }, cleanup: 2))
+    // This one leaves the line.
+    let _ = await at_once([
+        fn() { await at_desk_first() },
+        fn() { print(await limited(3, fn() { await at_desk("bob") })) }
+    ])
+    // A defer finishes what it does so too.
+    print(await limited(5, fn() {
+        defer {
+            let _ = await finish(fn() { await waits("saving", u32(9)) })
+            await Waiter.rest(u32(1))
+            print("this never runs")
+        }
+        await Waiter.rest(u32(30))
+    }, cleanup: 2))
+}
+
+fn at_desk_first() {
+    await desk.hold(fn(_) { await Waiter.rest(u32(9)) })
+    print("the desk is free")
+}
+
+fn first() {
+    print(await first_of([
+        fn() { await waits("a", u32(9)) },
+        fn() { await waits("b", u32(3)) },
+        fn() {
+            await cleans("c", u32(1))
+            u32(0)
+        }
+    ]))
+    // All at once.
+    print(await first_of([
+        fn() { await waits("a", u32(3)) },
+        fn() { await waits("b", u32(3)) },
+        fn() { await waits("c", u32(3)) }
+    ]))
+}
+
+// The host uses the ticket until its call is over, which nobody waits for.
+fn left() {
+    print(await limited(5, fn() {
+        let ticket = Ticket(u32(7))
+        print("number {await ticket.number(after: u32(3))}")
+        defer { print("the work is over") }
+        await ticket.number(after: u32(9))
+    }))
+    await Waiter.rest(u32(10))
+    // As much if that is of the code around the work, which goes on.
+    let ticket = Ticket(u32(8))
+    let number = within 5 { await ticket.number(after: u32(9)) } else { u32(0) }
+    print("number {number}")
+    print("number {await ticket.number(after: u32(1))}")
+    drop(ticket)
+    print("nobody has it")
+    await Waiter.rest(u32(10))
+    print("left ends")
+}
+
+// It is code of the function around it: it can leave that, change its variables and give away
+// what it has.
+fn in_place() {
+    print(await adds_up(limit: 9))
+    print(await adds_up(limit: 5))
+    print(await finds(1))
+    print(await finds(2))
+    print(await finds(3))
+    print(await finds(4))
+    var rounds = 0
+    for ticks in 1..9 {
+        within 3 {
+            if ticks == 2 { continue }
+            await Waiter.rest(u32(ticks))
+            if ticks == 6 { break }
+            rounds += 1
+        } else {
+            print("{ticks} is too long")
+            if ticks == 5 { break }
+        }
+    }
+    print("{rounds} rounds")
+    await gives_away(1)
+    await gives_away(9)
+    let lines = [await quickly(1), await quickly(9), await quickly(2)]
+    print(lines)
+}
+
+fn adds_up(limit: Int) -> Int {
+    var sum = 0
+    within limit {
+        for n in 1..4 {
+            await Waiter.rest(u32(n))
+            sum += n
+        }
+        print("all of it")
+    } else {
+        print("only {sum}")
+    }
+    sum
+}
+
+fn finds(n: Int) -> Result<Int, Str> {
+    let part = Part { name: "outer {n}" }
+    let got = within 5 {
+        let inner = Part { name: "inner {n}" }
+        await Waiter.rest(u32(1))
+        if n == 1 { return Ok(1) }
+        if n == 2 { await no_luck()? }
+        if n == 3 { await Waiter.rest(u32(30)) }
+        inner.name.byte_len()
+    } else {
+        return Err("{part.name} took too long")
+    }
+    // Its time does not count any more.
+    await Waiter.rest(u32(30))
+    Ok(got)
+}
+
+fn no_luck() -> Result<Nil, Str> {
+    await Waiter.rest(u32(1))
+    Err("no luck")
+}
+
+fn gives_away(ticks: Int) {
+    let part = Part { name: "part {ticks}" }
+    within 5 {
+        await Waiter.rest(u32(1))
+        let mine = part
+        await Waiter.rest(u32(ticks))
+        print("had {mine.name}")
+    } else {
+        print("no part")
+    }
+}
+
+fn quickly(ticks: Int) -> Str { within 5 { "waited {await Waiter.wait(u32(ticks))}" } else { "gave up on {ticks}" } }
+
+// One in another: the outer time can be up first, in the inner code or its else, and what one task does
+// in it stops with it, but nothing beside it.
+fn limits_in_limits() {
+    for (outer, inner) in [(5, 20), (20, 5), (7, 5), (5, 5)] {
+        within outer {
+            let _ = within inner { await waits("the inner", u32(30)) } else {
+                print("the inner is late")
+                await waits("its else", u32(5))
+            }
+            print("on time")
+        } else {
+            print("the outer is late")
+        }
+    }
+    let _ = await at_once([
+        fn() {
+            within 3 {
+                let _ = await at_once([fn() { await waits("a", u32(9)) }, fn() { await waits("b", u32(1)) }])
+            } else {
+                print("no a")
+            }
+        },
+        fn() { let _ = await waits("beside it", u32(6)) }
+    ])
+    // Neither a Lock that the code is in, nor a defer, keeps it from stopping.
+    await desk.hold(fn(what) { within 3 { let _ = await waits(what, u32(9)) } else { print("still has {what}") } })
+    await within_defer()
+    // What it is in stops while it cleans up.
+    within 5 { within 3 { await cleans("slow", u32(4)) } else { print("not here") } } else { print("cleaned up") }
+    await finishing_in_defers()
+}
+
+// What a defer finishes first, or its wait for a Lock, does not end its limit.
+fn finishing_in_defers() {
+    let holds = fn() { await desk.hold(fn(_) { await Waiter.rest(u32(40)) }) }
+    let _ = await at_once([holds, fn() {
+        within 3, cleanup: 5 { await locked_out() } else { print("out of the line") }
+    }])
+    within 3, cleanup: 5 { await finishes_first() } else { print("finished some of it") }
+    // Nor does what a time limit is in keep its code in the line.
+    let _ = await at_once([holds, fn() {
+        await finish(fn() {
+            within 3 { await desk.hold(fn(_) { print("not in time") }) } else { print("left the line") }
+        })
+    }])
+}
+
+fn locked_out() {
+    defer { await desk.hold(fn(_) { print("not its turn") }) }
+    await Waiter.rest(u32(1))
+}
+
+fn finishes_first() {
+    defer {
+        await finish(fn() { await Waiter.rest(u32(4)) })
+        print("one is finished")
+        await Waiter.rest(u32(40))
+        print("too late")
+    }
+    await Waiter.rest(u32(1))
+}
+
+fn within_defer() {
+    defer {
+        within 3 { let _ = await waits("the defer", u32(9)) } else { print("the defer goes on") }
+        await Waiter.rest(u32(1))
+        print("and ends")
+    }
+    await Waiter.rest(u32(1))
+}
+
+// Tasks that go on after the call that starts them.
+resource Jobs { var all: List<Task<Nil>> }
+
+let jobs = Jobs { all: [] }
+
+fn Jobs.add(self, own job: Task<Nil>) { self.all.push(job) }
+
+fn Jobs.clear(self) { self.all = [] }
+
+fn begin(name: Str, ticks: U32) { jobs.add(start cleans(name, ticks)) }
+
+fn stop_all() {
+    jobs.clear()
+    print("stopping")
+}
+
+// The cleanup of a task that is dropped, or stopped, can take a second.
+fn stop_and_wait() {
+    let task = start cleans("job", u32(700_000_000))
+    await Waiter.rest(u32(1))
+    await task.stop()
+    print("stopped")
+}
+
+// It fails in a defer as it stops.
+fn fails() {
+    print(await limited(5, fn() {
+        defer {
+            let none: List<U32> = []
+            print(none[0])
+        }
+        await waits("work", u32(30))
+    }))
+}

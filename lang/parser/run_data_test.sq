@@ -1,0 +1,22 @@
+// Tests of consts' values as numbers (run_data.sq).
+use @/run_session_test/{BASICS, session}
+
+test "data of every kind is written as numbers" {
+    let runner = session([BASICS]).built([
+        r"record Point { x: Int, name: Str }",
+        r"enum Shape { Dot, Round(Int), Box { wide: Int, tall: U8 } }",
+        r#"const PLAIN = (true, -5, 1.5, 'a', "text", bytes("ab"))"#,
+        r#"const HOLDERS = ([Point { x: 1 << 40, name: "p" }], Shape.Dot, Shape.Round(3), Shape.Box { wide: 3, tall: u8(200) })"#,
+        r"let other = [1].len()",
+        r"print(PLAIN, HOLDERS, other)",
+    ].join("\n")).running()
+    let plain = runner.value("PLAIN").ok_or("it is data")?
+    let most = u32(0xffff_ffff)
+    assert_eq(plain.numbers, [8, 6, 1, 1, 2, 7, most - 4, most, 3, 0, 4, 97, 5, 0, 6, 0])
+    assert_eq((plain.floats, plain.texts, plain.bytes), ([1.5], ["text"], [bytes("ab")]))
+    let holders = runner.value("HOLDERS").ok_or("it is data")?
+    assert_eq(holders.texts, ["Point", "x", "name", "p", "Shape.Dot", "Shape.Round", "Shape.Box", "Shape.Box", "wide", "tall"])
+    assert_eq(holders.numbers, [8, 4, 7, 1, 9, 0, 2, 1, 2, 7, 0, 256, 2, 5, 3, 10, 4, 0, 10, 5, 1, 2, 7, 3, 0, 10, 6, 2, 9, 7, 2, 8, 2, 7, 3, 0, 9, 2, 0, 200, 0])
+    // Only a const has its value here.
+    assert_eq((runner.value("other"), runner.value("nothing")), (None, None))
+}

@@ -1,0 +1,471 @@
+// The syntax tree the parser makes. The rest of the compiler, in Rust, has
+// its own (lang/src/ast.rs), made from this one: see wire.sq.
+use @/lexer/Pos
+use @/notes/{FunctionNote, Note}
+
+/// A name in the code that can mean something of another file's, or that
+/// defines something others can name. Names (names.sq) says what it means.
+pub class Name {
+    text: Str,
+    /// Its name in the whole program: its text, until something says
+    /// otherwise.
+    var means: Str,
+    /// Whether it defines a variable that lives in a box (boxes.sq).
+    var is_boxed: Bool,
+    /// Whether the checker found that it stands for a local's value, so that `means` is
+    /// nothing in the whole program.
+    var is_local: Bool,
+}
+
+pub fn Name.of(text: Str) -> Name { Name.meaning(text, means: text) }
+
+/// The name `text`, which is `means` in the whole program.
+pub fn Name.meaning(text: Str, means: Str) -> Name { Name { text, means, is_boxed: false, is_local: false } }
+
+/// Two names are equal if they are written the same.
+impl Eq for Name { fn eq(self, other: Name) -> Bool { self.text == other.text } }
+
+/// A file.
+pub record File {
+    header: Header,
+    /// Its `provide` and `interface` blocks. What they define is among
+    /// `stmts` too.
+    contracts: List<Contract>,
+    /// The `///` comments in them, and on the types that others can use.
+    docs: List<Doc>,
+    mentions: List<Mention>,
+    /// Whether its code, and not only that of its tests, calls `print`.
+    prints: Bool,
+    stmts: List<Stmt>,
+    fakes: List<Fake>,
+}
+
+/// What a file's first lines say.
+pub record Header {
+    /// `world squire:console/app`: the WIT world it implements.
+    world: Option<Named>,
+    /// `package squire:todo@0.1.0`.
+    package: Option<Package>,
+    interfaces: List<InterfaceUse>,
+    /// Those in its blocks too.
+    items: List<ItemUse>,
+}
+
+pub record Package { at: Pos, name: Str, version: Str }
+
+/// `use squire:clock/{Timer, WallClock}@0.1`: interfaces of other components.
+pub record InterfaceUse {
+    at: Pos,
+    /// Whether the file can do without them.
+    optional: Bool,
+    /// Whether it uses every provider there is, each a value: `use every`.
+    every: Bool,
+    package: Str,
+    version: Option<Str>,
+    /// As Squire writes them.
+    names: List<Used>,
+    /// What its one interface is for: `for "virtio:rng"`.
+    id: Option<Str>,
+}
+
+/// `use @/url/{Url, get as fetch}`: what a module or a library defines.
+pub record ItemUse {
+    at: Pos,
+    /// Whether others can use them from here: `pub use`.
+    public: Bool,
+    /// Whether it is in a `provide` or `interface` block, whose contract then
+    /// has the types.
+    in_contract: Bool,
+    /// Whether it is a module of the same package (`@/url`), not a library.
+    inside: Bool,
+    path: List<Str>,
+    names: List<Used>,
+}
+
+/// A name in a `use` line, and the one it goes by in the file if another.
+pub record Used { at: Pos, name: Str, alias: Option<Str> }
+
+/// A `provide` or `interface` block.
+pub record Contract {
+    at: Pos,
+    name: Str,
+    kind: ContractKind,
+    fns: List<Named>,
+    /// The functions of its classes and resources.
+    methods: List<Named>,
+    /// The types it defines, and those its `use` lines name.
+    types: List<Named>,
+    /// Which functions can wait, if the file does not have their code:
+    /// `Todos.add`, or a method's name.
+    waits: List<Str>,
+}
+
+pub enum ContractKind {
+    /// `interface Todos { ... }`: others serve it.
+    Interface,
+    /// `provide Todos { ... }`: the file serves it.
+    Provide,
+    /// `provide squire:hw/Rng { ... }`: the file serves what another package
+    /// defines.
+    Serve(InterfaceUse),
+}
+
+/// The comment on a block (`Todos`), a function (`Todos.add`), a type
+/// (`Item`), a field or a case (`Item.id`) or a case's field
+/// (`Shape.Rect.width`).
+pub record Doc { of: Str, text: Str }
+
+/// `Clock.now` or `available Clock` in the code, `Clock`
+/// being an interface or a type, and whether it is a test's or a fake's.
+pub record Mention { at: Pos, of: Str, name: Str, tested: Bool }
+
+/// Statements in braces are a list of these.
+pub record Stmt {
+    at: Pos,
+    /// The line it ends on.
+    end: U32,
+    public: Bool,
+    /// Whether it runs as the program is built: a `const`, which is a `let`, or a
+    /// `comptime assert`, which is an expression.
+    comptime: Bool = false,
+    kind: StmtKind,
+}
+
+pub enum StmtKind {
+    /// `let name = value`, or a `var` (`mutable`).
+    Let { name: Name, ty: Option<Type>, value: Expr, mutable: Bool },
+    /// `let (a, b) = value`: names and `_` only.
+    Unpack { pattern: Pattern, value: Expr },
+    /// `let Some(n) = value else { ... }`; `at` is where the pattern is.
+    LetElse { at: Pos, pattern: Pattern, value: Expr, otherwise: List<Stmt> },
+    Type(TypeDef),
+    Trait(TraitDef),
+    Impl(ImplDef),
+    Fn(Function),
+    /// `target = value`, or `target op= value`. The target is a variable, an
+    /// element or a field.
+    Assign { target: Expr, op: Option<Op>, value: Expr },
+    Return(Option<Expr>),
+    Yield(Expr),
+    Break,
+    Continue,
+    /// Go to the `otherwise` of the IfAll around it.
+    ToElse,
+    Expr(Expr),
+    /// A `requires` or `ensures`, among the statements of its function.
+    Contract(Claim),
+    /// `test "name" { ... }`; `at` is where its block is.
+    Test { name: Str, at: Pos, body: List<Stmt> },
+}
+
+/// What is true whenever a function starts, or ends (`ensures`).
+pub record Claim {
+    ensures: Bool,
+    /// The function, and what it says: `take requires n > 0`.
+    title: Str,
+    condition: Expr,
+    /// What to show the values of if it is false, by how each is written.
+    shown: List<FieldValue>,
+}
+
+/// `fake Egress { ... }`: apart from the rest of the file.
+pub record Fake { name: Str, at: Pos, end: U32, stmts: List<Stmt> }
+
+/// `T: Show + Eq`: a type parameter, and the traits it must have.
+/// A type parameter. A function's can be `comptime`: it has a copy for each type it is
+/// called with (comptime.sq).
+pub record Generic { name: Str, traits: List<Name>, comptime: Bool = false }
+
+pub record TypeDef {
+    name: Name,
+    generics: List<Generic>,
+    body: TypeBody,
+    /// The values of the fields that can be left out.
+    defaults: List<FieldValue>,
+    at: Pos,
+    /// Its bytes of the source.
+    start: U32,
+    end: U32,
+}
+
+pub enum TypeBody {
+    Record(List<FieldDef>),
+    Class(List<FieldDef>),
+    Resource(List<FieldDef>),
+    Enum(List<CaseDef>),
+    /// `type Port = U16 where ...`: the type it is some of the values of.
+    Refined(Type),
+}
+
+pub record FieldDef { name: Str, ty: Type, mutable: Bool }
+
+pub record CaseDef { name: Str, holds: Holds }
+
+pub enum Holds {
+    Nothing,
+    One(Type),
+    Fields(List<FieldDef>),
+}
+
+pub record TraitDef { name: Name, methods: List<Method>, at: Pos, start: U32, end: U32 }
+
+/// A trait's or an impl's method, and whether it has a body.
+pub record Method { def: Function, has_body: Bool }
+
+pub record ImplDef {
+    trait_name: Name,
+    generics: List<Generic>,
+    target: Name,
+    /// The type's arguments, each one of the type parameters.
+    args: List<Str>,
+    methods: List<Function>,
+    at: Pos,
+    start: U32,
+    end: U32,
+}
+
+pub record Function {
+    /// None for a value, `fn(x) { ... }`. A method's is `Type.name`.
+    name: Option<Name>,
+    receiver: Option<Type>,
+    generics: List<Generic>,
+    params: List<Param>,
+    ret: Option<Type>,
+    symmetric: List<Str>,
+    /// The interfaces that have to be there to call it. The conditions it
+    /// `requires` and `ensures` are in its body.
+    requires: List<Needed>,
+    body: List<Stmt>,
+    /// Whether its type's byte layout gives it (layout.sq).
+    of_layout: Bool,
+    /// The built-in function that it only calls, if it stands for one.
+    builtin: Option<Str>,
+    note: FunctionNote,
+    at: Pos,
+    start: U32,
+    end: U32,
+}
+
+/// A parameter. A function's can be `comptime`: it has a copy for each value it is called
+/// with, which the call gives as the program is built (comptime.sq).
+pub record Param { name: Str, ty: Option<Type>, owned: Bool, default: Option<Expr>, comptime: Bool = false }
+
+pub enum Type {
+    Named { name: Name, args: List<Type> },
+    /// `sync fn(Int) -> Str` if `is_sync`: one that cannot suspend.
+    Fn { params: List<Type>, ret: Option<Type>, is_sync: Bool },
+    Tuple(List<Type>),
+    /// `lent File`, which only a function's result can be.
+    Lent(Type),
+}
+
+/// An expression and where it is: for an operator where that is, for `x.f`
+/// where `f` is, for others where they start.
+pub record Expr {
+    at: Pos,
+    kind: ExprKind,
+    /// What the checker finds out about it.
+    note: Note,
+}
+
+pub fn Expr.of(at: Pos, kind: ExprKind) -> Expr { Expr { at, kind, note: Note.new() } }
+
+/// What runs, once it is checked: the code that it is short for, if it is. (The loop over a
+/// Stream's own is in the note too, but it needs the Stream, which this has.)
+pub fn Expr.runs(self) -> ExprKind {
+    match (self.kind, self.note.means) {
+        // Its body once for each number.
+        (.For { comptime: true, .. }, Some(longer)) => longer.kind,
+        (.For { .. }, _) | (_, None) => self.kind,
+        (_, Some(longer)) => longer.kind,
+    }
+}
+
+pub enum ExprKind {
+    Nil,
+    Bool(Bool),
+    Int(Integer),
+    Float(Float),
+    Char(Char),
+    Str(Str),
+    List(List<Expr>),
+    Var(Name),
+    /// One that holds a value is what a Call calls.
+    Case(CaseName),
+    /// A name that is a call's argument or a list's item, and is not a
+    /// parameter's or a loop variable's: if it is a built-in function's, it
+    /// stands for a function that calls it. The rest of the compiler knows
+    /// which those are.
+    Argument(Name),
+    Not(Expr),
+    Negative(Expr),
+    Await(Expr),
+    /// `start f(x)`: run the call as a task of its own. The Call inside calls a function
+    /// that makes the call, with what that keeps for it (start.sq).
+    Start(Expr),
+    /// `available Clock`: whether the interface is there.
+    Available(Needed),
+    Binary { op: Op, left: Expr, right: Expr },
+    Call { callee: Expr, args: List<Arg> },
+    Method { base: Expr, name: Str, args: List<Arg> },
+    /// `xs[a..b]` is `xs.slice(start: a, end: b)`.
+    Index { base: Expr, index: Expr },
+    Field { base: Expr, name: Str },
+    Block(List<Stmt>),
+    /// The code of a function with an `ensures`: a `return` in it gives this
+    /// its value.
+    Body(List<Stmt>),
+    /// `defer { cleanup }`, and all of the function's code after it, which is a `body` as
+    /// above: `cleanup` runs once that ends (defers.sq).
+    Defer { body: List<Stmt>, cleanup: List<Stmt> },
+    If { cond: Expr, then: List<Stmt>, otherwise: Option<Expr> },
+    /// An `if` that has an `else` and several conditions, of which some name things.
+    /// `all` is an if in an if for each, which has a `ToElse` where its condition is false.
+    IfAll { all: Expr, otherwise: Expr },
+    /// `within limit { body }`, the `all` of an `IfAll`: it goes to the `otherwise` once the time is
+    /// up (timed.sq).
+    Timed { limit: Expr, cleanup: Option<Expr>, body: List<Stmt> },
+    While { cond: Expr, body: List<Stmt> },
+    /// `at` is where the pattern is.
+    WhileLet { at: Pos, pattern: Pattern, value: Expr, body: List<Stmt> },
+    /// A `comptime for` goes over a comptime type parameter's fields, or numbers known as the
+    /// program is built, and has its body once for each.
+    For { name: Str, items: Expr, body: List<Stmt>, comptime: Bool },
+    Fn(Function),
+    Interp(List<Part>),
+    /// `Name { field: value, ..base }`: a record, or a case with named fields.
+    Record { maker: Maker, fields: List<FieldValue>, base: Option<Expr> },
+    Match { subject: Expr, arms: List<Arm>, form: Form },
+    Try(Expr),
+    Tuple(List<Expr>),
+}
+
+/// How a match is written.
+pub enum Form {
+    Match,
+    /// `if let`: an arm for the pattern, and a `_` arm that does nothing.
+    IfLet,
+    /// `if let` with an `else`, which is the `_` arm.
+    IfLetElse,
+    /// `ensures pattern => condition`: the `_` arm is `true`.
+    Ensures,
+    /// `value is pattern`: an arm for the pattern that gives true, and a `_`
+    /// arm that gives false.
+    Is,
+}
+
+/// An enum's case, as code names it.
+pub record CaseName {
+    name: Str,
+    /// The enum: `Kind.Folder`. Of one written `.Folder`, the text is empty, and
+    /// the checker finds what it means.
+    owner: Name,
+    /// Whether it is written as only its name, `None`, as only the prelude's
+    /// enums' can be.
+    bare: Bool,
+}
+
+/// Whether the code leaves out the enum: `.Folder`.
+pub fn CaseName.is_implied(self) -> Bool { self.owner.text == "" }
+
+/// As the code writes it.
+pub fn CaseName.shown(self) -> Str { if self.bare { self.name } else { "{self.owner.text}.{self.name}" } }
+
+/// What the `Name` of `Name { ... }` is.
+pub enum Maker {
+    Record(Name),
+    Case(CaseName),
+}
+
+/// As the code writes it.
+pub fn Maker.shown(self) -> Str { match self { .Record(name) => name.means, .Case(case) => case.shown() } }
+
+/// An operator between two values.
+pub enum Op {
+    Add, Sub, Mul, Div, Rem,
+    Equal, NotEqual, Less, LessOrEqual, Greater, GreaterOrEqual,
+    /// `a === b` and `a !== b`: whether they are one object.
+    Same, NotSame,
+    BitAnd, BitOr, BitXor, ShiftLeft, ShiftRight,
+    And, Or,
+    /// `a..b`; `a..=b` is `a..b + 1`.
+    To,
+}
+
+/// A number from -(2^64 - 1) to 2^64 - 1. Zero is not negative.
+pub record Integer { negative: Bool, size: U64 }
+
+/// A call's argument, and the parameter it names, if it does.
+pub record Arg { name: Option<Named>, value: Expr }
+
+/// A name in the code, and where it is.
+pub record Named { at: Pos, name: Str }
+
+/// An interface that code asks for.
+pub record Needed { at: Pos, name: Name }
+
+pub record FieldValue { name: Str, value: Expr }
+
+/// A piece of a string with code in it.
+pub enum Part {
+    Text(Str),
+    Code(Expr),
+}
+
+pub record Arm { at: Pos, pattern: Pattern, guard: Option<Expr>, body: Expr }
+
+pub enum Pattern {
+    Any,
+    Bind(Name),
+    Int(Integer),
+    Char(Char),
+    Str(Str),
+    Bool(Bool),
+    /// `OFFER`: the value of a const.
+    Const(Name),
+    /// A range of integers, or of characters, by their numbers (`chars`).
+    Range { chars: Bool, start: Option<Integer>, end: Option<Integer>, included: Bool },
+    Case { case: CaseName, inner: Option<Pattern> },
+    /// `Point { x, y: 0, .. }`, and whether it ends in `..`.
+    Fields { maker: Maker, fields: List<FieldPattern>, rest: Bool },
+    Tuple(List<Pattern>),
+    Or(List<Pattern>),
+}
+
+pub record FieldPattern { name: Str, pattern: Pattern }
+
+/// The names it binds, in order (of an Or, as its first pattern has
+/// them).
+pub fn Pattern.names(self) -> List<Name> {
+    match self {
+        .Bind(name) => [name],
+        .Case { inner: Some(inner), .. } => inner.names(),
+        .Tuple(parts) => all_names(parts),
+        .Fields { fields, .. } => all_names(fields.iter().map(fn(f) { f.pattern }).to_list()),
+        .Or(either) => either[0].names(),
+        _ => [],
+    }
+}
+
+fn all_names(patterns: List<Pattern>) -> List<Name> {
+    var names: List<Name> = []
+    for pattern in patterns {
+        for name in pattern.names() {
+            names.push(name)
+        }
+    }
+    names
+}
+
+/// Their texts.
+pub fn Pattern.texts(self) -> List<Str> { self.names().iter().map(fn(n) { n.text }).to_list() }
+
+/// Whether it is only names and `_`, of a tuple's or a record's parts.
+pub fn Pattern.only_unpacks(self) -> Bool {
+    match self {
+        .Any | .Bind(_) => true,
+        .Tuple(parts) => parts.iter().all(fn(p) { p.only_unpacks() }),
+        .Fields { fields, .. } => fields.iter().all(fn(f) { f.pattern.only_unpacks() }),
+        _ => false,
+    }
+}

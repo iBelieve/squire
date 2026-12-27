@@ -1,0 +1,4 @@
+// What the tests in ../tests use lib/crypto with.
+package: "squire:crypto-program@0.1.0"
+
+library crypto { path: "../../../lib/crypto" }

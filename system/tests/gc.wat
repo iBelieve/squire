@@ -1,7 +1,7 @@
 ;; A component that uses the WebAssembly GC proposal, written by hand: no
 ;; toolchain Squire builds with emits GC code yet. tools/qemu-test.sh puts it
 ;; in the boot image as system/tests/gc.wasm (tools/mkimage assembles `.wat`
-;; files) and system/tests/gc.graph runs it.
+;; files) and system/tests/gc.sqd runs it.
 ;;
 ;; Winch cannot compile GC code, so the kernel has Cranelift compile it from
 ;; the start. `run gc` checks, printing what it found:

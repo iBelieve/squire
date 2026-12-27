@@ -1,0 +1,2 @@
+// Init: the root component, which starts every other one (main.sq).
+package: "squire:init-service@0.1.0"

@@ -70,6 +70,9 @@ pub struct Machine {
     pub power_button: Option<PowerButton>,
     /// The registers of the mailbox to a Raspberry Pi's firmware.
     pub firmware_mailbox: Option<Range<usize>>,
+    /// The registers of a Raspberry Pi's power manager, which has a
+    /// watchdog.
+    pub power_manager: Option<Range<usize>>,
     tree: Tree<'static>,
 }
 
@@ -166,6 +169,9 @@ impl Machine {
             firmware_mailbox: tree
                 .find_compatible(&["brcm,bcm2835-mbox"])
                 .and_then(|node| registers(&tree, node, 0)),
+            power_manager: tree
+                .find_compatible(&["brcm,bcm2835-pm-wdt"])
+                .and_then(|node| registers(&tree, node, 0)),
             tree,
         }
     }
@@ -196,6 +202,7 @@ impl Machine {
             .chain(self.uart.iter().map(|u| u.registers.clone()))
             .chain(self.rtc.clone())
             .chain(self.firmware_mailbox.clone())
+            .chain(self.power_manager.clone())
             .chain(self.power_button.iter().map(|b| b.registers.clone()))
             .chain(self.virtio_slots().map(|s| s.registers))
         {
@@ -424,6 +431,10 @@ mod tests {
                     t.cells("reg", &[0x7e20_1000, 0x200]);
                     t.cells("interrupts", &[0, 121, 4]).text("status", "okay");
                 });
+                t.node("watchdog@7e100000", |t| {
+                    t.text("compatible", "brcm,bcm2711-pm\0brcm,bcm2835-pm-wdt");
+                    t.cells("reg", &[0x7e10_0000, 0x114, 0x7e00_a000, 0x24]);
+                });
                 t.node("interrupt-controller@40041000", |t| {
                     t.text("compatible", "arm,gic-400");
                     t.cells("reg", &[0x4004_1000, 0x1000, 0x4004_2000, 0x2000]);
@@ -478,6 +489,7 @@ mod tests {
         assert_eq!((machine.psci, machine.rtc.clone()), (None, None));
         assert_eq!(machine.power_button, None);
         assert_eq!(machine.firmware_mailbox, Some(0xfe00_b880..0xfe00_b8c0));
+        assert_eq!(machine.power_manager, Some(0xfe10_0000..0xfe10_0114));
         assert_eq!(machine.virtio_slots().count(), 0);
         assert_eq!(
             machine.device_memory(0x20_0000).as_slice(),
