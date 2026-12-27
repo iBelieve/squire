@@ -481,7 +481,7 @@ const CODES: List<Code> = [
             "this defer waits, and work can be stopped here",
         ],
         explain: [
-            r"within limit { ... } else { ... } stops its code once the time is up, so it needs something that",
+            r"within limit { ... } stops its code once the time is up, so it needs something that",
             "waits that long: the clock's timer, which a file asks for with a use line. When work is stopped,",
             "what its defers do has a limit too, so a defer that waits needs the timer if anything stops work:",
             "first_of, or a task that start gave.",

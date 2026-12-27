@@ -407,10 +407,10 @@ pub fn Checker.is_affine(self, ty: Ty) -> Bool {
     if let Some(known) = self.known.known_affine(ty) {
         return known
     }
-    let search = HeldResources { checker: self, seen: Set() }
+    let search = HeldResources { checker: self, seen: [] }
     let found = search.has(ty)
     if !found {
-        for name in search.seen.iter() {
+        for name in search.seen {
             self.known.hold_resources[name] = false
         }
     }
@@ -420,7 +420,7 @@ pub fn Checker.is_affine(self, ty: Ty) -> Bool {
 /// Looks for a resource in a type and what it holds: once in each type, as they can hold each other.
 class HeldResources {
     checker: Checker,
-    var seen: Set<Str>,
+    var seen: List<Str>,
 }
 
 fn HeldResources.has(self, ty: Ty) -> Bool {
@@ -443,7 +443,7 @@ fn HeldResources.has(self, ty: Ty) -> Bool {
             if self.seen.contains(name) {
                 return false
             }
-            self.seen.insert(name)
+            self.seen.push(name)
             let found = info.body.types().iter().any(fn(held) { self.has(held.with_params(args)) })
             if found {
                 self.checker.known.hold_resources[name] = true

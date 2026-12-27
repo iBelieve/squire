@@ -3,7 +3,6 @@
 use @/gen/Gen
 use @/ops/{DROP, ELSE, I32_EQ, I32_EQZ, I32_GE_S, I32_GT_S, I32_GT_U, I32_GE_U, I32_LE_S, I32_LE_U, I32_LT_S, I32_LT_U, I32_AND, I32_OR, F64_GT, F64_LT, I64_ADD, Op, REF_EQ, UNREACHABLE}
 use @/constants/literal_numbers
-use @/lists/new_array
 use @/matching/{case_fields, case_named}
 use @/numbers/float_bits
 use @/own/map_types
@@ -251,7 +250,7 @@ fn Gen.list_value(self, items: List<Expr>, ty: Ty) -> Result<Nil, Str> {
     let item = ty.item()
     self.emit(.I32(items.len()))
     if items.len() == 0 {
-        self.emit_all([.I32(4), new_array(array)])
+        self.emit(self.c.no_items(array))
     } else if let (Some(numbers), true) = (literal_numbers(items, item), items.len() > 1) {
         self.data(numbers, array, count: items.len())
     } else {

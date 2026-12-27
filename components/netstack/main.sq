@@ -170,7 +170,7 @@ fn keep_time(stack: Stack) {
     while true {
         // Until its time comes, or a call makes something due sooner.
         let next = next_turn()
-        within max(next - now(), 0) { await until next_turn() < next } else {}
+        within max(next - now(), 0) { await until next_turn() < next }
         if next_turn() <= now() { let _ = turn(stack) }
     }
 }
@@ -180,7 +180,7 @@ fn keep_time(stack: Stack) {
 fn first_stack() -> Option<Stack> {
     while available Link && available Entropy {
         if let Ok(stack) = stack() { return Some(stack) }
-        within RETRY { await until started is Some(_) } else {}
+        within RETRY { await until started is Some(_) }
     }
     None
 }

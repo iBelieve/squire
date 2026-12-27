@@ -125,6 +125,8 @@ pub fn some(value: Value) -> Value { case_with(SOME, .One(value)) }
 
 pub fn none() -> Value { case_with(NONE, .Nothing) }
 
+pub fn Value.is_none(self) -> Bool { match self { .Case { kind, .. } => kind === NONE, _ => false } }
+
 /// An Ok with nothing in it.
 pub fn ok_value() -> Value { case_with(OK, .One(.Nil)) }
 

@@ -6,11 +6,15 @@ use @/changes/Input
 use @/checker/Checker
 use @/compiling/{Given, Kept}
 use @/data_files/with_readers
+use @/expand/Expanded
 use @/fakes/Import
 use @/lexer/Pos
+use @/making/Caller
 use @/own_code/OwnCode
 use @/package/{Placed, Problem, Program, Sources, code_only, forget_parsed, parsed}
 use @/program/{Checked, Shown}
+use @/property/{CALL_STEPS, Tried, properties}
+use @/risk/Risk
 use @/run_session/{Embedded, Runner, Unbuilt}
 use @/purity/{Pure, Purity}
 use @/tree/Stmt
@@ -58,20 +62,18 @@ pub class Session {
     /// seed reads, until a seed knows `const` (TODO.md).
     var keeps_data_lets: Bool,
     kept: Kept,
-    /// What runs the code: the inputs so far, or the program. And what calls its functions, for
-    /// property tests.
+    /// What runs the code: the inputs so far, or the program.
     var runner: Option<Runner>,
-    var caller: Option<Runner>,
     /// What each statement of the last input shows.
     var shows: List<Shown>,
     /// The code of the program that was checked last, if it was one of files.
     var own_code: Option<OwnCode>,
 }
 
-pub fn Session.new() -> Session { Session { checker: Checker.new(), input: None, purity: None, program: None, keeps_data_lets: false, kept: Kept.new(), runner: None, caller: None, shows: [], own_code: None } }
+pub fn Session.new() -> Session { Session { checker: Checker.new(), input: None, purity: None, program: None, keeps_data_lets: false, kept: Kept.new(), runner: None, shows: [], own_code: None } }
 
 /// Another whose checker knows what this one's does.
-pub fn Session.fork(self) -> Session { Session { checker: self.checker.fork(), input: None, purity: None, program: None, keeps_data_lets: false, kept: self.kept.fork(), runner: None, caller: None, shows: [], own_code: None } }
+pub fn Session.fork(self) -> Session { Session { checker: self.checker.fork(), input: None, purity: None, program: None, keeps_data_lets: false, kept: self.kept.fork(), runner: None, shows: [], own_code: None } }
 
 /// Parse and check code that is no file, whose first line is number `line`: all that is
 /// wrong with it is the first thing found. If it is the code made for a world's imports,
@@ -257,10 +259,6 @@ fn Session.purity(self) -> Purity {
 /// Whether the global function `name` is pure.
 pub fn Session.is_pure(self, name: Str) -> Pure { self.purity().function(name) }
 
-/// Whether the global function `name` does nothing outside its arguments, which it can
-/// change, and calls no function they hold.
-pub fn Session.stays_inside(self, name: Str) -> Bool { self.purity().stays_inside(name) }
-
 /// Forget what the last input defined.
 pub fn Session.undo(self) {
     self.own_code = None
@@ -323,17 +321,31 @@ pub fn Session.build(self, files: List<Embedded>, notes_ways: Bool) -> Result<Ni
     runner.build(files)
 }
 
-/// Get ready to call the program's functions, whose imports are errors to call, in up to so
-/// many steps each.
-pub fn Session.get_ready(self, imports: List<Str>, most_steps: Int) -> Result<Nil, Str> {
-    let new = Runner.new(self.checker, self.kept.parts())
-    new.consts = self.running().consts
-    self.caller = Some(new)
-    new.get_ready(imports, most_steps)
+/// Try the program's functions that say what is true of them with made-up arguments, those with
+/// `only` in their names if it is given. Its imports are errors to call. An error is that of
+/// what sets its globals.
+pub fn Session.tried(self, only: Option<Str>, imports: List<Str>) -> Result<List<Tried>, Str> {
+    let all = properties(self.program().code, self.purity()).iter().filter(fn(one) { one.name().contains(only.unwrap_or("")) }).to_list()
+    if all.len() == 0 {
+        return Ok([])
+    }
+    // Not `running`, whose steps for tests are more.
+    let runner = Runner.new(self.checker, self.kept.parts())
+    runner.consts = self.running().consts
+    runner.get_ready(imports, CALL_STEPS)?
+    let caller = Caller.new(self.checker, runner)
+    Ok(all.iter().map(fn(one) { caller.try_out(one) }).to_list())
 }
 
-/// What calls them.
-pub fn Session.calling(self) -> Runner { self.caller.unwrap_or(self.running()) }
+/// How risky each of its own functions is, after the tests that ran.
+pub fn Session.risks(self) -> List<Risk> { self.program().risks(self.running().went()) }
+
+/// What those tests leave out, if they are all: `exports` are the functions that other
+/// components can call.
+pub fn Session.untested(self, exports: List<Str>) -> List<Problem> { self.program().untested(self.running().went(), exports) }
+
+/// What comptime made of it, which was built.
+pub fn Session.expanded(self) -> List<Expanded> { self.program().expanded(self.running().consts.unwrap_or([])) }
 
 /// The type of the expression that the code `source` is, without running it.
 pub fn Session.type_of(self, source: Str) -> Result<Str, Problem> {

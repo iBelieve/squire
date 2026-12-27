@@ -49,7 +49,7 @@
 //! `health` shows how close each file is to the limits the language
 //! fixes: its longest repeat, and each repeat of 3 code lines or more,
 //! with what differs between the copies; and its highest CRAP score
-//! ([`lang::risk`]), and each function with one of 15 or more, for which it
+//! (`lang/parser/risk.sq`), and each function with one of 15 or more, for which it
 //! runs the file's tests. (With `--json`, every function's.) It exits with
 //! 1 if a file has errors, is over a limit or has a test that fails.
 //!
@@ -83,9 +83,9 @@
 use lang::data::{self, Schema};
 use lang::diag::{self, Diagnostic};
 use lang::front;
+use lang::front::wire::Risk;
 use lang::front::wire::{Api, Fix, Repeat};
 use lang::package::{MANIFEST, Manifest, Source};
-use lang::risk::{self, Risk};
 mod expand;
 mod prove;
 mod test;
@@ -360,7 +360,10 @@ const SHOWN: u32 = 3;
 const MOST: u32 = 4;
 
 /// Functions with this score or a higher one are listed by `health`.
-const SHOWN_RISK: f64 = risk::LIMIT / 2.0;
+const SHOWN_RISK: f64 = RISK_LIMIT / 2.0;
+
+/// The lowest score that is an error (`LIMIT` in lang/parser/risk.sq).
+const RISK_LIMIT: f64 = 30.0;
 
 fn health(options: &Options) -> ExitCode {
     let mut status = ExitCode::SUCCESS;
@@ -399,7 +402,7 @@ fn health(options: &Options) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        let is_risky = |risks: &Vec<Risk>| risks.iter().any(Risk::is_over);
+        let is_risky = |risks: &Vec<Risk>| risks.iter().any(|risk| risk.is_over);
         if over > 0 || risks.as_ref().map_or(true, is_risky) {
             status = ExitCode::from(1);
         }
@@ -417,7 +420,7 @@ fn health(options: &Options) -> ExitCode {
                 "{{\"file\":{},\"errors\":0,\"repeat_limit\":{MOST},\"longest_repeat\":{longest},\"repeats\":[{}],\"crap_limit\":{},{functions}}}",
                 diag::json_str(file),
                 list.join(","),
-                risk::LIMIT,
+                RISK_LIMIT,
             );
             continue;
         }
@@ -454,7 +457,7 @@ fn health(options: &Options) -> ExitCode {
                 continue;
             }
         };
-        let verdict = match risks.iter().filter(|r| r.is_over()).count() {
+        let verdict = match risks.iter().filter(|r| r.is_over).count() {
             0 => "ok".to_string(),
             n => format!("{n} function(s) over the limit"),
         };
@@ -462,19 +465,14 @@ fn health(options: &Options) -> ExitCode {
             None => println!("{file}: {verdict}, no functions"),
             Some(first) => println!(
                 "{file}: {verdict}, highest CRAP score {:.1} (it must be below {})",
-                first.score(),
-                risk::LIMIT
+                first.score, RISK_LIMIT
             ),
         }
-        for risk in risks.iter().filter(|r| r.score() >= SHOWN_RISK) {
-            let (path, line) = source.place_line(risk.pos.line);
+        for risk in risks.iter().filter(|r| r.score >= SHOWN_RISK) {
+            let (path, line) = source.place_line(risk.at.line);
             println!(
                 "  {:.1} {} ({path}:{line}): complexity {}, tests take {} of {} ways",
-                risk.score(),
-                risk.name,
-                risk.complexity_text(),
-                risk.taken,
-                risk.ways
+                risk.score, risk.name, risk.shown_complexity, risk.taken, risk.ways
             );
         }
     }
@@ -483,12 +481,12 @@ fn health(options: &Options) -> ExitCode {
 
 /// `risk`, of a function in `source`.
 fn risk_json(risk: &Risk, source: &Source) -> String {
-    let (path, line) = source.place_line(risk.pos.line);
+    let (path, line) = source.place_line(risk.at.line);
     format!(
         "{{\"name\":{},\"file\":{},\"line\":{line},\"crap\":{:.1},\"complexity\":{},\"branches\":{},\"ways\":{},\"taken\":{}}}",
         diag::json_str(&risk.name),
         diag::json_str(path),
-        risk.score(),
+        risk.score,
         risk.complexity,
         risk.branches,
         risk.ways,

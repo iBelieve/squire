@@ -684,3 +684,21 @@ fn swapped(a: Int) -> Int {
     w[0] * 100 + w[1]
 }
 print(swapped(3))
+---
+// Every empty list starts with the same items, until it gets its own.
+var first: List<Int> = []
+var second: List<Int> = []
+first.push(1)
+second.push(2)
+var third = list(second[1..1])
+third.push_all(first)
+third.insert(0, 3)
+var words: Map<Str, List<Int>> = Map()
+words["a"] = []
+words["b"] = []
+words["a"].push(4)
+print("{first} {second} {third} {words}")
+fn emptied() -> List<Int> { [] }
+var fourth = emptied()
+fourth.push(5)
+print("{fourth} {emptied()} {[0, 1].slice(start: 1, end: 1)}")

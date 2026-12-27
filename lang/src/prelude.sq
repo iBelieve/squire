@@ -751,8 +751,8 @@ fn Set<T>.is_subset(self, other: Set<T>) -> Bool {
 //     let letter = letters.pop()
 //
 // within gives code so many nanoseconds. If it still waits once they are over,
-// it is stopped there, and the else runs instead. It needs the clock's timer:
-// use squire:clock/Timer.
+// it is stopped there, and the else runs instead, which it needs only to give a
+// value. It needs the clock's timer: use squire:clock/Timer.
 //
 //     let page = within 5_000_000_000 { await get(url)? } else { return Err(LATE) }
 //

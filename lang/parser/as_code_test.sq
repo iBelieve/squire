@@ -6,7 +6,7 @@ test "code prints as code that means the same" {
     // As a copy that comptime makes, whose code `squire expand` shows.
     let printed = fn(source: Str) {
         let program = "{EVERY_NEEDS}\n{source}\nlet _ = await every(k: 1, value: P {{ x: 1, y: 2.0 }}, shape: .Dot, items: [1])"
-        session.checked_file(program).program().expanded([("MARK", Ok("\"}}}}\""))])[1].code
+        session.checked_file(program).program().expanded([("MARK", .Str("}}"))])[1].code
     }
     let code = printed(EVERY.replace(from: "fn every(", to: "fn every(comptime k: Int, "))
     assert_eq(printed(code.replace(from: "fn every for 1(_k", to: "fn every(comptime k")), code)
