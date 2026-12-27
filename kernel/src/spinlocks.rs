@@ -23,7 +23,7 @@ pub fn write(lock: &AtomicUsize) {
     }
 }
 
-/// Give back what [`write`] took.
+/// Give back what [`write()`] took.
 pub fn write_release(lock: &AtomicUsize) {
     lock.store(FREE, Ordering::Release);
 }
