@@ -360,6 +360,47 @@ test "a library's callers decide whether they keep its contracts" {
     ])
 }
 
+test "each way to make a value of a type with rules counts" {
+    let code = [
+        "pub type Port = U16 where self > 0",
+        "pub type Even = Int where self % 2 == 0",
+        r"pub record Span { from: Int, to: Int } where from <= to",
+        r"pub fn port(n: U16) -> Option<Port> { Port.from(n) }",
+        r"pub fn web() -> Port { 80 }",
+        r"pub fn other(n: U16) -> List<Port> { [Port(1), Port(2), Port(n)] }",
+        r"pub const TWO: Even = 2",
+        r"pub const WHOLE: Span = Span { from: 0, to: 9 }",
+    ].join("\n")
+    let found = proved(sources([("", code)], library: true), ["port", "web", "other"])
+    assert_eq(stated(found.text()).iter().take(3).to_list(), [
+        "pub type Port = U16 where self > 0 // rules proved in 3 of 5 places here",
+        "pub type Even = Int where self % 2 == 0 // rules proved here",
+        r"pub record Span { from: Int, to: Int } where from <= to // rules proved here",
+    ])
+}
+
+test "what a library's own calls prove is only so here" {
+    let code = [
+        r"pub trait Size {",
+        "    fn size(self) -> Int",
+        "    fn twice(self) -> Int",
+        r"        ensures result > 0 { 2 }",
+        r"}",
+        r"pub record One {}",
+        r"impl Size for One { fn size(self) -> Int { 1 } }",
+        r"pub fn least(n: Int, comptime of: Int) -> Int ensures result > 2 { if of > 2 { of } else { n } }",
+        r"pub fn say(n: Int, comptime by: Int) -> Int { comptime for i in 0..by { print(i) }; n }",
+        r"pub fn run() -> Int { least(n: 1, of: 3) + say(n: 1, by: 0) + One {}.twice() }",
+    ].join("\n")
+    let found = proved(sources([("", code)], library: true), ["run"])
+    assert_eq(stated(found.text()), [
+        r"ensures result > 0 { ... } // proved here",
+        "pub fn least(n: Int, comptime of: Int) -> Int ensures result > 2 // proved here, pure if its arguments are",
+        "pub fn say(n: Int, comptime by: Int) -> Int // pure if its arguments are",
+        "pub fn run() -> Int // pure",
+    ])
+}
+
 test "a function with comptime parameters does what its copies do" {
     let source = [
         r"record Empty {}",

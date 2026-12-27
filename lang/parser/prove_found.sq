@@ -52,13 +52,12 @@ pub class Found {
     var counted_on: Set<Str>,
     /// The functions it gave up on.
     var lost: List<Int>,
-    /// The types whose rules may be checked in code that it gave up on, once for each place of
-    /// that code that has one.
-    var unsure: List<Str>,
+    /// The checks of a type's rules in code that it gave up on, each with the type.
+    var unsure: Set<(Str, Check)>,
 }
 
 pub fn Found.new() -> Found {
-    Found { checks: Map(), calls: Map(), never: [], seen_broken: Set(), breaks: false, counted_on: Set(), lost: [], unsure: [] }
+    Found { checks: Map(), calls: Map(), never: [], seen_broken: Set(), breaks: false, counted_on: Set(), lost: [], unsure: Set() }
 }
 
 /// Note whether the check is right here.
@@ -89,5 +88,7 @@ pub fn Found.add(self, other: Found) {
     self.never.push_all(other.never)
     self.note_broken(other.seen_broken.iter().to_list())
     self.lost.push_all(other.lost)
-    self.unsure.push_all(other.unsure)
+    for one in other.unsure.iter() {
+        self.unsure.insert(one)
+    }
 }

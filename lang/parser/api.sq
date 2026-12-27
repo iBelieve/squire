@@ -320,7 +320,7 @@ fn Finder.item(self, one: Placed) -> Option<OfferItem> {
 fn Finder.stated(self, one: Placed, name: Str, last: Int) -> List<Stated> {
     let (Some(contracts), Some(Known { checker, .. })) = (self.contracts, self.known) else { return [] }
     match one.stmt.kind {
-        .Fn(def) => contracts.of_function(def),
+        .Fn(def) => contracts.of_function(def, is_open: self.is_open(def, checker)),
         .Trait(def) => self.without_defaults(def, self.files[one.file].text).1,
         .Type(def) => match checker.known.types.get(def.name.means) {
             Some(info) => contracts.of_type(info, global: def.name.means, name, line: u32(last)),
@@ -332,16 +332,20 @@ fn Finder.stated(self, one: Placed, name: Str, last: Int) -> List<Stated> {
 
 fn type_kind(body: TypeBody) -> Str { match body { .Record(_) => "record", .Class(_) => "class", .Resource(_) => "resource", .Enum(_) => "enum", .Refined(_) => "type" } }
 
+/// Whether other programs can make `def` do what is not known here: those that use a library
+/// implement its traits too, and make copies of a function for their own types and values.
+fn Finder.is_open(self, def: Function, checker: Checker) -> Bool {
+    let bounds = checker.known.globals.get(def.title()).map(fn(global) { global.scheme.bounds }).unwrap_or([])
+    self.sources.library && (def.is_comptime() || bounds.iter().any(fn(traits) { traits.iter().any(fn(one) { checker.known.traits.contains_key(one) }) }))
+}
+
 fn Finder.facts(self, def: Function) -> Option<Facts> {
     let Known { checker, purity, .. } = self.known?
     let name = def.title()
     let scheme = checker.known.globals.get(name)?.scheme
-    // The programs that use a library implement its traits too, so what a trait's methods do
-    // is not known here, nor what the copies for their types do.
-    let is_open = self.sources.library && (def.generics.iter().any(fn(one) { one.comptime }) || scheme.bounds.iter().any(fn(traits) { traits.iter().any(fn(one) { checker.known.traits.contains_key(one) }) }))
     let pure = least_pure(checker.code_run_by(def).iter().map(fn(runs) { purity.function(runs) }).to_list())?
     Some(Facts {
-        purity: Some((if is_open && pure == .Yes { Pure.IfPassed } else { pure }).brief()),
+        purity: Some((if self.is_open(def, checker) && pure == .Yes { Pure.IfPassed } else { pure }).brief()),
         suspends: scheme.ty is .Fn { eff: .Suspends, .. },
         makes_iter: scheme.ty is .Fn { ret: .Iter { .. }, .. },
     })
@@ -452,7 +456,7 @@ fn Finder.without_defaults(self, def: TraitDef, text: Str) -> (Str, List<Stated>
             out = "{out}{text.byte_slice(start: done, end: start)}"
             if let Some(contracts) = self.contracts {
                 let line = u32(out.split("\n").len() - 1)
-                stated.push_all(contracts.of_function(method.def).iter().map(fn(one) { Stated { line: one.line + line, ..one } }).to_list())
+                stated.push_all(contracts.of_function(method.def, is_open: self.sources.library).iter().map(fn(one) { Stated { line: one.line + line, ..one } }).to_list())
             }
             out = "{out}{signature(text.byte_slice(start, end))} {{ ... }}"
             done = end

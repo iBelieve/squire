@@ -8,6 +8,10 @@
 //   changes a value of it: `proved`, `checked` or `proved in 2 of 5 places`, which are only
 //   those `here` if it is a library's.
 //
+// In a library, `proved here` is what holds for the types and values that the library itself
+// has: another program's make new copies of a function with comptime parameters, and implement
+// its traits.
+//
 // Code that nothing runs has no proofs: `not called`, or of a type `not made here`.
 use @/known/TypeInfo
 use @/prove/{Outcome, Proofs}
@@ -49,12 +53,13 @@ pub fn Contracts.new(proofs: Proofs, in_library: Bool) -> Contracts {
 
 fn Contracts.of(self, claim: Claim) -> List<Outcome> { self.outcomes.get((claim.condition.at.line, claim.condition.at.col)).unwrap_or([]) }
 
-/// Those of the function `def`.
-pub fn Contracts.of_function(self, def: Function) -> List<Stated> {
+/// Those of the function `def`: if it `is_open`, other programs can make it do something else.
+pub fn Contracts.of_function(self, def: Function, is_open: Bool) -> List<Stated> {
+    let here = if is_open { " here" } else { "" }
     var all: List<Stated> = []
     for stmt in def.body {
         if let StmtKind.Contract(claim) = stmt.kind {
-            let outcome = if self.in_library && !claim.ensures { "up to the caller" } else { shown(self.of(claim)) }
+            let outcome = if self.in_library && !claim.ensures { "up to the caller" } else { "{shown(self.of(claim))}{here}" }
             all.push(Stated { check: claim.title, word: if claim.ensures { "ensures" } else { "requires" }, outcome, line: stmt.end - def.at.line })
         }
     }
@@ -84,15 +89,7 @@ pub fn Contracts.of_type(self, info: TypeInfo, global: Str, name: Str, line: U32
     if info.rules.len() == 0 {
         return []
     }
-    let known = self.rules.get(global).unwrap_or((0, 0))
-    var right = known.0
-    var all = known.1
-    // Those of a `type` are what the functions that make one ask.
-    for outcome in self.of(info.rules[0]) {
-        let (more, of) = match outcome { .InPart { right: some, all: calls } => (some, calls), .Proved => (1, 1), _ => (0, 1) }
-        right += more
-        all += of
-    }
+    let (right, all) = self.rules.get(global).unwrap_or((0, 0))
     let here = if self.in_library { " here" } else { "" }
     let outcome = if all == 0 { "not made here" } else if right == all { "proved{here}" } else if right == 0 { "checked{here}" } else { "proved in {right} of {all} places{here}" }
     [Stated { check: "the rules of {name}", word: "rules", outcome, line }]

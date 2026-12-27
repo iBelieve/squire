@@ -130,8 +130,6 @@ test "code that it gave up on may break the rules of what is in it" {
     let known = rules(None)?
     assert_eq((known.get("Span"), known.get("Tally")), (Some((1, 1)), Some((2, 2))))
     let lost = rules(Some(1))?
-    for name in ["Span", "Tally"] {
-        let (right, all) = lost.get(name).ok_or("nothing of {name}")?
-        assert(right < all, "{name}: {right} of {all}")
-    }
+    // Each place that makes or changes one, and none that only has one.
+    assert_eq((lost.get("Span"), lost.get("Tally")), (Some((0, 1)), Some((0, 2))))
 }
