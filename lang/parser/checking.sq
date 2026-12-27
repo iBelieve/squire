@@ -296,10 +296,11 @@ pub fn Session.prove(self, asked: Asked, fuel: Option<Int> = None) -> Result<Fin
 /// The own code of the program last checked.
 pub fn Session.program(self) -> OwnCode { self.own_code.expect("a program of files was checked") }
 
-/// What the program last checked offers, or only its file `module` (api.sq).
+/// What the program last checked offers, or only its file `module` (api.sq), and if it was
+/// proved, which of its contracts hold.
 pub fn Session.api(self, module: Option<Str>, package: Option<Str>) -> Result<Api, List<Problem>> {
     let program = parsed(self.program().sources).map_err(fn(e) { [e] })?
-    let found = api(program, module, package, Some(Known { checker: self.checker, purity: self.purity() }))
+    let found = api(program, module, package, Some(Known { checker: self.checker, purity: self.purity(), proofs: self.kept.proofs }))
     forget_parsed()
     found
 }

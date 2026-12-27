@@ -43,6 +43,7 @@ const FILES: &[(&str, &str)] = &[
     ("abi.sq", include_str!("../../parser/abi.sq")),
     ("apart.sq", include_str!("../../parser/apart.sq")),
     ("api.sq", include_str!("../../parser/api.sq")),
+    ("api_contracts.sq", include_str!("../../parser/api_contracts.sq")),
     ("args.sq", include_str!("../../parser/args.sq")),
     ("as_code.sq", include_str!("../../parser/as_code.sq")),
     ("auto_traits.sq", include_str!("../../parser/auto_traits.sq")),
