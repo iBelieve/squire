@@ -1,4 +1,4 @@
-// What a string, Bytes and a list can hold at most: `interp::MAX_LEN`. These
+// What a string, Bytes and a list can hold at most: `MAX_LEN` in lists.sq. These
 // take much memory, so they are apart from the other programs.
 // `lists_hold_so_much_and_no_more` has what would take the interpreter too much.
 //
