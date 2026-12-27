@@ -4,9 +4,9 @@ package squire:lifecycle@0.1.0;
 /// instance of a component that exports this starts, and again for each
 /// fresh instance that restarts in its place, before anything can call
 /// it: a driver sets up its device then, not on the first call. An error
-/// (or a trap) fails the instance: `instance.start` reports the error, and
-/// a restart is tried again later (see `on-trap` in `wit/init.wit`). It cannot
-/// wait: what a component does from then on is its `run`. Every Squire component squire-mkimage builds
+/// (or a trap) fails the instance: `instance.start` reports the error.
+/// If a restart fails so, an error leaves the instance stopped, and a trap is
+/// as any other (see `on-trap` in `wit/init.wit`). It cannot wait: what a component does from then on is its `run`. Every Squire component squire-mkimage builds
 /// (a file with a `world`, `use` or `package` line) exports it: its
 /// top-level code runs in `start`.
 interface lifecycle {

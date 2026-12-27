@@ -613,7 +613,7 @@ async fn start(recipe: Recipe, restart: bool) -> Result<(Arc<Callee<Guest>>, Out
     let (store, instance, component) = match instantiate(&recipe, component.clone()).await {
         Ok(instantiated) => instantiated,
         Err(NotStarted::Links(e)) => return Err(e),
-        Err(NotStarted::Failed(e)) => {
+        Err(NotStarted::Refused(e) | NotStarted::Failed(e)) => {
             let message = format!("{name} did not start: {e}");
             return Ok((Callee::empty(&name, &component, message), Outcome::Failed(e)));
         }
@@ -645,15 +645,16 @@ async fn start(recipe: Recipe, restart: bool) -> Result<(Arc<Callee<Guest>>, Out
 enum NotStarted {
     /// A link cannot be made.
     Links(String),
-    /// Its [`LIFECYCLE`] `start` returned an error, or it trapped, or ran
-    /// out of something, as it started.
+    /// Its [`LIFECYCLE`] `start` returned an error.
+    Refused(String),
+    /// It trapped, or ran out of something, as it started.
     Failed(String),
 }
 
 impl NotStarted {
     fn message(&self) -> &str {
         match self {
-            NotStarted::Links(e) | NotStarted::Failed(e) => e,
+            NotStarted::Links(e) | NotStarted::Refused(e) | NotStarted::Failed(e) => e,
         }
     }
 }
@@ -795,7 +796,7 @@ async fn lifecycle_start<T: Send + 'static>(
         .map_err(|e| NotStarted::Failed(format!("its {LIFECYCLE} start has the wrong type: {e}")))?;
     match start.call_async(&mut *store, ()).await {
         Ok((Ok(()),)) => Ok(()),
-        Ok((Err(e),)) => Err(NotStarted::Failed(format!("it failed to start: {e}"))),
+        Ok((Err(e),)) => Err(NotStarted::Refused(format!("it failed to start: {e}"))),
         Err(trap) => Err(NotStarted::Failed(format!(
             "it trapped as it started: {}",
             trap_report(&trap)
@@ -836,7 +837,11 @@ impl Supervise {
             }
             Err(e) => {
                 platform.report(&format!("wasm: cannot restart {name}: "), e.message());
-                Err(self.next())
+                // Only a crash is tried again, not an error it returned.
+                Err(match e {
+                    NotStarted::Failed(_) => self.next(),
+                    NotStarted::Links(_) | NotStarted::Refused(_) => Next::Never,
+                })
             }
         }
     }
@@ -1287,7 +1292,7 @@ mod tests {
         assert_eq!(started(Some("i32.const 0")), Ok(()));
         assert_eq!(
             started(Some("i32.const 16")),
-            Err(NotStarted::Failed("it failed to start: no go".into()))
+            Err(NotStarted::Refused("it failed to start: no go".into()))
         );
         let Err(NotStarted::Failed(trapped)) = started(Some("unreachable")) else {
             panic!("it did not trap");

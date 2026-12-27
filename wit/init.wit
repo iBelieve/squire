@@ -110,7 +110,7 @@ interface kernel {
     /// If the component exports `squire:lifecycle/lifecycle`, its `start` runs first. `started` says
     /// whether it runs now; an error is for a component that does not
     /// compile, or links that are wrong. `on-trap` says what happens if it traps; a restarted
-    /// instance runs that `start` again (if it fails, that counts as a trap),
+    /// instance runs that `start` again (an error leaves it stopped),
     /// and what `spawn` runs.
     start: static func(name: string, component: borrow<component>, links: list<link>, on-trap: on-trap) -> result<tuple<instance, started>, string>;
 
