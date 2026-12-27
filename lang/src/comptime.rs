@@ -237,7 +237,10 @@ mod tests {
         let source = "fn spin(comptime n: Int) -> Int {\n    var i = 0\n    while i < n { i += 1 }\n    i\n}\nfn f() -> Int { spin(100000000) }\nprint(spin(3))\n";
         assert_eq!(errors(source), []);
         let found = errors("fn up(comptime n: Int) -> Int { up(n + 1) }\nfn f() -> Int { up(1) }\n");
-        assert!(found[0].1.starts_with("up is called with more than 4096 values"), "{found:?}");
+        assert!(
+            found[0].1.starts_with("up is called with more than 4096 values"),
+            "{found:?}"
+        );
     }
 
     #[test]
