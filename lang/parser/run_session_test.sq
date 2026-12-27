@@ -132,3 +132,14 @@ test "generic functions hold resources that a later input gives them" {
     assert_eq(shown_at_prompt([boxes] + inputs).last(), shown)
     assert_eq(shown_at_prompt(inputs, more: [boxes]).last(), shown)
 }
+
+test "generic functions that a failed input defined again hold resources too" {
+    let lend = "fn seen<T>(_x: T) -> Int {{ 1 }}\nresource Box<T> {{ v: T }}\nfn Box<T>.drop(self) -> Nil {{ print(\"box\") }}\nfn Box<T>.inside(self) -> lent T {{ self.v }}"
+    let shown = shown_at_prompt([
+        "fn Box<T>.inside(self) -> lent T {{ self.v }}\n[1][5]",
+        "{{ let b = Box {{ v: 3 }}; seen(b.inside()) }}",
+        "resource File {{ n: Int }}\nfn File.drop(self) {{ print(\"drop {{self.n}}\") }}",
+        "{{ let b = Box {{ v: File {{ n: 2 }} }}; seen(b.inside()) }}",
+    ], more: [lend])
+    assert_eq(shown.last(), Some(["box", "drop 2", "1 : Int"]))
+}

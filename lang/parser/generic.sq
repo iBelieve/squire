@@ -6,7 +6,7 @@
 // it one.
 use @/checker/{Checker, User}
 use @/exprs/holds_iter
-use @/known/{Ask, TypeParam}
+use @/known/{Ask, Known, TypeParam}
 use @/lexer/Pos
 use @/own/{collection, lent_error, lent_list_error}
 use @/records/copied_resource
@@ -131,6 +131,7 @@ pub fn Checker.check_given(self, program: List<Stmt>) -> Result<Nil, Str> {
     let trial = self.trial()
     // The prelude is a whole too: `try_all` checks the rest of it for a prompt.
     let is_whole = self.in_prelude || self.comptime.in_files
+    var has_copies = false
     for stmt in program {
         let .Fn(def) = stmt.kind else { continue }
         let Some(global) = self.known.globals.get(def.title()) else { continue }
@@ -143,6 +144,11 @@ pub fn Checker.check_given(self, program: List<Stmt>) -> Result<Nil, Str> {
         if !is_whole {
             generic.try_all()
         }
+        has_copies = has_copies || def.is_copy()
+    }
+    // What calls give a copy of a function with comptime parameters is noted as given to that function, whose code is left out.
+    if has_copies {
+        self.known.try_all()
     }
     for one in self.given {
         let refused = if one.how == .Call { self.refusal(one.of) } else { Some(not_called(one.of.function, one.how)) }
@@ -225,8 +231,8 @@ fn Generic.try_all(self) {
 }
 
 /// Find it out for all generic functions so far, before their code is made ready to run for inputs that can give them a resource later.
-pub fn Checker.try_all(self) {
-    for global in self.known.globals.values() {
+pub fn Known.try_all(self) {
+    for global in self.globals.values() {
         if let Some(generic) = global.generic {
             generic.try_all()
         }

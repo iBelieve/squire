@@ -305,8 +305,11 @@ pub fn Session.run(self, is_long: Bool) -> (List<Str>, Bool) {
     let runner = match self.runner {
         Some(known) => known,
         None => {
-            // Its functions are made ready to run here, before an input can give them a resource.
-            self.checker.try_all()
+            // Functions of before this input are made ready to run here, and a later one can give them a resource. If this input
+            // fails, they are back, also where it defined one again.
+            if let Some(input) = self.input {
+                input.known.try_all()
+            }
             Runner.at_prompt(self.checker, self.kept.before)
         }
     }
