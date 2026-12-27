@@ -82,6 +82,7 @@ fn others() -> List<Known> {
         quick("max", fn(m, args, at, _count) { one_of(m, args, at, smaller: false) }),
         quick("hash", hash_of),
         quick("__key_order", key_order),
+        quick("panic", fn(_m, args, at, _count) { Err(args[at].display()) }),
         quick("todo", fn(_m, args, at, count) { Err(if count > 0 { args[at].display() } else { "not written yet" }) }),
         quick("secret", fn(_m, args, at, _count) { Ok(.Secret(args[at])) }),
         quick("reveal", fn(_m, args, at, _count) { Ok(args[at].opened()) }),

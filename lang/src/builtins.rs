@@ -221,6 +221,11 @@ pub const BUILTINS: &[Builtin] = &[
         doc: "todo() or todo(note: Str)   code not written yet: fits any type and fails when it runs; squire check lists it, and CI refuses it",
     },
     Builtin {
+        name: "panic",
+        method: false,
+        doc: "panic(why: Str)   stop the program with the message why: nothing after it runs, so it fits any type",
+    },
+    Builtin {
         name: "embed_bytes",
         method: false,
         doc: "embed_bytes(path: Str) -> Bytes   in a const: the bytes of a file beside this one, read as the program is built",

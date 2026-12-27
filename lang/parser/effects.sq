@@ -112,6 +112,9 @@ pub fn Effects.labelled(self, owner: Str, index: Int, of_iter: Bool = false) -> 
 }
 
 /// The root of the class that `n` is in.
+/// Whether `n` is one of its nodes.
+pub fn Effects.has(self, n: Int) -> Bool { n >= 0 && n < self.nodes.len() }
+
 pub fn Effects.find(self, n: Int) -> Int {
     let node = self.nodes[n]
     if node.parent != n {

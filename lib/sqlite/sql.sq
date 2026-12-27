@@ -1,0 +1,63 @@
+// A statement of SQL, read once from its text, as the program is built: `sql` takes only
+// text known then, so a mistake in it stops the build, at the line it is on.
+//
+//     let rows = db.query(sql("SELECT name FROM people WHERE id = ?"), [.Integer(7)])?
+use @/parser/Parser
+use @/select/{Common, Select}
+use @/statements/{Delete, Insert, Statement, Update}
+
+/// A statement, as read from its text: what `Database.query` and `Database.execute` run.
+pub record Sql {
+    text: Str,
+    /// What it says, unless it changes the schema: that is read again as it runs.
+    read: Read,
+    with: List<Common>,
+    /// How many values it takes, for its `?`s and other parameters.
+    parameters: Int,
+}
+
+/// What a statement says, if it can be kept in a const: a CREATE makes a table or an
+/// index, which can change, so it is read again as it runs.
+pub enum Read {
+    Select(Select),
+    Insert(Insert),
+    Update(Update),
+    Delete(Delete),
+    Again,
+}
+
+/// The statement in `text`, which must be one that this library reads: else the build
+/// stops. Use `Sql.read` for text that comes from outside the program. A program can have
+/// up to 4096 different statements read this way.
+pub fn sql(comptime text: Str) -> Sql {
+    Sql.read(text).expect("cannot read {text}")
+}
+
+/// The statement that `sql` says, read again if it was not kept.
+pub fn Sql.statement(self) -> Result<Statement, Str> {
+    match self.read {
+        .Select(select) => Ok(.Select(select)),
+        .Insert(adding) => Ok(.Insert(adding)),
+        .Update(update) => Ok(.Update(update)),
+        .Delete(delete) => Ok(.Delete(delete)),
+        .Again => Ok(Parser(self.text)?.statement()?.0),
+    }
+}
+
+/// The statement in `text`, or why it is not one that this library reads.
+pub fn Sql.read(text: Str) -> Result<Sql, Str> {
+    let parser = Parser(text)?
+    let (statement, with) = parser.statement()?
+    let _ = parser.sign(";")
+    if parser.peek() != .End {
+        return parser.wrong()
+    }
+    let read: Read = match statement {
+        .Select(select) => .Select(select),
+        .Insert(adding) => .Insert(adding),
+        .Update(update) => .Update(update),
+        .Delete(delete) => .Delete(delete),
+        _ => .Again,
+    }
+    Ok(Sql { text, read, with, parameters: parser.parameters })
+}

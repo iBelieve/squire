@@ -314,6 +314,52 @@ fn an_iter_it_is_passed_runs_as_it_is_read() {
 }
 
 #[test]
+fn what_a_closure_is_given_runs_no_code() {
+    let counter = |code: &str| format!("{COUNTER}{code}");
+    says(&[
+        // A plain value can neither run code nor change where others see it.
+        (
+            "fn f(rows: List<List<Int>>) -> List<List<Int>> { rows.iter().map(fn(row) { row }).to_list() }",
+            "pure",
+        ),
+        // Not when another function gives it back either.
+        (
+            "fn g(row: List<Int>) -> List<(Int, Int)> { row.iter().enumerate().map(fn(n) { n }).to_list() }\nfn f(rows: List<List<Int>>) -> Int { rows.iter().map(g).to_list().len() }",
+            "pure",
+        ),
+        // Nor once it is kept in an object that changes.
+        (
+            "class Box { var items: List<List<Int>>, var n: Int }\nfn Box.add(self, rows: List<List<Int>>) -> Nil { self.items = rows.iter().map(fn(r) { r }).to_list(); self.n += 1 }\nfn f(rows: List<List<Int>>) -> Int { let b = Box { items: [], n: 0 }; b.add(rows); b.add(rows); b.n }",
+            "pure",
+        ),
+        // An object it is given runs no code as it is read...
+        (
+            &counter("fn f(cs: List<Counter>) -> Int { cs.iter().map(fn(c) { c.n }).to_list().len() }"),
+            "pure",
+        ),
+        // ...but is not the closure's to change.
+        (
+            &counter(
+                "fn f(cs: List<Counter>) -> Int { cs.iter().map(fn(c) { c.bump(); c.n }).to_list().len() }",
+            ),
+            "not pure: it calls Counter.bump, which changes self",
+        ),
+        (
+            &counter(
+                "fn f(cs: List<Counter>) -> Nil { let firsts = cs.iter().map(fn(c) { c }).to_list(); firsts[0].bump() }",
+            ),
+            "not pure: it calls Counter.bump, which changes self",
+        ),
+        (
+            &counter(
+                "fn g(cs: List<Counter>) -> List<Counter> { cs.iter().map(fn(c) { c }).to_list() }\nfn f(cs: List<Counter>) -> Nil { g(cs)[0].bump() }",
+            ),
+            "not pure: it calls Counter.bump, which changes self",
+        ),
+    ]);
+}
+
+#[test]
 fn an_impl_can_come_before_its_trait() {
     let mut session = session(
         "record P { x: Int }\ntrait T { fn a(self) -> Int }\nimpl T for P { fn a(self) -> Int { 2 } }\nfn f(p: P) -> Int { p.a() }",
