@@ -40,6 +40,7 @@ const MADE_FROM: &str = include_str!("../../parser/seed.txt");
 /// The files of `lang/parser`, by name, without its tests.
 const FILES: &[(&str, &str)] = &[
     ("abi.sq", include_str!("../../parser/abi.sq")),
+    ("apart.sq", include_str!("../../parser/apart.sq")),
     ("api.sq", include_str!("../../parser/api.sq")),
     ("args.sq", include_str!("../../parser/args.sq")),
     ("as_code.sq", include_str!("../../parser/as_code.sq")),
