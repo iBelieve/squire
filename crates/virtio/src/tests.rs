@@ -303,6 +303,10 @@ impl Mmio for FakeRng {
         }
     }
 
+    fn write8(&self, offset: usize, _: u8) {
+        panic!("write of byte {offset:#x}")
+    }
+
     fn read16(&self, offset: usize) -> u16 {
         self.read32(offset) as u16
     }
@@ -573,6 +577,9 @@ impl Mmio for SmallWindow {
     fn write32(&self, offset: usize, value: u32) {
         self.0.write32(offset, value)
     }
+    fn write8(&self, offset: usize, value: u8) {
+        self.0.write8(offset, value)
+    }
     fn read16(&self, offset: usize) -> u16 {
         assert!(offset + 2 <= self.window(), "read past the window");
         self.0.read16(offset)
@@ -602,4 +609,107 @@ fn only_devices_without_addresses_in_requests_go_to_drivers() {
     assert!(!crate::driver_may_have(device_type::GPU));
     assert!(!crate::driver_may_have(device_type::BALLOON));
     assert!(!crate::driver_may_have(0));
+}
+
+/// An input device that reports the events in `events`: types and codes.
+struct FakeInput {
+    events: &'static [(u8, u32)],
+    window: usize,
+    status: Mutex<u32>,
+    /// `select` and `subsel`.
+    selected: Mutex<[u8; 2]>,
+}
+
+impl FakeInput {
+    fn new(events: &'static [(u8, u32)]) -> Self {
+        FakeInput {
+            events,
+            window: 0x200,
+            status: Mutex::new(transport::DRIVER_OK),
+            selected: Mutex::default(),
+        }
+    }
+
+    /// The bitmap it shows, as short as it can be.
+    fn bitmap(&self) -> Vec<u8> {
+        let [select, subsel] = *self.selected.lock().unwrap();
+        let mut bitmap = Vec::new();
+        for &(event, code) in self.events {
+            if select == 0x11 && event == subsel {
+                let byte = code as usize / 8;
+                bitmap.resize(bitmap.len().max(byte + 1), 0);
+                bitmap[byte] |= 1 << (code % 8);
+            }
+        }
+        bitmap
+    }
+}
+
+impl Mmio for FakeInput {
+    fn read32(&self, offset: usize) -> u32 {
+        assert_eq!(offset, transport::STATUS);
+        *self.status.lock().unwrap()
+    }
+    fn write32(&self, offset: usize, value: u32) {
+        assert_eq!(offset, transport::STATUS);
+        *self.status.lock().unwrap() = value;
+    }
+    fn write8(&self, offset: usize, value: u8) {
+        assert_ne!(*self.status.lock().unwrap() & transport::DRIVER, 0);
+        self.selected.lock().unwrap()[offset - transport::CONFIG] = value;
+    }
+    fn read16(&self, offset: usize) -> u16 {
+        panic!("read of two bytes at {offset:#x}")
+    }
+    fn read8(&self, offset: usize) -> u8 {
+        assert!(offset < self.window, "read past the window");
+        let bitmap = self.bitmap();
+        match offset - transport::CONFIG {
+            2 => bitmap.len() as u8,
+            // What is past the size means nothing.
+            at => bitmap.get(at - 8).copied().unwrap_or(0xff),
+        }
+    }
+    fn window(&self) -> usize {
+        self.window
+    }
+}
+
+#[test]
+fn input_devices_are_told_apart_by_their_events() {
+    use crate::input::{EV_ABS, EV_KEY, EV_REL, KEY_A, X, Y};
+    const BTN_LEFT: u32 = 0x110;
+    const KEY_POWER: u32 = 116;
+    let subtype = |events| {
+        let device = FakeInput::new(events);
+        let subtype = crate::subtype_name(device_type::INPUT, &device);
+        assert_eq!(*device.status.lock().unwrap(), 0, "it is left reset");
+        subtype
+    };
+    assert_eq!(subtype(&[(EV_KEY, KEY_A), (EV_KEY, KEY_POWER)]), Some("keyboard"));
+    let tablet = &[(EV_KEY, BTN_LEFT), (EV_ABS, X), (EV_ABS, Y)];
+    assert_eq!(subtype(tablet), Some("tablet"));
+    let mouse = &[(EV_KEY, BTN_LEFT), (EV_REL, X), (EV_REL, Y)];
+    assert_eq!(subtype(mouse), Some("mouse"));
+    // A power button, a volume knob, and a device with no events at all.
+    assert_eq!(subtype(&[(EV_KEY, KEY_POWER)]), None);
+    assert_eq!(subtype(&[(EV_ABS, X)]), None);
+    assert_eq!(subtype(&[]), None);
+}
+
+#[test]
+fn an_input_device_with_no_room_for_its_events_has_no_subtype() {
+    use crate::input::{EV_KEY, KEY_A};
+    for window in [transport::MIN_WINDOW, transport::CONFIG + 8] {
+        let mut device = FakeInput::new(&[(EV_KEY, KEY_A)]);
+        device.window = window;
+        assert_eq!(crate::subtype_name(device_type::INPUT, &device), None);
+    }
+}
+
+#[test]
+fn only_input_devices_have_subtypes() {
+    let (_, device, events) = rig!(transport::VERSION_1);
+    assert_eq!(crate::subtype_name(device_type::ENTROPY, device), None);
+    assert!(events.lock().unwrap().is_empty(), "the device was not touched");
 }

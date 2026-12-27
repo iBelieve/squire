@@ -1277,11 +1277,15 @@ wasm: init failed: 1 step failed"
 }
 
 tests_machine() {
-    local dns_asked request_line connections
+    local dns_asked request_line connections input
     # On the card that Squire takes for its first, which is QEMU's last.
     ssh_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
     testnet=",hostfwd=tcp:127.0.0.1:$ssh_port-:22"
     first_boot tests "$tests_graphs" "${expected_tests[@]}"
+    # The kernel told the input devices apart by the events they report.
+    for input in keyboard tablet; do
+        grep -qE "^virtio: virtio-input-$input at 0x[0-9a-f]+, interrupt [0-9]+\$" <<<"$serial" || fail "expected the machine's $input"
+    done
     grep "^PASS: " "$net/ssh.log" || fail "the login over SSH: $(<"$net/ssh.log")"
     check_compiled "rogue-driver crash" "fetch gc crash-gc todo-client drive drive-client alarm alarm-client hello spinner"
     check_failures "wasm: rogue trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)

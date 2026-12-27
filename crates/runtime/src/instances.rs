@@ -944,6 +944,7 @@ mod tests {
             self.0
         }
         fn write32(&self, _: usize, _: u32) {}
+        fn write8(&self, _: usize, _: u8) {}
         fn read16(&self, _: usize) -> u16 {
             0
         }
