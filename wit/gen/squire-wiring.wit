@@ -10,7 +10,8 @@ interface wiring {
     imports: list<%import>,
     /// The interfaces it exports, by full name.
     exports: list<string>,
-    /// Whether it exports `run`: it is started, or configured, by calling it.
+    /// Whether it exports `run`: it runs in the background, or is configured by
+    /// calling it if it is per app.
     runs: bool,
   }
 

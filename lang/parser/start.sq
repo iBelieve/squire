@@ -142,7 +142,7 @@ fn called_variable(def: Function) -> Option<Str> {
     }
 }
 
-let STARTS_TOO_SOON = "a module's top-level code runs as its instance starts, and tasks run only while a call of an async export does: start this in a function that an export calls"
+let STARTS_TOO_SOON = "a module's top-level code cannot start a task, as it runs before the instance does: start this in the component's run, or in a function that another export calls"
 
 /// Note which functions can start tasks, themselves or through others. A module's top-level code
 /// cannot.

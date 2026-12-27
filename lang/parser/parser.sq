@@ -2688,7 +2688,8 @@ fn Parser.mention(self, at: Pos, of: Str, name: Str) {
 /// else.
 fn Parser.starts_limit(self) -> Bool { match self.ahead(1) { .Name(name) => name != "is" && name != "and", .Int(_) | .Await => true, _ => false } }
 
-/// `within limit { ... } else { ... }`, at `within`.
+/// `within limit { ... } [else { ... }]`, at `within`. Without an else, nothing runs if the time is
+/// up: an empty one.
 fn Parser.timed(self) -> Result<Expr, SyntaxError> {
     let at = self.pos()
     self.at += 1
@@ -2708,9 +2709,7 @@ fn Parser.timed(self) -> Result<Expr, SyntaxError> {
     if let Some(wrong) = never_stops(start, body) {
         return Err(wrong)
     }
-    let Some(otherwise) = self.otherwise()? else {
-        return Err(wrong_at(at, "a within needs an else, which runs if the time is up: within limit {{ ... }} else {{ ... }}"))
-    }
+    let otherwise = self.otherwise()?.unwrap_or(Expr.of(at, .Block([])))
     Ok(Expr.of(at, .IfAll { all: Expr.of(at, .Timed { limit, cleanup, body }), otherwise }))
 }
 

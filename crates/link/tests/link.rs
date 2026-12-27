@@ -2,7 +2,7 @@
 //! model's text format: a provider exporting `test:link/api` and a caller
 //! importing it.
 
-use squire_link::{Callee, Cleanups, Links, MAX_CALLS, MAX_HANDLES, ProviderId, Restarted, Supervisor};
+use squire_link::{Callee, Cleanups, Links, MAX_CALLS, MAX_HANDLES, Next, ProviderId, Restarted, Supervisor};
 use squire_sched::{Clock, Handle, Scheduler};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -448,14 +448,21 @@ struct Restarter {
 }
 
 impl Supervisor<()> for Restarter {
-    fn restart<'a>(&'a mut self, _error: &'a wasmtime::Error) -> Restarted<'a, ()> {
+    fn trapped(&mut self, _: &wasmtime::Error) -> Next {
+        Next::Now
+    }
+
+    fn restart(&mut self) -> Restarted<'_, ()> {
         Box::pin(async move {
             self.restarts.fetch_add(1, Ordering::Relaxed);
-            let component = Component::new(&self.engine, self.source).ok()?;
-            let (store, instance) = instantiate(&self.engine, &component).await.ok()?;
-            Some((store, instance, component))
+            let component = Component::new(&self.engine, self.source).map_err(|_| Next::Never)?;
+            let started = instantiate(&self.engine, &component).await;
+            let (store, instance) = started.map_err(|_| Next::Never)?;
+            Ok((store, instance, component))
         })
     }
+
+    fn ran(&mut self, _: std::result::Result<(), String>) {}
 }
 
 /// Instantiate a provider that restarts when it traps, and `caller` linked
