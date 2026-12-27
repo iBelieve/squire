@@ -1,0 +1,6 @@
+// The client's side of TLS 1.3: see lib.sq.
+package: "squire:tls-client@0.1.0"
+
+library crypto { path: "../crypto" }
+library dns { path: "../dns" }
+library x509 { path: "../x509" }

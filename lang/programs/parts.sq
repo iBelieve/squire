@@ -1,0 +1,177 @@
+// Options, Results and tuples that functions give, which compiled code has as parts: kept,
+// read at once, and wanted as whole values.
+fn half(n: Int) -> Option<Int> { if n % 2 == 0 { Some(n / 2) } else { None } }
+fn digit(c: Char) -> Result<Int, Str> { if c >= '0' && c <= '9' { Ok(int(c) - int('0')) } else { Err("{c} is no digit") } }
+fn number(text: Str) -> Result<Int, Str> {
+    var n = 0
+    for c in text.chars() {
+        n = n * 10 + digit(c)?
+    }
+    Ok(n)
+}
+fn ends(xs: List<Int>) -> (Int, Int) { (xs[0], xs[xs.len() - 1]) }
+fn checked(n: Int) -> Result<Nil, Str> { if n > 3 { Err("{n} is too many") } else { Ok(nil) } }
+fn both(n: Int) -> Result<Option<Int>, Str> { if n < 0 { Err("below 0") } else { Ok(half(n)) } }
+fn yes(n: Int) -> Option<Bool> { if n == 0 { None } else { Some(n > 1) } }
+print("{half(4)} {half(3)} {number("120")} {number("1x")} {ends([4, 5, 6])}")
+print("{checked(1)} {checked(4)} {both(-1)} {both(3)} {both(8)} {yes(0)} {yes(1)} {yes(2)}")
+let (first, last) = ends([7, 8])
+let kept = [half(first), half(last), Some(first)]
+print("{first} {last} {kept} {half(first) == None} {half(8) == Some(4)}")
+match (half(6), number("12")) {
+    (Some(h), Ok(n)) => print(h + n),
+    _ => print("no"),
+}
+// From different places, in a loop, and from what holds it.
+fn pick(kept: List<Option<Int>>, i: Int) -> Option<Int> {
+    if i == 1 { return kept[i] }
+    if i == 2 { half(i * 10) } else { kept[0] }
+}
+print("{pick(kept, 0)} {pick(kept, 1)} {pick(kept, 2)}")
+fn longest(words: List<Str>) -> Option<(Str, Int)> {
+    var best: Option<(Str, Int)> = None
+    for word in words {
+        match best {
+            Some((_, n)) if n >= word.byte_len() => {}
+            _ => { best = Some((word, word.byte_len())) }
+        }
+    }
+    best
+}
+print("{longest([])} {longest(["a", "abc", "de"])}")
+// A function as a value gives them whole.
+let halves = [half, fn(n) { Some(n + 1) }]
+print("{halves.iter().map(fn(f) { f(6) }).to_list()} {[1, 2].iter().map(half).to_list()}")
+// So do those that give a tuple whose parts are not kept in their order.
+fn mixed(n: Int) -> (Bool, Int, U8, U32) { (n > 1, n, u8(n), u32(n + 1)) }
+let mixes = [mixed, fn(n) { (false, n, u8(9), u32(8)) }]
+print(mixes.iter().map(fn(f) { f(2) }).to_list())
+fn letter(n: Int) -> (Bool, Char) { (n > 1, if n > 1 { 'x' } else { 'y' }) }
+let letters = [letter, fn(n) { (n > 5, 'z') }]
+print(letters.iter().map(fn(f) { f(2) }).to_list())
+record Step { at: Int, by: Float, name: Str, seen: Option<Int>, small: U8, on: Bool }
+fn steps(n: Int) -> Str {
+    var step = Step { at: 0, by: 0.5, name: "start", seen: None, small: u8(250), on: false }
+    for i in 0..n {
+        let before = step
+        step = Step { at: before.at + i, by: before.by * 2.0, seen: half(before.at), on: !before.on, ..before }
+    }
+    "{step.at} {step.by} {step.name} {step.seen} {step.small} {step.on}"
+}
+print("{steps(0)}; {steps(5)}")
+---
+// The same across a wait: what is kept has its parts back after it.
+fn later(n: Int) -> Option<Int> {
+    await yield_now()
+    if n > 1 { Some(n) } else { None }
+}
+fn pair(n: Int) -> (Int, Str) { (n, "n{n}") }
+fn work(n: Int) -> Str {
+    let (number, name) = pair(n)
+    let kept = pair(n + 1)
+    var best: Option<Int> = None
+    for i in 0..3 {
+        let found = await later(i * n)
+        if let Some(x) = found {
+            best = Some(x + kept.0)
+        }
+        await yield_now()
+    }
+    "{number} {name} {kept.1} {best} {await later(n)}"
+}
+print("{await at_once([fn() { await work(1) }, fn() { await work(2) }])}")
+---
+// An object that changes is read as it is now, wherever it came from.
+class Counter { var n: Int }
+let all = [Counter { n: 1 }, Counter { n: 5 }]
+fn last_of(all: List<Counter>) -> Int {
+    var last = Counter { n: 0 }
+    for c in all { last = c }
+    for c in all { c.n += 10 }
+    last.n
+}
+print(last_of(all))
+fn first_of_all(all: List<Counter>) -> Int {
+    let c = all.get(0).unwrap_or(Counter { n: 0 })
+    all[0].n = 9
+    c.n
+}
+print(first_of_all(all))
+fn waits(all: List<Counter>, i: Int) -> Int {
+    let c = match all.get(i) { Some(one) => one, None => Counter { n: 0 } }
+    await yield_now()
+    all[0].n += 1
+    c.n
+}
+print("{await waits(all, 0)} {await waits(all, 7)}")
+---
+// Records as arguments and results: some functions only look into them, others keep them.
+record Point { x: Float, y: Float }
+record Mark { at: Point, size: U8, on: Bool, name: Str }
+fn moved(p: Point, by: Point) -> Point { Point { x: p.x + by.x, y: p.y + by.y } }
+fn dot(a: Point, b: Point) -> Float { a.x * b.x + a.y * b.y }
+fn larger(a: Point, b: Point) -> Point { if dot(a, b: a) < dot(a: b, b) { b } else { a } }
+fn flipped(p: Point, times: Int) -> Point {
+    if times == 0 { return Point { x: p.x, y: p.y } }
+    flipped(Point { x: p.y, y: p.x }, times - 1)
+}
+fn grown(m: Mark, by: Int) -> Mark { Mark { size: u8(int(m.size) + by), on: !m.on, ..m } }
+fn shown(m: Mark) -> Str { "{m.name} {m.at.x} {m.size} {m.on}" }
+fn kept(p: Point, into: List<Point>) -> List<Point> { into + [p] }
+fn noted(text: Str, p: Point) -> Point {
+    print(text)
+    p
+}
+const one = Point { x: 1.0, y: 2.0 }
+let two = moved(p: one, by: Point { x: 0.5, y: 0.5 })
+print("{two} {dot(a: one, b: two)} {larger(a: one, b: two)} {flipped(one, 3)} {flipped(two, 0)}")
+print(moved(p: noted("first", one), by: noted("then", moved(p: two, by: one))))
+let mark = Mark { at: two, size: u8(200), on: false, name: "m" }
+print("{shown(mark)}; {shown(grown(mark, 55))}; {grown(mark, 1)}")
+print(kept(moved(p: one, by: one), into: kept(one, into: [])))
+let ways = [moved, fn(p, by) { Point { x: p.x - by.x, y: p.y - by.y } }]
+print(ways.iter().map(fn(way) { way(two, one) }).to_list())
+print([one, two].iter().map(fn(p) { dot(a: p, b: moved(p, by: one)) }).to_list())
+fn walked(p: Point, n: Int) -> Point {
+    var at = p
+    for i in 0..n {
+        let before = at
+        at = moved(p: at, by: Point { x: float(i), y: before.x })
+    }
+    at
+}
+print(walked(one, 4))
+// Two that call each other, of which one keeps it.
+fn down(p: Point, n: Int, into: List<Point>) -> List<Point> { if n == 0 { [] } else { up(p, n - 1, into) } }
+fn up(p: Point, n: Int, into: List<Point>) -> List<Point> { if n == 0 { into + [p] } else { down(p, n - 1, into) } }
+print("{down(one, 3, into: [two])} {down(one, 2, into: [])}")
+// Options and enums, matched or passed on.
+enum Shape { Dot, Circle(Float), Box { wide: Float, high: Float } }
+fn area(s: Shape) -> Float { match s { .Dot => 0.0, .Circle(r) => r * r * 3.0, .Box { wide, high } => wide * high } }
+fn twice(s: Shape) -> Float { area(s) + area(s) }
+fn or_zero(n: Option<Int>) -> Int { match n { Some(x) => x, None => 0 } }
+fn sum(a: Option<Int>, b: Option<Int>) -> Int { or_zero(a) + or_zero(b) }
+fn same(a: Shape, b: Shape) -> Bool { a == b }
+print("{[Shape.Dot, .Circle(2.0), .Box { wide: 2.0, high: 3.0 }].iter().map(twice).to_list()} {area(.Dot)} {twice(.Box { wide: 1.5, high: 2.0 })}")
+print("{sum(a: Some(3), b: None)} {sum(a: None, b: Some(4))} {or_zero([5].first())} {same(a: .Dot, b: .Circle(1.0))}")
+fn first_of<A, B>(pair: (A, B)) -> A { pair.0 }
+print("{first_of((1, "a"))} {first_of((one, 2)).y}")
+// In a closure it is whole.
+fn adds(p: Point) -> fn(Float) -> Float { fn(x) { x + p.x + p.y } }
+print(adds(two)(1.0))
+---
+// The same in functions that wait.
+record Span { from: Int, to: Int }
+fn size(s: Span) -> Int { s.to - s.from }
+fn wider(s: Span, by: Int) -> Span { Span { from: s.from - by, to: s.to + by } }
+fn slow(s: Span) -> Span {
+    let next = wider(s, 1)
+    await yield_now()
+    wider(next, size(next))
+}
+print("{await slow(Span { from: 1, to: 3 })} {size(await slow(await slow(Span { from: 0, to: 1 })))}")
+---
+// What is matched fails as it did.
+fn first(xs: List<Int>) -> Option<Int> { if xs.len() > 0 { Some(xs[0]) } else { None } }
+print(first([3]).unwrap_or(0))
+print(first([]).expect("it has one"))

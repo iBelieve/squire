@@ -13,16 +13,13 @@
 // wire_checked.sq has what a tree that is checked says besides.
 use @/checker/Checker
 use @/lexer/{Token, Piece, Pos}
+use @/notes/Note
 use @/package/{Faked, Kind, Parsed, Placed, Program}
 use @/tree/{Arg, Arm, CaseDef, CaseName, Contract, Doc, Expr, FieldDef, FieldValue, File, Function, Generic}
 use @/tree/{ImplDef, Integer, InterfaceUse, Maker, Mention, Name, Named, Needed, Op, Package, Param, Pattern}
 use @/tree/{Stmt, StmtKind, TraitDef, Type, TypeDef, Used}
 
-/// How many numbers a part of them has: fewer than the most a list holds.
-let PART = 1 << 19
-
 pub class Writer {
-    var parts: List<List<U32>>,
     var numbers: List<U32>,
     var texts: List<Str>,
     var floats: List<Float>,
@@ -31,24 +28,18 @@ pub class Writer {
     /// For a tree that is checked: what the types noted in it turned out to be. Then
     /// each expression has its note too (wire_checked.sq).
     checker: Option<Checker>,
+    /// Those notes, in the order that they were written.
+    var notes: List<Note>,
 }
 
 pub fn Writer.new(checker: Option<Checker> = None) -> Writer {
-    Writer { parts: [], numbers: [], texts: [], floats: [], known: Map(), checker }
+    Writer { numbers: [], texts: [], floats: [], known: Map(), checker, notes: [] }
 }
 
-/// The parts of the numbers, the texts and the floats.
-pub fn Writer.finish(self) -> (List<List<U32>>, List<Str>, List<Float>) {
-    self.parts.push(take(self.numbers))
-    (self.parts, self.texts, self.floats)
-}
+/// The numbers, the texts and the floats.
+pub fn Writer.finish(self) -> (List<U32>, List<Str>, List<Float>) { (take(self.numbers), take(self.texts), take(self.floats)) }
 
-pub fn Writer.put(self, n: U32) {
-    if self.numbers.len() == PART {
-        self.parts.push(take(self.numbers))
-    }
-    self.numbers.push(n)
-}
+pub fn Writer.put(self, n: U32) { self.numbers.push(n) }
 
 pub fn Writer.flag(self, b: Bool) { self.put(if b { 1 } else { 0 }) }
 
@@ -398,7 +389,12 @@ fn Writer.stmt(self, kind: StmtKind) {
         }
         .Assign { target, op, value } => {
             self.put(8)
-            self.expr(target)
+            self.expr(match target.kind {
+                // Only in a function with a comptime type parameter, which is not written
+                // once it is checked: its copies have the field.
+                .Method { base, name, .. } => Expr { kind: .Field { base, name }, ..target },
+                _ => target,
+            })
             match op {
                 None => self.put(0),
                 Some(joined) => {
@@ -418,6 +414,7 @@ fn Writer.stmt(self, kind: StmtKind) {
         }
         .Break => self.put(11),
         .Continue => self.put(12),
+        .ToElse => self.put(17),
         .Test { name, at, body } => {
             self.put(13)
             self.text(name)
@@ -444,7 +441,7 @@ fn Writer.fitting(self, at: Pos, pattern: Pattern, value: Expr, stmts: List<Stmt
 
 fn Writer.generics(self, generics: List<Generic>) {
     self.count(generics.len())
-    for Generic { name, traits } in generics {
+    for Generic { name, traits, .. } in generics {
         self.text(name)
         self.count(traits.len())
         for bound in traits {
@@ -551,7 +548,7 @@ fn Writer.function(self, def: Function) {
     self.optional_type(def.receiver)
     self.generics(def.generics)
     self.count(def.params.len())
-    for Param { name, ty, owned, default } in def.params {
+    for Param { name, ty, owned, default, .. } in def.params {
         self.text(name)
         self.optional_type(ty)
         self.flag(owned)
@@ -601,6 +598,10 @@ fn Writer.ty(self, ty: Type) {
         .Tuple(parts) => {
             self.put(2)
             self.types(parts)
+        }
+        .Lent(one) => {
+            self.put(4)
+            self.ty(one)
         }
     }
 }
@@ -724,6 +725,10 @@ pub fn Writer.expr(self, expr: Expr) {
             self.put(11)
             self.expr(value)
         }
+        .Start(call) => {
+            self.put(32)
+            self.expr(call)
+        }
         .Binary { op, left, right } => {
             self.put(12)
             self.put(number_of(op))
@@ -772,7 +777,7 @@ pub fn Writer.expr(self, expr: Expr) {
             self.put(20)
             self.fitting(at, pattern, value, body)
         }
-        .For { name, items, body } => {
+        .For { name, items, body, .. } => {
             self.put(21)
             self.text(name)
             self.expr(items)
@@ -843,6 +848,22 @@ pub fn Writer.expr(self, expr: Expr) {
         .Body(stmts) => {
             self.put(30)
             self.stmts(stmts)
+        }
+        .Defer { body, cleanup } => {
+            self.put(33)
+            self.stmts(body)
+            self.stmts(cleanup)
+        }
+        .Timed { limit, cleanup, body } => {
+            self.put(34)
+            self.expr(limit)
+            self.optional_expr(cleanup)
+            self.stmts(body)
+        }
+        .IfAll { all, otherwise } => {
+            self.put(31)
+            self.expr(all)
+            self.expr(otherwise)
         }
     }
 }

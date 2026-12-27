@@ -1,0 +1,36 @@
+Some(2) None Ok(120) Err("x is no digit") (4, 6)
+Ok(nil) Err("4 is too many") Err("below 0") Ok(None) Ok(Some(4)) None Some(false) Some(true)
+7 8 [None, Some(4), Some(7)] true true
+15
+None Some(4) Some(10)
+None Some(("abc", 3))
+[Some(3), Some(7)] [None, Some(1)]
+[(true, 2, 2, 3), (false, 2, 9, 8)]
+[(true, 'x'), (false, 'z')]
+0 0.5 start None 250 false; 10 16.0 start Some(3) 250 true
+---
+["1 n1 n2 Some(4) None", "2 n2 n3 Some(7) Some(2)"]
+---
+15
+9
+10 0
+---
+Point { x: 1.5, y: 2.5 } 6.5 Point { x: 1.5, y: 2.5 } Point { x: 2.0, y: 1.0 } Point { x: 1.5, y: 2.5 }
+first
+then
+Point { x: 3.5, y: 6.5 }
+m 1.5 200 false; m 1.5 255 true; Mark { at: Point { x: 1.5, y: 2.5 }, size: 201, on: true, name: "m" }
+[Point { x: 1.0, y: 2.0 }, Point { x: 2.0, y: 4.0 }]
+[Point { x: 2.5, y: 4.5 }, Point { x: 0.5, y: 0.5 }]
+[10.0, 15.0]
+Point { x: 7.0, y: 10.0 }
+[Point { x: 1.5, y: 2.5 }, Point { x: 1.0, y: 2.0 }] []
+[0.0, 24.0, 12.0] 0.0 6.0
+3 4 5 false
+1 2.0
+5.0
+---
+Span { from: -4, to: 8 } 33
+---
+3
+error: assert: it has one

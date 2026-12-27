@@ -1,0 +1,2 @@
+// The SHA-512 and SHA-384 hashes: see lib.sq.
+package: "squire:sha512@0.1.0"

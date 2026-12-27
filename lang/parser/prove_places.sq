@@ -1,0 +1,336 @@
+// What code changes, for the prover (prove.sq): the variables, fields and lists that it puts
+// something else in, and what is not known any more once it did.
+use @/prove_changes/{Changes, Doing, Lists, is_counted, is_list, lends}
+use @/prove_state/{Lent, State, Var}
+use @/prove_sum/Sum
+use @/prove_value/{Place, Val, field_in}
+use @/prove_walk/Walk
+use @/tree/Expr
+use @/types/Ty
+
+/// Something changed: what calls gave may not be what they would give.
+pub fn Walk.changed(self, s: State) {
+    self.epochs += 1
+    s.epoch = self.epochs
+    s.calls.clear()
+}
+
+/// The code changes something in `place`: if that is in the method's own object, its
+/// invariants may be broken until it returns.
+pub fn Walk.breaks(self, s: State, place: Expr) {
+    match place.runs() {
+        .Field { base, name } if base.is_self() => self.breaks_own(s, base, name),
+        .Field { base, .. } | .Index { base, .. } => self.breaks(s, base),
+        _ => {}
+    }
+}
+
+/// The method being followed changes the field `field` of its own object, which is `base`.
+pub fn Walk.breaks_own(self, s: State, base: Expr, field: Str) {
+    let .Named { name, .. } = self.ty(base) else { return nil }
+    let Some(object) = s.vars.get("self") else { return nil }
+    if !self.program.is_ruled(name, field) {
+        return nil
+    }
+    // Nothing says where a `drop` runs.
+    let any_time = self.any_time()
+    if any_time.all || any_time.uses.contains(name) {
+        self.found.note_broken(self.program.rules_of(name, Some(field)))
+    }
+    self.found.breaks = true
+    if !s.breaks(object.val) {
+        s.broken.push((name, object.val))
+    }
+}
+
+/// Forget what `changes` can change.
+pub fn Walk.forget(self, s: State, changes: Changes) {
+    if changes.none() {
+        return nil
+    }
+    self.changed(s)
+    s.ruled.clear()
+    if changes.all {
+        s.fields.clear()
+        s.globals.clear()
+    } else {
+        s.fields.retain(fn(key, field) { !changes.fields.contains((field.0, key.1)) })
+        s.globals.retain(fn(name, _) { !changes.globals.contains(name) })
+    }
+    self.touch(s, changes, .Param)
+}
+
+/// Forget what `changes` can change of what was lent: `by` the caller, or only by what is
+/// here.
+pub fn Walk.touch(self, s: State, changes: Changes, by: Lent) {
+    if !changes.all {
+        return self.touch_lists(s, changes.lists, by)
+    }
+    let any = Lists.new()
+    any.note_all()
+    self.touch_lists(s, any, by)
+}
+
+/// Forget what is lent of the types that `lists` has.
+pub fn Walk.touch_lists(self, s: State, lists: Lists, by: Lent) {
+    if lists.none() {
+        return nil
+    }
+    var names: List<Str> = []
+    for (name, var_of) in s.vars.all() {
+        if ((var_of.lent is .Here) || (var_of.lent is .Param) && (by is .Param)) && lends(var_of.ty) {
+            names.push(name)
+        }
+    }
+    for name in names.sort() {
+        let Some(was) = s.vars.get(name) else { continue }
+        let val = match lists.touch(was.ty) {
+            .No => continue,
+            .Items if is_counted(was.ty) => {
+                let length = self.len(was.val)
+                self.new_list(was.ty, Some(length))
+            }
+            _ => self.any(was.ty),
+        }
+        s.vars.set(name, Var { val, ..was })
+    }
+}
+
+/// Whether what `lent` was lent can change at any time.
+pub fn Walk.may_shrink(self, lent: Var) -> Bool {
+    let any_time = self.any_time()
+    !(lent.lent is .No) && lends(lent.ty) && (any_time.all || !(any_time.lists.touch(lent.ty) is .No))
+}
+
+/// Whether working out `expr` changes nothing that it was not given.
+pub fn Walk.is_quiet(self, expr: Expr) -> Bool {
+    if (expr.runs() is .Var(_) | .Argument(_) | .Int(_) | .Str(_) | .Bool(_)) {
+        return true
+    }
+    let place = self.program.places.of(expr)
+    if let Some(known) = self.quiet.get(place) {
+        return known
+    }
+    let does = Doing.new()
+    self.program.scan_expr(expr, self.in_prelude, does)
+    let changes = self.program.of_code(does)
+    let is_quiet = changes.none() && !changes.ends && does.lists.none()
+    self.quiet.insert(place, is_quiet)
+    is_quiet
+}
+
+/// Keep `val`, a `ty` that an expression needs once it has worked out `next`, as something
+/// lent: these may change it. If so, this gives the name to `let_go` of it by.
+pub fn Walk.hold(self, s: State, val: Val, ty: Ty, next: List<Expr>) -> Option<Str> {
+    if !lends(ty) || next.iter().all(fn(expr) { self.is_quiet(expr) }) {
+        return None
+    }
+    self.kept += 1
+    // No variable's name.
+    let name = "({self.kept})"
+    s.vars.set(name, Var { val, ty, lent: .Here })
+    Some(name)
+}
+
+/// What was kept as `name`, as far as that is still known.
+pub fn Walk.let_go(self, s: State, name: Str) -> Val {
+    let Some(kept) = s.vars.get(name) else { return self.thing(.Nil) }
+    s.vars.remove(name)
+    if self.may_shrink(kept) { self.any(kept.ty) } else { kept.val }
+}
+
+/// Work out `args`, which something then takes.
+pub fn Walk.exprs(self, s: State, args: List<Expr>) -> Option<List<Val>> {
+    var vals: List<Val> = []
+    var held: List<(Int, Str)> = []
+    for (i, arg) in args.iter().enumerate() {
+        let val = self.expr(s, arg)?
+        if let Some(name) = self.hold(s, val, self.ty(arg), args[i + 1..args.len()]) {
+            held.push((i, name))
+        }
+        vals.push(val)
+    }
+    for (i, name) in held {
+        vals[i] = self.let_go(s, name)
+    }
+    Some(vals)
+}
+
+// Places.
+
+/// What `expr` is, and where, for code that changes the list there.
+pub fn Walk.place(self, s: State, expr: Expr) -> Option<(Val, Place)> {
+    match expr.runs() {
+        .Var(name) | .Argument(name) => Some((self.expr(s, expr)?, .Var { name: name.means, is_fresh: self.program.is_fresh(expr) })),
+        .Field { base, name } => self.field_place(s, base, name, self.ty(expr)),
+        .Index { base, index } => {
+            let (xs, of) = self.place(s, base)?
+            Some((self.item(s, expr, base, xs, index)?, .Item { of, items: xs }))
+        }
+        _ => Some((self.expr(s, expr)?, .Nowhere)),
+    }
+}
+
+/// The same of the field `name`, a `ty`, of what `base` is.
+fn Walk.field_place(self, s: State, base: Expr, name: Str, ty: Ty) -> Option<(Val, Place)> {
+    if let .Named { name: of, .. } = self.ty(base) and self.program.is_class(of) {
+        let object = self.expr(s, base)?
+        return Some((self.field(s, object, name, ty)?, .Field { object, name }))
+    }
+    let (whole, of) = self.place(s, base)?
+    Some((self.field(s, whole, name, ty)?, .Part { of, whole }))
+}
+
+/// Whether `val`, which was in `place`, still is.
+pub fn Walk.is_still(self, s: State, place: Place, val: Val) -> Bool {
+    match place {
+        .Var { name, .. } => match s.vars.get(name) {
+            Some(var_of) => var_of.val == val && !self.shared.contains(name),
+            None => s.globals.get(name) == Some(val),
+        },
+        .Field { object: .Thing { n, .. }, name } => match s.fields.get((n, name)) { Some((_, now)) => now == val, None => false },
+        .Field { .. } => false,
+        .Part { of, whole } | .Item { of, items: whole } => self.is_still(s, of, whole),
+        .Nowhere => true,
+    }
+}
+
+/// Put `val` in `place`.
+pub fn Walk.put(self, s: State, place: Place, val: Val) {
+    match place {
+        .Var { name, .. } => match s.vars.get(name) {
+            Some(was) => s.vars.set(name, Var { val, ..was }),
+            None => self.set_global(s, name, val),
+        },
+        .Field { object, name } => self.set_field(s, object, name, val),
+        // The fields of a record never change.
+        .Part { of, whole } => self.put(s, of, self.any(whole.type_of())),
+        .Item { of, items: xs } => {
+            let length = self.len(xs)
+            self.put(s, of, self.new_list(xs.type_of(), Some(length)))
+        }
+        .Nowhere => {}
+    }
+}
+
+/// Put `val` in `place`, where `was` was when the place was worked out: code that ran since may
+/// have changed what that is a part of.
+pub fn Walk.put_back(self, s: State, place: Place, was: Val, val: Val) {
+    let root = place.root()
+    if is_counted(was.type_of()) && !(root is .Nowhere) {
+        self.shows_change(s, place, was: was, val: val)
+    }
+    if !(place is .Part { .. } | .Item { .. }) || self.is_still(s, place, was) {
+        return self.put(s, place, val)
+    }
+    let ty = match root {
+        .Var { name, .. } => match s.vars.get(name) {
+            Some(var_of) => Some(var_of.ty),
+            None => match self.program.known.globals.get(name) { Some(global) => Some(global.scheme.ty), None => None },
+        },
+        .Field { object, name } => self.program.known.type_of_field(object.type_of(), name),
+        _ => return nil,
+    }
+    match ty {
+        Some(known) => self.put(s, root, self.any(known)),
+        None => self.forget(s, self.program.anything),
+    }
+}
+
+/// Whoever was lent the list `was`, in `place`, sees it change into `val`.
+fn Walk.shows_change(self, s: State, place: Place, was: Val, val: Val) {
+    let ty = was.type_of()
+    let lists = Lists.new()
+    lists.note(ty, is_sized: !is_list(ty) || self.len(was) != self.len(val))
+    let is_lent = match place.root() {
+        .Var { name, .. } => match s.vars.get(name) { Some(var_of) => !(var_of.lent is .No), None => false },
+        _ => false,
+    }
+    if is_lent {
+        // Lent Bytes: some place has them.
+        s.fields.retain(fn(_, field) { lists.touch(field.1.type_of()) is .No })
+        s.globals.retain(fn(_, global) { lists.touch(global.type_of()) is .No })
+    }
+    self.touch_lists(s, lists, by: if (place is .Var { is_fresh: true, .. }) { .Here } else { .Param })
+}
+
+/// The list (or Map) that was `was` in `place` changed into `val`. If the code that ran since
+/// put another there, that is as it was.
+pub fn Walk.changed_into(self, s: State, place: Place, was: Val, val: Val, ty: Ty) {
+    let now = if self.is_still(s, place, was) { val } else { self.any(ty) }
+    self.put_back(s, place, was: was, val: now)
+}
+
+/// What a change of a list makes of it: its length, if that is known, and what the call gives.
+pub record Changed { length: Option<Sum>, gives: Val }
+
+/// Change the list that `expr` is, once `args` are worked out, into what `change` gives for it
+/// and them.
+pub fn Walk.change(self, s: State, expr: Expr, args: List<Expr>, change: sync fn(Val, List<Val>) -> Option<Changed>) -> Option<Val> {
+    let (was, place) = self.place(s, expr)?
+    let vals = self.exprs(s, args)?
+    // They may have changed it.
+    let ty = self.ty(expr)
+    let xs = if self.is_still(s, place, was) { was } else { self.any(ty) }
+    let Changed { length, gives } = change(xs, vals)?
+    self.changed_into(s, place, was: was, val: self.new_list(ty, length), ty)
+    self.breaks(s, expr)
+    Some(gives)
+}
+
+// Fields.
+
+/// The field `name` of `base`, which is a `ty`.
+pub fn Walk.field(self, s: State, base: Val, name: Str, ty: Ty) -> Option<Val> {
+    let (n, of) = match base {
+        .Tuple(_) | .Thing { ty: .Tuple(_), .. } => return Some(match name.parse_int() { Ok(i) => self.tuple_part(base, i, ty), Err(_) => self.any(ty) }),
+        .Record { fields, .. } => return Some(match field_in(fields, name) { Some(val) => val, None => self.any(ty) }),
+        .Thing { n, ty: of } => (n, of),
+        _ => return Some(self.any(ty)),
+    }
+    let .Named { name: class_name, .. } = of else { return Some(self.any(ty)) }
+    let Some(info) = self.program.info(class_name) else { return Some(self.any(ty)) }
+    let held = self.program.known.type_of_field(of, name).unwrap_or(ty)
+    if info.is_class {
+        self.learn_invariants(s, base)?
+    }
+    let val = if info.vars.contains(name) { self.var_field(s, n, class_name, name, held) } else { self.part(n, .Field(name), held) }
+    self.learn_rules(s, val, held)?
+    Some(val)
+}
+
+/// The `var` field `name` of the object `n`, as it is now.
+fn Walk.var_field(self, s: State, n: Int, class_name: Str, name: Str, ty: Ty) -> Val {
+    if let Some(known) = s.fields.get((n, name)) {
+        return known.1
+    }
+    let val = self.any(ty)
+    if !self.any_time().sets(of: class_name, field: name) {
+        s.fields.set((n, name), (class_name, val))
+    }
+    val
+}
+
+pub fn Walk.set_field(self, s: State, object: Val, name: Str, val: Val) {
+    self.changed(s)
+    s.ruled.clear()
+    let .Thing { n, ty: .Named { name: class_name, .. } } = object else { return s.fields.clear() }
+    // Another name may be for the same object.
+    s.fields.retain(fn(key, field) { key.1 != name || field.0 != class_name })
+    if !self.any_time().sets(of: class_name, field: name) {
+        s.fields.set((n, name), (class_name, val))
+    }
+}
+
+/// Whether the global `name` stays as it is but for what the code being followed does.
+pub fn Walk.is_quiet_global(self, name: Str) -> Bool {
+    let any_time = self.any_time()
+    !any_time.all && !any_time.globals.contains(name)
+}
+
+fn Walk.set_global(self, s: State, name: Str, val: Val) {
+    self.changed(s)
+    if self.is_quiet_global(name) {
+        s.globals.set(name, val)
+    }
+}

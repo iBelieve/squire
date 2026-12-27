@@ -1,7 +1,7 @@
 //! Starting, running and supervising instances: what init's kernel
 //! interface and the launcher capability have in common.
 //!
-//! Every instance alive is in one [`Registry`], whoever started it, so
+//! Every instance alive is in one registry, whoever started it, so
 //! that names stay unique and the number of instances bounded, and so that
 //! the launcher can list them all.
 

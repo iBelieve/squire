@@ -1,0 +1,47 @@
+// Tests of split.sq.
+use @/package/code_only
+use @/walk/any_node
+
+test "a var is held in locals if code only reads and sets items at known numbers" {
+    assert_eq(in_locals("var w = [u32(1), u32(2)]\nw[1] = w[0]\nw[int(2) - 1] += u32(3)")?, [Some(2)])
+    assert_eq(in_locals("var w = [0].repeat(8)\nw[2 * 3 + 1]")?, [Some(8)])
+    assert_eq(in_locals("var a = [1]\nvar b = [true].repeat(256)\na[0] = 2\nb[255]")?, [Some(1), Some(256)])
+    // Nothing names it.
+    assert_eq(in_locals("var w = [1]")?, [Some(1)])
+}
+
+test "any other use needs the list" {
+    let refused = [
+        // Another size or index than a known one in the list.
+        "var w = [0].repeat(p)\nw[0]", "var w = [0].repeat(257)\nw[0]", "var w = [0].repeat(0)", "var w = [0, 1].repeat(2)\nw[0]", "var w: List<Int> = []",
+        "var w = [1]\nw[p]", "var w = [1]\nw[1]", "var w = [1]\nw[0 - 1]", "var w = [1]\nw[1 / 2]", "var w = [1]\nw[size(0)]", "var w = [1]\nw[0x9000_0000 * 0]",
+        // The list itself.
+        "var w = [1]\nw.len()", "var w = [1]\nw = [2]", "var w = [1]\nw[0] = w", "var w = xs", "var w = list(xs)\nw[0]",
+        // The place of an item.
+        "var w = [1]\nreplace(w[0], 2)", "var w = [1]\ntake(w[0])",
+        // In a function, or another variable with its name.
+        "var w = [1]\nfn g() {{ w[0] }}", "var w = [1]\nfn g() {{ w[0] = 2 }}",
+    ]
+    for source in refused {
+        assert_eq((source, in_locals(source)?), (source, [None]))
+    }
+    assert_eq(in_locals("if p > 1 {{ var w = [1]\nw[0] }} else {{ var w = [2]\nw[0] }}")?, [None, None])
+    assert_eq(in_locals("if p > 1 {{ var w = [1]\nw[0] }} else {{ var w = 2\nw }}")?, [None, None])
+    // A name that never changes needs no copy.
+    assert_eq(in_locals("let w = [1]\nw[0]")?, [None])
+}
+
+/// For each `let` and `var` in the code `source` of a function, how many locals its list is in.
+fn in_locals(source: Str) -> Result<List<Option<Int>>, Str> {
+    let code = code_only("fn f(p: Int) {{ {source} }}", line: 1).map_err(fn(e) { e.message })?
+    let .Fn(def) = code[0].kind else { return Err("no function") }
+    def.mark_split()
+    var found: List<Option<Int>> = []
+    let _ = any_node(def.body, into_functions: false, fn(node) {
+        if let .Stmt(Stmt { kind: .Let { value, .. }, .. }) = node {
+            found.push(value.note.in_locals)
+        }
+        false
+    })
+    Ok(list(found))
+}

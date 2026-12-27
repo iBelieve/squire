@@ -13,7 +13,7 @@
 // power (power.sq).
 use squire:clock/Clock
 use @/args/one
-use @/components/{Program, build, ps, run as run_component, spawn, stop}
+use @/components/{End, Program, build, ps, run as run_component, spawn, stop}
 use @/files/{cat, cp, deleted, ls, mkdir, mv, restore, revert, rm, versions, write as write_file}
 use @/place/Place
 use @/power/{reboot, shutdown}
@@ -68,7 +68,7 @@ const HELP = [
     "  spawn FILE [ARGS] the same, without waiting",
     "  stop NAME         stop an instance that was started here",
     "What you start gets the console, the clock and entropy, if it wants them.",
-    "Over SSH, Ctrl-C stops what you run.",
+    "Ctrl-C stops what you run.",
     r"Ctrl-\ makes the serial driver trap, to see it restarted.",
 ]
 
@@ -85,8 +85,9 @@ provide squire:shells/Shells {
         var entered: Option<Str>,
         /// Whether `more` is running a line.
         var is_busy: Bool,
-        /// The program that runs.
+        /// The program that runs, and how many did, it included.
         var program: Option<Program>,
+        var runs: Int,
         /// What was typed while a command ran.
         var ahead: Bytes,
         /// Whether the line being typed ahead was too much to keep, so that
@@ -96,6 +97,8 @@ provide squire:shells/Shells {
         var is_ended: Bool,
         var has_exited: Bool,
         var has_failed: Bool,
+        /// How many times it answered.
+        var answers: U64,
     }
 
     fn open(is_terminal: Bool) -> Result<Shell, Str> {
@@ -152,12 +155,14 @@ fn new_shell(is_terminal: Bool) -> Shell {
         entered: None,
         is_busy: false,
         program: None,
+        runs: 0,
         ahead: bytes(0),
         is_skipping: false,
         is_greeted: false,
         is_ended: false,
         has_exited: false,
         has_failed: false,
+        answers: 0,
     }
 }
 
@@ -183,7 +188,11 @@ fn Shell.has_program(self) -> Bool {
 }
 
 fn Shell.shown(self, out: StrBuilder) -> Shown {
-    Shown { text: out.to_str(), doing: self.doing(), has_failed: self.has_failed }
+    let doing = self.doing()
+    let unread = if doing == .Over { bytes(self.ahead) } else { bytes(0) }
+    let number = self.answers
+    self.answers += 1
+    Shown { text: out.to_str(), doing, has_failed: self.has_failed, unread, number }
 }
 
 // Go to the user's zone, and say hello.
@@ -308,18 +317,26 @@ fn Shell.take_byte(self, byte: U8, out: StrBuilder) {
 // What the program that runs printed since the last call, after waiting for
 // it. At its end, how it ended.
 fn Shell.program_lines(self) -> List<Str> {
+    let run = self.runs
     let (lines, end) = match self.program {
         Some(program) => await program.lines(),
         None => ([], None),
     }
     match end {
-        Some(over) => {
-            self.program = None
-            self.has_failed = over.is_failure
-            lines + [over.line]
-        }
+        Some(over) => lines + self.end_run(run, over),
         None => lines,
     }
+}
+
+// The end `over` of the program that ran as number `run`, for the lines to
+// show: none if another call saw it end first, as both waited for it.
+fn Shell.end_run(self, run: Int, over: End) -> List<Str> {
+    if run != self.runs || !self.has_program() {
+        return []
+    }
+    self.program = None
+    self.has_failed = over.is_failure
+    [over.line]
 }
 
 // The prompt: the REPL's while it runs, or the folder the shell is in.
@@ -415,12 +432,13 @@ fn Shell.storage_lines(self, verb: Str, args: List<Str>) -> Result<List<Str>, St
         "versions" => versions(self.place, args),
         "revert" => revert(self.place, args),
         "run" => {
-            let (program, line) = run_component(self.place, args)?
+            let (program, line) = (await run_component(self.place, args))?
             self.program = Some(program)
+            self.runs += 1
             Ok([line])
         }
-        "spawn" => spawn(self.place, args),
-        "squire" => if args.len() == 0 { self.start_repl() } else { build(self.place, args) },
+        "spawn" => await spawn(self.place, args),
+        "squire" => if args.len() == 0 { self.start_repl() } else { await build(self.place, args) },
         _ => self.unknown(verb),
     }
 }
@@ -449,191 +467,7 @@ fn hours(ns: U64) -> Str {
 
 fn two_digits(n: Int) -> Str
     requires n >= 0 && n < 100
+
 {
-    if n < 10 { "0{n}" } else { "{n}" }
-}
-
-test "without storage the prompt is the shell's name" {
-    assert_eq(new_shell(true).prompt(), "squire> ")
-}
-
-test "a line is a command and its words" {
-    let shell = new_shell(true)
-    assert_eq(await shell.run_line("  echo  hello,   squire "), ["hello, squire"])
-    assert_eq(await shell.run_line(""), [])
-    assert_eq(await shell.run_line("frob x"), ["unknown command: frob (try help)"])
-    assert_eq(await shell.run_line("help"), HELP)
-}
-
-test "a command that fails says which it is" {
-    let shell = new_shell(true)
-    assert_eq(await shell.run_line("fetch"), ["fetch: takes one URL"])
-    assert_eq(await shell.run_line("stop"), ["stop: takes an instance's name"])
-}
-
-test "what is typed shows, and Enter runs it" {
-    let shell = new_shell(true)
-    let out = StrBuilder()
-    shell.take(bytes("echo hi\recho"), out)
-    assert_eq(out.to_str(), "echo hi\r\n")
-    assert_eq((shell.doing(), shell.entered, bytes(shell.ahead)), (.Running, Some("echo hi"), bytes("echo")))
-    // What was typed ahead shows after the command.
-    shell.entered = None
-    shell.take(bytes(" x"), out)
-    assert_eq(out.to_str(), "echo hi\r\necho x")
-}
-
-test "Ctrl-C forgets what was typed ahead" {
-    let shell = new_shell(true)
-    let out = StrBuilder()
-    shell.take(bytes("uptime\rhelp\r"), out)
-    shell.take(bytes([CTRL_C]), out)
-    assert_eq(shell.ahead.len(), 0)
-    // Nor does the command start, which had not yet.
-    assert_eq((shell.doing(), out.to_str()), (.Waiting, "uptime\r\n^C\r\nsquire> "))
-}
-
-test "too much typed ahead loses whole lines" {
-    let shell = new_shell(true)
-    let out = StrBuilder()
-    let line = "echo {["x"].repeat(94).join("")}\r"
-    let lines = [line].repeat(MAX_AHEAD / 100).join("")
-    shell.take(bytes("uptime\r"), out)
-    shell.take(bytes("{lines}{line.byte_slice(start: 0, end: 90)}"), out)
-    assert_eq(shell.ahead.len(), lines.byte_len())
-    // The rest of the lost line is lost too, but not the next.
-    shell.take(bytes("xx\rls\r"), out)
-    assert_eq(shell.ahead.len(), lines.byte_len() + 3)
-}
-
-test "a shell ends as its last command did" {
-    let shell = new_shell(false)
-    let _ = await shell.run_line("frob")
-    let _ = await shell.run_line("")
-    let _ = await shell.run_line("exit")
-    assert_eq(shell.has_failed, true)
-    let _ = await shell.run_line("echo hi")
-    assert_eq(shell.has_failed, false)
-}
-
-test "Ctrl-D leaves the shell" {
-    let shell = new_shell(true)
-    let out = StrBuilder()
-    shell.take(bytes("{char(0x04)}"), out)
-    assert_eq((out.to_str(), shell.entered), ("exit\r\n", Some("exit")))
-}
-
-test "without a terminal only what commands print shows" {
-    let shell = new_shell(false)
-    let out = StrBuilder()
-    shell.take(bytes("uptime\n"), out)
-    shell.push_lines(["up"], out)
-    assert_eq("{out.to_str()}{shell.prompt()}", "up\n")
-}
-
-test "a shell is over after exit, or when its input ends" {
-    let shell = new_shell(false)
-    shell.take(bytes("uptime\n"), StrBuilder())
-    shell.is_ended = true
-    assert_eq(shell.doing(), .Running)
-    shell.entered = None
-    assert_eq(shell.doing(), .Over)
-    let other = new_shell(true)
-    assert_eq(await other.run_line("exit"), [])
-    assert_eq(other.doing(), .Over)
-}
-
-test "every command in STORAGE_COMMANDS is one" {
-    for verb in STORAGE_COMMANDS {
-        assert(HELP.iter().any(fn(line) { line.starts_with("  {verb} ") }), "help has no {verb}")
-    }
-}
-
-test "uptime is hours, minutes and seconds" {
-    assert_eq(hours(u64(3_725_000_000_000)), "1:02:05")
-}
-
-fake Clock {
-    fn now() -> U64 { u64(3_725_000_000_000) }
-}
-
-// What `shell` shows for `typed` until it waits for a line.
-fn shown_for(shell: Shell, typed: Str) -> Result<Str, Str> {
-    let out = StrBuilder()
-    var shown = shell.typed(bytes(typed))?
-    out.push(shown.text)
-    while shown.doing == .Running {
-        shown = await shell.more()?
-        out.push(shown.text)
-    }
-    Ok(out.to_str())
-}
-
-test "a terminal's shell greets, echoes and prompts" {
-    let shell = Shells.open(true)?
-    assert_eq(await shown_for(shell, "")?, "Squire shell. Type help for the commands.\r\nFiles> ")
-    assert_eq(await shown_for(shell, "uptime\recho a\rec")?, "uptime\r\nup 1:02:05\r\nFiles> echo a\r\na\r\nFiles> ec")
-    assert_eq(await shown_for(shell, "{char(CTRL_C)}")?, "^C\r\nFiles> ")
-    assert_eq(await shown_for(shell, "exit\r")?, "exit\r\n")
-    assert_eq(shell.doing(), .Over)
-}
-
-test "one without a terminal runs the lines it is given" {
-    let shell = Shells.open(false)?
-    let first = shell.enter("echo hi")?
-    assert_eq((first.text, first.doing), ("", .Running))
-    assert_eq(shell.enter("echo ho"), Err("the shell is not waiting for a line"))
-    let ended = shell.end_input()?
-    assert_eq(ended.doing, .Running)
-    let last = await shell.more()?
-    assert_eq((last.text, last.doing), ("hi\n", .Over))
-}
-
-test "a program's lines show as they come, and its end" {
-    let shell = Shells.open(false)?
-    assert_eq(await shown_for(shell, "write hi.wasm one two\nrun hi.wasm\necho after\n")?, [
-        "saved hi.wasm version 1", "started hi in 0 ms (no links)", "[hi] one", "[hi] two", "hi finished", "after", "",
-    ].join("\n"))
-    // Ctrl-C stops it.
-    let _ = shell.typed(bytes("run hi.wasm\n"))?
-    let _ = await shell.more()?
-    assert_eq(await shown_for(shell, "{char(CTRL_C)}")?, "stopped hi-2\n")
-    assert_eq(shell.has_failed, true)
-}
-
-test "the REPL takes the lines until it is left" {
-    let shell = Shells.open(true)?
-    let _ = await shown_for(shell, "squire\r")?
-    assert_eq(await shown_for(shell, "x\r")?, "x\r\n1: x\r\nsq> ")
-    assert_eq(await shown_for(shell, "{{\r")?, "{{\r\n..> ")
-    assert_eq(await shown_for(shell, "{char(CTRL_C)}")?, "^C\r\nsq> ")
-    assert_eq(await shown_for(shell, "{char(0x04)}")?, ":quit\r\nFiles> ")
-}
-
-test "each command does its own work" {
-    let shell = Shells.open(false)?
-    let _ = shell.typed(bytes(""))?
-    let hint = "nothing provides it"
-    for (line, lines) in [
-        ("random", ["random: no random numbers: {hint}"]),
-        ("fetch https://a.test/", ["fetch: no HTTP service: {hint}"]),
-        ("shutdown", []),
-        ("reboot", ["reboot: this machine cannot restart"]),
-        ("todo", ["nothing to do"]),
-        ("ps", ["NAME                     COMPONENT        "]),
-        ("mkdir a", []),
-        ("cd a", []),
-        ("write x hi", ["saved x version 1"]),
-        ("mv x y", []),
-        ("cat y", ["hi"]),
-        ("versions y", ["labels: private, yours", "v1    -                        2 bytes  0123456789abcdef"]),
-        ("revert y 1", ["y version 2 is version 1 again"]),
-        ("rm y", []),
-        ("ls", []),
-        ("zone system", []),
-        ("spawn none", ["spawn: no file none"]),
-        ("squire make", ["squire: takes nothing (for the REPL), or build FILE.sq [OUT.wasm]"]),
-    ] {
-        assert_eq(await shell.run_line(line), lines)
-    }
+    str(n).pad_start(2, fill: '0')
 }

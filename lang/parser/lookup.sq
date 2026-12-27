@@ -78,8 +78,9 @@ fn Checker.not_moved(self, name: Str, depth: Int, local: Local) -> Result<Nil, S
 /// The function being checked uses `name`, a variable from around it.
 fn Checker.captures(self, name: Str, depth: Int, local: Local) -> Result<Nil, Str> {
     if self.is_affine(local.ty) {
-        return Err("a function cannot capture the resource {name}: pass it in as a parameter")
+        return self.borrows(name, depth, local)
     }
+    self.may_borrow(name, local)
     let ty = self.resolve(local.ty)
     if (ty is .Iter { .. }) {
         return Err("a function cannot capture the Iter {name}: use it where it is made")
@@ -132,6 +133,11 @@ fn Checker.not_a_value(self, name: Str) -> Str {
     "{name} is not defined{self.as_a_case(name)}"
 }
 
+/// Why the program has no function `name`, if one of its fakes does.
+pub fn Checker.left_to_tests(self, name: Str) -> Option<Str> {
+    if self.left_out.contains(name) { Some("{name} is a fake's, so only tests can call it: a function that does goes in the file with the tests, like main_test.sq for main.sq") } else { None }
+}
+
 /// The static functions of the type `name`: `new` for `Counter.new`.
 fn Checker.statics_of(self, name: Str) -> List<Str> {
     let all = self.known.globals.iter().filter(fn(g) { g.1.is_static && g.0.starts_with("{name}.") })
@@ -152,14 +158,17 @@ pub fn Checker.use_global(self, name: Str) {
 /// Fail if the method `f` is another file's own.
 pub fn Checker.visible(self, f: Str) -> Result<Nil, Str> {
     match self.private.get(f) {
-        Some((from, to)) if self.at.line < from || self.at.line >= to => Err("{f} is private to the file it is in: mark it pub there to call it here"),
+        Some(files) if !files.iter().any(fn(lines) { self.at.line >= lines.0 && self.at.line < lines.1 }) => Err("{f} is private to the file it is in: mark it pub there to call it here"),
         _ => Ok(nil),
     }
 }
 
 /// Fail if the function `name` calls an interface that may be missing here: it is one
-/// of its functions, or it `requires` it.
+/// of its functions, or it `requires` it. Note if it is one of the prelude's that stop work.
 pub fn Checker.can_be_called(self, name: Str) -> Result<Nil, Str> {
+    if !self.in_prelude && name == "first_of" {
+        self.note_stops(name)
+    }
     let optional = self.optional.get(name)
     if let Some((of, false)) = optional {
         if self.available.known.contains((of, false)) {
@@ -196,10 +205,8 @@ pub fn Checker.instantiate(self, scheme: Scheme, name: Str) -> Ty {
     let Some(known) = self.unknowns.effects.function(name) else { return self.unknowns.with_fresh_effects(ty, scheme, name, self.at) }
     // What its code has worked out of its type so far: a result not known yet must not
     // turn out to hold a function, whose effect this call could not copy.
-    if let .Fn { ret, .. } = self.unknowns.resolve_deep(scheme.ty) {
-        if ret.has_vars() {
-            self.unknown_results.push(UnknownResult { ty: ret, function: name, at: self.at })
-        }
+    if let .Fn { ret, .. } = self.unknowns.resolve_deep(scheme.ty) and ret.has_vars() {
+        self.unknown_results.push(UnknownResult { ty: ret, function: name, at: self.at })
     }
     self.unknowns.copied(ty, known, name, self.at)
 }

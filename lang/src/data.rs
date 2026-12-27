@@ -22,12 +22,14 @@
 //!   `-1.5`, `true`, `'a'`, `"text"`, `[1, 2]`, an enum's case, with what
 //!   it holds (`.Fast`, `.Device("uart")`, `.Size { width: 3 }`), or a
 //!   record, in braces and without its type's name: `size: { width: 3 }`.
-//!   An `Option`'s value is written without `Some`.
+//!   An `Option`'s value is written without `Some`, and a `Located<Int>`,
+//!   which tells a program the value's line too, as an `Int`.
 //! - `field value`, an item: a field that is a `List` has a line for each
 //!   of its items, in order. If they are records, the value goes into the
 //!   field called `name`, which the record has to have, and braces hold the
 //!   others: `provide Files` is `provide { name: "Files" }`. A name after a
-//!   field needs no quotes.
+//!   field needs no quotes. `field: []` says that it has no items, as for a
+//!   list that has no default, or another one.
 //!
 //! A line ends the field, or a comma does: `{ restricted: true, per_app:
 //! true }`. A string holds no code, so `{` in one is written `{{`, as in
@@ -58,13 +60,21 @@ use std::rc::Rc;
 /// A data file's extension.
 pub const EXTENSION: &str = "sqd";
 
+/// The prelude's record of a value and its line.
+const LOCATED: &str = "Located";
+
 /// How deep a file's lists and braces may nest.
 const MAX_NESTING: usize = 64;
 
-/// The files the system knows, by name, and each one's schema.
+/// The files the system knows, by name, and each one's schema: in the package
+/// that reads it, if that is Squire.
 const KNOWN: [(&str, &str, &str); 3] = [
-    ("service.sqd", "Service", include_str!("../schemas/service.sq")),
-    ("init.sqd", "Init", include_str!("../schemas/init.sq")),
+    (
+        "service.sqd",
+        "Service",
+        include_str!("../../tools/wiring/service.sq"),
+    ),
+    ("init.sqd", "Init", include_str!("../../tools/wiring/init.sq")),
     ("package.sqd", "Package", include_str!("../schemas/package.sq")),
 ];
 
@@ -135,7 +145,7 @@ impl Schema {
     /// system knows them.
     pub fn of_file(name: &str) -> Option<Schema> {
         let (_, root, source) = KNOWN.iter().find(|(file, ..)| *file == name)?;
-        let block = crate::parser::parse(source).expect("the system's schemas parse");
+        let block = crate::parser::parse(&alone(source)).expect("the system's schemas parse");
         Some(Schema::new("", root, &block).expect("each has its record"))
     }
 
@@ -171,6 +181,12 @@ impl Schema {
     }
 }
 
+/// The schema `source`, a module of a package, as a file of its own, which has
+/// nobody to share its records with.
+fn alone(source: &str) -> String {
+    source.replace("pub record", "record")
+}
+
 /// The schema `text` names in its first line, if it does: a package, and
 /// the record's path in it (`acme:backup` and `Settings`), and where.
 pub fn schema_line(text: &str) -> Result<Option<(String, String, Pos)>, Diagnostic> {
@@ -194,7 +210,7 @@ pub fn schema_line(text: &str) -> Result<Option<(String, String, Pos)>, Diagnost
         }
         _ => Err(Diagnostic::coded(
             Kind::Syntax,
-            &DATA_FILE,
+            DATA_FILE,
             pos,
             "a schema line names a record of a package, like `schema acme:backup/Settings`".into(),
         )),
@@ -303,7 +319,7 @@ fn parse(text: &str) -> Result<Vec<Entry>, Diagnostic> {
 }
 
 fn syntax(pos: Pos, message: String) -> Diagnostic {
-    Diagnostic::coded(Kind::Syntax, &DATA_FILE, pos, message)
+    Diagnostic::coded(Kind::Syntax, DATA_FILE, pos, message)
 }
 
 struct Parser<'a> {
@@ -485,7 +501,7 @@ struct Reader<'a> {
 impl Reader<'_> {
     fn error<T>(&mut self, pos: Pos, message: String) -> Option<T> {
         self.errors
-            .push(Diagnostic::coded(Kind::Type, &DATA_FILE, pos, message));
+            .push(Diagnostic::coded(Kind::Type, DATA_FILE, pos, message));
         None
     }
 
@@ -538,7 +554,7 @@ impl Reader<'_> {
             };
             set[i] = true;
             // A name here needs no quotes.
-            values[i] = match (&value.node, &fields[i].1) {
+            values[i] = match (&value.node, Self::written(&fields[i].1)) {
                 (Raw::Name(text), TypeExpr::Named(ty, _)) if &**ty == "Str" => {
                     Some(At::new(value.pos, Value::Str(text.clone())))
                 }
@@ -573,6 +589,11 @@ impl Reader<'_> {
                 (None, true) => {
                     let value = entry.value.as_ref().expect("a setting has a value");
                     values[i] = self.value(value, ty, field);
+                }
+                // `field: []`: no items.
+                (Some(_), true) if matches!(&entry.value, Some(At { node: Raw::List(none), .. }) if none.is_empty()) =>
+                {
+                    values[i].get_or_insert_with(|| At::new(entry.pos, Value::List(Vec::new())));
                 }
                 (Some(_), true) => {
                     self.error::<()>(
@@ -638,8 +659,18 @@ impl Reader<'_> {
         }
     }
 
+    /// The type a file has a value of for a `ty`: what the prelude's `Located`
+    /// holds, as each value here has its place anyway.
+    fn written(ty: &TypeExpr) -> &TypeExpr {
+        match ty {
+            TypeExpr::Named(name, args) if &**name == LOCATED && args.len() == 1 => Self::written(&args[0]),
+            _ => ty,
+        }
+    }
+
     /// The item an entry adds to a list of `ty`s.
     fn item(&mut self, entry: &Entry, ty: &TypeExpr) -> Option<At<Value>> {
+        let ty = Self::written(ty);
         let field = &entry.field;
         if let Some(name) = self.record_type(ty) {
             let more = entry.more.as_deref().unwrap_or(&[]);
@@ -697,6 +728,7 @@ impl Reader<'_> {
     /// `raw` as a `ty`, for `field`.
     fn value(&mut self, raw: &At<Raw>, ty: &TypeExpr, field: &str) -> Option<At<Value>> {
         let pos = raw.pos;
+        let ty = Self::written(ty);
         if let Some((name, base)) = self.refined(ty) {
             let value = self.value(raw, &base, field)?;
             return self.keeps_rules(name, value);
@@ -792,6 +824,12 @@ impl Reader<'_> {
     /// The default `expr` of a field of type `ty`, as if it were written
     /// at `pos`.
     fn default(&mut self, expr: &Expr, ty: &TypeExpr, pos: Pos) -> Option<At<Value>> {
+        if !std::ptr::eq(Self::written(ty), ty)
+            && let (Expr::Record(_, fields, ..), TypeExpr::Named(_, args)) = (expr, ty)
+            && let Some((_, value)) = fields.iter().find(|(f, _)| &**f == "value")
+        {
+            return self.default(value, &args[0], pos);
+        }
         if let Some((name, base)) = self.refined(ty) {
             let value = self.default(expr, &base, pos)?;
             return self.keeps_rules(name, value);
@@ -811,7 +849,7 @@ impl Reader<'_> {
                 _ => Value::Char(*c),
             },
             Expr::Str(text) => Value::Str(text.clone()),
-            Expr::List(items, _) if let Some(item) = held => {
+            Expr::List(items) if let Some(item) = held => {
                 let items: Vec<_> = items.iter().map(|i| self.default(i, item, pos)).collect();
                 Value::List(items.into_iter().collect::<Option<_>>()?)
             }
@@ -914,7 +952,7 @@ mod load {
                 return Ok(known);
             };
             let name = format!("{package}/{record}");
-            let error = |why: String| Diagnostic::coded(Kind::Type, &DATA_FILE, pos, why);
+            let error = |why: String| Diagnostic::coded(Kind::Type, DATA_FILE, pos, why);
             let path = std::path::absolute(path).map_err(|e| error(e.to_string()))?;
             let folder = path.parent().unwrap_or(&path);
             let packages = folder
@@ -1198,7 +1236,7 @@ mod tests {
     #[test]
     fn the_system_s_files_fit_their_schemas() {
         for (name, _, source) in KNOWN {
-            assert_eq!(crate::diag::check_program(source), [], "{name}");
+            assert_eq!(crate::diag::check_program(alone(source).as_str()), [], "{name}");
         }
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut files = vec![

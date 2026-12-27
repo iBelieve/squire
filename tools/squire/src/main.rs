@@ -4,9 +4,10 @@
 //! squire check [--json] [--wit DIR] FILE...   every error in each file
 //! squire fix [--json] [--wit DIR] FILE...     make the fixes that errors name
 //! squire health [--json] [--wit DIR] FILE...  how close each file is to the limits
-//! squire test [--json] [--wit DIR] [--only TEXT] FILE...   run its tests
-//! squire api [--json] [--wit DIR] FILE...     what each offers other code, as signatures
+//! squire test [--json] [--wit DIR] [--timing] [--only TEXT] FILE...   run its tests
+//! squire api [--json] [--wit DIR] FILE|INTERFACE...   what each offers other code, as signatures
 //! squire prove [--json] [--wit DIR] FILE...   which contracts it proves
+//! squire expand [--json] [--wit DIR] FILE...  what comptime made of it, as code
 //! squire explain CODE                         why an error is one, and the fix
 //! squire explain                              every code
 //! ```
@@ -38,7 +39,7 @@
 //! find as it runs.
 //!
 //! Some errors have a fix, the edits that do what the message asks: an unused
-//! name gets its `_`, an argument its name (see [`lang::fix`]). In `--json`
+//! name gets its `_`, an argument its name (see `lang/parser/fix.sq`). In `--json`
 //! it is the error's `fix`, and `fix` makes them in the files. It
 //! checks again after each round of them, as fixing one error can show
 //! another, prints what it changed, and then the errors left, as `check`
@@ -48,12 +49,12 @@
 //! `health` shows how close each file is to the limits the language
 //! fixes: its longest repeat, and each repeat of 3 code lines or more,
 //! with what differs between the copies; and its highest CRAP score
-//! ([`lang::risk`]), and each function with one of 15 or more, for which it
+//! (`lang/parser/risk.sq`), and each function with one of 15 or more, for which it
 //! runs the file's tests. (With `--json`, every function's.) It exits with
 //! 1 if a file has errors, is over a limit or has a test that fails.
 //!
 //! `api` prints what a file or a package offers other code, with doc
-//! comments and without the functions' code: see [`lang::api`] for what
+//! comments and without the functions' code: see `lang/parser/api.sq` for what
 //! that is. FILE can be a package's folder or, for what one module of it
 //! marks `pub`, that file. A comment after a function says whether it is
 //! pure and whether it suspends, which its code does not. Code with type
@@ -61,28 +62,40 @@
 //! one JSON object on a line. It exits with 1 if a file does not parse, or
 //! a package's modules do not fit together.
 //!
+//! INTERFACE is one whose WIT is in `--wit`, named as a `use` line does:
+//! `squire api squire:net/Egress` prints its types and functions as code that
+//! uses it calls them, and `squire api squire:net` which interfaces that
+//! package has.
+//!
 //! `test` runs the `test "name" { ... }` blocks of each file or package
-//! (with `--only`, those with TEXT in their name): see [`test`]. For it,
+//! (with `--only`, those with TEXT in their name): see [`test`]. With
+//! `--timing`, it checks that the time they take shows no secret: see
+//! [`timing`]. For it,
 //! FILE can also be any folder, for every program in it.
 //!
 //! `prove` lists the contracts of each file or package, and which of them
 //! a release build does not check, as they cannot fail: see [`prove`].
+//!
+//! `expand` prints what comptime made of each file or package: each
+//! `const`'s value, and each copy of a function with comptime parameters, as
+//! code: see [`expand`].
 
-use lang::api::{self, Api};
 use lang::data::{self, Schema};
 use lang::diag::{self, Diagnostic};
-use lang::dupes;
-use lang::fix::Fix;
+use lang::front;
+use lang::front::wire::Risk;
+use lang::front::wire::{Api, Fix, Repeat};
 use lang::package::{MANIFEST, Manifest, Source};
-use lang::risk::{self, Risk};
+mod expand;
 mod prove;
 mod test;
+mod timing;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: squire check [--json] [--wit DIR] FILE...\n       squire fix [--json] [--wit DIR] FILE...\n       squire health [--json] [--wit DIR] FILE...\n       squire test [--json] [--wit DIR] [--only TEXT] FILE...\n       squire api [--json] [--wit DIR] FILE...\n       squire prove [--json] [--wit DIR] FILE...\n       squire explain [CODE]";
+const USAGE: &str = "usage: squire check [--json] [--wit DIR] FILE...\n       squire fix [--json] [--wit DIR] FILE...\n       squire health [--json] [--wit DIR] FILE...\n       squire test [--json] [--wit DIR] [--timing] [--only TEXT] FILE...\n       squire api [--json] [--wit DIR] FILE|INTERFACE...\n       squire prove [--json] [--wit DIR] FILE...\n       squire expand [--json] [--wit DIR] FILE...\n       squire explain [CODE]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -90,9 +103,11 @@ fn main() -> ExitCode {
         Some("check") => files(&args[1..]).map_or_else(|e| e, |o| check(&o)),
         Some("fix") => files(&args[1..]).map_or_else(|e| e, |o| fix(&o)),
         Some("health") => files(&args[1..]).map_or_else(|e| e, |o| health(&o)),
-        Some("test") => test_options(&args[1..]).map_or_else(|e| e, |(o, only)| test::run(o, only)),
+        Some("test") => test_options(&args[1..]).map_or_else(|e| e, |(o, tests)| test::run(o, tests)),
         Some("api") => files(&args[1..]).map_or_else(|e| e, |o| print_api(&o)),
         Some("prove") => files(&args[1..]).map_or_else(|e| e, prove::run),
+        Some(timing::COMMAND) => timing::run_tests(&args[1..]),
+        Some("expand") => files(&args[1..]).map_or_else(|e| e, expand::run),
         Some("explain") => explain(args.get(1).map(String::as_str)),
         _ => {
             eprintln!("{USAGE}");
@@ -101,7 +116,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// What `check`, `fix`, `health`, `test`, `api` and `prove` are asked.
+/// What `check`, `fix`, `health`, `test`, `api`, `prove` and `expand` are asked.
 struct Options {
     json: bool,
     wit: PathBuf,
@@ -109,17 +124,21 @@ struct Options {
 }
 
 /// What `test` is asked: as [`files`], and the text of `--only`.
-fn test_options(args: &[String]) -> Result<(Options, Option<String>), ExitCode> {
+fn test_options(args: &[String]) -> Result<(Options, test::Tests), ExitCode> {
     let mut args = args.to_vec();
-    let mut only = None;
+    let mut tests = test::Tests::default();
+    if let Some(at) = args.iter().position(|a| a == "--timing") {
+        args.remove(at);
+        tests.timing = true;
+    }
     if let Some(at) = args.iter().position(|a| a == "--only") {
         if at + 1 == args.len() {
             eprintln!("--only needs some of a test's name\n{USAGE}");
             return Err(ExitCode::from(2));
         }
-        only = args.drain(at..at + 2).nth(1);
+        tests.only = args.drain(at..at + 2).nth(1);
     }
-    Ok((files(&args)?, only))
+    Ok((files(&args)?, tests))
 }
 
 fn files(args: &[String]) -> Result<Options, ExitCode> {
@@ -301,6 +320,7 @@ fn fix(options: &Options) -> ExitCode {
 
 /// The text of `source`'s files, less its blank lines.
 fn code_lines(source: &Source) -> String {
+    let source = source.for_tests();
     let texts = source.texts().flat_map(str::lines);
     texts
         .filter(|line| !line.trim().is_empty())
@@ -322,7 +342,7 @@ fn fix_files(source: &Source, found: &[Diagnostic]) -> Result<Vec<(String, Diagn
     for (path, found) in by_file {
         let text = std::fs::read_to_string(&path).map_err(|e| format!("reading {path}: {e}"))?;
         let (errors, fixes): (Vec<_>, Vec<_>) = found.into_iter().unzip();
-        let (text, made) = lang::fix::apply(&text, &fixes);
+        let (text, made) = front::apply(&text, &fixes);
         std::fs::write(&path, text).map_err(|e| format!("writing {path}: {e}"))?;
         changed.extend(
             made.into_iter()
@@ -335,12 +355,18 @@ fn fix_files(source: &Source, found: &[Diagnostic]) -> Result<Vec<(String, Diagn
 /// Repeats this long or longer are listed by `health`.
 const SHOWN: u32 = 3;
 
+/// How many code lines a repeat may have (`LIMIT` in lang/parser/dupes.sq is the first
+/// that is too many).
+const MOST: u32 = 4;
+
 /// Functions with this score or a higher one are listed by `health`.
-const SHOWN_RISK: f64 = risk::LIMIT / 2.0;
+const SHOWN_RISK: f64 = RISK_LIMIT / 2.0;
+
+/// The lowest score that is an error (`LIMIT` in lang/parser/risk.sq).
+const RISK_LIMIT: f64 = 30.0;
 
 fn health(options: &Options) -> ExitCode {
     let mut status = ExitCode::SUCCESS;
-    let most = dupes::LIMIT - 1;
     for file in &options.files {
         let (source, checked) = match read(file, &options.wit, false) {
             Ok(read) => read,
@@ -366,9 +392,9 @@ fn health(options: &Options) -> ExitCode {
             }
         };
         // Down to repeats of two lines, for the longest; of SHOWN, to list.
-        let repeats = dupes::repeats(&checked.source, &checked.program, 2);
+        let repeats = checked.checker.repeats(2);
         let longest = repeats.first().map_or(0, |r| r.lines);
-        let over = repeats.iter().filter(|r| r.lines > most).count();
+        let over = repeats.iter().filter(|r| r.lines > MOST).count();
         let risks = match test::risks(&source, &options.wit) {
             Ok(risks) => risks,
             Err(e) => {
@@ -376,7 +402,7 @@ fn health(options: &Options) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        let is_risky = |risks: &Vec<Risk>| risks.iter().any(Risk::is_over);
+        let is_risky = |risks: &Vec<Risk>| risks.iter().any(|risk| risk.is_over);
         if over > 0 || risks.as_ref().map_or(true, is_risky) {
             status = ExitCode::from(1);
         }
@@ -391,10 +417,10 @@ fn health(options: &Options) -> ExitCode {
                 Err(test) => format!("\"failed_test\":{}", diag::json_str(test)),
             };
             println!(
-                "{{\"file\":{},\"errors\":0,\"repeat_limit\":{most},\"longest_repeat\":{longest},\"repeats\":[{}],\"crap_limit\":{},{functions}}}",
+                "{{\"file\":{},\"errors\":0,\"repeat_limit\":{MOST},\"longest_repeat\":{longest},\"repeats\":[{}],\"crap_limit\":{},{functions}}}",
                 diag::json_str(file),
                 list.join(","),
-                risk::LIMIT,
+                RISK_LIMIT,
             );
             continue;
         }
@@ -403,8 +429,8 @@ fn health(options: &Options) -> ExitCode {
             n => format!("{n} repeat(s) over the limit"),
         };
         match longest {
-            0 => println!("{file}: {verdict}, no repeats (a repeat may have at most {most} code lines)"),
-            _ => println!("{file}: {verdict}, longest repeat {longest} code lines (at most {most})"),
+            0 => println!("{file}: {verdict}, no repeats (a repeat may have at most {MOST} code lines)"),
+            _ => println!("{file}: {verdict}, longest repeat {longest} code lines (at most {MOST})"),
         }
         for repeat in shown {
             let copies: Vec<String> = repeat
@@ -431,7 +457,7 @@ fn health(options: &Options) -> ExitCode {
                 continue;
             }
         };
-        let verdict = match risks.iter().filter(|r| r.is_over()).count() {
+        let verdict = match risks.iter().filter(|r| r.is_over).count() {
             0 => "ok".to_string(),
             n => format!("{n} function(s) over the limit"),
         };
@@ -439,19 +465,14 @@ fn health(options: &Options) -> ExitCode {
             None => println!("{file}: {verdict}, no functions"),
             Some(first) => println!(
                 "{file}: {verdict}, highest CRAP score {:.1} (it must be below {})",
-                first.score(),
-                risk::LIMIT
+                first.score, RISK_LIMIT
             ),
         }
-        for risk in risks.iter().filter(|r| r.score() >= SHOWN_RISK) {
-            let (path, line) = source.place_line(risk.pos.line);
+        for risk in risks.iter().filter(|r| r.score >= SHOWN_RISK) {
+            let (path, line) = source.place_line(risk.at.line);
             println!(
                 "  {:.1} {} ({path}:{line}): complexity {}, tests take {} of {} ways",
-                risk.score(),
-                risk.name,
-                risk.complexity_text(),
-                risk.taken,
-                risk.ways
+                risk.score, risk.name, risk.shown_complexity, risk.taken, risk.ways
             );
         }
     }
@@ -460,12 +481,12 @@ fn health(options: &Options) -> ExitCode {
 
 /// `risk`, of a function in `source`.
 fn risk_json(risk: &Risk, source: &Source) -> String {
-    let (path, line) = source.place_line(risk.pos.line);
+    let (path, line) = source.place_line(risk.at.line);
     format!(
         "{{\"name\":{},\"file\":{},\"line\":{line},\"crap\":{:.1},\"complexity\":{},\"branches\":{},\"ways\":{},\"taken\":{}}}",
         diag::json_str(&risk.name),
         diag::json_str(path),
-        risk.score(),
+        risk.score,
         risk.complexity,
         risk.branches,
         risk.ways,
@@ -474,7 +495,7 @@ fn risk_json(risk: &Risk, source: &Source) -> String {
 }
 
 /// `repeat`, in `source`: each copy with the file it is in.
-fn repeat_json(repeat: &dupes::Repeat, source: &Source) -> String {
+fn repeat_json(repeat: &Repeat, source: &Source) -> String {
     let copies: Vec<String> = repeat
         .copies
         .iter()
@@ -516,23 +537,34 @@ fn check_source(source: impl Into<Source>, wit: &Path) -> Result<Vec<Diagnostic>
 fn print_api(options: &Options) -> ExitCode {
     let mut status = ExitCode::SUCCESS;
     for (i, file) in options.files.iter().enumerate() {
+        if i > 0 && !options.json {
+            println!();
+        }
+        if is_interface(file) {
+            match lang::wit::api(file, &options.wit) {
+                Ok(api) if options.json => println!("{}", front::api_json(&api, file, 0)),
+                Ok(api) => print!("{}", front::api_text(&api)),
+                Err(e) => {
+                    eprintln!("{file}: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+            continue;
+        }
         let (source, checked) = match read(file, &options.wit, false) {
             Ok(read) => read,
             Err(code) => return code,
         };
         let (found, errors) = api_of(file, &source, &checked);
         match found {
-            Ok(api) if options.json => println!("{}", api.json(file, errors)),
+            Ok(api) if options.json => println!("{}", front::api_json(&api, file, errors)),
             Ok(api) => {
                 if errors > 0 {
                     eprintln!(
                         "{file}: {errors} error(s), so it is not known which functions are pure or suspend: squire check lists them"
                     );
                 }
-                if i > 0 {
-                    println!();
-                }
-                print!("{}", api.text());
+                print!("{}", front::api_text(&api));
             }
             Err(errors) => {
                 for d in &errors {
@@ -553,6 +585,13 @@ fn print_api(options: &Options) -> ExitCode {
     status
 }
 
+/// Whether `name` is that of an interface or a WIT package, `squire:net/Egress`,
+/// and no file's.
+fn is_interface(name: &str) -> bool {
+    let path = Path::new(name);
+    name.contains(':') && path.extension().is_none_or(|e| e != "sq") && !path.exists()
+}
+
 /// What `file`, read as `source`, offers, or why that cannot be told; and
 /// how many errors the check found.
 fn api_of(file: &str, source: &Source, checked: &Checked) -> (Result<Api, Vec<Diagnostic>>, usize) {
@@ -566,21 +605,21 @@ fn api_of(file: &str, source: &Source, checked: &Checked) -> (Result<Api, Vec<Di
         Ok(checked) => (Some(&checked.checker), 0),
         Err(errors) => (None, errors.len()),
     };
-    let found = api::of(source, module, checker).map_err(|wrong| wrong.diagnostics());
+    let found = source.api(module, checker).map_err(|wrong| wrong.diagnostics());
     (found, errors)
 }
 
 fn explain(name: Option<&str>) -> ExitCode {
     match name {
         None => {
-            for code in diag::all() {
-                println!("{:<18} {}", code.name, code.title);
+            for (name, title) in diag::codes() {
+                println!("{name:<18} {title}");
             }
             ExitCode::SUCCESS
         }
-        Some(name) => match diag::find(name) {
-            Some(code) => {
-                print!("{}", diag::explain(code));
+        Some(name) => match front::explain(name) {
+            Some(text) => {
+                print!("{text}");
                 ExitCode::SUCCESS
             }
             None => {
@@ -738,12 +777,33 @@ mod tests {
     }
 
     #[test]
+    fn interfaces_are_told_from_files() {
+        for name in [
+            "squire:net/Egress",
+            "squire:net/Egress@0.1",
+            "squire:net",
+            "squire:net/x",
+        ] {
+            assert!(is_interface(name), "{name}");
+        }
+        // One that is there is a file, whatever it is called.
+        let file = std::env::temp_dir().join(format!("squire:api-{}", std::process::id()));
+        std::fs::write(&file, "").unwrap();
+        let there = is_interface(file.to_str().unwrap());
+        std::fs::remove_file(&file).unwrap();
+        assert!(!there);
+        for name in ["system/net.sq", "squire:missing.sq", "lib/http", "net/Egress"] {
+            assert!(!is_interface(name), "{name}");
+        }
+    }
+
+    #[test]
     fn code_with_errors_still_has_its_signatures() {
         let api = |text: &str| {
             let source = Source::from(text);
             let checked = checked_source(&source, &wit(), false).unwrap();
             let (found, errors) = api_of("a.sq", &source, &checked);
-            (found.map(|api| api.text()), errors)
+            (found.map(|api| front::api_text(&api)), errors)
         };
         let (found, errors) = api("fn f() -> Int { nope }\nfn g() -> Int { 1 }\n");
         assert_eq!(
@@ -801,6 +861,38 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// A round that only changes a file of tests is no reason to stop.
+    #[test]
+    fn fixes_go_on_in_files_of_tests() {
+        let dir = std::env::temp_dir().join(format!("squire-fix-tests-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = [
+            ("package.sqd", "package: \"test:p@0.1.0\"\n"),
+            ("lib.sq", "pub fn one() -> Int { 1 }\n"),
+            ("a.sq", "pub fn two() -> Int { 2 }\n"),
+            (
+                "lib_test.sq",
+                "use @/a/two\ntest \"t\" {\n    var x = one()\n    assert_eq(x, 1)\n}\n",
+            ),
+        ];
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let options = Options {
+            files: vec![dir.display().to_string()],
+            json: false,
+            wit: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit"),
+        };
+        let status = fix(&options);
+        let tests = std::fs::read_to_string(dir.join("lib_test.sq")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            tests.trim_start(),
+            "test \"t\" {\n    let x = one()\n    assert_eq(x, 1)\n}\n"
+        );
+        assert_eq!(status, ExitCode::SUCCESS);
+    }
+
     /// The repository's own Squire files (not the test programs, which
     /// hold errors on purpose, or the prelude, which the language's own
     /// tests check): every error, duplicate code included.
@@ -832,7 +924,7 @@ mod tests {
         let Ok(Ok(checked)) = checked_source(&source, &wit(), false) else {
             panic!("it checks")
         };
-        let repeats = dupes::repeats(&checked.source, &checked.program, 2);
+        let repeats = checked.checker.repeats(2);
         assert_eq!(repeats.len(), 1, "{repeats:?}");
         assert_eq!(repeats[0].lines, 3);
         assert_eq!(

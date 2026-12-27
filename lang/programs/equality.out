@@ -19,3 +19,7 @@ chain true false
 ring true true true
 place Some(1) None 1
 levels true true true
+nan false true false false false false true
+good true true
+sorted ["-1.0", "-0.0", "0.0", "2.0", "none", "none"]
+links true true

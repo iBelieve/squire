@@ -1,11 +1,12 @@
 //! The machine that the stack runs on: its driver, clock and entropy.
 
 use crate::cable::{Cable, Faults};
-use crate::tap::Tap;
+use crate::tap::{Kind, Tap};
 use crate::{LINUX, STACK};
 use squire_engine::Tier;
 use std::future::poll_fn;
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,6 +23,7 @@ mod bindings {
             world exports {
                 import squire:console/console@0.1.0;
                 import squire:clock/clock@0.1.0;
+                import squire:clock/timer@0.1.0;
                 import squire:random/entropy@0.1.0;
                 import squire:ethernet/link@0.1.0;
                 import squire:link/optional@0.1.0;
@@ -43,10 +45,9 @@ mod bindings {
 }
 
 use bindings::exports::squire::net::{listen, sockets};
-use bindings::squire::{clock::clock, console::console, ethernet::link, link::optional, random::entropy};
-
-/// The longest a driver waits for a frame.
-const MAX_WAIT: Duration = Duration::from_millis(100);
+use bindings::squire::{
+    clock::clock, clock::timer, console::console, ethernet::link, link::optional, random::entropy,
+};
 
 /// What waits for time to pass, or for a frame.
 type Waiting = Arc<Mutex<Vec<Waker>>>;
@@ -66,6 +67,17 @@ impl console::Host for Host {
 impl clock::Host for Host {
     fn now(&mut self) -> u64 {
         self.start.elapsed().as_nanos() as u64
+    }
+}
+
+impl timer::Host for Host {}
+
+impl timer::HostWithStore<Host> for HasSelf<Host> {
+    async fn wait_for(host: &Accessor<Host, Self>, ns: u64) {
+        let waiting = host.with(|mut access| access.get().waiting.clone());
+        // None is later than there is a time for.
+        let end = Instant::now().checked_add(Duration::from_nanos(ns));
+        until(&waiting, || end.is_some_and(|end| Instant::now() >= end)).await;
     }
 }
 
@@ -107,15 +119,14 @@ impl link::Host for Host {
 }
 
 impl link::HostWithStore<Host> for HasSelf<Host> {
-    async fn arrival(host: &Accessor<Host, Self>, seen: u64, timeout_ns: u64) -> Result<(), String> {
+    async fn arrival(host: &Accessor<Host, Self>, seen: u64) -> Result<(), String> {
         let (cable, waiting) = host.with(|mut access| {
             let host = access.get();
             (host.cable.clone(), host.waiting.clone())
         });
-        let end = Instant::now() + Duration::from_nanos(timeout_ns).min(MAX_WAIT);
         until(&waiting, || {
             let cable = cable.lock().unwrap();
-            cable.given != seen || cable.has_arrived() || Instant::now() >= end
+            cable.given != seen || cable.has_arrived()
         })
         .await;
         Ok(())
@@ -155,9 +166,11 @@ pub struct Machine {
 
 impl Machine {
     /// Start one, with an address. An error if this program may not make a
-    /// network interface. `seed` decides which frames things happen to.
-    pub fn start(faults: Faults, seed: u64) -> io::Result<Machine> {
-        let cable = Arc::new(Mutex::new(Cable::new(Tap::new(LINUX)?, seed)));
+    /// network interface. `seed` decides which frames things happen to, and
+    /// `mtu` is the largest packet that Linux sends over the cable whole.
+    pub fn start(faults: Faults, seed: u64, mtu: i32) -> io::Result<Machine> {
+        let tap = Tap::new(Kind::Tap, "squire0", LINUX, [255, 255, 255, 0], mtu)?;
+        let cable = Arc::new(Mutex::new(Cable::new(tap, seed)));
         let (engine, component) = program();
         let mut linker = Linker::new(engine);
         bindings::Exports::add_to_linker::<_, HasSelf<Host>>(&mut linker, |host| host).unwrap();
@@ -236,7 +249,11 @@ fn finish<T>(cable: &Mutex<Cable>, waiting: &Waiting, work: impl Future<Output =
     }
 }
 
-fn address([a, b, c, d]: [u8; 4]) -> sockets::Ipv4Address {
+fn address(of: SocketAddr) -> sockets::Ipv4Address {
+    let IpAddr::V4(address) = of.ip() else {
+        panic!("the stack only knows IPv4");
+    };
+    let [a, b, c, d] = address.octets();
     sockets::Ipv4Address { a, b, c, d }
 }
 
@@ -258,18 +275,9 @@ impl Guest<'_> {
         self.cable.lock().unwrap().faults = faults;
     }
 
-    /// Wait until `is_done`, while the stack runs.
+    /// Wait until `is_done`. The stack runs meanwhile, also without a call.
     pub async fn until(&self, is_done: impl FnMut() -> bool) {
         until(&self.waiting, is_done).await;
-    }
-
-    /// `until`, while a call waits for the network. The stack runs only
-    /// during calls: without one, nobody would send again what got lost.
-    pub async fn listen_until(&self, is_done: impl FnMut() -> bool) {
-        let socket = self.bind().await.expect("a socket");
-        let mut done = pin!(self.until(is_done));
-        let mut listen = pin!(self.receive_from(socket));
-        futures::future::select(&mut done, &mut listen).await;
     }
 
     pub async fn sleep(&self, time: Duration) {
@@ -296,10 +304,10 @@ impl Guest<'_> {
         }
     }
 
-    /// Connect to `port` of Linux.
-    pub async fn connect(&self, port: u16) -> Result<Connection<'_>, String> {
+    /// Connect to `to`, on Linux.
+    pub async fn connect(&self, to: SocketAddr) -> Result<Connection<'_>, String> {
         let sockets = self.exports.squire_net_sockets();
-        let connect = sockets.call_tcp_connect(self.store, address(LINUX), port);
+        let connect = sockets.call_tcp_connect(self.store, address(to), to.port());
         let connection = Connection {
             guest: self,
             handle: connect.await.unwrap()?,
@@ -319,20 +327,20 @@ impl Guest<'_> {
         sockets.call_udp_bind(self.store).await.unwrap()
     }
 
-    /// Send `data` to `port` of Linux.
-    pub async fn send_to(&self, socket: ResourceAny, port: u16, data: &[u8]) -> Result<(), String> {
+    /// Send `data` to `to`, on Linux.
+    pub async fn send_to(&self, socket: ResourceAny, to: SocketAddr, data: &[u8]) -> Result<(), String> {
         let sockets = self.exports.squire_net_sockets().udp_socket();
-        let send = sockets.call_send_to(self.store, socket, address(LINUX), port, data.to_vec());
+        let send = sockets.call_send_to(self.store, socket, address(to), to.port(), data.to_vec());
         send.await.unwrap()
     }
 
-    /// The next datagram, and the port of Linux it came from.
-    pub async fn receive_from(&self, socket: ResourceAny) -> Result<(u16, Vec<u8>), String> {
+    /// The next datagram, and where on Linux it came from.
+    pub async fn receive_from(&self, socket: ResourceAny) -> Result<(SocketAddr, Vec<u8>), String> {
         let sockets = self.exports.squire_net_sockets().udp_socket();
         loop {
             if let Some(datagram) = sockets.call_receive_from(self.store, socket).await.unwrap()? {
-                assert_eq!(bytes(datagram.address), LINUX);
-                return Ok((datagram.port, datagram.data));
+                let from = SocketAddr::from((bytes(datagram.address), datagram.port));
+                return Ok((from, datagram.data));
             }
         }
     }

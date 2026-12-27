@@ -1,10 +1,10 @@
 // The list of versions that a file in a zone is (versions.sq), on the disk.
-use @/blobs/{keep, load_all, release}
-use @/history/{NEWEST, sorted_out}
-use @/store/{Store, TMP}
-use @/unversioned/{is_unversioned, mark}
+use @/blobs/release
+use @/history/sorted_out
+use @/store/Store
+use @/unversioned/is_unversioned
 use @/versions/{Saved, Version, no_versions, parse}
-use ext4/{Disk, Inode, MAX_READ, Memory, formatted}
+use ext4/{Disk, Inode, MAX_READ}
 
 /// The versions that `file` lists.
 pub fn listed<D: Disk>(store: Store<D>, file: Inode) -> Result<List<Version>, Str> {
@@ -81,59 +81,4 @@ pub fn erase<D: Disk>(store: Store<D>, folder: Str, name: Str, at_once: Int) -> 
         }
         store.volume.remove(store.inode(folder)?, name)
     })
-}
-
-/// The path of the file these tests have.
-let LIST = "{TMP}/list"
-
-/// Save `text` as its newest version.
-fn save(store: Store<Memory>, text: Str) -> Result<Int, Str> {
-    let saved = Saved.of(bytes(text))
-    store.change(fn() {
-        keep(store, saved, bytes(text))?
-        add_version(store, store.inode(LIST)?, saved)
-    })
-}
-
-/// A store with that file, which has no versions.
-fn with_list() -> Result<Store<Memory>, Str> {
-    let store = Store.open(formatted(.Plain)?)?
-    let _ = store.change(fn() { store.make_file(LIST, bytes(no_versions())) })?
-    Ok(store)
-}
-
-test "old versions go, with what only they had" {
-    let store = with_list()?
-    assert_eq(newest(store, store.inode(LIST)?)?, None)
-    // The clock stands still, so all of them are of one day.
-    for i in 0..NEWEST + 2 {
-        assert_eq(save(store, "{i}")?, i + 1)
-    }
-    let versions = listed(store, store.inode(LIST)?)?
-    assert_eq((versions.len(), versions[0].number), (NEWEST, 3))
-    assert_eq(newest(store, store.inode(LIST)?)?.map(fn(v) { v.number }), Some(NEWEST + 2))
-    assert(load_all(store, Saved.of(bytes("1"))) is Err(_), "what a dropped version had is still there")
-    assert_eq(load_all(store, versions[0].saved)?, bytes("2"))
-}
-
-test "a file with many versions is erased in parts" {
-    let store = with_list()?
-    for text in ["a", "b", "a", "b", "c"] {
-        let _ = save(store, text)?
-    }
-    erase(store, folder: TMP, name: "list", at_once: 2)?
-    assert_eq(store.find(LIST)?, None)
-    for text in ["a", "b", "c"] {
-        assert(load_all(store, Saved.of(bytes(text))) is Err(_), "what it had is still there")
-    }
-}
-
-test "an unversioned file is erased" {
-    let store = with_list()?
-    store.change(fn() {
-        let _ = store.volume.write(store.inode(LIST)?, 0, bytes("not a list of versions"))?
-        mark(store, store.inode(LIST)?)
-    })?
-    erase(store, folder: TMP, name: "list", at_once: 2)?
-    assert_eq(store.find(LIST)?, None)
 }

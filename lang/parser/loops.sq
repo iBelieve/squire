@@ -1,0 +1,220 @@
+// The code of loops: `while`, and `for` over a range, a list, a string, Bytes or a Stream.
+// (iters.sq has those over an Iter.)
+use @/flow/LOOP_STREAM
+use @/gen/{Gen, Walk}
+use @/ops/{I32_ADD, I32_EQZ, I64_ADD, I64_GE_S, I64_SUB, ELSE, REF_IS_NULL, UNREACHABLE}
+use @/structs/{EXTEND_U, WRAP}
+use @/tree/{Expr, Stmt}
+use @/types/{INT, Ty}
+
+/// The variable of a loop that walks its list from the last item to the first: the prelude's
+/// `List.rev` has one.
+let BACKWARDS = "__backwards"
+
+/// Where the runtime's `$walk` keeps a list's items as they were.
+let WAS = 2
+
+pub fn Gen.while_loop(self, cond: Expr, body: List<Stmt>, is_endless: Bool) -> Result<Nil, Str> {
+    let done = self.open(.Block(None))
+    let top = self.open(.Loop)
+    self.expr(cond)?
+    self.emit(I32_EQZ)
+    self.br_if(done)
+    self.enter_loop(done, next: top)
+    self.discarded_block(body)?
+    let _ = self.context.loops.pop()
+    self.br(top)
+    self.close()
+    self.close()
+    // Of any type: nothing after a loop that never ends runs.
+    self.emit(if is_endless { UNREACHABLE } else { .I32(0) })
+    Ok(nil)
+}
+
+/// What a loop walks: with `for await`, what the `await` around it holds.
+fn Expr.loop_head(self) -> Expr { match self.runs() { .Await(inner) => inner, _ => self } }
+
+
+/// A loop over the Stream `items`: it takes the Stream, runs the `while let` that it is
+/// short for, and drops it.
+pub fn Gen.stream_loop(self, items: Expr, loop: Expr, is_boxed: Bool) -> Result<Nil, Str> {
+    let stream = items.loop_head()
+    let ty = self.ty(stream)
+    self.framed(fn() {
+        self.resumable(self.has_sites(stream), None, fn() {
+            self.take(stream)?
+            self.bind_value(LOOP_STREAM, is_boxed, ty)
+            Ok(nil)
+        })?
+        self.expr(loop)
+    })
+}
+
+/// How a loop reaches its items: the local with the array, its type, and, if an item can
+/// change where it is, and the array with it, the local with the list, and the list's type.
+record Items { local: Int, array: Int, list: Option<(Int, Int)> }
+
+/// What a loop walks, once that is worked out.
+class Round {
+    /// The place of the item, or for a range the number, and where it stops.
+    i: Int,
+    end: Int,
+    /// None for a range.
+    var items: Option<Items>,
+    var walk: Option<Walk>,
+    /// The local with a list of resources made just to loop over: it ends after the loop,
+    /// however that ends, and its items are lent to it.
+    var made: Option<(Int, Ty)>,
+}
+
+/// `for name in items { ... }`.
+pub fn Gen.for_loop(self, name: Str, is_boxed: Bool, items: Expr, body: List<Stmt>) -> Result<Nil, Str> {
+    let ty = self.ty(items)
+    let (walked, item) = match ty {
+        .Iter { item, .. } => return self.for_iter(name, is_boxed, items, item, body),
+        .List(item) => (ty, item),
+        .Str => (Ty.List(.Char), Ty.Char),
+        .Bytes => (ty, Ty.Integer(.U8)),
+        .Range => (ty, INT),
+        _ => return Err("cannot loop over a {ty.shown()}"),
+    }
+    let round = Round { i: self.local(.I64), end: self.local(.I64), items: None, walk: None, made: None }
+    // As it resumes, the loop is under way: what it walks is known.
+    let sites = self.can_suspend() && self.has_sites(items)
+    let waits = self.can_suspend() && self.block_has_sites(body)
+    self.resumable(sites, None, fn() { self.begin_round(round, items, ty, walked, waits) })?
+    self.frames.push(match round.made { Some(made) => [made], None => [] })
+    // A failure passing through the loop ends its walk too (the export or task that it ends
+    // may not end the program).
+    var caught: Option<(Walk, Int)> = None
+    if let Some(walk) = round.walk {
+        self.walking.push((self.frames.len() - 1, walk))
+        let ok = self.open(.Block(None))
+        let _ = self.open(.Block(Some(.Ref(self.c.m.rt_type("bytes")))))
+        let _ = self.open(.Try { tag: self.c.m.rt_tag("fail"), label: 0 })
+        caught = Some((walk, ok))
+    }
+    self.rounds(round, name, is_boxed, item, body)?
+    if let Some((walk, ok)) = caught {
+        self.close()
+        self.br(ok)
+        self.close()
+        let message = self.stash(.Ref(self.c.m.rt_type("bytes")))
+        self.end_walk(walk)
+        self.emit(.LocalGet(message))
+        self.run("fail")
+        self.close()
+    }
+    self.close_frame()?
+    self.emit(.I32(0))
+    Ok(nil)
+}
+
+/// Set the locals of a loop over `items`, a `ty`, as it starts. Its body `waits` if it may
+/// suspend.
+fn Gen.begin_round(self, round: Round, items: Expr, ty: Ty, walked: Ty, waits: Bool) -> Result<Nil, Str> {
+    self.expr(items)?
+    if ty is .Range {
+        self.range_ends()
+        self.emit_all([.LocalSet(round.end), .LocalSet(round.i)])
+        return Ok(nil)
+    }
+    if ty is .Bytes {
+        // The bytes as they are now, in an array of their own: the loop may change the Bytes.
+        let array = self.c.m.rt_type("bytes")
+        let local = self.local(.Ref(array))
+        self.run("bytes_items")
+        self.emit_all([.LocalTee(local), .ArrayLen, EXTEND_U, .LocalSet(round.end), .I64(0), .LocalSet(round.i)])
+        round.items = Some(Items { local, array, list: None })
+        return Ok(nil)
+    }
+    if ty is .Str {
+        self.run("chars")
+    }
+    // The list's items, walked by place.
+    let (list_ty, array, _) = self.c.list_parts(walked)?
+    let walks = self.local(.Ref(list_ty))
+    let local = self.local(.Ref(array))
+    let n = self.local(.I32)
+    self.emit(.LocalTee(walks))
+    round.made = self.ends_after(items.loop_head()).map(fn(kept) { (walks, kept) })
+    // From the start, each time the loop runs (in a loop).
+    self.emit_all([.Get { ty: list_ty, field: 0 }, .LocalTee(n), EXTEND_U, .LocalSet(round.end), .I64(0), .LocalSet(round.i)])
+    // The list is walked where it is: it cannot change until the loop ends (a string's
+    // characters are a new list, which cannot change at all). As it resumes, the walk is
+    // under way already.
+    self.items(ty: list_ty, at: walks)
+    self.emit(.LocalSet(local))
+    if ty != .Str {
+        self.change_walkers(ty: list_ty, at: walks, by: .I32(1), how: I32_ADD)
+        let on = self.local(.I32)
+        self.emit_all([.I32(1), .LocalSet(on)])
+        var noted: Option<Int> = None
+        if waits {
+            self.emit(.LocalGet(walks))
+            self.run("walk_on")
+            noted = Some(self.stash(.Ref(self.c.m.rt_type("walk"))))
+        }
+        round.walk = Some(Walk { list: walks, ty: list_ty, on, noted, owns: self.c.checker.is_affine(ty) })
+    }
+    round.items = Some(Items { local, array, list: if self.c.is_shared(walked.item()) { Some((walks, list_ty)) } else { None } })
+    Ok(nil)
+}
+
+/// Push the array of the items of the list in the local `at`, which a loop walks: where they
+/// are now, unless another task changed the list since.
+fn Gen.items_walked(self, walk: Option<Walk>, at: Int, ty: Int, array: Int) {
+    let Some(Walk { noted: Some(noted), .. }) = walk else { return self.items(ty, at) }
+    let was = fn() { self.get_field(local: noted, ty: self.c.m.rt_type("walk"), field: WAS) }
+    was()
+    self.emit_all([REF_IS_NULL, I32_EQZ])
+    let _ = self.open(.If(Some(.Ref(array))))
+    was()
+    self.emit_all([.Cast(array), ELSE])
+    self.items(ty, at)
+    self.close()
+}
+
+/// The loop itself: a round for each item, until its place is `end`.
+fn Gen.rounds(self, round: Round, name: Str, is_boxed: Bool, item: Ty, body: List<Stmt>) -> Result<Nil, Str> {
+    let i = round.i
+    let end = round.end
+    let done = self.open(.Block(None))
+    let top = self.open(.Loop)
+    self.context.scopes.push([])
+    // As it resumes, the round under way has its item.
+    self.resumable(sites: false, None, fn() {
+        self.emit_all([.LocalGet(i), .LocalGet(end), I64_GE_S])
+        self.br_if(done)
+        match round.items {
+            Some(Items { local, array, list: shared }) => {
+                match shared { Some((from, ty)) => self.items_walked(round.walk, at: from, ty, array), None => self.emit(.LocalGet(local)) }
+                // `List.rev` walks from the last item.
+                if name == BACKWARDS {
+                    self.emit_all([.LocalGet(end), .I64(1), I64_SUB, .LocalGet(i), I64_SUB, WRAP])
+                } else {
+                    self.emit_all([.LocalGet(i), WRAP])
+                }
+                self.array_get(array, item)
+            }
+            None => self.emit(.LocalGet(i)),
+        }
+        // The loop's variable is lent its item.
+        let lending = self.matching.lending
+        self.matching.lending = true
+        self.bind_value(name, is_boxed, item)
+        self.matching.lending = lending
+        Ok(nil)
+    })?
+    let next = self.open(.Block(None))
+    self.enter_loop(done, next)
+    self.discarded_block(body)?
+    let _ = self.context.loops.pop()
+    self.close()
+    let _ = self.context.scopes.pop()
+    self.emit_all([.LocalGet(i), .I64(1), I64_ADD, .LocalSet(i)])
+    self.br(top)
+    self.close()
+    self.close()
+    Ok(nil)
+}

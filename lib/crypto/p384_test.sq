@@ -1,0 +1,42 @@
+// Tests of p384.sq, with what Python makes of the same numbers.
+
+test "numbers" {
+    let a = "3eff8b3fc177f1131e782196324f3e81f453324ef486ab739faba8272e50bd4eb52fa53c0bf64ef773ec28d00252f615"
+    let b = "767d5274c68deb5d403a960a8652dbd0e488b6c85ad3ba328332f05a5829681876531737f129c8c6d1ca4dc4edfde416"
+    let (one, other) = (number(a), number(b))
+    assert_eq(one.to_bytes().hex(), a)
+    assert_eq(one.plus(other).to_bytes().hex(), "b57cddb48805dc705eb2b7a0b8a21a52d8dbe9174f5a65a622de9881867a25672b82bc73fd2017be45b67694f050da2b")
+    assert_eq(one.less(other).to_bytes().hex(), "c88238cafaea05b5de3d8b8babfc62b10fca7b8699b2f1411c78b7ccd62755353edc8e031acc8630a221db0c145511fe")
+    assert_eq(other.less(one).to_bytes().hex(), "377dc7350515fa4a21c2747454039d4ef0358479664d0ebee387483329d8aac9c12371fbe53379cf5dde24f4ebaaee01")
+    assert_eq(one.times(other).to_bytes().hex(), "87fc57795670755ba573093cb619ba91739ef27e340b4f9e65c8fe37591b7afee5afbfac4d895dbcc8986b24ad3ac17d")
+    assert_eq(one.inverse().times(one).to_bytes(), ONE.to_bytes())
+    // The prime, and the number before it.
+    assert_eq(number("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff").to_bytes(), bytes(SIZE))
+    assert_eq(number("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000").less(ONE).to_bytes().hex(), "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000fffffffe")
+    // The most that fits.
+    assert_eq(number("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff").to_bytes().hex(), "000000000000000000000000000000000000000000000000000000000000000100000000ffffffffffffffff00000000")
+}
+
+test "multiples of two points" {
+    let public = unhex("04" +
+        "7ae9e1db1160794c70c1ef071be5191f6c66240f4608fbe8a44ecd36c3ed5db97500f2e4d84e3fb45850fd6f4303302b" +
+        "d8ac21444cd80d241538d8034b399a0dee3636eb5cb00b9499d061a571db0f14bb47ed79453948ed63f3a6ccbbf6e74f")
+    let other = read_point(public).expect("a point")
+    let x_of = fn(point: Point<Number>) { point.x.times(point.z.inverse()).to_bytes().hex() }
+    assert_eq(x_of(BASE.combined(bytes([0x0f, 0xe3]), other, bytes([0x08, 0x01]))), "51544112038565325192bc7239d60a836c84ab7f577ce6adb0bb7acfd45c2a68a9006b02d97b69995367196282e7da38")
+    // One and its opposite.
+    let opposite = Point { y: BASE.y.less(BASE.y).less(BASE.y), ..BASE }
+    assert_eq(x_of(BASE.combined(bytes([1]), opposite, bytes([1]))), "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+}
+
+test "what is no key" {
+    let is_public = fn(text: Str) { read_point(unhex(text)) is Some(_) }
+    let (x, y) = ("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7", "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f")
+    assert(is_public("04" + x + y), "the base")
+    assert(!is_public("04" + x + "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5e"), "not on the curve")
+    assert(!is_public("03" + x), "compressed")
+    assert(!is_public("05" + x + y), "another kind")
+    let root = "c306610fb0ae5a159cf45c06069f22a6c5eb3641c602d42dea2c4b4f75550793406d80d2b91ad54f9048bd487af1ade1"
+    assert(is_public("04" + "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" + root), "a small x")
+    assert(!is_public("04" + "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff" + root), "x is over the prime")
+}

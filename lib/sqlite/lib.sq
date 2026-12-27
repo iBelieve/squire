@@ -10,11 +10,12 @@
 // name.
 //
 // A library cannot reach a file, so the program hands it one, as a type of
-// its own with a `File` impl:
+// its own with a `File` impl. `sql` reads a statement as the program is built, so a
+// mistake in one stops the build:
 //
 //     let db = Database.open(MyFile { .. }, journal: MyFile { .. })?
-//     db.execute("INSERT INTO people(name) VALUES (?)", [.Text(name)])?
-//     let rows = db.query("SELECT name FROM people WHERE id = ?", [.Integer(7)])?
+//     db.execute(sql("INSERT INTO people(name) VALUES (?)"), [.Text(name)])?
+//     let rows = db.query(sql("SELECT name FROM people WHERE id = ?"), [.Integer(7)])?
 //     while let Some(row) = rows.next()? {
 //         print(row[0].text())
 //     }
@@ -39,7 +40,7 @@
 // leaves, or group_concat.
 //
 // What it cannot do as SQLite does gives an error, never another answer:
-// - Text, BLOBs and rows have at most 1 MiB.
+// - Text, BLOBs and rows have at most 4 MiB.
 // - Text is always UTF-8. A BLOB that is not cannot become text.
 // - Rows to sort, those that DISTINCT, GROUP BY or UNION tell apart, those of
 //   queries that are read more than once, and the text of group_concat take
@@ -49,5 +50,6 @@
 //   read, and as many in all as their plans fit in 8 MiB.
 pub use @/file/File
 pub use @/database/Database
+pub use @/sql/{Sql, sql}
 pub use @/query/Rows
 pub use @/value/Value

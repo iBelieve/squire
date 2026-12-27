@@ -28,8 +28,9 @@
 //! ```text
 //! squire-mkimage build [--debug] [--precompile PATH]... [--share PATH]... [--squire <wit-dir>] <compiler.wasm> <boot.img> [PATH=FILE...]
 //! squire-mkimage disk [--debug] [--size MIB] <wit-dir> <store-package> <disk.img> [PLACE=FILE...]
+//! squire-mkimage lang [--browser] <lang.wasm> <out.wasm>
 //! squire-mkimage wit [--check] <wit-dir> <file.sq or folder>...
-//! squire-mkimage wire [--check] <wit-dir> <init.sqd> <services-dir> <boot.sqd> [PATH=FILE...]
+//! squire-mkimage wire [--check] <wit-dir> <wiring-package> <init.sqd> <services-dir> <boot.sqd> [PATH=FILE...]
 //! ```
 //!
 //! `wit` writes the WIT package of each Squire package file among the files
@@ -39,7 +40,11 @@
 //! nothing and fails if a file there is not what it would write, or is
 //! left over from a package file that is gone (`squire.rs`).
 //!
-//! `wire` works out how the services in the image are linked, from what
+//! `lang` joins the Squire language's component with the part of its
+//! compiler written in Squire, for a browser with `--browser`.
+//!
+//! `wire` works out how the services in the image are linked, with the Squire
+//! package `<wiring-package>` (`tools/wiring`), from what
 //! their components (the `FILE`s at `services/...`, made into components
 //! as `build` does) import and export, the `service.sqd` files in
 //! `<services-dir>` and the init file, and writes the graph init follows
@@ -98,7 +103,7 @@ const USAGE: &str = "usage: squire-mkimage build [--debug] [--precompile PATH]..
        squire-mkimage disk [--debug] [--size MIB] <wit-dir> <store-package> <disk.img> [PLACE=FILE...]
        squire-mkimage lang [--browser] <lang.wasm> <out.wasm>
        squire-mkimage wit [--check] <wit-dir> <file.sq or folder>...
-       squire-mkimage wire [--check] <wit-dir> <init.sqd> <services-dir> <boot.sqd> [PATH=FILE...]";
+       squire-mkimage wire [--check] <wit-dir> <wiring-package> <init.sqd> <services-dir> <boot.sqd> [PATH=FILE...]";
 
 fn main() -> Result<()> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -141,10 +146,10 @@ fn main() -> Result<()> {
                 [flag, rest @ ..] if flag == "--check" => (true, rest),
                 args => (false, args),
             };
-            let [wit, init, services, graph, files @ ..] = args else {
+            let [wit, wiring, init, services, graph, files @ ..] = args else {
                 bail!("{USAGE}");
             };
-            wiring::wire(init, services, graph, files, wit, check)
+            wiring::wire(wiring, init, services, graph, files, wit, check)
         }
         Some((cmd, mut args)) if cmd == "disk" => {
             let mut mib = disk::DEFAULT_MIB;
@@ -618,9 +623,9 @@ fn componentize(path: &Path) -> Result<Vec<u8>> {
 }
 
 /// Make the language component at `out`: the part of it written in Rust (the
-/// core module at `core`) joined with the part written in Squire, the lexer and
-/// the parser.
-/// `browser` keeps the Squire part to what browsers can run.
+/// core module at `core`) joined with the part written in Squire
+/// (`lang/parser`). `browser` keeps the Squire part to what
+/// browsers can run.
 fn join_lang(core: &Path, out: &Path, browser: bool) -> Result<()> {
     let parser = match browser {
         true => lang::front::component_for_browsers(),

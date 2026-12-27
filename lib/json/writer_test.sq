@@ -1,0 +1,55 @@
+/// What is written reads back as the same. `squire test` also calls this
+/// with values that it makes up.
+fn read_back(value: Json) -> Json
+    ensures result == value
+{
+    Json.parse(value.to_str()).expect("it is JSON")
+}
+
+test "a value as text for a program, and for a person" {
+    let value = Json.object([
+        ("name", .Str("Ada")),
+        ("tags", .List([.Str("a"), .Int(-1), .Float(0.5), .Bool(true), .Null])),
+        ("none", .List([])),
+        ("in", Json.object([("e", Json.object([]))])),
+    ])
+    assert_eq(value.to_str(), r#"{"name":"Ada","tags":["a",-1,0.5,true,null],"none":[],"in":{"e":{}}}"#)
+    assert_eq(value.to_lines(), [
+        "{{",
+        r#"  "name": "Ada","#,
+        r#"  "tags": ["#,
+        r#"    "a","#,
+        "    -1,",
+        "    0.5,",
+        "    true,",
+        "    null",
+        "  ],",
+        r#"  "none": [],"#,
+        r#"  "in": {"#,
+        r#"    "e": {}"#,
+        "  }}",
+        "}}",
+    ].join("\n"))
+    assert_eq((read_back(value), Json.parse(value.to_lines())), (value, Ok(value)))
+}
+
+test "strings are written with escapes where they need them" {
+    for (text, written) in [
+        ("", ""),
+        (r#"a"b\c/"#, r#"a\"b\\c/"#),
+        ("\n\r\t{char(8)}{char(12)}", r"\n\r\t\b\f"),
+        ("{char(0)}{char(31)}{char(127)}", "\\u0000\\u001f{char(127)}"),
+        ("é😀", "é😀"),
+    ] {
+        assert_eq(Json.Str(text).to_str(), "\"{written}\"")
+        assert_eq(Json.object([(text, .Null)]).to_str(), "{{\"{written}\":null}}")
+    }
+}
+
+test "numbers are read back as they were" {
+    for text in ["0.1", "1.0", "-0.0", "5e-324", "1.7976931348623157e308", "1e23", "0.0000001", "123456789012345680000.0", "-12"] {
+        let value = Json.parse(text)?
+        assert_eq(Json.parse(value.to_str()), Ok(value))
+        assert((value is .Int(_)) == (text == "-12"), text)
+    }
+}

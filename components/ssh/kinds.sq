@@ -1,0 +1,36 @@
+// The kinds of messages: the first byte of each (RFC 4250, section 4.1).
+
+pub const DISCONNECT = 1
+pub const IGNORE = 2
+pub const UNIMPLEMENTED = 3
+pub const DEBUG = 4
+pub const SERVICE_REQUEST = 5
+pub const SERVICE_ACCEPT = 6
+pub const EXTENSIONS = 7
+
+// To exchange keys.
+pub const OFFER = 20
+pub const NEW_KEYS = 21
+pub const SHARE = 30
+pub const SHARED = 31
+
+// To log in.
+pub const LOG_IN = 50
+pub const REFUSED = 51
+pub const WELCOME = 52
+pub const KEY_IS_KNOWN = 60
+
+// About channels.
+pub const GLOBAL_REQUEST = 80
+pub const REQUEST_FAILURE = 82
+pub const OPEN = 90
+pub const OPEN_CONFIRMATION = 91
+pub const OPEN_FAILURE = 92
+pub const WINDOW_ADJUST = 93
+pub const DATA = 94
+pub const EXTENDED_DATA = 95
+pub const EOF = 96
+pub const CLOSE = 97
+pub const REQUEST = 98
+pub const SUCCESS = 99
+pub const FAILURE = 100

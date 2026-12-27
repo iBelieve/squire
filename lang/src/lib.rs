@@ -1,11 +1,11 @@
-//! The Squire language: its parser, checker, interpreter and compiler, and
-//! the REPL component.
+//! The Squire language: its interpreter and compiler, and the REPL
+//! component. The lexer, the parser, the checker, the code generator and the
+//! interpreter are written in Squire (`lang/parser`).
 //!
 //! Squire is statically typed with familiar syntax (braces, `let`, `fn`),
-//! designed to compile to WebAssembly GC; see the language section of the
-//! planning doc. This first step interprets it: source is lexed
-//! ([`lexer`]), parsed ([`parser`]), type-checked ([`check`]) and then
-//! walked ([`interp`]), all inside this component, which exports
+//! designed to compile to WebAssembly GC. The REPL interprets it: source is
+//! lexed, parsed, type-checked ([`check`]) and then run a step at a time
+//! (`lang/parser/run_machine.sq`), all inside this component, which exports
 //! `squire:lang/repl` (`wit/lang.wit`) and imports nothing. The shell's
 //! `squire` command opens a [`session::Session`] through it.
 //!
@@ -13,13 +13,13 @@
 //! Squire program into a WebAssembly GC component, which the shell's
 //! `squire build` command saves for `run` to start.
 //!
-//! A program can only compute for now: the component holds no capability
-//! to pass it. Limits on steps, nesting and output keep a runaway program
+//! A program in the REPL can only compute: the component holds no
+//! capability to pass it. Limits on steps, nesting and output keep a runaway program
 //! from hanging the shell; if the component traps anyway, the kernel
 //! restarts it and the shell opens a new session.
 //!
 //! Squire has no `async fn`: the checker works out which functions can
-//! suspend ([`effects`]), and a function type says so (`fn(), suspends`).
+//! suspend (`lang/parser/effects.sq`), and a function type says so (`fn(), suspends`).
 //! A call that can suspend must be marked, `await f(x)`, and an `await`
 //! with nothing that can suspend after it is an error, so the code shows
 //! every place other tasks may run. A generic function marks its calls of
@@ -27,51 +27,70 @@
 //! that does. `yield_now()` suspends; `at_once(fs)` runs a list of
 //! closures as tasks, each until it is done or suspends, in turn, and
 //! gives their results in order; a world's async import suspends too, and
-//! the component's other tasks run until it is done. The
-//! interpreter evaluates with Rust futures, and the compiler makes only
-//! the functions that can suspend resumable ([`compile`]'s `suspend`). A
+//! the component's other tasks run until it is done. In the
+//! interpreter each call has a frame, which can wait at any step, and the
+//! compiler makes only the functions that can suspend resumable
+//! (`lang/parser/sites.sq`). A
 //! world's async export may suspend; its sync exports and its top-level
 //! code may not. While a call of an async export waits, the component
 //! takes other calls, each with tasks of its own: another call may run,
-//! and change the program's globals, at any `await` and nowhere else. (A
-//! list a loop walks cannot change, whichever call the loop is in: one that
-//! awaits is best over a copy, `list(items)`.)
+//! and change the program's globals, at any `await` and nowhere else.
+//!
+//! `await until ready` waits for other tasks and calls to make something true,
+//! and a `Lock` holds what one task at a time may use, also as it waits.
+//! Both look again each time code ran that may have changed something
+//! (`$look` in rt.wat). Code that has a lock cannot take another, which the
+//! checker makes sure of, so tasks cannot wait for each other's.
+//!
+//! `start f(x)` makes the call a task of its own (`lang/parser/start.sq`),
+//! which goes on beside the code that starts it and can outlive it, and
+//! gives a `Task`, a resource: dropping it stops the work at the `await`
+//! where it waits, with all that it holds dropped
+//! (`lang/parser/run_stops.sq`, and `sites.sq` for the compiler). A task that a call of an export started goes on
+//! once that has given its result. `pipe()` gives a `Sender` and the
+//! `Stream` of what it sends, for a task that reads what another makes.
+//!
+//! What code is using stays as it was meanwhile. A loop that waits goes on
+//! with its list as it was, though other tasks change it (its own task
+//! cannot), and a resource that is replaced or taken out while a call, a
+//! match or a loop uses it drops once they are done
+//! (`lang/parser/run_owners.sq`).
 //!
 //! The cases of an enum are numbered from 0, in the order it defines them.
 //! If they all hold nothing, `side.index()` is a case's number, and
 //! `Side.cases()` a list of them all. So a list with an item for each case
 //! is `[0].repeat(Side.cases().len())`, and `xs[side.index()]` is the
-//! item for one.
+//! item for one. `<` and `sort` go by that order too. An enum with a case
+//! that holds a value has no order, but for `Option`: `None < Some(1)`.
 //!
 //! A Squire file that names a WIT world, that starts with `use` lines
 //! naming the interfaces it imports, or that is a package file defining its
 //! contracts and serving them in Squire ([`export`]), is a component of
 //! its own:
-//! `squire-mkimage` compiles it ([`compile::world_module`]), and
-//! [`module`] runs it in the interpreter, the reference the compiled glue
-//! is tested against.
+//! `squire-mkimage` compiles it ([`compile::world_module`]), as [`module`]
+//! describes its world.
 //!
 //! The checker also works out which functions are pure, when something asks,
 //! as the REPL does to show it with a function's type (`lang/parser/purity.sq`).
 //!
-//! What a package offers other code, with its signatures, is what
-//! `squire api` prints: see [`api`].
+//! What a package or a WIT interface offers other code, with its signatures,
+//! is what `squire api` prints: see `lang/parser/api.sq`.
 //!
 //! `test "name" { ... }` blocks beside the code are its unit tests, which
 //! `squire test` runs both ways and builds leave out: see [`testing`]. It
-//! also tries functions that have contracts with made-up arguments (see
-//! [`property`]), and says which code the tests leave too risky: see [`risk`].
+//! also tries functions that have contracts with made-up arguments
+//! (`lang/parser/property.sq`), and says which code the tests leave too risky
+//! (`lang/parser/risk.sq`).
 //!
-//! A contract that is sure to be true is checked only by the interpreter:
-//! compiled code leaves it out, and `squire prove` lists which. See
-//! [`prove`].
+//! A check that is sure to pass, of a contract, an index or a number, is made
+//! only by the interpreter: compiled code leaves it out, and `squire prove`
+//! lists which. See `lang/parser/prove.sq`.
 //!
 //! A program can be a folder of files, its modules, and use libraries:
 //! see [`package`]. Its records also say what a data file (`.sqd`) holds:
 //! see [`data`].
 
 pub mod abi;
-pub mod api;
 pub mod ast;
 pub mod builtins;
 pub mod check;
@@ -79,18 +98,14 @@ pub mod compile;
 pub mod comptime;
 pub mod data;
 pub mod diag;
-pub mod dupes;
 pub mod export;
-pub mod fix;
 pub mod front;
-pub mod interp;
 pub mod lexer;
 pub mod module;
 pub mod package;
 pub mod parser;
-pub mod property;
-pub mod prove;
-pub mod risk;
+#[cfg(test)]
+mod prove_tests;
 pub mod rules;
 pub mod session;
 pub mod sqd;

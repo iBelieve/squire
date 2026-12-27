@@ -104,8 +104,8 @@ for x in evens(10) {
 }
 print(seen)
 ---
-// A loop that waits keeps its list locked: another task that changes the
-// list meanwhile fails.
+// A loop that waits goes on with its list as it was, though another task
+// changes it meanwhile.
 var xs = [1, 2]
 fn walk() -> Int {
     for x in xs {

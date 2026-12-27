@@ -5,6 +5,7 @@
 //! mounts of its own, which go when it ends, however it does.
 
 use crate::common::{Judges, bytes, judges, sum, tools, write_sparse};
+use crate::index::name;
 use crate::machine::crashes;
 use crate::read::{expected, make_tree};
 use crate::write::{Model, Script, in_threads, kinds, same};
@@ -323,7 +324,7 @@ fn they_take_turns() {
             let mut script = Script::new(4000 + seed as u64, kind);
             for round in 0..3 {
                 let what = format!("{}, seed {seed}, round {round}", kind.name);
-                script.lines.clear();
+                script.clear();
                 for _ in 0..10 {
                     script.changes(12);
                     script.commit();
@@ -333,7 +334,7 @@ fn they_take_turns() {
                 judges.check(&disk, false, &by_linux);
                 same(&walk(&disk, &by_linux), &script.model.lines(), &by_linux);
 
-                script.lines.clear();
+                script.clear();
                 for _ in 0..10 {
                     script.batch(12);
                 }
@@ -508,6 +509,82 @@ fn what_linux_makes_can_change() {
     });
 }
 
+/// A folder of tens of thousands of names, whose index each uses and changes
+/// after the other.
+#[test]
+fn they_share_the_index_of_a_large_folder() {
+    as_root("they_share_the_index_of_a_large_folder", || {
+        let options = [
+            ["-b", "1024", "-O", "metadata_csum"],
+            ["-b", "1024", "-O", "^metadata_csum"],
+            ["-b", "1024", "-O", "large_dir"],
+            ["-b", "4096", "-O", "metadata_csum"],
+        ];
+        in_threads(
+            "ext4-linux-they_share_the_index_of_a_large_folder",
+            options.len(),
+            |i, judges| {
+                let what = format!("{:?}", options[i]);
+                let args = [&["-q", "-F", "-t", "ext4"], &options[i][..]].concat();
+                // One file with all of the names, so that they fit on the disk.
+                let add = |from: usize, to: usize| {
+                    let mut lines = Vec::new();
+                    for i in from..to {
+                        lines.push(format!("link|/file|/f/{}", name(i)));
+                        if i % 100 == 99 {
+                            lines.push("commit".to_string());
+                        }
+                    }
+                    lines
+                };
+                // Every third name goes, and some change.
+                let thin = |from: usize, to: usize| {
+                    let mut lines = Vec::new();
+                    for i in (from..to).step_by(3) {
+                        lines.push(format!("remove|/f/{}", name(i)));
+                        lines.push(format!("rename|/f/{}|/f/new {i}", name(i + 1)));
+                        if i % 100 == 0 {
+                            lines.push("commit".to_string());
+                        }
+                    }
+                    lines.push("commit".into());
+                    lines
+                };
+                let by_library = |disk: &Arc<Vec<u8>>, lines: Vec<String>| {
+                    let mut machine = Machine::on(disk);
+                    let args: Vec<&str> = std::iter::once("change")
+                        .chain(lines.iter().map(String::as_str))
+                        .collect();
+                    assert_eq!(run(&mut machine, &args, &what), Ok(()), "{what}");
+                    assert!(judges.has_index(&machine.data, "/f"), "{what}");
+                    machine.data
+                };
+                // Linux does without syncs: they take long.
+                let by_linux = |disk: &Arc<Vec<u8>>, lines: Vec<String>| {
+                    let make = |at: &Path| {
+                        let lines = lines.iter().filter(|line| *line != "commit");
+                        lines.for_each(|line| change(at, line));
+                    };
+                    let ((), disk) = judges.mounted(disk, "", make);
+                    assert!(judges.has_index(&disk, "/f"), "{what}");
+                    disk
+                };
+                let mut start = vec!["file|/file".to_string(), "folder|/f".into()];
+                start.extend(add(0, 15_000));
+                let mut disk = by_library(&judges.empty(&args, 64), start);
+                judges.agree(&disk, &what);
+                disk = by_linux(&disk, [thin(0, 9000), add(15_000, 30_000)].concat());
+                disk = by_library(&disk, [thin(12_000, 27_000), add(30_000, 35_000)].concat());
+                let found = judges.agree(&disk, &what);
+                // Of the 24,000 names it went through, a third went.
+                assert_eq!(found.len(), 2 + 35_000 - 8000, "{what}");
+                disk = by_linux(&disk, thin(30_000, 33_000));
+                judges.agree(&disk, &what);
+            },
+        );
+    });
+}
+
 /// Give all in `at` the same time.
 fn stop_time(at: &Path) {
     for entry in fs::read_dir(at).unwrap() {
@@ -630,11 +707,11 @@ fn it_finishes_the_journal_of_linux() {
                 let options = ["", ",data=journal"][seed / kinds.len()];
                 let mut script = Script::new(5000 + seed as u64, kind);
                 let empty = judges.empty(&kind.args, 64);
-                let (copies, _) = judges.mounted(&empty, options, |at| {
+                let (copies, left) = judges.mounted(&empty, options, |at| {
                     let mut copies = Vec::new();
                     let mut open = Vec::new();
                     for _ in 0..4 {
-                        script.lines.clear();
+                        script.clear();
                         for _ in 0..4 {
                             script.changes(10);
                             script.commit();
@@ -648,6 +725,14 @@ fn it_finishes_the_journal_of_linux() {
                     copies
                 });
                 let last = copies.len() - 1;
+                // What Linux changed in the superblock, other than its copies,
+                // is still known if the damage is elsewhere.
+                let clean = judges.finds_superblock(&left, &format!("{}, seed {seed}", kind.name));
+                same(
+                    &walk(&clean, "after Linux"),
+                    &walk(&left, "after Linux"),
+                    "after Linux",
+                );
                 for (i, (disk, wanted)) in copies.into_iter().enumerate() {
                     let what = format!("{}, seed {seed}, copy {i}", kind.name);
                     assert!(
@@ -662,6 +747,8 @@ fn it_finishes_the_journal_of_linux() {
                         same(&walk(&machine.data, what), &wanted, what);
                         machine
                     };
+                    let mended = judges.finds_superblock(&disk, &what);
+                    same(&walk(&mended, &what), &wanted, &what);
                     let machine = finish(&disk, &what);
                     assert!(!machine.log.is_empty(), "{what}");
 

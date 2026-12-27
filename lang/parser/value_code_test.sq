@@ -1,0 +1,35 @@
+// Tests of the interpreter's values as code (value_code.sq).
+use @/run_session_test/{BASICS, session}
+use @/run_value/{bytes_value, list_value}
+
+test "consts show their values as code" {
+    let found = session([BASICS]).built([
+        r"record P { x: Int, y: Str }",
+        r"record None0 { }",
+        r"enum Kind { File, Folder { size: Int }, Link(Str) }",
+        r#"const A = "{{x}}\n""#,
+        r"const B: List<U32> = [u32(1), u32(2)]",
+        r#"const C = P { x: -1, y: "" }"#,
+        r"const D = (Kind.Folder { size: 2 }, Kind.File, Some('a'), 1.5, true)",
+        r#"const E = (bytes([u8(1), u8(255)]), Kind.Link("a"), None0 { })"#,
+        r"const F = bytes(100000)",
+        r"const G = [0].repeat(40000)",
+        r"print(A, B, C, D, E, F, G)",
+    ].join("\n")).expanded()
+    assert_eq(found.iter().map(fn(one) { one.code }).to_list(), [
+        r#"const A = "{{x}}\n""#,
+        r"const B: List<U32> = [u32(1), u32(2)]",
+        r#"const C = P { x: -1, y: "" }"#,
+        r"const D = (Kind.Folder { size: 2 }, Kind.File, Some('a'), 1.5, true)",
+        r#"const E = (bytes([u8(1), u8(255)]), Kind.Link("a"), None0 {})"#,
+        "// F is too long to show",
+        "// G is too long to show",
+    ])
+}
+
+test "what no code writes has none" {
+    assert_eq(list_value([.Nil, .Range { start: 1, end: 3 }]).code(), Ok("[nil, 1..3]"))
+    assert_eq(list_value([.Secret(.Bool(true))]).code(), Err("holds what code cannot write"))
+    assert_eq(bytes_value(bytes(16_384)).code().map(fn(code) { code.byte_len() }), Err("is too long to show"))
+    assert_eq(Value.Integer { width: .U64, n: -1 }.code(), Ok("u64(18446744073709551615)"))
+}

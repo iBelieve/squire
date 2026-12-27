@@ -314,6 +314,52 @@ fn an_iter_it_is_passed_runs_as_it_is_read() {
 }
 
 #[test]
+fn what_a_closure_is_given_runs_no_code() {
+    let counter = |code: &str| format!("{COUNTER}{code}");
+    says(&[
+        // A plain value can neither run code nor change where others see it.
+        (
+            "fn f(rows: List<List<Int>>) -> List<List<Int>> { rows.iter().map(fn(row) { row }).to_list() }",
+            "pure",
+        ),
+        // Not when another function gives it back either.
+        (
+            "fn g(row: List<Int>) -> List<(Int, Int)> { row.iter().enumerate().map(fn(n) { n }).to_list() }\nfn f(rows: List<List<Int>>) -> Int { rows.iter().map(g).to_list().len() }",
+            "pure",
+        ),
+        // Nor once it is kept in an object that changes.
+        (
+            "class Box { var items: List<List<Int>>, var n: Int }\nfn Box.add(self, rows: List<List<Int>>) -> Nil { self.items = rows.iter().map(fn(r) { r }).to_list(); self.n += 1 }\nfn f(rows: List<List<Int>>) -> Int { let b = Box { items: [], n: 0 }; b.add(rows); b.add(rows); b.n }",
+            "pure",
+        ),
+        // An object it is given runs no code as it is read...
+        (
+            &counter("fn f(cs: List<Counter>) -> Int { cs.iter().map(fn(c) { c.n }).to_list().len() }"),
+            "pure",
+        ),
+        // ...but is not the closure's to change.
+        (
+            &counter(
+                "fn f(cs: List<Counter>) -> Int { cs.iter().map(fn(c) { c.bump(); c.n }).to_list().len() }",
+            ),
+            "not pure: it calls Counter.bump, which changes self",
+        ),
+        (
+            &counter(
+                "fn f(cs: List<Counter>) -> Nil { let firsts = cs.iter().map(fn(c) { c }).to_list(); firsts[0].bump() }",
+            ),
+            "not pure: it calls Counter.bump, which changes self",
+        ),
+        (
+            &counter(
+                "fn g(cs: List<Counter>) -> List<Counter> { cs.iter().map(fn(c) { c }).to_list() }\nfn f(cs: List<Counter>) -> Nil { g(cs)[0].bump() }",
+            ),
+            "not pure: it calls Counter.bump, which changes self",
+        ),
+    ]);
+}
+
+#[test]
 fn an_impl_can_come_before_its_trait() {
     let mut session = session(
         "record P { x: Int }\ntrait T { fn a(self) -> Int }\nimpl T for P { fn a(self) -> Int { 2 } }\nfn f(p: P) -> Int { p.a() }",
@@ -459,7 +505,11 @@ fn the_prelude() {
     let block = crate::parser::parse(crate::session::PRELUDE).unwrap();
     let mut found = Vec::new();
     for stmt in &block.stmts {
-        if let StmtKind::Fn(def) = &stmt.kind {
+        // A function with a comptime parameter is checked in its copies, so
+        // `:type` says only its signature.
+        if let StmtKind::Fn(def) = &stmt.kind
+            && !def.source.contains("<comptime ")
+        {
             let line = pure(&mut session, def.name.as_ref().unwrap());
             if !line.ends_with("is pure") {
                 found.push(line);
@@ -470,15 +520,19 @@ fn the_prelude() {
 List.sort_by is pure if its arguments are
 Iter.map is pure if its arguments are
 Iter.filter is pure if its arguments are
+Iter.flatten is pure if its arguments are
 Iter.take is pure if its arguments are
 Iter.skip is pure if its arguments are
 Iter.chunks is pure if its arguments are
 Iter.enumerate is pure if its arguments are
 Iter.zip is pure if its arguments are
+Iter.zip_bytes is pure if its arguments are
 Iter.reduce is pure if its arguments are
 Iter.sum is pure if its arguments are
 Iter.count is pure if its arguments are
 Iter.find is pure if its arguments are
+Iter.position is pure if its arguments are
+Iter.first is pure if its arguments are
 Iter.any is pure if its arguments are
 Iter.all is pure if its arguments are
 Iter.to_list is pure if its arguments are
@@ -492,8 +546,23 @@ Set.from is pure if its arguments are
 Set.insert is not pure: it calls Map.insert, which changes self
 Set.remove is not pure: it calls Map.remove, which changes self
 Set.clear is not pure: it calls Map.clear, which changes self
+Lock.hold is not pure: it calls __finish
+finish is not pure: it calls __finish
+first_of is not pure: it calls __stop_others
+__wait is not pure: it lets other tasks run
+__limit_cleanup is not pure: it calls __cleanup_limit
+Task.result is not pure: it calls Task.done, which lets other tasks run
+Task.stop is not pure: it calls __end
+Task.done is not pure: it lets other tasks run
+Task.drop is not pure: it calls __end
 Stream.next is not pure: it runs what writes the Stream
 Stream.drop is not pure: it ends what writes the Stream
+pipe is not pure: it calls PipeReader.items, which lets other tasks run
+PipeReader.items is not pure: it lets other tasks run
+PipeReader.drop is not pure: it changes self
+Sender.send is not pure: it lets other tasks run
+Sender.end is not pure: it changes self
+Sender.drop is not pure: it changes self
 Option.map is pure if its arguments are
 Option.and_then is pure if its arguments are
 Option.ok_or is pure if its arguments are

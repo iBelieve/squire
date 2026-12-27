@@ -1,0 +1,48 @@
+// Tests of structs.sq.
+use @/types/INT
+
+test "fields leave no gaps, and a tag stays first" {
+    let order = fn(kinds: List<Str>, fixed: Int) { Layout.new(fields(kinds), fixed).order }
+    assert_eq(order(["int", "ref", "u8", "u32"], 0), [1, 0, 3, 2])
+    assert_eq(order(["int", "int"], 0), [0, 1])
+    assert_eq(order(["bool", "ref", "s16"], 1), [0, 2, 1])
+    assert_eq(order(["bool", "vector"], 0), [0, 1])
+    assert_eq((Field.tag(2).size(), Field.tag(300).size()), (1, 4))
+}
+
+test "a struct's fields are written as it keeps them" {
+    let sink = Sink.new()
+    Layout.new(fields(["int", "s16", "u32", "bool"]), 0).write(sink)
+    assert_eq(sink.finish().bytes, bytes([4, 0x7f, 0, 0x7e, 0, 0x77, 1, 0x78, 0]))
+}
+
+test "code reads and makes structs as they are kept" {
+    // Kept as its u32, int, s16 and bool.
+    let layouts = Map.from([(5, Layout.new(fields(["int", "s16", "u32", "bool"]), 0)), (6, Layout.new(fields(["int", "u32"]), 2))].iter())
+    let after = fn(op: Op) { packed([op], layouts, [Val.I32]) }
+    let place = fn(field: Int) { after(.Get { ty: 5, field }).0 }
+    assert_eq((place(0), place(1)), ([.Get { ty: 5, field: 1 }], [.GetSmall { ty: 5, field: 2, is_signed: true }, EXTEND]))
+    assert_eq((place(2), place(3)), ([.Get { ty: 5, field: 0 }, EXTEND_U], [.GetSmall { ty: 5, field: 3, is_signed: false }]))
+    assert_eq(after(.Set { ty: 5, field: 1 }).0, [WRAP, .Set { ty: 5, field: 2 }])
+    assert_eq(after(.Set { ty: 7, field: 1 }), ([.Set { ty: 7, field: 1 }], [.I32]))
+    assert_eq(after(.New(6)).0, [WRAP, .New(6)])
+    let (code, locals) = packed([.New(5), .New(5)], layouts, [.I32])
+    assert_eq(locals, [.I32, .I32, .I64, .I64, .I64])
+    let sets: List<Op> = [.LocalSet(1), .LocalSet(2), .LocalSet(3), .LocalSet(4)]
+    let gets: List<Op> = [.LocalGet(2), WRAP, .LocalGet(4), .LocalGet(3), WRAP, .LocalGet(1), .New(5)]
+    assert_eq(code, sets + gets + sets + gets)
+}
+
+fn fields(kinds: List<Str>) -> List<Field> {
+    kinds.iter().map(fn(kind) {
+        match kind {
+            "ref" => Field.plain(.Ref(9), false),
+            "bool" => Field.new(.Bool, .I32, false),
+            "u8" => Field.new(.Integer(.U8), .I64, false),
+            "s16" => Field.new(.Integer(.S16), .I64, true),
+            "u32" => Field.new(.Integer(.U32), .I64, false),
+            "vector" => Field.plain(.V128, false),
+            _ => Field.new(INT, .I64, false),
+        }
+    }).to_list()
+}

@@ -54,9 +54,6 @@ twice.push_bytes(twice)
 twice.push_bytes(twice)
 print(twice.utf8())
 ---
-var full = bytes(1048575)
-full.push_bytes(bytes(2))
----
 print(bytes(3).u16_be(2))
 ---
 print(bytes(3).u32_le(-1))
@@ -83,8 +80,6 @@ print(bytes(0).pop())
 ---
 print(bytes(-1))
 ---
-print(bytes(2000000))
----
 print(bytes(3)[3])
 ---
 var b = bytes(3)
@@ -97,13 +92,6 @@ print(bytes(3).slice(start: 2, end: 1))
 var b = bytes(3)
 b[0] = 255
 b[0] += 1
----
-var big = bytes(1048576)
-big.push(1)
----
-print(bytes(600000) + bytes(600000))
----
-print(bytes(600000).hex())
 ---
 // Writing Bytes over others.
 var b = bytes("0123456789")

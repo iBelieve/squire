@@ -6,12 +6,12 @@
 // can change, or be committed, until `Volume.abort` takes all changes since
 // the last commit back.
 use @/attributes/{Attribute, SUM_AT, block_sum, check_attribute, files_of, laid_out, with_one_less}
-use @/directory/{add, check_name, first_block, next_block, remove, with_parent}
-use @/directory/{has_tail, with_new_sum, with_tail, without_tail}
+use @/directory/{check_name, first_block, with_new_sum, with_parent}
 use @/extents/{Piece, Tree, empty_root}
-use @/inode/{Base, INDEXED, IN_BLOCKS, Inode, Kind, new_inode, sealed, stamp}
-use @/journal/{Journal, MAX_JOURNAL}
-use @/superblock/{Superblock, has_errors}
+use @/groups/Reserved
+use @/inode/{Base, IN_BLOCKS, Inode, Kind, new_inode, sealed, stamp}
+use @/journal/Journal
+use @/superblock/{START, Superblock, has_errors, lost_superblock}
 use @/volume/{ROOT, Volume, volume}
 use @/blocks/BlockNumber
 use disk/Disk
@@ -21,7 +21,7 @@ use disk/Disk
 const MAX_LINKS = 65000
 
 /// Where a file can end: extents count its blocks in 32 bits.
-const MAX_BLOCKS = 0xffff_ffff
+pub const MAX_BLOCKS = 0xffff_ffff
 
 /// What the modes of new files and folders say: their owner may read and
 /// write them, and others read them.
@@ -29,29 +29,18 @@ const FILE_MODE = 0x1a4
 const FOLDER_MODE = 0x1ed
 
 /// The file system on `disk`, to read it and write to it, after finishing
-/// what a crash left in its journal, and removing the files that were only
-/// there until a program closed them. Or why it cannot be written to: `open`
-/// may still read it.
+/// what a crash left in its journal, writing the first superblock again if it
+/// was damaged and all of it is known (copies.sq), and removing the files that
+/// were only there until a program closed them. Or why it cannot be written
+/// to: `open` may still read it.
 pub fn Volume<D>.open_to_write(disk: D) -> Result<Volume<D>, Str> {
     let found = volume(disk, Superblock.read(disk, true)?, None)
-    let layout = found.superblock
-    let file = found.inode(layout.journal)?
-    if !file.has_extents {
-        return Err("the file system's journal has no extents, as those of ext3 do not")
+    let places = found.journal_places()?
+    if let .Mended { raw } = found.superblock.first {
+        found.blocks.queue(START, raw)?
+        found.blocks.flush()?
     }
-    var places: List<BlockNumber> = []
-    for piece in Tree.read(found.blocks, file.map, file.seed)?.pieces {
-        if piece.block != places.len() {
-            return Err("the file system's journal is damaged")
-        }
-        if places.len() + piece.count > MAX_JOURNAL {
-            return Err("the file system's journal is too large, or damaged")
-        }
-        for place in piece.start..piece.start + piece.count {
-            places.push(BlockNumber(place))
-        }
-    }
-    let journal = Journal.open(found.blocks, places, sound: layout.sound)?
+    let journal = Journal.open(found.blocks, places, sound: !(found.superblock.first is .Lost))?
     let result = replayed(disk, journal)
     // Even if it cannot be written to, it can be read now: unless the disk
     // failed, and the journal has changes again.
@@ -67,6 +56,9 @@ pub fn Volume<D>.open_to_write(disk: D) -> Result<Volume<D>, Str> {
 /// else, may be new.
 fn replayed<D: Disk>(disk: D, journal: Journal) -> Result<Volume<D>, Str> {
     let made = volume(disk, Superblock.read(disk, true)?, Some(journal))
+    if !(made.superblock.first is .Sound) {
+        return lost_superblock()
+    }
     if made.superblock.has_errors {
         return has_errors()
     }
@@ -100,21 +92,39 @@ pub fn Volume<D>.commit(self) -> Result<Nil, Str> {
 pub fn Volume<D>.abort(self) -> Nil {
     self.blocks.forget_all()
     self.failed = None
+    self.indexed = 0
 }
 
 /// How many more blocks the transaction under way can change. A change of a
-/// file takes those of its contents, and some 10 to 20 more.
+/// file takes those of its contents, and some 10 to 20 more. If it gives a
+/// folder an index (names.sq), the blocks for that do not count: some of the
+/// journal is kept for them.
 pub fn Volume<D>.room(self) -> Int {
     match self.journal {
-        Some(journal) => max(0, journal.capacity() - self.blocks.changed.len()),
+        Some(journal) => {
+            let others = self.blocks.changed.len() - self.indexed
+            max(0, journal.capacity() - self.room_for_indexes() - others)
+        }
         None => 0,
     }
 }
 
+/// How many of the blocks that a transaction can change are only for giving
+/// folders an index.
+pub fn Volume<D>.room_for_indexes(self) -> Int {
+    self.journal.map(fn(journal) { journal.capacity() / 3 }).unwrap_or(0)
+}
+
 const READ_ONLY = "the volume was opened only to read it"
 
+/// Whether the disk failed in a commit: then nothing more can change until
+/// the volume is opened again.
+pub fn Volume<D>.is_broken(self) -> Bool {
+    self.journal.map(fn(journal) { journal.broken }).unwrap_or(false)
+}
+
 /// Fail unless changes can be made.
-fn Volume<D>.writable(self) -> Result<Nil, Str> {
+pub fn Volume<D>.writable(self) -> Result<Nil, Str> {
     match (self.failed, self.journal) {
         (Some(why), _) => Err(why),
         (_, None) => Err(READ_ONLY),
@@ -129,7 +139,7 @@ fn Volume<D>.writable(self) -> Result<Nil, Str> {
 }
 
 /// `result`, of a change: after an error, no more can follow it.
-fn Volume<D>.changed<T>(self, result: Result<T, Str>) -> Result<T, Str> {
+pub fn Volume<D>.changed<T>(self, result: Result<T, Str>) -> Result<T, Str> {
     match result {
         Ok(_) => {}
         Err(why) => { self.failed = Some(self.failed.unwrap_or(why)) }
@@ -184,7 +194,13 @@ pub fn Volume<D>.overwrite(self, file: Inode, start: Int, data: Bytes) -> Result
 /// Make all that `overwrite` wrote durable.
 pub fn Volume<D>.flush(self) -> Result<Nil, Str> {
     self.writable()?
-    self.blocks.flush()
+    let result = self.blocks.flush()
+    if result is Err(_) {
+        // The disk may have lost what it was sent, and not say so again at the
+        // next flush.
+        self.reserved = Reserved()
+    }
+    result
 }
 
 /// Make `file` `size` bytes long: what is past them is gone, and what is
@@ -241,7 +257,7 @@ fn Volume<D>.now_of_kind(self, inode: Inode, kind: Kind) -> Result<Inode, Str> {
     Ok(now)
 }
 
-fn Volume<D>.base(self, number: Int) -> Result<Base, Str> {
+pub fn Volume<D>.base(self, number: Int) -> Result<Base, Str> {
     Base.from_bytes(self.raw_inode(number)?, 0)
 }
 
@@ -261,7 +277,7 @@ pub fn Volume<D>.put_inode(self, number: Int, own raw: Bytes) -> Result<Nil, Str
 
 /// Change inode `number`'s fields from `base` to `new`, now. `contents` says
 /// whether the file's contents changed.
-fn Volume<D>.put_base(self, number: Int, new: Base, contents: Bool) -> Result<Nil, Str> {
+pub fn Volume<D>.put_base(self, number: Int, new: Base, contents: Bool) -> Result<Nil, Str> {
     var raw = self.raw_inode(number)?
     new.write_to(raw, 0)
     self.put_inode(number, stamp(raw, self.now, contents)?)
@@ -269,7 +285,7 @@ fn Volume<D>.put_base(self, number: Int, new: Base, contents: Bool) -> Result<Ni
 
 /// Write `tree` as the extents of inode `number`, which has `size` bytes
 /// now.
-fn Volume<D>.put_tree(self, number: Int, tree: Tree, size: Int) -> Result<Nil, Str>
+pub fn Volume<D>.put_tree(self, number: Int, tree: Tree, size: Int) -> Result<Nil, Str>
     requires size >= 0
 {
     let block_size = self.superblock.block_size
@@ -326,7 +342,7 @@ fn Volume<D>.write_to(self, inode: Inode, start: Int, data: Bytes) -> Result<Ino
 }
 
 /// Write `data` in the file or folder `file` from byte `start` on.
-fn Volume<D>.put_contents(self, file: Inode, start: Int, data: Bytes) -> Result<Nil, Str>
+pub fn Volume<D>.put_contents(self, file: Inode, start: Int, data: Bytes) -> Result<Nil, Str>
     requires start >= 0 && data.len() > 0
 {
     let size = self.superblock.block_size
@@ -381,7 +397,7 @@ fn Volume<D>.resize(self, inode: Inode, length: Int) -> Result<Inode, Str> {
 }
 
 /// Take what is past byte `length` out of `tree`, a file's extents.
-fn Volume<D>.cut(self, tree: Tree, length: Int) -> Result<Nil, Str>
+pub fn Volume<D>.cut(self, tree: Tree, length: Int) -> Result<Nil, Str>
     requires length >= 0
 {
     let size = self.superblock.block_size
@@ -409,7 +425,8 @@ pub fn Volume<D>.cut_at_end(self, file: Inode) -> Result<Nil, Str> {
     Ok(nil)
 }
 
-fn Volume<D>.make(self, folder: Inode, name: Str, kind: Kind) -> Result<Inode, Str> {
+/// Make the empty file or folder `name` in `folder`.
+pub fn Volume<D>.make(self, folder: Inode, name: Str, kind: Kind) -> Result<Inode, Str> {
     let is_folder = kind == .Folder
     let parent = self.now_of_kind(folder, .Folder)?
     let (group, _) = self.group_of(parent.number)?
@@ -441,78 +458,8 @@ fn Volume<D>.add_links(self, inode: Inode, more: Int) -> Result<Nil, Str> {
     self.put_base(inode.number, Base { links: u16(after), ..base }, false)
 }
 
-fn taken<T>(name: Str) -> Result<T, Str> {
+pub fn taken<T>(name: Str) -> Result<T, Str> {
     Err("there is something named '{name}' already")
-}
-
-/// Put the name `name` for inode `number` in `folder`.
-fn Volume<D>.enter(self, folder: Inode, name: Str, number: Int, kind: Kind) -> Result<Nil, Str> {
-    check_name(name)?
-    if self.lookup(folder, name)? is Some(_) {
-        return taken(name)
-    }
-    let wanted = bytes(name)
-    var next = 0
-    while let Some((i, block)) = self.folder_block(folder, next)? {
-        match add(block: bytes(block), name: wanted, number, kind)? {
-            Some(new) => { return self.put_entries(folder, i, new) }
-            None => {}
-        }
-        next = i + 1
-    }
-    let size = self.superblock.block_size
-    self.put_entries(folder, (folder.size + size - 1) / size, next_block(wanted, number, kind, self.entries_size()))
-}
-
-/// Make `data`, entries without a checksum, block `i` of `folder`.
-fn Volume<D>.put_entries(self, folder: Inode, i: Int, data: Bytes) -> Result<Nil, Str>
-    requires i >= 0 && data.len() == self.entries_size()
-{
-    let whole = if self.superblock.seed == None { bytes(data) } else { with_tail(data, folder.seed) }
-    self.put_contents(self.inode(folder.number)?, i * self.superblock.block_size, whole)?
-    // An index of the names would have to change too. Without one, programs
-    // go through all of them, and the index's blocks have none.
-    let base = self.base(folder.number)?
-    if base.flags & INDEXED != 0 {
-        self.put_base(folder.number, Base { flags: base.flags & !INDEXED, ..base }, true)?
-        if self.superblock.seed != None {
-            self.end_index(self.inode(folder.number)?)?
-        }
-    }
-    Ok(nil)
-}
-
-/// Give the blocks that had the index of `folder` a checksum where those of
-/// entries have it.
-fn Volume<D>.end_index(self, folder: Inode) -> Result<Nil, Str> {
-    var i = 0
-    while i < self.blocks_of(folder) {
-        let run = self.run(folder, i)?
-        if let Some(at) = run.start {
-            let block = self.blocks.block(at, .Entries { seed: folder.seed })?
-            if !has_tail(block) {
-                self.blocks.put(at, with_tail(without_tail(block)?, folder.seed))
-            }
-            i += 1
-        } else {
-            i += run.count
-        }
-    }
-    Ok(nil)
-}
-
-/// Take the name `name` out of `folder`.
-fn Volume<D>.leave(self, folder: Inode, name: Str) -> Result<Nil, Str> {
-    let wanted = bytes(name)
-    var next = 0
-    while let Some((i, block)) = self.folder_block(folder, next)? {
-        match remove(block: bytes(block), name: wanted)? {
-            Some(new) => { return self.put_entries(folder, i, new) }
-            None => {}
-        }
-        next = i + 1
-    }
-    Err("there is nothing named '{name}'")
 }
 
 fn Volume<D>.link_to(self, inode: Inode, folder: Inode, name: Str) -> Result<Nil, Str> {

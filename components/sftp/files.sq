@@ -1,0 +1,84 @@
+// The files in the store, through its zones.
+use squire:storage/Zones
+use @/item/Item
+use @/messages/{Failure, failure, no_file}
+use @/path/{Path, ZONES}
+
+/// The folder at `path`, which has to be in a zone or one.
+fn folder(path: Path) -> Result<Folder, Str> {
+    let zone = match path.names.first() {
+        Some("system") => Zones.system()?,
+        Some("user") => Zones.user()?,
+        _ => return Err("this is in no zone"),
+    }
+    if path.names.len() == 1 { Ok(zone) } else { zone.open_folder(in_zone(path)) }
+}
+
+/// The path from its zone on.
+fn in_zone(path: Path) -> Str
+    requires path.names.len() > 0
+{
+    path.names[1..path.names.len()].join("/")
+}
+
+/// What is at `path`.
+pub fn stored(path: Path) -> Result<Item, Failure> {
+    if path.names.len() == 0 {
+        return Ok(Item.top("/"))
+    }
+    let parent = path.folder()
+    if parent.names.len() == 0 {
+        return if ZONES.contains(path.name()) { Ok(Item.top(path.name())) } else { no_file() }
+    }
+    // The parents first: the store's errors do not say what is missing.
+    if !stored(parent)?.is_folder() {
+        return no_file()
+    }
+    for item in items(parent)? {
+        if item.name == path.name() {
+            return Ok(item)
+        }
+    }
+    no_file()
+}
+
+/// What is in the folder at `path`.
+pub fn items(path: Path) -> Result<List<Item>, Failure> {
+    if path.names.len() == 0 {
+        return Ok(ZONES.iter().map(fn(zone) { Item.top(zone) }).to_list())
+    }
+    let entries = folder(path).map_err(failure)?.entries().map_err(failure)?
+    Ok(entries.iter().map(fn(entry) {
+        let size = entry.file.map(fn(file) { int(file.size) })
+        Item { name: entry.name, size: size, modified: entry.modified.map(fn(seconds) { int(seconds) }) }
+    }).to_list())
+}
+
+/// The contents of the file at `path`.
+pub fn contents(path: Path) -> Result<Stream<Bytes, Str>, Failure> {
+    let file = folder(path.folder()).map_err(failure)?.open_file(path.name(), create: false).map_err(failure)?
+    (await file.read()).map_err(failure)
+}
+
+/// Save `data` as a new version of the file at `path`.
+pub fn save(path: Path, own data: Stream<Bytes, Str>) -> Result<Nil, Failure> {
+    let _ = (await folder(path.folder()).map_err(failure)?.save(path.name(), data)).map_err(failure)?
+    Ok(nil)
+}
+
+pub fn make_folder(path: Path) -> Result<Nil, Failure> {
+    drop(folder(path.folder()).map_err(failure)?.create_folder(path.name()).map_err(failure)?)
+    Ok(nil)
+}
+
+pub fn remove(path: Path) -> Result<Nil, Failure> {
+    folder(path.folder()).map_err(failure)?.remove(path.name()).map_err(failure)
+}
+
+pub fn rename(from: Path, to: Path) -> Result<Nil, Failure> {
+    if from.names[0] != to.names[0] {
+        return Err(failure("a file cannot move to another zone"))
+    }
+    let zone = Path { names: from.names[0..1], is_folder: true }
+    folder(zone).map_err(failure)?.rename(old_path: in_zone(from), new_path: in_zone(to)).map_err(failure)
+}

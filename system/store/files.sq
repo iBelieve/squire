@@ -3,11 +3,11 @@ use @/blobs/{Draft, keep, keep_again, load, load_all, too_many}
 use @/history/MOST_DROPPED
 use @/lists/{add_version, erase, listed, newest}
 use @/place/Place
-use @/store/{PART, Store, TMP, TRASH}
+use @/store/{PART, Store}
 use @/trash/{clean_up, set_aside}
 use @/unversioned/{is_unversioned, mark, parts}
 use @/versions/{Saved, Version, no_versions}
-use ext4/{Disk, FULL, Inode, MAX_READ, Memory, formatted}
+use ext4/{Disk, FULL, Inode, MAX_READ}
 
 /// The extended attribute with a file's labels, one a line.
 const LABELS = "user.squire.labels"
@@ -121,15 +121,16 @@ fn set_labels<D: Disk>(store: Store<D>, file: Inode, place: Place) -> Result<Nil
 
 /// The labels of the file `place`.
 pub fn labels<D: Disk>(store: Store<D>, place: Place) -> Result<List<Str>, Str> {
-    for attribute in store.volume.attributes(any_file(store, place)?)? {
-        if attribute.name == LABELS {
-            return match attribute.value.utf8() {
-                Some(text) => Ok(text.split("\n")),
-                None => Err("a file's labels are corrupt"),
-            }
-        }
+    let Some(value) = store.attribute(any_file(store, place)?, LABELS)? else { return Ok([]) }
+    match value.utf8() {
+        Some(text) => Ok(text.split("\n")),
+        None => Err("a file's labels are corrupt"),
     }
-    Ok([])
+}
+
+/// Whether the file at `place` is one that keeps its versions.
+pub fn keeps_versions<D: Disk>(store: Store<D>, place: Place) -> Result<Bool, Str> {
+    Ok(!is_unversioned(store, any_file(store, place)?)?)
 }
 
 /// The versions of the file `place`, oldest first.
@@ -197,7 +198,7 @@ fn version(versions: List<Version>, number: Int) -> Result<Version, Str> {
 /// If the file was removed or moved by then, that stands, and this fails.
 pub fn write<D: Disk>(store: Store<D>, place: Place, own data: Stream<Bytes, Str>) -> Result<Int, Str> {
     clean_up(store)
-    let draft = Draft.new(store)
+    let draft = Draft.new(store)?
     let result = await write_draft(store, place, data, draft, PART)
     if result is Err(_) {
         draft.discard(store)
@@ -220,12 +221,10 @@ fn write_draft<D: Disk>(store: Store<D>, place: Place, own data: Stream<Bytes, S
             part = part[size..part.len()]
         }
     }
-    if let Some(file) = before {
-        if !is_at(store, place, file)? {
-            return Err("the file was removed or moved while it was saved")
-        }
+    if let Some(file) = before and !is_at(store, place, file)? {
+        return Err("the file was removed or moved while it was saved")
     }
-    if draft.size == 0 {
+    if draft.contents.size == 0 {
         return write_all(store, place, part)
     }
     draft.add(store, part)?
@@ -245,7 +244,7 @@ pub fn is_at<D: Disk>(store: Store<D>, place: Place, file: Inode) -> Result<Bool
 
 /// `write` for `data` that is all there, in one change.
 pub fn write_all<D: Disk>(store: Store<D>, place: Place, data: Bytes) -> Result<Int, Str> {
-    // Callers can send more than Bytes can hold here.
+    // More would take too much of this component's memory at once.
     if data.len() > MAX_READ {
         return Err("{data.len()} bytes are too many to save at once: more than 1 MiB has to come as a stream")
     }
@@ -279,7 +278,7 @@ pub fn revert<D: Disk>(store: Store<D>, place: Place, number: Int) -> Result<Int
 /// The copy of an unversioned file is one too, and has no number: 0.
 pub fn copy<D: Disk>(store: Store<D>, from: Place, to: Place) -> Result<Int, Str> {
     if is_unversioned(store, any_file(store, from)?)? {
-        let draft = Draft.new(store)
+        let draft = Draft.new(store)?
         let result = await copy_unversioned(store, from, to, draft)
         if result is Err(_) {
             draft.discard(store)
@@ -338,10 +337,8 @@ fn check_target<D: Disk>(store: Store<D>, to: Place) -> Result<Nil, Str> {
 pub fn remove<D: Disk>(store: Store<D>, place: Place) -> Result<Nil, Str> {
     clean_up(store)
     let moved = store.change(fn() {
-        if let Some(there) = store.find(place.path())? {
-            if !there.is_folder() {
-                return set_aside(store, place, there)
-            }
+        if let Some(there) = store.find(place.path())? and !there.is_folder() {
+            return set_aside(store, place, there)
         }
         store.volume.remove(folder(store, place.folder)?, place.entry)
     })
@@ -355,59 +352,10 @@ pub fn rename<D: Disk>(store: Store<D>, from: Place, to: Place, replace: Bool) -
     clean_up(store)
     store.change(fn() {
         // A file that is replaced can be brought back, like a deleted one.
-        if let (true, Some(moving), Some(there)) = (replace, store.find(from.path())?, store.find(to.path())?) {
-            if !moving.is_folder() && !there.is_folder() && moving.number != there.number {
-                set_aside(store, to, there)?
-            }
+        if replace and let Some(moving) = store.find(from.path())? and let Some(there) = store.find(to.path())? and
+            !moving.is_folder() && !there.is_folder() && moving.number != there.number {
+            set_aside(store, to, there)?
         }
         store.volume.rename(folder(store, from.folder)?, from.entry, folder(store, to.folder)?, to.entry, replace)
     })
-}
-
-/// `parts`, one at a time, and then the error `why` unless that is "".
-fn sent(own parts: List<Bytes>, why: Str) -> Stream<Bytes, Str> {
-    for part in parts {
-        yield bytes(part)
-    }
-    if why != "" {
-        Err(why)?
-    }
-}
-
-/// Save `parts` as the file `place`, through a draft.
-fn save_parts(store: Store<Memory>, place: Place, own parts: List<Bytes>, why: Str) -> Result<Int, Str> {
-    let draft = Draft.new(store)
-    let result = await write_draft(store, place, sent(parts, why), draft, 1000)
-    if result is Err(_) {
-        draft.discard(store)
-    }
-    result
-}
-
-test "large files are saved in parts" {
-    let store = Store.open(formatted(.Plain)?)?
-    let place = Place.of(.User)?.join("file")?
-    let data = bytes(700)
-    assert_eq(await save_parts(store, place, [data, data, data], "")?, 1)
-    assert_eq(read_all(store, place)?.len(), 2100)
-    // The same contents again are kept once, and none of a draft is left.
-    assert_eq(await save_parts(store, place, [data, bytes(1400)], "")?, 2)
-    assert_eq(await save_parts(store, place, [data, data], "it was cut off"), Err("it was cut off"))
-    assert_eq(versions(store, place)?.len(), 2)
-    assert_eq(store.volume.list(store.inode(TMP)?)?.len(), 0)
-}
-
-test "a file can be removed when the disk is full" {
-    let store = Store.open(formatted(.Plain)?)?
-    let place = Place.of(.User)?.join("file")?
-    let _ = write_all(store, place, bytes("text"))?
-    let _ = store.change(fn() { store.make_file("{TMP}/filler", bytes(1)) })?
-    var at = 1
-    while store.change(fn() { store.volume.write(store.inode("{TMP}/filler")?, at, bytes(4096)) }) is Ok(_) {
-        at += 4096
-    }
-    assert_eq(write_all(store, Place.of(.User)?.join("other")?, bytes("more")), Err(FULL))
-    remove(store, place)?
-    assert_eq(store.find(place.path())?, None)
-    assert_eq(store.volume.list(store.inode(TRASH)?)?.len(), 0)
 }

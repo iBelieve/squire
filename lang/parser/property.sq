@@ -1,0 +1,282 @@
+// Property tests: a function that says what is true of it is tried with made-up arguments, in
+// `squire test`, with no test written for it.
+//
+// ```text
+// fn middle(low: Int, high: Int) -> Int
+//     requires low <= high
+//     ensures low <= result && result <= high
+// { (low + high) / 2 + 1 }
+// ```
+//
+// fails, and the arguments it fails with are made as small as they get:
+//
+// ```text
+// FAIL  :1: middle(low: 0, high: 0)
+//       middle ensures low <= result && result <= high, but low is 0 and result is 1 and high is 0
+//       in middle, :1
+//       to keep it as a test: test "middle" { let _ = middle(low: 0, high: 0) }
+// ```
+//
+// What is tried is each function with a `requires`, `ensures` or `symmetric`, or that takes or
+// gives something of a type with rules (a `where` or an `invariant`), if
+//
+// - it does nothing outside its arguments (purity.sq), so that calling it a few hundred times is
+//   harmless, and
+// - its arguments can be made up (making.sq). A function, a Stream or a resource cannot; a
+//   class's object can if the class has an `invariant`, which says which there are, or a `new`.
+//
+// Arguments that break what it `requires` are left out. Those that are left must not make it
+// fail, in any way: not its own `ensures`, nor what another function that it calls requires, nor
+// an index out of range. Numbers that overflow are the exception, as is running into a limit of
+// the interpreter's.
+use @/known/TypeInfo
+use @/made/Made
+use @/making/{Caller, Maker}
+use @/package/Placed
+use @/purity/Purity
+use @/rules/{claims_of, is_check}
+use @/run_compare/Comparing
+use @/run_session/Failure
+use @/run_value/Value
+use @/scope/{method_parts, own_name}
+use @/tree/Function
+use @/types/{INT, Ty}
+
+/// How many calls to try, of how many made-up at most, and how much they may do in all, in the
+/// interpreter's steps.
+let CALLS = 200
+let TRIES = 2_000
+let STEPS = 2_000_000
+/// How much one call may do.
+pub let CALL_STEPS = 100_000
+/// How many smaller versions of a call that fails to try.
+let SMALLER = 5_000
+let SMALLER_STEPS = 10_000_000
+
+/// The errors of what is no fault of the function's, and those of running into a limit
+/// (run_limits.sq).
+let NO_FAULT = ["overflow", "does not fit in ", " has no value yet", "a test cannot call ", "todo: ", "can hold at most ", "stopped after ", "printed more than ", "nested too deeply", "too big to compare", "too big to hash"]
+
+/// A function to try.
+pub record Property {
+    def: Function,
+    /// Its parameters' types, with Int for its type parameters.
+    params: List<Ty>,
+    /// Whether its result can be compared with another.
+    compares: Bool,
+}
+
+/// What came of trying a function.
+pub record Tried { name: Str, line: U32, result: TriedResult }
+
+pub enum TriedResult {
+    /// It held for all calls.
+    Held,
+    /// No made-up arguments were what it requires.
+    NoCall,
+    Broken(BrokenCall),
+}
+
+/// A call that breaks what a function says.
+pub record BrokenCall {
+    /// The call, as code: `middle(low: 0, high: 0)`.
+    call: Str,
+    message: Str,
+    within: List<(Str, Option<U32>)>,
+    /// A test that fails as the call does.
+    test: Str,
+}
+
+/// What a call did.
+enum Did {
+    Gave(Value),
+    /// It broke what the function requires, or failed in a way that is no fault of its.
+    Nothing,
+    Broke(Failure),
+}
+
+/// The functions of `program`, a program's own checked code, to try.
+pub fn properties(program: List<Placed>, purity: Purity) -> List<Property> {
+    var defs: List<Function> = []
+    for one in program {
+        match one.stmt.kind {
+            .Fn(def) => defs.push(def),
+            .Impl(def) => defs.push_all(def.methods),
+            _ => {}
+        }
+    }
+    defs.iter().filter(fn(def) { !is_check(def) && !def.is_copy() }).map(fn(def) { property(def, purity) }).flatten().to_list().sort_by(fn(one) { one.def.at })
+}
+
+/// Its name, as its file calls it.
+pub fn Property.name(self) -> Str { own_name(self.def.title()) }
+
+/// The function, if it says something of itself that can be tried.
+fn property(def: Function, purity: Purity) -> Option<Property> {
+    let scheme = purity.checker.known.globals.get(def.title())?.scheme
+    let .Fn { params: types, ret, .. } = scheme.ty else { return None }
+    // An Int has these.
+    let fits_ints = scheme.bounds.iter().all(fn(traits) { traits.iter().all(fn(one) { ["Eq", "Ord", "Hash"].contains(one) }) })
+    if types.len() == 0 || !fits_ints || def.requires.len() > 0 {
+        return None
+    }
+    let ints = [INT].repeat(scheme.params.len())
+    let params = types.iter().map(fn(ty) { ty.with_params(ints) }).to_list()
+    let has_rules = fn(ty: Ty) { purity.any_type(ty, fn(info) { info.rules.len() > 0 }) }
+    let says = claims_of(def).len() > 0 || def.symmetric.len() > 0 || params.iter().any(has_rules) || has_rules(ret)
+    if !says || !purity.stays_inside(def.title()) || !params.iter().all(fn(ty) { purity.can_make(ty) }) {
+        return None
+    }
+    // An object is only equal to itself.
+    Some(Property { def, params, compares: !purity.any_type(ret, fn(info) { info.is_class }) })
+}
+
+/// Whether `fits` is true for the type `ty`, or for one that its values can hold.
+fn Purity.any_type(self, ty: Ty, fits: sync fn(TypeInfo) -> Bool) -> Bool {
+    var seen: Set<Str> = Set()
+    var pending = [ty]
+    while pending.len() > 0 {
+        let one = pending.pop()
+        pending.push_all(one.parts())
+        if let .Named { name, .. } = one and !seen.contains(name) and let Some(info) = self.checker.known.types.get(name) {
+            seen.insert(name)
+            if fits(info) {
+                return true
+            }
+            pending.push_all(info.body.types())
+        }
+    }
+    false
+}
+
+/// Call the function with made-up arguments.
+pub fn Caller.try_out(self, property: Property) -> Tried {
+    let result = self.tries(property)
+    Tried { name: property.name(), line: property.def.at.line, result }
+}
+
+fn Caller.tries(self, property: Property) -> TriedResult {
+    let maker = Maker.of(self, property.def)
+    // What is in stock is made once, and is not this function's to pay.
+    let _ = maker.args(property.params)
+    let end = self.spent + STEPS
+    var held = 0
+    for _ in 0..TRIES {
+        if let Some(args) = maker.args(property.params) {
+            match self.breaks(property, args) {
+                .Held => { held += 1 }
+                .NoCall => {}
+                .Broken(broken) => return .Broken(self.smallest(property, args, broken)),
+            }
+        }
+        if held == CALLS || self.spent > end {
+            break
+        }
+    }
+    if held == 0 { .NoCall } else { .Held }
+}
+
+/// Whether the function does what it says with these arguments, if it says what it does with
+/// them.
+fn Caller.breaks(self, property: Property, args: List<Made>) -> TriedResult {
+    let given = match self.does(property, args) {
+        .Gave(value) => value,
+        .Nothing => return .NoCall,
+        .Broke(failure) => return .Broken(self.broken(property, args, failure)),
+    }
+    // `symmetric` says that any two of them can swap.
+    let names = property.def.symmetric
+    let places = names.iter().map(fn(name) { property.def.params.iter().position(fn(param) { param.name == name }) }).flatten().to_list()
+    for i in 1..places.len() {
+        var swapped = list(args)
+        swapped[places[i - 1]] = args[places[i]]
+        swapped[places[i]] = args[places[i - 1]]
+        let (call, other) = (self.code(property, args), self.code(property, swapped))
+        let and_other = match self.does(property, swapped) {
+            // Results that hold objects are not compared at all.
+            .Gave(value) if !property.compares || are_equal(given, value) => continue,
+            .Gave(value) => "is {value.repr()}",
+            .Nothing => "does not work",
+            .Broke(failure) => "fails: {failure.message}",
+        }
+        let name = property.name()
+        let message = "{name} says symmetric({names.join(", ")}): {call} is {given.repr()}, and {other} {and_other}"
+        return .Broken(BrokenCall { call, message, within: [], test: "test \"{name}\" {{ assert_eq({call}, {other}) }}" })
+    }
+    .Held
+}
+
+fn are_equal(a: Value, b: Value) -> Bool symmetric(a, b) {
+    let comparing = Comparing.new(fn(_x, _y, _depth) { Ok(true) })
+    match comparing.equal(a, b) { Ok(equal) => equal, Err(_) => true }
+}
+
+fn Caller.does(self, property: Property, args: List<Made>) -> Did {
+    match self.call(property.def.title(), args) {
+        .Gave(value) => .Gave(value),
+        .NotMade => .Nothing,
+        // What it requires itself is broken by the call, not by it.
+        .Failed(failure) if failure.contract && failure.within.len() == 1 && failure.message.starts_with("{property.name()} requires ") => .Nothing,
+        .Failed(failure) => if failure.is_no_fault() { .Nothing } else { .Broke(failure) },
+    }
+}
+
+/// Whether the error is no fault of the function's that was tried. One that the program words
+/// itself, or a text in one, says nothing of that.
+fn Failure.is_no_fault(self) -> Bool {
+    let words = self.message.split("\"")[0]
+    // `List.repeat` asserts it.
+    let is_asserted = words.starts_with("assert: ") && !words.starts_with("assert: lists can hold at most ")
+    !self.contract && !is_asserted && NO_FAULT.iter().any(fn(text) { words.contains(text) })
+}
+
+fn Caller.broken(self, property: Property, args: List<Made>, failure: Failure) -> BrokenCall {
+    let call = self.code(property, args)
+    let runs = if property.def.ret is None { call } else { "let _ = {call}" }
+    BrokenCall { call, message: failure.message, within: failure.within, test: "test \"{property.name()}\" {{ {runs} }}" }
+}
+
+/// The call with these arguments as code.
+fn Caller.code(self, property: Property, args: List<Made>) -> Str {
+    let def = property.def
+    let types = self.checker.known.types
+    let is_method = def.receiver is Some(_) && def.params[0].name == "self"
+    let method = match method_parts(def.title()) { Some((_, name)) => name, None => "" }
+    let callee = if is_method { "{args[0].receiver(types)}.{method}" } else { property.name() }
+    let given = args.iter().skip(if is_method { 1 } else { 0 })
+    let slots = self.checker.slots_of(def.title()).unwrap_or([])
+    let codes = given.zip(slots).map(fn(one) { if one.1.named() { "{one.1.name}: {one.0.code(types)}" } else { one.0.code(types) } })
+    "{callee}({codes.to_list().join(", ")})"
+}
+
+/// The smallest call found that fails, from one with `args` that does.
+fn Caller.smallest(self, property: Property, args: List<Made>, broken: BrokenCall) -> BrokenCall {
+    var least = broken
+    var call = Made.Holder { kind: .Tuple, parts: args }
+    let shrinking = Shrinking { caller: self, property, left: SMALLER, end: self.spent + SMALLER_STEPS }
+    while let Some((smaller, why)) = shrinking.first_broken(call) {
+        call = smaller
+        least = why
+    }
+    least
+}
+
+/// Looks for smaller calls that fail: so many more, and until so many steps are spent.
+class Shrinking { caller: Caller, property: Property, var left: Int, end: Int }
+
+fn Shrinking.first_broken(self, call: Made) -> Option<(Made, BrokenCall)> {
+    if let Some(found) = self.first_of(call.smaller()) { Some(found) } else { self.first_of(call.smaller_in_two()) }
+}
+
+fn Shrinking.first_of(self, calls: List<Made>) -> Option<(Made, BrokenCall)> {
+    for call in calls {
+        self.left -= 1
+        if self.left <= 0 || self.caller.spent >= self.end {
+            return None
+        }
+        if self.caller.keeps(call) and let .Broken(why) = self.caller.breaks(self.property, call.parts()) {
+            return Some((call, why))
+        }
+    }
+    None
+}

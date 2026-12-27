@@ -1,0 +1,60 @@
+// The math on keys.
+use crypto/{Mlkem768, ed25519_sign, ed25519_verify, mlkem768_shared, x25519_public_key, x25519_shared}
+use sha256/Hasher
+
+/// How many bytes a key has, private or public, but for that of ML-KEM.
+pub const KEY = 32
+
+/// How many bytes a signature has.
+pub const SIGNATURE = 64
+
+/// How many bytes a hash has.
+pub const HASH = 32
+
+/// What a session uses. The tests have another, which protects nothing but is
+/// quick.
+pub record Crypto {
+    /// So many random bytes.
+    random: sync fn(Int) -> Result<Bytes, Str>
+    /// The public key of a private one, for sharing a secret (X25519).
+    public_key: fn(Secret<Bytes>) -> Bytes
+    /// The secret that the holder of a private key shares with that of a public
+    /// one. None if that is no key, or a weak one.
+    shared: fn(Secret<Bytes>, Bytes) -> Option<Secret<Bytes>>
+    /// A secret from random bytes for the holder of a public key (ML-KEM-768).
+    sent: fn(Secret<Bytes>, Bytes) -> Option<Mlkem768>
+    /// The signature with a private key of a message (Ed25519).
+    sign: fn(Secret<Bytes>, Bytes) -> Bytes
+    /// Whether the holder of a public key made a message's signature, which comes
+    /// last.
+    is_signed: fn(Bytes, Bytes, Bytes) -> Bool
+}
+
+/// The real one, with a source of random bytes.
+pub fn Crypto.new(random: sync fn(Int) -> Result<Bytes, Str>) -> Crypto {
+    Crypto {
+        random,
+        public_key: x25519_public_key,
+        shared: x25519_shared,
+        sent: mlkem768_shared,
+        sign: ed25519_sign,
+        is_signed: ed25519_verify,
+    }
+}
+
+/// So many random bytes that nobody else knows.
+pub fn Crypto.random_secret(self) -> Result<Secret<Bytes>, Str>
+    ensures Ok(found) => found.len() == KEY
+{
+    let found = (self.random)(KEY)?
+    if found.len() == KEY { Ok(secret(found)) } else { Err("there are no {KEY} random bytes") }
+}
+
+/// The hash (SHA-256) of `data`.
+pub fn hash_of(data: Secret<Bytes>) -> Secret<Bytes>
+    ensures result.len() == HASH
+{
+    let hasher = Hasher()
+    hasher.add(data)
+    hasher.finish()
+}

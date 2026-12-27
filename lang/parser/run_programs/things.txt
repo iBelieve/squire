@@ -1,0 +1,131 @@
+class Counter { var n: Int, name: Str }
+fn Counter.new(name: Str) -> Counter { Counter { n: 0, name: name } }
+fn Counter.add(self, by: Int = 1) -> Counter { self.n += by; self }
+fn Counter.zero() -> Counter { Counter("zero") }
+let c = Counter("a")
+let d = c
+let _ = c.add().add(by: 5)
+print(c, d.n, c === d, c === Counter("a"), Counter.zero().name)
+record Point { x: Int, y: Int = 7, tags: List<Str> }
+let p = Point { x: 1, tags: ["t"] }
+print(p, Point { x: 2, ..p }, p == p, p == Point { x: 1, tags: [] }, p.tags.len())
+class Holder { var all: List<List<Int>>, var one: Point }
+let h = Holder { all: [[1], [2]], one: p }
+h.all[0].push(3)
+h.all[1][0] = 9
+h.all[1][0] += 1
+print(h.all, take(h.all[0]), replace(h.all[1], [5]), h.all, take(h.all), h.all)
+h.one = Point { x: 3, ..h.one }
+print(h.one.x)
+print(((1, 2), "x"), (1, 2) == (1, 2))
+> Counter { n: 6, name: "a" } 6 true false zero
+> Point { x: 1, y: 7, tags: ["t"] } Point { x: 2, y: 7, tags: ["t"] } true false 1
+> [[], [5]] [1, 3] [10] [[], [5]] [[], [5]] []
+> 3
+> ((1, 2), "x") true
+---
+class Cell { var n: Int, invariant self.n >= 0 }
+let c = Cell { n: 1 }
+c.n = 2
+print(c.n)
+c.n = -1
+> 2
+> stops: Cell needs self.n >= 0, but n is -1
+---
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn File.named(name: Str) -> File { File { name: name } }
+fn keep(own f: File) -> File { print("kept {f.name}"); f }
+fn look(f: File) -> Int { f.name.byte_len() }
+fn both() -> Int {
+    let a = File.named("a")
+    let b = keep(File.named("bb"))
+    let n = look(a) + look(b)
+    { let inner = File.named("inner"); print(look(inner)) }
+    n
+}
+print(both())
+let files = [File.named("x"), File.named("y")]
+for f in files { print(f.name) }
+fn ends() { let maybe = Some(File.named("some")); if let Some(f) = maybe { print("has {f.name}") }; print("then") }
+ends()
+print("after")
+File.named("made")
+var slot = Some(File.named("old"))
+slot = Some(File.named("new"))
+slot = None
+print("end")
+> kept bb
+> 5
+> closing inner
+> closing bb
+> closing a
+> 3
+> x
+> y
+> has some
+> closing some
+> then
+> after
+> closing made
+> end
+> closing old
+> closing new
+> closing x
+> closing y
+---
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}"); if self.name == "bad" { let _ = [1][5] } }
+fn f() { let _a = File { name: "a" }; let _b = File { name: "bad" }; print("in") }
+f()
+> in
+> closing bad
+> closing a
+> stops: index 5 is out of range (the length is 1)
+---
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+resource Desk { var top: Option<File>, var drawer: List<File> }
+fn Desk.clear(self) { self.top = None; self.drawer = []; print("cleared") }
+fn main() {
+let desk = Desk { top: Some(File { name: "a" }), drawer: [File { name: "b" }, File { name: "c" }] }
+match desk.top { Some(file) => { if file.name == "a" { print("at {file.name}") } }, None => print("nothing") }
+desk.drawer = [File { name: "d" }]
+for file in desk.drawer { print("still {file.name}") }
+let taken = replace(desk.top, Some(File { name: "e" }))
+print(taken is None, take(desk.top) is Some(_))
+desk.drawer.push(File { name: "g" })
+drop(desk.drawer.pop())
+print("end")
+}
+main()
+> at a
+> closing b
+> closing c
+> still d
+> closing e
+> false true
+> closing g
+> end
+> closing a
+> closing d
+---
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn files() -> Iter<File> { for n in ["1", "2", "3"] { yield File { name: n } } }
+for f in files() { if f.name == "2" { break }; print(f.name) }
+fn pair() -> (File, File) { (File { name: "p" }, File { name: "q" }) }
+fn halves() { let (a, b) = pair(); print(a.name, b.name) }
+halves()
+fn pick(own xs: List<File>) -> File { xs.pop() }
+print(pick(files().to_list()).name)
+> 1
+> closing 1
+> closing 2
+> p q
+> closing q
+> closing p
+> closing 1
+> closing 2
+> closing 3
+> 3

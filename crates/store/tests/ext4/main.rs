@@ -10,12 +10,14 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+mod index;
 mod journal;
 #[cfg(target_os = "linux")]
 mod linux;
 #[path = "../common/machine.rs"]
 mod machine;
 mod read;
+mod superblock;
 mod write;
 
 use common::{DISK_MIB, Judges};

@@ -59,8 +59,9 @@ interface sockets {
 
   /// A UDP socket, on a local port of its own.
   resource udp-socket {
-    /// Send `data` to `address` on `port`.
-    send-to: func(address: ipv4-address, port: u16, data: list<u8>) -> result<_, string>;
+    /// Send `data` to `address` on `port`: 65,507 bytes at most. This waits
+    /// until the network card has taken it, for a second at most.
+    send-to: async func(address: ipv4-address, port: u16, data: list<u8>) -> result<_, string>;
     /// A datagram that arrived, after waiting for one.
     receive-from: async func() -> result<option<datagram>, string>;
   }

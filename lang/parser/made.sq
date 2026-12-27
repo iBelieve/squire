@@ -1,0 +1,296 @@
+// The made-up values that a property test (property.sq) calls a function with: each can be made
+// again as the interpreter's value, made smaller, and written as code.
+use @/as_code/in_quotes
+use @/fixed/Fixed
+use @/known/TypeInfo
+use @/literals/quoted_char
+use @/run_machine/Machine
+use @/run_value/{Fields, Object, Shape, Value, bytes_value, case_with, list_value, tuple_value}
+use @/scope/own_name
+use @/tree/Integer
+use @/types/Width
+use @/value_code/case_code
+
+pub enum Made {
+    Nil,
+    Bool(Bool),
+    Int { width: Width, n: Integer },
+    Float(Float),
+    Char(Char),
+    Str(Str),
+    Bytes(List<U8>),
+    Range { start: Int, end: Int },
+    /// What holds others.
+    Holder { kind: Holder, parts: List<Made> },
+}
+
+/// What it is that holds them, and the names that it has for them.
+pub enum Holder {
+    List,
+    Tuple,
+    Secret,
+    Record { name: Str, fields: List<Str> },
+    /// A class's object, by its fields.
+    Object { name: Str, fields: List<Str> },
+    /// One that the class's `new` makes, of these.
+    New { class_name: Str, params: List<Str> },
+    /// An enum's case, by its whole name, and the value that it holds, if it does.
+    Case(Str),
+    CaseFields { name: Str, fields: List<Str> },
+    /// One of a type with a `where`, of its base type.
+    Refined(Str),
+}
+
+pub fn Made.parts(self) -> List<Made> { match self { .Holder { parts, .. } => parts, _ => [] } }
+
+fn Made.with_part(self, i: Int, part: Made) -> Made {
+    let .Holder { kind, parts } = self else { return self }
+    var changed = list(parts)
+    changed[i] = part
+    .Holder { kind, parts: changed }
+}
+
+/// It as the interpreter has it. An error is that of a `new` that failed.
+pub fn Made.value(self, machine: Machine) -> Result<Value, Str> {
+    Ok(match self {
+        .Nil => .Nil,
+        .Bool(b) => .Bool(b),
+        .Int { width, n } => .Integer { width, n: n.bits().signed() },
+        .Float(x) => .Float(x),
+        .Char(c) => .Char(c),
+        .Str(text) => .Str(text),
+        .Bytes(all) => bytes_value(bytes(all)),
+        .Range { start, end } => .Range { start, end },
+        .Holder { kind, parts } => kind.value(all_values(parts, machine)?, machine)?,
+    })
+}
+
+pub fn all_values(all: List<Made>, machine: Machine) -> Result<List<Value>, Str> {
+    var values: List<Value> = []
+    for made in all {
+        values.push(made.value(machine)?)
+    }
+    Ok(values)
+}
+
+fn Holder.value(self, own values: List<Value>, machine: Machine) -> Result<Value, Str> {
+    let program = machine.program
+    let shape = fn(name: Str, names: List<Str>) { program.shapes.get(name).unwrap_or(Shape { name, names, is_resource: false }) }
+    Ok(match self {
+        .List => list_value(values),
+        .Tuple => tuple_value(values),
+        .Secret => .Secret(values[0]),
+        .Refined(_) => values[0],
+        .Record { name, fields } => .Record(Fields.new(shape(name, fields), values)),
+        .Object { name, fields } => .Object(Object.new(shape(name, fields), values)),
+        .New { class_name, .. } => machine.called("{class_name}.new", values)?,
+        .Case(name) => case_with(program.kind(name), if values.len() == 0 { .Nothing } else { .One(values[0]) }),
+        .CaseFields { name, fields } => case_with(program.kind(name), .Fields(Fields.new(shape(name, fields), values))),
+    })
+}
+
+// Making it smaller.
+
+/// How many of a value's parts to look at: a long list is made shorter before its items are.
+let ITEMS = 8
+let CHARACTERS = 12
+let LEFT_OUT = 16
+/// How many to look at two at a time, and how many smaller values of each.
+let PAIRED = 16
+let PAIRED_VALUES = 5
+
+/// Simpler values of its type, the simplest first.
+pub fn Made.smaller(self) -> List<Made> {
+    var all = self.smaller_itself()
+    let parts = self.parts()
+    let looked = if (self is .Holder { kind: .List, .. }) { min(parts.len(), ITEMS) } else { parts.len() }
+    for i in 0..looked {
+        for less in parts[i].smaller() {
+            all.push(self.with_part(i, less))
+        }
+    }
+    all
+}
+
+/// Those that are simpler in two places at once: a list and an index into it, say, where
+/// neither can change alone.
+pub fn Made.smaller_in_two(self) -> List<Made> {
+    var all: List<Made> = []
+    let parts = self.parts()
+    let few = fn(part: Made) { part.smaller().iter().take(PAIRED_VALUES).to_list() }
+    for i in 0..min(parts.len(), PAIRED) {
+        for less in few(parts[i]) {
+            let whole = self.with_part(i, less)
+            for j in i + 1..min(parts.len(), i + 1 + PAIRED) {
+                for other in few(parts[j]) {
+                    all.push(whole.with_part(j, other))
+                }
+            }
+        }
+        for less in parts[i].smaller_in_two() {
+            all.push(self.with_part(i, less))
+        }
+    }
+    all
+}
+
+/// Simpler ones, but for those with simpler parts.
+fn Made.smaller_itself(self) -> List<Made> {
+    match self {
+        .Bool(true) => [.Bool(false)],
+        .Int { width, n } => smaller_numbers(n).iter().filter(fn(m) { width.fits(m) }).map(fn(m) { Made.Int { width, n: m } }).to_list(),
+        .Float(x) => smaller_floats(x).iter().map(fn(y) { Made.Float(y) }).to_list(),
+        .Char(c) if c != 'a' => [.Char('a')],
+        .Str(text) => {
+            let chars = text.chars().to_list()
+            (shorter(chars) + plainer(chars, plain: 'a')).iter().map(fn(some) { Made.Str(text_of(some)) }).to_list()
+        }
+        .Bytes(all) => {
+            let zeros = if all.iter().any(fn(byte) { byte != 0 }) { [[u8(0)].repeat(all.len())] } else { [] }
+            (shorter(all) + zeros + plainer(all, plain: 0)).iter().map(fn(some) { Made.Bytes(some) }).to_list()
+        }
+        .Range { start, end } => {
+            let size = start.abs() + end.abs()
+            let all = [(0, 0), (0, end), (start, start), (start / 2, end / 2)].iter().filter(fn(one) { one.0.abs() + one.1.abs() < size })
+            all.map(fn(one) { Made.Range { start: one.0, end: one.1 } }).to_list()
+        }
+        .Holder { kind: .List, parts } => shorter(parts).iter().map(fn(some) { Made.Holder { kind: .List, parts: some } }).to_list(),
+        .Holder { kind: .Case("Option.Some"), .. } => [.Holder { kind: .Case("Option.None"), parts: [] }],
+        _ => [],
+    }
+}
+
+/// The text with these characters.
+pub fn text_of(chars: List<Char>) -> Str {
+    let out = StrBuilder()
+    for c in chars {
+        out.push("{c}")
+    }
+    out.to_str()
+}
+
+fn smaller_numbers(n: Integer) -> List<Integer> {
+    var all: List<Integer> = []
+    let sizes = [0, n.size / 2] + if n.size > 0 { [n.size - 1] } else { [] } + if n.size > 1 { [n.size - 2] } else { [] }
+    for size in sizes {
+        let less = Integer { negative: n.negative && size > 0, size }
+        if size < n.size && !all.contains(less) {
+            all.push(less)
+        }
+    }
+    if n.negative {
+        all.push(n.negated())
+    }
+    all
+}
+
+fn smaller_floats(x: Float) -> List<Float> {
+    let is_less = fn(y: Float) { y.abs() < x.abs() || (y.abs() == x.abs() && x < 0.0 && y > 0.0) || (y == cut(y) && x != cut(x)) }
+    [0.0, cut(x), cut(x / 2.0), -x].iter().filter(is_less).to_list()
+}
+
+/// The Float without what comes after its point. A greater one has nothing there.
+fn cut(x: Float) -> Float { if x.abs() < 4503599627370496.0 { float(int(x)) } else { x } }
+
+/// The items with some of them left out, the most first.
+fn shorter<T>(items: List<T>) -> List<List<T>> {
+    let n = items.len()
+    var all: List<List<T>> = []
+    if n > 0 {
+        all.push([])
+    }
+    if n > 1 {
+        all.push(items.slice(start: 0, end: n / 2))
+        all.push(items.slice(start: n / 2, end: n))
+    }
+    if n > 2 {
+        for i in 0..min(n, LEFT_OUT) {
+            all.push(items.slice(start: 0, end: i) + items.slice(start: i + 1, end: n))
+        }
+    }
+    all
+}
+
+/// The items with one of the first of them replaced by the simplest there is.
+fn plainer<T: Eq>(items: List<T>, plain: T) -> List<List<T>> {
+    var all: List<List<T>> = []
+    for i in 0..min(items.len(), CHARACTERS) {
+        if items[i] != plain {
+            var changed = list(items)
+            changed[i] = plain
+            all.push(changed)
+        }
+    }
+    all
+}
+
+// As code.
+
+/// The value as code, where its type, one of `types` or built in, is known.
+pub fn Made.code(self, types: Map<Str, TypeInfo>) -> Str {
+    match self {
+        .Nil => "nil",
+        .Bool(b) => "{b}",
+        .Int { n, .. } => n.shown(),
+        .Float(x) => "{x}",
+        .Char(c) => quoted_char(c),
+        .Str(text) => in_quotes(text),
+        .Bytes(all) => bytes_code(all),
+        .Range { start, end } => "{start}..{end}",
+        .Holder { kind, parts } => kind.code(parts, types),
+    }
+}
+
+fn bytes_code(all: List<U8>) -> Str {
+    if all.iter().all(fn(byte) { byte == 0 }) {
+        return "bytes({all.len()})"
+    }
+    match bytes(all).utf8() {
+        Some(text) if !text.chars().any(is_control) => "bytes({in_quotes(text)})",
+        _ => "bytes([{all.iter().map(fn(byte) { "0x{byte.hex()}" }).to_list().join(", ")}])",
+    }
+}
+
+fn is_control(c: Char) -> Bool { int(c) < 0x20 || (int(c) >= 0x7f && int(c) < 0xa0) }
+
+fn Holder.code(self, parts: List<Made>, types: Map<Str, TypeInfo>) -> Str {
+    let codes = parts.iter().map(fn(part) { part.code(types) }).to_list()
+    let all = codes.join(", ")
+    let named = fn(names: List<Str>) { names.iter().zip(codes).map(fn(one) { "{one.0}: {one.1}" }).to_list().join(", ") }
+    match self {
+        .List => "[{all}]",
+        .Tuple => "({all})",
+        .Secret => "secret({parts[0].receiver(types)})",
+        .Record { name, fields } | .Object { name, fields } => if fields.len() == 0 { "{own_name(name)} {{}}" } else { "{own_name(name)} {{ {named(fields)} }}" },
+        .New { class_name, params } => "{own_name(class_name)}.new({named(params)})",
+        .Case(name) => if parts.len() == 0 { case_code(name) } else { "{case_code(name)}({all})" },
+        .CaseFields { name, fields } => "{case_code(name)} {{ {named(fields)} }}",
+        // A literal is one of the type if that is known before it runs.
+        .Refined(name) => if parts[0].fits(types.get(name)) { all } else { "{own_name(name)}({all})" },
+    }
+}
+
+/// Whether it is a literal that the checker knows to be one of the type.
+fn Made.fits(self, info: Option<TypeInfo>) -> Bool {
+    if let (Some(fixed), Some(of)) = (self.fixed(), info) { of.rules.iter().all(fn(rule) { rule.condition.holds_for(fixed) == Some(true) }) } else { false }
+}
+
+fn Made.fixed(self) -> Option<Fixed> {
+    match self {
+        .Int { n, .. } => Some(.Int(n)),
+        .Float(x) => Some(.Float(x)),
+        .Char(c) => Some(.Char(c)),
+        .Str(text) => Some(.Str(text)),
+        _ => None,
+    }
+}
+
+/// The value as code that a method is called on.
+pub fn Made.receiver(self, types: Map<Str, TypeInfo>) -> Str {
+    match self {
+        .Int { width: .S64, .. } | .Float(_) | .Range { .. } => "({self.code(types)})",
+        .Int { width, n } => "{width.conversion()}({n.shown()})",
+        .Holder { kind: .Refined(name), parts } => "{own_name(name)}({parts[0].code(types)})",
+        _ => self.code(types),
+    }
+}

@@ -1,0 +1,94 @@
+// Who may log in, and who the server is: the configuration, a line each.
+//
+//     host-key 9d61b19d...                     the server's key: 32 bytes in hex
+//     ssh-ed25519 AAAAC3NzaC1... me@laptop     a key that may log in
+//
+// The second is a line of an OpenSSH `authorized_keys` or `.pub` file. Lines of
+// such a file for other kinds of keys, or with options, let nobody in, and say so
+// in the log.
+use @/crypto/KEY
+use @/exchange/{ED25519, from_blob, key_blob}
+use base64/{from_base64, to_base64}
+use crypto/ed25519_public_key
+use sha256/sha256
+
+/// The most characters of a key's name to show.
+const MAX_NAME = 64
+
+pub record Config {
+    /// The server's private key, and its public one.
+    host: Secret<Bytes>
+    host_public: Bytes
+    users: List<UserKey>
+    /// Why some lines let nobody in.
+    skipped: List<Str>
+} where host.len() == KEY
+
+/// A key that may log in.
+pub record UserKey {
+    key: Bytes
+    /// What the line calls it.
+    name: Str
+}
+
+pub fn Config.parse(text: Str) -> Result<Config, Str> {
+    var host: Option<Secret<Bytes>> = None
+    var users: List<UserKey> = []
+    var skipped: List<Str> = []
+    for (i, whole) in text.lines().iter().enumerate() {
+        let line = whole.trim()
+        if line == "" || line.starts_with("#") { continue }
+        if let Some((_, digits)) = line.split_once("host-key ") and line.starts_with("host-key ") {
+            if host is Some(_) { return Err("line {i + 1}: a second host key") }
+            // The error does not quote it: it is a secret.
+            host = Some(from_hex(digits.trim()).ok_or("line {i + 1}: a host key is 64 hex digits")?)
+            continue
+        }
+        match UserKey.parse(line) {
+            Ok(user) => users.push(user),
+            Err(why) => skipped.push("line {i + 1}: {why}"),
+        }
+    }
+    let private = host.ok_or("there is no host-key line")?
+    Ok(Config { host: private, host_public: ed25519_public_key(private), users, skipped })
+}
+
+/// The key on a line of an `authorized_keys` file.
+fn UserKey.parse(line: Str) -> Result<UserKey, Str> {
+    let (kind, rest) = first_word(line)
+    if kind != ED25519 {
+        return Err("it does not start with {ED25519}, the only kind of key that can log in")
+    }
+    let (encoded, name) = first_word(rest)
+    let blob = from_base64(encoded).ok_or("the key is not base64")?
+    let key = from_blob(blob, KEY).ok_or("the key is not a whole ed25519 key")?
+    let shown = StrBuilder()
+    for c in name.chars().filter(fn(c) { !is_control(c) }).take(MAX_NAME) { shown.push_char(c) }
+    Ok(UserKey { key, name: if name == "" { fingerprint(key) } else { shown.to_str() } })
+}
+
+/// The first word of `line`, and the rest without the spaces around it.
+fn first_word(line: Str) -> (Str, Str) {
+    match line.replace(from: "\t", to: " ").split_once(" ") {
+        Some((word, rest)) => (word, rest.trim()),
+        None => (line, ""),
+    }
+}
+
+/// Whether a terminal could take `c` for a command.
+fn is_control(c: Char) -> Bool { c < ' ' || c >= '\u{7f}' && c < '\u{a0}' }
+
+/// A key's fingerprint, as OpenSSH shows it.
+pub fn fingerprint(key: Bytes) -> Str { "SHA256:{to_base64(sha256(key_blob(key)))}" }
+
+/// A key in hexadecimal.
+fn from_hex(text: Str) -> Option<Secret<Bytes>>
+    ensures Some(key) => key.len() == KEY
+{
+    if text.byte_len() != 2 * KEY || !text.chars().all(Char.is_ascii_hexdigit) { return None }
+    let digit = fn(at: Int) {
+        let c = text.byte_at(at)
+        if c <= '9' { c - '0' } else { (c | 0x20) - 'a' + 10 }
+    }
+    Some(secret(bytes((0..KEY).iter().map(fn(i) { digit(2 * i) << 4 | digit(2 * i + 1) }).to_list())))
+}

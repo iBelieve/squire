@@ -1,0 +1,260 @@
+// AES, from FIPS 197, without tables: what a processor has read lately is
+// quicker to read again, so a table would show which bytes were looked up in it.
+//
+// It works on four blocks at once, and has their 64 bytes the other way round:
+// one number with the lowest bit of each, one with the next bit of each, and so
+// on. Then all bytes change by the same few steps for whole numbers.
+
+/// How many bytes are encrypted at a time: four blocks.
+pub const STEP = 64
+
+/// 64 bytes: as eight words of 8 bytes, the lowest first, or as their bits, all
+/// the lowest ones in `a`, and so on.
+pub record Eight {
+    a: Secret<U64>
+    b: Secret<U64>
+    c: Secret<U64>
+    d: Secret<U64>
+    e: Secret<U64>
+    f: Secret<U64>
+    g: Secret<U64>
+    h: Secret<U64>
+}
+
+/// AES with a key.
+pub record Aes {
+    /// What is mixed in before the first round and after each, as bits.
+    keys: List<Eight>
+} where keys.len() > 1
+
+/// For a key of 16 or 32 bytes.
+pub fn Aes.new(key: Secret<Bytes>) -> Aes
+    requires key.len() == 16 || key.len() == 32
+{
+    let size = key.len() / 4
+    let rounds = size + 6
+    var words = (0..size).iter().map(fn(i) { key.u32_le(4 * i) }).to_list()
+    // Doubles each time, in the field of AES.
+    var round = 1
+    for i in size..4 * (rounds + 1) {
+        var word = words[i - 1]
+        if i % size == 0 {
+            word = substituted(word >> 8 | word << 24) ^ u32(round)
+            round = if round == 0x80 { 0x1b } else { round * 2 }
+        } else if size == 8 && i % size == 4 {
+            word = substituted(word)
+        }
+        words.push(words[i - size] ^ word)
+    }
+    let keys = (0..rounds + 1).iter().map(fn(i) {
+        let low = u64(words[4 * i]) | u64(words[4 * i + 1]) << 32
+        let high = u64(words[4 * i + 2]) | u64(words[4 * i + 3]) << 32
+        four_times(low: low, high: high).to_bits()
+    }).to_list()
+    Aes { keys }
+}
+
+/// The block of `low` and `high`, four times.
+pub fn four_times(low: Secret<U64>, high: Secret<U64>) -> Eight {
+    Eight { a: low, b: high, c: low, d: high, e: low, f: high, g: low, h: high }
+}
+
+/// SubBytes, for four bytes.
+fn substituted(word: Secret<U32>) -> Secret<U32> {
+    // In a block of four times these, moving the rows changes nothing.
+    let both = u64(word) | u64(word) << 32
+    let zero: Secret<U64> = secret(0)
+    four_times(low: both, high: both).to_bits().round(four_times(low: zero, high: zero), is_last: true).to_words().a.low_u32()
+}
+
+/// Four blocks, as words, encrypted.
+pub fn Aes.encrypted(self, blocks: Eight) -> Eight {
+    let last = self.keys.len() - 1
+    var bits = blocks.to_bits().mixed(self.keys[0])
+    for i in 1..last + 1 {
+        bits = bits.round(self.keys[i], is_last: i == last)
+    }
+    bits.to_words()
+}
+
+fn Eight.mixed(self, other: Eight) -> Eight {
+    Eight {
+        a: self.a ^ other.a,
+        b: self.b ^ other.b,
+        c: self.c ^ other.c,
+        d: self.d ^ other.d,
+        e: self.e ^ other.e,
+        f: self.f ^ other.f,
+        g: self.g ^ other.g,
+        h: self.h ^ other.h,
+    }
+}
+
+/// The bits of these words.
+fn Eight.to_bits(self) -> Eight {
+    Eight {
+        a: turned(self.a),
+        b: turned(self.b),
+        c: turned(self.c),
+        d: turned(self.d),
+        e: turned(self.e),
+        f: turned(self.f),
+        g: turned(self.g),
+        h: turned(self.h),
+    }.sorted()
+}
+
+/// The words that these are the bits of.
+fn Eight.to_words(self) -> Eight {
+    let words = self.sorted()
+    Eight {
+        a: turned(words.a),
+        b: turned(words.b),
+        c: turned(words.c),
+        d: turned(words.d),
+        e: turned(words.e),
+        f: turned(words.f),
+        g: turned(words.g),
+        h: turned(words.h),
+    }
+}
+
+/// `x` with bit `i` of its byte `j` as bit `j` of byte `i`.
+fn turned(x: Secret<U64>) -> Secret<U64> {
+    let one = (x ^ x >> 7) & 0x00aa_00aa_00aa_00aa
+    let x_2 = x ^ one ^ one << 7
+    let two = (x_2 ^ x_2 >> 14) & 0x0000_cccc_0000_cccc
+    let x_4 = x_2 ^ two ^ two << 14
+    let four = (x_4 ^ x_4 >> 28) & 0xf0f0_f0f0
+    x_4 ^ four ^ four << 28
+}
+
+/// These with byte `i` of number `j` as byte `j` of number `i`.
+fn Eight.sorted(self) -> Eight {
+    let m0 = lows(x: self.a, above: self.e, over: 32, 0xffff_ffff)
+    let m1 = lows(x: self.b, above: self.f, over: 32, 0xffff_ffff)
+    let m2 = lows(x: self.c, above: self.g, over: 32, 0xffff_ffff)
+    let m3 = lows(x: self.d, above: self.h, over: 32, 0xffff_ffff)
+    let m4 = highs(x: self.a, above: self.e, over: 32, 0xffff_ffff)
+    let m5 = highs(x: self.b, above: self.f, over: 32, 0xffff_ffff)
+    let m6 = highs(x: self.c, above: self.g, over: 32, 0xffff_ffff)
+    let m7 = highs(x: self.d, above: self.h, over: 32, 0xffff_ffff)
+    let n0 = lows(x: m0, above: m2, over: 16, 0x0000_ffff_0000_ffff)
+    let n1 = lows(x: m1, above: m3, over: 16, 0x0000_ffff_0000_ffff)
+    let n2 = highs(x: m0, above: m2, over: 16, 0x0000_ffff_0000_ffff)
+    let n3 = highs(x: m1, above: m3, over: 16, 0x0000_ffff_0000_ffff)
+    let n4 = lows(x: m4, above: m6, over: 16, 0x0000_ffff_0000_ffff)
+    let n5 = lows(x: m5, above: m7, over: 16, 0x0000_ffff_0000_ffff)
+    let n6 = highs(x: m4, above: m6, over: 16, 0x0000_ffff_0000_ffff)
+    let n7 = highs(x: m5, above: m7, over: 16, 0x0000_ffff_0000_ffff)
+    Eight {
+        a: lows(x: n0, above: n1, over: 8, 0x00ff_00ff_00ff_00ff),
+        b: highs(x: n0, above: n1, over: 8, 0x00ff_00ff_00ff_00ff),
+        c: lows(x: n2, above: n3, over: 8, 0x00ff_00ff_00ff_00ff),
+        d: highs(x: n2, above: n3, over: 8, 0x00ff_00ff_00ff_00ff),
+        e: lows(x: n4, above: n5, over: 8, 0x00ff_00ff_00ff_00ff),
+        f: highs(x: n4, above: n5, over: 8, 0x00ff_00ff_00ff_00ff),
+        g: lows(x: n6, above: n7, over: 8, 0x00ff_00ff_00ff_00ff),
+        h: highs(x: n6, above: n7, over: 8, 0x00ff_00ff_00ff_00ff),
+    }
+}
+
+/// The low part, `over` bits, of each two such parts of `x`, and above it that
+/// of `above`. `mask` has the low parts.
+fn lows(x: Secret<U64>, above: Secret<U64>, over: Int, mask: U64) -> Secret<U64>
+    requires over > 0 && over < 64
+{
+    x & mask | (above & mask) << over
+}
+
+/// The same of the high parts.
+fn highs(x: Secret<U64>, above: Secret<U64>, over: Int, mask: U64) -> Secret<U64>
+    requires over > 0 && over < 64
+{
+    x >> over & mask | above & !mask
+}
+
+/// A round, on bits: SubBytes, ShiftRows, MixColumns but for the last round,
+/// and AddRoundKey.
+///
+/// SubBytes makes each byte 1 divided by it, in the field of AES, and then a sum
+/// of some of its bits. As sums and products of bits, this is from Boyar and
+/// Peralta, "A new combinational logic minimization technique with applications
+/// to cryptology" (2010).
+fn Eight.round(self, key: Eight, is_last: Bool) -> Eight {
+    // To the parts of the field that it is made of, and sums needed twice.
+    let y14 = self.e ^ self.c; let y13 = self.h ^ self.b; let y9 = self.h ^ self.e; let y8 = self.h ^ self.c
+    let t0 = self.g ^ self.f; let y1 = t0 ^ self.a; let y4 = y1 ^ self.e; let y12 = y13 ^ y14
+    let y2 = y1 ^ self.h; let y5 = y1 ^ self.b; let y3 = y5 ^ y8; let t1 = self.d ^ y12
+    let y15 = t1 ^ self.c; let y20 = t1 ^ self.g; let y6 = y15 ^ self.a; let y10 = y15 ^ t0
+    let y11 = y20 ^ y9; let y7 = self.a ^ y11; let y17 = y10 ^ y11; let y19 = y10 ^ y8
+    let y16 = t0 ^ y11; let y21 = y13 ^ y16; let y18 = self.h ^ y16
+    // Products in the smaller field, and
+    let t2 = y12 & y15; let t3 = y3 & y6; let t4 = t3 ^ t2; let t5 = y4 & self.a
+    let t6 = t5 ^ t2; let t7 = y13 & y16; let t8 = y5 & y1; let t9 = t8 ^ t7
+    let t10 = y2 & y7; let t11 = t10 ^ t7; let t12 = y9 & y11; let t13 = y14 & y17
+    let t14 = t13 ^ t12; let t15 = y8 & y10; let t16 = t15 ^ t12; let t17 = t4 ^ t14
+    let t18 = t6 ^ t16; let t19 = t9 ^ t14; let t20 = t11 ^ t16; let t21 = t17 ^ y20
+    let t22 = t18 ^ y19; let t23 = t19 ^ y21; let t24 = t20 ^ y18
+    // 1 divided by them, which
+    let t25 = t21 ^ t22; let t26 = t21 & t23; let t27 = t24 ^ t26; let t28 = t25 & t27
+    let t29 = t28 ^ t22; let t30 = t23 ^ t24; let t31 = t22 ^ t26; let t32 = t31 & t30
+    let t33 = t32 ^ t24; let t34 = t23 ^ t33; let t35 = t27 ^ t33; let t36 = t24 & t35
+    let t37 = t36 ^ t34; let t38 = t27 ^ t36; let t39 = t29 & t38; let t40 = t25 ^ t39
+    let t41 = t40 ^ t37; let t42 = t29 ^ t33; let t43 = t29 ^ t40; let t44 = t33 ^ t37
+    let t45 = t42 ^ t41
+    // is multiplied back, and
+    let z0 = t44 & y15; let z1 = t37 & y6; let z2 = t33 & self.a; let z3 = t43 & y16
+    let z4 = t40 & y1; let z5 = t29 & y7; let z6 = t42 & y11; let z7 = t45 & y17
+    let z8 = t41 & y10; let z9 = t44 & y12; let z10 = t37 & y3; let z11 = t33 & y4
+    let z12 = t43 & y13; let z13 = t40 & y5; let z14 = t29 & y2; let z15 = t42 & y9
+    let z16 = t45 & y14; let z17 = t41 & y8
+    // put together again.
+    let t46 = z15 ^ z16; let t47 = z10 ^ z11; let t48 = z5 ^ z13; let t49 = z9 ^ z10
+    let t50 = z2 ^ z12; let t51 = z2 ^ z5; let t52 = z7 ^ z8; let t53 = z0 ^ z3
+    let t54 = z6 ^ z7; let t55 = z16 ^ z17; let t56 = z12 ^ t48; let t57 = t50 ^ t53
+    let t58 = z4 ^ t46; let t59 = z3 ^ t54; let t60 = t46 ^ t57; let t61 = z14 ^ t57
+    let t62 = t52 ^ t58; let t63 = t49 ^ t58; let t64 = z4 ^ t59; let t65 = t61 ^ t62
+    let t66 = z1 ^ t63; let s0 = t59 ^ t63; let s6 = t56 ^ !t62; let s7 = t48 ^ !t60
+    let t67 = t64 ^ t65; let s3 = t53 ^ t66; let s4 = t51 ^ t66; let s5 = t47 ^ t65
+    let s1 = t64 ^ !s3; let s2 = t55 ^ !t67
+    let a = rows_shifted(s7); let b = rows_shifted(s6); let c = rows_shifted(s5); let d = rows_shifted(s4)
+    let e = rows_shifted(s3); let f = rows_shifted(s2); let g = rows_shifted(s1); let h = rows_shifted(s0)
+    if is_last {
+        return Eight { a: a ^ key.a, b: b ^ key.b, c: c ^ key.c, d: d ^ key.d, e: e ^ key.e, f: f ^ key.f, g: g ^ key.g, h: h ^ key.h }
+    }
+    // MixColumns: each byte becomes 2 times itself, 3 times the one below it in
+    // its column, and the other two, added. So that is this sum doubled, and
+    let aa = a ^ below(a); let bb = b ^ below(b); let cc = c ^ below(c); let dd = d ^ below(d)
+    let ee = e ^ below(e); let ff = f ^ below(f); let gg = g ^ below(g); let hh = h ^ below(h)
+    // the byte below, and the sum two below. Doubled, each bit is the next one,
+    // and what is over goes in four.
+    Eight {
+        a: hh ^ below(a) ^ two_below(aa) ^ key.a,
+        b: aa ^ hh ^ below(b) ^ two_below(bb) ^ key.b,
+        c: bb ^ below(c) ^ two_below(cc) ^ key.c,
+        d: cc ^ hh ^ below(d) ^ two_below(dd) ^ key.d,
+        e: dd ^ hh ^ below(e) ^ two_below(ee) ^ key.e,
+        f: ee ^ below(f) ^ two_below(ff) ^ key.f,
+        g: ff ^ below(g) ^ two_below(gg) ^ key.g,
+        h: gg ^ below(h) ^ two_below(hh) ^ key.h,
+    }
+}
+
+/// ShiftRows. A block has 16 bits of `x`: four columns, of a bit for each row.
+/// Row `i` moves `i` columns down, and what is out comes in again at the top.
+fn rows_shifted(x: Secret<U64>) -> Secret<U64> {
+    x & 0x1111_1111_1111_1111 |
+        x >> 4 & 0x0222_0222_0222_0222 | x << 12 & 0x2000_2000_2000_2000 |
+        x >> 8 & 0x0044_0044_0044_0044 | x << 8 & 0x4400_4400_4400_4400 |
+        x >> 12 & 0x0008_0008_0008_0008 | x << 4 & 0x8880_8880_8880_8880
+}
+
+/// For each byte, the bit of the one below it in its column.
+fn below(x: Secret<U64>) -> Secret<U64> {
+    x >> 1 & 0x7777_7777_7777_7777 | x << 3 & 0x8888_8888_8888_8888
+}
+
+fn two_below(x: Secret<U64>) -> Secret<U64> {
+    x >> 2 & 0x3333_3333_3333_3333 | x << 2 & 0xcccc_cccc_cccc_cccc
+}

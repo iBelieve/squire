@@ -93,19 +93,19 @@ pub fn Parser.statement(self) -> Result<(Statement, List<Common>), Str> {
 }
 
 fn Parser.any_statement(self) -> Result<Statement, Str> {
-    let start = self.peek()
+    let .Word(start) = self.peek() else { return self.wrong() }
     self.advance()
     match start {
-        .Word("INSERT") => {
+        "INSERT" => {
             let conflict = self.or_conflict()?
             Ok(.Insert(self.insert(conflict)?))
         }
-        .Word("REPLACE") => Ok(.Insert(self.insert(Some(.Replace))?)),
-        .Word("UPDATE") => Ok(.Update(self.update()?)),
-        .Word("DELETE") => Ok(.Delete(self.delete()?)),
-        .Word("CREATE") => self.create(),
-        .Word("DROP") => self.drop(),
-        .Word("BEGIN") => {
+        "REPLACE" => Ok(.Insert(self.insert(Some(.Replace))?)),
+        "UPDATE" => Ok(.Update(self.update()?)),
+        "DELETE" => Ok(.Delete(self.delete()?)),
+        "CREATE" => self.create(),
+        "DROP" => self.drop(),
+        "BEGIN" => {
             // When it locks the database does not matter: there is only one
             // program with it.
             if !self.word("DEFERRED") && !self.word("IMMEDIATE") {
@@ -114,24 +114,20 @@ fn Parser.any_statement(self) -> Result<Statement, Str> {
             self.transaction()?
             Ok(.Begin)
         }
-        .Word("COMMIT" | "END") => {
+        "COMMIT" | "END" => {
             self.transaction()?
             Ok(.Commit)
         }
-        .Word("ROLLBACK") => {
+        "ROLLBACK" => {
             self.transaction()?
             if !self.word("TO") {
                 return Ok(.Rollback)
             }
             Ok(.GoBack(self.savepoint()?))
         }
-        .Word("SAVEPOINT") => Ok(.Savepoint(self.name()?)),
-        .Word("RELEASE") => Ok(.Release(self.savepoint()?)),
-        .Word(word) => Err("{word} is not supported yet"),
-        _ => {
-            self.at -= 1
-            self.wrong()
-        }
+        "SAVEPOINT" => Ok(.Savepoint(self.name()?)),
+        "RELEASE" => Ok(.Release(self.savepoint()?)),
+        word => Err("{word} is not supported yet"),
     }
 }
 
@@ -260,9 +256,7 @@ fn Parser.change(self) -> Result<Change, Str> {
     var sets = []
     while true {
         if self.peek() == .Sign("(") {
-            for set in self.several()? {
-                sets.push(set)
-            }
+            sets.push_all(self.several()?)
         } else {
             let name = self.name()?
             self.expect_sign("=")?

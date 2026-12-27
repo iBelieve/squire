@@ -27,6 +27,13 @@ interface shells {
     doing: doing,
     /// Whether its last command failed.
     has-failed: bool,
+    /// What was typed after the line that ended the shell, once it is
+    /// `Over`: for the next one on the same terminal.
+    unread: list<u8>,
+    /// How many times the shell answered before. The answer to `typed` can
+    /// reach the caller before an earlier one to `more`: show them in the
+    /// order of their numbers.
+    number: u64,
   }
 
   /// A shell, with a folder it is in and what it spawned.

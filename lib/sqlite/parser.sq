@@ -3,7 +3,7 @@
 use @/number/{LEAST, TOO_BIG, whole_number}
 use @/select/Select
 use @/tokens/{Tok, Token, tokens}
-use @/value/{Collation, Value, lower, same_name}
+use @/value/{Collation, Value, same_name}
 
 pub enum Binary {
     Or, And,
@@ -51,20 +51,53 @@ pub enum Expr {
     Call { name: Str, arguments: List<Expr>, distinct: Bool, all: Bool, filter: Option<Expr> },
 }
 
-/// Words that are never a name without quotes.
-let RESERVED = words("ADD ALL ALTER AND AS AUTOINCREMENT BETWEEN CASE CHECK COLLATE COMMIT CONSTRAINT " +
-    "CREATE DEFAULT DEFERRABLE DELETE DISTINCT DROP ELSE ESCAPE EXCEPT EXISTS FOREIGN FROM GROUP HAVING " +
-    "IN INDEX INSERT INTERSECT INTO IS ISNULL JOIN LIMIT NOT NOTHING NOTNULL NULL ON OR ORDER PRIMARY " +
-    "REFERENCES RETURNING SELECT SET TABLE THEN TO TRANSACTION UNION UNIQUE UPDATE USING VALUES WHEN WHERE")
+/// Words that are never a name without quotes, in order, so that `among` can halve them.
+const RESERVED = [
+    "ADD", "ALL", "ALTER", "AND", "AS", "AUTOINCREMENT", "BETWEEN", "CASE", "CHECK", "COLLATE",
+    "COMMIT", "CONSTRAINT", "CREATE", "DEFAULT", "DEFERRABLE", "DELETE", "DISTINCT", "DROP",
+    "ELSE", "ESCAPE", "EXCEPT", "EXISTS", "FOREIGN", "FROM", "GROUP", "HAVING", "IN", "INDEX",
+    "INSERT", "INTERSECT", "INTO", "IS", "ISNULL", "JOIN", "LIMIT", "NOT", "NOTHING", "NOTNULL",
+    "NULL", "ON", "OR", "ORDER", "PRIMARY", "REFERENCES", "RETURNING", "SELECT", "SET", "TABLE",
+    "THEN", "TO", "TRANSACTION", "UNION", "UNIQUE", "UPDATE", "USING", "VALUES", "WHEN", "WHERE",
+]
 
 /// Words that are not a name where one could be left out, as `AS` can.
-let NOT_ALIASES = words("CROSS FULL GLOB INDEXED INNER LEFT LIKE MATCH NATURAL OUTER REGEXP RIGHT WINDOW")
+const NOT_ALIASES = [
+    "CROSS", "FULL", "GLOB", "INDEXED", "INNER", "LEFT", "LIKE", "MATCH", "NATURAL", "OUTER",
+    "REGEXP", "RIGHT", "WINDOW",
+]
 
 /// Words that start what this does not do.
-let UNSUPPORTED = words("WINDOW")
+const UNSUPPORTED = ["WINDOW"]
 
-fn words(text: Str) -> Set<Str> {
-    Set.from(text.split(" ").iter())
+comptime assert(in_order(RESERVED) && in_order(NOT_ALIASES) && in_order(UNSUPPORTED), "the words are in order, for among")
+
+fn in_order(words: List<Str>) -> Bool {
+    for i in 1..words.len() {
+        if words[i - 1] >= words[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `word` is one of `words`, which are in order. They are constants rather than
+/// a Set, so that `sql` can read a statement as the program is built.
+fn among(words: List<Str>, word: Str) -> Bool {
+    var low = 0
+    var high = words.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if words[middle] == word {
+            return true
+        }
+        if words[middle] < word {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    false
 }
 
 /// How many levels an expression can have. Working it out takes some of the
@@ -140,7 +173,7 @@ pub fn Parser.wrong<T>(self) -> Result<T, Str> {
     let text = self.sql.byte_slice(start: token.start, end: token.end)
     match token.tok {
         .End => Err("the statement is not complete"),
-        .Word(word) if UNSUPPORTED.contains(word) => Err("{word} is not supported yet"),
+        .Word(word) if among(UNSUPPORTED, word) => Err("{word} is not supported yet"),
         _ => Err("syntax error near {text}"),
     }
 }
@@ -149,7 +182,7 @@ pub fn Parser.wrong<T>(self) -> Result<T, Str> {
 pub fn Parser.name(self) -> Result<Str, Str> {
     let token = self.tokens[self.at]
     match token.tok {
-        .Word(word) if !RESERVED.contains(word) => {
+        .Word(word) if !among(RESERVED, word) => {
             self.advance()
             Ok(self.sql.byte_slice(start: token.start, end: token.end))
         }
@@ -168,7 +201,7 @@ pub fn Parser.alias(self) -> Result<Option<Str>, Str> {
         return Ok(Some(self.name()?))
     }
     match self.peek() {
-        .Word(word) if RESERVED.contains(word) || NOT_ALIASES.contains(word) => Ok(None),
+        .Word(word) if among(RESERVED, word) || among(NOT_ALIASES, word) => Ok(None),
         .Word(_) | .Quoted(_) | .Constant(.Text(_)) => Ok(Some(self.name()?)),
         _ => Ok(None),
     }
@@ -520,10 +553,8 @@ pub fn Parser.prefixed(self) -> Result<Expr, Str> {
     }
     self.depth -= 1
     self.grow(0)?
-    if let (.Negate, .Constant(number)) = (op, of) {
-        if let Some(least) = self.least(first, number)? {
-            return Ok(.Constant(least))
-        }
+    if let (.Negate, .Constant(number)) = (op, of) and let Some(least) = self.least(first, number)? {
+        return Ok(.Constant(least))
     }
     Ok(.Unary { op, of })
 }
@@ -611,10 +642,8 @@ fn Parser.column(self) -> Result<Expr, Str> {
     // The name of the database, which is main, can be before the table's.
     var parts = 1
     while parts < 3 && self.sign(".") {
-        if let Some(database) = table {
-            if !same_name(database, "main") {
-                return Err("no such database: {database}")
-            }
+        if let Some(database) = table and !same_name(database, "main") {
+            return Err("no such database: {database}")
         }
         table = Some(name)
         quotes = self.quotes()
@@ -638,7 +667,7 @@ pub fn Parser.quotes(self) -> Quotes {
 }
 
 fn Parser.call(self) -> Result<Expr, Str> {
-    let name = lower(self.name()?)
+    let name = self.name()?.to_ascii_lowercase()
     self.expect_sign("(")?
     let all = self.sign("*")
     let distinct = !all && self.word("DISTINCT")
@@ -712,7 +741,7 @@ pub fn Parser.type_name(self) -> Result<Str, Str> {
         match self.peek() {
             // It starts what comes after a column's type.
             .Word("GENERATED") => break
-            .Word(word) if RESERVED.contains(word) => break
+            .Word(word) if among(RESERVED, word) => break
             .Word(_) | .Quoted(_) | .Constant(.Text(_)) => parts.push(self.name()?),
             _ => break
         }

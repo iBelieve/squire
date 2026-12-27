@@ -1,0 +1,231 @@
+class Map<K: Hash, V> {
+    var hashes: List<Int>
+    var keys: List<K>
+    var values: List<V>
+    var table: List<Int>
+    var tree: List<Int>
+    var count: Int
+}
+fn Map<K, V>.new() -> Map<K, V> {
+    Map { hashes: [], keys: [], values: [], table: [], tree: [], count: 0 }
+}
+fn Map<K, V>.from(pairs: Iter<(K, V)>) -> Map<K, V> {
+    var out = Map()
+    for await (key, value) in pairs {
+        out.insert(key, value)
+    }
+    out
+}
+fn Map<K, V>.len(self) -> Int {
+    self.count
+}
+fn Map<K, V>.code(self, key: K) -> Int {
+    if self.table.len() == 0 { 0 } else { key.hash() & 9223372036854775807 }
+}
+fn Map<K, V>.entry_of(self, key: K) -> Int {
+    self.search(key, self.code(key))
+}
+fn Map<K, V>.search(self, key: K, code: Int) -> Int {
+    if self.table.len() == 0 {
+        for i in 0..self.hashes.len() {
+            if self.keys[i] == key && self.hashes[i] >= 0 {
+                return i
+            }
+        }
+        return -1
+    }
+    let mask = self.table.len() - 1
+    var at = code & mask
+    for step in 1..65 {
+        let i = self.table[at] - 1
+        if i < 0 {
+            return -1 - at
+        }
+        if self.hashes[i] == code && self.keys[i] == key {
+            return i
+        }
+        at = (at + step) & mask
+    }
+    var number = if self.tree.len() == 0 { 0 } else { self.tree[0] }
+    var path = 0x100000
+    var step = path
+    while number != 0 {
+        let order = key.__key_order(self.keys[number - 1])
+        if order == 0 && self.hashes[number - 1] >= 0 {
+            return number - 1
+        }
+        number = self.tree[number]
+        if order >= 0 {
+            path += step
+            number = number >> 20
+        }
+        number = number & 0xfffff
+        step += step
+    }
+    -1 - path
+}
+fn Map<K, V>.contains_key(self, key: K) -> Bool {
+    self.entry_of(key) >= 0
+}
+fn Map<K, V>.get(self, key: K) -> Option<V> {
+    let i = self.entry_of(key)
+    if i >= 0 { Some(self.values[i]) } else { None }
+}
+fn Map<K, V>.at(self, key: K) -> V {
+    let i = self.entry_of(key)
+    if i < 0 {
+        assert(false, "the map has no key {key}")
+    }
+    self.values[i]
+}
+fn Map<K, V>.insert(self, key: K, own value: V) -> Nil {
+    var code = self.code(key)
+    let i = self.search(key, code)
+    if i >= 0 {
+        self.values[i] = value
+        return
+    }
+    if self.count >= 600000 {
+        assert(false, "a Map can hold at most 600000 keys")
+    }
+    let size = self.table.len()
+    if size == 0 && self.count == 8 {
+        for j in 0..8 {
+            self.hashes[j] = self.keys[j].hash() & 9223372036854775807
+        }
+        code = key.hash() & 9223372036854775807
+    }
+    self.hashes.push(code)
+    self.keys.push(key)
+    self.values.push(value)
+    self.count += 1
+    if self.hashes.len() > (if size == 0 { 8 } else { size / 4 * 3 }) {
+        self.rebuild()
+    } else if size > 0 {
+        self.place(number: self.hashes.len(), missing: i)
+    }
+}
+fn Map<K, V>.remove(self, key: K) -> Option<V> {
+    let i = self.entry_of(key)
+    if i < 0 {
+        return None
+    }
+    self.hashes[i] = -1
+    self.count -= 1
+    let value = self.values[i]
+    if self.count * 2 < self.hashes.len() {
+        self.rebuild()
+    }
+    Some(value)
+}
+fn Map<K, V>.place(self, number: Int, missing: Int) -> Nil {
+    let place = -1 - missing
+    if place < 0x100000 {
+        self.table[place] = number
+        return
+    }
+    while self.tree.len() <= number {
+        self.tree.push(0)
+    }
+    __graft(self.tree, (place >> 20) - 1, number)
+}
+fn Map<K, V>.rebuild(self) -> Nil {
+    if self.count < self.hashes.len() {
+        var hashes = []
+        var keys = []
+        var values = []
+        for i in 0..self.hashes.len() {
+            if self.hashes[i] >= 0 {
+                hashes.push(self.hashes[i])
+                keys.push(self.keys[i])
+                values.push(self.values[i])
+            }
+        }
+        self.hashes = hashes
+        self.keys = keys
+        self.values = values
+    }
+    self.table = []
+    self.tree = []
+    if self.count <= 8 {
+        return
+    }
+    var table = [0, 0, 0, 0, 0, 0, 0, 0]
+    while table.len() < self.count * 2 && table.len() < 1048576 {
+        table = table + table
+    }
+    self.table = table
+    for i in 0..self.hashes.len() {
+        self.place(number: i + 1, missing: self.search(self.keys[i], self.hashes[i]))
+    }
+}
+fn Map<K, V>.copy(self) -> Map<K, V> {
+    Map {
+        hashes: list(self.hashes),
+        keys: list(self.keys),
+        values: list(self.values),
+        table: list(self.table),
+        tree: list(self.tree),
+        count: self.count,
+    }
+}
+fn Map<K, V>.iter(self) -> Iter<(K, V)> {
+    Map.entries(self.hashes, self.keys, self.values)
+}
+fn Map<K, V>.entries(hashes: List<Int>, keys: List<K>, values: List<V>) -> Iter<(K, V)> {
+    let (old_keys, old_values) = (keys, values)
+    var i = 0
+    for code in hashes {
+        if code >= 0 {
+            yield (old_keys[i], old_values[i])
+        }
+        i += 1
+    }
+}
+fn Map<K, V: Eq>.same(self, other: Map<K, V>) -> Bool {
+    if self.count != other.count {
+        return false
+    }
+    for (key, value) in self.iter() {
+        let i = other.entry_of(key)
+        if i < 0 || other.values[i] != value {
+            return false
+        }
+    }
+    true
+}
+class Set<T: Hash> {
+    var map: Map<T, Nil>
+}
+fn Set<T>.new() -> Set<T> {
+    Set { map: Map() }
+}
+fn Set<T>.from(items: Iter<T>) -> Set<T> {
+    var out = Set()
+    for await item in items {
+        out.insert(item)
+    }
+    out
+}
+fn Set<T>.contains(self, item: T) -> Bool {
+    self.map.contains_key(item)
+}
+fn Set<T>.insert(self, item: T) -> Nil {
+    self.map.insert(item, nil)
+}
+fn Set<T>.iter(self) -> Iter<T> {
+    self.map.keys()
+}
+fn Map<K, V>.keys(self) -> Iter<K> {
+    Map.each_of(self.hashes, self.keys)
+}
+fn Map<K, V>.each_of<T>(hashes: List<Int>, items: List<T>) -> Iter<T> {
+    let old = items
+    var i = 0
+    for code in hashes {
+        if code >= 0 {
+            yield old[i]
+        }
+        i += 1
+    }
+}

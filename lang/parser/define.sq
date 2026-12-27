@@ -13,13 +13,12 @@ use @/types/{Scheme, Ty}
 use @/written/{Sort, generics_of, names_iter}
 use @/auto_traits/Generics
 
-/// The prelude's classes that are values, like a list: one that can change has one
-/// name at a time, and one held by `let` never changes.
-pub let COLLECTIONS = ["Map", "Set"]
-
 /// The prelude's resource that a function which yields can make, and a `for await`
 /// loop reads.
 pub let STREAM = "Stream"
+
+/// The prelude's types whose fields and methods only it says: the language counts on them.
+pub let KEPT = ["Map", "Set", STREAM, "Lock", "Task", "Sender", "PipeState", "PipeReader", "FirstDone"]
 
 fn starts_with_capital(name: Str) -> Bool {
     let short = own_name(name)
@@ -115,11 +114,11 @@ fn Checker.not_a_converter(self, def: Function) -> Result<Nil, Str> {
 }
 
 /// Make `def`, a function at the top level, known by its signature.
-fn Checker.define_function(self, def: Function) -> Result<Nil, Str> {
+pub fn Checker.define_function(self, def: Function) -> Result<Nil, Str> {
     let name = def.title()
     if let Some((key, _)) = method_parts(name) {
         // `m[key]`, `==` and the interpreter count on them.
-        if !self.in_prelude && (COLLECTIONS.contains(key) || key == STREAM) && self.known.globals.contains_key(name) {
+        if !self.in_prelude && KEPT.contains(key) && self.known.globals.contains_key(name) {
             return Err(built_in(name))
         }
         if let Some(owner) = self.known.owners.get(name) {
@@ -157,7 +156,10 @@ fn Checker.define_with(self, def: Function, sort: Sort) -> Result<Nil, Str> {
     self.define(name, ty, .Fn)?
     match self.local(name) {
         Some((_, local)) => { local.slots = Some(slots) }
-        None => if let Some(global) = self.known.globals.get(name) { global.slots = Some(slots) },
+        None => if let Some(global) = self.known.globals.get(name) {
+            global.slots = Some(slots)
+            global.runs_work = self.runs_work(name)
+        },
     }
     Ok(nil)
 }
@@ -204,15 +206,33 @@ fn Checker.requirements_fit(self, name: Str, def: Function) -> Result<Nil, Str> 
 /// Whether the interface is one that may be missing (`use optional`).
 pub fn Checker.may_be_missing(self, name: Str) -> Bool { self.optional.values().any(fn(one) { one.0 == name }) }
 
+/// Whether the method `name` is for every type that `key`, the type `info`, can be:
+/// for `Box<T>`, not only for `Box<Int>` or `Box<(A, B)>`, or a T with a trait.
+fn Checker.is_for_every(self, name: Str, key: Str, info: TypeInfo) -> Bool {
+    let Some(global) = self.known.globals.get(name) else { return true }
+    let scheme = global.scheme
+    let every = Ty.Named { name: key, args: (0..info.generics.len()).iter().map(fn(i) { Ty.Param(i) }).to_list() }
+    let is_every = match scheme.ty { .Fn { params, .. } => params.first() == Some(every), _ => false }
+    let asks_more = scheme.bounds.iter().zip(info.bounds).any(fn(both) { both.0.iter().any(fn(t) { !both.1.contains(t) }) })
+    is_every && !asks_more && scheme.params.len() == info.generics.len()
+}
+
 /// Fail unless `name`, if it is a resource's drop method, is one that can run by
 /// itself as its owner finishes.
 fn Checker.is_drop_method(self, name: Str, def: Function) -> Result<Nil, Str> {
     let Some((key, "drop")) = method_parts(name) else { return Ok(nil) }
-    let Some(TypeInfo { is_resource: true, .. }) = self.known.types.get(key) else { return Ok(nil) }
+    let Some(info) = self.known.types.get(key) else { return Ok(nil) }
+    if !info.is_resource {
+        return Ok(nil)
+    }
     let gives_nil = match def.ret { None => true, Some(.Named { name: ret, .. }) => ret.means == "Nil", Some(_) => false }
     let takes_self = def.params.len() == 1 && def.params[0].name == "self" && !def.params[0].owned
     if !takes_self || !gives_nil {
         return Err("{key}.drop runs by itself when a {key} is done with, so it is fn {key}.drop(self), taking nothing else and giving back nothing")
+    }
+    if !self.is_for_every(name, key, info) {
+        let every = "{key}<{info.generics.join(", ")}>"
+        return Err("{name} runs by itself when any {key} is done with, so it is for every one, asking no more of what it holds than {key} does: fn {every}.drop(self) -> Nil")
     }
     if let Some(function) = self.unknowns.effects.function(name) {
         self.unknowns.effects.pin_never(function.own_node, "{name} runs by itself once its {key} is done with, so it cannot suspend", self.at)
@@ -308,10 +328,8 @@ fn rules_in(block: List<Stmt>) -> Map<Str, List<Claim>> {
     for stmt in block {
         let .Fn(def) = stmt.kind else { continue }
         for of in [kept_by(def), made_by(def)] {
-            if let (Some(name), claims) = (of, claims_of(def)) {
-                if claims.len() > 0 {
-                    rules[name] = claims
-                }
+            if let (Some(name), claims) = (of, claims_of(def)) and claims.len() > 0 {
+                rules[name] = claims
             }
         }
     }
@@ -363,7 +381,7 @@ fn Checker.names_a_new_type(self, def: TypeDef, names: Set<Str>) -> Result<Nil, 
     self.forget_given(name)
     let short = own_name(name)
     // (The prelude defines some of them.)
-    if !self.in_prelude && (COLLECTIONS.contains(short) || BUILT_IN_TYPES.contains(short) || short == STREAM) {
+    if !self.in_prelude && (KEPT.contains(short) || BUILT_IN_TYPES.contains(short)) {
         return Err(built_in(name))
     }
     if !starts_with_capital(name) {
@@ -380,7 +398,7 @@ fn Checker.names_a_new_type(self, def: TypeDef, names: Set<Str>) -> Result<Nil, 
         // A module or a library does not see the program's own types (the root's, the world's,
         // and those a block takes), so its type parameters can have their names.
         let is_seen = !name.contains("/") && (names.contains(param) || self.known.types.contains_key(param))
-        let is_type = BUILT_IN_TYPES.contains(param) || COLLECTIONS.contains(param) || param == "Self" || param == STREAM || is_seen
+        let is_type = BUILT_IN_TYPES.contains(param) || KEPT.contains(param) || param == "Self" || is_seen
         if is_type || self.is_trait(param) {
             return Err("{param} is a {if is_type { "type" } else { "trait" }}: name {name}'s type parameter something else, like {name}<T>")
         }
@@ -452,10 +470,8 @@ fn TypeBody.types(self) -> List<Type> {
 fn Checker.define_body(self, def: TypeDef) -> Result<Nil, Str> {
     let name = def.name.means
     let (from, to) = self.made_lines
-    if def.at.line < from || def.at.line >= to {
-        if let Some(field) = def.body.all_fields().iter().find(fn(f) { f.name.starts_with("__") }) {
-            return Err("{field.name}: names starting with __ are for the code made for a world's imports")
-        }
+    if def.at.line < from || def.at.line >= to and let Some(field) = def.body.all_fields().iter().find(fn(f) { f.name.starts_with("__") }) {
+        return Err("{field.name}: names starting with __ are for the code made for a world's imports")
     }
     if def.body.types().iter().any(names_iter) {
         return Err("{name} cannot keep an Iter: an Iter is used where it is made, like xs.iter().map(f).sum()")
@@ -466,8 +482,9 @@ fn Checker.define_body(self, def: TypeDef) -> Result<Nil, Str> {
     self.generics = before
     let body = made?
     let held = body.types()
-    // A Stream's say what its writer gives, which its type does not.
-    if !held.contains(.Writer) {
+    // A Stream's say what its writer gives, and a Task's what its work does, which their
+    // types do not.
+    if !held.contains(.Writer) && !held.contains(.Started) {
         for (i, generic) in def.generics.iter().enumerate() {
             if !held.iter().any(fn(ty) { ty.has_param(i) }) {
                 return Err("{name} never uses its type parameter {generic.name}: give a field or case a {generic.name}, or leave {generic.name} out")
@@ -589,10 +606,8 @@ fn Checker.resource_in(self, body: Body) -> Option<(Str, Ty)> {
 /// owner.)
 fn Checker.class_holds_no_resource(self, def: TypeDef) -> Result<Nil, Str> {
     let name = def.name.means
-    if def.body is .Class(_) {
-        if let Some((field, ty)) = self.resource_in(self.known.types[name].body) {
-            return Err("a class cannot hold a resource ({field}: {self.shown(ty)}): make {name} a resource too")
-        }
+    if def.body is .Class(_) and let Some((field, ty)) = self.resource_in(self.known.types[name].body) {
+        return Err("a class cannot hold a resource ({field}: {self.shown(ty)}): make {name} a resource too")
     }
     Ok(nil)
 }
@@ -653,10 +668,8 @@ fn Checker.set_defaults(self, defs: List<TypeDef>) -> Result<Nil, Str> {
         let info = self.known.types[name]
         let before = replace(self.generics, Generics { names: info.generics, bounds: info.bounds })
         for field in def.defaults {
-            if let .Record(fields) = info.body {
-                if let Some((_, ty)) = fields.iter().find(fn(f) { f.0 == field.name }) {
-                    self.constant(field.value, ty, field.name)?
-                }
+            if let .Record(fields) = info.body and let Some((_, ty)) = fields.iter().find(fn(f) { f.0 == field.name }) {
+                self.constant(field.value, ty, field.name)?
             }
         }
         self.generics = before

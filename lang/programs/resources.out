@@ -18,14 +18,14 @@ closing 1
 mid
 closing 2
 ---
+closing b
 replaced b
-swapped in d
 closing c
+swapped in d
 back
 pair
 closing d
 closing a
-closing b
 closing qb
 top-level replaced
 pair
@@ -118,6 +118,7 @@ error: assert: a would not close
 ---
 end
 closing c
+closing orig
 closing swapped
 error: assert: the box failed
 ---

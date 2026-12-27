@@ -12,7 +12,7 @@
 # With --debug, the components written in Squire check every contract as they
 # run. Without it, the compiler leaves out those that it can prove.
 #
-# The image's services are wired here: tools/mkimage works out each link of
+# The image's services are wired here: tools/wiring works out each link of
 # system/boot.sqd, which init follows at boot, from system/init.sqd,
 # services/*/service.sqd and what the components import and export. That file
 # is checked in, so that a change shows every link it changes; the build
@@ -66,12 +66,9 @@ mkdir -p "$(dirname "$out")"
 
 # The components that go into the image: crate name and path in the image.
 # A service's are in services/NAME/, and its drivers in services/NAME/drivers/:
-# the folder decides what a component may use (tools/mkimage/src/wiring.rs).
+# the folder decides what a component may use (tools/wiring/main.sq).
 components=(
-    egress=services/network/egress.wasm
-    ssh=services/ssh/ssh.wasm
     rogue-driver=system/tests/rogue-driver.wasm
-    wasi-adapter=system/wasi.wasm
 )
 
 # The TypeScript apps (tools/js/build.mjs): path in the image, world, main
@@ -90,7 +87,7 @@ shared=(
     apps/ts-greet.wasm
 )
 
-# What a fresh disk holds: crate (or file in the repository) and place. A
+# What a fresh disk holds: file in the repository and place. A
 # Squire file placed at a .wasm path is compiled; at a .sq path it stays
 # source.
 disk_files=(
@@ -104,9 +101,6 @@ wasm_crates=(-p squire-compiler -p lang)
 for component in "${components[@]}"; do
     wasm_crates+=(-p "${component%%=*}")
 done
-for file in "${disk_files[@]}"; do
-    [[ "$file" == */*=* ]] || wasm_crates+=(-p "${file%%=*}")
-done
 cargo build --quiet --target wasm32-unknown-unknown --profile wasm "${wasm_crates[@]}" >&2
 cargo build --quiet --release -p squire-mkimage >&2
 
@@ -117,7 +111,7 @@ for component in "${components[@]}"; do
     crate="${component%%=*}"
     files+=("${component#*=}=$wasm_dir/${crate//-/_}.wasm")
 done
-# The language, whose lexer and parser are written in Squire.
+# The language, joined with the part of its compiler written in Squire.
 lang="$target_dir/squire/lang.wasm"
 "$target_dir/release/squire-mkimage" lang "$wasm_dir/lang.wasm" "$lang"
 files+=("services/language/lang.wasm=$lang")
@@ -127,7 +121,9 @@ files+=("services/language/lang.wasm=$lang")
 # WebAssembly GC code.
 squire_files=(
     system/init.wasm=system/init
+    system/wasi.wasm=components/wasi.sq
     services/todo/todo.wasm=components/todo.sq
+    services/network/egress.wasm=components/egress
     services/network/http.wasm=components/http
     services/network/netstack.wasm=components/netstack
     services/network/time.wasm=components/time
@@ -144,12 +140,14 @@ squire_files=(
     services/storage/store.wasm=system/store
     services/terminal/drivers/pl011.wasm=drivers/pl011.sq
     services/shell/shell.wasm=system/shell
+    services/ssh/sftp.wasm=components/sftp
+    services/ssh/ssh.wasm=components/ssh
     services/terminal/terminal.wasm=system/terminal.sq
 )
 for file in "${squire_files[@]}"; do
     files+=("${file%%=*}=$root/${file#*=}")
 done
-"$target_dir/release/squire-mkimage" "${wire[@]}" "$root/wit" "$root/system/init.sqd" \
+"$target_dir/release/squire-mkimage" "${wire[@]}" "$root/wit" "$root/tools/wiring" "$root/system/init.sqd" \
     "$root/services" "$root/system/boot.sqd" "${files[@]}" >&2
 # StarlingMonkey's componentizer, built from source the first time (and
 # again when tools/js/install-starling.sh pins a newer commit), unless
@@ -216,12 +214,7 @@ done
     "$wasm_dir/squire_compiler.wasm" "$out" "${files[@]}" >&2
 
 for file in "${disk_files[@]}"; do
-    source="${file%%=*}"
-    if [[ "$source" == */* ]]; then
-        disk+=("${file#*=}=$root/$source")
-    else
-        disk+=("${file#*=}=$wasm_dir/${source//-/_}.wasm")
-    fi
+    disk+=("${file#*=}=$root/${file%%=*}")
 done
 "$target_dir/release/squire-mkimage" disk ${squire_profile[@]+"${squire_profile[@]}"} "$root/wit" "$root/system/store" "${out%.img}-fresh-disk.img" "${disk[@]}" >&2
 echo "$out"

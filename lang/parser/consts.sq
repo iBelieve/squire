@@ -5,10 +5,11 @@
 // a const.
 use @/changes/Input
 use @/checker/{Checker, earliest}
+use @/comptime/copy_of
 use @/known/Kind
 use @/lexer/Pos
 use @/scope/own_name
-use @/tree/{Expr, FieldValue, Maker, Op}
+use @/tree/{Expr, FieldValue, Maker, Op, Stmt}
 use @/types/Ty
 
 /// What is wrong with the statements so far, where all of it is wanted.
@@ -23,15 +24,7 @@ pub fn Checker.consts_are_built(self, input: Input) -> Result<Nil, Str> {
     if !input.program.iter().any(fn(stmt) { stmt.comptime }) {
         return Ok(nil)
     }
-    // What the program's own lets and vars define: none is set yet.
-    var set_later: Set<Str> = Set()
-    for stmt in input.program {
-        if !stmt.comptime && (stmt.kind is .Let { .. } | .Unpack { .. }) {
-            for name in stmt.kind.defined() {
-                set_later.insert(name)
-            }
-        }
-    }
+    let set_later = set_later_in(input.program)
     for (i, stmt) in input.program.iter().enumerate() {
         if !stmt.comptime {
             continue
@@ -87,6 +80,48 @@ fn Checker.unset_read(self, from: Set<Str>, set_later: Set<Str>) -> Option<(Str,
     None
 }
 
+/// What the program's own lets and vars define: none is set as it is built.
+fn set_later_in(program: List<Stmt>) -> Set<Str> {
+    var set_later: Set<Str> = Set()
+    for stmt in program {
+        if !stmt.comptime && (stmt.kind is .Let { .. } | .Unpack { .. }) {
+            for name in stmt.kind.defined() {
+                set_later.insert(name)
+            }
+        }
+    }
+    set_later
+}
+
+/// A call whose arguments are all known as the program is built: of the copy `name` of a
+/// function whose parameters are all comptime, which takes `params` of them. It is first
+/// called at `at`.
+pub record Worked { name: Str, at: Pos, params: Int }
+
+/// The copies whose calls are worked out as the program is built, as a const is: of a
+/// function whose parameters are all comptime, that gives data, reads no global but
+/// consts, and is pure (`is_pure`). The calls of any other run as the program runs.
+pub fn Checker.worked_out(self, program: List<Stmt>, is_pure: sync fn(Str) -> Bool) -> List<Worked> {
+    let set_later = set_later_in(program)
+    var found: List<Worked> = []
+    for name in self.comptime.copies {
+        let Some((of, _)) = copy_of(name) else { continue }
+        let Some((def, _)) = self.comptime.fns.get(of) else { continue }
+        if def.params.len() == 0 || !def.params.iter().all(fn(p) { p.comptime }) {
+            continue
+        }
+        let Some(global) = self.known.globals.get(name) else { continue }
+        let .Fn { ret, .. } = global.scheme.ty else { continue }
+        if global.scheme.params.len() > 0 || self.not_data(ret, DataSeen { names: [] }) is Some(_) {
+            continue
+        }
+        if self.unset_read(from: Set.from([name].iter()), set_later) is None && is_pure(name) {
+            found.push(Worked { name, at: self.comptime.first_calls.get(name).unwrap_or(Pos { line: 1, col: 1 }), params: def.params.len() })
+        }
+    }
+    found
+}
+
 /// The types that `not_data` has looked into.
 class DataSeen { var names: List<Str> }
 
@@ -101,6 +136,8 @@ fn Checker.not_data(self, ty: Ty, seen: DataSeen) -> Option<Str> {
         .Range => return Some("a range: make it a list, (0..n).iter().to_list()"),
         .Iter { .. } => return Some("an Iter: make it a list with .to_list()"),
         .Writer => return Some("a stream's writer"),
+        .Secret(_) => return Some("a secret, which anyone could read in the program"),
+        .Started => return Some("a task"),
         .Fn { .. } => return Some("a function"),
         .Named { name: named, args: given } => (named, given),
         _ => return Some("a type it does not say ({self.shown(resolved)})"),
@@ -147,10 +184,8 @@ pub fn Checker.data_is_const(self, input: Input, found: Option<Wrong>) -> Result
         if stmt.comptime {
             continue
         }
-        if let .Let { name, value, mutable: false, .. } = stmt.kind {
-            if name.means != "_" {
-                lets.push((i, name.means, value))
-            }
+        if let .Let { name, value, mutable: false, .. } = stmt.kind and name.means != "_" {
+            lets.push((i, name.means, value))
         }
     }
     var fixed = self.consts.copy()

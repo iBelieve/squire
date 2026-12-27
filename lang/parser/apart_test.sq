@@ -1,0 +1,74 @@
+// Tests of apart.sq.
+use @/gen_test/gen_with
+
+/// For each function of `lines` by the name f1, f2 and so on: which arguments it takes as their
+/// parts, and whether it gives its result so.
+fn apart(lines: List<Str>) -> Result<List<(List<Bool>, Bool)>, Str> {
+    let c = gen_with("record P {{ x: Int, y: Int }}; record One {{ x: Int }}\n" + lines.join("\n"))?.c
+    var found: List<(List<Bool>, Bool)> = []
+    while let Some(global) = c.checker.known.globals.get("f{found.len() + 1}") {
+        let name = "f{found.len() + 1}"
+        if let .Fn { params, ret, .. } = global.scheme.ty {
+            found.push((c.takes_apart(name, params).iter().map(fn(one) { one is Some(_) }).to_list(), c.gives_apart(name, ret) is Some(_)))
+        }
+    }
+    Ok(found)
+}
+
+fn takes(lines: List<Str>) -> Result<List<List<Bool>>, Str> { apart(lines).map(fn(all) { all.iter().map(fn(one) { one.0 }).to_list() }) }
+
+fn gives(lines: List<Str>) -> Result<List<Bool>, Str> { apart(lines).map(fn(all) { all.iter().map(fn(one) { one.1 }).to_list() }) }
+
+const LOOKS = [
+    r"fn f1(p: P, n: Int, q: P) -> Int { p.x + n + q.y }",
+    r"fn f2(e: Option<Int>) -> Int { match e { Some(n) => n, None => 0 } }",
+    r"fn f3(e: Option<Int>) -> Int { let Some(n) = e else { return 1 }; n }",
+    r"fn f4(a: One, _p: P) -> Int { a.x }",
+]
+
+test "what a function only looks into is taken apart" {
+    // One value has nothing to take apart, and what is not used needs nothing.
+    assert_eq(takes(LOOKS), Ok([[true, false, true], [true], [true], [false, false]]))
+}
+
+const KEEPS = [
+    r"fn f1(p: P) -> Int { [p].len() }",
+    r"fn f2(p: P) -> Bool { p == p }",
+    r"fn f3(p: P) -> Int { p.x + [p.y].iter().map(fn(n) { n + p.x }).sum() }",
+    r"fn f4(e: Option<Int>) -> Int { match e { Some(1) => 1, all => if all == None { 2 } else { 3 } } }",
+]
+
+test "what it needs whole is not taken apart" { assert_eq(takes(KEEPS), Ok([[false], [false], [false], [false]])) }
+
+const HANDS_ON = [
+    r"fn look(p: P) -> Int { p.x }",
+    r"fn keep(p: P) -> List<P> { [p] }",
+    r"fn P.adds(self, n: Int) -> Int { self.x + n }",
+    r"fn f1(p: P) -> Int { p.y + look(p) }",
+    r"fn f2(p: P) -> Int { keep(p).len() }",
+    r"fn f3(p: P) -> Int { p.adds(1) }",
+    r"fn f4(p: P, n: Int) -> Int { if n == 0 { p.x } else { f4(p, n - 1) } }",
+    r"fn f5(p: P, n: Int) -> List<P> { f6(p, n) }",
+    r"fn f6(p: P, n: Int) -> List<P> { if n == 0 { [p] } else { f5(p, n - 1) } }",
+]
+
+test "what is handed on is taken apart if it is there" {
+    // Of the last two, which call each other, one keeps it.
+    assert_eq(takes(HANDS_ON), Ok([[true], [false], [true], [true, false], [false, false], [false, false]]))
+}
+
+const MAKES = [
+    r"fn first(all: List<P>) -> P { all[0] }",
+    r"fn P.new(n: Int) -> P { P { x: n, y: 1 } }",
+    r"fn f1(n: Int) -> P { if n == 0 { return P { x: 1, y: 1 } }; match n { 1 => P { x: n, y: 1 }, _ => f1(n - 1) } }",
+    r"fn f2(n: Int) -> P { if n > 0 && n < 5 { P.new(n) } else { P.new(1) } }",
+    r"fn f3(p: P, n: Int) -> P { if n == 0 { return p }; P { x: n, y: 1 } }",
+    r"fn f4(all: List<P>) -> P { first(all) }",
+    r"fn f5(all: List<Option<Int>>) -> Option<Int> { all[0] }",
+    r"fn f6(all: List<(Int, Int)>) -> (Int, Int) { all[0] }",
+]
+
+test "a record is given apart by what makes it" {
+    // An Option or a tuple is, wherever it came from.
+    assert_eq(gives(MAKES), Ok([true, true, false, false, true, true]))
+}

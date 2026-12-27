@@ -1,0 +1,65 @@
+// The keys, made from what both sides know (RFC 8446, section 7), with HKDF.
+use @/wire/{number, vector}
+use crypto/Digest
+
+/// `HKDF-Expand-Label`: `size` bytes made from the secret `from` for the
+/// purpose `label`.
+pub fn expand(digest: Digest, from: Secret<Bytes>, label: Str, context: Bytes, size: Int) -> Secret<Bytes>
+    requires size >= 0 && size <= digest.size()
+    ensures result.len() == size
+{
+    let info = number(size: 2, value: size) + vector(1, bytes("tls13 {label}")) + vector(1, context)
+    digest.expand(key: from, info, size)
+}
+
+/// `Derive-Secret`: a secret made from another one and all messages so far.
+pub fn derive(digest: Digest, from: Secret<Bytes>, label: Str, messages: Bytes) -> Secret<Bytes> {
+    expand(digest, from, label, context: digest.of(messages), size: digest.size())
+}
+
+/// The secret after `last`, with something new mixed in.
+pub fn next(digest: Digest, last: Secret<Bytes>, fresh: Secret<Bytes>) -> Secret<Bytes> {
+    digest.extract(salt: derive(digest, last, "derived", bytes(0)), from: fresh)
+}
+
+/// The secret that a handshake starts with, made from what both sides share.
+pub fn handshake_secret(digest: Digest, shared: Secret<Bytes>) -> Secret<Bytes> {
+    // There could be a key from an earlier session here.
+    let zeros = secret(bytes(digest.size()))
+    next(digest, last: digest.extract(salt: zeros, from: zeros), fresh: shared)
+}
+
+/// What the side whose traffic has the secret `of` ends the handshake with, to
+/// show that it saw the same `messages`.
+pub fn proof(digest: Digest, of: Secret<Bytes>, messages: Bytes) -> Secret<Bytes>
+    ensures result.len() == digest.size()
+{
+    let key = expand(digest, from: of, label: "finished", context: bytes(0), size: digest.size())
+    digest.hmac(key, data: secret(digest.of(messages)))
+}
+
+test "secrets are those that others make" {
+    // Without an earlier session the first ones are always the same: those for
+    // SHA-256 are in RFC 8448 too. The others are from Python's hmac.
+    for (digest, first, second, last) in [
+        (
+            Digest.Sha256,
+            "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba",
+            "ca0c8af5eb0757eea5b6d9290deecd7c55b8499206158de4da14a99c34681dd6",
+            "d76ee51a3a504d47b22def0bd172316e12292611223c59487431faa118f0d1d3",
+        ),
+        (
+            Digest.Sha384,
+            "1591dac5cbbf0330a4a84de9c753330e92d01f0a88214b4464972fd668049e93e52f2b16fad922fdc0584478428f282b",
+            "3ed654c3b394251c2515cf4344d4c3818b321f41dc80738787cf6f2b0c1db70b3de8de0baca395847f4a242b5076cec4",
+            "d5c1a4f4289cf55f6a6b1104f3454f87b885a9fba0218fb19381875fd28696e1505f03f096b1edd766c4bdb2af7e99c5",
+        ),
+    ] {
+        let zeros = secret(bytes(digest.size()))
+        let early = digest.extract(salt: zeros, from: zeros)
+        assert_eq(derive(digest, early, "derived", messages: bytes(0)).reveal().hex(), first)
+        let made = handshake_secret(digest, shared: secret(bytes("shared")))
+        assert_eq(made.reveal().hex(), second)
+        assert_eq(proof(digest, of: made, messages: bytes("messages")).reveal().hex(), last)
+    }
+}

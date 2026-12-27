@@ -4,7 +4,7 @@
 //! ([`component`]).
 
 use crate::abi::{AbiType, TypeDef, note_case_fields};
-use crate::ast::{AVAILABLE, StmtKind, TypeBody, WHY_MISSING};
+use crate::ast::{AVAILABLE, Block, StmtKind, TypeBody, TypeExpr, WHY_MISSING};
 use crate::compile::Profile;
 use crate::module::{
     CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, LINK, Notes, StreamNames, Use,
@@ -19,6 +19,9 @@ use std::path::Path;
 use wit_parser::{
     FunctionKind, InterfaceId, PackageId, Resolve, Type, TypeDefKind, TypeId, WorldItem, WorldKey,
 };
+
+mod api;
+pub use api::api;
 
 /// The world of a Squire file, from the WIT files in `wit_dir`: the WIT,
 /// the world, its descriptor (with the file) and core names.
@@ -126,9 +129,15 @@ pub fn suite(source: &Source, wit_dir: &Path) -> Result<crate::testing::Suite, S
 
 /// The contracts of a component's file `source`, and which of them compiled
 /// code does not check.
-pub fn proofs(source: &Source, wit_dir: &Path) -> Result<crate::prove::Proofs, String> {
+pub fn proofs(source: &Source, wit_dir: &Path) -> Result<crate::front::wire::Findings, String> {
     let desc = descriptor(source, wit_dir)?.map_err(|e| source.locate(e))?;
     crate::testing::world_proofs(&desc)
+}
+
+/// What comptime made of a component's file (`squire expand`).
+pub fn expanded(source: &Source, wit_dir: &Path) -> Result<Vec<crate::front::wire::Expanded>, String> {
+    let desc = descriptor(source, wit_dir)?.map_err(|e| source.locate(e))?;
+    crate::testing::world_expanded(&desc)
 }
 
 /// Every error in a component's file `source` (one with a `world`, `use`
@@ -235,6 +244,27 @@ fn package(resolve: &Resolve, name: &str, version: Option<&str>) -> Result<Packa
     Ok(found.last().expect("one at least").0)
 }
 
+/// The WIT name and the ID of the interface of `package` that Squire calls
+/// `name`.
+fn interface<'a>(
+    resolve: &'a Resolve,
+    package: PackageId,
+    name: &str,
+) -> Result<(&'a str, InterfaceId), String> {
+    let package = &resolve.packages[package];
+    let mut interfaces = package.interfaces.iter();
+    if let Some((wit, id)) = interfaces.find(|(wit, _)| type_name(wit) == name) {
+        return Ok((wit, *id));
+    }
+    let mut has: Vec<String> = package.interfaces.keys().map(|k| type_name(k)).collect();
+    has.sort();
+    let has = match has.is_empty() {
+        true => "none".into(),
+        false => has.join(", "),
+    };
+    Err(format!("{} has no interface {name}; it has {has}", package.name))
+}
+
 /// The lifecycle's WIT, for a WIT folder without it.
 const LIFECYCLE_WIT: &str = include_str!("../../wit/lifecycle.wit");
 
@@ -274,6 +304,9 @@ fn built_in(resolve: &mut Resolve, path: &str, wit: &str) -> Result<String, Stri
 /// ([`squire_optional`]).
 const OPTIONAL: &str = "@optional";
 
+/// The clock's timer, which the time limits of a file that uses it wait with.
+const TIMER: &str = "squire:clock/timer";
+
 /// Whether the import `item` says that its component can do without it.
 fn is_optional(item: &WorldItem) -> bool {
     let WorldItem::Interface { docs, .. } = item else {
@@ -293,6 +326,36 @@ fn with_deps(resolve: &Resolve, roots: impl Iterator<Item = InterfaceId>) -> Has
             todo.extend(resolve.interface_direct_deps(id));
         }
     }
+    found
+}
+
+/// The interfaces that are only types, and that those named `exports` take types
+/// from: a component exports them too, as WIT would have it import them
+/// otherwise, and nothing need provide them. Not those that it imports anyway,
+/// with the interfaces it uses or with one that `exports` need and that is more
+/// than types: WIT has no world that both imports and exports such types.
+fn types_of_exports(
+    resolve: &Resolve,
+    exports: &[String],
+    used: impl Iterator<Item = InterfaceId>,
+) -> Vec<String> {
+    let exported = |id: &InterfaceId| resolve.id_of(*id).is_some_and(|name| exports.contains(&name));
+    let is_types = |id: &InterfaceId| {
+        let interface = &resolve.interfaces[*id];
+        let mut types = interface.types.values();
+        interface.functions.is_empty()
+            && !types.any(|ty| matches!(resolve.types[*ty].kind, TypeDefKind::Resource))
+    };
+    let roots = resolve.interfaces.iter().map(|(id, _)| id).filter(exported);
+    let needed = with_deps(resolve, roots);
+    let more_than_types = needed.iter().copied().filter(|id| !is_types(id) && !exported(id));
+    let imported = with_deps(resolve, used.chain(more_than_types));
+    let mut found: Vec<String> = needed
+        .iter()
+        .filter(|id| is_types(id) && !exported(id) && !imported.contains(id))
+        .filter_map(|id| resolve.id_of(*id))
+        .collect();
+    found.sort();
     found
 }
 
@@ -338,8 +401,24 @@ fn needs_id(resolve: &Resolve, iface: InterfaceId) -> Option<&str> {
 enum Base {
     /// [`APP_WORLD`]: the file is an app.
     App,
-    /// A package file: the console, if it prints, and these exports.
-    Package { console: bool, exports: Vec<String> },
+    /// A package file: these exports, and the console, if it prints. If it
+    /// `runs`, it is an app too.
+    Package {
+        console: bool,
+        runs: bool,
+        exports: Vec<String>,
+    },
+}
+
+/// Whether a package file is an app too: it has a `fn run(args: List<Str>)`
+/// of its own, which init calls to configure a service.
+fn runs(program: &Block) -> bool {
+    let words = TypeExpr::Named("List".into(), vec![TypeExpr::Named("Str".into(), vec![])]);
+    program.stmts.iter().any(|stmt| {
+        matches!(&stmt.kind, StmtKind::Fn(def)
+            if def.name.as_deref() == Some("run")
+                && matches!(&def.params[..], [args] if args.ty.as_ref() == Some(&words)))
+    })
 }
 
 /// Make the world of a file with `use` lines in `resolve`: `base` and
@@ -373,7 +452,9 @@ fn file_world(
     let console = package(resolve, APP_WORLD.0, None)?;
     let mut text = "package squire-build:uses;\n\nworld file {\n".to_string();
     match &base {
-        Base::App => text.push_str(&format!("  include {};\n", path(resolve, console, APP_WORLD.1))),
+        Base::App | Base::Package { runs: true, .. } => {
+            text.push_str(&format!("  include {};\n", path(resolve, console, APP_WORLD.1)));
+        }
         Base::Package { console: true, .. } => {
             text.push_str(&format!("  import {};\n", path(resolve, console, "console")));
         }
@@ -393,19 +474,15 @@ fn file_world(
     for one in uses {
         let at = |e: String| format!("line {}: {e}", one.line);
         let id = package(resolve, &one.package, one.version.as_deref()).map_err(at)?;
-        let pkg = &resolve.packages[id];
         for (name, alias) in &one.interfaces {
-            let Some(&iface) = pkg.interfaces.get(name.as_str()) else {
-                let mut has: Vec<String> = pkg.interfaces.keys().map(|k| type_name(k)).collect();
-                has.sort();
-                return Err(at(format!(
-                    "{} has no interface {}; it has {}",
-                    pkg.name,
-                    type_name(name),
-                    has.join(", ")
-                )));
-            };
-            found.push((one, name, alias.as_ref(), id, iface));
+            let (wit, iface) = interface(resolve, id, &type_name(name)).map_err(at)?;
+            found.push((one, wit.to_string(), alias.as_ref(), id, iface));
+        }
+    }
+    if let Base::Package { exports, .. } = &base {
+        let used = found.iter().map(|f| f.4);
+        for types in types_of_exports(resolve, exports, used) {
+            text.push_str(&format!("  export {types};\n"));
         }
     }
     let mut aliases = HashMap::new();
@@ -414,7 +491,8 @@ fn file_world(
     let mut every_ids = HashMap::new();
     // Each line's import in the world, and what the line says of it.
     let mut said = Vec::new();
-    for &(one, name, alias, id, iface) in &found {
+    for (one, name, alias, id, iface) in &found {
+        let (alias, id, iface) = (*alias, *id, *iface);
         let at = |e: String| format!("line {}: {e}", one.line);
         let times = found.iter().filter(|f| f.4 == iface).count();
         if one.external_id.is_none()
@@ -544,13 +622,13 @@ fn file_world(
     }
     // An interface that one with every provider has types from comes from all
     // those providers, and nothing says whose its functions would be.
-    for &(every, every_name, _, _, iface) in found.iter().filter(|f| f.0.every) {
-        let types_from = with_deps(resolve, [iface].into_iter());
-        for &(one, name, _, _, other) in found.iter().filter(|f| !f.0.every) {
-            let mut functions = resolve.interfaces[other].functions.values();
+    for (every, every_name, _, _, iface) in found.iter().filter(|f| f.0.every) {
+        let types_from = with_deps(resolve, [*iface].into_iter());
+        for (one, name, _, _, other) in found.iter().filter(|f| !f.0.every) {
+            let mut functions = resolve.interfaces[*other].functions.values();
             let own =
                 functions.find(|f| !matches!(f.kind, FunctionKind::Method(_) | FunctionKind::AsyncMethod(_)));
-            if let Some(own) = own.filter(|_| types_from.contains(&other)) {
+            if let Some(own) = own.filter(|_| types_from.contains(other)) {
                 return Err(format!(
                     "line {}: {1} comes from each provider of {2} (line {3}), which has types from it, so nothing says whose {4} to call: `use every {1}` too",
                     one.line,
@@ -576,7 +654,7 @@ fn file_world(
             return Err(format!(
                 "line {}: {} is imported twice, and it defines resources: Squire cannot tell those of one import from the other's yet",
                 one.line,
-                one.path(name)
+                one.path(&name)
             ));
         }
     }
@@ -741,19 +819,8 @@ fn package_file_in(
             )));
         }
         let id = self::package(&resolve, &one.package, one.version.as_deref()).map_err(at)?;
-        let pkg = &resolve.packages[id];
-        let wit = &one.interfaces[0].0;
-        if !pkg.interfaces.contains_key(wit.as_str()) {
-            let mut has: Vec<String> = pkg.interfaces.keys().map(|k| type_name(k)).collect();
-            has.sort();
-            return Err(at(format!(
-                "{} has no interface {}; it has {}",
-                pkg.name,
-                block.name,
-                has.join(", ")
-            )));
-        }
-        let name = &pkg.name;
+        let (wit, _) = interface(&resolve, id, &type_name(&one.interfaces[0].0)).map_err(at)?;
+        let name = &resolve.packages[id].name;
         let version = name.version.as_ref().map(|v| format!("@{v}")).unwrap_or_default();
         served.insert(
             block.name.clone(),
@@ -787,6 +854,7 @@ fn package_file_in(
             uses,
             Base::Package {
                 console,
+                runs: runs(&program),
                 exports: exported,
             },
         )?;
@@ -794,6 +862,11 @@ fn package_file_in(
         desc.defined = exports.types().map(|(ty, _)| ty.to_string()).collect();
         let contracts = exports.interfaces.iter().filter(|b| b.generated());
         desc.contracts = contracts.map(|b| b.name.clone()).collect();
+        for block in exports.interfaces.iter().filter(|b| !b.served()) {
+            let functions = block.fns.iter().map(|(f, _)| format!("{}.{f}", block.name));
+            let methods = block.methods.iter().map(|(ty, f, _)| format!("{ty}.{f}"));
+            desc.described.extend(functions.chain(methods));
+        }
         // A provide block for another package's interface has its functions
         // and resources, no more.
         for block in exports.interfaces.iter().filter(|b| served.contains_key(&b.name)) {
@@ -891,19 +964,22 @@ pub fn load_wits_for(paths: &[&Path], skip: Option<&str>) -> Result<(Resolve, Ve
 /// needs), and for a call of an interface the file does not use, saying
 /// which line to add.
 fn unused(source: &Source, resolve: &Resolve, desc: &Descriptor) -> Result<(), String> {
+    let limits = source.has_limits()?;
     source
         .calls()?
         .iter()
-        .try_for_each(|file| unused_in(file, resolve, desc))
+        .try_for_each(|file| unused_in(file, resolve, desc, limits))
 }
 
-fn unused_in(file: &Asks, resolve: &Resolve, desc: &Descriptor) -> Result<(), String> {
+fn unused_in(file: &Asks, resolve: &Resolve, desc: &Descriptor, has_limits: bool) -> Result<(), String> {
     // What only a test calls, the component does not need.
     let called = |ty: &str| file.mentions.iter().any(|m| !m.tested && *m.of == *ty);
     for one in &file.uses {
         for (name, alias) in &one.interfaces {
             let ty = alias.clone().unwrap_or_else(|| type_name(name));
-            if !called(&ty) {
+            // Time limits wait with the clock's timer, by whatever name.
+            let limits = has_limits && one.path(name) == "squire:clock/Timer";
+            if !called(&ty) && !limits {
                 return Err(format!(
                     "line {}: the file uses {} but never calls it ({ty}.name(...)): take the use line out, so the file asks only for what it needs",
                     one.line,
@@ -921,7 +997,14 @@ fn unused_in(file: &Asks, resolve: &Resolve, desc: &Descriptor) -> Result<(), St
         .chain(desc.types.iter().map(|t| t.name().to_string()))
         .chain(file.taken.iter().map(|(_, name)| name.clone()))
         .collect();
-    for Mention { of: ty, line, .. } in &file.mentions {
+    for Mention {
+        of: ty, line, name, ..
+    } in &file.mentions
+    {
+        // The checker says when a limit lacks its timer.
+        if **name == *crate::package::LIMITS {
+            continue;
+        }
         if imported.iter().any(|i| **i == **ty) || file.defined.iter().any(|d| d.is_type && d.name == *ty) {
             continue;
         }
@@ -1120,6 +1203,19 @@ pub fn describe_as(
     aliases: &HashMap<InterfaceId, String>,
     package_file: bool,
 ) -> Result<(Descriptor, CoreNames), String> {
+    let (desc, names, _) = describe_types(resolve, world_id, source, aliases, package_file)?;
+    Ok((desc, names))
+}
+
+/// [`describe_as`], with the WIT type that each of [`Descriptor::types`] is, by
+/// its index there.
+fn describe_types(
+    resolve: &Resolve,
+    world_id: wit_parser::WorldId,
+    source: Source,
+    aliases: &HashMap<InterfaceId, String>,
+    package_file: bool,
+) -> Result<(Descriptor, CoreNames, HashMap<u32, TypeId>), String> {
     let world = &resolve.worlds[world_id];
     let exported_interfaces: Vec<InterfaceId> = world
         .exports
@@ -1224,6 +1320,9 @@ pub fn describe_as(
                 continue;
             }
             let interface = interface.as_deref().map(value_name).transpose()?;
+            if imports && !is_optional(item) && !of_every && module.split('@').next() == Some(TIMER) {
+                desc.timer.clone_from(&interface);
+            }
             if imports
                 && is_optional(item)
                 && let Some(name) = &interface
@@ -1386,7 +1485,8 @@ pub fn describe_as(
     desc.types = types.defs;
     desc.streams = types.streams;
     note_case_fields(&mut desc.types);
-    Ok((desc, names))
+    let ids = types.ids.into_iter().map(|(id, index)| (index, id));
+    Ok((desc, names, ids.collect()))
 }
 
 /// WIT types to [`AbiType`]s, each record, variant and resource once.

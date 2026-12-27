@@ -1,0 +1,27 @@
+// Whom the TLS of lib/tls trusts.
+use @/roots/{ROOTS, mozilla}
+use x509/{Certificate, Draft, Root, Signing, Trust, toy_name}
+
+/// Trust Mozilla's roots and the certificates `extra`, in DER.
+pub fn trust_in(extra: List<Bytes>) -> Result<Trust, Str> {
+    var ours: List<Root> = []
+    for der in extra {
+        let found = Certificate.parse(der).ok_or("cannot trust a certificate that is badly encoded")?
+        ours.push(Root { subject: found.subject, key: found.key, constraints: found.constraints })
+    }
+    Ok(Trust {
+        roots: fn(subject) { ours.iter().filter(fn(root) { root.subject == subject }).to_list() + mozilla(subject) },
+        is_signed: Signing.is_right,
+    })
+}
+
+test "Mozilla's roots are trusted, and those that it is told to" {
+    let count = fn(trust: Trust, subject: Bytes) { (trust.roots)(subject).len() }
+    let mine = trust_in([Draft.authority(subject: "mine", issuer: "mine").to_der()])?
+    let plain = trust_in([])?
+    assert_eq((count(mine, toy_name("mine")), count(plain, toy_name("mine"))), (1, 0))
+    let known = ROOTS[0].subject
+    assert(count(mine, known) > 0 && count(plain, known) > 0, "Mozilla's are there")
+    assert(!(plain.is_signed)(Signing { scheme: .Ed25519, digest: .Sha512 }, bytes(32), bytes("message"), bytes(64)), "no signature")
+    assert(trust_in([bytes("mine")]) is Err(_), "that is no certificate")
+}

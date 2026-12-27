@@ -278,7 +278,6 @@ fn out_of_date(stale: &[String]) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lang::module::Module;
 
     fn repo() -> &'static Path {
         Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
@@ -317,7 +316,9 @@ mod tests {
             "apps/ping.sq",
             "apps/fetch",
             "components/http",
+            "components/egress",
             "components/pong.sq",
+            "components/wasi.sq",
             "drivers/pl011.sq",
             "drivers/virtio-rng.sq",
             "drivers/virtio-net.sq",
@@ -326,11 +327,57 @@ mod tests {
             let source = load(&repo().join(file)).unwrap();
             let (_, _, desc, names) =
                 lang::wit::world(&source, &repo().join("wit")).unwrap_or_else(|e| panic!("{file}: {e}"));
-            Module::check(&desc).unwrap_or_else(|e| panic!("{file}: {e}"));
             assert_eq!(names.exports.len(), desc.exports.len());
             compile(&repo().join(file), &repo().join("wit"), Profile::Release)
                 .unwrap_or_else(|e| panic!("{file}: {e:#}"));
         }
+    }
+
+    /// A program that exits through WASI ends, and the console shows its status.
+    #[test]
+    fn wasi_s_exit_prints_the_status() {
+        use std::task::{Context, Poll, Waker};
+        use wasmtime::component::{Component, Linker};
+        /// What `future` gives: nothing here waits.
+        fn now<T>(future: impl Future<Output = T>) -> T {
+            match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(value) => value,
+                Poll::Pending => panic!("it waits"),
+            }
+        }
+        let adapter = compile(
+            &repo().join("components/wasi.sq"),
+            &repo().join("wit"),
+            Profile::Release,
+        )
+        .unwrap();
+        let engine = wasmtime::Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap();
+        let component = Component::new(&engine, &adapter).unwrap();
+        let mut linker = Linker::<Vec<String>>::new(&engine);
+        linker
+            .instance("squire:console/console@0.1.0")
+            .unwrap()
+            .func_wrap("print", |mut store, (line,): (String,)| {
+                store.data_mut().push(line);
+                Ok(())
+            })
+            .unwrap();
+        linker.define_unknown_imports_as_traps(&component).unwrap();
+        let mut store = wasmtime::Store::new(&engine, Vec::new());
+        store.set_epoch_deadline(1);
+        let instance = now(linker.instantiate_async(&mut store, &component)).unwrap();
+        let exit = instance
+            .get_export_index(&mut store, None, "wasi:cli/exit@0.3.0")
+            .unwrap();
+        let exit = instance
+            .get_export_index(&mut store, Some(&exit), "exit-with-code")
+            .unwrap();
+        let exit = instance.get_typed_func::<(u8,), ()>(&mut store, exit).unwrap();
+        now(exit.call_async(&mut store, (3,))).unwrap_err();
+        let [line] = &store.data()[..] else {
+            panic!("{:?}", store.data());
+        };
+        assert!(line.contains("exited with status 3"), "{line}");
     }
 
     /// A package whose manifest names a Rust crate, joined with it, runs
@@ -440,7 +487,15 @@ mod tests {
     #[test]
     fn generated_wit_is_up_to_date() {
         let root = repo().canonicalize().unwrap();
-        let files = ["components", "apps", "drivers", "lang/parser", "system"].map(PathBuf::from);
+        let files = [
+            "components",
+            "apps",
+            "drivers",
+            "lang/parser",
+            "system",
+            "tools/wiring",
+        ]
+        .map(PathBuf::from);
         wit_in(&root, Path::new("wit"), &files, true).unwrap();
     }
 

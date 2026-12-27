@@ -335,7 +335,7 @@ test "how large a pattern can be" {
     // This one has few steps, but each is large.
     let wide = (0..200).iter().map(fn(n) { str(char(0x80 + 2 * n)) }).to_list().join("")
     assert_eq(compile(parse("[{wide}]{{200}}")?.node, backwards: false), Err("the pattern is too large"))
-    let groups = ["(a?)"].repeat(500).join("")
+    let groups = "(a?)".repeat(500)
     assert_eq(compile(parse(groups)?.node, backwards: false), Err("the pattern is too large: it has too many groups"))
     assert(compile(parse(r"a{1000}")?.node, backwards: true) is Ok(_), "a thousand is fine")
 }

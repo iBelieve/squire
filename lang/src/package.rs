@@ -55,6 +55,18 @@
 //! them all; a library has none, so using one never gives a program a new
 //! way out: it works with what its caller passes it.
 //!
+//! The tests of `url.sq` can be in `url_test.sq` beside it, and those of the
+//! root in `main_test.sq` or `lib_test.sq`. That file goes on from the other:
+//! it has every name that one has, private or not, those of its `use` lines
+//! too, and no line has to say so. A `setup_test.sq` with no `setup.sq` holds
+//! what the tests of several files share. Only another such file can use what
+//! is in one, and nothing in them is a part of what the package builds to: they
+//! are read to run or to check the tests. So the functions that tests share go
+//! there, and in a package or a component a function elsewhere that only tests
+//! call is an error, as one that nothing calls is (`lang/parser/unused.sq`). A
+//! file on its own has its tests beside it in the same way. A library's are left
+//! out of what uses it.
+//!
 //! [`Source`] is a file, or a package's files. [`Source::read`] makes one
 //! program of them, which `lang/parser/package.sq` does: each file is parsed
 //! by itself, each of its names is replaced by the one thing it means
@@ -69,7 +81,7 @@ use crate::ast::Block;
 use crate::check::Checker;
 use crate::data::Schema;
 use crate::diag::{DATA_FILE, Diagnostic, Kind};
-use crate::fix::{self, Fix};
+use crate::front::wire::{Api, Fix};
 use crate::front::{self, Encoded, Problem, Refusal};
 use crate::lexer::Pos;
 use crate::module::{Header, Package};
@@ -86,16 +98,17 @@ pub const MAIN: &str = "main";
 /// The root file of a library.
 pub const LIB: &str = "lib";
 
+/// What the name of a file of tests ends with, before `.sq`.
+pub const TEST: &str = "_test";
+
+fn is_test(file: &File) -> bool {
+    file.package == 0 && file.path.ends_with("_test.sq")
+}
+
 /// A name's own part, without the module it is in: `Url` for
 /// `squire:http/Url`, as a value of the type shows when it is printed.
 pub fn own_name(name: &str) -> &str {
     name.rsplit_once('/').map_or(name, |(_, own)| own)
-}
-
-/// The own name of a case the interpreter has as `Kind.Folder`: `Folder`, as
-/// a value shows when it is printed.
-pub fn case_name(full: &str) -> &str {
-    full.rsplit_once('.').map_or(full, |(_, case)| case)
 }
 
 /// What a package's manifest says.
@@ -174,7 +187,7 @@ impl Manifest {
 }
 
 fn manifest_error(pos: Pos, why: String) -> Diagnostic {
-    Diagnostic::coded(Kind::Type, &DATA_FILE, pos, why)
+    Diagnostic::coded(Kind::Type, DATA_FILE, pos, why)
 }
 
 /// Whether `name` can name a module: a file or a folder.
@@ -225,6 +238,9 @@ struct Member {
 pub struct Source {
     /// The root file first.
     files: Vec<File>,
+    /// The files of tests, `url_test.sq`, unless they are the last of `files`:
+    /// if it is read to run its tests.
+    tests: Vec<File>,
     /// The program's own package first; none for a file on its own.
     packages: Vec<Member>,
     /// Whether the package is a library.
@@ -257,6 +273,7 @@ impl From<&str> for Source {
     fn from(text: &str) -> Source {
         Source {
             files: vec![File::new(String::new(), 0, String::new(), text.into())],
+            tests: Vec::new(),
             packages: Vec::new(),
             library: false,
             testing: false,
@@ -360,15 +377,47 @@ impl From<Problem> for Diagnostic {
     }
 }
 
+/// What the parser says code that may wait for a time limit mentions of it
+/// (`lang/parser/parser.sq`).
+pub const LIMITS: &str = "limits";
+
 impl Source {
-    /// The same files, to read as their tests run: a `fake` takes the place
-    /// of the interface it names. (For anything else the fakes are left
-    /// out, and with them the tests, which may use them.)
+    /// The same files, to read as their tests run: with the files of tests,
+    /// and a `fake` in place of the interface it names. (For anything else
+    /// the fakes are left out, and with them the tests, which may use them.)
     pub fn for_tests(&self) -> Source {
         Source {
+            files: self.all().cloned().collect(),
+            tests: Vec::new(),
             testing: true,
+            // The outline is one of other files, if there are tests.
+            parsed: match self.tests.is_empty() {
+                true => self.parsed.clone(),
+                false => Parsed::default(),
+            },
             ..self.clone()
         }
+    }
+
+    /// Whether it has files of tests that it is not read with.
+    pub fn leaves_out_tests(&self) -> bool {
+        !self.tests.is_empty()
+    }
+
+    /// Its files, and those of its tests.
+    fn all(&self) -> impl Iterator<Item = &File> {
+        self.files.iter().chain(&self.tests)
+    }
+
+    /// The file number `i` of them.
+    fn file(&self, i: usize) -> &File {
+        self.all().nth(i).expect("a file")
+    }
+
+    /// Whether a line is in a file of tests.
+    pub fn is_in_tests(&self, line: u32) -> bool {
+        self.line(line)
+            .is_some_and(|(i, _)| i >= self.files.len() || is_test(self.file(i)))
     }
 
     pub fn is_for_tests(&self) -> bool {
@@ -400,8 +449,7 @@ impl Source {
     /// less one.
     fn bases(&self) -> Vec<usize> {
         let mut base = 0;
-        self.files
-            .iter()
+        self.all()
             .map(|file| {
                 let this = base;
                 // One more, so that a file's end is a line of its own.
@@ -414,7 +462,7 @@ impl Source {
     /// What reads the files that its `const`s embed ([`crate::comptime`]),
     /// each from the folder of the file the const is in.
     pub fn embed(&self) -> Rc<crate::comptime::Embed> {
-        let starts = self.files.iter().zip(self.bases());
+        let starts = self.all().zip(self.bases());
         let starts = starts.map(|(file, base)| (base as u32 + 1, file.path.clone()));
         crate::comptime::files_embed(starts.collect())
     }
@@ -504,6 +552,14 @@ impl Source {
             .collect())
     }
 
+    /// Whether any code here, a library's or a test's too, may wait for a
+    /// time limit.
+    pub fn has_limits(&self) -> Result<bool, String> {
+        let files = &self.outline().map_err(Wrong::message)?.files;
+        let mut mentions = files.iter().flat_map(|file| &file.mentions);
+        Ok(mentions.any(|one| *one.name == *LIMITS))
+    }
+
     /// Whether the program's code (not its tests') calls `print`, which
     /// needs the console.
     pub fn prints(&self) -> Result<bool, String> {
@@ -564,29 +620,20 @@ impl Source {
         }
     }
 
-    /// `block`'s statements in line order, those of the program's own
-    /// package only: what the check for duplicate code reads. (A library's
-    /// are checked with the library.)
-    pub fn own_code(&self, mut block: Block) -> Block {
-        block.stmts.retain(|s| self.is_own(s.pos.line));
-        block.stmts.sort_by_key(|s| s.pos.line);
-        block
-    }
-
     /// Whether a line is in the program's own package, not a library's, nor
     /// in what [`crate::sqd`] adds.
     pub fn is_own(&self, line: u32) -> bool {
         line < crate::sqd::LINE
             && self
                 .line(line)
-                .is_some_and(|(file, _)| self.files[file].package == 0)
+                .is_some_and(|(file, _)| self.file(file).package == 0)
     }
 
     /// Where a line is, as the person knows it: a file and a line of it.
     /// For a file on its own, its path and the same line.
     pub fn place_line(&self, line: u32) -> (&str, u32) {
         match self.line(line) {
-            Some((file, line)) => (&self.files[file].path, line),
+            Some((file, line)) => (&self.file(file).path, line),
             None => (&self.files[0].path, line),
         }
     }
@@ -612,8 +659,21 @@ impl Source {
     pub fn fix(&self, d: &Diagnostic) -> Option<Fix> {
         let (file, _) = self
             .line(d.line)
-            .filter(|(file, _)| self.files[*file].package == 0)?;
-        fix::of(&self.place(d).1, &self.files[file].text)
+            .filter(|(file, _)| d.kind == Kind::Type && self.file(*file).package == 0)?;
+        let d = self.place(d).1;
+        front::fix(d.code, &d.message, Pos::new(d.line, d.col), &self.file(file).text)
+    }
+
+    /// What it offers other code (`lang/parser/api.sq`), or only its file `module`, by its
+    /// path. With the `checker` that checked it, functions say what they do.
+    pub fn api(&self, module: Option<&str>, checker: Option<&Checker>) -> Result<Api, Wrong> {
+        self.outline()?;
+        let package = self.manifest().map(|manifest| manifest.package.to_string());
+        let found = match checker {
+            Some(checker) => checker.api(module, package.as_deref()),
+            None => front::api_of(&self.sources(), module, package.as_deref()),
+        };
+        found.map_err(Wrong::from)
     }
 
     /// An error that came as text (`type error: line 120: ...`), with the
@@ -782,9 +842,23 @@ mod load {
         folder(path).or_else(|| folder(&std::path::absolute(path).ok()?))
     }
 
+    /// The file `name_test.sq` beside `name.sq`.
+    fn tests_beside(path: &Path) -> Option<PathBuf> {
+        let name = path.file_name()?.to_str()?.strip_suffix(".sq")?;
+        Some(path.with_file_name(format!("{name}{TEST}.sq")))
+    }
+
+    /// The file `name.sq` that `name_test.sq` has the tests of, if there is
+    /// one.
+    fn tested(path: &Path) -> Option<PathBuf> {
+        let name = path.file_name()?.to_str()?.strip_suffix(".sq")?;
+        let of = path.with_file_name(format!("{}.sq", name.strip_suffix(TEST)?));
+        of.is_file().then_some(of)
+    }
+
     /// The Squire programs in `dir` and the folders in it: files on their
-    /// own, and the folders of packages. `skip` says which paths to leave
-    /// out.
+    /// own (each with its tests), and the folders of packages. `skip` says
+    /// which paths to leave out.
     pub fn sources(dir: &Path, skip: &dyn Fn(&Path) -> bool) -> Result<Vec<PathBuf>, String> {
         if is_package(dir) {
             return Ok(vec![dir.to_path_buf()]);
@@ -796,7 +870,7 @@ mod load {
             }
             if path.is_dir() {
                 found.extend(sources(&path, skip)?);
-            } else if name.ends_with(".sq") {
+            } else if name.ends_with(".sq") && tested(&path).is_none() {
                 found.push(path);
             }
         }
@@ -842,6 +916,8 @@ mod load {
     #[derive(Default)]
     struct Loader {
         files: Vec<File>,
+        /// Those of the program's own package that are for tests.
+        tests: Vec<File>,
         packages: Vec<Member>,
         /// Each package's folder, its full path.
         folders: Vec<PathBuf>,
@@ -893,9 +969,16 @@ mod load {
                 ));
             }
             for (module, path) in std::iter::once((String::new(), main.1)).chain(found) {
-                let text = read(&path)?;
-                self.files
-                    .push(File::new(path.display().to_string(), index, module, text));
+                let is_test = module.ends_with(TEST);
+                // A library's tests run with the library.
+                if is_test && index > 0 {
+                    continue;
+                }
+                let file = File::new(path.display().to_string(), index, module, read(&path)?);
+                match is_test {
+                    true => self.tests.push(file),
+                    false => self.files.push(file),
+                }
             }
             self.folders.push(full(dir)?);
             self.packages.push(Member {
@@ -973,14 +1056,22 @@ mod load {
                 false => package_of(path),
             };
             let Some(folder) = folder else {
+                // The tests of a file on its own are read with it.
+                let of = tested(path);
+                let path = of.as_deref().unwrap_or(path);
                 let mut source = Source::from(read(path)?);
                 source.files[0].path = path.display().to_string();
+                if let Some(tests) = tests_beside(path).filter(|tests| tests.is_file()) {
+                    let file = File::new(tests.display().to_string(), 0, String::new(), read(&tests)?);
+                    source.tests.push(file);
+                }
                 return Ok(source);
             };
             let mut loader = Loader::default();
             let (_, library) = loader.package(&folder)?;
             Ok(Source {
                 files: loader.files,
+                tests: loader.tests,
                 packages: loader.packages,
                 library,
                 testing: false,
@@ -1009,6 +1100,7 @@ mod load {
             }
             Ok(Source {
                 files: of_package,
+                tests: Vec::new(),
                 packages: vec![Member {
                     manifest: manifest.ok_or_else(|| format!("{dir} has no {MANIFEST}"))?,
                     libraries: BTreeMap::new(),
@@ -1105,7 +1197,7 @@ mod tests {
         let shown: Vec<String> = found
             .iter()
             .map(|d| {
-                assert_ne!(d.code, crate::diag::OTHER.name, "no code for {}", d.message);
+                assert_ne!(d.code, "type", "no code for {}", d.message);
                 let (path, d) = source.place(d);
                 let path = path.strip_prefix(&format!("{}/", dir.0.display())).unwrap();
                 format!("{path}:{}:{}: {}", d.line, d.col, d.message)
@@ -1269,6 +1361,20 @@ mod tests {
         assert_eq!(found, [dir.0.join("geo"), dir.0.join("p")]);
     }
 
+    /// A module's function with a comptime type parameter makes values of the
+    /// root's own types, also of one named as its parameter is.
+    #[test]
+    fn comptime_functions_make_other_files_types() {
+        let a = "pub fn made<comptime T>(n: U16) -> Option<T> {\n\
+                 \x20   print(T.name)\n\
+                 \x20   match T.kind { .Refined(_) => T.from(n), .Record => Some(T.make(f, n)), _ => None }\n\
+                 }\n";
+        let main = "use @/a/made\ntype Port = U16 where self != 0\nrecord T { n: U16 }\n\
+                    let port: Option<Port> = made(80)\nlet t: Option<T> = made(1)\nprint(port, t)\n";
+        let found = errors(&[("p/main.sq", &format!("{main}{RUN}")), ("p/a.sq", a)]);
+        assert_eq!(found, Vec::<String>::new());
+    }
+
     /// A type's rules go with it to the files that use it.
     #[test]
     fn types_with_rules_are_used_from_other_files() {
@@ -1279,7 +1385,7 @@ mod tests {
                  pub fn Count.add(self) { self.n += 1 }\n\
                  type Mine = Int where self > 0\n\
                  pub fn mine(n: Int) -> Bool { Mine.from(n) == None }\n";
-        let main = "use @/a/{Count, Port, Span}\nconst p: Port = 80\nprint(p.is_low(), Port(1), Port.from(0), Span { lo: 1, hi: 2 })\nlet c = Count { n: 1 }\nc.add()\n";
+        let main = "use @/a/{Count, Port, Span, mine}\nconst p: Port = 80\nprint(mine(1), p.is_low(), Port(1), Port.from(0), Span { lo: 1, hi: 2 })\nlet c = Count { n: 1 }\nc.add()\n";
         let found = errors(&[("p/main.sq", &format!("{main}{RUN}")), ("p/a.sq", a)]);
         assert!(found.is_empty(), "{found:#?}");
         assert_eq!(
@@ -1565,7 +1671,7 @@ mod tests {
             errors(&[
                 ("p/main.sq", &main),
                 ("p/a.sq", "pub enum E { On { x: Int }, Off }"),
-                ("p/b.sq", on),
+                ("p/b.sq", "pub record On { x: Int }"),
             ]),
             Vec::<String>::new()
         );
@@ -1609,14 +1715,15 @@ mod tests {
             ),
             "p/a.sq:3:1: a/x is set before a/base (line 5), which a/f reads: define a/base first"
         );
-        let main = format!("use @/a/x\nprint(x)\n{RUN}");
-        let circle = |b: &str| {
+        let main = "use @/a/x\nprint(x)\n";
+        let circle_in = |main: &str, b: &str| {
             errors(&[
-                ("p/main.sq", &main),
+                ("p/main.sq", &format!("{main}{RUN}")),
                 ("p/a.sq", "use @/b/y\npub let x = y + 1\npub fn f() -> Int { x }"),
                 ("p/b.sq", b),
             ])
         };
+        let circle = |b: &str| circle_in(main, b);
         let direct = circle("use @/a/x\nlet z = x\npub let y = z");
         assert_eq!(
             direct,
@@ -1630,7 +1737,8 @@ mod tests {
             ["p/b.sq:2:1: b/y is set before a/x (line 2 of p/a.sq), which a/f reads: define a/x first"]
         );
         assert_eq!(
-            circle(
+            circle_in(
+                "use @/a/x\nuse @/b/g\nprint(x, g())\n",
                 "use @/a/f\npub let y = one()\npub fn g() -> Int { f() + z }\nlet z = one()\nfn one() -> Int { 1 }"
             ),
             Vec::<String>::new()
@@ -1784,7 +1892,11 @@ mod tests {
         let with = |code: &str| check(&format!("use geo/R\n{code}"), "R { x: 1 }", "pub use @/a/R\n");
         assert!(with("fn R.twice(self) -> Int { self.x * 2 }")[0].contains("is not this package's"));
         assert_eq!(
-            with("trait T { fn t(self) -> Int }\nimpl T for R { fn t(self) -> Int { self.x } }"),
+            check(
+                "use geo/R\ntrait T { fn t(self) -> Int }\nimpl T for R { fn t(self) -> Int { self.x } }",
+                "R { x: 1 }.t()",
+                "pub use @/a/R\n"
+            ),
             Vec::<String>::new()
         );
         let lib = check(
@@ -1822,7 +1934,10 @@ mod tests {
             found[0].clone()
         };
         assert_eq!(
-            of("provide P {\n    use @/a/R; fn g(r: R) -> R { r }\n}\n", a),
+            of(
+                "provide P {\n    use @/a/R; fn g(r: R) -> R { r }\n}\n",
+                "pub record R { x: Int }"
+            ),
             Vec::<String>::new()
         );
         for (uses, error) in [
@@ -1893,8 +2008,11 @@ mod tests {
         );
         // Another file can have one of the same name.
         let same = errors(&[
-            ("p/main.sq", main),
-            ("p/a.sq", a),
+            (
+                "p/main.sq",
+                "use @/b/h\nprovide P {\n    use @/a/R\n    fn g(r: R) -> Int { r.x + h().byte_len() }\n}\n",
+            ),
+            ("p/a.sq", "pub record R { x: Int }"),
             (
                 "p/b.sq",
                 "record R { y: Str }\npub fn h() -> Str { R { y: \"a\" }.y }",
@@ -1932,5 +2050,152 @@ mod tests {
             ("geo/a.sq", "pub record R { x: Int }\n"),
         ]);
         assert!(renamed[0].contains("S is another name of R"), "{renamed:?}");
+    }
+
+    /// Files of tests are only there for the tests: they are in no program,
+    /// and nothing that uses the package sees them.
+    #[test]
+    fn files_of_tests_are_apart() {
+        let dir = folder(&[
+            P,
+            GEO,
+            ("geo/lib.sq", "pub fn one() -> Int { 1 }"),
+            ("geo/lib_test.sq", "this is not even code"),
+            ("p/main.sq", "use geo/one\nuse @/a/two\nprint(one() + two())"),
+            ("p/a.sq", "pub fn two() -> Int { 2 }"),
+            ("p/a_test.sq", "test \"two\" { assert_eq(two(), 2) }"),
+            ("p/setup_test.sq", ""),
+            ("alone.sq", "print(1)"),
+            ("alone_test.sq", "test \"one\" { }"),
+        ]);
+        let names = |source: &Source| -> Vec<String> {
+            source
+                .all()
+                .map(|file| file.path.replace(&format!("{}/", dir.0.display()), ""))
+                .collect()
+        };
+        let source = Source::load(&dir.0.join("p")).unwrap();
+        assert!(source.leaves_out_tests());
+        assert_eq!(source.files.len(), 3);
+        assert_eq!(crate::diag::check_program(&source), []);
+        let all = [
+            "p/main.sq",
+            "p/a.sq",
+            "geo/lib.sq",
+            "p/a_test.sq",
+            "p/setup_test.sq",
+        ];
+        let sorted = |mut names: Vec<String>| {
+            names.sort();
+            names
+        };
+        assert_eq!(
+            sorted(names(&source.for_tests())),
+            sorted(all.map(String::from).to_vec())
+        );
+        // Either file of a pair names both.
+        for file in ["alone.sq", "alone_test.sq"] {
+            let source = Source::load(&dir.0.join(file)).unwrap();
+            assert_eq!(names(&source), ["alone.sq", "alone_test.sq"]);
+            assert_eq!(source.files.len(), 1);
+        }
+        // One with nothing beside it is a file like any other.
+        fs::write(dir.0.join("only_test.sq"), "print(1)").unwrap();
+        let only = Source::load(&dir.0.join("only_test.sq")).unwrap();
+        assert_eq!(names(&only), ["only_test.sq"]);
+        let found = sources(&dir.0, &|path| path.ends_with("geo")).unwrap();
+        let found: Vec<_> = found
+            .iter()
+            .map(|path| path.strip_prefix(&dir.0).unwrap().display().to_string())
+            .collect();
+        assert_eq!(sorted(found), ["alone.sq", "only_test.sq", "p"]);
+    }
+
+    /// What only tests use is an error, at its place, that says where it goes.
+    #[test]
+    fn what_only_tests_use_goes_with_them() {
+        let test = "test \"t\" {\n    assert_eq(help(), 1)\n}\n";
+        let only = |main: &str, a: &str, tests: &str| {
+            errors(&[
+                ("p/main.sq", &format!("{main}\n{RUN}")),
+                ("p/a.sq", a),
+                ("p/a_test.sq", tests),
+            ])
+        };
+        assert_eq!(
+            only("", "", &format!("fn help() -> Int {{ 1 }}\n{test}")),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            only("", "fn help() -> Int { deep() }\nfn deep() -> Int { 1 }", test),
+            [
+                "p/a.sq:1:1: only tests call help: move it to a_test.sq, with the tests that call it",
+                "p/a.sq:2:1: only tests call deep: move it to a_test.sq, with the tests that call it",
+            ]
+        );
+        assert_eq!(
+            only(
+                &format!("fn help() -> Int {{ 1 }}\n{test}"),
+                "record R { x: Int }\nconst ONE = 1\nfn R.is_one(self) -> Bool { self.x == ONE }",
+                "test \"r\" {\n    assert(R { x: 1 }.is_one(), \"one\")\n}\n"
+            ),
+            [
+                "p/main.sq:1:1: only tests call help: move it to main_test.sq, with the tests that call it",
+                "p/a.sq:1:1: only tests use R: move it to a_test.sq, with the tests that use it",
+                "p/a.sq:2:1: only tests use ONE: move it to a_test.sq, with the tests that use it",
+                "p/a.sq:3:1: only tests call R.is_one: move it to a_test.sq, with the tests that call it",
+            ]
+        );
+        // What the program also uses is its own.
+        let used = "pub fn help() -> Int { ONE }\nconst ONE = 1\n";
+        assert_eq!(
+            only("use @/a/help\nlet x = help()\nprint(x)", used, test),
+            Vec::<String>::new()
+        );
+        // What nothing uses goes first, before what it calls.
+        assert_eq!(
+            only("", "fn help() -> Int { 1 }\nfn nobody() -> Int { help() }", test),
+            ["p/a.sq:2:1: nothing calls nobody: call it, or delete it"]
+        );
+        // A library offers its pub items to others.
+        let library = |a: &str| errors(&[("p/lib.sq", a), ("p/lib_test.sq", test)]);
+        assert_eq!(library("pub fn help() -> Int { 1 }"), Vec::<String>::new());
+        assert_eq!(
+            library("fn help() -> Int { 1 }"),
+            ["p/lib.sq:1:1: only tests call help: move it to lib_test.sq, with the tests that call it"]
+        );
+        // Calls of a trait's methods need not name the type they are for.
+        let marks = "trait Loud { fn loud(self) -> Str }\nconst MARK = \"!\"\nimpl Loud for Str { fn loud(self) -> Str { \"{self}{MARK}\" } }\npub fn help() -> Int { \"a\".loud().byte_len() - MARK.byte_len() }\n";
+        let marked = |a: &str| {
+            errors(&[
+                ("p/lib.sq", a),
+                (
+                    "p/lib_test.sq",
+                    "test \"t\" { assert_eq(\"a\".loud(), \"a{MARK}\") }\n",
+                ),
+            ])
+        };
+        assert_eq!(marked(marks), Vec::<String>::new());
+        assert_eq!(
+            marked(&marks.replace(" - MARK.byte_len()", "")),
+            Vec::<String>::new()
+        );
+    }
+
+    /// The checks over the whole file hold files of tests too.
+    #[test]
+    fn files_of_tests_are_checked_as_a_whole() {
+        let body =
+            "    var n = 0\n    n += 1\n    n += 2\n    n += 3\n    n += 4\n    n += 5\n    n += 6\n    n\n";
+        let tests = format!(
+            "fn one() -> Int {{\n{body}}}\nfn two() -> Int {{\n{body}}}\nfn bad(n: Int) -> Int ensures result > 5 {{ let _ = n; 3 }}\ntest \"t\" {{ assert_eq(one() + bad(1), two()) }}\n"
+        );
+        for (root, tests_of) in [("p/lib.sq", "p/lib_test.sq"), ("p/main.sq", "p/main_test.sq")] {
+            let code = if root == "p/lib.sq" { "" } else { RUN };
+            let found = errors(&[(root, code), (tests_of, &tests)]);
+            assert_eq!(found.len(), 2, "{found:#?}");
+            assert!(found[0].contains("repeat lines"), "{found:#?}");
+            assert!(found.iter().all(|d| d.starts_with(tests_of)), "{found:#?}");
+        }
     }
 }

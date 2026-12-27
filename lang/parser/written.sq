@@ -51,6 +51,7 @@ pub fn Checker.written_type(self, ty: Type) -> Result<Ty, Str> {
             let takes = self.written_types(params)?
             Ok(.Fn { params: takes, ret: match ret { Some(given) => self.written_type(given)?, None => .Nil }, eff })
         }
+        .Lent(one) => Ok(.Lent(self.written_type(one)?)),
         .Named { name, args } => self.named_type(name.means, args),
     }
 }
@@ -104,6 +105,7 @@ fn Checker.named_type(self, name: Str, args: List<Type>) -> Result<Ty, Str> {
         None if self.is_trait(name) =>
             return Err("{name} is a trait, not a type: take a type parameter that has it, like fn f<T: {name}>(x: T)"),
         None if name == "Writer" && self.in_prelude => Some(Ty.Writer),
+        None if name == "Started" && self.in_prelude => Some(Ty.Started),
         None => simple_type(name),
     }
     if let Some(ty) = plain {
@@ -114,13 +116,19 @@ fn Checker.named_type(self, name: Str, args: List<Type>) -> Result<Ty, Str> {
         takes_arguments(name, args: args.len(), wanted: 1)?
         return Ok(.List(self.written_type(args[0])?))
     }
+    if name == "Secret" {
+        takes_arguments(name, args: args.len(), wanted: 1)?
+        let of = self.written_type(args[0])?
+        self.can_be_secret(of)?
+        return Ok(.Secret(of))
+    }
     if name == "Iter" {
         takes_arguments(name, args: args.len(), wanted: 1)?
         let eff = self.written_effect(of_iter: true)
         return Ok(.Iter { item: self.written_type(args[0])?, eff })
     }
     let Some(info) = self.known.types.get(name) else {
-        return Err("unknown type {name} (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, U8x16, Mask16, Range, List<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)")
+        return Err("unknown type {name} (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, U8x16, Mask16, Range, List<T>, Secret<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)")
     }
     takes_arguments(name, args: args.len(), wanted: info.generics.len())?
     let given = self.written_types(args)?
@@ -150,8 +158,17 @@ pub fn Checker.well_formed(self, name: Str, args: List<Ty>) {
 /// known, as `Int` is.
 fn Checker.names_a_type(self, def: Function, name: Str) -> Bool {
     let Some(.Named { args, .. }) = def.receiver else { return false }
-    let is_there = args.iter().any(fn(arg) { match arg { .Named { name: one, .. } => one.means == name, _ => false } })
+    let is_there = args.iter().any(fn(arg) { names_type(arg, name) })
     is_there && (BUILT_IN_TYPES.contains(name) || self.known.types.contains_key(name))
+}
+
+/// Whether the type `ty` has the name `name` in it.
+fn names_type(ty: Type, name: Str) -> Bool {
+    match ty {
+        .Named { name: one, args } => one.means == name || args.iter().any(fn(arg) { names_type(arg, name) }),
+        .Tuple(parts) => parts.iter().any(fn(part) { names_type(part, name) }),
+        .Fn { .. } | .Lent(_) => false,
+    }
 }
 
 fn names_of(traits: List<Name>) -> List<Str> { traits.iter().map(fn(name) { name.means }).to_list() }
@@ -168,17 +185,8 @@ pub fn generics_of(params: List<Generic>) -> Generics {
 /// be one instance of its type (`List<Int>`).
 pub fn Checker.function_generics(self, def: Function) -> Generics {
     let own_params = generics_of(def.generics.iter().filter(fn(g) { !self.names_a_type(def, g.name) }).to_list())
-    var written: List<Type> = []
-    var types = [def.receiver]
-    for param in def.params {
-        types.push(param.ty)
-    }
-    types.push(def.ret)
-    for ty in types {
-        if let Some(one) = ty {
-            written.push(one)
-        }
-    }
+    let types = [def.receiver] + def.params.iter().map(fn(param) { param.ty }).to_list() + [def.ret]
+    let written = types.iter().flatten().to_list()
     // Each has, without saying so, the traits that the types it is given to ask:
     // `fn Map<K, V>.get(self, key: K)` has `K: Hash`, if the record is `Map<K: Hash,
     // V>`.
@@ -202,6 +210,7 @@ fn Checker.asked_of(self, param: Str, ty: Type) -> List<Str> {
     var inside: List<Type> = []
     match ty {
         .Tuple(parts) => { inside = list(parts) }
+        .Lent(one) => { inside = [one] }
         .Fn { params, ret, .. } => {
             inside = list(params)
             if let Some(given) = ret {
@@ -260,6 +269,7 @@ pub fn names_iter(ty: Type) -> Bool {
     match ty {
         .Named { name, args } => name.means == "Iter" || args.iter().any(names_iter),
         .Tuple(parts) => parts.iter().any(names_iter),
+        .Lent(one) => names_iter(one),
         .Fn { params, ret, .. } => params.iter().any(names_iter) || names_iter_too(ret),
     }
 }
@@ -334,7 +344,7 @@ fn Checker.signature_params(self, def: Function) -> Result<List<Ty>, Str> {
     }
     // A static function's type is checked here, as a method's is as the type of
     // self.
-    if let (true, Some(receiver)) = (def.is_static(), def.receiver) {
+    if def.is_static() and let Some(receiver) = def.receiver {
         let _ = self.written_type(receiver)?
     }
     Ok(params)
@@ -354,7 +364,11 @@ fn Checker.untyped(self, def: Function, param: Str, is_first: Bool) -> Result<Ty
 
 fn Checker.signature_ret(self, def: Function) -> Result<Ty, Str> {
     if let Some(ty) = def.ret {
-        return self.written_type(ty)
+        let given = self.written_type(ty)?
+        if let .Lent(inner) = given {
+            self.can_be_lent(inner)?
+        }
+        return Ok(given)
     }
     if def.name is Some(_) && self.function_generics(def).names.len() > 0 {
         return Err("generic functions need a result type: fn f<T>(x: T) -> T")

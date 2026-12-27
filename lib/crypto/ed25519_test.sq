@@ -1,0 +1,67 @@
+// Tests of ed25519.sq.
+use @/hex/unhex
+
+// The third of RFC 8032, section 7.1. crates/crypto-tests has those of
+// Wycheproof.
+const PRIVATE = "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7"
+const PUBLIC = "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"
+const SIGNED = "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"
+
+test "a signature" {
+    let private = secret(unhex(PRIVATE))
+    assert_eq(ed25519_public_key(private).hex(), PUBLIC)
+    assert_eq(ed25519_sign(private, unhex("af82")).hex(), SIGNED)
+}
+
+test "a signature is right for its message and key only" {
+    let public = unhex(PUBLIC)
+    let signature = unhex(SIGNED)
+    assert(ed25519_verify(public, message: unhex("af82"), signature), "it is right")
+    assert(!ed25519_verify(public, message: unhex("af83"), signature), "another message")
+}
+
+test "what is no key or signature" {
+    let public = unhex(PUBLIC)
+    let signature = unhex(SIGNED)
+    let message = unhex("af82")
+    assert(!ed25519_verify(public: public[0..31], message, signature), "a short key")
+    assert(!ed25519_verify(public, message, signature: signature[0..63]), "a short signature")
+    // The base's count more is the same number, written another way.
+    var other = bytes(signature)
+    var carry = 0
+    for i in 0..KEY {
+        let part = int(other[KEY + i]) + COUNT[i] + carry
+        other[KEY + i] = u8(part % 256)
+        carry = part / 256
+    }
+    assert(!ed25519_verify(public, message, signature: other), "a number that is not below the count")
+}
+
+test "a weak key has no signatures" {
+    // The key is the 0 of points, so its multiple by the hash adds nothing: the
+    // base and 1 would be a signature of every message.
+    var key = bytes(KEY)
+    key[0] = 1
+    let base = Point.base().to_bytes().reveal()
+    assert(!ed25519_verify(public: key, message: bytes("any"), signature: base + key), "it is weak")
+}
+
+test "points that are not written the one right way" {
+    // y = 1, x = 0: once as it should be, once with an odd x, and once with y
+    // as the prime and 1 more.
+    var one = bytes(KEY)
+    one[0] = 1
+    let point = Point.read(one)
+    assert(point is Some(_), "it is the 0 of points")
+    assert(point.map(fn(zero) { zero.is_weak() }) == Some(true), "which is weak")
+    one[KEY - 1] = 0x80
+    assert(Point.read(one) is None, "an odd 0")
+    var more = bytes([0xff].repeat(KEY))
+    more[0] = 0xee
+    more[KEY - 1] = 0x7f
+    assert(Point.read(more) is None, "more than the prime")
+    // No point has y = 2.
+    one = bytes(KEY)
+    one[0] = 2
+    assert(Point.read(one) is None, "not on the curve")
+}

@@ -1,0 +1,32 @@
+// Tests of main.sq.
+
+/// `all`, cut anywhere, as a network could.
+fn cut(own all: Bytes) -> Stream<Bytes, Str> {
+    for part in all.chunks(7) {
+        yield bytes(part)
+    }
+}
+
+/// All the answers to `requests`, with the error they ended with, if any.
+fn served(requests: Bytes) -> Result<(Bytes, Str), Str> {
+    var came = bytes(0)
+    var why = ""
+    for await part in Sftp.serve(cut(bytes(requests)))? {
+        match part {
+            Ok(answer) => came.push_bytes(answer),
+            Err(error) => { why = error }
+        }
+    }
+    Ok((came, why))
+}
+
+test "requests are answered in turn" {
+    // Which version, and what the whole path of `a` is.
+    let hello = bytes([0, 0, 0, 5, 1, 0, 0, 0, 3])
+    let ask = bytes([0, 0, 0, 10, 16, 0, 0, 0, 9, 0, 0, 0, 1]) + bytes("a")
+    let path = bytes([0, 0, 0, 7]) + bytes("/user/a")
+    let answer = bytes([0, 0, 0, 35, 104, 0, 0, 0, 9, 0, 0, 0, 1]) + path + path + bytes(4)
+    let version = bytes([0, 0, 0, 5, 2, 0, 0, 0, 3])
+    assert_eq(await served(hello + ask)?, (version + answer, ""))
+    assert_eq(await served(hello + bytes(4) + ask)?, (version, "a message of 0 bytes"))
+}

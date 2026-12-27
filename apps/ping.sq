@@ -73,8 +73,7 @@ fn bench(iterations: Int) -> Result<Nil, Str> {
         if sum != checksum(call, iterations) {
             return Err("wrong checksum for {label(call)}")
         }
-        let pad = max(32 - label(call).char_len() - ns.char_len(), 0)
-        print("  {label(call)}{repeat(" ", pad)}{ns}")
+        print("  {label(call)}{ns.pad_start(32 - label(call).char_len())}")
     }
     Ok(nil)
 }
@@ -107,7 +106,7 @@ fn calls(call: Call, n: Int) -> Int {
             }
         }
         .Echo(size) => {
-            let s = repeat("x", size)
+            let s = "x".repeat(size)
             for _ in 0..n {
                 sum += Pong.echo(s).byte_len()
             }
@@ -133,18 +132,6 @@ fn local(x: Int) -> Int {
     x % 2
 }
 
-// `s`, `n` times over.
-fn repeat(s: Str, n: Int) -> Str
-    requires n >= 0
-    ensures result.byte_len() == s.byte_len() * n
-{
-    let b = StrBuilder()
-    for _ in 0..n {
-        b.push(s)
-    }
-    b.to_str()
-}
-
 test "the number of calls is a positive number" {
     assert_eq(number_of_calls("250"), Ok(250))
     for wrong in ["0", "-3", "many", ""] {
@@ -161,11 +148,6 @@ test "local calls add up to their checksum" {
 test "labels name the size of an echo" {
     assert_eq(label(.Echo(16)), "echo, 16 B string")
     assert_eq(label(.Echo(4096)), "echo, 4 KiB string")
-}
-
-test "repeat" {
-    assert_eq(repeat("ab", 3), "ababab")
-    assert_eq(repeat("ab", 0), "")
 }
 
 fake Clock {

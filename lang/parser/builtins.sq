@@ -1,7 +1,8 @@
-// The type rules of the built-in functions. What each one does is in Rust
-// (lang/src/builtins.rs), which has them all under the same names.
+// The type rules of the built-in functions. What each one does is in
+// run_builtins.sq and builtin_code.sq. lang/src/builtins.rs explains them, by the same names.
 use @/checker/Checker
 use @/known/Slot
+use @/secrets/{keeps_low, makes_secret, picks, reveals}
 use @/types/{Eff, INT, Ty, Width, option, result}
 
 pub record Builtin {
@@ -40,6 +41,7 @@ let BUILTINS = [
     Builtin { name: "byte_slice", is_method: true, usage: "s.byte_slice(start: a, end: b)", rule: .Fixed { takes: [("the string", .Str), ("the start", INT), ("the end", INT)], gives: .Str } },
     Builtin { name: "substring", is_method: true, usage: "s.substring(start: a, end: b)", rule: .Fixed { takes: [("the string", .Str), ("the start", INT), ("the end", INT)], gives: .Str } },
     Builtin { name: "push", is_method: true, usage: "xs.push(x)", rule: .By(pushes) },
+    Builtin { name: "push_all", is_method: true, usage: "xs.push_all(more)", rule: .By(pushes_all) },
     Builtin { name: "insert", is_method: true, usage: "xs.insert(i, x)", rule: .By(inserts) },
     Builtin { name: "push_str", is_method: true, usage: "b.push_str(s)", rule: .Fixed { takes: [("the Bytes", .Bytes), ("the string", .Str)], gives: .Nil } },
     Builtin { name: "push_bytes", is_method: true, usage: "b.push_bytes(more)", rule: .Fixed { takes: [("the Bytes", .Bytes), ("the Bytes to add", .Bytes)], gives: .Nil } },
@@ -58,14 +60,23 @@ let BUILTINS = [
     Builtin { name: "slice", is_method: true, usage: "xs.slice(start: a, end: b)", rule: .By(part_of) },
     Builtin { name: "assert", is_method: false, usage: "assert(ok: Bool, why: Str)", rule: .Fixed { takes: [("the condition", .Bool), ("the message", .Str)], gives: .Nil } },
     Builtin { name: "todo", is_method: false, usage: "todo()", rule: .By(not_written) },
+    Builtin { name: "panic", is_method: false, usage: "panic(why)", rule: .By(fails) },
     Builtin { name: "embed_bytes", is_method: false, usage: "embed_bytes(path)", rule: .By(embeds_bytes) },
     Builtin { name: "embed_text", is_method: false, usage: "embed_text(path)", rule: .By(embeds_text) },
     Builtin { name: "yield_now", is_method: false, usage: "yield_now()", rule: .By(yields_now) },
     Builtin { name: "at_once", is_method: false, usage: "at_once(fs)", rule: .By(runs_at_once) },
+    Builtin { name: "__look", is_method: false, usage: "__look(is_first)", rule: .By(looks) },
     Builtin { name: "__written", is_method: false, usage: "__written(w)", rule: .By(writer_runs) },
     Builtin { name: "__item", is_method: false, usage: "__item(w)", rule: .By(writer_item) },
     Builtin { name: "__outcome", is_method: false, usage: "__outcome(w)", rule: .By(writer_outcome) },
     Builtin { name: "__stop", is_method: false, usage: "__stop(w)", rule: .By(writer_stops) },
+    Builtin { name: "__done", is_method: false, usage: "__done(t)", rule: .By(task_done) },
+    Builtin { name: "__result", is_method: false, usage: "__result(t)", rule: .By(task_result) },
+    Builtin { name: "__end", is_method: false, usage: "__end(t)", rule: .By(task_ends) },
+    Builtin { name: "__stop_others", is_method: false, usage: "__stop_others(cleanup)", rule: .By(stops_others) },
+    Builtin { name: "__cleanup_limit", is_method: false, usage: "__cleanup_limit()", rule: .By(cleanup_limit) },
+    Builtin { name: "__cleanup_over", is_method: false, usage: "__cleanup_over()", rule: .By(cleanup_over) },
+    Builtin { name: "__finish", is_method: false, usage: "__finish(is_start)", rule: .By(finishes) },
     Builtin { name: "u8", is_method: false, usage: "u8(x)", rule: .Converts(.U8) },
     Builtin { name: "u16", is_method: false, usage: "u16(x)", rule: .Converts(.U16) },
     Builtin { name: "u32", is_method: false, usage: "u32(x)", rule: .Converts(.U32) },
@@ -95,11 +106,20 @@ let BUILTINS = [
     Builtin { name: "set_le", is_method: true, usage: "b.set_le(at, x)", rule: .By(writes_number) },
     Builtin { name: "set_bytes", is_method: true, usage: "b.set_bytes(at, from)", rule: .Fixed { takes: [("the Bytes", .Bytes), ("where to write", INT), ("the Bytes to write", .Bytes)], gives: .Nil } },
     Builtin { name: "u8x16_at", is_method: true, usage: "s.u8x16_at(i)", rule: .By(sixteen_at) },
+    Builtin { name: "secret", is_method: false, usage: "secret(x)", rule: .By(makes_secret) },
+    Builtin { name: "reveal", is_method: true, usage: "x.reveal()", rule: .By(reveals) },
+    Builtin { name: "pick", is_method: true, usage: "cond.pick(yes: a, no: b)", rule: .By(picks) },
+    Builtin { name: "low_u8", is_method: true, usage: "x.low_u8()", rule: .By(fn(checker, args) { keeps_low(checker, args, .U8) }) },
+    Builtin { name: "low_u16", is_method: true, usage: "x.low_u16()", rule: .By(fn(checker, args) { keeps_low(checker, args, .U16) }) },
+    Builtin { name: "low_u32", is_method: true, usage: "x.low_u32()", rule: .By(fn(checker, args) { keeps_low(checker, args, .U32) }) },
     Builtin { name: "equals", is_method: true, usage: "v.equals(b)", rule: .Fixed { takes: [("the bytes", .U8x16), ("the byte to compare with", .Integer(.U8))], gives: .Mask16 } },
     Builtin { name: "less_than", is_method: true, usage: "v.less_than(b)", rule: .Fixed { takes: [("the bytes", .U8x16), ("the byte to compare with", .Integer(.U8))], gives: .Mask16 } },
     Builtin { name: "any_set", is_method: true, usage: "m.any_set()", rule: .Fixed { takes: [("the argument", .Mask16)], gives: .Bool } },
     Builtin { name: "before_first", is_method: true, usage: "m.before_first()", rule: .Fixed { takes: [("the argument", .Mask16)], gives: INT } },
 ]
+
+/// Them all, by name.
+pub fn builtins() -> Map<Str, Builtin> { Map.from(BUILTINS.iter().map(fn(one) { (one.name, one) })) }
 
 pub fn builtin(name: Str) -> Option<Builtin> { BUILTINS.iter().find(fn(b) { b.name == name }) }
 
@@ -111,6 +131,7 @@ pub fn Builtin.slots(self) -> Option<List<Slot>> {
             Slot { name: "start", twin: Some("end"), default: None },
             Slot { name: "end", twin: Some("start"), default: None },
         ]),
+        "pick" => Some([Slot { name: "yes", twin: Some("no"), default: None }, Slot { name: "no", twin: Some("yes"), default: None }]),
         _ => None,
     }
 }
@@ -125,38 +146,44 @@ pub fn Builtin.item(self) -> Option<Int> { match self.name { "push" => Some(1), 
 pub fn Builtin.arity_as_value(self) -> Option<Int> {
     match self.name {
         _ if self.is_method || self.is_internal() => None,
-        "drop" | "assert" | "todo" | "yield_now" | "at_once" | "embed_bytes" | "embed_text" => None,
+        "drop" | "assert" | "todo" | "panic" | "yield_now" | "at_once" | "embed_bytes" | "embed_text" => None,
         "min" | "max" => Some(2),
         _ => Some(1),
     }
 }
 
-/// What a call of a built-in function does, besides giving a result or failing. The
-/// prover's is `Does` in lang/src/builtins.rs.
+/// What a call of a built-in function does, besides giving a result or failing.
 pub enum Does {
     Nothing,
     /// It changes its first argument, and puts the others in it.
     Changes,
     /// It calls the functions in its first argument.
     Runs,
-    /// More: it prints, or lets other code run.
-    More,
+    Prints,
+    /// It lets other code run: other tasks, or what writes a Stream.
+    Waits,
+    /// It has to do with how a task stops, whose functions may run then.
+    Stops,
 }
 
 pub fn Builtin.does(self) -> Does {
     match self.name {
-        "push" | "insert" | "push_str" | "push_bytes" | "pop" | "pop_first" | "__graft" | "set_be" | "set_le" | "set_bytes" => .Changes,
+        "push" | "push_all" | "insert" | "push_str" | "push_bytes" | "pop" | "pop_first" | "__graft" | "set_be" | "set_le" | "set_bytes" => .Changes,
         "at_once" => .Runs,
-        "print" | "yield_now" | "__written" | "__stop" => .More,
+        "print" => .Prints,
+        "yield_now" | "__look" | "__written" | "__stop" | "__stop_others" => .Waits,
+        "__end" | "__finish" | "__cleanup_limit" | "__cleanup_over" => .Stops,
         _ => .Nothing,
     }
 }
 
-/// The type that it is a method of, where that is only sixteen bytes or a mask of them: anything else can have
-/// a method of its name, and be called that.
-pub fn Builtin.only_on(self) -> Option<Str> {
-    match self.rule {
-        .Fixed { takes, .. } if self.is_method && takes[0].1 is .U8x16 | .Mask16 => takes[0].1.key(),
+/// The types that it is a method of, if anything else can have a method of its name, and be called that.
+pub fn Builtin.only_on(self) -> Option<List<Str>> {
+    match self.name {
+        "equals" | "less_than" => Some(["U8x16", "Secret"]),
+        "any_set" | "before_first" => Some(["Mask16"]),
+        "reveal" | "pick" => Some(["Secret"]),
+        "low_u8" | "low_u16" | "low_u32" => Some(["Int", "U8", "U16", "U32", "U64", "S8", "S16", "S32", "Secret"]),
         _ => None,
     }
 }
@@ -165,14 +192,19 @@ pub fn Builtin.only_on(self) -> Option<Str> {
 pub fn Builtin.is_internal(self) -> Bool { self.name.starts_with("__") }
 
 /// Whether a call of `name` with so many arguments changes the place that its
-/// first one names: `take(x.f)` gives back an Option's value and leaves None, and
-/// `replace(x.f, v)` gives back the old value and puts `v` there. They are not in
-/// the table, so a program can define its own.
+/// first one names (a variable, a field or an item, `xs[i]`): `take(x.f)` gives back
+/// an Option's value and leaves None, and `replace(x.f, v)` gives back the old value
+/// and puts `v` there. They are not in the table, so a program can define its own.
 pub fn is_place_form(name: Str, args: Int) -> Bool { (name == "take" && args == 1) || (name == "replace" && args == 2) }
 
 /// What a call of it with arguments of the types `args` gives, if it can take
 /// them.
 pub fn Builtin.gives(self, args: List<Ty>, checker: Checker) -> Result<Ty, Str> {
+    match checker.given_secrets(self, args) { Some(given) => given, None => self.gives_public(args, checker) }
+}
+
+/// `gives` where no argument is a secret.
+pub fn Builtin.gives_public(self, args: List<Ty>, checker: Checker) -> Result<Ty, Str> {
     match self.rule {
         .Fixed { takes, gives } => {
             arity(args, takes.len())?
@@ -193,7 +225,7 @@ pub fn Builtin.gives(self, args: List<Ty>, checker: Checker) -> Result<Ty, Str> 
     }
 }
 
-fn arity(args: List<Ty>, wanted: Int) -> Result<Nil, Str> {
+pub fn arity(args: List<Ty>, wanted: Int) -> Result<Nil, Str> {
     if args.len() == wanted {
         return Ok(nil)
     }
@@ -201,7 +233,7 @@ fn arity(args: List<Ty>, wanted: Int) -> Result<Nil, Str> {
 }
 
 /// An integer type, or an unknown that must be one.
-fn Checker.integer(self, ty: Ty, what: Str) -> Result<Ty, Str> {
+pub fn Checker.integer(self, ty: Ty, what: Str) -> Result<Ty, Str> {
     let integer = self.unknowns.fresh(can_be: .Integer)
     if self.unknowns.is_integer(ty) || self.unify(ty, integer) {
         return Ok(self.resolve(ty))
@@ -237,6 +269,13 @@ fn pushes(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
     } else {
         checker.want(found: args[0], expected: .List(args[1]), "the list")?
     }
+    Ok(.Nil)
+}
+
+fn pushes_all(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
+    arity(args, 2)?
+    checker.want(found: args[0], expected: .List(checker.unknowns.fresh()), "the list")?
+    checker.want(found: args[1], expected: args[0], "the list to add")?
     Ok(.Nil)
 }
 
@@ -350,6 +389,15 @@ fn not_written(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
     Ok(checker.note_todo())
 }
 
+/// `panic(why)` stops the program with the message `why`. Nothing after it runs, so it
+/// fits any type, as `return` does.
+fn fails(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
+    arity(args, 1)?
+    checker.want(found: args[0], expected: .Str, "the message")?
+    checker.diverges = true
+    Ok(checker.unknowns.fresh())
+}
+
 fn yields_now(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
     arity(args, 0)?
     checker.reaches(Eff.Suspends, "yield_now")
@@ -361,20 +409,28 @@ fn runs_at_once(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
     let given = checker.unknowns.fresh()
     let task = checker.unknowns.fresh_fn([], ret: given)
     checker.want(found: args[0], expected: .List(task), "the functions")?
-    if checker.is_affine(given) {
-        return Err("the functions give back {checker.shown(given)}, a resource: at_once cannot hold them (not yet)")
-    }
     checker.calls(task, "at_once")
     Ok(.List(given))
 }
 
-/// The prelude's Stream is made of these: they take its writer.
-fn of_writer(checker: Checker, args: List<Ty>) -> Result<Nil, Str> {
+/// The one argument, `what`, of a function that only the prelude's `user` calls.
+fn of_prelude(checker: Checker, args: List<Ty>, user: Str, expected: Ty, what: Str) -> Result<Nil, Str> {
     if !checker.in_prelude {
-        return Err("only the prelude's Stream uses this")
+        return Err("only the prelude's {user} this")
     }
     arity(args, 1)?
-    checker.want(found: args[0], expected: .Writer, "the writer")
+    checker.want(found: args[0], expected, what)
+}
+
+/// The prelude's Stream is made of these: they take its writer.
+fn of_writer(checker: Checker, args: List<Ty>) -> Result<Nil, Str> { of_prelude(checker, args, user: "Stream uses", expected: .Writer, what: "the writer") }
+
+/// The parser makes an `await until` a loop with this one.
+fn looks(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
+    arity(args, 1)?
+    checker.want(found: args[0], expected: .Bool, "whether it looks for the first time")?
+    checker.reaches(Eff.Suspends, "until")
+    Ok(.Nil)
 }
 
 fn writer_runs(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
@@ -396,6 +452,57 @@ fn writer_outcome(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
 fn writer_stops(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
     of_writer(checker, args)?
     Ok(.Nil)
+}
+
+/// The prelude's Task is made of these: they take what `start` started.
+fn of_started(checker: Checker, args: List<Ty>) -> Result<Nil, Str> { of_prelude(checker, args, user: "Task uses", expected: .Started, what: "the task") }
+
+fn task_done(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
+    of_started(checker, args)?
+    Ok(.Bool)
+}
+
+fn task_result(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
+    of_started(checker, args)?
+    Ok(checker.unknowns.fresh())
+}
+
+fn task_ends(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
+    of_started(checker, args)?
+    Ok(.Nil)
+}
+
+/// The prelude's first_of and within are made of this. It counts as code that waits, so that what calls
+/// it runs as a task, with others beside it.
+fn stops_others(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
+    if !checker.in_prelude {
+        return Err("only the prelude's first_of and within use this")
+    }
+    arity(args, 1)?
+    checker.want(found: args[0], expected: INT, "how long their cleanup may take")?
+    checker.reaches(Eff.Suspends, "first_of")
+    Ok(.Nil)
+}
+
+fn cleanup_limit(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
+    if !checker.in_prelude {
+        return Err("only the prelude's __limit_cleanup uses this")
+    }
+    arity(args, 0)?
+    Ok(INT)
+}
+
+fn cleanup_over(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
+    if !checker.in_prelude {
+        return Err("only the prelude's __limit_cleanup uses this")
+    }
+    arity(args, 0)?
+    Ok(.Nil)
+}
+
+fn finishes(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
+    of_prelude(checker, args, user: "finish and Lock use", expected: .Bool, what: "whether that starts")?
+    Ok(.Bool)
 }
 
 fn to_char(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
@@ -493,108 +600,4 @@ fn sixteen_at(checker: Checker, args: List<Ty>) -> Result<Ty, Str> {
         .Str | .Bytes => Ok(.U8x16),
         ty => Err("takes a Str or Bytes, not {checker.shown(ty)}"),
     }
-}
-
-/// What the built-in function `name` gives for `args`, or why it cannot.
-fn taken(checker: Checker, name: Str, args: List<Ty>) -> Str {
-    let Some(found) = builtin(name) else { return "there is no {name}" }
-    match found.gives(args, checker) {
-        Ok(ty) => checker.shown(ty),
-        Err(why) => why,
-    }
-}
-
-fn given(name: Str, args: List<Ty>) -> Str { taken(Checker.new(), name, args) }
-
-test "built-in functions that always take the same" {
-    assert_eq(given("byte_at", [.Str, INT]), "U8")
-    assert_eq(given("byte_at", [.Str]), "takes 2 arguments, not 1")
-    assert_eq(given("sqrt", []), "takes 1 argument, not 0")
-    assert_eq(given("split", [.Str, INT]), "the separator should be Str, not Int")
-    assert_eq((given("u8", [.Char]), given("u8", [INT])), ("U8", "U8"))
-    assert_eq(given("u8", [.Str]), "the argument or a Char should be an integer, not Str")
-    assert_eq((given("print", [INT, .Str]), given("drop", [.Nil]), given("str", [INT])), ("Nil", "Nil", "Str"))
-}
-
-test "built-in functions of lists and Bytes" {
-    let ints = Ty.List(INT)
-    assert_eq((given("len", [ints]), given("len", [.Str]) == STR_UNITS), ("Int", true))
-    assert_eq(given("len", [INT]), "takes a list, Bytes or range, not Int")
-    assert_eq((given("push", [ints, INT]), given("push", [.Bytes, .Integer(.U8)])), ("Nil", "Nil"))
-    assert_eq(given("push", [ints, .Str]), "the list should be List<Str>, not List<Int>")
-    assert_eq((given("insert", [ints, INT, INT]), given("pop", [ints]), given("pop_first", [.Bytes])), ("Nil", "Int", "U8"))
-    let lists = [Ty.Range, .Bytes, .Str, ints, INT].iter().map(fn(ty) { given("list", [ty]) }).to_list()
-    assert_eq(lists, ["List<Int>", "List<U8>", "List<Char>", "List<Int>", "takes a range, string or list, not Int"])
-    assert_eq((given("slice", [ints, INT, INT]), given("slice", [.Str, INT, INT]) == STR_UNITS), ("List<Int>", true))
-    assert_eq(given("slice", [.Nil, INT, INT]), "takes a list or Bytes, not Nil")
-    assert_eq((given("sort", [ints]), given("sort", [.List(.Nil)])), ("List<Int>", "Nil does not implement Ord: only integers, Floats, Chars, Strs, and tuples and records of them have an order"))
-    assert_eq(given("sort", [.List(.Param(0))]), "T0 does not implement Ord: require it, like <T0: Ord>")
-}
-
-test "built-in functions of numbers" {
-    assert_eq((given("int", [.Char]), given("int", [.Str]), given("float", [INT])), ("Int", "Int", "Float"))
-    assert_eq(given("int", [.Bool]), "takes an integer, Float, Char or Str, not Bool")
-    assert_eq(given("float", [.Bool]), "takes an integer or Str, not Bool")
-    assert_eq((given("abs", [.Float]), given("abs", [.Str])), ("Float", "takes an integer or Float, not Str"))
-    assert_eq((given("min", [.Str, .Str]), given("max", [.Nil, .Nil])), ("Str", "Nil does not implement Ord: only integers, Floats, Chars, Strs, and tuples and records of them have an order"))
-    assert_eq(given("min", [.Param(0), .Param(0)]), "T0 does not implement Ord: require it, like <T0: Ord>")
-    assert_eq((given("signed", [.Integer(.U8)]), given("signed", [INT])), ("S8", "takes an unsigned integer, not Int"))
-    assert_eq((given("unsigned", [INT]), given("char", [INT])), ("U64", "Char"))
-    assert_eq((given("wrapping_add", [INT, INT]), given("hex", [INT]), given("hex", [.Bytes])), ("Int", "Str", "Str"))
-    assert_eq((given("set_be", [.Bytes, INT, .Integer(.U16)]), given("hash", [INT]), given("hash", [.Float]).starts_with("Float does not")), ("Nil", "Int", true))
-}
-
-test "built-in functions that make Bytes" {
-    let made = [Ty.Str, .Bytes, .List(.Integer(.U8)), INT, .Float].iter().map(fn(ty) { given("bytes", [ty]) }).to_list()
-    assert_eq(made, ["Bytes", "Bytes", "Bytes", "Bytes", "takes an Int, a List<U8>, a Str or Bytes, not Float"])
-}
-
-test "built-in functions of sixteen bytes" {
-    assert_eq((given("u8x16_at", [.Str, INT]), given("u8x16_at", [.Bytes, INT])), ("U8x16", "U8x16"))
-    assert_eq(given("u8x16_at", [.List(.Integer(.U8)), INT]), "takes a Str or Bytes, not List<U8>")
-    assert_eq((given("equals", [.U8x16, .Integer(.U8)]), given("less_than", [.U8x16, .Integer(.U8)])), ("Mask16", "Mask16"))
-    assert_eq(given("equals", [.U8x16, INT]), "the byte to compare with should be U8, not Int")
-    assert_eq((given("any_set", [.Mask16]), given("before_first", [.Mask16])), ("Bool", "Int"))
-}
-
-test "built-in functions that wait" {
-    let task = Ty.Fn { params: [], ret: INT, eff: .Params([]) }
-    assert_eq((given("at_once", [.List(task)]), given("yield_now", []), given("todo", [])), ("List<Int>", "Nil", "_"))
-    assert_eq(given("todo", [.Str, .Str]), "takes a note or nothing, not 2 arguments")
-    assert_eq(given("__item", [.Writer]), "only the prelude's Stream uses this")
-    let checker = Checker.new()
-    checker.in_prelude = true
-    let parts = ["__written", "__item", "__outcome", "__stop"].iter()
-    assert_eq(parts.map(fn(name) { taken(checker, name, [.Writer]) }).to_list(), ["Bool", "_", "Result<Nil, _>", "Nil"])
-}
-
-test "built-in functions of the prelude's Map" {
-    let tree = Ty.List(INT)
-    assert_eq(given("__key_order", [.Str, .Str]), "a Map's method is its own: compare with ==, or < on numbers and strings")
-    assert_eq(given("__graft", [tree, INT, INT]), "a Map's tree is its own")
-    let checker = Checker.new()
-    checker.in_prelude = true
-    assert_eq((taken(checker, "__key_order", [.Str, .Str]), taken(checker, "__graft", [tree, INT, INT])), ("Int", "Nil"))
-    assert_eq(taken(checker, "__key_order", [.Str, INT]), "the other key should be Str, not Int")
-    assert_eq(taken(checker, "__key_order", [.Float, .Float]).starts_with("Float does not"), true)
-}
-
-test "unknown arguments" {
-    let checker = Checker.new()
-    let one = checker.unknowns.fresh()
-    assert_eq(taken(checker, "sort", [.List(one)]), "cannot tell what the list holds: add a type")
-    assert_eq(taken(checker, "hash", [one]), "cannot tell the type of this: add a type")
-    assert_eq(taken(checker, "bytes", [one]), "cannot tell what to make Bytes of: add a type")
-    let number = checker.unknowns.fresh(can_be: .Integer)
-    assert_eq(taken(checker, "set_le", [.Bytes, INT, number]), "cannot tell how many bytes to write: give the value a type, like u16(x)")
-    assert_eq((taken(checker, "char", [one]), checker.unknowns.is_integer(one)), ("Char", true))
-}
-
-test "how built-in functions are called" {
-    let of = fn(name: Str) { match builtin(name) { Some(b) => Some((b.arity_as_value(), b.item(), b.slots() is Some(_))), None => None } }
-    assert_eq(of("push"), Some((None, Some(1), false)))
-    assert_eq(of("insert"), Some((None, Some(2), false)))
-    assert_eq(of("slice"), Some((None, None, true)))
-    assert_eq((of("max"), of("drop"), of("u8"), of("nope")), (Some((Some(2), None, false)), Some((None, None, false)), Some((Some(1), None, false)), None))
-    assert_eq((is_place_form("take", 1), is_place_form("replace", 1)), (true, false))
 }

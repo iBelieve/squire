@@ -1,4 +1,4 @@
-//! Types, as the checker works with them.
+//! Types, as the checker (`lang/parser`) gives them.
 
 use std::fmt;
 use std::rc::Rc;
@@ -26,17 +26,26 @@ pub enum Ty {
     /// `start..end`: a range of Ints.
     Range,
     List(Rc<Ty>),
+    /// `Secret<U32>`: an integer, a Bool or Bytes that code must not show by
+    /// how long it takes. Compiled code holds it as what it is a secret of.
+    Secret(Rc<Ty>),
     /// `Iter<T>`: items made one at a time, as code asks for them, by a
     /// function that yields them. It is used once, where it was made.
     Iter(Rc<Ty>, Eff),
     /// What writes a Stream, in the prelude's `Stream`: the call of the
     /// function that yields its items, under way.
     Writer,
+    /// What the prelude's `Task` holds: work that `start` started.
+    Started,
     /// `(Int, Str)`: two or more values, together.
     Tuple(Rc<[Ty]>),
     /// Parameters, result, and whether calling it can suspend the caller
     /// (see [`Eff`]).
     Fn(Rc<[Ty]>, Rc<Ty>, Eff),
+    /// `lent File`: what a function that lends what it gives has as its
+    /// result. The compiler also has it for values that are a loan, whose
+    /// drop ends a use of each resource in them.
+    Lent(Rc<Ty>),
     /// A record or enum, by name, with its type arguments:
     /// `Option<Int>`, `Contact`.
     Named(Rc<str>, Rc<[Ty]>),
@@ -74,15 +83,6 @@ impl Eff {
 
     pub fn is_never(&self) -> bool {
         matches!(self, Eff::Params(p) if p.is_empty())
-    }
-
-    /// Whether it suspends, given whether each effect parameter does.
-    pub fn suspends_with(&self, effs: &[bool]) -> bool {
-        match self {
-            Eff::Suspends => true,
-            Eff::Params(ps) => ps.iter().any(|p| effs.get(*p as usize).copied().unwrap_or(true)),
-            Eff::Node(_) => true,
-        }
     }
 }
 
@@ -160,20 +160,6 @@ impl Width {
         matches!(self, Width::S8 | Width::S16 | Width::S32 | Width::S64)
     }
 
-    /// The same size, signed the other way: `S16` for `U16`.
-    pub fn flip(self) -> Width {
-        match self {
-            Width::U8 => Width::S8,
-            Width::U16 => Width::S16,
-            Width::U32 => Width::S32,
-            Width::U64 => Width::S64,
-            Width::S8 => Width::U8,
-            Width::S16 => Width::U16,
-            Width::S32 => Width::U32,
-            Width::S64 => Width::U64,
-        }
-    }
-
     pub fn min(self) -> i128 {
         if self.signed() {
             -(1 << (self.bits() - 1))
@@ -208,14 +194,17 @@ impl Width {
             bits as i128
         }
     }
-
-    /// `n`'s low bits, as many as it has: two's complement, cut to size.
-    pub fn bits_of(self, n: i128) -> u64 {
-        n as u64 & self.mask()
-    }
 }
 
 impl Ty {
+    /// The type, or what it is a secret of.
+    pub fn open(&self) -> &Ty {
+        match self {
+            Ty::Secret(of) => of,
+            ty => ty,
+        }
+    }
+
     /// An integer type's width.
     pub fn width(&self) -> Option<Width> {
         match self {
@@ -269,9 +258,10 @@ impl Ty {
         Ty::Fn(params.into(), Rc::new(ret), eff)
     }
 
-    /// The type with every function's effect taken out (as never): what
-    /// it is as data, since a function value is the same whether it
-    /// suspends or not.
+    /// The type with every function's effect taken out (as never), and
+    /// whatever says that it is lent: what it is as data, since a function
+    /// value is the same whether it suspends or not, and a value whether it
+    /// is lent.
     pub fn erased(&self) -> Ty {
         match self {
             Ty::List(item) => Ty::list(item.erased()),
@@ -279,6 +269,7 @@ impl Ty {
             Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(Ty::erased).collect()),
             Ty::Fn(params, ret, _) => Ty::func(params.iter().map(Ty::erased).collect(), ret.erased()),
             Ty::Named(name, args) => Ty::Named(name.clone(), args.iter().map(Ty::erased).collect()),
+            Ty::Lent(ty) => ty.erased(),
             ty => ty.clone(),
         }
     }
@@ -303,39 +294,14 @@ impl Ty {
         Ty::named("Result", vec![ok, err])
     }
 
-    /// Whether the type holds an unknown.
-    pub fn has_vars(&self) -> bool {
+    /// Which of the cases of an Option or a Result, as the prelude orders
+    /// them, `?` goes on with (Some or Ok), and which it returns.
+    pub fn good_and_bad(&self) -> Option<(usize, usize)> {
         match self {
-            Ty::Var(_) => true,
-            Ty::List(item) => item.has_vars(),
-            Ty::Iter(item, _) => item.has_vars(),
-            Ty::Tuple(parts) => parts.iter().any(Ty::has_vars),
-            Ty::Fn(params, ret, _) => ret.has_vars() || params.iter().any(Ty::has_vars),
-            Ty::Named(_, args) => args.iter().any(Ty::has_vars),
-            _ => false,
-        }
-    }
-
-    /// Whether the type holds the type parameter `i`.
-    pub fn has_param(&self, i: u32) -> bool {
-        match self {
-            Ty::Param(p) => *p == i,
-            Ty::List(item) | Ty::Iter(item, _) => item.has_param(i),
-            Ty::Tuple(parts) | Ty::Named(_, parts) => parts.iter().any(|p| p.has_param(i)),
-            Ty::Fn(params, ret, _) => ret.has_param(i) || params.iter().any(|p| p.has_param(i)),
-            _ => false,
-        }
-    }
-
-    /// Whether the type mentions the record or enum `name`.
-    pub fn mentions(&self, name: &str) -> bool {
-        match self {
-            Ty::List(item) => item.mentions(name),
-            Ty::Iter(item, _) => item.mentions(name),
-            Ty::Tuple(parts) => parts.iter().any(|p| p.mentions(name)),
-            Ty::Fn(params, ret, _) => ret.mentions(name) || params.iter().any(|p| p.mentions(name)),
-            Ty::Named(n, args) => **n == *name || args.iter().any(|a| a.mentions(name)),
-            _ => false,
+            Ty::Lent(ty) => ty.good_and_bad(),
+            Ty::Named(name, _) if **name == *"Option" => Some((1, 0)),
+            Ty::Named(name, _) if **name == *"Result" => Some((0, 1)),
+            _ => None,
         }
     }
 
@@ -370,8 +336,11 @@ impl fmt::Display for Show<'_> {
             Ty::Str => f.write_str("Str"),
             Ty::Range => f.write_str("Range"),
             Ty::Writer => f.write_str("Writer"),
+            Ty::Started => f.write_str("Started"),
             Ty::List(item) => write!(f, "List<{}>", show(item)),
+            Ty::Secret(of) => write!(f, "Secret<{}>", show(of)),
             Ty::Iter(item, _) => write!(f, "Iter<{}>", show(item)),
+            Ty::Lent(ty) => write!(f, "lent {}", show(ty)),
             Ty::Tuple(parts) => {
                 f.write_str("(")?;
                 for (i, part) in parts.iter().enumerate() {
@@ -459,11 +428,6 @@ impl Scheme {
     pub fn suspends(&self) -> bool {
         matches!(self.ty.eff(), Some(Eff::Suspends))
     }
-
-    /// Whether its type or its bounds mention the type or trait `name`.
-    pub fn mentions(&self, name: &str) -> bool {
-        self.ty.mentions(name) || self.bounds.iter().any(|b| b.iter().any(|t| **t == *name))
-    }
 }
 
 impl fmt::Display for Scheme {
@@ -542,7 +506,6 @@ mod tests {
         assert_eq!((Width::S8.min(), Width::S8.max()), (-128, 127));
         assert_eq!(Width::U64.max(), u64::MAX as i128);
         assert_eq!(Width::S64.min(), i64::MIN as i128);
-        assert_eq!(Width::S8.bits_of(-1), 0xff);
         assert_eq!(Width::S8.value(0xff), -1);
         assert_eq!(Width::U8.value(0xff), 255);
         assert_eq!(Width::S64.value(u64::MAX), -1);
@@ -550,9 +513,8 @@ mod tests {
         assert!(Width::U16.fits(65535) && !Width::U16.fits(65536) && !Width::U16.fits(-1));
         for w in Width::ALL {
             assert_eq!(Width::named(w.name()), Some(w));
-            assert_eq!(w.flip().flip(), w);
-            assert_eq!(w.value(w.bits_of(w.min())), w.min());
-            assert_eq!(w.value(w.bits_of(w.max())), w.max());
+            assert_eq!(w.value(w.min() as u64 & w.mask()), w.min());
+            assert_eq!(w.value(w.max() as u64), w.max());
         }
     }
 }

@@ -76,9 +76,6 @@ const MAGIC = u16(0xaa55)
 /// makes these too.
 const MAX_CLUSTER = 65536
 
-/// The largest root folder that is not a file: as large as any folder.
-const MAX_ROOT = 65536
-
 /// With this many clusters, FAT12 becomes FAT16, and FAT16 FAT32.
 const MANY = 4085
 const MOST = 65525

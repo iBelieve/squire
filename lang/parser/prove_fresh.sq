@@ -1,0 +1,109 @@
+// Which variables are only ever for lists that the function they are in made: nothing else
+// had them before, such as who lent the function a parameter. One that is moved out of some
+// place, or that a call gives, may be someone's.
+use @/builtins/is_place_form
+use @/prove_nodes/each_node
+use @/prove_program/Program
+use @/tree/{Expr, Function}
+use @/walk/Node
+
+/// The calls of the prelude that make a list.
+let MAKERS = ["List.repeat", "List.reverse", "List.sort_by", "Iter.to_list", "Map.new", "Map.copy", "Set.new"]
+let MAKING_BUILT_INS = ["list", "bytes", "sort", "split", "slice"]
+
+/// The variables of a function, as they are found.
+class Search {
+    program: Program,
+    in_prelude: Bool,
+    /// Whether each is only for lists that it made, so far.
+    var made: Map<Str, Bool>,
+    /// The functions made in it.
+    var inner: List<Function>,
+}
+
+/// Where the code of `def`, or of a function made in it, uses such a variable: the places of
+/// those expressions.
+pub fn fresh_in(program: Program, def: Function, in_prelude: Bool) -> List<Int> {
+    let search = Search { program, in_prelude, made: Map(), inner: [] }
+    each_node(def.body, into_functions: false, fn(node) { search.look(node) })
+    for param in def.params {
+        search.made.insert(param.name, false)
+    }
+    // A function made here may be what changes it.
+    for one in search.inner {
+        each_node(one.body, into_functions: true, fn(node) {
+            let used = match node { .Expr(e) => e.names(), .Stmt(stmt) => match stmt.kind { .Assign { target, .. } => target.names(), _ => None } }
+            if let Some(name) = used and search.made.contains_key(name) {
+                search.made.insert(name, false)
+            }
+        })
+    }
+    var fresh: List<Int> = []
+    each_node(def.body, into_functions: false, fn(node) {
+        if let .Expr(e) = node and let Some(name) = e.names() and search.made.get(name) == Some(true) {
+            fresh.push(program.places.of(e))
+        }
+    })
+    for one in search.inner {
+        fresh.push_all(fresh_in(program, one, in_prelude))
+    }
+    list(fresh)
+}
+
+fn Search.look(self, node: Node) {
+    match node {
+        .Stmt(stmt) => match stmt.kind {
+            .Let { name, value, .. } => self.gets(name.means, value, is_new: true),
+            .Assign { target, op: None, value } => if let Some(name) = target.names() {
+                self.gets(name, value, is_new: false)
+            },
+            .Unpack { pattern, .. } | .LetElse { pattern, .. } => self.others(pattern.meanings()),
+            .Fn(def) => self.inner.push(def),
+            _ => {}
+        },
+        .Expr(e) => match e.runs() {
+            // `replace(name, value)`.
+            .Call { callee, args } => if args.len() == 2 && !(e.note.callee is Some(.Static(_))) {
+                if let Some(form) = callee.names() and is_place_form(form, 2) and let Some(name) = args[0].value.names() {
+                    self.gets(name, args[1].value, is_new: false)
+                }
+            },
+            .WhileLet { pattern, .. } => self.others(pattern.meanings()),
+            .For { name, .. } => self.others([name]),
+            .Match { arms, .. } => for arm in arms {
+                self.others(arm.pattern.meanings())
+            },
+            .Fn(def) => self.inner.push(def),
+            _ => {}
+        },
+    }
+}
+
+/// The variable `name`, which starts here if `is_new`, gets `value`.
+fn Search.gets(self, name: Str, value: Expr, is_new: Bool) {
+    let so_far = self.made.get(name).unwrap_or(is_new)
+    self.made.insert(name, so_far && self.program.makes_list(value, self.in_prelude))
+}
+
+/// These are for things from elsewhere. Nothing changes that later.
+fn Search.others(self, names: List<Str>) {
+    for name in names {
+        self.made.insert(name, false)
+    }
+}
+
+/// Whether `value` is a list that nothing else has, or only what would copy it to change it.
+fn Program.makes_list(self, value: Expr, in_prelude: Bool) -> Bool {
+    // A program can have its own in place of the prelude's.
+    let makes = fn(name: Str) { MAKERS.contains(name) && self.function(name, in_prelude: true) is Some(_) }
+    match (value.runs(), value.note.callee) {
+        (.List(_), _) => true,
+        (.Call { .. } | .Method { .. }, Some(.Static(name) | .Method(name))) => makes(name),
+        (.Call { callee, .. }, _) => match callee.names() {
+            Some(name) => makes(name) || (MAKING_BUILT_INS.contains(name) && !self.is_own_name(name, in_prelude)),
+            None => false,
+        },
+        (.Method { name, .. }, None | Some(.Builtin)) => MAKING_BUILT_INS.contains(name),
+        _ => false,
+    }
+}

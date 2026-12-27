@@ -672,6 +672,33 @@ print([[1]].repeat(n))
 const n = 1 << 40
 print([1, 2].repeat(n).len())
 ---
-print([1].repeat(1 << 21).len())
+print([1].repeat(268435457).len())
 ---
 print([1].repeat(1_048_576).len())
+---
+// A small list of numbers changes in place, also where code takes an item out.
+fn swapped(a: Int) -> Int {
+    var w = [a, a + 1]
+    let old = replace(w[0], 9)
+    w[1] += old
+    w[0] * 100 + w[1]
+}
+print(swapped(3))
+---
+// Every empty list starts with the same items, until it gets its own.
+var first: List<Int> = []
+var second: List<Int> = []
+first.push(1)
+second.push(2)
+var third = list(second[1..1])
+third.push_all(first)
+third.insert(0, 3)
+var words: Map<Str, List<Int>> = Map()
+words["a"] = []
+words["b"] = []
+words["a"].push(4)
+print("{first} {second} {third} {words}")
+fn emptied() -> List<Int> { [] }
+var fourth = emptied()
+fourth.push(5)
+print("{fourth} {emptied()} {[0, 1].slice(start: 1, end: 1)}")

@@ -6,20 +6,22 @@
 // A method that finds something wrong gives back only the message: `at` says
 // where, as it is where the code being checked is.
 use @/auto_traits/{Auto, Generics, Looked, auto_named}
+use @/borrowing/Borrower
 use @/changes/Input
-use @/effects/{Provisional, Solved, Why}
+use @/comptime/Comptime
+use @/effects/{Solved, Why}
 use @/generic/Instance
 use @/literals/{Literal, UnknownResult}
 use @/lists_handed/{HandedOn, NO_SNAPSHOTS, Snapshots}
-use @/own/{LentMove, LoopMoves, UnsureUse}
+use @/loans/{LentPlace, LoanNote}
+use @/own/{LentMove, LoopMoves, UnsureMix, UnsureUse}
 use @/places/Place
-use @/known/{Global, ImplInfo, Known, TraitInfo, TypeInfo, TypeParam}
+use @/known/{Known, TypeParam}
 use @/lexer/Pos
 use @/scope/{FnContext, Local, Moves}
-use @/types/{Eff, INT, NEVER, Scheme, Ty, mono}
+use @/types/{Eff, NEVER, Scheme, Ty}
 use @/unknowns/Unknowns
-use @/flow/Interfaces
-use @/flow/NOTHING_KNOWN
+use @/flow/{Failing, Interfaces, NOTHING_KNOWN}
 
 /// Whose code it is.
 pub enum User {
@@ -102,6 +104,14 @@ pub class Checker {
     var top_node: Int,
     /// What moved away, so far.
     var moved: Moves,
+    /// What did since the last `defer`, though it may have a new value, or the code that moved it
+    /// does not go on.
+    var moved_ever: Moves,
+    /// The `defer`s that wait; whether work can be stopped in this input; and whether the
+    /// module uses the `Timer`.
+    var waiting_defers: List<Pos>,
+    var stops: Bool,
+    var has_timer: Bool,
     /// Errors found as scopes close (a local never used, a `var` never changed),
     /// which count only if nothing else is wrong.
     var strict: List<(Pos, Str)>,
@@ -113,6 +123,9 @@ pub class Checker {
     /// outside functions, and those it does inside, which run again later.
     var reads: Set<Str>,
     var uses: Set<Str>,
+    /// The calls of `Lock.hold` in this input, and the globals used by what each runs
+    /// while it has the lock.
+    var held: List<(Pos, Set<Str>)>,
     /// Globals used by code that a top-level statement stored somewhere: nothing
     /// says where that code went, so their types must stay.
     var pinned: Set<Str>,
@@ -128,6 +141,8 @@ pub class Checker {
     /// The input's `await`s, and which of them the code being checked is under,
     /// innermost last.
     var awaits: List<Pos>,
+    /// Where a `start` is: the call after it needs no `await`, whether it can suspend or not.
+    var starts: Set<Pos>,
     var under: List<Int>,
     /// This input's trait methods: none can suspend by itself.
     var trait_methods: List<Str>,
@@ -137,6 +152,12 @@ pub class Checker {
     /// While finding out whether a type parameter can stand for a resource:
     /// which.
     var resource_param: Option<Int>,
+    /// And whether that is only lent to the function, by its caller or by an Iter it is
+    /// given.
+    var is_param_lent: Bool,
+    /// Whether the tuple to be checked next is yielded by such a function: its parts stay
+    /// lent.
+    var is_tuple_lent: Bool,
     /// The functions of interfaces that may be missing (`use optional`), each
     /// with its interface, and whether that has to be there to call it, or to be
     /// missing.
@@ -147,9 +168,11 @@ pub class Checker {
     /// For the code made for a world's imports: whether each import is async, so
     /// that its call waits.
     var import_waits: List<Bool>,
-    /// The methods that only their own file can call: the first line of that, and
-    /// the first after it.
-    var private: Map<Str, (U32, U32)>,
+    /// The methods that only their own file can call, and its tests: the first line of
+    /// each, and the first after it.
+    var private: Map<Str, List<(U32, U32)>>,
+    /// The functions of the program's fakes, where those are left out.
+    var left_out: Set<Str>,
     /// The functions of the file's fakes.
     var faked: Set<Str>,
     /// Which interfaces are there (true), and which are missing, wherever the code
@@ -197,14 +220,19 @@ pub class Checker {
     var loops: List<LoopMoves>,
     /// The `while` loops whose heads are being checked, which run again each time round too.
     var heads: List<LoopMoves>,
+    /// The ifs with an else whose conditions name things and are being checked.
+    var failing: List<Failing>,
     /// What the function just checked uses that was lent to a function around it.
     var last_lent: Option<Str>,
     /// The closures that use a list lent to the function around them, by where they
     /// are, and which list.
     var lent_functions: Map<Pos, Str>,
-    /// The places lent to the arms and loops being checked, and what errors call
-    /// those.
-    var lent_places: List<(Place, Str)>,
+    /// The functions written in calls that run them, by where they are (borrowing.sq).
+    var borrowers: Map<Pos, Borrower>,
+    /// What is lent to the arms, loops, Iters and blocks being checked.
+    var lent_places: List<LentPlace>,
+    /// The resources a field of which is being given the value being checked.
+    var changing: List<Place>,
     /// The lists that the loops being checked walk, with the depth of the variable's
     /// scope (None: a global). The run time checks what this cannot see, like a
     /// closure that the loop calls.
@@ -217,6 +245,8 @@ pub class Checker {
     var unsure_uses: List<UnsureUse>,
     var class_args: List<Ty>,
     var copies: List<(Ty, Str, Pos)>,
+    /// And calls that may be lent some resources and be given others for good.
+    var unsure_mixes: List<UnsureMix>,
     /// The type arguments chosen for generic functions in the statement being
     /// checked, and those in the whole input that are resources.
     var instances: List<Instance>,
@@ -224,6 +254,8 @@ pub class Checker {
     /// Whether this only finds out what a generic function can take, so that what it
     /// notes about the code is not kept.
     var is_trial: Bool,
+    /// What the notes it changes said before (`keep_loan_note`).
+    var loan_notes: List<LoanNote>,
     /// Whether the top-level statement being checked runs as the program is built: a
     /// `const` or a `comptime assert`, which can embed files.
     var in_const: Bool,
@@ -236,7 +268,15 @@ pub class Checker {
     /// files (a REPL builds nothing), and in lang/parser's, which the seed reads, until
     /// a seed knows `const`.
     var data_lets: Bool,
+    var comptime: Comptime,
+    /// Whether it checks a copy of a function with a comptime type parameter in which a
+    /// `comptime for` has no fields to go over, or a statement with a `comptime for` of
+    /// no rounds: a local may be unused there.
+    var in_fieldless_copy: Bool,
 }
+
+/// The method that takes a lock.
+pub let HOLD = "Lock.hold"
 
 pub let NO_GENERICS = Generics { names: [], bounds: [] }
 
@@ -256,27 +296,36 @@ pub fn Checker.new() -> Checker {
         functions: [],
         top_node,
         moved: Moves.new(),
+        moved_ever: Moves.new(),
+        waiting_defers: [],
+        stops: false,
+        has_timer: false,
         strict: [],
         needs: [],
         let_at: None,
         user: .Now,
         reads: Set(),
         uses: Set(),
+        held: [],
         pinned: Set(),
         gives: Map(),
         top_never: None,
         removed: Set(),
         sites: [],
         awaits: [],
+        starts: Set(),
         under: [],
         trait_methods: [],
         todos: [],
         todo_types: [],
         resource_param: None,
+        is_param_lent: false,
+        is_tuple_lent: false,
         optional: Map(),
         made_lines: (0, 0),
         import_waits: [],
         private: Map(),
+        left_out: Set(),
         faked: Set(),
         available: NOTHING_KNOWN,
         available_at_start: NOTHING_KNOWN,
@@ -295,33 +344,43 @@ pub fn Checker.new() -> Checker {
         in_map_at: false,
         loops: [],
         heads: [],
+        failing: [],
         last_lent: None,
         lent_functions: Map(),
+        borrowers: Map(),
         lent_places: [],
+        changing: [],
         walked: [],
         lent_moves: [],
         unsure_uses: [],
         class_args: [],
         copies: [],
+        unsure_mixes: [],
         instances: [],
         given: [],
         is_trial: false,
+        loan_notes: [],
         in_const: false,
         consts: Set(),
         redefined: Set(),
         data_lets: true,
+        comptime: Comptime.new(),
+        in_fieldless_copy: false,
     }
 }
 
 // Types.
-
 pub fn Checker.resolve(self, ty: Ty) -> Ty { self.unknowns.resolve(ty) }
 
 /// A type, for errors.
 pub fn Checker.shown(self, ty: Ty) -> Str { self.unknowns.settled(ty).shown(names: self.generics.names) }
 
 /// Make `a` and `b` one type, if they can be.
-pub fn Checker.unify(self, a: Ty, b: Ty) -> Bool symmetric(a, b) { self.unknowns.unify(a, b, self.at) }
+pub fn Checker.unify(self, a: Ty, b: Ty) -> Bool symmetric(a, b)
+    requires self.unknowns.knows(a) && self.unknowns.knows(b)
+{
+    self.unknowns.unify(a, b, self.at)
+}
 
 /// Make them one, or say what was expected of `what`.
 pub fn Checker.want(self, found: Ty, expected: Ty, what: Str) -> Result<Nil, Str> {
@@ -332,16 +391,25 @@ pub fn Checker.want(self, found: Ty, expected: Ty, what: Str) -> Result<Nil, Str
     if let Some(e) = self.unknowns.effect_error {
         return Err("{what}: {e}")
     }
-    Err("{what} should be {self.shown(expected)}, not {self.shown(found)}")
+    Err("{what} should be {self.shown(expected)}, not {self.shown(found)}{self.secret_hint(found, expected)}")
+}
+
+/// Whether `ty` is a resource, rather than something that may hold some.
+pub fn Checker.is_resource(self, ty: Ty) -> Bool {
+    let .Named { name, .. } = ty else { return false }
+    match self.known.types.get(name) { Some(info) => info.is_resource, None => false }
 }
 
 /// Whether values of `ty` are resources or hold one (an Option of one, a record
 /// with a field that does, a list of them): moved, never copied.
 pub fn Checker.is_affine(self, ty: Ty) -> Bool {
-    let search = HeldResources { checker: self, seen: Set() }
+    if let Some(known) = self.known.known_affine(ty) {
+        return known
+    }
+    let search = HeldResources { checker: self, seen: [] }
     let found = search.has(ty)
     if !found {
-        for name in search.seen.iter() {
+        for name in search.seen {
             self.known.hold_resources[name] = false
         }
     }
@@ -351,12 +419,12 @@ pub fn Checker.is_affine(self, ty: Ty) -> Bool {
 /// Looks for a resource in a type and what it holds: once in each type, as they can hold each other.
 class HeldResources {
     checker: Checker,
-    var seen: Set<Str>,
+    var seen: List<Str>,
 }
 
 fn HeldResources.has(self, ty: Ty) -> Bool {
     match self.checker.resolve(ty) {
-        .List(item) => self.has(item),
+        .List(item) | .Lent(item) => self.has(item),
         .Tuple(parts) => self.has_any(parts),
         .Param(i) => self.checker.resource_param == Some(i),
         .Named { name, args } => {
@@ -374,7 +442,7 @@ fn HeldResources.has(self, ty: Ty) -> Bool {
             if self.seen.contains(name) {
                 return false
             }
-            self.seen.insert(name)
+            self.seen.push(name)
             let found = info.body.types().iter().any(fn(held) { self.has(held.with_params(args)) })
             if found {
                 self.checker.known.hold_resources[name] = true
@@ -388,7 +456,6 @@ fn HeldResources.has(self, ty: Ty) -> Bool {
 fn HeldResources.has_any(self, types: List<Ty>) -> Bool { types.iter().any(fn(ty) { self.has(ty) }) }
 
 // Traits.
-
 pub fn Checker.is_trait(self, name: Str) -> Bool { auto_named(name) is Some(_) || self.known.traits.contains_key(name) }
 
 /// Note that `ty` must have the trait: checked once the input is.
@@ -511,10 +578,8 @@ pub fn Checker.own_node(self) -> Int {
 /// suspends, so does this code.
 pub fn Checker.calls(self, ty: Ty, what: Str) {
     // A call making an Iter runs nothing yet: the loop using it does.
-    if let .Fn { ret, eff, .. } = self.resolve(ty) {
-        if !(self.resolve(ret) is .Iter { .. }) {
-            self.reaches(eff, what)
-        }
+    if let .Fn { ret, eff, .. } = self.resolve(ty) and !(self.resolve(ret) is .Iter { .. }) {
+        self.reaches(eff, what)
     }
 }
 
@@ -573,7 +638,7 @@ pub fn Checker.check_awaits(self) -> Result<Nil, Str> {
         }
     }
     for (i, at) in self.awaits.iter().enumerate() {
-        if !used.contains(i) {
+        if !used.contains(i) && !self.starts.contains(at) {
             wrong.push((at, "nothing after this `await` can suspend: remove the `await`"))
         }
     }
@@ -621,118 +686,4 @@ pub fn Checker.solve_effects(self) -> Result<Nil, Str> {
         }
     }
     Ok(nil)
-}
-
-/// A checker inside a function that is one of its input's.
-fn in_function(effects: List<Str>) -> Checker {
-    let checker = Checker.new()
-    for name in effects {
-        let own_node = checker.unknowns.effects.fresh()
-        checker.unknowns.effects.define(name, Provisional { params: [], own_node })
-        checker.known.globals.insert(name, Global.new(mono(.Fn { params: [], ret: .Nil, eff: .Node(own_node) }), .Fn))
-        checker.user = .Global(name)
-        checker.functions = [FnContext { name, ret: .Nil, own_node, loops: 0, base: 0, yields: None, writes: false, uses_lent: None, returns: false, left: Moves.new() }]
-    }
-    checker
-}
-
-/// What is wrong with `result`, if anything.
-fn wrong<T>(result: Result<T, Str>) -> Str { match result { Ok(_) => "", Err(e) => e } }
-
-fn type_of(held: List<Ty>, is_class: Bool, is_resource: Bool) -> TypeInfo {
-    let fields = held.iter().enumerate().map(fn(f) { ("f{f.0}", f.1) }).to_list()
-    TypeInfo { generics: ["T"], bounds: [[]], body: .Record(fields), is_class, is_resource, vars: [], defaults: [], rules: [] }
-}
-
-fn named(name: Str, args: List<Ty>) -> Ty { .Named { name, args: list(args) } }
-
-test "what holds a resource is one" {
-    let checker = Checker.new()
-    checker.known.define_type("File", type_of([], is_class: true, is_resource: true))
-    checker.known.define_type("Class", type_of([], is_class: true, is_resource: false))
-    checker.known.define_type("Box", type_of([.Param(0), named("Box", [.Nil])], is_class: false, is_resource: false))
-    checker.known.define_type("Holder", type_of([named("File", [.Nil])], is_class: false, is_resource: false))
-    let file = named("File", [.Nil])
-    let affine = [file, .List(file), .Tuple([INT, file]), named("Box", [file]), named("Holder", [.Nil])]
-    assert(affine.iter().all(fn(ty) { checker.is_affine(ty) }), "they are, or hold, a File")
-    let plain = [INT, named("Class", [.Nil]), named("Box", [.Nil]), .Param(0), named("Other", [])]
-    assert(!plain.iter().any(fn(ty) { checker.is_affine(ty) }), "they hold none")
-    checker.resource_param = Some(0)
-    assert(checker.is_affine(.Param(0)), "it stands for one")
-    assert_eq(wrong(checker.impl_takes_no_resource(.List(file), "Show")), "impl Show for List cannot take a resource (List<File<Nil>>) (not yet)")
-}
-
-test "types have the traits that are asked of them" {
-    let checker = in_function(["f"])
-    let show = ImplInfo { arg_bounds: [["Show"]], title: "Show for List<T>" }
-    checker.known.impls.insert(("Show", "List"), show)
-    checker.known.impls.insert(("Show", "Int"), ImplInfo { arg_bounds: [], title: "Show for Int" })
-    checker.need(.List(INT), "Show")
-    checker.need(.List(INT), "Eq")
-    checker.check_needs(Input.new([], checker))?
-    let used = match checker.known.globals.get("f") { Some(f) => f.uses.iter().to_list(), None => [] }
-    assert_eq((used, checker.needs.len()), (["impl Show for List", "impl Show for Int"], 0))
-    let generics = Generics { names: ["T", "U"], bounds: [["Show"], []] }
-    let why = fn(ty: Ty) { wrong(checker.satisfies(ty, "Show", generics, Looked.new())) }
-    assert_eq((why(.Param(0)), why(.Param(1))), ("", "U does not implement Show: require it, like <U: Show>"))
-    assert_eq(why(.List(.Str)), "Str does not implement Show: impl Show for Str {{ ... }} adds it (impl Show for List<T> needs it, for List<Str>)")
-    assert_eq(why(.Tuple([INT, INT])), "a (Int, Int) cannot implement Show")
-    assert_eq(why(checker.unknowns.fresh()), "cannot tell which type should implement Show here: add a type")
-    assert_eq(wrong(checker.require(.Float, .Hash)), "Float does not implement Hash: Floats cannot be keys: NaN is not even equal to itself")
-    for user in [User.Now, .Stored, .Trait("Show"), .Global("gone")] {
-        checker.user = user
-        checker.need(INT, "Show")
-    }
-    checker.known.traits.insert("Show", TraitInfo { methods: [], uses: Set() })
-    checker.check_needs(Input.new([], checker))?
-    assert_eq(checker.pinned.len(), 1)
-}
-
-test "calls that can suspend need await" {
-    let checker = in_function(["f"])
-    let waits = Ty.Fn { params: [], ret: .Nil, eff: .Suspends }
-    checker.awaits = [Pos { line: 1, col: 1 }, Pos { line: 9, col: 1 }]
-    checker.under = [0]
-    checker.calls(waits, "wait")
-    checker.solve_effects()?
-    let f = match checker.known.globals.get("f") { Some(f) => f.scheme.ty, None => INT }
-    assert_eq(f, waits)
-    assert_eq((wrong(checker.check_awaits()), checker.at.line), ("nothing after this `await` can suspend: remove the `await`", 9))
-    checker.under = []
-    checker.at = Pos { line: 5, col: 2 }
-    checker.reaches(.Suspends, LOOP_ITER)
-    checker.at = Pos { line: 5, col: 1 }
-    checker.calls(waits, "wait")
-    checker.calls(.Fn { params: [], ret: .Iter { item: INT, eff: .Suspends }, eff: .Suspends }, "makes an Iter")
-    checker.reaches(NEVER, "never")
-    assert_eq(wrong(checker.check_awaits()), "wait can suspend, so its call needs `await` before it: other tasks may run while it waits")
-    checker.trait_methods = ["f"]
-    assert_eq(wrong(checker.solve_effects()).starts_with("f is a trait's method, and a trait's methods cannot suspend"), true)
-}
-
-test "a loop's Iter that suspends" {
-    let checker = in_function([])
-    checker.reaches(.Suspends, LOOP_ITER)
-    assert_eq((checker.own_node(), wrong(checker.check_awaits()).starts_with("this loop's Iter")), (checker.top_node, true))
-    checker.unknowns.effects.pin_never(checker.top_node, "it is a module's", checker.at)
-    assert(wrong(checker.solve_effects()).starts_with("it is a module's"), "it says why")
-}
-
-test "a todo uses what is around it" {
-    let checker = Checker.new()
-    checker.open_scope()
-    checker.define("x", .Nil, .Let)?
-    let first = checker.note_todo()
-    assert((first, checker.note_todo()) != (first, first), "each fits any type")
-    checker.close_scope(is_checked: true)
-    assert_eq((checker.todos.len(), checker.todo_types.len(), checker.strict.len()), (1, 2, 0))
-}
-
-test "types that do not fit" {
-    let checker = Checker.new()
-    let f = Ty.Fn { params: [], ret: .Nil, eff: NEVER }
-    assert_eq(wrong(checker.want(found: .Fn { params: [], ret: .Nil, eff: .Suspends }, expected: f, "the task")), "the task: a function that can suspend cannot go where one that cannot goes")
-    let ordered = fn(ty: Ty) { wrong(checker.require_order(ty, "what it is")) }
-    assert_eq((ordered(.Str), ordered(checker.unknowns.fresh())), ("", "cannot tell what it is: add a type"))
-    assert(ordered(.Nil).starts_with("Nil does not implement Ord"), "it has no order")
 }

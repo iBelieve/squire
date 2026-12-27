@@ -2,8 +2,8 @@
 //! a program.
 //!
 //! Every record that is data has the function: one whose fields are numbers,
-//! strings, characters, Bools, Options, lists, enums and other such records.
-//! It gives a `Result<Settings, Str>`, whose error says what is wrong with
+//! strings, characters, Bools, Options, lists, enums and other such records,
+//! or any of these with its line, `Located<Str>`. It gives a `Result<Settings, Str>`, whose error says what is wrong with
 //! the file, and on which line.
 //!
 //! Nothing is there for it at run time but Squire code. For each record a
@@ -70,15 +70,10 @@ mod tests {
             }}",
             quoted.join(", ")
         );
-        // Built without optimizing, the interpreter needs a big stack.
-        let read = move || {
-            let suite = Suite::of_program(&Source::from(source)).unwrap();
-            let ran = suite.interpret(0);
-            assert_eq!(ran.failure, None);
-            ran.printed
-        };
-        let thread = std::thread::Builder::new().stack_size(256 << 20);
-        thread.spawn(read).unwrap().join().unwrap()
+        let suite = Suite::of_program(&Source::from(source)).unwrap();
+        let ran = suite.interpret(0);
+        assert_eq!(ran.failure, None);
+        ran.printed
     }
 
     fn shown(value: &Value, ty: &str) -> String {
@@ -117,6 +112,10 @@ mod tests {
     #[test]
     fn programs_read_what_the_tools_do() {
         let files = [
+            "ratio: 100000000000000000000.0",
+            "ports: []",
+            "from: .Area { width: 2, at: [] }",
+            "ports: []\nports [3]",
             "",
             "// Only a comment.",
             "folder: \"/a {{b}} \\n\\\"\\u{e9}\\\\\" // c\nlevel: .High\n\nsize: {\n  width: 3, height: 4\n}\n",
@@ -216,6 +215,80 @@ mod tests {
         }
     }
 
+    /// What a test prints that runs `body` with the data files `texts` as
+    /// `text`, each in turn.
+    fn run_on(texts: &[&str], body: &str) -> Vec<String> {
+        let quoted: Vec<String> = texts
+            .iter()
+            .map(|text| format!("{text:?}").replace('{', "{{").replace('}', "}}"))
+            .collect();
+        let source = format!(
+            "{TYPES}\ntest \"run\" {{ for text in [{}] {{ {body} }} }}",
+            quoted.join(", ")
+        );
+        let run = move || {
+            let suite = Suite::of_program(&Source::from(source)).unwrap();
+            let ran = suite.interpret(0);
+            assert_eq!(ran.failure, None);
+            ran.printed
+        };
+        let thread = std::thread::Builder::new().stack_size(256 << 20);
+        thread.spawn(run).unwrap().join().unwrap()
+    }
+
+    /// What `to_sqd` writes, `from_sqd` reads as the same record.
+    #[test]
+    fn what_to_sqd_writes_reads_back() {
+        let files = [
+            "",
+            "folder: \"/a {{b}} \\n\\t\\r\\0\\\"\\u{e9}\\u{1}\\\\\"\nlevel: .High\nsize: { width: 3, height: 4 }",
+            "ratio: 1.5\nletter: '\\''\nbyte: 'a'",
+            "ratio: 3.0\nletter: '\\n'\nwhole: -9223372036854775808\nsmall: -128\nbig: 18446744073709551615",
+            "note: None\nskip \"*.tmp\"\nhost example\nskip \"*.o\" { deep: true }\nrule { pattern: \"x\" }",
+            "ports [1, -2]\nports []\nnote: \"hi\"",
+            "from: .Kernel, area: .Device(\"x\")",
+            "from: .Area {\n width: 2\n at 1\n at 2\n}\narea: .Size({ width: 1 })",
+            "from: .Maybe(None)\narea: .Maybe(3)",
+            "tree a { tree b { tree c, tree d }, tree e }",
+            "ports: []\nfrom: .Area { width: 2, at: [] }",
+            "ratio: 100000000000000000000.0",
+            "ratio: 0.0000001",
+            "ratio: -0.00000012345",
+            "ratio: 1234567.5",
+        ];
+        let body = "let Ok(read) = Settings.from_sqd(text) else { print(Settings.from_sqd(text)); continue }; let written = to_sqd(read); print(Settings.from_sqd(written) == Ok(read)); print(written.replace(from: \"\\n\", to: \" / \"))";
+        let printed = run_on(&files, body);
+        assert_eq!(printed.len(), 2 * files.len(), "{printed:#?}");
+        for (file, both) in files.iter().zip(printed.chunks(2)) {
+            assert_eq!(both[0], "true", "{file}: {}", both[1]);
+        }
+        assert!(
+            printed[3].starts_with("folder: \"/a {{b}} \\n\\t\\r\\0\\\"é\\u{1}\\\\\" / level: .High / "),
+            "{}",
+            printed[3]
+        );
+        assert!(printed[7].contains(" / ratio: 3.0 / "), "{}", printed[7]);
+        assert!(printed[21].contains(" / ports: [] / "), "{}", printed[21]);
+        assert!(
+            printed[21].contains("from: .Area { width: 2, at: [] }"),
+            "{}",
+            printed[21]
+        );
+        assert!(
+            printed[23].contains("ratio: 100000000000000000000.0"),
+            "{}",
+            printed[23]
+        );
+        assert!(printed[25].contains("ratio: 0.0000001 /"), "{}", printed[25]);
+        assert!(printed[27].contains("ratio: -0.00000012345 /"), "{}", printed[27]);
+        assert!(
+            printed[9].contains(" / note: None / ")
+                && printed[9].contains(" / skip { deep: true, name: \"*.o\" }"),
+            "{}",
+            printed[9]
+        );
+    }
+
     #[test]
     fn a_field_can_be_called_schema() {
         for file in ["schema \"x:y\"", "schema r\"x:y\"", "schema r#\"x:y\"#"] {
@@ -249,6 +322,7 @@ mod tests {
                 "U has a where, which",
             ),
             ("record T { a: Int } where a > 0", "T has a where, which"),
+            ("record T { a: Located<fn() -> Int> }", "a function is not data"),
             (
                 "record U<A> { a: A }\nrecord T { a: U<Int> }",
                 "U has type parameters",
@@ -269,7 +343,7 @@ mod tests {
         assert_eq!(suite.interpret(0).failure, None, "{code}");
         // What is added is not the program's to test.
         let scored = suite.risks();
-        assert!(scored.iter().all(|risk| risk.pos.line < super::LINE), "{code}");
+        assert!(scored.iter().all(|risk| risk.at.line < super::LINE), "{code}");
     }
 
     #[test]
@@ -286,6 +360,44 @@ mod tests {
                 assert(Empty.from_sqd(\"\") is Ok(_), \"it is empty\")
             }",
         );
+    }
+
+    #[test]
+    fn a_value_can_come_with_its_line() {
+        let types = "record Host { name: Str, port: Option<Located<Int>> = None }
+            record T {
+                host: List<Located<Host>>
+                tag: List<Located<Str>>
+                sizes: Located<List<Int>>
+                level: Located<Int> = Located { line: 0, value: 4 }
+            }";
+        let file = "tag a\nhost b {\n  port: 3\n}\n\ntag \"c\"\nhost d\nsizes: [\n1]";
+        let quoted = format!("{file:?}").replace('{', "{{").replace('}', "}}");
+        passes(&format!(
+            "{types}
+            test \"t\" {{
+                let read = T.from_sqd({quoted})?
+                assert_eq(read.host, [
+                    Located {{ line: 2, value: Host {{ name: \"b\", port: Some(Located {{ line: 3, value: 3 }}) }} }},
+                    Located {{ line: 7, value: Host {{ name: \"d\" }} }},
+                ])
+                assert_eq(read.tag, [Located {{ line: 1, value: \"a\" }}, Located {{ line: 6, value: \"c\" }}])
+                assert_eq(read.sizes, Located {{ line: 8, value: [1] }})
+                assert_eq(read.level, Located {{ line: 0, value: 4 }})
+                assert_eq(T.from_sqd(\"tag 1\").map(fn(_) {{ 0 }}), Err(\"line 1: this T needs the field host\"))
+            }}"
+        ));
+        // The tools read the same, without a record for the line.
+        let block = crate::parser::parse(types).unwrap();
+        let schema = Schema::new("", "T", &block).unwrap();
+        let read = crate::data::read(file, &schema).unwrap();
+        assert_eq!(
+            shown(&read.node, "T"),
+            "T { host: [Host { name: \"b\", port: Some(3) }, Host { name: \"d\", port: None }], \
+             tag: [\"a\", \"c\"], sizes: [1], level: 4 }"
+        );
+        let errors = crate::data::read("host a { port: \"x\" }\nsizes: []", &schema).unwrap_err();
+        assert_eq!(errors[0].message, "port should be an Int, like 12, not a string");
     }
 
     #[test]

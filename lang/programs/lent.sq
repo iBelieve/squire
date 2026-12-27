@@ -1,0 +1,558 @@
+// A function lends part of what it is lent: `-> lent T`.
+resource File { name: Str, var size: Int }
+fn File.drop(self) { print("closing {self.name}") }
+fn File.read(self) -> Str { self.name }
+fn open(name: Str) -> File { File { name: name, size: name.byte_len() } }
+resource Desk { var files: List<File>, var top: Option<File>, var asked: Int }
+fn Desk.drop(self) { print("desk done") }
+fn Desk.file(self, i: Int) -> lent Option<File> {
+    self.asked += 1
+    if i < 0 || i >= self.files.len() { return None }
+    Some(self.files[i])
+}
+fn Desk.get(self, i: Int) -> lent Result<File, Str> {
+    match self.file(i) { Some(file) => Ok(file), None => Err("no file {i}") }
+}
+fn Desk.at(self, i: Int) -> lent File { self.files[i] }
+fn Desk.all(self) -> lent List<File> { self.files }
+fn Desk.with_number(self, i: Int) -> lent (Int, File) { (i, self.at(i)) }
+let desk = Desk { files: [open("a"), open("bb")], top: None, asked: 0 }
+// For a statement.
+print(desk.at(0).read() + " and " + desk.at(1).name)
+print("{desk.with_number(1).1.name} is {desk.with_number(1).0}")
+// In a match, an if let and a loop.
+match desk.file(1) { Some(file) => print(file.read()), None => print("none") }
+match desk.file(2) { Some(file) => print(file.read()), None => print("none") }
+if let Some(file) = desk.file(0) { print(file.read()) }
+for file in desk.all() { print("all: {file.name}") }
+var i = 0
+while let Ok(file) = desk.get(i) {
+    print("while: {file.name}")
+    i += 1
+}
+// For a block, with `?`.
+fn sizes(desk: Desk, i: Int) -> Result<Int, Str> {
+    let file = desk.get(i)?
+    desk.asked += 1
+    let Some(first) = Some(file.size) else { return Err("no size") }
+    file.size += 1
+    Ok(first + file.size)
+}
+print(sizes(desk, 0))
+print(sizes(desk, 5))
+fn largest(desk: Desk) -> lent Option<File> {
+    let Some(first) = desk.file(0) else { return None }
+    Some(first)
+}
+print(largest(desk) is Some(_))
+print(desk.asked)
+---
+// The owner may be done with it while it is lent: it ends after the loan.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn File.read(self) -> Str { self.name }
+resource Desk { var top: Option<File>, var files: List<File> }
+let desk = Desk { top: Some(File { name: "a" }), files: [File { name: "b" }] }
+fn top() -> lent Option<File> { desk.top }
+fn files() -> lent List<File> { desk.files }
+fn Desk.clear(self) {
+    self.top = None
+    self.files = [File { name: "new" }]
+    print("cleared")
+}
+fn Desk.put(self, name: Str) { self.top = Some(File { name: name }) }
+fn clear() { desk.clear() }
+fn in_let() {
+    let Some(file) = top() else { return }
+    clear()
+    print("still {file.name}")
+}
+in_let()
+print("after in_let")
+desk.put("c")
+match top() {
+    Some(file) => {
+        clear()
+        print("still {file.name}")
+    }
+    None => {}
+}
+print("after the match")
+for file in files() {
+    clear()
+    print("still {file.name}")
+}
+print("after the loop")
+desk.put("d")
+fn name_after(file: File) -> Str {
+    clear()
+    "still {file.name}"
+}
+fn first(f: List<File>) -> lent File { f[0] }
+print(name_after(first(files())))
+print("after the statement")
+fn early(stop: Bool) -> Result<Str, Str> {
+    let file = first(files())
+    clear()
+    if stop { return Err("stopped at {file.name}") }
+    let _ = if stop { Ok(1) } else { Err("? at {file.name}") }?
+    Ok("not here")
+}
+print(early(true))
+print(early(false))
+---
+// Generic functions work on what is lent as on what they own.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+record Pair { a: File, b: Int }
+resource Desk { var top: Option<File>, var files: List<File>, pair: Pair }
+fn file(name: Str) -> File { File { name: name } }
+let desk = Desk { top: Some(file("a")), files: [file("b"), file("c")], pair: Pair { a: file("d"), b: 4 } }
+let spare = Desk { top: None, files: [], pair: Pair { a: file("e"), b: 5 } }
+fn Desk.first(self) -> lent Option<File> { if self.files.len() > 0 { Some(self.files[0]) } else { None } }
+fn Desk.found(self) -> lent Result<File, Str> { self.first().ok_or("empty") }
+fn Desk.pair(self) -> lent Pair { self.pair }
+fn Desk.both(self) -> lent (File, File) { (self.files[0], self.files[1]) }
+fn first_or<T>(own a: Option<T>, own b: T) -> T { match a { Some(x) => x, None => b } }
+fn keep<T>(own x: T) -> T {
+    var held = Some(x)
+    let got = take(held)
+    match got { Some(it) => it, None => { assert(false, "gone"); todo() } }
+}
+fn swallow<T>(own _x: T) -> Nil {}
+fn twice<T>(own a: T, own b: T) -> (T, T) { (b, a) }
+match desk.found() { Ok(f) => print(f.name), Err(e) => print(e) }
+print(desk.pair().a.name, desk.pair().b)
+fn show() {
+    if true {
+        let (one, two) = desk.both()
+        print(one.name, two.name)
+    }
+    let Pair { a, b } = desk.pair()
+    print(a.name, b)
+}
+show()
+print(first_or(desk.first(), spare.pair.a).name)
+print(first_or(spare.first(), desk.pair.a).name)
+print(keep(desk.first()).expect("one").name)
+swallow(desk.first())
+swallow(desk.pair())
+fn turned() -> Str {
+    let (one, two) = twice(a: desk.files[1], b: spare.pair.a)
+    "{one.name} {two.name}"
+}
+print(turned())
+// All that was lent is back: they drop at once.
+fn Desk.clear(self) {
+    self.top = None
+    self.files = []
+}
+desk.clear()
+print("done")
+---
+// What a call is passed as a function, a trait's method, and tasks.
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+trait Holder { fn held(self) -> lent File }
+resource Box { var file: File }
+impl Holder for Box { fn held(self) -> lent File { self.file } }
+fn name<T: Holder>(x: T) -> Str { x.held().name }
+fn with(b: Box, pick: fn(Box) -> lent File) -> Str { (await pick(b)).name }
+fn Box.held_later(self) -> lent File {
+    await yield_now()
+    self.file
+}
+let box = Box { file: File { name: "a" } }
+fn Box.change(self) { self.file = File { name: "new" } }
+print(name(box))
+print(with(box, Box.held))
+print(with(box, fn(b) { b.file }))
+fn read() -> Str {
+    let file = await box.held_later()
+    await yield_now()
+    await yield_now()
+    "read {file.name}"
+}
+fn change() -> Str {
+    await yield_now()
+    box.change()
+    "changed"
+}
+print(await at_once([read, change]))
+print("end")
+---
+// A failure while something is lent, and one as it ends.
+resource File { name: Str }
+fn File.drop(self) {
+    print("closing {self.name}")
+    assert(self.name != "bad", "cannot close {self.name}")
+}
+resource Desk { var file: File, var other: File }
+let desk = Desk { file: File { name: "bad" }, other: File { name: "good" } }
+fn Desk.put(self) { self.file = File { name: "new" } }
+fn put() { desk.put() }
+fn at() -> lent File { desk.file }
+fn other() -> lent File { desk.other }
+fn use_them() {
+    let a = at()
+    let b = other()
+    put()
+    print(a.name, b.name)
+}
+use_them()
+print("not here")
+---
+// Leaving early ends what is lent, however code leaves.
+resource File { name: Str, size: Int }
+fn File.drop(self) { print("closing {self.name}") }
+resource Desk { var files: List<File> }
+let desk = Desk { files: [] }
+fn Desk.fill(self) { self.files = ["a", "bb", "ccc"].iter().map(fn(n) { File { name: n, size: n.byte_len() } }).to_list() }
+fn Desk.get(self, size: Int) -> lent Result<File, Str> {
+    for file in self.files {
+        if file.size == size { return Ok(file) }
+    }
+    Err("none of size {size}")
+}
+fn Desk.all(self) -> lent List<File> { self.files }
+fn number(text: Str) -> Result<Int, Str> { text.parse_int() }
+fn File.longer(self, by: Int) -> Int { self.size + by }
+/// Fills it again: what was there drops at once, if nothing uses it.
+fn check(what: Str) {
+    print(what)
+    desk.fill()
+    print("filled")
+}
+fn in_argument(text: Str) -> Result<Int, Str> { Ok(desk.get(2)?.longer(number(text)?)) }
+fn in_index(text: Str) -> Result<Int, Str> { Ok(desk.all()[number(text)?].size) }
+fn in_arm(stop: Bool) -> Int {
+    match desk.get(1) {
+        Ok(file) => {
+            if stop { return file.size }
+            10
+        }
+        Err(_) => 0
+    }
+}
+fn in_block(text: Str) -> Result<Int, Str> {
+    let file = desk.get(3)?
+    let n = number(text)?
+    Ok(file.size + n)
+}
+fn in_loops() -> Int {
+    var total = 0
+    var size = 0
+    while let Ok(file) = desk.get(size + 1) {
+        size += 1
+        if size == 1 { continue }
+        total += file.size
+        if size == 2 { break }
+    }
+    for wanted in 1..5 {
+        let Ok(file) = desk.get(wanted) else { return total }
+        if file.size == 2 { continue }
+        for other in desk.files {
+            if other.size == file.size { break }
+            total += 10
+        }
+    }
+    total
+}
+fn in_a_loop_over_it() -> Int {
+    for file in desk.all() {
+        if file.size == 2 { return file.size }
+    }
+    0
+}
+desk.fill()
+print(in_argument("1"), in_argument("x"))
+check("in an argument")
+print(in_index("1"), in_index("x"))
+check("in an index")
+print(in_arm(true), in_arm(false))
+check("in an arm")
+print(in_block("1"), in_block("x"))
+check("in a block")
+print(in_loops())
+check("in loops")
+print(in_a_loop_over_it())
+check("in a loop over it")
+---
+// The prelude's methods lend what they find in a list, and what Iters lend.
+resource File { name: Str, var size: Int }
+fn File.drop(self) { print("closing {self.name}") }
+fn File.read(self) -> Str { "read {self.name}" }
+fn file(name: Str) -> File { File { name: name, size: name.byte_len() } }
+resource Desk { var files: List<File>, spare: File }
+fn Desk.clear(self) { self.files = [] }
+fn Desk.named(self, name: Str) -> lent Option<File> { self.files.iter().find(fn(f) { f.name == name }) }
+fn Desk.sized(self, size: Int) -> lent Result<File, Str> {
+    for f in self.files.iter().filter(fn(f) { f.size > 1 }) {
+        if f.size == size { return Ok(f) }
+    }
+    Err("none")
+}
+fn Desk.all(self) -> lent List<File> { self.files }
+let desk = Desk { files: [file("a"), file("bb"), file("ccc")], spare: file("spare") }
+fn clear() { desk.clear() }
+fn best<T>(it: Iter<T>, test: fn(T) -> Bool) -> Option<T> {
+    for await x in it.filter(test).skip(1) { return Some(x) }
+    None
+}
+fn place_of<T>(it: Iter<T>, test: fn(T) -> Bool) -> Option<(Int, T)> { await it.enumerate().find(fn(p) { await test(p.1) }) }
+fn use_them() {
+    if let Some(f) = desk.files.first() { print(f.read()) }
+    print(desk.files.last().expect("three").read())
+    print(desk.files.get(7) is None)
+    print(desk.files.get(7).unwrap_or(desk.spare).read())
+    match desk.files.iter().find(fn(f) { f.size == 2 }) { Some(f) => print(f.read()), None => print("none") }
+    match desk.files.rev().find(fn(f) { f.size == 5 }) { Some(f) => print(f.read()), None => print("none") }
+    print(desk.named("bb").map(fn(f) { f.size }))
+    print(desk.sized(3).map(File.read), desk.sized(1).map(File.read))
+    print(desk.all().iter().find(fn(f) { f.size > 1 }).map(File.read))
+    print(best(desk.files.iter(), fn(f) { f.size > 1 }).map(File.read))
+    print(place_of(desk.files.iter(), fn(f) { f.size > 1 }).map(fn(p) { p.0 }))
+}
+fn keeps() {
+    let Some(f) = desk.files.iter().find(fn(f) { f.size == 2 }) else { return }
+    clear()
+    print("still {f.read()}")
+}
+use_them()
+keeps()
+print("cleared")
+// Of an Iter that makes its items, they are given for good.
+print(["x", "y", "z"].iter().map(file).find(fn(f) { f.name == "y" }).map(File.read))
+print(best(["x", "yy", "zz"].iter().map(file), fn(f) { f.size == 2 }).map(File.read))
+print("end")
+---
+resource File { name: Str, var size: Int }
+fn File.drop(self) { print("closing {self.name}") }
+fn file(name: Str) -> File { File { name: name, size: name.byte_len() } }
+resource Desk { var files: List<File> }
+fn Desk.set(self, names: List<Str>) { self.files = names.iter().map(file).to_list(); print("set") }
+fn Desk.pop(self) { let _ = self.files.pop() }
+let desk = Desk { files: [file("a"), file("bb"), file("ccc")] }
+fn set() { desk.set(["x", "yy"]) }
+fn finder() -> Str {
+    let found = await desk.files.iter().find(fn(f) { await yield_now(); f.size == 2 })
+    print("found")
+    await yield_now()
+    match found { Some(f) => f.name, None => "none" }
+}
+fn setter() -> Str { await yield_now(); set(); "ok" }
+print(await at_once([finder, setter]))
+set()
+print("reset")
+fn back() -> Str {
+    for f in desk.files.rev() { print("back {f.name}"); await yield_now() }
+    "done"
+}
+fn popper() -> Str { desk.pop(); "popped" }
+print(await at_once([back, popper]))
+set()
+desk.pop()
+print("end")
+---
+resource File { name: Str, size: Int }
+fn File.drop(self) { print("closing {self.name}") }
+fn file(name: Str) -> File { File { name: name, size: name.byte_len() } }
+resource Desk { var files: List<File>, var one: File }
+fn Desk.all(self) -> lent List<File> { self.files }
+fn Desk.first(self) -> lent File { self.one }
+fn Desk.fill(self) { self.files = [file("a"), file("bb"), file("ccc")]; self.one = file("one"); print("filled") }
+let desk = Desk { files: [], one: file("z") }
+fn fill() { desk.fill() }
+fn number(text: Str) -> Result<Int, Str> { text.parse_int() }
+fn leave(n: Int, text: Str) -> Result<Int, Str> {
+    for f in desk.all().iter().filter(fn(f) { f.size >= n }) {
+        if f.size == 2 { return Ok(20) }
+        let k = number(text)?
+        if k == 1 { continue }
+        if k == 2 { break }
+    }
+    let got = desk.all().iter().skip(1).find(fn(f) { f.size > n + 1 }).ok_or("no such")?
+    Ok(got.size + number(text)?)
+}
+fill()
+print(leave(1, "1")); fill()
+print(leave(2, "x")); fill()
+print(leave(3, "x")); fill()
+print(leave(3, "2")); fill()
+print(leave(0, "2")); fill()
+print(leave(1, "x")); fill()
+fn count_of(f: File, it: Iter<Int>) -> Int { f.size + await it.sum() }
+print(count_of(desk.first(), [1, 2].iter())); fill()
+fn words(f: File) -> Iter<Str> { yield f.name; yield "size {f.size}" }
+for w in words(desk.first()) { print(w); break }; fill()
+for w in words(desk.first()) { print(w) }; fill()
+print(words(desk.first()).to_list()); fill()
+print("end")
+---
+resource Node { n: Int, kids: List<Node> }
+fn Node.drop(self) { print("drop {self.n}") }
+fn Node.find(self, n: Int) -> lent Option<Node> {
+    if self.n == n { return Some(self) }
+    for kid in self.kids {
+        if let Some(it) = kid.find(n) { return Some(it) }
+    }
+    None
+}
+fn Node.path(self, n: Int) -> lent Result<Node, Str> {
+    let it = self.find(n).ok_or("no {n}")?
+    if it.kids.len() == 0 { return Err("{n} is a leaf") }
+    Ok(it.kids.last().expect("some"))
+}
+fn node(n: Int, own kids: List<Node>) -> Node { Node { n: n, kids: kids } }
+fn go() {
+    let tree = node(1, [node(2, [node(3, [])]), node(4, [node(5, []), node(6, [])])])
+    print(tree.find(5) is Some(_), tree.find(9) is Some(_))
+    match tree.path(4) { Ok(k) => print(k.n), Err(e) => print(e) }
+    match tree.path(6) { Ok(k) => print(k.n), Err(e) => print(e) }
+    match tree.path(7) { Ok(k) => print(k.n), Err(e) => print(e) }
+    let deepest = tree.kids.iter().find(fn(k) { k.kids.len() > 1 }).map(fn(k) { k.kids.len() })
+    print(deepest)
+}
+go()
+print("end")
+---
+resource Job { name: Str, var left: Int }
+fn Job.drop(self) { print("job {self.name} over") }
+fn Job.step(self) { self.left -= 1 }
+resource Pool { var jobs: List<Job>, spare: Option<Job>, var steps: Int }
+fn Pool.next(self) -> lent Option<Job> { self.steps += 1; self.jobs.iter().find(fn(j) { j.left > 0 }) }
+fn Pool.any(self) -> lent Job { self.next().unwrap_or(self.jobs[0]) }
+fn job(name: Str, n: Int) -> Job { Job { name: name, left: n } }
+fn run() {
+    let pool = Pool { jobs: [job("a", 1), job("b", 2)], spare: Some(job("c", 0)), steps: 0 }
+    while let Some(j) = pool.next() { j.step(); print(j.name, j.left) }
+    print(pool.any().name, pool.steps)
+    let pick = fn(p: Pool) -> Str { p.any().name }
+    print(pick(pool))
+    pool.jobs = []
+    print("emptied")
+    print(pool.spare.map(fn(j) { j.name }), pool.next() is None)
+}
+run()
+---
+resource H { n: Int }
+fn H.drop(self) { print("h{self.n}") }
+enum Slot { Full(H), Two { a: H, b: H }, Empty }
+resource Table { var slots: List<Slot>, var names: Map<Str, Int> }
+fn Table.slot(self, i: Int) -> lent Slot { self.slots[i] }
+fn Table.name(self, s: Str) -> lent Option<Slot> { match self.names.get(s) { Some(i) => Some(self.slots[i]), None => None } }
+fn Slot.first(self) -> lent Option<H> { match self { .Full(h) => Some(h), .Two { a, .. } => Some(a), .Empty => None } }
+fn Table.wipe(self, i: Int) { self.slots[i] = .Empty }
+let t = Table { slots: [.Full(H { n: 1 }), .Empty, .Two { a: H { n: 2 }, b: H { n: 3 } }], names: Map.from([("a", 0), ("c", 2)].iter()) }
+fn wipe(i: Int) { t.wipe(i) }
+fn show(i: Int) {
+    match t.slot(i) {
+        .Full(h) => { wipe(i); print("full {h.n}") }
+        .Two { a, b } => { wipe(i); print("two {a.n} {b.n}") }
+        .Empty => print("empty")
+    }
+}
+print(t.slot(2).first().map(fn(h) { h.n }), t.name("a") is Some(.Full(_)), t.name("b") is None)
+for i in 0..3 { show(i) }
+print("wiped")
+for i in 0..3 { show(i) }
+---
+resource H { n: Int }
+fn H.drop(self) { print("h{self.n}"); assert(self.n != 2, "bad {self.n}") }
+resource S { var hs: List<H> }
+let s = S { hs: [H { n: 1 }, H { n: 2 }, H { n: 3 }] }
+fn S.clear(self) { self.hs = [] }
+fn clear() { s.clear() }
+fn f() { for h in s.hs.iter().filter(fn(h) { h.n > 1 }) { clear(); print("in {h.n}") } }
+f()
+print("never")
+---
+// A branch without a resource goes with one that lends some.
+resource H { n: Int }
+fn H.drop(self) { print("h{self.n}") }
+resource S { var hs: List<H> }
+fn S.find(self, i: Int) -> lent Option<H> { if i < self.hs.len() { Some(self.hs[i]) } else { None } }
+fn S.all(self) -> lent List<H> { self.hs }
+fn S.big(self, n: Int) -> lent List<H> { if self.hs.len() > n { self.hs } else { [] } }
+let s = S { hs: [H { n: 1 }, H { n: 2 }] }
+fn S.some(self, c: Int) -> lent Option<List<H>> { if c == 0 { Some(self.hs) } else if c == 1 { Some([]) } else { Some(none()) } }
+fn none<T>() -> List<T> { [] }
+fn S.clear(self) { self.hs = [] }
+fn clear() { s.clear() }
+fn empty<T>() -> Option<T> { None }
+fn pick(c: Int) -> Int {
+    let h = if c == 0 { s.find(0) } else if c == 1 { None } else { match c { 2 => { print("two"); empty() }, 3 => None, _ => { return 9 } } }
+    if c == 0 { clear(); print("cleared") }
+    match h { Some(one) => one.n, None => 0 }
+}
+fn count(c: Bool) -> Int {
+    let all = if c { s.all() } else { [] }
+    all.len()
+}
+print(count(true), count(false), s.big(1).len(), s.big(5).len())
+for c in 0..3 { print(s.some(c).map(fn(all) { all.len() })) }
+for c in 0..5 { print(pick(c)) }
+print(count(true))
+---
+// A generic function that finds an item of an Iter owns it, or has a loan of it, as that Iter does.
+resource H { name: Str }
+fn H.drop(self) { print("drop {self.name}") }
+fn h(name: Str) -> H { H { name: name } }
+resource S { var hs: List<H> }
+fn S.clear(self) { self.hs = [] }
+fn nest<T>(it: Iter<T>, f: fn(T) -> Bool) -> Option<T> { match await it.find(f) { Some(q) => Some(q), None => None } }
+fn has<T>(it: Iter<T>, f: fn(T) -> Bool) -> Bool {
+    let r = await it.find(f)
+    r is Some(_)
+}
+fn named<T>(it: Iter<T>, f: fn(T) -> Bool) -> Option<T> {
+    let r = await it.find(f)
+    match r { Some(q) => Some(q), None => None }
+}
+let s = S { hs: ["a", "b"].iter().map(h).to_list() }
+print(nest(["q", "r"].iter().map(h), fn(x) { x.name == "r" }).map(fn(x) { x.name }))
+print(named(["t", "u"].iter().map(h), fn(x) { x.name == "u" }).map(fn(x) { x.name }))
+print(has(["v", "w"].iter().map(h), fn(x) { x.name == "w" }))
+print(nest(s.hs.iter(), fn(x) { x.name == "b" }).map(fn(x) { x.name }))
+print(named(s.hs.iter(), fn(x) { x.name == "b" }).map(fn(x) { x.name }))
+print(s.hs[1].name)
+s.clear()
+// A loop in another, each of which takes its items apart.
+resource Tree { var all: List<(Int, List<(Int, H)>)> }
+fn Tree.find(self, n: Int) -> lent Option<H> {
+    for (k, xs) in self.all {
+        for (i, one) in xs {
+            if i + k == n { return Some(one) }
+        }
+    }
+    None
+}
+let tree = Tree { all: [(1, [(1, h("c")), (2, h("d"))]), (5, [(1, h("e"))])] }
+print(tree.find(3).map(fn(x) { x.name }), tree.find(6).map(fn(x) { x.name }), tree.find(9) is None)
+---
+// Conditions that name what is lent.
+resource H { n: Int }
+fn H.drop(self) { print("h{self.n}") }
+resource S { var hs: List<H>, spare: H }
+fn S.find(self, n: Int) -> lent Option<H> { self.hs.iter().find(fn(h) { h.n == n }) }
+fn S.big(self, n: Int) -> lent H { if n > 0 and let Some(h) = self.find(n) and h.n > 1 { h } else { self.spare } }
+let s = S { hs: [H { n: 1 }, H { n: 2 }], spare: H { n: 9 } }
+fn S.clear(self) { self.hs = [] }
+fn clear() { s.clear() }
+fn size(n: Int) -> Int {
+    let some = if n > 0 and let twice = n * 2 and twice > 3 { s.find(n) } else { None }
+    match some { Some(h) => h.n, None => 0 }
+}
+fn look(n: Int, stop: Bool) -> Int {
+    if let h = s.big(n) and h.n < 5 {
+        clear()
+        print("cleared, with {h.n}")
+        if stop { return h.n }
+    } else {
+        print("the spare")
+    }
+    0
+}
+for n in 0..4 { print(size(n)) }
+for n in 0..3 { print(look(n, true)) }
+print(look(2, true))

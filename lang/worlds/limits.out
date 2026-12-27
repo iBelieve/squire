@@ -1,0 +1,236 @@
+in-time:
+    quick waited 3
+    quick is over
+    Some(3)
+    slow is over
+    None
+    tied waited 5
+    tied is over
+    Some(5)
+    hurried is over
+    None
+    Some("at once")
+    Some(["a", "b"])
+    None
+    2 calls cancelled
+cleanup:
+    quick cleans up
+    quick is half done
+    quick is clean
+    None
+    slow cleans up
+    slow is half done
+    None
+    hurried cleans up
+    None
+    both cleans up
+    both is half done
+    both is clean
+    inner is clean too
+    None
+    work waited 2
+    work is over
+    done is clean too
+    Some(2)
+    1 calls cancelled
+cleanup-in-cleanup:
+    inner cleans up
+    None
+    inner cleans up
+    inner is half done
+    None
+    inner cleans up
+    inner is half done
+    inner is clean
+    Some(None)
+    2 calls cancelled
+after-the-others:
+    quick cleans up
+    quick is half done
+    quick is clean
+    late is clean too
+    false
+    1 calls cancelled
+in-place:
+    all of it
+    6
+    only 3
+    3
+    drop inner 1
+    drop outer 1
+    Ok(1)
+    drop inner 2
+    drop outer 2
+    Err("no luck")
+    drop inner 3
+    drop outer 3
+    Err("outer 3 took too long")
+    drop inner 4
+    drop outer 4
+    Ok(7)
+    4 is too long
+    5 is too long
+    2 rounds
+    had part 1
+    drop part 1
+    drop part 9
+    no part
+    ["waited 1", "gave up on 9", "waited 2"]
+    7 calls cancelled
+limits-in-limits:
+    the inner is over
+    the outer is late
+    the inner is over
+    the inner is late
+    its else waited 5
+    its else is over
+    on time
+    the inner is over
+    the inner is late
+    its else is over
+    the outer is late
+    the inner is over
+    the inner is late
+    its else is over
+    the outer is late
+    b waited 1
+    b is over
+    a is over
+    no a
+    beside it waited 6
+    beside it is over
+    the desk is over
+    still has the desk
+    the defer is over
+    the defer goes on
+    and ends
+    slow cleans up
+    slow is half done
+    slow is clean
+    cleaned up
+    out of the line
+    one is finished
+    finished some of it
+    left the line
+    4 calls cancelled
+rounds:
+    has part 1
+    drop part 1
+    None
+locks:
+    cleans the desk
+    cleaned
+    None
+    None
+    the desk is free
+    1 calls cancelled
+nested:
+    inner is over
+    None
+    inner is over
+    Some(None)
+    work is over
+    in the defer is over
+    its defer: None
+    None
+    work is over
+    in the defer is over
+    None
+    3 calls cancelled
+finished:
+    important waited 30
+    important is over
+    goes on until it waits
+    the rest is over
+    None
+    ada has the desk
+    ada leaves the desk
+    ada went home
+    None
+    bob went home
+    None
+    the desk is free
+    saving waited 9
+    saving is over
+    None
+first:
+    b waited 3
+    b is over
+    a is over
+    c cleans up
+    c is half done
+    c is clean
+    3
+    a waited 3
+    a is over
+    b is over
+    c is over
+    3
+    1 calls cancelled
+left:
+    number 7
+    the work is over
+    None
+    ticket 7 is out of use
+    number 0
+    number 8
+    nobody has it
+    ticket 8 is out of use
+    left ends
+stop-and-wait:
+    job cleans up
+    job is half done
+    stopped
+fails:
+    work is over
+    fails: error: index 0 is out of range (the length is 0)
+    trap
+calls:
+    stopping
+    a cleans up
+    b cleans up
+    b waited 3
+    b is over
+    a is half done
+    a is over
+    c cleans up
+    c is half done
+    c is clean
+    3
+    a is clean
+    a waited 3
+    a is over
+    b is over
+    c is over
+    3
+    quick waited 3
+    quick is over
+    Some(3)
+    slow is over
+    None
+    tied waited 5
+    tied is over
+    Some(5)
+    hurried is over
+    None
+    Some("at once")
+    Some(["a", "b"])
+    None
+    stopping
+    c cleans up
+    c is half done
+    c is clean
+    quick waited 3
+    quick is over
+    Some(3)
+    slow is over
+    None
+    tied waited 5
+    tied is over
+    Some(5)
+    hurried is over
+    None
+    Some("at once")
+    Some(["a", "b"])
+    None
+    7 calls cancelled

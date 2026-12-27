@@ -1,4 +1,4 @@
-//! The syntax tree the parser builds and the interpreter walks.
+//! The syntax tree the parser builds, for the parts of the compiler in Rust.
 
 pub use crate::lexer::Pos;
 use crate::types::{Ty, Width};
@@ -23,36 +23,15 @@ pub struct At<T> {
 /// What the checker found out about an expression.
 #[derive(Debug, Default)]
 pub struct Note {
+    /// Its place among all those the checker wrote, by which the code generator
+    /// knows it (`lang/parser/compiling.sq`).
+    pub number: u32,
     /// Its type. Inside a generic function it can hold [`Ty::Param`]s.
     pub ty: Option<Ty>,
     /// For a call of a function or a method by name: its type at this call.
     pub callee: Option<Ty>,
     /// For the value of `x op= value`: the type of `x`, as a shift's may differ.
     pub target: Option<Ty>,
-    /// For a `while true` with no `break`, that nothing after it runs.
-    pub endless: bool,
-    /// Whether it is a second name for the list it gives.
-    pub share: Share,
-    /// Whether an item of that list changes where it is: `xs` in `xs[0].push(1)`.
-    pub changes: bool,
-    /// Whether it is the list of a `let` name that never goes on to
-    /// anything that keeps it (other than a call the name is lent to).
-    pub only_read: bool,
-}
-
-/// How much of a second name for a list an expression is. Two names
-/// share the items until code changes one of them: that one gets items of
-/// its own first.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Share {
-    /// None: whatever held the list is done with it.
-    #[default]
-    No,
-    /// One if the list comes out of a value that something else may hold
-    /// too, like `Some(xs)`. The list knows, when the code is compiled.
-    IfHeld,
-    /// One: the list goes on where it is.
-    Yes,
 }
 
 impl<T> At<T> {
@@ -62,16 +41,6 @@ impl<T> At<T> {
             node,
             note: None,
         }
-    }
-
-    /// How the expression shares the list it gives.
-    pub fn share(&self) -> Share {
-        self.note.as_ref().map_or(Share::No, |note| note.share)
-    }
-
-    /// Whether an item of the list changes where it is.
-    pub fn changes(&self) -> bool {
-        self.note.as_ref().is_some_and(|note| note.changes)
     }
 
     /// The type of a checked expression.
@@ -88,56 +57,6 @@ impl<T> At<T> {
     pub fn callee_ty(&self) -> Option<&Ty> {
         self.note.as_ref()?.callee.as_ref()
     }
-}
-
-impl At<Expr> {
-    /// If this is the item of a list that is to change where it is, as
-    /// `xs[0][i]` in `xs[0][i].push(1)`: `xs`, and the indexes after it.
-    pub fn steps(&self) -> Option<(&At<Expr>, Vec<&At<Expr>>)> {
-        let mut indexes = Vec::new();
-        let mut at = self;
-        while let Expr::Index(base, index) = &at.node
-            && base.changes()
-        {
-            indexes.push(&**index);
-            at = base;
-        }
-        indexes.reverse();
-        (!indexes.is_empty()).then_some((at, indexes))
-    }
-
-    /// Whether evaluating this only reads: no code of the program runs,
-    /// and no list gets a second name.
-    pub fn only_reads(&self) -> bool {
-        self.share() == Share::No
-            && match &self.node {
-                Expr::Nil
-                | Expr::Bool(_)
-                | Expr::Int(..)
-                | Expr::Float(_)
-                | Expr::Char(..)
-                | Expr::Str(_)
-                | Expr::Var(_)
-                | Expr::Case(_) => true,
-                Expr::Binary(_, a, b) | Expr::Index(a, b) => a.only_reads() && b.only_reads(),
-                Expr::Field(base, _) => base.only_reads(),
-                _ => false,
-            }
-    }
-}
-
-/// Whether a list on the way to an item that changes, which `indexes` lead
-/// to ([`At::steps`]), may get a second name after its items became its own:
-/// as an index is worked out, or one of `args`. Then code finds the item
-/// once more, by the same indexes, just before the change.
-pub fn shares_late(indexes: &[&At<Expr>], args: &[&At<Expr>]) -> bool {
-    !indexes.iter().chain(args).all(|expr| expr.only_reads())
-}
-
-/// Whether `arg`, one of `args`, is an item that changes, on such a way.
-pub fn changes_late(arg: &At<Expr>, args: &[&At<Expr>]) -> bool {
-    arg.steps()
-        .is_some_and(|(_, indexes)| shares_late(&indexes, args))
 }
 
 impl<T> Deref for At<T> {
@@ -161,7 +80,7 @@ pub enum Expr {
     Char(char, bool),
     Str(Rc<str>),
     /// `[a, b]`, and whether its items are resources (the checker says).
-    List(Vec<At<Expr>>, Owns),
+    List(Vec<At<Expr>>),
     Var(Rc<str>),
     /// An enum's case: `.Folder`, `Kind.Folder` or `None`. One that holds a
     /// value is what a [`Expr::Call`] calls: `Some(1)`.
@@ -170,6 +89,10 @@ pub enum Expr {
     /// `await f(x)`: the calls in it may suspend. The checker requires it
     /// exactly where they can; it changes nothing when the code runs.
     Await(Box<At<Expr>>),
+    /// `start f(x)`: run the call as a task of its own. The [`Expr::Call`]
+    /// inside calls a function literal that makes the call, with what that
+    /// keeps for it.
+    Start(Box<At<Expr>>),
     Binary(BinOp, Box<At<Expr>>, Box<At<Expr>>),
     And(Box<At<Expr>>, Box<At<Expr>>),
     Or(Box<At<Expr>>, Box<At<Expr>>),
@@ -187,7 +110,21 @@ pub enum Expr {
     /// The code of a function that has an `ensures`, after which the rest of
     /// its body runs: a `return` in it gives this its value.
     Body(Block),
+    /// `defer { .. }` (the second), and the function's code after it (the first), as a
+    /// [`Expr::Body`]: the second runs once that ends, also if its task is
+    /// stopped.
+    Defer(Rc<Block>, Rc<Block>),
     If(Box<At<Expr>>, Block, Option<Box<At<Expr>>>),
+    /// An `if` that has an `else` and several conditions, of which some name
+    /// things. The first is an if in an if for each condition, which has a
+    /// [`StmtKind::ToElse`] where its condition is false: that goes on with
+    /// the second.
+    IfAll(Box<At<Expr>>, Box<At<Expr>>),
+    /// `within limit { ... }`, the first of an [`Expr::IfAll`]: how many
+    /// nanoseconds its code has, and how many the `defer`s of that if it is
+    /// stopped, if it says so. It goes on with the second once its time is
+    /// up, from any `await`.
+    Timed(Box<At<Expr>>, Option<Box<At<Expr>>>, Rc<Block>),
     While(Box<At<Expr>>, Rc<Block>),
     /// `while let pattern = value { ... }`: works out the value each time
     /// round, and ends the first time it does not fit the pattern.
@@ -201,7 +138,7 @@ pub enum Expr {
     /// `Name { field: value, ..base }`, a record or a case with named fields,
     /// and the fields left out that have defaults, with those (the checker
     /// fills them in).
-    Record(Maker, Fields, Option<Box<At<Expr>>>, Option<Box<Filled>>),
+    Record(Maker, Fields, Option<Box<At<Expr>>>, Fields),
     /// `x.field`.
     Field(Box<At<Expr>>, Rc<str>),
     Match(Box<At<Expr>>, Vec<Arm>, Form),
@@ -331,63 +268,6 @@ pub enum Form {
 /// Values for a record's fields, by name.
 pub type Fields = Vec<(Rc<str>, At<Expr>)>;
 
-/// What the checker fills in where a record, class or resource is made.
-#[derive(Debug, Default)]
-pub struct Filled {
-    /// The fields left out, with their defaults.
-    pub defaults: Fields,
-    /// For a generic resource, whether each of its type arguments is a
-    /// resource.
-    pub resources: TypeArgs,
-}
-
-impl Filled {
-    /// The fields left out of `filled`'s, if the checker filled any in.
-    pub fn defaults(filled: &Option<Box<Filled>>) -> &[(Rc<str>, At<Expr>)] {
-        filled.as_ref().map_or(&[], |filled| &filled.defaults)
-    }
-}
-
-/// How many of a function's type parameters can stand for resources: the
-/// first ones, each a bit in [`Owns`]. The checker refuses one for others.
-pub const MAX_RESOURCE_PARAMS: usize = 64;
-
-/// The bit of the type parameter `i` in [`Owns`]; none if it cannot stand
-/// for a resource ([`MAX_RESOURCE_PARAMS`]).
-pub fn param_bit(i: usize) -> u64 {
-    1u64.checked_shl(i as u32).unwrap_or(0)
-}
-
-/// Whether each type argument of a call is a resource.
-pub type TypeArgs = Vec<Owns>;
-
-/// Whether a type written in a function is a resource, or holds one: in a
-/// generic function, that can depend on its type arguments.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Owns {
-    /// Whatever they are.
-    pub always: bool,
-    /// If any of these type parameters (as bits) stands for one.
-    pub params: u64,
-}
-
-/// Those of `args` (as bits) that are resources, in a call where the type
-/// parameters `resources` are.
-pub fn resource_args(args: &[Owns], resources: u64) -> u64 {
-    args.iter()
-        .enumerate()
-        .filter(|(_, owns)| owns.given(resources))
-        .fold(0, |bits, (i, _)| bits | param_bit(i))
-}
-
-impl Owns {
-    /// Whether it does in a call where the type parameters `resources` (as
-    /// bits) stand for resources.
-    pub fn given(self, resources: u64) -> bool {
-        self.always || self.params & resources != 0
-    }
-}
-
 /// A call's arguments: `(url, body, headers: hs)`. They come in the order of
 /// the parameters, named or not, so they run in the order they are written.
 #[derive(Debug, Default)]
@@ -403,9 +283,6 @@ pub struct Args {
     /// The defaults of the parameters it leaves out, each with its place
     /// among all the arguments (the checker fills them in).
     pub defaults: Vec<(usize, At<Expr>)>,
-    /// If it calls a generic function by name: whether each of its type
-    /// arguments is a resource (the checker says).
-    pub resources: TypeArgs,
 }
 
 impl Args {
@@ -426,14 +303,7 @@ impl Args {
             names,
             given,
             defaults: Vec::new(),
-            resources: Vec::new(),
         })
-    }
-
-    /// The type parameters (as bits) of the function it calls that stand
-    /// for resources, in a call where those in `resources` do.
-    pub fn resources(&self, resources: u64) -> u64 {
-        resource_args(&self.resources, resources)
     }
 
     /// Whether any names its parameter.
@@ -572,17 +442,6 @@ pub struct FieldsPattern {
     pub rest: bool,
 }
 
-impl FieldsPattern {
-    /// The pattern for `field`: `_` if it leaves it out.
-    pub fn field(&self, field: &str) -> &Pattern {
-        const ANY: &Pattern = &Pattern::Any;
-        self.fields
-            .iter()
-            .find(|(f, _)| **f == *field)
-            .map_or(ANY, |(_, p)| p)
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnOp {
     Neg,
@@ -639,7 +498,7 @@ impl Expr {
             Expr::Float(x) => Expr::Float(*x),
             Expr::Char(c, _) => Expr::char(*c),
             Expr::Str(s) => Expr::Str(s.clone()),
-            Expr::List(items, _) => Expr::List(all(items)?, Owns::default()),
+            Expr::List(items) => Expr::List(all(items)?),
             Expr::Tuple(items) => Expr::Tuple(all(items)?),
             Expr::Unary(UnOp::Neg, e) if matches!(e.node, Expr::Float(_)) => {
                 Expr::Unary(UnOp::Neg, Box::new(at(e)?))
@@ -658,7 +517,7 @@ impl Expr {
                     Maker::Record(name) => Maker::Record(name.clone()),
                     Maker::Case(case) => Maker::Case(case.fresh()),
                 };
-                Expr::Record(name, fields.collect::<Option<_>>()?, None, None)
+                Expr::Record(name, fields.collect::<Option<_>>()?, None, Vec::new())
             }
             _ => return None,
         })
@@ -678,7 +537,7 @@ impl Expr {
             (Expr::Char(a, _), Expr::Char(b, _)) => a == b,
             (Expr::Str(a), Expr::Str(b)) => a == b,
             (Expr::Case(a), Expr::Case(b)) => a.same(b),
-            (Expr::List(a, _), Expr::List(b, _)) | (Expr::Tuple(a), Expr::Tuple(b)) => all(a, b),
+            (Expr::List(a), Expr::List(b)) | (Expr::Tuple(a), Expr::Tuple(b)) => all(a, b),
             (Expr::Unary(a, x), Expr::Unary(b, y)) => a == b && x.same_constant(y),
             (Expr::Call(f, a, _), Expr::Call(g, b, _)) => f.same_constant(g) && all(&a.given, &b.given),
             (Expr::Record(a, x, ..), Expr::Record(b, y, ..)) => {
@@ -737,7 +596,7 @@ impl fmt::Display for Constant<'_> {
                 }
                 f.write_str("\"")
             }
-            Expr::List(items, _) => {
+            Expr::List(items) => {
                 f.write_str("[")?;
                 list(f, items)?;
                 f.write_str("]")
@@ -799,20 +658,6 @@ pub struct Block {
     pub stmts: Vec<Stmt>,
 }
 
-/// `fake Egress { ... }`: what stands in for an imported interface in a
-/// file's tests ([`crate::testing`]).
-#[derive(Debug)]
-pub struct Fake {
-    /// The interface, as the file calls it.
-    pub name: Rc<str>,
-    pub pos: Pos,
-    /// The line it ends on.
-    pub end: u32,
-    /// The state, types and functions in it, the functions named as they
-    /// are called (`Egress.connect`).
-    pub stmts: Vec<Stmt>,
-}
-
 /// A statement, where it starts and the line it ends on.
 #[derive(Debug)]
 pub struct Stmt {
@@ -858,6 +703,8 @@ pub enum StmtKind {
     Yield(At<Expr>),
     Break,
     Continue,
+    /// Go to the `else` of the [`Expr::IfAll`] around it.
+    ToElse,
     Expr(At<Expr>),
     /// A function's `requires` or `ensures`: it fails if that is not so.
     Contract(Box<Contract>),
@@ -929,36 +776,6 @@ impl<T> Holds<T> {
         };
         one.into_iter().chain(fields.iter().map(|(_, ty)| ty))
     }
-
-    /// The types it holds, in order, to change.
-    pub fn types_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        let (one, fields) = match self {
-            Holds::Nothing => (None, &mut [][..]),
-            Holds::One(ty) => (Some(ty), &mut [][..]),
-            Holds::Fields(fields) => (None, &mut fields[..]),
-        };
-        one.into_iter().chain(fields.iter_mut().map(|(_, ty)| ty))
-    }
-
-    /// The same, each type changed by `f`, which can fail.
-    pub fn try_map<U, E>(&self, mut f: impl FnMut(&T) -> Result<U, E>) -> Result<Holds<U>, E> {
-        Ok(match self {
-            Holds::Nothing => Holds::Nothing,
-            Holds::One(ty) => Holds::One(f(ty)?),
-            Holds::Fields(fields) => Holds::Fields(
-                fields
-                    .iter()
-                    .map(|(name, ty)| Ok((name.clone(), f(ty)?)))
-                    .collect::<Result<_, E>>()?,
-            ),
-        })
-    }
-
-    /// The same, each type changed by `f`.
-    pub fn map<U>(&self, mut f: impl FnMut(&T) -> U) -> Holds<U> {
-        let Ok(holds) = self.try_map(|ty| Ok::<U, std::convert::Infallible>(f(ty)));
-        holds
-    }
 }
 
 /// A trait: `trait Show { fn show(self) -> Str }`. Its methods are
@@ -998,17 +815,6 @@ pub struct ImplDef {
     pub pos: Pos,
 }
 
-impl ImplDef {
-    /// `Show for List<T>`.
-    pub fn title(&self) -> String {
-        let mut text = format!("{} for {}", self.trait_name, self.target);
-        if !self.args.is_empty() {
-            text.push_str(&format!("<{}>", self.args.join(", ")));
-        }
-        text
-    }
-}
-
 /// A `requires` or `ensures`, a statement of the body of its function.
 #[derive(Debug)]
 pub struct Contract {
@@ -1019,24 +825,6 @@ pub struct Contract {
     pub condition: At<Expr>,
     /// What to show the values of if it is false, by how each is written.
     pub shown: Vec<(Rc<str>, At<Expr>)>,
-}
-
-/// How much of a value a contract's failure shows, in bytes.
-pub const MAX_SHOWN: usize = 200;
-
-impl Contract {
-    /// The parts of what its failure says: before each value shown, and
-    /// after them all.
-    pub fn failure(&self) -> (Vec<String>, &'static str) {
-        let before = |(i, (name, _)): (usize, &(Rc<str>, _))| match i {
-            0 => format!("{}, but {name} is ", self.title),
-            _ => format!(" and {name} is "),
-        };
-        match self.shown[..] {
-            [] => (vec![self.title.to_string()], ", but that is false"),
-            _ => (self.shown.iter().enumerate().map(before).collect(), ""),
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -1053,17 +841,6 @@ pub const AVAILABLE: &str = "__available";
 
 /// The static function of an interface that says why it is not there.
 pub const WHY_MISSING: &str = "why_missing";
-
-/// The interface that `expr` asks about, if it is `available Clock`.
-pub fn asks_about(expr: &Expr) -> Option<&Rc<str>> {
-    match expr {
-        Expr::Method(receiver, name, ..) if &**name == AVAILABLE => match &receiver.node {
-            Expr::Var(interface) => Some(interface),
-            _ => None,
-        },
-        _ => None,
-    }
-}
 
 /// A function: named by a `fn` statement, or a value (`fn(x) { ... }`).
 #[derive(Debug)]
@@ -1104,39 +881,6 @@ pub struct FnDef {
 }
 
 impl FnDef {
-    /// How it prints: `fn add(a, b)`, `fn(x)`, or a built-in's name.
-    pub fn shown(&self) -> String {
-        if let Some(name) = &self.builtin {
-            return name.to_string();
-        }
-        let params: Vec<&str> = self.params.iter().map(|p| &*p.name).collect();
-        let params = params.join(", ");
-        match &self.name {
-            Some(name) => format!("fn {}({params})", crate::package::own_name(name)),
-            None => format!("fn({params})"),
-        }
-    }
-
-    /// The parameter beside parameter `i` that a call could swap with it
-    /// and nothing would tell: another required one of the same type,
-    /// unless `symmetric` says that swapping them changes nothing. A call
-    /// names both.
-    pub fn twin(&self, i: usize) -> Option<&Rc<str>> {
-        let required = |p: &Param| p.default.is_none() && &*p.name != "self";
-        let param = self.params.get(i).filter(|p| required(p))?;
-        let before = i.checked_sub(1).and_then(|before| self.params.get(before));
-        [self.params.get(i + 1), before]
-            .into_iter()
-            .flatten()
-            .find(|other| {
-                required(other)
-                    && other.ty.is_some()
-                    && other.ty == param.ty
-                    && !(self.symmetric.contains(&other.name) && self.symmetric.contains(&param.name))
-            })
-            .map(|other| &other.name)
-    }
-
     /// Whether it `requires` something of its arguments: whether some calls
     /// of it are wrong.
     pub fn checks_caller(&self) -> bool {
@@ -1163,18 +907,6 @@ impl FnDef {
             .as_deref()
             .and_then(|name| name.split_once('.'))
             .is_some_and(|(of, name)| of == ty && matches!(name, crate::rules::KEEPER | crate::rules::MAKER))
-    }
-
-    /// Whether it comes with a type, to check its rules: no one wrote it.
-    pub fn is_check(&self) -> bool {
-        let unwritten = |p: &Param| p.name.contains(' ');
-        self.method_name() == crate::rules::KEEPER || self.params.first().is_some_and(unwritten)
-    }
-
-    /// Whether it is a static function, `fn Counter.new(name: Str)`: one
-    /// named after a type that takes no self.
-    pub fn is_static(&self) -> bool {
-        self.receiver.is_some() && self.params.first().is_none_or(|p| &*p.name != "self")
     }
 }
 
@@ -1206,6 +938,8 @@ pub enum TypeExpr {
     Fn(Vec<TypeExpr>, Option<Box<TypeExpr>>, IsSync),
     /// `(Int, Str)`.
     Tuple(Vec<TypeExpr>),
+    /// `lent File`: a function's result.
+    Lent(Box<TypeExpr>),
 }
 
 impl Pattern {
@@ -1230,20 +964,6 @@ impl Pattern {
         }
     }
 }
-
-/// What a `for` loop walks: with `for await`, what the [`Expr::Await`]
-/// around it holds.
-pub fn loop_head(iter: &At<Expr>) -> &At<Expr> {
-    match &iter.node {
-        Expr::Await(inner) => inner,
-        _ => iter,
-    }
-}
-
-/// The name, which no program can write, that a loop over a Stream gives
-/// the Stream: `for await x in xs { ... }` is
-/// `while let Some(x) = await LOOP_STREAM.next() { ... }`.
-pub const LOOP_STREAM: &str = "(stream)";
 
 /// The types of the items and of the error of the Stream that the function
 /// `def` writes, if it does: its result is one, and it yields.
@@ -1299,6 +1019,10 @@ pub struct Seen<'a> {
     pub pos: Pos,
     /// An expression's type, if it is checked.
     pub ty: Option<&'a Ty>,
+    /// For a call of a function by name, the type of that at this call.
+    pub callee: Option<&'a Ty>,
+    /// The number of its note, if it is.
+    pub number: Option<u32>,
 }
 
 /// Visit every statement and expression in `block`, and (if `into_fns`)
@@ -1317,6 +1041,8 @@ pub fn walk_stmt<'a>(stmt: &'a Stmt, into_fns: bool, visit: &mut impl FnMut(Node
         Seen {
             pos: stmt.pos,
             ty: None,
+            callee: None,
+            number: None,
         },
     );
     match &stmt.kind {
@@ -1352,8 +1078,23 @@ pub fn walk_stmt<'a>(stmt: &'a Stmt, into_fns: bool, visit: &mut impl FnMut(Node
         | StmtKind::Test(..)
         | StmtKind::Fn(_)
         | StmtKind::Break
-        | StmtKind::Continue => {}
+        | StmtKind::Continue
+        | StmtKind::ToElse => {}
     }
+}
+
+/// Whether a visit by [`walk`], [`walk_stmt`] or [`walk_expr`] (the argument,
+/// given what to visit with) finds the variable `name`, used or assigned.
+pub fn names<'a>(name: &str, visit: impl FnOnce(&mut dyn FnMut(Node<'a>, Seen<'a>))) -> bool {
+    let mut found = false;
+    visit(&mut |node, _| {
+        found |= match node {
+            Node::Expr(Expr::Var(used)) => **used == *name,
+            Node::Stmt(StmtKind::Assign(Target::Var(set), ..)) => **set == *name,
+            _ => false,
+        }
+    });
+    found
 }
 
 /// Visit `expr` and all in it, as [`walk`] does a block.
@@ -1363,6 +1104,8 @@ pub fn walk_expr<'a>(expr: &'a At<Expr>, into_fns: bool, visit: &mut impl FnMut(
         Seen {
             pos: expr.pos,
             ty: expr.known_ty(),
+            callee: expr.callee_ty(),
+            number: expr.note.as_ref().map(|note| note.number),
         },
     );
     let go = |e: &'a At<Expr>, visit: &mut _| walk_expr(e, into_fns, visit);
@@ -1380,13 +1123,20 @@ pub fn walk_expr<'a>(expr: &'a At<Expr>, into_fns: bool, visit: &mut impl FnMut(
                 walk(&def.body, into_fns, visit);
             }
         }
-        Expr::List(items, _) | Expr::Tuple(items) => {
+        Expr::List(items) | Expr::Tuple(items) => {
             for item in items {
                 go(item, visit);
             }
         }
-        Expr::Unary(_, e) | Expr::Await(e) | Expr::Field(e, _) | Expr::Try(e) => go(e, visit),
-        Expr::Binary(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Range(a, b) | Expr::Index(a, b) => {
+        Expr::Unary(_, e) | Expr::Await(e) | Expr::Start(e) | Expr::Field(e, _) | Expr::Try(e) => {
+            go(e, visit)
+        }
+        Expr::Binary(_, a, b)
+        | Expr::And(a, b)
+        | Expr::Or(a, b)
+        | Expr::Range(a, b)
+        | Expr::Index(a, b)
+        | Expr::IfAll(a, b) => {
             go(a, visit);
             go(b, visit);
         }
@@ -1403,6 +1153,17 @@ pub fn walk_expr<'a>(expr: &'a At<Expr>, into_fns: bool, visit: &mut impl FnMut(
             }
         }
         Expr::Block(block) | Expr::Body(block) => walk(block, into_fns, visit),
+        Expr::Defer(body, cleanup) => {
+            walk(body, into_fns, visit);
+            walk(cleanup, into_fns, visit);
+        }
+        Expr::Timed(limit, cleanup, body) => {
+            go(limit, visit);
+            if let Some(time) = cleanup {
+                go(time, visit);
+            }
+            walk(body, into_fns, visit);
+        }
         Expr::If(cond, then, otherwise) => {
             go(cond, visit);
             walk(then, into_fns, visit);

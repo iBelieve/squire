@@ -137,77 +137,9 @@ fn write(id: Int) -> Int {
 print(await at_once([fn() { await write(1) }, fn() { await write(22) }]))
 print(out.to_str(), seen.names)
 ---
-// Too long, with the string itself short enough.
-let b = StrBuilder()
-let s = bytes(524280).utf8().expect("zeros")
-b.push("{s}{s}")
-print(b.byte_len())
-b.push("{12345678}{12345678}")
-print(b.byte_len())
-b.push("{true}")
----
-// The string itself too long.
-let b = StrBuilder()
-let s = bytes(524280).utf8().expect("zeros")
-b.push("a")
-b.push("{s}{s}{12345678}{12345678}{1}")
----
-let s = bytes(524280).utf8().expect("zeros")
-print("{s}{s}{12345678}{12345678}".byte_len())
-print("{s}{s}{12345678}{12345678}{1}".byte_len())
----
-let b = StrBuilder()
-let s = bytes(1048576).utf8().expect("zeros")
-b.push(s.byte_slice(start: 0, end: 1048575))
-b.push("é")
----
 let b = StrBuilder()
 b.push("ab".byte_slice(start: 1, end: 3))
 ---
 let b = StrBuilder()
 fn n() -> Int { print("not reached"); 1 }
 b.push("{"é".byte_slice(start: 1, end: 2)} {n()}")
----
-var b = bytes(1048570)
-b.push_bytes(bytes(7))
----
-// Too long halfway: what comes after does not run.
-let s = bytes(524288).utf8().expect("zeros")
-fn f() -> Int { print("not reached"); 1 }
-print("{s}{s}".byte_len())
-print("{s}{s}{s}{f()}")
----
-// The same with a number, whose length only making it tells.
-let s = bytes(524288).utf8().expect("zeros")
-fn f(n: Int) -> Int { print("ran {n}"); n }
-let n = 123456
-print("{n}{s}{s.byte_slice(start: 6, end: 524288)}{f(1)}".byte_len() - 1048577)
----
-let s = bytes(524288).utf8().expect("zeros")
-fn f(n: Int) -> Int { print("ran {n}"); n }
-let n = 1234567
-let b = StrBuilder()
-b.push("{n}{s}{s.byte_slice(start: 6, end: 524288)}{f(2)}")
----
-// A piece that is such a string counts once it is whole.
-let s = bytes(524288).utf8().expect("zeros")
-fn f() -> Int { print("runs"); 1 }
-print("{s}{"{s}{s}{f()}"}")
----
-// Too long for a function that does something else first.
-let s = bytes(524288).utf8().expect("zeros")
-fn add(out: StrBuilder, t: Str) { print("not reached"); out.push(t) }
-add(StrBuilder(), "{s}{s}{s}")
----
-let s = bytes(524288).utf8().expect("zeros")
-fn maybe(out: StrBuilder, t: Str, on: Bool) { if on { out.push(t) } }
-maybe(StrBuilder(), "{s}{s}", false)
-print("fits")
-maybe(StrBuilder(), "{s}{s}!", false)
-print("not reached")
----
-// Too long before the next argument runs.
-let s = bytes(524288).utf8().expect("zeros")
-fn f() -> Int { print("not reached"); 1 }
-fn put(out: StrBuilder, t: Str, n: Int) { out.push(t); out.push("{n}") }
-put(StrBuilder(), "{s}{s}{s}", f())

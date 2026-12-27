@@ -16,42 +16,9 @@ use crate::front::{self, Reader};
 use crate::lexer::{Pos, SyntaxError};
 use crate::module::{Package, Use, interface_name};
 use crate::package::{AllFaked, Faked, FakedType};
-use crate::session::PRELUDE;
 use crate::types::{Ty, Width};
 use std::cell::Cell;
-use std::collections::BTreeMap;
 use std::rc::Rc;
-
-/// The prelude, parsed.
-pub fn prelude() -> Block {
-    parse(PRELUDE).unwrap_or_else(|e| panic!("the prelude does not parse: {e}"))
-}
-
-/// Each case of the prelude's enums, which code writes without a dot (the
-/// parser's `BARE`), and its enum.
-fn bare_cases() -> BTreeMap<Rc<str>, Rc<str>> {
-    let mut out = BTreeMap::new();
-    for stmt in prelude().stmts {
-        if let StmtKind::Type(def) = &stmt.kind
-            && let TypeBody::Enum(cases) = &def.body
-        {
-            out.extend(cases.iter().map(|(case, _)| (case.clone(), def.name.clone())));
-        }
-    }
-    out
-}
-
-/// The case `case` of the enum `owner`, as code writes it where its type is
-/// known: `.Folder`, or `None`.
-pub fn case_shown(owner: &str, case: &str) -> String {
-    thread_local! {
-        static BARE: BTreeMap<Rc<str>, Rc<str>> = bare_cases();
-    }
-    match BARE.with(|bare| bare.get(case).is_some_and(|known| **known == *owner)) {
-        true => case.into(),
-        false => format!(".{case}"),
-    }
-}
 
 /// Parse `source` as a program: a block without the braces.
 pub fn parse(source: &str) -> Result<Block, SyntaxError> {
@@ -367,6 +334,7 @@ impl<'a> Reader<'a> {
                 return (StmtKind::Let(name, ty, self.expr(), Mutable(false)), true);
             }
             16 => return (StmtKind::Expr(self.expr()), true),
+            17 => StmtKind::ToElse,
             kind => unknown("statement", kind),
         };
         (kind, false)
@@ -505,6 +473,7 @@ impl<'a> Reader<'a> {
                 IsSync(kind == 3),
             ),
             2 => TypeExpr::Tuple(self.list(Self::ty)),
+            4 => TypeExpr::Lent(Box::new(self.ty())),
             kind => unknown("written type", kind),
         }
     }
@@ -522,7 +491,7 @@ impl<'a> Reader<'a> {
             3 => Expr::Float(self.float()),
             4 => Expr::Char(self.char(), width(note.as_deref()) == Width::U8),
             5 => Expr::Str(self.text()),
-            6 => Expr::List(self.list(Self::expr), self.owns_items(note.as_deref())),
+            6 => Expr::List(self.list(Self::expr)),
             // A name that is an argument may be short for a function, but then a tree
             // that is checked has that.
             7 | 8 => Expr::Var(self.text()),
@@ -592,6 +561,10 @@ impl<'a> Reader<'a> {
                 Expr::Method(interface, AVAILABLE.into(), Default::default(), asks)
             }
             30 => Expr::Body(self.block()),
+            31 => Expr::IfAll(self.boxed(), self.boxed()),
+            32 => Expr::Start(self.boxed()),
+            33 => Expr::Defer(self.block().into(), self.block().into()),
+            34 => Expr::Timed(self.boxed(), self.optional(Self::boxed), self.block().into()),
             kind => unknown("expression", kind),
         };
         At { pos, node, note }
@@ -822,8 +795,16 @@ mod tests {
 
     #[test]
     fn the_prelude_s_cases_need_no_dot() {
-        for (case, owner) in bare_cases() {
-            let block = parse(&case).unwrap();
+        let prelude = parse(crate::session::PRELUDE).unwrap();
+        let cases = prelude.stmts.iter().filter_map(|stmt| match &stmt.kind {
+            StmtKind::Type(def) => match &def.body {
+                TypeBody::Enum(cases) => Some(cases.iter().map(|(case, _)| (case, &def.name))),
+                _ => None,
+            },
+            _ => None,
+        });
+        for (case, owner) in cases.flatten() {
+            let block = parse(case).unwrap();
             let StmtKind::Expr(At {
                 node: Expr::Case(found),
                 ..
@@ -831,7 +812,7 @@ mod tests {
             else {
                 panic!("{case} is no case: add it to BARE in lang/parser/parser.sq");
             };
-            assert_eq!(found.owner.as_ref(), Some(&owner));
+            assert_eq!(found.owner.as_ref(), Some(owner));
         }
     }
 

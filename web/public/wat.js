@@ -4,7 +4,7 @@
 //
 // Every compiled program starts with the same runtime (lang/rt: rt.wat and
 // fmt.rs), about 24,000 lines of text, and the program's own items come
-// after it. The compiler names things (lang/src/compile/module.rs): the
+// after it. The compiler names things (lang/parser/module.sq): the
 // runtime's names start with `rt.`, fmt.rs's go unnamed, and everything the
 // program adds is named. Its types are one recursion group, the last type
 // item, with any plain function types after it.
@@ -50,9 +50,10 @@ function isRuntime(text, programTypes) {
       return !programTypes;
     case "export":
       return !text.startsWith('  (export "run"');
+    case "table":
     case "elem":
-      // The program's: the functions its closures name (`ref.func`).
-      return !/^ {2}\(elem (?:\(;\d+;\) )?declare /.test(text);
+      // The functions its closures name, by their places in the table.
+      return false;
     case "func":
     case "global":
     case "data":

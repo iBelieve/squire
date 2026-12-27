@@ -4,6 +4,7 @@ use @/checker/Checker
 use @/define/STREAM
 use @/effects/Why
 use @/lexer/Pos
+use @/loans/mark_last
 use @/own/collection
 use @/scope/{FnContext, Local, Moves}
 use @/tree/{Claim, Expr, Function, Stmt}
@@ -17,10 +18,8 @@ use @/exprs/iter_inside
 pub fn Checker.function(self, def: Function, ty: Ty) -> Result<Nil, Str> {
     var known = def.requires.iter().map(fn(r) { (r.name.means, true) }).to_list()
     // A fake's functions are the interface's own.
-    if let Some(name) = def.name {
-        if let (true, Some((of, _))) = (self.faked.contains(name.means), method_parts(name.means)) {
-            known.push((of, true))
-        }
+    if let Some(name) = def.name and let (true, Some((of, _))) = (self.faked.contains(name.means), method_parts(name.means)) {
+        known.push((of, true))
     }
     let relied_on = replace(self.relied_on, Set())
     let before = self.know(known)
@@ -44,10 +43,8 @@ pub fn Checker.function(self, def: Function, ty: Ty) -> Result<Nil, Str> {
 
 /// Fail if a function that takes `params` and gives `ret` has an Iter where none can be.
 fn Checker.iters_fit(self, name: Str, def: Function, params: List<Ty>, ret: Ty) -> Result<Nil, Str> {
-    if def.mentions_iter() {
-        if let Some(ty) = params.iter().find(fn(ty) { self.is_affine(ty) }) {
-            return Err("{name} takes or makes an Iter, so it cannot take a resource ({self.shown(ty)}) (not yet): pass it what it needs from the resource")
-        }
+    if def.mentions_iter() and let Some(ty) = self.resource_kept(def, params) {
+        return Err("{name} takes or makes an Iter, so it cannot take a resource for good ({self.shown(ty)}) (not yet): lend it one, without own")
     }
     for ty in params + [ret] {
         let known = self.unknowns.resolve_deep(ty)
@@ -56,6 +53,17 @@ fn Checker.iters_fit(self, name: Str, def: Function, params: List<Ty>, ret: Ty) 
         }
     }
     Ok(nil)
+}
+
+/// The type of a resource that the function `def`, which takes or makes an Iter, is passed as one of its `params`, for good:
+/// it can only be lent one.
+fn Checker.resource_kept(self, def: Function, params: List<Ty>) -> Option<Ty> {
+    for (param, ty) in def.params.iter().zip(params) {
+        if param.owned && self.is_affine(ty) {
+            return Some(ty)
+        }
+    }
+    None
 }
 
 /// A node for the effect of the function `name`.
@@ -75,7 +83,11 @@ fn Checker.node_of(self, eff: Eff, name: Str) -> Int {
 
 fn Checker.function_body(self, def: Function, ty: Ty) -> Result<Nil, Str> {
     let name = match def.name { Some(known) => known.means, None => "this function" }
-    let .Fn { params, ret, eff } = self.resolve(ty) else { return Err("{name} is not a function here") }
+    let .Fn { params, ret: declared, eff } = self.resolve(ty) else { return Err("{name} is not a function here") }
+    let (ret, lends) = match self.resolve(declared) { .Lent(given) => (given, true), other => (other, false) }
+    if lends && yields(def.body) {
+        return Err("{name} yields, so it cannot lend what it gives: leave out lent")
+    }
     let at = self.at
     self.iters_fit(name, def, params, ret)?
     let own_node = self.node_of(eff, name)
@@ -97,9 +109,11 @@ fn Checker.function_body(self, def: Function, ty: Ty) -> Result<Nil, Str> {
     let context = FnContext {
         name,
         ret: gives,
+        lends,
         own_node: if error is Some(_) { self.unknowns.effects.fresh() } else { own_node },
         loops: 0,
         base: self.scopes.len(),
+        borrower: if def.name is None { self.borrowers.get(def.at) } else { None },
         yields: yielded,
         writes: error is Some(_),
         uses_lent: None,
@@ -107,6 +121,8 @@ fn Checker.function_body(self, def: Function, ty: Ty) -> Result<Nil, Str> {
         left: Moves.new(),
     }
     self.functions.push(context)
+    // The function could do to those what any that the call runs could: the run time keeps what is in use.
+    let of_call = match context.borrower { Some(borrower) => replace(self.lent_places, self.lent_places.slice(start: 0, end: borrower.before)), None => self.lent_places }
     // An `await` around a function does not reach into its body.
     let under = replace(self.under, [])
     self.open_params(name, def, params, at)?
@@ -115,22 +131,31 @@ fn Checker.function_body(self, def: Function, ty: Ty) -> Result<Nil, Str> {
     let diverges = replace(self.diverges, false)
     self.in_map_at = self.in_prelude && name == "Map.at"
     self.wanted = Some(gives)
+    if lends {
+        mark_last(def.body)
+    }
     let found = self.statements_here(def.body)?
+    self.gives_no_loan(def.body, found)?
     self.result_given(def.body, found)?
     self.in_map_at = false
+    self.lent_places = list(of_call)
     self.walked = list(walked)
     let is_endless = replace(self.diverges, diverges)
     self.close_scope(is_checked: true)
     let _ = self.functions.pop()
+    if let Some(borrower) = context.borrower {
+        self.lend_to_work(borrower)
+    }
     self.last_lent = context.uses_lent
     self.under = list(under)
     if yielded is Some(_) {
         return self.gives_nothing(name, def, found, at)
     }
-    if self.hands_on(found, ret: gives, at: def.last_at(at)) {
-        return Ok(nil)
+    if !self.hands_on(found, ret: gives, at: def.last_at(at)) {
+        self.gives(name, def.body, found, ret: gives, is_endless: is_endless && !context.returns)?
     }
-    self.gives(name, def.body, found, ret: gives, is_endless: is_endless && !context.returns)
+    self.at = def.last_at(at)
+    self.hands_on_lent(def, found)
 }
 
 /// Where its last line is; `at` if it has none.
@@ -140,6 +165,9 @@ fn Function.last_at(self, at: Pos) -> Pos { match self.body.last() { Some(stmt) 
 fn Checker.open_params(self, name: Str, def: Function, params: List<Ty>, at: Pos) -> Result<Nil, Str> {
     var scope: Map<Str, Local> = Map()
     for (param, ty) in def.params.iter().zip(params) {
+        if param.comptime && self.functions.len() > 1 {
+            return Err("{param.name} is comptime, and only a function at the top level takes a comptime parameter")
+        }
         self.not_shadowing(param.name, is_fresh: true)?
         if scope.contains_key(param.name) {
             return Err("{name} has two parameters named {param.name}")
@@ -151,6 +179,7 @@ fn Checker.open_params(self, name: Str, def: Function, params: List<Ty>, at: Pos
         if !param.owned {
             local.lender = Some(.Caller)
             local.has = .Some
+            local.lent_from = Some([])
         }
         scope.insert(param.name, local)
     }
@@ -208,17 +237,21 @@ pub fn Checker.leaves(self) {
     }
 }
 
-/// A function's own code, which the check of its `ensures` comes after.
-pub fn Checker.body(self, block: List<Stmt>) -> Result<Ty, Str> {
-    let Some(f) = self.functions.last() else { return Err("only a function has an ensures") }
+/// A function's own code, which its `ensures` or `defer`, the `word`, comes after.
+pub fn Checker.body(self, block: List<Stmt>, word: Str) -> Result<Ty, Str> {
+    let Some(f) = self.functions.last() else { return Err("only a function has {word}") }
     if (self.resolve(f.ret) is .Iter { .. }) {
-        return Err("{f.name} cannot have ensures: it makes an Iter, whose items come after it returns")
+        return Err("{f.name} cannot have {word}: it makes an Iter, whose items come after it returns")
     }
     let diverges = replace(self.diverges, false)
     self.wanted = Some(f.ret)
     let outside = self.scopes.len()
     self.open_scope()
+    if f.lends {
+        mark_last(block)
+    }
     let found = self.statements_here(block)?
+    self.gives_no_loan(block, found)?
     self.result_given(block, found)?
     self.close_scope(is_checked: true)
     for ((depth, name), moved) in f.left.all.iter() {

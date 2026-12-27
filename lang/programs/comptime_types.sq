@@ -1,0 +1,105 @@
+// A function with a comptime type parameter has a copy for each type it is
+// called with, which reads the type's name and fields.
+record Point { x: Int, y: Int }
+record Person { name: Str, age: Int, tall: Bool }
+
+fn describe<comptime T>(value: T) -> Str {
+    let out = StrBuilder.new()
+    out.push("{T.name} {{")
+    var first = true
+    comptime for f in T.fields {
+        out.push(if first { " " } else { ", " })
+        out.push("{f.name}: {value.field(f)}")
+        first = false
+    }
+    out.push(" }}")
+    out.to_str()
+}
+
+print(describe(Point { x: 1, y: 2 }))
+print(describe(Person { name: "Ann", age: 40, tall: false }))
+print(describe(Point { x: 3, y: 4 }))
+---
+// Copies that call other copies, and themselves; a generic record.
+record Pair<A, B> { left: A, right: B }
+record Flag { on: Bool }
+
+fn same<comptime T>(a: T, b: T) -> Bool {
+    comptime for f in T.fields {
+        if a.field(f) != b.field(f) {
+            return false
+        }
+    }
+    true
+}
+
+fn both<comptime T>(a: T, b: T) -> Str { "{same(a: a, b: b)} {same(a: a, b: a)}" }
+
+fn count<comptime T>(value: T, times: Int) -> Int {
+    if times == 0 {
+        return 0
+    }
+    var n = 0
+    comptime for f in T.fields {
+        n += f.name.byte_len()
+    }
+    n + count(value, times: times - 1)
+}
+
+fn name_of<comptime T>(_value: T) -> Str { T.name }
+
+let p = Pair { left: 1, right: "a" }
+print(both(a: p, b: Pair { left: 1, right: "b" }), both(a: Flag { on: true }, b: Flag { on: true }))
+print(same(a: p, b: p), name_of(p), name_of(Flag { on: false }), name_of([p]), name_of(3))
+print(count(p, times: 2), count(Flag { on: true }, times: 3))
+---
+// Fields of a class set through the copy; a closure in the loop; a type
+// parameter that is not comptime.
+class Counter { var hits: Int, var misses: Int }
+
+fn reset<comptime T>(value: T, to: Int) -> Nil {
+    comptime for f in T.fields {
+        value.field(f) = to
+    }
+}
+
+fn totals<comptime T, U>(value: T, extra: U, each: fn(U) -> Int) -> List<Int> {
+    var all: List<Int> = []
+    let bonus = await each(extra)
+    comptime for f in T.fields {
+        let add = fn(n: Int) -> Int { n + bonus }
+        all.push(add(value.field(f)))
+    }
+    all
+}
+
+let c = Counter { hits: 3, misses: 4 }
+print(totals(c, extra: "abc", each: fn(s) { s.byte_len() }), totals(c, extra: 10, each: fn(n) { n * 2 }))
+reset(c, to: 7)
+print(c.hits, c.misses)
+---
+// A record with no fields: what the loop would use is used in other copies.
+record Empty {}
+record One { n: Int }
+
+fn show<comptime T>(value: T) -> Str {
+    var parts: List<Str> = []
+    var count = 0
+    comptime for f in T.fields {
+        parts.push("{f.name}={value.field(f)}")
+        count += 1
+    }
+    "{T.name}({count}): {parts.join(", ")}"
+}
+
+print(show(Empty {}), show(One { n: 5 }))
+---
+// A copy that suspends makes its calls suspend.
+fn run<comptime T>(value: T, each: fn() -> Int) -> Str { "{T.name} {await each()} {value}" }
+
+fn pause() -> Int {
+    await yield_now()
+    1
+}
+
+print(run(1, each: fn() { 2 }), await run("a", each: fn() { await pause() }))

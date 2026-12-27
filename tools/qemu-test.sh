@@ -17,7 +17,8 @@
 #   runs hello.wasm from the disk, spawns spinner.wasm and stops it, and
 #   compiles fib.sq with `squire build` and runs it. Then the same disk
 #   boots again: the file saved in the first boot is there, and what the
-#   device compiled comes from the compile cache on the disk.
+#   device compiled comes from the compile cache on the disk. A program that
+#   does not end runs on when the serial driver traps, until Ctrl-C stops it.
 # - demos: system/demos.sqd. hello greets the argument the graph gives it;
 #   ping calls a shared pong instance over kernel links, then a copy of
 #   itself composed with pong on the device (fused links), timing its calls
@@ -208,12 +209,20 @@ image_files+=("system/tests/pong.wasm=$root/components/pong.sq")
 image_files+=("system/tests/todo-client.wasm=$root/system/tests/todo-client.sq")
 image_files+=("system/tests/drive.wasm=$root/system/tests/drive.sq" "system/tests/drive-client.wasm=$root/system/tests/drive-client.sq")
 image_files+=("system/tests/alarm.wasm=$root/system/tests/alarm.sq" "system/tests/alarm-client.wasm=$root/system/tests/alarm-client.sq")
-# A file on the disk larger than one call between components can pass (1 MiB).
+# A file on the disk larger than the store reads or saves at once (1 MiB).
 large="$net/numbers.txt"
 seq 200000 >"$large"
 large_size=$(wc -c <"$large" | tr -d ' ')
 large_hash=$(openssl dgst -sha256 -r "$large" | cut -c1-16)
 image_files+=("disk:user/numbers.txt=$large")
+# A component that is larger too: one with nothing in it but a custom section
+# (0) of 1.5 MiB, whose length and one-letter name come first.
+padded="$net/padded.wasm"
+{
+    printf '\0asm\x0d\0\x01\0\0\x82\x80\x60\x01x'
+    head -c $((3 << 19)) /dev/zero
+} >"$padded"
+image_files+=("disk:user/apps/padded.wasm=$padded")
 image_args=()
 [[ "$profile" == release ]] || image_args+=(--debug)
 boot_image=$("$root/tools/build-image.sh" ${image_args[@]+"${image_args[@]}"} "$target_dir/squire/test.img" "${image_files[@]}")
@@ -262,9 +271,9 @@ wait_for_line() {
 }
 
 # Wait until the serial log has a line matching the extended regular
-# expression $1, or give up after the time QEMU has left.
+# expression $1, or $2 of them, or give up after the time QEMU has left.
 wait_for_match() {
-    until tr -d '\r' <"$log" | grep -qE -- "$1"; do
+    until [[ $(tr -d '\r' <"$log" | grep -cE -- "$1") -ge "${2:-1}" ]]; do
         [[ -e "$typing/qemu-done" ]] && return 1
         sleep 0.1
     done
@@ -336,6 +345,9 @@ shell_typist() {
     wait_for_line "deep : fn(Int) -> Int, pure" || return 0
     printf 'deep(0)\r'
     wait_for_match "^error: nested too deeply: is there endless recursion\\? \\(in deep line 1" || return 0
+    # The longest expression the parser takes, in brackets, fits the stack.
+    printf '[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]].len()\r'
+    wait_for_line "1 : Int" || return 0
     # A small address book: a record, an Option instead of nil, a match.
     printf 'record P { name: Str, mail: Option<Str> }\r'
     wait_for_line "record P" || return 0
@@ -446,6 +458,9 @@ shell_typist() {
     printf 'cd apps\r'
     printf 'run hello.wasm disk\r'
     wait_for_line "hello finished" || return 0
+    # The shell reads one of 1.5 MiB too, which has nothing to run.
+    printf 'run padded.wasm\r'
+    wait_for_match "^run: padded is not an app: " || return 0
     printf 'spawn spinner.wasm\r'
     wait_for_line "spinner runs in the background: stop spinner stops it" || return 0
     printf 'ps\r'
@@ -512,8 +527,9 @@ bare_typist() {
 }
 
 # The second boot's typing: the file saved in the first boot is there, and
-# hello.wasm runs from the disk again.
+# hello.wasm runs from the disk again. Ctrl-C stops a program.
 second_typist() {
+    local seconds_shown
     wait_for_line "Squire shell. Type help for the commands." || return 0
     printf 'cat note.txt\r'
     wait_for_line "first" || return 0
@@ -522,6 +538,22 @@ second_typist() {
     wait_for_line "hello finished" || return 0
     # Init still starts the TypeScript apps meanwhile.
     wait_for_line "wasm: init finished" || return 0
+    # A program that does not end by itself, through a crash of the serial
+    # driver, until Ctrl-C stops it.
+    printf 'run spinner.wasm\r'
+    wait_for_match "^\\[spinner\\] 1 s: " || return 0
+    printf '\x1c'
+    wait_for_line "[pl011] PL011 driver ready" 2 || return 0
+    seconds_shown=$(grep -c "^\[spinner\] " "$log" || true)
+    wait_for_match "^\\[spinner\\] " $((seconds_shown + 2)) || return 0
+    printf '\x03'
+    wait_for_line "stopped spinner" || return 0
+    # What is typed while a program runs is run after it, by the next shell
+    # if this one ends first.
+    printf 'run spinner.wasm 3\r'
+    wait_for_match "^\\[spinner\\] 1 s: " 2 || return 0
+    printf 'echo typed ahead\rexit\recho in the next shell\r'
+    wait_for_line "in the next shell" || return 0
     touch "$typing/done"
     press_power_button
 }
@@ -641,7 +673,7 @@ expected_boot=(
     "[virtio-net] virtio-net driver ready: MAC "
     "[init] started virtio-net (restarts if it traps): console <- kernel, device <- kernel virtio-net"
     "wasm: netstack ("
-    "[init] started netstack (restarts if it traps): clock <- kernel, console <- kernel, entropy <- virtio-rng, link <- virtio-net"
+    "[init] started netstack (restarts if it traps): clock <- kernel, console <- kernel, entropy <- virtio-rng, link <- virtio-net, timer <- kernel"
     "wasm: egress ("
     "[init] started terminal-shell-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng, sockets <- netstack, wall-clock <- kernel"
     "[terminal-shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"
@@ -655,13 +687,16 @@ expected_boot=(
     "wasm: terminal ("
     "[init] started terminal: console <- kernel, port <- pl011, shells <- terminal-shell"
     "[init] spawned terminal"
+    # Copying files over SSH.
+    "wasm: sftp ("
+    "[init] started sftp (restarts if it traps): files <- store, wall-clock <- kernel, zones <- store"
     # Logins over SSH get shells of another instance, with an egress of its
     # own.
     "[init] started ssh-shell-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng, sockets <- netstack, wall-clock <- kernel"
     "[init] started ssh-shell-http (restarts if it traps): clock <- kernel, egress <- ssh-shell-egress, timer <- kernel"
     "[init] started ssh-shell (restarts if it traps): clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- ssh-shell-http, launcher <- kernel, power <- kernel, repl <- lang, todos <- todo, zones <- store"
     "wasm: ssh ("
-    "[init] started ssh: clock <- kernel, console <- kernel, entropy <- virtio-rng, files <- store, listen <- netstack, shells <- ssh-shell, timer <- kernel, wall-clock <- kernel, zones <- store"
+    "[init] started ssh: clock <- kernel, console <- kernel, entropy <- virtio-rng, listen <- netstack, sftp <- sftp, shells <- ssh-shell, timer <- kernel"
     "[init] spawned ssh"
     # What sets the clock of a machine that has none.
     "wasm: time ("
@@ -714,6 +749,7 @@ expected_shell=(
     "type error: argument 1 of fib should be Int, not Str"
     "deep : fn(Int) -> Int, pure"
     "error: nested too deeply: is there endless recursion? (in deep line 1"
+    "1 : Int"
     "record P"
     "ps : List<P>"
     '["a@x", "Al: none"] : List<Str>'
@@ -747,6 +783,7 @@ expected_shell=(
     "wasm: compiled hello ("
     "[hello] hello, disk!"
     "hello finished"
+    "run: padded is not an app: "
     "started spinner in "
     "spinner runs in the background: stop spinner stops it"
     "wasm: stopped spinner"
@@ -843,7 +880,7 @@ expected_tests=(
     "[init] started rng-3 (restarts if it traps): console <- kernel, device <- kernel virtio-rng-3"
     "[nic-2] virtio-net driver ready: MAC "
     "[init] started nic-2 (restarts if it traps): console <- kernel, device <- kernel virtio-net-2"
-    "[init] started net-2 (restarts if it traps): console <- kernel, clock <- kernel, entropy <- rng-3, link <- nic-2"
+    "[init] started net-2 (restarts if it traps): console <- kernel, clock <- kernel, entropy <- rng-3, link <- nic-2, timer <- kernel"
     "[init] started test-egress: console <- kernel, clock <- kernel, wall-clock <- kernel, entropy <- rng-3, sockets <- net-2"
     "[test-egress] configured: 2 grants, 1 extra roots, DNS from 10.0.2.2:$dns_port"
     "[init] started test-http (restarts if it traps): clock <- kernel, egress <- test-egress, timer <- kernel"
@@ -932,12 +969,13 @@ expected_tests=(
     "[alarm-client] quick: 1 waiting"
     "[alarm] slow rings"
     "[alarm-client] slow: 0 waiting"
+    "[alarm-client] quiet: 0 waiting"
     "[alarm] later waits"
     "[alarm] smash: error: assert: smashed"
     "wasm: alarm trapped: "
     "[alarm-client] smash failed: alarm trapped: "
-    "[alarm-client] late failed: alarm trapped: "
     "[alarm-client] later failed: alarm trapped: "
+    "[alarm-client] late failed: alarm trapped: "
     "[alarm-client] asleep now failed: alarm trapped: "
     "[init] alarm-client finished"
     # Traps in Winch's code: each fault reaches Wasmtime as its trap.
@@ -1065,7 +1103,7 @@ first_boot() {
 shell_machine() {
     local app size waited shell_line mnt copy newest blob ts_lines rest want name
     first_boot shell "$shell_graphs" "${expected_shell[@]}"
-    check_compiled "" "pong ts-hello+wasi ts-greet+wasi hello spinner fib"
+    check_compiled "padded" "pong ts-hello+wasi ts-greet+wasi hello spinner fib"
     check_failures "wasm: pl011 trapped: wasm trap: wasm \`unreachable\` instruction executed"
     # The TypeScript apps were only composed, so only the compositions were
     # compiled, and without SpiderMonkey: the boot image has it once, as a
@@ -1087,8 +1125,9 @@ shell_machine() {
     waited=$(sed -nE 's/^\[ts-hello\] hello, TypeScript, from TypeScript: waited ([0-9]+) ms.*/\1/p' <<<"$serial")
     [[ -n "$waited" && "$waited" -ge 50 ]] || fail "expected the TypeScript app to wait at least 50 ms, not ${waited:-?}"
     # The shell printed 40 random bytes, 32 to a line. Other tasks may
-    # log between the two lines.
-    sed -En '/^[0-9a-f]{64}$/,$p' <<<"$serial" | grep -qxE "[0-9a-f]{16}" ||
+    # log between the two lines. Without -q, which stops reading at the first
+    # match: `sed` would sometimes fail then, as nobody takes the rest.
+    sed -En '/^[0-9a-f]{64}$/,$p' <<<"$serial" | grep -xE "[0-9a-f]{16}" >/dev/null ||
         fail "expected 40 random bytes from the shell's random command"
     # The store opened the disk (with nothing to compile, init may start
     # everything before it says so).
@@ -1154,6 +1193,16 @@ shell_machine() {
         "wasm: hello (" \
         "[hello] hello, again!" \
         "hello finished" \
+        "[spinner] 1 s: " \
+        "wasm: pl011 trapped: " \
+        "[terminal] lost the serial port, trying again: pl011 trapped: " \
+        "[spinner] " \
+        "stopped spinner" \
+        "[spinner] 1 s: " \
+        "spinner finished" \
+        "typed ahead" \
+        "Squire shell. Type help for the commands." \
+        "in the next shell" \
         "power button: powering off once compiled code is saved" \
         "test run complete"
     serial=$(tr -d '\r' <"$log")
@@ -1184,7 +1233,7 @@ shell_machine() {
         grep -qE "^wasm: $app\+wasi \([0-9]+ bytes\) was on disk \(optimized \(Cranelift\) code, [0-9a-f]{12}, sharing 1 modules\), loaded in [0-9]+ ms\$" <<<"$serial" ||
             fail "expected $app+wasi from the disk in the second boot"
     done
-    check_failures ""
+    check_failures "wasm: pl011 trapped: wasm trap: wasm \`unreachable\` instruction executed"
 }
 
 demos_machine() {
@@ -1353,7 +1402,7 @@ rm -rf "$results"
 
 cat <<'PASS'
 PASS: on four machines at once, the kernel booted, with init and the services precompiled in the boot image.
-- shell: two TypeScript apps shared one engine; the shell ran commands, Squire code, and programs from the disk, and carried on after its serial driver trapped; e2fsck found the disk whole, and a second boot compiled nothing and found the saved file.
+- shell: two TypeScript apps shared one engine; the shell ran commands, Squire code, and programs from the disk, and carried on after its serial driver trapped; e2fsck found the disk whole, and a second boot compiled nothing, found the saved file, and stopped a program with Ctrl-C.
 - demos: ping called pong over both kinds of link, and two endless spinners made progress while the shell answered.
 - tests: a rogue driver was refused, a page came over TLS, GC programs ran, a service took calls while others waited, OpenSSH logged in and ran programs, and traps in Winch's and Cranelift's code reached Wasmtime.
 - bare: with no network card and no disk, the shell started, said what was missing, restarted the machine and powered it off.

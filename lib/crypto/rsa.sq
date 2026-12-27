@@ -1,0 +1,114 @@
+// RSA (RFC 8017): checking signatures. Nothing here is secret.
+use @/hmac/Digest
+use @/modulus/Modulus
+use der/{INTEGER, NONE, OBJECT_ID, OCTET_STRING, Reader, SEQUENCE, encoded, is_number}
+
+/// How a signature is made as long as the key.
+pub enum Padding {
+    /// The older one, of PKCS #1 v1.5.
+    Pkcs1
+    /// PSS, with the same hash for the mask, and as many bytes of salt as the
+    /// hash has.
+    Pss
+}
+
+// How many bytes a key may have, all bits of the least ones used: smaller ones
+// are weak, and bigger ones take long to check (a way to keep a program busy).
+const LEAST = 256
+const MOST = 1024
+
+/// The most bytes of a key's power, for the same reason. All in use have 3.
+const MOST_POWER = 4
+
+/// The bytes of a key's numbers.
+record Key { modulus: Bytes, power: Bytes }
+
+/// The key in `der`, as PKCS #1 has it. None if it is badly encoded, or a kind
+/// that is not taken here.
+fn Key.parse(der: Bytes) -> Option<Key> {
+    let both = Reader(der)
+    let numbers = Reader(both.take(SEQUENCE)?)
+    let modulus = odd_number(numbers.take(INTEGER)?)?
+    let power = odd_number(numbers.take(INTEGER)?)?
+    if !both.is_done() || !numbers.is_done() || power.len() > MOST_POWER || power == bytes([1]) {
+        return None
+    }
+    if modulus.len() < LEAST || modulus.len() > MOST || (modulus.len() == LEAST && modulus[0] < 0x80) {
+        return None
+    }
+    Some(Key { modulus, power })
+}
+
+/// The bytes of the number with the contents `data`, if it is odd and more than
+/// 0.
+fn odd_number(data: Bytes) -> Option<Bytes> {
+    if !is_number(data) || data[0] >= 0x80 || data[data.len() - 1] & 1 == 0 { return None }
+    Some(if data[0] == 0 { data[1..data.len()] } else { data })
+}
+
+/// Whether `signature` is one of `message`, by the holder of the key `public`,
+/// which is in DER (PKCS #1) and has 2,048 to 8,192 bits.
+pub fn rsa_verify(padding: Padding, digest: Digest, public: Bytes, message: Bytes, signature: Bytes) -> Bool {
+    let Some(key) = Key.parse(public) else { return false }
+    if signature.len() != key.modulus.len() {
+        return false
+    }
+    let modulus = Modulus(key.modulus)
+    let Some(number) = modulus.read(signature) else { return false }
+    let padded = number.power(key.power).to_bytes()
+    let hashed = digest.of(message)
+    match padding {
+        .Pkcs1 => padded == pkcs1(digest, hashed, size: padded.len()),
+        .Pss => is_pss(digest, hashed, padded, modulus.bits - 1),
+    }
+}
+
+/// `hashed` as PKCS #1 v1.5 makes it `size` bytes long.
+fn pkcs1(digest: Digest, hashed: Bytes, size: Int) -> Bytes
+    requires size >= LEAST && hashed.len() == digest.size()
+{
+    // SHA-2 is 2.16.840.1.101.3.4.2.N.
+    let number = match digest {
+        .Sha256 => 1,
+        .Sha384 => 2,
+        .Sha512 => 3,
+    }
+    let id = encoded(OBJECT_ID, bytes([0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, number]))
+    let end = bytes(1) + encoded(SEQUENCE, encoded(SEQUENCE, id + NONE) + encoded(OCTET_STRING, hashed))
+    bytes([0, 1]) + bytes([0xff].repeat(size - 2 - end.len())) + end
+}
+
+/// Whether `padded`, a number of `bits` bits, is `hashed` as PSS has it: a salt
+/// after zeros and a 1, all masked, and a hash of that salt and `hashed`.
+fn is_pss(digest: Digest, hashed: Bytes, padded: Bytes, bits: Int) -> Bool
+    requires bits > 0 && padded.len() == bits / 8 + 1
+{
+    // With a whole number of bytes, the first is not part of it.
+    let whole = if bits % 8 == 0 { padded[1..padded.len()] } else { padded }
+    let top = 0xff >> (-bits & 7)
+    let size = hashed.len()
+    let mark = whole.len() - size - 1
+    let zeros = mark - size - 1
+    if zeros < 0 || (bits % 8 == 0 && padded[0] != 0) || int(whole[0]) > top || whole[whole.len() - 1] != 0xbc {
+        return false
+    }
+    let made = whole[mark..mark + size]
+    var data = unmasked(digest, data: whole[0..mark], seed: made)
+    data[0] &= u8(top)
+    let start = bytes(zeros) + bytes([1])
+    data[0..zeros + 1] == start && digest.of(bytes(8) + hashed + data[zeros + 1..mark]) == made
+}
+
+/// `data` without its mask, which is made from `seed` (MGF1).
+fn unmasked(digest: Digest, data: Bytes, seed: Bytes) -> Bytes
+    ensures result.len() == data.len()
+{
+    var out = bytes(data)
+    var mask = bytes(0)
+    for i in 0..data.len() {
+        let at = i % digest.size()
+        if at == 0 { mask = digest.of(seed + bytes([0, 0, 0, u8(i / digest.size())])) }
+        out[i] ^= mask[at]
+    }
+    out
+}

@@ -248,7 +248,17 @@ fn with_flow(
         for (interface, names) in [
             (
                 "test:streams/flow@0.1.0",
-                &["parts", "halves", "total", "first", "more", "both", "leave"][..],
+                &[
+                    "parts",
+                    "halves",
+                    "total",
+                    "first",
+                    "more",
+                    "both",
+                    "leave",
+                    "send",
+                    "stop-reading",
+                ][..],
             ),
             ("test:flow/answers@0.1.0", &["reply", "ask"]),
         ] {
@@ -437,6 +447,39 @@ fn a_call_goes_on_until_its_streams_are_written() {
     );
     let place = |line: &str| lines.iter().position(|l| l == line).expect("it printed that");
     assert!(place("leaving") < place("wrote 3"), "{lines:?}");
+}
+
+/// A pipe's Stream goes to the host as the component sends its parts, and says
+/// so if the sender stops.
+#[test]
+fn a_pipe_goes_to_the_host() {
+    with_flow(async |accessor, func| {
+        for (n, stops, said) in [
+            (0, false, "Ok(0)"),
+            (3, false, "Ok(21)"),
+            (0, true, "Err(\"it stopped\")"),
+            (3, true, "Err(\"it stopped\")"),
+        ] {
+            let got = call(accessor, func("send"), &[Val::U32(n), Val::Bool(stops)]).await;
+            assert_eq!(got, Val::String(said.into()));
+        }
+    });
+}
+
+/// Work that is stopped as it reads from the host leaves the stream, at
+/// whatever point.
+#[test]
+fn work_that_reads_from_the_host_stops() {
+    let turns = 0..12;
+    let lines = with_flow(async |accessor, func| {
+        for turns in turns.clone() {
+            let got = call(accessor, func("stop-reading"), &[Val::U32(turns)]).await;
+            assert_eq!(got, Val::String("false, Ok(5000)".into()));
+        }
+    });
+    // What never ran has no guard.
+    let stopped = vec!["total is done"; turns.len() - 1];
+    assert_eq!(lines, stopped);
 }
 
 #[test]

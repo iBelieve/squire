@@ -37,6 +37,10 @@
 //! }
 //! ```
 //!
+//! A file with a `fn run(args: List<Str>) -> Result<Nil, Str>` outside the
+//! blocks exports that too, as an app does: init runs it with the words that
+//! its graph has for the instance, to configure the service.
+//!
 //! The build generates the WIT package of the `interface` and `provide
 //! Name` blocks ([`wit`]), so components in any language can import it,
 //! and the component exports the `provide` blocks. A type a contract
@@ -273,6 +277,7 @@ impl<'a> Contract<'a> {
                 }
             }
             TypeExpr::Tuple(parts) => parts.iter().for_each(|p| self.named(p, out)),
+            TypeExpr::Lent(ty) => self.named(ty, out),
         }
     }
 
@@ -310,6 +315,7 @@ impl<'a> Contract<'a> {
             }
             TypeExpr::Fn(..) => false,
             TypeExpr::Tuple(parts) => parts.iter().any(|p| self.has_stream(p, seen)),
+            TypeExpr::Lent(ty) => self.has_stream(ty, seen),
         }
     }
 
@@ -332,6 +338,9 @@ impl<'a> Contract<'a> {
         let wrong = |why: &str| Err(format!("{context}: {why}"));
         match ty {
             TypeExpr::Fn(..) => wrong("a function value cannot cross a component boundary"),
+            TypeExpr::Lent(_) => {
+                wrong("only this component can be lent what a function gives: give it for good, without lent")
+            }
             TypeExpr::Tuple(parts) => {
                 let parts: Vec<String> = parts
                     .iter()
@@ -389,6 +398,11 @@ impl<'a> Contract<'a> {
                                 );
                             }
                         }
+                    }
+                    ("Secret", 1) => {
+                        return wrong(
+                            "a Secret cannot cross a component boundary, as nothing says what is on the other side: x.reveal() is what can",
+                        );
                     }
                     (name, 0) if self.types.contains_key(name) => wit_name(name)?,
                     (name, 0) if self.defined.contains(name) && name.contains('/') => {
@@ -706,7 +720,7 @@ impl<'a> Contract<'a> {
         let all = |items: &[At<Expr>]| items.iter().map(at).collect::<Result<Vec<_>, _>>();
         Ok(match value {
             Expr::Case(case) => Expr::Case(wit_case(case)?),
-            Expr::List(items, _) => Expr::List(all(items)?, Default::default()),
+            Expr::List(items) => Expr::List(all(items)?),
             Expr::Tuple(items) => Expr::Tuple(all(items)?),
             Expr::Call(case, args, _) => Expr::Call(
                 Box::new(at(case)?),

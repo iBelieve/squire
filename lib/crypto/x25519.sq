@@ -1,0 +1,73 @@
+// X25519, from RFC 7748: a shared secret from the curve
+// y^2 = x^3 + 486662 x^2 + x, modulo the prime 2^255 - 19. Only the x of points
+// are needed.
+use @/number25519/{KEY, Number}
+
+/// The x of the point with the x `point`, added to itself as often as `times`
+/// says: by the steps of RFC 7748, one for each bit, which are the same for a 0
+/// and a 1.
+fn multiple(times: Secret<Bytes>, point: Number) -> Number
+    requires times.len() == KEY
+{
+    // Two points, as a fraction each.
+    var x2 = Number(1); var z2 = Number(0); var x3 = point; var z3 = Number(1)
+    var is_swapped: Secret<Bool> = secret(false)
+    for i in 0..255 {
+        let at = 254 - i
+        let bit = !(times[at / 8] >> at % 8 & 1).equals(0)
+        let swap = bit ^ is_swapped
+        is_swapped = bit
+        let (x, other_x) = swap.pick(yes: (x3, x2), no: (x2, x3))
+        let (z, other_z) = swap.pick(yes: (z3, z2), no: (z2, z3))
+        let sum = x.plus(z)
+        let less = x.less(z)
+        let sum_squared = sum.times(sum)
+        let less_squared = less.times(less)
+        let both = sum_squared.less(less_squared)
+        let one = other_x.less(other_z).times(sum)
+        let two = other_x.plus(other_z).times(less)
+        x3 = one.plus(two).squared(1)
+        z3 = one.less(two).squared(1).times(point)
+        x2 = sum_squared.times(less_squared)
+        z2 = both.times(sum_squared.plus(both.times(Number(121_665))))
+    }
+    let (x, z) = is_swapped.pick(yes: (x3, z3), no: (x2, z2))
+    x.times(z.inverse())
+}
+
+/// `private`, as the standard has all private keys: a multiple of 8, with the
+/// same highest bit.
+pub fn clamped(private: Secret<Bytes>) -> Secret<Bytes>
+    requires private.len() == KEY
+    ensures result.len() == KEY
+{
+    var key = bytes(private)
+    key[0] &= 0xf8
+    key[31] = key[31] & 0x7f | 0x40
+    key
+}
+
+/// The public key of the private key `private`, 32 random bytes.
+pub fn x25519_public_key(private: Secret<Bytes>) -> Bytes
+    requires private.len() == KEY
+    ensures result.len() == KEY
+{
+    multiple(clamped(private), Number(9)).to_bytes().reveal()
+}
+
+/// The secret that the holder of `private` shares with that of the key
+/// `public`. None if that is one of the few that share the same with everybody,
+/// or has the wrong size.
+pub fn x25519_shared(private: Secret<Bytes>, public: Bytes) -> Option<Secret<Bytes>>
+    requires private.len() == KEY
+{
+    if public.len() != KEY {
+        return None
+    }
+    let shared = multiple(clamped(private), Number.read(secret(public))).to_bytes()
+    var bits: Secret<U8> = secret(0)
+    for byte in shared {
+        bits |= byte
+    }
+    if bits.equals(0).reveal() { None } else { Some(shared) }
+}

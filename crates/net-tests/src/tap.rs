@@ -1,5 +1,5 @@
-//! A TAP device: a network interface whose frames this program sends and
-//! receives.
+//! TAP and TUN devices: network interfaces whose frames, or packets, this
+//! program sends and receives.
 
 use std::ffi::{c_int, c_short, c_ulong};
 use std::fs::{File, OpenOptions};
@@ -10,24 +10,40 @@ use std::os::unix::fs::OpenOptionsExt;
 
 pub struct Tap(File);
 
+/// What goes through an interface.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    /// Ethernet frames.
+    Tap,
+    /// IP packets.
+    Tun,
+}
+
 impl Tap {
-    /// A new interface with `address` on a /24 network. It goes when this is
-    /// dropped. Needs root.
-    pub fn new(address: [u8; 4]) -> Result<Tap> {
+    /// A new interface called `name` with `address`, on the network of all
+    /// addresses that `mask` allows, which takes packets of `mtu` bytes. It
+    /// goes when this is dropped. Needs root.
+    pub fn new(kind: Kind, name: &str, address: [u8; 4], mask: [u8; 4], mtu: c_int) -> Result<Tap> {
         let tap = OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(libc::O_NONBLOCK)
             .open("/dev/net/tun")?;
-        let flags = (libc::IFF_TAP | libc::IFF_NO_PI) as c_short;
-        set(tap.as_raw_fd(), libc::TUNSETIFF, Value::Flags(flags))?;
+        let kind = if kind == Kind::Tap {
+            libc::IFF_TAP
+        } else {
+            libc::IFF_TUN
+        };
+        let flags = (kind | libc::IFF_NO_PI) as c_short;
+        set(name, tap.as_raw_fd(), libc::TUNSETIFF, Value::Flags(flags))?;
         // An interface's address is set through any IPv4 socket.
         let socket = UdpSocket::bind("0.0.0.0:0")?;
         let fd = socket.as_raw_fd();
-        set(fd, libc::SIOCSIFADDR, Value::Address(address))?;
-        set(fd, libc::SIOCSIFNETMASK, Value::Address([255, 255, 255, 0]))?;
+        set(name, fd, libc::SIOCSIFADDR, Value::Address(address))?;
+        set(name, fd, libc::SIOCSIFNETMASK, Value::Address(mask))?;
+        set(name, fd, libc::SIOCSIFMTU, Value::Mtu(mtu))?;
         let up = (libc::IFF_UP | libc::IFF_RUNNING) as c_short;
-        set(fd, libc::SIOCSIFFLAGS, Value::Flags(up))?;
+        set(name, fd, libc::SIOCSIFFLAGS, Value::Flags(up))?;
         Ok(Tap(tap))
     }
 
@@ -61,17 +77,19 @@ impl Tap {
 enum Value {
     Flags(c_short),
     Address([u8; 4]),
+    Mtu(c_int),
 }
 
-/// Set a property of the interface `squire0` with the request `request`.
-fn set(fd: RawFd, request: c_ulong, value: Value) -> Result<()> {
+/// Set a property of the interface `name` with the request `request`.
+fn set(name: &str, fd: RawFd, request: c_ulong, value: Value) -> Result<()> {
     // SAFETY: all zeros is a valid value of this plain C struct.
     let mut ifreq: libc::ifreq = unsafe { std::mem::zeroed() };
-    for (to, from) in ifreq.ifr_name.iter_mut().zip(b"squire0") {
+    for (to, from) in ifreq.ifr_name.iter_mut().zip(name.as_bytes()) {
         *to = *from as _;
     }
     match value {
         Value::Flags(flags) => ifreq.ifr_ifru.ifru_flags = flags,
+        Value::Mtu(mtu) => ifreq.ifr_ifru.ifru_mtu = mtu,
         Value::Address([a, b, c, d]) => {
             ifreq.ifr_ifru.ifru_addr = libc::sockaddr {
                 sa_family: libc::AF_INET as _,

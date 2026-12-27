@@ -213,10 +213,8 @@ fn stored(value: Value, affinity: Affinity) -> Value {
 
 /// The entry for `row`, or None if it has none.
 fn Keeper<F>.entry(self, row: Row) -> Result<Option<List<Value>>, Str> {
-    if let Some(filter) = self.filter {
-        if !filter.holds(row, false)? {
-            return Ok(None)
-        }
+    if let Some(filter) = self.filter and !filter.holds(row, false)? {
+        return Ok(None)
     }
     var values = []
     for part in self.parts {
@@ -655,10 +653,8 @@ pub fn Target<F>.update(self, given: Wanted, setter: Setter, over: Option<Confli
     // It can be written in another way: 'A' for 'a'.
     let id = self.id_of(old.values, old.rowid)
     let before = Row { other: list(other), around: self.around, ..self.row(old.values, old.rowid) }
-    if let Some(filter) = setter.filter {
-        if !filter.holds(before, false)? {
-            return Ok(nil)
-        }
+    if let Some(filter) = setter.filter and !filter.holds(before, false)? {
+        return Ok(nil)
     }
     let (changed, rowid) = setter.change(before, old)?
     var values = list(changed)

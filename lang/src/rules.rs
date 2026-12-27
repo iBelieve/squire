@@ -15,18 +15,6 @@ pub const KEEPER: &str = "(rules)";
 /// fails.
 pub const MAKER: &str = "new";
 
-/// Whether two types' rules, each in the function that checks them, say the
-/// same.
-pub fn same(a: Option<&FnDef>, b: Option<&FnDef>) -> bool {
-    let titles = |def: Option<&FnDef>| -> Vec<Rc<str>> {
-        def.into_iter()
-            .flat_map(rules)
-            .map(|rule| rule.title.clone())
-            .collect()
-    };
-    titles(a) == titles(b)
-}
-
 /// The rules that the function `def` checks.
 pub fn rules(def: &FnDef) -> impl Iterator<Item = &Contract> {
     def.body.stmts.iter().filter_map(|stmt| match &stmt.kind {

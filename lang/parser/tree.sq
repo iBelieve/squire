@@ -10,9 +10,17 @@ pub class Name {
     /// Its name in the whole program: its text, until something says
     /// otherwise.
     var means: Str,
+    /// Whether it defines a variable that lives in a box (boxes.sq).
+    var is_boxed: Bool,
+    /// Whether the checker found that it stands for a local's value, so that `means` is
+    /// nothing in the whole program.
+    var is_local: Bool,
 }
 
-pub fn Name.of(text: Str) -> Name { Name { text, means: text } }
+pub fn Name.of(text: Str) -> Name { Name.meaning(text, means: text) }
+
+/// The name `text`, which is `means` in the whole program.
+pub fn Name.meaning(text: Str, means: Str) -> Name { Name { text, means, is_boxed: false, is_local: false } }
 
 /// Two names are equal if they are written the same.
 impl Eq for Name { fn eq(self, other: Name) -> Bool { self.text == other.text } }
@@ -141,6 +149,8 @@ pub enum StmtKind {
     Yield(Expr),
     Break,
     Continue,
+    /// Go to the `otherwise` of the IfAll around it.
+    ToElse,
     Expr(Expr),
     /// A `requires` or `ensures`, among the statements of its function.
     Contract(Claim),
@@ -162,7 +172,9 @@ pub record Claim {
 pub record Fake { name: Str, at: Pos, end: U32, stmts: List<Stmt> }
 
 /// `T: Show + Eq`: a type parameter, and the traits it must have.
-pub record Generic { name: Str, traits: List<Name> }
+/// A type parameter. A function's can be `comptime`: it has a copy for each type it is
+/// called with (comptime.sq).
+pub record Generic { name: Str, traits: List<Name>, comptime: Bool = false }
 
 pub record TypeDef {
     name: Name,
@@ -234,13 +246,17 @@ pub record Function {
     end: U32,
 }
 
-pub record Param { name: Str, ty: Option<Type>, owned: Bool, default: Option<Expr> }
+/// A parameter. A function's can be `comptime`: it has a copy for each value it is called
+/// with, which the call gives as the program is built (comptime.sq).
+pub record Param { name: Str, ty: Option<Type>, owned: Bool, default: Option<Expr>, comptime: Bool = false }
 
 pub enum Type {
     Named { name: Name, args: List<Type> },
     /// `sync fn(Int) -> Str` if `is_sync`: one that cannot suspend.
     Fn { params: List<Type>, ret: Option<Type>, is_sync: Bool },
     Tuple(List<Type>),
+    /// `lent File`, which only a function's result can be.
+    Lent(Type),
 }
 
 /// An expression and where it is: for an operator where that is, for `x.f`
@@ -253,6 +269,17 @@ pub record Expr {
 }
 
 pub fn Expr.of(at: Pos, kind: ExprKind) -> Expr { Expr { at, kind, note: Note.new() } }
+
+/// What runs, once it is checked: the code that it is short for, if it is. (The loop over a
+/// Stream's own is in the note too, but it needs the Stream, which this has.)
+pub fn Expr.runs(self) -> ExprKind {
+    match (self.kind, self.note.means) {
+        // Its body once for each number.
+        (.For { comptime: true, .. }, Some(longer)) => longer.kind,
+        (.For { .. }, _) | (_, None) => self.kind,
+        (_, Some(longer)) => longer.kind,
+    }
+}
 
 pub enum ExprKind {
     Nil,
@@ -273,6 +300,9 @@ pub enum ExprKind {
     Not(Expr),
     Negative(Expr),
     Await(Expr),
+    /// `start f(x)`: run the call as a task of its own. The Call inside calls a function
+    /// that makes the call, with what that keeps for it (start.sq).
+    Start(Expr),
     /// `available Clock`: whether the interface is there.
     Available(Needed),
     Binary { op: Op, left: Expr, right: Expr },
@@ -285,11 +315,22 @@ pub enum ExprKind {
     /// The code of a function with an `ensures`: a `return` in it gives this
     /// its value.
     Body(List<Stmt>),
+    /// `defer { cleanup }`, and all of the function's code after it, which is a `body` as
+    /// above: `cleanup` runs once that ends (defers.sq).
+    Defer { body: List<Stmt>, cleanup: List<Stmt> },
     If { cond: Expr, then: List<Stmt>, otherwise: Option<Expr> },
+    /// An `if` that has an `else` and several conditions, of which some name things.
+    /// `all` is an if in an if for each, which has a `ToElse` where its condition is false.
+    IfAll { all: Expr, otherwise: Expr },
+    /// `within limit { body }`, the `all` of an `IfAll`: it goes to the `otherwise` once the time is
+    /// up (timed.sq).
+    Timed { limit: Expr, cleanup: Option<Expr>, body: List<Stmt> },
     While { cond: Expr, body: List<Stmt> },
     /// `at` is where the pattern is.
     WhileLet { at: Pos, pattern: Pattern, value: Expr, body: List<Stmt> },
-    For { name: Str, items: Expr, body: List<Stmt> },
+    /// A `comptime for` goes over a comptime type parameter's fields, or numbers known as the
+    /// program is built, and has its body once for each.
+    For { name: Str, items: Expr, body: List<Stmt>, comptime: Bool },
     Fn(Function),
     Interp(List<Part>),
     /// `Name { field: value, ..base }`: a record, or a case with named fields.

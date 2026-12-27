@@ -1,0 +1,8 @@
+6 2147483648 1 [1, 2, 4, 8] [1, 2, 4, 8] 18
+59 20 10 10.5 -3.0
+115 2 x", "y|z x|y", "z -9223372036854775808 5
+240 -1 65535 240
+---
+told 3
+[Parsed { words: ["a", "bb", "ccc"], longest: 3, kind: Short }, Parsed { words: ["comptime", "calls"], longest: 8, kind: Long(8) }] bb 3
+true
