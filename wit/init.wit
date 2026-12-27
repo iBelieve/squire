@@ -107,11 +107,11 @@ interface kernel {
     /// its lines with it). `links` says who provides each of its imports.
     /// Every import needs exactly one link: a component can use nothing it
     /// was not given. A name stays taken while an instance with it is alive.
-    /// If the component exports `squire:lifecycle/lifecycle`, its `start` runs first. `started` says
-    /// whether it runs now; an error is for a component that does not
-    /// compile, or links that are wrong. `on-trap` says what happens if it traps; a restarted
-    /// instance runs that `start` again (an error leaves it stopped),
-    /// and what `spawn` runs.
+    /// If the component exports `squire:lifecycle/lifecycle`, its `start` runs
+    /// first. `started` says whether it runs now; an error is for a component
+    /// that does not compile, or links that are wrong. `on-trap` says what
+    /// happens if it traps; a restarted instance runs that `start` again (an
+    /// error leaves it stopped), and what `spawn` runs.
     start: static func(name: string, component: borrow<component>, links: list<link>, on-trap: on-trap) -> result<tuple<instance, started>, string>;
 
     /// Call its `run` export (from the `squire:console/app` world) with
