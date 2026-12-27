@@ -1,0 +1,250 @@
+// Which functions take a record, a tuple or a small enum as its parts, and which give a
+// record so: callers often make those only for the call.
+//
+// Only a function that looks into the value takes it apart, and only one that makes the
+// record itself gives it apart: one that needs the value whole, or gives one that was there
+// already, would have to make it again. This goes by the function's code as the checker left
+// it, as its callers are compiled first. If that expects too much, the function still works:
+// unboxing.sq makes the value whole where it is needed.
+use @/compiler/Compiler
+use @/tree/{Expr, Function, Pattern, Stmt}
+use @/types/Ty
+use @/walk/{each_node, stmts}
+use @/whole/Whole
+use @/walk/Node
+
+/// How the function `name` takes values of the types `params`: the struct whose parts it takes,
+/// for each that it takes as its parts.
+pub fn Compiler.takes_apart(self, name: Str, params: List<Ty>) -> List<Option<Int>> {
+    params.iter().enumerate().map(fn(param) {
+        let (i, ty) = param
+        let whole = self.shapes.few_parts(ty)?
+        if self.checker.is_affine(ty) || !self.is_apart(name, i) { None } else { Some(whole.base) }
+    }).to_list()
+}
+
+/// How the function `name` gives a `ty` as its parts, if it does.
+pub fn Compiler.gives_apart(self, name: Str, ty: Ty) -> Option<Whole> {
+    let whole = self.shapes.few_parts(ty)?
+    // An enum that holds something, such as an Option, or a tuple is mostly made to be returned.
+    let is_named = whole.cases.len() == 0 && !(ty.open().unlent() is .Tuple(_))
+    if is_named && !self.is_apart(name, RESULT) { None } else { Some(whole) }
+}
+
+/// What is known of a parameter of a function, or of its result.
+pub enum Apart {
+    /// It is needed whole, or was there already.
+    Whole,
+    /// It is only looked into or made, if so are these too: each a function, and the number of a
+    /// parameter or RESULT.
+    If(List<(Str, Int)>),
+}
+
+/// In place of a parameter's number: the function's result.
+let RESULT = -1
+
+/// Whether the parameter `part` of the function `name` is only looked into, or its result made.
+fn Compiler.is_apart(self, name: Str, part: Int) -> Bool {
+    let start = (name, part)
+    var seen = Set.from([start].iter())
+    var pending = [start]
+    while pending.len() > 0 {
+        let one = pending.pop()
+        let .If(others) = self.known_apart(one.0, one.1) else {
+            self.apart[start] = .Whole
+            return false
+        }
+        for other in others {
+            if !seen.contains(other) {
+                seen.insert(other)
+                pending.push(other)
+            }
+        }
+    }
+    // Then nothing that it depends on is whole either.
+    self.apart[start] = .If([])
+    true
+}
+
+fn Compiler.known_apart(self, name: Str, part: Int) -> Apart {
+    if let Some(known) = self.apart.get((name, part)) {
+        return known
+    }
+    let Some(def) = self.defs.fns.get(name) else { return .Whole }
+    if part == RESULT {
+        self.apart[(name, part)] = result_of(def)
+    } else {
+        for (i, found) in looks(def).iter().enumerate() {
+            self.apart[(name, i)] = found
+        }
+    }
+    self.apart.get((name, part)).unwrap_or(.Whole)
+}
+
+// Parameters.
+
+/// What the function does with each of its parameters.
+fn looks(def: Function) -> List<Apart> {
+    let count = def.params.len()
+    let looks = Looks { names: def.params.iter().map(fn(param) { param.name }).to_list(), uses: [0].repeat(count), looks: [0].repeat(count), given: [] }
+    each_node(stmts(def.body), into_functions: false, fn(node) { looks.node(node) })
+    (0..count).iter().map(fn(i) {
+        if looks.uses[i] == 0 || looks.looks[i] < looks.uses[i] || def.note.boxed.contains(i) {
+            return Apart.Whole
+        }
+        Apart.If(looks.given.iter().filter(fn(one) { one.0 == i }).map(fn(one) { one.1 }).to_list())
+    }).to_list()
+}
+
+/// How a function uses its parameters.
+class Looks {
+    /// The names of the parameters.
+    names: List<Str>,
+    /// How many times it uses each, and how many of those only look into it.
+    var uses: List<Int>,
+    var looks: List<Int>,
+    /// The parameters that it passes on, each with where to.
+    var given: List<(Int, (Str, Int))>,
+}
+
+/// The number of the parameter that the expression names, if it does.
+fn Looks.param(self, expr: Expr) -> Option<Int> {
+    match expr.runs() {
+        .Var(name) | .Argument(name) => (0..self.names.len()).iter().find(fn(i) { self.names[i] == name.means }),
+        _ => None,
+    }
+}
+
+fn Looks.node(self, node: Node) {
+    match node {
+        .Expr(expr) => {
+            self.used(expr)
+            self.expr(expr)
+        }
+        .Stmt(Stmt { kind: .Unpack { pattern, value } | .LetElse { pattern, value, .. }, .. }) => self.matched(value, pattern.is_whole()),
+        .Stmt(Stmt { kind: .Fn(def), .. }) => self.within(def),
+        _ => {}
+    }
+}
+
+/// The code of a function in the function uses parameters as whole values.
+fn Looks.within(self, def: Function) {
+    each_node(stmts(def.body), into_functions: true, fn(node) {
+        if let .Expr(expr) = node {
+            self.used(expr)
+        }
+    })
+}
+
+fn Looks.used(self, expr: Expr) {
+    if let Some(i) = self.param(expr) {
+        self.uses[i] += 1
+    }
+}
+
+/// The value is matched with patterns, of which one can name all of it if `is_whole`.
+fn Looks.matched(self, value: Expr, is_whole: Bool) {
+    if !is_whole {
+        self.looked(value)
+    }
+}
+
+fn Looks.looked(self, value: Expr) {
+    if let Some(i) = self.param(value) {
+        self.looks[i] += 1
+    }
+}
+
+/// The expression looks into a value if it reads a field, matches the value, or passes it to
+/// another function.
+fn Looks.expr(self, expr: Expr) {
+    match expr.runs() {
+        .Field { base, .. } => self.looked(base),
+        .Match { subject, arms, .. } => self.matched(subject, arms.iter().any(fn(arm) { arm.pattern.is_whole() })),
+        .WhileLet { pattern, value, .. } => self.matched(value, pattern.is_whole()),
+        .Method { base, args, .. } => {
+            if let Some(.Method(called)) = expr.note.callee {
+                self.passed(called, [base] + expr.all_args(args))
+            }
+        }
+        .Call { callee, args } if expr.note.callee is None => {
+            if let Some(called) = callee.variable() {
+                self.passed(called, expr.all_args(args))
+            }
+        }
+        .Fn(def) => self.within(def),
+        _ => {}
+    }
+}
+
+fn Looks.passed(self, called: Str, args: List<Expr>) {
+    for (i, arg) in args.iter().enumerate() {
+        if let Some(param) = self.param(arg) {
+            self.looks[param] += 1
+            self.given.push((param, (called, i)))
+        }
+    }
+}
+
+/// Whether the pattern can name the whole value.
+fn Pattern.is_whole(self) -> Bool { match self { .Bind(_) | .Const(_) => true, .Or(either) => either.iter().any(fn(one) { one.is_whole() }), _ => false } }
+
+// Results.
+
+/// What gives the function's result.
+fn result_of(def: Function) -> Apart {
+    let made = Made { is_whole: false, by: [] }
+    made.block(def.body)
+    each_node(stmts(def.body), into_functions: false, fn(node) {
+        if let .Stmt(Stmt { kind: .Return(Some(value)), .. }) = node {
+            made.value(value)
+        }
+    })
+    if made.is_whole { .Whole } else { .If(made.by) }
+}
+
+/// Where a result comes from.
+class Made {
+    /// Whether some of it was there already.
+    var is_whole: Bool,
+    /// The functions whose results it is.
+    var by: List<(Str, Int)>,
+}
+
+/// It is the value of the block, if that has one.
+fn Made.block(self, body: List<Stmt>) {
+    match body.last() {
+        Some(Stmt { kind: .Expr(value), .. }) => self.value(value),
+        Some(Stmt { kind: .Return(_) | .Break | .Continue | .ToElse, .. }) => {}
+        _ => { self.is_whole = true }
+    }
+}
+
+fn Made.value(self, expr: Expr) {
+    match expr.runs() {
+        .Record { .. } => {}
+        .Block(body) | .Body(body) => self.block(body),
+        .If { then, otherwise: Some(other), .. } => {
+            self.block(then)
+            self.value(other)
+        }
+        .IfAll { all, otherwise } => {
+            self.value(all)
+            self.value(otherwise)
+        }
+        .Match { arms, .. } => for arm in arms { self.value(arm.body) },
+        _ => match expr.called() {
+            Some(called) => self.by.push((called, RESULT)),
+            None => { self.is_whole = true }
+        }
+    }
+}
+
+/// The function that a call or a method's call runs, if it is one known by name.
+fn Expr.called(self) -> Option<Str> {
+    match (self.note.callee, self.runs()) {
+        (Some(.Method(called) | .Static(called)), _) => Some(called),
+        (None, .Call { callee, .. }) => callee.variable(),
+        _ => None,
+    }
+}

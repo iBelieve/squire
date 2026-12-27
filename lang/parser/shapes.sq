@@ -202,13 +202,11 @@ fn Shapes.whole(self, ty: Int, parts: Option<Whole>) {
     }
 }
 
-/// How a function that gives a `ty` gives it as its parts, if it does: an enum that holds
-/// something, such as an Option, or a tuple, unless there are many. Those are mostly made to
-/// be returned and are looked into at once.
-pub fn Shapes.in_parts(self, ty: Ty) -> Option<Whole> {
+/// The parts of a `ty`, if they are few enough to pass instead of it, and more than one.
+pub fn Shapes.few_parts(self, ty: Ty) -> Option<Whole> {
     let made = match self.shape_of(ty.open().unlent())? {
         .Enum { base, .. } => base,
-        .Record { ty: made, .. } if ty.open().unlent() is .Tuple(_) => made,
+        .Record { ty: made, .. } => made,
         _ => return None,
     }
     let whole = self.m.wholes.get(made)?

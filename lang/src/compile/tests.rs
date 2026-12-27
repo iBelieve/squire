@@ -3516,8 +3516,10 @@ print(norm(origin, fn(n) { \"{n}\" }))";
     // The program's own: a generic function's copy, its parameters and
     // locals, the closure, main, run, globals, types and their fields.
     let norm = func("norm<Str>");
-    has(format!("local {norm}.0 p"));
-    has(format!("local {norm}.1 f"));
+    // It takes the point as its parts.
+    has(format!("local {norm}.0 p.x"));
+    has(format!("local {norm}.1 p.y"));
+    has(format!("local {norm}.2 f"));
     assert!(
         names
             .iter()
