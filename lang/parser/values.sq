@@ -400,16 +400,19 @@ fn Gen.index(self, expr: Expr, base: Expr, index: Expr) -> Result<Nil, Str> {
         self.emit(I64_ADD)
         return Ok(nil)
     }
-    let held = self.ends_after(base).map(fn(kept) { (self.local(self.val(kept)), kept) })
-    if let Some((whole, _)) = held {
-        self.emit(.LocalTee(whole))
+    if !self.c.checker.is_affine(ty) {
+        self.expr(index)?
+        return self.item_of(ty, is_sure: expr.note.has_index)
     }
-    // It ends too if the index leaves.
-    self.frames.push(match held { Some(one) => [one], None => [] })
-    self.expr(index)?
-    let _ = self.frames.pop()
-    self.item_of(ty, is_sure: expr.note.has_index)?
-    self.part_of(expr, held)
+    let whole = self.local(self.val(ty))
+    self.emit(.LocalTee(whole))
+    // A list made for this ends here, and too if the index leaves.
+    self.framed(fn() {
+        self.uses_place(base, at: whole, [index])?
+        self.expr(index)?
+        self.item_of(ty, is_sure: expr.note.has_index)?
+        self.part_of(expr, None)
+    })
 }
 
 /// The item of the `ty` on the stack at the index on it, which is in it if it `is_sure`.

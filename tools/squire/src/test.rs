@@ -820,6 +820,15 @@ mod tests {
         );
     }
 
+    /// A drop that runs as a test ends reads a global that never got a value.
+    #[test]
+    fn what_stays_unset_is_so_as_a_test_ends() {
+        let source = "use squire:clock/Clock\nresource Bus { at: U64 }\nresource Card { n: Int }\nlet card = Card { n: 1 }\nlet bus = Bus { at: Clock.now() }\nfn Card.drop(self) { print(bus.at) }\nfn run(_args: List<Str>) -> Result<Nil, Str> { Ok(nil) }\ntest \"ends\" { assert_eq(card.n, 1) }\n";
+        let shown = run(Source::from(source)).join("\n");
+        assert!(shown.contains("bus has no value yet"), "{shown}");
+        assert!(!shown.contains("differ"), "{shown}");
+    }
+
     /// A file that uses the clock and egress, with `rest`: its fakes and
     /// tests.
     fn with_egress(rest: &str) -> Source {

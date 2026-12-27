@@ -218,12 +218,13 @@
   (tag $fail (param (ref null $bytes)))
 
   ;; What the program owes a drop to later (`../parser/dropping.sq`,
-  ;; `Owed`): each list and its length. Fields a call replaced (the running
-  ;; task's: each task keeps its own), what globals held before, with
-  ;; fields replaced while other calls wait, and what a drop has left to
-  ;; drop; and the first failure of that drop.
+  ;; `OwedList`): each list and its length. What its owner is done with
+  ;; while something still uses it, and what a drop has left to drop; and
+  ;; the first failure of that drop.
   (global $owed_unowned (mut (ref null $owed_list)) (ref.null $owed_list))
   (global $owed_unowned_len (mut i32) (i32.const 0))
+  ;; Only the seed (`../parser/seed.wasm`) uses these two: it is from when
+  ;; what globals held dropped at the end. They go with the next seed.
   (global $owed_retired (mut (ref null $owed_list)) (ref.null $owed_list))
   (global $owed_retired_len (mut i32) (i32.const 0))
   (global $owed_work (mut (ref null $owed_list)) (ref.null $owed_list))

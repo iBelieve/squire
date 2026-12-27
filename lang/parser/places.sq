@@ -19,6 +19,17 @@ pub fn Expr.is_place(self) -> Bool {
     match self.kind { .Var(_) | .Argument(_) | .Field { .. } | .Index { .. } => true, _ => false }
 }
 
+/// Whether working it out, once it is checked, runs no code that could change a place.
+pub fn Expr.only_looks(self) -> Bool {
+    match self.kind {
+        .Nil | .Bool(_) | .Int(_) | .Float(_) | .Char(_) | .Str(_) | .Var(_) | .Argument(_) | .Case(_) => true,
+        .Binary { op: .Add | .Sub | .Mul | .Div | .Rem, left: a, right: b } | .Index { base: a, index: b } => a.only_looks() && b.only_looks(),
+        .Field { base: of, .. } | .Not(of) | .Negative(of) => of.only_looks(),
+        .Method { base, name: "len", .. } => self.note.callee is None | Some(.Builtin) && base.only_looks(),
+        _ => false,
+    }
+}
+
 /// The place it names, if it is one.
 pub fn Expr.place(self) -> Option<Place> {
     match self.kind {
