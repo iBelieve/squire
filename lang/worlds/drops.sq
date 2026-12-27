@@ -1,6 +1,6 @@
-// Resources in a world's file drop as in the REPL: one its top-level code
-// makes and does not keep at once, and what a global held once the
-// top-level code, or the export call, that gave it a new value ends.
+// Resources in a world's file drop as in a program: one its top-level code
+// makes and does not keep at once, and what a global held as it gets a new
+// value.
 world test:abi/drops
 
 resource File { name: Str }

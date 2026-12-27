@@ -299,31 +299,44 @@ fn Plan.field(self, expr: Expr, base: Expr, name: Str, to: Int) -> Result<Nil, S
     let of = self.value(base)?
     let (at, _) = self.field_of(base.ty(), name)?
     self.emit(.Field { of, at, to })
-    self.part_of(expr, base, of, to)
+    self.sees_part(expr, to)
+    // One that was made, or lent, just for this ends here.
+    if !base.stays() {
+        self.drop_made(base, of)
+    }
     Ok(nil)
 }
 
-/// What is at `to` is a part, which `expr` reads, of the value of `base`: that ends here if
-/// it was made, or lent, just for this.
-fn Plan.part_of(self, expr: Expr, base: Expr, of: Int, to: Int) {
+/// What is at `to` is a part, which `expr` reads, of another value.
+fn Plan.sees_part(self, expr: Expr, to: Int) {
     if self.may_own(expr.ty()) {
         self.emit(.Change(.Keep(if expr.note.borrows { .Lend(to) } else { .See(to) })))
     }
-    if !base.stays() {
-        self.drop_made(base, of)
+}
+
+/// The code uses what the place `expr` names, which is at `at`, until what it holds past here
+/// ends, and works out `next` meanwhile: that may replace it, which then drops only after. If
+/// it was made, or lent, just for this, that ends there; one that `is_found` as a step was not. If a call
+/// `uses` it, that is until the call is done.
+pub fn Plan.uses_place(self, expr: Expr, at: Int, next: List<Expr>, is_found: Bool = false, uses: Option<Int> = None) {
+    let stays = is_found || expr.stays()
+    if let Some(call) = uses {
+        self.emit(.Change(.Keep(.Pass { of: at, how: if stays { .Lent } else { .Made }, uses: call })))
+    } else if !stays {
+        self.hold(expr.ty(), at)
+    } else if !next.iter().all(Expr.only_looks) {
+        self.lend(expr.ty(), at)
     }
 }
 
 fn Plan.index(self, expr: Expr, base: Expr, index: Expr, to: Int) -> Result<Nil, Str> {
     let holds = self.held.len()
     let from = self.value_before(expr: base, next: [index])?
-    if !base.stays() {
-        self.hold(base.ty(), from)
-    }
+    self.uses_place(base, at: from, [index])
     let i = self.value(index)?
-    self.forget_held(holds)
     self.item(base.ty(), list: from, index: i, to)
-    self.part_of(expr, base, of: from, to)
+    self.sees_part(expr, to)
+    self.end_held(from: holds)
     Ok(nil)
 }
 

@@ -4,7 +4,8 @@
 // holds them (the arguments of the call that are resources) stays as it is while the loan
 // lasts. A loan lasts as long as what takes it: the statement, a `let`'s block, a match's arm.
 // Each expression whose value is one says so in its note, with the places that it is lent
-// from, so that the code generator counts the use and ends it.
+// from, so that the code generator counts the use and ends it. So does an item whose index runs
+// code (`xs[next()]`), which could replace the list: it is found first, and stays while it is read.
 use @/checker/Checker
 use @/notes/Note
 use @/own/UnsureUse
@@ -87,6 +88,19 @@ pub fn Checker.note_loan(self, expr: Expr) {
         if (expr.kind is .Field { .. } | .Index { .. }) {
             expr.note.borrows = true
         }
+    } else if expr.is_found_early() {
+        expr.note.is_lent = true
+        expr.note.borrows = true
+    }
+}
+
+/// Whether it is an item, or in one, whose index runs code: that may replace what the item is
+/// in, which then ends once the item is found. So who reads the item has a loan of it.
+fn Expr.is_found_early(self) -> Bool {
+    match self.kind {
+        .Field { base, .. } => base.is_found_early(),
+        .Index { base, index } => base.is_place() && (base.is_found_early() || !index.only_looks()),
+        _ => false,
     }
 }
 

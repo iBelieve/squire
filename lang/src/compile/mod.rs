@@ -31,10 +31,10 @@
 //! as `return`, `break`, `continue` or `?` leaves it. Moving a resource
 //! (`let`, `own` arguments, a block's value, a field) nulls the local it
 //! was in. A resource made just to be lent to a call, read or shown drops
-//! right after. What a field held drops as it is replaced, unless
-//! something still uses it: then once nothing does (`run_owners.sq`
-//! for the interpreter). A global's old value drops when the program ends. Each is kept
-//! in a list of what is owed until then (`Owed` in `dropping.sq`). A failing drop does
+//! right after. What a field or a global held drops as it is replaced,
+//! unless something still uses it: then once nothing does (`run_owners.sq`
+//! for the interpreter), and it is kept in a list of what is owed until
+//! then (`Compiler.owe` in `dropping.sq`). A failing drop does
 //! not stop the others: each runs in a `try_table`, and the first failure
 //! is thrown once all ran.
 //!

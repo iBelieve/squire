@@ -64,7 +64,12 @@ pub enum Held {
 pub class Place { var at: Int }
 
 /// Something defined at the top level: a variable or a function.
-pub class Global { name: Str, var value: Option<Value> }
+pub class Global {
+    name: Str,
+    var value: Option<Value>,
+    /// Whether what it holds drops as the program ends, or did.
+    var has_ended: Bool,
+}
 
 /// A variable that a closure shares with the code around it.
 pub class Box { var value: Value }
@@ -165,8 +170,8 @@ pub enum Maker {
 pub enum Change {
     /// Keep track of who owns a resource.
     Keep(Owner),
-    /// Set a global. What it held drops at the end, if `retires`.
-    Global { global: Global, from: Int, retires: Bool },
+    /// Set a global.
+    Global { global: Global, from: Int, old: Old },
     /// A new box, with nothing in it.
     Box(Int),
     Boxed { box: Int, from: Int },
@@ -180,6 +185,16 @@ pub enum Change {
     Share(Int),
     /// Give the list or Bytes in the place, or the Map its values, items of its own.
     OwnItems(Int),
+}
+
+/// What becomes of what a global held.
+pub enum Old {
+    /// Code has it, if it is a resource.
+    Taken,
+    /// It drops at once, but at a prompt once the input is done.
+    Drops,
+    /// It drops as the program ends.
+    Stays,
 }
 
 /// The steps that keep track of who owns a resource, and of what is lent.

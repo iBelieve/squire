@@ -103,9 +103,9 @@ fn Gen.call_built_in(self, expr: Expr, name: Str, args: List<Expr>) -> Result<Ni
     if is_place_form(name, args.len()) {
         let ty = self.ty(expr)
         return if let .Index { base, index } = args[0].runs() {
-            self.change_item(ty, list: base, index, args.get(1), is_sure: args[0].note.has_index)
+            self.framed(fn() { self.change_item(ty, list: base, index, args.get(1), is_sure: args[0].note.has_index) })
         } else {
-            self.change_place(ty, args)
+            self.framed(fn() { self.change_place(ty, args) })
         }
     }
     // `drop(x)`: end it now.
@@ -155,7 +155,9 @@ fn Gen.change_place(self, ty: Ty, args: List<Expr>) -> Result<Nil, Str> {
         .Field { base, name } => {
             let (made, _, index) = self.field_place(self.ty(base), name)?
             self.expr(base)?
-            Some((self.stash(.Ref(made)), made, index))
+            let object = self.stash(.Ref(made))
+            self.uses_place(base, at: object, args.iter().skip(1).to_list())?
+            Some((object, made, index))
         }
         _ => None,
     }
@@ -235,7 +237,9 @@ pub fn Gen.args(self, args: List<Expr>, owned: List<Bool>) -> Result<Passed, Str
     for (i, arg) in args.iter().enumerate() {
         let is_owned = owned.get(i) == Some(true)
         if late[i] {
-            changing.push((i, self.steps_to(arg)?))
+            let before = self.frames[self.frames.len() - 1].len()
+            changing.push((i, self.steps_to(arg, args)?))
+            temps.push_all(self.frames[self.frames.len() - 1].iter().skip(before).to_list())
         } else if is_owned {
             self.take(arg)?
         } else {
@@ -244,22 +248,26 @@ pub fn Gen.args(self, args: List<Expr>, owned: List<Bool>) -> Result<Passed, Str
         let ty = types[i]
         let local = self.stash(self.val(ty))
         locals.push(local)
+        if late[i] {
+            continue
+        }
         if self.c.checker.is_affine(ty) && (is_owned || !arg.stays()) {
             let kept = self.kept_type(arg)
             self.owns(local, kept)
             if !is_owned {
                 temps.push((local, kept))
             }
-        } else if !late[i] {
+        } else {
             let after = args.iter().skip(i + 1).to_list()
             self.lend(arg, at: local, ty, is_named: fn(name) { uses_name(exprs(after), name) })?
         }
     }
-    let Passed { lent, .. } = self.take_passed()
     for (i, steps) in changing {
         self.again(steps)?
         self.emit(.LocalSet(locals[i]))
+        self.lend(args[i], at: locals[i], types[i], is_named: fn(_) { true })?
     }
+    let Passed { lent, .. } = self.take_passed()
     for local in locals {
         self.emit(.LocalGet(local))
     }

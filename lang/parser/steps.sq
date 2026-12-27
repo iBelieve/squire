@@ -39,28 +39,31 @@ fn Expr.only_reads(self) -> Bool {
 /// Whether a list on the way to an item that changes, which `indexes` lead to, may get a
 /// second name after its items became its own: as an index is worked out, or one of `args`.
 /// Then code finds the item once more, by the same indexes, just before the change.
-pub fn shares_late(indexes: List<Expr>, args: List<Expr>) -> Bool { !(indexes + args).iter().all(fn(expr) { expr.only_reads() }) }
+fn shares_late(indexes: List<Expr>, args: List<Expr>) -> Bool { !(indexes + args).iter().all(fn(expr) { expr.only_reads() }) }
 
 /// Whether this, one of `args`, is an item that changes, on such a way.
 pub fn Expr.changes_late(self, args: List<Expr>) -> Bool { match self.steps() { Some(indexes) => shares_late(indexes, args), None => false } }
 
-/// Push the item `expr` of a list, which is to change where it is. Gives the lists on the
-/// way, the outermost first.
-pub fn Gen.steps_to(self, expr: Expr) -> Result<List<Step>, Str> {
+/// Push the item `expr` of a list, which is to change where it is, once `next` is worked out.
+/// Gives the lists on the way, the outermost first, which the innermost frame uses.
+pub fn Gen.steps_to(self, expr: Expr, next: List<Expr>) -> Result<List<Step>, Str> {
     let .Index { base, index } = expr.runs() else { return Err("not an item") }
+    let later = [index] + next
     let ty = self.ty(base)
     let val = self.val(self.ty(expr))
     let sites = self.can_suspend() && self.has_sites(expr)
     var steps: List<Step> = []
     let step = Step { list: self.local(self.val(ty)), index: self.local(self.val(self.ty(index))), ty }
     self.resumable(sites, Some(val), fn() {
-        if base.steps() is Some(_) {
-            steps = self.steps_to(base)?
+        let is_step = base.steps() is Some(_)
+        if is_step {
+            steps = self.steps_to(base, later)?
             self.keep_calling(ty, self.c.own_items(ty)?)
         } else {
             self.expr(base)?
         }
         self.emit(.LocalSet(step.list))
+        self.uses_place(base, at: step.list, later, is_found: is_step)?
         self.expr(index)?
         self.emit(.LocalSet(step.index))
         self.item_at(step, is_sure: expr.note.has_index)
@@ -73,14 +76,13 @@ pub fn Gen.steps_to(self, expr: Expr) -> Result<List<Step>, Str> {
 /// may have given a list on the way a second name, which is to keep its items as they are.
 pub fn Gen.again(self, steps: List<Step>) -> Result<Nil, Str> {
     for (n, step) in steps.iter().enumerate() {
-        if n > 0 {
-            self.emit(.LocalSet(step.list))
-        }
+        // Code uses the list that was there before until it is done.
+        let found = if n > 0 { self.stash(self.val(step.ty)) } else { step.list }
         if let Some(copy) = self.c.own_items(step.ty)? {
-            self.emit_all([.LocalGet(step.list), .Call(copy)])
+            self.emit_all([.LocalGet(found), .Call(copy)])
         }
         // The list may be shorter than when it was found.
-        self.item_at(step, is_sure: false)?
+        self.item_at(Step { list: found, ..step }, is_sure: false)?
     }
     Ok(nil)
 }
