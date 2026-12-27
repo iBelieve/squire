@@ -911,7 +911,7 @@ mod tests {
     use squire_sched::Signal;
     use squire_virtio::{Dma, Mmio, Region};
 
-    /// A platform, an interrupt and DMA memory that do nothing.
+    /// A platform, a clock, an interrupt and DMA memory that do nothing.
     struct Nothing;
 
     /// A virtio transport whose registers all read as this.
@@ -921,10 +921,13 @@ mod tests {
         fn now_ns(&self) -> u64 {
             0
         }
-        fn idle(&self, _: Option<u64>) {}
+        fn idle(&self, _: usize, _: Option<u64>, _: &dyn Fn() -> bool) {}
     }
 
     impl Platform for Nothing {
+        fn now_ns(&self) -> u64 {
+            0
+        }
         fn log(&self, _: core::fmt::Arguments<'_>) {}
         fn guest_line(&self, _: &str, _: &str) {}
         fn report(&self, _: &str, _: &str) {}

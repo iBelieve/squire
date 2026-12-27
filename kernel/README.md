@@ -8,14 +8,15 @@ A small `no_std` Rust kernel for aarch64. It boots, sets up memory, interrupts a
 2. It reads what machine it is on from the device tree. On a Raspberry Pi, it also asks the firmware for a framebuffer.
 3. It turns on the MMU with an identity map. Kernel code is read-only, and no page is ever writable and executable at once. Unmapped guard pages below the stacks turn an overflow into a clean panic.
 4. It sets up the frame allocator, the heap, the interrupt controller and a timer that ticks 100 times a second.
-5. It creates two Wasmtime engines: one for code from Winch, which compiles fast, and one for code from Cranelift, which runs fast.
-6. It loads the compiler component from the boot image and starts **init**, which follows a graph (`../system/boot.sqd`) to start everything else.
+5. It has the firmware start the other cores, up to 8 in all, which run tasks from then on (`src/cores.rs`). A Raspberry Pi keeps to one core for now.
+6. It creates two Wasmtime engines: one for code from Winch, which compiles fast, and one for code from Cranelift, which runs fast.
+7. It loads the compiler component from the boot image and starts **init**, which follows a graph (`../system/boot.sqd`) to start everything else.
 
 ## Running components
 
 The [`squire-runtime`](../crates/runtime) crate does most of this work: it compiles components, links and starts them, and restarts those that crash. The kernel gives it a console, a clock, devices and executable memory (`src/wasm.rs`).
 
-- **Scheduling:** everything runs as tasks on one core ([`squire-sched`](../crates/sched)). A component that waits lets others run. One that does not wait is preempted at the next timer tick.
+- **Scheduling:** everything runs as tasks on every core ([`squire-sched`](../crates/sched)). The cores take tasks from one queue, so a task can go on on another core than it began on. A component that waits lets others run. One that does not wait is preempted at the next timer tick.
 - **Memory:** each component instance has its own memory with a limit, so one cannot use up the kernel's heap. Native code checks the bounds of every access to a linear memory. A garbage-collected heap has 4 GiB of addresses of its own instead, of which only what it uses is mapped (`src/gc_heap.rs`), so an access past its end faults and needs no check.
 - **Traps:** a component that traps is stopped, or restarted if the graph says so. Native code traps by faulting, and the exception handler passes those faults to Wasmtime.
 - **Devices:** a driver gets only the device it is linked to. For the UART, that is a few registers and the interrupt (`src/devices.rs`). For a virtio device it is buffers and queues that the kernel owns, never a physical address ([`squire-virtio`](../crates/virtio)).
@@ -25,11 +26,13 @@ The [`squire-runtime`](../crates/runtime) crate does most of this work: it compi
 
 | File | What |
 | --- | --- |
-| `src/boot.s` | Entry point, EL2 to EL1, stack, `.bss` |
+| `src/boot.s` | Entry point of core 0 and of the others, EL2 to EL1, stack, `.bss` |
+| `src/cores.rs` | Starting the other cores, what each has of its own, interrupts between them |
 | `src/vectors.s`, `src/exceptions.rs` | Exception vector table and handlers |
 | `src/main.rs` | `kernel_main`: the boot sequence, the scheduler and the kernel's own task |
 | `src/mmu.rs` | Identity map, turning on the MMU (tables built by `paging.rs`), executable pages for native code |
 | `src/wasm.rs` | Wasmtime: platform hooks, the engines, executable code memory, and the console and clock for `squire-runtime` |
+| `src/schedule.rs` | The scheduler that every core runs, and its clock |
 | `src/output.rs` | `print!` and `println!`, to the serial console and the display |
 | `src/uart.rs` | PL011 serial console |
 | `src/framebuffer.rs` | The display, through the mailbox of the Raspberry Pi's firmware |
@@ -39,7 +42,7 @@ The [`squire-runtime`](../crates/runtime) crate does most of this work: it compi
 | `src/gic.rs`, `src/timer.rs` | Interrupt controller and timer |
 | `src/rtc.rs` | The date and time: what was set, or the real-time clock |
 | `src/power.rs`, `src/psci.rs`, `src/restart.rs`, `src/power_button.rs` | Power off and restart, through PSCI or a Raspberry Pi's power manager, and the power button |
-| `src/lib.rs`, `src/machine.rs`, `src/devicetree.rs`, `src/ranges.rs`, `src/bitmap.rs`, `src/cmdline.rs`, `src/console.rs`, `src/terminal.rs`, `src/paging.rs`, `src/bootimage.rs` | Hardware-independent code (what machine this is, the device tree reader, memory ranges, frame bitmap, command line, showing untrusted text, text on a display, translation tables, boot image tar reader), unit tested on the host |
+| `src/lib.rs`, `src/machine.rs`, `src/devicetree.rs`, `src/ranges.rs`, `src/bitmap.rs`, `src/cmdline.rs`, `src/console.rs`, `src/terminal.rs`, `src/paging.rs`, `src/bootimage.rs`, `src/spinlocks.rs` | Hardware-independent code (what machine this is, the device tree reader, memory ranges, frame bitmap, command line, showing untrusted text, text on a display, translation tables, boot image tar reader, Wasmtime's locks), unit tested on the host |
 | `font/` | The font for the display: the ASCII part of Spleen, by Frederic Cambus (BSD 2-Clause) |
 | `linker.ld` | Memory layout: the kernel is linked at `0x4020_0000`, where the `virt` machine loads it, as a position-independent executable; sections page aligned |
 
@@ -50,6 +53,7 @@ cargo run              # debug build: Squire code checks every contract as it ru
 cargo run --release    # leaves out the contracts that the compiler can prove
 SQUIRE_CMDLINE="test-exit-after=3" cargo run   # power off 3 seconds after init has finished
 SQUIRE_CMDLINE="-- system/demos.sqd system/boot.sqd" cargo run   # words after -- are init's arguments: the graphs to follow
+SQUIRE_CORES=1 cargo run         # a machine with one core, not four
 SQUIRE_GDB=1 cargo run # wait for gdb: gdb ../target/aarch64-unknown-none/debug/squire-kernel -ex 'target remote :1234'
 ```
 

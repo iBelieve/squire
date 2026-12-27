@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end test: build the kernel and the boot image, boot them in QEMU,
 # type into it and check the serial output. It boots four machines at the
-# same time, all but the last with a disk of its own. On each, init follows
+# same time, all but the last with a disk of its own, and all but the demos'
+# with four cores. On each, init follows
 # system/boot.sqd (the drivers, the store, the network and the shell),
 # and then:
 #
@@ -27,9 +28,10 @@
 #   Then no-console.sqd, the same hello without its console link, which
 #   init cannot start, and cache.sqd, which composes ping with pong again:
 #   the kernel finds it in its compile cache. With init done, both spinners
-#   must keep making progress, which only the timer preempting them allows,
-#   and the shell must answer meanwhile. This machine is apart because the
-#   spinners slow down everything else on it.
+#   must keep making progress, at the same time on this machine's two cores,
+#   and the shell must answer meanwhile, which only the timer preempting them
+#   allows. This machine is apart because the spinners slow down everything
+#   else on it.
 # - tests: virtio.sqd runs a virtio driver that misbehaves on purpose, on
 #   a second entropy device: the kernel refuses everything it tries, and
 #   resets the device before freeing a buffer the device had; it also
@@ -577,7 +579,7 @@ boot() {
     # The serial console is QEMU's stdin and stdout (-nographic): keys from
     # the typist, output to the log. The typist presses the power button
     # through QMP.
-    SQUIRE_CMDLINE="$cmdline" SQUIRE_IMAGE="$boot_image" SQUIRE_DISK="$disk" \
+    SQUIRE_CMDLINE="$cmdline" SQUIRE_IMAGE="$boot_image" SQUIRE_DISK="$disk" SQUIRE_CORES="$cores" \
         run_with_timeout "$timeout_s" "$root/tools/qemu-run.sh" "$kernel" \
         -qmp "unix:$typing/qmp.sock,server=on,wait=off" "$@" <&3 >"$log" 2>"$qemu_stderr" || status=$?
     touch "$typing/qemu-done"
@@ -1086,6 +1088,7 @@ first_boot() {
     expect_in_order "${expected_boot[@]}" "$@" \
         "power button: powering off once compiled code is saved" "ran " "test run complete"
     serial=$(tr -d '\r' <"$log")
+    has_line "cores: $cores" || fail "expected the kernel to run on $cores cores"
     grep -qE "^wasm: loaded the compiler component \([0-9]+ KiB of native aarch64 code\)" <<<"$serial" ||
         fail "expected the native compiler"
     check_precompiled
@@ -1237,7 +1240,9 @@ shell_machine() {
 }
 
 demos_machine() {
-    local app row beat spinner rounds lines after_init
+    local app row beat spinner rounds lines after_init busy
+    # As many as there are spinners.
+    cores=2
     first_boot demos "$demos_graphs" "${expected_demos[@]}"
     check_compiled "" "beat hello pong ping ping+pong spinner"
     check_failures "[init] cannot start hello: nothing is linked to its import squire:console/console@0.1.0
@@ -1266,6 +1271,10 @@ wasm: init failed: 1 step failed"
     # up.
     grep -qE "^ran [0-9]+s after init \([0-9]+ timer interrupts, [1-9][0-9]* preemptions\)\$" <<<"$serial" ||
         fail "expected the kernel to count preemptions after init"
+    # They ran at the same time, each on a core of its own.
+    busy=$(sed -nE 's/^cores: busy (.*)$/\1/p' <<<"$serial")
+    [[ "$busy" =~ ^([0-9]+)%\ ([0-9]+)%$ ]] || fail "expected how busy the two cores were after init"
+    ((BASH_REMATCH[1] >= 90 && BASH_REMATCH[2] >= 90)) || fail "expected two busy cores, not $busy"
     after_init=$(sed -n '/^wasm: init failed: /,$p' <<<"$serial")
     for spinner in spinner-1 spinner-2; do
         rounds=$(sed -n "s/^\[$spinner\] [0-9]* s: \([0-9]*\) rounds\$/\1/p" <<<"$after_init")
@@ -1360,7 +1369,9 @@ bare_machine() {
     disk="" # it has none
     SQUIRE_WITHOUT="net disk" boot "test-exit-after=$seconds -- system/boot.sqd" bare_typist
     serial=$(tr -d '\r' <"$log")
+    # (All cores start again too.)
     for want in \
+        "cores: 4" \
         "[init] left out virtio-blk: the machine has no virtio-blk" \
         "[init] left out disks: it needs squire:block/block-device@0.1.0: virtio-blk is not there: the machine has no virtio-blk" \
         "[init] started store (restarts if it traps): block-device <- disks, console <- kernel, wall-clock <- kernel" \
@@ -1384,6 +1395,7 @@ bare_machine() {
 
 # Boot the machines at the same time, and show what each did when it is done.
 testnet=
+cores=4
 results="$(mktemp -d -t squire-machines.XXXXXX)"
 machines=(shell demos tests bare)
 pids=()

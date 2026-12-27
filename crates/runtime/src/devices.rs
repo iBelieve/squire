@@ -233,7 +233,7 @@ impl Drop for Claim {
 }
 
 /// The most values `write32-each` writes in one call. It runs without a
-/// break (no other task runs meanwhile), so it has to be short.
+/// break (no other task gets its core meanwhile), so it has to be short.
 pub const MAX_EACH: usize = 4096;
 
 /// Whether the driver may write `value` to `register` of `device`.
@@ -368,14 +368,10 @@ mod tests {
 
     struct NoPlatform;
 
-    impl squire_sched::Clock for NoPlatform {
+    impl crate::Platform for NoPlatform {
         fn now_ns(&self) -> u64 {
             0
         }
-        fn idle(&self, _: Option<u64>) {}
-    }
-
-    impl crate::Platform for NoPlatform {
         fn log(&self, _: core::fmt::Arguments<'_>) {}
         fn guest_line(&self, _: &str, _: &str) {}
         fn report(&self, _: &str, _: &str) {}

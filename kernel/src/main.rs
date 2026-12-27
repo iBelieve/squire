@@ -8,7 +8,8 @@
 //! run everything else, and has the on-device compiler component compile what
 //! the boot image does not have as native code: with Winch first, and with
 //! Cranelift once it is worth it. Everything runs as tasks on the scheduler
-//! (`squire-sched`), and the timer preempts guests that run for longer than a
+//! (`squire-sched`), on every core that the firmware can start (`cores.rs`),
+//! and the timer preempts guests that run for longer than a
 //! tick. Drivers are components too: init can give one a device's registers and
 //! interrupt, such as the UART's input, or a virtio device, whose queues and
 //! DMA memory the kernel keeps.
@@ -19,7 +20,8 @@
 //!   at most (while the tasks it spawned keep running); also power off on
 //!   panic. Used by the end-to-end test in `tools/qemu-test.sh`, which
 //!   presses the power button sooner, once its typing is through. Before
-//!   powering off, the kernel prints what the timer did meanwhile.
+//!   powering off, the kernel prints what the timer and the cores did
+//!   meanwhile.
 //! - `test-no-rtc`: do without the real-time clock, as on a machine that has
 //!   none.
 //!
@@ -41,6 +43,7 @@ extern crate alloc;
 mod output;
 
 mod arch;
+mod cores;
 mod devices;
 mod exceptions;
 mod frame;
@@ -55,6 +58,7 @@ mod power_button;
 mod psci;
 mod restart;
 mod rtc;
+mod schedule;
 mod timer;
 mod uart;
 mod wasm;
@@ -64,9 +68,17 @@ use core::arch::global_asm;
 use spin::Once;
 use squire_kernel::{bootimage::BootImage, cmdline, machine, machine::Machine};
 use squire_runtime::PowerChange;
-use squire_sched::{Handle, Scheduler};
+use squire_sched::Handle;
 
-global_asm!(include_str!("boot.s"));
+global_asm!(
+    include_str!("boot.s"),
+    STACK_TOP = const cores::STACK_TOP,
+    EXCEPTION_STACK_TOP = const cores::EXCEPTION_STACK_TOP,
+    START_STACK_TOP = const cores::START_STACK_TOP,
+    START_MAIR = const cores::START_MAIR,
+    START_TTBR0 = const cores::START_TTBR0,
+    START_SCTLR = const cores::START_SCTLR,
+);
 global_asm!(include_str!("vectors.s"));
 
 /// Timer interrupts per second, which is also how often Wasmtime's epoch
@@ -77,6 +89,7 @@ const TICK_HZ: u64 = 100;
 /// and interrupts masked, with the device tree's address.
 #[unsafe(no_mangle)]
 extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
+    cores::init();
     // SAFETY: `boot.s` passes what the boot loader passed it, and the frame
     // allocator keeps that memory reserved forever.
     let tree = unsafe { machine::tree(dtb_ptr) };
@@ -148,8 +161,12 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
     arch::enable_irqs();
     println!("timer: {TICK_HZ} Hz, counter at {} Hz", timer::counter_freq());
 
+    let scheduler = schedule::init();
+    scheduler.spawn(change_power_when_asked(scheduler.clone(), exit_after));
+    cores::start(&machine);
+    println!("cores: {}", cores::running());
+
     wasm::init();
-    let mut scheduler = Scheduler::new(wasm::clock());
     let boot = match &machine.initrd {
         Some(initrd) => {
             // SAFETY: the boot loader loaded the boot image here; the frame
@@ -157,7 +174,7 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
             let bytes =
                 unsafe { core::slice::from_raw_parts(initrd.start as *const u8, initrd.end - initrd.start) };
             let args: Vec<&str> = cmdline::program_args(machine.bootargs).collect();
-            match wasm::boot(BootImage::new(bytes), &args, scheduler.handle()) {
+            match wasm::boot(BootImage::new(bytes), &args, scheduler.clone()) {
                 Ok(boot) => Some(boot),
                 Err(e) => panic!("cannot load the boot image: {e:?}"),
             }
@@ -167,9 +184,8 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
             None
         }
     };
-    let handle = scheduler.handle();
-    handle.spawn(change_power_when_asked(handle.clone(), exit_after));
-    scheduler.handle().spawn(async move {
+    let handle = scheduler.clone();
+    scheduler.spawn(async move {
         if let Some(boot) = boot
             && let Err(e) = boot.await
         {
@@ -177,15 +193,16 @@ extern "C" fn kernel_main(dtb_ptr: usize) -> ! {
         }
         INIT_FINISHED.call_once(|| Counts::now(&handle));
     });
-    scheduler.run();
-    unreachable!("the kernel's own task never finishes");
+    schedule::run(0)
 }
 
-/// What the timer has done so far.
+/// What the timer and the cores have done so far.
 struct Counts {
     ns: u64,
     ticks: u64,
     preemptions: u64,
+    /// For how long each core has waited for something to do.
+    waited: [u64; cores::MAX_CORES],
 }
 
 impl Counts {
@@ -194,6 +211,7 @@ impl Counts {
             ns: scheduler.now_ns(),
             ticks: timer::ticks(),
             preemptions: squire_runtime::preemptions(),
+            waited: schedule::waited(),
         }
     }
 }
@@ -213,7 +231,7 @@ const SAVE_LIMIT_NS: u64 = 30_000_000_000;
 /// the power button, or by a component) and compiled code is saved, or, with
 /// `test-exit-after`, power off `exit_after` seconds after init has finished
 /// at the latest. Whatever else runs is cut off. In a test run it prints
-/// what the timer did since init finished. Until then, the kernel prints
+/// what the timer and the cores did since init finished. Until then, the kernel prints
 /// nothing once init has finished: the console is the shell's.
 async fn change_power_when_asked(scheduler: Handle, exit_after: Option<u64>) {
     let mut save_deadline = None;
@@ -249,6 +267,12 @@ async fn change_power_when_asked(scheduler: Handle, exit_after: Option<u64>) {
                 end.ticks - start.ticks,
                 end.preemptions - start.preemptions,
             );
+            print!("cores: busy");
+            for core in 0..cores::running() {
+                let waited = end.waited[core].saturating_sub(start.waited[core]);
+                print!(" {}%", 100 - (waited * 100 / (end.ns - start.ns).max(1)).min(100));
+            }
+            println!();
         }
         println!("test run complete, {}", change.doing());
     } else {

@@ -13,7 +13,7 @@
 //! drives the transport and owns their queues (`squire-virtio`), with DMA
 //! memory from the frame allocator ([`FrameDma`]).
 
-use crate::{frame, gic, output};
+use crate::{frame, gic, output, schedule};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec::Vec;
@@ -290,6 +290,6 @@ pub fn handle_irq(intid: u32) -> bool {
         return false;
     };
     gic::disable(intid);
-    signal.raise();
+    schedule::raise(signal);
     true
 }

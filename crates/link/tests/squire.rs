@@ -2,11 +2,13 @@
 //! writes, one changes on the way, and one reads; and several components that
 //! provide one interface to another.
 
+mod common;
+
+use common::run;
 use squire_link::{Callee, Cleanups, Links};
-use squire_sched::{Clock, Handle, Scheduler};
+use squire_sched::Handle;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::Arc;
 use wasmtime::component::{Component, Instance, Linker};
 use wasmtime::{Engine, Result, Store};
 
@@ -104,7 +106,7 @@ provide Reader {
     fn ahead() -> Str {
         let before = await one_part()
         // The source hears of it once it has a turn.
-        for _ in 0..100 { await yield_now() }
+        while Source.stats_now() == before { await yield_now() }
         "{before}; {Source.stats_now()}"
     }
 
@@ -235,18 +237,6 @@ provide Reader {
     }
 }
 "#;
-
-struct HostClock(Instant);
-
-impl Clock for HostClock {
-    fn now_ns(&self) -> u64 {
-        self.0.elapsed().as_nanos() as u64
-    }
-
-    fn idle(&self, _until: Option<u64>) {
-        std::thread::yield_now();
-    }
-}
 
 /// The store data of every component here.
 struct Data {
@@ -465,23 +455,4 @@ fn a_squire_component_uses_every_provider() {
         Ok(())
     };
     run(test).unwrap();
-}
-
-/// Run `test` in a scheduler, until it is done, or for half a minute: a
-/// stream that nobody moves would wait forever.
-fn run<F: Future<Output = Result<()>> + Send + 'static>(test: impl FnOnce(Handle) -> F) -> Result<()> {
-    let start = Instant::now();
-    let mut scheduler = Scheduler::new(Box::leak(Box::new(HostClock(start))));
-    let result = Arc::new(Mutex::new(None));
-    let (done, test) = (result.clone(), test(scheduler.handle()));
-    scheduler
-        .handle()
-        .spawn(async move { *done.lock().unwrap() = Some(test.await) });
-    loop {
-        scheduler.step();
-        if let Some(result) = result.lock().unwrap().take() {
-            return result;
-        }
-        assert!(start.elapsed().as_secs() < 30, "the test hangs");
-    }
 }
