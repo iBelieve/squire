@@ -106,7 +106,7 @@ mod tests {
         // Within the shared budget, but not the maker's own.
         assert!(maker.allocate(size).unwrap().is_err());
         assert_eq!(left(&budget), 3 * APP_MEMORY - size as usize - OVERHEAD);
-        drop(other.allocate(size).unwrap().unwrap());
+        assert!(other.allocate(size).unwrap().is_ok());
         // The other holds it as the maker goes.
         let shared = maker.links.shared_buffers().get(buffer.rep()).unwrap();
         let held = other.links.shared_buffers().insert(shared).unwrap();

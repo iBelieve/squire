@@ -766,18 +766,18 @@ expected_boot=(
     # (paint, in Rust, joined into it), and two apps with windows, in Squire.
     "wasm: virtio-gpu ("
     "[virtio-gpu] virtio-gpu driver ready: 1280x800"
-    "[init] started virtio-gpu (restarts if it traps): console <- kernel, device <- kernel virtio-gpu"
+    "[init] started virtio-gpu (restarts if it traps): console <- kernel, device <- kernel virtio-gpu, memory <- kernel"
     "wasm: virtio-input ("
     "[virtio-input] virtio-input driver ready: QEMU Virtio Tablet"
     "[init] started virtio-input (restarts if it traps): console <- kernel, first <- kernel virtio-input, second <- kernel virtio-input-2"
     "wasm: compositor ("
     "[compositor] showing windows on a 1280x800 screen"
-    "[init] started compositor (restarts if it traps): console <- kernel, display <- virtio-gpu, keyboard <- virtio-input, pointer <- virtio-input, timer <- kernel"
+    "[init] started compositor (restarts if it traps): console <- kernel, display <- virtio-gpu, keyboard <- virtio-input, memory <- kernel, pointer <- virtio-input, timer <- kernel"
     "wasm: sketch ("
-    "[init] started sketch: console <- kernel, windows <- compositor"
+    "[init] started sketch: console <- kernel, memory <- kernel, windows <- compositor"
     "[init] spawned sketch"
     "wasm: counter ("
-    "[init] started counter: console <- kernel, windows <- compositor"
+    "[init] started counter: console <- kernel, memory <- kernel, windows <- compositor"
     "[init] spawned counter"
 )
 
