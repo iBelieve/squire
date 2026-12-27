@@ -13,14 +13,14 @@ let TYPES = [
 ].join("\n")
 
 /// The files with the fixes of the first one's errors made, and the codes of the errors that
-/// stay.
-fn fixed(session: Session, files: List<(Str, Str)>) -> (Str, List<Str>) {
+/// stay. With `called`, what others call, what the program does not use is an error too.
+fn fixed(session: Session, files: List<(Str, Str)>, called: Option<List<Str>> = None) -> (Str, List<Str>) {
     var text = files[0].1
     while true {
         let of = sources([("", text)] + files.slice(start: 1, end: files.len()))
         let checking = session.fork()
         let found = match checking.read(of, Set(), tests: false, "") {
-            Ok(_) => match checking.files(None, wants_all: true) { Ok(_) => [], Err(e) => e.problems },
+            Ok(_) => match checking.files(None, wants_all: true) { Ok(_) => checking.program().problems(called, repeated: false), Err(e) => e.problems },
             Err(problems) => problems,
         }
         let fixes = found.iter().map(fn(one) { fix(code: classify(one.message), message: one.message, one.at, text) }).flatten().to_list()
@@ -81,6 +81,92 @@ test "a var that never changes becomes a let" {
     all_fixed([
         ("fn f() -> Int {{ var x = 1; x }}", "fn f() -> Int {{ let x = 1; x }}"),
     ])
+}
+
+test "a let that code changes becomes a var" {
+    all_fixed([
+        ("fn f(xs: List<Int>) -> Int {{ let n: Int = 0; for x in xs {{ n += x }}; n }}", "fn f(xs: List<Int>) -> Int {{ var n: Int = 0; for x in xs {{ n += x }}; n }}"),
+        ("fn f() -> Int {{ let n = 1; let g = fn() {{ n = 2 }}; g(); n }}", "fn f() -> Int {{ var n = 1; let g = fn() {{ n = 2 }}; g(); n }}"),
+        ("fn f() -> Int {{ let n = 1; replace(n, 2) + n }}", "fn f() -> Int {{ var n = 1; replace(n, 2) + n }}"),
+        // The one around it, of several.
+        ("fn f(b: Bool) -> Int {{ if b {{ let n = 1; return n }}; let n = 2; n += 1; n }}", "fn f(b: Bool) -> Int {{ if b {{ let n = 1; return n }}; var n = 2; n += 1; n }}"),
+        ("fn f() -> Int {{ let xs = [1]; xs.push(2); xs.len() }}", "fn f() -> Int {{ var xs = [1]; xs.push(2); xs.len() }}"),
+        ("fn f() -> Int {{ let m = Map(); m.insert(1, 2); m.len() }}", "fn f() -> Int {{ var m = Map(); m.insert(1, 2); m.len() }}"),
+        ("fn f() -> Int {{ let m = Map.from([(1, 2)].iter()); m.insert(1, 2); m.len() }}", "fn f() -> Int {{ var m = Map.from([(1, 2)].iter()); m.insert(1, 2); m.len() }}"),
+        ("fn f(ys: List<Int>) -> Int {{ let xs = ys.iter().to_list(); xs.push(2); xs.len() }}", "fn f(ys: List<Int>) -> Int {{ var xs = ys.iter().to_list(); xs.push(2); xs.len() }}"),
+        // A file's own.
+        ("let count = [1].len()\nfn f() -> Int {{ if count < 3 {{ count += 1 }}; count }}", "var count = [1].len()\nfn f() -> Int {{ if count < 3 {{ count += 1 }}; count }}"),
+    ])
+}
+
+test "a let that code changes becomes a var: not always" {
+    all_left([
+        ("fn f(n: Int) -> Int {{ n = 2; n }}", "cannot-change"),
+        ("fn f() {{ for i in 0..3 {{ i = 0 }} }}", "cannot-change"),
+        // A var takes nothing apart.
+        ("fn f() -> Int {{ let (a, b) = (1, 2); a = 3; a + b }}", "cannot-change"),
+        ("const N = 1\nfn f() -> Int {{ N = 2; N }}", "cannot-change"),
+        // The parameter or the item, not the file's.
+        ("let n = [1].len()\nfn f(n: Int) -> Int {{ n = 2; n }}\nfn g() -> Int {{ n }}", "cannot-change"),
+        ("let n = [1].len()\nfn f(n: Int) -> Int\n    requires n > 0\n{{\n    n = 2\n    n\n}}\nfn g() -> Int {{ n }}", "cannot-change"),
+        ("let n = [1].len()\nfn f(o: Option<Int>) {{ if let Some(n) = o {{ n += 1 }} }}\nfn g() -> Int {{ n }}", "cannot-change"),
+        // Which list changes is a choice.
+        ("fn f(ys: List<Int>) -> Int {{ let xs = ys; xs.push(2); xs.len() }}", "frozen-list"),
+        ("fn g(ys: List<Int>) -> List<Int> {{ ys }}\nfn f(ys: List<Int>) -> Int {{ let xs = g(ys); xs.push(2); xs.len() }}", "frozen-list"),
+        ("record Q {{ xs: List<Int> }}\nfn f(q: Q) -> Int {{ let xs = q.xs; xs.push(2); xs.len() }}", "frozen-list"),
+        ("fn f(ys: List<List<Int>>) -> Int {{ let xs = ys[0]; xs.push(2); xs.len() }}", "frozen-list"),
+        ("fn f(xs: List<Int>) {{ xs.push(2) }}", "frozen-list"),
+    ])
+}
+
+test "a match gets arms for what it misses" {
+    all_fixed([
+        ("fn f(h: Hue) -> Int {{ match h {{ .Red => 1 }} }}", "fn f(h: Hue) -> Int {{ match h {{ .Red => 1, .Blue(_) => todo(), .Both {{ .. }} => todo() }} }}"),
+        ("fn f(h: Hue) -> Int {{\n    match h {{\n        .Red => 1,\n        .Both {{ a, b }} => {{\n            a + b\n        }}, // Two.\n        // No more.\n    }}\n}}", "fn f(h: Hue) -> Int {{\n    match h {{\n        .Red => 1,\n        .Both {{ a, b }} => {{\n            a + b\n        }}, // Two.\n        .Blue(_) => todo(),\n        // No more.\n    }}\n}}"),
+        ("fn f(o: Option<Int>) -> Int {{\n    match o {{\n        Some(1) => 1\n        None => 2\n    }}\n}}", "fn f(o: Option<Int>) -> Int {{\n    match o {{\n        Some(1) => 1\n        None => 2\n        Some(_) => todo()\n    }}\n}}"),
+        ("fn f(s: Str) -> Int {{ match s {{ \"a\" => 1, }} }}", "fn f(s: Str) -> Int {{ match s {{ \"a\" => 1, _ => todo() }} }}"),
+        ("fn f(n: U8, p: P) -> Int {{ match (n, p) {{ (0..100 | 120.., P {{ x: 1, .. }}) => 1, (_, P {{ x: 2, y }}) => y }} }}", "fn f(n: U8, p: P) -> Int {{ match (n, p) {{ (0..100 | 120.., P {{ x: 1, .. }}) => 1, (_, P {{ x: 2, y }}) => y, (_, P {{ .. }}) => todo() }} }}"),
+    ])
+}
+
+test "a match gets arms for what it misses: not always" {
+    // What to write for the record is not known where it has another name.
+    let left = "use @/a/P as Q\nfn f(q: Q) -> Int {{ match q {{ Q {{ x: 1 }} => 1 }} }}\nprint(f)"
+    assert_eq(fixed(begun(), [("", left), ("a", "pub record P {{ x: Int }}")]), (left, ["not-exhaustive"]))
+    all_left([
+        // The range may be what is wrong: `0..=9`.
+        ("fn f(n: Int) -> Int {{ match n {{ ..9 => 0, 10.. => 1 }} }}", "not-exhaustive"),
+    ])
+}
+
+test "functions that nothing calls go" {
+    let session = begun()
+    let end = "fn run() {{}}\n"
+    for (before, after) in [
+        ("/// Doc,\n/// and more.\nfn a(n: Int) -> Int\n    requires n > 0\n{{\n    // Why.\n    b(n)\n}}\n\n/// B.\nfn b(n: Int) -> Int {{ n }} // One.\n\n{end}", end),
+        ("{end}\n/// Doc.\nfn a() {{\n}}", end),
+        ("fn run() {{}}\nfn a() {{}}\nfn P.b(self) -> Int {{ self.x }}\nrecord P {{ x: Int }}\nfn c() -> P {{ P {{ x: 1 }} }}\nlet _p = c()\n", "fn run() {{}}\nrecord P {{ x: Int }}\nfn c() -> P {{ P {{ x: 1 }} }}\nlet _p = c()\n"),
+    ] {
+        assert_eq((before, fixed(session, [("", before)], called: Some(["run"]))), (before, (after, [])))
+    }
+}
+
+test "functions that nothing calls go: not always" {
+    let session = begun()
+    for (code, errors) in [
+        // The comment may be of both.
+        ("// Two.\nfn a() {{}}\nfn run() {{}}", ["unused-code"]),
+        ("fn a() {{}}; fn run() {{}}", ["unused-code"]),
+        ("fn run() {{}}; fn a() {{}}", ["unused-code"]),
+        // They name each other.
+        ("fn a() -> Int {{ b() }}\nfn b() -> Int {{ a() }}\nfn run() {{}}", ["unused-code", "unused-code"]),
+        // What is not written yet may call it.
+        ("fn a() {{}}\nfn run() {{ todo() }}", ["unused-code"]),
+        ("const N = 1\nfn run() {{}}", ["unused-code"]),
+        ("fn a() {{}}\nfn run() {{}}\ntest \"a\" {{ a() }}", ["test-only"]),
+    ] {
+        assert_eq((code, fixed(session, [("", code)], called: Some(["run"]))), (code, (code, errors)))
+    }
 }
 
 test "a dropped value says so, unless it holds an error" {

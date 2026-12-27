@@ -148,3 +148,8 @@ test "a library's pub function with comptime parameters is for others" {
     // Nothing says which trait's method code that is not checked calls.
     assert_eq(of("{show}\npub fn other<comptime T>(_x: T) -> Int {{ 1.shown() }}\ntrait A {{ fn shown(self) -> Int }}\ntrait B {{ fn shown(self) -> Int }}\nimpl A for Int {{ fn shown(self) -> Int {{ self }} }}\nimpl B for Str {{ fn shown(self) -> Int {{ 1 }} }}", ""), [])
 }
+
+test "what is not written yet may use the rest" {
+    let program = begun().checked(sources([("", "fn f() {{}}\nfn g() {{ todo() }}")])).program()
+    assert_eq(program.problems(Some(["g"]), repeated: false)[0].message, "nothing calls f yet, and there is a todo() left: call it there, or delete it")
+}

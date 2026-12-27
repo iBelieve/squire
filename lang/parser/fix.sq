@@ -4,7 +4,9 @@
 // Only some errors have one: those where what to write follows from the error, and leaves
 // what the program does as it was. An error with a choice in it (copy the list, or take it
 // with `own`) has none, nor does one that is likely to have found a mistake, which its fix
-// would hide: a dropped `Result` or `s.trim()`, or arguments that look swapped.
+// would hide: a dropped `Result` or `s.trim()`, or arguments that look swapped. The value of
+// one of the program's own functions is not dropped either, not even if the function changes
+// something: it may say how that went, as a `Result` does, and only its author knows.
 //
 // `fix` works from an error as `squire check` prints it (its place and its message) and the
 // text of its file, split into tokens. So the checker knows nothing of fixes, and one that
@@ -107,6 +109,9 @@ fn offset(text: Str, pos: Pos) -> Option<Int> {
 
 /// Where the line that has the byte `at` ends, without what ends it.
 fn line_end(text: Str, at: Int) -> Int { text.byte_find_from("\n", at).unwrap_or(text.byte_len()) }
+
+/// Where the line that has the byte `at` starts.
+fn line_start(text: Str, at: Int) -> Int { match text.byte_slice(start: 0, end: at).rsplit_once("\n") { Some((before, _)) => before.byte_len() + 1, None => 0 } }
 
 /// Where the line after the one that has the byte `at` starts, or the text ends.
 fn next_line(text: Str, at: Int) -> Int { min(line_end(text, at) + 1, text.byte_len()) }
@@ -306,6 +311,22 @@ fn Code.fix(self, code: Str, message: Str) -> Option<Changes> {
         "unused-value" => self.unused_value(message),
         "argument-names" => self.argument_name(message),
         "needs-await" => self.needs_await(message),
+        "cannot-change" => {
+            let name = match between(text: message, before: "", after: " cannot change: define it with var") {
+                Some(name) => name,
+                None => between(text: message, before: " changes ", after: ", so define it with var")?,
+            }
+            self.make_var(self.let_of(name)?)
+        }
+        "frozen-list" => {
+            let at = self.let_of(between(text: message, before: "", after: " is not a var, so the ")?)?
+            // Another list may have a name of its own, or be a part of something: to change that
+            // one or a copy is a choice.
+            if self.is_new_list(at) { self.make_var(at) } else { None }
+        }
+        "not-exhaustive" => self.missing_arm(message),
+        // Not if there is a todo() left, which the message says then: that code may call it.
+        "unused-code" => self.unused_function(between(text: message, before: "nothing calls ", after: ": call it, or delete it")?),
         "undefined" => self.case_dot(message),
         _ => None,
     }
@@ -375,6 +396,150 @@ fn Code.in_pattern(self, from: Int, name: Str) -> Option<(List<Int>, Int, Int)> 
         end = self.end(end + 1, ends)?
     }
     Some((names, first, end))
+}
+
+fn Code.make_var(self, at: Int) -> Option<Changes> { Some(Changes { title: "make it a var", changes: [self.instead(at, "var")] }) }
+
+/// The `let` of the variable `name` that code here means, if it gives just that name one value.
+fn Code.let_of(self, name: Str) -> Option<Int> {
+    let around = self.braces(self.here)
+    let lets = (0..self.tokens.len()).iter().filter(fn(i) { self.is_a(i, .Let) && self.is_name(i + 1, name) && self.tok(i + 2) is Some(.Assign | .Colon) }).to_list()
+    // One in a block around this, before it. Nothing in there can have its name again.
+    let is_around = fn(i: Int) { match self.braces(i).first() { Some(open) => i < self.here && around.contains(open), None => false } }
+    if let Some(found) = lets.iter().find(is_around) {
+        return Some(found)
+    }
+    // Or one of the file, unless a parameter or a pattern may have the name here.
+    if (self.item_start(around.last().unwrap_or(self.here))..self.here).iter().any(fn(i) { self.is_name(i, name) && self.may_define(i) }) {
+        return None
+    }
+    lets.iter().find(fn(i) { self.around(to: i, from: 0) is None })
+}
+
+/// Where the function whose body opens at token `open` starts, which may be lines before, as
+/// contracts go between; or if it is something else, that or what is before it.
+fn Code.item_start(self, open: Int) -> Int {
+    let line = self.last(open, Tok.ends_line).unwrap_or(-1) + 1
+    let starts = fn(i: Int) { self.is_a(i, .Fn) && self.tok(i - 1) is None | Some(.Newline | .Semi | .Pub) }
+    (0..line + 1).rev().find(starts).unwrap_or(line)
+}
+
+/// Whether the name at token `i` may be a new one, as in `fn(n)`, `for n in` or `Some(n) =>`.
+/// It may also be a use of one, as in `print(n)`.
+fn Code.may_define(self, i: Int) -> Bool {
+    self.tok(i - 1) is Some(.Let | .Var) || self.tok(i + 1) is Some(.RParen | .RBracket | .RBrace | .Comma | .Colon | .In | .Pipe | .FatArrow | .If)
+}
+
+/// Whether the `let` at token `at` is of a list, a Map, a Set or Bytes made right there.
+fn Code.is_new_list(self, at: Int) -> Bool {
+    let Some(assign) = self.next(at, fn(tok) { tok == .Assign }) else { return false }
+    let first = assign + 1
+    let Some(end) = self.end(first, Tok.ends_line) else { return false }
+    let last = end - 1
+    let Some(open) = self.around(to: last, from: first) else { return false }
+    if self.is_a(last, .RBracket) {
+        return open == first
+    }
+    let .Name(called) = self.tokens[open - 1].tok else { return false }
+    if !self.is_a(last, .RParen) {
+        return false
+    }
+    if self.is_a(open - 2, .Dot) {
+        return called is "copy" | "to_list" | "repeat" || (called == "from" && open - 3 == first && self.tok(first) is Some(.Name("Map" | "Set")))
+    }
+    open - 1 == first && called is "Map" | "Set" | "list" | "bytes"
+}
+
+/// A match gets an arm for what it misses, which says that it is not written yet.
+fn Code.missing_arm(self, message: Str) -> Option<Changes> {
+    let pattern = if message.contains("does not cover every ") { "_" } else { between(text: message, before: "this match does not cover ", after: ": add an arm for it")? }
+    if !self.knows(pattern) {
+        return None
+    }
+    // The error is at its last arm.
+    let open = self.around(to: self.here, from: 0)?
+    let head = self.last(open, fn(tok) { tok == .Match })?
+    if self.end(head + 1, fn(tok) { tok == .LBrace }) != Some(open) {
+        return None
+    }
+    let close = self.end(self.here, fn(_tok) { false })?
+    if self.ends_early(from: open, to: close, pattern) {
+        return None
+    }
+    let last = self.previous(close)?
+    let has_comma = self.is_a(last, .Comma)
+    let arm = "{pattern} => todo()"
+    let end = int(self.tokens[last].end)
+    let change = if last + 1 == close {
+        Change { start: end, end, new: if has_comma { " {arm}" } else { ", {arm}" } }
+    } else {
+        // On a line of its own, after a comment on the last arm's.
+        let at = line_end(self.text, end)
+        let line = self.text.byte_slice(start: line_start(self.text, self.start_of(self.here)), end: self.start_of(self.here))
+        let indent = line.byte_slice(start: 0, end: line.byte_len() - line.trim_start().byte_len())
+        Change { start: at, end: at, new: "\n{indent}{arm}{if has_comma { "," } else { "" }}" }
+    }
+    Some(Changes { title: "add an arm for {pattern}", changes: [change] })
+}
+
+/// Whether `pattern` has a number that a range from token `from` to `to` ends before, like the 9
+/// of `..9`: that may have to be `..=9`.
+fn Code.ends_early(self, from: Int, to: Int, pattern: Str) -> Bool {
+    let Some(of) = all_tokens(pattern) else { return false }
+    let is_range = fn(tok: Option<Tok>) { tok is Some(.DotDot | .DotDotEq) }
+    (0..of.tokens.len()).iter().any(fn(i) {
+        let tok = of.tokens[i].tok
+        (tok is .Int(_) | .Char(_)) && !is_range(of.tok(i - 1)) && !is_range(of.tok(i + 1)) && (from..to).iter().any(fn(j) { self.is_a(j, .DotDot) && self.is_a(j + 1, tok) })
+    })
+}
+
+/// Whether the file calls each record in `pattern` by that name.
+fn Code.knows(self, pattern: Str) -> Bool {
+    let Some(of) = all_tokens(pattern) else { return false }
+    (0..of.tokens.len()).iter().all(fn(i) {
+        let .Name(name) = of.tokens[i].tok else { return true }
+        // A case's, a field's or `_`.
+        if of.is_a(i - 1, .Dot) || of.is_a(i + 1, .Colon) || name is "_" | "Some" | "None" | "Ok" | "Err" {
+            return true
+        }
+        (0..self.tokens.len()).iter().any(fn(j) { self.is_name(j, name) && self.is_a(j + 1, .LBrace) })
+    })
+}
+
+/// The function `name`, which nothing calls, goes with its doc comment.
+fn Code.unused_function(self, name: Str) -> Option<Changes> {
+    let from = self.here
+    let word = if self.is_a(from, .Pub) { from + 1 } else { from }
+    if !self.is_a(word, .Fn) || self.around(to: from, from: 0) is Some(_) || !(self.tok(from - 1) is None | Some(.Newline)) {
+        return None
+    }
+    // Its contracts may be on lines before its body.
+    var end = self.end(word, Tok.ends_line)?
+    while !self.is_a(end - 1, .RBrace) || self.is_a(self.next(end, fn(tok) { tok != .Newline }).unwrap_or(end), .LBrace) {
+        end = self.end(end + 1, Tok.ends_line)?
+    }
+    if self.is_a(end, .Semi) {
+        return None
+    }
+    let text = self.text
+    var start = line_start(text, self.start_of(from))
+    let above = fn(at: Int) { if at == 0 { "" } else { text.byte_slice(start: line_start(text, at - 1), end: at - 1).trim() } }
+    while above(start).starts_with("///") {
+        start = line_start(text, start - 1)
+    }
+    // Another comment there may be of more than this.
+    if above(start).starts_with("//") {
+        return None
+    }
+    var stop = next_line(text, self.start_of(end))
+    // The blank line after it too, or at the end of the file, those before it.
+    if above(start) == "" && text.byte_slice(start: stop, end: line_end(text, stop)).trim() == "" {
+        stop = next_line(text, stop)
+    }
+    while stop == text.byte_len() && start > 0 && above(start) == "" {
+        start = line_start(text, start - 1)
+    }
+    Some(Changes { title: "delete {name}", changes: [Change { start, end: stop, new: "" }] })
 }
 
 /// `let _ =` goes before a call whose value nothing takes.

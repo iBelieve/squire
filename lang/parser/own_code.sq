@@ -20,15 +20,17 @@ pub class OwnCode {
     originals: List<Placed>,
     /// The variables that hold a resource: that they are there does something.
     holding: List<Str>,
+    /// Whether some of the program is not written yet.
+    has_todo: Bool,
     /// Those of its files, once something asked.
     var tokens: Option<List<Token>>,
 }
 
 /// That of a program that was checked, whose files are `sources`.
-pub fn OwnCode.new(sources: Sources, program: List<Placed>, originals: List<Placed>, holding: List<Str>) -> OwnCode {
+pub fn OwnCode.new(sources: Sources, program: List<Placed>, originals: List<Placed>, holding: List<Str>, has_todo: Bool) -> OwnCode {
     let is_own = fn(one: Placed) { !one.in_library && one.file < sources.files.len() }
     let code = program.iter().filter(is_own).to_list()
-    OwnCode { sources, originals: originals.iter().filter(is_own).to_list(), holding, code: code.sort_by(fn(one) { one.stmt.at.line }), tokens: None }
+    OwnCode { sources, originals: originals.iter().filter(is_own).to_list(), holding, has_todo, code: code.sort_by(fn(one) { one.stmt.at.line }), tokens: None }
 }
 
 fn OwnCode.tokens(self) -> List<Token> {
@@ -44,7 +46,7 @@ pub fn OwnCode.repeats(self, lines: U32) -> List<Repeat> { repeats(self.tokens()
 /// What is wrong with it besides what the checker finds: what it does not use, if `called`
 /// says what other components call, and repeats that are too long, if `repeated`.
 pub fn OwnCode.problems(self, called: Option<List<Str>>, repeated: Bool) -> List<Problem> {
-    let left = match called { Some(names) => unused(self.sources, self.code + self.originals, called: names, holding: self.holding), None => [] }
+    let left = match called { Some(names) => unused(self.sources, self.code + self.originals, called: names, holding: self.holding, has_todo: self.has_todo), None => [] }
     let repeats = if repeated { errors(self.tokens(), self.code.iter().map(fn(one) { one.stmt }).to_list()) } else { [] }
     left + repeats
 }

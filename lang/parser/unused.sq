@@ -65,8 +65,9 @@ class Reached {
 
 /// What is wrong with `program`, a program's own checked code with its tests: what it does not
 /// use. `called` names what other components call, with the types that they know, and `holding`
-/// the variables that hold a resource.
-pub fn unused(sources: Sources, program: List<Placed>, called: List<Str>, holding: List<Str>) -> List<Problem> {
+/// the variables that hold a resource. With `has_todo` some of it is not written yet, which
+/// may be what uses the rest.
+pub fn unused(sources: Sources, program: List<Placed>, called: List<Str>, holding: List<Str>, has_todo: Bool) -> List<Problem> {
     let is_given = Set.from((called + holding).iter())
     let items = program.iter().map(fn(one) { Item.new(one, sources, is_given) }).to_list()
     let search = Search.new(items)
@@ -91,6 +92,8 @@ pub fn unused(sources: Sources, program: List<Placed>, called: List<Str>, holdin
                 }
                 if search.is_named_in(name, items: dead.items, but: i) {
                     "only unused code {verb}s {shown}: delete it too"
+                } else if has_todo {
+                    "nothing {verb}s {shown} yet, and there is a todo() left: {verb} it there, or delete it"
                 } else {
                     "nothing {verb}s {shown}: {verb} it, or delete it"
                 }
