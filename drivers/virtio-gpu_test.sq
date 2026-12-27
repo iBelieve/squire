@@ -77,16 +77,28 @@ fake Gpu {
         Ok(nil)
     }
 
-    fn Backing.write_rows(self, offset: U32, stride: U32, row_len: U32, data: Bytes) {
-        var at = int(offset)
-        var from = 0
-        while from < data.len() {
-            self.pixels.set_bytes(at, data[from..from + int(row_len)])
-            at += int(stride)
-            from += int(row_len)
+    fn Backing.copy_rows(self, offset: U32, stride: U32, row_len: U32, rows: U32, pixels: SharedBuffer) {
+        for row in 0..int(rows) {
+            let from = pixels.read(offset: u32(row) * row_len, len: row_len)
+            self.pixels.set_bytes(int(offset) + row * int(stride), from)
         }
     }
 }
+
+fake Memory {
+    resource SharedBuffer { var bytes: Bytes }
+
+    fn allocate(size: U32) -> Result<SharedBuffer, Str> { Ok(SharedBuffer { bytes: bytes(int(size)) }) }
+
+    fn SharedBuffer.size(self) -> U32 { u32(self.bytes.len()) }
+
+    fn SharedBuffer.read(self, offset: U32, len: U32) -> Bytes { self.bytes[int(offset)..int(offset + len)] }
+
+    fn SharedBuffer.write(self, offset: U32, data: Bytes) { self.bytes.set_bytes(int(offset), data) }
+}
+
+/// A buffer with `pixels` in it.
+fn shared(pixels: Bytes) -> SharedBuffer { SharedBuffer { bytes: bytes(pixels) } }
 
 /// The type of each request the GPU got, after the first `skip`.
 fn kinds(skip: Int) -> List<Int> {
@@ -105,9 +117,9 @@ test "it shows a resource the size of the first screen" {
 test "a drawn rectangle lands in its rows and is copied and shown" {
     let _ = Display.size()?
     let before = requests.len()
-    var pixels = bytes(2 * 3 * BPP)
+    var pixels = bytes(2 * 3 * BPP + 5)
     for i in 0..pixels.len() { pixels[i] = u8(i + 1) }
-    Display.draw(Area { x: 5, y: 7, width: 2, height: 3 }, pixels)?
+    Display.draw(Area { x: 5, y: 7, width: 2, height: 3 }, shared(pixels))?
     assert_eq(kinds(before), [TRANSFER_TO_HOST_2D, RESOURCE_FLUSH])
     let offset = u64((7 * 64 + 5) * BPP)
     assert_eq(TransferRequest.from_bytes(requests[before], 0)?, TransferRequest { x: 5, y: 7, width: 2, height: 3, offset, resource: RESOURCE, padding: 0 })
@@ -123,12 +135,12 @@ test "a rectangle off the screen, empty or of the wrong size never reaches the G
     let _ = Display.size()?
     let before = requests.len()
     for (x, y, w, h) in [(60, 0, 8, 1), (0, 47, 1, 2), (0, 0, 0, 1), (0, 0, 1, 0)] {
-        match Display.draw(Area { x: u32(x), y: u32(y), width: u32(w), height: u32(h) }, bytes(w * h * BPP)) {
+        match Display.draw(Area { x: u32(x), y: u32(y), width: u32(w), height: u32(h) }, shared(bytes(w * h * BPP))) {
             Ok(_) => assert(false, "{w}x{h} at ({x}, {y})"),
             Err(e) => assert(e.contains("is not on a 64x48 screen"), e),
         }
     }
-    assert_eq(Display.draw(Area { x: 0, y: 0, width: 2, height: 2 }, bytes(15)), Err("15 bytes for a 2x2 rectangle (4 bytes a pixel)"))
+    assert_eq(Display.draw(Area { x: 0, y: 0, width: 2, height: 2 }, shared(bytes(15))), Err("15 bytes for a 2x2 rectangle (4 bytes a pixel)"))
     assert_eq(requests.len(), before)
 }
 

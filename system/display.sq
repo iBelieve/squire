@@ -1,4 +1,5 @@
 package squire:gfx@0.1.0
+use squire:shared/Memory
 
 /// A screen: pixels in, nothing out (the graphics milestone).
 ///
@@ -16,9 +17,9 @@ interface Display {
     /// The screen's size. The screen is black until something is drawn.
     fn size() -> Result<Dimensions, Str>
 
-    /// Show `pixels` in `area`: rows from the top, each from the left, 4
-    /// bytes a pixel: red, green, blue, and one that is ignored. An error
-    /// if the area is empty, goes off the screen, or `pixels` is not its
-    /// width * height * 4 bytes.
-    fn draw(area: Area, pixels: Bytes) -> Result<Nil, Str>
+    /// Show the pixels at the start of `pixels` in `area`: rows from the
+    /// top, each from the left, 4 bytes a pixel: red, green, blue, and one
+    /// that is ignored. An error if the area is empty, goes off the screen,
+    /// or takes more bytes than `pixels` has.
+    fn draw(area: Area, pixels: SharedBuffer) -> Result<Nil, Str>
 }

@@ -5,10 +5,12 @@ package squire:paint@0.1.0;
 /// Shapes and text into pixels: what the compositor cannot do quickly in
 /// Squire yet, done by vello_cpu and parley (Linebender's Rust crates).
 ///
-/// It keeps nothing between calls and sees nothing but what it is given:
-/// no screen, no windows, no devices. Every function returns a result, so
-/// a caller gets an error, not a trap, if it traps.
+/// It keeps nothing between calls but images, and sees nothing but what it
+/// is given: no screen, no windows, no devices. Every function returns a
+/// result, so a caller gets an error, not a trap, if it traps.
 interface paint {
+  use squire:shared/memory@0.1.0.{shared-buffer};
+
   /// A rectangle, in pixels.
   record rect {
     x: s32,
@@ -35,14 +37,19 @@ interface paint {
     height: s32,
   }
 
+  /// An image's size, in pixels.
+  record image-size {
+    width: u32,
+    height: u32,
+  }
+
   /// What to draw, in order: each over the ones before it.
   variant shape {
     /// A rectangle in one colour, its corners rounded by `radius`.
     fill(shape-fill),
     /// A line of text, the top left corner of its line at (`x`, `y`).
     text(shape-text),
-    /// Pixels: `place.width` by `place.height`, rows from the top, 4
-    /// bytes a pixel, red, green, blue and one that is ignored.
+    /// The image kept as `image`, which has the size of `place`.
     image(shape-image),
     /// Draw only inside this rectangle (and inside the clip before,
     /// if any) until the `Unclip` that matches it.
@@ -69,17 +76,28 @@ interface paint {
   /// The fields of `shape`'s `image`.
   record shape-image {
     place: rect,
-    pixels: list<u8>,
+    image: u32,
   }
 
   /// How much room `text` takes on one line in `font`. An empty line
   /// still has a line's height.
   measure: func(text: string, font: font) -> result<text-size, string>;
 
-  /// Draw `shapes` and return the pixels of `area`: rows from the top,
-  /// 4 bytes a pixel, red, green, blue and 255. Shapes are in the same
-  /// coordinates as `area`. An error if `area` is empty or bigger than
-  /// 4096 pixels each way, an image is not its size, or a clip is not
-  /// closed.
-  draw: func(area: rect, shapes: list<shape>) -> result<list<u8>, string>;
+  /// Keep a copy of `pixels` as `image`, a number the caller chooses, in
+  /// place of what it was, until `forget`: `size.width` by `size.height`,
+  /// rows from the top, 4 bytes a pixel, red, green, blue and one that is
+  /// ignored. So a scene can be drawn again without its images crossing
+  /// each time. An error if `pixels` is not that size, a side is not 1 to
+  /// 4096 pixels, or all images would come to more than 32 MiB.
+  keep: func(image: u32, size: image-size, pixels: borrow<shared-buffer>) -> result<_, string>;
+
+  /// Let `image` go, if there is one.
+  forget: func(image: u32) -> result<_, string>;
+
+  /// Draw `shapes`, and write the pixels of `area` at the start of `into`:
+  /// rows from the top, 4 bytes a pixel, red, green, blue and 255. Shapes
+  /// are in the same coordinates as `area`. An error if `area` is empty,
+  /// bigger than 4096 pixels each way or than `into`, an image is not
+  /// kept or not its size, or a clip is not closed.
+  draw: func(area: rect, shapes: list<shape>, into: borrow<shared-buffer>) -> result<_, string>;
 }

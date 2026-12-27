@@ -15,6 +15,8 @@ package squire:ui@0.1.0;
 /// returns what came in it, which may be nothing. The compositor reads the
 /// keyboard and the pointer while an app waits, for every window.
 interface windows {
+  use squire:shared/memory@0.1.0.{shared-buffer};
+
   /// A canvas's size, in pixels.
   record canvas-size {
     width: u32,
@@ -91,9 +93,10 @@ interface windows {
     show: func(nodes: list<node>) -> result<_, string>;
     /// Paint the canvas with this id: rows from the top, each from the
     /// left, 4 bytes a pixel: red, green, blue, and one that is ignored.
+    /// The canvas has its own copy: `pixels` is the app's again after this.
     /// An error if it is not a canvas in the tree shown or `pixels` is not
     /// its size.
-    paint: func(id: u32, pixels: list<u8>) -> result<_, string>;
+    paint: func(id: u32, pixels: borrow<shared-buffer>) -> result<_, string>;
     /// What the person did in this window since the last call, after
     /// waiting up to `timeout_ns` nanoseconds (at most 50 ms) for
     /// something.

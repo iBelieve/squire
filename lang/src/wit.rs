@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use wit_parser::{
-    FunctionKind, InterfaceId, PackageId, Resolve, Type, TypeDefKind, TypeId, WorldItem, WorldKey,
+    FunctionKind, InterfaceId, PackageId, Resolve, Type, TypeDefKind, TypeId, TypeOwner, WorldItem, WorldKey,
 };
 
 mod api;
@@ -791,6 +791,26 @@ pub fn package_file(source: impl Into<Source>, path: &str, resolve: Resolve) -> 
     package_file_in(&source, path, resolve, true).map_err(|e| source.locate(e))
 }
 
+/// The resources of the interfaces that `uses` name, for
+/// [`crate::export::wit`].
+fn used_resources(resolve: &Resolve, uses: &[Use]) -> Result<crate::export::Used, String> {
+    let mut used = HashMap::new();
+    for one in uses.iter().filter(|one| !one.every) {
+        let at = |e: String| format!("line {}: {e}", one.line);
+        let id = package(resolve, &one.package, one.version.as_deref()).map_err(at)?;
+        let name = &resolve.packages[id].name;
+        let version = name.version.as_ref().map(|v| format!("@{v}")).unwrap_or_default();
+        for (wanted, _) in &one.interfaces {
+            let (wit, iface) = interface(resolve, id, &type_name(wanted)).map_err(at)?;
+            let path = format!("{}:{}/{wit}{version}", name.namespace, name.name);
+            let types = resolve.interfaces[iface].types.iter();
+            let resources = types.filter(|(_, t)| matches!(resolve.types[**t].kind, TypeDefKind::Resource));
+            used.extend(resources.map(|(resource, _)| (type_name(resource), path.clone())));
+        }
+    }
+    Ok(used)
+}
+
 /// [`package_file`]; without `check`, the file's code is not checked to see
 /// which exports suspend (they are taken not to), so that
 /// [`diagnostics`] finds every error in it.
@@ -827,9 +847,10 @@ fn package_file_in(
             format!("{}:{}/{wit}{version}", name.namespace, name.name),
         );
     }
+    let used = used_resources(&resolve, uses)?;
     let make = |suspends: &dyn Fn(&str) -> bool| -> Result<PackageFile, String> {
         let mut resolve = resolve.clone();
-        let wit = crate::export::wit(package, &exports, &program, suspends, path)?;
+        let wit = crate::export::wit(package, &exports, &used, &program, suspends, path)?;
         if let Some(wit) = &wit {
             resolve
                 .push_str(format!("{path} (generated WIT)"), wit)
@@ -979,7 +1000,7 @@ fn unused_in(file: &Asks, resolve: &Resolve, desc: &Descriptor, has_limits: bool
             let ty = alias.clone().unwrap_or_else(|| type_name(name));
             // Time limits wait with the clock's timer, by whatever name.
             let limits = has_limits && one.path(name) == "squire:clock/Timer";
-            if !called(&ty) && !limits {
+            if !called(&ty) && !limits && !passed(resolve, desc, one, name) {
                 return Err(format!(
                     "line {}: the file uses {} but never calls it ({ty}.name(...)): take the use line out, so the file asks only for what it needs",
                     one.line,
@@ -1030,6 +1051,25 @@ fn unused_in(file: &Asks, resolve: &Resolve, desc: &Descriptor, has_limits: bool
         }
     }
     Ok(())
+}
+
+/// Whether a contract of the file's own passes a resource of the interface
+/// `name` that the line `one` names: `pixels: SharedBuffer`.
+fn passed(resolve: &Resolve, desc: &Descriptor, one: &Use, name: &str) -> bool {
+    let id = package(resolve, &one.package, one.version.as_deref());
+    let Ok((_, from)) = id.and_then(|id| interface(resolve, id, &type_name(name))) else {
+        return false;
+    };
+    let contracts = resolve.interfaces.iter().filter(|(_, i)| {
+        i.name
+            .as_deref()
+            .is_some_and(|n| desc.contracts.contains(&type_name(n)))
+    });
+    let mut types = contracts.flat_map(|(_, i)| i.types.values());
+    types.any(|ty| match resolve.types[*ty].kind {
+        TypeDefKind::Type(Type::Id(of)) => resolve.types[of].owner == TypeOwner::Interface(from),
+        _ => false,
+    })
 }
 
 /// Compile the Squire file `source` to a component of the world it names

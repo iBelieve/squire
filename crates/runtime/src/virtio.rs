@@ -31,6 +31,7 @@ use alloc::vec::Vec;
 use core::future::Future;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::Poll;
+use squire_link::SharedBuffer;
 use squire_virtio::{
     AttachError, Backing, Buffer, Dma, Mmio, PAGE_SIZE, Part, Session, device_type, transport,
 };
@@ -264,17 +265,22 @@ impl gpu::HostBacking for Guest {
         backing.write(offset, &bytes).map_err(|e| format_err!("{e}"))
     }
 
-    fn write_rows(
+    fn copy_rows(
         &mut self,
         backing: Resource<Backing>,
         offset: u32,
         stride: u32,
         row_len: u32,
-        bytes: Vec<u8>,
+        rows: u32,
+        pixels: Resource<SharedBuffer>,
     ) -> Result<()> {
+        let pixels = self.links.shared_buffers().get(pixels.rep())?;
         let backing = self.backings.get_mut(&backing)?;
-        backing
-            .write_rows(offset, stride, row_len, &bytes)
+        let Some(len) = (rows as usize).checked_mul(row_len as usize) else {
+            bail!("{rows} rows of {row_len} bytes are too many");
+        };
+        pixels
+            .with(0, len, |bytes| backing.write_rows(offset, stride, row_len, bytes))?
             .map_err(|e| format_err!("{e}"))
     }
 

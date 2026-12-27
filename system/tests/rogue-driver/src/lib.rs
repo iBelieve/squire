@@ -30,7 +30,7 @@ wit_bindgen::generate!({
           include squire:console/app@0.1.0;
         }
     ",
-    path: ["../../../wit/console.wit", "../../../wit/virtio.wit"],
+    path: ["../../../wit/console.wit", "../../../wit/shared.wit", "../../../wit/virtio.wit"],
     world: "squire:tests/rogue-driver",
     generate_all,
     sync: ["export:run"],

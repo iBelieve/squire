@@ -6,6 +6,7 @@ use squire:gfx/Display
 use squire:input/Keyboard
 use squire:input/Pointer
 use squire:paint/Paint
+use squire:shared/Memory
 use @/layout/{Box, Point, Tree, Item, BORDER, TITLE_HEIGHT, BUTTON_MARGIN_X, BUTTON_MARGIN_Y, FIELD_MARGIN_X, FIELD_MARGIN_Y, TEXT_SIZE, TITLE_SIZE, measure}
 
 // Colours.
@@ -56,6 +57,9 @@ const MAX_DAMAGE = 16
 // The most bytes to draw at once: a rectangle bigger than this goes in
 // bands of rows.
 const MAX_DRAW = 1024 * 1024
+
+// What paint draws into and the display shows, in turn: the pixels of one band.
+let frame = Memory.allocate(u32(MAX_DRAW))?
 
 // The longest a read of the pointer waits, whatever it is asked.
 pub const SLICE_NS = u64(50_000_000)
@@ -166,7 +170,7 @@ pub record Drawn {
 pub fn Screen.flush(self, windows: List<Drawn>) -> Result<Nil, Str> {
     let damage = replace(self.damage, [])
     for d in damage {
-        let rows = max(MAX_DRAW / (d.w * 4), 1)
+        let rows = MAX_DRAW / (d.w * 4)
         var y = d.y
         while y < d.y + d.h {
             let band = Box { x: d.x, y: y, w: d.w, h: min(rows, d.y + d.h - y) }
@@ -188,13 +192,25 @@ fn Screen.draw(self, band: Box, windows: List<Drawn>) -> Result<Nil, Str> {
     if self.arrow().intersect(band) != None {
         shapes = shapes + arrow_shapes(self.pointer)
     }
-    let pixels = match Paint.draw(rect(band), shapes) {
-        Ok(p) => p,
-        Err(e) => { return Err("paint: {e}") }
-    }
-    match Display.draw(Area { x: u32(band.x), y: u32(band.y), width: u32(band.w), height: u32(band.h) }, pixels) {
+    Paint.draw(rect(band), shapes, frame).map_err(fn(e) { "paint: {e}" })?
+    match Display.draw(Area { x: u32(band.x), y: u32(band.y), width: u32(band.w), height: u32(band.h) }, frame) {
         Ok(_) => Ok(nil),
         Err(e) => Err("the display: {e}"),
+    }
+}
+
+// Have `image` show `pixels` from now on, `width` by `height`.
+pub fn keep_image(image: U32, width: Int, height: Int, pixels: SharedBuffer) -> Result<Nil, Str> {
+    Paint.keep(image, ImageSize { width: u32(width), height: u32(height) }, pixels).map_err(fn(e) { "paint: {e}" })
+}
+
+// Let the images of `old` that `new` does not show go.
+pub fn forget_images(old: Tree, new: Option<Tree>) {
+    let kept = match new { Some(tree) => tree.images(), None => [] }
+    for image in old.images() {
+        if !kept.contains(image) {
+            let _ = Paint.forget(image)
+        }
     }
 }
 
@@ -277,8 +293,8 @@ fn node_shapes(node: Item, corner: Point, focused: Bool, pressed: Bool) -> Resul
             shapes.push(.Unclip)
             Ok(shapes)
         }
-        .Canvas(canvas) => match canvas.pixels {
-            Some(pixels) => Ok([.Image { place: rect(r), pixels: pixels }]),
+        .Canvas(canvas) => match canvas.image {
+            Some(image) => Ok([.Image { place: rect(r), image }]),
             None => Ok([fill(r, 0, CANVAS)]),
         },
     }

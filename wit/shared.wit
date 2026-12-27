@@ -1,0 +1,32 @@
+package squire:shared@0.1.0;
+
+/// Memory that components pass each other without copying it, such as a
+/// frame's pixels on their way from an app to the screen.
+///
+/// Whoever is linked to this can make a buffer, and pass it on in a call of
+/// another component's function, as any resource: for good, or lent until the
+/// call returns. The other gets a handle to the same memory. Writing it copies
+/// bytes out of the component, and reading it copies them in; passing it
+/// copies nothing.
+///
+/// The memory is there until the last handle to it is gone, even if the
+/// component that made it trapped.
+interface memory {
+  /// `shared-buffer` and not `buffer`: a component has one namespace for the
+  /// types of all that it uses, and drivers have a `buffer` already.
+  resource shared-buffer {
+    /// How many bytes it has.
+    size: func() -> u32;
+
+    /// The `len` bytes at byte `offset`. Traps if that goes past its end.
+    read: func(offset: u32, len: u32) -> list<u8>;
+
+    /// Write `bytes` at byte `offset`. Traps if that goes past its end.
+    write: func(offset: u32, bytes: list<u8>);
+  }
+
+  /// A buffer of `size` bytes, all zero. It counts for the instance that
+  /// makes it, wherever it goes, until it is gone: an error if that would
+  /// come to more than 64 MiB, or if the kernel has no memory for it.
+  allocate: func(size: u32) -> result<shared-buffer, string>;
+}

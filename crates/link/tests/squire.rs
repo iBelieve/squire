@@ -1,14 +1,14 @@
 //! Kernel links between components written in Squire: streams that one
-//! writes, one changes on the way, and one reads; and several components that
-//! provide one interface to another.
+//! writes, one changes on the way, and one reads; several components that
+//! provide one interface to another; and shared buffers.
 
-use squire_link::{Callee, Cleanups, Links};
+use squire_link::{Callee, Cleanups, Links, MEMORY, SharedBuffer};
 use squire_sched::{Clock, Handle, Scheduler};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use wasmtime::component::{Component, Instance, Linker};
-use wasmtime::{Engine, Result, Store};
+use wasmtime::component::{Component, Instance, Linker, Resource, ResourceType};
+use wasmtime::{Engine, Result, Store, StoreContextMut};
 
 const SOURCE: &str = r#"package test:source@0.1.0
 
@@ -236,6 +236,85 @@ provide Reader {
 }
 "#;
 
+/// It takes buffers, for good or for a call, and gives them back.
+const KEEPER: &str = r#"package test:keeper@0.1.0
+
+use squire:shared/Memory
+
+resource Kept { var buffers: List<SharedBuffer> }
+let kept = Kept { buffers: [] }
+
+fn Kept.count(self) -> Int { self.buffers.len() }
+fn Kept.push(self, own buffer: SharedBuffer) { self.buffers.push(buffer) }
+fn Kept.pop(self) -> SharedBuffer { self.buffers.pop() }
+
+provide Keeper {
+    /// Write `value` in all of `buffer`, which is lent.
+    fn fill(buffer: SharedBuffer, value: U8) -> Result<Nil, Str> {
+        buffer.write(offset: u32(0), bytes([value].repeat(int(buffer.size()))))
+        Ok(nil)
+    }
+
+    /// How many it keeps with this one.
+    fn keep(own buffer: SharedBuffer) -> U32 {
+        kept.push(buffer)
+        u32(kept.count())
+    }
+
+    /// The one it kept last, or a new one.
+    fn give(size: U32) -> Result<SharedBuffer, Str> {
+        if kept.count() > 0 { Ok(kept.pop()) } else { Memory.allocate(size) }
+    }
+
+    /// Traps, reading past the end of `lent`.
+    fn crash(own given: SharedBuffer, lent: SharedBuffer) -> Result<Nil, Str> {
+        kept.push(given)
+        let _ = lent.read(offset: lent.size(), len: u32(1))
+        Ok(nil)
+    }
+}
+"#;
+
+const SHARER: &str = r#"package test:reader@0.1.0
+
+use squire:shared/Memory
+use test:keeper/Keeper
+
+provide Reader {
+    fn lend(size: U32) -> Result<Str, Str> {
+        let buffer = Memory.allocate(size)?
+        Keeper.fill(buffer, u8(7))?
+        Keeper.fill(buffer, u8(8))?
+        buffer.write(offset: u32(1), bytes([1, 2]))
+        Ok(shown(buffer))
+    }
+
+    /// Hand over a buffer that says `text`, and get it back.
+    fn hand_over(text: Str) -> Result<Str, Str> {
+        let buffer = Memory.allocate(u32(text.byte_len()))?
+        buffer.write(offset: u32(0), bytes(text))
+        let count = Keeper.keep(buffer)
+        let back = Keeper.give(u32(0))?
+        let new = Keeper.give(u32(2))?
+        Ok("{count} {shown(back)} {shown(new)}")
+    }
+
+    fn leave() -> Result<U32, Str> { Ok(Keeper.keep(Memory.allocate(u32(3))?)) }
+
+    /// What is left after the keeper trapped.
+    fn crash() -> Result<Str, Str> {
+        let lent = Memory.allocate(u32(2))?
+        Keeper.fill(lent, u8(9))?
+        let why = match Keeper.crash(given: Memory.allocate(u32(5))?, lent) { Ok(_) => "nothing", Err(e) => e }
+        Ok("{why}; {shown(lent)}")
+    }
+}
+
+fn shown(buffer: SharedBuffer) -> Str {
+    buffer.read(offset: u32(0), len: buffer.size()).iter().map(fn(b) { str(b) }).to_list().join(",")
+}
+"#;
+
 struct HostClock(Instant);
 
 impl Clock for HostClock {
@@ -252,6 +331,8 @@ impl Clock for HostClock {
 struct Data {
     links: Links<Data>,
     _cleanups: Cleanups,
+    /// Every shared buffer has a clone.
+    buffers: Arc<()>,
 }
 
 type Shared = Arc<Callee<Data>>;
@@ -302,7 +383,19 @@ async fn instance(
     component: &Component,
     providers: &[(&str, &Shared)],
 ) -> Result<(Store<Data>, Instance)> {
+    instance_sharing(scheduler, engine, component, providers, Arc::default()).await
+}
+
+/// An [`instance`] whose shared buffers each have a clone of `buffers`.
+async fn instance_sharing(
+    scheduler: &Handle,
+    engine: &Engine,
+    component: &Component,
+    providers: &[(&str, &Shared)],
+    buffers: Arc<()>,
+) -> Result<(Store<Data>, Instance)> {
     let mut linker = Linker::new(engine);
+    provide_memory(&mut linker)?;
     let cleanups = Cleanups::default();
     let mut links = Links::new(scheduler.clone(), cleanups.clone());
     for (interface, provider) in providers {
@@ -316,6 +409,7 @@ async fn instance(
         Data {
             links,
             _cleanups: cleanups,
+            buffers,
         },
     );
     store.set_epoch_deadline(u64::MAX);
@@ -437,6 +531,7 @@ fn a_squire_component_uses_every_provider() {
                 Data {
                     links,
                     _cleanups: cleanups,
+                    buffers: Arc::default(),
                 },
             );
             store.set_epoch_deadline(u64::MAX);
@@ -461,6 +556,92 @@ fn a_squire_component_uses_every_provider() {
             assert_eq!(given, Ok(2));
             let given: Number = user.call("give", (0u32, 1u32)).await?;
             assert_eq!(given, Err("it was given a resource of another provider".into()));
+        }
+        Ok(())
+    };
+    run(test).unwrap();
+}
+
+/// `squire:shared/memory`, as the kernel provides it.
+fn provide_memory(linker: &mut Linker<Data>) -> Result<()> {
+    type Caller<'a> = StoreContextMut<'a, Data>;
+    type Handle = Resource<SharedBuffer>;
+    let mut memory = linker.instance(MEMORY)?;
+    let buffer = ResourceType::host::<SharedBuffer>();
+    memory.resource("shared-buffer", buffer, |store, number| {
+        store.data().links.shared_buffers().take(number).map(drop)
+    })?;
+    memory.func_wrap("allocate", |store: Caller<'_>, (size,): (u32,)| {
+        let data = store.data();
+        let buffer = SharedBuffer::new(size as usize, data.buffers.clone()).unwrap();
+        let number = data.links.shared_buffers().insert(Arc::new(buffer))?;
+        Ok((Ok::<_, String>(Handle::new_own(number)),))
+    })?;
+    let get = |store: Caller<'_>, buffer: Handle| store.data().links.shared_buffers().get(buffer.rep());
+    memory.func_wrap(
+        "[method]shared-buffer.size",
+        move |store, (buffer,): (Handle,)| Ok((get(store, buffer)?.size() as u32,)),
+    )?;
+    memory.func_wrap(
+        "[method]shared-buffer.read",
+        move |store, (buffer, offset, len): (Handle, u32, u32)| {
+            let read = |bytes: &mut [u8]| bytes.to_vec();
+            Ok((get(store, buffer)?.with(offset as usize, len as usize, read)?,))
+        },
+    )?;
+    memory.func_wrap(
+        "[method]shared-buffer.write",
+        move |store, (buffer, offset, bytes): (Handle, u32, Vec<u8>)| {
+            let write = |part: &mut [u8]| part.copy_from_slice(&bytes);
+            get(store, buffer)?.with(offset as usize, bytes.len(), write)
+        },
+    )
+}
+
+#[test]
+fn buffers_cross_links_by_handle() {
+    let mut build = Build::new();
+    let engine = build.engine.clone();
+    // One that serves a call at a time, and one that serves many at once.
+    let keeper = build.component("keeper", KEEPER);
+    let mut other = Build {
+        engine: engine.clone(),
+        wit: Vec::new(),
+    };
+    let waits = "\nprovide Waits { fn wait() { await yield_now() } }\n";
+    let waiting = other.component("waiting-keeper", &format!("{KEEPER}{waits}"));
+    let keepers = [keeper, waiting];
+    let sharer = build.component("sharer", SHARER);
+    let test = async move |scheduler: Handle| -> Result<()> {
+        for keeper in &keepers {
+            let buffers = Arc::new(());
+            let alive = || Arc::strong_count(&buffers) - 1;
+            let (store, keeper_instance) =
+                instance_sharing(&scheduler, &engine, keeper, &[], buffers.clone()).await?;
+            let links = Some((|data| &mut data.links) as squire_link::GetLinks<Data>);
+            let kept = Callee::new("keeper", store, keeper_instance, keeper, None, links);
+            let providers = [("test:keeper/keeper@0.1.0", &kept)];
+            let (store, instance) =
+                instance_sharing(&scheduler, &engine, &sharer, &providers, buffers.clone()).await?;
+            let mut sharer = Reader { store, instance };
+            // (The two stores have a clone each.)
+            type Text = std::result::Result<String, String>;
+            type Number = std::result::Result<u32, String>;
+            let lent: Text = sharer.call("lend", (4u32,)).await?;
+            assert_eq!(lent, Ok("8,1,2,8".into()));
+            let back: Text = sharer.call("hand-over", ("AB",)).await?;
+            assert_eq!(back, Ok("1 65,66 0,0".into()));
+            assert_eq!(alive(), 2);
+            let left: Number = sharer.call("leave", ()).await?;
+            assert_eq!((left, alive()), (Ok(1), 3));
+            let crash: Text = sharer.call("crash", ()).await?;
+            let why = "keeper trapped: 1 bytes at 2 are not all in a shared buffer of 2 bytes";
+            assert_eq!(crash, Ok(format!("{why}; 9,9")));
+            // All that it had went with it, and with it, its store.
+            assert_eq!(alive(), 1);
+            // Those that a call takes that finds nobody go too.
+            let left: Text = sharer.call("crash", ()).await?;
+            assert_eq!((left, alive()), (Err(why.into()), 1));
         }
         Ok(())
     };

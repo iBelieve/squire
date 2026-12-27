@@ -201,11 +201,12 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Say why a variable of a `fake` cannot use a top-level `let` of the file: it is set before them, since they can call the fake. The error only says that the `let` is not defined, or has no value yet.
 - Give `U8x16` more to do, each once some code needs it: writing 16 bytes into Bytes, arithmetic, picking bytes by a table, comparing with another `U8x16`, and wider parts such as four U32s. Checksums, ciphers and drawing need those. It only searches now.
 - Use `U8x16` where the prelude and the compiler's lexer search text one byte at a time (`byte_find`, comments, names), once the seed knows the type. Measure it on a Raspberry Pi too: the numbers so far are from x86.
+- Let a contract pass a record or an enum of another package's interface, as it can a resource. It has to define its own now.
+- Let a call lend a resource inside a list or a record. The compositor gives paint the numbers of the images it kept, and forgets them itself, since a `Shape` cannot hold a lent image.
 - Give each interface's types their own names in a component. Two interfaces with a `Dimensions` record, or a case and an interface both called `Pointer`, cannot be used together, so the graphics interfaces had to be renamed around each other.
 
 ## Graphics (`components/compositor`, `components/paint`, `drivers/virtio-gpu.sq`, `drivers/virtio-input.sq`)
 
-- Pass pixels between components without copying them. Paint's result, the compositor's bands and the GPU driver's backing are three copies of each frame.
 - Give the compositor a task of its own that reads the devices, once a component can start tasks at launch (PR 268). Now it reads them in 50 ms slices while an app waits in `next_events`, and other waiting calls wait for that one.
 - Tell input devices apart by their device ID (`virtio:input/tablet`), not by asking each device for its axes in the driver.
 - Keyboard layouts other than US, and keys such as arrows, Home and End in text fields.

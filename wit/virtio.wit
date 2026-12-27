@@ -146,6 +146,8 @@ interface device {
 /// the cursor queue `UPDATE_CURSOR` or `MOVE_CURSOR`; anything else traps
 /// the driver.
 interface gpu {
+  use squire:shared/memory@0.1.0.{shared-buffer};
+
   /// Memory for a resource's pixels, up to 32 MiB, which the device sees
   /// as one run of bytes. Once attached, the device may read it until the
   /// driver is gone: dropping the handle then only stops the driver
@@ -157,11 +159,12 @@ interface gpu {
     /// Write `bytes` at byte `offset`. Traps if that goes past its end.
     write: func(offset: u32, bytes: list<u8>);
 
-    /// Write `bytes` as rows of `row-len` bytes: the first at byte
-    /// `offset`, each of the others `stride` bytes after the one before.
-    /// That is a rectangle of an image `stride` bytes wide. Traps if a row
-    /// goes past its end, or `bytes` is not whole rows.
-    write-rows: func(offset: u32, stride: u32, row-len: u32, bytes: list<u8>);
+    /// Copy the first `rows` * `row-len` bytes of `pixels` to it, as rows
+    /// of `row-len` bytes: the first at byte `offset`, each of the others
+    /// `stride` bytes after the one before. That is a rectangle of an image
+    /// `stride` bytes wide. Traps if a row goes past its end, or `pixels`
+    /// has fewer bytes.
+    copy-rows: func(offset: u32, stride: u32, row-len: u32, rows: u32, pixels: borrow<shared-buffer>);
   }
 
   /// A backing of `size` bytes, all zero. An error if the driver's

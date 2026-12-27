@@ -2624,6 +2624,69 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
     check(&desc).unwrap();
 }
 
+/// A contract can pass resources of an interface that the file uses: lent, or
+/// for good, also inside its own types.
+#[test]
+fn contracts_pass_resources_of_other_packages() {
+    let (mut resolve, _) = world_wit();
+    let far = "package test:far@1.2.0;
+interface far {
+  resource big-thing;
+  record plain { n: u32 }
+  make: func() -> big-thing;
+}
+";
+    resolve.push_str("far.wit", far).unwrap();
+    let of = |code: &str| {
+        let source = format!("package test:pkg@0.1.0\nuse test:far/Far\n{code}\n");
+        crate::wit::package_file(&source, "p.sq", resolve.clone())
+    };
+    let file = of("interface Shop {
+    record Box { thing: BigThing, size: U32 }
+    fn look(thing: BigThing) -> U32
+    fn sell(own thing: BigThing, own box: Box) -> Result<BigThing, Str>
+}
+interface Plain {
+    fn f() -> U32
+}")
+    .unwrap();
+    check(&file.desc).unwrap();
+    let wit = file.wit.unwrap();
+    let want = "interface shop {
+  use test:far/far@1.2.0.{big-thing};
+
+  record box {
+    thing: big-thing,
+    size: u32,
+  }
+
+  look: func(thing: borrow<big-thing>) -> u32;
+
+  sell: func(thing: big-thing, box: box) -> result<big-thing, string>;
+}
+
+interface plain {
+  f: func() -> u32;
+}
+";
+    assert!(wit.ends_with(want), "{wit}");
+    for (code, error) in [
+        (
+            "interface Shop {\n    fn f() -> U32\n}",
+            "the file uses test:far/Far but never calls it",
+        ),
+        (
+            "interface Shop {\n    fn big_thing(thing: BigThing)\n}",
+            "big-thing",
+        ),
+        ("interface Shop {\n    fn f(thing: Plain)\n}", "Plain"),
+        ("interface Shop {\n    fn f(box: List<BigThing>)\n}", "own"),
+    ] {
+        let err = of(code).err().unwrap_or_default();
+        assert!(err.contains(error), "{code}: {err}");
+    }
+}
+
 /// What the documentation of a function in WIT says of its parameters, for
 /// those who call it and those who serve it.
 #[test]

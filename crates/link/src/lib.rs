@@ -62,6 +62,9 @@
 //! for them (see `stream.rs`). A function can only take a stream together
 //! with such a future.
 //!
+//! The kernel's shared buffers (`squire:shared/memory`) are no callee's: each
+//! side has a handle of its own to the same memory (see `shared.rs`).
+//!
 //! Types are checked when linking: every function the caller imports must
 //! have the same type in the callee, down to whether each resource is owned
 //! or borrowed. Values are checked again when they cross: Wasmtime checks
@@ -80,9 +83,11 @@
 extern crate alloc;
 
 mod serve;
+mod shared;
 mod stream;
 
 pub use serve::{MAX_ARGUMENT_BYTES, MAX_CALLS, MAX_RESULT_BYTES};
+pub use shared::{MAX_SHARED_BUFFERS, MEMORY, SharedBuffer, SharedBuffers};
 pub use stream::MAX_STREAMS;
 
 use alloc::boxed::Box;
@@ -94,6 +99,7 @@ use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use shared::Loan;
 use squire_sched::{Handle, MutexGuard, OwnedMutexGuard};
 use stream::{Passing, Side, Streams};
 use wasmtime::component::types::{ComponentFunc, ComponentItem, Type};
@@ -123,6 +129,8 @@ pub struct Callee<U: Send + 'static> {
     /// Its resource types, by number, as its component's types name them (in
     /// its functions' types).
     resource_types: Vec<ResourceType>,
+    /// What [`SharedBuffer`] is among its component's types, if it uses it.
+    shared_buffer: Option<ResourceType>,
     /// Where its instance counts while it ends, if it has links.
     cleanups: Option<Cleanups>,
 }
@@ -136,6 +144,8 @@ enum Export {
     /// A resource type, by its number among the callee's (see
     /// [`Running::resources`]).
     Resource(usize),
+    /// The kernel's [`SharedBuffer`], which an interface uses.
+    SharedBuffer,
 }
 
 /// What a [`Supervisor`] restarts a callee with: a fresh store, and an
@@ -193,6 +203,8 @@ struct Running<U: 'static> {
     resources: Vec<ResourceType>,
     /// The streams that its links hold an end of in the store.
     streams: Streams,
+    /// The shared buffers that it has handles to.
+    buffers: SharedBuffers,
 }
 
 impl<U: Send + 'static> Drop for Callee<U> {
@@ -209,7 +221,7 @@ impl<U: Send + 'static> Callee<U> {
     /// `instance` of `component`, which lives in `store`, as a callee
     /// called `name`. When it traps, `supervisor` decides what happens;
     /// without one, it stays stopped. If it is linked to callees of its own,
-    /// `links` finds those links in its store's data.
+    /// or uses shared buffers, `links` finds its links in its store's data.
     pub fn new(
         name: &str,
         mut store: Store<U>,
@@ -251,6 +263,7 @@ impl<U: Send + 'static> Callee<U> {
         stopped: String,
     ) -> Arc<Self> {
         let engine = component.engine();
+        let shared_buffer = SharedBuffer::ty_in(component);
         let mut exports = Vec::new();
         let mut resource_exports = Vec::new();
         let mut resource_paths = Vec::new();
@@ -274,6 +287,9 @@ impl<U: Send + 'static> Callee<U> {
                         items.push((name.into(), Export::Func(funcs.len(), ty)));
                         funcs.push(index);
                         paths.push((interface.into(), name.into()));
+                    }
+                    ComponentItem::Resource(ty) if Some(ty) == shared_buffer => {
+                        items.push((name.into(), Export::SharedBuffer));
                     }
                     ComponentItem::Resource(ty) => {
                         // One interface can `use` another's resource: it
@@ -326,6 +342,7 @@ impl<U: Send + 'static> Callee<U> {
             live,
             exports,
             resource_types,
+            shared_buffer,
             cleanups,
         })
     }
@@ -409,7 +426,7 @@ impl<U: Send + 'static> Live<U> {
         let Some(resources) = resources else {
             return false;
         };
-        let streams = match self.links {
+        let (streams, buffers) = match self.links {
             Some(links) => {
                 let links = links(store.data_mut());
                 let (queue, scheduler) = (self.queue.clone(), links.scheduler.clone());
@@ -418,16 +435,17 @@ impl<U: Send + 'static> Live<U> {
                         queue.start_session(&scheduler);
                     }
                 }));
-                links.streams.clone()
+                (links.streams.clone(), links.buffers.clone())
             }
             // Only calls to it open any, which a session serves.
-            None => Streams::default(),
+            None => Default::default(),
         };
         self.running = Some(Running {
             store,
             instance,
             resources,
             streams,
+            buffers,
         });
         true
     }
@@ -515,6 +533,16 @@ impl<U: Send + 'static> Live<U> {
         }
     }
 
+    /// Give what is `passing` to its instance, for the call with `params`.
+    fn pass(&mut self, params: &mut [Val], passing: Vec<Passing>) -> Result<Vec<Loan>> {
+        let Some(running) = &mut self.running else {
+            return Ok(Vec::new());
+        };
+        let store = running.store.as_context_mut();
+        let (streams, buffers) = (&running.streams, &running.buffers);
+        stream::give(store, params, passing, streams, buffers, Side::Callee)
+    }
+
     /// Call the function with the number `func` (see [`Export::Func`])
     /// with `params`, for `results`. If it traps, or the callee is stopped,
     /// the call fails as `error` says.
@@ -599,6 +627,10 @@ pub struct Links<U: Send + 'static> {
     /// The streams that they hold an end of in the caller's store, and those
     /// that calls to the caller itself opened there, if it is a callee too.
     streams: Streams,
+    /// The shared buffers that the caller has handles to.
+    buffers: SharedBuffers,
+    /// What [`SharedBuffer`] is among the caller's types, if it uses it.
+    shared_buffer: Option<ResourceType>,
     /// Where dropping the caller's leftover resources runs (see `Drop`).
     scheduler: Handle,
     cleanups: Cleanups,
@@ -717,9 +749,17 @@ impl<U: Send + 'static> Links<U> {
             stand_ins: Vec::new(),
             counts: Arc::default(),
             streams: Streams::default(),
+            buffers: SharedBuffers::default(),
+            shared_buffer: None,
             scheduler,
             cleanups,
         }
+    }
+
+    /// The shared buffers that the store has handles to, for the kernel's
+    /// [`MEMORY`].
+    pub fn shared_buffers(&self) -> &SharedBuffers {
+        &self.buffers
     }
 
     /// Add `callee`, which the caller can then be linked to. Adding the same
@@ -784,6 +824,7 @@ impl<U: Send + 'static> Links<U> {
         providers: &[ProviderId],
         get: fn(&mut T) -> &mut Links<U>,
     ) -> Result<()> {
+        self.shared_buffer = SharedBuffer::ty_in(component);
         let engine = linker.engine().clone();
         let component_ty = component.component_type();
         let Some(import) = component_ty.get_import(&engine, name) else {
@@ -843,6 +884,7 @@ impl<U: Send + 'static> Links<U> {
         providers: &[(String, ProviderId)],
         get: fn(&mut T) -> &mut Links<U>,
     ) -> Result<()> {
+        self.shared_buffer = SharedBuffer::ty_in(component);
         let engine = linker.engine().clone();
         let component_ty = component.component_type();
         let Some(ComponentItem::ComponentInstance(import)) =
@@ -934,6 +976,10 @@ impl<U: Send + 'static> Links<U> {
             let ComponentItem::Resource(ty) = *item else {
                 continue;
             };
+            if Some(ty) == self.shared_buffer {
+                define_shared_buffer(linker, name, get)?;
+                continue;
+            }
             let number = match value {
                 Some((value, stand_in)) if value == name => stand_in,
                 _ => self.stand_in(interface, name, ty, providers)?,
@@ -957,7 +1003,9 @@ impl<U: Send + 'static> Links<U> {
         for &id in providers {
             match self.providers[id.0].callee.export(interface, name)? {
                 Export::Resource(number) => exported.push((id, *number)),
-                Export::Func(..) => bail!("{name} in {interface} is not a resource in the provider"),
+                Export::Func(..) | Export::SharedBuffer => {
+                    bail!("{name} in {interface} is not a resource of the provider's")
+                }
             }
         }
         // Another interface can `use` it (the same type), or the caller can
@@ -1039,6 +1087,9 @@ impl<U: Send + 'static> Links<U> {
                 bail!("{name} in {interface} is not a function in the provider");
             };
             let same_resource = |a: &ResourceType, b: &ResourceType| {
+                if Some(*a) == self.shared_buffer {
+                    return Some(*b) == callee.shared_buffer;
+                }
                 let a = self
                     .stand_ins
                     .iter()
@@ -1121,6 +1172,7 @@ impl<U: Send + 'static> Links<U> {
         why: &str,
         get: fn(&mut T) -> &mut Links<U>,
     ) -> Result<()> {
+        self.shared_buffer = SharedBuffer::ty_in(component);
         let engine = linker.engine().clone();
         let component = component.component_type();
         let Some(ComponentItem::ComponentInstance(import)) =
@@ -1132,6 +1184,9 @@ impl<U: Send + 'static> Links<U> {
         for (name, item) in import.exports(&engine) {
             match item.ty {
                 ComponentItem::Type(_) => {}
+                ComponentItem::Resource(ty) if Some(ty) == self.shared_buffer => {
+                    define_shared_buffer(&mut linker, name, get)?;
+                }
                 ComponentItem::Resource(ty) => {
                     let stand_in = self.stand_in(name, name, ty, &[])?;
                     define_resource(&mut linker, name, stand_in, get)?;
@@ -1179,6 +1234,18 @@ fn define_resource<T: Send + 'static, U: Send + 'static>(
             })
         },
     )
+}
+
+/// Define `name` in an interface of a caller's import as [`SharedBuffer`],
+/// which the interface uses.
+fn define_shared_buffer<T: Send + 'static, U: Send + 'static>(
+    linker: &mut LinkerInstance<'_, T>,
+    name: &str,
+    get: fn(&mut T) -> &mut Links<U>,
+) -> Result<()> {
+    linker.resource(name, SharedBuffer::ty(), move |mut store, number| {
+        get(store.data_mut()).buffers.take(number).map(drop)
+    })
 }
 
 /// The callee that `value` stands for (see [`Links::link_every`]), a handle
@@ -1246,7 +1313,7 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
     };
     let mut params = params.to_vec();
     let mut stand_ins = Vec::new();
-    let (provider_id, index, callee, scheduler, streams, passing) = caller.with(|mut store| {
+    let (provider_id, index, callee, scheduler, streams, buffers, passing) = caller.with(|mut store| {
         let of_value = match route {
             Route::OfValue(_) => Some(take_value(&mut store, &params.remove(0), get)?),
             _ => None,
@@ -1270,9 +1337,10 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
         };
         let callee = links.providers[provider_id.0].callee.clone();
         let (scheduler, streams) = (links.scheduler.clone(), links.streams.clone());
+        let buffers = links.buffers.clone();
         // (Dropped if the call fails: their writers find the reader gone.)
-        let passing = stream::take_out(store, &mut params, &streams, Side::Caller);
-        Result::<_>::Ok((provider_id, index, callee, scheduler, streams, passing))
+        let passing = stream::take_out(store, &mut params, &streams, &buffers, Side::Caller);
+        Result::<_>::Ok((provider_id, index, callee, scheduler, streams, buffers, passing))
     })?;
     // A resource of another callee has the same type, if both serve it, but
     // this one never made it.
@@ -1324,18 +1392,36 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
         }
         let mut values = vec![Val::Bool(false); results.len()];
         let generation = live.generation;
+        // (Of these, it can only be shared buffers here: with a function that
+        // passes streams, it would have a queue.)
+        let loans = live.pass(&mut params, passing);
+        let loans = match loans {
+            Ok(loans) => loans,
+            Err(e) => {
+                for given in given.iter().filter(|given| given.owned) {
+                    live.drop_resource(given.resource, given.generation).await;
+                }
+                return fail(error, results, format!("{}", e.root_cause()));
+            }
+        };
         live.call(index, &params, &mut values, error).await?;
-        let types = match &live.running {
-            Some(running) if live.generation == generation => running.resources.clone(),
+        drop(loans);
+        let same = live.generation == generation;
+        let (types, passing) = match &mut live.running {
+            Some(running) if same => {
+                let store = running.store.as_context_mut();
+                let (streams, buffers) = (&running.streams, &running.buffers);
+                let passing = stream::take_out(store, &mut values, streams, buffers, Side::Callee)?;
+                (running.resources.clone(), passing)
+            }
             // It failed, and so returned no resources.
-            _ => Vec::new(),
+            _ => Default::default(),
         };
         Returned {
             values,
             generation,
             types,
-            // (It has no function that passes any.)
-            passing: Vec::new(),
+            passing,
         }
     };
 
@@ -1347,7 +1433,9 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
         types,
         passing,
     } = returned;
-    if let Err(e) = caller.with(|store| stream::give(store, &mut values, passing, &streams, Side::Caller)) {
+    if let Err(e) =
+        caller.with(|store| stream::give(store, &mut values, passing, &streams, &buffers, Side::Caller))
+    {
         let mut resources = Vec::new();
         for_each_resource(&mut values, &mut |resource| {
             resources.push(*resource);
@@ -1403,7 +1491,7 @@ struct Returned {
     /// The instance that ran it, and its resource types, by number.
     generation: u64,
     types: Vec<ResourceType>,
-    /// The streams in `values`.
+    /// The streams and shared buffers in `values`.
     passing: Vec<Passing>,
 }
 
@@ -1684,10 +1772,11 @@ fn size(values: &[Val]) -> usize {
     size_of_val(values) + held.sum::<usize>()
 }
 
-/// Call `f` on every resource in `values`, depth first, in order.
+/// Call `f` on every resource in `values`, depth first, in order, but for
+/// shared buffers, which cross as streams do.
 fn for_each_resource(values: &mut [Val], f: &mut dyn FnMut(&mut ResourceAny) -> Result<()>) -> Result<()> {
     for_each_handle(values, &mut |value, _| match value {
-        Val::Resource(resource) => f(resource),
+        Val::Resource(resource) if !SharedBuffer::is(resource) => f(resource),
         Val::ErrorContext(_) => bail!("kernel links cannot pass error contexts yet"),
         // (See `stream.rs`.)
         _ => Ok(()),

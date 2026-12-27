@@ -20,6 +20,11 @@ use std::process::{Command, Stdio};
 use wasmtime::error::Context;
 use wasmtime::{Error, Result, bail};
 
+/// The interface that a Rust crate in a package may import: the kernel's shared
+/// buffers, which the package lends it. The package has the import too, since
+/// the contract between the two names their type.
+const SHARED_MEMORY: &str = "squire:shared/memory@0.1.0";
+
 /// The Squire file or package at `path`, read.
 pub fn load(path: &Path) -> Result<Source> {
     Source::load(path).map_err(Error::msg)
@@ -36,10 +41,11 @@ pub fn compile(file: &Path, wit_dir: &Path, profile: Profile) -> Result<Vec<u8>>
         let built = crate::componentize(&build_crate(&folder)?)?;
         // Its calls cannot reach past the package it is in, which the
         // package's `use` lines would not show.
-        let (imports, exports) = interfaces(&built)?;
+        let (mut imports, exports) = interfaces(&built)?;
+        imports.retain(|import| import != SHARED_MEMORY);
         if !imports.is_empty() {
             bail!(
-                "the Rust crate {} imports {}: a crate in a Squire package imports nothing, so that the package's use lines are all it can reach",
+                "the Rust crate {} imports {}: a crate in a Squire package imports nothing but {SHARED_MEMORY}, so that the package's use lines are all it can reach",
                 folder.display(),
                 imports.join(", ")
             );
@@ -468,7 +474,7 @@ mod tests {
 
     /// A crate that would reach further than its package's use lines say.
     #[test]
-    fn rust_crates_import_nothing() {
+    fn rust_crates_import_only_shared_memory() {
         let dir = std::env::temp_dir().join(format!("squire-rust-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let rogue = repo().canonicalize().unwrap().join("system/tests/rogue-driver");

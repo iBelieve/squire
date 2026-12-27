@@ -51,6 +51,7 @@ mod bindings {
             "../../wit/console.wit",
             "../../wit/clock.wit",
             "../../wit/hw.wit",
+            "../../wit/shared.wit",
             "../../wit/virtio.wit",
             "../../wit/launch.wit",
             "../../wit/power.wit",

@@ -1,4 +1,5 @@
 package squire:ui@0.1.0
+use squire:shared/Memory
 
 /// Windows on the screen, which the compositor draws from trees of nodes
 /// the app describes (the graphics milestone).
@@ -74,9 +75,10 @@ interface Windows {
 
     /// Paint the canvas with this id: rows from the top, each from the
     /// left, 4 bytes a pixel: red, green, blue, and one that is ignored.
+    /// The canvas has its own copy: `pixels` is the app's again after this.
     /// An error if it is not a canvas in the tree shown or `pixels` is not
     /// its size.
-    fn Window.paint(self, id: U32, pixels: Bytes) -> Result<Nil, Str>
+    fn Window.paint(self, id: U32, pixels: SharedBuffer) -> Result<Nil, Str>
 
     /// What the person did in this window since the last call, after
     /// waiting up to `timeout_ns` nanoseconds (at most 50 ms) for

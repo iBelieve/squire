@@ -903,7 +903,7 @@ pub(crate) fn short_name(path: &str) -> &str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::VIRTIO_DEVICE;
     use crate::devices::{Interrupt, Kind};
@@ -912,7 +912,7 @@ mod tests {
     use squire_virtio::{Dma, Mmio, Region};
 
     /// A platform, an interrupt and DMA memory that do nothing.
-    struct Nothing;
+    pub(crate) struct Nothing;
 
     /// A virtio transport whose registers all read as this.
     struct Reads(u32);
