@@ -1,5 +1,5 @@
 // Tests of database.sq.
-use @/file/Memory
+use @/file_test/Memory
 
 fn empty() -> Result<Database<Memory>, Str> {
     Database.open(file: Memory(bytes(0)), journal: Memory(bytes(0)))

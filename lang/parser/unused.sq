@@ -9,20 +9,22 @@
 // it holds a resource.
 //
 // Not everything says who calls it. A trait's methods, a `drop`, what reads a data file
-// (`from_sqd`) and the functions that the compiler writes are used if their type is. A
-// library's `pub` items are for who uses it. And a name that starts with _ says that it is
-// unused on purpose.
+// (`from_sqd`) and the functions that the compiler writes are used if their type is. What a
+// library offers to other packages (`offered`) is for who uses it. And a name that starts
+// with _ says that it is unused on purpose.
 use @/comptime/copy_of
 use @/lexer/Pos
 use @/package/{Placed, Problem, Sources}
 use @/rules/{kept_by, made_by}
 use @/scope/{is_ignored, method_parts, own_name}
 use @/tree/{CaseName, Expr, FieldDef, Function, Generic, Maker, Pattern, Stmt, StmtKind, Type, TypeDef}
+use @/types/Ty
 use @/walk/{Node, each_node, stmts}
 
 /// A statement of the top level.
 class Item {
     stmt: Stmt,
+    file: Int,
     /// What it defines.
     names: List<Str>,
     /// Whether it is only there for the tests: one of them, in a file of them or in a fake.
@@ -64,12 +66,18 @@ class Reached {
 }
 
 /// What is wrong with `program`, a program's own checked code with its tests: what it does not
-/// use. `called` names what other components call, with the types that they know, and `holding`
-/// the variables that hold a resource.
-pub fn unused(sources: Sources, program: List<Placed>, called: List<Str>, holding: List<Str>) -> List<Problem> {
+/// use. `called` names what other components call, with the types that they know, `passed_on`
+/// what a library's root passes on, and `holding` the variables that hold a resource.
+pub fn unused(sources: Sources, program: List<Placed>, called: List<Str>, passed_on: List<Str>, holding: List<Str>) -> List<Problem> {
     let is_given = Set.from((called + holding).iter())
     let items = program.iter().map(fn(one) { Item.new(one, sources, is_given) }).to_list()
     let search = Search.new(items)
+    if sources.library {
+        let offers = offered(items, passed_on)
+        for item in items {
+            item.is_root = item.is_root || item.names.iter().any(fn(name) { offers.contains(name) })
+        }
+    }
     let roots = items.iter().enumerate().filter(fn(one) { one.1.is_root }).map(fn(one) { one.0 }).to_list()
     let used = search.reached(roots, with_tests: false)
     let all = search.reached(roots, with_tests: true)
@@ -82,6 +90,8 @@ pub fn unused(sources: Sources, program: List<Placed>, called: List<Str>, holdin
             continue
         }
         let verb = if (item.stmt.kind is .Fn(_)) { "call" } else { "use" }
+        // What to say of one that was meant for others, perhaps.
+        let kept = if sources.library && item.stmt.public && item.needs.len() == 0 { ", and lib.sq does not pass it on" } else { "" }
         for name in item.names {
             let shown = own_name(name)
             let message = if !all.items.contains(i) {
@@ -92,13 +102,13 @@ pub fn unused(sources: Sources, program: List<Placed>, called: List<Str>, holdin
                 if search.is_named_in(name, items: dead.items, but: i) {
                     "only unused code {verb}s {shown}: delete it too"
                 } else {
-                    "nothing {verb}s {shown}: {verb} it, or delete it"
+                    "nothing {verb}s {shown}{kept}: {verb} it, or delete it"
                 }
             } else if (item.stmt.kind is .Let { .. } | .Unpack { .. }) && !read.contains(name) {
                 if !all.names.contains(name) { "nothing uses {shown}: use it, or delete it" } else { "nothing uses {shown}, though code sets it: use it, or delete it and what sets it" }
             } else if !item.is_for_tests && !used.items.contains(i) && !dead.names.contains(name) {
                 // What unused code uses cannot go to the tests either.
-                "only tests {verb} {shown}: move it to {sources.tests_for(at.line)}, with the tests that {verb} it"
+                "only tests {verb} {shown}{kept}: move it to {sources.tests_for(at.line)}, with the tests that {verb} it"
             } else {
                 continue
             }
@@ -114,15 +124,15 @@ fn Item.new(one: Placed, sources: Sources, called: Set<Str>) -> Item {
     let is_for_tests = (stmt.kind is .Test { .. }) || one.in_fake || sources.is_for_tests(one.file)
     let owner = match stmt.kind { .Fn(def) => owner_of(def), _ => None }
     let runs = match stmt.kind { .Fn(def) => runs_by_itself(def, names[0]), .Impl(_) => true, _ => false }
-    let is_root = !runs && (names.len() == 0 || one.in_fake || (sources.library && stmt.public) || names.iter().any(fn(name) { called.contains(name) || is_ignored(own_name(name)) }))
-    let uses = Uses { names: Set(), set: Set(), params: Set() }
+    let is_root = !runs && (names.len() == 0 || one.in_fake || names.iter().any(fn(name) { called.contains(name) || is_ignored(own_name(name)) }))
+    let uses = Uses.new()
     let copied = names.first().and_then(copy_of)
     if let Some((original, _)) = copied {
         uses.names.insert(original)
     }
     uses.add(stmt.kind)
     Item {
-        stmt, names: if runs { [] } else { names }, is_for_tests, uses, is_copy: copied is Some(_),
+        stmt, file: one.file, names: if runs { [] } else { names }, is_for_tests, uses, is_copy: copied is Some(_),
         is_root: is_root || (runs && owner is None && !(stmt.kind is .Impl(_))),
         needs: match stmt.kind { .Impl(def) => [def.trait_name.means, def.target.means], _ => match owner { Some(of) => [of], None => [] } },
     }
@@ -151,6 +161,74 @@ fn owner_of(def: Function) -> Option<Str> {
 /// Whether code calls it without a name for it.
 fn runs_by_itself(def: Function, name: Str) -> Bool {
     def.of_layout || kept_by(def) is Some(_) || made_by(def) is Some(_) || name.ends_with(".drop") || name.ends_with(".from_sqd")
+}
+
+/// What other packages can come to of the library that `items` are of, by name: what lib.sq
+/// marks `pub` or passes on, and from there each type that they can get a value of, with its
+/// `pub` methods and traits. A type does not have to be passed on for that: a function can
+/// give one, or a field hold one.
+fn offered(items: List<Item>, passed_on: List<Str>) -> Set<Str> {
+    let traits = Set.from(items.iter().filter(fn(item) { item.stmt.public && item.stmt.kind is .Trait(_) }).map(fn(item) { item.names[0] }))
+    let types = Set.from(items.iter().filter(fn(item) { item.stmt.kind is .Type(_) }).map(fn(item) { item.names[0] }))
+    var next = list(passed_on)
+    // What comes with each name.
+    var with: Map<Str, List<Item>> = Map()
+    for item in items {
+        if item.is_for_tests {
+            continue
+        }
+        let names = match item.stmt.kind {
+            .Impl(def) if traits.contains(def.trait_name.means) => {
+                if !types.contains(def.target.means) {
+                    // Of a type that every package has.
+                    next.push(def.trait_name.means)
+                }
+                [def.target.means]
+            }
+            .Fn(_) if item.needs.len() > 0 => if item.stmt.public { item.needs } else { [] },
+            _ => {
+                if item.stmt.public && item.file == 0 {
+                    next.push_all(item.names)
+                }
+                item.names
+            }
+        }
+        for name in names {
+            with.insert(name, with.get(name).unwrap_or([]) + [item])
+        }
+    }
+    var found: Set<Str> = Set()
+    while next.len() > 0 {
+        let name = next.pop()
+        if !found.contains(name) {
+            found.insert(name)
+            for item in with.get(name).unwrap_or([]) {
+                next.push_all(item.names + item.shown())
+            }
+        }
+    }
+    found
+}
+
+/// The types and traits that others see of it.
+fn Item.shown(self) -> List<Str> {
+    let seen = Uses.new()
+    match self.stmt.kind {
+        .Fn(def) => {
+            seen.enter(def.generics)
+            seen.signature(def)
+            seen.found(def.note.ty)
+        }
+        .Type(def) => seen.type_def(def),
+        .Trait(def) => for method in def.methods {
+            seen.enter(method.def.generics)
+            seen.signature(method.def)
+        },
+        .Impl(def) => seen.names.insert(def.trait_name.means),
+        .Let { value, .. } => seen.found(value.note.ty),
+        _ => {}
+    }
+    seen.names.iter().to_list()
 }
 
 fn Search.new(items: List<Item>) -> Search {
@@ -244,6 +322,8 @@ fn Search.read(self, reached: Reached) -> Set<Str> {
 fn Search.is_named_in(self, name: Str, items: Set<Int>, but: Int) -> Bool {
     items.iter().any(fn(i) { i != but && self.items[i].uses.names.contains(name) && !self.items[i].needs.contains(name) })
 }
+
+fn Uses.new() -> Uses { Uses { names: Set(), set: Set(), params: Set() } }
 
 /// Add what a statement of the top level names.
 fn Uses.add(self, kind: StmtKind) {
@@ -348,6 +428,18 @@ fn Uses.ty(self, ty: Type) {
         }
         .Tuple(parts) => self.types(parts),
         .Lent(one) => self.ty(one),
+    }
+}
+
+/// Add the types in one that the checker found.
+fn Uses.found(self, ty: Option<Ty>) {
+    if let Some(known) = ty {
+        if let .Named { name, .. } = known {
+            self.names.insert(name)
+        }
+        for part in known.parts() {
+            self.found(Some(part))
+        }
     }
 }
 

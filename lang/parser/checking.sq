@@ -121,7 +121,7 @@ pub fn Session.files(self, world: Option<World>, wants_all: Bool) -> Result<Writ
         // The program that uses it has the timer that time limits wait with.
         checker.has_timer = true
     }
-    let Some(of) = world else { return self.check(read.stmts, Some(sources), wants_all) }
+    let Some(of) = world else { return self.check(read.stmts, Some(sources), wants_all, passed_on: read.passed_on.iter().map(fn(one) { one.global }).to_list()) }
     let program = read.fit_fakes(of.imports).map_err(refused)?
     let made = code_only(of.preamble, of.line).map_err(fn(e) { refused([Problem { at: e.at, message: e.message, is_syntax: true }]) })?
     var stmts = made.iter().map(fn(stmt) { Placed { file: sources.files.len() + 1, stmt, in_library: false, in_fake: false } }).to_list()
@@ -158,8 +158,9 @@ fn lines_of(sources: Sources, file: Int) -> (U32, U32) {
     (sources.files[file].line, match sources.files.get(file + 1) { Some(next) => next.line, None => NO_LINE })
 }
 
-/// Check `program`, whose files are `sources`, if it is one of files.
-fn Session.check(self, program: List<Placed>, sources: Option<Sources>, wants_all: Bool) -> Result<Writer, Refusal> {
+/// Check `program`, whose files are `sources`, if it is one of files, and which passes on
+/// `passed_on` if it is a library.
+fn Session.check(self, program: List<Placed>, sources: Option<Sources>, wants_all: Bool, passed_on: List<Str> = []) -> Result<Writer, Refusal> {
     let checker = self.checker
     let stmts = program.iter().map(fn(one) { one.stmt }).to_list()
     let Checked { input, shown } = checker.check(stmts, wants_all).map_err(fn(problems) { Refusal { problems, todos: checker.todos, incomplete: false } })?
@@ -185,7 +186,7 @@ fn Session.check(self, program: List<Placed>, sources: Option<Sources>, wants_al
     }
     self.input = Some(input)
     self.purity = Some(purity)
-    self.own_code = sources.map(fn(files) { OwnCode.new(files, program: placed, originals: originals(program, checker), holding(program, checker)) })
+    self.own_code = sources.map(fn(files) { OwnCode.new(files, program: placed, originals: originals(program, checker), holding: holding(program, checker), passed_on) })
     Ok(writer)
 }
 

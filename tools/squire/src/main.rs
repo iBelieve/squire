@@ -868,7 +868,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let files = [
             ("package.sqd", "package: \"test:p@0.1.0\"\n"),
-            ("lib.sq", "pub fn one() -> Int { 1 }\n"),
+            ("lib.sq", "pub use @/a/two as second\npub fn one() -> Int { 1 }\n"),
             ("a.sq", "pub fn two() -> Int { 2 }\n"),
             (
                 "lib_test.sq",
