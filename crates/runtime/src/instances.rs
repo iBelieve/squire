@@ -5,14 +5,15 @@
 //! that names stay unique and the number of instances bounded, and so that
 //! the launcher can list them all.
 
+use crate::backoff::Backoff;
 use crate::compiler::{Compiled, Compiler, Optimizer};
 use crate::devices::resource_interfaces;
 use crate::devices::{Claim, Device, Slot};
 use crate::launch::Grant;
 use crate::output::Output;
 use crate::{
-    Budget, Guest, LINK, MAX_RESTARTS, Missing, Platform, RESTART_WINDOW_NS, console, link_device_types,
-    link_optional, link_to_device, link_to_kernel,
+    Budget, Guest, LINK, Missing, Platform, console, link_device_types, link_optional, link_to_device,
+    link_to_kernel,
 };
 use alloc::boxed::Box;
 use alloc::format;
@@ -20,7 +21,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use squire_link::{Callee, Cleanups, Links, Live, Restarted, Supervisor};
+use squire_link::{Callee, Cleanups, Links, Live, Next, Restarted, Supervisor};
 use squire_optional::EVERY;
 use squire_sched::{Handle, OwnedMutexGuard};
 use wasmtime::component::types::ComponentItem;
@@ -33,7 +34,7 @@ use wasmtime::{Error, Store, WasmBacktrace};
 const LIFECYCLE: &str = "squire:lifecycle/lifecycle@0.1.0";
 
 /// The most instances alive at once, whoever started them, and whether
-/// they run in tasks of their own or not. Their memory is bounded by
+/// they run in the background or not. Their memory is bounded by
 /// `INSTANCES_MEMORY`, which they share; this bounds the rest (stores,
 /// fiber stacks, links, the kernel's tables).
 pub const MAX_INSTANCES: usize = 32;
@@ -66,7 +67,6 @@ struct Registered {
     component: String,
     callee: Weak<Callee<Guest>>,
     spawned: Arc<AtomicBool>,
-    /// Set when its spawned `run` is over.
     done: Arc<AtomicBool>,
     /// Set to stop it.
     stop: Arc<AtomicBool>,
@@ -75,8 +75,7 @@ struct Registered {
 }
 
 impl Registered {
-    /// Whether it still counts: someone holds it, and it is not a spawned
-    /// instance whose `run` is over.
+    /// Whether it still counts: someone holds it, and it is not done.
     fn alive(&self) -> bool {
         self.callee.strong_count() > 0 && !self.done.load(Ordering::Relaxed)
     }
@@ -179,20 +178,15 @@ fn linkable_imports(component: &Component, optional: &[String]) -> Vec<Import> {
 pub struct Running {
     pub(crate) callee: Arc<Callee<Guest>>,
     pub(crate) name: String,
-    /// Whether its `run` is in a task of its own, which holds its store
-    /// for as long as it runs.
-    pub(crate) spawned: Arc<AtomicBool>,
-    /// Set when its spawned `run` is over: then it is not listed, and its
-    /// name is free.
-    pub(crate) done: Arc<AtomicBool>,
+    /// Whether its `run` goes on in the background.
+    spawned: Arc<AtomicBool>,
     /// Whether it is [`Outcome::Absent`].
     absent: bool,
     /// Set to make it trap at the next timer tick while it runs.
     pub(crate) stop: Arc<AtomicBool>,
-    /// How its spawned `run` ended, and what it printed, if that is
+    /// How its `run` in the background ended, and what it printed, if that is
     /// captured.
     pub(crate) output: Arc<Output>,
-    captured: bool,
 }
 
 impl Running {
@@ -343,6 +337,8 @@ impl Context {
         self.check_name(&name)?;
         let stop = Arc::new(AtomicBool::new(false));
         let output = Arc::new(Output::default());
+        let spawned = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
         let recipe = Recipe {
             context: self.clone(),
             name: name.clone(),
@@ -350,11 +346,12 @@ impl Context {
             optional: squire_optional::read(&loaded.wasm)?,
             links,
             stop: stop.clone(),
-            output: captured.then(|| output.clone()),
+            output: output.clone(),
+            captured,
+            spawned: spawned.clone(),
+            done: (owner != 0).then(|| done.clone()),
         };
         let (callee, outcome) = start(recipe, restart).await?;
-        let spawned = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(AtomicBool::new(false));
         if outcome == Outcome::Running {
             // In use: worth optimizing, if it is not yet.
             self.optimizer.started(&loaded.name, &loaded.wasm, &compiled);
@@ -369,7 +366,7 @@ impl Context {
                 component: loaded.name.clone(),
                 callee: Arc::downgrade(&callee),
                 spawned: spawned.clone(),
-                done: done.clone(),
+                done,
                 stop: stop.clone(),
                 owner,
             });
@@ -378,11 +375,9 @@ impl Context {
             callee,
             name,
             spawned,
-            done,
             absent: matches!(outcome, Outcome::Absent(_)),
             stop,
             output,
-            captured,
         };
         Ok((running, outcome))
     }
@@ -409,63 +404,44 @@ impl Context {
 
     /// Call `running`'s `run` with `args`, and wait for it.
     pub(crate) async fn run(&self, running: &Running, args: Vec<String>) -> Result<(), String> {
-        app(running).await?.run(args).await
+        self.app(running).await?.run(args).await
     }
 
-    /// Call `running`'s `run` with `args` in a task of its own.
+    /// Call `running`'s `run` with `args` in the background, and again in each
+    /// instance that takes its place after a trap.
     pub(crate) async fn spawn(&self, running: &Running, args: Vec<String>) -> Result<(), String> {
-        // A spawned `run` holds the store for as long as it runs, so calls
-        // from its callers would wait forever.
-        if Arc::strong_count(&running.callee) > 1 {
-            return Err(format!(
-                "{} has callers linked to it, so it cannot run in a task of its own",
-                running.name
-            ));
-        }
-        let app = app(running).await?;
+        let callee = &running.callee;
+        callee.run_in_background(&self.scheduler, args).await?;
+        // (Its `run` cannot be over yet: that is told on the scheduler's next
+        // pass, at the earliest.)
         running.spawned.store(true, Ordering::Relaxed);
-        let callee = running.callee.clone();
-        let stop = running.stop.clone();
-        let done = running.done.clone();
-        let output = running.output.clone();
-        let captured = running.captured;
-        let platform = self.platform;
-        self.scheduler.spawn(async move {
-            let name: String = app.live.name().into();
-            let end = app.run(args).await;
-            match &end {
-                // Whoever has its output says how it ended.
-                _ if captured => {}
-                Ok(()) => crate::log!(platform, "wasm: {name} finished"),
-                // Its supervisor said it stopped.
-                Err(_) if stop.load(Ordering::Relaxed) => {}
-                Err(e) => platform.report(&format!("wasm: {name} failed: "), e),
-            }
-            output.end(end);
-            // Alive (and counted) until its `run` is done: then only the
-            // handle its starter holds keeps it, until dropped.
-            done.store(true, Ordering::Relaxed);
-            drop(callee);
-        });
         Ok(())
     }
-}
 
-/// `running` as an app, ready to run, once it is done with the calls it
-/// is serving. An error if it runs in a task of its own, is stopped, or is
-/// not an app.
-async fn app(running: &Running) -> Result<App, String> {
-    if running.spawned.load(Ordering::Relaxed) {
-        return Err(format!("{} runs in a task of its own already", running.name));
-    }
-    let mut live = running.callee.lock_owned().await;
-    let app = match live.running() {
-        None => return Err(format!("{} is stopped: {}", running.name, live.stopped())),
-        Some((store, instance)) => console::App::new(store, &instance),
-    };
-    match app {
-        Ok(app) => Ok(App { app, live }),
-        Err(e) => Err(format!("{} is not an app: {}", running.name, e.root_cause())),
+    /// `running` as an app, ready to run, once it is done with the calls it
+    /// is serving, and has had its chance to start again if it does that
+    /// later. An error if it runs in the background, is stopped, or is not an
+    /// app.
+    async fn app(&self, running: &Running) -> Result<App, String> {
+        let mut live = running.callee.lock_owned().await;
+        if let Some(time) = live.starts_at() {
+            drop(live);
+            self.scheduler.sleep_until(time).await;
+            // (Whoever starts it may come after this, and locks it as it does.)
+            squire_sched::yield_now().await;
+            live = running.callee.lock_owned().await;
+        }
+        if live.runs_in_background() {
+            return Err(format!("{} runs in the background already", running.name));
+        }
+        let app = match live.running() {
+            None => return Err(format!("{} is stopped: {}", running.name, live.stopped())),
+            Some((store, instance)) => console::App::new(store, &instance),
+        };
+        match app {
+            Ok(app) => Ok(App { app, live }),
+            Err(e) => Err(format!("{} is not an app: {}", running.name, e.root_cause())),
+        }
     }
 }
 
@@ -513,8 +489,16 @@ struct Recipe {
     links: Vec<(String, Provided)>,
     /// Set when someone stops it: it is not restarted then.
     stop: Arc<AtomicBool>,
-    /// Where what it prints goes, if not to the console.
-    output: Option<Arc<Output>>,
+    /// Where what it prints goes, if that is `captured`, and how its `run` in
+    /// the background ended.
+    output: Arc<Output>,
+    captured: bool,
+    /// Whether its `run` goes on in the background.
+    spawned: Arc<AtomicBool>,
+    /// Set when that is over, for an instance that a launcher started: it is
+    /// not listed then, and its name is free, though the launcher still holds
+    /// it. One that init started may have others linked to it.
+    done: Option<Arc<AtomicBool>>,
 }
 
 /// Fail unless `links` link each of `imports`, those of the instance `name`,
@@ -629,7 +613,7 @@ async fn start(recipe: Recipe, restart: bool) -> Result<(Arc<Callee<Guest>>, Out
     let (store, instance, component) = match instantiate(&recipe, component.clone()).await {
         Ok(instantiated) => instantiated,
         Err(NotStarted::Links(e)) => return Err(e),
-        Err(NotStarted::Failed(e)) => {
+        Err(NotStarted::Refused(e) | NotStarted::Failed(e)) => {
             let message = format!("{name} did not start: {e}");
             return Ok((Callee::empty(&name, &component, message), Outcome::Failed(e)));
         }
@@ -643,7 +627,7 @@ async fn start(recipe: Recipe, restart: bool) -> Result<(Arc<Callee<Guest>>, Out
     let supervisor = Supervise {
         recipe,
         restart,
-        restarts: Vec::new(),
+        backoff: Backoff::default(),
     };
     let callee = Callee::new(
         &name,
@@ -661,15 +645,16 @@ async fn start(recipe: Recipe, restart: bool) -> Result<(Arc<Callee<Guest>>, Out
 enum NotStarted {
     /// A link cannot be made.
     Links(String),
-    /// Its [`LIFECYCLE`] `start` returned an error, or it trapped, or ran
-    /// out of something, as it started.
+    /// Its [`LIFECYCLE`] `start` returned an error.
+    Refused(String),
+    /// It trapped, or ran out of something, as it started.
     Failed(String),
 }
 
 impl NotStarted {
     fn message(&self) -> &str {
         match self {
-            NotStarted::Links(e) | NotStarted::Failed(e) => e,
+            NotStarted::Links(e) | NotStarted::Refused(e) | NotStarted::Failed(e) => e,
         }
     }
 }
@@ -689,7 +674,7 @@ async fn instantiate(
         &context.budget,
     );
     guest.stop = recipe.stop.clone();
-    guest.output = recipe.output.clone();
+    guest.output = recipe.captured.then(|| recipe.output.clone());
     let mut linker = Linker::new(&engine);
     let mut kernel_links = Links::new(context.scheduler.clone(), context.cleanups.clone());
     let imports = linkable_imports(&component, &recipe.optional);
@@ -811,7 +796,7 @@ async fn lifecycle_start<T: Send + 'static>(
         .map_err(|e| NotStarted::Failed(format!("its {LIFECYCLE} start has the wrong type: {e}")))?;
     match start.call_async(&mut *store, ()).await {
         Ok((Ok(()),)) => Ok(()),
-        Ok((Err(e),)) => Err(NotStarted::Failed(format!("it failed to start: {e}"))),
+        Ok((Err(e),)) => Err(NotStarted::Refused(format!("it failed to start: {e}"))),
         Err(trap) => Err(NotStarted::Failed(format!(
             "it trapped as it started: {}",
             trap_report(&trap)
@@ -820,53 +805,43 @@ async fn lifecycle_start<T: Send + 'static>(
 }
 
 /// An instance's supervisor: when it traps, report it, and restart it if
-/// asked to, up to [`MAX_RESTARTS`] times within [`RESTART_WINDOW_NS`],
+/// asked to, after a while if it does so again and again (see [`Backoff`]),
 /// unless someone stopped it.
 struct Supervise {
     recipe: Recipe,
     restart: bool,
-    /// When it restarted, within the window.
-    restarts: Vec<u64>,
+    backoff: Backoff,
 }
 
 impl Supervise {
-    async fn restart(&mut self, error: &Error) -> Option<(Store<Guest>, Instance, Component)> {
-        let context = &self.recipe.context;
-        let (platform, name) = (context.platform, &self.recipe.name);
-        if self.recipe.stop.load(Ordering::Relaxed) {
-            crate::log!(platform, "wasm: stopped {name}");
-            return None;
+    /// When to try again, after a crash.
+    fn next(&mut self) -> Next {
+        let (platform, scheduler) = (self.recipe.context.platform, &self.recipe.context.scheduler);
+        match self.backoff.crashed(scheduler.now_ns()) {
+            0 => Next::Now,
+            wait => {
+                let seconds = wait / 1_000_000_000;
+                crate::log!(platform, "wasm: {} starts again in {seconds} s", self.recipe.name);
+                Next::After(scheduler.clone(), wait)
+            }
         }
-        platform.report(&format!("wasm: {name} trapped: "), &trap_report(error));
-        if !self.restart {
-            return None;
-        }
-        let now = context.scheduler.now_ns();
-        self.restarts
-            .retain(|&then| now.saturating_sub(then) < RESTART_WINDOW_NS);
-        if self.restarts.len() >= MAX_RESTARTS {
-            crate::log!(
-                platform,
-                "wasm: {name} trapped {} times within a minute, so it stays stopped",
-                MAX_RESTARTS + 1
-            );
-            return None;
-        }
-        self.restarts.push(now);
+    }
+
+    async fn fresh(&mut self) -> Result<(Store<Guest>, Instance, Component), Next> {
+        let (platform, name) = (self.recipe.context.platform, &self.recipe.name);
         let (component, tier) = self.recipe.compiled.current();
         match instantiate(&self.recipe, component).await {
             Ok(fresh) => {
-                crate::log!(
-                    platform,
-                    "wasm: restarted {name} ({} of at most {MAX_RESTARTS} restarts a minute), running {} code",
-                    self.restarts.len(),
-                    tier.name()
-                );
-                Some(fresh)
+                crate::log!(platform, "wasm: restarted {name}, running {} code", tier.name());
+                Ok(fresh)
             }
             Err(e) => {
                 platform.report(&format!("wasm: cannot restart {name}: "), e.message());
-                None
+                // Only a crash is tried again, not an error it returned.
+                Err(match e {
+                    NotStarted::Failed(_) => self.next(),
+                    NotStarted::Links(_) | NotStarted::Refused(_) => Next::Never,
+                })
             }
         }
     }
@@ -882,8 +857,39 @@ fn trap_report(error: &Error) -> String {
 }
 
 impl Supervisor<Guest> for Supervise {
-    fn restart<'a>(&'a mut self, error: &'a Error) -> Restarted<'a, Guest> {
-        Box::pin(Supervise::restart(self, error))
+    fn trapped(&mut self, error: &Error) -> Next {
+        let (platform, name) = (self.recipe.context.platform, &self.recipe.name);
+        if self.recipe.stop.load(Ordering::Relaxed) {
+            crate::log!(platform, "wasm: stopped {name}");
+            return Next::Never;
+        }
+        platform.report(&format!("wasm: {name} trapped: "), &trap_report(error));
+        match self.restart {
+            true => self.next(),
+            false => Next::Never,
+        }
+    }
+
+    fn restart(&mut self) -> Restarted<'_, Guest> {
+        Box::pin(self.fresh())
+    }
+
+    fn ran(&mut self, end: Result<(), String>) {
+        let recipe = &self.recipe;
+        let (platform, name) = (recipe.context.platform, &recipe.name);
+        match &end {
+            // Whoever has its output says how it ended.
+            _ if recipe.captured => {}
+            Ok(()) => crate::log!(platform, "wasm: {name} finished"),
+            // It was said that it stopped.
+            Err(_) if recipe.stop.load(Ordering::Relaxed) => {}
+            Err(e) => platform.report(&format!("wasm: {name} failed: "), e),
+        }
+        recipe.output.end(end);
+        recipe.spawned.store(false, Ordering::Relaxed);
+        if let Some(done) = &recipe.done {
+            done.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1287,7 +1293,7 @@ mod tests {
         assert_eq!(started(Some("i32.const 0")), Ok(()));
         assert_eq!(
             started(Some("i32.const 16")),
-            Err(NotStarted::Failed("it failed to start: no go".into()))
+            Err(NotStarted::Refused("it failed to start: no go".into()))
         );
         let Err(NotStarted::Failed(trapped)) = started(Some("unreachable")) else {
             panic!("it did not trap");

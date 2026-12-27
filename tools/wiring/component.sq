@@ -1,4 +1,8 @@
 // A component in the image, as squire-mkimage describes it.
+use @/names/is_version_of
+
+/// The interface the kernel starts an instance with (`wit/lifecycle.wit`).
+const LIFECYCLE = "squire:lifecycle/lifecycle"
 
 /// An import of a component.
 pub record Import {
@@ -24,7 +28,8 @@ pub record Component {
     imports: List<Import>
     /// The interfaces it exports, by full name.
     exports: List<Str>
-    /// Whether it exports `run`: it is started, or configured, by calling it.
+    /// Whether it exports `run`: it runs in the background, or is configured by
+    /// calling it if it is per app.
     runs: Bool
 }
 
@@ -45,6 +50,9 @@ pub fn Component.name(self) -> Str {
 }
 
 pub fn Component.service(self) -> Str { self.path.split("/")[1] }
+
+/// Whether it serves calls: it exports more than what the kernel starts it with.
+pub fn Component.serves(self) -> Bool { self.exports.iter().any(fn(e) { !is_version_of(full: e, unversioned: LIFECYCLE) }) }
 
 /// Whether it is in its service's `drivers/`.
 pub fn Component.is_driver(self) -> Bool { self.path.split("/").len() == 4 }

@@ -21,16 +21,17 @@
 //! What failed to start is as one that trapped: its users start, and those
 //! that say it is optional find that it is not there.
 //!
-//! Init is a task on the kernel's scheduler, and so is each instance it
-//! spawns: `spawn` runs an instance's `run` export in a task of its own,
-//! which outlives init's handle to the instance. Every instance alive is in
+//! Init is a task on the kernel's scheduler. `spawn` has an instance's `run`
+//! export go on in the background, which outlives init's handle to the
+//! instance: others can link to it all the same. Every instance alive is in
 //! the kernel's registry ([`crate::instances`]), whoever started it, so
 //! names stay unique and the number of instances bounded.
 //!
 //! Init also says what happens when an instance traps: it stays stopped, or a
 //! fresh instance of the same component, linked the same way, takes its
-//! place. Init can link a driver to a device ([`crate::devices`]), which the
-//! instance holds until it is gone. And it says where compiled components are
+//! place, and runs what the last one ran in the background. Init can link a
+//! driver to a device ([`crate::devices`]), which the instance holds until it
+//! is gone. And it says where compiled components are
 //! kept across reboots: `keep-compiled` names the store.
 
 use crate::compiler::Compiler;
@@ -169,15 +170,6 @@ impl kernel::Host for Init {
 
     async fn keep_compiled(&mut self, cache: Resource<Running>) -> Result<Result<(), String>> {
         let running = self.instances.get(&cache)?;
-        // A spawned instance's `run` holds its store for as long as it
-        // runs, so every save (and the compiles waiting behind it) would
-        // wait forever.
-        if running.spawned.load(core::sync::atomic::Ordering::Relaxed) {
-            return Ok(Err(format!(
-                "{} was spawned, so it cannot serve the compile cache",
-                running.name
-            )));
-        }
         let (callee, name) = (running.callee.clone(), running.name.clone());
         Ok(self.context.optimizer.keep_on(callee, &name))
     }
@@ -271,18 +263,8 @@ impl kernel::HostInstance for Init {
         on_trap: OnTrap,
     ) -> Result<Result<(Resource<Running>, Started), String>> {
         // The links' handles are taken, whatever becomes of the call.
-        let mut spawned = None;
         let mut providers = Vec::new();
         let instances = &mut self.instances;
-        let mut take = |instance: Resource<Running>| {
-            let provider = instances.remove(&instance)?;
-            // Its store is busy for as long as its `run` runs, so calls to it
-            // would wait forever.
-            if provider.spawned.load(core::sync::atomic::Ordering::Relaxed) {
-                spawned.get_or_insert_with(|| provider.name.clone());
-            }
-            Result::<_>::Ok(provider)
-        };
         for link in links {
             let provider = match link.provider {
                 Provider::BuiltIn => Provided::Kernel,
@@ -293,10 +275,10 @@ impl kernel::HostInstance for Init {
                         None => Provided::NoDevice(device),
                     }
                 }
-                Provider::ExportOf(instance) => take(instance)?.provided(),
-                Provider::Every(instances) => {
-                    let each = instances.into_iter().map(|instance| {
-                        let provider = take(instance)?;
+                Provider::ExportOf(instance) => instances.remove(&instance)?.provided(),
+                Provider::Every(every) => {
+                    let each = every.into_iter().map(|instance| {
+                        let provider = instances.remove(&instance)?;
                         Ok((provider.name, provider.callee))
                     });
                     Provided::Every(each.collect::<Result<_>>()?)
@@ -304,11 +286,6 @@ impl kernel::HostInstance for Init {
                 Provider::Nothing => Provided::Nothing,
             };
             providers.push((link.name, provider));
-        }
-        if let Some(name) = spawned {
-            return Ok(Err(format!(
-                "{name} runs in a task of its own, so nothing can link to it"
-            )));
         }
         if self.instances.is_full() {
             return Ok(too_many_instances());

@@ -2,13 +2,13 @@
 //! writes, one changes on the way, and one reads; and several components that
 //! provide one interface to another.
 
-use squire_link::{Callee, Cleanups, Links};
+use squire_link::{Callee, Cleanups, Links, Next, Restarted, Supervisor};
 use squire_sched::{Clock, Handle, Scheduler};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use wasmtime::component::{Component, Instance, Linker};
-use wasmtime::{Engine, Result, Store};
+use wasmtime::{Engine, Error, Result, Store};
 
 const SOURCE: &str = r#"package test:source@0.1.0
 
@@ -236,6 +236,107 @@ provide Reader {
 }
 "#;
 
+/// It works between calls.
+const WORKER: &str = r#"package test:worker@0.1.0
+
+var tasks: List<Task<Nil>> = []
+var done = u32(0)
+
+fn work(rounds: U32) {
+    for _ in 0..int(rounds) {
+        await yield_now()
+        done += u32(1)
+    }
+}
+
+provide Worker {
+    fn begin(rounds: U32) -> U32 {
+        tasks = [start work(rounds)]
+        done
+    }
+
+    fn done_so_far() -> U32 { done }
+}
+"#;
+
+const ASKER: &str = r#"package test:reader@0.1.0
+
+use test:worker/Worker
+
+provide Reader {
+    fn begin(rounds: U32) -> U32 { await Worker.begin(rounds) }
+
+    fn done() -> U32 { Worker.done_so_far() }
+}
+"#;
+
+/// Its `run` counts, and it has no other async function.
+const RUNNER: &str = r#"package test:runner@0.1.0
+
+var told = ""
+var rounds = u32(0)
+var asked = u32(0)
+var answered = u32(0)
+var end: Option<Result<Nil, Str>> = None
+var fails = false
+
+fn count() {
+    while end is None {
+        await yield_now()
+        rounds += u32(1)
+        assert(!fails, "the work failed")
+    }
+}
+
+fn answer() {
+    while true {
+        await until asked > answered
+        answered += u32(1)
+    }
+}
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    told = args.join(" ")
+    let _answers = start answer()
+    await count()
+    end.unwrap_or(Ok(nil))
+}
+
+provide Runner {
+    fn rounds_so_far() -> Result<U32, Str> { Ok(rounds) }
+
+    fn told_so_far() -> Str { told }
+
+    fn ask() -> U32 {
+        asked += u32(1)
+        answered
+    }
+
+    fn fail() -> U32 {
+        fails = true
+        rounds
+    }
+
+    fn finish(why: Str) -> U32 {
+        end = Some(if why == "" { Ok(nil) } else { Err(why) })
+        rounds
+    }
+}
+"#;
+
+const ASKER_OF_RUNNER: &str = r#"package test:reader@0.1.0
+
+use test:runner/Runner
+
+provide Reader {
+    fn rounds() -> Result<U32, Str> { Runner.rounds_so_far() }
+    fn told() -> Str { Runner.told_so_far() }
+    fn ask() -> U32 { Runner.ask() }
+    fn fail() -> U32 { Runner.fail() }
+    fn finish(why: Str) -> U32 { Runner.finish(why) }
+}
+"#;
+
 struct HostClock(Instant);
 
 impl Clock for HostClock {
@@ -303,6 +404,9 @@ async fn instance(
     providers: &[(&str, &Shared)],
 ) -> Result<(Store<Data>, Instance)> {
     let mut linker = Linker::new(engine);
+    // What one with a `run` imports, whether it prints or not.
+    let mut console = linker.instance("squire:console/console@0.1.0")?;
+    console.func_wrap("print", |_, (_line,): (String,)| Ok(()))?;
     let cleanups = Cleanups::default();
     let mut links = Links::new(scheduler.clone(), cleanups.clone());
     for (interface, provider) in providers {
@@ -321,6 +425,107 @@ async fn instance(
     store.set_epoch_deadline(u64::MAX);
     let instance = linker.instantiate_async(&mut store, component).await?;
     Ok((store, instance))
+}
+
+/// What a [`Restarter`] was asked, for the test.
+#[derive(Default)]
+struct Seen {
+    restarts: usize,
+    ends: Vec<std::result::Result<(), String>>,
+}
+
+/// Starts a component without links again when it traps, after a while.
+struct Restarter {
+    scheduler: Handle,
+    component: Component,
+    wait_ns: u64,
+    seen: Arc<Mutex<Seen>>,
+}
+
+impl Supervisor<Data> for Restarter {
+    fn trapped(&mut self, _: &Error) -> Next {
+        match self.wait_ns {
+            0 => Next::Now,
+            NEVER => Next::Never,
+            wait => Next::After(self.scheduler.clone(), wait),
+        }
+    }
+
+    fn restart(&mut self) -> Restarted<'_, Data> {
+        self.seen.lock().unwrap().restarts += 1;
+        Box::pin(async move {
+            let engine = self.component.engine();
+            let started = instance(&self.scheduler, engine, &self.component, &[]).await;
+            let (store, instance) = started.map_err(|_| Next::Never)?;
+            Ok((store, instance, self.component.clone()))
+        })
+    }
+
+    fn ran(&mut self, end: std::result::Result<(), String>) {
+        self.seen.lock().unwrap().ends.push(end);
+    }
+}
+
+const NEVER: u64 = u64::MAX;
+
+/// A [`RUNNER`], its `run` in the background, which restarts `wait_ns` after
+/// a trap, and one that asks it.
+struct Ran {
+    scheduler: Handle,
+    runner: Shared,
+    asker: Reader,
+    seen: Arc<Mutex<Seen>>,
+}
+
+type Rounds = std::result::Result<u32, String>;
+
+impl Ran {
+    async fn new(scheduler: Handle, components: &(Component, Component), wait_ns: u64) -> Result<Ran> {
+        let (runner, asker) = components;
+        let engine = runner.engine().clone();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let supervisor = Restarter {
+            scheduler: scheduler.clone(),
+            component: runner.clone(),
+            wait_ns,
+            seen: seen.clone(),
+        };
+        let (store, first) = instance(&scheduler, &engine, runner, &[]).await?;
+        let links = Some((|data| &mut data.links) as squire_link::GetLinks<Data>);
+        let runner = Callee::new("runner", store, first, runner, Some(Box::new(supervisor)), links);
+        // Someone can be linked to it before it runs.
+        let providers = [("test:runner/runner@0.1.0", &runner)];
+        let (store, instance) = instance(&scheduler, &engine, asker, &providers).await?;
+        let args = vec!["runner".into(), "7".into()];
+        runner
+            .run_in_background(&scheduler, args)
+            .await
+            .map_err(Error::msg)?;
+        Ok(Ran {
+            scheduler,
+            runner,
+            asker: Reader { store, instance },
+            seen,
+        })
+    }
+
+    async fn rounds(&mut self) -> Rounds {
+        self.asker.call("rounds", ()).await.unwrap()
+    }
+}
+
+/// Test a [`Ran`] that restarts `wait_ns` after a trap.
+fn run_runner<F: Future<Output = Result<()>> + Send>(
+    wait_ns: u64,
+    test: impl FnOnce(Ran) -> F + Send + 'static,
+) {
+    static COMPONENTS: OnceLock<(Component, Component)> = OnceLock::new();
+    let components = COMPONENTS.get_or_init(|| {
+        let mut build = Build::new();
+        let runner = build.component("runner", RUNNER);
+        (runner, build.component("asker of runner", ASKER_OF_RUNNER))
+    });
+    run(async move |scheduler: Handle| test(Ran::new(scheduler, components, wait_ns).await?).await).unwrap();
 }
 
 async fn callee(
@@ -465,6 +670,132 @@ fn a_squire_component_uses_every_provider() {
         Ok(())
     };
     run(test).unwrap();
+}
+
+async fn a_while() {
+    for _ in 0..10_000 {
+        squire_sched::yield_now().await;
+    }
+}
+
+#[test]
+fn started_tasks_go_on_between_calls() {
+    let mut build = Build::new();
+    let engine = build.engine.clone();
+    let worker = build.component("worker", WORKER);
+    let reader = build.component("asker", ASKER);
+    let test = async move |scheduler: Handle| -> Result<()> {
+        let worker = callee(&scheduler, &engine, "worker", &worker, &[]).await?;
+        let providers = [("test:worker/worker@0.1.0", &worker)];
+        let (store, instance) = instance(&scheduler, &engine, &reader, &providers).await?;
+        let mut asker = Reader { store, instance };
+        let begun: u32 = asker.call("begin", (100u32,)).await?;
+        assert_eq!(begun, 0);
+        a_while().await;
+        let done: u32 = asker.call("done", ()).await?;
+        assert_eq!(done, 100);
+        Ok(())
+    };
+    run(test).unwrap();
+}
+
+#[test]
+fn a_run_goes_on_beside_calls_and_again_after_a_trap() {
+    run_runner(0, async |mut ran| {
+        // Before anyone calls it, and between calls.
+        a_while().await;
+        let first = ran.rounds().await.unwrap();
+        assert!(first > 100, "{first}");
+        a_while().await;
+        let second = ran.rounds().await.unwrap();
+        assert!(second > first + 100, "{second}");
+        // A task hears of what a call changed.
+        let answered: u32 = ran.asker.call("ask", ()).await?;
+        assert_eq!(answered, 0);
+        a_while().await;
+        let answered: u32 = ran.asker.call("ask", ()).await?;
+        assert_eq!(answered, 1);
+        // It has one at a time.
+        let again = ran.runner.run_in_background(&ran.scheduler, vec![]).await;
+        assert_eq!(again.unwrap_err(), "runner runs in the background already");
+        // If it traps while nobody calls, it takes the instance with it. The
+        // next one has the same call.
+        let last: u32 = ran.asker.call("fail", ()).await?;
+        a_while().await;
+        let again = ran.rounds().await.unwrap();
+        assert!((1..last).contains(&again), "{again} after {last}");
+        let told: String = ran.asker.call("told", ()).await?;
+        assert_eq!(told, "runner 7");
+        let seen = ran.seen.lock().unwrap();
+        assert_eq!((seen.restarts, &*seen.ends), (1, &[][..]));
+        Ok(())
+    });
+}
+
+#[test]
+fn a_run_that_returns_leaves_its_instance_to_serve() {
+    for (why, end) in [("", Ok(())), ("no key", Err("no key".into()))] {
+        run_runner(0, async move |mut ran| {
+            a_while().await;
+            let _: u32 = ran.asker.call("finish", (why.to_string(),)).await?;
+            a_while().await;
+            let last = ran.rounds().await;
+            a_while().await;
+            assert_eq!(ran.rounds().await, last);
+            let seen = std::mem::take(&mut *ran.seen.lock().unwrap());
+            assert_eq!((seen.restarts, seen.ends), (0, vec![end]));
+            // It can run again.
+            let args = vec!["again".into()];
+            ran.runner.run_in_background(&ran.scheduler, args).await.unwrap();
+            a_while().await;
+            let told: String = ran.asker.call("told", ()).await?;
+            assert_eq!(told, "again");
+            Ok(())
+        });
+    }
+}
+
+#[test]
+fn one_that_starts_again_later_fails_calls_until_then() {
+    const WAIT: u64 = 300_000_000;
+    run_runner(WAIT, async |mut ran| {
+        a_while().await;
+        let _: u32 = ran.asker.call("fail", ()).await?;
+        let began = ran.scheduler.now_ns();
+        a_while().await;
+        let why = ran.rounds().await.unwrap_err();
+        assert!(why.starts_with("runner trapped: "), "{why}");
+        ran.scheduler.sleep(WAIT).await;
+        a_while().await;
+        assert!(ran.rounds().await.unwrap() > 0);
+        assert!(ran.scheduler.now_ns() - began >= WAIT);
+        assert_eq!(ran.seen.lock().unwrap().restarts, 1);
+        // Its run holds it, though nobody else does.
+        let Ran { runner, asker, .. } = ran;
+        let held = Arc::downgrade(&runner);
+        drop((runner, asker));
+        a_while().await;
+        assert!(held.upgrade().is_some());
+        Ok(())
+    });
+}
+
+#[test]
+fn one_that_stays_stopped_is_let_go() {
+    run_runner(NEVER, async |mut ran| {
+        a_while().await;
+        let _: u32 = ran.asker.call("fail", ()).await?;
+        a_while().await;
+        assert!(ran.rounds().await.is_err());
+        let ends = std::mem::take(&mut ran.seen.lock().unwrap().ends);
+        let [Err(why)] = &ends[..] else { panic!("{ends:?}") };
+        assert!(why.starts_with("trapped: "), "{why}");
+        let Ran { runner, asker, .. } = ran;
+        let held = Arc::downgrade(&runner);
+        drop((runner, asker));
+        assert!(held.upgrade().is_none());
+        Ok(())
+    });
 }
 
 /// Run `test` in a scheduler, until it is done, or for half a minute: a

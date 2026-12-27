@@ -187,6 +187,10 @@ pub fn Checker.if_all_type(self, all: Expr, otherwise: Expr, wanted: Option<Ty>)
     self.failing.push(failing)
     let then_type = self.expr_for(all, wanted)?
     let _ = self.failing.pop()
+    if let .Timed { body, .. } = all.kind and otherwise.is_empty() {
+        // Nothing takes the value.
+        self.value_unused(body, then_type)?
+    }
     let _ = self.end_branch(branches)
     self.start_branch(branches)
     self.moved = failing.moved
@@ -217,6 +221,9 @@ fn Expr.all_hold(self) -> List<(Str, Bool)> {
 }
 
 fn inner_hold(then: List<Stmt>) -> List<(Str, Bool)> { match last_value(then) { Some(inner) => inner.all_hold(), None => [] } }
+
+/// Whether it is a block with nothing in it, as the else is of a within that has none.
+pub fn Expr.is_empty(self) -> Bool { match self.kind { .Block(body) => body.len() == 0, _ => false } }
 
 pub fn Expr.goes_to_else(self) -> Bool {
     match self.kind { .Block(body) => body.last().map(fn(s) { s.kind is .ToElse }).unwrap_or(false), _ => false }
