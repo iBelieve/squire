@@ -4639,46 +4639,6 @@ fn started_work_stops_at_any_time() {
     );
 }
 
-/// What the top-level code starts goes on once the start has given its
-/// result. An error is the start's all the same.
-#[test]
-fn top_level_code_starts_tasks() {
-    use Arg::{Str, Strs, U32};
-    let tasks = std::fs::read_to_string(world_dir().join("tasks.sq")).unwrap();
-    let boots = "jobs.add(start job(Lamp { name: \"boot\" }, ticks: u32(2)))\n";
-    let source = format!("{tasks}\n{boots}print(\"launched\")\n");
-    let printed = world_prints(
-        &source,
-        &[
-            ("start", vec![]),
-            ("later", vec![Strs(vec!["a"]), U32(5)]),
-            ("first-result", vec![]),
-            // A call that cannot wait finds what it needs too.
-            ("swap", vec![Str("blue")]),
-        ],
-    );
-    assert_eq!(
-        printed,
-        [
-            "launched",
-            "boot starts",
-            "boot is done",
-            "boot is out",
-            "later: [\"a\"]",
-            "red is out"
-        ]
-    );
-    let source = format!("{tasks}\n{boots}let boom = [1][3]\n");
-    let printed = world_prints(&source, &[("start", vec![])]);
-    assert_eq!(
-        printed,
-        [
-            "boot starts",
-            "start failed: index 3 is out of range (the length is 1)"
-        ]
-    );
-}
-
 #[test]
 fn a_world_s_resources_are_checked() {
     let source = res_source();

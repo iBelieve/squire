@@ -279,9 +279,8 @@ fn Gen.leave_call(self, glue: Glue, func: Crosses, region: Int) -> Result<Nil, S
 /// arguments.
 record Begun { index: Int, gen: Gen, args: List<Int> }
 
-/// Lift the export's arguments, and then run the file's top-level code (`start`), unless the
-/// export is what runs it.
-fn Compiler.begin_export(self, glue: Glue, func: Crosses, results: List<Core>, start: Option<Int>) -> Result<Begun, Str> {
+/// Lift the export's arguments, and then run the file's top-level code (`start`).
+fn Compiler.begin_export(self, glue: Glue, func: Crosses, results: List<Core>, start: Int) -> Result<Begun, Str> {
     let abis = glue.abis
     let flat = abis.flat_params(func.params, MOST_PARAMS)
     let params = flat.unwrap_or([Core.I32])
@@ -311,9 +310,7 @@ fn Compiler.begin_export(self, glue: Glue, func: Crosses, results: List<Core>, s
             at = end
         }
     }
-    if let Some(first) = start {
-        gen.emit(.Call(first))
-    }
+    gen.emit(.Call(start))
     Ok(Begun { index, gen, args })
 }
 
@@ -321,7 +318,7 @@ fn Compiler.begin_export(self, glue: Glue, func: Crosses, results: List<Core>, s
 fn Glue.lent(self, func: Crosses) -> List<Int> { func.params.iter().enumerate().filter(fn(param) { self.abis.is_lent_import(param.1) }).map(fn(param) { param.0 }).to_list() }
 
 /// Export the function `target` as `name`, if it cannot suspend, and what frees its result.
-pub fn Compiler.export(self, glue: Glue, func: Crosses, name: Str, target: Int, start: Option<Int>) -> Result<Nil, Str> {
+pub fn Compiler.export(self, glue: Glue, func: Crosses, name: Str, target: Int, start: Int) -> Result<Nil, Str> {
     let abis = glue.abis
     let flat = abis.flat_result(func.result)
     let results = flat.unwrap_or([Core.I32])
@@ -403,7 +400,7 @@ fn Compiler.as_task(self, glue: Glue, func: Crosses, target: Int) -> AsTask {
 /// function, and calls another back each time that what the call waits for happened: both run
 /// the call's tasks as far as they go, and return what it waits for next. Other calls run
 /// meanwhile. The result goes to an import of its own.
-pub fn Compiler.export_tasks(self, glue: Glue, func: Crosses, name: Str, target: Int, start: Option<Int>) -> Result<Nil, Str> {
+pub fn Compiler.export_tasks(self, glue: Glue, func: Crosses, name: Str, target: Int, start: Int) -> Result<Nil, Str> {
     let task = self.as_task(glue, func, target)
     let parts = name.split("#")
     let (module, method) = if parts.len() == 2 { (parts[0], parts[1]) } else { ("$root", name) }
@@ -575,22 +572,28 @@ pub fn Compiler.starts(self, main: Int) -> Result<(Int, Int), Str> {
 /// `ref.as_non_null`.
 let NOT_NULL = Op.Plain(0xd4)
 
-/// Export `first` (see `starts`) as the `start` of the lifecycle, an async function that gives
-/// `result<_, string>`: the error is what the top-level code failed with. It is done once that
-/// code is, and the tasks that the code started go on.
+/// Export `first` (see `starts`) as the `start` of the lifecycle, `result<_, string>`: the
+/// error is what the top-level code failed with.
 pub fn Compiler.export_start(self, glue: Glue, name: Str, first: Int) -> Result<Nil, Str> {
-    let gives = Abi.Result { ok: None, err: Some(.Text) }
-    let func = Crosses { name: "start", params: [], result: Some(gives), is_async: true, can_cancel: false }
-    let target = self.m.add_func(self.squire_type(glue, func))
-    let gen = self.plain_gen("launch", [])
-    let message = gen.local(.Ref(self.m.rt_type("bytes")))
-    let (base, cases) = gen.enum_parts(glue.ret(func))?
-    let case = fn(called: Str) { cases.iter().enumerate().find(fn(one) { one.1.name == called }).expect("a Result has it") }
-    let (ok, done) = case("Ok")
-    let (err, failed) = case("Err")
-    gen.emit_all([.Call(first), .LocalTee(message), REF_IS_NULL])
-    gen.when(fn() { gen.emit_all([.GlobalGet(self.constant_case(base, ty: done.ty, tag: ok, holds: .Small(0))), RETURN]) })
-    gen.emit_all([.I32(err), .LocalGet(message), .New(failed.ty)])
-    gen.define(target)?
-    if self.checker.launches { self.export_tasks(glue, func, name, target, start: None) } else { self.export(glue, func, name, target, start: None) }
+    let string = Val.Ref(self.m.rt_type("bytes"))
+    let index = self.m.add_func(self.m.plain_func_type(params: [], results: [.I32]))
+    let after = self.m.add_func(self.m.plain_func_type(params: [.I32], results: []))
+    let gen = self.plain_gen("export.start", [])
+    let message = gen.local(string)
+    let text = gen.local(string)
+    gen.emit_all([.Call(first), .LocalSet(message)])
+    // The result's room: which case it is, then the error's string.
+    let region = gen.open_region()
+    let out = gen.room(12)
+    let case = Op.Memory { code: 0x3a, align: 0, offset: 0 }
+    gen.emit_all([.LocalGet(message), REF_IS_NULL])
+    let _ = gen.open(.If(None))
+    gen.emit_all([.LocalGet(out), .I32(0), case, ELSE, .LocalGet(out), .I32(1), case, .LocalGet(message), NOT_NULL, .LocalSet(text)])
+    gen.to_memory(glue, .Text, value: text, ptr: out, offset: 4)?
+    gen.close()
+    gen.return_region(region)
+    gen.emit(.LocalGet(out))
+    gen.define(index)?
+    self.m.export_func(name, index)
+    self.after_export(name, after, [.I32])
 }

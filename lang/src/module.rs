@@ -97,11 +97,10 @@
 //! type-check never makes it into an image. Then the WebAssembly GC
 //! compiler compiles it, with glue for each import and export
 //! (`crate::compile::world_module`). Its top-level code is the [`LIFECYCLE`]
-//! export, which the kernel calls as the instance starts, whose error fails
-//! the instance, and which leaves the tasks it started running. An error in
-//! an export is printed on the console, if the world imports it, before the
-//! component traps. The interpreter runs only the file's consts, and its
-//! tests, where imports are errors to call.
+//! export, which the kernel calls as the instance starts and whose error
+//! fails the instance. An error in an export is printed on the console, if
+//! the world imports it, before the component traps. The interpreter runs
+//! only the file's consts, and its tests, where imports are errors to call.
 //!
 //! WIT names become Squire's: `wall-clock` is `wall_clock` as a value or
 //! function and `WallClock` as a type, and a WIT record `item` or variant

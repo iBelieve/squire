@@ -31,8 +31,7 @@ pub record Glue {
     /// For each resource that the world exports, by its number among the definitions.
     intrinsics: Map<Int, Intrinsics>,
     streams: List<StreamKind>,
-    /// Whether an export can be waiting for something as others run: it has an async one, or tasks
-    /// that go on after it launched.
+    /// Whether an export can be waiting for something as others run: it has an async one.
     has_waits: Bool,
 }
 

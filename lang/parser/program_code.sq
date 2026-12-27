@@ -392,7 +392,7 @@ pub fn Compiler.tests(self, stmts: List<Stmt>, tests: List<U32>, imports: List<A
     for (i, test) in tests.iter().enumerate() {
         let code = self.parts([stmts[int(test)]], "test.{i}")?
         let all = Parts { funcs: setup + code.funcs + end, suspends: suspends || code.suspends }
-        self.run_export("test-{i}", self.join("test.{i}", all), all.suspends || self.defs.starts)
+        self.run_export("test-{i}", self.join("test.{i}", all), all.suspends)
     }
     self.finish_copies()
 }

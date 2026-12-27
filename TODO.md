@@ -219,7 +219,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Ciphers (`lib/crypto`): use the processor's own AES instructions. AES-GCM takes 20 to 40 ms for 1 MiB on a PC, four times as long as ChaCha20-Poly1305, and WebAssembly has no way to reach them.
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
-- Let a component that is composed with the one that uses it (`crates/compose`) start tasks as it launches. Only the outer one is launched, so the inner one's top-level code runs at its first call, where starting a task is an error.
 - Tell programs that the machine is about to stop, and give them a short, fixed time to save. `shutdown` and `reboot` cut them off now.
 - Linear memories: put them at addresses of their own too, as garbage-collected heaps are (`kernel/src/gc_heap.rs`), so that programs from Rust and other languages need no check on each access.
 - Garbage-collected heaps: there is room for 127 at once, and a program that would need one more does not start.
@@ -232,7 +231,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## The shell and SSH
 
-- Restart the SSH server if it traps. It stays stopped now.
 - Copy files from and to the apps' zones with `scp` and `sftp`. They reach only the user's and the system's.
 - Keep the times and permissions of copied files (`scp -p`). The store cannot be told a time, and has no permissions.
 - Compile a program that one login runs without holding up the shells of the others.

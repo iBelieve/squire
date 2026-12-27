@@ -135,9 +135,7 @@ test "a program is checked with what it imports" {
     for (code, why) in [
         ("fn f() -> Str {{ Clock.now() }}", "3:17: f should return Str, but its last line is Int"),
         ("fn f() {{ Clock.wait(5) }}", "3:16: Clock.wait can suspend, so its call needs `await` before it: other tasks may run while it waits"),
-        ("await Clock.wait(1)", "3:13: a module's top-level code runs as its instance starts, so it cannot suspend (not yet): move this into a function that it starts as a task, or that an export calls, but it calls Clock.wait (line 3), which can suspend"),
-        ("fn f() {{ await Clock.wait(1) }}\nlet task = start f()", "nothing"),
-        ("fn f() {{ await Clock.wait(1) }}\nfn g() {{ let _task = start f(); print(1) }}\ng()", "nothing"),
+        ("await Clock.wait(1)", "3:13: a module's top-level code runs as its instance starts, so it cannot suspend (not yet): move this into a function an export calls, but it calls Clock.wait (line 3), which can suspend"),
         ("fn f() -> Int {{ Spare.ask() }}", "3:23: Spare.ask needs Spare, which may be missing (its use line says optional): put this in if available Spare {{ ... }}, or in a function with requires available Spare"),
         ("fn f(x: Option<Int>) -> Int {{ if available Spare and let Some(n) = x {{ n + Spare.ask() }} else {{ 0 }} }}", "nothing"),
         ("fn f(x: Option<Int>) -> Int {{ if let Some(n) = x and available Spare && n > 1 {{ print(n) }} else {{ return 0 }}; Spare.ask() }}", "nothing"),
