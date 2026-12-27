@@ -13,10 +13,17 @@
 // a function count as its code. A `while true` is no choice, and what a `requires` or an
 // `ensures` asks is none either: no test takes the way where one is false.
 //
-// Its branches are its complexity, but with each `match` as 1, whatever its arms. (CRAP
-// proper adds the complexity there too.) A match on an enum names each of its cases, so a
-// flat one over a large enum can have 40 arms and be as simple as code gets: nothing would be
-// better for splitting it. Each arm still needs a test, as it counts in the complexity.
+// A match that only says what each case is, such as one from the cases of one enum to those
+// of another, is a table: a test of each arm would only say the table again. Its arms have
+// no guards, and each gives a literal, a name, a field, or a case, record, tuple, list or
+// string made of these, maybe with its numbers converted. So it is 1 in the complexity,
+// whatever its arms, and goes one way, which a test takes with any of them.
+//
+// A function's branches are its complexity, but with every `match` as 1. (CRAP proper adds
+// the complexity there too.) A match on an enum names each of its cases, so a flat one over a
+// large enum can have 40 arms and be as simple as code gets: nothing would be better for
+// splitting it. Where its arms do something, each still needs a test, as it counts in the
+// complexity.
 //
 // A function with comptime parameters is its copies together: a way is taken if it is in any
 // of them, whatever types and values that one is for, and what a `comptime for` gives each
@@ -25,13 +32,14 @@
 // So code that is both complex and untested scores high. A score of LIMIT or more is an error
 // of `squire test` (`risky-code`): with no tests, that is a complexity of 5, and with every
 // way tested, 30 branches.
+use @/consts/CONVERSIONS
 use @/lexer/Pos
 use @/package/{Placed, Problem}
 use @/rules/is_check
 use @/run_code/{FITS, FITS_NOT, IN, PAST, arm_taken, guard_fails}
 use @/run_session/Went
 use @/scope/own_name
-use @/tree/{Expr, ExprKind, Function, Stmt}
+use @/tree/{Arm, Expr, ExprKind, Function, Stmt}
 use @/walk/{Node, stmts}
 
 /// The lowest score that is an error.
@@ -241,6 +249,10 @@ fn Expr.choice(self, at: Pos, ways: List<(Int, Str)>) -> Choice {
 fn Expr.choices(self) -> List<Choice> {
     let kind = self.runs()
     if let .Match { arms, form: .Match, .. } = kind {
+        if arms.iter().all(Arm.is_plain) {
+            let taken = (0..arms.len()).iter().map(fn(i) { (self.note.number, arm_taken(i)) }).to_list()
+            return [Choice { at: self.at, is_branch: true, ways: [Way { taken, what: "the match" }] }]
+        }
         var found: List<Choice> = []
         for (i, arm) in arms.iter().enumerate() {
             found.push(Choice { is_branch: i == 0, ..self.choice(arm.at, [(arm_taken(i), "the arm")]) })
@@ -257,6 +269,31 @@ fn Expr.choices(self) -> List<Choice> {
             [self.choice(self.at, [(IN, into), (other, past)])]
         }
         None => [],
+    }
+}
+
+/// Whether it only says what its case is.
+fn Arm.is_plain(self) -> Bool { self.guard is None && self.body.is_plain() }
+
+/// Whether it is only a value, put together from others: nothing in it is worked out but
+/// conversions.
+fn Expr.is_plain(self) -> Bool {
+    match self.runs() {
+        .Nil | .Bool(_) | .Int(_) | .Float(_) | .Char(_) | .Str(_) | .Case(_) | .Var(_) | .Argument(_) => true,
+        .Negative(inner) => inner.kind is .Int(_) | .Float(_),
+        .Field { base, .. } => base.is_plain(),
+        .List(items) | .Tuple(items) => items.iter().all(Expr.is_plain),
+        .Interp(parts) => parts.iter().all(fn(part) { match part { .Text(_) => true, .Code(code) => code.is_plain() } }),
+        .Record { fields, base, .. } => {
+            let from_plain = match base { Some(from) => from.is_plain(), None => true }
+            from_plain && fields.iter().all(fn(field) { field.value.is_plain() })
+        }
+        .Call { callee, args } => {
+            let makes = callee.kind is .Case(_) || CONVERSIONS.contains(callee.variable().unwrap_or(""))
+            makes && args.iter().all(fn(arg) { arg.value.is_plain() })
+        }
+        .Block(body) => body.len() == 1 && match body[0].kind { .Expr(only) => only.is_plain(), _ => false },
+        _ => false,
     }
 }
 
