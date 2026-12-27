@@ -1,0 +1,30 @@
+// Tests of sql.sq.
+use @/database/Database
+use @/file_test/Memory
+
+// Read as the program is built.
+const FIND = sql("SELECT name FROM people WHERE id = ? AND age > ?2")
+const ADD = sql("INSERT INTO people(name, age) VALUES (?, ?);")
+
+test "a statement is read once, and run as often as needed" {
+    assert_eq((FIND.parameters, ADD.parameters), (2, 2))
+    assert(FIND.read is Read.Select(_), "a query")
+    let db = Database.open(file: Memory(bytes(0)), journal: Memory(bytes(0)))?
+    db.run("CREATE TABLE people(id INTEGER PRIMARY KEY, name, age)")?
+    for (name, age) in [("ann", 30), ("bo", 5)] {
+        assert_eq(db.execute(ADD, parameters: [.Text(name), .Integer(age)]), Ok(1))
+    }
+    let rows = db.query(FIND, parameters: [.Integer(1), .Integer(18)])?
+    assert_eq(rows.next()?, Some([.Text("ann")]))
+    assert_eq(rows.next()?, None)
+    assert_eq(db.query(FIND, parameters: [.Integer(1)]) is Err(_), true)
+    assert_eq(db.query(ADD, parameters: [.Text("x"), .Integer(1)]) is Err(_), true)
+}
+
+test "text from outside the program is read with Sql.read" {
+    assert(Sql.read("SELECT 1; ") is Ok(_), "one statement")
+    for text in ["SELEC 1", "SELECT 1; SELECT 2", "SELECT * FROM t WINDOW w AS ()", ""] {
+        assert_eq((text, Sql.read(text) is Err(_)), (text, true))
+    }
+    assert_eq(Sql.read("SELECT 1").map(fn(read) { read.text }), Ok("SELECT 1"))
+}

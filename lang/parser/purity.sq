@@ -58,6 +58,8 @@ pub enum Seen {
     Within(Int),
     /// Something that was there already.
     Outside,
+    /// Something that was there already and holds no function and no Iter.
+    OutsideData,
     /// The global function of this name.
     Function(Str),
     /// A closure that is not pure, or changes what only it can reach.
@@ -159,6 +161,9 @@ pub record Holds {
     has_functions: Bool,
     /// It can hold a type parameter's type.
     has_any: Bool,
+    /// It can hold what changes where others see it: an object with `var` fields, a
+    /// resource, or anything. A list in it cannot: who changes one changes a copy.
+    has_state: Bool,
     /// The types, as text.
     types: Set<Ty>,
     /// The resources in it.
@@ -173,6 +178,7 @@ fn Known.held_in(self, ty: Ty) -> Holds {
     var is_fixed = true
     var has_functions = false
     var has_any = false
+    var has_state = false
     var types: Set<Ty> = Set()
     var resources: Set<Str> = Set()
     var next = [ty]
@@ -191,6 +197,7 @@ fn Known.held_in(self, ty: Ty) -> Holds {
                 is_fixed = false
                 has_functions = true
                 has_any = true
+                has_state = true
             }
             .List(item) => {
                 is_fixed = false
@@ -199,6 +206,7 @@ fn Known.held_in(self, ty: Ty) -> Holds {
             .Iter { .. } | .Fn { .. } | .Writer | .Var(_) => {
                 is_fixed = false
                 has_functions = true
+                has_state = true
             }
             .Tuple(parts) => {
                 next = next + parts
@@ -207,6 +215,7 @@ fn Known.held_in(self, ty: Ty) -> Holds {
                 Some(info) => {
                     if info.is_resource || info.vars.len() > 0 {
                         is_fixed = false
+                        has_state = true
                     }
                     if info.is_resource {
                         resources.insert(name)
@@ -216,6 +225,7 @@ fn Known.held_in(self, ty: Ty) -> Holds {
                 None => {
                     is_fixed = false
                     has_functions = true
+                    has_state = true
                 }
             },
             _ => {}
@@ -223,10 +233,11 @@ fn Known.held_in(self, ty: Ty) -> Holds {
         if types.len() > MANY_TYPES {
             is_fixed = false
             has_functions = true
+            has_state = true
             break
         }
     }
-    Holds { is_fixed, has_functions, has_any, types, resources: resources.iter().to_list().sort() }
+    Holds { is_fixed, has_functions, has_any, has_state, types, resources: resources.iter().to_list().sort() }
 }
 
 /// Answers which functions and expressions are pure, in code that has checked. It keeps

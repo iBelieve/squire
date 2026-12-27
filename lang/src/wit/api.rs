@@ -1,9 +1,10 @@
 //! What an interface offers the Squire code that uses it: what `squire api
 //! squire:net/Egress` prints. It is made from the [`Descriptor`] of a world
 //! that imports the interface, as the code that the checker knows it by is
-//! ([`Descriptor::preamble`]), so the two say the same.
+//! ([`Descriptor::preamble`]), so the two say the same. What `use every` makes
+//! of the interface follows, from a world with such a line.
 
-use super::{Base, describe_types, file_world, interface, load_wits, needs_id, package};
+use super::{Base, CoreNames, describe_types, file_world, interface, load_wits, needs_id, package};
 use crate::abi::{AbiType, TypeDef, case_fields};
 use crate::check::{Checker, Purity};
 use crate::diag::json_str;
@@ -101,19 +102,30 @@ fn path(resolve: &Resolve, id: InterfaceId) -> String {
     }
 }
 
-/// What the interface `id`, which `line` uses, offers.
-fn of_interface(mut resolve: Resolve, id: InterfaceId, line: &Use) -> Result<Api, String> {
+/// The world of a file whose only `use` line is `line`, if the checker takes
+/// it.
+fn world_with(
+    resolve: &mut Resolve,
+    line: &Use,
+) -> Result<(Descriptor, CoreNames, HashMap<u32, TypeId>), String> {
     let base = Base::Package {
         console: false,
         exports: Vec::new(),
         runs: false,
     };
-    let (world, aliases) = file_world(&mut resolve, std::slice::from_ref(line), base)?;
-    let (desc, names, types) = describe_types(&resolve, world, Source::default(), &aliases, false)?;
+    let (world, aliases) = file_world(resolve, std::slice::from_ref(line), base)?;
+    let (desc, names, types) = describe_types(resolve, world, Source::default(), &aliases, false)?;
     // What the checker refuses, no file can use.
     let (mut checker, _) = Checker::new();
     let known = checker.code(&desc.preamble(&[])?, 1, Some(&desc.host_waits()));
     known.map_err(|e| e.message())?;
+    Ok((desc, names, types))
+}
+
+/// What the interface `id`, which `line` uses, offers.
+fn of_interface(mut resolve: Resolve, id: InterfaceId, line: &Use) -> Result<Api, String> {
+    let every = of_every(resolve.clone(), id, line);
+    let (desc, names, types) = world_with(&mut resolve, line)?;
     let writer = Writer {
         resolve: &resolve,
         id,
@@ -127,21 +139,89 @@ fn of_interface(mut resolve: Resolve, id: InterfaceId, line: &Use) -> Result<Api
     }
     let iface = &resolve.interfaces[id];
     let package = iface.package.ok_or("an interface with no package")?;
-    let version = line.version.as_ref().map_or(String::new(), |v| format!("@{v}"));
     let device = line
         .external_id
         .as_ref()
         .map(|id| format!(" for {}", json_str(id)));
-    let path = line.path(&line.interfaces[0].0);
-    let used = format!("use {path}{version}{}", device.unwrap_or_default());
+    let used = format!("use {}{}", versioned(line), device.unwrap_or_default());
     Ok(Api {
         kind: "interface".into(),
         package: Some(resolve.packages[package].name.to_string()),
         about: text(&iface.docs).into(),
         world: None,
         uses: vec![used],
-        items: offers(items),
+        items: offers(items).into_iter().chain(every).collect(),
     })
+}
+
+/// The interface that `line` uses, as it names it: `squire:net/Egress@0.1`.
+fn versioned(line: &Use) -> String {
+    let version = line.version.as_ref().map_or(String::new(), |v| format!("@{v}"));
+    format!("{}{version}", line.path(&line.interfaces[0].0))
+}
+
+/// What a `use every` line makes of the interface `id`, which `line` uses: a
+/// type whose values are its providers, and whose methods are its functions.
+/// None if it has no functions of its own, but only those of its resources, or
+/// if one of those is no method: nothing says which provider that would go to.
+fn of_every(mut resolve: Resolve, id: InterfaceId, line: &Use) -> Option<Offer> {
+    let mut functions = resolve.interfaces[id].functions.values();
+    functions.find(|f| f.kind.resource().is_none())?;
+    let line = Use {
+        external_id: None,
+        every: true,
+        ..line.clone()
+    };
+    let (desc, names, _) = world_with(&mut resolve, &line).ok()?;
+    let name = type_name(&line.interfaces[0].0);
+    let iface = &resolve.interfaces[id];
+    let provider = desc.types.iter().position(|def| def.name() == name)?;
+    let kind = |f: &Func| (f.kind.resource() == Some(provider as u32)).then_some(f.kind);
+    let imports = desc.imports.iter().zip(&names.imports);
+    let methods = imports.filter(|(f, _)| kind(f).is_some_and(|kind| !matches!(kind, FuncKind::Drop(_))));
+    let methods = methods.map(|(func, (_, wit))| {
+        // `[method]block-device.sectors`
+        let of_iface = wit
+            .split_once('.')
+            .and_then(|(_, name)| iface.functions.get(name));
+        let doc = match (of_iface, func.name.as_str()) {
+            (Some(_), _) => "",
+            (None, "providers") => "Those that run now: it may have none.",
+            (None, _) => "What the system calls it.",
+        };
+        Item {
+            name: desc.import_name(func),
+            doc: doc.into(),
+            signature: desc.signature(func),
+            facts: Some(outside(func)),
+            ..item(&resolve, "fn", of_iface.map_or(iface.span, |f| f.span))
+        }
+    });
+    let resource = Item {
+        name,
+        signature: heading(&desc.types[provider]),
+        ..item(&resolve, "resource", iface.span)
+    };
+    let inside = std::iter::once(resource).chain(methods).collect();
+    let used = versioned(&line);
+    Some(Offer {
+        item: Item {
+            doc: "To use each component that provides it, and not only one: the functions are\nmethods of a provider then, and the types are the same.".into(),
+            signature: format!("use every {used}"),
+            name: used,
+            ..item(&resolve, "use", iface.span)
+        },
+        inside,
+    })
+}
+
+/// What is known of the function `func` of another component.
+fn outside(func: &Func) -> Facts {
+    Facts {
+        purity: Some(Purity::NOT.into()),
+        suspends: func.is_async,
+        makes_iter: false,
+    }
 }
 
 /// Makes the [`Item`]s of an interface.
@@ -319,11 +399,7 @@ impl Writer<'_> {
             name: self.desc.import_name(func),
             doc: Notes::removed(text(&wit.docs)),
             signature: self.desc.signature(func),
-            facts: Some(Facts {
-                purity: Some(Purity::NOT.into()),
-                suspends: func.is_async,
-                makes_iter: false,
-            }),
+            facts: Some(outside(func)),
             ..item(self.resolve, "fn", wit.span)
         }
     }
@@ -343,6 +419,7 @@ fn item(resolve: &Resolve, kind: &'static str, span: Span) -> Item {
         file: parts.next().unwrap_or_default().into(),
         line: line.unwrap_or_default(),
         facts: None,
+        contracts: Vec::new(),
     }
 }
 
@@ -425,10 +502,28 @@ mod tests {
         )
     }
 
-    /// Check that the text of `api` defines what the checker knows in a file
-    /// with its `use` line, and that it has every function of the interface.
+    /// Check that `api` defines what the checker knows in a file with its
+    /// `use` line, and with its `use every` line, if it has one.
     fn is_what_the_checker_uses(api: &Api, resolve: &Resolve) {
-        let line = &api.uses[0];
+        let (every, plain): (Vec<&Offer>, Vec<_>) = api.items.iter().partition(|one| one.item.kind == "use");
+        let plain: Vec<&Item> = plain.into_iter().map(|one| &one.item).collect();
+        for one in every {
+            // The types are the same, but the interface has no functions.
+            let free = format!("{}.", type_name(api.uses[0].rsplit('/').next().unwrap()));
+            let types = plain.iter().copied().filter(|item| !item.name.starts_with(&free));
+            defines(
+                &one.item.signature,
+                &types.chain(&one.inside).collect::<Vec<_>>(),
+                resolve,
+            );
+        }
+        defines(&api.uses[0], &plain, resolve);
+    }
+
+    /// Check that the text of `items` defines what the checker knows in a file
+    /// with the `use` line `line`, and that it has every function of the
+    /// interface.
+    fn defines(line: &str, items: &[&Item], resolve: &Resolve) {
         let source = format!("{line}\nfn run(_args: List<Str>) -> Result<Nil, Str> {{ Ok(nil) }}\n");
         let source = Source::from(source);
         let mut resolve = resolve.clone();
@@ -444,10 +539,10 @@ mod tests {
         let interface = type_name(desc_name(header.uses()));
         let mut code = String::new();
         let resource = format!("resource {interface}");
-        if !api.items.iter().any(|one| one.item.signature == resource) {
+        if !items.iter().any(|item| item.signature == resource) {
             code.push_str(&format!("record {interface} {{}}\n"));
         }
-        for Offer { item, .. } in &api.items {
+        for item in items {
             let rest = match (
                 item.kind.as_str(),
                 item.facts.as_ref().is_some_and(|f| f.suspends),
@@ -464,7 +559,7 @@ mod tests {
             panic!("{line}: {}\n{code}", e.message());
         }
 
-        for Offer { item, .. } in &api.items {
+        for item in items {
             let name = &item.name;
             if item.kind == "fn" {
                 assert_eq!(called(&shown, name), called(&real, name), "{line}: {name}");
@@ -489,13 +584,11 @@ mod tests {
         });
         for func in wanted {
             let name = desc.import_name(func);
-            assert!(
-                api.items.iter().any(|one| one.item.name == name),
-                "{line}: no {name}"
-            );
+            assert!(items.iter().any(|item| item.name == name), "{line}: no {name}");
         }
     }
 
+    /// What the file calls the interface that it uses.
     fn desc_name(uses: &[Use]) -> &str {
         &uses[0].interfaces[0].0
     }
@@ -504,13 +597,16 @@ mod tests {
     fn every_interface_is_shown_as_the_checker_has_it() {
         let wit = wit();
         let (resolve, packages) = load_wits(&[&wit]).unwrap();
-        let mut refused = Vec::new();
+        let (mut refused, mut one_only) = (Vec::new(), Vec::new());
         for id in packages {
             for Offer { item, .. } in of_package(&resolve, id, None).items {
                 match api(&item.name, &wit) {
                     Ok(api) => {
                         assert_eq!(api.uses, [item.signature]);
                         is_what_the_checker_uses(&api, &resolve);
+                        if !api.items.iter().any(|one| one.item.kind == "use") {
+                            one_only.push(item.name);
+                        }
                     }
                     Err(e) => {
                         assert!(e.starts_with("Squire code cannot use it: "), "{e}");
@@ -524,6 +620,25 @@ mod tests {
         refused.retain(|name| !name.starts_with("wasi:"));
         refused.sort();
         assert_eq!(refused, ["squire:lifecycle/Lifecycle", "squire:link/Optional"]);
+        // Those that are for one device each, make resources with functions
+        // that are no methods, or have only the functions of a resource.
+        one_only.retain(|name| !name.starts_with("wasi:"));
+        one_only.sort();
+        assert_eq!(
+            one_only,
+            [
+                "squire:hw/Device",
+                "squire:hw/Irq",
+                "squire:hw/Mmio",
+                "squire:init/Kernel",
+                "squire:launch/Launcher",
+                "squire:parser/Syntax",
+                "squire:ping/Pong",
+                "squire:storage/Files",
+                "squire:virtio/Device",
+                "squire:virtio/Virtqueue"
+            ]
+        );
     }
 
     /// The API of `name`, in a folder with `files` beside Squire's console.
@@ -643,6 +758,74 @@ record Paint { red: U8, in: U8 }
         let json = crate::front::api_json(&api, "acme:shapes/ShapeStore@0.2", 0);
         assert!(json.contains(r#""kind":"interface","package":"acme:shapes@0.2.0""#));
         assert!(json.contains(r#""purity":"not pure","suspends":true"#));
+    }
+
+    #[test]
+    fn what_use_every_makes_of_an_interface_follows_it() {
+        let lamps = "package acme:lamps@0.1.0;
+
+/// Light.
+interface lamp {
+  /// A color.
+  record hue { red: u8 }
+  resource beam { stop: func(); }
+
+  /// Turn it on.
+  ///
+  /// @default level = 9
+  light: async func(hue: hue, level: u32) -> beam;
+}
+
+interface switches {
+  resource switch { flip: func(); }
+}
+";
+        let files = [("lamps.wit", lamps)];
+        let api = made("every", &files, "acme:lamps/Lamp@0.1").unwrap();
+        let want = "\
+// an interface of acme:lamps@0.1.0
+//
+// Light.
+use acme:lamps/Lamp@0.1
+
+/// A color.
+record Hue { red: U8 }
+
+resource Beam
+
+fn Beam.stop(self) -> Nil
+
+/// Turn it on.
+fn Lamp.light(hue: Hue, level: U32 = 9) -> Beam // suspends
+
+/// To use each component that provides it, and not only one: the functions are
+/// methods of a provider then, and the types are the same.
+use every acme:lamps/Lamp@0.1
+
+resource Lamp
+/// Those that run now: it may have none.
+fn Lamp.providers() -> List<Lamp>
+/// What the system calls it.
+fn Lamp.provider_name(self) -> Str
+fn Lamp.light(self, hue: Hue, level: U32 = 9) -> Beam // suspends
+";
+        assert_eq!(crate::front::api_text(&api), want);
+        let every = api.items.last().unwrap();
+        // Where the interface has it.
+        let line = lamps.lines().position(|l| l.contains("light:")).unwrap();
+        assert_eq!(every.inside.last().unwrap().line as usize, line + 1);
+        let json = crate::front::api_json(&api, "acme:lamps/Lamp", 0);
+        assert!(json.contains(
+            r#""kind":"use","name":"acme:lamps/Lamp@0.1","signature":"use every acme:lamps/Lamp@0.1""#
+        ));
+        assert!(
+            json.contains(r#""items":[{"kind":"resource","name":"Lamp""#),
+            "{json}"
+        );
+
+        // One that has only a resource's functions gives nothing to call.
+        let api = made("every-none", &files, "acme:lamps/Switches").unwrap();
+        assert!(api.items.iter().all(|one| one.item.kind != "use"));
     }
 
     #[test]

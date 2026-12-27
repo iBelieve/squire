@@ -442,17 +442,6 @@ pub struct FieldsPattern {
     pub rest: bool,
 }
 
-impl FieldsPattern {
-    /// The pattern for `field`: `_` if it leaves it out.
-    pub fn field(&self, field: &str) -> &Pattern {
-        const ANY: &Pattern = &Pattern::Any;
-        self.fields
-            .iter()
-            .find(|(f, _)| **f == *field)
-            .map_or(ANY, |(_, p)| p)
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnOp {
     Neg,
@@ -826,17 +815,6 @@ pub struct ImplDef {
     pub pos: Pos,
 }
 
-impl ImplDef {
-    /// `Show for List<T>`.
-    pub fn title(&self) -> String {
-        let mut text = format!("{} for {}", self.trait_name, self.target);
-        if !self.args.is_empty() {
-            text.push_str(&format!("<{}>", self.args.join(", ")));
-        }
-        text
-    }
-}
-
 /// A `requires` or `ensures`, a statement of the body of its function.
 #[derive(Debug)]
 pub struct Contract {
@@ -847,21 +825,6 @@ pub struct Contract {
     pub condition: At<Expr>,
     /// What to show the values of if it is false, by how each is written.
     pub shown: Vec<(Rc<str>, At<Expr>)>,
-}
-
-impl Contract {
-    /// The parts of what its failure says: before each value shown, and
-    /// after them all.
-    pub fn failure(&self) -> (Vec<String>, &'static str) {
-        let before = |(i, (name, _)): (usize, &(Rc<str>, _))| match i {
-            0 => format!("{}, but {name} is ", self.title),
-            _ => format!(" and {name} is "),
-        };
-        match self.shown[..] {
-            [] => (vec![self.title.to_string()], ", but that is false"),
-            _ => (self.shown.iter().enumerate().map(before).collect(), ""),
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -918,53 +881,6 @@ pub struct FnDef {
 }
 
 impl FnDef {
-    /// How it prints: `fn add(a, b)`, `fn(x)`, or a built-in's name.
-    pub fn shown(&self) -> String {
-        if let Some(name) = &self.builtin {
-            return name.to_string();
-        }
-        let params: Vec<&str> = self.params.iter().map(|p| &*p.name).collect();
-        let params = params.join(", ");
-        match &self.name {
-            Some(name) => format!("fn {}({params})", crate::package::own_name(name)),
-            None => format!("fn({params})"),
-        }
-    }
-
-    /// Whether the Iter that a call of this makes only lends its items,
-    /// which something else owns: `xs.iter()`, or an Iter made from that
-    /// one. `is_resource` says which type parameters stand for resources in
-    /// that call, and `lends` which arguments are Iters that lend theirs.
-    /// The checker has the same rule (`lang/parser/lending.sq`), and sees to
-    /// it that one Iter does not do both.
-    pub fn lends(&self, is_resource: impl Fn(u32) -> bool, lends: impl Fn(usize) -> bool) -> bool {
-        let Some(Ty::Fn(params, ret, _)) = &self.ty else {
-            return false;
-        };
-        let Ty::Iter(item, _) = &**ret else {
-            return false;
-        };
-        let mut made = Vec::new();
-        crate::check::params_in(item, &mut made);
-        made.retain(|i| is_resource(*i));
-        !made.is_empty()
-            && self
-                .params
-                .iter()
-                .zip(params.iter())
-                .enumerate()
-                .any(|(at, (param, ty))| {
-                    let is_lent = match ty {
-                        Ty::Iter(..) => lends(at),
-                        Ty::Fn(..) => false,
-                        _ => !param.own,
-                    };
-                    let mut given = Vec::new();
-                    crate::check::params_in(ty, &mut given);
-                    is_lent && given.iter().any(|i| made.contains(i))
-                })
-    }
-
     /// Whether it `requires` something of its arguments: whether some calls
     /// of it are wrong.
     pub fn checks_caller(&self) -> bool {
@@ -1046,15 +962,6 @@ impl Pattern {
             Pattern::Or(either) => either[0].collect_names(out),
             _ => {}
         }
-    }
-}
-
-/// What a `for` loop walks: with `for await`, what the [`Expr::Await`]
-/// around it holds.
-pub fn loop_head(iter: &At<Expr>) -> &At<Expr> {
-    match &iter.node {
-        Expr::Await(inner) => inner,
-        _ => iter,
     }
 }
 

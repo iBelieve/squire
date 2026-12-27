@@ -178,7 +178,7 @@
     (field $reading (mut i32))))
   (type $writer_fn (func (param (ref null $writer))))
   (type $open_calls (array (mut (ref null $call))))
-  ;; What is in use, so that it stays as it was (`src/interp/lend.rs`):
+  ;; What is in use, so that it stays as it was (`run_owners.sq`):
   ;; resources and lists of them; and a loop that may wait as it walks a
   ;; list. Its task; the list's items as they were, once another task
   ;; changed it, and the resources among them; and the loop noted before it.

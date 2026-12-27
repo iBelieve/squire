@@ -904,6 +904,25 @@ test "the values of consts go in the program's data" {
     assert_eq(made(session(), lines, .Program, is_built: false), "nothing has no value from the build")
 }
 
+test "a call worked out as the program is built is its value in the code" {
+    let size = fn(sized: Str) {
+        let session = session().fork()
+        let lines = [
+            r"fn far(s: Str) -> Int { var n = 0; for i in 0..s.byte_len() { n += i * 3 + n % 7 - (n >> 2) + n / 5 }; n }",
+            sized,
+            r#"print(sized("abc"), sized("de"))"#,
+        ]
+        assert(session.code(lines.join("\n"), line: u32(1), waits: None) is Ok(_), "it is right")
+        assert(session.build([], false) is Ok(_), "it is built")
+        session.program_module(Given { runtime: small_runtime(), making: .Program, leaves_out_proved: false }).map(fn(module) { module.len() })
+    }
+    // Without a function that nothing else calls.
+    let worked = size(r"fn sized(comptime s: Str) -> Int { far(s) }")?
+    // One that prints runs as the program does.
+    let run = size(r"fn sized(comptime s: Str) -> Int { print(s); far(s) }")?
+    assert(worked < run, "the build worked out {worked} {run}")
+}
+
 /// The code made for the imports of a world with each kind of type, function and stream.
 let IMPORTS = [
     r"record All { yes: Bool, tiny: S8, short: S16, int: S32, long: Int, byte: U8, ushort: U16, uint: U32, ulong: U64, single: Float, double: Float, letter: Char, text: Str, raw: Bytes, names: List<Str>, maybe: Option<S32>, outcome: Result<Str, U8>, unit: Result<Nil, Nil>, pair: (U8, Float), shapes: List<Shape>, singles: List<Float>, color: Color, shorts: List<S16>, uints: List<U32>, ulongs: List<U64>, doubles: List<Float>, letters: List<Char> }",

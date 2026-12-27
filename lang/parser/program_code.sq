@@ -50,6 +50,11 @@ fn Compiler.generate(self, job: Copy) -> Result<Nil, Str> {
         })
     }
     let gen = Gen.new(self, name, copy, params.iter().map(fn(ty) { self.shapes.val(ty) }).to_list(), ret)
+    // The build worked out what each call of it gives: all it is given is known then.
+    if let Some(value) = self.built.get(job.name) {
+        gen.constant_value(value, ret)?
+        return gen.define(job.index)
+    }
     gen.inlining.names.push(job.name)
     gen.function_body(def, params, None)?
     gen.define(job.index)

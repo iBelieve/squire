@@ -1,5 +1,6 @@
 // Tests of database.sq.
-use @/file/Memory
+use @/file_test/Memory
+use @/sql/sql
 
 fn empty() -> Result<Database<Memory>, Str> {
     Database.open(file: Memory(bytes(0)), journal: Memory(bytes(0)))
@@ -16,16 +17,16 @@ fn firsts(rows: Rows<Memory>) -> Result<List<Value>, Str> {
 
 test "a database from nothing" {
     let db = empty()?
-    assert_eq(db.execute("DELETE FROM t"), Err("no such table: t"))
+    assert_eq(db.execute(sql("DELETE FROM t")), Err("no such table: t"))
     db.run("CREATE TABLE t(a UNIQUE, b); INSERT INTO t VALUES (1, 'one'), (2, 'two'); -- done")?
-    assert_eq(db.execute("UPDATE t SET b = b || ? WHERE a = 2", parameters: [.Text("!")]), Ok(1))
-    assert_eq(db.execute("INSERT INTO t VALUES (3, 3), (1, 1)"), Err("UNIQUE constraint failed: index sqlite_autoindex_t_1 of t"))
-    assert_eq(firsts(db.query("SELECT b FROM t")?)?, [.Text("one"), .Text("two!")])
+    assert_eq(db.execute(sql("UPDATE t SET b = b || ? WHERE a = 2"), parameters: [.Text("!")]), Ok(1))
+    assert_eq(db.execute(sql("INSERT INTO t VALUES (3, 3), (1, 1)")), Err("UNIQUE constraint failed: index sqlite_autoindex_t_1 of t"))
+    assert_eq(firsts(db.query(sql("SELECT b FROM t"))?)?, [.Text("one"), .Text("two!")])
     assert_eq(db.last_rowid, 3)
     // Another one sees it, and the first sees what that changes.
     let other = Database.open(file: db.file, journal: db.journal)?
-    assert_eq(other.execute("DELETE FROM t WHERE a = 1"), Ok(1))
-    assert_eq(firsts(db.query("SELECT a FROM t")?)?, [.Integer(2)])
+    assert_eq(other.execute(sql("DELETE FROM t WHERE a = 1")), Ok(1))
+    assert_eq(firsts(db.query(sql("SELECT a FROM t"))?)?, [.Integer(2)])
     assert_eq(db.journal.size(), Ok(0))
 }
 
@@ -34,19 +35,19 @@ test "changes while rows are read" {
         let db = empty()?
         db.run("CREATE TABLE t(a INT PRIMARY KEY, b){end}")?
         for i in 0..20 {
-            let _ = db.execute("INSERT INTO t VALUES (?, 1)", parameters: [.Integer(i)])?
+            let _ = db.execute(sql("INSERT INTO t VALUES (?, 1)"), parameters: [.Integer(i)])?
         }
-        let rows = db.query("SELECT a FROM t")?
+        let rows = db.query(sql("SELECT a FROM t"))?
         var seen = []
         while let Some(row) = rows.next()? {
             seen.push(row[0])
-            let _ = db.execute("DELETE FROM t WHERE a = ?", parameters: [row[0]])?
+            let _ = db.execute(sql("DELETE FROM t WHERE a = ?"), parameters: [row[0]])?
         }
         assert_eq(seen.len(), 20)
-        assert_eq(db.query("SELECT count(*) FROM t")?.next()?, Some([.Integer(0)]))
+        assert_eq(db.query(sql("SELECT count(*) FROM t"))?.next()?, Some([.Integer(0)]))
 
         db.run("INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)")?
-        let again = db.query("SELECT a FROM t")?
+        let again = db.query(sql("SELECT a FROM t"))?
         assert_eq(again.next()?, Some([.Integer(1)]))
         // One that fails changes nothing.
         assert(db.run("INSERT INTO t VALUES (9, 9), (2, 2)") is Err(_), "2 is there")
@@ -66,11 +67,11 @@ test "a disk that fails and works again" {
         let failed = db.run("UPDATE t SET a = a + 10") is Err(_)
         db.file.writes = None
         db.journal.writes = None
-        let there = firsts(db.query("SELECT a FROM t")?)?
+        let there = firsts(db.query(sql("SELECT a FROM t"))?)?
         let old: List<Value> = [.Integer(1), .Integer(2)]
         let new: List<Value> = [.Integer(11), .Integer(12)]
         assert(there == new || failed && there == old, "all of it or nothing")
-        assert_eq(db.execute("INSERT INTO t VALUES (3)"), Ok(1))
+        assert_eq(db.execute(sql("INSERT INTO t VALUES (3)")), Ok(1))
     }
 }
 
@@ -90,29 +91,29 @@ test "a query while another is read" {
     let other = empty()?
     other.run("CREATE TABLE a(x); INSERT INTO a VALUES (1), (2); CREATE TABLE b(x); INSERT INTO b VALUES (1), (2)")?
     for db in [in_wal, Database.open(file: other.file, journal)?] {
-        let rows = db.query("SELECT x FROM a")?
+        let rows = db.query(sql("SELECT x FROM a"))?
         var pairs = []
         while let Some(row) = rows.next()? {
-            pairs.push((row[0], firsts(db.query("SELECT x FROM b")?)?.len()))
+            pairs.push((row[0], firsts(db.query(sql("SELECT x FROM b"))?)?.len()))
         }
         assert_eq(pairs, [(.Integer(1), 2), (.Integer(2), 2)])
     }
-    assert(in_wal.execute("DELETE FROM a") is Err(_), "it is in WAL mode")
+    assert(in_wal.execute(sql("DELETE FROM a")) is Err(_), "it is in WAL mode")
 }
 
 test "changes before the first row is read" {
     let db = empty()?
     db.run("CREATE TABLE t(a); INSERT INTO t VALUES (1), (2), (3)")?
-    let rows = db.query("SELECT a FROM t")?
+    let rows = db.query(sql("SELECT a FROM t"))?
     db.run("INSERT INTO t VALUES (4)")?
     assert_eq(firsts(rows)?, [.Integer(1), .Integer(2), .Integer(3), .Integer(4)])
-    let none = db.query("SELECT a FROM t")?
+    let none = db.query(sql("SELECT a FROM t"))?
     db.run("DELETE FROM t")?
     assert_eq(firsts(none)?, [])
 
     // Another table can be where this one was.
     db.run("INSERT INTO t VALUES (1)")?
-    let one = db.query("SELECT a FROM t WHERE rowid = 1")?
+    let one = db.query(sql("SELECT a FROM t WHERE rowid = 1"))?
     db.run("DROP TABLE t; CREATE TABLE u(x); INSERT INTO u VALUES ('secret')")?
     assert(one.next() is Err(_), "the table is gone")
 }
@@ -124,9 +125,9 @@ test "two that change the same file" {
     one.run("BEGIN; INSERT INTO t VALUES (2)")?
     two.run("INSERT INTO t VALUES (3); CREATE TABLE u(x)")?
     assert(one.run("COMMIT") is Err(_), "the other changed it")
-    assert_eq(firsts(one.query("SELECT a FROM t")?)?, [.Integer(1), .Integer(3)])
+    assert_eq(firsts(one.query(sql("SELECT a FROM t"))?)?, [.Integer(1), .Integer(3)])
     one.run("INSERT INTO t VALUES (4)")?
-    assert_eq(firsts(two.query("SELECT a FROM t")?)?, [.Integer(1), .Integer(3), .Integer(4)])
+    assert_eq(firsts(two.query(sql("SELECT a FROM t"))?)?, [.Integer(1), .Integer(3), .Integer(4)])
 }
 
 /// Add rows to t, which has one column, and have most of them go to the file
@@ -134,7 +135,7 @@ test "two that change the same file" {
 fn add_much(db: Database<Memory>) -> Result<Nil, Str> {
     db.pages.most = 100000
     for _ in 0..5 {
-        let _ = db.execute("INSERT INTO t VALUES (?)", parameters: [.Blob(bytes(60000))])?
+        let _ = db.execute(sql("INSERT INTO t VALUES (?)"), parameters: [.Blob(bytes(60000))])?
     }
     Ok(nil)
 }
@@ -160,7 +161,7 @@ test "a disk that fails to read" {
         db.file.reads = None
         db.run("INSERT INTO t VALUES (3)")?
         let first: Value = .Integer(if failed { 1 } else { 2 })
-        assert_eq(firsts(db.query("SELECT a FROM t")?)?, [first, .Integer(3)])
+        assert_eq(firsts(db.query(sql("SELECT a FROM t"))?)?, [first, .Integer(3)])
     }
     // While a statement is taken back: then all of the transaction is.
     let db = empty()?
@@ -171,14 +172,14 @@ test "a disk that fails to read" {
     assert(db.run("UPDATE t SET a = 5") is Err(_), "there would be two of it")
     db.journal.reads = None
     assert(db.run("COMMIT") is Err(_), "it was taken back")
-    assert_eq(firsts(db.query("SELECT a FROM t")?)?, [.Integer(1), .Integer(2)])
+    assert_eq(firsts(db.query(sql("SELECT a FROM t"))?)?, [.Integer(1), .Integer(2)])
 }
 
-/// The database that `sql` makes, but for one that has the collation MYCOLL,
-/// where `sql` says NOCASE.
-fn with_collation(sql: Str) -> Result<Database<Memory>, Str> {
+/// The database that `text` makes, but for one that has the collation MYCOLL,
+/// where `text` says NOCASE.
+fn with_collation(text: Str) -> Result<Database<Memory>, Str> {
     let db = empty()?
-    db.run(sql)?
+    db.run(text)?
     let old = bytes("NOCASE")
     for i in 0..db.file.data.len() - old.len() {
         if db.file.data[i] == old[0] && db.file.data[i..i + old.len()] == old {
@@ -189,18 +190,18 @@ fn with_collation(sql: Str) -> Result<Database<Memory>, Str> {
 }
 
 test "a key with a collation of another program" {
-    for sql in [
+    for text in [
         "CREATE TABLE t(a); CREATE UNIQUE INDEX i ON t(a COLLATE NOCASE)",
         "CREATE TABLE t(a, UNIQUE(a COLLATE NOCASE))",
         "CREATE TABLE t(a, PRIMARY KEY(a COLLATE NOCASE))",
     ] {
-        let db = with_collation("{sql}; INSERT INTO t VALUES ('x')")?
-        assert_eq((sql, firsts(db.query("SELECT a FROM t")?)), (sql, Ok([.Text("x")])))
+        let db = with_collation("{text}; INSERT INTO t VALUES ('x')")?
+        assert_eq((text, firsts(db.query(sql("SELECT a FROM t"))?)), (text, Ok([.Text("x")])))
         assert((db.run("INSERT INTO t VALUES ('y')") is Err(_)) && (db.run("DELETE FROM t") is Err(_)), "it can only be read")
     }
     // The rows themselves are in the order of the primary key here.
     let db = with_collation("CREATE TABLE t(a, PRIMARY KEY(a COLLATE NOCASE)) WITHOUT ROWID")?
-    assert_eq(db.query("SELECT a FROM t") is Err(_), true)
+    assert_eq(db.query(sql("SELECT a FROM t")) is Err(_), true)
 }
 
 test "without a clock, only what needs the time fails" {
@@ -208,14 +209,14 @@ test "without a clock, only what needs the time fails" {
     db.file.timed = false
     db.run("CREATE TABLE t(a, at DEFAULT CURRENT_TIMESTAMP); INSERT INTO t VALUES (1, 'then'); UPDATE t SET a = 2")?
     assert_eq(db.run("INSERT INTO t(a) VALUES (3)"), Err("there is no clock"))
-    assert_eq(db.query("SELECT CURRENT_DATE") is Err(_), true)
-    assert_eq(db.execute("DELETE FROM t"), Ok(1))
+    assert_eq(db.query(sql("SELECT CURRENT_DATE")) is Err(_), true)
+    assert_eq(db.execute(sql("DELETE FROM t")), Ok(1))
 }
 
 test "a parameter that is not a number is NULL" {
     let db = empty()?
     let parameters: List<Value> = [.Real(0.0 / 0.0), .Real(0.5)]
-    let rows = db.query("SELECT typeof(?1), 1 < ?1, round(?1, 2), ?1 || '', ?2", parameters)?
+    let rows = db.query(sql("SELECT typeof(?1), 1 < ?1, round(?1, 2), ?1 || '', ?2"), parameters)?
     assert_eq(rows.next()?, Some([.Text("null"), .Null, .Null, .Null, .Real(0.5)]))
     assert_eq(rows.next()?, None)
 }
