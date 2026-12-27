@@ -19,6 +19,7 @@ use @/secret_code/Marks
 use @/shapes/Shapes
 use @/tree/Function
 use @/types/{Scheme, Ty}
+use @/lists/new_array
 
 /// A copy of a function whose code is still to be made: for these type arguments, and
 /// whether each of its effect parameters suspends. If it `is_right`, it is for calls that are
@@ -79,6 +80,8 @@ pub class Compiler {
     /// The globals of enum cases that never differ, by struct, tag and what they hold.
     var cases: Map<Str, Int>,
     var case_globals: Set<Int>,
+    /// The global with the array of all empty lists, for each array type.
+    var no_items: Map<Int, Int>,
     /// The globals that printing writes text with, once something prints.
     var out: Option<Out>,
     places: Places,
@@ -111,6 +114,7 @@ pub fn Compiler.new(checker: Checker, m: Builder, defs: Defs, covered: Option<Se
         values: Map(),
         cases: Map(),
         case_globals: Set(),
+        no_items: Map(),
         out: None,
         places,
         closures: 0,
@@ -308,6 +312,17 @@ pub fn Compiler.constant_case(self, base: Int, ty: Int, tag: Int, holds: Constan
     self.case_globals.insert(global)
     self.m.constants[global] = (ty, [Op.I32(tag)] + held)
     global
+}
+
+/// The items of an empty list: one array for all of this type. A list gets its own as it grows.
+pub fn Compiler.no_items(self, array: Int) -> Op {
+    if let Some(global) = self.no_items.get(array) {
+        return .GlobalGet(global)
+    }
+    let global = self.m.add_global(.Ref(array), false, [.I32(0), new_array(array)])
+    self.m.name_global(global, "no items.{array}")
+    self.no_items[array] = global
+    .GlobalGet(global)
 }
 
 /// The constant that `op` alone gives, if a constant case can hold it.

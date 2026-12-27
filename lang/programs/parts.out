@@ -5,6 +5,8 @@ Ok(nil) Err("4 is too many") Err("below 0") Ok(None) Ok(Some(4)) None Some(false
 None Some(4) Some(10)
 None Some(("abc", 3))
 [Some(3), Some(7)] [None, Some(1)]
+[(true, 2, 2, 3), (false, 2, 9, 8)]
+[(true, 'x'), (false, 'z')]
 0 0.5 start None 250 false; 10 16.0 start Some(3) 250 true
 ---
 ["1 n1 n2 Some(4) None", "2 n2 n3 Some(7) Some(2)"]

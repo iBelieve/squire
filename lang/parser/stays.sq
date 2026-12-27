@@ -476,8 +476,8 @@ fn most_added(count: Int) -> Int { (MAX_FRAME - count) / 2 }
 fn Finder.fit(self) {
     var left = most_added(self.local_is.len())
     for i in 0..self.places.len() {
-        let place = self.of(i)
-        if self.keeps(place) {
+        let place = self.places[i]
+        if place.next is None && self.keeps(place) {
             for part in 0..self.m.wholes[place.ty].parts.len() {
                 left -= place.read >> part & 1
             }

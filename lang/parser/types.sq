@@ -204,6 +204,7 @@ pub fn Ty.any(self, fits: fn(Ty) -> Bool) -> Bool {
 pub fn Ty.with_params(self, args: List<Ty>) -> Ty {
     match self {
         .Param(i) => args[i],
+        _ if self.is_simple() => self,
         _ => self.with(fn(part) { part.with_params(args) }, effect: fn(eff) { eff }),
     }
 }

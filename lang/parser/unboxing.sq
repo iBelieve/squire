@@ -89,17 +89,22 @@ pub fn Gen.drop_unused_locals(self) {
 /// A call of the function `func`, which leaves its result as one value.
 pub fn Compiler.whole_call(self, func: Int) -> List<Op> {
     match self.m.in_parts.get(func) {
-        Some(ty) => [.Call(func), self.whole_op(self.m.wholes[ty])],
+        Some(ty) => [.Call(func), .Call(self.whole_func(self.m.wholes[ty]))],
         None => [.Call(func)],
     }
 }
 
 /// Make a struct of all its parts, which are on the stack.
-fn Compiler.whole_op(self, whole: Whole) -> Op {
-    if whole.cases.len() == 0 {
-        return .New(whole.base)
-    }
-    .Call(self.small_helper("whole.{whole.base}", whole.parts, Some(.Ref(whole.base)), fn(gen) {
+fn Compiler.whole_op(self, whole: Whole) -> Op { if whole.cases.len() == 0 { .New(whole.base) } else { .Call(self.whole_func(whole)) } }
+
+/// The function that makes a struct of its parts. Code that is not a Gen's calls it for a tuple
+/// too, as only a Gen puts a struct's fields in the order that it has them.
+fn Compiler.whole_func(self, whole: Whole) -> Int {
+    self.small_helper("whole.{whole.base}", whole.parts, Some(.Ref(whole.base)), fn(gen) {
+        if whole.cases.len() == 0 {
+            gen.emit_all((0..whole.parts.len()).iter().map(fn(part) { Op.LocalGet(part) }).to_list() + [.New(whole.base)])
+            return
+        }
         for (tag, case) in whole.cases.iter().enumerate() {
             gen.emit_all([.LocalGet(0), .I32(tag), I32_EQ])
             gen.when(fn() {
@@ -114,7 +119,7 @@ fn Compiler.whole_op(self, whole: Whole) -> Op {
             })
         }
         gen.emit(UNREACHABLE)
-    }))
+    })
 }
 
 /// Push all the parts of an enum's struct, which is on the stack: zeros for those that its

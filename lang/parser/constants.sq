@@ -138,7 +138,7 @@ fn Gen.constant_list(self, items: List<Data>, item: Ty, ty: Ty) -> Result<Nil, S
     let count = items.len()
     self.emit(.I32(count))
     if count == 0 {
-        self.emit_all([.I32(4), new_array(array)])
+        self.emit(self.c.no_items(array))
     } else if let Some(numbers) = packed_items(items, item) {
         self.data(numbers, array, count)
     } else if count <= AT_ONCE {
