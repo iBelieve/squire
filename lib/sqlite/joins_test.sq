@@ -1,7 +1,7 @@
 // Tests of queries on more than one table. The answers are SQLite's: the tests
 // in crates/store ask it the same.
 use @/database/Database
-use @/file/Memory
+use @/file_test/Memory
 use @/sql/{Sql, sql}
 use @/lib_test/outcome
 use @/value/Value

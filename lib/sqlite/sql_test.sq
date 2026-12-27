@@ -1,6 +1,6 @@
 // Tests of sql.sq.
 use @/database/Database
-use @/file/Memory
+use @/file_test/Memory
 
 // Read as the program is built.
 const FIND = sql("SELECT name FROM people WHERE id = ? AND age > ?2")
