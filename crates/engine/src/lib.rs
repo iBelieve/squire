@@ -170,12 +170,11 @@ fn shared() -> Config {
 
     // The native stack that WebAssembly frames may take, of the 2 MiB stack
     // each call runs on (Wasmtime's `async_stack_size` default): 1 MiB, not
-    // Wasmtime's default 512 KiB. Cranelift's frames can be bigger than
-    // Winch's: under QEMU, the Squire language's interpreter ran out of
-    // 512 KiB after about 150 nested Squire calls in Cranelift's code,
-    // before its own limit on nesting (`lang/src/interp.rs`, `MAX_DEPTH`)
-    // stopped it with an error, and trapped. With 1 MiB, recursion through
-    // calls, matches, lets and closures all reach `MAX_DEPTH` first.
+    // Wasmtime's default 512 KiB. The Squire language's component goes
+    // through code as deep as that nests, in Cranelift's frames, which can be
+    // bigger than Winch's. Its own limits (`MAX_NESTING` and `MAX_CHAIN` in
+    // `lang/parser/parser.sq`, `MOST_RUNS` in `run_limits.sq`) have to stop it
+    // with an error before the stack ends, which would be a trap.
     config.max_wasm_stack(1 << 20);
     config.wasm_component_model_async(true);
 

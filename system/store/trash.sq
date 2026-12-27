@@ -122,12 +122,7 @@ pub fn deleted_from<D: Disk>(store: Store<D>, place: Place) -> Result<List<Gone>
 
 /// The path `file` had. None if the disk does not say.
 fn was_at<D: Disk>(store: Store<D>, file: Inode) -> Result<Option<Str>, Str> {
-    for attribute in store.volume.attributes(file)? {
-        if attribute.name == WAS_AT {
-            return Ok(attribute.value.utf8())
-        }
-    }
-    Ok(None)
+    Ok(store.attribute(file, WAS_AT)?.and_then(fn(value) { value.utf8() }))
 }
 
 /// Bring back the file that was deleted from `place` last.

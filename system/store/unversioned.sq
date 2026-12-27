@@ -16,7 +16,7 @@ const UNVERSIONED = "user.squire.unversioned"
 
 /// Whether `file` is unversioned.
 pub fn is_unversioned<D: Disk>(store: Store<D>, file: Inode) -> Result<Bool, Str> {
-    Ok(store.volume.attributes(file)?.iter().any(fn(a) { a.name == UNVERSIONED }))
+    Ok(store.attribute(file, UNVERSIONED)? is Some(_))
 }
 
 /// Make the unversioned file `place`, empty.

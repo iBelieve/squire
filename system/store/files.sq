@@ -121,15 +121,11 @@ fn set_labels<D: Disk>(store: Store<D>, file: Inode, place: Place) -> Result<Nil
 
 /// The labels of the file `place`.
 pub fn labels<D: Disk>(store: Store<D>, place: Place) -> Result<List<Str>, Str> {
-    for attribute in store.volume.attributes(any_file(store, place)?)? {
-        if attribute.name == LABELS {
-            return match attribute.value.utf8() {
-                Some(text) => Ok(text.split("\n")),
-                None => Err("a file's labels are corrupt"),
-            }
-        }
+    let Some(value) = store.attribute(any_file(store, place)?, LABELS)? else { return Ok([]) }
+    match value.utf8() {
+        Some(text) => Ok(text.split("\n")),
+        None => Err("a file's labels are corrupt"),
     }
-    Ok([])
 }
 
 /// Whether the file at `place` is one that keeps its versions.
