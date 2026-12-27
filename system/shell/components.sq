@@ -7,6 +7,7 @@
 use squire:clock/Clock
 use optional squire:lang/Compiler
 use squire:launch/Launcher
+use squire:storage/Files
 use @/args/one
 use @/files/{last_name, name_of}
 use @/place/Place
@@ -36,7 +37,7 @@ const PART = 256 * 1024
 
 /// A program that `run` started, whose console the shell has.
 pub resource Program {
-    instance: Instance,
+    instance: Launcher.Instance,
     name: Str,
     var is_interrupted: Bool,
 }
@@ -107,7 +108,7 @@ pub fn spawn(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
 // Compile the component in the file `args` names, and start it: the
 // instance, its name, and the line to print. What it prints is for the
 // shell if `is_captured`, or else for the console.
-fn start(place: Place, args: List<Str>, is_captured: Bool) -> Result<(Instance, Str, Str), Str> {
+fn start(place: Place, args: List<Str>, is_captured: Bool) -> Result<(Launcher.Instance, Str, Str), Str> {
     if args.len() == 0 {
         return Err("give it a component's file")
     }
@@ -115,16 +116,16 @@ fn start(place: Place, args: List<Str>, is_captured: Bool) -> Result<(Instance, 
     let wasm = (await read_component(file))?
     let before = Clock.now()
     let file_name = name_of(file, args[0])
-    let component = Component.compile(file_name, wasm)?
+    let component = Launcher.Component.compile(file_name, wasm)?
     let links = links_for(component.imports())?
     let name = instance_name(file_name, Launcher.instances().iter().map(fn(i) { i.name }).to_list())
-    let instance = Instance.start(name, component, links, is_captured)?
+    let instance = Launcher.Instance.start(name, component, links, is_captured)?
     let given = if links.len() == 0 { "no links" } else { links.iter().map(fn(l) { short(l) }).to_list().join(", ") }
     Ok((instance, name, "started {name} in {ms_since(before)} ms ({given})"))
 }
 
 // All of a component's file, which comes in parts.
-fn read_component(file: File) -> Result<Bytes, Str> {
+fn read_component(file: Files.File) -> Result<Bytes, Str> {
     var wasm = bytes(0)
     for await part? in (await file.read())? {
         if wasm.len() + part.len() > MAX_COMPONENT {
@@ -212,7 +213,7 @@ fn ms_since(before: U64) -> U64 {
 // them: every import of one of the interfaces in `GIVES`. An error names
 // what else it wants, and cannot do without. The interface decides,
 // whatever the component calls it.
-fn links_for(imports: List<ComponentImport>) -> Result<List<Str>, Str> {
+fn links_for(imports: List<Launcher.ComponentImport>) -> Result<List<Str>, Str> {
     let others = imports.iter().filter(fn(i) { !i.optional && !GIVES.contains(i.interface) })
     let wants = others.map(fn(i) { short(i.interface) }).to_list()
     if wants.len() > 0 {

@@ -13,7 +13,7 @@ const MAX_UNSHOWN = 1 << 16
 const CTRL_C = u8(0x03)
 
 /// The shells on terminals. Two tasks use each at once.
-let shells: Places<Shell> = Places.new()
+let shells: Places<Shells.Shell> = Places.new()
 
 /// Do what `channel` asked for, until either side is done.
 pub fn serve(session: Session, channel: Int, request: Request) {
@@ -129,7 +129,7 @@ fn serve_command(session: Session, channel: Int, line: Str, has_terminal: Bool) 
 
 /// Show `first`, and what `shell` does after it, until it waits or is over: what it
 /// answered last.
-fn run_line(session: Session, channel: Int, shell: Shell, first: Shown, has_terminal: Bool) -> Result<Shown, Str> {
+fn run_line(session: Session, channel: Int, shell: Shells.Shell, first: Shells.Shown, has_terminal: Bool) -> Result<Shells.Shown, Str> {
     var shown = first
     while true {
         show(session, channel, shown, has_terminal)
@@ -147,7 +147,7 @@ fn run_line(session: Session, channel: Int, shell: Shell, first: Shown, has_term
 
 /// Show `shown` on `channel`. The client's terminal, if it `has_terminal`, needs to
 /// be told to go back to the start of a line.
-fn show(session: Session, channel: Int, shown: Shown, has_terminal: Bool) {
+fn show(session: Session, channel: Int, shown: Shells.Shown, has_terminal: Bool) {
     let text = if has_terminal { shown.text.replace(from: "\n", to: "\r\n") } else { shown.text }
     session.channels.show(channel, bytes(text))
 }
@@ -159,7 +159,7 @@ class Terminal {
     /// The place of its shell.
     place: Int,
     /// What the shell does, as it answered last.
-    var doing: Doing,
+    var doing: Shells.Doing,
     /// How many of its answers are shown.
     var answers: U64,
     /// Whether the shell is taking what was typed. It takes one thing at a time.
@@ -203,7 +203,7 @@ fn Terminal.typed(self, keys: Bytes) -> Result<Nil, Str> {
 
 /// Show an answer of the shell, after those that it gave before: one to `more` can
 /// come later than the next to `typed`.
-fn Terminal.show(self, shown: Shown) {
+fn Terminal.show(self, shown: Shells.Shown) {
     await until self.answers == shown.number || self.doing == .Over
     // The one before never comes, as the shell failed.
     if self.answers != shown.number { return nil }

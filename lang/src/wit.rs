@@ -10,7 +10,7 @@ use crate::module::{
     CoreNames, Descriptor, ExportedResource, Func, FuncKind, Header, LINK, Notes, StreamNames, Use,
     field_name, param_name, type_name, value_name,
 };
-use crate::package::{Source, Wrong};
+use crate::package::{Source, Wrong, short_name};
 use crate::parser::{Asks, Mention};
 use squire_optional::EVERY;
 use std::collections::{HashMap, HashSet};
@@ -434,8 +434,8 @@ fn runs(program: &Block) -> bool {
 /// A `use every` line imports an interface of the file's own instead, which
 /// [`every`] makes, with [`EVERY`] and the interface's name as its ID.
 ///
-/// Also the type name each interface goes by in the file, where a line
-/// gives one to an interface imported as itself.
+/// Also the name that each interface that is imported as itself goes by in the
+/// file: the type name that a line gives it, or its own in WIT.
 fn file_world(
     resolve: &mut Resolve,
     uses: &[Use],
@@ -534,9 +534,7 @@ fn file_world(
                         one.path(name)
                     )));
                 }
-                if let Some(alias) = alias {
-                    aliases.insert(iface, alias.clone());
-                }
+                aliases.insert(iface, alias.cloned().unwrap_or_else(|| name.clone()));
                 text.push_str(&format!("  import {path};\n"));
                 WorldKey::Interface(iface)
             }
@@ -896,14 +894,16 @@ fn package_file_in(
             for resource in &resources {
                 if !block.types.iter().any(|(ty, _)| ty == resource) {
                     return Err(format!(
-                        "line {}: {} hands out a {resource}, so its provide block has to say what one is: class {resource} {{ ... }}, or resource {resource} {{ ... }}",
-                        block.line, block.name
+                        "line {}: {} hands out a {short}, so its provide block has to say what one is: class {short} {{ ... }}, or resource {short} {{ ... }}",
+                        block.line,
+                        block.name,
+                        short = short_name(resource)
                     ));
                 }
             }
             for (ty, line) in &block.types {
                 if !resources.contains(&ty.as_str()) {
-                    return unknown(*line, format!("resource {ty}"));
+                    return unknown(*line, format!("resource {}", short_name(ty)));
                 }
             }
             for (ty, f, line) in &block.methods {
@@ -915,7 +915,7 @@ fn package_file_in(
                             if *def.name == **ty && matches!(def.body, TypeBody::Resource(_)))
                     });
                 if !its_drop && !funcs().any(|func| func.squire_name(&desc) == full) {
-                    return unknown(*line, format!("function {full}"));
+                    return unknown(*line, format!("function {}.{f}", short_name(ty)));
                 }
             }
         }
@@ -974,12 +974,32 @@ fn unused(source: &Source, resolve: &Resolve, desc: &Descriptor) -> Result<(), S
 fn unused_in(file: &Asks, resolve: &Resolve, desc: &Descriptor, has_limits: bool) -> Result<(), String> {
     // What only a test calls, the component does not need.
     let called = |ty: &str| file.mentions.iter().any(|m| !m.tested && *m.of == *ty);
+    // But for types of the other interfaces it uses, which come along anyway: a fake of
+    // those needs their names.
+    let known = |one: &Use, name: &str| {
+        let path = format!("{}/{name}", one.package);
+        let mut all = resolve.interfaces.iter().map(|(id, _)| id);
+        all.find(|id| {
+            resolve
+                .id_of(*id)
+                .is_some_and(|i| i.split('@').next() == Some(&*path))
+        })
+    };
+    let used = || {
+        file.uses
+            .iter()
+            .flat_map(|one| one.interfaces.iter().filter_map(|(name, _)| known(one, name)))
+    };
+    let faked = |ty: &str, id: Option<InterfaceId>| {
+        file.mentions.iter().any(|m| *m.of == *ty)
+            && id.is_some_and(|id| with_deps(resolve, used().filter(|other| *other != id)).contains(&id))
+    };
     for one in &file.uses {
         for (name, alias) in &one.interfaces {
             let ty = alias.clone().unwrap_or_else(|| type_name(name));
             // Time limits wait with the clock's timer, by whatever name.
             let limits = has_limits && one.path(name) == "squire:clock/Timer";
-            if !called(&ty) && !limits {
+            if !called(&ty) && !limits && !faked(&ty, known(one, name)) {
                 return Err(format!(
                     "line {}: the file uses {} but never calls it ({ty}.name(...)): take the use line out, so the file asks only for what it needs",
                     one.line,
@@ -996,6 +1016,12 @@ fn unused_in(file: &Asks, resolve: &Resolve, desc: &Descriptor, has_limits: bool
         .filter_map(|f| f.interface.as_deref().map(type_name))
         .chain(desc.types.iter().map(|t| t.name().to_string()))
         .chain(file.taken.iter().map(|(_, name)| name.clone()))
+        .chain(
+            file.uses
+                .iter()
+                .flat_map(|one| &one.interfaces)
+                .map(|(name, alias)| alias.clone().unwrap_or_else(|| type_name(name))),
+        )
         .collect();
     for Mention {
         of: ty, line, name, ..
@@ -1227,6 +1253,7 @@ fn describe_types(
         .collect();
     let mut types = Types {
         resolve,
+        names: InterfaceNames::new(resolve, world, aliases, package_file)?,
         defs: Vec::new(),
         ids: HashMap::new(),
         exported_interfaces: exported_interfaces.clone(),
@@ -1429,8 +1456,8 @@ fn describe_types(
                     .iter()
                     .map(|p| types.abi(&p.ty))
                     .collect::<Result<_, _>>()?;
-                let notes =
-                    Notes::read(docs, &param_names, &params).map_err(|e| format!("{}: {e}", f.name))?;
+                let notes = Notes::read(docs, &param_names, &params, &types.defs)
+                    .map_err(|e| format!("{}: {e}", f.name))?;
                 let func = Func {
                     interface: interface.clone(),
                     name,
@@ -1482,6 +1509,15 @@ fn describe_types(
             }
         }
     }
+    for (other, id) in &types.names.others {
+        for ty in resolve.interfaces[*id].types.values() {
+            if let Some(index) = types.ids.get(ty) {
+                let name = types.defs[*index as usize].name();
+                desc.aliases
+                    .push((format!("{other}.{}", short_name(name)), name.to_string()));
+            }
+        }
+    }
     desc.types = types.defs;
     desc.streams = types.streams;
     note_case_fields(&mut desc.types);
@@ -1492,6 +1528,7 @@ fn describe_types(
 /// WIT types to [`AbiType`]s, each record, variant and resource once.
 struct Types<'a> {
     resolve: &'a Resolve,
+    names: InterfaceNames,
     defs: Vec<TypeDef>,
     ids: HashMap<TypeId, u32>,
     /// The interfaces the world exports: a resource defined in one is
@@ -1501,6 +1538,113 @@ struct Types<'a> {
     /// stream and the future of those found since it was last emptied.
     streams: Vec<Option<AbiType>>,
     stream_ids: Vec<(TypeId, TypeId)>,
+}
+
+/// What a file calls the interfaces of its world, whose types it names after
+/// them: `Todos.Item`.
+#[derive(Default)]
+struct InterfaceNames {
+    names: HashMap<InterfaceId, String>,
+    /// The other names of those that it has twice: imported by two names, or
+    /// imported and served.
+    others: Vec<(String, InterfaceId)>,
+}
+
+impl InterfaceNames {
+    /// Those of `world`: what the file's lines and blocks say, `aliases` among
+    /// them, and for the others, which only bring types that those have in
+    /// them, their own.
+    ///
+    /// The types of an interface that a file with a `world` line exports have no
+    /// interface's name, as the file defines them outside any block.
+    fn new(
+        resolve: &Resolve,
+        world: &wit_parser::World,
+        aliases: &HashMap<InterfaceId, String>,
+        package_file: bool,
+    ) -> Result<InterfaceNames, String> {
+        let mut all = InterfaceNames::default();
+        // One that needs no `use` line has its name last.
+        let mut unsaid = Vec::new();
+        for (key, item) in &world.imports {
+            let WorldItem::Interface { id, external_id, .. } = item else {
+                continue;
+            };
+            let every = external_id.as_deref().and_then(|id| id.strip_prefix(EVERY));
+            match (key, every, aliases.get(id)) {
+                (WorldKey::Name(name), Some(path), _) => {
+                    let mut interfaces = resolve.interfaces.iter().map(|(id, _)| id);
+                    let of = interfaces.find(|id| resolve.id_of(*id).as_deref() == Some(path));
+                    all.add(of.ok_or("providers of an unknown interface")?, type_name(name));
+                }
+                (WorldKey::Name(name), None, _) => all.add(*id, type_name(name)),
+                (_, _, Some(alias)) => all.add(*id, type_name(alias)),
+                _ => unsaid.push(*id),
+            }
+        }
+        let exports = world.exports.values().filter_map(|item| match item {
+            WorldItem::Interface { id, .. } if package_file => Some(*id),
+            _ => None,
+        });
+        let own_name =
+            |id: InterfaceId| type_name(resolve.interfaces[id].name.as_deref().unwrap_or_default());
+        for id in exports {
+            all.add(id, own_name(id));
+        }
+        for id in unsaid {
+            if all.names.contains_key(&id) {
+                continue;
+            }
+            // Two packages can have one of a name.
+            let mut name = own_name(id);
+            if all.has(&name)
+                && let Some(package) = resolve.interfaces[id].package
+            {
+                let package = &resolve.packages[package].name;
+                name = format!(
+                    "{}{}{name}",
+                    type_name(&package.namespace),
+                    type_name(&package.name)
+                );
+            }
+            while all.has(&name) {
+                name.push('X');
+            }
+            all.add(id, name);
+        }
+        Ok(all)
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.names.values().any(|n| n == name) || self.others.iter().any(|(n, _)| n == name)
+    }
+
+    fn add(&mut self, id: InterfaceId, name: String) {
+        match self.names.get(&id) {
+            None => _ = self.names.insert(id, name),
+            Some(known) if *known == name => {}
+            Some(_) => self.others.push((name, id)),
+        }
+    }
+
+    /// The Squire name of the type `def`: `Todos.Item`.
+    fn of_type(&self, resolve: &Resolve, def: &wit_parser::TypeDef) -> Option<String> {
+        let name = type_name(def.name.as_deref()?);
+        let wit_parser::TypeOwner::Interface(id) = def.owner else {
+            return Some(name);
+        };
+        // What says why an import is missing, which no line uses.
+        if resolve
+            .id_of(id)
+            .is_some_and(|id| id.split('@').next() == Some(LINK))
+        {
+            return Some(name);
+        }
+        Some(match self.names.get(&id) {
+            Some(interface) => format!("{interface}.{name}"),
+            None => name,
+        })
+    }
 }
 
 impl Types<'_> {
@@ -1529,7 +1673,10 @@ impl Types<'_> {
                 def.name.as_deref().unwrap_or("a type")
             ));
         }
-        let name = type_name(def.name.as_deref().ok_or("a resource with no name")?);
+        let name = self
+            .names
+            .of_type(self.resolve, def)
+            .ok_or("a resource with no name")?;
         let imported = match def.owner {
             wit_parser::TypeOwner::Interface(i) => !self.exported_interfaces.contains(&i),
             _ => return Err(format!("{name}: Squire uses only resources of interfaces")),
@@ -1600,7 +1747,8 @@ impl Types<'_> {
                     return Ok(AbiType::Named(*index));
                 }
                 let def = &self.resolve.types[*id];
-                let name = || def.name.as_deref().map(type_name).ok_or("a type with no name");
+                let name = self.names.of_type(self.resolve, def);
+                let name = || name.ok_or("a type with no name");
                 let new = match &def.kind {
                     TypeDefKind::Type(t) => return self.abi(t),
                     TypeDefKind::Option(t) => return Ok(AbiType::Option(Box::new(self.abi(t)?))),

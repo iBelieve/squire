@@ -12,6 +12,7 @@ use @/own/map_types
 use @/rules/KEEPER
 use @/run_builtins/{Known as Builtin, all_builtins}
 use @/run_code/{Code, FITS, FITS_NOT, Gives, Global, Held, Owning, Place, Step, Way}
+use @/scope/owner_of
 use @/run_value/{ERR, Kind, NONE, OK, SOME, Shape}
 use @/tree/{Claim, Expr, Function, Maker, Name, Op as Sign, Pattern, Stmt, StmtKind}
 use @/types/Ty
@@ -203,9 +204,6 @@ pub fn Program.statement(self, stmt: Stmt) -> Result<Code, Str> {
     plan.finish()
     Ok(code)
 }
-
-/// The type whose method this is.
-fn owner_of(method: Str) -> Str { method.split(".")[0] }
 
 fn Plan.finish(self) { self.code.is_made = true }
 

@@ -1,6 +1,6 @@
 // Tests of what a file defines (define.sq, impls.sq) and of the types it writes
 // (written.sq).
-use @/package/code_only
+use @/package/{code_only, made_code}
 
 /// The statements of `source`.
 fn code(source: Str) -> Result<List<Stmt>, Str> { code_only(source, line: 1).map_err(fn(e) { e.message }) }
@@ -66,6 +66,14 @@ fn all_wrong(cases: List<(Str, Str)>) {
     for (source, problem) in cases {
         assert_eq((source, wrong(source)), (source, problem))
     }
+}
+
+test "a type that only interfaces have is unknown by its own name" {
+    let wrong = fn(source: Str) {
+        let (Ok(checker), Ok(stmts)) = (with_basics(), made_code(source, 1)) else { return "no code" }
+        match checker.hoist(stmts) { Ok(_) => "", Err(e) => e }
+    }
+    assert_eq(wrong("record A.Item {{}}\nrecord B.Item {{}}\nfn f(x: Item) {{}}"), "unknown type Item: an interface's type goes by both names, A.Item or B.Item")
 }
 
 test "what is wrong with functions and traits" {

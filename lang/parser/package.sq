@@ -4,7 +4,7 @@
 // which the rest of the compiler takes as it takes a single file's.
 use @/lexer/{Pos, SyntaxError}
 use @/names/{Modules, Passed, Private}
-use @/parser/parse
+use @/parser/{parse, parse_made}
 use @/tree/{Doc, File, Function, Header, InterfaceUse, Named, Stmt, StmtKind, Type, TypeDef, Used}
 use @/lexer/Token
 use @/lexer/lex
@@ -126,16 +126,36 @@ pub fn parsed(sources: Sources) -> Result<Parsed, Problem> {
     }
     last = None
     var files: List<File> = []
-    for source in sources.files {
-        // In a package, all but main.sq are for others to use.
-        let shared = sources.packages.len() > 0 && (files.len() > 0 || sources.library)
-        files.push(parse(source.text, source.line, shared).map_err(fn(e) {
-            Problem { at: e.at, message: e.message, is_syntax: true }
-        })?)
+    for i in 0..sources.files.len() {
+        files.push(sources.read(i, files, world: None)?)
     }
     let program = Parsed { sources, files }
     last = Some(program)
     Ok(program)
+}
+
+/// The file number `i`, parsed after `files`, which are all those before it or all there
+/// are. `world` is what the program's imports and exports define, if that is known.
+fn Sources.read(self, i: Int, files: List<File>, world: Option<Set<Str>>) -> Result<File, Problem> {
+    let source = self.files[i]
+    // In a package, all but main.sq are for others to use.
+    let shared = self.packages.len() > 0 && (i > 0 || self.library)
+    let tested = self.tested_by(i).map(fn(other) { files[other].interfaces })
+    parse(source.text, source.line, shared, tested, world).map_err(fn(e) {
+        Problem { at: e.at, message: e.message, is_syntax: true }
+    })
+}
+
+/// The program once `world` is known: its fakes, and its blocks for interfaces of other
+/// packages, have short names for the types of those.
+fn Parsed.in_world(self, world: Set<Str>) -> Result<Parsed, Problem> {
+    let has_others = world.iter().any(fn(name) { name.contains("=") })
+    var files: List<File> = []
+    for (i, file) in self.files.iter().enumerate() {
+        let has_short_names = has_others || file.fakes.len() > 0 || file.contracts.iter().any(fn(c) { c.kind is .Serve(_) })
+        files.push(if has_short_names { self.sources.read(i, self.files, Some(world))? } else { file })
+    }
+    Ok(Parsed { sources: self.sources, files })
 }
 
 /// Have the next that asks for those files parse them again: a checker writes on the tree
@@ -147,8 +167,14 @@ let NO_BLOCKS = "a provide or interface block goes at the top level of a file th
 
 /// Parse a program that is no component, like what a REPL is given: its code,
 /// whose first line is number `line`.
-pub fn code_only(source: Str, line: U32) -> Result<List<Stmt>, SyntaxError> {
-    let file = parse(source, line, shared: false)?
+pub fn code_only(source: Str, line: U32) -> Result<List<Stmt>, SyntaxError> { parse(source, line, shared: false)?.code() }
+
+/// Code that the compiler made for what other components define.
+pub fn made_code(source: Str, line: U32) -> Result<List<Stmt>, SyntaxError> { parse_made(source, line)?.code() }
+
+/// The file's code, if that is all it has.
+fn File.code(self) -> Result<List<Stmt>, SyntaxError> {
+    let file = self
     let refused = fn(at: Pos, message: Str) { Err(SyntaxError { at, message, incomplete: false }) }
     if file.contracts.len() > 0 {
         return refused(file.contracts[0].at, NO_BLOCKS)
@@ -287,7 +313,7 @@ fn Parsed.uses(self) -> Result<List<InterfaceUse>, Problem> {
 /// The comments on what its blocks have.
 pub fn Parsed.docs(self) -> List<Doc> {
     let root = self.files[0]
-    if self.sources.packages.len() == 0 || !root.header.items.iter().any(fn(one) { one.in_contract }) {
+    if self.sources.packages.len() == 0 || !root.header.items.iter().any(fn(one) { one.block is Some(_) }) {
         return root.docs
     }
     let modules = Modules.new(self.sources, self.files, self.codes(has_fakes: false, tests: false), Set(), [], left_out: true)
@@ -359,9 +385,15 @@ pub record Program {
 }
 
 /// The program's code, for its tests or not. `world` names what the program's
-/// imports define (types and interfaces), once that is known: a library
+/// imports and exports define (types and interfaces; and `Other.Item=Todos.Item` for the
+/// other name of a type of an interface that has two in the program), once that is known: a library
 /// cannot name them.
 pub fn Parsed.program(self, world: Set<Str>, tests: Bool) -> Result<Program, List<Problem>> {
+    self.in_world(world).map_err(fn(e) { [e] })?.whole_program(world, tests)
+}
+
+/// The code of a program whose files were read with `world` known.
+fn Parsed.whole_program(self, world: Set<Str>, tests: Bool) -> Result<Program, List<Problem>> {
     let (kind, _) = self.kind().map_err(fn(e) { [e] })?
     let fakes = self.fakes(kind, world).map_err(fn(e) { [e] })?
     let has_fakes = fakes.len() > 0

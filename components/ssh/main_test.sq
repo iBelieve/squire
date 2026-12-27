@@ -122,7 +122,7 @@ test "a server goes on after arriving that do not speak SSH, and without its por
 
 /// Put a client in the network that sends these messages at first: its place.
 fn arrive(client: Client, messages: List<Bytes>) -> Int {
-    connections.add(Accepted { parts: messages.iter().map(fn(one) { client.sender.seal(one) }).to_list(), left: room })
+    connections.add(Listen.Accepted { parts: messages.iter().map(fn(one) { client.sender.seal(one) }).to_list(), left: room })
 }
 
 /// Ask for a channel that runs `line`.

@@ -158,7 +158,7 @@ test "waiting ends at its time" {
 }
 
 test "the wall clock is in seconds" {
-    assert_eq(SystemClock.now(), Instant { seconds: 1_800_000_000, nanoseconds: 0 })
+    assert_eq(SystemClock.now(), SystemClock.Instant { seconds: 1_800_000_000, nanoseconds: 0 })
     assert_eq(SystemClock.get_resolution(), SECOND)
 }
 

@@ -68,7 +68,7 @@ fn meanings(code: Str) -> Result<Str, Str> {
     let writer = Writer.new()
     let stmts = program_of([(0, "", ""), (0, "m", "{ITEMS}{code}")], tests: true)?.stmts
     writer.stmts(stmts.iter().map(fn(one) { one.stmt }).filter(fn(stmt) { stmt.at.line > 105 }).to_list())
-    let (_, texts, _) = writer.finish()
+    let texts = writer.finish().texts
     Ok(texts.join(" "))
 }
 
@@ -83,7 +83,7 @@ test "a module's lets come first, and its names say where they are from" {
     assert_eq(defined(program).join(" "), "home Url get - Url here go")
     let writer = Writer.new()
     writer.stmts(program.stmts.iter().map(fn(one) { one.stmt }).to_list())
-    let (_, texts, _) = writer.finish()
+    let texts = writer.finish().texts
     for name in ["a/b/home", "a/b/Url", "lib:x/c/get", "lib:x/c/Url.own", "here", "go"] {
         assert(texts.contains(name), "{name} is not in {texts}")
     }
@@ -106,15 +106,15 @@ test "a type that a block takes is the program's, with its comments" {
     ]
     let writer = Writer.new()
     writer.stmts(program_of(files)?.stmts.iter().map(fn(one) { one.stmt }).to_list())
-    let (_, texts, _) = writer.finish()
-    for name in ["Url", "Url.home", "b/Url", "Host", "a/Other"] {
+    let texts = writer.finish().texts
+    for name in ["P.Url", "P.Url.home", "b/Url", "P.Host", "a/Other"] {
         assert(texts.contains(name), "{name} is not in {texts}")
     }
-    for name in ["a/Url", "a/Url.home", "lib:x/Host"] {
+    for name in ["Url", "a/Url", "a/Url.home", "lib:x/Host"] {
         assert(!texts.contains(name), "{name} is in {texts}")
     }
     let docs = package_of(files).map_err(shown)?.docs()
-    assert_eq(docs, [Doc { of: "Url", text: "Where." }, Doc { of: "Url.path", text: "From the root." }])
+    assert_eq(docs, [Doc { of: "P.Url", text: "Where." }, Doc { of: "P.Url.path", text: "From the root." }])
 }
 
 test "what a block cannot take" {
@@ -127,9 +127,24 @@ test "what a block cannot take" {
     }
     assert_eq(wrong_block("use x/S"), "1:13: S is another name of R, and a contract's types go by their own")
     assert_eq(wrong_block("use @/a/Own"), "1:13: Own is private to a.sq: mark it pub there to use it here")
-    assert_eq(wrong_block("use @/a/R; use @/a/R"), "1:24: R is already a name in this file: a block's types are the whole file's, so one use line, in one block, is enough")
-    let files = [(0, "", "provide P {{ use @/a/R; fn g(r: R) {{}} }}"), (0, "a", "pub record R {{}}"), (0, "b", "fn h(r: R) {{}}")]
-    assert_eq(wrong_with(files), "201:1: R is in a.sq, and this file does not use it: add a use line for it at the top of this file")
+    assert_eq(wrong_block("use @/a/R; use @/a/R"), "1:24: P.R is already a name in this file: a block has one type of a name")
+    let files = [(0, "", "provide P {{ use @/a/R; fn g(r: R) {{}} }}"), (0, "a", "pub record R {{}}"), (0, "b", "fn h(r: P.R) {{}}")]
+    assert_eq(wrong_with(files), "201:10: P is no interface this file names, so P.R is no type: it needs a use line for one, like use squire:storage/Files for Files.Folder")
+}
+
+test "blocks, and a file, can each have a type of one name" {
+    let files = [
+        (0, "", "use a:b/Host\nprovide P {{\n    use @/a/R\n    record Size {{ w: Int }}\n    fn f(r: R) -> Size {{ Size {{ w: 1 }} }}\n}}\nprovide Q {{\n    record Size {{ h: Int }}\n    fn f() -> Size {{ Size {{ h: 1 }} }}\n}}\nrecord Size {{ d: Int }}\nfn all(p: P.Size, q: Q.Size, own_one: Size, h: Host.Size, r: P.R) {{}}\n"),
+        (0, "a", "pub record R {{ x: Int }}\n"),
+    ]
+    let program = program_of(files)?
+    assert_eq(defined(program).join(" "), "R P P.Size - Q Q.Size - Size all")
+    let wrong = fn(code: Str) { wrong_with([(0, "", "provide P {{ fn f() {{}} }}\n{code}"), (0, "a", "pub record R {{}}")]) }
+    assert_eq(wrong("fn g(x: P.Size) {{}}"), "2:1: P has no type Size")
+    assert_eq(wrong("record P.Size {{}}"), "2:8: P.Size is a type of P's, which only its own block can define, as Size")
+    assert_eq(wrong("fn g(x: Host.Size) {{}}"), "2:9: Host is no interface this file names, so Host.Size is no type: it needs a use line for one, like use squire:storage/Files for Files.Folder")
+    let twice = "provide P {{ use @/a/R; fn f(r: R) {{}} }}\nprovide Q {{ use @/a/R; fn f(r: R) {{}} }}"
+    assert_eq(wrong_with([(0, "", twice), (0, "a", "pub record R {{}}")]), "2:13: R is in another block already: take it out of this use line, and call it P.R here")
 }
 
 test "an interface that two files use is one import" {

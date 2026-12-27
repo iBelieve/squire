@@ -1,7 +1,7 @@
 // The functions of a file's fakes, as those they stand in for: how calls give their
 // arguments, and whether they let other tasks run.
 use @/lexer/Pos
-use @/package/{Placed, Problem, Program, code_only}
+use @/package/{Placed, Problem, Program, made_code}
 use @/tree/{Expr, Function, Name, Param, Stmt}
 use @/walk/any_node
 
@@ -113,7 +113,7 @@ fn Function.as_faked(self, import: Import) -> Result<Function, Str> {
 
 /// The constant that the code `source` is.
 fn constant(source: Option<Str>) -> Option<Expr> {
-    match code_only(source?, 1) {
+    match made_code(source?, 1) {
         Err(_) => None,
         Ok(stmts) => match stmts[0].kind { .Expr(value) => Some(value), _ => None },
     }

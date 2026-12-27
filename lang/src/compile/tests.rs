@@ -2771,11 +2771,11 @@ fn a_package_file_is_checked() {
         ),
         (
             "provide Points {\n    record FormTile { side: U32 }\n    enum Form { Tile(FormTile) }\n    fn f() -> Form { .Tile(FormTile { side: u32(1) }) }\n}\n",
-            "Form's case Tile holds a FormTile, which in WIT is how a case with named fields looks: write Tile { ... }",
+            "Points.Form's case Tile holds a Points.FormTile, which in WIT is how a case with named fields looks: write Tile { ... }",
         ),
         (
             "provide Points {\n    record FormTile { side: U32 }\n    enum Form { Tile { side: U32 } }\n    fn f(t: FormTile) -> Form { .Tile { side: t.side } }\n}\n",
-            "line 3: FormTile is the name in WIT of the fields of Form's case Tile",
+            "line 3: Points.FormTile is the name in WIT of the fields of Points.Form's case Tile",
         ),
         (
             "provide Points {\n    type Port = U16 where self != 0\n    fn f(p: Port) -> U16 { p }\n}\n",
@@ -2851,31 +2851,31 @@ fn a_package_file_is_checked() {
         ),
         (
             "interface P {\n    resource R\n    fn R.f(own self)\n}\n",
-            "line 4: R.f: self is own, but a WIT method only borrows it",
+            "line 4: P.R.f: self is own, but a WIT method only borrows it",
         ),
         (
             "interface P {\n    resource R\n    fn R.new() -> Result<R, Str>\n}\n",
-            "R(...) makes a R, so R.new returns one",
+            "P.R(...) makes a P.R, so P.R.new returns one",
         ),
         (
             "interface P {\n    record R { x: Int }\n    fn R.f(self) -> Int\n}\n",
-            "line 4: R.f: a function of a type in interface P is one of its own resources (a WIT resource)",
+            "line 4: P.R.f: a function of a type in interface P is one of its own resources (a WIT resource)",
         ),
         (
-            "interface P {\n    resource R\n}\nprovide Q {\n    fn f(r: R) {}\n}\n",
-            "line 6: R is a resource of a contract only (interface P): nothing here serves it",
+            "interface P {\n    resource R\n}\nprovide Q {\n    fn f(r: P.R) {}\n}\n",
+            "line 6: P.R is a resource of a contract only (interface P): nothing here serves it",
         ),
         (
             "interface P {\n    resource R\n    record Pair { r: R, n: U32 }\n    fn g(p: Pair)\n}\n",
             "line 5: P.g: p holds resources, which a call cannot lend inside another value: mark it own",
         ),
         (
-            "interface P {\n    resource R\n    record Pair { r: R, n: U32 }\n}\nprovide Q {\n    fn f(own p: Pair) -> U32 { p.n }\n}\n",
-            "line 6: Q: Pair holds R, and R is a resource of a contract only (interface P)",
+            "interface P {\n    resource R\n    record Pair { r: R, n: U32 }\n}\nprovide Q {\n    fn f(own p: P.Pair) -> U32 { p.n }\n}\n",
+            "line 6: Q: P.Pair holds P.R, and P.R is a resource of a contract only (interface P)",
         ),
         (
-            "interface P {\n    resource R\n}\nprovide Q {\n    enum E { R, S }\n    fn f(r: R) -> E { .S }\n}\n",
-            "line 5: Q: R is a resource of a contract only (interface P)",
+            "interface P {\n    resource R\n}\nprovide Q {\n    enum E { R, S }\n    fn f(r: P.R) -> E { .S }\n}\n",
+            "line 7: P.R is a resource of a contract only (interface P)",
         ),
         (
             "provide test:abi/Swapper {\n    resource R { x: Int }\n    fn swap() {}\n}\n",
@@ -2883,11 +2883,11 @@ fn a_package_file_is_checked() {
         ),
         (
             "provide P {\n    record R { x: Int }\n    fn R.f(self) -> Int { 1 }\n    fn g() {}\n}\n",
-            "line 4: R.f: a function of a type in provide P is one of its own classes or resources",
+            "line 4: P.R.f: a function of a type in provide P is one of its own classes or resources",
         ),
         (
             "provide P {\n    class C { var x: Int }\n    fn C.new() -> Option<C> { None }\n}\n",
-            "C(...) makes a C, so C.new returns one",
+            "P.C(...) makes a P.C, so P.C.new returns one",
         ),
         (
             "provide P {\n    fn f(own n: Int) {}\n}\n",
@@ -3916,7 +3916,7 @@ fn res_steps() -> Vec<RStep> {
 fn res_served() -> String {
     let source = res_source();
     let (_, code) = source.split_once("world test:res/tester\n").unwrap();
-    let kept = "var kept: Option<Tally> = None\n";
+    let kept = "var kept: Option<Host.Tally> = None\n";
     assert!(code.contains(kept));
     let code = code.replace(kept, "");
     format!("package test:served@0.1.0\nuse test:res/Host\n\n{kept}\nprovide test:res/Api {{\n{code}}}\n")
@@ -4000,8 +4000,84 @@ interface player { use tapes.{tape}; use units.{mark}; play: func(what: borrow<t
     );
     // The tapes that the player is given are another component's.
     assert_eq!(
-        worlds("", "Player { fn play(what: Tape) -> U64 { what.at() }"),
+        worlds(
+            "use test:typed/Tapes\n",
+            "Player { fn play(what: Tapes.Tape) -> U64 { what.at() }"
+        ),
         (true, false)
+    );
+}
+
+/// Each interface that a package serves, and each that it uses, can have a type of one
+/// name: it is theirs in the WIT too.
+#[test]
+fn interfaces_can_have_types_of_one_name() {
+    let (mut resolve, _) = world_wit();
+    let wit = "package test:sizes@0.1.0;
+interface display { record size { w: u32 } resource pen { size: func() -> size; } make: func() -> pen; }
+interface screen { record size { w: u32, h: u32 } resource pen { size: func() -> size; } make: func() -> pen; }
+";
+    resolve.push_str("sizes.wit", wit).unwrap();
+    let source = "package test:served@0.1.0
+use test:sizes/Display
+provide test:sizes/Screen {
+    resource Pen { pen: Display.Pen }
+    fn Pen.size(self) -> Size { Size { w: self.pen.size().w, h: u32(1) } }
+    fn make() -> Pen { Pen { pen: Display.make() } }
+}
+provide Canvas {
+    /// How deep.
+    record Size { deep: U32 }
+    class Pen { size: Size }
+    fn Pen.size(self) -> Size { self.size }
+    fn make() -> Pen { Pen { size: Size { deep: Screen.make().size().h } } }
+    fn fit(paper: Paper.Size) -> Size { Size { deep: if paper == .Big { u32(2) } else { u32(1) } } }
+}
+provide Paper {
+    enum Size { Small, Big }
+    resource Pen { n: Int }
+    fn length(of: Pen) -> Size { if of.n > 1 { .Big } else { .Small } }
+}
+";
+    let file = crate::wit::package_file(source, "served.sq", resolve).unwrap();
+    let core = crate::compile::world_module(&file.desc, &file.names, super::Profile::Release).unwrap();
+    assert!(unreached(&core).is_empty());
+    crate::wit::componentize(core, &file.resolve, file.world).unwrap();
+    let made = file.wit.unwrap();
+    let wit = made.split_once("package test:served@0.1.0;").unwrap().1;
+    assert_eq!(
+        wit,
+        "
+
+interface canvas {
+  use paper.{size as paper-size};
+
+  /// How deep.
+  record size {
+    deep: u32,
+  }
+
+  resource pen {
+    size: func() -> size;
+  }
+
+  make: func() -> pen;
+
+  fit: func(paper: paper-size) -> size;
+}
+
+interface paper {
+  enum size {
+    small,
+    big,
+  }
+
+  resource pen {
+  }
+
+  length: func(of: borrow<pen>) -> size;
+}
+"
     );
 }
 
@@ -4669,18 +4745,18 @@ fn a_world_s_resources_are_checked() {
     let source = res_source();
     let cases = [
         (
-            "fn keep(own t: Tally) -> U32 {\n    let total = t.add(u32(100))\n    kept = Some(t)\n    total",
-            "fn keep(t: Tally) -> U32 {\n    t.add(u32(100))",
+            "fn keep(own t: Host.Tally) -> U32 {\n    let total = t.add(u32(100))\n    kept = Some(t)\n    total",
+            "fn keep(t: Host.Tally) -> U32 {\n    t.add(u32(100))",
             "the world gives keep its parameter 1 for good: mark it own",
         ),
         (
-            "fn peek(t: Tally)",
-            "fn peek(own t: Tally)",
+            "fn peek(t: Host.Tally)",
+            "fn peek(own t: Host.Tally)",
             "the world lends peek its parameter 1: it cannot be own",
         ),
         (
-            "fn peek(t: Tally) -> U32 {",
-            "fn work() -> Int { await yield_now(); 1 }\nfn peek(t: Tally) -> U32 {\n    let _work = start work()",
+            "fn peek(t: Host.Tally) -> U32 {",
+            "fn work() -> Int { await yield_now(); 1 }\nfn peek(t: Host.Tally) -> U32 {\n    let _work = start work()",
             "peek starts tasks, but the world exports it as a func, not an async func: tasks run only while an async func does",
         ),
         (
@@ -4694,13 +4770,13 @@ fn a_world_s_resources_are_checked() {
             "the world exports Counter.zero, so the file needs a static function fn Counter.zero(...)",
         ),
         (
-            "fn make_tally(start: U32) -> Tally {\n    Tally(start)",
-            "fn make_tally(start: U32) -> Tally {\n    Tally { __handle: start }",
-            "Tally is a resource the world imports: make one with Tally(...), if it has a constructor",
+            "fn make_tally(start: U32) -> Host.Tally {\n    Host.Tally(start)",
+            "fn make_tally(start: U32) -> Host.Tally {\n    Host.Tally { __handle: start }",
+            "Tally is a resource the world imports: make one with Host.Tally(...), if it has a constructor",
         ),
         (
-            "fn peek(t: Tally) -> U32 {\n    t.add(u32(0))",
-            "fn peek(t: Tally) -> U32 {\n    t.__handle",
+            "fn peek(t: Host.Tally) -> U32 {\n    t.add(u32(0))",
+            "fn peek(t: Host.Tally) -> U32 {\n    t.__handle",
             "__handle is the world's",
         ),
     ];

@@ -45,7 +45,7 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
 
 /// `show` for one of several: print what went wrong, and return whether
 /// nothing did.
-fn show_or_say(request: Request, stream: Bool) -> Bool {
+fn show_or_say(request: Http.Request, stream: Bool) -> Bool {
     match await show(request, stream, "{request.url}: ") {
         Ok(_) => true,
         Err(why) => {
@@ -56,7 +56,7 @@ fn show_or_say(request: Request, stream: Bool) -> Bool {
 }
 
 /// Make `request`, and print the response, after `title`.
-fn show(request: Request, stream: Bool, title: Str) -> Result<Nil, Str> {
+fn show(request: Http.Request, stream: Bool, title: Str) -> Result<Nil, Str> {
     if stream {
         return await show_stream(request, title)
     }
@@ -74,7 +74,7 @@ fn show(request: Request, stream: Bool, title: Str) -> Result<Nil, Str> {
 }
 
 /// Print the response to `request` while it comes.
-fn show_stream(request: Request, title: Str) -> Result<Nil, Str> {
+fn show_stream(request: Http.Request, title: Str) -> Result<Nil, Str> {
     let response = await Http.stream(request)?
     let head = response.head
     print("{title}{head.status} {head.reason}")
@@ -119,14 +119,14 @@ test "a line is whole once its end came" {
 /// What the words `args` ask for.
 record Asked {
     /// One for each URL.
-    requests: List<Request>,
+    requests: List<Http.Request>,
     /// Whether to print the responses while they come.
     stream: Bool,
 }
 
 fn read_args(args: List<Str>) -> Result<Asked, Str> {
     let usage = "usage: fetch [--stream] [--post TEXT] [--header NAME:VALUE]... URL..."
-    var method = Method.Get
+    var method = Http.Method.Get
     var body = bytes(0)
     var headers: List<(Str, Str)> = []
     var urls: List<Str> = []
@@ -161,7 +161,7 @@ fn read_args(args: List<Str>) -> Result<Asked, Str> {
         return Err(usage)
     }
     let requests = urls.iter().map(fn(url) {
-        Request { method: method, url: url, headers: headers, body: body }
+        Http.Request { method: method, url: url, headers: headers, body: body }
     }).to_list()
     Ok(Asked { requests: requests, stream: stream })
 }

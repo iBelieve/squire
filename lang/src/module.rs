@@ -129,7 +129,7 @@
 //! returns.
 
 use crate::abi::{AbiType, IMPORTED_HANDLE, TypeDef, case_fields};
-use crate::ast::{Block, Constant, StmtKind, WHY_MISSING};
+use crate::ast::{Block, Constant, Expr, Maker, StmtKind, WHY_MISSING};
 use crate::check::{Checker, Kind, same_param};
 use crate::diag::{Diagnostic, Kind as DiagKind};
 use crate::front::{self, Refusal};
@@ -158,6 +158,10 @@ pub struct Descriptor {
     pub source: Source,
     /// The records and variants its imports and exports use.
     pub types: Vec<TypeDef>,
+    /// Other names that types have in the file, and what each is among
+    /// [`Descriptor::types`]: those of an interface that it imports by two
+    /// names, or uses and serves.
+    pub aliases: Vec<(String, String)>,
     pub imports: Vec<Func>,
     pub exports: Vec<Func>,
     /// Whether the file serves its exports in `provide` blocks
@@ -324,8 +328,8 @@ pub struct Notes {
 
 impl Notes {
     /// The notes in `docs`, a function's whose parameters are `names`, of
-    /// types `types`.
-    pub fn read(docs: &str, names: &[String], types: &[AbiType]) -> Result<Notes, String> {
+    /// types `types`, among `defs`.
+    pub fn read(docs: &str, names: &[String], types: &[AbiType], defs: &[TypeDef]) -> Result<Notes, String> {
         let param = |wit: &str| {
             let name = param_name(wit.trim_start_matches('%'));
             match names.iter().position(|n| *n == name) {
@@ -340,7 +344,7 @@ impl Notes {
         for note in docs.lines().filter_map(Note::read) {
             if let Note::Default(name, value) = note {
                 let at = param(name)?;
-                let value = constant(value).ok_or_else(|| {
+                let value = constant(value, &types[at], defs).ok_or_else(|| {
                     format!("the default its documentation gives {} is no constant", names[at])
                 })?;
                 optional.insert(at);
@@ -414,14 +418,71 @@ impl Note<'_> {
     }
 }
 
-/// The constant that `text` is, as [`Constant`] shows it.
-fn constant(text: &str) -> Option<String> {
+/// The constant of type `ty` that `text` is, as [`Constant`] shows it, but
+/// with the whole names of its records.
+fn constant(text: &str, ty: &AbiType, defs: &[TypeDef]) -> Option<String> {
     let block = parse(text.trim()).ok()?;
     let [stmt] = &block.stmts[..] else { return None };
     let StmtKind::Expr(value) = &stmt.kind else {
         return None;
     };
-    Some(Constant(&value.constant()?).to_string())
+    let mut value = value.constant()?;
+    name_records(&mut value, ty, defs);
+    Some(Constant(&value).to_string())
+}
+
+/// Give the records in the constant `value` of type `ty` the names of their
+/// types in `defs`: its text in WIT has them without their interfaces'.
+fn name_records(value: &mut Expr, ty: &AbiType, defs: &[TypeDef]) {
+    let def = |ty: &AbiType| match ty {
+        AbiType::Named(i) => Some(&defs[*i as usize]),
+        _ => None,
+    };
+    // What the case called `name` holds.
+    let held = |name: &str| match (ty, def(ty)) {
+        (AbiType::Option(t), _) => Some(&**t),
+        (AbiType::Result(ok, err), _) => if name == "Ok" { ok } else { err }.as_deref(),
+        (_, Some(TypeDef::Enum { cases, .. })) => cases.iter().find(|(case, _)| case == name)?.1.as_ref(),
+        _ => None,
+    };
+    match (value, ty) {
+        (Expr::List(items), AbiType::List(t)) => {
+            items
+                .iter_mut()
+                .for_each(|item| name_records(&mut item.node, t, defs));
+        }
+        (Expr::Tuple(items), AbiType::Tuple(parts)) => {
+            let items = items.iter_mut().zip(parts);
+            items.for_each(|(item, t)| name_records(&mut item.node, t, defs));
+        }
+        (Expr::Call(callee, args, _), _) => {
+            if let Expr::Case(case) = &callee.node
+                && let Some(held) = held(&case.name)
+            {
+                args.given
+                    .iter_mut()
+                    .for_each(|arg| name_records(&mut arg.node, held, defs));
+            }
+        }
+        (Expr::Record(maker, given, ..), _) => {
+            let record = match maker {
+                Maker::Record(_) => def(ty),
+                Maker::Case(case) => held(&case.name).and_then(def),
+            };
+            let Some(TypeDef::Record { name, fields }) = record else {
+                return;
+            };
+            if let Maker::Record(maker) = maker {
+                *maker = name.as_str().into();
+            }
+            for (field, value) in given {
+                if let Some((_, ty)) = fields.iter().find(|(name, _)| **name == **field) {
+                    name_records(&mut value.node, ty, defs);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// What a function is to a resource of the world, if anything: by the
@@ -665,13 +726,15 @@ pub fn interface_name(name: &str) -> String {
 }
 
 impl Descriptor {
-    /// The names its imports define in Squire: types and interfaces.
+    /// The names its imports define in Squire: types and interfaces. A type's
+    /// other name says which it is: `Other.Item=Todos.Item`.
     pub(crate) fn world_names(&self) -> HashSet<String> {
         let interfaces = self.imports.iter().filter_map(|f| f.interface.as_deref());
         let types = self.types.iter().map(|t| t.name().to_string());
         interfaces
             .map(type_name)
             .chain(types.filter(|t| !self.defined.contains(t)))
+            .chain(self.aliases.iter().map(|(other, name)| format!("{other}={name}")))
             .collect()
     }
 
@@ -1134,13 +1197,8 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
                 && interfaces.insert(interface.clone())
             {
                 let ty = type_name(interface);
-                // An interface of one resource, both of one name.
-                let resource = |def: &TypeDef| matches!(def, TypeDef::Resource { .. }) && def.name() == ty;
-                let free = |f: &Func| f.kind == FuncKind::Free && f.interface.as_ref() == Some(interface);
-                if self.imports.iter().any(free) || !self.types.iter().any(resource) {
-                    taken(&ty)?;
-                    _ = writeln!(out, "record {ty} {{}}");
-                }
+                taken(&ty)?;
+                _ = writeln!(out, "record {ty} {{}}");
             }
             if self.is_faked(func, fakes) {
                 continue;
@@ -2105,7 +2163,7 @@ fn all() -> List<Item> { list(items) }
             "provide Now {\n    /// Shared.\n    fn Tally.count(self) -> Int { self.count }\n    class Tally {\n        /// Private.\n        var count: Int\n    }\n}\n",
         )
         .unwrap();
-        assert_eq!(read.exports.unwrap().docs["Tally.count"], "Shared.");
+        assert_eq!(read.exports.unwrap().docs["Now.Tally.count"], "Shared.");
         // A byte layout's functions are the file's, wherever the record is.
         let (mut checker, source, _) = exports(
             "provide Disk {\n    record Extent le { block: U32 at 0 }\n    fn size() -> Int { Extent.size() }\n}\n",

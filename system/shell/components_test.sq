@@ -3,8 +3,8 @@
 const CONSOLE = "squire:console/console@0.1.0"
 const ZONES = "squire:storage/zones@0.1.0"
 
-fn import(name: Str, wants: Str) -> ComponentImport {
-    ComponentImport { name: name, interface: wants, optional: false }
+fn import(name: Str, wants: Str) -> Launcher.ComponentImport {
+    Launcher.ComponentImport { name: name, interface: wants, optional: false }
 }
 
 test "a component gets the console, the clock and entropy" {
@@ -23,10 +23,10 @@ test "a component that wants anything else is refused" {
 }
 
 test "a component starts without what it can do without" {
-    let zones = ComponentImport { name: ZONES, interface: ZONES, optional: true }
+    let zones = Launcher.ComponentImport { name: ZONES, interface: ZONES, optional: true }
     assert_eq(links_for([import(name: CONSOLE, wants: CONSOLE), zones]), Ok([CONSOLE]))
     let entropy = "squire:random/entropy@0.1.0"
-    assert_eq(links_for([ComponentImport { name: entropy, interface: entropy, optional: true }]), Ok([entropy]))
+    assert_eq(links_for([Launcher.ComponentImport { name: entropy, interface: entropy, optional: true }]), Ok([entropy]))
 }
 
 test "an instance's name is free and plain" {

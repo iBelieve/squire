@@ -10,16 +10,18 @@ fake Device {
     // How long each wait was for.
     var waits: List<U64> = []
 
-    resource Queue { var chains: List<List<Part>> }
-
     fn features() -> U64 { offers }
 
-    fn start(_features: U64, queue_sizes: List<U16>) -> Result<List<Queue>, Str> {
+    fn start(_features: U64, queue_sizes: List<U16>) -> Result<List<Virtqueue.Queue>, Str> {
         assert_eq(queue_sizes.len(), 2)
-        Ok([Queue { chains: [] }, Queue { chains: [] }])
+        Ok([Virtqueue.Queue { chains: [] }, Virtqueue.Queue { chains: [] }])
     }
 
     fn read_config(offset: U32, _width: U8) -> U32 { offset + 0x10 }
+}
+
+fake Virtqueue {
+    resource Queue { var chains: List<List<Part>> }
 
     fn Queue.submit(self, own chain: List<Part>) -> U32 {
         self.chains.push(chain)

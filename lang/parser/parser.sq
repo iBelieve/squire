@@ -108,6 +108,9 @@ use @/tree/{Maker, Mention, Method, Name, Named, Needed, Op, Package, Param, Par
 use @/tree/{Type, TypeBody, TypeDef, Used}
 use @/notes/FunctionNote
 use @/numbers/whole
+use @/define/KEPT
+use @/qualified/{Block, Interfaces, NO_INTERFACES, defined_types, interface_type, is_capital, short_name}
+use @/scope/BUILT_IN_TYPES
 use @/start/started_call
 use @/timed/never_stops
 use @/defers/{leaves_cleanup, waits, with_defers}
@@ -133,10 +136,31 @@ let MAX_LAYOUT = u64(1 << 28)
 pub let LOOP_ITEM = "(item)"
 
 /// Parse a file, its first line being number `line` in the whole program. If
-/// others can use what it defines (`shared`), it marks that `pub`.
-pub fn parse(source: Str, line: U32, shared: Bool) -> Result<File, SyntaxError> {
+/// others can use what it defines (`shared`), it marks that `pub`. If it has the tests of
+/// another file, `tested` are the interfaces of that. `world` names what the program's
+/// imports and exports define, once that is known: the types that its fakes, and its
+/// blocks for interfaces of other packages, have short names for are among them.
+pub fn parse(source: Str, line: U32, shared: Bool, tested: Option<Interfaces> = None, world: Option<Set<Str>> = None) -> Result<File, SyntaxError> {
     let parser = Parser.new(source, lex(source, line)?, shared)
     let header = parser.header()?
+    parser.knows_world(world.unwrap_or(Set()))
+    parser.knows(Interfaces.of(header, parser.tokens, tested))
+    parser.file(header)
+}
+
+/// Parse code that the compiler made, whose first line is number `line`: any name in it
+/// that is no enum's can be an interface's.
+pub fn parse_made(source: Str, line: U32) -> Result<File, SyntaxError> {
+    let parser = Parser.new(source, lex(source, line)?, shared: false)
+    let header = parser.header()?
+    parser.defines_whole = true
+    parser.knows(Interfaces.made(parser.tokens))
+    parser.file(header)
+}
+
+/// What is after the first lines, `header`, and the whole file with it.
+fn Parser.file(self, header: Header) -> Result<File, SyntaxError> {
+    let parser = self
     let start = parser.at
     let stmts = parser.stmts(.Eof)?
     parser.expect(.Eof)?
@@ -149,6 +173,7 @@ pub fn parse(source: Str, line: U32, shared: Bool) -> Result<File, SyntaxError> 
         prints: parser.prints,
         stmts,
         fakes: parser.fakes,
+        interfaces: parser.interface_names,
     })
 }
 
@@ -210,6 +235,17 @@ class Parser {
     var mentions: List<Mention>,
     var prints: Bool,
     shared: Bool,
+    /// The interfaces whose types this names.
+    var interface_names: Interfaces,
+    /// Whether it can define an interface's types by their whole names.
+    var defines_whole: Bool,
+    /// The types of interfaces that the program's imports and exports define, if that is
+    /// known.
+    var world: List<Str>,
+    /// The other names that some of them have, and what each is.
+    var same: Map<Str, Str>,
+    /// The interface's block that this is in.
+    var block: Option<Block>,
 }
 
 fn Parser.new(source: Str, own tokens: List<Token>, shared: Bool) -> Parser {
@@ -217,15 +253,13 @@ fn Parser.new(source: Str, own tokens: List<Token>, shared: Bool) -> Parser {
         source, tokens, at: 0, nesting: 0, defers_in: -1, chained: 0, no_record: false, leaves_round: None, locals: [], tests: [], fakes: [],
         in_ensures: false, not_old: (0, 0), wrongly_old: None, olds: [], own_fields: [], in_comptime: false, contracts: [], docs: [], documented: 0, interfaces: [],
         documents: false, contract_uses: [], tested: false, in_fake: false, mentions: [], prints: false, made: [], shared,
+        interface_names: NO_INTERFACES, defines_whole: false, world: [], same: Map(), block: None,
     }
 }
 
 /// The cases of the prelude's enums (lang/src/prelude.sq), which need no dot,
 /// each with its enum.
 let BARE = Map.from([("Some", "Option"), ("None", "Option"), ("Ok", "Result"), ("Err", "Result")].iter())
-
-/// Whether `name` is one a type or a case can have.
-fn is_capital(name: Str) -> Bool { char(name.byte_at(0)).is_ascii_uppercase() }
 
 /// Whether two types that code writes are the same, but for `sync`: a function that
 /// does not suspend is of both.
@@ -249,6 +283,60 @@ fn optional_name(text: Option<Str>) -> Option<Name> {
 }
 
 fn named_type(name: Str) -> Type { .Named { name: Name.of(name), args: [] } }
+
+/// Read the types of `interfaces` as one name each, from here on.
+fn Parser.knows(self, interfaces: Interfaces) {
+    self.interface_names = interfaces
+    self.tokens = interfaces.joined(self.tokens)
+    if self.same.len() > 0 {
+        for i in 0..self.tokens.len() {
+            if let .Name(name) = self.tokens[i].tok and let Some(known) = self.same.get(name) {
+                self.tokens[i] = Token { tok: .Name(known), ..self.tokens[i] }
+            }
+        }
+    }
+}
+
+/// Take what the program's world defines from `world`: see Parsed.program.
+fn Parser.knows_world(self, world: Set<Str>) {
+    for one in world.iter() {
+        match one.split_once("=") {
+            Some((other, name)) => {
+                self.same.insert(other, name)
+                self.world.push(other)
+            }
+            None if interface_type(one) is Some(_) => self.world.push(one),
+            None => {}
+        }
+    }
+}
+
+/// Go into the block of the interface `name`, which defines the types `defined`: they,
+/// and those of the interface's in the world, have short names up to its end. It starts
+/// at the next token, after its brace.
+fn Parser.enter_block(self, name: Str, defined: List<Str>) {
+    let of_world = self.world.iter().map(interface_type).flatten().filter(fn(ty) { ty.0 == name }).map(fn(ty) { ty.1 }).to_list()
+    // A built-in type's name is always that.
+    let types = Set.from((defined + of_world).iter().filter(fn(ty) { !BUILT_IN_TYPES.contains(ty) && !KEPT.contains(ty) }))
+    let block = Block { name, types }
+    self.block = Some(block)
+    var depth = 0
+    for i in self.at..self.tokens.len() {
+        match self.tokens[i].tok {
+            .LBrace => { depth += 1 }
+            .RBrace if depth == 0 => break,
+            .RBrace => { depth -= 1 }
+            _ => self.name_type(block, i),
+        }
+    }
+}
+
+/// Give the token number `i`, in `block`, its whole name if it is a type of the block's.
+fn Parser.name_type(self, block: Block, i: Int) {
+    if let Some(name) = block.whole_name(self.tokens, i) {
+        self.tokens[i] = Token { tok: .Name(self.same.get(name).unwrap_or(name)), ..self.tokens[i] }
+    }
+}
 
 // The tokens.
 
@@ -339,6 +427,7 @@ fn Parser.expect(self, tok: Tok) -> Result<Nil, SyntaxError> {
 fn Parser.name(self) -> Result<Str, SyntaxError> {
     match self.peek() {
         .Name(name) => {
+            self.uses_type(name, self.pos())
             self.at += 1
             Ok(name)
         }
@@ -355,8 +444,28 @@ fn Parser.value_name(self) -> Result<Str, SyntaxError> {
     }
 }
 
+/// Note that the name `name`, which is at `at`, is a type of an interface's, if it is.
+fn Parser.uses_type(self, name: Str, at: Pos) {
+    if let Some((of, short)) = interface_type(name) {
+        self.mention(at, of, name: short)
+    }
+}
+
+/// Fail if the next token is an interface's type, by its whole name: only the block of
+/// that interface can define it.
+fn Parser.defines_own(self) -> Result<Nil, SyntaxError> {
+    match self.peek() {
+        .Name(name) if !self.defines_whole && self.tokens[self.at].has_whole(name) => match interface_type(name) {
+            Some((of, short)) => Err(self.wrong("{name} is a type of {of}'s, which only its own block can define, as {short}")),
+            None => Ok(nil),
+        },
+        _ => Ok(nil),
+    }
+}
+
 /// A name for something new, which does not stand for a case already.
 fn Parser.new_name(self) -> Result<Str, SyntaxError> {
+    self.defines_own()?
     let name = self.name()?
     match BARE.get(name) {
         Some(owner) => Err(self.wrong("{name} is {owner}.{name}: pick another name")),
@@ -390,6 +499,7 @@ fn Parser.case(self) -> Option<CaseName> {
     if !is_capital(name) || !self.is_dotted(1) {
         return None
     }
+    self.uses_type(name, self.pos())
     self.at += 2
     Some(self.case_of(Some(name)))
 }
@@ -673,7 +783,7 @@ fn Parser.item_use(self, at: Pos, public: Bool) -> Result<ItemUse, SyntaxError> 
             return Err(wrong_at(at, "{here} cannot stand for {name}: a type is Capitalized, and nothing else is: {USE_ITEM}"))
         }
     }
-    Ok(ItemUse { at, public, in_contract: false, inside, path: folders, names })
+    Ok(ItemUse { at, public, block: None, inside, path: folders, names })
 }
 
 /// `as Name`, if it is next.
@@ -745,6 +855,8 @@ fn Parser.contract(self) -> Result<List<Stmt>, SyntaxError> {
     self.expect(.LBrace)?
     let holds = ContractParts { owner: name, kind, fns: [], methods: [], types: [], waits: [] }
     self.documents = true
+    let defined = defined_types(self.tokens, self.at)
+    self.enter_block(name, defined)
     var stmts: List<Stmt> = []
     while true {
         while self.eat(.Newline) || self.eat(.Semi) {}
@@ -757,6 +869,7 @@ fn Parser.contract(self) -> Result<List<Stmt>, SyntaxError> {
                 return Err(self.wrong("a use line goes at the top of the block, before what it defines"))
             }
             self.contract_use(holds)?
+            self.enter_block(name, defined + holds.types.iter().map(fn(ty) { short_name(ty.name) }).to_list())
         } else {
             let made = self.contract_item(holds)?
             let stmt = Stmt { at: place, end: self.tokens[self.at - 1].at.line, public: false, kind: made }
@@ -771,6 +884,7 @@ fn Parser.contract(self) -> Result<List<Stmt>, SyntaxError> {
         }
     }
     self.documents = false
+    self.block = None
     let contract = Contract {
         at, name, kind,
         fns: holds.fns,
@@ -782,14 +896,9 @@ fn Parser.contract(self) -> Result<List<Stmt>, SyntaxError> {
     if word == "interface" {
         self.interfaces.push((first, self.at))
     }
-    let serves = kind is .Serve(_)
     // Another package's interface can hand out a resource with no functions.
-    if word == "provide" && contract.fns.len() == 0 && contract.methods.len() == 0 && !(serves && contract.types.len() > 0) {
+    if word == "provide" && contract.fns.len() == 0 && contract.methods.len() == 0 && !(kind is .Serve(_) && contract.types.len() > 0) {
         return Err(wrong_at(at, "provide {path} has no functions to serve"))
-    }
-    // It can also have one of its own name: that is then the type.
-    if serves && contract.types.iter().any(fn(t) { t.name == name }) {
-        return Ok(stmts)
     }
     let marker = TypeDef { name: Name.of(name), generics: [], body: .Record([]), defaults: [], at, start, end: start }
     var all = [Stmt { at, end: at.line, public: false, kind: .Type(marker) }]
@@ -848,12 +957,12 @@ fn Parser.contract_use(self, contract: ContractParts) -> Result<Nil, SyntaxError
     if self.names_interface() {
         return Err(wrong_at(at, "a use line in a block names types of the package's own, like `use @/url/Url`: one for an interface goes at the top of the file"))
     }
-    let one = ItemUse { in_contract: true, ..self.item_use(at, public: false)? }
+    let one = ItemUse { block: Some(contract.owner), ..self.item_use(at, public: false)? }
     for used in one.names {
         if used.alias is Some(_) {
             return Err(wrong_at(used.at, "a contract's types go by their own names: leave out `as`"))
         }
-        contract.types.push(Named { at: used.at, name: used.name })
+        contract.types.push(Named { at: used.at, name: "{contract.owner}.{used.name}" })
     }
     self.contract_uses.push(one)
     Ok(nil)
@@ -883,7 +992,7 @@ fn Parser.contract_item(self, contract: ContractParts) -> Result<StmtKind, Synta
                 .Serve(_) if self.is(.Record) || self.is(.Enum) =>
                     return Err(self.wrong("{name}'s types come with its contract: a provide block for another package's interface holds only functions, and the classes and resources it hands out")),
                 .Interface if self.is(.Class) =>
-                    return Err(self.wrong("an interface hands out a {ty} as a handle, so write resource {ty}: whoever serves it can make it a class")),
+                    return Err(self.wrong("an interface hands out a {short_name(ty)} as a handle, so write resource {short_name(ty)}: whoever serves it can make it a class")),
                 _ => {}
             }
             contract.types.push(Named { at, name: ty })
@@ -901,7 +1010,7 @@ fn Parser.contract_item(self, contract: ContractParts) -> Result<StmtKind, Synta
 
 /// Why the type `ty` of a block, at `at`, cannot have a `where`.
 fn has_a_where(ty: Str, at: Pos) -> SyntaxError {
-    wrong_at(at, crossing(ty))
+    wrong_at(at, crossing(short_name(ty)))
 }
 
 /// `resource Box` in an interface block, at the word: whoever serves it says
@@ -913,7 +1022,7 @@ fn Parser.contract_resource(self) -> Result<TypeDef, SyntaxError> {
     self.note_doc(name, at, start)
     match self.peek() {
         .Newline | .Semi | .RBrace => Ok(TypeDef { name: Name.of(name), generics: [], body: .Resource([]), defaults: [], at, start, end: self.end() }),
-        _ => Err(self.error("an interface is a contract, so its resource is only a name, resource {name}, and its functions, like fn {name}.close(self): its fields are for whoever serves it")),
+        _ => Err(self.error("an interface is a contract, so its resource is only a name, resource {short_name(name)}, and its functions, like fn {short_name(name)}.close(self): its fields are for whoever serves it")),
     }
 }
 
@@ -928,11 +1037,12 @@ fn Parser.contract_fn(self, contract: ContractParts) -> Result<Function, SyntaxE
     }
     let name = full.byte_slice(start: of.byte_len() + 1, end: full.byte_len())
     let is_method = def.receiver != None
-    let shown = if is_method { full } else { name }
-    if (if is_method { contract.methods } else { contract.fns }).iter().any(fn(f) { f.name == shown }) {
+    let known = if is_method { full } else { name }
+    let shown = if is_method { "{short_name(of)}.{name}" } else { name }
+    if (if is_method { contract.methods } else { contract.fns }).iter().any(fn(f) { f.name == known }) {
         return Err(wrong_at(def.at, "{owner} has two functions named {shown}"))
     }
-    let named = Named { at: def.at, name: shown }
+    let named = Named { at: def.at, name: known }
     if is_method { contract.methods.push(named) } else { contract.fns.push(named) }
     self.note_doc(full, def.at, def.start)
     let claims = match self.peek_past_newlines() { .Name("requires" | "ensures") => true, _ => false }
@@ -950,7 +1060,7 @@ fn Parser.contract_fn(self, contract: ContractParts) -> Result<Function, SyntaxE
         return Err(wrong_at(def.at, "an interface is a contract, so {shown} has no body here: to define and serve it, write provide {owner} {{ ... }}"))
     }
     if of != owner && name == "drop" {
-        return Err(wrong_at(def.at, "{full} is not the contract's: a {of} drops when its handle goes, and whoever serves it says what that does"))
+        return Err(wrong_at(def.at, "{shown} is not the contract's: a {short_name(of)} drops when its handle goes, and whoever serves it says what that does"))
     }
     Ok(def.standing_in(owner).calling_itself(of, name))
 }
@@ -983,8 +1093,7 @@ fn Parser.uses_no_contract(self, stmts: List<Stmt>, start: Int) -> Result<Nil, S
             return Err(wrong_at(at, "{of}.{name} is a contract only (interface {of}): nothing here serves it, so the file cannot call it"))
         }
     }
-    // A resource, neither: only the blocks themselves name it. (A case may
-    // have the name too.)
+    // A resource, neither: only the blocks themselves name it.
     var resources: List<(Str, Str)> = []
     for contract in only {
         for ty in contract.types {
@@ -998,10 +1107,10 @@ fn Parser.uses_no_contract(self, stmts: List<Stmt>, start: Int) -> Result<Nil, S
     }
     var from = start
     for (first, after) in self.interfaces {
-        self.names_none(self.tokens[from..first], resources, stmts)?
+        self.names_none(self.tokens[from..first], resources)?
         from = after
     }
-    self.names_none(self.tokens[from..self.tokens.len()], resources, stmts)
+    self.names_none(self.tokens[from..self.tokens.len()], resources)
 }
 
 fn is_resource(stmt: Stmt, name: Str) -> Bool {
@@ -1013,18 +1122,18 @@ fn is_resource(stmt: Stmt, name: Str) -> Bool {
 
 /// Fail if `tokens` name one of `resources`, each with the interface it is
 /// of.
-fn Parser.names_none(self, tokens: List<Token>, resources: List<(Str, Str)>, stmts: List<Stmt>) -> Result<Nil, SyntaxError> {
+fn Parser.names_none(self, tokens: List<Token>, resources: List<(Str, Str)>) -> Result<Nil, SyntaxError> {
     for token in tokens {
         match token.tok {
             .Name(name) => {
-                if let Some((_, owner)) = resources.iter().find(fn(r) { r.0 == name }) and !stmts.iter().any(fn(s) { has_case(s, name) }) {
+                if let Some((_, owner)) = resources.iter().find(fn(r) { r.0 == name }) {
                     return Err(wrong_at(token.at, "{name} is a resource of a contract only (interface {owner}): nothing here serves it, so only an interface block can name it"))
                 }
             }
             .Interp(pieces) => {
                 for piece in pieces {
                     if let .Code { start, end, at } = piece {
-                        self.names_none(lex_code(self.source, start, end, at)?, resources, stmts)?
+                        self.names_none(self.interface_names.joined(lex_code(self.source, start, end, at)?), resources)?
                     }
                 }
             }
@@ -1032,13 +1141,6 @@ fn Parser.names_none(self, tokens: List<Token>, resources: List<(Str, Str)>, stm
         }
     }
     Ok(nil)
-}
-
-fn has_case(stmt: Stmt, name: Str) -> Bool {
-    match stmt.kind {
-        .Type(TypeDef { body: .Enum(cases), .. }) => cases.iter().any(fn(c) { c.name == name }),
-        _ => false,
-    }
 }
 
 // Statements.
@@ -1383,7 +1485,11 @@ fn Parser.fake(self) -> Result<Nil, SyntaxError> {
         return Err(wrong_at(at, "the file has two fakes of {name}: one is on line {other.at.line}"))
     }
     self.in_fake = true
+    self.at += 1
+    self.enter_block(name, [])
+    self.at -= 1
     let block = self.tested_block()?
+    self.block = None
     self.in_fake = false
     var stmts: List<Stmt> = []
     for stmt in block {
@@ -1590,7 +1696,9 @@ fn Parser.cases(self, name: Str) -> Result<List<CaseDef>, SyntaxError> {
     let outer = self.open()?
     while !self.at_close(.RBrace) {
         let (at, start) = (self.pos(), self.start())
-        let item = self.name()?
+        // It is no type, even one of the block's that has the name.
+        self.defines_own()?
+        let item = short_name(self.name()?)
         if self.documents {
             self.note_doc("{name}.{item}", at, start)
         }
@@ -1640,6 +1748,7 @@ fn Parser.layout(self, def: TypeDef, places: List<Place>, big_endian: Bool) -> R
         return Err(wrong_at(def.at, "{name} has too many fields for a byte layout"))
     }
     let parser = Parser.new(source, lex(source, def.at.line)?, shared: false)
+    parser.knows(self.interface_names)
     while !parser.is(.Eof) {
         // Their source is the record's.
         self.made.push(Function { of_layout: true, start: def.start, end: def.end, ..parser.function()? })
@@ -1716,7 +1825,11 @@ fn Parser.ty(self) -> Result<Type, SyntaxError> {
     } else if self.eat(.LParen) {
         .Tuple(self.tuple_parts(fn() { self.ty() })?)
     } else {
-        .Named { name: Name.of(self.name()?), args: self.type_args()? }
+        let name = self.name()?
+        if self.is_dotted(0) {
+            return Err(self.wrong("{name} is no interface this file names, so {name}.{self.ahead(1).shown()} is no type: it needs a use line for one, like use squire:storage/Files for Files.Folder"))
+        }
+        .Named { name: Name.of(name), args: self.type_args()? }
     }
     self.nesting -= 1
     Ok(ty)
@@ -2744,6 +2857,7 @@ fn Parser.primary(self) -> Result<Expr, SyntaxError> {
         }
         .Name("within") if self.starts_limit() => return self.timed(),
         .Name(name) => {
+            self.uses_type(name, at)
             self.at += 1
             if !self.no_record && is_capital(name) && self.eat(.LBrace) {
                 return Ok(Expr.of(at, self.record(.Record(Name.of(name)))?))
@@ -2867,6 +2981,14 @@ fn Parser.interpolation(self, pieces: List<Piece>) -> Result<ExprKind, SyntaxErr
 /// The code in a string from byte `start` to byte `end`, which starts at `at`.
 fn Parser.code(self, start: U32, end: U32, at: Pos) -> Result<Expr, SyntaxError> {
     let parser = Parser.new(self.source, lex_code(self.source, start, end, at)?, shared: false)
+    parser.same = self.same.copy()
+    parser.knows(self.interface_names)
+    if let Some(block) = self.block {
+        parser.block = self.block
+        for i in 0..parser.tokens.len() {
+            parser.name_type(block, i)
+        }
+    }
     parser.nesting = self.nesting
     parser.locals = list(self.locals)
     parser.own_fields = list(self.own_fields)
@@ -3237,11 +3359,12 @@ fn Parser.starts_block(self, name: Str) -> SyntaxError {
 }
 
 fn Parser.simple_pattern(self) -> Result<Pattern, SyntaxError> {
-    let tok = self.peek()
+    let (tok, at) = (self.peek(), self.pos())
     self.at += 1
     Ok(match tok {
         .Name("_") => .Any,
         .Name(name) if is_capital(name) => {
+            self.uses_type(name, at)
             if self.no_record && self.starts_fields() {
                 return Err(self.starts_block(name))
             }

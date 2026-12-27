@@ -47,7 +47,10 @@ impl Uses {
         };
         let impl_of = |name: &str, of: &Rc<str>| {
             all().find_map(|it| match it {
-                StmtKind::Impl(it) if it.trait_name == *of && name.split('.').next() == Some(&it.target) => {
+                StmtKind::Impl(it)
+                    if it.trait_name == *of
+                        && name.rsplit_once('.').is_some_and(|(of, _)| *of == *it.target) =>
+                {
                     Some(it)
                 }
                 _ => None,

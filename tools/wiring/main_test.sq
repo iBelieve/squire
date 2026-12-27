@@ -17,16 +17,16 @@ const NESTED_GRAPH = embed_text("graphs/nested.sqd")
 const DISK = "squire:virtio/device@0.1.0 for virtio:blk"
 
 /// A service: its data file and its components.
-record Parts { file: DataFile, components: List<Component> }
+record Parts { file: Wiring.DataFile, components: List<Wiring.Component> }
 
-fn service(name: Str, components: List<Component>, provides: Str = "") -> Parts {
-    Parts { file: DataFile { path: "services/{name}/service.sqd", text: provides }, components }
+fn service(name: Str, components: List<Wiring.Component>, provides: Str = "") -> Parts {
+    Parts { file: Wiring.DataFile { path: "services/{name}/service.sqd", text: provides }, components }
 }
 
 /// A component at `path` in `services/`, with these imports (see `import_of`)
 /// and these exports, of which `run` is the function.
-fn component(path: Str, imports: List<Str> = [], exports: List<Str> = []) -> Component {
-    Component {
+fn component(path: Str, imports: List<Str> = [], exports: List<Str> = []) -> Wiring.Component {
+    Wiring.Component {
         path: "services/{path}.wasm",
         imports: imports.iter().map(import_of).to_list(),
         exports: exports.iter().filter(fn(e) { e != "run" }).to_list(),
@@ -37,15 +37,15 @@ fn component(path: Str, imports: List<Str> = [], exports: List<Str> = []) -> Com
 /// `INTERFACE`, `INTERFACE for ID`, `optional INTERFACE`, `every INTERFACE`, or
 /// `INTERFACE with every INTERFACE` for one it has types from. More can follow,
 /// after `with`.
-fn import_of(text: Str) -> Import {
+fn import_of(text: Str) -> Wiring.Import {
     let parts = text.split(" with every ")
     let optional = parts[0].starts_with("optional ")
     let every = parts[0].starts_with("every ")
     let named = parts[0].strip_prefix("optional ").unwrap_or(parts[0].strip_prefix("every ").unwrap_or(parts[0]))
     let types_of = parts[1..parts.len()]
     match named.split_once(" for ") {
-        Some((full, id)) => Import { name: full, interface: full, every, types_of, optional, device: Some(id) },
-        None => Import { name: named, interface: named, every, types_of, optional },
+        Some((full, id)) => Wiring.Import { name: full, interface: full, every, types_of, optional, device: Some(id) },
+        None => Wiring.Import { name: named, interface: named, every, types_of, optional },
     }
 }
 
@@ -67,10 +67,10 @@ fn app(name: Str, imports: List<Str>) -> Parts {
 
 /// The graph, or the error.
 fn graph(services: List<Parts>, init: Str) -> Result<Str, Str> {
-    var components: List<Component> = []
+    var components: List<Wiring.Component> = []
     for s in services { components.push_all(s.components) }
     let files = services.iter().map(fn(s) { s.file }).to_list()
-    Wiring.wire(DataFile { path: "init.sqd", text: init }, files, components)
+    Wiring.wire(Wiring.DataFile { path: "init.sqd", text: init }, files, components)
 }
 
 /// The error, without what it was linking.

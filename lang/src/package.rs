@@ -111,6 +111,12 @@ pub fn own_name(name: &str) -> &str {
     name.rsplit_once('/').map_or(name, |(_, own)| own)
 }
 
+/// The name that a type has in its own interface: `Dimensions` for
+/// `Display.Dimensions`.
+pub fn short_name(name: &str) -> &str {
+    name.rsplit_once('.').map_or(name, |(_, short)| short)
+}
+
 /// What a package's manifest says.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Manifest {
@@ -748,7 +754,7 @@ impl Source {
         let missing = ["unknown type ", "no function named "]
             .iter()
             .find_map(|p| Some(message.split_once(p)?.1))
-            .map(|rest| rest.split([' ', '(']).next().unwrap_or_default())
+            .map(|rest| rest.split([' ', '(', ':']).next().unwrap_or_default())
             .or_else(|| {
                 let before = message.split_once(" is not defined")?.0;
                 before.rsplit(' ').next()
@@ -1948,7 +1954,7 @@ mod tests {
             ),
             (
                 "use @/a/R; use @/a/R",
-                "p/main.sq:2:16: R is already a name in this file: a block's types are the whole file's",
+                "p/main.sq:2:16: P.R is already a name in this file: a block has one type of a name",
             ),
             (
                 "fn h() {}; use @/a/R",
@@ -1986,12 +1992,9 @@ mod tests {
             ("p/a.sq", a),
             ("p/b.sq", "pub fn h(r: R) -> Int { r.x }"),
         ]);
-        assert_eq!(
-            other,
-            [
-                "p/b.sq:1:1: R is in p/a.sq, and this file does not use it: add a use line for it at the top of this file"
-            ]
-        );
+        assert_eq!(other.len(), 1);
+        assert!(other[0].starts_with("p/b.sq:1:1: unknown type R"), "{other:?}");
+        assert!(other[0].ends_with("add `use @/a/R`"), "{other:?}");
         // Another file can have one of the same name.
         let same = errors(&[
             (

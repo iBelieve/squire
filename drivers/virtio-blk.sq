@@ -19,6 +19,7 @@
 package squire:virtio-blk@0.1.0
 use squire:virtio/Device for "virtio:blk"
 use squire:virtio/Dma
+use squire:virtio/Virtqueue
 
 // Feature bits (virtio 1.2, 5.2.3).
 const HAS_READ_ONLY = u64(1) << 5
@@ -45,14 +46,14 @@ const WRITE = 1
 const FLUSH = 4
 
 resource Disk {
-    queue: Queue,
+    queue: Virtqueue.Queue,
     sectors: U64,
     read_only: Bool,
     // Whether the device has a cache to flush. One without writes through.
     can_flush: Bool,
     // Its buffers, for the header, the status and the data. Empty while the
     // queue has them.
-    var buffers: List<Buffer>,
+    var buffers: List<Dma.Buffer>,
     invariant buffers.len() == 3
 }
 
@@ -149,15 +150,15 @@ fn Disk.request(self, kind: Int, sector: U64, size: Int, new: Bytes) -> Result<B
         data.write(u32(0), new)
     }
 
-    var chain = [Part { buffer: header, len: u32(Header.size()), device_writes: false }]
+    var chain = [Virtqueue.Part { buffer: header, len: u32(Header.size()), device_writes: false }]
     // A flush has no data, so its chain leaves that buffer out.
-    var unused: List<Buffer> = []
+    var unused: List<Dma.Buffer> = []
     if size > 0 {
-        chain.push(Part { buffer: data, len: u32(size), device_writes: kind == READ })
+        chain.push(Virtqueue.Part { buffer: data, len: u32(size), device_writes: kind == READ })
     } else {
         unused.push(data)
     }
-    chain.push(Part { buffer: status, len: u32(1), device_writes: true })
+    chain.push(Virtqueue.Part { buffer: status, len: u32(1), device_writes: true })
     let _ = self.queue.submit(chain)
 
     // The buffers come back in the chain's order.
