@@ -110,6 +110,11 @@ pub fn Store<D>.inode(self, path: Str) -> Result<Inode, Str> {
     self.find(path)?.ok_or("there is no such file or folder")
 }
 
+/// The value of the extended attribute `name` of `file`, if it has that.
+pub fn Store<D>.attribute(self, file: Inode, name: Str) -> Result<Option<Bytes>, Str> {
+    Ok(self.volume.attributes(file)?.iter().find(fn(one) { one.name == name }).map(fn(one) { one.value }))
+}
+
 /// All of the small file `file`.
 pub fn Store<D>.contents(self, file: Inode) -> Result<Bytes, Str> {
     self.volume.read(file, start: 0, count: file.size)

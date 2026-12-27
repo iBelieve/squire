@@ -65,15 +65,11 @@ fn counted<D: Disk>(store: Store<D>, saved: Saved) -> Result<Option<(Inode, Int)
 /// How many versions use `blob`. None if the disk does not say: it is
 /// damaged, and the blob stays for good.
 fn uses<D: Disk>(store: Store<D>, blob: Inode) -> Result<Option<Int>, Str> {
-    for attribute in store.volume.attributes(blob)? {
-        if attribute.name == USES {
-            return Ok(match attribute.value.utf8().unwrap_or("").parse_int() {
-                Ok(count) => if count > 0 { Some(count) } else { None },
-                Err(_) => None,
-            })
-        }
-    }
-    Ok(None)
+    let Some(value) = store.attribute(blob, USES)? else { return Ok(None) }
+    Ok(match value.utf8().unwrap_or("").parse_int() {
+        Ok(count) => if count > 0 { Some(count) } else { None },
+        Err(_) => None,
+    })
 }
 
 fn set_uses<D: Disk>(store: Store<D>, blob: Inode, count: Int) -> Result<Nil, Str> {

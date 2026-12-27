@@ -43,7 +43,7 @@ sq> [1, 2, 3].iter().map(fn(x) { fib(x + 10) }).to_list()
 - **A graphical system:** GPU and input drivers, a compositor, and apps with windows.
 - **Live change:** services you can open, edit and update while the system runs.
 - **Agents as users:** an agent that works through the same links and grants as everything else, and can reshape the system with your approval.
-- **More of Squire in Squire:** the remaining Rust components, and in time the language's own compiler.
+- **More of Squire in Squire:** the parts of the language's tools and of the image build that are still in Rust.
 - **Real hardware:** a Raspberry Pi 4 you can use, with a keyboard and a display.
 
 ## Getting started

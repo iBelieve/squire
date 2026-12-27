@@ -52,7 +52,7 @@ fn Walk.known_call(self, s: State, name: Str, args: Args, ty: Ty) -> Option<Val>
             self.or_fails(s, Some(self.truth(args.vals[0])))
             Some(.Nil)
         }
-        "todo" => {
+        "todo" | "panic" => {
             self.may_fail()
             s.is_dead = true
             Some(.Nil)

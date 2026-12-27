@@ -102,3 +102,12 @@ test "parameters passed to each other are one" {
     let first = Ty.Fn { params: [], ret: .Nil, eff: .Params([0]) }
     assert_eq(known.generalize("both", .Fn { params: [passed(f), passed(g)], ret: .Nil, eff: .Node(own_node) }), .Fn { params: [first, first], ret: .Nil, eff: .Params([0]) })
 }
+
+test "unify is given only unknowns of its own" {
+    let known = Unknowns.new()
+    let a = known.fresh()
+    assert_eq((known.knows(.List(a)), known.knows(.List(.Var(1))), known.knows(.Tuple([.Str, .Var(-1)]))), (true, false, false))
+    let pure_fn = Ty.Fn { params: [a], ret: .Nil, eff: .Params([]) }
+    let waiting = Ty.Fn { params: [], ret: .Nil, eff: .Node(0) }
+    assert_eq((known.knows(pure_fn), known.knows(waiting)), (true, false))
+}

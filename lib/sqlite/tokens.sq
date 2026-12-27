@@ -25,8 +25,9 @@ pub record Token {
     end: Int,
 }
 
-let LONG_SIGNS = Set.from(["||", "<<", ">>", "<=", ">=", "==", "!=", "<>", "->"].iter())
-let SHORT_SIGNS = Set.from("+-*/%&|~<>=(),.;".chars())
+// Constants, so that `sql` can read a statement as the program is built.
+const LONG_SIGNS = ["||", "<<", ">>", "<=", ">=", "==", "!=", "<>", "->"]
+const SHORT_SIGNS = "+-*/%&|~<>=(),.;"
 
 /// The most tokens in a statement.
 const MAX_TOKENS = 100_000
@@ -237,7 +238,7 @@ fn Lexer.sign(self) -> Result<Tok, Str> {
         return Ok(.Sign(self.text_from(start)))
     }
     let c = self.sql.char_at_byte(start)
-    if !SHORT_SIGNS.contains(c) {
+    if !SHORT_SIGNS.contains(str(c)) {
         return Err("SQL has no {str(c)} here")
     }
     self.at += 1
