@@ -369,7 +369,7 @@ fn Linker.device(self, component: Component, import: Import) -> Result<Str, Str>
         return Err("only a component in a service's drivers/ folder gets a device")
     }
     let id = import.device.ok_or("the import does not say which device it is for")?
-    let device = device_name(id).ok_or("the kernel has no device for {id}")?
+    let device = device_name(id)?
     if let Some(other) = self.devices.get(device) {
         return Err("the device for {id} is linked to {other} already")
     }
