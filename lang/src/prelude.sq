@@ -1068,9 +1068,7 @@ fn Option<T>.ok_or<E>(own self, own error: E) -> Result<T, E> {
 fn Option<T>.expect(own self, why: Str) -> T {
     match self {
         Some(value) => value
-        None => while true {
-            assert(false, why)
-        }
+        None => panic(why)
     }
 }
 
@@ -1081,9 +1079,7 @@ fn Option<T>.expect(own self, why: Str) -> T {
 fn Result<T, E>.expect(own self, why: Str) -> T {
     match self {
         Ok(value) => value
-        Err(error) => while true {
-            assert(false, "{why}: {error}")
-        }
+        Err(error) => panic("{why}: {error}")
     }
 }
 

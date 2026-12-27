@@ -7,7 +7,7 @@
 mod defs;
 pub(crate) mod reader;
 
-use crate::ast::{Block, Expr, FnDef, Holds, ImplDef};
+use crate::ast::{Block, FnDef, Holds, ImplDef};
 pub use crate::front::Purity;
 use crate::front::{self, Encoded, Problem, Refusal, Sources, World};
 use crate::lexer::Pos;
@@ -104,10 +104,6 @@ pub struct TypeInfo {
     /// Its definition, for `:show`.
     pub source: Rc<str>,
 }
-
-/// The method of an `impl Eq`, which says when two objects of a class are
-/// equal.
-pub const EQ: &str = "eq";
 
 /// The prelude's resource that is a WIT stream.
 pub(crate) const STREAM: &str = "Stream";
@@ -503,11 +499,6 @@ pub(crate) fn wrong(pos: Pos, message: String) -> Problem {
     }
 }
 
-/// Whether `expr` is the object that the method it is in is called on.
-pub fn is_self(expr: &Expr) -> bool {
-    matches!(expr, Expr::Var(name) if &**name == "self")
-}
-
 /// `ty` with each type parameter replaced by its type in `with`.
 pub fn replace_params(ty: &Ty, with: &[Ty]) -> Ty {
     match ty {
@@ -551,16 +542,6 @@ pub fn type_key(ty: &Ty) -> Option<&str> {
         Ty::Lent(ty) => return type_key(ty),
         Ty::Tuple(_) | Ty::Fn(..) | Ty::Var(_) | Ty::Param(_) | Ty::Writer | Ty::Started => return None,
     })
-}
-
-/// Add the type parameters that `ty` holds to `out`.
-pub(crate) fn params_in(ty: &Ty, out: &mut Vec<u32>) {
-    match ty {
-        Ty::Param(i) => out.push(*i),
-        Ty::List(item) | Ty::Iter(item, _) | Ty::Lent(item) => params_in(item, out),
-        Ty::Tuple(parts) | Ty::Named(_, parts) => parts.iter().for_each(|p| params_in(p, out)),
-        _ => {}
-    }
 }
 
 /// Whether a function's parameter `own` has the name `wanted` that a

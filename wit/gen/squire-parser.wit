@@ -88,7 +88,7 @@ interface syntax {
   }
 
   /// Something that other code can use, and what is in it, if it is a `provide` or `interface`
-  /// block.
+  /// block, or what it defines, if it is a `use every` line.
   record offer {
     item: offer-item,
     inside: list<offer-item>,
@@ -108,8 +108,23 @@ interface syntax {
     /// Where it is.
     file: string,
     line: u32,
-    /// What the checker found, of a function.
+    /// What the checker found, of a function: none for one with comptime parameters that
+    /// nothing calls, as only the code of its copies is checked.
     facts: option<facts>,
+    /// What the prover found of each contract in the signature, if it was asked.
+    contracts: list<stated>,
+  }
+
+  /// A contract, and what is known of its check.
+  record stated {
+    /// What it checks, as `squire prove` says it: `half requires n > 0`, `the rules of Span`.
+    check: string,
+    /// `requires`, `ensures` or `rules`.
+    word: string,
+    /// `proved`, `checked` or another of those above.
+    outcome: string,
+    /// The line of the signature that it ends on, from 0.
+    line: u32,
   }
 
   /// The runtime that every compiled program carries, as lang/rt/link.rs makes it.
@@ -683,7 +698,8 @@ interface syntax {
     /// What comptime made of those files, once their consts are worked out.
     expanded: func() -> list<expanded>;
     /// What the program last checked offers other code, or only its file `module`, by its
-    /// path. `package` is the name and version in its manifest, if it has one.
+    /// path. `package` is the name and version in its manifest, if it has one. If `prove`
+    /// was asked of it before, contracts say whether they are proved.
     api: func(module: option<string>, %package: option<string>) -> result<api, list<problem>>;
   }
 

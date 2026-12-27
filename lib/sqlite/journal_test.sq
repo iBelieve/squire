@@ -1,5 +1,5 @@
 // Tests of journal.sq.
-use @/file/Memory
+use @/file_test/Memory
 
 /// `size` bytes `b`.
 fn full(size: Int, b: U8) -> Bytes {

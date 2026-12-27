@@ -83,9 +83,8 @@
 //! (`lang/parser/risk.sq`).
 //!
 //! A check that is sure to pass, of a contract, an index or a number, is made
-//! only by the interpreter:
-//! compiled code leaves it out, and `squire prove` lists which. See
-//! [`prove`].
+//! only by the interpreter: compiled code leaves it out, and `squire prove`
+//! lists which. See `lang/parser/prove.sq`.
 //!
 //! A program can be a folder of files, its modules, and use libraries:
 //! see [`package`]. Its records also say what a data file (`.sqd`) holds:

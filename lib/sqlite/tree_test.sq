@@ -1,5 +1,5 @@
 // Tests of tree.sq.
-use @/file/Memory
+use @/file_test/Memory
 use @/record/row_of
 
 test "cells are shared by pages" {

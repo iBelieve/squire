@@ -33,4 +33,4 @@ Point { x: 7.0, y: 10.0 }
 Span { from: -4, to: 8 } 33
 ---
 3
-error: assert: it has one
+error: panic: it has one

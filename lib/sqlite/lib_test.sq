@@ -1,8 +1,8 @@
 // The queries of this library's tests, on a small database that is made here
 // as the documents say one is. What each should give is what SQLite 3.55
 // gave. The judges in crates/store/tests/sqlite ask both many more.
-use @/file/Memory
-use @/pages/header_of
+use @/file_test/Memory
+use @/pages_test/header_of
 
 /// The size of a page.
 const SIZE = 512
