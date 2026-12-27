@@ -28,6 +28,7 @@ use crate::cores::{self, MAX_CORES};
 use crate::exceptions::TrapFrame;
 use crate::gc_heap::Memories;
 use crate::{mmu, schedule};
+use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
@@ -276,11 +277,13 @@ impl Platform for Kernel {
     }
 
     fn report(&self, prefix: &str, text: &str) {
+        // Printed at once, so that no other core's lines get in between.
         let mut lines = text.lines();
-        println!("{prefix}{}", Untrusted(lines.next().unwrap_or("")));
+        let mut report = format!("{prefix}{}", Untrusted(lines.next().unwrap_or("")));
         for line in lines {
-            println!("    {}", Untrusted(line));
+            report += &format!("\n    {}", Untrusted(line));
         }
+        println!("{report}");
     }
 
     fn unix_time(&self) -> u64 {

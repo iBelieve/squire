@@ -113,6 +113,7 @@ pub const MAX_HANDLES: usize = 1 << 16;
 /// [`Arc`]) by every caller linked to it, and by whoever started it.
 pub struct Callee<U: Send + 'static> {
     live: Arc<squire_sched::Mutex<Live<U>>>,
+    stopped: Arc<spin::Mutex<Stopped>>,
     /// What it is asked to do, if it exports async functions, or if streams
     /// can go through its links: then it serves many calls at once.
     /// Otherwise, each call locks `live`.
@@ -160,8 +161,7 @@ pub trait Supervisor<U>: Send {
 pub struct Live<U: Send + 'static> {
     name: String,
     running: Option<Running<U>>,
-    /// Why it is stopped, when it is.
-    stopped: String,
+    stopped: Arc<spin::Mutex<Stopped>>,
     /// How many instances trapped so far. Resources belong to the instance
     /// of their generation.
     generation: u64,
@@ -180,6 +180,31 @@ pub struct Live<U: Send + 'static> {
     links: Option<GetLinks<U>>,
     /// What it is asked to do (see [`Callee`]), if anything.
     queue: Weak<serve::Queue<U>>,
+}
+
+/// Whether nothing runs in a callee, for whoever asks while it is locked: on
+/// another core, a call to it may be about to fail.
+struct Stopped {
+    /// Why nothing runs in it, if nothing does.
+    why: Option<String>,
+    /// Its supervisor is deciding whether a fresh instance does next.
+    restarting: bool,
+}
+
+/// While it lives, a callee counts as restarting.
+struct Restarting(Arc<spin::Mutex<Stopped>>);
+
+impl Restarting {
+    fn new(stopped: &Arc<spin::Mutex<Stopped>>) -> Self {
+        stopped.lock().restarting = true;
+        Restarting(stopped.clone())
+    }
+}
+
+impl Drop for Restarting {
+    fn drop(&mut self) {
+        self.0.lock().restarting = false;
+    }
 }
 
 /// Finds an instance's links in its store's data.
@@ -300,11 +325,15 @@ impl<U: Send + 'static> Callee<U> {
             .flat_map(|(_, items)| items)
             .any(|(_, export)| matches!(export, Export::Func(_, ty) if ty.async_()));
         let serves = has_async || passes_streams(component);
+        let stopped = Arc::new(spin::Mutex::new(Stopped {
+            why: Some(stopped),
+            restarting: false,
+        }));
         let live = |queue| {
             let live = Live {
                 name: name.into(),
                 running: None,
-                stopped,
+                stopped: stopped.clone(),
                 generation: 0,
                 supervisor,
                 funcs,
@@ -324,6 +353,7 @@ impl<U: Send + 'static> Callee<U> {
         Arc::new(Callee {
             queue,
             live,
+            stopped,
             exports,
             resource_types,
             cleanups,
@@ -331,10 +361,13 @@ impl<U: Send + 'static> Callee<U> {
     }
 
     /// Why nothing runs in it, if nothing does: it is [`Callee::empty`], or
-    /// it trapped and stays stopped. One that is busy with a call runs.
+    /// it trapped and stays stopped. One that its supervisor may restart runs.
     pub fn stopped(&self) -> Option<String> {
-        let live = self.live.try_lock()?;
-        live.running.is_none().then(|| live.stopped.clone())
+        let stopped = self.stopped.lock();
+        if stopped.restarting {
+            return None;
+        }
+        stopped.why.clone()
     }
 
     /// What it exports as `name` in the interface `interface` (a full name).
@@ -429,6 +462,7 @@ impl<U: Send + 'static> Live<U> {
             resources,
             streams,
         });
+        self.stopped.lock().why = None;
         true
     }
 
@@ -443,10 +477,9 @@ impl<U: Send + 'static> Live<U> {
         Some((&mut running.store, running.instance))
     }
 
-    /// Why it is stopped (meaningful only when [`Live::running`] is
-    /// `None`).
-    pub fn stopped(&self) -> &str {
-        &self.stopped
+    /// Why it is stopped (empty unless [`Live::running`] is `None`).
+    pub fn stopped(&self) -> String {
+        self.stopped.lock().why.clone().unwrap_or_default()
     }
 
     /// How many of its instances trapped so far.
@@ -460,13 +493,14 @@ impl<U: Send + 'static> Live<U> {
     /// whoever called it.
     pub async fn trapped(&mut self, error: Error) -> String {
         let message = format!("{} trapped: {}", self.name, error.root_cause());
+        let _restarting = Restarting::new(&self.stopped);
+        self.stopped.lock().why = Some(message.clone());
         // The store goes first, and with it what it held (such as a
         // device), so that a fresh instance can have it.
         if let Some(running) = self.running.take() {
             running.streams.fail(&message);
         }
         self.generation += 1;
-        self.stopped = message.clone();
         let Some(supervisor) = &mut self.supervisor else {
             return message;
         };
@@ -487,7 +521,8 @@ impl<U: Send + 'static> Live<U> {
                 self.start(store, instance)
             });
             if !started {
-                self.stopped = format!("{message}, and its fresh instance lacks its exports");
+                let why = format!("{message}, and its fresh instance lacks its exports");
+                self.stopped.lock().why = Some(why);
             }
         }
         message
@@ -511,7 +546,7 @@ impl<U: Send + 'static> Live<U> {
     fn gone(&self) -> String {
         match self.running {
             Some(_) => format!("the resource was in {} before it trapped", self.name),
-            None => self.stopped.clone(),
+            None => self.stopped(),
         }
     }
 
@@ -526,7 +561,7 @@ impl<U: Send + 'static> Live<U> {
         error: Option<ErrorResult>,
     ) -> Result<()> {
         let Some(running) = &mut self.running else {
-            return fail(error, results, self.stopped.clone());
+            return fail(error, results, self.stopped());
         };
         let Some(func) = running.instance.get_func(&mut running.store, self.funcs[func]) else {
             // The supervisor broke its promise of the same component.

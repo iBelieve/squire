@@ -93,6 +93,13 @@ impl Clock for Timer {
         WAITED[core].fetch_add(now_ns() - start, Ordering::Relaxed);
     }
 
+    /// The task may use memory that another core just mapped for it. This one
+    /// may have looked there ahead of time, when nothing was mapped yet, and
+    /// has to look again.
+    fn resume(&self) {
+        arch::instruction_sync_barrier();
+    }
+
     fn wake(&self, core: usize) {
         cores::wake(core);
     }

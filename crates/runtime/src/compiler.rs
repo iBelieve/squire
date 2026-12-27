@@ -797,9 +797,10 @@ impl Shared {
             return;
         }
         saving.busy = true;
+        // Counted before another core can see that there is something to save.
+        let task = SaveTask::start();
         drop(saving);
         let shared = self.clone();
-        let task = SaveTask::start();
         self.scheduler.spawn(async move {
             let _task = task;
             loop {

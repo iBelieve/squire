@@ -673,6 +673,10 @@ fn calls_to_an_empty_place_fail() -> Result<()> {
         let component = Component::new(&engine, PROVIDER)?;
         let callee = Callee::empty("provider", &component, "there is no provider".into());
         assert_eq!(callee.stopped().as_deref(), Some("there is no provider"));
+        // Also while a call on another core is about to fail.
+        let busy = callee.lock().await;
+        assert_eq!(callee.stopped().as_deref(), Some("there is no provider"));
+        drop(busy);
         // It links like the provider, resources and all.
         let (mut store, instance, id) = link_to(&scheduler, &engine, callee, &full_caller()).await?;
         let (failed,): (u32,) = call(&mut store, &instance, "try-boom", ()).await?;

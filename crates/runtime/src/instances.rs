@@ -78,7 +78,7 @@ impl Registered {
     /// Whether it still counts: someone holds it, and it is not a spawned
     /// instance whose `run` is over.
     fn alive(&self) -> bool {
-        self.callee.strong_count() > 0 && !self.done.load(Ordering::Relaxed)
+        self.callee.strong_count() > 0 && !self.done.load(Ordering::Acquire)
     }
 }
 
@@ -441,11 +441,12 @@ impl Context {
                 Err(_) if stop.load(Ordering::Relaxed) => {}
                 Err(e) => platform.report(&format!("wasm: {name} failed: "), e),
             }
-            output.end(end);
             // Alive (and counted) until its `run` is done: then only the
             // handle its starter holds keeps it, until dropped.
-            done.store(true, Ordering::Relaxed);
             drop(callee);
+            done.store(true, Ordering::Release);
+            // Last, as whoever waits for this may start another of its name.
+            output.end(end);
         });
         Ok(())
     }

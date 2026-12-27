@@ -13,7 +13,7 @@
 //! drives the transport and owns their queues (`squire-virtio`), with DMA
 //! memory from the frame allocator ([`FrameDma`]).
 
-use crate::{frame, gic, output, schedule};
+use crate::{arch, frame, gic, output, schedule};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec::Vec;
@@ -70,16 +70,18 @@ impl DeviceIo for Pl011 {
         unsafe { read_volatile((self.0 + offset as usize) as *const u32) }
     }
 
-    fn write32(&self, offset: u32, value: u32) {
+    fn write32(&self, offset: u32, values: &[u32]) {
         // Output goes through the kernel's console, which waits for room in
         // the FIFO and keeps the kernel's lines whole.
         if offset == DR {
-            output::send_for_driver(terminal_safe(value as u8));
+            output::send_for_driver(values.iter().map(|&value| terminal_safe(value as u8)));
             return;
         }
-        // SAFETY: as in `read32`, and `value` only has bits that
-        // PL011_REGISTERS lets the driver write.
-        unsafe { write_volatile((self.0 + offset as usize) as *mut u32, value) }
+        for &value in values {
+            // SAFETY: as in `read32`, and `value` only has bits that
+            // PL011_REGISTERS lets the driver write.
+            unsafe { write_volatile((self.0 + offset as usize) as *mut u32, value) }
+        }
     }
 }
 
@@ -290,6 +292,9 @@ pub fn handle_irq(intid: u32) -> bool {
         return false;
     };
     gic::disable(intid);
+    // The driver may be on another core, and unmask it as soon as it sees the
+    // signal: the GIC has to have this first.
+    arch::data_sync_barrier();
     schedule::raise(signal);
     true
 }

@@ -76,6 +76,10 @@ pub trait Clock: Sync {
     /// late such a timer can be.
     fn idle(&self, core: usize, until: Option<u64>, woken: &dyn Fn() -> bool);
 
+    /// This core has taken a task, which may have run on another so far, and
+    /// polls it next. By default it does nothing.
+    fn resume(&self) {}
+
     /// Have [`Clock::idle`] return on `core`. May be called from an interrupt
     /// handler. By default it does nothing, which is right with one core.
     fn wake(&self, _core: usize) {}
@@ -278,6 +282,7 @@ impl Scheduler {
         assert!(core < MAX_CORES);
         let shared = &self.shared;
         if let Some((task, turn)) = shared.take() {
+            shared.clock.resume();
             task.run(turn);
         } else if shared.unfinished.load(Ordering::SeqCst) > 0 {
             let bit = 1 << core;

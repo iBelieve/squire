@@ -354,8 +354,9 @@ const HALT_LIMIT_NS: u64 = 100_000_000;
 /// If another one is doing so already, this one halts instead. Interrupts
 /// must be masked.
 pub fn halt_others() {
-    if read_sysreg!(tpidr_el1) == 0 {
-        // Not even `init` has run.
+    // Before `start`, no other core runs. Nor may this use the atomic
+    // instructions below then: they only work once the MMU is on.
+    if CORES[0].state.load(Ordering::Acquire) != ONLINE {
         return;
     }
     let me = number() as u32 + 1;

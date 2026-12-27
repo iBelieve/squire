@@ -63,7 +63,7 @@ mod timer;
 mod uart;
 mod wasm;
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::arch::global_asm;
 use spin::Once;
 use squire_kernel::{bootimage::BootImage, cmdline, machine, machine::Machine};
@@ -267,12 +267,11 @@ async fn change_power_when_asked(scheduler: Handle, exit_after: Option<u64>) {
                 end.ticks - start.ticks,
                 end.preemptions - start.preemptions,
             );
-            print!("cores: busy");
-            for core in 0..cores::running() {
+            let busy = (0..cores::running()).map(|core| {
                 let waited = end.waited[core].saturating_sub(start.waited[core]);
-                print!(" {}%", 100 - (waited * 100 / (end.ns - start.ns).max(1)).min(100));
-            }
-            println!();
+                format!(" {}%", 100 - (waited * 100 / (end.ns - start.ns).max(1)).min(100))
+            });
+            println!("cores: busy{}", busy.collect::<String>());
         }
         println!("test run complete, {}", change.doing());
     } else {
