@@ -295,6 +295,20 @@ fn loops_and_lists() {
 }
 
 #[test]
+fn names_of_either_pattern_in_loops() {
+    finds(
+        "enum Kind { One(Int), Two(Int), None }\n\
+         fn at(i: Int, n: Int) -> Int requires i >= 0 && i < n { i }\n\
+         fn mixed(kind: Kind, xs: List<Int>) -> Int {\n\
+         match kind {\n.One(n) | .Two(n) => {\nvar all = 0\n\
+         for i in 0..xs.len() { all = all ^ at(i, n: xs.len()) ^ n }\nall\n}\n_ => 0,\n}\n}\n\
+         print(mixed(Kind.One(3), [1, 2]))",
+        &["at requires i >= 0 && i < n"],
+        &[],
+    );
+}
+
+#[test]
 fn results_that_nothing_uses() {
     finds(
         "fn save(n: Int) -> Result<Int, Str> { if n > 3 { Err(\"full\") } else { Ok(n) } }\n\

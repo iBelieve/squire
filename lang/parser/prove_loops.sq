@@ -217,7 +217,8 @@ fn is_as_told(before: State, head: State, end: State, does: Doing, heals: Bool) 
     head.vars.all().iter().all(fn(one) {
         let (name, is) = one
         let is_changed = match before.vars.get(name) { Some(was) => was.val != is.val, None => true }
-        does.assigned.contains(name) || (!(is.lent is .No) && is_changed) || (match end.vars.get(name) { Some(now) => now.val == is.val, None => false })
+        // One that has no type yet gets a value where it is first read, which changes nothing.
+        does.assigned.contains(name) || (is.ty is .Nil) || (!(is.lent is .No) && is_changed) || (match end.vars.get(name) { Some(now) => now.val == is.val, None => false })
     })
 }
 
