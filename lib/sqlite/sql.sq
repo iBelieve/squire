@@ -29,12 +29,7 @@ pub enum Read {
 /// The statement in `text`, which must be one that this library reads: else the build
 /// stops. Use `Sql.read` for text that comes from outside the program.
 pub fn sql(comptime text: Str) -> Sql {
-    match Sql.read(text) {
-        Ok(read) => read,
-        Err(why) => while true {
-            assert(false, "{why}, in {text}")
-        },
-    }
+    Sql.read(text).expect("cannot read {text}")
 }
 
 /// The statement that `sql` says, read again if it was not kept.

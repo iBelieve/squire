@@ -171,6 +171,13 @@ test "a call that is given only what is known as the program is built is worked 
     }
     let small = "fn small(comptime n: Int) -> Int {{ assert(n < 10, \"{{n}} is not small\"); n }}\n"
     assert_eq(failed(small + "fn f() -> Int {{ small(3) + small(12) }}")?, "2:28: this call of small is worked out as the program is built, as all it is given is known then, and it fails: 12 is not small (in small for 12 line 1)")
+    // The prelude's functions are in no file, so they have no line.
+    let first = Checker.new()
+    let _ = first.code("fn above(n: Int) -> Int {{ assert(n > 0, \"not above 0\"); n }}", 1, None).map_err(why)?
+    let checker = first.fork()
+    let _ = checker.code("fn sure(comptime n: Int) -> Int {{ above(n) }}\nfn f() -> Int {{ sure(0) }}", 1, None).map_err(why)?
+    let message = match checker.build([], notes_ways: false) { Err(.Wrong(problem)) => problem.message, _ => "built" }
+    assert(message.ends_with("not above 0 (in above, called from sure for 0 line 1)"), message)
     // One that prints, or reads a let, runs as the program does.
     assert_eq(failed("fn loud(comptime n: Int) -> Int {{ print(n); assert(n < 10, \"big\"); n }}\nfn f() -> Int {{ loud(12) }}")?, "built")
     assert_eq(failed("let MOST = 10\nfn under(comptime n: Int) -> Int {{ assert(n < MOST, \"big\"); n }}\nfn f() -> Int {{ under(12) }}")?, "built")
