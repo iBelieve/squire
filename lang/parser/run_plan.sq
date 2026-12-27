@@ -483,8 +483,9 @@ fn Plan.let_name(self, name: Name, value: Expr, is_var: Bool) -> Result<Nil, Str
     Ok(nil)
 }
 
-/// The global `name` is the value at the place. What it was before drops as the program ends.
-fn Plan.define_global(self, name: Name, at: Int) { self.emit(.Change(.Global { global: self.program.global(name.means), from: at, retires: true })) }
+/// The global `name` is the value at the place. What it was before drops; that of another
+/// `let _` as the program ends.
+fn Plan.define_global(self, name: Name, at: Int) { self.emit(.Change(.Global { global: self.program.global(name.means), from: at, old: if name.means == "_" { .Stays } else { .Drops } })) }
 
 /// `let (a, b) = value`: its names are the block's.
 fn Plan.unpack(self, pattern: Pattern, value: Expr) -> Result<Nil, Str> {
@@ -654,7 +655,7 @@ fn Plan.assign_name(self, name: Str, ty: Ty, op: Option<Sign>, value: Expr) -> R
                 self.emit(.Read { global, to: old })
                 self.assign_op(sign, ty, old, new)
             }
-            self.emit(.Change(.Global { global, from: new, retires: owns }))
+            self.emit(.Change(.Global { global, from: new, old: if owns { .Drops } else { .Taken } }))
         }
     }
     Ok(nil)

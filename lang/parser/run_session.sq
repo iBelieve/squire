@@ -82,6 +82,7 @@ pub fn Runner.new(checker: Checker, parts: List<Part>) -> Runner {
 pub fn Runner.at_prompt(checker: Checker, parts: List<Part>) -> Runner {
     let program = Program.new(checker)
     let machine = Machine.new(program, MOST_AT_PROMPT)
+    machine.is_prompt = true
     let runner = Runner { program, machine, parts: list(parts), is_hoisted: true, consts: None, start: None, unset: [] }
     for part in parts {
         machine.retired = program.hoist(part.code, part.keepers)

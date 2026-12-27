@@ -8,7 +8,7 @@
 use @/rules/is_check
 use @/run_builtins/{out_of_range, range_len}
 use @/run_builtins/Known
-use @/run_code/{Box, Change, Code, Flow, Global, Maker, Place}
+use @/run_code/{Box, Change, Code, Flow, Global, Maker, Old, Place}
 use @/run_compare/{Comparing, Ordering}
 use @/run_limits/{ITEMS_PER_STEP, MORE_FRAMES, MOST_FRAMES, MOST_NAMED, MOST_PRINTED, MOST_RUNS, MOST_SHOWN, MOST_STEPS, WORK_PER_STEP}
 use @/run_ints/{bitwise, bool_value, floats, flipped, ints, negated, sized}
@@ -40,7 +40,9 @@ pub class Machine {
     /// The error of each import of the world, and whether code called one.
     var imports: List<Str>,
     var is_missing: Bool,
-    /// What globals held before they were set again: it drops at the end.
+    /// Whether it runs the inputs at a prompt: one that fails puts back what globals held.
+    var is_prompt: Bool,
+    /// What globals held before they were set again, of what drops only at the end.
     var retired: List<Value>,
     /// Resources whose owner is done with them while something uses them: they drop after.
     var unowned: List<Value>,
@@ -77,6 +79,7 @@ pub fn Machine.new(program: Program, max_len: Int) -> Machine {
         embed: None,
         imports: [],
         is_missing: false,
+        is_prompt: false,
         retired: [],
         unowned: [],
         walks: [],
@@ -724,13 +727,23 @@ fn Machine.change(self, frame: Frame, change: Change) -> Result<Nil, Str> {
         .OwnItems(at) => self.own_items(frame.places[at])?,
         .Box(at) => { frame.places[at] = .Hidden(.Box(Box { value: .Nil })) }
         .Emptied(at) => { frame.places[at] = frame.places[at].emptied() }
-        .Global { global, from, retires } => {
-            if retires and let Some(old) = global.value and old.owns() {
-                self.retired.push(old)
-            }
-            global.value = Some(frame.places[from])
+        .Global { global, from, old } => {
+            let held = replace(global.value, Some(frame.places[from]))
+            return self.end_old(held.unwrap_or(.Nil), old)
         }
     }
+    Ok(nil)
+}
+
+/// A global has a new value: end what it held, as `old` says.
+fn Machine.end_old(self, held: Value, old: Old) -> Result<Nil, Str> {
+    if old is .Taken || !held.owns() {
+        return Ok(nil)
+    }
+    if old is .Drops && !self.is_prompt {
+        return self.drop_value(held)
+    }
+    self.retired.push(held)
     Ok(nil)
 }
 

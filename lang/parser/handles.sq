@@ -171,7 +171,6 @@ pub fn Compiler.destructor(self, glue: Glue, n: Int) -> Result<Int, Str> {
         let drops = self.drop(ty)?
         gen.reported("{abis.defs[n].name()}.drop: error: ", fn() {
             gen.emit_all([.LocalGet(value), .Call(drops)])
-            gen.settle_retired()
             Ok(nil)
         })?
     }
@@ -223,20 +222,4 @@ pub fn Gen.after_text(self, prefix: Str) {
     self.text(prefix)
     self.emit(.LocalGet(message))
     self.run("concat")
-}
-
-/// If the file has resources, drop what its globals held before they were given new values,
-/// throwing the first failure. A world's file never ends, so what its globals hold now never
-/// drops.
-pub fn Gen.settle_retired(self) {
-    let c = self.c
-    if !c.defs.has_resources {
-        return nil
-    }
-    let settle = c.settle(.Retired)
-    self.emit(.Call(c.small_helper("settle globals", [], None, fn(gen) {
-        let first = gen.local(.Ref(c.m.rt_type("bytes")))
-        gen.emit_all([.Call(settle), .LocalSet(first)])
-        gen.throw_first(first)
-    })))
 }

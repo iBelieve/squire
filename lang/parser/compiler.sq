@@ -51,6 +51,8 @@ pub class Compiler {
     covered: Option<Set<Str>>,
     /// Top-level variables: their global and type.
     var globals: Map<Str, (Int, Ty)>,
+    /// The same for each `let _` that keeps a resource, but the last, which is in `globals`.
+    var unnamed: List<(Int, Ty)>,
     /// For each, a global: whether it has its value yet.
     var global_set: Map<Str, Int>,
     /// The value of each `const`, which the build worked out.
@@ -103,6 +105,7 @@ pub fn Compiler.new(checker: Checker, m: Builder, defs: Defs, covered: Option<Se
         defs,
         covered,
         globals: Map(),
+        unnamed: [],
         global_set: Map(),
         built: Map(),
         consts: Map(),

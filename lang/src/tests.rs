@@ -3691,6 +3691,17 @@ fn resources_drop_when_their_owner_is_done() {
         with_file(&[global, "var n = 1; let f = File { name: \"h\" }; 1 / 0", "f.name"]),
         ["\"g\" : Str"]
     );
+    // One that a call replaces too: it is put back if the input fails.
+    let door = "var door = File { name: \"a\" }\nfn swap(name: Str) { door = File { name: name }; print(\"now {name}\") }";
+    let fails = "swap(\"b\"); swap(\"c\"); 1 / 0";
+    assert_eq!(
+        with_file(&[door, fails]),
+        ["now b", "now c", "error: division by zero", "closing c"]
+    );
+    assert_eq!(
+        with_file(&[door, fails, "swap(\"d\"); swap(\"e\")"]),
+        ["now d", "now e", "closing a", "closing d"]
+    );
     assert_eq!(
         with_file(&[global, ":reset"]),
         ["closing g", "forgot your definitions"]

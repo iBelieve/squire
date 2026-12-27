@@ -334,7 +334,6 @@ pub fn Compiler.export(self, glue: Glue, func: Crosses, name: Str, target: Int, 
             let drops = self.drop(abis.squire(func.params[i]))?
             gen.emit_all([.LocalGet(args[i]), .Call(drops)])
         }
-        gen.settle_retired()
         Ok(nil)
     })?
     if let Some(ty) = func.result {
@@ -472,15 +471,11 @@ fn Compiler.end_tasks(self, glue: Glue, func: Crosses, task: AsTask, returned: I
     // The call ends once its result is given, the streams that it gave away are written, and the
     // tasks that it started are done.
     let goes_on = glue.streams.len() > 0 || self.defs.starts
-    let close = fn() {
-        gen.run("close_call")
-        gen.settle_retired()
-    }
     if goes_on {
         gen.emit_all([.GlobalGet(m.rt_global("call")), .Get { ty: m.rt_type("call"), field: CALL_DONE }])
         let _ = gen.open(.If(None))
         gen.reported(failed, fn() {
-            close()
+            gen.run("close_call")
             Ok(nil)
         })?
         gen.emit_all([.I32(0), RETURN])
@@ -489,9 +484,10 @@ fn Compiler.end_tasks(self, glue: Glue, func: Crosses, task: AsTask, returned: I
     let value = gen.local(gen.val(glue.ret(func)))
     gen.emit_all([.GlobalGet(task.result), .LocalSet(value)])
     gen.reported(failed, fn() {
-        // What was lent to it drops, and then what globals held.
         gen.drop_lent(glue, func)?
-        if goes_on { gen.settle_retired() } else { close() }
+        if !goes_on {
+            gen.run("close_call")
+        }
         Ok(nil)
     })?
     let region = gen.open_region()
@@ -507,7 +503,7 @@ fn Compiler.end_tasks(self, glue: Glue, func: Crosses, task: AsTask, returned: I
         gen.reported(failed, fn() {
             gen.run("go_on_spawned")
             gen.emit_all([.LocalTee(next), I32_EQZ])
-            gen.when(close)
+            gen.when(fn() { gen.run("close_call") })
             Ok(nil)
         })?
         gen.emit(.LocalGet(next))
@@ -552,7 +548,6 @@ pub fn Compiler.starts(self, main: Int) -> Result<(Int, Int), Str> {
     let _ = gen.open(.Block(Some(.Ref(string))))
     let _ = gen.open(.Try { tag: self.m.rt_tag("fail"), label: 0 })
     gen.emit(.Call(main))
-    gen.settle_retired()
     gen.close()
     gen.emit_all([.Null(string), RETURN])
     gen.close()

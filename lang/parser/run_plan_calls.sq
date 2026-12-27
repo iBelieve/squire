@@ -275,7 +275,7 @@ fn Plan.change_name(self, name: Str, _ty: Ty, new: Option<Expr>, to: Int) -> Res
     self.emit(match known {
         Some(local) if local.is_boxed => .Change(.Boxed { box: local.at, from: given }),
         Some(local) => .Copy { from: given, to: local.at },
-        None => .Change(.Global { global: self.program.global(name), from: given, retires: false }),
+        None => .Change(.Global { global: self.program.global(name), from: given, old: .Taken }),
     })
     self.emit(.Copy { from: old, to })
     Ok(nil)

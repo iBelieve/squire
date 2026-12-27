@@ -211,7 +211,7 @@ fn Gen.drop_unused(self) {
 /// Drop what waited until nothing used it, if that is so now: gives the local that the first
 /// failure is in, or null.
 pub fn Gen.settle_unowned(self) -> Int {
-    let settle = self.c.settle(.Unowned)
+    let settle = self.c.settle()
     let string = self.c.m.rt_type("bytes")
     let first = self.local(.Ref(string))
     let may_drop = self.c.m.rt_global("may_drop")

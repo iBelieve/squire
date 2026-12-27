@@ -536,13 +536,16 @@ fn Gen.drop_old(self, old: Int, ty: Ty) -> Result<Nil, Str> {
     Ok(nil)
 }
 
-/// The global `name`, holding a resource, is defined again: what it held drops when the
-/// program is done.
-pub fn Gen.retire_global(self, name: Str, ty: Ty) -> Result<Nil, Str> {
-    let drop_old = self.c.drop_any(ty)?
-    let owe = self.c.owe(.Retired)
-    self.emit_all([.GlobalGet(self.c.globals[name].0), .RefFunc(drop_old), .Call(owe)])
-    Ok(nil)
+/// Give the global `name`, a `ty`, the value on the stack. What it held drops once it has that.
+pub fn Gen.fill_global(self, name: Str, ty: Ty) -> Result<Nil, Str> {
+    if !self.c.checker.is_affine(ty) {
+        self.set_global(name)
+        return Ok(nil)
+    }
+    self.emit(.GlobalGet(self.c.globals[name].0))
+    let old = self.stash(self.val(ty))
+    self.set_global(name)
+    self.drop_old(old, ty)
 }
 
 /// `ty` is the variable's type: a shift's value may be of another.
@@ -558,23 +561,18 @@ fn Gen.assign_name(self, name: Str, ty: Ty, op: Option<Sign>, value: Expr) -> Re
         self.assign_op(sign, ty, value)?
     }
     let new = self.stash(val)
-    // What the variable held drops: a local's now, a global's when the program is done.
-    let drops = op is None && self.c.checker.is_affine(ty)
+    // What the variable held drops once it has the new value.
     match binding {
-        Some(known) if drops => {
+        Some(known) if op is None && self.c.checker.is_affine(ty) => {
             self.get(known)
             let old = self.stash(val)
             self.set(known, new)
-            self.emit(.LocalGet(old))
-            self.emit(.Call(self.c.drop(ty)?))
+            self.drop_old(old, ty)?
         }
         Some(known) => self.set(known, new),
         None => {
-            if drops {
-                self.retire_global(name, ty)?
-            }
             self.emit(.LocalGet(new))
-            self.set_global(name)
+            self.fill_global(name, ty)?
         }
     }
     Ok(nil)

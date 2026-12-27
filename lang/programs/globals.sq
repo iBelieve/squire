@@ -1,0 +1,197 @@
+// A global lets go of what it held as soon as it has a new value, also in a
+// call that goes on.
+resource Door { name: Str }
+var door = Door { name: "a" }
+fn Door.drop(self) { print("closing {self.name}, as {door.name} is there") }
+fn run() {
+    for i in 0..3 {
+        door = Door { name: "{i}" }
+        print("round {i}")
+    }
+    print("ran")
+}
+run()
+door = Door { name: "b" }
+print("end")
+---
+// What holds resources: an Option, a tuple, a record, a list and a chain.
+resource Door { name: Str }
+fn Door.drop(self) { print("closing {self.name}") }
+resource Hall { name: Str, doors: List<Door>, var next: Option<Hall> }
+fn Hall.drop(self) { print("leaving {self.name}") }
+fn door(name: Str) -> Door { Door { name: name } }
+var maybe = Some(door("a"))
+var pair = (door("b"), 1)
+var all = [door("c"), door("d")]
+var hall = Hall { name: "h", doors: [door("e"), door("f")], next: Some(Hall { name: "i", doors: [door("g")], next: None }) }
+fn renew() {
+    maybe = None
+    print("no door")
+    maybe = Some(door("A"))
+    print("a door")
+    pair = (door("B"), 2)
+    print("a pair")
+    all = [door("C")]
+    print("a list of {all.len()}")
+    hall = Hall { name: "H", doors: [], next: None }
+    print("a hall")
+}
+renew()
+print("end")
+---
+// What is in use drops after that: lent to a call, a match, a loop or an
+// Iter, or by its own method.
+resource Door { name: Str }
+fn Door.drop(self) { print("closing {self.name}") }
+fn Door.words(self) -> Iter<Str> { yield self.name; yield "{self.name} again" }
+var door = Door { name: "a" }
+var spare = Some(Door { name: "s" })
+var all = [Door { name: "x" }, Door { name: "y" }]
+fn put(name: Str) -> Str {
+    door = Door { name: name }
+    print("put {name}")
+    name
+}
+fn clear() {
+    spare = None
+    all = []
+    print("cleared")
+}
+fn Door.renew(self) {
+    let _ = put("b")
+    let _ = put("c")
+    print("was {self.name}")
+}
+fn both(a: Door, name: Str) { print("{a.name} and {name}") }
+door.renew()
+both(door, put("d"))
+for word in door.words() {
+    if word == "d" { let _ = put("e") }
+    print(word)
+}
+match spare {
+    Some(one) => {
+        clear()
+        print("still {one.name}")
+    }
+    None => print("none")
+}
+all = [Door { name: "z" }, Door { name: "w" }]
+for one in all {
+    if all.len() > 0 { clear() }
+    print("at {one.name}")
+}
+print("end")
+---
+// As a task that waits uses it, and by a task that never ends by itself.
+resource Door { name: Str }
+fn Door.drop(self) { print("closing {self.name}") }
+fn Door.watch(self) {
+    await yield_now()
+    await yield_now()
+    print("watched {self.name}")
+}
+var door = Door { name: "a" }
+var rounds = 0
+fn serve() {
+    while true {
+        rounds += 1
+        door = Door { name: "{rounds}" }
+        print("round {rounds}")
+        await yield_now()
+        if rounds == 4 { return nil }
+    }
+}
+await at_once([fn() { await door.watch() }, fn() { await serve() }])
+print("end")
+---
+// A drop that sets the same global again.
+resource Door { name: Str, more: Int }
+var door = Door { name: "a", more: 0 }
+fn Door.drop(self) {
+    print("closing {self.name}")
+    if self.more > 0 {
+        door = Door { name: "{self.name}+", more: self.more - 1 }
+        print("{self.name} put {door.name}")
+    }
+}
+fn put(name: Str, more: Int) { door = Door { name: name, more: more } }
+put("b", 2)
+print("now {door.name}")
+put("c", 0)
+print("now {door.name}")
+put("d", 0)
+print("now {door.name}")
+print("end")
+---
+// A task that a global holds stops as it gets another, also one that this
+// very task starts.
+resource Door { name: Str }
+fn Door.drop(self) { print("closing {self.name}") }
+fn hold(own door: Door) {
+    print("holding {door.name}")
+    while door.name != "" { await yield_now() }
+}
+var held = start hold(Door { name: "a" })
+await yield_now()
+held = start hold(Door { name: "b" })
+await yield_now()
+fn next(own door: Door) {
+    held = start hold(Door { name: "d" })
+    print("{door.name} goes on")
+    await yield_now()
+    print("not here")
+}
+held = start next(Door { name: "c" })
+await yield_now()
+await yield_now()
+print("end")
+---
+// Each `let _` keeps its own until the end.
+resource Door { name: Str }
+fn Door.drop(self) { print("closing {self.name}") }
+let door = Door { name: "a" }
+let _ = Door { name: "x" }
+let _ = (Door { name: "y" }, 1)
+let _ = 2
+let _ = Door { name: "z" }
+print("end")
+---
+// A `let` ends what a function put there before.
+resource Door { name: Str }
+fn Door.drop(self) { print("closing {self.name}") }
+early()
+var door = Door { name: "a" }
+print("a door")
+let (one, _) = (Door { name: "1" }, Door { name: "2" })
+fn early() { door = Door { name: "early" } }
+print("end with {one.name}")
+---
+// A drop that fails, where the value is replaced.
+resource Door { name: Str }
+fn Door.drop(self) {
+    print("closing {self.name}")
+    assert(self.name != "bad", "it is stuck")
+}
+resource Hall { left: Door, right: Door }
+var hall = Hall { left: Door { name: "a" }, right: Door { name: "bad" } }
+fn renew() {
+    hall = Hall { left: Door { name: "b" }, right: Door { name: "c" } }
+    print("not here")
+}
+renew()
+print("not here")
+---
+// The last use of one that waited, whose drop fails.
+resource Door { name: Str }
+fn Door.drop(self) {
+    print("closing {self.name}")
+    assert(self.name != "bad", "it is stuck")
+}
+var door = Door { name: "bad" }
+fn enter(it: Door) {
+    door = Door { name: "good" }
+    print("used {it.name}")
+}
+enter(door)
+print("not here")
