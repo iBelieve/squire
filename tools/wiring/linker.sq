@@ -361,24 +361,15 @@ fn Linker.provided(self, provider: Place, user: List<Int>, keep_compiled: Bool =
     self.instance(provider, if is_per_app { user } else { [] }, keep_compiled)
 }
 
-/// The kernel's device for `import`, a device import of `component`. A driver
-/// with two imports for one ID gets the kernel's first and second device of
-/// that kind (`virtio-input`, `virtio-input-2`), as an input driver does for a
-/// keyboard and a tablet.
+/// The kernel's device for `import`, a device import of `component`.
 fn Linker.device(self, component: Component, import: Import) -> Result<Str, Str> {
     if !component.is_driver() {
         return Err("only a component in a service's drivers/ folder gets a device")
     }
     let id = import.device.ok_or("the import does not say which device it is for")?
-    let first = device_name(id).ok_or("the kernel has no device for {id}")?
-    var device = first
-    var n = 1
-    while let Some(other) = self.devices.get(device) {
-        if other != component.name() {
-            return Err("the device for {id} is linked to {other} already")
-        }
-        n += 1
-        device = "{first}-{n}"
+    let device = device_name(id)?
+    if let Some(other) = self.devices.get(device) {
+        return Err("the device for {id} is linked to {other} already")
     }
     self.devices.insert(device, component.name())
     Ok(device)

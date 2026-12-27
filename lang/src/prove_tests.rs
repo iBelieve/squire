@@ -406,6 +406,24 @@ fn what_others_change() {
          fn f() -> Int ensures result == n { let old_n = n\nif old_n > 0 { let _r = R {} }\nold_n }\nprint(f())",
         "f ensures result == n",
     );
+    // What a global held ends as it gets a new value.
+    for set in ["r = Some(R {})", "r = None", "set()"] {
+        fails(
+            &format!(
+                "var n = 1\nresource R {{}}\nfn R.drop(self) {{ n += 1 }}\nvar r = Some(R {{}})\n\
+                 fn set() {{ r = None }}\n\
+                 fn f() -> Int ensures result == n {{ let old_n = n\n{set}\nold_n }}\nprint(f())"
+            ),
+            "f ensures result == n",
+        );
+        fails(
+            &format!(
+                "var n = 1\nresource R {{}}\nfn R.drop(self) {{ n += 1 }}\nvar r = Some(R {{}})\n\
+                 fn set() {{ r = None }}\nfn one(x: Int) requires x == 1 {{ print(x) }}\n{set}\none(n)"
+            ),
+            "one requires x == 1",
+        );
+    }
     // Any type's method.
     fails(
         "var n = 1\ntrait T { fn go(self) }\nrecord A {}\nrecord B {}\n\

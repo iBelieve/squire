@@ -41,6 +41,9 @@ pub enum Constant {
 /// programs compiled: an expression that they share notes the last of them.
 pub class Places { var count: Int }
 
+/// What says that the resources in a top-level variable drop as the program ends, or did.
+pub let ENDED = 2
+
 pub class Compiler {
     checker: Checker,
     m: Builder,
@@ -51,7 +54,9 @@ pub class Compiler {
     covered: Option<Set<Str>>,
     /// Top-level variables: their global and type.
     var globals: Map<Str, (Int, Ty)>,
-    /// For each, a global: whether it has its value yet.
+    /// The same for each `let _` that keeps a resource, but the last, which is in `globals`.
+    var unnamed: List<(Int, Ty)>,
+    /// For each, a global: whether it has its value yet, or is `ENDED`.
     var global_set: Map<Str, Int>,
     /// The value of each `const`, which the build worked out.
     var built: Map<Str, Data>,
@@ -103,6 +108,7 @@ pub fn Compiler.new(checker: Checker, m: Builder, defs: Defs, covered: Option<Se
         defs,
         covered,
         globals: Map(),
+        unnamed: [],
         global_set: Map(),
         built: Map(),
         consts: Map(),

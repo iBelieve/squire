@@ -33,8 +33,8 @@ test "what only a test uses goes to its file" {
 test "what others call is no helper of a test" {
     let session = begun()
     assert_eq(found(session, root: "use @/m/f\nprint(f())\nfn served() {{}}", module: "pub fn f() -> Int {{ let _held = Held {{ n: 2 }}; 1 }}\nresource Held {{ n: Int }}\nfn Held.drop(self) {{ helper() }}\nfn helper() {{}}", tests: "test \"t\" {{ helper(); let _ = Held {{ n: 1 }} }}"), [])
-    // A library's users call what it marks pub.
-    assert_eq(found(session, root: "pub use @/m/{{f, N}}\nfn served() {{}}", module: "pub fn f() -> Int {{ 1 }}\npub const N = 1\nconst M = 1\npub fn helper() -> Int {{ 1 }}", tests: "test \"t\" {{ let _ = helper() + N + M }}", library: true), ["103: only tests use M"])
+    // A library's users call what it passes on.
+    assert_eq(found(session, root: "pub use @/m/{{f, N}}\nfn served() {{}}", module: "pub fn f() -> Int {{ 1 }}\npub const N = 1\nconst M = 1\npub fn helper() -> Int {{ 1 }}", tests: "test \"t\" {{ let _ = helper() + N + M }}", library: true), ["103: only tests use M", "104: only tests call helper, and lib.sq does not pass it on"])
 }
 
 test "the message names the file to move it to" {
@@ -115,10 +115,52 @@ test "a variable that code only sets is not used" {
     assert_eq(alone(session, "pub fn f() -> Int {{ 1 }}\nresource Held {{ n: Int }}\nlet held = Held {{ n: 1 }}"), [])
 }
 
-test "a library has more than it uses, in what is pub" {
+test "a library has more than it uses, in what it offers" {
     let session = begun()
-    let module = "pub fn f() -> Int {{ 1 }}\npub fn g() -> Int {{ N }}\npub record P {{ n: Int }}\npub fn P.half(self) -> Int {{ self.n }}\nfn P.twice(self) -> Int {{ self.n }}\nconst N = 1\npub fn show<comptime T>(_x: T) -> Int {{ helper() }}\nfn helper() -> Int {{ 1 }}"
-    assert_eq(alone(session, module, library: true), ["105: nothing calls P.twice"])
+    let cases: List<(Str, List<Str>)> = [
+        // What is pub, but for lib.sq to pass on, and what only that uses.
+        ("pub fn f() -> Int {{ 1 }}\npub fn g() -> Int {{ N }}\nconst N = 1\npub record P {{ n: Int }}\npub fn P.half(self) -> Int {{ self.n }}\npub const M = 1", ["102: nothing calls g, and lib.sq does not pass it on", "103: only unused code uses N", "104: nothing uses P, and lib.sq does not pass it on", "106: nothing uses M, and lib.sq does not pass it on"]),
+        // A type that something passed on gives or takes, with its pub methods, and what those give.
+        ("pub fn f() -> P {{ P {{ n: 1 }} }}\npub record P {{ n: Int }}\npub fn P.half(self) -> List<Half> {{ [] }}\nfn P.twice(self) -> Int {{ self.n }}\npub class Half {{ n: Int }}\npub fn Half.n(self) -> Int {{ self.n }}", ["104: nothing calls P.twice"]),
+        ("pub fn f(_side: Side) -> Int {{ 1 }}\npub enum Side {{ Left, Right(P) }}\npub record P {{ n: Int }}\npub fn P.half(self) -> Int {{ self.n }}\npub fn Side.left() -> Side {{ .Left }}", []),
+        // One in a class, whose fields others can read, and one of a variable.
+        ("pub fn f() -> C {{ C {{ p: P {{ n: 1 }} }} }}\npub class C {{ p: P }}\npub class P {{ n: Int }}\npub fn P.half(self) -> Int {{ self.n }}", []),
+        // The code of what is passed on is not for others: neither is a type that only it uses.
+        ("pub fn f() -> Int {{ P {{ n: 1 }}.n }}\npub record P {{ n: Int }}\npub fn P.half(self) -> Int {{ self.n }}", ["103: nothing calls P.half"]),
+        // Others can call the methods of a trait that such a type has, or a built-in one.
+        ("pub fn f() -> P {{ P {{ n: 1 }} }}\npub record P {{ n: Int }}\npub trait Show {{ fn shown(self) -> Q }}\npub record Q {{ n: Int }}\npub fn Q.half(self) -> Int {{ self.n }}\nimpl Show for P {{ fn shown(self) -> Q {{ Q {{ n: 1 }} }} }}", []),
+        ("pub fn f() -> Int {{ 1 }}\npub trait Show {{ fn shown(self) -> Int }}\nimpl Show for Int {{ fn shown(self) -> Int {{ self }} }}", []),
+        ("pub fn f<T: Show>(_x: T) -> Int {{ 1 }}\npub trait Show {{ fn shown(self) -> Int }}", []),
+        ("pub fn f() -> Int {{ 1 }}\npub record P {{ n: Int }}\npub trait Show {{ fn shown(self) -> Int }}\nimpl Show for P {{ fn shown(self) -> Int {{ self.n }} }}", ["102: nothing uses P, and lib.sq does not pass it on", "103: nothing uses Show, and lib.sq does not pass it on"]),
+        // A type parameter with the name of a type is none.
+        ("pub fn f<P>(x: P) -> P {{ x }}\npub record P {{ n: Int }}", ["102: nothing uses P, and lib.sq does not pass it on"]),
+    ]
+    for (module, wrong) in cases {
+        assert_eq((module, alone(session, module, library: true)), (module, wrong))
+    }
+}
+
+test "what tests give a trait to is no use of it" {
+    let module = "pub fn f() -> Int {{ 1 }}\npub trait Show {{ fn shown(self) -> Int }}"
+    let tests = "impl Show for Int {{ fn shown(self) -> Int {{ self }} }}\ntest \"t\" {{ let _ = 1.shown() }}"
+    assert_eq(found(begun(), root: "pub use @/m/f", module, tests, library: true), ["102: only tests use Show, and lib.sq does not pass it on"])
+}
+
+test "lib.sq offers what it marks pub, by any name, and what the checker found in it" {
+    let session = begun()
+    let of = fn(root: Str, module: Str) { found(session, root, module, tests: "", library: true) }
+    assert_eq(of("use @/m/g\npub fn f() -> Int {{ g() }}\nfn h() -> Int {{ 1 }}", "pub fn g() -> Int {{ 1 }}\npub fn i() -> Int {{ 1 }}"), ["3: nothing calls h", "102: nothing calls i, and lib.sq does not pass it on"])
+    assert_eq(of("pub use @/m/g as other", "pub fn g() -> Int {{ 1 }}"), [])
+    // The type of a variable, or of a function that does not say what it gives.
+    let module = "pub record P {{ n: Int }}\npub fn P.half(self) -> Int {{ self.n }}"
+    assert_eq(of("pub use @/m/ONE", "{module}\npub const ONE = [P {{ n: 1 }}]"), [])
+    assert_eq(of("pub use @/m/one", "{module}\npub fn one() {{ Some(P {{ n: 1 }}) }}"), [])
+    // One with a where is not only what it is made of.
+    let port = "pub type Port = U16 where self > 0\npub fn Port.next(self) -> Int {{ int(self) }}"
+    assert_eq(of("pub use @/m/N", "{port}\npub const N: Port = Port(80)"), [])
+    assert_eq(of("pub use @/m/N", "{port}\npub const N = [Port(80)]"), [])
+    assert_eq(of("pub use @/m/one", "{port}\npub fn one() {{ Port(80) }}"), [])
+    assert_eq(of("pub use @/m/one", "{port}\npub fn one() -> U16 {{ Port(80) }}"), ["102: nothing calls Port.next"])
 }
 
 test "what is there for the tests has a use too" {
@@ -146,5 +188,5 @@ test "a library's pub function with comptime parameters is for others" {
     assert_eq(of(show, "test \"t\" {{ assert_eq(show(1), \"Int\") }}"), [])
     assert_eq(of("{show}\nfn left() -> Str {{ show(1) }}", ""), ["103: nothing calls left"])
     // Nothing says which trait's method code that is not checked calls.
-    assert_eq(of("{show}\npub fn other<comptime T>(_x: T) -> Int {{ 1.shown() }}\ntrait A {{ fn shown(self) -> Int }}\ntrait B {{ fn shown(self) -> Int }}\nimpl A for Int {{ fn shown(self) -> Int {{ self }} }}\nimpl B for Str {{ fn shown(self) -> Int {{ 1 }} }}", ""), [])
+    assert_eq(of("pub fn f() -> Int {{ 1 }}\npub fn show<comptime T>(_x: T) -> Int {{ 1.shown() }}\ntrait A {{ fn shown(self) -> Int }}\ntrait B {{ fn shown(self) -> Int }}\nimpl A for Int {{ fn shown(self) -> Int {{ self }} }}\nimpl B for Str {{ fn shown(self) -> Int {{ 1 }} }}", ""), [])
 }

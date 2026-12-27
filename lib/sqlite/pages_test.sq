@@ -1,5 +1,17 @@
 // Tests of pages.sq.
-use @/file/Memory
+use @/file_test/Memory
+
+/// The header of a database with `count` pages of 512 bytes.
+pub fn header_of(count: Int) -> Header {
+    Header {
+        page_size: 512,
+        changes: 1,
+        pages: u32(count),
+        schema_format: 4,
+        pages_valid_for: 1,
+        ..new_header()
+    }
+}
 
 test "a file with a write-ahead log may have changed" {
     for (version, logged) in [(u8(1), false), (u8(2), true)] {

@@ -539,15 +539,3 @@ pub fn Pages<F>.find_save(self, name: Str) -> Option<Int> {
     }
     None
 }
-
-/// The header of a database with `count` pages of 512 bytes.
-pub fn header_of(count: Int) -> Header {
-    Header {
-        page_size: 512,
-        changes: 1,
-        pages: u32(count),
-        schema_format: 4,
-        pages_valid_for: 1,
-        ..new_header()
-    }
-}

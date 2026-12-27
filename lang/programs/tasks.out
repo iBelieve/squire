@@ -53,10 +53,10 @@ both are stopped
 ---
 over0 under0 over1 under1 over2 under2
 replaced
-over0 under0 over1 under1 over2 under2 other0 other1 another0 other2 another1
+drop other
+over0 under0 over1 under1 over2 under2 other0 another0 another1 another2
 drop another
 drop over
-drop other
 drop under
 ---
 0
