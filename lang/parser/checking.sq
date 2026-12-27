@@ -323,7 +323,17 @@ pub fn Session.running(self) -> Runner {
 /// Run the last input at a prompt: gives the lines to show, and whether it failed. Then it
 /// defines nothing.
 pub fn Session.run(self, is_long: Bool) -> (List<Str>, Bool) {
-    let runner = match self.runner { Some(known) => known, None => Runner.at_prompt(self.checker, self.kept.before) }
+    let runner = match self.runner {
+        Some(known) => known,
+        None => {
+            // Functions of before this input are made ready to run here, and a later one can give them a resource. If this input
+            // fails, they are back, also where it defined one again.
+            if let Some(input) = self.input {
+                input.known.try_all()
+            }
+            Runner.at_prompt(self.checker, self.kept.before)
+        }
+    }
     self.runner = Some(runner)
     let result = runner.input(self.kept.last_part(), self.shows, self.purity(), is_long)
     if result.1 {

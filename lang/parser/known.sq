@@ -2,6 +2,7 @@
 // traits, and which types have them. It lasts from one input of a REPL session
 // to the next.
 use @/fixed/Fixed
+use @/generic/Generic
 use @/tree/{Claim, Expr, FieldValue, Function, Stmt}
 use @/types/{Scheme, Ty}
 use @/scope/method_parts
@@ -72,12 +73,9 @@ pub class Global {
     var requires: List<Str>,
     /// For a function, whether it `requires` something of its arguments.
     var checks_caller: Bool,
-    /// For a generic function, what each of its type parameters needs to stand for
-    /// a resource, or why it cannot (generic.sq).
-    var moves: List<Result<List<Ask>, Str>>,
-    /// The same if it is only lent that resource: for a function that takes or makes an
-    /// Iter.
-    var lends: List<Result<List<Ask>, Str>>,
+    /// For a generic function, which of its type parameters can stand for a resource
+    /// (generic.sq).
+    var generic: Option<Generic>,
     /// For a const, its value, if that is fixed (const_patterns.sq).
     var value: Option<Fixed>,
 }
@@ -98,8 +96,7 @@ pub fn Global.new(scheme: Scheme, kind: Kind) -> Global {
         given: false,
         requires: [],
         checks_caller: false,
-        moves: [],
-        lends: [],
+        generic: None,
         value: None,
     }
 }
