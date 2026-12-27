@@ -1,5 +1,5 @@
 //! `squire prove`: the contracts of Squire files, and which of them hold
-//! whatever the program does ([`lang::prove`]).
+//! whatever the program does (`lang/parser/prove.sq`).
 //!
 //! It prints a line for each contract, record or object whose rules are
 //! checked: `proved` if compiled code leaves the check out, `checked` if it
@@ -16,11 +16,10 @@
 
 use crate::Options;
 use crate::test::STACK;
-use lang::ast::Pos;
 use lang::diag::json_str;
+use lang::front::wire::{BuiltIn, Outcome, OutcomeInPart, Pos};
 use lang::module::Header;
 use lang::package::Source;
-use lang::prove::Outcome;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -57,19 +56,23 @@ fn prove_file(file: &str, options: &Options) -> Result<(), String> {
         }
     };
     let (mut proved, mut all) = (0, 0);
-    for shown in proofs.all().iter().filter(|shown| source.is_own(shown.at.line)) {
+    for shown in proofs
+        .contracts
+        .iter()
+        .filter(|shown| source.is_own(shown.at.line))
+    {
         let mut what = shown.what.clone();
         let outcome = match shown.outcome {
             Outcome::Proved => "proved",
             Outcome::Checked => "checked",
-            Outcome::InPart(right, all) => {
+            Outcome::InPart(OutcomeInPart { right, all }) => {
                 what = format!("{what} ({right} of {all} calls)");
                 "in part"
             }
             Outcome::NotCalled => "not called",
         };
-        all += usize::from(shown.outcome != Outcome::NotCalled);
-        proved += usize::from(shown.outcome == Outcome::Proved);
+        all += usize::from(!matches!(shown.outcome, Outcome::NotCalled));
+        proved += usize::from(matches!(shown.outcome, Outcome::Proved));
         show(shown.at, &what, outcome);
     }
     let mut counts = vec![format!("{proved} of {all} contracts")];
@@ -77,20 +80,20 @@ fn prove_file(file: &str, options: &Options) -> Result<(), String> {
         (true, "the index is in the list", "indexes"),
         (false, "the number fits", "numbers"),
     ] {
-        let of = proofs.built_in().iter();
-        let own = of.filter(|(at, is, _)| *is == index && source.is_own(at.line));
-        let (right, wrong): (Vec<_>, Vec<&(Pos, bool, bool)>) = own.partition(|(_, _, right)| *right);
-        for (at, ..) in &wrong {
-            show(*at, what, "checked");
+        let of = proofs.built_in.iter();
+        let own = of.filter(|one| one.is_index == index && source.is_own(one.at.line));
+        let (right, wrong): (Vec<&BuiltIn>, Vec<_>) = own.partition(|one| one.is_proved);
+        for one in &wrong {
+            show(one.at, what, "checked");
         }
         counts.push(format!("{} of {} {kind}", right.len(), right.len() + wrong.len()));
     }
     if !options.json {
         println!("{file}: {} proved", counts.join(", "));
     }
-    if let Some((at, what)) = proofs.never().first() {
-        let (path, line) = source.place_line(at.line);
-        return Err(format!("{path}:{line}: {what}"));
+    if let Some(mistake) = proofs.never.first() {
+        let (path, line) = source.place_line(mistake.at.line);
+        return Err(format!("{path}:{line}: {}", mistake.what));
     }
     Ok(())
 }

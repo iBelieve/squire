@@ -6,10 +6,10 @@
 //! The linked module's index spaces: the console's `print` is the only
 //! import (function 0); then `rt.wat`'s functions, then `fmt.rs`'s. Types
 //! and data segments likewise: `rt.wat`'s, then `fmt.rs`'s; globals too
-//! (`fmt.rs`'s is its stack pointer). The memory and the table are
-//! `fmt.rs`'s: `rt.wat` defines none. It exports the memory, which the
-//! component model needs. The compiler exports `cabi_realloc`, as it numbers
-//! the functions.
+//! (`fmt.rs`'s is its stack pointer). The memory is `fmt.rs`'s: `rt.wat`
+//! defines none, and exports it, which the component model needs. There is no
+//! table: the compiler adds the program's. It also exports `cabi_realloc`, as
+//! it numbers the functions.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -292,7 +292,6 @@ fn link(wat: &[u8], fmt: &[u8]) -> Result<Linked> {
     let mut types = TypeSection::new();
     let mut imports = ImportSection::new();
     let mut functions = FunctionSection::new();
-    let mut tables = TableSection::new();
     let mut memories = MemorySection::new();
     let mut tags = TagSection::new();
     let mut globals = GlobalSection::new();
@@ -389,7 +388,9 @@ fn link(wat: &[u8], fmt: &[u8]) -> Result<Linked> {
         match payload.map_err(err)? {
             Payload::TypeSection(s) => f.parse_type_section(&mut types, s).map_err(err)?,
             Payload::FunctionSection(s) => f.parse_function_section(&mut functions, s).map_err(err)?,
-            Payload::TableSection(s) => f.parse_table_section(&mut tables, s).map_err(err)?,
+            // It is empty: no function is a value there ([`write_out`] checks it). The table of
+            // a module is the program's.
+            Payload::TableSection(_) => {}
             Payload::MemorySection(s) => f.parse_memory_section(&mut memories, s).map_err(err)?,
             Payload::GlobalSection(s) => f.parse_global_section(&mut globals, s).map_err(err)?,
             Payload::ElementSection(s) => f.parse_element_section(&mut elements, s).map_err(err)?,
@@ -411,7 +412,8 @@ fn link(wat: &[u8], fmt: &[u8]) -> Result<Linked> {
     module.section(&types);
     module.section(&imports);
     module.section(&functions);
-    module.section(&tables);
+    // Empty, for the compiler to add to, as it does to the other sections.
+    module.section(&TableSection::new());
     module.section(&memories);
     module.section(&tags);
     module.section(&globals);

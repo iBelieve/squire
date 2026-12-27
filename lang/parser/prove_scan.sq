@@ -1,0 +1,626 @@
+// What each piece of code does (`Doing`), for the prover: which fields, variables and lists
+// it changes itself, and what it calls.
+use @/builtins/{Builtin, is_place_form}
+use @/calls/HOST
+use @/notes/Callee
+use @/own/collection
+use @/prove_changes/{Doing, is_list}
+use @/prove_given/before_code
+use @/prove_nodes/each_node
+use @/prove_program/{Names, Program}
+use @/rules/KEEPER
+use @/scope/method_parts
+use @/tree/{Arg, Expr, Function, Param, Stmt}
+use @/types/Ty
+use @/walk/Node
+
+/// The methods of a Map and a Set that change it.
+pub let COLLECTION_CHANGES = ["Map.insert", "Map.remove", "Map.clear", "Set.insert", "Set.remove", "Set.clear"]
+
+/// Whether a function of type `ty` gives a function or an Iter.
+pub fn gives_code(ty: Ty) -> Bool { ty is .Fn { ret: .Fn { .. } | .Iter { .. }, .. } }
+
+pub fn makes_iter(ty: Option<Ty>) -> Bool { ty is Some(.Fn { ret: .Iter { .. }, .. }) }
+
+/// Whether it is a function or an Iter, or may be, as nothing says what it is.
+fn is_code(ty: Option<Ty>) -> Bool { ty is None | Some(.Fn { .. } | .Iter { .. }) }
+
+/// Whether a value of the type is not code, but has some in it.
+fn holds_code(expr: Expr) -> Bool {
+    match expr.note.ty {
+        None | Some(.Fn { .. } | .Iter { .. }) => false,
+        Some(ty) => has_code_in(ty),
+    }
+}
+
+fn has_code_in(ty: Ty) -> Bool {
+    match ty {
+        .Fn { .. } | .Iter { .. } => true,
+        .List(item) => has_code_in(item),
+        .Tuple(parts) | .Named { args: parts, .. } => parts.iter().any(has_code_in),
+        _ => false,
+    }
+}
+
+// Names.
+
+fn Program.names_in(self, in_prelude: Bool) -> Names { if in_prelude { self.prelude_names } else { self.own_names } }
+
+/// Whether `name` may be a variable, `in_prelude` or not.
+fn Program.is_local(self, name: Str, in_prelude: Bool) -> Bool { self.names_in(in_prelude).all.contains(name) }
+
+/// Whether `name` may be a variable, or a function that is no built-in.
+pub fn Program.is_own_name(self, name: Str, in_prelude: Bool) -> Bool {
+    self.is_local(name, in_prelude) || self.function(name, in_prelude) is Some(_)
+}
+
+/// Note the names of parameters and variables in all of the code.
+pub fn Program.note_names(self, blocks: List<List<Stmt>>) {
+    for def in self.fns.values() {
+        let names = self.names_in(in_prelude: self.is_prelude(def))
+        names.note(def.body)
+        for param in def.params {
+            names.all.insert(param.name)
+        }
+    }
+    for (i, block) in blocks.iter().enumerate() {
+        // A top-level function's name is no variable.
+        if i > 0 {
+            self.own_names.note(block.iter().filter(fn(stmt) { !(stmt.kind is .Fn(_)) }).to_list())
+        }
+    }
+}
+
+fn Names.bind(self, names: List<Str>) {
+    for name in names {
+        self.bound.insert(name)
+        self.all.insert(name)
+    }
+}
+
+/// Note the names in `stmts`.
+fn Names.note(self, stmts: List<Stmt>) {
+    let made = fn(def: Function) {
+        for param in def.params {
+            self.all.insert(param.name)
+        }
+        if let Some(name) = def.name {
+            self.bind([name.means])
+        }
+    }
+    each_node(stmts, into_functions: true, fn(node) {
+        match node {
+            .Stmt(stmt) => match stmt.kind {
+                .Fn(def) => made(def),
+                .Let { name, .. } => self.bind([name.means]),
+                .Assign { target, .. } => if let Some(name) = target.names() {
+                    self.bind([name])
+                },
+                .Unpack { pattern, .. } | .LetElse { pattern, .. } => self.bind(pattern.meanings()),
+                _ => {}
+            },
+            .Expr(e) => match e.runs() {
+                .Fn(def) => made(def),
+                .For { name, .. } => self.bind([name]),
+                .WhileLet { pattern, .. } => self.bind(pattern.meanings()),
+                .Match { arms, .. } => for arm in arms {
+                    self.bind(arm.pattern.meanings())
+                },
+                _ => {}
+            },
+        }
+    })
+}
+
+// What code does.
+
+/// What `body` does, but for the functions made in it. `in_prelude` says whether it is the
+/// prelude's.
+pub fn Program.scan(self, body: List<Stmt>, in_prelude: Bool) -> Doing {
+    let does = Doing.new()
+    each_node(body, into_functions: false, fn(node) { self.scan_node(node, in_prelude, does) })
+    does
+}
+
+/// The variables that `body` assigns or changes, and the functions made in it.
+pub fn Program.assigned(self, body: List<Stmt>, in_prelude: Bool) -> Set<Str> {
+    let does = Doing.new()
+    each_node(body, into_functions: true, fn(node) { self.scan_node(node, in_prelude, does) })
+    does.assigned.copy()
+}
+
+pub fn Program.scan_expr(self, expr: Expr, in_prelude: Bool, does: Doing) {
+    expr.each(into_functions: false, fn(node) { self.scan_node(node, in_prelude, does) })
+}
+
+/// Whether `condition` is the same whenever it is worked out, for the same parameters.
+pub fn Program.is_steady(self, condition: Expr, in_prelude: Bool) -> Bool {
+    let does = Doing.new()
+    self.scan_expr(condition, in_prelude, does)
+    !self.of_code(does).looks
+}
+
+fn Program.scan_node(self, node: Node, in_prelude: Bool, does: Doing) {
+    match node {
+        .Stmt(stmt) => if let .Assign { target, op, .. } = stmt.kind {
+            self.scan_target(target, has_op: op is Some(_), does)
+        },
+        .Expr(e) => {
+            let mine = does.own_changes
+            let ran = e.runs()
+            let reads = match ran { .Var(name) | .Argument(name) => self.may_change(name.means), _ => false }
+            mine.reads = mine.reads || reads
+            mine.looks = mine.looks || reads || (match ran { .Field { base, name } => self.is_changed(base, name), _ => false })
+            if let .Record { maker: .Record(name), .. } = ran {
+                self.keeps(name.means, does)
+            }
+            if let Some(ty) = e.note.ty {
+                mine.ends = mine.ends || self.is_affine(ty)
+                if let .Named { name, .. } = ty {
+                    self.uses(name, does)
+                }
+            }
+            self.scan_call(e, in_prelude, does)
+        }
+    }
+}
+
+/// The code has a value of the type `name`.
+fn Program.uses(self, name: Str, does: Doing) {
+    if self.is_class(name) && self.has_rules(name) {
+        does.own_changes.uses.insert(name)
+    }
+    let drops = "{name}.drop"
+    if self.fns.contains_key(drops) {
+        does.drops.insert(drops)
+    }
+}
+
+/// The code sets `target`: with an operator, to what that gives for what it was.
+fn Program.scan_target(self, target: Expr, has_op: Bool, does: Doing) {
+    match target.runs() {
+        .Var(name) | .Argument(name) => self.sets_var(name.means, does),
+        .Field { base, name } => {
+            self.sets_field(base, name, does)
+            if let Some(.Named { name: of, .. }) = base.note.ty {
+                self.keeps(of, does)
+            }
+        }
+        .Index { base, .. } => {
+            let ty = base.note.ty
+            let is_known_list = match ty { Some(of) => is_list(of), None => false }
+            self.sets(base, is_sized: !is_known_list, does)
+            if !is_known_list && (match ty { Some(of) => collection(of) is Some(_), None => true }) {
+                does.calls.insert("Map.insert")
+                if has_op {
+                    does.calls.insert("Map.at")
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether the field `field` of `base` is one of an object, and can change.
+fn Program.is_changed(self, base: Expr, field: Str) -> Bool {
+    match base.note.ty {
+        Some(.Named { name, .. }) => match self.info(name) { Some(info) => info.is_class && info.vars.contains(field), None => true },
+        Some(.Tuple(_)) => false,
+        _ => true,
+    }
+}
+
+/// The rules of the type `name`, if it has any, are checked.
+pub fn Program.keeps(self, name: Str, does: Doing) {
+    if self.has_rules(name) {
+        does.keepers.insert("{name}.{KEEPER}")
+    }
+}
+
+fn Program.sets_var(self, name: Str, does: Doing) {
+    does.assigned.insert(name)
+    if (match self.known.globals.get(name) { Some(global) => global.kind == .Var, None => false }) {
+        does.own_changes.globals.insert(name)
+    }
+}
+
+fn Program.sets_field(self, base: Expr, field: Str, does: Doing) {
+    match base.note.ty {
+        Some(.Named { name, .. }) => does.own_changes.fields.insert((name, field)),
+        _ => { does.own_changes.all = true }
+    }
+}
+
+/// Whether the list of the variable that `expr` names, if it does, is always one that the
+/// function it is in made.
+pub fn Program.is_fresh(self, expr: Expr) -> Bool { self.fresh.contains(self.places.of(expr)) }
+
+/// The list at `place` changes there, also in length if `is_sized`. One that a call gives is
+/// in no place.
+fn Program.sets(self, place: Expr, is_sized: Bool, does: Doing) {
+    let lists = if self.is_fresh(place) { does.lists } else { does.own_changes.lists }
+    // One of no known type may be any.
+    lists.note(place.note.ty.unwrap_or(.Param(0)), is_sized)
+    var at = place
+    while true {
+        match at.runs() {
+            .Var(name) | .Argument(name) => return self.sets_var(name.means, does),
+            .Field { base, name } => {
+                let is_part = match base.note.ty { Some(.Named { name: of, .. }) => !self.is_class(of), Some(.Tuple(_)) => true, _ => false }
+                if !is_part {
+                    return self.sets_field(base, name, does)
+                }
+                at = base
+            }
+            .Index { base, .. } => { at = base }
+            _ => return nil,
+        }
+    }
+}
+
+// Calls.
+
+/// The code calls something by the name `name`, with `first` for its first argument: a
+/// variable's, a function's, or a built-in's.
+fn Program.scan_name(self, name: Str, args: List<Arg>, in_prelude: Bool, does: Doing) {
+    let is_local = self.is_local(name, in_prelude)
+    if is_local {
+        self.calls_local(name, in_prelude, does)
+    }
+    // Where it is a variable's, it may be no other, in code that has no such variable.
+    if self.function(name, in_prelude) is Some(_) {
+        does.calls.insert(name)
+    } else if is_place_form(name, args.len()) {
+        self.sets(args[0].value, is_sized: true, does)
+    } else if let Some(known) = self.built_ins.get(name) {
+        self.scan_built_in(known, args.iter().map(fn(arg) { arg.value }).first(), does)
+    } else if !is_local {
+        does.values = true
+    }
+}
+
+/// The code calls, or runs, what the variable `name` is.
+fn Program.calls_local(self, name: Str, in_prelude: Bool, does: Doing) {
+    if self.names_in(in_prelude).bound.contains(name) {
+        does.values = true
+    } else {
+        does.passed = true
+    }
+}
+
+fn Program.scan_call(self, e: Expr, in_prelude: Bool, does: Doing) {
+    match e.runs() {
+        .Binary { op: .Equal | .NotEqual, left, .. } => for name in self.equals(left.note.ty) {
+            does.calls.insert(name)
+        },
+        .For { items, .. } => self.goes_through(items, in_prelude, does),
+        // Whether it waits is in the type of the function it is in. If that depends on what it
+        // calls, that is a value.
+        .Await(_) => { does.passed = true }
+        .Available(asked) => {
+            does.values = true
+            does.calls.insert("{asked.name.means}.__available")
+        }
+        .Call { callee, args } => {
+            if callee.names() == Some(HOST) {
+                does.own_changes.outside = true
+                return nil
+            }
+            let all = e.all_args(args)
+            for arg in all {
+                self.passes(arg, in_prelude, does)
+            }
+            if let Some(.Static(name)) = e.note.callee {
+                does.calls.insert(name)
+                self.sets_lent(name, all, does)
+                return nil
+            }
+            match callee.runs() {
+                .Case(_) => {}
+                .Var(name) | .Argument(name) => self.scan_name(name.means, args, in_prelude, does),
+                _ => { does.values = true }
+            }
+        }
+        .Method { base, name, args } => {
+            let all = e.all_args(args)
+            self.passes(base, in_prelude, does)
+            for arg in all {
+                self.passes(arg, in_prelude, does)
+            }
+            self.scan_method(e.note.callee.unwrap_or(.Builtin), base, name, all, does)
+        }
+        _ => {}
+    }
+}
+
+fn Program.scan_method(self, callee: Callee, base: Expr, name: Str, args: List<Expr>, does: Doing) {
+    match callee {
+        .Builtin => match self.built_ins.get(name) {
+            Some(known) => self.scan_built_in(known, Some(base), does),
+            None => { does.values = true }
+        },
+        .Method(f) | .Static(f) => {
+            does.calls.insert(f)
+            if COLLECTION_CHANGES.contains(f) {
+                self.sets(base, is_sized: true, does)
+            }
+            self.sets_lent(f, args, does)
+        }
+        .Trait(f) => {
+            let method = match method_parts(f) { Some((_, last)) => last, None => f }
+            for one in self.methods_named(method) {
+                does.calls.insert(one)
+            }
+        }
+        .Cases(_) | .CaseIndex => {}
+    }
+}
+
+fn Program.scan_built_in(self, known: Builtin, first: Option<Expr>, does: Doing) {
+    match known.does() {
+        .Nothing | .Prints => {}
+        .Runs | .Stops => { does.values = true }
+        .Waits => { does.own_changes.all = true }
+        .Changes => if let Some(place) = first {
+            self.sets(place, is_sized: !(known.name is "set_be" | "set_le" | "set_bytes"), does)
+        },
+    }
+}
+
+/// Whether the function `name`, which is `def`, changes Bytes that it is lent as `param`: a
+/// layout's `write_to` does.
+pub fn changes_param(name: Str, def: Function, param: Param) -> Bool { def.of_layout && param.name == "raw" && name.ends_with(".write_to") }
+
+/// Those of `args` that the function `name` changes.
+pub fn Program.lent_to_change(self, name: Str, args: List<Expr>) -> List<Expr> {
+    var changed: List<Expr> = []
+    if let Some(def) = self.fns.get(name) {
+        for (param, arg) in def.params.iter().skip(max(def.params.len() - args.len(), 0)).zip(args) {
+            if changes_param(name, def, param) {
+                changed.push(arg)
+            }
+        }
+    }
+    changed
+}
+
+fn Program.sets_lent(self, name: Str, args: List<Expr>, does: Doing) {
+    for arg in self.lent_to_change(name, args) {
+        self.sets(arg, is_sized: false, does)
+    }
+}
+
+/// Call `see` with each place whose list the code of `node` changes.
+pub fn Program.changed_places(self, node: Node, see: sync fn(Expr)) {
+    let each = fn(places: List<Expr>) {
+        for place in places {
+            see(place)
+        }
+    }
+    let .Expr(expr) = node else {
+        if let .Stmt(Stmt { kind: .Assign { target, .. }, .. }) = node and let .Index { base, .. } = target.runs() {
+            see(base)
+        }
+        return nil
+    }
+    match (expr.runs(), expr.note.callee) {
+        (.Call { args, .. }, Some(.Static(name))) => each(self.lent_to_change(name, expr.all_args(args))),
+        (.Call { callee, args }, _) => if let Some(name) = callee.names() {
+            each(self.lent_to_change(name, expr.all_args(args)))
+            if (is_place_form(name, args.len()) || self.is_change(name)) && args.len() > 0 {
+                see(args[0].value)
+            }
+        },
+        (.Method { base, args, .. }, Some(.Method(name) | .Static(name))) => {
+            each(self.lent_to_change(name, expr.all_args(args)))
+            if COLLECTION_CHANGES.contains(name) {
+                see(base)
+            }
+        }
+        (.Method { base, name, .. }, None | Some(.Builtin)) => if self.is_change(name) {
+            see(base)
+        },
+        _ => {}
+    }
+}
+
+/// Whether `name` is a built-in that changes a list.
+fn Program.is_change(self, name: Str) -> Bool { match self.built_ins.get(name) { Some(known) => known.does() is .Changes, None => false } }
+
+/// What asking `items` for its next one does, in a loop.
+pub fn Program.goes_through(self, items: Expr, in_prelude: Bool, does: Doing) {
+    match items.note.ty {
+        // It runs the code that makes the items.
+        Some(.Iter { .. }) => self.passes(items, in_prelude, does),
+        Some(.Str | .Range) => {}
+        Some(ty) if is_list(ty) => {}
+        // A Stream, where this waits, so any other code can run.
+        _ => { does.own_changes.all = true }
+    }
+}
+
+/// Whether some of `args` is a function, or something that one made.
+pub fn passes_code(args: List<Expr>) -> Bool { args.iter().any(fn(arg) { is_code(arg.note.ty) }) }
+
+/// What a call can change that passes `args`: what the functions and Iters among them do.
+pub fn Program.of_passed(self, args: List<Expr>, in_prelude: Bool) -> Doing {
+    let does = Doing.new()
+    for arg in args {
+        if is_code(arg.note.ty) {
+            // What made it gave it what it was passed.
+            self.scan_expr(arg, in_prelude, does)
+            self.passes(arg, in_prelude, does)
+        }
+    }
+    does
+}
+
+/// If `arg` is a function or an Iter, what it does counts here, where it is passed to a
+/// function or gone through.
+pub fn Program.passes(self, arg: Expr, in_prelude: Bool, does: Doing) {
+    let ty = arg.note.ty
+    if !is_code(ty) {
+        return nil
+    }
+    match arg.runs() {
+        .Await(inner) => self.passes(inner, in_prelude, does),
+        .Fn(def) => {
+            let body = self.scan(def.body, in_prelude)
+            does.add(body)
+            for name in body.assigned.iter() {
+                does.assigned.insert(name)
+            }
+            let of = if def.note.ty is Some(_) { def.note.ty } else { ty }
+            if (match of { Some(known) => gives_code(known), None => true }) {
+                self.gives(def, in_prelude, does)
+            }
+            let mine = does.own_changes
+            mine.all = mine.all || !(of is Some(.Fn { eff: .Params(_), .. }))
+            mine.ends = mine.ends || (match of { Some(known) => self.takes_resource(known), None => true })
+        }
+        .Var(name) | .Argument(name) => {
+            let is_local = self.is_local(name.means, in_prelude)
+            if is_local {
+                self.calls_local(name.means, in_prelude, does)
+            }
+            if self.function(name.means, in_prelude) is Some(_) {
+                does.calls.insert(name.means)
+            } else if !is_local {
+                does.values = true
+            }
+        }
+        // The call counts by itself, with what is passed to it. But it may give code that a
+        // value passed to it holds.
+        .Call { args, .. } => { does.values = does.values || arg.all_args(args).iter().any(holds_code) }
+        .Method { base, args, .. } => { does.values = does.values || holds_code(base) || arg.all_args(args).iter().any(holds_code) }
+        _ => { does.values = true }
+    }
+}
+
+/// What the function or Iter that `def` gives does counts too: it runs where that is passed
+/// on, or gone through.
+pub fn Program.gives(self, def: Function, in_prelude: Bool, does: Doing) {
+    each_node(def.body, into_functions: false, fn(node) {
+        if let .Expr(e) = node and (e.note.ty is Some(.Fn { .. } | .Iter { .. })) {
+            self.passes(e, in_prelude, does)
+        }
+    })
+}
+
+/// Add what the functions made in `stmts` do, and those it uses as values: any call of a
+/// value may be of one of them. `in_prelude` says whether this is the prelude's code.
+pub fn Program.values_in(self, stmts: List<Stmt>, in_prelude: Bool, values: Doing) {
+    var callees: Set<Int> = Set()
+    each_node(stmts, into_functions: true, fn(node) {
+        match node {
+            .Expr(e) => match e.runs() {
+                .Fn(def) => self.may_run(def, in_prelude, values),
+                .Call { callee, .. } => callees.insert(self.places.of(callee)),
+                .Var(name) | .Argument(name) => {
+                    if !callees.contains(self.places.of(e)) && self.function(name.means, in_prelude) is Some(_) {
+                        values.calls.insert(name.means)
+                    }
+                }
+                _ => {}
+            },
+            // The program's own functions are statements too.
+            .Stmt(Stmt { kind: .Fn(def), .. }) => if !self.is_global(def) {
+                self.may_run(def, in_prelude, values)
+            },
+            _ => {}
+        }
+    })
+}
+
+/// A call of a value may run `def`.
+fn Program.may_run(self, def: Function, in_prelude: Bool, values: Doing) {
+    let does = self.scan(def.body, in_prelude)
+    if let Some(ty) = def.note.ty {
+        let mine = values.own_changes
+        mine.all = mine.all || (ty is .Fn { eff: .Suspends, .. })
+        mine.ends = mine.ends || self.takes_resource(ty)
+    }
+    // How it calls a value is no matter: that is one of these.
+    does.values = false
+    does.passed = false
+    values.add(does)
+}
+
+fn Program.is_global(self, def: Function) -> Bool {
+    let Some(name) = def.name else { return false }
+    match self.fns.get(name.means) { Some(known) => known.note === def.note, None => false }
+}
+
+/// Whether a resource may end in the code of `def` or what that makes, not counting what it
+/// calls: `ty` is its type. If `any`, a value of a type parameter may be one.
+pub fn Program.ends_in(self, def: Function, ty: Option<Ty>, any: Bool) -> Bool {
+    let ended = fn(one: Ty) { if any { self.is_ended(one) } else { self.is_affine(one) } }
+    var ends = match ty { Some(.Fn { params, .. }) => params.iter().any(ended), _ => false }
+    // What it makes only to give it to its caller does not end here.
+    var given: Set<Int> = Set()
+    let note = fn(value: Expr) {
+        for place in self.given_by(value) {
+            given.insert(place)
+        }
+    }
+    if let Some(Stmt { kind: .Expr(last), .. }) = def.body.last() {
+        note(last)
+    }
+    each_node(def.body, into_functions: true, fn(node) {
+        match node {
+            .Stmt(Stmt { kind: .Return(Some(value)), .. }) => note(value),
+            .Expr(e) => if let Some(known) = e.note.ty and !ends && !given.contains(self.places.of(e)) {
+                ends = ended(known)
+            },
+            _ => {}
+        }
+    })
+    ends
+}
+
+/// The parts of `expr`, which a function gives, that are made for that: `R {}` in `Ok(R {})`.
+fn Program.given_by(self, expr: Expr) -> List<Int> {
+    let last = fn(body: List<Stmt>) { match body.last() { Some(Stmt { kind: .Expr(value), .. }) => self.given_by(value), _ => [] } }
+    let parts = match expr.runs() {
+        .Block(body) => last(body),
+        .If { then, otherwise, .. } => last(then) + (match otherwise { Some(other) => self.given_by(other), None => [] }),
+        .IfAll { all, otherwise } => self.given_by(all) + self.given_by(otherwise),
+        // Nothing after it can fail.
+        .Call { callee, args } if callee.runs() is .Case(_) => if args.len() == 1 { self.given_by(args[0].value) + [self.places.of(callee)] } else { [] },
+        .Record { .. } | .Case(_) => [],
+        _ => return [],
+    }
+    parts + [self.places.of(expr)]
+}
+
+/// Whether code has anything to prove: a contract, a call of a function that has one, or
+/// something made that has rules.
+pub fn Program.is_worth(self, body: List<Stmt>) -> Bool {
+    var is_worth = false
+    let asks = fn(name: Str) { match self.fns.get(name) { Some(def) => before_code(def).len() > 0, None => false } }
+    let rules_of = fn(e: Expr) { match e.note.ty { Some(.Named { name, .. }) if self.has_rules(name) => Some(name), _ => None } }
+    each_node(body, into_functions: true, fn(node) {
+        if is_worth {
+            return nil
+        }
+        is_worth = match node {
+            .Stmt(stmt) => match stmt.kind {
+                .Contract(_) => true,
+                .Assign { target, .. } => match target.runs() { .Field { base, .. } => rules_of(base) is Some(_), _ => false },
+                _ => false,
+            },
+            .Expr(e) => match (e.runs(), e.note.callee) {
+                (.Record { maker: .Record(name), .. }, _) => self.has_rules(name.means),
+                (.Call { .. }, Some(.Static(name))) => asks(name),
+                (.Call { callee, .. }, _) => match callee.names() { Some(name) => asks(name), None => false },
+                (.Method { base, .. }, called) => {
+                    // It may change an object it is in a method of.
+                    let is_ruled = match rules_of(base) { Some(name) => self.is_class(name), None => false }
+                    is_ruled || (match called { Some(.Method(name) | .Static(name)) => asks(name), _ => false })
+                }
+                _ => false,
+            },
+        }
+    })
+    is_worth
+}

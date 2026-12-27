@@ -13,6 +13,7 @@ use @/stays/{Found, Kept, NEVER_RUNS, OTHER}
 use @/structs/{EXTEND, EXTEND_U, WRAP}
 use @/whole/Whole
 use @/ops/UNREACHABLE
+use @/whole/Takes
 
 /// The locals with the parts of a block's result: the first of them.
 record Joined { first: Int, kept: Kept }
@@ -33,18 +34,21 @@ class Unboxer {
     var out: List<Op>,
 }
 
-/// Rewrite the function's code to do without the structs that it can, and to give its result
-/// as `gives` says.
-pub fn Gen.unbox(self, gives: Option<Whole>) {
+/// Rewrite the function's code to do without the structs that it can, to take its arguments as
+/// `takes` says, and to give its result as `gives` says.
+pub fn Gen.unbox(self, gives: Option<Whole>, takes: Option<Takes>) {
     let m = self.c.m
-    if gives is None && !m.has_parts(self.code) {
+    let passes = gives is Some(_) || takes is Some(_)
+    if !passes && !m.has_parts(self.code) {
         return
     }
-    let found = m.find(self.code, self.locals, params: self.params, gives_parts: gives is Some(_))
-    if gives is None && found.kept.iter().all(fn(kept) { kept is None }) && !self.code.iter().any(fn(op) { m.gives_parts(op) }) {
+    let apart = match takes { Some(known) => known.apart, None => [] }
+    let found = m.find(self.code, self.locals, params: self.params, apart, gives_parts: gives is Some(_))
+    if !passes && found.kept.iter().all(fn(kept) { kept is None }) && !self.code.iter().any(fn(op) { m.passes_parts(op) }) {
         return
     }
     let unboxer = Unboxer { c: self.c, found, gives, locals: list(self.locals), parts_of: Map(), around: [], scratch: [], out: [] }
+    let given = unboxer.given(apart)
     for (i, op) in self.code.iter().enumerate() {
         if found.at[i] != NEVER_RUNS {
             unboxer.op(i, op)
@@ -55,6 +59,58 @@ pub fn Gen.unbox(self, gives: Option<Whole>) {
     }
     self.code = take(unboxer.out)
     self.locals = take(unboxer.locals)
+    if takes is Some(_) {
+        self.name_parts(apart, given, found)
+        self.put_first(given)
+    }
+}
+
+/// Name the locals `given` for the parts of parameters after those: the `x` of a `p` is `p.x`.
+fn Gen.name_parts(self, apart: List<Option<Int>>, given: List<Int>, found: Found) {
+    let m = self.c.m
+    var at = 0
+    for (param, ty) in apart.iter().enumerate() {
+        let Some(known) = ty else {
+            at += 1
+            continue
+        }
+        let whole = m.wholes[known]
+        let name = self.local_names.get(param)
+        for part in 0..whole.parts.len() {
+            if let Some(of) = name {
+                self.local_names[given[at + part]] = "{of}.{m.part_name(whole, part)}"
+            }
+        }
+        at += whole.parts.len()
+        if found.kept[param] is Some(_) {
+            let _ = self.local_names.remove(param)
+        }
+    }
+}
+
+/// The locals `first` become the function's parameters, in this order.
+fn Gen.put_first(self, first: List<Int>) {
+    let order = first + (0..self.locals.len()).iter().filter(fn(local) { !first.contains(local) }).to_list()
+    var numbers = [0].repeat(order.len())
+    for (number, local) in order.iter().enumerate() {
+        numbers[local] = number
+    }
+    self.renumber(fn(local) { numbers[local] })
+    self.locals = order.iter().map(fn(local) { self.locals[local] }).to_list()
+    self.local_names = Map.from(self.local_names.iter().map(fn(one) { (numbers[one.0], one.1) }))
+    self.params = first.len()
+}
+
+/// Give each local that the code uses the number that `number` gives.
+fn Gen.renumber(self, number: sync fn(Int) -> Int) {
+    for i in 0..self.code.len() {
+        match self.code[i] {
+            .LocalGet(local) => { self.code[i] = .LocalGet(number(local)) }
+            .LocalSet(local) => { self.code[i] = .LocalSet(number(local)) }
+            .LocalTee(local) => { self.code[i] = .LocalTee(number(local)) }
+            _ => {}
+        }
+    }
 }
 
 /// Leave out the locals that no code uses any more, for a function that saves all it has.
@@ -64,7 +120,7 @@ pub fn Gen.drop_unused_locals(self) {
     for param in 0..self.params {
         numbers[param] = param
     }
-    let number = fn(local: Int) {
+    self.renumber(fn(local) {
         match numbers.get(local) {
             Some(known) => known,
             None => {
@@ -73,31 +129,33 @@ pub fn Gen.drop_unused_locals(self) {
                 kept.len() - 1
             }
         }
-    }
-    for (i, op) in self.code.iter().enumerate().to_list() {
-        match op {
-            .LocalGet(local) => { self.code[i] = .LocalGet(number(local)) }
-            .LocalSet(local) => { self.code[i] = .LocalSet(number(local)) }
-            .LocalTee(local) => { self.code[i] = .LocalTee(number(local)) }
-            _ => {}
-        }
-    }
+    })
     self.locals = list(kept)
     self.local_names = Map.from(self.local_names.iter().filter(fn(one) { numbers.contains_key(one.0) }).map(fn(one) { (numbers[one.0], one.1) }))
 }
 
-/// A call of the function `func`, which leaves its result as one value.
-pub fn Compiler.whole_call(self, func: Int) -> List<Op> {
-    match self.m.in_parts.get(func) {
-        Some(ty) => [.Call(func), .Call(self.whole_func(self.m.wholes[ty]))],
-        None => [.Call(func)],
+/// A call of the function `func` with the arguments that `args` push, one each, which leaves its
+/// result as one value.
+pub fn Compiler.whole_call(self, func: Int, args: List<Op>) -> List<Op> {
+    var code: List<Op> = []
+    let apart = match self.m.takes.get(func) { Some(takes) => takes.apart, None => [] }
+    for (i, arg) in args.iter().enumerate() {
+        code.push(arg)
+        if let Some(ty) = apart.get(i).unwrap_or(None) {
+            code.push(self.open_op(self.m.wholes[ty]))
+        }
     }
+    code.push(.Call(func))
+    if let Some(ty) = self.m.in_parts.get(func) {
+        code.push(.Call(self.whole_func(self.m.wholes[ty])))
+    }
+    code
 }
 
 /// Make a struct of all its parts, which are on the stack.
 fn Compiler.whole_op(self, whole: Whole) -> Op { if whole.cases.len() == 0 { .New(whole.base) } else { .Call(self.whole_func(whole)) } }
 
-/// The function that makes a struct of its parts. Code that is not a Gen's calls it for a tuple
+/// The function that makes a struct of its parts. Code that is not a Gen's calls it for a record
 /// too, as only a Gen puts a struct's fields in the order that it has them.
 fn Compiler.whole_func(self, whole: Whole) -> Int {
     self.small_helper("whole.{whole.base}", whole.parts, Some(.Ref(whole.base)), fn(gen) {
@@ -122,15 +180,17 @@ fn Compiler.whole_func(self, whole: Whole) -> Int {
     })
 }
 
-/// Push all the parts of an enum's struct, which is on the stack: zeros for those that its
-/// case does not hold, or if it is null.
+/// Push all the parts of a struct, which is on the stack: zeros for those that an enum's case
+/// does not hold, or if it is null.
 fn Compiler.open_op(self, whole: Whole) -> Op {
     let ty = self.m.func_type(params: [.Ref(whole.base)], results: whole.parts)
     let made = self.helper_typed("parts.{whole.base}", .Nil, func: ty, [.Ref(whole.base)], fn(gen) {
         let locals = whole.parts.iter().map(fn(val) { gen.local(val) }).to_list()
         gen.emit_all([.LocalGet(0), REF_IS_NULL, I32_EQZ])
         gen.when(fn() {
-            gen.emit_all([.LocalGet(0), .Get { ty: whole.base, field: 0 }, .LocalSet(locals[0])])
+            for (field, part) in whole.at.iter().enumerate() {
+                gen.emit_all([.LocalGet(0), .Get { ty: whole.base, field }, .LocalSet(locals[part])])
+            }
             for (tag, case) in whole.cases.iter().enumerate() {
                 if case.at.len() > 1 {
                     gen.emit_all([.LocalGet(locals[0]), .I32(tag), I32_EQ])
@@ -195,7 +255,7 @@ fn Unboxer.temp(self, val: Val, n: Int) -> Int {
 }
 
 /// Whether the instruction only pushes a value.
-fn Op.only_pushes(self) -> Bool { match self { .LocalGet(_) | .I32(_) | .I64(_) | .F64(_) | .ZeroVector | .GlobalGet(_) | .RefFunc(_) | .Null(_) => true, _ => false } }
+fn Op.only_pushes(self) -> Bool { match self { .LocalGet(_) | .I32(_) | .I64(_) | .F64(_) | .ZeroVector | .GlobalGet(_) | .RefFunc(_) | .Tabled(_) | .Null(_) => true, _ => false } }
 
 /// Take `count` values off the stack. What the code so far ends with only to make them is not
 /// made.
@@ -288,6 +348,78 @@ fn Unboxer.open(self, whole: Whole, wanted: List<Int>) {
     }
 }
 
+// Functions that take parts.
+
+/// The locals with what the function is given, in order: those for the parts of each that it is
+/// given so.
+fn Unboxer.given(self, apart: List<Option<Int>>) -> List<Int> {
+    var given: List<Int> = []
+    for (param, ty) in apart.iter().enumerate() {
+        let Some(known) = ty else {
+            given.push(param)
+            continue
+        }
+        let whole = self.c.m.wholes[known]
+        let all = Kept { whole, parts: whole.all() }
+        let first = self.new_locals(all)
+        given = given + (first..first + all.parts.len()).iter().to_list()
+        if self.kept(param) is Some(_) {
+            self.parts_of[param] = first
+        } else {
+            self.get_all(first, all)
+            self.out.push(self.c.whole_op(whole))
+            self.out.push(.LocalSet(param))
+        }
+    }
+    given
+}
+
+/// The arguments of a call are on the stack: take those apart that the function takes so, and that
+/// are not yet. `places` has the place of each.
+fn Unboxer.open_args(self, takes: Takes, places: List<Int>) {
+    let is_whole = fn(k: Int) { takes.apart[k] is Some(_) && self.kept(places[k]) is None }
+    let Some(first) = (0..places.len()).iter().find(is_whole) else { return }
+    var after: List<(Int, Int)> = []
+    var vals: List<Val> = []
+    for k in first + 1..places.len() {
+        let of_one = match self.kept(places[k]) { Some(kept) => kept.whole.parts, None => [takes.vals[k]] }
+        after.push((k, of_one.len()))
+        vals.push_all(of_one)
+    }
+    var later = self.put_aside(vals)
+    let open = fn(k: Int) {
+        if let Some(ty) = takes.apart[k] {
+            let whole = self.c.m.wholes[ty]
+            self.open(whole, whole.all())
+        }
+    }
+    open(first)
+    for (k, count) in after {
+        for _ in 0..count {
+            self.out.push(later.pop())
+        }
+        if is_whole(k) {
+            open(k)
+        }
+    }
+}
+
+/// Numbers of shared locals from here on are for arguments.
+let ARGUMENTS = 1000
+
+/// Take values of these types off the stack. Gives what pushes each again, the first last.
+fn Unboxer.put_aside(self, vals: List<Val>) -> List<Op> {
+    let from = self.out.len() - vals.len()
+    if from >= 0 && self.out[from..self.out.len()].iter().all(fn(op) { op.only_pushes() }) {
+        return vals.iter().map(fn(_) { self.out.pop() }).to_list()
+    }
+    vals.iter().enumerate().to_list().rev().map(fn(one) {
+        let local = self.temp(one.1, ARGUMENTS + one.0)
+        self.out.push(.LocalSet(local))
+        Op.LocalGet(local)
+    }).to_list()
+}
+
 // Instructions.
 
 fn Unboxer.op(self, i: Int, op: Op) {
@@ -351,6 +483,9 @@ fn Unboxer.make(self, i: Int, ty: Int, kept: Kept) {
 }
 
 fn Unboxer.call(self, i: Int, op: Op, func: Int) {
+    if let Some(takes) = self.c.m.takes.get(func) {
+        self.open_args(takes, places: self.found.fields[i])
+    }
     self.out.push(op)
     let Some(ty) = self.c.m.in_parts.get(func) else { return }
     let whole = self.c.m.wholes[ty]

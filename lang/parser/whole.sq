@@ -2,6 +2,7 @@
 // locals or gives them as several results (unboxing.sq), and how many values each
 // instruction takes from the stack and leaves there.
 use @/ops/{Op, Val}
+use @/builder/Builder
 
 /// The most parts that a struct's values may have for code to do without the struct: each is
 /// a bit of an Int.
@@ -63,13 +64,33 @@ pub fn Whole.is_small(self) -> Bool { self.parts.len() <= MOST_RESULTS && self.c
 /// All of its parts.
 pub fn Whole.all(self) -> List<Int> { (0..self.parts.len()).iter().to_list() }
 
+/// How a function takes its arguments, if it takes some as their parts.
+pub record Takes {
+    /// The types of them all, as its code has them.
+    vals: List<Val>,
+    /// The struct of each that it takes as its parts.
+    apart: List<Option<Int>>,
+}
+
+/// The types of the WebAssembly function's parameters.
+pub fn Takes.params(self, m: Builder) -> List<Val> {
+    var all: List<Val> = []
+    for (i, val) in self.vals.iter().enumerate() {
+        match self.apart.get(i).unwrap_or(None) {
+            Some(ty) => all.push_all(m.wholes[ty].parts),
+            None => all.push(val),
+        }
+    }
+    all
+}
+
 /// How many values an instruction takes and leaves, if that is always the same, and it is not
 /// one that says where code goes on.
 pub fn Op.effect(self) -> (Int, Int) {
     match self {
         .Plain(code) => (plain_takes(code), if code == 0x1a { 0 } else { 1 }),
         .Vector(code) => (if [15, 77, 83, 99, 100].contains(code) { 1 } else { 2 }, 1),
-        .I32(_) | .I64(_) | .F64(_) | .ZeroVector | .RefFunc(_) | .LocalGet(_) | .GlobalGet(_) | .Null(_) => (0, 1),
+        .I32(_) | .I64(_) | .F64(_) | .ZeroVector | .RefFunc(_) | .Tabled(_) | .LocalGet(_) | .GlobalGet(_) | .Null(_) => (0, 1),
         .LocalSet(_) | .GlobalSet(_) => (1, 0),
         .ByteOf(_) | .LocalTee(_) | .Cast(_) | .Get { .. } | .GetSmall { .. } | .ArrayLen => (1, 1),
         .Select(_) => (3, 1),

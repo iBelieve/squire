@@ -36,6 +36,10 @@ enum What {
     Within(Int),
     /// Something from outside: a global, or what a closure is given.
     Outside,
+    /// Something from outside that holds no function and no Iter, so no code runs as it is
+    /// read: what a closure is given for a parameter of such a type. Changing it is still
+    /// changing what is outside.
+    OutsideData,
     /// What the expression (or statement) of this number makes, and which of the things
     /// it makes.
     Made { node: Int, which: Int },
@@ -218,7 +222,7 @@ fn Walk.thing(self, what: What) -> Int {
         .Param(i) => {
             self.things[n].holds = only(self.thing(.Within(i)))
         }
-        .Within(_) | .Outside => {
+        .Within(_) | .Outside | .OutsideData => {
             self.things[n].holds = only(n)
         }
         _ => {}
@@ -351,7 +355,7 @@ fn Walk.note(self, found: Reasons, thing: Int, why: Why) {
 /// The code changes `things`.
 fn Walk.change(self, things: Things, why: Why) {
     for thing in things.numbers() {
-        if self.things[thing].what == .Outside {
+        if self.things[thing].what is .Outside | .OutsideData {
             self.does(why)
         } else {
             self.note(self.here().changes, thing, why)
@@ -399,7 +403,8 @@ fn Walk.run(self, node: Int, functions: Things, args: Things, why: Why) -> Thing
                     }
                     result = result.and(self.all_in(only(function)))
                 }
-                .Var(_) => {}
+                // Its type holds no function.
+                .Var(_) | .OutsideData => {}
             }
         }
         next = more.without(seen)
@@ -499,6 +504,7 @@ fn Walk.at_call(self, node: Int, seen: Seen, args: List<Things>) -> Things {
             self.all_in(self.held(whole).and(whole.without(arg)))
         }
         .Outside => self.outside(),
+        .OutsideData => only(self.thing(.OutsideData)),
         .Function(name) => self.function_value(name),
         .Closure(does) => only(self.thing(.Other(does))),
         .New => self.made(node, which: VALUE, NOTHING),
@@ -541,6 +547,7 @@ fn Walk.seen(self, things: Things) -> Set<Seen> {
             .Param(i) => seen.insert(.Param(i)),
             .Within(i) => seen.insert(.Within(i)),
             .Outside => seen.insert(.Outside),
+            .OutsideData => seen.insert(.OutsideData),
             .Function(name) => seen.insert(.Function(name)),
             .Other(does) => seen.insert(.Closure(does)),
             .Made { .. } => seen.insert(.New),
@@ -724,6 +731,20 @@ fn Walk.returns(self, value: Things) {
     }
 }
 
+/// What a closure may be given for a parameter of type `ty`, from anywhere.
+fn Walk.given_to_closure(self, ty: Ty) -> Things {
+    let holds = self.pass.holds(ty)
+    if holds.has_functions {
+        self.fitting(self.outside(), ty)
+    } else if holds.has_state {
+        // What holds no code cannot run any as it is read.
+        only(self.thing(.OutsideData))
+    } else {
+        // Nor can a plain value change where anyone sees it.
+        NOTHING
+    }
+}
+
 /// The closure `def`, whose number is `of`: what it may be given can come from anywhere.
 fn Walk.closure(self, def: Function, of: Int) -> Things {
     let closure = only(self.thing(.Closure(of)))
@@ -731,8 +752,11 @@ fn Walk.closure(self, def: Function, of: Int) -> Things {
     self.inside.push(of)
     self.scopes.push(Map())
     for (i, param) in def.params.iter().enumerate() {
-        let given = self.outside()
-        self.define(param.name, match def.note.ty { Some(.Fn { params, .. }) => self.fitting(given, params[i]), _ => given })
+        let given = match def.note.ty {
+            Some(.Fn { params, .. }) => self.given_to_closure(params[i]),
+            _ => self.outside(),
+        }
+        self.define(param.name, given)
     }
     self.returns(self.block(def.body))
     let result = self.here().result
@@ -1153,7 +1177,7 @@ fn Walk.place_form(self, expr: Expr, args: List<Arg>) -> Things {
 /// The call `expr` of the built-in `name`, with `args`, of which `first` is the first.
 fn Walk.call_builtin(self, expr: Expr, name: Str, first: Option<Expr>, args: List<Things>, node: Int) -> Things {
     let on = args.first().unwrap_or(NOTHING)
-    let does = match builtin(name) { Some(known) => known.does(), None => Does.More }
+    let does = match builtin(name) { Some(known) => known.does(), None => Does.Waits }
     match (does, first) {
         (.Nothing, _) => {}
         (.Changes, Some(place)) => {

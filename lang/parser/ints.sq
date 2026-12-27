@@ -7,7 +7,7 @@
 // the interpreter's message.
 use @/compiler/Compiler
 use @/gen/Gen
-use @/ops/{I64_ADD, DROP, I32_ADD, I32_AND, I32_EQZ, I32_MUL, I32_OR, I32_SHL, I32_SUB, I64_EQ, I64_GE_S, I64_GE_U, I64_GT_S, I64_GT_U, I64_LT_S, I64_LT_U, I64_NE, I64_SUB, Op, SELECT, UNREACHABLE}
+use @/ops/{I64_ADD, DROP, I32_ADD, I32_AND, I32_EQZ, I32_MUL, I32_OR, I32_SHL, I32_SUB, ELSE, I64_EQ, I64_GE_S, I64_GE_U, I64_GT_S, I64_GT_U, I64_LT_S, I64_LT_U, I64_NE, I64_SUB, Op, SELECT, UNREACHABLE}
 use @/structs/{EXTEND, EXTEND_U}
 use @/tree/{Integer, Op as Sign}
 use @/types/{Width, function}
@@ -176,6 +176,18 @@ pub fn Gen.inline_int(self, op: Sign, known: Option<Int>) -> Bool {
             self.emit_all([DROP, .LocalTee(a), .I64(least), I64_SUB, .I64(most.wrapping_sub(least)), I64_GT_U])
             self.overflows_if(2)
             self.emit_all([.LocalGet(a), .I64(k), I64_MUL])
+            true
+        }
+        // Of two that fit in 32 bits, it does. Finding out whether another fits takes a division.
+        (.Mul, None) => {
+            let a = self.scratch_local(.I64, 0)
+            let b = self.scratch_local(.I64, 1)
+            let half = Op.I64(0x8000_0000)
+            self.emit_all([.LocalSet(b), .LocalTee(a), half, I64_ADD, .LocalGet(b), half, I64_ADD, I64_OR, .I64(32), I64_SHR_U, I64_EQZ])
+            let _ = self.open(.If(Some(.I64)))
+            self.emit_all([.LocalGet(a), .LocalGet(b), I64_MUL, ELSE, .LocalGet(a), .LocalGet(b)])
+            self.run("mul")
+            self.close()
             true
         }
         // Not by zero, and (for /) not the least by -1: no check left.
@@ -385,7 +397,10 @@ pub fn Gen.negate(self, width: Width, is_sure: Bool = false) -> Result<Nil, Str>
         return Ok(nil)
     }
     if width is .S64 {
-        self.run("neg")
+        let a = self.scratch_local(.I64, 0)
+        self.emit_all([.LocalTee(a), .I64(MIN), I64_EQ])
+        self.overflows_if(-1)
+        self.emit_all([.I64(0), .LocalGet(a), I64_SUB])
         return Ok(nil)
     }
     // 0 - a, which fails as "S8 overflow in -", as the interpreter's -a.
@@ -409,7 +424,13 @@ pub fn Gen.flip_bits(self, width: Width) {
 /// `a.abs()`.
 pub fn Gen.absolute(self, width: Width) -> Result<Nil, Str> {
     if width is .S64 {
-        self.run("abs")
+        let a = self.scratch_local(.I64, 0)
+        self.emit_all([.LocalTee(a), .I64(MIN), I64_EQ])
+        self.when(fn() {
+            self.text("abs: Int overflow")
+            self.run("fail")
+        })
+        self.emit_all([.I64(0), .LocalGet(a), I64_SUB, .LocalGet(a), .LocalGet(a), .I64(0), I64_LT_S, SELECT])
     } else if width.signed() {
         let func = self.c.helper("abs", .Integer(width), [.I64], Some(.I64), fn(gen) {
             gen.emit_all([.LocalGet(0), .I64(width.min().held()), I64_EQ])

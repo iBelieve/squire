@@ -440,6 +440,11 @@ pub fn explain(code: &str) -> Option<String> {
 }
 
 impl Checker {
+    /// What the prover says of the program last checked.
+    pub fn prove(&self, asked: &wire::Asked) -> Result<wire::Findings, String> {
+        self.0.prove(asked)
+    }
+
     /// The code found more than once in the program's own files, as last checked, that is
     /// `lines` code lines or longer, the longest first.
     pub fn repeats(&self, lines: u32) -> Vec<wire::Repeat> {

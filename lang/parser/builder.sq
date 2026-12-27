@@ -15,6 +15,7 @@ use @/module/{Code, Func, Global, HostFunc, Names, Parts, Print, Section, Segmen
 use @/ops/{Op, Sink, Val, function_code, value_code}
 use @/structs/{Field, Layout}
 use @/whole/{Whole, type_sizes}
+use @/whole/Takes
 
 /// The runtime that every compiled program carries, as lang/rt/link.rs makes it.
 pub record Runtime {
@@ -97,6 +98,8 @@ pub class Builder {
     var wholes: Map<Int, Whole>,
     /// The functions that give a value of such a struct as its parts.
     var in_parts: Map<Int, Int>,
+    /// The functions that take some such structs as their parts.
+    var takes: Map<Int, Takes>,
     /// The globals with a struct that never changes, and what makes it: its type and fields.
     var constants: Map<Int, (Int, List<Op>)>,
     var func_types: Map<Str, Int>,
@@ -115,7 +118,7 @@ pub class Builder {
     var data_at: Map<Str, (Int, Int)>,
     /// The function that gives a text's string, and the global with the strings so far.
     var text_func: Option<(Int, Int)>,
-    /// The functions that `ref.func` names: they must be declared.
+    /// The functions that code names other than to call them (module.sq).
     var declared: Set<Int>,
     var exports: List<(Str, U32)>,
     /// Function types that are each in a group of their own, after the program's group:
@@ -147,6 +150,7 @@ pub fn Builder.new(runtime: Runtime) -> Builder {
         sizes: runtime.sizes(),
         wholes: Map(),
         in_parts: Map(),
+        takes: Map(),
         constants: Map(),
         func_types: Map(),
         funcs: [],
@@ -296,7 +300,7 @@ pub fn Builder.add_global(self, val: Val, is_mutable: Bool, init: List<Op>) -> I
     int(self.runtime.globals) + self.globals.len() - 1
 }
 
-/// Note that `ref.func` names `func`.
+/// Note that code names `func`, other than to call it.
 pub fn Builder.declare(self, func: Int) { self.declared.insert(func) }
 
 pub fn Builder.export_func(self, name: Str, func: Int) { self.exports.push((name, u32(func))) }
@@ -399,6 +403,15 @@ pub fn Builder.name_type(self, index: Int, name: Str, fields: List<Str>) {
     self.names.types[index] = name
     if fields.len() > 0 {
         self.names.fields[index] = fields.iter().enumerate().to_list()
+    }
+}
+
+/// The name of a part of such a struct: its field's, or a number where cases of an enum share it.
+pub fn Builder.part_name(self, whole: Whole, part: Int) -> Str {
+    let field = whole.at.iter().enumerate().find(fn(one) { one.1 == part })
+    match (field, self.names.fields.get(whole.base)) {
+        (Some((i, _)), Some(names)) if i < names.len() => names[i].1,
+        _ => "{part}",
     }
 }
 

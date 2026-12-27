@@ -105,7 +105,8 @@ pub mod lexer;
 pub mod module;
 pub mod package;
 pub mod parser;
-pub mod prove;
+#[cfg(test)]
+mod prove_tests;
 pub mod rules;
 pub mod session;
 pub mod sqd;

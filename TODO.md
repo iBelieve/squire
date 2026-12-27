@@ -105,7 +105,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a `where` or `invariant` say something of each item of a list, such as how long the rows of a matrix are, and the prover count on it. The index in `rows[i][k]` is checked each time now.
 - Let a mark on a function or a loop say that nothing in it is checked as it runs, and make it an error if the prover cannot show that.
 - Let the prover follow more: Floats, what is in a list or a `Map` (that all blocks kept are of one size, that a file's pieces are in order), and conditions with a loop in them. Most contracts that ext4, FAT and the store still check are of these kinds.
-- Make the prover faster still for large programs: the store takes 4.7 seconds to check, most of it in proofs that it gives up on.
+- Make the prover faster still for large programs: the store takes 7 seconds to check, most of it in proofs that it gives up on. It took 5 before the prover was written in Squire. No one part stands out any more: what is left is reading lists, copying what is known where the code branches, and marking lists that got a second name.
 - Show in `squire api` which contracts are proved and which are checked as the program runs.
 - Use raw strings (`r"\d{4}"`) in the tests of `lang/parser`, once the seed is made from a parser that knows them. They hold code in ordinary strings now, with each `"`, `{` and `}` escaped.
 - Let a string go over several lines. An ordinary one and a raw one both have to end on their line.
@@ -123,14 +123,13 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Tell when a made-up argument makes a number overflow. It counts as no failure now, since most functions with a sum in them would have to say how large their numbers can be.
 - Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
 - Allow `return` and `break` as a match arm without braces.
-- Let a `const` hold a Map or a Set, which cannot change once made, so that the keyword sets of `lib/sqlite` are worked out as the program is built. A const holds no class's object now, since its fields could change.
+- Let a `const` hold a Map or a Set, which cannot change once made, so that `lib/sqlite`'s keywords, read as the program is built, can be a Set again rather than a sorted list. A const holds no class's object now, since its fields could change.
 - Let a range in a pattern start or end with a const, as in `LOW..=HIGH`. The parser checks a range's ends now, before it knows what a const is.
 - Let a const that a function or a shift works out be a pattern. The checker works out a pattern's const by itself (`lang/parser/const_patterns.sq`), before the consts are run, and a shift drops bits by its type.
 - Use consts in the patterns of `lang/parser`, once the seed is made from a parser that knows them.
 - Use `const` in `lang/parser` (its keyword list and map, and every top-level `let` of data), once the seed is made from a parser that knows it; then drop `Checker.data_lets` for the package `squire:parser`, which lets its lets of data stay lets.
 - Let `embed_bytes` and `embed_text` read files in the REPL and in the web compiler, which read none: there, a const that embeds a file is an error.
 - Check record layouts as the program is built: `comptime assert(OnDisk.SIZE == 1024, ...)` needs a way to ask a type its size (reflection, step 2 of the comptime design).
-- Reflect on an enum's cases (`comptime for c in T.cases`) and on a type's kind (`T.kind`). A function with a comptime type parameter goes over the fields of a record or a class only; for an enum or a built-in type, `T.fields` is an error.
 - Let a function with a comptime type parameter be a method, or be written in an impl, a trait or a block. Only a function at the top level can have one now.
 - Let a comptime type parameter have traits (`<comptime T: Show>`), and say a field's type (`f.type`). Each copy is checked with its own type, so neither is needed to be safe, but they would give a clearer error at the call.
 - Call a function with a comptime type parameter whose type is not in its arguments, like `field_names<Point>()`: calls give no type arguments yet, so T has to be the type of an argument.
@@ -140,7 +139,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let `break` and `continue` inside a `comptime for` mean the code for one field (`continue` skips to the next field). Each field gets its own copy of the code, with no loop around it, so they are errors now unless a loop inside the `comptime for` holds them.
 - At the REPL's prompt, call a copy that can suspend of a function from an earlier input: its calls were checked as the function's, which had no code then, so it is an error now (define the function again in that input).
 - Let a comptime parameter be a list or a record, and take its value from what a `const` that calls a function was built to (the checker works out literals, consts of them, and operators on those, as it checks).
-- Do without more objects in compiled code (lang/parser/unboxing.sq): records that a function gives, what a function is given, and an Option in a tuple that is only read. Now it is those that a function only reads, and the Options, Results, other small enums and tuples that functions give.
+- Do without an object within another that is only read, such as an Option in a tuple, in compiled code (lang/parser/unboxing.sq): now the outer one goes and the inner one is made.
 - Hold lists of records or tuples in locals, and lists in functions that can suspend (lang/parser/split.sq): only numbers and Bools in functions that cannot are now.
 - Say which copy an error is in by the call that made it, too: an error in one ends with `(in show for Point)`, at the line of the function's code.
 - Fold a call of a pure function whose arguments are all constant, such as `entry(5)` or `bytes("abc")`, into its value as the program is built, within a small step budget and only for a small result; one that fails stays a call. Measure what it saves first: for now a `const` is the way to have it.
@@ -188,7 +187,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let `drop` count only where it can run. A function that makes a resource and gives it back counts as running its `drop`. `fn wrap<T>(own x: T) -> Option<T> { Some(x) }` counts as pure only if its arguments are, for the same reason.
 - Show in `squire api` what `use every` makes of an interface: its functions as methods of a provider, `providers()` and `provider_name()`. `squire api squire:block/BlockDevice` shows it only as a plain `use` line has it.
 - Make the tests of the checker in `lang/parser` quicker. Each one checks a small prelude first, which the interpreter takes most of a second for. Tests could share what a `lazy let` makes.
-- Make closures cheaper in compiled code. Wasmtime looks a function up in a table of its own each time a closure is made or called, which takes about 7% of `squire check`. A closure could hold the function's number in a table of the module instead, for `call_indirect`.
 - Name the functions of components, so that profiles and backtraces show more than numbers. Programs have a name section, but a world's component leaves it out: it would make its WebAssembly 10 to 20% larger. It could be an option of `squire-mkimage`.
 - Check whether a generic function can take a resource only once one is given to it. Each is checked again for that now, which is a sixth of the time the checker takes.
 - Let a type keep fields to its own file. Every field is for all to use now, so `squire api` shows a class's inner state too.

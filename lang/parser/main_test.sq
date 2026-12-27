@@ -123,8 +123,9 @@ test "a program is read, and then checked with its world" {
 test "a checked program becomes a module" {
     let checker = Checker.new()
     let _ = checker.code("fn twice(n: Int) -> Int {{ n * 2 }}\nlet four = twice(2)", 1, None).map_err(fn(e) { e.problems[0].message })?
-    let proofs = Proofs { proved: [], fitting: [], indexes: [], set_indexes: [], math: [], set_math: [], right: [], kept: [], covered: None }
-    let given = Given { runtime: small_runtime(), proofs, making: .Program }
+    let found = checker.prove(Asked { roots: [], is_all: true })?
+    assert_eq((found.never.len(), found.contracts.len(), found.built_in.iter().map(fn(one) { one.is_proved }).to_list()), (0, 0, []))
+    let given = Given { runtime: small_runtime(), making: .Program, leaves_out_proved: true }
     // What every module starts with.
     assert_eq(checker.module(given)?.slice(start: 0, end: 8), bytes("\0asm") + bytes([1, 0, 0, 0]))
 }
@@ -161,6 +162,32 @@ test "text that a program embeds is UTF-8" {
         let message = "const TEXT cannot be worked out as the program is built: embed_text: a.txt is not UTF-8 text (at byte {at}): embed_bytes reads any file"
         assert_eq(match built { Err(.Wrong(problem)) => problem.message, _ => "it is built" }, message)
     }
+}
+
+test "a call that is given only what is known as the program is built is worked out then" {
+    let failed = fn(source: Str) {
+        let checker = begun()?.fork()
+        let _ = checker.code(source, 1, None).map_err(why)?
+        Ok(match checker.build([], notes_ways: false) { Err(.Wrong(problem)) => "{problem.at.line}:{problem.at.col}: {problem.message}", Err(_) => "it reads a file", Ok(_) => "built" })
+    }
+    let small = "fn small(comptime n: Int) -> Int {{ assert(n < 10, \"{{n}} is not small\"); n }}\n"
+    assert_eq(failed(small + "fn f() -> Int {{ small(3) + small(12) }}")?, "2:28: this call of small is worked out as the program is built, as all it is given is known then, and it fails: 12 is not small (in small for 12 line 1)")
+    // The prelude's functions are in no file, so they have no line.
+    let first = Checker.new()
+    let _ = first.code("fn above(n: Int) -> Int {{ assert(n > 0, \"not above 0\"); n }}", 1, None).map_err(why)?
+    let checker = first.fork()
+    let _ = checker.code("fn sure(comptime n: Int) -> Int {{ above(n) }}\nfn f() -> Int {{ sure(0) }}", 1, None).map_err(why)?
+    let message = match checker.build([], notes_ways: false) { Err(.Wrong(problem)) => problem.message, _ => "built" }
+    assert(message.ends_with("not above 0 (in above, called from sure for 0 line 1)"), message)
+    assert_eq(failed("fn sure(comptime n: Int) -> Int {{ if n > 9 {{ panic(\"{{n}} is too big\") }}; n }}\nfn f() -> Int {{ sure(12) }}")?, "2:17: this call of sure is worked out as the program is built, as all it is given is known then, and it fails: 12 is too big (in sure for 12 line 1)")
+    // One that takes too long to work out then is left for the program to do, and one that
+    // calls itself with a new value each time is an error: comptime.rs tests them, as they
+    // take more steps than a test has.
+    // One that prints, or reads a let, runs as the program does.
+    assert_eq(failed("fn loud(comptime n: Int) -> Int {{ print(n); assert(n < 10, \"big\"); n }}\nfn f() -> Int {{ loud(12) }}")?, "built")
+    assert_eq(failed("let MOST = 10\nfn under(comptime n: Int) -> Int {{ assert(n < MOST, \"big\"); n }}\nfn f() -> Int {{ under(12) }}")?, "built")
+    // So does one that is given something as it runs.
+    assert_eq(failed("fn part(comptime n: Int, of: Int) -> Int {{ assert(n < 10, \"big\"); of / n }}\nfn f() -> Int {{ part(n: 12, of: 24) }}")?, "built")
 }
 
 test "a program's consts and tests run" {

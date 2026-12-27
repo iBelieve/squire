@@ -105,6 +105,72 @@ fn waits(all: List<Counter>, i: Int) -> Int {
 }
 print("{await waits(all, 0)} {await waits(all, 7)}")
 ---
+// Records as arguments and results: some functions only look into them, others keep them.
+record Point { x: Float, y: Float }
+record Mark { at: Point, size: U8, on: Bool, name: Str }
+fn moved(p: Point, by: Point) -> Point { Point { x: p.x + by.x, y: p.y + by.y } }
+fn dot(a: Point, b: Point) -> Float { a.x * b.x + a.y * b.y }
+fn larger(a: Point, b: Point) -> Point { if dot(a, b: a) < dot(a: b, b) { b } else { a } }
+fn flipped(p: Point, times: Int) -> Point {
+    if times == 0 { return Point { x: p.x, y: p.y } }
+    flipped(Point { x: p.y, y: p.x }, times - 1)
+}
+fn grown(m: Mark, by: Int) -> Mark { Mark { size: u8(int(m.size) + by), on: !m.on, ..m } }
+fn shown(m: Mark) -> Str { "{m.name} {m.at.x} {m.size} {m.on}" }
+fn kept(p: Point, into: List<Point>) -> List<Point> { into + [p] }
+fn noted(text: Str, p: Point) -> Point {
+    print(text)
+    p
+}
+const one = Point { x: 1.0, y: 2.0 }
+let two = moved(p: one, by: Point { x: 0.5, y: 0.5 })
+print("{two} {dot(a: one, b: two)} {larger(a: one, b: two)} {flipped(one, 3)} {flipped(two, 0)}")
+print(moved(p: noted("first", one), by: noted("then", moved(p: two, by: one))))
+let mark = Mark { at: two, size: u8(200), on: false, name: "m" }
+print("{shown(mark)}; {shown(grown(mark, 55))}; {grown(mark, 1)}")
+print(kept(moved(p: one, by: one), into: kept(one, into: [])))
+let ways = [moved, fn(p, by) { Point { x: p.x - by.x, y: p.y - by.y } }]
+print(ways.iter().map(fn(way) { way(two, one) }).to_list())
+print([one, two].iter().map(fn(p) { dot(a: p, b: moved(p, by: one)) }).to_list())
+fn walked(p: Point, n: Int) -> Point {
+    var at = p
+    for i in 0..n {
+        let before = at
+        at = moved(p: at, by: Point { x: float(i), y: before.x })
+    }
+    at
+}
+print(walked(one, 4))
+// Two that call each other, of which one keeps it.
+fn down(p: Point, n: Int, into: List<Point>) -> List<Point> { if n == 0 { [] } else { up(p, n - 1, into) } }
+fn up(p: Point, n: Int, into: List<Point>) -> List<Point> { if n == 0 { into + [p] } else { down(p, n - 1, into) } }
+print("{down(one, 3, into: [two])} {down(one, 2, into: [])}")
+// Options and enums, matched or passed on.
+enum Shape { Dot, Circle(Float), Box { wide: Float, high: Float } }
+fn area(s: Shape) -> Float { match s { .Dot => 0.0, .Circle(r) => r * r * 3.0, .Box { wide, high } => wide * high } }
+fn twice(s: Shape) -> Float { area(s) + area(s) }
+fn or_zero(n: Option<Int>) -> Int { match n { Some(x) => x, None => 0 } }
+fn sum(a: Option<Int>, b: Option<Int>) -> Int { or_zero(a) + or_zero(b) }
+fn same(a: Shape, b: Shape) -> Bool { a == b }
+print("{[Shape.Dot, .Circle(2.0), .Box { wide: 2.0, high: 3.0 }].iter().map(twice).to_list()} {area(.Dot)} {twice(.Box { wide: 1.5, high: 2.0 })}")
+print("{sum(a: Some(3), b: None)} {sum(a: None, b: Some(4))} {or_zero([5].first())} {same(a: .Dot, b: .Circle(1.0))}")
+fn first_of<A, B>(pair: (A, B)) -> A { pair.0 }
+print("{first_of((1, "a"))} {first_of((one, 2)).y}")
+// In a closure it is whole.
+fn adds(p: Point) -> fn(Float) -> Float { fn(x) { x + p.x + p.y } }
+print(adds(two)(1.0))
+---
+// The same in functions that wait.
+record Span { from: Int, to: Int }
+fn size(s: Span) -> Int { s.to - s.from }
+fn wider(s: Span, by: Int) -> Span { Span { from: s.from - by, to: s.to + by } }
+fn slow(s: Span) -> Span {
+    let next = wider(s, 1)
+    await yield_now()
+    wider(next, size(next))
+}
+print("{await slow(Span { from: 1, to: 3 })} {size(await slow(await slow(Span { from: 0, to: 1 })))}")
+---
 // What is matched fails as it did.
 fn first(xs: List<Int>) -> Option<Int> { if xs.len() > 0 { Some(xs[0]) } else { None } }
 print(first([3]).unwrap_or(0))

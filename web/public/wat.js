@@ -50,9 +50,10 @@ function isRuntime(text, programTypes) {
       return !programTypes;
     case "export":
       return !text.startsWith('  (export "run"');
+    case "table":
     case "elem":
-      // The program's: the functions its closures name (`ref.func`).
-      return !/^ {2}\(elem (?:\(;\d+;\) )?declare /.test(text);
+      // The functions its closures name, by their places in the table.
+      return false;
     case "func":
     case "global":
     case "data":

@@ -8,13 +8,12 @@
 //! comes from one table, `lang/parser/codes.sq`, which has the explanations
 //! too.
 
-use crate::ast::{Block, StmtKind};
+use crate::ast::{Block, FnDef, Node, StmtKind};
 use crate::check::Checker;
 use crate::front;
-use crate::front::wire::Fix;
+use crate::front::wire::{Findings, Fix, Mistake};
 use crate::lexer::{Pos, SyntaxError};
 use crate::package::{Source, Wrong};
-use crate::prove::Proofs;
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::rc::Rc;
@@ -200,7 +199,7 @@ pub fn checked_program(source: impl Into<Source>, prove: bool) -> Result<Checked
     }
     let blocks = [prelude.block, program];
     let mistakes = match prove {
-        true => crate::prove::errors(&source, &checker, &blocks, public(&blocks[1])),
+        true => errors_of_contracts(&source, &checker, &blocks[1], public(&blocks[1])),
         false => Vec::new(),
     };
     let mut checked = Checked {
@@ -229,14 +228,55 @@ pub fn public(program: &Block) -> Vec<Rc<str>> {
 }
 
 /// An error for each contract that is never true somewhere.
-pub fn mistakes(proofs: &Proofs) -> Vec<Diagnostic> {
-    let error = |(at, what): &(Pos, String)| Diagnostic::new(Kind::Type, *at, what.clone());
-    proofs.never().iter().map(error).collect()
+pub fn mistakes(findings: &Findings) -> Vec<Diagnostic> {
+    let error = |one: &Mistake| {
+        let at = Pos {
+            line: one.at.line,
+            col: one.at.col,
+        };
+        Diagnostic::new(Kind::Type, at, one.what.clone())
+    };
+    findings.never.iter().map(error).collect()
+}
+
+/// An error for each contract in `program`, the code of `source`, which
+/// `checker` checked last, that is never true somewhere. `roots` are the
+/// functions that other code calls. With its tests, the code is only proved if
+/// their files have functions with contracts, as that takes long and it is
+/// proved without them too.
+pub(crate) fn errors_of_contracts(
+    source: &Source,
+    checker: &Checker,
+    program: &Block,
+    mut roots: Vec<Rc<str>>,
+) -> Vec<Diagnostic> {
+    if source.is_for_tests() {
+        // Nothing but the tests may call these.
+        let more = program.stmts.iter().filter_map(|stmt| match &stmt.kind {
+            StmtKind::Fn(def) if source.is_in_tests(stmt.pos.line) && has_contracts(def) => def.name.clone(),
+            _ => None,
+        });
+        let before = roots.len();
+        roots.extend(more);
+        if roots.len() == before {
+            return Vec::new();
+        }
+    }
+    // The build of its consts worked, so they are what a program can be built with.
+    crate::compile::prove(checker, &roots, false).map_or_else(|_| Vec::new(), |found| mistakes(&found))
+}
+
+fn has_contracts(def: &FnDef) -> bool {
+    let mut found = false;
+    crate::ast::walk(&def.body, true, &mut |node, _| {
+        found |= matches!(node, Node::Stmt(StmtKind::Contract(_)));
+    });
+    found
 }
 
 /// The error that stops the build of code with one, if there is any.
-pub fn mistake(proofs: &Proofs) -> Option<String> {
-    let (at, what) = proofs.never().first()?;
+pub fn mistake(findings: &Findings) -> Option<String> {
+    let Mistake { at, what } = findings.never.first()?;
     Some(format!("type error: line {}: {what}", at.line))
 }
 

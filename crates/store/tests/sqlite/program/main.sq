@@ -10,7 +10,7 @@
 // all that is in it. It prints a line for each query's columns and one for
 // each row, or how many rows changed: as ../judge.py does.
 use @/disk/Part
-use sqlite/{Database, Value}
+use sqlite/{Database, Sql, Value}
 
 fn open(log: Bool) -> Result<Database<Part>, Str> {
     Database.open(file: Part { of_journal: false, log }, journal: Part { of_journal: true, log })
@@ -36,9 +36,10 @@ fn show(db: Database<Part>, text: Str) -> Result<Nil, Str> {
     if parts[0].starts_with("run ") {
         return db.run(parts[0].byte_slice(start: 4, end: parts[0].byte_len()))
     }
-    let rows = match db.query(parts[0], parameters) {
+    let statement = Sql.read(parts[0])?
+    let rows = match db.query(statement, parameters) {
         Err(why) if why == "only a SELECT gives rows: use execute" => {
-            let changes = db.execute(parts[0], parameters)?
+            let changes = db.execute(statement, parameters)?
             print("changes {changes} {db.last_rowid}")
             return Ok(nil)
         }

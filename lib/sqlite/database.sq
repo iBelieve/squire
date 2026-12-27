@@ -9,6 +9,7 @@ use @/plan/Query
 use @/query/{Rows, Turn}
 use @/schema/{Conflict, Relation, Table, Thing, find_table, find_view, things}
 use @/select/Common
+use @/sql/Sql
 use @/statements/{Insert, Statement}
 use @/value/{Value, real}
 use @/write/{Setter, Target}
@@ -64,19 +65,18 @@ pub fn Database<F>.open(file: F, journal: F) -> Result<Database<F>, Str> {
 ///
 /// A database can be used by one task at a time: it is an error for another
 /// to use it while one does.
-pub fn Database<F>.query(self, sql: Str, parameters: List<Value> = []) -> Result<Rows<F>, Str> {
+pub fn Database<F>.query(self, sql: Sql, parameters: List<Value> = []) -> Result<Rows<F>, Str> {
     self.turn.take()?
     let rows = self.rows_of(sql, parameters)
     self.turn.taken = false
     rows
 }
 
-fn Database<F>.rows_of(self, sql: Str, parameters: List<Value>) -> Result<Rows<F>, Str> {
-    let parser = Parser(sql)?
-    let (.Select(select), _) = parser.only_statement()? else {
+fn Database<F>.rows_of(self, sql: Sql, parameters: List<Value>) -> Result<Rows<F>, Str> {
+    let .Select(select) = sql.read else {
         return Err("only a SELECT gives rows: use execute")
     }
-    let given = self.given(parser, [], parameters)?
+    let given = self.given(sql.parameters, sql.with, parameters)?
     self.refresh()?
     Rows(Query(select, given, None, None, .All)?, self.pages, self.turn)
 }
@@ -87,11 +87,9 @@ fn Database<F>.rows_of(self, sql: Str, parameters: List<Value>) -> Result<Rows<F
 /// Without a transaction that BEGIN began, all it does is durable when this
 /// returns, also if the power fails right after. After an error, none of it
 /// happened, unless the statement says OR FAIL.
-pub fn Database<F>.execute(self, sql: Str, parameters: List<Value> = []) -> Result<Int, Str> {
-    let parser = Parser(sql)?
-    let (statement, with) = parser.only_statement()?
-    let given = self.given(parser, with, parameters)?
-    self.run_one(statement, given)
+pub fn Database<F>.execute(self, sql: Sql, parameters: List<Value> = []) -> Result<Int, Str> {
+    let given = self.given(sql.parameters, sql.with, parameters)?
+    self.run_one(sql.statement()?, given)
 }
 
 /// Run the statements in `sql`, with a semicolon after each, until one
@@ -107,21 +105,14 @@ pub fn Database<F>.run(self, sql: Str) -> Result<Nil, Str> {
         if parser.peek() != .End {
             parser.expect_sign(";")?
         }
-        let _ = self.run_one(statement, self.given(parser, with, [])?)?
+        let _ = self.run_one(statement, self.given(parser.parameters, with, [])?)?
     }
 }
 
-/// The statement, if there is only one.
-fn Parser.only_statement(self) -> Result<(Statement, List<Common>), Str> {
-    let statement = self.statement()?
-    let _ = self.sign(";")
-    if self.peek() == .End { Ok(statement) } else { self.wrong() }
-}
-
-/// What the statement that `parser` has read after `with` is given.
-fn Database<F>.given(self, parser: Parser, with: List<Common>, parameters: List<Value>) -> Result<Given, Str> {
-    if parameters.len() != parser.parameters {
-        return Err("the statement has {parser.parameters} parameters, and was given {parameters.len()} values")
+/// What a statement with `count` parameters, after `with`, is given.
+fn Database<F>.given(self, count: Int, with: List<Common>, parameters: List<Value>) -> Result<Given, Str> {
+    if parameters.len() != count {
+        return Err("the statement has {count} parameters, and was given {parameters.len()} values")
     }
     // What is not a number is NULL in SQL.
     let values = parameters.iter().map(fn(value) {

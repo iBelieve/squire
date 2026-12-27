@@ -1,0 +1,202 @@
+// What the prover (prove.sq) knows at one place in a function's code.
+use @/prove_fact/{Fact, Facts}
+use @/prove_value/Val
+use @/types/Ty
+
+/// Whether a list that a variable is for can change where it came from, and the variable's with
+/// it.
+pub enum Lent {
+    /// It is the variable's own: what else has it copies it to change it.
+    No,
+    /// By the caller: no list that this function made is it.
+    Param,
+    /// By any place: an item that a loop is at, what a `match` is of, or what was worked out
+    /// before something else in an expression.
+    Here,
+}
+
+pub record Var { val: Val, ty: Ty, lent: Lent = .No }
+
+/// What the result of a call was, and when the call is sure not to fail: if this is true, it
+/// was made before.
+pub record Called { args: List<Val>, val: Val, ran: Fact }
+
+class Shared<K: Hash, V> { var map: Map<K, V> }
+
+/// A Map of which a copy costs nothing until one of the two changes.
+pub class Shelf<K: Hash, V> {
+    var on: Shared<K, V>,
+    /// Whether another may have the same Map.
+    var is_shared: Bool,
+}
+
+pub fn Shelf<K, V>.new() -> Shelf<K, V> { Shelf { on: Shared { map: Map() }, is_shared: false } }
+
+pub fn Shelf<K, V>.copy(self) -> Shelf<K, V> {
+    self.is_shared = true
+    Shelf { on: self.on, is_shared: true }
+}
+
+fn Shelf<K, V>.changes(self) -> Nil {
+    if self.is_shared {
+        self.on = Shared { map: self.on.map.copy() }
+        self.is_shared = false
+    }
+}
+
+pub fn Shelf<K, V>.get(self, key: K) -> Option<V> { self.on.map.get(key) }
+
+pub fn Shelf<K, V>.has(self, key: K) -> Bool { self.on.map.contains_key(key) }
+
+pub fn Shelf<K, V>.len(self) -> Int { self.on.map.len() }
+
+pub fn Shelf<K, V>.keys(self) -> List<K> { self.on.map.keys().to_list() }
+
+pub fn Shelf<K, V>.values(self) -> List<V> { self.on.map.values().to_list() }
+
+pub fn Shelf<K, V>.all(self) -> List<(K, V)> { self.on.map.iter().to_list() }
+
+pub fn Shelf<K, V>.set(self, key: K, value: V) -> Nil {
+    self.changes()
+    self.on.map.insert(key, value)
+}
+
+/// Put `value` there, unless there is one.
+pub fn Shelf<K, V>.add(self, key: K, value: V) -> Nil {
+    if !self.has(key) {
+        self.set(key, value)
+    }
+}
+
+pub fn Shelf<K, V>.remove(self, key: K) -> Nil {
+    if self.has(key) {
+        self.changes()
+        let _ = self.on.map.remove(key)
+    }
+}
+
+pub fn Shelf<K, V>.clear(self) -> Nil {
+    if self.len() > 0 {
+        self.on = Shared { map: Map() }
+        self.is_shared = false
+    }
+}
+
+/// Leave only those that `keep` says.
+pub fn Shelf<K, V>.retain(self, keep: sync fn(K, V) -> Bool) -> Nil {
+    for (key, value) in self.all() {
+        if !keep(key, value) {
+            self.remove(key)
+        }
+    }
+}
+
+/// Add what only `other` has.
+pub fn Shelf<K, V>.fill(self, other: Shelf<K, V>) -> Nil {
+    if self.on !== other.on {
+        for (key, value) in other.all() {
+            self.add(key, value)
+        }
+    }
+}
+
+pub class State {
+    var facts: Facts,
+    var vars: Shelf<Str, Var>,
+    /// The `var` fields of objects: by object and name, with the class.
+    var fields: Shelf<(Int, Str), (Str, Val)>,
+    var globals: Shelf<Str, Val>,
+    /// The calls of functions that change nothing, by the function's name.
+    var calls: Shelf<Str, List<Called>>,
+    /// The things whose rules are in `facts`: an object's, for its fields as they are now.
+    var ruled: Shelf<Int, Bool>,
+    /// Those of which only the rules are that last.
+    var lasting: Shelf<Int, Bool>,
+    /// The objects that a method is changing, whose invariants may not be true now, with their
+    /// classes.
+    var broken: List<(Str, Val)>,
+    /// Which changes were made: two states with the same one have the same fields.
+    var epoch: Int,
+    /// Whether no code runs here: it returned, say.
+    var is_dead: Bool,
+    /// Whether this is where a loop has no more items.
+    var is_at_end: Bool,
+}
+
+pub fn State.new(facts: Facts) -> State {
+    State { facts, vars: Shelf.new(), fields: Shelf.new(), globals: Shelf.new(), calls: Shelf.new(), ruled: Shelf.new(), lasting: Shelf.new(), broken: [], epoch: 0, is_dead: false, is_at_end: false }
+}
+
+pub fn State.copy(self) -> State {
+    State {
+        facts: self.facts.copy(),
+        vars: self.vars.copy(),
+        fields: self.fields.copy(),
+        globals: self.globals.copy(),
+        calls: self.calls.copy(),
+        ruled: self.ruled.copy(),
+        lasting: self.lasting.copy(),
+        broken: list(self.broken),
+        epoch: self.epoch,
+        is_dead: self.is_dead,
+        is_at_end: self.is_at_end,
+    }
+}
+
+/// Go on as `other`, which nothing else uses.
+pub fn State.become(self, other: State) {
+    self.facts = other.facts
+    self.vars = other.vars
+    self.fields = other.fields
+    self.globals = other.globals
+    self.calls = other.calls
+    self.ruled = other.ruled
+    self.lasting = other.lasting
+    self.broken = list(other.broken)
+    self.epoch = other.epoch
+    self.is_dead = other.is_dead
+    self.is_at_end = other.is_at_end
+}
+
+pub fn State.assume(self, fact: Fact) {
+    if !self.facts.add(fact) {
+        self.is_dead = true
+    }
+}
+
+/// Assume it if it can be told.
+pub fn State.learn(self, fact: Option<Fact>) {
+    if let Some(told) = fact {
+        self.assume(told)
+    }
+}
+
+/// How many facts there are.
+pub fn State.count(self) -> Int { self.facts.all.len() }
+
+/// Forget the variables that `outer` has none of.
+pub fn State.leave(self, outer: Shelf<Str, Var>) {
+    if self.vars.len() > outer.len() {
+        for name in self.vars.keys() {
+            if !outer.has(name) {
+                self.vars.remove(name)
+            }
+        }
+    }
+}
+
+/// What is known of a call of `name` with `args`.
+pub fn State.called(self, name: Str, args: List<Val>) -> Option<Called> { self.calls.get(name)?.iter().find(fn(one) { one.args == args }) }
+
+pub fn State.note_call(self, name: Str, call: Called) { self.calls.set(name, self.calls.get(name).unwrap_or([]) + [call]) }
+
+/// Whether the variables, and what else code can assign, are as in `other`.
+pub fn State.is_as(self, other: State) -> Bool {
+    self.epoch == other.epoch && (self.vars.on === other.vars.on || self.vars.all().iter().all(fn(one) {
+        let (name, was) = one
+        match other.vars.get(name) { Some(now) => now.val == was.val, None => false }
+    }))
+}
+
+/// Whether the invariants of `object` may be broken here.
+pub fn State.breaks(self, object: Val) -> Bool { self.broken.iter().any(fn(one) { one.1 == object }) }

@@ -28,7 +28,7 @@ pub class Writer {
     /// For a tree that is checked: what the types noted in it turned out to be. Then
     /// each expression has its note too (wire_checked.sq).
     checker: Option<Checker>,
-    /// The note of each of those expressions, which goes by its place here.
+    /// Those notes, in the order that they were written.
     var notes: List<Note>,
 }
 
