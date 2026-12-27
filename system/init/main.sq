@@ -180,7 +180,7 @@ fn System.start(self, setup: Setup, components: Components) -> Result<Bool, Str>
         }
         linked.push(Link { name: import_name, provider })
     }
-    let on_trap = if setup.restart { OnTrap.Restart } else { OnTrap.Stop }
+    let on_trap = if setup.restarts() { OnTrap.Restart } else { OnTrap.Stop }
     let (instance, started) = match Instance.start(name, components.all[index], linked, on_trap) {
         Ok(made) => made,
         Err(e) => return Err("{why}: {e}"),
@@ -265,7 +265,7 @@ fn System.place(self, name: Str) -> Result<Int, Str> {
 }
 
 fn started_line(setup: Setup) -> Str {
-    let restarts = if setup.restart { " (restarts if it traps)" } else { "" }
+    let restarts = if setup.restarts() { " (restarts if it traps)" } else { "" }
     if setup.link.len() == 0 {
         return "started {setup.name}{restarts}, with no links"
     }
@@ -404,7 +404,8 @@ test "init does what the graph says, in order" {
         "load b.wasm",
         "compose a.wasm+b.wasm",
         "imports a.wasm+b.wasm",
-        "start y = a.wasm+b.wasm, test:a/device <- x, squire:console/console@0.1.0 <- nothing",
+        // It runs in the background, so it restarts.
+        "start y = a.wasm+b.wasm, test:a/device <- x, squire:console/console@0.1.0 <- nothing, restart",
         "spawn y a key\nanother",
         "run y",
     ])

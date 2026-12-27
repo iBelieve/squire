@@ -48,6 +48,12 @@
 // whose restricted interface is not given, is linked to `.Nothing`: the graph
 // shows it, and the component starts without it.
 //
+// A component that exports `run` runs in the background from boot on, beside
+// the calls it serves, and is restarted if it crashes. The `run` of one that is
+// per app is for what it is allowed instead: init waits for that. What `start`
+// starts is the service's component that has a `run` and serves nobody, or else
+// the only one with a `run`.
+//
 // Anything else is an error, and so no image: an import nobody provides, one
 // that two could, or one its component may not have. What the graph starts is
 // what the init file's services need, and the compile cache, which the kernel

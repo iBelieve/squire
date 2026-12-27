@@ -4721,7 +4721,7 @@ fn started_work_stops_at_any_time() {
     assert_eq!(
         printed,
         [
-            "run_hooks: error: a task cannot start here: tasks run only while a call of an async export does",
+            "run_hooks: error: a task cannot start here: only a call of an async export can start one",
             "trap"
         ]
     );
@@ -4744,7 +4744,7 @@ fn a_world_s_resources_are_checked() {
         (
             "fn peek(t: Tally) -> U32 {",
             "fn work() -> Int { await yield_now(); 1 }\nfn peek(t: Tally) -> U32 {\n    let _work = start work()",
-            "peek starts tasks, but the world exports it as a func, not an async func: tasks run only while an async func does",
+            "peek starts tasks, but the world exports it as a func, not an async func: only an async func can start them",
         ),
         (
             "class Counter { var total: U64 }",
