@@ -1354,11 +1354,12 @@ test "all" { assert_eq(all(), "40 Size {{ w: 1 }} 3 deep 7 quill") }
             let name = |m: String| m.split([' ', ',']).nth(3).unwrap().to_string();
             found.into_iter().map(|(line, _, m)| (line, name(m))).collect()
         };
-        let all = [(4, "Box.one"), (6, "Thing.new"), (8, "Thing.get")].map(|(l, n)| (l, n.to_string()));
+        let all =
+            [(4, "Box.one"), (6, "Box.Thing.new"), (8, "Box.Thing.get")].map(|(l, n)| (l, n.to_string()));
         assert_eq!(names(package("")), all);
         let one = "fn through() -> Int { Box.one() }\ntest \"one\" { assert_eq(through(), 1) }\n";
         assert_eq!(names(package(one)), all[1..]);
-        let rest = "test \"thing\" { assert_eq(Thing().get(), 2) }\n";
+        let rest = "test \"thing\" { assert_eq(Box.Thing().get(), 2) }\n";
         assert_eq!(names(package(&format!("{one}{rest}"))), []);
         // No test that calls this one could pass.
         let ends = |body: &str| {
@@ -1523,7 +1524,7 @@ test "all" { assert_eq(all(), "40 Size {{ w: 1 }} 3 deep 7 quill") }
         .unwrap();
         let shown = run_in(
             Source::from(
-                "package test:impl@0.1.0\nprovide test:shapes/Shapes {\n    resource Thing { n: Str }\n    fn Thing.name(self) -> Str { self.n }\n    fn open(k: Kind) -> Thing {\n        match k { .Thing(s) => Thing { n: s }, .Box(b) => Thing { n: \"{b.n}\" } }\n    }\n}\ntest \"both\" {\n    assert_eq(Shapes.open(.Thing(\"a\")).name(), \"a\")\n    assert_eq(Shapes.open(.Box(Box { n: u32(2) })).name(), \"2\")\n}\n",
+                "package test:impl@0.1.0\nprovide test:shapes/Shapes {\n    resource Thing { n: Str }\n    fn Thing.name(self) -> Str { self.n }\n    fn open(k: Kind) -> Thing {\n        match k { .Thing(s) => Thing { n: s }, .Box(b) => Thing { n: \"{b.n}\" } }\n    }\n}\ntest \"both\" {\n    assert_eq(Shapes.open(.Thing(\"a\")).name(), \"a\")\n    assert_eq(Shapes.open(.Box(Shapes.Box { n: u32(2) })).name(), \"2\")\n}\n",
             ),
             dir.clone(),
         );

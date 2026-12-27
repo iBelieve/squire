@@ -95,6 +95,10 @@
 //          | "(" type "," type {"," type} ")"
 // ```
 //
+// The NAME of an interface's type has the interface's before it, `Todos.Item`, wherever a
+// type's name goes: the parser reads the two as one (qualified.sq). In the interface's own
+// block, or its fake, it is `Item`.
+//
 // `for (a, b) in xs { ... }` is `for item in xs { let (a, b) = item; ... }`,
 // and `for x? in xs { ... }` is `for item in xs { let x = item?; ... }`.
 use @/claims/{Claims, RESULT, interfaces, mixed_in, shown_in}

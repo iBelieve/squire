@@ -438,7 +438,22 @@ impl<'a> Contract<'a> {
                             "{name} is the file's own type, outside every block: a type a contract uses goes inside its interface or provide block"
                         ));
                     }
-                    (name, _) => return wrong(&format!("{name} is not a type a component can pass")),
+                    (name, _) => {
+                        let mut whole: Vec<&str> = self
+                            .types
+                            .keys()
+                            .copied()
+                            .filter(|t| short_name(t) == name)
+                            .collect();
+                        whole.sort();
+                        let hint = match whole.is_empty() {
+                            true => String::new(),
+                            false => {
+                                format!(": an interface's type goes by both names, {}", whole.join(" or "))
+                            }
+                        };
+                        return wrong(&format!("{name} is not a type a component can pass{hint}"));
+                    }
                 })
             }
         }

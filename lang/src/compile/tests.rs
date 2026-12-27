@@ -2902,6 +2902,10 @@ fn a_package_file_is_checked() {
             "line 5: P.close_all: rs holds resources, which a call cannot lend inside another value: mark it own",
         ),
         (
+            "provide P {\n    class C { var x: Int }\n    fn make() -> C { C { x: 1 } }\n}\nprovide Q {\n    fn f(c: C) {}\n}\n",
+            "C is not a type a component can pass: an interface's type goes by both names, P.C",
+        ),
+        (
             "provide Points {\n    enum Shape { Dot }\n    fn shape() -> Shape { .Dot }\n}\n",
             "Points.shape and the type Shape would have the same WIT name, shape",
         ),

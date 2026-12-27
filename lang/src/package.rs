@@ -45,14 +45,14 @@
 //!
 //! A `use` line at the top of a `provide` or `interface` block takes a
 //! module's or a library's records and enums into the block's contract
-//! ([`crate::export`]). Such a type is the program's by its own name, as if
-//! the root defined it.
+//! ([`crate::export`]). Such a type is the interface's, as if the block
+//! defined it: `Syntax.Problem` in the root's code outside it.
 //!
 //! Only the root has top-level code that runs. A module's `let`s and
 //! `var`s are set before the root's code, those of the modules it uses
 //! first. A `use` line naming a WIT interface (`use squire:net/Egress`)
-//! goes in each file that calls it, and the package's component imports
-//! them all; a library has none, so using one never gives a program a new
+//! goes in each file that calls it or names its types (`Egress.Connection`),
+//! and the package's component imports them all; a library has none, so using one never gives a program a new
 //! way out: it works with what its caller passes it.
 //!
 //! The tests of `url.sq` can be in `url_test.sq` beside it, and those of the
