@@ -76,7 +76,12 @@ record Choice {
     /// Whether it is one of the function's branches: not a match's arm after its first.
     is_branch: Bool,
     ways: List<Way>,
+    /// If it is an arm of a match: which match's.
+    arm: Option<OfMatch>,
 }
+
+/// The match that an arm is of, and whether the arm only says what its case is.
+record OfMatch { at: Pos, is_plain: Bool }
 
 /// One of the ways it can go.
 record Way {
@@ -149,7 +154,7 @@ fn Function.only_fails(self) -> Bool {
 /// Its choices: for each in any of its copies, one.
 fn Written.choices(self) -> List<Choice> {
     if !self.def.is_comptime() || self.runs.len() == 0 {
-        return choices_in(stmts(self.def.body))
+        return plain_as_one(choices_in(stmts(self.def.body)))
     }
     var found: List<Choice> = []
     var places: Map<(Pos, Str), Int> = Map()
@@ -164,13 +169,41 @@ fn Written.choices(self) -> List<Choice> {
             }
         }
     }
+    plain_as_one(found)
+}
+
+/// The choices, but with the arms of each match that only says what each case is as one. In a
+/// function with comptime parameters, it has to in every copy.
+fn plain_as_one(choices: List<Choice>) -> List<Choice> {
+    var others: Set<Pos> = Set()
+    for choice in choices {
+        if let Some(OfMatch { at, is_plain: false }) = choice.arm {
+            others.insert(at)
+        }
+    }
+    var found: List<Choice> = []
+    var places: Map<Pos, Int> = Map()
+    for choice in choices {
+        let of = match choice.arm { Some(arm) if !others.contains(arm.at) => arm.at, _ => { found.push(choice); continue } }
+        let taken = choice.ways[0].taken
+        if let Some(i) = places.get(of) {
+            found[i] = found[i].with(choice)
+        } else {
+            places.insert(of, found.len())
+            found.push(Choice { at: of, is_branch: true, ways: [Way { taken, what: "the match" }], arm: None })
+        }
+    }
     found
 }
 
 /// It and the same choice in another copy.
 fn Choice.with(self, other: Choice) -> Choice {
     let ways = self.ways.iter().zip(other.ways).map(fn(both) { Way { taken: both.0.taken + both.1.taken, ..both.0 } }).to_list()
-    Choice { ways, ..self }
+    let arm = match (self.arm, other.arm) {
+        (Some(one), Some(two)) => Some(OfMatch { at: one.at, is_plain: one.is_plain && two.is_plain }),
+        _ => None,
+    }
+    Choice { ways, arm, ..self }
 }
 
 fn risk_of(written: Written, went: Went) -> Risk {
@@ -242,20 +275,17 @@ fn choices_in(nodes: List<Node>) -> List<Choice> {
 }
 
 fn Expr.choice(self, at: Pos, ways: List<(Int, Str)>) -> Choice {
-    Choice { at, is_branch: true, ways: ways.iter().map(fn(way) { Way { taken: [(self.note.number, way.0)], what: way.1 } }).to_list() }
+    Choice { at, is_branch: true, arm: None, ways: ways.iter().map(fn(way) { Way { taken: [(self.note.number, way.0)], what: way.1 } }).to_list() }
 }
 
 /// Those of the expression itself.
 fn Expr.choices(self) -> List<Choice> {
     let kind = self.runs()
     if let .Match { arms, form: .Match, .. } = kind {
-        if arms.iter().all(Arm.is_plain) {
-            let taken = (0..arms.len()).iter().map(fn(i) { (self.note.number, arm_taken(i)) }).to_list()
-            return [Choice { at: self.at, is_branch: true, ways: [Way { taken, what: "the match" }] }]
-        }
         var found: List<Choice> = []
         for (i, arm) in arms.iter().enumerate() {
-            found.push(Choice { is_branch: i == 0, ..self.choice(arm.at, [(arm_taken(i), "the arm")]) })
+            let of = Some(OfMatch { at: self.at, is_plain: arm.is_plain() })
+            found.push(Choice { is_branch: i == 0, arm: of, ..self.choice(arm.at, [(arm_taken(i), "the arm")]) })
             if let Some(guard) = arm.guard {
                 found.push(self.choice(guard.at, [(guard_fails(i), "the arm's guard being false")]))
             }
@@ -289,7 +319,11 @@ fn Expr.is_plain(self) -> Bool {
             from_plain && fields.iter().all(fn(field) { field.value.is_plain() })
         }
         .Call { callee, args } => {
-            let makes = callee.kind is .Case(_) || CONVERSIONS.contains(callee.variable().unwrap_or(""))
+            let makes = match callee.kind {
+                .Case(_) => true,
+                .Var(name) => !name.is_local && CONVERSIONS.contains(name.means),
+                _ => false,
+            }
             makes && args.iter().all(fn(arg) { arg.value.is_plain() })
         }
         .Block(body) => body.len() == 1 && match body[0].kind { .Expr(only) => only.is_plain(), _ => false },
