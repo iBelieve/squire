@@ -142,9 +142,9 @@ test "blocks, and a file, can each have a type of one name" {
     let wrong = fn(code: Str) { wrong_with([(0, "", "provide P {{ fn f() {{}} }}\n{code}"), (0, "a", "pub record R {{}}")]) }
     assert_eq(wrong("fn g(x: P.Size) {{}}"), "2:1: P has no type Size")
     assert_eq(wrong("record P.Size {{}}"), "2:8: P.Size is a type of P's, which only its own block can define, as Size")
-    assert_eq(wrong("fn g(x: Host.Size) {{}}"), "2:9: Host is no interface this file names, so Host.Size is no type: it needs a use line for one, like use squire:storage/Files for Files.Folder")
+    assert_eq(wrong("fn g(x: Host.Size) {{}}"), "2:13: Host is no interface this file names, so Host.Size is no type: it needs a use line for one, like use squire:storage/Files for Files.Folder")
     let twice = "provide P {{ use @/a/R; fn f(r: R) {{}} }}\nprovide Q {{ use @/a/R; fn f(r: R) {{}} }}"
-    assert_eq(wrong_with([(0, "", twice), (0, "a", "pub record R {{}}")]), "2:13: R is in another block already: take it out of this use line, and call it P.R here")
+    assert_eq(wrong_with([(0, "", twice), (0, "a", "pub record R {{}}")]), "2:13: R is in another block already: take it out of this use line, and call it P.R here\n2:24: Q has no type R")
 }
 
 test "an interface that two files use is one import" {

@@ -668,24 +668,24 @@ test "what a program serves and needs" {
             "Rng squire:hw 0.1 read Bytes new Rng.read n Int",
         ),
         ("provide A {{ use @/b/{{C, D}}\n fn f(c: C) {{}} }}", "b C D A f A.C A.D A.f c"),
-        ("provide squire:hw/Rng {{ resource Rng {{ n: Int }} }}", "Rng squire:hw n Int"),
-        ("provide squire:hw/Rng {{ resource Queue {{ n: Int }} }}", "Rng squire:hw Queue n Int"),
+        ("provide squire:hw/Rng {{ resource Rng {{ n: Int }} }}", "Rng squire:hw Rng.Rng n Int"),
+        ("provide squire:hw/Rng {{ resource Queue {{ n: Int }} }}", "Rng squire:hw Rng.Queue Queue n Int"),
         ("interface Rng {{ fn read(n: Int) -> Bytes; async fn wait() }}", "Rng read wait Rng.wait Rng.read n Int Bytes Nil"),
         (
             "interface Net {{ resource Socket\n async fn Socket.read(self, n: Int) -> Bytes\n fn open(host: Str) -> Socket\n record Host {{ name: Str }} }}",
-            "Net open Socket.read Socket Host self n Int Bytes read Net.open host Str name",
+            "Net open Net.Socket.read Net.Socket Net.Host Socket Host self n Int Bytes read Net.open host Str name",
         ),
         (
             "interface Net {{ resource Socket }}\nfn f() {{ 5 }}\ninterface Dice {{ fn roll() -> Int }}",
-            "Net Socket Dice roll f Dice.roll Int",
+            "Net Net.Socket Dice roll Socket f Dice.roll Int",
         ),
         ("interface Dice {{ fn roll() -> Int }}\nfn roll() {{ Other.roll() }}", "Dice roll Other Dice.roll Int"),
-        ("interface Net {{ resource Socket }}\nenum Kind {{ Socket, File }}\nfn f() {{ Kind.Socket }}", "Net Socket Kind File f"),
+        ("interface Net {{ resource Socket }}\nenum Kind {{ Socket, File }}\nfn f() {{ Kind.Socket }}", "Net Net.Socket Socket Kind File f"),
         ("provide A {{ fn Str.f(self) {{}} }}", "A Str.f Str self"),
         ("provide A {{ fn List<Int>.f(self) {{}} }}", "A List.f List Int self"),
         ("provide A {{ fn Iter<Option<T>>.f(self) {{}} }}", "A Iter.f Iter Option T self"),
         ("provide A {{ fn List<(K: Ord, List<(V, K)>)>.f<U>(self) {{}} }}", "A List.f List K V Ord U self"),
-        ("interface A {{ resource B }}\ninterface C {{ fn f(b: A.B) }}", "A B C f C.f b Nil"),
+        ("interface A {{ resource B }}\ninterface C {{ fn f(b: A.B) }}", "A A.B C f B C.f b Nil"),
     ], shared: false)
 }
 
