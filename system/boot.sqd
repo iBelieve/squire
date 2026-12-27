@@ -58,12 +58,12 @@ instance "virtio-net" {
 
 instance netstack {
     component: "services/network/netstack.wasm"
-    restart: true
     link clock { from: .Kernel }
     link console { from: .Kernel }
     link entropy { from: .Instance("virtio-rng") }
     link link { from: .Instance("virtio-net") }
     link timer { from: .Kernel }
+    run { background: true }
 }
 
 instance "terminal-shell-egress" {
