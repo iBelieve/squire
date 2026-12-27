@@ -2,10 +2,9 @@
 // tablet's pointer, from an ordinary untrusted component (the graphics
 // milestone).
 //
-// It gets the console and two virtio input devices (both `use` lines are
-// for `virtio:input`, so the kernel links nothing else to them). It asks
-// each device's configuration whether it has absolute axes: the one that
-// does is the pointer, the other the keyboard. It keeps each device's event
+// It gets the console and two virtio input devices, a keyboard and a
+// tablet: each `use` line says which it is for, and the kernel, which tells
+// them apart, links nothing else to it. It keeps each device's event
 // queue full of small buffers; the device writes an event into each, and
 // the driver hands the events out and the buffers back. Input events carry
 // no addresses, so the kernel checks nothing but the usual rules of its
@@ -14,8 +13,8 @@
 // It serves `squire:input/Keyboard` and `squire:input/Pointer`
 // (system/input.sq), and sets both devices up as it starts.
 package squire:virtio-input@0.1.0
-use squire:virtio/Device as First for "virtio:input"
-use squire:virtio/Device as Second for "virtio:input"
+use squire:virtio/Device as KeyboardDevice for "virtio:input/keyboard"
+use squire:virtio/Device as TabletDevice for "virtio:input/tablet"
 use squire:virtio/Dma
 
 // How many events a device can have waiting for the driver: buffers in its
@@ -36,10 +35,8 @@ const SUBSEL = 1
 const SIZE = 2
 const DATA = 8
 
-// `select` values: the name, which event codes of a type it has, and an
-// absolute axis's range.
+// `select` values: the name, and an absolute axis's range.
 const ID_NAME = 0x01
-const EV_BITS = 0x11
 const ABS_INFO = 0x12
 
 // Event types, and the codes the driver reads.
@@ -76,9 +73,8 @@ resource Tablet {
     var buttons: Int,
 }
 
-let first_is_pointer = pointer_is_first()?
-let keyboard = open(!first_is_pointer)?
-let tablet = open_tablet(first_is_pointer)?
+let keyboard = open(is_tablet: false)?
+let tablet = open_tablet()?
 
 provide squire:input/Keyboard {
     fn read(timeout_ns: U64) -> Result<List<KeyEvent>, Str> {
@@ -98,54 +94,39 @@ provide squire:input/Pointer {
     }
 }
 
-// Whichever device: the first or the second. A function per device import
+// Whichever device: the tablet or the keyboard. A function per device import
 // keeps the rest of the driver the same for both.
-fn start(first: Bool) -> Result<List<Queue>, Str> {
+fn start(is_tablet: Bool) -> Result<List<Queue>, Str> {
     // The event queue only: the status queue (keyboard lights) is optional
     // for a driver.
-    if first { First.start(u64(0), [u16(EVENTS)]) } else { Second.start(u64(0), [u16(EVENTS)]) }
+    if is_tablet { TabletDevice.start(u64(0), [u16(EVENTS)]) } else { KeyboardDevice.start(u64(0), [u16(EVENTS)]) }
 }
 
-fn read_config(first: Bool, offset: Int, width: Int) -> Int {
-    int(if first { First.read_config(u32(offset), u8(width)) } else { Second.read_config(u32(offset), u8(width)) })
+fn read_config(is_tablet: Bool, offset: Int, width: Int) -> Int {
+    int(if is_tablet { TabletDevice.read_config(u32(offset), u8(width)) } else { KeyboardDevice.read_config(u32(offset), u8(width)) })
 }
 
-fn write_config(first: Bool, offset: Int, value: Int) {
-    if first {
-        First.write_config(u32(offset), u8(1), u32(value))
+fn write_config(is_tablet: Bool, offset: Int, value: Int) {
+    if is_tablet {
+        TabletDevice.write_config(u32(offset), u8(1), u32(value))
     } else {
-        Second.write_config(u32(offset), u8(1), u32(value))
+        KeyboardDevice.write_config(u32(offset), u8(1), u32(value))
     }
 }
 
 // Show `what`/`sub` in the device's configuration space, and return its
 // size.
-fn select(first: Bool, what: Int, sub: Int) -> Int {
-    write_config(first, offset: SELECT, value: what)
-    write_config(first, offset: SUBSEL, value: sub)
-    read_config(first, offset: SIZE, width: 1)
-}
-
-// Whether the device has absolute axes: a tablet's.
-fn has_axes(first: Bool) -> Bool {
-    select(first, what: EV_BITS, sub: EV_ABS) > 0
-}
-
-// Whether the first device is the pointer: it has absolute axes, and the
-// other does not.
-fn pointer_is_first() -> Result<Bool, Str> {
-    let first = has_axes(true)
-    if first == has_axes(false) {
-        return Err("expected a keyboard and a pointer, and both or neither has absolute axes")
-    }
-    Ok(first)
+fn select(is_tablet: Bool, what: Int, sub: Int) -> Int {
+    write_config(is_tablet, offset: SELECT, value: what)
+    write_config(is_tablet, offset: SUBSEL, value: sub)
+    read_config(is_tablet, offset: SIZE, width: 1)
 }
 
 // The device's name.
-fn name(first: Bool) -> Str {
+fn name(is_tablet: Bool) -> Str {
     var text = bytes(0)
-    for i in 0..select(first, what: ID_NAME, sub: 0) {
-        let b = read_config(first, offset: DATA + i, width: 1)
+    for i in 0..select(is_tablet, what: ID_NAME, sub: 0) {
+        let b = read_config(is_tablet, offset: DATA + i, width: 1)
         // QEMU counts the name's closing NUL.
         if b == 0 {
             break
@@ -159,30 +140,30 @@ fn name(first: Bool) -> Str {
 }
 
 // Start the device, with its event queue full of buffers.
-fn open(first: Bool) -> Result<Events, Str> {
-    var queues = start(first)?
+fn open(is_tablet: Bool) -> Result<Events, Str> {
+    var queues = start(is_tablet)?
     let events = Events { queue: queues.pop() }
     for _ in 0..EVENTS {
         events.give(Dma.allocate(u32(Event.size()))?)
     }
-    print("virtio-input driver ready: {name(first)}")
+    print("virtio-input driver ready: {name(is_tablet)}")
     Ok(events)
 }
 
-fn open_tablet(first: Bool) -> Result<Tablet, Str> {
-    let x_axis = axis(first, ABS_X)?
-    let y_axis = axis(first, ABS_Y)?
-    Ok(Tablet { events: open(first)?, x_axis: x_axis, y_axis: y_axis, x: 0, y: 0, buttons: 0 })
+fn open_tablet() -> Result<Tablet, Str> {
+    let x_axis = axis(ABS_X)?
+    let y_axis = axis(ABS_Y)?
+    Ok(Tablet { events: open(is_tablet: true)?, x_axis: x_axis, y_axis: y_axis, x: 0, y: 0, buttons: 0 })
 }
 
 // The range of the absolute axis `code`: ABS_INFO gives its min, max,
 // fuzz, flat and resolution.
-fn axis(first: Bool, code: Int) -> Result<Axis, Str> {
-    if select(first, what: ABS_INFO, sub: code) < 8 {
+fn axis(code: Int) -> Result<Axis, Str> {
+    if select(is_tablet: true, what: ABS_INFO, sub: code) < 8 {
         return Err("the pointer has no axis {code}")
     }
-    let low = signed32(read_config(first, offset: DATA, width: 4))
-    let high = signed32(read_config(first, offset: DATA + 4, width: 4))
+    let low = signed32(read_config(is_tablet: true, offset: DATA, width: 4))
+    let high = signed32(read_config(is_tablet: true, offset: DATA + 4, width: 4))
     if high <= low {
         return Err("the pointer's axis {code} goes from {low} to {high}")
     }

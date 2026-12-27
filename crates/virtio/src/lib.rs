@@ -37,6 +37,7 @@ extern crate alloc;
 
 mod dma;
 pub mod gpu;
+mod input;
 mod queue;
 mod session;
 pub mod transport;
@@ -91,4 +92,16 @@ pub fn type_name(device_type: u32) -> Option<&'static str> {
         INPUT => "input",
         _ => return None,
     })
+}
+
+/// What kind of `device_type` the device behind `io` is, where the type
+/// alone does not say which driver it needs: `keyboard`, `tablet` or
+/// `mouse` for an input device. None for other types, and for an input
+/// device that is none of these. Only for a device no driver has yet: it
+/// may reset it.
+pub fn subtype_name(device_type: u32, io: &dyn Mmio) -> Option<&'static str> {
+    match device_type {
+        device_type::INPUT => input::subtype(io),
+        _ => None,
+    }
 }

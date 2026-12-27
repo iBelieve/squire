@@ -210,8 +210,8 @@ instance "virtio-input" {
     component: "services/graphics/drivers/virtio-input.wasm"
     restart: true
     link console { from: .Kernel }
-    link first { from: .Device("virtio-input") }
-    link second { from: .Device("virtio-input-2") }
+    link "keyboard-device" { from: .Device("virtio-input-keyboard") }
+    link "tablet-device" { from: .Device("virtio-input-tablet") }
 }
 
 instance compositor {

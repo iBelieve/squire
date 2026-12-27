@@ -1,7 +1,6 @@
 // Tests of virtio-input.sq.
 
-// A tablet's configuration, which the driver asks for its axes. The second
-// device is the keyboard, unless `tablet_second`.
+// A device's configuration: its name, and a tablet's axes.
 class Config {
     is_tablet: Bool,
     var select: Int,
@@ -12,7 +11,6 @@ class Config {
 fn answer(config: Config, offset: Int) -> Int {
     let s = config.select
     if offset == SIZE {
-        if s == EV_BITS && config.subsel == EV_ABS { return if config.is_tablet { 1 } else { 0 } }
         if s == ABS_INFO { return if config.is_tablet { 20 } else { 0 } }
         if s == ID_NAME { return 6 }
         return 0
@@ -42,12 +40,11 @@ fn queue_of(device: Int, queue_sizes: List<U16>) -> Result<List<Queue>, Str> {
     Ok([Queue { device, buffers: [] }])
 }
 
-// The first device. Its queue hands the driver the events of `coming`, one
+// The tablet. Its queue hands the driver the events of `coming`, one
 // for each buffer it has, and those of `later` once the driver waits.
-fake First {
-    var tablet_second = false
-    var first = Config { is_tablet: true, select: 0, subsel: 0 }
-    var second = Config { is_tablet: false, select: 0, subsel: 0 }
+fake TabletDevice {
+    let tablet_config = Config { is_tablet: true, select: 0, subsel: 0 }
+    let keyboard_config = Config { is_tablet: false, select: 0, subsel: 0 }
     var coming: List<List<Bytes>> = [[], []]
     var later: List<List<Bytes>> = [[], []]
     var waits: List<U64> = []
@@ -56,9 +53,9 @@ fake First {
 
     fn start(_features: U64, queue_sizes: List<U16>) -> Result<List<Queue>, Str> { queue_of(0, queue_sizes) }
 
-    fn read_config(offset: U32, _width: U8) -> U32 { u32(answer(first, int(offset))) }
+    fn read_config(offset: U32, _width: U8) -> U32 { u32(answer(tablet_config, int(offset))) }
 
-    fn write_config(offset: U32, _width: U8, value: U32) { set(first, offset: int(offset), value: int(value)) }
+    fn write_config(offset: U32, _width: U8, value: U32) { set(tablet_config, offset: int(offset), value: int(value)) }
 
     fn Queue.submit(self, own chain: List<Part>) -> U32 {
         assert_eq(chain.len(), 1)
@@ -82,12 +79,12 @@ fake First {
     }
 }
 
-fake Second {
+fake KeyboardDevice {
     fn start(_features: U64, queue_sizes: List<U16>) -> Result<List<Queue>, Str> { queue_of(1, queue_sizes) }
 
-    fn read_config(offset: U32, _width: U8) -> U32 { u32(answer(second, int(offset))) }
+    fn read_config(offset: U32, _width: U8) -> U32 { u32(answer(keyboard_config, int(offset))) }
 
-    fn write_config(offset: U32, _width: U8, value: U32) { set(second, offset: int(offset), value: int(value)) }
+    fn write_config(offset: U32, _width: U8, value: U32) { set(keyboard_config, offset: int(offset), value: int(value)) }
 }
 
 fake Dma {
@@ -131,18 +128,8 @@ test "the pointer gives its state at each group's end, scaled" {
 }
 
 test "names are read up to their end" {
-    assert_eq(name(true), "Tab!")
-    assert_eq(name(false), "Keys")
-}
-
-test "the tablet is the device with axes, whichever it is" {
-    assert_eq(pointer_is_first()?, true)
-    first = Config { is_tablet: false, select: 0, subsel: 0 }
-    second = Config { is_tablet: true, select: 0, subsel: 0 }
-    assert_eq(pointer_is_first()?, false)
-    second = Config { is_tablet: false, select: 0, subsel: 0 }
-    assert_eq(pointer_is_first(), Err("expected a keyboard and a pointer, and both or neither has absolute axes"))
-    assert_eq(axis(false, ABS_X).map(fn(_) { nil }), Err("the pointer has no axis 0"))
+    assert_eq(name(is_tablet: true), "Tab!")
+    assert_eq(name(is_tablet: false), "Keys")
 }
 
 test "an event too short is dropped, and its buffer given back" {

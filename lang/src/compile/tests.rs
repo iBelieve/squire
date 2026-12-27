@@ -3376,20 +3376,20 @@ fn calls() -> U32 {
 }
 
 #[test]
-fn a_world_s_resources_drop_as_in_the_repl() {
+fn a_world_s_resources_drop_as_in_a_program() {
     let source = std::fs::read_to_string(world_dir().join("drops.sq")).unwrap();
     let printed = world_prints(&source, &[("swap", vec![]), ("swap", vec![])]);
     assert_eq!(
         printed,
         [
             "closing made",
-            "started",
             "closing first",
-            "swapped",
+            "started",
             "closing second",
-            "closing third",
             "swapped",
+            "closing third",
             "closing fourth",
+            "swapped",
             "closing third",
         ]
     );

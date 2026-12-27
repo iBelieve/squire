@@ -26,6 +26,7 @@ pub fn Program.defined(self) -> Defined {
 pub fn Program.reset(self, to: Defined) {
     for global in self.globals.values() {
         global.value = None
+        global.has_ended = false
     }
     for (global, value) in to.values {
         global.value = value

@@ -68,9 +68,9 @@ print("end")
 > then
 > after
 > closing made
-> end
 > closing old
 > closing new
+> end
 > closing x
 > closing y
 ---

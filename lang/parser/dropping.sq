@@ -9,23 +9,12 @@ use @/shapes/Case
 use @/types/{Ty, function}
 use @/ops/DROP
 
-/// The two lists of what a program owes a drop to later. Each is an array and a length, in
-/// the runtime's globals.
-pub enum Owed {
-    /// Resources whose owner is done with them, but which something still uses: dropped once
-    /// nothing does.
-    Unowned,
-    /// What globals held before they were given new values: dropped when the program ends, or
-    /// the call of a component's export.
-    Retired,
-}
-
-/// The globals of such a list.
+/// The runtime's globals for a list of what is to drop: an array and a length. What waits
+/// (`owed_unowned`) are resources whose owner is done with them, but which something still
+/// uses: they drop once nothing does.
 record OwedList { items: Int, size: Int }
 
 fn Builder.owed_list(self, name: Str) -> OwedList { OwedList { items: self.rt_global(name), size: self.rt_global("{name}_len") } }
-
-fn Owed.list(self, m: Builder) -> OwedList { m.owed_list(match self { .Unowned => "owed_unowned", .Retired => "owed_retired" }) }
 
 // Failures.
 
@@ -205,7 +194,7 @@ fn Gen.wait_if_used(self, ty: Ty, value: Int) -> Result<Nil, Str> {
         self.emit_all([.I32(1), ELSE])
     }
     let later = self.c.drop_any(ty)?
-    let owe = self.c.owe(.Unowned)
+    let owe = self.c.owe()
     self.emit(.LocalGet(value))
     self.run("is_used")
     if is_list {
@@ -300,8 +289,8 @@ pub fn Compiler.drop_any(self, ty: Ty) -> Result<Int, Str> {
 
 // What is owed.
 
-/// The function that adds a value and the function that drops it to a list of what is owed.
-pub fn Compiler.owe(self, which: Owed) -> Int { self.push_owed(match which { .Unowned => "owe unowned", .Retired => "owe retired" }, which.list(self.m)) }
+/// The function that adds a value and the function that drops it to the list of what waits.
+pub fn Compiler.owe(self) -> Int { self.push_owed("owe", self.m.owed_list("owed_unowned")) }
 
 fn Compiler.push_owed(self, kind: Str, to: OwedList) -> Int {
     let OwedList { items, size } = to
@@ -323,13 +312,13 @@ fn Compiler.push_owed(self, kind: Str, to: OwedList) -> Int {
     })
 }
 
-/// The function that drops what a list of what is owed holds, in order. It gives the first
-/// failure's message (or null), for the caller to throw.
-pub fn Compiler.settle(self, which: Owed) -> Int {
-    let OwedList { items, size } = which.list(self.m)
+/// The function that drops what waits, in order: what is still in use waits again. It gives the
+/// first failure's message (or null), for the caller to throw.
+pub fn Compiler.settle(self) -> Int {
+    let OwedList { items, size } = self.m.owed_list("owed_unowned")
     let string = Val.Ref(self.m.rt_type("bytes"))
     let list_ty = self.m.rt_type("owed_list")
-    self.small_helper(match which { .Unowned => "settle unowned", .Retired => "settle retired" }, [], Some(string), fn(gen) {
+    self.small_helper("settle", [], Some(string), fn(gen) {
         let first = gen.local(string)
         let i = gen.local(.I32)
         let end = gen.local(.I32)

@@ -36,12 +36,8 @@ fn component(path: Str, imports: List<Str> = [], exports: List<Str> = []) -> Com
 
 /// `INTERFACE`, `INTERFACE for ID`, `optional INTERFACE`, `every INTERFACE`, or
 /// `INTERFACE with every INTERFACE` for one it has types from. More can follow,
-/// after `with`. `NAME = ` before any of them names the import.
+/// after `with`.
 fn import_of(text: Str) -> Import {
-    if let Some((name, rest)) = text.split_once(" = ") {
-        let import = import_of(rest)
-        return Import { name, interface: import.interface, every: import.every, types_of: import.types_of, optional: import.optional, device: import.device }
-    }
     let parts = text.split(" with every ")
     let optional = parts[0].starts_with("optional ")
     let every = parts[0].starts_with("every ")
@@ -314,20 +310,6 @@ test "devices are for drivers" {
     assert_eq(error([storage(), driver(DISK)], "start shell"), "the device for virtio:blk is linked to virtio-blk already")
     assert_eq(error([driver(LAUNCHER)], "start shell {{ give Launcher }}"), "Launcher is restricted, and a driver is given nothing restricted")
     assert_eq(error([app("shell", [POWER])], "start shell"), "Power is restricted: it needs `give Power` under `start shell`, init.sqd: line 1")
-}
-
-// An input driver with two imports for virtio:input gets the kernel's first
-// and second input device.
-test "a driver can have two devices of a kind" {
-    let input = "squire:virtio/device@0.1.0 for virtio:input"
-    let services = [service("shell", [
-        component("shell/shell", imports: [BLOCK], exports: ["run"]),
-        component("shell/drivers/input", imports: ["first = {input}", "second = {input}"], exports: [BLOCK]),
-    ])]
-    assert_eq(links_of("input", services, "start shell"), [
-        r#"link first { from: .Device("virtio-input") }"#,
-        r#"link second { from: .Device("virtio-input-2") }"#,
-    ])
 }
 
 // A driver uses what services provide, not the insides of its own.

@@ -105,7 +105,7 @@ fn file(name: Str) -> File { File { name } }
     for x in xs { print(x.name) }
 }
 ---
-// A list that ends while its item is given a value has no items then.
+// A list that ends while its item is given a value does so once it has that.
 resource File { name: Str }
 fn File.drop(self) { print("closing {self.name}") }
 fn file(name: Str) -> File { File { name } }
