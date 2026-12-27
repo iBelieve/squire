@@ -21,8 +21,8 @@
 //!
 //! A session also lasts while a stream has an end in the instance's store
 //! (see `stream.rs`), since what is at that end may be a task that goes on
-//! after its call returned; and while any task of the instance is left, such
-//! as one that it started as it launched, for as long as that goes on. So does
+//! after its call returned; and while any task of the instance is left, or its
+//! `run` goes on in the background (see `background.rs`). So does
 //! the session of a callee that has no async functions, whose calls are all
 //! direct. With nothing else to do, it lets those have the
 //! instance who wait to call it directly: they run its event loop too.
@@ -341,7 +341,7 @@ impl<U: Send + 'static> Queue<U> {
         }
     }
 
-    fn closed(&self) -> bool {
+    pub(crate) fn closed(&self) -> bool {
         self.state.lock().closed
     }
 
@@ -412,7 +412,7 @@ type Work<'a> = Pin<Box<dyn Future<Output = Result<(u64, Vec<Val>)>> + Send + 'a
 /// Do what is in `queue` with the instance running now, until nothing is
 /// left to do, someone waits to call it directly, nobody holds the callee, or
 /// it traps. The calls that were `open` then stay there. Gives whether the
-/// instance has tasks left.
+/// instance has tasks left, its `run` in the background included.
 async fn run<U: Send + 'static>(
     queue: &Arc<Queue<U>>,
     scheduler: &Handle,
@@ -421,7 +421,14 @@ async fn run<U: Send + 'static>(
 ) -> Result<bool> {
     let gone = live.gone();
     let generation = live.generation;
-    let Some(running) = &mut live.running else {
+    let Live {
+        running,
+        funcs,
+        supervisor,
+        background,
+        ..
+    } = live;
+    let Some(running) = running else {
         while let Some(request) = queue.next(Waker::noop()) {
             if let Request::Call(call) = request {
                 let _ = call.reply.send(Err(gone.clone()));
@@ -434,8 +441,9 @@ async fn run<U: Send + 'static>(
         instance,
         resources: types,
         streams,
+        run,
     } = running;
-    let (instance, funcs) = (*instance, &live.funcs);
+    let instance = *instance;
     store
         .run_concurrent(async |accessor| {
             let mut work = FuturesUnordered::<Work<'_>>::new();
@@ -447,6 +455,13 @@ async fn run<U: Send + 'static>(
             let mut counts: BTreeMap<u64, Counted> = BTreeMap::new();
             let mut last = 0;
             let mut step = |cx: &mut Context<'_>| loop {
+                if let Some(end) = run.ended(cx.waker()) {
+                    // (This may let go of the callee.)
+                    *background = None;
+                    if let Some(supervisor) = supervisor {
+                        supervisor.ran(end);
+                    }
+                }
                 while let Some(request) = queue.next(cx.waker()) {
                     last += 1;
                     let number = last;
@@ -528,8 +543,8 @@ async fn run<U: Send + 'static>(
                     Poll::Ready(Some(Err(trap))) => return Poll::Ready(Err(trap)),
                     Poll::Ready(None) => {
                         let has_open = streams.wait(cx.waker());
-                        let has_tasks = accessor.poll_no_interesting_tasks(cx).is_pending();
-                        // (Asked once there are wakers for all three.)
+                        let has_tasks = accessor.poll_no_interesting_tasks(cx).is_pending() || run.is_going();
+                        // (Asked once there are wakers for all four.)
                         return match (has_open || has_tasks) && !queue.is_waited_for() {
                             true => Poll::Pending,
                             false => Poll::Ready(Ok(has_tasks)),

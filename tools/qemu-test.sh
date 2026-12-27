@@ -674,6 +674,7 @@ expected_boot=(
     "[init] started virtio-net (restarts if it traps): console <- kernel, device <- kernel virtio-net"
     "wasm: netstack ("
     "[init] started netstack (restarts if it traps): clock <- kernel, console <- kernel, entropy <- virtio-rng, link <- virtio-net, timer <- kernel"
+    "[init] spawned netstack"
     "wasm: egress ("
     "[init] started terminal-shell-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng, sockets <- netstack, wall-clock <- kernel"
     "[terminal-shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"
@@ -685,7 +686,7 @@ expected_boot=(
     "wasm: shell ("
     "[init] started terminal-shell (restarts if it traps): clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- terminal-shell-http, launcher <- kernel, power <- kernel, repl <- lang, todos <- todo, zones <- store"
     "wasm: terminal ("
-    "[init] started terminal: console <- kernel, port <- pl011, shells <- terminal-shell"
+    "[init] started terminal (restarts if it traps): console <- kernel, port <- pl011, shells <- terminal-shell"
     "[init] spawned terminal"
     # Copying files over SSH.
     "wasm: sftp ("
@@ -696,11 +697,11 @@ expected_boot=(
     "[init] started ssh-shell-http (restarts if it traps): clock <- kernel, egress <- ssh-shell-egress, timer <- kernel"
     "[init] started ssh-shell (restarts if it traps): clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- ssh-shell-http, launcher <- kernel, power <- kernel, repl <- lang, todos <- todo, zones <- store"
     "wasm: ssh ("
-    "[init] started ssh: clock <- kernel, console <- kernel, entropy <- virtio-rng, listen <- netstack, sftp <- sftp, shells <- ssh-shell, timer <- kernel"
+    "[init] started ssh (restarts if it traps): clock <- kernel, console <- kernel, entropy <- virtio-rng, listen <- netstack, sftp <- sftp, shells <- ssh-shell, timer <- kernel"
     "[init] spawned ssh"
     # What sets the clock of a machine that has none.
     "wasm: time ("
-    "[init] started time: clock <- kernel, console <- kernel, entropy <- virtio-rng, set-clock <- kernel, sockets <- netstack, timer <- kernel, wall-clock <- kernel"
+    "[init] started time (restarts if it traps): clock <- kernel, console <- kernel, entropy <- virtio-rng, set-clock <- kernel, sockets <- netstack, timer <- kernel, wall-clock <- kernel"
     "[init] spawned time"
 )
 
@@ -766,7 +767,7 @@ expected_shell=(
     "[pl011] read: error: assert: Ctrl-\\ typed"
     "wasm: pl011 trapped: "
     "[pl011] PL011 driver ready"
-    "wasm: restarted pl011 (1 of at most 5 restarts a minute), running "
+    "wasm: restarted pl011, running "
     "[terminal] lost the serial port, trying again: pl011 trapped: "
     "still here"
     # storage
@@ -820,9 +821,9 @@ expected_demos=(
     "[ping-fused] calls to pong, in ns per call"
     "[init] ping-fused finished"
     "wasm: compiled spinner ("
-    "[init] started spinner-1: console <- kernel, clock <- kernel"
+    "[init] started spinner-1 (restarts if it traps): console <- kernel, clock <- kernel"
     "[init] spawned spinner-1"
-    "[init] started spinner-2: console <- kernel, clock <- kernel"
+    "[init] started spinner-2 (restarts if it traps): console <- kernel, clock <- kernel"
     "[init] spawned spinner-2"
     "wasm: compiled beat ("
     "[init] started beat: console <- kernel, timer <- kernel"
@@ -861,14 +862,16 @@ expected_tests=(
     "[rogue] asking the device to write 4096 bytes into a 16-byte buffer"
     "wasm: reset virtio-rng-2 as its driver went (requests in flight: 0)"
     "wasm: rogue trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)"
-    "wasm: restarted rogue (1 of at most 5 restarts a minute)"
+    "wasm: restarted rogue"
     "[rogue] reading a buffer the device has, through its old handle"
     "wasm: reset virtio-rng-2 as its driver went (requests in flight: 1)"
     "wasm: rogue trapped: unknown handle index"
-    "wasm: restarted rogue (2 of at most 5 restarts a minute)"
+    "wasm: rogue starts again in 1 s"
+    "wasm: restarted rogue"
     "[rogue] trapping while the device has a buffer"
     "wasm: reset virtio-rng-2 as its driver went (requests in flight: 1)"
-    "wasm: restarted rogue (3 of at most 5 restarts a minute)"
+    "wasm: rogue starts again in 2 s"
+    "wasm: restarted rogue"
     "[rogue] read 64 bytes of entropy through the queue"
     "[init] cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already"
     "[init] cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0"
@@ -881,6 +884,7 @@ expected_tests=(
     "[nic-2] virtio-net driver ready: MAC "
     "[init] started nic-2 (restarts if it traps): console <- kernel, device <- kernel virtio-net-2"
     "[init] started net-2 (restarts if it traps): console <- kernel, clock <- kernel, entropy <- rng-3, link <- nic-2, timer <- kernel"
+    "[init] spawned net-2"
     "[init] started test-egress: console <- kernel, clock <- kernel, wall-clock <- kernel, entropy <- rng-3, sockets <- net-2"
     "[test-egress] configured: 2 grants, 1 extra roots, DNS from 10.0.2.2:$dns_port"
     "[init] started test-http (restarts if it traps): clock <- kernel, egress <- test-egress, timer <- kernel"
@@ -1281,7 +1285,7 @@ tests_machine() {
     ssh_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
     testnet=",hostfwd=tcp:127.0.0.1:$ssh_port-:22"
     first_boot tests "$tests_graphs" "${expected_tests[@]}"
-    # The network stack gets its address as it launches, before anything that
+    # The network stack gets its address from boot on, before anything that
     # uses the network starts.
     expect_in_order "[init] started net-2 " \
         "[net-2] address 10.0.2.15/24 from DHCP, gateway 10.0.2.2, DNS 10.0.2.3" \

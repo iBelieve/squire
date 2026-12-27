@@ -28,7 +28,8 @@ pub record Setup {
     /// open: calls between them do not go through the kernel.
     plug: List<Str> = []
     /// Whether a fresh instance, linked the same way, takes its place when it
-    /// traps. Without this, one that traps stays stopped.
+    /// traps. Without this, one that traps stays stopped, unless it runs in the
+    /// background.
     restart: Bool = false
     /// Whether the kernel keeps what it compiles from then on in the
     /// instance's compile cache (a store's), and looks there first, so that
@@ -76,10 +77,16 @@ pub record Run {
     /// the image has no such file, the instance does not run, and that is not
     /// a failure.
     config: Option<Str> = None
-    /// Whether it runs in a task of its own, alongside what comes after and
-    /// for as long as it likes. Otherwise init waits for it to return.
+    /// Whether it goes on in the background, for as long as it likes, beside
+    /// what comes after and the calls the instance serves. If the instance
+    /// traps, a fresh one takes its place, and has this call made again; one
+    /// that returns, with an error or not, is over. Otherwise init waits for it
+    /// to return.
     background: Bool = false
 }
+
+/// Whether a fresh instance takes its place when it traps.
+pub fn Setup.restarts(self) -> Bool { self.restart || self.run.iter().any(fn(call) { call.background }) }
 
 /// The link, for init's log.
 pub fn Wire.text(self) -> Str {

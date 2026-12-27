@@ -5,7 +5,7 @@
 // sequence numbers and ports that strangers cannot guess. It serves
 // `squire:net/Sockets` (system/net.sq), connections and datagrams out, and
 // `squire:net/Listen`, connections from outside. It gets its address from DHCP
-// as it launches. The driver and entropy are optional: on a machine
+// as it starts to run. The driver and entropy are optional: on a machine
 // without their devices the stack is there, and its calls return errors that
 // say what is missing.
 //
@@ -14,8 +14,8 @@
 // send (wire.sq). This file has the rest: it moves frames between them and the
 // driver, and waits.
 //
-// Two tasks run the stack from when it launches, whether or not anyone
-// calls: one takes in frames as they come, the other does what is due by
+// Its `run` goes on in the background from boot on, whether or not anyone
+// calls: one loop takes in frames as they come, the other does what is due by
 // the clock. A call that waits only looks at what they did. When nothing comes
 // and nothing is due, both sleep.
 //
@@ -185,14 +185,14 @@ fn first_stack() -> Option<Stack> {
     None
 }
 
-/// Run the stack, forever.
-fn run_stack() {
+/// Run the stack, forever, if the machine has what it needs. The calls say what
+/// is missing if not.
+fn run(_args: List<Str>) -> Result<Nil, Str> {
     if let Some(stack) = await first_stack() {
         let _ = await at_once([fn() { await take_frames(stack) }, fn() { await keep_time(stack) }])
     }
+    Ok(nil)
 }
-
-let _running = start run_stack()
 
 /// Wait until `is_ready` says so, for `WAIT` at most, while the stack runs.
 fn wait(stack: Stack, is_ready: sync fn() -> Bool) -> Result<Nil, Str> {

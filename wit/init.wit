@@ -80,8 +80,9 @@ interface kernel {
     /// Leave it stopped: calls to it fail from then on.
     stop,
     /// Start a fresh instance of the same component in its place, linked
-    /// the same way, so that later calls reach it. Up to 5 times a minute;
-    /// after that it stays stopped.
+    /// the same way, so that later calls reach it. That is at once, but one
+    /// that keeps trapping waits longer each time: 1 second, 2, 4 and so on, up
+    /// to a minute, until it has run for a minute. Calls fail while it waits.
     restart,
   }
 
@@ -105,36 +106,35 @@ interface kernel {
     /// Start an instance of `component` called `name` (the console labels
     /// its lines with it). `links` says who provides each of its imports.
     /// Every import needs exactly one link: a component can use nothing it
-    /// was not given. A spawned instance cannot provide links (see
-    /// `spawn`), and a name stays taken while an instance with it is alive,
-    /// spawned ones included. If the component exports
-    /// `squire:lifecycle/lifecycle`, its `start` runs first. `started` says
+    /// was not given. A name stays taken while an instance with it is alive.
+    /// If the component exports `squire:lifecycle/lifecycle`, its `start` runs first. `started` says
     /// whether it runs now; an error is for a component that does not
     /// compile, or links that are wrong. `on-trap` says what happens if it traps; a restarted
-    /// instance runs that `start` again (if it fails, the instance stays
-    /// stopped) and serves calls, but does not `run` again.
+    /// instance runs that `start` again (if it fails, that counts as a trap),
+    /// and what `spawn` runs.
     start: static func(name: string, component: borrow<component>, links: list<link>, on-trap: on-trap) -> result<tuple<instance, started>, string>;
 
     /// Call its `run` export (from the `squire:console/app` world) with
     /// `args`, and wait for it to return. Other tasks run meanwhile. A trap
     /// in it is an error too, and after one the instance is stopped or
     /// restarted, as its `on-trap` says. Waits for calls the instance is
-    /// serving to finish first. An error if it runs in a task of its own
-    /// (`spawn`).
+    /// serving to finish first, and for one that restarts later to do so. An
+    /// error if it runs in the background (`spawn`).
     run: func(args: list<string>) -> result<_, string>;
 
-    /// Like `run`, but in a task of its own, without waiting: the kernel's
-    /// scheduler runs it alongside everything else, for as long as it runs
-    /// (forever, for a loop that never ends). The kernel reports on the
-    /// console when it returns, fails or traps. The instance is busy until
-    /// then, so it cannot serve calls: nothing can be linked to it, and an
-    /// instance that has callers linked to it cannot be spawned. An error
-    /// then, if it is spawned already, or if it is not an app.
+    /// Like `run`, but in the background, without waiting: it goes on beside
+    /// everything else for as long as it likes, also beside the calls that the
+    /// instance serves (an async function lets others run whenever it waits).
+    /// If the instance traps and restarts, as its `on-trap` says, the fresh one
+    /// has its `run` called again, with the same `args`. Once it returns, it is
+    /// over, with an error or not, and the instance only serves calls. The
+    /// kernel reports on the console when it returns, fails or traps. An error
+    /// if it runs in the background already, or is not an app.
     spawn: func(args: list<string>) -> result<_, string>;
 
     /// Another handle to the same instance, to link others to it. The
     /// instance stops once every handle to it is gone and nothing is linked
-    /// to it, unless it was spawned. An error if there are too many.
+    /// to it, unless it runs in the background. An error if there are too many.
     share: func() -> result<instance, string>;
   }
 
