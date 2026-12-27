@@ -490,12 +490,12 @@ impl Ran {
             wait_ns,
             seen: seen.clone(),
         };
-        let (store, first) = instance(&scheduler, &engine, &runner, &[]).await?;
+        let (store, first) = instance(&scheduler, &engine, runner, &[]).await?;
         let links = Some((|data| &mut data.links) as squire_link::GetLinks<Data>);
-        let runner = Callee::new("runner", store, first, &runner, Some(Box::new(supervisor)), links);
+        let runner = Callee::new("runner", store, first, runner, Some(Box::new(supervisor)), links);
         // Someone can be linked to it before it runs.
         let providers = [("test:runner/runner@0.1.0", &runner)];
-        let (store, instance) = instance(&scheduler, &engine, &asker, &providers).await?;
+        let (store, instance) = instance(&scheduler, &engine, asker, &providers).await?;
         let args = vec!["runner".into(), "7".into()];
         runner
             .run_in_background(&scheduler, args)

@@ -29,8 +29,9 @@
 //!
 //! Init also says what happens when an instance traps: it stays stopped, or a
 //! fresh instance of the same component, linked the same way, takes its
-//! place, and runs what the last one ran in the background. Init can link a driver to a device ([`crate::devices`]), which the
-//! instance holds until it is gone. And it says where compiled components are
+//! place, and runs what the last one ran in the background. Init can link a
+//! driver to a device ([`crate::devices`]), which the instance holds until it
+//! is gone. And it says where compiled components are
 //! kept across reboots: `keep-compiled` names the store.
 
 use crate::compiler::Compiler;

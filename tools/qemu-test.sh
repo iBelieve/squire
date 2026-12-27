@@ -1145,7 +1145,7 @@ shell_machine() {
         has_line "$shell_line" || fail "expected the shell's line \"$shell_line\" whole"
     done
     # The driver trapped once and was restarted once.
-    [[ $(grep -c "^wasm: restarted pl011 " <<<"$serial") -eq 1 ]] || fail "expected one restart of the driver"
+    [[ $(grep -c "^wasm: restarted pl011," <<<"$serial") -eq 1 ]] || fail "expected one restart of the driver"
     # The shell stopped the spinner it spawned (its line and the kernel's may
     # come in either order).
     has_line "stopping spinner: it stops at the next timer tick it runs in" || fail "expected the shell to stop spinner"

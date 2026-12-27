@@ -41,9 +41,9 @@
 //! to give it. The callee's [`Supervisor`] then decides whether a fresh
 //! instance of the same component takes its place, and when; calls after that
 //! reach the fresh instance, and those before it fail the same way as the call
-//! that trapped. A `run` in the background is called again there. Resources the caller held in the instance that trapped
-//! are gone with it: using one fails the call, and dropping one does
-//! nothing.
+//! that trapped. A `run` in the background is called again there. Resources
+//! the caller held in the instance that trapped are gone with it: using one
+//! fails the call, and dropping one does nothing.
 //!
 //! A link is to a callee's place, which can be empty from the start
 //! ([`Callee::empty`]): the machine lacks the device it drives, say. Calls
@@ -99,6 +99,7 @@ use background::{Background, Run};
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use core::task::Waker;
 use squire_sched::{Handle, MutexGuard, OwnedMutexGuard};
 use stream::{Passing, Side, Streams};
 use wasmtime::component::types::{ComponentFunc, ComponentItem, Type};
@@ -531,14 +532,20 @@ impl<U: Send + 'static> Live<U> {
 
     /// Its instance trapped with `error` (in a call to it, or in a call
     /// made with [`Live::running`]): drop it, and have the supervisor
-    /// decide whether a fresh one takes its place, and when. Returns a message for
-    /// whoever called it.
+    /// decide whether a fresh one takes its place, and when. Returns a
+    /// message for whoever called it.
     pub async fn trapped(&mut self, error: Error) -> String {
         let message = format!("{} trapped: {}", self.name, error.root_cause());
         // The store goes first, and with it what it held (such as a
         // device), so that a fresh instance can have it.
+        let mut end = None;
         if let Some(running) = self.running.take() {
             running.streams.fail(&message);
+            // It may have returned before the trap, with nobody told yet.
+            end = running.run.ended(Waker::noop());
+        }
+        if let Some(end) = end {
+            self.background_ended(end);
         }
         self.generation += 1;
         self.stopped = message.clone();
