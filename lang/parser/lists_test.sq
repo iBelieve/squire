@@ -33,7 +33,7 @@ test "each kind of list has functions of its own, made once" {
     assert_eq(array, list_ty + 1)
 }
 
-test "an empty list has room" {
+test "empty lists have one array" {
     let gen = small_gen()
     let empty = fn(ty: Ty) {
         gen.code = []
@@ -42,8 +42,8 @@ test "an empty list has room" {
     }
     let ty = Ty.List(.Bool)
     let (list_ty, array, _) = gen.c.list_parts(ty)?
-    assert_eq(empty(ty)?, [.I32(0), .I32(4), new_array(array), .I32(0), .New(list_ty)])
-    assert_eq((empty(.Bytes)?.len(), empty(.Tuple([INT, ty]))?.len()), (2, 7))
+    assert_eq(empty(ty)?, [.I32(0), gen.c.no_items(array), .I32(0), .New(list_ty)])
+    assert_eq((empty(.Bytes)?.len(), empty(.Tuple([INT, ty]))?.len()), (2, 6))
     assert_eq(empty(.Bool), Err("a Bool cannot be empty"))
 }
 

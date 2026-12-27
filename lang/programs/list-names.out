@@ -133,3 +133,6 @@ error: assert: lists can hold at most 268435456 items
 1048576
 ---
 907
+---
+[1] [2] [3, 1] Map { "a": [4], "b": [] }
+[5] [] []

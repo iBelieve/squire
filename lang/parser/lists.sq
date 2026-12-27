@@ -190,7 +190,7 @@ pub fn Gen.empty(self, ty: Ty) -> Result<Nil, Str> {
         return Ok(nil)
     }
     match self.c.shapes.shape_of(ty) {
-        Some(.List { ty: list_ty, array }) => self.emit_all([.I32(0), .I32(4), new_array(array), .I32(0), .New(list_ty)]),
+        Some(.List { ty: list_ty, array }) => self.emit_all([.I32(0), self.c.no_items(array), .I32(0), .New(list_ty)]),
         // A Map's lists and how many keys it has, or a Set's Map.
         Some(.Record { ty: struct_ty, fields }) => {
             for (_, field) in fields {
@@ -246,10 +246,14 @@ pub fn Compiler.list_push(self, ty: Ty) -> Result<Int, Str> {
         gen.emit_all([.ArrayLen, I32_GE_U])
         gen.when(fn() {
             // Twice as big, and room for a few more.
-            gen.emit_all([.LocalGet(n), .I32(2), I32_MUL, .I32(4), I32_ADD, new_array(array), .LocalTee(grown), .I32(0)])
-            gen.items(ty: list_ty, at: 0)
-            gen.emit_all([.I32(0), .LocalGet(n)])
-            gen.copy_items(array)
+            gen.emit_all([.LocalGet(n), .I32(2), I32_MUL, .I32(4), I32_ADD, new_array(array), .LocalSet(grown), .LocalGet(n)])
+            // Copying nothing takes time too, and many lists start with a push.
+            gen.when(fn() {
+                gen.emit_all([.LocalGet(grown), .I32(0)])
+                gen.items(ty: list_ty, at: 0)
+                gen.emit_all([.I32(0), .LocalGet(n)])
+                gen.copy_items(array)
+            })
             gen.emit_all([.LocalGet(0), .LocalGet(grown), .Set { ty: list_ty, field: 1 }])
         })
         gen.items(ty: list_ty, at: 0)
@@ -427,7 +431,9 @@ pub fn Compiler.list_slice(self, ty: Ty) -> Result<Int, Str> {
             gen.emit(EXTEND_U)
             gen.run("fail_slice")
         })
-        gen.emit_all([.LocalGet(2), .LocalGet(1), I64_SUB, WRAP, .LocalTee(n), new_array(array), .LocalTee(out), .I32(0)])
+        gen.emit_all([.LocalGet(2), .LocalGet(1), I64_SUB, WRAP, .LocalTee(n), I32_EQZ])
+        gen.when(fn() { gen.emit_all([.I32(0), self.no_items(array), .I32(0), .New(list_ty), RETURN]) })
+        gen.emit_all([.LocalGet(n), new_array(array), .LocalTee(out), .I32(0)])
         gen.items(ty: list_ty, at: 0)
         gen.emit_all([.LocalGet(1), WRAP, .LocalGet(n)])
         gen.copy_items(array)

@@ -95,9 +95,15 @@ test "a struct within one that nothing reads is not needed" {
 }
 
 test "there is room for only so many locals" {
-    let find = fn(locals: Int) {
-        let code = MAKES + [.LocalGet(1), .Get { ty: PAIR, field: 1 }, DROP]
+    let find = fn(locals: Int, makes: Int) {
+        var code: List<Op> = []
+        for _ in 0..makes {
+            code.push_all(MAKES)
+        }
+        code.push_all([.LocalGet(1), .Get { ty: PAIR, field: 1 }, DROP])
         with_wholes().find(code, [Val.I64, .Ref(PAIR)] + [Val.I64].repeat(locals), params: 1, gives_parts: false).kept[1] is Some(_)
     }
-    assert_eq((find(10), find(MAX_FRAME)), (true, false))
+    assert_eq((find(10, 1), find(MAX_FRAME, 1)), (true, false))
+    // However many go into one local, their parts need the same few.
+    assert_eq(find(MAX_FRAME - 20, 20), true)
 }
