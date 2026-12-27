@@ -9,6 +9,7 @@ use @/gen/{Gen, Passed, Reading, Walk}
 use @/ops/{DROP, I32_ADD, RETURN, Val}
 use @/tree/{Expr, ExprKind}
 use @/types/Ty
+use @/walk/{exprs, uses_name}
 
 /// Whether an expression names a place, which goes on having its value.
 pub fn ExprKind.is_place(self) -> Bool { self is .Var(_) | .Argument(_) | .Field { .. } | .Index { .. } }
@@ -188,6 +189,20 @@ pub fn Gen.lend(self, expr: Expr, at: Int, ty: Ty, is_named: sync fn(Str) -> Boo
     })?
     self.lends.push((self.frames.len() - 1, (at, ty)))
     Ok(nil)
+}
+
+/// The code uses what the place `expr` names, in the local `at`, until the innermost frame
+/// closes, and works out `next` meanwhile: that may replace it, which then drops only as the
+/// frame closes. If it was lent just for this, that ends there; one that `is_found` as a step was not.
+pub fn Gen.uses_place(self, expr: Expr, at: Int, next: List<Expr>, is_found: Bool = false) -> Result<Nil, Str> {
+    if !is_found and let Some(ty) = self.ends_after(expr) {
+        self.owns(at, ty)
+        return Ok(nil)
+    }
+    if next.iter().all(Expr.only_looks) {
+        return Ok(nil)
+    }
+    self.lend(expr, at, self.ty(expr), is_named: fn(name) { uses_name(exprs(next), name) })
 }
 
 /// The values in the locals `lent` are used no more: drop what waited for that.

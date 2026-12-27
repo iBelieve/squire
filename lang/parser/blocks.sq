@@ -3,13 +3,13 @@
 // Every statement leaves a value, a Nil for all but expressions, and so does a block: its
 // last statement's.
 use @/gen/{Binding, ClosureArg, Gen, Inline, Loop, Reading}
-use @/ops/{DROP, I32_EQZ, UNREACHABLE, Val}
+use @/compiler/ENDED
+use @/ops/{DROP, I32_EQZ, I32_NE, UNREACHABLE, Val}
 use @/sites/Cleanup
 use @/own/map_types
 use @/rules/KEEPER
 use @/tree/{Claim, Expr, Function, Name, Op as Sign, Stmt, StmtKind}
 use @/types/{INT, Ty}
-use @/steps/shares_late
 use @/gen/For
 
 /// A function's body: its parameters bound, and its value left as its result. A closure's has
@@ -479,9 +479,13 @@ fn Gen.broken(self, claim: Claim) -> Result<Nil, Str> {
 /// `target = value`, or `target op= value`.
 fn Gen.assign(self, target: Expr, op: Option<Sign>, value: Expr) -> Result<Nil, Str> {
     match target.runs() {
-        .Field { base, name } => self.assign_field(base, name, op, value)?,
+        .Field { base, name } => return self.framed(fn() {
+            self.assign_field(base, name, op, value)?
+            self.emit(.I32(0))
+            Ok(nil)
+        }),
         .Var(name) | .Argument(name) => self.assign_name(name.means, self.kept_type(target), op, value)?,
-        .Index { base, index } => return self.assign_item(list: base, index, op, value),
+        .Index { base, index } => return self.framed(fn() { self.assign_item(list: base, index, op, value) }),
         _ => return Err("an assignment to what is no place"),
     }
     self.emit(.I32(0))
@@ -496,6 +500,7 @@ fn Gen.assign_field(self, object: Expr, field: Str, op: Option<Sign>, value: Exp
     // The object first, then the value, as the interpreter.
     self.expr(object)?
     let o = self.stash(.Ref(made))
+    self.uses_place(object, at: o, [value])?
     self.take(value)?
     var new = self.keep(val)
     if let Some(sign) = op {
@@ -544,8 +549,15 @@ pub fn Gen.fill_global(self, name: Str, ty: Ty) -> Result<Nil, Str> {
     }
     self.emit(.GlobalGet(self.c.globals[name].0))
     let old = self.stash(self.val(ty))
+    // As the program ends, what it holds may drop, or have dropped, already.
+    self.emit_all([.GlobalGet(self.c.global_set[name]), .I32(ENDED), I32_NE])
+    let drops = self.stash(.I32)
     self.set_global(name)
-    self.drop_old(old, ty)
+    self.emit(.LocalGet(drops))
+    let _ = self.open(.If(None))
+    self.drop_old(old, ty)?
+    self.close()
+    Ok(nil)
 }
 
 /// `ty` is the variable's type: a shift's value may be of another.
@@ -584,16 +596,20 @@ pub record Found { at: Int, i: Int, new: Option<Int> }
 
 /// Work out the list (or Map) `list` that is to change at `index`, the index, and `new`, the
 /// value for there, in this order; then the list is found once more if that may have moved it,
-/// and gets items of its own. Unless it `is_sure`, a check that the index is in it follows.
+/// and gets items of its own. The innermost frame uses it. Unless it `is_sure`, a check that
+/// the index is in it follows.
 pub fn Gen.item_to_change(self, list: Expr, index: Expr, index_ty: Ty, new: Option<Expr>, is_sure: Bool) -> Result<Found, Str> {
     let ty = self.ty(list)
     let args = match new { Some(value) => [index, value], None => [index] }
-    let is_late = match list.steps() { Some(indexes) => shares_late(indexes, args), None => false }
-    let steps = if is_late { self.steps_to(list)? } else { [] }
+    let is_late = list.changes_late(args)
+    let steps = if is_late { self.steps_to(list, args)? } else { [] }
     if !is_late {
         self.expr(list)?
     }
     let at = self.stash(self.val(ty))
+    if !is_late {
+        self.uses_place(list, at, args)?
+    }
     // A Map keeps its key.
     self.take(index)?
     let i = self.stash(self.val(index_ty))

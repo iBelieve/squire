@@ -9,7 +9,7 @@
 // What a program can get wrong as it runs (an index out of range, an Int overflowing) throws
 // the runtime's `fail` exception, which `run` returns as its error. Unlike the interpreter, a
 // compiled program has no step or depth limit.
-use @/compiler/{Compiler, Copy}
+use @/compiler/{Compiler, Copy, ENDED}
 use @/concrete/copy_name
 use @/gen/{For, Gen}
 use @/matching/inner_patterns
@@ -199,9 +199,12 @@ pub fn Compiler.drop_part(self) -> Result<List<Int>, Str> {
 fn Gen.drop_globals(self) -> Result<Nil, Str> {
     let first = self.local(.Ref(self.c.m.rt_type("bytes")))
     let holding = self.c.globals.iter().filter(fn(one) { self.c.checker.is_affine(one.1.1) }).to_list()
-    let named = holding.iter().map(fn(one) { one.0 }).to_list().sort().iter().map(fn(name) { self.c.globals[name] }).to_list()
-    for (global, ty) in self.c.unnamed + named {
+    let named = holding.iter().map(fn(one) { one.0 }).to_list().sort().iter().map(fn(name) { (self.c.globals[name], self.c.global_set.get(name)) }).to_list()
+    for ((global, ty), set) in self.c.unnamed.iter().map(fn(one) { (one, None) }).to_list() + named {
         let drop_it = self.c.drop(ty)?
+        if let Some(flag) = set {
+            self.emit_all([.I32(ENDED), .GlobalSet(flag)])
+        }
         self.guarded(first, fn() {
             self.emit_all([.GlobalGet(global), .Call(drop_it)])
             Ok(nil)

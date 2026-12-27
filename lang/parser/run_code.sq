@@ -64,7 +64,12 @@ pub enum Held {
 pub class Place { var at: Int }
 
 /// Something defined at the top level: a variable or a function.
-pub class Global { name: Str, var value: Option<Value> }
+pub class Global {
+    name: Str,
+    var value: Option<Value>,
+    /// Whether what it holds drops as the program ends, or did.
+    var has_ended: Bool,
+}
 
 /// A variable that a closure shares with the code around it.
 pub class Box { var value: Value }

@@ -674,6 +674,21 @@ test "lists that code only reads, and names that functions change, have code" {
             "print(total(b), walked(b), late(b), named(Some(1)))",
             "await waits(b)",
         ],
+        [
+            r"resource File { name: Str, var n: Int }",
+            r"resource Desk { var rows: List<List<List<File>>>, var top: File }",
+            r#"fn file(n: Int) -> File { File { name: "f", n } }"#,
+            r"var desks = [Desk { rows: [[[file(1)]]], top: file(2) }]",
+            r"fn next() -> Int {",
+            r"    desks = [Desk { rows: [[[file(3)]]], top: file(4) }]",
+            "    0",
+            r"}",
+            "desks[next()].rows[next()][next()].push(file(next()))",
+            "desks[next()].rows[next()][next()][next()] = file(next())",
+            "desks[next()].top.n = next()",
+            r"fn swap(desk: Desk) -> Str { replace(desk.top, file(next())).name }",
+            "print(swap(desks[0]), desks[next()].top.name)",
+        ],
     ])
 }
 

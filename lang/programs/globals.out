@@ -109,3 +109,133 @@ error: assert: it is stuck
 used bad
 closing bad
 error: assert: it is stuck
+---
+end
+closing a
+closing b
+closing c
+closing C
+closing o
+---
+closing a 5
+b 1
+closing b 6
+c 1
+closing c 1
+losing k5
+d None
+closing x 1
+closing y 0
+closing z 1
+closing d 1
+closing p 1
+---
+closing y 1
+closing x 3
+z 1
+closing p 7
+q 1
+closing z 1
+closing w 1
+v of 1
+closing v 1
+v
+closing u 1
+u
+closing s 1
+still t
+closing t 1
+closing r 1
+closing m0 1
+1 left
+end
+closing l 1
+closing q 1
+---
+leaving 20
+losing s1
+leaving 2
+losing s2
+losing k0
+None, None, 3
+leaving 3
+losing n
+took s3, s4
+leaving 4
+losing s4
+s4
+leaving 5
+losing s5
+losing p0
+1
+losing s3
+leaving 70
+losing s6
+7
+leaving 7
+losing s7
+s7
+end
+leaving 8
+losing s8
+---
+5 5
+1
+[[[9, 9], [9]]] [[[4, 4], [4]]]
+---
+box
+closing c 1
+c
+closing a 5
+b 1
+closing b 1
+b
+closing d 1
+d 0
+closing e 1
+e
+still f
+closing f 1
+end
+---
+closing b
+closing c
+closing a
+closing d0
+closing f
+closing e
+closing g0
+closing h
+h
+closing i
+---
+now b0, at 1
+losing a0
+now b0, at 1
+losing a1
+losing a2
+a2
+now b0, at 1
+now c0, at 0
+losing c0
+losing c1
+losing c2
+now d0, at 4
+losing b1
+losing b0
+losing k4
+losing b2
+d1
+now e0, at 1
+losing d0
+losing d2
+losing e0
+losing e1
+losing e2
+now f0, at 9
+losing d1
+f1 0
+end
+losing f0
+losing f1
+losing f2

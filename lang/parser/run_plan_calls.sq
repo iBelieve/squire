@@ -4,7 +4,6 @@ use @/builtins/is_place_form
 use @/calls/HOST
 use @/run_code/{Passing, Place, TaskCall}
 use @/run_plan/{Plan, Program}
-use @/steps/shares_late
 use @/tree/{Arg, Expr}
 use @/types/Ty
 use @/run_value/case_with
@@ -103,8 +102,10 @@ fn Plan.given(self, args: List<Expr>, owned: List<Bool>) -> Result<Given, Str> {
         let to = first + i
         let is_owned = owned.get(i) == Some(true)
         if arg.changes_late(args) {
-            changing.push((to, self.steps_to(arg, to)?))
-        } else if is_owned {
+            changing.push((to, self.steps_to(arg, to, args, uses)?))
+            continue
+        }
+        if is_owned {
             self.take(arg, to)?
         } else {
             self.into(arg, to)?
@@ -116,6 +117,9 @@ fn Plan.given(self, args: List<Expr>, owned: List<Bool>) -> Result<Given, Str> {
     }
     for (to, steps) in changing {
         self.again(steps, to)
+        if let Some(at) = uses {
+            self.emit(.Change(.Keep(.Pass { of: to, how: .Lent, uses: at })))
+        }
     }
     if let Some(at) = uses {
         self.emit(.Change(.Keep(.Passed(at))))
@@ -224,6 +228,7 @@ pub fn Plan.start(self, call: Expr, to: Int) -> Result<Nil, Str> {
 /// `take(place)`, or `replace(place, new)`: what was there goes to `to`.
 fn Plan.change_place(self, place: Expr, new: Option<Expr>, to: Int) -> Result<Nil, Str> {
     let ty = place.ty()
+    let holds = self.held.len()
     match place.runs() {
         .Index { base, index } => {
             let (from, i, given) = self.item_to_change(list: base, index, new)?
@@ -238,6 +243,7 @@ fn Plan.change_place(self, place: Expr, new: Option<Expr>, to: Int) -> Result<Ni
         .Field { base, name } => {
             let of = self.place()
             self.into(base, of)?
+            self.uses_place(base, at: of, match new { Some(value) => [value], None => [] })
             let (at, _) = self.field_of(base.ty(), name)?
             let given = self.place()
             match new {
@@ -253,6 +259,7 @@ fn Plan.change_place(self, place: Expr, new: Option<Expr>, to: Int) -> Result<Ni
         .Var(name) | .Argument(name) => return self.change_name(name.means, ty, new, to),
         _ => return Err("take and replace change a variable, a field or an item"),
     }
+    self.end_held(from: holds)
     Ok(nil)
 }
 
@@ -283,16 +290,18 @@ fn Plan.change_name(self, name: Str, _ty: Ty, new: Option<Expr>, to: Int) -> Res
 
 /// Work out the list (or Map) that is to change at `index`, the index, and `new`, the value
 /// for there, in this order, in places side by side; then the list is found once more if that
-/// may have moved it. The place for `new` is there without one too.
+/// may have moved it. The place for `new` is there without one too. What the code holds after
+/// this uses the list.
 pub fn Plan.item_to_change(self, list: Expr, index: Expr, new: Option<Expr>) -> Result<(Int, Int, Int), Str> {
     let at = self.place()
     let i = self.place()
     let given = self.place()
     let args = match new { Some(value) => [index, value], None => [index] }
-    let is_late = match list.steps() { Some(indexes) => shares_late(indexes, args), None => false }
-    let steps = if is_late { self.steps_to(list, at)? } else { [] }
+    let is_late = list.changes_late(args)
+    let steps = if is_late { self.steps_to(list, at, args, None)? } else { [] }
     if !is_late {
         self.into(list, at)?
+        self.uses_place(list, at, args)
     }
     // A Map keeps its key.
     self.take(index, i)?
@@ -305,20 +314,23 @@ pub fn Plan.item_to_change(self, list: Expr, index: Expr, new: Option<Expr>) -> 
     Ok((at, i, given))
 }
 
-/// Put the item `expr` of a list, which is to change where it is, in the place. Gives the
-/// lists on the way, the outermost first: the places of each and of the index there, and its
-/// type.
-fn Plan.steps_to(self, expr: Expr, to: Int) -> Result<List<(Int, Int, Ty)>, Str> {
+/// Put the item `expr` of a list, which is to change where it is once `next` is worked out, in
+/// the place. Gives the lists on the way, the outermost first: the places of each and of the
+/// index there, and its type. The call whose place is `uses` uses these, or what the code holds.
+fn Plan.steps_to(self, expr: Expr, to: Int, next: List<Expr>, uses: Option<Int>) -> Result<List<(Int, Int, Ty)>, Str> {
     let .Index { base, index } = expr.runs() else { return Err("not an item") }
+    let later = [index] + next
+    let is_step = base.steps() is Some(_)
     let from = self.place()
     let i = self.place()
     var steps: List<(Int, Int, Ty)> = []
-    if base.steps() is Some(_) {
-        steps = self.steps_to(base, from)?
+    if is_step {
+        steps = self.steps_to(base, from, later, uses)?
         self.emit(.Change(.OwnItems(from)))
     } else {
         self.into(base, from)?
     }
+    self.uses_place(base, at: from, later, is_found: is_step, uses)
     self.into(index, i)?
     self.item(base.ty(), list: from, index: i, to)
     steps.push((from, i, base.ty()))

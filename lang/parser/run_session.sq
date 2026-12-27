@@ -7,6 +7,7 @@ use @/made/{Made, all_values}
 use @/package/Problem
 use @/program/Shown
 use @/purity/Purity
+use @/run_code/Global
 use @/run_data/Values
 use @/run_hoist/Defined
 use @/run_machine/Machine
@@ -82,7 +83,6 @@ pub fn Runner.new(checker: Checker, parts: List<Part>) -> Runner {
 pub fn Runner.at_prompt(checker: Checker, parts: List<Part>) -> Runner {
     let program = Program.new(checker)
     let machine = Machine.new(program, MOST_AT_PROMPT)
-    machine.is_prompt = true
     let runner = Runner { program, machine, parts: list(parts), is_hoisted: true, consts: None, start: None, unset: [] }
     for part in parts {
         machine.retired = program.hoist(part.code, part.keepers)
@@ -161,17 +161,34 @@ fn Machine.drop_retired(self) -> Result<Nil, Str> {
 
 /// The values of globals that own resources, by the globals' names.
 fn Program.owned(self) -> List<Value> {
-    let globals = self.globals.values().filter(fn(global) { match global.value { Some(value) => value.owns(), None => false } }).to_list()
-    globals.iter().map(fn(global) { global.name }).to_list().sort().iter().map(fn(name) { self.global(name).value.unwrap_or(Value.Nil) }).to_list()
+    self.by_name().iter().map(fn(global) { global.value.unwrap_or(.Nil) }).filter(Value.owns).to_list()
+}
+
+/// The globals that are no functions, by name.
+fn Program.by_name(self) -> List<Global> {
+    let globals = self.globals.values().filter(fn(global) { !(global.value is Some(.Fn(_))) }).to_list()
+    globals.iter().map(fn(global) { global.name }).to_list().sort().iter().map(fn(name) { self.global(name) }).to_list()
+}
+
+/// Drop what globals held and hold: nothing uses them after.
+fn Machine.end_globals(self) -> Result<Nil, Str> {
+    var first: Result<Nil, Str> = Ok(nil)
+    for value in take(self.retired) {
+        first = earlier(first, then: self.drop_value(value))
+    }
+    for global in self.program.by_name() {
+        // A drop before may have set it.
+        if let Some(value) = global.value and value.owns() {
+            global.has_ended = true
+            first = earlier(first, then: self.drop_value(value))
+        }
+    }
+    earlier(first, then: self.drop_unused())
 }
 
 /// The program is over: drop what its globals held and hold.
 fn Machine.end_program(self) -> Result<Nil, Str> {
-    var first: Result<Nil, Str> = Ok(nil)
-    for value in take(self.retired) + self.program.owned() {
-        first = earlier(first, then: self.drop_value(value))
-    }
-    earlier(first, then: self.drop_unused())?
+    self.end_globals()?
     self.settle()
 }
 
@@ -185,7 +202,9 @@ pub fn Runner.input(self, part: Part, shows: List<Shown>, purity: Purity, is_lon
     let before = self.program.defined()
     machine.begin()
     machine.retired = self.program.hoist(part.code, part.keepers)
+    machine.may_undo = true
     let done = machine.input(part.code, shows, purity, is_long)
+    machine.may_undo = false
     var lines = take(machine.output)
     if let Err(error) = done {
         lines.push_all(self.forget(before, error))
@@ -293,8 +312,7 @@ fn is_same_resource(a: Value, b: Value) -> Bool symmetric(a, b) {
 pub fn Runner.reset(self) -> List<Str> {
     let machine = self.machine
     machine.begin()
-    machine.retired = self.program.owned()
-    let dropped = machine.drop_retired()
+    let dropped = machine.shown_outcome(machine.end_globals(), is_long: false)
     let settled = machine.shown_outcome(machine.settle(), is_long: false)
     var lines = take(machine.output)
     for result in [dropped, settled] {

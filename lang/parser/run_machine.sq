@@ -40,8 +40,8 @@ pub class Machine {
     /// The error of each import of the world, and whether code called one.
     var imports: List<Str>,
     var is_missing: Bool,
-    /// Whether it runs the inputs at a prompt: one that fails puts back what globals held.
-    var is_prompt: Bool,
+    /// Whether an input at a prompt runs: if it fails, that puts back what globals held.
+    var may_undo: Bool,
     /// What globals held before they were set again, of what drops only at the end.
     var retired: List<Value>,
     /// Resources whose owner is done with them while something uses them: they drop after.
@@ -79,7 +79,7 @@ pub fn Machine.new(program: Program, max_len: Int) -> Machine {
         embed: None,
         imports: [],
         is_missing: false,
-        is_prompt: false,
+        may_undo: false,
         retired: [],
         unowned: [],
         walks: [],
@@ -729,7 +729,10 @@ fn Machine.change(self, frame: Frame, change: Change) -> Result<Nil, Str> {
         .Emptied(at) => { frame.places[at] = frame.places[at].emptied() }
         .Global { global, from, old } => {
             let held = replace(global.value, Some(frame.places[from]))
-            return self.end_old(held.unwrap_or(.Nil), old)
+            // As the program ends, that may drop, or have dropped, already.
+            if !replace(global.has_ended, false) {
+                return self.end_old(held.unwrap_or(.Nil), old)
+            }
         }
     }
     Ok(nil)
@@ -740,7 +743,7 @@ fn Machine.end_old(self, held: Value, old: Old) -> Result<Nil, Str> {
     if old is .Taken || !held.owns() {
         return Ok(nil)
     }
-    if old is .Drops && !self.is_prompt {
+    if old is .Drops && !self.may_undo {
         return self.drop_value(held)
     }
     self.retired.push(held)

@@ -195,3 +195,214 @@ fn enter(it: Door) {
 }
 enter(door)
 print("not here")
+---
+// As the program ends, a drop that sets a global does not end what that held
+// twice, and what it puts in one that is still to end does.
+resource Door { name: Str }
+var a = Some(Door { name: "a" })
+var b = Some(Door { name: "b" })
+var c = Some(Door { name: "c" })
+var other: Option<Door> = None
+fn Door.drop(self) {
+    print("closing {self.name}")
+    if self.name == "a" {
+        a = None
+        other = Some(Door { name: "o" })
+    }
+    if self.name == "b" {
+        a = None
+        c = Some(Door { name: "C" })
+        b = None
+    }
+}
+print("end")
+---
+// A place that is to change is found before the value for it is worked out.
+// If that puts another there, the old one changes, and then drops.
+resource Key { name: Str }
+fn Key.drop(self) { print("losing {self.name}") }
+resource Door { name: Str, var n: Int, var key: Option<Key> }
+fn Door.drop(self) { print("closing {self.name} {self.n}") }
+fn make(name: Str) -> Door { Door { name: name, n: 1, key: None } }
+var door = make("a")
+var all = [make("x"), make("y")]
+var pair = (make("p"), 1)
+fn put(name: Str) -> Int {
+    door = make(name)
+    5
+}
+fn renew(name: Str) -> Int {
+    all = [make(name)]
+    0
+}
+fn swap() -> Int {
+    pair = (make("q"), 2)
+    7
+}
+door.n = put("b")
+print("{door.name} {door.n}")
+door.n += put("c")
+print("{door.name} {door.n}")
+door.key = Some(Key { name: "k{put("d")}" })
+print("{door.name} {door.key}")
+all[1].n = renew("z")
+---
+resource Door { name: Str, var n: Int }
+fn Door.drop(self) { print("closing {self.name} {self.n}") }
+fn make(name: Str) -> Door { Door { name: name, n: 1 } }
+var all = [make("x"), make("y")]
+var pair = (make("p"), 1)
+fn renew(name: Str) -> Int {
+    all = [make(name)]
+    0
+}
+fn swap() -> Int {
+    pair = (make("q"), 2)
+    7
+}
+all[0].n = renew("z") + 3
+print("{all[0].name} {all[0].n}")
+pair.0.n = swap()
+print("{pair.0.name} {pair.0.n}")
+all[renew("v")] = make("w")
+print("{all[0].name} of {all.len()}")
+// So is one that is read, and it stays until that is done.
+print(all[renew("u")].name)
+fn read(it: Door) -> Str { it.name }
+print(read(all[renew("t")]))
+match all[renew("s")] {
+    one => {
+        let _ = renew("r")
+        print("still {one.name}")
+    }
+}
+all.push(make("m{renew("l")}"))
+print("{all.len()} left")
+print("end")
+---
+// The same of places in what a function is lent.
+resource Key { name: Str }
+fn Key.drop(self) { print("losing {self.name}") }
+resource Room { var key: Option<Key>, var spare: List<Key>, var n: Int }
+fn Room.drop(self) { print("leaving {self.n}") }
+resource House { var room: Room }
+fn room(n: Int) -> Room { Room { key: None, spare: [Key { name: "s{n}" }], n: n } }
+var house = House { room: room(1) }
+fn House.renew(self, n: Int) { self.room = room(n) }
+fn renew(n: Int) -> Int {
+    house.renew(n)
+    0
+}
+fn House.fill(self) {
+    self.room.n = renew(2) + 20
+    let was = replace(self.room.key, Some(Key { name: "k{renew(3)}" }))
+    print("{was}, {self.room.key}, {self.room.n}")
+    let old = replace(self.room.spare[renew(4)], Key { name: "n" })
+    print("took {old.name}, {self.room.spare[0].name}")
+    print(self.room.spare[renew(5)].name)
+    self.room.spare.push(Key { name: "p{renew(6)}" })
+    print("{self.room.spare.len()}")
+}
+house.fill()
+fn turn(n: Int) -> Int {
+    house = House { room: room(n) }
+    0
+}
+house.room.n = turn(7) + 70
+print(house.room.n)
+print(house.room.spare[turn(8)].name)
+print("end")
+---
+// The same for any type: numbers in lists as resources.
+class Node<T> { var value: T }
+class Holder<T> { var node: Node<T>, var rows: List<List<List<T>>> }
+fn Holder<T>.next(self, v: T) -> T {
+    self.node = Node { value: v }
+    v
+}
+fn Holder<T>.fresh(self, v: T) -> Int {
+    self.rows = [[[v, v], [v]]]
+    0
+}
+fn Holder<T>.set(self, v: T) -> Nil { self.node.value = self.next(v) }
+fn Holder<T>.read(self, v: T) -> T { self.rows[0][self.fresh(v)][0] }
+fn Holder<T>.put(self, v: T) -> Nil { self.rows[0][0][self.fresh(v)] = v }
+let node = Node { value: 1 }
+let held = Holder { node, rows: [[[1, 2], [3]]] }
+held.set(5)
+print("{node.value} {held.node.value}")
+print(held.read(9))
+let snap = list(held.rows)
+held.put(4)
+print("{snap} {held.rows}")
+---
+// An index may give away what the list is in, and a method called len may do
+// anything.
+resource Door { name: Str, var n: Int }
+fn Door.drop(self) { print("closing {self.name} {self.n}") }
+resource Box { var all: List<Door> }
+fn Box.drop(self) { print("box") }
+class Q {}
+var all = [Door { name: "a", n: 1 }]
+fn Q.len(self) -> Int {
+    all = [Door { name: "b", n: 1 }]
+    5
+}
+fn eat(own b: Box) -> Int { b.all.len() }
+fn go(own b: Box) -> Str { b.all[eat(b) - 1].name }
+print(go(Box { all: [Door { name: "c", n: 1 }] }))
+let q = Q {}
+all[0].n = q.len()
+print("{all[0].name} {all[0].n}")
+// A list is not emptied while its item is looked for.
+fn swap() -> Int {
+    all = []
+    0
+}
+fn read() -> Str { if all.len() == 1 { all[swap()].name } else { "" } }
+print(read())
+fn show(it: Door, n: Int) -> Str { "{it.name} {n}" }
+all = [Door { name: "d", n: 1 }]
+print(show(all[swap()], swap()))
+all = [Door { name: "e", n: 1 }]
+for ch in all[swap()].name {
+    print(ch)
+}
+all = [Door { name: "f", n: 1 }]
+match all[swap()] {
+    one => {
+        print("still {one.name}")
+    }
+}
+print("end")
+---
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+resource Desk { var rows: List<List<List<File>>> }
+fn desk(name: Str) -> Desk { Desk { rows: [[[File { name: name }]]] } }
+var desks = [desk("a")]
+fn next(name: Str) -> Int {
+    desks = [desk(name)]
+    0
+}
+desks[next("b")].rows[0][next("c")].push(File { name: "d{next("e")}" })
+desks[0].rows[next("f")][0][0] = File { name: "g{next("h")}" }
+print(desks[next("i")].rows[0][0][0].name)
+---
+// Lists in lists, whose indexes wait.
+resource Key { name: Str, var n: Int }
+fn Key.drop(self) { print("losing {self.name}") }
+fn keys(name: Str) -> List<List<Key>> { [[Key { name: "{name}0", n: 0 }], [Key { name: "{name}1", n: 0 }, Key { name: "{name}2", n: 0 }]] }
+var rows = keys("a")
+fn later(i: Int, name: Str) -> Int {
+    await yield_now()
+    if name != "" { rows = keys(name) }
+    print("now {rows[0][0].name}, at {i}")
+    i
+}
+print(rows[await later(1, "b")][await later(1, "")].name)
+rows[await later(1, "")][await later(0, "c")] = Key { name: "k{await later(4, "d")}", n: 0 }
+print(rows[1][0].name)
+rows[await later(1, "e")][0].n = await later(9, "f")
+print("{rows[1][0].name} {rows[1][0].n}")
+print("end")
