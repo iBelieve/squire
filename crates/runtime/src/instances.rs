@@ -419,14 +419,15 @@ impl Context {
     }
 
     /// `running` as an app, ready to run, once it is done with the calls it
-    /// is serving, and has started again if it does that later. An error if it
-    /// runs in the background, is stopped, or is not an app.
+    /// is serving, and has had its chance to start again if it does that
+    /// later. An error if it runs in the background, is stopped, or is not an
+    /// app.
     async fn app(&self, running: &Running) -> Result<App, String> {
         let mut live = running.callee.lock_owned().await;
-        while let Some(time) = live.starts_at() {
+        if let Some(time) = live.starts_at() {
             drop(live);
             self.scheduler.sleep_until(time).await;
-            // (Whoever starts it may come after this.)
+            // (Whoever starts it may come after this, and locks it as it does.)
             squire_sched::yield_now().await;
             live = running.callee.lock_owned().await;
         }
