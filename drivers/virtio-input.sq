@@ -24,39 +24,39 @@ use squire:virtio/Dma
 // back only when it is called, so the more there are, the longer its
 // caller can be busy without losing keys. Each takes a page of the
 // driver's DMA budget.
-let EVENTS = 64
+const EVENTS = 64
 
 // An event's size: type (16 bits), code (16) and value (32).
-let EVENT = 8
+const EVENT = 8
 
 // The configuration space (virtio 1.2, 5.8.4): what to show (`select`,
 // `subsel`), how big it is, and what it is from byte 8.
-let SELECT = 0
-let SUBSEL = 1
-let SIZE = 2
-let DATA = 8
+const SELECT = 0
+const SUBSEL = 1
+const SIZE = 2
+const DATA = 8
 
 // `select` values: the name, which event codes of a type it has, and an
 // absolute axis's range.
-let ID_NAME = 0x01
-let EV_BITS = 0x11
-let ABS_INFO = 0x12
+const ID_NAME = 0x01
+const EV_BITS = 0x11
+const ABS_INFO = 0x12
 
 // Event types, and the codes the driver reads.
-let EV_SYN = 0
-let EV_KEY = 1
-let EV_ABS = 3
-let ABS_X = 0
-let ABS_Y = 1
-let BTN_LEFT = 0x110
-let BTN_RIGHT = 0x111
-let BTN_MIDDLE = 0x112
+const EV_SYN = 0
+const EV_KEY = 1
+const EV_ABS = 3
+const ABS_X = 0
+const ABS_Y = 1
+const BTN_LEFT = 0x110
+const BTN_RIGHT = 0x111
+const BTN_MIDDLE = 0x112
 
 // The pointer's coordinates go from 0 to this.
-let SCALE = 65535
+const SCALE = 65535
 
 // The longest a call waits, whatever it is asked.
-let MAX_WAIT_NS = u64(50_000_000)
+const MAX_WAIT_NS = u64(50_000_000)
 
 // An event, as the device writes it.
 record Event { kind: Int, code: Int, value: Int }
@@ -202,10 +202,8 @@ fn Events.give(self, own buffer: Buffer) {
 fn Events.read(self, timeout_ns: U64) -> List<Event> {
     var events = self.arrived()
     if events.len() == 0 && timeout_ns > u64(0) {
-        match await self.queue.wait_up_to(min(timeout_ns, MAX_WAIT_NS)) {
-            Some(used) => { events = self.take(used) + self.arrived() }
-            None => {}
-        }
+        await self.queue.wait_up_to(min(timeout_ns, MAX_WAIT_NS))
+        events = self.arrived()
     }
     events
 }

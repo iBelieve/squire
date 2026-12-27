@@ -337,7 +337,8 @@ mod tests {
         }
         // And the compositor, a package: a folder of files.
         let folder = "components/compositor";
-        compile(&repo().join(folder), &repo().join("wit")).unwrap_or_else(|e| panic!("{folder}: {e:#}"));
+        compile(&repo().join(folder), &repo().join("wit"), Profile::Release)
+            .unwrap_or_else(|e| panic!("{folder}: {e:#}"));
     }
 
     /// A program that exits through WASI ends, and the console shows its status.

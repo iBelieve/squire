@@ -17,19 +17,19 @@
 // window, for a short slice at most. Calls overlap while they wait, but
 // only one reads the devices at a time: the others wait for it, in steps,
 // and take what it found for their windows.
-use @/layout/{Box, Tree, Spec, Given, Look, Field, lay_out, TITLE_HEIGHT, MAX_TEXT, MAX_SENT}
+use @/layout/{Box, Tree, Spec, Given, Field, lay_out, TITLE_HEIGHT, MAX_TEXT, MAX_SENT}
 use @/keys/{Keys, Action}
 use @/screen/{Screen, Drawn, Size, Spot, screen_size, keys, spots, window_shapes, SLICE_NS}
 use squire:clock/Timer
 
 // The most windows on the screen at once.
-let MAX_WINDOWS = 16
+const MAX_WINDOWS = 16
 
 // The most events a window keeps for its app; past that, the oldest go.
-let MAX_EVENTS = 256
+const MAX_EVENTS = 256
 
 // The longest title, in bytes.
-let MAX_TITLE = 200
+const MAX_TITLE = 200
 
 // A window on the screen.
 class Win {
@@ -71,7 +71,7 @@ let keyboard = Keys.new()
 // Whether a call is reading the devices, and how long the others wait
 // between looks at whether it is done.
 var pumping = false
-let STEP_NS = u64(5_000_000)
+const STEP_NS = u64(5_000_000)
 
 print("showing windows on a {size.width}x{size.height} screen")
 screen.flush([])?
@@ -148,7 +148,7 @@ fn open(title: Str) -> Result<Int, Str> {
     let id = next_id
     next_id += 1
     let corner = new_corner()
-    let tree = lay_out([Spec { id: 0, parent: None, given: GivenColumn }], None)?
+    let tree = lay_out([Spec { id: 0, parent: None, given: .GivenColumn }], None)?
     let empty = Drawn { place: Box { x: 0, y: 0, w: 0, h: 0 }, shapes: [] }
     windows.push(Win { id: id, title: title, x: corner.x, y: corner.y, tree: tree, events: [], focus: None, pressed: None, drawn: empty })
     let top = windows.len() - 1
@@ -255,12 +255,12 @@ fn parent_of(parent: Option<U32>) -> Option<Int> {
 
 fn given_of(kind: Kind) -> Given {
     match kind {
-        Column => GivenColumn,
-        Row => GivenRow,
-        Text(s) => GivenText(s),
-        Button(s) => GivenButton(s),
-        TextField(s) => GivenField(s),
-        Canvas(d) => GivenCanvas { width: int(d.width), height: int(d.height) },
+        .Column => .GivenColumn,
+        .Row => .GivenRow,
+        .Text(s) => .GivenText(s),
+        .Button(s) => .GivenButton(s),
+        .TextField(s) => .GivenField(s),
+        .Canvas(d) => .GivenCanvas { width: int(d.width), height: int(d.height) },
     }
 }
 
@@ -286,7 +286,7 @@ fn paint(id: Int, canvas_id: Int, own pixels: Bytes) -> Result<Nil, Str> {
     }
     let node = win.tree.nodes[place]
     match node.look {
-        CanvasLook(canvas) => {
+        .CanvasLook(canvas) => {
             let r = node.place
             if pixels.len() != r.w * r.h * 4 {
                 return Err("canvas {canvas_id} is {r.w}x{r.h}, which takes {r.w * r.h * 4} bytes, not {pixels.len()}")
@@ -316,8 +316,8 @@ fn send(win: Win, event: Event) {
 
 fn same_pointer(a: Event, b: Event) -> Bool {
     match a {
-        CanvasPointer { id, buttons, .. } => match b {
-            CanvasPointer { id: other, buttons: held, .. } => id == other && buttons == held,
+        .CanvasPointer { id, buttons, .. } => match b {
+            .CanvasPointer { id: other, buttons: held, .. } => id == other && buttons == held,
             _ => false,
         },
         _ => false,
@@ -390,7 +390,7 @@ fn canvas_pointer() {
         let win = windows[i]
         match win.pressed {
             Some(p) => {
-                if target == None && win.tree.nodes[p].is_canvas() {
+                if target is None && win.tree.nodes[p].is_canvas() {
                     target = Some(win)
                     node = p
                 }
@@ -398,7 +398,7 @@ fn canvas_pointer() {
             None => {}
         }
     }
-    if target == None {
+    if target is None {
         match window_at() {
             Some(i) => {
                 let win = windows[i]
@@ -420,7 +420,7 @@ fn canvas_pointer() {
             let item = win.tree.nodes[node]
             let x = screen.pointer_x - win.x - item.place.x
             let y = screen.pointer_y - win.y - item.place.y
-            send(win, CanvasPointer { id: u32(item.id), x: s32(x), y: s32(y), buttons: u32(buttons) })
+            send(win, .CanvasPointer { id: u32(item.id), x: s32(x), y: s32(y), buttons: u32(buttons) })
         }
         None => {}
     }
@@ -444,18 +444,18 @@ fn left_down() -> Result<Nil, Str> {
         None => { return Ok(nil) }
     }
     match win.tree.nodes[place].look {
-        ButtonLook(_) => {
+        .ButtonLook(_) => {
             win.pressed = Some(place)
             redraw(i)
         }
-        FieldLook(_) => {
+        .FieldLook(_) => {
             if win.focus != Some(place) {
                 win.focus = Some(place)
                 redraw(i)?
             }
             Ok(nil)
         }
-        CanvasLook(_) => {
+        .CanvasLook(_) => {
             win.pressed = Some(place)
             canvas_pointer()
             Ok(nil)
@@ -480,7 +480,7 @@ fn left_up() -> Result<Nil, Str> {
                 let x = screen.pointer_x - win.x
                 let y = screen.pointer_y - win.y
                 if win.place().contains(x: screen.pointer_x, y: screen.pointer_y) && win.tree.node_at(x, y) == Some(place) {
-                    send(win, Clicked(u32(item.id)))
+                    send(win, .Clicked(u32(item.id)))
                 }
                 return redraw(i)
             }
@@ -499,8 +499,8 @@ fn key_event(code: Int, value: Int) -> Result<Nil, Str> {
     let i = windows.len() - 1
     let win = windows[i]
     match action {
-        Nothing => { return Ok(nil) }
-        NextField => {
+        .Nothing => { return Ok(nil) }
+        .NextField => {
             var fields = []
             for p in 0..win.tree.nodes.len() {
                 if win.tree.nodes[p].is_field() {
@@ -530,7 +530,7 @@ fn key_event(code: Int, value: Int) -> Result<Nil, Str> {
             }
             let item = win.tree.nodes[place]
             let field = match item.look {
-                FieldLook(f) => f,
+                .FieldLook(f) => f,
                 _ => { return Ok(nil) }
             }
             if !edit(field, action) {
@@ -540,7 +540,7 @@ fn key_event(code: Int, value: Int) -> Result<Nil, Str> {
                 field.sent = field.sent.slice(start: 1, end: MAX_SENT)
             }
             field.sent.push(field.text)
-            send(win, Changed { id: u32(item.id), text: field.text })
+            send(win, .Changed { id: u32(item.id), text: field.text })
         }
     }
     redraw(i)
@@ -549,14 +549,14 @@ fn key_event(code: Int, value: Int) -> Result<Nil, Str> {
 // Type `action` into `field`: whether it changed.
 fn edit(field: Field, action: Action) -> Bool {
     match action {
-        Typed(c) => {
+        .Typed(c) => {
             if field.text.byte_len() + c.len_utf8() > MAX_TEXT {
                 return false
             }
             field.text = "{field.text}{c}"
             true
         }
-        Backspace => {
+        .Backspace => {
             let n = field.text.char_len()
             if n == 0 {
                 return false

@@ -570,8 +570,10 @@ bare_typist() {
     wait_for_match "^[0-9a-f]{16}\$" || return 0
     printf 'reboot now\r'
     wait_for_line "reboot: takes no arguments" || return 0
-    # They work before init has finished too, but the test looks for its end.
+    # They work before init has finished too, but the test looks for its end,
+    # and for SSH's word that it cannot listen.
     wait_for_line "wasm: init finished" || return 0
+    wait_for_line "[ssh] cannot take connections, trying again: virtio-net is not there: the machine has no virtio-net" || return 0
     printf 'reboot\r'
     wait_for_line "Squire shell. Type help for the commands." 2 || return 0
     wait_for_line "wasm: init finished" 2 || return 0
@@ -770,7 +772,7 @@ expected_boot=(
     "[init] started virtio-input (restarts if it traps): console <- kernel, first <- kernel virtio-input, second <- kernel virtio-input-2"
     "wasm: compositor ("
     "[compositor] showing windows on a 1280x800 screen"
-    "[init] started compositor (restarts if it traps): console <- kernel, display <- virtio-gpu, keyboard <- virtio-input, pointer <- virtio-input"
+    "[init] started compositor (restarts if it traps): console <- kernel, display <- virtio-gpu, keyboard <- virtio-input, pointer <- virtio-input, timer <- kernel"
     "wasm: sketch ("
     "[init] started sketch: console <- kernel, windows <- compositor"
     "[init] spawned sketch"

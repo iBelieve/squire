@@ -8,35 +8,35 @@
 use squire:paint/Paint
 
 // The title bar's height, in pixels.
-pub let TITLE_HEIGHT = 30
+pub const TITLE_HEIGHT = 30
 // The window's edge.
-pub let BORDER = 1
+pub const BORDER = 1
 // Room between the window's edge and its tree.
-pub let PADDING = 12
+pub const PADDING = 12
 // Room between a column's or a row's children.
-pub let GAP = 8
+pub const GAP = 8
 // A text field's width.
-pub let FIELD_WIDTH = 220
+pub const FIELD_WIDTH = 220
 // Room around a button's label and a text field's text: across, down.
-pub let BUTTON_MARGIN_X = 14
-pub let BUTTON_MARGIN_Y = 6
-pub let FIELD_MARGIN_X = 8
-pub let FIELD_MARGIN_Y = 6
+pub const BUTTON_MARGIN_X = 14
+pub const BUTTON_MARGIN_Y = 6
+pub const FIELD_MARGIN_X = 8
+pub const FIELD_MARGIN_Y = 6
 // The narrowest window, to show some of its title.
-pub let MIN_WIDTH = 240
+pub const MIN_WIDTH = 240
 
 // The longest text in a node, in bytes.
-pub let MAX_TEXT = 1024
+pub const MAX_TEXT = 1024
 // The most nodes in a tree.
-pub let MAX_NODES = 512
+pub const MAX_NODES = 512
 // The widest and tallest a tree may be, in pixels.
-pub let MAX_SIZE = 4096
+pub const MAX_SIZE = 4096
 // The most texts a field remembers sending its app.
-pub let MAX_SENT = 64
+pub const MAX_SENT = 64
 
 // Text sizes, in pixels.
-pub let TEXT_SIZE = 15
-pub let TITLE_SIZE = 14
+pub const TEXT_SIZE = 15
+pub const TITLE_SIZE = 14
 
 // A rectangle, in pixels.
 pub record Box { x: Int, y: Int, w: Int, h: Int }
@@ -118,22 +118,22 @@ pub class Item {
 
 pub fn Item.is_canvas(self) -> Bool {
     match self.look {
-        CanvasLook(_) => true,
+        .CanvasLook(_) => true,
         _ => false,
     }
 }
 
 pub fn Item.is_field(self) -> Bool {
     match self.look {
-        FieldLook(_) => true,
+        .FieldLook(_) => true,
         _ => false,
     }
 }
 
 pub fn Item.is_container(self) -> Bool {
     match self.look {
-        ColumnLook => true,
-        RowLook => true,
+        .ColumnLook => true,
+        .RowLook => true,
         _ => false,
     }
 }
@@ -145,12 +145,12 @@ pub fn Item.same_kind(self, other: Item) -> Bool {
 
 fn kind_number(look: Look) -> Int {
     match look {
-        ColumnLook => 0,
-        RowLook => 1,
-        TextLook(_) => 2,
-        ButtonLook(_) => 3,
-        FieldLook(_) => 4,
-        CanvasLook(_) => 5,
+        .ColumnLook => 0,
+        .RowLook => 1,
+        .TextLook(_) => 2,
+        .ButtonLook(_) => 3,
+        .FieldLook(_) => 4,
+        .CanvasLook(_) => 5,
     }
 }
 
@@ -285,29 +285,29 @@ pub fn lay_out(specs: List<Spec>, old: Option<Tree>) -> Result<Tree, Str> {
 fn make(spec: Spec, old: Option<Tree>) -> Result<Item, Str> {
     let id = spec.id
     match spec.given {
-        GivenColumn => Ok(item(id, ColumnLook, width: 0, height: 0)),
-        GivenRow => Ok(item(id, RowLook, width: 0, height: 0)),
-        GivenText(text) => {
+        .GivenColumn => Ok(item(id, .ColumnLook, width: 0, height: 0)),
+        .GivenRow => Ok(item(id, .RowLook, width: 0, height: 0)),
+        .GivenText(text) => {
             check_text(id, text)?
             let size = measure(text, false)?
-            Ok(item(id, TextLook(text), width: int(size.width), height: int(size.height)))
+            Ok(item(id, .TextLook(text), width: int(size.width), height: int(size.height)))
         }
-        GivenButton(label) => {
+        .GivenButton(label) => {
             check_text(id, label)?
             let size = measure(label, false)?
-            Ok(item(id, ButtonLook(label), width: int(size.width) + 2 * BUTTON_MARGIN_X, height: int(size.height) + 2 * BUTTON_MARGIN_Y))
+            Ok(item(id, .ButtonLook(label), width: int(size.width) + 2 * BUTTON_MARGIN_X, height: int(size.height) + 2 * BUTTON_MARGIN_Y))
         }
-        GivenField(given) => {
+        .GivenField(given) => {
             check_text(id, given)?
             let line = measure("", false)?
             let field = field_like(id, given, old)
-            Ok(item(id, FieldLook(field), width: FIELD_WIDTH, height: int(line.height) + 2 * FIELD_MARGIN_Y))
+            Ok(item(id, .FieldLook(field), width: FIELD_WIDTH, height: int(line.height) + 2 * FIELD_MARGIN_Y))
         }
-        GivenCanvas { width, height } => {
+        .GivenCanvas { width, height } => {
             if width < 1 || height < 1 || width > MAX_SIZE || height > MAX_SIZE {
                 return Err("canvas {id} is {width}x{height}: a canvas is 1 to {MAX_SIZE} pixels each way")
             }
-            Ok(item(id, CanvasLook(CanvasState { pixels: canvas_like(id, width, height, old) }), width, height))
+            Ok(item(id, .CanvasLook(CanvasState { pixels: canvas_like(id, width, height, old) }), width, height))
         }
     }
 }
@@ -331,7 +331,7 @@ fn field_like(id: Int, given: Str, old: Option<Tree>) -> Field {
     let was = match old {
         Some(tree) => match tree.place_of(id) {
             Some(place) => match tree.nodes[place].look {
-                FieldLook(field) => field,
+                .FieldLook(field) => field,
                 _ => { return fresh }
             },
             None => { return fresh }
@@ -358,7 +358,7 @@ fn canvas_like(id: Int, width: Int, height: Int, old: Option<Tree>) -> Option<By
             Some(place) => {
                 let item = tree.nodes[place]
                 match item.look {
-                    CanvasLook(canvas) => if item.place.w == width && item.place.h == height { canvas.pixels } else { None },
+                    .CanvasLook(canvas) => if item.place.w == width && item.place.h == height { canvas.pixels } else { None },
                     _ => None,
                 }
             }

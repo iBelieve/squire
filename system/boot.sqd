@@ -197,3 +197,42 @@ instance time {
         config: "system/time.sqd"
     }
 }
+
+instance "virtio-gpu" {
+    component: "services/graphics/drivers/virtio-gpu.wasm"
+    restart: true
+    link console { from: .Kernel }
+    link device { from: .Device("virtio-gpu") }
+}
+
+instance "virtio-input" {
+    component: "services/graphics/drivers/virtio-input.wasm"
+    restart: true
+    link console { from: .Kernel }
+    link first { from: .Device("virtio-input") }
+    link second { from: .Device("virtio-input-2") }
+}
+
+instance compositor {
+    component: "services/graphics/compositor.wasm"
+    restart: true
+    link console { from: .Kernel }
+    link display { from: .Instance("virtio-gpu") }
+    link keyboard { from: .Instance("virtio-input") }
+    link pointer { from: .Instance("virtio-input") }
+    link timer { from: .Kernel }
+}
+
+instance sketch {
+    component: "services/sketch/sketch.wasm"
+    link console { from: .Kernel }
+    link windows { from: .Instance("compositor") }
+    run { background: true }
+}
+
+instance counter {
+    component: "services/counter/counter.wasm"
+    link console { from: .Kernel }
+    link windows { from: .Instance("compositor") }
+    run { background: true }
+}

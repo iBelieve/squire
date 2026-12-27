@@ -8,40 +8,40 @@
 use squire:ui/Windows
 
 // The page's size.
-let WIDTH = 480
-let HEIGHT = 320
+const WIDTH = 480
+const HEIGHT = 320
 
 // Node ids: the canvas, the inks' buttons, then clearing.
-let CANVAS = 1
-let CLEAR = 5
+const CANVAS = 1
+const CLEAR = 5
 
 record Ink { id: Int, label: Str, name: Str, red: U8, green: U8, blue: U8 }
 
-let INKS = [
+const INKS = [
     Ink { id: 2, label: "Black", name: "black", red: u8(0x20), green: u8(0x20), blue: u8(0x20) },
     Ink { id: 3, label: "Red", name: "red", red: u8(0xd0), green: u8(0x30), blue: u8(0x30) },
     Ink { id: 4, label: "Blue", name: "blue", red: u8(0x30), green: u8(0x50), blue: u8(0xd0) },
 ]
 
 // The paper's colour, a pixel of it.
-let PAPER = bytes([u8(0xf5), u8(0xf0), u8(0xe6), u8(0)])
+const PAPER = bytes([u8(0xf5), u8(0xf0), u8(0xe6), u8(0)])
 
 // The brush: a square this many pixels across.
-let BRUSH = 6
+const BRUSH = 6
 
 record Spot { x: Int, y: Int }
 
 // The window's tree.
 fn tree() -> List<Node> {
     var nodes = [
-        Node { id: u32(0), parent: None, kind: Column },
-        Node { id: u32(CANVAS), parent: Some(u32(0)), kind: Canvas(CanvasSize { width: u32(WIDTH), height: u32(HEIGHT) }) },
-        Node { id: u32(6), parent: Some(u32(0)), kind: Row },
+        Node { id: u32(0), parent: None, kind: .Column },
+        Node { id: u32(CANVAS), parent: Some(u32(0)), kind: .Canvas(CanvasSize { width: u32(WIDTH), height: u32(HEIGHT) }) },
+        Node { id: u32(6), parent: Some(u32(0)), kind: .Row },
     ]
     for ink in INKS {
-        nodes.push(Node { id: u32(ink.id), parent: Some(u32(2)), kind: Button(ink.label) })
+        nodes.push(Node { id: u32(ink.id), parent: Some(u32(2)), kind: .Button(ink.label) })
     }
-    nodes.push(Node { id: u32(CLEAR), parent: Some(u32(2)), kind: Button("Clear") })
+    nodes.push(Node { id: u32(CLEAR), parent: Some(u32(2)), kind: .Button("Clear") })
     nodes
 }
 
@@ -135,12 +135,12 @@ fn Sketch.pointer(self, at: Spot, down: Bool) {
 
 fn Sketch.handle(self, event: Event) {
     match event {
-        CanvasPointer { id, x, y, buttons } => {
+        .CanvasPointer { id, x, y, buttons } => {
             if int(id) == CANVAS {
                 self.pointer(Spot { x: int(x), y: int(y) }, buttons & u32(1) != u32(0))
             }
         }
-        Clicked(id) => {
+        .Clicked(id) => {
             if int(id) == CLEAR {
                 self.page = blank()
                 self.changed = true

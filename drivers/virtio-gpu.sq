@@ -19,32 +19,32 @@ use squire:virtio/Dma
 use squire:virtio/Gpu
 
 // The size of the control queue: a request and its reply at a time.
-let QUEUE_SIZE = u16(16)
+const QUEUE_SIZE = u16(16)
 
 // The one resource it makes, which the screen shows.
-let RESOURCE = 1
+const RESOURCE = 1
 
 // Red, green, blue and an ignored byte, in that order in memory.
-let FORMAT_R8G8B8X8 = 134
+const FORMAT_R8G8B8X8 = 134
 
 // Bytes a pixel.
-let BPP = 4
+const BPP = 4
 
 // Request and reply types (virtio 1.2, 5.7.6.7).
-let GET_DISPLAY_INFO = 0x0100
-let RESOURCE_CREATE_2D = 0x0101
-let SET_SCANOUT = 0x0103
-let RESOURCE_FLUSH = 0x0104
-let TRANSFER_TO_HOST_2D = 0x0105
-let OK_NODATA = 0x1100
-let OK_DISPLAY_INFO = 0x1101
+const GET_DISPLAY_INFO = 0x0100
+const RESOURCE_CREATE_2D = 0x0101
+const SET_SCANOUT = 0x0103
+const RESOURCE_FLUSH = 0x0104
+const TRANSFER_TO_HOST_2D = 0x0105
+const OK_NODATA = 0x1100
+const OK_DISPLAY_INFO = 0x1101
 
 // A request's and a reply's header.
-let HEADER = 24
+const HEADER = 24
 
 // The display information reply: a header and 16 screens of a rectangle,
 // `enabled` and flags.
-let DISPLAY_INFO = HEADER + 16 * 24
+const DISPLAY_INFO = HEADER + 16 * 24
 
 // The control queue, with a request and a reply buffer.
 resource Control {

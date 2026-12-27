@@ -9,15 +9,15 @@ pub enum Action {
     Nothing,
 }
 
-let KEY_BACKSPACE = 14
-let KEY_TAB = 15
-let KEY_LEFTCTRL = 29
-let KEY_LEFTSHIFT = 42
-let KEY_RIGHTSHIFT = 54
-let KEY_LEFTALT = 56
-let KEY_SPACE = 57
-let KEY_RIGHTCTRL = 97
-let KEY_RIGHTALT = 100
+const KEY_BACKSPACE = 14
+const KEY_TAB = 15
+const KEY_LEFTCTRL = 29
+const KEY_LEFTSHIFT = 42
+const KEY_RIGHTSHIFT = 54
+const KEY_LEFTALT = 56
+const KEY_SPACE = 57
+const KEY_RIGHTCTRL = 97
+const KEY_RIGHTALT = 100
 
 // A row of keys, by its first code: unshifted, shifted.
 record KeyRow { first: Int, plain: List<Char>, shifted: List<Char> }
@@ -52,23 +52,23 @@ pub fn Keys.key(self, code: Int, value: Int) -> Action {
         self.alt = held(self.alt, code, down)
     }
     if !down || self.ctrl.len() > 0 || self.alt.len() > 0 {
-        return Nothing
+        return .Nothing
     }
     if code == KEY_BACKSPACE {
-        return Backspace
+        return .Backspace
     }
     if code == KEY_TAB {
-        return NextField
+        return .NextField
     }
     let shifted = self.shift.len() > 0
     for row in ROWS {
         let at = code - row.first
         let keys = if shifted { row.shifted } else { row.plain }
         if at >= 0 && at < keys.len() {
-            return Typed(keys[at])
+            return .Typed(keys[at])
         }
     }
-    Nothing
+    .Nothing
 }
 
 // `keys`, with `code` in it if it is `down`.

@@ -7,9 +7,9 @@
 use squire:ui/Windows
 
 // Node ids.
-let ADD = 3
-let RESET = 4
-let NAME = 6
+const ADD = 3
+const RESET = 4
+const NAME = 6
 
 fn node(id: Int, parent: Option<Int>, kind: Kind) -> Node {
     Node { id: u32(id), parent: match parent { Some(p) => Some(u32(p)), None => None }, kind: kind }
@@ -19,13 +19,13 @@ fn node(id: Int, parent: Option<Int>, kind: Kind) -> Node {
 fn tree(count: Int, name: Str) -> List<Node> {
     let greeting = if name.byte_len() == 0 { "Type your name above." } else { "Hello, {name}!" }
     [
-        node(0, None, Column),
-        node(1, Some(0), Row),
-        node(ADD, Some(1), Button("Add one")),
-        node(RESET, Some(1), Button("Reset")),
-        node(2, Some(0), Text("Clicked {count} times")),
-        node(NAME, Some(0), TextField(name)),
-        node(7, Some(0), Text(greeting)),
+        node(0, None, .Column),
+        node(1, Some(0), .Row),
+        node(ADD, Some(1), .Button("Add one")),
+        node(RESET, Some(1), .Button("Reset")),
+        node(2, Some(0), .Text("Clicked {count} times")),
+        node(NAME, Some(0), .TextField(name)),
+        node(7, Some(0), .Text(greeting)),
     ]
 }
 
@@ -40,7 +40,7 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
         if events.len() > 0 {
             for event in events {
                 match event {
-                    Clicked(id) => {
+                    .Clicked(id) => {
                         if int(id) == ADD {
                             count += 1
                             print("clicked {count} times")
@@ -49,7 +49,7 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
                             print("reset")
                         }
                     }
-                    Changed { id, text } => {
+                    .Changed { id, text } => {
                         if int(id) == NAME {
                             name = text
                         }
