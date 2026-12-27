@@ -223,6 +223,16 @@ pub fn copy_of(name: Str) -> Option<(Str, Str)> { name.split_once(FOR) }
 /// Whether it is a copy of a function with comptime parameters, whose code it has.
 pub fn Function.is_copy(self) -> Bool { match self.name { Some(name) => copy_of(name.means) is Some(_), None => false } }
 
+/// The names of the functions whose code runs in a call of `def`: its own, or of one with
+/// comptime parameters, those of its copies.
+pub fn Checker.code_run_by(self, def: Function) -> List<Str> {
+    let name = def.title()
+    if !def.is_comptime() {
+        return [name]
+    }
+    self.comptime.copies.iter().filter(fn(copy) { match copy_of(copy) { Some((of, _)) => of == name, None => false } }).to_list()
+}
+
 /// The name of the copy of `of` for `types`, which no global has yet.
 fn Checker.copy_name(self, of: Str, types: List<Ty>, values: List<Str>) -> Str {
     let name = "{of}{FOR}{(types.iter().map(fn(ty) { without_modules(self.shown(ty)) }).to_list() + values).join(", ")}"

@@ -18,6 +18,10 @@
 // flat one over a large enum can have 40 arms and be as simple as code gets: nothing would be
 // better for splitting it. Each arm still needs a test, as it counts in the complexity.
 //
+// A function with comptime parameters is its copies together: a way is taken if it is in any
+// of them, whatever types and values that one is for, and what a `comptime for` gives each
+// field counts once. If nothing calls it, it has no copies, and is as it is written.
+//
 // So code that is both complex and untested scores high. A score of LIMIT or more is an error
 // of `squire test` (`risky-code`): with no tests, that is a complexity of 5, and with every
 // way tested, 30 branches.
@@ -60,29 +64,43 @@ fn Went.has_called(self, def: Function) -> Bool { self.called.contains((def.titl
 
 /// A place where code can go more than one way.
 record Choice {
-    /// That of the note of the expression that chooses.
-    number: Int,
-    line: U32,
+    at: Pos,
     /// Whether it is one of the function's branches: not a match's arm after its first.
     is_branch: Bool,
-    /// Each way, and what is missing if it was not taken.
-    ways: List<(Int, Str)>,
+    ways: List<Way>,
 }
 
+/// One of the ways it can go.
+record Way {
+    /// What says that it was taken: the number of the note of the expression that chooses, and
+    /// the way's there. A function with comptime parameters has one in each copy.
+    taken: List<(Int, Int)>,
+    /// What is missing if it was not.
+    what: Str,
+}
+
+/// A function that someone wrote, and those that run for it: itself, or if it has comptime
+/// parameters, its copies.
+record Written { def: Function, runs: List<Function> }
+
+fn Written.is_called(self, went: Went) -> Bool { self.runs.iter().any(fn(def) { went.has_called(def) }) }
+
 /// How risky each function of `program` is, a program's own checked code, after tests that
-/// made it go these ways. Not those that the compiler writes.
-pub fn risks(program: List<Placed>, went: Went) -> List<Risk> {
-    functions(program).iter().map(fn(def) { risk_of(def, went) }).to_list()
+/// made it go these ways. Not those that the compiler writes. `originals` are the program's
+/// functions with comptime parameters as they are written, whose copies are in `program`.
+pub fn risks(program: List<Placed>, originals: List<Placed>, went: Went) -> List<Risk> {
+    functions(program, originals).iter().map(fn(one) { risk_of(one, went) }).to_list()
 }
 
 /// What the tests of `program` leave out, once they all ran: each function that is too risky,
 /// and each that other components can call (`exports`) but no test does. In line order.
-pub fn untested(program: List<Placed>, went: Went, exports: List<Str>) -> List<Problem> {
-    let all = functions(program)
-    let risky = all.iter().map(fn(def) { risk_of(def, went) }).filter(fn(risk) { risk.is_over })
+pub fn untested(program: List<Placed>, originals: List<Placed>, went: Went, exports: List<Str>) -> List<Problem> {
+    let all = functions(program, originals)
+    let risky = all.iter().map(fn(one) { risk_of(one, went) }).filter(fn(risk) { risk.is_over })
     var found = risky.map(fn(risk) { Problem { at: risk.at, message: risk.message(), is_syntax: false } }).to_list()
-    for def in all {
-        if exports.contains(def.title()) && !def.only_fails() && !went.has_called(def) {
+    for one in all {
+        let def = one.def
+        if exports.contains(def.title()) && !def.only_fails() && !one.is_called(went) {
             let message = "no test calls {own_name(def.title())}, which other components can call: write a test that does"
             found.push(Problem { at: def.at, message, is_syntax: false })
         }
@@ -90,18 +108,25 @@ pub fn untested(program: List<Placed>, went: Went, exports: List<Str>) -> List<P
     found.sort_by(fn(problem) { problem.at })
 }
 
-/// The functions that someone wrote, in order: a copy that comptime made is not.
-fn functions(program: List<Placed>) -> List<Function> {
-    var written: List<Function> = []
-    for one in program {
+/// The functions that someone wrote, in order.
+fn functions(program: List<Placed>, originals: List<Placed>) -> List<Written> {
+    var defs: List<Function> = []
+    for one in program + originals {
         match one.stmt.kind {
-            .Fn(def) => written.push(def),
-            .Impl(def) => written.push_all(def.methods),
-            .Trait(def) => written.push_all(def.methods.iter().filter(fn(method) { method.has_body }).map(fn(method) { method.def }).to_list()),
+            .Fn(def) => defs.push(def),
+            .Impl(def) => defs.push_all(def.methods),
+            .Trait(def) => defs.push_all(def.methods.iter().filter(fn(method) { method.has_body }).map(fn(method) { method.def }).to_list()),
             _ => {}
         }
     }
-    written.iter().filter(fn(def) { !def.of_layout && !is_check(def) && !def.is_copy() }).to_list().sort_by(fn(def) { def.at })
+    // A copy is where the function is that it is of.
+    var copies: Map<Pos, List<Function>> = Map()
+    for def in defs.iter().filter(Function.is_copy) {
+        copies[def.at] = copies.get(def.at).unwrap_or([]) + [def]
+    }
+    let written = defs.iter().filter(fn(def) { !def.of_layout && !is_check(def) && !def.is_copy() })
+    let all = written.map(fn(def) { Written { def, runs: if def.is_comptime() { copies.get(def.at).unwrap_or([]) } else { [def] } } }).to_list()
+    all.sort_by(fn(one) { one.def.at })
 }
 
 /// Whether all that it does is fail: it is `assert(false, ...)`, which ends the program, so a
@@ -113,19 +138,47 @@ fn Function.only_fails(self) -> Bool {
     false
 }
 
-fn risk_of(def: Function, went: Went) -> Risk {
-    let choices = choices_in(stmts(def.body))
+/// Its choices: for each in any of its copies, one.
+fn Written.choices(self) -> List<Choice> {
+    if !self.def.is_comptime() || self.runs.len() == 0 {
+        return choices_in(stmts(self.def.body))
+    }
+    var found: List<Choice> = []
+    var places: Map<(Pos, Str), Int> = Map()
+    for def in self.runs {
+        for choice in choices_in(stmts(def.body)) {
+            let key = (choice.at, choice.ways[0].what)
+            if let Some(i) = places.get(key) {
+                found[i] = found[i].with(choice)
+            } else {
+                places.insert(key, found.len())
+                found.push(choice)
+            }
+        }
+    }
+    found
+}
+
+/// It and the same choice in another copy.
+fn Choice.with(self, other: Choice) -> Choice {
+    let ways = self.ways.iter().zip(other.ways).map(fn(both) { Way { taken: both.0.taken + both.1.taken, ..both.0 } }).to_list()
+    Choice { ways, ..self }
+}
+
+fn risk_of(written: Written, went: Went) -> Risk {
+    let def = written.def
+    let choices = written.choices()
     let complexity = choices.len() + 1
     let branches = choices.iter().filter(fn(choice) { choice.is_branch }).count() + 1
     var ways: List<(U32, Str, Bool)> = []
     for choice in choices {
-        for (way, what) in choice.ways {
-            ways.push((choice.line, what, went.ways.contains((choice.number, way))))
+        for way in choice.ways {
+            ways.push((choice.at.line, way.what, way.taken.iter().any(fn(one) { went.ways.contains(one) })))
         }
     }
     if choices.len() == 0 {
         // Code with no choice goes one way.
-        ways.push((def.at.line, "a call", went.has_called(def)))
+        ways.push((def.at.line, "a call", written.is_called(went)))
     }
     let missed = ways.iter().filter(fn(way) { !way.2 }).map(fn(way) { (way.0, way.1) }).to_list()
     let left_out = 1.0 - float(ways.len() - missed.len()) / float(ways.len())
@@ -180,7 +233,9 @@ fn choices_in(nodes: List<Node>) -> List<Choice> {
     found
 }
 
-fn Expr.choice(self, at: Pos, ways: List<(Int, Str)>) -> Choice { Choice { number: self.note.number, line: at.line, is_branch: true, ways } }
+fn Expr.choice(self, at: Pos, ways: List<(Int, Str)>) -> Choice {
+    Choice { at, is_branch: true, ways: ways.iter().map(fn(way) { Way { taken: [(self.note.number, way.0)], what: way.1 } }).to_list() }
+}
 
 /// Those of the expression itself.
 fn Expr.choices(self) -> List<Choice> {
@@ -210,6 +265,8 @@ fn ExprKind.two_ways(self) -> Option<(Str, Str)> {
     Some(match self {
         .If { .. } => ("the if being true", "the if being false"),
         .While { cond, .. } if cond.kind is .Bool(_) => return None,
+        // The program has no such loop.
+        .For { comptime: true, .. } => return None,
         .While { .. } | .WhileLet { .. } | .For { .. } => ("a round", "the loop's end"),
         .Binary { op: .And, .. } => ("the && being true on its left", "the && being false on its left"),
         .Binary { op: .Or, .. } => ("the || being false on its left", "the || being true on its left"),

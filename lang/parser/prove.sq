@@ -95,6 +95,9 @@ pub class Proofs {
     var never: List<Mistake>,
     var contracts: List<Shown>,
     var built_in: List<BuiltIn>,
+    /// Of each type with rules, by its name in the whole program: in how many places that make
+    /// or change one they hold, and how many of those there are.
+    var rules: Map<Str, (Int, Int)>,
     /// The calls that are right for all that a function asks, of those whose others are not.
     var right: List<(Int, Int)>,
     /// The functions looked at, if any were: the others are those that nothing calls.
@@ -130,7 +133,7 @@ fn Proofs.note(self, check: Check, shown: Shown) {
 /// its consts. It gives up on a function past `fuel` expressions, or `FUEL` of them.
 pub fn prove(checker: Checker, defs: Defs, blocks: List<List<Stmt>>, built: Map<Str, Data>, asked: Asked, fuel: Option<Int> = None) -> Proofs {
     let places = Places.new()
-    let proofs = Proofs { proved: Set(), never: [], contracts: [], built_in: [], right: [], seen: None, places }
+    let proofs = Proofs { proved: Set(), never: [], contracts: [], built_in: [], rules: Map(), right: [], seen: None, places }
     let has_rules = checker.known.types.values().any(fn(info) { info.rules.len() > 0 })
     if !asked.is_all && !has_rules && !defs.fns.values().any(fn(def) { has_claims(def.body) }) {
         return proofs
@@ -257,7 +260,7 @@ fn Following.follow(self, code: Code) -> Found {
                 return walk.found
             }
             // What it does to its object is not known.
-            let found = lost(walk.found)
+            let found = lost(program, walk.found, def.body)
             found.lost.push(program.places.of_function(def))
             if of_contracts and let Some((class_name, _)) = method_parts(name) and program.is_class(class_name) {
                 found.note_broken(program.rules_of(class_name, None))
@@ -268,15 +271,20 @@ fn Following.follow(self, code: Code) -> Found {
             let walk = Walk.new(program, self.broken.copy(), proves_all: self.is_all, in_prelude: false, at)
             walk.fuel = self.fuel
             walk.note_assigned([stmt])
-            if walk.stmt(walk.start(), stmt) is Some(_) { walk.found } else { lost(walk.found) }
+            if walk.stmt(walk.start(), stmt) is Some(_) { walk.found } else { lost(program, walk.found, [stmt]) }
         }
     }
 }
 
-/// What is left of what was found where the prover gave up.
-fn lost(found: Found) -> Found {
+/// What is left of what was found where the prover gave up on `code`.
+fn lost(program: Program, found: Found, code: List<Stmt>) -> Found {
     found.checks = Map()
     found.calls = Map()
+    each_node(code, into_functions: true, fn(node) {
+        if let .Expr(Expr { note, .. }) = node and let Some(.Named { name, .. }) = note.ty and program.has_rules(name) {
+            found.unsure.push(name)
+        }
+    })
     found
 }
 
@@ -439,6 +447,9 @@ fn Proofs.note_function(self, program: Program, def: Function, found: Found, cal
 
 /// Note what came of the other checks.
 fn Proofs.note_rest(self, found: Found) {
+    for name in found.unsure {
+        self.count_rules(name, holds: false)
+    }
     for (check, seen) in found.checks.iter() {
         let name = own_name(seen.of)
         let what = match check {
@@ -456,8 +467,15 @@ fn Proofs.note_rest(self, found: Found) {
                 continue
             }
         }
+        self.count_rules(match check { .Kept(_) => method_parts(seen.of).map(fn(parts) { parts.0 }).unwrap_or(seen.of), _ => seen.of }, holds: seen.is_right)
         self.note(check, Shown { at: seen.at, what, outcome: if seen.is_right { .Proved } else { .Checked } })
     }
+}
+
+/// Count a place where the rules of the type `name` are checked.
+fn Proofs.count_rules(self, name: Str, holds: Bool) {
+    let (right, all) = self.rules.get(name).unwrap_or((0, 0))
+    self.rules.insert(name, (if holds { right + 1 } else { right }, all + 1))
 }
 
 // Which code is used, and by what.

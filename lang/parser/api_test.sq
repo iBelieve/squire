@@ -1,6 +1,7 @@
 // Tests of what a program offers other code (api.sq).
 use @/checks_test/{begun, shown_problems, sources}
 use @/package/{Library, Package, Source, parsed}
+use @/prove/Asked
 
 /// What a file on its own offers, once it is checked.
 fn of_file(text: Str) -> Api {
@@ -279,4 +280,109 @@ test "it prints as JSON" {
     let found = begun().checked(alone).api(module: None, package: None).map_err(shown_problems).expect("it has an API")
     assert_eq(found.json("\r\u{1}\u{1f}", errors: 2).starts_with(r#"{"file":"\r\u0001\u001f","kind":"file","package":"a:p@0.1.0","about":"","errors":2"#), true)
     assert_eq(found.json("", errors: 0).ends_with(r#""items":[{"kind":"fn","name":"Clock.wait","signature":"async fn wait()","doc":"A\\\tb.","file":"main.sq","line":4,"purity":null,"suspends":true}]}]}"#), true)
+}
+
+/// What files offer once they are proved: `roots` are the functions that others call.
+fn proved(of: Sources, roots: List<Str>) -> Api {
+    let session = begun().checked(of)
+    assert_eq(session.build([], notes_ways: false), Ok(nil))
+    let _ = session.prove(Asked { roots, is_all: false }).expect("its consts are data")
+    session.api(module: None, package: None).map_err(shown_problems).expect("it has an API")
+}
+
+let CONTRACTS = [
+    r"trait Size {",
+    "    fn size(self) -> Int",
+    r"    fn first(self) -> Int {",
+    "        1",
+    r"    }",
+    "    fn twice(self) -> Int",
+    "        ensures result > 0",
+    r"    {",
+    "        self.first()",
+    r"    }",
+    r"}",
+    r"record Span {",
+    "    from: Int,",
+    "    to: Int,",
+    r"} where from <= to",
+    r"record Unused { n: Int } where n > 0",
+    r"record Checked { n: Int } where n > 0",
+    "type Port = U16 where self > 0",
+    r"class Tank { var level: Int, invariant level >= 0 }",
+    r"impl Size for Tank { fn size(self) -> Int { 1 } }",
+    "fn half(n: Int) -> Int",
+    "    requires n >= 0",
+    r"    ensures result >= 0 { n / 2 }",
+    r"fn never(n: Int) requires n > 0 { print(n) }",
+    r"fn any(n: Int) -> Int requires n > 0 ensures result > 5 { n }",
+    r"fn least(n: Int, comptime of: Int) -> Int ensures result > 2 { if of > 2 { of } else { n } }",
+    r"fn made(n: Int) -> Checked { Checked { n } }",
+    r"fn run(n: Int) {",
+    r"    print(half(4), half(n), any(n), Span { from: 1, to: 2 }, Span { from: n, to: 2 })",
+    r"    print(made(n), Tank { level: 0 }.twice(), least(n: n, of: 3), least(n: n, of: 1), Port.new(80))",
+    r"}",
+].join("\n")
+
+/// The lines of `text` that say what is known of a contract.
+fn stated(text: Str) -> List<Str> {
+    text.lines().iter().filter(fn(line) { line.contains(" // ") && !line.starts_with("//") }).map(fn(line) { line.trim() }).to_list()
+}
+
+test "contracts say whether they are proved" {
+    let alone = proved(Sources { packages: [], ..sources([("", CONTRACTS)]) }, ["run"])
+    assert_eq(stated(alone.text()), [
+        r"ensures result > 0 { ... } // checked",
+        r"} where from <= to // rules proved in 1 of 2 places",
+        r"record Unused { n: Int } where n > 0 // rules not made here",
+        r"record Checked { n: Int } where n > 0 // rules checked",
+        "type Port = U16 where self > 0 // rules proved",
+        r"class Tank { var level: Int, invariant level >= 0 } // rules proved",
+        "requires n >= 0 // proved for 1 of 2 calls",
+        "ensures result >= 0 // proved, pure",
+        "fn never(n: Int) requires n > 0 // not called",
+        "fn any(n: Int) -> Int requires n > 0 ensures result > 5 // requires checked, ensures checked, pure",
+        "fn least(n: Int, comptime of: Int) -> Int ensures result > 2 // proved in part, pure",
+        "fn made(n: Int) -> Checked // pure",
+    ])
+    let json = alone.json("a.sq", errors: 0)
+    assert(json.contains(r#""contracts":[{"check":"half requires n >= 0","outcome":"proved for 1 of 2 calls"},{"check":"half ensures result >= 0","outcome":"proved"}]"#), json)
+    assert(json.contains(r#""contracts":[{"check":"the rules of Span","outcome":"proved in 1 of 2 places"}]"#), json)
+}
+
+test "a library's callers decide whether they keep its contracts" {
+    let code = "pub type Port = U16 where self > 0\npub fn half(n: Int) -> Int requires n > 0 ensures result >= 0 {{ n / 2 }}\npub fn one() -> Port {{ let _ = half(4); Port.new(1) }}"
+    let found = proved(sources([("", code)], library: true), ["half", "one"])
+    assert_eq(stated(found.text()), [
+        "pub type Port = U16 where self > 0 // rules proved here",
+        "pub fn half(n: Int) -> Int requires n > 0 ensures result >= 0 // requires up to the caller, ensures proved, pure",
+        "pub fn one() -> Port // pure",
+    ])
+}
+
+test "a function with comptime parameters does what its copies do" {
+    let source = [
+        r"record Empty {}",
+        r"record Point { x: Int }",
+        r"fn show<comptime T>(value: T) -> Nil { let _ = value; comptime for f in T.fields { print(f.name) } }",
+        r"fn ask<comptime T>(value: T, f: fn() -> Bool) -> Nil { let _ = (value, f); comptime for f2 in T.fields { let _ = (f2.name, await f()) } }",
+        r"fn is_one<comptime T>(value: T) -> Bool { let _ = value; true }",
+        r"fn each<comptime T>(value: T, f: fn(T) -> Int) -> Int { await f(value) }",
+        r"fn later<comptime T>(value: T) -> T { await yield_now(); value }",
+        r"show(Point { x: 1 }); show(Empty {}); ask(Point { x: 1 }, fn() { true }); ask(Empty {}, fn() { true }); print(is_one(1), is_one(true), each(1, fn(n) { n }), await later(1))",
+    ].join("\n")
+    let facts = fn(of: Api) { of.items.iter().map(fn(one) { one.item }).filter(fn(item) { item.kind == "fn" }).map(fn(item) { (item.name, item.facts.map(fn(all) { (all.purity.unwrap_or(""), all.suspends) })) }).to_list() }
+    assert_eq(facts(of_file(source)), [
+        ("show", Some(("not pure", false))),
+        ("ask", Some(("pure if its arguments are", false))),
+        ("is_one", Some(("pure", false))),
+        ("each", Some(("pure if its arguments are", false))),
+        ("later", Some(("not pure", true))),
+    ])
+    // The copies for the types of a library's users may do more, and with none, nothing is
+    // known.
+    let library = "pub fn is_one<comptime T>(value: T) -> Bool {{ let _ = value; true }}\npub fn two() -> Bool {{ is_one(2) }}\npub fn other<comptime T>(value: T) -> T {{ value }}"
+    let found = begun().checked(sources([("", library)], library: true)).api(module: None, package: None).map_err(shown_problems).expect("it has an API")
+    assert_eq(facts(found), [("is_one", Some(("pure if its arguments are", false))), ("two", Some(("pure", false))), ("other", None)])
+    assert(found.json("", errors: 0).contains(r#""signature":"pub fn other<comptime T>(value: T) -> T","doc":"","file":"main.sq","line":3}"#), "no facts")
 }

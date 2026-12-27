@@ -5,7 +5,7 @@
 //! squire fix [--json] [--wit DIR] FILE...     make the fixes that errors name
 //! squire health [--json] [--wit DIR] FILE...  how close each file is to the limits
 //! squire test [--json] [--wit DIR] [--timing] [--only TEXT] FILE...   run its tests
-//! squire api [--json] [--wit DIR] FILE|INTERFACE...   what each offers other code, as signatures
+//! squire api [--json] [--wit DIR] [--prove] FILE|INTERFACE...   what each offers other code, as signatures
 //! squire prove [--json] [--wit DIR] FILE...   which contracts it proves
 //! squire expand [--json] [--wit DIR] FILE...  what comptime made of it, as code
 //! squire explain CODE                         why an error is one, and the fix
@@ -60,12 +60,16 @@
 //! pure and whether it suspends, which its code does not. Code with type
 //! errors has its signatures too, but not that. With `--json`, each FILE is
 //! one JSON object on a line. It exits with 1 if a file does not parse, or
-//! a package's modules do not fit together.
+//! a package's modules do not fit together. With `--prove`, a comment after
+//! each contract says whether it is proved or checked as the program runs
+//! (see `lang/parser/api_contracts.sq`), which takes some seconds for a large
+//! package.
 //!
 //! INTERFACE is one whose WIT is in `--wit`, named as a `use` line does:
 //! `squire api squire:net/Egress` prints its types and functions as code that
 //! uses it calls them, and `squire api squire:net` which interfaces that
-//! package has.
+//! package has. After an interface's functions comes what `use every` makes of
+//! it, if it can: the same functions, as methods of each of its providers.
 //!
 //! `test` runs the `test "name" { ... }` blocks of each file or package
 //! (with `--only`, those with TEXT in their name): see [`test`]. With
@@ -95,7 +99,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: squire check [--json] [--wit DIR] FILE...\n       squire fix [--json] [--wit DIR] FILE...\n       squire health [--json] [--wit DIR] FILE...\n       squire test [--json] [--wit DIR] [--timing] [--only TEXT] FILE...\n       squire api [--json] [--wit DIR] FILE|INTERFACE...\n       squire prove [--json] [--wit DIR] FILE...\n       squire expand [--json] [--wit DIR] FILE...\n       squire explain [CODE]";
+const USAGE: &str = "usage: squire check [--json] [--wit DIR] FILE...\n       squire fix [--json] [--wit DIR] FILE...\n       squire health [--json] [--wit DIR] FILE...\n       squire test [--json] [--wit DIR] [--timing] [--only TEXT] FILE...\n       squire api [--json] [--wit DIR] [--prove] FILE|INTERFACE...\n       squire prove [--json] [--wit DIR] FILE...\n       squire expand [--json] [--wit DIR] FILE...\n       squire explain [CODE]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -104,7 +108,11 @@ fn main() -> ExitCode {
         Some("fix") => files(&args[1..]).map_or_else(|e| e, |o| fix(&o)),
         Some("health") => files(&args[1..]).map_or_else(|e| e, |o| health(&o)),
         Some("test") => test_options(&args[1..]).map_or_else(|e| e, |(o, tests)| test::run(o, tests)),
-        Some("api") => files(&args[1..]).map_or_else(|e| e, |o| print_api(&o)),
+        Some("api") => {
+            let mut args = args[1..].to_vec();
+            let prove = taken(&mut args, "--prove");
+            files(&args).map_or_else(|e| e, |o| print_api(&o, prove))
+        }
         Some("prove") => files(&args[1..]).map_or_else(|e| e, prove::run),
         Some(timing::COMMAND) => timing::run_tests(&args[1..]),
         Some("expand") => files(&args[1..]).map_or_else(|e| e, expand::run),
@@ -123,14 +131,20 @@ struct Options {
     files: Vec<String>,
 }
 
+/// Whether `args` has the flag `flag`, which it has no more then.
+fn taken(args: &mut Vec<String>, flag: &str) -> bool {
+    let before = args.len();
+    args.retain(|arg| arg != flag);
+    args.len() < before
+}
+
 /// What `test` is asked: as [`files`], and the text of `--only`.
 fn test_options(args: &[String]) -> Result<(Options, test::Tests), ExitCode> {
     let mut args = args.to_vec();
-    let mut tests = test::Tests::default();
-    if let Some(at) = args.iter().position(|a| a == "--timing") {
-        args.remove(at);
-        tests.timing = true;
-    }
+    let mut tests = test::Tests {
+        timing: taken(&mut args, "--timing"),
+        ..test::Tests::default()
+    };
     if let Some(at) = args.iter().position(|a| a == "--only") {
         if at + 1 == args.len() {
             eprintln!("--only needs some of a test's name\n{USAGE}");
@@ -534,7 +548,8 @@ fn check_source(source: impl Into<Source>, wit: &Path) -> Result<Vec<Diagnostic>
     })
 }
 
-fn print_api(options: &Options) -> ExitCode {
+/// `prove`: with which contracts are proved.
+fn print_api(options: &Options, prove: bool) -> ExitCode {
     let mut status = ExitCode::SUCCESS;
     for (i, file) in options.files.iter().enumerate() {
         if i > 0 && !options.json {
@@ -551,7 +566,7 @@ fn print_api(options: &Options) -> ExitCode {
             }
             continue;
         }
-        let (source, checked) = match read(file, &options.wit, false) {
+        let (source, checked) = match read(file, &options.wit, prove) {
             Ok(read) => read,
             Err(code) => return code,
         };
@@ -812,6 +827,21 @@ mod tests {
         );
         let (found, _) = api("fn f( {");
         assert_eq!(found.unwrap_err()[0].code, "syntax");
+    }
+
+    #[test]
+    fn proved_contracts_show_if_asked() {
+        let source = Source::from("fn half(n: Int) -> Int requires n >= 0 { n / 2 }\nprint(half(4))\n");
+        let text = |prove| {
+            let checked = checked_source(&source, &wit(), prove).unwrap();
+            front::api_text(&api_of("a.sq", &source, &checked).0.unwrap())
+        };
+        let shown = "fn half(n: Int) -> Int requires n >= 0 //";
+        assert_eq!(text(false), format!("{shown} pure\n"));
+        assert_eq!(text(true), format!("{shown} proved, pure\n"));
+        let mut args = ["--prove", "a.sq", "--json"].map(String::from).to_vec();
+        assert!(taken(&mut args, "--prove") && !taken(&mut args, "--prove"));
+        assert_eq!(args, ["a.sq", "--json"]);
     }
 
     /// `fix` changes the files, a component's `provide` block and use lines

@@ -11,22 +11,25 @@
 // - a file on its own: the interfaces it provides, or if it provides none, all it defines, as
 //   nothing in it is marked;
 // - an interface, `squire:net/Egress`: its types and functions as a file that uses it calls
-//   them (lang/src/wit/api.rs);
+//   them, and then what `use every` makes of it, if it can (lang/src/wit/api.rs);
 // - a WIT package, `squire:net`: the `use` line of each interface it has.
 //
 // Signatures are the source's own text, up to a function's body, so they have all that is
 // written there: names, defaults, `own`, bounds. With the checker that checked the code, each
 // function also says what nobody writes down: whether it is pure (purity.sq), and whether it
-// suspends.
+// suspends; and with the prover's findings too, which of its contracts are proved
+// (api_contracts.sq).
+use @/api_contracts/{Contracts, Stated, notes_on}
 use @/checker/Checker
 use @/comptime/without_modules
 use @/lexer/{Token, lex}
 use @/package/{Parsed, Placed, Problem, Program, Sources}
 use @/parser/doc_above
+use @/prove/Proofs
 use @/purity/{Pure, Purity}
 use @/rules/is_check
 use @/scope/own_name
-use @/tree/{Contract, ImplDef, InterfaceUse, Name, StmtKind, TraitDef, TypeBody, TypeDef, Used}
+use @/tree/{Contract, Function, ImplDef, InterfaceUse, Name, StmtKind, TraitDef, TypeBody, TypeDef, Used}
 
 /// What a file or a package offers.
 pub record Api {
@@ -44,7 +47,7 @@ pub record Api {
 }
 
 /// Something that other code can use, and what is in it, if it is a `provide` or `interface`
-/// block.
+/// block, or what it defines, if it is a `use every` line.
 pub record Offer { item: OfferItem, inside: List<OfferItem> }
 
 pub record OfferItem {
@@ -61,8 +64,11 @@ pub record OfferItem {
     /// Where it is.
     file: Str,
     line: U32,
-    /// What the checker found, of a function.
+    /// What the checker found, of a function: none for one with comptime parameters that
+    /// nothing calls, as only the code of its copies is checked.
     facts: Option<Facts>,
+    /// What the prover found of each contract in the signature, if it was asked.
+    contracts: List<Stated>,
 }
 
 /// What a function does that its source does not say.
@@ -87,8 +93,8 @@ pub fn Pure.brief(self) -> Str {
     }
 }
 
-/// What checked the code.
-pub record Known { checker: Checker, purity: Purity }
+/// What checked the code, and what the prover found of its contracts, if it was asked.
+pub record Known { checker: Checker, purity: Purity, proofs: Option<Proofs> }
 
 /// A file's text, and where each line of it starts.
 class Lines { text: Str, starts: List<Int> }
@@ -113,6 +119,7 @@ class Finder {
     files: List<Lines>,
     code: List<Placed>,
     known: Option<Known>,
+    contracts: Option<Contracts>,
 }
 
 /// What the program offers, or only its file `module`, by its path. `package` is the name and
@@ -121,7 +128,7 @@ pub fn api(program: Parsed, module: Option<Str>, package: Option<Str>, known: Op
     let read = program.program(Set(), tests: false)?
     let (_, uses) = program.kind().map_err(fn(e) { [e] })?
     let sources = program.sources
-    let finder = Finder { sources, files: sources.files.iter().map(fn(file) { Lines.new(file.text) }).to_list(), code: read.stmts, known }
+    let finder = Finder { sources, files: sources.files.iter().map(fn(file) { Lines.new(file.text) }).to_list(), code: read.stmts, known, contracts: known.and_then(fn(all) { all.proofs }).map(fn(proofs) { Contracts.new(proofs, in_library: sources.library) }) }
     let header = program.files[0].header
     let contracts = program.files[0].contracts
     let own_files = (0..sources.files.len()).iter().filter(fn(i) { sources.files[i].package == 0 && !sources.is_for_tests(i) }).to_list()
@@ -266,7 +273,7 @@ fn Finder.block(self, block: Contract) -> Offer {
         inside.push(if block.kind == .Interface && item.kind == "fn" { item.without_code(suspends: block.waits.contains(one.stmt.kind.global().unwrap_or(""))) } else { item })
     }
     let line = int(block.at.line - self.sources.files[0].line)
-    Offer { item: OfferItem { kind, name: block.name, doc: self.doc(file: 0, line), signature: "{kind} {name}", file: self.sources.files[0].path, line: u32(line + 1), facts: None }, inside }
+    Offer { item: OfferItem { kind, name: block.name, doc: self.doc(file: 0, line), signature: "{kind} {name}", file: self.sources.files[0].path, line: u32(line + 1), facts: None, contracts: [] }, inside }
 }
 
 /// The function of a contract, which has no code, so it says all that is known.
@@ -284,7 +291,7 @@ fn Finder.line(self, one: Placed) -> Int { int(one.stmt.at.line - self.sources.f
 /// What is said of all that a statement defines.
 fn Finder.placed(self, one: Placed, kind: Str, name: Str, signature: Str) -> OfferItem {
     let line = self.line(one)
-    OfferItem { kind, name, doc: self.doc(file: one.file, line), signature, file: self.sources.files[one.file].path, line: u32(line + 1), facts: None }
+    OfferItem { kind, name, doc: self.doc(file: one.file, line), signature, file: self.sources.files[one.file].path, line: u32(line + 1), facts: None, contracts: [] }
 }
 
 /// What the statement defines, unless it defines nothing with a name.
@@ -294,7 +301,7 @@ fn Finder.item(self, one: Placed) -> Option<OfferItem> {
         .Fn(def) if def.of_layout || is_check(def) => return None,
         .Fn(def) => ("fn", self.dedented(one, signature(source(def.start, def.end)))),
         .Type(def) => (type_kind(def.body), self.dedented(one, source(def.start, def.end))),
-        .Trait(def) => ("trait", self.dedented(one, without_defaults(def, self.files[one.file].text))),
+        .Trait(def) => ("trait", self.dedented(one, self.without_defaults(def, self.files[one.file].text).0)),
         .Impl(def) => ("impl", self.dedented(one, header(source(def.start, def.end)))),
         .Let { name, mutable, .. } if name.text != "_" => (if one.stmt.comptime { "const" } else if mutable { "var" } else { "let" }, self.variable(one, name)),
         _ => return None,
@@ -303,24 +310,54 @@ fn Finder.item(self, one: Placed) -> Option<OfferItem> {
     let name = match one.stmt.kind.global() { Some(global) => own_name(global), None => text.strip_prefix("impl").unwrap_or(text).trim_start() }
     // A variable's text is its whole line.
     let signature = if one.stmt.public && !text.starts_with("pub ") { "pub {text}" } else { text }
-    let facts = match one.stmt.kind { .Fn(def) => self.facts(def.name?.means), _ => None }
-    Some(OfferItem { facts, ..self.placed(one, kind, name, signature) })
+    let facts = match one.stmt.kind { .Fn(def) => self.facts(def), _ => None }
+    let contracts = self.stated(one, name, last: signature.lines().len() - 1)
+    Some(OfferItem { facts, contracts, ..self.placed(one, kind, name, signature) })
+}
+
+/// What the prover found of the contracts in what the statement defines, `name`, whose
+/// signature's last line is `last`, from 0.
+fn Finder.stated(self, one: Placed, name: Str, last: Int) -> List<Stated> {
+    let (Some(contracts), Some(Known { checker, .. })) = (self.contracts, self.known) else { return [] }
+    match one.stmt.kind {
+        .Fn(def) => contracts.of_function(def),
+        .Trait(def) => self.without_defaults(def, self.files[one.file].text).1,
+        .Type(def) => match checker.known.types.get(def.name.means) {
+            Some(info) => contracts.of_type(info, global: def.name.means, name, line: u32(last)),
+            None => [],
+        },
+        _ => [],
+    }
 }
 
 fn type_kind(body: TypeBody) -> Str { match body { .Record(_) => "record", .Class(_) => "class", .Resource(_) => "resource", .Enum(_) => "enum", .Refined(_) => "type" } }
 
-fn Finder.facts(self, name: Str) -> Option<Facts> {
-    let Known { checker, purity } = self.known?
+fn Finder.facts(self, def: Function) -> Option<Facts> {
+    let Known { checker, purity, .. } = self.known?
+    let name = def.title()
     let scheme = checker.known.globals.get(name)?.scheme
     // The programs that use a library implement its traits too, so what a trait's methods do
-    // is not known here.
-    let is_open = self.sources.library && scheme.bounds.iter().any(fn(traits) { traits.iter().any(fn(one) { checker.known.traits.contains_key(one) }) })
-    let pure = purity.function(name)
+    // is not known here, nor what the copies for their types do.
+    let is_open = self.sources.library && (def.generics.iter().any(fn(one) { one.comptime }) || scheme.bounds.iter().any(fn(traits) { traits.iter().any(fn(one) { checker.known.traits.contains_key(one) }) }))
+    let pure = least_pure(checker.code_run_by(def).iter().map(fn(runs) { purity.function(runs) }).to_list())?
     Some(Facts {
         purity: Some((if is_open && pure == .Yes { Pure.IfPassed } else { pure }).brief()),
         suspends: scheme.ty is .Fn { eff: .Suspends, .. },
         makes_iter: scheme.ty is .Fn { ret: .Iter { .. }, .. },
     })
+}
+
+/// What all of these functions are.
+fn least_pure(each: List<Pure>) -> Option<Pure> {
+    var least: Option<Pure> = None
+    for pure in each {
+        least = Some(match (least, pure) {
+            (Some(.No(why)), _) => .No(why),
+            (Some(.IfPassed), .Yes) => .IfPassed,
+            _ => pure,
+        })
+    }
+    least
 }
 
 /// The line that defines the variable `name`. If its value takes more lines, its type says
@@ -403,18 +440,25 @@ fn header(source: Str) -> Str {
     }
 }
 
-/// A trait's source, which is in `text`, with `{ ... }` for the code of its default methods.
-fn without_defaults(def: TraitDef, text: Str) -> Str {
+/// A trait's source, which is in `text`, with `{ ... }` for the code of its default methods,
+/// and what is known of the contracts of those.
+fn Finder.without_defaults(self, def: TraitDef, text: Str) -> (Str, List<Stated>) {
     var out = ""
+    var stated: List<Stated> = []
     var done = int(def.start)
     for method in def.methods {
         if method.has_body {
             let (start, end) = (int(method.def.start), int(method.def.end))
-            out = "{out}{text.byte_slice(start: done, end: start)}{signature(text.byte_slice(start, end))} {{ ... }}"
+            out = "{out}{text.byte_slice(start: done, end: start)}"
+            if let Some(contracts) = self.contracts {
+                let line = u32(out.split("\n").len() - 1)
+                stated.push_all(contracts.of_function(method.def).iter().map(fn(one) { Stated { line: one.line + line, ..one } }).to_list())
+            }
+            out = "{out}{signature(text.byte_slice(start, end))} {{ ... }}"
             done = end
         }
     }
-    "{out}{text.byte_slice(start: done, end: int(def.end))}"
+    ("{out}{text.byte_slice(start: done, end: int(def.end))}", stated)
 }
 
 // As text.
@@ -458,6 +502,13 @@ pub fn Api.text(self) -> Str {
             out.push(" {{\n{inside.iter().map(fn(one) { "{one.text(indent: "    ")}\n" }).to_list().join("\n")}}}")
         }
         out.push("\n")
+        if item.kind == "use" {
+            // One under another, as their docs are above.
+            out.push(inside.iter().map(fn(one) { "\n{one.text(indent: "")}" }).to_list().join(""))
+            if inside.len() > 0 {
+                out.push("\n")
+            }
+        }
     }
     out.to_str()
 }
@@ -467,20 +518,27 @@ fn OfferItem.is_block(self) -> Bool { self.kind == "provide" || self.kind == "in
 /// It as code, `indent` in, without what is in it.
 fn OfferItem.text(self, indent: Str) -> Str {
     let doc = if self.doc == "" { "" } else { commented(slashes: "///", text: self.doc, indent) }
-    let lines = self.signature.lines().iter().map(fn(line) { if line == "" { "" } else { "{indent}{line}" } }).to_list()
-    "{doc}{lines.join("\n")}{match self.facts { Some(facts) => facts.comment(), None => "" }}"
+    let lines = self.signature.lines()
+    let shown = lines.iter().enumerate().map(fn(each) {
+        let (i, line) = each
+        let of_function = match self.facts { Some(facts) if i == lines.len() - 1 => facts.notes(), _ => [] }
+        let notes = notes_on(self.contracts, line: i) + of_function
+        let comment = if notes.len() == 0 { "" } else { " // {notes.join(", ")}" }
+        if line == "" { "" } else { "{indent}{line}{comment}" }
+    }).to_list()
+    "{doc}{shown.join("\n")}"
 }
 
 /// What is worth a comment after the signature: not that a function is impure, which most
 /// are.
-fn Facts.comment(self) -> Str {
+fn Facts.notes(self) -> List<Str> {
     // An `interface` says itself what suspends: `async fn`.
-    let Some(purity) = self.purity else { return "" }
+    let Some(purity) = self.purity else { return [] }
     var notes = if purity == IMPURE { [] } else { [purity] }
     if self.suspends {
         notes.push(if self.makes_iter { "its items suspend" } else { "suspends" })
     }
-    if notes.len() == 0 { "" } else { " // {notes.join(", ")}" }
+    notes
 }
 
 /// `text` as comment lines.
@@ -494,7 +552,7 @@ pub fn Api.json(self, name: Str, errors: Int) -> Str {
     let optional = fn(text: Option<Str>) { match text { Some(given) => json_text(given), None => "null" } }
     let uses = self.uses.iter().map(json_text).to_list().join(",")
     let items = self.items.iter().map(fn(one) {
-        let inside = if one.item.is_block() { ",\"items\":[{one.inside.iter().map(fn(item) { "{{{item.json()}}}" }).to_list().join(",")}]" } else { "" }
+        let inside = if one.item.is_block() || one.inside.len() > 0 { ",\"items\":[{one.inside.iter().map(fn(item) { "{{{item.json()}}}" }).to_list().join(",")}]" } else { "" }
         "{{{one.item.json()}{inside}}}"
     }).to_list().join(",")
     "{{\"file\":{json_text(name)},\"kind\":\"{self.kind}\",\"package\":{optional(self.package)},\"about\":{json_text(self.about)},\"errors\":{errors},\"world\":{optional(self.world)},\"uses\":[{uses}],\"items\":[{items}]}}"
@@ -506,7 +564,9 @@ fn OfferItem.json(self) -> Str {
         Some(Facts { purity, suspends, .. }) => ",\"purity\":{match purity { Some(text) => json_text(text), None => "null" }},\"suspends\":{suspends}",
         None => "",
     }
-    "\"kind\":\"{self.kind}\",\"name\":{json_text(self.name)},\"signature\":{json_text(self.signature)},\"doc\":{json_text(self.doc)},\"file\":{json_text(self.file)},\"line\":{self.line}{facts}"
+    let stated = self.contracts.iter().map(fn(one) { "{{\"check\":{json_text(one.check)},\"outcome\":\"{one.outcome}\"}}" }).to_list().join(",")
+    let contracts = if stated == "" { "" } else { ",\"contracts\":[{stated}]" }
+    "\"kind\":\"{self.kind}\",\"name\":{json_text(self.name)},\"signature\":{json_text(self.signature)},\"doc\":{json_text(self.doc)},\"file\":{json_text(self.file)},\"line\":{self.line}{facts}{contracts}"
 }
 
 /// `text` as a JSON string.

@@ -1,0 +1,106 @@
+// What `squire api --prove` says of the contracts in what it shows (api.sq): which of them
+// the prover (prove.sq) found to hold, and which are checked as the program runs.
+//
+// - an `ensures` is `proved` or `checked`;
+// - a `requires` too, or `proved for 2 of 5 calls`. In a library it is `up to the caller`:
+//   whoever uses it calls it too, and what they do decides;
+// - the rules of a type (its `where` or `invariant`s) are checked in each place that makes or
+//   changes a value of it: `proved`, `checked` or `proved in 2 of 5 places`, which are only
+//   those `here` if it is a library's.
+//
+// Code that nothing runs has no proofs: `not called`, or of a type `not made here`.
+use @/known/TypeInfo
+use @/prove/{Outcome, Proofs}
+use @/tree/{Claim, Function, StmtKind}
+
+/// A contract, and what is known of its check.
+pub record Stated {
+    /// What it checks, as `squire prove` says it: `half requires n > 0`, `the rules of Span`.
+    check: Str,
+    /// `requires`, `ensures` or `rules`.
+    word: Str,
+    /// `proved`, `checked` or another of those above.
+    outcome: Str,
+    /// The line of the signature that it ends on, from 0.
+    line: U32,
+}
+
+/// What the prover found, to look up.
+pub class Contracts {
+    /// What came of each contract, by its place: a function with comptime parameters has one
+    /// for each of its copies.
+    outcomes: Map<(U32, U32), List<Outcome>>,
+    /// In how many places the rules of each type hold, and in how many they are checked.
+    rules: Map<Str, (Int, Int)>,
+    in_library: Bool,
+}
+
+pub fn Contracts.new(proofs: Proofs, in_library: Bool) -> Contracts {
+    var outcomes: Map<(U32, U32), List<Outcome>> = Map()
+    for one in proofs.contracts {
+        let at = (one.at.line, one.at.col)
+        // What nothing calls says nothing of the rest.
+        if one.outcome != .NotCalled {
+            outcomes[at] = outcomes.get(at).unwrap_or([]) + [one.outcome]
+        }
+    }
+    Contracts { outcomes, rules: proofs.rules.copy(), in_library }
+}
+
+fn Contracts.of(self, claim: Claim) -> List<Outcome> { self.outcomes.get((claim.condition.at.line, claim.condition.at.col)).unwrap_or([]) }
+
+/// Those of the function `def`.
+pub fn Contracts.of_function(self, def: Function) -> List<Stated> {
+    var all: List<Stated> = []
+    for stmt in def.body {
+        if let StmtKind.Contract(claim) = stmt.kind {
+            let outcome = if self.in_library && !claim.ensures { "up to the caller" } else { shown(self.of(claim)) }
+            all.push(Stated { check: claim.title, word: if claim.ensures { "ensures" } else { "requires" }, outcome, line: stmt.end - def.at.line })
+        }
+    }
+    all
+}
+
+/// What came of a contract, in each copy of its function.
+fn shown(outcomes: List<Outcome>) -> Str {
+    let proved = outcomes.iter().filter(fn(one) { one == .Proved }).count()
+    let checked = outcomes.iter().filter(fn(one) { one == .Checked }).count()
+    if outcomes.len() == 0 {
+        "not called"
+    } else if proved == outcomes.len() {
+        "proved"
+    } else if checked == outcomes.len() {
+        "checked"
+    } else if outcomes.len() == 1 and let .InPart { right, all } = outcomes[0] {
+        "proved for {right} of {all} calls"
+    } else {
+        "proved in part"
+    }
+}
+
+/// What is known of the rules of the type `info`, by its name in the whole program, `global`,
+/// and in its file, if it has any: `line` is its last.
+pub fn Contracts.of_type(self, info: TypeInfo, global: Str, name: Str, line: U32) -> List<Stated> {
+    if info.rules.len() == 0 {
+        return []
+    }
+    let known = self.rules.get(global).unwrap_or((0, 0))
+    var right = known.0
+    var all = known.1
+    // Those of a `type` are what the functions that make one ask.
+    for outcome in self.of(info.rules[0]) {
+        let (more, of) = match outcome { .InPart { right: some, all: calls } => (some, calls), .Proved => (1, 1), _ => (0, 1) }
+        right += more
+        all += of
+    }
+    let here = if self.in_library { " here" } else { "" }
+    let outcome = if all == 0 { "not made here" } else if right == all { "proved{here}" } else if right == 0 { "checked{here}" } else { "proved in {right} of {all} places{here}" }
+    [Stated { check: "the rules of {name}", word: "rules", outcome, line }]
+}
+
+/// What goes after line `line` of the signature.
+pub fn notes_on(contracts: List<Stated>, line: Int) -> List<Str> {
+    let ours = contracts.iter().filter(fn(one) { int(one.line) == line }).to_list()
+    // What a line of its own is about is plain.
+    ours.iter().map(fn(one) { if ours.len() > 1 || one.word == "rules" { "{one.word} {one.outcome}" } else { one.outcome } }).to_list()
+}

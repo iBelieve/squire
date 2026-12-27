@@ -15,6 +15,7 @@ use @/wire/Writer
 provide Syntax {
     use @/abi/{WorldDef, WorldType}
     use @/api/{Api, Facts, Offer, OfferItem}
+    use @/api_contracts/Stated
     use @/builder/Runtime
     use @/checking/{Refusal, World}
     use @/compiling/{Given, Making}
@@ -171,7 +172,8 @@ provide Syntax {
     fn Checker.expanded(self) -> List<Expanded> { self.session.expanded() }
 
     /// What the program last checked offers other code, or only its file `module`, by its
-    /// path. `package` is the name and version in its manifest, if it has one.
+    /// path. `package` is the name and version in its manifest, if it has one. If `prove`
+    /// was asked of it before, contracts say whether they are proved.
     fn Checker.api(self, module: Option<Str>, package: Option<Str>) -> Result<Api, List<Problem>> { self.session.api(module, package) }
 
     /// The same of a program that may not check: no function says whether it is pure or
