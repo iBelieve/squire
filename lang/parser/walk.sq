@@ -133,13 +133,18 @@ pub fn yields(body: List<Stmt>) -> Bool {
 }
 
 /// The functions that the code calls by name, once it is checked: a method by its
-/// whole name.
+/// whole name. Before that, one of every type by the name that it can have.
 pub fn calls(body: List<Stmt>) -> List<Str> {
     var called: List<Str> = []
     let look = fn(node: Node) {
         if let .Expr(expr) = node {
             match (expr.note.callee, expr.kind) {
                 (Some(.Method(f) | .Static(f)), _) => called.push(f),
+                (None, .Method { name, .. }) => match expr.note.for_all {
+                    .Named(f) => called.push(f),
+                    .Unsaid => called.push(name),
+                    .Not => {}
+                },
                 (_, .Call { callee, .. }) => if let .Var(name) = callee.kind { called.push(name.means) },
                 _ => {}
             }

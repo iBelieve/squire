@@ -37,6 +37,25 @@ test "functions with comptime type parameters" {
     ])
 }
 
+test "functions of every type" {
+    all_answer([
+        ("fn T.about<comptime T>(self) -> Str {{ T.name }}\nfn T.mk<comptime T>(n: Int) -> Str {{ \"{{T.name}}{{n}}\" }}\nrecord P {{ x: Int }}\nfn P.about(self) -> Int {{ self.x }}\nfn P.mk(n: Int) -> P {{ P {{ x: n }} }}\nfn T.both<comptime T>(self) -> Str {{ self.about() + T.mk(1) }}\nlet p = P.mk(2)\nprint(1.about(), p.about() + 1, List<P>.mk(1), Map<Str, (Int, Int)>.mk(1), [p].both(), 1.both())", "about: fn<T>(T) -> Str; mk: fn<T>(Int) -> Str; record P; P.about: fn(P) -> Int; P.mk: fn(Int) -> P; both: fn<T>(T) -> Str; p: P"),
+        ("fn T.about<comptime T>(self) -> Str {{ T.name }}\nprint(about(1))", "2:7: about is a function of every type, which code calls on a value or a type: write x.about()"),
+        ("fn T.mk<comptime T>(n: Int) -> Str {{ \"{{T.name}}{{n}}\" }}\nlet f = mk\nprint(f)", "2:9: mk is a function of every type, which code calls on a value or a type: write Point.mk(...)"),
+        ("fn T.mk<comptime T>(n: Int) -> Str {{ \"{{T.name}}{{n}}\" }}\nprint(5.mk(1))", "2:9: mk is a function of a type, not of a value: write Int.mk(...)"),
+        ("fn T.about<comptime T>(self) -> Str {{ T.name }}\nprint(Int.about())", "2:11: about is a method: call it on a value, like x.about(), not on the type Int"),
+        ("fn T.about<comptime T>(self) -> Str {{ T.name }}\nlet f = Int.about\nprint(f)", "2:13: about has a copy for each type that it is called with, so code can only call it: write a function that does"),
+        ("print(List<Int>.mk(1))", "1:17: no function of every type is named mk here: a type with <...> before a dot is for those, so leave <...> out for the type's own"),
+        ("fn List<T>.mk(_x: T) -> Int {{ 1 }}\nprint(List<Int>.mk(1))", "2:17: List has a function of its own named mk, for whatever it holds: write List.mk(...)"),
+        ("let x = List<Int>.mk\nprint(x)", "1:9: List<Int> is a type, not a value"),
+        ("fn T.about<comptime T>(self) -> Str {{ T.name }}\nlet f = fn(q) {{ q.about() }}\nprint(f(1))", "2:19: cannot tell the type of this, for its .about(): add a type"),
+        ("fn T.about<comptime T>(self) -> Str {{ T.name }}\nfn T.of<comptime T>(n: Int) -> Str {{ \"{{T.name}}{{n}}\" }}\nresource File {{ n: Int }}\nfn show<U>(own x: U) -> Nil {{ print(5.about(), Int.of(1)); drop(x) }}\nshow(File {{ n: 1 }})", "about: fn<T>(T) -> Str; of: fn<T>(Int) -> Str; resource File; show: fn<U>(U)"),
+        ("fn T.zero<comptime T>(n: Int) -> Str {{ \"{{T.name}}{{n}}\" }}\nrecord Stack<A> {{ items: List<A> }}\nfn Stack<A>.zero(n: Int) -> Str {{ \"own {{n}}\" }}\nfn T.both<comptime T>(self) -> Str {{ T.zero(1) }}\nprint(Stack {{ items: [1] }}.both(), 1.both())", "zero: fn<T>(Int) -> Str; record Stack<A>; Stack.zero: fn<A>(Int) -> Str; both: fn<T>(T) -> Str"),
+        ("fn T.about<comptime T>(self) -> Str {{ T.name }}\nfn show(p: Int, q: Str) {{\n    let about = p.about()\n    print(about, q.about())\n}}\nshow(1, \"a\")", "about: fn<T>(T) -> Str; show: fn(Int, Str)"),
+        ("const MOST = 3\nfn f(LEAST: Int) -> Bool {{ LEAST < MOST }}\nprint(f(1))", "MOST: Int; f: fn(Int) -> Bool"),
+    ])
+}
+
 test "names without their modules" {
     assert_eq(without_modules("geometry/Point<a/b/Line, Int>"), "Point<Line, Int>")
     assert_eq(without_modules("(Int, fn(geometry/Point) -> Str)"), "(Int, fn(Point) -> Str)")
