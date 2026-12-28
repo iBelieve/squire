@@ -34,6 +34,10 @@
 # SQUIRE_TIME_CONFIG names a file to use instead of system/time.sqd, which
 # says which time servers a machine without a clock asks.
 #
+# SQUIRE_MODEL_SERVER is the address and port of the server that runs the
+# agent's language model, if that is not at 10.0.2.2:1234, which is port 1234
+# of the host (LM Studio's) to a guest in QEMU.
+#
 # Next to it, it makes a fresh disk (out-fresh-disk.img, with a partition
 # for Squire's store: ext4; needs e2fsprogs) holding the components in disk_files, for the
 # shell to run from storage. tools/qemu-run.sh copies it to a disk of its
@@ -105,7 +109,19 @@ cargo build --quiet --target wasm32-unknown-unknown --profile wasm "${wasm_crate
 cargo build --quiet --release -p squire-mkimage >&2
 
 wasm_dir="$target_dir/wasm32-unknown-unknown/wasm"
-files=("system/boot.sqd=$root/system/boot.sqd" "system/demos.sqd=$root/system/demos.sqd")
+# What says where the language model runs, and lets the models service go there.
+model_files=(system/boot.sqd system/models.sqd)
+model_dir="$root"
+if [[ -n "${SQUIRE_MODEL_SERVER:-}" ]]; then
+    [[ "$SQUIRE_MODEL_SERVER" =~ ^[0-9.]+:[0-9]+$ ]] || {
+        echo "SQUIRE_MODEL_SERVER: $SQUIRE_MODEL_SERVER is not an address and a port, like 10.0.2.2:1234" >&2
+        exit 1
+    }
+    model_dir="${out%.img}-models"
+    mkdir -p "$model_dir/system"
+fi
+files=("system/demos.sqd=$root/system/demos.sqd")
+for file in "${model_files[@]}"; do files+=("$file=$model_dir/$file"); done
 files+=("system/time.sqd=${SQUIRE_TIME_CONFIG:-$root/system/time.sqd}")
 for component in "${components[@]}"; do
     crate="${component%%=*}"
@@ -139,6 +155,8 @@ squire_files=(
     services/storage/disks.wasm=system/disks
     services/storage/store.wasm=system/store
     services/terminal/drivers/pl011.wasm=drivers/pl011.sq
+    services/models/models.wasm=components/models
+    services/agent/agent.wasm=components/agent
     services/shell/shell.wasm=system/shell
     services/ssh/sftp.wasm=components/sftp
     services/ssh/ssh.wasm=components/ssh
@@ -149,6 +167,12 @@ for file in "${squire_files[@]}"; do
 done
 "$target_dir/release/squire-mkimage" "${wire[@]}" "$root/wit" "$root/tools/wiring" "$root/system/init.sqd" \
     "$root/services" "$root/system/boot.sqd" "${files[@]}" >&2
+# After the wiring, which may just have written the graph.
+if [[ "$model_dir" != "$root" ]]; then
+    for file in "${model_files[@]}"; do
+        sed "s/10\.0\.2\.2:1234/$SQUIRE_MODEL_SERVER/" "$file" >"$model_dir/$file"
+    done
+fi
 # StarlingMonkey's componentizer, built from source the first time (and
 # again when tools/js/install-starling.sh pins a newer commit), unless
 # STARLING_COMPONENTIZE names one.

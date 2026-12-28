@@ -1,0 +1,190 @@
+// The folder that the agent works in: finding, saving and removing what is in
+// it, so that all of it can be undone.
+use squire:storage/Files
+use @/history/Change
+use @/journal/Journal
+use sha256/sha256
+
+/// The largest file that the agent reads and changes, in bytes: also the most
+/// that the store gives in one piece.
+pub const MAX_FILE = 1024 * 1024
+
+/// `path` as the store takes it, from the way a model may write it: `./a`,
+/// `/a` and `a/` are `a`, and `.` is the folder itself, "".
+pub fn plain(path: Str) -> Str {
+    path.split("/").iter().filter(fn(name) { name != "" && name != "." }).to_list().join("/")
+}
+
+/// What is in the folder `path`, or in `work` itself if that is "".
+pub fn entries(work: Files.Folder, path: Str) -> Result<List<Files.Entry>, Str> {
+    if path == "" { work.entries() } else { work.open_folder(path)?.entries() }
+}
+
+/// The file or folder at `path`. None if there is nothing.
+pub fn find(work: Files.Folder, path: Str) -> Result<Option<Files.Entry>, Str> {
+    let names = path.split("/")
+    for i in 0..names.len() {
+        let parent = names[0..i].join("/")
+        let Some(entry) = entries(work, parent)?.iter().find(fn(e) { e.name == names[i] }) else { return Ok(None) }
+        if i + 1 == names.len() { return Ok(Some(entry)) }
+        // Nothing is in a file.
+        if entry.file is Some(_) { return Ok(None) }
+    }
+    Ok(None)
+}
+
+/// What the file at `path` holds. None if there is none.
+pub fn contents(work: Files.Folder, path: Str) -> Result<Option<Bytes>, Str> {
+    let Some(entry) = find(work, path)? else { return Ok(None) }
+    let info = entry.file.ok_or("{path} is a folder")?
+    if info.unversioned { return Err("{path} is a file that only its own program can change") }
+    if int(info.size) > MAX_FILE { return Err("{path} is larger than 1 MiB, which is too much for the agent") }
+    // One that nothing was saved to yet.
+    if info.version == 0 { return Ok(Some(bytes(0))) }
+    Ok(Some(work.open_file(path, false)?.read_all()?))
+}
+
+fn hash_of(data: Bytes) -> Str { sha256(data).hex() }
+
+fn change(journal: Journal, change: Change) -> Result<Nil, Str> { journal.add(.Changed { change }) }
+
+/// Save `data` as the file `path`, and make the folders it is in. Returns the
+/// number of its version.
+pub fn save(work: Files.Folder, journal: Journal, path: Str, data: Bytes) -> Result<U32, Str> {
+    if path == "" { return Err("a file needs a name") }
+    if data.len() > MAX_FILE { return Err("that is more than 1 MiB, which is too much for the agent") }
+    let old = contents(work, path)?
+    let before = match old {
+        Some(data_before) => match journal.history.kept_before(path, now: hash_of(data_before)) {
+            Some(name) => name,
+            None => Some(journal.keep(data_before)?),
+        },
+        None => {
+            make_folders(work, journal, parent_of(path))?
+            None
+        }
+    }
+    change(journal, .Saved { path, before, after: hash_of(data) })?
+    work.open_file(path, true)?.write_all(data)
+}
+
+/// The folder that `path` is in: "" for `work` itself.
+fn parent_of(path: Str) -> Str {
+    let (parent, _) = path.rsplit_once("/").unwrap_or(("", path))
+    parent
+}
+
+/// Make the folder `path`, and those it is in, unless they are there.
+fn make_folders(work: Files.Folder, journal: Journal, path: Str) -> Result<Nil, Str> {
+    if path == "" { return Ok(nil) }
+    let names = path.split("/")
+    for i in 1..=names.len() {
+        let folder = names[0..i].join("/")
+        match find(work, folder)? {
+            Some(entry) => if entry.file is Some(_) { return Err("{folder} is a file") },
+            None => {
+                change(journal, .MadeFolder { path: folder })?
+                drop(work.create_folder(folder)?)
+            }
+        }
+    }
+    Ok(nil)
+}
+
+/// Remove the file, or empty folder, `path`.
+pub fn remove(work: Files.Folder, journal: Journal, path: Str) -> Result<Nil, Str> {
+    let entry = find(work, path)?.ok_or("there is no {path}")?
+    if entry.file is None {
+        if entries(work, path)?.len() > 0 { return Err("{path} is a folder with something in it") }
+        change(journal, .RemovedFolder { path })?
+    } else {
+        let old = contents(work, path)?.ok_or("there is no {path}")?
+        change(journal, .Removed { path, before: journal.keep(old)? })?
+    }
+    work.remove(path)
+}
+
+/// Move the file or folder `from` to `to`, where nothing can be.
+pub fn move_to(work: Files.Folder, journal: Journal, from: Str, to: Str) -> Result<Nil, Str> {
+    if to == "" { return Err("it needs a new path, with the name") }
+    if find(work, from)? is None { return Err("there is no {from}") }
+    if find(work, to)? is Some(_) { return Err("there is a {to} already") }
+    make_folders(work, journal, parent_of(to))?
+    change(journal, .Moved { from, to })?
+    work.rename(old_path: from, new_path: to)
+}
+
+/// Undo `change`: a line that says what was done, or None if it never came to
+/// the change, or was undone before.
+pub fn undo(work: Files.Folder, journal: Journal, change: Change) -> Result<Option<Str>, Str> {
+    match change {
+        .Saved { path, before, after } => undo_saved(work, journal, path, before, after),
+        .Removed { path, before } => undo_removed(work, path, journal.copy(before)?),
+        .Moved { from, to } => undo_moved(work, from, to),
+        .MadeFolder { path } => undo_made(work, path),
+        .RemovedFolder { path } => {
+            if find(work, path)? is Some(_) { return Ok(None) }
+            drop(work.create_folder(path)?)
+            Ok(Some("made {path}/ again"))
+        }
+    }
+}
+
+fn left(path: Str) -> Result<Option<Str>, Str> { Ok(Some("left {path} alone: it changed since")) }
+
+fn undo_saved(work: Files.Folder, journal: Journal, path: Str, before: Option<Str>, after: Str) -> Result<Option<Str>, Str> {
+    // One that cannot be read is not as the agent left it.
+    let Ok(now) = contents(work, path) else { return left(path) }
+    let old = match before {
+        Some(name) => Some(journal.copy(name)?),
+        None => None,
+    }
+    if now == old { return Ok(None) }
+    if now.map(hash_of) != Some(after) { return left(path) }
+    match old {
+        Some(data) => {
+            let _ = work.open_file(path, false)?.write_all(data)?
+            Ok(Some("put {path} back"))
+        }
+        None => {
+            work.remove(path)?
+            Ok(Some("removed {path}"))
+        }
+    }
+}
+
+fn undo_removed(work: Files.Folder, path: Str, old: Bytes) -> Result<Option<Str>, Str> {
+    if find(work, path)? is Some(_) {
+        return if contents(work, path) == Ok(Some(old)) { Ok(None) } else { left(path) }
+    }
+    // With its versions, if the store still has them.
+    let file = match work.restore(path) {
+        Ok(file) => file,
+        Err(_) => work.open_file(path, true)?,
+    }
+    if contents(work, path)? != Some(old) { let _ = file.write_all(old)? }
+    Ok(Some("brought {path} back"))
+}
+
+fn undo_moved(work: Files.Folder, from: Str, to: Str) -> Result<Option<Str>, Str> {
+    match (find(work, from)?, find(work, to)?) {
+        (None, Some(_)) => {
+            work.rename(old_path: to, new_path: from)?
+            Ok(Some("moved {to} back to {from}"))
+        }
+        // It never moved, or was moved back.
+        (Some(_), None) => Ok(None),
+        _ => left(to),
+    }
+}
+
+fn undo_made(work: Files.Folder, path: Str) -> Result<Option<Str>, Str> {
+    match find(work, path)? {
+        Some(entry) if entry.file is None => {}
+        Some(_) => return left(path),
+        None => return Ok(None),
+    }
+    if entries(work, path)?.len() > 0 { return Ok(Some("left {path}/ alone: there is something in it")) }
+    work.remove(path)?
+    Ok(Some("removed {path}/"))
+}

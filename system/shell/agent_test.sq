@@ -1,0 +1,125 @@
+// Tests of agent.sq.
+
+// An agent that does `events` each time it is told something. It fails at the
+// end if `why` says so.
+fake Agents {
+    var events: List<Event> = []
+    var why = ""
+    // What was asked of it: the folder it works in, that of its record, and
+    // what was said.
+    var told: List<Str> = []
+    var opened = 0
+
+    resource Conversation { place: Str, var left: List<Event>, var is_stopped: Bool }
+
+    fn open(work, journal) {
+        opened += 1
+        Ok(Conversation { place: "{work.name()?} {journal.name()?}", left: [], is_stopped: false })
+    }
+
+    fn Conversation.say(self, text) {
+        told.push("{self.place}: {text}")
+        self.left = list(events)
+        self.is_stopped = false
+        Ok(nil)
+    }
+
+    fn Conversation.next(self) {
+        await yield_now()
+        if self.left.len() > 0 && !self.is_stopped { return Ok(Some(self.left.pop_first())) }
+        if why == "" { Ok(None) } else { Err(why) }
+    }
+
+    fn Conversation.stop(self) { self.is_stopped = true }
+
+    fn Conversation.undo(self) {
+        told.push("{self.place}: undo")
+        Ok([])
+    }
+}
+
+/// Have the agent do `all` each time, and fail then if it is told `error`.
+pub fn agent_does(all: List<Agents.Event>, error: Str = "") {
+    events = list(all)
+    why = error
+}
+
+fn users_place() -> Result<Place, Str> {
+    let place = Place()
+    place.go_to_zone(["user"])?
+    Ok(place)
+}
+
+// All that shows until the agent is done.
+fn all_of(talk: Talk) -> Result<Str, Str> {
+    let out = StrBuilder()
+    while talk.is_going_on { out.push((await talk.more())?) }
+    Ok(out.to_str())
+}
+
+test "what the agent says and does shows as lines" {
+    events = [
+        .Thought("so"), .Thought(" what"), .Said("\n\nI\u{2019}ll "), .Said("look\u{2026}"), .Did("read a\u{1b}[2J\nb"),
+        .Said("Done.\n"), .Thought("hm"), .Said("caf\u{e9} \u{2014} \u{201c}ok\u{201d}\t\u{2022}\r\u{2192}"),
+    ]
+    let talk = Talk()
+    let _ = talk.ask(users_place()?, ["hi", "there"])?
+    assert_eq(told, ["Files 1: hi there"])
+    assert_eq(await all_of(talk)?, "(thinking)\nI'll look...\n- read a?[2J b\nDone.\n(thinking)\ncaf? - \"ok\"    *->\n")
+}
+
+test "a conversation goes on in its folder" {
+    let talk = Talk()
+    let place = users_place()?
+    let _ = talk.ask(place, ["one"])?
+    let _ = talk.ask(place, ["two"])?
+    let _ = talk.ask(place, ["--new", "three"])?
+    drop(place.create_folder("a")?)
+    place.cd(["a"])?
+    let _ = talk.ask(place, ["four"])?
+    place.cd([".."])?
+    let _ = talk.ask(place, ["--last", "five"])?
+    assert_eq(talk.ask(place, ["--undo"])?, ["all is as it was before"])
+    assert_eq((told, opened), (["Files 1: one", "Files 1: two", "Files 2: three", "a 3: four", "Files 2: five", "Files 2: undo"], 4))
+}
+
+test "another shell can undo, and go on with the last conversation" {
+    let place = users_place()?
+    assert_eq(Talk().ask(place, ["--undo"]), Err("there was no conversation in this folder"))
+    let _ = Talk().ask(place, ["one"])?
+    let _ = Talk().ask(place, ["--undo"])?
+    let _ = Talk().ask(place, ["--last", "two"])?
+    assert_eq(told, ["Files 1: one", "Files 1: undo", "Files 1: two"])
+}
+
+test "after an error the conversation is opened again" {
+    let talk = Talk()
+    let place = users_place()?
+    events = [.Said("We")]
+    why = "it broke off"
+    let _ = talk.ask(place, ["one"])?
+    assert_eq(await all_of(talk), Err("it broke off"))
+    assert_eq((talk.is_going_on, talk.end_line()), (false, "\n"))
+    why = ""
+    let _ = talk.ask(place, ["two"])?
+    assert_eq((told, opened), (["Files 1: one", "Files 1: two"], 2))
+}
+
+test "Ctrl-C stops the agent" {
+    let talk = Talk()
+    events = [.Said("We"), .Said("ll")]
+    let _ = talk.ask(users_place()?, ["one"])?
+    assert_eq((await talk.more())?, "We")
+    talk.stop()
+    assert_eq(await all_of(talk)?, "\n^C\n")
+}
+
+test "the agent gets the user's folders only, and something to do" {
+    let talk = Talk()
+    let place = Place()
+    place.go_to_zone(["system"])?
+    assert_eq(talk.ask(place, ["hi"]), Err("the agent works in your own files only: zone user goes there"))
+    place.go_to_zone(["user"])?
+    for args in [[], ["--new"], ["--frob", "x"], ["--undo", "x"], [""]] { assert_eq(talk.ask(place, args), Err(USAGE)) }
+    assert_eq((told, talk.is_going_on), ([], false))
+}

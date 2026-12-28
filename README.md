@@ -23,8 +23,9 @@ Components run as native code. What boot needs is compiled when the image is bui
 - **Kernel:** boots on aarch64, on QEMU's `virt` machine and the Raspberry Pi 4 (so far tested in emulation, and showing only its log), runs components on [Wasmtime](https://wasmtime.dev), preempts the ones that never wait, and restarts those that crash if the graph says so.
 - **Drivers:** the serial port, disk, network card and entropy device each have a driver written in Squire. Drivers are untrusted: the kernel owns the DMA memory and queues, and a driver never sees a physical address.
 - **Storage:** an ext4 disk with versioned files, a journal, and separate zones for the system, the user and each app.
-- **Network:** TCP/IP, and a single way out that speaks only TLS, to hosts the configuration allows. Apps use an HTTP service on top of it.
+- **Network:** TCP/IP, and a single way out that speaks only TLS, to hosts the configuration allows (and to one address without it, where a language model runs). Apps use an HTTP service on top of it.
 - **Shell:** a text console for browsing files, fetching web pages, starting and stopping programs, and powering the machine off.
+- **Agent:** `ask` in the shell hands a task to a language model that runs on a server of yours. The agent reads and changes files in the folder you are in, and nothing else, and `ask --undo` puts back what it changed.
 - **The Squire language:** statically typed, with familiar syntax, compiled to WebAssembly GC. It has a REPL, packages, unit tests and a strict checker, and most new components are written in it.
 - **TypeScript:** apps can be written in TypeScript, and share one JavaScript engine.
 
@@ -42,7 +43,7 @@ sq> [1, 2, 3].iter().map(fn(x) { fib(x + 10) }).to_list()
 - **Privacy that follows the data:** labels that stay with data as it moves between components, and grants from the user that let it leave for a particular place.
 - **A graphical system:** GPU and input drivers, a compositor, and apps with windows.
 - **Live change:** services you can open, edit and update while the system runs.
-- **Agents as users:** an agent that works through the same links and grants as everything else, and can reshape the system with your approval.
+- **Agents as users:** an agent that uses more than files, through the same links and grants as everything else, and can reshape the system with your approval.
 - **More of Squire in Squire:** the parts of the language's tools and of the image build that are still in Rust.
 - **Real hardware:** a Raspberry Pi 4 you can use, with a keyboard and a display.
 
@@ -63,6 +64,16 @@ cargo run --release       # build everything and boot to the shell; quit with sh
 ```
 
 Type `help` at the shell to see its commands, or `squire` for the language's REPL. The disk (`target/squire/disk.img`) keeps what you write from one boot to the next. [kernel/README.md](kernel/README.md) has more ways to run the kernel, including on a Raspberry Pi 4.
+
+To use the agent, run a language model on the same computer with [LM Studio](https://lmstudio.ai) 0.4.30 or newer. Download a model that can use tools, start the server in the Developer tab, on port 1234, and give the model a context length of 32K or more. Then, at Squire's shell:
+
+```
+Files> ask what is in readme.txt?
+Files> ask write a packing list for a weekend by the sea to trip.txt
+Files> ask --undo
+```
+
+What you say goes to that server and no further. To use a server elsewhere, or another port, build with `SQUIRE_MODEL_SERVER=ADDRESS:PORT`. If the server has several models, name one in [`system/models.sqd`](system/models.sqd): without that, Squire uses the first that the server lists.
 
 To log in over SSH, name your ed25519 public key when you build:
 

@@ -1,0 +1,213 @@
+// The `ask` command: what the person says goes to the agent (system/agents.sq),
+// and what it says and does shows as it comes.
+//
+// The agent gets the folder that the shell is in, and only in the user's zone:
+// it cannot change the system's files. The shell keeps the record of each
+// conversation in the zone of the app `agent`, where the agent itself cannot
+// get at it, in a folder with a number for a name. One goes on for as long as
+// the person stays in the folder that it is about.
+use optional squire:agents/Agents
+use squire:storage/{Files, Zones}
+use @/args/number
+use @/place/Place
+
+const USAGE = "takes what to say to the agent, after --new for a new conversation or --last for the last one here; or --undo"
+
+// The file in a conversation's folder that says which folder it is about.
+const FOLDER = "folder"
+
+/// The shell's part of the conversations.
+pub resource Talk {
+    var conversation: Option<Agents.Conversation>,
+    /// Which one it is, also after it failed.
+    var current: Option<Chosen>,
+    /// Whether the agent has more to say or do.
+    var is_going_on: Bool,
+    var is_stopped: Bool,
+    /// Whether the cursor is after some text that the agent said.
+    var is_in_line: Bool,
+    /// Whether what came last was a thought.
+    var is_thinking: Bool,
+}
+
+record Chosen {
+    /// The name of its folder.
+    name: Str,
+    /// The path in the user's zone that it is about.
+    path: Str,
+}
+
+pub fn Talk.new() -> Talk {
+    Talk { conversation: None, current: None, is_going_on: false, is_stopped: false, is_in_line: false, is_thinking: false }
+}
+
+/// `ask TEXT`, `ask --new TEXT`, `ask --last TEXT` or `ask --undo`. After the
+/// first three, `more` has what the agent does.
+pub fn Talk.ask(self, place: Place, args: List<Str>) -> Result<List<Str>, Str> {
+    if !available Agents { return Err("no agent: {Agents.why_missing().message()}") }
+    let path = place.users_path().ok_or("the agent works in your own files only: zone user goes there")?
+    let option = args.first().unwrap_or("")
+    let is_option = option.starts_with("--")
+    let text = (if is_option { args[1..args.len()] } else { args }).join(" ")
+    if option == "--undo" && text == "" { return self.undo(path) }
+    if text == "" || is_option && option != "--new" && option != "--last" { return Err(USAGE) }
+    let chosen = match option {
+        "--new" => new_one(path)?,
+        "--last" => last_one(path)?,
+        _ => match self.here(path) {
+            Some(current) => current,
+            None => new_one(path)?,
+        },
+    }
+    self.open(chosen)?
+    match self.conversation {
+        Some(conversation) => conversation.say(text)?,
+        None => return Err("there is no conversation"),
+    }
+    self.is_going_on = true
+    self.is_stopped = false
+    Ok([])
+}
+
+// The current conversation, if it is about `path`.
+fn Talk.here(self, path: Str) -> Option<Chosen> {
+    if let Some(current) = self.current and current.path == path { Some(current) } else { None }
+}
+
+// Put back what the agent changed last in the folder `path`, also if that was
+// in another shell, or before the machine started.
+fn Talk.undo(self, path: Str) -> Result<List<Str>, Str> requires available Agents {
+    let chosen = match self.here(path) {
+        Some(current) => current,
+        None => last_one(path)?,
+    }
+    self.open(chosen)?
+    match self.conversation {
+        Some(conversation) => {
+            let lines = conversation.undo()?
+            Ok(if lines.len() == 0 { ["all is as it was before"] } else { lines })
+        }
+        None => Err("there is no conversation"),
+    }
+}
+
+// Have the conversation `chosen` open.
+fn Talk.open(self, chosen: Chosen) -> Result<Nil, Str> requires available Agents {
+    let is_open = match self.conversation {
+        Some(_) => true,
+        None => false,
+    }
+    if is_open && self.current == Some(chosen) { return Ok(nil) }
+    self.conversation = None
+    self.current = Some(chosen)
+    let top = Zones.user()?
+    let work = if chosen.path == "" { top } else { top.open_folder(chosen.path)? }
+    self.conversation = Some(Agents.open(work, journal: records()?.open_folder(chosen.name)?)?)
+    Ok(nil)
+}
+
+fn records() -> Result<Files.Folder, Str> { Zones.app("agent") }
+
+// The numbers of the conversations.
+fn numbers(records: Files.Folder) -> Result<List<Int>, Str> {
+    var found: List<Int> = []
+    for entry in records.entries()? {
+        if let Some(n) = number(entry.name) { found.push(int(n)) }
+    }
+    Ok(found.sort_by(fn(n) { n }))
+}
+
+// A new conversation about `path`.
+fn new_one(path: Str) -> Result<Chosen, Str> {
+    let records = records()?
+    let name = "{numbers(records)?.last().unwrap_or(0) + 1}"
+    let folder = records.create_folder(name)?
+    let _ = folder.open_file(FOLDER, true)?.write_all(bytes(path))?
+    Ok(Chosen { name, path })
+}
+
+// The newest conversation about `path`.
+fn last_one(path: Str) -> Result<Chosen, Str> {
+    let records = records()?
+    for n in numbers(records)?.rev() {
+        // One that a crash left without this is about nothing.
+        if let Ok(file) = records.open_file("{n}/{FOLDER}", false) and file.read_all() == Ok(bytes(path)) {
+            return Ok(Chosen { name: "{n}", path })
+        }
+    }
+    Err("there was no conversation in this folder")
+}
+
+/// Stop the agent (Ctrl-C).
+pub fn Talk.stop(self) {
+    self.is_stopped = true
+    match self.conversation {
+        Some(conversation) => conversation.stop(),
+        None => {}
+    }
+}
+
+/// What the agent says and does next, to show, after waiting for it. An error if
+/// it could not go on: the next `ask` opens the conversation again.
+pub fn Talk.more(self) -> Result<Str, Str> {
+    let next = match self.conversation {
+        Some(conversation) => await conversation.next(),
+        None => Ok(None),
+    }
+    match next {
+        Ok(Some(event)) => Ok(self.shown(event)),
+        Ok(None) => {
+            self.is_going_on = false
+            Ok(self.end_line() + if self.is_stopped { "^C\n" } else { "" })
+        }
+        Err(why) => {
+            self.is_going_on = false
+            self.conversation = None
+            Err(why)
+        }
+    }
+}
+
+fn Talk.shown(self, event: Agents.Event) -> Str {
+    let was_thinking = replace(self.is_thinking, event is .Thought(_))
+    match event {
+        // Not what it thinks, but that it does: it can take a while.
+        .Thought(_) => if was_thinking { "" } else { self.end_line() + "(thinking)\n" },
+        .Said(text) => {
+            // Some models start with empty lines.
+            let more = if self.is_in_line { plain(text) } else { plain(text).trim_start() }
+            if more != "" { self.is_in_line = !more.ends_with("\n") }
+            more
+        }
+        .Did(line) => "{self.end_line()}- {plain(line).replace(from: "\n", to: " ")}\n",
+    }
+}
+
+/// End the line that the agent is in.
+pub fn Talk.end_line(self) -> Str {
+    if replace(self.is_in_line, false) { "\n" } else { "" }
+}
+
+// `text` in the characters that a terminal is sure to have. A model likes to
+// write others, most of which look like one of those.
+fn plain(text: Str) -> Str {
+    let out = StrBuilder()
+    for c in text { out.push(plain_char(c)) }
+    out.to_str()
+}
+
+fn plain_char(c: Char) -> Str {
+    match c {
+        '\n' | ' '..='~' => str(c),
+        '\t' => "    ",
+        '\r' => "",
+        '\u{2018}' | '\u{2019}' => "'",
+        '\u{201c}' | '\u{201d}' => "\"",
+        '\u{2010}'..='\u{2014}' | '\u{2212}' => "-",
+        '\u{2022}' => "*",
+        '\u{2026}' => "...",
+        '\u{2192}' => "->",
+        '\u{a0}' | '\u{202f}' => " ",
+        _ => "?",
+    }
+}

@@ -203,6 +203,18 @@ test "what works for a service gets what it is given" {
     assert_eq(error(services, "start terminal {{ give Shells, give Zones }}"), "Launcher is restricted: it needs `give Launcher` under `start terminal`, init.sqd: line 1")
 }
 
+test "an egress learns what it can reach with TLS and without it" {
+    let services = [network(), app("mail", [NET])]
+    let args = fn(allows) {
+        let text = graph(services, "start mail {{ {allows} }}").expect("it links")
+        text.lines().iter().filter(fn(line) { line.trim().starts_with("arg ") }).map(fn(line) { line.trim() }).to_list()
+    }
+    assert_eq(args(r#"allow "a.example", allow_plain "10.0.2.2:80""#), ["arg allow", r#"arg "a.example""#, "arg plain", r#"arg "10.0.2.2:80""#])
+    assert_eq(args(r#"allow_plain "10.0.2.2:80""#), ["arg plain", r#"arg "10.0.2.2:80""#])
+    let unused = "init.sqd: line 1: mail is allowed hosts, but neither it nor what it uses needs Egress for it"
+    assert_eq(error([app("mail", [])], r#"start mail { allow_plain "10.0.2.2:80" }"#), unused)
+}
+
 // A service cannot get hosts that are not its own, nor an egress that nothing
 // could configure.
 test "only started services are allowed hosts" {

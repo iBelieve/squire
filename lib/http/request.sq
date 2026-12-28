@@ -34,7 +34,7 @@ pub fn Request.head(self) -> Result<Bytes, Str> {
     url.check()?
     let out = StrBuilder()
     out.push("{self.method} {url.path} HTTP/1.1\r\n")
-    out.push(if url.port == u16(443) { "Host: {url.host}\r\n" } else { "Host: {url.host}:{url.port}\r\n" })
+    out.push("Host: {url.authority()}\r\n")
     if !self.has("user-agent") {
         out.push("User-Agent: Squire\r\n")
     }

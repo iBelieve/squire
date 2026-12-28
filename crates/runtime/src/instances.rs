@@ -37,7 +37,7 @@ const LIFECYCLE: &str = "squire:lifecycle/lifecycle@0.1.0";
 /// they run in the background or not. Their memory is bounded by
 /// `INSTANCES_MEMORY`, which they share; this bounds the rest (stores,
 /// fiber stacks, links, the kernel's tables).
-pub const MAX_INSTANCES: usize = 32;
+pub const MAX_INSTANCES: usize = 48;
 
 /// The longest name an instance can have.
 pub const MAX_NAME: usize = 64;

@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 use wasmtime::component::{Accessor, Component, HasSelf, Linker, Resource, ResourceAny, ResourceTable};
 use wasmtime::{Engine, Store};
 
+/// How long a read waits for the server, in seconds.
+const PATIENCE: u32 = 30;
+
 mod bindings {
     wasmtime::component::bindgen!({
         inline: "
@@ -310,7 +313,7 @@ impl Machine {
     pub fn read(&mut self, from: &Connection) -> Result<Option<Vec<u8>>, String> {
         self.run(async |store, egress| {
             let connection = egress.squire_net_egress().connection();
-            connection.call_read(store, from.0).await.unwrap()
+            connection.call_read(store, from.0, PATIENCE).await.unwrap()
         })
     }
 

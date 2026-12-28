@@ -636,6 +636,7 @@ mod tests {
                 "squire:hw/Mmio",
                 "squire:init/Kernel",
                 "squire:launch/Launcher",
+                "squire:models/Models",
                 "squire:parser/Syntax",
                 "squire:ping/Pong",
                 "squire:storage/Files",

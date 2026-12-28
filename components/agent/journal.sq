@@ -1,0 +1,92 @@
+// The record of a conversation on the disk: a folder with `log.jsonl`, an
+// entry a line (history.sq), and `before`, with copies of the files that the
+// agent changed.
+//
+// The store keeps old versions of files itself, but not for as long as a
+// conversation may need them.
+use squire:storage/Files
+use @/history/{Entry, History}
+use json/{from_json, to_json}
+
+const LOG = "log.jsonl"
+const COPIES = "before"
+
+/// The most bytes that the store reads or writes at once.
+const PIECE = 1024 * 1024
+
+pub resource Journal {
+    folder: Files.Folder,
+    log: Files.UnversionedFile,
+    /// How many bytes of the log are entries.
+    var size: Int,
+    /// How many copies there are.
+    var copies: Int,
+    history: History,
+}
+
+/// The record in `folder`, with all that it has so far.
+pub fn Journal.open(own folder: Files.Folder) -> Result<Journal, Str> {
+    let log = folder.open_unversioned(LOG, true)?
+    let data = read_log(log)?
+    // Without its last line if that did not make it to the disk whole.
+    var end = data.len()
+    while end > 0 && data[end - 1] != '\n' { end -= 1 }
+    if end < data.len() { log.set_size(u64(end))? }
+    let history = History()
+    let text = data[0..end].utf8().ok_or("the record of the conversation is damaged: it is not UTF-8")?
+    for (i, line) in text.lines().iter().enumerate() {
+        let entry: Entry = from_json(line).map_err(fn(e) { "the record of the conversation is damaged: line {i + 1}: {e}" })?
+        history.add(entry)
+    }
+    let is_new = !folder.entries()?.iter().any(fn(entry) { entry.name == COPIES })
+    let copies = if is_new { folder.create_folder(COPIES)? } else { folder.open_folder(COPIES)? }
+    let count = copies.entries()?.len()
+    Ok(Journal { folder, log, size: end, copies: count, history })
+}
+
+fn read_log(log: Files.UnversionedFile) -> Result<Bytes, Str> {
+    let size = int(log.size()?)
+    var data = bytes(0)
+    while data.len() < size {
+        let part = log.read(u64(data.len()), u32(PIECE))?
+        if part.len() == 0 { break }
+        data.push_bytes(part)
+    }
+    Ok(data)
+}
+
+/// Add `entry`, and return once it is on the disk.
+pub fn Journal.add(self, entry: Entry) -> Result<Nil, Str> {
+    if int(self.log.size()?) != self.size {
+        return Err("another shell went on with this conversation")
+    }
+    let line = bytes("{to_json(entry)}\n")
+    let end = self.size + line.len()
+    self.log.set_size(u64(end))?
+    var at = 0
+    while at < line.len() - 1 {
+        let part = line[at..min(at + PIECE, line.len() - 1)]
+        self.log.write(u64(self.size + at), part)?
+        at += part.len()
+    }
+    self.log.flush()?
+    // A crash can leave any part of it out, so the end of the line comes last.
+    self.log.write(u64(end - 1), bytes("\n"))?
+    self.log.flush()?
+    self.size = end
+    self.history.add(entry)
+    Ok(nil)
+}
+
+/// Keep a copy of `data`, and return its name.
+pub fn Journal.keep(self, data: Bytes) -> Result<Str, Str> {
+    let name = "{self.copies + 1}"
+    let _ = self.folder.open_file("{COPIES}/{name}", true)?.write_all(data)?
+    self.copies += 1
+    Ok(name)
+}
+
+/// The copy called `name`.
+pub fn Journal.copy(self, name: Str) -> Result<Bytes, Str> {
+    self.folder.open_file("{COPIES}/{name}", false)?.read_all()
+}

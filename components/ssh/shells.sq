@@ -135,14 +135,29 @@ fn run_line(session: Session, channel: Int, shell: Shells.Shell, first: Shells.S
         show(session, channel, shown, has_terminal)
         await until_shown(session, channel)
         if shown.doing != .Running { return Ok(shown) }
-        let is_stopped = session.is_closed(channel) || has_terminal && session.channels.take_input(channel).iter().any(fn(byte) { byte == CTRL_C })
-        if is_stopped {
-            shown = await shell.typed(bytes([CTRL_C]))?
-            show(session, channel, shown, has_terminal)
-        }
-        // The shell is done with what it stopped only here.
-        if shown.doing == .Running { shown = await shell.more()? } else { return Ok(shown) }
+        // The client can stop the command while the shell waits for it.
+        shown = await first_of([
+            fn() { await shell.more() },
+            fn() { await pass_stops(session, channel, shell, has_terminal) },
+        ])?
     }
+}
+
+/// Stop what `shell` runs each time that the client types Ctrl-C, and once the
+/// channel closes. It ends only if that fails.
+fn pass_stops(session: Session, channel: Int, shell: Shells.Shell, has_terminal: Bool) -> Result<Shells.Shown, Str> {
+    while true {
+        await until session.is_closed(channel) || has_terminal && has_stop(session, channel)
+        await finish(fn() {
+            show(session, channel, await shell.typed(bytes([CTRL_C]))?, has_terminal)
+            Ok(nil)
+        })?
+        await until !session.is_closed(channel)
+    }
+}
+
+fn has_stop(session: Session, channel: Int) -> Bool {
+    session.channels.take_input(channel).iter().any(fn(byte) { byte == CTRL_C })
 }
 
 /// Show `shown` on `channel`. The client's terminal, if it `has_terminal`, needs to

@@ -1,0 +1,86 @@
+package squire:models@0.1.0
+
+/// Language models, for any program that is linked to this.
+///
+/// The service that provides it (components/models) knows which provider
+/// runs them, and is the only one that talks to it. Its callers get answers, and
+/// need not know where those come from.
+interface Models {
+    /// Something that was said or done in a conversation, oldest first.
+    enum Item {
+        /// What the person, or the program that asks, said.
+        Asked(Str),
+        /// What the model said.
+        Answered(Str),
+        /// The model wants a tool used.
+        Called(Call),
+        /// What that gave.
+        Returned(Returned),
+    }
+
+    /// A use of a tool.
+    record Call {
+        /// Tells it from others in the conversation.
+        id: Str,
+        /// The tool's name.
+        tool: Str,
+        /// A JSON object, as the tool's `arguments` say. The model wrote it,
+        /// so it can be anything.
+        arguments: Str,
+    }
+
+    record Returned {
+        /// The call's `id`.
+        id: Str,
+        text: Str,
+    }
+
+    /// What a model can ask its caller to do. The model only says what it
+    /// wants done: the caller does it, or not.
+    record Tool {
+        /// Letters, digits and `_`.
+        name: Str,
+        /// What it does, for the model.
+        description: Str,
+        /// A JSON schema of an object: every property is required, and there
+        /// can be no others.
+        arguments: Str,
+    }
+
+    record Question {
+        /// One of `models()`, or None for the first.
+        model: Option<Str>,
+        /// What the model is to be, and how to go about it.
+        instructions: Str,
+        /// All of the conversation so far: the service keeps none of it.
+        items: List<Item>,
+        tools: List<Tool>,
+    }
+
+    /// An answer that still comes.
+    resource Answer
+
+    /// What came of an answer.
+    enum Part {
+        /// More of what the model thinks before it says or does something. It
+        /// is no part of the conversation.
+        Thought(Str),
+        /// More of what the model says, to show as it comes.
+        Text(Str),
+        /// Something that is complete, to add to the conversation. What the
+        /// `Text`s before it said is here again, as an `Answered`.
+        Done(Item),
+    }
+
+    /// The next part, after waiting for it. None at the end, once the model
+    /// has said all it wanted. An error if the answer broke off. One call at
+    /// a time.
+    async fn Answer.next(self) -> Result<Option<Part>, Str>
+
+    /// Ask a model to go on with a conversation. Dropping the answer stops
+    /// it.
+    async fn ask(question: Question) -> Result<Answer, Str>
+
+    /// The names of the models there are, the one to use by default first.
+    async fn models() -> Result<List<Str>, Str>
+}

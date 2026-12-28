@@ -1,0 +1,450 @@
+// Tests of main.sq, and of what it uses.
+use @/history/Change
+use @/tools/{MAX_FOUND, MAX_LISTED, MAX_READ, MAX_SHOWN}
+
+// Storage in memory: what each file holds, and the folders, by path. `work` is
+// the folder that the agent works in, and `log` that of its record.
+fake Files {
+    var saved: Map<Str, List<Bytes>> = Map()
+    var folders = ["work", "log"]
+    var logs: Map<Str, Bytes> = Map()
+    var deleted: Map<Str, List<Bytes>> = Map()
+    // Paths of files that are more than the agent takes.
+    var huge: List<Str> = []
+
+    resource Folder { path: Str }
+    resource File { path: Str }
+    resource UnversionedFile { path: Str }
+
+    fn Folder.name(self) { Ok(last_name(self.path)) }
+
+    fn Folder.entries(self) {
+        var found: List<Entry> = []
+        for path in folders {
+            if is_in(path, folder: self.path) { found.push(Entry { name: last_name(path), modified: None, file: None }) }
+        }
+        for (path, versions) in saved.iter() {
+            if !is_in(path, folder: self.path) { continue }
+            let size = if huge.contains(path) { 2_000_000 } else { versions.last().map(fn(data) { data.len() }).unwrap_or(0) }
+            let info = FileInfo { size: u64(size), version: u32(versions.len()), unversioned: path.ends_with(".db") }
+            found.push(Entry { name: last_name(path), modified: None, file: Some(info) })
+        }
+        Ok(found.sort_by(fn(entry) { entry.name }))
+    }
+
+    fn Folder.open_folder(self, path) {
+        let whole = "{self.path}/{path}"
+        if folders.contains(whole) { Ok(Folder { path: whole }) } else { Err("no folder {path}") }
+    }
+
+    fn Folder.create_folder(self, path) {
+        folders.push("{self.path}/{path}")
+        self.open_folder(path)
+    }
+
+    fn Folder.open_file(self, path, create) {
+        let whole = "{self.path}/{path}"
+        if !saved.contains_key(whole) {
+            if !create { return Err("no file {path}") }
+            saved.insert(whole, [])
+        }
+        Ok(File { path: whole })
+    }
+
+    fn Folder.remove(self, path) {
+        let whole = "{self.path}/{path}"
+        if let Some(versions) = saved.remove(whole) {
+            deleted.insert(whole, list(versions))
+        } else {
+            folders = folders.iter().filter(fn(folder) { folder != whole }).to_list()
+        }
+        Ok(nil)
+    }
+
+    fn Folder.restore(self, path) {
+        let whole = "{self.path}/{path}"
+        saved.insert(whole, deleted.remove(whole).ok_or("nothing was deleted there")?)
+        Ok(File { path: whole })
+    }
+
+    fn Folder.rename(self, old_path, new_path, replace) {
+        assert(!replace, "the agent replaces nothing")
+        let versions = saved.remove("{self.path}/{old_path}").ok_or("no file {old_path}")?
+        saved.insert("{self.path}/{new_path}", list(versions))
+        Ok(nil)
+    }
+
+    fn File.read_all(self) { Ok(bytes(saved[self.path].last().ok_or("no version")?)) }
+
+    fn File.write_all(self, data) {
+        saved.insert(self.path, saved[self.path] + [bytes(data)])
+        Ok(u32(saved[self.path].len()))
+    }
+
+    fn Folder.open_unversioned(self, path, create) {
+        assert(create, "it may not be there")
+        let whole = "{self.path}/{path}"
+        if !logs.contains_key(whole) { logs.insert(whole, bytes(0)) }
+        Ok(UnversionedFile { path: whole })
+    }
+
+    fn UnversionedFile.size(self) { Ok(u64(logs[self.path].len())) }
+
+    fn UnversionedFile.set_size(self, size) {
+        let kept = logs[self.path][0..min(int(size), logs[self.path].len())]
+        logs.insert(self.path, kept + bytes(int(size) - kept.len()))
+        Ok(nil)
+    }
+
+    fn UnversionedFile.read(self, offset, count) {
+        // Some at a time.
+        let end = min(int(offset) + min(int(count), 100), logs[self.path].len())
+        Ok(logs[self.path][int(offset)..end])
+    }
+
+    fn UnversionedFile.write(self, offset, data) {
+        let (log, start, end) = (logs[self.path], int(offset), int(offset) + data.len())
+        if end > log.len() { return Err("the file has {log.len()} bytes") }
+        logs.insert(self.path, log[0..start] + data + log[end..log.len()])
+        Ok(nil)
+    }
+
+    fn UnversionedFile.flush(self) { Ok(nil) }
+}
+
+fn last_name(path: Str) -> Str {
+    let (_, name) = path.rsplit_once("/").unwrap_or(("", path))
+    name
+}
+
+// Whether `path` is in the folder `folder`, and in no other in there.
+fn is_in(path: Str, folder: Str) -> Bool {
+    let (parent, _) = path.rsplit_once("/").unwrap_or(("", path))
+    parent == folder
+}
+
+// A file for a test to start with, such as `a.txt=hello`.
+fn put(file: Str) {
+    let (path, text) = file.split_once("=").unwrap_or((file, ""))
+    saved.insert("work/{path}", [bytes(text)])
+}
+
+// The files in the folder that the agent works in, and what they hold.
+fn all_files() -> List<Str> {
+    var found: List<Str> = []
+    for (path, versions) in saved.iter() {
+        if let Some(name) = path.strip_prefix("work/") {
+            found.push("{name}={versions.last().unwrap_or(bytes(0)).utf8().unwrap_or("?")}")
+        }
+    }
+    found.sort_by(fn(line) { line })
+}
+
+// A model that says each of `turns` in turn, a part at a time. `...` waits for
+// ever, and `!` before a text fails with it.
+fake Models {
+    var turns: List<List<Part>> = []
+    var questions: List<Question> = []
+    var refuses = false
+    // Answers that are not dropped yet.
+    var open = 0
+
+    resource Answer { var parts: List<Part> }
+
+    fn ask(question) {
+        await yield_now()
+        if refuses { return Err("it is off") }
+        questions.push(question)
+        open += 1
+        Ok(Answer { parts: if turns.len() == 0 { [] } else { turns.pop_first() } })
+    }
+
+    fn Answer.next(self) {
+        await yield_now()
+        if self.parts.len() == 0 { return Ok(None) }
+        let part = self.parts.pop_first()
+        if part == .Text("...") { await until false }
+        if let .Text(text) = part and let Some(why) = text.strip_prefix("!") { return Err(why) }
+        Ok(Some(part))
+    }
+
+    fn Answer.drop(self) { open -= 1 }
+
+    // The model uses a tool.
+    fn uses(tool: Str, arguments: Str) -> Part {
+        .Done(.Called(Call { id: "c{turns.len()}-{tool}", tool, arguments }))
+    }
+
+    // What came of the last tool that the model used.
+    fn learned() -> Str {
+        match questions[questions.len() - 1].items.last() {
+            Some(.Returned(result)) => result.text,
+            _ => "(nothing)",
+        }
+    }
+}
+
+fn start() -> Result<Agents.Conversation, Str> {
+    Agents.open(work: Files.Folder { path: "work" }, journal: Files.Folder { path: "log" })
+}
+
+// Say `text`, and everything that the agent says and does then, a line each.
+fn told(conversation: Agents.Conversation, text: Str) -> Result<List<Str>, Str> {
+    conversation.say(text)?
+    var lines: List<Str> = []
+    while let Some(event) = (await conversation.next())? {
+        lines.push(match event {
+            .Thought(more) => "({more})",
+            .Said(more) => more,
+            .Did(line) => "- {line}",
+        })
+    }
+    Ok(lines)
+}
+
+// What came of a tool, for the person and for the model.
+fn used_tool(tool: Str, arguments: Str) -> Result<(Str, Str), Str> {
+    turns = [[Models.uses(tool, arguments)]]
+    let did = await told(start()?, "go")?
+    Ok((did.join(", "), Models.learned()))
+}
+
+test "it goes on until the model wants no more tools" {
+    put("a.txt=one\ntwo")
+    let conversation = start()?
+    turns = [
+        [.Thought("hm"), .Text("Let me "), .Text("look."), .Done(.Answered("Let me look.")), Models.uses(tool: "list", arguments: r#"{"path": ""}"#), Models.uses(tool: "read", arguments: r#"{"path": "./a.txt", "line": 1}"#)],
+        [.Text("Done."), .Done(.Answered("Done."))],
+    ]
+    assert_eq(await told(conversation, "what is there?")?, ["(hm)", "Let me ", "look.", "- looked in the folder", "- read a.txt", "Done."])
+    assert_eq((questions.len(), open), (2, 0))
+    assert(questions[0].instructions.contains("folder \"work\""), questions[0].instructions)
+    assert_eq(questions[0].tools.len(), 7)
+    assert_eq(questions[1].items[4..6], [
+        .Returned(Models.Returned { id: "c0-list", text: "a.txt (7 bytes)" }),
+        .Returned(Models.Returned { id: "c0-read", text: "one\ntwo\n" }),
+    ])
+    // The next turn has all of it.
+    turns = [[]]
+    assert_eq(await told(conversation, "thanks")?, [])
+    assert_eq(questions[2].items.len(), 8)
+}
+
+test "a conversation goes on from its record" {
+    turns = [[.Text("Hello."), .Done(.Answered("Hello."))]]
+    let _ = await told(start()?, "hi")?
+    let conversation = start()?
+    let _ = await told(conversation, "again")?
+    assert_eq(questions[1].items, [.Asked("hi"), .Answered("Hello."), .Asked("again")])
+}
+
+test "a crash leaves a line cut, or a tool without a result" {
+    let asked = r#"{"type":"asked","text":"hi"}"#
+    let called = r#"{"type":"called","id":"1","tool":"read","arguments":"{}"}"#
+    logs.insert("log/log.jsonl", bytes("{asked}\n{called}\n{asked.byte_slice(start: 0, end: 9)}"))
+    let conversation = start()?
+    assert_eq(list(conversation.journal.history.items).last(), Some(.Returned(Models.Returned { id: "1", text: "(not known: you were interrupted)" })))
+    logs.insert("log/log.jsonl", bytes("{asked}\nnonsense\n"))
+    match start() {
+        Ok(_) => assert(false, "it is damaged"),
+        Err(why) => assert(why.starts_with("the record of the conversation is damaged: line 2: "), why),
+    }
+}
+
+test "one shell at a time has a conversation" {
+    let first = start()?
+    let second = start()?
+    first.say("hi")?
+    assert_eq(second.say("ho"), Err("another shell went on with this conversation"))
+    assert_eq(first.say("hey"), Err("the agent is still at work"))
+    assert_eq(first.undo(), Err("the agent is still at work"))
+}
+
+test "all it changed in a turn can be undone" {
+    put("a.txt=one two")
+    put("b.txt=bee")
+    put("c.txt=sea")
+    folders.push("work/empty")
+    let before = all_files()
+    let conversation = start()?
+    turns = [[
+        Models.uses(tool: "edit", arguments: r#"{"path": "a.txt", "old": "two", "new": "2"}"#),
+        Models.uses(tool: "write", arguments: r#"{"path": "a.txt", "text": "all new"}"#),
+        Models.uses(tool: "write", arguments: r#"{"path": "x/y/new.txt", "text": "new"}"#),
+        Models.uses(tool: "remove", arguments: r#"{"path": "b.txt"}"#),
+        Models.uses(tool: "move", arguments: r#"{"from": "c.txt", "to": "x/c.txt"}"#),
+        Models.uses(tool: "remove", arguments: r#"{"path": "empty"}"#),
+    ]]
+    assert_eq(await told(conversation, "go")?, [
+        "- edited a.txt", "- wrote a.txt", "- wrote x/y/new.txt", "- removed b.txt", "- moved c.txt to x/c.txt", "- removed empty",
+    ])
+    assert_eq(all_files(), ["a.txt=all new", "x/c.txt=sea", "x/y/new.txt=new"])
+    // Of what the agent saved itself there is no copy.
+    assert_eq(saved.contains_key("log/before/3"), false)
+    // A turn that changes nothing does not count.
+    let _ = await told(conversation, "thanks")?
+    assert_eq(conversation.undo()?, [
+        "made empty/ again", "moved x/c.txt back to c.txt", "brought b.txt back", "removed x/y/new.txt", "removed x/y/", "removed x/", "put a.txt back",
+    ])
+    assert_eq((all_files(), folders.contains("work/empty"), folders.contains("work/x")), (before, true, false))
+    assert_eq(conversation.undo(), Err("there is nothing to undo"))
+    // The model learns of it, also after a crash.
+    let _ = await told(start()?, "and now?")?
+    assert_eq(questions[questions.len() - 1].items.last(), Some(.Asked("(I undid your last changes to the files.)\n\nand now?")))
+}
+
+test "undoing leaves alone what changed since" {
+    put("a.txt=one")
+    put("b.txt=bee")
+    put("c.txt=sea")
+    let conversation = start()?
+    turns = [[
+        Models.uses(tool: "write", arguments: r#"{"path": "a.txt", "text": "1"}"#),
+        Models.uses(tool: "write", arguments: r#"{"path": "x/new.txt", "text": "new"}"#),
+        Models.uses(tool: "remove", arguments: r#"{"path": "b.txt"}"#),
+        Models.uses(tool: "move", arguments: r#"{"from": "c.txt", "to": "d.txt"}"#),
+    ]]
+    let _ = await told(conversation, "go")?
+    put("a.txt=mine")
+    put("x/mine.txt=")
+    put("b.txt=other")
+    put("c.txt=other")
+    assert_eq(conversation.undo()?, [
+        "left d.txt alone: it changed since", "left b.txt alone: it changed since", "removed x/new.txt",
+        "left x/ alone: there is something in it", "left a.txt alone: it changed since",
+    ])
+    assert_eq(all_files(), ["a.txt=mine", "b.txt=other", "c.txt=other", "d.txt=sea", "x/mine.txt="])
+}
+
+test "a change that never happened needs no undoing" {
+    put("a.txt=one")
+    let conversation = start()?
+    conversation.say("go")?
+    conversation.is_at_work = false
+    let copy = conversation.journal.keep(bytes("one"))?
+    for change in [Change.Saved { path: "a.txt", before: Some(copy), after: "h" }, .Saved { path: "b.txt", before: None, after: "h" }, .Removed { path: "a.txt", before: copy }, .Moved { from: "a.txt", to: "b.txt" }, .MadeFolder { path: "x" }] {
+        conversation.journal.add(.Changed { change })?
+    }
+    assert_eq(conversation.undo(), Ok([]))
+    assert_eq(all_files(), ["a.txt=one"])
+}
+
+test "a file that the store forgot comes back from its copy" {
+    put("a.txt=one")
+    let conversation = start()?
+    turns = [[Models.uses(tool: "remove", arguments: r#"{"path": "a.txt"}"#)]]
+    let _ = await told(conversation, "go")?
+    deleted = Map()
+    assert_eq(conversation.undo()?, ["brought a.txt back"])
+    assert_eq(all_files(), ["a.txt=one"])
+}
+
+test "stopping it ends the answer, and the tools it wanted" {
+    let conversation = start()?
+    turns = [[.Text("Well"), .Text("..."), .Text("never")]]
+    let lines = await at_once([
+        fn() {
+            match await told(conversation, "go") {
+                Ok(lines) => lines,
+                Err(why) => [why],
+            }
+        },
+        fn() {
+            for _ in 0..20 { await yield_now() }
+            conversation.stop()
+            []
+        },
+    ])
+    assert_eq((lines[0], open), (["Well"], 0))
+    turns = [[Models.uses(tool: "list", arguments: r#"{"path": ""}"#), Models.uses(tool: "read", arguments: r#"{"path": "a", "line": 1}"#)]]
+    conversation.say("go on")?
+    assert_eq((await conversation.next())?, Some(.Did("looked in the folder")))
+    conversation.stop()
+    assert_eq((await conversation.next())?, None)
+    let _ = await told(conversation, "why?")?
+    let items = questions[questions.len() - 1].items
+    assert_eq(items[1], .Answered("Well"))
+    assert_eq(items[items.len() - 2], .Returned(Models.Returned { id: "c0-read", text: STOPPED }))
+}
+
+test "an answer that breaks off is an error, and the next one is new" {
+    let conversation = start()?
+    turns = [[.Text("We"), Models.uses(tool: "list", arguments: "{{}}"), .Text("!it broke off")]]
+    assert_eq(await told(conversation, "go"), Err("it broke off"))
+    assert_eq(open, 0)
+    refuses = true
+    assert_eq(await told(conversation, "go"), Err("it is off"))
+    refuses = false
+    turns = [[.Text("Yes."), .Done(.Answered("Yes."))]]
+    assert_eq(await told(conversation, "go"), Ok(["Yes."]))
+}
+
+test "a model that never ends is stopped" {
+    turns = [[Models.uses(tool: "list", arguments: r#"{"path": ""}"#)]].repeat(MAX_STEPS + 1)
+    match await told(start()?, "go") {
+        Ok(_) => assert(false, "it goes on"),
+        Err(why) => assert(why.starts_with("it went on by itself {MAX_STEPS} times"), why),
+    }
+}
+
+test "a tool that cannot do it says why" {
+    put("a.txt=one one")
+    put("b.db=x")
+    put("big=x")
+    huge = ["work/big"]
+    saved.insert("work/raw", [bytes([0xff])])
+    folders.push("work/dir")
+    put("dir/c=x")
+    for (tool, arguments, why) in [
+        ("frob", "{{}}", "there is no tool frob"),
+        ("read", r#"{"path": "none", "line": 1}"#, "there is no file none"),
+        ("read", r#"{"path": "a.txt/x", "line": 1}"#, "there is no file a.txt/x"),
+        ("read", r#"{"path": "a.txt", "line": 2}"#, "a.txt has lines 1 to 1, so no line 2"),
+        ("read", r#"{"path": "dir", "line": 1}"#, "dir is a folder"),
+        ("read", r#"{"path": "raw", "line": 1}"#, "raw is not a text file"),
+        ("read", r#"{"path": "b.db", "line": 1}"#, "b.db is a file that only its own program can change"),
+        ("remove", r#"{"path": "big"}"#, "big is larger than 1 MiB, which is too much for the agent"),
+        ("remove", r#"{"path": "dir"}"#, "dir is a folder with something in it"),
+        ("remove", r#"{"path": "none"}"#, "there is no none"),
+        ("write", r#"{"path": "/", "text": ""}"#, "a file needs a name"),
+        ("write", r#"{"path": "a.txt/b", "text": ""}"#, "a.txt is a file"),
+        ("edit", r#"{"path": "a.txt", "old": "", "new": "x"}"#, "`old` is empty: it has to be a part of the file"),
+        ("edit", r#"{"path": "a.txt", "old": "two", "new": "x"}"#, "`old` is not in a.txt: read it again, and copy the part exactly"),
+        ("edit", r#"{"path": "a.txt", "old": "one", "new": "x"}"#, "`old` is in a.txt more than once: give more of what is around it"),
+        ("move", r#"{"from": "none", "to": "x"}"#, "there is no none"),
+        ("move", r#"{"from": "a.txt", "to": ""}"#, "it needs a new path, with the name"),
+        ("move", r#"{"from": "a.txt", "to": "raw"}"#, "there is a raw already"),
+        ("search", r#"{"path": "", "text": ""}"#, "it needs a text to search for"),
+    ] {
+        assert_eq(await used_tool(tool: tool, arguments: arguments)?, ("- could not {tool}: {why}", "error: {why}"))
+    }
+    let (_, why) = await used_tool(tool: "read", arguments: r#"{"path": 1}"#)?
+    assert(why.starts_with("error: /path: "), why)
+}
+
+test "a long file is read in parts" {
+    let line = "x".repeat(MAX_READ / 2 - 1)
+    put("a={[line, line, "end"].join("\n")}")
+    let (_, first) = await used_tool(tool: "read", arguments: r#"{"path": "a", "line": 1}"#)?
+    assert_eq(first, "{line}\n{line}\n(there are 3 lines: go on at line 3)\n")
+    let (_, rest) = await used_tool(tool: "read", arguments: r#"{"path": "a", "line": 3}"#)?
+    assert_eq(rest, "end\n")
+    put("a=")
+    assert_eq(await used_tool(tool: "read", arguments: r#"{"path": "a", "line": 1}"#)?, ("- read a", "(it is empty)"))
+}
+
+test "listing and searching say when there is more" {
+    folders.push("work/dir")
+    put("dir/deep=nothing\nA Word")
+    put("top=a word{"!".repeat(MAX_SHOWN)}")
+    let word = r#"{"path": ".", "text": "WORD"}"#
+    assert_eq(await used_tool(tool: "search", arguments: word)?, ("- searched the folder for \"WORD\"", "top:1: a word{"!".repeat(MAX_SHOWN - 6)}...\ndir/deep:2: A Word"))
+    put("top={"word\n".repeat(MAX_FOUND + 5)}")
+    let (_, found) = await used_tool(tool: "search", arguments: word)?
+    assert(found.ends_with("top:{MAX_FOUND}: word\n(there may be more: this is where the search stopped)"), found)
+    assert_eq((await used_tool(tool: "search", arguments: r#"{"path": "dir", "text": "zebra"}"#)?).1, "(nothing found)")
+    folders.push("work/none")
+    assert_eq((await used_tool(tool: "list", arguments: r#"{"path": "none"}"#)?).1, "(it is empty)")
+    for i in 0..=MAX_LISTED { put("none/{i}=") }
+    assert((await used_tool(tool: "list", arguments: r#"{"path": "none/"}"#)?).1.ends_with("\n(1 more)"), "it says so")
+}

@@ -1,0 +1,153 @@
+// What goes to the server and comes back: OpenAI's Responses API, which other
+// servers speak too, such as LM Studio.
+use json/{Json, from_json}
+use terminal/cut
+
+/// The body of `POST /responses`.
+pub record Request {
+    model: Str
+    instructions: Str
+    input: List<Input>
+    tools: List<Function>
+    /// Events as the answer comes, rather than all of it at the end.
+    stream: Bool = true
+}
+
+/// A part of the conversation. Which fields it has says what it is.
+pub record Input {
+    type: Option<Str> = None
+    role: Option<Str> = None
+    content: Option<Str> = None
+    call_id: Option<Str> = None
+    name: Option<Str> = None
+    arguments: Option<Str> = None
+    output: Option<Str> = None
+}
+
+pub record Function {
+    type: Str = "function"
+    name: Str
+    description: Str
+    parameters: Json
+    /// Whether what the model passes always fits `parameters`.
+    strict: Bool = true
+}
+
+/// What an event of the answer says.
+pub enum Event {
+    /// Nothing for us.
+    Other
+    Thought(Str)
+    Text(Str)
+    /// The model has said this, all of it.
+    Said(Str)
+    Called { id: Str, name: Str, arguments: Str }
+    /// The answer is complete.
+    Completed
+}
+
+record Kind { type: Str }
+
+record Delta { delta: Str }
+
+record Ended { item: Output }
+
+record Output {
+    type: Str
+    content: Option<List<Content>> = None
+    call_id: Option<Str> = None
+    name: Option<Str> = None
+    arguments: Option<Str> = None
+}
+
+record Content {
+    text: Option<Str> = None
+    /// Instead of a text: why the model says none.
+    refusal: Option<Str> = None
+}
+
+record Stopped { response: Outcome }
+
+record Outcome {
+    error: Option<Problem> = None
+    incomplete_details: Option<Reason> = None
+}
+
+record Problem { message: Option<Str> = None }
+
+record Reason { reason: Option<Str> = None }
+
+/// The event whose data is `data`. An error if it says that the answer failed.
+pub fn Event.read(data: Str) -> Result<Event, Str> {
+    // Some servers end with this, which is no JSON.
+    if data == "[DONE]" { return Ok(.Other) }
+    let kind: Kind = from_json(data)?
+    match kind.type {
+        "response.output_text.delta" | "response.refusal.delta" => Ok(.Text(read_delta(data)?)),
+        "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => Ok(.Thought(read_delta(data)?)),
+        "response.output_item.done" => {
+            let ended: Ended = from_json(data)?
+            ended.item.event()
+        }
+        "response.completed" => Ok(.Completed),
+        "response.failed" | "response.incomplete" => {
+            let stopped: Stopped = from_json(data)?
+            Err(stopped.response.why())
+        }
+        "error" => Err(why(data)),
+        _ => Ok(.Other),
+    }
+}
+
+fn read_delta(data: Str) -> Result<Str, Str> {
+    let more: Delta = from_json(data)?
+    Ok(more.delta)
+}
+
+fn Output.event(self) -> Result<Event, Str> {
+    match self.type {
+        "message" => {
+            let parts = self.content.unwrap_or([])
+            Ok(.Said(parts.iter().map(fn(part) { part.text.unwrap_or(part.refusal.unwrap_or("")) }).to_list().join("")))
+        }
+        "function_call" => Ok(.Called {
+            id: self.call_id.ok_or("the model used a tool without an ID")?,
+            name: self.name.ok_or("the model used a tool without a name")?,
+            arguments: self.arguments.unwrap_or("{{}}"),
+        }),
+        _ => Ok(.Other),
+    }
+}
+
+fn Outcome.why(self) -> Str {
+    if let Some(Problem { message: Some(message) }) = self.error { return message }
+    match self.incomplete_details {
+        Some(Reason { reason: Some(reason) }) => "the model stopped before it was done: {reason}",
+        _ => "the model failed, and the server does not say why",
+    }
+}
+
+/// The most characters of a server's own error to pass on.
+const MAX_WHY = 500
+
+/// What the server says went wrong, in `body`: a message, if it has one as
+/// these servers do, or else the body itself.
+pub fn why(body: Str) -> Str {
+    if let Ok(json) = Json.parse(body) {
+        for place in ["/error/message", "/error", "/message"] {
+            if let Ok(found) = json.at(place) and let Ok(message) = found.as_str() { return message }
+        }
+    }
+    cut(body, MAX_WHY)
+}
+
+record Listing { data: List<Listed> }
+
+record Listed { id: Str }
+
+/// The models in the answer to `GET /models`, but for those that only turn
+/// text into numbers, which LM Studio lists too.
+pub fn read_models(body: Str) -> Result<List<Str>, Str> {
+    let listing: Listing = from_json(body)?
+    Ok(listing.data.iter().map(fn(model) { model.id }).filter(fn(id) { !id.starts_with("text-embedding-") }).to_list())
+}

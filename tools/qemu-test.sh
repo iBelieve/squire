@@ -172,7 +172,7 @@ for ((i = 0; i < 100; i++)); do
     [[ -s "$net/ports" ]] && break
     sleep 0.1
 done
-read -r https_port dns_port time_port <"$net/ports" || fail "the network test's servers did not start"
+read -r https_port dns_port time_port model_port <"$net/ports" || fail "the network test's servers did not start"
 test_root=$(openssl x509 -in "$net/root.pem" -outform DER | base64 | tr -d '\n')
 long_body=$(printf 'x%.0s' {1..40000})
 sed -e "s/@LONG_BODY@/$long_body/g" -e "s/@HTTPS_PORT@/$https_port/g" -e "s/@DNS_PORT@/$dns_port/g" -e "s|@TEST_ROOT@|$test_root|g" \
@@ -185,6 +185,8 @@ server "time.test:$time_port"
 dns: "10.0.2.2:$dns_port"
 SQD
 export SQUIRE_TIME_CONFIG="$net/time.sqd"
+# The language model's server.
+export SQUIRE_MODEL_SERVER="10.0.2.2:$model_port"
 
 # The key that may log in over SSH, and the server's own.
 ssh-keygen -q -t ed25519 -N '' -C test-key -f "$net/ssh-key" || fail "ssh-keygen could not make the test key"
@@ -453,6 +455,20 @@ shell_typist() {
     printf 'cd ..\r'
     wait_for_line "cd: this is the top of the zone" || return 0
     printf 'zone user\r'
+    # The agent changes a file, and that is undone. Ctrl-C stops it.
+    printf 'write list.txt eggs\r'
+    printf 'ask add milk to list.txt\r'
+    wait_for_line "I added milk." || return 0
+    printf 'cat list.txt\r'
+    wait_for_line "eggs and milk" || return 0
+    printf 'ask --undo\r'
+    wait_for_line "put list.txt back" || return 0
+    printf 'cat list.txt\r'
+    wait_for_line "eggs" || return 0
+    printf 'ask count for ever\r'
+    wait_for_line "and one more" 2 || return 0
+    printf '\x03'
+    wait_for_line "^C" 2 || return 0
     # Ctrl-C cancels the line, and uptime counts hours, minutes and seconds.
     printf 'cancelled\x03uptime\r'
     wait_for_match "^up 0:[0-9]{2}:[0-9]{2}\$" || return 0
@@ -535,6 +551,9 @@ second_typist() {
     wait_for_line "Squire shell. Type help for the commands." || return 0
     printf 'cat note.txt\r'
     wait_for_line "first" || return 0
+    # The conversation goes on from before the machine was off.
+    printf 'ask --last how often did I ask?\r'
+    wait_for_line "You asked me 3 times." || return 0
     printf 'cd apps\r'
     printf 'run hello.wasm again\r'
     wait_for_line "hello finished" || return 0
@@ -665,8 +684,6 @@ expected_boot=(
     "wasm: pl011 ("
     "[pl011] PL011 driver ready"
     "[init] started pl011 (restarts if it traps): console <- kernel, device <- kernel uart"
-    "wasm: lang ("
-    "[init] started lang (restarts if it traps), with no links"
     # The entropy driver, written in Squire, does the same.
     "[virtio-rng] virtio-rng driver ready (a queue of 4)"
     "[init] started virtio-rng (restarts if it traps): console <- kernel, device <- kernel virtio-rng"
@@ -677,16 +694,28 @@ expected_boot=(
     "wasm: netstack ("
     "[init] started netstack (restarts if it traps): clock <- kernel, console <- kernel, entropy <- virtio-rng, link <- virtio-net, timer <- kernel"
     "[init] spawned netstack"
+    # The language models' server is the one place that egress reaches without
+    # TLS. The agent asks those, and gets its folders from the shell.
     "wasm: egress ("
+    "[init] started models-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng, sockets <- netstack, wall-clock <- kernel"
+    "[models-egress] configured: 1 grants, 0 extra roots, DNS from DHCP"
+    "wasm: http ("
+    "[init] started models-http (restarts if it traps): clock <- kernel, egress <- models-egress, timer <- kernel"
+    "wasm: models ("
+    "[init] started models (restarts if it traps): console <- kernel, http <- models-http"
+    "[init] spawned models"
+    "wasm: agent ("
+    "[init] started agent (restarts if it traps): files <- store, models <- models"
+    "wasm: lang ("
+    "[init] started lang (restarts if it traps), with no links"
     "[init] started terminal-shell-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng, sockets <- netstack, wall-clock <- kernel"
     "[terminal-shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"
-    "wasm: http ("
     "[init] started terminal-shell-http (restarts if it traps): clock <- kernel, egress <- terminal-shell-egress, timer <- kernel"
     # The to-do service, written in Squire.
     "wasm: todo ("
     "[init] started todo (restarts if it traps): console <- kernel"
     "wasm: shell ("
-    "[init] started terminal-shell (restarts if it traps): clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- terminal-shell-http, launcher <- kernel, power <- kernel, repl <- lang, todos <- todo, zones <- store"
+    "[init] started terminal-shell (restarts if it traps): agents <- agent, clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- terminal-shell-http, launcher <- kernel, power <- kernel, repl <- lang, todos <- todo, zones <- store"
     "wasm: terminal ("
     "[init] started terminal (restarts if it traps): console <- kernel, port <- pl011, shells <- terminal-shell"
     "[init] spawned terminal"
@@ -697,7 +726,7 @@ expected_boot=(
     # own.
     "[init] started ssh-shell-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng, sockets <- netstack, wall-clock <- kernel"
     "[init] started ssh-shell-http (restarts if it traps): clock <- kernel, egress <- ssh-shell-egress, timer <- kernel"
-    "[init] started ssh-shell (restarts if it traps): clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- ssh-shell-http, launcher <- kernel, power <- kernel, repl <- lang, todos <- todo, zones <- store"
+    "[init] started ssh-shell (restarts if it traps): agents <- agent, clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- ssh-shell-http, launcher <- kernel, power <- kernel, repl <- lang, todos <- todo, zones <- store"
     "wasm: ssh ("
     "[init] started ssh (restarts if it traps): clock <- kernel, console <- kernel, entropy <- virtio-rng, listen <- netstack, sftp <- sftp, shells <- ssh-shell, timer <- kernel"
     "[init] spawned ssh"
@@ -1147,6 +1176,13 @@ shell_machine() {
     for shell_line in "hello, squire" "still here" "unknown command: unknown (try help)" "[89, 144, 233] : List<Int>"; do
         has_line "$shell_line" || fail "expected the shell's line \"$shell_line\" whole"
     done
+    # The agent showed what it did, and its model learned what the person did.
+    for shell_line in "(thinking)" "- read list.txt" "- edited list.txt"; do
+        has_line "$shell_line" || fail "expected the agent's line \"$shell_line\""
+    done
+    grep -qxF 'test-model {"role": "user", "content": "(I undid your last changes to the files.)\n\ncount for ever"}' "$net/model.log" ||
+        fail "expected the model to learn that the agent's change was undone"
+    grep -qxF left "$net/model.log" || fail "expected Ctrl-C to end the model's answer"
     # The driver trapped once and was restarted once.
     [[ $(grep -c "^wasm: restarted pl011," <<<"$serial") -eq 1 ]] || fail "expected one restart of the driver"
     # The shell stopped the spinner it spawned (its line and the kernel's may
@@ -1192,8 +1228,9 @@ shell_machine() {
         "wasm: store (" \
         "wasm: keeping compiled components on disk, through store" \
         "wasm: pl011 (" \
-        "wasm: lang (" \
         "wasm: virtio-rng (" \
+        "wasm: agent (" \
+        "wasm: lang (" \
         "wasm: shell (" \
         "first" \
         "wasm: hello (" \

@@ -2,8 +2,9 @@
 //
 // It uses the network stack's `Sockets`, the clocks and entropy, and serves
 // `squire:net/Egress` (system/net.sq), which hands out TLS connections to
-// hosts by name. A client never gets a socket, an address, or a byte in the
-// clear:
+// hosts by name. A client never gets a socket or an address, or sends a byte in
+// the clear, unless it was granted one address and port for that
+// (`connect_plain`, which only does step 3's TCP):
 //
 // 1. A client asks for a host by name (or IPv4 address). Egress checks it
 //    against what the client was granted first (grants.sq): a name that is not
@@ -24,9 +25,9 @@ use optional squire:random/Entropy
 use squire:clock/{Clock, WallClock}
 use squire:net/Sockets
 use @/config/Config
-use @/grants/check
+use @/grants/{Endpoint, Target, check}
 use @/tls/trust_in
-use dns/{Host, answer, query}
+use dns/{Host, answer, ipv4, query}
 use tls/{Crypto, RANDOM, Server, Session, toy_crypto}
 use x509/{Trust, toy_trust}
 
@@ -35,8 +36,11 @@ const SECOND = 1_000_000_000
 /// How long connecting may take, lookup included, and then the handshake.
 const CONNECT_TIME = 20 * SECOND
 
-/// How long a read or a write may wait for the network.
+/// How long a write may wait for the network.
 const IO_TIME = 30 * SECOND
+
+/// The longest a client can wait for a read, in seconds.
+const MAX_PATIENCE = 600
 
 /// How long to wait for one DNS reply, and how many queries to send.
 const DNS_TIME = 2 * SECOND
@@ -80,26 +84,37 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
 }
 
 provide squire:net/Egress {
-    resource Connection { host: Host, line: Line }
+    resource Connection { target: Target, line: Line }
 
     fn connect(host: Str, port: U16) -> Result<Connection, Str> {
         let target = Host.parse(host)?
-        Ok(Connection { host: target, line: await reach(target, port)? })
+        Ok(Connection { target: .Secure(target), line: await reach(target, port)? })
+    }
+
+    fn connect_plain(address: Str, port: U16) -> Result<Connection, Str> {
+        let numbers = ipv4(address).ok_or("{address} is not an IPv4 address, and only those can be reached without TLS")?
+        let target = Target.Plain(Endpoint { address: numbers, port })
+        check(config()?.granted, target)?
+        let by = now() + CONNECT_TIME
+        // It has no way out before that.
+        let _ = await network_settings(by)?
+        let tcp = await connected(address_of(numbers), port, by).map_err(fn(e) { "connecting to {address}:{port}: {e}" })?
+        Ok(Connection { target, line: Line(tcp, session: None) })
     }
 
     fn Connection.write(self, bytes: Bytes) -> Result<Nil, Str> {
         // On every write, not only as it connects: egress may have been given
         // another configuration since.
-        check(config()?.granted, self.host)?
+        check(config()?.granted, self.target)?
         self.line.begin()?
         let written = await self.line.write(bytes, by: now() + IO_TIME)
         self.line.is_busy = false
         written
     }
 
-    fn Connection.read(self) -> Result<Option<Bytes>, Str> {
+    fn Connection.read(self, patience: U32) -> Result<Option<Bytes>, Str> {
         self.line.begin()?
-        let read = await self.line.read()
+        let read = await self.line.read(by: now() + min(int(patience), MAX_PATIENCE) * SECOND)
         self.line.is_busy = false
         read
     }
@@ -135,7 +150,7 @@ fn random(count: Int) -> Result<Bytes, Str> {
 /// Connect to `host` on `port` with TLS, if it is granted.
 fn reach(host: Host, port: U16) -> Result<Line, Str> {
     let config = config()?
-    check(config.granted, host)?
+    check(config.granted, .Secure(host))?
     if port == 0 {
         return Err("port 0 is no port")
     }
@@ -154,8 +169,8 @@ fn reach(host: Host, port: U16) -> Result<Line, Str> {
         let place = "{Host.Address(address).show()}:{port}"
         match await connected(address_of(address), port, by: now() + part) {
             Ok(tcp) => {
-                let line = await shake_hands(tcp, host, by: now() + CONNECT_TIME).map_err(fn(e) { "TLS with {host.show()} failed: {e}" })?
-                print("connected to {host.show()} ({place}) with {line.session.describe()}")
+                let (line, kind) = await shake_hands(tcp, host, by: now() + CONNECT_TIME).map_err(fn(e) { "TLS with {host.show()} failed: {e}" })?
+                print("connected to {host.show()} ({place}) with {kind}")
                 return Ok(line)
             }
             Err(e) => { why = "connecting to {place}: {e}" }
@@ -235,33 +250,39 @@ fn in_time(by: Int, why: Str) -> Result<Nil, Str> {
     if now() < by { Ok(nil) } else { Err(why) }
 }
 
-/// A TLS session over a TCP connection.
+/// A TCP connection, with a TLS session over it, or without.
 resource Line {
     tcp: Sockets.TcpConnection,
-    session: Session,
+    session: Option<Session>,
     /// Decrypted, and not read yet.
     var arrived: Bytes,
-    /// Whether `close` was not called yet, and sending never failed: a part of
-    /// a record may have gone out then, so nothing can follow it.
+    /// Whether the server has ended the stream, without TLS.
+    var has_ended: Bool,
+    /// Whether `close` was not called yet, and sending never failed: only a
+    /// part may have gone out then, so nothing can follow it.
     var can_send: Bool,
     /// Whether a call uses it.
     var is_busy: Bool,
 }
 
-/// Do the handshake with `host` over `tcp`.
-fn shake_hands(own tcp: Sockets.TcpConnection, host: Host, by: Int) -> Result<Line, Str> {
+fn Line.new(own tcp: Sockets.TcpConnection, session: Option<Session>) -> Line {
+    Line { tcp, session, arrived: bytes(0), has_ended: false, can_send: true, is_busy: false }
+}
+
+/// Do the handshake with `host` over `tcp`. Also what kind of session it is.
+fn shake_hands(own tcp: Sockets.TcpConnection, host: Host, by: Int) -> Result<(Line, Str), Str> {
     let time = WallClock.now()
     if time == 0 {
         return Err("the machine does not know the time, so it cannot check certificates")
     }
     let session = Session.start(host, int(time), random(RANDOM)?, crypto, trusted()?)?
-    let line = Line { tcp, session, arrived: bytes(0), can_send: true, is_busy: false }
+    let line = Line(tcp, session: Some(session))
     await line.flush(by)?
-    while !line.session.is_open() {
+    while !session.is_open() {
         await line.receive(by)?
         await line.flush(by)?
     }
-    Ok(line)
+    Ok((line, session.describe()))
 }
 
 /// Have the line for one call, until that sets `is_busy` back.
@@ -273,7 +294,12 @@ fn Line.begin(self) -> Result<Nil, Str> {
 
 /// Send what the session has to send, all of it.
 fn Line.flush(self, by: Int) -> Result<Nil, Str> {
-    let sent = await self.send_all(self.session.outgoing(), by)
+    if let Some(session) = self.session { await self.send(session.outgoing(), by) } else { Ok(nil) }
+}
+
+/// Send `data` as it is. Nothing can follow it if that fails.
+fn Line.send(self, data: Bytes, by: Int) -> Result<Nil, Str> {
+    let sent = await self.send_all(data, by)
     if sent != Ok(nil) { self.can_send = false }
     sent
 }
@@ -308,12 +334,19 @@ fn Line.receive(self, by: Int) -> Result<Nil, Str> {
 /// Take in `received`. The stream's end is an error if TLS did not end first:
 /// what came may have been cut short.
 fn Line.take_in(self, received: Option<Bytes>) -> Result<Nil, Str> {
+    let Some(session) = self.session else {
+        match received {
+            Some(data) => self.arrived.push_bytes(data),
+            None => { self.has_ended = true }
+        }
+        return Ok(nil)
+    }
     let data = received.ok_or("the server closed the connection without ending TLS (close_notify)")?
-    let taken = self.session.take_in(data)
+    let taken = session.take_in(data)
     if taken is Err(_) && self.can_send {
         // The session has something to say about it. Nobody waits for that.
         self.can_send = false
-        let _ = self.tcp.send(self.session.outgoing())
+        let _ = self.tcp.send(session.outgoing())
     }
     taken
 }
@@ -322,18 +355,23 @@ fn Line.write(self, data: Bytes, by: Int) -> Result<Nil, Str> {
     if !self.can_send {
         return Err("the connection is closed")
     }
-    self.session.write(data)?
+    let Some(session) = self.session else { return await self.send(data, by) }
+    session.write(data)?
     await self.flush(by)
 }
 
-/// What the server sent next, or None once it has ended TLS.
-fn Line.read(self) -> Result<Option<Bytes>, Str> {
-    let by = now() + IO_TIME
+/// What there is to read, without waiting: empty if there is nothing yet, None
+/// once the server has ended the stream.
+fn Line.next(self) -> Option<Bytes> {
+    if self.arrived.len() > 0 { return Some(take(self.arrived)) }
+    if let Some(session) = self.session { return session.read() }
+    if self.has_ended { None } else { Some(bytes(0)) }
+}
+
+/// What the server sent next, or None once it has ended the stream.
+fn Line.read(self, by: Int) -> Result<Option<Bytes>, Str> {
     while true {
-        if self.arrived.len() > 0 {
-            return Ok(Some(take(self.arrived)))
-        }
-        match self.session.read() {
+        match self.next() {
             None => return Ok(None),
             Some(data) if data.len() > 0 => return Ok(Some(data)),
             Some(_) => {}
@@ -345,19 +383,19 @@ fn Line.read(self) -> Result<Option<Bytes>, Str> {
     }
 }
 
-/// Whether the session is open and the server has sent nothing to read,
+/// Whether the stream is open and the server has sent nothing to read,
 /// without waiting. It takes in what else arrived (session tickets).
 fn Line.is_quiet(self) -> Bool {
     for _ in 0..QUIET_PIECES {
         if !self.can_send || self.arrived.len() > 0 { return false }
-        match self.session.read() {
+        match self.next() {
             None => return false,
             Some(data) => { self.arrived = bytes(data) }
         }
         if self.arrived.len() > 0 { return false }
         match self.tcp.take(u32(PIECE)) {
             // Part of a record is something too.
-            Ok(Some(data)) if data.len() == 0 => return !self.session.is_in_record(),
+            Ok(Some(data)) if data.len() == 0 => return !self.is_in_record(),
             Ok(received) => if self.take_in(received) is Err(_) { return false },
             Err(_) => return false,
         }
@@ -365,13 +403,20 @@ fn Line.is_quiet(self) -> Bool {
     false
 }
 
+/// Whether a part of a record came, and the rest is on the way.
+fn Line.is_in_record(self) -> Bool {
+    if let Some(session) = self.session { session.is_in_record() } else { false }
+}
+
 /// Tell the server that nothing more comes, once, without waiting: if there is
 /// no room for that, it sees only the stream's end.
 fn Line.close(self) -> Result<Nil, Str> {
     if self.can_send {
         self.can_send = false
-        self.session.close()
-        let _ = self.tcp.send(self.session.outgoing())?
+        if let Some(session) = self.session {
+            session.close()
+            let _ = self.tcp.send(session.outgoing())?
+        }
     }
     Ok(nil)
 }
@@ -384,6 +429,8 @@ fn Line.close(self) -> Result<Nil, Str> {
 // `pa` is a part of a record, `keys` wants new keys, `end` ends TLS, `forged` is
 // not from the server, and `gone` ends the stream. Any other is data.
 fake Sockets {
+    // The last number of the address of the server without TLS.
+    const PLAIN = 6
     var has_address = true
     // Whom it asked or connected to: the last number of the address, and the
     // port.
@@ -461,6 +508,10 @@ fake Sockets {
         if takes == 0 { return Err("the connection is reset") }
         let count = min(bytes.len(), min(room, takes))
         takes -= count
+        if self.address == PLAIN {
+            sent += bytes[0..count].utf8().unwrap_or("?")
+            return Ok(u32(count))
+        }
         self.server.incoming.push_bytes(bytes[0..count])
         while let Some((kind, data)) = self.server.next_record() {
             sent += self.understood(kind, data)
@@ -525,7 +576,8 @@ fake Sockets {
     fn TcpConnection.take(self) {
         if answers.len() == 0 { return Ok(Some(bytes(0))) }
         let next = answers.pop_first()
-        Ok(if next == "gone" { None } else { Some(self.said(next)) })
+        if next == "gone" { return Ok(None) }
+        Ok(Some(if self.address == PLAIN { bytes(next) } else { self.said(next) }))
     }
 
     fn TcpConnection.drop(self) { open -= 1 }
@@ -536,6 +588,12 @@ fake Sockets {
         trust = Some(toy_trust())
         answers = ["welcome"] + answers
         await Egress.connect(host, 443)
+    }
+
+    // Connect to 10.0.0.6 without TLS, which is granted on port 1234.
+    fn connect_plainly(port: U16 = 1234) -> Result<Egress.Connection, Str> {
+        run(["egress", "allow", "10.0.0.6", "plain", "10.0.0.6:1234"])?
+        await Egress.connect_plain("10.0.0.6", port)
     }
 
     // Whether a connection is quiet when the server says `next` after the
@@ -578,7 +636,7 @@ test "without a configuration nothing is reached" {
         Err(why) => assert_eq(why, "egress has no configuration, so it grants nothing"),
     }
     assert_eq(run(["egress", "trust", "Zm9v"]), Err("cannot trust a certificate that is badly encoded"))
-    assert_eq(run(["egress", "x"]), Err("x: say allow, trust or dns first"))
+    assert_eq(run(["egress", "x"]), Err("x: say allow, plain, trust or dns first"))
 }
 
 test "a name that is not granted is not even looked up" {
@@ -679,10 +737,10 @@ test "a connection carries data both ways, until the server ends it" {
     await connection.write(bytes("0123456789"))?
     assert_eq(sent, "<hello><done>0123456789")
     room = 100
-    assert_eq(await connection.read(), Ok(Some(bytes("hello"))))
+    assert_eq(await connection.read(30), Ok(Some(bytes("hello"))))
     assert(sent.ends_with("<keys>"), sent)
-    assert_eq(await connection.read(), Ok(None))
-    assert_eq(await connection.read(), Ok(None))
+    assert_eq(await connection.read(30), Ok(None))
+    assert_eq(await connection.read(30), Ok(None))
     connection.close()?
     connection.close()?
     assert(sent.ends_with("<keys><end>"), sent)
@@ -692,10 +750,10 @@ test "a connection carries data both ways, until the server ends it" {
 test "a stream that just stops is an error" {
     answers = ["hel", "gone"]
     let connection = await Sockets.connect_to("a.test")?
-    assert_eq(await connection.read(), Ok(Some(bytes("hel"))))
-    assert_eq(await connection.read(), Err("the server closed the connection without ending TLS (close_notify)"))
+    assert_eq(await connection.read(30), Ok(Some(bytes("hel"))))
+    assert_eq(await connection.read(30), Err("the server closed the connection without ending TLS (close_notify)"))
     let start = time
-    assert_eq(await connection.read(), Err("the server did not answer in time"))
+    assert_eq(await connection.read(30), Err("the server did not answer in time"))
     assert_eq(time - start, IO_TIME)
 }
 
@@ -703,7 +761,7 @@ test "a server that sends too little holds nobody for ever" {
     let connection = await Sockets.connect_to("a.test")?
     answers = ["slow"].repeat(100)
     let start = time
-    assert_eq(await connection.read(), Err("the server did not answer in time"))
+    assert_eq(await connection.read(30), Err("the server did not answer in time"))
     assert_eq(time - start, IO_TIME)
     run(["egress", "allow", "a.test"])?
     answers = ["begin"] + ["bit"].repeat(100)
@@ -716,7 +774,7 @@ test "what the server said before a write failed can be read" {
     takes = 2
     assert_eq(await connection.write(bytes("too much")), Err("the connection is reset"))
     assert_eq(await connection.write(bytes("more")), Err("the connection is closed"))
-    assert_eq(await connection.read(), Ok(Some(bytes("no more"))))
+    assert_eq(await connection.read(30), Ok(Some(bytes("no more"))))
 }
 
 test "a server that takes nothing holds a write only so long" {
@@ -736,7 +794,7 @@ test "one with something to read is not quiet, nor one that is closed" {
     let connection = await Sockets.connect_to("a.test")?
     answers = ["hello"]
     assert(!connection.is_quiet(), "there is something to read")
-    assert_eq(await connection.read(), Ok(Some(bytes("hello"))))
+    assert_eq(await connection.read(30), Ok(Some(bytes("hello"))))
     assert(connection.is_quiet(), "nothing is left")
     connection.close()?
     assert(!connection.is_quiet(), "it is closed")
@@ -765,8 +823,56 @@ test "a write is refused once the host is not granted any more" {
 test "one call at a time uses a connection" {
     let connection = await Sockets.connect_to("a.test")?
     connection.line.begin()?
-    assert_eq(await connection.read(), Err(BUSY))
+    assert_eq(await connection.read(30), Err(BUSY))
     assert_eq(await connection.write(bytes("hello")), Err(BUSY))
     assert_eq(connection.close(), Err(BUSY))
     assert(!connection.is_quiet(), "a call uses it")
+}
+
+test "a connection without TLS carries the bytes as they are" {
+    let connection = await Sockets.connect_plainly()?
+    assert_eq((called, sent, open), (["6:1234"], "", 1))
+    answers = ["", "hel", "lo", "gone"]
+    await connection.write(bytes("GET"))?
+    assert_eq(sent, "GET")
+    assert_eq(await connection.read(30), Ok(Some(bytes("hel"))))
+    assert(!connection.is_quiet(), "there is more to read")
+    assert_eq(await connection.read(30), Ok(Some(bytes("lo"))))
+    assert_eq(await connection.read(30), Ok(None))
+    assert_eq(await connection.read(30), Ok(None))
+    assert(!connection.is_quiet(), "the server ended it")
+    connection.close()?
+    assert_eq(await connection.write(bytes("more")), Err("the connection is closed"))
+    drop(connection)
+    assert_eq((sent, open), ("GET", 0))
+}
+
+test "a connection without TLS can be kept" {
+    let connection = await Sockets.connect_plainly()?
+    assert(connection.is_quiet(), "nothing came")
+}
+
+test "only what was granted without TLS is reached without it" {
+    let refusal = fn(result: Result<Egress.Connection, Str>) {
+        match result {
+            Ok(_) => "it connects",
+            Err(why) => why,
+        }
+    }
+    assert_eq(refusal(await Sockets.connect_plainly(port: 443)), "10.0.0.6:443 without TLS is not granted")
+    assert_eq(refusal(await Egress.connect_plain("a.test", 1234)), "a.test is not an IPv4 address, and only those can be reached without TLS")
+    run(["egress", "plain", "10.0.0.6:1234"])?
+    assert_eq(refusal(await Egress.connect("10.0.0.6", 1234)), "10.0.0.6 is not granted")
+    assert_eq(called, [])
+    silent = [6]
+    assert_eq(refusal(await Sockets.connect_plainly()), "connecting to 10.0.0.6:1234: it timed out")
+}
+
+test "a client waits as long as it wants, up to a limit" {
+    let connection = await Sockets.connect_plainly()?
+    for (patience, seconds) in [(5, 5), (100, 100), (1000, MAX_PATIENCE)] {
+        let start = time
+        assert_eq(await connection.read(patience: u32(patience)), Err("the server did not answer in time"))
+        assert_eq(time - start, seconds * SECOND)
+    }
 }

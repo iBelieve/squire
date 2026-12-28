@@ -1,0 +1,77 @@
+// Server-sent events (the HTML standard, section 9.2): a body that is a
+// stream of messages, which some servers answer with bit by bit.
+
+/// The most bytes that an event can have, so that one that never ends does not
+/// take all the memory.
+const MAX_EVENT = 8 * 1024 * 1024
+
+const LF = u8(0x0a)
+const CR = u8(0x0d)
+
+/// Reads events from the parts of a body, however they are cut. It gives what
+/// an event's `data` lines say, and passes by its name and all else.
+pub class EventReader {
+    /// The line that comes in, without its end.
+    var line: Bytes,
+    /// The `data` lines of the event so far.
+    var data: List<Str>,
+    /// How many bytes those have.
+    var size: Int,
+    /// Whether the last byte was a CR, so that an LF after it ends no line.
+    var after_cr: Bool,
+}
+
+pub fn EventReader.new() -> EventReader {
+    EventReader { line: bytes(0), data: [], size: 0, after_cr: false }
+}
+
+/// Take in the next `part` of the body: the data of each event that it ends.
+pub fn EventReader.add(self, part: Bytes) -> Result<List<Str>, Str> {
+    var events: List<Str> = []
+    for byte in part {
+        let after_cr = replace(self.after_cr, byte == CR)
+        if byte == LF && after_cr { continue }
+        if byte != LF && byte != CR {
+            if self.size + self.line.len() >= MAX_EVENT { return Err("an event is longer than {MAX_EVENT} bytes") }
+            self.line.push(byte)
+            continue
+        }
+        if let Some(event) = self.end_line()? { events.push(event) }
+    }
+    Ok(events)
+}
+
+/// The line is all there: the event's data, if the line ends one that has any.
+fn EventReader.end_line(self) -> Result<Option<Str>, Str> {
+    let line = take(self.line).utf8().ok_or("an event is not UTF-8")?
+    if line == "" {
+        self.size = 0
+        let data = take(self.data)
+        return Ok(if data.len() == 0 { None } else { Some(data.join("\n")) })
+    }
+    let (field, value) = line.split_once(":").unwrap_or((line, ""))
+    if field == "data" {
+        // Each counts, so that empty ones cannot go on for ever either.
+        self.size += value.byte_len() + 1
+        self.data.push(value.strip_prefix(" ").unwrap_or(value))
+    }
+    Ok(None)
+}
+
+test "events come out whole, however the body is cut" {
+    let body = bytes(": hi\nevent: a\ndata: one\r\ndata:two\r\n\r\ndata\rdata:  é\r\rid: 1\n\ndata: cut")
+    for step in [1, 2, 7, body.len()] {
+        let reader = EventReader()
+        var events: List<Str> = []
+        for part in body.chunks(step) { events.push_all(reader.add(part)?) }
+        assert_eq(events, ["one\ntwo", "\n é"])
+    }
+}
+
+test "an event that never ends is an error" {
+    let reader = EventReader()
+    reader.size = MAX_EVENT - 3
+    assert_eq(reader.add(bytes("abc")), Ok([]))
+    assert_eq(reader.add(bytes("d")), Err("an event is longer than {MAX_EVENT} bytes"))
+    assert_eq(EventReader().add(bytes([0xff, 0x0a])), Err("an event is not UTF-8"))
+}

@@ -1,0 +1,159 @@
+// Tests of main.sq.
+
+// A server with two models, which answers with `events`, a part of the body
+// each.
+fake Http {
+    var status = u16(200)
+    var events: List<Str> = []
+    // What it says instead of a list of models, and of an answer.
+    var listing = r#"{"data": [{"id": "text-embedding-x"}, {"id": "qwen"}, {"id": "other", "object": "model"}]}"#
+    var asked: List<(Str, Str)> = []
+    var patiences: List<U32> = []
+    var is_there = true
+
+    fn get(url, headers) {
+        await yield_now()
+        if !is_there { return Err("it is off") }
+        assert_eq((url, headers), ("http://10.0.2.2:1234/v1/models", []))
+        Ok(Response { status, reason: "", headers: [], body: bytes(listing), truncated: false })
+    }
+
+    fn stream(request, patience) {
+        await yield_now()
+        if !is_there { return Err("it is off") }
+        asked.push((request.url, request.body.utf8().unwrap_or("?")))
+        patiences.push(patience)
+        Ok(Incoming { head: Head { status, reason: "", headers: [] }, body: Http.parts(list(events)) })
+    }
+
+    fn parts(own texts: List<Str>) -> Stream<Bytes, Str> {
+        for text in texts { yield bytes(text) }
+    }
+}
+
+fn set_up(model: Str = "") -> Result<Nil, Str> {
+    configure("server: \"http://10.0.2.2:1234/v1\"\n{model}")
+}
+
+fn question(items: List<Models.Item> = [.Asked("hi")], tools: List<Models.Tool> = []) -> Models.Question {
+    Models.Question { model: None, instructions: "be brief", items, tools }
+}
+
+// All of an answer, or its error as the last part's text.
+fn answer_to(question: Models.Question) -> List<Models.Part> {
+    var parts: List<Models.Part> = []
+    match await Models.ask(question) {
+        Err(why) => parts.push(.Text(why)),
+        Ok(answer) => {
+            while true {
+                match await answer.next() {
+                    Ok(Some(part)) => parts.push(part),
+                    Ok(None) => break,
+                    Err(why) => {
+                        parts.push(.Text(why))
+                        break
+                    }
+                }
+            }
+        }
+    }
+    parts
+}
+
+fn event(json: Str) -> Str { "event: x\ndata: {json}\n\n" }
+
+test "an answer comes bit by bit, and then whole" {
+    set_up()?
+    let more = event(r#"{"type": "response.output_text.delta", "delta": "llo", "item_id": "m"}"#)
+    events = [
+        event(r#"{"type": "response.created", "response": {"id": "r"}}"#) + event(r#"{"type": "response.reasoning_text.delta", "delta": "hm"}"#),
+        event(r#"{"type": "response.output_item.done", "item": {"type": "reasoning", "content": null}}"#),
+        event(r#"{"type": "response.output_text.delta", "delta": "he"}"#) + more.byte_slice(start: 0, end: 30),
+        more.byte_slice(start: 30, end: more.byte_len()),
+        event(r#"{"type": "response.output_item.done", "item": {"type": "message", "content": [{"type": "output_text", "text": "hello"}]}}"#),
+        event(r#"{"type": "response.completed", "response": {}}"#),
+        "data: [DONE]\n\n",
+    ]
+    assert_eq(await answer_to(question()), [.Thought("hm"), .Text("he"), .Text("llo"), .Done(.Answered("hello"))])
+    assert_eq(asked, [("http://10.0.2.2:1234/v1/responses", r#"{"model":"qwen","instructions":"be brief","input":[{"role":"user","content":"hi"}],"tools":[],"stream":true}"#)])
+    assert_eq(patiences, [u32(600)])
+}
+
+test "tools go to the model, and its uses of them come back" {
+    set_up(model: "model: \"big\"")?
+    events = [
+        event(r#"{"type": "response.output_item.done", "item": {"type": "function_call", "call_id": "c2", "name": "read", "arguments": "{\"path\":\"b\"}"}}"#),
+        event(r#"{"type": "response.completed"}"#),
+    ]
+    let tool = Models.Tool { name: "read", description: "Reads.", arguments: r#"{"type":"object"}"# }
+    let call = Models.Call { id: "c1", tool: "read", arguments: "{{}}" }
+    let items: List<Models.Item> = [.Answered("wait"), .Called(call), .Returned(Models.Returned { id: "c1", text: "no" })]
+    let parts = await answer_to(question(items, tools: [tool]))
+    assert_eq(parts, [.Done(.Called(Models.Call { id: "c2", tool: "read", arguments: r#"{"path":"b"}"# }))])
+    let sent = r#""input":[{"role":"assistant","content":"wait"},{"type":"function_call","call_id":"c1","name":"read","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"no"}],"tools":[{"type":"function","name":"read","description":"Reads.","parameters":{"type":"object"},"strict":true}]"#
+    assert(asked[0].1.contains(sent), asked[0].1)
+    assert(asked[0].1.starts_with(r#"{"model":"big""#), asked[0].1)
+    let bad = Models.Tool { arguments: "x", ..tool }
+    assert(await Models.ask(question(tools: [bad])) is Err(_), "its arguments are no JSON")
+}
+
+test "an answer that fails says why" {
+    set_up()?
+    for (said, why) in [
+        (r#"{"type": "response.failed", "response": {"error": {"code": "x", "message": "too long"}}}"#, "too long"),
+        (r#"{"type": "response.failed", "response": {"error": null}}"#, "the model failed, and the server does not say why"),
+        (r#"{"type": "response.incomplete", "response": {"incomplete_details": {"reason": "max_output_tokens"}}}"#, "the model stopped before it was done: max_output_tokens"),
+        (r#"{"type": "error", "message": "no memory"}"#, "no memory"),
+        (r#"{"type": "error", "error": {"message": "no memory"}}"#, "no memory"),
+        (r#"{"type": "response.output_item.done", "item": {"type": "function_call", "name": "x"}}"#, "the model used a tool without an ID"),
+        (r#"{"type": "response.other"}"#, "the answer broke off"),
+    ] {
+        events = [event(said)]
+        assert_eq(await answer_to(question()), [.Text(why)])
+    }
+    events = [event("nonsense")]
+    assert_eq((await answer_to(question())).len(), 1)
+}
+
+test "a server that refuses says why" {
+    set_up(model: "model: \"m\"")?
+    status = u16(404)
+    for (said, why) in [
+        (r#"{"error": {"message": "no such model"}}"#, "no such model"),
+        (r#"{"error": "no such model"}"#, "no such model"),
+        ("Not here", "Not here"),
+    ] {
+        events = [said]
+        assert_eq(await answer_to(question()), [.Text("the model server says: 404 {why}")])
+    }
+    listing = "gone"
+    assert_eq(await Models.models(), Err("the model server says: 404 gone"))
+}
+
+test "the configured model comes first" {
+    set_up()?
+    assert_eq(await Models.models(), Ok(["qwen", "other"]))
+    set_up(model: "model: \"other\"")?
+    assert_eq(await Models.models(), Ok(["other", "qwen"]))
+}
+
+test "without a server or a model there is no answer" {
+    assert_eq(await answer_to(question()), [.Text("no model server is set up (system/models.sqd)")])
+    set_up()?
+    listing = r#"{"data": []}"#
+    assert_eq(await answer_to(question()), [.Text("the server at http://10.0.2.2:1234/v1 has no models")])
+    is_there = false
+    assert_eq(await answer_to(question()), [.Text("cannot reach the model server at http://10.0.2.2:1234/v1: it is off")])
+}
+
+test "it runs on with its configuration" {
+    assert_eq(await run(["models"]), Err("it needs its configuration"))
+    let server = await first_of([
+        fn() { await run(["models", "server: \"http://10.0.2.2:1234/v1\""]).map(fn(_) { "it ended" }) },
+        fn() {
+            await until configured is Some(_)
+            config().map(fn(config) { config.server })
+        },
+    ])
+    assert_eq(server, Ok("http://10.0.2.2:1234/v1"))
+}

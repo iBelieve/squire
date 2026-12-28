@@ -199,7 +199,8 @@ test "Ctrl-C stops a command, on a terminal or without a client" {
     let task = begin(client)
     let _ = await seen(client, last: "more")?
     type_in(client, "\u{3}")?
-    assert(await seen(client, last: "status")?.ends_with("^C\r\nmore\r\nstatus 1"), "it was stopped")
+    let shown = await seen(client, last: "status")?
+    assert(shown.contains("^C\r\n") && shown.ends_with("more\r\nstatus 1"), shown)
     await task.result()
 
     let other = asked(name: "exec", more: text("forever"), on_terminal: false)?

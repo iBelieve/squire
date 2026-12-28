@@ -1,0 +1,214 @@
+// What the agent can do: the tools that the model is told of, and their use.
+// All of them work in one folder, and reach nothing outside of it.
+use squire:models/Models
+use squire:storage/Files
+use @/journal/Journal
+use @/work/{contents, entries, move_to, plain, remove, save}
+use json/{Json, from_json}
+
+/// The most of a file that one use of `read` gives, in bytes, so that a long
+/// one does not fill the model's memory at once.
+pub const MAX_READ = 32 * 1024
+
+/// How many files and folders `list` names.
+pub const MAX_LISTED = 500
+
+/// How many lines `search` finds, in how many files, and how much it shows of
+/// each, in characters.
+pub const MAX_FOUND = 100
+const MAX_SEARCHED = 2000
+pub const MAX_SHOWN = 200
+
+/// What came of the use of a tool.
+pub record Outcome {
+    /// A line for the person.
+    did: Str
+    /// For the model.
+    text: Str
+}
+
+record PathOnly { path: Str }
+
+record ReadFrom { path: Str, line: Int }
+
+record SearchFor { path: Str, text: Str }
+
+record Write { path: Str, text: Str }
+
+record Edit { path: Str, old: Str, new: Str }
+
+record MoveTo { from: Str, to: Str }
+
+/// The tools, for the model.
+pub fn tools() -> List<Models.Tool> {
+    let path = ("path", "string", "The path of the file, from the folder you work in")
+    [
+        tool(name: "list", description: "List the files and folders in a folder.", [("path", "string", "The path of the folder, or \"\" for the one you work in")]),
+        tool(name: "read", description: "Read a text file, or the next part of a long one.", [path, ("line", "integer", "The number of the line to start at: 1 for the first")]),
+        tool(name: "search", description: "Find the lines that have a text, in upper or lower case, in all files under a folder.", [("path", "string", "The path of the folder, or \"\" for the one you work in"), ("text", "string", "The text, as it is: not a pattern")]),
+        tool(name: "write", description: "Save a text file: a new one, or all of one that is there. The folders it is in are made if needed.", [path, ("text", "string", "All of the file's text")]),
+        tool(name: "edit", description: "Replace a part of a text file. Better than write for a small change.", [path, ("old", "string", "The part to replace, exactly as it is in the file, with enough around it that it is there only once"), ("new", "string", "What to put there")]),
+        tool(name: "move", description: "Move or rename a file or folder. Nothing can be at the new path yet.", [("from", "string", "Its path now"), ("to", "string", "Its new path, with the name")]),
+        tool(name: "remove", description: "Remove a file or an empty folder.", [("path", "string", "Its path")]),
+    ]
+}
+
+// A tool whose arguments are `fields`, each with its name, its type and what it
+// is for.
+fn tool(name: Str, description: Str, fields: List<(Str, Str, Str)>) -> Models.Tool {
+    let properties = fields.iter().map(fn(field) {
+        let (property, type_name, about) = field
+        (property, Json.object([("type", .Str(type_name)), ("description", .Str(about))]))
+    }).to_list()
+    let arguments = Json.object([
+        ("type", .Str("object")),
+        ("properties", Json.object(properties)),
+        ("required", .List(fields.iter().map(fn(field) { Json.Str(field.0) }).to_list())),
+        ("additionalProperties", .Bool(false)),
+    ])
+    Models.Tool { name, description, arguments: arguments.to_str() }
+}
+
+/// Do what the model wants.
+pub fn use_tool(work: Files.Folder, journal: Journal, call: Models.Call) -> Outcome {
+    match await used(work, journal, tool: call.tool, arguments: call.arguments) {
+        Ok(result) => result,
+        Err(why) => Outcome { did: "could not {call.tool}: {why}", text: "error: {why}" },
+    }
+}
+
+fn used(work: Files.Folder, journal: Journal, tool: Str, arguments: Str) -> Result<Outcome, Str> {
+    match tool {
+        "list" => {
+            let args: PathOnly = from_json(arguments)?
+            list_folder(work, plain(args.path))
+        }
+        "read" => {
+            let args: ReadFrom = from_json(arguments)?
+            read_file(work, plain(args.path), args.line)
+        }
+        "search" => {
+            let args: SearchFor = from_json(arguments)?
+            await search(work, path: plain(args.path), text: args.text)
+        }
+        "write" => {
+            let args: Write = from_json(arguments)?
+            let path = plain(args.path)
+            let version = save(work, journal, path, bytes(args.text))?
+            Ok(Outcome { did: "wrote {path}", text: "saved {path}, version {version}" })
+        }
+        "edit" => edit_file(work, journal, from_json(arguments)?),
+        "move" => {
+            let args: MoveTo = from_json(arguments)?
+            let (from, to) = (plain(args.from), plain(args.to))
+            move_to(work, journal, from, to)?
+            Ok(done("moved {from} to {to}"))
+        }
+        "remove" => {
+            let args: PathOnly = from_json(arguments)?
+            let path = plain(args.path)
+            remove(work, journal, path)?
+            Ok(done("removed {path}"))
+        }
+        _ => Err("there is no tool {tool}"),
+    }
+}
+
+fn done(did: Str) -> Outcome { Outcome { did, text: did } }
+
+// `path` for a person: the folder itself has no name here.
+fn shown(path: Str) -> Str { if path == "" { "the folder" } else { path } }
+
+fn list_folder(work: Files.Folder, path: Str) -> Result<Outcome, Str> {
+    let found = entries(work, path)?
+    let lines = found.iter().take(MAX_LISTED).map(fn(entry) {
+        match entry.file {
+            Some(info) => "{entry.name} ({info.size} bytes)",
+            None => "{entry.name}/",
+        }
+    }).to_list()
+    let more = if found.len() > MAX_LISTED { ["({found.len() - MAX_LISTED} more)"] } else { [] }
+    let text = if found.len() == 0 { "(it is empty)" } else { (lines + more).join("\n") }
+    Ok(Outcome { did: "looked in {shown(path)}", text })
+}
+
+// The text of the file `path`.
+fn text_of(work: Files.Folder, path: Str) -> Result<Str, Str> {
+    contents(work, path)?.ok_or("there is no file {path}")?.utf8().ok_or("{path} is not a text file")
+}
+
+fn read_file(work: Files.Folder, path: Str, line: Int) -> Result<Outcome, Str> {
+    let lines = text_of(work, path)?.lines()
+    let did = "read {path}"
+    if lines.len() == 0 { return Ok(Outcome { did, text: "(it is empty)" }) }
+    if line < 1 || line > lines.len() { return Err("{path} has lines 1 to {lines.len()}, so no line {line}") }
+    let out = StrBuilder()
+    var next = line
+    while next <= lines.len() && (next == line || out.byte_len() + lines[next - 1].byte_len() <= MAX_READ) {
+        out.push(lines[next - 1])
+        out.push("\n")
+        next += 1
+    }
+    if next <= lines.len() { out.push("(there are {lines.len()} lines: go on at line {next})\n") }
+    Ok(Outcome { did, text: out.to_str() })
+}
+
+// Every line that has `text` in the files under `path`. Other calls get a turn
+// after each file, so that the person can stop it.
+fn search(work: Files.Folder, path: Str, text: Str) -> Result<Outcome, Str> {
+    if text == "" { return Err("it needs a text to search for") }
+    let wanted = text.to_ascii_lowercase()
+    let hits = Hits { lines: [], files: 0 }
+    var folders = [path]
+    while folders.len() > 0 && !hits.is_full() {
+        let folder = folders.pop()
+        for entry in entries(work, folder)? {
+            let place = if folder == "" { entry.name } else { "{folder}/{entry.name}" }
+            if entry.file is None {
+                folders.push(place)
+            } else if !hits.is_full() {
+                hits.look_in(work, path: place, wanted)
+                await yield_now()
+            }
+        }
+    }
+    let end = if hits.is_full() { ["(there may be more: this is where the search stopped)"] } else { [] }
+    let found = if hits.lines.len() == 0 { ["(nothing found)"] } else { hits.lines.iter().take(MAX_FOUND).to_list() }
+    Ok(Outcome { did: "searched {shown(path)} for \"{text}\"", text: (found + end).join("\n") })
+}
+
+/// What a search found.
+class Hits {
+    var lines: List<Str>,
+    /// How many files it looked in.
+    var files: Int,
+}
+
+fn Hits.is_full(self) -> Bool { self.lines.len() >= MAX_FOUND || self.files >= MAX_SEARCHED }
+
+// Look for `wanted`, in lower case, in the file `path`, if it is a text.
+fn Hits.look_in(self, work: Files.Folder, path: Str, wanted: Str) {
+    self.files += 1
+    let Ok(text) = text_of(work, path) else { return nil }
+    for (i, line) in text.lines().iter().enumerate() {
+        if line.to_ascii_lowercase().contains(wanted) { self.lines.push("{path}:{i + 1}: {start_of(line)}") }
+    }
+}
+
+fn start_of(line: Str) -> Str {
+    if line.byte_len() <= MAX_SHOWN { return line }
+    line.chars().take(MAX_SHOWN).map(fn(c) { str(c) }).to_list().join("") + "..."
+}
+
+fn edit_file(work: Files.Folder, journal: Journal, args: Edit) -> Result<Outcome, Str> {
+    let path = plain(args.path)
+    let text = text_of(work, path)?
+    if args.old == "" { return Err("`old` is empty: it has to be a part of the file") }
+    let (before, after) = text.split_once(args.old).ok_or("`old` is not in {path}: read it again, and copy the part exactly")?
+    // Also where two of them overlap.
+    if text.byte_find_from(args.old, from: before.byte_len() + 1) is Some(_) {
+        return Err("`old` is in {path} more than once: give more of what is around it")
+    }
+    let version = save(work, journal, path, bytes(before + args.new + after))?
+    Ok(Outcome { did: "edited {path}", text: "saved {path}, version {version}" })
+}

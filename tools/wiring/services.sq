@@ -3,7 +3,7 @@
 use @/component/Component
 use @/data_file/DataFile
 use @/init/{Init, Start}
-use @/names/{is_host, is_named, squire_name}
+use @/names/{is_address_and_port, is_host, is_named, squire_name}
 use @/service/Service as Manifest
 
 pub record Service {
@@ -93,8 +93,15 @@ pub fn read_starts(file: DataFile) -> Result<List<Located<Start>>, Str> {
                 wrong.push(Located { line, value: why })
             }
         }
+        for Located { line, value: address } in start.allow_plain {
+            if !is_address_and_port(address) {
+                let why = "{start.name} is allowed \"{address}\" without TLS, which is not an address and a port, like \"10.0.2.2:1234\""
+                wrong.push(Located { line, value: why })
+            }
+        }
         wrong.push_all(repeats(start.give, "given to {start.name}"))
         wrong.push_all(repeats(start.allow, "allowed for {start.name}"))
+        wrong.push_all(repeats(start.allow_plain, "allowed without TLS for {start.name}"))
     }
     file.refuse(wrong.sort_by(fn(one) { one.line }))?
     Ok(starts)

@@ -1,0 +1,47 @@
+// Generated from system/agents.sq by squire-mkimage (squire-mkimage wit). Do not edit:
+// change system/agents.sq and run it again.
+package squire:agents@0.1.0;
+
+/// Conversations with an agent: a language model that works for a person, and
+/// can act on what it was given.
+///
+/// The service (components/agent) holds nothing of its own to act on. Each
+/// conversation is given a folder when it starts, and the agent reaches what
+/// is in there and nothing else.
+interface agents {
+  use squire:storage/files@0.1.0.{folder};
+
+  resource conversation {
+    /// Say `text` to the agent. `next` has what it does then. An error if it
+    /// is still at work.
+    say: func(text: string) -> result<_, string>;
+    /// The next thing it says or does, after waiting for it. None once it is
+    /// done, or was stopped. An error if it could not go on: what it did until
+    /// then stands. One call at a time.
+    next: async func() -> result<option<event>, string>;
+    /// Stop what it is doing. `next` then gives None.
+    stop: func();
+    /// Put back what it changed after the last `say` that made it change
+    /// something, and tell what was done, a line each. Again undoes what it
+    /// changed before that. What changed since the agent did is left alone.
+    undo: func() -> result<list<string>, string>;
+  }
+
+  /// What the agent says and does.
+  variant event {
+    /// More of what it thinks, before it says or does something.
+    thought(string),
+    /// More of what it says.
+    said(string),
+    /// It did this, or tried to: a line, such as `read notes.txt`.
+    did(string),
+  }
+
+  /// Go on with the conversation whose record is in the folder `journal`, or
+  /// start one if that is empty. The agent works in the folder `work`, which
+  /// has to be the same each time, and `journal` cannot be in there.
+  ///
+  /// The record holds all that was said and done, in `log.jsonl`, and the
+  /// files as they were before the agent changed them, in `before`.
+  open: func(work: folder, journal: folder) -> result<conversation, string>;
+}

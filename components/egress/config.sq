@@ -6,7 +6,7 @@ use dns/{host_and_port, ipv4}
 const DNS_PORT = 53
 
 pub record Config {
-    /// The hosts that the client may reach.
+    /// What the client may reach.
     granted: List<Pattern>
     /// Root certificates to trust besides Mozilla's, in DER.
     roots: List<Bytes>
@@ -14,26 +14,28 @@ pub record Config {
     dns: Option<(Bytes, U16)>
 }
 
-/// The configuration in `words`: `allow HOST...`, `trust CERTIFICATE...` (DER
-/// in base64) and `dns ADDRESS[:PORT]`, in any order.
+/// The configuration in `words`: `allow HOST...`, `plain ADDRESS:PORT...` (to
+/// reach without TLS), `trust CERTIFICATE...` (DER in base64) and
+/// `dns ADDRESS[:PORT]`, in any order.
 pub fn Config.parse(words: List<Str>) -> Result<Config, Str> {
     var granted: List<Pattern> = []
     var roots: List<Bytes> = []
     var dns: Option<(Bytes, U16)> = None
     var keyword = ""
     for word in words {
-        if ["allow", "trust", "dns"].contains(word) {
+        if ["allow", "plain", "trust", "dns"].contains(word) {
             keyword = word
             continue
         }
         match keyword {
             "allow" => granted.push(Pattern.parse(word)?),
+            "plain" => granted.push(Pattern.parse_plain(word)?),
             "trust" => roots.push(from_base64(word).ok_or("trust takes certificates in base64")?),
             "dns" => {
                 let (host, port) = host_and_port(word, DNS_PORT)?
                 dns = Some((ipv4(host).ok_or("{word}: a DNS server has to be an address")?, port))
             }
-            _ => return Err("{word}: say allow, trust or dns first"),
+            _ => return Err("{word}: say allow, plain, trust or dns first"),
         }
     }
     Ok(Config { granted, roots, dns })
@@ -53,14 +55,16 @@ test "words say what is granted and trusted, and whom to ask for names" {
     assert_eq(config.granted, [Pattern.parse("squire.test")?, Pattern.parse("*.example.com")?])
     assert_eq(config.roots, [bytes("foo")])
     assert_eq(config.show(), "2 grants, 1 extra roots, DNS from 10.0.2.2:5353")
+    assert_eq(Config.parse(["plain", "10.0.2.2:1234"])?.granted, [Pattern.parse_plain("10.0.2.2:1234")?])
     assert_eq(Config.parse([])?.show(), "0 grants, 0 extra roots, DNS from DHCP")
     assert_eq(Config.parse(["dns", "10.0.2.2"])?.show(), "0 grants, 0 extra roots, DNS from 10.0.2.2:53")
 }
 
 test "words that say nothing are errors" {
     for (words, why) in [
-        (["squire.test"], "squire.test: say allow, trust or dns first"),
+        (["squire.test"], "squire.test: say allow, plain, trust or dns first"),
         (["allow", "a b"], "\"a b\" is not a host name"),
+        (["plain", "a.test:80"], "a.test:80: only an address can be reached without TLS"),
         (["dns", "nowhere"], "nowhere: a DNS server has to be an address"),
         (["dns", "10.0.2.2:x"], "10.0.2.2:x: a bad port"),
         (["trust", "!!"], "trust takes certificates in base64"),

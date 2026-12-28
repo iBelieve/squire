@@ -30,9 +30,10 @@
 //! Once nobody holds the callee, the session ends, whatever it is serving,
 //! and the instance with it.
 
+use crate::passed::{self, Passed};
 use crate::shared::Loan;
 use crate::stream::{self, Passing, Side, Streams};
-use crate::{Cleanup, Cleanups, Given, Live, Returned, Running, for_each_resource, size};
+use crate::{Cleanup, Cleanups, Given, Live, Returned, Running, size};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
@@ -151,12 +152,14 @@ enum Request<U: Send + 'static> {
 }
 
 /// What a call passes.
-pub(crate) struct Arguments {
+pub(crate) struct Arguments<U: Send + 'static> {
     pub(crate) values: Vec<Val>,
-    /// The resources in `values`.
+    /// The callee's resources in `values`.
     pub(crate) given: Vec<Given>,
     /// The streams and shared buffers in `values`.
     pub(crate) passing: Vec<Passing>,
+    /// The resources in `values` that the callee has from others.
+    pub(crate) passed: Vec<Passed<U>>,
 }
 
 /// One who waits to call the callee directly, until dropped.
@@ -171,7 +174,7 @@ impl<U: Send + 'static> Drop for WaitsForLock<'_, U> {
 struct Call<U: Send + 'static> {
     /// Its number (see [`crate::Export::Func`]).
     func: usize,
-    arguments: Arguments,
+    arguments: Arguments<U>,
     results: usize,
     /// For an async function.
     counted: Option<Counted>,
@@ -190,7 +193,7 @@ struct Dropping {
 /// What a call returned, until its caller has it: if it is gone, the
 /// resources drop.
 struct Unclaimed<U: Send + 'static> {
-    returned: Option<Returned>,
+    returned: Option<Returned<U>>,
     queue: Arc<Queue<U>>,
     scheduler: Handle,
     _counted: Option<Counted>,
@@ -203,7 +206,7 @@ impl<U: Send + 'static> Drop for Unclaimed<U> {
         };
         let mut resources = Vec::new();
         // (It fails for no resource.)
-        let _ = for_each_resource(&mut returned.values, &mut |resource| {
+        let _ = passed::for_each_own(&mut returned.values, &returned.passed, &mut |resource| {
             resources.push(*resource);
             Ok(())
         });
@@ -256,10 +259,10 @@ impl<U: Send + 'static> Queue<U> {
         self: &Arc<Self>,
         scheduler: &Handle,
         func: usize,
-        arguments: Arguments,
+        arguments: Arguments<U>,
         results: usize,
         counted: Option<Counted>,
-    ) -> impl Future<Output = Result<Returned, String>> + Send + use<U> {
+    ) -> impl Future<Output = Result<Returned<U>, String>> + Send + use<U> {
         let (reply, answer) = oneshot::channel();
         let call = Call {
             func,
@@ -425,6 +428,7 @@ async fn run<U: Send + 'static>(
     let Live {
         running,
         funcs,
+        links,
         supervisor,
         background,
         ..
@@ -445,7 +449,7 @@ async fn run<U: Send + 'static>(
         buffers,
         run,
     } = running;
-    let instance = *instance;
+    let (instance, links) = (*instance, *links);
     store
         .run_concurrent(async |accessor| {
             let mut work = FuturesUnordered::<Work<'_>>::new();
@@ -504,8 +508,11 @@ async fn run<U: Send + 'static>(
                         Some("the resource is still lent to a call that was cancelled".into())
                     } else {
                         let passing = take(&mut call.arguments.passing);
+                        let passed = take(&mut call.arguments.passed);
                         let values = &mut call.arguments.values;
                         let passed = accessor.with(|mut access| {
+                            let store = access.as_context_mut();
+                            passed::give_callee(store, links, types, values, passed)?;
                             let store = access.as_context_mut();
                             stream::give(store, values, passing, streams, buffers, Side::Callee)
                         });
@@ -567,9 +574,12 @@ async fn run<U: Send + 'static>(
                 let Some(reply) = open.remove(&number) else {
                     continue;
                 };
-                let passing = accessor.with(|mut access| {
+                let passing: Result<_> = accessor.with(|mut access| {
                     let store = access.as_context_mut();
-                    stream::take_out(store, &mut values, streams, buffers, Side::Callee)
+                    let passed = passed::take_out(store, links, types, &mut values)?;
+                    let store = access.as_context_mut();
+                    let passing = stream::take_out(store, &mut values, streams, buffers, Side::Callee)?;
+                    Ok((passing, passed))
                 });
                 lent.remove(&number);
                 loans.remove(&number);
@@ -583,9 +593,12 @@ async fn run<U: Send + 'static>(
                     }
                 }
                 let mut counted = counts.remove(&number);
-                let (passing, refused) = match passing {
-                    Ok(passing) => (passing, counted.as_mut().and_then(|c| c.returned(&values).err())),
-                    Err(e) => (Vec::new(), Some(format!("{}", e.root_cause()))),
+                let (passing, passed, refused) = match passing {
+                    Ok((passing, passed)) => {
+                        let refused = counted.as_mut().and_then(|c| c.returned(&values).err());
+                        (passing, passed, refused)
+                    }
+                    Err(e) => (Vec::new(), Vec::new(), Some(format!("{}", e.root_cause()))),
                 };
                 let unclaimed = Unclaimed {
                     returned: Some(Returned {
@@ -593,6 +606,7 @@ async fn run<U: Send + 'static>(
                         generation,
                         types: types.clone(),
                         passing,
+                        passed,
                     }),
                     queue: queue.clone(),
                     scheduler: scheduler.clone(),

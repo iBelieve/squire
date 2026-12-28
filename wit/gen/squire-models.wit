@@ -1,0 +1,88 @@
+// Generated from system/models.sq by squire-mkimage (squire-mkimage wit). Do not edit:
+// change system/models.sq and run it again.
+package squire:models@0.1.0;
+
+/// Language models, for any program that is linked to this.
+///
+/// The service that provides it (components/models) knows which provider
+/// runs them, and is the only one that talks to it. Its callers get answers, and
+/// need not know where those come from.
+interface models {
+  /// Something that was said or done in a conversation, oldest first.
+  variant item {
+    /// What the person, or the program that asks, said.
+    asked(string),
+    /// What the model said.
+    answered(string),
+    /// The model wants a tool used.
+    called(call),
+    /// What that gave.
+    returned(returned),
+  }
+
+  /// A use of a tool.
+  record call {
+    /// Tells it from others in the conversation.
+    id: string,
+    /// The tool's name.
+    tool: string,
+    /// A JSON object, as the tool's `arguments` say. The model wrote it,
+    /// so it can be anything.
+    arguments: string,
+  }
+
+  record returned {
+    /// The call's `id`.
+    id: string,
+    text: string,
+  }
+
+  /// What a model can ask its caller to do. The model only says what it
+  /// wants done: the caller does it, or not.
+  record tool {
+    /// Letters, digits and `_`.
+    name: string,
+    /// What it does, for the model.
+    description: string,
+    /// A JSON schema of an object: every property is required, and there
+    /// can be no others.
+    arguments: string,
+  }
+
+  record question {
+    /// One of `models()`, or None for the first.
+    model: option<string>,
+    /// What the model is to be, and how to go about it.
+    instructions: string,
+    /// All of the conversation so far: the service keeps none of it.
+    items: list<item>,
+    tools: list<tool>,
+  }
+
+  /// An answer that still comes.
+  resource answer {
+    /// The next part, after waiting for it. None at the end, once the model
+    /// has said all it wanted. An error if the answer broke off. One call at
+    /// a time.
+    next: async func() -> result<option<part>, string>;
+  }
+
+  /// What came of an answer.
+  variant part {
+    /// More of what the model thinks before it says or does something. It
+    /// is no part of the conversation.
+    thought(string),
+    /// More of what the model says, to show as it comes.
+    text(string),
+    /// Something that is complete, to add to the conversation. What the
+    /// `Text`s before it said is here again, as an `Answered`.
+    done(item),
+  }
+
+  /// Ask a model to go on with a conversation. Dropping the answer stops
+  /// it.
+  ask: async func(question: question) -> result<answer, string>;
+
+  /// The names of the models there are, the one to use by default first.
+  models: async func() -> result<list<string>, string>;
+}

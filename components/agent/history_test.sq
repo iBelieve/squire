@@ -1,0 +1,21 @@
+// Tests of history.sq.
+fn saved(path: Str) -> Entry { .Changed { change: .Saved { path, before: None, after: "h" } } }
+
+test "undoing takes the last turn that changed something" {
+    let history = History()
+    assert_eq(history.last_changes(), [])
+    let entries: List<Entry> = [.Asked { text: "one" }, saved("a"), saved("b"), .Asked { text: "two" }, .Answered { text: "no" }]
+    for entry in entries { history.add(entry) }
+    assert_eq(history.last_changes(), [.Saved { path: "b", before: None, after: "h" }, .Saved { path: "a", before: None, after: "h" }])
+    history.add(.Undone)
+    assert_eq((history.last_changes(), history.was_undone), ([], true))
+    history.add(.Asked { text: "three" })
+    assert_eq((history.items.len(), history.was_undone), (4, false))
+}
+
+test "a use of a tool is open until something came of it" {
+    let history = History()
+    for id in ["1", "2"] { history.add(.Called { id, tool: "read", arguments: "" }) }
+    history.add(.Returned { id: "1", text: "" })
+    assert_eq(history.open_calls().iter().map(fn(call) { call.id }).to_list(), ["2"])
+}

@@ -42,8 +42,8 @@ interface Shells {
     async fn open(is_terminal: Bool) -> Result<Shell, Str>
 
     /// Take what was typed. While a command runs, Ctrl-C
-    /// stops the program it started, and the rest waits for the command's
-    /// end. One call at a time.
+    /// stops the program it started, or the agent, and the rest waits for
+    /// the command's end. One call at a time.
     async fn Shell.typed(self, bytes: Bytes) -> Result<Shown, Str>
 
     /// Take the line `line` as one that was typed, but do not show it.
@@ -52,8 +52,8 @@ interface Shells {
     /// Nothing more will be typed: the shell is over when what was is done.
     async fn Shell.end_input(self) -> Result<Shown, Str>
 
-    /// Run the command that was typed, or wait up to a second for more of
-    /// what it shows. One call at a time, for as long as the shell is
-    /// `Running`.
+    /// Run the command that was typed, or wait for more of what it shows,
+    /// which can take long: take what is typed meanwhile. One call at a time,
+    /// for as long as the shell is `Running`.
     async fn Shell.more(self) -> Result<Shown, Str>
 }

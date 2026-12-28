@@ -1,0 +1,12 @@
+// Which server runs the models: `system/models.sqd` in the boot image.
+
+/// A file whose first line is `schema squire:models-service/config/Config`.
+pub record Config {
+    /// Where its API is, such as `http://10.0.2.2:1234/v1`. One without TLS
+    /// also has to be allowed as `allow_plain` in system/init.sqd, and any
+    /// other as `allow`.
+    server: Str
+    /// The model to use if nobody asks for another. Without this it is the
+    /// first that the server lists.
+    model: Option<Str> = None
+}

@@ -1,0 +1,104 @@
+// What was said and done in a conversation, as its log has it.
+use squire:models/Models
+
+/// A line of the log.
+pub enum Entry {
+    /// The person said this, and a turn of the agent starts.
+    Asked { text: Str }
+    Answered { text: Str }
+    Called { id: Str, tool: Str, arguments: Str }
+    Returned { id: Str, text: Str }
+    /// It is about to change this: the entry comes first, so that nothing can
+    /// change without one.
+    Changed { change: Change }
+    /// The changes of the last turn that has any were undone.
+    Undone
+}
+
+/// Something that the agent changed. Paths are from the folder it works in, and
+/// `before` is the name of a copy (journal.sq).
+pub enum Change {
+    /// It saved a file, which was as `before`, if it was there. `after` is the
+    /// SHA-256 of what it saved, in hex.
+    Saved { path: Str, before: Option<Str>, after: Str }
+    Removed { path: Str, before: Str }
+    /// It moved a file or folder.
+    Moved { from: Str, to: Str }
+    MadeFolder { path: Str }
+    /// It removed an empty folder.
+    RemovedFolder { path: Str }
+}
+
+pub class History {
+    /// The conversation, for the model.
+    var items: List<Models.Item>,
+    /// The changes of each turn, but for those that were undone.
+    var turns: List<List<Change>>,
+    /// Whether changes were undone since the person last said something.
+    var was_undone: Bool,
+}
+
+pub fn History.new() -> History {
+    History { items: [], turns: [], was_undone: false }
+}
+
+/// `entry` happened.
+pub fn History.add(self, entry: Entry) {
+    match entry {
+        .Asked { text } => {
+            self.items.push(.Asked(text))
+            self.turns.push([])
+            self.was_undone = false
+        }
+        .Answered { text } => self.items.push(.Answered(text)),
+        .Called { id, tool, arguments } => self.items.push(.Called(Models.Call { id, tool, arguments })),
+        .Returned { id, text } => self.items.push(.Returned(Models.Returned { id, text })),
+        .Changed { change } => {
+            if self.turns.len() == 0 { self.turns.push([]) }
+            self.turns[self.turns.len() - 1].push(change)
+        }
+        .Undone => {
+            self.leave_unchanged()
+            if self.turns.len() > 0 { let _ = self.turns.pop() }
+            self.was_undone = true
+        }
+    }
+}
+
+/// Forget the last turns that changed nothing: they need no undoing.
+fn History.leave_unchanged(self) {
+    while let Some(last) = self.turns.last() and last.len() == 0 { let _ = self.turns.pop() }
+}
+
+/// What the last turn that changed something did, the last change first.
+pub fn History.last_changes(self) -> List<Change> {
+    for turn in self.turns.rev() {
+        if turn.len() > 0 { return turn.reverse() }
+    }
+    []
+}
+
+/// The uses of tools that nothing came of yet, in order.
+pub fn History.open_calls(self) -> List<Models.Call> {
+    var calls: List<Models.Call> = []
+    for item in self.items {
+        match item {
+            .Called(call) => calls.push(call),
+            // The first with that ID: a model may give two the same.
+            .Returned(result) => if let Some(i) = calls.iter().position(fn(call) { call.id == result.id }) { calls = calls[0..i] + calls[i + 1..calls.len()] },
+            .Asked(_) | .Answered(_) => {}
+        }
+    }
+    calls
+}
+
+/// The copy of the file `path` as it was before this turn, if the turn left it
+/// with the hash `now`: another copy would only save what the agent did itself.
+pub fn History.kept_before(self, path: Str, now: Str) -> Option<Option<Str>> {
+    for change in self.turns.last().unwrap_or([]).reverse() {
+        if let .Saved { path: saved, before, after } = change and saved == path {
+            return if after == now { Some(before) } else { None }
+        }
+    }
+    None
+}

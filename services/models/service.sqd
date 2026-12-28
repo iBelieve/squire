@@ -1,0 +1,5 @@
+description: "Language models, wherever they run"
+
+// Whoever uses this can ask a model anything, and what they say goes to the
+// server that runs it.
+provide Models

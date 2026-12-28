@@ -37,11 +37,6 @@ instance pl011 {
     link device { from: .Device("uart") }
 }
 
-instance lang {
-    component: "services/language/lang.wasm"
-    restart: true
-}
-
 instance "virtio-rng" {
     component: "services/random/drivers/virtio-rng.wasm"
     restart: true
@@ -64,6 +59,49 @@ instance netstack {
     link link { from: .Instance("virtio-net") }
     link timer { from: .Kernel }
     run { background: true }
+}
+
+instance "models-egress" {
+    component: "services/network/egress.wasm"
+    link clock { from: .Kernel }
+    link console { from: .Kernel }
+    link entropy { from: .Instance("virtio-rng") }
+    link sockets { from: .Instance("netstack") }
+    link "wall-clock" { from: .Kernel }
+    run {
+        arg plain
+        arg "10.0.2.2:1234"
+    }
+}
+
+instance "models-http" {
+    component: "services/network/http.wasm"
+    restart: true
+    link clock { from: .Kernel }
+    link egress { from: .Instance("models-egress") }
+    link timer { from: .Kernel }
+}
+
+instance models {
+    component: "services/models/models.wasm"
+    link console { from: .Kernel }
+    link http { from: .Instance("models-http") }
+    run {
+        background: true
+        config: "system/models.sqd"
+    }
+}
+
+instance agent {
+    component: "services/agent/agent.wasm"
+    restart: true
+    link files { from: .Instance("store") }
+    link models { from: .Instance("models") }
+}
+
+instance lang {
+    component: "services/language/lang.wasm"
+    restart: true
 }
 
 instance "terminal-shell-egress" {
@@ -99,6 +137,7 @@ instance todo {
 instance "terminal-shell" {
     component: "services/shell/shell.wasm"
     restart: true
+    link agents { from: .Instance("agent") }
     link clock { from: .Kernel }
     link compiler { from: .Instance("lang") }
     link console { from: .Kernel }
@@ -155,6 +194,7 @@ instance "ssh-shell-http" {
 instance "ssh-shell" {
     component: "services/shell/shell.wasm"
     restart: true
+    link agents { from: .Instance("agent") }
     link clock { from: .Kernel }
     link compiler { from: .Instance("lang") }
     link console { from: .Kernel }

@@ -2882,11 +2882,18 @@
     (local.get $given))
 
   ;; End the writer, whose reader left: its code returns where it yielded,
-  ;; or as it starts.
+  ;; or as it starts. Where no task runs, as in a call that cannot wait or a
+  ;; resource's destructor, it gets one to run in.
   (func $stop_writer (param $w (ref null $writer))
+    (local $no_task i32)
     (if (ref.is_null (struct.get $writer $run (local.get $w))) (then (return)))
     (struct.set $writer $stopped (local.get $w) (i32.const 1))
-    (drop (call $written (local.get $w))))
+    (local.set $no_task (ref.is_null (global.get $current)))
+    (if (local.get $no_task)
+      (then
+        (call $switch_to (call $task_new (ref.null $task) (i32.const 0) (ref.null any) (ref.null func)))))
+    (drop (call $written (local.get $w)))
+    (if (local.get $no_task) (then (call $switch_to (ref.null $task)))))
 
   ;; Calls of async exports, and waiting for the host. A call of an async
   ;; import that is not done at once is a subtask, whose handle joins the

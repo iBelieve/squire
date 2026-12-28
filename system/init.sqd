@@ -35,6 +35,14 @@ start ssh {
     allow "*.wikipedia.org"
 }
 
+// Language models, for the agent that the shell's `ask` talks to. They run on
+// a server that system/models.sqd names, on the host: LM Studio speaks no TLS.
+start models {
+    config: "system/models.sqd"
+
+    allow_plain "10.0.2.2:1234"
+}
+
 // Setting the clock of a machine that has none, from the time servers in
 // system/time.sqd.
 start network {
