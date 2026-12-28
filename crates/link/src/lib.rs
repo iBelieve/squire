@@ -217,23 +217,24 @@ pub struct Live<U: Send + 'static> {
 struct Stopped {
     /// Why nothing runs in it, if nothing does.
     why: Option<String>,
-    /// Its supervisor is deciding whether a fresh instance does next.
-    restarting: bool,
+    /// How many [`Restarting`] there are: a fresh instance may run next.
+    restarting: usize,
 }
 
-/// While it lives, a callee counts as restarting.
+/// While it lives, a callee counts as restarting: its supervisor decides about
+/// a fresh instance, or one waits for its time.
 struct Restarting(Arc<spin::Mutex<Stopped>>);
 
 impl Restarting {
     fn new(stopped: &Arc<spin::Mutex<Stopped>>) -> Self {
-        stopped.lock().restarting = true;
+        stopped.lock().restarting += 1;
         Restarting(stopped.clone())
     }
 }
 
 impl Drop for Restarting {
     fn drop(&mut self) {
-        self.0.lock().restarting = false;
+        self.0.lock().restarting -= 1;
     }
 }
 
@@ -353,7 +354,7 @@ impl<U: Send + 'static> Callee<U> {
         let serves = has_async || passes_streams(component);
         let stopped = Arc::new(spin::Mutex::new(Stopped {
             why: Some(stopped),
-            restarting: false,
+            restarting: 0,
         }));
         let live = |queue| {
             let live = Live {
@@ -388,7 +389,7 @@ impl<U: Send + 'static> Callee<U> {
     /// it trapped and stays stopped. One that its supervisor may restart runs.
     pub fn stopped(&self) -> Option<String> {
         let stopped = self.stopped.lock();
-        if stopped.restarting {
+        if stopped.restarting > 0 {
             return None;
         }
         stopped.why.clone()
@@ -620,7 +621,9 @@ impl<U: Send + 'static> Live<U> {
         let starts_at = scheduler.now_ns().saturating_add(wait_ns);
         let sleep = scheduler.sleep_until(starts_at);
         self.starts_at = Some(starts_at);
+        let restarting = Restarting::new(&self.stopped);
         scheduler.spawn(async move {
+            let _restarting = restarting;
             sleep.await;
             let Some(queue) = queue.upgrade().filter(|queue| !queue.closed()) else {
                 return;
@@ -628,7 +631,6 @@ impl<U: Send + 'static> Live<U> {
             let live = queue.live();
             let mut live = live.lock().await;
             live.starts_at = None;
-            let _restarting = Restarting::new(&live.stopped);
             if !live.restart(Next::Now).await {
                 let stopped = live.stopped();
                 live.background_ended(Err(stopped));

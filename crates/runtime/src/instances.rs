@@ -424,12 +424,15 @@ impl Context {
     /// app.
     async fn app(&self, running: &Running) -> Result<App, String> {
         let mut live = running.callee.lock_owned().await;
-        while let Some(time) = live.starts_at() {
-            drop(live);
-            self.scheduler.sleep_until(time).await;
-            // (Whoever starts it may come after this, and locks it as it does.)
-            squire_sched::yield_now().await;
-            live = running.callee.lock_owned().await;
+        if let Some(time) = live.starts_at() {
+            // (Whoever starts it may lock it after this does. Once it did, there
+            // is no such time, or a later one, if that failed.)
+            while live.starts_at() == Some(time) {
+                drop(live);
+                self.scheduler.sleep_until(time).await;
+                squire_sched::yield_now().await;
+                live = running.callee.lock_owned().await;
+            }
         }
         if live.runs_in_background() {
             return Err(format!("{} runs in the background already", running.name));

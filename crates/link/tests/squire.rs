@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{a_while, run};
+use common::{a_while, run, until};
 use squire_link::{Callee, Cleanups, Links, Next, Restarted, Supervisor};
 use squire_sched::Handle;
 use std::path::Path;
@@ -504,6 +504,52 @@ impl Ran {
     async fn rounds(&mut self) -> Rounds {
         self.asker.call("rounds", ()).await.unwrap()
     }
+
+    /// Wait until there were more than `rounds`, which few calls ask about.
+    async fn more_than(&mut self, rounds: u32) -> u32 {
+        let scheduler = self.scheduler.clone();
+        let mut pause = Pause::new(&scheduler);
+        loop {
+            if let Ok(now) = self.rounds().await
+                && now > rounds
+            {
+                return now;
+            }
+            pause.wait().await;
+        }
+    }
+
+    /// Wait until calls fail: with what.
+    async fn failure(&mut self) -> String {
+        loop {
+            if let Err(why) = self.rounds().await {
+                return why;
+            }
+            squire_sched::yield_now().await;
+        }
+    }
+}
+
+/// Waits, twice as long each time: whoever asks again and again with this in
+/// between makes few calls, however slow the machine is. So what goes on is
+/// not the calls' doing.
+struct Pause<'a> {
+    scheduler: &'a Handle,
+    ns: u64,
+}
+
+impl Pause<'_> {
+    fn new(scheduler: &Handle) -> Pause<'_> {
+        Pause {
+            scheduler,
+            ns: 5_000_000,
+        }
+    }
+
+    async fn wait(&mut self) {
+        self.scheduler.sleep(self.ns).await;
+        self.ns *= 2;
+    }
 }
 
 /// Test a [`Ran`] that restarts `wait_ns` after a trap.
@@ -677,9 +723,10 @@ fn started_tasks_go_on_between_calls() {
         let mut asker = Reader { store, instance };
         let begun: u32 = asker.call("begin", (100u32,)).await?;
         assert_eq!(begun, 0);
-        a_while().await;
-        let done: u32 = asker.call("done", ()).await?;
-        assert_eq!(done, 100);
+        let mut pause = Pause::new(&scheduler);
+        while asker.call::<_, u32>("done", ()).await? < 100 {
+            pause.wait().await;
+        }
         Ok(())
     };
     run(test).unwrap();
@@ -689,27 +736,24 @@ fn started_tasks_go_on_between_calls() {
 fn a_run_goes_on_beside_calls_and_again_after_a_trap() {
     run_runner(0, async |mut ran| {
         // Before anyone calls it, and between calls.
-        a_while().await;
-        let first = ran.rounds().await.unwrap();
-        assert!(first > 100, "{first}");
-        a_while().await;
-        let second = ran.rounds().await.unwrap();
-        assert!(second > first + 100, "{second}");
+        let first = ran.more_than(100).await;
+        ran.more_than(first + 100).await;
         // A task hears of what a call changed.
         let answered: u32 = ran.asker.call("ask", ()).await?;
         assert_eq!(answered, 0);
-        a_while().await;
-        let answered: u32 = ran.asker.call("ask", ()).await?;
-        assert_eq!(answered, 1);
+        let mut pause = Pause::new(&ran.scheduler);
+        while ran.asker.call::<_, u32>("ask", ()).await? == 0 {
+            pause.wait().await;
+        }
         // It has one at a time.
         let again = ran.runner.run_in_background(&ran.scheduler, vec![]).await;
         assert_eq!(again.err().unwrap(), "runner runs in the background already");
         // If it traps while nobody calls, it takes the instance with it. The
         // next one has the same call.
-        let last: u32 = ran.asker.call("fail", ()).await?;
-        a_while().await;
-        let again = ran.rounds().await.unwrap();
-        assert!((1..last).contains(&again), "{again} after {last}");
+        let _: u32 = ran.asker.call("fail", ()).await?;
+        let seen = ran.seen.clone();
+        until(|| seen.lock().unwrap().restarts == 1).await;
+        ran.more_than(0).await;
         let told: String = ran.asker.call("told", ()).await?;
         assert_eq!(told, "runner 7");
         let seen = ran.seen.lock().unwrap();
@@ -724,7 +768,8 @@ fn a_run_that_returns_leaves_its_instance_to_serve() {
         run_runner(0, async move |mut ran| {
             a_while().await;
             let _: u32 = ran.asker.call("finish", (why.to_string(),)).await?;
-            a_while().await;
+            let seen = ran.seen.clone();
+            until(|| !seen.lock().unwrap().ends.is_empty()).await;
             let last = ran.rounds().await;
             a_while().await;
             assert_eq!(ran.rounds().await, last);
@@ -733,9 +778,10 @@ fn a_run_that_returns_leaves_its_instance_to_serve() {
             // It can run again.
             let args = vec!["again".into()];
             drop(ran.runner.run_in_background(&ran.scheduler, args).await.unwrap());
-            a_while().await;
-            let told: String = ran.asker.call("told", ()).await?;
-            assert_eq!(told, "again");
+            let mut pause = Pause::new(&ran.scheduler);
+            while ran.asker.call::<_, String>("told", ()).await? != "again" {
+                pause.wait().await;
+            }
             Ok(())
         });
     }
@@ -743,17 +789,16 @@ fn a_run_that_returns_leaves_its_instance_to_serve() {
 
 #[test]
 fn one_that_starts_again_later_fails_calls_until_then() {
-    const WAIT: u64 = 300_000_000;
+    const WAIT: u64 = 1_000_000_000;
     run_runner(WAIT, async |mut ran| {
         a_while().await;
-        let _: u32 = ran.asker.call("fail", ()).await?;
         let began = ran.scheduler.now_ns();
-        a_while().await;
-        let why = ran.rounds().await.unwrap_err();
+        let _: u32 = ran.asker.call("fail", ()).await?;
+        let why = ran.failure().await;
         assert!(why.starts_with("runner trapped: "), "{why}");
-        ran.scheduler.sleep(WAIT).await;
-        a_while().await;
-        assert!(ran.rounds().await.unwrap() > 0);
+        // One that is linked to it now can count on it.
+        assert_eq!(ran.runner.stopped(), None);
+        ran.more_than(0).await;
         assert!(ran.scheduler.now_ns() - began >= WAIT);
         assert_eq!(ran.seen.lock().unwrap().restarts, 1);
         // Its run holds it, though nobody else does.
@@ -771,8 +816,7 @@ fn one_that_stays_stopped_is_let_go() {
     run_runner(NEVER, async |mut ran| {
         a_while().await;
         let _: u32 = ran.asker.call("fail", ()).await?;
-        a_while().await;
-        assert!(ran.rounds().await.is_err());
+        ran.failure().await;
         let ends = std::mem::take(&mut ran.seen.lock().unwrap().ends);
         let [Err(why)] = &ends[..] else { panic!("{ends:?}") };
         assert!(why.starts_with("trapped: "), "{why}");

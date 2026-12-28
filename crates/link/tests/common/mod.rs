@@ -19,6 +19,9 @@ struct Host {
     threads: [OnceLock<Thread>; CORES],
     /// How many of them have nothing to do.
     idle: AtomicUsize,
+    /// How often none of them had.
+    all_idle: AtomicUsize,
+    scheduler: OnceLock<Handle>,
 }
 
 impl Clock for Host {
@@ -28,10 +31,13 @@ impl Clock for Host {
 
     fn idle(&self, core: usize, _until: Option<u64>, woken: &dyn Fn() -> bool) {
         self.threads[core].get_or_init(std::thread::current);
-        self.idle.fetch_add(1, Ordering::SeqCst);
-        if !woken() {
-            std::thread::park_timeout(Duration::from_millis(1));
+        if woken() {
+            return;
         }
+        if self.idle.fetch_add(1, Ordering::SeqCst) == CORES - 1 {
+            self.all_idle.fetch_add(1, Ordering::SeqCst);
+        }
+        std::thread::park_timeout(Duration::from_millis(1));
         self.idle.fetch_sub(1, Ordering::SeqCst);
     }
 
@@ -55,8 +61,11 @@ pub fn run<F: Future<Output = Result<()>> + Send + 'static>(test: impl FnOnce(Ha
         start: Instant::now(),
         threads: Default::default(),
         idle: AtomicUsize::new(0),
+        all_idle: AtomicUsize::new(0),
+        scheduler: OnceLock::new(),
     }));
     let scheduler = Scheduler::new(host);
+    _ = host.scheduler.set(scheduler.handle());
     let result = Arc::new(Mutex::new(None));
     let (done, test) = (result.clone(), test(scheduler.handle()));
     scheduler
@@ -95,14 +104,13 @@ impl Drop for Tells<'_> {
 #[allow(dead_code, reason = "not every test needs it")]
 pub async fn a_while() {
     let host = HOST.get().expect("in a test's task");
+    let scheduler = host.scheduler.get().expect("set up by `run`");
     let start = host.now_ns();
-    let mut nothing_ran = 0;
-    while nothing_ran < 20 && host.now_ns() - start < 100_000_000 {
-        // Any other task that is ready is ahead of this one.
-        squire_sched::yield_now().await;
-        if host.idle.load(Ordering::SeqCst) == CORES - 1 {
-            nothing_ran += 1;
-        }
+    // A thread that was just woken counts as idle for a moment, so once is
+    // not enough.
+    let enough = host.all_idle.load(Ordering::SeqCst) + 3;
+    while host.all_idle.load(Ordering::SeqCst) < enough && host.now_ns() - start < 100_000_000 {
+        scheduler.sleep(1_000_000).await;
     }
 }
 
