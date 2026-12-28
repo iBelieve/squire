@@ -196,7 +196,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a type keep fields to its own file. Every field is for all to use now, so `squire api` shows a class's inner state too.
 - Make reading and writing a list's items cheaper. Each time, Wasmtime works out how big the whole array is, with three checks for overflow. That needs a patch in our fork.
 - Let a Stream between components hold any type, not only bytes, and end with any error, not only a Str or none. Records and resources need a patch to Wasmtime.
-- Drop a Stream in compiled code that no task runs, as in a function that never waits. `let s = numbers(); drop(s)` traps there with a null reference (`stop_writer` in `lang/rt/rt.wat` asks for the running task), and is fine in the interpreter.
 - Wait with giving a resource away to another component until nothing uses it. When one task passes on a handle that another uses in a call, or that a call still uses which `within` or `first_of` stopped waiting for, the component model ends the program.
 - Notice code that takes a second lock in a function it was passed as a value or gets from a field. The checker follows only calls it knows by name. Two tasks that do this can wait for each other forever.
 - Refuse a condition of `await until` that changes something. Other tasks that wait do not hear of the change.
