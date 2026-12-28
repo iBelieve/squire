@@ -1,0 +1,7 @@
+// The SSH server (components/ssh, whose modules are copied here) with a client that
+// does what it wants.
+package: "squire:fuzz-ssh@0.1.0"
+
+library base64 { path: "../../../../lib/base64" }
+library crypto { path: "../../../../lib/crypto" }
+library sha256 { path: "../../../../lib/sha256" }

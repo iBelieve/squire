@@ -1,0 +1,6 @@
+// The client's side of TLS (lib/tls) with a server that does what it wants.
+package: "squire:fuzz-tls@0.1.0"
+
+library dns { path: "../../../../lib/dns" }
+library tls { path: "../../../../lib/tls" }
+library x509 { path: "../../../../lib/x509" }

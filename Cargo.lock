@@ -1294,6 +1294,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "squire-fuzz"
+version = "0.1.0"
+dependencies = [
+ "lang",
+ "wasm-encoder 0.264.0",
+ "wasmparser 0.264.0",
+ "wasmtime",
+]
+
+[[package]]
 name = "squire-kernel"
 version = "0.1.0"
 dependencies = [

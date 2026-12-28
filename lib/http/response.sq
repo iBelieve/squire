@@ -52,6 +52,8 @@ pub class ResponseReader {
     /// What came, and how many bytes of it are read.
     var pending: Bytes,
     var at: Int,
+    /// No line in `pending` ends before this.
+    var searched: Int,
     /// The bytes of the status line and headers read.
     var head_size: Int,
     var status: Int,
@@ -61,7 +63,7 @@ pub class ResponseReader {
     var body: Bytes,
     /// Whether the server leaves the connection open, as far as is known.
     var open: Bool,
-    invariant at >= 0 && at <= pending.len()
+    invariant at >= 0 && at <= pending.len() && searched >= 0
     invariant next is .Status || status >= 100 && status <= 999
 }
 
@@ -72,6 +74,7 @@ pub fn ResponseReader.new(method: Str) -> ResponseReader {
         next: .Status,
         pending: bytes(0),
         at: 0,
+        searched: 0,
         head_size: 0,
         status: 0,
         reason: "",
@@ -135,8 +138,14 @@ pub fn ResponseReader.take(self) -> Bytes {
 pub fn ResponseReader.add(self, more: Option<Bytes>) -> Result<Nil, Str> {
     match more {
         Some(data) => {
-            self.pending = self.pending[self.at..self.pending.len()] + data
-            self.at = 0
+            // A server picks how many parts a line comes in, so a part must not
+            // cost a copy of what came before, nor another look at it.
+            if self.at > 0 {
+                self.pending = self.pending[self.at..self.pending.len()]
+                self.searched = max(self.searched - self.at, 0)
+                self.at = 0
+            }
+            self.pending.push_bytes(data)
             while self.step()? {}
             Ok(nil)
         }
@@ -240,7 +249,7 @@ fn ResponseReader.keep(self, n: Int) -> Bool
 
 /// The next line, without its end, if all of it is there.
 fn ResponseReader.line(self) -> Result<Option<Str>, Str> {
-    match line_end(self.pending, self.at) {
+    match line_end(self.pending, max(self.at, self.searched)) {
         Some(end) => {
             let line = decode(self.pending[self.at..end])
             self.at = end + 2
@@ -249,6 +258,8 @@ fn ResponseReader.line(self) -> Result<Option<Str>, Str> {
         None => if self.waiting() > MAX_HEADERS {
             Err("the response has a line that is too long")
         } else {
+            // The last byte may be the first of a line's end.
+            self.searched = max(self.pending.len() - 1, 0)
             Ok(None)
         },
     }

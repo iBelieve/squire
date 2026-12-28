@@ -1,0 +1,4 @@
+// Reads HTTP responses (lib/http).
+package: "squire:fuzz-http@0.1.0"
+
+library http { path: "../../../../lib/http" }

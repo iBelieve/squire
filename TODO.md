@@ -239,6 +239,12 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 - Speak IPv6.
 
+## Fuzzing (`crates/fuzz`)
+
+- Make up what a component says to the kernel, too: handles it does not have, lengths and lists that are wrong, calls that it stops waiting for, in any order. `crates/fuzz` only makes up what comes from the network. The links between components (`crates/link`) and the virtqueues are where a component that was taken over would try to get out.
+- Notice code that copies the same bytes again and again. The fuzzer counts steps, and copying a long list is one, so a server that makes Squire do that a lot goes unnoticed. The one such place found so far, in `lib/tls`, was found by reading.
+- Fuzz SFTP (`components/sftp`). Only those who are logged in can talk to it.
+
 ## The shell and SSH
 
 - Copy files from and to the apps' zones with `scp` and `sftp`. They reach only the user's and the system's.
