@@ -139,8 +139,8 @@ struct State<U: Send + 'static> {
     waiting: usize,
     /// Wakes the session, if it waits for requests.
     waker: Option<Waker>,
-    /// Counts the instance, from when nobody holds the callee until the
-    /// session has let go of it. (Dropped after `live`.)
+    /// Counts the instance, from when nobody holds the callee until
+    /// whoever still has the queue has let go of it. (Dropped after `live`.)
     closing: Option<Cleanup>,
 }
 
@@ -329,9 +329,9 @@ impl<U: Send + 'static> Queue<U> {
     pub(crate) fn close(&self, cleanups: Option<&Cleanups>) {
         let mut state = self.state.lock();
         state.closed = true;
-        if state.session {
-            state.closing = cleanups.map(Cleanup::new);
-        }
+        // (Also without a session: one that just ended may still have the
+        // queue, and so may a task that restarts the instance.)
+        state.closing = cleanups.map(Cleanup::new);
         let waker = state.waker.take();
         let requests = take(&mut state.requests);
         drop(state);

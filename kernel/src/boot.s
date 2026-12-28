@@ -12,6 +12,53 @@
 // Until the kernel is relocated, code here may only find things relative to
 // itself (`adr`, `adrp`), and it never puts an address in .text: that part
 // of the kernel is the same wherever it runs.
+//
+// The other cores start at `secondary_start`, once the kernel is up.
+
+// From the exception level the core started at to EL1, with FP/SIMD on. Stops
+// if that was EL3. Uses x1.
+.macro ENTER_EL1
+    mrs     x1, CurrentEL
+    lsr     x1, x1, #2
+    cmp     x1, #1
+    b.eq    1f
+    cmp     x1, #2
+    b.ne    .Lpark
+
+    // At EL2: make EL1 AArch64, give it the timers and FP, then drop down.
+    mov     x1, #(1 << 31)          // HCR_EL2.RW
+    msr     hcr_el2, x1
+    mov     x1, #3                  // CNTHCTL_EL2.EL1PCTEN | EL1PCEN
+    msr     cnthctl_el2, x1
+    msr     cntvoff_el2, xzr
+    mov     x1, #0x33ff             // CPTR_EL2: RES1 bits, FP not trapped
+    msr     cptr_el2, x1
+    msr     hstr_el2, xzr
+    ldr     x1, =0x30d00800         // SCTLR_EL1: RES1 bits, MMU and caches off
+    msr     sctlr_el1, x1
+    mov     x1, #0x3c5              // SPSR: EL1h, D, A, I, F masked
+    msr     spsr_el2, x1
+    adr     x1, 1f
+    msr     elr_el2, x1
+    eret
+1:
+    // Enable FP/SIMD at EL1 (CPACR_EL1.FPEN = 0b11). Rust code uses NEON.
+    mov     x1, #(3 << 20)
+    msr     cpacr_el1, x1
+    isb
+    // Every core rounds alike, whatever the firmware left.
+    msr     fpcr, xzr
+
+    // If the core can (ID_AA64PFR0_EL1.DIT), have it take the same time for
+    // arithmetic whatever the numbers are, which code on `Secret`s needs. It
+    // stays so: exceptions keep PSTATE.DIT, and returning puts it back. Older
+    // cores, such as the Cortex-A72, have no such choice.
+    mrs     x1, id_aa64pfr0_el1
+    ubfx    x1, x1, #48, #4
+    cbz     x1, 2f
+    .inst   0xd503415f              // msr dit, #1
+2:
+.endm
 
 .section .text.boot, "ax"
 .global _start
@@ -32,61 +79,27 @@ _start:
     // Keep the device tree pointer the boot loader passes in x0.
     mov     x19, x0
 
-    // Only core 0 boots; park any others (QEMU keeps them off via PSCI anyway).
+    // Only core 0 boots. The others are off until the kernel starts them
+    // (`secondary_start`); should one come here, it stops.
     mrs     x1, mpidr_el1
     and     x1, x1, #0xff
     cbnz    x1, .Lpark
 
-    mrs     x1, CurrentEL
-    lsr     x1, x1, #2
-    cmp     x1, #1
-    b.eq    .Lin_el1
-    cmp     x1, #2
-    b.ne    .Lpark
-
-    // At EL2: make EL1 AArch64, give it the timers and FP, then drop down.
-    mov     x1, #(1 << 31)          // HCR_EL2.RW
-    msr     hcr_el2, x1
-    mov     x1, #3                  // CNTHCTL_EL2.EL1PCTEN | EL1PCEN
-    msr     cnthctl_el2, x1
-    msr     cntvoff_el2, xzr
-    mov     x1, #0x33ff             // CPTR_EL2: RES1 bits, FP not trapped
-    msr     cptr_el2, x1
-    msr     hstr_el2, xzr
-    ldr     x1, =0x30d00800         // SCTLR_EL1: RES1 bits, MMU and caches off
-    msr     sctlr_el1, x1
-    mov     x1, #0x3c5              // SPSR: EL1h, D, A, I, F masked
-    msr     spsr_el2, x1
-    adr     x1, .Lin_el1
-    msr     elr_el2, x1
-    eret
-
-.Lin_el1:
-    // Enable FP/SIMD at EL1 (CPACR_EL1.FPEN = 0b11). Rust code uses NEON.
-    mov     x1, #(3 << 20)
-    msr     cpacr_el1, x1
-    isb
-
-    // If the core can (ID_AA64PFR0_EL1.DIT), have it take the same time for
-    // arithmetic whatever the numbers are, which code on `Secret`s needs. It
-    // stays so: exceptions keep PSTATE.DIT, and returning puts it back. Older
-    // cores, such as the Cortex-A72, have no such choice.
-    mrs     x1, id_aa64pfr0_el1
-    ubfx    x1, x1, #48, #4
-    cbz     x1, 1f
-    .inst   0xd503415f              // msr dit, #1
-1:
+    ENTER_EL1
 
     // Two stacks: the kernel runs on SP_EL0, and exceptions are taken on
     // SP_EL1. Each has an unmapped guard page below it once the MMU is on,
     // so a kernel stack overflow faults onto a healthy stack and panics
     // cleanly instead of faulting over and over down through .bss.
-    adrp    x1, __exception_stack_top
-    add     x1, x1, :lo12:__exception_stack_top
-    mov     sp, x1
-    adrp    x1, __stack_top
-    add     x1, x1, :lo12:__stack_top
-    msr     sp_el0, x1
+    // Core 0's are the first of `STACKS` (cores.rs).
+    adrp    x1, __stacks_start
+    add     x1, x1, :lo12:__stacks_start
+    ldr     x2, ={EXCEPTION_STACK_TOP}
+    add     x2, x1, x2
+    mov     sp, x2
+    ldr     x2, ={STACK_TOP}
+    add     x2, x1, x2
+    msr     sp_el0, x2
     msr     spsel, #0
 
     // Relocate: the kernel is linked as a position-independent executable,
@@ -131,4 +144,41 @@ _start:
 
 .Lpark:
     wfe
+    b       .Lpark
+
+// Where the firmware starts every other core (`cores::start`), as it started
+// core 0: the MMU and caches off, interrupts masked, at EL2 or EL1. In x0 is
+// the address of its `Start` (cores.rs), which is in memory, not only in a
+// cache. It takes over core 0's translation tables and settings, and calls
+// `secondary_main(core)`.
+.global secondary_start
+secondary_start:
+    mov     x19, x0
+    ENTER_EL1
+
+    ldp     x1, x2, [x19, #{START_STACK_TOP}]       // and exception_stack_top
+    mov     sp, x2
+    msr     sp_el0, x1
+    msr     spsel, #0
+
+    ldp     x1, x2, [x19, #{START_MAIR}]            // and tcr
+    msr     mair_el1, x1
+    msr     tcr_el1, x2
+    ldp     x1, x2, [x19, #{START_TTBR0}]           // and ttbr1
+    msr     ttbr0_el1, x1
+    msr     ttbr1_el1, x2
+    ldp     x1, x0, [x19, #{START_SCTLR}]           // and core
+    adrp    x2, exception_vectors
+    add     x2, x2, :lo12:exception_vectors
+    msr     vbar_el1, x2
+    isb
+    // Nothing from before the core was started may linger.
+    tlbi    vmalle1
+    ic      iallu
+    dsb     nsh
+    isb
+    msr     sctlr_el1, x1
+    isb
+
+    bl      secondary_main
     b       .Lpark

@@ -218,19 +218,19 @@ impl Clock for HostClock {
         self.0.elapsed().as_nanos() as u64
     }
 
-    fn idle(&self, _until: Option<u64>) {
+    fn idle(&self, _core: usize, _until: Option<u64>, _woken: &dyn Fn() -> bool) {
         std::thread::yield_now();
     }
 }
 
 fn main() -> Result<()> {
     let clock: &'static HostClock = Box::leak(Box::new(HostClock(Instant::now())));
-    let mut scheduler = Scheduler::new(clock);
+    let scheduler = Scheduler::new(clock);
     let handle = scheduler.handle();
     scheduler.handle().spawn(async move {
         measure(Links::new(handle, Cleanups::default())).await.unwrap();
     });
-    scheduler.run();
+    scheduler.run(0);
     Ok(())
 }
 
