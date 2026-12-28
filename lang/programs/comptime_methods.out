@@ -1,0 +1,5 @@
+Point! own List<Int>. Port! Side! List<Int>! Int!
+3 [Point { x: 1, y: 1 }, Point { x: 2, y: 2 }] own 2 Int?,Int? Some(4)
+Str! ["Point!", "Point!"]
+own 1 Int1 Int!Int1
+Point! Int! List<Int>1

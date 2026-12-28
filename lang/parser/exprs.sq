@@ -1,4 +1,5 @@
 // Expressions.
+use @/as_code/type_code
 use @/builtins/builtin
 use @/checker/Checker
 use @/lookup/Part
@@ -167,6 +168,7 @@ pub fn Checker.kind_type(self, expr: Expr, wanted: Option<Ty>) -> Result<Ty, Str
             self.note_local(name)
             Ok(self.passed(self.argument_type(expr, name)?, wanted))
         }
+        .TypeOf(ty) => Err("{type_code(Some(ty)).strip_prefix(": ").unwrap_or("")} is a type, not a value"),
         .Case(case) => self.case_made(case, None, wanted),
         .Record { maker: .Record(name), fields, base } => self.record(name.means, fields, base, expr.note, wanted),
         .Record { maker: .Case(case), fields, base } => self.case_with_fields(case, fields, base, wanted),

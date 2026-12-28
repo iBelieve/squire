@@ -1,0 +1,59 @@
+// Functions of every type: each call has a copy for its type. A type's own function of the
+// same name comes first.
+record Point { x: Int, y: Int }
+record Own { a: Int }
+type Port = U16 where self != 0
+enum Side { Left, Right }
+
+/// What it is, for people.
+fn T.about<comptime T>(self, more: Str = "!") -> Str { "{T.name}{more}" }
+fn T.zero<comptime T>(n: Int) -> Option<T> {
+    match T.kind { .Record => Some(T.make(f, n)), .List(A) => Some([A.zero(n)?, A.zero(n + 1)?]), .Int => Some(int(n)), _ => None }
+}
+fn Own.about(self) -> Str { "own" }
+fn Own.zero(n: Int) -> Str { "own {n}" }
+fn T.deep<comptime T>(self) -> Str {
+    match T.kind {
+        .Record => {
+            var all: List<Str> = []
+            comptime for f in T.fields {
+                all.push(self.field(f).deep())
+            }
+            all.join(",")
+        }
+        _ => self.about(more: "?"),
+    }
+}
+fn first(own xs: List<Int>) -> List<Int> { xs }
+fn shown() -> Option<Nil> {
+    let p = Point { x: 1, y: 2 }
+    let port: Port = 80
+    print(p.about(), Own { a: 1 }.about(), [1].about(more: "."), port.about(), Side.Left.about(), first([1]).about(), 5.about())
+    print(Point.zero(3)?.x, List<Point>.zero(1)?, Own.zero(2), p.deep(), Int.zero(4))
+    print(p.about().about(), [p, p].iter().map(fn(q) { q.about() }).to_list())
+    Some(nil)
+}
+let _ = shown()
+
+// A generic type's own function, a resource, a local of the same name and a task.
+record Stack<A> { items: List<A> }
+resource File { n: Int }
+fn T.of<comptime T>(n: Int) -> Str { "{T.name}{n}" }
+fn Stack<A>.size(n: Int) -> Str { "own {n}" }
+fn T.size<comptime T>(n: Int) -> Str { "{T.name}{n}" }
+fn T.both<comptime T>(self) -> Str { T.size(1) }
+fn T.fetch<comptime T>(n: Int) -> Str {
+    await yield_now()
+    "{T.name}{n}"
+}
+fn show<U>(own x: U) -> Str {
+    drop(x)
+    5.about() + Int.of(1)
+}
+fn others() -> Nil {
+    print(Stack { items: [1] }.both(), 1.both(), show(File { n: 1 }))
+    let about = Point { x: 1, y: 2 }.about()
+    let task = start List<Int>.fetch(1)
+    print(about, 2.about(), await task.result())
+}
+await others()

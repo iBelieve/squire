@@ -203,7 +203,8 @@ pub fn Copier.kind_match(self, at: Pos, of: Str, arms: List<Arm>) -> ExprKind {
     }
     let body = self.expr(arm.body)
     self.types = outside.copy()
-    body.kind
+    // A method call's note says which function of every type it can call.
+    if (body.kind is .Method { .. }) { .Block([Stmt { at: body.at, end: body.at.line, public: false, kind: .Expr(body) }]) } else { body.kind }
 }
 
 /// The kinds that the arms take, as their patterns show them.

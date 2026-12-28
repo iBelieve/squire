@@ -52,7 +52,7 @@ fn Expr.stays_written(self) -> Bool {
 }
 
 /// Whether it names a type, whose function is called on it: `Clock` in `Clock.now()`.
-fn Expr.names_type(self) -> Bool { match self.kind { .Var(name) => char(name.text.byte_at(0)).is_ascii_uppercase(), _ => false } }
+fn Expr.names_type(self) -> Bool { match self.kind { .Var(name) => char(name.text.byte_at(0)).is_ascii_uppercase(), .TypeOf(_) => true, _ => false } }
 
 /// The call that a task started at `at` makes, `call`, as one of a function with what the task
 /// keeps; None if it is no call.

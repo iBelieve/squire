@@ -157,6 +157,7 @@ fn Items.expr(self, expr: Expr) {
         .List(items) => self.exprs("list", items),
         .Tuple(items) => self.exprs("tuple", items),
         .Var(_) | .Argument(_) => {}
+        .TypeOf(ty) => self.label("type {type_text(Some(ty))}"),
         .Case(case) => self.label("case {case.meaning()}"),
         .Not(value) => self.exprs("not", [value]),
         .Negative(value) => self.exprs("negative", [value]),

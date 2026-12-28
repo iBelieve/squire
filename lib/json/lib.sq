@@ -3,8 +3,10 @@
 //     record Message { role: Role, content: Str, name: Option<Str> }
 //     enum Role { User, Assistant }
 //
-//     let messages: List<Message> = from_json(text)?
-//     let text = to_json(messages)
+//     use json/{from_json, to_json}
+//
+//     let messages = List<Message>.from_json(text)?
+//     let text = messages.to_json()
 //
 // - A record is an object with fields of the same names. Fields that the
 //   record does not have are passed by when reading. One that is missing is
