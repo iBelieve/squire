@@ -85,7 +85,7 @@ test "complex code needs tests" {
 
 test "a match is one branch, whatever its arms" {
     let session = session([BASICS])
-    let arms = (0..31).iter().map(fn(n) { "{n} => {n + 1}, " }).to_list().join("")
+    let arms = (0..31).iter().map(fn(n) { "{n} => n + {n}, " }).to_list().join("")
     let code = "fn f(n: Int) -> Int {{ match n {{ {arms}_ => 0 }} }}\ntest \"t\" {{ for n in 0..COUNT {{ print(f(n)) }} }}"
     let all = session.tested(code.replace(from: "COUNT", to: "32"))
     assert_eq(all.risks().iter().map(fn(risk) { (risk.shown_complexity, risk.score, risk.taken) }).to_list(), [("33 (2 with each match as 1)", 2.0, 32)])
@@ -93,6 +93,44 @@ test "a match is one branch, whatever its arms" {
     let ifs = (0..30).iter().map(fn(n) { "if n == {n} {{ return 0 }}; " }).to_list().join("")
     let many = session.tested("fn f(n: Int) -> Int {{ {ifs}1 }}\ntest \"t\" {{ for n in 0..31 {{ print(f(n)) }} }}")
     assert(shown_problems(many.untested([])).ends_with("tests take 60 of the 60 ways it can go: split it into smaller functions"), "it says how to fix it")
+}
+
+test "a match that only says what each case is goes one way" {
+    let session = session([BASICS])
+    let types = "enum Kind {{ Row, Text(Str), Box(Size) }}\nenum Given {{ Line, Words(Str), Area {{ width: Int, of: Size }}, Two((Int, Str)) }}\nrecord Size {{ width: U32, height: U32 }}"
+    let given = "fn f(kind: Kind) -> Given {{\n    match kind {{\n        .Row => .Line,\n        .Text(s) => .Words(s),\n        .Box(b) => .Area {{ width: int(b.width), of: Size {{ height: 1, ..b }} }},\n    }}\n}}\n{types}"
+    assert_eq(session.missed(code: given, calls: ""), [(2, "the match")])
+    // Any of the arms.
+    assert_eq(session.missed(code: given, calls: "print(f(.Row))"), [])
+    assert_eq(session.missed(code: given, calls: "print(f(.Text(\"a\")))"), [])
+    // However many arms it has, it needs no test.
+    let arms = (0..40).iter().map(fn(n) { "{n} => \"{n}\", " }).to_list().join("")
+    let risk = session.tested("fn f(n: Int) -> Str {{ match n {{ {arms}_ => \"many\" }} }}").risks()[0]
+    assert_eq((risk.shown_complexity, risk.score, risk.ways), ("2", 6.0, 1))
+    for (body, ways) in [
+        ("0 => -1, _ => n", 1),
+        ("0 => (1, [n, 2]), _ => (n, [])", 1),
+        (r#"0 => { "none" }, _ => "{n} of them""#, 1),
+        ("0 => None, _ => Some(float(n))", 1),
+        // What an arm does is for a test to see.
+        ("0 => 1, _ => n + 1", 2),
+        ("0 => -n, _ => n", 2),
+        ("0 => 1, _ => g(n)", 2),
+        ("0 => Some(1), _ => Some(g(n))", 2),
+        ("0 => \"\", _ => \"{{g(n)}}\"", 2),
+        ("0 => 1, _ => [n][0]", 2),
+        // Not the conversion, but a function of its own.
+        ("0 => 1, _ => char(n)", 2),
+        ("0 => 1, _ => {{ return }}", 2),
+        ("0 => {{ print(1); 1 }}, _ => 2", 2),
+        ("0 => 1, _ => if n > 1 {{ 2 }} else {{ 3 }}", 4),
+        ("0 => 1, _ if n > 5 => 2, _ => 3", 4),
+        // The one inside only says what each is, but the one around it chooses that.
+        ("0 => 1, _ => match n {{ 1 => 2, _ => 3 }}", 3),
+    ] {
+        let one = session.tested("fn f(n: Int) {{ let _ = g(n) }}\nfn g(n: Int) -> Int {{ n }}\nfn h(n: Int, char: sync fn(Int) -> Int) -> Nil {{ let _ = char(n); let _ = match n {{ {body} }} }}").risks()[2]
+        assert_eq((body, one.name, one.ways), (body, "h", ways))
+    }
 }
 
 test "only the functions that someone wrote count, each by its name" {
@@ -121,6 +159,12 @@ test "the copies of a function with comptime parameters count together" {
     // Its complexity is that of the code as it is written, however many copies it has.
     let risk = session.tested("{code}\ntest \"t\" {{ f(1, 2); f(true, 2); f('c', 2) }}").risks()[0]
     assert_eq((risk.complexity, risk.ways, risk.taken), (3, 4, 2))
+    // A match counts as one way only if it says what each case is in every copy: here not in
+    // that of a Bool. An arm that any copy took is taken.
+    let table = "fn f<comptime T>(n: Int, _x: T) -> Int {{\n    match n {{\n        0 => 1,\n        _ => match T.kind {{ .Int => 2, _ => g(n) }},\n    }}\n}}\nfn g(n: Int) -> Int {{ n }}"
+    assert_eq(session.missed(code: table, calls: "print(f(5, 1))"), [])
+    assert_eq(session.missed(code: table, calls: "print(f(5, 1), f(6, true))"), [(3, "the arm")])
+    assert_eq(session.missed(code: table, calls: "print(f(0, 1), f(6, true))"), [])
     // One with no choice is covered if any copy is called.
     assert_eq(session.missed(code: r"fn f(n: Int, comptime by: Int) -> Int { n + by }", calls: "assert_eq(f(n: 1, by: 2), 3)"), [])
     // What each field gets is there once, and the comptime for is no loop.
