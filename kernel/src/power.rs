@@ -4,7 +4,7 @@
 //! with [`request`], and the kernel's own task (`main.rs`) does it once
 //! compiled code is saved.
 
-use crate::{psci, restart};
+use crate::{arch, cores, psci, restart};
 use core::sync::atomic::{AtomicU8, Ordering};
 use squire_kernel::machine::Machine;
 use squire_runtime::PowerChange;
@@ -40,8 +40,10 @@ pub fn requested() -> Option<PowerChange> {
     }
 }
 
-/// Make `change` now. Halts if the machine cannot.
+/// Make `change` now, with whatever other cores do cut off. Halts if the machine cannot.
 pub fn apply(change: PowerChange) -> ! {
+    arch::disable_irqs();
+    cores::halt_others();
     match change {
         PowerChange::Off => {
             psci::system_off();
@@ -52,5 +54,5 @@ pub fn apply(change: PowerChange) -> ! {
             restart::restart();
         }
     }
-    crate::arch::halt()
+    arch::halt()
 }

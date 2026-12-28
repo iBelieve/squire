@@ -7,7 +7,7 @@
 //!   treated as device memory, which is slow on real hardware and faults on
 //!   unaligned accesses, which Wasmtime makes.
 //! - W^X for the kernel: code is read-only, everything else non-executable.
-//! - Unmapped guard pages below the kernel stack and the exception stack.
+//! - Unmapped guard pages below each core's stacks.
 //! - Nothing at address 0: reading through null faults. Cranelift's code
 //!   counts on that to raise some of WebAssembly's traps, such as a call
 //!   through a null function reference, without a check of its own.
@@ -23,10 +23,15 @@
 //! is mapped there comes from the kernel's heap, so it is in the identity
 //! map too.
 //!
+//! Every core uses the same translation tables and settings (`cores.rs`), and
+//! what changes in the tables goes for all of them: the TLB maintenance here
+//! is for the whole inner shareable domain, which is every core.
+//!
 //! Guard pages around WebAssembly linear memories come later: native code
 //! checks every access to those explicitly for now.
 
 use crate::arch::{read_sysreg, write_sysreg};
+use crate::cores;
 use alloc::alloc::{Layout, alloc_zeroed};
 use core::arch::asm;
 use core::cell::UnsafeCell;
@@ -43,10 +48,7 @@ unsafe extern "C" {
     static __rodata_start: u8;
     static __rodata_end: u8;
     static __data_start: u8;
-    static __stack_guard: u8;
-    static __stack_bottom: u8;
-    static __stack_top: u8;
-    static __exception_stack_bottom: u8;
+    static __stacks_start: u8;
     static __kernel_end: u8;
 }
 
@@ -165,27 +167,27 @@ fn addr(symbol: &u8) -> usize {
     symbol as *const u8 as usize
 }
 
-/// Whether `va` is in the guard page below the kernel stack or the one below
-/// the exception stack (which sits right on top of the kernel stack).
-pub fn is_stack_guard(va: usize) -> bool {
-    // SAFETY: only the addresses of these linker symbols are taken.
-    let (guard, bottom, top, exception_bottom) = unsafe {
-        (
-            addr(&__stack_guard),
-            addr(&__stack_bottom),
-            addr(&__stack_top),
-            addr(&__exception_stack_bottom),
-        )
-    };
-    (guard..bottom).contains(&va) || (top..exception_bottom).contains(&va)
+/// The smallest data cache line, in bytes.
+fn dcache_line() -> usize {
+    // CTR_EL0.DminLine: log2 of its size, in words.
+    4 << ((read_sysreg!(ctr_el0) >> 16) & 0xf)
+}
+
+/// Write what is in `range` back to memory, where a core whose caches are off
+/// sees it.
+pub fn write_back(range: Range<usize>) {
+    for va in (range.start..range.end).step_by(dcache_line()) {
+        // SAFETY: cleaning writes dirty lines back; memory is unchanged.
+        unsafe { asm!("dc cvac, {}", in(reg) va, options(nostack)) };
+    }
+    crate::arch::data_sync_barrier();
 }
 
 /// Invalidate the data cache lines covering `range`, to the point of
 /// coherency, so no stale line from before the kernel started shadows memory
 /// the kernel wrote with the caches off.
 fn invalidate_dcache(range: Range<usize>) {
-    // CTR_EL0.DminLine: log2 of the smallest data cache line, in words.
-    let line = 4 << ((read_sysreg!(ctr_el0) >> 16) & 0xf);
+    let line = dcache_line();
     let mut va = range.start & !(line - 1);
     while va < range.end {
         // SAFETY: invalidating discards cached copies only; with the caches
@@ -200,20 +202,17 @@ fn invalidate_dcache(range: Range<usize>) {
 /// the kernel's own.
 pub fn init(machine: &Machine, framebuffer: Option<Range<usize>>) {
     // SAFETY: only the addresses of these linker symbols are taken.
-    let (kernel_start, text_end, rodata_start, rodata_end, data_start, guard, stack, stack_top) = unsafe {
+    let (kernel_start, text_end, rodata_start, rodata_end, data_start, stacks_start, kernel_end) = unsafe {
         (
             addr(&__kernel_start),
             addr(&__text_end),
             addr(&__rodata_start),
             addr(&__rodata_end),
             addr(&__data_start),
-            addr(&__stack_guard),
-            addr(&__stack_bottom),
-            addr(&__stack_top),
+            addr(&__stacks_start),
+            addr(&__kernel_end),
         )
     };
-    // SAFETY: as above.
-    let (exception_stack, kernel_end) = unsafe { (addr(&__exception_stack_bottom), addr(&__kernel_end)) };
     let ram = machine.ram.as_slice();
     let kernel_ram = ram
         .iter()
@@ -225,12 +224,11 @@ pub fn init(machine: &Machine, framebuffer: Option<Range<usize>>) {
         (kernel_ram.start, kernel_start, Permissions::DATA),
         (kernel_start, text_end, Permissions::CODE),
         (rodata_start, rodata_end, Permissions::READ_ONLY),
-        (data_start, guard, Permissions::DATA),
-        // The stack guard pages stay unmapped.
-        (stack, stack_top, Permissions::DATA),
-        (exception_stack, kernel_end, Permissions::DATA),
+        (data_start, stacks_start, Permissions::DATA),
         (kernel_end, kernel_ram.end, Permissions::DATA),
     ];
+    // The guard pages between the stacks stay unmapped.
+    let stacks = cores::stack_memory().map(|r| (r.start, r.end, Permissions::DATA));
     let other_ram = ram
         .iter()
         .filter(|r| *r != kernel_ram)
@@ -245,6 +243,7 @@ pub fn init(machine: &Machine, framebuffer: Option<Range<usize>>) {
     let framebuffer = framebuffer.map(|r| (r.start, r.end, Permissions::FRAMEBUFFER));
     for (start, end, perms) in regions
         .into_iter()
+        .chain(stacks)
         .chain(other_ram)
         .chain(devices)
         .chain(framebuffer)
@@ -362,7 +361,7 @@ pub fn is_writable(va: usize) -> bool {
     read_sysreg!(par_el1) & 1 == 0
 }
 
-/// TLB maintenance on this core, for an [`AddressSpace`] whose addresses
+/// TLB maintenance, on every core, for an [`AddressSpace`] whose addresses
 /// are from `base` on.
 struct CpuTlb {
     base: usize,
@@ -391,7 +390,7 @@ impl Tlb for CpuTlb {
     fn in_use(&mut self, range: Range<usize>) -> bool {
         // The code runs from the kernel image and touches only the tables
         // (in the image too) and its stack, which may be a fiber's stack
-        // on the heap.
+        // on the heap. The other cores stand still, on stacks in the image.
         let sp: usize;
         // SAFETY: reads the stack pointer only.
         unsafe { asm!("mov {}, sp", out(reg) sp, options(nomem, nostack)) };
@@ -407,19 +406,22 @@ impl Tlb for CpuTlb {
 }
 
 /// Change the permissions of `range`, which must be page aligned and in
-/// RAM. IRQs stay masked meanwhile: splitting a block unmaps it for a
-/// moment, and an interrupt handler must not find its data gone.
-fn protect(range: Range<usize>, perms: Permissions) -> Result<(), paging::MapError> {
+/// RAM, then run `then`. Meanwhile the other cores stand still, and this one
+/// takes no interrupts: splitting a block unmaps it for a moment, and nobody
+/// must find their data gone.
+fn protect(range: Range<usize>, perms: Permissions, then: impl FnOnce()) -> Result<(), paging::MapError> {
+    // Waiting for this lock, a core takes interrupts, so it can be stopped.
     let mut space = SPACE.lock();
     let space = space.as_mut().expect("mmu::init not called");
-    let daif = crate::arch::mask_irqs();
-    let result = space.protect(range.start, range.len(), perms, &mut CpuTlb { base: 0 });
-    crate::arch::restore_irqs(daif);
-    result
+    cores::with_others_stopped(|| {
+        let result = space.protect(range.start, range.len(), perms, &mut CpuTlb { base: 0 });
+        then();
+        result
+    })
 }
 
 /// Make `range` executable code: read-only and executable, with the
-/// instruction cache seeing what was written there. `range` must be page
+/// instruction caches seeing what was written there. `range` must be page
 /// aligned, in the heap, and owned by the caller, who must not write to it
 /// until [`make_data`].
 pub fn make_executable(range: Range<usize>) -> Result<(), paging::MapError> {
@@ -428,26 +430,23 @@ pub fn make_executable(range: Range<usize>) -> Result<(), paging::MapError> {
     }
     // The code was written through the data cache: clean it to the point
     // of unification, where instruction fetches see it.
-    // CTR_EL0.DminLine: log2 of the smallest data cache line, in words.
-    let line = 4 << ((read_sysreg!(ctr_el0) >> 16) & 0xf);
-    let mut va = range.start;
-    while va < range.end {
+    for va in range.clone().step_by(dcache_line()) {
         // SAFETY: cleaning writes dirty lines back; memory is unchanged.
         unsafe { asm!("dc cvau, {}", in(reg) va, options(nostack)) };
-        va += line;
     }
     // SAFETY: a barrier only.
     unsafe { asm!("dsb ish", options(nostack)) };
-    protect(range, Permissions::CODE)?;
-    // Drop stale instructions (this memory may have held other code), and
-    // make this core fetch afresh.
-    // SAFETY: invalidating the instruction cache only costs refetches.
-    unsafe { asm!("ic iallu", "dsb ish", "isb", options(nostack)) };
-    Ok(())
+    protect(range, Permissions::CODE, || {
+        // Drop stale instructions (this memory may have held other code), on
+        // every core. This one fetches afresh from here on, and the others
+        // do once they go on.
+        // SAFETY: invalidating the instruction caches only costs refetches.
+        unsafe { asm!("ic ialluis", "dsb ish", "isb", options(nostack)) };
+    })
 }
 
 /// Make code from [`make_executable`] plain data again: read/write, never
 /// executable. Nothing may run from it any more.
 pub fn make_data(range: Range<usize>) -> Result<(), paging::MapError> {
-    protect(range, Permissions::DATA)
+    protect(range, Permissions::DATA, || {})
 }

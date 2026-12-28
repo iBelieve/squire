@@ -77,7 +77,7 @@ struct Registered {
 impl Registered {
     /// Whether it still counts: someone holds it, and it is not done.
     fn alive(&self) -> bool {
-        self.callee.strong_count() > 0 && !self.done.load(Ordering::Relaxed)
+        self.callee.strong_count() > 0 && !self.done.load(Ordering::Acquire)
     }
 }
 
@@ -412,10 +412,10 @@ impl Context {
     /// instance that takes its place after a trap.
     pub(crate) async fn spawn(&self, running: &Running, args: Vec<String>) -> Result<(), String> {
         let callee = &running.callee;
-        callee.run_in_background(&self.scheduler, args).await?;
-        // (Its `run` cannot be over yet: that is told on the scheduler's next
-        // pass, at the earliest.)
+        let locked = callee.run_in_background(&self.scheduler, args).await?;
+        // Before it is told that its `run` is over, which takes the lock.
         running.spawned.store(true, Ordering::Relaxed);
+        drop(locked);
         Ok(())
     }
 
@@ -426,11 +426,14 @@ impl Context {
     async fn app(&self, running: &Running) -> Result<App, String> {
         let mut live = running.callee.lock_owned().await;
         if let Some(time) = live.starts_at() {
-            drop(live);
-            self.scheduler.sleep_until(time).await;
-            // (Whoever starts it may come after this, and locks it as it does.)
-            squire_sched::yield_now().await;
-            live = running.callee.lock_owned().await;
+            // (Whoever starts it may lock it after this does. Once it did, there
+            // is no such time, or a later one, if that failed.)
+            while live.starts_at() == Some(time) {
+                drop(live);
+                self.scheduler.sleep_until(time).await;
+                squire_sched::yield_now().await;
+                live = running.callee.lock_owned().await;
+            }
         }
         if live.runs_in_background() {
             return Err(format!("{} runs in the background already", running.name));
@@ -890,11 +893,12 @@ impl Supervisor<Guest> for Supervise {
             Err(_) if recipe.stop.load(Ordering::Relaxed) => {}
             Err(e) => platform.report(&format!("wasm: {name} failed: "), e),
         }
-        recipe.output.end(end);
         recipe.spawned.store(false, Ordering::Relaxed);
         if let Some(done) = &recipe.done {
-            done.store(true, Ordering::Relaxed);
+            done.store(true, Ordering::Release);
         }
+        // Last, as whoever waits for this may start another of its name.
+        recipe.output.end(end);
     }
 }
 
@@ -922,7 +926,7 @@ pub(crate) mod tests {
     use squire_sched::Signal;
     use squire_virtio::{Dma, Mmio, Region};
 
-    /// A platform, an interrupt and DMA memory that do nothing.
+    /// A platform, a clock, an interrupt and DMA memory that do nothing.
     pub(crate) struct Nothing;
 
     /// A virtio transport whose registers all read as this.
@@ -932,10 +936,13 @@ pub(crate) mod tests {
         fn now_ns(&self) -> u64 {
             0
         }
-        fn idle(&self, _: Option<u64>) {}
+        fn idle(&self, _: usize, _: Option<u64>, _: &dyn Fn() -> bool) {}
     }
 
     impl Platform for Nothing {
+        fn now_ns(&self) -> u64 {
+            0
+        }
         fn log(&self, _: core::fmt::Arguments<'_>) {}
         fn guest_line(&self, _: &str, _: &str) {}
         fn report(&self, _: &str, _: &str) {}

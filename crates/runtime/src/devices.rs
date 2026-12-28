@@ -33,10 +33,10 @@ pub trait DeviceIo: Sync {
     /// device's [`Register`]s, and readable.
     fn read32(&self, offset: u32) -> u32;
 
-    /// Write `value` to the 32-bit register at byte `offset`. The offset is
-    /// one of the device's [`Register`]s, and `value` only has bits it may
-    /// write.
-    fn write32(&self, offset: u32, value: u32);
+    /// Write `values` to the 32-bit register at byte `offset`, one after the
+    /// other, with nothing in between. The offset is one of the device's
+    /// [`Register`]s, and the values only have bits it may write.
+    fn write32(&self, offset: u32, values: &[u32]);
 }
 
 /// A device's interrupt line, which only the platform can mask.
@@ -234,7 +234,7 @@ impl Drop for Claim {
 }
 
 /// The most values `write32-each` writes in one call. It runs without a
-/// break (no other task runs meanwhile), so it has to be short.
+/// break (no other task gets its core meanwhile), so it has to be short.
 pub const MAX_EACH: usize = 4096;
 
 /// Whether the driver may write `value` to `register` of `device`.
@@ -307,7 +307,7 @@ impl mmio::HostRegisters for Guest {
         let device = self.device(Slot(registers.rep()))?;
         let register = device.register(offset)?;
         check_write(device, register, value)?;
-        device.io()?.write32(offset, value);
+        device.io()?.write32(offset, &[value]);
         Ok(())
     }
 
@@ -324,10 +324,7 @@ impl mmio::HostRegisters for Guest {
         for &value in &values {
             check_write(device, register, value)?;
         }
-        let io = device.io()?;
-        for value in values {
-            io.write32(offset, value);
-        }
+        device.io()?.write32(offset, &values);
         Ok(())
     }
 
@@ -369,14 +366,10 @@ mod tests {
 
     struct NoPlatform;
 
-    impl squire_sched::Clock for NoPlatform {
+    impl crate::Platform for NoPlatform {
         fn now_ns(&self) -> u64 {
             0
         }
-        fn idle(&self, _: Option<u64>) {}
-    }
-
-    impl crate::Platform for NoPlatform {
         fn log(&self, _: core::fmt::Arguments<'_>) {}
         fn guest_line(&self, _: &str, _: &str) {}
         fn report(&self, _: &str, _: &str) {}
@@ -394,7 +387,7 @@ mod tests {
         fn read32(&self, _: u32) -> u32 {
             0
         }
-        fn write32(&self, _: u32, _: u32) {}
+        fn write32(&self, _: u32, _: &[u32]) {}
     }
 
     impl Interrupt for FakeIo {

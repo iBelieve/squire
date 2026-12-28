@@ -47,7 +47,7 @@ use wasmtime::{Collector, Config};
 /// collector cannot (they leak until the store goes), and allocates by
 /// bumping a pointer. The cost: only half of a GC heap holds objects at a
 /// time, and a collection copies every live object at once, in Wasmtime's
-/// code, which nothing preempts: on Squire's one CPU, nothing else runs
+/// code, which nothing preempts: nothing else runs on that core
 /// until it is done (a GC heap at its 64 MiB limit holds at most 32 MiB of
 /// live objects to copy). Part of
 /// [`Tier::fingerprint`], since Wasmtime's `Debug` for [`Config`] leaves the

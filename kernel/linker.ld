@@ -13,9 +13,6 @@ ENTRY(_start)
 
 __link_address = 0x40200000;
 
-STACK_SIZE = 512K;
-EXCEPTION_STACK_SIZE = 64K;
-
 SECTIONS
 {
     . = __link_address;
@@ -60,22 +57,11 @@ SECTIONS
         __bss_end = .;
     }
 
-    /*
-     * Stacks, each with an unmapped guard page below it so an overflow
-     * faults instead of corrupting what lies below. The kernel runs on the
-     * boot stack (SP_EL0); exceptions run on their own stack (SP_EL1).
-     */
-    .stack (NOLOAD) : ALIGN(4096) {
-        __stack_guard = .;
-        . += 4096;
-        __stack_bottom = .;
-        . += STACK_SIZE;
-        __stack_top = .;
-        __exception_stack_guard = .;
-        . += 4096;
-        __exception_stack_bottom = .;
-        . += EXCEPTION_STACK_SIZE;
-        __exception_stack_top = .;
+    /* Each core's stacks (`STACKS` in cores.rs). */
+    .stacks (NOLOAD) : ALIGN(4096) {
+        __stacks_start = .;
+        KEEP(*(.stacks))
+        __stacks_end = .;
     }
 
     . = ALIGN(4096);

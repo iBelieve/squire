@@ -130,9 +130,12 @@ mod capabilities {
     });
 }
 
-/// What the runtime needs from wherever it runs: a console, and a clock to
-/// schedule by.
-pub trait Platform: squire_sched::Clock {
+/// What the runtime needs from wherever it runs, on every core: a console,
+/// and clocks.
+pub trait Platform: Sync {
+    /// Nanoseconds since the machine started, as the scheduler's clock has it.
+    fn now_ns(&self) -> u64;
+
     /// Print a line of the runtime's own.
     fn log(&self, line: fmt::Arguments<'_>);
 
