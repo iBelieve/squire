@@ -143,3 +143,24 @@ test "generic functions that a failed input defined again hold resources too" {
     ], more: [lend])
     assert_eq(shown.last(), Some(["box", "drop 2", "1 : Int"]))
 }
+
+test "copies of functions with a comptime parameter hold resources that a later input gives them" {
+    let shown = shown_at_prompt([
+        "resource File {{ n: Int }}\nfn File.drop(self) {{ print(\"drop {{self.n}}\") }}",
+        "resource Box<T> {{ v: T }}\nfn Box<T>.drop(self) -> Nil {{ print(\"box\") }}\nfn Box<T>.inside(self) -> lent T {{ self.v }}\nfn seen<T>(_x: T) -> Int {{ 1 }}",
+        "fn put<T>(own v: T, comptime n: Int) -> Int {{ let b = Box {{ v }}; n + seen(b.inside()) }}\nfn two<T>(own x: T, comptime n: Int) -> (Int, T, T) {{ (n, x, x) }}",
+        "fn on<T>(own v: T) -> Int {{ put(v, n: 4) }}\nfn both<T>(own v: T) -> (Int, T, T) {{ two(v, n: 4) }}",
+        "put(File {{ n: 2 }}, n: 3)",
+        "on(File {{ n: 3 }})",
+        "two(1, n: 3).0",
+        "two(File {{ n: 4 }}, n: 3).0",
+        "both(File {{ n: 4 }}).0",
+    ])
+    assert_eq(shown.iter().skip(4).to_list(), [
+        ["box", "drop 2", "4 : Int"],
+        ["box", "drop 3", "5 : Int"],
+        ["3 : Int"],
+        ["two cannot take a resource (File): on line 2, x was moved on line 2, so it cannot be used after that (in two for 3 (2))"],
+        ["both cannot take a resource (File): on line 2, it passes one to two for 4, which cannot"],
+    ])
+}

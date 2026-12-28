@@ -14,6 +14,8 @@
 use @/changes/Input
 use @/checker/Checker
 use @/const_patterns/value_of
+use @/generic/Instance
+use @/known/TypeParam
 use @/lexer/Pos
 use @/notes/{Filled, FunctionNote, Note}
 use @/tree/{Arg, Arm, CaseName, Claim, Expr, ExprKind, FieldPattern, FieldValue, Function, Generic, Integer, Maker, Name, Needed, Op, Param, Part, Pattern, Stmt, StmtKind, Type}
@@ -24,8 +26,9 @@ use @/types/{NEVER, Ty, WIDTHS, Width, width_named}
 use @/walk/calls
 
 /// A call of a function with a comptime type parameter, `of`: the name it calls it
-/// by, which its copy's is then, and what the checker notes about the call.
-pub record ComptimeCall { of: Str, name: Name, note: Note, given: List<Option<Fixed>>, at: Pos }
+/// by, which its copy's is then, and what the checker notes about the call. `instances`
+/// are the type arguments chosen for `of`.
+pub record ComptimeCall { of: Str, name: Name, note: Note, given: List<Option<Fixed>>, instances: List<Instance>, at: Pos }
 
 /// What the checker knows of the functions with a comptime type parameter.
 pub class Comptime {
@@ -111,10 +114,27 @@ fn Checker.not_comptime_now(self, kind: StmtKind) {
 }
 
 /// Note the call of `name`, if it is of a function with a comptime type parameter: it
-/// calls a copy, once what its types are is known.
-pub fn Checker.note_comptime_call(self, name: Name, note: Note, args: List<Arg>, at: Pos) {
-    if !self.is_trial && self.local(name.means) is None && self.comptime.fns.contains_key(name.means) {
-        self.comptime.calls.push(ComptimeCall { of: name.means, name, note, given: self.given_here(name.means, note, args), at })
+/// calls a copy, once what its types are is known. The type arguments chosen for it are the
+/// `instances` from `first` on, before those of its arguments' code.
+pub fn Checker.note_comptime_call(self, name: Name, note: Note, args: List<Arg>, at: Pos, first: Int) {
+    if self.is_trial || self.local(name.means) is Some(_) {
+        return nil
+    }
+    let Some((def, _)) = self.comptime.fns.get(name.means) else { return nil }
+    let instances = self.instances.iter().skip(first).take(def.generics.len()).to_list()
+    self.comptime.calls.push(ComptimeCall { of: name.means, name, note, given: self.given_here(name.means, note, args), instances, at })
+}
+
+/// Note the resources that `call`, which calls a copy now, gives that for its type parameters:
+/// those of its function that are not comptime. A copy has the code that says whether it can take
+/// them (generic.sq), and that of a comptime one's type is checked with it.
+pub fn Checker.note_copy_given(self, call: ComptimeCall) {
+    let (def, _) = self.comptime.fns[call.of]
+    let kept = def.generics.iter().zip(call.instances).filter(fn(one) { !one.0.comptime })
+    for (param, (_, one)) in kept.enumerate() {
+        if self.is_affine(one.ty) {
+            self.given.push(Instance { of: TypeParam { function: call.name.means, param, ..one.of }, ..one })
+        }
     }
 }
 

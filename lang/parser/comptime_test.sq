@@ -111,3 +111,16 @@ test "what a copy knows of its type" {
         ("fn f<comptime T>(x: T) -> Bool {{ x.is(y) }}\nprint(f(1))", "1:36: Int has no method is: fn Int.is(self) defines one (in f for Int)"),
     ])
 }
+
+// Door is a resource. A call gives it to a copy, whose code says whether that can take one.
+test "copies that are given a resource" {
+    let door = "resource Door {{ n: Int }}"
+    all_answer([
+        ("{door}\nfn two<T>(own x: T, comptime n: Int) -> Nil {{ print(n); let p = (x, x); drop(p) }}\ntwo(Door {{ n: 1 }}, n: 3)", "3:1: two cannot take a resource (Door): on line 2, x was moved on line 2, so it cannot be used after that (in two for 3)"),
+        ("{door}\nfn two<comptime A, B>(_a: A, own b: B) -> (B, B) {{ (b, b) }}\nlet d = two(1, Door {{ n: 1 }})", "3:9: two cannot take a resource (Door): on line 2, b was moved on line 2, so it cannot be used after that (in two for Int)"),
+        ("{door}\nfn some<T>(x: T, comptime keep: Bool) -> Option<T> {{ if keep {{ Some(x) }} else {{ None }} }}\nfn go() {{ let d = Door {{ n: 1 }}; print(some(d, keep: false) is Some(_), some(1, keep: true)) }}", "3:40: some cannot take a resource (Door): on line 2, x is lent to this function, which cannot keep it or give it away: take it with own x (in some for false)"),
+        ("{door}\nfn two<T>(own x: T, comptime n: Int) -> Nil {{ print(n); let p = (x, x); drop(p) }}\nfn on<U>(own u: U) -> Nil {{ two(u, n: 3) }}\non(Door {{ n: 1 }})", "4:1: on cannot take a resource (Door): on line 3, it passes one to two for 3, which cannot"),
+        ("{door}\nfn two<T>(own x: T) -> (T, T) {{ (x, x) }}\nfn on<U>(own u: U, comptime n: Int) -> Nil {{ print(n); let p = two(u); drop(p) }}\non(Door {{ n: 1 }}, n: 3)", "4:1: on cannot take a resource (Door): on line 3, it passes one to two, which cannot (in on for 3)"),
+        ("{door}\nfn id<comptime T>(own x: T) -> T {{ x }}\nfn same<comptime A, B>(_a: A, own b: B) -> B {{ b }}\nfn on<U>(own u: U) -> U {{ same(1, u) }}\nprint(id(Door {{ n: 1 }}).n, same(\"a\", same(2, Door {{ n: 2 }})).n, on(Door {{ n: 3 }}).n)", "resource Door; id: fn<T>(T) -> T; same: fn<A, B>(A, B) -> B; on: fn<U>(U) -> U"),
+    ])
+}

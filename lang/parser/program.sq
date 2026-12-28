@@ -4,6 +4,7 @@ use @/rules/is_check
 use @/auto_traits/{Generics, Looked, auto_named}
 use @/changes/Input
 use @/checker/{Checker, User, earliest}
+use @/comptime/ComptimeCall
 use @/defers/WAIT
 use @/effects/Provisional
 use @/flow/{Interfaces, NOTHING_KNOWN}
@@ -193,21 +194,25 @@ fn Checker.copies_of_comptime(self, input: Input, found: Option<Wrong>) -> Resul
         self.unknowns.settle()
         for call in replace(self.comptime.calls, []) {
             // A call checked twice is in the list twice.
-            if call.name.means != call.of {
-                continue
+            if call.name.means == call.of {
+                self.call_copy(input, call, found)?
             }
-            self.at = call.at
-            let (name, made) = self.copy_for(call)?
-            call.name.means = name
-            if let Some(copy) = made {
-                self.in_fieldless_copy = copy.fieldless
-                let result = self.check_copy(input, of: call.of, stmt: copy.stmt, found)
-                self.in_fieldless_copy = false
-                result?
-            }
+            self.note_copy_given(call)
         }
     }
     Ok(nil)
+}
+
+/// Have `call` call its copy, which is made and checked if it is new.
+fn Checker.call_copy(self, input: Input, call: ComptimeCall, found: Option<Wrong>) -> Result<Nil, Str> {
+    self.at = call.at
+    let (name, made) = self.copy_for(call)?
+    call.name.means = name
+    let Some(copy) = made else { return Ok(nil) }
+    self.in_fieldless_copy = copy.fieldless
+    let result = self.check_copy(input, of: call.of, stmt: copy.stmt, found)
+    self.in_fieldless_copy = false
+    result
 }
 
 /// Check a copy of a function with comptime type parameters, which follows the
