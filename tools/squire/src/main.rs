@@ -773,6 +773,9 @@ mod tests {
             (1, 1, "world-export"),
             "{found:?}"
         );
+        // A method called `calls` is no fake's log, though the file does not say its interfaces.
+        let stats = "world squire:console/app\nclass Stats { let n: Int }\nfn Stats.calls(self) -> Int { self.n }\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(\"{[Stats { n: 1 }].iter().map(Stats.calls).sum()}\")\n    Ok(nil)\n}\n";
+        assert_eq!(check_source(stats, &wit()).unwrap(), []);
         // A world that is not there.
         let found = check_source("world squire:nope/none\n", &wit()).unwrap();
         assert_eq!((found.len(), found[0].line), (1, 1), "{found:?}");

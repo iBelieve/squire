@@ -240,7 +240,7 @@ pub fn Writer.placed(self, stmts: List<Placed>) {
 /// The fakes of a program.
 pub fn Writer.faked(self, program: Program) {
     self.count(program.fakes.len())
-    for Faked { name, at, end, fns, types, says_available } in program.fakes {
+    for Faked { name, at, end, fns, types, says_available, is_read } in program.fakes {
         self.text(name)
         self.pos(at)
         self.put(end)
@@ -255,6 +255,7 @@ pub fn Writer.faked(self, program: Program) {
             self.flag(ty.is_resource)
         }
         self.flag(says_available)
+        self.flag(is_read)
     }
     self.flag(program.has_fakes)
     self.count(program.passed_on.len())
@@ -280,7 +281,7 @@ pub fn Writer.blocks(self, file: File, docs: List<Doc>) {
 
 pub fn Writer.mentions(self, mentions: List<Mention>) {
     self.count(mentions.len())
-    for Mention { at, of, name, tested } in mentions {
+    for Mention { at, of, name, tested, .. } in mentions {
         self.pos(at)
         self.text(of)
         self.text(name)

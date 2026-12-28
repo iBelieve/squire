@@ -119,8 +119,9 @@ pub enum ContractKind {
 pub record Doc { of: Str, text: Str }
 
 /// `Clock.now` or `available Clock` in the code, `Clock`
-/// being an interface or a type, and whether it is a test's or a fake's.
-pub record Mention { at: Pos, of: Str, name: Str, tested: Bool }
+/// being an interface or a type, and whether it is a test's or a fake's. Or `Clock.calls`,
+/// the log of a fake.
+pub record Mention { at: Pos, of: Str, name: Str, tested: Bool, is_log: Bool = false }
 
 /// Statements in braces are a list of these.
 pub record Stmt {

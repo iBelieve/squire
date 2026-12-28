@@ -51,13 +51,34 @@
 //! that comes along with it (`Buffer`, with a device whose queues take
 //! them). Each function must be as the interface has it, with the names
 //! calls give; the interface's defaults are its own. It can leave
-//! some out, and calling one of those fails the test. Its `const`s, `let`s
+//! some out, and calling one of those that give something fails the test. Its `const`s, `let`s
 //! and `var`s are the file's, for tests to set and look at, and start anew
 //! for each test, before the file's own `let`s, which can call the fake. So
 //! what they start as can use the file's `const`s, but none of its `let`s. A
 //! function the interface does not have (`fn answer`) is a helper for the
 //! tests, `Clock.answer(...)`. An async function's fake lets other tasks run
 //! before it starts, as a call to another component does.
+//!
+//! A fake's functions need not say the interface's types: one that says none
+//! has those, and only the parameters it wants, by the interface's names. And
+//! one that has nothing to say but that all went well, with `Nil` or
+//! `Result<Nil, E>`, can be left out: calls of it do nothing. `Pointer.calls` is
+//! the log of a fake: every call of it, in order, each a case of the enum
+//! `Pointer.Call` with what it was given (`crate::fakes`).
+//!
+//! ```text
+//! fake Pointer {
+//!     var moves: List<PointerEvent> = []
+//!     fn read() { Ok(take(moves)) }
+//! }
+//!
+//! test "it draws where the pointer is" {
+//!     moves = [PointerEvent { x: 4, y: 2, buttons: 0 }]
+//!     await step()?
+//!     assert_eq(Pointer.calls, [.Read { timeout_ns: 0 }])
+//!     assert(Display.calls.iter().any(fn(call) { call is .Draw { x: 4, .. } }), "it draws")
+//! }
+//! ```
 //!
 //! Fakes are no part of what a file builds to, and no code outside tests can
 //! use what is in one: a file with fakes is checked without them and its

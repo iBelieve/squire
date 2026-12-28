@@ -38,19 +38,12 @@ provide Alarm {
     }
 }
 
-fake Timer {
-    var waited: U64 = 0
-
-    fn wait_for(how_long: U64) {
-        waited += how_long
-        await yield_now()
-    }
-}
+fake Timer {}
 
 test "it rings after as long as it was asked to wait" {
     let left = await at_once([fn() { await Alarm.ring_in("a", 2) }, fn() { Alarm.asleep() }, fn() { await Alarm.ring_in("b", 3) }])
     assert_eq(left, [Ok(u32(1)), Ok(u32(1)), Ok(u32(0))])
-    assert_eq(waited, 5_000_000)
+    assert_eq(Timer.calls, [.WaitFor { ns: 2_000_000 }, .WaitFor { ns: 3_000_000 }])
 }
 
 test "it is quiet once the last has rung" {

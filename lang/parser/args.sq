@@ -1,5 +1,6 @@
 // The arguments of a call: which parameter each is for, and those left out.
 use @/checker/Checker
+use @/fakes/NOTING
 use @/known/Slot
 use @/notes/{Filled, Note}
 use @/tree/{Arg, CaseName, Expr, FieldValue, Name}
@@ -126,8 +127,9 @@ fn Checker.defaults_of(self, f: Str, slots: List<Slot>, from: Int, to: Int) -> R
 /// What to call argument `i` of `f` in an error: by its name if calls have to give it,
 /// or else by its place.
 pub fn argument(f: Str, i: Int, slots: Option<List<Slot>>) -> Str {
+    let whose = f.replace(from: NOTING, to: "")
     if let Some(known) = slots and let Some(slot) = known.get(i) and slot.named() {
-        return "the argument {slot.name} of {f}"
+        return "the argument {slot.name} of {whose}"
     }
-    "argument {i + 1} of {f}"
+    "argument {i + 1} of {whose}"
 }

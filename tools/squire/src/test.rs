@@ -843,7 +843,7 @@ mod tests {
     #[test]
     fn fakes_stand_in_for_interfaces() {
         let clock = "fake Clock {\n    var time = u64(7)\n    fn now() -> U64 { time += u64(1); time }\n}\n";
-        let tests = "test \"asks\" {\n    assert_eq(await ask(\"ab\")?, bytes(3))\n    assert_eq(log, [\"ab got 2\", \"ab dropped\"])\n    assert_eq(start, u64(8))\n}\ntest \"anew\" {\n    assert_eq(await ask(\"\"), Err(\"no host\"))\n    assert_eq(log.len(), 0)\n    assert_eq(Clock.now(), u64(9))\n}\ntest \"lacks\" {\n    let c = await Egress.connect(\"a\", u16(1))?\n    c.close()?\n}\n";
+        let tests = "test \"asks\" {\n    assert_eq(await ask(\"ab\")?, bytes(3))\n    assert_eq(log, [\"ab got 2\", \"ab dropped\"])\n    assert_eq(start, u64(8))\n}\ntest \"anew\" {\n    assert_eq(await ask(\"\"), Err(\"no host\"))\n    assert_eq(log.len(), 0)\n    assert_eq(Clock.now(), u64(9))\n}\ntest \"lacks\" {\n    let c = await Egress.connect(\"a\", u16(1))?\n    print(c.is_quiet())\n}\n";
         for source in [
             format!("{clock}{EGRESS}{tests}"),
             format!("{tests}{EGRESS}{clock}"),
@@ -851,7 +851,7 @@ mod tests {
             let shown = run(with_egress(&source));
             assert_eq!(shown[..2], ["ok    : asks", "ok    : anew"]);
             assert!(
-                shown[2].contains("a test cannot call Egress.Connection.close: its fake does not have it"),
+                shown[2].contains("a test cannot call Egress.Connection.is_quiet: its fake does not have it"),
                 "{shown:?}"
             );
             assert!(!shown[2].contains("differ"), "{shown:?}");
@@ -910,6 +910,85 @@ test "all" { assert_eq(all(), "40 Size {{ w: 1 }} 3 deep 7 quill") }
         for source in [format!("{EGRESS}{fakes}{test}"), format!("{test}{fakes}{EGRESS}")] {
             assert_eq!(run(with_egress(&source)), ["ok    : t", "ok    : anew"]);
         }
+    }
+
+    /// A fake's log has every call of it, in order: also of the functions it leaves out, and of
+    /// its resources, by their numbers.
+    #[test]
+    fn a_fake_records_its_calls() {
+        let wit = std::env::temp_dir().join(format!("squire-fake-calls-{}", std::process::id()));
+        std::fs::create_dir_all(&wit).unwrap();
+        let net = "package test:net@0.1.0;\ninterface net {\n  record head { name: string, tags: list<string> }\n  resource tcp-conn { constructor(host: string); write: async func(data: list<u8>, head: head) -> result<_, string>; beside: func(other: borrow<tcp-conn>) -> bool; mark: func(); }\n  connect: async func(host: string, port: u16) -> result<tcp-conn, string>;\n  hosts: func() -> list<string>;\n  note: func(what: option<list<string>>, sizes: list<u32>);\n  wait: async func(ns: u64);\n  give: func(conn: tcp-conn, conns: list<tcp-conn>) -> result<_, string>;\n  pick: func(self-made: bool, tcp-conn: u8) -> u8;\n  resource %record { stop: func(bytes: list<u8>, %list: list<u32>); }\n  record-stop: func();\n  open: func() -> %record;\n}\n";
+        std::fs::write(wit.join("net.wit"), net).unwrap();
+        let console = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit/console.wit");
+        std::fs::copy(console, wit.join("console.wit")).unwrap();
+        let source = r#"use test:net/Net
+fn go() -> Result<Nil, Str> {
+    let a = await Net.connect("a", port: 1)?
+    let b = await Net.connect("b", port: 2)?
+    var data = bytes("hi")
+    await b.write(data, Net.Head { name: "n", tags: ["t"] })?
+    data.push(33)
+    await a.write(data, Net.Head { name: "m", tags: [] })?
+    if a.beside(b) { b.mark() }
+    var sizes = [u32(1)]
+    Net.note(Some(Net.hosts()), sizes)
+    sizes.push(2)
+    await Net.wait(5)
+    let _ = Net.pick(self_made: true, tcp_conn: 3)
+    let open = Net.open()
+    open.stop(bytes("end"), list: [7])
+    Net.record_stop()
+    Net.give(a, [b, Net.TcpConn("c")])
+}
+fn run(_args: List<Str>) -> Result<Nil, Str> { await go() }
+fake Net {
+    resource TcpConn { host: Str }
+    fn TcpConn.new(host) { TcpConn { host } }
+    fn TcpConn.beside(self, other) { self.host != other.host }
+    fn connect(host) { if host == "" { Err("no host") } else { Ok(TcpConn { host }) } }
+    fn hosts() { ["a", "b"] }
+    fn pick(_: Bool, tcp_conn: U8) -> U8 { tcp_conn }
+    resource Record {}
+    fn open() { Net.Record {} }
+}
+test "calls" {
+    await go()?
+    let head = Net.Head { name: "n", tags: ["t"] }
+    assert_eq(Net.calls, [
+        .Connect { host: "a", port: 1 },
+        .Connect { host: "b", port: 2 },
+        .TcpConnWrite { tcp_conn: 2, data: bytes("hi"), head },
+        .TcpConnWrite { tcp_conn: 1, data: bytes("hi!"), head: Net.Head { name: "m", tags: [] } },
+        .TcpConnBeside { tcp_conn: 1, other: 2 },
+        .TcpConnMark { tcp_conn: 2 },
+        .Hosts,
+        .Note { what: Some(["a", "b"]), sizes: [1] },
+        .Wait { ns: 5 },
+        .Pick { self_made: true, tcp_conn: 3 },
+        .Open,
+        .RecordStop { record_: 1, bytes: bytes("end"), list: [7] },
+        .RecordStop_,
+        .TcpConnNew { host: "c" },
+        .Give { conn: 1 },
+    ])
+    Net.calls = []
+    Net.note(None, [])
+    let log: List<Net.Call> = list(Net.calls)
+    assert_eq(log.len(), 1)
+    assert(Net.calls[0] is .Note { what: None, .. }, "it is the only one")
+}
+test "anew" {
+    assert_eq(Net.calls.len(), 0)
+    assert_eq(await Net.connect("", port: 1).map(fn(_) { nil }), Err("no host"))
+    let c = Net.TcpConn("c")
+    c.mark()
+    assert_eq(Net.calls, [.Connect { host: "", port: 1 }, .TcpConnNew { host: "c" }, .TcpConnMark { tcp_conn: 1 }])
+}
+"#;
+        let shown = run_in(Source::from(source), wit.clone());
+        std::fs::remove_dir_all(&wit).unwrap();
+        assert_eq!(shown, ["ok    : calls", "ok    : anew"]);
     }
 
     /// What is wrong with a fake, each at its place.
@@ -974,10 +1053,32 @@ test "all" { assert_eq(all(), "40 Size {{ w: 1 }} 3 deep 7 quill") }
                 "fake Clock {\n    var time = 1\n}\nfn f() { print(time) }",
                 "4:16[undefined]: time is not defined",
             ),
+            (
+                "fn f() { print(Clock.calls.len()) }",
+                "1:22[fake]: Clock.calls is the log of a fake, which only tests have",
+            ),
+            (
+                "fake Clock { fn now() { 1 } }\nfn f() { print(Clock.calls.len()) }",
+                "2:22[fake]: Clock.calls is the log of a fake, which only tests have",
+            ),
+            (
+                "fake Egress {\n    resource Connection {}\n    fn Connection.close(self, _: U64) -> Result<Nil, Str> { Ok(nil) }\n}\ntest \"t\" { assert_eq(Egress.calls.len(), 0) }",
+                "3:5[fake]: the interface has Egress.Connection.close : ",
+            ),
+            (
+                "fake Clock { fn now() { \"a\" } }",
+                "1:25[type-mismatch]: Clock.now should return U64, but its last line is Str",
+            ),
         ] {
             let found = errors(fake);
             assert!(found[0].starts_with(want), "{fake}: {found:#?}");
         }
+        // Where its log is read too, the error is at the fake.
+        let found = errors(
+            "fake Egress {\n    resource Connection {}\n    fn Connection.write(self, data: Str) -> Result<Nil, Str> { Err(data) }\n}\ntest \"t\" { assert_eq(Egress.calls.len(), 0) }",
+        );
+        let want = "3:5[type-mismatch]: argument 1 of Egress.Connection.write should be Bytes, not Str";
+        assert!(found.iter().any(|f| f == want), "{found:#?}");
         // A program uses no interface.
         let found = lang::diag::check_program("fake Clock { }\n");
         assert!(

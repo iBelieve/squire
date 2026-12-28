@@ -1113,7 +1113,7 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
     }
 
     /// What the checker has to know of the world, but for the code made for it.
-    fn checked_world(&self) -> front::World {
+    fn checked_world(&self, fakes: &[Faked]) -> front::World {
         let optional = self.imports.iter().filter_map(|f| {
             let there = match f.kind {
                 FuncKind::Free | FuncKind::Constructor(_) | FuncKind::Static(_) => true,
@@ -1124,16 +1124,16 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
             let optional = self.optional.iter().any(|(name, _)| name == interface);
             optional.then(|| (self.import_name(f), type_name(interface), there))
         });
-        let param = |f: &Func, at: usize| front::ImportParam {
-            name: f.names[at].clone(),
-            is_named: f.is_named(at),
-            default: f.notes.default_of(&f.names[at]).map(String::from),
-            is_symmetric: f.notes.symmetric.contains(&f.names[at]),
-        };
+        let logs = self.logs(fakes);
         let imports = self.imports.iter().map(|f| front::Import {
             name: self.import_name(f),
-            params: (0..f.names.len()).map(|at| param(f, at)).collect(),
+            signature: self.signature(f),
+            named: (0..f.names.len())
+                .filter(|at| f.is_named(*at))
+                .map(|at| f.names[at].clone())
+                .collect(),
             is_async: f.is_async,
+            recorded: (logs.iter().find_map(|log| log.call_of(self, f))).map(|call| call.given.clone()),
         });
         front::World {
             preamble: String::new(),
@@ -1141,6 +1141,10 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
             waits: self.host_waits(),
             optional: optional.collect(),
             imports: imports.collect(),
+            logs: logs
+                .iter()
+                .map(|log| (log.of.clone(), log.calls.clone()))
+                .collect(),
         }
     }
 
@@ -1197,6 +1201,11 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
                 TypeDef::Resource { imported: false, .. } => {}
             }
         }
+        let logs = self.logs(fakes);
+        for log in &logs {
+            taken(&log.calls)?;
+            out.push_str(&log.code(self));
+        }
         let mut interfaces = BTreeSet::new();
         // Whether the type of why one is missing has its method.
         let mut explained = false;
@@ -1240,6 +1249,14 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
                         "fn {result}.message(self) -> Str {{ match self {{ .NoProvider => \"nothing provides it\", .Unsupported(why) | .Failed(why) => why }} }}"
                     );
                 }
+                continue;
+            }
+            let call = logs.iter().find_map(|log| log.call_of(self, func));
+            if self.has_fake(func, fakes) && crate::fakes::can_be_left_out(func) {
+                let note = call.map_or(String::new(), |call| call.note() + "; ");
+                let wait = if func.is_async { "await yield_now(); " } else { "" };
+                let answer = if func.result.is_some() { "Ok(nil)" } else { "nil" };
+                _ = writeln!(out, "{} {{ {note}{wait}{answer} }}", self.signature(func));
                 continue;
             }
             // Which arguments `__host` takes for good, rather than borrows.
@@ -1366,7 +1383,7 @@ pub const MAX_PART: u32 = 64 << 10;
 /// Whether one of `fakes` defines the world's type `name`: its interface's,
 /// or one that comes along with it from another (`Buffer` with a `Device`
 /// whose queues take buffers).
-fn faked_type(fakes: &[Faked], name: &str) -> bool {
+pub(crate) fn faked_type(fakes: &[Faked], name: &str) -> bool {
     fakes.iter().any(|f| f.types.iter().any(|t| *t.name == *name))
 }
 
@@ -1888,7 +1905,7 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
     let fakes = &read.faked.fakes;
     typed(wrong_fakes(desc, fakes))?;
     let preamble = desc.preamble(fakes).map_err(Found::Message)?;
-    let mut world = desc.checked_world();
+    let mut world = desc.checked_world(fakes);
     let in_preamble = |e: Refusal, text: &str| {
         Found::Message(format!(
             "{} in the code for the world's imports\n{text}",

@@ -194,6 +194,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Wake only the tasks whose condition may have changed. Now each task in an `await until` or waiting for a `Lock` looks again after each turn of another task.
 - `squire fix` leaves a dropped value of one of the program's own functions as it is, even if the function changes something: the value may say how that went, and nothing in the code tells which do. A way for a function to say that its value may be dropped would.
 - Say why a variable of a `fake` cannot use a top-level `let` of the file: it is set before them, since they can call the fake. The error only says that the `let` is not defined, or has no value yet.
+- Put in the log of a `fake` (`Egress.calls`) what it leaves out now: Streams, resources held in a list or record, and the end of a resource, its `drop`.
 - Give `U8x16` more to do, each once some code needs it: writing 16 bytes into Bytes, arithmetic, picking bytes by a table, comparing with another `U8x16`, and wider parts such as four U32s. Checksums, ciphers and drawing need those. It only searches now.
 - Use `U8x16` where the prelude and the compiler's lexer search text one byte at a time (`byte_find`, comments, names), once the seed knows the type. Measure it on a Raspberry Pi too: the numbers so far are from x86.
 - Let a contract pass a record or an enum of another package's interface, as it can a resource. It has to define its own now.

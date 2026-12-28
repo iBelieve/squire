@@ -104,6 +104,7 @@
 use @/claims/{Claims, RESULT, interfaces, mixed_in, shown_in}
 use @/rules/{Rule, converters, crossing, keeper, own_field}
 use @/lexer/{Tok, Token, Piece, Pos, SyntaxError, lex, lex_code, is_keyword}
+use @/fakes/LOG
 use @/header/{as_interface, is_id, is_interface_name, is_item_name, is_module_name, is_package_name, is_version, versioned}
 use @/layout/{Held, Place, functions}
 use @/tree/{Arg, Arm, CaseDef, CaseName, Claim, Contract, ContractKind, Doc, Expr, ExprKind, Fake, FieldDef, FieldPattern}
@@ -2790,7 +2791,12 @@ fn Parser.member(self, base: Expr) -> Result<ExprKind, SyntaxError> {
     }
     let name = self.name()?
     if let .Var(of) = base.kind and is_capital(of.text) {
-        self.mention(base.at, of: of.text, name)
+        // `Clock.calls` is a variable: the log of the interface's fake (fakes.sq).
+        let is_log = name == LOG && !self.is(.LParen) && self.interface_names.has(of.text)
+        self.mentions.push(Mention { at: base.at, of: of.text, name, tested: self.tested, is_log })
+        if is_log {
+            return Ok(.Var(Name.of("{of.text}.{name}")))
+        }
     }
     Ok(if self.eat(.LParen) { .Method { base, name, args: self.args()? } } else { .Field { base, name } })
 }

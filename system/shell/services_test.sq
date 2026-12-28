@@ -49,13 +49,13 @@ test "a command says why its service is missing" {
 fake Todos {
     var items: List<Item> = []
 
-    fn add(text: Str) -> Result<Item, Str> {
+    fn add(text) {
         let item = Item { id: u32(items.len() + 1), text: text, done: false }
         items.push(item)
         Ok(item)
     }
 
-    fn finish(id: U32) -> Result<Item, Str> {
+    fn finish(id) {
         if int(id) > items.len() {
             return Err("no item {id}")
         }
@@ -64,7 +64,7 @@ fake Todos {
         Ok(item)
     }
 
-    fn all() -> Result<List<Item>, Str> { Ok(list(items)) }
+    fn all() { Ok(list(items)) }
 }
 
 test "todo lists, adds and finishes" {

@@ -176,6 +176,7 @@ impl<'a> Reader<'a> {
                         is_resource: p.flag(),
                     }),
                     says_available: p.flag(),
+                    is_read: p.flag(),
                 }
             }),
             has_fakes: self.flag(),

@@ -3,7 +3,7 @@
 // `Dimensions`. The lexer makes three tokens of it, and these functions one, before the
 // parser reads them. In an interface's own block, whose types have short names there, they
 // give each its whole one.
-use @/lexer/Token
+use @/lexer/{Tok, Token}
 use @/tree/Header
 
 /// Whether `name` is one a type or a case can have.
@@ -25,16 +25,17 @@ pub fn short_name(name: Str) -> Str {
 pub record Interfaces {
     names: Set<Str>,
     /// Whether it does not say which they are, as one with a `world` line: then all are
-    /// that are no enums.
+    /// that are none of its types.
     unsaid: Bool,
-    /// The enums that it defines or takes from other files.
-    enums: Set<Str>,
+    /// The types that it defines, and what it takes from other files.
+    types: Set<Str>,
 }
 
-pub let NO_INTERFACES = Interfaces { names: Set(), unsaid: false, enums: Set() }
+pub let NO_INTERFACES = Interfaces { names: Set(), unsaid: false, types: Set() }
 
-/// The interfaces of code that the compiler made.
-pub fn Interfaces.made(tokens: List<Token>) -> Interfaces { Interfaces { names: Set(), unsaid: true, enums: enums_in(tokens) } }
+/// The interfaces of code that the compiler made, which has a record for each: only its enums
+/// are none.
+pub fn Interfaces.made(tokens: List<Token>) -> Interfaces { Interfaces { names: Set(), unsaid: true, types: types_in(tokens, [.Enum]) } }
 
 /// Those of the file whose first lines are `header`, and whose code is `tokens`. If it has
 /// the tests of another, it knows what that does, `tested`.
@@ -50,15 +51,15 @@ pub fn Interfaces.of(header: Header, tokens: List<Token>, tested: Option<Interfa
             names.insert(name)
         }
     }
-    var enums = enums_in(tokens)
+    var types = types_in(tokens, [.Enum, .Record, .Class, .Resource])
     for line in header.items {
         for one in line.names {
-            enums.insert(one.alias.unwrap_or(one.name))
+            types.insert(one.alias.unwrap_or(one.name))
         }
     }
     match tested {
-        Some(other) => Interfaces { names: names.union(other.names), unsaid: other.unsaid, enums: enums.union(other.enums) },
-        None => Interfaces { names, unsaid: header.world is Some(_), enums },
+        Some(other) => Interfaces { names: names.union(other.names), unsaid: other.unsaid, types: types.union(other.types) },
+        None => Interfaces { names, unsaid: header.world is Some(_), types },
     }
 }
 
@@ -76,20 +77,20 @@ fn block_name(tokens: List<Token>, start: Int) -> Option<Str> {
     None
 }
 
-/// The enums that `tokens` define, and the prelude's.
-fn enums_in(tokens: List<Token>) -> Set<Str> {
-    var enums = Set.from(["Option", "Result"].iter())
+/// The types that `tokens` define with one of the words `kinds`, and the prelude's enums.
+fn types_in(tokens: List<Token>, kinds: List<Tok>) -> Set<Str> {
+    var types = Set.from(["Option", "Result"].iter())
     for i in 1..tokens.len() {
         // `enum Http.Method` is a type of an interface.
         let is_dotted = i + 1 < tokens.len() && tokens[i + 1].tok == .Dot
-        if !is_dotted and let (.Enum, .Name(name)) = (tokens[i - 1].tok, tokens[i].tok) {
-            enums.insert(name)
+        if !is_dotted && kinds.contains(tokens[i - 1].tok) and let .Name(name) = tokens[i].tok {
+            types.insert(name)
         }
     }
-    enums
+    types
 }
 
-fn Interfaces.has(self, name: Str) -> Bool { is_capital(name) && (self.names.contains(name) || (self.unsaid && !self.enums.contains(name))) }
+pub fn Interfaces.has(self, name: Str) -> Bool { is_capital(name) && (self.names.contains(name) || (self.unsaid && !self.types.contains(name))) }
 
 /// The tokens with each `Display.Dimensions` as one name.
 pub fn Interfaces.joined(self, tokens: List<Token>) -> List<Token> {
