@@ -15,8 +15,8 @@ test "random bytes print in hex, 32 to a line" {
     assert_eq(lines[1], "2021222324252627")
 }
 
-fn response(body: Str, truncated: Bool) -> Response {
-    Response { status: u16(200), reason: "OK", headers: [], body: bytes(body), truncated: truncated }
+fn response(body: Str, truncated: Bool) -> Http.Response {
+    Http.Response { status: u16(200), reason: "OK", headers: [], body: bytes(body), truncated: truncated }
 }
 
 test "fetch prints the status and the start of the page" {
@@ -28,9 +28,9 @@ test "fetch prints the status and the start of the page" {
 }
 
 test "todo shows what is done, and how it is used" {
-    let item = Item { id: u32(1), text: "buy milk", done: false }
+    let item = Todos.Item { id: u32(1), text: "buy milk", done: false }
     assert_eq(item_line(item), "[ ] 1 buy milk")
-    assert_eq(item_line(Item { done: true, ..item }), "[x] 1 buy milk")
+    assert_eq(item_line(Todos.Item { done: true, ..item }), "[x] 1 buy milk")
     for args in [["frob"], ["done"], ["done", "x"], ["done", "1", "2"]] {
         assert_eq(ask_todos(args), usage())
     }

@@ -165,7 +165,7 @@ fn reach(host: Host, port: U16) -> Result<Line, Str> {
 }
 
 /// The stack's settings, once it has an address (from DHCP).
-fn network_settings(by: Int) -> Result<Settings, Str> {
+fn network_settings(by: Int) -> Result<Sockets.Settings, Str> {
     while true {
         if let Some(settings) = await Sockets.current_settings()? {
             return Ok(settings)
@@ -175,7 +175,7 @@ fn network_settings(by: Int) -> Result<Settings, Str> {
 }
 
 /// The addresses of `name`, 4 bytes each.
-fn look_up(name: Str, config: Config, settings: Settings, by: Int) -> Result<List<Bytes>, Str> {
+fn look_up(name: Str, config: Config, settings: Sockets.Settings, by: Int) -> Result<List<Bytes>, Str> {
     if let Some(found) = known.get(name) and now() < found.until {
         return Ok(found.addresses)
     }
@@ -216,7 +216,7 @@ fn remember(name: Str, addresses: List<Bytes>, seconds: Int) {
 }
 
 /// A TCP connection to `address` on `port`, established.
-fn connected(address: Ipv4Address, port: U16, by: Int) -> Result<TcpConnection, Str> {
+fn connected(address: Sockets.Ipv4Address, port: U16, by: Int) -> Result<Sockets.TcpConnection, Str> {
     let tcp = Sockets.tcp_connect(address, port)?
     while !await tcp.established()? {
         in_time(by, "it timed out")?
@@ -224,10 +224,10 @@ fn connected(address: Ipv4Address, port: U16, by: Int) -> Result<TcpConnection, 
     Ok(tcp)
 }
 
-fn address_of(numbers: Bytes) -> Ipv4Address
+fn address_of(numbers: Bytes) -> Sockets.Ipv4Address
     requires numbers.len() == 4
 {
-    Ipv4Address { a: numbers[0], b: numbers[1], c: numbers[2], d: numbers[3] }
+    Sockets.Ipv4Address { a: numbers[0], b: numbers[1], c: numbers[2], d: numbers[3] }
 }
 
 /// The error `why` if it is later than `by`.
@@ -237,7 +237,7 @@ fn in_time(by: Int, why: Str) -> Result<Nil, Str> {
 
 /// A TLS session over a TCP connection.
 resource Line {
-    tcp: TcpConnection,
+    tcp: Sockets.TcpConnection,
     session: Session,
     /// Decrypted, and not read yet.
     var arrived: Bytes,
@@ -249,7 +249,7 @@ resource Line {
 }
 
 /// Do the handshake with `host` over `tcp`.
-fn shake_hands(own tcp: TcpConnection, host: Host, by: Int) -> Result<Line, Str> {
+fn shake_hands(own tcp: Sockets.TcpConnection, host: Host, by: Int) -> Result<Line, Str> {
     let time = WallClock.now()
     if time == 0 {
         return Err("the machine does not know the time, so it cannot check certificates")
@@ -531,7 +531,7 @@ fake Sockets {
     fn TcpConnection.drop(self) { open -= 1 }
 
     // Connect to `host`, with grants for `a.test` and 10.0.0.5.
-    fn connect_to(host: Str) -> Result<Connection, Str> {
+    fn connect_to(host: Str) -> Result<Egress.Connection, Str> {
         run(["egress", "allow", "a.test", "10.0.0.5"])?
         trust = Some(toy_trust())
         answers = ["welcome"] + answers

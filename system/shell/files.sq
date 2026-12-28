@@ -1,5 +1,6 @@
 // The commands that browse and edit storage, in the shell's folder. Each
 // returns the lines to print.
+use squire:storage/Files
 use @/args/{number, one}
 use @/place/Place
 use dates/date_and_time
@@ -18,14 +19,14 @@ pub fn ls(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     Ok(entries.iter().map(fn(e) { entry_line(e) }).to_list())
 }
 
-fn entry_line(entry: Entry) -> Str {
+fn entry_line(entry: Files.Entry) -> Str {
     match entry.file {
         None => "{when(entry.modified)}  {entry.name}/",
         Some(info) => file_line(entry.modified, entry.name, info),
     }
 }
 
-fn file_line(time: Option<U64>, name: Str, info: FileInfo) -> Str {
+fn file_line(time: Option<U64>, name: Str, info: Files.FileInfo) -> Str {
     let version = if info.unversioned { "unversioned" } else { "v{info.version}" }
     "{when(time)}  {name.pad_end(24)} {size(info.size)}  {version}"
 }
@@ -124,7 +125,7 @@ pub fn versions(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
     Ok(lines)
 }
 
-fn history(file: File) -> Result<History, Str> {
+fn history(file: Files.File) -> Result<Files.History, Str> {
     file.history()?.ok_or("it keeps no old versions")
 }
 
@@ -143,7 +144,7 @@ pub fn revert(place: Place, args: List<Str>) -> Result<List<Str>, Str> {
 }
 
 /// `file`'s name, or the last name in `path`, which opened it.
-pub fn name_of(file: File, path: Str) -> Str {
+pub fn name_of(file: Files.File, path: Str) -> Str {
     match file.name() {
         Ok(name) => name,
         Err(_) => last_name(path),
@@ -157,9 +158,9 @@ pub fn last_name(path: Str) -> Str {
 }
 
 test "a folder's entries line up" {
-    let folder = Entry { name: "apps", modified: None, file: None }
+    let folder = Files.Entry { name: "apps", modified: None, file: None }
     assert_eq(entry_line(folder), "-                 apps/")
-    let file = Entry { name: "readme.txt", modified: Some(1_800_000_000), file: Some(FileInfo { size: u64(562), version: u32(3), unversioned: false }) }
+    let file = Files.Entry { name: "readme.txt", modified: Some(1_800_000_000), file: Some(Files.FileInfo { size: u64(562), version: u32(3), unversioned: false }) }
     assert_eq(entry_line(file), "2027-01-15 08:00  readme.txt                     562 bytes  v3")
 }
 

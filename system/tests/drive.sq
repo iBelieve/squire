@@ -2,7 +2,7 @@
 // twice, and drive-client.sq uses both.
 package squire:drive@0.1.0
 
-var folders: List<Folder> = []
+var folders: List<Drives.Folder> = []
 
 /// Folders, for the test of a component that uses every provider of an
 /// interface. What it hands out has the same type whoever provides it.
@@ -52,7 +52,7 @@ test "a folder keeps what is saved in it" {
     assert_eq(folder.files(), Ok("a b"))
     assert_eq(Drives.names(), Ok(["photos"]))
     assert_eq(Drives.has(folder), Ok(true))
-    assert_eq(Drives.has(Folder { name: "photos", files: [] }), Ok(false))
+    assert_eq(Drives.has(Drives.Folder { name: "photos", files: [] }), Ok(false))
 }
 
 test "an empty drive is not smashed" {

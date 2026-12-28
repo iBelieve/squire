@@ -152,9 +152,9 @@ interface Folders {
 interface Volumes {
     enum VolumeState { Ready, Locked { why: Str } }
 
-    fn open(path: Str) -> Result<Folder, Str>
+    fn open(path: Str) -> Result<Folders.Folder, Str>
     fn state(all: Bool = false) -> VolumeState
-    fn largest() -> Option<Entry>
+    fn largest() -> Option<Folders.Entry>
     async fn wait(turns: U32) -> U32
 }
 "#;
@@ -183,12 +183,12 @@ provide test:files/Folders {{
 }}
 
 provide test:files/Volumes {{
-    fn open(path: Str) -> Result<Folder, Str> {{
+    fn open(path: Str) -> Result<Folders.Folder, Str> {{
         if path == "none" {{ return Err("no none") }}
-        Ok(Folder {{ files: [path] }})
+        Ok(Folders.Folder {{ files: [path] }})
     }}
     fn state(all: Bool) -> VolumeState {{ if all {{ .Locked {{ why: "{name}" }} }} else {{ .Ready }} }}
-    fn largest() -> Option<Entry> {{ Some(Entry {{ name: "big", size: u32({size}) }}) }}
+    fn largest() -> Option<Folders.Entry> {{ Some(Folders.Entry {{ name: "big", size: u32({size}) }}) }}
     fn wait(turns: U32) -> U32 {{
         for _ in 0..int(turns) {{ await yield_now() }}
         turns
@@ -241,33 +241,33 @@ const KEEPER: &str = r#"package test:keeper@0.1.0
 
 use squire:shared/Memory
 
-resource Kept { var buffers: List<SharedBuffer> }
+resource Kept { var buffers: List<Memory.SharedBuffer> }
 let kept = Kept { buffers: [] }
 
 fn Kept.count(self) -> Int { self.buffers.len() }
-fn Kept.push(self, own buffer: SharedBuffer) { self.buffers.push(buffer) }
-fn Kept.pop(self) -> SharedBuffer { self.buffers.pop() }
+fn Kept.push(self, own buffer: Memory.SharedBuffer) { self.buffers.push(buffer) }
+fn Kept.pop(self) -> Memory.SharedBuffer { self.buffers.pop() }
 
 provide Keeper {
     /// Write `value` in all of `buffer`, which is lent.
-    fn fill(buffer: SharedBuffer, value: U8) -> Result<Nil, Str> {
+    fn fill(buffer: Memory.SharedBuffer, value: U8) -> Result<Nil, Str> {
         buffer.write(offset: u32(0), bytes([value].repeat(int(buffer.size()))))
         Ok(nil)
     }
 
     /// How many it keeps with this one.
-    fn keep(own buffer: SharedBuffer) -> U32 {
+    fn keep(own buffer: Memory.SharedBuffer) -> U32 {
         kept.push(buffer)
         u32(kept.count())
     }
 
     /// The one it kept last, or a new one.
-    fn give(size: U32) -> Result<SharedBuffer, Str> {
+    fn give(size: U32) -> Result<Memory.SharedBuffer, Str> {
         if kept.count() > 0 { Ok(kept.pop()) } else { Memory.allocate(size) }
     }
 
     /// Traps, reading past the end of `lent`.
-    fn crash(own given: SharedBuffer, lent: SharedBuffer) -> Result<Nil, Str> {
+    fn crash(own given: Memory.SharedBuffer, lent: Memory.SharedBuffer) -> Result<Nil, Str> {
         kept.push(given)
         let _ = lent.read(offset: lent.size(), len: u32(1))
         Ok(nil)
@@ -310,7 +310,7 @@ provide Reader {
     }
 }
 
-fn shown(buffer: SharedBuffer) -> Str {
+fn shown(buffer: Memory.SharedBuffer) -> Str {
     buffer.read(offset: u32(0), len: buffer.size()).iter().map(fn(b) { str(b) }).to_list().join(",")
 }
 "#;

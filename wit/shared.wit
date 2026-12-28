@@ -12,8 +12,6 @@ package squire:shared@0.1.0;
 /// The memory is there until the last handle to it is gone, even if the
 /// component that made it trapped.
 interface memory {
-  /// `shared-buffer` and not `buffer`: a component has one namespace for the
-  /// types of all that it uses, and drivers have a `buffer` already.
   resource shared-buffer {
     /// How many bytes it has.
     size: func() -> u32;

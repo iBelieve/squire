@@ -174,7 +174,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Stop the work that another component does for a call once its caller is stopped. The caller does not wait for it, but it carries on, for nobody: a request that `squire:net/Http` gave up on can have a socket for a while after its place is free.
 - Tell a component with `use every` when a provider comes or goes. It asks again with `providers()` for now, and the providers it can have are those of the graph.
 - Let `use every` have a provider in a closure, and two of one list in one call: each is a resource, so a closure cannot use `disks[0]`, and `copy(disks[0], disks[1])` is an error.
-- Let a component use an interface that hands out resources and serve it too. Squire cannot tell the two types of one name apart, so no component can stand between a file system and the programs that use it.
+- Let a component use an interface that hands out resources and serve it too. In WIT, both sides' types are the same ones, and Squire takes them for one, so no component can stand between a file system and the programs that use it.
 - Read data files with `from_sqd` in the REPL, too. Only files and packages can.
 - Hold the prelude and the reader of data files (`lang/src/sqd.sq`) to the limits on CRAP scores and repeats, as `squire test` and `squire check` hold other code. Rust's tests cover them, and they do not measure which ways they go.
 - Give a program's code outside functions a CRAP score. Tests do not run it, so nothing says that it is risky.
@@ -197,15 +197,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give `U8x16` more to do, each once some code needs it: writing 16 bytes into Bytes, arithmetic, picking bytes by a table, comparing with another `U8x16`, and wider parts such as four U32s. Checksums, ciphers and drawing need those. It only searches now.
 - Use `U8x16` where the prelude and the compiler's lexer search text one byte at a time (`byte_find`, comments, names), once the seed knows the type. Measure it on a Raspberry Pi too: the numbers so far are from x86.
 - Let a contract pass a record or an enum of another package's interface, as it can a resource. It has to define its own now.
-- Let a call lend a resource inside a list or a record. The compositor gives paint the numbers of the images it kept, and forgets them itself, since a `Shape` cannot hold a lent image.
-- Give each interface's types their own names in a component. Two interfaces with a `Dimensions` record, or a case and an interface both called `Pointer`, cannot be used together, so the graphics interfaces had to be renamed around each other.
-
-## Graphics (`components/compositor`, `components/paint`, `drivers/virtio-gpu.sq`, `drivers/virtio-input.sq`)
-
-- Keyboard layouts other than US, and keys such as arrows, Home and End in text fields.
-- More kinds of nodes: scrolling, lists, images, checkboxes, and text that wraps.
-- Resize, minimize and close windows from their title bars.
-- Show the windows on the Raspberry Pi's display, through the firmware's framebuffer.
+- Let a call lend a resource inside a list or a record.
+- End the loan of a shared buffer when its caller cancels the call. The callee can use it until its call ends now, even if the caller gave the buffer to another component since.
 
 ## System
 

@@ -50,15 +50,7 @@
 #   Cranelift's, seven ways (system/tests/crash-gc.wat): native code raises
 #   traps by faulting, so the kernel hands each fault to Wasmtime, which
 #   reports the trap the instruction raised. Meanwhile OpenSSH's client logs
-#   in to the machine (tools/ssh-test.sh), with a key made for the test. A
-#   GPU's driver that misbehaves on purpose, on a second GPU, is refused 3D
-#   and trapped when it makes its own attach request. And the test works
-#   the windows the compositor shows on the test's GPU, with QEMU's tablet
-#   and keyboard, over QMP (tools/qmp.py): it clicks counter's button twice,
-#   tabs to its text field and types a name, draws a black line on sketch's
-#   canvas, clicks its Red button and draws a red line. Then it saves the
-#   screen and checks its pixels: the lines, the paper, the title bars, the
-#   name in the field.
+#   in to the machine (tools/ssh-test.sh), with a key made for the test.
 # - bare: a machine with no network card and no disk. Init leaves their
 #   drivers out, the shell starts all the same, and `fetch` and `ls` say what
 #   is missing. Then `reboot` starts the machine again, and `shutdown` powers
@@ -503,61 +495,15 @@ demos_typist() {
     press_power_button
 }
 
-# On the tests' machine there is nothing to type, but SSH to log in to, and
-# the painter works the windows meanwhile. The kernel does not wait for the
-# background compiler before it powers off, so this does.
+# On the tests' machine there is nothing to type, but SSH to log in to. The
+# kernel does not wait for the background compiler before it powers off, so
+# this does.
 tests_typist() {
-    painter </dev/null >"$typing/painter.log" 2>&1 &
     wait_for_match "^wasm: init failed: " || return 0
     "$root/tools/ssh-test.sh" "$ssh_port" "$net/ssh-key" >"$net/ssh.log" 2>&1 || true
     wait_for_match "^wasm: optimized [^ ]+ in the background in [0-9]+ ms" || return 0
-    until [[ -e "$typing/painted" ]]; do
-        [[ -e "$typing/qemu-done" ]] && return 0
-        sleep 0.1
-    done
     touch "$typing/done"
     press_power_button
-}
-
-# Where the compositor put the content of the window titled $1, from its
-# log line: "X Y".
-content_corner() {
-    tr -d '\r' <"$log" |
-        sed -nE "s/^\[compositor\] opened \"$1\", its content at \(([0-9]+), ([0-9]+)\)\$/\1 \2/p" | head -n 1
-}
-
-# Work the windows through QEMU's tablet and keyboard, from its QMP
-# socket. A window's first node is at its content's corner, and the
-# second of sketch's (its buttons) is under its 480x320 canvas, 8 pixels
-# down. Then save the screen (the test's own GPU) next to the log, for
-# the checks after QEMU powers off. Writes $typing/painted when it is
-# through. Runs alongside the tests' typist, which waits for it.
-painter() {
-    local qmp=(python3 "$root/tools/qmp.py" "$typing/qmp.sock")
-    wait_for_line "[sketch] ready: a 480x320 page" || return 0
-    wait_for_line "[counter] ready" || return 0
-    local sx sy cx cy
-    read -r sx sy <<<"$(content_corner Sketch)"
-    read -r cx cy <<<"$(content_corner Counter)"
-    # Counter: "Add one" twice, then Tab to the name field, and a name.
-    "${qmp[@]}" click $((cx + 10)) $((cy + 10)) || return 0
-    wait_for_line "[counter] clicked 1 times" || return 0
-    "${qmp[@]}" click $((cx + 10)) $((cy + 10)) || return 0
-    wait_for_line "[counter] clicked 2 times" || return 0
-    "${qmp[@]}" key tab || return 0
-    "${qmp[@]}" type squire || return 0
-    wait_for_line "[counter] hello, squire" || return 0
-    # Sketch: a black line, Red, a red line.
-    "${qmp[@]}" drag $((sx + 100)) $((sy + 100)) $((sx + 400)) $((sy + 100)) || return 0
-    wait_for_match "^\[sketch\] stroke of [0-9]+ points, to \(400, 100\)\$" || return 0
-    "${qmp[@]}" click $((sx + 80)) $((sy + 338)) || return 0
-    wait_for_line "[sketch] ink red" || return 0
-    "${qmp[@]}" drag $((sx + 100)) $((sy + 200)) $((sx + 400)) $((sy + 200)) || return 0
-    wait_for_match "^\[sketch\] stroke of [0-9]+ points, to \(400, 200\)\$" || return 0
-    # The canvas is painted after the stroke's events are handled.
-    sleep 2
-    "${qmp[@]}" screendump "$log.screen.ppm" test-gpu || return 0
-    touch "$typing/painted"
 }
 
 bare_typist() {
@@ -570,10 +516,8 @@ bare_typist() {
     wait_for_match "^[0-9a-f]{16}\$" || return 0
     printf 'reboot now\r'
     wait_for_line "reboot: takes no arguments" || return 0
-    # They work before init has finished too, but the test looks for its end,
-    # and for SSH's word that it cannot listen.
+    # They work before init has finished too, but the test looks for its end.
     wait_for_line "wasm: init finished" || return 0
-    wait_for_line "[ssh] cannot take connections, trying again: virtio-net is not there: the machine has no virtio-net" || return 0
     printf 'reboot\r'
     wait_for_line "Squire shell. Type help for the commands." 2 || return 0
     wait_for_line "wasm: init finished" 2 || return 0
@@ -640,10 +584,6 @@ boot() {
     wait "$typist_pid" || true
     exec 3>&-
     [[ -e "$typing/done" ]] && typed=yes
-    if [[ -s "$typing/painter.log" ]]; then
-        echo "Painter output:"
-        sed 's/^/  ! /' "$typing/painter.log"
-    fi
     rm -rf "$typing"
     tr -d '\r' <"$log" 2>/dev/null | sed 's/^/  | /'
     if [[ -s "$qemu_stderr" ]]; then
@@ -763,23 +703,6 @@ expected_boot=(
     "wasm: time ("
     "[init] started time (restarts if it traps): clock <- kernel, console <- kernel, entropy <- virtio-rng, set-clock <- kernel, sockets <- netstack, timer <- kernel, wall-clock <- kernel"
     "[init] spawned time"
-    # Graphics: the GPU's and the input devices' drivers and the compositor
-    # (paint, in Rust, joined into it), and two apps with windows, in Squire.
-    "wasm: virtio-gpu ("
-    "[virtio-gpu] virtio-gpu driver ready: 1280x800"
-    "[init] started virtio-gpu (restarts if it traps): console <- kernel, device <- kernel virtio-gpu, memory <- kernel"
-    "wasm: virtio-input ("
-    "[virtio-input] virtio-input driver ready: QEMU Virtio Tablet"
-    "[init] started virtio-input (restarts if it traps): console <- kernel, keyboard-device <- kernel virtio-input-keyboard, tablet-device <- kernel virtio-input-tablet"
-    "wasm: compositor ("
-    "[compositor] showing windows on a 1280x800 screen"
-    "[init] started compositor (restarts if it traps): console <- kernel, display <- virtio-gpu, keyboard <- virtio-input, memory <- kernel, pointer <- virtio-input, timer <- kernel"
-    "wasm: sketch ("
-    "[init] started sketch (restarts if it traps): console <- kernel, memory <- kernel, windows <- compositor"
-    "[init] spawned sketch"
-    "wasm: counter ("
-    "[init] started counter (restarts if it traps): console <- kernel, memory <- kernel, windows <- compositor"
-    "[init] spawned counter"
 )
 
 # Then, on the shell's machine: the TypeScript apps, and what is typed.
@@ -953,18 +876,6 @@ expected_tests=(
     "[init] cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already"
     "[init] cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0"
     "[init] cannot start rng-net: its import squire:virtio/device@0.1.0 is for virtio:rng, and virtio-net-2 is virtio:net"
-    # A GPU's driver that misbehaves on purpose, on the second GPU.
-    "wasm: compiled rogue-gpu ("
-    "[init] started rogue-gpu (restarts if it traps): console <- kernel, device <- kernel virtio-gpu-2"
-    "[rogue-gpu] asking for 3D (virgl): feature bit 0 needs requests the kernel does not allow drivers"
-    "[rogue-gpu] asking for blob resources: feature bit 3 needs requests the kernel does not allow drivers"
-    "[rogue-gpu] allocated 2 backings of 16 MiB, then: a GPU's driver has at most 16 backings of 32 MiB in all"
-    "[rogue-gpu] created resource 1 (reply 0x1100); the kernel attached a backing of 16384 bytes to it"
-    "[rogue-gpu] attaching a backing to resource 99: the GPU refused to attach memory to resource 99 (reply 0x1203)"
-    "[rogue-gpu] attaching the kernel's code to a resource, by address"
-    "wasm: reset virtio-gpu-2 as its driver went (requests in flight: 0)"
-    "wasm: rogue-gpu trapped: rogue-gpu submitted a bad chain: request 0x0106 on queue 0 is not one a GPU's driver may make"
-    "wasm: restarted rogue-gpu"
     # The network, end to end, on the second card: a page over TLS from
     # the test's HTTPS server, found through its DNS server.
     "[init] following system/tests/net.sqd"
@@ -1171,10 +1082,8 @@ first_boot() {
     fi
     disk="$target_dir/squire/test-disk-$machine.img"
     cp "${boot_image%.img}-fresh-disk.img" "$disk"
-    rm -f "$log.screen.ppm"
     boot "test-exit-after=$seconds $options-- $graphs" "${machine}_typist" \
         -device virtio-rng-device -device virtio-rng-device -device virtio-rng-device \
-        -device virtio-gpu-device,id=test-gpu \
         -netdev "user,id=testnet$testnet" -device "virtio-net-device,netdev=testnet"
     check_disk
     expect_in_order "${expected_boot[@]}" "$@" \
@@ -1386,7 +1295,7 @@ tests_machine() {
         grep -qE "^virtio: virtio-input-$input at 0x[0-9a-f]+, interrupt [0-9]+\$" <<<"$serial" || fail "expected the machine's $input"
     done
     grep "^PASS: " "$net/ssh.log" || fail "the login over SSH: $(<"$net/ssh.log")"
-    check_compiled "rogue-driver rogue-gpu crash" "fetch gc crash-gc todo-client drive drive-client alarm alarm-client hello spinner"
+    check_compiled "rogue-driver crash" "fetch gc crash-gc todo-client drive drive-client alarm alarm-client hello spinner"
     check_failures "wasm: rogue trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
 [init] rogue failed: trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
 wasm: rogue trapped: unknown handle index 2
@@ -1396,8 +1305,6 @@ wasm: rogue trapped: wasm trap: wasm \`unreachable\` instruction executed
 [init] cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already
 [init] cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0
 [init] cannot start rng-net: its import squire:virtio/device@0.1.0 is for virtio:rng, and virtio-net-2 is virtio:net
-wasm: rogue-gpu trapped: rogue-gpu submitted a bad chain: request 0x0106 on queue 0 is not one a GPU's driver may make
-[init] rogue-gpu failed: trapped: rogue-gpu submitted a bad chain: request 0x0106 on queue 0 is not one a GPU's driver may make
 [init] fetch failed: TLS with wrong-name.test failed: invalid peer certificate: not for this host
 [init] fetch failed: elsewhere.test is not granted
 wasm: gc-hog trapped: GC heap out of memory: no capacity for allocation of 131120 bytes
@@ -1424,7 +1331,7 @@ wasm: gc-empty-entry trapped: wasm trap: uninitialized element
 [init] gc-empty-entry failed: trapped: wasm trap: uninitialized element
 wasm: gc-recursion trapped: wasm trap: call stack exhausted
 [init] gc-recursion failed: trapped: wasm trap: call stack exhausted
-wasm: init failed: 20 steps failed"
+wasm: init failed: 19 steps failed"
     grep -qE "^\[ssh\] serving port 22 for 1 key: the host key is SHA256:" <<<"$serial" || fail "expected SSH to be served"
     grep -qE "^\[ssh\] test-key logged in from 10\.0\.2\.2:[0-9]+\$" <<<"$serial" || fail "expected the login on the console"
     # What a login runs shows there, and not on the console. The spinner that
@@ -1455,32 +1362,6 @@ wasm: init failed: 20 steps failed"
     # at the same time as another.
     connections=$(grep -cxF connected "$net/http.log" 2>/dev/null || true)
     [[ "$connections" == 2 ]] || fail "expected 2 connections to the HTTPS server, got ${connections:-none}"
-    check_screen
-}
-
-# The input driver found both devices, and the screen QEMU saved shows
-# sketch's two lines on its paper, its window on top with the keyboard (its
-# title bar blue, counter's grey), the desktop around them, and the name
-# typed into counter's field (dark pixels where it is).
-check_screen() {
-    local sx sy cx cy check x y want what got dark
-    has_line "[virtio-input] virtio-input driver ready: QEMU Virtio Keyboard" ||
-        fail "expected the keyboard's driver ready"
-    [[ -s "$log.screen.ppm" ]] || fail "QEMU did not save the screen"
-    read -r sx sy <<<"$(content_corner Sketch)"
-    read -r cx cy <<<"$(content_corner Counter)"
-    for check in "$((sx + 250)) $((sy + 100)) 202020 the_black_line" "$((sx + 250)) $((sy + 200)) d03030 the_red_line" \
-        "$((sx + 250)) $((sy + 150)) f5f0e6 paper" "$((sx + 250)) $((sy + 300)) f5f0e6 paper" \
-        "$((sx + 50)) $((sy - 27)) 3a5f8f sketch's_title_bar" "$((cx + 50)) $((cy - 27)) d6d3cc counter's_title_bar" \
-        "1275 795 2b3a4a the_desktop"; do
-        read -r x y want what <<<"$check"
-        got=$(python3 "$root/tools/qmp.py" pixel "$log.screen.ppm" "$x" "$y")
-        [[ "$got" == "$want" ]] || fail "expected ${what//_/ } (#$want) at ($x, $y) of the screen, got #$got"
-    done
-    # Counter's field is its third node: under the buttons' row and a line of
-    # text. "squire" in it takes more dark pixels than the caret alone.
-    dark=$(python3 "$root/tools/qmp.py" dark "$log.screen.ppm" $((cx + 4)) $((cy + 70)) 200 22)
-    ((dark > 60)) || fail "expected the name in counter's text field, found $dark dark pixels there"
 }
 
 # No network card and no disk: init leaves out the two drivers, and starts
@@ -1535,6 +1416,6 @@ cat <<'PASS'
 PASS: on four machines at once, the kernel booted, with init and the services precompiled in the boot image.
 - shell: two TypeScript apps shared one engine; the shell ran commands, Squire code, and programs from the disk, and carried on after its serial driver trapped; e2fsck found the disk whole, and a second boot compiled nothing, found the saved file, and stopped a program with Ctrl-C.
 - demos: ping called pong over both kinds of link, and two endless spinners made progress while the shell answered.
-- tests: a rogue driver was refused, a page came over TLS, GC programs ran, a service took calls while others waited, OpenSSH logged in and ran programs, a rogue GPU driver was refused, and traps in Winch's and Cranelift's code reached Wasmtime; the tablet and keyboard worked two Squire apps' windows, which the compositor, in Squire, showed on the screen.
+- tests: a rogue driver was refused, a page came over TLS, GC programs ran, a service took calls while others waited, OpenSSH logged in and ran programs, and traps in Winch's and Cranelift's code reached Wasmtime.
 - bare: with no network card and no disk, the shell started, said what was missing, restarted the machine and powered it off.
 PASS

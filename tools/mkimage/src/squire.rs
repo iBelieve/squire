@@ -329,10 +329,6 @@ mod tests {
             "drivers/virtio-rng.sq",
             "drivers/virtio-net.sq",
             "drivers/virtio-blk.sq",
-            "drivers/virtio-gpu.sq",
-            "drivers/virtio-input.sq",
-            "apps/sketch.sq",
-            "apps/counter.sq",
         ] {
             let source = load(&repo().join(file)).unwrap();
             let (_, _, desc, names) =
@@ -341,10 +337,6 @@ mod tests {
             compile(&repo().join(file), &repo().join("wit"), Profile::Release)
                 .unwrap_or_else(|e| panic!("{file}: {e:#}"));
         }
-        // And the compositor, a package: a folder of files.
-        let folder = "components/compositor";
-        compile(&repo().join(folder), &repo().join("wit"), Profile::Release)
-            .unwrap_or_else(|e| panic!("{folder}: {e:#}"));
     }
 
     /// A program that exits through WASI ends, and the console shows its status.

@@ -10,7 +10,7 @@
 use squire:todo/Todos
 use optional squire:random/Entropy
 
-fn show(item: Item) -> Str {
+fn show(item: Todos.Item) -> Str {
     let mark = if item.done { "x" } else { " " }
     "[{mark}] {item.id} {item.text}"
 }
@@ -38,8 +38,8 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
 }
 
 test "a done item has a cross" {
-    assert_eq(show(Item { id: 3, text: "rest", done: true }), "[x] 3 rest")
-    assert_eq(show(Item { id: 4, text: "work", done: false }), "[ ] 4 work")
+    assert_eq(show(Todos.Item { id: 3, text: "rest", done: true }), "[x] 3 rest")
+    assert_eq(show(Todos.Item { id: 4, text: "work", done: false }), "[ ] 4 work")
 }
 
 fake Todos {

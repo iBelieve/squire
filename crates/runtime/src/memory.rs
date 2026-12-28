@@ -8,8 +8,8 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use squire_link::SharedBuffer;
-use wasmtime::Result;
 use wasmtime::component::Resource;
+use wasmtime::{Result, format_err};
 
 /// What a buffer takes of the budgets besides its bytes, so that empty ones
 /// are not free.
@@ -65,7 +65,14 @@ impl memory::HostSharedBuffer for Guest {
 
     fn read(&mut self, buffer: Resource<SharedBuffer>, offset: u32, len: u32) -> Result<Vec<u8>> {
         let buffer = self.links.shared_buffers().get(buffer.rep())?;
-        buffer.with(offset as usize, len as usize, |bytes| bytes.to_vec())
+        // (No budget has this copy, so there may be no memory for it.)
+        buffer.with(offset as usize, len as usize, |bytes| {
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(bytes.len())
+                .map_err(|_| format_err!("no memory to read {len} bytes of a shared buffer"))?;
+            copy.extend_from_slice(bytes);
+            Ok(copy)
+        })?
     }
 
     fn write(&mut self, buffer: Resource<SharedBuffer>, offset: u32, bytes: Vec<u8>) -> Result<()> {

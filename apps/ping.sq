@@ -42,7 +42,7 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
     let iterations = if args.len() > 1 { number_of_calls(args[1])? } else { 1000 }
     let echoed = Pong.echo("hello from ping")
     print("pong echoed \"{echoed}\"")
-    let counter = Counter(u64(40))
+    let counter = Pong.Counter(u64(40))
     let total = counter.add(u64(2))
     print("pong's counter: 40 + 2 = {total}")
     if echoed != "hello from ping" || total != u64(42) {
@@ -94,14 +94,14 @@ fn calls(call: Call, n: Int) -> Int {
             }
         }
         .CounterAdd => {
-            let counter = Counter(u64(0))
+            let counter = Pong.Counter(u64(0))
             for _ in 0..n {
                 sum = int(counter.add(u64(1)))
             }
         }
         .CounterNew => {
             for i in 0..n {
-                drop(Counter(u64(i)))
+                drop(Pong.Counter(u64(i)))
                 sum += 1
             }
         }

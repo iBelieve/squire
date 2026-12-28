@@ -36,8 +36,20 @@ pub fn Writer.new(checker: Option<Checker> = None) -> Writer {
     Writer { numbers: [], texts: [], floats: [], known: Map(), checker, notes: [] }
 }
 
-/// The numbers, the texts and the floats.
-pub fn Writer.finish(self) -> (List<U32>, List<Str>, List<Float>) { (take(self.numbers), take(self.texts), take(self.floats)) }
+/// Tokens or a syntax tree, as numbers: lang/parser/wire.sq says how.
+///
+/// It is not types of its own because a compiler reads the parser's
+/// source with the parser from before a change to it (the seed): new
+/// syntax must not change what the two agree on.
+pub record Encoded {
+    numbers: List<U32>,
+    /// Names and strings, which the numbers count from 0.
+    texts: List<Str>,
+    floats: List<Float>,
+}
+
+/// What was written.
+pub fn Writer.finish(self) -> Encoded { Encoded { numbers: take(self.numbers), texts: take(self.texts), floats: take(self.floats) } }
 
 pub fn Writer.put(self, n: U32) { self.numbers.push(n) }
 

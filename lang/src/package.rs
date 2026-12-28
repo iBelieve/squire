@@ -46,15 +46,16 @@
 //!
 //! A `use` line at the top of a `provide` or `interface` block takes a
 //! module's or a library's records and enums into the block's contract
-//! ([`crate::export`]). Such a type is the program's by its own name, as if
-//! the root defined it.
+//! ([`crate::export`]). Such a type is the interface's, as if the block
+//! defined it: `Syntax.Problem` in the root's code outside it.
 //!
 //! Only the root has top-level code that runs. A module's `let`s and
 //! `var`s are set before the root's code, those of the modules it uses
 //! first. A `use` line naming a WIT interface (`use squire:net/Egress`)
-//! goes in each file that calls it, and the package's component imports
-//! them all; a library has none, so using one never gives a program a new
-//! way out: it works with what its caller passes it.
+//! goes in each file that calls it or names its types
+//! (`Egress.Connection`), and the package's component imports them all; a
+//! library has none, so using one never gives a program a new way out: it
+//! works with what its caller passes it.
 //!
 //! The tests of `url.sq` can be in `url_test.sq` beside it, and those of the
 //! root in `main_test.sq` or `lib_test.sq`. That file goes on from the other:
@@ -110,6 +111,12 @@ fn is_test(file: &File) -> bool {
 /// `squire:http/Url`, as a value of the type shows when it is printed.
 pub fn own_name(name: &str) -> &str {
     name.rsplit_once('/').map_or(name, |(_, own)| own)
+}
+
+/// The name that a type has in its own interface: `Dimensions` for
+/// `Display.Dimensions`.
+pub fn short_name(name: &str) -> &str {
+    name.rsplit_once('.').map_or(name, |(_, short)| short)
 }
 
 /// What a package's manifest says.
@@ -749,7 +756,7 @@ impl Source {
         let missing = ["unknown type ", "no function named "]
             .iter()
             .find_map(|p| Some(message.split_once(p)?.1))
-            .map(|rest| rest.split([' ', '(']).next().unwrap_or_default())
+            .map(|rest| rest.split([' ', '(', ':']).next().unwrap_or_default())
             .or_else(|| {
                 let before = message.split_once(" is not defined")?.0;
                 before.rsplit(' ').next()
@@ -1949,7 +1956,7 @@ mod tests {
             ),
             (
                 "use @/a/R; use @/a/R",
-                "p/main.sq:2:16: R is already a name in this file: a block's types are the whole file's",
+                "p/main.sq:2:16: P.R is already a name in this file: a block has one type of a name",
             ),
             (
                 "fn h() {}; use @/a/R",
@@ -1987,12 +1994,9 @@ mod tests {
             ("p/a.sq", a),
             ("p/b.sq", "pub fn h(r: R) -> Int { r.x }"),
         ]);
-        assert_eq!(
-            other,
-            [
-                "p/b.sq:1:1: R is in p/a.sq, and this file does not use it: add a use line for it at the top of this file"
-            ]
-        );
+        assert_eq!(other.len(), 1);
+        assert!(other[0].starts_with("p/b.sq:1:1: unknown type R"), "{other:?}");
+        assert!(other[0].ends_with("add `use @/a/R`"), "{other:?}");
         // Another file can have one of the same name.
         let same = errors(&[
             (

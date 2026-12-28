@@ -26,7 +26,7 @@ const KERNEL_RESTRICTED = [
 /// resources, which come with it.
 const DEVICES = [
     ("squire:hw/device@0.1.0", ["squire:hw/mmio@0.1.0", "squire:hw/irq@0.1.0"]),
-    ("squire:virtio/device@0.1.0", ["squire:virtio/dma@0.1.0", "squire:virtio/virtqueue@0.1.0", "squire:virtio/gpu@0.1.0"]),
+    ("squire:virtio/device@0.1.0", ["squire:virtio/dma@0.1.0", "squire:virtio/virtqueue@0.1.0"]),
 ]
 
 /// What a component can ask about its own links (`wit/link.wit`): the kernel

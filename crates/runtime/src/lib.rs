@@ -114,7 +114,6 @@ mod capabilities {
             "squire:virtio/virtqueue.[method]queue.wait": async | trappable,
             "squire:virtio/virtqueue.[method]queue.wait-up-to": trappable,
             "squire:launch/launcher.[method]instance.output": trappable,
-            "squire:virtio/gpu.attach-backing": async | trappable,
             "squire:launch/launcher": async | trappable,
             default: trappable,
         },
@@ -124,7 +123,6 @@ mod capabilities {
             "squire:hw/irq.line": crate::devices::Line,
             "squire:virtio/dma.buffer": squire_virtio::Buffer,
             "squire:virtio/virtqueue.queue": crate::virtio::QueueHandle,
-            "squire:virtio/gpu.backing": squire_virtio::Backing,
             "squire:shared/memory.shared-buffer": squire_link::SharedBuffer,
             "squire:launch/launcher.component": crate::launch::Component,
             "squire:launch/launcher.instance": crate::launch::Instance,
@@ -251,12 +249,9 @@ pub const VIRTIO_DEVICE: &str = "squire:virtio/device@0.1.0";
 
 /// The interfaces of a virtio device's resources, which the kernel
 /// provides with [`VIRTIO_DEVICE`], as [`DEVICE_TYPES`] for [`DEVICE`].
-/// (`squire:virtio/gpu` goes with every virtio device, but only a GPU's
-/// driver can use it.)
-pub const VIRTIO_TYPES: [&str; 3] = [DMA, VIRTQUEUE, GPU];
+pub const VIRTIO_TYPES: [&str; 2] = [DMA, VIRTQUEUE];
 const DMA: &str = "squire:virtio/dma@0.1.0";
 const VIRTQUEUE: &str = "squire:virtio/virtqueue@0.1.0";
-const GPU: &str = "squire:virtio/gpu@0.1.0";
 
 /// Where init is in the boot image.
 pub const INIT: &str = "system/init.wasm";
@@ -413,11 +408,6 @@ struct Guest {
     /// The memory they take, in flight or not (see
     /// [`virtio::DMA_BUDGET`]).
     dma_used: usize,
-    /// A GPU driver's backings, by handle.
-    backings: table::Table<squire_virtio::Backing>,
-    /// The memory they take, and those the driver dropped after attaching
-    /// them (see [`virtio::BACKING_BUDGET`]).
-    backing_used: usize,
     platform: &'static dyn Platform,
     scheduler: Handle,
     /// Its `wait-for` calls in progress (see [`MAX_TIMERS`]).
@@ -448,8 +438,6 @@ impl Guest {
             devices: Vec::new(),
             buffers: table::Table::new(virtio::MAX_BUFFERS),
             dma_used: 0,
-            backings: table::Table::new(virtio::MAX_BACKINGS),
-            backing_used: 0,
             platform,
             scheduler: scheduler.clone(),
             timers: Arc::default(),
@@ -637,7 +625,6 @@ fn link_device_types(linker: &mut Linker<Guest>, name: &str, interface: &str) ->
         IRQ => hw::irq::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         DMA => virtio::dma::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         VIRTQUEUE => virtio::virtqueue::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
-        GPU => virtio::gpu::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         _ => bail!("no device provides {interface}"),
     }
 }

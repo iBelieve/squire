@@ -9,12 +9,11 @@
 #
 # The machine has a virtio entropy device, a virtio network card on
 # QEMU's user networking, which reaches the internet through the host, a
-# virtio GPU with a virtio keyboard and tablet (the graphics milestone), and
-# a virtio disk (virtio-mmio version 2: QEMU's default for `virt` is the
-# legacy version 1, which the kernel does not drive). The disk is
-# target/squire/disk.img, next to the boot image, which keeps what is
-# written to it from one boot to the next; the first boot gets a copy of
-# the fresh disk tools/build-image.sh makes.
+# virtio keyboard and tablet, and a virtio disk (virtio-mmio version 2:
+# QEMU's default for `virt` is the legacy version 1, which the kernel does
+# not drive). The disk is target/squire/disk.img, next to the boot image,
+# which keeps what is written to it from one boot to the next; the first boot
+# gets a copy of the fresh disk tools/build-image.sh makes.
 #
 # The kernel boots as a Linux arm64 Image, made from the ELF with llvm-objcopy
 # (rustup component llvm-tools), so QEMU loads the boot image as its initrd.
@@ -33,8 +32,6 @@
 #                   disk, separated by spaces
 #   SQUIRE_GDB=1    wait for a debugger on localhost:1234 before booting
 #   SQUIRE_SERIAL   send the serial console here (a file) instead of the terminal
-#   SQUIRE_DISPLAY=1  show the screen in a window (otherwise there is none:
-#                   the GPU draws, and nobody sees it)
 #   QEMU            QEMU binary to use (default: qemu-system-aarch64)
 set -euo pipefail
 
@@ -89,7 +86,6 @@ args=(
     -m 1G
     -global virtio-mmio.force-legacy=false
     -nic none
-    -device virtio-gpu-device
     -device virtio-keyboard-device
     -device virtio-tablet-device
     -kernel "$image"
@@ -101,10 +97,6 @@ args=(
     args+=(-drive "file=$disk,if=none,format=raw,id=disk" -device "virtio-blk-device,drive=disk")
 if [[ -n "${SQUIRE_SERIAL:-}" ]]; then
     args+=(-display none -monitor none -serial "file:$SQUIRE_SERIAL")
-elif [[ "${SQUIRE_DISPLAY:-}" == 1 ]]; then
-    # A window for the screen; the serial console stays on this terminal
-    # (Ctrl-A C for QEMU's monitor).
-    args+=(-serial mon:stdio)
 else
     args+=(-nographic)
 fi

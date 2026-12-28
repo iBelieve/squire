@@ -204,16 +204,14 @@ mod tests {
             WorldItem::Interface { id, .. } => Some(*id),
             _ => None,
         });
-        // The interfaces that only have a device's types come with the
-        // device, and so does the GPU's (the wiring's `DEVICES`).
+        // The interfaces that only have a device's types come with the device.
         let of_devices: Vec<_> = imports
             .clone()
             .flat_map(|id| resolve.interface_direct_deps(id))
             .collect();
         let capabilities = imports
             .filter(|id| !of_devices.contains(id))
-            .map(|id| resolve.id_of(id).unwrap())
-            .filter(|name| name != "squire:virtio/gpu@0.1.0");
+            .map(|id| resolve.id_of(id).unwrap());
         let mut wiring = Wiring::new(&root.join("tools/wiring"), &wit).unwrap();
         let file = |path: &str, text: &str| DataFile {
             path: path.into(),

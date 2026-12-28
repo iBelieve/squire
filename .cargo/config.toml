@@ -10,8 +10,6 @@ clippy-wasm = [
     "--package=test-upper",
     "--package=web-printer",
     "--package=rogue-driver",
-    "--package=rogue-gpu",
-    "--package=paint",
 ]
 
 # Tests run on threads, whose stacks are 2 MiB if nothing says otherwise. In a

@@ -94,7 +94,7 @@ fake Link {
     }
 
     // A connection to `port` of the machine that repeats.
-    fn connected(port: Int) -> Result<TcpConnection, Str> {
+    fn connected(port: Int) -> Result<Sockets.TcpConnection, Str> {
         let _ = await Sockets.current_settings()?
         let connection = Sockets.tcp_connect(to_address(FAR), u16(port))?
         while !await connection.established()? {}
@@ -149,7 +149,7 @@ test "a driver that fails as the stack starts is tried again" {
 test "it tells its address" {
     let _running = start run([])
     let settings = await Sockets.current_settings()?.ok_or("it has none")?
-    assert_eq((settings.address, settings.prefix_len), (Ipv4Address { a: 10, b: 0, c: 2, d: 15 }, u8(24)))
+    assert_eq((settings.address, settings.prefix_len), (Sockets.Ipv4Address { a: 10, b: 0, c: 2, d: 15 }, u8(24)))
     assert_eq((settings.gateway, settings.dns_servers), (Some(to_address(FAR)), [to_address(FAR + 1)]))
 }
 
@@ -260,7 +260,7 @@ test "a datagram that the card takes a part of was not sent" {
 
 test "a connection that others left no room has its turn soon" {
     let _running = start run([])
-    var connections: List<TcpConnection> = []
+    var connections: List<Sockets.TcpConnection> = []
     for _ in 0..9 { connections.push(await Link.connected(7)?) }
     // They have 10 segments each to send, more than the stack keeps, and
     // nothing that comes in has it look again.

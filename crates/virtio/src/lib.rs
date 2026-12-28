@@ -20,9 +20,8 @@
 //!   memory that is someone else's by then.
 //!
 //! Only device types whose requests never carry addresses of their own are
-//! handed to drivers ([`driver_may_have`]), and GPUs, whose one request
-//! with addresses the kernel makes itself, checking every other request a
-//! GPU's driver submits ([`gpu`]). A balloon's would carry page numbers.
+//! handed to drivers ([`driver_may_have`]): a GPU's or a balloon's would,
+//! and the kernel would have to read those requests itself.
 //!
 //! An SMMUv3 is the stronger answer on real hardware, and can come later
 //! behind the same interface, without changing drivers.
@@ -36,16 +35,14 @@
 extern crate alloc;
 
 mod dma;
-pub mod gpu;
 mod input;
 mod queue;
 mod session;
 pub mod transport;
 
 pub use dma::{Buffer, BufferError, Dma, MAX_BUFFER, Region};
-pub use gpu::Backing;
 pub use queue::{DeviceError, MAX_QUEUE_SIZE, Part, Queue, SubmitError, Used};
-pub use session::{AttachError, MAX_QUEUES, Session, StartError, driver_features};
+pub use session::{MAX_QUEUES, Session, StartError};
 pub use transport::Mmio;
 
 #[cfg(test)]
@@ -69,13 +66,12 @@ pub mod device_type {
 /// `device_type`: one whose requests and replies hold data only, never a
 /// guest physical address. Those addresses would reach the device without
 /// the kernel writing them, which is the one thing a driver must not be
-/// able to do. A GPU's one such request (backing pages for its resources)
-/// the kernel makes itself, and checks the rest ([`gpu`]). A memory
-/// balloon (page frame numbers) and shared-memory devices are out until
-/// the kernel translates their requests too.
+/// able to do. A GPU (backing pages for its resources), a memory balloon
+/// (page frame numbers) and shared-memory devices are out until the kernel
+/// translates their requests itself.
 pub fn driver_may_have(device_type: u32) -> bool {
     use device_type::*;
-    matches!(device_type, NETWORK | BLOCK | CONSOLE | ENTROPY | GPU | INPUT)
+    matches!(device_type, NETWORK | BLOCK | CONSOLE | ENTROPY | INPUT)
 }
 
 /// A short name for virtio type `device_type`, to name devices by

@@ -96,28 +96,14 @@ impl CustomCodeMemory for CodeMemory {
 
     fn publish_executable(&self, ptr: *const u8, len: usize) -> Result<()> {
         let range = ptr.addr()..ptr.addr() + len;
-        if let Err(e) = mmu::make_executable(range.clone()) {
-            // Part of the range may be code already: undo that, since the
-            // memory goes back to the heap.
-            if let Err(again) = mmu::make_data(range) {
-                panic!("cannot make code data again after making it executable failed ({e}): {again}");
-            }
-            return Err(format_err!("making code executable: {e}"));
-        }
+        mmu::make_executable(range.clone()).map_err(|e| format_err!("making code executable: {e}"))?;
         CODE.lock().push(range);
         Ok(())
     }
 
     fn unpublish_executable(&self, ptr: *const u8, len: usize) -> Result<()> {
         let range = ptr.addr()..ptr.addr() + len;
-        let mut code = CODE.lock();
-        let Some(at) = code.iter().position(|c| *c == range) else {
-            // Publishing failed (and was undone), but Wasmtime still
-            // unpublishes when it drops the code.
-            return Ok(());
-        };
-        code.swap_remove(at);
-        drop(code);
+        CODE.lock().retain(|code| *code != range);
         mmu::make_data(range).map_err(|e| format_err!("making code data again: {e}"))
     }
 }

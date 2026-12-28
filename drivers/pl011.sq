@@ -20,6 +20,8 @@
 // the read that was in progress and carries on with the fresh driver.
 package squire:pl011@0.1.0
 use squire:hw/Device for "dt:arm,pl011"
+use squire:hw/Irq
+use squire:hw/Mmio
 
 // PL011 registers (ARM PrimeCell UART, DDI 0183): data, flags, interrupt
 // mask, interrupt clear.
@@ -99,13 +101,13 @@ fake Device {
     var later: List<U32> = []
     var sent: List<U32> = []
 
+    fn mmio() -> Mmio.Registers { Mmio.Registers {} }
+
+    fn interrupt() -> Irq.Line { Irq.Line {} }
+}
+
+fake Mmio {
     resource Registers {}
-
-    resource Line {}
-
-    fn mmio() -> Registers { Registers {} }
-
-    fn interrupt() -> Line { Line {} }
 
     fn Registers.read32(self, offset: U32) -> U32 {
         if offset == FR {
@@ -121,6 +123,10 @@ fake Device {
         assert_eq(offset, DR)
         sent = sent + values
     }
+}
+
+fake Irq {
+    resource Line {}
 
     fn Line.wait(self) {
         await yield_now()

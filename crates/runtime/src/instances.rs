@@ -37,7 +37,7 @@ const LIFECYCLE: &str = "squire:lifecycle/lifecycle@0.1.0";
 /// they run in the background or not. Their memory is bounded by
 /// `INSTANCES_MEMORY`, which they share; this bounds the rest (stores,
 /// fiber stacks, links, the kernel's tables).
-pub const MAX_INSTANCES: usize = 48;
+pub const MAX_INSTANCES: usize = 32;
 
 /// The longest name an instance can have.
 pub const MAX_NAME: usize = 64;
@@ -950,14 +950,13 @@ pub(crate) mod tests {
             self.0
         }
         fn write32(&self, _: usize, _: u32) {}
+        fn write8(&self, _: usize, _: u8) {}
         fn read16(&self, _: usize) -> u16 {
             0
         }
         fn read8(&self, _: usize) -> u8 {
             0
         }
-        fn write16(&self, _: usize, _: u16) {}
-        fn write8(&self, _: usize, _: u8) {}
         fn window(&self) -> usize {
             0x200
         }

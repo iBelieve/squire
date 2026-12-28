@@ -564,6 +564,18 @@ interface syntax {
     path: string,
   }
 
+  /// Tokens or a syntax tree, as numbers: lang/parser/wire.sq says how.
+  ///
+  /// It is not types of its own because a compiler reads the parser's
+  /// source with the parser from before a change to it (the seed): new
+  /// syntax must not change what the two agree on.
+  record encoded {
+    numbers: list<u32>,
+    /// Names and strings, which the numbers count from 0.
+    texts: list<string>,
+    floats: list<f64>,
+  }
+
   /// The world of a file, as code that crosses to and from it needs it.
   record boundary {
     known: world-types,
@@ -623,18 +635,6 @@ interface syntax {
     defs: list<world-def>,
     /// The streams that it passes, by the type of error that each can end with.
     streams: list<option<u32>>,
-  }
-
-  /// Tokens or a syntax tree, as numbers: lang/parser/wire.sq says how.
-  ///
-  /// It is not types of its own because a compiler reads the parser's
-  /// source with the parser from before a change to it (the seed): new
-  /// syntax must not change what the two agree on.
-  record encoded {
-    numbers: list<u32>,
-    /// Names and strings, which the numbers count from 0.
-    texts: list<string>,
-    floats: list<f64>,
   }
 
   /// Checks one input after another, each with what those before it define: the
