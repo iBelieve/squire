@@ -1,0 +1,369 @@
+// Trees of nodes, checked and laid out in a window.
+//
+// A column stacks its children top to bottom, a row puts them left to
+// right, centred on its height; both leave a gap between them. Text takes
+// the room it needs on one line, buttons that and a margin, text fields a
+// fixed width, canvases their size. The window fits its tree, under a
+// title bar. How much room text takes, paint says (system/paint.sq).
+use squire:paint/Paint
+
+// The title bar's height, in pixels.
+pub const TITLE_HEIGHT = 30
+// The window's edge.
+pub const BORDER = 1
+// Room between the window's edge and its tree.
+pub const PADDING = 12
+// Room between a column's or a row's children.
+pub const GAP = 8
+// A text field's width.
+pub const FIELD_WIDTH = 220
+// Room around a button's label and a text field's text: across, down.
+pub const BUTTON_MARGIN_X = 14
+pub const BUTTON_MARGIN_Y = 6
+pub const FIELD_MARGIN_X = 8
+pub const FIELD_MARGIN_Y = 6
+// The narrowest window, to show some of its title.
+pub const MIN_WIDTH = 240
+
+// The longest text in a node, in bytes.
+pub const MAX_TEXT = 1024
+// The most nodes in a tree.
+pub const MAX_NODES = 512
+// The widest and tallest a tree may be, in pixels.
+pub const MAX_SIZE = 4096
+// The most texts a field remembers sending its app.
+pub const MAX_SENT = 64
+
+// Text sizes, in pixels.
+pub const TEXT_SIZE = 15
+pub const TITLE_SIZE = 14
+
+// A point, in pixels from a corner.
+pub record Point { x: Int, y: Int }
+
+// Where this is from `origin`.
+pub fn Point.from(self, origin: Point) -> Point {
+    Point { x: self.x - origin.x, y: self.y - origin.y }
+}
+
+// A rectangle, in pixels.
+pub record Box { x: Int, y: Int, w: Int, h: Int }
+
+pub fn Box.corner(self) -> Point { Point { x: self.x, y: self.y } }
+
+pub fn Box.contains(self, p: Point) -> Bool {
+    p.x >= self.x && p.x < self.x + self.w && p.y >= self.y && p.y < self.y + self.h
+}
+
+// Where both are, if they overlap.
+pub fn Box.intersect(self, other: Box) -> Option<Box> {
+    let x = max(self.x, other.x)
+    let y = max(self.y, other.y)
+    let right = min(self.x + self.w, other.x + other.w)
+    let bottom = min(self.y + self.h, other.y + other.h)
+    if right > x && bottom > y { Some(Box { x: x, y: y, w: right - x, h: bottom - y }) } else { None }
+}
+
+// The smallest rectangle around both.
+pub fn Box.union(self, other: Box) -> Box {
+    let x = min(self.x, other.x)
+    let y = min(self.y, other.y)
+    let right = max(self.x + self.w, other.x + other.w)
+    let bottom = max(self.y + self.h, other.y + other.h)
+    Box { x: x, y: y, w: right - x, h: bottom - y }
+}
+
+// The box, with its corner taken as `origin` was.
+pub fn Box.moved(self, origin: Point) -> Box {
+    Box { x: self.x + origin.x, y: self.y + origin.y, ..self }
+}
+
+// A text field, as the person typed it.
+pub class Field {
+    // What it shows.
+    var text: Str,
+    // What the app last gave it.
+    given: Str,
+    // The texts sent to the app in `Changed` events since, oldest first.
+    // An app that shows one of them, or `given`, again is echoing what it
+    // was told, and what was typed since stays.
+    var sent: List<Str>,
+}
+
+// What a node is, as the compositor keeps it.
+pub enum Look {
+    Column,
+    Row,
+    Text(Str),
+    Button(Str),
+    Field(Field),
+    // What the app painted on it, the screen keeps (screen.sq).
+    Canvas,
+}
+
+// A node as the app gave it: `kind` is how `Look` is, but for a text field
+// the app's text and for a canvas its size.
+pub enum Given {
+    Column,
+    Row,
+    Text(Str),
+    Button(Str),
+    Field(Str),
+    Canvas { width: Int, height: Int },
+}
+
+pub record Spec { id: Int, parent: Option<Int>, given: Given }
+
+// A node, laid out.
+pub class Item {
+    id: Int,
+    look: Look,
+    var children: List<Int>,
+    // Where it is in the window.
+    var place: Box,
+}
+
+pub fn Item.is_canvas(self) -> Bool {
+    match self.look {
+        .Canvas => true,
+        _ => false,
+    }
+}
+
+pub fn Item.is_field(self) -> Bool {
+    match self.look {
+        .Field(_) => true,
+        _ => false,
+    }
+}
+
+pub fn Item.is_container(self) -> Bool {
+    match self.look {
+        .Column | .Row => true,
+        _ => false,
+    }
+}
+
+// Whether both are the same kind of node.
+pub fn Item.same_kind(self, other: Item) -> Bool {
+    kind_number(self.look) == kind_number(other.look)
+}
+
+fn kind_number(look: Look) -> Int {
+    match look {
+        .Column => 0,
+        .Row => 1,
+        .Text(_) => 2,
+        .Button(_) => 3,
+        .Field(_) => 4,
+        .Canvas => 5,
+    }
+}
+
+// A window's tree, laid out.
+pub class Tree {
+    nodes: List<Item>,
+    // The whole window's size.
+    width: Int,
+    height: Int,
+    // Where the tree is in the window.
+    content: Box,
+}
+
+// Whether the node `id` is a canvas `width` by `height`.
+pub fn Tree.has_canvas(self, id: Int, width: Int, height: Int) -> Bool {
+    match self.place_of(id) {
+        Some(place) => {
+            let item = self.nodes[place]
+            item.is_canvas() && item.place.w == width && item.place.h == height
+        }
+        None => false,
+    }
+}
+
+// The node at `p` in the window that is not a column or a row, by place,
+// if any.
+pub fn Tree.node_at(self, p: Point) -> Option<Int> {
+    for i in 0..self.nodes.len() {
+        let item = self.nodes[i]
+        if !item.is_container() && item.place.contains(p) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+// The place of the node with this id, if the tree has it.
+pub fn Tree.place_of(self, id: Int) -> Option<Int> {
+    for i in 0..self.nodes.len() {
+        if self.nodes[i].id == id {
+            return Some(i)
+        }
+    }
+    None
+}
+
+// How much room `text` takes on one line, in body text.
+pub fn measure(text: Str, bold: Bool) -> Result<Paint.TextSize, Str> {
+    let size = if bold { TITLE_SIZE } else { TEXT_SIZE }
+    Paint.measure(text, Paint.Font { size: u32(size), bold: bold })
+}
+
+// Check `specs` and lay them out. What the person typed into a text field
+// of `old` stays in a field with the same id. (What the app painted on a
+// canvas the screen keeps: see `forget_canvases`.)
+pub fn lay_out(specs: List<Spec>, old: Option<Tree>) -> Result<Tree, Str> {
+    if specs.len() < 1 || specs.len() > MAX_NODES {
+        return Err("a tree has 1 to {MAX_NODES} nodes, not {specs.len()}")
+    }
+    var ids: Set<Int> = Set.new()
+    var items: List<Item> = []
+    var widths: List<Int> = []
+    var heights: List<Int> = []
+    for place in 0..specs.len() {
+        let spec = specs[place]
+        if ids.contains(spec.id) {
+            return Err("two nodes have the id {spec.id}")
+        }
+        ids.insert(spec.id)
+        match spec.parent {
+            None => {
+                if place > 0 {
+                    return Err("node {spec.id} has no parent, and only the root has none")
+                }
+            }
+            Some(parent) => {
+                if place == 0 {
+                    return Err("the first node is the root: it has no parent")
+                }
+                if parent >= place {
+                    return Err("node {spec.id} comes before its parent")
+                }
+                if !items[parent].is_container() {
+                    return Err("node {spec.id}'s parent is not a column or a row")
+                }
+                items[parent].children.push(place)
+            }
+        }
+        let item = make(spec, old)?
+        widths.push(item.place.w)
+        heights.push(item.place.h)
+        items.push(item)
+    }
+    // Containers' sizes, children first: every child comes after its
+    // parent, so going backwards meets children first.
+    for place in (0..items.len()).rev() {
+        let item = items[place]
+        let n = item.children.len()
+        if n > 0 && item.is_container() {
+            var sum_w = GAP * (n - 1)
+            var sum_h = GAP * (n - 1)
+            var max_w = 0
+            var max_h = 0
+            for c in item.children {
+                sum_w += widths[c]
+                sum_h += heights[c]
+                max_w = max(max_w, widths[c])
+                max_h = max(max_h, heights[c])
+            }
+            let column = kind_number(item.look) == 0
+            widths[place] = if column { max_w } else { sum_w }
+            heights[place] = if column { sum_h } else { max_h }
+            if widths[place] > MAX_SIZE || heights[place] > MAX_SIZE {
+                return Err("the tree is bigger than {MAX_SIZE} pixels each way")
+            }
+        }
+    }
+    let content = Box { x: BORDER + PADDING, y: TITLE_HEIGHT + PADDING, w: widths[0], h: heights[0] }
+    // Positions, parents first.
+    items[0].place = content
+    for item in items {
+        let column = kind_number(item.look) == 0
+        var at = 0
+        for c in item.children {
+            let r = item.place
+            items[c].place = if column {
+                Box { x: r.x, y: r.y + at, w: widths[c], h: heights[c] }
+            } else {
+                Box { x: r.x + at, y: r.y + (r.h - heights[c]) / 2, w: widths[c], h: heights[c] }
+            }
+            at += GAP + if column { heights[c] } else { widths[c] }
+        }
+    }
+    Ok(Tree {
+        nodes: items,
+        width: max(content.w + 2 * (BORDER + PADDING), MIN_WIDTH),
+        height: TITLE_HEIGHT + content.h + 2 * PADDING + BORDER,
+        content: content,
+    })
+}
+
+// The node `spec` describes, sized but not placed.
+fn make(spec: Spec, old: Option<Tree>) -> Result<Item, Str> {
+    let id = spec.id
+    match spec.given {
+        .Column => Ok(item(id, .Column, width: 0, height: 0)),
+        .Row => Ok(item(id, .Row, width: 0, height: 0)),
+        .Text(text) => {
+            check_text(id, text)?
+            let size = measure(text, false)?
+            Ok(item(id, .Text(text), width: int(size.width), height: int(size.height)))
+        }
+        .Button(label) => {
+            check_text(id, label)?
+            let size = measure(label, false)?
+            Ok(item(id, .Button(label), width: int(size.width) + 2 * BUTTON_MARGIN_X, height: int(size.height) + 2 * BUTTON_MARGIN_Y))
+        }
+        .Field(given) => {
+            check_text(id, given)?
+            let line = measure("", false)?
+            let field = field_like(id, given, old)
+            Ok(item(id, .Field(field), width: FIELD_WIDTH, height: int(line.height) + 2 * FIELD_MARGIN_Y))
+        }
+        .Canvas { width, height } => {
+            if width < 1 || height < 1 || width > MAX_SIZE || height > MAX_SIZE {
+                return Err("canvas {id} is {width}x{height}: a canvas is 1 to {MAX_SIZE} pixels each way")
+            }
+            Ok(item(id, .Canvas, width, height))
+        }
+    }
+}
+
+fn item(id: Int, look: Look, width: Int, height: Int) -> Item {
+    Item { id: id, look: look, children: [], place: Box { x: 0, y: 0, w: width, h: height } }
+}
+
+fn check_text(id: Int, text: Str) -> Result<Nil, Str> {
+    if text.byte_len() > MAX_TEXT {
+        return Err("node {id} has more than {MAX_TEXT} bytes of text")
+    }
+    Ok(nil)
+}
+
+// The field `id` with the text `given`, keeping what the person typed into
+// the one of `old` with that id if the app gives it what it gave before,
+// or echoes what it was sent.
+fn field_like(id: Int, given: Str, old: Option<Tree>) -> Field {
+    let fresh = Field { text: given, given: given, sent: [] }
+    let was = match old {
+        Some(tree) => match tree.place_of(id) {
+            Some(place) => match tree.nodes[place].look {
+                .Field(field) => field,
+                _ => { return fresh }
+            },
+            None => { return fresh }
+        },
+        None => { return fresh }
+    }
+    if was.given == given {
+        return Field { text: was.text, given: given, sent: list(was.sent) }
+    }
+    for i in 0..was.sent.len() {
+        if was.sent[i] == given {
+            // An echo: keep what was typed, and only what was sent after
+            // the text echoed.
+            return Field { text: was.text, given: given, sent: was.sent.slice(start: i + 1, end: was.sent.len()) }
+        }
+    }
+    fresh
+}

@@ -46,3 +46,22 @@ instance "rng-net" {
     link console { from: .Kernel }
     link device { from: .Device("virtio-net-2") }
 }
+
+// A GPU's driver that misbehaves on purpose (system/tests/rogue-gpu), on a
+// second GPU (tools/qemu-test.sh gives QEMU two, and QEMU puts the one it was
+// given last first: the test's own is virtio-gpu, which the compositor draws
+// on, and this one is tools/qemu-run.sh's). It is refused 3D and blob
+// resources, and backings past its budget; the kernel attaches a backing for
+// it, and the device refuses one for a resource that does not exist; and the
+// kernel traps it when it makes the attach request itself, with an address of
+// its own.
+instance "rogue-gpu" {
+    component: "system/tests/rogue-gpu.wasm"
+    restart: true
+    link console { from: .Kernel }
+    link device { from: .Device("virtio-gpu-2") }
+    run { arg features }
+    run { arg budget }
+    run { arg backing }
+    run { arg attach }
+}

@@ -21,10 +21,11 @@ Components run as native code. What boot needs is compiled when the image is bui
 ## What works today
 
 - **Kernel:** boots on aarch64, on QEMU's `virt` machine and the Raspberry Pi 4 (so far tested in emulation, and showing only its log), runs components on [Wasmtime](https://wasmtime.dev), preempts the ones that never wait, and restarts those that crash if the graph says so.
-- **Drivers:** the serial port, disk, network card and entropy device each have a driver written in Squire. Drivers are untrusted: the kernel owns the DMA memory and queues, and a driver never sees a physical address.
+- **Drivers:** the serial port, disk, network card, entropy device, GPU, keyboard and tablet each have a driver written in Squire. Drivers are untrusted: the kernel owns the DMA memory and queues, and a driver never sees a physical address.
 - **Storage:** an ext4 disk with versioned files, a journal, and separate zones for the system, the user and each app.
 - **Network:** TCP/IP, and a single way out that speaks only TLS, to hosts the configuration allows. Apps use an HTTP service on top of it.
 - **Shell:** a text console for browsing files, fetching web pages, starting and stopping programs, and powering the machine off.
+- **Graphics:** windows on the screen, from a compositor written in Squire. Apps describe a window as a tree of text, buttons, text fields and canvases, and the compositor lays it out, edits the fields and draws it, with a Rust crate (vello_cpu and parley) for the pixels. A sketch pad and a counter are the first two apps with windows.
 - **The Squire language:** statically typed, with familiar syntax, compiled to WebAssembly GC. It has a REPL, packages, unit tests and a strict checker, and most new components are written in it.
 - **TypeScript:** apps can be written in TypeScript, and share one JavaScript engine.
 
@@ -40,7 +41,7 @@ sq> [1, 2, 3].iter().map(fn(x) { fib(x + 10) }).to_list()
 ## Where it is going
 
 - **Privacy that follows the data:** labels that stay with data as it moves between components, and grants from the user that let it leave for a particular place.
-- **A graphical system:** GPU and input drivers, a compositor, and apps with windows.
+- **A graphical system:** more kinds of widgets, apps that use them, and graphics on the Raspberry Pi.
 - **Live change:** services you can open, edit and update while the system runs.
 - **Agents as users:** an agent that works through the same links and grants as everything else, and can reshape the system with your approval.
 - **More of Squire in Squire:** the parts of the language's tools and of the image build that are still in Rust.

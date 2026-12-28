@@ -1,0 +1,5 @@
+package: "squire:compositor@0.1.0"
+
+// Paint, the Rust crate that turns shapes and text into pixels (vello_cpu
+// and parley), is joined into the compositor: its calls stay inside.
+rust "../paint"

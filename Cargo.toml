@@ -16,16 +16,19 @@ members = [
     "crates/ssh-tests",
     "crates/store",
     "components/compiler",
+    "components/paint",
     "lang",
     "lang/packages/rust/crate",
     "web/printer",
     "system/tests/rogue-driver",
+    "system/tests/rogue-gpu",
     "tools/mkimage",
     "tools/squire",
 ]
 # The kernel and the WebAssembly crates only build for their own targets, so
 # a bare `cargo build` at the root builds just the host tools.
 default-members = ["tools/mkimage"]
+exclude = ["vendor"]
 
 [workspace.package]
 edition = "2024"
@@ -53,6 +56,10 @@ squire-runtime = { path = "crates/runtime" }
 squire-sched = { path = "crates/sched" }
 squire-virtio = { path = "crates/virtio" }
 squire-store = { path = "crates/store" }
+# Paint's renderer and text layout (Linebender). No system fonts: paint
+# brings its own.
+vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "text", "u8_pipeline"] }
+parley = { version = "0.14.0", default-features = false, features = ["std"] }
 
 # Wasmtime from Squire's fork: a release plus Squire's patches, such as
 # `Config::winch_callable`, so that the kernel can load code that Winch
@@ -62,6 +69,9 @@ squire-store = { path = "crates/store" }
 wasmtime = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.1" }
 cranelift-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.1" }
 winch-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.1" }
+# With a fix for exports that are lent a list of resources: see
+# vendor/wit-bindgen-rust/README.md.
+wit-bindgen-rust = { path = "vendor/wit-bindgen-rust" }
 
 [profile.dev]
 panic = "abort"

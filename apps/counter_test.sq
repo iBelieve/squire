@@ -1,0 +1,50 @@
+// Tests of counter.sq.
+
+// A compositor that hands the window the events in `coming`, a batch a call,
+// and then fails, which ends `run`.
+fake Windows {
+    var shown: List<List<Windows.Node>> = []
+    var coming: List<List<Windows.Event>> = []
+
+    resource Window { title: Str }
+
+    fn open(title: Str) -> Result<Windows.Window, Str> { Ok(Windows.Window { title }) }
+
+    fn Window.show(self, nodes: List<Windows.Node>) -> Result<Nil, Str> {
+        shown.push(list(nodes))
+        Ok(nil)
+    }
+
+    fn Window.next_events(self, _timeout_ns: U64) -> Result<List<Windows.Event>, Str> {
+        if coming.len() == 0 { return Err("the compositor went") }
+        Ok(coming.pop_first())
+    }
+}
+
+/// The text of the node `id` in the tree last shown.
+fn text_of(id: Int) -> Str {
+    let tree = shown[shown.len() - 1]
+    match tree.iter().find(fn(n) { int(n.id) == id }).expect("the node is there").kind {
+        .Text(text) | .TextField(text) => text,
+        _ => "",
+    }
+}
+
+test "clicks count, Reset starts again, and the name is greeted" {
+    coming = [
+        [.Clicked(u32(ADD)), .Clicked(u32(ADD))],
+        [],
+        [.Clicked(u32(RESET)), .Clicked(u32(ADD)), .Clicked(u32(99))],
+        [.Changed { id: u32(NAME), text: "Ada" }, .Changed { id: u32(99), text: "no" }],
+    ]
+    assert_eq(await run([]), Err("the compositor went"))
+    // Once at the start, then once for each batch that had events.
+    assert_eq(shown.len(), 4)
+    assert_eq(text_of(2), "Clicked 1 times")
+    assert_eq(text_of(NAME), "Ada")
+    assert_eq(text_of(7), "Hello, Ada!")
+}
+
+test "a pointer in the window changes nothing" {
+    assert_eq(apply(3, "x", .Pointer { id: u32(1), x: s32(0), y: s32(0), buttons: u32(0) }), (3, "x"))
+}

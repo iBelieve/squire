@@ -42,3 +42,7 @@ start network {
 
     give SetClock
 }
+
+// The graphics demos, each a window on the screen.
+start sketch {}
+start counter {}
