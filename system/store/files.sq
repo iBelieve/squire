@@ -2,7 +2,7 @@
 use @/blobs/{Draft, keep, keep_again, load, load_all, too_many}
 use @/history/MOST_DROPPED
 use @/lists/{add_version, erase, listed, newest}
-use @/place/Place
+use @/place/{MAX_NAME, MAX_PATH, Place}
 use @/store/{PART, Store}
 use @/trash/{clean_up, set_aside}
 use @/unversioned/{is_unversioned, mark, parts}
@@ -347,10 +347,12 @@ pub fn remove<D: Disk>(store: Store<D>, place: Place) -> Result<Nil, Str> {
 
 /// Move the file or folder `from` to `to`, where nothing can be. Unless
 /// `replace`: then it takes the place of a file there, or of an empty folder
-/// if `from` is a folder.
+/// if `from` is a folder. A folder stays if something in it would then have a
+/// path that is too long to open.
 pub fn rename<D: Disk>(store: Store<D>, from: Place, to: Place, replace: Bool) -> Result<Nil, Str> {
     clean_up(store)
     store.change(fn() {
+        check_paths_in(store, from, to)?
         // A file that is replaced can be brought back, like a deleted one.
         if replace and let Some(moving) = store.find(from.path())? and let Some(there) = store.find(to.path())? and
             !moving.is_folder() && !there.is_folder() && moving.number != there.number {
@@ -358,4 +360,41 @@ pub fn rename<D: Disk>(store: Store<D>, from: Place, to: Place, replace: Bool) -
         }
         store.volume.rename(folder(store, from.folder)?, from.entry, folder(store, to.folder)?, to.entry, replace)
     })
+}
+
+/// Fail if something in the folder `from` would have a path that is too long
+/// once it is at `to`. Nothing is wrong if `from` is a file, or not there.
+///
+/// This goes through folders only: it skips those that have no others in them,
+/// unless a long name there could be too much.
+fn check_paths_in<D: Disk>(store: Store<D>, from: Place, to: Place) -> Result<Nil, Str> {
+    let new_length = to.path().byte_len()
+    if new_length <= from.path().byte_len() {
+        return Ok(nil)
+    }
+    let Some(moving) = store.find(from.path())? else { return Ok(nil) }
+    if !moving.is_folder() {
+        return Ok(nil)
+    }
+    // Inodes of folders, and how long their paths would be.
+    var folders = [(moving.number, new_length)]
+    while folders.len() > 0 {
+        let (number, length) = folders.pop()
+        let folder = store.volume.inode(number)?
+        // A folder is linked to by its name, its `.` and the `..` of each one in
+        // it.
+        if folder.links == 2 && length + 1 + MAX_NAME <= MAX_PATH {
+            continue
+        }
+        for entry in store.volume.list(folder)? {
+            let end = length + 1 + entry.name.byte_len()
+            if end > MAX_PATH {
+                return Err("'{from.name}' cannot move there: what is in it would have paths that are too long")
+            }
+            if entry.kind == .Folder {
+                folders.push((entry.inode, end))
+            }
+        }
+    }
+    Ok(nil)
 }

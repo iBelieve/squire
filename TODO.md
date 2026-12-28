@@ -42,10 +42,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Run components larger than 4 MiB from the disk. The kernel's compiler has memory for about that much code, and the shell reads them whole, because the launcher takes a component as Bytes.
 - Erase files in the trash early when the disk is full. Until their 30 days are over, deleting files does not free any space, unless not even a block is left.
 - Keep files in the trash when the clock is wrong for a while. If it was behind when a file was deleted, or is ahead later, the file looks older than 30 days and is erased.
-- Let a stream of an old version finish when a save drops that version meanwhile. It ends with an error now.
 - Use the processor's SHA-256 instructions, where it has them (the Raspberry Pi 4 does not). With them, 1 MiB would take less than 1 ms on x86 instead of about 7.
 - Let a Folder or File lead to the same folder or file after it moved. Now it is a path, so after a move it leads to whatever has that path, or nothing.
-- Check what is in a folder that moves: with a long new path, that can end up with paths too long to open (3,000 bytes) until the folder moves back.
 
 ## SQLite in Squire (`lib/sqlite`)
 
@@ -198,6 +196,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a type keep fields to its own file. Every field is for all to use now, so `squire api` shows a class's inner state too.
 - Make reading and writing a list's items cheaper. Each time, Wasmtime works out how big the whole array is, with three checks for overflow. That needs a patch in our fork.
 - Let a Stream between components hold any type, not only bytes, and end with any error, not only a Str or none. Records and resources need a patch to Wasmtime.
+- Drop a Stream in compiled code that no task runs, as in a function that never waits. `let s = numbers(); drop(s)` traps there with a null reference (`stop_writer` in `lang/rt/rt.wat` asks for the running task), and is fine in the interpreter.
 - Wait with giving a resource away to another component until nothing uses it. When one task passes on a handle that another uses in a call, or that a call still uses which `within` or `first_of` stopped waiting for, the component model ends the program.
 - Notice code that takes a second lock in a function it was passed as a value or gets from a field. The checker follows only calls it knows by name. Two tasks that do this can wait for each other forever.
 - Refuse a condition of `await until` that changes something. Other tasks that wait do not hear of the change.

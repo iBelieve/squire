@@ -49,3 +49,36 @@ test "a file can be removed when the disk is full" {
     assert_eq(store.find(place.path())?, None)
     assert_eq(store.volume.list(store.inode(TRASH)?)?.len(), 0)
 }
+
+/// Make the folders `names`, each in the one before, from `place` on.
+fn nested(store: Store<Memory>, place: Place, names: List<Str>) -> Result<Place, Str> {
+    var here = place
+    for name in names {
+        here = here.join(name)?
+        create_folder(store, here)?
+    }
+    Ok(here)
+}
+
+test "a folder does not move to where its files could not be opened" {
+    let store = Store.open(formatted(.Plain)?)?
+    let user = Place.of(.User)?
+    let long = nested(store, user, ["x".repeat(200)].repeat(13))?
+    let docs = user.join("docs")?
+    create_folder(store, docs)?
+    let inner = nested(store, docs, ["inner"])?
+    let name = "n".repeat(200)
+    create_file(store, inner.join(name)?)?
+    let refused = Err("'docs' cannot move there: what is in it would have paths that are too long")
+    // How long its new name can be: `/`, it, `/inner/`, and the file's.
+    let most = MAX_PATH - long.path().byte_len() - 1 - 7 - 200
+    let move_to = fn(new_name: Str) { rename(store, from: docs, to: long.join(new_name)?, replace: false) }
+    assert_eq(move_to("m".repeat(most + 1)), refused)
+    assert(store.find(inner.join(name)?.path())? is Some(_), "it moved")
+    move_to("m".repeat(most))?
+    let moved = long.join("m".repeat(most))?.join("inner")?.join(name)?
+    assert_eq(moved.path().byte_len(), MAX_PATH)
+    assert_eq(read_all(store, moved)?, bytes(0))
+    // It can always go to a shorter path.
+    rename(store, from: long.join("m".repeat(most))?, to: docs, replace: false)?
+}

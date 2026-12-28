@@ -411,6 +411,58 @@ impl Store {
         })
     }
 
+    /// `read` of version `version`, but `data` is saved as the newest one as
+    /// soon as the first bytes have come. Then the rest comes too, or, if
+    /// `leaves`, the reader goes with what it has.
+    pub fn read_while_saved(
+        &mut self,
+        zone: Zone,
+        path: &str,
+        version: u32,
+        data: &[u8],
+        leaves: bool,
+    ) -> Result<Vec<u8>, String> {
+        self.with_file(zone, path, false, |s, file| {
+            s.with_history(zone, path, |s, history| {
+                let storage = s.instance.squire_storage_files();
+                let (files, histories) = (storage.file(), storage.history());
+                let store = &mut s.store;
+                let new = StreamReader::new(&mut *store, data.to_vec()).map_err(trapped)?;
+                let end =
+                    FutureReader::new(&mut *store, async { wasmtime::error::Ok(Ok(())) }).map_err(trapped)?;
+                let (stopped, begun) = oneshot::channel();
+                let (go_on, wait) = oneshot::channel();
+                let pause = streams::Pause {
+                    stopped: Some(stopped),
+                    go_on: wait,
+                };
+                let call = store.run_concurrent(async |store| {
+                    let read = async {
+                        match histories.call_read(store, history, version).await? {
+                            Ok(stream) => streams::read_with(store, stream, Some(pause)).await,
+                            Err(why) => Ok(Err(why)),
+                        }
+                    };
+                    let save = async {
+                        // It fails if the read ended before that.
+                        begun.await?;
+                        let result = files.call_write(store, file, (new, end)).await;
+                        if leaves {
+                            drop(go_on);
+                        } else {
+                            _ = go_on.send(());
+                        }
+                        result
+                    };
+                    let (read, saved) = futures::join!(read, save);
+                    saved?.expect("it can be saved");
+                    read
+                });
+                flat(block_on(call).flatten())
+            })
+        })
+    }
+
     /// The contents of the file `path` as `read` gives them, with one call.
     pub fn read_all(&mut self, zone: Zone, path: &str) -> Result<Vec<u8>, String> {
         self.with_file(zone, path, false, |s, file| {

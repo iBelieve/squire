@@ -166,6 +166,11 @@ impl Judges {
             kept, used,
             "{what}: blobs and their counts, and the uses there are"
         );
+        let aside = self.names_in(&disk, "/squire/tmp");
+        assert!(
+            !aside.iter().any(|name| name.starts_with("read-")),
+            "{what}: {aside:?} are left of blobs that were read"
+        );
     }
 
     /// The names in the folder `folder` of `disk`.

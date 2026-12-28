@@ -1,0 +1,79 @@
+// Tests of blobs.sq: those of blobs that are read as they go.
+use ext4/Memory
+
+/// All of `data`.
+pub fn whole(own data: Stream<Bytes, Str>) -> Result<Bytes, Str> {
+    var all = bytes(0)
+    for await part? in data {
+        all.push_bytes(part)
+    }
+    Ok(all)
+}
+
+/// What is set aside.
+fn aside(store: Store<Memory>) -> Result<List<Str>, Str> {
+    Ok(store.volume.list(store.inode(TMP)?)?.iter().map(fn(entry) { entry.name }).to_list())
+}
+
+test "a blob that is still read goes with its last reader" {
+    let store = Store.open(formatted(.Plain)?)?
+    let data = bytes("text")
+    let saved = Saved.of(data)
+    store.change(fn() { keep(store, saved, data) })?
+    let first = load(store, saved)?
+    let second = load(store, saved)?
+    store.change(fn() { release(store, saved) })?
+    assert_eq(store.find(path_of(saved))?, None)
+    assert_eq(await whole(first)?, data)
+    assert_eq(aside(store)?, ["read-{saved.hash}"])
+    // One that is not read at all.
+    drop(second)
+    assert_eq(aside(store)?, [])
+    assert(load(store, saved) is Err(_), "it is still there")
+}
+
+test "a blob that was set aside is kept again" {
+    let store = Store.open(formatted(.Plain)?)?
+    let data = bytes("text")
+    let saved = Saved.of(data)
+    store.change(fn() { keep(store, saved, data) })?
+    let read = load(store, saved)?
+    let release_it = fn() { store.change(fn() { release(store, saved) }) }
+    release_it()?
+    store.change(fn() { keep(store, saved, data) })?
+    assert_eq((aside(store)?, uses(store, store.inode(path_of(saved))?)?), ([], Some(1)))
+    // It can go once more, and come back from a draft.
+    release_it()?
+    let draft = Draft.new(store)?
+    draft.add(store, data)?
+    assert_eq(store.change(fn() { draft.keep(store) })?, saved)
+    assert_eq((aside(store)?, uses(store, store.inode(path_of(saved))?)?), ([], Some(1)))
+    assert_eq(await whole(read)?, data)
+    assert_eq(load_all(store, saved)?, data)
+    release_it()?
+    assert_eq((store.find(path_of(saved))?, aside(store)?), (None, []))
+}
+
+test "a change that fails sets nothing aside" {
+    let disk = formatted(.Plain)?
+    let store = Store.open(disk)?
+    let data = bytes("text")
+    let saved = Saved.of(data)
+    store.change(fn() { keep(store, saved, data) })?
+    let first = load(store, saved)?
+    let second = load(store, saved)?
+    let result = store.change(fn() {
+        release(store, saved)?
+        store.make_folders("/squire/format/x")
+    })
+    assert(result is Err(_), "a folder was made in a file")
+    assert_eq(aside(store)?, [])
+    store.change(fn() { release(store, saved) })?
+    // If the disk fails as the reader leaves, the next to open it has the room.
+    drop(first)
+    disk.left = 0
+    assert_eq(await whole(second)?, data)
+    disk.left = -1
+    let again = Store.open(disk)?
+    assert_eq((again.find(path_of(saved))?, aside(again)?), (None, []))
+}
