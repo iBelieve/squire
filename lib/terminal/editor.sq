@@ -8,8 +8,9 @@
 // (arrow keys and the like) and other bytes are ignored, so nothing the
 // program echoes can move the cursor around or change the terminal.
 
-// The longest line, in bytes.
-const MAX_LINE = 256
+// The longest line, in bytes: as long as one that a person may type or paste
+// to ask the agent something.
+const MAX_LINE = 4096
 
 // Erase one character before the cursor: back, over it with a space, back.
 let RUB_OUT = "{char(8)} {char(8)}"

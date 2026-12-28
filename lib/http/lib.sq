@@ -12,6 +12,9 @@
 //         // reader.head() once it is there, and reader.take() for the body
 //         // so far.
 //     }
+//
+// An `EventReader` takes a body apart that is a stream of events.
+pub use @/events/EventReader
 pub use @/headers/{ContentType, Header}
 pub use @/url/Url
 pub use @/request/Request

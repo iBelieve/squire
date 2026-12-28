@@ -128,7 +128,7 @@ fn Linker.check_used(self) -> Result<Nil, Str> {
                 return Err(self.init.wrong(line, "{start.name} is given {give}, which it does not use, or could use anyway"))
             }
         }
-        if let Some(host) = start.allow.first() and !self.allowed.contains(start.name) {
+        if let Some(host) = (start.allow + start.allow_plain).first() and !self.allowed.contains(start.name) {
             return Err(self.init.wrong(host.line, "{start.name} is allowed hosts, but neither it nor what it uses needs Egress for it"))
         }
     }
@@ -203,7 +203,7 @@ fn Linker.instance(self, place: Place, client: List<Int>, keep_compiled: Bool) -
     let start = self.started.iter().position(fn(p) { p == place })
     let run = match start {
         Some(i) => Some(Run { background: true, config: self.starts[i].value.config }),
-        None if allow.len() > 0 => Some(Run { args: ["allow"] + allow }),
+        None if allow.len() > 0 => Some(Run { args: allow }),
         // The `run` of a per-app one is for its configuration.
         None if component.runs && !self.services[place.service].is_per_app(place.component) => Some(Run { background: true }),
         None => None,
@@ -227,7 +227,7 @@ fn Linker.links(self, place: Place, component: Component, user: List<Int>) -> Re
     Ok(links.sort_by(fn(link) { link.name }))
 }
 
-/// The hosts that the egress `component` lets `client` reach: those of the
+/// What configures the egress `component` for `client`: the hosts of the
 /// service it works for in the end. Only one the init file starts can be allowed
 /// any: another's egress would refuse every host, so it is an error.
 fn Linker.allow(self, component: Component, client: List<Int>) -> Result<List<Str>, Str> {
@@ -238,11 +238,18 @@ fn Linker.allow(self, component: Component, client: List<Int>) -> Result<List<St
     let Some(Located { value: start, .. }) = self.start_of(name) else {
         return Err("{name} uses Egress, but the init file does not start it, so cannot allow it any hosts")
     }
-    if start.allow.len() > 0 && !component.runs {
+    let hosts = worded("allow", start.allow) + worded("plain", start.allow_plain)
+    if hosts.len() > 0 && !component.runs {
         return Err("{component.path} takes no hosts to allow: it does not export run")
     }
     self.allowed.insert(name)
-    Ok(start.allow.iter().map(fn(host) { host.value }).to_list())
+    Ok(hosts)
+}
+
+/// `items` after the `keyword` that says what they are, if there are any.
+fn worded(keyword: Str, items: List<Located<Str>>) -> List<Str> {
+    if items.len() == 0 { return [] }
+    [keyword] + items.iter().map(fn(item) { item.value }).to_list()
 }
 
 /// Who the graph links `import` of the component at `place` to, started if it is

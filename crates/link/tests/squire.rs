@@ -139,6 +139,38 @@ fn tens(parts: U32, at: U32) -> Stream<Bytes, Str> {
 }
 "#;
 
+/// Its resource holds a stream from elsewhere, which ends as that drops.
+const ANSWERS: &str = r#"package test:answers@0.1.0
+
+use test:source/Source
+
+provide Answers {
+    resource Answer { parts: Stream<Bytes, Str> }
+
+    fn ask() -> Answer { Answer { parts: await Source.counted() } }
+
+    fn Answer.next(self) -> Result<U32, Str> { Ok(u32(await self.parts.next().ok_or("it is over")??.len())) }
+}
+"#;
+
+const LEAVES_ANSWERS: &str = r#"package test:reader@0.1.0
+
+use test:answers/Answers
+use test:source/Source
+
+provide Reader {
+    /// Read `count` parts of an answer, and leave it.
+    fn read(count: U32) -> Result<U32, Str> {
+        let answer = await Answers.ask()
+        var size = u32(0)
+        for _ in 0..int(count) { size += await answer.next()? }
+        Ok(size)
+    }
+
+    fn stats() -> Str { Source.stats_now() }
+}
+"#;
+
 const FILES: &str = r#"package test:files@0.1.0
 
 interface Folders {
@@ -314,6 +346,91 @@ provide Reader {
 
 fn shown(buffer: Memory.SharedBuffer) -> Str {
     buffer.read(offset: u32(0), len: buffer.size()).iter().map(fn(b) { str(b) }).to_list().join(",")
+}
+"#;
+
+/// It makes items, and counts those that are gone.
+const SHELF: &str = r#"package test:shelf@0.1.0
+
+class Count { var gone: Int }
+let count = Count { gone: 0 }
+
+provide Shelf {
+    resource Item { name: Str }
+    fn Item.name(self) -> Str { self.name }
+    fn Item.drop(self) { count.gone += 1 }
+
+    fn make(name: Str) -> Item { Item { name } }
+    fn gone() -> U32 { u32(count.gone) }
+}
+"#;
+
+/// It has items from the shelf, and is given more.
+const HOLDS_ITEMS: &str = r#"package test:items@0.1.0
+
+use test:shelf/Shelf
+
+resource Kept { var items: List<Shelf.Item> }
+let kept = Kept { items: [] }
+
+fn Kept.push(self, own item: Shelf.Item) { self.items.push(item) }
+fn Kept.pop(self) -> Option<Shelf.Item> { if self.items.len() == 0 { None } else { Some(self.items.pop()) } }
+fn Kept.names(self) -> Str { self.items.iter().map(fn(item) { item.name() }).to_list().join(" ") }
+
+provide Items {
+    /// Keep `first` and `second`: the names of all that it has.
+    fn keep(own first: Shelf.Item, own second: Shelf.Item) -> Result<Str, Str> {
+        kept.push(first)
+        kept.push(second)
+        Ok(kept.names())
+    }
+
+    /// The one it kept last, and one more.
+    fn give() -> Result<(Option<Shelf.Item>, Shelf.Item), Str> { Ok((kept.pop(), Shelf.make("new"))) }
+
+    fn crash(own item: Shelf.Item) -> Result<Nil, Str> {
+        kept.push(item)
+        assert(false, "it fell")
+        Ok(nil)
+    }
+}
+"#;
+
+const LENDS_ITEMS: &str = r#"package test:items@0.1.0
+
+use test:shelf/Shelf
+
+provide Items {
+    fn look(item: Shelf.Item) -> Str { item.name() }
+}
+"#;
+
+const GIVES_ITEMS: &str = r#"package test:reader@0.1.0
+
+use test:shelf/Shelf
+use test:items/Items
+
+provide Reader {
+    fn keep(a: Str, b: Str) -> Result<Str, Str> { Items.keep(first: Shelf.make(a), second: Shelf.make(b)) }
+
+    fn give() -> Result<Str, Str> {
+        let (last, new) = Items.give()?
+        Ok("{last.map(fn(item) { item.name() }).unwrap_or("none")} {new.name()}")
+    }
+
+    fn crash() -> Result<Nil, Str> { Items.crash(Shelf.make("c")) }
+
+    fn gone() -> U32 { Shelf.gone() }
+}
+"#;
+
+const LOOKS_AT_ITEMS: &str = r#"package test:reader@0.1.0
+
+use test:shelf/Shelf
+use test:items/Items
+
+provide Reader {
+    fn look() -> Str { Items.look(Shelf.make("a")) }
 }
 "#;
 
@@ -785,6 +902,40 @@ fn squire_components_stream_over_links() {
 }
 
 #[test]
+fn a_stream_ends_with_the_resource_that_holds_it() {
+    let mut build = Build::new();
+    let engine = build.engine.clone();
+    let source = build.component("counted-source", SOURCE);
+    let answers = build.component("answers", ANSWERS);
+    let reader = build.component("leaves-answers", LEAVES_ANSWERS);
+    let test = async move |scheduler: Handle| -> Result<()> {
+        const AT_SOURCE: &str = "test:source/source@0.1.0";
+        let source = callee(&scheduler, &engine, "source", &source, &[]).await?;
+        let answers = callee(&scheduler, &engine, "answers", &answers, &[(AT_SOURCE, &source)]).await?;
+        let providers = [(AT_SOURCE, &source), ("test:answers/answers@0.1.0", &answers)];
+        let (store, instance) = instance(&scheduler, &engine, &reader, &providers).await?;
+        let mut reader = Reader { store, instance };
+        // Before it starts (so there is nothing to end), in the middle, and
+        // after its last part.
+        for (ended, count) in [(0, 0u32), (1, 1), (2, 3)] {
+            let read: std::result::Result<u32, String> = reader.call("read", (count,)).await?;
+            assert_eq!(read, Ok(4 * count));
+            let mut pause = Pause::new(&scheduler);
+            while !reader
+                .call::<_, String>("stats", ())
+                .await?
+                .ends_with(&format!(" {ended} ended"))
+            {
+                pause.wait().await;
+            }
+        }
+        assert_eq!(answers.stopped(), None);
+        Ok(())
+    };
+    run(test).unwrap();
+}
+
+#[test]
 fn a_squire_component_uses_every_provider() {
     let mut build = Build::new();
     let engine = build.engine.clone();
@@ -928,6 +1079,133 @@ fn buffers_cross_links_by_handle() {
             let left: Text = sharer.call("crash", ()).await?;
             assert_eq!(left, Err(why.into()));
             until(|| alive() == 1).await;
+        }
+        Ok(())
+    };
+    run(test).unwrap();
+}
+
+const AT_SHELF: &str = "test:shelf/shelf@0.1.0";
+const AT_ITEMS: &str = "test:items/items@0.1.0";
+
+#[test]
+fn resources_of_a_third_component_cross_links() {
+    let mut build = Build::new();
+    let engine = build.engine.clone();
+    let shelf = build.component("shelf", SHELF);
+    let mut other = Build {
+        engine: engine.clone(),
+        wit: build.wit.clone(),
+    };
+    // One that serves a call at a time, and one that serves many at once.
+    let items = build.component("items", HOLDS_ITEMS);
+    let waits = "\nprovide Waits { fn wait() { await yield_now() } }\n";
+    let waiting = other.component("waiting-items", &format!("{HOLDS_ITEMS}{waits}"));
+    other.wit.retain(|path| !build.wit.contains(path));
+    let giver = build.component("giver", GIVES_ITEMS);
+    let test = async move |scheduler: Handle| -> Result<()> {
+        type Text = std::result::Result<String, String>;
+        for items in [&items, &waiting] {
+            let shelf = callee(&scheduler, &engine, "shelf", &shelf, &[]).await?;
+            let holds = callee(&scheduler, &engine, "items", items, &[(AT_SHELF, &shelf)]).await?;
+            // Whichever is linked first.
+            for providers in [
+                [(AT_SHELF, &shelf), (AT_ITEMS, &holds)],
+                [(AT_ITEMS, &holds), (AT_SHELF, &shelf)],
+            ] {
+                let (store, linked) = instance(&scheduler, &engine, &giver, &providers).await?;
+                let mut user = Reader {
+                    store,
+                    instance: linked,
+                };
+                let gone: u32 = user.call("gone", ()).await?;
+                let kept: Text = user.call("keep", ("a", "b")).await?;
+                assert_eq!(kept, Ok("a b".into()));
+                for given in ["b new", "a new", "none new"] {
+                    let given_back: Text = user.call("give", ()).await?;
+                    assert_eq!(given_back, Ok(given.into()));
+                }
+                // Each is gone once, as the last who had it lets go.
+                let now: u32 = user.call("gone", ()).await?;
+                assert_eq!(now, gone + 5);
+            }
+            let providers = [(AT_SHELF, &shelf), (AT_ITEMS, &holds)];
+            let (store, linked) = instance(&scheduler, &engine, &giver, &providers).await?;
+            let mut user = Reader {
+                store,
+                instance: linked,
+            };
+            let gone: u32 = user.call("gone", ()).await?;
+            // Those that it had go with it, and those that it does not get.
+            let _: Text = user.call("keep", ("a", "b")).await?;
+            for count in [3, 4] {
+                let crash: std::result::Result<(), String> = user.call("crash", ()).await?;
+                let why = crash.unwrap_err();
+                assert!(why.starts_with("items trapped"), "{why}");
+                let mut pause = Pause::new(&scheduler);
+                while user.call::<_, u32>("gone", ()).await? < gone + count {
+                    pause.wait().await;
+                }
+            }
+            // An empty place says nothing about the shelf that it would use.
+            let empty = Callee::empty("items", items, "it is not there".into());
+            let providers = [(AT_ITEMS, &empty), (AT_SHELF, &shelf)];
+            let (store, linked) = instance(&scheduler, &engine, &giver, &providers).await?;
+            let mut user = Reader {
+                store,
+                instance: linked,
+            };
+            let gone: u32 = user.call("gone", ()).await?;
+            let kept: Text = user.call("keep", ("a", "b")).await?;
+            assert_eq!(kept, Err("it is not there".into()));
+            let mut pause = Pause::new(&scheduler);
+            while user.call::<_, u32>("gone", ()).await? < gone + 2 {
+                pause.wait().await;
+            }
+        }
+        Ok(())
+    };
+    run(test).unwrap();
+}
+
+#[test]
+fn what_a_third_component_makes_is_checked_when_linking() {
+    let mut build = Build::new();
+    let engine = build.engine.clone();
+    let shelf = build.component("other-shelf", SHELF);
+    let mut other = Build {
+        engine: engine.clone(),
+        wit: build.wit.clone(),
+    };
+    let items = build.component("other-items", HOLDS_ITEMS);
+    let giver = build.component("other-giver", GIVES_ITEMS);
+    let lends = other.component("lends-items", LENDS_ITEMS);
+    let looks = other.component("looks-at-items", LOOKS_AT_ITEMS);
+    other.wit.retain(|path| !build.wit.contains(path));
+    let test = async move |scheduler: Handle| -> Result<()> {
+        let one = callee(&scheduler, &engine, "one", &shelf, &[]).await?;
+        let two = callee(&scheduler, &engine, "two", &shelf, &[]).await?;
+        for (items, user, shelf, why) in [
+            (
+                &items,
+                &giver,
+                &two,
+                "comes from other providers in another import",
+            ),
+            (
+                &lends,
+                &looks,
+                &one,
+                "borrows a resource that the provider has from another one",
+            ),
+        ] {
+            let holds = callee(&scheduler, &engine, "items", items, &[(AT_SHELF, &one)]).await?;
+            let providers = [(AT_SHELF, shelf), (AT_ITEMS, &holds)];
+            let error = instance(&scheduler, &engine, user, &providers)
+                .await
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains(why), "{error}");
         }
         Ok(())
     };

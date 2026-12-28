@@ -1,0 +1,5 @@
+description: "The agent: a language model that acts for a person"
+
+// It holds nothing to act on: whoever starts a conversation gives it the
+// folder to work in.
+provide Agents

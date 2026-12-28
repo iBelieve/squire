@@ -9,9 +9,10 @@
 //
 // The commands are in files of their own: storage (files.sq, with the
 // shell's place in it in place.sq), components (components.sq), the
-// language's REPL (repl.sq), other services (services.sq) and the machine's
-// power (power.sq).
+// language's REPL (repl.sq), the agent (agent.sq), other services
+// (services.sq) and the machine's power (power.sq).
 use squire:clock/Clock
+use @/agent/Talk
 use @/args/one
 use @/components/{End, Program, build, ps, run as run_component, spawn, stop}
 use @/files/{cat, cp, deleted, ls, mkdir, mv, restore, revert, rm, versions, write as write_file}
@@ -32,13 +33,16 @@ const CR = u8(0x0d)
 // have restarted.
 const STORAGE_COMMANDS = [
     "ls", "cd", "cat", "write", "cp", "mkdir", "rm", "mv", "deleted", "restore", "versions", "revert", "run", "spawn",
-    "zone", "squire",
+    "zone", "squire", "ask",
 ]
 
 const HELP = [
     "commands:",
     "  help              this list",
     "  exit              leave the shell (or press Ctrl-D)",
+    "  ask TEXT          tell the agent what to do in the folder you are in",
+    "  ask --new TEXT    the same, in a new conversation; --last goes on with the last one here",
+    "  ask --undo        put back what the agent changed last",
     "  echo TEXT         print TEXT",
     "  random [N]        N random bytes from the entropy device (16; at most 256)",
     "  fetch URL         GET an https:// URL, if the shell was granted its host",
@@ -68,7 +72,7 @@ const HELP = [
     "  spawn FILE [ARGS] the same, without waiting",
     "  stop NAME         stop an instance that was started here",
     "What you start gets the console, the clock and entropy, if it wants them.",
-    "Ctrl-C stops what you run.",
+    "Ctrl-C stops what you run, and the agent.",
     r"Ctrl-\ makes the serial driver trap, to see it restarted.",
 ]
 
@@ -81,6 +85,8 @@ provide squire:shells/Shells {
         place: Place,
         /// The REPL, while the `squire` command runs.
         var repl: Option<Conversation>,
+        /// The conversation with the agent.
+        talk: Talk,
         /// The line to run next.
         var entered: Option<Str>,
         /// Whether `more` is running a line.
@@ -136,6 +142,7 @@ provide squire:shells/Shells {
                 self.is_busy = false
                 self.push_lines(lines, out)
             }
+            None if self.talk.is_going_on => await self.push_talk(out),
             None => self.push_lines(await self.program_lines(), out),
         }
         if self.doing() == .Waiting {
@@ -152,6 +159,7 @@ fn new_shell(is_terminal: Bool) -> Shells.Shell {
         editor: Editor(),
         place: Place(),
         repl: None,
+        talk: Talk(),
         entered: None,
         is_busy: false,
         program: None,
@@ -167,7 +175,7 @@ fn new_shell(is_terminal: Bool) -> Shells.Shell {
 }
 
 fn Shells.Shell.doing(self) -> Shells.Doing {
-    if self.is_busy || self.has_line() || self.has_program() {
+    if self.is_busy || self.has_line() || self.has_program() || self.talk.is_going_on {
         return .Running
     }
     if self.has_exited || (self.is_ended && self.ahead.len() == 0) { .Over } else { .Waiting }
@@ -211,6 +219,21 @@ fn Shells.Shell.push_lines(self, lines: List<Str>, out: StrBuilder) {
     for line in lines {
         out.push(line)
         out.push(if self.is_terminal { "\r\n" } else { "\n" })
+    }
+}
+
+// Show what the agent says and does next.
+fn Shells.Shell.push_talk(self, out: StrBuilder) {
+    match await self.talk.more() {
+        Ok(text) => {
+            self.has_failed = self.talk.is_stopped
+            out.push(if self.is_terminal { text.replace(from: "\n", to: "\r\n") } else { text })
+        }
+        Err(why) => {
+            self.has_failed = true
+            let end = if self.talk.end_line() == "" { [] } else { [""] }
+            self.push_lines(end + "ask: {why}".lines() + self.place.check(), out)
+        }
     }
 }
 
@@ -273,6 +296,7 @@ fn Shells.Shell.interrupted(self, typed: Bytes, out: StrBuilder) -> Bool {
         self.push_lines(["^C"], out)
         out.push(self.prompt())
     }
+    if self.talk.is_going_on { self.talk.stop() }
     match self.program {
         Some(program) => program.interrupt(),
         None => {}
@@ -438,6 +462,7 @@ fn Shells.Shell.storage_lines(self, verb: Str, args: List<Str>) -> Result<List<S
             Ok([line])
         }
         "spawn" => await spawn(self.place, args),
+        "ask" => self.talk.ask(self.place, args),
         "squire" => if args.len() == 0 { self.start_repl() } else { await build(self.place, args) },
         _ => self.unknown(verb),
     }

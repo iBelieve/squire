@@ -235,6 +235,16 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Garbage-collected heaps: there is room for 127 at once, and a program that would need one more does not start.
 - Garbage-collected heaps: test in QEMU that a program whose heap is corrupted traps, and leaves the kernel running. No WebAssembly can do that to its own heap, so it was only tried by hand.
 - Array accesses in Squire programs check the index twice, once for Squire's error and once for WebAssembly's. Dropping one takes a change to Cranelift, and made tight loops up to 8% faster and the lexer at most 3%.
+- Lend a resource of another component in a call over a kernel link, such as a folder that a service only looks into. A call can only give it for good now (`crates/link/src/passed.rs`).
+
+## The agent (`components/agent`, `components/models`)
+
+- Let it do more than work on files: write Squire code that runs with what the conversation holds. The compiler on the device takes only programs without `use` lines now.
+- Shorten a conversation that gets too long for the model. The server fails then, and `ask --new` starts again.
+- Models that run elsewhere, such as ChatGPT's, with a login that the models service keeps. That needs labels on data first, so that a folder's contents cannot leave without the user's consent.
+- Choose the model from the shell. It is the one in `system/models.sqd`, or the server's first.
+- List, search and delete old conversations. They are folders in the zone of the app `agent`.
+- Show characters that are not ASCII in the shell. What a model says in another script shows as `?`.
 
 ## The network stack (`components/netstack`)
 

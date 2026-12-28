@@ -28,8 +28,17 @@ pub fn is_version_of(full: Str, unversioned: Str) -> Bool { full.split("@")[0] =
 /// means something else to egress, which checks the rest.
 pub fn is_host(text: Str) -> Bool {
     let name = text.strip_prefix("*.").unwrap_or(text)
-    let is_word = name == "" || ["allow", "trust", "dns"].contains(name)
+    let is_word = name == "" || ["allow", "plain", "trust", "dns"].contains(name)
     !is_word && name.chars().all(fn(c) { c.is_ascii_alphanumeric() || ".-_:".contains(str(c)) })
+}
+
+/// Whether `text` could be an IPv4 address and a port, such as
+/// `10.0.2.2:1234`. Egress checks the rest.
+pub fn is_address_and_port(text: Str) -> Bool {
+    let (address, port) = text.split_once(":").unwrap_or(("", ""))
+    let is_number = fn(part) { part != "" && part.chars().all(fn(c) { c.is_ascii_digit() }) }
+    let parts = address.split(".")
+    parts.len() == 4 && parts.iter().all(is_number) && is_number(port)
 }
 
 /// The kinds of input devices the kernel tells apart (`crates/virtio/src/input.rs`).

@@ -1,7 +1,9 @@
 use terminal/printable
 
-/// An `https` URL, taken apart.
+/// An `https` or `http` URL, taken apart.
 pub record Url {
+    /// Whether it is `https`: what is sent there is encrypted.
+    is_secure: Bool = true,
     /// In lower case.
     host: Str,
     port: U16,
@@ -9,9 +11,14 @@ pub record Url {
     path: Str,
 }
 
-/// `url` taken apart. Only `https` URLs: egress speaks nothing else.
+/// `url` taken apart.
 pub fn Url.parse(url: Str) -> Result<Url, Str> {
-    let rest = url.strip_prefix("https://").ok_or("{url}: only https:// URLs")?.split("#")[0]
+    let (scheme, after) = url.split_once("://").unwrap_or(("", ""))
+    let is_secure = scheme == "https"
+    if !is_secure && scheme != "http" {
+        return Err("{url}: only https:// and http:// URLs")
+    }
+    let rest = after.split("#")[0]
     let end = path_start(rest)
     let authority = rest.byte_slice(start: 0, end: end)
     let path = rest.byte_slice(start: end, end: rest.byte_len())
@@ -20,7 +27,7 @@ pub fn Url.parse(url: Str) -> Result<Url, Str> {
     }
     let parts = authority.split(":")
     let given = match parts.len() {
-        1 => Some(u16(443)),
+        1 => Some(default_port(is_secure)),
         2 => parse_port(parts[1]),
         _ => None,
     }
@@ -29,12 +36,29 @@ pub fn Url.parse(url: Str) -> Result<Url, Str> {
         return Err("{url}: no host")
     }
     let parsed = Url {
+        is_secure,
         host: parts[0].to_ascii_lowercase(),
         port: port,
         path: if path.starts_with("/") { path } else { "/{path}" },
     }
     parsed.check()?
     Ok(parsed)
+}
+
+/// The port of a URL that names none.
+fn default_port(is_secure: Bool) -> U16 {
+    if is_secure { 443 } else { 80 }
+}
+
+/// What names the server in a request: the host, and the port if it is not
+/// the usual one.
+pub fn Url.authority(self) -> Str {
+    if self.port == default_port(self.is_secure) { self.host } else { "{self.host}:{self.port}" }
+}
+
+/// Whether both lead to the same server, over the same kind of connection.
+pub fn Url.is_same_server(self, other: Url) -> Bool {
+    self.is_secure == other.is_secure && self.host == other.host && self.port == other.port
 }
 
 /// An error if the host or the path is not one that a request can hold as
@@ -72,10 +96,23 @@ test "a URL is taken apart" {
     )
 }
 
+test "a URL without encryption says so, and has another usual port" {
+    let plain = Url.parse("http://10.0.2.2/a")?
+    assert_eq(plain, Url { is_secure: false, host: "10.0.2.2", port: 80, path: "/a" })
+    assert_eq(plain.authority(), "10.0.2.2")
+    assert_eq(Url.parse("http://10.0.2.2:443")?.authority(), "10.0.2.2:443")
+    assert_eq(Url.parse("https://h:80")?.authority(), "h:80")
+    assert_eq(Url.parse("https://h:443")?.authority(), "h")
+    // The same place, but what is sent to one is not for the other.
+    assert(!Url.parse("https://h:80/")?.is_same_server(Url.parse("http://h/")?), "one is encrypted")
+    assert(Url.parse("http://h/a")?.is_same_server(Url.parse("http://H:80/b")?), "both are not")
+}
+
 test "a URL it cannot get is refused" {
     for (url, why) in [
-        ("http://example.com", "only https:// URLs"),
-        ("example.com", "only https:// URLs"),
+        ("ftp://example.com", "only https:// and http:// URLs"),
+        ("HTTP://example.com", "only https:// and http:// URLs"),
+        ("example.com", "only https:// and http:// URLs"),
         ("https://", "no host"),
         ("https://u@h/", "no user names in URLs"),
         ("https://h:x/", "a bad port"),

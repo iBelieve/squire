@@ -25,6 +25,8 @@ fake Egress {
     var requests = ""
     var called: List<(Str, U16)> = []
     var open = 0
+    // How long each read could wait, in seconds.
+    var patiences: List<U32> = []
     // How many more writes it takes.
     var takes = 1000
     // Whether it closed the connections that waited for a request, and
@@ -46,6 +48,13 @@ fake Egress {
         Ok(Connection { used: false, closed: false, asked: "" })
     }
 
+    fn connect_plain(address, port) {
+        if address != "10.0.2.2" { return Err("{address}:{port} without TLS is not granted") }
+        called.push(("plain {address}", port))
+        open += 1
+        Ok(Connection { used: false, closed: false, asked: "" })
+    }
+
     fn Connection.write(self, bytes) {
         if hangs_up && self.used { self.closed = true }
         self.used = true
@@ -57,7 +66,8 @@ fake Egress {
         Ok(nil)
     }
 
-    fn Connection.read(self) {
+    fn Connection.read(self, patience) {
+        patiences.push(patience)
         if echoes {
             waiting += 1
             most_waiting = max(most_waiting, waiting)
@@ -74,9 +84,9 @@ fake Egress {
     fn Connection.drop(self) { open -= 1 }
 
     // Get "ok" from the fake server's `port`, in a response with `headers`.
-    fn serve_ok(port: Int, headers: Str) -> Result<Nil, Str> {
+    fn serve_ok(port: Int, headers: Str, server: Str = "https://example.com") -> Result<Nil, Str> {
         answers = ["HTTP/1.1 200 OK\r\n{headers}Content-Length: 2\r\n\r\nok"]
-        assert_eq(await Http.get("https://example.com:{port}/")?.body, bytes("ok"))
+        assert_eq(await Http.get("{server}:{port}/")?.body, bytes("ok"))
         Ok(nil)
     }
 }
@@ -160,8 +170,8 @@ test "headers can come from the library" {
 }
 
 test "a bad request goes nowhere" {
-    for url in ["http://example.com/", "example.com", "https://"] {
-        assert(await Http.get(url) is Err(_), "{url} is no https address")
+    for url in ["ftp://example.com/", "http://example.com/", "example.com", "https://"] {
+        assert(await Http.get(url) is Err(_), "{url} is no address it can get")
     }
     assert_eq(called.len(), 0)
 }
@@ -235,7 +245,7 @@ fn page() -> Http.Request {
 
 test "a stream gives the body as it comes, and then its connection back" {
     answers = ["HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", "hel", "lo"]
-    let response = await Http.stream(page())?
+    let response = await Http.stream(page(), patience: 30)?
     assert_eq(response.head.status, u16(200))
     assert_eq(answers.len(), 2)
     var parts: List<Bytes> = []
@@ -256,12 +266,12 @@ test "a stream gives the body as it comes, and then its connection back" {
 test "a stream left before its end closes its connection" {
     let hello = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel"
     answers = [hello, "lo"]
-    let unread = await Http.stream(page())?
+    let unread = await Http.stream(page(), patience: 30)?
     assert_eq((open, places.taken), (1, 1))
     drop(unread)
     assert_eq((open, places.taken), (0, 0))
     answers = [hello, "lo"]
-    let response = await Http.stream(page())?
+    let response = await Http.stream(page(), patience: 30)?
     for await part? in response.body {
         assert_eq(part, bytes("hel"))
         break
@@ -271,7 +281,7 @@ test "a stream left before its end closes its connection" {
 
 test "a stream that breaks off ends with an error" {
     answers = ["HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel"]
-    let response = await Http.stream(page())?
+    let response = await Http.stream(page(), patience: 30)?
     var parts: List<Result<Bytes, Str>> = []
     for await part in response.body {
         parts.push(part)
@@ -360,4 +370,25 @@ test "requests overlap, each on a connection of its own" {
     ])
     assert_eq(more, ["/d", "/e"])
     assert_eq((called.len(), open), (3, 2))
+}
+
+test "an http address goes without TLS, on connections of its own" {
+    let plain = "http://10.0.2.2"
+    await Egress.serve_ok(1234, "", server: plain)?
+    assert(requests.contains("Host: 10.0.2.2:1234\r\n"), requests)
+    await Egress.serve_ok(1234, "", server: plain)?
+    assert_eq(called, [("plain 10.0.2.2", u16(1234))])
+    // Nothing for one with TLS goes on that one.
+    assert(await Http.get("https://10.0.2.2:1234/") is Err(_), "it is granted without TLS only")
+}
+
+test "an app can have more patience with a server that thinks" {
+    answers = ["HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n", "ok"]
+    let response = await Http.stream(page(), patience: 1000)?
+    for await part? in response.body { assert_eq(part, bytes("ok")) }
+    assert(patiences.iter().all(fn(seconds) { seconds == 600 }), "{patiences}")
+    answers = ["HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"]
+    patiences = []
+    let _ = await Http.stream(page(), patience: 30)?
+    assert_eq(patiences, [u32(30)])
 }

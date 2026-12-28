@@ -1,4 +1,6 @@
 // Tests of main.sq.
+use optional squire:agents/Agents
+use @/agent_test/agent_does
 
 test "without storage the prompt is the shell's name" {
     assert_eq(new_shell(true).prompt(), "squire> ")
@@ -215,4 +217,22 @@ test "each command does its own work" {
     ] {
         assert_eq(await shell.run_line(line), lines)
     }
+}
+
+test "what the agent does shows as it comes, until it is done" {
+    let shell = Shells.open(true)?
+    let events: List<Agents.Event> = [.Said("Hello.\nI "), .Said("am here."), .Did("read a")]
+    agent_does(events)
+    assert_eq(await shown_for(shell, "ask hi\r")?, "Squire shell. Type help for the commands.\r\nFiles> ask hi\r\nHello.\r\nI am here.\r\n- read a\r\nFiles> ")
+    assert_eq(shell.has_failed, false)
+    agent_does(events, error: "it is off")
+    assert_eq(await shown_for(shell, "ask hi\r")?, "ask hi\r\nHello.\r\nI am here.\r\n- read a\r\nask: it is off\r\nFiles> ")
+    assert_eq(shell.has_failed, true)
+    agent_does([.Said("Well")], error: "it is off")
+    assert_eq(await shown_for(shell, "ask hi\r")?, "ask hi\r\nWell\r\nask: it is off\r\nFiles> ")
+    agent_does([.Said("Well")])
+    let _ = shell.typed(bytes("ask hi\r"))?
+    let _ = await shell.more()?
+    assert_eq(await shown_for(shell, "{char(CTRL_C)}")?, "^C\r\nFiles> ")
+    assert_eq(shell.has_failed, true)
 }

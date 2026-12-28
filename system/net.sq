@@ -117,13 +117,14 @@ interface Listen {
 /// by name.
 ///
 /// Egress looks names up (DNS) and does TLS itself, so its clients never
-/// see an address or a key, and never send a byte in the clear. Each
+/// see an address or a key, and never send a byte in the clear, unless they
+/// were granted one address and port for that (`connect_plain`). Each
 /// client gets an egress instance of its own, whose grants init's graph
 /// gives it: the hosts it may reach. Egress checks a host against them
 /// before it even looks the name up, so a name it was not granted never
 /// leaves the machine.
 interface Egress {
-    /// A TLS connection to a host. Dropping it tells the host we are done,
+    /// A connection to a host. Dropping it tells the host we are done,
     /// as `close` does. An app can use several at once, but each by one
     /// call at a time: another is an error.
     resource Connection
@@ -134,11 +135,12 @@ interface Egress {
     /// any more for what the client knows by now.
     async fn Connection.write(self, bytes: Bytes) -> Result<Nil, Str>
 
-    /// The next bytes from the host, waiting for them. None at the end:
-    /// once the host has closed the connection properly (TLS's
-    /// `close_notify`). An error if it closed it any other way, since what
-    /// came may have been cut short.
-    async fn Connection.read(self) -> Result<Option<Bytes>, Str>
+    /// The next bytes from the host, waiting up to `patience` seconds for
+    /// them, 600 at most. None at the end: once the host has closed the
+    /// connection properly (TLS's `close_notify`). An error if it closed it
+    /// any other way, since what came may have been cut short; a connection
+    /// without TLS cannot tell.
+    async fn Connection.read(self, patience: U32 = 30) -> Result<Option<Bytes>, Str>
 
     /// Whether the connection is open and has nothing to read, without
     /// waiting. A client that kept it for later asks before it uses it
@@ -152,17 +154,25 @@ interface Egress {
     /// (its certificate, from a root egress trusts). An error if the host is
     /// not granted, cannot be found or reached, or is not who it says.
     async fn connect(host: Str, port: U16) -> Result<Connection, Str>
+
+    /// Connect to the IPv4 `address` on `port` without TLS: anyone on the way
+    /// can read and change what is sent. An error unless the client was
+    /// granted this address and port for that. A grant for TLS is none for
+    /// this, nor the other way around. It is for a server on the same machine
+    /// or the user's own network that speaks nothing else.
+    async fn connect_plain(address: Str, port: U16) -> Result<Connection, Str>
 }
 
 /// HTTP for apps: what most need of the network. Each client gets an
 /// instance of its own, which reaches the hosts its egress was granted, over
-/// TLS only (components/http).
+/// TLS, or without it only where that was granted too (components/http).
 interface Http {
     enum Method { Get, Head, Post, Put, Patch, Delete, Options }
 
     record Request {
         method: Method,
-        /// An `https` address.
+        /// An `https` address, or an `http` one with the IPv4 address and
+        /// the port of a server that the app may talk to in the clear.
         url: Str,
         /// Names, in any case, and values, both printable ASCII. Those that
         /// say where the request goes and how long it is, such as `Host`,
@@ -194,15 +204,17 @@ interface Http {
     record Incoming {
         head: Head,
         /// The body, in parts as they come. It ends with an error if nothing
-        /// comes for half a minute, or it stops too soon. Leaving it before
+        /// comes for as long as `stream` was told, or it stops too soon. Leaving it before
         /// its end closes the connection. Do not leave it unread for long:
         /// the server may give up.
         body: Stream<Bytes, Str>,
     }
 
     /// Send `request`, as `send` does, but return once the response's head
-    /// is there: for a body that comes bit by bit, or is long.
-    async fn stream(request: Request) -> Result<Incoming, Str>
+    /// is there: for a body that comes bit by bit, or is long. `patience` is
+    /// how many seconds the server may send nothing, 600 at most: for one that
+    /// has to think before it answers.
+    async fn stream(request: Request, patience: U32 = 30) -> Result<Incoming, Str>
 
     /// Send `request`: a `Post` or `Patch` once, others maybe a second time
     /// if the connection closed before an answer came. A response with an

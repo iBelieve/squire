@@ -1,0 +1,48 @@
+package squire:agents@0.1.0
+
+use squire:storage/Files
+
+/// Conversations with an agent: a language model that works for a person, and
+/// can act on what it was given.
+///
+/// The service (components/agent) holds nothing of its own to act on. Each
+/// conversation is given a folder when it starts, and the agent reaches what
+/// is in there and nothing else.
+interface Agents {
+    resource Conversation
+
+    /// Go on with the conversation whose record is in the folder `journal`, or
+    /// start one if that is empty. The agent works in the folder `work`, which
+    /// has to be the same each time, and `journal` cannot be in there.
+    ///
+    /// The record holds all that was said and done, in `log.jsonl`, and the
+    /// files as they were before the agent changed them, in `before`.
+    fn open(own work: Files.Folder, own journal: Files.Folder) -> Result<Conversation, Str>
+
+    /// Say `text` to the agent. `next` has what it does then. An error if it
+    /// is still at work.
+    fn Conversation.say(self, text: Str) -> Result<Nil, Str>
+
+    /// What the agent says and does.
+    enum Event {
+        /// More of what it thinks, before it says or does something.
+        Thought(Str),
+        /// More of what it says.
+        Said(Str),
+        /// It did this, or tried to: a line, such as `read notes.txt`.
+        Did(Str),
+    }
+
+    /// The next thing it says or does, after waiting for it. None once it is
+    /// done, or was stopped. An error if it could not go on: what it did until
+    /// then stands. One call at a time.
+    async fn Conversation.next(self) -> Result<Option<Event>, Str>
+
+    /// Stop what it is doing. `next` then gives None.
+    fn Conversation.stop(self)
+
+    /// Put back what it changed after the last `say` that made it change
+    /// something, and tell what was done, a line each. Again undoes what it
+    /// changed before that. What changed since the agent did is left alone.
+    fn Conversation.undo(self) -> Result<List<Str>, Str>
+}

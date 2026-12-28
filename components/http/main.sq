@@ -53,15 +53,20 @@ let pool = Pool { kept: [] }
 const MAX_OPEN = 8
 
 // The longest a body may bring nothing, even if other bytes come, such as the
-// sizes of chunks.
-const MAX_QUIET = 30 * SECOND
+// sizes of chunks, unless the app has more patience, and the most it can have,
+// in seconds.
+const PATIENCE = 30
+const MAX_PATIENCE = 600
 
 let places = Places { taken: 0 }
 
 provide squire:net/Http {
-    fn stream(request: Request) -> Result<Incoming, Str> {
+    fn stream(request: Request, patience: U32) -> Result<Incoming, Str> {
         let asked = sent(request)?
-        let (head, exchange) = within MAX_TIME { await begin(asked)? } else { return Err(TOO_LONG) }
+        let seconds = min(int(patience), MAX_PATIENCE)
+        // The head can take as long as a part of the body, and no less than
+        // that of any other request.
+        let (head, exchange) = within max(MAX_TIME, seconds * SECOND) { await begin(asked, seconds)? } else { return Err(TOO_LONG) }
         Ok(Incoming { head: head, body: body_of(exchange) })
     }
 
@@ -103,6 +108,8 @@ resource Exchange {
     var is_sent: Bool,
     /// Whether an error left the connection open: nothing came in time.
     var is_slow: Bool,
+    /// How long the server may send nothing, in seconds.
+    patience: Int,
 }
 
 /// The body of the response that comes in, which ends the exchange.
@@ -135,8 +142,8 @@ fn method_name(method: Http.Method) -> Str {
 
 /// A connection that waits for the next request to its host.
 record Kept {
-    host: Str,
-    port: U16,
+    /// Whose it is: only for a URL with the same scheme, host and port.
+    url: Url,
     /// When not to use it any more.
     until: U64,
     connection: Egress.Connection,
@@ -181,7 +188,7 @@ fn Place.drop(self) {
 
 /// Send `request` and read the whole response, or as much as `MAX_BODY`.
 fn whole(request: Sent) -> Result<Http.Response, Str> {
-    let (head, exchange) = await begin(request)?
+    let (head, exchange) = await begin(request, PATIENCE)?
     var body = bytes(0)
     var truncated = false
     while let Some(part) = await exchange.next()? {
@@ -198,14 +205,15 @@ fn whole(request: Sent) -> Result<Http.Response, Str> {
 }
 
 /// Send `request`, on a connection kept from before if there is one, and
-/// read the response's head.
-fn begin(request: Sent) -> Result<(Http.Head, Exchange), Str> {
+/// read the response's head. The server may send nothing for `patience`
+/// seconds.
+fn begin(request: Sent, patience: Int) -> Result<(Http.Head, Exchange), Str> {
     // First, so that a bad request goes nowhere.
     let asked = request.head()?
     let url = request.url
     await places.wait()
     if let Some(connection) = pool.take(url) {
-        let exchange = Exchange(request.method, url, Line { connection: connection, place: places.take()? })
+        let exchange = Exchange(request.method, url, patience, Line { connection: connection, place: places.take()? })
         match await exchange.start(head: asked, body: request.body) {
             Ok(head) => return Ok((head, exchange))
             // The server may have closed the connection just as the
@@ -219,8 +227,13 @@ fn begin(request: Sent) -> Result<(Http.Head, Exchange), Str> {
         }
     }
     let place = places.take()?
-    let line = Line { connection: await Egress.connect(url.host, url.port)?, place: place }
-    let exchange = Exchange(request.method, url, line)
+    let connection = if url.is_secure {
+        await Egress.connect(url.host, url.port)?
+    } else {
+        await Egress.connect_plain(url.host, url.port)?
+    }
+    let line = Line { connection: connection, place: place }
+    let exchange = Exchange(request.method, url, patience, line)
     let head = await exchange.start(head: asked, body: request.body)?
     Ok((head, exchange))
 }
@@ -232,8 +245,8 @@ fn after(seconds: Int) -> U64 {
 
 /// The response to a `method` request, which is still to be sent, to
 /// `url`'s host on `line`.
-fn Exchange.new(method: Str, url: Url, own line: Line) -> Exchange {
-    Exchange { url: url, reader: ResponseReader(method), line: [line], is_sent: false, is_slow: false }
+fn Exchange.new(method: Str, url: Url, patience: Int, own line: Line) -> Exchange {
+    Exchange { url: url, reader: ResponseReader(method), line: [line], is_sent: false, is_slow: false, patience: patience }
 }
 
 /// Send the request's `head` and `body`, and read the response's head.
@@ -263,7 +276,7 @@ fn Exchange.read_head(self) -> Result<Http.Head, Str> {
 
 /// The next part of the body, or None at its end.
 fn Exchange.next(self) -> Result<Option<Bytes>, Str> {
-    within MAX_QUIET { await self.next_part() } else { Err(TOO_LONG) }
+    within self.patience * SECOND { await self.next_part() } else { Err(TOO_LONG) }
 }
 
 fn Exchange.next_part(self) -> Result<Option<Bytes>, Str> {
@@ -285,7 +298,7 @@ fn Exchange.receive(self) -> Result<Nil, Str> {
     if self.line.len() == 0 {
         return Err("the response from {self.url.host} broke off before")
     }
-    let read = match await self.line[0].connection.read() {
+    let read = match await self.line[0].connection.read(patience: u32(self.patience)) {
         Ok(more) => self.reader.add(more),
         Err(e) => {
             self.is_slow = self.line[0].connection.is_quiet()
@@ -311,7 +324,7 @@ fn Exchange.receive(self) -> Result<Nil, Str> {
 fn keep(own connection: Egress.Connection, url: Url, reader: ResponseReader) {
     let seconds = min(MAX_IDLE, reader.stays_open_for().unwrap_or(MAX_IDLE) - 1)
     if seconds > 0 {
-        pool.keep(Kept { host: url.host, port: url.port, until: after(seconds), connection: connection })
+        pool.keep(Kept { url: url, until: after(seconds), connection: connection })
     }
 }
 
@@ -327,7 +340,7 @@ fn Pool.take(self, url: Url) -> Option<Egress.Connection> {
         if Clock.now() > kept.until || !kept.connection.is_quiet() {
             continue
         }
-        if !is_found && kept.host == url.host && kept.port == url.port {
+        if !is_found && kept.url.is_same_server(url) {
             is_found = true
             found = Some(kept.connection)
         } else {

@@ -1,0 +1,156 @@
+// Language models, for every program that is linked to `Models`
+// (system/models.sq).
+//
+// It alone talks to the server that runs them, which system/models.sqd names:
+// LM Studio, or another that speaks OpenAI's Responses API. Its clients get no
+// connection, and nothing here keeps what they say: each question has all of
+// its conversation.
+//
+// The server can be a machine like any other, so what it sends is not trusted
+// to make sense.
+use squire:net/Http
+use @/config/Config
+use @/wire/{Event, Function, Input, Request, read_models, why}
+use http/{EventReader, Header}
+use json/{Json, to_json}
+
+/// How long the server may say nothing, in seconds: it may have to load the
+/// model first, and to read a long conversation.
+const PATIENCE = 600
+
+/// The most bytes to read of an answer that says what went wrong.
+const MAX_ERROR = 16 * 1024
+
+var configured: Option<Config> = None
+
+/// It never ends, so that after a crash it runs again, with the configuration.
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    configure(args.get(1).ok_or("it needs its configuration")?)?
+    await until false
+    Ok(nil)
+}
+
+fn configure(text: Str) -> Result<Nil, Str> {
+    let config = Config.from_sqd(text)?
+    print("the models are at {config.server}")
+    configured = Some(config)
+    Ok(nil)
+}
+
+provide squire:models/Models {
+    resource Answer {
+        body: Stream<Bytes, Str>,
+        reader: EventReader,
+        /// What came and is still to be given.
+        var events: List<Event>,
+        var is_complete: Bool,
+    }
+
+    fn ask(question: Question) -> Result<Answer, Str> {
+        let config = config()?
+        let model = match question.model {
+            Some(model) => model,
+            None => await default_model(config)?,
+        }
+        let body = request_for(question, model)?.to_json()
+        let response = await Http.stream(Http.Request {
+            method: .Post,
+            url: "{config.server}/responses",
+            headers: [Header.content_type(.Json)],
+            body: bytes(body),
+        }, patience: PATIENCE).map_err(fn(e) { unreachable(config, e) })?
+        let status = response.head.status
+        if status != 200 {
+            let said = await start_of(response.body)
+            return Err("the model server says: {status} {why(said)}")
+        }
+        Ok(Answer { body: response.body, reader: EventReader(), events: [], is_complete: false })
+    }
+
+    fn Answer.next(self) -> Result<Option<Part>, Str> {
+        while !self.is_complete {
+            if self.events.len() == 0 {
+                let part = await self.body.next().ok_or("the answer broke off")??
+                for data in self.reader.add(part)? { self.events.push(Event.read(data)?) }
+                continue
+            }
+            match self.events.pop_first() {
+                .Other => {}
+                .Thought(text) => return Ok(Some(.Thought(text))),
+                .Text(text) => return Ok(Some(.Text(text))),
+                .Said(text) => return Ok(Some(.Done(.Answered(text)))),
+                .Called { id, name, arguments } => return Ok(Some(.Done(.Called(Call { id, tool: name, arguments })))),
+                .Completed => { self.is_complete = true }
+            }
+        }
+        Ok(None)
+    }
+
+    fn models() -> Result<List<Str>, Str> {
+        let config = config()?
+        let listed = await list_models(config)?
+        let Some(model) = config.model else { return Ok(listed) }
+        Ok([model] + listed.iter().filter(fn(other) { other != model }).to_list())
+    }
+}
+
+fn config() -> Result<Config, Str> {
+    configured.ok_or("no model server is set up (system/models.sqd)")
+}
+
+/// The error `why` of a request that got no answer.
+fn unreachable(config: Config, why: Str) -> Str { "cannot reach the model server at {config.server}: {why}" }
+
+fn default_model(config: Config) -> Result<Str, Str> {
+    if let Some(model) = config.model { return Ok(model) }
+    (await list_models(config))?.first().ok_or("the server at {config.server} has no models")
+}
+
+/// The models that the server lists.
+fn list_models(config: Config) -> Result<List<Str>, Str> {
+    let response = await Http.get("{config.server}/models").map_err(fn(e) { unreachable(config, e) })?
+    let body = response.body.utf8().ok_or("the model server's list of models is not text")?
+    if response.status != 200 {
+        return Err("the model server says: {response.status} {why(body)}")
+    }
+    read_models(body).map_err(fn(e) { "the model server's list of models: {e}" })
+}
+
+fn request_for(question: Models.Question, model: Str) -> Result<Request, Str> {
+    var tools: List<Function> = []
+    for tool in question.tools {
+        let parameters = Json.parse(tool.arguments).map_err(fn(e) { "the arguments of the tool {tool.name}: {e}" })?
+        tools.push(Function { name: tool.name, description: tool.description, parameters })
+    }
+    Ok(Request { model, instructions: question.instructions, input: question.items.iter().map(input_of).to_list(), tools })
+}
+
+fn input_of(item: Models.Item) -> Input {
+    match item {
+        .Asked(text) => Input { role: Some("user"), content: Some(text) },
+        .Answered(text) => Input { role: Some("assistant"), content: Some(text) },
+        .Called(call) => Input {
+            type: Some("function_call"),
+            call_id: Some(call.id),
+            name: Some(call.tool),
+            arguments: Some(call.arguments),
+        },
+        .Returned(result) => Input {
+            type: Some("function_call_output"),
+            call_id: Some(result.id),
+            output: Some(result.text),
+        },
+    }
+}
+
+/// The start of a body, as text.
+fn start_of(own body: Stream<Bytes, Str>) -> Str {
+    var all = bytes(0)
+    while all.len() < MAX_ERROR {
+        match await body.next() {
+            Some(Ok(part)) => all.push_bytes(part),
+            Some(Err(_)) | None => break,
+        }
+    }
+    all.utf8().unwrap_or("something that is not text")
+}

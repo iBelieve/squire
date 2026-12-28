@@ -1,0 +1,5 @@
+// The agent: conversations with a language model that acts (main.sq).
+package: "squire:agent@0.1.0"
+
+library json { path: "../../lib/json" }
+library sha256 { path: "../../lib/sha256" }

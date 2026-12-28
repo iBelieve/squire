@@ -1,5 +1,20 @@
 // The hosts a client may reach, as init's graph lists them.
-use dns/Host
+use dns/{Host, host_and_port, ipv4}
+
+/// Where to connect without TLS.
+pub record Endpoint {
+    /// An IPv4 address, 4 bytes.
+    address: Bytes
+    port: U16
+}
+
+/// What a client wants to connect to.
+pub enum Target {
+    /// A host, with TLS.
+    Secure(Host)
+    /// A server, without TLS.
+    Plain(Endpoint)
+}
 
 /// What a grant names.
 pub enum Pattern {
@@ -7,6 +22,8 @@ pub enum Pattern {
     One(Host)
     /// Every host under a domain, but not the domain itself: `*.example.com`.
     Under(Str)
+    /// One server, without TLS.
+    Open(Endpoint)
 }
 
 /// `text` as a grant names hosts: one, or `*.` and a domain.
@@ -20,23 +37,39 @@ pub fn Pattern.parse(text: Str) -> Result<Pattern, Str> {
     }
 }
 
-pub fn Pattern.matches(self, host: Host) -> Bool {
-    match (self, host) {
-        (.One(granted), _) => granted == host,
-        (.Under(domain), .Name(name)) => name.ends_with(".{domain}"),
-        (.Under(_), .Address(_)) => false,
+/// `text`, such as `10.0.2.2:1234`, as a grant to connect there without TLS.
+pub fn Pattern.parse_plain(text: Str) -> Result<Pattern, Str> {
+    let (address, port) = host_and_port(text, 0)?
+    if port == 0 { return Err("{text}: it needs a port") }
+    Ok(.Open(Endpoint { address: ipv4(address).ok_or("{text}: only an address can be reached without TLS")?, port }))
+}
+
+pub fn Pattern.matches(self, target: Target) -> Bool {
+    match (self, target) {
+        (.One(granted), .Secure(host)) => granted == host,
+        (.Under(domain), .Secure(.Name(name))) => name.ends_with(".{domain}"),
+        (.Open(granted), .Plain(endpoint)) => granted == endpoint,
+        _ => false,
     }
 }
 
-/// An error unless one of `granted` is for `host`.
-pub fn check(granted: List<Pattern>, host: Host) -> Result<Nil, Str>
-    ensures (result == Ok(nil)) == granted.iter().any(fn(pattern) { pattern.matches(host) })
+/// `example.com`, or `10.0.2.2:1234 without TLS`.
+pub fn Target.show(self) -> Str {
+    match self {
+        .Secure(host) => host.show(),
+        .Plain(Endpoint { address, port }) => "{Host.Address(address).show()}:{port} without TLS",
+    }
+}
+
+/// An error unless one of `granted` is for `target`.
+pub fn check(granted: List<Pattern>, target: Target) -> Result<Nil, Str>
+    ensures (result == Ok(nil)) == granted.iter().any(fn(pattern) { pattern.matches(target) })
 
 {
     for pattern in granted {
-        if pattern.matches(host) {
+        if pattern.matches(target) {
             return Ok(nil)
         }
     }
-    Err("{host.show()} is not granted")
+    Err("{target.show()} is not granted")
 }

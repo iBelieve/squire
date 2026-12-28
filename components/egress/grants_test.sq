@@ -2,7 +2,7 @@
 
 // Whether a grant of `pattern` lets a client reach `host`.
 fn lets(pattern: Str, host: Str) -> Result<Bool, Str> {
-    Ok(check([Pattern.parse(pattern)?], Host.parse(host)?) == Ok(nil))
+    Ok(check([Pattern.parse(pattern)?], .Secure(Host.parse(host)?)) == Ok(nil))
 }
 
 test "a name is granted exactly, whatever its case" {
@@ -37,6 +37,27 @@ test "an address grants that address only" {
 }
 
 test "without grants nothing is reached" {
-    assert_eq(check([], Host.parse("example.com")?), Err("example.com is not granted"))
-    assert_eq(check([], Host.parse("10.0.2.2")?), Err("10.0.2.2 is not granted"))
+    assert_eq(check([], .Secure(Host.parse("example.com")?)), Err("example.com is not granted"))
+    assert_eq(check([], .Secure(Host.parse("10.0.2.2")?)), Err("10.0.2.2 is not granted"))
+}
+
+test "a grant without TLS is for one address and port, and for nothing with TLS" {
+    let granted = [Pattern.parse_plain("10.0.2.2:1234")?]
+    let address = bytes([10, 0, 2, 2])
+    assert_eq(check(granted, .Plain(Endpoint { address, port: 1234 })), Ok(nil))
+    assert_eq(check(granted, .Plain(Endpoint { address, port: 1235 })), Err("10.0.2.2:1235 without TLS is not granted"))
+    assert_eq(check(granted, .Plain(Endpoint { address: bytes([10, 0, 2, 3]), port: 1234 })), Err("10.0.2.3:1234 without TLS is not granted"))
+    assert_eq(check(granted, .Secure(.Address(address))), Err("10.0.2.2 is not granted"))
+    // Nor the other way around.
+    assert(check([Pattern.parse("10.0.2.2")?], .Plain(Endpoint { address, port: 1234 })) is Err(_), "it is for TLS")
+}
+
+test "a grant without TLS needs an address and a port" {
+    for (text, why) in [
+        ("10.0.2.2", "10.0.2.2: it needs a port"),
+        ("10.0.2.2:0", "10.0.2.2:0: a bad port"),
+        ("example.com:80", "example.com:80: only an address can be reached without TLS"),
+    ] {
+        assert_eq(Pattern.parse_plain(text), Err(why))
+    }
 }

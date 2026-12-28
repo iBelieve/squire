@@ -1,0 +1,6 @@
+// The way to language models, wherever they run (main.sq).
+package: "squire:models-service@0.1.0"
+
+library http { path: "../../lib/http" }
+library json { path: "../../lib/json" }
+library terminal { path: "../../lib/terminal" }

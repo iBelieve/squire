@@ -18,6 +18,7 @@
 //     start shell {                       start the service at boot
 //         give Launcher                   a restricted interface it gets
 //         allow "example.com"             a host its egress lets it reach
+//         allow_plain "10.0.2.2:1234"     an address and port to reach without TLS
 //         config: "system/shell.conf"     a file in the image whose text it gets;
 //                                         without the file, it does not run
 //     }

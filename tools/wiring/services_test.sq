@@ -58,3 +58,14 @@ test "allowed hosts are hosts" {
     }
     assert(allow("a.com\\nrun shell-egress dns 1.2.3.4") is Err(_), "a line end is in no host")
 }
+
+test "what is allowed without TLS is an address and a port" {
+    let allow = fn(text) { read_starts(DataFile { path: "i.sqd", text: "start shell {{ {text} }}" }) }
+    assert(allow("allow_plain \"10.0.2.2:1234\"") is Ok(_), "it is one")
+    for text in ["", "10.0.2.2", "10.0.2:80", "10.0.2.2:", "a.b.c.d:80", "10.0.2.2:80 trust", "10.0.2.2:80:1"] {
+        let why = "i.sqd: line 1: shell is allowed \"{text}\" without TLS, which is not an address and a port, like \"10.0.2.2:1234\""
+        assert_eq(allow("allow_plain \"{text}\""), Err(why))
+    }
+    let twice = "allow_plain \"10.0.2.2:80\", allow_plain \"10.0.2.2:80\""
+    assert_eq(allow(twice), Err("i.sqd: line 1: 10.0.2.2:80 is allowed without TLS for shell twice"))
+}

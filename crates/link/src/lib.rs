@@ -65,6 +65,10 @@
 //! for them (see `stream.rs`). A function can only take a stream together
 //! with such a future.
 //!
+//! A resource can also be of a third instance, which the callee and the caller
+//! are both linked to: a call can give the callee one, or the caller, in its
+//! results (see `passed.rs`).
+//!
 //! The kernel's shared buffers (`squire:shared/memory`) are no callee's: each
 //! side has a handle of its own to the same memory (see `shared.rs`).
 //!
@@ -86,6 +90,7 @@
 extern crate alloc;
 
 mod background;
+mod passed;
 mod serve;
 mod shared;
 mod stream;
@@ -101,10 +106,12 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use background::{Background, Run};
+use core::cell::Cell;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::Waker;
+use passed::{Origins, Passed};
 use shared::Loan;
 use squire_sched::{Handle, MutexGuard, OwnedMutexGuard};
 use stream::{Passing, Side, Streams};
@@ -138,6 +145,9 @@ pub struct Callee<U: Send + 'static> {
     /// Its resource types, by number, as its component's types name them (in
     /// its functions' types).
     resource_types: Vec<ResourceType>,
+    /// Which of them it does not make, by number: it imports those, and passes
+    /// them on.
+    origins: Vec<Option<Origins<U>>>,
     /// What [`SharedBuffer`] is among its component's types, if it uses it.
     shared_buffer: Option<ResourceType>,
     /// Where its instance counts while it ends, if it has links.
@@ -286,9 +296,11 @@ impl<U: Send + 'static> Callee<U> {
         supervisor: Option<Box<dyn Supervisor<U>>>,
         links: Option<GetLinks<U>>,
     ) -> Arc<Self> {
-        let cleanups = links.map(|links| links(store.data_mut()).cleanups.clone());
+        let held = links.map(|links| &*links(store.data_mut()));
+        let cleanups = held.map(|links| links.cleanups.clone());
+        let origins = |ty| held.and_then(|links| links.origins(ty));
         let stopped = format!("{name} lacks its component's exports");
-        let callee = Callee::with(name, component, supervisor, links, cleanups, stopped);
+        let callee = Callee::with(name, component, supervisor, links, cleanups, origins, stopped);
         let mut live = callee.live.try_lock().expect("nobody else has it yet");
         live.start(store, instance);
         drop(live);
@@ -300,7 +312,27 @@ impl<U: Send + 'static> Callee<U> {
     /// one, with the same type checks, and every call fails with `why`, like
     /// a call to an instance that trapped.
     pub fn empty(name: &str, component: &Component, why: String) -> Arc<Self> {
-        Callee::with(name, component, None, None, None, why)
+        // It is linked to nothing, so nothing says where what it would pass on
+        // is from.
+        let engine = component.engine();
+        let imports = component.component_type();
+        let imported: Vec<ResourceType> = imports
+            .imports(engine)
+            .filter_map(|(_, import)| match import.ty {
+                ComponentItem::ComponentInstance(interface) => Some(interface),
+                _ => None,
+            })
+            .flat_map(|interface| {
+                let items = interface.exports(engine).map(|(_, item)| item.ty);
+                items.collect::<Vec<_>>()
+            })
+            .filter_map(|item| match item {
+                ComponentItem::Resource(ty) => Some(ty),
+                _ => None,
+            })
+            .collect();
+        let origins = |ty| imported.contains(&ty).then(Vec::new);
+        Callee::with(name, component, None, None, None, origins, why)
     }
 
     /// A callee that exports what `component` does, in which nothing runs
@@ -312,6 +344,7 @@ impl<U: Send + 'static> Callee<U> {
         supervisor: Option<Box<dyn Supervisor<U>>>,
         links: Option<GetLinks<U>>,
         cleanups: Option<Cleanups>,
+        origins: impl Fn(ResourceType) -> Option<Origins<U>>,
         stopped: String,
     ) -> Arc<Self> {
         let engine = component.engine();
@@ -396,6 +429,7 @@ impl<U: Send + 'static> Callee<U> {
             stopped,
             serves,
             exports,
+            origins: resource_types.iter().map(|&ty| origins(ty)).collect(),
             resource_types,
             shared_buffer,
             cleanups,
@@ -713,11 +747,19 @@ impl<U: Send + 'static> Live<U> {
         }
     }
 
-    /// Give what is `passing` to its instance, for the call with `params`.
-    fn pass(&mut self, params: &mut [Val], passing: Vec<Passing>) -> Result<Vec<Loan>> {
+    /// Give what is `passing` and `passed` to its instance, for the call with
+    /// `params`.
+    fn pass(
+        &mut self,
+        params: &mut [Val],
+        passing: Vec<Passing>,
+        passed: Vec<Passed<U>>,
+    ) -> Result<Vec<Loan>> {
         let Some(running) = &mut self.running else {
             return Ok(Vec::new());
         };
+        let store = running.store.as_context_mut();
+        passed::give_callee(store, self.links, &running.resources, params, passed)?;
         let store = running.store.as_context_mut();
         let (streams, buffers) = (&running.streams, &running.buffers);
         stream::give(store, params, passing, streams, buffers, Side::Callee)
@@ -917,6 +959,25 @@ async fn discard<U: Send + 'static>(
     } else {
         callee.lock().await.drop_resource(resource, generation).await;
     }
+}
+
+/// Drop `resources`, each of an instance of `callee` with its generation, in a
+/// task of its own, counted in `cleanups`.
+fn discard_later<U: Send + 'static>(
+    callee: &Arc<Callee<U>>,
+    scheduler: &Handle,
+    cleanups: &Cleanups,
+    resources: Vec<(ResourceAny, u64)>,
+) {
+    let (callee, cleanup) = (callee.clone(), Cleanup::new(cleanups));
+    let on = scheduler.clone();
+    scheduler.spawn(async move {
+        for (resource, generation) in resources {
+            discard(&callee, &on, resource, generation).await;
+        }
+        drop(callee);
+        drop(cleanup);
+    });
 }
 
 impl<U: Send + 'static> Links<U> {
@@ -1181,14 +1242,24 @@ impl<U: Send + 'static> Links<U> {
         providers: &[ProviderId],
     ) -> Result<u32> {
         let mut exported = Vec::with_capacity(providers.len());
+        // Those that only pass it on: it is in the providers they have it from.
+        let mut passed = Vec::new();
         for &id in providers {
-            match self.providers[id.0].callee.export(interface, name)? {
-                Export::Resource(number) => exported.push((id, *number)),
-                Export::Func(..) | Export::SharedBuffer => {
-                    bail!("{name} in {interface} is not a resource of the provider's")
-                }
+            let callee = self.providers[id.0].callee.clone();
+            let Export::Resource(number) = *callee.export(interface, name)? else {
+                bail!("{name} in {interface} is not a resource of the provider's");
+            };
+            let Some(origins) = &callee.origins[number] else {
+                exported.push((id, number));
+                continue;
+            };
+            passed.push((id, number));
+            for (origin, number) in origins {
+                exported.push((self.add(origin.clone()), *number));
             }
         }
+        let providers: Vec<ProviderId> = exported.iter().map(|&(id, _)| id).collect();
+        exported.extend(passed);
         // Another interface can `use` it (the same type), or the caller can
         // import the interface twice from one provider (the same resource).
         let known = self.stand_ins.iter().position(|known| known.ty == ty);
@@ -1267,7 +1338,8 @@ impl<U: Send + 'static> Links<U> {
             let Export::Func(index, func_ty) = callee.export(interface, function)? else {
                 bail!("{name} in {interface} is not a function in the provider");
             };
-            let same_resource = |a: &ResourceType, b: &ResourceType| {
+            let lends = Cell::new(false);
+            let same_resource = |a: &ResourceType, b: &ResourceType, lent: bool| {
                 if Some(*a) == self.shared_buffer {
                     return Some(*b) == callee.shared_buffer;
                 }
@@ -1277,10 +1349,19 @@ impl<U: Send + 'static> Links<U> {
                     .find(|known| known.ty == *a)
                     .map(|known| known.number);
                 let b = callee.resource_types.iter().position(|ty| ty == b);
+                if lent && b.is_some_and(|b| callee.origins[b].is_some()) {
+                    lends.set(true);
+                }
                 a.zip(b).is_some_and(|(a, b)| types.contains(&(b, a)))
             };
             if !same_func_type(ty, func_ty, skip, &same_resource) {
                 bail!("{name} in {interface} has a different type in the provider");
+            }
+            if lends.get() {
+                bail!(
+                    "{name} in {interface} borrows a resource that the provider has from another one: \
+                     links can only give it for good"
+                );
             }
             Ok((id, *index))
         };
@@ -1544,7 +1625,8 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
         Ok(passing) => passing,
         Err(e) => {
             // The caller gave these up.
-            let given = caller.with(|mut store| get(store.data_mut()).give(&stand_ins, &mut params))?;
+            let (given, _) =
+                caller.with(|mut store| get(store.data_mut()).give(provider_id, &stand_ins, &mut params))?;
             for given in given.iter().filter(|given| given.owned) {
                 discard(&callee, &scheduler, given.resource, given.generation).await;
             }
@@ -1554,11 +1636,13 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
 
     // Swap the stand-ins for the provider's resources, and call it.
     let returned = if callee.serves {
-        let given = caller.with(|mut store| get(store.data_mut()).give(&stand_ins, &mut params))?;
+        let (given, passed) =
+            caller.with(|mut store| get(store.data_mut()).give(provider_id, &stand_ins, &mut params))?;
         let arguments = serve::Arguments {
             values: params,
             given,
             passing,
+            passed,
         };
         let call = callee
             .queue
@@ -1572,7 +1656,8 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
         // must not have taken resources out of its handles yet (they would
         // leak).
         let mut live = callee.lock().await;
-        let given = caller.with(|mut store| get(store.data_mut()).give(&stand_ins, &mut params))?;
+        let (given, passed) =
+            caller.with(|mut store| get(store.data_mut()).give(provider_id, &stand_ins, &mut params))?;
         if given.iter().any(|given| given.generation != live.generation) || live.running.is_none() {
             // Those that are still in the provider go now, as the caller
             // gave them up.
@@ -1585,7 +1670,7 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
         let generation = live.generation;
         // (Of these, it can only be shared buffers here: with a function that
         // passes streams, it would have a queue.)
-        let loans = live.pass(&mut params, passing);
+        let loans = live.pass(&mut params, passing, passed);
         let loans = match loans {
             Ok(loans) => loans,
             Err(e) => {
@@ -1598,12 +1683,15 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
         live.call(index, &params, &mut values, error).await?;
         drop(loans);
         let same = live.generation == generation;
-        let (types, passing) = match &mut live.running {
+        let links = live.links;
+        let (types, passing, passed) = match &mut live.running {
             Some(running) if same => {
+                let store = running.store.as_context_mut();
+                let passed = passed::take_out(store, links, &running.resources, &mut values)?;
                 let store = running.store.as_context_mut();
                 let (streams, buffers) = (&running.streams, &running.buffers);
                 let passing = stream::take_out(store, &mut values, streams, buffers, Side::Callee)?;
-                (running.resources.clone(), passing)
+                (running.resources.clone(), passing, passed)
             }
             // It failed, and so returned no resources.
             _ => Default::default(),
@@ -1613,6 +1701,7 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
             generation,
             types,
             passing,
+            passed,
         }
     };
 
@@ -1623,12 +1712,13 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
         generation,
         types,
         passing,
+        passed,
     } = returned;
     if let Err(e) =
         caller.with(|store| stream::give(store, &mut values, passing, &streams, &buffers, Side::Caller))
     {
         let mut resources = Vec::new();
-        for_each_resource(&mut values, &mut |resource| {
+        passed::for_each_own(&mut values, &passed, &mut |resource| {
             resources.push(*resource);
             Ok(())
         })?;
@@ -1641,7 +1731,7 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
         let mut stand_ins = Vec::new();
         let links = get(store.data_mut());
         let provider = &links.providers[provider_id.0];
-        for_each_resource(&mut values, &mut |resource| {
+        passed::for_each_own(&mut values, &passed, &mut |resource| {
             let number = types.iter().position(|&ty| ty == resource.ty());
             let Some(&(_, ty)) = provider.types.iter().find(|&&(n, _)| Some(n) == number) else {
                 bail!("the provider returned a resource of a type the caller does not import");
@@ -1655,10 +1745,14 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
             Ok(())
         })?;
         let mut stand_ins = stand_ins.into_iter();
-        for_each_resource(&mut values, &mut |resource| {
+        passed::for_each_own(&mut values, &passed, &mut |resource| {
             let stand_in = stand_ins.next().expect("one handle per resource");
             *resource = stand_in.try_into_resource_any(&mut store)?;
             Ok(())
+        })?;
+        passed::give(store, get, &mut values, passed, |links, number| {
+            let mut types = links.providers[provider_id.0].types.iter();
+            types.find(|&&(n, _)| n == number).map(|&(_, stand_in)| stand_in)
         })
     })?;
     for (result, value) in results.iter_mut().zip(values) {
@@ -1677,13 +1771,15 @@ struct Given {
 }
 
 /// What a call gave back.
-struct Returned {
+struct Returned<U: Send + 'static> {
     values: Vec<Val>,
     /// The instance that ran it, and its resource types, by number.
     generation: u64,
     types: Vec<ResourceType>,
     /// The streams and shared buffers in `values`.
     passing: Vec<Passing>,
+    /// The resources in `values` that it has from others.
+    passed: Vec<Passed<U>>,
 }
 
 impl<U: Send + 'static> Links<U> {
@@ -1699,16 +1795,9 @@ impl<U: Send + 'static> Links<U> {
             if resources.is_empty() {
                 continue;
             }
-            let callee = provider.callee.clone();
-            let cleanup = Cleanup::new(&self.cleanups);
-            let scheduler = self.scheduler.clone();
-            self.scheduler.spawn(async move {
-                for held in resources {
-                    drop_resource(&callee, &scheduler, held).await;
-                }
-                drop(callee);
-                drop(cleanup);
-            });
+            // (There is nothing in the callee for a value that stands for it.)
+            let resources = resources.iter().filter_map(|held| held.resource).collect();
+            discard_later(&provider.callee, &self.scheduler, &self.cleanups, resources);
         }
     }
 
@@ -1720,13 +1809,14 @@ impl<U: Send + 'static> Links<U> {
     }
 
     /// Whether any of `stand_ins` is for a resource of another callee than
-    /// `provider`: then, all that the caller gave up is dropped.
+    /// `provider`, which that does not pass on: then, all that the caller gave up is dropped.
     fn strangers(&mut self, provider: ProviderId, stand_ins: &[ResourceDynamic]) -> Result<bool> {
         let mut all = Vec::with_capacity(stand_ins.len());
         for stand_in in stand_ins {
             all.push(self.held(stand_in)?);
         }
-        if all.iter().all(|held| held.provider == provider) {
+        let is_known = |held: &Held| held.provider == provider || self.passed_on(provider, held).is_some();
+        if all.iter().all(is_known) {
             return Ok(false);
         }
         let given_up = stand_ins.iter().filter(|stand_in| stand_in.owned());
@@ -1736,17 +1826,29 @@ impl<U: Send + 'static> Links<U> {
         Ok(true)
     }
 
-    /// Put the callee's resources in `params` for the `stand_ins` there, in
-    /// order, which are all of one callee (see [`Links::strangers`]). The
-    /// caller gives up the owned ones, whatever happens next.
-    fn give(&mut self, stand_ins: &[ResourceDynamic], params: &mut [Val]) -> Result<Vec<Given>> {
+    /// Put the resources of the callee `provider` in `params` for the
+    /// `stand_ins` there, in order; those that it passes on are given apart
+    /// (see [`Links::strangers`] for others). The caller gives up the owned
+    /// ones, whatever happens next.
+    fn give(
+        &mut self,
+        provider: ProviderId,
+        stand_ins: &[ResourceDynamic],
+        params: &mut [Val],
+    ) -> Result<(Vec<Given>, Vec<Passed<U>>)> {
         // Check every handle before taking any, so that a call that fails
         // here leaves them as they were.
         let mut given = Vec::with_capacity(stand_ins.len());
-        for stand_in in stand_ins {
-            let Some((resource, generation)) = self.held(stand_in)?.resource else {
+        let mut passing_on = Vec::new();
+        for (index, stand_in) in stand_ins.iter().enumerate() {
+            let held = self.held(stand_in)?;
+            let Some((resource, generation)) = held.resource else {
                 bail!("a handle for a provider, where one of its resources belongs");
             };
+            if let Some(number) = self.passed_on(provider, &held) {
+                passing_on.push((held, index, number));
+                continue;
+            }
             given.push(Given {
                 resource,
                 generation,
@@ -1756,12 +1858,16 @@ impl<U: Send + 'static> Links<U> {
         for stand_in in stand_ins.iter().filter(|stand_in| stand_in.owned()) {
             self.handles.take(stand_in.rep());
         }
+        let passed: Vec<_> = passing_on
+            .into_iter()
+            .map(|(held, index, number)| self.pass(held, index, number))
+            .collect();
         let mut resources = given.iter();
-        for_each_resource(params, &mut |resource| {
+        passed::for_each_own(params, &passed, &mut |resource| {
             *resource = resources.next().expect("one resource per handle").resource;
             Ok(())
         })?;
-        Ok(given)
+        Ok((given, passed))
     }
 }
 
@@ -1784,8 +1890,9 @@ fn same_func_type(a: &ComponentFunc, b: &ComponentFunc, skip: usize, same_resour
             .all(|(a, b)| same_type(&a, &b, same_resource))
 }
 
-/// Whether a resource type of the caller's is one of the provider's.
-type Same<'a> = dyn Fn(&ResourceType, &ResourceType) -> bool + 'a;
+/// Whether a resource type of the caller's is one of the provider's, which is
+/// lent there or given for good.
+type Same<'a> = dyn Fn(&ResourceType, &ResourceType, bool) -> bool + 'a;
 
 /// Whether `a` and `b` are the same type (see [`same_func_type`]).
 fn same_type(a: &Type, b: &Type, same_resource: &Same<'_>) -> bool {
@@ -1824,7 +1931,8 @@ fn same_type(a: &Type, b: &Type, same_resource: &Same<'_>) -> bool {
         (Type::Flags(a), Type::Flags(b)) => a.names().eq(b.names()),
         (Type::Option(a), Type::Option(b)) => same_type(&a.ty(), &b.ty(), same_resource),
         (Type::Result(a), Type::Result(b)) => same(a.ok(), b.ok()) && same(a.err(), b.err()),
-        (Type::Own(a), Type::Own(b)) | (Type::Borrow(a), Type::Borrow(b)) => same_resource(a, b),
+        (Type::Own(a), Type::Own(b)) => same_resource(a, b, false),
+        (Type::Borrow(a), Type::Borrow(b)) => same_resource(a, b, true),
         // (Those that links cannot pass are refused when called, and so are
         // error contexts.)
         (Type::Future(a), Type::Future(b)) => same(a.ty(), b.ty()),

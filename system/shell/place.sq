@@ -9,14 +9,20 @@ record Step {
     // Its name, kept so that the prompt needs no call to the store, which
     // may have restarted.
     name: Str,
+    // Its path from the folder below on the stack; "" for a zone's top.
+    path: Str,
 }
 
 /// The folder the shell is in, on top of the folders it came through. In
 /// none, it has no storage.
-pub resource Place { var steps: List<Step> }
+pub resource Place {
+    var steps: List<Step>,
+    /// Whether they are in the user's zone.
+    var is_users: Bool,
+}
 
 pub fn Place.new() -> Place {
-    Place { steps: [] }
+    Place { steps: [], is_users: false }
 }
 
 /// The folders' names, for the prompt: `Files/apps`.
@@ -26,6 +32,17 @@ pub fn Place.path(self) -> Option<Str> {
         names.push(step.name)
     }
     if names.len() == 0 { None } else { Some(names.join("/")) }
+}
+
+/// The path of the folder from the top of the user's zone, "" for the top. None
+/// if it is not in there.
+pub fn Place.users_path(self) -> Option<Str> {
+    if !self.is_users { return None }
+    var names = []
+    for step in self.steps {
+        if step.path != "" { names.push(step.path) }
+    }
+    Some(names.join("/"))
 }
 
 /// Go to the top of a zone: `user`, `system`, or `app` and a name.
@@ -41,7 +58,8 @@ pub fn Place.go_to_zone(self, args: List<Str>) -> Result<Nil, Str> {
         return Err("the zones are user, system, and app NAME")
     }
     let name = folder.name()?
-    self.steps = [Step { folder: folder, name: name }]
+    self.steps = [Step { folder: folder, name: name, path: "" }]
+    self.is_users = args == ["user"]
     Ok(nil)
 }
 
@@ -57,7 +75,7 @@ pub fn Place.cd(self, args: List<Str>) -> Result<Nil, Str> {
     } else if args[0] != ".." {
         let folder = self.open_folder(args[0])?
         let name = folder.name()?
-        self.steps.push(Step { folder: folder, name: name })
+        self.steps.push(Step { folder: folder, name: name, path: args[0] })
     } else if self.steps.len() > 1 {
         drop(self.steps.pop())
     } else {
@@ -81,6 +99,7 @@ pub fn Place.check(self) -> List<Str> {
         }
         Err(e) => {
             self.steps = []
+            self.is_users = false
             if had { ["lost the storage: {e}"] } else { [] }
         }
     }
@@ -299,7 +318,7 @@ fake Files {
 test "it goes to a zone, into folders and back out" {
     let place = Place()
     place.go_to_zone(["system"])?
-    assert_eq(place.path(), Some("System"))
+    assert_eq((place.path(), place.users_path()), (Some("System"), None))
     place.go_to_zone(["app", "notes"])?
     assert_eq(place.path(), Some("notes"))
     place.go_to_zone(["user"])?
@@ -307,7 +326,7 @@ test "it goes to a zone, into folders and back out" {
     place.cd(["a"])?
     drop(place.create_folder("b")?)
     place.cd(["b"])?
-    assert_eq(place.path(), Some("Files/a/b"))
+    assert_eq((place.path(), place.users_path()), (Some("Files/a/b"), Some("a/b")))
     place.cd([".."])?
     assert_eq(place.path(), Some("Files/a"))
     place.cd(["b"])?

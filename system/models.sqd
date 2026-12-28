@@ -1,0 +1,7 @@
+schema squire:models-service/config/Config
+
+// The server that runs the agent's language model (components/models). For a
+// guest in QEMU, 10.0.2.2 is the host, and 1234 is LM Studio's port there. To
+// use another, change it in system/init.sqd too, which lets Squire reach it, or
+// build with SQUIRE_MODEL_SERVER=ADDRESS:PORT.
+server: "http://10.0.2.2:1234/v1"
