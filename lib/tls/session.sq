@@ -187,11 +187,10 @@ fn unexpected(what: Str) -> Fault {
 
 /// Take in all whole records of `incoming`.
 fn Session.take_records(self) -> Result<Nil, Fault> {
-    let data = take(self.incoming)
     var at = 0
     // What comes after the end is not TLS any more.
-    while !self.has_ended && data.len() >= at + HEADER {
-        let header = data[at..at + HEADER]
+    while !self.has_ended && self.incoming.len() >= at + HEADER {
+        let header = self.incoming[at..at + HEADER]
         let size = int(header.u16_be(3))
         if header[1] != 3 {
             return Err(malformed("record: this is not TLS"))
@@ -200,11 +199,17 @@ fn Session.take_records(self) -> Result<Nil, Fault> {
             return Err(too_long())
         }
         let start = at + HEADER
-        if data.len() < start + size { break }
-        self.take_record(header, contents: data[start..start + size])?
+        if self.incoming.len() < start + size { break }
+        self.take_record(header, contents: self.incoming[start..start + size])?
         at = start + size
     }
-    if !self.has_ended { self.incoming = data[at..data.len()] }
+    // A server may send a record in very many parts: none may cost a copy of all
+    // before it.
+    if self.has_ended {
+        self.incoming = bytes(0)
+    } else if at > 0 {
+        self.incoming = self.incoming[at..self.incoming.len()]
+    }
     Ok(nil)
 }
 

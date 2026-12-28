@@ -4,6 +4,7 @@ use crate::mutate::{Random, mutated};
 use crate::program::{Fault, Program, Run, Target};
 use std::fs;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 /// An input with a fault.
 pub struct Found {
@@ -117,10 +118,12 @@ impl<'a> Fuzzer<'a> {
     }
 }
 
-/// A smaller input with the same fault as `found`, for people to read.
-pub fn smallest(program: &Program, found: Found) -> Found {
+/// A smaller input with the same fault as `found`, for people to read: as small as
+/// it gets in `time`.
+pub fn smallest(program: &Program, found: Found, time: Duration) -> Found {
     let Found { mut input, fault } = found;
-    let has_fault = |input: &[u8]| program.run(input).fault.as_ref() == Some(&fault);
+    let end = Instant::now() + time;
+    let has_fault = |input: &[u8]| Instant::now() < end && program.run(input).fault.as_ref() == Some(&fault);
     let mut size = input.len() / 2;
     while size > 0 {
         let mut at = 0;

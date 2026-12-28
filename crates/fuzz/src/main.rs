@@ -8,10 +8,13 @@
 //! It ends with an error if it finds one, which it writes to `target/fuzz/`. Once
 //! that is fixed, the file belongs in `crates/fuzz/corpus/TARGET/`.
 
-use squire_fuzz::{Fuzzer, TARGETS, Target, inputs, smallest};
+use squire_fuzz::{Found, Fuzzer, TARGETS, Target, inputs, smallest};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// How long to make an input smaller that has a fault.
+const SHRINKING: Duration = Duration::from_secs(60);
 
 struct Options {
     targets: Vec<&'static Target>,
@@ -82,12 +85,21 @@ fn look(target: &Target, options: &Options) -> Result<(), String> {
         fuzzer.costliest,
     );
     let Err(found) = found else { return Ok(()) };
-    let found = smallest(&program, found);
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fuzz");
     let path = folder.join(format!("{}-{}", target.name, options.seed));
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-    std::fs::write(&path, &found.input).map_err(|e| e.to_string())?;
-    Err(format!("{}, with the input in {}", found.fault, path.display()))
+    let keep = |found: &Found| std::fs::write(&path, &found.input).map_err(|e| e.to_string());
+    // First as it is, in case that something ends this before it is smaller.
+    keep(&found)?;
+    println!(
+        "{}: {}, with the input in {}",
+        target.name,
+        found.fault,
+        path.display()
+    );
+    let found = smallest(&program, found, SHRINKING);
+    keep(&found)?;
+    Err(format!("the input has {} bytes now", found.input.len()))
 }
 
 fn main() -> ExitCode {
