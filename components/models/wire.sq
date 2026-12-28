@@ -81,17 +81,17 @@ record Reason { reason: Option<Str> = None }
 pub fn Event.read(data: Str) -> Result<Event, Str> {
     // Some servers end with this, which is no JSON.
     if data == "[DONE]" { return Ok(.Other) }
-    let kind: Kind = from_json(data)?
+    let kind = Kind.from_json(data)?
     match kind.type {
         "response.output_text.delta" | "response.refusal.delta" => Ok(.Text(read_delta(data)?)),
         "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => Ok(.Thought(read_delta(data)?)),
         "response.output_item.done" => {
-            let ended: Ended = from_json(data)?
+            let ended = Ended.from_json(data)?
             ended.item.event()
         }
         "response.completed" => Ok(.Completed),
         "response.failed" | "response.incomplete" => {
-            let stopped: Stopped = from_json(data)?
+            let stopped = Stopped.from_json(data)?
             Err(stopped.response.why())
         }
         "error" => Err(why(data)),
@@ -100,7 +100,7 @@ pub fn Event.read(data: Str) -> Result<Event, Str> {
 }
 
 fn read_delta(data: Str) -> Result<Str, Str> {
-    let more: Delta = from_json(data)?
+    let more = Delta.from_json(data)?
     Ok(more.delta)
 }
 
@@ -148,6 +148,6 @@ record Listed { id: Str }
 /// The models in the answer to `GET /models`, but for those that only turn
 /// text into numbers, which LM Studio lists too.
 pub fn read_models(body: Str) -> Result<List<Str>, Str> {
-    let listing: Listing = from_json(body)?
+    let listing = Listing.from_json(body)?
     Ok(listing.data.iter().map(fn(model) { model.id }).filter(fn(id) { !id.starts_with("text-embedding-") }).to_list())
 }

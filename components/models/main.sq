@@ -52,7 +52,7 @@ provide squire:models/Models {
             Some(model) => model,
             None => await default_model(config)?,
         }
-        let body = to_json(request_for(question, model)?)
+        let body = request_for(question, model)?.to_json()
         let response = await Http.stream(Http.Request {
             method: .Post,
             url: "{config.server}/responses",

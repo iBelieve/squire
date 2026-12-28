@@ -35,7 +35,7 @@ pub fn Journal.open(own folder: Files.Folder) -> Result<Journal, Str> {
     let history = History()
     let text = data[0..end].utf8().ok_or("the record of the conversation is damaged: it is not UTF-8")?
     for (i, line) in text.lines().iter().enumerate() {
-        let entry: Entry = from_json(line).map_err(fn(e) { "the record of the conversation is damaged: line {i + 1}: {e}" })?
+        let entry = Entry.from_json(line).map_err(fn(e) { "the record of the conversation is damaged: line {i + 1}: {e}" })?
         history.add(entry)
     }
     let is_new = !folder.entries()?.iter().any(fn(entry) { entry.name == COPIES })
@@ -60,7 +60,7 @@ pub fn Journal.add(self, entry: Entry) -> Result<Nil, Str> {
     if int(self.log.size()?) != self.size {
         return Err("another shell went on with this conversation")
     }
-    let line = bytes("{to_json(entry)}\n")
+    let line = bytes("{entry.to_json()}\n")
     let end = self.size + line.len()
     self.log.set_size(u64(end))?
     var at = 0

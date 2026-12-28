@@ -80,32 +80,32 @@ pub fn use_tool(work: Files.Folder, journal: Journal, call: Models.Call) -> Outc
 fn used(work: Files.Folder, journal: Journal, tool: Str, arguments: Str) -> Result<Outcome, Str> {
     match tool {
         "list" => {
-            let args: PathOnly = from_json(arguments)?
+            let args = PathOnly.from_json(arguments)?
             list_folder(work, plain(args.path))
         }
         "read" => {
-            let args: ReadFrom = from_json(arguments)?
+            let args = ReadFrom.from_json(arguments)?
             read_file(work, plain(args.path), args.line)
         }
         "search" => {
-            let args: SearchFor = from_json(arguments)?
+            let args = SearchFor.from_json(arguments)?
             await search(work, path: plain(args.path), text: args.text)
         }
         "write" => {
-            let args: Write = from_json(arguments)?
+            let args = Write.from_json(arguments)?
             let path = plain(args.path)
             let version = save(work, journal, path, bytes(args.text))?
             Ok(Outcome { did: "wrote {path}", text: "saved {path}, version {version}" })
         }
-        "edit" => edit_file(work, journal, from_json(arguments)?),
+        "edit" => edit_file(work, journal, Edit.from_json(arguments)?),
         "move" => {
-            let args: MoveTo = from_json(arguments)?
+            let args = MoveTo.from_json(arguments)?
             let (from, to) = (plain(args.from), plain(args.to))
             move_to(work, journal, from, to)?
             Ok(done("moved {from} to {to}"))
         }
         "remove" => {
-            let args: PathOnly = from_json(arguments)?
+            let args = PathOnly.from_json(arguments)?
             let path = plain(args.path)
             remove(work, journal, path)?
             Ok(done("removed {path}"))
