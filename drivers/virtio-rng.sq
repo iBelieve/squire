@@ -75,7 +75,7 @@ fn fill(q: Virtqueue.Queue, n: Int) -> Result<Bytes, Str> {
 
 // A device that fills at most 100 bytes of a buffer at a time, with ones.
 fake Device {
-    fn start(_features: U64, queue_sizes: List<U16>) -> Result<List<Virtqueue.Queue>, Str> {
+    fn start(queue_sizes) {
         assert_eq(queue_sizes, [QUEUE_SIZE])
         Ok([Virtqueue.Queue { chain: [] }])
     }
@@ -84,14 +84,14 @@ fake Device {
 fake Virtqueue {
     resource Queue { var chain: List<Part> }
 
-    fn Queue.size(self) -> U32 { u32(QUEUE_SIZE) }
+    fn Queue.size(self) { u32(QUEUE_SIZE) }
 
-    fn Queue.submit(self, own chain: List<Part>) -> U32 {
+    fn Queue.submit(self, chain) {
         self.chain = chain
         u32(1)
     }
 
-    fn Queue.wait(self) -> Used {
+    fn Queue.wait(self) {
         var chain = take(self.chain)
         let part = chain.pop()
         assert(part.device_writes, "the device fills the buffer")
@@ -104,9 +104,9 @@ fake Virtqueue {
 fake Dma {
     resource Buffer { var bytes: Bytes }
 
-    fn allocate(size: U32) -> Result<Buffer, Str> { Ok(Buffer { bytes: bytes(int(size)) }) }
+    fn allocate(size) { Ok(Buffer { bytes: bytes(int(size)) }) }
 
-    fn Buffer.read(self, offset: U32, len: U32) -> Bytes { self.bytes[int(offset)..int(offset + len)] }
+    fn Buffer.read(self, offset, len) { self.bytes[int(offset)..int(offset + len)] }
 }
 
 test "a read is as long as asked, however little the device gives at a time" {

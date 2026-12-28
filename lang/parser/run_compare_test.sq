@@ -101,26 +101,24 @@ test "a sort keeps equal items in their order" {
 }
 
 test "what is too deep or too big has no answer" {
-    let near = Depth { all: MAX_DEPTH, lists: 0 }
-    let lists = Depth { all: 0, lists: MAX_NEST + 1 }
+    let past = MAX_DEPTH + 1
     let tuple = deep(.Nil, 2)
     let ones = listed([.Nil])
     let comparing = Comparing.new(never)
-    assert_eq(comparing.equal_at(tuple, tuple, near), Err("tuples nested too deeply to compare"))
-    assert_eq(comparing.equal_at(ones, listed([.Nil]), lists), Err("lists nested too deeply to compare"))
-    let past = Depth { all: MAX_DEPTH + 1, lists: 0 }
+    assert_eq(comparing.equal_at(tuple, tuple, past), Err("tuples nested too deeply to compare"))
+    assert_eq(comparing.equal_at(ones, listed([.Nil]), past), Err("lists nested too deeply to compare"))
     assert_eq(comparing.equal_at(case(SOME, [.Nil]), case(SOME, [.Nil]), past), Err("values nested too deeply to compare"))
     assert_eq(comparing.equal_at(.Object(map([])), .Object(map([])), past), Err("maps nested too deeply to compare"))
     let order = Ordering.new(.Placed)
-    assert_eq((order.order(one: tuple, other: tuple, near), order.order(one: ones, other: ones, lists)), (Err("values nested too deeply to compare"), Err("lists nested too deeply to compare")))
+    assert_eq((order.order(one: tuple, other: tuple, past), order.order(one: ones, other: ones, past)), (Err("values nested too deeply to compare"), Err("values nested too deeply to compare")))
     let hashing = Hashing { work: 0 }
-    assert_eq((hashing.add(tuple, 0, near), hashing.add(ones, 0, lists)), (Err("this value is nested too deeply to hash"), Err("this value is nested too deeply to hash")))
+    assert_eq((hashing.add(tuple, 0, past), hashing.add(ones, 0, past)), (Err("this value is nested too deeply to hash"), Err("this value is nested too deeply to hash")))
     hashing.work = MAX_COMPARE
     assert_eq(hashing.hash(.Nil), Err("this value is too big to hash"))
     comparing.work = MAX_COMPARE
     assert_eq(comparing.equal(.Nil, .Nil), Err("these values are too big to compare"))
     order.values = MAX_COMPARE
-    assert_eq(order.order(one: .Nil, other: .Nil, TOP), Err("these values are too big to compare"))
+    assert_eq(order.order(one: .Nil, other: .Nil, 0), Err("these values are too big to compare"))
 }
 
 test "a function is equal to itself only" {

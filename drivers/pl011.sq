@@ -101,15 +101,15 @@ fake Device {
     var later: List<U32> = []
     var sent: List<U32> = []
 
-    fn mmio() -> Mmio.Registers { Mmio.Registers {} }
+    fn mmio() { Mmio.Registers {} }
 
-    fn interrupt() -> Irq.Line { Irq.Line {} }
+    fn interrupt() { Irq.Line {} }
 }
 
 fake Mmio {
     resource Registers {}
 
-    fn Registers.read32(self, offset: U32) -> U32 {
+    fn Registers.read32(self, offset) {
         if offset == FR {
             return if arrived.len() == 0 { FR_RXFE } else { 0 }
         }
@@ -117,9 +117,7 @@ fake Mmio {
         arrived.pop_first()
     }
 
-    fn Registers.write32(self, _offset: U32, _value: U32) {}
-
-    fn Registers.write32_each(self, offset: U32, values: List<U32>) {
+    fn Registers.write32_each(self, offset, values) {
         assert_eq(offset, DR)
         sent = sent + values
     }

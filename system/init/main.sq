@@ -283,11 +283,11 @@ fake Kernel {
     resource Component { name: Str }
     resource Instance { name: Str }
 
-    fn read(path: Str) -> Result<Str, Str> {
+    fn read(path) {
         files.get(path).ok_or("the boot image has no {path}")
     }
 
-    fn keep_compiled(cache: Instance) -> Result<Nil, Str> {
+    fn keep_compiled(cache) {
         asked.push("keep-compiled {cache.name}")
         Ok(nil)
     }
@@ -308,30 +308,30 @@ fake Kernel {
         names.join(" ")
     }
 
-    fn Component.load(path: Str) -> Result<Component, Str> {
+    fn Component.load(path) {
         if path == "missing" { return Err("the boot image has no missing") }
         asked.push("load {path}")
         Ok(Kernel.component(path))
     }
 
-    fn Component.compose(socket: Component, own plugs: List<Component>) -> Result<Component, Str> {
+    fn Component.compose(socket, plugs) {
         var name = socket.name
         for plug in plugs { name = "{name}+{plug.name}" }
         asked.push("compose {name}")
         Ok(Kernel.component(name))
     }
 
-    fn Component.imports(self) -> Result<List<Str>, Str> {
+    fn Component.imports(self) {
         if self.name == "broken" { return Err("it is no component") }
         asked.push("imports {self.name}")
         Ok(["squire:console/console@0.1.0", "test:a/device"])
     }
 
-    fn Component.share(self) -> Result<Component, Str> { Ok(Kernel.component(self.name)) }
+    fn Component.share(self) { Ok(Kernel.component(self.name)) }
 
     fn Component.drop(self) { handles -= 1 }
 
-    fn Instance.start(name: Str, component: Component, own links: List<Link>, on_trap: OnTrap) -> Result<(Instance, Started), Str> {
+    fn Instance.start(name, component, links, on_trap) {
         var line = "start {name} = {component.name}"
         for link in links {
             line += match link.provider {
@@ -351,17 +351,17 @@ fake Kernel {
         Ok((Kernel.instance(name), started))
     }
 
-    fn Instance.run(self, args: List<Str>) -> Result<Nil, Str> {
+    fn Instance.run(self, args) {
         asked.push("run {args.join(" ")}")
         if args.contains("fail") { Err("told to") } else { Ok(nil) }
     }
 
-    fn Instance.spawn(self, args: List<Str>) -> Result<Nil, Str> {
+    fn Instance.spawn(self, args) {
         asked.push("spawn {args.join(" ")}")
         Ok(nil)
     }
 
-    fn Instance.share(self) -> Result<Instance, Str> { Ok(Kernel.instance(self.name)) }
+    fn Instance.share(self) { Ok(Kernel.instance(self.name)) }
 
     fn Instance.drop(self) { handles -= 1 }
 

@@ -99,6 +99,7 @@ pub mod comptime;
 pub mod data;
 pub mod diag;
 pub mod export;
+mod fakes;
 pub mod front;
 pub mod lexer;
 pub mod module;

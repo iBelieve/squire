@@ -40,7 +40,7 @@ const PART = 32 * 1024
 const NOW = 1_800_000_000
 
 fake WallClock {
-    fn now() -> U64 { 1_800_000_000 }
+    fn now() { 1_800_000_000 }
 }
 
 // Zones in memory, which keep the parts that files were saved in.
@@ -88,8 +88,8 @@ fake Zones {
     /// Let the file `path` have `more` parts than its size says.
     fn change(path: Str, more: Int) { changed.insert(path, more) }
 
-    fn system() -> Result<Files.Folder, Str> { Ok(Files.Folder { path: "system" }) }
-    fn user() -> Result<Files.Folder, Str> { Ok(Files.Folder { path: "user" }) }
+    fn system() { Ok(Files.Folder { path: "system" }) }
+    fn user() { Ok(Files.Folder { path: "user" }) }
 
     fn size(parts: List<Bytes>) -> U64 { u64(parts.iter().map(fn(part) { part.len() }).sum()) }
 
@@ -145,7 +145,7 @@ fake Files {
     resource Folder { path: Str }
     resource File { path: Str }
 
-    fn Folder.entries(self) -> Result<List<Entry>, Str> {
+    fn Folder.entries(self) {
         let start = "{self.path}/"
         let inside = Zones.paths().iter().filter(fn(path) {
             path.starts_with(start) && !path.byte_slice(start: start.byte_len(), end: path.byte_len()).contains("/")
@@ -156,26 +156,26 @@ fake Files {
         }).to_list())
     }
 
-    fn Folder.open_folder(self, path: Str) -> Result<Folder, Str> {
+    fn Folder.open_folder(self, path) {
         let whole = "{self.path}/{path}"
         if kept.get(whole) == Some(None) { Ok(Folder { path: whole }) } else { Err("no folder {path}") }
     }
 
-    fn Folder.create_folder(self, path: Str) -> Result<Folder, Str> {
+    fn Folder.create_folder(self, path) {
         kept.insert("{self.path}/{path}", None)
         self.open_folder(path)
     }
 
-    fn Folder.open_file(self, path: Str, create: Bool) -> Result<File, Str> {
+    fn Folder.open_file(self, path, create) {
         assert(!create, "files are only made when they are saved")
         Ok(File { path: "{self.path}/{path}" })
     }
 
-    fn Folder.remove(self, path: Str) -> Result<Nil, Str> {
+    fn Folder.remove(self, path) {
         match kept.remove("{self.path}/{path}") { Some(_) => Ok(nil), None => Err("no {path}") }
     }
 
-    fn Folder.rename(self, old_path: Str, new_path: Str, replace: Bool) -> Result<Nil, Str> {
+    fn Folder.rename(self, old_path, new_path, replace) {
         assert(!replace, "nothing is replaced")
         let to = "{self.path}/{new_path}"
         if kept.contains_key(to) { return Err("{new_path} is there") }
@@ -188,7 +188,7 @@ fake Files {
         }
     }
 
-    fn Folder.save(self, path: Str, own data: Stream<Bytes, Str>) -> Result<U32, Str> {
+    fn Folder.save(self, path, data) {
         let whole = "{self.path}/{path}"
         var parts = []
         for await part? in data {
@@ -202,7 +202,7 @@ fake Files {
         Ok(1)
     }
 
-    fn File.read(self) -> Result<Stream<Bytes, Str>, Str> {
+    fn File.read(self) {
         await yield_now()
         Ok(Zones.sent(Zones.parts(self.path).ok_or("no file")?, broken.contains(self.path), changed.get(self.path).unwrap_or(0)))
     }

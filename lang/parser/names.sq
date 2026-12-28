@@ -2,10 +2,11 @@
 // is as it is written, and that of anything a file defines is one of its own
 // in the whole program (`url/Url`, `squire:http/get`; the root's keep
 // theirs). lang/src/package.rs says which names a file has.
+use @/fakes/LOG
 use @/lexer/Pos
 use @/package/{is_test_module, Faked, Placed, Problem, Sources}
 use @/qualified/{interface_type, is_capital, short_name}
-use @/rules/{crossing, kept_by}
+use @/rules/{crossing, kept_by, made_by}
 use @/scope/{method_parts, own_name, owner_of}
 use @/tree/{Arg, CaseName, Doc, Expr, FieldDef, FieldValue, File, Function, Generic, ImplDef, ItemUse, Maker, Name}
 use @/tree/{Pattern, Stmt, StmtKind, TraitDef, Type, TypeDef}
@@ -458,7 +459,9 @@ pub fn Modules.file(self, file: Int, code: List<Placed>) {
     }
     for Placed { stmt, .. } in code {
         names.top(stmt)
-        if let .Fn(Function { receiver: Some(_), name: Some(name), .. }) = stmt.kind and !stmt.public && !self.faked.contains(owner_of(name.means)) {
+        // `Port.from` is no less public than Port: a copy of another file's function with a
+        // comptime type parameter calls it.
+        if let .Fn(def) = stmt.kind and let Function { receiver: Some(_), name: Some(name), .. } = def and !stmt.public && !self.faked.contains(owner_of(name.means)) && made_by(def) is None {
             self.private.push(Private { name: name.means, file })
         }
     }
@@ -518,7 +521,7 @@ class Names {
     /// The local names around the code, innermost last.
     var scopes: List<Set<Str>>,
     /// The type parameters around it.
-    var generics: List<Str>,
+    var generics: List<Generic>,
     /// The names of `use` lines it has used.
     var used: Set<Str>,
     /// Where the code is.
@@ -551,6 +554,11 @@ fn Names.meaning(self, name: Str) -> Str {
         let _ = self.meaning(of)
         return name
     }
+    // The log of a fake too.
+    if let Some((of, short)) = name.rsplit_once(".") and short == LOG {
+        let _ = self.meaning(of)
+        return name
+    }
     let path = modules.interfaces.get(name)
     if self.package > 0 {
         if modules.world.contains(name) || path != None {
@@ -569,14 +577,17 @@ fn Names.meaning(self, name: Str) -> Str {
 fn Names.global(self, name: Name) { name.means = self.meaning(name.text) }
 
 /// Set what the name of a value means: a local, a function or variable, or a
-/// type (`Type(args)`, `Type.f(args)`).
+/// type (`Type(args)`, `Type.f(args)`). A comptime type parameter (`T.name`) is no
+/// one's but its function's.
 fn Names.value(self, name: Name) {
     for scope in self.scopes {
         if scope.contains(name.text) {
             return
         }
     }
-    self.global(name)
+    if !self.generics.iter().any(fn(generic) { generic.comptime && generic.name == name.text }) {
+        self.global(name)
+    }
 }
 
 /// The enum's name in `case`, if it says one.
@@ -610,7 +621,7 @@ fn Names.leave(self) { let _ = self.scopes.pop() }
 fn Names.enter_generics(self, generics: List<Generic>) -> Int {
     let outer = self.generics.len()
     for generic in generics {
-        self.generics.push(generic.name)
+        self.generics.push(generic)
     }
     for generic in generics {
         for bound in generic.traits {
@@ -629,7 +640,7 @@ fn Names.leave_generics(self, outer: Int) {
 fn Names.ty(self, ty: Type) {
     match ty {
         .Named { name, args } => {
-            if !self.generics.contains(name.text) {
+            if !self.generics.iter().any(fn(generic) { generic.name == name.text }) {
                 self.global(name)
             }
             self.types(args)

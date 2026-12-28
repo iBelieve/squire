@@ -20,27 +20,17 @@ fn no_arguments(args: List<Str>) -> Result<Nil, Str> {
 }
 
 fake Power {
-    var asked: List<Str> = []
-
-    fn off() -> Result<Nil, Str> {
-        asked.push("off")
-        Ok(nil)
-    }
-
-    fn restart() -> Result<Nil, Str> {
-        asked.push("restart")
-        Err("this machine cannot restart")
-    }
+    fn restart() { Err("this machine cannot restart") }
 }
 
 test "each command asks the kernel for its own change" {
     assert_eq(shutdown([]), Ok(nil))
     assert_eq(reboot([]), Err("this machine cannot restart"))
-    assert_eq(asked, ["off", "restart"])
+    assert_eq(Power.calls, [.Off, .Restart])
 }
 
 test "with arguments they do nothing" {
     assert_eq(shutdown(["10"]), Err("takes no arguments"))
     assert_eq(reboot(["now"]), Err("takes no arguments"))
-    assert_eq(asked, [])
+    assert_eq(Power.calls, [])
 }

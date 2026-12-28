@@ -171,7 +171,7 @@ fake Http {
     var under_way = 0
     var asked = 0
 
-    fn send(request: Request) -> Result<Response, Str> {
+    fn send(request) {
         if under_way == 8 { return Err("too many") }
         under_way += 1
         asked += 1
@@ -182,7 +182,7 @@ fake Http {
         Ok(Response { status: u16(200), reason: "OK", headers: request.headers, body: body, truncated: false })
     }
 
-    fn stream(request: Request) -> Result<Incoming, Str> {
+    fn stream(request) {
         await yield_now()
         asked += 1
         let step = if request.body.len() > 100 { 10_000 } else { 5 }
