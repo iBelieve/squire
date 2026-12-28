@@ -77,8 +77,9 @@ pub fn Checker.call_type(self, note: Note, callee: Expr, args: List<Arg>) -> Res
     self.note_read(of)
     self.note_local(name)
     let at = self.at
+    let first = self.instances.len()
     let ty = self.call_named(note, of, args)?
-    self.note_comptime_call(name, note, args, at)
+    self.note_comptime_call(name, note, args, at, first)
     Ok(ty)
 }
 
@@ -459,7 +460,7 @@ fn Checker.call_for_all(self, note: Note, f: Str, base: Expr, base_type: Ty, arg
     let at = self.at
     let (called, all) = self.called_global(note, f, args)?
     let ret = self.apply_method(note, called, base, base_type, all)?
-    self.call_copy(note, f, .Method(f), args, at)
+    self.call_copy(note, f, .Method(f), args, at, called.first)
     Ok(ret)
 }
 
@@ -476,16 +477,18 @@ fn Checker.call_for_type(self, note: Note, f: Str, ty: Type, args: List<Arg>) ->
         let _ = self.unify(first.ty, of)
     }
     let ret = self.call(note, called, all)?
-    self.call_copy(note, f, .Static(f), args, at)
+    self.call_copy(note, f, .Static(f), args, at, called.first)
     Ok(ret)
 }
 
 /// Note that the call calls `f`, a function of every type, as `callee` says. A trial leaves the
-/// copy that it calls by then.
-fn Checker.call_copy(self, note: Note, f: Str, callee: Callee, args: List<Arg>, at: Pos) {
+/// copy that it calls by then, and notes what that is given.
+fn Checker.call_copy(self, note: Note, f: Str, callee: Callee, args: List<Arg>, at: Pos, first: Int) {
     if !self.is_trial {
         note.callee = Some(callee)
-        self.note_copy_call(Name.of(f), note, args, at)
+        self.note_copy_call(Name.of(f), note, args, at, first)
+    } else if let Some(.Method(copy) | .Static(copy)) = note.callee {
+        self.note_given_again(copy, of: f, first)
     }
 }
 
